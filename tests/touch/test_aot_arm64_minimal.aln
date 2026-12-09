@@ -503,6 +503,88 @@
       (progn (print (cat "[FAIL] w392 __a64_cstr guard: cmp4=" (str has-cmp4) " b4_cond=" (str b4-cond)
                          " sp3=" (str has-sp3) " sa=" (str has-sa) " eq=" (str has-eq))) 1))))
 
+;; True iff adjacent 2-word instruction sequence (w1, w2) appears in stub word list `ws`.
+(def- has-adj-words? ((ws (list i64)) (w1 i64) (w2 i64)) -> bool
+  (cond
+    ((or (null ws) (null (cdr ws))) nil)
+    ((and (= (car ws) w1) (= (car (cdr ws)) w2)) t)
+    (t (has-adj-words? (cdr ws) w1 w2))))
+
+;; Verify one module-local stub emits exact adjacent (STP x29,x30,[sp,#off], ADD x29,sp,#off) frame-link sequence.
+(def- stub-has-fp-link? ((sid i64) (op-stp i64) (op-add i64)) -> bool
+  (let ((cs (stubs/emit-used-stubs (put (map) sid 1))))
+    (and (not (null cs)) (has-adj-words? (stubs/stubchunk-words (car cs)) op-stp op-add))))
+
+;; Wave 22E regression: verifies that shared compiled .text contains independent aligned A64 opcode words
+;; for STUB-MK-STRUCT1..3 and STUB-MK-VEC3 while omitting generic STUB-MK-VEC/STUB-MK-STRUCT, verifies
+;; per-stub adjacent AAPCS64 frame-pointer link sequences (STP x29,x30 -> ADD x29,sp,#16/#32) in every
+;; specialized Vec1..3 & Struct1..3 slow path, and separately verifies deterministic Mach-O & ELF64 emission.
+(def- check-w22e-struct-vec3-reg-stubs () -> i64 (!io)
+  (let* ((src (cat "(struct S1 (a i64))\n"
+                   "(struct S2 (a i64) (b i64))\n"
+                   "(struct S3 (a i64) (b i64) (c i64))\n"
+                   "(struct State (n i64))\n"
+                   "(def init () -> State (make-State 0))\n"
+                   "(def update ((s State) (ev Event))\n"
+                   "  (let* ((k (State-n s))\n"
+                   "         (x1 (make-S1 (+ k 1)))\n"
+                   "         (x2 (make-S2 (+ k 2) (+ k 3)))\n"
+                   "         (x3 (make-S3 (+ k 4) (+ k 5) (+ k 6)))\n"
+                   "         (v3 (vec (S1-a x1) (S2-b x2) (S3-c x3))))\n"
+                   "    (cons (make-State (+ (vec-get v3 0) (+ (vec-get v3 1) (vec-get v3 2)))) nil)))\n"
+                   "(def view ((s State)) (v-node 0 1 nil nil nil nil nil))\n"))
+         (op-stp-shdr 2835364205)  ; 0xA900396D: STP x13, x14, [x11, #0]
+         (op-stp-s2   2835415393)  ; 0xA9010161: STP x1,  x0,  [x11, #16]
+         (op-stp-s3   2835416418)  ; 0xA9010562: STP x2,  x1,  [x11, #16]
+         (op-str-s3   4177531232)  ; 0xF9001160: STR x0,  [x11, #32] (Struct3 f2)
+         (op-stp-v3   2835351917)  ; 0xA900096D: STP x13, x2,  [x11, #0]
+         (op-stp-fp16 2835446781)  ; 0xA9017BFD: STP x29, x30, [sp, #16]
+         (op-add-fp16 2432713725)  ; 0x910043FD: ADD x29, sp, #16
+         (op-stp-fp32 2835512317)  ; 0xA9027BFD: STP x29, x30, [sp, #32]
+         (op-add-fp32 2432730109)  ; 0x910083FD: ADD x29, sp, #32
+         (op-cmp-vec  4047502431)  ; 0xF13FFC5F: CMP x2, #4095 (generic STUB-MK-VEC)
+         (op-cmp-str  4047502463)  ; 0xF13FFC7F: CMP x3, #4095 (generic STUB-MK-STRUCT)
+         (fp-ok (and (stub-has-fp-link? (stubs/STUB-MK-VEC1) op-stp-fp16 op-add-fp16)
+                     (stub-has-fp-link? (stubs/STUB-MK-VEC2) op-stp-fp16 op-add-fp16)
+                     (stub-has-fp-link? (stubs/STUB-MK-VEC3) op-stp-fp32 op-add-fp32)
+                     (stub-has-fp-link? (stubs/STUB-MK-STRUCT1) op-stp-fp32 op-add-fp32)
+                     (stub-has-fp-link? (stubs/STUB-MK-STRUCT2) op-stp-fp32 op-add-fp32)
+                     (stub-has-fp-link? (stubs/STUB-MK-STRUCT3) op-stp-fp32 op-add-fp32)))
+         (fr (fe/fe-compile src)))
+    (match fr
+      ((fe/FeErr _ m) (progn (print (cat "[FAIL] w22e struct/vec3 fe-compile: " m)) 1))
+      ((fe/FeOk m)
+       (match (mir/compile-mir-to-arm64 m)
+         ((res/Err _) (progn (print "[FAIL] w22e compile-mir-to-arm64 failed") 1))
+         ((res/Ok cm)
+          (let* ((txt (em/compiledmodule-text cm))
+                 (i1 (aa/aot-arm64-emit-obj m "w22e" (aa/TgtIosArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
+                 (i2 (aa/aot-arm64-emit-obj m "w22e" (aa/TgtIosArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
+                 (a1 (aa/aot-arm64-emit-obj m "w22e" (aa/TgtAndroidArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
+                 (a2 (aa/aot-arm64-emit-obj m "w22e" (aa/TgtAndroidArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
+                 (ib (aa/aot-arm64-ok-bytes i1))
+                 (ab (aa/aot-arm64-ok-bytes a1)))
+            (cond
+              ((not fp-ok)
+               (progn (print "[FAIL] w22e per-stub AAPCS64 slow-path STP x29,x30 -> ADD x29,sp,#off missing") 1))
+              ((or (aa/aot-arm64-err? i1) (aa/aot-arm64-err? a1)
+                   (not (equal ib (aa/aot-arm64-ok-bytes i2)))
+                   (not (equal ab (aa/aot-arm64-ok-bytes a2))))
+               (progn (print "[FAIL] w22e struct1..3/vec3 ARM64 emit/determinism failed") 1))
+              ((or (not (text-has-aligned-word? txt 0 op-stp-shdr))
+                   (not (text-has-aligned-word? txt 0 op-stp-s2))
+                   (not (text-has-aligned-word? txt 0 op-stp-s3))
+                   (not (text-has-aligned-word? txt 0 op-str-s3))
+                   (not (text-has-aligned-word? txt 0 op-stp-v3)))
+               (progn (print "[FAIL] w22e specialized STUB-MK-STRUCT1..3/VEC3 aligned opcodes missing in .text") 1))
+              ((or (text-has-aligned-word? txt 0 op-cmp-vec) (text-has-aligned-word? txt 0 op-cmp-str))
+               (progn (print "[FAIL] w22e unexpectedly emitted generic STUB-MK-VEC or STUB-MK-STRUCT in .text") 1))
+              (t
+               (progn
+                 (print (cat "[PASS] w22e ARM64 STUB-MK-STRUCT1..3 & STUB-MK-VEC1..3 per-stub FP-link + aligned .text opcodes & deterministic: ios="
+                             (str (len ib)) "B, android=" (str (len ab)) "B (0 generic vec/struct stubs)"))
+                 0))))))))))
+
 ;; Top-level test driver: emit for every (target, profile) combination.
 (def- run-all () -> i64 (!io !fs-ro)
   (let* ((f1 (check-one "ios-legacy" (aa/TgtIosArm64)
@@ -528,8 +610,9 @@
          (f13 (check-w19a-stubs))
          (f14 (check-w20c-arm64-guards))
          (f15 (check-w21e-vec-reg-stubs))
-         (f16 (check-w392-cstr-guard)))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 f16)))))))))))))))))
+         (f16 (check-w392-cstr-guard))
+         (f17 (check-w22e-struct-vec3-reg-stubs)))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 f17))))))))))))))))))
 
 ;; Entry point: discard SCRATCH_DIR arg if supplied; exit 0 on all-pass.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro)
