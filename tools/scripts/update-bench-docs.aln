@@ -553,6 +553,29 @@
                   nil)
                 0))))))))
 
+;; Runs tools/scripts/gen-recsys-svgs.aln (with --check in check-mode) when results_a100_recsys.json exists.
+(def- sync-recsys-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
+  (let ((json-p (sh/path-join root "bench/ml/results_a100_recsys.json"))
+        (scr-p (sh/path-join root "tools/scripts/gen-recsys-svgs.aln")))
+    (if (not (and (sh/file-p json-p) (sh/file-p scr-p)))
+      0
+      (let* ((local-ar (sh/path-join root "build/alien-run"))
+             (ar (if (sh/file-p local-ar) local-ar "alien-run"))
+             (base (list ar "--lib-dir" (sh/path-join root "lib") scr-p "--root" root))
+             (cmd (if check-mode (append base (list "--check")) base))
+             (res (sh/exec-cmd cmd ""))
+             (rc (at res 0)))
+        (if (not (fx= rc 0))
+          (progn
+            (print-err (cat "ERROR: A100 RecSys SVG check/update failed: " (str (at res 2))))
+            1)
+          (progn
+            (if (not quiet)
+              (let ((out (str (at res 1))))
+                (if (fx> (len out) 0) (print (s/trim out)) nil))
+              nil)
+            0))))))
+
 ;; Executes the full benchmark doc/chart generation, validation, and check/write workflow.
 (def- run-update (root results-path opt-specs check-mode quiet) (!io !fs !exec !try)
   (if (not (sh/file-p results-path))
@@ -597,7 +620,8 @@
                            (md-r (build-md-outputs md-targets blocks nil)))
                       (if (not (eq (car md-r) 'ok))
                         (progn (print-err (cdr md-r)) 1)
-                        (finish-outputs (append svg-outputs (cdr md-r)) root check-mode quiet)))))))))))))
+                        (let ((rc (finish-outputs (append svg-outputs (cdr md-r)) root check-mode quiet)))
+                          (if (fx= rc 0) (sync-recsys-svgs root check-mode quiet) rc))))))))))))))
 
 ;; Resolves optional CLI JSON inputs #(key flag default-rel label) into #(key canon-path required label) entries.
 (def- resolve-opt-specs (root opts defs acc) (!fs-ro !try)
