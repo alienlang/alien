@@ -153,6 +153,15 @@
             (xa-be-x64-load-op-xmm-typed op ety xid loc-map vmap fr data-map st)))))))
 
 ;; Split `ret` operands into GPR return items and FP/SIMD return items while preserving vector types.
+;; Count GPR return lanes of `rets` (FP/SIMD reps return in XMM regs), matching `xa-be-x64-partition-ret-args`.
+(def xa-be-x64-ret-gpr-count (rets n)
+  (if (null rets)
+    n
+    (let* ((r0 (car rets))
+           (rty (cond ((null r0) "val") ((pairp r0) r0) (t (str r0))))
+           (rk (xa-air-ra-rep-kind (xa-air-ra-norm-rep rty))))
+      (xa-be-x64-ret-gpr-count (cdr rets) (if (or (eq rk 'fp) (eq rk 'simd)) n (fx+ n 1))))))
+
 (def xa-be-x64-partition-ret-args (args rets valtbl gacc facc)
   (if (null args)
     (cons (reverse gacc) (reverse facc))
@@ -292,20 +301,17 @@
                      (xa-be-x64-emit-parcopy-movs movs fr st1)))
               (st3 (xa-be-x64-load-imm-typed-args imm-items loc-map vmap fr data-map st2))
               (frameless-p (xa-be-x64-fr-frameless-p fr))
-              ;; For `raw-mv` with ng >= 2, emit a read-only scratch load `(70 11 224)` (`mov r11, gs:[224]`) so
-              ;; `xa-be-x64-lv-split` marks `mv-p = t` and peephole DCE preserves `rdx`/`rcx`/`r8` at `ret` with zero TC writes.
-              (st4 (cond
-                     (no-tc-p st3)
-                     (raw-mv-p (xa-be-x64-emit (list 70 11 224) st3))
-                     (t
-                      (->> st3
-                        (xa-be-x64-emit (list 4 11 ng))
-                        (xa-be-x64-emit (list 71 216 11))
-                        (xa-be-x64-emit
-                          (if frameless-p
-                            (list 14 11 4 8)
-                            (list 14 11 5 16)))
-                        (xa-be-x64-emit (list 71 224 11)))))))
+              ;; `no-tc` and `raw-mv` omit TC writes; downstream x64 passes receive explicit `mv-ret-p` instead of a sentinel load.
+              (st4 (if (or no-tc-p raw-mv-p)
+                     st3
+                     (->> st3
+                       (xa-be-x64-emit (list 4 11 ng))
+                       (xa-be-x64-emit (list 71 216 11))
+                       (xa-be-x64-emit
+                         (if frameless-p
+                           (list 14 11 4 8)
+                           (list 14 11 5 16)))
+                       (xa-be-x64-emit (list 71 224 11))))))
          (->> st4
            (xa-be-x64-emit-prof-exit fr)
            (xa-be-x64-emit-epilogue fr)

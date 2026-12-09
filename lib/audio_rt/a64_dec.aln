@@ -1,0 +1,543 @@
+;;; audio_rt.a64_dec -- closed ARMv8-A (AArch64) instruction decoder for direct `audio_rt` objects and
+;;; section 6.5 forbidden-instruction scanner for C11 objects (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 6.5, 6.6, 7.4).
+;;; Pure (--caps none --strict-types).
+;;; Direct objects accept ONLY the exact closed allowlist emitted by `audio_rt.a64_enc`, rejecting `x18`,
+;;; CONSTRAINED UNPREDICTABLE pairs, `b.nv`, `cset al/nv`, 32-bit `WSP`, system registers outside `FPCR`/`FPSR`,
+;;; exclusive/LSE atomics, calls (`bl`/`blr`), indirect branches (`br`), and `fmin*`/`fmax*`/`frecpe`/`frsqrte`.
+(module audio_rt.a64_dec
+  (export
+    A64Insn
+    AINop AIMovImm AIAdrp AIAddSubImm AIAddSubReg AILogReg AIAndImmMask
+    AIDp2 AIBitfield AIClz AIMulAcc AIMulHiLong AICsel AICset
+    AIB AIBCond AICbz AIRet
+    AILdrStrImm AILdrStrReg AIPair AIAtomic AISysFp
+    AIFcmp AIFcsel AIFpToGpr AIVecPure AIUnknown
+    decode-a64-word decode-a64-text
+    a64-c11-word-forbidden-err a64-c11-text-forbidden-err)
+
+  (import audio_rt.a64_enc :as enc)
+
+  ;; Closed decoded instruction ADT for direct AArch64 NEON release objects.
+  ;; Register fields use `0..30`, `31 = REG-ZR`, and `32 = REG-SP` per architectural operand role.
+  (data A64Insn
+    (AINop)
+    (AIMovImm (kind i64) (sf i64) (rd i64) (imm16 i64) (hw i64))
+    (AIAdrp (rd i64) (page-delta i64))
+    (AIAddSubImm (sf i64) (op i64) (sbit i64) (rd i64) (rn i64) (imm12 i64) (sh i64))
+    (AIAddSubReg (sf i64) (op i64) (sbit i64) (rd i64) (rn i64) (rm i64) (lsl i64))
+    (AILogReg (sf i64) (opc i64) (nbit i64) (rd i64) (rn i64) (rm i64))
+    (AIAndImmMask (sf i64) (rd i64) (rn i64) (k i64))
+    (AIDp2 (sf i64) (op2 i64) (rd i64) (rn i64) (rm i64))
+    (AIBitfield (sf i64) (signed-p bool) (rd i64) (rn i64) (immr i64) (imms i64))
+    (AIClz (sf i64) (rd i64) (rn i64))
+    (AIMulAcc (sf i64) (sub-p bool) (rd i64) (rn i64) (rm i64) (ra i64))
+    (AIMulHiLong (kind i64) (rd i64) (rn i64) (rm i64))
+    (AICsel (sf i64) (rd i64) (rn i64) (rm i64) (cc i64))
+    (AICset (sf i64) (rd i64) (cc i64))
+    (AIB (word-off i64))
+    (AIBCond (cc i64) (word-off i64))
+    (AICbz (sf i64) (nz-p bool) (rt i64) (word-off i64))
+    (AIRet (rn i64))
+    (AILdrStrImm (is-load bool) (is-fp bool) (bytes i64) (rt i64) (rn i64) (byte-off i64))
+    (AILdrStrReg (is-load bool) (is-fp bool) (bytes i64) (rt i64) (rn i64) (rm i64))
+    (AIPair (is-load bool) (is-fp bool) (wb i64) (rt1 i64) (rt2 i64) (rn i64) (byte-off i64))
+    (AIAtomic (is-store bool) (rt i64) (rn i64))
+    (AISysFp (is-msr bool) (is-fpsr bool) (rt i64))
+    (AIFcmp (is-d bool) (vn i64) (vm i64))
+    (AIFcsel (is-d bool) (vd i64) (vn i64) (vm i64) (cc i64))
+    (AIFpToGpr (sf i64) (rd i64) (vn i64))
+    (AIVecPure (vd i64))
+    (AIUnknown (word i64) (reason str)))
+
+  ;; Sign-extend `bits`-wide unsigned integer `v` into a signed fixnum.
+  (def- sext ((v i64) (bits i64)) -> i64
+    (let ((sign (fxshl 1 (fx- bits 1)))
+          (span (fxshl 1 bits)))
+      (if (fx>= v sign) (fx- v span) v)))
+
+  ;; Map 5-bit architectural SP-role field `r` (`0..31`) to `REG-SP` (32) when `r == 31`.
+  (def- sp-role ((r i64)) -> i64 (if (fx= r 31) (enc/REG-SP) r))
+
+  ;; True when any of two GPR fields equals `x18`.
+  (def- has-x18-2 ((a i64) (b i64)) -> bool (or (fx= a 18) (fx= b 18)))
+
+  ;; True when any of three GPR fields equals `x18`.
+  (def- has-x18-3 ((a i64) (b i64) (c i64)) -> bool (or (fx= a 18) (fx= b 18) (fx= c 18)))
+
+  ;; True when any of four GPR fields equals `x18`.
+  (def- has-x18-4 ((a i64) (b i64) (c i64) (d i64)) -> bool
+    (or (fx= a 18) (fx= b 18) (fx= c 18) (fx= d 18)))
+
+  ;; ---- Sub-decoders by instruction family ----
+
+  ;; Decode `nop`, `mrs`/`msr` (`FPCR`/`FPSR`), and `ret`.
+  (def- dec-sys-ret ((u i64)) -> (? A64Insn)
+    (cond
+      ((fx= u 3573751839) (AINop))
+      ((fx= (fxand u 4294967264) 3577431040) ;; mrs xt, fpcr
+       (let ((rt (fxand u 31)))
+         (if (or (fx= rt 18) (fx= rt 31)) (AIUnknown u "mrs fpcr forbids x18/x31") (AISysFp nil nil rt))))
+      ((fx= (fxand u 4294967264) 3575333888) ;; msr fpcr, xt
+       (let ((rt (fxand u 31)))
+         (if (or (fx= rt 18) (fx= rt 31)) (AIUnknown u "msr fpcr forbids x18/x31") (AISysFp t nil rt))))
+      ((fx= (fxand u 4294967264) 3577431072) ;; mrs xt, fpsr
+       (let ((rt (fxand u 31)))
+         (if (or (fx= rt 18) (fx= rt 31)) (AIUnknown u "mrs fpsr forbids x18/x31") (AISysFp nil t rt))))
+      ((fx= (fxand u 4294967264) 3575333920) ;; msr fpsr, xt
+       (let ((rt (fxand u 31)))
+         (if (or (fx= rt 18) (fx= rt 31)) (AIUnknown u "msr fpsr forbids x18/x31") (AISysFp t t rt))))
+      ((fx= (fxand u 4294966303) 3596550144) ;; ret xn
+       (let ((rn (fxand (fxshr u 5) 31)))
+         (if (or (fx= rn 18) (fx= rn 31)) (AIUnknown u "ret forbids x18/x31") (AIRet rn))))
+      (t nil)))
+
+  ;; Decode branches (`b`, `b.<cc>`, `cbz`, `cbnz`; forbids `b.al`/`b.nv` and `cbz/cbnz wzr/xzr`).
+  (def- dec-branch ((u i64)) -> (? A64Insn)
+    (cond
+      ((fx= (fxand u 4227858432) 335544320) ;; b #imm26
+       (AIB (sext (fxand u 67108863) 26)))
+      ((fx= (fxand u 4278190096) 1409286144) ;; b.<cc> #imm19
+       (let ((cc (fxand u 15))
+             (wd (sext (fxand (fxshr u 5) 524287) 19)))
+         (if (fx>= cc 14) (AIUnknown u "b.al/b.nv forbidden") (AIBCond cc wd))))
+      ((fx= (fxand u 2113929216) 872415232) ;; cbz / cbnz
+       (let ((sf (fxshr u 31))
+             (nz (not (fx= (fxand (fxshr u 24) 1) 0)))
+             (wd (sext (fxand (fxshr u 5) 524287) 19))
+             (rt (fxand u 31)))
+         (if (or (fx= rt 18) (fx= rt 31)) (AIUnknown u "cbz/cbnz forbids x18/xzr") (AICbz sf nz rt wd))))
+      (t nil)))
+
+  ;; Decode immediate data-processing (`movz`/`movk`/`movn`, `adrp`, `add`/`sub` imm, `and` mask, `sbfm`/`ubfm`).
+  (def- dec-dp-imm ((u i64)) -> (? A64Insn)
+    (let ((sf (fxshr u 31))
+          (rd (fxand u 31))
+          (rn (fxand (fxshr u 5) 31)))
+      (cond
+        ;; movz / movk / movn
+        ((or (fx= (fxand u 2139095040) 1384120320)
+             (fx= (fxand u 2139095040) 1920991232)
+             (fx= (fxand u 2139095040) 310378496))
+         (let ((hw (fxand (fxshr u 21) 3))
+               (im (fxand (fxshr u 5) 65535))
+               (kd (cond ((fx= (fxand u 2139095040) 1384120320) 0)
+                         ((fx= (fxand u 2139095040) 1920991232) 1)
+                         (t 2))))
+           (cond
+             ((fx= rd 18) (AIUnknown u "movz/movk/movn forbids x18"))
+             ((and (fx= sf 0) (fx> hw 1)) (AIUnknown u "32-bit movz/movk/movn hw > 1"))
+             (t (AIMovImm kd sf rd im hw)))))
+        ;; adrp
+        ((fx= (fxand u 2667577344) 2415919104)
+         (if (or (fx= rd 18) (fx= rd 31))
+           (AIUnknown u "adrp forbids x18/x31")
+           (let* ((lo (fxand (fxshr u 29) 3))
+                  (hi (fxand (fxshr u 5) 524287))
+                  (pd (sext (fxor (fxshl hi 2) lo) 21)))
+             (AIAdrp rd pd))))
+        ;; add/adds/sub/subs imm12 (bits[28:23] == 100010 -> mask 0x1F800000)
+        ((fx= (fxand u 528482304) 285212672)
+         (let ((op (fxand (fxshr u 30) 1))
+               (sb (fxand (fxshr u 29) 1))
+               (sh (fxand (fxshr u 22) 1))
+               (im (fxand (fxshr u 10) 4095)))
+           (cond
+             ((has-x18-2 rd rn) (AIUnknown u "add/sub imm forbids x18"))
+             ((and (fx= sf 0) (or (fx= rn 31) (and (fx= sb 0) (fx= rd 31))))
+              (AIUnknown u "32-bit add/sub imm forbids WSP"))
+             (t (AIAddSubImm sf op sb (if (and (fx= sb 0) (fx= rd 31)) (enc/REG-SP) rd)
+                             (if (fx= rn 31) (enc/REG-SP) rn) im sh)))))
+        ;; and imm low-bit mask (immr == 0)
+        ((fx= (fxand u 2143223808) 301989888)
+         (let ((nb (fxand (fxshr u 22) 1))
+               (imms (fxand (fxshr u 10) 63))
+               (max-s (if (fx= sf 1) 62 30)))
+           (cond
+             ((or (has-x18-2 rd rn) (fx= rd 31)) (AIUnknown u "and-imm forbids x18/SP"))
+             ((or (not (fx= nb sf)) (fx> imms max-s)) (AIUnknown u "and-imm outside contiguous low-bit mask"))
+             (t (AIAndImmMask sf rd rn (fx+ imms 1))))))
+        ;; sbfm / ubfm
+        ((or (fx= (fxand u 2139095040) 318767104) (fx= (fxand u 2139095040) 1392508928))
+         (let ((sg (fx= (fxand u 2139095040) 318767104))
+               (nb (fxand (fxshr u 22) 1))
+               (immr (fxand (fxshr u 16) 63))
+               (imms (fxand (fxshr u 10) 63))
+               (lim (if (fx= sf 1) 63 31)))
+           (cond
+             ((has-x18-2 rd rn) (AIUnknown u "sbfm/ubfm forbids x18"))
+             ((or (not (fx= nb sf)) (fx> immr lim) (fx> imms lim)) (AIUnknown u "sbfm/ubfm N/imm out of range"))
+             (t (AIBitfield sf sg rd rn immr imms)))))
+        (t nil))))
+
+  ;; Decode register data-processing (`add/sub` reg, logic reg, dp2, `clz`, `madd/msub`, `mulhi/mull`, `csel/cset`).
+  (def- dec-dp-reg ((u i64)) -> (? A64Insn)
+    (let ((sf (fxshr u 31))
+          (rd (fxand u 31))
+          (rn (fxand (fxshr u 5) 31))
+          (rm (fxand (fxshr u 16) 31)))
+      (cond
+        ;; add/adds/sub/subs shifted reg (LSL only)
+        ((fx= (fxand u 534773760) 184549376)
+         (let ((op (fxand (fxshr u 30) 1))
+               (sb (fxand (fxshr u 29) 1))
+               (lsl (fxand (fxshr u 10) 63))
+               (lim (if (fx= sf 1) 63 31)))
+           (cond
+             ((has-x18-3 rd rn rm) (AIUnknown u "add/sub reg forbids x18"))
+             ((fx> lsl lim) (AIUnknown u "add/sub reg shift out of range"))
+             (t (AIAddSubReg sf op sb rd rn rm lsl)))))
+        ;; logical reg (and/orr/eor/orn/bic, LSL #0)
+        ((fx= (fxand u 532741120) 167772160)
+         (let ((opc (fxand (fxshr u 29) 3))
+               (nb (fxand (fxshr u 21) 1)))
+           (cond
+             ((has-x18-3 rd rn rm) (AIUnknown u "logical reg forbids x18"))
+             ((or (fx= opc 3) (and (fx= opc 2) (fx= nb 1))) (AIUnknown u "disallowed logical reg opc"))
+             (t (AILogReg sf opc nb rd rn rm)))))
+        ;; dp2: udiv(2), sdiv(3), lslv(8), lsrv(9), asrv(10)
+        ((fx= (fxand u 2145386496) 448790528)
+         (let ((op2 (fxand (fxshr u 10) 63)))
+           (cond
+             ((has-x18-3 rd rn rm) (AIUnknown u "dp2 forbids x18"))
+             ((or (fx= op2 2) (fx= op2 3) (fx= op2 8) (fx= op2 9) (fx= op2 10)) (AIDp2 sf op2 rd rn rm))
+             (t (AIUnknown u "disallowed dp2 opcode")))))
+        ;; clz
+        ((fx= (fxand u 2147482624) 1522536448)
+         (if (has-x18-2 rd rn) (AIUnknown u "clz forbids x18") (AIClz sf rd rn)))
+        ;; madd / msub
+        ((fx= (fxand u 2145386496) 452984832)
+         (let ((subp (not (fx= (fxand (fxshr u 15) 1) 0)))
+               (ra (fxand (fxshr u 10) 31)))
+           (if (has-x18-4 rd rn rm ra) (AIUnknown u "madd/msub forbids x18") (AIMulAcc sf subp rd rn rm ra))))
+        ;; smulh / umulh / smull / umull
+        ((or (fx= (fxand u 4292934656) 2604694528) (fx= (fxand u 4292934656) 2613083136)
+             (fx= (fxand u 4292934656) 2602597376) (fx= (fxand u 4292934656) 2610985984))
+         (let ((kd (cond ((fx= (fxand u 4292934656) 2604694528) 0)
+                         ((fx= (fxand u 4292934656) 2613083136) 1)
+                         ((fx= (fxand u 4292934656) 2602597376) 2)
+                         (t 3))))
+           (if (has-x18-3 rd rn rm) (AIUnknown u "mulhi/mull forbids x18") (AIMulHiLong kd rd rn rm))))
+        ;; csel
+        ((fx= (fxand u 2145389568) 444596224)
+         (let ((cc (fxand (fxshr u 12) 15)))
+           (cond
+             ((has-x18-3 rd rn rm) (AIUnknown u "csel forbids x18"))
+             ((fx> cc 14) (AIUnknown u "csel NV forbidden"))
+             (t (AICsel sf rd rn rm cc)))))
+        ;; cset (`csinc rd, zr, zr, inv(cc)`)
+        ((fx= (fxand u 2147422176) 446629856)
+         (let ((inv (fxand (fxshr u 12) 15)))
+           (cond
+             ((fx= rd 18) (AIUnknown u "cset forbids x18"))
+             ((fx> inv 13) (AIUnknown u "cset AL/NV forbidden"))
+             (t (AICset sf rd (fxxor inv 1))))))
+        (t nil))))
+
+  ;; Decode GPR/FP loads, stores, register-offset loads/stores, pairs, and `ldar w`/`stlr w`.
+  (def- dec-mem ((u i64)) -> (? A64Insn)
+    (let ((hi10 (fxand u 4290772992))
+          (hi-reg (fxand u 4292934656))
+          (rt (fxand u 31))
+          (rn-raw (fxand (fxshr u 5) 31))
+          (rm (fxand (fxshr u 16) 31))
+          (imm12 (fxand (fxshr u 10) 4095)))
+      (cond
+        ;; ldar w / stlr w (header atomics ONLY)
+        ((or (fx= (fxand u 4294966272) 2296380416) (fx= (fxand u 4294966272) 2292186112))
+         (if (has-x18-2 rt rn-raw)
+           (AIUnknown u "ldar/stlr forbids x18")
+           (AIAtomic (fx= (fxand u 4294966272) 2292186112) rt (sp-role rn-raw))))
+        ;; GPR unsigned imm loads/stores (W/X/ldrsh/strh)
+        ((or (fx= hi10 3107979264) (fx= hi10 4181721088) (fx= hi10 3103784960)
+             (fx= hi10 4177526784) (fx= hi10 2042626048) (fx= hi10 2030043136))
+         (if (has-x18-2 rt rn-raw)
+           (AIUnknown u "ldr/str imm forbids x18")
+           (let ((is-ld (or (fx= hi10 3107979264) (fx= hi10 4181721088) (fx= hi10 2042626048)))
+                 (nb (cond ((or (fx= hi10 4181721088) (fx= hi10 4177526784)) 8)
+                           ((or (fx= hi10 2042626048) (fx= hi10 2030043136)) 2)
+                           (t 4))))
+             (AILdrStrImm is-ld nil nb rt (sp-role rn-raw) (fx* imm12 nb)))))
+        ;; FP unsigned imm loads/stores (S/D/Q)
+        ((or (fx= hi10 3175088128) (fx= hi10 4248829952) (fx= hi10 1035993088)
+             (fx= hi10 3170893824) (fx= hi10 4244635648) (fx= hi10 1031798784))
+         (if (fx= rn-raw 18)
+           (AIUnknown u "ldr/str fp imm forbids x18")
+           (let ((is-ld (or (fx= hi10 3175088128) (fx= hi10 4248829952) (fx= hi10 1035993088)))
+                 (nb (cond ((or (fx= hi10 1035993088) (fx= hi10 1031798784)) 16)
+                           ((or (fx= hi10 4248829952) (fx= hi10 4244635648)) 8)
+                           (t 4))))
+             (AILdrStrImm is-ld t nb rt (sp-role rn-raw) (fx* imm12 nb)))))
+        ;; GPR register-offset loads/stores (W/X/ldrsh/strh)
+        ((or (fx= hi-reg 3093325824) (fx= hi-reg 4167067648) (fx= hi-reg 3089131520)
+             (fx= hi-reg 4162873344) (fx= hi-reg 2027972608) (fx= hi-reg 2015389696))
+         (if (has-x18-3 rt rn-raw rm)
+           (AIUnknown u "ldr/str reg forbids x18")
+           (let ((is-ld (or (fx= hi-reg 3093325824) (fx= hi-reg 4167067648) (fx= hi-reg 2027972608)))
+                 (nb (cond ((or (fx= hi-reg 4167067648) (fx= hi-reg 4162873344)) 8)
+                           ((or (fx= hi-reg 2027972608) (fx= hi-reg 2015389696)) 2)
+                           (t 4))))
+             (AILdrStrReg is-ld nil nb rt (sp-role rn-raw) rm))))
+        ;; FP register-offset loads/stores (S/D/Q)
+        ((or (fx= hi-reg 3160434688) (fx= hi-reg 4234176512) (fx= hi-reg 1021339648)
+             (fx= hi-reg 3156240384) (fx= hi-reg 4229982208) (fx= hi-reg 1017145344))
+         (if (has-x18-2 rn-raw rm)
+           (AIUnknown u "ldr/str fp reg forbids x18")
+           (let ((is-ld (or (fx= hi-reg 3160434688) (fx= hi-reg 4234176512) (fx= hi-reg 1021339648)))
+                 (nb (cond ((or (fx= hi-reg 1021339648) (fx= hi-reg 1017145344)) 16)
+                           ((or (fx= hi-reg 4234176512) (fx= hi-reg 4229982208)) 8)
+                           (t 4))))
+             (AILdrStrReg is-ld t nb rt (sp-role rn-raw) rm))))
+        ;; 64-bit GPR and D-reg pairs (`ldp`/`stp`)
+        ((or (fx= hi10 2839543808) (fx= hi10 2835349504) (fx= hi10 2843738112)
+             (fx= hi10 2831155200) (fx= hi10 1828716544) (fx= hi10 1832910848))
+         (let* ((is-fp (or (fx= hi10 1828716544) (fx= hi10 1832910848)))
+                (is-ld (or (fx= hi10 2839543808) (fx= hi10 2831155200) (fx= hi10 1832910848)))
+                (wb (cond ((fx= hi10 2843738112) 1) ((fx= hi10 2831155200) 2) (t 0)))
+                (rt2 (fxand (fxshr u 10) 31))
+                (boff (fx* (sext (fxand (fxshr u 15) 127) 7) 8))
+                (rn (sp-role rn-raw)))
+           (cond
+             ((fx= rn-raw 18) (AIUnknown u "ldp/stp forbids x18 base"))
+             ((and (not is-fp) (or (has-x18-2 rt rt2) (fx= rt 31) (fx= rt2 31)))
+              (AIUnknown u "GPR ldp/stp forbids x18/x31 transfer reg"))
+             ((and is-ld (fx= rt rt2)) (AIUnknown u "CONSTRAINED UNPREDICTABLE ldp rt1 == rt2"))
+             ((and (not (fx= wb 0)) (not (fx= rn (enc/REG-SP))) (or (fx= rn rt) (fx= rn rt2)))
+              (AIUnknown u "CONSTRAINED UNPREDICTABLE writeback ldp/stp base overlap"))
+             (t (AIPair is-ld is-fp wb rt rt2 rn boff)))))
+        (t nil))))
+
+  ;; Closed allowlist of 3-register AdvSIMD opcodes (`(u & 0xFFE0FC00)`).
+  (def- allowed-v3-base-p ((b i64)) -> bool
+    (or (fx= b 1310774272) (fx= b 1319162880) (fx= b 1847647232) (fx= b 1847655424)
+        (fx= b 1310772224) (fx= b 1310778368) (fx= b 1856037888) (fx= b 1847649280) (fx= b 1847645184)
+        (fx= b 1314968576) (fx= b 1323357184) (fx= b 1851841536) (fx= b 1851849728)
+        (fx= b 1314966528) (fx= b 1314972672) (fx= b 1860232192) (fx= b 1851843584) (fx= b 1851839488)
+        (fx= b 1310727168) (fx= b 1319115776) (fx= b 1847598080) (fx= b 1314921472)
+        (fx= b 1851792384) (fx= b 1855986688) (fx= b 1860180992)
+        (fx= b 1319142400) (fx= b 1856013312) (fx= b 1319148544) (fx= b 1319111680) (fx= b 1319119872)
+        (fx= b 1856015360) (fx= b 1319121920) (fx= b 1855992832) (fx= b 1319156736)
+        (fx= b 1314948096) (fx= b 1851819008) (fx= b 1314954240) (fx= b 1314917376) (fx= b 1314925568)
+        (fx= b 1851821056) (fx= b 1314927616) (fx= b 1851798528) (fx= b 1314962432)
+        (fx= b 1312823296) (fx= b 1312839680) (fx= b 1317017600) (fx= b 1317033984)))
+
+  ;; Closed allowlist of 2-register AdvSIMD opcodes (`(u & 0xFFFFFC00)`).
+  (def- allowed-v2-base-p ((b i64)) -> bool
+    (or (fx= b 1856108544) (fx= b 1856043008) (fx= b 1319172096)
+        (fx= b 1319221248) (fx= b 1310840832)
+        (fx= b 1860302848) (fx= b 1860237312) (fx= b 1323366400) (fx= b 1847613440)))
+
+  ;; True when 5-bit `imm5` is a valid H (`xxxx10`), S (`xxx100`), or D (`xx1000`) AdvSIMD lane specifier.
+  (def- valid-imm5-hsd ((imm5 i64)) -> bool
+    (or (fx= (fxand imm5 3) 2) (fx= (fxand imm5 7) 4) (fx= (fxand imm5 15) 8)))
+
+  ;; Decode scalar FP, FP<->GPR conversions, and AdvSIMD NEON instructions.
+  (def- dec-fp-simd ((u i64)) -> (? A64Insn)
+    (let ((rd (fxand u 31))
+          (rn (fxand (fxshr u 5) 31))
+          (rm (fxand (fxshr u 16) 31))
+          (m22 (fxand u 4294966272))
+          (m16 (fxand u 4292934656)))
+      (cond
+        ;; fcmp S/D (reg and #0.0)
+        ((or (fx= (fxand u 4292934687) 505421824) (fx= (fxand u 4292934687) 509616128))
+         (AIFcmp (fx= (fxand u 4292934687) 509616128) rn rm))
+        ((or (fx= (fxand u 4294966303) 505421832) (fx= (fxand u 4294966303) 509616136))
+         (AIFcmp (fx= (fxand u 4294966303) 509616136) rn -1))
+        ;; fcsel S/D
+        ((or (fx= (fxand u 4292873216) 505416704) (fx= (fxand u 4292873216) 509611008))
+         (let ((cc (fxand (fxshr u 12) 15)))
+           (if (fx> cc 14) (AIUnknown u "fcsel NV forbidden")
+             (AIFcsel (fx= (fxand u 4292873216) 509611008) rd rn rm cc))))
+        ;; Scalar FP -> GPR (`fmov s->w`, `fmov d->x`, `fcvtzs s/d->w`)
+        ((or (fx= m22 505806848) (fx= m22 2657484800) (fx= m22 506986496) (fx= m22 511180800))
+         (if (fx= rd 18) (AIUnknown u "fp-to-gpr forbids x18") (AIFpToGpr (if (fx= m22 2657484800) 1 0) rd rn)))
+        ;; GPR -> Scalar FP (`fmov w->s / x->d`, `scvtf`, `ucvtf`)
+        ((or (fx= m22 505872384) (fx= m22 2657550336)
+             (fx= m22 505544704) (fx= m22 2653028352) (fx= m22 509739008) (fx= m22 2657222656)
+             (fx= m22 505610240) (fx= m22 2653093888) (fx= m22 509804544) (fx= m22 2657288192))
+         (if (fx= rn 18) (AIUnknown u "gpr-to-fp forbids x18") (AIVecPure rd)))
+        ;; Scalar FP 2-op (`fmul/fdiv/fadd/fsub` S/D), 1-op (`fmov/fabs/fneg/fsqrt` S/D), `fmadd` S/D, `fcvt` S<->D
+        ((or (fx= (fxand u 4288728064) 505415680) ;; fmul/fdiv/fadd/fsub S/D (0xFFA0CC00 -> 0x1E200800)
+             (fx= (fxand u 4290673664) 505430016) ;; fmov/fabs/fneg/fsqrt S/D (0xFFBE7C00 -> 0x1E204000)
+             (fx= (fxand u 4288708608) 520093696) ;; fmadd S/D (0xFFA08000 -> 0x1F000000)
+             (fx= m22 505593856) (fx= m22 509755392))
+         (AIVecPure rd))
+        ;; NEON 3-reg / 2-reg allowlist
+        ((or (allowed-v3-base-p m16) (allowed-v2-base-p m22)) (AIVecPure rd))
+        ;; NEON `dup vd.{4s,8h,2d}, gpr` & `ins vd.{s,h,d}[lane], gpr`
+        ((or (fx= m22 1308888064) (fx= m22 1308756992) (fx= m22 1309150208))
+         (if (fx= rn 18) (AIUnknown u "vdup-gpr forbids x18") (AIVecPure rd)))
+        ((fx= (fxand u 4292934656) 1308630016) ;; ins vd.<t>[lane], gpr
+         (cond
+           ((fx= rn 18) (AIUnknown u "vins-gpr forbids x18"))
+           ((not (valid-imm5-hsd (fxand (fxshr u 16) 31))) (AIUnknown u "vins-gpr invalid imm5"))
+           (t (AIVecPure rd))))
+        ;; NEON `dup vd.<t>, vn.<t>[lane]` & `ins vd.<t>[dl], vn.<t>[sl]`
+        ((fx= (fxand u 4292934656) 1308623872)
+         (if (valid-imm5-hsd (fxand (fxshr u 16) 31)) (AIVecPure rd) (AIUnknown u "vdup-elem invalid imm5")))
+        ((fx= (fxand u 4292903936) 1845494784)
+         (if (valid-imm5-hsd (fxand (fxshr u 16) 31)) (AIVecPure rd) (AIUnknown u "vins-elem invalid imm5")))
+        ;; NEON `umov`/`smov` -> GPR (`0x0E003C00` W umov, `0x4E003C00` X umov, `0x0E002C00` W smov)
+        ((or (fx= m16 234896384) (fx= m16 1308638208) (fx= m16 234892288))
+         (let ((imm5 (fxand (fxshr u 16) 31)))
+           (cond
+             ((fx= rd 18) (AIUnknown u "vumov/vsmov forbids x18"))
+             ((not (valid-imm5-hsd imm5)) (AIUnknown u "vumov/vsmov invalid imm5"))
+             (t (AIFpToGpr (if (fx= m16 1308638208) 1 0) rd rn)))))
+        (t nil))))
+
+  ;; Decode one 32-bit AArch64 instruction word against the closed allowlist of `audio_rt.a64_enc`.
+  (def decode-a64-word ((w i64)) -> A64Insn
+    (let* ((u (fxand w 4294967295))
+           (fe (enc/a64-insn-forbidden-err u)))
+      (if (not (null fe))
+        (AIUnknown u fe)
+        (or (dec-sys-ret u)
+            (dec-branch u)
+            (dec-dp-imm u)
+            (dec-dp-reg u)
+            (dec-mem u)
+            (dec-fp-simd u)
+            (AIUnknown u "instruction outside closed AArch64 allowlist")))))
+
+  ;; Read 32-bit LE word at offset `off` in `bs`.
+  (def- rd-u32 ((bs str) (off i64)) -> i64
+    (fxor (byte bs off)
+          (fxor (fxshl (byte bs (fx+ off 1)) 8)
+                (fxor (fxshl (byte bs (fx+ off 2)) 16)
+                      (fxshl (byte bs (fx+ off 3)) 24)))))
+
+  ;; Decode all 4-byte instructions in `text` into a vector of `A64Insn`.
+  (def- decode-loop ((text str) (i i64) (n i64) (v (vec A64Insn))) -> (vec A64Insn)
+    (if (fx>= i n) v
+      (decode-loop text (fx+ i 1) n (vec-set v i (decode-a64-word (rd-u32 text (fx* i 4)))))))
+
+  ;; Decode 4-byte-aligned AArch64 code slice `text` into an indexed vector of `A64Insn`.
+  (def decode-a64-text ((text str)) -> (vec A64Insn)
+    (let ((n (fxshr (len text) 2)))
+      (decode-loop text 0 n (vec-make n (AINop)))))
+
+  ;; ---- Section 6.5 forbidden-instruction scanner for Clang-compiled C11 AArch64 objects ----
+
+  ;; True when `u` is one of the 4 permitted `mrs`/`msr` instructions on `FPCR` or `FPSR` (excluding `x18`/`x31`).
+  (def- allowed-fp-sysreg-p ((u i64)) -> bool
+    (let ((hi (fxand u 4294967264))
+          (rt (fxand u 31)))
+      (and (not (fx= rt 18)) (not (fx= rt 31))
+           (or (fx= hi 3577431040) (fx= hi 3575333888) (fx= hi 3577431072) (fx= hi 3575333920)))))
+
+  ;; True when `u` is a permitted `ldar`/`stlr` or ARMv8.3 `ldapr` acquire/release load/store (excluding `x18`).
+  (def- allowed-c11-acqrel-p ((u i64)) -> bool
+    (let ((hi (fxand u 3221224448)) ;; 0xBFFFFC00 (bit 30 = size 0=W, 1=X)
+          (rt (fxand u 31))
+          (rn (fxand (fxshr u 5) 31)))
+      (and (not (has-x18-2 rt rn))
+           (or (fx= hi 2296380416) (fx= hi 2292186112) (fx= hi 3099574272)))))
+
+  ;; Check common GPR operand fields of C11 Clang AArch64 instructions for forbidden `x18`.
+  (def- c11-uses-x18-p ((u i64)) -> bool
+    (let ((op0 (fxand (fxshr u 25) 15))
+          (rd (fxand u 31))
+          (rn (fxand (fxshr u 5) 31))
+          (rm (fxand (fxshr u 16) 31)))
+      (cond
+        ;; Data processing immediate (`op0` in 8..9): `adr`/`adrp` (bits[28:24] 10000), `add/sub imm`, `logical imm`,
+        ;; `mov wide`, `bitfield`, `extract`. Note `adr`/`adrp` & `mov wide` have no `rn`!
+        ((or (fx= op0 8) (fx= op0 9))
+         (let ((k (fxand (fxshr u 23) 7)))
+           (cond
+             ((or (fx= k 0) (fx= k 1) (fx= k 5)) (fx= rd 18))
+             (t (has-x18-2 rd rn)))))
+        ;; Branches (`op0` in 10..11): `cbz/cbnz/tbz/tbnz` use `rt=rd`; `br/blr/ret` use `rn`.
+        ((or (fx= op0 10) (fx= op0 11))
+         (cond
+           ((or (fx= (fxand u 2113929216) 872415232) (fx= (fxand u 2113929216) 905969664)) (fx= rd 18))
+           ((fx= (fxand u 4261412864) 3590324224) (fx= rn 18)) ;; unconditional branch reg
+           (t nil)))
+        ;; Loads & Stores (`op0` in {4, 6, 12, 14}): check base `rn`, transfer regs, AdvSIMD ld/st1..4, ldapur/stlur, acq/rel
+        ((or (fx= op0 4) (fx= op0 6) (fx= op0 12) (fx= op0 14))
+         (let ((vbit (fxand (fxshr u 26) 1)))
+           (cond
+             ;; AdvSIMD structure load/store (`ld1..ld4` / `st1..st4`, `(u & 0xBF000000) == 0x0C000000`)
+             ((fx= (fxand u 3204448256) 201326592)
+              (let ((post-reg (and (fx= (fxand (fxshr u 23) 1) 1) (not (fx= rm 31)))))
+                (or (fx= rn 18) (and post-reg (fx= rm 18)))))
+             ;; `ldapur`/`stlur` (`(u & 0x3F200C00) == 0x19000000`)
+             ((fx= (fxand u 1059064832) 419430400) (has-x18-2 rd rn))
+             ;; `ldar`/`stlr`/`ldapr` (`(u & 0x3F000000) == 0x08000000` or `ldapr`)
+             ((or (fx= (fxand u 1056964608) 134217728) (fx= (fxand u 3221224448) 3099574272))
+              (has-x18-2 rd rn))
+             ;; Load literal (`0x18000000` / `0x58000000` / `0x98000000`, V=0): only `rt`
+             ((and (fx= vbit 0) (fx= (fxand u 989855744) 402653184)) (fx= rd 18))
+             ;; Load/store pair (`(u & 0x3A000000) == 0x28000000`): base `rn`, and if V=0 also `rt1`/`rt2`
+             ((fx= (fxand u 973078528) 671088640)
+              (if (fx= vbit 1) (fx= rn 18) (has-x18-3 rd rn (fxand (fxshr u 10) 31))))
+             ;; Single load/store reg/imm (`(u & 0x3B000000) == 0x38000000` or `0x39000000`)
+             ((fx= (fxand u 989855744) 939524096)
+              (let ((is-reg (and (fx= (fxand (fxshr u 24) 1) 0) (fx= (fxand (fxshr u 21) 1) 1)
+                                 (fx= (fxand (fxshr u 10) 3) 2))))
+                (cond
+                  ((and (fx= vbit 1) is-reg) (has-x18-2 rn rm))
+                  ((fx= vbit 1) (fx= rn 18))
+                  (is-reg (has-x18-3 rd rn rm))
+                  (t (has-x18-2 rd rn)))))
+             (t nil))))
+        ;; Data processing register (`op0` in {5, 13}): exclude immediate `ccmp`/`ccmn` (`imm5` in bits 20:16) and `dp1`
+        ((or (fx= op0 5) (fx= op0 13))
+         (cond
+           ((fx= (fxand u 534775808) 440403968) (fx= rn 18)) ;; ccmp/ccmn imm (0x1FE00800 -> 0x1A400800)
+           ((fx= (fxand u 1608515584) 1522532352) (has-x18-2 rd rn)) ;; dp1 (0x5FE00000 -> 0x5AC00000)
+           ((fx= (fxand u 520093696) 452984832) (has-x18-4 rd rn rm (fxand (fxshr u 10) 31))) ;; 3-src
+           (t (has-x18-3 rd rn rm))))
+        ;; FP/SIMD GPR transfers (`op0` in {7, 15}): full ARMv8 FP<->int conversions/fmov + AdvSIMD dup/ins/umov/smov
+        ((or (fx= op0 7) (fx= op0 15))
+         (cond
+           ;; Conversion between FP and integer (including `fcvtzs/u`, `fcvtas/u`, `fcvtns/u`, `scvtf`, `ucvtf`, `fmov` & `v.d[1]`):
+           ;; `(u & 0x5F20FC00) == 0x1E200000`
+           ((fx= (fxand u 1595997184) 505413632)
+            (let ((opc (fxand (fxshr u 16) 7)))
+              (if (or (fx= opc 2) (fx= opc 3) (fx= opc 7)) (fx= rn 18) (fx= rd 18))))
+           ;; AdvSIMD `dup gpr` / `ins gpr` (`(u & 0xBF20EC00) == 0x0E000C00`)
+           ((fx= (fxand u 3206573056) 234884096) (fx= rn 18))
+           ;; AdvSIMD `umov` / `smov` (`(u & 0xBF20EC00) == 0x0E002C00`)
+           ((fx= (fxand u 3206573056) 234892288) (fx= rd 18))
+           (t nil)))
+        (t nil))))
+
+  ;; Check one 32-bit word of a Clang-compiled C11 AArch64 release object against section 6.5 forbidden classes.
+  (def a64-c11-word-forbidden-err ((w i64)) -> (? str)
+    (let* ((u (fxand w 4294967295))
+           (fe (enc/a64-insn-forbidden-err u)))
+      (cond
+        ((not (null fe)) fe)
+        ;; System-register `mrs`/`msr` (reg/imm) and `SYS`/`SYSL` (`dc`/`ic`/`at`/`tlbi`, 0xD5080000..0xD50FFFFF)
+        ((and (or (fx= (fxand u 4291821568) 3574595584) ;; msr/mrs reg: 0xD5100000 / 0xD5300000
+                  (fx= (fxand u 4294443039) 3573563423) ;; msr pstate imm: 0xD500401F
+                  (fx= (fxand u 4292345856) 3574071296)) ;; SYS/SYSL (`dc`/`ic`/etc.): 0xFFD80000 -> 0xD5080000
+              (not (allowed-fp-sysreg-p u)))
+         "forbidden system-register or SYS/SYSL instruction outside FPCR/FPSR")
+        ;; Exception return `eret` (`0xD69F03E0` mask `0xFFFFFC1F`)
+        ((fx= (fxand u 4294966303) 3600745440) "forbidden eret instruction")
+        ;; Indirect call `blr` (`0xD63F0000`, mask `0xFFFFFC1F`; `br` jump-table branches from Clang C11 switches are permitted unless `rn == x18`)
+        ((fx= (fxand u 4294966303) 3594452992) "forbidden indirect call blr")
+        ;; Load/store exclusive & compare-and-swap (`(u & 0x3F000000) == 0x08000000`) except `ldar`/`stlr`
+        ((and (fx= (fxand u 1056964608) 134217728) (not (allowed-c11-acqrel-p u)))
+         "forbidden exclusive/CAS atomic instruction")
+        ;; LSE RMW atomics (`ldadd`/`swp`/`ldclr`/`ldeor`/`ldset`/`ldsmax`/`ldsmin`/`ldumax`/`ldumin`), excluding `ldapr`
+        ((and (fx= (fxand u 1059064832) 941621248) (not (allowed-c11-acqrel-p u)))
+         "forbidden LSE atomic instruction")
+        ;; Forbidden platform register `x18`
+        ((c11-uses-x18-p u) "forbidden use of platform register x18")
+        (t nil))))
+
+  ;; Scan all 4-byte instructions of a C11 AArch64 `.text` section for section 6.5 forbidden instructions.
+  (def- scan-c11-loop ((text str) (off i64) (n i64)) -> (? str)
+    (if (fx>= off n) nil
+      (let ((e (a64-c11-word-forbidden-err (rd-u32 text off))))
+        (if (not (null e)) (cat e " at .text+" (str off)) (scan-c11-loop text (fx+ off 4) n)))))
+
+  ;; Validate C11 AArch64 `.text` bytes against section 6.5 forbidden instructions and `x18`.
+  (def a64-c11-text-forbidden-err ((text str)) -> (? str)
+    (if (not (fx= (fxand (len text) 3) 0))
+      "text length not 4-byte aligned"
+      (scan-c11-loop text 0 (len text)))))

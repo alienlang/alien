@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 264 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 265 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6979,8 +6979,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Verify user AIR before emitting Wasm. Lowering marks modules with validated extern-c imports privileged for FFI.
-[[nodiscard]] AlVal xa_be_wasm_compile_mod(auto cmod, auto lmod, auto top_fn, auto fn_lbl_map, auto data_map, auto lib_p, auto lib_pfx, auto exps, auto exts, auto tgt_desc, auto nursery_bytes) {
+/// Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`).
+/// Lowering marks modules with validated extern-c imports privileged for FFI.
+[[nodiscard]] AlVal xa_be_wasm_compile_mod_opts(auto cmod, auto lmod, auto top_fn, auto fn_lbl_map, auto data_map, auto lib_p, auto lib_pfx, auto exps, auto exts, auto tgt_desc, auto nursery_bytes, auto shake_p) {
   const auto ffi_priv_p = al_and(
     al_is_pair(exts),
     [&]() -> AlVal {
@@ -6998,7 +6999,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   const auto td = tgt_desc;
   const auto wasi = xa_tgt_wasi_p(td);
   const auto has_ffi = ((!al_is_null(exps)) || (!al_is_null(exts)));
-  const auto lmod1 = xa_be_wasm_shake_user_lmod(lmod, cmod, top_fn, fn_lbl_map, lib_p, exps);
+  const auto lmod1 = al_if(al_truthy(shake_p), [&]() { return xa_be_wasm_shake_user_lmod(lmod, cmod, top_fn, fn_lbl_map, lib_p, exps); }, [&]() { return lmod; });
   const auto bclo_tbl = xa_air_rt_bclo_table();
   const auto bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod1, cmod);
   const auto bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, nullptr);
@@ -7148,7 +7149,17 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   const auto gen_names = xa_be_wasm_rec_names(xa_append_fast(gens, helpers), nullptr);
   const auto exports0 = al_cons(al_list("memory", int64_t{2}, int64_t{0}), xa_be_wasm_exports_for(gen_names, al_fx_add(gen_base, int64_t{2}), nullptr));
   const auto exp_fidxs = xa_be_wasm_export_fidxs(exports0, nullptr);
-  const auto dl = xa_be_wasm_layout_data_shaken(pre_recs, nimp, exp_fidxs, bclo_refs1, mc3);
+  const auto root_fidxs = [&]() -> AlVal {
+    if (al_truthy(shake_p)) {
+      return exp_fidxs;
+    } else {
+      return xa_append_fast(
+        exp_fidxs,
+        xa_be_wasm_iota_from(al_tail(r0), al_fx_sub(al_tail(r1), al_tail(r0)), nullptr)
+      );
+    }
+  }();
+  const auto dl = xa_be_wasm_layout_data_shaken(pre_recs, nimp, root_fidxs, bclo_refs1, mc3);
   const auto segs = al_nth(int64_t{0}, dl);
   const auto amap = al_nth(int64_t{1}, dl);
   const auto ffi_base = al_nth(int64_t{2}, dl);
@@ -7178,7 +7189,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   const auto imp_mem = al_nth(int64_t{2}, mplan);
   const auto nthunk = al_get(mc6, "nthunk");
   const auto tslots = xa_be_wasm_iota_from(thunk_base, nthunk, nullptr);
-  const auto shk = xa_obj_wasm_pp_shake(al_nth(int64_t{0}, fin), nimp, xa_append_fast(tslots, exp_fidxs));
+  const auto shk = xa_obj_wasm_pp_shake(al_nth(int64_t{0}, fin), nimp, xa_append_fast(tslots, root_fidxs));
   const auto remap = al_tail(shk);
   const auto exports = xa_be_wasm_remap_exports(exports0, remap, nullptr);
   const auto types = xa_obj_wasm_pp_types(al_reverse(al_get(mc6, "typelist")), al_head(imp_r), al_head(shk));
@@ -7214,6 +7225,24 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     }())
   );
   return xa_obj_wasm_emit(spec);
+}
+
+/// Default-shaking wrapper over `xa-be-wasm-compile-mod-opts` for existing callers.
+[[nodiscard]] AlVal xa_be_wasm_compile_mod(auto cmod, auto lmod, auto top_fn, auto fn_lbl_map, auto data_map, auto lib_p, auto lib_pfx, auto exps, auto exts, auto tgt_desc, auto nursery_bytes) {
+  return xa_be_wasm_compile_mod_opts(
+    cmod,
+    lmod,
+    top_fn,
+    fn_lbl_map,
+    data_map,
+    lib_p,
+    lib_pfx,
+    exps,
+    exts,
+    tgt_desc,
+    nursery_bytes,
+    true
+  );
 }
 
 /// Encoder import entries with interned type indices.

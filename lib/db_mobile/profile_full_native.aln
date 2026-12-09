@@ -1,0 +1,25 @@
+;;; AlienDB Mobile `full` profile entry module for native iOS/Android/Linux (--lib) via serve-loop contingency.
+;;; Links core + instant search + local vector sidecar and exports adm_serve_loop + adm_profile_level.
+(import db_mobile.proto :as pr)
+(import db_mobile.step_codec :as sc)
+(import db_mobile.step_full :as fstep)
+(import db_mobile.ffi_serve_native :as srv)
+
+;; Initialize one FullState handle payload for the native serve loop.
+(def- full-init-cb () -> fstep/FullState
+  (fstep/full-state-new (pr/ADMP-MAX-HEAP-BYTES)))
+
+;; Step callback bridging FullState to full-step-raw.
+(def- full-step-cb ((st fstep/FullState) (raw str)) -> (pair fstep/FullState (pair str bool))
+  (let ((out (fstep/full-step-raw st raw)))
+    (cons (fstep/fullstepout-state out) (cons (fstep/fullstepout-resp out) (fstep/fullstepout-poisoned out)))))
+
+;; Return the compiled profile level (3 = full).
+(def adm-profile-level () -> i64 (sc/PROFILE-FULL))
+
+;; Run the blocking command serve loop on the dedicated DB thread until ADM-CMD-SHUTDOWN.
+(def adm-serve-loop ((ctx int)) -> i64 !ffi
+  (srv/native-adm-serve-loop ctx full-init-cb full-step-cb))
+
+(export-c "adm_profile_level" adm-profile-level () -> i64)
+(export-c "adm_serve_loop" adm-serve-loop ((ctx c-ptr)) -> i64)

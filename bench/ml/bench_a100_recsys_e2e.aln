@@ -1,0 +1,410 @@
+;;; bench/ml/bench_a100_recsys_e2e.aln -- Reproducible End-to-End 4-Kernel Fused
+;;; RecSys Multi-Task Ranking Benchmark (Serving Inference p50/p99 QPS + Full Train Step)
+;;; composing ml.cuda_ple + ml.cuda_recsys_cross + ml.cuda_listwise_attn + ml.cuda_recsys_loss
+;;; inside a single PLAN_CREATE CUDA Graph.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_ple :as ple)
+(import ml.cuda_recsys_cross :as rc)
+(import ml.cuda_listwise_attn :as la)
+(import ml.cuda_recsys_loss :as rl)
+
+(def- unwrap ((lbl str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat lbl ": " (format-sexp r)))))
+
+(def- arg-get ((args (list str)) (key str) (dflt str)) -> str
+  (cond ((null args) dflt)
+        ((and (equal (car args) key) (not (null (cdr args)))) (cadr args))
+        (t (arg-get (cdr args) key dflt))))
+
+(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
+  (let* ((kl (rt/rt-kernel-list sess))
+         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
+    (if (fx> dhit 0) (cons 'ok dhit)
+      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
+        (if (eq (car ra) 'err) ra
+          (let* ((sra (str (cdr ra))) (sp (s/index-of sra " "))
+                 (bid (sub sra 0 sp)) (path (sub sra (fx+ sp 1) (len sra)))
+                 (_w (write-file path ptx)))
+            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
+
+(def- load-ple-ks! ((sess rt/RtSession) (ks (list ple/PleKSpec)) (acc (map str i64))) -> (map str i64) (!io !fs !net !try)
+  (if (null ks) acc
+    (let* ((k (car ks)) (nm (ple/plekspec-name k))
+           (kid (unwrap nm (load-ptx! sess nm (ple/plekspec-ptx k) (ple/plekspec-threads k)))))
+      (load-ple-ks! sess (cdr ks) (put acc nm kid)))))
+
+(def- load-rc-ks! ((sess rt/RtSession) (ks (list rc/RcKSpec)) (acc (map str i64))) -> (map str i64) (!io !fs !net !try)
+  (if (null ks) acc
+    (let* ((k (car ks)) (nm (rc/rckspec-name k))
+           (kid (unwrap nm (load-ptx! sess nm (rc/rckspec-ptx k) (rc/rckspec-threads k)))))
+      (load-rc-ks! sess (cdr ks) (put acc nm kid)))))
+
+(def- load-la-ks! ((sess rt/RtSession) (ks (list la/ListwiseAttnKSpec)) (acc (map str i64))) -> (map str i64) (!io !fs !net !try)
+  (if (null ks) acc
+    (let* ((k (car ks)) (nm (la/listwiseattnkspec-name k))
+           (kid (unwrap nm (load-ptx! sess nm (la/listwiseattnkspec-ptx k) (la/listwiseattnkspec-threads k)))))
+      (load-la-ks! sess (cdr ks) (put acc nm kid)))))
+
+(def- load-rl-ks! ((sess rt/RtSession) (ks (list rl/RlKSpec)) (acc (map str i64))) -> (map str i64) (!io !fs !net !try)
+  (if (null ks) acc
+    (let* ((k (car ks)) (nm (rl/rlkspec-name k))
+           (kid (unwrap nm (load-ptx! sess nm (rl/rlkspec-ptx k) (rl/rlkspec-threads k)))))
+      (load-rl-ks! sess (cdr ks) (put acc nm kid)))))
+
+;; Token-level PLAN_CREATE register rebasing: shifts local `r:<k>` (only when k >= 0 and NOT from an
+;; upstream external ref already encoded as `e:<k>`) by +offset, then unescapes `e:<k>` -> `r:<k>`.
+(def- split-spaces ((s-in str) (pos i64) (acc (list str))) -> (list str)
+  (let* ((n (len s-in)))
+    (if (fx>= pos n) (reverse acc)
+      (let ((sp (s/index-of (sub s-in pos n) " ")))
+        (if (fx< sp 0) (reverse (cons (sub s-in pos n) acc))
+          (split-spaces s-in (fx+ (fx+ pos sp) 1) (cons (sub s-in pos (fx+ pos sp)) acc)))))))
+
+(def- parse-uint ((s-in str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((ch (char-code (sub s-in i (fx+ i 1)))))
+      (if (and (fx>= ch 48) (fx<= ch 57))
+        (parse-uint s-in (fx+ i 1) n (fx+ (fx* acc 10) (fx- ch 48)))
+        (error (cat "parse-uint: " s-in))))))
+
+(def- parse-int-strict ((s-in str)) -> i64
+  (parse-uint s-in 0 (len s-in) 0))
+
+(def- shift-tok ((tok str) (off i64)) -> str
+  (let ((n (len tok)))
+    (cond
+      ((and (fx> n 2) (equal (sub tok 0 2) "r:"))
+       (let* ((rest (sub tok 2 n))
+              (c2 (s/index-of rest ":")))
+         (if (fx< c2 0)
+           (cat "r:" (str (fx+ (parse-int-strict rest) off)))
+           ;; `r:<dt>:<ref>` where <ref> is `r:<k>` or `e:<k>` or `p:<k>`
+           (let* ((dt-part (sub tok 0 (fx+ c2 3)))
+                  (ref-part (sub rest (fx+ c2 1) (len rest))))
+             (cat dt-part (shift-tok ref-part off))))))
+      ((and (fx> n 2) (equal (sub tok 0 2) "w:"))
+       (let* ((rest (sub tok 2 n)) (c2 (s/index-of rest ":")))
+         (if (fx< c2 0) tok
+           (cat (sub tok 0 (fx+ c2 3)) (shift-tok (sub rest (fx+ c2 1) (len rest)) off)))))
+      ((and (fx> n 2) (equal (sub tok 0 2) "e:"))
+       (cat "r:" (sub tok 2 n)))
+      (t tok))))
+
+(def- shift-toks ((ts (list str)) (off i64) (acc (list str))) -> (list str)
+  (if (null ts) (reverse acc)
+    (shift-toks (cdr ts) off (cons (shift-tok (car ts) off) acc))))
+
+(def- rebase-lines ((ls (list str)) (off i64) (acc (list str))) -> (list str)
+  (if (null ls) (reverse acc)
+    (let ((line (string-join (shift-toks (split-spaces (car ls) 0 nil) off nil) " ")))
+      (rebase-lines (cdr ls) off (cons line acc)))))
+
+(def- shift-tok-split ((tok str) (split-k i64) (fwd-off i64) (bwd-off i64)) -> str
+  (let ((n (len tok)))
+    (cond
+      ((and (fx> n 2) (equal (sub tok 0 2) "r:"))
+       (let* ((rest (sub tok 2 n))
+              (c2 (s/index-of rest ":")))
+         (if (fx< c2 0)
+           (let ((idx (parse-int-strict rest)))
+             (cat "r:" (str (if (fx< idx split-k) (fx+ fwd-off idx) (fx+ bwd-off (fx- idx split-k))))))
+           (let* ((dt-part (sub tok 0 (fx+ c2 3)))
+                  (ref-part (sub rest (fx+ c2 1) (len rest))))
+             (cat dt-part (shift-tok-split ref-part split-k fwd-off bwd-off))))))
+      ((and (fx> n 2) (equal (sub tok 0 2) "w:"))
+       (let* ((rest (sub tok 2 n)) (c2 (s/index-of rest ":")))
+         (if (fx< c2 0) tok
+           (cat (sub tok 0 (fx+ c2 3)) (shift-tok-split (sub rest (fx+ c2 1) (len rest)) split-k fwd-off bwd-off)))))
+      ((and (fx> n 2) (equal (sub tok 0 2) "e:"))
+       (cat "r:" (sub tok 2 n)))
+      (t tok))))
+
+(def- shift-toks-split ((ts (list str)) (sk i64) (fo i64) (bo i64) (acc (list str))) -> (list str)
+  (if (null ts) (reverse acc)
+    (shift-toks-split (cdr ts) sk fo bo (cons (shift-tok-split (car ts) sk fo bo) acc))))
+
+(def- drop-n ((ls (list str)) (k i64)) -> (list str)
+  (if (or (null ls) (fx<= k 0)) ls (drop-n (cdr ls) (fx- k 1))))
+
+(def- rebase-tail ((ls (list str)) (sk i64) (fo i64) (bo i64) (acc (list str))) -> (list str)
+  (if (null ls) (reverse acc)
+    (let ((line (string-join (shift-toks-split (split-spaces (car ls) 0 nil) sk fo bo nil) " ")))
+      (rebase-tail (cdr ls) sk fo bo (cons line acc)))))
+
+(def- eref ((reg i64)) -> str (cat "e:" (str reg)))
+(def- rref ((reg i64)) -> str (cat "r:" (str reg)))
+
+(def- mk-dev! ((sess rt/RtSession) (dt sym) (n i64) (val f64)) -> i64 (!io !fs !net !try)
+  (unwrap "fill" (rt/rt-fill sess dt n val)))
+
+(def- fill-ple-idx ((dst !i32-vec) (i i64) (n i64) (d-raw i64)) -> i32-vec
+  (if (fx>= i n) dst (fill-ple-idx (i32-vec-set dst i (fxmod i d-raw)) (fx+ i 1) n d-raw)))
+
+(def- fill-varlen-mask ((dst !f32-vec) (b i64) (lk i64) (bi i64) (ki i64)) -> f32-vec
+  (cond
+    ((fx>= bi b) dst)
+    ((fx>= ki lk) (fill-varlen-mask dst b lk (fx+ bi 1) 0))
+    (t
+     (let* ((valid-k (fx+ (fx/ lk 4) (fxmod (fx* bi 17) (fx+ (fx/ (fx* lk 3) 4) 1))))
+            (v (if (fx< ki valid-k) 1.0 0.0)))
+       (fill-varlen-mask (f32-vec-set dst (fx+ (fx* bi lk) ki) v) b lk bi (fx+ ki 1))))))
+
+(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (progn (unwrap "f" (rt/rt-free sess (car hs))) (free-hs! sess (cdr hs)))))
+
+(def- run-iters! ((sess rt/RtSession) (pid i64) (in-hs (list i64)) (prev (list i64)) (i i64) (n i64)) -> (list i64) (!io !net !try)
+  (if (fx>= i n) prev
+    (run-iters! sess pid in-hs (unwrap "run" (rt/rt-plan-run sess pid in-hs prev)) (fx+ i 1) n)))
+
+(def- sample-latencies! ((sess rt/RtSession) (pid i64) (in-hs (list i64)) (prev (list i64))
+                         (i i64) (n i64) (acc !f64-vec)) -> (pair (list i64) f64-vec) (!io !net !try)
+  (if (fx>= i n) (cons prev acc)
+    (let* ((t0 (sys-time-ns))
+           (out (unwrap "run" (rt/rt-plan-run sess pid in-hs prev)))
+           (_sy (unwrap "sy" (rt/rt-sync sess)))
+           (t1 (sys-time-ns))
+           (us (f64/ (f64 (fx- t1 t0)) 1000.0)))
+      (sample-latencies! sess pid in-hs out (fx+ i 1) n (f64-vec-set acc i us)))))
+
+;; Simple insertion sort for small N (~100-200) latency samples to extract exact p50 / p99.
+(def- insert-sorted ((v f64) (xs (list f64))) -> (list f64)
+  (cond
+    ((null xs) (list v))
+    ((f64< v (car xs)) (cons v xs))
+    (t (cons (car xs) (insert-sorted v (cdr xs))))))
+
+(def- vec-to-sorted ((a f64-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) acc (vec-to-sorted a (fx+ i 1) n (insert-sorted (f64-vec-ref a i) acc))))
+
+(def- list-nth-f64 ((xs (list f64)) (k i64)) -> f64
+  (if (fx<= k 0) (car xs) (list-nth-f64 (cdr xs) (fx- k 1))))
+
+;; Builds and benchmarks fused E2E Serving Inference (PLE -> 2L SiLU DCN-V2 -> Q/K/V -> Listwise Attn -> Head -> Logits).
+(def- bench-serve! ((sess rt/RtSession) (cell str) (b-req i64) (l-seq i64) (iters i64)) -> str (!io !fs !net !try)
+  (let* ((n (fx* b-req l-seq))
+         (d-raw 48) (d-ple 384) (rank 64) (n-heads 4) (dh 64) (d-attn 256) (nt 8)
+         ;; Configs
+         (c-ple (ple/make-plecudacfg 'bf16 n d-raw d-ple nil 897988541))
+         (c-dcn (rc/make-rcdcnlrcfg 'bf16 'none n d-ple rank 2))
+         (c-la  (la/lw-attn-cfg 'bf16 'f32 'blhd b-req n-heads l-seq l-seq dh))
+         ;; Load kernels
+         (k-ple (load-ple-ks! sess (ple/ple-fwd-kernels-for "sm_80" c-ple) (map)))
+         (k-dcn (load-rc-ks! sess (rc/rc-dcn-lr-fwd-kernels-for "sm_80" c-dcn) (map)))
+         (k-la  (load-la-ks! sess (la/lw-attn-fwd-kernels-for "sm_80" c-la) (map)))
+         ;; Inputs p:0..p:14:
+         ;; 0:raw_x 1:col_idx 2:lo 3:iw 4:u0 5:v0 6:b0 7:u1 8:v1 9:b1 10:wq 11:wk 12:wv 13:mask 14:w_head
+         (p-ple (ple/ple-fwd-plan-build c-ple k-ple
+                  (put (put (put (put (map) "x" "p:0") "col_idx" "p:1") "bin_lo" "p:2") "bin_inv_w" "p:3")))
+         (l0 (ple/pleplan-lines p-ple))
+         (o-ple (at (ple/pleplan-out-regs p-ple) 0))
+         (off1 (length l0))
+         (p-dcn (rc/rc-dcn-lr-fwd-plan-build c-dcn
+                  (put (put (put (put (put (put (put (map) "x0" (eref o-ple))
+                    "l0_u" "p:4") "l0_v" "p:5") "l0_b" "p:6") "l1_u" "p:7") "l1_v" "p:8") "l1_b" "p:9") k-dcn))
+         (l1 (rebase-lines (rc/rcplan-lines p-dcn) off1 nil))
+         (o-dcn (fx+ off1 (at (rc/rcplan-out-regs p-dcn) 0)))
+         (off2 (fx+ off1 (length l1)))
+         ;; Q, K, V projections [N, 384] @ [384, 256] -> [N, 256] (which is [B, L, H, Dh] in blhd layout!)
+         (l2 (list (cat "LT_GEMM none " (rref o-dcn) " p:10 none " (str n) " " (str d-attn) " " (str d-ple) " 0 0")
+                   (cat "LT_GEMM none " (rref o-dcn) " p:11 none " (str n) " " (str d-attn) " " (str d-ple) " 0 0")
+                   (cat "LT_GEMM none " (rref o-dcn) " p:12 none " (str n) " " (str d-attn) " " (str d-ple) " 0 0")))
+         (rq off2) (rk (fx+ off2 1)) (rv (fx+ off2 2))
+         (off3 (fx+ off2 3))
+         (p-la (la/lw-attn-fwd-plan-build c-la k-la
+                 (put (put (put (put (map) "q" (eref rq)) "k" (eref rk)) "v" (eref rv)) "mask" "p:13")))
+         (l3 (rebase-lines (la/listwiseattnplan-lines p-la) off3 nil))
+         (o-la (fx+ off3 (at (la/listwiseattnplan-out-regs p-la) 0)))
+         (off4 (fx+ off3 (length l3)))
+         ;; Head projection [N, 256] @ [256, 7] -> logits [N, 7]
+         (l4 (list (cat "LT_GEMM none " (rref o-la) " p:14 none " (str n) " " (str nt) " " (str d-attn) " 0 0")))
+         (o-log off4)
+         (all-lines (append l0 (append l1 (append l2 (append l3 l4)))))
+         (t-c0 (sys-time-ns))
+         (pid (unwrap "pcreate" (rt/rt-plan-create sess 15 (list o-log) all-lines)))
+         (t-c1 (sys-time-ns))
+         ;; Allocate device tensors
+         (hx (mk-dev! sess 'bf16 (fx* n d-raw) 0.5))
+         (hci (unwrap "ci" (rt/rt-upload-i32 sess (let (((d !i32-vec) (i32-vec-make d-ple 0))) (fill-ple-idx d 0 d-ple d-raw)))))
+         (hlo (mk-dev! sess 'f32 d-ple 0.0))
+         (hiw (mk-dev! sess 'f32 d-ple 1.0))
+         (hu0 (mk-dev! sess 'bf16 (fx* d-ple rank) 0.02))
+         (hv0 (mk-dev! sess 'bf16 (fx* rank d-ple) 0.02))
+         (hb0 (mk-dev! sess 'bf16 d-ple 0.0))
+         (hu1 (mk-dev! sess 'bf16 (fx* d-ple rank) 0.02))
+         (hv1 (mk-dev! sess 'bf16 (fx* rank d-ple) 0.02))
+         (hb1 (mk-dev! sess 'bf16 d-ple 0.0))
+         (hwq (mk-dev! sess 'bf16 (fx* d-ple d-attn) 0.02))
+         (hwk (mk-dev! sess 'bf16 (fx* d-ple d-attn) 0.02))
+         (hwv (mk-dev! sess 'bf16 (fx* d-ple d-attn) 0.02))
+         (hm  (unwrap "hm" (rt/rt-upload-f32 sess (let (((d !f32-vec) (f32-vec-make n 0.0))) (fill-varlen-mask d b-req l-seq 0 0)))))
+         (hwh (mk-dev! sess 'bf16 (fx* d-attn nt) 0.02))
+         (in-hs (list hx hci hlo hiw hu0 hv0 hb0 hu1 hv1 hb1 hwq hwk hwv hm hwh))
+         (wo (run-iters! sess pid in-hs nil 0 25))
+         (_s0 (unwrap "sy0" (rt/rt-sync sess)))
+         ;; Throughput (batched async replay)
+         (t0 (sys-time-ns))
+         (mo (run-iters! sess pid in-hs wo 0 iters))
+         (_s1 (unwrap "sy1" (rt/rt-sync sess)))
+         (t1 (sys-time-ns))
+         (mean-us (f64/ (f64 (fx- t1 t0)) (f64* (f64 iters) 1000.0)))
+         ;; Per-request synced p50 / p99 latency distribution (100 synced calls)
+         (sr (let (((da !f64-vec) (f64-vec-make 100 0.0)))
+               (sample-latencies! sess pid in-hs mo 0 100 da)))
+         (mo2 (car sr))
+         (sorted (vec-to-sorted (cdr sr) 0 100 nil))
+         (p50-us (list-nth-f64 sorted 50))
+         (p99-us (list-nth-f64 sorted 99))
+         (qps (f64/ (f64* (f64 b-req) 1000000.0) mean-us))
+         (comp-ms (f64/ (f64 (fx- t-c1 t-c0)) 1000000.0)))
+    (free-hs! sess (append in-hs mo2))
+    (unwrap "pf" (rt/rt-plan-free sess pid))
+    (cat "{\"cell\":\"" cell "\",\"mode\":\"serve\",\"dtype\":\"bf16\",\"b_req\":" (str b-req)
+         ",\"seq_len\":" (str l-seq) ",\"cands\":" (str n) ",\"n_tasks\":" (str nt)
+         ",\"compile_ms\":" (str comp-ms) ",\"alien_us\":" (str mean-us)
+         ",\"alien_p50_us\":" (str p50-us) ",\"alien_p99_us\":" (str p99-us)
+         ",\"alien_req_qps\":" (str qps) "}")))
+
+;; Builds and benchmarks fused E2E Training Step (PLE -> 2L SiLU DCN-V2 -> Q/K/V -> Listwise Attn -> Head -> Multi-Task Masked BCE + full backward!).
+(def- bench-train! ((sess rt/RtSession) (cell str) (b-req i64) (l-seq i64) (iters i64)) -> str (!io !fs !net !try)
+  (let* ((n (fx* b-req l-seq))
+         (d-raw 48) (d-ple 384) (rank 64) (n-heads 4) (dh 64) (d-attn 256) (nt 8)
+         (c-ple (ple/make-plecudacfg 'bf16 n d-raw d-ple nil 897988541))
+         (c-dcn (rc/make-rcdcnlrcfg 'bf16 'none n d-ple rank 2))
+         (c-la  (la/lw-attn-cfg 'bf16 'f32 'blhd b-req n-heads l-seq l-seq dh))
+         (c-rl  (rl/make-rllosscfg 'bf16 n nt 0 (rl/rl-f32-bits-one)))
+         (k-ple (load-ple-ks! sess (ple/ple-fwd-kernels-for "sm_80" c-ple) (map)))
+         (k-dcn (load-rc-ks! sess (rc/rc-dcn-lr-train-kernels-for "sm_80" c-dcn) (map)))
+         (k-la  (load-la-ks! sess (la/lw-attn-train-kernels-for "sm_80" c-la) (map)))
+         (k-rl  (load-rl-ks! sess (rl/rl-bce-kernels-for "sm_80" c-rl) (map)))
+         ;; Inputs p:0..p:17:
+         ;; 0:raw_x 1:col_idx 2:lo 3:iw 4:u0 5:v0 6:b0 7:u1 8:v1 9:b1 10:wq 11:wk 12:wv 13:mask 14:w_head 15:y 16:rw 17:tw
+         ;; Forward: PLE -> DCN fwd -> QKV -> LA fwd -> Head -> Masked BCE (+ exact d_logits!)
+         (p-ple (ple/ple-fwd-plan-build c-ple k-ple
+                  (put (put (put (put (map) "x" "p:0") "col_idx" "p:1") "bin_lo" "p:2") "bin_inv_w" "p:3")))
+         (l0 (ple/pleplan-lines p-ple)) (o-ple (at (ple/pleplan-out-regs p-ple) 0)) (off1 (length l0))
+         (p-dcn-f (rc/rc-dcn-lr-fwd-plan-build c-dcn
+                    (put (put (put (put (put (put (put (map) "x0" (eref o-ple))
+                      "l0_u" "p:4") "l0_v" "p:5") "l0_b" "p:6") "l1_u" "p:7") "l1_v" "p:8") "l1_b" "p:9") k-dcn))
+         (l1 (rebase-lines (rc/rcplan-lines p-dcn-f) off1 nil))
+         (o-dcn (fx+ off1 (at (rc/rcplan-out-regs p-dcn-f) 0)))
+         (off2 (fx+ off1 (length l1)))
+         (l2 (list (cat "LT_GEMM none " (rref o-dcn) " p:10 none " (str n) " " (str d-attn) " " (str d-ple) " 0 0")
+                   (cat "LT_GEMM none " (rref o-dcn) " p:11 none " (str n) " " (str d-attn) " " (str d-ple) " 0 0")
+                   (cat "LT_GEMM none " (rref o-dcn) " p:12 none " (str n) " " (str d-attn) " " (str d-ple) " 0 0")))
+         (rq off2) (rk (fx+ off2 1)) (rv (fx+ off2 2)) (off3 (fx+ off2 3))
+         (p-laf (la/lw-attn-fwd-plan-build c-la k-la
+                  (put (put (put (put (map) "q" (eref rq)) "k" (eref rk)) "v" (eref rv)) "mask" "p:13")))
+         (l3 (rebase-lines (la/listwiseattnplan-lines p-laf) off3 nil))
+         (o-la (fx+ off3 (at (la/listwiseattnplan-out-regs p-laf) 0)))
+         (o-lse (fx+ off3 (at (la/listwiseattnplan-out-regs p-laf) 1)))
+         (off4 (fx+ off3 (length l3)))
+         (l4 (list (cat "LT_GEMM none " (rref o-la) " p:14 none " (str n) " " (str nt) " " (str d-attn) " 0 0")))
+         (o-log off4) (off5 (fx+ off4 1))
+         ;; Fused Multi-Task Masked BCE Loss + d_logits + calibration stats!
+         (p-rl (rl/rl-bce-plan-build c-rl
+                 (put (put (put (put (map) "logits" (eref o-log)) "labels" "p:15") "row_w" "p:16") "task_w" "p:17") k-rl))
+         (l5 (rebase-lines (rl/rlplan-lines p-rl) off5 nil))
+         (o-dlog (fx+ off5 (at (rl/rlplan-out-regs p-rl) 0)))
+         (o-loss (fx+ off5 (at (rl/rlplan-out-regs p-rl) 2)))
+         (off6 (fx+ off5 (length l5)))
+         ;; Backward Head: d_ola = d_log @ w_head^T, d_wh = o_la^T @ d_log
+         (l6 (list (cat "LT_GEMM none " (rref o-dlog) " p:14 none " (str n) " " (str d-attn) " " (str nt) " 0 1")
+                   (cat "LT_GEMM none " (rref o-la) " " (rref o-dlog) " none " (str d-attn) " " (str nt) " " (str n) " 1 0")))
+         (o-dola off6) (o-dwh (fx+ off6 1)) (off7 (fx+ off6 2))
+         ;; Backward Listwise Attention: (dq, dk, dv)
+         (p-lab (la/lw-attn-bwd-plan-build c-la k-la
+                  (put (put (put (put (put (put (put (map) "q" (eref rq)) "k" (eref rk)) "v" (eref rv))
+                    "o" (eref o-la)) "do" (eref o-dola)) "lse" (eref o-lse)) "mask" "p:13")))
+         (l7 (rebase-lines (la/listwiseattnplan-lines p-lab) off7 nil))
+         (o-dq (fx+ off7 (at (la/listwiseattnplan-out-regs p-lab) 0)))
+         (o-dk (fx+ off7 (at (la/listwiseattnplan-out-regs p-lab) 1)))
+         (o-dv (fx+ off7 (at (la/listwiseattnplan-out-regs p-lab) 2)))
+         (off8 (fx+ off7 (length l7)))
+         ;; Backward Q/K/V projections: d_wq, d_wk, d_wv, and d_dcn = dq@wq^T + dk@wk^T + dv@wv^T
+         (l8 (list (cat "LT_GEMM none " (rref o-dcn) " " (rref o-dq) " none " (str d-ple) " " (str d-attn) " " (str n) " 1 0")
+                   (cat "LT_GEMM none " (rref o-dcn) " " (rref o-dk) " none " (str d-ple) " " (str d-attn) " " (str n) " 1 0")
+                   (cat "LT_GEMM none " (rref o-dcn) " " (rref o-dv) " none " (str d-ple) " " (str d-attn) " " (str n) " 1 0")
+                   (cat "LT_GEMM none " (rref o-dq) " p:10 none " (str n) " " (str d-ple) " " (str d-attn) " 0 1")
+                   (cat "LT_GEMM none " (rref o-dk) " p:11 none " (str n) " " (str d-ple) " " (str d-attn) " 0 1")
+                   (cat "LT_GEMM none " (rref o-dv) " p:12 none " (str n) " " (str d-ple) " " (str d-attn) " 0 1")
+                   (cat "ALLOC bf16 " (str (fx* n d-ple)) " UNINIT")
+                   (cat "KERNEL_LAUNCH " (str (get k-dcn (rc/rc-add2-name 'bf16))) " "
+                        (str (at (rc/rc-add2-grid 'bf16 (fx* n d-ple)) 0)) " 1 1 256 1 1 0 4 "
+                        "r:bf16:" (rref (fx+ off8 3)) " r:bf16:" (rref (fx+ off8 4))
+                        " w:bf16:" (rref (fx+ off8 6)) " s:u32:" (str (fx* n d-ple)))
+                   (cat "ALLOC bf16 " (str (fx* n d-ple)) " UNINIT")
+                   (cat "KERNEL_LAUNCH " (str (get k-dcn (rc/rc-add2-name 'bf16))) " "
+                        (str (at (rc/rc-add2-grid 'bf16 (fx* n d-ple)) 0)) " 1 1 256 1 1 0 4 "
+                        "r:bf16:" (rref (fx+ off8 6)) " r:bf16:" (rref (fx+ off8 5))
+                        " w:bf16:" (rref (fx+ off8 8)) " s:u32:" (str (fx* n d-ple)))))
+         (o-dwq off8) (o-dwk (fx+ off8 1)) (o-dwv (fx+ off8 2)) (o-ddcn (fx+ off8 8))
+         (off9 (fx+ off8 10))
+         ;; Backward 2-Layer Low-Rank DCN-V2 Cross (re-uses train plan starting from x0 + d_out)
+         (p-dcn-b (rc/rc-dcn-lr-train-plan-build c-dcn
+                    (put (put (put (put (put (put (put (put (map) "x0" (eref o-ple))
+                      "l0_u" "p:4") "l0_v" "p:5") "l0_b" "p:6") "l1_u" "p:7") "l1_v" "p:8") "l1_b" "p:9")
+                      "d_out" (eref o-ddcn)) k-dcn))
+         (fwd-k (length l1))
+         (l9 (rebase-tail (drop-n (rc/rcplan-lines p-dcn-b) fwd-k) fwd-k off1 off9 nil))
+         (o-du0 (fx+ off9 (fx- (at (rc/rcplan-out-regs p-dcn-b) 2) fwd-k)))
+         (o-dv0 (fx+ off9 (fx- (at (rc/rcplan-out-regs p-dcn-b) 3) fwd-k)))
+         (o-du1 (fx+ off9 (fx- (at (rc/rcplan-out-regs p-dcn-b) 5) fwd-k)))
+         (o-dv1 (fx+ off9 (fx- (at (rc/rcplan-out-regs p-dcn-b) 6) fwd-k)))
+         (all-lines (append l0 (append l1 (append l2 (append l3 (append l4 (append l5 (append l6 (append l7 (append l8 l9))))))))))
+         (outs (list o-loss o-dwh o-dwq o-dwk o-dwv o-du0 o-dv0 o-du1 o-dv1))
+         (t-c0 (sys-time-ns))
+         (pid (unwrap "pcreate-tr" (rt/rt-plan-create sess 18 outs all-lines)))
+         (t-c1 (sys-time-ns))
+         (hx (mk-dev! sess 'bf16 (fx* n d-raw) 0.5))
+         (hci (unwrap "ci" (rt/rt-upload-i32 sess (let (((d !i32-vec) (i32-vec-make d-ple 0))) (fill-ple-idx d 0 d-ple d-raw)))))
+         (hlo (mk-dev! sess 'f32 d-ple 0.0))
+         (hiw (mk-dev! sess 'f32 d-ple 1.0))
+         (hu0 (mk-dev! sess 'bf16 (fx* d-ple rank) 0.02))
+         (hv0 (mk-dev! sess 'bf16 (fx* rank d-ple) 0.02))
+         (hb0 (mk-dev! sess 'bf16 d-ple 0.0))
+         (hu1 (mk-dev! sess 'bf16 (fx* d-ple rank) 0.02))
+         (hv1 (mk-dev! sess 'bf16 (fx* rank d-ple) 0.02))
+         (hb1 (mk-dev! sess 'bf16 d-ple 0.0))
+         (hwq (mk-dev! sess 'bf16 (fx* d-ple d-attn) 0.02))
+         (hwk (mk-dev! sess 'bf16 (fx* d-ple d-attn) 0.02))
+         (hwv (mk-dev! sess 'bf16 (fx* d-ple d-attn) 0.02))
+         (hm  (unwrap "hm" (rt/rt-upload-f32 sess (let (((d !f32-vec) (f32-vec-make n 0.0))) (fill-varlen-mask d b-req l-seq 0 0)))))
+         (hwh (mk-dev! sess 'bf16 (fx* d-attn nt) 0.02))
+         (hy  (mk-dev! sess 'bf16 (fx* n nt) 0.0))
+         (hrw (mk-dev! sess 'f32 n 1.0))
+         (htw (mk-dev! sess 'f32 nt 1.0))
+         (in-hs (list hx hci hlo hiw hu0 hv0 hb0 hu1 hv1 hb1 hwq hwk hwv hm hwh hy hrw htw))
+         (wo (run-iters! sess pid in-hs nil 0 20))
+         (_s0 (unwrap "sy0" (rt/rt-sync sess)))
+         (t0 (sys-time-ns))
+         (mo (run-iters! sess pid in-hs wo 0 iters))
+         (_s1 (unwrap "sy1" (rt/rt-sync sess)))
+         (t1 (sys-time-ns))
+         (step-us (f64/ (f64 (fx- t1 t0)) (f64* (f64 iters) 1000.0)))
+         (cands-s (f64/ (f64* (f64 n) 1000000.0) step-us))
+         (comp-ms (f64/ (f64 (fx- t-c1 t-c0)) 1000000.0)))
+    (free-hs! sess (append in-hs mo))
+    (unwrap "pf" (rt/rt-plan-free sess pid))
+    (cat "{\"cell\":\"" cell "\",\"mode\":\"train\",\"dtype\":\"bf16\",\"b_req\":" (str b-req)
+         ",\"seq_len\":" (str l-seq) ",\"cands\":" (str n) ",\"n_tasks\":" (str nt)
+         ",\"compile_ms\":" (str comp-ms) ",\"alien_us\":" (str step-us)
+         ",\"alien_cands_per_sec\":" (str cands-s) "}")))
+
+(def main () -> i64 (!io !fs !net !exec !try)
+  (let* ((out-path (arg-get (cli-args) "--out" "/tmp/aln_recsys_e2e.json"))
+         (bin (sh/getenv-or "ALIEN_ML_RT_BIN" "ext/ml/build/alien-ml-rt"))
+         (sess (unwrap "rt" (rt/rt-start bin "cuda")))
+         (_fi (rt/rt-enable-fast-ipc! sess))
+         (_cg (unwrap "cg" (rt/rt-set-plan-cgraph sess t)))
+         (r0 (bench-serve! sess "serve_b16_l20_t8_bf16"  16  20 200))
+         (r1 (bench-serve! sess "serve_b64_l20_t8_bf16"  64  20 200))
+         (r2 (bench-serve! sess "serve_b256_l20_t8_bf16" 256 20 150))
+         (r3 (bench-train! sess "train_b256_l20_t8_bf16" 256 20 100))
+         (r4 (bench-train! sess "train_b512_l20_t8_bf16" 512 20 80))
+         (json (cat "{\"rows\":[" (string-join (list r0 r1 r2 r3 r4) ",") "]}\n")))
+    (write-file out-path json)
+    (rt/rt-stop sess)
+    0))

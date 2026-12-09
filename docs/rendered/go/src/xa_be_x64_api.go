@@ -2637,8 +2637,26 @@ func xaBeX64EmitFnBodySvTd(airLFn any, raRes any, locMap any, vmap any, fr any, 
 	gcdColdM := func() any { if (pairp(coldFirst) && (alHead(coldFirst) == 0)) { return alPut(func() any { if (coldSet0 == nil) { return map[any]any{} }; return coldSet0 }(), nth(1, coldFirst), true) }; return coldSet0 }()
 	callArM := func() any { if ((func() any { if (fscanFl == nil) { return 17 }; return fscanFl }() & 17) == 0) { return nil }; return xaBeX64CollectFnArities(blks, 0, xaAirVNblks(blks), fnLblMap, map[any]any{}) }()
 	isrP := xaAirVHasAttrP(xaAirFnAttrs(airLFn), "isr")
-	irPeep := func() any { if alTruthy(isrP) { return irRaw }; return xaBeX64PeepholeSv(irRaw, fr, hasSw, hasFpGet, cmod1, nth(2, st3), coldFirst, callArM, svM) }()
-	irRcs := func() any { if alTruthy(isrP) { return irPeep }; return xaBeX64RemapCalleeSaved(irPeep, fr, cloSelfVids, hasFpGet, callArM) }()
+	mvRetP := (xaBeX64RetGprCount(xaAirFnRets(airLFn), 0) >= 2)
+	irPeep := func() any {
+		if alTruthy(isrP) {
+			return irRaw
+		} else {
+			return xaBeX64PeepholeSvEx(
+				irRaw,
+				fr,
+				hasSw,
+				hasFpGet,
+				cmod1,
+				nth(2, st3),
+				coldFirst,
+				callArM,
+				svM,
+				mvRetP,
+			)
+		}
+	}()
+	irRcs := func() any { if alTruthy(isrP) { return irPeep }; return xaBeX64RemapCalleeSavedEx(irPeep, fr, cloSelfVids, hasFpGet, callArM, mvRetP) }()
 	irGcd := func() any { if alTruthy(isrP) { return xaBeX64TrimFrame(irRcs, fr) }; return xaBeX64Gcd(xaBeX64TrimFrame(irRcs, fr), fr, cmod1, nth(2, st3), gcdColdM) }()
 	ccwRes := func() any {
 		if alTruthy(isrP) {
@@ -3262,7 +3280,7 @@ func xaBeX64SvInitLoop(funcs any, fnLblMap any, svM any, deps any) any {
 		fn := alHead(funcs)
 		blks := xaAirFnBlocks(fn)
 		flbl := xaBeX64FnLbl(xaAirFnName(fn), fnLblMap)
-		sr := xaBeX64SvScanBlks(blks, 0, xaAirVNblks(blks), fnLblMap, nil)
+		sr := func() any { if alTruthy(xaAirIntFnRawMvP(fn)) { return alCons(nil, nil) }; return xaBeX64SvScanBlks(blks, 0, xaAirVNblks(blks), fnLblMap, nil) }()
 		if alTruthy(alHead(sr)) {
 			return xaBeX64SvInitLoop(
 				alTail(funcs),

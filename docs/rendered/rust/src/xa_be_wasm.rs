@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 264 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 265 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4024,8 +4024,9 @@ pub fn xa_be_wasm_wasi_imports(wasi: Val) -> Val {
     }
 }
 
-/// Verify user AIR before emitting Wasm. Lowering marks modules with validated extern-c imports privileged for FFI.
-pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val) -> Val {
+/// Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`).
+/// Lowering marks modules with validated extern-c imports privileged for FFI.
+pub fn xa_be_wasm_compile_mod_opts(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val, shake_p: Val) -> Val {
     let ffi_priv_p = (if pairp(exts) { xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged") } else { None });
     let check = xa_air_verify_mod_opts(lmod, ffi_priv_p);
     let _ = if al_truthy(&(head(check))) {
@@ -4036,7 +4037,11 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
     let td = tgt_desc;
     let wasi = xa_tgt_wasi_p(td);
     let has_ffi = ((!exps.is_none()) || (!exts.is_none()));
-    let lmod1 = xa_be_wasm_shake_user_lmod(lmod, cmod, top_fn, fn_lbl_map, lib_p, exps);
+    let lmod1 = if al_truthy(&(shake_p)) {
+        xa_be_wasm_shake_user_lmod(lmod, cmod, top_fn, fn_lbl_map, lib_p, exps)
+    } else {
+        lmod
+    };
     let bclo_tbl = xa_air_rt_bclo_table();
     let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod1, cmod);
     let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);
@@ -4156,7 +4161,12 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
     let gen_names = xa_be_wasm_rec_names(xa_append_fast(gens, helpers), None);
     let exports0 = cons(vec!["memory", 2, 0], xa_be_wasm_exports_for(gen_names, al_wrap((gen_base + 2)), None));
     let exp_fidxs = xa_be_wasm_export_fidxs(exports0, None);
-    let dl = xa_be_wasm_layout_data_shaken(pre_recs, nimp, exp_fidxs, bclo_refs1, mc3);
+    let root_fidxs = if al_truthy(&(shake_p)) {
+        exp_fidxs
+    } else {
+        xa_append_fast(exp_fidxs, xa_be_wasm_iota_from(tail(r0), al_wrap((tail(r1) - tail(r0))), None))
+    };
+    let dl = xa_be_wasm_layout_data_shaken(pre_recs, nimp, root_fidxs, bclo_refs1, mc3);
     let segs = nth(0, dl);
     let amap = nth(1, dl);
     let ffi_base = nth(2, dl);
@@ -4177,7 +4187,7 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
     let imp_mem = nth(2, mplan);
     let nthunk = mc6.get("nthunk");
     let tslots = xa_be_wasm_iota_from(thunk_base, nthunk, None);
-    let shk = xa_obj_wasm_pp_shake(nth(0, fin), nimp, xa_append_fast(tslots, exp_fidxs));
+    let shk = xa_obj_wasm_pp_shake(nth(0, fin), nimp, xa_append_fast(tslots, root_fidxs));
     let remap = tail(shk);
     let exports = xa_be_wasm_remap_exports(exports0, remap, None);
     let types = xa_obj_wasm_pp_types(reverse(mc6.get("typelist")), head(imp_r), head(shk));
@@ -4217,6 +4227,11 @@ pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val
         )
     ];
     xa_obj_wasm_emit(spec)
+}
+
+/// Default-shaking wrapper over `xa-be-wasm-compile-mod-opts` for existing callers.
+pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val) -> Val {
+    xa_be_wasm_compile_mod_opts(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes, true)
 }
 
 /// Encoder import entries with interned type indices.

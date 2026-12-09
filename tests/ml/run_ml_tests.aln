@@ -936,6 +936,7 @@
           (list "m12_bh10_cuda_plan_cublaslt_test" "xa-cli-main" "M12_BH10_CUDA_PLAN_PASSED" cc (list 'o1 'rt))
           (list "m12_bh11_gpu_verify_ptx_emit_test" "main" "M12_BH11_GPU_VERIFY_PTX_EMIT_ALL_PASSED" nil nil)
           (list "m12_bh12_nccl_alloc_memplan_test" "xa-cli-main" "M12_BH12_NCCL_ALLOC_MEMPLAN_PASSED" cc-timeout (list 'o1))
+          (list "m12_ep8_train_safety_test" "xa-cli-main" "M12_EP8_TRAIN_SAFETY_PASSED" cc-timeout (list 'o1))
           (list "m12_opt2_xform_lowering_test" "main" "M12_OPT2_XFORM_LOWERING_PASSED" any-cc nil)
           (list "m12_opt4_ann_hstu_tbe_test" "main" "M12_OPT4_ALL_PASSED" (list (list "gcc" "cc")) (list 'rt))
           (list "m12_opt6_dist_optim_ckpt_test" "main" "M12_OPT6_ALL_TESTS_PASSED" any-cc (list 'rt))
@@ -1942,6 +1943,8 @@
         nil "main" "M13_CR17_WUKONG_FM_FUSED_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m22_cuda_node_tree_test" "tests/ml/m22_cuda_node_tree_test.aln"
         nil "main" "M22_CUDA_NODE_TREE_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m25_cuda_listwise_attn_test" "tests/ml/m25_cuda_listwise_attn_test.aln"
+        nil "main" "M25_CUDA_LISTWISE_ATTN_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr17_mmoe_ple_fused_test" "tests/ml/m13_cr17_mmoe_ple_fused_test.aln"
         nil "main" "M13_CR17_MMOE_PLE_FUSED_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr17_mmoe_packed_test" "tests/ml/m13_cr17_mmoe_packed_test.aln"

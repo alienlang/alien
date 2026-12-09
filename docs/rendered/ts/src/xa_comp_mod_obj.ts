@@ -1488,14 +1488,14 @@ export function xaObjWasmNosimdCheckCli(): unknown {
 }
 
 /** Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes. */
-export function xaObjFinishIsa(prep: unknown, td: unknown, libP: unknown, pfx: unknown, minos: unknown, sdk: unknown, nurseryBytes: unknown, checkP: unknown): unknown {
+export function xaObjFinishIsa(prep: unknown, td: unknown, libP: unknown, pfx: unknown, minos: unknown, sdk: unknown, nurseryBytes: unknown, checkP: unknown, shk: unknown): unknown {
   const isa = xaTgtIsa(td);
   if (al_equal(isa, "x86-64")) {
     return xaObjFinishX64(nth(0n, prep), nth(1n, prep), nth(2n, prep), nth(3n, prep), nth(4n, prep), libP, pfx, nth(5n, prep), nth(6n, prep), td, nurseryBytes, checkP);
   } else if (al_equal(isa, "aarch64")) {
     return xaObjFinishA64(nth(0n, prep), nth(1n, prep), nth(2n, prep), nth(3n, prep), nth(4n, prep), libP, pfx, minos, sdk, nth(5n, prep), nth(6n, prep), td, nurseryBytes, checkP);
   } else if (al_equal(isa, "wasm32")) {
-    return xaBeWasmCompileMod(
+    return xaBeWasmCompileModOpts(
       nth(0n, prep),
       nth(1n, prep),
       nth(2n, prep),
@@ -1506,7 +1506,8 @@ export function xaObjFinishIsa(prep: unknown, td: unknown, libP: unknown, pfx: u
       nth(5n, prep),
       nth(6n, prep),
       td,
-      nurseryBytes
+      nurseryBytes,
+      shk
     );
   } else {
     throw new Error(("xa-compile-air-obj: unsupported target ISA: " + al_str(isa)));
@@ -1558,7 +1559,7 @@ export function xaCompileAirObjOptsIrFpc(forms: unknown, tgtDesc: unknown, outOb
   const prep = xaObjPrepLmodFpc(forms, td, libP, pfx, minos, sdk, capsStr, shk, o2, contracts, tcMode, allowStash, fpContract);
   const ffi = (al_truthy(hasHdr) ? cons(nth(5n, prep), nth(6n, prep)) : null);
   const _verify = (al_truthy(checkP) ? xaAirM4bVerifyUser(nth(1n, prep)) : true);
-  const objBytes = xaObjFinishIsa(prep, td, libP, pfx, minos, sdk, nurseryBytes, checkP);
+  const objBytes = xaObjFinishIsa(prep, td, libP, pfx, minos, sdk, nurseryBytes, checkP, shk);
   if (al_truthy(hasHdr)) {
     writeFile(hdrPath, xaFfiEmitHeaderExt(head(ffi), tail(ffi), pfx));
   }

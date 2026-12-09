@@ -244,16 +244,16 @@
   ;; 4. Low-level clipped opaque drawing primitives
   ;; ---------------------------------------------------------------------------
 
-  ;; Fill opaque rectangle [x, x + w) x [y, y + h) clipped to clip = [cx0, cy0, cx1, cy1) and [0, bw) x [0, bh).
-  (def- fill-rect! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64) (rgba i64) (clip (vec i64)))
-    -> !u8-vec
+  ;; Fill opaque rectangle [x, x + w) x [y, y + h) clipped to scalar box [cx0, cy0, cx1, cy1) and [0, bw) x [0, bh).
+  (def- fill-rect-c! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64) (rgba i64)
+                      (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)) -> !u8-vec
     (if (or (fx<= w 0) (fx<= h 0))
       buf
-      (let* ((cx0 (max-i 0 (vec-ref clip 0))) (cy0 (max-i 0 (vec-ref clip 1)))
-             (cx1 (min-i bw (vec-ref clip 2))) (cy1 (min-i bh (vec-ref clip 3)))
-             (x0 (max-i cx0 x)) (y0 (max-i cy0 y))
-             (x1 (add-clamp-hi x w cx1))
-             (y1 (add-clamp-hi y h cy1)))
+      (let* ((ax0 (max-i 0 cx0)) (ay0 (max-i 0 cy0))
+             (ax1 (min-i bw cx1)) (ay1 (min-i bh cy1))
+             (x0 (max-i ax0 x)) (y0 (max-i ay0 y))
+             (x1 (add-clamp-hi x w ax1))
+             (y1 (add-clamp-hi y h ay1)))
         (if (or (fx<= x1 x0) (fx<= y1 y0))
           buf
           (let* ((rw (fx- x1 x0)) (rh (fx- y1 y0))
@@ -265,6 +265,12 @@
                 (if (fx> rh 1)
                   (u8-vec-blit-2d b1 (fx+ off0 stride) stride b1 off0 0 rbytes (fx- rh 1))
                   b1))))))))
+
+  ;; Fill opaque rectangle [x, x + w) x [y, y + h) clipped to clip = [cx0, cy0, cx1, cy1) and [0, bw) x [0, bh).
+  (def- fill-rect! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64) (rgba i64) (clip (vec i64)))
+    -> !u8-vec
+    (fill-rect-c! buf bw bh x y w h rgba
+                  (vec-ref clip 0) (vec-ref clip 1) (vec-ref clip 2) (vec-ref clip 3)))
 
   ;; Stroke rectangle [x, x + w) x [y, y + h) with border width sw clamped within [1, min(w, h)], clipped to clip.
   (def- stroke-rect! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64) (sw i64) (rgba i64)
@@ -297,16 +303,25 @@
                buf)))
         (glyph-cols! b1 bw gx py bits (fx+ col 1) le-px cx0 cy0 cx1 cy1))))
 
-  ;; Unrolled fast path for one unclipped 8-pixel glyph row at byte offset `off` (zero clip branches or recursion).
+  ;; Unrolled fast path for one unclipped 8-pixel glyph row at byte offset `off` (os_ui_font uses cols 1..5).
   (def- glyph-row-fast! ((buf !u8-vec) (off i64) (bits i64) (le-px i64)) -> !u8-vec
-    (let* (((b0 !u8-vec) (if (fx= (fxand bits 128) 0) buf (u8-vec-set-u32 buf off le-px)))
-           ((b1 !u8-vec) (if (fx= (fxand bits 64) 0) b0 (u8-vec-set-u32 b0 (fx+ off 4) le-px)))
+    (let* (((b1 !u8-vec) (if (fx= (fxand bits 64) 0) buf (u8-vec-set-u32 buf (fx+ off 4) le-px)))
            ((b2 !u8-vec) (if (fx= (fxand bits 32) 0) b1 (u8-vec-set-u32 b1 (fx+ off 8) le-px)))
            ((b3 !u8-vec) (if (fx= (fxand bits 16) 0) b2 (u8-vec-set-u32 b2 (fx+ off 12) le-px)))
-           ((b4 !u8-vec) (if (fx= (fxand bits 8) 0) b3 (u8-vec-set-u32 b3 (fx+ off 16) le-px)))
-           ((b5 !u8-vec) (if (fx= (fxand bits 4) 0) b4 (u8-vec-set-u32 b4 (fx+ off 20) le-px)))
-           ((b6 !u8-vec) (if (fx= (fxand bits 2) 0) b5 (u8-vec-set-u32 b5 (fx+ off 24) le-px))))
-      (if (fx= (fxand bits 1) 0) b6 (u8-vec-set-u32 b6 (fx+ off 28) le-px))))
+           ((b4 !u8-vec) (if (fx= (fxand bits 8) 0) b3 (u8-vec-set-u32 b3 (fx+ off 16) le-px))))
+      (if (fx= (fxand bits 4) 0) b4 (u8-vec-set-u32 b4 (fx+ off 20) le-px))))
+
+  ;; Fast path for an unclipped 8x16 glyph: os_ui_font duplicates each 5x8 row twice, halving font lookups.
+  (def- glyph-rows-unclipped! ((buf !u8-vec) (off i64) (stride i64) (ch i64) (row i64) (le-px i64)) -> !u8-vec
+    (if (fx>= row 16)
+      buf
+      (let* ((bits (font/os-ui-font-row ch row))
+             ((b1 !u8-vec)
+              (if (fx= bits 0)
+                buf
+                (let (((b0 !u8-vec) (glyph-row-fast! buf off bits le-px)))
+                  (glyph-row-fast! b0 (fx+ off stride) bits le-px)))))
+        (glyph-rows-unclipped! b1 (fx+ off (fxshl stride 1)) stride ch (fx+ row 2) le-px))))
 
   ;; Draw one 8x16 glyph from os_ui_font for raw byte ch (os-ui-font-row maps bytes outside 0x20..0x7e to '?').
   (def- glyph-rows! ((buf !u8-vec) (bw i64) (gx i64) (gy i64) (ch i64) (row i64)
@@ -323,12 +338,18 @@
                 (t (glyph-cols! buf bw gx py bits 0 le-px cx0 cy0 cx1 cy1)))))
         (glyph-rows! b1 bw gx gy ch (fx+ row 1) le-px cx0 cy0 cx1 cy1))))
 
+  ;; Draw text string s with os_ui_font starting at (x, y) clipped to scalar box [cx0, cy0, cx1, cy1).
+  (def- draw-text-c! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (s str) (rgba i64)
+                      (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)) -> !u8-vec
+    (let ((ax0 (max-i 0 cx0)) (ay0 (max-i 0 cy0))
+          (ax1 (min-i bw cx1)) (ay1 (min-i bh cy1))
+          (le-px (rgba-to-le rgba)))
+      (draw-text-loop! buf bw x y s 0 (len s) le-px ax0 ay0 ax1 ay1)))
+
   ;; Draw text string s with os_ui_font starting at (x, y) clipped to clip; every byte outside 0x20..0x7e maps to '?'.
   (def- draw-text! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (s str) (rgba i64) (clip (vec i64))) -> !u8-vec
-    (let ((cx0 (max-i 0 (vec-ref clip 0))) (cy0 (max-i 0 (vec-ref clip 1)))
-          (cx1 (min-i bw (vec-ref clip 2))) (cy1 (min-i bh (vec-ref clip 3)))
-          (le-px (rgba-le-u32 (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255) (fxand (fxshr rgba 8) 255))))
-      (draw-text-loop! buf bw x y s 0 (len s) le-px cx0 cy0 cx1 cy1)))
+    (draw-text-c! buf bw bh x y s rgba
+                  (vec-ref clip 0) (vec-ref clip 1) (vec-ref clip 2) (vec-ref clip 3)))
 
   ;; Loop behind draw-text! (passes raw byte directly to glyph-rows! -> font/os-ui-font-row, overflow-safe x).
   (def- draw-text-loop! ((buf !u8-vec) (bw i64) (x i64) (y i64) (s str) (i i64) (n i64)
@@ -339,10 +360,13 @@
              (gx (add-clamp-hi x dx cx1)))
         (if (fx>= gx cx1)
           buf
-          (let (((b1 !u8-vec)
-                 (if (fx<= (add-clamp-hi gx 8 cx1) cx0)
-                   buf
-                   (glyph-rows! buf bw gx y (byte s i) 0 le-px cx0 cy0 cx1 cy1))))
+          (let* ((ch (byte s i))
+                 ((b1 !u8-vec)
+                  (cond
+                    ((or (fx= ch 32) (fx<= (add-clamp-hi gx 8 cx1) cx0)) buf)
+                    ((and (fx>= gx cx0) (fx<= (fx+ gx 8) cx1) (fx>= y cy0) (fx<= (fx+ y 16) cy1))
+                     (glyph-rows-unclipped! buf (fxshl (fx+ (fx* y bw) gx) 2) (fxshl bw 2) ch 0 le-px))
+                    (t (glyph-rows! buf bw gx y ch 0 le-px cx0 cy0 cx1 cy1)))))
             (draw-text-loop! b1 bw x y s (fx+ i 1) n le-px cx0 cy0 cx1 cy1))))))
 
   ;; Copy one clipped scanline of an RGBA8 source string into buf at row dy, forcing every alpha byte to 255.
@@ -529,22 +553,24 @@
   (def- slot-glyph ((k i64)) -> str
     (cond ((fx= k 0) "C") ((fx= k 1) "M") (t "S")))
 
-  ;; Render indicator slots ks starting at slot index k into rows [0, strip-h).
+  ;; Render indicator slots ks starting at slot index k into rows [0, strip-h) without allocating clip vecs.
   (def- draw-strip-slots! ((buf !u8-vec) (bw i64) (strip-h i64) (ks (list disp/UiStripSlot)) (k i64)) -> !u8-vec
     (if (or (null ks) (fx>= k (disp/UI-STRIP-SLOTS)))
       buf
       (let* ((sl (car ks)) (sx (disp/os-display-strip-slot-x bw k)) (sw (disp/UI-STRIP-SLOT-W))
-             (clip (vec sx 0 (fx+ sx sw) strip-h)))
+             (sx1 (fx+ sx sw)))
         (if (disp/uistripslot-active sl)
-          (let* (((b1 !u8-vec) (fill-rect! buf bw strip-h sx 2 (fx- sw 2) (fx- strip-h 4) (slot-active-bg k) clip))
-                 ((b2 !u8-vec) (draw-text! b1 bw strip-h (fx+ sx 4) 3
-                                          (cat (slot-glyph k) " " (disp/uistripslot-kind-tag sl))
-                                          (os-paint-rgba 255 255 255) clip))
-                 ((b3 !u8-vec) (draw-text! b2 bw strip-h (fx+ sx 4) 21 (disp/uistripslot-owner sl)
-                                          (os-paint-rgba 255 245 224) clip)))
-            (draw-strip-slots! b3 bw strip-h (cdr ks) (fx+ k 1)))
-          (let (((b1 !u8-vec) (fill-rect! buf bw strip-h sx 2 (fx- sw 2) (fx- strip-h 4)
-                                          (os-paint-rgba 26 32 42) clip)))
+          (let* (((b1 !u8-vec) (fill-rect-c! buf bw strip-h sx 2 (fx- sw 2) (fx- strip-h 4)
+                                             (slot-active-bg k) sx 0 sx1 strip-h))
+                 ((b2 !u8-vec) (draw-text-c! b1 bw strip-h (fx+ sx 4) 3 (slot-glyph k)
+                                             (os-paint-rgba 255 255 255) sx 0 sx1 strip-h))
+                 ((b3 !u8-vec) (draw-text-c! b2 bw strip-h (fx+ sx 20) 3 (disp/uistripslot-kind-tag sl)
+                                             (os-paint-rgba 255 255 255) sx 0 sx1 strip-h))
+                 ((b4 !u8-vec) (draw-text-c! b3 bw strip-h (fx+ sx 4) 21 (disp/uistripslot-owner sl)
+                                             (os-paint-rgba 255 245 224) sx 0 sx1 strip-h)))
+            (draw-strip-slots! b4 bw strip-h (cdr ks) (fx+ k 1)))
+          (let (((b1 !u8-vec) (fill-rect-c! buf bw strip-h sx 2 (fx- sw 2) (fx- strip-h 4)
+                                            (os-paint-rgba 26 32 42) sx 0 sx1 strip-h)))
             (draw-strip-slots! b1 bw strip-h (cdr ks) (fx+ k 1)))))))
 
   ;; Derive verified indicator session ids strictly from the actually rendered active slots of st (first 3 slots).
@@ -574,20 +600,18 @@
            (bg (if sec (os-paint-rgba 118 36 22) (os-paint-rgba 18 24 34)))
            (btn-bg (if sec (os-paint-rgba 168 58 32) (os-paint-rgba 40 90 156)))
            (lx (disp/os-display-strip-label-x))
-           (lw (disp/os-display-strip-label-w bw))
+           (lx1 (fx+ lx (disp/os-display-strip-label-w bw)))
            (cx (fx- bw (disp/UI-STRIP-CLOCK-W)))
-           (full (vec 0 0 bw strip-h))
-           (lclip (vec lx 0 (fx+ lx lw) strip-h))
-           (cclip (vec cx 0 bw strip-h))
-           ((b1 !u8-vec) (fill-rect! buf bw bh 0 0 bw strip-h bg full))
-           ((b2 !u8-vec) (fill-rect! b1 bw bh 0 0 (disp/UI-STRIP-BUTTON-W) strip-h btn-bg full))
-           ((b3 !u8-vec) (draw-text! b2 bw bh 16 12 "A" (os-paint-rgba 255 255 255) full))
-           ((b4 !u8-vec) (draw-text! b3 bw bh (fx+ lx 8) 3 (disp/uistrip-row1 st)
-                                    (os-paint-rgba 248 250 255) lclip))
-           ((b5 !u8-vec) (draw-text! b4 bw bh (fx+ lx 8) 21 (disp/uistrip-row2 st)
-                                    (if sec (os-paint-rgba 255 224 166) (os-paint-rgba 164 196 238)) lclip))
+           ((b1 !u8-vec) (fill-rect-c! buf bw bh 0 0 bw strip-h bg 0 0 bw strip-h))
+           ((b2 !u8-vec) (fill-rect-c! b1 bw bh 0 0 (disp/UI-STRIP-BUTTON-W) strip-h btn-bg 0 0 bw strip-h))
+           ((b3 !u8-vec) (draw-text-c! b2 bw bh 16 12 "A" (os-paint-rgba 255 255 255) 0 0 bw strip-h))
+           ((b4 !u8-vec) (draw-text-c! b3 bw bh (fx+ lx 8) 3 (disp/uistrip-row1 st)
+                                       (os-paint-rgba 248 250 255) lx 0 lx1 strip-h))
+           ((b5 !u8-vec) (draw-text-c! b4 bw bh (fx+ lx 8) 21 (disp/uistrip-row2 st)
+                                       (if sec (os-paint-rgba 255 224 166) (os-paint-rgba 164 196 238))
+                                       lx 0 lx1 strip-h))
            ((b6 !u8-vec) (draw-strip-slots! b5 bw strip-h (disp/uistrip-slots st) 0)))
-      (draw-text! b6 bw bh (fx+ cx 4) 12 clock-str (os-paint-rgba 210 220 236) cclip)))
+      (draw-text-c! b6 bw bh (fx+ cx 4) 12 clock-str (os-paint-rgba 210 220 236) cx 0 bw strip-h)))
 
   ;; Render the trusted strip independently into a 4 * w * strip-h scratch buffer from TCB state only.
   (def os-paint-strip-scratch ((w i64) (strip-h i64) (st disp/UiStrip) (clock-str str)) -> u8-vec
@@ -607,7 +631,8 @@
         nil
         (let ((n (fxshl (fx* w strip-h) 2))
               (scratch (os-paint-strip-scratch w strip-h st clock-str)))
-          (and (fx= (u8-vec-len scratch) n) (u8-vec-eq-range (uiframebuffer-pixels fb) 0 scratch 0 n))))))
+          (and (fx= (u8-vec-len scratch) n)
+               (u8-vec-eq-range (uiframebuffer-pixels fb) 0 scratch 0 n))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Scene composition, launcher tile rendering and non-forgeable sealing

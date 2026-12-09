@@ -995,7 +995,7 @@
     0))
 
 ;; Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
-(def xa-obj-finish-isa (prep td lib-p pfx minos sdk nursery-bytes check-p)
+(def xa-obj-finish-isa (prep td lib-p pfx minos sdk nursery-bytes check-p shk)
   (let ((isa (xa-tgt-isa td)))
     (cond
       ((equal isa "x86-64")
@@ -1005,8 +1005,8 @@
        (xa-obj-finish-a64 (nth 0 prep) (nth 1 prep) (nth 2 prep) (nth 3 prep) (nth 4 prep)
          lib-p pfx minos sdk (nth 5 prep) (nth 6 prep) td nursery-bytes check-p))
       ((equal isa "wasm32")
-       (xa-be-wasm-compile-mod (nth 0 prep) (nth 1 prep) (nth 2 prep) (nth 3 prep) (nth 4 prep)
-         lib-p pfx (nth 5 prep) (nth 6 prep) td nursery-bytes))
+       (xa-be-wasm-compile-mod-opts (nth 0 prep) (nth 1 prep) (nth 2 prep) (nth 3 prep) (nth 4 prep)
+         lib-p pfx (nth 5 prep) (nth 6 prep) td nursery-bytes shk))
       (t (error (cat "xa-compile-air-obj: unsupported target ISA: " (str isa)))))))
 
 ;; `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
@@ -1037,7 +1037,7 @@
          (prep (xa-obj-prep-lmod-fpc forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash fp-contract))
          (ffi (if has-hdr (cons (nth 5 prep) (nth 6 prep)) nil))
          (_verify (if check-p (xa-air-m4b-verify-user (nth 1 prep)) t))
-         (obj-bytes (xa-obj-finish-isa prep td lib-p pfx minos sdk nursery-bytes check-p)))
+         (obj-bytes (xa-obj-finish-isa prep td lib-p pfx minos sdk nursery-bytes check-p shk)))
     (if has-hdr (write-file hdr-path (xa-ffi-emit-header-ext (car ffi) (cdr ffi) pfx)) nil)
     (if has-mm
       (write-file modmap-path (xa-ffi-emit-modulemap (xa-obj-modmap-name pfx hdr-path)

@@ -231,15 +231,19 @@
   (struct NvmeInitCfg
     (win i64) (asq-iova i64) (acq-iova i64) (admin-depth i64) (req-io-queues i64) (req-io-depth i64)
     (io-cq-iova i64) (io-sq-iova i64) (id-ctrl-iova i64) (id-ns-iova i64))
-  ;; True iff cfg fields are well-formed and page-aligned.
+  ;; True iff [a, a + sa) and [b, b + sb) do not overlap; a and b are positive, so the subtraction cannot wrap.
+  (def- disj-p ((a i64) (sa i64) (b i64) (sb i64)) -> bool (if (fx>= a b) (fx>= (fx- a b) sb) (fx>= (fx- b a) sa)))
+  ;; True iff cfg fields are well-formed, page-aligned, and the queues and Identify buffers are pairwise disjoint.
   (def- init-cfg-ok-p ((c NvmeInitCfg)) -> bool
-    (and (in-range (nvmeinitcfg-win c) 0 5) (in-range (nvmeinitcfg-admin-depth c) 2 4096)
-         (in-range (nvmeinitcfg-req-io-queues c) 1 64) (in-range (nvmeinitcfg-req-io-depth c) 2 65536)
-         (fx= (fxand (nvmeinitcfg-asq-iova c) 4095) 0) (fx= (fxand (nvmeinitcfg-acq-iova c) 4095) 0)
-         (fx= (fxand (nvmeinitcfg-io-cq-iova c) 4095) 0) (fx= (fxand (nvmeinitcfg-io-sq-iova c) 4095) 0)
-         (fx= (fxand (nvmeinitcfg-id-ctrl-iova c) 4095) 0) (fx= (fxand (nvmeinitcfg-id-ns-iova c) 4095) 0)
-         (fx> (nvmeinitcfg-asq-iova c) 0) (fx> (nvmeinitcfg-acq-iova c) 0)
-         (fx> (nvmeinitcfg-id-ctrl-iova c) 0) (fx> (nvmeinitcfg-id-ns-iova c) 0)))
+    (let* ((ad (nvmeinitcfg-admin-depth c)) (iod (nvmeinitcfg-req-io-depth c)) (asq (nvmeinitcfg-asq-iova c))
+           (acq (nvmeinitcfg-acq-iova c)) (icq (nvmeinitcfg-io-cq-iova c)) (isq (nvmeinitcfg-io-sq-iova c)) (idc (nvmeinitcfg-id-ctrl-iova c))
+           (idn (nvmeinitcfg-id-ns-iova c)) (qa (fx* ad 64)) (ca (fx* ad 16)) (qi (fx* iod 64)) (ci (fx* iod 16)))
+      (and (in-range (nvmeinitcfg-win c) 0 5) (in-range ad 2 4096) (in-range (nvmeinitcfg-req-io-queues c) 1 64)
+           (in-range iod 2 65536) (fx= (fxand (fxor asq (fxor acq (fxor icq (fxor isq (fxor idc idn))))) 4095) 0)
+           (fx> asq 0) (fx> acq 0) (fx> icq 0) (fx> isq 0) (fx> idc 0) (fx> idn 0)
+           (disj-p asq qa acq ca) (disj-p asq qa isq qi) (disj-p asq qa icq ci) (disj-p asq qa idc 4096) (disj-p asq qa idn 4096)
+           (disj-p acq ca isq qi) (disj-p acq ca icq ci) (disj-p acq ca idc 4096) (disj-p acq ca idn 4096) (disj-p isq qi icq ci)
+           (disj-p isq qi idc 4096) (disj-p isq qi idn 4096) (disj-p icq ci idc 4096) (disj-p icq ci idn 4096) (disj-p idc 4096 idn 4096))))
   ;; Start state of the NVMe initialization transducer.
   ;; words layout: 0 win, 1 asq-lo, 2 asq-hi, 3 acq-lo, 4 acq-hi, 5 admin-depth, 6 req-io-q, 7 req-io-d,
   ;; 8 cap-lo, 9 cap-hi, 10 vs, 11 csts, 12 read-mask, 13 timeout-us, 14 dstrd, 15 aqa-exp, 16 neg-q.
@@ -416,9 +420,9 @@
     (max-xfer-lbas i64) (atomic-unit-lbas i64) (has-boundary bool) (boundary-lbas i64) (nabo i64)
     (has-vwc bool) (evidence-class i64) (part-off-lbas i64) (part-lbas i64) (ns-lbas i64))
   ;; Read little-endian u16 from s at byte offset off.
-  (def- rd-u16 ((s str) (off i64)) -> i64 (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8)))
+  (def- rd-u16 ((s str) (off i64)) -> i64 (bytes-u16-at s off))
   ;; Read little-endian u32 from s at byte offset off.
-  (def- rd-u32 ((s str) (off i64)) -> i64 (fxor (rd-u16 s off) (fxshl (rd-u16 s (fx+ off 2)) 16)))
+  (def- rd-u32 ((s str) (off i64)) -> i64 (bytes-u32-at s off))
   ;; Read little-endian 52-bit-bounded u64 from s at byte offset off (-1 if value exceeds 2^52 - 1).
   (def- rd-u52 ((s str) (off i64)) -> i64
     (let ((lo (rd-u32 s off)) (hi (rd-u32 s (fx+ off 4)))) (if (fx> hi 1048575) -1 (fxor lo (fxshl hi 32)))))
@@ -575,7 +579,8 @@
            ((fx<= byte-len first-rem)
             (res/Ok (make-nvmeprpplan iova 0 nil byte-len dma-lo dma-hi)))
            ((fx<= byte-len (fx+ first-rem 4096))
-            (res/Ok (make-nvmeprpplan iova next-page nil byte-len dma-lo dma-hi)))
+            (if (fx> 4096 (fx- dma-hi next-page)) (res/Err "ERR_ARG")
+              (res/Ok (make-nvmeprpplan iova next-page nil byte-len dma-lo dma-hi))))
            (t
             (let* ((rem-bytes (fx- byte-len first-rem))
                    (rem-pages (fx/ (fx+ rem-bytes 4095) 4096))
@@ -583,25 +588,16 @@
                                       (fx>= prp-list-iova (fx+ iova byte-len))))))
               (cond
                 ((fx> rem-pages (NVME-MAX-PRP-LIST)) (res/Err "ERR_LIMIT"))
-                ((or (not (fx= (fxand prp-list-iova 4095) 0))
-                     (fx< prp-list-iova dma-lo)
-                     (fx> 4096 (fx- dma-hi prp-list-iova))
-                     overlaps)
+                ((or (not (fx= (fxand prp-list-iova 4095) 0)) (fx< prp-list-iova dma-lo)
+                     (fx> 4096 (fx- dma-hi prp-list-iova)) (fx> (fx* rem-pages 4096) (fx- dma-hi next-page)) overlaps)
                  (res/Err "ERR_ARG"))
                 (t (res/Ok (make-nvmeprpplan iova prp-list-iova
                              (build-prp-pages next-page rem-pages nil) byte-len dma-lo dma-hi)))))))))))
-  ;; Encode a 32-bit unsigned integer as a 4-byte little-endian string.
-  (def- enc-u32 ((v i64)) -> str
-    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
-      (strbuf-push-byte! (strbuf-new 4) (fxand v 255)) (fxand (fxshr v 8) 255))
-      (fxand (fxshr v 16) 255)) (fxand (fxshr v 24) 255))))
-  ;; Encode a 64-bit unsigned integer (52-bit exact) as an 8-byte little-endian string.
-  (def- enc-u64 ((v i64)) -> str (cat (enc-u32 (u32-lo v)) (enc-u32 (u32-hi v))))
-  ;; Encode a 64-byte Admin SQE from op, cid, nsid, prp1, dw10 and dw11.
+  ;; Encode a 64-byte Admin SQE from op, cid, nsid, prp1, dw10 and dw11 in one zero-copy strbuf.
   (def- enc-adm-sqe ((op i64) (cid i64) (nsid i64) (prp1 i64) (dw10 i64) (dw11 i64)) -> str
-    (let ((z4 (enc-u32 0)))
-      (cat (enc-u32 (fxor op (fxshl cid 16))) (enc-u32 nsid) z4 z4 z4 z4
-           (enc-u64 prp1) (enc-u64 0) (enc-u32 dw10) (enc-u32 dw11) z4 z4 z4 z4)))
+    (strbuf-to-str (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u64!
+      (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32!
+        (strbuf-new 64) (fxor op (fxshl cid 16))) nsid) 0) 0) prp1) 0) dw10) dw11) 0) 0)))
   ;; Build a 64-byte Admin Identify (0x06) SQE (cns = 1 Controller, 0 Namespace) with page-aligned prp1.
   (def nvme-build-adm-identify ((cid i64) (cns i64) (nsid i64) (prp1 i64)) -> (res/Result str str)
     (if (or (not (in-range cid 0 65535)) (not (or (fx= cns 0) (fx= cns 1)))
@@ -657,7 +653,7 @@
            (p1 (nvmeprpplan-prp1 plan)) (p2 (nvmeprpplan-prp2 plan)))
       (cond
         ((or (not (or (fx= opcode (NVME-IO-READ)) (fx= opcode (NVME-IO-WRITE))))
-             (not (in-range cid 0 65535)) (not (fx= nsid 1)) (fx<= count 0)
+             (not (in-range cid 0 65535)) (not (fx= nsid 1)) (fx<= count 0) (fx> count 65536)
              (not (fx= (fx* count (nvmequal-lba-size q)) (nvmeprpplan-byte-len plan)))
              (not (prp-plan-ok-p plan))) (res/Err "ERR_ARG"))
         ((and (fx= opcode (NVME-IO-WRITE)) (not (nvmequal-writable q))) (res/Err "ERR_KIND"))
@@ -665,16 +661,16 @@
         ((or (fx<= (nvmequal-max-xfer-lbas q) 0) (fx> count (nvmequal-max-xfer-lbas q))) (res/Err "ERR_LIMIT"))
         (t
          (let* ((dw0 (fxor (fxand opcode 255) (fxshl cid 16))) (nlb (fx- count 1))
-                (dw12 (if (and fua (fx= opcode (NVME-IO-WRITE))) (fxor nlb (NVME-FUA-BIT)) nlb))
-                (z4 (enc-u32 0)))
-           (res/Ok (cat (enc-u32 dw0) (enc-u32 nsid) z4 z4 z4 z4
-                        (enc-u64 p1) (enc-u64 p2) (enc-u64 slba) (enc-u32 dw12) z4 z4 z4)))))))
+                (dw12 (if (and fua (fx= opcode (NVME-IO-WRITE))) (fxor nlb (NVME-FUA-BIT)) nlb)))
+           (res/Ok (strbuf-to-str (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u64!
+                     (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32!
+                       (strbuf-push-u32! (strbuf-new 64) dw0) nsid) 0) 0) p1) p2) slba) dw12) 0) 0))))))))
   ;; Build a 64-byte NVMe FLUSH (0x00) SQE for namespace 1.
   (def nvme-build-sqe-flush ((cid i64) (nsid i64)) -> (res/Result str str)
-    (if (or (not (in-range cid 0 65535)) (not (fx= nsid 1)))
-      (res/Err "ERR_ARG")
-      (let ((dw0 (fxshl cid 16)) (z4 (enc-u32 0)))
-        (res/Ok (cat (enc-u32 dw0) (enc-u32 nsid) z4 z4 z4 z4 z4 z4 z4 z4 z4 z4 z4 z4 z4 z4)))))
+    (if (or (not (in-range cid 0 65535)) (not (fx= nsid 1))) (res/Err "ERR_ARG")
+      (res/Ok (strbuf-to-str (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
+                (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32!
+                  (strbuf-new 64) (fxshl cid 16)) nsid) 0) 0) 0) 0) 0) 0) 0)))))
   ;; Decoded 16-byte NVMe Completion Queue Entry.
   (struct NvmeCqe (dw0 i64) (sq-head i64) (sq-id i64) (cid i64) (phase i64) (status i64))
   ;; True iff CQE status field is 0 (success).
@@ -711,20 +707,19 @@
   (def nvme-q-init ((qid i64) (depth i64)) -> NvmeQueueState
     (let ((d (cond ((fx< depth 2) 2) ((fx> depth 65536) 65536) (t depth))))
       (make-nvmequeuestate qid 0 d 0 0 0 0 0 1 1 (map) 0 nil nil nil nil nil nil)))
-  ;; Circular forward distance from a to b modulo depth.
-  (def- circ-dist ((a i64) (b i64) (depth i64)) -> i64 (fxmod (fx+ (fx- b a) depth) depth))
+  ;; Circular forward distance from a to b modulo depth (for 0 <= a, b < depth).
+  (def- circ-dist ((a i64) (b i64) (depth i64)) -> i64 (let ((d (fx- b a))) (if (fx< d 0) (fx+ d depth) d)))
   ;; Effective SQ occupancy: max of in-flight count and unconsumed SQ ring distance (tail-pos - head-pos).
   (def- q-occupancy ((q NvmeQueueState)) -> i64
     (let ((c (nvmequeuestate-inflight-count q)) (d (fx- (nvmequeuestate-tail-pos q) (nvmequeuestate-head-pos q))))
       (if (fx> d c) d c)))
-  ;; True iff new-h lies in the circular [old-h, tail] window of a ring of size depth.
-  (def- sq-head-in-window-p ((old-h i64) (tail i64) (new-h i64) (depth i64)) -> bool
-    (and (fx>= new-h 0) (fx< new-h depth) (fx<= (circ-dist old-h new-h depth) (circ-dist old-h tail depth))))
   ;; Find the next unused 16-bit CID in [1, min(depth, 65535)] not in flight (-1 if quarantined or SQ ring full).
   (def nvme-q-alloc-cid ((q NvmeQueueState)) -> i64
-    (let* ((d (nvmequeuestate-depth q)) (mcid (if (fx> d 65535) 65535 d)))
-      (if (or (nvmequeuestate-quarantined q) (nvmequeuestate-workers-stopped q) (fx>= (q-occupancy q) (fx- d 1)))
-        -1 (alloc-cid-loop (nvmequeuestate-inflight q) (nvmequeuestate-next-cid q) mcid 0))))
+    (let* ((d (nvmequeuestate-depth q)) (mcid (if (fx> d 65535) 65535 d)) (cand (nvmequeuestate-next-cid q)))
+      (cond
+        ((or (nvmequeuestate-quarantined q) (nvmequeuestate-workers-stopped q) (fx>= (q-occupancy q) (fx- d 1))) -1)
+        ((fx= (nvmequeuestate-inflight-count q) 0) (if (or (fx<= cand 0) (fx> cand mcid)) 1 cand))
+        (t (alloc-cid-loop (nvmequeuestate-inflight q) cand mcid 0)))))
   ;; Probe loop for nvme-q-alloc-cid.
   (def- alloc-cid-loop ((inf (map i64 NvmeInflight)) (cand i64) (max-cid i64) (tried i64)) -> i64
     (if (fx>= tried max-cid) -1
@@ -740,9 +735,10 @@
         ((or (nvmequeuestate-quarantined q) (nvmequeuestate-workers-stopped q)
              (nvmequeuestate-sq-deleted q) (nvmequeuestate-reset-rdy0 q)) (res/Err "ERR_STATE"))
         ((fx>= (q-occupancy q) (fx- depth 1)) (res/Err "ERR_LIMIT"))
-        ((or (fx<= cid 0) (fx> cid mcid) (has inf cid)) (res/Err "ERR_STATE"))
+        ((or (fx<= cid 0) (fx> cid mcid) (and (fx> cnt 0) (has inf cid))) (res/Err "ERR_STATE"))
         (t
-         (let* ((ntail (fxmod (fx+ (nvmequeuestate-sq-tail q) 1) depth))
+         (let* ((nt0 (fx+ (nvmequeuestate-sq-tail q) 1))
+                (ntail (if (fx>= nt0 depth) 0 nt0))
                 (ncid (if (fx>= cid mcid) 1 (fx+ cid 1)))
                 (inf2 (put inf cid (make-nvmeinflight cid op seq blk-idx tpos t))))
            (res/Ok (make-nvmequeuestate
@@ -758,42 +754,48 @@
       (nvmequeuestate-head-pos q) (nvmequeuestate-cq-head q) (nvmequeuestate-cq-phase q)
       (nvmequeuestate-next-cid q) (nvmequeuestate-inflight q) (nvmequeuestate-inflight-count q)
       quar ws sqd cqd rdy0 ib))
+  ;; Quarantine q on an unmatched CQE and return a failing NvmeMatchRes.
+  (def- q-unmatched ((q NvmeQueueState) (st i64)) -> NvmeMatchRes
+    (make-nvmematchres
+      (q-with-flags q t (nvmequeuestate-workers-stopped q) (nvmequeuestate-sq-deleted q)
+        (nvmequeuestate-cq-deleted q) (nvmequeuestate-reset-rdy0 q) (nvmequeuestate-iommu-barrier-done q))
+      nil (hc/CAUSE-UNMATCHED-COMPLETION) (res/None) st (res/None)))
   ;; Match a decoded CQE against queue q: refuses quarantined queues, checks phase tag, SQ ID, SQ head within
   ;; [sq-head, sq-tail] window, in-flight CID, and monotonic head-pos > entry.submit-pos. Mints NvmeCqeMatch on match.
   (def nvme-q-match-cqe ((q NvmeQueueState) (cqe NvmeCqe)) -> NvmeMatchRes
-    (let* ((depth (nvmequeuestate-depth q)) (inf (nvmequeuestate-inflight q))
-           (old-h (nvmequeuestate-sq-head q)) (new-h (nvmecqe-sq-head cqe))
-           (in-win (sq-head-in-window-p old-h (nvmequeuestate-sq-tail q) new-h depth))
-           (new-hpos (if in-win (fx+ (nvmequeuestate-head-pos q) (circ-dist old-h new-h depth)) -1)))
-      (cond
-        ((nvmequeuestate-quarantined q)
-         (make-nvmematchres q nil (hc/CAUSE-RING-INVARIANT) (res/None) (nvmecqe-status cqe) (res/None)))
-        ((not (fx= (nvmecqe-phase cqe) (nvmequeuestate-cq-phase q)))
-         (make-nvmematchres q nil 0 (res/None) 0 (res/None)))
-        ((or (not (fx= (nvmecqe-sq-id cqe) (nvmequeuestate-qid q))) (not in-win)
-             (not (has inf (nvmecqe-cid cqe)))
-             (not (fx> new-hpos (nvmeinflight-submit-pos (get inf (nvmecqe-cid cqe))))))
-         (make-nvmematchres
-           (q-with-flags q t (nvmequeuestate-workers-stopped q) (nvmequeuestate-sq-deleted q)
-             (nvmequeuestate-cq-deleted q) (nvmequeuestate-reset-rdy0 q) (nvmequeuestate-iommu-barrier-done q))
-           nil (hc/CAUSE-UNMATCHED-COMPLETION) (res/None) (nvmecqe-status cqe) (res/None)))
-        (t
-         (let* ((entry (get inf (nvmecqe-cid cqe)))
-                (inf2 (del inf (nvmecqe-cid cqe)))
-                (next-head (fx+ (nvmequeuestate-cq-head q) 1)) (wrap (fx>= next-head depth))
-                (cq-h (if wrap 0 next-head))
-                (cq-p (if wrap (fx- 1 (nvmequeuestate-cq-phase q)) (nvmequeuestate-cq-phase q)))
-                (q2 (make-nvmequeuestate
-                      (nvmequeuestate-qid q) (nvmequeuestate-q-inst-id q) depth (nvmequeuestate-sq-tail q) new-h
-                      (nvmequeuestate-tail-pos q) new-hpos cq-h cq-p (nvmequeuestate-next-cid q)
-                      inf2 (fx- (nvmequeuestate-inflight-count q) 1) (nvmequeuestate-quarantined q)
-                      (nvmequeuestate-workers-stopped q) (nvmequeuestate-sq-deleted q)
-                      (nvmequeuestate-cq-deleted q) (nvmequeuestate-reset-rdy0 q)
-                      (nvmequeuestate-iommu-barrier-done q)))
-                (pf (make-nvmecqematch (nvmequeuestate-q-inst-id q) (nvmequeuestate-qid q) (nvmecqe-cid cqe)
-                      (nvmeinflight-op entry) (nvmeinflight-seq entry) (nvmeinflight-submit-pos entry)
-                      (nvmecqe-status cqe) (nvmecqe-ok-p cqe))))
-           (make-nvmematchres q2 t 0 (res/Some entry) (nvmecqe-status cqe) (res/Some pf)))))))
+    (cond
+      ((nvmequeuestate-quarantined q)
+       (make-nvmematchres q nil (hc/CAUSE-RING-INVARIANT) (res/None) (nvmecqe-status cqe) (res/None)))
+      ((not (fx= (nvmecqe-phase cqe) (nvmequeuestate-cq-phase q)))
+       (make-nvmematchres q nil 0 (res/None) 0 (res/None)))
+      (t
+       (let* ((depth (nvmequeuestate-depth q)) (old-h (nvmequeuestate-sq-head q))
+              (new-h (nvmecqe-sq-head cqe)) (tail (nvmequeuestate-sq-tail q))
+              (adv (if (and (fx>= new-h 0) (fx< new-h depth)) (circ-dist old-h new-h depth) -1))
+              (in-win (and (fx>= adv 0) (fx<= adv (circ-dist old-h tail depth))))
+              (new-hpos (if in-win (fx+ (nvmequeuestate-head-pos q) adv) -1))
+              (inf (nvmequeuestate-inflight q)) (cid (nvmecqe-cid cqe))
+              (cnt (nvmequeuestate-inflight-count q)))
+         (if (or (not (fx= (nvmecqe-sq-id cqe) (nvmequeuestate-qid q))) (not in-win)
+                 (fx<= cnt 0) (not (has inf cid)))
+           (q-unmatched q (nvmecqe-status cqe))
+           (let ((entry (get inf cid)))
+             (if (not (fx> new-hpos (nvmeinflight-submit-pos entry)))
+               (q-unmatched q (nvmecqe-status cqe))
+               (let* ((inf2 (if (fx= cnt 1) (map) (del inf cid)))
+                      (next-head (fx+ (nvmequeuestate-cq-head q) 1)) (wrap (fx>= next-head depth))
+                      (cq-h (if wrap 0 next-head))
+                      (cq-p (if wrap (fx- 1 (nvmequeuestate-cq-phase q)) (nvmequeuestate-cq-phase q)))
+                      (q2 (make-nvmequeuestate
+                            (nvmequeuestate-qid q) (nvmequeuestate-q-inst-id q) depth tail new-h
+                            (nvmequeuestate-tail-pos q) new-hpos cq-h cq-p (nvmequeuestate-next-cid q)
+                            inf2 (fx- cnt 1) nil (nvmequeuestate-workers-stopped q)
+                            (nvmequeuestate-sq-deleted q) (nvmequeuestate-cq-deleted q)
+                            (nvmequeuestate-reset-rdy0 q) (nvmequeuestate-iommu-barrier-done q)))
+                      (pf (make-nvmecqematch (nvmequeuestate-q-inst-id q) (nvmequeuestate-qid q) cid
+                            (nvmeinflight-op entry) (nvmeinflight-seq entry) (nvmeinflight-submit-pos entry)
+                            (nvmecqe-status cqe) (nvmecqe-ok-p cqe))))
+                 (make-nvmematchres q2 t 0 (res/Some entry) (nvmecqe-status cqe) (res/Some pf))))))))))
   ;; Latch queue q quarantined and enter HalReg quarantine for group-id with cause, closing admission immediately.
   (def nvme-q-quarantine-in-reg ((q NvmeQueueState) (reg hc/HalReg) (group-id i64) (owner i64) (cause i64))
       -> (pair NvmeQueueState hc/HalRes)
@@ -1473,6 +1475,7 @@
                 (slba (fx+ (nvmequal-part-off-lbas qual) (fx+ (fx* blk-idx eb) voff))))
            (cond
              ((or (not (fx= (nvmeerasetx-phase tx) (ERASE-PH-FF-DURABLE)))
+                  (fx> (nvmeerasetx-ver-seq tx) 0)
                   (not (nvme-fs-block-drained-p st blk-idx)) (fx<= step 0)) (fs-io-err st q 1 "ERR_STATE" blk-idx))
              ((fx< cid 0) (fs-io-err st q 1 (if (nvmequeuestate-quarantined q) "ERR_STATE" "ERR_LIMIT") 0))
              ((fs-cid-inflight-p st (nvmequeuestate-q-inst-id q) cid) (fs-io-err st q 1 "ERR_STALE" cid))

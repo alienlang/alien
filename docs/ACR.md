@@ -198,7 +198,7 @@ build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command 
 
 ### `ALIEN_ACR_*` runtime environment variables
 
-Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime_sched.aln#L1673). The dirty pool reads its own setting when the pool starts.
+Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime_sched.aln#L1707). The dirty pool reads its own setting when the pool starts.
 
 - **`ALIEN_ACR_WORKERS`:**
   - **Range:** `1..64`
@@ -365,10 +365,11 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
 - **AArch64 ([QEMU runner](../tests/acr/run-acr-a64-tests.aln)):** Dedicated QEMU user-mode matrix covering core, library, reactor, UDP-multishot/`SEND_ZC`, TCP hazard-pin, and grouped hook-rejection checks.
 - **Reload, codec & slab-churn regressions ([`t_hunt_acr_w3`](../tests/acr/t_hunt_acr_w3.aln), both runners):** covers `lib/acr_reload.aln` closures, bounded `grpc-format-timeout`, XAO/codec fuzzing, QoS/transfer edge cases, and slab TC churn under `--gc-size 65536`, `ALIEN_ACR_TC_CACHE=2`, `ALIEN_ACR_SIM_SEED`, and `ALIEN_ACR_SIM_TC_OOM=1` ([`SlabDetachment.lean`](../bench/verify/acr/SlabDetachment.lean)).
 - **Lean 4 formal verification (`make verify-acr`, wired into `make verify`):**
-  - **17** proof files under [`bench/verify/acr/`](../bench/verify/acr/) prove **1,667 public (1,826 total) zero-sorry theorems**:
-    - Core & scheduling: `A64PreemptSafe.lean`, `PreemptSafe.lean`, `DirectHandoff.lean`, `SlabDetachment.lean`, `GcSemiSpaceSafety.lean`, `DirtyIoOffloadSafety.lean`.
+  - **18** proof files under [`bench/verify/acr/`](../bench/verify/acr/) prove **1,705 public (1,871 total) zero-sorry theorems**:
+    - Core & scheduling: `A64PreemptSafe.lean`, `ChaseLevDequeSafety.lean`, `PreemptSafe.lean`, `DirectHandoff.lean`, `SlabDetachment.lean`, `GcSemiSpaceSafety.lean`, `DirtyIoOffloadSafety.lean`.
     - Protocols & networking: `AcrProtocols.lean`, `CrdtSec.lean`, `QuicH2Safety.lean`, `RaftSafety.lean`, `RaftWalMembershipSafety.lean`, `SessionSafety.lean`, `UringPbufSafety.lean`, `UringSendZcSafety.lean`.
     - Pruning, pools & HTTP/3: `TemplateDeltaLaneSafety.lean`, `TreeShakePoolSafety.lean`, `AdaptiveNurseryEpollH3Safety.lean`.
+  - `ChaseLevDequeSafety.lean` verifies an atomic-step SC transition model of the per-worker 256-slot Split Chase-Lev work-stealing deque (`CL_TOP <= CL_SPLIT <= CL_BOT`), locked overflow FIFO spill/drain conservation, zero duplicate pops/steals under stalled thief snapshots, exact sequential deque linearizability, owner `cachedTop` fast-empty soundness, an inductive Dekker publish-on-idle-sleeper wakeup protocol, and mutated-transition negative controls (`MutBatchCas2Step`, `MutNoFenceReclaimStep`, `MutDropOnFullStep`, `MutDekNoFenceStep`); hardware x86-64 and AArch64 barriers are verified separately via `objdump`.
   - `TemplateDeltaLaneSafety.lean` verifies the template-delta codec, class-hint non-ratchet, Dekker wakeups, and bounded `ALIEN_ACR_MAX_MBOX` accounting across the fan-in lane and `act+224` private batch.
   - `TreeShakePoolSafety.lean` verifies compile-time subsystem pruning bisimulation across 14 `acr-no-reactor` and 4 `acr-no-node` sites, open-world descriptor safety, HTTP pool network partitioning (`FixedHash` collision bounds over `tlsScopeHashInputs`/`dialHashInputs`), ticket-strip isolation, and lease conservation.
   - `AdaptiveNurseryEpollH3Safety.lean` verifies adaptive slab nursery growth, `TC+122904` park-evacuation suppression, Linux `EPOLLET` shared-listener readiness-epoch zero-lost-wakeup, and HTTP/3 streaming byte-cap enforcement (`261`/`264`/`262` precedence over `268`, GREASE bounding, RFC 9000 FIN abort, and zero-`MAX_STREAM_DATA` drain).
@@ -504,16 +505,16 @@ Within-round paired ratios (**median ratio, wins/11**):
 
 The [six-language concurrency results](../bench/acr/conc_bench/results.json) (`W=4`, five rounds, 192 logical CPUs) verify checksum parity across all six workloads. See the [full concurrency table](concurrency-guide.md#8-measured-benchmark-results) for complete language-by-language numbers:
 
-- **Ping-pong:** **70.04 ns/hop** (fastest of all six languages).
-- **1,000-actor ring:** **105.11 ns/hop** (peak RSS **12,288 KiB**).
-- **50,000-actor fan-out:** **34.77 ms** wall time at **0.68 KiB/actor**.
-- **Actor churn:** **0.45 µs/actor** (**4.59 ms**).
+- **Ping-pong:** **70.98 ns/hop** (fastest of all six languages).
+- **1,000-actor ring:** **95.47 ns/hop** (peak RSS **12,288 KiB**).
+- **50,000-actor fan-out:** **37.37 ms** wall time at **0.61 KiB/actor**.
+- **Actor churn:** **0.46 µs/actor** (**4.65 ms**).
 - **HTTP/1.1 keep-alive (`http_ka`):**
-  - Alien ACR: **663,121.0 req/s** (**1.19x** C `epoll` **555,580.6 req/s** and Rust **556,050.0 req/s**).
-  - Ahead of Erlang (**234,118.1**), Go (**200,507.2**), and Node.js (**124,534.6 req/s**).
+  - Alien ACR: **679,602.7 req/s** (**1.11x** C `epoll` **612,396.5 req/s**; Rust `std` leads at **758,359.4 req/s**).
+  - Ahead of Erlang (**240,742.9**), Go (**214,939.3**), and Node.js (**98,657.2 req/s**).
 - **HTTP/1.1 unique request IDs (`http_ka_varied`):**
-  - Alien ACR: **572,503.0 req/s** (**1.09x** C `epoll` **523,625.2 req/s** and **1.19x** Rust **480,357.1 req/s**).
-  - Ahead of Erlang (**216,863.8**), Go (**196,525.1**), and Node.js (**113,305.9 req/s**).
+  - Alien ACR: **638,209.9 req/s** (**1.06x** C `epoll` **599,555.8 req/s**; Rust `std` leads at **733,129.1 req/s**).
+  - Ahead of Go (**219,768.8**), Erlang (**213,519.2**), and Node.js (**97,610.0 req/s**).
 
 ### Protocol and actor scale benchmark
 

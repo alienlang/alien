@@ -2613,12 +2613,14 @@ static int rt_vlm_flash_fwd_d80(RtState *st, char **a, int bshd, char *errcode, 
     /* Parse scalar args first (before any overflow-prone arithmetic). */
     if (!rt_parse_int(a[6], &B) || !rt_parse_int(a[7], &Hq) || !rt_parse_int(a[8], &Hkv) ||
         !rt_parse_int(a[9], &Sq) || !rt_parse_int(a[10], &Sk) ||
-        (scale = strtof(a[11], &scale_end), scale_end == a[11] || *scale_end != '\0' || !isfinite(scale)) ||
+        a[11][0] == '\0' || isspace((unsigned char)a[11][0]) ||
+        (scale = strtof(a[11], &scale_end), scale_end == a[11] || *scale_end != '\0' ||
+         !isfinite(scale) || !(scale > 0.0f) || !isfinite(scale * 1.4426950408889634f)) ||
         !rt_parse_int(a[12], &causal) ||
         B < 1 || Hq < 1 || Hkv < 1 || Sq < 1 || Sk < 1 ||
         Sq > 16777215 || Sk > 16777215 || (causal != 0 && causal != 1) ||
         Hq < Hkv || (Hq % Hkv) != 0 || (int64_t)B * Hq > 65535) {
-        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_FLASH_FWD_D80 expects q k v o lse norm B Hq Hkv Sq Sk scale causal [tok72|bshd]");
+        RT_VLM_ERR("ERR_INVALID_ARG", "VLM_FLASH_FWD_D80 expects q k v o lse norm B Hq Hkv Sq Sk scale(>0) causal [tok72|bshd]");
         if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
         return -1;
     }
@@ -2653,7 +2655,8 @@ static int rt_vlm_flash_fwd_d80(RtState *st, char **a, int bshd, char *errcode, 
     if (sq->dtype != DT_BF16 || sk->dtype != DT_BF16 || sv->dtype != DT_BF16 || so->dtype != DT_BF16 ||
         slse->dtype != DT_F32 || sq->numel < qn || sk->numel < kn || sv->numel < kn ||
         so->numel < on || slse->numel < lsen ||
-        ((sq->dev_ptr | sk->dev_ptr | sv->dev_ptr) & 15u) || (so->dev_ptr & 3u)) {
+        ((sq->dev_ptr | sk->dev_ptr | sv->dev_ptr) & 15u) ||
+        ((so->dev_ptr | slse->dev_ptr | (snorm ? snorm->dev_ptr : 0u)) & 3u)) {
         RT_VLM_ERR("ERR_INVALID_ARG", "VLM_FLASH_FWD_D80: dtype/shape/alignment mismatch (need bf16 q/k/v/o, f32 lse)");
         if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
         return -1;

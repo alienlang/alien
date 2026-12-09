@@ -26,6 +26,7 @@
     PermitReceipt make-permitreceipt permitreceipt-p permitreceipt-consent-id permitreceipt-boot-id
     permitreceipt-action-kind permitreceipt-target-digest permitreceipt-minter-gen
     permitreceipt-consent-epoch permitreceipt-consumer-gen permitreceipt-expires-ms
+    permitreceipt-holder-dom permitreceipt-holder-gen permitreceipt-oneshot permitreceipt-kind-mask
     PermitState make-permitstate permitstate-p permitstate-boot-id permitstate-live-minter-gen
     permitstate-live-consent-epoch permitstate-live-consumer-gen permitstate-lock-fence-active
     permitstate-burned-consents permitstate-receipts
@@ -110,9 +111,12 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Kernel-held minted consent receipt consulted under PermitLock at admission/burn.
+  ;; Binds holder-dom, holder-gen, boot-id, oneshot and kind-mask in kernel memory so caller-supplied
+  ;; PowerConsentReq claims can never override receipt authorization attributes.
   (struct PermitReceipt
     (consent-id i64) (boot-id i64) (action-kind i64) (target-digest str)
-    (minter-gen i64) (consent-epoch i64) (consumer-gen i64) (expires-ms i64))
+    (minter-gen i64) (consent-epoch i64) (consumer-gen i64) (expires-ms i64)
+    (holder-dom i64) (holder-gen i64) (oneshot i64) (kind-mask i64))
 
   ;; Kernel leaf PermitLock state tracking live receipt generations, lock fence, burned IDs and minted receipts.
   (struct PermitState
@@ -129,8 +133,13 @@
   ;; Mint and store a kernel-held PermitReceipt under PermitLock.
   (def permit-mint-receipt ((pm PermitState) (rcpt PermitReceipt)) -> (res/Result PermitState str)
     (let ((cid (permitreceipt-consent-id rcpt))
-          (kind (permitreceipt-action-kind rcpt)))
+          (kind (permitreceipt-action-kind rcpt))
+          (oneshot (permitreceipt-oneshot rcpt))
+          (kmask (permitreceipt-kind-mask rcpt)))
       (cond ((not (and (idp cid) (fx= (permitreceipt-boot-id rcpt) (permitstate-boot-id pm))
+                       (idp (permitreceipt-holder-dom rcpt)) (idp (permitreceipt-holder-gen rcpt))
+                       (or (fx= oneshot 0) (fx= oneshot 1))
+                       (fx>= kmask 0) (fx<= kmask 3)
                        (or (fx= kind (pwr/PWR-REBOOT)) (fx= kind (pwr/PWR-POWEROFF)))
                        (fx= (len (permitreceipt-target-digest rcpt)) 32)
                        (idp (permitreceipt-minter-gen rcpt)) (idp (permitreceipt-consent-epoch rcpt))
@@ -269,21 +278,26 @@
             ((permit-consumed-p pm cid) "ERR_ONESHOT")
             ((not (has (permitstate-receipts pm) cid)) "ERR_RIGHTS")
             (t (let* ((rcpt (get (permitstate-receipts pm) cid))
-                      (bind-ok (if (receipt-binding-ok-p rcpt req live-boot) 1 0)))
-                 (cond ((not (acc/os-consent-ok (powerconsentreq-cap-active req) (powerconsentreq-cap-holder req)
-                                                (powerconsentreq-caller-dom req) (powerconsentreq-cap-gen req)
-                                                (powerconsentreq-caller-gen req) (powerconsentreq-cap-boot req)
-                                                live-boot (powerconsentreq-cap-oneshot req) bind-ok
+                      (bind-ok (if (receipt-binding-ok-p rcpt req live-boot) 1 0))
+                      (r-holder (permitreceipt-holder-dom rcpt))
+                      (r-gen (permitreceipt-holder-gen rcpt))
+                      (r-boot (permitreceipt-boot-id rcpt))
+                      (r-oneshot (permitreceipt-oneshot rcpt))
+                      (r-kmask (permitreceipt-kind-mask rcpt)))
+                 (cond ((not (acc/os-consent-ok (powerconsentreq-cap-active req) r-holder
+                                                (powerconsentreq-caller-dom req) r-gen
+                                                (powerconsentreq-caller-gen req) r-boot
+                                                live-boot r-oneshot bind-ok
                                                 (permitreceipt-minter-gen rcpt) (permitstate-live-minter-gen pm)
                                                 (permitreceipt-consent-epoch rcpt) (permitstate-live-consent-epoch pm)
                                                 (permitreceipt-consumer-gen rcpt) (permitstate-live-consumer-gen pm)
                                                 lock-ok now-ms (permitreceipt-expires-ms rcpt)))
                         "ERR_RIGHTS")
-                       ((not (acc/os-power-admit-ok (powerconsentreq-cap-active req) (powerconsentreq-cap-holder req)
-                                                    (powerconsentreq-caller-dom req) (powerconsentreq-cap-gen req)
-                                                    (powerconsentreq-caller-gen req) (powerconsentreq-cap-boot req)
-                                                    live-boot (powerconsentreq-kind req) (powerconsentreq-kind-mask req)
-                                                    1 (powerconsentreq-cap-oneshot req) 1 tp))
+                       ((not (acc/os-power-admit-ok (powerconsentreq-cap-active req) r-holder
+                                                    (powerconsentreq-caller-dom req) r-gen
+                                                    (powerconsentreq-caller-gen req) r-boot
+                                                    live-boot (powerconsentreq-kind req) r-kmask
+                                                    1 r-oneshot bind-ok tp))
                         "ERR_RIGHTS")
                        (t "")))))))
 
@@ -450,18 +464,23 @@
                                    (fence-ok bool) (barrier-ok bool)) -> hc/HalRes
     (hc/hal-teardown-complete reg grp worker fence-ok barrier-ok))
 
-  ;; True iff every isolation group in reg is DETACHED or FENCED.
+  ;; True iff every isolation group in ks is DETACHED or an acknowledged completed fence
+  ;; (GS-FENCED + PH-SWEPT + cleared), matching os_power/all-groups-fenced-p.
   (def- groups-fenced-loop ((reg hc/HalReg) (ks (list i64))) -> bool
     (if (null ks)
       t
-      (let ((st (hc/halgroup-state (hc/hal-group reg (car ks)))))
-        (if (or (fx= st (hc/GS-DETACHED)) (fx= st (hc/GS-FENCED)))
+      (let* ((gr (hc/hal-group reg (car ks)))
+             (st (hc/halgroup-state gr)))
+        (if (or (fx= st (hc/GS-DETACHED))
+                (and (fx= st (hc/GS-FENCED)) (fx= (hc/halgroup-phase gr) (hc/PH-SWEPT)) (hc/halgroup-cleared gr)))
           (groups-fenced-loop reg (cdr ks))
           nil))))
 
-  ;; Step 5d: check whether all isolation groups are fenced and advance xn phase from XN-QUIESCED to XN-DEVS-FENCED.
+  ;; Step 5d: check whether all isolation groups are strictly fenced with zero installed drivers and advance
+  ;; xn phase from XN-QUIESCED to XN-DEVS-FENCED.
   (def power-xn-check-all-fenced ((xn PowerXnState) (reg hc/HalReg)) -> PowerXnState
-    (let* ((fenced (groups-fenced-loop reg (map-keys (hc/halreg-groups reg))))
+    (let* ((fenced (and (null (hc/halreg-installed reg))
+                        (groups-fenced-loop reg (map-keys (hc/halreg-groups reg)))))
            (nph (if (and fenced (fx= (powerxnstate-phase xn) (XN-QUIESCED)))
                   (XN-DEVS-FENCED) (powerxnstate-phase xn))))
       (make-powerxnstate nph (powerxnstate-req-id xn) (powerxnstate-kind xn)

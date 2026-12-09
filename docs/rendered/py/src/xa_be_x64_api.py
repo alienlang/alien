@@ -2037,10 +2037,11 @@ def xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map
         else xa_be_x64_collect_fn_arities(blks, 0, xa_air_v_nblks(blks), fn_lbl_map, {})
     )
     isr_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "isr")
+    mv_ret_p = al_bool((xa_be_x64_ret_gpr_count(xa_air_fn_rets(air_l_fn), 0) >= 2))
     ir_peep = (
         ir_raw
         if al_truthy(isr_p)
-        else xa_be_x64_peephole_sv(
+        else xa_be_x64_peephole_sv_ex(
             ir_raw,
             fr,
             has_sw,
@@ -2049,13 +2050,14 @@ def xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map
             nth(2, st3),
             cold_first,
             call_ar_m,
-            sv_m
+            sv_m,
+            mv_ret_p
         )
     )
     ir_rcs = (
         ir_peep
         if al_truthy(isr_p)
-        else xa_be_x64_remap_callee_saved(ir_peep, fr, clo_self_vids, has_fp_get, call_ar_m)
+        else xa_be_x64_remap_callee_saved_ex(ir_peep, fr, clo_self_vids, has_fp_get, call_ar_m, mv_ret_p)
     )
     ir_gcd = (
         xa_be_x64_trim_frame(ir_rcs, fr)
@@ -2472,7 +2474,11 @@ def xa_be_x64_sv_init_loop(funcs, fn_lbl_map, sv_m, deps):
         fn = head(funcs)
         blks = xa_air_fn_blocks(fn)
         flbl = xa_be_x64_fn_lbl(xa_air_fn_name(fn), fn_lbl_map)
-        sr = xa_be_x64_sv_scan_blks(blks, 0, xa_air_v_nblks(blks), fn_lbl_map, None)
+        sr = (
+            cons(None, None)
+            if al_truthy(xa_air_int_fn_raw_mv_p(fn))
+            else xa_be_x64_sv_scan_blks(blks, 0, xa_air_v_nblks(blks), fn_lbl_map, None)
+        )
         if al_truthy(head(sr)):
             return xa_be_x64_sv_init_loop(tail(funcs), fn_lbl_map, map_put(sv_m, flbl, True), (deps if (tail(sr) is None) else cons(cons(flbl, tail(sr)), deps)))
         else:

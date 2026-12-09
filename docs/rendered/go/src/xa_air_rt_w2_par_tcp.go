@@ -1077,14 +1077,35 @@ func xaAirRtW2pXferPart03() any {
 				[]any{alSym("ret"), []any{alSym("=="), 0, 1}},
 			},
 			[]any{
-				alSym("ret"),
+				alSym("let*"),
 				[]any{
-					alSym("=="),
-					[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("obj")}, -16},
 					[]any{
-						alSym("call"),
-						"rt_w2p_xf_map_bytes",
-						[]any{alSym("+"), []any{alSym("shr"), alSym("hdr"), 8}, 24},
+						alSym("got"),
+						alSym("i64"),
+						[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("obj")}, -16},
+					},
+					[]any{alSym("need"), alSym("i64"), []any{alSym("+"), []any{alSym("shr"), alSym("hdr"), 8}, 24}},
+					[]any{
+						alSym("mask"),
+						alSym("i64"),
+						[]any{alSym("if"), []any{alSym("=="), []any{alSym("arch-id")}, 1}, 16383, 4095},
+					},
+					[]any{
+						alSym("pg_bytes"),
+						alSym("i64"),
+						[]any{
+							alSym("and"),
+							[]any{alSym("+"), alSym("need"), alSym("mask")},
+							[]any{alSym("xor"), alSym("mask"), -1},
+						},
+					},
+				},
+				[]any{
+					alSym("ret"),
+					[]any{
+						alSym("or"),
+						[]any{alSym("=="), alSym("got"), alSym("pg_bytes")},
+						[]any{alSym("=="), alSym("got"), []any{alSym("call"), "rt_w2p_xf_map_bytes", alSym("need")}},
 					},
 				},
 			},

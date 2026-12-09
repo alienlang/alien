@@ -1699,6 +1699,79 @@
                    ((res/Err _e) nil)))
          "r3: interrupt-map cached-row truncation and non-controller/GICv2/GPIO parents rejected")))
 
+;; Verify FDT_NOP followed by properties with len >= 16 (byte 7 >= 0x10) and len = 0xFFFFFFFF
+;; never triggers BigInt fixnum errors in skip-nops.
+(def- test-fdt-nop-prop-regressions ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((z16 (strbuf-to-str (pzeros (strbuf-new 16) 16)))
+         (p16 (strbuf-to-str (pzeros (strbuf-new 16) 16)))
+         (p32 (strbuf-to-str (pzeros (strbuf-new 32) 32)))
+         (strs (cat (cstr "p00") (cstr "p01")))
+         (ok-dtb (build-dtb z16
+                   (strbuf-to-str (pu32be (pu32be
+                     (pfdt-prop (pfdt-prop (pu32be (pfdt-name (pu32be (strbuf-new 128) 1) "") 4)
+                       0 p16) 4 p32) 2) 9)) strs))
+         (bad-dtb (build-dtb z16
+                    (strbuf-to-str (pu32be (pu32be (pu32be (pu32be (pu32be (pu32be
+                      (pu32be (pfdt-name (pu32be (strbuf-new 128) 1) "") 4)
+                      3) 4294967295) 0) 0) 2) 9)) strs))
+         (s1 (chk st (match (fdt/fdt-parse ok-dtb)
+                       ((res/Ok tr)
+                        (let ((r (at (fdt/fdttree-nodes tr) 0)))
+                          (and (fx= (len (fdt/fdtnode-props r)) 2)
+                               (fx= (len (fdt/fdtprop-val (at (fdt/fdtnode-props r) 0))) 16)
+                               (fx= (len (fdt/fdtprop-val (at (fdt/fdtnode-props r) 1))) 32))))
+                       ((res/Err _e) nil))
+                  "nop-prop: FDT_NOP before len>=16 properties parses cleanly"))
+         (s2 (chk s1 (err-with-token-p (fdt/fdt-parse bad-dtb))
+                  "nop-prop: FDT_NOP before len=0xFFFFFFFF returns res/Err cleanly")))
+    s2))
+
+;; Verify FDT aperture validation order (no overflow on unvalidated trailing ranges) and 0-cell/1-cell root bounds.
+(def- test-fdt-bounds-and-zero-cells ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((z16 (strbuf-to-str (pzeros (strbuf-new 16) 16)))
+         (rstr (cat (cstr "#address-cells") (cstr "#size-cells") (cstr "ranges") (cstr "reg")))
+         (aps (vec (fdt/make-fdtrange 4096 65536)))
+         (ap-neg (fdt/fdt-check-apertures (vec (fdt/make-fdtrange 4096 4096) (fdt/make-fdtrange 6144 -1)) aps))
+         (ap-max (fdt/fdt-check-apertures (vec (fdt/make-fdtrange 4096 4096)
+                                               (fdt/make-fdtrange 6144 1152921504606846975)) aps))
+         ;; Bus with #address-cells=0 and non-empty ranges under 2-cell root -> rejected.
+         (zbus-dtb (build-dtb z16 (strbuf-to-str (pu32be (pu32be (pu32be (pu32be
+                     (pfdt-prop (pfdt-name (pu32be (pfdt-prop (pfdt-prop (pfdt-prop (pfdt-name (pu32be
+                       (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 256) 1) "") 0 (u32be-str 2)) 15 (u32be-str 1))
+                       1) "bus") 0 (u32be-str 0)) 15 (u32be-str 1)) 27 (u32s-be (vec 0 268435456 4096)))
+                     1) "dev") 34 (u32be-str 256)) 2) 2) 2) 9)) rstr))
+         ;; Root with #address-cells=0 -> rejected.
+         (zroot-dtb (build-dtb z16 (strbuf-to-str (pu32be (pu32be (pu32be
+                      (pfdt-prop (pfdt-name (pu32be
+                        (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 192) 1) "") 0 (u32be-str 0)) 15 (u32be-str 1))
+                        1) "dev") 34 (u32be-str 256)) 2) 2) 9)) rstr))
+         ;; Root with #address-cells=1: direct child fdt-translate-addr above 2^32 -> rejected.
+         (r1-dtb (build-dtb z16 (strbuf-to-str (pu32be (pu32be (pu32be
+                   (pfdt-prop (pfdt-name (pu32be
+                     (pfdt-prop (pfdt-prop (pfdt-name (pu32be (strbuf-new 192) 1) "") 0 (u32be-str 1)) 15 (u32be-str 1))
+                     1) "dev") 34 (u32s-be (vec 4096 4096))) 2) 2) 9)) rstr))
+         (s1 (chk st (and (match ap-neg
+                            ((res/Err e) (equal e "ERR_CORRUPT: fdt: range outside 52-bit physical space"))
+                            (_ nil))
+                          (match ap-max
+                            ((res/Err e) (equal e "ERR_CORRUPT: fdt: range outside 52-bit physical space"))
+                            (_ nil)))
+                  "fdt: check-apertures validates bounds before overlap (no unvalidated overflow)")))
+    (chk s1 (and (match (fdt/fdt-parse zbus-dtb)
+                   ((res/Ok tr) (err-with-token-p (fdt/fdt-node-reg-translated tr
+                                  (res/option-unwrap-or (fdt/fdt-node-by-path tr "/bus/dev") (at (fdt/fdttree-nodes tr) 0)))))
+                   (_ nil))
+                 (match (fdt/fdt-parse zroot-dtb)
+                   ((res/Ok tr) (err-with-token-p (fdt/fdt-node-reg-translated tr
+                                  (res/option-unwrap-or (fdt/fdt-node-by-path tr "/dev") (at (fdt/fdttree-nodes tr) 0)))))
+                   (_ nil))
+                 (match (fdt/fdt-parse r1-dtb)
+                   ((res/Ok tr) (err-with-token-p (fdt/fdt-translate-addr tr
+                                  (res/option-unwrap-or (fdt/fdt-node-by-path tr "/dev") (at (fdt/fdttree-nodes tr) 0))
+                                  (fdt/make-fdtrange 4294967296 4096))))
+                   (_ nil)))
+         "fdt: 0-cell ranges/root and 1-cell root direct >2^32 translation rejected")))
+
 ;; Build a minimal 80-byte MADT GICC (type 11) entry with given phys and gicr bases.
 (def- mk-r3-gicc ((phys i64) (gicr i64)) -> str
   (strbuf-to-str (pzeros (pu64le (pu64le (pu32le (pu64le (pu64le (pu64le (pu64le (pu32le (pu32le (pu32le
@@ -1903,15 +1976,23 @@
                     (hc/halres-reg (hc/hal-attach
                       (hc/halres-reg (hc/hal-add-device (hc/hal-reg-empty 1 100 0 0 1) bdf-dev 1 1)) 1 40 1))
                     sl-irq)))
-         (irq-no-cfi (pci/pci-irq-check r-no-ir 102 1 40 1 0 t f-dev)))
+         (irq-no-cfi (pci/pci-irq-check r-no-ir 102 1 40 1 0 t f-dev))
+         ;; Opus M2: caller passing is-msi=nil on UNTRUSTED|REQUIRE-IR slot (even with IR=0/CFI=0) MUST fail closed!
+         (irq-intx-bypass (pci/pci-irq-check r-no-ir 102 1 40 1 0 nil f-dev))
+         (irq-intx-ok-ir (pci/pci-irq-check r3 102 1 40 1 0 nil f-dev))
+         (irq-ok-act (car (hc/halres-acts irq-ok))))
     (chk s1 (and (match hull ((res/Ok p) (and (fx= (car p) 8192) (fx= (cdr p) 16384))) (_ nil))
                  (match mmio-ok ((res/Ok hr) (and (hc/halres-ok hr) (fx= (hc/hal-installed-count (hc/halres-reg hr)) 1))) (_ nil))
                  (match mmio-hit ((res/Ok hr) (not (hc/halres-ok hr))) (_ nil))
                  (match mmio-stale ((res/Ok hr) (not (hc/halres-ok hr))) (_ nil))
                  (res/err-p mmio-other) (res/err-p mmio-nobar)
-                 (hc/halres-ok irq-ok) (not (hc/halres-ok irq-other))
-                 (not (hc/halres-ok irq-oob)) (not (hc/halres-ok irq-no-cfi)))
-         "pci: HalReg-bound Root 3/4 BDF identity, MSI-X hull/bounds, stale epoch & empty-BAR refusal")))
+                 (hc/halres-ok irq-ok) (fx= (hc/halact-kind irq-ok-act) (hc/ACT-BIND-VECTOR))
+                 (fx= (hc/halact-d irq-ok-act) 1)
+                 (not (hc/halres-ok irq-other))
+                 (not (hc/halres-ok irq-oob)) (not (hc/halres-ok irq-no-cfi))
+                 (not (hc/halres-ok irq-intx-bypass)) (equal (hc/halres-code irq-intx-bypass) "ERR_PERM")
+                 (not (hc/halres-ok irq-intx-ok-ir)) (equal (hc/halres-code irq-intx-ok-ir) "ERR_PERM"))
+         "pci: HalReg-bound Root 3/4 BDF identity, MSI-X hull/bounds, INTx bypass refusal & ACT-BIND-VECTOR mode")))
 
 ;; Verify early enumeration lockdown (with readback verification), ACS isolation groups (strict root/bridge
 ;; bus-range validation, duplicate BDF refusal, alias RID coverage, untrusted endpoint ACS, multi-fn, RID alias,
@@ -4736,6 +4817,55 @@
 ;; 13. Entrypoint
 ;; ---------------------------------------------------------------------------
 
+;; Maturation Phase 1 regressions: Neon L6 (BAR revalidation cross-checks target-func bars against old-bars)
+;; and Neon L5 (SMMUv3 EventQ empty check masks to 8-bit index+wrap 255, ignoring reserved bit 8).
+(def- test-mat1-plat-regressions ((st (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((aps (list (pci/make-pcirange 3758096384 268435456)))
+         (win (res/ok-val (pci/pci-ecam-normalize (pci/PCI-ORIGIN-MCFG) 0 3758096384 0 3 0 aps)))
+         (b-br (pci/pci-bdf-pack 0 0 1 0)) (b-ep (pci/pci-bdf-pack 0 1 0 0))
+         (sb0 (vec 4026531840 0 0 0 0 0))
+         (bs0 (vec (pci/make-pcibar 0 4026531840 16384 nil nil nil)))
+         (bs-mv (vec (pci/make-pcibar 0 4026597376 16384 nil nil nil)))
+         (ep (pci/make-pcifunc 0 1 0 0 32902 4096 65792 0 nil 7 0 0 b-br nil 0 0 1 nil bs0
+               (pci/make-pcicaps 64 t 0 0 0 0 nil 0 (pci/make-pcimsixinfo nil 0 0 0 0 0) 0 0 0)))
+         (funcs (vec (mk-pfunc 0 1 0 1 0 29 29 nil 0 0 1 1 1) ep))
+         (gs (res/ok-val (pci/pci-build-isolation-groups funcs)))
+         (gid (get (pci/pciisogroups-func-to-group gs) b-ep))
+         (r0 (hc/hal-reg-empty 1 100 1 1 1))
+         (r1 (hc/halres-reg (hc/hal-attach (hc/halres-reg (hc/hal-add-device r0 b-ep 1 gid)) gid 40 1)))
+         (rf (fence-group-in-reg (hc/halres-reg (hc/hal-enter-quarantine r1 gid 1 (hc/CAUSE-DEVICE-FATAL))) gid))
+         (st-flr (res/ok-val (pci/pci-flr-begin rf gs funcs b-ep win sb0 5)))
+         (cfg (simp/sim-pci-make-cfg 32902 4096 65792 0 nil 7 sb0))
+         (dev (simp/make-simpcidev 0 1 0 0 cfg (vec 4294950912 0 0 0 0 0) sb0 (vec 0 0 0 0 0 0)
+                64 t 1 nil 0 nil nil 0 0 0 nil))
+         (fab (simp/sim-pci-add-dev (simp/sim-pci-fabric-empty) dev))
+         (flr-run (simp/sim-pci-run-transducer fab (simp/sim-pci-key 0 1 0 0) st-flr pci/pci-flr-step 35))
+         (hw (list (pci/make-pcirange 4026531840 16777216)))
+         ;; Neon L6: passing (bs-mv, bs-mv) when (pcifunc-bars ep) == bs0 != bs-mv MUST be rejected!
+         (rcpt-spoof (pci/pci-post-reset-revalidate-bars rf gid 9 ep (cdr flr-run) bs-mv bs-mv hw nil nil))
+         (rcpt-ok (pci/pci-post-reset-revalidate-bars rf gid 9 ep (cdr flr-run) bs0 bs0 hw nil nil))
+         ;; Neon L5: SMMUv3 EventQ with reserved bit 8 (256) set on cur-prod while low 8 bits match cur-cons
+         ;; MUST report empty (no ops, group stays GS-RUNNING) instead of consuming a phantom event!
+         (sc (mk-smmu-caps 10 t t nil 256 nil))
+         (tp (mk-tpool))
+         ((cs0 iom/IommuExecCtx) (iom/iommu-smmu-bringup 2 0 sc t nil tp 65536 131072 135168 139264 1 2 (iom/iommu-exec-ctx-init)))
+         (spl (res/ok-val (iom/iommu-ctx-plan cs0)))
+         (srun (simp/sim-smmu-run-bus-ops (simp/sim-smmu-inherited 10 t) (iom/iommuplan-bus-ops spl)))
+         ((cs1 iom/IommuExecCtx) (iom/iommu-ack-bringup cs0 (iom/iommuplan-unit spl) (mk-smmu-rcpt (iom/iommuplan-unit spl) srun t)))
+         (su0 (res/ok-val (iom/iommu-ctx-unit cs1)))
+         (iso1 (mk-iso-maps 2 1 (list 256)))
+         (su2 (iom/iommuplan-unit (res/ok-val (iom/iommu-attach-group su0 1 0 (car iso1) (cdr iso1)))))
+         (sr0 (hc/halres-reg (hc/hal-attach (hc/halres-reg (hc/hal-add-device (hc/hal-reg-empty 1 100 1 1 1) 10 1 1)) 1 40 1)))
+         (ev-res (iom/iommu-smmu-consume-event su2 sr0 16 256 128 4096 0 261 5 7))
+         (ev-reg (hc/halres-reg (iom/iommufaultres-hal ev-res))))
+    (chk st (and (not (pci/pcirevalreceipt-ok rcpt-spoof))
+                 (equal (hc/halres-code (pci/pcirevalreceipt-hal rcpt-spoof)) "ERR_DEV_FAULT")
+                 (pci/pcirevalreceipt-ok rcpt-ok)
+                 (hc/halres-ok (iom/iommufaultres-hal ev-res))
+                 (null (iom/iommufaultres-bus-ops ev-res))
+                 (fx= (hc/halgroup-state (hc/hal-group ev-reg 1)) (hc/GS-RUNNING)))
+         "mat1: Neon L6 BAR spoof (new,new) rejected & Neon L5 SMMU EventQ bit-8 reserved empty check")))
+
 ;; Run all ahal-5 firmware-table, PCIe, IOMMU and Arm64 platform tests and exit non-zero on any failure.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((s0 (cons 0 0))
@@ -4748,7 +4878,9 @@
          (s7 (test-fdt-r3-regressions s6))
          (s7b (test-fdt-r3-extra s7))
          (s7c (test-fdt-imap-cache s7b))
-         (s8 (test-acpi-c4 s7c))
+         (s7d (test-fdt-nop-prop-regressions s7c))
+         (s7e (test-fdt-bounds-and-zero-cells s7d))
+         (s8 (test-acpi-c4 s7e))
          (s9 (test-acpi-tables s8))
          (s10 (test-acpi-adversarial s9))
          (s11 (test-acpi-regressions s10))
@@ -4775,7 +4907,8 @@
          (s27d (test-r7-pci-sbr-multi-group-binding s27c))
          (s27e (test-r9-fenced-bar-moved-invalidates-receipt s27d))
          (s27f (test-r10-nonterminal-reset-no-mutate s27e))
-         (s28 (test-pci-iommu-fuzz s27f))
+         (s27g (test-mat1-plat-regressions s27f))
+         (s28 (test-pci-iommu-fuzz s27g))
          (s29 (test-gic-distributor s28))
          (s30 (test-gic-redist-cpu-timer s29))
          (s31 (test-psci s30))

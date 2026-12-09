@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 264 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 265 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5422,15 +5422,16 @@ func xaBeWasmWasiImports(wasi any) any {
 	}
 }
 
-// Verify user AIR before emitting Wasm. Lowering marks modules with validated extern-c imports privileged for FFI.
-func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, exps any, exts any, tgtDesc any, nurseryBytes any) any {
+// Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`).
+// Lowering marks modules with validated extern-c imports privileged for FFI.
+func xaBeWasmCompileModOpts(cmod any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, exps any, exts any, tgtDesc any, nurseryBytes any, shakeP any) any {
 	ffiPrivP := alAnd(pairp(exts), func() any { return xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged") })
 	check := xaAirVerifyModOpts(lmod, ffiPrivP)
 	_ = func() any { if alTruthy(alHead(check)) { return true }; return func() any { panic(xaAirDrvJoinErrs(nth(1, check), "")) }() }()
 	td := tgtDesc
 	wasi := xaTgtWasiP(td)
 	hasFfi := ((!(exps == nil)) || (!(exts == nil)))
-	lmod1 := xaBeWasmShakeUserLmod(lmod, cmod, topFn, fnLblMap, libP, exps)
+	lmod1 := func() any { if alTruthy(shakeP) { return xaBeWasmShakeUserLmod(lmod, cmod, topFn, fnLblMap, libP, exps) }; return lmod }()
 	bcloTbl := xaAirRtBcloTable()
 	bcloRefs0 := xaAirRtCollectBcloRefs(lmod1, cmod)
 	bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, nil)
@@ -5571,7 +5572,8 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 	genNames := xaBeWasmRecNames(xaAppendFast(gens, helpers), nil)
 	exports0 := alCons([]any{"memory", 2, 0}, xaBeWasmExportsFor(genNames, alWrap((genBase + 2)), nil))
 	expFidxs := xaBeWasmExportFidxs(exports0, nil)
-	dl := xaBeWasmLayoutDataShaken(preRecs, nimp, expFidxs, bcloRefs1, mc3)
+	rootFidxs := func() any { if alTruthy(shakeP) { return expFidxs }; return xaAppendFast(expFidxs, xaBeWasmIotaFrom(alTail(r0), alWrap((alTail(r1) - alTail(r0))), nil)) }()
+	dl := xaBeWasmLayoutDataShaken(preRecs, nimp, rootFidxs, bcloRefs1, mc3)
 	segs := nth(0, dl)
 	amap := nth(1, dl)
 	ffiBase := nth(2, dl)
@@ -5592,7 +5594,7 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 	impMem := nth(2, mplan)
 	nthunk := alGet(mc6, "nthunk")
 	tslots := xaBeWasmIotaFrom(thunkBase, nthunk, nil)
-	shk := xaObjWasmPpShake(nth(0, fin), nimp, xaAppendFast(tslots, expFidxs))
+	shk := xaObjWasmPpShake(nth(0, fin), nimp, xaAppendFast(tslots, rootFidxs))
 	remap := alTail(shk)
 	exports := xaBeWasmRemapExports(exports0, remap, nil)
 	types := xaObjWasmPpTypes(reverse(alGet(mc6, "typelist")), alHead(impR), alHead(shk))
@@ -5612,6 +5614,24 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 		alCons(alSym("names"), func() any { if alTruthy(xaBeWasmO(mc6, "strip")) { return nil }; return xaBeWasmKeepNames(xaAppendFast(xaBeWasmImportNames(imports, nil), nth(2, fin)), 0, remap, nil) }()),
 	}
 	return xaObjWasmEmit(spec)
+}
+
+// Default-shaking wrapper over `xa-be-wasm-compile-mod-opts` for existing callers.
+func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, exps any, exts any, tgtDesc any, nurseryBytes any) any {
+	return xaBeWasmCompileModOpts(
+		cmod,
+		lmod,
+		topFn,
+		fnLblMap,
+		dataMap,
+		libP,
+		libPfx,
+		exps,
+		exts,
+		tgtDesc,
+		nurseryBytes,
+		true,
+	)
 }
 
 // Encoder import entries with interned type indices.
