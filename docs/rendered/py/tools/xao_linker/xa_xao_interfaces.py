@@ -358,6 +358,8 @@ def xal_xao6_entry_name(fn: str):
         return "xa-compile-rt-xao7-a64"
     elif al_equal(fn, "xa-compile-rt-xao-air-x64"):
         return "xa-compile-rt-xao7-air-x64"
+    elif al_equal(fn, "xa-compile-rt-acr-xao-air-x64"):
+        return "xa-compile-rt-acr-xao7-air-x64"
     else:
         return None
 
@@ -715,13 +717,10 @@ def xal_build_tc_mode(mode: str) -> str:
     else:
         return al_sub(mode, 0, i)
 
-# Compiler flags after `--` that a user-unit job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`).
+# Compiler flags after `--` that a user-unit or stdlib job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`, `-O2`, `--acr`/`--acr-coop`).
 # local
 def xal_build_dd_flags(mode: str) -> XalStrlist:
-    return append(
-        (["--verify-ir"] if al_truthy(xal_verify_ir_mode_p(mode)) else None),
-        (["--fp-contract=fast"] if (string_find(mode, "+fp-contract=fast", 0) >= 0) else None)
-    )
+    return xal_build_dd_flags_ext(mode)
 
 # Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs.
 # !caps: (!io !fs !exec)
@@ -733,7 +732,9 @@ def xal_exec_compile_job_xao_nt(job: list[Any], ts: str):
         call_fn = al_at(job, 2)
         label = al_at(job, 3)
         cdir = al_at(job, 4)
-        return xal_compile_one_xao_mode([comp, "--call", call_fn], out_xao2, label, cdir, label, al_at(job, 7), ts, (["--verify-ir"] if al_truthy(al_vec_get_or(job, 8, None)) else None))
+        bmode = al_vec_get_or(job, 8, None)
+        dd = (xal_build_dd_flags_ext(bmode) if stringp(bmode) else (["--verify-ir"] if al_truthy(bmode) else None))
+        return xal_compile_one_xao_mode([comp, "--call", call_fn], out_xao2, label, cdir, label, al_at(job, 7), ts, dd)
     else:
         src_path = al_at(job, 2)
         obj_id = al_at(job, 3)
@@ -823,6 +824,8 @@ def xal_cleanup_job_tmps(job: list[Any], ts: str):
         sys_unlink(xal_path_join(cdir, (".tmp_mpre_" + suffix)))
         sys_unlink(xal_path_join(cdir, (".tmp_xme_" + suffix)))
         return xal_cleanup_atomic_tmps(out, ("xme" + str(idx)), ts)
+    elif al_eq(kind, sym("upre")):
+        return xal_cleanup_upre_tmps(job, ts)
     elif al_eq(kind, sym("base")):
         label = al_at(job, 3)
         cdir = al_at(job, 4)
@@ -841,13 +844,15 @@ def xal_cleanup_job_tmps(job: list[Any], ts: str):
         sys_unlink(xal_path_join(cdir, (".tmp_x1_" + tag + "_" + ts + ".xao")))
         return xal_cleanup_atomic_tmps(out, tag, ts)
 
-# Dispatch a tagged compile job ('iface, 'mexp, 'base, or 'user) without !try.
+# Dispatch a tagged compile job ('iface, 'mexp, 'upre, 'base, or 'user) without !try.
 # !caps: (!io !fs !exec)
 def xal_exec_compile_job_nt(job: list[Any], ts: str):
     if al_eq(al_at(job, 0), sym("iface")):
         return xal_exec_iface_job_nt(job, ts)
     elif al_eq(al_at(job, 0), sym("mexp")):
         return xal_exec_mexp_job_nt(job, ts)
+    elif al_eq(al_at(job, 0), sym("upre")):
+        return xal_exec_upre_job_nt(job, ts)
     else:
         return xal_exec_compile_job_xao_nt(job, ts)
 

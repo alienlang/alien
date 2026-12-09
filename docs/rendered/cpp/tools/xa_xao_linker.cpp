@@ -338,7 +338,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 
 /// Return the single-line CLI usage string for alien-link.
 [[nodiscard]] std::string xal_usage_line() {
-  return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [--verify-ir] [--fp-contract=fast|off] [--json] | --self-test | --help";
+  return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--json] | --self-test | --help";
 }
 
 /// Check whether the leading CLI argument requests help (--help or -h).
@@ -397,10 +397,12 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       const auto workers = al_at_c<4>(opts);
       const auto bss_sz = al_at_c<5>(opts);
       const auto as_json = al_at_c<6>(opts);
-      const auto mode = xal_compiler_build_mode(
+      const auto mode = xal_compiler_build_mode_ex(
         al_at_c<9>(opts),
         al_at_c<10>(opts),
-        al_vec_get_or(opts, int64_t{11}, "")
+        al_vec_get_or(opts, int64_t{11}, ""),
+        al_vec_get_or(opts, int64_t{12}, nullptr),
+        al_vec_get_or(opts, int64_t{13}, "")
       );
       const auto target = al_at_c<8>(opts);
       if (al_equal(man, "") || al_equal(out_elf, "") || al_equal(comp, "")) {

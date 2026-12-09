@@ -5,7 +5,7 @@
 %% Return the single-line CLI usage string for alien-link.
 % -spec xal_usage_line() -> string().
 xal_usage_line() ->
-    "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [--verify-ir] [--fp-contract=fast|off] [--json] | --self-test | --help".
+    "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--json] | --self-test | --help".
 
 %% Check whether the leading CLI argument requests help (--help or -h).
 % -spec xal_help_arg_p(xal_strlist()) -> boolean().
@@ -72,7 +72,13 @@ xa_cli_main() ->
                             Workers = al_at(Opts, 4),
                             BssSz = al_at(Opts, 5),
                             AsJson = al_at(Opts, 6),
-                            Mode = xal_compiler_build_mode(al_at(Opts, 9), al_at(Opts, 10), al_vec_get_or(Opts, 11, "")),
+                            Mode = xal_compiler_build_mode_ex(
+                                al_at(Opts, 9),
+                                al_at(Opts, 10),
+                                al_vec_get_or(Opts, 11, ""),
+                                al_vec_get_or(Opts, 12, nil),
+                                al_vec_get_or(Opts, 13, "")
+                            ),
                             Target = al_at(Opts, 8),
                             case ((Man =:= "") orelse (OutElf =:= "") orelse (Comp =:= "")) of
                                 true -> print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set"),

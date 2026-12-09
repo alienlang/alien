@@ -711,6 +711,8 @@ xa_air_rt_bclo_table_b(M1) ->
             ["bytes_chacha20_poly1305_open", 4],
             ["bytes_sha512", 1],
             ["bytes_sha384", 1],
+            ["bytes_sha1", 1],
+            ["bytes_hmac_sha1", 2],
             ["bytes_blake2b", 3],
             ["bytes_blake2b_param", 5],
             ["bytes_keccak_f1600", 1],

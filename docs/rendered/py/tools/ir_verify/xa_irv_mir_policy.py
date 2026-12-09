@@ -1098,6 +1098,7 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_keccak_f1600") or
             al_equal(nm, "rt_b_bytes_sha512") or
             al_equal(nm, "rt_b_bytes_sha384") or
+            al_equal(nm, "rt_b_bytes_sha1") or
             al_equal(nm, "rt_b_bytes_keccak_f1600_4x")):
             return 1
         elif (al_equal(nm, "rt_b_bytes_u32_at") or
@@ -1114,7 +1115,8 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_find_non_ascii") or
             al_equal(nm, "rt_b_bytes_scan_atom") or
             al_equal(nm, "rt_b_bytes_find_html_special") or
-            al_equal(nm, "rt_b_bytes_aes128_ecb_block")):
+            al_equal(nm, "rt_b_bytes_aes128_ecb_block") or
+            al_equal(nm, "rt_b_bytes_hmac_sha1")):
             return 2
         elif (al_equal(nm, "rt_b_bytes_patch_u32") or
             al_equal(nm, "rt_b_bytes_write_file") or

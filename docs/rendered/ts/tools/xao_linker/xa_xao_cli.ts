@@ -50,17 +50,17 @@ function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROX
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /**
- * Options vec (12 slots):
+ * Options vec (14 slots):
  * 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
- * 11:fp-contract ("", "off" or "fast")
+ * 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop")
  * Construct the default CLI options vector expected by xal-parse-cli.
  */
 // local
 function xalDefaultCliOpts(): readonly unknown[] {
-  return ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux", "", null, ""];
+  return ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux", "", null, "", null, ""];
 }
 
-/** Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, and typecheck mode. */
+/** Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, and typecheck mode. */
 export function xalParseCli(args: XalStrlist, opts: readonly unknown[]): unknown {
   if ((al_len(opts) < 11n)) {
     return [null, "Internal error: xal-parse-cli requires an 11-slot options vector"];
@@ -77,6 +77,28 @@ export function xalParseCli(args: XalStrlist, opts: readonly unknown[]): unknown
       return xalParseCli(rem, mapPut(opts, 6n, true));
     } else if (al_equal(flag, "--verify-ir")) {
       return xalParseCli(rem, mapPut(opts, 10n, true));
+    } else if ((al_equal(flag, "-O2") || al_equal(flag, "--O2"))) {
+      if ((al_len(opts) < 14n)) {
+        return [null, "Internal error: -O2 requires a 14-slot options vector"];
+      } else if (al_equal(al_at(opts, 13n), "acr-coop")) {
+        return [null, "CLI error: --acr-coop cannot be combined with -O2"];
+      } else {
+        return xalParseCli(rem, mapPut(opts, 12n, true));
+      }
+    } else if (al_equal(flag, "--acr")) {
+      if ((al_len(opts) < 14n)) {
+        return [null, "Internal error: --acr requires a 14-slot options vector"];
+      } else {
+        return xalParseCli(rem, (al_equal(al_at(opts, 13n), "acr-coop") ? opts : mapPut(opts, 13n, "acr")));
+      }
+    } else if (al_equal(flag, "--acr-coop")) {
+      if ((al_len(opts) < 14n)) {
+        return [null, "Internal error: --acr-coop requires a 14-slot options vector"];
+      } else if (al_truthy(al_at(opts, 12n))) {
+        return [null, "CLI error: --acr-coop cannot be combined with -O2"];
+      } else {
+        return xalParseCli(rem, mapPut(opts, 13n, "acr-coop"));
+      }
     } else if ((al_equal(flag, "--fp-contract=fast") || al_equal(flag, "--fp-contract=off"))) {
       if ((al_len(opts) < 12n)) {
         return [null, "Internal error: --fp-contract requires a 12-slot options vector"];
@@ -2488,11 +2510,25 @@ export function xalStXifResolution(comp: string): unknown {
                                           "(def fwd () (two)) (def spin-b (n) (spin-a n))",
                                           "(def main () (list (bind (x y) (two) (list x y)) (bind (x y) (fwd) (list x y)) (bind (a b c) (three 5) (list a b c))\n           (spin-a 1000000)))"
                                         ], "((1 2) (1 2) (5 6 7) done)", null),
-                                        () => xalStXifBuild(comp, "cross-unit &rest packing (bare and typed, direct and apply)", [
-                                          "(def g (a &rest xs) (list a xs))\n         (def u1-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))",
-                                          "(def fwd (q) (g q 20 30))",
-                                          "(def main () (list (g 10 20) (u1-sum 10 1 2 3) (fwd 10) (apply g 10 (list 1 2)) (g 10)))"
-                                        ], "((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))", null)
+                                        () => al_or(
+                                          xalStXifBuild(comp, "cross-unit &rest packing (bare and typed, direct and apply)", [
+                                            "(def g (a &rest xs) (list a xs))\n         (def u1-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))",
+                                            "(def fwd (q) (g q 20 30))",
+                                            "(def main () (list (g 10 20) (u1-sum 10 1 2 3) (fwd 10) (apply g 10 (list 1 2)) (g 10)))"
+                                          ], "((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))", null),
+                                          () => al_or(
+                                            xalStXifBuild(comp, "private defmacro with cross-unit module import", [
+                                              "(module m1 (export f) (def f () -> i64 42))",
+                                              "(module m2 (export g) (import m1 :as m1) (defmacro id (x) x) (def g () -> i64 (id (m1/f))))",
+                                              "(import m2 :as m2) (def main () -> i64 (m2/g))"
+                                            ], "42", null),
+                                            () => xalStXifBuild(comp, "private defmacro with unqualified cross-unit import", [
+                                              "(module m1 (export f) (def f () -> i64 40))",
+                                              "(module m2 (export g) (import m1) (defmacro add2 (x) `(+ ,x 2)) (def g () -> i64 (add2 (f))))",
+                                              "(import m2 :as m2) (def main () -> i64 (m2/g))"
+                                            ], "42", null)
+                                          )
+                                        )
                                       )
                                     )
                                   )

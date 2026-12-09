@@ -1337,11 +1337,12 @@ export function xctRtKind(name: string): unknown {
     al_equal(name, "rt_b_bytes_keccak_sponge") ||
     al_equal(name, "rt_b_bytes_sha512") ||
     al_equal(name, "rt_b_bytes_sha384") ||
+    al_equal(name, "rt_b_bytes_sha1") ||
     al_equal(name, "rt_b_sha256") ||
     al_equal(name, "rt_b_bytes_keccak_f1600_4x") ||
     al_equal(name, "rt_b_bytes_keccak_xof4x"))) {
     return "keccak";
-  } else if (al_equal(name, "rt_b_hmac_sha256")) {
+  } else if ((al_equal(name, "rt_b_hmac_sha256") || al_equal(name, "rt_b_bytes_hmac_sha1"))) {
     return "hmac";
   } else if ((al_equal(name, "rt_b_bytes_blake2b") || al_equal(name, "rt_b_bytes_blake2b_param"))) {
     return "blake2b";
@@ -1677,6 +1678,7 @@ export function xctRtKeccak(c: XaiCfgMap, name: string, args: readonly unknown[]
     al_equal(name, "rt_b_bytes_sha512") ||
     al_equal(name, "rt_b_sha256") ||
     al_equal(name, "rt_b_bytes_sha384") ||
+    al_equal(name, "rt_b_bytes_sha1") ||
     al_equal(name, "rt_b_bytes_keccak_f1600_4x")) ? 1n : (al_equal(name, "rt_b_bytes_keccak_absorb") ? 3n : 4n));
   const c1 = xctNeedPub(c, a0, ("string pointer passed to " + name), where);
   const c2 = (
@@ -1691,9 +1693,9 @@ export function xctRtKeccak(c: XaiCfgMap, name: string, args: readonly unknown[]
 }
 
 /**
- * CT summary of `hmac-sha256` (`rt_b_hmac_sha256`): both string pointers and lengths must be public (they select the
- * key-preparation path and fix the block count and padding); the SHA-256 compression (scalar rounds or the
- * `--ct-leaf`-audited SHA-NI / ARMv8 leaf) is data-independent, so key and message content join into the 32-byte digest.
+ * CT summary of `hmac-sha256` (`rt_b_hmac_sha256`) and `bytes-hmac-sha1` (`rt_b_bytes_hmac_sha1`): both string
+ * pointers and lengths must be public (they select the key-preparation path and fix the block count and padding); the
+ * hash compression is data-independent, so key and message content join into the fixed-size digest (32 or 20 bytes).
  */
 export function xctRtHmac(c: XaiCfgMap, name: string, args: readonly unknown[], site: string, where: string): unknown {
   const k = xctBaseIds(xctArg(args, 0n));
@@ -1705,7 +1707,8 @@ export function xctRtHmac(c: XaiCfgMap, name: string, args: readonly unknown[], 
   const [mc, mcfx] = xctRgReadLoop(c1, m, 16n, null, true);
   const c2 = (al_truthy(ks) ? xctViol(c1, (where + ": secret key length passed to " + name)) : c1);
   const c3 = (al_truthy(ms) ? xctViol(c2, (where + ": secret message length passed to " + name)) : c2);
-  return [xctRgPut(c3, site, null, (al_truthy(kc) ? kc : mc), null, "str"), xctWithLn(xctPtrAv(site, "str"), mapPut(new Map(), 32n, true))];
+  const dlen = (al_equal(name, "rt_b_bytes_hmac_sha1") ? 20n : 32n);
+  return [xctRgPut(c3, site, null, (al_truthy(kc) ? kc : mc), null, "str"), xctWithLn(xctPtrAv(site, "str"), mapPut(new Map(), dlen, true))];
 }
 
 /**
@@ -1746,9 +1749,11 @@ export function xctRtBlake2b(c: XaiCfgMap, name: string, args: readonly unknown[
   return [xctRgPut((al_truthy(ms) ? xctViol(c2, (where + ": secret string length passed to " + name)) : c2), site, null, cs, null, "str"), xctWithLn(xctPtrAv(site, "str"), ln)];
 }
 
-/** Length set of a SHA-2 or sponge digest: 64, 48 or 32 bytes, or the sponge's known positive output length (else nil). */
+/** Length set of a SHA-1, SHA-2 or sponge digest: 64, 48, 32 or 20 bytes, or the sponge's known positive output length (else nil). */
 export function xctHashLn(name: string, a3: unknown): unknown {
-  if (al_equal(name, "rt_b_sha256")) {
+  if (al_equal(name, "rt_b_bytes_sha1")) {
+    return mapPut(new Map(), 20n, true);
+  } else if (al_equal(name, "rt_b_sha256")) {
     return mapPut(new Map(), 32n, true);
   } else if (al_equal(name, "rt_b_bytes_sha512")) {
     return mapPut(new Map(), 64n, true);

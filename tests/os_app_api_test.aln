@@ -2323,6 +2323,32 @@
     (check (and (fx= (os/runout-code out) 0) (equal (os/runout-msg out) "128 ERR_LIMIT")) "sandboxed app stops at its frame quota")
     (expect (tr (os/runout-kst out) "shell" "mem_alloc_pages" (vec 16 "s" "s")) "OK" "other domains keep their frames")))
 
+;; Tail-recursive check that each expanded os_sys error code is registered in os-err-known-p.
+(def- check-err-codes ((xs (list str))) -> bool
+  (if (null xs) t
+    (let* ((c (car xs)) (e (y/os-err c "probe")))
+      (check (and (y/os-err-known-p e) (equal (y/os-err-code e) c)) (cat "os-err-known-p recognizes " c))
+      (check-err-codes (cdr xs)))))
+
+;; Tail-recursive check that each HW-HAL dev_* op is registered in os-op-known-p and rejected with ERR_NOSYS by os_ref.
+(def- check-dev-ops ((st any) (xs (list str))) -> bool
+  (if (null xs) t
+    (let ((op (car xs)))
+      (check (y/os-op-known-p op) (cat "os-op-known-p recognizes " op))
+      (expect (tr st "shell" op (vec)) "ERR_NOSYS" (cat "os_ref rejects empty-arg HAL op " op " with ERR_NOSYS"))
+      (expect (tr st "shell" op (vec "c1" 0 4096 1)) "ERR_NOSYS" (cat "os_ref rejects HAL op " op " with ERR_NOSYS"))
+      (check-dev-ops st (cdr xs)))))
+
+;; Confirm all 8 expanded os_sys error codes and 5 HW-HAL dev_* service ops are registered in lib/os_sys.aln,
+;; unregistered names are rejected, and os_ref (which omits HAL Tier-2) fails closed with ERR_NOSYS.
+(def- test-registry-expansion () -> any
+  (let ((st (boot)))
+    (check-err-codes '("ERR_CORRUPT" "ERR_SIG" "ERR_ROLLBACK" "ERR_DEV_FAULT" "ERR_DEV_TIMEOUT"
+                       "ERR_NET_RESET" "ERR_NET_TIMEOUT" "ERR_NET_PROTO"))
+    (check (not (y/os-err-known-p (y/os-err "ERR_BOGUS" "probe"))) "unregistered error code rejected by os-err-known-p")
+    (check-dev-ops st '("dev_mmio_map" "dev_dma_map" "dev_dma_unmap" "dev_dma_lend" "dev_reset"))
+    (check (not (y/os-op-known-p "dev_bogus_op")) "unknown dev op rejected by os-op-known-p")))
+
 ;; Run every suite.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !try !exec)
   (let* ((script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
@@ -2344,7 +2370,7 @@
     (test-sdk-borrowed-k-strip) (test-sdk-borrowed-k-oneshot-strip) (test-sdk-oneshot-stat-rights) (test-sdk-malformed-programs) (test-host-fault-boundary)
     (test-index-shadow-walk) (test-frame-index-fallbacks) (test-audit-ring-shift)
     (test-frame-quota-hog) (test-frame-quota-accounting) (test-frame-quota-inflight) (test-foreign-frame-nondisclosure) (test-reservation-cap)
-    (test-sdk-frame-hog)
+    (test-sdk-frame-hog) (test-registry-expansion)
     (test-caps-none root) (test-demo-child root) (test-wasm-null-buf-guard root)
     (print "[PASS] AlienOS App API: reference driver, scheduler, service/broker, host adapter, --caps none, demo driver")
     0))
