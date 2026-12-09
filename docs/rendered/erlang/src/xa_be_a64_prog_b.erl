@@ -1,20 +1,24 @@
-% [Alien pure view (erlang) | 137 fns, 0 structs | 8 effectful]
+% [Alien pure view (erlang) | 145 fns, 0 structs | 8 effectful]
 -module(alien_mod).
--export([xa_be_a64_trampoline_ir/0, xa_be_a64_trampoline_ir_opts/1, xa_be_a64_init_syms_loop/3, xa_be_a64_init_bigs_loop/3, xa_be_a64_q_list_split/2, xa_be_a64_f64_two64/0, xa_be_a64_f64_ldexp/2, xa_be_a64_f64_scale_step/4, xa_be_a64_f64_to_bits/1, xa_be_a64_q_init_vec_loop/6, xa_be_a64_init_qvec_heap/6, xa_be_a64_q_init_vec_heap_loop/7, xa_be_a64_q_init_list_loop/6, xa_be_a64_init_qmap/5, xa_be_a64_init_qlist/5, xa_be_a64_init_qval/5, xa_be_a64_init_quotes_loop/4, xa_be_a64_init_program_ir_as/5, xa_be_a64_init_program_ir/3, xa_be_a64_shake_add_clo_ref/2, xa_be_a64_shake_fn_refs_inst/2, xa_be_a64_shake_fn_refs_term/2, xa_be_a64_shake_scan_insts/4, xa_be_a64_shake_scan_blks/4, xa_be_a64_shake_scan_mod_fns/2, xa_be_a64_shake_reg_aliases/3, xa_be_a64_shake_build_rt_maps/4, xa_be_a64_shake_worklist/4, xa_be_a64_shake_filter_fns/3, xa_be_a64_shake_rt_fns/3, xa_be_a64_collect_bclo_flbls/3, xa_be_a64_merge_bclos_loop/3, xa_be_a64_merge_bclos/2, xa_be_a64_collect_lbls_into/2, xa_be_a64_extra_roots/3, xa_be_a64_unused_jit_cli_stubs/1, xa_be_a64_collect_sdefs_into/2, xa_be_a64_collect_chunks_lbls/2, xa_be_a64_finish_elf_from_user_opts/8, xa_be_a64_finish_elf_from_user/7, xa_be_a64_merge_top_fused/3, xa_be_a64_build_elf_from_air_opts/8, xa_be_a64_build_elf_from_cmod/2, xa_be_a64_cmod_with_tgt/1, xa_be_a64_build_elf_from_cmod_tgt/2, xa_be_a64_build_elf_from_air/5, xa_be_a64_compile_elf_packed/1, xa_be_a64_compile_to_elf_file/2, xa_be_a64_jit_ext_tbl/2, xa_be_a64_jit_lookup_ext/2, xa_be_a64_jit_emit_mov64_onto/3, xa_be_a64_jit_add_veneer/5, xa_be_a64_jit_rewrite_code/7, xa_be_a64_jit_rewrite_data/4, xa_be_a64_emit_jit/4, xa_be_a64_data_quote/4, xa_be_a64_compile_jit_from_cmod/3, xa_be_a64_compile_jit/3, xa_be_a64_compile_jit_sandbox/4, xa_be_a64_xao_widen_ext_bcond/3, xa_be_a64_enc_text_xao_bcond_far/6, xa_be_a64_enc_text_xao_cbz_far/7, xa_be_a64_enc_text_xao_tbz_far/8, xa_be_a64_enc_text_xao_loop/6, xa_be_a64_enc_text_xao_chs/1, xa_be_a64_enc_text_xao/1, xa_be_a64_enc_text_xao_bin/1, xa_be_a64_enc_data_xao_loop/5, xa_be_a64_enc_data_xao/1, xa_be_a64_enc_data_xao_bin/1, xa_be_a64_tramp_save_regs/3, xa_be_a64_tramp_load_regs/3, xa_be_a64_tramp_reg_pairs/4, xa_be_a64_tramp_save_tc_loop/3, xa_be_a64_tramp_restore_tc_loop/3, xa_be_a64_tramp_tc_specs/0, xa_be_a64_tramp_init_gc_slots/3, xa_be_a64_tramp_marshal_args_cls/5, xa_be_a64_tramp_load_alien_args/3, xa_be_a64_tramp_marshal_ret/3, xa_be_a64_tramp_err_ret/3, xa_be_a64_tramp_zero_ret/2, xa_be_a64_tramp_sa_tc_onto/3, xa_be_a64_tramp_clear_err_onto/5, xa_be_a64_emit_c_tramp_core_lse_err/8, xa_be_a64_emit_c_tramp_core_lse/7, xa_be_a64_leaf_sig_ok_p/3, xa_be_a64_leaf_air_ok_p/3, xa_be_a64_leaf_fix_regs/3, xa_be_a64_leaf_stack_tail/1, xa_be_a64_leaf_strip_head/3, xa_be_a64_leaf_labels/4, xa_be_a64_leaf_cc_mask/1, xa_be_a64_leaf_read_p/3, xa_be_a64_leaf_reads_p/4, xa_be_a64_leaf_transfer/8, xa_be_a64_leaf_mins/2, xa_be_a64_leaf_branch_pos/1, xa_be_a64_leaf_mir_ok_p/5, xa_be_a64_leaf_label/2, xa_be_a64_leaf_emit/7, xa_be_a64_leaf_strip_mv/2, xa_be_a64_leaf_clone/6, xa_be_a64_leaf_check_args/4, xa_be_a64_leaf_tag_args/3, xa_be_a64_leaf_entry/4, xa_be_a64_leaf_index/3, xa_be_a64_leaf_tramp/4, xa_be_a64_leaf_st_ir/1, xa_be_a64_leaf_st_mir/2, xa_be_a64_leaf_st_air/3, xa_be_a64_leaf_selftest/0, xa_be_a64_emit_c_tramp_core/6, xa_be_a64_emit_export_c_tramp_lbl_opts_lse/6, xa_be_a64_emit_export_c_tramp_lbl_opts/5, xa_be_a64_emit_export_c_tramp_lbl/4, xa_be_a64_emit_callback_tramps_loop/6, xa_be_a64_emit_callback_tramps_lse/5, xa_be_a64_emit_callback_tramps/4, xa_be_a64_emit_export_c_tramp/3, xa_be_a64_emit_lib_lifecycle_wrappers/1, xa_be_a64_emit_pthread_start_tramp/0, xa_be_a64_emit_darwin_main_sized/3, xa_be_a64_emit_darwin_main/2, xa_be_a64_emit_linux_c_main/2, xa_a64_media_leaf_ir/2]).
+-export([xa_be_a64_trampoline_ir/0, xa_be_a64_trampoline_ir_shaken/3, xa_be_a64_trampoline_ir_opts/1, xa_be_a64_init_syms_loop/3, xa_be_a64_init_bigs_loop/3, xa_be_a64_q_list_split/2, xa_be_a64_f64_two64/0, xa_be_a64_f64_ldexp/2, xa_be_a64_f64_scale_step/4, xa_be_a64_f64_to_bits/1, xa_be_a64_q_init_vec_loop/6, xa_be_a64_init_qvec_heap/6, xa_be_a64_q_init_vec_heap_loop/7, xa_be_a64_q_init_list_loop/6, xa_be_a64_init_qmap/5, xa_be_a64_init_qlist/5, xa_be_a64_init_qval/5, xa_be_a64_init_quotes_loop/4, xa_be_a64_init_program_ir_as/5, xa_be_a64_init_program_ir/3, xa_be_a64_shake_add_clo_ref/2, xa_be_a64_shake_fn_refs_inst/2, xa_be_a64_shake_fn_refs_term/2, xa_be_a64_shake_scan_insts/4, xa_be_a64_shake_scan_blks/4, xa_be_a64_shake_scan_mod_fns/2, xa_be_a64_shake_reg_aliases/3, xa_be_a64_shake_build_rt_maps/4, xa_be_a64_shake_worklist/4, xa_be_a64_shake_filter_fns/3, xa_be_a64_shake_rt_fns/3, xa_be_a64_collect_bclo_flbls/3, xa_be_a64_merge_bclos_loop/3, xa_be_a64_merge_bclos/2, xa_be_a64_collect_lbls_into/2, xa_be_a64_extra_roots/3, xa_be_a64_unused_jit_cli_stubs/1, xa_be_a64_collect_sdefs_into/2, xa_be_a64_collect_chunks_lbls/2, xa_be_a64_finish_elf_from_user_opts/8, xa_be_a64_finish_elf_from_user/7, xa_be_a64_merge_top_fused/3, xa_be_a64_build_elf_from_air_opts/8, xa_be_a64_build_elf_from_cmod/2, xa_be_a64_cmod_with_tgt/1, xa_be_a64_build_elf_from_cmod_tgt/2, xa_be_a64_build_elf_from_air/5, xa_be_a64_compile_elf_packed/1, xa_be_a64_compile_to_elf_file/2, xa_be_a64_jit_ext_tbl/2, xa_be_a64_jit_lookup_ext/2, xa_be_a64_jit_emit_mov64_onto/3, xa_be_a64_jit_add_veneer/5, xa_be_a64_jit_rewrite_code/7, xa_be_a64_jit_rewrite_data/4, xa_be_a64_emit_jit/4, xa_be_a64_data_quote/4, xa_be_a64_compile_jit_from_cmod/3, xa_be_a64_compile_jit/3, xa_be_a64_compile_jit_sandbox/4, xa_be_a64_xao_widen_ext_bcond/3, xa_be_a64_enc_text_xao_bcond_far/6, xa_be_a64_enc_text_xao_cbz_far/7, xa_be_a64_enc_text_xao_tbz_far/8, xa_be_a64_enc_text_xao_loop/6, xa_be_a64_enc_text_xao_chs/1, xa_be_a64_enc_text_xao/1, xa_be_a64_enc_text_xao_bin/1, xa_be_a64_enc_data_xao_loop/5, xa_be_a64_enc_data_xao/1, xa_be_a64_enc_data_xao_bin/1, xa_be_a64_tramp_save_regs/3, xa_be_a64_tramp_load_regs/3, xa_be_a64_tramp_reg_pairs/4, xa_be_a64_tramp_save_tc_loop/3, xa_be_a64_tramp_restore_tc_loop/3, xa_be_a64_tramp_tc_specs/0, xa_be_a64_tramp_init_gc_slots/3, xa_be_a64_tramp_marshal_args_cls/5, xa_be_a64_tramp_load_alien_args/3, xa_be_a64_tramp_marshal_ret/3, xa_be_a64_tramp_err_ret/3, xa_be_a64_tramp_zero_ret/2, xa_be_a64_tramp_sa_tc_onto/3, xa_be_a64_tramp_clear_err_onto/5, xa_be_a64_emit_c_tramp_core_lse_err/8, xa_be_a64_emit_c_tramp_core_lse/7, xa_be_a64_leaf_sig_ok_p/3, xa_be_a64_leaf_air_ok_p/3, xa_be_a64_leaf_fix_regs/3, xa_be_a64_leaf_stack_tail/1, xa_be_a64_leaf_strip_head/3, xa_be_a64_leaf_labels/4, xa_be_a64_leaf_cc_mask/1, xa_be_a64_leaf_read_p/3, xa_be_a64_leaf_reads_p/4, xa_be_a64_leaf_transfer/8, xa_be_a64_leaf_mins/2, xa_be_a64_leaf_branch_pos/1, xa_be_a64_leaf_mir_ok_p/5, xa_be_a64_leaf_label/2, xa_be_a64_leaf_emit/7, xa_be_a64_leaf_strip_mv/2, xa_be_a64_leaf_clone/6, xa_be_a64_leaf_check_args/4, xa_be_a64_leaf_tag_args/3, xa_be_a64_leaf_entry/4, xa_be_a64_leaf_index/3, xa_be_a64_leaf_tramp/4, xa_be_a64_leaf_st_ir/1, xa_be_a64_leaf_st_mir/2, xa_be_a64_leaf_st_air/3, xa_be_a64_leaf_selftest/0, xa_be_a64_emit_c_tramp_core/6, xa_be_a64_emit_export_c_tramp_lbl_opts_lse/6, xa_be_a64_emit_export_c_tramp_lbl_opts/5, xa_be_a64_emit_export_c_tramp_lbl/4, xa_be_a64_emit_callback_tramps_loop/6, xa_be_a64_emit_callback_tramps_lse/5, xa_be_a64_emit_callback_tramps/4, xa_be_a64_emit_export_c_tramp/3, xa_be_a64_emit_lib_lifecycle_wrappers/1, xa_be_a64_emit_pthread_start_tramp/0, xa_be_a64_emit_darwin_main_sized/3, xa_be_a64_emit_darwin_main/2, xa_be_a64_emit_linux_c_main/2, xa_a64_media_leaf_ir/2]).
 
 %% Concatenate all hand-written AArch64 startup, GC, closure, thread, try/catch, and sandbox trampolines.
 xa_be_a64_trampoline_ir() ->
     xa_be_a64_trampoline_ir_opts(nil).
 
-%% Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher.
-xa_be_a64_trampoline_ir_opts(CliMainP) ->
+%% Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher and optional HW leaves.
+xa_be_a64_trampoline_ir_shaken(CliMainP, ShaniP, Crc32cP) ->
     xa_append_fast(
         xa_be_a64_tramp_start_ir_opts(CliMainP),
         xa_append_fast(
             xa_be_a64_tramp_core_ir(),
-            xa_append_fast(xa_be_a64_tramp_try_ir(), xa_be_a64_tramp_sb_ir())
+            xa_append_fast(xa_be_a64_tramp_try_ir(), xa_be_a64_tramp_sb_ir_opts(ShaniP, Crc32cP))
         )
     ).
+
+%% Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher.
+xa_be_a64_trampoline_ir_opts(CliMainP) ->
+    xa_be_a64_trampoline_ir_shaken(CliMainP, true, true).
 
 %% Pure AArch64 initializer helpers (syms, bigs, quotes) without x86 codegen
 %% Emit startup code interning every static symbol literal via `rt_intern_buf` into its `xsym_*` global.
@@ -817,7 +821,6 @@ xa_be_a64_extra_roots_opts(Cmod0c, BcloFlbls, UsesJitP, CliMainP) ->
         "rt_fatal_str",
         "rt_b_vec",
         "rt_rem_slot",
-        "rt_w2p_alloc_vec_nil",
         "rt_arena_unwind_to",
         "rt_arena_unwind_to_depth",
         "rt_sigaction_ign_pipe",
@@ -860,10 +863,7 @@ xa_be_a64_extra_roots_opts(Cmod0c, BcloFlbls, UsesJitP, CliMainP) ->
         true -> R0;
         false -> al_cons("rt_cstr_to_num", R0)
     end,
-    R2 = case al_null(xa_cmod_xcmquos(Cmod0c)) of
-        true -> R1;
-        false -> ["rt_b_cons" | ["rt_b_map_from_pairs" | al_cons("rt_cstr_to_num", R1)]]
-    end,
+    R2 = xa_air_rt_scan_quos_roots(xa_cmod_xcmquos(Cmod0c), nil, R1),
     R2.
 
 %% Emit minimal exit/ret stubs for `rt_sandbox_worker_main` / `rt_w2s_jit_cli_*` when JIT was shaken out.
@@ -882,7 +882,141 @@ xa_be_a64_unused_jit_cli_stubs(RtMod) ->
         true -> [[lbl, "rt_w2s_jit_cli_cleanup"] | al_cons([ret], S1)];
         false -> S1
     end,
-    xa_be_a64_standalone_jit_stubs(xa_air_rt_standalone_jit_alts(), Fns, S2).
+    Alts = xa_append_fast(xa_air_rt_standalone_jit_alts(), xa_air_rt_zero_stub_alts()),
+    xa_be_a64_standalone_jit_stubs(Alts, Fns, S2).
+
+%% Collect all string relocation target labels from one AArch64 chunk relocation list `rels` into `m`.
+% local
+xa_be_a64_collect_rels_lbls(Rels, M) ->
+    case (Rels =:= nil orelse Rels =:= []) of
+        true -> M;
+        false ->
+            Lbl = al_nth(2, al_car(Rels)),
+            xa_be_a64_collect_rels_lbls(
+                al_cdr(Rels),
+                case is_list(Lbl) of
+                    true -> xa_sb_put(Lbl, true, M);
+                    false -> M
+                end
+            )
+    end.
+
+%% Collect all string relocation target labels across packed AArch64 code chunks `chunks` into `m`.
+% local
+xa_be_a64_collect_chunks_rel_lbls(Chunks, M) ->
+    case (Chunks =:= nil orelse Chunks =:= []) of
+        true -> M;
+        false ->
+            xa_be_a64_collect_chunks_rel_lbls(
+                al_cdr(Chunks),
+                xa_be_a64_collect_rels_lbls(al_nth(2, al_car(Chunks)), M)
+            )
+    end.
+
+%% Collect all string target labels referenced by `(addr lbl)` entries in AArch64 user data `udata` into `m`.
+% local
+xa_be_a64_collect_udata_lbls(Udata, M) ->
+    case (Udata =:= nil orelse Udata =:= []) of
+        true -> M;
+        false ->
+            It = al_car(Udata),
+            case ((is_list(It) andalso It =/= []) andalso (al_car(It) =:= addr) andalso is_list(al_nth(1, It))) of
+                true -> xa_be_a64_collect_udata_lbls(al_cdr(Udata), xa_sb_put(al_nth(1, It), true, M));
+                false -> xa_be_a64_collect_udata_lbls(al_cdr(Udata), M)
+            end
+    end.
+
+%% True when AArch64 runtime `.data` label `nm` must be retained for `live-lbls`.
+% local
+xa_be_a64_rt_data_keep_lbl_p(Nm, LiveLbls) ->
+    case xa_sb_has_p(Nm, LiveLbls) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case xa_rt_bss_buffer_p(Nm) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    ((Nm =:= "rt_jit_symtab") orelse ((al_len(Nm) >= 7) andalso (al_sub(Nm, 0, 7) =:= "rt_clo_")))
+            end
+    end.
+
+%% Merge an incoming AArch64 alignment directive `it` onto `pend-align`, keeping `'align16` over `'align8`.
+% local
+xa_be_a64_merge_align(PendAlign, It) ->
+    case ((not (PendAlign =:= nil orelse PendAlign =:= [])) andalso (al_car(PendAlign) =:= align16)) of
+        true -> PendAlign;
+        false -> It
+    end.
+
+%% Shake canonical AArch64 runtime `.data` directives `xs` against referenced label map `live-lbls`, always preserving
+%% the GC root range (`a64_static_roots_start`/`rt_static_roots_start..rt_static_roots_end`), the 416-byte `--gc-size`
+%% anchor block (`rt_cli_argc..rt_peer_lock`), `rt_clo_*` closures, and `rt_jit_symtab`.
+% local
+xa_be_a64_shake_rt_data_loop(Xs, LiveLbls, Pin, Keep, PendAlign, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            It = al_car(Xs),
+            Op = case (is_list(It) andalso It =/= []) of
+                true -> al_car(It);
+                false -> nil
+            end,
+            case ((Op =:= align8) orelse (Op =:= align16)) of
+                true -> case (not (Pin =:= nil orelse Pin =:= [])) of
+                    true -> xa_be_a64_shake_rt_data_loop(al_cdr(Xs), LiveLbls, Pin, Keep, nil, al_cons(It, Acc));
+                    false ->
+                        xa_be_a64_shake_rt_data_loop(
+                            al_cdr(Xs),
+                            LiveLbls,
+                            nil,
+                            Keep,
+                            xa_be_a64_merge_align(PendAlign, It),
+                            Acc
+                        )
+                end;
+                false -> case (Op =:= lbl) of
+                    true -> Nm = al_nth(1, It),
+                    AccA = case (PendAlign =:= nil orelse PendAlign =:= []) of
+                        true -> Acc;
+                        false -> al_cons(PendAlign, Acc)
+                    end,
+                    case (Pin =:= roots) of
+                        true -> case (Nm =:= "rt_static_roots_end") of
+                            true -> xa_be_a64_shake_rt_data_loop(al_cdr(Xs), LiveLbls, nil, nil, nil, al_cons(It, AccA));
+                            false -> xa_be_a64_shake_rt_data_loop(al_cdr(Xs), LiveLbls, roots, true, nil, al_cons(It, AccA))
+                        end;
+                        false -> case (Pin =:= semi) of
+                            true -> case (Nm =:= "rt_peer_lock") of
+                                true -> xa_be_a64_shake_rt_data_loop(al_cdr(Xs), LiveLbls, nil, true, nil, al_cons(It, AccA));
+                                false -> xa_be_a64_shake_rt_data_loop(al_cdr(Xs), LiveLbls, semi, true, nil, al_cons(It, AccA))
+                            end;
+                            false -> case ((Nm =:= "a64_static_roots_start") orelse (Nm =:= "rt_static_roots_start")) of
+                                true -> xa_be_a64_shake_rt_data_loop(al_cdr(Xs), LiveLbls, roots, true, nil, al_cons(It, AccA));
+                                false -> case (Nm =:= "rt_cli_argc") of
+                                    true -> xa_be_a64_shake_rt_data_loop(al_cdr(Xs), LiveLbls, semi, true, nil, al_cons(It, AccA));
+                                    false -> case al_truthy(xa_be_a64_rt_data_keep_lbl_p(Nm, LiveLbls)) of
+                                        true -> xa_be_a64_shake_rt_data_loop(al_cdr(Xs), LiveLbls, nil, true, nil, al_cons(It, AccA));
+                                        false -> xa_be_a64_shake_rt_data_loop(al_cdr(Xs), LiveLbls, nil, nil, nil, Acc)
+                                    end
+                                end
+                            end
+                        end
+                    end;
+                    false -> case al_truthy(Keep) of
+                        true -> xa_be_a64_shake_rt_data_loop(al_cdr(Xs), LiveLbls, Pin, true, PendAlign, al_cons(It, Acc));
+                        false -> xa_be_a64_shake_rt_data_loop(al_cdr(Xs), LiveLbls, Pin, nil, PendAlign, Acc)
+                    end
+                end
+            end
+    end.
+
+%% Assemble AArch64 static runtime `.data` shaken directly by referenced label map `live-lbls` (full layout for JIT hosts).
+% local
+xa_be_a64_rt_data_shaken(BcloRefs, JitSyms, LiveLbls) ->
+    Base = xa_be_a64_rt_data_for_opts(BcloRefs, JitSyms),
+    case ((not (JitSyms =:= nil orelse JitSyms =:= [])) orelse (LiveLbls =:= nil orelse LiveLbls =:= [])) of
+        true -> Base;
+        false -> xa_be_a64_shake_rt_data_loop(Base, LiveLbls, nil, nil, nil, nil)
+    end.
 
 %% Route the original ABI entries to any standalone alternatives retained by the runtime walk.
 % local
@@ -958,7 +1092,22 @@ xa_be_a64_finish_elf_from_user_opts(UChunks, TopChunks, Cmod0c, UsesJitP, BcloRe
         true -> nil;
         false -> xa_be_a64_unused_jit_cli_stubs(RtMod)
     end,
-    PfxIr = xa_append_fast(xa_be_a64_trampoline_ir_opts(xa_air_m4b_main_export_p(Cmod0c)), JitStubs),
+    CliMainP = case (not al_truthy(UsesJitP)) of true -> xa_air_m4b_main_export_p(Cmod0c); false -> nil end,
+    RtRefs = case al_truthy(UsesJitP) of
+        true -> nil;
+        false -> xa_be_a64_collect_chunks_rel_lbls(RtChunks, xa_be_a64_collect_chunks_rel_lbls(UChunks, #{}))
+    end,
+    ShaniP = case UsesJitP of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_sb_has_p("rt_sha256_blocks_shani", RtRefs)
+    end,
+    Crc32cP = case UsesJitP of
+        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+        _ ->
+            xa_sb_has_p("rt_crc32c_hw", RtRefs)
+    end,
+    PfxIr = xa_append_fast(xa_be_a64_trampoline_ir_shaken(CliMainP, ShaniP, Crc32cP), JitStubs),
     PfxChunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(PfxIr, 0, xa_be_a64_stream_new(0, nil))),
     InitChunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(InitIr, 0, xa_be_a64_stream_new(0, nil))),
     JitSyms = case al_truthy(UsesJitP) of
@@ -975,7 +1124,15 @@ xa_be_a64_finish_elf_from_user_opts(UChunks, TopChunks, Cmod0c, UsesJitP, BcloRe
     end,
     CodeChunks = al_cons(PfxChunk, xa_append_fast(RtChunks, xa_append_fast(UChunks, al_cons(InitChunk, TopChunks)))),
     Udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data_pooled(Modf), nil),
-    RtData = xa_be_a64_rt_data_for_opts(BcloRefsF, JitSyms),
+    LiveLbls = case al_truthy(UsesJitP) of
+        true -> nil;
+        false ->
+            xa_be_a64_collect_udata_lbls(
+                Udata,
+                xa_be_a64_collect_chunks_rel_lbls([PfxChunk | al_cons(InitChunk, TopChunks)], RtRefs)
+            )
+    end,
+    RtData = xa_be_a64_rt_data_shaken(BcloRefsF, JitSyms, LiveLbls),
     JitNoteP = case al_truthy(UsesJitP) of
         true ->
             xa_str_in_list_p("xa-jit-compile", xa_export_names_for(Modf));
@@ -1032,12 +1189,13 @@ xa_be_a64_merge_top_fused(TopRes, Mpl, NewId) ->
 %% Select the full raw runtime for JIT. Otherwise trim routines and data, preserving the diagnostics
 %% of unbacked JIT calls and adding a worker entry only if its launching routine is reachable.
 % local
-xa_be_a64_elf_rt_plan(UsesJitP, Refs, Roots, BcloRefs) ->
+xa_be_a64_elf_rt_plan(UsesJitP, Refs, Roots, BcloRefs, DaemonP) ->
     case al_truthy(UsesJitP) of
         true -> xa_air_rt_full_raw_and_lbl_map_for("aarch64");
         false ->
             ExtraRoots = xa_air_m4b_unbacked_jit_roots(Refs, BcloRefs, Roots, true),
-            Raw = xa_air_rt_shaken_raw_from_refs_opts("aarch64", Refs, ExtraRoots, compact, nil),
+            LinkMode = al_cons(compact, xa_air_rt_compact_elf_alts(Refs, ExtraRoots, DaemonP)),
+            Raw = xa_air_rt_shaken_raw_from_refs_opts("aarch64", Refs, ExtraRoots, LinkMode, nil),
             Names = xa_air_rt_rform_names_map(al_nth(1, Raw), #{}),
             Live = case (al_truthy(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", Names)) andalso
                 (not al_truthy(xa_sb_has_p("rt_sandbox_worker_main", Names)))) of
@@ -1046,7 +1204,7 @@ xa_be_a64_elf_rt_plan(UsesJitP, Refs, Roots, BcloRefs) ->
                         "aarch64",
                         Refs,
                         al_cons("rt_sandbox_worker_main", ExtraRoots),
-                        compact,
+                        LinkMode,
                         nil
                     );
                 false -> Raw
@@ -1196,7 +1354,7 @@ xa_be_a64_build_elf_from_cmod_tgt(Cmod0, Prof) ->
                     UsesJitP = al_nth(4, Mpl),
                     BcloFlbls = xa_be_a64_collect_bclo_flbls(BcloRefs0, BcloTbl, nil),
                     ExtraRoots = xa_be_a64_extra_roots_opts(Cmod0c, BcloFlbls, UsesJitP, xa_air_m4b_main_export_p(Cmod0c)),
-                    RtPr = xa_be_a64_elf_rt_plan(UsesJitP, URefs, ExtraRoots, BcloRefs0),
+                    RtPr = xa_be_a64_elf_rt_plan(UsesJitP, URefs, ExtraRoots, BcloRefs0, xa_air_m4b_daemon_export_p(Cmod0c)),
                     xa_be_a64_finish_elf_from_user_opts(
                         UChunks,
                         TopChunks,
@@ -1263,7 +1421,13 @@ xa_be_a64_build_elf_from_cmod_tgt(Cmod0, Prof) ->
             end,
             BcloFlbls_1 = xa_be_a64_collect_bclo_flbls(BcloRefs0_1, BcloTbl, nil),
             ExtraRoots_1 = xa_be_a64_extra_roots_opts(Cmod0c_1, BcloFlbls_1, UsesJitP_1, xa_air_m4b_main_export_p(Cmod0c_1)),
-            RtPr_1 = xa_be_a64_elf_rt_plan(UsesJitP_1, Refs, ExtraRoots_1, BcloRefs0_1),
+            RtPr_1 = xa_be_a64_elf_rt_plan(
+                UsesJitP_1,
+                Refs,
+                ExtraRoots_1,
+                BcloRefs0_1,
+                xa_air_m4b_daemon_export_p(Cmod0c_1)
+            ),
             xa_be_a64_finish_elf_from_user_opts(
                 UChunks_1,
                 TopChunks_1,

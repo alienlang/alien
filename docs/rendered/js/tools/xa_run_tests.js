@@ -2962,6 +2962,7 @@ function xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b) {
       xrtAlnScript(repo, "tests/compiler/w13d_fpre_verify_test.aln", null),
       envS
     ]),
+    xrtMkJob(sym("temp-cmd"), "p2-rt-shake", "", [repo, needCd, "p2rtshake", xrtAlnScript(repo, "tests/compiler/p2_rt_shake_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "w13b-layout-sites", "", [
       repo,
       needCd,

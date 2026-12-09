@@ -4139,6 +4139,18 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     ),
     xrt_mk_job(
       al_sym("temp-cmd"),
+      "p2-rt-shake",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "p2rtshake",
+        xrt_aln_script(repo, "tests/compiler/p2_rt_shake_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
       "w13b-layout-sites",
       "",
       std::vector<AlVal>{

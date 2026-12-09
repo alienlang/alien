@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 134 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 160 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -39,6 +39,9 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
     raise TypeError("Cannot mix integer and float operands")
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -2340,4 +2343,389 @@ def xa_air_h2l_b3_box_at_sink(blk, f64_set):
                 ntm,
                 xa_air_blk_attrs(blk)
             )
+
+# True when `l.load` instruction `d` reads root `r` at an immediate offset.
+def xa_air_wproof_load_of_p(fi, d, r):
+    as_ = xa_air_inst_args(d)
+    return (
+        al_equal(str(xa_air_inst_op(d)), "l.load") and
+        (
+            al_bool(al_num_eq(xa_list_len(as_), 3)) and
+            (
+                al_eq(xa_air_v_op_tag(nth(2, as_)), sym("imm-i")) and
+                al_equal(xa_air_h2l_vs_root(nth(1, as_), fi[3]), r)
+            )
+        )
+    )
+
+# Atoms on root `r` that dominating guard success edges establish at the site before instruction `i` of block `b`:
+# walking `b`'s dominator chain, every block entered only through the true edge of a guard whose witness origins
+# reach the site kill-free.
+def xa_air_wproof_guard_atoms(fi, lvl, r, c, b, i, steps, acc):
+    if ((not numberp(c)) or (c < 0) or (steps <= 0)):
+        return acc
+    else:
+        ps = fi[5].get(c)
+        p = (head(ps) if (pairp(ps) and (tail(ps) is None)) else -1)
+        term = (None if (p < 0) else xa_air_blk_term(al_vec_ref(fi[1], p)))
+        targs = (None if (term is None) else xa_air_term_args(term))
+        tr = (
+            xa_air_wproof_edge_truth(targs, xa_air_blk_name(al_vec_ref(fi[1], c)))
+            if ((not (term is None)) and al_equal(str(xa_air_term_op(term)), "br"))
+            else None
+        )
+        as_ = (xa_air_wproof_cond_atoms(fi, nth(0, targs), r, True) if al_eq(tr, True) else None)
+        ok = (xa_air_wproof_ops_kf_p(fi, lvl, [nth(0, targs)], b, i) if pairp(as_) else None)
+        d = fi[7].get(c)
+        return xa_air_wproof_guard_atoms(fi, lvl, r, (-1 if (al_num_eq(c, 0) or (d is None) or al_num_eq(d, c)) else d), b, i, al_wrap((steps - 1)), (xa_air_wproof_atoms_union(acc, as_) if al_truthy(ok) else acc))
+
+# Facts `acc` plus, for each argument root of `roots` (position `j` on), its raw `shape` atom set: the W1 atoms of a
+# constructor that reaches the site kill-free and the W2 guard atoms, kept when they name a struct symbol.
+def xa_air_wproof_shape_raw(fi, roots, lvl, b, i, j, acc):
+    if (roots is None):
+        return acc
+    else:
+        r = head(roots)
+        w1 = (
+            xa_air_wproof_obj_atoms(fi, r)
+            if (stringp(r) and al_truthy(xa_air_wproof_ops_kf_p(fi, lvl, [[sym("var"), r]], b, i)))
+            else None
+        )
+        as_ = (xa_air_wproof_guard_atoms(fi, lvl, r, b, b, i, 64, w1) if stringp(r) else None)
+        return xa_air_wproof_shape_raw(fi, tail(roots), lvl, b, i, al_wrap((j + 1)), (
+            cons(cons(j, cons("shape", cons("*", as_))), acc)
+            if stringp(xa_air_wproof_atom_tail(as_, "w:"))
+            else acc
+        ))
+
+# `shape` facts of `needs` (`(J . ("shape" S ATOM ...))`) whose atoms one `shape` fact of `have` at the same position
+# contains, consed onto `acc`.
+def xa_air_wproof_shape_up(needs, have, acc):
+    if (needs is None):
+        return acc
+    elif (al_truthy(xa_air_wproof_shape_p(tail(head(needs)))) and
+        al_truthy(xa_air_wproof_has_atoms_p(head(needs), have))):
+        return xa_air_wproof_shape_up(tail(needs), have, cons(head(needs), acc))
+    else:
+        return xa_air_wproof_shape_up(tail(needs), have, acc)
+
+# True when a `shape` fact of `have` at the position of `nd` contains every atom of `nd`.
+def xa_air_wproof_has_atoms_p(nd, have):
+    if (have is None):
+        return None
+    elif (pairp(head(have)) and
+        al_equal(head(head(have)), head(nd)) and
+        al_truthy(xa_air_wproof_shape_p(tail(head(have)))) and
+        al_truthy(xa_air_wproof_atoms_sub_p(tail(tail(tail(nd))), tail(tail(tail(head(have))))))):
+        return True
+    else:
+        return xa_air_wproof_has_atoms_p(nd, tail(have))
+
+# True when AIR-H function `fn` loads a struct symbol constant (`h.const (sym __struct_...)`), the only functions
+# whose guards can need a `shape` fact.
+def xa_air_wproof_struct_fn_p(fn):
+    return xa_air_wproof_struct_blks_p(xa_air_fn_blocks(fn), 0)
+
+# Scan of blocks `b..` for xa-air-wproof-struct-fn-p.
+def xa_air_wproof_struct_blks_p(blocks, b):
+    if (b >= al_len(blocks)):
+        return None
+    elif al_truthy(xa_air_wproof_struct_insts_p(xa_air_blk_insts(al_vec_ref(blocks, b)), 0)):
+        return True
+    else:
+        return xa_air_wproof_struct_blks_p(blocks, al_wrap((b + 1)))
+
+# Scan of instructions `i..` for a struct symbol constant.
+def xa_air_wproof_struct_insts_p(insts, i):
+    if (i >= al_len(insts)):
+        return None
+    elif al_truthy((
+        lambda x:
+            (
+                lambda a:
+                    (
+                        (
+                            string_eq_at(str(xa_air_v_op_arg1(a)), 0, "__struct_")
+                            if al_eq(xa_air_v_op_tag(a), sym("imm-sym"))
+                            else None
+                        )
+                        if al_equal(str(xa_air_inst_op(x)), "h.const")
+                        else None
+                    )
+            )(head(xa_air_inst_args(x)))
+    )(al_vec_ref(insts, i))):
+        return True
+    else:
+        return xa_air_wproof_struct_insts_p(insts, al_wrap((i + 1)))
+
+# Map from each function of `fns` whose struct guards test a parameter to its `shape` needs.
+def xa_air_wproof_needs_map(fns, acc):
+    if (fns is None):
+        return acc
+    else:
+        ns = (
+            xa_air_wproof_shape_needs(head(fns))
+            if al_truthy(xa_air_wproof_struct_fn_p(head(fns)))
+            else None
+        )
+        return xa_air_wproof_needs_map(tail(fns), (acc if (ns is None) else map_put(acc, xa_air_fn_name(head(fns)), ns)))
+
+# `shape` facts `(J . ("shape" S ATOM ...))` the struct guards of AIR-H function `fn` test on its parameters: per
+# parameter, the atoms of every guard branch the entry reaches kill-free, when they include a struct symbol word.
+def xa_air_wproof_shape_needs(fn):
+    return xa_air_wproof_needs_ps(xa_air_wproof_h_info(fn), xa_air_fn_params(fn), 0, None)
+
+# Needs of the parameters `ps` (position `j` on).
+def xa_air_wproof_needs_ps(fi, ps, j, acc):
+    if (ps is None):
+        return reverse(acc)
+    else:
+        as_ = xa_air_wproof_tested_atoms(fi, xa_air_v_param_name(head(ps)), 0, al_len(fi[1]), None)
+        sy = xa_air_wproof_atom_sym(as_)
+        return xa_air_wproof_needs_ps(fi, tail(ps), al_wrap((j + 1)), (acc if (sy is None) else cons(cons(j, cons("shape", cons(sy, as_))), acc)))
+
+# Struct symbol of the first `w:O:s:S` atom of `as` that names a `__struct_` symbol, else nil.
+def xa_air_wproof_atom_sym(as_):
+    if (as_ is None):
+        return None
+    elif (al_truthy(string_eq_at(head(as_), 0, "w:")) and
+        (string_find(head(as_), ":s:__struct_", 0) >= 0)):
+        return al_sub(head(as_), al_wrap((string_find(head(as_), ":s:", 0) + 3)), al_len(head(as_)))
+    else:
+        return xa_air_wproof_atom_sym(tail(as_))
+
+# Atoms on root `r` of the `br` guards of blocks `c..nb-1` that the entry reaches kill-free.
+def xa_air_wproof_tested_atoms(fi, r, c, nb, acc):
+    if (c >= nb):
+        return acc
+    else:
+        term = xa_air_blk_term(al_vec_ref(fi[1], c))
+        targs = (None if (term is None) else xa_air_term_args(term))
+        as_ = (
+            xa_air_wproof_cond_atoms(fi, nth(0, targs), r, None)
+            if ((not (term is None)) and al_equal(str(xa_air_term_op(term)), "br"))
+            else None
+        )
+        return xa_air_wproof_tested_atoms(fi, r, al_wrap((c + 1)), nb, (
+            xa_air_wproof_atoms_union(acc, as_)
+            if (pairp(as_) and al_truthy(xa_air_wproof_kf_p(fi, {}, 0, -1, c, -1)))
+            else acc
+        ))
+
+# Shared guard elision (C3), also called by hook B for `__air_lam_<name>_f64`: in an AIR-H `(wproof-body twin ...)`
+# twin, every struct guard whose atoms a kill-free certified `shape` entry fact of the tested parameter contains is
+# folded to its success edge; any other function and a scanned (certificate-free) definition come back unchanged.
+def xa_air_l_worker_drop_guards(fn):
+    efs = (
+        xa_air_wproof_shape_efs(xa_air_wproof_twin_facts(fn), None)
+        if (pairp(fn) and al_eq(head(fn), sym("air-fn")))
+        else None
+    )
+    if (efs is None):
+        return fn
+    else:
+        fi = xa_air_wproof_h_info(fn)
+        r = xa_air_wproof_fold_blks(fi, xa_air_fn_params(fn), efs, 0, None, None)
+        if (tail(r) is None):
+            return fn
+        else:
+            return xa_air_mk_fn(
+                xa_air_fn_name(fn),
+                xa_air_fn_params(fn),
+                xa_air_fn_rets(fn),
+                xa_air_fn_effects(fn),
+                xa_air_fn_caps(fn),
+                xa_air_list_to_vec(head(r)),
+                xa_air_fn_valtbl(fn),
+                xa_air_fn_valord(fn),
+                xa_air_fn_blkidx(fn),
+                xa_air_fn_attrs(fn)
+            )
+
+# `shape` facts of the entry list `efs`.
+def xa_air_wproof_shape_efs(efs, acc):
+    if (efs is None):
+        return reverse(acc)
+    elif (pairp(head(efs)) and al_truthy(xa_air_wproof_shape_p(tail(head(efs))))):
+        return xa_air_wproof_shape_efs(tail(efs), cons(head(efs), acc))
+    else:
+        return xa_air_wproof_shape_efs(tail(efs), acc)
+
+# `(blocks . changed)` of blocks `b..` with the certified guard branches folded.
+def xa_air_wproof_fold_blks(fi, ps, efs, b, acc, ch):
+    if (b >= al_len(fi[1])):
+        return cons(reverse(acc), ch)
+    else:
+        blk = al_vec_ref(fi[1], b)
+        term = xa_air_blk_term(blk)
+        targs = (None if (term is None) else xa_air_term_args(term))
+        fold = (
+            (
+                (
+                    (
+                        xa_air_wproof_kf_p(fi, {}, 0, -1, b, -1)
+                        if al_truthy(xa_air_wproof_fold_p(fi, ps, efs, nth(0, targs)))
+                        else None
+                    )
+                    if al_num_eq(xa_list_len(targs), 3)
+                    else None
+                )
+                if al_equal(str(xa_air_term_op(term)), "br")
+                else None
+            )
+            if (not (term is None))
+            else None
+        )
+        return xa_air_wproof_fold_blks(fi, ps, efs, al_wrap((b + 1)), cons(
+            (
+                xa_air_mk_blk(
+                    xa_air_blk_id(blk),
+                    xa_air_blk_name(blk),
+                    xa_air_blk_params(blk),
+                    xa_air_wproof_drop_is(xa_air_blk_insts(blk), nth(0, targs), fi[1]),
+                    xa_air_mk_term("jump", [nth(1, targs)], xa_air_term_src(term), xa_air_term_attrs(term)),
+                    xa_air_blk_attrs(blk)
+                )
+                if al_truthy(fold)
+                else blk
+            ),
+            acc
+        ), (ch if al_truthy(ch) else fold))
+
+# Instructions `insts` without the `h.is` that defines the folded condition `c-op` when nothing else of `blocks` uses
+# it (H2L lowers an `h.is` value to branches that the AIR-L cleanup would otherwise keep alive).
+def xa_air_wproof_drop_is(insts, c_op, blocks):
+    c = (xa_air_v_op_arg1(c_op) if al_eq(xa_air_v_op_tag(c_op), sym("var")) else None)
+    k = (-1 if (c is None) else xa_air_wproof_dst_idx(insts, 0, c))
+    if ((k < 0) or
+        (not al_equal(str(xa_air_inst_op(al_vec_ref(insts, k))), "h.is")) or
+        (xa_air_wproof_var_uses(blocks, 0, c, 0) > 1)):
+        return insts
+    else:
+        return xa_air_list_to_vec(xa_air_wproof_vec_drop(insts, k, 0, None))
+
+# Elements of `v` from `i` without index `k`, as a list.
+def xa_air_wproof_vec_drop(v, k, i, acc):
+    if (i >= al_len(v)):
+        return reverse(acc)
+    elif al_num_eq(i, k):
+        return xa_air_wproof_vec_drop(v, k, al_wrap((i + 1)), acc)
+    else:
+        return xa_air_wproof_vec_drop(v, k, al_wrap((i + 1)), cons(al_vec_ref(v, i), acc))
+
+# Number of operand occurrences of variable `c` in the instructions and terminators of blocks `b..` (from `n`).
+def xa_air_wproof_var_uses(blocks, b, c, n):
+    if (b >= al_len(blocks)):
+        return n
+    else:
+        blk = al_vec_ref(blocks, b)
+        term = xa_air_blk_term(blk)
+        ts = (None if (term is None) else xa_air_term_args(term))
+        return xa_air_wproof_var_uses(blocks, al_wrap((b + 1)), c, xa_air_wproof_tree_uses([ts, xa_air_wproof_triples_insts(xa_air_blk_insts(blk), 0, None)], c, 100000, n))
+
+# Occurrences of the operand `(var c)` in the tree worklist `stk` (at most `k` nodes), added to `n`.
+def xa_air_wproof_tree_uses(stk, c, k, n):
+    if ((stk is None) or (k <= 0)):
+        return n
+    elif (pairp(head(stk)) and
+        al_eq(head(head(stk)), sym("var")) and
+        pairp(tail(head(stk))) and
+        al_equal(nth(1, head(stk)), c)):
+        return xa_air_wproof_tree_uses(tail(stk), c, al_wrap((k - 1)), al_wrap((n + 1)))
+    elif pairp(head(stk)):
+        return xa_air_wproof_tree_uses(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), c, al_wrap((k - 1)), n)
+    else:
+        return xa_air_wproof_tree_uses(tail(stk), c, al_wrap((k - 1)), n)
+
+# True when condition `c-op` tests atoms of one entry parameter that its `shape` fact of `efs` contains.
+def xa_air_wproof_fold_p(fi, ps, efs, c_op):
+    if (efs is None):
+        return None
+    elif al_truthy((
+        lambda j:
+            (
+                lambda as_:
+                    (xa_air_wproof_atoms_sub_p(as_, tail(tail(tail(head(efs))))) if pairp(as_) else None)
+            )((
+                    xa_air_wproof_cond_atoms(fi, c_op, xa_air_v_param_name(nth(j, ps)), None)
+                    if (j < xa_list_len(ps))
+                    else None
+                ))
+    )(head(head(efs)))):
+        return True
+    else:
+        return xa_air_wproof_fold_p(fi, ps, tail(efs), c_op)
+
+# True when the AST worklist `stk` holds both a length read (`len`, `vec-len`, `*-vec-len`) and a W1/W2 source
+# (`=`, `*-vec-make`), the shape of every site the certifier can accept.
+def xa_air_wproof_ast_scan(stk, l, w, steps):
+    if (al_truthy(l) and al_truthy(w)):
+        return True
+    elif ((stk is None) or (steps <= 0)):
+        return None
+    elif pairp(head(stk)):
+        return xa_air_wproof_ast_scan(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), l, w, al_wrap((steps - 1)))
+    elif (symbolp(head(stk)) and (not (head(stk) is None))):
+        s = symbol_to_string(head(stk))
+        return xa_air_wproof_ast_scan(tail(stk), (
+            l
+            if al_truthy(l)
+            else (
+                True
+                if al_equal(s, "len")
+                else (True if al_equal(s, "vec-len") else xa_air_wproof_ends_p(s, "-vec-len"))
+            )
+        ), (w if al_truthy(w) else (True if al_equal(s, "=") else xa_air_wproof_ends_p(s, "-vec-make"))), al_wrap((steps - 1)))
+    else:
+        return xa_air_wproof_ast_scan(tail(stk), l, w, al_wrap((steps - 1)))
+
+# True when the AST worklist `stk` calls a struct constructor (a `make-*` symbol), the W1 source of a `shape` fact.
+def xa_air_wproof_ast_mk_p(stk, steps):
+    if ((stk is None) or (steps <= 0)):
+        return None
+    elif pairp(head(stk)):
+        return xa_air_wproof_ast_mk_p(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), al_wrap((steps - 1)))
+    elif (symbolp(head(stk)) and
+        (not (head(stk) is None)) and
+        al_truthy(string_eq_at(symbol_to_string(head(stk)), 0, "make-"))):
+        return True
+    else:
+        return xa_air_wproof_ast_mk_p(tail(stk), al_wrap((steps - 1)))
+
+# True when string `s` ends with `sfx`.
+def xa_air_wproof_ends_p(s, sfx):
+    return (
+        string_eq_at(s, al_wrap((al_len(s) - al_len(sfx))), sfx)
+        if (al_len(s) >= al_len(sfx))
+        else None
+    )
+
+# True when some definition named in `names` has a body the scan accepts, or calls a struct constructor (`make-*`,
+# a `shape` W1 source).
+def xa_air_wproof_ast_defs_p(names, funs):
+    if (names is None):
+        return None
+    else:
+        h = xa_sb_get(head(names), funs)
+        if (pairp(h) and
+            pairp(tail(h)) and
+            (al_truthy(xa_air_wproof_ast_scan([nth(3, tail(h))], None, None, 200000)) or
+                al_truthy(xa_air_wproof_ast_mk_p([nth(3, tail(h))], 200000)))):
+            return True
+        else:
+            return xa_air_wproof_ast_defs_p(tail(names), funs)
+
+# Sound over-approximation of "may carry W13-C proposals" that keeps certificate-blind chunk-local workers off: an
+# `-O2` module (twins are `loop-opt` kernels only) with an inter-procedural `bcetbl`, or a definition that both reads
+# a length and compares or constructs one. A false answer can only lose the optimization, never fold a guard.
+def xa_air_wproof_module_proposals_p(cmod):
+    return (
+        (
+            True
+            if (not (xa_lintbl_bce(xa_cmod_lintbl(cmod)) is None))
+            else xa_air_wproof_ast_defs_p(xa_cmod_xcmfunord(cmod), xa_cmod_xcmfuns(cmod))
+        )
+        if al_truthy(xa_cmod_o2_p(cmod))
+        else None
+    )
 

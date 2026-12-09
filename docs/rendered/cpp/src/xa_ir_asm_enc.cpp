@@ -6684,7 +6684,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 /// Only standalone runtime buffers may move. Other zero runs can be string padding, parts of
 /// initialized records, or members of a range traversed through start/end labels.
-// local
 [[nodiscard]] AlVal xa_rt_bss_buffer_p(auto lbl) {
   return (al_equal(lbl, "rt_actor_buckets") ||
     al_equal(lbl, "rt_pool_l0_inline_job") ||

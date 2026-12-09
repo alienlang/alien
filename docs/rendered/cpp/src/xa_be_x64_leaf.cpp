@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 172 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 208 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -188,6 +188,13 @@ template <typename T> inline bool al_is_null(const T& x) {
   else if constexpr (std::is_pointer_v<std::remove_cv_t<std::remove_reference_t<T>>>) return x == nullptr;
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_list_empty(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.has_value(); *x; }) return !x.has_value() || al_list_empty(*x);
+  else if constexpr (!std::is_same_v<D, std::string> &&
+                     requires { typename D::value_type; x.empty(); std::declval<D&>().push_back(std::declval<typename D::value_type>()); }) return x.empty();
+  else return al_is_null(x);
+}
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
 template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
 template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }
@@ -329,6 +336,18 @@ template <typename T> inline bool al_is_pair(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_vec(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.size(); x.data(); } && !std::is_same_v<D, std::string>) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_vec(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_sym(const T& x) {
+  if constexpr (requires { x.is_sym(); }) return x.is_sym();
+  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_sym(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline bool al_is_str(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }
@@ -459,6 +478,10 @@ inline std::string al_string_downcase(std::string s) {
   for (char& c : s) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }
   return s;
 }
+inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {
+  if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
+  return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
+}
 template <typename C> inline std::string al_bytes_concat(const C& xs) {
   if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
     std::string out; for (const auto& s : xs) out += al_str(s); return out;
@@ -480,6 +503,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 [[nodiscard]] AlVal xa_be_x64_vsf_insts(auto insts, auto i, auto n, auto fm, auto acc);
 [[nodiscard]] AlVal xa_be_t2_collect_air_calls_i(auto insts, auto i, auto n, auto tgt, auto acc);
 [[nodiscard]] AlVal xa_be_t2_str_list(auto xs, auto acc);
+[[nodiscard]] AlVal xa_be_x64_fpx_read(auto dst, auto feature);
+[[nodiscard]] AlVal xa_be_x64_fpx_require(auto ins, auto marker);
 
 /// Report whether an FFI scalar type is one the leaf entry tags in place: i64/int and u64/c-ptr after a 61-bit range
 /// check, i32/u32 always.
@@ -6238,5 +6263,997 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     _x_th_2
   );
   return al_reverse(_x_th_3);
+}
+
+/// Materialize the exact fallback as a normal ABI call, not an instruction-selection side effect.
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_cold(auto ins, auto ds, auto ptr, auto raw, auto ret) {
+  const auto op = xa_air_inst_op(ins);
+  const auto ty = xa_air_v_dst_type(al_head(ds));
+  const auto packed = xa_air_v_vec_type_p(ty);
+  const auto nm = xa_air_fpx_soft_helper(
+    op,
+    al_if(al_truthy(packed), [&]() { return al_str(al_nth(int64_t{1}, ty)); }, [&]() { return al_str(ty); }),
+    al_if(al_truthy(packed), [&]() { return al_nth(int64_t{2}, ty); }, [&]() { return int64_t{1}; })
+  );
+  [[maybe_unused]] const auto _ok = [&]() -> AlVal {
+    if (al_truthy(nm)) {
+      return true;
+    } else {
+      throw std::runtime_error(al_str(al_cat("no x64 FP software helper for ", op)));
+    }
+  }();
+  if (al_truthy(packed)) {
+    return xa_be_x64_fpx_scratch(ins, ds, ptr, raw, ret, nm);
+  } else {
+    return al_list(
+      xa_air_mk_inst(
+        ds,
+        "call.rt",
+        al_cons(al_list(al_sym("imm-sym"), nm), xa_air_inst_args(ins)),
+        nullptr,
+        xa_air_inst_src(ins),
+        sexp(sexp("nogc", true))
+      )
+    );
+  }
+}
+
+/// Pass a dispatch-arm result to the original SSA destination, now a parameter of the join block.
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_jump(auto join, auto value) {
+  return xa_air_mk_term(
+    "jump",
+    al_list(al_list(al_sym("blk-ref"), join, al_list(al_list(al_sym("var"), value)))),
+    nullptr,
+    nullptr
+  );
+}
+
+/// Append the guard and two arms, retaining the original block's entry identity and its handler/cold metadata. The
+/// guard reads `feature`'s cached flag right before its test, so no call separates them (byte-grounded guard dataflow).
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_split(auto ins, auto marker, auto fn, auto n, auto blk, auto rev, auto out, auto feature) {
+  const auto r = xa_be_x64_fpx_fresh("w13f_", n, fn);
+  const auto h = xa_be_x64_fpx_fresh("w13h_", al_tail(r), fn);
+  const auto c = xa_be_x64_fpx_fresh("w13c_", al_tail(h), fn);
+  const auto j = xa_be_x64_fpx_fresh("w13j_", al_tail(c), fn);
+  const auto hv = xa_be_x64_fpx_fresh("w13hv_", al_tail(j), fn);
+  const auto cv = xa_be_x64_fpx_fresh("w13cv_", al_tail(hv), fn);
+  const auto p = xa_be_x64_fpx_fresh("w13p_", al_tail(cv), fn);
+  const auto raw = xa_be_x64_fpx_fresh("w13raw_", al_tail(p), fn);
+  const auto g = xa_be_x64_fpx_fresh("w13g_", al_tail(raw), fn);
+  const auto q = xa_be_x64_fpx_fresh("w13q_", al_tail(g), fn);
+  const auto qp = xa_be_x64_fpx_fresh("w13qp_", al_tail(q), fn);
+  const auto n1 = al_tail(qp);
+  const auto ds = xa_air_inst_dsts(ins);
+  const auto ty = xa_air_v_dst_type(al_head(ds));
+  const auto ha = al_list(al_list(al_head(hv), ty));
+  const auto ca = al_list(al_list(al_head(cv), ty));
+  const auto src = xa_air_inst_src(ins);
+  const auto attrs = xa_air_blk_attrs(blk);
+  const auto test = xa_air_mk_inst(
+    al_list(al_list(al_head(r), "b1")),
+    "l.ne",
+    al_list(al_list(al_sym("var"), al_head(g)), sexp(al_sym("imm-i"), int64_t{0})),
+    nullptr,
+    nullptr,
+    nullptr
+  );
+  const auto tm = xa_air_mk_term(
+    "br",
+    al_list(
+      al_list(al_sym("var"), al_head(r)),
+      al_list(al_sym("blk-ref"), al_head(h), nullptr),
+      al_list(al_sym("blk-ref"), al_head(c), nullptr)
+    ),
+    src,
+    nullptr
+  );
+  const auto entry = xa_air_mk_blk(
+    int64_t{-1},
+    xa_air_blk_name(blk),
+    xa_air_blk_params(blk),
+    xa_air_list_to_vec(al_reverse(al_cons(test, al_cons(xa_be_x64_fpx_read(al_head(g), feature), rev)))),
+    tm,
+    attrs
+  );
+  const auto hot = xa_air_mk_blk(
+    int64_t{-1},
+    al_head(h),
+    nullptr,
+    std::vector<AlVal>{
+      xa_air_mk_inst(
+        ha,
+        xa_air_inst_op(ins),
+        xa_air_inst_args(ins),
+        nullptr,
+        src,
+        al_list(al_list(marker))
+      ),
+    },
+    xa_be_x64_fpx_jump(al_head(j), al_head(hv)),
+    nullptr
+  );
+  const auto cold = xa_air_mk_blk(
+    int64_t{-1},
+    al_head(c),
+    nullptr,
+    xa_air_list_to_vec(xa_be_x64_fpx_cold(ins, ca, al_head(p), al_head(raw), al_cons(al_head(q), al_head(qp)))),
+    xa_be_x64_fpx_jump(al_head(j), al_head(cv)),
+    sexp("cold")
+  );
+  const auto join = xa_air_mk_blk(
+    int64_t{-1},
+    al_head(j),
+    ds,
+    nullptr,
+    xa_air_blk_term(blk),
+    al_if(al_truthy(xa_air_v_has_attr_p(attrs, "cold")), [&]() { return sexp("cold"); }, [&]() { return nullptr; })
+  );
+  return std::vector<AlVal>{join, n1, al_cons(cold, al_cons(hot, al_cons(entry, out)))};
+}
+
+/// Scalarize sub-128-bit FP vectors, exposing each fused lane to legalization: `(vec n lane-insts stores)`, reversed.
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_lanes(auto ins, auto fn, auto lane, auto ety, auto nb, auto p, auto n, auto rev, auto stores) {
+  if (al_fx_mul(lane, nb) >= xa_be_x64_fpx_width(ins)) {
+    return std::vector<AlVal>{n, rev, stores};
+  } else {
+    const auto a = xa_be_x64_fpx_fresh("w13a_", n, fn);
+    const auto b = xa_be_x64_fpx_fresh("w13b_", al_tail(a), fn);
+    const auto c = xa_be_x64_fpx_fresh("w13d_", al_tail(b), fn);
+    const auto r = xa_be_x64_fpx_fresh("w13r_", al_tail(c), fn);
+    const auto args = xa_air_inst_args(ins);
+    const auto ty = al_list(al_sym("imm-type"), ety);
+    const auto idx = al_list(al_sym("imm-i"), lane);
+    const auto ia = xa_air_mk_inst(
+      al_list(al_list(al_head(a), ety)),
+      "v.extract",
+      al_list(ty, al_head(args), idx),
+      nullptr,
+      nullptr,
+      nullptr
+    );
+    const auto ib = xa_air_mk_inst(
+      al_list(al_list(al_head(b), ety)),
+      "v.extract",
+      al_list(ty, al_nth(int64_t{1}, args), idx),
+      nullptr,
+      nullptr,
+      nullptr
+    );
+    const auto ic = xa_air_mk_inst(
+      al_list(al_list(al_head(c), ety)),
+      "v.extract",
+      al_list(ty, al_nth(int64_t{2}, args), idx),
+      nullptr,
+      nullptr,
+      nullptr
+    );
+    const auto rv = al_list(al_sym("var"), al_head(r));
+    const auto f = xa_air_mk_inst(
+      al_list(al_list(al_head(r), ety)),
+      "l.fma",
+      al_list(
+        al_list(al_sym("var"), al_head(a)),
+        al_list(al_sym("var"), al_head(b)),
+        al_list(al_sym("var"), al_head(c))
+      ),
+      nullptr,
+      xa_air_inst_src(ins),
+      nullptr
+    );
+    const auto s = xa_air_mk_inst(
+      nullptr,
+      "l.store",
+      al_list(ty, p, al_list(al_sym("imm-i"), al_fx_mul(lane, nb)), rv),
+      nullptr,
+      nullptr,
+      nullptr
+    );
+    return xa_be_x64_fpx_lanes(
+      ins,
+      fn,
+      al_fx_add(lane, int64_t{1}),
+      ety,
+      nb,
+      p,
+      al_tail(r),
+      al_cons(f, al_cons(ic, al_cons(ib, al_cons(ia, rev)))),
+      al_cons(s, stores)
+    );
+  }
+}
+
+/// Reserve a new stack slot per scalarized vector so the final reload can recover the original vector result. The slot
+/// is taken after every lane is fused, so its address never lives across a lane's software fallback call.
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_scalarize(auto ins, auto fn, auto n) {
+  const auto ds = xa_air_inst_dsts(ins);
+  const auto ty = xa_air_v_dst_type(al_head(ds));
+  const auto ety = al_str(al_nth(int64_t{1}, ty));
+  const auto p = xa_be_x64_fpx_fresh("w13p_", n, fn);
+  const auto v = al_list(al_sym("var"), al_head(p));
+  const auto alloc = xa_air_mk_inst(
+    al_list(al_list(al_head(p), "ptr")),
+    "l.alloca",
+    sexp(sexp(al_sym("imm-i"), int64_t{16})),
+    nullptr,
+    nullptr,
+    nullptr
+  );
+  const auto r = xa_be_x64_fpx_lanes(
+    ins,
+    fn,
+    int64_t{0},
+    ety,
+    (al_equal(ety, "f32") ? int64_t{4} : int64_t{8}),
+    v,
+    al_tail(p),
+    nullptr,
+    nullptr
+  );
+  const auto ld = xa_air_mk_inst(
+    ds,
+    "v.load",
+    al_list(al_list(al_sym("imm-type"), ty), v, sexp(al_sym("imm-i"), int64_t{0})),
+    nullptr,
+    nullptr,
+    nullptr
+  );
+  return al_cons(al_at_c<0>(r), xa_append_fast(
+    al_reverse(al_at_c<1>(r)),
+    al_cons(alloc, xa_append_fast(al_reverse(al_at_c<2>(r)), al_list(ld)))
+  ));
+}
+
+/// Consume one original block's instructions, splicing in cold calls and SSA joins as necessary.
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_rewrite(auto is, auto fn, auto blk, auto flags, auto n, auto rev, auto out) {
+  if (al_is_null(is)) {
+    return std::vector<AlVal>{
+      n,
+      al_cons(xa_air_mk_blk(
+        int64_t{-1},
+        xa_air_blk_name(blk),
+        xa_air_blk_params(blk),
+        xa_air_list_to_vec(al_reverse(rev)),
+        xa_air_blk_term(blk),
+        xa_air_blk_attrs(blk)
+      ), out),
+    };
+  } else {
+    const auto ins = al_head(is);
+    const auto op = xa_air_inst_op(ins);
+    const auto w = xa_be_x64_fpx_width(ins);
+    const auto marker = xa_be_x64_fpx_marker(op, w);
+    if (al_truthy(marker)) {
+      const auto r = xa_be_x64_fpx_split(
+        ins,
+        marker,
+        fn,
+        n,
+        blk,
+        rev,
+        out,
+        al_at(flags, (al_equal(marker, "f16c") ? int64_t{1} : int64_t{0}))
+      );
+      return xa_be_x64_fpx_rewrite(
+        al_tail(is),
+        fn,
+        al_at_c<0>(r),
+        flags,
+        al_at_c<1>(r),
+        nullptr,
+        al_at_c<2>(r)
+      );
+    } else if ((w > int64_t{0}) && (w < int64_t{16})) {
+      const auto r = xa_be_x64_fpx_scalarize(ins, fn, n);
+      return xa_be_x64_fpx_rewrite(
+        xa_append_fast(al_tail(r), al_tail(is)),
+        fn,
+        blk,
+        flags,
+        al_head(r),
+        rev,
+        out
+      );
+    } else if ((w > int64_t{0}) && (!(w == int64_t{32}))) {
+      throw std::runtime_error(al_str("x64 FP FMA vector width is not representable"));
+    } else {
+      return xa_be_x64_fpx_rewrite(al_tail(is), fn, blk, flags, n, al_cons(ins, rev), out);
+    }
+  }
+}
+
+/// Cache definitions needed to recognize both direct CPU queries and compares with a folded offset-zero load.
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_defs(auto bs, auto b, auto i, auto defs, auto mask) {
+  if (b >= xa_air_v_nblks(bs)) {
+    return al_cons(defs, mask);
+  } else {
+    const auto is = xa_air_blk_insts(xa_air_v_blk_at(bs, b));
+    if (i >= xa_air_v_ninsts(is)) {
+      return xa_be_x64_fpx_defs(bs, al_fx_add(b, int64_t{1}), int64_t{0}, defs, mask);
+    } else {
+      const auto in = xa_air_v_inst_at(is, i);
+      const auto op = xa_air_inst_op(in);
+      const auto w = xa_be_x64_fpx_width(in);
+      const auto marker = xa_be_x64_fpx_marker(op, w);
+      const auto d = al_if((al_equal(op, "l.ne") || al_equal(op, "l.eq") || al_equal(op, "l.cpu.has")), [&]() { return xa_sb_put(xa_air_v_dst_name(al_head(xa_air_inst_dsts(in))), in, defs); }, [&]() { return defs; });
+      const auto bit = [&]() -> AlVal {
+        if (al_equal(marker, "f16c")) {
+          return int64_t{2};
+        } else if (al_truthy(marker) || ((w > int64_t{0}) && (w < int64_t{16}))) {
+          return int64_t{1};
+        } else if (al_equal(op, "l.cpu.has") && al_truthy(xa_be_x64_cpu_has_flag_p(xa_air_inst_args(in)))) {
+          return int64_t{4};
+        } else {
+          return int64_t{0};
+        }
+      }();
+      return xa_be_x64_fpx_defs(
+        bs,
+        b,
+        al_fx_add(i, int64_t{1}),
+        d,
+        (mask | (bit & (mask | int64_t{7})))
+      );
+    }
+  }
+}
+
+/// Is this SSA operand the result of the canonical AVX2/FMA flag read?
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_avx_read_p(auto a, auto defs) {
+  const auto v = xa_be_x64_fpx_var(a);
+  if (al_is_null(v)) {
+    return nullptr;
+  } else {
+    const auto in = xa_sb_get_val(v, defs);
+    return al_and(
+      in,
+      [&]() -> AlVal {
+        return al_and(
+          al_equal(xa_air_inst_op(in), "l.cpu.has"),
+          [&]() -> AlVal {
+            return [&]() -> AlVal {
+              const auto f = xa_air_v_op_arg1(al_head(xa_air_inst_args(in)));
+              return (al_is_str(f) && al_equal(al_string_downcase(f), "avx2-fma"));
+            }();
+          }
+        );
+      }
+    );
+  }
+}
+
+/// Return the proven edge's position in a branch, allowing either operand order in the zero comparison.
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_guard_edge(auto tm, auto defs) {
+  const auto a = xa_air_term_args(tm);
+  const auto v = xa_be_x64_fpx_var(al_head(a));
+  if (al_is_null(v) || (!(al_equal(xa_air_term_op(tm), "br")))) {
+    return nullptr;
+  } else {
+    const auto in = xa_sb_get_val(v, defs);
+    const auto op = al_if(al_truthy(in), [&]() { return xa_air_inst_op(in); }, [&]() { return nullptr; });
+    const auto as = al_if(al_truthy(in), [&]() { return xa_air_inst_args(in); }, [&]() { return nullptr; });
+    if (al_truthy(xa_be_x64_fpx_avx_read_p(al_head(a), defs))) {
+      return int64_t{1};
+    } else if ((al_equal(op, "l.eq") || al_equal(op, "l.ne")) &&
+      ((al_equal(al_head(as), sexp(al_sym("imm-i"), int64_t{0})) &&
+          al_truthy(xa_be_x64_fpx_avx_read_p(al_nth(int64_t{1}, as), defs))) ||
+        (al_equal(al_nth(int64_t{1}, as), sexp(al_sym("imm-i"), int64_t{0})) &&
+          al_truthy(xa_be_x64_fpx_avx_read_p(al_head(as), defs))))) {
+      if (al_equal(op, "l.ne")) {
+        return int64_t{1};
+      } else {
+        return int64_t{2};
+      }
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Compute reachability after removing feature-true edges. Handler entries are independent conservative roots.
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_unproven(auto wl, auto seen, auto bs, auto bi, auto defs) {
+  if (al_is_null(wl)) {
+    return seen;
+  } else {
+    const auto b = al_head(wl);
+    if (al_truthy(xa_sb_get_val(b, seen))) {
+      return xa_be_x64_fpx_unproven(al_tail(wl), seen, bs, bi, defs);
+    } else {
+      const auto blk = xa_air_v_blk_at(bs, b);
+      const auto tm = xa_air_blk_term(blk);
+      const auto edge = xa_be_x64_fpx_guard_edge(tm, defs);
+      const auto succ = [&]() -> AlVal {
+        if (al_truthy(edge)) {
+          const auto r = al_nth(al_fx_sub(int64_t{3}, edge), xa_air_term_args(tm));
+          const auto k = xa_sb_get_val(xa_air_v_op_arg1(r), bi);
+          const auto is = xa_air_blk_insts(blk);
+          const auto old = al_if(al_is_null(k), [&]() { return nullptr; }, [&]() { return al_list(k); });
+          return xa_air_opt_blk_succs_insts(
+            is,
+            int64_t{0},
+            xa_air_v_ninsts(is),
+            bi,
+            old,
+            nullptr,
+            ((!al_list_empty(old)) ? int64_t{1} : int64_t{0})
+          );
+        } else {
+          return xa_air_opt_blk_succs(blk, bi);
+        }
+      }();
+      return xa_be_x64_fpx_unproven(
+        xa_append_fast(succ, al_tail(wl)),
+        xa_sb_put(b, true, seen),
+        bs,
+        bi,
+        defs
+      );
+    }
+  }
+}
+
+/// Seed all exceptional entries, even if their only normal predecessor holds a proof.
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_entries(auto bs, auto b, auto rev) {
+  if (b >= xa_air_v_nblks(bs)) {
+    return rev;
+  } else {
+    return xa_be_x64_fpx_entries(
+      bs,
+      al_fx_add(b, int64_t{1}),
+      al_if(al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(xa_air_v_blk_at(bs, b)), "handler")), [&]() { return al_cons(b, rev); }, [&]() { return rev; })
+    );
+  }
+}
+
+/// Record potential address references, independent of guard dominance.
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_symbol_refs(auto a, auto rev) {
+  if (al_is_null(a)) {
+    return rev;
+  } else {
+    const auto o = al_head(a);
+    const auto tag = xa_air_v_op_tag(o);
+    if (al_eq(tag, al_sym("imm-sym")) || al_eq(tag, al_sym("imm-data"))) {
+      return xa_be_x64_fpx_symbol_refs(al_tail(a), al_cons(xa_air_v_op_arg1(o), rev));
+    } else if (al_eq(tag, al_sym("blk-ref"))) {
+      return xa_be_x64_fpx_symbol_refs(xa_append_fast(xa_air_v_op_arg2(o), al_tail(a)), rev);
+    } else if (al_eq(tag, al_sym("sw-arm"))) {
+      return xa_be_x64_fpx_symbol_refs(al_cons(xa_air_v_op_arg2(o), al_tail(a)), rev);
+    } else {
+      return xa_be_x64_fpx_symbol_refs(al_tail(a), rev);
+    }
+  }
+}
+
+/// Collect seeds, unproven direct calls, and forbidden address references from one program point.
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_summary_op(auto op, auto a, auto ins, auto unproven, auto runtime, auto r) {
+  const auto rt = (al_equal(op, "call.rt") || al_equal(op, "tailcall.rt"));
+  const auto direct = al_or(
+    rt,
+    [&]() -> AlVal {
+      return (al_equal(op, "call") ||
+        al_equal(op, "call.u") ||
+        al_equal(op, "tailcall") ||
+        al_equal(op, "tailcall.u"));
+    }
+  );
+  const auto target = al_if(al_truthy(direct), [&]() { return xa_air_v_callee_name(a); }, [&]() { return nullptr; });
+  const auto seed = al_and(
+    unproven,
+    [&]() -> AlVal {
+      return al_and(ins, [&]() -> AlVal { return (xa_be_x64_fpx_width(ins) == int64_t{32}); });
+    }
+  );
+  const auto cl = al_and(
+    unproven,
+    [&]() -> AlVal {
+      return al_and(al_or(rt, [&]() -> AlVal { return runtime; }), [&]() -> AlVal { return target; });
+    }
+  );
+  const auto refs = xa_be_x64_fpx_symbol_refs(
+    al_if(al_truthy(target), [&]() { return al_tail(a); }, [&]() { return a; }),
+    al_at_c<2>(r)
+  );
+  if (al_truthy(seed) || al_truthy(cl) || (!(al_eq(refs, al_at_c<2>(r))))) {
+    return std::vector<AlVal>{
+      al_or(al_at_c<0>(r), [&]() -> AlVal { return seed; }),
+      al_if(al_truthy(cl), [&]() { return al_cons(target, al_at_c<1>(r)); }, [&]() { return al_at_c<1>(r); }),
+      refs,
+    };
+  } else {
+    return r;
+  }
+}
+
+/// Build the precondition summary without trusting labels, routine suffixes or already attached fpre attributes.
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_summary_walk(auto bs, auto b, auto i, auto unproven, auto reachable, auto runtime, auto r) {
+  if (b >= xa_air_v_nblks(bs)) {
+    return r;
+  } else {
+    const auto blk = xa_air_v_blk_at(bs, b);
+    const auto is = xa_air_blk_insts(blk);
+    const auto u = al_or(
+      al_is_null(reachable),
+      [&]() -> AlVal {
+        return al_or(
+          xa_sb_get_val(b, unproven),
+          [&]() -> AlVal {
+            return (!(al_truthy(xa_sb_get_val(b, reachable))));
+          }
+        );
+      }
+    );
+    if (i >= xa_air_v_ninsts(is)) {
+      const auto tm = xa_air_blk_term(blk);
+      return xa_be_x64_fpx_summary_walk(
+        bs,
+        al_fx_add(b, int64_t{1}),
+        int64_t{0},
+        unproven,
+        reachable,
+        runtime,
+        xa_be_x64_fpx_summary_op(
+          xa_air_term_op(tm),
+          xa_air_term_args(tm),
+          nullptr,
+          u,
+          runtime,
+          r
+        )
+      );
+    } else {
+      const auto in = xa_air_v_inst_at(is, i);
+      return xa_be_x64_fpx_summary_walk(
+        bs,
+        b,
+        al_fx_add(i, int64_t{1}),
+        unproven,
+        reachable,
+        runtime,
+        xa_be_x64_fpx_summary_op(xa_air_inst_op(in), xa_air_inst_args(in), in, u, runtime, r)
+      );
+    }
+  }
+}
+
+/// Derive a conservative feature requirement even for dead code, which is still selected and may be emitted.
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_summary(auto fn, auto info, auto runtime) {
+  const auto bs = xa_air_fn_blocks(fn);
+  const auto initial = std::vector<AlVal>{nullptr, nullptr, nullptr};
+  if ((al_tail(info) & int64_t{4}) == int64_t{0}) {
+    return xa_be_x64_fpx_summary_walk(
+      bs,
+      int64_t{0},
+      int64_t{0},
+      nullptr,
+      nullptr,
+      runtime,
+      initial
+    );
+  } else {
+    const auto bi = xa_air_fn_blkidx(fn);
+    const auto entries = xa_be_x64_fpx_entries(bs, int64_t{0}, sexp(int64_t{0}));
+    const auto reachable = xa_be_x64_fpx_unproven(entries, AlMap{}, bs, bi, nullptr);
+    const auto u = xa_be_x64_fpx_unproven(entries, AlMap{}, bs, bi, al_head(info));
+    return xa_be_x64_fpx_summary_walk(bs, int64_t{0}, int64_t{0}, u, reachable, runtime, initial);
+  }
+}
+
+/// Summarize all internal runtime bodies before computing the backwards closure of unguarded calls.
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_summaries(auto fns, auto rev) {
+  if (al_is_null(fns)) {
+    return rev;
+  } else {
+    const auto orig = al_head(fns);
+    const auto fn = xa_be_x64_fpx_fold(orig);
+    const auto info = xa_be_x64_fpx_defs(xa_air_fn_blocks(fn), int64_t{0}, int64_t{0}, nullptr, int64_t{0});
+    return xa_be_x64_fpx_summaries(
+      al_tail(fns),
+      al_cons(al_cons(orig, xa_be_x64_fpx_summary(fn, info, true)), rev)
+    );
+  }
+}
+
+/// Find a referenced member of the current closure, or nil.
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_member(auto xs, auto members) {
+  if (al_is_null(xs)) {
+    return nullptr;
+  } else if (al_truthy(xa_sb_get_val(al_head(xs), members))) {
+    return al_head(xs);
+  } else {
+    return xa_be_x64_fpx_member(al_tail(xs), members);
+  }
+}
+
+/// One monotone pass adds direct FMA seeds and callers whose unproven paths already reach a seed.
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_grow(auto rows, auto p) {
+  if (al_is_null(rows)) {
+    return p;
+  } else {
+    const auto r = al_tail(al_head(rows));
+    const auto nm = xa_air_fn_name(al_head(al_head(rows)));
+    return xa_be_x64_fpx_grow(
+      al_tail(rows),
+      al_if((al_truthy(al_at_c<0>(r)) || al_truthy(xa_be_x64_fpx_member(al_at_c<1>(r), p))), [&]() { return xa_sb_put(nm, true, p); }, [&]() { return p; })
+    );
+  }
+}
+
+/// Finish the closure; an address use or alternate/external entry invalidates a computed precondition.
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_close(auto rows, auto p) {
+  const auto next = xa_be_x64_fpx_grow(rows, p);
+  if (al_len(p) == al_len(next)) {
+    return next;
+  } else {
+    return xa_be_x64_fpx_close(rows, next);
+  }
+}
+
+/// Refuse any address reference to a restricted entry, including pointers held in runtime data.
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_data_check(auto tree, auto p, auto stk) {
+  if (al_is_pair(tree)) {
+    return xa_be_x64_fpx_data_check(al_head(tree), p, al_cons(al_tail(tree), stk));
+  } else if ((al_is_str(tree) || al_is_sym(tree)) && al_truthy(xa_sb_get_val(al_str(tree), p))) {
+    throw std::runtime_error(al_str(al_cat("address taken for restricted x64 runtime entry: ", al_str(tree))));
+  } else if (al_is_null(stk)) {
+    return true;
+  } else {
+    return xa_be_x64_fpx_data_check(al_head(stk), p, al_tail(stk));
+  }
+}
+
+/// Public entry families are ineligible for a caller-only proof, even if not currently referenced by a wrapper.
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_private_label_p(auto nm) {
+  return (al_is_str(nm) &&
+    al_string_eq_at(nm, int64_t{0}, "rt_") &&
+    (!(al_string_eq_at(nm, int64_t{0}, "rt_b_") ||
+      al_string_eq_at(nm, int64_t{0}, "rt_fbip_") ||
+      al_string_eq_at(nm, int64_t{0}, "rt_lib_") ||
+      al_string_eq_at(nm, int64_t{0}, "rt_clo_"))));
+}
+
+/// Delay whole-runtime lookup for user functions that cannot reference any eligible internal label.
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_any_private_p(auto xs) {
+  return al_and(
+    al_is_pair(xs),
+    [&]() -> AlVal {
+      return al_or(
+        xa_be_x64_fpx_private_label_p(al_head(xs)),
+        [&]() -> AlVal {
+          return xa_be_x64_fpx_any_private_p(al_tail(xs));
+        }
+      );
+    }
+  );
+}
+
+/// Check alternate entry aliases and all references that could bypass the proven direct-call closure.
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_check_rows(auto rows, auto p) {
+  if (al_is_null(rows)) {
+    return true;
+  } else {
+    const auto fn = al_head(al_head(rows));
+    const auto r = al_tail(al_head(rows));
+    const auto attrs = xa_air_fn_attrs(fn);
+    const auto nm = xa_air_fn_name(fn);
+    const auto bad = xa_be_x64_fpx_member(al_at_c<2>(r), p);
+    if (al_truthy(bad) ||
+      (al_truthy(xa_sb_get_val(nm, p)) &&
+        (al_truthy(xa_air_v_has_attr_p(attrs, "entry")) ||
+          al_truthy(xa_air_v_has_attr_p(attrs, "export")) ||
+          al_truthy(xa_air_v_has_attr_p(attrs, "export-c")) ||
+          (!al_truthy(xa_be_x64_fpx_private_label_p(nm)))))) {
+      throw std::runtime_error(al_str(al_cat("external or address-taken restricted x64 runtime entry: ", al_if(al_truthy(bad), [&]() { return bad; }, [&]() { return nm; }))));
+    } else {
+      return xa_be_x64_fpx_check_rows(al_tail(rows), p);
+    }
+  }
+}
+
+/// Compute allowed internal preconditions once over the complete lowered runtime, never one template at a time.
+[[nodiscard]] AlVal xa_be_x64_fpx_preconds(auto rt_mod) {
+  const auto rows = xa_be_x64_fpx_summaries(xa_air_mod_funcs(rt_mod), nullptr);
+  const auto p = xa_be_x64_fpx_close(rows, AlMap{});
+  const auto root = xa_be_x64_fpx_member(
+    xa_append_fast(xa_air_rt_shake_core_roots(), xa_air_rt_compact_lib_core_roots()),
+    p
+  );
+  [[maybe_unused]] const auto _r = [&]() -> AlVal {
+    if (al_truthy(root)) {
+      throw std::runtime_error(al_str(al_cat("unguarded x64 runtime root: ", root)));
+    } else {
+      return xa_be_x64_fpx_check_rows(rows, p);
+    }
+  }();
+  [[maybe_unused]] const auto _d = xa_be_x64_fpx_data_check(xa_air_mod_data(rt_mod), p, nullptr);
+  return p;
+}
+
+/// Rebuild split blocks in original order; `flags` names the feature each dispatch kind reads at its own guard.
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_rewrite_blocks(auto bs, auto b, auto fn, auto flags, auto n, auto rev) {
+  if (b >= xa_air_v_nblks(bs)) {
+    return xa_air_list_to_vec(al_reverse(rev));
+  } else {
+    const auto blk = xa_air_v_blk_at(bs, b);
+    const auto is = xa_air_blk_insts(blk);
+    const auto r = xa_be_x64_fpx_rewrite(xa_be_x64_vec_to_list(is), fn, blk, flags, n, nullptr, rev);
+    return xa_be_x64_fpx_rewrite_blocks(
+      bs,
+      al_fx_add(b, int64_t{1}),
+      fn,
+      flags,
+      al_at_c<0>(r),
+      al_at_c<1>(r)
+    );
+  }
+}
+
+/// Generate a canonical RIP read, in an internal selector shared with the folded runtime reads.
+// local
+[[nodiscard]] AlVal xa_be_x64_fpx_read(auto dst, auto feature) {
+  return xa_air_mk_inst(
+    al_list(al_list(dst, "i64")),
+    "l.cpu.has",
+    al_list(al_list(al_sym("imm-sym"), feature)),
+    nullptr,
+    nullptr,
+    nullptr
+  );
+}
+
+/// Reuse the checked whole-runtime result embedded in generated shards; a template-free build derives it live.
+[[nodiscard]] AlVal xa_be_x64_fpx_user_table() {
+  const auto p = xa_air_m4b_tmpl_fpre_only(xa_air_m4b_tmpl_texts(), AlMap{});
+  if (al_len(p) == int64_t{0}) {
+    return xa_air_rt_fpre_table();
+  } else {
+    return p;
+  }
+}
+
+/// Legalize final x86 AIR before MIR. Only trusted runtime compilation can inherit a computed precondition.
+[[nodiscard]] AlVal xa_be_x64_legalize_fpx(auto orig, auto p, auto runtime) {
+  const auto fn = xa_be_x64_fpx_fold(orig);
+  const auto bs = xa_air_fn_blocks(fn);
+  const auto d = xa_be_x64_fpx_defs(bs, int64_t{0}, int64_t{0}, nullptr, int64_t{0});
+  const auto mask = (al_tail(d) & int64_t{3});
+  const auto r = xa_be_x64_fpx_summary(fn, d, runtime);
+  const auto nm = xa_air_fn_name(fn);
+  const auto fp = [&]() -> AlVal {
+    if (al_truthy(p) || al_truthy(runtime)) {
+      return p;
+    } else if (al_truthy(xa_be_x64_fpx_any_private_p(al_at_c<1>(r))) ||
+      al_truthy(xa_be_x64_fpx_any_private_p(al_at_c<2>(r)))) {
+      return xa_be_x64_fpx_user_table();
+    } else {
+      return nullptr;
+    }
+  }();
+  const auto own = al_and(
+    runtime,
+    [&]() -> AlVal {
+      return al_and(fp, [&]() -> AlVal { return xa_sb_get_val(nm, fp); });
+    }
+  );
+  const auto bad = al_and(fp, [&]() -> AlVal { return xa_be_x64_fpx_member(al_at_c<2>(r), fp); });
+  const auto need = al_or(
+    al_at_c<0>(r),
+    [&]() -> AlVal {
+      return al_and(fp, [&]() -> AlVal { return xa_be_x64_fpx_member(al_at_c<1>(r), fp); });
+    }
+  );
+  [[maybe_unused]] const auto _check = [&]() -> AlVal {
+    if (al_truthy(bad) || (al_truthy(need) && (!al_truthy(own)))) {
+      throw std::runtime_error(al_str(al_cat("unproven x64 FP feature in ", nm)));
+    } else {
+      return true;
+    }
+  }();
+  const auto marked = [&]() -> AlVal {
+    if (al_truthy(own)) {
+      return xa_air_mk_fn(
+        nm,
+        xa_air_fn_params(fn),
+        xa_air_fn_rets(fn),
+        xa_air_fn_effects(fn),
+        xa_air_fn_caps(fn),
+        bs,
+        xa_air_fn_valtbl(fn),
+        xa_air_fn_valord(fn),
+        xa_air_fn_blkidx(fn),
+        al_cons(sexp("fpre", "avx2-fma"), xa_air_fn_attrs(fn))
+      );
+    } else {
+      return fn;
+    }
+  }();
+  if (mask == int64_t{0}) {
+    return marked;
+  } else {
+    return xa_air_opt_rebuild_fn(
+      marked,
+      xa_be_x64_fpx_rewrite_blocks(
+        bs,
+        int64_t{0},
+        fn,
+        std::vector<AlVal>{"avx2-fma", "f16c"},
+        int64_t{1},
+        nullptr
+      )
+    );
+  }
+}
+
+/// Lower a scalar `l.fma` / `l.fmsub` instruction `ins` (the lower-blk-insts fast path), with the block codegen
+/// context `ctx` (data map, loc map, vmap, frame), onto codegen state `st`.
+[[nodiscard]] AlVal xa_be_x64_lower_fma_op(auto ins, auto opstr, auto ctx, auto st) {
+  const auto args = xa_air_inst_args(ins);
+  const auto d0 = al_head(xa_air_inst_dsts(ins));
+  const auto d0_xloc = xa_be_x64_vreg_loc(
+    xa_air_v_dst_name(d0),
+    al_at_c<2>(ctx),
+    al_at_c<3>(ctx),
+    al_at_c<4>(ctx)
+  );
+  (void)(xa_be_x64_fpx_require(ins, "fma3"));
+  return xa_be_x64_emit_hw_fma_ex(
+    nullptr,
+    al_equal(opstr, "l.fmsub"),
+    al_str(xa_air_v_dst_type(d0)),
+    d0_xloc,
+    al_head(args),
+    al_nth(int64_t{1}, args),
+    al_nth(int64_t{2}, args),
+    al_at_c<2>(ctx),
+    al_at_c<3>(ctx),
+    al_at_c<4>(ctx),
+    al_at_c<1>(ctx),
+    st
+  );
+}
+
+/// Fail closed if a native op reaches isel without the backend's dispatch marker.
+[[nodiscard]] AlVal xa_be_x64_fpx_require(auto ins, auto marker) {
+  if (al_truthy(xa_air_v_has_attr_p(xa_air_inst_attrs(ins), marker))) {
+    return true;
+  } else {
+    throw std::runtime_error(al_str(al_cat("unlegalized x64 FP operation: ", xa_air_inst_op(ins))));
+  }
+}
+
+/// Widen a half of the signed-byte inputs in SSE2, then sum adjacent pairs as wrapping i32 lanes.
+// local
+[[nodiscard]] AlVal xa_be_x64_sdot_i8_half(auto unpack, auto a, auto b, auto st) {
+  [[maybe_unused]] const auto _x_th_1 = st;
+  [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(unpack, a, a), _x_th_1);
+  [[maybe_unused]] const auto _x_th_3 = xa_be_x64_emit(al_list(unpack, b, b), _x_th_2);
+  [[maybe_unused]] const auto _x_th_4 = xa_be_x64_emit(al_list(int64_t{220}, a, int64_t{8}), _x_th_3);
+  [[maybe_unused]] const auto _x_th_5 = xa_be_x64_emit(al_list(int64_t{220}, b, int64_t{8}), _x_th_4);
+  return xa_be_x64_emit(al_list(int64_t{217}, a, b), _x_th_5);
+}
+
+/// Regroup four signed-byte products per output lane using two cross-register shuffles.
+// local
+[[nodiscard]] AlVal xa_be_x64_sdot_i8(auto a, auto b, auto hi_a, auto hi_b, auto st) {
+  [[maybe_unused]] const auto _x_th_1 = st;
+  [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{152}, hi_a, a), _x_th_1);
+  [[maybe_unused]] const auto _x_th_3 = xa_be_x64_emit(al_list(int64_t{152}, hi_b, b), _x_th_2);
+  [[maybe_unused]] const auto _x_th_4 = xa_be_x64_sdot_i8_half(int64_t{218}, a, b, _x_th_3);
+  [[maybe_unused]] const auto _x_th_5 = xa_be_x64_sdot_i8_half(int64_t{219}, hi_a, hi_b, _x_th_4);
+  [[maybe_unused]] const auto _x_th_6 = xa_be_x64_emit(al_list(int64_t{152}, b, a), _x_th_5);
+  [[maybe_unused]] const auto _x_th_7 = xa_be_x64_emit(al_list(int64_t{221}, b, hi_a, int64_t{136}), _x_th_6);
+  [[maybe_unused]] const auto _x_th_8 = xa_be_x64_emit(al_list(int64_t{221}, a, hi_a, int64_t{221}), _x_th_7);
+  return xa_be_x64_emit(al_list(int64_t{154}, a, b), _x_th_8);
+}
+
+/// Preserve the low 128 bits of borrowed registers; legacy SSE instructions preserve their high halves.
+// local
+[[nodiscard]] AlVal xa_be_x64_sdot_save(auto xs, auto off, auto store_p, auto st) {
+  if (al_is_null(xs)) {
+    return st;
+  } else {
+    return xa_be_x64_sdot_save(
+      al_tail(xs),
+      al_fx_add(off, int64_t{16}),
+      store_p,
+      xa_be_x64_emit(
+        al_if(al_truthy(store_p), [&]() { return al_list(int64_t{98}, int64_t{4}, off, al_head(xs)); }, [&]() { return al_list(int64_t{97}, al_head(xs), int64_t{4}, off); }),
+        st
+      )
+    );
+  }
+}
+
+/// Four dot temporaries may need to avoid four live XMM locations, so use a wider pool than ordinary isel. Public:
+/// the FP16 narrowing in src/xa_be_x64_isel_b.aln shares it, and a per-module (XAO) build links the two modules.
+[[nodiscard]] AlVal xa_be_x64_sdot_temp(auto avoid) {
+  return xa_be_x64_pick_temp_loop(
+    sexp(
+      int64_t{15},
+      int64_t{14},
+      int64_t{0},
+      int64_t{1},
+      int64_t{2},
+      int64_t{3},
+      int64_t{4},
+      int64_t{5},
+      int64_t{6},
+      int64_t{7},
+      int64_t{8},
+      int64_t{9},
+      int64_t{10},
+      int64_t{11},
+      int64_t{12},
+      int64_t{13}
+    ),
+    avoid
+  );
+}
+
+/// Lower a signed dot without clobbering a live input, even when the destination aliases the accumulator.
+[[nodiscard]] AlVal xa_be_x64_emit_vsdot(auto dst, auto args, auto valtbl, auto lm, auto vm, auto fr, auto dm, auto st) {
+  const auto acc = al_head(args);
+  const auto a = al_nth(int64_t{1}, args);
+  const auto b = al_nth(int64_t{2}, args);
+  const auto i8_p = al_equal(al_nth(int64_t{0}, xa_be_x64_vec_info(xa_air_v_op_type(a, valtbl))), "i8");
+  const auto avoid = al_list(
+    xa_be_x64_op_xmm_id(dst),
+    xa_be_x64_v_op_xid(acc, lm, vm, fr),
+    xa_be_x64_v_op_xid(a, lm, vm, fr),
+    xa_be_x64_v_op_xid(b, lm, vm, fr)
+  );
+  const auto ra = xa_be_x64_sdot_temp(avoid);
+  const auto rb = xa_be_x64_sdot_temp(al_cons(ra, avoid));
+  const auto ha = al_if(al_truthy(i8_p), [&]() { return xa_be_x64_sdot_temp(al_cons(rb, al_cons(ra, avoid))); }, [&]() { return nullptr; });
+  const auto hb = al_if(al_truthy(i8_p), [&]() { return xa_be_x64_sdot_temp(al_cons(ha, al_cons(rb, al_cons(ra, avoid)))); }, [&]() { return nullptr; });
+  const auto temps = al_if(al_truthy(i8_p), [&]() { return al_list(ra, rb, ha, hb); }, [&]() { return al_list(ra, rb); });
+  const auto nb = (al_truthy(i8_p) ? int64_t{64} : int64_t{32});
+  const auto s0 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = st;
+    [[maybe_unused]] const auto _x_th_2 = xa_be_x64_emit(al_list(int64_t{12}, int64_t{4}, nb), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_be_x64_sdot_save(temps, int64_t{0}, true, _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = xa_be_x64_load_op_xmm(a, ra, lm, vm, fr, dm, _x_th_3);
+    return xa_be_x64_load_op_xmm(b, rb, lm, vm, fr, dm, _x_th_4);
+  }();
+  const auto s1 = al_if(al_truthy(i8_p), [&]() { return xa_be_x64_sdot_i8(ra, rb, ha, hb, s0); }, [&]() { return xa_be_x64_emit(al_list(int64_t{217}, ra, rb), s0); });
+  [[maybe_unused]] const auto _x_th_1 = s1;
+  [[maybe_unused]] const auto _x_th_2 = xa_be_x64_load_op_xmm(acc, rb, lm, vm, fr, dm, _x_th_1);
+  [[maybe_unused]] const auto _x_th_3 = xa_be_x64_emit(al_list(int64_t{154}, ra, rb), _x_th_2);
+  [[maybe_unused]] const auto _x_th_4 = xa_be_x64_store_xmm(dst, ra, fr, _x_th_3);
+  [[maybe_unused]] const auto _x_th_5 = xa_be_x64_sdot_save(temps, int64_t{0}, nullptr, _x_th_4);
+  return xa_be_x64_emit(al_list(int64_t{11}, int64_t{4}, nb), _x_th_5);
+}
+
+/// Text of `(rt-air-v1 ...)` appended to an x86-64 MIR dump, or "" for dump-only mode without a linked image.
+[[nodiscard]] AlVal xa_be_x64_mir_dump_rt_air(auto lmod) {
+  if (al_is_vec(lmod) &&
+    (al_len(lmod) > int64_t{0}) &&
+    al_eq(al_at_c<0>(lmod), al_sym("rt-air-ctx"))) {
+    return xa_m4b_build_rt_air_v1(lmod);
+  } else {
+    return "";
+  }
 }
 

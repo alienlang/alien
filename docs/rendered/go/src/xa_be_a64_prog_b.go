@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 137 fns, 0 structs | 8 effectful]
+// [Alien pure view (go) | 145 fns, 0 structs | 8 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -185,12 +185,20 @@ func xaBeA64TrampolineIr() any {
 	return xaBeA64TrampolineIrOpts(nil)
 }
 
-// Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher.
-func xaBeA64TrampolineIrOpts(cliMainP any) any {
+// Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher and optional HW leaves.
+func xaBeA64TrampolineIrShaken(cliMainP any, shaniP any, crc32cP any) any {
 	return xaAppendFast(
 		xaBeA64TrampStartIrOpts(cliMainP),
-		xaAppendFast(xaBeA64TrampCoreIr(), xaAppendFast(xaBeA64TrampTryIr(), xaBeA64TrampSbIr())),
+		xaAppendFast(
+			xaBeA64TrampCoreIr(),
+			xaAppendFast(xaBeA64TrampTryIr(), xaBeA64TrampSbIrOpts(shaniP, crc32cP)),
+		),
 	)
+}
+
+// Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher.
+func xaBeA64TrampolineIrOpts(cliMainP any) any {
+	return xaBeA64TrampolineIrShaken(cliMainP, true, true)
 }
 
 // Pure AArch64 initializer helpers (syms, bigs, quotes) without x86 codegen
@@ -967,7 +975,6 @@ func xaBeA64ExtraRootsOpts(cmod0c any, bcloFlbls any, usesJitP any, cliMainP any
 		"rt_fatal_str",
 		"rt_b_vec",
 		"rt_rem_slot",
-		"rt_w2p_alloc_vec_nil",
 		"rt_arena_unwind_to",
 		"rt_arena_unwind_to_depth",
 		"rt_sigaction_ign_pipe",
@@ -1001,7 +1008,7 @@ func xaBeA64ExtraRootsOpts(cmod0c any, bcloFlbls any, usesJitP any, cliMainP any
 	jitRoots := func() any { if alTruthy(usesJitP) { return alCons("rt_sandbox_worker_main", alCons("rt_w2s_jit_cli_exec", alCons("rt_w2s_jit_cli_cleanup", baseRoots))) }; return baseRoots }()
 	r0 := xaRevPrepend(bcloFlbls, jitRoots)
 	r1 := func() any { if (xaCmodXcmbigord(cmod0c) == nil) { return r0 }; return alCons("rt_cstr_to_num", r0) }()
-	r2 := func() any { if (xaCmodXcmquos(cmod0c) == nil) { return r1 }; return alCons("rt_b_cons", alCons("rt_b_map_from_pairs", alCons("rt_cstr_to_num", r1))) }()
+	r2 := xaAirRtScanQuosRoots(xaCmodXcmquos(cmod0c), nil, r1)
 	return r2
 }
 
@@ -1029,7 +1036,132 @@ func xaBeA64UnusedJitCliStubs(rtMod any) any {
 		}
 	}()
 	s2 := func() any { if (xaAirRtFindFn(fns, "rt_w2s_jit_cli_cleanup") == nil) { return alCons([]any{alSym("lbl"), "rt_w2s_jit_cli_cleanup"}, alCons([]any{alSym("ret")}, s1)) }; return s1 }()
-	return xaBeA64StandaloneJitStubs(xaAirRtStandaloneJitAlts(), fns, s2)
+	alts := xaAppendFast(xaAirRtStandaloneJitAlts(), xaAirRtZeroStubAlts())
+	return xaBeA64StandaloneJitStubs(alts, fns, s2)
+}
+
+// Collect all string relocation target labels from one AArch64 chunk relocation list `rels` into `m`.
+// local
+func xaBeA64CollectRelsLbls(rels any, m any) any {
+	if (rels == nil) {
+		return m
+	} else {
+		lbl := nth(2, alHead(rels))
+		return xaBeA64CollectRelsLbls(
+			alTail(rels),
+			func() any { if stringp(lbl) { return xaSbPut(lbl, true, m) }; return m }(),
+		)
+	}
+}
+
+// Collect all string relocation target labels across packed AArch64 code chunks `chunks` into `m`.
+// local
+func xaBeA64CollectChunksRelLbls(chunks any, m any) any {
+	if (chunks == nil) {
+		return m
+	} else {
+		return xaBeA64CollectChunksRelLbls(alTail(chunks), xaBeA64CollectRelsLbls(nth(2, alHead(chunks)), m))
+	}
+}
+
+// Collect all string target labels referenced by `(addr lbl)` entries in AArch64 user data `udata` into `m`.
+// local
+func xaBeA64CollectUdataLbls(udata any, m any) any {
+	if (udata == nil) {
+		return m
+	} else {
+		it := alHead(udata)
+		if (pairp(it) && alEq(alHead(it), alSym("addr")) && stringp(nth(1, it))) {
+			return xaBeA64CollectUdataLbls(alTail(udata), xaSbPut(nth(1, it), true, m))
+		} else {
+			return xaBeA64CollectUdataLbls(alTail(udata), m)
+		}
+	}
+}
+
+// True when AArch64 runtime `.data` label `nm` must be retained for `live-lbls`.
+// local
+func xaBeA64RtDataKeepLblP(nm any, liveLbls any) any {
+	return alOr(
+		xaSbHasP(nm, liveLbls),
+		func() any {
+			return alOr(
+				xaRtBssBufferP(nm),
+				func() any {
+					return (alEqual(nm, "rt_jit_symtab") || ((alLen(nm) >= 7) && alEqual(alSub(nm, 0, 7), "rt_clo_")))
+				},
+			)
+		},
+	)
+}
+
+// Merge an incoming AArch64 alignment directive `it` onto `pend-align`, keeping `'align16` over `'align8`.
+// local
+func xaBeA64MergeAlign(pendAlign any, it any) any {
+	if ((!(pendAlign == nil)) && alEq(alHead(pendAlign), alSym("align16"))) {
+		return pendAlign
+	} else {
+		return it
+	}
+}
+
+// Shake canonical AArch64 runtime `.data` directives `xs` against referenced label map `live-lbls`, always preserving
+// the GC root range (`a64_static_roots_start`/`rt_static_roots_start..rt_static_roots_end`), the 416-byte `--gc-size`
+// anchor block (`rt_cli_argc..rt_peer_lock`), `rt_clo_*` closures, and `rt_jit_symtab`.
+// local
+func xaBeA64ShakeRtDataLoop(xs any, liveLbls any, pin any, keep any, pendAlign any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		it := alHead(xs)
+		op := func() any { if pairp(it) { return alHead(it) }; return nil }()
+		if (alEq(op, alSym("align8")) || alEq(op, alSym("align16"))) {
+			if (!(pin == nil)) {
+				return xaBeA64ShakeRtDataLoop(alTail(xs), liveLbls, pin, keep, nil, alCons(it, acc))
+			} else {
+				return xaBeA64ShakeRtDataLoop(alTail(xs), liveLbls, nil, keep, xaBeA64MergeAlign(pendAlign, it), acc)
+			}
+		} else if alEq(op, alSym("lbl")) {
+			nm := nth(1, it)
+			accA := func() any { if (pendAlign == nil) { return acc }; return alCons(pendAlign, acc) }()
+			if alEq(pin, alSym("roots")) {
+				if alEqual(nm, "rt_static_roots_end") {
+					return xaBeA64ShakeRtDataLoop(alTail(xs), liveLbls, nil, nil, nil, alCons(it, accA))
+				} else {
+					return xaBeA64ShakeRtDataLoop(alTail(xs), liveLbls, alSym("roots"), true, nil, alCons(it, accA))
+				}
+			} else if alEq(pin, alSym("semi")) {
+				if alEqual(nm, "rt_peer_lock") {
+					return xaBeA64ShakeRtDataLoop(alTail(xs), liveLbls, nil, true, nil, alCons(it, accA))
+				} else {
+					return xaBeA64ShakeRtDataLoop(alTail(xs), liveLbls, alSym("semi"), true, nil, alCons(it, accA))
+				}
+			} else if (alEqual(nm, "a64_static_roots_start") || alEqual(nm, "rt_static_roots_start")) {
+				return xaBeA64ShakeRtDataLoop(alTail(xs), liveLbls, alSym("roots"), true, nil, alCons(it, accA))
+			} else if alEqual(nm, "rt_cli_argc") {
+				return xaBeA64ShakeRtDataLoop(alTail(xs), liveLbls, alSym("semi"), true, nil, alCons(it, accA))
+			} else if alTruthy(xaBeA64RtDataKeepLblP(nm, liveLbls)) {
+				return xaBeA64ShakeRtDataLoop(alTail(xs), liveLbls, nil, true, nil, alCons(it, accA))
+			} else {
+				return xaBeA64ShakeRtDataLoop(alTail(xs), liveLbls, nil, nil, nil, acc)
+			}
+		} else if alTruthy(keep) {
+			return xaBeA64ShakeRtDataLoop(alTail(xs), liveLbls, pin, true, pendAlign, alCons(it, acc))
+		} else {
+			return xaBeA64ShakeRtDataLoop(alTail(xs), liveLbls, pin, nil, pendAlign, acc)
+		}
+	}
+}
+
+// Assemble AArch64 static runtime `.data` shaken directly by referenced label map `live-lbls` (full layout for JIT hosts).
+// local
+func xaBeA64RtDataShaken(bcloRefs any, jitSyms any, liveLbls any) any {
+	base := xaBeA64RtDataForOpts(bcloRefs, jitSyms)
+	if ((!(jitSyms == nil)) || (liveLbls == nil)) {
+		return base
+	} else {
+		return xaBeA64ShakeRtDataLoop(base, liveLbls, nil, nil, nil, nil)
+	}
 }
 
 // Route the original ABI entries to any standalone alternatives retained by the runtime walk.
@@ -1080,7 +1212,11 @@ func xaBeA64FinishElfFromUserOpts(uChunks any, topChunks any, cmod0c any, usesJi
 	initIr := alTail(ipr)
 	bcloRefsF := func() any { if alTruthy(usesJitP) { return bcloRefs }; return xaBeA64MergeBclos(bcloRefs, xaAirRtCollectBcloRefs(nil, modf)) }()
 	jitStubs := func() any { if alTruthy(usesJitP) { return nil }; return xaBeA64UnusedJitCliStubs(rtMod) }()
-	pfxIr := xaAppendFast(xaBeA64TrampolineIrOpts(xaAirM4bMainExportP(cmod0c)), jitStubs)
+	cliMainP := alAnd((!alTruthy(usesJitP)), func() any { return xaAirM4bMainExportP(cmod0c) })
+	rtRefs := func() any { if alTruthy(usesJitP) { return nil }; return xaBeA64CollectChunksRelLbls(rtChunks, xaBeA64CollectChunksRelLbls(uChunks, map[any]any{})) }()
+	shaniP := alOr(usesJitP, func() any { return xaSbHasP("rt_sha256_blocks_shani", rtRefs) })
+	crc32cP := alOr(usesJitP, func() any { return xaSbHasP("rt_crc32c_hw", rtRefs) })
+	pfxIr := xaAppendFast(xaBeA64TrampolineIrShaken(cliMainP, shaniP, crc32cP), jitStubs)
 	pfxChunk := xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(pfxIr, 0, xaBeA64StreamNew(0, nil)))
 	initChunk := xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(initIr, 0, xaBeA64StreamNew(0, nil)))
 	jitSyms := func() any {
@@ -1099,7 +1235,17 @@ func xaBeA64FinishElfFromUserOpts(uChunks any, topChunks any, cmod0c any, usesJi
 	}()
 	codeChunks := alCons(pfxChunk, xaAppendFast(rtChunks, xaAppendFast(uChunks, alCons(initChunk, topChunks))))
 	udata := xaBeA64X86dataToA64Loop(xaBuildUserDataPooled(modf), nil)
-	rtData := xaBeA64RtDataForOpts(bcloRefsF, jitSyms)
+	liveLbls := func() any {
+		if alTruthy(usesJitP) {
+			return nil
+		} else {
+			return xaBeA64CollectUdataLbls(
+				udata,
+				xaBeA64CollectChunksRelLbls(alCons(pfxChunk, alCons(initChunk, topChunks)), rtRefs),
+			)
+		}
+	}()
+	rtData := xaBeA64RtDataShaken(bcloRefsF, jitSyms, liveLbls)
 	jitNoteP := alAnd(usesJitP, func() any { return xaStrInListP("xa-jit-compile", xaExportNamesFor(modf)) })
 	return xaDwarfA64Link(modf, codeChunks, rtData, udata, jitNoteP)
 }
@@ -1147,12 +1293,13 @@ func xaBeA64MergeTopFused(topRes any, mpl any, newId any) any {
 // Select the full raw runtime for JIT. Otherwise trim routines and data, preserving the diagnostics
 // of unbacked JIT calls and adding a worker entry only if its launching routine is reachable.
 // local
-func xaBeA64ElfRtPlan(usesJitP any, refs any, roots any, bcloRefs any) any {
+func xaBeA64ElfRtPlan(usesJitP any, refs any, roots any, bcloRefs any, daemonP any) any {
 	if alTruthy(usesJitP) {
 		return xaAirRtFullRawAndLblMapFor("aarch64")
 	} else {
 		extraRoots := xaAirM4bUnbackedJitRoots(refs, bcloRefs, roots, true)
-		raw := xaAirRtShakenRawFromRefsOpts("aarch64", refs, extraRoots, alSym("compact"), nil)
+		linkMode := alCons(alSym("compact"), xaAirRtCompactElfAlts(refs, extraRoots, daemonP))
+		raw := xaAirRtShakenRawFromRefsOpts("aarch64", refs, extraRoots, linkMode, nil)
 		names := xaAirRtRformNamesMap(nth(1, raw), map[any]any{})
 		live := func() any {
 			if (alTruthy(xaSbHasP("rt_b_xa_jit_sandbox_isolated", names)) &&
@@ -1161,7 +1308,7 @@ func xaBeA64ElfRtPlan(usesJitP any, refs any, roots any, bcloRefs any) any {
 					"aarch64",
 					refs,
 					alCons("rt_sandbox_worker_main", extraRoots),
-					alSym("compact"),
+					linkMode,
 					nil,
 				)
 			} else {
@@ -1303,7 +1450,7 @@ func xaBeA64BuildElfFromCmodTgt(cmod0 any, prof any) any {
 			usesJitP := nth(4, mpl)
 			bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, nil)
 			extraRoots := xaBeA64ExtraRootsOpts(cmod0c, bcloFlbls, usesJitP, xaAirM4bMainExportP(cmod0c))
-			rtPr := xaBeA64ElfRtPlan(usesJitP, uRefs, extraRoots, bcloRefs0)
+			rtPr := xaBeA64ElfRtPlan(usesJitP, uRefs, extraRoots, bcloRefs0, xaAirM4bDaemonExportP(cmod0c))
 			return xaBeA64FinishElfFromUserOpts(
 				uChunks,
 				topChunks,
@@ -1354,7 +1501,7 @@ func xaBeA64BuildElfFromCmodTgt(cmod0 any, prof any) any {
 		)
 		bcloFlbls := xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, nil)
 		extraRoots := xaBeA64ExtraRootsOpts(cmod0c, bcloFlbls, usesJitP, xaAirM4bMainExportP(cmod0c))
-		rtPr := xaBeA64ElfRtPlan(usesJitP, refs, extraRoots, bcloRefs0)
+		rtPr := xaBeA64ElfRtPlan(usesJitP, refs, extraRoots, bcloRefs0, xaAirM4bDaemonExportP(cmod0c))
 		return xaBeA64FinishElfFromUserOpts(
 			uChunks,
 			topChunks,

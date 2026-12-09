@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 134 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 160 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_h2l_mk_st/3, xa_air_h2l_st_vid/1, xa_air_h2l_st_insts/1, xa_air_h2l_st_fblks/1, xa_air_h2l_st_bid/1, xa_air_h2l_st_uvals/1, xa_air_h2l_st_ublks/1, xa_air_h2l_st_subst/1, xa_air_h2l_st_src/1, xa_air_h2l_st_kmap/1, xa_air_h2l_st_dkmap/1, xa_air_h2l_st_f64map/1, xa_air_h2l_st_elidebox/1, xa_air_h2l_st_traptype/1, xa_air_h2l_st_with_cold/2, xa_air_h2l_st_set_vid/2, xa_air_h2l_st_set_vid_inst/3, xa_air_h2l_st_push_inst/2, xa_air_h2l_st_set_bid/2, xa_air_h2l_st_set_blk/5, xa_air_h2l_st_add_fblk/2, xa_air_h2l_st_set_src/2, xa_air_h2l_st_set_kinds/3, xa_air_h2l_st_set_f64map/2, xa_air_h2l_st_set_elidebox/2, xa_air_h2l_st_set_traptype/2, xa_air_h2l_st_localf/1, xa_air_h2l_st_set_localf/2, xa_air_h2l_st_set_subst/2, xa_air_h2l_st_vs/1, xa_air_h2l_st_set_vs/2, xa_air_h2l_st_fxw/1, xa_air_h2l_tag0_def_p/2, xa_air_h2l_note_fxw/4, xa_air_h2l_mul_witness_p/3, xa_air_h2l_mul_untag_b_p/5, xa_air_l_r1w_def/2, xa_air_l_r1w_call_ins_p/1, xa_air_l_r1w_calls_p/3, xa_air_l_r1w_targets/2, xa_air_l_r1w_preds_add/3, xa_air_l_r1w_catch_targets/4, xa_air_l_r1w_preds/4, xa_air_l_r1w_local_p/6, xa_air_l_r1w_built_p/5, xa_air_l_r1w_mulh_next_p/2, xa_air_l_r1w_eq2/3, xa_air_l_r1w_mul_ok_p/5, xa_air_l_r1w_tainted_op_p/2, xa_air_l_r1w_any_tainted_p/2, xa_air_l_r1w_clears_p/1, xa_air_l_r1w_taints_p/6, xa_air_l_r1w_taint_insts/7, xa_air_l_r1w_taint_params/3, xa_air_l_r1w_taint_edges/3, xa_air_l_r1w_taint_blks/6, xa_air_l_r1w_taint_fix/5, xa_air_l_r1w_drop_tag0/2, xa_air_l_r1w_strip_p/2, xa_air_l_r1w_insts/6, xa_air_l_r1w_blks/6, xa_air_l_r1w_fn/1, xa_air_h2l_fresh_val/1, xa_air_h2l_fresh_blk/1, xa_air_h2l_trap_find/2, xa_air_h2l_ensure_type_trap_blk/3, xa_air_h2l_finish_local_trap_blk/4, xa_air_h2l_emit_trap_blk_val/5, xa_air_h2l_open_blk/4, xa_air_h2l_emit_inst/2, xa_air_h2l_close_blk/2, xa_air_h2l_emit/5, xa_air_h2l_emit_facts/6, xa_air_h2l_emit_dst/6, xa_air_h2l_emit_fresh/4, xa_air_h2l_emit_fresh_attrs/5, xa_air_h2l_jump_term/3, xa_air_h2l_br_term/6, xa_air_h2l_emit_trap_blk/4, xa_air_h2l_build_data_kinds/2, xa_air_h2l_extract_fact_kind/1, xa_air_h2l_op_is_kind_p/3, xa_air_h2l_norm_kind/1, xa_air_h2l_op_known_kind/4, xa_air_h2l_kind_may_be_p/2, xa_air_h2l_op_may_be_kind_p/5, xa_air_h2l_at_fix_p/3, xa_air_h2l_inst_kind/5, xa_air_h2l_refine_narrows_p/2, xa_air_h2l_kind_spec/1, xa_air_h2l_refine_tag5/2, xa_air_h2l_emit_subtag_loop/5, xa_air_h2l_emit_is_join_res/2, xa_air_h2l_emit_is/4, xa_air_h2l_const_fixnum/3, xa_air_h2l_op_known_fix_p/3, xa_air_h2l_known_vec_new_p/2, xa_air_h2l_pow2_exp_loop/2, xa_air_h2l_pow2_exp/1, xa_air_h2l_pow2_val_loop/2, xa_air_h2l_fx_unbox/3, xa_air_h2l_fx_tag_cond/5, xa_air_h2l_guard_fx2/7, xa_air_h2l_fx_bin_l_op/1, xa_air_h2l_fx_cmp_l_op/1, xa_air_h2l_emit_pow2_divmod_body/6, xa_air_h2l_floor_adjust_mask/3, xa_air_h2l_floor_adjust_const/5, xa_air_h2l_emit_floored_divmod_body/8, xa_air_h2l_emit_fx_divmod/8, xa_air_h2l_odd_split/2, xa_air_h2l_u64_inv_loop/3, xa_air_h2l_u64_inv/1, xa_air_h2l_fxmod_def/5, xa_air_h2l_fx_eq0_mod/7, xa_air_h2l_emit_fx_divisible/4, xa_air_h2l_emit_fx/10, xa_air_h2l_gen_arith_info/1, xa_air_h2l_gen_arith_info_attrs/2, xa_air_h2l_gen_cmp_info/1, xa_air_h2l_mul_untag_p/3, xa_air_h2l_emit_gen_arith_body/11, xa_air_h2l_emit_gen_arith/9, xa_air_h2l_emit_gen_cmp/9, xa_air_h2l_emit_gen_divmod_guards/13, xa_air_h2l_emit_gen_divmod/9, xa_air_h2l_b3_sink_term_p/1, xa_air_h2l_b3_box_args_l/5, xa_air_h2l_b3_rw_insts_l/4, xa_air_h2l_b3_box_at_sink_l/4, xa_air_h2l_b3_sink_blk_p/1, xa_air_h2l_b3_box_args/5, xa_air_h2l_b3_rw_insts/6, xa_air_h2l_b3_box_at_sink/2]).
+-export([xa_air_h2l_mk_st/3, xa_air_h2l_st_vid/1, xa_air_h2l_st_insts/1, xa_air_h2l_st_fblks/1, xa_air_h2l_st_bid/1, xa_air_h2l_st_uvals/1, xa_air_h2l_st_ublks/1, xa_air_h2l_st_subst/1, xa_air_h2l_st_src/1, xa_air_h2l_st_kmap/1, xa_air_h2l_st_dkmap/1, xa_air_h2l_st_f64map/1, xa_air_h2l_st_elidebox/1, xa_air_h2l_st_traptype/1, xa_air_h2l_st_with_cold/2, xa_air_h2l_st_set_vid/2, xa_air_h2l_st_set_vid_inst/3, xa_air_h2l_st_push_inst/2, xa_air_h2l_st_set_bid/2, xa_air_h2l_st_set_blk/5, xa_air_h2l_st_add_fblk/2, xa_air_h2l_st_set_src/2, xa_air_h2l_st_set_kinds/3, xa_air_h2l_st_set_f64map/2, xa_air_h2l_st_set_elidebox/2, xa_air_h2l_st_set_traptype/2, xa_air_h2l_st_localf/1, xa_air_h2l_st_set_localf/2, xa_air_h2l_st_set_subst/2, xa_air_h2l_st_vs/1, xa_air_h2l_st_set_vs/2, xa_air_h2l_st_fxw/1, xa_air_h2l_tag0_def_p/2, xa_air_h2l_note_fxw/4, xa_air_h2l_mul_witness_p/3, xa_air_h2l_mul_untag_b_p/5, xa_air_l_r1w_def/2, xa_air_l_r1w_call_ins_p/1, xa_air_l_r1w_calls_p/3, xa_air_l_r1w_targets/2, xa_air_l_r1w_preds_add/3, xa_air_l_r1w_catch_targets/4, xa_air_l_r1w_preds/4, xa_air_l_r1w_local_p/6, xa_air_l_r1w_built_p/5, xa_air_l_r1w_mulh_next_p/2, xa_air_l_r1w_eq2/3, xa_air_l_r1w_mul_ok_p/5, xa_air_l_r1w_tainted_op_p/2, xa_air_l_r1w_any_tainted_p/2, xa_air_l_r1w_clears_p/1, xa_air_l_r1w_taints_p/6, xa_air_l_r1w_taint_insts/7, xa_air_l_r1w_taint_params/3, xa_air_l_r1w_taint_edges/3, xa_air_l_r1w_taint_blks/6, xa_air_l_r1w_taint_fix/5, xa_air_l_r1w_drop_tag0/2, xa_air_l_r1w_strip_p/2, xa_air_l_r1w_insts/6, xa_air_l_r1w_blks/6, xa_air_l_r1w_fn/1, xa_air_h2l_fresh_val/1, xa_air_h2l_fresh_blk/1, xa_air_h2l_trap_find/2, xa_air_h2l_ensure_type_trap_blk/3, xa_air_h2l_finish_local_trap_blk/4, xa_air_h2l_emit_trap_blk_val/5, xa_air_h2l_open_blk/4, xa_air_h2l_emit_inst/2, xa_air_h2l_close_blk/2, xa_air_h2l_emit/5, xa_air_h2l_emit_facts/6, xa_air_h2l_emit_dst/6, xa_air_h2l_emit_fresh/4, xa_air_h2l_emit_fresh_attrs/5, xa_air_h2l_jump_term/3, xa_air_h2l_br_term/6, xa_air_h2l_emit_trap_blk/4, xa_air_h2l_build_data_kinds/2, xa_air_h2l_extract_fact_kind/1, xa_air_h2l_op_is_kind_p/3, xa_air_h2l_norm_kind/1, xa_air_h2l_op_known_kind/4, xa_air_h2l_kind_may_be_p/2, xa_air_h2l_op_may_be_kind_p/5, xa_air_h2l_at_fix_p/3, xa_air_h2l_inst_kind/5, xa_air_h2l_refine_narrows_p/2, xa_air_h2l_kind_spec/1, xa_air_h2l_refine_tag5/2, xa_air_h2l_emit_subtag_loop/5, xa_air_h2l_emit_is_join_res/2, xa_air_h2l_emit_is/4, xa_air_h2l_const_fixnum/3, xa_air_h2l_op_known_fix_p/3, xa_air_h2l_known_vec_new_p/2, xa_air_h2l_pow2_exp_loop/2, xa_air_h2l_pow2_exp/1, xa_air_h2l_pow2_val_loop/2, xa_air_h2l_fx_unbox/3, xa_air_h2l_fx_tag_cond/5, xa_air_h2l_guard_fx2/7, xa_air_h2l_fx_bin_l_op/1, xa_air_h2l_fx_cmp_l_op/1, xa_air_h2l_emit_pow2_divmod_body/6, xa_air_h2l_floor_adjust_mask/3, xa_air_h2l_floor_adjust_const/5, xa_air_h2l_emit_floored_divmod_body/8, xa_air_h2l_emit_fx_divmod/8, xa_air_h2l_odd_split/2, xa_air_h2l_u64_inv_loop/3, xa_air_h2l_u64_inv/1, xa_air_h2l_fxmod_def/5, xa_air_h2l_fx_eq0_mod/7, xa_air_h2l_emit_fx_divisible/4, xa_air_h2l_emit_fx/10, xa_air_h2l_gen_arith_info/1, xa_air_h2l_gen_arith_info_attrs/2, xa_air_h2l_gen_cmp_info/1, xa_air_h2l_mul_untag_p/3, xa_air_h2l_emit_gen_arith_body/11, xa_air_h2l_emit_gen_arith/9, xa_air_h2l_emit_gen_cmp/9, xa_air_h2l_emit_gen_divmod_guards/13, xa_air_h2l_emit_gen_divmod/9, xa_air_h2l_b3_sink_term_p/1, xa_air_h2l_b3_box_args_l/5, xa_air_h2l_b3_rw_insts_l/4, xa_air_h2l_b3_box_at_sink_l/4, xa_air_h2l_b3_sink_blk_p/1, xa_air_h2l_b3_box_args/5, xa_air_h2l_b3_rw_insts/6, xa_air_h2l_b3_box_at_sink/2, xa_air_wproof_load_of_p/3, xa_air_wproof_guard_atoms/8, xa_air_wproof_shape_raw/7, xa_air_wproof_shape_up/3, xa_air_wproof_has_atoms_p/2, xa_air_wproof_struct_fn_p/1, xa_air_wproof_struct_blks_p/2, xa_air_wproof_struct_insts_p/2, xa_air_wproof_needs_map/2, xa_air_wproof_shape_needs/1, xa_air_wproof_needs_ps/4, xa_air_wproof_atom_sym/1, xa_air_wproof_tested_atoms/5, xa_air_l_worker_drop_guards/1, xa_air_wproof_shape_efs/2, xa_air_wproof_fold_blks/6, xa_air_wproof_drop_is/3, xa_air_wproof_vec_drop/4, xa_air_wproof_var_uses/4, xa_air_wproof_tree_uses/4, xa_air_wproof_fold_p/4, xa_air_wproof_ast_scan/4, xa_air_wproof_ast_mk_p/2, xa_air_wproof_ends_p/2, xa_air_wproof_ast_defs_p/2, xa_air_wproof_module_proposals_p/1]).
 
 %% State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 12-slot cold
 %% Hot slots:
@@ -2737,6 +2737,523 @@ xa_air_h2l_b3_box_at_sink(Blk, F64Set) ->
             end
     end.
 
+%% True when `l.load` instruction `d` reads root `r` at an immediate offset.
+xa_air_wproof_load_of_p(Fi, D, R) ->
+    As = xa_air_inst_args(D),
+    ((al_str(xa_air_inst_op(D)) =:= "l.load") andalso
+        (xa_list_len(As) =:= 3) andalso
+        (xa_air_v_op_tag(al_nth(2, As)) =:= 'imm-i') andalso
+        (xa_air_h2l_vs_root(al_nth(1, As), al_at(Fi, 3)) =:= R)).
+
+%% Atoms on root `r` that dominating guard success edges establish at the site before instruction `i` of block `b`:
+%% walking `b`'s dominator chain, every block entered only through the true edge of a guard whose witness origins
+%% reach the site kill-free.
+xa_air_wproof_guard_atoms(Fi, Lvl, R, C, B, I, Steps, Acc) ->
+    case ((not is_number(C)) orelse (C < 0) orelse (Steps =< 0)) of
+        true -> Acc;
+        false ->
+            Ps = maps:get(C, al_at(Fi, 5), nil),
+            P = case ((is_list(Ps) andalso Ps =/= []) andalso al_null(al_cdr(Ps))) of
+                true -> al_car(Ps);
+                false -> -1
+            end,
+            Term = case (P < 0) of
+                true -> nil;
+                false -> xa_air_blk_term(al_at(al_at(Fi, 1), P))
+            end,
+            Targs = case (Term =:= nil orelse Term =:= []) of
+                true -> nil;
+                false -> xa_air_term_args(Term)
+            end,
+            Tr = case ((not (Term =:= nil orelse Term =:= [])) andalso (al_str(xa_air_term_op(Term)) =:= "br")) of
+                true -> xa_air_wproof_edge_truth(Targs, xa_air_blk_name(al_at(al_at(Fi, 1), C)));
+                false -> nil
+            end,
+            As = case (Tr =:= true) of
+                true -> xa_air_wproof_cond_atoms(Fi, al_nth(0, Targs), R, true);
+                false -> nil
+            end,
+            Ok = case (is_list(As) andalso As =/= []) of
+                true ->
+                    xa_air_wproof_ops_kf_p(Fi, Lvl, [al_nth(0, Targs)], B, I);
+                false -> nil
+            end,
+            D = maps:get(C, al_at(Fi, 7), nil),
+            xa_air_wproof_guard_atoms(
+                Fi,
+                Lvl,
+                R,
+                case ((C =:= 0) orelse (D =:= nil orelse D =:= []) orelse (D == C)) of
+                    true -> -1;
+                    false -> D
+                end,
+                B,
+                I,
+                al_wrap((Steps - 1)),
+                case al_truthy(Ok) of
+                    true -> xa_air_wproof_atoms_union(Acc, As);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Facts `acc` plus, for each argument root of `roots` (position `j` on), its raw `shape` atom set: the W1 atoms of a
+%% constructor that reaches the site kill-free and the W2 guard atoms, kept when they name a struct symbol.
+xa_air_wproof_shape_raw(Fi, Roots, Lvl, B, I, J, Acc) ->
+    case (Roots =:= nil orelse Roots =:= []) of
+        true -> Acc;
+        false ->
+            R = al_car(Roots),
+            W1 = case (is_list(R) andalso al_truthy(xa_air_wproof_ops_kf_p(Fi, Lvl, [[var, R]], B, I))) of
+                true -> xa_air_wproof_obj_atoms(Fi, R);
+                false -> nil
+            end,
+            As = case is_list(R) of
+                true -> xa_air_wproof_guard_atoms(Fi, Lvl, R, B, B, I, 64, W1);
+                false -> nil
+            end,
+            xa_air_wproof_shape_raw(
+                Fi,
+                al_cdr(Roots),
+                Lvl,
+                B,
+                I,
+                al_wrap((J + 1)),
+                case is_list(xa_air_wproof_atom_tail(As, "w:")) of
+                    true -> al_cons([J | ["shape" | al_cons("*", As)]], Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% `shape` facts of `needs` (`(J . ("shape" S ATOM ...))`) whose atoms one `shape` fact of `have` at the same position
+%% contains, consed onto `acc`.
+xa_air_wproof_shape_up(Needs, Have, Acc) ->
+    case (Needs =:= nil orelse Needs =:= []) of
+        true -> Acc;
+        false -> case (al_truthy(xa_air_wproof_shape_p(al_cdr(al_car(Needs)))) andalso
+            al_truthy(xa_air_wproof_has_atoms_p(al_car(Needs), Have))) of
+            true -> xa_air_wproof_shape_up(al_cdr(Needs), Have, al_cons(al_car(Needs), Acc));
+            false -> xa_air_wproof_shape_up(al_cdr(Needs), Have, Acc)
+        end
+    end.
+
+%% True when a `shape` fact of `have` at the position of `nd` contains every atom of `nd`.
+xa_air_wproof_has_atoms_p(Nd, Have) ->
+    case (Have =:= nil orelse Have =:= []) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Have)) andalso
+            (al_car(al_car(Have)) =:= al_car(Nd)) andalso
+            al_truthy(xa_air_wproof_shape_p(al_cdr(al_car(Have)))) andalso
+            al_truthy(xa_air_wproof_atoms_sub_p(al_cdr(al_cdr(al_cdr(Nd))), al_cdr(al_cdr(al_cdr(al_car(Have))))))) of
+            true -> true;
+            false -> xa_air_wproof_has_atoms_p(Nd, al_cdr(Have))
+        end
+    end.
+
+%% True when AIR-H function `fn` loads a struct symbol constant (`h.const (sym __struct_...)`), the only functions
+%% whose guards can need a `shape` fact.
+xa_air_wproof_struct_fn_p(Fn) ->
+    xa_air_wproof_struct_blks_p(xa_air_fn_blocks(Fn), 0).
+
+%% Scan of blocks `b..` for xa-air-wproof-struct-fn-p.
+xa_air_wproof_struct_blks_p(Blocks, B) ->
+    case (B >= al_len(Blocks)) of
+        true -> nil;
+        false -> case al_truthy(xa_air_wproof_struct_insts_p(xa_air_blk_insts(al_at(Blocks, B)), 0)) of
+            true -> true;
+            false -> xa_air_wproof_struct_blks_p(Blocks, al_wrap((B + 1)))
+        end
+    end.
+
+%% Scan of instructions `i..` for a struct symbol constant.
+xa_air_wproof_struct_insts_p(Insts, I) ->
+    case (I >= al_len(Insts)) of
+        true -> nil;
+        false -> case al_truthy(begin
+            X = al_at(Insts, I),
+            A = al_car(xa_air_inst_args(X)),
+            case (al_str(xa_air_inst_op(X)) =:= "h.const") of
+                true ->
+                    case (xa_air_v_op_tag(A) =:= 'imm-sym') of
+                        true ->
+                            string_eq_at(al_str(xa_air_v_op_arg1(A)), 0, "__struct_");
+                        false -> nil
+                    end;
+                false -> nil
+            end
+        end) of
+            true -> true;
+            false -> xa_air_wproof_struct_insts_p(Insts, al_wrap((I + 1)))
+        end
+    end.
+
+%% Map from each function of `fns` whose struct guards test a parameter to its `shape` needs.
+xa_air_wproof_needs_map(Fns, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> Acc;
+        false ->
+            Ns = case al_truthy(xa_air_wproof_struct_fn_p(al_car(Fns))) of
+                true -> xa_air_wproof_shape_needs(al_car(Fns));
+                false -> nil
+            end,
+            xa_air_wproof_needs_map(
+                al_cdr(Fns),
+                case (Ns =:= nil orelse Ns =:= []) of
+                    true -> Acc;
+                    false -> al_put(Acc, xa_air_fn_name(al_car(Fns)), Ns)
+                end
+            )
+    end.
+
+%% `shape` facts `(J . ("shape" S ATOM ...))` the struct guards of AIR-H function `fn` test on its parameters: per
+%% parameter, the atoms of every guard branch the entry reaches kill-free, when they include a struct symbol word.
+xa_air_wproof_shape_needs(Fn) ->
+    xa_air_wproof_needs_ps(xa_air_wproof_h_info(Fn), xa_air_fn_params(Fn), 0, nil).
+
+%% Needs of the parameters `ps` (position `j` on).
+xa_air_wproof_needs_ps(Fi, Ps, J, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            As = xa_air_wproof_tested_atoms(Fi, xa_air_v_param_name(al_car(Ps)), 0, al_len(al_at(Fi, 1)), nil),
+            Sy = xa_air_wproof_atom_sym(As),
+            xa_air_wproof_needs_ps(
+                Fi,
+                al_cdr(Ps),
+                al_wrap((J + 1)),
+                case (Sy =:= nil orelse Sy =:= []) of
+                    true -> Acc;
+                    false -> al_cons([J | ["shape" | al_cons(Sy, As)]], Acc)
+                end
+            )
+    end.
+
+%% Struct symbol of the first `w:O:s:S` atom of `as` that names a `__struct_` symbol, else nil.
+xa_air_wproof_atom_sym(As) ->
+    case (As =:= nil orelse As =:= []) of
+        true -> nil;
+        false -> case (al_truthy(string_eq_at(al_car(As), 0, "w:")) andalso
+            (string_find(al_car(As), ":s:__struct_", 0) >= 0)) of
+            true -> al_sub(al_car(As), al_wrap((string_find(al_car(As), ":s:", 0) + 3)), al_len(al_car(As)));
+            false -> xa_air_wproof_atom_sym(al_cdr(As))
+        end
+    end.
+
+%% Atoms on root `r` of the `br` guards of blocks `c..nb-1` that the entry reaches kill-free.
+xa_air_wproof_tested_atoms(Fi, R, C, Nb, Acc) ->
+    case (C >= Nb) of
+        true -> Acc;
+        false ->
+            Term = xa_air_blk_term(al_at(al_at(Fi, 1), C)),
+            Targs = case (Term =:= nil orelse Term =:= []) of
+                true -> nil;
+                false -> xa_air_term_args(Term)
+            end,
+            As = case ((not (Term =:= nil orelse Term =:= [])) andalso (al_str(xa_air_term_op(Term)) =:= "br")) of
+                true -> xa_air_wproof_cond_atoms(Fi, al_nth(0, Targs), R, nil);
+                false -> nil
+            end,
+            xa_air_wproof_tested_atoms(
+                Fi,
+                R,
+                al_wrap((C + 1)),
+                Nb,
+                case ((is_list(As) andalso As =/= []) andalso al_truthy(xa_air_wproof_kf_p(Fi, #{}, 0, -1, C, -1))) of
+                    true -> xa_air_wproof_atoms_union(Acc, As);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Shared guard elision (C3), also called by hook B for `__air_lam_<name>_f64`: in an AIR-H `(wproof-body twin ...)`
+%% twin, every struct guard whose atoms a kill-free certified `shape` entry fact of the tested parameter contains is
+%% folded to its success edge; any other function and a scanned (certificate-free) definition come back unchanged.
+xa_air_l_worker_drop_guards(Fn) ->
+    Efs = case ((is_list(Fn) andalso Fn =/= []) andalso (al_car(Fn) =:= 'air-fn')) of
+        true -> xa_air_wproof_shape_efs(xa_air_wproof_twin_facts(Fn), nil);
+        false -> nil
+    end,
+    case (Efs =:= nil orelse Efs =:= []) of
+        true -> Fn;
+        false ->
+            Fi = xa_air_wproof_h_info(Fn),
+            R = xa_air_wproof_fold_blks(Fi, xa_air_fn_params(Fn), Efs, 0, nil, nil),
+            case al_null(al_cdr(R)) of
+                true -> Fn;
+                false ->
+                    xa_air_mk_fn(
+                        xa_air_fn_name(Fn),
+                        xa_air_fn_params(Fn),
+                        xa_air_fn_rets(Fn),
+                        xa_air_fn_effects(Fn),
+                        xa_air_fn_caps(Fn),
+                        xa_air_list_to_vec(al_car(R)),
+                        xa_air_fn_valtbl(Fn),
+                        xa_air_fn_valord(Fn),
+                        xa_air_fn_blkidx(Fn),
+                        xa_air_fn_attrs(Fn)
+                    )
+            end
+    end.
+
+%% `shape` facts of the entry list `efs`.
+xa_air_wproof_shape_efs(Efs, Acc) ->
+    case (Efs =:= nil orelse Efs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (al_pairp(al_car(Efs)) andalso al_truthy(xa_air_wproof_shape_p(al_cdr(al_car(Efs))))) of
+            true -> xa_air_wproof_shape_efs(al_cdr(Efs), al_cons(al_car(Efs), Acc));
+            false -> xa_air_wproof_shape_efs(al_cdr(Efs), Acc)
+        end
+    end.
+
+%% `(blocks . changed)` of blocks `b..` with the certified guard branches folded.
+xa_air_wproof_fold_blks(Fi, Ps, Efs, B, Acc, Ch) ->
+    case (B >= al_len(al_at(Fi, 1))) of
+        true -> al_cons(lists:reverse(Acc), Ch);
+        false ->
+            Blk = al_at(al_at(Fi, 1), B),
+            Term = xa_air_blk_term(Blk),
+            Targs = case (Term =:= nil orelse Term =:= []) of
+                true -> nil;
+                false -> xa_air_term_args(Term)
+            end,
+            Fold = case (not (Term =:= nil orelse Term =:= [])) of
+                true ->
+                    case (al_str(xa_air_term_op(Term)) =:= "br") of
+                        true ->
+                            case (xa_list_len(Targs) =:= 3) of
+                                true ->
+                                    case al_truthy(xa_air_wproof_fold_p(Fi, Ps, Efs, al_nth(0, Targs))) of
+                                        true ->
+                                            xa_air_wproof_kf_p(Fi, #{}, 0, -1, B, -1);
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            xa_air_wproof_fold_blks(
+                Fi,
+                Ps,
+                Efs,
+                al_wrap((B + 1)),
+                al_cons(case al_truthy(Fold) of
+                    true ->
+                        xa_air_mk_blk(
+                            xa_air_blk_id(Blk),
+                            xa_air_blk_name(Blk),
+                            xa_air_blk_params(Blk),
+                            xa_air_wproof_drop_is(xa_air_blk_insts(Blk), al_nth(0, Targs), al_at(Fi, 1)),
+                            xa_air_mk_term("jump", [al_nth(1, Targs)], xa_air_term_src(Term), xa_air_term_attrs(Term)),
+                            xa_air_blk_attrs(Blk)
+                        );
+                    false -> Blk
+                end, Acc),
+                case Ch of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Fold end
+            )
+    end.
+
+%% Instructions `insts` without the `h.is` that defines the folded condition `c-op` when nothing else of `blocks` uses
+%% it (H2L lowers an `h.is` value to branches that the AIR-L cleanup would otherwise keep alive).
+xa_air_wproof_drop_is(Insts, COp, Blocks) ->
+    C = case (xa_air_v_op_tag(COp) =:= var) of
+        true -> xa_air_v_op_arg1(COp);
+        false -> nil
+    end,
+    K = case (C =:= nil orelse C =:= []) of
+        true -> -1;
+        false -> xa_air_wproof_dst_idx(Insts, 0, C)
+    end,
+    case ((K < 0) orelse
+        (not (al_str(xa_air_inst_op(al_at(Insts, K))) =:= "h.is")) orelse
+        (xa_air_wproof_var_uses(Blocks, 0, C, 0) > 1)) of
+        true -> Insts;
+        false -> xa_air_list_to_vec(xa_air_wproof_vec_drop(Insts, K, 0, nil))
+    end.
+
+%% Elements of `v` from `i` without index `k`, as a list.
+xa_air_wproof_vec_drop(V, K, I, Acc) ->
+    case (I >= al_len(V)) of
+        true -> lists:reverse(Acc);
+        false -> case (I =:= K) of
+            true -> xa_air_wproof_vec_drop(V, K, al_wrap((I + 1)), Acc);
+            false -> xa_air_wproof_vec_drop(V, K, al_wrap((I + 1)), al_cons(al_at(V, I), Acc))
+        end
+    end.
+
+%% Number of operand occurrences of variable `c` in the instructions and terminators of blocks `b..` (from `n`).
+xa_air_wproof_var_uses(Blocks, B, C, N) ->
+    case (B >= al_len(Blocks)) of
+        true -> N;
+        false ->
+            Blk = al_at(Blocks, B),
+            Term = xa_air_blk_term(Blk),
+            Ts = case (Term =:= nil orelse Term =:= []) of
+                true -> nil;
+                false -> xa_air_term_args(Term)
+            end,
+            xa_air_wproof_var_uses(
+                Blocks,
+                al_wrap((B + 1)),
+                C,
+                xa_air_wproof_tree_uses(
+                    [Ts, xa_air_wproof_triples_insts(xa_air_blk_insts(Blk), 0, nil)],
+                    C,
+                    100000,
+                    N
+                )
+            )
+    end.
+
+%% Occurrences of the operand `(var c)` in the tree worklist `stk` (at most `k` nodes), added to `n`.
+xa_air_wproof_tree_uses(Stk, C, K, N) ->
+    case ((Stk =:= nil orelse Stk =:= []) orelse (K =< 0)) of
+        true -> N;
+        false -> case (al_pairp(al_car(Stk)) andalso
+            (al_car(al_car(Stk)) =:= var) andalso
+            al_pairp(al_cdr(al_car(Stk))) andalso
+            (al_nth(1, al_car(Stk)) =:= C)) of
+            true -> xa_air_wproof_tree_uses(al_cdr(Stk), C, al_wrap((K - 1)), al_wrap((N + 1)));
+            false -> case al_pairp(al_car(Stk)) of
+                true -> xa_air_wproof_tree_uses(
+                    [al_car(al_car(Stk)) | al_cons(al_cdr(al_car(Stk)), al_cdr(Stk))],
+                    C,
+                    al_wrap((K - 1)),
+                    N
+                );
+                false -> xa_air_wproof_tree_uses(al_cdr(Stk), C, al_wrap((K - 1)), N)
+            end
+        end
+    end.
+
+%% True when condition `c-op` tests atoms of one entry parameter that its `shape` fact of `efs` contains.
+xa_air_wproof_fold_p(Fi, Ps, Efs, COp) ->
+    case (Efs =:= nil orelse Efs =:= []) of
+        true -> nil;
+        false -> case al_truthy(begin
+            J = al_car(al_car(Efs)),
+            As = case (J < xa_list_len(Ps)) of
+                true -> xa_air_wproof_cond_atoms(Fi, COp, xa_air_v_param_name(al_nth(J, Ps)), nil);
+                false -> nil
+            end,
+            case (is_list(As) andalso As =/= []) of
+                true ->
+                    xa_air_wproof_atoms_sub_p(As, al_cdr(al_cdr(al_cdr(al_car(Efs)))));
+                false -> nil
+            end
+        end) of
+            true -> true;
+            false -> xa_air_wproof_fold_p(Fi, Ps, al_cdr(Efs), COp)
+        end
+    end.
+
+%% True when the AST worklist `stk` holds both a length read (`len`, `vec-len`, `*-vec-len`) and a W1/W2 source
+%% (`=`, `*-vec-make`), the shape of every site the certifier can accept.
+xa_air_wproof_ast_scan(Stk, L, W, Steps) ->
+    case (al_truthy(L) andalso al_truthy(W)) of
+        true -> true;
+        false -> case ((Stk =:= nil orelse Stk =:= []) orelse (Steps =< 0)) of
+            true -> nil;
+            false -> case al_pairp(al_car(Stk)) of
+                true -> xa_air_wproof_ast_scan(
+                    [al_car(al_car(Stk)) | al_cons(al_cdr(al_car(Stk)), al_cdr(Stk))],
+                    L,
+                    W,
+                    al_wrap((Steps - 1))
+                );
+                false -> case (is_atom(al_car(Stk)) andalso (not al_null(al_car(Stk)))) of
+                    true -> S = al_str(al_car(Stk)),
+                    xa_air_wproof_ast_scan(
+                        al_cdr(Stk),
+                        case L of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                case (S =:= "len") of
+                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                    _ ->
+                                        case (S =:= "vec-len") of
+                                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                            _ ->
+                                                xa_air_wproof_ends_p(S, "-vec-len")
+                                        end
+                                end
+                        end,
+                        case W of
+                            AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                            _ ->
+                                case (S =:= "=") of
+                                    AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                    _ ->
+                                        xa_air_wproof_ends_p(S, "-vec-make")
+                                end
+                        end,
+                        al_wrap((Steps - 1))
+                    );
+                    false -> xa_air_wproof_ast_scan(al_cdr(Stk), L, W, al_wrap((Steps - 1)))
+                end
+            end
+        end
+    end.
+
+%% True when the AST worklist `stk` calls a struct constructor (a `make-*` symbol), the W1 source of a `shape` fact.
+xa_air_wproof_ast_mk_p(Stk, Steps) ->
+    case ((Stk =:= nil orelse Stk =:= []) orelse (Steps =< 0)) of
+        true -> nil;
+        false -> case al_pairp(al_car(Stk)) of
+            true -> xa_air_wproof_ast_mk_p(
+                [al_car(al_car(Stk)) | al_cons(al_cdr(al_car(Stk)), al_cdr(Stk))],
+                al_wrap((Steps - 1))
+            );
+            false -> case (is_atom(al_car(Stk)) andalso
+                (not al_null(al_car(Stk))) andalso
+                al_truthy(string_eq_at(al_str(al_car(Stk)), 0, "make-"))) of
+                true -> true;
+                false -> xa_air_wproof_ast_mk_p(al_cdr(Stk), al_wrap((Steps - 1)))
+            end
+        end
+    end.
+
+%% True when string `s` ends with `sfx`.
+xa_air_wproof_ends_p(S, Sfx) ->
+    case (al_len(S) >= al_len(Sfx)) of
+        true ->
+            string_eq_at(S, al_wrap((al_len(S) - al_len(Sfx))), Sfx);
+        false -> nil
+    end.
+
+%% True when some definition named in `names` has a body the scan accepts, or calls a struct constructor (`make-*`,
+%% a `shape` W1 source).
+xa_air_wproof_ast_defs_p(Names, Funs) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> nil;
+        false ->
+            H = xa_sb_get(al_car(Names), Funs),
+            case ((is_list(H) andalso H =/= []) andalso
+                al_pairp(al_cdr(H)) andalso
+                (al_truthy(xa_air_wproof_ast_scan([al_nth(3, al_cdr(H))], nil, nil, 200000)) orelse
+                    al_truthy(xa_air_wproof_ast_mk_p([al_nth(3, al_cdr(H))], 200000)))) of
+                true -> true;
+                false -> xa_air_wproof_ast_defs_p(al_cdr(Names), Funs)
+            end
+    end.
+
+%% Sound over-approximation of "may carry W13-C proposals" that keeps certificate-blind chunk-local workers off: an
+%% `-O2` module (twins are `loop-opt` kernels only) with an inter-procedural `bcetbl`, or a definition that both reads
+%% a length and compares or constructs one. A false answer can only lose the optimization, never fold a guard.
+xa_air_wproof_module_proposals_p(Cmod) ->
+    case al_truthy(xa_cmod_o2_p(Cmod)) of
+        true ->
+            case (not al_null(xa_lintbl_bce(xa_cmod_lintbl(Cmod)))) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_air_wproof_ast_defs_p(xa_cmod_xcmfunord(Cmod), xa_cmod_xcmfuns(Cmod))
+            end;
+        false -> nil
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -2786,6 +3303,9 @@ al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of

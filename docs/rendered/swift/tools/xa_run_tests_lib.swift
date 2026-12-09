@@ -410,6 +410,7 @@ enum XaRunTestsLib {
             "tests/compiler/avx2_wide_map_test.aln",
             "tests/compiler/w13_x64_edge_table_test.aln",
             "tests/compiler/w13a_a64_cold_call_test.aln",
+            "tests/compiler/p2_rt_shake_test.aln",
             "tests/compiler/w13c_wproof_airl_test.aln",
             "tests/compiler/w13c_abi_entry_test.aln",
             "tests/compiler/w13b_layout_sites_test.aln",

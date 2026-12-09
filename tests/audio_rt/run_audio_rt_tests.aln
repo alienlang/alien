@@ -13,10 +13,14 @@
 ;;; proof (a Lean error, exit 1) for exactly those reasons.
 
 (import cli :as cli)
+(import result :as res)
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
 (import audio_rt.cert :as cert)
+(import audio_rt.cert_emit :as ce)
+(import audio_rt.ir :as ir)
+(import audio_rt.sched :as sc)
 
 (type art-env (list (pair str str)))
 (type art-job (tuple str (list str) (? art-env) str i64))
@@ -442,10 +446,12 @@
             (extra-imp (replace-once helpers "\nnamespace AdspHelpers\n\nopen AlienPrelude"
                                      "\nimport Std\nnamespace AdspHelpers\n\nopen AlienPrelude"))
             (bad-var (replace-once helpers "variable [AValModel]\n\n/-- Explicit"
-                                   "variable [AValModel]\nvariable (hFalse : False)\n\n/-- Explicit")))
+                                   "variable [AValModel]\nvariable (hFalse : False)\n\n/-- Explicit"))
+            (bad-cont (replace-once helpers "variable [AValModel]\n\n/-- Explicit"
+                                    "variable [AValModel]\n  (hFalse : False)\n\n/-- Explicit")))
        (cond
          ((or (equal edit-ext "") (equal weak-uniq "") (equal weak-bnd "") (equal redef-ua "")
-              (equal decoy "") (equal extra-imp "") (equal bad-var ""))
+              (equal decoy "") (equal extra-imp "") (equal bad-var "") (equal bad-cont ""))
           (gate-fail "helpers negative test setup: a mutation target is missing from AdspHelpers.lean"))
          ((not (helpers-rejected-p edit-ext extracted hcontract))
           (gate-fail "a 1-byte edit inside the extracted voice_alloc region was accepted"))
@@ -461,9 +467,63 @@
           (gate-fail "an extra import Std in AdspHelpers.lean was accepted"))
          ((not (helpers-rejected-p bad-var extracted hcontract))
           (gate-fail "an injected variable (hFalse : False) in AdspHelpers.lean was accepted"))
+         ((not (helpers-rejected-p bad-cont extracted hcontract))
+          (gate-fail "a binder continuing the allowlisted variable line in AdspHelpers.lean was accepted"))
          (t (progn (print (cat "[OK] verify-audio-rt: " (cert/cert-helpers-file-path)
-                               " extracted region and statement contract are fresh; 7 helper negatives rejected"))
+                               " extracted region and statement contract are fresh; 8 helper negatives rejected"))
                    t)))))))
+
+;; Build n repeated `SSet "y" (XFBin FAdd (XVar "y") (XF32 0))` statements onto acc for deep straight-line cert testing.
+(def- deep-add-stmts ((n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
+  (if (fx<= n 0)
+    acc
+    (deep-add-stmts (fx- n 1)
+      (cons (ir/SSet "y" (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar "y") (ir/XF32 0))) acc))))
+
+;; Emit one validated certificate section or return "" on error.
+(def- emit-gate-sec ((p sc/Program)) -> str
+  (match (ce/cert-for-program p) ((res/Ok s) s) (_ "")))
+
+;; Verify freshly emitted standalone Lean certificates for zero-step, SIf branching, and 150-statement straight-line
+;; kernels directly through Lean 4.36.0 (`:= by decide +kernel` step-cost regression gate).
+(def- gate-emit-lean ((root str) (lean-bin str) (model-opt (? str))) -> bool (!io !fs !exec !try)
+  (let* ((k-zero (ir/make-kernel "zero_st_gate" 32 1 1 (list 48000) 4 8 4 nil 16384 nil nil))
+         (p-zero (sc/program-build k-zero 0 nil nil nil nil nil (list (sc/WireIn 0)) nil nil nil))
+         (k-br (ir/make-kernel "br_k_gate" 32 1 1 (list 48000) 4 4 2 nil 65536
+                 (list (ir/make-region "arr" (ir/EF32) 4 16 (ir/KState) "n0"))
+                 (list (ir/make-step "n0" (ir/SKFrame) 1 1
+                         (list (ir/SLet "y" (ir/TF32) (ir/XF32 0))
+                               (ir/SIf (ir/XFCmp (ir/FLt) (ir/TF32) (ir/XIn 0) (ir/XF32 0))
+                                 (list (ir/SSet "y" (ir/XLoad (ir/TF32) "arr" (ir/IConst 0))))
+                                 (list (ir/SSet "y" (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XIn 0) (ir/XLoad (ir/TF32) "arr" (ir/IConst 1))))))
+                               (ir/SOut 0 (ir/XVar "y")))))))
+         (p-br (sc/program-build k-br 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+         (d-body (cons (ir/SLet "y" (ir/TF32) (ir/XIn 0))
+                       (deep-add-stmts 148 (list (ir/SOut 0 (ir/XVar "y"))))))
+         (k-deep (ir/make-kernel "deep150_gate" 32 1 1 (list 48000) 4 4 2 nil 131072 nil
+                   (list (ir/make-step "n0" (ir/SKFrame) 1 1 d-body))))
+         (p-deep (sc/program-build k-deep 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+         (s0 (emit-gate-sec p-zero))
+         (s1 (emit-gate-sec p-br))
+         (s2 (emit-gate-sec p-deep))
+         (tdir (sh/mktemp-dir "audio_rt_emit_gate")))
+    (cond
+      ((null model-opt) (gate-fail "cannot read bench/verify/audio_rt/AdspModel.lean.in for emitted-cert gate"))
+      ((or (equal s0 "") (equal s1 "") (equal s2 ""))
+       (progn (if (not (null tdir)) (sh/rm-rf tdir) nil)
+              (gate-fail "failed to emit zero-step, SIf, or deep-150 certificate section")))
+      ((null tdir) (gate-fail "cannot create a temporary directory for emitted-cert gate"))
+      (t
+       (let* ((doc (cert/cert-render model-opt (list s0 s1 s2)))
+              (n (len (cert/cert-theorem-names doc)))
+              (ok-line (cat "[OK] AdspEmitGate.lean: " (str n) " public theorem(s), " (str n) " axiom report(s) verified"))
+              (r0 (verify-copy-as root lean-bin tdir "AdspEmitGate.lean" doc))
+              (_ (sh/rm-rf tdir)))
+         (if (and (equal (at r0 0) "0") (s/contains (at r0 1) ok-line))
+           (progn (print (cat "[OK] verify-audio-rt: emitted zero-step, SIf, and 150-stmt straight-line certificates "
+                              "verified directly by Lean 4.36.0 (" (str n) " theorems)"))
+                  t)
+           (gate-fail (cat "emitted zero-step/SIf/deep-150 certificate failed Lean verification:\n" (at r0 1)))))))))
 
 ;; Run the Lean gate; returns 1 when the proofs ran, 0 when they were skipped, -1 on failure.
 (def- run-gate ((root str) (require-lean bool)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -485,7 +545,9 @@
              (progn (print "[SKIP] verify-audio-rt: lean not found; the Lean proofs were not checked") 0)))
           ((not (exact-lean-4360-p (at (sh/exec-cmd (list lean-bin "--version") "") 1)))
            (progn (print-err "[FAIL] verify-audio-rt: expected exact Lean 4.36.0") -1))
-          ((and (gate-lean root lean-bin committed) (gate-helpers-lean root lean-bin helpers)) 1)
+          ((and (gate-lean root lean-bin committed)
+                (gate-helpers-lean root lean-bin helpers)
+                (gate-emit-lean root lean-bin model)) 1)
           (t -1))))))
 
 ;; Run the manifest check, the suites (unless lean-only) and the Lean gate; returns the exit code.

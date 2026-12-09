@@ -159,6 +159,12 @@ void ampk_dot_q4_0_l1_a8_32_scalar(const uint8_t *wq, const uint8_t *ws, const u
 /* Layout-2 (R=8, C=8) Q8_0 8-row group x m-token dot product (Sections 4.3, 8.2). */
 void ampk_dot_q8_0_l2_a8_32_scalar(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
                                    size_t m, size_t nb, float *out) {
+    if (nb == 0u) {
+        for (size_t t = 0; t < m; t++) {
+            for (size_t l = 0; l < 8u; l++) out[t * 8u + l] = 0.0f;
+        }
+        return;
+    }
     for (size_t t = 0; t < m; t++) {
         float acc[8][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f},
                            {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
@@ -186,6 +192,12 @@ void ampk_dot_q8_0_l2_a8_32_scalar(const uint8_t *wq, const uint8_t *ws, const u
 /* Layout-2 (R=8, C=8) XOR-0x88 Q4_0 8-row group x m-token dot product (Sections 4.3, 8.2). */
 void ampk_dot_q4_0_l2_a8_32_scalar(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
                                    size_t m, size_t nb, float *out) {
+    if (nb == 0u) {
+        for (size_t t = 0; t < m; t++) {
+            for (size_t l = 0; l < 8u; l++) out[t * 8u + l] = 0.0f;
+        }
+        return;
+    }
     for (size_t t = 0; t < m; t++) {
         float acc[8][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f},
                            {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};

@@ -399,7 +399,7 @@
          (p-nostep (lower-ok (gr/make-graph "zero_st" 32 1 1 (list 48000) 4 8 4 nil 16384
                                nil nil nil (list (gr/GIn 0)))))
          (c-nostep (ce/cert-for-program p-nostep))
-         ;; Branching SIf step (must emit kernel rfl equation for staticBound so max reduces for omega).
+         ;; Branching SIf step (must emit kernel decide +kernel equation for staticBound so max reduces for omega).
          (k-br (ir/make-kernel "br_k" 32 1 1 (list 48000) 4 4 2 nil 65536
                  (list (ir/make-region "arr" (ir/EF32) 4 16 (ir/KState) "n0"))
                  (list (ir/make-step "n0" (ir/SKFrame) 1 1
@@ -429,7 +429,7 @@
          (match c-zero ((res/Ok s) (and (null (cert/cert-source-violations s)) (has s "zero_acc_access_in_bounds : True := trivial"))) (_ nil))
          (match c-per ((res/Ok s) (and (null (cert/cert-source-violations s)) (has s "(frames + 0) / 1 + 1") (has s "(frames + 3) / 4 + 1"))) (_ nil))
          (match c-nostep ((res/Ok s) (and (null (cert/cert-source-violations s)) (not (has s "simp only [staticBound")) (has s "zero_st_work_bound"))) (_ nil))
-         (match c-br ((res/Ok s) (and (null (cert/cert-source-violations s)) (has s "have hs0 : staticBound br_k_step_0_prog ="))) (_ nil))
+         (match c-br ((res/Ok s) (and (null (cert/cert-source-violations s)) (has s "have hs0 : staticBound br_k_step_0_prog =") (has s ":= by decide +kernel"))) (_ nil))
          (match (ce/cert-for-program bad-p) ((res/Err _) t) (_ nil)))))
 
 ;; Return the 1-based index of the first failing group, or 0.
