@@ -114,6 +114,17 @@ static int run_stress_64k(ampk_model *m) {
         hx_puts(2, "[FAIL] tok_harness tight-cap error mutated caller output\n");
         return 0;
     }
+    /* Overlapping text and out buffers ("1aa" inside int32_t ov[2]) must fail closed untouched! */
+    int32_t ov[2] = {0, 0x11223344};
+    uint8_t *ov_b = (uint8_t *)(void *)ov;
+    ov_b[0] = (uint8_t)'1'; ov_b[1] = (uint8_t)'a'; ov_b[2] = (uint8_t)'a'; ov_b[3] = 0u;
+    int32_t ov0_save = ov[0];
+    n = -555;
+    if (ampk_tokenize(m, ov_b, 3u, 0u, ov, 2, &n, &err) != AMPK_ERR_ARG ||
+        n != -555 || ov[0] != ov0_save || ov[1] != 0x11223344) {
+        hx_puts(2, "[FAIL] tok_harness overlapping text/out not rejected cleanly\n");
+        return 0;
+    }
     /* Post-error special-token probe MUST return exact [273 (<|begin_of_text|>), 'h', 'i']. */
     static const uint8_t sp_probe[] = "<|begin_of_text|>hi";
     if (ampk_tokenize(m, sp_probe, 19u, AMPK_TOK_PARSE_SPECIAL, g_out, 64, &n, &err) != AMPK_OK ||
