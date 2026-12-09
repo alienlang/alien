@@ -324,6 +324,30 @@
     ((res/Ok q) (if (equal (i64-vec-to-list (pcm/pcm-samples q)) (list -2 2 -3 3 -2 2)) "" (cat "convert-bits gave " (str (i64-vec-to-list (pcm/pcm-samples q))))))
     ((res/Err e) e)))
 
+;; H5: pcm-sample/pcm-fsample guard against 61-bit wraparound, md5-lanes/md5-samples clamp nb & bounds,
+;; and convert-bits widening saturates out-of-range samples without shift overflow.
+(def- check-h5 () -> str
+  (let* ((p2 (ipcm 48000 2 16 (list 11 22 33 44)))
+         (p4 (ipcm 48000 4 16 (list 99 88 77 66)))
+         (pf (match (pcm/pcm-float-new 48000 4 64 (f64-vec-from-list (list 0.25 0.5 0.75 1.0)))
+               ((res/Ok x) x) ((res/Err e) (error e))))
+         (huge 576460752303423488)
+         (m1 (fc/md5-update (fc/md5-new) "a"))
+         (ml (pcm/md5-lanes m1 (pcm/pcm-samples p2) -5 999999999 0))
+         (ml-ref (fc/md5-update m1 (pcm/pack-signed-le (pcm/pcm-samples p2) 0 4 4)))
+         (ms (pcm/md5-samples (pcm/pcm-samples p2) -3 0))
+         (p-oob (ipcm 48000 1 8 (list 1125899906842624 -1125899906842624 127 -128 128 -129)))
+         (wid (match (audio/convert-bits p-oob 32)
+                ((res/Ok q) (i64-vec-to-list (pcm/pcm-samples q)))
+                ((res/Err _) nil))))
+    (fails (list (cons (fx= (pcm/pcm-sample p2 huge 0) 0) "pcm-sample 2ch wrapped")
+                 (cons (fx= (pcm/pcm-sample p4 huge 0) 0) "pcm-sample 4ch wrapped to frame 0")
+                 (cons (f64= (pcm/pcm-fsample pf huge 0) 0.0) "pcm-fsample 4ch wrapped to frame 0")
+                 (cons (equal (fc/md5-final ml) (fc/md5-final ml-ref)) "md5-lanes clamping/nb=0 mismatch")
+                 (cons (equal ms (fc/md5 "")) "md5-samples negative count/0-bit mismatch")
+                 (cons (equal wid (list 2147483647 -2147483648 2130706432 -2147483648 2147483647 -2147483648))
+                       "convert-bits widening wrapped on out-of-range samples")))))
+
 ;; ---------------------------------------------------------------------------
 ;; Driver
 ;; ---------------------------------------------------------------------------
@@ -332,7 +356,8 @@
 (def- run-check ((name str)) -> str (!io !try)
   (let ((r (xa-try (lambda () (cond ((equal name "c1") (check-c1)) ((equal name "c2") (check-c2)) ((equal name "c3") (check-c3))
                                     ((equal name "h1") (check-h1)) ((equal name "h2") (check-h2)) ((equal name "h4") (check-h4))
-                                    ((equal name "m1") (check-m1)) ((equal name "m3") (check-m3)) ((equal name "l1") (check-l1))
+                                    ((equal name "h5") (check-h5)) ((equal name "m1") (check-m1)) ((equal name "m3") (check-m3))
+                                    ((equal name "l1") (check-l1))
                                     (t "unknown check"))))))
     (cond ((equal name "h3") (check-h3))
           ((eq (at r 0) 'ok) (at r 1))
@@ -340,7 +365,7 @@
 
 ;; All check names.
 (def- names () -> (list str)
-  (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "m1" "m3" "l1"))
+  (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "m1" "m3" "l1"))
 
 ;; Runs the named checks, printing one line each; returns the failing names.
 (def- run-all ((ns (list str)) (bad (list str))) -> (list str) (!io !try)
