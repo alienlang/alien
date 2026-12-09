@@ -277,6 +277,30 @@
       (list 0 "xfn_r28_pos_1") (list 18 5) (list 1 5 4) (list 20 0) (list 1 4 5) (list 19 5)
       (list 15 11 "xfn_r28_pos_1") (list 4 0 8) (list 7 "rt_tail_guard"))))
 
+;; Builtin closure-name fixture covering strbuf, bytes scanners, fd reads/writes, FFI, and u8-vec word/copy/fill.
+(def- xav-air-pos-builtin-clo-fixture () -> pair
+  (cons "air-pos-r28-builtin-clo-strbuf-fd"
+    '(air-module m
+       (func f () -> (val)
+         (block entry ()
+           (= (a val) (h.clo.new (sym strbuf-new)))
+           (= (b val) (h.clo.new (sym bytes-find-non-ascii)))
+           (= (c val) (h.clo.new (sym sys-fd-read-ptr)))
+           (= (d val) (h.clo.new (sym u8-vec-copy-str)))
+           (= (e val) (h.clo.new (sym ffi-memcpy)))
+           (= (f val) (h.clo.new (sym u8-vec-copy-str-2d)))
+           (= (g val) (h.clo.new (sym u8-vec-blit-2d)))
+           (= (h val) (h.clo.new (sym bytes-find-html-special)))
+           (= (i val) (h.clo.new (sym u8-vec-u16-at)))
+           (= (j val) (h.clo.new (sym u8-vec-u32-at)))
+           (= (k val) (h.clo.new (sym u8-vec-u56-at)))
+           (= (l val) (h.clo.new (sym u8-vec-set-u16)))
+           (= (m val) (h.clo.new (sym u8-vec-set-u32)))
+           (= (n val) (h.clo.new (sym u8-vec-set-u56)))
+           (= (o val) (h.clo.new (sym u8-vec-copy)))
+           (= (p val) (h.clo.new (sym u8-vec-fill)))
+           (ret a))))))
+
 ;; Positive MIR fixtures 03, entries 32-51 of xav-air-mir-positive-tests, in original suite order.
 (def- xav-air-mir-pos-group-03 () -> list
   (list
@@ -391,21 +415,8 @@
       (list 0 "xfn_o2r37_pos_5") (list 18 5) (list 1 5 4) (list 20 0) (list 7 30) (list 0 ".Ldat_o2r37_pos_5")
       (list 47 "xstr_0") (list 47 "xfn_o2r37_pos_5") (list 47 "std_xclo:foo_xfn_1") (list 0 30) (list 1 4 5)
       (list 19 5) (list 21))
-    ;; Builtin closures origin/main added after the closure-name list was first written (strbuf, bytes scanners, fd
-    ;; reads/writes, FFI buffers): tools/xa_air_eval.aln makes (h.clo.new (sym strbuf-new)).
-    (cons "air-pos-r28-builtin-clo-strbuf-fd"
-      '(air-module m
-         (func f () -> (val)
-           (block entry ()
-             (= (a val) (h.clo.new (sym strbuf-new)))
-             (= (b val) (h.clo.new (sym bytes-find-non-ascii)))
-             (= (c val) (h.clo.new (sym sys-fd-read-ptr)))
-             (= (d val) (h.clo.new (sym u8-vec-copy-str)))
-             (= (e val) (h.clo.new (sym ffi-memcpy)))
-             (= (f val) (h.clo.new (sym u8-vec-copy-str-2d)))
-             (= (g val) (h.clo.new (sym u8-vec-blit-2d)))
-             (= (h val) (h.clo.new (sym bytes-find-html-special)))
-             (ret a)))))
+    ;; Builtin closures origin/main added after the closure-name list was first written (strbuf, bytes, fd, u8-vec R1).
+    (xav-air-pos-builtin-clo-fixture)
     ;; R61 MED-1 positive controls: non-address proven fixnum index through lea-sib scale 3 and shl 3 stays valid.
     (xav-amir-pos "air-mir-pos-r61-leasib-scale3-fx" "xfn_n3r61_pos_1" 2 t
       (list 0 "xfn_n3r61_pos_1") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
