@@ -1,6 +1,7 @@
 /*
- * AlienDB Mobile Native C11 Core: Shell, dedicated serve-loop DB thread,
- * section 8 memory/slot admission, section 9 trap drain, and AlienTouch bridge.
+ * AlienDB Mobile Native C11 Core: Shell, thread-safe serve-loop DB thread,
+ * section 8 memory/slot admission, section 9 trap drain, full bounded engine
+ * create & open recovery protocols, and AlienTouch bridge hint validation.
  */
 #if !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -10,6 +11,7 @@
 #include "adm_apple_hooks.h"
 
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -30,14 +32,38 @@ extern int64_t adm_serve_loop(void *ctx);
 #define ADM_DEFAULT_HEAP_BUDGET       (UINT64_C(8) * 1024u * 1024u)
 #define ADM_MAX_LIVE_DBS              64u
 
-struct AdmDb {
+/* Protocol opcodes (lib/db_mobile/proto.aln). */
+#define ADM_OP_CREATE                 1u
+#define ADM_OP_OPEN_SELECT            2u
+#define ADM_OP_OPEN_BEGIN             3u
+#define ADM_OP_INSPECT                4u
+#define ADM_OP_LOAD                   5u
+#define ADM_OP_OPEN_END               6u
+#define ADM_OP_MANIFEST_PUBLISHED     68u
+
+/* ADMR status codes (lib/db_mobile/step_codec.aln). */
+#define ADM_ADMR_STATUS_OK            0u
+#define ADM_ADMR_STATUS_BAD_REQ       901u
+#define ADM_ADMR_STATUS_UNSUP_PROF    904u
+#define ADM_ADMR_STATUS_DUR_UNAVAIL   905u
+#define ADM_ADMR_STATUS_POISONED      909u
+#define ADM_ADMR_STATUS_NOT_FOUND     912u
+
+typedef enum AdmDbState {
+    ADM_DB_LIVE = 0,
+    ADM_DB_CLOSING = 1,
+    ADM_DB_DRAINING = 2,
+    ADM_DB_DRAINED = 3,
+    ADM_DB_CLOSED = 4
+} AdmDbState;
+
+struct AdmDbHandle {
     AdmShell *shell;
     AdmStoreHandle store_h;
     int64_t engine_handle;
     uint64_t reserved_bytes;
     bool slot_reserved;
-    bool closed;
-    bool drained;
+    AdmDbState state;
     AdmDurabilityLostFn dur_lost_cb;
     void *dur_lost_ctx;
 };
@@ -47,8 +73,9 @@ struct AdmShell {
     AdmEngineOps ops;
     bool lib_inited;
 
-    /* Section 8 memory/slot admission state. */
+    /* Section 8 memory/slot admission & live DB lifecycle state (protected by adm_mu). */
     pthread_mutex_t adm_mu;
+    pthread_cond_t adm_cv;
     uint64_t process_mem_budget;
     uint32_t max_open_slots;
     uint64_t runtime_overhead_bytes;
@@ -58,10 +85,13 @@ struct AdmShell {
     uint64_t reserved_bytes;
     uint32_t reserved_slots;
 
-    /* Live open databases tracked for section 9 trap drain. */
-    AdmDb *live_dbs[ADM_MAX_LIVE_DBS];
+    /* Live open databases tracked for section 9 trap drain (protected by adm_mu). */
+    AdmDbHandle *live_dbs[ADM_MAX_LIVE_DBS];
 
-    /* Serve-loop host command queue (24-byte LE struct for ffi_serve_native.aln). */
+    /* Producer serialization mutex across the entire send-and-wait command transaction (C1 / H7). */
+    pthread_mutex_t call_mu;
+
+    /* Serve-loop host command queue (protected by q_mu). */
     pthread_mutex_t q_mu;
     pthread_cond_t q_cv_req;
     pthread_cond_t q_cv_rep;
@@ -79,8 +109,291 @@ struct AdmShell {
     void *q_ptr;
     int64_t q_len;
     int64_t q_rc;
+
+    /* Worker-private command pointer snapshotted under q_mu inside adm_host_wait_cmd (C1). */
+    void *worker_cmd_ptr;
     uint8_t q_scratch[24];
 };
+
+/* --------------------------------------------------------------------------
+ * Minimal ADMQ / ADMR Mv encoder & decoder (matching lib/db_mobile/proto.aln)
+ * -------------------------------------------------------------------------- */
+
+typedef struct AdmBuf {
+    uint8_t *data;
+    size_t len;
+    size_t cap;
+    bool oom;
+} AdmBuf;
+
+static void abuf_init(AdmBuf *b, size_t cap) {
+    b->data = (cap > 0u) ? (uint8_t *)malloc(cap) : NULL;
+    b->len = 0u;
+    b->cap = (b->data != NULL) ? cap : 0u;
+    b->oom = (cap > 0u && b->data == NULL);
+}
+
+static void abuf_free(AdmBuf *b) {
+    free(b->data);
+    b->data = NULL;
+    b->len = 0u;
+    b->cap = 0u;
+    b->oom = false;
+}
+
+static void abuf_reserve(AdmBuf *b, size_t add) {
+    if (b->oom) {
+        return;
+    }
+    if (add > SIZE_MAX - b->len) {
+        b->oom = true;
+        return;
+    }
+    if (b->len + add <= b->cap) {
+        return;
+    }
+    size_t need = b->len + add;
+    size_t ncap = (b->cap > 0u) ? b->cap : 256u;
+    while (ncap < need) {
+        if (ncap > SIZE_MAX / 2u) {
+            ncap = need;
+            break;
+        }
+        ncap *= 2u;
+    }
+    uint8_t *p = (uint8_t *)realloc(b->data, ncap);
+    if (p == NULL) {
+        b->oom = true;
+        return;
+    }
+    b->data = p;
+    b->cap = ncap;
+}
+
+static void abuf_put(AdmBuf *b, const void *p, size_t n) {
+    if (n == 0u || b->oom) {
+        return;
+    }
+    abuf_reserve(b, n);
+    if (!b->oom) {
+        memcpy(b->data + b->len, p, n);
+        b->len += n;
+    }
+}
+
+static void abuf_u8(AdmBuf *b, uint8_t v) { abuf_put(b, &v, 1u); }
+
+static void abuf_u32(AdmBuf *b, uint32_t v) {
+    uint8_t t[4];
+    adm_put_le32(t, v);
+    abuf_put(b, t, 4u);
+}
+
+static void abuf_i64(AdmBuf *b, int64_t v) {
+    uint8_t t[8];
+    adm_put_le64(t, (uint64_t)v);
+    abuf_put(b, t, 8u);
+}
+
+static void mv_put_bool(AdmBuf *b, bool v) { abuf_u8(b, v ? 2u : 1u); }
+static void mv_put_int(AdmBuf *b, int64_t v) { abuf_u8(b, 3u); abuf_i64(b, v); }
+
+static void mv_put_str(AdmBuf *b, const char *s) {
+    size_t n = strlen(s);
+    abuf_u8(b, 5u);
+    abuf_u32(b, (uint32_t)n);
+    abuf_put(b, s, n);
+}
+
+static void mv_put_bytes(AdmBuf *b, const uint8_t *p, size_t n) {
+    abuf_u8(b, 6u);
+    abuf_u32(b, (uint32_t)n);
+    abuf_put(b, p, n);
+}
+
+static void mv_put_list(AdmBuf *b, uint32_t cnt) {
+    abuf_u8(b, 7u);
+    abuf_u32(b, cnt);
+}
+
+static bool build_admq(AdmBuf *msg, uint32_t op, const AdmBuf *body) {
+    if (body->oom || body->len > ADM_ADMQ_MAX_BYTES - 20u) {
+        return false;
+    }
+    msg->len = 0u;
+    msg->oom = false;
+    uint32_t total = (uint32_t)(16u + body->len + 4u);
+    abuf_put(msg, "ADMQ", 4u);
+    abuf_u32(msg, 1u);
+    abuf_u32(msg, total);
+    abuf_u32(msg, op);
+    abuf_put(msg, body->data, body->len);
+    if (msg->oom) {
+        return false;
+    }
+    uint32_t crc = adm_crc32c(msg->data, msg->len);
+    abuf_u32(msg, crc);
+    return !msg->oom;
+}
+
+typedef struct AdmMvCur {
+    const uint8_t *p;
+    size_t len;
+    size_t pos;
+} AdmMvCur;
+
+static bool parse_admr_header(const uint8_t *resp, size_t len, uint32_t *out_status, AdmMvCur *cur) {
+    if (resp == NULL || len < ADM_ADMP_MIN_BYTES || len > ADM_ADMR_MAX_BYTES) {
+        return false;
+    }
+    if (memcmp(resp, "ADMR", 4u) != 0) {
+        return false;
+    }
+    if (adm_get_le32(resp + 4) != ADM_ADMP_VERSION) {
+        return false;
+    }
+    if (adm_get_le32(resp + 8) != (uint32_t)len) {
+        return false;
+    }
+    uint32_t want_crc = adm_get_le32(resp + len - 4u);
+    if (want_crc != adm_crc32c(resp, len - 4u)) {
+        return false;
+    }
+    *out_status = adm_get_le32(resp + 12);
+    cur->p = resp + 16;
+    cur->len = len - 20u;
+    cur->pos = 0u;
+    return true;
+}
+
+static bool mv_rd_list(AdmMvCur *c, uint32_t *cnt) {
+    if (c->pos + 5u > c->len || c->p[c->pos] != 7u) {
+        return false;
+    }
+    *cnt = adm_get_le32(c->p + c->pos + 1u);
+    c->pos += 5u;
+    return true;
+}
+
+static bool mv_rd_bool(AdmMvCur *c, bool *v) {
+    if (c->pos + 1u > c->len || (c->p[c->pos] != 1u && c->p[c->pos] != 2u)) {
+        return false;
+    }
+    *v = (c->p[c->pos] == 2u);
+    c->pos += 1u;
+    return true;
+}
+
+static bool mv_rd_int(AdmMvCur *c, int64_t *v) {
+    if (c->pos + 9u > c->len || c->p[c->pos] != 3u) {
+        return false;
+    }
+    *v = (int64_t)adm_get_le64(c->p + c->pos + 1u);
+    c->pos += 9u;
+    return true;
+}
+
+static bool mv_rd_span(AdmMvCur *c, uint8_t want_tag, const uint8_t **out_p, size_t *out_n) {
+    if (c->pos + 5u > c->len || c->p[c->pos] != want_tag) {
+        return false;
+    }
+    uint32_t n = adm_get_le32(c->p + c->pos + 1u);
+    c->pos += 5u;
+    if ((size_t)n > c->len - c->pos) {
+        return false;
+    }
+    *out_p = c->p + c->pos;
+    *out_n = (size_t)n;
+    c->pos += (size_t)n;
+    return true;
+}
+
+static bool mv_skip_depth(AdmMvCur *c, int depth) {
+    if (depth > 16 || c->pos >= c->len) {
+        return false;
+    }
+    uint8_t tag = c->p[c->pos++];
+    if (tag == 0u || tag == 1u || tag == 2u) {
+        return true;
+    }
+    if (tag == 3u || tag == 4u) {
+        if (c->len - c->pos < 8u) {
+            return false;
+        }
+        c->pos += 8u;
+        return true;
+    }
+    if (tag == 5u || tag == 6u) {
+        if (c->len - c->pos < 4u) {
+            return false;
+        }
+        uint32_t n = adm_get_le32(c->p + c->pos);
+        c->pos += 4u;
+        if ((size_t)n > c->len - c->pos) {
+            return false;
+        }
+        c->pos += (size_t)n;
+        return true;
+    }
+    if (tag == 7u) {
+        if (c->len - c->pos < 4u) {
+            return false;
+        }
+        uint32_t cnt = adm_get_le32(c->p + c->pos);
+        c->pos += 4u;
+        for (uint32_t i = 0; i < cnt; i++) {
+            if (!mv_skip_depth(c, depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+static int32_t map_admr_status(uint32_t status) {
+    if (status == ADM_ADMR_STATUS_OK) {
+        return ADM_OK;
+    }
+    if (status == ADM_ADMR_STATUS_BAD_REQ) {
+        return ADM_ERR_BAD_ARG;
+    }
+    if (status == ADM_ADMR_STATUS_UNSUP_PROF) {
+        return ADM_ERR_UNSUPPORTED_PLATFORM;
+    }
+    if (status == ADM_ADMR_STATUS_DUR_UNAVAIL) {
+        return ADM_ERR_DURABILITY_UNAVAILABLE;
+    }
+    if (status == ADM_ADMR_STATUS_POISONED) {
+        return ADM_ERR_POISONED;
+    }
+    if (status == ADM_ADMR_STATUS_NOT_FOUND) {
+        return ADM_ERR_NOT_FOUND;
+    }
+    return ADM_ERR_CORRUPT;
+}
+
+static int32_t map_abi_error(int64_t code) {
+    if (code == ADM_ABI_ERR_BAD_HANDLE) {
+        return ADM_ERR_BAD_ARG;
+    }
+    if (code == ADM_ABI_ERR_SPAN || code == ADM_ABI_ERR_RANGE) {
+        return ADM_ERR_BAD_ARG;
+    }
+    if (code == ADM_ABI_ERR_NO_RESP) {
+        return ADM_ERR_BAD_RECORD;
+    }
+    if (code == ADM_ABI_ERR_RESP_PENDING || code == ADM_ABI_ERR_BUSY) {
+        return ADM_ERR_LOCKED;
+    }
+    if (code == ADM_ABI_ERR_POISONED) {
+        return ADM_ERR_POISONED;
+    }
+    if (code == ADM_ABI_ERR_FULL) {
+        return ADM_ERR_CAPACITY_EXCEEDED;
+    }
+    return ADM_ERR_IO;
+}
 
 /* --------------------------------------------------------------------------
  * Serve-loop 24-byte LE host queue callbacks (lib/db_mobile/ffi_serve_native.aln)
@@ -96,6 +409,7 @@ int32_t adm_host_wait_cmd(void *vctx, void *out_cmd_24b) {
         pthread_cond_wait(&sh->q_cv_req, &sh->q_mu);
     }
     if (sh->q_shutdown) {
+        sh->worker_cmd_ptr = NULL;
         sh->q_has_req = false;
         pthread_mutex_unlock(&sh->q_mu);
         return 0;
@@ -104,6 +418,8 @@ int32_t adm_host_wait_cmd(void *vctx, void *out_cmd_24b) {
     adm_put_le64(b + 0, (uint64_t)sh->q_op);
     adm_put_le64(b + 8, (uint64_t)sh->q_h);
     adm_put_le64(b + 16, (uint64_t)sh->q_len);
+    /* Snapshot q_ptr under q_mu into worker-private storage (C1). */
+    sh->worker_cmd_ptr = sh->q_ptr;
     sh->q_has_req = false;
     pthread_mutex_unlock(&sh->q_mu);
     return 1;
@@ -111,7 +427,7 @@ int32_t adm_host_wait_cmd(void *vctx, void *out_cmd_24b) {
 
 void *adm_host_cmd_ptr(void *vctx) {
     AdmShell *sh = (AdmShell *)vctx;
-    return (sh != NULL) ? sh->q_ptr : NULL;
+    return (sh != NULL) ? sh->worker_cmd_ptr : NULL;
 }
 
 void *adm_host_cmd_scratch(void *vctx) {
@@ -140,8 +456,8 @@ static void *db_thread_main(void *arg) {
         (void)sh->ops.thread_detach();
     }
     pthread_mutex_lock(&sh->q_mu);
-    if (err != NULL || (!sh->shutdown_requested && ret == 0 && !sh->q_has_rep) ||
-        (!sh->shutdown_requested && ret != 0)) {
+    /* Require unexpected exit OR (ret == 0 && err != NULL && no shutdown reply) to mark trapped. */
+    if (!sh->shutdown_requested || (ret == 0 && err != NULL && !sh->q_has_rep)) {
         sh->trapped = true;
     }
     sh->thread_running = false;
@@ -162,21 +478,25 @@ static bool add_u64_checked(uint64_t a, uint64_t b, uint64_t *out) {
     return true;
 }
 
-static AdmStatus admit_reserve(AdmShell *sh, uint32_t slots, uint64_t bytes) {
+static int32_t admit_reserve(AdmShell *sh, uint32_t slots, uint64_t bytes,
+                             uint64_t jetsam_check_bytes, bool check_jetsam) {
     pthread_mutex_lock(&sh->adm_mu);
+    if (slots > sh->max_open_slots || sh->reserved_slots > sh->max_open_slots - slots) {
+        pthread_mutex_unlock(&sh->adm_mu);
+        return ADM_ERR_CAPACITY_EXCEEDED;
+    }
     uint64_t new_bytes = 0;
-    if (!add_u64_checked(sh->reserved_bytes, bytes, &new_bytes)) {
+    if (!add_u64_checked(sh->reserved_bytes, bytes, &new_bytes) ||
+        new_bytes > sh->process_mem_budget) {
         pthread_mutex_unlock(&sh->adm_mu);
         return ADM_ERR_CAPACITY_EXCEEDED;
     }
-    if (sh->reserved_slots + slots > sh->max_open_slots || new_bytes > sh->process_mem_budget) {
-        pthread_mutex_unlock(&sh->adm_mu);
-        return ADM_ERR_CAPACITY_EXCEEDED;
-    }
-    uint64_t proc_avail = adm_apple_proc_available_memory();
-    if (bytes > proc_avail) {
-        pthread_mutex_unlock(&sh->adm_mu);
-        return ADM_ERR_CAPACITY_EXCEEDED;
+    if (check_jetsam) {
+        uint64_t proc_avail = adm_apple_proc_available_memory();
+        if (jetsam_check_bytes > proc_avail) {
+            pthread_mutex_unlock(&sh->adm_mu);
+            return ADM_ERR_CAPACITY_EXCEEDED;
+        }
     }
     sh->reserved_slots += slots;
     sh->reserved_bytes = new_bytes;
@@ -200,60 +520,90 @@ static void admit_release(AdmShell *sh, uint32_t slots, uint64_t bytes) {
 }
 
 /* --------------------------------------------------------------------------
- * Section 9 trap drain
+ * Section 9 trap drain (race-free against concurrent adm_db_close, H2 / M1)
  * -------------------------------------------------------------------------- */
 
-static void drain_one_db(AdmDb *db) {
-    if (db == NULL || db->drained) {
-        return;
-    }
-    db->drained = true;
+static void drain_claimed_db(AdmDbHandle *db) {
+    AdmShell *sh = db->shell;
+    AdmDurabilityLostFn cb = NULL;
+    void *cb_ctx = NULL;
+    pthread_mutex_lock(&sh->adm_mu);
+    cb = db->dur_lost_cb;
+    cb_ctx = db->dur_lost_ctx;
+    pthread_mutex_unlock(&sh->adm_mu);
+
     AdmStoreHandle *h = &db->store_h;
     /* Step 2: flush every log where appended_lsn > flushed_lsn in full/normal; 0 flushes in none. */
-    if (h->dur_mode != ADM_DUR_MODE_NONE && h->ed_fd >= 0) {
+    if (h->dur_mode != ADM_DUR_MODE_NONE) {
         for (size_t i = 0; i < ADM_MAX_LOGS; i++) {
             if (h->logs[i].active && h->logs[i].appended_lsn > h->logs[i].flushed_lsn) {
                 uint64_t prev_flushed = h->logs[i].flushed_lsn;
                 uint64_t app_lsn = h->logs[i].appended_lsn;
                 uint64_t seq = h->logs[i].log_seq;
-                uint64_t new_flushed = 0;
-                if (adm_store_handle_flush_log(h, seq, &new_flushed) != ADM_OK) {
-                    if (db->dur_lost_cb != NULL) {
-                        db->dur_lost_cb(db->dur_lost_ctx, h->raw_name, seq, prev_flushed + 1u, app_lsn);
+                if (h->ed_fd < 0) {
+                    /* Cannot flush with closed edition dir: report unconfirmed range (M1). */
+                    if (cb != NULL) {
+                        cb(cb_ctx, prev_flushed + 1u, app_lsn);
+                    }
+                } else {
+                    uint64_t new_flushed = prev_flushed;
+                    if (adm_store_handle_flush_log(h, seq, &new_flushed) != ADM_OK) {
+                        uint64_t eff = prev_flushed;
+                        if (h->logs[i].flushed_lsn > eff) {
+                            eff = h->logs[i].flushed_lsn;
+                        }
+                        if (new_flushed > eff) {
+                            eff = new_flushed;
+                        }
+                        if (cb != NULL && eff < app_lsn) {
+                            cb(cb_ctx, eff + 1u, app_lsn);
+                        }
                     }
                 }
             }
         }
     }
+
     /* Step 4 & 5: close FDs, release lock, then release memory & slot reservation. */
     adm_store_handle_close(h);
     if (db->slot_reserved || db->reserved_bytes > 0u) {
-        admit_release(db->shell, db->slot_reserved ? 1u : 0u, db->reserved_bytes);
+        admit_release(sh, db->slot_reserved ? 1u : 0u, db->reserved_bytes);
         db->slot_reserved = false;
         db->reserved_bytes = 0u;
     }
+
+    pthread_mutex_lock(&sh->adm_mu);
+    db->state = ADM_DB_DRAINED;
+    pthread_cond_broadcast(&sh->adm_cv);
+    pthread_mutex_unlock(&sh->adm_mu);
 }
 
 static void drain_all_live_dbs(AdmShell *sh) {
+    AdmDbHandle *snap[ADM_MAX_LIVE_DBS];
+    size_t cnt = 0u;
     pthread_mutex_lock(&sh->adm_mu);
-    AdmDb *snap[ADM_MAX_LIVE_DBS];
-    size_t cnt = 0;
     for (size_t i = 0; i < ADM_MAX_LIVE_DBS; i++) {
-        if (sh->live_dbs[i] != NULL) {
-            snap[cnt++] = sh->live_dbs[i];
+        AdmDbHandle *db = sh->live_dbs[i];
+        if (db != NULL && db->state == ADM_DB_LIVE) {
+            db->state = ADM_DB_DRAINING;
+            snap[cnt++] = db;
         }
     }
     pthread_mutex_unlock(&sh->adm_mu);
+
     for (size_t i = 0; i < cnt; i++) {
-        drain_one_db(snap[i]);
+        drain_claimed_db(snap[i]);
     }
 }
 
-static AdmStatus shell_call_cmd(AdmShell *sh, int64_t op, int64_t h, void *ptr, int64_t len,
-                                bool shut, int64_t *out_rc) {
+/* Thread-safe send-and-wait command transaction serialized by call_mu (C1 / H7). */
+static int32_t shell_call_cmd(AdmShell *sh, int64_t op, int64_t h, void *ptr, int64_t len,
+                              bool shut, int64_t *out_rc) {
+    pthread_mutex_lock(&sh->call_mu);
     pthread_mutex_lock(&sh->q_mu);
     if (sh->trapped || !sh->thread_running) {
         pthread_mutex_unlock(&sh->q_mu);
+        pthread_mutex_unlock(&sh->call_mu);
         return ADM_ERR_UNKNOWN_OUTCOME;
     }
     sh->q_op = op;
@@ -273,6 +623,7 @@ static AdmStatus shell_call_cmd(AdmShell *sh, int64_t op, int64_t h, void *ptr, 
     bool trapped = sh->trapped || (!sh->q_has_rep && !sh->shutdown_requested);
     int64_t rc = sh->q_rc;
     pthread_mutex_unlock(&sh->q_mu);
+    pthread_mutex_unlock(&sh->call_mu);
 
     if (trapped) {
         drain_all_live_dbs(sh);
@@ -284,30 +635,110 @@ static AdmStatus shell_call_cmd(AdmShell *sh, int64_t op, int64_t h, void *ptr, 
     return ADM_OK;
 }
 
+/* Execute one ADMQ message on an engine handle and read the full ADMR response into an allocated buffer. */
+static int32_t engine_exec_and_read_alloc(AdmShell *sh, int64_t engine_handle,
+                                          const uint8_t *req, size_t req_len,
+                                          uint8_t **out_buf, size_t *out_len) {
+    *out_buf = NULL;
+    *out_len = 0u;
+    int64_t rlen = 0;
+    int32_t st = shell_call_cmd(sh, ADM_CMD_EXEC, engine_handle, (void *)(uintptr_t)req,
+                                (int64_t)req_len, false, &rlen);
+    if (st != ADM_OK) {
+        return st;
+    }
+    if (rlen < 0) {
+        return map_abi_error(rlen);
+    }
+    if (rlen < 16 || rlen > (int64_t)ADM_ADMR_MAX_BYTES) {
+        return ADM_ERR_BAD_RECORD;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)rlen);
+    if (buf == NULL) {
+        return ADM_ERR_CAPACITY_EXCEEDED;
+    }
+    int64_t got = 0;
+    st = shell_call_cmd(sh, ADM_CMD_READ, engine_handle, buf, rlen, false, &got);
+    if (st != ADM_OK) {
+        free(buf);
+        return st;
+    }
+    if (got < 0) {
+        free(buf);
+        return map_abi_error(got);
+    }
+    if (got < 16 || got > rlen) {
+        free(buf);
+        return ADM_ERR_BAD_RECORD;
+    }
+    *out_buf = buf;
+    *out_len = (size_t)got;
+    return ADM_OK;
+}
+
+static int32_t engine_send_op(AdmShell *sh, int64_t engine_handle, uint32_t op, const AdmBuf *body,
+                              uint8_t **out_resp, size_t *out_len, AdmMvCur *out_cur) {
+    AdmBuf msg;
+    abuf_init(&msg, body->len + 32u);
+    if (!build_admq(&msg, op, body)) {
+        abuf_free(&msg);
+        return ADM_ERR_CAPACITY_EXCEEDED;
+    }
+    uint8_t *resp = NULL;
+    size_t rlen = 0u;
+    int32_t st = engine_exec_and_read_alloc(sh, engine_handle, msg.data, msg.len, &resp, &rlen);
+    abuf_free(&msg);
+    if (st != ADM_OK) {
+        return st;
+    }
+    uint32_t admr_st = 999u;
+    if (!parse_admr_header(resp, rlen, &admr_st, out_cur)) {
+        free(resp);
+        return ADM_ERR_BAD_RECORD;
+    }
+    if (admr_st != ADM_ADMR_STATUS_OK) {
+        free(resp);
+        return map_admr_status(admr_st);
+    }
+    *out_resp = resp;
+    *out_len = rlen;
+    return ADM_OK;
+}
+
 /* --------------------------------------------------------------------------
  * Shell creation, destruction, and host queries
  * -------------------------------------------------------------------------- */
 
-AdmStatus adm_shell_create_with_ops(const AdmConfig *cfg, const AdmEngineOps *ops, AdmShell **out) {
-    if (cfg == NULL || cfg->root_path == NULL || out == NULL) {
+int32_t adm_shell_create_with_ops(const AdmConfig *cfg, const AdmEngineOps *ops, AdmShell **out_shell) {
+    if (cfg == NULL || cfg->root_dir == NULL || cfg->root_dir[0] == '\0' ||
+        cfg->reserved != 0u || out_shell == NULL) {
         return ADM_ERR_BAD_ARG;
     }
-    *out = NULL;
+    *out_shell = NULL;
     AdmShell *sh = (AdmShell *)calloc(1u, sizeof(*sh));
     if (sh == NULL) {
         return ADM_ERR_CAPACITY_EXCEEDED;
     }
-    AdmStatus st = adm_store_init(&sh->store, cfg->root_path, cfg->container_path);
+    int32_t st = (int32_t)adm_store_init(&sh->store, cfg->root_dir, cfg->container_dir);
     if (st != ADM_OK) {
         free(sh);
         return st;
     }
-    sh->process_mem_budget = (cfg->process_mem_budget > 0u) ? cfg->process_mem_budget : ADM_DEFAULT_MEM_BUDGET;
-    sh->max_open_slots = (cfg->max_open_slots > 0u) ? cfg->max_open_slots : ADM_DEFAULT_MAX_SLOTS;
-    sh->runtime_overhead_bytes = (cfg->runtime_overhead_bytes > 0u) ? cfg->runtime_overhead_bytes : ADM_DEFAULT_RT_OVERHEAD;
-    sh->bootstrap_allowance_bytes = (cfg->bootstrap_allowance_bytes > 0u) ? cfg->bootstrap_allowance_bytes : ADM_DEFAULT_BOOT_ALLOW;
-    sh->destroy_allowance_bytes = (cfg->destroy_allowance_bytes > 0u) ? cfg->destroy_allowance_bytes : ADM_DEFAULT_DESTROY_ALLOW;
-    sh->default_heap_budget = (cfg->default_heap_budget > 0u) ? cfg->default_heap_budget : ADM_DEFAULT_HEAP_BUDGET;
+
+    uint64_t raw_budget = (cfg->process_budget_bytes > 0u) ? cfg->process_budget_bytes : ADM_DEFAULT_MEM_BUDGET;
+    /* Section 8: subtract static quarantine registry footprint from effective process budget. */
+    uint64_t quar_bytes = (uint64_t)(sizeof(sh->store.data_quar) + sizeof(sh->store.intent_quar));
+    sh->process_mem_budget = (raw_budget > quar_bytes) ? (raw_budget - quar_bytes) : 0u;
+
+    uint32_t slots = (cfg->max_open_slots > 0u) ? cfg->max_open_slots : ADM_DEFAULT_MAX_SLOTS;
+    if (slots > ADM_MAX_LIVE_DBS) {
+        slots = ADM_MAX_LIVE_DBS;
+    }
+    sh->max_open_slots = slots;
+    sh->runtime_overhead_bytes = ADM_DEFAULT_RT_OVERHEAD;
+    sh->bootstrap_allowance_bytes = ADM_DEFAULT_BOOT_ALLOW;
+    sh->destroy_allowance_bytes = ADM_DEFAULT_DESTROY_ALLOW;
+    sh->default_heap_budget = ADM_DEFAULT_HEAP_BUDGET;
 
     if (ops != NULL) {
         sh->ops = *ops;
@@ -326,41 +757,80 @@ AdmStatus adm_shell_create_with_ops(const AdmConfig *cfg, const AdmEngineOps *op
 #endif
     }
 
-    pthread_mutex_init(&sh->adm_mu, NULL);
-    pthread_mutex_init(&sh->q_mu, NULL);
-    pthread_cond_init(&sh->q_cv_req, NULL);
-    pthread_cond_init(&sh->q_cv_rep, NULL);
+    bool adm_mu_ok = false, adm_cv_ok = false, call_mu_ok = false;
+    bool q_mu_ok = false, q_cv_req_ok = false, q_cv_rep_ok = false;
+
+    if (pthread_mutex_init(&sh->adm_mu, NULL) != 0) goto fail_sync;
+    adm_mu_ok = true;
+    if (pthread_cond_init(&sh->adm_cv, NULL) != 0) goto fail_sync;
+    adm_cv_ok = true;
+    if (pthread_mutex_init(&sh->call_mu, NULL) != 0) goto fail_sync;
+    call_mu_ok = true;
+    if (pthread_mutex_init(&sh->q_mu, NULL) != 0) goto fail_sync;
+    q_mu_ok = true;
+    if (pthread_cond_init(&sh->q_cv_req, NULL) != 0) goto fail_sync;
+    q_cv_req_ok = true;
+    if (pthread_cond_init(&sh->q_cv_rep, NULL) != 0) goto fail_sync;
+    q_cv_rep_ok = true;
 
     if (sh->ops.lib_init != NULL) {
         if (sh->ops.lib_init() != 0) {
-            adm_shell_destroy(sh);
+            (void)adm_shell_destroy(sh);
             return ADM_ERR_IO;
         }
         sh->lib_inited = true;
     }
     if (sh->ops.serve_loop != NULL) {
+        pthread_mutex_lock(&sh->q_mu);
         sh->thread_running = true;
+        pthread_mutex_unlock(&sh->q_mu);
         if (pthread_create(&sh->db_thread, NULL, db_thread_main, sh) != 0) {
+            pthread_mutex_lock(&sh->q_mu);
             sh->thread_running = false;
-            adm_shell_destroy(sh);
+            pthread_mutex_unlock(&sh->q_mu);
+            (void)adm_shell_destroy(sh);
             return ADM_ERR_IO;
         }
         sh->thread_started = true;
     }
-    *out = sh;
+    *out_shell = sh;
     return ADM_OK;
+
+fail_sync:
+    if (q_cv_rep_ok) pthread_cond_destroy(&sh->q_cv_rep);
+    if (q_cv_req_ok) pthread_cond_destroy(&sh->q_cv_req);
+    if (q_mu_ok) pthread_mutex_destroy(&sh->q_mu);
+    if (call_mu_ok) pthread_mutex_destroy(&sh->call_mu);
+    if (adm_cv_ok) pthread_cond_destroy(&sh->adm_cv);
+    if (adm_mu_ok) pthread_mutex_destroy(&sh->adm_mu);
+    adm_store_destroy(&sh->store);
+    free(sh);
+    return ADM_ERR_IO;
 }
 
-AdmStatus adm_shell_create(const AdmConfig *cfg, AdmShell **out) {
-    return adm_shell_create_with_ops(cfg, NULL, out);
+int32_t adm_shell_create(const AdmConfig *cfg, AdmShell **out_shell) {
+    return adm_shell_create_with_ops(cfg, NULL, out_shell);
 }
 
-void adm_shell_destroy(AdmShell *shell) {
+int32_t adm_shell_destroy(AdmShell *shell) {
     if (shell == NULL) {
-        return;
+        return ADM_ERR_BAD_ARG;
     }
+    /* Reject shell destruction if any database handle is still open (M3). */
+    pthread_mutex_lock(&shell->adm_mu);
+    for (size_t i = 0; i < ADM_MAX_LIVE_DBS; i++) {
+        if (shell->live_dbs[i] != NULL) {
+            pthread_mutex_unlock(&shell->adm_mu);
+            return ADM_ERR_LOCKED;
+        }
+    }
+    pthread_mutex_unlock(&shell->adm_mu);
+
     if (shell->thread_started) {
-        if (shell->thread_running && !shell->trapped) {
+        pthread_mutex_lock(&shell->q_mu);
+        bool can_shutdown = shell->thread_running && !shell->trapped;
+        pthread_mutex_unlock(&shell->q_mu);
+        if (can_shutdown) {
             (void)shell_call_cmd(shell, ADM_CMD_SHUTDOWN, 0, NULL, 0, true, NULL);
         }
         pthread_join(shell->db_thread, NULL);
@@ -378,25 +848,43 @@ void adm_shell_destroy(AdmShell *shell) {
     pthread_cond_destroy(&shell->q_cv_rep);
     pthread_cond_destroy(&shell->q_cv_req);
     pthread_mutex_destroy(&shell->q_mu);
+    pthread_mutex_destroy(&shell->call_mu);
+    pthread_cond_destroy(&shell->adm_cv);
     pthread_mutex_destroy(&shell->adm_mu);
     adm_store_destroy(&shell->store);
     free(shell);
+    return ADM_OK;
 }
 
-uint8_t adm_shell_detect_class(AdmShell *shell) {
-    return (shell != NULL) ? adm_store_detect_class(&shell->store) : ADM_DUR_CLASS_TERM;
+int32_t adm_shell_detect_class(const AdmShell *shell, int32_t *out_class) {
+    if (shell == NULL || out_class == NULL) {
+        return ADM_ERR_BAD_ARG;
+    }
+    AdmShell *msh = (AdmShell *)(uintptr_t)shell;
+    *out_class = (int32_t)adm_store_detect_class(&msh->store);
+    return ADM_OK;
 }
 
-uint64_t adm_shell_free_space(AdmShell *shell) {
-    return (shell != NULL) ? adm_store_free_space(&shell->store) : 0u;
+int32_t adm_shell_free_space(const AdmShell *shell, uint64_t *out_bytes) {
+    if (shell == NULL || out_bytes == NULL) {
+        return ADM_ERR_BAD_ARG;
+    }
+    AdmShell *msh = (AdmShell *)(uintptr_t)shell;
+    *out_bytes = adm_store_free_space(&msh->store);
+    return ADM_OK;
 }
 
-AdmStatus adm_shell_random_bytes(uint8_t *out, size_t len) {
-    return adm_store_random_bytes(out, len);
+int32_t adm_shell_random_bytes(void *out_buf, size_t len) {
+    return (int32_t)adm_store_random_bytes((uint8_t *)out_buf, len);
 }
 
-bool adm_shell_boot_id(const AdmShell *shell, char *out, size_t out_cap) {
-    return (shell != NULL) ? adm_store_boot_id(&shell->store, out, out_cap) : false;
+int32_t adm_shell_boot_id(const AdmShell *shell, char *out_buf, size_t cap, int32_t *out_known) {
+    if (shell == NULL || out_buf == NULL || cap == 0u || out_known == NULL) {
+        return ADM_ERR_BAD_ARG;
+    }
+    bool known = adm_store_boot_id(&shell->store, out_buf, cap);
+    *out_known = known ? 1 : 0;
+    return ADM_OK;
 }
 
 AdmStore *adm_shell_store(AdmShell *shell) {
@@ -407,60 +895,175 @@ uint64_t adm_shell_reserved_bytes(const AdmShell *shell) {
     if (shell == NULL) {
         return 0u;
     }
-    return shell->reserved_bytes;
+    AdmShell *msh = (AdmShell *)(uintptr_t)shell;
+    pthread_mutex_lock(&msh->adm_mu);
+    uint64_t v = msh->reserved_bytes;
+    pthread_mutex_unlock(&msh->adm_mu);
+    return v;
 }
 
 uint32_t adm_shell_reserved_slots(const AdmShell *shell) {
     if (shell == NULL) {
         return 0u;
     }
-    return shell->reserved_slots;
+    AdmShell *msh = (AdmShell *)(uintptr_t)shell;
+    pthread_mutex_lock(&msh->adm_mu);
+    uint32_t v = msh->reserved_slots;
+    pthread_mutex_unlock(&msh->adm_mu);
+    return v;
 }
 
 /* --------------------------------------------------------------------------
- * Database lifecycle & raw ADMQ/ADMR execution
+ * Database creation: engine OP-CREATE validation first, then S4 storage (H2)
  * -------------------------------------------------------------------------- */
 
-AdmStatus adm_db_create(AdmShell *shell, const char *name, uint8_t dur_mode, uint8_t dur_class,
-                        uint64_t heap_budget, const AdmCreateFiles *files) {
-    if (shell == NULL || name == NULL || files == NULL) {
+int32_t adm_db_create(AdmShell *shell, const char *db_name, int32_t dur_mode, uint64_t heap_budget,
+                      const uint8_t *create_req, size_t create_req_len, uint8_t *resp_buf,
+                      size_t resp_cap, size_t *out_resp_len) {
+    if (shell == NULL || db_name == NULL || !adm_raw_name_valid(db_name) ||
+        dur_mode < (int32_t)ADM_DUR_MODE_NONE || dur_mode > (int32_t)ADM_DUR_MODE_FULL ||
+        create_req == NULL || create_req_len < ADM_ADMP_MIN_BYTES || create_req_len > ADM_ADMQ_MAX_BYTES ||
+        out_resp_len == NULL || (resp_buf == NULL && resp_cap > 0u)) {
         return ADM_ERR_BAD_ARG;
     }
+    *out_resp_len = 0u;
+    if (!shell->thread_started) {
+        return ADM_ERR_UNSUPPORTED_PLATFORM;
+    }
+
     uint64_t eff_budget = (heap_budget > 0u) ? heap_budget : shell->default_heap_budget;
-    uint64_t charge = 0;
+    uint64_t charge = 0u;
     if (!add_u64_checked(shell->runtime_overhead_bytes, shell->bootstrap_allowance_bytes, &charge) ||
         !add_u64_checked(charge, eff_budget, &charge)) {
         return ADM_ERR_CAPACITY_EXCEEDED;
     }
-    AdmStatus st = admit_reserve(shell, 1u, charge);
+    int32_t st = admit_reserve(shell, 1u, charge, charge, true);
     if (st != ADM_OK) {
         return st;
     }
-    st = adm_store_create_edition(&shell->store, name, dur_mode, dur_class, eff_budget, files, NULL, 0u);
+
+    /* Open a transient engine handle to validate and execute OP-CREATE. */
+    int64_t tmp_h = 0;
+    st = shell_call_cmd(shell, ADM_CMD_OPEN, 0, NULL, 0, false, &tmp_h);
+    if (st != ADM_OK || tmp_h < 1) {
+        admit_release(shell, 1u, charge);
+        return (st != ADM_OK) ? st : map_abi_error(tmp_h);
+    }
+
+    uint8_t *admr = NULL;
+    size_t admr_len = 0u;
+    st = engine_exec_and_read_alloc(shell, tmp_h, create_req, create_req_len, &admr, &admr_len);
+    (void)shell_call_cmd(shell, ADM_CMD_CLOSE, tmp_h, NULL, 0, false, NULL);
+    if (st != ADM_OK) {
+        admit_release(shell, 1u, charge);
+        return st;
+    }
+
+    uint32_t admr_status = 999u;
+    AdmMvCur cur;
+    if (!parse_admr_header(admr, admr_len, &admr_status, &cur)) {
+        free(admr);
+        admit_release(shell, 1u, charge);
+        return ADM_ERR_BAD_RECORD;
+    }
+    if (admr_status != ADM_ADMR_STATUS_OK) {
+        if (resp_buf != NULL && admr_len <= resp_cap) {
+            memcpy(resp_buf, admr, admr_len);
+            *out_resp_len = admr_len;
+        }
+        free(admr);
+        admit_release(shell, 1u, charge);
+        return map_admr_status(admr_status);
+    }
+
+    /* Decode OP-CREATE response body: [genesis, log1_hdr, manifest0, rid, schema_fp]. */
+    uint32_t cnt = 0u;
+    const uint8_t *gen_p = NULL, *log1_p = NULL, *m0_p = NULL;
+    size_t gen_n = 0u, log1_n = 0u, m0_n = 0u;
+    if (!mv_rd_list(&cur, &cnt) || cnt != 5u ||
+        !mv_rd_span(&cur, 6u, &gen_p, &gen_n) ||
+        !mv_rd_span(&cur, 6u, &log1_p, &log1_n) ||
+        !mv_rd_span(&cur, 6u, &m0_p, &m0_n) ||
+        m0_n != ADM_ADMN_SLOT_BYTES) {
+        free(admr);
+        admit_release(shell, 1u, charge);
+        return ADM_ERR_BAD_RECORD;
+    }
+
+    AdmSlotHeader shdr;
+    if (adm_admn_slot_header(m0_p, m0_n, &shdr) != ADM_OK || shdr.heap_budget < 1 ||
+        shdr.dur_mode != (uint8_t)dur_mode) {
+        free(admr);
+        admit_release(shell, 1u, charge);
+        return ADM_ERR_BAD_RECORD;
+    }
+
+    AdmCreateFiles cf;
+    cf.genesis = gen_p;
+    cf.genesis_len = gen_n;
+    cf.log1_hdr = log1_p;
+    cf.log1_hdr_len = log1_n;
+    cf.manifest0 = m0_p;
+    cf.manifest0_len = m0_n;
+
+    st = (int32_t)adm_store_create_edition(&shell->store, db_name, shdr.dur_mode, shdr.dur_class,
+                                           (uint64_t)shdr.heap_budget, &cf, NULL, 0u);
     admit_release(shell, 1u, charge);
+
+    if (st == ADM_OK) {
+        *out_resp_len = admr_len;
+        if (resp_buf != NULL) {
+            if (admr_len > resp_cap) {
+                st = ADM_ERR_CAPACITY_EXCEEDED;
+            } else {
+                memcpy(resp_buf, admr, admr_len);
+            }
+        }
+    }
+    free(admr);
     return st;
 }
 
-AdmStatus adm_db_open(AdmShell *shell, const char *name, const AdmStoreOpenOpts *opts, AdmDb **out) {
-    if (shell == NULL || name == NULL || out == NULL) {
+/* --------------------------------------------------------------------------
+ * Database open: full bounded recovery protocol (H1 / M2)
+ * -------------------------------------------------------------------------- */
+
+static uint64_t parse_log_seq_from_name(const char *fname) {
+    if (fname == NULL || strncmp(fname, "log-", 4u) != 0) {
+        return 0u;
+    }
+    const char *p = fname + 4u;
+    uint64_t val = 0u;
+    while (*p >= '0' && *p <= '9') {
+        val = val * 10u + (uint64_t)(*p - '0');
+        p++;
+    }
+    return val;
+}
+
+int32_t adm_db_open(AdmShell *shell, const char *db_name, int32_t require_writable,
+                    AdmDbHandle **out_handle, int32_t *out_writable, int32_t *out_dur_degraded) {
+    if (shell == NULL || db_name == NULL || out_handle == NULL) {
         return ADM_ERR_BAD_ARG;
     }
-    *out = NULL;
-    AdmStoreOpenOpts def_opts;
-    memset(&def_opts, 0, sizeof(def_opts));
-    const AdmStoreOpenOpts *use_opts = (opts != NULL) ? opts : &def_opts;
+    *out_handle = NULL;
+    if (out_writable != NULL) *out_writable = 0;
+    if (out_dur_degraded != NULL) *out_dur_degraded = 0;
+    if (!shell->thread_started) {
+        return ADM_ERR_UNSUPPORTED_PLATFORM;
+    }
 
     /* Stage 1 admission: 1 slot + runtime overhead + bootstrap allowance. */
-    uint64_t stage1 = 0;
+    uint64_t stage1 = 0u;
     if (!add_u64_checked(shell->runtime_overhead_bytes, shell->bootstrap_allowance_bytes, &stage1)) {
         return ADM_ERR_CAPACITY_EXCEEDED;
     }
-    AdmStatus st = admit_reserve(shell, 1u, stage1);
+    int32_t st = admit_reserve(shell, 1u, stage1, stage1, true);
     if (st != ADM_OK) {
         return st;
     }
 
-    AdmDb *db = (AdmDb *)calloc(1u, sizeof(*db));
+    AdmDbHandle *db = (AdmDbHandle *)calloc(1u, sizeof(*db));
     if (db == NULL) {
         admit_release(shell, 1u, stage1);
         return ADM_ERR_CAPACITY_EXCEEDED;
@@ -468,37 +1071,366 @@ AdmStatus adm_db_open(AdmShell *shell, const char *name, const AdmStoreOpenOpts 
     db->shell = shell;
     db->slot_reserved = true;
     db->reserved_bytes = stage1;
+    db->state = ADM_DB_LIVE;
 
-    st = adm_store_open_edition(&shell->store, name, use_opts, &db->store_h);
+    AdmStoreOpenOpts sopts;
+    sopts.require_writable = (require_writable != 0);
+    sopts.read_only_requested = false;
+    st = (int32_t)adm_store_open_edition(&shell->store, db_name, &sopts, &db->store_h);
     if (st != ADM_OK) {
         admit_release(shell, 1u, stage1);
         free(db);
         return st;
     }
-
-    /* Stage 2 admission: atomically charge recorded heap_budget under lock. */
-    st = admit_reserve(shell, 0u, db->store_h.heap_budget);
-    if (st != ADM_OK) {
-        adm_store_handle_close(&db->store_h);
-        admit_release(shell, 1u, stage1);
-        free(db);
-        return st;
-    }
-    db->reserved_bytes += db->store_h.heap_budget;
 
     /* Open engine handle slot on the dedicated DB thread. */
-    if (shell->thread_started) {
-        int64_t eh = 0;
-        st = shell_call_cmd(shell, ADM_CMD_OPEN, 0, NULL, 0, false, &eh);
-        if (st != ADM_OK || eh < 1) {
-            adm_store_handle_close(&db->store_h);
-            admit_release(shell, 1u, db->reserved_bytes);
-            free(db);
-            return (st != ADM_OK) ? st : ADM_ERR_CAPACITY_EXCEEDED;
+    int64_t eh = 0;
+    st = shell_call_cmd(shell, ADM_CMD_OPEN, 0, NULL, 0, false, &eh);
+    if (st != ADM_OK || eh < 1) {
+        adm_store_handle_close(&db->store_h);
+        admit_release(shell, 1u, db->reserved_bytes);
+        free(db);
+        return (st != ADM_OK) ? st : map_abi_error(eh);
+    }
+    db->engine_handle = eh;
+
+    AdmStoreHandle *h = &db->store_h;
+    AdmBuf body;
+    abuf_init(&body, 140000u);
+    uint8_t *resp = NULL;
+    size_t rlen = 0u;
+    AdmMvCur cur;
+
+    /* 1. OP-OPEN-SELECT (op=2): [slot0, slot1] */
+    {
+        uint8_t *s0 = (uint8_t *)calloc(1u, ADM_ADMN_SLOT_BYTES);
+        uint8_t *s1 = (uint8_t *)calloc(1u, ADM_ADMN_SLOT_BYTES);
+        if (s0 == NULL || s1 == NULL) {
+            free(s0);
+            free(s1);
+            st = ADM_ERR_CAPACITY_EXCEEDED;
+            goto fail_open;
         }
-        db->engine_handle = eh;
+        size_t n0 = 0u, n1 = 0u;
+        (void)adm_store_handle_read_file(h, "manifest.0", 0u, s0, ADM_ADMN_SLOT_BYTES, &n0);
+        (void)adm_store_handle_read_file(h, "manifest.1", 0u, s1, ADM_ADMN_SLOT_BYTES, &n1);
+        mv_put_list(&body, 2u);
+        mv_put_bytes(&body, s0, n0);
+        mv_put_bytes(&body, s1, n1);
+        free(s0);
+        free(s1);
+    }
+    st = engine_send_op(shell, eh, ADM_OP_OPEN_SELECT, &body, &resp, &rlen, &cur);
+    if (st != ADM_OK) {
+        goto fail_open;
     }
 
+    /* Parse OP-OPEN-SELECT response: [hdr, schema_fp, active_log_seq, structs, segs, logs]
+     * where hdr = [slot, gen, mode, cls, heap_budget, schema_ver, cut_lsn, durable_frontier]. */
+    int64_t sel_mode = 0, sel_cls = 0, sel_budget = 0, sel_sv = 1, active_log_seq = 1;
+    {
+        uint32_t cnt = 0u, hcnt = 0u;
+        int64_t tmp_slot = 0, tmp_gen = 0, tmp_cut = 0, tmp_df = 0;
+        if (!mv_rd_list(&cur, &cnt) || cnt != 6u ||
+            !mv_rd_list(&cur, &hcnt) || hcnt != 8u ||
+            !mv_rd_int(&cur, &tmp_slot) || !mv_rd_int(&cur, &tmp_gen) ||
+            !mv_rd_int(&cur, &sel_mode) || !mv_rd_int(&cur, &sel_cls) ||
+            !mv_rd_int(&cur, &sel_budget) || !mv_rd_int(&cur, &sel_sv) ||
+            !mv_rd_int(&cur, &tmp_cut) || !mv_rd_int(&cur, &tmp_df) ||
+            !mv_skip_depth(&cur, 0) || !mv_rd_int(&cur, &active_log_seq)) {
+            free(resp);
+            st = ADM_ERR_BAD_RECORD;
+            goto fail_open;
+        }
+        free(resp);
+        resp = NULL;
+    }
+
+    if (sel_budget < 1 || (uint64_t)sel_budget > ADM_U60_MAX ||
+        sel_mode != (int64_t)h->dur_mode || sel_cls != (int64_t)h->dur_class ||
+        (uint64_t)sel_budget != h->heap_budget) {
+        st = ADM_ERR_CORRUPT;
+        goto fail_open;
+    }
+
+    /* Stage 2 admission from engine OP-OPEN-SELECT heap_budget (comparing stage1+stage2 on iOS). */
+    {
+        uint64_t total_db_bytes = 0u;
+        if (!add_u64_checked(stage1, (uint64_t)sel_budget, &total_db_bytes)) {
+            st = ADM_ERR_CAPACITY_EXCEEDED;
+            goto fail_open;
+        }
+        st = admit_reserve(shell, 0u, (uint64_t)sel_budget, total_db_bytes, true);
+        if (st != ADM_OK) {
+            goto fail_open;
+        }
+        db->reserved_bytes = total_db_bytes;
+    }
+
+    /* 2. OP-OPEN-BEGIN (op=3): [exp_sv, req_w, adp_w, adp_cls, free_bytes, gc_headroom, handle_id] */
+    {
+        uint8_t adp_cls = (h->dur_mode == ADM_DUR_MODE_NONE)
+            ? ADM_DUR_CLASS_NONE
+            : adm_store_detect_class(&shell->store);
+        uint64_t free_b = adm_store_free_space(&shell->store);
+        if (free_b > ADM_U60_MAX) {
+            free_b = ADM_U60_MAX;
+        }
+        body.len = 0u;
+        body.oom = false;
+        mv_put_list(&body, 7u);
+        mv_put_int(&body, (sel_sv >= 1) ? sel_sv : 1);
+        mv_put_bool(&body, require_writable != 0);
+        mv_put_bool(&body, h->writable);
+        mv_put_int(&body, (int64_t)adp_cls);
+        mv_put_int(&body, (int64_t)free_b);
+        mv_put_int(&body, 0);
+        mv_put_int(&body, eh);
+    }
+    st = engine_send_op(shell, eh, ADM_OP_OPEN_BEGIN, &body, &resp, &rlen, &cur);
+    if (st != ADM_OK) {
+        goto fail_open;
+    }
+    free(resp);
+    resp = NULL;
+
+    /* 3. OP-INSPECT (op=4): [dir_files, [], 64], plus suspect higher-log continuation if any. */
+    char fnames[256][64];
+    size_t fcnt = 0u;
+    st = (int32_t)adm_store_handle_list_engine_files(h, fnames, 256u, &fcnt);
+    if (st != ADM_OK) {
+        goto fail_open;
+    }
+    body.len = 0u;
+    body.oom = false;
+    mv_put_list(&body, 3u);
+    mv_put_list(&body, (uint32_t)fcnt);
+    for (size_t i = 0; i < fcnt; i++) {
+        mv_put_str(&body, fnames[i]);
+    }
+    mv_put_list(&body, 0u);
+    mv_put_int(&body, 64);
+    st = engine_send_op(shell, eh, ADM_OP_INSPECT, &body, &resp, &rlen, &cur);
+    if (st != ADM_OK) {
+        goto fail_open;
+    }
+
+    int64_t max_log_seq = active_log_seq;
+    char req_files[128][64];
+    uint32_t req_cnt = 0u;
+    for (int round = 0; round < 16; round++) {
+        uint32_t cnt = 0u, susp_cnt = 0u;
+        int64_t seen_log = 0, seen_ckpt = 0;
+        if (!mv_rd_list(&cur, &cnt) || cnt != 6u ||
+            !mv_rd_int(&cur, &seen_log) || !mv_rd_int(&cur, &seen_ckpt) ||
+            !mv_skip_depth(&cur, 0) || !mv_rd_list(&cur, &req_cnt)) {
+            free(resp);
+            st = ADM_ERR_BAD_RECORD;
+            goto fail_open;
+        }
+        if (seen_log > max_log_seq) {
+            max_log_seq = seen_log;
+        }
+        if (req_cnt > 128u) {
+            free(resp);
+            st = ADM_ERR_CAPACITY_EXCEEDED;
+            goto fail_open;
+        }
+        for (uint32_t i = 0; i < req_cnt; i++) {
+            const uint8_t *sp = NULL;
+            size_t sn = 0u;
+            if (!mv_rd_span(&cur, 5u, &sp, &sn) || sn >= 64u) {
+                free(resp);
+                st = ADM_ERR_BAD_RECORD;
+                goto fail_open;
+            }
+            memcpy(req_files[i], sp, sn);
+            req_files[i][sn] = '\0';
+        }
+        if (!mv_rd_list(&cur, &susp_cnt)) {
+            free(resp);
+            st = ADM_ERR_BAD_RECORD;
+            goto fail_open;
+        }
+        if (susp_cnt == 0u) {
+            free(resp);
+            resp = NULL;
+            break;
+        }
+        /* Sample suspect higher logs and send continuation OP-INSPECT. */
+        char susp_names[32][64];
+        uint32_t take = (susp_cnt < 32u) ? susp_cnt : 32u;
+        for (uint32_t i = 0; i < take; i++) {
+            const uint8_t *sp = NULL;
+            size_t sn = 0u;
+            if (!mv_rd_span(&cur, 5u, &sp, &sn) || sn >= 64u) {
+                free(resp);
+                st = ADM_ERR_BAD_RECORD;
+                goto fail_open;
+            }
+            memcpy(susp_names[i], sp, sn);
+            susp_names[i][sn] = '\0';
+        }
+        free(resp);
+        resp = NULL;
+
+        body.len = 0u;
+        body.oom = false;
+        mv_put_list(&body, 3u);
+        mv_put_list(&body, 0u);
+        mv_put_list(&body, take);
+        for (uint32_t i = 0; i < take; i++) {
+            uint64_t fsz = 0u;
+            st = (int32_t)adm_store_handle_file_size(h, susp_names[i], &fsz);
+            if (st != ADM_OK || fsz > ADM_ADMQ_MAX_BYTES) {
+                st = (st != ADM_OK) ? st : ADM_ERR_CORRUPT;
+                goto fail_open;
+            }
+            uint8_t *sbuf = (uint8_t *)malloc((size_t)(fsz > 0u ? fsz : 1u));
+            if (sbuf == NULL) {
+                st = ADM_ERR_CAPACITY_EXCEEDED;
+                goto fail_open;
+            }
+            size_t got = 0u;
+            st = (int32_t)adm_store_handle_read_file(h, susp_names[i], 0u, sbuf, (size_t)fsz, &got);
+            if (st != ADM_OK) {
+                free(sbuf);
+                goto fail_open;
+            }
+            mv_put_list(&body, 2u);
+            mv_put_int(&body, (int64_t)parse_log_seq_from_name(susp_names[i]));
+            mv_put_bytes(&body, sbuf, got);
+            free(sbuf);
+        }
+        mv_put_int(&body, 64);
+        st = engine_send_op(shell, eh, ADM_OP_INSPECT, &body, &resp, &rlen, &cur);
+        if (st != ADM_OK) {
+            goto fail_open;
+        }
+    }
+
+    /* 4. OP-LOAD (op=5): load every required segment and log file. */
+    for (uint32_t i = 0; i < req_cnt; i++) {
+        uint64_t fsz = 0u;
+        st = (int32_t)adm_store_handle_file_size(h, req_files[i], &fsz);
+        if (st != ADM_OK || fsz > ADM_ADMQ_MAX_BYTES) {
+            st = (st != ADM_OK) ? st : ADM_ERR_CORRUPT;
+            goto fail_open;
+        }
+        uint8_t *fbuf = (uint8_t *)malloc((size_t)(fsz > 0u ? fsz : 1u));
+        if (fbuf == NULL) {
+            st = ADM_ERR_CAPACITY_EXCEEDED;
+            goto fail_open;
+        }
+        size_t got = 0u;
+        st = (int32_t)adm_store_handle_read_file(h, req_files[i], 0u, fbuf, (size_t)fsz, &got);
+        if (st != ADM_OK) {
+            free(fbuf);
+            goto fail_open;
+        }
+        int64_t fk = (strncmp(req_files[i], "log-", 4u) == 0) ? 1 : 0;
+        body.len = 0u;
+        body.oom = false;
+        mv_put_list(&body, 4u);
+        mv_put_int(&body, fk);
+        mv_put_str(&body, req_files[i]);
+        mv_put_bytes(&body, fbuf, got);
+        mv_put_bool(&body, (i + 1u == req_cnt));
+        free(fbuf);
+
+        st = engine_send_op(shell, eh, ADM_OP_LOAD, &body, &resp, &rlen, &cur);
+        if (st != ADM_OK) {
+            goto fail_open;
+        }
+        free(resp);
+        resp = NULL;
+    }
+
+    /* 5. OP-OPEN-END (op=6): [new_log_seq, 8-byte salt] */
+    {
+        uint64_t next_seq = (max_log_seq > 0) ? ((uint64_t)max_log_seq + 1u) : 2u;
+        uint8_t nsalt[8];
+        st = adm_shell_random_bytes(nsalt, sizeof(nsalt));
+        if (st != ADM_OK) {
+            goto fail_open;
+        }
+        body.len = 0u;
+        body.oom = false;
+        mv_put_list(&body, 2u);
+        mv_put_int(&body, (int64_t)next_seq);
+        mv_put_bytes(&body, nsalt, sizeof(nsalt));
+    }
+    st = engine_send_op(shell, eh, ADM_OP_OPEN_END, &body, &resp, &rlen, &cur);
+    if (st != ADM_OK) {
+        goto fail_open;
+    }
+
+    /* Parse OP-OPEN-END response: [writable, degraded, target_slot, manifest_bytes, new_log_name, new_log_hdr, obs, fence] */
+    {
+        uint32_t cnt = 0u;
+        bool eng_w = false, eng_deg = false;
+        int64_t tslot = -1;
+        const uint8_t *mb = NULL, *lname = NULL, *lhdr = NULL;
+        size_t mb_n = 0u, lname_n = 0u, lhdr_n = 0u;
+        if (!mv_rd_list(&cur, &cnt) || cnt != 8u ||
+            !mv_rd_bool(&cur, &eng_w) || !mv_rd_bool(&cur, &eng_deg) || !mv_rd_int(&cur, &tslot) ||
+            !mv_rd_span(&cur, 6u, &mb, &mb_n) || !mv_rd_span(&cur, 5u, &lname, &lname_n) ||
+            !mv_rd_span(&cur, 6u, &lhdr, &lhdr_n) || lname_n >= 64u) {
+            free(resp);
+            st = ADM_ERR_BAD_RECORD;
+            goto fail_open;
+        }
+        if (eng_w && tslot >= 0 && mb_n == ADM_ADMN_SLOT_BYTES) {
+            st = (int32_t)adm_store_handle_prepare_mutation(h);
+            if (st != ADM_OK) {
+                free(resp);
+                goto fail_open;
+            }
+            char lstr[64];
+            memcpy(lstr, lname, lname_n);
+            lstr[lname_n] = '\0';
+            st = (int32_t)adm_store_handle_write_file(h, lstr, 0u, lhdr, lhdr_n, true);
+            if (st == ADM_OK) {
+                st = (int32_t)adm_store_handle_flush_file(h, lstr);
+            }
+            if (st == ADM_OK) {
+                st = (int32_t)adm_store_handle_write_manifest_slot(h, (int)tslot, mb, mb_n);
+            }
+            if (st != ADM_OK) {
+                free(resp);
+                goto fail_open;
+            }
+            AdmSlotHeader shdr;
+            if (adm_admn_slot_header(mb, mb_n, &shdr) != ADM_OK) {
+                free(resp);
+                st = ADM_ERR_BAD_RECORD;
+                goto fail_open;
+            }
+            free(resp);
+            resp = NULL;
+
+            /* 6. OP-MANIFEST-PUBLISHED (op=68): [gen] */
+            body.len = 0u;
+            body.oom = false;
+            mv_put_list(&body, 1u);
+            mv_put_int(&body, (int64_t)shdr.generation);
+            st = engine_send_op(shell, eh, ADM_OP_MANIFEST_PUBLISHED, &body, &resp, &rlen, &cur);
+            if (st != ADM_OK) {
+                goto fail_open;
+            }
+            free(resp);
+            resp = NULL;
+        } else {
+            free(resp);
+            resp = NULL;
+        }
+        h->writable = eng_w;
+        h->dur_degraded = eng_deg;
+    }
+
+    abuf_free(&body);
+
+    /* Register live DB handle under adm_mu. */
     pthread_mutex_lock(&shell->adm_mu);
     bool registered = false;
     for (size_t i = 0; i < ADM_MAX_LIVE_DBS; i++) {
@@ -510,127 +1442,194 @@ AdmStatus adm_db_open(AdmShell *shell, const char *name, const AdmStoreOpenOpts 
     }
     pthread_mutex_unlock(&shell->adm_mu);
     if (!registered) {
-        if (shell->thread_started && db->engine_handle > 0) {
-            (void)shell_call_cmd(shell, ADM_CMD_CLOSE, db->engine_handle, NULL, 0, false, NULL);
-        }
+        (void)shell_call_cmd(shell, ADM_CMD_CLOSE, db->engine_handle, NULL, 0, false, NULL);
         adm_store_handle_close(&db->store_h);
         admit_release(shell, 1u, db->reserved_bytes);
         free(db);
         return ADM_ERR_CAPACITY_EXCEEDED;
     }
 
-    *out = db;
-    return db->store_h.dur_degraded ? ADM_ERR_DURABILITY_DEGRADED : ADM_OK;
+    *out_handle = db;
+    if (out_writable != NULL) *out_writable = h->writable ? 1 : 0;
+    if (out_dur_degraded != NULL) *out_dur_degraded = h->dur_degraded ? 1 : 0;
+    return ADM_OK;
+
+fail_open:
+    abuf_free(&body);
+    if (db->engine_handle > 0) {
+        (void)shell_call_cmd(shell, ADM_CMD_CLOSE, db->engine_handle, NULL, 0, false, NULL);
+    }
+    adm_store_handle_close(&db->store_h);
+    admit_release(shell, 1u, db->reserved_bytes);
+    free(db);
+    return st;
 }
 
-AdmStatus adm_db_exec_raw(AdmDb *db, const uint8_t *req, size_t req_len, uint8_t *resp_out,
-                          size_t resp_cap, size_t *resp_len_out) {
-    if (db == NULL || req == NULL || req_len < ADM_ADMP_MIN_BYTES || req_len > ADM_ADMQ_MAX_BYTES ||
-        resp_out == NULL || resp_len_out == NULL) {
+/* --------------------------------------------------------------------------
+ * Raw ADMQ/ADMR execution & non-wedging response read (H1 / H3 / Sol H4)
+ * -------------------------------------------------------------------------- */
+
+int32_t adm_db_read_response(AdmDbHandle *h, uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len) {
+    if (h == NULL || out_resp_len == NULL || (resp_buf == NULL && resp_cap > 0u)) {
         return ADM_ERR_BAD_ARG;
     }
-    if (db->closed || db->drained) {
+    *out_resp_len = 0u;
+    AdmShell *sh = h->shell;
+
+    pthread_mutex_lock(&sh->adm_mu);
+    bool live = (h->state == ADM_DB_LIVE);
+    pthread_mutex_unlock(&sh->adm_mu);
+    if (!live) {
         return ADM_ERR_POISONED;
     }
-    if (!db->shell->thread_started || db->engine_handle < 1) {
+    if (!sh->thread_started || h->engine_handle < 1) {
         return ADM_ERR_UNSUPPORTED_PLATFORM;
     }
-    int64_t rlen = 0;
-    AdmStatus st = shell_call_cmd(db->shell, ADM_CMD_EXEC, db->engine_handle, (void *)(uintptr_t)req,
-                                  (int64_t)req_len, false, &rlen);
+
+    /* Clamp resp_cap safely to ADM_ADMR_MAX_BYTES before int64_t conversion (H1). */
+    size_t eff_cap = (resp_cap > ADM_ADMR_MAX_BYTES) ? ADM_ADMR_MAX_BYTES : resp_cap;
+    int64_t got = 0;
+    int32_t st = shell_call_cmd(sh, ADM_CMD_READ, h->engine_handle, resp_buf, (int64_t)eff_cap, false, &got);
     if (st != ADM_OK) {
         return st;
     }
-    if (rlen == -7) {
-        return ADM_ERR_POISONED;
-    }
-    if (rlen < 0) {
-        return ADM_ERR_BAD_ARG;
-    }
-    if ((uint64_t)rlen > (uint64_t)resp_cap) {
-        *resp_len_out = (size_t)rlen;
+    if (got <= -(int64_t)ADM_ADMP_MIN_BYTES) {
+        /* Engine kept ResponsePending and returned -pending_len; caller may retry with larger buffer. */
+        uint64_t need = (uint64_t)(-got);
+        *out_resp_len = (size_t)need;
         return ADM_ERR_CAPACITY_EXCEEDED;
     }
-    int64_t got = 0;
-    st = shell_call_cmd(db->shell, ADM_CMD_READ, db->engine_handle, resp_out, (int64_t)resp_cap, false, &got);
-    if (st != ADM_OK) {
-        return st;
-    }
     if (got < 0) {
-        return ADM_ERR_IO;
+        return map_abi_error(got);
     }
-    *resp_len_out = (size_t)got;
+    if (got < 16 || got > (int64_t)eff_cap) {
+        return ADM_ERR_BAD_RECORD;
+    }
+    *out_resp_len = (size_t)got;
     return ADM_OK;
 }
 
-void adm_db_set_durability_lost_cb(AdmDb *db, AdmDurabilityLostFn cb, void *user_ctx) {
-    if (db == NULL) {
-        return;
-    }
-    db->dur_lost_cb = cb;
-    db->dur_lost_ctx = user_ctx;
-}
-
-AdmStatus adm_db_close(AdmDb *db) {
-    if (db == NULL) {
+int32_t adm_db_exec_raw(AdmDbHandle *h, const uint8_t *req_buf, size_t req_len, uint8_t *resp_buf,
+                        size_t resp_cap, size_t *out_resp_len) {
+    if (h == NULL || req_buf == NULL || req_len < ADM_ADMP_MIN_BYTES || req_len > ADM_ADMQ_MAX_BYTES ||
+        out_resp_len == NULL || (resp_buf == NULL && resp_cap > 0u)) {
         return ADM_ERR_BAD_ARG;
     }
-    AdmShell *sh = db->shell;
+    *out_resp_len = 0u;
+    AdmShell *sh = h->shell;
+
     pthread_mutex_lock(&sh->adm_mu);
+    bool live = (h->state == ADM_DB_LIVE);
+    pthread_mutex_unlock(&sh->adm_mu);
+    if (!live) {
+        return ADM_ERR_POISONED;
+    }
+    if (!sh->thread_started || h->engine_handle < 1) {
+        return ADM_ERR_UNSUPPORTED_PLATFORM;
+    }
+
+    int64_t rlen = 0;
+    int32_t st = shell_call_cmd(sh, ADM_CMD_EXEC, h->engine_handle, (void *)(uintptr_t)req_buf,
+                                (int64_t)req_len, false, &rlen);
+    if (st != ADM_OK) {
+        return st;
+    }
+    if (rlen < 0) {
+        return map_abi_error(rlen);
+    }
+    if (rlen < 16 || rlen > (int64_t)ADM_ADMR_MAX_BYTES) {
+        return ADM_ERR_BAD_RECORD;
+    }
+    /* Always issue READ via adm_db_read_response: consumes when fits, or preserves pending for retry. */
+    return adm_db_read_response(h, resp_buf, resp_cap, out_resp_len);
+}
+
+int32_t adm_db_set_durability_lost_cb(AdmDbHandle *h, AdmDurabilityLostFn cb, void *user_ctx) {
+    if (h == NULL) {
+        return ADM_ERR_BAD_ARG;
+    }
+    AdmShell *sh = h->shell;
+    pthread_mutex_lock(&sh->adm_mu);
+    h->dur_lost_cb = cb;
+    h->dur_lost_ctx = user_ctx;
+    pthread_mutex_unlock(&sh->adm_mu);
+    return ADM_OK;
+}
+
+int32_t adm_db_close(AdmDbHandle *h) {
+    if (h == NULL) {
+        return ADM_ERR_BAD_ARG;
+    }
+    AdmShell *sh = h->shell;
+
+    pthread_mutex_lock(&sh->adm_mu);
+    /* Wait if a concurrent section 9 trap drain is actively draining this handle (H2). */
+    while (h->state == ADM_DB_DRAINING) {
+        pthread_cond_wait(&sh->adm_cv, &sh->adm_mu);
+    }
+    if (h->state == ADM_DB_CLOSING || h->state == ADM_DB_CLOSED) {
+        pthread_mutex_unlock(&sh->adm_mu);
+        return ADM_ERR_BAD_ARG;
+    }
+    bool was_drained = (h->state == ADM_DB_DRAINED);
+    h->state = ADM_DB_CLOSING;
     for (size_t i = 0; i < ADM_MAX_LIVE_DBS; i++) {
-        if (sh->live_dbs[i] == db) {
+        if (sh->live_dbs[i] == h) {
             sh->live_dbs[i] = NULL;
             break;
         }
     }
     pthread_mutex_unlock(&sh->adm_mu);
 
-    if (!db->drained) {
-        if (sh->thread_started && !sh->trapped && db->engine_handle > 0) {
-            (void)shell_call_cmd(sh, ADM_CMD_CLOSE, db->engine_handle, NULL, 0, false, NULL);
+    if (!was_drained) {
+        pthread_mutex_lock(&sh->q_mu);
+        bool can_close_engine = sh->thread_started && sh->thread_running && !sh->trapped;
+        pthread_mutex_unlock(&sh->q_mu);
+        if (can_close_engine && h->engine_handle > 0) {
+            (void)shell_call_cmd(sh, ADM_CMD_CLOSE, h->engine_handle, NULL, 0, false, NULL);
         }
-        adm_store_handle_close(&db->store_h);
-        if (db->slot_reserved || db->reserved_bytes > 0u) {
-            admit_release(sh, db->slot_reserved ? 1u : 0u, db->reserved_bytes);
-            db->slot_reserved = false;
-            db->reserved_bytes = 0u;
+        adm_store_handle_close(&h->store_h);
+        if (h->slot_reserved || h->reserved_bytes > 0u) {
+            admit_release(sh, h->slot_reserved ? 1u : 0u, h->reserved_bytes);
+            h->slot_reserved = false;
+            h->reserved_bytes = 0u;
         }
     }
-    db->closed = true;
-    free(db);
+    h->state = ADM_DB_CLOSED;
+    free(h);
     return ADM_OK;
 }
 
-AdmStatus adm_db_destroy(AdmShell *shell, const char *name) {
-    if (shell == NULL || name == NULL) {
+int32_t adm_db_destroy(AdmShell *shell, const char *db_name) {
+    if (shell == NULL || db_name == NULL) {
         return ADM_ERR_BAD_ARG;
     }
-    /* Section 8: destruction uses no engine handle, reserves 1 slot + destroy allowance. */
-    AdmStatus st = admit_reserve(shell, 1u, shell->destroy_allowance_bytes);
+    /* Section 8: destruction uses no engine handle, reserves 1 slot + destroy allowance, no jetsam check (M5). */
+    int32_t st = admit_reserve(shell, 1u, shell->destroy_allowance_bytes, 0u, false);
     if (st != ADM_OK) {
         return st;
     }
-    st = adm_store_destroy_name(&shell->store, name);
+    st = (int32_t)adm_store_destroy_name(&shell->store, db_name);
     admit_release(shell, 1u, shell->destroy_allowance_bytes);
     return st;
 }
 
-int64_t adm_db_profile_level(const AdmShell *shell) {
+int32_t adm_db_profile_level(const AdmShell *shell) {
     if (shell == NULL || shell->ops.profile_level == NULL) {
         return 0;
     }
-    return shell->ops.profile_level();
+    return (int32_t)shell->ops.profile_level();
 }
 
-AdmStoreHandle *adm_db_store_handle(AdmDb *db) {
-    return (db != NULL) ? &db->store_h : NULL;
+AdmStoreHandle *adm_db_store_handle(AdmDbHandle *h) {
+    return (h != NULL) ? &h->store_h : NULL;
 }
 
 /* --------------------------------------------------------------------------
  * AlienTouch touch.bridge.db.v1 helpers (sections 6.6 & 10)
  * -------------------------------------------------------------------------- */
 
-AdmStatus adm_bridge_validate_store_id(const char *store_id) {
+int32_t adm_bridge_validate_store_id(const char *store_id) {
     if (!adm_raw_name_valid(store_id)) {
         return ADM_ERR_BAD_ARG;
     }
@@ -640,17 +1639,17 @@ AdmStatus adm_bridge_validate_store_id(const char *store_id) {
     return ADM_OK;
 }
 
-AdmStatus adm_bridge_emit_hint(AdmLiveHintFn cb, void *user_ctx, const char *store_id,
-                               const char *query_tag, uint64_t generation) {
-    AdmStatus st = adm_bridge_validate_store_id(store_id);
+int32_t adm_bridge_emit_hint(const char *store_id, const char *query_tag, uint64_t gen,
+                             AdmLiveHintFn cb, void *user_ctx) {
+    int32_t st = adm_bridge_validate_store_id(store_id);
     if (st != ADM_OK) {
         return st;
     }
-    if (query_tag == NULL || query_tag[0] == '\0' || strlen(query_tag) > ADM_BRIDGE_MAX_NAME_BYTES) {
+    if (!adm_bridge_query_tag_valid(query_tag)) {
         return ADM_ERR_BAD_ARG;
     }
     if (cb != NULL) {
-        cb(user_ctx, store_id, query_tag, generation);
+        cb(user_ctx, store_id, query_tag, gen);
     }
     return ADM_OK;
 }

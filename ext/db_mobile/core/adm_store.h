@@ -130,14 +130,14 @@ typedef struct AdmEarlyFlushEntry {
     char name[64];
 } AdmEarlyFlushEntry;
 
-/* Per-log append/flush LSN ledger owned by the shell for S2 and section 9 trap drain. */
+/* Per-log append/flush LSN ledger owned by the shell for S2 and section 9 trap drain.
+ * Only h->active_log_fd is pinned; inactive logs have no dedicated FD (<= 23 FDs invariant). */
 typedef struct AdmLogLedger {
     bool active;
     uint64_t log_seq;
     uint64_t end_offset;
     uint64_t appended_lsn;
     uint64_t flushed_lsn;
-    int fd;
 } AdmLogLedger;
 
 /* Open edition storage handle (at most 23 FDs: 6 pinned + 16 LRU + 1 transient). */

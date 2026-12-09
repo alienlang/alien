@@ -11,7 +11,7 @@
 #include <sys/sysctl.h>
 #include <string.h>
 
-#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR && !TARGET_OS_MACCATALYST
 #include <os/proc.h>
 #endif
 
@@ -35,7 +35,7 @@ AdmStatus adm_apple_set_protection(const char *path) {
     if (path == NULL || path[0] == '\0') {
         return ADM_ERR_BAD_ARG;
     }
-#if TARGET_OS_IPHONE
+#if TARGET_OS_IPHONE && !TARGET_OS_MACCATALYST
     @autoreleasepool {
         NSString *nsPath = [NSString stringWithUTF8String:path];
         if (nsPath == nil) {
@@ -53,9 +53,13 @@ AdmStatus adm_apple_set_protection(const char *path) {
 }
 
 uint64_t adm_apple_proc_available_memory(void) {
-#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
-    size_t avail = os_proc_available_memory();
-    return (avail > 0) ? (uint64_t)avail : UINT64_C(0);
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR && !TARGET_OS_MACCATALYST
+    if (@available(iOS 13.0, *)) {
+        size_t avail = os_proc_available_memory();
+        /* os_proc_available_memory() returns 0 when no jetsam limit is reported. */
+        return (avail > 0u) ? (uint64_t)avail : UINT64_MAX;
+    }
+    return UINT64_MAX;
 #else
     return UINT64_MAX;
 #endif

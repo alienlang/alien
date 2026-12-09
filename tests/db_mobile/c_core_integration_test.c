@@ -4,6 +4,12 @@
  *
  * Links ext/db_mobile/core/{adm_crc32c,adm_store_posix,adm_core}.c directly with
  * compiled lib/db_mobile/profile_core_native.o.
+ *
+ * Verifies that public adm_db_create and adm_db_open perform the FULL engine
+ * OP-CREATE and bounded OP-OPEN-SELECT..OP-OPEN-END..OP-MANIFEST-PUBLISHED
+ * recovery protocols internally (zero manual handshake in caller code), plus
+ * undersized-buffer adm_db_exec_raw -> adm_db_read_response recovery and
+ * fork()/SIGKILL cross-process flock exclusion.
  */
 #if !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -155,41 +161,12 @@ static bool mv_rd_bytes_or_str(MvCur *c, uint8_t want_tag, const uint8_t **out_p
     return true;
 }
 
-static bool mv_skip(MvCur *c) {
-    if (c->pos >= c->len) return false;
-    uint8_t tag = c->p[c->pos++];
-    if (tag == 0u || tag == 1u || tag == 2u) return true;
-    if (tag == 3u || tag == 4u) {
-        if (c->pos + 8u > c->len) return false;
-        c->pos += 8u;
-        return true;
-    }
-    if (tag == 5u || tag == 6u) {
-        if (c->pos + 4u > c->len) return false;
-        uint32_t n = adm_get_le32(c->p + c->pos);
-        c->pos += 4u;
-        if (c->pos + n > c->len) return false;
-        c->pos += n;
-        return true;
-    }
-    if (tag == 7u) {
-        if (c->pos + 4u > c->len) return false;
-        uint32_t cnt = adm_get_le32(c->p + c->pos);
-        c->pos += 4u;
-        for (uint32_t i = 0; i < cnt; i++) {
-            if (!mv_skip(c)) return false;
-        }
-        return true;
-    }
-    return false;
-}
-
-static bool exec_ok(AdmDb *db, uint32_t op, const Buf *body, uint8_t *resp, size_t rcap,
+static bool exec_ok(AdmDbHandle *db, uint32_t op, const Buf *body, uint8_t *resp, size_t rcap,
                     size_t *rlen, MvCur *cur) {
     Buf msg;
     buf_init(&msg, body->len + 32u);
     finish_admq(&msg, op, body);
-    AdmStatus st = adm_db_exec_raw(db, msg.data, msg.len, resp, rcap, rlen);
+    int32_t st = adm_db_exec_raw(db, msg.data, msg.len, resp, rcap, rlen);
     buf_free(&msg);
     if (st != ADM_OK) return false;
     uint32_t status = 999u;
@@ -198,130 +175,6 @@ static bool exec_ok(AdmDb *db, uint32_t op, const Buf *body, uint8_t *resp, size
         fprintf(stderr, "ADMR op=%u status=%u\n", op, status);
         return false;
     }
-    return true;
-}
-
-/* Complete full OP-OPEN-SELECT -> OP-OPEN-BEGIN -> OP-INSPECT -> OP-LOAD -> OP-OPEN-END -> OP-MANIFEST-PUBLISHED. */
-static bool run_open_handshake(AdmDb *db, uint64_t next_log_seq, uint8_t *resp, size_t rcap) {
-    AdmStoreHandle *h = adm_db_store_handle(db);
-    uint8_t *s0 = (uint8_t *)calloc(1u, ADM_ADMN_SLOT_BYTES);
-    uint8_t *s1 = (uint8_t *)calloc(1u, ADM_ADMN_SLOT_BYTES);
-    size_t n0 = 0, n1 = 0;
-    (void)adm_store_handle_read_file(h, "manifest.0", 0u, s0, ADM_ADMN_SLOT_BYTES, &n0);
-    (void)adm_store_handle_read_file(h, "manifest.1", 0u, s1, ADM_ADMN_SLOT_BYTES, &n1);
-
-    Buf body;
-    buf_init(&body, 140000u);
-    MvCur cur;
-    size_t rlen = 0;
-
-    /* 1. OP-OPEN-SELECT (op=2): [slot0, slot1] */
-    mv_list(&body, 2u);
-    mv_bytes(&body, s0, n0);
-    mv_bytes(&body, s1, n1);
-    free(s0);
-    free(s1);
-    if (!exec_ok(db, 2u, &body, resp, rcap, &rlen, &cur)) { buf_free(&body); return false; }
-
-    /* 2. OP-OPEN-BEGIN (op=3): [exp_sv=1, req_w=true, adp_w=true, adp_cls=2, free=100MiB, gc=0, hid=1] */
-    body.len = 0;
-    mv_list(&body, 7u);
-    mv_int(&body, 1);
-    mv_bool(&body, true);
-    mv_bool(&body, h->writable);
-    mv_int(&body, 2);
-    mv_int(&body, INT64_C(100) * 1024 * 1024);
-    mv_int(&body, 0);
-    mv_int(&body, 1);
-    if (!exec_ok(db, 3u, &body, resp, rcap, &rlen, &cur)) { buf_free(&body); return false; }
-
-    /* 3. OP-INSPECT (op=4): [dir_files, [], 64] */
-    char fnames[64][64];
-    size_t fcnt = 0;
-    if (adm_store_handle_list_engine_files(h, fnames, 64u, &fcnt) != ADM_OK) { buf_free(&body); return false; }
-    body.len = 0;
-    mv_list(&body, 3u);
-    mv_list(&body, (uint32_t)fcnt);
-    for (size_t i = 0; i < fcnt; i++) mv_str(&body, fnames[i]);
-    mv_list(&body, 0u);
-    mv_int(&body, 64);
-    if (!exec_ok(db, 4u, &body, resp, rcap, &rlen, &cur)) { buf_free(&body); return false; }
-
-    /* Parse req_files (index 3 of OP-INSPECT response list of 6). */
-    uint32_t cnt = 0;
-    if (!mv_rd_list(&cur, &cnt) || cnt != 6u) { buf_free(&body); return false; }
-    mv_skip(&cur); mv_skip(&cur); mv_skip(&cur);
-    uint32_t req_cnt = 0;
-    if (!mv_rd_list(&cur, &req_cnt)) { buf_free(&body); return false; }
-    char req_files[32][64];
-    for (uint32_t i = 0; i < req_cnt && i < 32u; i++) {
-        const uint8_t *sp = NULL; size_t sn = 0;
-        if (!mv_rd_bytes_or_str(&cur, 5u, &sp, &sn) || sn >= 64u) { buf_free(&body); return false; }
-        memcpy(req_files[i], sp, sn);
-        req_files[i][sn] = '\0';
-    }
-
-    /* 4. OP-LOAD (op=5): load each required seg/log, then finalize. */
-    for (uint32_t i = 0; i < req_cnt; i++) {
-        uint64_t fsz = 0;
-        if (adm_store_handle_file_size(h, req_files[i], &fsz) != ADM_OK) { buf_free(&body); return false; }
-        uint8_t *fbuf = (uint8_t *)malloc((size_t)(fsz > 0 ? fsz : 1u));
-        size_t got = 0;
-        if (adm_store_handle_read_file(h, req_files[i], 0u, fbuf, (size_t)fsz, &got) != ADM_OK) {
-            free(fbuf); buf_free(&body); return false;
-        }
-        int64_t fk = (strncmp(req_files[i], "log-", 4u) == 0) ? 1 : 0;
-        body.len = 0;
-        mv_list(&body, 4u);
-        mv_int(&body, fk);
-        mv_str(&body, req_files[i]);
-        mv_bytes(&body, fbuf, got);
-        mv_bool(&body, (i + 1u == req_cnt));
-        free(fbuf);
-        if (!exec_ok(db, 5u, &body, resp, rcap, &rlen, &cur)) { buf_free(&body); return false; }
-    }
-
-    /* 5. OP-OPEN-END (op=6): [new_log_seq, 8-byte salt] */
-    uint8_t nsalt[8];
-    adm_shell_random_bytes(nsalt, sizeof(nsalt));
-    body.len = 0;
-    mv_list(&body, 2u);
-    mv_int(&body, (int64_t)next_log_seq);
-    mv_bytes(&body, nsalt, sizeof(nsalt));
-    if (!exec_ok(db, 6u, &body, resp, rcap, &rlen, &cur)) { buf_free(&body); return false; }
-
-    /* Response: [writable, degraded, target_slot, manifest_bytes, new_log_name, new_log_hdr, obs, fence] */
-    if (!mv_rd_list(&cur, &cnt) || cnt != 8u) { buf_free(&body); return false; }
-    bool w = false, deg = false;
-    int64_t tslot = -1;
-    const uint8_t *mb = NULL, *lname = NULL, *lhdr = NULL;
-    size_t mb_n = 0, lname_n = 0, lhdr_n = 0;
-    if (!mv_rd_bool(&cur, &w) || !mv_rd_bool(&cur, &deg) || !mv_rd_int(&cur, &tslot) ||
-        !mv_rd_bytes_or_str(&cur, 6u, &mb, &mb_n) || !mv_rd_bytes_or_str(&cur, 5u, &lname, &lname_n) ||
-        !mv_rd_bytes_or_str(&cur, 6u, &lhdr, &lhdr_n)) {
-        buf_free(&body); return false;
-    }
-    if (w && tslot >= 0 && mb_n == ADM_ADMN_SLOT_BYTES) {
-        if (adm_store_handle_prepare_mutation(h) != ADM_OK) { buf_free(&body); return false; }
-        char lstr[64];
-        memcpy(lstr, lname, lname_n);
-        lstr[lname_n] = '\0';
-        if (adm_store_handle_write_file(h, lstr, 0u, lhdr, lhdr_n, true) != ADM_OK ||
-            adm_store_handle_flush_file(h, lstr) != ADM_OK) {
-            buf_free(&body); return false;
-        }
-        if (adm_store_handle_write_manifest_slot(h, (int)tslot, mb, mb_n) != ADM_OK) {
-            buf_free(&body); return false;
-        }
-        AdmSlotHeader shdr;
-        if (adm_admn_slot_header(mb, mb_n, &shdr) != ADM_OK) { buf_free(&body); return false; }
-        /* 6. OP-MANIFEST-PUBLISHED (op=68): [gen] */
-        body.len = 0;
-        mv_list(&body, 1u);
-        mv_int(&body, (int64_t)shdr.generation);
-        if (!exec_ok(db, 68u, &body, resp, rcap, &rlen, &cur)) { buf_free(&body); return false; }
-    }
-    buf_free(&body);
     return true;
 }
 
@@ -343,43 +196,22 @@ int main(void) {
 
     AdmConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.root_path = root;
-    cfg.container_path = tmpdir;
+    cfg.root_dir = root;
+    cfg.container_dir = tmpdir;
     AdmShell *sh = NULL;
     CHECK(adm_shell_create(&cfg, &sh) == ADM_OK, "real native shell_create");
     CHECK(adm_db_profile_level(sh) == 1, "real profile_core_native level == 1");
     adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_POWER;
 
-    /* Create a bootstrap handle on the serve loop to run OP-CREATE and obtain real initial files. */
     uint8_t *resp = (uint8_t *)malloc(262144u);
     size_t rlen = 0;
-    Buf body;
+    Buf body, msg;
     buf_init(&body, 4096u);
+    buf_init(&msg, 4096u);
 
-    /* First create a dummy edition via engine OP-CREATE by using a temporary open handle or direct serve_loop.
-     * Here we create a tiny seed DB to get an AdmDb handle, OR call adm_db_create after OP-CREATE! */
-    uint8_t *seed_slot = (uint8_t *)calloc(1u, ADM_ADMN_SLOT_BYTES);
-    memcpy(seed_slot, "ADMN", 4u);
-    adm_put_le32(seed_slot + 4, 1u);
-    adm_put_le64(seed_slot + 8, 1u);
-    seed_slot[16] = ADM_DUR_MODE_FULL;
-    seed_slot[17] = ADM_DUR_CLASS_POWER;
-    adm_put_le64(seed_slot + 20, UINT64_C(8) * 1024u * 1024u);
-    adm_put_le32(seed_slot + ADM_ADMN_SLOT_BYTES - 4u, adm_crc32c(seed_slot, ADM_ADMN_SLOT_BYTES - 4u));
-    uint8_t seed_g[16] = {0}, seed_l[ADM_ADML_HEADER_BYTES] = {0};
-    AdmCreateFiles scf = {seed_g, sizeof(seed_g), seed_l, sizeof(seed_l), seed_slot, ADM_ADMN_SLOT_BYTES};
-    CHECK(adm_db_create(sh, "scratch_boot", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER,
-                        UINT64_C(8) * 1024u * 1024u, &scf) == ADM_OK,
-          "create scratch_boot");
-    free(seed_slot);
-
-    AdmStoreOpenOpts oo = {true, false};
-    AdmDb *cr_db = NULL;
-    CHECK(adm_db_open(sh, "scratch_boot", &oo, &cr_db) == ADM_OK, "open scratch_boot for OP-CREATE");
-
-    /* OP-CREATE (op=1): [tables, schema-ver=1, mode=2, cls=2, heap-budget=8MiB, gc=0, rid=1, salt8, hid=1] */
+    /* Build OP-CREATE (op=1) request and call public adm_db_create directly (no scratch DB!). */
     uint8_t salt1[8];
-    adm_shell_random_bytes(salt1, sizeof(salt1));
+    CHECK(adm_shell_random_bytes(salt1, sizeof(salt1)) == ADM_OK, "random salt");
     mv_list(&body, 9u);
     mv_list(&body, 1u); /* 1 table: items */
       mv_list(&body, 7u);
@@ -404,31 +236,26 @@ int main(void) {
     mv_int(&body, 1);
     mv_bytes(&body, salt1, sizeof(salt1));
     mv_int(&body, 1);
+    finish_admq(&msg, 1u, &body);
 
-    MvCur cur;
-    CHECK(exec_ok(cr_db, 1u, &body, resp, 262144u, &rlen, &cur), "real engine OP-CREATE");
-    uint32_t cnt = 0;
-    const uint8_t *gen_p = NULL, *log1_p = NULL, *m0_p = NULL;
-    size_t gen_n = 0, log1_n = 0, m0_n = 0;
-    CHECK(mv_rd_list(&cur, &cnt) && cnt == 5u &&
-              mv_rd_bytes_or_str(&cur, 6u, &gen_p, &gen_n) &&
-              mv_rd_bytes_or_str(&cur, 6u, &log1_p, &log1_n) &&
-              mv_rd_bytes_or_str(&cur, 6u, &m0_p, &m0_n),
-          "decode OP-CREATE initial files");
+    CHECK(adm_db_create(sh, "real_e2e_db", ADM_DUR_MODE_FULL, UINT64_C(8) * 1024u * 1024u,
+                        msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+          "public adm_db_create executes OP-CREATE + S4 storage");
+    CHECK(rlen >= ADM_ADMP_MIN_BYTES, "adm_db_create returned ADMR response");
+    CHECK(adm_shell_reserved_slots(sh) == 0u && adm_shell_reserved_bytes(sh) == 0u,
+          "adm_db_create released reservations");
 
-    AdmCreateFiles real_cf = {gen_p, gen_n, log1_p, log1_n, m0_p, m0_n};
-    CHECK(adm_db_create(sh, "real_e2e_db", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER,
-                        UINT64_C(8) * 1024u * 1024u, &real_cf) == ADM_OK,
-          "S4 create real_e2e_db");
-    CHECK(adm_db_close(cr_db) == ADM_OK, "close scratch_boot");
-    CHECK(adm_db_destroy(sh, "scratch_boot") == ADM_OK, "destroy scratch_boot");
+    /* Open real_e2e_db via public adm_db_open ONLY (no manual handshake!). */
+    AdmDbHandle *db = NULL;
+    int32_t writable = 0, degraded = 0;
+    CHECK(adm_db_open(sh, "real_e2e_db", 1, &db, &writable, &degraded) == ADM_OK,
+          "public adm_db_open completes full recovery internally");
+    CHECK(db != NULL && writable == 1 && degraded == 0, "opened handle is writable and not degraded");
 
-    /* Open real_e2e_db -> run handshake -> OP-WRITE -> append/flush -> OP-PERSISTED/OP-FLUSHED -> OP-GET. */
-    AdmDb *db = NULL;
-    CHECK(adm_db_open(sh, "real_e2e_db", &oo, &db) == ADM_OK, "open real_e2e_db");
-    CHECK(run_open_handshake(db, 2u, resp, 262144u), "open handshake #1 (log-2.adml)");
+    /* Shell destruction MUST fail with ADM_ERR_LOCKED while db is still open (M3). */
+    CHECK(adm_shell_destroy(sh) == ADM_ERR_LOCKED, "adm_shell_destroy rejects while DB open");
 
-    /* OP-WRITE (op=16): [[[1(insert), tid=1, [pk=42, [42, "hello-native-core"]]]], free=100MiB] */
+    /* Immediately issue OP-WRITE (op=16): [[[1(insert), tid=1, [pk=42, [42, "hello-native-core"]]]], free=100MiB] */
     body.len = 0;
     mv_list(&body, 2u);
     mv_list(&body, 1u);
@@ -441,7 +268,10 @@ int main(void) {
           mv_int(&body, 42);
           mv_str(&body, "hello-native-core");
     mv_int(&body, INT64_C(100) * 1024 * 1024);
-    CHECK(exec_ok(db, 16u, &body, resp, 262144u, &rlen, &cur), "real engine OP-WRITE");
+
+    MvCur cur;
+    uint32_t cnt = 0;
+    CHECK(exec_ok(db, 16u, &body, resp, 262144u, &rlen, &cur), "real engine OP-WRITE immediately after adm_db_open");
 
     int64_t lsn = 0;
     const uint8_t *frame_p = NULL;
@@ -450,7 +280,7 @@ int main(void) {
               mv_rd_bytes_or_str(&cur, 6u, &frame_p, &frame_n) && lsn >= 1 && frame_n > 0u,
           "decode OP-WRITE lsn & frame");
 
-    /* Append frame to log-2.adml and flush! */
+    /* Append frame to log-2.adml (active log after open #1) and flush! */
     AdmStoreHandle *dh = adm_db_store_handle(db);
     uint64_t fl_lsn = 0;
     CHECK(adm_store_handle_append_log(dh, 2u, (uint64_t)lsn, frame_p, frame_n) == ADM_OK, "append log-2");
@@ -461,23 +291,35 @@ int main(void) {
     CHECK(exec_ok(db, 64u, &body, resp, 262144u, &rlen, &cur), "real engine OP-PERSISTED");
     CHECK(exec_ok(db, 65u, &body, resp, 262144u, &rlen, &cur), "real engine OP-FLUSHED");
 
-    /* OP-GET (op=18): [tid=1, pk=42]. */
+    /* Test undersized response buffer on OP-GET -> CAPACITY_EXCEEDED -> adm_db_read_response drains cleanly! */
     body.len = 0; mv_list(&body, 2u); mv_int(&body, 1); mv_int(&body, 42);
-    CHECK(exec_ok(db, 18u, &body, resp, 262144u, &rlen, &cur), "real engine OP-GET #1");
+    finish_admq(&msg, 18u, &body);
+    uint8_t tiny[8];
+    size_t need_len = 0;
+    CHECK(adm_db_exec_raw(db, msg.data, msg.len, tiny, sizeof(tiny), &need_len) == ADM_ERR_CAPACITY_EXCEEDED &&
+              need_len >= ADM_ADMP_MIN_BYTES,
+          "undersized resp_cap returns CAPACITY_EXCEEDED with exact needed length");
+    size_t drained_len = 0;
+    CHECK(adm_db_read_response(db, resp, 262144u, &drained_len) == ADM_OK && drained_len == need_len,
+          "adm_db_read_response drains pending response cleanly without wedging slot");
+    uint32_t st_code = 999u;
     bool found = false;
-    CHECK(mv_rd_list(&cur, &cnt) && cnt == 2u && mv_rd_bool(&cur, &found) && found, "row 42 visible before close");
+    CHECK(admr_header_ok(resp, drained_len, &st_code, &cur) && st_code == 0u &&
+              mv_rd_list(&cur, &cnt) && cnt == 2u && mv_rd_bool(&cur, &found) && found,
+          "row 42 decoded from drained response");
 
-    /* Close and reopen real_e2e_db from disk! */
+    /* Close and reopen real_e2e_db from disk via public adm_db_open ONLY! */
     CHECK(adm_db_close(db) == ADM_OK, "close real_e2e_db");
     db = NULL;
-    CHECK(adm_db_open(sh, "real_e2e_db", &oo, &db) == ADM_OK, "reopen real_e2e_db");
-    CHECK(run_open_handshake(db, 3u, resp, 262144u), "open handshake #2 (replay log-2 -> log-3)");
+    CHECK(adm_db_open(sh, "real_e2e_db", 1, &db, &writable, &degraded) == ADM_OK,
+          "reopen real_e2e_db completes log-2 replay internally");
+    CHECK(writable == 1 && degraded == 0, "reopened handle writable");
 
     body.len = 0; mv_list(&body, 2u); mv_int(&body, 1); mv_int(&body, 42);
     CHECK(exec_ok(db, 18u, &body, resp, 262144u, &rlen, &cur), "real engine OP-GET #2 after reopen");
     found = false;
     CHECK(mv_rd_list(&cur, &cnt) && cnt == 2u && mv_rd_bool(&cur, &found) && found,
-          "row 42 survived close & reopen");
+          "row 42 survived close & public adm_db_open reopen");
     CHECK(adm_db_close(db) == ADM_OK, "close reopened real_e2e_db");
 
     /* Part B: Real multi-process fork() / kill(SIGKILL) cross-process flock exclusion & crash recovery! */
@@ -485,7 +327,6 @@ int main(void) {
     CHECK(pipe(pfd) == 0, "pipe for fork sync");
     pid_t pid = fork();
     if (pid == 0) {
-        /* Child process: open real_e2e_db directly via AdmStore (acquires OS flock), notify parent, block. */
         close(pfd[0]);
         AdmStore child_st;
         if (adm_store_init(&child_st, root, tmpdir) != ADM_OK) _exit(2);
@@ -506,27 +347,31 @@ int main(void) {
     close(pfd[0]);
 
     /* Parent MUST receive ADM_ERR_LOCKED while child holds flock! */
-    AdmDb *locked_db = NULL;
-    CHECK(adm_db_open(sh, "real_e2e_db", &oo, &locked_db) == ADM_ERR_LOCKED,
+    AdmDbHandle *locked_db = NULL;
+    CHECK(adm_db_open(sh, "real_e2e_db", 1, &locked_db, &writable, &degraded) == ADM_ERR_LOCKED,
           "cross-process flock blocks parent open with ADM_ERR_LOCKED");
 
-    /* SIGKILL child -> kernel releases flock -> parent opens & recovers cleanly! */
+    /* SIGKILL child -> kernel releases flock -> parent opens & recovers cleanly via public adm_db_open! */
     CHECK(kill(pid, SIGKILL) == 0, "SIGKILL child");
     int wstatus = 0;
     CHECK(waitpid(pid, &wstatus, 0) == pid && WIFSIGNALED(wstatus) && WTERMSIG(wstatus) == SIGKILL,
           "child killed by SIGKILL");
 
-    CHECK(adm_db_open(sh, "real_e2e_db", &oo, &db) == ADM_OK, "parent opens after SIGKILL");
-    CHECK(run_open_handshake(db, 4u, resp, 262144u), "open handshake #3 after SIGKILL");
+    CHECK(adm_db_open(sh, "real_e2e_db", 1, &db, &writable, &degraded) == ADM_OK,
+          "parent opens & recovers after SIGKILL");
+    body.len = 0; mv_list(&body, 2u); mv_int(&body, 1); mv_int(&body, 42);
+    CHECK(exec_ok(db, 18u, &body, resp, 262144u, &rlen, &cur), "row 42 readable after SIGKILL recovery");
     CHECK(adm_db_close(db) == ADM_OK, "close after SIGKILL recovery");
 
     /* Destroy real_e2e_db -> subsequent open returns ADM_ERR_NOT_FOUND. */
     CHECK(adm_db_destroy(sh, "real_e2e_db") == ADM_OK, "destroy real_e2e_db");
-    CHECK(adm_db_open(sh, "real_e2e_db", &oo, &db) == ADM_ERR_NOT_FOUND, "open after destroy -> NOT_FOUND");
+    CHECK(adm_db_open(sh, "real_e2e_db", 1, &db, &writable, &degraded) == ADM_ERR_NOT_FOUND,
+          "open after destroy -> NOT_FOUND");
 
     buf_free(&body);
+    buf_free(&msg);
     free(resp);
-    adm_shell_destroy(sh);
+    CHECK(adm_shell_destroy(sh) == ADM_OK, "adm_shell_destroy ok after all DBs closed");
     rm_rf_dir(tmpdir);
 
     if (g_fails != 0) {
