@@ -947,7 +947,8 @@
 ;; Target descriptor for section 6.5 release object audits.
 (struct AuditTgt (tag str) (triple str) (extra (list str)) (is-elf bool) (is-a64 bool))
 
-;; Build a valid 18-symbol stub C source for single-mutation negative controls.
+;; Build a valid 18-symbol stub C source for single-mutation negative controls; `alias-entry` retargets the planar
+;; `process` symbol to the interleaved body (the section 6.5 entry-binding fixture).
 (def- stub18-c ((extra-decls str) (process-vis str) (process-body str) (alias-entry bool)) -> str
   (cat "#include <stdint.h>\n" extra-decls
        "#define H __attribute__((visibility(\"hidden\")))\n"
@@ -957,9 +958,7 @@
        "H uint32_t neg_slab_align(void) { return 128u; }\n"
        "H uint32_t neg_max_frames(void) { return 64u; }\n"
        "H uint32_t neg_channels_in(void) { return 1u; }\n"
-       (if alias-entry
-         "H uint32_t neg_channels_out(void) __attribute__((alias(\"neg_channels_in\")));\n"
-         "H uint32_t neg_channels_out(void) { return 1u; }\n")
+       "H uint32_t neg_channels_out(void) { return 1u; }\n"
        "H uint32_t neg_latency_frames(void) { return 0u; }\n"
        "H uint32_t neg_ring_capacity(void) { return 16u; }\n"
        "H int32_t neg_init(void *s, uint32_t r) { (void)s; (void)r; return 0; }\n"
@@ -969,7 +968,9 @@
        "H int32_t neg_prefault(const void *s) { (void)s; return 0; }\n"
        "H int32_t neg_position(const void *s, uint32_t *p) { (void)s; (void)p; return 0; }\n"
        "H int32_t neg_ring_push_n(void *s, const void *e, uint32_t n) { (void)s; (void)e; (void)n; return 0; }\n"
-       process-vis " int32_t neg_process(void *s, const float *const *i, float *const *o, uint32_t f) { (void)s; (void)i; (void)o; (void)f; " process-body " }\n"
+       (if alias-entry
+         "H int32_t neg_process(void *s, const float *const *i, float *const *o, uint32_t f) __attribute__((alias(\"neg_process_interleaved\")));\n"
+         (cat process-vis " int32_t neg_process(void *s, const float *const *i, float *const *o, uint32_t f) { (void)s; (void)i; (void)o; (void)f; " process-body " }\n"))
        "H int32_t neg_process_interleaved(void *s, const float *i, float *o, uint32_t f) { (void)s; (void)i; (void)o; (void)f; return 0; }\n"))
 
 ;; Run 9 non-vacuous single-mutation negative controls verifying each audit rejects for its exact reason.

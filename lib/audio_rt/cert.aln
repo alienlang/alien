@@ -553,12 +553,21 @@
   ;; `open AlienPrelude`, `section ExtractedProofs`, `variable [AValModel]`, `end ExtractedProofs` lines which
   ;; are checked verbatim by helper-layout-violations).
   (def- helpers-forbidden-tokens () -> (list str)
-    (list "import" "axiom" "sorry" "admit" "native_decide" "implemented_by" "extern" "unsafe" "opaque"
+    (list "import" "axiom" "sorry" "sorryAx" "admit" "native_decide" "implemented_by" "extern" "unsafe" "opaque"
           "set_option" "macro" "syntax" "elab" "notation" "attribute" "instance" "private" "protected"
-          "noncomputable" "abbrev" "lemma" "example" "partial" "mutual" "export" "universe"
-          "include" "omit" "class" "public" "nonrec" "meta" "local" "scoped" "deriving" "infix"
-          "infixl" "infixr" "prefix" "postfix" "macro_rules" "elab_rules" "declare_syntax_cat" "run_cmd"
-          "run_meta" "run_elab" "simproc" "dsimproc" "initialize" "builtin_initialize" "opaque_def"))
+          "noncomputable" "abbrev" "lemma" "example" "partial" "mutual" "export" "universe" "include" "omit"
+          "class" "public" "nonrec" "meta" "local" "scoped" "deriving" "infix" "infixl" "infixr" "prefix"
+          "postfix" "macro_rules" "elab_rules" "declare_syntax_cat" "run_cmd" "run_meta" "run_elab" "simproc"
+          "dsimproc" "initialize" "builtin_initialize" "opaque_def" "coinductive" "unif_hint"
+          "with_weak_namespace" "end_local_scope" "seal" "unseal" "init_quot" "aux_def" "reprove" "add_decl_doc"
+          "gen_injective_theorems" "unlock_limits" "declare_bitwise_int_theorems" "declare_bitwise_uint_theorems"
+          "declare_decidable_int_quantifiers" "declare_decidable_uint_quantifiers" "declare_int_theorems"
+          "declare_uint_theorems" "simproc_pattern" "builtin_simproc_pattern" "cbv_simproc_pattern"
+          "builtin_cbv_simproc_pattern" "grind_pattern" "grind_annotated" "init_grind_norm" "reset_grind_attrs"
+          "norm_cast_add_elim" "register_sym_simp" "register_sym_dsimp" "register_tactic_tag" "register_try"
+          "register_try?" "register_try?_tactic" "tactic_extension" "register_error_explanation"
+          "set_library_suggestions" "assert_not_exists" "assert_not_imported" "deprecated_module"
+          "deprecated_syntax" "docs_to_verso" "recommended_spelling" "xa_glued_comment_opener"))
 
   ;; Allowlisted non-declaration structural lines permitted inside AdspHelpers proof body.
   (def- helper-allowed-line-p ((line str)) -> bool
@@ -567,12 +576,10 @@
         (equal line "variable [AValModel]")
         (equal line "end ExtractedProofs")))
 
-  ;; True when a non-allowlisted line contains a scope/binder word anywhere (`variable`, `open`, `section`,
+  ;; True when a non-allowlisted line contains a scope/binder token anywhere (`variable`, `open`, `section`,
   ;; `namespace`, `end`).
   (def- helper-scope-word-p ((line str)) -> bool
-    (or (contains-word-from line "variable" 0) (contains-word-from line "open" 0)
-        (contains-word-from line "section" 0) (contains-word-from line "namespace" 0)
-        (contains-word-from line "end" 0)))
+    (not (equal (first-word-in (code-tokens line) (list "variable" "open" "section" "namespace" "end")) "")))
 
   ;; Validate every line strictly between `namespace AdspHelpers` and `end AdspHelpers` in the proof tail.
   (def- helper-layout-violations ((lines (list str)) (acc (list str))) -> (list str)
@@ -584,6 +591,9 @@
        (helper-layout-violations (cdr lines) (cons (cat "unexpected top-level line: " (car lines)) acc)))
       ((hidden-decl-p (car lines))
        (helper-layout-violations (cdr lines) (cons (cat "an indented declaration: " (trim-left (car lines))) acc)))
+      ((not (equal (first-word-in (code-tokens (after-decl-keyword (car lines))) (decl-keywords)) ""))
+       (helper-layout-violations (cdr lines)
+                                 (cons (cat "a declaration keyword that does not start a line: " (trim-left (car lines))) acc)))
       ((helper-scope-word-p (car lines))
        (helper-layout-violations (cdr lines) (cons (cat "forbidden scope/binder word in: " (trim-left (car lines))) acc)))
       (t (helper-layout-violations (cdr lines) acc))))
@@ -653,15 +663,17 @@
                          (list "extracted VOICE_ALLOC region differs from fresh alien-lean output")))
                 (blines (code-lines body))
                 (bcode (join-code blines ""))
+                (bcode-toks (code-tokens bcode))
                 (bne (nonblank blines nil))
+                (binner-toks (code-tokens (join-code (inner bne) "")))
                 (v-bdepth (if (fx= (final-depth (split-lines body) 0) 0) nil
                             (list "unterminated block comment in proof body")))
                 (v-bns (if (and (not (null bne)) (equal (car bne) "namespace AdspHelpers")
                                 (equal (car (reverse bne)) "end AdspHelpers")
-                                (not (contains-word-from (join-code (inner bne) "") "namespace" 0)))
+                                (null (member "namespace" binner-toks)))
                          nil (list "proof body must be one 'namespace AdspHelpers' ... 'end AdspHelpers' block")))
                 (v-blayout (helper-layout-violations (inner bne) nil))
-                (v-btoks (token-violations bcode (helpers-forbidden-tokens) nil))
+                (v-btoks (token-violations bcode-toks (helpers-forbidden-tokens) nil))
                 (v-bchars (char-violations bcode (forbidden-chars) nil))
                 (tlines (nonblank (code-lines tail) nil))
                 (want-ax (helpers-axioms-lines (cert-theorem-names body) nil))
