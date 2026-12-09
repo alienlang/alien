@@ -1,0 +1,401 @@
+;;; tests/media/w5_admission_test.aln -- Wave 5 PNG/pipeline/media_par/H1/H3 admission
+;;; boundary tests (bound - 1 rejected, bound accepted), shared rem_work preflight tests,
+;;; fail-closed unsupported-budget, EXIF orientation 6, and media_image normalization.
+;;; Run: build/alien --strict-types --caps io,fs --lib-dir lib --file tests/media/w5_admission_test.aln --run main
+
+(import result :as res)
+(import image :as img)
+(import png :as png)
+(import png_zlib :as pz)
+(import bmp :as bmp)
+(import gif :as gif)
+(import webp_lossless :as webp)
+(import media_frame :as mf)
+(import media_yuv :as myuv)
+(import media_lut :as mlut)
+(import media_resize :as mres)
+(import media_filter :as mfilt)
+(import media_pipeline :as mp)
+(import media_par :as mpar)
+(import media_image :as mi)
+(import media_decode :as md)
+
+;; Helper asserting a boolean condition, appending error label on failure.
+(def- chk ((ok bool) (msg str) (errs (list str))) -> (list str)
+  (if ok errs (cons msg errs)))
+
+;; Helper asserting Result is Err with exact message.
+(def- err-eq? ((r (res/Result a str)) (want str)) -> bool
+  (and (res/err-p r) (equal (res/err-err r) want)))
+
+;; Freezes 1 or 2 u8-vec buffers into (vec u8-vec).
+(def- u8v1 ((a u8-vec)) -> (vec u8-vec) (vec a))
+(def- u8v2 ((a u8-vec) (b u8-vec)) -> (vec u8-vec) (vec a b))
+
+;; Encodes big-endian u32 into 4-byte string.
+(def- u32be-str ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 24) 255))
+       (bytes-byte (fxand (fxshr v 16) 255))
+       (bytes-byte (fxand (fxshr v 8) 255))
+       (bytes-byte (fxand v 255))))
+
+;; Encodes big-endian u16 into 2-byte string.
+(def- u16be-str ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+;; Builds a valid PNG chunk (type 4 bytes + data + real IEEE CRC-32).
+(def- mk-chunk ((ctype str) (payload str)) -> str
+  (let* ((body (cat ctype payload))
+         (crc (pz/crc32-range 0 body 0 (len body))))
+    (cat (u32be-str (len payload)) body (u32be-str crc))))
+
+;; Standard 8-byte PNG signature.
+(def- png-sig () -> str
+  (cat (bytes-byte 137) "PNG" (bytes-byte 13) (bytes-byte 10) (bytes-byte 26) (bytes-byte 10)))
+
+;; Builds a 13-byte IHDR payload.
+(def- mk-ihdr ((w i64) (h i64) (bd i64) (ct i64) (im i64)) -> str
+  (cat (u32be-str w) (u32be-str h) (bytes-byte bd) (bytes-byte ct)
+       (bytes-byte 0) (bytes-byte 0) (bytes-byte im)))
+
+;; Repeats string s k times.
+(def- rep-str ((s str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0)
+    (strbuf-to-str sb)
+    (rep-str s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; Decodes lowercase hex string into raw bytes.
+(def- hex-val ((b i64)) -> i64
+  (if (fx<= b 57) (fx- b 48) (fx- b 87)))
+
+;; Unhex loop.
+(def- unhex-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((v (fxor (fxshl (hex-val (byte s i)) 4) (hex-val (byte s (fx+ i 1))))))
+      (unhex-go s (fx+ i 2) n (strbuf-push-byte! sb v)))))
+
+;; Unhexes a hex string.
+(def- unhex ((s str)) -> str
+  (unhex-go s 0 (len s) (strbuf-new (fxshr (len s) 1))))
+
+;; Builds a real valid 1-component baseline JPEG with EXIF APP1 orientation=6 and arbitrary (w, h).
+;; All 8x8 blocks have DC=0 (1-bit code 0) and AC=EOB (1-bit code 0), so each MCU is 2 zero bits!
+(def- mk-exif6-jpeg ((w i64) (h i64)) -> str
+  (let* ((app1 (unhex "ffe1002245786966000049492a0008000000010012010300010000000600000000000000"))
+         (dqt (cat (unhex "ffdb004300") (rep-str (bytes-byte 1) 64 (strbuf-new 64))))
+         ;; 1-symbol DC table (0 -> code '0') and 1-symbol AC table (0=EOB -> code '0')
+         (dht-dc (unhex "ffc40014000100000000000000000000000000000000"))
+         (dht-ac (unhex "ffc40014100100000000000000000000000000000000"))
+         (sof (cat (unhex "ffc0000b08") (u16be-str h) (u16be-str w) (unhex "01011100")))
+         (sos (unhex "ffda0008010100003f00"))
+         (bx (fxshr (fx+ w 7) 3))
+         (by (fxshr (fx+ h 7) 3))
+         (nbytes (fxshr (fx+ (fxshl (fx* bx by) 1) 7) 3))
+         (ent (rep-str (bytes-byte 0) nbytes (strbuf-new nbytes))))
+    (cat (unhex "ffd8") app1 dqt dht-dc dht-ac sof sos ent (unhex "ffd9"))))
+
+;; ---------------------------------------------------------------------------
+;; 1. PNG admission boundaries (bound - 1 rejected, bound accepted) & edge cases
+;; ---------------------------------------------------------------------------
+
+;; Tests PNG admission bounds, zero-length tRNS, missing/empty IDAT, hard caps, and strip budgets.
+(def- test-png-admission ((errs (list str))) -> (list str)
+  (let* ((ml-def (md/media-default-limits))
+         (fl-def (mf/frame-default-limits))
+         ;; 1) Tiny valid 4x4 RGBA PNG: exact bound - 1 rejected, bound accepted
+         (e0
+          (match (img/image-make 4 4 4 8 (u8-vec-make 64 123))
+            ((res/Err _) (chk nil "png-4x4-im" errs))
+            ((res/Ok im)
+             (match (png/png-encode im)
+               ((res/Err _) (chk nil "png-4x4-enc" errs))
+               ((res/Ok pdata)
+                (match (md/png-admit-budget pdata ml-def)
+                  ((res/Err msg) (chk nil (cat "png-4x4-admit:" msg) errs))
+                  ((res/Ok bud)
+                   (let* ((wb (md/pngbudget-working-bytes bud))
+                          ;; Note: decode-image adds 16 sniff work units to W_png!
+                          (wk (fx+ (md/pngbudget-work bud) 16))
+                          (m-ok (md/media-limits 67108864 fl-def (mf/pipeline-limits wb wk)))
+                          (m-wb1 (md/media-limits 67108864 fl-def (mf/pipeline-limits (fx- wb 1) wk)))
+                          (m-wk1 (md/media-limits 67108864 fl-def (mf/pipeline-limits wb (fx- wk 1))))
+                          (m-in1 (md/media-limits (fx- (len pdata) 1) fl-def (mf/pipeline-limits wb wk)))
+                          (m-z0 (md/media-limits 67108864 fl-def (mf/pipeline-limits wb 0)))
+                          ;; Chunk preflight work limit: 16 sniff + 8 sig + 32 IHDR = 56; 55 aborts during preflight!
+                          (m-pf (md/media-limits 67108864 fl-def (mf/pipeline-limits wb 55))))
+                     (chk (and (res/ok-p (md/decode-image pdata m-ok))
+                               (err-eq? (md/decode-image pdata m-wb1) "media: PNG working bytes exceed limit")
+                               (err-eq? (md/decode-image pdata m-wk1) "media: PNG work exceeds limit")
+                               (err-eq? (md/decode-image pdata m-in1) "media: input exceeds limit")
+                               (err-eq? (md/decode-image pdata m-z0) "media: work limit exceeded during admission")
+                               (err-eq? (md/decode-image pdata m-pf) "media: work limit exceeded during admission"))
+                          "png-exact-boundaries" errs)))))))))
+         ;; 2) Missing IDAT -> "png: missing IDAT chunk"; all-empty IDAT -> "png: empty IDAT stream"
+         (png-no-idat (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 2 0)) (mk-chunk "IEND" "")))
+         (png-empty-idat (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 2 0))
+                              (mk-chunk "IDAT" "") (mk-chunk "IDAT" "") (mk-chunk "IEND" "")))
+         (e1 (chk (and (err-eq? (md/png-admit-budget png-no-idat ml-def) "png: missing IDAT chunk")
+                       (err-eq? (md/png-admit-budget png-empty-idat ml-def) "png: empty IDAT stream"))
+                  "png-missing-and-empty-idat" e0))
+         ;; 3) Hard width ceiling 1,048,577x1 rejected in standalone png-admit-budget
+         (png-wide (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1048577 1 8 0 0))
+                        (mk-chunk "IDAT" "x") (mk-chunk "IEND" "")))
+         (e2 (chk (res/err-p (md/png-admit-budget png-wide ml-def)) "png-hard-width-reject" e1))
+         ;; 4) 1x1 indexed PNG with zero-length tRNS accepted at flim.max-bytes = 3 (out-ch = 3, NOT 4!)
+         (z1x1 (unhex "78016360000000020001"))
+         (png-idx-ztrns (cat (png-sig)
+                             (mk-chunk "IHDR" (mk-ihdr 1 1 8 3 0))
+                             (mk-chunk "PLTE" (cat (bytes-byte 10) (bytes-byte 20) (bytes-byte 30)))
+                             (mk-chunk "tRNS" "")
+                             (mk-chunk "IDAT" z1x1)
+                             (mk-chunk "IEND" "")))
+         (ml-3b (md/media-limits 4096 (mf/frame-limits 16 16 16 3) (mf/pipeline-default-limits)))
+         (e3
+          (match (md/decode-image png-idx-ztrns ml-3b)
+            ((res/Err msg) (chk nil (cat "png-zero-trns-3b:" msg) e2))
+            ((res/Ok f)
+             (chk (and (eq (mf/frame-format f) 'rgb8)
+                       (fx= (u8-vec-ref (mf/frame-buffer f 0) 0) 10)
+                       (fx= (u8-vec-ref (mf/frame-buffer f 0) 1) 20)
+                       (fx= (u8-vec-ref (mf/frame-buffer f 0) 2) 30))
+                  "png-zero-trns-rgb8-3b" e2))))
+         ;; 5) 1x1 gray-alpha PNG rejected at flim.max-bytes = 2 before RGBA8 (4-byte) normalization
+         (z-ga (unhex "7801636010010000120004"))
+         (png-ga1x1 (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 4 0))
+                         (mk-chunk "IDAT" z-ga) (mk-chunk "IEND" "")))
+         (ml-2b (md/media-limits 4096 (mf/frame-limits 16 16 16 2) (mf/pipeline-default-limits)))
+         (e4 (chk (and (res/err-p (md/decode-image png-ga1x1 ml-2b))
+                       (res/err-p (md/decode-image-raster-limits-only png-ga1x1 ml-2b)))
+                  "png-ga-pre-norm-reject-2b" e3))
+         ;; 6) Standalone strip-stored + Adam7-strip png-admit-budget route checks (metadata-only, zero 256 MiB alloc!)
+         (png-strip-p (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 8192 8193 8 6 0))
+                           (mk-chunk "IDAT" "x") (mk-chunk "IEND" "")))
+         (png-strip-a7 (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 8192 8193 8 6 1))
+                            (mk-chunk "IDAT" "x") (mk-chunk "IEND" "")))
+         (e5
+          (match (md/png-admit-budget png-strip-p ml-def)
+            ((res/Err msg) (chk nil (cat "png-strip-plain:" msg) e4))
+            ((res/Ok bp)
+             (match (md/png-admit-budget png-strip-a7 ml-def)
+               ((res/Err msg) (chk nil (cat "png-strip-a7:" msg) e4))
+               ((res/Ok ba)
+                (chk (and (fx> (md/pngbudget-working-bytes bp) 268435456)
+                          (fx> (md/pngbudget-working-bytes ba) (md/pngbudget-working-bytes bp)))
+                     "png-strip-and-a7-strip-budgets" e4)))))))
+    e5))
+
+;; ---------------------------------------------------------------------------
+;; 2. Pipeline, media_par, and shared rem_work cross-phase admission boundaries
+;; ---------------------------------------------------------------------------
+
+;; Tests serial, banded, and stock-parallel admission bounds, 1 MiB cap, and rem_work preflight.
+(def- test-pipeline-admission ((errs (list str))) -> (list str)
+  (let* ((fl (mf/frame-default-limits))
+         (pl-big (mf/pipeline-default-limits))
+         ;; 1) Tiny 1x4 RGBA media_par B=4 direct-pool small-leaf transfer: exact bound-1 vs bound
+         (e0
+          (match (mf/frame-make-packed 1 4 'rgba8 (u8-vec-make 16 80) fl)
+            ((res/Err _) (chk nil "par-1x4-src" errs))
+            ((res/Ok f14)
+             (let ((sp (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601)
+                                     (res/None) (list (mfilt/FilterBrightness 5)) (mp/NoResize))))
+               (match (mp/pipeline-admit f14 sp 4 t fl pl-big)
+                 ((res/Err msg) (chk nil (cat "par-1x4-admit:" msg) errs))
+                 ((res/Ok plan)
+                  (let* ((wb (mp/pipeplan-working-bytes plan))
+                         (wk (mp/pipeplan-work plan))
+                         (pl-ok (mf/pipeline-limits wb wk))
+                         (pl-wb1 (mf/pipeline-limits (fx- wb 1) wk))
+                         (pl-wk1 (mf/pipeline-limits wb (fx- wk 1))))
+                    (chk (and (res/ok-p (mpar/par-run-bands f14 sp 4 fl pl-ok))
+                              (err-eq? (mpar/par-run-bands f14 sp 4 fl pl-wb1)
+                                       "media: pipeline working bytes exceed limit")
+                              (err-eq? (mpar/par-run-bands f14 sp 4 fl pl-wk1)
+                                       "media: pipeline work exceeds limit"))
+                         "par-1x4-exact-bounds" errs))))))))
+         ;; 2) 128x576 RGBA media_par B=4 transfer-work boundary (exact bound-1 vs bound)
+         (e1
+          (match (mf/frame-make-packed 128 576 'rgba8 (u8-vec-make (fx* 128 (fx* 576 4)) 40) fl)
+            ((res/Err _) (chk nil "par-128x576-src" e0))
+            ((res/Ok f576)
+             (let ((sp (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601)
+                                     (res/None) nil (mp/NoResize))))
+               (match (mp/pipeline-admit f576 sp 4 t fl pl-big)
+                 ((res/Err msg) (chk nil (cat "par-576-admit:" msg) e0))
+                 ((res/Ok plan)
+                  (let* ((wb (mp/pipeplan-working-bytes plan))
+                         (wk (mp/pipeplan-work plan)))
+                    (chk (and (res/ok-p (mpar/par-run-bands f576 sp 4 fl (mf/pipeline-limits wb wk)))
+                              (res/err-p (mpar/par-run-bands f576 sp 4 fl (mf/pipeline-limits (fx- wb 1) wk)))
+                              (res/err-p (mpar/par-run-bands f576 sp 4 fl (mf/pipeline-limits wb (fx- wk 1)))))
+                         "par-128x576-exact-bounds" e0))))))))
+         ;; 3) 1x1 no-resize + 65-point LUT B_shared boundary (exact bound-1 vs bound)
+         (e2
+          (match (mlut/lut-identity 65)
+            ((res/Err _) (chk nil "lut65-mk" e1))
+            ((res/Ok lut65)
+             (match (mf/frame-make-packed 1 1 'rgba8 (u8-vec-make 4 99) fl)
+               ((res/Err _) (chk nil "lut65-1x1-src" e1))
+               ((res/Ok f1)
+                (let ((sp (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601)
+                                        (res/Some lut65) nil (mp/NoResize))))
+                  (match (mp/pipeline-admit f1 sp 1 nil fl pl-big)
+                    ((res/Err msg) (chk nil (cat "lut65-admit:" msg) e1))
+                    ((res/Ok plan)
+                     (let* ((wb (mp/pipeplan-working-bytes plan))
+                            (wk (mp/pipeplan-work plan)))
+                       (chk (and (fx> wb 3295500)
+                                 (res/ok-p (mp/pipeline-run f1 sp fl (mf/pipeline-limits wb wk)))
+                                 (res/err-p (mp/pipeline-run f1 sp fl (mf/pipeline-limits (fx- wb 1) wk))))
+                            "lut65-b-shared-boundary" e1))))))))))
+         ;; 4) media_par 1 MiB transfer cap: cap_align(band_out_bytes) >= 1,048,576 rejected,
+         ;;    cap_align(band_out_bytes) <= 1,048,512 accepted!
+         ;;    4096x64 RGBA B=1 -> 1,048,576 raw -> cap_align = 1,048,640 >= 1,048,576 -> REJECT!
+         ;;    4096x63 RGBA B=1 -> 1,032,192 raw -> cap_align = 1,032,256 < 1,048,576 -> ACCEPT!
+         (e3
+          (match (mf/frame-make-packed 4096 64 'rgba8 (u8-vec-make (fx* 4096 (fx* 64 4)) 10) fl)
+            ((res/Err _) (chk nil "par-1m-big-src" e2))
+            ((res/Ok fbig)
+             (match (mf/frame-make-packed 4096 63 'rgba8 (u8-vec-make (fx* 4096 (fx* 63 4)) 10) fl)
+               ((res/Err _) (chk nil "par-1m-ok-src" e2))
+               ((res/Ok fok)
+                (let ((sp (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601)
+                                        (res/None) nil (mp/NoResize))))
+                  (chk (and (err-eq? (mpar/par-run-bands fbig sp 1 fl pl-big)
+                                     "media: parallel band output exceeds 1 MiB transfer cap; use serial media_pipeline")
+                            (res/ok-p (mpar/par-run-bands fok sp 1 fl pl-big)))
+                       "par-1mib-transfer-cap" e2)))))))
+         ;; 5) Shared rem_work cross-phase preflight: 3 stages (48 work) + 10 bands (80 work) = 128 preflight.
+         ;;    With max-work = 80: stage walk spends 48 (leaves 32), band-span walk aborts at band 4!
+         (e4
+          (match (mf/frame-make-packed 4 20 'rgba8 (u8-vec-make (fx* 4 (fx* 20 4)) 55) fl)
+            ((res/Err _) (chk nil "remw-src" e3))
+            ((res/Ok f20)
+             (let ((sp (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601)
+                                     (res/None)
+                                     (list (mfilt/FilterBrightness 1)
+                                           (mfilt/FilterContrast 256)
+                                           (mfilt/FilterSaturation 256))
+                                     (mp/DoResize 4 10 (mres/ResizeArea)))))
+               (chk (err-eq? (mp/pipeline-admit f20 sp 10 nil fl (mf/pipeline-limits 1048576 80))
+                             "media: work limit exceeded during admission")
+                    "shared-rem-work-cross-phase" e3))))))
+    e4))
+
+;; ---------------------------------------------------------------------------
+;; 3. H1 fail-closed / raster-limits-only / EXIF orientation 6 / H3 thumbnail
+;; ---------------------------------------------------------------------------
+
+;; Tests H1 decode-image fail-closed, EXIF ori=6 (4000x3000), media_image, and H3 thumbnail combined budgets.
+(def- test-h1-and-h3 ((errs (list str))) -> (list str)
+  (let* ((ml-def (md/media-default-limits))
+         (fl-def (mf/frame-default-limits))
+         ;; Build tiny valid BMP, GIF, VP8L, and JPEG inputs
+         (bmp-ok (match (img/image-make 2 2 4 8 (u8-vec-make 16 150))
+                   ((res/Ok im) (match (bmp/bmp-encode im) ((res/Ok s) s) ((res/Err _) "")))
+                   ((res/Err _) "")))
+         (gif-ok (match (img/image-make 2 2 4 8 (u8-vec-make 16 150))
+                   ((res/Ok im) (match (gif/gif-encode im) ((res/Ok s) s) ((res/Err _) "")))
+                   ((res/Err _) "")))
+         (vp8l-ok (match (img/image-make 2 2 4 8 (u8-vec-make 16 150))
+                    ((res/Ok im) (match (webp/webp-lossless-encode im) ((res/Ok s) s) ((res/Err _) "")))
+                    ((res/Err _) "")))
+         (jpg-3x4 (mk-exif6-jpeg 3000 4000))
+         (jpg-4x3 (mk-exif6-jpeg 4000 3000))
+         ;; 1) H1 decode-image fails closed with "media: unsupported-budget" on JPEG, VP8L, GIF, BMP
+         (e0 (chk (and (err-eq? (md/decode-image jpg-3x4 ml-def) "media: unsupported-budget")
+                       (err-eq? (md/decode-image vp8l-ok ml-def) "media: unsupported-budget")
+                       (err-eq? (md/decode-image gif-ok ml-def) "media: unsupported-budget")
+                       (err-eq? (md/decode-image bmp-ok ml-def) "media: unsupported-budget"))
+                  "h1-fail-closed-unsupported-budget" errs))
+         ;; 2) H1 decode-image-raster-limits-only: JPEG EXIF orientation 6 with 4000x3000 caps!
+         ;;    Stored 3000x4000 ori=6 -> rotates to 4000x3000 -> ACCEPTED!
+         ;;    Stored 4000x3000 ori=6 -> rotates to 3000x4000 -> REJECTED!
+         (ml-4x3 (md/media-limits 67108864 (mf/frame-limits 4000 3000 12000000 36000000) (mf/pipeline-default-limits)))
+         (e1
+          (match (md/decode-image-raster-limits-only jpg-3x4 ml-4x3)
+            ((res/Err msg) (chk nil (cat "exif6-3000x4000-accept:" msg) e0))
+            ((res/Ok frot)
+             (chk (and (fx= (mf/frame-width frot) 4000)
+                       (fx= (mf/frame-height frot) 3000)
+                       (res/err-p (md/decode-image-raster-limits-only jpg-4x3 ml-4x3)))
+                  "exif6-4000x3000-policy" e0))))
+         ;; 3) raster-limits-only decodes BMP, GIF, VP8L cleanly & enforces BMP CodecLimits + lossy WebP rejection
+         (lossy-webp2 (cat "RIFF" (bytes-byte 20) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                           "WEBP" "VP8 " (bytes-byte 8) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) "abcdefgh"))
+         (e2a (chk (res/ok-p (md/decode-image-raster-limits-only bmp-ok ml-def)) "h1-ro-bmp" e1))
+         (e2b (chk (res/ok-p (md/decode-image-raster-limits-only gif-ok ml-def)) "h1-ro-gif" e2a))
+         (e2c (chk (res/ok-p (md/decode-image-raster-limits-only vp8l-ok ml-def)) "h1-ro-webp" e2b))
+         (e2d (chk (res/err-p (md/decode-image-raster-limits-only bmp-ok
+                                (md/media-limits 67108864 (mf/frame-limits 1 1 1 4) (mf/pipeline-default-limits))))
+                   "h1-ro-bmp-lim" e2c))
+         (e2 (chk (err-eq? (md/decode-image-raster-limits-only lossy-webp2 ml-def)
+                           "media: unsupported webp feature")
+                  "h1-ro-lossy-webp" e2d))
+         ;; 4) media_image: BGRA8 swizzle to RGBA8 + rgba8-premul & YUV rejected by frame-to-image
+         (bgra-buf (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 4 0) 0 10) 1 20) 2 30) 3 255))
+         (e3
+          (match (mf/frame-make-packed 1 1 'bgra8 bgra-buf fl-def)
+            ((res/Err _) (chk nil "mi-bgra-mk" e2))
+            ((res/Ok fbg)
+             (match (mi/frame-to-image fbg fl-def)
+               ((res/Err _) (chk nil "mi-bgra-conv" e2))
+               ((res/Ok im)
+                (let ((b (img/image-bytes im)))
+                  (chk (and (fx= (u8-vec-ref b 0) 30) (fx= (u8-vec-ref b 1) 20)
+                            (fx= (u8-vec-ref b 2) 10) (fx= (u8-vec-ref b 3) 255))
+                       "mi-bgra-swizzle" e2)))))))
+         ;; 5) H3 thumbnail: 8x5 -> 4x4 = 4x3; no-upscale 8x5 -> 16x16 = 8x5;
+         ;;    separate combined-work and combined-memory rejections where each phase fits alone!
+         (e4
+          (match (img/image-make 8 5 4 8 (u8-vec-make (fx* 8 (fx* 5 4)) 200))
+            ((res/Err _) (chk nil "thumb-src-im" e3))
+            ((res/Ok im85)
+             (match (png/png-encode im85)
+               ((res/Err _) (chk nil "thumb-src-enc" e3))
+               ((res/Ok p85)
+                (match (md/png-admit-budget p85 ml-def)
+                  ((res/Err _) (chk nil "thumb-bud" e3))
+                  ((res/Ok pbud)
+                   (match (mres/resize-admit 8 5 4 3 4 (mres/ResizeArea) 1 nil fl-def
+                                             (mf/pipeline-default-limits) 100000000)
+                     ((res/Err _) (chk nil "thumb-rbud" e3))
+                     ((res/Ok rbud)
+                      (let* ((w-png (fx+ (md/pngbudget-work pbud) 16))
+                             (w-rsz (mres/resizebudget-work rbud))
+                             (w-tot (fx+ w-png w-rsz))
+                             (b-png (md/pngbudget-working-bytes pbud))
+                             (b-rsz (mres/resizebudget-working-bytes rbud))
+                             (b-comb (fx+ (mf/cap-align 160) (fx+ 1024 b-rsz)))
+                             (b-tot (if (fx> b-png b-comb) b-png b-comb))
+                             ;; Combined work rejection where each phase fits alone (w-tot - 1 >= max(w-png, w-rsz))
+                             (ml-wk-fail (md/media-limits 67108864 fl-def (mf/pipeline-limits (fx+ b-tot 65536) (fx- w-tot 1))))
+                             (ml-ok (md/media-limits 67108864 fl-def (mf/pipeline-limits b-tot w-tot)))
+                             (ml-wb-fail (md/media-limits 67108864 fl-def (mf/pipeline-limits (fx- b-tot 1) w-tot)))
+                             (r-43 (md/thumbnail p85 4 4 ml-ok))
+                             (r-noup (md/thumbnail p85 16 16 ml-def)))
+                        (chk (and (match r-43
+                                    ((res/Ok f) (and (fx= (mf/frame-width f) 4) (fx= (mf/frame-height f) 3)))
+                                    ((res/Err _) nil))
+                                  (match r-noup
+                                    ((res/Ok f) (and (fx= (mf/frame-width f) 8) (fx= (mf/frame-height f) 5)))
+                                    ((res/Err _) nil))
+                                  (err-eq? (md/thumbnail p85 4 4 ml-wk-fail) "media: thumbnail work exceeds limit")
+                                  (err-eq? (md/thumbnail p85 4 4 ml-wb-fail) "media: thumbnail working bytes exceed limit")
+                                  (err-eq? (md/thumbnail p85 0 4 ml-def) "media: invalid thumbnail target dimensions")
+                                  (err-eq? (md/thumbnail jpg-3x4 4 4 ml-def) "media: unsupported-budget")
+                                  ;; Verify wasm32-default-limits caps match Addendum Section 7
+                                  (fx= (md/medialimits-max-input (md/wasm32-default-limits)) 8388608)
+                                  (fx= (mf/pipelinelimits-max-working-bytes (md/medialimits-plim (md/wasm32-default-limits))) 67108864))
+                             "h3-thumbnail-combined-budgets" e3))))))))))))
+    e4))
+
+;; Main entry point returning MEDIA_W5_ADMISSION_OK on success or FAIL list on failure.
+(def main () -> str (!io)
+  (let* ((e0 (test-png-admission nil))
+         (e1 (test-pipeline-admission e0))
+         (errs (test-h1-and-h3 e1)))
+    (if (null errs)
+      "MEDIA_W5_ADMISSION_OK"
+      (cat "FAIL: " (string-join (reverse errs) ", ")))))
