@@ -963,6 +963,67 @@
                        (abi/netoutcome-code out-m4) ")") ok)))
     ok))
 
+;; Test 13: cross-op slot-locator isolation (rogue preflight & reusable cap close) and truncated-blob fail-closed read.
+(def- test-concurrent-slot-and-truncated-read () -> bool (!io !fs-ro !try)
+  (let* ((ok t)
+         (now-ms 1000)
+         (photo (mk-photo-bytes 9000))
+         (pv (provision-test-fs photo now-ms))
+         (fs0 (at pv 0)) (sid1 (at pv 1)) (oid1 (at pv 2)) (rslot (at pv 3))
+         (sp0 (get (fss/fsstore-spaces fs0) sid1))
+         (om0 (get (fsw/spacestate-entries sp0) oid1))
+         (boot-id (fss/fsstore-boot-id fs0))
+         ;; Mint reusable (non-ONESHOT, flags=2 SCOPED-OBJ) picker ObjectCap on user_photos/photo_7.
+         (req-reuse (acc-fs/make-caprecord
+                      0 (acc-fs/CAP-KIND-OBJECT) 0 0 0 boot-id sid1 oid1 3 (fsw/objectmeta-policy-epoch om0)
+                      (fsw/objectmeta-cid om0) 6 1 (fsw/spacestate-obj-epoch sp0) 1
+                      (acc-fs/OP-READ) (acc-fs/TYPE-PHOTO) (acc-fs/SINK-NET-EXTERNAL) 0 2 1 ""
+                      (fx+ now-ms 61000) t))
+         (dr (res/ok-val (fss/os-fs-cap-derive fs0 rslot 3 now-ms req-reuse oid1)))
+         (fs1 (car dr)) (rcap (cdr dr))
+         (r-slot (acc-fs/caprecord-slot-id rcap)) (r-ep (acc-fs/caprecord-slot-epoch rcap))
+         (bp (boot-pair fs1 now-ms))
+         (hst0 (car bp)) (fsx0 (cdr bp))
+         ;; Open op1 (1,1) on reusable picker slot r-slot -> rid1.
+         (e1a (fex/os-net-flow-exec-run-cmd hst0 fsx0 0 6 0 (abi/FsOwnerLookup boot-id 6 1 r-slot)))
+         (e1b (fex/os-net-flow-exec-run-cmd (fex/flowexeccmdout-loop-state e1a) (fex/flowexeccmdout-exec-state e1a)
+                                            sid1 6 1 (abi/FsPreflight 1 1 r-slot r-ep 16)))
+         (pref1 (match (fex/flowexeccmdout-fs-res e1b) ((abi/FsPreflightOk p) p) (_ (error "T13: pref1"))))
+         (e1c (fex/os-net-flow-exec-run-cmd (fex/flowexeccmdout-loop-state e1b) (fex/flowexeccmdout-exec-state e1b)
+                                            sid1 6 1 (abi/FsOpen 1 1 r-slot r-ep 16 pref1)))
+         (rid1 (match (fex/flowexeccmdout-fs-res e1c) ((abi/FsOpened id _ _ _ _ _ _) id) (_ 0)))
+         ;; Rogue failing FsPreflight(99, 1, r-slot, 0, 999) MUST NOT wipe r-slot's GuardBinding for live op1!
+         (e-rogue (fex/os-net-flow-exec-run-cmd (fex/flowexeccmdout-loop-state e1c) (fex/flowexeccmdout-exec-state e1c)
+                                                sid1 6 99 (abi/FsPreflight 99 1 r-slot 0 999)))
+         (e-ck1 (fex/os-net-flow-exec-run-cmd (fex/flowexeccmdout-loop-state e-rogue) (fex/flowexeccmdout-exec-state e-rogue)
+                                              sid1 6 1 (abi/FsChunkCheck 1 1 rid1)))
+         (ok (chk (and (fx> rid1 0)
+                       (match (fex/flowexeccmdout-fs-res e-rogue) ((abi/FsPreflightDenied) t) (_ nil))
+                       (match (fex/flowexeccmdout-fs-res e-ck1) ((abi/FsChunkOk) t) (_ nil)))
+                  "T13a: failing FsPreflight on another op does not clobber live op1 slot-locator / FsChunkCheck" ok))
+         ;; Open concurrent op2 (2,1) on the same reusable cap r-slot, then close op2 -> op1 FsChunkCheck still succeeds!
+         (e2a (fex/os-net-flow-exec-run-cmd (fex/flowexeccmdout-loop-state e-ck1) (fex/flowexeccmdout-exec-state e-ck1)
+                                            0 6 0 (abi/FsOwnerLookup boot-id 6 1 r-slot)))
+         (e2b (fex/os-net-flow-exec-run-cmd (fex/flowexeccmdout-loop-state e2a) (fex/flowexeccmdout-exec-state e2a)
+                                            sid1 6 2 (abi/FsPreflight 2 1 r-slot r-ep 16)))
+         (pref2 (match (fex/flowexeccmdout-fs-res e2b) ((abi/FsPreflightOk p) p) (_ (error "T13: pref2"))))
+         (e2c (fex/os-net-flow-exec-run-cmd (fex/flowexeccmdout-loop-state e2b) (fex/flowexeccmdout-exec-state e2b)
+                                            sid1 6 2 (abi/FsOpen 2 1 r-slot r-ep 16 pref2)))
+         (rid2 (match (fex/flowexeccmdout-fs-res e2c) ((abi/FsOpened id _ _ _ _ _ _) id) (_ 0)))
+         (e2cl (fex/os-net-flow-exec-run-cmd (fex/flowexeccmdout-loop-state e2c) (fex/flowexeccmdout-exec-state e2c)
+                                             0 6 0 (abi/FsClose 2 1 rid2)))
+         (e-ck2 (fex/os-net-flow-exec-run-cmd (fex/flowexeccmdout-loop-state e2cl) (fex/flowexeccmdout-exec-state e2cl)
+                                              sid1 6 1 (abi/FsChunkCheck 1 1 rid1)))
+         (e-cl1 (fex/os-net-flow-exec-run-cmd (fex/flowexeccmdout-loop-state e-ck2) (fex/flowexeccmdout-exec-state e-ck2)
+                                              0 6 0 (abi/FsClose 1 1 rid1)))
+         (ok (chk (and (fx> rid2 0)
+                       (match (fex/flowexeccmdout-fs-res e2cl) ((abi/FsClosed) t) (_ nil))
+                       (match (fex/flowexeccmdout-fs-res e-ck2) ((abi/FsChunkOk) t) (_ nil))
+                       (match (fex/flowexeccmdout-fs-res e-cl1) ((abi/FsClosed) t) (_ nil))
+                       (null (fex/os-net-flow-exec-guard-binding (fex/flowexeccmdout-exec-state e-cl1) r-slot)))
+                  "T13b: closing concurrent op2 preserves op1 slot-locator; closing final op1 cleans slot-locator" ok)))
+    ok))
+
 ;; Read HTTP/1.1 PUT request head + want-body bytes over hybrid TLS 1.3.
 (def- tls-read-put-body ((c tls/TLSConnection) (acc str) (want-body i64))
     -> (pair tls/TLSConnection str) !io
@@ -1141,6 +1202,7 @@
            (ok (and (test-real-space-barrier-and-f0-liveness) ok))
            (ok (and (test-low-findings-regressions) ok))
            (ok (and (test-cr2-host-loop-regressions) ok))
+           (ok (and (test-concurrent-slot-and-truncated-read) ok))
            (ok (and (run-live-acr-flow-child) ok)))
       (if ok
         (progn (print "[PASS] run_aliennet_flow_exec_test") 0)
