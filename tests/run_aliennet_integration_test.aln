@@ -1,0 +1,872 @@
+#!/usr/bin/env alien-run
+;;; tests/run_aliennet_integration_test.aln -- Consolidated anet-4 AlienNet native integration runner.
+;;;
+;;; Specification: docs/ALIEN-OS-NETWORKING-DESIGN.md Sections 2.3, 2.4, 5.3, 5.4, 6.6, 6.7, 7.1-7.5, 13.1 item 6.
+;;; Covers:
+;;;   1. Sub-suites: tests/run_os_net_virtio_test.aln, examples/alien_os/embedded/embedded_net_udp.aln,
+;;;      and examples/alien_os/net/net_t2_native.aln.
+;;;   2. Recursive import closure assertions:
+;;;      - T1 root (embedded_net_udp.aln) imports ZERO crypto*, dns, http*, os_net_flow, acr_*.
+;;;      - T2 native root (net_t2_native.aln) imports ZERO os_net_http1, os_net_flow, os_net_tls_host,
+;;;        os_net_host_loop, crypto_secret, acr_*, os_net_mock, os_net_wasm.
+;;;   3. Direct os_net_native_loop integration tests:
+;;;      - Full native DNS-over-UDP -> K11 validation -> S3 effective-zone -> S4 tuple reserve ->
+;;;        ARP miss/reply -> zero-padded TX -> RX delivery -> AlienFS DomainState provenance merge ->
+;;;        close + tuple retirement.
+;;;      - Disabled native entropy (ENTROPY-MODE-DISABLED) failing closed on DNS-over-UDP & random ports.
+;;;      - nic_drv crash + ring fault + stale/replayed completion rejection + teardown order +
+;;;        unconfirmed TLB shootdown retaining device-backed + AlienFS quarantine latch + HW-HAL fenced vs lost.
+
+(import result :as res)
+(import str :as s)
+(import sh :as sh)
+(import dns :as dns)
+(import os_sys :as sys)
+(import os_net_abi :as abi)
+(import os_access :as acc-fs)
+(import os_net_profiles :as prof)
+(import os_net_l2l3 :as l2)
+(import os_net_core_state :as cs)
+(import os_net_core :as core)
+(import os_net_core_ifc :as ifc)
+(import os_net_core_pipe :as pipe)
+(import os_net_entropy_hal :as ent)
+(import os_net_virtio :as vio)
+(import os_net_native_loop :as nloop)
+(import os_fs_log :as fsl)
+(import os_fs_store :as fss)
+
+;; Assert condition ok; print [FAIL] message and return nil on failure.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok
+    passed
+    (progn (print-err (cat "[FAIL] aliennet_integration: " msg)) nil)))
+
+;; Build a string of n copies of byte b.
+(def- repeat-byte-loop ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (repeat-byte-loop b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; Return a string of n bytes each equal to b.
+(def- repeat-byte ((b i64) (n i64)) -> str
+  (repeat-byte-loop b n (strbuf-new n)))
+
+;; True iff every byte in s[i..end) is zero.
+(def- all-zero-range-p ((s str) (i i64) (end i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (byte s i) 0)) nil)
+    (t (all-zero-range-p s (fx+ i 1) end))))
+
+;; Unwrap an optional VirtioDesc or return a zero dummy descriptor on nil.
+(def- unwrap-desc ((d (? vio/VirtioDesc))) -> vio/VirtioDesc
+  (if (null d) (vio/make-virtiodesc 0 0 -1 0 0 0 "") d))
+
+;; Find first slot ID owned by dom-id with cap-kind in broker slot table.
+(def- find-slot-loop ((ks (list i64)) (slots (map i64 cs/NetCapRecord))
+                      (dom i64) (kind i64)) -> i64
+  (if (null ks)
+    0
+    (let* ((k (car ks)) (s (get slots k)))
+      (if (and (fx= (cs/netcaprecord-owner-dom s) dom)
+               (fx= (cs/netcaprecord-cap-kind s) kind))
+        k
+        (find-slot-loop (cdr ks) slots dom kind)))))
+
+;; Return first slot ID owned by dom-id with cap-kind.
+(def- find-slot ((st cs/NetBrokerState) (dom i64) (kind i64)) -> i64
+  (find-slot-loop (map-keys (cs/netbrokerstate-slots st)) (cs/netbrokerstate-slots st) dom kind))
+
+;; ---------------------------------------------------------------------------
+;; 1. Child Runner & Recursive Import Closure Checker (Section 2.4)
+;; ---------------------------------------------------------------------------
+
+;; Execute an Alien script via build/alien-run --lib-dir lib, print child [PASS]/[SKIP] verdicts,
+;; and require exit code 0 plus a [PASS] marker in child output.
+(def- run-child-script ((script-path str)) -> bool (!io !exec)
+  (let* ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" script-path) nil))
+         (rc (sh/norm-rc (at r 0)))
+         (out (s/trim (at r 1)))
+         (err (s/trim (at r 2))))
+    (if (fx> (len out) 0) (print out) nil)
+    (if (and (fx= rc 0) (s/contains out "[PASS]"))
+      t
+      (progn
+        (print-err (cat "[FAIL] child script failed (" (str rc) "): " script-path))
+        (if (fx> (len err) 0) (print-err err) nil)
+        nil))))
+
+;; Find end index of first whitespace-or-paren delimited token in s.
+(def- scan-token-end ((s str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (fx= (byte s i) 32) (fx= (byte s i) 9) (fx= (byte s i) 41))
+    i
+    (scan-token-end s (fx+ i 1) n)))
+
+;; Extract module name from a single trimmed line starting with "(import ".
+(def- extract-import-from-line ((line str)) -> str
+  (let ((tline (s/trim line)))
+    (if (not (s/starts-with tline "(import "))
+      ""
+      (let* ((rest (s/trim (sub tline 8 (len tline))))
+             (end (scan-token-end rest 0 (len rest))))
+        (sub rest 0 end)))))
+
+;; Collect all direct (import <mod> ...) names from source text.
+(def- parse-imports-lines ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls)
+    (reverse acc)
+    (let ((m (extract-import-from-line (car ls))))
+      (if (fx> (len m) 0)
+        (parse-imports-lines (cdr ls) (cons m acc))
+        (parse-imports-lines (cdr ls) acc)))))
+
+;; Resolve module name to its lib/<name>.aln path (replacing '.' with '/').
+(def- mod-to-lib-path ((m str)) -> str
+  (cat "lib/" (s/replace-all m "." "/") ".aln"))
+
+;; Recursively compute transitive import closure of a root .aln file across lib/.
+;; Fails closed with Err if any imported lib/<m>.aln file cannot be read (Codex M3).
+(def- collect-closure-loop ((queue (list str)) (visited (map str bool)))
+  -> (res/Result (map str bool) str) (!fs-ro !try)
+  (if (null queue)
+    (res/Ok visited)
+    (let ((m (car queue)))
+      (if (has visited m)
+        (collect-closure-loop (cdr queue) visited)
+        (let* ((v1 (put visited m t))
+               (p (mod-to-lib-path m))
+               (src (sh/read-file-or p "")))
+          (if (fx= (len src) 0)
+            (res/Err (cat "unreadable_import:" p))
+            (let ((imps (parse-imports-lines (s/split-lines src) nil)))
+              (collect-closure-loop (append imps (cdr queue)) v1))))))))
+
+;; Compute recursive import closure for a root file path; fails closed if unreadable.
+(def- compute-file-closure ((root-path str)) -> (res/Result (map str bool) str) (!fs-ro !try)
+  (let ((src (sh/read-file-or root-path "")))
+    (if (fx= (len src) 0)
+      (res/Err (cat "unreadable_root:" root-path))
+      (collect-closure-loop (parse-imports-lines (s/split-lines src) nil) (map)))))
+
+;; True iff m equals any string in xs.
+(def- str-in-list-p ((m str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal m (car xs)) t) (t (str-in-list-p m (cdr xs)))))
+
+;; True iff m starts with any prefix in ps.
+(def- str-has-prefix-p ((m str) (ps (list str))) -> bool
+  (cond ((null ps) nil) ((s/starts-with m (car ps)) t) (t (str-has-prefix-p m (cdr ps)))))
+
+;; True iff mod-name matches exact name or prefix in forbidden-prefixes.
+(def- mod-forbidden-p ((m str) (exact (list str)) (prefixes (list str))) -> bool
+  (or (str-in-list-p m exact) (str-has-prefix-p m prefixes)))
+
+;; Return first forbidden module in closure keys, or "" if clean.
+(def- find-forbidden-in-closure ((ks (list str)) (exact (list str)) (prefixes (list str))) -> str
+  (cond
+    ((null ks) "")
+    ((mod-forbidden-p (car ks) exact prefixes) (car ks))
+    (t (find-forbidden-in-closure (cdr ks) exact prefixes))))
+
+;; Test 1: Run child virtio test and both T1 and T2 native roots.
+(def- test-sub-suites () -> bool (!io !exec)
+  (let* ((ok t)
+         (ok (chk (run-child-script "tests/run_os_net_virtio_test.aln")
+                  "tests/run_os_net_virtio_test.aln passed" ok))
+         (ok (chk (run-child-script "examples/alien_os/embedded/embedded_net_udp.aln")
+                  "examples/alien_os/embedded/embedded_net_udp.aln passed" ok))
+         (ok (chk (run-child-script "examples/alien_os/net/net_t2_native.aln")
+                  "examples/alien_os/net/net_t2_native.aln passed" ok)))
+    ok))
+
+;; Test 2: Assert Section 2.4 recursive import closures for T1 and T2 native roots.
+;; Note: Checked-in profile closure fixtures (tests/fixtures/os_net_closures) and modularity
+;; manifests live in anet-3's tests/run_os_net_modularity_test.aln (to be appended once anet-3
+;; and anet-4 merge on main).
+(def- test-closures () -> bool (!io !fs-ro !try)
+  (let* ((ok t)
+         (missing-r (collect-closure-loop (list "nonexistent_aliennet_mod_xyz") (map)))
+         (ok (chk (res/err-p missing-r)
+                  "closure walker fails closed on unreadable import" ok))
+         (t1-cl-r (compute-file-closure "examples/alien_os/embedded/embedded_net_udp.aln"))
+         (t1-cl (if (res/ok-p t1-cl-r) (res/ok-val t1-cl-r) (map)))
+         (t1-bad (find-forbidden-in-closure
+                   (map-keys t1-cl)
+                   (list "dns" "os_net_dns" "os_net_flow" "os_net_http1" "os_net_tls_host"
+                         "os_net_host_loop" "os_net_native_loop" "os_net_wasm" "os_net_mock")
+                   (list "crypto" "http" "acr_" "os_net_entropy_")))
+         (ok (chk (and (res/ok-p t1-cl-r) (has t1-cl "os_net_virtio") (equal t1-bad ""))
+                  (cat "T1 zero-crypto closure clean (found: " t1-bad ")") ok))
+         (t2-cl-r (compute-file-closure "examples/alien_os/net/net_t2_native.aln"))
+         (t2-cl (if (res/ok-p t2-cl-r) (res/ok-val t2-cl-r) (map)))
+         (t2-bad (find-forbidden-in-closure
+                   (map-keys t2-cl)
+                   (list "os_net_http1" "os_net_flow" "os_net_tls_host" "os_net_host_loop"
+                         "os_net_entropy_host" "crypto_secret" "os_net_mock" "os_net_wasm"
+                         "os_net_wasm_port")
+                   (list "http" "acr_")))
+         (ok (chk (and (res/ok-p t2-cl-r) (has t2-cl "os_net_native_loop")
+                       (has t2-cl "os_net_entropy_hal") (equal t2-bad ""))
+                  (cat "T2 native closure clean (found: " t2-bad ")") ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 2. Direct os_net_native_loop Integration Tests (Sections 5.3, 6.6, 7.1-7.5)
+;; ---------------------------------------------------------------------------
+
+;; Build a valid T2 native policy (either native or native-vmm) with DNS-over-UDP + hostmap + ingress_cls=2.
+(def- build-t2-int-policy ((backend i64)) -> prof/NetPolicy
+  (let* ((z32 (prof/os-net-zero-digest32))
+         (doms (list (prof/make-netdomainspec (prof/DOM-COUNTER) nil t)))
+         (ifcs (list (prof/make-netinterfacespec
+                       1 1 (prof/os-net-ipv4-bytes 192 168 1 20) 24
+                       (prof/os-net-ipv4-bytes 0 0 0 0) 1500)))
+         (resvs (list (prof/make-netresolverspec
+                        1 2 0 0 0 "dns.example.net" 53 ""
+                        (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 53))))))
+         (hm (list (prof/make-nethostmapentry
+                     "static.example.net"
+                     (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 11))))))
+         (grants (list (prof/make-netgrantspec
+                         (prof/DOM-COUNTER) 1 (cs/NET-CAP-KIND-ENDPOINT) (cs/NET-OP-REQUEST)
+                         16 2 32 0 0 0 1 0 0 9000 9000 4 0 4096 4096 1 63 0 ""
+                         "*.example.net"))))
+    (prof/make-netpolicy
+      (prof/PROFILE-T2) backend 2 z32 z32 doms ifcs resvs nil hm grants)))
+
+;; Build an in-memory AlienFS FsStore with DOM-COUNTER registered for provenance/quarantine integration.
+(def- build-test-fs-store () -> fss/FsStore
+  (let* ((be (fsl/os-fs-make-nor-backend 4096 16 131072 t))
+         (med (fsl/os-fs-make-sim-media 131072))
+         (u16 "0123456789ABCDEF")
+         (fs0 (res/ok-val (fss/os-fs-format be med 1 u16 "anet4-int-nonce"))))
+    (fss/os-fs-register-domain fs0 (prof/DOM-COUNTER) "counter" nil)))
+
+;; Build an RFC 1035 compressed DNS A-record response matching (qid, qname -> ip4).
+(def- build-dns-a-reply ((qid i64) (qname str) (ip4 str)) -> str
+  (let* ((qmsg (res/ok-val (dns/dns-make-query qid qname (dns/dns-type-a) (dns/dns-class-in))))
+         (rd (res/ok-val (dns/dns-rdata-a-bytes ip4)))
+         (rr (res/ok-val (dns/dns-rr qname (dns/dns-type-a) (dns/dns-class-in) 60 rd)))
+         (resp (res/ok-val (dns/dns-make-response qmsg (dns/dns-rcode-noerror) nil (list rr) nil nil))))
+    (res/ok-val (dns/dns-encode-compressed resp))))
+
+;; Test 3: Full native DNS-over-UDP -> K11 -> S3 -> S4 -> ARP -> zero-padded TX -> RX -> AlienFS prov -> close.
+(def- test-native-dns-udp-alienfs-e2e () -> bool !io
+  (let* ((ok t)
+         (pol (build-t2-int-policy (prof/BACKEND-NATIVE-VMM)))
+         (fs0 (build-test-fs-store))
+         (own-hw (l2/l2l3-mac-bytes 82 84 0 101 67 33))
+         (resv-hw (l2/l2l3-mac-bytes 82 84 0 17 34 51))
+         (peer-hw (l2/l2l3-mac-bytes 82 84 0 18 52 86))
+         (own-ip (l2/l2l3-ipv4-bytes 192 168 1 20))
+         (resv-ip (l2/l2l3-ipv4-bytes 192 168 1 53))
+         (peer-ip (l2/l2l3-ipv4-bytes 192 168 1 10))
+         (plat (vio/make-platformconfig
+                 (vio/DRIVER-ROW-RING3) (prof/PROFILE-T2) (prof/BACKEND-NATIVE-VMM)
+                 nil nil nil 32 nil t t nil nil nil nil t t t nil nil))
+         (seed (cat "0123456789ABCDEF0123456789ABCDEF"
+                    (cat "FEDCBA9876543210FEDCBA9876543210"
+                         (cat "00112233445566778899AABBCCDDEEFF"
+                              "FFEEDDCCBBAA99887766554433221100"))))
+         (ent0 (ent/hal-entropy-test-new seed))
+         (boot-r (nloop/os-net-native-loop-boot
+                   1 1000 pol plat own-hw ent0 fs0 (vio/NATIVE-VMM-APERTURE-BASE) nil
+                   (vio/BACKEND-KIND-VIRTIO) nil nil nil (cs/net-boot-prereqs-ok) t))
+         (lp0 (if (res/err-p boot-r)
+                (error (cat "boot failed: " (res/err-err boot-r)))
+                (res/ok-val boot-r)))
+         (st0 (pipe/netpipestate-broker (nloop/nativeloopstate-pipe lp0)))
+         (caller9 (cs/make-netcaller 1 (prof/DOM-COUNTER) 1))
+         (ep-slot (find-slot st0 (prof/DOM-COUNTER) (cs/NET-CAP-KIND-ENDPOINT)))
+         ;; 1. Open -> cold ARP for resolver -> deliver ARP reply -> send DNS query.
+         (op1 (nloop/os-net-native-open-udp lp0 caller9 ep-slot "udp://api.example.net:9000"))
+         (lp1 (nloop/nativeopenresult-loop op1))
+         (h (nloop/nativeopenresult-handle op1))
+         (hgen (nloop/nativeopenresult-handle-gen op1))
+         (rid (nloop/nativeopenresult-res-id op1))
+         (arp-d1 (unwrap-desc (nloop/nativeopenresult-tx-desc op1)))
+         (lp2 (nloop/nativetxresult-loop
+                (nloop/os-net-native-on-tx-complete lp1 1 (vio/virtiodesc-buf-id arp-d1)
+                                                   (vio/virtiodesc-gen arp-d1) 0)))
+         (arp-r1 (res/ok-val (l2/l2l3-arp-build-payload (l2/ARP-OP-REPLY) resv-hw resv-ip own-hw own-ip)))
+         (arp-dma1 (cat (repeat-byte 0 12)
+                        (res/ok-val (l2/l2l3-eth-build-padded own-hw resv-hw (l2/ETH-TYPE-ARP) arp-r1))))
+         (lp3 (nloop/nativerxresult-loop
+                (nloop/os-net-native-on-rx-complete lp2 1 0 1 (len arp-dma1) arp-dma1)))
+         (op2 (nloop/os-net-native-send-pending-dns lp3 rid))
+         (lp4 (nloop/nativeopenresult-loop op2))
+         (dns-d (unwrap-desc (nloop/nativeopenresult-tx-desc op2)))
+         (pd (get (nloop/nativeloopstate-pending-dns lp4) rid))
+         (lp5 (nloop/nativetxresult-loop
+                (nloop/os-net-native-on-tx-complete lp4 1 (vio/virtiodesc-buf-id dns-d)
+                                                   (vio/virtiodesc-gen dns-d) 0)))
+         ;; 2. K11 negative check: spoofed DNS reply with wrong query ID is dropped!
+         (bad-wire (build-dns-a-reply (fxand (fx+ (nloop/nativependingdns-query-id pd) 1) 65535)
+                                      "api.example.net" peer-ip))
+         (bad-dma (cat (repeat-byte 0 12)
+                       (res/ok-val (l2/l2l3-udp-build-eth-frame
+                                     own-hw resv-hw resv-ip own-ip 53
+                                     (nloop/nativependingdns-src-port pd) 99 bad-wire 1500))))
+         (rx-bad (nloop/os-net-native-on-rx-complete lp5 1 1 1 (len bad-dma) bad-dma))
+         (ok (chk (equal (nloop/nativerxresult-kind rx-bad) "dns_drop")
+                  "K11 rejects spoofed DNS reply with wrong ID" ok))
+         (lp5b (nloop/nativerxresult-loop rx-bad))
+         ;; 3. Valid DNS-over-UDP reply -> S3 effective-zone -> S4 tuple reserve & READY conn.
+         (good-wire (build-dns-a-reply (nloop/nativependingdns-query-id pd) "api.example.net" peer-ip))
+         (good-dma (cat (repeat-byte 0 12)
+                        (res/ok-val (l2/l2l3-udp-build-eth-frame
+                                      own-hw resv-hw resv-ip own-ip 53
+                                      (nloop/nativependingdns-src-port pd) 100 good-wire 1500))))
+         (rx-good (nloop/os-net-native-on-rx-complete lp5b 1 2 1 (len good-dma) good-dma))
+         (cid (nloop/nativerxresult-resolved-conn-id rx-good))
+         (ok (chk (and (equal (nloop/nativerxresult-kind rx-good) "dns_resolved") (fx> cid 0))
+                  "valid DNS-over-UDP reply resolves and commits READY UDP conn" ok))
+         (lp6 (nloop/nativerxresult-loop rx-good))
+         ;; 4. ARP miss/reply for peer -> zero-padded 72 B TX -> RX delivery -> AlienFS provenance merge!
+         (s1 (nloop/os-net-native-send-udp lp6 caller9 h hgen "X"))
+         (ok (chk (and (not (nloop/nativesendresult-ok s1))
+                       (equal (nloop/nativesendresult-code s1) "ERR_LIMIT")
+                       (not (null (nloop/nativesendresult-tx-desc s1))))
+                  "cold peer ARP miss emits ARP request and returns ERR_LIMIT" ok))
+         (arp-d2 (unwrap-desc (nloop/nativesendresult-tx-desc s1)))
+         (lp7 (nloop/nativetxresult-loop
+                (nloop/os-net-native-on-tx-complete (nloop/nativesendresult-loop s1) 1
+                                                   (vio/virtiodesc-buf-id arp-d2)
+                                                   (vio/virtiodesc-gen arp-d2) 0)))
+         (arp-r2 (res/ok-val (l2/l2l3-arp-build-payload (l2/ARP-OP-REPLY) peer-hw peer-ip own-hw own-ip)))
+         (arp-dma2 (cat (repeat-byte 0 12)
+                        (res/ok-val (l2/l2l3-eth-build-padded own-hw peer-hw (l2/ETH-TYPE-ARP) arp-r2))))
+         (lp8 (nloop/nativerxresult-loop
+                (nloop/os-net-native-on-rx-complete lp7 1 3 1 (len arp-dma2) arp-dma2)))
+         (s2 (nloop/os-net-native-send-udp lp8 caller9 h hgen "X"))
+         (udp-d (unwrap-desc (nloop/nativesendresult-tx-desc s2)))
+         (ok (chk (and (nloop/nativesendresult-ok s2)
+                       (fx= (vio/virtiodesc-len udp-d) 72)
+                       (all-zero-range-p (vio/virtiodesc-bytes udp-d) 0 12)
+                       (all-zero-range-p (vio/virtiodesc-bytes udp-d) 55 72))
+                  "warm peer send emits 72 B zero-padded virtio UDP desc" ok))
+         (lp9 (nloop/nativetxresult-loop
+                (nloop/os-net-native-on-tx-complete (nloop/nativesendresult-loop s2) 1
+                                                   (vio/virtiodesc-buf-id udp-d)
+                                                   (vio/virtiodesc-gen udp-d) 0)))
+         (lport (get (nloop/nativeloopstate-conn-local-ports lp9) cid))
+         (rx-udp (cat (repeat-byte 0 12)
+                      (res/ok-val (l2/l2l3-udp-build-eth-frame
+                                    own-hw peer-hw peer-ip own-ip 9000 lport 201 "SECRET-LAN" 1500))))
+         (rx-del (nloop/os-net-native-on-rx-complete lp9 1 4 1 (len rx-udp) rx-udp))
+         (lp10 (nloop/nativerxresult-loop rx-del))
+         (fs-after (nloop/nativeloopstate-fs lp10))
+         (dom-after (if (null fs-after) nil (fss/os-fs-get-domain fs-after (prof/DOM-COUNTER))))
+         (ok (chk (and (equal (nloop/nativerxresult-kind rx-del) "udp_delivered")
+                       (not (null dom-after))
+                       (fx= (acc-fs/domainstate-hwm-cls dom-after) 1))
+                  "RX delivery merges ingress_cls=1 into AlienFS DomainState provenance" ok))
+         (rv (nloop/os-net-native-recv-udp lp10 caller9 h hgen 64))
+         (ok (chk (equal (cdr (cdr rv)) "SECRET-LAN") "recv returns delivered UDP payload" ok))
+         (cl (nloop/os-net-native-close-udp (car rv) caller9 h hgen))
+         (lp11 (car cl))
+         (tbl-after (get (pipe/netpipestate-tuple-tables (nloop/nativeloopstate-pipe lp11)) 1))
+         (ok (chk (and (not (has (nloop/nativeloopstate-conn-handles lp11) cid))
+                       (fx>= (ifc/tupletable-total-count tbl-after) 1))
+                  "close retires conn and moves tuple into HELD state" ok)))
+    ok))
+
+;; Test 4: Disabled native entropy (ENTROPY-MODE-DISABLED) fails closed on DNS-over-UDP and random ports.
+(def- test-disabled-entropy-fail-closed () -> bool !io
+  (let* ((ok t)
+         (pol (build-t2-int-policy (prof/BACKEND-NATIVE-VMM)))
+         (own-hw (l2/l2l3-mac-bytes 82 84 0 101 67 33))
+         (plat (vio/make-platformconfig
+                 (vio/DRIVER-ROW-RING3) (prof/PROFILE-T2) (prof/BACKEND-NATIVE-VMM)
+                 nil nil nil 32 nil t t nil nil nil nil t t t nil nil))
+         (lp0 (res/ok-val (nloop/os-net-native-loop-boot
+                            1 1000 pol plat own-hw (ent/hal-entropy-disabled) nil
+                            (vio/NATIVE-VMM-APERTURE-BASE) nil
+                            (vio/BACKEND-KIND-VIRTIO) nil nil nil (cs/net-boot-prereqs-ok) nil)))
+         (st0 (pipe/netpipestate-broker (nloop/nativeloopstate-pipe lp0)))
+         (caller9 (cs/make-netcaller 1 (prof/DOM-COUNTER) 1))
+         (ep-slot (find-slot st0 (prof/DOM-COUNTER) (cs/NET-CAP-KIND-ENDPOINT)))
+         ;; DNS-over-UDP open must fail closed with ERR_STATE when entropy is disabled!
+         (op-dns (nloop/os-net-native-open-udp lp0 caller9 ep-slot "udp://api.example.net:9000"))
+         (ok (chk (and (not (nloop/nativeopenresult-ok op-dns))
+                       (equal (nloop/nativeopenresult-code op-dns) "ERR_STATE")
+                       (null (nloop/nativeopenresult-tx-desc op-dns)))
+                  "disabled entropy fails closed on native DNS-over-UDP" ok))
+         ;; Host-map open requiring random ephemeral source port must ALSO fail closed with ERR_STATE!
+         (op-hm (nloop/os-net-native-open-udp (nloop/nativeopenresult-loop op-dns)
+                                              caller9 ep-slot "udp://static.example.net:9000"))
+         (ok (chk (and (not (nloop/nativeopenresult-ok op-hm))
+                       (equal (nloop/nativeopenresult-code op-hm) "ERR_STATE")
+                       (fx= (nloop/nativeopenresult-conn-id op-hm) 0))
+                  "disabled entropy fails closed on random ephemeral port draw" ok)))
+    ok))
+
+;; Build a list of integers [i .. n-1].
+(def- range-list-loop ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (range-list-loop (fx+ i 1) n (cons i acc))))
+
+;; Test 5: nic_drv crash, ring fault, stale/replayed completion, unconfirmed TLB shootdown + AlienFS
+;; quarantine latch, and HW-HAL fenced vs lost disposition + resume (Sections 7.1, 7.2, 7.5, 13.1 item 6).
+(def- test-nic-crash-teardown-hwhal () -> bool !io
+  (let* ((ok t)
+         (pol (build-t2-int-policy (prof/BACKEND-NATIVE)))
+         (fs0 (build-test-fs-store))
+         (own-hw (l2/l2l3-mac-bytes 82 84 0 101 67 33))
+         (plat (vio/make-platformconfig
+                 (vio/DRIVER-ROW-RING3) (prof/PROFILE-T2) (prof/BACKEND-NATIVE)
+                 t t t 32 t t t nil nil nil nil t t t nil nil))
+         (seed (cat "AABBCCDDEEFF00112233445566778899" "99887766554433221100FFEEDDCCBBAA"))
+         ;; Case A: Ring fault (len > rx-span) + unconfirmed TLB shootdown -> DEAD + AlienFS quarantine latch!
+         (lp-a0 (res/ok-val (nloop/os-net-native-loop-boot
+                              1 1000 pol plat own-hw (ent/hal-entropy-test-new seed) fs0
+                              4096 nil (vio/BACKEND-KIND-VIRTIO) t nil nil (cs/net-boot-prereqs-ok) t)))
+         (rx-flt (nloop/os-net-native-on-rx-complete lp-a0 1 0 1 1527 (repeat-byte 0 1536)))
+         (ok (chk (equal (nloop/nativerxresult-kind rx-flt) "ring_fault")
+                  "oversize RX completion triggers ring_fault in native loop" ok))
+         (all16 (range-list-loop 0 16 nil))
+         (ack-notlb (vio/make-teardownack t t nil t nil t t all16 nil all16 nil nil nil))
+         (td-notlb (nloop/os-net-native-fault (nloop/nativerxresult-loop rx-flt) ack-notlb))
+         (lp-a1 (nloop/nativeadminresult-loop td-notlb))
+         (rx0-a1 (get (vio/virtiodriverstate-rx-bufs (nloop/nativeloopstate-drv lp-a1)) 0))
+         (fs-a1 (nloop/nativeloopstate-fs lp-a1))
+         (ok (chk (and (not (nloop/nativeadminresult-ok td-notlb))
+                       (not (nloop/nativeadminresult-can-reinit td-notlb))
+                       (nloop/nativeadminresult-fs-quar-latched td-notlb)
+                       (not (null fs-a1))
+                       (fss/fsstore-quarantined fs-a1)
+                       (vio/dmabufentry-device-backed rx0-a1))
+                  "unconfirmed TLB shootdown keeps device-backed and latches AlienFS quarantine" ok))
+         ;; Stale old-epoch RX completion after fault is safely dropped without ring fault.
+         (rx-stale (nloop/os-net-native-on-rx-complete lp-a1 1 0 1 72 (repeat-byte 0 72)))
+         (ok (chk (equal (nloop/nativerxresult-kind rx-stale) "stale_drop")
+                  "stale old-epoch completion after teardown is stale_drop" ok))
+         ;; Case B: HW-HAL planned quiesce with all buffers fenced -> resume succeeds and returns UP!
+         (lp-b0 (res/ok-val (nloop/os-net-native-loop-boot
+                              1 1000 pol plat own-hw (ent/hal-entropy-test-new seed) nil
+                              4096 nil (vio/BACKEND-KIND-VIRTIO) t nil nil (cs/net-boot-prereqs-ok) t)))
+         (st-b0 (pipe/netpipestate-broker (nloop/nativeloopstate-pipe lp-b0)))
+         (sup (cs/make-netcaller 1 (prof/DOM-KERNEL) 1))
+         (adm-slot (find-slot st-b0 (prof/DOM-KERNEL) (cs/NET-CAP-KIND-ADMIN)))
+         (ack-fen (vio/make-teardownack t t t t nil t t all16 nil all16 nil nil nil))
+         (q-res (nloop/os-net-native-quiesce lp-b0 sup adm-slot 0 0 0 ack-fen))
+         (ok (chk (and (nloop/nativeadminresult-ok q-res) (nloop/nativeadminresult-can-reinit q-res))
+                  "HW-HAL quiesce with all buffers fenced allows reinit" ok))
+         (r-res (nloop/os-net-native-resume (nloop/nativeadminresult-loop q-res) sup adm-slot 0 0 0))
+         (lp-b2 (nloop/nativeadminresult-loop r-res))
+         (ok (chk (and (nloop/nativeadminresult-ok r-res)
+                       (equal (nloop/nativeadminresult-code r-res) "up")
+                       (l2/linkfacts-link-up (nloop/nativeloopstate-link lp-b2)))
+                  "HW-HAL resume after fenced quiesce brings interface back UP" ok))
+         ;; Case C: HW-HAL fault with RX buf 0 LOST -> can-reinit = nil, lost buf retains device-backed!
+         (ack-lost (vio/make-teardownack t t t t nil t t (range-list-loop 1 16 nil) (list 0) all16 nil nil nil))
+         (td-lost (nloop/os-net-native-fault lp-b2 ack-lost))
+         (lp-c1 (nloop/nativeadminresult-loop td-lost))
+         (rx0-c1 (get (vio/virtiodriverstate-rx-bufs (nloop/nativeloopstate-drv lp-c1)) 0))
+         (r-lost (nloop/os-net-native-resume lp-c1 sup adm-slot 0 0 0))
+         (ok (chk (and (nloop/nativeadminresult-ok td-lost)
+                       (not (nloop/nativeadminresult-can-reinit td-lost))
+                       (vio/dmabufentry-lost rx0-c1)
+                       (vio/dmabufentry-device-backed rx0-c1)
+                       (not (nloop/nativeadminresult-ok r-lost)))
+                  "HW-HAL lost buffer retains device-backed and blocks resume" ok)))
+    ok))
+
+;; Build an ICMPv4 Echo Request Ethernet+IPv4 frame wrapped with 12 B virtio RX prefix.
+(def- build-icmp-echo-req-dma ((own-hw str) (peer-hw str) (peer-ip str) (own-ip str)
+                               (ident i64) (seq i64)) -> str
+  (let* (((b0 !strbuf) (strbuf-new 12))
+         ((b0 !strbuf) (strbuf-push-byte! b0 8))
+         ((b0 !strbuf) (strbuf-push-byte! b0 0))
+         ((b0 !strbuf) (strbuf-push-byte! b0 0))
+         ((b0 !strbuf) (strbuf-push-byte! b0 0))
+         ((b0 !strbuf) (strbuf-push-byte! b0 (fxand (fxshr ident 8) 255)))
+         ((b0 !strbuf) (strbuf-push-byte! b0 (fxand ident 255)))
+         ((b0 !strbuf) (strbuf-push-byte! b0 (fxand (fxshr seq 8) 255)))
+         ((b0 !strbuf) (strbuf-push-byte! b0 (fxand seq 255)))
+         ((b0 !strbuf) (strbuf-push-str! b0 "PING"))
+         (zmsg (strbuf-to-str b0))
+         (csum (l2/l2l3-icmp-checksum zmsg 0 12))
+         ((b1 !strbuf) (strbuf-new 12))
+         ((b1 !strbuf) (strbuf-push-str! b1 (sub zmsg 0 2)))
+         ((b1 !strbuf) (strbuf-push-byte! b1 (fxand (fxshr csum 8) 255)))
+         ((b1 !strbuf) (strbuf-push-byte! b1 (fxand csum 255)))
+         ((b1 !strbuf) (strbuf-push-str! b1 (sub zmsg 4 12)))
+         (ip-pkt (res/ok-val (l2/l2l3-ipv4-build peer-ip own-ip 1 (fx+ 10 seq) (strbuf-to-str b1) 1500)))
+         (eth-fr (res/ok-val (l2/l2l3-eth-build-padded own-hw peer-hw (l2/ETH-TYPE-IPV4) ip-pkt))))
+    (cat (repeat-byte 0 12) eth-fr)))
+
+;; Send n ICMP echo requests at the same now-ms and return the count of icmp_echo_reply responses.
+(def- send-icmp-burst-loop ((i i64) (n i64) (lp nloop/NativeLoopState) (own-hw str)
+                            (peer-hw str) (peer-ip str) (own-ip str) (replies i64)) -> i64
+  (if (fx>= i n)
+    replies
+    (let* ((dma (build-icmp-echo-req-dma own-hw peer-hw peer-ip own-ip 7 i))
+           (rx (nloop/os-net-native-on-rx-complete lp 1 i 1 (len dma) dma))
+           (lp1 (nloop/nativerxresult-loop rx))
+           (is-rep (equal (nloop/nativerxresult-kind rx) "icmp_echo_reply"))
+           (lp2 (if (and is-rep (not (null (nloop/nativerxresult-reply-desc rx))))
+                  (let ((d (unwrap-desc (nloop/nativerxresult-reply-desc rx))))
+                    (nloop/nativetxresult-loop
+                      (nloop/os-net-native-on-tx-complete lp1 1 (vio/virtiodesc-buf-id d)
+                                                         (vio/virtiodesc-gen d) 0)))
+                  lp1)))
+      (send-icmp-burst-loop (fx+ i 1) n lp2 own-hw peer-hw peer-ip own-ip
+                            (if is-rep (fx+ replies 1) replies)))))
+
+;; Test 6: CR1 regressions for AlienFS shared provenance join and platform/policy/layout qualification
+;; (Opus C1/M2, Codex C1/H1, Neon CR1-01/CR1-02).
+(def- test-cr1-alienfs-prov-and-platform () -> bool !io
+  (let* ((ok t)
+         (pol-vmm (build-t2-int-policy (prof/BACKEND-NATIVE-VMM)))
+         (pol-nat (build-t2-int-policy (prof/BACKEND-NATIVE)))
+         (own-hw (l2/l2l3-mac-bytes 82 84 0 101 67 33))
+         (plat-vmm (vio/make-platformconfig
+                     (vio/DRIVER-ROW-RING3) (prof/PROFILE-T2) (prof/BACKEND-NATIVE-VMM)
+                     nil nil nil 32 nil t t nil nil nil nil t t t nil nil))
+         (plat-t1 (vio/make-platformconfig
+                    (vio/DRIVER-ROW-T1-KERNEL) (prof/PROFILE-T1) (prof/BACKEND-NATIVE)
+                    nil nil nil 0 nil nil nil t t t nil t t t nil nil))
+         (seed (cat "0123456789ABCDEF0123456789ABCDEF" "FEDCBA9876543210FEDCBA9876543210"))
+         (ent-t (ent/hal-entropy-test-new seed))
+         ;; 1. Pre-restricted AlienFS domain (hwm=3, fhwm=3, sinks=1): open refused & prov preserved!
+         (fs0 (build-test-fs-store))
+         (d-pre (acc-fs/make-domainstate (prof/DOM-COUNTER) "counter" 1 nil 3 3 1 0))
+         (fs1 (fss/os-fs-set-domain fs0 d-pre))
+         (lp0 (res/ok-val (nloop/os-net-native-loop-boot
+                            1 1000 pol-vmm plat-vmm own-hw ent-t fs1
+                            (vio/NATIVE-VMM-APERTURE-BASE) nil
+                            (vio/BACKEND-KIND-VIRTIO) nil nil nil (cs/net-boot-prereqs-ok) t)))
+         (st0 (pipe/netpipestate-broker (nloop/nativeloopstate-pipe lp0)))
+         (caller9 (cs/make-netcaller 1 (prof/DOM-COUNTER) 1))
+         (ep-slot (find-slot st0 (prof/DOM-COUNTER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (op-r (nloop/os-net-native-open-udp lp0 caller9 ep-slot "udp://static.example.net:9000"))
+         (fs-after (nloop/nativeloopstate-fs (nloop/nativeopenresult-loop op-r)))
+         (d-after (if (null fs-after) nil (fss/os-fs-get-domain fs-after (prof/DOM-COUNTER))))
+         (ok (chk (and (not (nloop/nativeopenresult-ok op-r))
+                       (equal (nloop/nativeopenresult-code op-r) "ERR_RIGHTS")
+                       (not (null d-after))
+                       (fx= (acc-fs/domainstate-hwm-cls d-after) 3)
+                       (fx= (acc-fs/domainstate-foreign-hwm d-after) 3)
+                       (fx= (acc-fs/domainstate-sinks-ceil d-after) 1))
+                  "pre-restricted AlienFS domain (3,3,1) refused ERR_RIGHTS and never lowered" ok))
+         ;; 2. Mismatched policy/platform/backend-kind/aperture/test-entropy MUST fail closed!
+         (b-nat-vmm (nloop/os-net-native-loop-boot
+                      1 1000 pol-nat plat-vmm own-hw ent-t nil 4096 nil
+                      (vio/BACKEND-KIND-VIRTIO) nil nil nil (cs/net-boot-prereqs-ok) t))
+         (b-t2-t1 (nloop/os-net-native-loop-boot
+                    1 1000 pol-nat plat-t1 own-hw ent-t nil 4096 nil
+                    (vio/BACKEND-KIND-VIRTIO) nil nil nil (cs/net-boot-prereqs-ok) t))
+         (b-hal-mis (nloop/os-net-native-loop-boot
+                      1 1000 pol-vmm plat-vmm own-hw ent-t nil (vio/NATIVE-VMM-APERTURE-BASE) nil
+                      (vio/BACKEND-KIND-HAL) nil nil nil (cs/net-boot-prereqs-ok) t))
+         (b-vmm-hal (nloop/os-net-native-loop-boot
+                      1 1000 pol-vmm plat-vmm own-hw ent-t nil (vio/NATIVE-VMM-APERTURE-BASE) nil
+                      (vio/BACKEND-KIND-VIRTIO) t nil nil (cs/net-boot-prereqs-ok) t))
+         (partial-regs (list (vio/make-apertureregion "rx_vq" (vio/NATIVE-VMM-APERTURE-BASE) 4096 nil)))
+         (b-partial (nloop/os-net-native-loop-boot
+                      1 1000 pol-vmm plat-vmm own-hw ent-t nil (vio/NATIVE-VMM-APERTURE-BASE)
+                      partial-regs (vio/BACKEND-KIND-VIRTIO) nil nil nil (cs/net-boot-prereqs-ok) t))
+         (b-test-ent (nloop/os-net-native-loop-boot
+                       1 1000 pol-vmm plat-vmm own-hw ent-t nil (vio/NATIVE-VMM-APERTURE-BASE) nil
+                       (vio/BACKEND-KIND-VIRTIO) nil nil nil (cs/net-boot-prereqs-ok) nil))
+         (ok (chk (and (res/err-p b-nat-vmm) (res/err-p b-t2-t1) (res/err-p b-hal-mis)
+                       (res/err-p b-vmm-hal) (res/err-p b-partial) (res/err-p b-test-ent))
+                  "mismatched policy/platform/aperture/test-entropy all fail closed at boot" ok)))
+    ok))
+
+;; Test 7: CR1 regressions for ICMPv4 10/s rate limit, post-ring-fault drain + fencing, and
+;; anti-spoof teardown (Neon CR1-03/04/05/11, Opus H2, Codex M1).
+(def- test-cr1-icmp-ringfault-spoof () -> bool !io
+  (let* ((ok t)
+         (pol-vmm (build-t2-int-policy (prof/BACKEND-NATIVE-VMM)))
+         (own-hw (l2/l2l3-mac-bytes 82 84 0 101 67 33))
+         (peer-hw (l2/l2l3-mac-bytes 82 84 0 18 52 86))
+         (own-ip (l2/l2l3-ipv4-bytes 192 168 1 20))
+         (peer-ip (l2/l2l3-ipv4-bytes 192 168 1 10))
+         (plat-vmm (vio/make-platformconfig
+                     (vio/DRIVER-ROW-RING3) (prof/PROFILE-T2) (prof/BACKEND-NATIVE-VMM)
+                     nil nil nil 32 nil t t nil nil nil nil t t t nil nil))
+         (seed (cat "0123456789ABCDEF0123456789ABCDEF" "FEDCBA9876543210FEDCBA9876543210"))
+         (lp0 (res/ok-val (nloop/os-net-native-loop-boot
+                            1 1000 pol-vmm plat-vmm own-hw (ent/hal-entropy-test-new seed) nil
+                            (vio/NATIVE-VMM-APERTURE-BASE) nil
+                            (vio/BACKEND-KIND-VIRTIO) nil nil nil (cs/net-boot-prereqs-ok) t)))
+         ;; 1. 25 ICMP echo requests at now-ms = 1000 -> EXACTLY 10 replies!
+         (icmp-reps (send-icmp-burst-loop 0 25 lp0 own-hw peer-hw peer-ip own-ip 0))
+         (ok (chk (fx= icmp-reps 10)
+                  (cat "ICMPv4 echo rate limit caps 25 requests at 10 replies (got " (str icmp-reps) ")") ok))
+         ;; 2. Ring fault on RX buf 0 -> interface immediately FENCING & buf 1 delivers ZERO frames!
+         (rf (nloop/os-net-native-on-rx-complete lp0 1 0 1 1527 (repeat-byte 0 1536)))
+         (lp-rf (nloop/nativerxresult-loop rf))
+         (ifc-rf (get (pipe/netpipestate-ifcs (nloop/nativeloopstate-pipe lp-rf)) 1))
+         (icmp1 (build-icmp-echo-req-dma own-hw peer-hw peer-ip own-ip 9 1))
+         (rx-after (nloop/os-net-native-on-rx-complete lp-rf 1 1 1 (len icmp1) icmp1))
+         (ok (chk (and (equal (nloop/nativerxresult-kind rf) "ring_fault")
+                       (fx= (ifc/ifclifecycle-fsm-state ifc-rf) (ifc/IFC-FSM-FENCING))
+                       (not (equal (nloop/nativerxresult-kind rx-after) "icmp_echo_reply"))
+                       (null (nloop/nativerxresult-reply-desc rx-after)))
+                  "ring fault fences interface and delivers zero frames on subsequent RX buf 1" ok))
+         ;; 3. Spoofed hw-hal-present=t, is-native-vmm=nil on native-vmm teardown -> device-backed=t & no reinit!
+         (all64 (range-list-loop 0 64 nil))
+         (ack-sp (vio/make-teardownack t t t t nil t t all64 nil all64 nil nil nil))
+         (td-sp (nloop/os-net-native-fault lp0 ack-sp))
+         (lp-sp (nloop/nativeadminresult-loop td-sp))
+         (rx0-sp (get (vio/virtiodriverstate-rx-bufs (nloop/nativeloopstate-drv lp-sp)) 0))
+         (ok (chk (and (not (nloop/nativeadminresult-can-reinit td-sp))
+                       (vio/dmabufentry-device-backed rx0-sp)
+                       (fx= (len (map-keys (nloop/nativeloopstate-conn-handles lp-sp))) 0))
+                  "spoofed hw-hal-present on VMM teardown keeps device-backed=t and clears conn-handles" ok)))
+    ok))
+
+;; Test 8: CR1 regressions for genuine entropy UDP ports, zero handle/op leaks, ARP-miss TX rollback,
+;; close during pending DNS, DNS tick rollover, and failed DNS post rollback (Opus H1/M1/L2,
+;; Codex H3/H4/M1, Neon CR1-06/07/08/09).
+(def- test-cr1-entropy-ports-and-leaks () -> bool !io
+  (let* ((ok t)
+         (pol (build-t2-int-policy (prof/BACKEND-NATIVE-VMM)))
+         (own-hw (l2/l2l3-mac-bytes 82 84 0 101 67 33))
+         (peer-hw (l2/l2l3-mac-bytes 82 84 0 18 52 86))
+         (resv-hw (l2/l2l3-mac-bytes 82 84 0 17 34 51))
+         (own-ip (l2/l2l3-ipv4-bytes 192 168 1 20))
+         (peer-ip (l2/l2l3-ipv4-bytes 192 168 1 11))
+         (resv-ip (l2/l2l3-ipv4-bytes 192 168 1 53))
+         (plat (vio/make-platformconfig
+                 (vio/DRIVER-ROW-RING3) (prof/PROFILE-T2) (prof/BACKEND-NATIVE-VMM)
+                 nil nil nil 32 nil t t nil nil nil nil t t t nil nil))
+         (caller9 (cs/make-netcaller 1 (prof/DOM-COUNTER) 1))
+         ;; 1. Two distinct entropy seeds yield distinct native UDP local ports!
+         (seed-a (cat "0123456789ABCDEF0123456789ABCDEF" "0123456789ABCDEF0123456789ABCDEF"))
+         (seed-b (cat "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"
+                      (cat "YYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYY"
+                           (cat "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
+                                "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"))))
+         (lp-a0 (res/ok-val (nloop/os-net-native-loop-boot
+                              1 1000 pol plat own-hw (ent/hal-entropy-test-new seed-a) nil
+                              (vio/NATIVE-VMM-APERTURE-BASE) nil
+                              (vio/BACKEND-KIND-VIRTIO) nil nil nil (cs/net-boot-prereqs-ok) t)))
+         (lp-b0 (res/ok-val (nloop/os-net-native-loop-boot
+                              1 1000 pol plat own-hw (ent/hal-entropy-test-new seed-b) nil
+                              (vio/NATIVE-VMM-APERTURE-BASE) nil
+                              (vio/BACKEND-KIND-VIRTIO) nil nil nil (cs/net-boot-prereqs-ok) t)))
+         (slot-a (find-slot (pipe/netpipestate-broker (nloop/nativeloopstate-pipe lp-a0))
+                            (prof/DOM-COUNTER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (op-a (nloop/os-net-native-open-udp lp-a0 caller9 slot-a "udp://static.example.net:9000"))
+         (op-b (nloop/os-net-native-open-udp lp-b0 caller9 slot-a "udp://static.example.net:9000"))
+         (port-a (get (nloop/nativeloopstate-conn-local-ports (nloop/nativeopenresult-loop op-a))
+                      (nloop/nativeopenresult-conn-id op-a)))
+         (port-b (get (nloop/nativeloopstate-conn-local-ports (nloop/nativeopenresult-loop op-b))
+                      (nloop/nativeopenresult-conn-id op-b)))
+         (ok (chk (and (nloop/nativeopenresult-ok op-a) (nloop/nativeopenresult-ok op-b)
+                       (not (fx= port-a port-b)))
+                  (cat "distinct entropy seeds yield distinct UDP local ports ("
+                       (str port-a) " vs " (str port-b) ")") ok))
+         ;; 2. Disabled entropy host-map open leaks ZERO handles and ZERO ops!
+         (lp-d0 (res/ok-val (nloop/os-net-native-loop-boot
+                              1 1000 pol plat own-hw (ent/hal-entropy-disabled) nil
+                              (vio/NATIVE-VMM-APERTURE-BASE) nil
+                              (vio/BACKEND-KIND-VIRTIO) nil nil nil (cs/net-boot-prereqs-ok) nil)))
+         (op-d1 (nloop/os-net-native-open-udp lp-d0 caller9 slot-a "udp://static.example.net:9000"))
+         (st-d1 (pipe/netpipestate-broker (nloop/nativeloopstate-pipe (nloop/nativeopenresult-loop op-d1))))
+         (ok (chk (and (not (nloop/nativeopenresult-ok op-d1))
+                       (fx= (len (map-keys (cs/netbrokerstate-handles st-d1))) 0)
+                       (fx= (len (map-keys (cs/netbrokerstate-ops st-d1))) 0))
+                  "failed S3/S4 open cleans up handle and op with zero leaks" ok))
+         ;; 3. 4 cold ARP misses do NOT leak TX queue units -> 5th warm send succeeds!
+         (lp-m0 (nloop/nativeopenresult-loop op-a))
+         (ha (nloop/nativeopenresult-handle op-a))
+         (hga (nloop/nativeopenresult-handle-gen op-a))
+         (lp-m1 (nloop/nativesendresult-loop (nloop/os-net-native-send-udp lp-m0 caller9 ha hga "M1")))
+         (lp-m2 (nloop/nativesendresult-loop (nloop/os-net-native-send-udp lp-m1 caller9 ha hga "M2")))
+         (lp-m3 (nloop/nativesendresult-loop (nloop/os-net-native-send-udp lp-m2 caller9 ha hga "M3")))
+         (lp-m4 (nloop/nativesendresult-loop (nloop/os-net-native-send-udp lp-m3 caller9 ha hga "M4")))
+         (arp-p (cat (repeat-byte 0 12)
+                     (res/ok-val (l2/l2l3-eth-build-padded
+                                   own-hw peer-hw (l2/ETH-TYPE-ARP)
+                                   (res/ok-val (l2/l2l3-arp-build-payload
+                                                 (l2/ARP-OP-REPLY) peer-hw peer-ip own-hw own-ip))))))
+         (lp-m5 (nloop/nativerxresult-loop (nloop/os-net-native-on-rx-complete lp-m4 1 0 1 (len arp-p) arp-p)))
+         (s5 (nloop/os-net-native-send-udp lp-m5 caller9 ha hga "WARM-5"))
+         (ok (chk (nloop/nativesendresult-ok s5)
+                  "4 cold ARP misses leak zero TX queue units so 5th warm send succeeds" ok))
+         ;; 4. Close during pending DNS retires ResolveRecord and removes pending-dns entry!
+         (op-dns1 (nloop/os-net-native-open-udp lp-b0 caller9 slot-a "udp://api.example.net:9000"))
+         (rid1 (nloop/nativeopenresult-res-id op-dns1))
+         (cl-dns1 (nloop/os-net-native-close-udp (nloop/nativeopenresult-loop op-dns1) caller9
+                                                 (nloop/nativeopenresult-handle op-dns1)
+                                                 (nloop/nativeopenresult-handle-gen op-dns1)))
+         (lp-cl1 (car cl-dns1))
+         (ok (chk (and (not (has (nloop/nativeloopstate-pending-dns lp-cl1) rid1))
+                       (not (has (cs/netbrokerstate-resolves
+                                   (pipe/netpipestate-broker (nloop/nativeloopstate-pipe lp-cl1)))
+                                 rid1)))
+                  "close during pending DNS retires ResolveRecord and clears pending-dns" ok))
+         ;; 5. os-net-native-tick drives DNS attempt-1 rollover (to attempt 2) and attempt-2 timeout!
+         (op-dns2 (nloop/os-net-native-open-udp lp-b0 caller9 slot-a "udp://api.example.net:9000"))
+         (rid2 (nloop/nativeopenresult-res-id op-dns2))
+         (lp-tk1 (nloop/os-net-native-tick (nloop/nativeopenresult-loop op-dns2) 2500))
+         (r-tk1 (get (cs/netbrokerstate-resolves
+                       (pipe/netpipestate-broker (nloop/nativeloopstate-pipe lp-tk1))) rid2))
+         (lp-tk2 (nloop/os-net-native-tick lp-tk1 4000))
+         (ok (chk (and (has (nloop/nativeloopstate-pending-dns lp-tk1) rid2)
+                       (fx= (cs/resolverecord-attempt r-tk1) 2)
+                       (not (has (nloop/nativeloopstate-pending-dns lp-tk2) rid2)))
+                  "os-net-native-tick rolls DNS attempt 1 -> 2 and retires on attempt 2 timeout" ok))
+         ;; 6. Failed DNS post (faulted driver) does NOT set post-sent=t or return dns_query_sent!
+         (arp-rv (cat (repeat-byte 0 12)
+                      (res/ok-val (l2/l2l3-eth-build-padded
+                                    own-hw resv-hw (l2/ETH-TYPE-ARP)
+                                    (res/ok-val (l2/l2l3-arp-build-payload
+                                                  (l2/ARP-OP-REPLY) resv-hw resv-ip own-hw own-ip))))))
+         (lp-w0 (nloop/nativerxresult-loop
+                  (nloop/os-net-native-on-rx-complete (nloop/nativeopenresult-loop op-dns2)
+                                                     1 0 1 (len arp-rv) arp-rv)))
+         (lp-flt (nloop/nativerxresult-loop
+                   (nloop/os-net-native-on-rx-complete lp-w0 1 1 1 1527 (repeat-byte 0 1536))))
+         (dp-fail (nloop/os-net-native-send-pending-dns lp-flt rid2))
+         (pd-after (get (nloop/nativeloopstate-pending-dns (nloop/nativeopenresult-loop dp-fail)) rid2))
+         (ok (chk (and (not (nloop/nativeopenresult-ok dp-fail))
+                       (not (nloop/nativependingdns-post-sent pd-after)))
+                  "failed DNS virtio-post-tx does NOT mark post-sent=t or return dns_query_sent" ok)))
+    ok))
+
+;; Stub HW-HAL entropy reader returning n deterministic bytes for refill tests.
+(def- stub-hw-refill-read ((n i64)) -> (res/Result str str)
+  (if (or (fx< n 1) (fx> n 256))
+    (res/Err "ERR_STATE")
+    (res/Ok (repeat-byte 85 n))))
+
+;; Test 9: CR2 regressions for cross-domain/stale-gen close during pending DNS (Opus CR2-M1/Codex H1),
+;; AlienFS generation mismatch fail-closed (Codex H2/Opus CR2-L1), teardown pending DNS retirement
+;; (Codex M1), VMM+HAL & PROFILE-T1 boot rejection (Neon CR2-01/Codex L1), and HW-HAL entropy refill
+;; (Opus CR2-L3).
+(def- test-cr2-native-regressions () -> bool !io
+  (let* ((ok t)
+         (pol (build-t2-int-policy (prof/BACKEND-NATIVE-VMM)))
+         (own-hw (l2/l2l3-mac-bytes 82 84 0 101 67 33))
+         (plat-vmm (vio/make-platformconfig
+                     (vio/DRIVER-ROW-RING3) (prof/PROFILE-T2) (prof/BACKEND-NATIVE-VMM)
+                     nil nil nil 32 nil t t nil nil nil nil t t t nil nil))
+         (seed (cat "0123456789ABCDEF0123456789ABCDEF" "FEDCBA9876543210FEDCBA9876543210"))
+         (caller9 (cs/make-netcaller 1 (prof/DOM-COUNTER) 1))
+         (foreign-caller (cs/make-netcaller 1 (prof/DOM-KERNEL) 1))
+         (stale-caller (cs/make-netcaller 1 (prof/DOM-COUNTER) 99))
+         ;; 1. Opus CR2-M1 / Codex H1: cross-domain & stale-gen close CANNOT retire victim's pending DNS!
+         (lp0 (res/ok-val (nloop/os-net-native-loop-boot
+                            1 1000 pol plat-vmm own-hw (ent/hal-entropy-test-new seed) nil
+                            (vio/NATIVE-VMM-APERTURE-BASE) nil
+                            (vio/BACKEND-KIND-VIRTIO) nil nil nil (cs/net-boot-prereqs-ok) t)))
+         (slot9 (find-slot (pipe/netpipestate-broker (nloop/nativeloopstate-pipe lp0))
+                           (prof/DOM-COUNTER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (op-v (nloop/os-net-native-open-udp lp0 caller9 slot9 "udp://api.example.net:9000"))
+         (lp-v (nloop/nativeopenresult-loop op-v))
+         (hv (nloop/nativeopenresult-handle op-v))
+         (hgv (nloop/nativeopenresult-handle-gen op-v))
+         (rid-v (nloop/nativeopenresult-res-id op-v))
+         (cl-xdom (nloop/os-net-native-close-udp lp-v foreign-caller hv hgv))
+         (lp-xdom (car cl-xdom))
+         (st-xdom (pipe/netpipestate-broker (nloop/nativeloopstate-pipe lp-xdom)))
+         (cl-stale (nloop/os-net-native-close-udp lp-xdom stale-caller hv hgv))
+         (lp-stale (car cl-stale))
+         (st-stale (pipe/netpipestate-broker (nloop/nativeloopstate-pipe lp-stale)))
+         (ok (chk (and (equal (abi/netoutcome-code (cdr cl-xdom)) "ERR_PERM")
+                       (has (nloop/nativeloopstate-pending-dns lp-xdom) rid-v)
+                       (has (cs/netbrokerstate-resolves st-xdom) rid-v)
+                       (has (cs/netbrokerstate-handles st-xdom) hv)
+                       (equal (abi/netoutcome-code (cdr cl-stale)) "ERR_PRINCIPAL")
+                       (has (nloop/nativeloopstate-pending-dns lp-stale) rid-v)
+                       (has (cs/netbrokerstate-resolves st-stale) rid-v))
+                  "cross-domain & stale-gen close cannot retire victim's pending DNS or handle" ok))
+         ;; 2. Codex M1: fault teardown during pending DNS retires ResolveRecord, handle, and op!
+         (ack-td (vio/make-teardownack t t t t nil nil nil nil nil nil nil nil t))
+         (td-dns (nloop/os-net-native-fault lp-stale ack-td))
+         (lp-td (nloop/nativeadminresult-loop td-dns))
+         (st-td (pipe/netpipestate-broker (nloop/nativeloopstate-pipe lp-td)))
+         (ok (chk (and (fx= (len (map-keys (nloop/nativeloopstate-pending-dns lp-td))) 0)
+                       (fx= (len (map-keys (cs/netbrokerstate-resolves st-td))) 0)
+                       (fx= (len (map-keys (cs/netbrokerstate-handles st-td))) 0)
+                       (fx= (len (map-keys (cs/netbrokerstate-ops st-td))) 0))
+                  "teardown during pending DNS retires ResolveRecords, handles, and ops cleanly" ok))
+         ;; 3. Codex H2 / Opus CR2-L1: AlienFS generation mismatch fails closed at boot AND runtime!
+         (fs-g2 (fss/os-fs-set-domain (build-test-fs-store)
+                                      (acc-fs/make-domainstate (prof/DOM-COUNTER) "counter" 2 nil 3 3 1 0)))
+         (b-g2 (nloop/os-net-native-loop-boot
+                 1 1000 pol plat-vmm own-hw (ent/hal-entropy-test-new seed) fs-g2
+                 (vio/NATIVE-VMM-APERTURE-BASE) nil
+                 (vio/BACKEND-KIND-VIRTIO) nil nil nil (cs/net-boot-prereqs-ok) t))
+         (lp-rt-g2 (nloop/make-nativeloopstate
+                     (nloop/nativeloopstate-pipe lp0) (nloop/nativeloopstate-drv lp0)
+                     (nloop/nativeloopstate-entropy lp0) (nloop/nativeloopstate-arp lp0)
+                     (nloop/nativeloopstate-icmp-rate lp0) fs-g2 (nloop/nativeloopstate-link lp0)
+                     (nloop/nativeloopstate-next-ip-id lp0) (nloop/nativeloopstate-pending-dns lp0)
+                     (nloop/nativeloopstate-tx-tokens lp0) (nloop/nativeloopstate-conn-handles lp0)
+                     (nloop/nativeloopstate-conn-local-ports lp0) nil t nil))
+         (op-g2 (nloop/os-net-native-open-udp lp-rt-g2 caller9 slot9 "udp://static.example.net:9000"))
+         (fs-g2-after (nloop/nativeloopstate-fs (nloop/nativeopenresult-loop op-g2)))
+         (dg2-after (if (null fs-g2-after) nil (fss/os-fs-get-domain fs-g2-after (prof/DOM-COUNTER))))
+         (ok (chk (and (res/err-p b-g2)
+                       (not (nloop/nativeopenresult-ok op-g2))
+                       (equal (nloop/nativeopenresult-code op-g2) "ERR_STALE")
+                       (not (null dg2-after))
+                       (fx= (acc-fs/domainstate-gen dg2-after) 2)
+                       (fx= (acc-fs/domainstate-hwm-cls dg2-after) 3))
+                  "AlienFS gen mismatch fails closed with ERR_STALE at boot and runtime without writeback" ok))
+         ;; 4. Neon CR2-01 & Codex L1: reject VMM+HAL pairing and PROFILE-T1 at native loop boot!
+         (plat-vmm-hal (vio/make-platformconfig
+                         (vio/DRIVER-ROW-RING3) (prof/PROFILE-T2) (prof/BACKEND-NATIVE-VMM)
+                         nil nil nil 32 nil t t nil nil nil nil t t t t t))
+         (b-vmm-hal (nloop/os-net-native-loop-boot
+                      1 1000 pol plat-vmm-hal own-hw (ent/hal-entropy-test-new seed) nil
+                      (vio/NATIVE-VMM-APERTURE-BASE) nil
+                      (vio/BACKEND-KIND-HAL) nil nil nil (cs/net-boot-prereqs-ok) t))
+         (pol-t1 (prof/os-net-demo-policy-t1))
+         (plat-t1 (vio/make-platformconfig
+                    (vio/DRIVER-ROW-T1-KERNEL) (prof/PROFILE-T1) (prof/BACKEND-NATIVE)
+                    nil nil nil 0 nil nil nil t t t nil t t t nil nil))
+         (b-t1 (nloop/os-net-native-loop-boot
+                 1 1000 pol-t1 plat-t1 own-hw (ent/hal-entropy-test-new seed) nil
+                 4096 nil (vio/BACKEND-KIND-VIRTIO) nil nil nil (cs/net-boot-prereqs-ok) t))
+         (ok (chk (and (res/err-p b-vmm-hal) (res/err-p b-t1))
+                  "os-net-native-loop-boot rejects VMM+HAL pairing and PROFILE-T1" ok))
+         ;; 5. Opus CR2-L3: os-net-native-refill-entropy refills exhausted HW-HAL pool!
+         (ent-small (ent/hal-entropy-hw-pool-new t t (repeat-byte 77 32)))
+         (lp-e0 (res/ok-val (nloop/os-net-native-loop-boot
+                              1 1000 pol plat-vmm own-hw ent-small nil
+                              (vio/NATIVE-VMM-APERTURE-BASE) nil
+                              (vio/BACKEND-KIND-VIRTIO) nil nil nil (cs/net-boot-prereqs-ok) nil)))
+         (e-op1 (nloop/os-net-native-open-udp lp-e0 caller9 slot9 "udp://static.example.net:9000"))
+         (e-op2 (nloop/os-net-native-open-udp (nloop/nativeopenresult-loop e-op1) caller9 slot9
+                                              "udp://static.example.net:9000"))
+         (ref-r (nloop/os-net-native-refill-entropy (nloop/nativeopenresult-loop e-op2) 64 stub-hw-refill-read))
+         (e-op3 (if (res/ok-p ref-r)
+                  (nloop/os-net-native-open-udp (res/ok-val ref-r) caller9 slot9
+                                                "udp://static.example.net:9000")
+                  e-op2))
+         (ok (chk (and (nloop/nativeopenresult-ok e-op1)
+                       (not (nloop/nativeopenresult-ok e-op2))
+                       (equal (nloop/nativeopenresult-code e-op2) "ERR_STATE")
+                       (res/ok-p ref-r)
+                       (nloop/nativeopenresult-ok e-op3))
+                  "os-net-native-refill-entropy refills exhausted HW-HAL pool for subsequent opens" ok)))
+    ok))
+
+;; Run all direct os_net_native_loop integration tests.
+(def- test-native-loop-all () -> bool !io
+  (let* ((ok t)
+         (ok (and (test-native-dns-udp-alienfs-e2e) ok))
+         (ok (and (test-disabled-entropy-fail-closed) ok))
+         (ok (and (test-nic-crash-teardown-hwhal) ok))
+         (ok (and (test-cr1-alienfs-prov-and-platform) ok))
+         (ok (and (test-cr1-icmp-ringfault-spoof) ok))
+         (ok (and (test-cr1-entropy-ports-and-leaks) ok))
+         (ok (and (test-cr2-native-regressions) ok)))
+    ok))
+
+;; Entry point for consolidated anet-4 integration suite.
+(def xa-cli-main () -> i64 (!io !exec !fs-ro !try)
+  (let* ((ok t)
+         (ok (and (test-sub-suites) ok))
+         (ok (and (test-closures) ok))
+         (ok (and (test-native-loop-all) ok)))
+    (if ok
+      (progn (print "[PASS] run_aliennet_integration_test") 0)
+      (progn (print-err "[FAIL] run_aliennet_integration_test") 1))))
