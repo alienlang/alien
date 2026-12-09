@@ -117,12 +117,12 @@
     (let* ((ps (dwudfdef-params udf)) (np (pvec-len ps)) (body (dwudfdef-body-src udf)))
       (if (fx= np 1)
         (let ((p0 (pvec-ref ps 0)))
-          (cat "(def udf-scalar ((" p0 " f64)) -> f64 " body ")\n"
+          (cat "(def udf-scalar ((" p0 " f64)) -> f64 " body "\n)\n"
                "(def udf-lp ((a f64-vec) (i i64) (n i64) (out f64-vec)) -> f64-vec "
                "(if (fx>= i n) out (udf-lp a (fx+ i 1) n (f64-vec-set out i (udf-scalar (f64-vec-ref a i))))))\n"
                "(def udf-batch ((a f64-vec) (n i64)) -> f64-vec (udf-lp a 0 n (f64-vec-make n 0.0)))"))
         (let ((p0 (pvec-ref ps 0)) (p1 (pvec-ref ps 1)))
-          (cat "(def udf-scalar ((" p0 " f64) (" p1 " f64)) -> f64 " body ")\n"
+          (cat "(def udf-scalar ((" p0 " f64) (" p1 " f64)) -> f64 " body "\n)\n"
                "(def udf-lp ((a f64-vec) (b f64-vec) (i i64) (n i64) (out f64-vec)) -> f64-vec "
                "(if (fx>= i n) out (udf-lp a b (fx+ i 1) n (f64-vec-set out i (udf-scalar (f64-vec-ref a i) (f64-vec-ref b i))))))\n"
                "(def udf-batch ((a f64-vec) (b f64-vec) (n i64)) -> f64-vec (udf-lp a b 0 n (f64-vec-make n 0.0)))")))))
@@ -131,12 +131,12 @@
     (let* ((ps (dwudfdef-params udf)) (np (pvec-len ps)) (body (dwudfdef-body-src udf)))
       (if (fx= np 1)
         (let ((p0 (pvec-ref ps 0)))
-          (cat "(def udf-scalar ((" p0 " i64)) -> i64 " body ")\n"
+          (cat "(def udf-scalar ((" p0 " i64)) -> i64 " body "\n)\n"
                "(def udf-lp ((a i64-vec) (i i64) (n i64) (out i64-vec)) -> i64-vec "
                "(if (fx>= i n) out (udf-lp a (fx+ i 1) n (i64-vec-set out i (udf-scalar (i64-vec-ref a i))))))\n"
                "(def udf-batch ((a i64-vec) (n i64)) -> i64-vec (udf-lp a 0 n (i64-vec-make n 0)))"))
         (let ((p0 (pvec-ref ps 0)) (p1 (pvec-ref ps 1)))
-          (cat "(def udf-scalar ((" p0 " i64) (" p1 " i64)) -> i64 " body ")\n"
+          (cat "(def udf-scalar ((" p0 " i64) (" p1 " i64)) -> i64 " body "\n)\n"
                "(def udf-lp ((a i64-vec) (b i64-vec) (i i64) (n i64) (out i64-vec)) -> i64-vec "
                "(if (fx>= i n) out (udf-lp a b (fx+ i 1) n (i64-vec-set out i (udf-scalar (i64-vec-ref a i) (i64-vec-ref b i))))))\n"
                "(def udf-batch ((a i64-vec) (b i64-vec) (n i64)) -> i64-vec (udf-lp a b 0 n (i64-vec-make n 0)))")))))
@@ -208,4 +208,3 @@
             (let ((v (at sb 1)))
               (if (fixnump v) (res/Ok v) (res/Err (s/DwErrTypeError "JIT sandbox did not return i64"))))
             (res/Err (s/DwErrUnsupported (cat "JIT sandbox rejected/failed: " (str (at sb 1)))))))))))
-

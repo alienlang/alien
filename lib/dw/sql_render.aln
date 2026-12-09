@@ -50,7 +50,10 @@
     (or (ident-lower-start-p b) (and (fx>= b 48) (fx<= b 57))))
 
   (def- ident-simple-lp ((st str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t (if (ident-lower-cont-p (byte st i)) (ident-simple-lp st (fx+ i 1) n) nil)))
+    (cond
+      ((fx>= i n) t)
+      ((ident-lower-cont-p (byte st i)) (ident-simple-lp st (fx+ i 1) n))
+      (t nil)))
 
   (def- sql-reserved-words () -> str
     "|select|from|where|table|index|order|group|limit|offset|default|desc|asc|in|as|set|case|end|join|on|by|having|distinct|all|union|exists|between|like|ilike|is|into|alter|begin|commit|rollback|insert|update|delete|create|drop|null|true|false|and|or|not|left|right|inner|outer|cross|user|values|when|then|else|cast|extract|primary|key|check|references|foreign|unique|constraint|to|with|if|raise|returning|window|over|partition|nulls|first|last|escape|")
@@ -226,6 +229,13 @@
         (escape-like-prefix-lp st (fx+ i 1) n
                                (cons (if (or (fx= b 37) (fx= b 95) (fx= b 33)) (cat "!" ch) ch) acc)))))
 
+  ;; Escape SQLite GLOB metacharacters '*', '?' and '[' inside character classes for case-sensitive bytewise prefix match.
+  (def- escape-glob-prefix-lp ((st str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n) (bytes-concat (reverse acc))
+      (let ((b (byte st i)) (ch (sub st i (fx+ i 1))))
+        (escape-glob-prefix-lp st (fx+ i 1) n
+                               (cons (if (or (fx= b 42) (fx= b 63) (fx= b 91)) (cat "[" ch "]") ch) acc)))))
+
   (def- render-in-list ((d SqlDialect) (vals (pvec s/DwVal)) (i i64) (n i64)
                         (idx i64) (ps (list s/DwVal)) (acc (list str))) -> RenderSt
     (if (fx>= i n) (make-renderst (bytes-concat (reverse acc)) idx ps)
@@ -271,8 +281,13 @@
        (match (col-name-at cols ci)
          ((res/Err err) (res/Err err))
          ((res/Ok qn)
-          (res/Ok (make-renderst (cat "(" qn " LIKE " (placeholder d idx) " ESCAPE '!')")
-                                 (fx+ idx 1) (cons (s/DwValStr (cat (escape-like-prefix-lp pfx 0 (len pfx) nil) "%")) ps))))))
+          (match d
+            ((DialectSqlite)
+             (res/Ok (make-renderst (cat "(" qn " GLOB " (placeholder d idx) ")")
+                                    (fx+ idx 1) (cons (s/DwValStr (cat (escape-glob-prefix-lp pfx 0 (len pfx) nil) "*")) ps))))
+            (_
+             (res/Ok (make-renderst (cat "(" qn " LIKE " (placeholder d idx) " ESCAPE '!')")
+                                    (fx+ idx 1) (cons (s/DwValStr (cat (escape-like-prefix-lp pfx 0 (len pfx) nil) "%")) ps))))))))
       ((p/PredLike ci pat esc)
        (match (col-name-at cols ci)
          ((res/Err err) (res/Err err))
@@ -284,8 +299,13 @@
              (res/Ok (make-renderst (cat "(" qn " LIKE " (placeholder d idx) " ESCAPE " (placeholder d (fx+ idx 1)) ")")
                                     (fx+ idx 2) (cons (s/DwValStr (bytes-byte esc)) (cons (s/DwValStr pat) ps)))))
             (t
-             (res/Ok (make-renderst (cat "(" qn " LIKE " (placeholder d idx) ")")
-                                    (fx+ idx 1) (cons (s/DwValStr pat) ps))))))))
+             (match d
+               ((DialectPostgres)
+                (res/Ok (make-renderst (cat "(" qn " LIKE " (placeholder d idx) " ESCAPE '')")
+                                       (fx+ idx 1) (cons (s/DwValStr pat) ps))))
+               (_
+                (res/Ok (make-renderst (cat "(" qn " LIKE " (placeholder d idx) ")")
+                                       (fx+ idx 1) (cons (s/DwValStr pat) ps))))))))))
       ((p/PredIn e vals neg)
        (match (render-expr d cols e idx ps)
          ((res/Err err) (res/Err err))
@@ -416,16 +436,20 @@
 
   (def- render-aggs ((d SqlDialect) (ics (pvec ColRef)) (aggs (pvec p/DwAggSpec)) (i i64) (n i64) (has-g bool)
                      (idx i64) (ps (list s/DwVal)) (acc (list str))) -> (res/Result RenderSt s/DwErr)
-    (if (fx>= i n) (res/Ok (make-renderst (bytes-concat (reverse acc)) idx ps))
+    (if (fx>= i n)
+      (res/Ok (make-renderst (bytes-concat (reverse acc)) idx ps))
       (let* ((sp (pvec-ref aggs i))
              (sep (if (or has-g (fx> i 0)) ", " ""))
              (aex (p/dwaggspec-expr sp))
-             (ex-res (if (not (null aex))
-                       (render-expr d ics aex idx ps)
-                       (if (fx< (p/dwaggspec-col sp) 0) (res/Ok (make-renderst "*" idx ps))
-                         (match (col-name-at ics (p/dwaggspec-col sp))
-                           ((res/Err e) (res/Err e))
-                           ((res/Ok qn) (res/Ok (make-renderst qn idx ps))))))))
+             (ex-res
+               (cond
+                 ((not (null aex)) (render-expr d ics aex idx ps))
+                 ((fx< (p/dwaggspec-col sp) 0)
+                  (res/Ok (make-renderst "*" idx ps)))
+                 (t
+                  (match (col-name-at ics (p/dwaggspec-col sp))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok qn) (res/Ok (make-renderst qn idx ps))))))))
         (match ex-res
           ((res/Err e) (res/Err e))
           ((res/Ok st)
@@ -461,11 +485,13 @@
                                          (if (p/dwsortkey-nulls-first k) " NULLS FIRST" " NULLS LAST")) acc)))))))
 
   (def- render-scan-proj ((all-cs (pvec ColRef)) (proj (pvec i64)) (i i64) (n i64) (acc (list str))) -> (res/Result str s/DwErr)
-    (if (fx= n 0) (res/Ok "*")
-      (if (fx>= i n) (res/Ok (bytes-concat (reverse acc)))
-        (match (col-name-at all-cs (pvec-ref proj i))
-          ((res/Err e) (res/Err e))
-          ((res/Ok qn) (render-scan-proj all-cs proj (fx+ i 1) n (cons (cat (if (fx> i 0) ", " "") qn) acc)))))))
+    (cond
+      ((fx= n 0) (res/Ok "*"))
+      ((fx>= i n) (res/Ok (bytes-concat (reverse acc))))
+      (t
+       (match (col-name-at all-cs (pvec-ref proj i))
+         ((res/Err e) (res/Err e))
+         ((res/Ok qn) (render-scan-proj all-cs proj (fx+ i 1) n (cons (cat (if (fx> i 0) ", " "") qn) acc)))))))
 
   (def- render-join-keys ((lcs (pvec ColRef)) (rcs (pvec ColRef)) (lk (pvec i64)) (rk (pvec i64))
                           (i i64) (n i64) (acc (list str))) -> (res/Result str s/DwErr)

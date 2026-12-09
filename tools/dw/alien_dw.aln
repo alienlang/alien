@@ -118,10 +118,23 @@
                 (cdr (run-script sess (str (at rr 1)))))))))
         (t (cli-usage-err (cat "unknown argument: " flag)))))))
 
+;; Strip optional leading `--call <fn> [--]` prefix for compatibility with `--call main -- -e '...'`.
+(def- strip-call-prefix ((args (list str))) -> (res/Result (list str) str)
+  (if (and (not (null args)) (equal (car args) "--call"))
+    (if (null (cdr args))
+      (res/Err "missing function name operand for --call")
+      (let ((after (cdr (cdr args))))
+        (if (and (not (null after)) (equal (car after) "--"))
+          (res/Ok (cdr after))
+          (res/Ok after))))
+    (res/Ok args)))
+
 ;; Standalone CLI entrypoint returning real POSIX exit status (0=ok, 1=AQL/IO error, 2=CLI usage error).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !actors !try)
   (let ((argv (sys-argv)) (sess (ss/dw-aql-session-new 8)))
-    (parse-args-loop (if (null argv) nil (cdr argv)) sess)))
+    (match (strip-call-prefix (if (null argv) nil (cdr argv)))
+      ((res/Err msg) (cli-usage-err msg))
+      ((res/Ok args) (parse-args-loop args sess)))))
 
 ;; Compatibility alias for callers invoking `main`.
 (def main () -> i64 (!io !fs !fs-ro !actors !try)
