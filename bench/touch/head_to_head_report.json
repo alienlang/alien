@@ -677,9 +677,9 @@
   "formal_verification_lean4": {
     "lean_version": "4.36.0",
     "sorry_count": 0,
-    "theorems_verified": 300,
+    "theorems_verified": 325,
     "file": "lib/touch/verify_touch_theorems.lean",
-    "axiom_audit": "300/300 public theorems Init-only axiom-audited via run_verify.aln --verify-acr-file"
+    "axiom_audit": "325/325 public theorems Init-only axiom-audited via run_verify.aln --verify-acr-file"
   },
   "memory_slab_tiers_aot_only_release_bytes": {
     "AM_SLAB_WIDGET": 629056,
@@ -1261,6 +1261,51 @@
     "wave19e_lean300_and_docs_sync": {
       "lean4_public_theorems_verified": 300,
       "lean4_total_theorems_verified": 308
+    }
+  },
+  "wave20_sub70kib_shell_3provider_host_audit_studio_v7_and_lean325": {
+    "wave20a_native_host_prop_dedup": {
+      "ios_uikit_reload_ms": 6.26,
+      "ios_and_android_animation_safe_dedup": true
+    },
+    "wave20b_sub70kib_cold_shell_and_arm64_fast_paths": {
+      "release_vm_wasm_raw_bytes": 92462,
+      "release_vm_wasm_gz9_bytes": 43007,
+      "aot_core_wasm_raw_bytes": 69890,
+      "aot_core_wasm_gz9_bytes": 32392,
+      "alienpic_app_aot_wasm_raw_bytes": 51137,
+      "alienpic_app_aot_wasm_gz9_bytes": 14017,
+      "core_js_gz9_bytes": 18658,
+      "shell_glue_gz9_bytes": 5901,
+      "cold_ui_shell_gz9_bytes": 70968,
+      "core_plus_app_aot_gz9_bytes": 46409,
+      "arm64_alienpic_ios_obj_bytes": 84701,
+      "arm64_alienpic_android_obj_bytes": 98032,
+      "size_budget_gate_files_audited_zero_bloat": 64,
+      "gh_pages_wasm_ip_hits": 0
+    },
+    "wave20c_3provider_host_and_arm64_audit": {
+      "independent_reviewers": 3,
+      "files_audited": 11,
+      "confirmed_fixes_landed": 15,
+      "apple_silicon_m4_pro_alienpic22_direct_arm64_pinch_p50_us": 9.75,
+      "apple_silicon_m4_pro_alienpic22_direct_arm64_pinch_min_us": 8.62,
+      "apple_silicon_m4_pro_alienpic22_direct_arm64_pinch_p99_us": 13.29,
+      "apple_silicon_m4_pro_alienpic22_clang_o2_pinch_p50_us": 10.79,
+      "apple_silicon_m4_pro_alienpic22_clang_o2_pinch_p99_us": 14.42,
+      "speedup_vs_clang_o2_pinch_p50": 1.11,
+      "apple_silicon_m4_pro_w3_lazy10k_direct_arm64_p50_us": 1.96,
+      "apple_silicon_m4_pro_w3_lazy10k_direct_arm64_min_us": 1.71,
+      "apple_silicon_m4_pro_w3_lazy10k_clang_o2_p50_us": 2.08
+    },
+    "wave20d_studio_v7_multiarch_bpe_and_delay_fb": {
+      "ml_mobile_llama3_and_qwen3_bpe_verified": true,
+      "audio_rt_delay_fb_cycle_verified": true,
+      "core_bloat_bytes": 0
+    },
+    "wave20e_lean325_and_docs_sync": {
+      "lean4_public_theorems_verified": 325,
+      "lean4_total_theorems_verified": 335
     }
   }
 }
