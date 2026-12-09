@@ -853,7 +853,7 @@
            ;; retried, and accept clears the O_NONBLOCK Darwin accept inherits (accept4 semantics).
            (acc (p2b-chunk-with c-dlib (list "BRANCH26\t_accept\n")))
            (nb-lbl (p2b-bl-after acc "cset\tx1, ne"))
-           (aloop (p2b-chunk-with c-dlib (list "#0x5f5, lsl #16" "; =524288")))
+           (aloop (p2b-chunk-with c-dlib (list "#0x5f5, lsl #16" "; =524288" "cmn\tx0, #0x58")))
            (s16 (p2b-check s15 "audit F3: Apple accept sets O_NONBLOCK exactly per SOCK_NONBLOCK (clears the inherited flag)"
                   (and b-dlib (p2b-has-p acc "#0x800") (fx> (len nb-lbl) 0))))
            (s17 (p2b-check s16 "audit F3: Apple node accept loop: nonblocking listener, stop flag re-read after ppoll, -EAGAIN retried"

@@ -113,7 +113,7 @@ Added to `tools/xa_cli.aln`, `src/xa_comp_mod.aln`, and `src/xa_air_rt_w1_sys.al
 - `--link-exe <path>` / `--link-shared <path>` / `--link-staticlib <path>` *(optional convenience in `alien` CLI only)*, with repeatable `--link-lib <name>` (`-l<name>`) and `--link-dir <dir>` (`-L<dir>`): emits a temp `.o` via `--out-obj` and runs host `cc` / `ar`. On Linux, `--link-exe` and `--link-shared` automatically pass `-pthread`. Fails cleanly if `cc`/`ar` is absent. Never invoked by `alien-compiler`.
 
 **Linux host linking contract for `--out-obj --lib` artifacts:**
-A Linux `.o` or `.a` compiled in `--lib` mode references standard POSIX libc/pthread symbols (`pthread_key_create`, `pthread_key_delete`, `pthread_getspecific`, `pthread_setspecific`, `pthread_create`, `pthread_self`, `pthread_getattr_np`, `pthread_attr_getstack`, `pthread_attr_destroy`, `getauxval`). Host link commands on Linux must link with `-pthread` (and `libc`). On macOS/iOS, all required symbols live in `libSystem` (`-lSystem`, linked automatically by `clang`/`ld64`).
+A Linux `.o` or `.a` compiled in `--lib` mode references standard POSIX libc/pthread symbols (`pthread_key_create`, `pthread_key_delete`, `pthread_getspecific`, `pthread_setspecific`, `pthread_create`, `pthread_self`, `pthread_getattr_np`, `pthread_attr_getstack`, `pthread_attr_destroy`, `getauxval`, `clock_gettime`). Host link commands on Linux must link with `-pthread` (and `libc`). On macOS/iOS, all required symbols live in `libSystem` (`-lSystem`, linked automatically by `clang`/`ld64`).
 
 ---
 
