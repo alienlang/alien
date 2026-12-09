@@ -3,9 +3,15 @@
     "benchmark": "4x A100-SXM4-80GB TP4 BF16 Llama-3 70B Inference",
     "gpu": "NVIDIA A100-SXM4-80GB",
     "gpu_count": 4,
+    "interconnect": "PCIe/SHM (NCCL_SHM_DISABLE=0 on both PyTorch and Alien-ML)",
+    "nccl_shm_disable": 0,
+    "pytorch_version": "2.8.0+cu128",
+    "nccl_version": "2.27.3",
+    "alien_nccl_version": "2.27.3",
+    "alien_active_handles": 0,
     "script_sha256": {
-      "bench_4gpu_70b_oss.aln": "da37e58d957e48d5a51842588d37c6a1559145316a89c63ad12afa7be879f5dc",
-      "bench_4gpu_70b_oss.py": "457eba58fe7b8b88a42b26bc02d5141b1b290347adf23f32c8845933b945c4f3"
+      "bench_4gpu_70b_oss.aln": "806385c1bce985c1ce50931b8ca94807d083b4df2580b0dd900d42b564243fe1",
+      "bench_4gpu_70b_oss.py": "1e3fdbb8835ea2d1571b41b1bc237d43d6e5eeb6e2af3c40b7eacef5a1f3cbf4"
     },
     "protocol": {
       "steps": 10,
@@ -16,114 +22,114 @@
   "results": {
     "decode_bf16_B1_S512": {
       "alien_ml": {
-        "ms_per_step": 27.7734,
-        "tokens_per_second": 36.01,
+        "ms_per_step": 27.3922,
+        "tokens_per_second": 36.51,
         "reps_ms": [
-          27.9114,
-          27.7666,
-          27.7734
+          27.7858,
+          27.3792,
+          27.3922
         ]
       },
       "pytorch": {
-        "ms_per_step": 66.2191,
-        "tokens_per_second": 15.1,
+        "ms_per_step": 37.6016,
+        "tokens_per_second": 26.59,
         "reps_ms": [
-          66.2191,
-          69.7264,
-          66.0713
+          37.6016,
+          38.2946,
+          37.5254
         ]
       },
-      "speedup_vs_pt": 2.38
+      "speedup_vs_pt": 1.37
     },
     "decode_bf16_B8_S512": {
       "alien_ml": {
-        "ms_per_step": 92.117,
-        "tokens_per_second": 86.85,
+        "ms_per_step": 35.3116,
+        "tokens_per_second": 226.55,
         "reps_ms": [
-          92.8561,
-          91.2801,
-          92.117
+          35.3135,
+          35.3051,
+          35.3116
         ]
       },
       "pytorch": {
-        "ms_per_step": 104.4735,
-        "tokens_per_second": 76.57,
+        "ms_per_step": 52.2327,
+        "tokens_per_second": 153.16,
         "reps_ms": [
-          105.6682,
-          104.4735,
-          103.7607
+          53.1302,
+          52.2327,
+          52.2188
         ]
       },
-      "speedup_vs_pt": 1.13
+      "speedup_vs_pt": 1.48
     },
     "decode_bf16_B32_S512": {
       "alien_ml": {
-        "ms_per_step": 121.3409,
-        "tokens_per_second": 263.72,
+        "ms_per_step": 67.9614,
+        "tokens_per_second": 470.86,
         "reps_ms": [
-          121.3409,
-          118.9744,
-          123.2701
+          67.9774,
+          67.9614,
+          67.9171
         ]
       },
       "pytorch": {
-        "ms_per_step": 127.1981,
-        "tokens_per_second": 251.58,
+        "ms_per_step": 77.5905,
+        "tokens_per_second": 412.42,
         "reps_ms": [
-          127.1981,
-          126.029,
-          127.7508
+          77.5905,
+          77.5992,
+          77.5474
         ]
       },
-      "speedup_vs_pt": 1.05
+      "speedup_vs_pt": 1.14
     },
     "prefill_bf16_S128": {
       "alien_ml": {
-        "ttft_ms": 179.8056,
-        "tokens_per_second": 711.88,
+        "ttft_ms": 129.5129,
+        "tokens_per_second": 988.32,
         "reps_ms": [
-          183.5503,
-          179.6995,
-          179.8056
+          129.546,
+          129.5129,
+          129.4774
         ]
       },
       "pytorch": {
-        "ttft_ms": 199.7605,
-        "tokens_per_second": 640.77,
+        "ttft_ms": 171.2427,
+        "tokens_per_second": 747.48,
         "reps_ms": [
-          198.1228,
-          200.2269,
-          199.7605
+          170.9832,
+          171.3061,
+          171.2427
         ]
       },
-      "speedup_vs_pt": 1.11
+      "speedup_vs_pt": 1.32
     },
     "prefill_bf16_S512": {
       "alien_ml": {
-        "ttft_ms": 552.868,
-        "tokens_per_second": 926.08,
+        "ttft_ms": 506.2662,
+        "tokens_per_second": 1011.33,
         "reps_ms": [
-          549.9218,
-          553.9941,
-          552.868
+          506.3668,
+          506.2662,
+          505.9214
         ]
       },
       "pytorch": {
-        "ttft_ms": 593.7933,
-        "tokens_per_second": 862.25,
+        "ttft_ms": 570.4373,
+        "tokens_per_second": 897.56,
         "reps_ms": [
-          594.1927,
-          593.7933,
-          593.749
+          570.6329,
+          570.4373,
+          570.2611
         ]
       },
-      "speedup_vs_pt": 1.07
+      "speedup_vs_pt": 1.13
     }
   },
   "summary": {
     "alien_ml_wins": 5,
     "pytorch_wins": 0,
     "total_cells": 5,
-    "avg_speedup_vs_pt": 1.35
+    "avg_speedup_vs_pt": 1.29
   }
 }
