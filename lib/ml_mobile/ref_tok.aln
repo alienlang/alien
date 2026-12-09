@@ -7,44 +7,70 @@
 (module ml_mobile.ref_tok
   (import ml_mobile.ampk_defs :as ad)
   (import ml_mobile.tok_unicode :as tu)
-  (export RefTok init-reftok decode-utf8-at ref-pretokenize ref-bpe-piece ref-tokenize
-          build-tok-section)
+  (export RefTok init-reftok init-reftok-flags decode-utf8-at ref-pretokenize ref-bpe-piece ref-tokenize
+          build-tok-section build-tok-section-flags)
 
   ;; Pure tokenizer model: family (1=Llama3, 2=Qwen2/3, 3=SmolLM2, 4=Whisper), byte-tok (byte -> id map),
-  ;; specials list of (bytes . id), merge map (left<<24|right -> (rank . result)), range vec & count.
+  ;; specials list of (bytes . id) [control+user-defined], user-defined list of (bytes . id) [always matched],
+  ;; merge map (left<<24|right -> (rank . result)), range vec & count.
   (struct RefTok
     (family i64)
     (byte-tok (map i64 i64))
+    (whole-tok (map str i64))
+    (has-merges bool)
     (specials (list (pair str i64)))
+    (user-defined (list (pair str i64)))
     (merges (map i64 (pair i64 i64)))
     (ranges (vec i64))
     (n-ranges i64))
 
-  ;; Construct a RefTok from family, vocab list of (bytes . special-bool), merges list of
-  ;; (left right result rank) in any order, and range vec + count.
+  ;; Convert legacy (bytes . bool) vocab to (bytes . flag) vocab (nil->0, t->1).
+  (def- bool-vocab->flags ((vs (list (pair str bool))) (acc (list (pair str i64)))) -> (list (pair str i64))
+    (if (null vs) (reverse acc)
+      (bool-vocab->flags (cdr vs) (cons (cons (car (car vs)) (if (cdr (car vs)) 1 0)) acc))))
+
+  ;; Construct a RefTok from family, vocab list of (bytes . flag) [0=ordinary, 1=control, 2=user-defined],
+  ;; merges list of (left right result rank) in any order, and range vec + count.
+  (def init-reftok-flags ((fam i64) (vocab (list (pair str i64))) (merges (list (list i64)))
+                          (ranges (vec i64)) (n-ranges i64)) -> RefTok
+    (let* ((bt (build-byte-tok-f vocab 0 (map)))
+           (wt (build-whole-tok-f vocab 0 (map)))
+           (sps (collect-flagged vocab 0 1 nil))
+           (uds (collect-flagged vocab 0 2 nil))
+           (mm (build-merge-map merges (map))))
+      (make-reftok fam bt wt (pairp merges) sps uds mm ranges n-ranges)))
+
+  ;; Backward-compatible RefTok constructor taking (bytes . is-special-bool).
   (def init-reftok ((fam i64) (vocab (list (pair str bool))) (merges (list (list i64)))
                     (ranges (vec i64)) (n-ranges i64)) -> RefTok
-    (let* ((bt (build-byte-tok vocab 0 (map)))
-           (sps (collect-specials vocab 0 nil))
-           (mm (build-merge-map merges (map))))
-      (make-reftok fam bt sps mm ranges n-ranges)))
+    (init-reftok-flags fam (bool-vocab->flags vocab nil) merges ranges n-ranges))
 
-  ;; Fill single-byte token lookup map with lowest non-special token id per byte 0..255.
-  (def- build-byte-tok ((vs (list (pair str bool))) (id i64) (bt (map i64 i64))) -> (map i64 i64)
+  ;; Fill whole ordinary-token lookup map with lowest non-special token id per byte string (for Llama 3 ignore_merges).
+  (def- build-whole-tok-f ((vs (list (pair str i64))) (id i64) (wt (map str i64))) -> (map str i64)
+    (if (null vs)
+      wt
+      (let ((b (car (car vs))) (fl (cdr (car vs))))
+        (if (and (fx= fl 0) (null (get wt b)))
+          (build-whole-tok-f (cdr vs) (fx+ id 1) (put wt b id))
+          (build-whole-tok-f (cdr vs) (fx+ id 1) wt)))))
+
+  ;; Fill single-byte token lookup map with lowest ordinary token id per byte 0..255.
+  (def- build-byte-tok-f ((vs (list (pair str i64))) (id i64) (bt (map i64 i64))) -> (map i64 i64)
     (if (null vs)
       bt
-      (let ((b (car (car vs))) (sp (cdr (car vs))))
-        (if (and (not sp) (fx= (len b) 1) (null (get bt (byte b 0))))
-          (build-byte-tok (cdr vs) (fx+ id 1) (put bt (byte b 0) id))
-          (build-byte-tok (cdr vs) (fx+ id 1) bt)))))
+      (let ((b (car (car vs))) (fl (cdr (car vs))))
+        (if (and (fx= fl 0) (fx= (len b) 1) (null (get bt (byte b 0))))
+          (build-byte-tok-f (cdr vs) (fx+ id 1) (put bt (byte b 0) id))
+          (build-byte-tok-f (cdr vs) (fx+ id 1) bt)))))
 
-  ;; Collect (bytes . id) pairs for all special tokens.
-  (def- collect-specials ((vs (list (pair str bool))) (id i64) (acc (list (pair str i64)))) -> (list (pair str i64))
+  ;; Collect (bytes . id) pairs for tokens with flag >= min-fl (1 = control+user-defined, 2 = user-defined only).
+  (def- collect-flagged ((vs (list (pair str i64))) (id i64) (min-fl i64)
+                         (acc (list (pair str i64)))) -> (list (pair str i64))
     (cond
       ((null vs) (reverse acc))
-      ((cdr (car vs))
-       (collect-specials (cdr vs) (fx+ id 1) (cons (cons (car (car vs)) id) acc)))
-      (t (collect-specials (cdr vs) (fx+ id 1) acc))))
+      ((fx>= (cdr (car vs)) min-fl)
+       (collect-flagged (cdr vs) (fx+ id 1) min-fl (cons (cons (car (car vs)) id) acc)))
+      (t (collect-flagged (cdr vs) (fx+ id 1) min-fl acc))))
 
   ;; Pack merge key (left << 24) | right (vocab <= 262,144 < 2^19, fits comfortably in signed fixnum).
   (def- merge-key ((l i64) (r i64)) -> i64
@@ -265,8 +291,14 @@
         (bpe-loop mm (apply-merge-at ts 0 (car best) (cdr (cdr best)) nil)))))
 
   ;; Reference leftmost-first BPE encoding of one pre-tokenized piece (Section 7.8).
+  ;; Family 1 (Llama 3, ignore_merges=true) checks for an exact ordinary-vocab match first.
   (def ref-bpe-piece ((rt RefTok) (piece str)) -> (list i64)
-    (bpe-loop (reftok-merges rt) (piece->toks (reftok-byte-tok rt) piece 0 (len piece) nil)))
+    (let ((hit (if (and (fx= (reftok-family rt) 1) (reftok-has-merges rt) (fx<= (len piece) 256))
+                 (get (reftok-whole-tok rt) piece)
+                 nil)))
+      (if (not (null hit))
+        (list hit)
+        (bpe-loop (reftok-merges rt) (piece->toks (reftok-byte-tok rt) piece 0 (len piece) nil)))))
 
   ;; Longest matching special token at s[pos..end): returns (tok-id . match-len) or (-1 . 0).
   (def- longest-special-at ((sps (list (pair str i64))) (s str) (pos i64) (end i64)
@@ -286,22 +318,23 @@
       acc
       (encode-pieces rt (cdr ps) (append (reverse (ref-bpe-piece rt (car ps))) acc))))
 
-  ;; Tokenize s with optional special-token longest-match splitting (Section 7.8).
+  ;; Tokenize s with optional control-special parsing (user-defined tokens are always matched; Section 7.8).
   (def ref-tokenize ((rt RefTok) (s str) (parse-special bool)) -> (list i64)
-    (if (or (not parse-special) (null (reftok-specials rt)))
-      (reverse (encode-pieces rt (ref-pretokenize rt s) nil))
-      (tok-special-loop rt s 0 0 (len s) nil)))
+    (let ((active (if parse-special (reftok-specials rt) (reftok-user-defined rt))))
+      (if (null active)
+        (reverse (encode-pieces rt (ref-pretokenize rt s) nil))
+        (tok-special-loop rt active s 0 0 (len s) nil))))
 
-  ;; Scan s for longest-match special tokens, flushing literal spans in between.
-  (def- tok-special-loop ((rt RefTok) (s str) (lit i64) (pos i64) (end i64) (acc (list i64)))
-    -> (list i64)
+  ;; Scan s for longest-match active special/user-defined tokens, flushing literal spans in between.
+  (def- tok-special-loop ((rt RefTok) (active (list (pair str i64))) (s str) (lit i64) (pos i64) (end i64)
+                          (acc (list i64))) -> (list i64)
     (if (fx>= pos end)
       (reverse (if (fx> end lit) (encode-pieces rt (ref-pretokenize rt (sub s lit end)) acc) acc))
-      (let ((hit (longest-special-at (reftok-specials rt) s pos end -1 0)))
+      (let ((hit (longest-special-at active s pos end -1 0)))
         (if (fx>= (car hit) 0)
           (let ((acc1 (if (fx> pos lit) (encode-pieces rt (ref-pretokenize rt (sub s lit pos)) acc) acc)))
-            (tok-special-loop rt s (fx+ pos (cdr hit)) (fx+ pos (cdr hit)) end (cons (car hit) acc1)))
-          (tok-special-loop rt s lit (fx+ pos 1) end acc)))))
+            (tok-special-loop rt active s (fx+ pos (cdr hit)) (fx+ pos (cdr hit)) end (cons (car hit) acc1)))
+          (tok-special-loop rt active s lit (fx+ pos 1) end acc)))))
 
   ;; Lexicographic unsigned byte comparison a < b.
   (def- bytes-lt ((a str) (b str) (i i64)) -> bool
@@ -357,15 +390,15 @@
       ((mg-lt (car a) (car b)) (merge-mg (cdr a) b (cons (car a) acc)))
       (t (merge-mg a (cdr b) (cons (car b) acc)))))
 
-  ;; Encode token table + blob: returns ((tab-bytes . blob-bytes) . (sp-cnt . sp-bytes)).
-  (def- encode-vocab ((vs (list (pair str bool))) (off i64) (tab (list str)) (blob (list str))
-                      (sc i64) (sb i64)) -> (pair (pair str str) (pair i64 i64))
+  ;; Encode token table + blob from (bytes . flag) vocab: returns ((tab-bytes . blob-bytes) . (sp-cnt . sp-bytes)).
+  (def- encode-vocab-f ((vs (list (pair str i64))) (off i64) (tab (list str)) (blob (list str))
+                        (sc i64) (sb i64)) -> (pair (pair str str) (pair i64 i64))
     (if (null vs)
       (cons (cons (bytes-concat (reverse tab)) (bytes-concat (reverse blob))) (cons sc sb))
-      (let* ((s (car (car vs))) (sp (cdr (car vs))) (sl (len s))
-             (e (cat (ad/le32 off) (cat (ad/le32 sl) (ad/le32 (if sp 1 0))))))
-        (encode-vocab (cdr vs) (fx+ off sl) (cons e tab) (cons s blob)
-                      (if sp (fx+ sc 1) sc) (if sp (fx+ sb sl) sb)))))
+      (let* ((s (car (car vs))) (fl (cdr (car vs))) (sl (len s)) (is-sp (fx>= fl 1))
+             (e (cat (ad/le32 off) (cat (ad/le32 sl) (ad/le32 fl)))))
+        (encode-vocab-f (cdr vs) (fx+ off sl) (cons e tab) (cons s blob)
+                        (if is-sp (fx+ sc 1) sc) (if is-sp (fx+ sb sl) sb)))))
 
   ;; Encode sorted special ids (4 B each).
   (def- encode-sp-idx ((sps (list (pair str i64))) (acc (list str))) -> str
@@ -381,20 +414,24 @@
                                   (cat (ad/le32 (at m 2)) (ad/le32 (at m 3)))))
                              acc)))))
 
-  ;; Build an Appendix A.8 TOKENIZER section binary from family, vocab list of (bytes . is-special),
-  ;; merges list of (left right result rank), and Unicode range bytes + range count.
+  ;; Build an Appendix A.8 TOKENIZER section binary from (bytes . flag) vocab [0=ordinary, 1=control, 2=user-defined].
   ;; Returns (section-bytes . (n-merges . sp-bytes)).
-  (def build-tok-section ((fam i64) (vocab (list (pair str bool))) (merges (list (list i64)))
-                          (range-bytes str) (n-ranges i64)) -> (pair str (pair i64 i64))
-    (let* ((ev (encode-vocab vocab 0 nil nil 0 0))
+  (def build-tok-section-flags ((fam i64) (vocab (list (pair str i64))) (merges (list (list i64)))
+                                (range-bytes str) (n-ranges i64)) -> (pair str (pair i64 i64))
+    (let* ((ev (encode-vocab-f vocab 0 nil nil 0 0))
            (tab-b (car (car ev)))
            (blob-b (cdr (car ev)))
            (sp-cnt (car (cdr ev)))
            (sp-bytes (cdr (cdr ev)))
-           (sps (sort-specials (collect-specials vocab 0 nil)))
+           (sps (sort-specials (collect-flagged vocab 0 1 nil)))
            (mgs (sort-merges merges))
            (nm (len mgs))
            (hdr (bytes-concat (list (ad/le32 fam) (ad/le32 (len vocab)) (ad/le32 nm) (ad/le32 n-ranges)
                                     (ad/le32 (len blob-b)) (ad/le32 sp-cnt) (ad/le32 sp-bytes) (ad/le32 0))))
            (sec (bytes-concat (list hdr tab-b (encode-sp-idx sps nil) (encode-merges mgs nil) range-bytes blob-b))))
-      (cons sec (cons nm sp-bytes)))))
+      (cons sec (cons nm sp-bytes))))
+
+  ;; Backward-compatible TOKENIZER section builder taking (bytes . is-special-bool).
+  (def build-tok-section ((fam i64) (vocab (list (pair str bool))) (merges (list (list i64)))
+                          (range-bytes str) (n-ranges i64)) -> (pair str (pair i64 i64))
+    (build-tok-section-flags fam (bool-vocab->flags vocab nil) merges range-bytes n-ranges)))
