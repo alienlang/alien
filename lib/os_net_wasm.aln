@@ -1,9 +1,10 @@
 ;;; lib/os_net_wasm.aln -- Production T3-Wasm browser-live Fetch adapter (Section 8.2).
 ;;;
 ;;; Effectful, imports ONLY os_net_abi, os_access, os_net_wasm_port, os_net_core_state,
-;;; os_net_core, os_net_access, os_net_url, os_fs_store, os_fs_core, result.
-;;; ZERO os_net_mock, os_net_dns, dns, os_net_flow, os_net_http1, http1, os_net_l2l3,
-;;; os_net_core_t1, os_net_virtio, os_net_tls_host, os_net_entropy_*, acr_*.
+;;; os_net_core, os_net_access, os_net_url, result.
+;;; ZERO os_fs_store, os_fs_core, os_fs_log, os_fs_wire, os_net_mock, os_net_dns, dns,
+;;; os_net_flow, os_net_http1, http1, os_net_l2l3, os_net_core_t1, os_net_virtio,
+;;; os_net_tls_host, os_net_entropy_*, acr_*.
 ;;;
 ;;; Implements ALL of docs/ALIEN-OS-NETWORKING-DESIGN.md Section 8.2:
 ;;;   - B0: canonical URL + Section 5.1 special-use name refusal; IP literal rejected via
@@ -84,8 +85,6 @@
   (import os_net_core :as core)
   (import os_net_access :as acc)
   (import os_net_url :as url)
-  (import os_fs_store :as fss)
-  (import os_fs_core :as fsc)
   (import result :as res)
 
   ;; ---------------------------------------------------------------------------
@@ -265,10 +264,10 @@
     (with-port ls (wp/os-net-wasm-port-sync-fs-prov (wasmlivestate-port ls) dom-id)))
 
   ;; Propagate AlienFS or broker quarantine into browser-live, aborting all active bridges
-  ;; whenever either FsStore or NetBrokerState is quarantined (never skips when already latched).
+  ;; whenever either WasmFsState or NetBrokerState is quarantined (never skips when already latched).
   (def- sync-fs-quarantine ((ls WasmLiveState)) -> WasmLiveState
     (let* ((p (wasmlivestate-port ls))
-           (fs-q (fss/os-fs-store-quarantined-p (wp/wasmportstate-fs p)))
+           (fs-q (wp/os-net-wasm-fs-quarantined-p (wp/wasmportstate-fs p)))
            (br-q (core/net-quarantined-p (wp/wasmportstate-broker p))))
       (cond
         ((and fs-q (not br-q))
@@ -279,7 +278,7 @@
                       (wasmlivestate-port ls1)
                       (wp/os-net-wasm-port-with-fs
                         (wasmlivestate-port ls1)
-                        (fss/os-fs-quarantine-latch (wp/wasmportstate-fs (wasmlivestate-port ls1)))))))
+                        (wp/os-net-wasm-fs-quarantine-latch (wp/wasmportstate-fs (wasmlivestate-port ls1)))))))
            (with-port ls1 p1)))
         (t ls))))
 
