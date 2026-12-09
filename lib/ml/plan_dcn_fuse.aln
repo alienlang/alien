@@ -1231,9 +1231,9 @@
     (let* ((dt (dcncfg-dt c)) (gdt (dcncfg-grad-dt c)) (m (dcncfg-rows c)) (n (dcncfg-cols c))
            (ez (emit a (cat "LT_GEMM bias " xl " " (pref (dcn-hw-input c)) " " (pref (dcn-hb-input c)) " "
                             (str m) " 1 " (str n) " 0 1 f32")))
-           (edz (emit (cdr ez) (cat "ALLOC f32 " (str m))))
-           (el (emit (cdr edz) "ALLOC f32 1"))
-           (es (emit (cdr el) "ALLOC f32 1"))
+           (edz (emit (cdr ez) (cat "ALLOC f32 " (str m) " UNINIT")))
+           (el (emit (cdr edz) "ALLOC f32 1 UNINIT"))
+           (es (emit (cdr el) "ALLOC f32 1 UNINIT"))
            (ek (emit (cdr es) (string-join (list "KERNEL_LAUNCH" (str kb) "1 1 1 256 1 1 0 7" (cat "r:f32:" (car ez))
                                                  (cat "r:f32:" (pref (dcn-y-input c))) (cat "w:f32:" (car edz))
                                                  (cat "w:f32:" (car el)) (cat "w:f32:" (car es)) (cat "s:i32:" (str m))
