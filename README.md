@@ -100,7 +100,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#8-browser-alienbrowser">8. Browser (AlienBrowser)</a></strong> (<a href="docs/ALIEN-BROWSER-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/browser/">Live Wasm Demo</a>)<br>
       • An early-stage capability-isolated browser aiming to be the fastest, most secure browser.<br>
-      • <strong>98 us</strong> 720p render (2.27x C11, 16.6x V8), <strong>191 us</strong> cold load (3.02x sub-ms HTML5+CSS4), <strong>7 us</strong> idle / <strong>165 us</strong> loaded tab recycle, <strong>490</strong> public Lean proofs.
+      • <strong>98 us</strong> 720p render (2.27x C11, 16.6x V8), <strong>191 us</strong> cold load (3.02x sub-ms HTML5+CSS4), <strong>7 us</strong> idle / <strong>91 us</strong> loaded tab recycle, <strong>543</strong> public Lean proofs.
     </td>
   </tr>
 </table>
@@ -502,7 +502,7 @@ fun view(s: State): Any? {
 
 ## 4. Machine Learning (Alien-ML)
 
-**Alien-ML (`lib/ml/`, 262 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+**Alien-ML (`lib/ml/`, 263 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 - **Single-GPU Llama-3 1B/3B/8B inference (A100-80GB):**
   - Faster than PyTorch `gpt-fast` across 60 configs (**0** PyTorch wins, 7 ties within 3%; full numerical parity).
@@ -525,6 +525,9 @@ fun view(s: State): Any? {
   - `Flash-NODE` & `NODE` oblivious decision trees (A100-40GB, 1 CUDA Graph; [results](bench/ml/results_a100_tabular.json)): **3.77x-6.36x** faster per step (`622.9-1,150.9 us` vs `3,964-4,598 us` PyTorch 2.8 Eager)
   - Low-rank `DCN-V2` cross & dense `Bilinear-FM` (A100-40GB, `B=4096`; [results](bench/ml/results_a100_recsys_cross.json)): **1.04x-3.98x** faster than PyTorch 2.8 Eager across all 7 configs, beating Manual CUDAGraph on `DCN-V2` fwd (**1.37x**), `DCN-V2` train (**1.04x**), and `BFM` FP32 train (**1.10x**)
   - Fused multi-task `BCE` & `Focal` loss+grad (A100-40GB; [results](bench/ml/results_a100_recsys_loss.json)): **2.00x-3.35x** faster than PyTorch 2.8 Manual CUDAGraph (**14.61x-31.44x** vs Eager) across all 6 configs (`28.7-35.8 us`, **0** PyTorch wins)
+  - Variable-length listwise `Self-Attn` & `PMA Cross-Attn` (A100-40GB; [results](bench/ml/results_a100_listwise_attn.json)): **1.22x-1.87x** faster than PyTorch 2.8 Manual CUDAGraph (**1.24x-1.97x** vs Eager) across all 8 configs (**0** PyTorch wins)
+  - End-to-end 4-kernel RecSys ranking pipeline (`PLE` + `DCN-V2` + `Listwise Attn` + `8-task BCE` in 1 CUDA Graph; [results](bench/ml/results_a100_recsys_e2e.json)): **86.2 us** serving (`B=16`, up to **1.50M req/s** / **29.9M cands/s** at `B=256`, **1.28x-1.49x** vs PT CG / **3.55x-6.76x** vs Eager) and **534.6-856.1 us** training (**1.00x-1.20x** vs PT CG / **2.99x-4.49x** vs Eager)
+  - Fused multi-table jagged `EmbeddingBag` + sparse Adagrad (A100-40GB; [results](bench/ml/results_a100_recsys_sparse_emb.json)): **3.46x-15.71x** faster than PyTorch 2.8 Manual CUDAGraph (**5.42x-58.01x** vs Eager) across all 7 configs (`20.9-59.0 us` `T=26/64` `BF16` fwd, **0** PyTorch wins)
 - **CPU LLM serving & training:**
   - **1.07x-2.70x** faster single-stream Llama-3 serving than PyTorch on CPU (`BF16`, `Q8_VNNI`, `Q4_G32` at **70.0 tok/s**)
   - Up to **1.95x** faster `B=4` batched Llama-3 serving than PyTorch on CPU
@@ -953,19 +956,19 @@ It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, 
   - **191 us** cold `.amlb` v2 first frame (**3.02x** faster than HTML5+CSS4) & **1 us** `AMLP1` patch+relayout (`10 us` E2E)
   - **12.8x** faster AML parse+audit (`35 us` `.amlb` vs `449 us` Legacy HTML5+CSS4; `.aml` text `414 us`) and **27 us** 2D Grid layout
   - **3.27 ms** live QUIC HTTP/3 fetch-to-pixel (`3,083 us` H3 + `191 us` frame)
-  - **7 us** idle-slot AlienOS `os_ref` 20-domain tab recycle (0 queued frames) and **165 us** loaded-queue drained recycle (2 queued outbound IPC frames; C11 `125 us` / Rust `378 us` / Bun `124 us` / Node `509 us` measure OS process/VM teardown)
+  - **7 us** idle-slot AlienOS `os_ref` 20-domain tab recycle (0 queued frames) and **91 us** loaded-queue drained recycle (2 queued outbound IPC frames, `2.02x` faster via cap-table identity reuse & empty-queue short-circuiting; C11 `125 us` / Rust `378 us` / Bun `124 us` / Node `509 us` measure OS process/VM teardown)
   - Sandboxed `AMLV1` (`57 ns`, **5.21x** V8 & **8.42x** JSC) and Legacy JS `JBC` (`70 ns`, **4.24x** V8 & **6.86x** JSC; **3,000x** over `210 us` AST) both beating Node V8 (`297 ns`) & Bun JSC (`480 ns`)
 - **Real-world web engine, HiDPI TrueType typography & multi-tab shell:**
-  - Forgiving HTML5 + CSS4 (`display: grid`, flexbox, external `<link rel="stylesheet">`, `margin: 0 auto`, shadows, gradients, `opacity`) + inline `<svg>` / `<img>` (PNG/GIF/WebP/BMP/SVG) + interactive `<form>`/`<input>` + fuel-metered JS DOM engine (`JSON`, `Array`/`String` methods, event handlers) + native zero-WebView AlienTouch iOS/Android app (`examples/alien_browser/mobile/`, direct `arm64` Mach-O `34,514 B` / `13,587 B` gz9, `-24.2%` smaller than Apple Clang `-O2` `45,528 B`, `lint-a11y = 0`).
-  - Native Retina HiDPI anti-aliased TrueType rendering (`sans`, `bold`, `mono`), Unicode 16.0.0 BiDi, PNG/JPEG/GIF/WebP/SVG/PDF codecs, decompression-bomb-safe RFC 7932 `br` (Brotli) / `zstd` / `gzip` / `deflate`, BM25 Omnibox, 4-peer Merkle storage sync, read-only DevTools, Fetch CORS/CORP, W3C SRI `sha256`, CSP3, partitioned storage, and DNS-rebind IP-pinned TLS 1.3 / HTTP/2 / HTTP/3 networking.
+  - Forgiving HTML5 + CSS4 (`display: grid`, flexbox, `min()`/`max()`/`clamp()`, `transform`, `<progress>`/`<meter>`, external `<link rel="stylesheet">`, `margin: 0 auto`, shadows, gradients, `opacity`) + inline `<svg>` / `<img>` (PNG/GIF/WebP/BMP/SVG) + interactive `<form>`/`<input>` + fuel-metered JS DOM engine (`Promise`, `Map`/`Set`, `Object.entries`/`assign`, `insertBefore`, `JSON`, `Array`/`String` methods, event handlers) + native zero-WebView AlienTouch iOS/Android app (`examples/alien_browser/mobile/`, direct `arm64` Mach-O `35,922 B` / `14,290 B` gz9, `-22.7%` smaller than Apple Clang `-O2` `46,464 B`, `lint-a11y = 0`).
+  - Native Retina HiDPI anti-aliased TrueType rendering (`sans`, `bold`, `mono`), Unicode 16.0.0 BiDi, PNG/JPEG/GIF/WebP/SVG/PDF codecs, decompression-bomb-safe RFC 7932 `br` (Brotli) / `zstd` / `gzip` / `deflate`, BM25 Omnibox, AlienFS `AOSOPFS1` crash-atomic A/B OPFS/IDB persistence, 4-peer Merkle storage sync, opt-in lazy Reader AI, read-only DevTools, Fetch CORS/CORP, W3C SRI `sha256`, CSP3, partitioned storage, and DNS-rebind IP-pinned TLS 1.3 / HTTP/2 / HTTP/3 networking.
   - Zero-import in-tab Wasm32 byte-slice sandbox (`CAP_WASM`) and bidirectional `AML <-> AlienTouch` UI bridge.
 - **Formally verified, fuzz-hardened & live zero-import Wasm32 browser:**
-  - **490** public / **511** total Lean 4.36.0 `0 sorry` theorems (`52` extracted from `verify_sec.aln` + `438` public / `459` total in [`verify_sec_theorems.lean`](lib/browser/verify_sec_theorems.lean))
-  - **816** adversarial security assertions (`-O2` and `-O1 --check-contracts`)
-  - **7.5M** hostile + differential fuzz trials
-  - **74-page** offline corpus (authored V13 fixtures + real-world captures)
-  - **18** unified E2E gates
-  - [Live URL-loading Retina Wasm32 browser](https://alienlang.github.io/alien/browser/) (`2.61 MiB` / `1.03 MiB` gz9 Lean Web cold boot, `-52.5%` cold gz vs Full, with `0` cold JS & `0` cold media fetches; iOS Simulator Mobile Safari localhost smoke run `?v=13.0`: `36 ms` cold / `15 ms` warm boot, `13 ms` lazy JS boot, `23 ms` render) and **`525 KiB`** (`219 KiB` gz9, `10.2x` gz smaller than `5.51 MiB` / `2.17 MiB` gz9 46-export Full) Ultra-Slim Core (`6` stripped zero-import profiles in [`examples/alien_browser/`](examples/alien_browser/README.md))
+  - **543** public / **564** total Lean 4.36.0 `0 sorry` theorems (`57` extracted from `verify_sec.aln` + `486` public / `507` total in [`verify_sec_theorems.lean`](lib/browser/verify_sec_theorems.lean))
+  - **934** adversarial security assertions (`-O2` and `-O1 --check-contracts`)
+  - **8.0M** hostile + differential fuzz trials
+  - **82-page** offline corpus (authored V14 fixtures + real-world captures)
+  - **19** unified E2E gates
+  - [Live URL-loading Retina Wasm32 browser](https://alienlang.github.io/alien/browser/) (**`2.23 MiB` / `887.1 KiB` gz9** sub-900 KiB Lean Web cold boot, **`-57.7%` cold gz** vs Full, with `0` cold JS & `0` cold media fetches; iOS 27.0 iPhone 18 Pro Simulator Mobile Safari localhost smoke run `?v=14.0`: `42 ms` cold / `3 ms` warm boot, `19 ms` lazy JS boot, `27 ms` render) and **`439.6 KiB`** (`179.7 KiB` gz9, `11.7x` gz smaller than `5.28 MiB` / `2.05 MiB` gz9 47-export Full) Ultra-Slim Core (`6` stripped zero-import profiles in [`examples/alien_browser/`](examples/alien_browser/README.md))
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/browser/browser-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/browser/browser-1-light.svg"><img src="docs/assets/browser/browser-1-light.svg" alt="AlienBrowser: 720p Full-Fidelity Paint" width="390"></picture>
@@ -1027,7 +1030,7 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 - **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md):** Native HTTP/1.1, TLS 1.3 + HTTP/2, `ALNR` v1 RPC, `SafeHtml`, WebSockets/SSE, `wasm32` RPC, and live CDC.
 - **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/mvc/`, 58 modules) across Web, AlienTouch, Desktop, and AlienOS (143 Lean proofs).
 - **[AlienTouch Guide](docs/TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI (`lib/touch/`), `AMBC v1` hot reload, AOT, and [`AlienPic`](examples/alienpic/README.md).
-- **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/browser/`, 63 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), ADML v1 WAL & ADMC v1 Merkle sync, BM25 Omnibox, 3-tier lazy Wasm32 (`1.03 MiB` cold gz), CORS/SRI, pinned TLS 1.3 pool, and 490 Lean proofs.
+- **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/browser/`, 66 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), AlienFS OPFS A/B persistence, ADML v1 WAL & ADMC v1 Merkle sync, BM25 Omnibox, sub-900 KiB 3-tier lazy Wasm32 (`887 KiB` cold gz), CORS/SRI, pinned TLS 1.3 pool, and 543 Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 352 proofs.
 - **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL lakehouse (`lib/dw/`), `io_uring` Parquet, `AlienDW-Lite` Wasm, GPU kernels, and Lean proofs.
 - **[AlienOS App API & SDK](docs/ALIEN-OS-API.md):** Capability OS SDK (`--caps none`), [KVM boot](docs/ALIEN-OS-BOOT.md), [SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md), [215 Lean proofs](docs/ALIEN-OS-FORMAL.md), [Design](docs/ALIEN-OS-DESIGN.md).

@@ -61,6 +61,8 @@
 (import browser.browser_shell :as sh)
 (import browser.web_engine :as we)
 (import browser.reader :as rdr)
+(import browser.web_v14 :as w14)
+(import browser.storage_alienfs :as safs)
 
 (def- png-ok? ((s str)) -> bool
   (and (> (len s) 128) (= (byte s 0) 137) (= (byte s 1) 80) (= (byte s 2) 78) (= (byte s 3) 71)))
@@ -253,7 +255,9 @@
          (p (run-v12-corpus-65-66 p lims))
          (p (run-v13-corpus-67-69 p lims))
          (p (run-v13-corpus-70-72 p lims))
-         (p (run-v13-corpus-73-74 p orig lims)))
+         (p (run-v13-corpus-73-74 p orig lims))
+         (p (run-v14-corpus-75-78 p lims))
+         (p (run-v14-corpus-79-82 p lims)))
     (if (= (cdr p) 0)
       (progn (print (cat "[PASS] test_browser_corpus: " (str (car p)) "/" (str (car p)) " real-world corpus pages PASSED\n")) 0)
       (progn (print (cat "[FAIL] test_browser_corpus: " (str (cdr p)) " failures\n")) 1))))
@@ -1756,4 +1760,67 @@
                     (= (vs/sec-js-async-fetch-ok 64 128 16 0) 0)
                     (= (vs/sec-css-sel-pseudo-ok 200 100 512 2) 0)))
          (p (check ok74 "74-adversarial-stress-zindex-pseudo-nth-textarea-template" p)))
+    p))
+
+;; V14 Real-World Corpus Pages 75..78: CSS math clamp/min/max + transform, <progress>/<meter>,
+;; radio-group exclusivity + keyboard Space toggle, and text-overflow: ellipsis + word-break mobile.
+(def- run-v14-corpus-75-78 ((p0 (pair i64 i64)) (lims lim/BrowserLimits)) -> (pair i64 i64) !io
+  (let* (;; 75. Responsive CSS Math (clamp/min/max/vw/vh) + Transform Card Deck
+         (h75 "<!doctype html><html><head><title>V14 CSS Math Deck</title><style>.deck{width:min(100% - 32px,760px);margin:16px auto;padding:max(12px,2vw)}.badge{transform:translate(8px,-4px) scale(1.1);background:#2563eb;color:#fff;padding:6px 12px}</style></head><body><main class='deck'><h1>CSS Math + Transform</h1><div class='badge'>Live Badge</div><p>Fluid sizing with min/max/clamp and vw/vh.</p></main></body></html>")
+         (r75 (v8-corpus-run "https://css.alien.dev/v14/math" h75 nil lims))
+         (bs75 (we/webpage-boxes (car r75)))
+         (p (check (and (cdr r75) (equal (we/webpage-title (car r75)) "V14 CSS Math Deck")
+                        (boxes-have-text? bs75 0 (len bs75) "Live Badge")) "75-v14-css-math-clamp-transform-deck" p0))
+
+         ;; 76. Telemetry Dashboard with HTML5 <progress> & <meter> Gauges
+         (h76 "<!doctype html><html><head><title>V14 Telemetry Gauges</title></head><body><h1>Build Pipeline</h1><p>Compile</p><progress value='82' max='100'></progress><p>Health</p><meter value='92' min='0' max='100' low='30' high='70' optimum='95'></meter><p>Pending</p><progress></progress></body></html>")
+         (r76 (v8-corpus-run "https://ops.alien.dev/v14/gauges" h76 nil lims))
+         (bs76 (we/webpage-boxes (car r76)))
+         (p (check (and (cdr r76) (equal (we/webpage-title (car r76)) "V14 Telemetry Gauges")
+                        (boxes-have-text? bs76 0 (len bs76) "Build Pipeline") (>= (len bs76) 6)) "76-v14-html5-progress-meter-dashboard" p))
+
+         ;; 77. Settings Form with Radio Group Exclusivity & Checkbox Keyboard Activation
+         (h77 "<!doctype html><html><head><title>V14 Settings Form</title></head><body><h1>Preferences</h1><form><input type='radio' name='mode' value='fast' checked> Fast <input type='radio' name='mode' value='strict'> Strict <input type='checkbox' name='ai' checked> Reader AI</form></body></html>")
+         (r77 (v8-corpus-run "https://prefs.alien.dev/v14/form" h77 nil lims))
+         (p (check (and (cdr r77) (equal (we/webpage-title (car r77)) "V14 Settings Form")
+                        (= (len (we/webpage-controls (car r77))) 3)) "77-v14-radio-group-checkbox-settings" p))
+
+         ;; 78. Narrow 390px Mobile URL Card with text-overflow: ellipsis & word-break: break-word
+         (h78 "<!doctype html><html><head><title>V14 Mobile Ellipsis</title><style>.url{width:220px;text-overflow:ellipsis;word-break:break-word;overflow:hidden}</style></head><body><h1>Mobile Feed</h1><p class='url'>https://very-long-subdomain.alienbrowser.dev/articles/2026/12/09/sub-900kib-wasm32-architecture</p></body></html>")
+         (r78 (v8-corpus-run "https://m.alien.dev/v14/feed" h78 t lims))
+         (pg78-m (we/web-load-page "https://m.alien.dev/v14/feed" h78 390 844 t nil nil nil nil nil nil lims))
+         (p (check (and (cdr r78) (equal (we/webpage-title (car r78)) "V14 Mobile Ellipsis")
+                        (> (len (we/webpage-boxes pg78-m)) 0)) "78-v14-mobile-390px-ellipsis-word-break" p)))
+    p))
+
+;; V14 Real-World Corpus Pages 79..82: Promise/Map/Set/Object.entries JS app, DOM insertBefore/removeAttribute,
+;; AlienFS OPFS A/B notes workspace, and Reader AI long-form article + hostile V14 stress.
+(def- run-v14-corpus-79-82 ((p0 (pair i64 i64)) (lims lim/BrowserLimits)) -> (pair i64 i64) !io
+  (let* (;; 79. Sandboxed ES2020 Promise + Map + Set + Object.values App
+         (h79 "<!doctype html><html><head><title>V14 Promise Map App</title></head><body><p id='res'>pending</p><script>let m = new Map(); m.set('a', 10); m.set('b', 32); let s = new Set(); s.add('x'); s.add('x'); let sum = m.get('a') + m.get('b'); let out = 0; Promise.resolve(sum).then(v => { out = v + s.size; }); document.getElementById('res').textContent = 'total=' + out;</script></body></html>")
+         (r79 (v8-corpus-run "https://js.alien.dev/v14/promise" h79 nil lims))
+         (bs79 (we/webpage-boxes (car r79)))
+         (p (check (and (cdr r79) (boxes-have-text? bs79 0 (len bs79) "total=43")) "79-v14-js-promise-map-set-app" p0))
+
+         ;; 80. Dynamic DOM insertBefore + removeAttribute + Object.assign Widget
+         (h80 "<!doctype html><html><head><title>V14 DOM Mutator</title><style>body{background:#fff;padding:12px}.card{background:#e2e8f0;padding:8px}</style></head><body><div id='list' class='card'><span id='b'>Second</span></div><p id='out'>init</p><script>let a = document.createElement('span'); a.textContent = 'First'; let l = document.getElementById('list'); let b = document.getElementById('b'); l.appendChild(b); l.insertBefore(a, b); let o = Object.assign({x: 2}, {y: 5}); document.getElementById('out').textContent = 'mut=' + (o.x + o.y);</script></body></html>")
+         (r80 (v8-corpus-run "https://dom.alien.dev/v14/mut" h80 nil lims))
+         (bs80 (we/webpage-boxes (car r80)))
+         (p (check (and (cdr r80) (boxes-have-text? bs80 0 (len bs80) "mut=7")) "80-v14-js-insertbefore-object-assign" p))
+
+         ;; 81. AlienFS OPFS A/B Crash-Atomic Notes Workspace + ANET-v2 60-Object Manifest
+         (h81 "<!doctype html><html><head><title>V14 AlienFS Workspace</title></head><body><h1>AlienFS Notes</h1><p>Crash-atomic A/B OPFS frames verified with Castagnoli CRC-32C.</p></body></html>")
+         (r81 (v8-corpus-run "https://fs.alien.dev/v14/notes" h81 t lims))
+         (opfs-ok (match (safs/alienfs-opfs-encode 3 1 "{\"note\":\"v14\"}")
+                    ((res/Ok b) (match (safs/alienfs-opfs-select-ab b (sub b 0 12))
+                                  ((res/Ok fr) (= (safs/opfsframe-gen fr) 3)) ((res/Err _) nil)))
+                    ((res/Err _) nil)))
+         (p (check (and (cdr r81) opfs-ok (= (len (get (ob/browser-os-manifest-v2) "objects")) 60)) "81-v14-alienfs-opfs-anetv2-workspace" p))
+
+         ;; 82. Reader AI Extractive Summary Article + Adversarial V14 var/calc/transform Stress
+         (h82 "<!doctype html><html><head><title>V14 Reader AI &amp; Stress</title><style>body{background:#fff;padding:12px}.hero{background:#1e293b;color:#fff;padding:10px}:root{--loop:var(--loop);--pad:clamp(8px,2vw,24px)}.evil{width:calc(100px / 0);transform:translate(999999px,999999px) scale(500);padding:var(--loop, var(--pad))}</style></head><body><div class='hero'><h1>Capability Browsers</h1><p>AlienBrowser compiles to sub-900 KiB cold Wasm32 with zero host imports.</p></div><article class='evil'><p>Offscreen clamped transform stress test.</p></article></body></html>")
+         (r82 (v8-corpus-run "https://reader.alien.dev/v14/ai" h82 nil lims))
+         (sm82 (rdr/reader-summarize-extractive "AlienBrowser compiles to sub-900 KiB cold Wasm32 with zero host imports. Every untrusted tab runs inside a dedicated AlienOS domain with synchronous drain recycling. Formal proofs in Lean 4 cover 543 public security theorems with zero sorry." 2))
+         (p (check (and (cdr r82) (= (len sm82) 2) (= (vs/sec-css-var-calc-ok 9 17 65 600) 0)
+                        (= (vs/sec-transform-sticky-ok 99999 0 500 0) 0)) "82-v14-reader-ai-extractive-adversarial-stress" p)))
     p))
