@@ -42,10 +42,10 @@ Pinned 4-vCPU KVM measurements for the `CAPSTONE-KVM-V1` boot-to-desktop-app ver
 
 - **`CAP-B1` (Cold Boot to First Accepted App+Overlay Frame, release `unified.elf`)**:
   - **Wall-clock cold boot (host `CLOCK_MONOTONIC`, `main()` exec to first dual-band `RESOURCE_FLUSH`)**: `66.82 ms` median (IQR `66.06..67.78 ms`, p95 `69.13 ms`, min `64.88 ms`, max `71.77 ms`).
-  - **Guest Boot Stage 1 verify (`AOSC` + `AOSSLOT1` + Shamir Ed25519 + `AOSU1` + `AOSB1` + `vdev_reset`)**: `16.43 ms` median (IQR `16.01..16.67 ms`, p95 `17.02 ms`).
+  - **Guest Boot Stage 1 verify (`AOSC` + `AOSSLOT1` + simultaneous double-scalar Ed25519 + `AOSU1` + `AOSB1` + `vdev_reset`)**: `16.43 ms` median (IQR `16.01..16.67 ms`, p95 `17.02 ms`).
   - **Guest domain spawn (`init`, `blk_drv`, `nic_drv`, `files`, `display`, `alien-pic`)**: `9.41 ms` median (IQR `9.19..10.20 ms`, p95 `11.18 ms`).
   - **Guest first dual-band flush (`0..167` client + `168..199` trusted overlay)**: `27.18 ms` median (IQR `26.44..27.78 ms`, p95 `28.92 ms`).
-- **`CAP-B2` (End-to-End Signed App Vertical Slice, single-clock guest `clock_ns()`, release `unified.elf`, `--tab-delay-ms 0 --input-delay-ms 450`)**:
+- **`CAP-B2` (End-to-End Signed App Vertical Slice, single-clock guest `clock_ns()`, release `unified.elf`, `--tab-delay-ms 0 --input-delay-ms 450`; note: earlier captures before `--tab-delay-ms 0` included an additional scripted 450 ms `KEY_TAB` focus wait in `elapsed_excl_exposure_us` and are not directly comparable)**:
   - **Total vertical slice (`start_ns` to `end_ns`)**: `466.8 ms` median (IQR `466.43..468.07 ms`, p95 `470.2 ms`; includes the single `450 ms` scripted confirmation delay enforcing Root 11 `>= 400 ms` quiet interval).
   - **Observed protected exposure (`confirm_ns - overlay_ns`, Root 11 `>= 400 ms`)**: `450.2 ms` median (IQR `450.19..450.22 ms` / `31 us`, p95 `450.23 ms`).
   - **Elapsed excluding protected exposure (`total - observed_exposure`)**: `16.59 ms` median (IQR `16.25..17.87 ms`, p95 `19.96 ms`; pure end-to-end OS execution covering GPU compositing, gesture token, `Cap32` mint, connected LAN UDP export, and AlienFS `export.log` TWO-PHASE `fdatasync`).

@@ -104,11 +104,8 @@
   '(;; Initializes SHA-256 state and round constants in scratch[0..368).
     (def sha256_init ((s (slice u8 mut))) -> i64
       (if (< (len s) 512) (return -1))
-      (let ((_ i64 0))
-        (if (or (!= (load-u32 s 0) 1116352408) (!= (load-u32 s 252) 3329325298))
-          (progn
-            (set! _ (call-leaf sha256_init_k0 s))
-            (set! _ (call-leaf sha256_init_k1 s))))
+      (let ((_ i64 (call-leaf sha256_init_k0 s)))
+        (set! _ (call-leaf sha256_init_k1 s))
         (put-u32! s 320 1779033703)
         (put-u32! s 324 3144134277)
         (put-u32! s 328 1013904242)

@@ -891,7 +891,7 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
                     slot = &g_objs[i];
                     break;
                 }
-            if (!slot || g_sp3_next_oid > 15ull) {
+            if (!slot) {
                 (void)sys2(SYS_MEM_UNMAP, pva, 1);
                 send_env_reply(rtok, op, CAP_ERR_QUOTA, OUTCOME_CLEAN_NONE, op_id, 0, 0);
                 continue;

@@ -433,10 +433,10 @@ static void as_destroy_capstone(unsigned d, int dma_reset_acked) {
         }
     }
 
-    /* Fallback cursor scan ONLY if unmapped frames remain (e.g. move-slot frames) or DMA frames need reclaim. */
+    /* Single-pass fallback cursor scan guarantees zero G_POOL frame leaks even if m->pages ever drifted. */
     u64 pool_cur = 0;
     u64 dma_cur = 0;
-    int need_pool = __atomic_load_n(&m->pages, __ATOMIC_RELAXED) > 0;
+    int need_pool = 1;
     int need_dma = dma_reset_acked && !capstone_dma_quarantined();
     while (need_pool || need_dma) {
         unsigned np = 0, nd = 0;
@@ -1029,7 +1029,12 @@ int capstone_reaper_step(void) {
                 u32 sid = g32(ring, off + 8ull);
                 u64 sgen = g64(ring, off + 16ull);
                 if (stv == 1u && ((msg >> 62) & 1ull) == 0ull && sid == dying_id && sgen == dying_gen) {
+                    /* Retire this ring entry & clear its move-slot index BEFORE dropping frame_lock
+                     * so no subsequent batch can steal a live sender's reused move slot! */
                     u8 mk = ring[off + 14ull];
+                    ring[off + 12ull] = 3u;
+                    ring[off + 13ull] = 0u;
+                    ring[off + 14ull] = 0u;
                     if (mk >= 1u && mk <= 16u && doms[t].move_slot_state[mk - 1u] == MOVE_SLOT_PUBLISHED &&
                         doms[t].move_pa[mk - 1u]) {
                         u64 pa = doms[t].move_pa[mk - 1u];
@@ -1037,7 +1042,7 @@ int capstone_reaper_step(void) {
                         doms[t].move_slot_state[mk - 1u] = MOVE_SLOT_FREE;
                         if (pa >= G_POOL && pa < G_POOL + G_POOL_FRAMES * PG) {
                             frame_owner[(pa - G_POOL) / PG] = KERNEL_RECLAIM;
-                            __atomic_sub_fetch(&doms[t].pages, 1, __ATOMIC_RELAXED);
+                            if (doms[t].pages > 0) __atomic_sub_fetch(&doms[t].pages, 1, __ATOMIC_RELAXED);
                             ipc_detach[n_ipc++] = pa;
                         }
                     }
