@@ -142,8 +142,10 @@ static void check_zero_len(const ampk_tier *t) {
     if (ampk_f32_bits(t->dot_q8_0((const uint8_t *)guard, (const uint8_t *)guard, 0)) != 0u) fail("dot_q8_0 nb=0", 0);
     if (ampk_f32_bits(t->dot_q4_0((const uint8_t *)guard, (const uint8_t *)guard, 0)) != 0u) fail("dot_q4_0 nb=0", 0);
     if (ampk_f32_bits(t->dot_q4_k((const uint8_t *)guard, (const uint8_t *)guard, 0)) != 0u) fail("dot_q4_k nb=0", 0);
+    if (ampk_f32_bits(t->dot_q4_k(0, 0, 0)) != 0u) fail("dot_q4_k null nb=0", 0);
     if (ampk_f32_bits(t->dot_q4_k_l3((const uint8_t *)guard, (const uint8_t *)guard, (const uint8_t *)guard, 0)) != 0u) fail("dot_q4_k_l3 nb=0", 0);
     if (ampk_f32_bits(t->dot_q6_k((const uint8_t *)guard, (const uint8_t *)guard, 0)) != 0u) fail("dot_q6_k nb=0", 0);
+    if (ampk_f32_bits(t->dot_q6_k(0, 0, 0)) != 0u) fail("dot_q6_k null nb=0", 0);
     if (ampk_f32_bits(t->dot_q6_k_l3((const uint8_t *)guard, (const uint8_t *)guard, (const uint8_t *)guard, 0)) != 0u) fail("dot_q6_k_l3 nb=0", 0);
     t->dot_q8_0_l2((const uint8_t *)guard, (const uint8_t *)guard, ap, 0, 2, (float *)guard);
     t->dot_q4_0_l2((const uint8_t *)guard, (const uint8_t *)guard, ap, 0, 2, (float *)guard);
