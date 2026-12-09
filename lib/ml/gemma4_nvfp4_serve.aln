@@ -484,10 +484,11 @@
     (kv-bytes i64)
     (handles (list i64)))
 
-  ;; Chooses Split-KV count to saturate SMs without excessive reduction overhead.
+  ;; Chooses Split-KV count to saturate SMs (higher target for small GQA groups) without excess reduction.
   (def- choose-splits ((b i64) (hkv i64) (cap i64)) -> i64
     (let* ((bh (fx* b hkv))
-           (raw (fx/ (fx+ 215 bh) bh))
+           (target (if (fx>= hkv 16) 432 216))
+           (raw (fx/ (fx+ (fx- target 1) bh) bh))
            (c1 (if (fx> raw 32) 32 raw))
            (c2 (if (fx> c1 (fx/ cap 32)) (fx/ cap 32) c1)))
       (if (fx< c2 1) 1 c2)))
