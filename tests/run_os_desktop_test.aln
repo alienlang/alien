@@ -1592,11 +1592,9 @@
 ;; Cases belonging to osh-3, osh-5 or osh-6 (named explicitly, never silently omitted).
 (def- print-skips () -> bool !io
   (progn
-    (print "[SKIP] DISP publication fences, reservations, scrubbing and seqlocks: the composite driver lands in osh-3")
     (print "[SKIP] INPUT EV-L sequencer, watermark, resync and HAL loss cases: osh-6 behind P3 and P7")
-    (print "[SKIP] LOCK dynamic PermitLock/ConsentLedgerLock/quarantine-finisher races: osh-3 and osh-6")
-    (print "[SKIP] CONSENT, PICKER, MEDIA, SYS and INSPECT groups: lib/os_consent/os_media/os_ui_svc land in osh-3")
-    (print "[SKIP] MOD runtime-mint, restore, service-broker paths and linked-artifact delta: osh-3 and osh-5")
+    (print "[SKIP] LOCK multi-core HW PermitLock/ConsentLedgerLock/quarantine-finisher races: osh-6")
+    (print "[SKIP] MOD linked-artifact ELF and wasm32-web size delta: osh-5")
     t))
 
 ;; CLI entry point.
