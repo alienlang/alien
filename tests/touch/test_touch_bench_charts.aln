@@ -4,6 +4,7 @@
 ;;; formal_verification_lean4 schema (no stale duplicate verified_theorems key).
 
 (import sh :as sh)
+(import json :as j)
 
 (def- parse-dec10 ((txt str) (i i64) (n i64) (acc i64) (seen-dot bool)) -> i64
   (if (>= i n)
@@ -50,6 +51,14 @@
         (check-svg-list (cdr paths))
         nil))))
 
+;; Shared JSON-scoped validator checking formal_verification_lean4.theorems_verified == 325.
+(def- report-theorems-325? ((txt str)) -> bool
+  (let ((pr (j/parse txt)))
+    (if (not (car pr)) nil
+      (let* ((root (cdr pr))
+             (fv (get root "formal_verification_lean4")))
+        (= (j/get-int fv "theorems_verified" -1) 325)))))
+
 (def main () -> i64 (!fs-ro !io !exec)
   (let* ((svgs (list "docs/assets/bench/touch-1-light.svg" "docs/assets/bench/touch-1-dark.svg"
                      "docs/assets/bench/touch-2-light.svg" "docs/assets/bench/touch-2-dark.svg"
@@ -58,11 +67,14 @@
          (ok-svgs (check-svg-list svgs))
          (rep (read-file "bench/touch/head_to_head_report.json"))
          (ok-no-stale (< (find-from rep "\"verified_theorems\"" 0) 0))
-         (ok-th (>= (find-from rep "\"theorems_verified\": 300" 0) 0))
+         (ok-th (report-theorems-325? rep))
+         ;; Regression: shared predicate must reject sibling-field false positive.
+         (ok-fp (not (report-theorems-325?
+                       "{\"formal_verification_lean4\":{\"theorems_verified\":300},\"other\":{\"theorems_verified\":325}}")))
          (chk-r (sh/exec-cmd (list "./build/alien-run" "--no-cache" "--lib-dir" "lib"
                                    "bench/touch/gen_bench_charts.aln" "--check") "")))
-    (if (and ok-svgs ok-no-stale ok-th (= (at chk-r 0) 0))
-      (progn (print "[PASS] test_touch_bench_charts: 8/8 iPhone 13 >=12.0px SVGs verified, 0 drift, clean report schema") 0)
+    (if (and ok-svgs ok-no-stale ok-th ok-fp (= (at chk-r 0) 0))
+      (progn (print "[PASS] test_touch_bench_charts: 8/8 iPhone 13 >=12.0px SVGs verified, 0 drift, JSON-parsed schema (th=325)") 0)
       (progn (print-err (cat "[FAIL] test_touch_bench_charts: svgs=" (str ok-svgs)
-                             " no_stale=" (str ok-no-stale) " th300=" (str ok-th)
+                             " no_stale=" (str ok-no-stale) " th325=" (str ok-th) " fp=" (str ok-fp)
                              " check_rc=" (str (at chk-r 0)))) 1))))
