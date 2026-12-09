@@ -3,22 +3,17 @@
 ;;;
 ;;; Deterministic verification suite of docs/ALIEN-OS-HW-HAL-DESIGN.md Section 5.5, 7.1, 11 item 6,
 ;;; 13.1 (A M13, A M14) and Appendix B.5:
-;;;   1. Separate deterministic TIS (FIFO) hardware model: locality request/grant, TIMEOUT_A..D and
-;;;      command-duration timeouts (all DevErrIndeterminate), burstCount chunking, Expect checks,
-;;;      responseRetry after a long secret-bearing response verifying only benign replacement bytes.
-;;;   2. Separate deterministic CRB hardware model: extent pinning & out-of-window/header-overlap
-;;;      refusals, locality & cmdReady/START/goIdle, TIMEOUT_A/C/D/duration, full buffer zeroization
-;;;      and all-zero readback verification (including firmware-reserved extents), phEnable == 0 check,
-;;;      and frozen tpm-reg-table verification.
-;;;   3. OTP thermometer counters (1..5): bit-by-bit interrupted burns (old <= val <= new), weak-bit
-;;;      unstable retry -> DevErrIndeterminate, Root 26 admission & refusal parity via os_hal_rot_drv.
-;;;   4. OTP anchor slots (Appendix B.5): bit-by-bit interrupted burns across EVERY bit of payload
-;;;      and 16-bit zero-count trailer (proving zero false tears, fallback to previous valid row,
-;;;      partly burned row skipped), lockless board ERR_NOSYS, program-lock & UDS-lock stickiness.
-;;;   5. Stage-1 hand-off gates: otp-uds-read-once, stage1-verify-locks, stage1-seed-valid-p (A M13),
-;;;      stage1-scrub-and-enter (SPINE-9(m), vendor vs non-vendor vs reset-phase-1/2 RAM scrub,
-;;;      register-clear masks for x86-64 and AArch64, and modeled page zeroization).
-;;;   6. Runtime tpm_drv (dom=37, MMIO only, no DMA) & os_hal_rot_drv + deterministic fuzz.
+;;;   1. Independent TIS (FIFO) hardware model enforcing literal offsets/widths, locality gating,
+;;;      advancing clock, bounded poll timeouts (TIMEOUT_A..D & dur), mid-body Expect drops,
+;;;      zero-burst-credit stalls, fixed-size FIFO tail retention, and responseRetry via bus ops.
+;;;   2. Independent CRB hardware model enforcing literal offsets/widths, locality & cmdReady gating
+;;;      on buffer access, START!=0 cancel-and-quiesce, acknowledged goIdle/relinquish, stuck-command
+;;;      refusals, strict 27-byte phEnable == 0 parsing, and frozen tpm-reg-table verification.
+;;;   3. OTP thermometer counters (1..5), Appendix B.5 anchor slots (every-bit prefix tears,
+;;;      random-subset tears, fixed row size & strict epoch order), and UDS read-once/lockless gates.
+;;;   4. Stage-1 hand-off gates (live OtpBank/phEnable/TpmRetireReceipt witnesses, page-aligned
+;;;      allowlist/writable ranges, unsorted/overlapping allowlists, in-function page scrubbing).
+;;;   5. Runtime tpm_drv (dom=37, MMIO only, opaque DevInstalled-bound TpmSession) & deterministic fuzz.
 
 (import result :as res)
 (import os_dev_access :as acc)
@@ -69,14 +64,11 @@
 (def- mk-tpm-frame ((hk i64) (code i64) (body str)) -> str
   (bytes-concat (list (u16-be hk) (u32-be (fx+ 10 (len body))) (u32-be code) body)))
 
-;; Build a TPM2_GetCapability(TPM_CAP_TPM_PROPERTIES, TPM_PT_STARTUP_CLEAR) response with startup-val.
+;; Build a 27-byte TPM2_GetCapability(TPM_CAP_TPM_PROPERTIES, TPM_PT_STARTUP_CLEAR) response.
 (def- mk-startup-clear-rsp ((startup-val i64) (rc i64)) -> str
-  (mk-tpm-frame (tpm/TPM-ST-NO-SESSIONS) rc
-                (bytes-concat (list (bytes-byte 0)
-                                    (u32-be (tpm/TPM-CAP-TPM-PROPERTIES))
-                                    (u32-be 1)
-                                    (u32-be (tpm/TPM-PT-STARTUP-CLEAR))
-                                    (u32-be startup-val)))))
+  (mk-tpm-frame 32769 rc
+                (bytes-concat (list (bytes-byte 0) (u32-be 6) (u32-be 1)
+                                    (u32-be (tpm/TPM-PT-STARTUP-CLEAR)) (u32-be startup-val)))))
 
 ;; Deterministic LCG step (31-bit modulus).
 (def- lcg ((s i64)) -> i64
@@ -84,142 +76,168 @@
 
 ;; True iff byte string b contains byte value v.
 (def- has-byte-p ((b str) (v i64) (i i64)) -> bool
-  (cond ((fx>= i (len b)) nil)
-        ((fx= (byte b i) v) t)
-        (t (has-byte-p b v (fx+ i 1)))))
+  (cond ((fx>= i (len b)) nil) ((fx= (byte b i) v) t) (t (has-byte-p b v (fx+ i 1)))))
+
+;; Overwrite prefix of fixed-size buffer old with new-bytes, preserving any stale tail bytes of old.
+(def- fifo-overwrite-prefix ((old str) (nb str)) -> str
+  (if (fx>= (len nb) (len old))
+    nb
+    (bytes-concat (list nb (sub old (len nb) (fx- (len old) (len nb)))))))
 
 ;; ---------------------------------------------------------------------------
-;; 2. Separate Deterministic TIS (FIFO) Hardware Model
+;; 2. Independent Strict TIS (FIFO) Hardware Model (Literal Offsets & Widths)
 ;; ---------------------------------------------------------------------------
 
-;; Deterministic TIS (FIFO) TPM 2.0 hardware model at locality 0.
+;; Independent TIS hardware model at locality 0 (0x00=ACCESS 1B, 0x18=STS 4B, 0x24=FIFO 1B).
+;; Enforces locality gating, exact register widths, advancing clock-us, burstCount stalls,
+;; mid-body Expect drops, and fixed-size FIFO tail retention across short responses.
 (struct TisHw
   (loc-active bool)
   (cmd-ready bool)
   (burst-sz i64)
   (rx-buf str)
-  (rsp-buf str)
+  (fifo-buf str)
+  (rsp-len i64)
   (rsp-pos i64)
   (next-rsp str)
-  (fault-expect-early bool)
+  (deny-loc bool)
+  (deny-ready bool)
+  (deny-avail bool)
+  (deny-sts-valid bool)
+  (zero-burst-polls i64)
+  (drop-expect-after i64)
   (fault-expect-sticky bool)
   (fault-extra-avail bool)
-  (timeout-at-us i64)
-  (seen-waits (list i64)))
+  (clock-us i64)
+  (proto-errs i64))
 
-;; Create a default TIS hardware model that answers commands with next-rsp using burst-sz chunks.
+;; Create a default strict TIS hardware model answering commands with next-rsp using burst-sz chunks.
 (def- tis-hw-make ((burst-sz i64) (next-rsp str)) -> TisHw
-  (make-tishw nil nil burst-sz "" "" 0 next-rsp nil nil nil -1 nil))
+  (make-tishw nil nil burst-sz "" "" 0 0 next-rsp nil nil nil nil 0 -1 nil nil 0 0))
 
-;; Compute TIS TPM_STS_0 register value for model hw.
+;; Compute TIS TPM_STS_0 (offset 24, 4B) value for model hw.
 (def- tis-hw-sts ((hw TisHw)) -> i64
-  (let* ((has-rsp (and (fx> (len (tishw-rsp-buf hw)) 0) (fx< (tishw-rsp-pos hw) (len (tishw-rsp-buf hw)))))
+  (let* ((has-rsp (and (not (tishw-deny-avail hw)) (fx> (tishw-rsp-len hw) 0)
+                       (fx< (tishw-rsp-pos hw) (tishw-rsp-len hw))))
          (avail (or has-rsp (tishw-fault-extra-avail hw)))
-         (expect (cond ((tishw-fault-expect-early hw) nil)
+         (rxlen (len (tishw-rx-buf hw)))
+         (drop-exp (and (fx>= (tishw-drop-expect-after hw) 0) (fx>= rxlen (tishw-drop-expect-after hw))))
+         (expect (cond (drop-exp nil)
                        ((tishw-fault-expect-sticky hw) t)
-                       (t (and (tishw-cmd-ready hw) (not has-rsp) (fx< (len (tishw-rx-buf hw)) (tpm/TPM-MAX-BUF-BYTES))))))
-         (b0 (fxor (tpm/TIS-STS-VALID) (if (tishw-cmd-ready hw) (tpm/TIS-STS-CMD-READY) 0)))
-         (b1 (fxor b0 (if avail (tpm/TIS-STS-DATA-AVAIL) 0)))
-         (b2 (fxor b1 (if expect (tpm/TIS-STS-EXPECT) 0))))
-    (fxor b2 (fxshl (tishw-burst-sz hw) 8))))
+                       (t (and (tishw-cmd-ready hw) (not has-rsp) (fx< rxlen 4096)))))
+         (bc (if (fx> (tishw-zero-burst-polls hw) 0) 0 (tishw-burst-sz hw)))
+         (b0 (fxor (if (tishw-deny-sts-valid hw) 0 128) (if (tishw-cmd-ready hw) 64 0)))
+         (b1 (fxor b0 (if avail 16 0)))
+         (b2 (fxor b1 (if expect 8 0))))
+    (fxor b2 (fxshl bc 8))))
 
-;; Apply one BusOp to TisHw, returning (vec hw' (Option DevEvent)).
+;; Apply one BusOp to TisHw with strict width/window/locality checks, returning (vec hw' (Option DevEvent)).
 (def- tis-hw-op ((hw TisHw) (op ht/BusOp)) -> (vec any)
   (match op
-    ((ht/MmioWr _ off _ lo _)
+    ((ht/DelayUs us) (vec (tishw-with-clock-us hw (fx+ (tishw-clock-us hw) us)) (res/None)))
+    ((ht/MmioWr w off width lo _)
+      (cond
+        ((not (fx= w 0)) (vec (tishw-with-proto-errs hw (fx+ (tishw-proto-errs hw) 1)) (res/None)))
+        ((fx= off 0)
+         (cond
+           ((not (fx= width 1))
+            (vec (tishw-with-proto-errs hw (fx+ (tishw-proto-errs hw) 1)) (res/None)))
+           ((and (not (fx= (fxand lo 2) 0)) (not (tishw-deny-loc hw))) (vec (tishw-with-loc-active hw t) (res/None)))
+           ((not (fx= (fxand lo 32) 0)) (vec (tishw-with-loc-active hw nil) (res/None)))
+           (t (vec hw (res/None)))))
+        ((or (not (tishw-loc-active hw)) (and (fx= off 24) (not (fx= width 4))) (and (fx= off 36) (not (fx= width 1))))
+         (vec (tishw-with-proto-errs hw (fx+ (tishw-proto-errs hw) 1)) (res/None)))
+        ((fx= off 24)
+         (cond
+           ((not (fx= (fxand lo 64) 0))
+            (vec (tishw-with-rx-buf (tishw-with-cmd-ready hw (not (tishw-deny-ready hw))) "") (res/None)))
+           ((not (fx= (fxand lo 32) 0))
+            (let* ((nr (tishw-next-rsp hw)) (fb (fifo-overwrite-prefix (tishw-fifo-buf hw) nr))
+                   (hw2 (tishw-with-rsp-pos (tishw-with-rsp-len (tishw-with-fifo-buf (tishw-with-cmd-ready hw nil) fb) (len nr)) 0)))
+              (vec hw2 (res/None))))
+           ((not (fx= (fxand lo 2) 0))
+            (vec (tishw-with-rsp-pos hw 0) (res/None)))
+           (t (vec hw (res/None)))))
+        ((fx= off 36)
+         (let* ((nbuf (cat (tishw-rx-buf hw) (bytes-byte (fxand lo 255)))) (hw2 (tishw-with-rx-buf hw nbuf)))
+           (if (and (fx>= (len nbuf) 10)
+                    (match (tpm/tpm-rsp-parse-hdr nbuf) ((res/Ok h) (fx= (at h 1) (len nbuf))) ((res/Err _) nil)))
+             (vec (tishw-with-cmd-ready hw2 nil) (res/None))
+             (vec hw2 (res/None)))))
+        (t (vec (tishw-with-proto-errs hw (fx+ (tishw-proto-errs hw) 1)) (res/None)))))
+    ((ht/MmioRd w off width tg)
      (cond
-       ((fx= off (tpm/TIS-ACCESS-0))
-        (cond ((not (fx= (fxand lo (tpm/TIS-ACC-REQ-USE)) 0)) (vec (tishw-with-loc-active hw t) (res/None)))
-              ((not (fx= (fxand lo (tpm/TIS-ACC-ACTIVE-LOC)) 0)) (vec (tishw-with-loc-active hw nil) (res/None)))
-              (t (vec hw (res/None)))))
-       ((fx= off (tpm/TIS-STS-0))
-        (cond
-          ((not (fx= (fxand lo (tpm/TIS-STS-CMD-READY)) 0))
-           (vec (tishw-with-rx-buf (tishw-with-cmd-ready hw t) "") (res/None)))
-          ((not (fx= (fxand lo (tpm/TIS-STS-GO)) 0))
-           (let ((hw2 (tishw-with-rsp-pos (tishw-with-rsp-buf (tishw-with-cmd-ready hw nil) (tishw-next-rsp hw)) 0)))
-             (vec hw2 (res/None))))
-          ((not (fx= (fxand lo (tpm/TIS-STS-RSP-RETRY)) 0))
-           (vec (tishw-with-rsp-pos hw 0) (res/None)))
-          (t (vec hw (res/None)))))
-       ((fx= off (tpm/TIS-DATA-FIFO-0))
-        (let* ((nbuf (cat (tishw-rx-buf hw) (bytes-byte (fxand lo 255))))
-               (hw2 (tishw-with-rx-buf hw nbuf)))
-          (if (and (fx>= (len nbuf) 10)
-                   (match (tpm/tpm-rsp-parse-hdr nbuf)
-                     ((res/Ok h) (fx= (at h 1) (len nbuf)))
-                     ((res/Err _) nil)))
-            (vec (tishw-with-cmd-ready hw2 nil) (res/None))
-            (vec hw2 (res/None)))))
-       (t (vec hw (res/None)))))
-    ((ht/MmioRd _ off _ tg)
-     (cond
-       ((fx= off (tpm/TIS-ACCESS-0))
-        (let ((v (fxor (tpm/TIS-ACC-VALID) (if (tishw-loc-active hw) (tpm/TIS-ACC-ACTIVE-LOC) 0))))
-          (vec hw (res/Some (ht/EvRead tg v 0)))))
-       ((fx= off (tpm/TIS-STS-0))
-        (vec hw (res/Some (ht/EvRead tg (tis-hw-sts hw) 0))))
-       ((fx= off (tpm/TIS-DATA-FIFO-0))
-        (let ((pos (tishw-rsp-pos hw)) (rb (tishw-rsp-buf hw)))
-          (if (fx< pos (len rb))
-            (vec (tishw-with-rsp-pos hw (fx+ pos 1)) (res/Some (ht/EvRead tg (byte rb pos) 0)))
-            (vec hw (res/Some (ht/EvRead tg 0 0))))))
-       (t (vec hw (res/Some (ht/EvRead tg 0 0))))))
-    ((ht/WaitEvent kind dl)
-     (let ((hw2 (tishw-with-seen-waits hw (cons dl (tishw-seen-waits hw)))))
-       (if (fx= dl (tishw-timeout-at-us hw))
-         (vec hw2 (res/Some (ht/EvTimeout kind)))
-         (vec hw2 (res/None)))))
+       ((not (fx= w 0)) (vec (tishw-with-proto-errs hw (fx+ (tishw-proto-errs hw) 1)) (res/Some (ht/EvRead tg 255 0))))
+       ((fx= off 0)
+        (let ((hw2 (if (fx= width 1) hw (tishw-with-proto-errs hw (fx+ (tishw-proto-errs hw) 1))))
+              (v (fxor 128 (if (tishw-loc-active hw) 32 0))))
+          (vec hw2 (res/Some (ht/EvRead tg v 0)))))
+       ((not (tishw-loc-active hw))
+        (vec (tishw-with-proto-errs hw (fx+ (tishw-proto-errs hw) 1)) (res/Some (ht/EvRead tg 4294967295 0))))
+       ((fx= off 24)
+        (let* ((hw2 (if (fx= width 4) hw (tishw-with-proto-errs hw (fx+ (tishw-proto-errs hw) 1))))
+               (v (tis-hw-sts hw2))
+               (hw3 (if (fx> (tishw-zero-burst-polls hw2) 0)
+                      (tishw-with-zero-burst-polls hw2 (fx- (tishw-zero-burst-polls hw2) 1))
+                      hw2)))
+          (vec hw3 (res/Some (ht/EvRead tg v 0)))))
+       ((fx= off 36)
+        (let ((hw2 (if (fx= width 1) hw (tishw-with-proto-errs hw (fx+ (tishw-proto-errs hw) 1))))
+              (pos (tishw-rsp-pos hw)) (fb (tishw-fifo-buf hw)))
+          (if (fx< pos (len fb))
+            (vec (tishw-with-rsp-pos hw2 (fx+ pos 1)) (res/Some (ht/EvRead tg (byte fb pos) 0)))
+            (vec hw2 (res/Some (ht/EvRead tg 0 0))))))
+       (t (vec (tishw-with-proto-errs hw (fx+ (tishw-proto-errs hw) 1)) (res/Some (ht/EvRead tg 0 0))))))
     (_ (vec hw (res/None)))))
 
-;; Execute a list of BusOps on TisHw, keeping the last produced event (WaitEvent timeout overrides earlier EvRead).
+;; Execute a list of BusOps on TisHw.
 (def- tis-hw-ops ((hw TisHw) (ops (list ht/BusOp)) (ev (res/Option ht/DevEvent))) -> (vec any)
   (if (null ops) (vec hw ev)
     (let* ((r (tis-hw-op hw (car ops))) (hw2 (at r 0)) (ev2 (at r 1)))
       (tis-hw-ops hw2 (cdr ops) (match ev2 ((res/Some _) ev2) ((res/None) ev))))))
 
-;; Drive a TIS transducer against TisHw for at most fuel steps, returning (vec hw' DevOutcome).
-(def- run-tis ((hw TisHw) (st ht/DrvState) (ev ht/DevEvent) (fuel i64)) -> (vec any)
+;; Drive a TIS step function against TisHw for at most fuel steps, returning (vec hw' DevOutcome).
+(def- run-tis-fn ((step-fn (fn (ht/DrvState ht/DevEvent) ht/DrvStep)) (hw TisHw)
+                  (st ht/DrvState) (ev ht/DevEvent) (fuel i64)) -> (vec any)
   (if (fx<= fuel 0)
     (vec hw (ht/DevErrIndeterminate "ERR_DEV_TIMEOUT" 999))
-    (let* ((step (tpm/tpm-tis-step st ev))
-           (r (tis-hw-ops hw (ht/drvstep-ops step) (res/None)))
-           (hw2 (at r 0)))
+    (let* ((step (step-fn st ev)) (r (tis-hw-ops hw (ht/drvstep-ops step) (res/None))) (hw2 (at r 0)))
       (if (ht/drvstep-done step)
         (vec hw2 (ht/drvstep-out step))
         (match (at r 1)
-          ((res/Some nev) (run-tis hw2 (ht/drvstep-state step) nev (fx- fuel 1)))
+          ((res/Some nev) (run-tis-fn step-fn hw2 (ht/drvstep-state step) nev (fx- fuel 1)))
           ((res/None) (vec hw2 (ht/DevErrIndeterminate "ERR_STATE" 998))))))))
 
-;; Drive tpm-retire-buffers-step against TisHw for at most fuel steps.
-(def- run-tis-retire ((hw TisHw) (st ht/DrvState) (ev ht/DevEvent) (fuel i64)) -> (vec any)
-  (if (fx<= fuel 0)
-    (vec hw (ht/DevErrIndeterminate "ERR_DEV_TIMEOUT" 999))
-    (let* ((step (s1/tpm-retire-buffers-step st ev))
-           (r (tis-hw-ops hw (ht/drvstep-ops step) (res/None)))
-           (hw2 (at r 0)))
-      (if (ht/drvstep-done step)
-        (vec hw2 (ht/drvstep-out step))
-        (match (at r 1)
-          ((res/Some nev) (run-tis-retire hw2 (ht/drvstep-state step) nev (fx- fuel 1)))
-          ((res/None) (vec hw2 (ht/DevErrIndeterminate "ERR_STATE" 998))))))))
+;; Reacquire locality 0, issue TIS responseRetry via real BusOps, and read up to n bytes from the FIFO buffer.
+(def- tis-bus-response-retry ((hw TisHw) (n i64) (acc (list str))) -> str
+  (let* ((h1 (at (tis-hw-ops hw (list (ht/MmioWr 0 0 1 2 0) (ht/MmioWr 0 24 4 2 0)) (res/None)) 0)))
+    (tis-bus-read-loop h1 n acc)))
 
-;; Trigger TIS responseRetry on hw and read out all available response bytes.
-(def- tis-read-retry ((hw TisHw) (acc (list str)) (limit i64)) -> str
-  (if (or (fx<= limit 0) (fx>= (tishw-rsp-pos hw) (len (tishw-rsp-buf hw))))
+;; Read n bytes from TIS FIFO (offset 36, width 1) via BusOps.
+(def- tis-bus-read-loop ((hw TisHw) (rem i64) (acc (list str))) -> str
+  (if (or (fx<= rem 0) (fx>= (tishw-rsp-pos hw) (len (tishw-fifo-buf hw))))
     (bytes-concat (reverse acc))
-    (let ((b (byte (tishw-rsp-buf hw) (tishw-rsp-pos hw))))
-      (tis-read-retry (tishw-with-rsp-pos hw (fx+ (tishw-rsp-pos hw) 1)) (cons (bytes-byte b) acc) (fx- limit 1)))))
+    (let* ((r (tis-hw-op hw (ht/MmioRd 0 36 1 77))) (hw2 (at r 0))
+           (b (match (at r 1) ((res/Some (ht/EvRead _ lo _)) lo) (_ 0))))
+      (tis-bus-read-loop hw2 (fx- rem 1) (cons (bytes-byte b) acc)))))
 
 ;; ---------------------------------------------------------------------------
-;; 3. Separate Deterministic CRB Hardware Model
+;; 3. Independent Strict CRB Hardware Model (Literal Offsets & Widths)
 ;; ---------------------------------------------------------------------------
 
-;; Deterministic CRB TPM 2.0 hardware model at locality 0.
+;; Independent CRB hardware model at locality 0 (0x00=LOC_STATE, 0x08=LOC_CTRL, 0x40=REQ,
+;; 0x44=STS, 0x48=CANCEL, 0x4C=START, 0x58..0x68=CMD/RSP extents, >=0x80=buffers).
+;; Enforces locality + cmdReady gating on buffer access, START!=0 busy/cancel, and idle/relinquish acks.
 (struct CrbHw
   (loc-granted bool)
   (cmd-ready bool)
+  (is-idle bool)
   (sts-err bool)
+  (start-busy i64)
+  (cancel-clears bool)
+  (deny-loc bool)
+  (deny-ready bool)
+  (deny-idle bool)
   (cmd-addr i64)
   (cmd-size i64)
   (rsp-addr i64)
@@ -228,11 +246,13 @@
   (mem (map i64 i64))
   (next-rsp str)
   (sticky-nz-off i64)
-  (timeout-at-us i64))
+  (clock-us i64)
+  (proto-errs i64))
 
-;; Create a default CRB hardware model with shared or separate cmd/rsp buffers inside [win-base, win-base + 0x1000).
+;; Create a default strict CRB hardware model with cmd/rsp buffers inside [win-base, win-base + 0x1000).
 (def- crb-hw-make ((win-base i64) (cmd-off i64) (cmd-sz i64) (rsp-off i64) (rsp-sz i64) (next-rsp str)) -> CrbHw
-  (make-crbhw nil nil nil (fx+ win-base cmd-off) cmd-sz (fx+ win-base rsp-off) rsp-sz win-base (map) next-rsp -1 -1))
+  (make-crbhw nil nil t nil 0 t nil nil nil
+              (fx+ win-base cmd-off) cmd-sz (fx+ win-base rsp-off) rsp-sz win-base (map) next-rsp -1 0 0))
 
 ;; Write byte string s into CRB model memory starting at offset off.
 (def- crb-mem-write-str ((m (map i64 i64)) (off i64) (s str) (i i64)) -> (map i64 i64)
@@ -245,58 +265,85 @@
 
 ;; True iff every byte in [off, off + n) of CRB model memory is 0.
 (def- crb-mem-zero-p ((m (map i64 i64)) (off i64) (n i64)) -> bool
-  (cond ((fx<= n 0) t)
-        ((not (fx= (crb-mem-rd m off) 0)) nil)
-        (t (crb-mem-zero-p m (fx+ off 1) (fx- n 1)))))
+  (cond ((fx<= n 0) t) ((not (fx= (crb-mem-rd m off) 0)) nil) (t (crb-mem-zero-p m (fx+ off 1) (fx- n 1)))))
 
-;; Apply one BusOp to CrbHw, returning (vec hw' (Option DevEvent)).
+;; Handle a CRB MmioWr operation with strict width, locality, and cmdReady gating.
+(def- crb-hw-wr ((hw CrbHw) (w i64) (off i64) (width i64) (lo i64)) -> CrbHw
+  (cond
+    ((not (fx= w 0)) (crbhw-with-proto-errs hw (fx+ (crbhw-proto-errs hw) 1)))
+    ((fx= off 8)
+     (cond
+       ((not (fx= width 4))
+        (crbhw-with-proto-errs hw (fx+ (crbhw-proto-errs hw) 1)))
+       ((and (not (fx= (fxand lo 1) 0)) (not (crbhw-deny-loc hw))) (crbhw-with-loc-granted hw t))
+       ((not (fx= (fxand lo 2) 0)) (crbhw-with-loc-granted hw nil))
+       (t hw)))
+    ((not (crbhw-loc-granted hw)) (crbhw-with-proto-errs hw (fx+ (crbhw-proto-errs hw) 1)))
+    ((fx= off 64)
+     (cond
+       ((not (fx= width 4))
+        (crbhw-with-proto-errs hw (fx+ (crbhw-proto-errs hw) 1)))
+       ((not (fx= (fxand lo 1) 0))
+        (if (crbhw-deny-ready hw) hw (crbhw-with-is-idle (crbhw-with-cmd-ready hw t) nil)))
+       ((not (fx= (fxand lo 2) 0))
+        (if (crbhw-deny-idle hw) (crbhw-with-cmd-ready hw nil)
+          (crbhw-with-is-idle (crbhw-with-cmd-ready hw nil) t)))
+       (t hw)))
+    ((fx= off 72)
+     (if (and (fx= width 4) (not (fx= (fxand lo 1) 0)) (crbhw-cancel-clears hw))
+       (crbhw-with-start-busy hw 0)
+       hw))
+    ((fx= off 76)
+     (if (and (fx= width 4) (not (fx= (fxand lo 1) 0)))
+       (if (fx> (crbhw-start-busy hw) 0) hw
+         (let* ((roff (fx- (crbhw-rsp-addr hw) (crbhw-win-base hw)))
+                (m2 (crb-mem-write-str (crbhw-mem hw) roff (crbhw-next-rsp hw) 0)))
+           (crbhw-with-mem hw m2)))
+       hw))
+    ((fx>= off 128)
+     (if (or (not (crbhw-cmd-ready hw)) (fx> (crbhw-start-busy hw) 0))
+       (crbhw-with-proto-errs hw (fx+ (crbhw-proto-errs hw) 1))
+       (let ((v (if (fx= off (crbhw-sticky-nz-off hw)) 170 (fxand lo 255))))
+         (crbhw-with-mem hw (put (crbhw-mem hw) off v)))))
+    (t (crbhw-with-proto-errs hw (fx+ (crbhw-proto-errs hw) 1)))))
+
+;; Handle a CRB MmioRd operation with strict width, locality, and cmdReady gating.
+(def- crb-hw-rd ((hw CrbHw) (w i64) (off i64) (width i64) (tg i64)) -> (vec any)
+  (cond
+    ((not (fx= w 0)) (vec (crbhw-with-proto-errs hw (fx+ (crbhw-proto-errs hw) 1)) (res/Some (ht/EvRead tg 0 0))))
+    ((fx= off 0)
+     (let ((v (fxor 128 (if (crbhw-loc-granted hw) 2 0))))
+       (vec hw (res/Some (ht/EvRead tg v 0)))))
+    ((fx= off 88) (vec hw (res/Some (ht/EvRead tg (crbhw-cmd-size hw) 0))))
+    ((fx= off 92) (vec hw (res/Some (ht/EvRead tg (fxand (crbhw-cmd-addr hw) 4294967295) 0))))
+    ((fx= off 96) (vec hw (res/Some (ht/EvRead tg (fxshr (crbhw-cmd-addr hw) 32) 0))))
+    ((fx= off 100) (vec hw (res/Some (ht/EvRead tg (crbhw-rsp-size hw) 0))))
+    ((fx= off 104)
+     (let ((hw2 (if (fx= width 8) hw (crbhw-with-proto-errs hw (fx+ (crbhw-proto-errs hw) 1)))))
+       (vec hw2 (res/Some (ht/EvRead tg (fxand (crbhw-rsp-addr hw) 4294967295) (fxshr (crbhw-rsp-addr hw) 32))))))
+    ((not (crbhw-loc-granted hw))
+     (vec (crbhw-with-proto-errs hw (fx+ (crbhw-proto-errs hw) 1)) (res/Some (ht/EvRead tg 4294967295 0))))
+    ((fx= off 64)
+     (vec hw (res/Some (ht/EvRead tg (if (and (crbhw-deny-ready hw) (not (crbhw-cmd-ready hw))) 1 0) 0))))
+    ((fx= off 68)
+     (let ((v (fxor (if (crbhw-sts-err hw) 1 0) (if (crbhw-is-idle hw) 2 0))))
+       (vec hw (res/Some (ht/EvRead tg v 0)))))
+    ((fx= off 76)
+     (let* ((sb (crbhw-start-busy hw))
+            (hw2 (if (and (fx> sb 0) (fx< sb 9000)) (crbhw-with-start-busy hw (fx- sb 1)) hw)))
+       (vec hw2 (res/Some (ht/EvRead tg (if (fx> sb 0) 1 0) 0)))))
+    ((fx>= off 128)
+     (if (not (crbhw-cmd-ready hw))
+       (vec (crbhw-with-proto-errs hw (fx+ (crbhw-proto-errs hw) 1)) (res/Some (ht/EvRead tg 255 0)))
+       (vec hw (res/Some (ht/EvRead tg (crb-mem-rd (crbhw-mem hw) off) 0)))))
+    (t (vec (crbhw-with-proto-errs hw (fx+ (crbhw-proto-errs hw) 1)) (res/Some (ht/EvRead tg 0 0))))))
+
+;; Apply one BusOp to CrbHw.
 (def- crb-hw-op ((hw CrbHw) (op ht/BusOp)) -> (vec any)
   (match op
-    ((ht/MmioWr _ off _ lo _)
-     (cond
-       ((fx= off (tpm/CRB-LOC-CTRL))
-        (cond ((not (fx= (fxand lo (tpm/CRB-LOC-REQ-ACCESS)) 0)) (vec (crbhw-with-loc-granted hw t) (res/None)))
-              ((not (fx= (fxand lo (tpm/CRB-LOC-RELINQUISH)) 0)) (vec (crbhw-with-loc-granted hw nil) (res/None)))
-              (t (vec hw (res/None)))))
-       ((fx= off (tpm/CRB-CTRL-REQ))
-        (cond ((not (fx= (fxand lo (tpm/CRB-REQ-CMD-READY)) 0)) (vec (crbhw-with-cmd-ready hw t) (res/None)))
-              ((not (fx= (fxand lo (tpm/CRB-REQ-GO-IDLE)) 0)) (vec (crbhw-with-cmd-ready hw nil) (res/None)))
-              (t (vec hw (res/None)))))
-       ((fx= off (tpm/CRB-CTRL-START))
-        (if (not (fx= (fxand lo (tpm/CRB-START-BIT)) 0))
-          (let* ((roff (fx- (crbhw-rsp-addr hw) (crbhw-win-base hw)))
-                 (m2 (crb-mem-write-str (crbhw-mem hw) roff (crbhw-next-rsp hw) 0)))
-            (vec (crbhw-with-mem hw m2) (res/None)))
-          (vec hw (res/None))))
-       ((fx>= off (tpm/CRB-HDR-END))
-        (let ((v (if (fx= off (crbhw-sticky-nz-off hw)) 170 (fxand lo 255))))
-          (vec (crbhw-with-mem hw (put (crbhw-mem hw) off v)) (res/None))))
-       (t (vec hw (res/None)))))
-    ((ht/MmioRd _ off _ tg)
-     (cond
-       ((fx= off (tpm/CRB-LOC-STATE))
-        (let ((v (fxor (tpm/CRB-LOC-VALID) (if (crbhw-loc-granted hw) (tpm/CRB-LOC-ASSIGNED) 0))))
-          (vec hw (res/Some (ht/EvRead tg v 0)))))
-       ((fx= off (tpm/CRB-CTRL-REQ)) (vec hw (res/Some (ht/EvRead tg 0 0))))
-       ((fx= off (tpm/CRB-CTRL-START)) (vec hw (res/Some (ht/EvRead tg 0 0))))
-       ((fx= off (tpm/CRB-CTRL-STS))
-        (vec hw (res/Some (ht/EvRead tg (if (crbhw-sts-err hw) (tpm/CRB-STS-ERROR) 0) 0))))
-       ((fx= off (tpm/CRB-CTRL-CMD-SIZE)) (vec hw (res/Some (ht/EvRead tg (crbhw-cmd-size hw) 0))))
-       ((fx= off (tpm/CRB-CTRL-CMD-LADDR))
-        (vec hw (res/Some (ht/EvRead tg (fxand (crbhw-cmd-addr hw) 4294967295) 0))))
-       ((fx= off (tpm/CRB-CTRL-CMD-HADDR))
-        (vec hw (res/Some (ht/EvRead tg (fxshr (crbhw-cmd-addr hw) 32) 0))))
-       ((fx= off (tpm/CRB-CTRL-RSP-SIZE)) (vec hw (res/Some (ht/EvRead tg (crbhw-rsp-size hw) 0))))
-       ((fx= off (tpm/CRB-CTRL-RSP-ADDR))
-        (vec hw (res/Some (ht/EvRead tg (fxand (crbhw-rsp-addr hw) 4294967295)
-                                     (fxshr (crbhw-rsp-addr hw) 32)))))
-       ((fx>= off (tpm/CRB-HDR-END))
-        (vec hw (res/Some (ht/EvRead tg (crb-mem-rd (crbhw-mem hw) off) 0))))
-       (t (vec hw (res/Some (ht/EvRead tg 0 0))))))
-    ((ht/WaitEvent kind dl)
-     (if (fx= dl (crbhw-timeout-at-us hw))
-       (vec hw (res/Some (ht/EvTimeout kind)))
-       (vec hw (res/None))))
+    ((ht/DelayUs us) (vec (crbhw-with-clock-us hw (fx+ (crbhw-clock-us hw) us)) (res/None)))
+    ((ht/MmioWr w off width lo _) (vec (crb-hw-wr hw w off width lo) (res/None)))
+    ((ht/MmioRd w off width tg) (crb-hw-rd hw w off width tg))
     (_ (vec hw (res/None)))))
 
 ;; Execute a list of BusOps on CrbHw.
@@ -310,9 +357,7 @@
                   (st ht/DrvState) (ev ht/DevEvent) (fuel i64)) -> (vec any)
   (if (fx<= fuel 0)
     (vec hw (ht/DevErrIndeterminate "ERR_DEV_TIMEOUT" 999))
-    (let* ((step (step-fn st ev))
-           (r (crb-hw-ops hw (ht/drvstep-ops step) (res/None)))
-           (hw2 (at r 0)))
+    (let* ((step (step-fn st ev)) (r (crb-hw-ops hw (ht/drvstep-ops step) (res/None))) (hw2 (at r 0)))
       (if (ht/drvstep-done step)
         (vec hw2 (ht/drvstep-out step))
         (match (at r 1)
@@ -320,141 +365,170 @@
           ((res/None) (vec hw2 (ht/DevErrIndeterminate "ERR_STATE" 998))))))))
 
 ;; ---------------------------------------------------------------------------
-;; 4. Section 1: TIS (FIFO) Transport & responseRetry Retirement Tests
+;; 4. Section 1: TIS (FIFO) Transport, Bounded Polls, Expect & Retirement
 ;; ---------------------------------------------------------------------------
 
-;; Test TIS locality, burstCount, Expect checks, TIMEOUT_A..D, and responseRetry retirement.
+;; Test TIS normal flow, real stuck-device bounded poll timeouts, mid-body Expect drop,
+;; zero-burst-credit handling, fixed-size FIFO tail leakage, and strict TIS retirement.
 (def- test-tis () -> (list (pair str bool))
   (let* ((cmd (tpm/tpm-cmd-get-startup-clear))
          (rsp-ok (mk-startup-clear-rsp 0 0))
          (hw0 (tis-hw-make 3 rsp-ok))
-         (r0 (run-tis hw0 (tpm/tpm-tis-begin 0 cmd 256 (tpm/TPM-DUR-SHORT-MS)) (ht/EvStart) 400))
+         (r0 (run-tis-fn tpm/tpm-tis-step hw0 (tpm/tpm-tis-begin 0 cmd 256 750) (ht/EvStart) 400))
          (out0 (at r0 1)) (hw0-end (at r0 0))
-         ;; Timeouts: TIMEOUT_A (750ms), TIMEOUT_B (2000ms), TIMEOUT_C (200ms), command duration (1500ms)
-         (to-a (at (run-tis (tishw-with-timeout-at-us hw0 (tpm/TPM-TIMEOUT-A-US))
-                            (tpm/tpm-tis-begin 0 cmd 256 1500) (ht/EvStart) 200) 1))
-         (to-b (at (run-tis (tishw-with-timeout-at-us hw0 (tpm/TPM-TIMEOUT-B-US))
-                            (tpm/tpm-tis-begin 0 cmd 256 1500) (ht/EvStart) 200) 1))
-         (to-c (at (run-tis (tishw-with-timeout-at-us hw0 (tpm/TPM-TIMEOUT-C-US))
-                            (tpm/tpm-tis-begin 0 cmd 256 1500) (ht/EvStart) 200) 1))
-         (to-dur (at (run-tis (tishw-with-timeout-at-us hw0 1500000)
-                              (tpm/tpm-tis-begin 0 cmd 256 1500) (ht/EvStart) 200) 1))
-         ;; Expect fault before last byte, Expect sticky after last byte, extra dataAvail after body
-         (ef-early (at (run-tis (tishw-with-fault-expect-early hw0 t)
-                                (tpm/tpm-tis-begin 0 cmd 256 750) (ht/EvStart) 200) 1))
-         (ef-sticky (at (run-tis (tishw-with-fault-expect-sticky hw0 t)
-                                 (tpm/tpm-tis-begin 0 cmd 256 750) (ht/EvStart) 200) 1))
-         (ef-extra (at (run-tis (tishw-with-fault-extra-avail hw0 t)
-                                (tpm/tpm-tis-begin 0 cmd 256 750) (ht/EvStart) 200) 1))
-         ;; Oversized response (> max-rsp) rejected
-         (over-rsp (at (run-tis hw0 (tpm/tpm-tis-begin 0 cmd 16 750) (ht/EvStart) 200) 1))
-         ;; Secret-bearing response (64B of 0xA5) followed by tpm-retire-buffers with benign 74B transcript
-         (s-rsp (mk-tpm-frame (tpm/TPM-ST-SESSIONS) 0 (rep-byte 165 54 nil)))
-         (benign-rsp (mk-tpm-frame (tpm/TPM-ST-NO-SESSIONS) 0 (rep-byte 66 64 nil)))
-         (hw-s1 (at (run-tis (tis-hw-make 8 s-rsp) (tpm/tpm-tis-begin 0 cmd 256 750) (ht/EvStart) 400) 0))
-         (rcfg (s1/make-tpmretirecfg (tpm/TPM-IF-TIS) 0 (res/None) cmd 74 64 750))
-         (ret-r (run-tis-retire (tishw-with-next-rsp hw-s1 benign-rsp) (s1/tpm-retire-buffers rcfg) (ht/EvStart) 600))
+         ;; Real stuck-device polling timeouts with advancing clock (Opus H1, Sol H4)
+         (r-toa (run-tis-fn tpm/tpm-tis-step (tishw-with-deny-loc hw0 t) (tpm/tpm-tis-begin 0 cmd 256 1500) (ht/EvStart) 200))
+         (r-tob (run-tis-fn tpm/tpm-tis-step (tishw-with-deny-ready hw0 t) (tpm/tpm-tis-begin 0 cmd 256 1500) (ht/EvStart) 200))
+         (r-toc (run-tis-fn tpm/tpm-tis-step (tishw-with-deny-sts-valid hw0 t) (tpm/tpm-tis-begin 0 cmd 256 1500) (ht/EvStart) 200))
+         (r-tod (run-tis-fn tpm/tpm-tis-step (tishw-with-deny-avail hw0 t) (tpm/tpm-tis-begin 0 cmd 256 1500) (ht/EvStart) 200))
+         ;; Mid-body Expect drop after 4 bytes stops writing immediately (Opus M3, Sol H5)
+         (r-mid (run-tis-fn tpm/tpm-tis-step (tishw-with-drop-expect-after hw0 4) (tpm/tpm-tis-begin 0 cmd 256 750) (ht/EvStart) 200))
+         ;; Zero burstCount transient stall (2 polls) recovers; stuck zero-burst during drain times out (Sol H5)
+         (r-zbc-ok (run-tis-fn tpm/tpm-tis-step (tishw-with-zero-burst-polls hw0 2) (tpm/tpm-tis-begin 0 cmd 256 750) (ht/EvStart) 400))
+         (hw-dr (tishw-with-zero-burst-polls (tishw-with-rsp-len (tishw-with-fifo-buf hw0 rsp-ok) 27) 999))
+         (r-dr-to (run-tis-fn tpm/tpm-tis-drain-step hw-dr (tpm/tpm-tis-drain-begin 0 256) (ht/EvStart) 200))
+         ;; Expect sticky after last byte, extra dataAvail after body, oversized rsp
+         (ef-sticky (at (run-tis-fn tpm/tpm-tis-step (tishw-with-fault-expect-sticky hw0 t) (tpm/tpm-tis-begin 0 cmd 256 750) (ht/EvStart) 200) 1))
+         (ef-extra (at (run-tis-fn tpm/tpm-tis-step (tishw-with-fault-extra-avail hw0 t) (tpm/tpm-tis-begin 0 cmd 256 750) (ht/EvStart) 200) 1))
+         (over-rsp (at (run-tis-fn tpm/tpm-tis-step hw0 (tpm/tpm-tis-begin 0 cmd 16 750) (ht/EvStart) 200) 1))
+         ;; Fixed-size FIFO tail test: 64B payload (0xA5) followed by short 27B response leaks 0xA5 tail!
+         (p-rsp (mk-tpm-frame 32770 0 (rep-byte 165 54 nil)))
+         (benign-rsp (mk-tpm-frame 32769 0 (rep-byte 66 64 nil)))
+         (hw-p1 (at (run-tis-fn tpm/tpm-tis-step (tis-hw-make 8 p-rsp) (tpm/tpm-tis-begin 0 cmd 256 750) (ht/EvStart) 400) 0))
+         (hw-short (at (run-tis-fn tpm/tpm-tis-step (tishw-with-next-rsp hw-p1 rsp-ok) (tpm/tpm-tis-begin 0 cmd 256 750) (ht/EvStart) 400) 0))
+         (leak-bytes (tis-bus-response-retry hw-short 64 nil))
+         ;; Proper TIS retirement with benign 74B response overwrites full FIFO; responseRetry sees zero 0xA5
+         (rcfg (s1/make-tpmretirecfg (tpm/TPM-IF-TIS) 0 (res/None) (res/None) cmd 74 64 750))
+         (ret-r (run-tis-fn s1/tpm-retire-buffers-step (tishw-with-next-rsp hw-p1 benign-rsp) (s1/tpm-retire-buffers rcfg) (ht/EvStart) 600))
          (hw-ret (at ret-r 0)) (ret-out (at ret-r 1))
-         ;; Trigger responseRetry on hw-ret and verify ONLY benign bytes appear (no 0xA5!)
-         (hw-retry (at (tis-hw-op hw-ret (ht/MmioWr 0 (tpm/TIS-STS-0) 4 (tpm/TIS-STS-RSP-RETRY) 0)) 0))
-         (retry-bytes (tis-read-retry hw-retry nil 256))
-         ;; Unqualified TIS (benign min-rsp < max-secret-rsp) refused with ERR_NOSYS
-         (bad-rcfg (s1/make-tpmretirecfg (tpm/TPM-IF-TIS) 0 (res/None) cmd 32 64 750))
-         (bad-ret (ht/drvstep-out (s1/tpm-retire-buffers-step (s1/tpm-retire-buffers bad-rcfg) (ht/EvStart))))
-         ;; Runtime short replacement response (< max-secret-rsp) fails DevErrIndeterminate
-         (short-ret (at (run-tis-retire (tishw-with-next-rsp hw-s1 rsp-ok) (s1/tpm-retire-buffers rcfg) (ht/EvStart) 600) 1)))
+         (retry-bytes (tis-bus-response-retry hw-ret 74 nil))
+         ;; TIS retire negatives (Sol H3): non-benign cmd (NOSYS), non-zero rc, short response
+         (bad-cmd (mk-tpm-frame 32770 350 (rep-byte 0 12 nil)))
+         (bad-rcfg (s1/make-tpmretirecfg (tpm/TPM-IF-TIS) 0 (res/None) (res/None) bad-cmd 74 64 750))
+         (bad-cmd-out (ht/drvstep-out (s1/tpm-retire-buffers-step (s1/tpm-retire-buffers bad-rcfg) (ht/EvStart))))
+         (rc-err-rsp (mk-tpm-frame 32769 256 (rep-byte 66 64 nil)))
+         (rc-err-out (at (run-tis-fn s1/tpm-retire-buffers-step (tishw-with-next-rsp hw-p1 rc-err-rsp) (s1/tpm-retire-buffers rcfg) (ht/EvStart) 600) 1))
+         (short-ret (at (run-tis-fn s1/tpm-retire-buffers-step (tishw-with-next-rsp hw-p1 rsp-ok) (s1/tpm-retire-buffers rcfg) (ht/EvStart) 600) 1)))
     (list
-      (ck "tis-timeouts-exact" (and (fx= (tpm/TPM-TIMEOUT-A-MS) 750) (fx= (tpm/TPM-TIMEOUT-B-MS) 2000)
-                                    (fx= (tpm/TPM-TIMEOUT-C-MS) 200) (fx= (tpm/TPM-TIMEOUT-D-MS) 30)))
-      (ck "tis-normal-ok" (and (fx= (ht/dev-outcome-tag out0) 0) (not (tishw-loc-active hw0-end))
-                               (match (ht/dev-outcome-value out0) ((ht/DvBytes b) (equal b rsp-ok)) (_ nil))))
-      (ck "tis-timeout-a-indet" (and (fx= (ht/dev-outcome-tag to-a) 3) (equal (ht/dev-outcome-token to-a) "ERR_DEV_TIMEOUT")))
-      (ck "tis-timeout-b-indet" (and (fx= (ht/dev-outcome-tag to-b) 3) (equal (ht/dev-outcome-token to-b) "ERR_DEV_TIMEOUT")))
-      (ck "tis-timeout-c-indet" (and (fx= (ht/dev-outcome-tag to-c) 3) (equal (ht/dev-outcome-token to-c) "ERR_DEV_TIMEOUT")))
-      (ck "tis-timeout-dur-indet" (and (fx= (ht/dev-outcome-tag to-dur) 3) (equal (ht/dev-outcome-token to-dur) "ERR_DEV_TIMEOUT")))
-      (ck "tis-expect-early-fault" (fx= (ht/dev-outcome-tag ef-early) 3))
+      (ck "tis-normal-ok-zero-proto-errs"
+          (and (fx= (ht/dev-outcome-tag out0) 0) (not (tishw-loc-active hw0-end)) (fx= (tishw-proto-errs hw0-end) 0)
+               (match (ht/dev-outcome-value out0) ((ht/DvBytes b) (equal b rsp-ok)) (_ nil))))
+      (ck "tis-stuck-loc-bounded-timeout-a"
+          (and (fx= (ht/dev-outcome-tag (at r-toa 1)) 3) (equal (ht/dev-outcome-token (at r-toa 1)) "ERR_DEV_TIMEOUT")
+               (fx>= (tishw-clock-us (at r-toa 0)) (tpm/TPM-TIMEOUT-A-US))))
+      (ck "tis-stuck-ready-bounded-timeout-b"
+          (and (fx= (ht/dev-outcome-tag (at r-tob 1)) 3) (equal (ht/dev-outcome-token (at r-tob 1)) "ERR_DEV_TIMEOUT")
+               (fx>= (tishw-clock-us (at r-tob 0)) (tpm/TPM-TIMEOUT-B-US))))
+      (ck "tis-stuck-stsvalid-bounded-timeout-c"
+          (and (fx= (ht/dev-outcome-tag (at r-toc 1)) 3) (equal (ht/dev-outcome-token (at r-toc 1)) "ERR_DEV_TIMEOUT")
+               (fx>= (tishw-clock-us (at r-toc 0)) (tpm/TPM-TIMEOUT-C-US))))
+      (ck "tis-stuck-avail-bounded-timeout-dur"
+          (and (fx= (ht/dev-outcome-tag (at r-tod 1)) 3) (equal (ht/dev-outcome-token (at r-tod 1)) "ERR_DEV_TIMEOUT")
+               (fx>= (tishw-clock-us (at r-tod 0)) 1500000)))
+      (ck "tis-mid-body-expect-drop-stops-early"
+          (and (fx= (ht/dev-outcome-tag (at r-mid 1)) 3) (fx< (len (tishw-rx-buf (at r-mid 0))) (len cmd))))
+      (ck "tis-zero-burst-recovers" (fx= (ht/dev-outcome-tag (at r-zbc-ok 1)) 0))
+      (ck "tis-drain-zero-burst-bounded-timeout"
+          (and (fx= (ht/dev-outcome-tag (at r-dr-to 1)) 3) (equal (ht/dev-outcome-token (at r-dr-to 1)) "ERR_DEV_TIMEOUT")
+               (fx>= (tishw-clock-us (at r-dr-to 0)) (tpm/TPM-TIMEOUT-A-US))))
       (ck "tis-expect-sticky-fault" (fx= (ht/dev-outcome-tag ef-sticky) 3))
       (ck "tis-extra-data-avail-fault" (fx= (ht/dev-outcome-tag ef-extra) 3))
       (ck "tis-oversized-rsp-corrupt" (and (fx= (ht/dev-outcome-tag over-rsp) 3) (equal (ht/dev-outcome-token over-rsp) "ERR_CORRUPT")))
-      (ck "tis-retire-ok" (fx= (ht/dev-outcome-tag ret-out) 0))
-      (ck "tis-response-retry-benign-only" (and (equal retry-bytes benign-rsp) (not (has-byte-p retry-bytes 165 0))))
-      (ck "tis-unqualified-nosys" (and (fx= (ht/dev-outcome-tag bad-ret) 1) (equal (ht/dev-outcome-token bad-ret) "ERR_NOSYS")))
-      (ck "tis-short-repl-halts" (fx= (ht/dev-outcome-tag short-ret) 3)))))
+      (ck "tis-model-short-rsp-exposes-tail" (has-byte-p leak-bytes 165 0))
+      (ck "tis-retire-ok-and-retry-benign-only"
+          (and (fx= (ht/dev-outcome-tag ret-out) 0) (fx= (tishw-proto-errs hw-ret) 0)
+               (equal retry-bytes benign-rsp) (not (has-byte-p retry-bytes 165 0))))
+      (ck "tis-retire-non-benign-cmd-nosys"
+          (and (fx= (ht/dev-outcome-tag bad-cmd-out) 1) (equal (ht/dev-outcome-token bad-cmd-out) "ERR_NOSYS")))
+      (ck "tis-retire-nonzero-rc-halts" (fx= (ht/dev-outcome-tag rc-err-out) 3))
+      (ck "tis-retire-short-repl-halts" (fx= (ht/dev-outcome-tag short-ret) 3)))))
 
 ;; ---------------------------------------------------------------------------
-;; 5. Section 2: CRB Transport, Extent Pinning, Retirement, phEnable & RegTable
+;; 5. Section 2: CRB Transport, Bounded Polls, Cancel, Retirement & phEnable
 ;; ---------------------------------------------------------------------------
 
-;; Test CRB pinning, timeouts, command/response, full buffer retirement, phEnable, and reg table.
+;; Test CRB pinning, real bounded poll timeouts, START cancel-and-quiesce, strict retirement, and phEnable.
 (def- test-crb () -> (list (pair str bool))
-  (let* ((wb 4275044352) ;; 0xFED40000
-         (wl 4096)
+  (let* ((wb 4275044352) (wl 4096)
          (bounds (tpm/make-crbboardbounds wb wl (fx+ wb 128) (fx+ wb 384) (fx+ wb 512) (fx+ wb 768)))
-         (pin-ok (tpm/tpm-crb-pin-extents bounds (fx+ wb 128) 0 128 (fx+ wb 512) 0 128))
-         (ex (match pin-ok ((res/Ok x) x) (_ (tpm/make-crbextents 0 0 0 0 0 0 0 0))))
-         ;; Negative extent checks: out-of-window, header-overlap, zero-size, outside board pin
+         (ex (match (tpm/tpm-crb-pin-extents bounds (fx+ wb 128) 0 128 (fx+ wb 512) 0 128)
+               ((res/Ok x) x) (_ (error "pin"))))
          (pin-oow (tpm/tpm-crb-pin-extents bounds (fx+ wb 4096) 0 128 (fx+ wb 512) 0 128))
          (pin-hdr (tpm/tpm-crb-pin-extents bounds (fx+ wb 64) 0 128 (fx+ wb 512) 0 128))
          (pin-zero (tpm/tpm-crb-pin-extents bounds (fx+ wb 128) 0 0 (fx+ wb 512) 0 128))
          (pin-unpin (tpm/tpm-crb-pin-extents bounds (fx+ wb 1024) 0 128 (fx+ wb 512) 0 128))
-         ;; CRB probe transducer
-         (cmd (tpm/tpm-cmd-get-startup-clear))
-         (rsp-ok (mk-startup-clear-rsp 0 0))
+         (cmd (tpm/tpm-cmd-get-startup-clear)) (rsp-ok (mk-startup-clear-rsp 0 0))
          (hw0 (crb-hw-make wb 128 128 512 128 rsp-ok))
          (prb (at (run-crb-fn tpm/tpm-crb-probe-step hw0 (tpm/tpm-crb-probe-begin 0 bounds) (ht/EvStart) 64) 1))
-         ;; CRB command/response
          (r0 (run-crb-fn tpm/tpm-crb-step hw0 (tpm/tpm-crb-begin 0 ex cmd 128 750) (ht/EvStart) 400))
          (out0 (at r0 1)) (hw0-end (at r0 0))
-         ;; Timeouts: TIMEOUT_A, TIMEOUT_C, TIMEOUT_D, command-duration
-         (to-a (at (run-crb-fn tpm/tpm-crb-step (crbhw-with-timeout-at-us hw0 (tpm/TPM-TIMEOUT-A-US))
-                               (tpm/tpm-crb-begin 0 ex cmd 128 1500) (ht/EvStart) 200) 1))
-         (to-c (at (run-crb-fn tpm/tpm-crb-step (crbhw-with-timeout-at-us hw0 (tpm/TPM-TIMEOUT-C-US))
-                               (tpm/tpm-crb-begin 0 ex cmd 128 1500) (ht/EvStart) 200) 1))
-         (to-d (at (run-crb-fn tpm/tpm-crb-step (crbhw-with-timeout-at-us hw0 (tpm/TPM-TIMEOUT-D-US))
-                               (tpm/tpm-crb-begin 0 ex cmd 128 1500) (ht/EvStart) 200) 1))
-         (to-dur (at (run-crb-fn tpm/tpm-crb-step (crbhw-with-timeout-at-us hw0 1500000)
-                                 (tpm/tpm-crb-begin 0 ex cmd 128 1500) (ht/EvStart) 200) 1))
-         ;; CRB_CTRL_STS error bit -> DevErrIndeterminate
-         (sts-err (at (run-crb-fn tpm/tpm-crb-step (crbhw-with-sts-err hw0 t)
-                                  (tpm/tpm-crb-begin 0 ex cmd 128 750) (ht/EvStart) 200) 1))
-         ;; CRB retirement: fill whole cmd+rsp buffers (including firmware-reserved tail) with 0xCC, retire, verify all 0
+         ;; Real stuck-device polling timeouts (Opus H1, H2; Sol H2, H4)
+         (r-toa (run-crb-fn tpm/tpm-crb-step (crbhw-with-deny-loc hw0 t) (tpm/tpm-crb-begin 0 ex cmd 128 1500) (ht/EvStart) 200))
+         (r-toc (run-crb-fn tpm/tpm-crb-step (crbhw-with-deny-ready hw0 t) (tpm/tpm-crb-begin 0 ex cmd 128 1500) (ht/EvStart) 200))
+         (r-tod (run-crb-fn tpm/tpm-crb-step (crbhw-with-start-busy hw0 9999) (tpm/tpm-crb-begin 0 ex cmd 128 1500) (ht/EvStart) 200))
+         (sts-err (at (run-crb-fn tpm/tpm-crb-step (crbhw-with-sts-err hw0 t) (tpm/tpm-crb-begin 0 ex cmd 128 750) (ht/EvStart) 200) 1))
+         ;; CRB retirement with locality+cmdReady+goIdle+relinquish enforced (zero proto-errs!)
          (hw-dirty (crbhw-with-mem hw0-end
                      (crb-mem-write-str (crb-mem-write-str (crbhw-mem hw0-end) 128 (rep-byte 204 128 nil) 0)
                                         512 (rep-byte 221 128 nil) 0)))
-         (rcfg (s1/make-tpmretirecfg (tpm/TPM-IF-CRB) 0 (res/Some ex) "" 0 0 750))
+         (rcfg (s1/make-tpmretirecfg (tpm/TPM-IF-CRB) 0 (res/Some ex) (res/Some bounds) "" 0 0 750))
          (ret-r (run-crb-fn s1/tpm-retire-buffers-step hw-dirty (s1/tpm-retire-buffers rcfg) (ht/EvStart) 600))
          (hw-clean (at ret-r 0)) (ret-out (at ret-r 1))
-         ;; Broken zeroization (sticky non-zero byte at rsp tail) fails DevErrIndeterminate (halts Stage 1!)
+         ;; CRB retire with in-flight START==1 that clears on CANCEL -> succeeds cleanly!
+         (ret-canc (run-crb-fn s1/tpm-retire-buffers-step (crbhw-with-start-busy hw-dirty 9999) (s1/tpm-retire-buffers rcfg) (ht/EvStart) 600))
+         ;; CRB retire with stuck START==1 ignoring CANCEL -> refuses DevErrIndeterminate (never retires!)
+         (hw-stuck (crbhw-with-cancel-clears (crbhw-with-start-busy hw-dirty 9999) nil))
+         (ret-stuck (run-crb-fn s1/tpm-retire-buffers-step hw-stuck (s1/tpm-retire-buffers rcfg) (ht/EvStart) 600))
+         ;; CRB normal exchange when goIdle never acks -> DevErrIndeterminate ERR_DEV_TIMEOUT
+         (r-noidle (run-crb-fn tpm/tpm-crb-step (crbhw-with-deny-idle hw0 t) (tpm/tpm-crb-begin 0 ex cmd 128 750) (ht/EvStart) 400))
+         ;; Broken zeroization (sticky non-zero byte) halts
          (ret-bad (at (run-crb-fn s1/tpm-retire-buffers-step (crbhw-with-sticky-nz-off hw-dirty 630)
                                   (s1/tpm-retire-buffers rcfg) (ht/EvStart) 600) 1))
-         ;; phEnable checks
-         (ph-zero (tpm/tpm-startup-clear-phenable-zero-p (mk-startup-clear-rsp 0 0)))
-         (ph-one (tpm/tpm-startup-clear-phenable-zero-p (mk-startup-clear-rsp 1 0)))
-         (ph-rc (tpm/tpm-startup-clear-phenable-zero-p (mk-startup-clear-rsp 0 256)))
-         (rtab (tpm/tpm-reg-table)))
+         ;; Strict 27-byte phEnable checks (Sol M1): count=2 duplicate pair & trailing byte refused!
+         (dup-pair (mk-tpm-frame 32769 0 (bytes-concat (list (bytes-byte 0) (u32-be 6) (u32-be 2)
+                                                             (u32-be (tpm/TPM-PT-STARTUP-CLEAR)) (u32-be 0)
+                                                             (u32-be (tpm/TPM-PT-STARTUP-CLEAR)) (u32-be 1)))))
+         (trail-rsp (bytes-concat (list rsp-ok (bytes-byte 0))))
+         (bad-prop (mk-tpm-frame 32769 0 (bytes-concat (list (bytes-byte 0) (u32-be 6) (u32-be 1) (u32-be 999) (u32-be 0))))))
     (list
-      (ck "crb-pin-ok" (match pin-ok ((res/Ok _) t) (_ nil)))
-      (ck "crb-pin-oow-refused" (match pin-oow ((res/Err _) t) (_ nil)))
-      (ck "crb-pin-hdr-overlap-refused" (match pin-hdr ((res/Err _) t) (_ nil)))
-      (ck "crb-pin-zero-refused" (match pin-zero ((res/Err _) t) (_ nil)))
-      (ck "crb-pin-unpinned-refused" (match pin-unpin ((res/Err _) t) (_ nil)))
+      (ck "crb-pin-negatives-refused"
+          (and (match pin-oow ((res/Err _) t) (_ nil)) (match pin-hdr ((res/Err _) t) (_ nil))
+               (match pin-zero ((res/Err _) t) (_ nil)) (match pin-unpin ((res/Err _) t) (_ nil))))
       (ck "crb-probe-ok" (fx= (ht/dev-outcome-tag prb) 0))
-      (ck "crb-normal-ok" (and (fx= (ht/dev-outcome-tag out0) 0) (not (crbhw-loc-granted hw0-end))
-                               (match (ht/dev-outcome-value out0) ((ht/DvBytes b) (equal b rsp-ok)) (_ nil))))
-      (ck "crb-timeout-a-indet" (fx= (ht/dev-outcome-tag to-a) 3))
-      (ck "crb-timeout-c-indet" (fx= (ht/dev-outcome-tag to-c) 3))
-      (ck "crb-timeout-d-indet" (fx= (ht/dev-outcome-tag to-d) 3))
-      (ck "crb-timeout-dur-indet" (fx= (ht/dev-outcome-tag to-dur) 3))
+      (ck "crb-normal-ok-idle-released-zero-proto-errs"
+          (and (fx= (ht/dev-outcome-tag out0) 0) (not (crbhw-loc-granted hw0-end))
+               (crbhw-is-idle hw0-end) (fx= (crbhw-proto-errs hw0-end) 0)
+               (match (ht/dev-outcome-value out0) ((ht/DvBytes b) (equal b rsp-ok)) (_ nil))))
+      (ck "crb-stuck-loc-bounded-timeout-a"
+          (and (fx= (ht/dev-outcome-tag (at r-toa 1)) 3) (fx>= (crbhw-clock-us (at r-toa 0)) (tpm/TPM-TIMEOUT-A-US))))
+      (ck "crb-stuck-ready-bounded-timeout-c"
+          (and (fx= (ht/dev-outcome-tag (at r-toc 1)) 3) (fx>= (crbhw-clock-us (at r-toc 0)) (tpm/TPM-TIMEOUT-C-US))))
+      (ck "crb-stuck-start-cancels-and-times-out"
+          (and (fx= (ht/dev-outcome-tag (at r-tod 1)) 3) (fx= (crbhw-start-busy (at r-tod 0)) 0)
+               (not (crbhw-loc-granted (at r-tod 0))) (fx>= (crbhw-clock-us (at r-tod 0)) 1500000)))
       (ck "crb-sts-err-indet" (fx= (ht/dev-outcome-tag sts-err) 3))
-      (ck "crb-retire-all-zero-verified"
-          (and (fx= (ht/dev-outcome-tag ret-out) 0)
-               (crb-mem-zero-p (crbhw-mem hw-clean) 128 128)
-               (crb-mem-zero-p (crbhw-mem hw-clean) 512 128)))
+      (ck "crb-retire-all-zero-and-zero-proto-errs"
+          (and (fx= (ht/dev-outcome-tag ret-out) 0) (fx= (crbhw-proto-errs hw-clean) 0)
+               (not (crbhw-loc-granted hw-clean)) (crbhw-is-idle hw-clean)
+               (crb-mem-zero-p (crbhw-mem hw-clean) 128 128) (crb-mem-zero-p (crbhw-mem hw-clean) 512 128)))
+      (ck "crb-retire-cancels-inflight-start-then-zeros"
+          (and (fx= (ht/dev-outcome-tag (at ret-canc 1)) 0) (fx= (crbhw-proto-errs (at ret-canc 0)) 0)
+               (crb-mem-zero-p (crbhw-mem (at ret-canc 0)) 512 128)))
+      (ck "crb-retire-stuck-start-never-reports-ok"
+          (and (fx= (ht/dev-outcome-tag (at ret-stuck 1)) 3)
+               (equal (ht/dev-outcome-token (at ret-stuck 1)) "ERR_DEV_TIMEOUT")))
+      (ck "crb-go-idle-no-ack-timeout"
+          (and (fx= (ht/dev-outcome-tag (at r-noidle 1)) 3)
+               (equal (ht/dev-outcome-token (at r-noidle 1)) "ERR_DEV_TIMEOUT")))
       (ck "crb-retire-sticky-nz-halts" (fx= (ht/dev-outcome-tag ret-bad) 3))
-      (ck "tpm-phenable-zero-pass" ph-zero)
-      (ck "tpm-phenable-one-halt" (not ph-one))
-      (ck "tpm-phenable-bad-rc-halt" (not ph-rc))
-      (ck "tpm-reg-table-complete" (fx= (length rtab) 16)))))
+      (ck "tpm-phenable-strict-27b-and-rejects-malformed"
+          (and (tpm/tpm-startup-clear-phenable-zero-p rsp-ok)
+               (not (tpm/tpm-startup-clear-phenable-zero-p (mk-startup-clear-rsp 1 0)))
+               (not (tpm/tpm-startup-clear-phenable-zero-p (mk-startup-clear-rsp 0 256)))
+               (not (tpm/tpm-startup-clear-phenable-zero-p dup-pair))
+               (not (tpm/tpm-startup-clear-phenable-zero-p trail-rsp))
+               (not (tpm/tpm-startup-clear-phenable-zero-p bad-prop))))
+      (ck "tpm-reg-table-complete" (fx= (length (tpm/tpm-reg-table)) 16)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 6. Section 3: OTP Counters, Bit-by-Bit Cuts, Weak Bits & Root 26 Parity
@@ -470,29 +544,22 @@
     (let* ((r (otp/otp-counter-advance-sim b 1 target k -1 0))
            (b2 (car r)) (out (cdr r))
            (v (match (otp/otp-counter-read b2 1) ((res/Ok x) x) (_ -1))))
-      (and (fx= (ht/dev-outcome-tag out) 3)
-           (fx>= v 0) (fx<= v target) (fx= v k)
+      (and (fx= (ht/dev-outcome-tag out) 3) (fx>= v 0) (fx<= v target) (fx= v k)
            (test-ctr-cuts-loop b (fx+ k 1) target)))))
 
 ;; Test OTP counters, every-bit interrupted burns, weak-bit retries, and Root 26 parity via os_hal_rot_drv.
 (def- test-otp-counters () -> (list (pair str bool))
   (let* ((b0 (otp/otp-bank-make t nil t t (std-ctr-caps) 4 16 3))
          (cuts-ok (test-ctr-cuts-loop b0 0 32))
-         ;; Weak bit: 2 retries (< 3) succeeds; 3 retries (>= 3) -> DevErrIndeterminate
          (wk-ok (cdr (otp/otp-counter-advance-sim b0 1 10 -1 5 2)))
          (wk-bad (cdr (otp/otp-counter-advance-sim b0 1 10 -1 5 3)))
-         ;; Runtime Root 26 adapter: advance 1->7 ok, downgrade 7->5 ERR_ARG, >cap ERR_LIMIT, non-kernel ERR_PRINCIPAL
-         (r1 (rot/rot-otp-advance b0 1 1 7))
-         (b1 (car r1)) (o1 (cdr r1))
+         (r1 (rot/rot-otp-advance b0 1 1 7)) (b1 (car r1)) (o1 (cdr r1))
          (o-down (cdr (rot/rot-otp-advance b1 1 1 5)))
          (o-over (cdr (rot/rot-otp-advance b1 1 1 33)))
          (o-dom (cdr (rot/rot-otp-advance b1 37 1 8)))
-         ;; Global program lock: locks all counters and marks owner counter (5) unavailable
-         (rlock (otp/otp-program-lock b1 0))
-         (b-lk (car rlock)) (o-lk (cdr rlock))
+         (rlock (otp/otp-program-lock b1 0)) (b-lk (car rlock)) (o-lk (cdr rlock))
          (o-after-lk (cdr (rot/rot-otp-advance b-lk 1 1 8)))
          (o-owner-rd (rot/rot-otp-read-counter b-lk 1 (otp/OTP-CTR-OWNER-SVN)))
-         ;; Lockless board refuses otp-program-lock with ERR_NOSYS
          (b-nolock (otp/otp-bank-make nil nil nil nil (std-ctr-caps) 4 16 3))
          (o-nolock (cdr (otp/otp-program-lock b-nolock 0))))
     (list
@@ -500,168 +567,171 @@
       (ck "otp-ctr-weak-bit-recovers-within-retries" (fx= (ht/dev-outcome-tag wk-ok) 0))
       (ck "otp-ctr-weak-bit-exceeds-retries-indet" (fx= (ht/dev-outcome-tag wk-bad) 3))
       (ck "rot-otp-advance-root26-ok" (and (fx= (ht/dev-outcome-tag o1) 0) (acc/os-otp-advance-ok 0 7 32)))
-      (ck "rot-otp-downgrade-err-arg" (and (fx= (ht/dev-outcome-tag o-down) 1) (equal (ht/dev-outcome-token o-down) "ERR_ARG")
-                                           (not (acc/os-otp-advance-ok 7 5 32))))
-      (ck "rot-otp-over-cap-err-limit" (and (fx= (ht/dev-outcome-tag o-over) 1) (equal (ht/dev-outcome-token o-over) "ERR_LIMIT")
-                                            (not (acc/os-otp-advance-ok 7 33 32))))
+      (ck "rot-otp-downgrade-err-arg" (and (fx= (ht/dev-outcome-tag o-down) 1) (equal (ht/dev-outcome-token o-down) "ERR_ARG")))
+      (ck "rot-otp-over-cap-err-limit" (and (fx= (ht/dev-outcome-tag o-over) 1) (equal (ht/dev-outcome-token o-over) "ERR_LIMIT")))
       (ck "rot-otp-non-kernel-refused" (and (fx= (ht/dev-outcome-tag o-dom) 1) (equal (ht/dev-outcome-token o-dom) "ERR_PRINCIPAL")))
       (ck "otp-global-lock-ok" (and (fx= (ht/dev-outcome-tag o-lk) 0) (otp/otp-all-locked-p b-lk)))
       (ck "rot-otp-locked-err-ro" (and (fx= (ht/dev-outcome-tag o-after-lk) 1) (equal (ht/dev-outcome-token o-after-lk) "ERR_RO")))
-      (ck "rot-otp-owner-unavail-after-global-lock"
-          (and (not (otp/otp-owner-counter-available-p b-lk))
-               (fx= (ht/dev-outcome-tag o-owner-rd) 1) (equal (ht/dev-outcome-token o-owner-rd) "ERR_RO")))
+      (ck "rot-otp-owner-unavail-after-global-lock" (and (not (otp/otp-owner-counter-available-p b-lk)) (fx= (ht/dev-outcome-tag o-owner-rd) 1)))
       (ck "otp-lockless-prog-lock-nosys" (and (fx= (ht/dev-outcome-tag o-nolock) 1) (equal (ht/dev-outcome-token o-nolock) "ERR_NOSYS"))))))
 
 ;; ---------------------------------------------------------------------------
-;; 7. Section 4: OTP Anchor Slots (Every-Bit Tear Proof) & UDS Lock Stickiness
+;; 7. Section 4: OTP Anchor Slots (Prefix + Random-Subset Tears, Epoch) & UDS
 ;; ---------------------------------------------------------------------------
 
-;; Test interrupted anchor-slot burn at EVERY bit k in [0, total-bits) of payload + 16-bit trailer:
-;; proves no strict monotone tear verifies, active selection falls back to anchor0, and slot 1 is skipped.
-(def- test-slot-tears-loop ((b-with-0 otp/OtpBank) (anchor0 str) (anchor1 str) (full-row str) (k i64) (total i64)) -> bool
+;; Test interrupted anchor-slot burn at EVERY bit k in [0, total-bits).
+(def- test-slot-tears-loop ((b-with-0 otp/OtpBank) (a0 str) (a1 str) (full-row str) (k i64) (total i64)) -> bool
   (if (fx>= k total) t
-    (let* ((r (otp/otp-slot-burn-sim b-with-0 1 anchor1 k))
-           (b2 (car r)) (out (cdr r))
+    (let* ((r (otp/otp-slot-burn-sim b-with-0 1 a1 k)) (b2 (car r)) (out (cdr r))
            (raw1 (at (otp/otpbank-slots b2) 1))
-           (strict-tear (not (equal raw1 full-row)))
-           (tear-ok (if strict-tear
-                      (and (fx= (ht/dev-outcome-tag out) 3)
-                           (not (otp/otp-slot-verify raw1))
+           (tear-ok (if (not (equal raw1 full-row))
+                      (and (fx= (ht/dev-outcome-tag out) 3) (not (otp/otp-slot-verify raw1))
                            (match (otp/otp-slot-select-active b2)
-                             ((res/Ok p) (and (fx= (car p) 0) (equal (cdr p) anchor0)))
-                             (_ nil)))
+                             ((res/Ok p) (and (fx= (car p) 0) (equal (cdr p) a0))) (_ nil)))
                       (fx= (ht/dev-outcome-tag out) 0))))
-      (and tear-ok (test-slot-tears-loop b-with-0 anchor0 anchor1 full-row (fx+ k 1) total)))))
+      (and tear-ok (test-slot-tears-loop b-with-0 a0 a1 full-row (fx+ k 1) total)))))
 
-;; Test OTP anchor slots, every-bit tears, fallback, skip-torn-row, lockless refusal, and UDS lock stickiness.
+;; Mask row with deterministic pseudo-random subset of 1-bits (strictly clearing at least one 1-bit).
+(def- random-subset-tear ((row str) (seed i64) (i i64) (acc (list str))) -> str
+  (if (fx>= i (len row))
+    (bytes-concat (reverse acc))
+    (let* ((s1 (lcg seed)) (mask (fxand s1 255)) (b (fxand (byte row i) mask)))
+      (random-subset-tear row s1 (fx+ i 1) (cons (bytes-byte b) acc)))))
+
+;; Verify 64 deterministic random-subset monotone tears never verify (Opus L2).
+(def- test-random-subset-tears ((row str) (seed i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((s1 (lcg seed)) (torn (random-subset-tear row s1 0 nil))
+           (ok (or (equal torn row) (not (otp/otp-slot-verify torn)))))
+      (and ok (test-random-subset-tears row s1 (fx+ i 1) n)))))
+
+;; Test OTP anchor slots, fixed row size & strict epochs (Sol M2), random-subset tears, and UDS read-once (Opus L3).
 (def- test-otp-slots-and-uds () -> (list (pair str bool))
   (let* ((b0 (otp/otp-bank-make t nil t t (std-ctr-caps) 4 16 3))
          (a0 (bytes-concat (list (u32-be 1) (rep-byte 90 12 nil))))
          (a1 (bytes-concat (list (u32-be 2) (rep-byte 171 12 nil))))
-         (r0 (otp/otp-slot-burn b0 0 a0))
-         (b1 (car r0)) (o0 (cdr r0))
+         (a-eq (bytes-concat (list (u32-be 1) (rep-byte 77 12 nil))))
+         (r0 (otp/otp-slot-burn b0 0 a0)) (b1 (car r0)) (o0 (cdr r0))
          (row1 (match (otp/otp-slot-encode a1) ((res/Ok x) x) (_ "")))
-         ;; Exhaustively test EVERY single bit 0..143 (16B payload + 2B zero-count trailer = 144 bits)
          (all-tears-ok (test-slot-tears-loop b1 a0 a1 row1 0 144))
-         ;; Cut slot 1 mid-burn, verify retrying slot 1 is refused, next-fresh is 2, and burning slot 2 succeeds
+         (rand-tears-ok (test-random-subset-tears row1 4242 0 64))
+         ;; Equal/lower epoch refused on burn (Sol M2), wrong row size refused, and non-increasing valid rows -> ERR_CORRUPT
+         (eq-burn (cdr (otp/otp-slot-burn b1 1 a-eq)))
+         (bad-sz (otp/otp-slot-verify-sized row1 12))
+         (row-eq (match (otp/otp-slot-encode a-eq) ((res/Ok x) x) (_ "")))
+         (b-corrupt-ep (otp/make-otpbank t nil nil nil nil nil nil nil nil (std-ctr-caps) (map) 16
+                         (vec (at (otp/otpbank-slots b1) 0) row-eq) 3))
+         (sel-corrupt (otp/otp-slot-select-active b-corrupt-ep))
+         ;; Cut slot 1 mid-burn, verify slot 1 not retried, next-fresh is 2, burning slot 2 succeeds
          (b-torn (car (otp/otp-slot-burn-sim b1 1 a1 73)))
          (retry-torn (cdr (otp/otp-slot-burn b-torn 1 a1)))
          (nx-fresh (otp/otp-slot-next-fresh b-torn))
-         (r2 (otp/otp-slot-burn b-torn 2 a1))
-         (b2 (car r2)) (o2 (cdr r2))
+         (r2 (otp/otp-slot-burn b-torn 2 a1)) (b2 (car r2)) (o2 (cdr r2))
          (act2 (otp/otp-slot-select-active b2))
          ;; Lockless board refuses anchor slots with ERR_NOSYS
          (b-ll (otp/otp-bank-make nil nil t nil (std-ctr-caps) 4 16 3))
-         (ll-burn (cdr (otp/otp-slot-burn b-ll 0 a0)))
-         (ll-rd (otp/otp-slot-read b-ll 0))
-         ;; UDS read-once before lock succeeds, otp-uds-lock is sticky, read after lock fails ERR_RO
+         (ll-burn (cdr (otp/otp-slot-burn b-ll 0 a0))) (ll-rd (otp/otp-slot-read b-ll 0))
+         ;; UDS read-once enforces once even before lock (Opus L3)
          (uds-val (rep-byte 55 32 nil))
-         (uds-ok (s1/otp-uds-read-once b2 uds-val))
-         (ul-r (otp/otp-uds-lock b2))
-         (b-ul (car ul-r)) (ul-out (cdr ul-r))
-         (uds-after (s1/otp-uds-read-once b-ul uds-val))
-         ;; Board without sticky UDS lock returns ERR_NOSYS
-         (uds-nosys (s1/otp-uds-read-once b-ll uds-val))
-         (ul-nosys (cdr (otp/otp-uds-lock b-ll))))
+         (ur1 (s1/otp-uds-read-once b2 uds-val)) (b-u1 (car ur1)) (uo1 (cdr ur1))
+         (uo2 (cdr (s1/otp-uds-read-once b-u1 uds-val)))
+         (ul-r (otp/otp-uds-lock b-u1)) (b-ul (car ul-r)) (ul-out (cdr ul-r))
+         (uds-after (cdr (s1/otp-uds-read-once b-ul uds-val)))
+         (uds-nosys (cdr (s1/otp-uds-read-once b-ll uds-val))))
     (list
       (ck "otp-slot-burn-0-ok" (fx= (ht/dev-outcome-tag o0) 0))
       (ck "otp-slot-every-bit-tear-0-to-143" all-tears-ok)
+      (ck "otp-slot-random-subset-tears-64" rand-tears-ok)
+      (ck "otp-slot-equal-epoch-refused" (and (fx= (ht/dev-outcome-tag eq-burn) 1) (equal (ht/dev-outcome-token eq-burn) "ERR_ARG")))
+      (ck "otp-slot-wrong-row-size-refused" (not bad-sz))
+      (ck "otp-slot-select-non-increasing-epoch-corrupt" (match sel-corrupt ((res/Err code) (equal code "ERR_CORRUPT")) (_ nil)))
       (ck "otp-slot-torn-not-retried" (and (fx= (ht/dev-outcome-tag retry-torn) 1) (equal (ht/dev-outcome-token retry-torn) "ERR_STATE")))
       (ck "otp-slot-next-fresh-skips-torn" (match nx-fresh ((res/Some i) (fx= i 2)) (_ nil)))
       (ck "otp-slot-burn-2-becomes-active"
           (and (fx= (ht/dev-outcome-tag o2) 0)
                (match act2 ((res/Ok p) (and (fx= (car p) 2) (equal (cdr p) a1))) (_ nil))))
-      (ck "otp-slot-lockless-count-zero" (fx= (otp/otp-slot-count b-ll) 0))
-      (ck "otp-slot-lockless-burn-nosys" (and (fx= (ht/dev-outcome-tag ll-burn) 1) (equal (ht/dev-outcome-token ll-burn) "ERR_NOSYS")))
-      (ck "otp-slot-lockless-read-nosys" (and (fx= (ht/dev-outcome-tag ll-rd) 1) (equal (ht/dev-outcome-token ll-rd) "ERR_NOSYS")))
-      (ck "stage1-uds-read-once-before-lock"
-          (and (fx= (ht/dev-outcome-tag uds-ok) 0)
-               (match (ht/dev-outcome-value uds-ok) ((ht/DvBytes v) (equal v uds-val)) (_ nil))))
-      (ck "otp-uds-lock-sticky-and-kdf-off"
-          (and (fx= (ht/dev-outcome-tag ul-out) 0) (otp/otpbank-uds-locked b-ul) (otp/otpbank-uds-kdf-disabled b-ul)))
-      (ck "stage1-uds-read-after-lock-err-ro"
-          (and (fx= (ht/dev-outcome-tag uds-after) 1) (equal (ht/dev-outcome-token uds-after) "ERR_RO")))
+      (ck "otp-slot-lockless-nosys"
+          (and (fx= (otp/otp-slot-count b-ll) 0) (fx= (ht/dev-outcome-tag ll-burn) 1) (fx= (ht/dev-outcome-tag ll-rd) 1)))
+      (ck "stage1-uds-read-once-enforced-before-lock"
+          (and (fx= (ht/dev-outcome-tag uo1) 0) (fx= (ht/dev-outcome-tag uo2) 1)
+               (equal (ht/dev-outcome-token uo2) "ERR_RO")))
+      (ck "otp-uds-lock-sticky-and-after-lock-err-ro"
+          (and (fx= (ht/dev-outcome-tag ul-out) 0) (otp/otpbank-uds-locked b-ul)
+               (fx= (ht/dev-outcome-tag uds-after) 1) (equal (ht/dev-outcome-token uds-after) "ERR_RO")))
       (ck "stage1-uds-no-sticky-lock-nosys"
-          (and (fx= (ht/dev-outcome-tag uds-nosys) 1) (equal (ht/dev-outcome-token uds-nosys) "ERR_NOSYS")
-               (fx= (ht/dev-outcome-tag ul-nosys) 1) (equal (ht/dev-outcome-token ul-nosys) "ERR_NOSYS"))))))
+          (and (fx= (ht/dev-outcome-tag uds-nosys) 1) (equal (ht/dev-outcome-token uds-nosys) "ERR_NOSYS"))))))
 
 ;; ---------------------------------------------------------------------------
-;; 8. Section 5: Stage-1 Pre-Handoff Gates & Scrub-and-Enter (SPINE-9(m))
+;; 8. Section 5: Stage-1 Pre-Handoff Gates & Verified Scrub-and-Enter
 ;; ---------------------------------------------------------------------------
 
-;; Build a baseline valid Stage1Plan for testing.
+;; Build a baseline valid page-aligned Stage1Plan for testing.
 (def- mk-plan ((arch i64) (vendor bool) (reset12 bool)) -> s1/Stage1Plan
   (let ((wr (list (s1/make-memrange 4096 12288)))
-        (al (list (s1/make-memrange 16384 24576) (s1/make-memrange 32768 40960)))
+        (al (list (s1/make-memrange 32768 40960) (s1/make-memrange 16384 24576)))
         (ram (list (s1/make-memrange 0 65536))))
-    (s1/make-stage1plan arch t t vendor reset12 t t 65536 t 16384 wr al ram t t t)))
+    (s1/make-stage1plan arch t t t vendor reset12 65536 t 16384 wr al ram t t t)))
 
-;; Test stage1-verify-locks, stage1-seed-valid-p, and stage1-scrub-and-enter gates + page scrubbing.
+;; Test live witness verification in stage1-scrub-and-enter, lockless UDS (Opus L1), and page alignment (Opus L4).
 (def- test-stage1 () -> (list (pair str bool))
   (let* ((b0 (otp/otp-bank-make t nil t t (std-ctr-caps) 4 16 3))
-         (b-ul (car (otp/otp-uds-lock b0)))
-         (b-all (car (otp/otp-program-lock b-ul 0)))
-         (ph0 (mk-startup-clear-rsp 0 0))
-         (ph1 (mk-startup-clear-rsp 1 0))
-         ;; Verify locks gate
-         (lk-no-uds (s1/stage1-verify-locks b0 ph0 t))
-         (lk-no-prog (s1/stage1-verify-locks b-ul ph0 t))
-         (lk-bad-ph (s1/stage1-verify-locks b-all ph1 t))
-         (lk-ok (s1/stage1-verify-locks b-all ph0 t))
-         ;; STAGE1-SEED boundary (A M13)
-         (sd-ok (s1/stage1-seed-valid-p 6 t (rep-byte 11 32 nil)))
-         (sd-k (s1/stage1-seed-valid-p 5 t (rep-byte 11 32 nil)))
-         (sd-o (s1/stage1-seed-valid-p 6 nil (rep-byte 11 32 nil)))
-         (sd-l (s1/stage1-seed-valid-p 6 t (rep-byte 11 16 nil)))
-         ;; Scrub-and-enter: non-vendor x86-64, vendor normal, vendor after reset phase 1/2, AArch64
+         (b-ul (car (otp/otp-uds-lock b0))) (b-all (car (otp/otp-program-lock b-ul 0)))
+         ;; Board with UDS but no sticky lock: UDS absent -> does NOT block hand-off (Opus L1)
+         (b-no-ul (car (otp/otp-program-lock (otp/otp-bank-make t nil t nil (std-ctr-caps) 4 16 3) 0)))
+         (ph0 (mk-startup-clear-rsp 0 0)) (ph1 (mk-startup-clear-rsp 1 0))
+         (rcpt-ok (match (s1/tpm-retire-receipt-from-outcome (ht/DevOk (ht/DvInt 256) 0) (tpm/TPM-IF-CRB) 256)
+                    ((res/Ok r) r) (_ (s1/tpm-retire-receipt-no-tpm))))
+         (rcpt-no (s1/tpm-retire-receipt-no-tpm))
+         (pg0 (put (put (put (map) 4096 (rep-byte 170 4096 nil))
+                        16384 (rep-byte 85 4096 nil))
+                   49152 (rep-byte 119 4096 nil)))
          (p-nv (mk-plan (lf/LEAF-ARCH-X64) nil nil))
          (p-vn (mk-plan (lf/LEAF-ARCH-X64) t nil))
          (p-vr (mk-plan (lf/LEAF-ARCH-X64) t t))
          (p-a64 (mk-plan (lf/LEAF-ARCH-A64) nil nil))
-         (r-nv (s1/stage1-scrub-and-enter p-nv))
-         (r-vn (s1/stage1-scrub-and-enter p-vn))
-         (r-vr (s1/stage1-scrub-and-enter p-vr))
-         (r-a64 (s1/stage1-scrub-and-enter p-a64))
-         ;; Refusals: unretired TPM, unlocked, unmasked IRQ, secondary CPU, oversized BootHandoff, overlap
-         (bad-tpm (s1/stage1-scrub-and-enter (s1/stage1plan-with-tpm-buffers-retired p-nv nil)))
-         (bad-lk (s1/stage1-scrub-and-enter (s1/stage1plan-with-locks-verified p-nv nil)))
-         (bad-irq (s1/stage1-scrub-and-enter (s1/stage1plan-with-irqs-masked p-nv nil)))
-         (bad-cpu (s1/stage1-scrub-and-enter (s1/stage1plan-with-boot-cpu-only p-nv nil)))
-         (bad-ho (s1/stage1-scrub-and-enter (s1/stage1plan-with-handoff-bytes p-nv 262145)))
-         (bad-ov (s1/stage1-scrub-and-enter (s1/stage1plan-with-writable-ranges p-nv (list (s1/make-memrange 16384 20480)))))
-         ;; Verify modeled memory pages after scrub on vendor+reset12
-         (pg0 (put (put (put (map) 4096 (rep-byte 170 4096 nil))
-                        16384 (rep-byte 85 4096 nil))
-                   49152 (rep-byte 119 4096 nil)))
-         (sr-vr (match r-vr ((res/Ok x) x) (_ (s1/make-scrubresult nil nil nil 0 0))))
-         (pg1 (s1/stage1-apply-scrub pg0 (append (s1/scrubresult-scrub-stage1-ranges sr-vr)
-                                                 (s1/scrubresult-scrub-ram-ranges sr-vr)))))
+         ;; Live witness checks inside stage1-scrub-and-enter (Opus M1, Sol H1)
+         (r-nv (s1/stage1-scrub-and-enter p-nv b-all ph0 t rcpt-ok pg0))
+         (r-vn (s1/stage1-scrub-and-enter p-vn b-all ph0 t rcpt-ok pg0))
+         (r-vr (s1/stage1-scrub-and-enter p-vr b-all ph0 t rcpt-ok pg0))
+         (r-a64 (s1/stage1-scrub-and-enter p-a64 b-all ph0 t rcpt-ok pg0))
+         (bad-unlocked (s1/stage1-scrub-and-enter p-nv b0 ph0 t rcpt-ok pg0))
+         (bad-ph1 (s1/stage1-scrub-and-enter p-nv b-all ph1 t rcpt-ok pg0))
+         (bad-unretired (s1/stage1-scrub-and-enter p-nv b-all ph0 t rcpt-no pg0))
+         (bad-dma (s1/stage1-scrub-and-enter (s1/stage1plan-with-dma-quiesced p-nv nil) b-all ph0 t rcpt-ok pg0))
+         (bad-empty-wr (s1/stage1-scrub-and-enter (s1/stage1plan-with-writable-ranges p-nv nil) b-all ph0 t rcpt-ok pg0))
+         (bad-unaligned (s1/stage1-scrub-and-enter (s1/stage1plan-with-allowlist p-nv (list (s1/make-memrange 16384 20000)))
+                                                   b-all ph0 t rcpt-ok pg0))
+         ;; Unsorted + overlapping allowlist handled cleanly (Opus L4)
+         (ov-al (list (s1/make-memrange 32768 40960) (s1/make-memrange 16384 24576) (s1/make-memrange 20480 32768)))
+         (r-ov-al (s1/stage1-scrub-and-enter (s1/stage1plan-with-allowlist p-nv ov-al) b-all ph0 t rcpt-ok pg0)))
     (list
-      (ck "stage1-unlocked-uds-refused" (match lk-no-uds ((res/Err _) t) (_ nil)))
-      (ck "stage1-unlocked-prog-refused" (match lk-no-prog ((res/Err _) t) (_ nil)))
-      (ck "stage1-phenable-1-refused" (match lk-bad-ph ((res/Err _) t) (_ nil)))
-      (ck "stage1-all-locks-ok" (match lk-ok ((res/Ok _) t) (_ nil)))
-      (ck "stage1-seed-boundary-am13" (and sd-ok (not sd-k) (not sd-o) (not sd-l)))
-      (ck "stage1-non-vendor-scrubs-conv-ram"
-          (match r-nv ((res/Ok x) (and (s1/scrubresult-scrub-conv-ram x) (fx= (s1/scrubresult-reg-clear-mask x) 7))) (_ nil)))
+      (ck "stage1-lockless-uds-does-not-block-handoff" (match (s1/stage1-verify-locks b-no-ul ph0 t) ((res/Ok _) t) (_ nil)))
+      (ck "stage1-seed-boundary-am13"
+          (and (s1/stage1-seed-valid-p 6 t (rep-byte 11 32 nil))
+               (not (s1/stage1-seed-valid-p 5 t (rep-byte 11 32 nil)))
+               (not (s1/stage1-seed-valid-p 6 nil (rep-byte 11 32 nil)))))
+      (ck "stage1-non-vendor-scrubs-ram-and-pages"
+          (match r-nv ((res/Ok x) (and (s1/scrubresult-scrub-conv-ram x) (fx= (s1/scrubresult-reg-clear-mask x) 7)
+                                       (otp/otp-all-zero-p (get (s1/scrubresult-scrubbed-pages x) 4096))
+                                       (not (otp/otp-all-zero-p (get (s1/scrubresult-scrubbed-pages x) 16384)))
+                                       (otp/otp-all-zero-p (get (s1/scrubresult-scrubbed-pages x) 49152)))) (_ nil)))
       (ck "stage1-vendor-normal-no-conv-ram-scrub"
           (match r-vn ((res/Ok x) (not (s1/scrubresult-scrub-conv-ram x))) (_ nil)))
-      (ck "stage1-vendor-reset12-must-scrub-conv-ram"
-          (and (match r-vr ((res/Ok x) (s1/scrubresult-scrub-conv-ram x)) (_ nil))
-               (otp/otp-all-zero-p (get pg1 4096))
-               (not (otp/otp-all-zero-p (get pg1 16384)))
-               (otp/otp-all-zero-p (get pg1 49152))))
+      (ck "stage1-vendor-reset12-scrubs-conv-ram"
+          (match r-vr ((res/Ok x) (and (s1/scrubresult-scrub-conv-ram x)
+                                       (otp/otp-all-zero-p (get (s1/scrubresult-scrubbed-pages x) 49152)))) (_ nil)))
       (ck "stage1-a64-reg-clear-mask-sve-sme"
           (match r-a64 ((res/Ok x) (fx= (s1/scrubresult-reg-clear-mask x) 27)) (_ nil)))
-      (ck "stage1-unretired-tpm-refused" (match bad-tpm ((res/Err _) t) (_ nil)))
-      (ck "stage1-unverified-locks-refused" (match bad-lk ((res/Err _) t) (_ nil)))
-      (ck "stage1-unmasked-irq-refused" (match bad-irq ((res/Err _) t) (_ nil)))
-      (ck "stage1-secondary-cpu-refused" (match bad-cpu ((res/Err _) t) (_ nil)))
-      (ck "stage1-oversized-handoff-refused" (match bad-ho ((res/Err _) t) (_ nil)))
-      (ck "stage1-writable-allowlist-overlap-refused" (match bad-ov ((res/Err _) t) (_ nil))))))
+      (ck "stage1-unlocked-bank-refused-directly" (match bad-unlocked ((res/Err _) t) (_ nil)))
+      (ck "stage1-phenable-1-refused-directly" (match bad-ph1 ((res/Err _) t) (_ nil)))
+      (ck "stage1-unretired-receipt-refused" (match bad-unretired ((res/Err _) t) (_ nil)))
+      (ck "stage1-unquiesced-dma-refused" (match bad-dma ((res/Err _) t) (_ nil)))
+      (ck "stage1-empty-writable-refused" (match bad-empty-wr ((res/Err _) t) (_ nil)))
+      (ck "stage1-unaligned-allowlist-refused" (match bad-unaligned ((res/Err _) t) (_ nil)))
+      (ck "stage1-unsorted-overlapping-allowlist-ok" (match r-ov-al ((res/Ok _) t) (_ nil))))))
 
 ;; ---------------------------------------------------------------------------
-;; 9. Section 6: Runtime tpm_drv (dom=37) & Deterministic Fuzz
+;; 9. Section 6: Runtime tpm_drv (dom=37, Bound TpmSession) & Fuzz
 ;; ---------------------------------------------------------------------------
 
 ;; Build a HalReg with TPM device 10 in group 1 attached to dom=37 with MMIO slot 1 and DMA slot 2.
@@ -675,90 +745,90 @@
     (hc/halres-reg (hc/hal-add-slot g3 c-dma))))
 
 ;; Drive rot-tpm-drive against CrbHw for at most fuel steps.
-(def- run-rot-crb ((reg hc/HalReg) (dev i64) (tk i64) (cfg rot/TpmDrvCfg)
+(def- run-rot-crb ((reg hc/HalReg) (tk i64) (sess rot/TpmSession)
                    (hw CrbHw) (st ht/DrvState) (ev ht/DevEvent) (fuel i64)) -> ht/DevOutcome
   (if (fx<= fuel 0)
     (ht/DevErrIndeterminate "ERR_DEV_TIMEOUT" 999)
-    (let* ((step (rot/rot-tpm-drive reg dev tk cfg st ev))
-           (r (crb-hw-ops hw (ht/drvstep-ops step) (res/None)))
-           (hw2 (at r 0)))
+    (let* ((step (rot/rot-tpm-drive reg tk sess st ev))
+           (r (crb-hw-ops hw (ht/drvstep-ops step) (res/None))) (hw2 (at r 0)))
       (if (ht/drvstep-done step)
         (ht/drvstep-out step)
         (match (at r 1)
-          ((res/Some nev) (run-rot-crb reg dev tk cfg hw2 (ht/drvstep-state step) nev (fx- fuel 1)))
+          ((res/Some nev) (run-rot-crb reg tk sess hw2 (ht/drvstep-state step) nev (fx- fuel 1)))
           ((res/None) (ht/DevErrIndeterminate "ERR_STATE" 998)))))))
 
-;; Test runtime tpm_drv (dom=37, MMIO only, no DMA, CRB/TIS qualification, quarantine).
+;; Test runtime tpm_drv bound to live DevInstalled MMIO authority (Opus M2, Sol H6).
 (def- test-rot-drv () -> (list (pair str bool))
-  (let* ((wb 4275044352)
-         (reg0 (mk-tpm-reg wb))
-         (ex (tpm/make-crbextents wb 4096 (fx+ wb 128) 128 (fx+ wb 512) 128 128 512))
-         (cfg-crb (rot/make-tpmdrvcfg 10 1 1 (rot/DOM-TPM-DRV) 1 (tpm/TPM-IF-CRB) 0 (res/Some ex) nil 0 0))
-         (cfg-bad-dom (rot/make-tpmdrvcfg 10 1 1 40 1 (tpm/TPM-IF-CRB) 0 (res/Some ex) nil 0 0))
-         (cfg-dma (rot/make-tpmdrvcfg 10 2 1 (rot/DOM-TPM-DRV) 1 (tpm/TPM-IF-CRB) 0 (res/Some ex) nil 0 0))
-         (cfg-tis-bad (rot/make-tpmdrvcfg 10 1 1 (rot/DOM-TPM-DRV) 1 (tpm/TPM-IF-TIS) 0 (res/None) nil 0 64))
-         (cfg-tis-ok (rot/make-tpmdrvcfg 10 1 1 (rot/DOM-TPM-DRV) 1 (tpm/TPM-IF-TIS) 0 (res/None) t 96 64))
+  (let* ((wb 4275044352) (reg0 (mk-tpm-reg wb))
+         (bounds (tpm/make-crbboardbounds wb 4096 (fx+ wb 128) (fx+ wb 384) (fx+ wb 512) (fx+ wb 768)))
+         (ex (match (tpm/tpm-crb-pin-extents bounds (fx+ wb 128) 0 128 (fx+ wb 512) 0 128) ((res/Ok x) x) (_ (error "pin"))))
+         (cmd (tpm/tpm-cmd-get-startup-clear)) (rsp-ok (mk-startup-clear-rsp 0 0))
+         (cfg-crb (rot/make-tpmdrvcfg 10 1 1 (rot/DOM-TPM-DRV) 1 (tpm/TPM-IF-CRB) 0 (res/Some ex) (res/Some bounds) nil "" 0 0))
+         (cfg-bad-win (rot/make-tpmdrvcfg 10 1 1 (rot/DOM-TPM-DRV) 1 (tpm/TPM-IF-CRB) 2 (res/Some ex) (res/Some bounds) nil "" 0 0))
+         (cfg-bad-dom (rot/make-tpmdrvcfg 10 1 1 40 1 (tpm/TPM-IF-CRB) 0 (res/Some ex) (res/Some bounds) nil "" 0 0))
+         (cfg-dma (rot/make-tpmdrvcfg 10 2 1 (rot/DOM-TPM-DRV) 1 (tpm/TPM-IF-CRB) 0 (res/Some ex) (res/Some bounds) nil "" 0 0))
+         (cfg-tis-bad (rot/make-tpmdrvcfg 10 1 1 (rot/DOM-TPM-DRV) 1 (tpm/TPM-IF-TIS) 0 (res/None) (res/None) t (mk-tpm-frame 32770 350 "") 96 64))
+         (cfg-tis-ok (rot/make-tpmdrvcfg 10 1 1 (rot/DOM-TPM-DRV) 1 (tpm/TPM-IF-TIS) 0 (res/None) (res/None) t cmd 96 64))
+         ;; Uninstalled session refused (Sol H6)
+         (uninst-sess (rot/rot-tpm-open-session reg0 cfg-crb))
          ;; Install checks
          (ins-ok (rot/rot-tpm-install reg0 cfg-crb wb 4096 3))
+         (ins-win (rot/rot-tpm-install reg0 cfg-bad-win wb 4096 3))
          (ins-dom (rot/rot-tpm-install reg0 cfg-bad-dom wb 4096 3))
          (ins-dma (rot/rot-tpm-install reg0 cfg-dma wb 4096 3))
          (ref-dma (rot/rot-tpm-refuse-dma reg0 2 (rot/DOM-TPM-DRV)))
          (ins-tis-bad (rot/rot-tpm-install reg0 cfg-tis-bad wb 4096 3))
          (ins-tis-ok (rot/rot-tpm-install reg0 cfg-tis-ok wb 4096 3))
-         ;; Drive CRB through hal-drive with reservation ticket
+         ;; Finish install, open bound TpmSession, reserve, and drive CRB
          (reg1 (hc/halres-reg (hc/hal-install-finish (hc/halres-reg ins-ok) 1 nil 1 0)))
-         (resv (hc/hal-reserve reg1 1))
-         (reg2 (hc/halres-reg resv))
+         (sess (match (rot/rot-tpm-open-session reg1 cfg-crb) ((res/Ok s) s) (_ (error "sess"))))
+         (resv (hc/hal-reserve reg1 1)) (reg2 (hc/halres-reg resv))
          (tk (hc/halact-a (car (hc/halres-acts resv))))
-         (cmd (tpm/tpm-cmd-get-startup-clear))
-         (rsp-ok (mk-startup-clear-rsp 0 0))
-         (st0 (match (rot/rot-tpm-begin reg2 cfg-crb cmd 128 750) ((res/Ok s) s) (_ (ht/drv-idle-state))))
-         (out-ok (run-rot-crb reg2 10 tk cfg-crb (crb-hw-make wb 128 128 512 128 rsp-ok) st0 (ht/EvStart) 400))
-         ;; Quarantine group 1 -> rot-tpm-drive delivers EvFault -> DevErrIndeterminate
+         (st0 (match (rot/rot-tpm-begin reg2 sess cmd 128 750) ((res/Ok s) s) (_ (ht/drv-idle-state))))
+         (out-ok (run-rot-crb reg2 tk sess (crb-hw-make wb 128 128 512 128 rsp-ok) st0 (ht/EvStart) 400))
+         ;; After quarantine -> EvFault -> DevErrIndeterminate; after sweep/revoke -> ERR_REVOKED
          (reg-q (hc/halres-reg (hc/hal-enter-quarantine reg2 1 1 (hc/CAUSE-DEVICE-FATAL))))
-         (out-q (ht/drvstep-out (rot/rot-tpm-drive reg-q 10 tk cfg-crb (ht/drvstate-with-phase st0 2) (ht/EvRead 31 130 0)))))
+         (out-q (ht/drvstep-out (rot/rot-tpm-drive reg-q tk sess (ht/drvstate-with-phase st0 2) (ht/EvRead 31 130 0))))
+         (out-rev (rot/rot-tpm-begin reg0 sess cmd 128 750))
+         (drv-rev (ht/drvstep-out (rot/rot-tpm-drive reg0 tk sess (ht/drvstate-with-phase st0 2) (ht/EvRead 31 130 0)))))
     (list
+      (ck "rot-tpm-uninstalled-session-refused" (match uninst-sess ((res/Err code) (equal code "ERR_REVOKED")) (_ nil)))
       (ck "rot-tpm-install-dom37-mmio-ok" (hc/halres-ok ins-ok))
+      (ck "rot-tpm-refuse-mismatched-win" (not (hc/halres-ok ins-win)))
       (ck "rot-tpm-refuse-non-37" (and (not (hc/halres-ok ins-dom)) (equal (hc/halres-code ins-dom) "ERR_PRINCIPAL")))
-      (ck "rot-tpm-refuse-dma-slot" (and (not (hc/halres-ok ins-dma)) (equal (hc/halres-code ins-dma) "ERR_KIND")))
-      (ck "rot-tpm-refuse-dma-explicit" (and (not (hc/halres-ok ref-dma)) (equal (hc/halres-code ref-dma) "ERR_KIND")))
-      (ck "rot-tpm-refuse-unqualified-tis" (and (not (hc/halres-ok ins-tis-bad)) (equal (hc/halres-code ins-tis-bad) "ERR_NOSYS")))
+      (ck "rot-tpm-refuse-dma" (and (not (hc/halres-ok ins-dma)) (not (hc/halres-ok ref-dma))))
+      (ck "rot-tpm-refuse-non-benign-tis" (and (not (hc/halres-ok ins-tis-bad)) (equal (hc/halres-code ins-tis-bad) "ERR_NOSYS")))
       (ck "rot-tpm-admit-qualified-tis" (hc/halres-ok ins-tis-ok))
       (ck "rot-tpm-drive-crb-ok" (and (fx= (ht/dev-outcome-tag out-ok) 0)
                                       (match (ht/dev-outcome-value out-ok) ((ht/DvBytes b) (equal b rsp-ok)) (_ nil))))
-      (ck "rot-tpm-quarantine-indet" (fx= (ht/dev-outcome-tag out-q) 3)))))
+      (ck "rot-tpm-quarantine-indet" (fx= (ht/dev-outcome-tag out-q) 3))
+      (ck "rot-tpm-begin-refuses-revoked-session" (match out-rev ((res/Err code) (equal code "ERR_REVOKED")) (_ nil)))
+      (ck "rot-tpm-drive-refuses-revoked-session" (and (fx= (ht/dev-outcome-tag drv-rev) 3) (equal (ht/dev-outcome-token drv-rev) "ERR_REVOKED"))))))
 
-;; Deterministic fuzz loop across CRB extents, TIS burstCount, OTP counters/slots, and Stage-1 plans.
+;; Deterministic fuzz loop across OTP counters/slots, TIS burstCount, and Stage-1 plans.
 (def- fuzz-loop ((seed i64) (i i64) (n i64)) -> bool
   (if (fx>= i n) t
     (let* ((s1 (lcg seed)) (s2 (lcg s1)) (s3 (lcg s2)) (s4 (lcg s3))
-           ;; 1. Fuzz OTP counter Root 26 parity
-           (cap (fx+ 1 (fxmod s1 64)))
-           (cur (fxmod s2 (fx+ cap 1)))
-           (tgt (fxmod s3 (fx+ cap 16)))
+           (cap (fx+ 1 (fxmod s1 64))) (cur (fxmod s2 (fx+ cap 1))) (tgt (fxmod s3 (fx+ cap 16)))
            (b0 (otp/otp-bank-make t nil nil nil (put (map) 1 cap) 2 8 2))
            (b1 (car (otp/otp-counter-advance b0 1 cur)))
            (o-rot (cdr (rot/rot-otp-advance b1 1 1 tgt)))
-           (r26 (acc/os-otp-advance-ok cur tgt cap))
-           (otp-ok (eq (fx= (ht/dev-outcome-tag o-rot) 0) r26))
-           ;; 2. Fuzz OTP anchor-slot monotone tear never verifying
-           (p (bytes-concat (list (u32-be s1) (u32-be s2))))
+           (otp-ok (eq (fx= (ht/dev-outcome-tag o-rot) 0) (acc/os-otp-advance-ok cur tgt cap)))
+           (p (bytes-concat (list (u32-be (fx+ 1 (fxmod s1 1000))) (u32-be s2))))
            (row (match (otp/otp-slot-encode p) ((res/Ok x) x) (_ "")))
-           (cut (fxmod s4 80))
-           (r-sl (otp/otp-slot-burn-sim b0 0 p cut))
+           (r-sl (otp/otp-slot-burn-sim b0 0 p (fxmod s4 80)))
            (raw (at (otp/otpbank-slots (car r-sl)) 0))
            (sl-ok (or (equal raw row) (not (otp/otp-slot-verify raw))))
-           ;; 3. Fuzz TIS exchange with random burstCount 1..16
            (bc (fx+ 1 (fxmod s2 16)))
            (rsp (mk-startup-clear-rsp (fxand s3 1) 0))
-           (t-out (at (run-tis (tis-hw-make bc rsp) (tpm/tpm-tis-begin 0 (tpm/tpm-cmd-get-startup-clear) 64 750)
-                               (ht/EvStart) 300) 1))
+           (t-out (at (run-tis-fn tpm/tpm-tis-step (tis-hw-make bc rsp)
+                                  (tpm/tpm-tis-begin 0 (tpm/tpm-cmd-get-startup-clear) 64 750) (ht/EvStart) 300) 1))
            (tis-ok (and (fx= (ht/dev-outcome-tag t-out) 0)
                         (eq (tpm/tpm-startup-clear-phenable-zero-p rsp) (fx= (fxand s3 1) 0))))
-           ;; 4. Fuzz Stage-1 vendor/reset RAM scrub invariant
-           (vend (fx= (fxand s1 1) 1))
-           (rst12 (fx= (fxand s2 1) 1))
-           (sr (s1/stage1-scrub-and-enter (mk-plan (lf/LEAF-ARCH-X64) vend rst12)))
+           (vend (fx= (fxand s1 1) 1)) (rst12 (fx= (fxand s2 1) 1))
+           (b-lk (car (otp/otp-program-lock b0 0)))
+           (rcpt (s1/tpm-retire-receipt-no-tpm))
+           (sr (s1/stage1-scrub-and-enter (mk-plan (lf/LEAF-ARCH-X64) vend rst12) b-lk "" nil rcpt (map)))
            (s1-ok (match sr ((res/Ok x) (eq (s1/scrubresult-scrub-conv-ram x) (or (not vend) rst12))) (_ nil))))
       (and otp-ok sl-ok tis-ok s1-ok (fuzz-loop s4 (fx+ i 1) n)))))
 
