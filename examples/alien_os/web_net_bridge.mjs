@@ -449,8 +449,12 @@ export function createNetBridge(callbacks = {}, options = {}) {
             return { ok: true, result: "NetOk", code: "eof", head, chunks: chunks || [] };
           }
           let errCode = "response_too_large";
-          if (hasOnChunk && value && value.byteLength > 0) {
-            const cr = callbacks.onChunk(cmd.bridgeId, new Uint8Array(value.buffer, value.byteOffset, value.byteLength), Boolean(done));
+          if (hasOnChunk) {
+            const probeBytes =
+              value && value.byteLength > 0
+                ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+                : new Uint8Array(0);
+            const cr = callbacks.onChunk(cmd.bridgeId, probeBytes, Boolean(done));
             if (cr && cr.ok === false && cr.code) {
               errCode = cr.code;
             }
@@ -482,11 +486,17 @@ export function createNetBridge(callbacks = {}, options = {}) {
           } else {
             chunks.push(copy);
           }
-        } else if (done && hasOnChunk) {
-          const cr = callbacks.onChunk(cmd.bridgeId, new Uint8Array(0), true);
+        } else if (hasOnChunk) {
+          const cr = callbacks.onChunk(cmd.bridgeId, new Uint8Array(0), Boolean(done));
           if (cr && cr.ok === false) {
             abortBridge(cmd.bridgeId);
+            await cancelBodyQuiet(reader);
             return { ok: false, result: "NetErrIndeterminate", code: cr.code || "read_failed" };
+          }
+          if (!done) {
+            // A non-conforming body can return empty non-final reads forever: yield one macrotask so
+            // timers and abort signals still run between them.
+            await yieldMacrotaskWithAbort(controller.signal);
           }
         }
         if (done) {
