@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 66 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 67 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -90,6 +90,10 @@ pub fn xa_word_builtin_info(name: Val) -> Val {
         vec![1, "rt_b_bytes_sha512", "rt_clo_bytes_sha512"]
     } else if (name == "bytes-sha384") {
         vec![1, "rt_b_bytes_sha384", "rt_clo_bytes_sha384"]
+    } else if (name == "bytes-sha1") {
+        vec![1, "rt_b_bytes_sha1", "rt_clo_bytes_sha1"]
+    } else if (name == "bytes-hmac-sha1") {
+        vec![2, "rt_b_bytes_hmac_sha1", "rt_clo_bytes_hmac_sha1"]
     } else if (name == "bytes-blake2b") {
         vec![3, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b"]
     } else if (name == "bytes-blake2b-param") {
@@ -213,6 +217,17 @@ pub fn xa_word_blake2b_p(hn: Val, argc: Val) -> Val {
     }
 }
 
+/// The FIPS 180-4 SHA-1 and RFC 2104 HMAC-SHA1 builtins `(bytes-sha1 data)` and `(bytes-hmac-sha1 key msg)`.
+pub fn xa_word_sha1_p(hn: Val, argc: Val) -> Val {
+    if (hn == "bytes-sha1") {
+        (argc == 1)
+    } else if (hn == "bytes-hmac-sha1") {
+        (argc == 2)
+    } else {
+        None
+    }
+}
+
 /// Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
 /// f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
 /// XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
@@ -257,6 +272,8 @@ pub fn xa_word_ret_type(hn: Val, argc: Val) -> Val {
     } else if ((argc == 1) && al_truthy(&(xa_word_sha512_p(hn)))) {
         "str"
     } else if al_truthy(&(xa_word_blake2b_p(hn, argc))) {
+        "str"
+    } else if al_truthy(&(xa_word_sha1_p(hn, argc))) {
         "str"
     } else if ((argc == 4) && al_truthy(&(xa_str_in(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))) {
         "i64-vec"
@@ -312,6 +329,8 @@ pub fn xa_word_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
         } else {
             "str"
         }
+    } else if al_truthy(&(xa_word_sha1_p(hn, argc))) {
+        "str"
     } else if ((argc == 4) && (hn == "i64-vec-ntt")) {
         if (idx == 0) {
             "i64-vec"
@@ -392,6 +411,8 @@ pub fn xa_word_rt_kind(rtn: Val) -> Val {
         "rt_b_bytes_keccak_sponge",
         "rt_b_bytes_sha512",
         "rt_b_bytes_sha384",
+        "rt_b_bytes_sha1",
+        "rt_b_bytes_hmac_sha1",
         "rt_b_bytes_blake2b",
         "rt_b_bytes_blake2b_param",
         "rt_b_bytes_keccak_f1600_4x",
@@ -492,7 +513,13 @@ pub fn xa_word_rt_arity2_p(rtn: Val) -> Val {
                 al_or(
                     xa_word_rt_f64_p(rtn),
                     || al_or(
-                        xa_str_in(rtn, "rt_b_f64_vec_make", "rt_b_vec_make", "rt_b_bytes_aes128_ecb_block"),
+                        xa_str_in(
+                            rtn,
+                            "rt_b_f64_vec_make",
+                            "rt_b_vec_make",
+                            "rt_b_bytes_aes128_ecb_block",
+                            "rt_b_bytes_hmac_sha1"
+                        ),
                         || ((rtn == "rt_keccak4x_hw") || (rtn == "rt_keccak1x_hw"))
                     )
                 )
@@ -528,6 +555,7 @@ pub fn xa_word_rt_arity1_p(rtn: Val) -> Val {
                     "rt_b_bytes_keccak_f1600",
                     "rt_b_bytes_sha512",
                     "rt_b_bytes_sha384",
+                    "rt_b_bytes_sha1",
                     "rt_sha512_hw_probe",
                     "rt_b_bytes_keccak_f1600_4x",
                     "rt_pqc_hw_probe"
@@ -612,7 +640,9 @@ pub fn xa_word_abi_selftest() -> Val {
         al_truthy(&(xa_word_abi_arity_ok_p("rt_b_i64_clz", 1))) &&
         al_truthy(&(xa_word_abi_arity_ok_p("rt_b_i64_bit_raw", 1))) &&
         al_truthy(&(xa_word_abi_arity_ok_p("rt_b_bytes_blake2b", 3))) &&
-        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_bytes_blake2b_param", 5)))) {
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_bytes_blake2b_param", 5))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_bytes_sha1", 1))) &&
+        al_truthy(&(xa_word_abi_arity_ok_p("rt_b_bytes_hmac_sha1", 2)))) {
         true
     } else {
         panic!("{}", "x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)");
