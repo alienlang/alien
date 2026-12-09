@@ -1356,7 +1356,7 @@
         (if (or (< caller_dom 1) (> caller_dom 4503599627370495)
                 (< owner_dom 1) (> owner_dom 4503599627370495)
                 (< req_dom 1) (> req_dom 4503599627370495)
-                (!= caller_dom owner_dom) (= caller_dom req_dom))
+                (!= caller_dom 3) (!= caller_dom owner_dom) (= caller_dom req_dom))
           (return 0))
         (if (or (not (or (= kind 1) (= kind 2) (= kind 4)))
                 (!= state 3) (!= decision 1) (!= req_live 1) (!= req_win_live 1))
