@@ -1473,6 +1473,17 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 et.setSingleLine(true);
                 et.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontQ4ToPx(224));
                 et.setImeOptions(EditorInfo.IME_ACTION_DONE);
+                et.setFilters(new android.text.InputFilter[] {
+                    new android.text.InputFilter() {
+                        @Override
+                        public CharSequence filter(CharSequence source, int start, int end,
+                                                   android.text.Spanned dest, int dstart, int dend) {
+                            return AmProtocol.utf8EditExceeds(dest, dstart, dend, source, start, end,
+                                    AmProtocol.AM_STR_MAX_BYTES)
+                                ? dest.subSequence(dstart, dend) : null;
+                        }
+                    }
+                });
                 final TextFieldState st = new TextFieldState();
                 tfRef = st;
                 et.addTextChangedListener(new TextWatcher() {
@@ -1572,6 +1583,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 v = obtainLayoutGroup();
                 break;
             }
+        }
+        if (nodes.get(id) != null) {
+            destroyView(id);
         }
         if (v.getId() == View.NO_ID) v.setId(View.generateViewId());
         NodeRecord rec = obtainRecord(v, kind);
@@ -2780,6 +2794,12 @@ public final class AndroidViewBackend implements AlienViewBackend {
         final float targetTy = (rec.translateYQ4 / 16.0f) * density;
         final float targetRot = rec.rotateQ4 / 16.0f;
         final float targetScale = rec.scaleQ8 / 256.0f;
+        if (rec.transformAnimator == null
+                && v.getTranslationX() == targetTx && v.getTranslationY() == targetTy
+                && v.getRotation() == targetRot
+                && v.getScaleX() == targetScale && v.getScaleY() == targetScale) {
+            return;
+        }
         cancelTransformAnimation(rec);
         if (!rec.hasInitialFrame || rec.animDurationMs <= 0 || !ValueAnimator.areAnimatorsEnabled()) {
             applyTransformValues(rec, targetTx, targetTy, targetRot, targetScale);
@@ -2829,19 +2849,24 @@ public final class AndroidViewBackend implements AlienViewBackend {
         }
         View v = rec.view;
         switch (propId) {
-            case AmProtocol.PROP_BG_RGBA:
+            case AmProtocol.PROP_BG_RGBA: {
+                int bgArgb = rgbaToArgb(value);
+                boolean unchanged = rec.hasBgColor && rec.bgColor == bgArgb;
                 rec.hasBgColor = true;
-                rec.bgColor = rgbaToArgb(value);
+                rec.bgColor = bgArgb;
                 if ("chrome:root".equals(rec.chromeRole)) {
                     syncSystemBarsForTheme(argbIsDark(rec.bgColor));
                 }
-                if (!chromeOwnsBackground(rec.chromeRole)) {
+                if (!unchanged && !chromeOwnsBackground(rec.chromeRole)) {
                     applyBackground(rec);
                 }
                 break;
-            case AmProtocol.PROP_FG_RGBA:
+            }
+            case AmProtocol.PROP_FG_RGBA: {
+                int fgArgb = rgbaToArgb(value);
+                if (rec.hasFgColor && rec.fgColorArgb == fgArgb) break;
                 rec.hasFgColor = true;
-                rec.fgColorArgb = rgbaToArgb(value);
+                rec.fgColorArgb = fgArgb;
                 if (v instanceof PooledTextView) {
                     ((PooledTextView) v).applyColor(rec.fgColorArgb);
                 } else if (v instanceof TextView) {
@@ -2850,6 +2875,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                     setNodeImageTint(rec, ColorStateList.valueOf(rec.fgColorArgb));
                 }
                 break;
+            }
             case AmProtocol.PROP_FONT_SIZE_Q4:
                 if (v instanceof PooledTextView) {
                     ((PooledTextView) v).applySize(value, scaledDensity);
@@ -2868,23 +2894,36 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 }
                 break;
             }
-            case AmProtocol.PROP_RADIUS_Q4:
+            case AmProtocol.PROP_RADIUS_Q4: {
+                float rPx = (float) q4ToPx(value);
+                if (rec.hasRadius && rec.radiusPx == rPx) break;
                 rec.hasRadius = true;
-                rec.radiusPx = (float) q4ToPx(value);
+                rec.radiusPx = rPx;
                 applyBackground(rec);
                 break;
-            case AmProtocol.PROP_BORDER_W_Q4:
+            }
+            case AmProtocol.PROP_BORDER_W_Q4: {
+                int bwPx = q4ToPx(value);
+                if (rec.hasBorderWidth && rec.borderWidthPx == bwPx) break;
                 rec.hasBorderWidth = true;
-                rec.borderWidthPx = q4ToPx(value);
+                rec.borderWidthPx = bwPx;
                 applyBackground(rec);
                 break;
-            case AmProtocol.PROP_BORDER_RGBA:
+            }
+            case AmProtocol.PROP_BORDER_RGBA: {
+                int bdArgb = rgbaToArgb(value);
+                if (rec.hasBorderColor && rec.borderColor == bdArgb) break;
                 rec.hasBorderColor = true;
-                rec.borderColor = rgbaToArgb(value);
+                rec.borderColor = bdArgb;
                 applyBackground(rec);
                 break;
+            }
             case AmProtocol.PROP_OPACITY_Q8: {
                 final float targetA = Math.max(0f, Math.min(1f, value / 255.0f));
+                if (rec.alphaEndAction == null && v.getAlpha() == targetA) {
+                    rec.setDirty(DIRTY_ALPHA, targetA != 1f);
+                    break;
+                }
                 int durMs = rec.animDurationMs;
                 if (durMs > 150 && !ValueAnimator.areAnimatorsEnabled()) durMs = 150;
                 if (!rec.hasInitialFrame || durMs <= 0) {
@@ -2907,7 +2946,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 break;
             }
             case AmProtocol.PROP_Z_INDEX:
-                v.setZ(value);
+                if (v.getZ() != (float) value) v.setZ(value);
                 updateZDirty(rec);
                 break;
             case AmProtocol.PROP_CHECKED:
@@ -3411,6 +3450,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
             if (!nodes.isSlotOccupied(i)) continue;
             long nid = nodes.keyAt(i);
             NodeRecord rec = nodes.valueAt(i);
+            if (rec.kind == AmProtocol.VIEW_NATIVE) {
+                destroyNativeHostedView(rec);
+            }
             if (rec.kind == AmProtocol.VIEW_IMAGE) {
                 cancelAndUnpinNodeImage(nid, rec);
             }

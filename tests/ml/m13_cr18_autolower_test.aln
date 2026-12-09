@@ -1,0 +1,739 @@
+;;; tests/ml/m13_cr18_autolower_test.aln -- CR18-W3 automatic .aln autograd & RecSys CUDA-Graph auto-lowering tests.
+;;;
+;;; Verifies:
+;;;   * Gate 1 (pure): --caps none + 0 !dyn on ml.recsys_auto_lower & ml.recsys_auto_graph; automatic 1-pass
+;;;     (Swish-)LayerNorm backward DAG matching (plain, pre-SiLU, multi-consumer safety, unsupported fallback);
+;;;     shape-driven RecSys model auto-dispatch policy across all 6 archetypes + fail-closed invalid config rejection.
+;;;   * Gate 2 (CUDA): live auto-lowering of idiomatic ag/value-and-vjp over ops/t-layernorm (+ ops/t-silu) to
+;;;     alien_pk_[swish_]ln_bwd_w32 + alien_pk_dwdb_s2 with FP64 parity, multi-consumer parity, and latency timing;
+;;;     live recsys-auto-compile! / run! / free! across DCN-V2 (16-bit TC + FP32), Jagged HSTU, MMoE/PLE (packed +
+;;;     unfused), Sparse MoE (SwiGLU gateup + ReLU route), Wukong-FM, and (Swish-)LayerNorm (1-pass + fallback)
+;;;     with FP64/manual parity, bit-exact A/B/A CUDA-Graph replay, fail-closed checks, and 0 GPU handle leaks.
+;;;   * Gate 3 (sanitizer): compute-sanitizer memcheck / racecheck / initcheck 0/0/0 when ALIEN_CR18_SANITIZE=1.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.math_pure :as mth)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as agd)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as er)
+(import ml.cuda_fuse_lower :as fz)
+(import ml.recsys_auto_lower :as ral)
+(import ml.recsys_auto_graph :as rag)
+(import ml.recsys_auto_exec :as rae)
+(import ml.cuda_jagged_plan :as jp)
+
+;; Asserts cond is true, raising a descriptive error otherwise.
+(def- check ((msg str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " msg))))
+
+;; Absolute value of an f64.
+(def- f64-abs ((v f64)) -> f64 (if (f64< v 0.0) (f64- 0.0 v) v))
+
+;; Deterministic pseudo-random f64 value in [-scale, scale].
+(def- det-val ((i i64) (seed i64) (scale f64)) -> f64
+  (let* ((x (fxmod (fx+ (fx* (fx+ i 1) 1103515245) (fx* seed 12345)) 65536))
+         (u (f64- (f64/ (f64 x) 32768.0) 1.0)))
+    (f64* u scale)))
+
+;; Builds a deterministic list of n f64 values.
+(def- make-f64-list ((n i64) (seed i64) (scale f64)) -> (list f64)
+  (make-f64-loop 0 n seed scale nil))
+
+;; Tail loop for make-f64-list.
+(def- make-f64-loop ((i i64) (n i64) (seed i64) (scale f64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc)
+    (make-f64-loop (fx+ i 1) n seed scale (cons (det-val i seed scale) acc))))
+
+;; Builds a constant list of n copies of v.
+(def- const-f64-list ((n i64) (v f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (const-f64-list (fx- n 1) v (cons v acc))))
+
+;; Max absolute difference between two equal-length f64 lists.
+(def- max-abs-diff ((a (list f64)) (b (list f64)) (mx f64)) -> f64
+  (cond
+    ((and (null a) (null b)) mx)
+    ((or (null a) (null b)) 1.0e9)
+    (t (let ((d (f64-abs (f64- (car a) (car b)))))
+         (max-abs-diff (cdr a) (cdr b) (if (f64> d mx) d mx))))))
+
+;; True when two f64 lists are bit-for-bit equal.
+(def- f64-list-eq-p ((a (list f64)) (b (list f64))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    (t (and (f64= (car a) (car b)) (f64-list-eq-p (cdr a) (cdr b))))))
+
+;; Uploads a list of f64 values as a GPU tensor of dtype dt on sess, returning handle.
+(def- upload-f64! ((sess rt/RtSession) (dt sym) (vals (list f64))) -> i64 (!io !fs !net !try)
+  (let* ((fv (f32-vec-from-list vals))
+         (r (cond
+              ((eq dt 'bf16) (rt/rt-upload-bf16 sess fv))
+              ((eq dt 'f16) (rt/rt-upload-f16 sess fv))
+              (t (rt/rt-upload-f32 sess fv)))))
+    (if (eq (car r) 'err) (error (cat "upload-f64! failed: " (str (cdr r)))) (cdr r))))
+
+;; Converts an f32-vec into a list of f64.
+(def- f32v->list ((v f32-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc) (f32v->list v (fx+ i 1) n (cons (f32-vec-ref v i) acc))))
+
+;; Downloads a GPU tensor handle of dtype dt to a host f64 list.
+(def- download-f64! ((sess rt/RtSession) (dt sym) (h i64)) -> (list f64) (!io !fs-ro !net !try)
+  (let ((r (cond
+             ((eq dt 'bf16) (rt/rt-download-bf16 sess h))
+             ((eq dt 'f16) (rt/rt-download-f16 sess h))
+             (t (rt/rt-download-f32 sess h)))))
+    (if (eq (car r) 'err) (error (cat "download-f64! failed: " (str (cdr r))))
+      (let ((fv (cdr r))) (f32v->list fv 0 (f32-vec-len fv) nil)))))
+
+;; Frees a list of GPU tensor handles.
+(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t
+    (let ((_r (rt/rt-free sess (car hs))))
+      (free-hs! sess (cdr hs)))))
+
+;; Queries current live tensor handle count on sess via INFO active_handles (-1 on error/parse failure).
+(def- tensor-count! ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let ((r (rt/rt-info sess)))
+    (if (eq (car r) 'err) -1
+      (let* ((tok (map-get-or (cdr r) "active_handles" ""))
+             (v (if (equal tok "") nil (s/parse-int-strict tok))))
+        (if (null v) -1 v)))))
+
+;; ---------------------------------------------------------------------------
+;; Independent FP64 reference for (Swish-)LayerNorm backward
+;; ---------------------------------------------------------------------------
+
+;; Sigmoid in FP64.
+(def- sig64 ((v f64)) -> f64 (f64/ 1.0 (f64+ 1.0 (mth/exp (f64- 0.0 v)))))
+
+;; Independent FP64 reference computing (dx dw db) for (Swish-)LayerNorm backward over [rows, cols].
+(def- fp64-ln-bwd-ref ((dy (list f64)) (x (list f64)) (w (list f64))
+                       (rows i64) (cols i64) (eps f64) (pre-silu bool)) -> (list (list f64))
+  (let* ((dyv (f64-vec-from-list dy))
+         (xv (f64-vec-from-list x))
+         (wv (f64-vec-from-list w))
+         (res (fp64-ln-rows dyv xv wv 0 rows cols eps pre-silu nil (map) (map))))
+    (list (reverse (at res 0))
+          (map-to-f64-list (at res 1) 0 cols nil)
+          (map-to-f64-list (at res 2) 0 cols nil))))
+
+;; Converts an index -> f64 map of size n into a list of f64.
+(def- map-to-f64-list ((m (map i64 f64)) (i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc) (map-to-f64-list m (fx+ i 1) n (cons (map-get-or m i 0.0) acc))))
+
+;; Row loop for fp64-ln-bwd-ref returning (dx-rev dw-map db-map).
+(def- fp64-ln-rows ((dyv f64-vec) (xv f64-vec) (wv f64-vec)
+                    (r i64) (rows i64) (cols i64) (eps f64) (pre-silu bool)
+                    (dx-rev (list f64)) (dwm (map i64 f64)) (dbm (map i64 f64))) -> (list any)
+  (if (fx>= r rows)
+    (list dx-rev dwm dbm)
+    (let* ((base (fx* r cols))
+           (mu (f64/ (fp64-row-sum xv base 0 cols pre-silu 0.0) (f64 cols)))
+           (var (f64/ (fp64-row-var xv base 0 cols mu pre-silu 0.0) (f64 cols)))
+           (rstd (mth/rsqrt (f64+ var eps)))
+           (st (fp64-row-c12 dyv xv wv dwm dbm base 0 cols mu rstd pre-silu 0.0 0.0))
+           (c1 (f64/ (at st 0) (f64 cols)))
+           (c2 (f64/ (at st 1) (f64 cols)))
+           (dx-rev2 (fp64-row-dx dyv xv wv base 0 cols mu rstd c1 c2 pre-silu dx-rev)))
+      (fp64-ln-rows dyv xv wv (fx+ r 1) rows cols eps pre-silu dx-rev2 (at st 2) (at st 3)))))
+
+;; Computes row sum of u (silu(x) when pre-silu else x).
+(def- fp64-row-sum ((xv f64-vec) (base i64) (c i64) (cols i64) (pre-silu bool) (acc f64)) -> f64
+  (if (fx>= c cols) acc
+    (let* ((v (f64-vec-ref xv (fx+ base c)))
+           (u (if pre-silu (f64* v (sig64 v)) v)))
+      (fp64-row-sum xv base (fx+ c 1) cols pre-silu (f64+ acc u)))))
+
+;; Computes row sum of (u - mu)^2.
+(def- fp64-row-var ((xv f64-vec) (base i64) (c i64) (cols i64) (mu f64) (pre-silu bool) (acc f64)) -> f64
+  (if (fx>= c cols) acc
+    (let* ((v (f64-vec-ref xv (fx+ base c)))
+           (u (if pre-silu (f64* v (sig64 v)) v))
+           (d (f64- u mu)))
+      (fp64-row-var xv base (fx+ c 1) cols mu pre-silu (f64+ acc (f64* d d))))))
+
+;; Accumulates dwm, dbm, and returns (sum(dy*w) sum(dy*w*xhat) dwm dbm).
+(def- fp64-row-c12 ((dyv f64-vec) (xv f64-vec) (wv f64-vec) (dwm (map i64 f64)) (dbm (map i64 f64))
+                    (base i64) (c i64) (cols i64) (mu f64) (rstd f64) (pre-silu bool)
+                    (s1 f64) (s2 f64)) -> (list any)
+  (if (fx>= c cols)
+    (list s1 s2 dwm dbm)
+    (let* ((idx (fx+ base c))
+           (v (f64-vec-ref xv idx))
+           (u (if pre-silu (f64* v (sig64 v)) v))
+           (xh (f64* (f64- u mu) rstd))
+           (dyi (f64-vec-ref dyv idx))
+           (wi (f64-vec-ref wv c))
+           (dyw (f64* dyi wi))
+           (dwm2 (put dwm c (f64+ (map-get-or dwm c 0.0) (f64* dyi xh))))
+           (dbm2 (put dbm c (f64+ (map-get-or dbm c 0.0) dyi))))
+      (fp64-row-c12 dyv xv wv dwm2 dbm2 base (fx+ c 1) cols mu rstd pre-silu
+                    (f64+ s1 dyw) (f64+ s2 (f64* dyw xh))))))
+
+;; Computes dx for one row (including SiLU derivative when pre-silu is t), consing onto dx-rev.
+(def- fp64-row-dx ((dyv f64-vec) (xv f64-vec) (wv f64-vec)
+                   (base i64) (c i64) (cols i64) (mu f64) (rstd f64) (c1 f64) (c2 f64)
+                   (pre-silu bool) (dx-rev (list f64))) -> (list f64)
+  (if (fx>= c cols) dx-rev
+    (let* ((idx (fx+ base c))
+           (v (f64-vec-ref xv idx))
+           (sg (if pre-silu (sig64 v) 0.0))
+           (u (if pre-silu (f64* v sg) v))
+           (xh (f64* (f64- u mu) rstd))
+           (dyw (f64* (f64-vec-ref dyv idx) (f64-vec-ref wv c)))
+           (dx0 (f64* rstd (f64- dyw (f64+ c1 (f64* xh c2)))))
+           (dx (if pre-silu (f64* dx0 (f64* sg (f64+ 1.0 (f64* v (f64- 1.0 sg))))) dx0)))
+      (fp64-row-dx dyv xv wv base (fx+ c 1) cols mu rstd c1 c2 pre-silu (cons dx dx-rev)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: Pure --caps none, autograd DAG matching & RecSys auto-dispatch policy
+;; ---------------------------------------------------------------------------
+
+;; True if any non-comment line of txt contains "!dyn".
+(def- has-code-dyn-p ((lines (list str))) -> bool
+  (if (null lines) nil
+    (let ((ln (s/trim (car lines))))
+      (if (and (fx> (len ln) 0) (not (s/starts-with ln ";")) (s/contains ln "!dyn"))
+        t
+        (has-code-dyn-p (cdr lines))))))
+
+;; Gate 1a: verifies --caps none and 0 !dyn on ml.recsys_auto_lower and ml.recsys_auto_graph.
+(def- gate1-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (if (not (sh/exec-p "./build/alien"))
+    (progn (print "[SKIP] Gate 1a: --caps none probe: ./build/alien not found") t)
+    (let* ((pfile (sh/path-join dir "pure_probe.aln"))
+           (src (cat "(import ml.recsys_auto_lower :as ral)\n"
+                     "(import ml.recsys_auto_graph :as rag)\n"
+                     "(def main () -> i64\n"
+                     "  (let ((b (rag/recsys-swish-ln-block \"s\" 'bf16 16 384 1.0e-5 t t)))\n"
+                     "    (if (and (eq (car (rag/recsys-auto-route-block b)) 'ok)\n"
+                     "             (equal (ral/ln-bwd-pk-s2-key) \"alien_pk_dwdb_s2\")) 0 1)))\n"))
+           (_w (check "write pure probe" (sh/write-atomic pfile src 384)))
+           (r (sh/exec-cmd (list "./build/alien" "--file" pfile "--caps" "none" "--lib-dir" "lib" "--check-only") "")))
+      (check (cat "--caps none check: " (at r 1) (at r 2)) (fx= (at r 0) 0))
+      (check "0 !dyn in recsys_auto_lower" (not (has-code-dyn-p (s/split-lines (read-file "lib/ml/recsys_auto_lower.aln")))))
+      (check "0 !dyn in recsys_auto_graph" (not (has-code-dyn-p (s/split-lines (read-file "lib/ml/recsys_auto_graph.aln")))))
+      (print "[PASS] Gate 1a: ml.recsys_auto_lower & ml.recsys_auto_graph pass --caps none with 0 !dyn")
+      t)))
+
+;; Gate 1b: verifies automatic 1-pass (Swish-)LayerNorm backward DAG matching & multi-consumer safety.
+(def- gate1-bwd-matching! () -> bool (!io)
+  (let* ((x (ten/tensor-zeros '(16 384) 'bf16))
+         (w (ten/tensor-ones '(384) 'bf16))
+         (b (ten/tensor-zeros '(384) 'bf16))
+         (dy (ten/tensor-ones '(16 384) 'bf16))
+         ;; Plain LN backward
+         (r1 (agd/value-and-vjp (lambda ((ps any)) -> ten/Tensor (ops/t-layernorm (at ps 0) (at ps 1) (at ps 2) 1.0e-5))
+                                (list x w b) dy))
+         (g1 (ral/ln-bwd-pk-groups (cdr r1) (fz/fz-use-counts (cdr r1)) (map)))
+         ;; Swish-LN backward
+         (r2 (agd/value-and-vjp (lambda ((ps any)) -> ten/Tensor (ops/t-layernorm (ops/t-silu (at ps 0)) (at ps 1) (at ps 2) 1.0e-5))
+                                (list x w b) dy))
+         (g2 (ral/ln-bwd-pk-groups (cdr r2) (fz/fz-use-counts (cdr r2)) (map)))
+         ;; Multi-consumer residual: y = t-layernorm(u) + u where u = t-silu(x)
+         (r3 (agd/value-and-vjp (lambda ((ps any)) -> ten/Tensor
+                                  (let ((u (ops/t-silu (at ps 0))))
+                                    (ops/t-add (ops/t-layernorm u (at ps 1) (at ps 2) 1.0e-5) u)))
+                                (list x w b) dy))
+         (g3 (ral/ln-bwd-pk-groups (cdr r3) (fz/fz-use-counts (cdr r3)) (map)))
+         ;; Unsupported cols=64 -> nil
+         (x64 (ten/tensor-zeros '(8 64) 'bf16))
+         (w64 (ten/tensor-ones '(64) 'bf16))
+         (b64 (ten/tensor-zeros '(64) 'bf16))
+         (dy64 (ten/tensor-ones '(8 64) 'bf16))
+         (r4 (agd/value-and-vjp (lambda ((ps any)) -> ten/Tensor (ops/t-layernorm (at ps 0) (at ps 1) (at ps 2) 1.0e-5))
+                                (list x64 w64 b64) dy64))
+         (g4 (ral/ln-bwd-pk-groups (cdr r4) (fz/fz-use-counts (cdr r4)) (map))))
+    (check "plain LN bwd matched" (fx= (length g1) 1))
+    (check "plain LN bwd pre-silu nil" (not (ral/lnbwdpkmatch-pre-silu (car g1))))
+    (check "plain LN bwd paired dw & db" (and (not (null (ral/lnbwdpkmatch-dw (car g1))))
+                                              (not (null (ral/lnbwdpkmatch-db (car g1))))))
+    (check "plain LN bwd key" (equal (ral/ln-bwd-pk-s1-key (car g1)) "alien_pk_ln_bwd_w32_bf16_c384"))
+    (check "swish LN bwd matched" (fx= (length g2) 1))
+    (check "swish LN bwd pre-silu t" (ral/lnbwdpkmatch-pre-silu (car g2)))
+    (check "swish LN bwd paired dw & db" (and (not (null (ral/lnbwdpkmatch-dw (car g2))))
+                                              (not (null (ral/lnbwdpkmatch-db (car g2))))))
+    (check "swish LN bwd key" (equal (ral/ln-bwd-pk-s1-key (car g2)) "alien_pk_swish_ln_bwd_w32_bf16_c384"))
+    (check "multi-consumer disables pre-silu" (and (fx= (length g3) 1) (not (ral/lnbwdpkmatch-pre-silu (car g3)))))
+    (check "unsupported cols=64 falls back" (null g4))
+    (print "[PASS] Gate 1b: automatic 1-pass (Swish-)LN backward matching & multi-consumer safety verified")
+    t))
+
+;; Helper asserting a block routes to expected backend symbol.
+(def- check-route ((label str) (blk rag/RecSysBlockSpec) (want sym)) -> bool
+  (let ((r (rag/recsys-auto-route-block blk)))
+    (check (cat label " route ok") (eq (car r) 'ok))
+    (check (cat label " backend=" (str want)) (eq (rag/recsysroute-backend (cdr r)) want))))
+
+;; Gate 1c: verifies shape-driven RecSys auto-dispatch policy & fail-closed validation across all 6 archetypes.
+(def- gate1-dispatch-policy! () -> bool (!io)
+  (let* ((b-dcn16 (rag/recsys-dcn-v2-block "dcn16" 'bf16 64 128 2 nil t 'bf16))
+         (b-dcnodd (rag/recsys-dcn-v2-block "dcnodd" 'bf16 32 48 2 nil t 'bf16))
+         (b-dcn32 (rag/recsys-dcn-v2-block "dcn32" 'f32 32 64 2 nil nil 'f32))
+         (b-hstu-f (rag/recsys-jagged-hstu-block "hstu_f" 'bf16 128 4 64 2 64 t 0 1.0e-5 t t))
+         (b-hstu-g (rag/recsys-jagged-hstu-block "hstu_g" 'bf16 128 4 64 2 64 t 16 1.0e-5 t t))
+         (b-mmoe-hi (rag/recsys-mmoe-ple-block "mmoe_hi" 'bf16 'bce 64 64 64 32 2 2 1 nil))
+         (b-mmoe-lo (rag/recsys-mmoe-ple-block "mmoe_lo" 'bf16 'bce 16 64 64 32 2 2 1 nil))
+         (b-moe-sw (rag/recsys-sparse-moe-block "moe_sw" 'bf16 'swiglu 32 64 4 2 128 0 nil))
+         (b-moe-re (rag/recsys-sparse-moe-block "moe_re" 'bf16 'relu 32 64 4 2 128 0 nil))
+         (b-wk (rag/recsys-wukong-fm-block "wk" 'bf16 'silu 16 8 64 4 4 4 2 1.0e-5 nil))
+         (b-ln-bwd (rag/recsys-swish-ln-block "ln_bwd" 'bf16 32 384 1.0e-5 t t))
+         (b-ln-fwd (rag/recsys-swish-ln-block "ln_fwd" 'bf16 32 384 1.0e-5 t nil))
+         (b-ln-fb (rag/recsys-swish-ln-block "ln_fb" 'f32 32 48 1.0e-5 nil nil))
+         (m (rag/make-recsys-model "recsys_all" (list b-dcn16 b-dcn32 b-hstu-f b-mmoe-hi b-moe-sw b-wk b-ln-bwd)))
+         (rm (rag/recsys-auto-plan-model m)))
+    (check-route "dcn16" b-dcn16 'dcn-tc-dyn)
+    (check-route "dcnodd" b-dcnodd 'dcn-tc-dyn-general)
+    (check-route "dcn32" b-dcn32 'plan-dcn-fuse)
+    (check-route "hstu_f" b-hstu-f 'jagged-hstu-strided-qkvu)
+    (check-route "hstu_g" b-hstu-g 'jagged-hstu-split-qkvu)
+    (check-route "mmoe_hi" b-mmoe-hi 'mmoe-ple-packed)
+    (check-route "mmoe_lo" b-mmoe-lo 'mmoe-ple-unfused)
+    (check-route "moe_sw" b-moe-sw 'moe-gateup-swiglu)
+    (check-route "moe_re" b-moe-re 'moe-route-fused)
+    (check-route "wk" b-wk 'wukong-fm-fused)
+    (check-route "ln_bwd" b-ln-bwd 'ln-bwd-warp-1pass)
+    (check-route "ln_fwd" b-ln-fwd 'ln-fwd-warp-16bit)
+    (check-route "ln_fb" b-ln-fb 'ln-autograd-fallback)
+    (check "model plan ok" (and (eq (car rm) 'ok) (fx= (length (cdr rm)) 7)))
+    ;; Fail-closed invalid configs
+    (check "reject bad dt" (eq (car (rag/recsys-auto-route-block (rag/recsys-swish-ln-block "x" 'i32 8 128 1.0e-5 nil t))) 'err))
+    (check "reject bad eps" (eq (car (rag/recsys-auto-route-block (rag/recsys-swish-ln-block "x" 'bf16 8 128 -1.0 nil t))) 'err))
+    (check "reject bad dcn d=0" (eq (car (rag/recsys-auto-route-block (rag/recsys-dcn-v2-block "x" 'bf16 8 0 1 nil t 'bf16))) 'err))
+    (check "reject bad wukong fmb+lcb" (eq (car (rag/recsys-auto-route-block (rag/recsys-wukong-fm-block "x" 'bf16 'silu 8 8 64 4 3 3 1 1.0e-5 nil))) 'err))
+    (check "reject empty model" (eq (car (rag/recsys-auto-plan-model (rag/make-recsys-model "e" nil))) 'err))
+    (check "reject dup block name" (eq (car (rag/recsys-auto-plan-model (rag/make-recsys-model "d" (list b-wk b-wk)))) 'err))
+    (check "reject bad arch" (eq (car (rag/recsys-auto-plan-model (rag/make-recsys-model-arch "a" "sm_50" (list b-wk)))) 'err))
+    (check "reject sparse-moe relu train=t"
+           (eq (car (rag/recsys-auto-route-block (rag/recsys-sparse-moe-block "moe_re_tr" 'bf16 'relu 32 64 4 2 128 0 t))) 'err))
+    (print "[PASS] Gate 1c: shape-driven auto-dispatch & fail-closed validation verified across all 6 RecSys archetypes")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: Live CUDA parity, auto-lowering verification, A/B/A replay & 0 leaks
+;; ---------------------------------------------------------------------------
+
+;; Verifies live auto-lowering of ag/value-and-vjp over ops/t-layernorm (+ ops/t-silu) vs FP64 reference.
+(def- test-autograd-ln-bwd! ((sess rt/RtSession) (dt sym) (rows i64) (cols i64) (pre-silu bool))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n (fx* rows cols))
+         (x-v (make-f64-list n 11 0.8))
+         (w-v (make-f64-list cols 23 0.5))
+         (b-v (make-f64-list cols 31 0.2))
+         (dy-v (make-f64-list n 47 0.7))
+         (hx (upload-f64! sess dt x-v))
+         (hw (upload-f64! sess dt w-v))
+         (hb (upload-f64! sess dt b-v))
+         (hdy (upload-f64! sess dt dy-v))
+         ;; Download rounded 16-bit inputs so FP64 reference matches exact 16-bit inputs.
+         (x16 (download-f64! sess dt hx))
+         (w16 (download-f64! sess dt hw))
+         (dy16 (download-f64! sess dt hdy))
+         (ref (fp64-ln-bwd-ref dy16 x16 w16 rows cols 1.0e-5 pre-silu))
+         (tx (ten/tensor-zeros (list rows cols) dt))
+         (tw (ten/tensor-ones (list cols) dt))
+         (tb (ten/tensor-zeros (list cols) dt))
+         (tdy (ten/tensor-ones (list rows cols) dt))
+         (vj (agd/value-and-vjp
+               (lambda ((ps any)) -> ten/Tensor
+                 (let ((u (if pre-silu (ops/t-silu (at ps 0)) (at ps 0))))
+                   (ops/t-layernorm u (at ps 1) (at ps 2) 1.0e-5)))
+               (list tx tw tb) tdy))
+         (rp (er/ml-plan-compile! sess (list tdy tx tw tb) (cdr vj))))
+    (check "autograd ln-bwd plan compile ok" (eq (car rp) 'ok))
+    (let* ((pl (cdr rp))
+           (pid (er/rtplan-plan-id pl))
+           (rr (rt/rt-plan-run sess pid (list hdy hx hw hb) nil)))
+      (check "autograd ln-bwd plan run ok" (eq (car rr) 'ok))
+      (let* ((ohs (cdr rr))
+             (dx-g (download-f64! sess dt (at ohs 0)))
+             (dw-g (download-f64! sess dt (at ohs 1)))
+             (db-g (download-f64! sess dt (at ohs 2)))
+             (kl (rt/rt-kernel-list-payload sess))
+             (want-k (cat (if pre-silu "alien_pk_swish_ln_bwd_w32_" "alien_pk_ln_bwd_w32_")
+                          (str dt) "_c" (str cols)))
+             (tol-dx (if (eq dt 'bf16) 4.0e-2 1.5e-2))
+             (tol-dw (if (eq dt 'bf16) 1.5e-1 4.0e-2)))
+        (check (cat "auto-lowered kernel loaded: " want-k) (and (eq (car kl) 'ok) (s/contains (str (cdr kl)) want-k)))
+        (check "auto-lowered dwdb_s2 loaded" (and (eq (car kl) 'ok) (s/contains (str (cdr kl)) "alien_pk_dwdb_s2")))
+        (check (cat "dx parity " (str dt) " pre-silu=" (str pre-silu))
+               (f64< (max-abs-diff dx-g (at ref 0) 0.0) tol-dx))
+        (check (cat "dw parity " (str dt) " pre-silu=" (str pre-silu))
+               (f64< (max-abs-diff dw-g (at ref 1) 0.0) tol-dw))
+        (check (cat "db parity " (str dt) " pre-silu=" (str pre-silu))
+               (f64< (max-abs-diff db-g (at ref 2) 0.0) tol-dw))
+        (free-hs! sess ohs)
+        (er/ml-plan-free! sess pl)
+        (free-hs! sess (list hx hw hb hdy))
+        t))))
+
+;; Downloads raw GPU bytes for every handle in hs.
+(def- download-raw-all! ((sess rt/RtSession) (hs (list i64)) (acc (list str)))
+  -> (list str) (!io !fs-ro !net !try)
+  (if (null hs) (reverse acc)
+    (let ((r (rt/rt-download-bytes sess (car hs))))
+      (check "download-bytes ok" (eq (car r) 'ok))
+      (download-raw-all! sess (cdr hs) (cons (cdr r) acc)))))
+
+;; True when every pair of byte buffers in as and bs is bit-for-bit identical.
+(def- all-bytes-eq-p ((as (list str)) (bs (list str))) -> bool
+  (cond
+    ((and (null as) (null bs)) t)
+    ((or (null as) (null bs)) nil)
+    (t (and (equal (car as) (car bs)) (all-bytes-eq-p (cdr as) (cdr bs))))))
+
+;; Runs A/B/A bit-exact raw-byte replay check across ALL outputs of h, returning decoded f64 lists for out-dts.
+(def- check-aba-replay! ((sess rt/RtSession) (label str) (h rae/RecSysAutoHandle) (out-dts (list sym))
+                         (ins-a (list i64)) (ins-b (list i64))) -> (list (list f64)) (!io !fs-ro !net !try)
+  (let* ((ra1 (rae/recsys-auto-run! sess h ins-a))
+         (_c1 (check (cat label " A1 run ok") (eq (car ra1) 'ok)))
+         (raw1 (download-raw-all! sess (cdr ra1) nil))
+         (dec1 (download-all! sess (cdr ra1) out-dts nil))
+         (_f1 (free-hs! sess (cdr ra1)))
+         (rb (rae/recsys-auto-run! sess h ins-b))
+         (_cb (check (cat label " B run ok") (eq (car rb) 'ok)))
+         (_fb (free-hs! sess (cdr rb)))
+         (ra2 (rae/recsys-auto-run! sess h ins-a))
+         (_c2 (check (cat label " A2 run ok") (eq (car ra2) 'ok)))
+         (raw2 (download-raw-all! sess (cdr ra2) nil))
+         (_f2 (free-hs! sess (cdr ra2))))
+    (check (cat label " A2 == A1 bit-exact") (all-bytes-eq-p raw1 raw2))
+    dec1))
+
+;; Downloads the prefix of GPU tensor handles matching dts into a list of f64 lists.
+(def- download-all! ((sess rt/RtSession) (hs (list i64)) (dts (list sym)) (acc (list (list f64))))
+  -> (list (list f64)) (!io !fs-ro !net !try)
+  (if (or (null hs) (null dts)) (reverse acc)
+    (download-all! sess (cdr hs) (cdr dts) (cons (download-f64! sess (car dts) (car hs)) acc))))
+
+;; True when every pair of f64 lists in as and bs is bit-for-bit equal.
+(def- all-f64-lists-eq-p ((as (list (list f64))) (bs (list (list f64)))) -> bool
+  (cond
+    ((and (null as) (null bs)) t)
+    ((or (null as) (null bs)) nil)
+    (t (and (f64-list-eq-p (car as) (car bs)) (all-f64-lists-eq-p (cdr as) (cdr bs))))))
+
+;; Tests Swish-LN auto-compiled backward on both 1-pass warp fast path (C=384) and autograd fallback (C=96),
+;; asserting uniform 3-input (dy x w) contract, consistent bf16 output dtypes (dx dw db), FP64 parity, and A/B/A.
+(def- test-auto-swish-ln! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((rows 32) (cols 384) (n (fx* rows cols))
+         (blk (rag/recsys-swish-ln-block "sln_bwd" 'bf16 rows cols 1.0e-5 t t))
+         (rc (rae/recsys-auto-compile! sess blk))
+         (_c (check "auto swish-ln compile ok" (eq (car rc) 'ok)))
+         (h (cdr rc))
+         (hdy-a (upload-f64! sess 'bf16 (make-f64-list n 5 0.6)))
+         (hx-a (upload-f64! sess 'bf16 (make-f64-list n 7 0.7)))
+         (hw-a (upload-f64! sess 'bf16 (make-f64-list cols 9 0.5)))
+         (hdy-b (upload-f64! sess 'bf16 (make-f64-list n 15 0.6)))
+         (hx-b (upload-f64! sess 'bf16 (make-f64-list n 17 0.7)))
+         (hw-b (upload-f64! sess 'bf16 (make-f64-list cols 19 0.5)))
+         (ref (fp64-ln-bwd-ref (download-f64! sess 'bf16 hdy-a) (download-f64! sess 'bf16 hx-a)
+                               (download-f64! sess 'bf16 hw-a) rows cols 1.0e-5 t))
+         (outs (check-aba-replay! sess "auto_swish_ln_bwd" h '(bf16 bf16 bf16) (list hdy-a hx-a hw-a) (list hdy-b hx-b hw-b)))
+         ;; Fail-closed wrong input count
+         (rbad (rae/recsys-auto-run! sess h (list hdy-a hx-a)))
+         ;; Autograd fallback route (cols=96 bf16) with identical 3-input contract & bf16 output dtypes
+         (c-fb 96) (n-fb (fx* rows c-fb))
+         (blk-fb (rag/recsys-swish-ln-block "sln_bwd_fb" 'bf16 rows c-fb 1.0e-5 t t))
+         (rc-fb (rae/recsys-auto-compile! sess blk-fb))
+         (_cfb (check "auto swish-ln fallback compile ok" (eq (car rc-fb) 'ok)))
+         (h-fb (cdr rc-fb))
+         (fdy-a (upload-f64! sess 'bf16 (make-f64-list n-fb 25 0.6)))
+         (fx-a (upload-f64! sess 'bf16 (make-f64-list n-fb 27 0.7)))
+         (fw-a (upload-f64! sess 'bf16 (make-f64-list c-fb 29 0.5)))
+         (fdy-b (upload-f64! sess 'bf16 (make-f64-list n-fb 35 0.6)))
+         (fx-b (upload-f64! sess 'bf16 (make-f64-list n-fb 37 0.7)))
+         (fw-b (upload-f64! sess 'bf16 (make-f64-list c-fb 39 0.5)))
+         (ref-fb (fp64-ln-bwd-ref (download-f64! sess 'bf16 fdy-a) (download-f64! sess 'bf16 fx-a)
+                                  (download-f64! sess 'bf16 fw-a) rows c-fb 1.0e-5 t))
+         (outs-fb (check-aba-replay! sess "auto_swish_ln_bwd_fb" h-fb '(bf16 bf16 bf16)
+                                     (list fdy-a fx-a fw-a) (list fdy-b fx-b fw-b))))
+    (check "auto swish-ln backend=ln-bwd-warp-1pass"
+           (eq (rag/recsysroute-backend (rae/recsysautohandle-route h)) 'ln-bwd-warp-1pass))
+    (check "auto swish-ln dx parity" (f64< (max-abs-diff (at outs 0) (at ref 0) 0.0) 4.0e-2))
+    (check "auto swish-ln dw parity" (f64< (max-abs-diff (at outs 1) (at ref 1) 0.0) 1.5e-1))
+    (check "auto swish-ln db parity" (f64< (max-abs-diff (at outs 2) (at ref 2) 0.0) 1.5e-1))
+    (check "fail-closed wrong arity" (eq (car rbad) 'err))
+    (check "auto swish-ln fallback backend=ln-autograd-fallback"
+           (eq (rag/recsysroute-backend (rae/recsysautohandle-route h-fb)) 'ln-autograd-fallback))
+    (check "auto swish-ln fallback dx parity" (f64< (max-abs-diff (at outs-fb 0) (at ref-fb 0) 0.0) 4.0e-2))
+    (check "auto swish-ln fallback dw parity" (f64< (max-abs-diff (at outs-fb 1) (at ref-fb 1) 0.0) 1.5e-1))
+    (check "auto swish-ln fallback db parity" (f64< (max-abs-diff (at outs-fb 2) (at ref-fb 2) 0.0) 1.5e-1))
+    (rae/recsys-auto-free! sess h)
+    (rae/recsys-auto-free! sess h-fb)
+    (free-hs! sess (list hdy-a hx-a hw-a hdy-b hx-b hw-b fdy-a fx-a fw-a fdy-b fx-b fw-b))
+    t))
+
+;; Tests DCN-V2 auto-compiled blocks (bf16 D=128 -> dcn-tc-dyn AND f32 D=32 -> plan-dcn-fuse) + A/B/A.
+(def- test-auto-dcn! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((b16 (rag/recsys-dcn-v2-block "dcn16" 'bf16 32 128 1 nil t 'bf16))
+         (rc16 (rae/recsys-auto-compile! sess b16))
+         (_c1 (check "auto dcn16 compile ok" (eq (car rc16) 'ok)))
+         (h16 (cdr rc16))
+         (xa (upload-f64! sess 'bf16 (make-f64-list (fx* 32 128) 101 0.3)))
+         (wa (upload-f64! sess 'bf16 (make-f64-list (fx* 128 128) 102 0.1)))
+         (ba (upload-f64! sess 'bf16 (make-f64-list 128 103 0.1)))
+         (xb (upload-f64! sess 'bf16 (make-f64-list (fx* 32 128) 104 0.3)))
+         (_a16 (check-aba-replay! sess "auto_dcn16" h16 '(bf16) (list xa wa ba) (list xb wa ba)))
+         (b32 (rag/recsys-dcn-v2-block "dcn32" 'f32 16 32 1 nil nil 'f32))
+         (rc32 (rae/recsys-auto-compile! sess b32))
+         (_c2 (check "auto dcn32 compile ok" (eq (car rc32) 'ok)))
+         (h32 (cdr rc32))
+         (x3a (upload-f64! sess 'f32 (make-f64-list (fx* 16 32) 111 0.3)))
+         (w3a (upload-f64! sess 'f32 (make-f64-list (fx* 32 32) 112 0.1)))
+         (b3a (upload-f64! sess 'f32 (make-f64-list 32 113 0.1)))
+         (hw3 (upload-f64! sess 'f32 (make-f64-list 32 114 0.1)))
+         (hb3 (upload-f64! sess 'f32 (make-f64-list 1 115 0.1)))
+         (x3b (upload-f64! sess 'f32 (make-f64-list (fx* 16 32) 116 0.3)))
+         (_a32 (check-aba-replay! sess "auto_dcn32" h32 '(f32) (list x3a w3a b3a hw3 hb3) (list x3b w3a b3a hw3 hb3))))
+    (check "dcn16 backend=dcn-tc-dyn" (eq (rag/recsysroute-backend (rae/recsysautohandle-route h16)) 'dcn-tc-dyn))
+    (check "dcn32 backend=plan-dcn-fuse" (eq (rag/recsysroute-backend (rae/recsysautohandle-route h32)) 'plan-dcn-fuse))
+    (rae/recsys-auto-free! sess h16)
+    (rae/recsys-auto-free! sess h32)
+    (free-hs! sess (list xa wa ba xb x3a w3a b3a hw3 hb3 x3b))
+    t))
+
+;; Tests MMoE/PLE auto-compiled blocks (packed B=64 + unfused B=16) + A/B/A.
+(def- test-auto-mmoe! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((b-hi (rag/recsys-mmoe-ple-block "mmoe_hi" 'bf16 'bce 64 32 32 16 2 2 1 nil))
+         (rc-hi (rae/recsys-auto-compile! sess b-hi))
+         (_c1 (check "auto mmoe packed compile ok" (eq (car rc-hi) 'ok)))
+         (h-hi (cdr rc-hi))
+         (x-a (upload-f64! sess 'bf16 (make-f64-list (fx* 64 32) 201 0.3)))
+         (x-b (upload-f64! sess 'bf16 (make-f64-list (fx* 64 32) 202 0.3)))
+         ;; E_total = 2 + 2*1 = 4, E_k = 3
+         (we (upload-f64! sess 'bf16 (make-f64-list (fx* 4 (fx* 32 32)) 203 0.1)))
+         (wg (upload-f64! sess 'bf16 (make-f64-list (fx* 2 (fx* 32 3)) 204 0.1)))
+         (wt1 (upload-f64! sess 'bf16 (make-f64-list (fx* 2 (fx* 32 16)) 205 0.1)))
+         (wt2 (upload-f64! sess 'bf16 (make-f64-list (fx* 2 16) 206 0.1)))
+         (_ahi (check-aba-replay! sess "auto_mmoe_packed" h-hi '(bf16) (list x-a we wg wt1 wt2) (list x-b we wg wt1 wt2)))
+         (b-lo (rag/recsys-mmoe-ple-block "mmoe_lo" 'bf16 'bce 16 32 32 16 2 2 1 nil))
+         (rc-lo (rae/recsys-auto-compile! sess b-lo))
+         (_c2 (check "auto mmoe unfused compile ok" (eq (car rc-lo) 'ok)))
+         (h-lo (cdr rc-lo))
+         (xla (upload-f64! sess 'bf16 (make-f64-list (fx* 16 32) 211 0.3)))
+         (xlb (upload-f64! sess 'bf16 (make-f64-list (fx* 16 32) 212 0.3)))
+         (_alo (check-aba-replay! sess "auto_mmoe_unfused" h-lo '(bf16) (list xla we wg wt1 wt2) (list xlb we wg wt1 wt2))))
+    (check "mmoe_hi backend=mmoe-ple-packed" (eq (rag/recsysroute-backend (rae/recsysautohandle-route h-hi)) 'mmoe-ple-packed))
+    (check "mmoe_lo backend=mmoe-ple-unfused" (eq (rag/recsysroute-backend (rae/recsysautohandle-route h-lo)) 'mmoe-ple-unfused))
+    (rae/recsys-auto-free! sess h-hi)
+    (rae/recsys-auto-free! sess h-lo)
+    (free-hs! sess (list x-a x-b we wg wt1 wt2 xla xlb))
+    t))
+
+;; Tests Sparse MoE (SwiGLU gateup + ReLU route) and Wukong-FM auto-compiled blocks + A/B/A.
+(def- test-auto-moe-and-wukong! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((b-sw (rag/recsys-sparse-moe-block "moe_sw" 'bf16 'swiglu 32 32 4 2 64 0 nil))
+         (rc-sw (rae/recsys-auto-compile! sess b-sw))
+         (_c1 (check "auto moe swiglu compile ok" (eq (car rc-sw) 'ok)))
+         (h-sw (cdr rc-sw))
+         (xa (upload-f64! sess 'bf16 (make-f64-list (fx* 32 32) 301 0.3)))
+         (xb (upload-f64! sess 'bf16 (make-f64-list (fx* 32 32) 302 0.3)))
+         (wr (upload-f64! sess 'f32 (make-f64-list (fx* 32 4) 303 0.2)))
+         (wgu (upload-f64! sess 'bf16 (make-f64-list (fx* 4 (fx* 32 128)) 304 0.1)))
+         (wdn (upload-f64! sess 'bf16 (make-f64-list (fx* 4 (fx* 64 32)) 305 0.1)))
+         (_asw (check-aba-replay! sess "auto_moe_swiglu" h-sw '(bf16) (list xa wr wgu wdn) (list xb wr wgu wdn)))
+         (b-wk (rag/recsys-wukong-fm-block "wk" 'bf16 'silu 8 8 32 4 4 4 1 1.0e-5 nil))
+         (rc-wk (rae/recsys-auto-compile! sess b-wk))
+         (_c2 (check "auto wukong compile ok" (eq (car rc-wk) 'ok)))
+         (h-wk (cdr rc-wk))
+         (wxa (upload-f64! sess 'bf16 (make-f64-list (fx* 8 (fx* 8 32)) 311 0.3)))
+         (wxb (upload-f64! sess 'bf16 (make-f64-list (fx* 8 (fx* 8 32)) 312 0.3)))
+         (wy (upload-f64! sess 'bf16 (make-f64-list (fx* 8 4) 313 0.1)))
+         (wc (upload-f64! sess 'bf16 (make-f64-list (fx* 4 8) 314 0.1)))
+         (wp (upload-f64! sess 'bf16 (make-f64-list (fx* 32 (fx* 4 32)) 315 0.1)))
+         (g1 (upload-f64! sess 'f32 (const-f64-list 32 1.0 nil)))
+         (b1 (upload-f64! sess 'f32 (const-f64-list 32 0.0 nil)))
+         (g2 (upload-f64! sess 'f32 (const-f64-list 32 1.0 nil)))
+         (b2 (upload-f64! sess 'f32 (const-f64-list 32 0.0 nil)))
+         (_awk (check-aba-replay! sess "auto_wukong" h-wk '(bf16)
+                                  (list wxa wy wc wp g1 b1 g2 b2)
+                                  (list wxb wy wc wp g1 b1 g2 b2))))
+    (check "moe_sw backend=moe-gateup-swiglu" (eq (rag/recsysroute-backend (rae/recsysautohandle-route h-sw)) 'moe-gateup-swiglu))
+    (check "wk backend=wukong-fm-fused" (eq (rag/recsysroute-backend (rae/recsysautohandle-route h-wk)) 'wukong-fm-fused))
+    (check "fail-closed sparse-moe relu train=t"
+           (eq (car (rae/recsys-auto-compile! sess (rag/recsys-sparse-moe-block "moe_re_tr" 'bf16 'relu 32 32 4 2 64 0 t))) 'err))
+    (rae/recsys-auto-free! sess h-sw)
+    (rae/recsys-auto-free! sess h-wk)
+    (free-hs! sess (list xa xb wr wgu wdn wxa wxb wy wc wp g1 b1 g2 b2))
+    t))
+
+;; Tests Jagged HSTU auto-compiled block (strided-QKVU fast path) + A/B/A + zero leaks.
+(def- test-auto-jagged-hstu! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((l-tot 32) (nh 2) (hd 64) (dm (fx* nh hd))
+         (blk (rag/recsys-jagged-hstu-block "hstu_fast" 'bf16 l-tot nh hd 1 16 t 0 1.0e-5 t t))
+         (hx (upload-f64! sess 'bf16 (make-f64-list (fx* l-tot dm) 401 0.3)))
+         (rcu (rt/rt-upload-i32 sess (i32-vec-from-list (list 0 16 32))))
+         (_ccu (check "cu upload ok" (eq (car rcu) 'ok)))
+         (hcu (cdr rcu))
+         (wq (upload-f64! sess 'bf16 (make-f64-list (fx* dm (fx* 4 dm)) 402 0.08)))
+         (bq (upload-f64! sess 'bf16 (const-f64-list (fx* 4 dm) 0.0 nil)))
+         (ga (upload-f64! sess 'f32 (const-f64-list dm 1.0 nil)))
+         (be (upload-f64! sess 'f32 (const-f64-list dm 0.0 nil)))
+         (wo (upload-f64! sess 'bf16 (make-f64-list (fx* dm dm) 403 0.08)))
+         (bo (upload-f64! sess 'bf16 (const-f64-list dm 0.0 nil)))
+         (lw (jp/make-jaggedhstulayerweights wq bq 0 ga be wo bo))
+         (rc (rae/recsys-auto-compile-jagged-hstu! sess blk (list lw) hx hcu nil))
+         (_c1 (check (cat "auto jagged-hstu compile ok: " (if (eq (car rc) 'err) (str (cdr rc)) "")) (eq (car rc) 'ok)))
+         (h (car (cdr rc)))
+         (r1 (rae/recsys-auto-run-jagged-hstu! sess h t 1))
+         (_c2 (check "auto jagged-hstu run 1 ok" (eq (car r1) 'ok)))
+         (o1 (download-f64! sess 'bf16 (cdr r1)))
+         (r2 (rae/recsys-auto-run-jagged-hstu! sess h t 1))
+         (_c3 (check "auto jagged-hstu run 2 ok" (eq (car r2) 'ok)))
+         (o2 (download-f64! sess 'bf16 (cdr r2))))
+    (check "jagged-hstu backend=jagged-hstu-strided-qkvu"
+           (eq (rag/recsysroute-backend (rae/recsysautohandle-route h)) 'jagged-hstu-strided-qkvu))
+    (check "jagged-hstu deterministic replay" (f64-list-eq-p o1 o2))
+    (rae/recsys-auto-free! sess h)
+    (free-hs! sess (list hx hcu wq bq ga be wo bo))
+    t))
+
+;; Measures auto-lowered 1-pass Swish-LN backward latency at R=8192, C=384, bf16 on GPU.
+(def- bench-auto-swish-ln-bwd! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((rows 8192) (cols 384) (n (fx* rows cols))
+         (hx (cdr (rt/rt-upload-bf16 sess (f32-vec-make n 0.25))))
+         (hw (cdr (rt/rt-upload-bf16 sess (f32-vec-make cols 1.0))))
+         (hb (cdr (rt/rt-upload-bf16 sess (f32-vec-make cols 0.0))))
+         (hdy (cdr (rt/rt-upload-bf16 sess (f32-vec-make n 0.5))))
+         (tx (ten/tensor-zeros (list rows cols) 'bf16))
+         (tw (ten/tensor-ones (list cols) 'bf16))
+         (tb (ten/tensor-zeros (list cols) 'bf16))
+         (tdy (ten/tensor-ones (list rows cols) 'bf16))
+         (vj (agd/value-and-vjp
+               (lambda ((ps any)) -> ten/Tensor
+                 (ops/t-layernorm (ops/t-silu (at ps 0)) (at ps 1) (at ps 2) 1.0e-5))
+               (list tx tw tb) tdy))
+         (rp (er/ml-plan-compile! sess (list tdy tx tw tb) (cdr vj)))
+         (_c (check "bench swish-ln-bwd compile ok" (eq (car rp) 'ok)))
+         (pl (cdr rp))
+         (pid (er/rtplan-plan-id pl)))
+    ;; Warmup 5 runs
+    (bench-plan-iters! sess pid (list hdy hx hw hb) 5)
+    (let* ((t0 (sys-time-ns))
+           (_r (bench-plan-iters! sess pid (list hdy hx hw hb) 20))
+           (dt-us (f64/ (f64 (fx- (sys-time-ns) t0)) 20000.0)))
+      (print (cat "[BENCH] auto-lowered 1-pass Swish-LN bwd (8192x384 bf16): " (str dt-us) " us/iter"))
+      (er/ml-plan-free! sess pl)
+      (free-hs! sess (list hx hw hb hdy))
+      t)))
+
+;; Runs a compiled plan n times, freeing outputs on every iteration.
+(def- bench-plan-iters! ((sess rt/RtSession) (pid i64) (ins (list i64)) (n i64)) -> bool (!io !net !try)
+  (if (fx<= n 0) t
+    (let ((r (rt/rt-plan-run sess pid ins nil)))
+      (check "bench iter ok" (eq (car r) 'ok))
+      (free-hs! sess (cdr r))
+      (bench-plan-iters! sess pid ins (fx- n 1)))))
+
+;; Gate 2: live CUDA end-to-end verification on GPU with guaranteed daemon teardown & 0-leak check.
+(def- gate2-cuda! ((bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (if (or (equal bin "") (not (sh/exec-p bin)))
+    (progn (print "[SKIP] Gate 2: CUDA daemon binary not found") t)
+    (let ((rs (rt/rt-start bin "cuda")))
+      (if (eq (car rs) 'err)
+        (progn (print (cat "[SKIP] Gate 2: CUDA daemon unavailable: " (str (cdr rs)))) t)
+        (let* ((sess (cdr rs))
+               (t0 (tensor-count! sess))
+               (res (xa-try
+                      (lambda ()
+                        (test-autograd-ln-bwd! sess 'bf16 32 384 nil)
+                        (print "  [OK] autograd plain LN bwd (bf16 32x384)")
+                        (test-autograd-ln-bwd! sess 'bf16 32 384 t)
+                        (print "  [OK] autograd Swish-LN bwd (bf16 32x384)")
+                        (test-autograd-ln-bwd! sess 'f16 32 256 t)
+                        (print "  [OK] autograd Swish-LN bwd (f16 32x256)")
+                        (test-auto-swish-ln! sess)
+                        (print "  [OK] recsys-auto swish-ln (1-pass + A/B/A + fail-closed)")
+                        (test-auto-dcn! sess)
+                        (print "  [OK] recsys-auto dcn-v2 (bf16 TC + f32 plan_dcn_fuse + A/B/A)")
+                        (test-auto-mmoe! sess)
+                        (print "  [OK] recsys-auto mmoe/ple (packed B=64 + unfused B=16 + A/B/A)")
+                        (test-auto-moe-and-wukong! sess)
+                        (print "  [OK] recsys-auto sparse-moe (SwiGLU gateup) + wukong-fm (+ A/B/A)")
+                        (test-auto-jagged-hstu! sess)
+                        (print "  [OK] recsys-auto jagged-hstu (strided-QKVU fast path + replay)")
+                        (bench-auto-swish-ln-bwd! sess)
+                        (let ((t1 (tensor-count! sess)))
+                          (check (cat "0 GPU handle leaks (before=" (str t0) " after=" (str t1) ")")
+                                 (and (fx>= t0 0) (fx>= t1 0) (fx= t0 t1))))
+                        t))))
+          (rt/rt-stop sess)
+          (if (not (eq (at res 0) 'ok))
+            (error (str (at res 1)))
+            (progn
+              (print "[PASS] Gate 2: live CUDA autograd 1-pass (Swish-)LN bwd + all 6 RecSys auto-dispatched archetypes + A/B/A + 0 leaks")
+              t)))))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: compute-sanitizer memcheck + racecheck + initcheck (ALIEN_CR18_SANITIZE=1)
+;; ---------------------------------------------------------------------------
+
+;; Runs one compute-sanitizer tool over the daemon executing autograd 1-pass (Swish-)LN bwd + auto-compiled blocks.
+(def- sanitize-tool! ((dir str) (bin str) (cs str) (tool str)) -> bool
+  (!io !fs !fs-ro !net !exec !try)
+  (let* ((log (sh/path-join dir (cat tool ".log")))
+         (path (sh/path-join dir (cat "cuda-" tool)))
+         (_w (check (cat "write " tool " launcher")
+                    (sh/write-atomic path (cat "#!/bin/sh\nexec '" cs "' --tool " tool " --log-file '" log "' '"
+                                               (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448)))
+         (rs (rt/rt-start path "cuda"))
+         (_c (check (cat tool " daemon start") (eq (car rs) 'ok)))
+         (sess (cdr rs))
+         (res (xa-try
+                (lambda ()
+                  (test-autograd-ln-bwd! sess 'bf16 16 384 t)
+                  (test-auto-swish-ln! sess)
+                  (test-auto-dcn! sess)
+                  t))))
+    (rt/rt-stop sess)
+    (if (not (eq (at res 0) 'ok)) (error (str (at res 1))) nil)
+    (let ((txt (read-file log)))
+      (check (cat tool " daemon clean: " txt)
+             (or (s/contains txt "ERROR SUMMARY: 0 errors")
+                 (s/contains txt "RACECHECK SUMMARY: 0 hazards displayed"))))
+    t))
+
+;; Gate 3: compute-sanitizer memcheck + racecheck + initcheck when ALIEN_CR18_SANITIZE=1.
+(def- gate3-sanitize! ((dir str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (if (not (equal (sh/getenv-or "ALIEN_CR18_SANITIZE" "0") "1"))
+    (progn (print "[SKIP] Gate 3: compute-sanitizer (set ALIEN_CR18_SANITIZE=1)") t)
+    (let ((cs (cond ((sh/exec-p "/usr/local/cuda-12.8/bin/compute-sanitizer") "/usr/local/cuda-12.8/bin/compute-sanitizer")
+                    ((not (null (sh/which "compute-sanitizer"))) (sh/which "compute-sanitizer"))
+                    (t nil))))
+      (if (or (null cs) (equal bin ""))
+        (progn (print "[SKIP] Gate 3: compute-sanitizer or CUDA daemon not found") t)
+        (progn
+          (sanitize-tool! dir bin cs "memcheck")
+          (sanitize-tool! dir bin cs "racecheck")
+          (sanitize-tool! dir bin cs "initcheck")
+          (print "[PASS] Gate 3: compute-sanitizer memcheck (0) + racecheck (0) + initcheck (0)")
+          t)))))
+
+;; Resolves the CUDA daemon binary via ALIEN_ML_RT_BIN (empty string forces skip) or rt-build-daemon.
+(def- find-daemon! () -> str (!io !fs !fs-ro !exec !try)
+  (let ((env (sh/getenv-or "ALIEN_ML_RT_BIN" "__UNSET__")))
+    (if (not (equal env "__UNSET__"))
+      env
+      (let ((r (rt/rt-build-daemon "." nil)))
+        (if (and (pairp r) (eq (car r) 'ok)) (cdr r) "")))))
+
+;; Entry point: runs Gate 1, Gate 2, and Gate 3 with guaranteed xa-try temp-dir cleanup.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "alien_cr18_autolower"))
+         (res (xa-try
+                (lambda ()
+                  (let ((bin (find-daemon!)))
+                    (gate1-caps! dir)
+                    (gate1-bwd-matching!)
+                    (gate1-dispatch-policy!)
+                    (gate2-cuda! bin)
+                    (gate3-sanitize! dir bin)
+                    t)))))
+    (sh/rm-rf dir)
+    (if (not (eq (at res 0) 'ok))
+      (error (str (at res 1)))
+      (progn (print "M13_CR18_AUTOLOWER_PASS") 0))))

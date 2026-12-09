@@ -1,0 +1,455 @@
+;;; lib/ml/recsys_auto_graph.aln -- Pure declarative RecSys model builder & shape-driven auto-dispatch policy.
+;;;
+;;; 100% pure (--caps none, zero !dyn). Provides zero-boilerplate declarative specs for every major
+;;; RecSys block archetype (DCN-V2, Jagged HSTU, Multi-Task MMoE / PLE, Sparse MoE, Wukong-FM, and
+;;; (Swish-)LayerNorm), fail-closed shape/dtype validation, automatic shape-driven backend routing,
+;;; and pure PLAN_CREATE line builders for 16-bit (Swish-)LayerNorm forward & 1-pass backward plans.
+
+(module ml.recsys_auto_graph
+  (import ml.num :as num)
+  (import ml.exec_wire :as ew)
+  (import ml.cuda_dcn_tc_dyn :as dcn)
+  (import ml.plan_dcn_fuse :as pdf)
+  (import ml.plan_jagged_wire :as pw)
+  (import ml.cuda_mmoe_ple_fused :as mp)
+  (import ml.cuda_moe_route_fused :as mr)
+  (import ml.cuda_moe_gateup :as mgu)
+  (import ml.cuda_wukong_fm_fused :as wk)
+  (import ml.cuda_ln_warp :as lw)
+  (import ml.cuda_ln_bwd_warp :as lbw)
+  (export RecSysSwishLnCfg make-recsysswishlncfg recsysswishlncfg-p
+          recsysswishlncfg-dt recsysswishlncfg-rows recsysswishlncfg-cols
+          recsysswishlncfg-eps recsysswishlncfg-pre-silu recsysswishlncfg-bwd
+          RecSysDcnSpec make-recsysdcnspec recsysdcnspec-p
+          recsysdcnspec-dt recsysdcnspec-b recsysdcnspec-d recsysdcnspec-layers
+          recsysdcnspec-train recsysdcnspec-tb recsysdcnspec-bias-dt
+          RecSysBlockSpec make-recsysblockspec recsysblockspec-p
+          recsysblockspec-name recsysblockspec-kind recsysblockspec-cfg recsysblockspec-train
+          RecSysModelSpec make-recsysmodelspec recsysmodelspec-p
+          recsysmodelspec-name recsysmodelspec-arch recsysmodelspec-blocks
+          RecSysRoute make-recsysroute recsysroute-p
+          recsysroute-name recsysroute-kind recsysroute-backend recsysroute-reason
+          recsysroute-cfg recsysroute-train recsysroute-input-keys recsysroute-output-keys
+          recsys-dcn-v2-block recsys-jagged-hstu-block recsys-mmoe-ple-block
+          recsys-sparse-moe-block recsys-wukong-fm-block recsys-swish-ln-block
+          make-recsys-model make-recsys-model-arch
+          recsys-auto-route-block recsys-auto-plan-model
+          recsys-ref-map-from-keys recsys-dcn-tc-cfg-of recsys-dcn-fuse-cfg-of
+          recsys-ln-fwd-plan-build recsys-ln-bwd-plan-build)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Declarative block & model specifications
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pure configuration for a (Swish-)LayerNorm forward or 1-pass backward block.
+  (struct RecSysSwishLnCfg
+    (dt sym)
+    (rows i64)
+    (cols i64)
+    (eps f64)
+    (pre-silu bool)
+    (bwd bool))
+
+  ;; Pure configuration for a DCN-V2 cross stack (auto-routed to TensorCore dyn or strict-FP32 plan_dcn_fuse).
+  (struct RecSysDcnSpec
+    (dt sym)
+    (b i64)
+    (d i64)
+    (layers i64)
+    (train bool)
+    (tb bool)
+    (bias-dt sym))
+
+  ;; One declarative RecSys block inside a model graph.
+  (struct RecSysBlockSpec
+    (name str)
+    (kind sym)
+    (cfg any)
+    (train bool))
+
+  ;; Declarative multi-block RecSys model specification.
+  (struct RecSysModelSpec
+    (name str)
+    (arch str)
+    (blocks (list RecSysBlockSpec)))
+
+  ;; Resolved backend routing decision for one RecSys block.
+  (struct RecSysRoute
+    (name str)
+    (kind sym)
+    (backend sym)
+    (reason str)
+    (cfg any)
+    (train bool)
+    (input-keys (list str))
+    (output-keys (list str)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Idiomatic block & model constructors
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds a declarative DCN-V2 cross-network block spec.
+  (def recsys-dcn-v2-block ((name str) (dt sym) (b i64) (d i64) (layers i64)
+                            (train bool) (tb bool) (bias-dt sym)) -> RecSysBlockSpec
+    (make-recsysblockspec name 'dcn-v2 (make-recsysdcnspec dt b d layers train tb bias-dt) train))
+
+  ;; Builds a declarative Jagged HSTU sequence stack block spec.
+  (def recsys-jagged-hstu-block ((name str) (dt sym) (total-l i64) (num-heads i64) (head-dim i64)
+                                 (num-layers i64) (max-seq-len i64) (causal bool) (pos-bias-len i64)
+                                 (eps f64) (has-qkvu-bias bool) (has-o-bias bool)) -> RecSysBlockSpec
+    (make-recsysblockspec
+      name 'jagged-hstu
+      (pw/make-jaggedhstucfg dt total-l num-heads head-dim num-layers max-seq-len
+                             causal pos-bias-len eps has-qkvu-bias has-o-bias)
+      nil))
+
+  ;; Builds a declarative Multi-Task MMoE / PLE block spec (n-task-exp == 0 for MMoE, >= 1 for PLE).
+  (def recsys-mmoe-ple-block ((name str) (dt sym) (loss-kind sym) (b i64) (in-dim i64) (d-dim i64)
+                              (tw i64) (n-task i64) (n-shared i64) (n-task-exp i64)
+                              (train bool)) -> RecSysBlockSpec
+    (make-recsysblockspec
+      name 'mmoe-ple
+      (mp/make-mmoeplecfg dt loss-kind b in-dim d-dim tw n-task n-shared n-task-exp)
+      train))
+
+  ;; Builds a declarative Sparse MoE block spec (act in {'swiglu, 'relu}).
+  (def recsys-sparse-moe-block ((name str) (dt sym) (act sym) (t-tok i64) (d-dim i64) (n-exp i64)
+                                (top-k i64) (ffn-dim i64) (cap i64) (train bool)) -> RecSysBlockSpec
+    (make-recsysblockspec
+      name 'sparse-moe
+      (mr/make-moeroutecfg dt act t-tok d-dim n-exp top-k ffn-dim cap)
+      train))
+
+  ;; Builds a declarative Wukong-FM (FMB + LCB + LayerNorm residual) block spec.
+  (def recsys-wukong-fm-block ((name str) (dt sym) (act sym) (b-sz i64) (n-tok i64) (d-dim i64)
+                               (k-rank i64) (n-fmb i64) (n-lcb i64) (layers i64) (eps f64)
+                               (train bool)) -> RecSysBlockSpec
+    (make-recsysblockspec
+      name 'wukong-fm
+      (wk/make-wukongcfg dt act b-sz n-tok d-dim k-rank n-fmb n-lcb layers eps)
+      train))
+
+  ;; Builds a declarative (Swish-)LayerNorm forward or 1-pass backward block spec.
+  (def recsys-swish-ln-block ((name str) (dt sym) (rows i64) (cols i64) (eps f64)
+                              (pre-silu bool) (bwd bool)) -> RecSysBlockSpec
+    (make-recsysblockspec
+      name 'swish-ln
+      (make-recsysswishlncfg dt rows cols eps pre-silu bwd)
+      bwd))
+
+  ;; Builds a declarative RecSys model spec targeting sm_80 by default.
+  (def make-recsys-model ((name str) (blocks (list RecSysBlockSpec))) -> RecSysModelSpec
+    (make-recsysmodelspec name "sm_80" blocks))
+
+  ;; Builds a declarative RecSys model spec targeting an explicit CUDA architecture string.
+  (def make-recsys-model-arch ((name str) (arch str) (blocks (list RecSysBlockSpec))) -> RecSysModelSpec
+    (make-recsysmodelspec name arch blocks))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared input-key & DCN config conversion helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Maps ordered input keys (k0 k1 ...) to PLAN_CREATE parameter refs ("p:0" "p:1" ...).
+  (def recsys-ref-map-from-keys ((keys (list str))) -> (map str str)
+    (ref-map-loop keys 0 (map)))
+
+  ;; Tail loop of recsys-ref-map-from-keys.
+  (def- ref-map-loop ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
+    (if (null ks) acc (ref-map-loop (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
+
+  ;; Converts a RecSysDcnSpec to a ml.cuda_dcn_tc_dyn DcnTcDynCfg.
+  (def recsys-dcn-tc-cfg-of ((c RecSysDcnSpec)) -> dcn/DcnTcDynCfg
+    (dcn/make-dcntcdyncfg (recsysdcnspec-b c) (recsysdcnspec-d c) (recsysdcnspec-layers c)
+                          (recsysdcnspec-dt c) (recsysdcnspec-train c)
+                          (recsysdcnspec-tb c) (recsysdcnspec-bias-dt c)))
+
+  ;; Converts a RecSysDcnSpec to a ml.plan_dcn_fuse DcnCfg (for strict-FP32 or small-D fallback).
+  (def recsys-dcn-fuse-cfg-of ((c RecSysDcnSpec)) -> pdf/DcnCfg
+    (let ((dt (recsysdcnspec-dt c)) (bdt (recsysdcnspec-bias-dt c)))
+      (pdf/make-dcncfg dt dt bdt (recsysdcnspec-b c) (recsysdcnspec-d c) (recsysdcnspec-layers c)
+                       (recsysdcnspec-train c) dt (not (recsysdcnspec-tb c)))))
+
+  ;; Generates numbered keys ("w.0" "b.0" ...) for plan_dcn_fuse inputs.
+  (def- dcn-fuse-input-keys ((layers i64) (train bool)) -> (list str)
+    (let ((wb (dcn-fuse-wb-keys 0 layers nil)))
+      (append (cons "x0" wb) (if train (list "head_w" "head_b" "y") (list "head_w" "head_b")))))
+
+  ;; Tail loop building ("w.0" "b.0" ... "w.<L-1>" "b.<L-1>").
+  (def- dcn-fuse-wb-keys ((i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse acc)
+      (dcn-fuse-wb-keys (fx+ i 1) n (cons (cat "b." (str i)) (cons (cat "w." (str i)) acc)))))
+
+  ;; Generates output keys for plan_dcn_fuse.
+  (def- dcn-fuse-output-keys ((layers i64) (train bool)) -> (list str)
+    (if (not train)
+      (list "logits")
+      (append (list "loss" "d_head_w" "d_head_b") (dcn-fuse-dwb-keys 0 layers nil))))
+
+  ;; Tail loop building ("dw.0" "db.0" ...).
+  (def- dcn-fuse-dwb-keys ((i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse acc)
+      (dcn-fuse-dwb-keys (fx+ i 1) n (cons (cat "db." (str i)) (cons (cat "dw." (str i)) acc)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shape-driven automatic backend dispatch policy (fail-closed)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Routes a DCN-V2 block spec to TensorCore dyn (16-bit D >= 128 fast), plan_dcn_fuse (strict FP32),
+  ;; or TensorCore dyn general scalar fallback for odd/small 16-bit shapes.
+  (def- route-dcn-v2 ((name str) (cfg any) (train bool)) -> (pair sym any)
+    (if (not (recsysdcnspec-p cfg))
+      (cons 'err (cat "recsys-auto-route: block " name " requires RecSysDcnSpec"))
+      (let* ((dt (recsysdcnspec-dt cfg))
+             (b (recsysdcnspec-b cfg))
+             (d (recsysdcnspec-d cfg))
+             (layers (recsysdcnspec-layers cfg))
+             (half-p (or (eq dt 'bf16) (eq dt 'f16))))
+        (cond
+          ((not (or half-p (eq dt 'f32)))
+           (cons 'err (cat "recsys-auto-route: dcn-v2 unsupported dtype " (str dt))))
+          ((or (fx<= b 0) (fx<= d 0) (fx<= layers 0))
+           (cons 'err (cat "recsys-auto-route: dcn-v2 requires b, d, layers > 0")))
+          (half-p
+           (let ((tc (recsys-dcn-tc-cfg-of cfg)))
+             (if (not (dcn/dcn-tc-dyn-cfg-ok-p tc))
+               (cons 'err (cat "recsys-auto-route: invalid 16-bit DCN-V2 config for " name))
+               (let ((fast (and (fx>= d 128) (dcn/dcn-tc-dyn-fast-p b d d))))
+                 (cons 'ok
+                       (make-recsysroute
+                         name 'dcn-v2 (if fast 'dcn-tc-dyn 'dcn-tc-dyn-general)
+                         (if fast "16-bit D>=128 TensorCore 4-stage dynamic-SMEM fast path"
+                           "16-bit odd/small D general scalar-fallback DCN-V2 path")
+                         tc train (dcn/dcn-tc-dyn-input-keys tc) (dcn/dcn-tc-dyn-output-keys tc)))))))
+          (t
+           (let* ((fc (recsys-dcn-fuse-cfg-of cfg)) (cerr (pdf/dcn-cfg-error fc)))
+             (if (not (equal cerr ""))
+               (cons 'err (cat "recsys-auto-route: invalid f32 DCN-V2 config for " name ": " cerr))
+               (cons 'ok
+                     (make-recsysroute
+                       name 'dcn-v2 'plan-dcn-fuse
+                       "strict-FP32 cuBLASLt + fused cross/BCE/backward plan"
+                       fc train (dcn-fuse-input-keys layers train) (dcn-fuse-output-keys layers train))))))))))
+
+  ;; Routes a Jagged HSTU block spec to strided-QKVU Flash-HSTU (16-bit D=64 P=0) or split-QKVU fallback.
+  (def- route-jagged-hstu ((name str) (cfg any)) -> (pair sym any)
+    (if (not (pw/jaggedhstucfg-p cfg))
+      (cons 'err (cat "recsys-auto-route: block " name " requires JaggedHstuCfg"))
+      (let ((cerr (pw/jagged-hstu-cfg-error cfg)))
+        (if (not (equal cerr ""))
+          (cons 'err (cat "recsys-auto-route: invalid Jagged HSTU config for " name ": " cerr))
+          (let ((fast (pw/jagged-hstu-fast-p cfg)))
+            (cons 'ok
+                  (make-recsysroute
+                    name 'jagged-hstu (if fast 'jagged-hstu-strided-qkvu 'jagged-hstu-split-qkvu)
+                    (if fast "16-bit D=64 P=0 strided-QKVU Flash-HSTU fast path"
+                      "general 128-bit 4-way split + HSTU_ATTN_FWD safe path")
+                    cfg nil (list "x" "cu_seqlens") (list "out"))))))))
+
+  ;; Routes an MMoE / PLE block spec to packed expert GEMM for high batch (B >= 64) or unfused for low batch.
+  (def- route-mmoe-ple ((name str) (cfg any) (train bool)) -> (pair sym any)
+    (cond
+      ((not (mp/mmoeplecfg-p cfg))
+       (cons 'err (cat "recsys-auto-route: block " name " requires MmoePleCfg")))
+      ((not (mp/mmoe-ple-cfg-ok-p cfg))
+       (cons 'err (cat "recsys-auto-route: invalid MMoE/PLE config for " name)))
+      (t
+       (let* ((packed (fx>= (mp/mmoeplecfg-b cfg) 64))
+              (ik (if train (mp/mmoe-ple-train-input-keys) (mp/mmoe-ple-input-keys)))
+              (ok (if train (mp/mmoe-ple-train-output-keys) (mp/mmoe-ple-output-keys))))
+         (cons 'ok
+               (make-recsysroute
+                 name 'mmoe-ple (if packed 'mmoe-ple-packed 'mmoe-ple-unfused)
+                 (if packed "high-batch B>=64 packed expert GEMM + fused gate-combine"
+                   "low-batch B<64 latency-optimal unfused expert GEMM + fused gate-combine")
+                 cfg train ik ok))))))
+
+  ;; Routes a Sparse MoE block spec to non-transposed W_gate_up SwiGLU fast path or general moe_route_fused.
+  ;; Fails closed when train=t on non-SwiGLU configs (moe_route_fused is forward-only).
+  (def- route-sparse-moe ((name str) (cfg any) (train bool)) -> (pair sym any)
+    (cond
+      ((not (mr/moeroutecfg-p cfg))
+       (cons 'err (cat "recsys-auto-route: block " name " requires MoeRouteCfg")))
+      ((not (mr/moe-cfg-ok-p cfg))
+       (cons 'err (cat "recsys-auto-route: invalid Sparse MoE config for " name)))
+      (t
+       (let ((fast-gu (and (eq (mr/moeroutecfg-act cfg) 'swiglu) (mgu/moe-gu-cfg-ok-p cfg))))
+         (if (and train (not fast-gu))
+           (cons 'err (cat "recsys-auto-route: sparse-moe training requires SwiGLU gateup fast path (got act="
+                           (str (mr/moeroutecfg-act cfg)) " for " name ")"))
+           (let ((ik (if fast-gu (mgu/moe-gateup-input-keys) (mr/moe-route-input-keys)))
+                 (ok (cond
+                       ((and fast-gu train) (mgu/moe-gateup-train-output-keys))
+                       (fast-gu (mgu/moe-gateup-output-keys))
+                       (t (mr/moe-route-output-keys)))))
+             (cons 'ok
+                   (make-recsysroute
+                     name 'sparse-moe (if fast-gu 'moe-gateup-swiglu 'moe-route-fused)
+                     (if fast-gu "SwiGLU non-transposed W_gate_up + 128-thread flat-grid fast path"
+                       "general fused top-K routing + BMM + unpermute safe path")
+                     cfg train ik ok))))))))
+
+  ;; Routes a Wukong-FM block spec to the fused FMB + LCB + LayerNorm residual CUDA-Graph plan.
+  (def- route-wukong-fm ((name str) (cfg any) (train bool)) -> (pair sym any)
+    (cond
+      ((not (wk/wukongcfg-p cfg))
+       (cons 'err (cat "recsys-auto-route: block " name " requires WukongCfg")))
+      ((not (wk/wukong-cfg-ok-p cfg))
+       (cons 'err (cat "recsys-auto-route: invalid Wukong-FM config for " name)))
+      (t
+       (let ((ik (if train (wk/wukong-train-input-keys cfg) (wk/wukong-fwd-input-keys cfg)))
+             (ok (if train (wk/wukong-train-output-keys cfg) (wk/wukong-fwd-output-keys cfg))))
+         (cons 'ok
+               (make-recsysroute
+                 name 'wukong-fm 'wukong-fm-fused
+                 "fused FMB + LCB + LayerNorm residual CUDA-Graph plan"
+                 cfg train ik ok))))))
+
+  ;; Routes a (Swish-)LayerNorm block spec to 1-pass warp backward, 16-bit warp forward, or autograd fallback.
+  (def- route-swish-ln ((name str) (cfg any)) -> (pair sym any)
+    (if (not (recsysswishlncfg-p cfg))
+      (cons 'err (cat "recsys-auto-route: block " name " requires RecSysSwishLnCfg"))
+      (let* ((dt (recsysswishlncfg-dt cfg))
+             (rows (recsysswishlncfg-rows cfg))
+             (cols (recsysswishlncfg-cols cfg))
+             (eps (recsysswishlncfg-eps cfg))
+             (bwd (recsysswishlncfg-bwd cfg)))
+        (cond
+          ((not (or (eq dt 'bf16) (eq dt 'f16) (eq dt 'f32)))
+           (cons 'err (cat "recsys-auto-route: swish-ln unsupported dtype " (str dt))))
+          ((or (fx<= rows 0) (fx<= cols 0) (fx> rows (fx/ 2147483647 cols)))
+           (cons 'err (cat "recsys-auto-route: swish-ln invalid rows/cols for " name)))
+          ((or (not (num/f64-finite-p eps)) (f64< eps 0.0))
+           (cons 'err (cat "recsys-auto-route: swish-ln requires finite eps >= 0 for " name)))
+          ((and bwd (lbw/ln-bwd-pk-ok-p dt cols))
+           (cons 'ok
+                 (make-recsysroute
+                   name 'swish-ln 'ln-bwd-warp-1pass
+                   "1-pass 16-bit warp (Swish-)LayerNorm backward + deterministic dwdb_s2"
+                   cfg t (list "dy" "x" "w") (list "dx" "dw" "db"))))
+          ((and (not bwd) (lw/ln-pk-warp-ok-p dt cols))
+           (cons 'ok
+                 (make-recsysroute
+                   name 'swish-ln 'ln-fwd-warp-16bit
+                   "16-bit warp-per-row (Swish-)LayerNorm forward fast path"
+                   cfg nil (list "x" "w" "b") (list "y"))))
+          ((and (not bwd) (lw/ln-pk-ok-p dt cols) (not (recsysswishlncfg-pre-silu cfg)))
+           (cons 'ok
+                 (make-recsysroute
+                   name 'swish-ln 'ln-fwd-pk-16bit
+                   "16-bit 128-bit packed LayerNorm forward fast path"
+                   cfg nil (list "x" "w" "b") (list "y"))))
+          (t
+           (cons 'ok
+                 (make-recsysroute
+                   name 'swish-ln 'ln-autograd-fallback
+                   "portable ops/t-layernorm + ml.exec_rt auto-lower fallback"
+                   cfg bwd
+                   (if bwd (list "dy" "x" "w") (list "x" "w" "b"))
+                   (if bwd (list "dx" "dw" "db") (list "y")))))))))
+
+  ;; Validates and automatically routes one RecSysBlockSpec to its optimal fused backend.
+  (def recsys-auto-route-block ((blk RecSysBlockSpec)) -> (pair sym any)
+    (let ((name (recsysblockspec-name blk))
+          (kind (recsysblockspec-kind blk))
+          (cfg (recsysblockspec-cfg blk))
+          (train (recsysblockspec-train blk)))
+      (cond
+        ((equal name "") (cons 'err "recsys-auto-route: block name must be non-empty"))
+        ((eq kind 'dcn-v2) (route-dcn-v2 name cfg train))
+        ((eq kind 'jagged-hstu) (route-jagged-hstu name cfg))
+        ((eq kind 'mmoe-ple) (route-mmoe-ple name cfg train))
+        ((eq kind 'sparse-moe) (route-sparse-moe name cfg train))
+        ((eq kind 'wukong-fm) (route-wukong-fm name cfg train))
+        ((eq kind 'swish-ln) (route-swish-ln name cfg))
+        (t (cons 'err (cat "recsys-auto-route: unknown block kind " (str kind)))))))
+
+  ;; Validates and routes every block in a RecSysModelSpec, rejecting empty models or duplicate block names.
+  (def recsys-auto-plan-model ((m RecSysModelSpec)) -> (pair sym any)
+    (let ((arch (recsysmodelspec-arch m)) (bs (recsysmodelspec-blocks m)))
+      (cond
+        ((equal (recsysmodelspec-name m) "")
+         (cons 'err "recsys-auto-plan-model: model name must be non-empty"))
+        ((not (or (equal arch "sm_80") (equal arch "sm_86") (equal arch "sm_89")
+                  (equal arch "sm_90") (equal arch "sm_100")))
+         (cons 'err (cat "recsys-auto-plan-model: unsupported CUDA arch " arch)))
+        ((null bs)
+         (cons 'err "recsys-auto-plan-model: model must contain at least one block"))
+        (t (plan-model-loop bs (map) nil)))))
+
+  ;; Tail loop routing blocks while enforcing unique block names.
+  (def- plan-model-loop ((bs (list RecSysBlockSpec)) (seen (map str bool)) (acc (list RecSysRoute)))
+    -> (pair sym any)
+    (if (null bs)
+      (cons 'ok (reverse acc))
+      (let* ((b (car bs)) (nm (recsysblockspec-name b)))
+        (if (has seen nm)
+          (cons 'err (cat "recsys-auto-plan-model: duplicate block name " nm))
+          (let ((r (recsys-auto-route-block b)))
+            (if (eq (car r) 'err)
+              r
+              (plan-model-loop (cdr bs) (put seen nm t) (cons (cdr r) acc))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure PLAN_CREATE builders for 16-bit (Swish-)LayerNorm forward & 1-pass backward
+  ;; ---------------------------------------------------------------------------
+
+  ;; Formats a PLAN_CREATE KERNEL_LAUNCH line.
+  (def- fmt-klaunch ((kid i64) (g (list i64)) (b (list i64)) (args (list str))) -> str
+    (string-join
+      (append (list "KERNEL_LAUNCH" (str kid)
+                    (str (nth 0 g)) (str (nth 1 g)) (str (nth 2 g))
+                    (str (nth 0 b)) (str (nth 1 b)) (str (nth 2 b))
+                    "0" (str (length args)))
+              args)
+      " "))
+
+  ;; Builds (lines out-regs) for a 16-bit (Swish-)LayerNorm forward PLAN_CREATE body.
+  (def recsys-ln-fwd-plan-build ((cfg RecSysSwishLnCfg) (kid i64) (refs (map str str))) -> (pair (list str) (list i64))
+    (let* ((dt (recsysswishlncfg-dt cfg))
+           (dts (str dt))
+           (rows (recsysswishlncfg-rows cfg))
+           (cols (recsysswishlncfg-cols cfg))
+           (eps (recsysswishlncfg-eps cfg))
+           (g (if (lw/ln-pk-warp-ok-p dt cols) (lw/ln-pk-warp-grid rows) (lw/ln-pk-grid rows)))
+           (alloc-y (cat "ALLOC " dts " " (str (fx* rows cols)) " UNINIT"))
+           (args (list (cat "r:" dts ":" (map-get-or refs "x" "p:0"))
+                       (cat "r:" dts ":" (map-get-or refs "w" "p:1"))
+                       (cat "r:" dts ":" (map-get-or refs "b" "p:2"))
+                       (cat "w:" dts ":r:0")
+                       (cat "s:u32:" (str rows))
+                       (cat "s:u32:" (str cols))
+                       (cat "s:f32:" (cdr (ew/format-fill-scalar 'f32 eps)))))
+           (l1 (fmt-klaunch kid g '(256 1 1) args)))
+      (cons (list alloc-y l1) (list 0))))
+
+  ;; Builds (lines out-regs) for a 1-pass 16-bit (Swish-)LayerNorm backward PLAN_CREATE body.
+  ;; Outputs (dx, dw, db) are all cast to the input dtype dt for parity with ln-autograd-fallback.
+  (def recsys-ln-bwd-plan-build ((cfg RecSysSwishLnCfg) (kid1 i64) (kid2 i64) (refs (map str str)))
+    -> (pair (list str) (list i64))
+    (let* ((dt (recsysswishlncfg-dt cfg))
+           (dts (str dt))
+           (rows (recsysswishlncfg-rows cfg))
+           (cols (recsysswishlncfg-cols cfg))
+           (eps (recsysswishlncfg-eps cfg))
+           (sp (lbw/ln-bwd-pk-splits rows cols))
+           (rps (lbw/ln-bwd-pk-rps rows cols))
+           (l0 (cat "ALLOC " dts " " (str (fx* rows cols)) " UNINIT"))
+           (l1 (cat "ALLOC f32 " (str (fx* sp cols)) " UNINIT"))
+           (l2 (cat "ALLOC f32 " (str (fx* sp cols)) " UNINIT"))
+           (l3 (cat "ALLOC f32 " (str cols) " UNINIT"))
+           (l4 (cat "ALLOC f32 " (str cols) " UNINIT"))
+           (a1 (list (cat "r:" dts ":" (map-get-or refs "dy" "p:0"))
+                     (cat "r:" dts ":" (map-get-or refs "x" "p:1"))
+                     (cat "r:" dts ":" (map-get-or refs "w" "p:2"))
+                     (cat "w:" dts ":r:0")
+                     "w:f32:r:1" "w:f32:r:2"
+                     (cat "s:u32:" (str rows)) (cat "s:u32:" (str cols))
+                     (cat "s:u32:" (str rps))
+                     (cat "s:f32:" (cdr (ew/format-fill-scalar 'f32 eps)))))
+           (k1 (fmt-klaunch kid1 (lbw/ln-bwd-pk-s1-grid rows cols) '(256 1 1) a1))
+           (a2 (list "r:f32:r:1" "r:f32:r:2" "w:f32:r:3" "w:f32:r:4"
+                     (cat "s:u32:" (str cols)) (cat "s:u32:" (str sp))))
+           (k2 (fmt-klaunch kid2 (lbw/ln-bwd-pk-s2-grid cols) '(512 1 1) a2))
+           (c7 (cat "CAST " dts " r:3"))
+           (c8 (cat "CAST " dts " r:4")))
+      (cons (list l0 l1 l2 l3 l4 k1 k2 c7 c8) (list 0 7 8)))))

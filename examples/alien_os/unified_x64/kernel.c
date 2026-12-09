@@ -518,7 +518,10 @@ static void switch_cr3(struct percpu *p, u64 cr3) {
 }
 static void finish_switch(unsigned c, i64 prev, i64 next) {
     fpu_switch(prev, next);
-    if (next >= 0) doms[next].cpu_mask |= 1u << c;
+    if (next >= 0) {
+        doms[next].cpu_mask |= 1u << c;
+        __atomic_or_fetch(&doms[next].loaded_cpu_mask, 1u << c, __ATOMIC_SEQ_CST);
+    }
     switch_cr3(&percpu[c], next >= 0 ? doms[next].cr3 : (u64)(uintptr_t)kernel_pml4);
     __atomic_add_fetch(&percpu[c].cr3_gen, 1, __ATOMIC_RELEASE);
 }

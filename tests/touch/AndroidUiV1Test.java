@@ -148,11 +148,171 @@ public final class AndroidUiV1Test {
             check(host.sendEffectResult(er.effectId, AmProtocol.AM_OK, effs.codeEpoch, "")
                 == AmProtocol.AM_OK, "sendEffectResult");
 
+            /* Wave 20C regression: >64 KiB string payloads in sendNativeEvent / sendEffectResult
+             * must return AM_ERR_INVALID without throwing uncaught IllegalArgumentException. */
+            StringBuilder huge = new StringBuilder(70000);
+            for (int i = 0; i < 70000; i++) huge.append('a');
+            String hugeStr = huge.toString();
+            long curEp = host.getReconciler().getCommittedViewEpoch();
+            check(host.sendNativeEvent(natId, 13L, 5, 0, 0, hugeStr, curEp) == AmProtocol.AM_ERR_INVALID,
+                "sendNativeEvent >64KiB must return AM_ERR_INVALID");
+            check(host.sendEffectResult(er.effectId, AmProtocol.AM_OK, effs.codeEpoch, hugeStr)
+                == AmProtocol.AM_ERR_INVALID, "sendEffectResult >64KiB must return AM_ERR_INVALID");
+            /* Boundary tests for zero-alloc utf8Exceeds & cross-segment surrogate utf8EditExceeds. */
+            StringBuilder bMax = new StringBuilder(AmProtocol.AM_STR_MAX_BYTES);
+            for (int i = 0; i < AmProtocol.AM_STR_MAX_BYTES - 1; i++) bMax.append('a');
+            bMax.append('\uD83D'); /* unpaired high surrogate -> 1 byte '?' in StandardCharsets.UTF_8 -> exact fit! */
+            check(!AmProtocol.utf8Exceeds(bMax, 0, bMax.length(), AmProtocol.AM_STR_MAX_BYTES),
+                "unpaired surrogate at exact AM_STR_MAX_BYTES boundary matches StandardCharsets.UTF_8");
+            StringBuilder bEmoji = new StringBuilder(AmProtocol.AM_STR_MAX_BYTES);
+            for (int i = 0; i < AmProtocol.AM_STR_MAX_BYTES - 4; i++) bEmoji.append('a');
+            bEmoji.append("\uD83D\uDE00"); /* 4 UTF-8 bytes -> exact AM_STR_MAX_BYTES */
+            check(!AmProtocol.utf8EditExceeds(bEmoji, bEmoji.length() - 1, bEmoji.length(),
+                "\uDE00", 0, 1, AmProtocol.AM_STR_MAX_BYTES),
+                "cross-segment surrogate pair edit fits exact AM_STR_MAX_BYTES");
+            check(AmProtocol.utf8EditExceeds(bEmoji, bEmoji.length() - 1, bEmoji.length(),
+                "\uDE00", 0, 1, AmProtocol.AM_STR_MAX_BYTES - 1),
+                "cross-segment surrogate pair edit rejects at AM_STR_MAX_BYTES - 1 (proves 4B carry)");
+            check(AmProtocol.utf8EditExceeds(bEmoji, bEmoji.length(), bEmoji.length(),
+                "x", 0, 1, AmProtocol.AM_STR_MAX_BYTES),
+                "1 byte over AM_STR_MAX_BYTES rejected cleanly");
+
             /* NATIVE_KIND swap should have replaced root node id */
             long nat2 = host.getReconciler().getCommittedRootId();
             check(nat2 != 0L && nat2 != natId, "NATIVE_KIND swap emitted DESTROY+CREATE");
         } finally {
             host.close();
+        }
+
+        /* Build a valid FULL_RESET AMBP patch: CREATE(1, BOX) + SET_FRAME(1, 0,0,100,100) + SET_ROOT(1). */
+        byte[] validResetBp = new byte[20 + 6 + 21 + 5];
+        java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(validResetBp).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(AmProtocol.AM_MAGIC_AMBP).putShort((short) 1).putShort((short) 1)
+          .putInt(2).putInt(1).putInt(3);
+        bb.put((byte) AmProtocol.OP_CREATE).putInt(1).put((byte) AmProtocol.VIEW_BOX);
+        bb.put((byte) AmProtocol.OP_SET_FRAME).putInt(1).putInt(0).putInt(0).putInt(1600).putInt(1600);
+        bb.put((byte) AmProtocol.OP_SET_ROOT).putInt(1);
+
+        /* Wave 20C regression: direct AMBP Pass-2 throw invokes clearAll() with turnInProgress held
+         * (blocking reentrant sendTap with AM_ERR_BUSY and deferring close() until finally). */
+        final AlienTouchHost[] hBox = new AlienTouchHost[1];
+        final int[] reenterRc = new int[] { 999 };
+        final int[] clearCalls = new int[] { 0 };
+        final boolean[] closedDuringCleanup = new boolean[] { true };
+        HeadlessAndroidBackend failingBackend = new HeadlessAndroidBackend();
+        AlienTouchHost h2 = new AlienTouchHost(
+            AmProtocol.CAP_TIMER | AmProtocol.CAP_HAPTIC | AmProtocol.CAP_NATIVE,
+            failingBackend, AlienJniBridge.SLAB_TIER_WIDGET, AmProtocol.PROFILE_UI_V1);
+        hBox[0] = h2;
+        try {
+            check(h2.loadBytecode(ambc) == AmProtocol.AM_OK, "h2 loadBytecode");
+            check(h2.sendViewport(48, 390 * 16, 844 * 16, 59 * 16, 34 * 16) == AmProtocol.AM_OK, "h2 boot");
+            check(h2.getReconciler().getCommittedViewEpoch() == 1L, "h2 seeded epoch 1");
+            /* First mutation in FULL_RESET Pass 2 is createView (clearAll does not call recordMutation). */
+            failingBackend.injectOneShotFailure(0, "simulated Pass-2 createView fault");
+            failingBackend.setOnClearAllHook(new Runnable() {
+                @Override
+                public void run() {
+                    /* First clearAll is FULL_RESET preamble; install cleanup hook on the failure clearAll! */
+                    failingBackend.setOnClearAllHook(new Runnable() {
+                        @Override
+                        public void run() {
+                            clearCalls[0]++;
+                            reenterRc[0] = hBox[0].sendTap(1L, 1L, 1L);
+                            hBox[0].close();
+                            closedDuringCleanup[0] = hBox[0].isClosed();
+                        }
+                    });
+                }
+            });
+            int drc = h2.applyDirectAmbpGated(validResetBp);
+            check(drc == AmProtocol.AM_ERR_INVALID, "direct AMBP Pass-2 throw returns AM_ERR_INVALID");
+            check(clearCalls[0] == 1, "Pass-2 failure ran backend.clearAll()");
+            check(reenterRc[0] == AmProtocol.AM_ERR_BUSY, "reentrant sendTap during cleanup returned AM_ERR_BUSY");
+            check(!closedDuringCleanup[0], "reentrant close() stayed deferred while turnInProgress held");
+            check(h2.isClosed(), "deferred close() completed cleanly in finally");
+        } finally {
+            if (!h2.isClosed()) h2.close();
+        }
+
+        /* Wave 20C triple-fault & Error precedence regressions:
+         * (a) onCandidateAborted() Error beats clearAll() Error (both still run, shadow resets 1 -> 0).
+         * (b) original apply Error beats both onCandidateAborted() and clearAll() failures. */
+        final HeadlessAndroidBackend dblFailBackend = new HeadlessAndroidBackend();
+        final Error abortErr = new AssertionError("abort fatal error");
+        final Error clearErr = new AssertionError("clear fatal error");
+        final int[] clearRan = new int[] { 0 };
+        AlienTouchHost h3 = new AlienTouchHost(
+            AmProtocol.CAP_TIMER | AmProtocol.CAP_HAPTIC | AmProtocol.CAP_NATIVE,
+            dblFailBackend, AlienJniBridge.SLAB_TIER_WIDGET, AmProtocol.PROFILE_UI_V1);
+        try {
+            check(h3.loadBytecode(ambc) == AmProtocol.AM_OK, "h3 loadBytecode");
+            check(h3.sendViewport(48, 390 * 16, 844 * 16, 59 * 16, 34 * 16) == AmProtocol.AM_OK, "h3 boot");
+            check(h3.getReconciler().getCommittedViewEpoch() == 1L, "h3 seeded epoch 1");
+            dblFailBackend.injectOneShotFailure(0, "Pass-2 createView fault");
+            dblFailBackend.setOnCandidateAbortedHook(new Runnable() {
+                @Override public void run() { throw abortErr; }
+            });
+            dblFailBackend.setOnClearAllHook(new Runnable() {
+                @Override
+                public void run() {
+                    dblFailBackend.setOnClearAllHook(new Runnable() {
+                        @Override public void run() { clearRan[0]++; throw clearErr; }
+                    });
+                }
+            });
+            Throwable caught = null;
+            try { h3.applyDirectAmbpGated(validResetBp); } catch (Throwable ex) { caught = ex; }
+            check(clearRan[0] == 1, "clearAll still ran after onCandidateAborted threw");
+            check(caught == abortErr, "abort Error wins over clear Error and apply RuntimeException");
+            check(caught.getSuppressed().length == 2
+                && "Pass-2 createView fault".equals(caught.getSuppressed()[0].getMessage())
+                && caught.getSuppressed()[1] == clearErr,
+                "Pass-2 cause and clear Error both attached as suppressed");
+            check(h3.getReconciler().getCommittedViewEpoch() == 0L,
+                "shadow reset ran in finally (1 -> 0) even after cleanup threw");
+            /* Incremental patch (flags=0, epoch=1, seq=2) must be rejected; fresh FULL_RESET (epoch=3, seq=1) succeeds! */
+            byte[] incBp = new byte[20];
+            java.nio.ByteBuffer ib = java.nio.ByteBuffer.wrap(incBp).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            ib.putInt(AmProtocol.AM_MAGIC_AMBP).putShort((short) 1).putShort((short) 0)
+              .putInt(1).putInt(2).putInt(0);
+            check(h3.applyDirectAmbpGated(incBp) == AmProtocol.AM_ERR_INVALID,
+                "incremental patch rejected after double-fault shadow reset");
+            byte[] recoverBp = validResetBp.clone();
+            java.nio.ByteBuffer.wrap(recoverBp).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(8, 3);
+            check(h3.applyDirectAmbpGated(recoverBp) == AmProtocol.AM_OK,
+                "FULL_RESET succeeds cleanly after double-fault shadow reset");
+            check(h3.getReconciler().getCommittedViewEpoch() == 3L, "recovered to epoch 3");
+
+            /* (b) Original apply Error escapes even when both onCandidateAborted and clearAll throw RuntimeExceptions. */
+            final Error applyErr = new AssertionError("original Pass-2 Error");
+            final RuntimeException abRt = new IllegalStateException("abort runtime");
+            final RuntimeException clRt = new IllegalStateException("clear runtime");
+            dblFailBackend.setOnNextMutationHook(new Runnable() {
+                @Override public void run() { throw applyErr; }
+            });
+            dblFailBackend.setOnCandidateAbortedHook(new Runnable() {
+                @Override public void run() { throw abRt; }
+            });
+            dblFailBackend.setOnClearAllHook(new Runnable() {
+                @Override
+                public void run() {
+                    dblFailBackend.setOnClearAllHook(new Runnable() {
+                        @Override public void run() { throw clRt; }
+                    });
+                }
+            });
+            byte[] ep4Bp = validResetBp.clone();
+            java.nio.ByteBuffer.wrap(ep4Bp).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(8, 4);
+            Throwable caught2 = null;
+            try { h3.applyDirectAmbpGated(ep4Bp); } catch (Throwable ex) { caught2 = ex; }
+            check(caught2 == applyErr, "original apply Error escapes unmasked");
+            check(caught2.getSuppressed().length == 2
+                && caught2.getSuppressed()[0] == abRt && caught2.getSuppressed()[1] == clRt,
+                "both cleanup RuntimeExceptions suppressed on original apply Error");
+            check(h3.getReconciler().getCommittedViewEpoch() == 0L, "shadow reset 3 -> 0 after apply Error");
+        } finally {
+            if (!h3.isClosed()) h3.close();
         }
     }
 

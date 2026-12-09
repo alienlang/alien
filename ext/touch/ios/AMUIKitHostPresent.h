@@ -99,7 +99,8 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
                       uint32_t ep) {
   AMUIKitViewController *vc = VC(c);
   NSUInteger oldNavCount = vc.modalViews.count;
-  UIView *prevTop = oldNavCount > 0 ? vc.modalViews.lastObject : nil;
+  id lastModal = oldNavCount > 0 ? vc.modalViews.lastObject : nil;
+  UIView *prevTop = [lastModal isKindOfClass:UIView.class] ? (UIView *)lastModal : nil;
   uint8_t prevTopTx = prevTop ? (uint8_t)prevTop.tag : 0;
   NSArray<NSNumber *> *oldIds = [vc.modalScreenIds copy];
   BOOL samePrefix = (depth >= oldNavCount && oldNavCount > 0);
@@ -122,7 +123,8 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
       for (uint32_t i = (uint32_t)oldNavCount; i < depth; i++) {
         AMUIKitNode *n = N(vc, es[i].root_node_id);
         if (!n) return AM_ERR_INVALID;
-        UIView *underlay = vc.modalViews.count > 0 ? vc.modalViews.lastObject : vc.rootNodeView;
+        id pushUnderObj = vc.modalViews.count > 0 ? vc.modalViews.lastObject : nil;
+        UIView *underlay = [pushUnderObj isKindOfClass:UIView.class] ? (UIView *)pushUnderObj : vc.rootNodeView;
         UIView *overlay = [[UIView alloc] initWithFrame:vc.view.bounds];
         overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         overlay.accessibilityViewIsModal = (i + 1U == depth);
@@ -152,7 +154,10 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
         animateNavPush(overlay, underlay, n.navTransition, vc.view.bounds.size.width);
       }
       for (NSUInteger i = 0; i < vc.modalViews.count; i++) {
-        vc.modalViews[i].accessibilityViewIsModal = (i + 1U == vc.modalViews.count);
+        id mv = vc.modalViews[i];
+        if ([mv isKindOfClass:UIView.class]) {
+          ((UIView *)mv).accessibilityViewIsModal = (i + 1U == vc.modalViews.count);
+        }
       }
       return AM_OK;
     }
@@ -168,14 +173,18 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
     }
   }
   if (isNavPop && prevTop) {
-    UIView *underlay = depth > 0 ? vc.modalViews[depth - 1] : vc.rootNodeView;
+    id popUnderObj = depth > 0 ? vc.modalViews[depth - 1] : nil;
+    UIView *underlay = [popUnderObj isKindOfClass:UIView.class] ? (UIView *)popUnderObj : vc.rootNodeView;
     animateNavPop(vc.view, prevTop, underlay, prevTopTx, vc.view.bounds.size.width);
     while (vc.modalViews.count > depth) {
-      [vc.modalViews.lastObject removeFromSuperview];
+      id topObj = vc.modalViews.lastObject;
+      if ([topObj isKindOfClass:UIView.class]) [(UIView *)topObj removeFromSuperview];
       [vc.modalViews removeLastObject];
       [vc.modalScreenIds removeLastObject];
     }
-    if (vc.modalViews.count > 0) vc.modalViews.lastObject.accessibilityViewIsModal = YES;
+    if (vc.modalViews.count > 0 && [vc.modalViews.lastObject isKindOfClass:UIView.class]) {
+      ((UIView *)vc.modalViews.lastObject).accessibilityViewIsModal = YES;
+    }
     return AM_OK;
   }
 
@@ -183,8 +192,9 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
     if (sc.presentingViewController) [sc dismissViewControllerAnimated:NO completion:nil];
   }
   [vc.presentedSheets removeAllObjects];
-  for (UIView *v in vc.modalViews)
-    [v removeFromSuperview];
+  for (id v in vc.modalViews) {
+    if ([v isKindOfClass:UIView.class]) [(UIView *)v removeFromSuperview];
+  }
   [vc.modalViews removeAllObjects];
   [vc.modalScreenIds removeAllObjects];
   if (vc.rootNodeView) vc.rootNodeView.transform = CGAffineTransformIdentity;
@@ -224,7 +234,8 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
         [overlay addSubview:bar];
       }
       if (oldNavCount == 0 && i + 1U == depth) {
-        UIView *underlay = i > 0 ? vc.modalViews.lastObject : vc.rootNodeView;
+        id prevObj = (i > 0 && vc.modalViews.count > 0) ? vc.modalViews.lastObject : nil;
+        UIView *underlay = [prevObj isKindOfClass:UIView.class] ? (UIView *)prevObj : vc.rootNodeView;
         animateNavPush(overlay, underlay, n.navTransition, vc.view.bounds.size.width);
       }
     } else if (es[i].pres_kind == AM_PRES_SHEET) {
@@ -276,6 +287,7 @@ static int ui_present(void *c, const AmIosPresentation *es, uint8_t depth,
           while (presenter.presentedViewController) presenter = presenter.presentedViewController;
           [presenter presentViewController:sc animated:YES completion:nil];
           [vc.presentedSheets addObject:sc];
+          [vc.modalViews addObject:(UIView *)[NSNull null]];
           [vc.modalScreenIds addObject:@(es[i].screen_id)];
           continue;
         }
