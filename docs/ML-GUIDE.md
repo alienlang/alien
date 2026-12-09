@@ -309,13 +309,26 @@ Starting from identical shared `.safetensors` weights (`tests/ml/fixtures/m4_ini
 
 <details><summary>5-step PyTorch vs Alien-ML f32 loss parity table</summary>
 
-| Step | PyTorch `f32` Loss | Alien-ML Loss | Absolute Delta |
-| :--- | :---: | :---: | :---: |
-| Step 1 | `2.740647315979004` | `2.740647315979004` | `0.00e+00` |
-| Step 2 | `3.0036325454711914` | `3.0036323070526123` | `2.38e-07` |
-| Step 3 | `2.885014295578003` | `2.885014057159424` | `2.38e-07` |
-| Step 4 | `2.8071537017822266` | `2.8071539402008057` | `2.38e-07` |
-| Step 5 | `2.765260696411133` | `2.765260934829712` | `2.38e-07` |
+- **Step 1:**
+  - **PyTorch `f32` Loss:** `2.740647315979004`
+  - **Alien-ML Loss:** `2.740647315979004`
+  - **Absolute Delta:** `0.00e+00`
+- **Step 2:**
+  - **PyTorch `f32` Loss:** `3.0036325454711914`
+  - **Alien-ML Loss:** `3.0036323070526123`
+  - **Absolute Delta:** `2.38e-07`
+- **Step 3:**
+  - **PyTorch `f32` Loss:** `2.885014295578003`
+  - **Alien-ML Loss:** `2.885014057159424`
+  - **Absolute Delta:** `2.38e-07`
+- **Step 4:**
+  - **PyTorch `f32` Loss:** `2.8071537017822266`
+  - **Alien-ML Loss:** `2.8071539402008057`
+  - **Absolute Delta:** `2.38e-07`
+- **Step 5:**
+  - **PyTorch `f32` Loss:** `2.765260696411133`
+  - **Alien-ML Loss:** `2.765260934829712`
+  - **Absolute Delta:** `2.38e-07`
 
 </details>
 
@@ -1297,14 +1310,66 @@ Alien-ML loads llama.cpp's GGUF files directly and keeps their exact block-quant
 <details>
 <summary>Full GGUF Q8_0 / Q4_0 vs. llama.cpp benchmark table (1, 8, 16 threads)</summary>
 
-| Weights | Threads | Alien decode tok/s | llama.cpp decode tok/s | Decode | Alien prefill tok/s | llama.cpp prefill tok/s | Prefill | Alien RSS MiB | llama.cpp RSS MiB |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Q8_0 | 1 | 26.2 | 17.5 | 1.50x | 210 | 49.2 | 4.27x | 1,335 | 1,353 |
-| Q8_0 | 8 | 104.7 | 89.4 | 1.17x | 1,119 | 354 | 3.16x | 1,330 | 1,349 |
-| Q8_0 | 16 | 130.0 | 114.9 | 1.13x | 2,012 | 653 | 3.08x | 1,330 | 1,346 |
-| Q4_0 | 1 | 42.8 | 30.1 | 1.42x | 219 | 104 | 2.11x | 740 | 1,419 |
-| Q4_0 | 8 | 157.7 | 134.1 | 1.18x | 1,236 | 639 | 1.93x | 736 | 1,419 |
-| Q4_0 | 16 | 192.9 | 178.8 | 1.08x | 2,170 | 1,117 | 1.94x | 736 | 1,419 |
+- **Q8_0:**
+  - **Threads:** 1
+  - **Alien decode tok/s:** 26.2
+  - **llama.cpp decode tok/s:** 17.5
+  - **Decode:** 1.50x
+  - **Alien prefill tok/s:** 210
+  - **llama.cpp prefill tok/s:** 49.2
+  - **Prefill:** 4.27x
+  - **Alien RSS MiB:** 1,335
+  - **llama.cpp RSS MiB:** 1,353
+- **Q8_0:**
+  - **Threads:** 8
+  - **Alien decode tok/s:** 104.7
+  - **llama.cpp decode tok/s:** 89.4
+  - **Decode:** 1.17x
+  - **Alien prefill tok/s:** 1,119
+  - **llama.cpp prefill tok/s:** 354
+  - **Prefill:** 3.16x
+  - **Alien RSS MiB:** 1,330
+  - **llama.cpp RSS MiB:** 1,349
+- **Q8_0:**
+  - **Threads:** 16
+  - **Alien decode tok/s:** 130.0
+  - **llama.cpp decode tok/s:** 114.9
+  - **Decode:** 1.13x
+  - **Alien prefill tok/s:** 2,012
+  - **llama.cpp prefill tok/s:** 653
+  - **Prefill:** 3.08x
+  - **Alien RSS MiB:** 1,330
+  - **llama.cpp RSS MiB:** 1,346
+- **Q4_0:**
+  - **Threads:** 1
+  - **Alien decode tok/s:** 42.8
+  - **llama.cpp decode tok/s:** 30.1
+  - **Decode:** 1.42x
+  - **Alien prefill tok/s:** 219
+  - **llama.cpp prefill tok/s:** 104
+  - **Prefill:** 2.11x
+  - **Alien RSS MiB:** 740
+  - **llama.cpp RSS MiB:** 1,419
+- **Q4_0:**
+  - **Threads:** 8
+  - **Alien decode tok/s:** 157.7
+  - **llama.cpp decode tok/s:** 134.1
+  - **Decode:** 1.18x
+  - **Alien prefill tok/s:** 1,236
+  - **llama.cpp prefill tok/s:** 639
+  - **Prefill:** 1.93x
+  - **Alien RSS MiB:** 736
+  - **llama.cpp RSS MiB:** 1,419
+- **Q4_0:**
+  - **Threads:** 16
+  - **Alien decode tok/s:** 192.9
+  - **llama.cpp decode tok/s:** 178.8
+  - **Decode:** 1.08x
+  - **Alien prefill tok/s:** 2,170
+  - **llama.cpp prefill tok/s:** 1,117
+  - **Prefill:** 1.94x
+  - **Alien RSS MiB:** 736
+  - **llama.cpp RSS MiB:** 1,419
 
 </details>
 
@@ -1618,31 +1683,93 @@ Memory columns below report two different metrics: Alien-ML `peak_bytes` is the 
 <!-- BENCH:ML_BENCH_TABLE:START -->
 #### Alien-ML vs. PyTorch (`2.15.0+cpu`) (CPU Training, Fusion & Graph Compilation)
 
-| Workload | **Alien-ML** | PyTorch (`2.15.0+cpu`) | Comparison | Alien-ML tensor-pool peak | PyTorch process RSS |
-|---|---:|---:|---:|---:|---:|
-| `gemm_f32_256` (single) | **0.033 ms (1024 GF/s)** | 0.080 ms (417 GF/s) | **2.45x faster single** | 6.00 MiB | 240.9 MiB |
-| `gemm_f32_256` (batch-8) | **0.201 ms (1338 GF/s)** | 0.464 ms (578 GF/s) | **2.31x faster batch-8** | 6.00 MiB | 240.9 MiB |
-| `fused_rmsnorm_gelu_block` (eager, unfused) | **0.054 ms** | 0.110 ms | **2.05x faster eager** | 0.44 MiB | 409.0 MiB |
-| `fused_rmsnorm_gelu_block` (fused) | **0.014 ms** (29 -> 1 launches) | 0.030 ms | **2.19x faster fused** | 0.44 MiB | 409.0 MiB |
-| `fused_rmsnorm_gelu_block` (graph compile) | **0.117 ms** | 1,711 ms | **14,590x faster** | 0.44 MiB | 409.0 MiB |
-| `cold_compile_plan` (1st) | **0.086 ms** | 59.6 ms | **695x faster** | 0 B | 414.3 MiB |
-| `cold_compile_plan` (median) | **0.031 ms** | 52.8 ms | **1,686x faster** | 0 B | 414.3 MiB |
-| `gpt2_kv_decode` (16 tok) | **0.098 ms/tok (10,154 tok/s)** | 0.275 ms/tok (3,634 tok/s) | **2.79x faster** (1.57x vs recompute) | 0.51 MiB | 409.0 MiB |
-| `minigpt_step_small` (64 tok/step) | **1.45 ms (44,078 tok/s)** | 4.37 ms (14,635 tok/s) | **3.01x faster** | 2.63 MiB | 320.4 MiB |
+- **`gemm_f32_256` (single):**
+  - **Alien-ML:** **0.033 ms (1024 GF/s)**
+  - **PyTorch (`2.15.0+cpu`):** 0.080 ms (417 GF/s)
+  - **Comparison:** **2.45x faster single**
+  - **Alien-ML tensor-pool peak:** 6.00 MiB
+  - **PyTorch process RSS:** 240.9 MiB
+- **`gemm_f32_256` (batch-8):**
+  - **Alien-ML:** **0.201 ms (1338 GF/s)**
+  - **PyTorch (`2.15.0+cpu`):** 0.464 ms (578 GF/s)
+  - **Comparison:** **2.31x faster batch-8**
+  - **Alien-ML tensor-pool peak:** 6.00 MiB
+  - **PyTorch process RSS:** 240.9 MiB
+- **`fused_rmsnorm_gelu_block` (eager, unfused):**
+  - **Alien-ML:** **0.054 ms**
+  - **PyTorch (`2.15.0+cpu`):** 0.110 ms
+  - **Comparison:** **2.05x faster eager**
+  - **Alien-ML tensor-pool peak:** 0.44 MiB
+  - **PyTorch process RSS:** 409.0 MiB
+- **`fused_rmsnorm_gelu_block` (fused):**
+  - **Alien-ML:** **0.014 ms** (29 -> 1 launches)
+  - **PyTorch (`2.15.0+cpu`):** 0.030 ms
+  - **Comparison:** **2.19x faster fused**
+  - **Alien-ML tensor-pool peak:** 0.44 MiB
+  - **PyTorch process RSS:** 409.0 MiB
+- **`fused_rmsnorm_gelu_block` (graph compile):**
+  - **Alien-ML:** **0.117 ms**
+  - **PyTorch (`2.15.0+cpu`):** 1,711 ms
+  - **Comparison:** **14,590x faster**
+  - **Alien-ML tensor-pool peak:** 0.44 MiB
+  - **PyTorch process RSS:** 409.0 MiB
+- **`cold_compile_plan` (1st):**
+  - **Alien-ML:** **0.086 ms**
+  - **PyTorch (`2.15.0+cpu`):** 59.6 ms
+  - **Comparison:** **695x faster**
+  - **Alien-ML tensor-pool peak:** 0 B
+  - **PyTorch process RSS:** 414.3 MiB
+- **`cold_compile_plan` (median):**
+  - **Alien-ML:** **0.031 ms**
+  - **PyTorch (`2.15.0+cpu`):** 52.8 ms
+  - **Comparison:** **1,686x faster**
+  - **Alien-ML tensor-pool peak:** 0 B
+  - **PyTorch process RSS:** 414.3 MiB
+- **`gpt2_kv_decode` (16 tok):**
+  - **Alien-ML:** **0.098 ms/tok (10,154 tok/s)**
+  - **PyTorch (`2.15.0+cpu`):** 0.275 ms/tok (3,634 tok/s)
+  - **Comparison:** **2.79x faster** (1.57x vs recompute)
+  - **Alien-ML tensor-pool peak:** 0.51 MiB
+  - **PyTorch process RSS:** 409.0 MiB
+- **`minigpt_step_small` (64 tok/step):**
+  - **Alien-ML:** **1.45 ms (44,078 tok/s)**
+  - **PyTorch (`2.15.0+cpu`):** 4.37 ms (14,635 tok/s)
+  - **Comparison:** **3.01x faster**
+  - **Alien-ML tensor-pool peak:** 2.63 MiB
+  - **PyTorch process RSS:** 320.4 MiB
 
 *Memory note: `Alien-ML tensor-pool peak` measures the daemon tensor-pool allocator peak, while `PyTorch process RSS` measures full-process `ru_maxrss`; they measure different quantities and are not a like-for-like comparison.*
 
 #### Alien-ML Quantized Inference, Radix Prefix Cache & CoW Fork (`llama`, 2L / `d=128`)
 
-| Inference Mode / Feature | Metric | Storage / Speedup | Notes |
-|---|---|---:|---|
-| FP32 | 0.14 ms TTFT / 0.03 ms TPOT (29,215 tok/s) | 1,152 KiB (1.00x) | Baseline weights |
-| Q8_0 | 0.16 ms TTFT / 0.03 ms TPOT (36,326 tok/s) | 296 KiB (3.89x) | 74% smaller linear weights |
-| Q8_VNNI | 0.11 ms TTFT / 0.02 ms TPOT (**45,320 tok/s**) | 296 KiB (3.89x) | AVX-512 VNNI int8 path |
-| **Q4_G32** | 0.15 ms TTFT / 0.03 ms TPOT (33,845 tok/s) | **180 KiB (6.40x)** | 84% smaller linear weights |
-| **Radix Prefix Cache** (32-tok prefix) | 0.62 ms cold -> **0.08 ms** warm TTFT | **8.12x faster** | 88% lower warm TTFT |
-| **CoW Fork Rollouts** (4x8 tok, 23 shared) | 1.51 ms indep -> **1.08 ms** fork | **1.39x faster** | Copy-on-write KV sharing |
-| Speculative Decode (Q4 draft `k=4` -> FP32) | 1.27 ms vs **0.76 ms** FP32 ref (12 tok) | 0.60x | Exact speculative-decode parity verified |
+- **FP32:**
+  - **Metric:** 0.14 ms TTFT / 0.03 ms TPOT (29,215 tok/s)
+  - **Storage / Speedup:** 1,152 KiB (1.00x)
+  - **Notes:** Baseline weights
+- **Q8_0:**
+  - **Metric:** 0.16 ms TTFT / 0.03 ms TPOT (36,326 tok/s)
+  - **Storage / Speedup:** 296 KiB (3.89x)
+  - **Notes:** 74% smaller linear weights
+- **Q8_VNNI:**
+  - **Metric:** 0.11 ms TTFT / 0.02 ms TPOT (**45,320 tok/s**)
+  - **Storage / Speedup:** 296 KiB (3.89x)
+  - **Notes:** AVX-512 VNNI int8 path
+- **Q4_G32:**
+  - **Metric:** 0.15 ms TTFT / 0.03 ms TPOT (33,845 tok/s)
+  - **Storage / Speedup:** **180 KiB (6.40x)**
+  - **Notes:** 84% smaller linear weights
+- **Radix Prefix Cache (32-tok prefix):**
+  - **Metric:** 0.62 ms cold -> **0.08 ms** warm TTFT
+  - **Storage / Speedup:** **8.12x faster**
+  - **Notes:** 88% lower warm TTFT
+- **CoW Fork Rollouts (4x8 tok, 23 shared):**
+  - **Metric:** 1.51 ms indep -> **1.08 ms** fork
+  - **Storage / Speedup:** **1.39x faster**
+  - **Notes:** Copy-on-write KV sharing
+- **Speculative Decode (Q4 draft `k=4` -> FP32):**
+  - **Metric:** 1.27 ms vs **0.76 ms** FP32 ref (12 tok)
+  - **Storage / Speedup:** 0.60x
+  - **Notes:** Exact speculative-decode parity verified
 
 *Host: `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, commit `6c67009c2`); peak inference tensor pool: `6.94 MiB`; active handles after all benchmarks: `0` (0 leaks).*
 <!-- BENCH:ML_BENCH_TABLE:END -->
@@ -1904,22 +2031,20 @@ and benchmark: `bench/ml/w7/bench_allreduce_hostred_8gpu.aln`.
 
 Calling `(rt/rt-info sess)` queries the daemon's `INFO` RPC. It returns `(ok . fields)` with string keys and values, or `(err . message)` if the RPC fails:
 
-| `INFO` Field | Meaning & What to Check on Live Silicon |
-| :--- | :--- |
-| `backend` | `"cuda"` when initialized on GPU (`"cpu"` on host fallback) |
-| `device_id` / `device_name` | Active CUDA device ordinal and sanitized GPU model name (e.g. `NVIDIA_A100-SXM4-80GB`) |
-| `sm_arch` | Detected compute capability target used for PTX emission (e.g. `sm_80`, `sm_90`) |
-| `cublas` | `1` when `libcublas.so.*` loaded and bound to the session stream (`0` if disabled via `ALIEN_ML_NO_CUBLAS=1`) |
-| `cublas_calls` | Total `GEMM`/`BMM` dispatches executed through `cuBLAS` |
-| `cuda_launches` | Total PTX `cuLaunchKernel` dispatches on the session's async stream |
-| `cuda_syncs` | Explicit stream synchronizations (keep low: batched ops run asynchronously on one stream) |
-| `cuda_allocs` / `cuda_reuses` | Raw `cuMemAlloc` count vs. stream-event-safe pool hits (`cuda_reuses` should dominate after step 1) |
-| `pool_bytes` / `active_bytes` / `peak_bytes` | Cached pool bytes, currently live tensor bytes, and high-water mark (resettable via `RESET_PEAK`) |
-| `last_batch_ms` | GPU event-timed duration (ms) of the most recent `BATCH_RUN` execution |
-| `vram_free` / `vram_total` | Live CUDA device free and total VRAM bytes (`cuMemGetInfo_v2`, outside graph capture) |
-| `capturing` / `live_graphs` | `1` during active CUDA Graph capture, and count of currently instantiated live CUDA Graphs |
-| `deterministic` / `cublas_workspaces` | `1` when fixed-order deterministic RecSys backward is active (`ALIEN_ML_DETERMINISTIC=1` / `SET_DETERMINISTIC`), plus attached persistent per-stream 32 MiB cuBLAS workspaces |
-| `active_handles` | Live tensor handle count (must return to `0` after `with-ml-epoch` or clean shutdown) |
+- **`backend`:** `"cuda"` when initialized on GPU (`"cpu"` on host fallback)
+- **`device_id` / `device_name`:** Active CUDA device ordinal and sanitized GPU model name (e.g. `NVIDIA_A100-SXM4-80GB`)
+- **`sm_arch`:** Detected compute capability target used for PTX emission (e.g. `sm_80`, `sm_90`)
+- **`cublas`:** `1` when `libcublas.so.*` loaded and bound to the session stream (`0` if disabled via `ALIEN_ML_NO_CUBLAS=1`)
+- **`cublas_calls`:** Total `GEMM`/`BMM` dispatches executed through `cuBLAS`
+- **`cuda_launches`:** Total PTX `cuLaunchKernel` dispatches on the session's async stream
+- **`cuda_syncs`:** Explicit stream synchronizations (keep low: batched ops run asynchronously on one stream)
+- **`cuda_allocs` / `cuda_reuses`:** Raw `cuMemAlloc` count vs. stream-event-safe pool hits (`cuda_reuses` should dominate after step 1)
+- **`pool_bytes` / `active_bytes` / `peak_bytes`:** Cached pool bytes, currently live tensor bytes, and high-water mark (resettable via `RESET_PEAK`)
+- **`last_batch_ms`:** GPU event-timed duration (ms) of the most recent `BATCH_RUN` execution
+- **`vram_free` / `vram_total`:** Live CUDA device free and total VRAM bytes (`cuMemGetInfo_v2`, outside graph capture)
+- **`capturing` / `live_graphs`:** `1` during active CUDA Graph capture, and count of currently instantiated live CUDA Graphs
+- **`deterministic` / `cublas_workspaces`:** `1` when fixed-order deterministic RecSys backward is active (`ALIEN_ML_DETERMINISTIC=1` / `SET_DETERMINISTIC`), plus attached persistent per-stream 32 MiB cuBLAS workspaces
+- **`active_handles`:** Live tensor handle count (must return to `0` after `with-ml-epoch` or clean shutdown)
 
 Useful runtime environment knobs:
 - `ALIEN_ML_DEVICE_ID=<n>`: pin the daemon to CUDA device `<n>` (automatically set per rank by `train_ddp_minigpt.aln`).

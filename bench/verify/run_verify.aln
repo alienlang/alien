@@ -3535,6 +3535,7 @@
          "lib/crypto.aln,lib/crypto_hpke.aln" (rv-chacha-ghash-roots) (rv-chacha-ghash-heads))
     (rv-tls-quic-extraction)
     (rv-db-extraction)
+    (rv-media-extraction)
     (vec "MlDsaNttExtracted" 'extracted "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
               "make-hint,use-hint,norm-step,reject-combine")
@@ -3703,12 +3704,15 @@
              "  (struct KuOpenRes" "  (def ku-empty " "  (def ku-inc-tx-pkts " "  (def- ku-fail "
              "  (def close-space-idx ")))
 
-;; Extract pure AlienDB safety predicates, bounds, layout words, vacuum error codes, and shard-disjointness
-;; checks directly from six shipped lib/db/*.aln modules.
+;; Extract pure AlienDB safety predicates, bounds, layout words, vacuum error codes, shard-disjointness,
+;; reactive PAL offsets, wasm32 staging row-cap guards, ALNR routing/move-ranges, SQL identifier filters, and
+;; pager inline codec bounds directly from eleven shipped lib/db/*.aln modules.
 (def rv-db-extraction ()
   (vec "AlienDbExtracted" 'extracted "bench/verify/db/AlienDbExtracted.lean"
        (cat "lib/db/backup_enc.aln,lib/db/embed_wasm_wal.aln,lib/db/types.aln,"
-            "lib/db/pager_wb.aln,lib/db/pager_vacuum.aln,lib/db/dw_dist_htap.aln")
+            "lib/db/pager_wb.aln,lib/db/pager_vacuum.aln,lib/db/dw_dist_htap.aln,"
+            "lib/db/embed_reactive_core.aln,lib/db/embed_wasm_accounts.aln,"
+            "lib/db/acr_dist_alnr.aln,lib/db/sql_render.aln,lib/db/pager_inline.aln")
        (cat "backup-version,backup-cipher-chacha20-poly1305,backup-cipher-aes256-gcm-siv,"
             "backup-default-chunk-size,backup-max-chunk-size,backup-header-len,backup-tag-len,"
             "u32-valid-p,suite-valid-p,compute-chunk-count,"
@@ -3717,7 +3721,13 @@
             "db-u60-valid-p,db-i61-valid-p,"
             "fixp,layout-word,"
             "pv-err-read,pv-err-count,pv-err-write,pv-err-swap,pv-err-inject,"
-            "pk-in-range-p,ranges-overlap-p,check-disjoint-against")
+            "pk-in-range-p,ranges-overlap-p,check-disjoint-against,"
+            "tables,subscriptions,rows,sub-offset,table-offset,row-offset,"
+            "signed-word?,contribution,join-sum,"
+            "max-rows,valid-rows-p,"
+            "not-sent,lost,in-p,route-for,route-gid,reroute-p,move-ranges,"
+            "ident-start-p,ident-cont-p,"
+            "inl-max,inl-count,inl-head-count,inl-head-base,inl-head-ok-p,inl-word-ok-p")
        (list "  (def BACKUP-VERSION " "  (def BACKUP-CIPHER-CHACHA20-POLY1305 "
              "  (def BACKUP-CIPHER-AES256-GCM-SIV " "  (def BACKUP-DEFAULT-CHUNK-SIZE "
              "  (def BACKUP-MAX-CHUNK-SIZE " "  (def BACKUP-HEADER-LEN " "  (def BACKUP-TAG-LEN "
@@ -3730,7 +3740,29 @@
              "  (def PV-ERR-READ " "  (def PV-ERR-COUNT " "  (def PV-ERR-WRITE "
              "  (def PV-ERR-SWAP " "  (def PV-ERR-INJECT "
              "  (struct ShardRange" "  (def- pk-in-range-p " "  (def- ranges-overlap-p "
-             "  (def- check-disjoint-against ")))
+             "  (def- check-disjoint-against "
+             "  (def- tables " "  (def- subscriptions " "  (def- rows "
+             "  (def- sub-offset " "  (def- table-offset " "  (def- row-offset "
+             "  (def- signed-word? " "  (def- contribution " "  (def- join-sum "
+             "  (def max-rows " "  (def valid-rows-p "
+             "  (struct DanRoute " "  (def- NOT-SENT " "  (def- LOST " "  (def- in-p "
+             "  (def- route-for " "  (def- route-gid " "  (def- reroute-p " "  (def- move-ranges "
+             "  (def- ident-start-p " "  (def- ident-cont-p "
+             "  (def INL-MAX " "  (defmacro HM60 " "  (def inl-count "
+             "  (def inl-head-count " "  (def inl-head-base " "  (def inl-head-ok-p "
+             "  (def inl-word-ok-p ")))
+
+;; alien-lean roots of MediaExtracted: the 19 pure integer PNG geometry, Adam7, and Paeth roots in lib/png_geom.aln.
+(def rv-media-roots ()
+  (cat "png_geom/valid-ct-bd?,png_geom/raw-channels,png_geom/raw-row-bytes,png_geom/filter-bpp,"
+       "png_geom/png-expected-bytes,png_geom/a7-x0,png_geom/a7-y0,png_geom/a7-dx,png_geom/a7-dy,"
+       "png_geom/a7-kx,png_geom/a7-ky,png_geom/a7-pass-w,png_geom/a7-pass-h,png_geom/a7-dst-x,"
+       "png_geom/a7-dst-y,png_geom/a7-scatter-offset,png_geom/a7-pass-row-start,png_geom/a7-pixel-step,"
+       "png_geom/paeth"))
+
+;; Extract pure mobile-media geometry and predictor roots directly from lib/png_geom.aln (whole module, no slicing).
+(def rv-media-extraction ()
+  (vec "MediaExtracted" 'extracted "bench/verify/media/MediaExtracted.lean" "lib/png_geom.aln" (rv-media-roots)))
 
 ;; True when line starts with one of the declaration heads.
 (def rv-crypto-head-p (line heads)
@@ -8307,17 +8339,21 @@
 ;; public theorem. Returns the process exit code, so an attack file (a `decide +native` proof, an `import «Lean»`
 ;; metaprogram, or a decoy namespace masking an unaudited theorem) exits non-zero. Scan mode (`--scan-lean-file`)
 ;; drops the coverage requirement and rejects `macro` instead.
-(def rv-run-audit-lean-file (path scan-mode) (!io !fs-ro !exec !try)
+(def rv-run-audit-lean-file (path scan-mode root) (!io !fs-ro !exec !try)
   (let ((rd (rv-read-nonlink-file path)))
     (if (not (car rd))
       (progn (print-err (cat "[REJECT] " path ": " (cdr rd))) 1)
-      (let* ((label (sh/basename path))
-             (g (rv-static-gate (cdr rd) label scan-mode)))
+      (let* ((raw (cdr rd))
+             (label (sh/basename path))
+             (g (rv-static-gate raw label scan-mode)))
         (if (not (eq (car g) 'ok))
           (progn (print-err (cat "[REJECT] " (cdr g))) 1)
-          (let ((cov (rv-check-audit-coverage (cdr g) label (not scan-mode))))
-            (if (not (eq (car cov) 'ok))
-              (progn (print-err (cat "[REJECT] " (cdr cov))) 1)
+          (let* ((cov (rv-check-audit-coverage (cdr g) label (not scan-mode)))
+                 (mc (if (and (eq (car cov) 'ok) (not scan-mode) (equal label "MediaProofs.lean"))
+                       (rv-check-media-proof-gates raw (at (cdr g) 0) label root)
+                       cov)))
+            (if (not (eq (car mc) 'ok))
+              (progn (print-err (cat "[REJECT] " (cdr mc))) 1)
               (progn
                 (print (cat "[OK] " label ": " (str (length (at (cdr g) 0)))
                             " public theorem(s), " (str (length (cdr cov)))
@@ -8729,17 +8765,79 @@
     ((null (member (car names) allowed)) (car names))
     (t (rv-first-disallowed-import (cdr names) allowed))))
 
-;; Enforce strict per-module import allowlist on the parsed import list of AlienFS and HW-HAL modules.
+;; Enforce strict per-module import allowlist on the parsed import list of AlienFS, HW-HAL, and Media modules.
 (def rv-check-module-imports (raw label)
-  (let* ((fs (rv-alienfs-allowed-imports label))
-         (allowed (if (null fs) (rv-alienhal-allowed-imports label) fs)))
-    (if (null allowed)
-      (cons 'ok nil)
-      (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) allowed)))
-        (if (null bad)
-          (cons 'ok nil)
-          (cons 'err (cat label ": forbidden import '" bad "' outside strict " (rv-os-proof-family label)
-                          " local-only allowlist")))))))
+  (if (equal label "MediaProofs.lean")
+    (let* ((imps (rv-lean-file-imports raw))
+           (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "MediaExtracted"))))
+      (cond
+        ((not (null bad))
+         (cons 'err (cat label ": forbidden import '" bad "' outside strict Media Init-only allowlist")))
+        ((null (member "MediaExtracted" imps))
+         (cons 'err (cat label ": missing mandatory 'import MediaExtracted'")))
+        (t (cons 'ok nil))))
+    (let* ((fs (rv-alienfs-allowed-imports label))
+           (allowed (if (null fs) (rv-alienhal-allowed-imports label) fs)))
+      (if (null allowed)
+        (cons 'ok nil)
+        (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) allowed)))
+          (if (null bad)
+            (cons 'ok nil)
+            (cons 'err (cat label ": forbidden import '" bad "' outside strict " (rv-os-proof-family label)
+                            " local-only allowlist"))))))))
+
+;; Collapses ASCII whitespace runs (space, tab, CR, LF) in s into single spaces for comment-stripped contract matching.
+(def rv-collapse-ws (s i n in-ws sb)
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((b (byte s i))
+           (ws (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))))
+      (cond
+        ((and ws in-ws) (rv-collapse-ws s (fx+ i 1) n t sb))
+        (ws (rv-collapse-ws s (fx+ i 1) n t (strbuf-push-byte! sb 32)))
+        (t (rv-collapse-ws s (fx+ i 1) n nil (strbuf-push-byte! sb b)))))))
+
+;; Verifies every frozen spec/theorem contract line appears verbatim in comment-stripped, whitespace-collapsed Lean source.
+(def rv-check-contract-lines (norm lines)
+  (cond
+    ((null lines) (cons 'ok nil))
+    ((fx= (len (car lines)) 0) (rv-check-contract-lines norm (cdr lines)))
+    (t
+     (let* ((ln (car lines))
+            (pat (if (s/starts-with ln "theorem ") (cat ln " := by") ln)))
+       (if (s/contains norm pat)
+         (rv-check-contract-lines norm (cdr lines))
+         (cons 'err (cat "MediaProofs.lean: statement contract mismatch for '"
+                         (sub ln 0 (if (fx< (len ln) 72) (len ln) 72)) "'")))))))
+
+;; Checks MediaProofs.lean against its frozen statement contract bench/verify/media/MediaContract.txt.
+(def rv-check-media-contract (raw root) (!fs-ro !exec !try)
+  (if (null root)
+    (cons 'err "MediaProofs.lean: cannot locate repo root for MediaContract.txt")
+    (let ((rd (rv-read-nonlink-file (sh/path-join root "bench/verify/media/MediaContract.txt"))))
+      (if (not (car rd))
+        (cons 'err (cat "MediaProofs.lean: cannot read bench/verify/media/MediaContract.txt: " (cdr rd)))
+        (let* ((lines (s/split-lines (cdr rd)))
+               (stripped (rv-blank-doc-marks (rv-strip-lean-keep-docs raw)))
+               (norm (rv-collapse-ws stripped 0 (len stripped) nil (strbuf-new (len stripped)))))
+          (if (null lines)
+            (cons 'err "MediaProofs.lean: MediaContract.txt is empty")
+            (rv-check-contract-lines norm lines)))))))
+
+;; Runs required-theorems, strict MediaExtracted-only imports, and frozen statement-contract checks for MediaProofs.lean.
+(def rv-check-media-proof-gates (raw pub label root) (!fs-ro !exec !try)
+  (let* ((rq0 (rv-check-required-theorems pub label))
+         (rq1 (if (eq (car rq0) 'ok) (rv-check-module-imports raw label) rq0)))
+    (if (eq (car rq1) 'ok) (rv-check-media-contract raw root) rq1)))
+
+;; Required public theorems of bench/verify/media/MediaProofs.lean (mobile media obligations P1-P3).
+(def rv-media-required-theorems ()
+  (rv-prefix-names "MediaProofs."
+    (list "p1_plain" "p1_adam7" "p1_invalid_pair" "p1_dims_out_of_range" "p1_interlace_other"
+          "p1_valid_ct_bd_iff" "p1_regression_edges"
+          "p2_adam7_pixel_unique_pass" "p2_adam7_coords_in_bounds" "p2_adam7_scatter_bounds"
+          "p2_adam7_row_step_eq" "p2_adam7_scatter_injective"
+          "p3_paeth_eq_spec" "p3_paeth_in_u8" "p3_paeth_row0_sub" "p3_paeth_col0_up")))
 
 ;; The mandatory public theorem names of the proof module named label (nil when it has none).
 (def rv-required-theorems (label)
@@ -8749,6 +8847,7 @@
     ((equal label "AlienWebWave7Safety.lean") (rvp/wave7-required-theorems))
     ((equal label "AlienWebWave75Safety.lean") (rv-wave75-required-theorems))
     ((equal label "AlienWebWave8Safety.lean") (rvp/wave8-required-theorems))
+    ((equal label "MediaProofs.lean") (rv-media-required-theorems))
     ((equal label "OsAccessSafety.lean") (rv-prefix-names "OsAccessSafety." (rv-alienfs-safety-stems)))
     ((equal label "OsAccessObligations.lean") (rv-alienfs-obligations-required))
     ((equal label "AlienOsAccessCert.lean") (rv-alienfs-cert-required))
@@ -8871,6 +8970,7 @@
        (let ((cmd (cond
                     ((s/starts-with (at entry 2) "bench/verify/os/OsDev") "./bench/verify/run_verify.aln --alienhal-extract")
                     ((s/starts-with (at entry 2) "bench/verify/os/") "./bench/verify/run_verify.aln --alienfs-extract")
+                    ((s/starts-with (at entry 2) "bench/verify/media/") "./bench/verify/run_verify.aln --media-extract")
                     (t "make crypto-extract"))))
          (cons 'err (cat (at entry 0) ".lean is stale or hand-edited: it differs from a fresh alien-lean extraction"
                          (if (null (at entry 3)) "" (cat " of " (at entry 3))) " (run " cmd ")"))))
@@ -8895,13 +8995,14 @@
            (progn (print (cat "[PASS] " mod " matches a fresh alien-lean extraction")) 0)
            (progn (print-err (cat "[FAIL] " mod ": " (cdr r))) 1)))))))
 
-;; Rewrites registered 'extracted/'prelude bridge modules selected by pfx (or all non-os/ modules when pfx is "").
+;; Rewrites registered 'extracted/'prelude bridge modules selected by pfx (or all non-os/non-media modules when pfx is "").
 (def rv-run-extract-prefix (root entries pfx) (!io !fs !exec !try)
   (cond
     ((null entries) 0)
     ((or (not (rv-crypto-generated-p (at (car entries) 1)))
          (if (equal pfx "")
-           (s/starts-with (at (car entries) 2) "bench/verify/os/")
+           (or (s/starts-with (at (car entries) 2) "bench/verify/os/")
+               (s/starts-with (at (car entries) 2) "bench/verify/media/"))
            (not (s/starts-with (at (car entries) 2) pfx))))
      (rv-run-extract-prefix root (cdr entries) pfx))
     (t
@@ -9110,7 +9211,10 @@
                         g))
                  (rq0 (if (eq (car cov) 'ok) (rv-check-required-theorems (at (cdr g) 0) label) cov))
                  (rq1 (if (eq (car rq0) 'ok) (rv-check-module-imports raw label) rq0))
-                 (rq (if (eq (car rq1) 'ok) (rv-check-pinned-statements raw label) rq1)))
+                 (rq2 (if (eq (car rq1) 'ok) (rv-check-pinned-statements raw label) rq1))
+                 (rq (if (and (eq (car rq2) 'ok) (equal label "MediaProofs.lean"))
+                       (rv-check-media-contract raw root)
+                       rq2)))
             (cond
               ((not (eq (car rq) 'ok))
                (progn (print-err (cat "[REJECT] " (cdr rq))) 1))
@@ -9163,8 +9267,8 @@
 (def rv-dispatch-single-mode (self-exe opts audit-file scan-file acr-file lean-opt) (!io !fs !exec !try)
   (let ((root (rv-detect-repo-root self-exe (sh/getenv-many (list "ALIEN_ROOT" "ALIEN_SCRIPT_PATH")))))
     (cond
-      ((not (null audit-file)) (rv-run-audit-lean-file audit-file nil))
-      ((not (null scan-file)) (rv-run-audit-lean-file scan-file t))
+      ((not (null audit-file)) (rv-run-audit-lean-file audit-file nil root))
+      ((not (null scan-file)) (rv-run-audit-lean-file scan-file t root))
       ((not (null acr-file)) (rv-run-verify-acr-file acr-file lean-opt root))
       ((null root) (progn (print-err "ERROR: could not locate the Alien repository root") 1))
       ((get opts "gen-w7-vectors") (rv-run-gen-w7-vectors root (get opts "check")))
@@ -9174,6 +9278,7 @@
       ((get opts "crypto-extract") (rv-run-extract-prefix root (rv-crypto-modules) ""))
       ((get opts "alienfs-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/os/"))
       ((get opts "alienhal-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/os/OsDev"))
+      ((get opts "media-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/media/"))
       (t 1))))
 
 ;; Main CLI entrypoint for run_verify.aln: parses flags, runs --summary-selftest or full Workload 5 verification.
@@ -9194,6 +9299,7 @@
                              "OsUiAccessExtracted.lean from lib/os_ui_access.aln, OsNetAccessExtracted.lean from "
                              "lib/os_net_access.aln)"))
                   (list "alienhal-extract" 'flag nil nil "Regenerate the checked-in extracted HW-HAL Proven Device Access module bench/verify/os/OsDevAccessExtracted.lean from lib/os_dev_access.aln")
+                  (list "media-extract" 'flag nil nil "Regenerate the checked-in extracted mobile-media module bench/verify/media/MediaExtracted.lean from lib/png_geom.aln")
                   (list "gen-w7-vectors" 'flag nil nil "Regenerate the marked W7 vector section in bench/verify/web/AlienWebWave7Safety.lean from tests/web/w7_vectors.sexp")
                   (list "gen-w8-vectors" 'flag nil nil "Regenerate the marked W8 vector section in bench/verify/web/AlienWebWave8Safety.lean from tests/web/w8_vectors.sexp")
                   (list "check" 'flag nil nil "Verify generated output without modifying files (used with --gen-w7-vectors / --gen-w8-vectors)")
@@ -9244,17 +9350,24 @@
            ((and (get opts "alienfs-extract")
                  (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
                      (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
-                     (get opts "alienhal-extract")
+                     (get opts "alienhal-extract") (get opts "media-extract")
                      (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
             (progn (print-err "ERROR: --alienfs-extract cannot be combined with other mode flags") 2))
            ((and (get opts "alienhal-extract")
                  (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
                      (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
+                     (get opts "media-extract")
                      (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
             (progn (print-err "ERROR: --alienhal-extract cannot be combined with other mode flags") 2))
+           ((and (get opts "media-extract")
+                 (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
+                     (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
+                     (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
+            (progn (print-err "ERROR: --media-extract cannot be combined with other mode flags") 2))
            ((or (not (null audit-file)) (not (null scan-file)) (get opts "gen-w7-vectors") (get opts "gen-w8-vectors")
                 (not (null (get opts "check-crypto-extraction")))
-                (get opts "crypto-extract") (get opts "alienfs-extract") (get opts "alienhal-extract") (not (null acr-file)))
+                (get opts "crypto-extract") (get opts "alienfs-extract") (get opts "alienhal-extract")
+                (get opts "media-extract") (not (null acr-file)))
             (rv-dispatch-single-mode self-exe opts audit-file scan-file acr-file lean-opt))
            ((get opts "summary-selftest")
             (rv-run-summary-selftest self-exe))

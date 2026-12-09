@@ -2,15 +2,13 @@
 
 Run from the repository root after building the native tools. This Linux suite measures Alien `wasm` against the same Wasm32 bytes in Node/V8 and, optionally, wazero's compiler engine. An independent C reference verifies the checksum of every timed sample, including the native Rust arm when `rustc` is installed. No network RPC is involved: `cold-rpc` models validating, instantiating and calling one tiny module in a new process; `reused-rpc` calls the same export 5,000 times on one instance. Native C and Rust do not compile or instantiate Wasm and are included as lower bounds, not equivalent cold compiles.
 
-| Workload | Work per process |
-| --- | --- |
-| `mix` | 2 × 1,000,000 rounds of i32 add, rotate and xor |
-| `memory` | 40 × 8,192 word transforms, a Wasm `memory.copy` and a word scan |
-| `recursive` | 3 calls to Fibonacci(27) with both direct and typed indirect recursion |
-| `tail-recursive` | 2 sums of 100,000 integers using `return_call` (wazero 1.10.1 skips this opcode) |
-| `float` | 2 × 250,000 iterations of f32 and f64 recurrence, checksummed as bits |
-| `cold-rpc` | Compile + instantiate + one `triple(42)` |
-| `reused-rpc` | Compile + instantiate + 5,000 `triple(42)` calls |
+- **`mix`:** 2 × 1,000,000 rounds of i32 add, rotate and xor
+- **`memory`:** 40 × 8,192 word transforms, a Wasm `memory.copy` and a word scan
+- **`recursive`:** 3 calls to Fibonacci(27) with both direct and typed indirect recursion
+- **`tail-recursive`:** 2 sums of 100,000 integers using `return_call` (wazero 1.10.1 skips this opcode)
+- **`float`:** 2 × 250,000 iterations of f32 and f64 recurrence, checksummed as bits
+- **`cold-rpc`:** Compile + instantiate + one `triple(42)`
+- **`reused-rpc`:** Compile + instantiate + 5,000 `triple(42)` calls
 
 ```sh
 export PATH="$PWD/build:$PATH"

@@ -10,20 +10,18 @@ For the overarching three-layer architecture see [`docs/ALIEN-OS-DESIGN.md`](ALI
 
 The bootable x86-64 image separates verified Typed Alien-S Layer-0 leaves from minimal freestanding assembly and C platform glue, and runs inside a single-compilation-unit Linux `/dev/kvm` VMM.
 
-| Path | Role |
-|---|---|
-| `examples/alien_os/boot_x64/kernel_emit.aln` | Expands and verifies the combined S1 Layer-0 and S2 VirtIO-MMIO Typed Alien-S module via the privileged AIR-L verifier and x86-64/AArch64 backends, inlining scalar `obj_get_epoch` into `cap_check` (`xa-boot-inline-cap`), emitting `.alien.leaves` at the compiler's checked text VMA (`0x4000c0`, or `0x4000b0` before 32-byte alignment), and dumping `--strict-unpriv` MIR for all 33 kernel and 3 user leaves on both x86-64 and AArch64. |
-| `examples/alien_os/boot_x64/boot_entry.S` | Multiboot2 header, Xen PVH `PT_NOTE` (`XEN_ELFNOTE_PHYS32_ENTRY`), boot-protocol check (Multiboot2 `EAX` magic or a PVH `hvm_start_info` in `EBX`), 32-bit to 64-bit long-mode transition, explicit page-table initialization (without touching idle domain frames or unused stack pages on boot), 4-level page tables, GDT/TSS descriptor slot, dedicated IST stacks for `#PF`, `#DF`, `#DB`, NMI, and `#MC` (IST1 through IST5, placed in `.bss.cold`), Ring-3 probe trampoline (`enter_probe`), a separate stub for each of the 32 exception vectors, and position-independent Ring-3 fault probes. |
-| `examples/alien_os/boot_x64/guest.c` | Freestanding C11 (`-ffreestanding -fno-stack-protector -mno-red-zone -mgeneral-regs-only`) platform glue: 16550A COM1 UART (`0x3f8`), PVH `start_info` validation (including `memmap_paddr != 0`), 64-bit TSS/IDT setup, fault handler (`kernel_fault`), 8-slot domain table, 8-frame pool (`.bss.cold`), 8,704-byte pipelined VirtIO-MMIO DMA buffer, boot self-tests (`boot_pte_map` >52-bit PA rejection and `alienfs_crc_selftest` KAT `0xCBF43926`), clean ACPI shutdown (`0x604`, accepted by `kvm_boot`) plus QEMU-only `isa-debug-exit` panic fallback (`0xf4`, rejected by `kvm_boot`), and the serial shell. |
-| `examples/alien_os/boot_x64/user_domain.c`, `user_entry.S`, `user_abi.h` | Bounded ELF64 loader, per-process address spaces and kernel stacks (`.bss.cold`), `SYSCALL`/`SYSRETQ` entry, capability tables and cooperative dispatch. |
-| `examples/alien_os/boot_x64/user_program.c`, `user_start.S`, `user.ld` | Freestanding wrappers for three user ELFs. Each links a separate verified Typed Alien-S leaf module with key validation, word access, and whole-page payload generation/checking (`3/3` `--strict-unpriv` MIR leaves on x86-64 and AArch64). |
-| `examples/alien_os/boot_x64/alienfs.c` | Bounded CRC32-checked persistent key-value log using pipelined 8 KiB VirtIO-Blk journal replay (`os_block_read8k`, 8 batches x 1 `QueueNotify` + 1 post-replay `os_block_ack_isr` wrapping `boot_blk_ack_isr` for 1 `InterruptStatus` read and 1 `InterruptAck` write = 10 MMIO exits, down from 16 x 3 = 48), a 256-entry IEEE CRC-32 table (+ KAT `0xCBF43926`), 64-bit `zero_bytes`, lazy `high_slot` `reset_volume` / scans, and a 1-byte `khash` key tag, backed by the S2 block leaf (with the `entries` table in `.bss.cold`). |
-| `examples/alien_os/boot_x64/kernel.ld` | Identity-linked ELF64 linker script keeping `.multiboot2` and `.note.Xen` in the first 32 KiB, splitting hot `.data` + `.bss` into a 92 KiB `:data` `PT_LOAD` (`ASSERT <= 96 KiB`) and cold `SHT_NOBITS` `.bss.cold` into a separate 488 KiB `:cold` `PT_LOAD` (dirty-logged in Slot 2), and placing `.alien.leaves` at the address exported by the emitter within 8 MiB RAM. |
-| `examples/alien_os/boot_x64/kvm_boot.c` | Standalone Linux `/dev/kvm` launcher (includes shared headers `kvm_boot_elf.h`, `kvm_boot_policy.h`, `kvm_boot_warm_cpu.h`, `kvm_boot_virtio.h`, and `boot_bench_protocol.h`, plus `kvm_boot_warm.h`, `kvm_boot_bench.h`, and `kvm_boot_user_bench.h`): 8 MiB guest RAM, ELF64/PVH staging before KVM with strict 4 KiB page-level W^X, fail-closed COM1/ACPI port policy, polled COM1 UART with stage-boundary validation and bounded `poll()` EOF drain, interactive and scripted execution, test-only device quirks, and cold, warm-VM, and user-ELF benchmarking. |
-| `examples/alien_os/boot_x64/vmm_policy_test.c` | Standalone host-side unit test exercising `kvm_boot_policy.h` port I/O allowlist boundaries, `kvm_run` payload overflow checks, dirty-bitmap bounds, hybrid span bounds, and CLI path guards with non-elidable `CHECK()` assertions (`#ifdef NDEBUG` rejected). |
-| `examples/alien_os/boot_x64/boot_probe.S` | Static, libc-free x86-64 Linux binary that emits `"ready\n"` via raw `write`/`exit` syscalls, used as the readiness baseline for `--bench-boot`. |
-| `examples/alien_os/boot_x64/build_boot.aln` | Pure-Alien build driver. Unlinks prior assembly, MIR, ELF, object, emitter and executable outputs before building. Requires `--strict-unpriv` MIR verification on both targets and wrapper export parity before guest linking. |
-| [`tests/run_os_boot_test.aln`](../tests/run_os_boot_test.aln) | Pure-Alien E2E harness validating host-only build/MIR guards (including independent `alien-ir-verify --strict-unpriv` checks and kernel/user tamper controls), 21 malformed-ELF rejections, strict CLI and port-policy checks, live KVM boot/fault transcripts (including Ring-3 `AC`/`DF` flag-leak and UMIP witnesses), AlienFS persistence and malformed-volume tests, and cold, warm-VM, and user-ELF benchmark reports. |
+- **`examples/alien_os/boot_x64/kernel_emit.aln`:** Expands and verifies the combined S1 Layer-0 and S2 VirtIO-MMIO Typed Alien-S module via the privileged AIR-L verifier and x86-64/AArch64 backends, inlining scalar `obj_get_epoch` into `cap_check` (`xa-boot-inline-cap`), emitting `.alien.leaves` at the compiler's checked text VMA (`0x4000c0`, or `0x4000b0` before 32-byte alignment), and dumping `--strict-unpriv` MIR for all 33 kernel and 3 user leaves on both x86-64 and AArch64.
+- **`examples/alien_os/boot_x64/boot_entry.S`:** Multiboot2 header, Xen PVH `PT_NOTE` (`XEN_ELFNOTE_PHYS32_ENTRY`), boot-protocol check (Multiboot2 `EAX` magic or a PVH `hvm_start_info` in `EBX`), 32-bit to 64-bit long-mode transition, explicit page-table initialization (without touching idle domain frames or unused stack pages on boot), 4-level page tables, GDT/TSS descriptor slot, dedicated IST stacks for `#PF`, `#DF`, `#DB`, NMI, and `#MC` (IST1 through IST5, placed in `.bss.cold`), Ring-3 probe trampoline (`enter_probe`), a separate stub for each of the 32 exception vectors, and position-independent Ring-3 fault probes.
+- **`examples/alien_os/boot_x64/guest.c`:** Freestanding C11 (`-ffreestanding -fno-stack-protector -mno-red-zone -mgeneral-regs-only`) platform glue: 16550A COM1 UART (`0x3f8`), PVH `start_info` validation (including `memmap_paddr != 0`), 64-bit TSS/IDT setup, fault handler (`kernel_fault`), 8-slot domain table, 8-frame pool (`.bss.cold`), 8,704-byte pipelined VirtIO-MMIO DMA buffer, boot self-tests (`boot_pte_map` >52-bit PA rejection and `alienfs_crc_selftest` KAT `0xCBF43926`), clean ACPI shutdown (`0x604`, accepted by `kvm_boot`) plus QEMU-only `isa-debug-exit` panic fallback (`0xf4`, rejected by `kvm_boot`), and the serial shell.
+- **`examples/alien_os/boot_x64/user_domain.c`, `user_entry.S`, `user_abi.h`:** Bounded ELF64 loader, per-process address spaces and kernel stacks (`.bss.cold`), `SYSCALL`/`SYSRETQ` entry, capability tables and cooperative dispatch.
+- **`examples/alien_os/boot_x64/user_program.c`, `user_start.S`, `user.ld`:** Freestanding wrappers for three user ELFs. Each links a separate verified Typed Alien-S leaf module with key validation, word access, and whole-page payload generation/checking (`3/3` `--strict-unpriv` MIR leaves on x86-64 and AArch64).
+- **`examples/alien_os/boot_x64/alienfs.c`:** Bounded CRC32-checked persistent key-value log using pipelined 8 KiB VirtIO-Blk journal replay (`os_block_read8k`, 8 batches x 1 `QueueNotify` + 1 post-replay `os_block_ack_isr` wrapping `boot_blk_ack_isr` for 1 `InterruptStatus` read and 1 `InterruptAck` write = 10 MMIO exits, down from 16 x 3 = 48), a 256-entry IEEE CRC-32 table (+ KAT `0xCBF43926`), 64-bit `zero_bytes`, lazy `high_slot` `reset_volume` / scans, and a 1-byte `khash` key tag, backed by the S2 block leaf (with the `entries` table in `.bss.cold`).
+- **`examples/alien_os/boot_x64/kernel.ld`:** Identity-linked ELF64 linker script keeping `.multiboot2` and `.note.Xen` in the first 32 KiB, splitting hot `.data` + `.bss` into a 92 KiB `:data` `PT_LOAD` (`ASSERT <= 96 KiB`) and cold `SHT_NOBITS` `.bss.cold` into a separate 488 KiB `:cold` `PT_LOAD` (dirty-logged in Slot 2), and placing `.alien.leaves` at the address exported by the emitter within 8 MiB RAM.
+- **`examples/alien_os/boot_x64/kvm_boot.c`:** Standalone Linux `/dev/kvm` launcher (includes shared headers `kvm_boot_elf.h`, `kvm_boot_policy.h`, `kvm_boot_warm_cpu.h`, `kvm_boot_virtio.h`, and `boot_bench_protocol.h`, plus `kvm_boot_warm.h`, `kvm_boot_bench.h`, and `kvm_boot_user_bench.h`): 8 MiB guest RAM, ELF64/PVH staging before KVM with strict 4 KiB page-level W^X, fail-closed COM1/ACPI port policy, polled COM1 UART with stage-boundary validation and bounded `poll()` EOF drain, interactive and scripted execution, test-only device quirks, and cold, warm-VM, and user-ELF benchmarking.
+- **`examples/alien_os/boot_x64/vmm_policy_test.c`:** Standalone host-side unit test exercising `kvm_boot_policy.h` port I/O allowlist boundaries, `kvm_run` payload overflow checks, dirty-bitmap bounds, hybrid span bounds, and CLI path guards with non-elidable `CHECK()` assertions (`#ifdef NDEBUG` rejected).
+- **`examples/alien_os/boot_x64/boot_probe.S`:** Static, libc-free x86-64 Linux binary that emits `"ready\n"` via raw `write`/`exit` syscalls, used as the readiness baseline for `--bench-boot`.
+- **`examples/alien_os/boot_x64/build_boot.aln`:** Pure-Alien build driver. Unlinks prior assembly, MIR, ELF, object, emitter and executable outputs before building. Requires `--strict-unpriv` MIR verification on both targets and wrapper export parity before guest linking.
+- **[`tests/run_os_boot_test.aln`](../tests/run_os_boot_test.aln):** Pure-Alien E2E harness validating host-only build/MIR guards (including independent `alien-ir-verify --strict-unpriv` checks and kernel/user tamper controls), 21 malformed-ELF rejections, strict CLI and port-policy checks, live KVM boot/fault transcripts (including Ring-3 `AC`/`DF` flag-leak and UMIP witnesses), AlienFS persistence and malformed-volume tests, and cold, warm-VM, and user-ELF benchmark reports.
 
 ### Verified Typed Alien-S Leaves
 
@@ -48,18 +46,16 @@ The headers conform to the Xen PVH and Multiboot2 binary layouts and are validat
 
 `kvm_boot` validates the static ELF and stages the checked bytes before opening `/dev/kvm`. Each `PT_LOAD` must be identity-linked and readable, have a power-of-two alignment of at least 4 KiB, and have congruent file and load offsets. A segment or page cannot combine write and execute permissions. Page zero, the PVH page, and the low and high warm-witness pages are reserved from ELF loads. It takes the entry point from the `XEN_ELFNOTE_PHYS32_ENTRY` note and requires it to match `e_entry` and cover a file-backed executable byte. It enters in flat 32-bit protected mode (`CR0 = PE`, `CR4 = 0`, `RFLAGS = 2`, 32-bit TSS with limit `0x67`), and passes `EBX = 0x6000`, the physical address of an `hvm_start_info` version 1 structure (`magic = 0x336ec578`). Its memory map at `0x6040` has an 8 MiB RAM entry and a reserved entry for the VirtIO-MMIO aperture. Both tables share one page, so the boot takes one extra first-touch guest page fault. On entry the kernel accepts either the Multiboot2 `EAX` magic `0x36d76289` or a start_info pointer inside the 8 MiB identity map with the PVH magic. For any other state, it prints `AlienOS: bad boot info` on COM1 and halts. Under PVH, `kernel_main` also requires `version >= 1`, a non-null (`memmap_paddr != 0`) bounded memory map inside RAM, and a RAM entry that covers the image from `0x100000` to the linker symbol `__image_end`. The `bootinfo` shell command reports the parsed values.
 
-| Guest Address Range | Mapping / Use |
-|---|---|
-| `0x00000000 .. 0x007fffff` | 8 MiB identity-mapped supervisor RAM. The four bootstrap 2 MiB pages become 4 KiB mappings before userspace starts: RX kernel text and leaves, RO/NX constants and embedded images, RW/NX data, and RO/NX aliases for live user text. |
-| `0x00006000 .. 0x00006fff` | PVH `hvm_start_info` (`0x6000`), its two-entry memory map (`0x6040`), optional PVH command line (`0x6080`), and low host warm-reset canary (`0x6ff8`), written by `kvm_boot`; no `PT_LOAD` segment may overlap this page. |
-| `0x00007000 .. 0x00007fff` | Low guest warm-witness page (`WARM_GUEST_LOW_GPA`), written by `warm-dirty-probe` in Slot 1; reserved from ELF `PT_LOAD` segments. |
-| `0x00100000 .. < 0x00400000` | `.multiboot2`, `.note.Xen`, `.text`, `.rodata`, hot file-backed `:data` (`92 KiB`, link-time `ASSERT <= 96 KiB`: `.data`, shell stack, page tables, IDT, TSS, 8,704-byte DMA buffer), and cold `SHT_NOBITS` `:cold` (`488 KiB`, `.bss.cold`: exception/IST stacks, 8-frame pool, user page tables/frames/stacks, `elf_test_copy`, AlienFS `entries`). |
-| Emitted text VMA (`0x004000c0` or `0x004000b0`) to `0x007fdfff` | Region for the `.alien.leaves` verified Typed Alien-S machine code blob (supervisor-only). |
-| `0x007fe000 .. 0x007fffff` | High warm-witness pages: guest Slot 2 witness (`WARM_GUEST_HIGH_GPA = 0x7fe000`) and top host warm-reset canary (`0x7ff000 .. 0x7fffff`); reserved from ELF `PT_LOAD` segments and kept in dirty-logged Slot 2. |
-| `0x40000000 .. 0x4000ffff` | Process-local static ELF `PT_LOAD` window. Under the shell's CR3 instead, the first page is the legacy temporary RX probe alias. |
-| `0x40010000` | Process-local 4 KiB moved-page slot, either empty, RW/NX, or a non-present `MOVED` tombstone. |
-| `0x4001f000 .. 0x4001ffff` | Process-local RW/NX user stack with unmapped space below it. |
-| `0xc0000000 .. 0xffffffff` | 1 GiB uncached supervisor MMIO aperture; `kvm_boot` exposes the VirtIO-MMIO v2 block device in 512-byte slot 0 of `0xfeb00000` (the guest scans up to eight 512-byte slots from `0xfeb00000` and eight 4 KiB slots from `0xd0000000`). The other slots of the `0xfeb00000` page read as empty windows (even slots) or a virtio-net decoy (odd slots). |
+- **`0x00000000 .. 0x007fffff`:** 8 MiB identity-mapped supervisor RAM. The four bootstrap 2 MiB pages become 4 KiB mappings before userspace starts: RX kernel text and leaves, RO/NX constants and embedded images, RW/NX data, and RO/NX aliases for live user text.
+- **`0x00006000 .. 0x00006fff`:** PVH `hvm_start_info` (`0x6000`), its two-entry memory map (`0x6040`), optional PVH command line (`0x6080`), and low host warm-reset canary (`0x6ff8`), written by `kvm_boot`; no `PT_LOAD` segment may overlap this page.
+- **`0x00007000 .. 0x00007fff`:** Low guest warm-witness page (`WARM_GUEST_LOW_GPA`), written by `warm-dirty-probe` in Slot 1; reserved from ELF `PT_LOAD` segments.
+- **`0x00100000 .. < 0x00400000`:** `.multiboot2`, `.note.Xen`, `.text`, `.rodata`, hot file-backed `:data` (`92 KiB`, link-time `ASSERT <= 96 KiB`: `.data`, shell stack, page tables, IDT, TSS, 8,704-byte DMA buffer), and cold `SHT_NOBITS` `:cold` (`488 KiB`, `.bss.cold`: exception/IST stacks, 8-frame pool, user page tables/frames/stacks, `elf_test_copy`, AlienFS `entries`).
+- **Emitted text VMA (`0x004000c0` or `0x004000b0`) to `0x007fdfff`:** Region for the `.alien.leaves` verified Typed Alien-S machine code blob (supervisor-only).
+- **`0x007fe000 .. 0x007fffff`:** High warm-witness pages: guest Slot 2 witness (`WARM_GUEST_HIGH_GPA = 0x7fe000`) and top host warm-reset canary (`0x7ff000 .. 0x7fffff`); reserved from ELF `PT_LOAD` segments and kept in dirty-logged Slot 2.
+- **`0x40000000 .. 0x4000ffff`:** Process-local static ELF `PT_LOAD` window. Under the shell's CR3 instead, the first page is the legacy temporary RX probe alias.
+- **`0x40010000`:** Process-local 4 KiB moved-page slot, either empty, RW/NX, or a non-present `MOVED` tombstone.
+- **`0x4001f000 .. 0x4001ffff`:** Process-local RW/NX user stack with unmapped space below it.
+- **`0xc0000000 .. 0xffffffff`:** 1 GiB uncached supervisor MMIO aperture; `kvm_boot` exposes the VirtIO-MMIO v2 block device in 512-byte slot 0 of `0xfeb00000` (the guest scans up to eight 512-byte slots from `0xfeb00000` and eight 4 KiB slots from `0xd0000000`). The other slots of the `0xfeb00000` page read as empty windows (even slots) or a virtio-net decoy (odd slots).
 
 ---
 
@@ -146,12 +142,10 @@ taskset -c 12-15 /tmp/alienos-boot/kvm_boot \
 
 Test-only quirks (interactive and `--script` modes only; benchmark modes reject them) let the E2E suite exercise driver paths that the default device never takes:
 
-| Flag | Effect |
-|---|---|
-| `--blk-slot N` | Places the block device in 512-byte slot `N` (`0..7`) of `0xfeb00000`, behind empty and decoy windows that reject every write. |
-| `--blk-legacy-used` | Reports `used.len` without the status byte, like legacy transports. |
-| `--blk-stall` | Never completes a request. At shutdown, `kvm_boot` fails unless the guest reset the device after the stall, and otherwise prints how many stalled requests were reset. |
-| `--no-start-info` | Enters the PVH entry point with `EBX = 0` to test the kernel's boot-protocol rejection. |
+- **`--blk-slot N`:** Places the block device in 512-byte slot `N` (`0..7`) of `0xfeb00000`, behind empty and decoy windows that reject every write.
+- **`--blk-legacy-used`:** Reports `used.len` without the status byte, like legacy transports.
+- **`--blk-stall`:** Never completes a request. At shutdown, `kvm_boot` fails unless the guest reset the device after the stall, and otherwise prints how many stalled requests were reset.
+- **`--no-start-info`:** Enters the PVH entry point with `EBX = 0` to test the kernel's boot-protocol rejection.
 
 Backing disk behavior (`kvm_boot_virtio.h`):
 
@@ -175,35 +169,31 @@ On boot, the guest initializes COM1, installs the 64-bit TSS and IDT, verifies t
 - Prompt: `os> ` before each command line
 - Input handling: raw UART bytes are **not echoed** back to the host; lines terminate on `\n` or `\r` (255-byte cap; overlong lines print `error: line too long`)
 
-| Command | Output / Behavior |
-|---|---|
-| `help` | Prints the supported command list. |
-| `uname` | Prints `AlienOS x86-64`. |
-| `bootinfo` | Prints `bootinfo proto=pvh memmap=<N> ram=<bytes>` from the validated PVH start_info (`bootinfo proto=multiboot2` under a Multiboot2 loader). |
-| `spawn <name>` | Allocates the lowest free domain slot and physical frame, mints root + attenuated child capabilities preserving object epoch, prints `spawn slot=<S> frame=<F> name=<name>`. |
-| `ps` | Prints `ps active=<N>` followed by `slot=<S> frame=<F> cap=1 name=<name>` for each active slot. |
-| `send <src> <dst> <message>` | Checks capabilities on active slots `<src>` and `<dst>`, routes the frame through the Layer-0 IPC ring, prints `ipc <src> -> <dst>: <message>`. Inactive slots return `error: usage: send <active-src> <active-dst> <message>`. |
-| `blk-write <sector> <text>` | Writes a 512-byte block via VirtIO-MMIO, prints `blk-write ok` (or `error: block I/O failed`). After a device timeout or malformed completion, the driver resets the device, and every later block command prints `error: virtio queue stopped` once, then `error: no virtio-mmio block device`. |
-| `blk-read <sector>` | Reads a 512-byte block via VirtIO-MMIO, prints `blk-read: <text>` (or `error: block I/O failed`). |
-| `blk-write4k <sector> <text>` | Writes a 4096-byte (8-sector) block starting at `<sector>`, prints `blk-write ok`. |
-| `blk-read4k <sector>` | Reads a 4096-byte block starting at `<sector>`, prints `blk-read: <text>`. |
-| `revoke <slot>` | Increments the object's authoritative epoch (`epoch=2` on first revoke, `epoch=3` on reuse revoke, etc.), frees the frame, then calls `cap_check` on the root slot and the derived child slot and prints the returned values: `revoke slot=<S> epoch=<E> root=<R> child=<C>`. The kernel panics if either value is nonzero, so a passing transcript always shows `root=0 child=0`. |
-| `fault <slot> [pf\|gp\|ud]` | Maps a fixed position-independent probe (`pf` default: supervisor-page read at `0x100000`; `gp`: Ring-3 `cli`; `ud`: Ring-3 `ud2`) read/execute at `0x40000000`, enters Ring 3 via `iretq`, catches the real hardware exception (`#PF` on IST1, the others on the TSS `rsp0` stack), unmaps the user PTE with `invlpg`, revokes capabilities and panics unless both read back as `0`, zeroes and frees the frame, resumes the shell, and prints `fault #PF\|#GP\|#UD slot=<S> reclaimed frame=<F>`. |
-| `kfault <pf\|df>` | Deliberately breaks the CPL0 stack to test the IST paths. `pf` pushes onto an unmapped kernel stack, so `#PF` must run on IST1, and prints `kernel panic: kernel trap vector=14 error=2 addr=<cr2>`. `df` pushes onto a non-canonical stack, so `#SS` cannot be delivered and escalates to `#DF` on IST2, and prints `kernel panic: double fault`. Both panics then write to the QEMU-only `isa-debug-exit` port (`0xf4`), which `kvm_boot` rejects by design as an unmodeled port (exiting nonzero `1` with `unmodeled port I/O 0xf4`, never a triple fault). Without the IST stacks, both cases triple-fault with no message. |
-| `mem` | Prints `mem used=<U> free=<F>` for the 8-frame physical pool. |
-| `halt` | Prints `halt` and triggers clean VM shutdown via ACPI port `0x604` (exit `0` under `kvm_boot`). |
+- **`help`:** Prints the supported command list.
+- **`uname`:** Prints `AlienOS x86-64`.
+- **`bootinfo`:** Prints `bootinfo proto=pvh memmap=<N> ram=<bytes>` from the validated PVH start_info (`bootinfo proto=multiboot2` under a Multiboot2 loader).
+- **`spawn <name>`:** Allocates the lowest free domain slot and physical frame, mints root + attenuated child capabilities preserving object epoch, prints `spawn slot=<S> frame=<F> name=<name>`.
+- **`ps`:** Prints `ps active=<N>` followed by `slot=<S> frame=<F> cap=1 name=<name>` for each active slot.
+- **`send <src> <dst> <message>`:** Checks capabilities on active slots `<src>` and `<dst>`, routes the frame through the Layer-0 IPC ring, prints `ipc <src> -> <dst>: <message>`. Inactive slots return `error: usage: send <active-src> <active-dst> <message>`.
+- **`blk-write <sector> <text>`:** Writes a 512-byte block via VirtIO-MMIO, prints `blk-write ok` (or `error: block I/O failed`). After a device timeout or malformed completion, the driver resets the device, and every later block command prints `error: virtio queue stopped` once, then `error: no virtio-mmio block device`.
+- **`blk-read <sector>`:** Reads a 512-byte block via VirtIO-MMIO, prints `blk-read: <text>` (or `error: block I/O failed`).
+- **`blk-write4k <sector> <text>`:** Writes a 4096-byte (8-sector) block starting at `<sector>`, prints `blk-write ok`.
+- **`blk-read4k <sector>`:** Reads a 4096-byte block starting at `<sector>`, prints `blk-read: <text>`.
+- **`revoke <slot>`:** Increments the object's authoritative epoch (`epoch=2` on first revoke, `epoch=3` on reuse revoke, etc.), frees the frame, then calls `cap_check` on the root slot and the derived child slot and prints the returned values: `revoke slot=<S> epoch=<E> root=<R> child=<C>`. The kernel panics if either value is nonzero, so a passing transcript always shows `root=0 child=0`.
+- **`fault <slot> [pf|gp|ud]`:** Maps a fixed position-independent probe (`pf` default: supervisor-page read at `0x100000`; `gp`: Ring-3 `cli`; `ud`: Ring-3 `ud2`) read/execute at `0x40000000`, enters Ring 3 via `iretq`, catches the real hardware exception (`#PF` on IST1, the others on the TSS `rsp0` stack), unmaps the user PTE with `invlpg`, revokes capabilities and panics unless both read back as `0`, zeroes and frees the frame, resumes the shell, and prints `fault #PF|#GP|#UD slot=<S> reclaimed frame=<F>`.
+- **`kfault <pf|df>`:** Deliberately breaks the CPL0 stack to test the IST paths. `pf` pushes onto an unmapped kernel stack, so `#PF` must run on IST1, and prints `kernel panic: kernel trap vector=14 error=2 addr=<cr2>`. `df` pushes onto a non-canonical stack, so `#SS` cannot be delivered and escalates to `#DF` on IST2, and prints `kernel panic: double fault`. Both panics then write to the QEMU-only `isa-debug-exit` port (`0xf4`), which `kvm_boot` rejects by design as an unmodeled port (exiting nonzero `1` with `unmodeled port I/O 0xf4`, never a triple fault). Without the IST stacks, both cases triple-fault with no message.
+- **`mem`:** Prints `mem used=<U> free=<F>` for the 8-frame physical pool.
+- **`halt`:** Prints `halt` and triggers clean VM shutdown via ACPI port `0x604` (exit `0` under `kvm_boot`).
 
 ### Ring-3 programs and AlienFS
 
-| Command | Behavior |
-|---|---|
-| `elf-start`, `elf-ps`, `elf-pcid` | Load `kv-svc` and report its waiting state or whether tagged CR3s are enabled. The service remains resident between requests. |
-| `elf-wx`, `elf-invalid`, `elf-arch`, `elf-kv-bounds` | Check malformed ELF rejection, W^X, canonical syscall returns, kernel PTEs, all 32 IDT exception gates and IST assignments, CPUID-advertised CR4 protections (`SMEP`, `SMAP`, `UMIP`, `PCIDE`), cross-domain segment state, and bounded service replies and dispatch. `elf-arch` also runs a live Ring-3 `AC`/`DF` flag-leak witness across fast-path `SYSRETQ`, yielding `IRETQ`, and `#UD` trap entries (printing `elf-arch ok dirty_traps=3 flag_leaks=0`) and, when UMIP is advertised, verifies Ring-3 `sgdt` raises `#GP`. |
-| `elf-pointer-check` | Run a temporary ELF with console and FS rights that submits invalid buffer ranges and verifies syscall errors without a CPU fault. Requires a live `kv-svc` to supply a sibling-only address. |
-| `elf-move`, `elf-move-write` | Run two `mover-worker` processes. The sender fills a 4 KiB page with Alien-S code, transfers it, and waits for the receiver to verify it. A subsequent ordinary sender read or write traps with `ERR_MOVED`; the receiver verifies the page again after sender retirement. |
-| `elf-rogue <kernel\|sibling\|wx\|nx\|divide\|flags\|umip>` | Run `rogue-fault` with no console, FS, or peer capabilities. The selected action causes a hardware `#PF` (supervisor read, sibling read, RX write, RW/NX instruction fetch), `#DE` (divide by zero), `#UD` after Ring-3 `AC`/`DF` dirty-flag syscalls (`flags`), or `#GP` on Ring-3 `sgdt` when UMIP is active (`umip`, or `umip=off` on CPUs without UMIP). `sibling` requires a live `kv-svc`. |
-| `fs-put <key> <text>`, `fs-get <key>`, `fs-ls`, `fs-del <key>` | Operate on the log directly from the kernel shell. `kv-put`, `kv-get`, `kv-ls`, and `kv-del` run the same operations through the live service's Ring-3 syscalls. |
-| `fs-status` | Reports volume availability (`fs ready`, `fs ready: recovered torn superblock`, `fs ready: recovered torn tail`), `fs write-failed` after an uncertain append, `fs cached: device unavailable` when the block device stops after replay while cached reads remain valid, or `fs unavailable`. |
+- **`elf-start`, `elf-ps`, `elf-pcid`:** Load `kv-svc` and report its waiting state or whether tagged CR3s are enabled. The service remains resident between requests.
+- **`elf-wx`, `elf-invalid`, `elf-arch`, `elf-kv-bounds`:** Check malformed ELF rejection, W^X, canonical syscall returns, kernel PTEs, all 32 IDT exception gates and IST assignments, CPUID-advertised CR4 protections (`SMEP`, `SMAP`, `UMIP`, `PCIDE`), cross-domain segment state, and bounded service replies and dispatch. `elf-arch` also runs a live Ring-3 `AC`/`DF` flag-leak witness across fast-path `SYSRETQ`, yielding `IRETQ`, and `#UD` trap entries (printing `elf-arch ok dirty_traps=3 flag_leaks=0`) and, when UMIP is advertised, verifies Ring-3 `sgdt` raises `#GP`.
+- **`elf-pointer-check`:** Run a temporary ELF with console and FS rights that submits invalid buffer ranges and verifies syscall errors without a CPU fault. Requires a live `kv-svc` to supply a sibling-only address.
+- **`elf-move`, `elf-move-write`:** Run two `mover-worker` processes. The sender fills a 4 KiB page with Alien-S code, transfers it, and waits for the receiver to verify it. A subsequent ordinary sender read or write traps with `ERR_MOVED`; the receiver verifies the page again after sender retirement.
+- **`elf-rogue <kernel|sibling|wx|nx|divide|flags|umip>`:** Run `rogue-fault` with no console, FS, or peer capabilities. The selected action causes a hardware `#PF` (supervisor read, sibling read, RX write, RW/NX instruction fetch), `#DE` (divide by zero), `#UD` after Ring-3 `AC`/`DF` dirty-flag syscalls (`flags`), or `#GP` on Ring-3 `sgdt` when UMIP is active (`umip`, or `umip=off` on CPUs without UMIP). `sibling` requires a live `kv-svc`.
+- **`fs-put <key> <text>`, `fs-get <key>`, `fs-ls`, `fs-del <key>`:** Operate on the log directly from the kernel shell. `kv-put`, `kv-get`, `kv-ls`, and `kv-del` run the same operations through the live service's Ring-3 syscalls.
+- **`fs-status`:** Reports volume availability (`fs ready`, `fs ready: recovered torn superblock`, `fs ready: recovered torn tail`), `fs write-failed` after an uncertain append, `fs cached: device unavailable` when the block device stops after replay while cached reads remain valid, or `fs unavailable`.
 
 The loader accepts static little-endian x86-64 `ET_EXEC` images linked within the ELF window, checks all file and virtual ranges, rejects shared or overlapping load pages and W+X segments, and requires the entry point to be inside file-backed executable bytes. BSS and stack frames are zeroed. Each process owns a distinct four-level CR3. User CR3s share supervisor-only kernel and MMIO mappings; this is not KPTI and makes no claim about microarchitectural side channels. Page zero is unmapped, and the kernel maps text RX, read-only data RO/NX, and `.data` and `.bss` RW/NX. The kernel enables SMEP and SMAP when advertised, using only supervisor aliases to access validated user frames. It uses per-slot PCIDs when available, with flushing CR3 entry. The RX user pages have no writable supervisor alias while executable.
 
@@ -268,10 +258,14 @@ One already booted, single-vCPU VM runs an untimed warmup pair and 31 measured p
 
 The separate `--bench-user` invocation in the same strict E2E capture used the same kernel and launcher build as the boot arms, on CPUs 12 through 15 and with standard COM1. It measured these whole-command latencies:
 
-| Workload (512 operations) | Median | p95 | p99 |
-|---|---:|---:|---:|
-| `elf-bench-sys` | 915.6 µs | 977.1 µs | 981.7 µs |
-| `elf-bench-move` | 1,042.4 µs | 1,066.0 µs | 1,083.3 µs |
+- **`elf-bench-sys`:**
+  - **Median:** 915.6 µs
+  - **p95:** 977.1 µs
+  - **p99:** 981.7 µs
+- **`elf-bench-move`:**
+  - **Median:** 1,042.4 µs
+  - **p95:** 1,066.0 µs
+  - **p99:** 1,083.3 µs
 
 See `user_elf` in the [raw benchmark results](../examples/alien_os/boot_x64/boot_results.json) for those separate 62 samples.
 
