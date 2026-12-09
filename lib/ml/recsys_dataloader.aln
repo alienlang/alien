@@ -1,0 +1,811 @@
+;;; lib/ml/recsys_dataloader.aln -- Deterministic seeded synthetic RecSys DataLoader with
+;;; double-buffered ping-pong GPU H2D prefetching for DLRM-V2 and Jagged HSTU.
+;;;
+;;; Generates reproducible shuffled synthetic mini-batches on CPU and stages batch t+1
+;;; into ping-pong device buffers via bulk SHM upload RPC -> cuMemcpyHtoDAsync on a
+;;; dedicated non-blocking CUDA stream (h2d-stream). Bidirectional CUDA events synchronize
+;;; stream 0 (compute) and h2d-stream (upload):
+;;;   * ev0/ev1 (H2D-done): stream 0 waits on ev[s] before consuming slot s.
+;;;   * comp-ev0/comp-ev1 (compute-done): recorded on stream 0 via recsys-loader-mark-consumed!
+;;;     (and automatically guarded in next!/reset!/seek!/stage-batch!); h2d-stream waits on
+;;;     comp-ev[s] before overwriting slot s, preventing WAR hazards even when read-loss = nil.
+;;; Call recsys-loader-prefetch! right after launching step t on stream 0 to overlap CPU
+;;; batch t+1 synthesis + async H2D on h2d-stream with GPU compute on stream 0.
+;;; Supports sync and async-prefetch modes with bit-identical batch parity and 0-leak cleanup.
+
+(module ml.recsys_dataloader
+  (import result :as r)
+  (import ml.runtime :as rt)
+  (import ml.runtime_bulk :as rb)
+  (import ml.cuda_graph :as cg)
+  (import ml.cuda_streams :as cs)
+  (import ml.bin_codec :as bc)
+  (import ml.math_pure :as mp)
+  (export DlrmDataCfg make-dlrmdatacfg dlrmdatacfg-p
+          dlrmdatacfg-num-samples dlrmdatacfg-batch-size dlrmdatacfg-in-dim
+          dlrmdatacfg-nt dlrmdatacfg-vocab-size dlrmdatacfg-bag-len
+          dlrmdatacfg-dt dlrmdatacfg-seed dlrmdatacfg-shuffle dlrmdatacfg-prefetch
+          HstuDataCfg make-hstudatacfg hstudatacfg-p
+          hstudatacfg-num-samples hstudatacfg-batch-size hstudatacfg-d-model
+          hstudatacfg-min-seq-len hstudatacfg-max-seq-len
+          hstudatacfg-dt hstudatacfg-seed hstudatacfg-shuffle hstudatacfg-prefetch
+          PingPongSlot make-pingpongslot pingpongslot-p
+          pingpongslot-x-h pingpongslot-idx-h pingpongslot-off-h
+          pingpongslot-cu-h pingpongslot-y-h
+          RecSysBatch make-recsysbatch recsysbatch-p
+          recsysbatch-kind recsysbatch-batch-idx recsysbatch-slot-idx
+          recsysbatch-actual-b recsysbatch-total-l recsysbatch-cu-seqlens
+          recsysbatch-x-h recsysbatch-idx-h recsysbatch-off-h
+          recsysbatch-cu-h recsysbatch-y-h recsysbatch-labels-f64v
+          recsysbatch-in-dim recsysbatch-nt recsysbatch-vocab-size
+          recsysbatch-bag-len recsysbatch-dt
+          RecSysLoader make-recsysloader recsysloader-p
+          recsysloader-kind recsysloader-cfg recsysloader-epoch recsysloader-cursor
+          recsysloader-num-batches recsysloader-prefetch
+          recsys-loader-create! recsys-loader-create-dlrm! recsys-loader-create-hstu!
+          recsys-loader-prefetch! recsys-loader-mark-consumed! recsys-loader-next!
+          recsys-loader-reset! recsys-loader-seek! recsys-loader-free!
+          recsys-loader-num-batches recsys-loader-epoch)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Configuration, Slot, Batch, and Loader Structs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Configuration for deterministic tabular DLRM-V2 mini-batches (dense + multi-table CSR sparse + binary CTR).
+  (struct DlrmDataCfg
+    (num-samples i64)
+    (batch-size i64)
+    (in-dim i64)
+    (nt i64)
+    (vocab-size i64)
+    (bag-len i64)
+    (dt sym)
+    (seed i64)
+    (shuffle bool)
+    (prefetch bool))
+
+  ;; Configuration for deterministic jagged sequence HSTU mini-batches (variable cu_seqlens + token features).
+  (struct HstuDataCfg
+    (num-samples i64)
+    (batch-size i64)
+    (d-model i64)
+    (min-seq-len i64)
+    (max-seq-len i64)
+    (dt sym)
+    (seed i64)
+    (shuffle bool)
+    (prefetch bool))
+
+  ;; Pre-allocated GPU device buffer handles for one ping-pong staging slot (0 = unused handle).
+  (struct PingPongSlot
+    (x-h i64)
+    (idx-h i64)
+    (off-h i64)
+    (cu-h i64)
+    (y-h i64))
+
+  ;; Ready-to-consume GPU mini-batch returned by recsys-loader-next!.
+  (struct RecSysBatch
+    (kind sym)
+    (batch-idx i64)
+    (slot-idx i64)
+    (actual-b i64)
+    (total-l i64)
+    (cu-seqlens (list i64))
+    (x-h i64)
+    (idx-h i64)
+    (off-h i64)
+    (cu-h i64)
+    (y-h i64)
+    (labels-f64v f64-vec)
+    (in-dim i64)
+    (nt i64)
+    (vocab-size i64)
+    (bag-len i64)
+    (dt sym))
+
+  ;; Stateful double-buffered GPU RecSys DataLoader (pure functional state threading).
+  (struct RecSysLoader
+    (kind sym)
+    (cfg any)
+    (perm i64-vec)
+    (epoch i64)
+    (cursor i64)
+    (num-batches i64)
+    (prefetch bool)
+    (slot0 PingPongSlot)
+    (slot1 PingPongSlot)
+    (front-slot i64)
+    (prefetched bool)
+    (prefetched-batch (? RecSysBatch))
+    (h2d-stream i64)
+    (ev0 i64)
+    (ev1 i64)
+    (comp-ev0 i64)
+    (comp-ev1 i64)
+    (slot0-used bool)
+    (slot1-used bool)
+    (last-slot i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Deterministic PRNG, Fisher-Yates Shuffler, and Byte Packing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Deterministic SplitMix-style hash returning a non-negative 31-bit integer.
+  (def- hash31 ((x i64) (seed i64)) -> i64
+    (let* ((a (fxand (fx+ (fx* (fx+ x 1) 1103515245) (fx+ (fx* seed 2654435761) 12345)) 2147483647))
+           (b (fxxor a (fxshr a 13)))
+           (c (fxand (fx* b 1274126177) 2147483647)))
+      (fxxor c (fxshr c 16))))
+
+  ;; Deterministic float in [-1.0, 1.0] derived from (a, b).
+  (def- det-f64 ((a i64) (b i64)) -> f64
+    (let ((u (fxmod (hash31 a b) 65536)))
+      (f64- (f64/ (f64 u) 32768.0) 1.0)))
+
+  ;; Fills identity permutation [0, 1, ..., n-1].
+  (def- init-perm-loop ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      v
+      (init-perm-loop (i64-vec-set v i i) (fx+ i 1) n)))
+
+  ;; Deterministic Fisher-Yates shuffle over v[0..n) using seed.
+  (def- shuffle-loop ((v !i64-vec) (i i64) (seed i64)) -> i64-vec
+    (if (fx<= i 0)
+      v
+      (let* ((j (fxmod (hash31 i seed) (fx+ i 1)))
+             (vi (i64-vec-ref v i))
+             (vj (i64-vec-ref v j))
+             ((v1 !i64-vec) (i64-vec-set v i vj))
+             ((v2 !i64-vec) (i64-vec-set v1 j vi)))
+        (shuffle-loop v2 (fx- i 1) seed))))
+
+  ;; Builds an epoch sample permutation (shuffled when do-shuffle is true).
+  (def- make-epoch-perm ((n i64) (seed i64) (epoch i64) (do-shuffle bool)) -> i64-vec
+    (let (((v0 !i64-vec) (init-perm-loop (i64-vec-make n 0) 0 n)))
+      (if do-shuffle
+        (shuffle-loop v0 (fx- n 1) (fx+ seed (fx* epoch 1000003)))
+        v0)))
+
+  ;; Maps dtype symbol ('f32/'bf16/'f16) to wire dtype string, or "" if unsupported.
+  (def- dt-wire ((dt sym)) -> str
+    (cond
+      ((eq dt 'f32) "f32")
+      ((eq dt 'bf16) "bf16")
+      ((eq dt 'f16) "f16")
+      (t "")))
+
+  ;; Packs an f32-vec into little-endian bytes for 'f32, 'bf16, or 'f16.
+  (def- pack-f32v-bf16-loop ((v f32-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n)
+      out
+      (let* ((bits (bc/bf16-to-bits (f32-vec-ref v i)))
+             (off (fx* i 2))
+             ((o1 !u8-vec) (u8-vec-set out off (fxand bits 255)))
+             ((o2 !u8-vec) (u8-vec-set o1 (fx+ off 1) (fxand (fxshr bits 8) 255))))
+        (pack-f32v-bf16-loop v (fx+ i 1) n o2))))
+
+  ;; Packs an f32-vec into little-endian f16 bytes.
+  (def- pack-f32v-f16-loop ((v f32-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n)
+      out
+      (let* ((bits (bc/f16-to-bits (f32-vec-ref v i)))
+             (off (fx* i 2))
+             ((o1 !u8-vec) (u8-vec-set out off (fxand bits 255)))
+             ((o2 !u8-vec) (u8-vec-set o1 (fx+ off 1) (fxand (fxshr bits 8) 255))))
+        (pack-f32v-f16-loop v (fx+ i 1) n o2))))
+
+  ;; Encodes an f32-vec as raw bytes matching wire dtype dt ('f32, 'bf16, or 'f16).
+  (def- pack-f32v-dt ((dt sym) (v f32-vec)) -> str
+    (cond
+      ((eq dt 'bf16)
+       (bc/u8-vec-to-bytes (let (((out !u8-vec) (u8-vec-make (fx* (f32-vec-len v) 2) 0)))
+                             (pack-f32v-bf16-loop v 0 (f32-vec-len v) out))))
+      ((eq dt 'f16)
+       (bc/u8-vec-to-bytes (let (((out !u8-vec) (u8-vec-make (fx* (f32-vec-len v) 2) 0)))
+                             (pack-f32v-f16-loop v 0 (f32-vec-len v) out))))
+      (t (bc/u8-vec-to-bytes (bc/pack-f32-vec-le v)))))
+
+  ;; Packs an i32-vec into little-endian raw bytes.
+  (def- pack-i32v-loop ((v i32-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n)
+      out
+      (let* ((u (fxand (i32-vec-ref v i) 4294967295))
+             (off (fx* i 4))
+             ((o1 !u8-vec) (u8-vec-set out off (fxand u 255)))
+             ((o2 !u8-vec) (u8-vec-set o1 (fx+ off 1) (fxand (fxshr u 8) 255)))
+             ((o3 !u8-vec) (u8-vec-set o2 (fx+ off 2) (fxand (fxshr u 16) 255)))
+             ((o4 !u8-vec) (u8-vec-set o3 (fx+ off 3) (fxand (fxshr u 24) 255))))
+        (pack-i32v-loop v (fx+ i 1) n o4))))
+
+  ;; Encodes an i32-vec as little-endian raw bytes.
+  (def- pack-i32v ((v i32-vec)) -> str
+    (bc/u8-vec-to-bytes (let (((out !u8-vec) (u8-vec-make (fx* (i32-vec-len v) 4) 0)))
+                          (pack-i32v-loop v 0 (i32-vec-len v) out))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Synthetic Learnable DLRM-V2 & Jagged HSTU Batch Generators
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fills one DLRM sample's dense features in place into x.
+  (def- dlrm-dense-row-fill ((x !f32-vec) (sid i64) (row i64) (d i64) (in-dim i64) (seed i64))
+    -> !f32-vec
+    (if (fx>= d in-dim)
+      x
+      (let* ((v (det-f64 (fx+ (fx* sid 131) d) seed))
+             ((x1 !f32-vec) (f32-vec-set x (fx+ (fx* row in-dim) d) v)))
+        (dlrm-dense-row-fill x1 sid row (fx+ d 1) in-dim seed))))
+
+  ;; Computes one DLRM sample's deterministic dense ground-truth linear signal.
+  (def- dlrm-dense-row-sig ((sid i64) (d i64) (in-dim i64) (seed i64) (sig f64)) -> f64
+    (if (fx>= d in-dim)
+      sig
+      (let ((v (det-f64 (fx+ (fx* sid 131) d) seed))
+            (w (f64* (if (fx= (fxmod d 2) 0) 1.0 -1.0)
+                     (f64/ 1.2 (f64 (fx+ 1 (fxmod d 4)))))))
+        (dlrm-dense-row-sig sid (fx+ d 1) in-dim seed (f64+ sig (f64* v w))))))
+
+  ;; Fills one DLRM sample's sparse bag indices for all nt tables in place into idx.
+  (def- dlrm-sparse-bag-fill ((idx !i32-vec) (sid i64) (row i64) (b i64) (t-idx i64)
+                              (nt i64) (k i64) (bag-len i64) (vocab i64) (seed i64)) -> !i32-vec
+    (cond
+      ((fx>= t-idx nt) idx)
+      ((fx>= k bag-len)
+       (dlrm-sparse-bag-fill idx sid row b (fx+ t-idx 1) nt 0 bag-len vocab seed))
+      (t
+       (let* ((tok (fxmod (hash31 (fx+ (fx* sid 977) (fx+ (fx* t-idx 31) k)) (fx+ seed 7)) vocab))
+              (pos (fx+ (fx* (fx+ (fx* t-idx b) row) bag-len) k))
+              ((idx1 !i32-vec) (i32-vec-set idx pos tok)))
+         (dlrm-sparse-bag-fill idx1 sid row b t-idx nt (fx+ k 1) bag-len vocab seed)))))
+
+  ;; Computes one DLRM sample's deterministic sparse ground-truth signal.
+  (def- dlrm-sparse-bag-sig ((sid i64) (t-idx i64) (nt i64) (k i64)
+                             (bag-len i64) (vocab i64) (seed i64) (sig f64)) -> f64
+    (cond
+      ((fx>= t-idx nt) sig)
+      ((fx>= k bag-len)
+       (dlrm-sparse-bag-sig sid (fx+ t-idx 1) nt 0 bag-len vocab seed sig))
+      (t
+       (let* ((tok (fxmod (hash31 (fx+ (fx* sid 977) (fx+ (fx* t-idx 31) k)) (fx+ seed 7)) vocab))
+              (tw (f64* 0.65 (f64- (f64/ (f64 (fxmod tok 16)) 8.0) 0.9375))))
+         (dlrm-sparse-bag-sig sid t-idx nt (fx+ k 1) bag-len vocab seed
+                              (f64+ sig (f64/ tw (f64 bag-len))))))))
+
+  ;; Fills CSR offsets [0, bag-len, 2*bag-len, ..., nt*b*bag-len].
+  (def- dlrm-offs-loop ((offs !i32-vec) (i i64) (n i64) (bag-len i64)) -> i32-vec
+    (if (fx> i n)
+      offs
+      (dlrm-offs-loop (i32-vec-set offs i (fx* i bag-len)) (fx+ i 1) n bag-len)))
+
+  ;; Generates one complete DLRM-V2 mini-batch (x, idx, offs, y-f32, y-f64) from perm[start..start+b).
+  (def- dlrm-gen-rows-loop ((cfg DlrmDataCfg) (perm i64-vec) (start i64) (row i64) (b i64)
+                            (x !f32-vec) (idx !i32-vec) (yf32 !f32-vec) (yf64 !f64-vec)) -> vec
+    (if (fx>= row b)
+      (vec x idx yf32 yf64)
+      (let* ((sid (i64-vec-ref perm (fx+ start row)))
+             (in-dim (dlrmdatacfg-in-dim cfg))
+             (nt (dlrmdatacfg-nt cfg))
+             (vocab (dlrmdatacfg-vocab-size cfg))
+             (bag-len (dlrmdatacfg-bag-len cfg))
+             (seed (dlrmdatacfg-seed cfg))
+             ((x1 !f32-vec) (dlrm-dense-row-fill x sid row 0 in-dim seed))
+             (dsig (dlrm-dense-row-sig sid 0 in-dim seed 0.0))
+             ((idx1 !i32-vec) (dlrm-sparse-bag-fill idx sid row b 0 nt 0 bag-len vocab seed))
+             (ssig (dlrm-sparse-bag-sig sid 0 nt 0 bag-len vocab seed 0.0))
+             ;; Deterministic learnable CTR label: logistic probability + seeded Bernoulli draw.
+             (logit (f64+ (f64* 1.4 dsig) (f64* 1.6 ssig)))
+             (prob (mp/sigmoid logit))
+             (u (f64/ (f64 (fxmod (hash31 sid (fx+ seed 991)) 100000)) 100000.0))
+             (lbl (if (f64< u prob) 1.0 0.0))
+             ((yf32-1 !f32-vec) (f32-vec-set yf32 row lbl))
+             ((yf64-1 !f64-vec) (f64-vec-set yf64 row lbl)))
+        (dlrm-gen-rows-loop cfg perm start (fx+ row 1) b x1 idx1 yf32-1 yf64-1))))
+
+  ;; Builds BulkTensors and host labels for DLRM batch idx.
+  (def- build-dlrm-batch ((cfg DlrmDataCfg) (perm i64-vec) (bidx i64)) -> vec
+    (let* ((b (dlrmdatacfg-batch-size cfg))
+           (in-dim (dlrmdatacfg-in-dim cfg))
+           (nt (dlrmdatacfg-nt cfg))
+           (bag-len (dlrmdatacfg-bag-len cfg))
+           (dt (dlrmdatacfg-dt cfg))
+           (start (fx* bidx b))
+           (n-bags (fx* nt b))
+           (nnz (fx* n-bags bag-len))
+           (st (let* (((x0 !f32-vec) (f32-vec-make (fx* b in-dim) 0.0))
+                      ((idx0 !i32-vec) (i32-vec-make nnz 0))
+                      ((yf32-0 !f32-vec) (f32-vec-make b 0.0))
+                      ((yf64-0 !f64-vec) (f64-vec-make b 0.0)))
+                 (dlrm-gen-rows-loop cfg perm start 0 b x0 idx0 yf32-0 yf64-0)))
+           (offs (let (((o0 !i32-vec) (i32-vec-make (fx+ n-bags 1) 0)))
+                   (dlrm-offs-loop o0 0 n-bags bag-len)))
+           (bxs (list (rb/make-bulktensor (dt-wire dt) (fx* b in-dim) (pack-f32v-dt dt (at st 0)))
+                      (rb/make-bulktensor "i32" nnz (pack-i32v (at st 1)))
+                      (rb/make-bulktensor "i32" (fx+ n-bags 1) (pack-i32v offs))
+                      (rb/make-bulktensor "f32" b (pack-f32v-dt 'f32 (at st 2))))))
+      (vec bxs b 0 nil (at st 3))))
+
+  ;; Fills one jagged HSTU token sequence x[off..off+sl, d-model) in place.
+  (def- hstu-fill-seq-loop ((x !f32-vec) (sid i64) (tok i64) (sl i64) (d i64)
+                            (d-model i64) (off i64) (seed i64)) -> !f32-vec
+    (cond
+      ((fx>= tok sl) x)
+      ((fx>= d d-model)
+       (hstu-fill-seq-loop x sid (fx+ tok 1) sl 0 d-model off seed))
+      (t
+       (let* ((v (det-f64 (fx+ (fx* sid 503) (fx+ (fx* tok 37) d)) seed))
+              (pos (fx+ (fx* (fx+ off tok) d-model) d))
+              ((x1 !f32-vec) (f32-vec-set x pos v)))
+         (hstu-fill-seq-loop x1 sid tok sl (fx+ d 1) d-model off seed)))))
+
+  ;; Computes deterministic HSTU sequence label signal from first 4 feature dims.
+  (def- hstu-seq-sig ((sid i64) (tok i64) (sl i64) (d i64) (seed i64) (sig f64)) -> f64
+    (cond
+      ((fx>= tok sl) sig)
+      ((fx>= d 4) (hstu-seq-sig sid (fx+ tok 1) sl 0 seed sig))
+      (t (hstu-seq-sig sid tok sl (fx+ d 1) seed
+                       (f64+ sig (det-f64 (fx+ (fx* sid 503) (fx+ (fx* tok 37) d)) seed))))))
+
+  ;; Generates variable-length jagged HSTU batch (x, cu_seqlens, y-f32, y-f64).
+  (def- hstu-gen-rows-loop ((cfg HstuDataCfg) (perm i64-vec) (start i64) (row i64) (b i64)
+                            (cur-off i64) (cu-rev (list i64)) (cu-vec !i32-vec)
+                            (x !f32-vec) (yf32 !f32-vec) (yf64 !f64-vec)) -> vec
+    (if (fx>= row b)
+      (vec x cu-vec yf32 yf64 cur-off (reverse cu-rev))
+      (let* ((sid (i64-vec-ref perm (fx+ start row)))
+             (min-sl (hstudatacfg-min-seq-len cfg))
+             (max-sl (hstudatacfg-max-seq-len cfg))
+             (span (fx+ (fx- max-sl min-sl) 1))
+             (seed (hstudatacfg-seed cfg))
+             (sl (fx+ min-sl (fxmod (hash31 sid (fx+ seed 53)) span)))
+             (d-model (hstudatacfg-d-model cfg))
+             ((x1 !f32-vec) (hstu-fill-seq-loop x sid 0 sl 0 d-model cur-off seed))
+             (sig (f64/ (hstu-seq-sig sid 0 sl 0 seed 0.0) (f64 (fx* sl 4))))
+             (lbl (if (f64> sig 0.0) 1.0 0.0))
+             (nxt-off (fx+ cur-off sl))
+             ((cu1 !i32-vec) (i32-vec-set cu-vec (fx+ row 1) nxt-off))
+             ((yf32-1 !f32-vec) (f32-vec-set yf32 row lbl))
+             ((yf64-1 !f64-vec) (f64-vec-set yf64 row lbl)))
+        (hstu-gen-rows-loop cfg perm start (fx+ row 1) b nxt-off (cons nxt-off cu-rev)
+                            cu1 x1 yf32-1 yf64-1))))
+
+  ;; Builds BulkTensors, total_l, cu_seqlens list, and host labels for HSTU batch bidx.
+  (def- build-hstu-batch ((cfg HstuDataCfg) (perm i64-vec) (bidx i64)) -> vec
+    (let* ((b (hstudatacfg-batch-size cfg))
+           (max-sl (hstudatacfg-max-seq-len cfg))
+           (d-model (hstudatacfg-d-model cfg))
+           (dt (hstudatacfg-dt cfg))
+           (cap-el (fx* (fx* b max-sl) d-model))
+           (start (fx* bidx b))
+           (st (let* (((x0 !f32-vec) (f32-vec-make cap-el 0.0))
+                      ((cu0 !i32-vec) (i32-vec-make (fx+ b 1) 0))
+                      ((yf32-0 !f32-vec) (f32-vec-make b 0.0))
+                      ((yf64-0 !f64-vec) (f64-vec-make b 0.0)))
+                 (hstu-gen-rows-loop cfg perm start 0 b 0 (list 0) cu0 x0 yf32-0 yf64-0)))
+           (bxs (list (rb/make-bulktensor (dt-wire dt) cap-el (pack-f32v-dt dt (at st 0)))
+                      (rb/make-bulktensor "i32" (fx+ b 1) (pack-i32v (at st 1)))
+                      (rb/make-bulktensor "f32" b (pack-f32v-dt 'f32 (at st 2))))))
+      (vec bxs b (at st 4) (at st 5) (at st 3))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; GPU Resource Allocation & Rollback-Safe Cleanup
+  ;; ---------------------------------------------------------------------------
+
+  ;; Frees a list of positive GPU tensor handles on sess, collecting the first error while freeing all.
+  (def- free-handles-loop! ((sess rt/RtSession) (hs (list i64)) (first-err (? str)))
+    -> (? str) (!io !net !try)
+    (if (null hs)
+      first-err
+      (let* ((h (car hs))
+             (err1 (if (fx> h 0)
+                     (let ((r (rt/rt-free sess h)))
+                       (if (and (null first-err) (eq (car r) 'err)) (str (cdr r)) first-err))
+                     first-err)))
+        (free-handles-loop! sess (cdr hs) err1))))
+
+  ;; Frees all handles owned by one PingPongSlot.
+  (def- free-slot! ((sess rt/RtSession) (sl PingPongSlot)) -> (? str) (!io !net !try)
+    (free-handles-loop! sess
+                        (list (pingpongslot-x-h sl) (pingpongslot-idx-h sl)
+                              (pingpongslot-off-h sl) (pingpongslot-cu-h sl)
+                              (pingpongslot-y-h sl))
+                        nil))
+
+  ;; Allocates one ping-pong GPU buffer slot for DLRM-V2, rolling back on any allocation error.
+  (def- alloc-dlrm-slot! ((sess rt/RtSession) (cfg DlrmDataCfg)) -> (pair sym any) (!io !net !try)
+    (let* ((b (dlrmdatacfg-batch-size cfg))
+           (wdt (dt-wire (dlrmdatacfg-dt cfg)))
+           (x-el (fx* b (dlrmdatacfg-in-dim cfg)))
+           (n-bags (fx* (dlrmdatacfg-nt cfg) b))
+           (nnz (fx* n-bags (dlrmdatacfg-bag-len cfg)))
+           (rx (cg/cg-alloc! sess wdt x-el)))
+      (if (eq (car rx) 'err)
+        rx
+        (let ((ri (cg/cg-alloc! sess "i32" nnz)))
+          (if (eq (car ri) 'err)
+            (let ((_f (rt/rt-free sess (cdr rx)))) ri)
+            (let ((ro (cg/cg-alloc! sess "i32" (fx+ n-bags 1))))
+              (if (eq (car ro) 'err)
+                (let ((_f (free-handles-loop! sess (list (cdr rx) (cdr ri)) nil))) ro)
+                (let ((ry (cg/cg-alloc! sess "f32" b)))
+                  (if (eq (car ry) 'err)
+                    (let ((_f (free-handles-loop! sess (list (cdr rx) (cdr ri) (cdr ro)) nil))) ry)
+                    (cons 'ok (make-pingpongslot (cdr rx) (cdr ri) (cdr ro) 0 (cdr ry))))))))))))
+
+  ;; Allocates one ping-pong GPU buffer slot for Jagged HSTU, rolling back on any allocation error.
+  (def- alloc-hstu-slot! ((sess rt/RtSession) (cfg HstuDataCfg)) -> (pair sym any) (!io !net !try)
+    (let* ((b (hstudatacfg-batch-size cfg))
+           (wdt (dt-wire (hstudatacfg-dt cfg)))
+           (cap-el (fx* (fx* b (hstudatacfg-max-seq-len cfg)) (hstudatacfg-d-model cfg)))
+           (rx (cg/cg-alloc! sess wdt cap-el)))
+      (if (eq (car rx) 'err)
+        rx
+        (let ((rc (cg/cg-alloc! sess "i32" (fx+ b 1))))
+          (if (eq (car rc) 'err)
+            (let ((_f (rt/rt-free sess (cdr rx)))) rc)
+            (let ((ry (cg/cg-alloc! sess "f32" b)))
+              (if (eq (car ry) 'err)
+                (let ((_f (free-handles-loop! sess (list (cdr rx) (cdr rc)) nil))) ry)
+                (cons 'ok (make-pingpongslot (cdr rx) 0 0 (cdr rc) (cdr ry))))))))))
+
+  ;; Frees a list of positive CUDA event ids, ignoring zeros.
+  (def- free-events-loop! ((sess rt/RtSession) (evs (list i64)) (first-err (? str)))
+    -> (? str) (!io !net !try)
+    (if (null evs)
+      first-err
+      (let* ((e (car evs))
+             (err1 (if (fx> e 0)
+                     (let ((r (cs/event-free! sess e)))
+                       (if (and (null first-err) (eq (car r) 'err)) (str (cdr r)) first-err))
+                     first-err)))
+        (free-events-loop! sess (cdr evs) err1))))
+
+  ;; Creates secondary non-blocking H2D stream + 4 CUDA events (ev0/ev1 H2D-done, comp-ev0/comp-ev1 compute-done).
+  (def- alloc-prefetch-sync! ((sess rt/RtSession) (prefetch bool)) -> (pair sym any) (!io !net !try)
+    (if (not prefetch)
+      (cons 'ok (vec 0 0 0 0 0))
+      (let ((rs (cs/stream-create! sess 0)))
+        (if (eq (car rs) 'err)
+          rs
+          (let* ((sid (cdr rs))
+                 (re0 (cs/event-create! sess))
+                 (re1 (if (eq (car re0) 'ok) (cs/event-create! sess) re0))
+                 (rc0 (if (eq (car re1) 'ok) (cs/event-create! sess) re1))
+                 (rc1 (if (eq (car rc0) 'ok) (cs/event-create! sess) rc0)))
+            (if (eq (car rc1) 'err)
+              (let* ((evs (list (if (eq (car re0) 'ok) (cdr re0) 0)
+                                (if (eq (car re1) 'ok) (cdr re1) 0)
+                                (if (eq (car rc0) 'ok) (cdr rc0) 0)))
+                     (_fe (free-events-loop! sess evs nil))
+                     (_fs (cs/stream-free! sess sid)))
+                rc1)
+              (cons 'ok (vec sid (cdr re0) (cdr re1) (cdr rc0) (cdr rc1)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public DataLoader Lifecycle
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validates DlrmDataCfg, returning "" when valid or an error string.
+  (def- dlrm-cfg-err ((c DlrmDataCfg)) -> str
+    (cond
+      ((fx<= (dlrmdatacfg-num-samples c) 0) "num-samples must be > 0")
+      ((fx<= (dlrmdatacfg-batch-size c) 0) "batch-size must be > 0")
+      ((fx< (dlrmdatacfg-num-samples c) (dlrmdatacfg-batch-size c)) "num-samples must be >= batch-size")
+      ((fx<= (dlrmdatacfg-in-dim c) 0) "in-dim must be > 0")
+      ((fx<= (dlrmdatacfg-nt c) 0) "nt must be > 0")
+      ((fx<= (dlrmdatacfg-vocab-size c) 0) "vocab-size must be > 0")
+      ((fx<= (dlrmdatacfg-bag-len c) 0) "bag-len must be > 0")
+      ((equal (dt-wire (dlrmdatacfg-dt c)) "") "dt must be 'f32, 'bf16, or 'f16")
+      (t "")))
+
+  ;; Validates HstuDataCfg, returning "" when valid or an error string.
+  (def- hstu-cfg-err ((c HstuDataCfg)) -> str
+    (cond
+      ((fx<= (hstudatacfg-num-samples c) 0) "num-samples must be > 0")
+      ((fx<= (hstudatacfg-batch-size c) 0) "batch-size must be > 0")
+      ((fx< (hstudatacfg-num-samples c) (hstudatacfg-batch-size c)) "num-samples must be >= batch-size")
+      ((fx<= (hstudatacfg-d-model c) 0) "d-model must be > 0")
+      ((fx<= (hstudatacfg-min-seq-len c) 0) "min-seq-len must be > 0")
+      ((fx< (hstudatacfg-max-seq-len c) (hstudatacfg-min-seq-len c)) "max-seq-len must be >= min-seq-len")
+      ((equal (dt-wire (hstudatacfg-dt c)) "") "dt must be 'f32, 'bf16, or 'f16")
+      (t "")))
+
+  ;; Creates a double-buffered GPU RecSysLoader for tabular DLRM-V2 training/eval.
+  (def recsys-loader-create-dlrm! ((sess rt/RtSession) (cfg DlrmDataCfg))
+    -> (pair sym any) (!io !net !try)
+    (let ((err (dlrm-cfg-err cfg)))
+      (if (not (equal err ""))
+        (cons 'err (cat "recsys-loader-create-dlrm!: " err))
+        (let ((rs0 (alloc-dlrm-slot! sess cfg)))
+          (if (eq (car rs0) 'err)
+            rs0
+            (let ((rs1 (alloc-dlrm-slot! sess cfg)))
+              (if (eq (car rs1) 'err)
+                (let ((_f (free-slot! sess (cdr rs0)))) rs1)
+                (let ((rsync (alloc-prefetch-sync! sess (dlrmdatacfg-prefetch cfg))))
+                  (if (eq (car rsync) 'err)
+                    (let ((_f0 (free-slot! sess (cdr rs0)))
+                          (_f1 (free-slot! sess (cdr rs1))))
+                      rsync)
+                    (let* ((sv (cdr rsync))
+                           (nb (fx/ (dlrmdatacfg-num-samples cfg) (dlrmdatacfg-batch-size cfg)))
+                           (perm (make-epoch-perm (dlrmdatacfg-num-samples cfg)
+                                                  (dlrmdatacfg-seed cfg) 0
+                                                  (dlrmdatacfg-shuffle cfg))))
+                      (cons 'ok (make-recsysloader 'dlrm cfg perm 0 0 nb
+                                                   (dlrmdatacfg-prefetch cfg)
+                                                   (cdr rs0) (cdr rs1) 0 nil nil
+                                                   (at sv 0) (at sv 1) (at sv 2)
+                                                   (at sv 3) (at sv 4) nil nil -1))))))))))))
+
+  ;; Creates a double-buffered GPU RecSysLoader for variable-length jagged HSTU sequences.
+  (def recsys-loader-create-hstu! ((sess rt/RtSession) (cfg HstuDataCfg))
+    -> (pair sym any) (!io !net !try)
+    (let ((err (hstu-cfg-err cfg)))
+      (if (not (equal err ""))
+        (cons 'err (cat "recsys-loader-create-hstu!: " err))
+        (let ((rs0 (alloc-hstu-slot! sess cfg)))
+          (if (eq (car rs0) 'err)
+            rs0
+            (let ((rs1 (alloc-hstu-slot! sess cfg)))
+              (if (eq (car rs1) 'err)
+                (let ((_f (free-slot! sess (cdr rs0)))) rs1)
+                (let ((rsync (alloc-prefetch-sync! sess (hstudatacfg-prefetch cfg))))
+                  (if (eq (car rsync) 'err)
+                    (let ((_f0 (free-slot! sess (cdr rs0)))
+                          (_f1 (free-slot! sess (cdr rs1))))
+                      rsync)
+                    (let* ((sv (cdr rsync))
+                           (nb (fx/ (hstudatacfg-num-samples cfg) (hstudatacfg-batch-size cfg)))
+                           (perm (make-epoch-perm (hstudatacfg-num-samples cfg)
+                                                  (hstudatacfg-seed cfg) 0
+                                                  (hstudatacfg-shuffle cfg))))
+                      (cons 'ok (make-recsysloader 'hstu cfg perm 0 0 nb
+                                                   (hstudatacfg-prefetch cfg)
+                                                   (cdr rs0) (cdr rs1) 0 nil nil
+                                                   (at sv 0) (at sv 1) (at sv 2)
+                                                   (at sv 3) (at sv 4) nil nil -1))))))))))))
+
+  ;; Generic loader constructor accepting either a DlrmDataCfg or HstuDataCfg.
+  (def recsys-loader-create! ((sess rt/RtSession) (cfg any)) -> (pair sym any) (!io !net !try)
+    (cond
+      ((dlrmdatacfg-p cfg) (recsys-loader-create-dlrm! sess cfg))
+      ((hstudatacfg-p cfg) (recsys-loader-create-hstu! sess cfg))
+      (t (cons 'err "recsys-loader-create!: expected DlrmDataCfg or HstuDataCfg"))))
+
+  ;; Returns the PingPongSlot for index 0 or 1.
+  (def- loader-slot ((ld RecSysLoader) (sidx i64)) -> PingPongSlot
+    (if (fx= sidx 0) (recsysloader-slot0 ld) (recsysloader-slot1 ld)))
+
+  ;; Returns the H2D-done CUDA event id for ping-pong slot 0 or 1.
+  (def- loader-event ((ld RecSysLoader) (sidx i64)) -> i64
+    (if (fx= sidx 0) (recsysloader-ev0 ld) (recsysloader-ev1 ld)))
+
+  ;; Returns the compute-done CUDA event id for ping-pong slot 0 or 1.
+  (def- loader-comp-event ((ld RecSysLoader) (sidx i64)) -> i64
+    (if (fx= sidx 0) (recsysloader-comp-ev0 ld) (recsysloader-comp-ev1 ld)))
+
+  ;; Returns true iff slot sidx has an armed compute-done event that h2d-stream must wait on.
+  (def- loader-slot-used-p ((ld RecSysLoader) (sidx i64)) -> bool
+    (if (fx= sidx 0) (recsysloader-slot0-used ld) (recsysloader-slot1-used ld)))
+
+  ;; Rebuilds RecSysLoader with updated cursor, front-slot, prefetch cache, and slot-sync flags.
+  (def- loader-with-state ((ld RecSysLoader) (perm i64-vec) (ep i64) (cur i64) (fs i64)
+                           (pre bool) (pb (? RecSysBatch)) (u0 bool) (u1 bool) (ls i64)) -> RecSysLoader
+    (make-recsysloader (recsysloader-kind ld) (recsysloader-cfg ld) perm ep cur
+                       (recsysloader-num-batches ld) (recsysloader-prefetch ld)
+                       (recsysloader-slot0 ld) (recsysloader-slot1 ld)
+                       fs pre pb (recsysloader-h2d-stream ld)
+                       (recsysloader-ev0 ld) (recsysloader-ev1 ld)
+                       (recsysloader-comp-ev0 ld) (recsysloader-comp-ev1 ld)
+                       u0 u1 ls))
+
+  ;; Target device handle list for one slot according to loader kind.
+  (def- slot-targets ((kind sym) (sl PingPongSlot)) -> (list i64)
+    (if (eq kind 'dlrm)
+      (list (pingpongslot-x-h sl) (pingpongslot-idx-h sl)
+            (pingpongslot-off-h sl) (pingpongslot-y-h sl))
+      (list (pingpongslot-x-h sl) (pingpongslot-cu-h sl) (pingpongslot-y-h sl))))
+
+  ;; Records stream-0 compute completion for slot sidx so h2d-stream waits before overwriting it.
+  (def recsys-loader-mark-consumed! ((sess rt/RtSession) (ld RecSysLoader) (sidx i64))
+    -> (pair sym any) (!io !net !try)
+    (if (not (or (fx= sidx 0) (fx= sidx 1)))
+      (cons 'err (cat "recsys-loader-mark-consumed!: invalid slot index " (str sidx)))
+      (let* ((h2d-s (recsysloader-h2d-stream ld))
+             (cev (loader-comp-event ld sidx))
+             (rr (if (and (fx> h2d-s 0) (fx> cev 0))
+                   (cs/event-record! sess cev 0)
+                   (cons 'ok ""))))
+        (if (eq (car rr) 'err)
+          rr
+          (let* ((u0 (if (fx= sidx 0) t (recsysloader-slot0-used ld)))
+                 (u1 (if (fx= sidx 1) t (recsysloader-slot1-used ld)))
+                 (ls (if (fx= (recsysloader-last-slot ld) sidx) -1 (recsysloader-last-slot ld))))
+            (cons 'ok (loader-with-state ld (recsysloader-perm ld) (recsysloader-epoch ld)
+                                         (recsysloader-cursor ld) (recsysloader-front-slot ld)
+                                         (recsysloader-prefetched ld) (recsysloader-prefetched-batch ld)
+                                         u0 u1 ls)))))))
+
+  ;; Automatically marks any unacknowledged previously served slot as consumed on stream 0.
+  (def- guard-last-slot! ((sess rt/RtSession) (ld RecSysLoader)) -> (pair sym any) (!io !net !try)
+    (let ((ls (recsysloader-last-slot ld)))
+      (if (fx>= ls 0)
+        (recsys-loader-mark-consumed! sess ld ls)
+        (cons 'ok ld))))
+
+  ;; Uploads batch bidx into ping-pong slot sidx (waiting on comp-ev[sidx] before H2D to prevent WAR races).
+  (def- stage-batch! ((sess rt/RtSession) (ld RecSysLoader) (bidx i64) (sidx i64))
+    -> (pair sym any) (!io !fs !net !try)
+    (let ((gr (if (fx= (recsysloader-last-slot ld) sidx)
+                (recsys-loader-mark-consumed! sess ld sidx)
+                (cons 'ok ld))))
+      (if (eq (car gr) 'err)
+        gr
+        (let* ((ld1 (cdr gr))
+               (kind (recsysloader-kind ld1))
+               (cfg (recsysloader-cfg ld1))
+               (sl (loader-slot ld1 sidx))
+               (built (if (eq kind 'dlrm)
+                        (build-dlrm-batch cfg (recsysloader-perm ld1) bidx)
+                        (build-hstu-batch cfg (recsysloader-perm ld1) bidx)))
+               (bxs (at built 0))
+               (actual-b (at built 1))
+               (total-l (at built 2))
+               (cu-list (at built 3))
+               (lbls (at built 4))
+               (targets (slot-targets kind sl))
+               (h2d-s (recsysloader-h2d-stream ld1))
+               (ev (loader-event ld1 sidx))
+               (cev (loader-comp-event ld1 sidx))
+               (need-wait (and (fx> h2d-s 0) (fx> cev 0) (loader-slot-used-p ld1 sidx)))
+               (wr (if need-wait (cs/stream-wait-event! sess h2d-s cev) (cons 'ok ""))))
+          (if (eq (car wr) 'err)
+            wr
+            (let ((set-r (if (fx> h2d-s 0) (cs/stream-set! sess h2d-s) (cons 'ok ""))))
+              (if (eq (car set-r) 'err)
+                set-r
+                (let* ((ur (rb/rt-upload-multi-into sess targets bxs))
+                       (rec-r (if (and (r/ok-p ur) (fx> h2d-s 0) (fx> ev 0))
+                                (cs/event-record! sess ev h2d-s)
+                                (cons 'ok "")))
+                       (rst-r (if (fx> h2d-s 0) (cs/stream-set! sess 0) (cons 'ok ""))))
+                  (cond
+                    ((not (r/ok-p ur)) (cons 'err (cat "stage-batch! upload failed: " (str (r/err-err ur)))))
+                    ((eq (car rec-r) 'err) rec-r)
+                    ((eq (car rst-r) 'err) rst-r)
+                    (t
+                     (let* ((in-dim (if (eq kind 'dlrm) (dlrmdatacfg-in-dim cfg) (hstudatacfg-d-model cfg)))
+                            (nt (if (eq kind 'dlrm) (dlrmdatacfg-nt cfg) 0))
+                            (vocab (if (eq kind 'dlrm) (dlrmdatacfg-vocab-size cfg) 0))
+                            (blen (if (eq kind 'dlrm) (dlrmdatacfg-bag-len cfg) 0))
+                            (dt (if (eq kind 'dlrm) (dlrmdatacfg-dt cfg) (hstudatacfg-dt cfg)))
+                            (batch (make-recsysbatch kind bidx sidx actual-b total-l cu-list
+                                                     (pingpongslot-x-h sl) (pingpongslot-idx-h sl)
+                                                     (pingpongslot-off-h sl) (pingpongslot-cu-h sl)
+                                                     (pingpongslot-y-h sl) lbls
+                                                     in-dim nt vocab blen dt))
+                            (u0 (if (fx= sidx 0) nil (recsysloader-slot0-used ld1)))
+                            (u1 (if (fx= sidx 1) nil (recsysloader-slot1-used ld1))))
+                       (cons 'ok (cons batch (loader-with-state ld1 (recsysloader-perm ld1)
+                                                                (recsysloader-epoch ld1)
+                                                                (recsysloader-cursor ld1)
+                                                                (recsysloader-front-slot ld1)
+                                                                (recsysloader-prefetched ld1)
+                                                                (recsysloader-prefetched-batch ld1)
+                                                                u0 u1 (recsysloader-last-slot ld1)))))))))))))))
+
+  ;; Prefetches the next batch at cursor into front-slot if not already staged.
+  ;; Call after launching compute on stream 0 to overlap CPU synthesis + async H2D with GPU compute.
+  (def recsys-loader-prefetch! ((sess rt/RtSession) (ld RecSysLoader))
+    -> (pair sym any) (!io !fs !net !try)
+    (let ((cur (recsysloader-cursor ld))
+          (nb (recsysloader-num-batches ld)))
+      (cond
+        ((or (recsysloader-prefetched ld) (fx>= cur nb)) (cons 'ok ld))
+        (t
+         (let ((sr (stage-batch! sess ld cur (recsysloader-front-slot ld))))
+           (if (eq (car sr) 'err)
+             sr
+             (let ((batch (car (cdr sr)))
+                   (ld1 (cdr (cdr sr))))
+               (cons 'ok (loader-with-state ld1 (recsysloader-perm ld1) (recsysloader-epoch ld1)
+                                            cur (recsysloader-front-slot ld1) t batch
+                                            (recsysloader-slot0-used ld1)
+                                            (recsysloader-slot1-used ld1)
+                                            (recsysloader-last-slot ld1))))))))))
+
+  ;; Returns (ok . (batch-or-nil . next-loader)), synchronizing stream 0 with H2D completion of front-slot.
+  ;; Does not block to stage batch t+1 before returning batch t; call recsys-loader-prefetch! after launch.
+  (def recsys-loader-next! ((sess rt/RtSession) (ld RecSysLoader))
+    -> (pair sym any) (!io !fs !net !try)
+    (let ((cur (recsysloader-cursor ld))
+          (nb (recsysloader-num-batches ld)))
+      (if (fx>= cur nb)
+        (cons 'ok (cons nil ld))
+        (let ((gr (guard-last-slot! sess ld)))
+          (if (eq (car gr) 'err)
+            gr
+            (let ((pr (recsys-loader-prefetch! sess (cdr gr))))
+              (if (eq (car pr) 'err)
+                pr
+                (let* ((ld1 (cdr pr))
+                       (batch (recsysloader-prefetched-batch ld1))
+                       (fs (recsysloader-front-slot ld1))
+                       (h2d-s (recsysloader-h2d-stream ld1))
+                       (ev (loader-event ld1 fs))
+                       (wr (if (and (fx> h2d-s 0) (fx> ev 0))
+                             (cs/stream-wait-event! sess 0 ev)
+                             (cons 'ok ""))))
+                  (if (eq (car wr) 'err)
+                    wr
+                    (cons 'ok (cons batch
+                                    (loader-with-state ld1 (recsysloader-perm ld1)
+                                                       (recsysloader-epoch ld1) (fx+ cur 1)
+                                                       (fx- 1 fs) nil nil
+                                                       (recsysloader-slot0-used ld1)
+                                                       (recsysloader-slot1-used ld1) fs))))))))))))
+
+  ;; Seeks loader to an explicit (epoch, cursor) position (e.g. for exact mid-epoch checkpoint resume).
+  (def recsys-loader-seek! ((sess rt/RtSession) (ld RecSysLoader) (epoch i64) (cursor i64))
+    -> (pair sym any) (!io !net !try)
+    (let ((nb (recsysloader-num-batches ld)))
+      (cond
+        ((fx< epoch 0) (cons 'err "recsys-loader-seek!: epoch must be >= 0"))
+        ((or (fx< cursor 0) (fx> cursor nb))
+         (cons 'err (cat "recsys-loader-seek!: cursor out of range [0, " (str nb) "]")))
+        (t
+         (let ((gr (guard-last-slot! sess ld)))
+           (if (eq (car gr) 'err)
+             gr
+             (let* ((ld1 (cdr gr))
+                    (h2d-s (recsysloader-h2d-stream ld1))
+                    (sr (if (fx> h2d-s 0) (cs/stream-sync! sess h2d-s) (cons 'ok ""))))
+               (if (eq (car sr) 'err)
+                 sr
+                 (let* ((kind (recsysloader-kind ld1))
+                        (cfg (recsysloader-cfg ld1))
+                        (perm1 (if (eq kind 'dlrm)
+                                 (make-epoch-perm (dlrmdatacfg-num-samples cfg)
+                                                  (dlrmdatacfg-seed cfg) epoch
+                                                  (dlrmdatacfg-shuffle cfg))
+                                 (make-epoch-perm (hstudatacfg-num-samples cfg)
+                                                  (hstudatacfg-seed cfg) epoch
+                                                  (hstudatacfg-shuffle cfg)))))
+                   (cons 'ok (loader-with-state ld1 perm1 epoch cursor 0 nil nil
+                                                (recsysloader-slot0-used ld1)
+                                                (recsysloader-slot1-used ld1) -1)))))))))))
+
+  ;; Resets loader to the next deterministic epoch (re-shuffling sample indices cleanly).
+  (def recsys-loader-reset! ((sess rt/RtSession) (ld RecSysLoader))
+    -> (pair sym any) (!io !net !try)
+    (recsys-loader-seek! sess ld (fx+ (recsysloader-epoch ld) 1) 0))
+
+  ;; Frees all ping-pong device buffers, CUDA events, and secondary H2D stream (rollback-safe, 0 leaks).
+  (def recsys-loader-free! ((sess rt/RtSession) (ld RecSysLoader))
+    -> (pair sym any) (!io !net !try)
+    (let* ((h2d-s (recsysloader-h2d-stream ld))
+           (_st0 (if (fx> h2d-s 0) (cs/stream-set! sess 0) (cons 'ok "")))
+           (_syc (rt/rt-sync sess))
+           (_sy0 (if (fx> h2d-s 0) (cs/stream-sync! sess h2d-s) (cons 'ok "")))
+           (e0 (free-slot! sess (recsysloader-slot0 ld)))
+           (e1 (free-slot! sess (recsysloader-slot1 ld)))
+           (ee (free-events-loop! sess
+                                  (list (recsysloader-ev0 ld) (recsysloader-ev1 ld)
+                                        (recsysloader-comp-ev0 ld) (recsysloader-comp-ev1 ld))
+                                  nil))
+           (rs (if (fx> h2d-s 0) (cs/stream-free! sess h2d-s) (cons 'ok ""))))
+      (cond
+        ((not (null e0)) (cons 'err e0))
+        ((not (null e1)) (cons 'err e1))
+        ((not (null ee)) (cons 'err ee))
+        ((eq (car rs) 'err) rs)
+        (t (cons 'ok t)))))
+
+  ;; Returns the number of full mini-batches per epoch.
+  (def recsys-loader-num-batches ((ld RecSysLoader)) -> i64
+    (recsysloader-num-batches ld))
+
+  ;; Returns the current zero-based epoch index.
+  (def recsys-loader-epoch ((ld RecSysLoader)) -> i64
+    (recsysloader-epoch ld))
+)
