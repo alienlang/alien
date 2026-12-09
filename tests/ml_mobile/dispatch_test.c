@@ -58,6 +58,25 @@ static int check_tables(void) {
            i->dot_q4_k != ampk_dot_q4_k_a8_256_dotprod || i->dot_q4_k_l3 != ampk_dot_q4_k_l3_a8_256_dotprod ||
            i->dot_q6_k != ampk_dot_q6_k_a8_256_dotprod || i->dot_q6_k_l3 != ampk_dot_q6_k_l3_a8_256_dotprod ||
            i->dot_f32 != ampk_dot_f32_neon;
+#elif defined(__wasm_simd128__)
+    const ampk_tier *w = &ampk_tier_wasm;
+    bad += w->quant_a8_32 != ampk_quant_a8_32_wasm || w->quant_a8_256 != ampk_quant_a8_256_wasm ||
+           w->dot_q8_0 != ampk_dot_q8_0_a8_32_wasm || w->dot_q4_0 != ampk_dot_q4_0_a8_32_wasm ||
+           w->dot_q8_0_l1 != ampk_dot_q8_0_l1_a8_32_wasm || w->dot_q4_0_l1 != ampk_dot_q4_0_l1_a8_32_wasm ||
+           w->dot_q8_0_l2 != ampk_dot_q8_0_l2_a8_32_wasm || w->dot_q4_0_l2 != ampk_dot_q4_0_l2_a8_32_wasm ||
+           w->dot_q4_k != ampk_dot_q4_k_a8_256_wasm || w->dot_q4_k_l3 != ampk_dot_q4_k_l3_a8_256_wasm ||
+           w->dot_q6_k != ampk_dot_q6_k_a8_256_wasm || w->dot_q6_k_l3 != ampk_dot_q6_k_l3_a8_256_wasm ||
+           w->dot_f32 != ampk_dot_f32_wasm;
+#if defined(__wasm_relaxed_simd__) || defined(AMPK_WASM_RELAXED_BUILD)
+    const ampk_tier *r = &ampk_tier_wasm_relaxed;
+    bad += r->quant_a8_32 != ampk_quant_a8_32_wasm || r->quant_a8_256 != ampk_quant_a8_256_wasm ||
+           r->dot_q8_0 != ampk_dot_q8_0_a8_32_wasm || r->dot_q4_0 != ampk_dot_q4_0_a8_32_wasm_relaxed ||
+           r->dot_q8_0_l1 != ampk_dot_q8_0_l1_a8_32_wasm || r->dot_q4_0_l1 != ampk_dot_q4_0_l1_a8_32_wasm_relaxed ||
+           r->dot_q8_0_l2 != ampk_dot_q8_0_l2_a8_32_wasm || r->dot_q4_0_l2 != ampk_dot_q4_0_l2_a8_32_wasm_relaxed ||
+           r->dot_q4_k != ampk_dot_q4_k_a8_256_wasm_relaxed || r->dot_q4_k_l3 != ampk_dot_q4_k_l3_a8_256_wasm_relaxed ||
+           r->dot_q6_k != ampk_dot_q6_k_a8_256_wasm || r->dot_q6_k_l3 != ampk_dot_q6_k_l3_a8_256_wasm ||
+           r->dot_f32 != ampk_dot_f32_wasm;
+#endif
 #endif
     if (bad != 0) hx_puts(2, "[FAIL] dispatch: a tier table entry points at the wrong function\n");
     return bad;
@@ -132,6 +151,25 @@ static int run_tier(const ampk_tier *t) {
     }
     if (ampk_f32_bits(t->dot_f32(x, y, 64)) != ampk_f32_bits(ref->dot_f32(x, y, 64))) bad++;
     if (ampk_f32_bits(t->dot_f32(x, y, 61)) != ampk_f32_bits(ref->dot_f32(x, y, 61))) bad++;
+    /* Zero-size contracts (nb == 0, n == 0, m == 0): +0.0f outputs and untouched canary on m == 0. */
+    if (ampk_f32_bits(t->dot_q8_0(0, 0, 0)) != 0u || ampk_f32_bits(t->dot_q4_0(0, 0, 0)) != 0u ||
+        ampk_f32_bits(t->dot_q4_k(0, 0, 0)) != 0u || ampk_f32_bits(t->dot_q4_k_l3(0, 0, 0, 0)) != 0u ||
+        ampk_f32_bits(t->dot_q6_k(0, 0, 0)) != 0u || ampk_f32_bits(t->dot_q6_k_l3(0, 0, 0, 0)) != 0u ||
+        ampk_f32_bits(t->dot_f32(0, 0, 0)) != 0u) bad++;
+    float z4[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    t->dot_q8_0_l1(0, 0, 0, 0, z4);
+    for (int i = 0; i < 4; i++) { if (ampk_f32_bits(z4[i]) != 0u) bad++; z4[i] = 1.0f; }
+    t->dot_q4_0_l1(0, 0, 0, 0, z4);
+    for (int i = 0; i < 4; i++) if (ampk_f32_bits(z4[i]) != 0u) bad++;
+    float z8[8];
+    for (int i = 0; i < 8; i++) z8[i] = ampk_bits_f32(0x5A5A5A5Au);
+    t->dot_q8_0_l2(0, 0, 0, 0, 2, z8);
+    t->dot_q4_0_l2(0, 0, 0, 0, 2, z8);
+    for (int i = 0; i < 8; i++) if (ampk_f32_bits(z8[i]) != 0x5A5A5A5Au) bad++;
+    t->dot_q8_0_l2(0, 0, ap, 1, 0, z8);
+    for (int i = 0; i < 8; i++) { if (ampk_f32_bits(z8[i]) != 0u) bad++; z8[i] = 1.0f; }
+    t->dot_q4_0_l2(0, 0, ap, 1, 0, z8);
+    for (int i = 0; i < 8; i++) if (ampk_f32_bits(z8[i]) != 0u) bad++;
     if (bad != 0) hx_puts(2, "[FAIL] dispatch: the detected tier's kernels differ from the scalar tier\n");
     return bad;
 }
@@ -143,6 +181,10 @@ int hx_main(int argc, char **argv) {
     }
 #if defined(__aarch64__)
     const char *none = "neon", *dp = "dotprod", *i8 = "neon", *both = "i8mm";
+#elif defined(__wasm_simd128__) && (defined(__wasm_relaxed_simd__) || defined(AMPK_WASM_RELAXED_BUILD))
+    const char *none = "wasm_relaxed", *dp = "wasm_relaxed", *i8 = "wasm_relaxed", *both = "wasm_relaxed";
+#elif defined(__wasm_simd128__)
+    const char *none = "wasm_simd128", *dp = "wasm_simd128", *i8 = "wasm_simd128", *both = "wasm_simd128";
 #else
     const char *none = "scalar", *dp = "scalar", *i8 = "scalar", *both = "scalar";
 #endif
@@ -175,6 +217,12 @@ int hx_main(int argc, char **argv) {
         hx_puts(2, "[FAIL] dispatch: ampk_tier_supported feature matrix mismatch\n");
         bad++;
     }
+#elif defined(__wasm_simd128__)
+    (void)f10; (void)f01;
+    if (!ampk_tier_supported(&ampk_tier_wasm, f00)) bad++;
+#if defined(__wasm_relaxed_simd__) || defined(AMPK_WASM_RELAXED_BUILD)
+    if (!ampk_tier_supported(&ampk_tier_wasm_relaxed, f00)) bad++;
+#endif
 #else
     (void)f10; (void)f01;
 #endif

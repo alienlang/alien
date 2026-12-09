@@ -32,8 +32,8 @@ tests/ml_mobile/runtime_harness.c runtime,packer,size
 tests/ml_mobile/alloc_interpose.c runtime,tokenizer,size
 tests/ml_mobile/runtime_a64_test.c runtime,size
 tests/ml_mobile/format_harness.c format,plan,size
-tests/ml_mobile/harness_wasm.c kernels,format,plan,tokenizer,size
-tests/ml_mobile/wasm_harness.js kernels,format,plan,tokenizer
+tests/ml_mobile/harness_wasm.c kernels,builds,format,plan,tokenizer,size
+tests/ml_mobile/wasm_harness.js kernels,builds,format,plan,tokenizer
 lib/ml_mobile/ref_numerics.aln pure,kernels,runtime,packer,mobile,fmt
 lib/ml_mobile/ref_layout.aln pure,kernels,runtime,packer,mobile,fmt
 lib/ml_mobile/ref_sample.aln pure,runtime,fmt
