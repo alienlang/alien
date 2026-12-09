@@ -163,6 +163,27 @@ export class AlienWebAmbsTransport {
 }
 
 /* Wave 14C: Opt-in O(log N) Variable-Height LazyList + Sticky Header + Gesture Reducers. */
+const _I64_MIN = -(1n << 63n);
+const _I64_MAX = (1n << 63n) - 1n;
+
+function _toU32(v) {
+  if (typeof v === 'bigint') return (v >= 0n && v <= 0xffffffffn) ? Number(v) : null;
+  if (typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 0xffffffff) return v;
+  return null;
+}
+
+function _toI32(v) {
+  if (typeof v === 'bigint') return (v >= -0x80000000n && v <= 0x7fffffffn) ? Number(v) : null;
+  if (typeof v === 'number' && Number.isInteger(v) && v >= -0x80000000 && v <= 0x7fffffff) return v;
+  return null;
+}
+
+function _toI64(v) {
+  if (typeof v === 'bigint') return (v >= _I64_MIN && v <= _I64_MAX) ? v : null;
+  if (typeof v === 'number' && Number.isSafeInteger(v)) return BigInt(v);
+  return null;
+}
+
 export class AlienWebVarList {
   constructor(wasmInstance) {
     this._e = wasmInstance.exports;
@@ -173,19 +194,33 @@ export class AlienWebVarList {
   }
 
   init(count, defaultHeightQ4) {
-    return this._e.am_wasm_varlist_init(count >>> 0, defaultHeightQ4 | 0);
+    const c = _toU32(count);
+    const dh = _toI32(defaultHeightQ4);
+    if (c === null || dh === null) return -1;
+    return this._e.am_wasm_varlist_init(c, dh);
   }
 
   setHeightAnchored(idx, newHeightQ4, anchorIdx, oldScrollQ4, viewportHQ4) {
-    const rc = this._e.am_wasm_varlist_set_height_anchored(
-      idx >>> 0, newHeightQ4 | 0, anchorIdx >>> 0, BigInt(oldScrollQ4), BigInt(viewportHQ4));
+    const i = _toU32(idx);
+    const nh = _toI32(newHeightQ4);
+    const ai = _toU32(anchorIdx);
+    const os = _toI64(oldScrollQ4);
+    const vh = _toI64(viewportHQ4);
+    if (i === null || nh === null || ai === null || os === null || vh === null) {
+      return { ok: false, status: -1, delta: 0n, newScrollQ4: 0n };
+    }
+    const rc = this._e.am_wasm_varlist_set_height_anchored(i, nh, ai, os, vh);
     if (rc !== 0) return { ok: false, status: rc, delta: 0n, newScrollQ4: 0n };
     const out = this._out64();
     return { ok: true, status: 0, delta: out[0], newScrollQ4: out[1] };
   }
 
   window(scrollYQ4, viewportHQ4, overscan = 2) {
-    const rc = this._e.am_wasm_varlist_window(BigInt(scrollYQ4), BigInt(viewportHQ4), overscan >>> 0);
+    const sy = _toI64(scrollYQ4);
+    const vh = _toI64(viewportHQ4);
+    const ov = _toU32(overscan);
+    if (sy === null || vh === null || ov === null) return { ok: false, status: -1 };
+    const rc = this._e.am_wasm_varlist_window(sy, vh, ov);
     if (rc !== 0) return { ok: false, status: rc };
     const out = this._out64();
     return {
@@ -201,6 +236,8 @@ export class AlienWebVarList {
   }
 
   stickyHeader(sections, scrollYQ4) {
+    const sy = _toI64(scrollYQ4);
+    if (!Array.isArray(sections) || sy === null) return { ok: false, status: -1, pinned: false };
     const n = sections.length;
     if (n > 256) return { ok: false, status: -1, pinned: false };
     const cap = this._e.am_wasm_buf_cap(1);
@@ -208,11 +245,15 @@ export class AlienWebVarList {
     const ptr = this._e.am_wasm_buf_ptr(1);
     const dv = new DataView(this._e.memory.buffer, ptr, n * 24);
     for (let i = 0; i < n; i++) {
-      dv.setBigInt64(i * 24, BigInt(sections[i].id), true);
-      dv.setBigInt64(i * 24 + 8, BigInt(sections[i].top), true);
-      dv.setBigInt64(i * 24 + 16, BigInt(sections[i].height), true);
+      const id = _toI64(sections[i].id);
+      const top = _toI64(sections[i].top);
+      const h = _toI64(sections[i].height);
+      if (id === null || top === null || h === null) return { ok: false, status: -1, pinned: false };
+      dv.setBigInt64(i * 24, id, true);
+      dv.setBigInt64(i * 24 + 8, top, true);
+      dv.setBigInt64(i * 24 + 16, h, true);
     }
-    const rc = this._e.am_wasm_prim_sticky_header(n >>> 0, BigInt(scrollYQ4));
+    const rc = this._e.am_wasm_prim_sticky_header(n >>> 0, sy);
     if (rc < 0) return { ok: false, status: rc, pinned: false };
     if (rc === 0) return { ok: true, status: 0, pinned: false };
     const out = this._out64();

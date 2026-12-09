@@ -1629,7 +1629,10 @@ int am_ios_host_varlist_window(const AmIosHost *h, int64_t scroll_y_q4, int64_t 
   if (!out)
     return AM_ERR_INVALID;
   *out = (AmVarListWindow){0};
-  if (!h || !h->varlist_inited)
+  int guard = owner_status(h);
+  if (guard != AM_OK)
+    return guard;
+  if (!h->varlist_inited)
     return AM_ERR_INVALID;
   return am_varlist_window_checked(&h->varlist, scroll_y_q4, viewport_h_q4, overscan, out);
 }
