@@ -50,7 +50,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#3-mobile-alientouch">3. Mobile (AlienTouch)</a></strong> (<a href="docs/TOUCH.md">Guide</a> · <a href="https://alienlang.github.io/alien/alienpic/">AlienPic Demo</a> · <a href="https://alienlang.github.io/alien/touch/">Wasm Demo</a> · <a href="docs/assets/touch-iteration-combined.gif">Live GIF</a>)<br>
       • A cross-platform native UI engine for 120 Hz iOS, Android, and Web apps.<br>
-      • <strong>0.15 ms</strong> iOS / <strong>0.28 ms</strong> Android frames (56x/30x under 120 Hz), <strong>333x-4,613x</strong> faster live edits, <strong>277</strong> public Lean proofs.
+      • <strong>0.15 ms</strong> iOS / <strong>0.28 ms</strong> Android frames (56x/30x under 120 Hz), <strong>333x-4,613x</strong> faster live edits, <strong>300</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -383,7 +383,7 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
   - **0.46 ms** incremental edits even at **25,000 LOC** (**186.5x** faster than cold) with automatic state migration
   - One pure `--strict-types --caps none` codebase across iOS UIKit, Android Views, and Web/PWA (`wasm32`) with zero JS bridge
   - 120 Hz animations, flexbox wrap/RTL & variable-height 10K `LazyList`, swipe/sheet/pull primitives, 3-platform embedded `AlienDB Mobile` (`ADML v1` + HLC LWW sync + BM25 search via `touch.bridge.db.v1`), CLI `doctor`/`bench`/`replay`/`a11y-lint --strict`, and live DevTools with deterministic gesture replay
-  - **277** public (**285** total) zero-sorry Lean 4 proofs ([Architecture & Guide](docs/TOUCH.md), [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
+  - **300** public (**308** total) zero-sorry Lean 4 proofs ([Architecture & Guide](docs/TOUCH.md), [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
 
 ![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](docs/assets/touch-iteration-combined.gif)
 
