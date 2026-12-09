@@ -31,6 +31,7 @@
           jaggedhstustack-x-out jaggedhstustack-o-plan-id jaggedhstustack-split-kid jaggedhstustack-attn-kid
           jaggedhstustack-owned-hs
           jagged-hstu-stack-compile! jagged-hstu-stack-update-cu! jagged-hstu-stack-run! jagged-hstu-stack-free!
+          jagged-hstu-lens-error
           JaggedHstuBwdGraph make-jaggedhstubwdgraph jaggedhstubwdgraph-p jaggedhstubwdgraph-gid
           jagged-hstu-bwd-compile! jagged-hstu-bwd-run! jagged-hstu-bwd-free!)
 
@@ -580,12 +581,13 @@
         ((pw/jagged-hstu-fast-p cfg) (hstu-compile-fast! sess cfg layers x-in cu-in kcache))
         (t (hstu-compile-legacy! sess cfg layers x-in cu-in kcache)))))
 
-  ;; Validates replay sequence lengths against (total-l, max-seq-len): non-empty, 0 <= l <= max-seq-len, sum == total-l.
+  ;; Validates replay sequence lengths against (total-l, max-seq-len): 1 <= B <= 65535, 0 <= l <= max-seq-len, sum == total-l.
   (def- hstu-lens-error ((lens (list i64)) (i i64) (acc i64) (tl i64) (ms i64)) -> str
     (cond
       ((null lens)
        (cond
          ((fx= i 0) "lens must be non-empty")
+         ((fx> i 65535) "batch count exceeds CUDA gridDim.z limit 65535")
          ((not (fx= acc tl)) (cat "sum(lens)=" (str acc) " != stack total-l=" (str tl)))
          (t "")))
       ((fx< (car lens) 0) (cat "negative sequence length " (str (car lens)) " at index " (str i)))
@@ -593,11 +595,15 @@
       ((fx> (car lens) (fx- tl acc)) (cat "sum(lens) exceeds stack total-l=" (str tl)))
       (t (hstu-lens-error (cdr lens) (fx+ i 1) (fx+ acc (car lens)) tl ms))))
 
+  ;; Pure host-side validator for Jagged HSTU replay sequence lengths; returns "" on success or an error string.
+  (def jagged-hstu-lens-error ((lens (list i64)) (total-l i64) (max-seq-len i64)) -> str
+    (hstu-lens-error lens 0 0 total-l max-seq-len))
+
   ;; Updates a compiled JaggedHstuStack's cu_seqlens in place after host-side validation against cfg bounds.
   (def jagged-hstu-stack-update-cu! ((sess rt/RtSession) (st JaggedHstuStack) (lens (list i64)))
     -> (pair sym any) (!io !fs !net !try)
     (let* ((cfg (jaggedhstustack-cfg st))
-           (ve (hstu-lens-error lens 0 0 (pw/jaggedhstucfg-total-l cfg) (pw/jaggedhstucfg-max-seq-len cfg))))
+           (ve (jagged-hstu-lens-error lens (pw/jaggedhstucfg-total-l cfg) (pw/jaggedhstucfg-max-seq-len cfg))))
       (if (not (equal ve ""))
         (cons 'err (cat "jagged-hstu-stack-update-cu!: " ve))
         (ja/ja-update-cu! sess (jaggedhstustack-cu-in st) lens))))

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 56 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 59 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1710,6 +1710,7 @@ function xaBeA64Selftest() {
   const advOk = nth(1n, _adversarialAuditRegressionsBjoinVals);
   if ((al_truthy(xaBeA64FarUnconditionalSelftest()) &&
     al_truthy(xaBeA64NeonSelftest()) &&
+    al_truthy(xaBeA64W256Selftest()) &&
     al_truthy(xaBeA64P4CodegenSelftest()) &&
     al_truthy(xaBeA64R2CodegenSelftest()) &&
     al_truthy(xaBeA64R3CodegenSelftest()) &&
@@ -4275,6 +4276,159 @@ function xaBeA64W13aCspSelftest() {
         return true;
       }
     }
+  }
+}
+
+/** Minimal dual-width `lv-avx2` AIR-L module (`f64` add map) for `xa-be-a64-w256-selftest`. */
+// local
+function xaBeA64W256SelftestSrc() {
+  return ("(air-module a64_w256\n" + "  (func w256_add ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64)) -> (val)\n" + "    (attrs (effects read write div sync) loop-opt)\n" + "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64))\n" + "      (= (l4 i64) (l.sub n (i 4)))\n      (= (l2 i64) (l.sub n (i 2)))\n      (jump sel))\n" + "    (block sel () (attrs lv-avx2)\n      (= (hx b1) (l.cpu.has (sym avx2-fma)))\n      (br hx (h4 (i 0)) (h2 (i 0))))\n" + "    (block h4 ((i4 i64)) (attrs loop-header)\n      (= (c4 b1) (l.le i4 l4))\n      (br c4 b4 vz))\n" + "    (block b4 ()\n      (= (s4 i64) (l.shl i4 (i 3)))\n      (= (o4 i64) (l.add s4 (i 11)))\n" + "      (= (va (vec f64 4)) (v.load (type (vec f64 4)) a o4))\n      (= (vb (vec f64 4)) (v.load (type (vec f64 4)) b o4))\n" + "      (= (vr (vec f64 4)) (v.add va vb))\n      (v.store (type (vec f64 4)) d o4 vr)\n" + "      (= (n4 i64) (l.add i4 (i 4)))\n      (jump h4 n4))\n" + "    (block vz ()\n      (v.zeroupper)\n      (jump done i4))\n" + "    (block h2 ((i2 i64)) (attrs loop-header)\n      (= (c2 b1) (l.le i2 l2))\n      (br c2 b2 (done i2)))\n" + "    (block b2 ()\n      (= (s2 i64) (l.shl i2 (i 3)))\n      (= (o2 i64) (l.add s2 (i 11)))\n" + "      (= (va2 (vec f64 2)) (v.load (type (vec f64 2)) a o2))\n      (= (vb2 (vec f64 2)) (v.load (type (vec f64 2)) b o2))\n" + "      (= (vr2 (vec f64 2)) (v.add va2 vb2))\n      (v.store (type (vec f64 2)) d o2 vr2)\n" + "      (= (n2 i64) (l.add i2 (i 2)))\n      (jump h2 n2))\n" + "    (block done ((ix i64))\n      (ret d))))\n");
+}
+
+/** Mismatched-exit `lv-avx2` fixture (vz exits to `done`, h2 exits to `done2`): must fail closed to 128-bit strip. */
+// local
+function xaBeA64W256BadExitSrc() {
+  return ("(air-module a64_w256_bad\n" + "  (func w256_bad ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64)) -> (val)\n" + "    (attrs (effects read write div sync) loop-opt)\n" + "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64))\n" + "      (= (l4 i64) (l.sub n (i 4)))\n      (= (l2 i64) (l.sub n (i 2)))\n      (jump sel))\n" + "    (block sel () (attrs lv-avx2)\n      (= (hx b1) (l.cpu.has (sym avx2-fma)))\n      (br hx (h4 (i 0)) (h2 (i 0))))\n" + "    (block h4 ((i4 i64)) (attrs loop-header)\n      (= (c4 b1) (l.le i4 l4))\n      (br c4 b4 vz))\n" + "    (block b4 ()\n      (= (s4 i64) (l.shl i4 (i 3)))\n      (= (o4 i64) (l.add s4 (i 11)))\n" + "      (= (va (vec f64 4)) (v.load (type (vec f64 4)) a o4))\n" + "      (v.store (type (vec f64 4)) d o4 va)\n      (= (n4 i64) (l.add i4 (i 4)))\n      (jump h4 n4))\n" + "    (block vz ()\n      (v.zeroupper)\n      (jump done i4))\n" + "    (block h2 ((i2 i64)) (attrs loop-header)\n      (= (c2 b1) (l.le i2 l2))\n      (br c2 b2 (done2 i2)))\n" + "    (block b2 ()\n      (= (s2 i64) (l.shl i2 (i 3)))\n      (= (o2 i64) (l.add s2 (i 11)))\n" + "      (= (va2 (vec f64 2)) (v.load (type (vec f64 2)) a o2))\n" + "      (v.store (type (vec f64 2)) d o2 va2)\n      (= (n2 i64) (l.add i2 (i 2)))\n      (jump h2 n2))\n" + "    (block done ((ix i64))\n      (ret d))\n" + "    (block done2 ((iy i64))\n      (ret a))))\n");
+}
+
+/** Self-test for AArch64 dual-128-bit NEON legalization (`xa-be-a64-neon-w256-fn`), `f32` quieting, and `ldp`/`stp q`. */
+function xaBeA64W256Selftest() {
+  const fwd = xaBeA64PeepPairLdstEx(
+    [[sym("add-i"), 2n, 1n, 16n], [sym("ldr-rq"), 0n, 20n, 1n, 0n], [sym("ldr-rq"), 1n, 20n, 2n, 0n]],
+    null,
+    null
+  );
+  const rev = xaBeA64PeepPairLdstEx(
+    [[sym("add-i"), 2n, 1n, 16n], [sym("ldr-rq"), 0n, 20n, 2n, 0n], [sym("ldr-rq"), 1n, 20n, 1n, 0n]],
+    null,
+    null
+  );
+  const dupLd = xaBeA64PeepPairLdstEx(
+    [[sym("add-i"), 2n, 1n, 16n], [sym("ldr-rq"), 0n, 20n, 1n, 0n], [sym("ldr-rq"), 0n, 20n, 2n, 0n]],
+    null,
+    null
+  );
+  const dupSt = xaBeA64PeepPairLdstEx(
+    [[sym("add-i"), 2n, 1n, 16n], [sym("str-rq"), 0n, 19n, 1n, 0n], [sym("str-rq"), 0n, 19n, 2n, 0n]],
+    null,
+    null
+  );
+  const clob = xaBeA64PeepPairLdstEx(
+    [
+      [sym("add-i"), 2n, 1n, 16n],
+      [sym("add-i"), 1n, 1n, 8n],
+      [sym("ldr-rq"), 0n, 20n, 1n, 0n],
+      [sym("ldr-rq"), 1n, 20n, 2n, 0n]
+    ],
+    null,
+    null
+  );
+  const vol = xaBeA64PeepPairLdstEx(
+    [[sym("add-i"), 2n, 1n, 16n], [sym("ldr-rq"), 0n, 20n, 1n, 0n], [sym("ldr-rq"), 1n, 20n, 2n, 0n]],
+    null,
+    true
+  );
+  const pr = xaAirParseStr(xaBeA64W256SelftestSrc());
+  const fn0 = (al_truthy(head(pr)) ? head(xaAirModFuncs(tail(pr))) : null);
+  const fn1 = ((fn0 === null) ? null : xaBeA64NeonW256Fn(fn0));
+  const bpr = xaAirParseStr(xaBeA64W256BadExitSrc());
+  const bfn0 = (al_truthy(head(bpr)) ? head(xaAirModFuncs(tail(bpr))) : null);
+  const bfn1 = ((bfn0 === null) ? null : xaBeA64NeonW256Fn(bfn0));
+  const bStrip = ((bfn1 === null) ? null : al_equal(xaAirBlkName(al_vec_ref(xaAirFnBlocks(bfn1), 1n)), "sel"));
+  const bNoH4 = ((bfn1 === null) ? null : al_bool(((xaAirFnBlkidx(bfn1).get("h4") ?? null) === null)));
+  const cr = (
+    (fn0 === null)
+      ? xaAirErr("parse")
+      : xaBeA64CompileModOpts(tail(pr), new Map(), xaCmodNew(), null, true)
+  );
+  const ir = (al_truthy(xaAirErrP(cr)) ? null : head(nth(0n, tail(cr))));
+  const ok = (
+    al_equal(fwd, [[sym("add-i"), 2n, 1n, 16n], [sym("add-r"), 16n, 20n, 1n], [sym("ldp-q-off"), 0n, 1n, 16n, 0n]])
+      ? (
+        al_equal(rev, [[sym("add-i"), 2n, 1n, 16n], [sym("add-r"), 16n, 20n, 1n], [sym("ldp-q-off"), 1n, 0n, 16n, 0n]])
+          ? (
+            al_equal(dupLd, [[sym("add-i"), 2n, 1n, 16n], [sym("ldr-rq"), 0n, 20n, 1n, 0n], [sym("ldr-rq"), 0n, 20n, 2n, 0n]])
+              ? (
+                al_equal(dupSt, [[sym("add-i"), 2n, 1n, 16n], [sym("add-r"), 16n, 19n, 1n], [sym("stp-q-off"), 0n, 0n, 16n, 0n]])
+                  ? (
+                    al_equal(clob, [
+                      [sym("add-i"), 2n, 1n, 16n],
+                      [sym("add-i"), 1n, 1n, 8n],
+                      [sym("ldr-rq"), 0n, 20n, 1n, 0n],
+                      [sym("ldr-rq"), 1n, 20n, 2n, 0n]
+                    ])
+                      ? (
+                        al_equal(vol, [[sym("add-i"), 2n, 1n, 16n], [sym("ldr-rq"), 0n, 20n, 1n, 0n], [sym("ldr-rq"), 1n, 20n, 2n, 0n]])
+                          ? (
+                            (!(fn1 === null))
+                              ? (
+                                (!al_truthy(xaAirOptLvAvx2P(fn1)))
+                                  ? (
+                                    (!(bfn1 === null))
+                                      ? (
+                                        (!al_truthy(xaAirOptLvAvx2P(bfn1)))
+                                          ? (
+                                            al_truthy(bStrip)
+                                              ? (
+                                                al_truthy(bNoH4)
+                                                  ? (
+                                                    (!(ir === null))
+                                                      ? (
+                                                        al_truthy(xaBeA64IrHasOpP(ir, sym("ldp-q-off")))
+                                                          ? (al_truthy(xaBeA64IrHasOpP(ir, sym("stp-q-off"))) ? xaBeA64IrHasOpP(ir, sym("v-fadd")) : null)
+                                                          : null
+                                                      )
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  if (al_truthy(ok)) {
+    return true;
+  } else {
+    throw new Error(("w256 selftest: " + formatSexp(
+  [
+    sym("pr"),
+    head(pr),
+    sym("fn1"),
+    al_bool((!(fn1 === null))),
+    sym("avx2"),
+    (al_truthy(fn1) ? xaAirOptLvAvx2P(fn1) : sym("no")),
+    sym("bpr"),
+    head(bpr),
+    sym("b-no-h4"),
+    bNoH4,
+    sym("cr"),
+    (al_truthy(xaAirErrP(cr)) ? cr : sym("ok")),
+    sym("ldp"),
+    (al_truthy(ir) ? xaBeA64IrHasOpP(ir, sym("ldp-q-off")) : null),
+    sym("stp"),
+    (al_truthy(ir) ? xaBeA64IrHasOpP(ir, sym("stp-q-off")) : null),
+    sym("fadd"),
+    (al_truthy(ir) ? xaBeA64IrHasOpP(ir, sym("v-fadd")) : null)
+  ]
+)));
   }
 }
 

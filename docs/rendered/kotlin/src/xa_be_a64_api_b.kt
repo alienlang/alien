@@ -3181,6 +3181,12 @@ private fun xaBeA64PostPeepLoop(xs: Any?, lblM: Any?, linM: Any?, callUseM: Any?
                     Pair(xaBeA64PeepFoldCselOp(ins, r1.first), acc)
                 )
             }
+            (op == "add-i" &&
+                nth(3L, ins) == 16L &&
+                nth(1L, ins) < 26L &&
+                xaBeA64PpDeadAfterP(nth(1L, ins), r1, lblM, linM, callUseM, singleRetP, 48L) != null) -> {
+                return xaBeA64PostPeepLoop(r1, lblM, linM, callUseM, singleRetP, acc)
+            }
             else -> {
                 return xaBeA64PostPeepLoop(r1, lblM, linM, callUseM, singleRetP, Pair(ins, acc))
             }
@@ -3768,10 +3774,10 @@ private fun xaBeA64FmlsCombine(fn: Any?): Any? {
 }
 
 // MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers,
-// after every dual-width AVX2 select is sent to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn: AArch64 has no 256-bit
-// vectors) and the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
+// after every dual-width `lv-avx2` arm is legalized into paired 2x128-bit NEON ops (xa-be-a64-neon-w256-fn, falling back
+// to xa-air-opt-lv-avx2-strip-fn on unsupported shapes) and the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
 fun xaBeA64RaRematNhrIpra(airFn00: Any?, fastRaP: Any?, checkP: Any?, target: Any?, fnLblMap: Any?, nhrM: Any?, ipraM: Any?, cspOn: Any?): Any? {
-    val airFn0 = xaBeA64FmlsCombine(xaAirLR1wFn(xaAirOptLvAvx2StripFn(airFn00)))
+    val airFn0 = xaBeA64NeonF32QuietFn(xaBeA64FmlsCombine(xaAirLR1wFn(xaBeA64NeonW256Fn(airFn00))))
     val airFn = if (fastRaP != null) airFn0 else xaAirRaRematPresplit(airFn0, target)
     val mir0 = xaBeA64IpraApply(
         xaBeA64BuildMirWithScanNhrCsp(airFn, target, fnLblMap, nhrM, cspOn),
