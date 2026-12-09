@@ -168,9 +168,40 @@
                           (list (af/make-ampkprogram 4 0 (len ops))) views ops)))
       (fx/fc f "OK" "Vision IMAGE_ENCODE with PATCH_EMBED+BIAS, CLS_PREPEND, POS_EMBED, full-mode ATTN, POOL mode 2 and L2_NORM")))
 
+  ;; Positive VAD CONV1D(128, 64, k=3) fitting inside VAD's 1,536-byte per_thread_scratch (4 * 128 * 3).
+  (def- vad-conv-case () -> fx/Case !io
+    (let* ((two31 2147483648)
+           (ts (list (fx/tensor 0 0 (list 384 64) 0) (fx/tensor 0 0 (list 192 512) 0)))
+           (bufs (list (af/make-ampkbuffer t 0 2048 6) (af/make-ampkbuffer t 2048 4 6)
+                       (af/make-ampkbuffer t 2112 1280 6) (af/make-ampkbuffer t 3392 1280 6)
+                       (af/make-ampkbuffer nil 4672 1536 6) (af/make-ampkbuffer nil 6208 256 6)
+                       (af/make-ampkbuffer nil 6464 512 6)))
+           (roles (list (af/make-ampkrole 2 0) (af/make-ampkrole 6 1) (af/make-ampkrole 9 2) (af/make-ampkrole 10 3)))
+           (views (list (af/make-ampkview 0 0 0 512 512 3)
+                        (af/make-ampkview 4 0 0 512 512 3)
+                        (af/make-ampkview (fx+ two31 0) 0 0 1536 1536 64)
+                        (af/make-ampkview 5 0 0 256 256 1)
+                        (af/make-ampkview 2 0 0 1280 1024 1)
+                        (af/make-ampkview (fx+ two31 1) 0 0 768 768 512)
+                        (af/make-ampkview 6 0 0 512 512 1)
+                        (af/make-ampkview 3 0 0 1280 1024 1)
+                        (af/make-ampkview 3 0 1024 1280 256 1)
+                        (af/make-ampkview 6 0 0 512 4 1)
+                        (af/make-ampkview 1 0 0 4 4 1)
+                        (af/make-ampkview 0 0 0 512 256 3)
+                        (af/make-ampkview 2 0 1024 1280 256 1)))
+           (ops (list (af/make-ampkop 15 0 (list 11 11 1) (list 256 256) 0 0)
+                      (af/make-ampkop 25 0 (list 1 2 3) (list 128 64 3 1 3 1) 0 0)
+                      (af/make-ampkop 29 0 (list 3 4 5 6 7) (list 64 128) 0 0)
+                      (af/make-ampkop 14 0 (list 3 8) (list 256) 0 0)
+                      (af/make-ampkop 13 0 (list 9 10) (list 1) 0 0)))
+           (f (custom-pkg (fx/vad-fields) ts "" 6976 bufs roles
+                          (list (af/make-ampkprogram 3 0 (len ops))) views ops)))
+      (fx/fc f "OK" "VAD CONV1D(128, 64, k=3) fits inside VAD per_thread_scratch (1536 B)")))
+
   ;; All positive Track 3b plans.
   (def positive-plan-cases () -> (list fx/Case) !io
-    (list (llama-q40-case) (qwen3-case) (vision-probe-case)))
+    (list (llama-q40-case) (qwen3-case) (vision-probe-case) (vad-conv-case)))
 
   ;; ---- Targeted negative cases for rules 120..132 ----
 
@@ -226,7 +257,30 @@
                           (list s0 (af/make-ampkop 6 0 (list 5 2 2) nil 0 0) s1 s2 s3)) "OP_SIG" 1 "MATMUL K exceeds META cap")
         (fx/fcw (text-mod b-ovn b5 (append (std-views 1) (list (af/make-ampkview (fx+ two31 0) 0 0 256 256 300)))
                           (list s0 (af/make-ampkop 6 0 (list 5 2 2) nil 0 0) s1 s2 s3)) "OP_SIG" 1 "MATMUL N exceeds META cap")
-        (fx/fcw (text-mod b b5 sv (list s0 (af/make-ampkop 11 0 (list 2 2) (list 64 3) 0 0) s1 s2 s3)) "OP_SIG" 1 "GELU invalid variant 3"))))
+        (fx/fcw (text-mod b b5 sv (list s0 (af/make-ampkop 11 0 (list 2 2) (list 64 3) 0 0) s1 s2 s3)) "OP_SIG" 1 "GELU invalid variant 3")
+        ;; Regression: PATCH_EMBED exceeding image patch grid (224/16)^2 = 196 with T_src = 197
+        (fx/fcw (let* ((f0 (custom-plan i 903424
+                             (list (af/make-ampkbuffer t 0 150528 6) (af/make-ampkbuffer t 150528 256 6)
+                                   (af/make-ampkbuffer nil 150784 602112 6) (af/make-ampkbuffer nil 752896 50432 6))
+                             (list (af/make-ampkrole 3 0) (af/make-ampkrole 5 1)) (list (af/make-ampkprogram 4 0 2))
+                             (list (af/make-ampkview 0 0 0 150528 150528 1) (af/make-ampkview 2 0 0 602112 602112 1)
+                                   (af/make-ampkview (fx+ two31 2) 0 0 3072 3072 64) (af/make-ampkview 3 0 0 256 256 197))
+                             (list (af/make-ampkop 30 0 (list 0 1) nil 0 0) (af/make-ampkop 31 0 (list 1 2 3) (list 197) 0 0)))))
+                  (fx/fx-plan (fx/p32 (fx/fixture-prefix f0) (fx+ 640 88) 197) (fx/fixture-tensors f0) (fx/fixture-plan f0) (fx/fixture-memplan f0)))
+                "OP_SIG" 1 "PATCH_EMBED n_patches=197 exceeds 224x224/16 grid (196)")
+        ;; Regression: non-STEP MATMUL with non-META row count 17 (neither 1 nor T_src=196)
+        (fx/fcw (custom-pkg (fx/vision-fields) (list (fx/tensor 0 0 (list 768 64) 0) (fx/tensor 0 0 (list 64 64) 0)) "" 810240
+                  (list (af/make-ampkbuffer t 0 150528 6) (af/make-ampkbuffer t 150528 256 6)
+                        (af/make-ampkbuffer nil 150784 602112 6) (af/make-ampkbuffer nil 752896 50176 6)
+                        (af/make-ampkbuffer nil 803072 4352 6))
+                  (list (af/make-ampkrole 3 0) (af/make-ampkrole 5 1)) (list (af/make-ampkprogram 4 0 3))
+                  (list (af/make-ampkview 0 0 0 150528 150528 1) (af/make-ampkview 2 0 0 602112 602112 1)
+                        (af/make-ampkview (fx+ two31 0) 0 0 3072 3072 64) (af/make-ampkview 3 0 0 256 256 196)
+                        (af/make-ampkview 3 0 0 256 256 17) (af/make-ampkview (fx+ two31 1) 0 0 256 256 64)
+                        (af/make-ampkview 4 0 0 256 256 17))
+                  (list (af/make-ampkop 30 0 (list 0 1) nil 0 0) (af/make-ampkop 31 0 (list 1 2 3) (list 196) 0 0)
+                        (af/make-ampkop 6 0 (list 5 4 6) nil 0 0)))
+                "OP_SIG" 2 "non-STEP MATMUL with arbitrary row count 17"))))
 
   ;; Footprint (122), rep/alignment (123), aliasing (124), role (125) and scratch (126) negatives.
   (def- operand-negatives ((b str) (w str) (v str) (i str)) -> (list fx/Case) !io
@@ -247,6 +301,21 @@
         (fx/fcw (text-mod b b5 (append sv (list (af/make-ampkview 4 1 0 256 64 0)))
                           (list s0 (af/make-ampkop 19 0 (list 5 4) (list 0) 0 0) s2 s3))
                 "OP_FOOTPRINT" 1 "read view smaller than op read footprint")
+        ;; Regression: STFT_POWER input view shorter than (frames - 1) * 160 + 400 samples (512 samples vs 240,240)
+        (fx/fcw (let* ((wq (fx/parts4 w)) (wpl (at wq 2)) (v5 (fx+ 48 (fx* 32 5))))
+                  (fx/fx-plan (at wq 0) (at wq 1) (fx/p32 (fx/p32 wpl (fx+ v5 16) 2048) (fx+ v5 20) 2048) (at wq 3)))
+                "OP_FOOTPRINT" 6 "STFT_POWER 1500 frames on 512-sample PCM_IN view")
+        ;; Regression: non-STEP POS_EMBED activation with T_src + 1 rows vs T_src-row table
+        (fx/fcw (custom-pkg (fx/vision-fields) (list (fx/tensor 0 0 (list 768 64) 0) (fx/tensor 0 0 (list 64 196) 0)) "" 803328
+                  (list (af/make-ampkbuffer t 0 150528 6) (af/make-ampkbuffer t 150528 256 6)
+                        (af/make-ampkbuffer nil 150784 602112 6) (af/make-ampkbuffer nil 752896 50432 6))
+                  (list (af/make-ampkrole 3 0) (af/make-ampkrole 5 1)) (list (af/make-ampkprogram 4 0 3))
+                  (list (af/make-ampkview 0 0 0 150528 150528 1) (af/make-ampkview 2 0 0 602112 602112 1)
+                        (af/make-ampkview (fx+ two31 0) 0 0 3072 3072 64) (af/make-ampkview 3 0 0 256 256 196)
+                        (af/make-ampkview 3 0 0 256 256 197) (af/make-ampkview (fx+ two31 1) 0 0 256 256 196))
+                  (list (af/make-ampkop 30 0 (list 0 1) nil 0 0) (af/make-ampkop 31 0 (list 1 2 3) (list 196) 0 0)
+                        (af/make-ampkop 17 0 (list 4 5 4) nil 0 0)))
+                "OP_FOOTPRINT" 2 "non-STEP POS_EMBED reading 197 rows from 196-row position table")
         ;; 123 OP_REP_ALIGN
         (fx/fcw (text-mod b (append (text-role-bufs) (list (af/make-ampkbuffer nil 4288 1088 6)))
                           (list (car sv) (cadr sv) (af/make-ampkview 4 1 2 260 256 0) (at sv 3) (at sv 4)) (std-ops))
@@ -317,6 +386,19 @@
                  (list (af/make-ampkview 0 0 0 150528 150528 1) (af/make-ampkview 2 0 0 602112 602112 1))
                  (list (af/make-ampkop 30 0 (list 0 1) nil 0 0)))
                "OP_ROLE" "IMAGE_ENCODE leaving EMBEDDING_OUT unwritten")
+        ;; Regression: strided multi-row write into VAD_STAGE leaving [4, 1276) unwritten
+        (fx/fcw (custom-plan v 4736
+                  (list (af/make-ampkbuffer t 0 2048 6) (af/make-ampkbuffer t 2048 4 6)
+                        (af/make-ampkbuffer t 2112 1280 6) (af/make-ampkbuffer t 3392 1280 6)
+                        (af/make-ampkbuffer nil 4672 64 6))
+                  (list (af/make-ampkrole 2 0) (af/make-ampkrole 6 1) (af/make-ampkrole 9 2) (af/make-ampkrole 10 3))
+                  (list (af/make-ampkprogram 3 0 3))
+                  (list (af/make-ampkview 0 0 0 4 4 2) (af/make-ampkview 4 0 0 4 4 2)
+                        (af/make-ampkview 3 0 0 1276 4 2) (af/make-ampkview 4 0 0 4 4 1) (af/make-ampkview 1 0 0 4 4 1))
+                  (list (af/make-ampkop 16 0 (list 0 1) (list 1 0 0) 0 0)
+                        (af/make-ampkop 14 0 (list 1 2) (list 4) 0 0)
+                        (af/make-ampkop 13 0 (list 3 4) (list 1) 0 0)))
+                "OP_ROLE" 10 "strided multi-row write into VAD_STAGE leaves [4, 1276) untouched")
         ;; 126 OP_SCRATCH: CONV1D in_ch=1024, kernel=2 -> scratch = 8192 > VAD per_thread_scratch (1088 B)
         (fx/fcw (custom-plan v-bigconv 16960
                   (list (af/make-ampkbuffer t 0 2048 6) (af/make-ampkbuffer t 2048 4 6)
@@ -343,9 +425,13 @@
            (b-hr (fx/package (fx/text-fields nil) (list (fx/tensor 0 0 (list 32) 0)) "" nil))
            (b-r16 (fx/package (fx/text-fields nil) (list (fx/tensor 0 0 (list 64 256) 0)) "" nil)))
       (list
-        ;; 127 BUF_REFS (> 256 ops referencing buffer 4 in one program)
+        ;; 127 BUF_REFS (> 256 ops referencing buffer 4 in one program, plus dual-buffer tiebreaker order check!)
         (fx/fcw (text-mod b b5 sv (append (list s0) (append (repeat-op (af/make-ampkop 7 0 (list 2 2 2) (list 64) 0 0) 256) (list s1 s2 s3))))
                 "BUF_REFS" 4 "buffer referenced by 257 ops in one program")
+        (fx/fcw (text-mod b b6 (append sv (list (af/make-ampkview 5 1 0 256 256 0)))
+                          (append (list s0 (af/make-ampkop 1 0 (list 0 1 5) nil 0 0))
+                                  (append (repeat-op (af/make-ampkop 7 0 (list 2 5 2) (list 64) 0 0) 256) (list s1 s2 s3))))
+                "BUF_REFS" 4 "dual-buffer cap tiebreaker reports first-seen operand buffer 4 in both C and Alien")
         ;; 128 INIT
         (fx/fcw (text-mod b-hr b6 (append (std-views 1) (list (af/make-ampkview 5 1 0 256 256 0) (af/make-ampkview (fx+ two31 0) 0 0 128 128 1)))
                           (list s0 (af/make-ampkop 4 0 (list 5 6) (list 2) 925353388 0) s1 s2 s3))
@@ -421,6 +507,23 @@
         (fx/fcw (custom-plan b 5376 (append (text-role-bufs) (list (af/make-ampkbuffer nil 4352 1024 6)))
                   (text-roles) (list (af/make-ampkprogram 1 0 4)) sv (std-ops))
                 "CANONICAL" 5 "gap >= alignment in static region")
+        ;; Regression: non-STEP sub-row strided views leaving row hole [20, 24) below end 28
+        (fx/fcw (custom-plan (fx/vad-package) 4736
+                  (list (af/make-ampkbuffer t 0 2048 6) (af/make-ampkbuffer t 2048 4 6)
+                        (af/make-ampkbuffer t 2112 1280 6) (af/make-ampkbuffer t 3392 1280 6)
+                        (af/make-ampkbuffer nil 4672 64 6))
+                  (list (af/make-ampkrole 2 0) (af/make-ampkrole 6 1) (af/make-ampkrole 9 2) (af/make-ampkrole 10 3))
+                  (list (af/make-ampkprogram 3 0 4))
+                  (list (af/make-ampkview 0 0 0 512 4 2) (af/make-ampkview 4 0 0 8 4 2)
+                        (af/make-ampkview 0 0 0 512 4 4) (af/make-ampkview 4 0 4 8 4 4)
+                        (af/make-ampkview 2 0 0 1280 640 1) (af/make-ampkview 2 0 640 1280 640 1)
+                        (af/make-ampkview 3 0 0 1280 1280 1)
+                        (af/make-ampkview 4 0 0 8 4 1) (af/make-ampkview 1 0 0 4 4 1))
+                  (list (af/make-ampkop 16 0 (list 0 1) (list 1 0 0) 0 0)
+                        (af/make-ampkop 16 0 (list 2 3) (list 1 0 0) 0 0)
+                        (af/make-ampkop 15 0 (list 4 5 6) (list 640 640) 0 0)
+                        (af/make-ampkop 13 0 (list 7 8) (list 1) 0 0)))
+                "CANONICAL" 4 "non-STEP sub-row strided views leave row hole [20, 24)")
         (fx/fcw (custom-plan b 5376 b5 (text-roles) (list (af/make-ampkprogram 1 0 4)) sv (std-ops))
                 "CANONICAL" 5 "oversized static region"))))
 
@@ -444,8 +547,12 @@
       (reverse acc)
       (chain-ops vid0 (fx+ vid0 1) (fx- n 1) (cons (af/make-ampkop 7 0 (list prev-vid prev-vid vid0) (list 64) 0 0) acc))))
 
-  ;; Real 1,024-buffer valid STEP plan: 4 role buffers (0..3) + 1,020 chained non-persistent buffers (4..1023),
-  ;; all initialized, non-overlapping, canonical and tight (1,023 ops, 1,024 buffers!).
+  ;; Repeat a view record n times.
+  (def- dup-views ((v af/AmpkView) (n i64) (acc (list af/AmpkView))) -> (list af/AmpkView)
+    (if (fx<= n 0) acc (dup-views v (fx- n 1) (cons v acc))))
+
+  ;; Real 1,024-buffer valid STEP plan + combined 1,024-buffer / 8,192-view stress fixture proving O(nv log nv)
+  ;; canonical view scanning and exact Section 6.3 Region 1 workspace bounds.
   (def scale-cases ((b str)) -> (list fx/Case)
     (let* ((np 1020)
            (bufs (append (text-role-bufs) (chain-bufs np 4288 nil)))
@@ -453,6 +560,10 @@
            (ops (append (list (car (std-ops)))
                         (append (chain-ops 2 5 (fx- np 1) nil)
                                 (list (cadr (std-ops)) (at (std-ops) 2) (at (std-ops) 3)))))
-           (f (custom-plan b (fx/buffers-end bufs 64) bufs (text-roles)
-                           (list (af/make-ampkprogram 1 0 (len ops))) views ops)))
-      (list (fx/fc f "OK" "1024 buffers (4 roles + 1020 chained non-persistent buffers), full predicates 1-7")))))
+           (f1 (custom-plan b (fx/buffers-end bufs 64) bufs (text-roles)
+                            (list (af/make-ampkprogram 1 0 (len ops))) views ops))
+           (views2 (append views (dup-views (af/make-ampkview 4 1 0 256 256 0) (fx- 8192 (len views)) nil)))
+           (f2 (custom-plan b (fx/buffers-end bufs 64) bufs (text-roles)
+                            (list (af/make-ampkprogram 1 0 (len ops))) views2 ops)))
+      (list (fx/fc f1 "OK" "1024 buffers (4 roles + 1020 chained non-persistent buffers), full predicates 1-7")
+            (fx/fc f2 "OK" "1024 buffers + 8192 views combined one-pass canonical check")))))

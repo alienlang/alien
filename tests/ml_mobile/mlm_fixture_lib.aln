@@ -119,9 +119,9 @@
           (tensor 12 0 (list 256 2) 1) (tensor 14 0 (list 256 1) 1) (tensor 12 3 (list 512 3) 1) (tensor 14 3 (list 256 2 2) 1)
           (tensor 0 0 (list 16 2 2 2) 1)))
 
-  ;; The bytes of a specification the packer must accept (a refusal is reported and gives "").
+  ;; The bytes of a specification the full packer must accept (a refusal is reported and gives "").
   (def packed ((spec af/AmpkSpec)) -> str !io
-    (let ((r (af/pack-ampk spec)))
+    (let ((r (af/pack-ampk-full spec)))
       (if (car r) (cdr r) (progn (print-err (cat "[FAIL] format packer refused a valid specification: " (cdr r))) ""))))
 
   ;; Extra tensors appended after caller tensors so minimal-plan's ops have valid weights/tables without shifting
@@ -449,7 +449,7 @@
         ((fx= (fixture-mode f) 1) (ac/check-prefix p (fixture-observed f) (fixture-wasm f)))
         ((fx= (fixture-mode f) 0) (ac/check-parts p (fixture-observed f) (fixture-tensors f) (fixture-wasm f)))
         (t (let ((v (ac/check-parts p (fixture-observed f) (fixture-tensors f) (fixture-wasm f))))
-             (if (ac/v-ok-p v) (pc/check-plan p (fixture-tensors f) (fixture-plan f) (fixture-memplan f)) v))))))
+             (if (ac/v-ok-p v) (pc/check-plan-full p (fixture-tensors f) (fixture-plan f) (fixture-memplan f)) v))))))
 
   ;; A verdict formatted as "status check where".
   (def vline ((v ac/Verdict)) -> str
