@@ -2610,6 +2610,14 @@ func xrtMtMlJobs(_ cfg: Any?) -> Any? {
             180
         ),
         xrtCmdJob(
+            "wasm32-simd-2x128",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/wasm32_simd_2x128_test.aln", nil),
+            env,
+            wd,
+            300
+        ),
+        xrtCmdJob(
             "wasm32-serial-par-r6",
             "",
             xrtAlnScript(repo, "tests/multi_target/wasm32_serial_par_r6_test.aln", nil),
