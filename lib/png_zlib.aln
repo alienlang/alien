@@ -16,102 +16,24 @@
     (PngInfChunks (olen i64) (chunks (vec u8-vec))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Zero-copy static RO-data slice-by-8 IEEE CRC-32 and 4x-unrolled u8-vec Adler-32
+  ;; Hardware-accelerated IEEE CRC-32 (R2) and RFC 1950 Adler-32 (R3)
   ;; ---------------------------------------------------------------------------
 
-  ;; Compile-time 8192-byte static RO-data slice-by-8 IEEE CRC-32 table (T0..T7, 256 LE u32s each).
-  (defmacro make-crc8-lut ()
-    (let* ((crc-bit (lambda (self c k)
-                      (if (fx= k 0) c
-                        (self self (if (fx= (fxand c 1) 1) (fxxor (fxshr c 1) 3988292384) (fxshr c 1)) (fx- k 1)))))
-           (u32-s (lambda (v)
-                    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))
-                         (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 24) 255)))))
-           (mk-t0 (lambda (self i acc)
-                    (if (fx>= i 256) (reverse acc)
-                      (self self (fx+ i 1) (cons (crc-bit crc-bit i 8) acc)))))
-           (t0-list (mk-t0 mk-t0 0 nil))
-           (t0-vec (apply vec t0-list))
-           (step-row (lambda (self prev acc)
-                       (if (null prev) (reverse acc)
-                         (let ((p (car prev)))
-                           (self self (cdr prev)
-                                 (cons (fxxor (vec-ref t0-vec (fxand p 255)) (fxshr p 8)) acc))))))
-           (pack-row (lambda (self xs acc)
-                       (if (null xs) (bytes-concat (reverse acc))
-                         (self self (cdr xs) (cons (u32-s (car xs)) acc)))))
-           (build-all (lambda (self row k acc)
-                        (if (fx>= k 8) (bytes-concat (reverse acc))
-                          (let ((s (pack-row pack-row row nil)))
-                            (self self (if (fx< k 7) (step-row step-row row nil) nil) (fx+ k 1) (cons s acc)))))))
-      (build-all build-all t0-list 0 nil)))
-
-  ;; Static RO-data 8x256 LE u32 slice-by-8 IEEE CRC-32 table (zero runtime allocation or per-chunk rebuild).
-  (def- crc8-lut () -> str
-    (make-crc8-lut))
-
-  ;; Byte-by-byte CRC-32 over s[i .. n) using T0 in static RO-data tb.
-  (def- crc-loop1 ((tb str) (s str) (i i64) (n i64) (c i64)) -> i64
-    (if (fx>= i n)
-      c
-      (let ((idx (fxand (fxxor c (byte s i)) 255)))
-        (crc-loop1 tb s (fx+ i 1) n (fxxor (bytes-u32-at tb (fxshl idx 2)) (fxshr c 8))))))
-
-  ;; Slicing-by-8 CRC-32 over s[i .. n) using two bytes-u32-at loads and static RO-data table tb.
-  (def- crc-loop8 ((tb str) (s str) (i i64) (n i64) (c i64)) -> i64
-    (cond
-      ((fx<= (fx+ i 8) n)
-       (let ((u (fxxor c (bytes-u32-at s i)))
-             (w (bytes-u32-at s (fx+ i 4))))
-         (crc-loop8 tb s (fx+ i 8) n
-                    (fxxor (fxxor (fxxor (bytes-u32-at tb (fx+ 7168 (fxshl (fxand u 255) 2)))
-                                         (bytes-u32-at tb (fx+ 6144 (fxshl (fxand (fxshr u 8) 255) 2))))
-                                  (fxxor (bytes-u32-at tb (fx+ 5120 (fxshl (fxand (fxshr u 16) 255) 2)))
-                                         (bytes-u32-at tb (fx+ 4096 (fxshl (fxshr u 24) 2)))))
-                           (fxxor (fxxor (bytes-u32-at tb (fx+ 3072 (fxshl (fxand w 255) 2)))
-                                         (bytes-u32-at tb (fx+ 2048 (fxshl (fxand (fxshr w 8) 255) 2))))
-                                  (fxxor (bytes-u32-at tb (fx+ 1024 (fxshl (fxand (fxshr w 16) 255) 2)))
-                                         (bytes-u32-at tb (fxshl (fxshr w 24) 2))))))))
-      ((fx<= (fx+ i 4) n)
-       (let ((u (fxxor c (bytes-u32-at s i))))
-         (crc-loop1 tb s (fx+ i 4) n
-                    (fxxor (fxxor (bytes-u32-at tb (fx+ 3072 (fxshl (fxand u 255) 2)))
-                                  (bytes-u32-at tb (fx+ 2048 (fxshl (fxand (fxshr u 8) 255) 2))))
-                           (fxxor (bytes-u32-at tb (fx+ 1024 (fxshl (fxand (fxshr u 16) 255) 2)))
-                                  (bytes-u32-at tb (fxshl (fxshr u 24) 2)))))))
-      (t (crc-loop1 tb s i n c))))
-
-  ;; Continues a running IEEE CRC-32 over s[start .. end) with zero copy and zero table allocation.
+  ;; Continues a running IEEE CRC-32 over s[start .. end) using hardware-accelerated crc32-ieee-str.
   (def crc32-range ((crc i64) (s str) (start i64) (end i64)) -> i64
     (let* ((n (len s))
            (a (cond ((fx< start 0) 0) ((fx> start n) n) (t start)))
            (b (cond ((fx< end a) a) ((fx> end n) n) (t end)))
-           (c0 (fxxor (mod crc 4294967296) 4294967295)))
-      (fxxor (crc-loop8 (crc8-lut) s a b c0) 4294967295)))
+           (seed (mod crc 4294967296)))
+      (crc32-ieee-str seed s a (fx- b a))))
 
-  ;; 4x-unrolled Adler-32 over u8-vec v[i .. n), reducing mod 65521 every 5552 bytes.
-  (def- adler-u8-loop ((v u8-vec) (i i64) (n i64) (a i64) (b i64) (k i64)) -> i64
-    (cond
-      ((fx>= i n) (fxor (fxshl (fxmod b 65521) 16) (fxmod a 65521)))
-      ((fx<= k 0) (adler-u8-loop v i n (fxmod a 65521) (fxmod b 65521) 5552))
-      ((and (fx<= (fx+ i 4) n) (fx>= k 4))
-       (let* ((a1 (fx+ a (u8-vec-ref v i)))
-              (b1 (fx+ b a1))
-              (a2 (fx+ a1 (u8-vec-ref v (fx+ i 1))))
-              (b2 (fx+ b1 a2))
-              (a3 (fx+ a2 (u8-vec-ref v (fx+ i 2))))
-              (b3 (fx+ b2 a3))
-              (a4 (fx+ a3 (u8-vec-ref v (fx+ i 3)))))
-         (adler-u8-loop v (fx+ i 4) n a4 (fx+ b3 a4) (fx- k 4))))
-      (t (let ((a2 (fx+ a (u8-vec-ref v i))))
-           (adler-u8-loop v (fx+ i 1) n a2 (fx+ b a2) (fx- k 1))))))
-
-  ;; Continues a running RFC 1950 Adler-32 over the first n bytes of u8-vec v.
+  ;; Continues a running RFC 1950 Adler-32 over the first n bytes of u8-vec v using hardware-accelerated adler32-update.
   (def adler32-update-u8 ((adler i64) (v u8-vec) (n i64)) -> i64
     (let* ((vl (u8-vec-len v))
            (k (cond ((fx< n 0) 0) ((fx> n vl) vl) (t n)))
-           (a0 (mod adler 4294967296)))
-      (adler-u8-loop v 0 k (fxmod (fxand a0 65535) 65521) (fxmod (fxshr a0 16) 65521) 5552)))
+           (a0 (mod adler 4294967296))
+           (s0 (fxor (fxshl (fxmod (fxshr a0 16) 65521) 16) (fxmod (fxand a0 65535) 65521))))
+      (if (fx<= k 0) s0 (adler32-update s0 v 0 k))))
 
   ;; ---------------------------------------------------------------------------
   ;; > 64 MiB chunked 32 KiB u8-vec RFC 1950/1951 inflate fallback (<= 2 GiB)
@@ -288,28 +210,36 @@
                       (npos (if (fx< nsi ns) (i64-vec-ref (cctx-starts cx) nsi) e)))
                  (refill-s src cx nsi npos bb bc))))))))
 
-  ;; Copies the first k bytes of src into a fresh k-byte affine u8-vec.
+  ;; Copies the first k bytes of src into a fresh k-byte affine u8-vec using native u8-vec-copy.
   (def- copy-u8-prefix ((dst !u8-vec) (src u8-vec) (i i64) (k i64)) -> !u8-vec
-    (if (fx>= i k) dst (copy-u8-prefix (u8-vec-set dst i (u8-vec-ref src i)) src (fx+ i 1) k)))
+    (if (fx>= i k) dst (u8-vec-copy dst i src i (fx- k i))))
 
   ;; Copies k bytes of string src[d..d+k) into page pg[o..o+k) using native u8-vec-copy-str (k <= 32768).
   (def- copy-str-pg ((pg !u8-vec) (src str) (d i64) (o i64) (k i64)) -> !u8-vec
     (if (fx<= k 0) pg (u8-vec-copy-str pg o (sub src d (fx+ d k)))))
 
-  ;; Fills k consecutive bytes at pg[o..o+k) with byte b (distance-1 RLE fast path).
+  ;; Fills k consecutive bytes at pg[o..o+k) with byte b using native u8-vec-fill (distance-1 RLE fast path).
   (def- fill-u8-pg ((pg !u8-vec) (o i64) (b i64) (k i64)) -> !u8-vec
-    (if (fx<= k 0) pg (fill-u8-pg (u8-vec-set pg o b) (fx+ o 1) b (fx- k 1))))
+    (if (fx<= k 0) pg (u8-vec-fill pg o k b)))
 
-  ;; Copies k match bytes within current 32 KiB page from q to o.
+  ;; Copies k match bytes within current 32 KiB page from q to o (doubling u8-vec-copy for overlapping periodic runs).
   (def- copy-in-pg ((pg !u8-vec) (o i64) (q i64) (k i64)) -> !u8-vec
-    (if (fx<= k 0) pg (copy-in-pg (u8-vec-set pg o (u8-vec-ref pg q)) (fx+ o 1) (fx+ q 1) (fx- k 1))))
+    (if (fx<= k 0)
+      pg
+      (let* ((dist (fx- o q))
+             (step (if (fx< dist k) dist k))
+             ((pg1 !u8-vec) (u8-vec-copy pg o pg q step)))
+        (copy-in-pg pg1 (fx+ o step) q (fx- k step)))))
 
-  ;; Copies k match bytes spanning prev (0..32767) into current page pg (>= 32768).
+  ;; Copies k match bytes spanning prev (0..32767) into current page pg (>= 32768) via native u8-vec-copy.
   (def- copy-cross-pg ((pg !u8-vec) (prev u8-vec) (o i64) (q i64) (k i64)) -> !u8-vec
     (if (fx<= k 0)
       pg
-      (let ((b (if (fx< q 32768) (u8-vec-ref prev q) (u8-vec-ref pg (fx- q 32768)))))
-        (copy-cross-pg (u8-vec-set pg o b) prev (fx+ o 1) (fx+ q 1) (fx- k 1)))))
+      (let* ((avail (fx- 32768 q))
+             (k1 (if (fx< k avail) k avail))
+             ((pg1 !u8-vec) (u8-vec-copy pg o prev q k1))
+             (k2 (fx- k k1)))
+        (if (fx<= k2 0) pg1 (copy-in-pg pg1 (fx+ o k1) 0 k2)))))
 
   ;; Copies k match bytes at distance dist into pg at page offset po (po + k <= 32768).
   (def- copy-match-pg ((pg !u8-vec) (prev u8-vec) (po i64) (dist i64) (k i64)) -> !u8-vec

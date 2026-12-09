@@ -563,35 +563,25 @@
       dst
       (scatter-str-1 src (fx+ i 1) pw (u8-vec-set dst off (byte src i)) (fx+ off step) step)))
 
-  ;; Tight Adam7 scatter for 2-byte output pixels (gray-alpha8, gray16) along one row from off with stride step.
+  ;; Tight Adam7 scatter for 2-byte output pixels (gray-alpha8, gray16) via u8-vec-set-u16.
   (def- scatter-str-2 ((src str) (si i64) (send i64) (dst !u8-vec) (off i64) (step i64)) -> !u8-vec
     (if (fx>= si send)
       dst
-      (let* ((w (bytes-u16-at src si))
-             ((d1 !u8-vec) (u8-vec-set dst off (fxand w 255)))
-             ((d2 !u8-vec) (u8-vec-set d1 (fx+ off 1) (fxshr w 8))))
-        (scatter-str-2 src (fx+ si 2) send d2 (fx+ off step) step))))
+      (scatter-str-2 src (fx+ si 2) send (u8-vec-set-u16 dst off (bytes-u16-at src si)) (fx+ off step) step)))
 
-  ;; Tight Adam7 scatter for 3-byte output pixels (RGB8) along one row from off with stride step.
+  ;; Tight Adam7 scatter for 3-byte output pixels (RGB8) via u8-vec-set-u16 + byte store.
   (def- scatter-str-3 ((src str) (si i64) (send i64) (dst !u8-vec) (off i64) (step i64)) -> !u8-vec
     (if (fx>= si send)
       dst
-      (let* ((w (bytes-u16-at src si))
-             ((d1 !u8-vec) (u8-vec-set dst off (fxand w 255)))
-             ((d2 !u8-vec) (u8-vec-set d1 (fx+ off 1) (fxshr w 8)))
-             ((d3 !u8-vec) (u8-vec-set d2 (fx+ off 2) (byte src (fx+ si 2)))))
-        (scatter-str-3 src (fx+ si 3) send d3 (fx+ off step) step))))
+      (let* (((d1 !u8-vec) (u8-vec-set-u16 dst off (bytes-u16-at src si)))
+             ((d2 !u8-vec) (u8-vec-set d1 (fx+ off 2) (byte src (fx+ si 2)))))
+        (scatter-str-3 src (fx+ si 3) send d2 (fx+ off step) step))))
 
-  ;; Tight Adam7 scatter for 4-byte output pixels (RGBA8) along one row from off with stride step.
+  ;; Tight Adam7 scatter for 4-byte output pixels (RGBA8) via single u8-vec-set-u32 store.
   (def- scatter-str-4 ((src str) (si i64) (send i64) (dst !u8-vec) (off i64) (step i64)) -> !u8-vec
     (if (fx>= si send)
       dst
-      (let* ((w (bytes-u32-at src si))
-             ((d1 !u8-vec) (u8-vec-set dst off (fxand w 255)))
-             ((d2 !u8-vec) (u8-vec-set d1 (fx+ off 1) (fxand (fxshr w 8) 255)))
-             ((d3 !u8-vec) (u8-vec-set d2 (fx+ off 2) (fxand (fxshr w 16) 255)))
-             ((d4 !u8-vec) (u8-vec-set d3 (fx+ off 3) (fxshr w 24))))
-        (scatter-str-4 src (fx+ si 4) send d4 (fx+ off step) step))))
+      (scatter-str-4 src (fx+ si 4) send (u8-vec-set-u32 dst off (bytes-u32-at src si)) (fx+ off step) step)))
 
   ;; Copies k bytes from string src[si .. si+k) into affine dst[off .. off+k).
   (def- copy-str-bytes ((dst !u8-vec) (off i64) (src str) (si i64) (k i64)) -> !u8-vec
@@ -655,11 +645,9 @@
   (def- chunk-byte ((chunks (vec u8-vec)) (pos i64)) -> i64
     (u8-vec-ref (vec-ref chunks (fxshr pos 15)) (fxand pos 32767)))
 
-  ;; Copies k bytes from src[soff .. soff+k) into affine dst[doff .. doff+k).
+  ;; Copies k bytes from src[soff .. soff+k) into affine dst[doff .. doff+k) via native u8-vec-copy.
   (def- copy-u8-range ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (k i64)) -> !u8-vec
-    (if (fx<= k 0)
-      dst
-      (copy-u8-range (u8-vec-set dst doff (u8-vec-ref src soff)) (fx+ doff 1) src (fx+ soff 1) (fx- k 1))))
+    (if (fx<= k 0) dst (u8-vec-copy dst doff src soff k)))
 
   ;; Copies n bytes from 32 KiB chunks starting at global offset pos into affine dst[doff..].
   (def- read-chunk-span ((chunks (vec u8-vec)) (pos i64) (dst !u8-vec) (doff i64) (n i64)) -> !u8-vec
