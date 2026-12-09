@@ -1,0 +1,422 @@
+;;; lib/ml/recsys_auto_exec.aln -- Thin CUDA-Graph runtime auto-compiler & executor for RecSys models.
+;;;
+;;; Wraps ml.recsys_auto_graph's pure shape-driven dispatch policy over rt/RtSession so ML engineers
+;;; can compile, replay (deterministic A/B/A CUDA-Graph execution), and free any RecSys archetype
+;;; (DCN-V2, Jagged HSTU, Multi-Task MMoE / PLE, Sparse MoE, Wukong-FM, (Swish-)LayerNorm) with zero
+;;; manual PTX/kernel-ID boilerplate, fail-closed validation, and rollback-safe leak-free cleanup.
+
+(module ml.recsys_auto_exec
+  (import ml.runtime :as rt)
+  (import ml.exec_rt :as er)
+  (import ml.tensor :as ten)
+  (import ml.ops :as ops)
+  (import ml.autograd :as agd)
+  (import ml.recsys_auto_graph :as rag)
+  (import ml.cuda_dcn_tc_dyn :as dcn)
+  (import ml.cuda_jagged_plan :as jp)
+  (import ml.cuda_mmoe_ple_fused :as mp)
+  (import ml.cuda_moe_route_fused :as mr)
+  (import ml.cuda_moe_gateup :as mgu)
+  (import ml.cuda_wukong_fm_fused :as wk)
+  (import ml.cuda_ln_warp :as lw)
+  (import ml.cuda_ln_bwd_warp :as lbw)
+  (export RecSysAutoHandle make-recsysautohandle recsysautohandle-p
+          recsysautohandle-route recsysautohandle-plan-id recsysautohandle-rt-plan
+          recsysautohandle-mmoe-h recsysautohandle-moe-h recsysautohandle-wukong-h
+          recsysautohandle-jagged-h
+          RecSysAutoModelHandle make-recsysautomodelhandle recsysautomodelhandle-p
+          recsysautomodelhandle-name recsysautomodelhandle-arch recsysautomodelhandle-handles
+          recsys-auto-compile! recsys-auto-compile-arch! recsys-auto-compile-jagged-hstu!
+          recsys-auto-run! recsys-auto-run-jagged-hstu! recsys-auto-free!
+          recsys-auto-model-compile! recsys-auto-model-free!)
+
+  ;; Compiled CUDA-Graph handle for one auto-routed RecSys block.
+  (struct RecSysAutoHandle
+    (route rag/RecSysRoute)
+    (plan-id i64)
+    (rt-plan any)
+    (mmoe-h any)
+    (moe-h any)
+    (wukong-h any)
+    (jagged-h any))
+
+  ;; Compiled handle for a multi-block RecSys model.
+  (struct RecSysAutoModelHandle
+    (name str)
+    (arch str)
+    (handles (list RecSysAutoHandle)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared session adapters for effect-polymorphic fused plan compilers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Maps a validated model CUDA arch string to the PTX target ("sm_80" or "sm_90") accepted by fused builders.
+  (def- ptx-arch-for ((arch str)) -> str
+    (if (or (equal arch "sm_90") (equal arch "sm_100")) "sm_90" "sm_80"))
+
+  ;; Adapter running one compiled plan on sess.
+  (def- sess-plan-run! ((sess rt/RtSession) (pid i64) (in-hs (list i64)) (donate-hs (list i64)))
+    -> (pair sym any) (!io !net !try)
+    (rt/rt-plan-run sess pid in-hs donate-hs))
+
+  ;; Adapter freeing one compiled plan on sess.
+  (def- sess-plan-free! ((sess rt/RtSession) (pid i64)) -> (pair sym any) (!io !net !try)
+    (rt/rt-plan-free sess pid))
+
+  ;; Loads a list of DcnTcDynKSpec PTX kernels into sess, building a name -> kid map.
+  (def- load-dcn-kspecs! ((sess rt/RtSession) (ks (list dcn/DcnTcDynKSpec)) (acc (map str i64)))
+    -> (pair sym any) (!io !fs !net !try)
+    (if (null ks)
+      (cons 'ok acc)
+      (let* ((k (car ks))
+             (nm (dcn/dcntcdynkspec-name k))
+             (r (rt/rt-kernel-load-ptx sess nm (dcn/dcntcdynkspec-ptx k) (dcn/dcntcdynkspec-block k))))
+        (if (eq (car r) 'err)
+          r
+          (load-dcn-kspecs! sess (cdr ks) (put acc nm (cdr r)))))))
+
+  ;; Loads a list of MmoePleKSpec PTX kernels into sess, building a name -> kid map.
+  (def- load-mmoe-kspecs! ((sess rt/RtSession) (ks (list mp/MmoePleKSpec)) (acc (map str i64)))
+    -> (pair sym any) (!io !fs !net !try)
+    (if (null ks)
+      (cons 'ok acc)
+      (let* ((k (car ks))
+             (nm (mp/mmoeplekspec-name k))
+             (r (rt/rt-kernel-load-ptx sess nm (mp/mmoeplekspec-ptx k) (mp/mmoeplekspec-threads k))))
+        (if (eq (car r) 'err)
+          r
+          (load-mmoe-kspecs! sess (cdr ks) (put acc nm (cdr r)))))))
+
+  ;; Loads a list of MoeRouteKSpec PTX kernels into sess, building a name -> kid map.
+  (def- load-moe-kspecs! ((sess rt/RtSession) (ks (list mr/MoeRouteKSpec)) (acc (map str i64)))
+    -> (pair sym any) (!io !fs !net !try)
+    (if (null ks)
+      (cons 'ok acc)
+      (let* ((k (car ks))
+             (nm (mr/moeroutekspec-name k))
+             (r (rt/rt-kernel-load-ptx sess nm (mr/moeroutekspec-ptx k) (mr/moeroutekspec-threads k))))
+        (if (eq (car r) 'err)
+          r
+          (load-moe-kspecs! sess (cdr ks) (put acc nm (cdr r)))))))
+
+  ;; Loads a list of WukongKSpec PTX kernels into sess, building a name -> kid map.
+  (def- load-wukong-kspecs! ((sess rt/RtSession) (ks (list wk/WukongKSpec)) (acc (map str i64)))
+    -> (pair sym any) (!io !fs !net !try)
+    (if (null ks)
+      (cons 'ok acc)
+      (let* ((k (car ks))
+             (nm (wk/wukongkspec-name k))
+             (r (rt/rt-kernel-load-ptx sess nm (wk/wukongkspec-ptx k) (wk/wukongkspec-threads k))))
+        (if (eq (car r) 'err)
+          r
+          (load-wukong-kspecs! sess (cdr ks) (put acc nm (cdr r)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Per-backend compilation dispatch
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compiles a DCN-V2 block routed to ml.cuda_dcn_tc_dyn (fast or general) or ml.plan_dcn_fuse.
+  (def- compile-dcn! ((sess rt/RtSession) (rt-info rag/RecSysRoute)) -> (pair sym any) (!io !fs !net !try)
+    (let ((bk (rag/recsysroute-backend rt-info))
+          (cfg (rag/recsysroute-cfg rt-info)))
+      (if (eq bk 'plan-dcn-fuse)
+        (let ((rp (er/dcn-fused-plan-compile! sess cfg)))
+          (if (eq (car rp) 'err)
+            rp
+            (cons 'ok (make-recsysautohandle rt-info -1 (cdr rp) nil nil nil nil))))
+        (let ((rk (load-dcn-kspecs! sess (dcn/dcn-tc-dyn-kernels cfg) (map))))
+          (if (eq (car rk) 'err)
+            rk
+            (let* ((refs (rag/recsys-ref-map-from-keys (rag/recsysroute-input-keys rt-info)))
+                   (pl (dcn/dcn-tc-dyn-plan-compile-ex! cfg (cdr rk) refs t))
+                   (rp (rt/rt-plan-create sess (length (rag/recsysroute-input-keys rt-info))
+                                          (dcn/dcntcdynplan-out-regs pl) (dcn/dcntcdynplan-lines pl))))
+              (if (eq (car rp) 'err)
+                rp
+                (cons 'ok (make-recsysautohandle rt-info (cdr rp) nil nil nil nil nil)))))))))
+
+  ;; Compiles an MMoE / PLE block routed to packed (B >= 64) or unfused (B < 64) plan targeting arch.
+  (def- compile-mmoe! ((sess rt/RtSession) (rt-info rag/RecSysRoute) (arch str)) -> (pair sym any)
+    (!io !fs !net !try)
+    (let* ((bk (rag/recsysroute-backend rt-info))
+           (cfg (rag/recsysroute-cfg rt-info))
+           (tr (rag/recsysroute-train rt-info))
+           (pa (ptx-arch-for arch))
+           (refs (rag/recsys-ref-map-from-keys (rag/recsysroute-input-keys rt-info)))
+           (n-in (length (rag/recsysroute-input-keys rt-info)))
+           (ks (cond
+                 ((and (eq bk 'mmoe-ple-packed) tr) (mp/mmoe-ple-packed-train-kernels-for pa cfg))
+                 ((eq bk 'mmoe-ple-packed) (mp/mmoe-ple-packed-kernels-for pa cfg))
+                 (tr (mp/mmoe-ple-train-kernels-for pa cfg))
+                 (t (mp/mmoe-ple-kernels-for pa cfg))))
+           (kr (load-mmoe-kspecs! sess ks (map))))
+      (if (eq (car kr) 'err)
+        kr
+        (let* ((kids (cdr kr))
+               (plan (cond
+                       ((and (eq bk 'mmoe-ple-packed) tr) (mp/mmoe-ple-packed-train-plan-build cfg kids refs))
+                       ((eq bk 'mmoe-ple-packed) (mp/mmoe-ple-packed-plan-build cfg kids refs))
+                       (tr (mp/mmoe-ple-train-plan-build cfg kids refs))
+                       (t (mp/mmoe-ple-plan-build cfg kids refs))))
+               (pr (rt/rt-plan-create sess n-in (mp/mmoepleplan-out-regs plan) (mp/mmoepleplan-lines plan))))
+          (if (eq (car pr) 'err)
+            pr
+            (cons 'ok (make-recsysautohandle rt-info -1 nil
+                                             (mp/make-mmoeplehandle (cdr pr) plan kids) nil nil nil)))))))
+
+  ;; Compiles a Sparse MoE block routed to cuda_moe_gateup (SwiGLU fast) or cuda_moe_route_fused targeting arch.
+  (def- compile-moe! ((sess rt/RtSession) (rt-info rag/RecSysRoute) (arch str)) -> (pair sym any)
+    (!io !fs !net !try)
+    (let* ((bk (rag/recsysroute-backend rt-info))
+           (cfg (rag/recsysroute-cfg rt-info))
+           (tr (rag/recsysroute-train rt-info))
+           (pa (ptx-arch-for arch))
+           (refs (rag/recsys-ref-map-from-keys (rag/recsysroute-input-keys rt-info)))
+           (n-in (length (rag/recsysroute-input-keys rt-info))))
+      (if (and tr (not (eq bk 'moe-gateup-swiglu)))
+        (cons 'err "recsys-auto-compile!: sparse-moe training is not supported on moe-route-fused")
+        (let* ((ks (if (eq bk 'moe-gateup-swiglu)
+                     (mgu/moe-gateup-fwd-kernels-for pa cfg)
+                     (mr/moe-route-kernels-for pa cfg)))
+               (kr (load-moe-kspecs! sess ks (map))))
+          (if (eq (car kr) 'err)
+            kr
+            (let* ((kids (cdr kr))
+                   (plan (cond
+                           ((and (eq bk 'moe-gateup-swiglu) tr)
+                            (mgu/moe-route-plan-build-fused-gu-train cfg kids refs))
+                           ((eq bk 'moe-gateup-swiglu)
+                            (mgu/moe-route-plan-build-fused-gu cfg kids refs))
+                           (t (mr/moe-route-plan-build cfg kids refs))))
+                   (pr (rt/rt-plan-create sess n-in (mr/moerouteplan-out-regs plan)
+                                          (mr/moerouteplan-lines plan))))
+              (if (eq (car pr) 'err)
+                pr
+                (cons 'ok (make-recsysautohandle rt-info -1 nil nil
+                                                 (mr/make-moeroutehandle (cdr pr) plan kids) nil nil)))))))))
+
+  ;; Compiles a Wukong-FM block via ml.cuda_wukong_fm_fused (forward or train) targeting arch.
+  (def- compile-wukong! ((sess rt/RtSession) (rt-info rag/RecSysRoute) (arch str)) -> (pair sym any)
+    (!io !fs !net !try)
+    (let* ((cfg (rag/recsysroute-cfg rt-info))
+           (tr (rag/recsysroute-train rt-info))
+           (pa (ptx-arch-for arch))
+           (refs (rag/recsys-ref-map-from-keys (rag/recsysroute-input-keys rt-info)))
+           (n-in (length (rag/recsysroute-input-keys rt-info)))
+           (ks (if tr (wk/wukong-train-kernels-for pa cfg) (wk/wukong-fwd-kernels-for pa cfg)))
+           (kr (load-wukong-kspecs! sess ks (map))))
+      (if (eq (car kr) 'err)
+        kr
+        (let* ((kids (cdr kr))
+               (plan (if tr (wk/wukong-train-plan-build cfg kids refs) (wk/wukong-fwd-plan-build cfg kids refs)))
+               (pr (rt/rt-plan-create sess n-in (wk/wukongplan-out-regs plan) (wk/wukongplan-lines plan))))
+          (if (eq (car pr) 'err)
+            pr
+            (cons 'ok (make-recsysautohandle rt-info -1 nil nil nil
+                                             (wk/make-wukonghandle (cdr pr) plan kids) nil)))))))
+
+  ;; Compiles a (Swish-)LayerNorm block via 1-pass warp backward, 16-bit warp forward, or autograd fallback.
+  (def- compile-swish-ln! ((sess rt/RtSession) (rt-info rag/RecSysRoute)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((bk (rag/recsysroute-backend rt-info))
+           (cfg (rag/recsysroute-cfg rt-info))
+           (dt (rag/recsysswishlncfg-dt cfg))
+           (rows (rag/recsysswishlncfg-rows cfg))
+           (cols (rag/recsysswishlncfg-cols cfg))
+           (eps (rag/recsysswishlncfg-eps cfg))
+           (pre-silu (rag/recsysswishlncfg-pre-silu cfg))
+           (bwd (rag/recsysswishlncfg-bwd cfg))
+           (refs (rag/recsys-ref-map-from-keys (rag/recsysroute-input-keys rt-info))))
+      (cond
+        ((eq bk 'ln-bwd-warp-1pass)
+         (let ((rk1 (rt/rt-kernel-load-ptx sess (lbw/ln-bwd-pk-s1-name dt cols pre-silu)
+                                           (lbw/ln-bwd-pk-s1-module dt cols pre-silu) 256)))
+           (if (eq (car rk1) 'err)
+             rk1
+             (let ((rk2 (rt/rt-kernel-load-ptx sess (lbw/ln-bwd-pk-s2-name) (lbw/ln-bwd-pk-s2-module) 512)))
+               (if (eq (car rk2) 'err)
+                 rk2
+                 (let* ((pl (rag/recsys-ln-bwd-plan-build cfg (cdr rk1) (cdr rk2) refs))
+                        (rp (rt/rt-plan-create sess 3 (cdr pl) (car pl))))
+                   (if (eq (car rp) 'err)
+                     rp
+                     (cons 'ok (make-recsysautohandle rt-info (cdr rp) nil nil nil nil nil)))))))))
+        ((or (eq bk 'ln-fwd-warp-16bit) (eq bk 'ln-fwd-pk-16bit))
+         (let* ((kname (cond (pre-silu (lw/ln-pk-warp-swish-name dt cols))
+                             ((eq bk 'ln-fwd-warp-16bit) (lw/ln-pk-warp-name dt cols))
+                             (t (lw/ln-pk-name-for dt cols))))
+                (kptx (cond (pre-silu (lw/ln-pk-warp-swish-module dt cols))
+                            ((eq bk 'ln-fwd-warp-16bit) (lw/ln-pk-warp-module dt cols))
+                            (t (lw/ln-pk-module dt cols))))
+                (rk (rt/rt-kernel-load-ptx sess kname kptx 256)))
+           (if (eq (car rk) 'err)
+             rk
+             (let* ((pl (rag/recsys-ln-fwd-plan-build cfg (cdr rk) refs))
+                    (rp (rt/rt-plan-create sess 3 (cdr pl) (car pl))))
+               (if (eq (car rp) 'err)
+                 rp
+                 (cons 'ok (make-recsysautohandle rt-info (cdr rp) nil nil nil nil nil)))))))
+        (t
+         ;; Portable autograd / exec_rt fallback for arbitrary shapes or f32.
+         ;; Uses distinct non-zero placeholder values so same-shape inputs never collide on content ID.
+         (let* ((x (ten/tensor-full (list rows cols) dt 0.5))
+                (w (ten/tensor-full (list cols) dt 1.5))
+                (b (ten/tensor-full (list cols) dt 2.5))
+                (fn (lambda ((ps any)) -> ten/Tensor
+                      (let ((xin (if pre-silu (ops/t-silu (at ps 0)) (at ps 0))))
+                        (ops/t-layernorm xin (at ps 1) (at ps 2) eps)))))
+           (if bwd
+             (let* ((dy (ten/tensor-full (list rows cols) dt 3.5))
+                    (vj (agd/value-and-vjp fn (list x w b) dy))
+                    (rp (er/ml-plan-compile! sess (list dy x w) (cdr vj))))
+               (if (eq (car rp) 'err)
+                 rp
+                 (cons 'ok (make-recsysautohandle rt-info -1 (cdr rp) nil nil nil nil))))
+             (let* ((y (funcall fn (list x w b)))
+                    (rp (er/ml-plan-compile! sess (list x w b) (list y))))
+               (if (eq (car rp) 'err)
+                 rp
+                 (cons 'ok (make-recsysautohandle rt-info -1 (cdr rp) nil nil nil nil))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public zero-boilerplate compile / run / free API
+  ;; ---------------------------------------------------------------------------
+
+  ;; Auto-routes and compiles one RecSysBlockSpec into a replayable CUDA-Graph handle on sess targeting arch.
+  ;; Jagged HSTU blocks require weight handles and use recsys-auto-compile-jagged-hstu!.
+  (def recsys-auto-compile-arch! ((sess rt/RtSession) (blk rag/RecSysBlockSpec) (arch str)) -> (pair sym any)
+    (!io !fs !net !try)
+    (cond
+      ((not (equal (rt/rtsession-backend sess) "cuda"))
+       (cons 'err "recsys-auto-compile!: requires --backend cuda"))
+      ((not (or (equal arch "sm_80") (equal arch "sm_86") (equal arch "sm_89")
+                (equal arch "sm_90") (equal arch "sm_100")))
+       (cons 'err (cat "recsys-auto-compile!: unsupported CUDA arch " arch)))
+      (t
+       (let ((rr (rag/recsys-auto-route-block blk)))
+         (if (eq (car rr) 'err)
+           rr
+           (let* ((rt-info (cdr rr)) (kind (rag/recsysroute-kind rt-info)))
+             (cond
+               ((eq kind 'dcn-v2) (compile-dcn! sess rt-info))
+               ((eq kind 'mmoe-ple) (compile-mmoe! sess rt-info arch))
+               ((eq kind 'sparse-moe) (compile-moe! sess rt-info arch))
+               ((eq kind 'wukong-fm) (compile-wukong! sess rt-info arch))
+               ((eq kind 'swish-ln) (compile-swish-ln! sess rt-info))
+               ((eq kind 'jagged-hstu)
+                (cons 'err "recsys-auto-compile!: use recsys-auto-compile-jagged-hstu! for jagged-hstu blocks"))
+               (t (cons 'err (cat "recsys-auto-compile!: unsupported kind " (str kind)))))))))))
+
+  ;; Auto-routes and compiles one RecSysBlockSpec targeting sm_80 into a replayable CUDA-Graph handle on sess.
+  (def recsys-auto-compile! ((sess rt/RtSession) (blk rag/RecSysBlockSpec)) -> (pair sym any)
+    (!io !fs !net !try)
+    (recsys-auto-compile-arch! sess blk "sm_80"))
+
+  ;; Auto-routes and compiles a Jagged HSTU block into a captured CUDA Graph (strided-QKVU fast path or split fallback).
+  (def recsys-auto-compile-jagged-hstu! ((sess rt/RtSession) (blk rag/RecSysBlockSpec)
+                                         (weights (list jp/JaggedHstuLayerWeights))
+                                         (x-in i64) (cu-in i64)
+                                         (kcache any)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (if (not (equal (rt/rtsession-backend sess) "cuda"))
+      (cons 'err "recsys-auto-compile-jagged-hstu!: requires --backend cuda")
+      (let ((rr (rag/recsys-auto-route-block blk)))
+        (if (eq (car rr) 'err)
+          rr
+          (let ((rt-info (cdr rr)))
+            (if (not (eq (rag/recsysroute-kind rt-info) 'jagged-hstu))
+              (cons 'err "recsys-auto-compile-jagged-hstu!: block is not jagged-hstu")
+              (let ((rj (jp/jagged-hstu-stack-compile! sess (rag/recsysroute-cfg rt-info)
+                                                       weights x-in cu-in kcache)))
+                (if (eq (car rj) 'err)
+                  rj
+                  (cons 'ok (cons (make-recsysautohandle rt-info -1 nil nil nil nil (car (cdr rj)))
+                                  (cdr (cdr rj))))))))))))
+
+  ;; Runs a compiled RecSysAutoHandle on in-handles via CUDA-Graph replay, returning (ok . out-handles).
+  (def recsys-auto-run! ((sess rt/RtSession) (h RecSysAutoHandle) (in-hs (list i64))) -> (pair sym any)
+    (!io !net !try)
+    (let* ((rt-info (recsysautohandle-route h))
+           (need (length (rag/recsysroute-input-keys rt-info))))
+      (cond
+        ((not (null (recsysautohandle-jagged-h h)))
+         (cons 'err "recsys-auto-run!: use recsys-auto-run-jagged-hstu! for jagged-hstu handles"))
+        ((not (fx= (length in-hs) need))
+         (cons 'err (cat "recsys-auto-run!: expected " (str need) " inputs, got " (str (length in-hs)))))
+        ((fx>= (recsysautohandle-plan-id h) 0)
+         (rt/rt-plan-run sess (recsysautohandle-plan-id h) in-hs nil))
+        ((not (null (recsysautohandle-rt-plan h)))
+         (rt/rt-plan-run sess (er/rtplan-plan-id (recsysautohandle-rt-plan h)) in-hs nil))
+        ((not (null (recsysautohandle-mmoe-h h)))
+         (mp/mmoe-ple-plan-run!
+           (lambda ((pid i64) (ins (list i64)) (dons (list i64))) (sess-plan-run! sess pid ins dons))
+           (recsysautohandle-mmoe-h h) in-hs nil))
+        ((not (null (recsysautohandle-moe-h h)))
+         (mr/moe-route-plan-run!
+           (lambda ((pid i64) (ins (list i64)) (dons (list i64))) (sess-plan-run! sess pid ins dons))
+           (recsysautohandle-moe-h h) in-hs nil))
+        ((not (null (recsysautohandle-wukong-h h)))
+         (wk/wukong-plan-run!
+           (lambda ((pid i64) (ins (list i64)) (dons (list i64))) (sess-plan-run! sess pid ins dons))
+           (recsysautohandle-wukong-h h) in-hs nil))
+        (t (cons 'err "recsys-auto-run!: uninitialized RecSysAutoHandle")))))
+
+  ;; Runs a compiled Jagged HSTU RecSysAutoHandle via CUDA-Graph replay, returning (ok . out-handle).
+  (def recsys-auto-run-jagged-hstu! ((sess rt/RtSession) (h RecSysAutoHandle)
+                                     (do-sync bool) (repeat i64)) -> (pair sym any) (!io !net !try)
+    (let ((jh (recsysautohandle-jagged-h h)))
+      (if (null jh)
+        (cons 'err "recsys-auto-run-jagged-hstu!: handle is not a jagged-hstu stack")
+        (let ((r (jp/jagged-hstu-stack-run! sess jh do-sync repeat)))
+          (if (eq (car r) 'err) r (cons 'ok (jp/jaggedhstustack-x-out jh)))))))
+
+  ;; Releases all GPU plans/graphs owned by h (zero handle leaks).
+  (def recsys-auto-free! ((sess rt/RtSession) (h RecSysAutoHandle)) -> (pair sym any) (!io !net !try)
+    (cond
+      ((fx>= (recsysautohandle-plan-id h) 0) (rt/rt-plan-free sess (recsysautohandle-plan-id h)))
+      ((not (null (recsysautohandle-rt-plan h))) (er/ml-plan-free! sess (recsysautohandle-rt-plan h)))
+      ((not (null (recsysautohandle-mmoe-h h)))
+       (mp/mmoe-ple-plan-free!
+         (lambda ((pid i64)) (sess-plan-free! sess pid))
+         (recsysautohandle-mmoe-h h)))
+      ((not (null (recsysautohandle-moe-h h)))
+       (mr/moe-route-plan-free!
+         (lambda ((pid i64)) (sess-plan-free! sess pid))
+         (recsysautohandle-moe-h h)))
+      ((not (null (recsysautohandle-wukong-h h)))
+       (wk/wukong-plan-free!
+         (lambda ((pid i64)) (sess-plan-free! sess pid))
+         (recsysautohandle-wukong-h h)))
+      ((not (null (recsysautohandle-jagged-h h))) (jp/jagged-hstu-stack-free! sess (recsysautohandle-jagged-h h)))
+      (t (cons 'ok t))))
+
+  ;; Frees a list of RecSysAutoHandles (best-effort rollback on error).
+  (def- free-handles-loop! ((sess rt/RtSession) (hs (list RecSysAutoHandle))) -> (pair sym any) (!io !net !try)
+    (if (null hs)
+      (cons 'ok t)
+      (let ((_r (recsys-auto-free! sess (car hs))))
+        (free-handles-loop! sess (cdr hs)))))
+
+  ;; Compiles every block in a RecSysModelSpec, rolling back cleanly if any block fails.
+  (def recsys-auto-model-compile! ((sess rt/RtSession) (m rag/RecSysModelSpec)) -> (pair sym any)
+    (!io !fs !net !try)
+    (let ((rp (rag/recsys-auto-plan-model m)))
+      (if (eq (car rp) 'err)
+        rp
+        (compile-model-loop! sess (rag/recsysmodelspec-blocks m) nil
+                             (rag/recsysmodelspec-name m) (rag/recsysmodelspec-arch m)))))
+
+  ;; Tail loop compiling model blocks with rollback on first error.
+  (def- compile-model-loop! ((sess rt/RtSession) (bs (list rag/RecSysBlockSpec))
+                             (acc (list RecSysAutoHandle)) (mname str) (arch str))
+    -> (pair sym any) (!io !fs !net !try)
+    (if (null bs)
+      (cons 'ok (make-recsysautomodelhandle mname arch (reverse acc)))
+      (let ((r (recsys-auto-compile-arch! sess (car bs) arch)))
+        (if (eq (car r) 'err)
+          (let ((_rb (free-handles-loop! sess acc)))
+            r)
+          (compile-model-loop! sess (cdr bs) (cons (cdr r) acc) mname arch)))))
+
+  ;; Releases every compiled block handle in a RecSysAutoModelHandle.
+  (def recsys-auto-model-free! ((sess rt/RtSession) (mh RecSysAutoModelHandle)) -> (pair sym any)
+    (!io !net !try)
+    (free-handles-loop! sess (recsysautomodelhandle-handles mh))))
