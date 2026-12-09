@@ -95,6 +95,21 @@
                 (find-sync-idx (cdr ops) iova nbytes dir (fx+ idx 1))))
              (_ (find-sync-idx (cdr ops) iova nbytes dir (fx+ idx 1)))))))
 
+;; Return 0-based index of first matching Fence(kind) in ops at or after min-idx, or -1 if absent.
+(def- find-fence-idx ((ops (list ht/BusOp)) (kind i64) (idx i64) (min-idx i64)) -> i64
+  (cond ((null ops) -1)
+        (t (match (car ops)
+             ((ht/Fence k)
+              (if (and (fx>= idx min-idx) (fx= k kind)) idx
+                (find-fence-idx (cdr ops) kind (fx+ idx 1) min-idx)))
+             (_ (find-fence-idx (cdr ops) kind (fx+ idx 1) min-idx))))))
+
+;; Poll an event ring n times (n >= 1), stopping early if any poll returns no event.
+(def- poll-evring-n ((er xhci/XhciEventRing) (n i64)) -> xhci/XhciEvPollRes
+  (let ((r (xhci/xhci-evring-poll er)))
+    (if (or (fx<= n 1) (not (xhci/xhcievpollres-has-ev r))) r
+      (poll-evring-n (xhci/xhcievpollres-ring r) (fx- n 1)))))
+
 ;; Repeat feeding EvRead(tg, val, 0) up to n times until transducer finishes.
 (def- poll-n ((st ht/DrvState) (tg i64) (val i64) (n i64)) -> ht/DrvStep
   (let ((step (xhci/xhci-init-step st (ht/EvRead tg val 0))))
@@ -194,19 +209,18 @@
          ;; Enqueue 3-TRB TD starting at last usable slot (idx 2): wraps across Link TRB at idx 3 with CH=1!
          (td-wrap (xhci/xhci-prod-enqueue-td r-wrap-ready (list t-setup t-data t-status)))
          (lnk-td (at (xhci/xhciprodring-entries (xhci/xhcitdenqres-ring td-wrap)) 3))
-         ;; 2-segment event ring: seg0 has 2 TRBs (cycle=1), seg1 has 2 TRBs (cycle=1)
+         ;; 2-segment event ring: seg0 has 16 TRBs (cycle=1), seg1 has 16 TRBs (cycle=1)
          (ev-c1 (xhci/xhci-trb-make (xhci/TRB-EV-TRANSFER) 1 0 1 1 0 0 (fxshl (xhci/CC-SUCCESS) 24)))
          (ev-c0 (xhci/xhci-trb-make (xhci/TRB-EV-TRANSFER) 0 0 1 1 0 0 (fxshl (xhci/CC-SUCCESS) 24)))
-         (er0 (match (xhci/xhci-evring-init 262144 2 266240 2 (vec ev-c1 ev-c1) (vec ev-c1 ev-c1))
+         (seg-c1 (vec-make 16 ev-c1))
+         (er0 (match (xhci/xhci-evring-init 262144 16 266240 16 seg-c1 seg-c1)
                 ((res/Ok e) e) ((res/Err _) (xhci/make-xhcieventring 0 0 0 0 0 0 0 (vec) (vec)))))
-         (p1 (xhci/xhci-evring-poll er0))
-         (p2 (xhci/xhci-evring-poll (xhci/xhcievpollres-ring p1)))
+         (p2 (poll-evring-n er0 16))
          (er-at-seg1 (xhci/xhcievpollres-ring p2))
-         (p3 (xhci/xhci-evring-poll er-at-seg1))
-         (p4 (xhci/xhci-evring-poll (xhci/xhcievpollres-ring p3)))
+         (p4 (poll-evring-n er-at-seg1 16))
          (er-wrapped (xhci/xhcievpollres-ring p4))
          (p5-empty (xhci/xhci-evring-poll er-wrapped))
-         (er-c0 (xhci/make-xhcieventring 262144 2 266240 2 0 0 0 (vec ev-c0 ev-c1) (vec ev-c1 ev-c1)))
+         (er-c0 (xhci/make-xhcieventring 262144 16 266240 16 0 0 0 (put seg-c1 0 ev-c0) seg-c1))
          (p6-ok (xhci/xhci-evring-poll er-c0)))
     (list
       (ck "xhci-td-and-single-trb-publish-first-last"
@@ -1212,7 +1226,7 @@
 ;; Regression tests for ERST DMA entry writes + DmaSync ordering, HCSPARAMS2.ERSTMax gating,
 ;; xHCI segment size 16..4096 limits, replug pending-q clearing, and deferred-loss-first sequencing.
 (def- test-erst-replug-order-regressions () -> (list (pair str bool))
-  (let* (;; xHCI: ERST entries 0 & 1 DMA writes + DmaSync emitted strictly BEFORE ERSTBA (2-seg and 1-seg)
+  (let* (;; xHCI: ERST entries 0 & 1 DMA writes < DmaSync < Fence(FENCE-WRITE) < ERSTSZ & ERSTBA (2-seg and 1-seg)
          (s-2seg (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 16 64 0 0 4096 65536 0 0 264 64 64 64 32768 64 2) ""))
          (ops-2 (ht/drvstep-ops (xhci/xhci-init-step s-2seg (ht/EvRead 9 1 0))))
          (i-e0a (find-wr-idx ops-2 1 12288 8 16384 0 0))
@@ -1222,11 +1236,32 @@
          (i-e1s (find-wr-idx ops-2 1 12312 4 64 0 0))
          (i-e1z (find-wr-idx ops-2 1 12316 4 0 0 0))
          (i-sy2 (find-sync-idx ops-2 12288 32 (ht/DMA-TO-DEVICE) 0))
+         (i-fn2 (find-fence-idx ops-2 (ht/FENCE-WRITE) 0 i-sy2))
+         (i-sz2 (find-wr-idx ops-2 0 (fx+ 544 (xhci/XHCI-RT-ERSTSZ)) 4 2 0 0))
          (i-ba2 (find-wr-idx ops-2 0 (fx+ 544 (xhci/XHCI-RT-ERSTBA)) 8 12288 0 0))
          (s-1seg (ht/make-drvstate 5 (vec 4096 8192 12288 16384 160 32 512 80 16 64 0 0 4096 65536 0 0 264 64 64 16 0 0 1) ""))
          (ops-1 (ht/drvstep-ops (xhci/xhci-init-step s-1seg (ht/EvRead 9 1 0))))
+         (i-1e0a (find-wr-idx ops-1 1 12288 8 16384 0 0))
+         (i-1e0s (find-wr-idx ops-1 1 12296 4 16 0 0))
+         (i-1e0z (find-wr-idx ops-1 1 12300 4 0 0 0))
          (i-sy1 (find-sync-idx ops-1 12288 16 (ht/DMA-TO-DEVICE) 0))
+         (i-fn1 (find-fence-idx ops-1 (ht/FENCE-WRITE) 0 i-sy1))
+         (i-sz1 (find-wr-idx ops-1 0 (fx+ 544 (xhci/XHCI-RT-ERSTSZ)) 4 1 0 0))
          (i-ba1 (find-wr-idx ops-1 0 (fx+ 544 (xhci/XHCI-RT-ERSTBA)) 8 12288 0 0))
+         ;; xHCI: 1-segment 16-TRB event ring wraps to seg 0 idx 0 and toggles ccs after 16th event
+         (ev1 (xhci/xhci-trb-make (xhci/TRB-EV-TRANSFER) 1 0 1 1 0 0 (fxshl (xhci/CC-SUCCESS) 24)))
+         (ev0 (xhci/xhci-trb-make (xhci/TRB-EV-TRANSFER) 0 0 1 1 0 0 (fxshl (xhci/CC-SUCCESS) 24)))
+         (s16 (vec-make 16 ev1))
+         (er1-res (xhci/xhci-evring-init 262144 16 0 0 s16 (vec)))
+         (er1-bad-s0 (xhci/xhci-evring-init 262144 15 0 0 (vec-make 15 ev1) (vec)))
+         (er1-bad-b1 (xhci/xhci-evring-init 262144 16 64 0 s16 (vec)))
+         (er1-bad-s1 (xhci/xhci-evring-init 262144 16 266240 15 s16 (vec-make 15 ev1)))
+         (er1 (match er1-res ((res/Ok e) e) ((res/Err _) (xhci/make-xhcieventring 0 0 0 0 0 0 0 (vec) (vec)))))
+         (p16 (poll-evring-n er1 16))
+         (er1-w (xhci/xhcievpollres-ring p16))
+         (p17-no (xhci/xhci-evring-poll er1-w))
+         (er1-c0 (xhci/make-xhcieventring 262144 16 0 0 0 0 0 (put s16 0 ev0) (vec)))
+         (p17-ok (xhci/xhci-evring-poll er1-c0))
          ;; xHCI: HCSPARAMS2.ERSTMax=0 rejects 2-segment bring-up with ERR_NOSYS
          (b0 (xhci/xhci-init-begin 4096 2048 8192 64 12288 64 16384 64 32768 64 160 0 nil 4096 65536))
          (b1 (xhci/xhci-init-step (ht/drvstep-state (xhci/xhci-init-step b0 (ht/EvStart))) (ht/EvRead 1 32 0)))
@@ -1271,9 +1306,28 @@
           (and (ht/bus-ops-valid-p ops-2) (ht/bus-ops-valid-p ops-1)
                (fx>= i-e0a 0) (fx>= i-e0s 0) (fx>= i-e0z 0)
                (fx>= i-e1a 0) (fx>= i-e1s 0) (fx>= i-e1z 0)
-               (fx> i-sy2 i-e1z) (fx> i-ba2 i-sy2)
-               (fx>= i-sy1 0) (fx> i-ba1 i-sy1)
+               (fx< i-e0a i-sy2) (fx< i-e0s i-sy2) (fx< i-e0z i-sy2)
+               (fx< i-e1a i-sy2) (fx< i-e1s i-sy2) (fx< i-e1z i-sy2)
+               (fx> i-fn2 i-sy2) (fx> i-sz2 i-fn2) (fx> i-ba2 i-fn2)
+               (fx>= i-1e0a 0) (fx>= i-1e0s 0) (fx>= i-1e0z 0)
+               (fx< i-1e0a i-sy1) (fx< i-1e0s i-sy1) (fx< i-1e0z i-sy1)
+               (fx> i-fn1 i-sy1) (fx> i-sz1 i-fn1) (fx> i-ba1 i-fn1)
                (fx= (find-wr-idx ops-1 1 12304 8 0 0 0) -1)))
+      (ck "xhci-evring-1seg-16trb-wraps-and-toggles-ccs"
+          (and (match er1-res ((res/Ok _) t) ((res/Err _) nil))
+               (match er1-bad-s0 ((res/Err e) (equal e "ERR_ARG")) (_ nil))
+               (match er1-bad-b1 ((res/Err e) (equal e "ERR_ARG")) (_ nil))
+               (match er1-bad-s1 ((res/Err e) (equal e "ERR_ARG")) (_ nil))
+               (xhci/xhcievpollres-has-ev p16)
+               (fx= (xhci/xhcieventring-seg-idx er1-w) 0)
+               (fx= (xhci/xhcieventring-deq-idx er1-w) 0)
+               (fx= (xhci/xhcieventring-ccs er1-w) 0)
+               (fx= (xhci/xhcievpollres-erdp p16) (fxor 262144 (xhci/XHCI-ERDP-EHB)))
+               (not (xhci/xhcievpollres-has-ev p17-no))
+               (xhci/xhcievpollres-has-ev p17-ok)
+               (fx= (xhci/xhcieventring-seg-idx (xhci/xhcievpollres-ring p17-ok)) 0)
+               (fx= (xhci/xhcieventring-deq-idx (xhci/xhcievpollres-ring p17-ok)) 1)
+               (fx= (xhci/xhcieventring-ccs (xhci/xhcievpollres-ring p17-ok)) 0)))
       (ck "xhci-hcsparams2-erstmax0-rejects-2seg-bringup"
           (and (fx= (xhci/xhci-erst-max 0) 1) (fx= (xhci/xhci-erst-max 16) 2) (fx= (xhci/xhci-erst-max 48) 8)
                (ht/drvstep-done r-erstmax0)
