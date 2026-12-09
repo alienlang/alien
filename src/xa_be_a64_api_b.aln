@@ -684,9 +684,9 @@
 
 ;; Compute `live_after_bl` for every cold block label in `rest` via exact 29-bit liveness; returns `cold-live-m` or nil
 ;; if any callee-saved reg is live at entry or any caller-saved `x1..x17` is live across a cold `bl`.
-(def xa-be-a64-ccsw-solve-cold-lives (rest cs-mask cs-off-m cold-lbl-m call-use-m)
+(def xa-be-a64-ccsw-solve-cold-lives (rest cs-mask cs-off-m cold-lbl-m call-use-m raw-mv-p)
   (let* ((ir-m (xa-be-a64-rcs-mask-sr rest cs-off-m nil))
-         (sp (xa-be-a64-rcs-split-blks ir-m 0 nil nil nil 0 0 cs-mask call-use-m (map) nil))
+         (sp (xa-be-a64-rcs-split-blks-ex ir-m 0 nil nil nil 0 0 cs-mask call-use-m raw-mv-p (map) nil))
          (rev-blks (car sp))
          (lbl-m (cdr sp)))
     (if (null rev-blks)
@@ -851,7 +851,7 @@
 ;; (`rt_b_vec_ref`, `rt_b_char_code_at`, `rt_alloc`, `rt_add2`, etc.) or noreturn traps and its hot path uses zero
 ;; stack slots, strip the function prologue/epilogue completely, remap callee-saved `x19..x25` into free caller-saved
 ;; GPRs on the hot path, and materialize counted GC-safe bridge frames strictly inside each cold call block.
-(def xa-be-a64-cold-call-sw (ir fr clo-self-vids has-fp-get-p call-use-m cmod)
+(def xa-be-a64-cold-call-sw-ex (ir fr clo-self-vids has-fp-get-p call-use-m raw-mv-p cmod)
   (if (or (null ir)
           (xa-be-a64-fr-frameless-p fr)
           (not (null (xa-be-a64-fr-prof-fid fr)))
@@ -901,11 +901,15 @@
                             (cs-off-m (nth 1 sb))
                             (cs-mask (fxand all-mask 66584576))
                             (cold-lbl-m (xa-be-a64-ccsw-cold-lbl-set items (map)))
-                            (cold-live-m (xa-be-a64-ccsw-solve-cold-lives rest cs-mask cs-off-m cold-lbl-m call-use-m)))
+                            (cold-live-m (xa-be-a64-ccsw-solve-cold-lives rest cs-mask cs-off-m cold-lbl-m call-use-m raw-mv-p)))
                        (if (null cold-live-m)
                          ir
                          (xa-append-fast pre-pro
                            (xa-be-a64-ccsw-emit-items items fr pro nil cs-gc cs-raw remap-m cold-live-m nil)))))))))))))))
+
+;; Legacy wrapper for `xa-be-a64-cold-call-sw-ex` (`raw-mv-p = nil`).
+(def xa-be-a64-cold-call-sw (ir fr clo-self-vids has-fp-get-p call-use-m cmod)
+  (xa-be-a64-cold-call-sw-ex ir fr clo-self-vids has-fp-get-p call-use-m nil cmod))
 
 ;; Early-exit AArch64 prologue shrink-wrapping: hoists pure entry checks, temp-renamed checks (`x10..x15, x8`),
 ;; framed-target prefix branches, direct/1-hop-split/2-way/inverted-split early exits, and pure entry loops above
@@ -1124,13 +1128,16 @@
             (t (xa-be-a64-sv-scan-blks blks (fx+ i 1) n fn-lbl-map deps))))))))
 
 ;; Initial optimistic scan over `funcs`, returning `(cons sv-map dep-alist)` for greatest-fixpoint single-value pruning.
+;; `raw-mv` functions omit `[x28+224]` clears on `ret`, so they never enter `sv-m`.
 (def xa-be-a64-sv-init-loop (funcs fn-lbl-map sv-m deps)
   (if (null funcs)
     (cons sv-m deps)
     (let* ((fn (car funcs))
            (blks (xa-air-fn-blocks fn))
            (flbl (xa-be-a64-fn-lbl (xa-air-fn-name fn) fn-lbl-map))
-           (sr (xa-be-a64-sv-scan-blks blks 0 (xa-air-v-nblks blks) fn-lbl-map nil)))
+           (sr (if (xa-air-int-fn-raw-mv-p fn)
+                 (cons nil nil)
+                 (xa-be-a64-sv-scan-blks blks 0 (xa-air-v-nblks blks) fn-lbl-map nil))))
       (if (car sr)
         (xa-be-a64-sv-init-loop (cdr funcs) fn-lbl-map (put sv-m flbl t)
           (if (null (cdr sr)) deps (cons (cons flbl (cdr sr)) deps)))
@@ -1984,8 +1991,8 @@
               acc)))))
 
 ;; Run AArch64 post-peepholes (`bic-r`, narrow-store `sbfm`/`movz 0` elision, `subs-i`, and bottom-tested loop rotation).
-(def- xa-be-a64-post-peep (ir call-use-m single-ret-p)
-  (let* ((sp (xa-be-a64-peep-split-blks ir 0 nil nil nil 0 0 477630463 477626369 call-use-m nil (map) nil))
+(def- xa-be-a64-post-peep (ir call-use-m single-ret-p raw-mv-p)
+  (let* ((sp (xa-be-a64-peep-split-blks-ex ir 0 nil nil nil 0 0 477630463 477626369 call-use-m raw-mv-p nil (map) nil))
          (rev-blks0 (nth 0 sp))
          (rev-blks (if single-ret-p (xa-be-a64-pp-fix-ret-live rev-blks0 nil) rev-blks0))
          (lbl-m (nth 1 sp))
@@ -2236,14 +2243,17 @@
              ;; ISR leaves skip optional peephole/remap/shrink-wrap/compact passes (all pseudo-ops lower before
              ;; peepholes) so caller-saved prologue saves and epilogue reloads are never elided or reordered.
              (isr-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "isr"))
+             (raw-mv-p (xa-air-int-fn-raw-mv-p air-l-fn))
              (ir-pre (if isr-p (car em) (xa-be-a64-peep-pre (car em))))
-             (ir-peep (if isr-p ir-pre (xa-be-a64-peephole-core-sv ir-pre safe-slot-min has-sw call-use-m sv-m)))
-             (ir-tco (if isr-p ir-peep (xa-be-a64-peep-sibling-tco ir-peep fr has-fp sv-m)))
-             (ir-rcs (if isr-p ir-tco (xa-be-a64-remap-callee-saved ir-tco fr clo-self-vids has-fp call-use-m)))
+             (ir-peep (if isr-p ir-pre (xa-be-a64-peephole-core-sv-ex ir-pre safe-slot-min has-sw call-use-m sv-m raw-mv-p)))
+             (ir-tco (if (or isr-p raw-mv-p) ir-peep (xa-be-a64-peep-sibling-tco ir-peep fr has-fp sv-m)))
+             (ir-rcs (if isr-p ir-tco (xa-be-a64-remap-callee-saved-ex ir-tco fr clo-self-vids has-fp call-use-m raw-mv-p)))
              (ir-dss (if isr-p ir-rcs (xa-be-a64-dead-slot-stores ir-rcs fr safe-slot-min has-fp)))
              (ir-trim (xa-be-a64-trim-frame ir-dss fr))
-             (ir-ccsw (if isr-p ir-trim (xa-be-a64-cold-call-sw ir-trim fr clo-self-vids has-fp call-use-m (cdr em))))
-             (sw-res (if isr-p (cons ir-ccsw (cdr em)) (xa-be-a64-shrink-wrap ir-ccsw fr noguard-p has-fp (cdr em))))
+             (ir-ccsw (if isr-p ir-trim (xa-be-a64-cold-call-sw-ex ir-trim fr clo-self-vids has-fp call-use-m raw-mv-p (cdr em))))
+             (sw-res (if (or isr-p (and raw-mv-p (xa-be-a64-ir-has-exact-op-p ir-ccsw '(str-x 31 28 224))))
+                       (cons ir-ccsw (cdr em))
+                       (xa-be-a64-shrink-wrap ir-ccsw fr noguard-p has-fp (cdr em))))
              (ir-scm (xa-be-a64-peep-sink-cold-mov (car sw-res)))
              (ir-thr (xa-be-a64-peep-thread-jmps-late ir-scm))
              (has-vol (xa-be-a64-fn-has-vol-p blks 0 nblks))
@@ -2251,9 +2261,9 @@
              (ir-pair (xa-be-a64-peep-pair-ldst-ex ir-post nil has-vol))
              (ir-relo (xa-be-a64-peep-final-reloads ir-pair safe-slot-min nil))
              (no-tc-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "no-tc"))
-             (single-ret-p (and no-tc-p (fx<= (xa-list-len (xa-air-fn-rets air-l-fn)) 1)
+             (single-ret-p (and no-tc-p (not raw-mv-p) (fx<= (xa-list-len (xa-air-fn-rets air-l-fn)) 1)
                                 (xa-be-a64-no-mv-fwd-blks-p blks 0 nblks)))
-             (ir-pp (if isr-p ir-relo (xa-be-a64-post-peep ir-relo call-use-m single-ret-p)))
+             (ir-pp (if isr-p ir-relo (xa-be-a64-post-peep ir-relo call-use-m single-ret-p raw-mv-p)))
              (new-cmod (cdr sw-res))
              (n-gc-slots (xa-be-a64-fr-n-tot fr))
              (tot-bytes (xa-be-a64-fr-tot-below fr))

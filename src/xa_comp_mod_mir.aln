@@ -901,7 +901,8 @@
     (xa-rt-data-q "rt_has_sha_ni" 0)
     (xa-rt-data-q "rt_has_sse42" 0)
     (xa-rt-data-q "rt_nur_rsv_base" 0)
-    (xa-rt-data-q "rt_nur_rsv_end" 0)))
+    (xa-rt-data-q "rt_nur_rsv_end" 0)
+    (xa-rt-data-q "rt_arena_epoch_gen" 0)))
 
 ;; Pack byte-addressed CLI C strings without inter-string padding; tagged diagnostics still self-align.
 (def xa-air-m4b-rt-data-cstrs (acc)
