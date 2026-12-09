@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 58 fns, 0 structs | 13 effectful]
+// [Alien pure view (cpp) | 59 fns, 0 structs | 13 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2385,9 +2385,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
-/// Return the --acr --lib memory teardown routines: reactor shards and fd tables, then scheduler and allocator state.
+/// Return the --acr --lib reactor teardown routines: shards, fd tables, scratch regions, hazard pins and staging slabs.
 // local
-[[nodiscard]] AlVal xa_acr_lib_free_routines() {
+[[nodiscard]] AlVal xa_acr_lib_free_reactor_routines() {
   return sexp(
     sexp(
       al_sym("routine"),
@@ -2537,6 +2537,16 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
               int64_t{0}
             )
           ),
+          sexp(
+            al_sym("pins"),
+            al_sym("i64"),
+            sexp(
+              al_sym("load"),
+              al_sym("i64"),
+              sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_tcp_fd_pins_raw")),
+              int64_t{0}
+            )
+          ),
           sexp(al_sym("i"), al_sym("i64"), int64_t{0})
         ),
         sexp(
@@ -2579,6 +2589,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           al_sym("if"),
           sexp(al_sym("!="), al_sym("rbufs"), int64_t{0}),
           sexp(al_sym("call-void"), "rt_pal_munmap_raw", al_sym("rbufs"), int64_t{12451840})
+        ),
+        sexp(
+          al_sym("if"),
+          sexp(al_sym("!="), al_sym("pins"), int64_t{0}),
+          sexp(al_sym("call-void"), "rt_pal_munmap_raw", al_sym("pins"), int64_t{4096})
         ),
         sexp(
           al_sym("let"),
@@ -2726,6 +2741,20 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         sexp(
           al_sym("store-rel"),
           al_sym("i64"),
+          sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_tcp_fd_pins")),
+          int64_t{0},
+          int64_t{0}
+        ),
+        sexp(
+          al_sym("store-rel"),
+          al_sym("i64"),
+          sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_tcp_fd_pins_raw")),
+          int64_t{0},
+          int64_t{0}
+        ),
+        sexp(
+          al_sym("store-rel"),
+          al_sym("i64"),
           sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "acr_reactor_inited")),
           int64_t{0},
           int64_t{0}
@@ -2767,7 +2796,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         ),
         sexp(al_sym("ret"))
       )
-    ),
+    )
+  );
+}
+
+/// Return the --acr --lib scheduler and allocator teardown routines: word zeroer, magazine drains and sched free.
+// local
+[[nodiscard]] AlVal xa_acr_lib_free_sched_routines() {
+  return sexp(
     sexp(
       al_sym("routine"),
       "rt_acr_lib_zero_words",
@@ -3950,8 +3986,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     xa_append_fast(
       xa_acr_lib_stop_routines(),
       xa_append_fast(
-        xa_acr_lib_free_routines(),
-        xa_append_fast(xa_acr_lib_gate_routines(), xa_acr_lib_shutdown_routines())
+        xa_acr_lib_free_reactor_routines(),
+        xa_append_fast(
+          xa_acr_lib_free_sched_routines(),
+          xa_append_fast(xa_acr_lib_gate_routines(), xa_acr_lib_shutdown_routines())
+        )
       )
     )
   );

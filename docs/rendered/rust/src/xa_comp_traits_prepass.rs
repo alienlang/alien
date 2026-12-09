@@ -2211,7 +2211,8 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "sys-lstat") ||
                     (nm == "sys-readlink") ||
                     (nm == "sys-getcwd") ||
-                    (nm == "sys-random-bytes")) {
+                    (nm == "sys-random-bytes") ||
+                    (nm == "secret-slot-random")) {
                     "fs-ro"
                 } else if ((nm == "sys-mkdir") || (nm == "sys-rename") || (nm == "sys-unlink")) {
                     "fs-rw"
@@ -2963,6 +2964,12 @@ pub fn xa_static_fix_expr_p(expr: Val, pfix: Val, funs: Val) -> Val {
                         "bytes-find-byte",
                         "bytes-crc32c",
                         "bytes-find-html-special",
+                        "crc32c-str",
+                        "crc32c-u8-vec",
+                        "crc32-ieee-str",
+                        "crc32-ieee-u8-vec",
+                        "adler32-update",
+                        "adler32-combine",
                         "slice-len",
                         "slice-ref",
                         "f64-vec-len",
