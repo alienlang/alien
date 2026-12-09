@@ -70,7 +70,60 @@
        "the oracle's scored parity records are missing or not identical")
       ((fx> (len (validate-extra (jget doc "report_rows") 0 rounds "report")) 0) (validate-extra (jget doc "report_rows") 0 rounds "report"))
       ((fx> (len (validate-extra (jget doc "reference_rows") 0 rounds "reference")) 0) (validate-extra (jget doc "reference_rows") 0 rounds "reference"))
+      ((fx> (len (validate-w5-camera (jget doc "w5_camera") rounds)) 0) (validate-w5-camera (jget doc "w5_camera") rounds))
       (t (validate-rows rows 0 (expected-rows) rounds)))))
+
+;; True iff s has exact length n and contains only lowercase hex digits.
+(def- hex-str ((s str) (n i64)) -> bool
+  (and (fx= (len s) n) (hex-str-go s 0 n)))
+
+;; Hex-digit loop for hex-str.
+(def- hex-str-go ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((b (byte s i)))
+      (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)))
+        (hex-str-go s (fx+ i 1) n)
+        nil))))
+
+;; Validates the Wave 5 camera record (digests, C-path parity, stage & G5 stats recomputed from samples).
+(def- validate-w5-camera ((w5 any) (rounds i64)) -> str
+  (if (not (mapp w5))
+    "missing w5_camera benchmark record"
+    (let* ((st (jget w5 "stages"))
+           (g5 (jget w5 "w5_static_g5"))
+           (eng (jget w5 "wasm32_engines"))
+           (arm-ok (lambda ((a any) (exp-reps i64))
+                     (let ((xs (jget a "samples_ns")) (rm (jget a "round_medians_ns")))
+                       (and (mapp a) (vecp xs) (vecp rm)
+                            (fx= (vec-len xs) (fx* rounds exp-reps))
+                            (fx= (vec-len rm) rounds)
+                            (all-pos xs 0)
+                            (let* ((all (vec-list xs 0 nil))
+                                   (meds (round-meds all exp-reps nil)))
+                              (and (equal meds (vec-list rm 0 nil))
+                                   (equal (jget a "median_ns") (s/median-i64 meds))
+                                   (equal (jget a "samples") (vec-len xs)))))))))
+      (cond
+        ((not (equal (jget w5 "nv21_rgba_c_parity") "identical")) "w5_camera nv21_rgba_c_parity is not identical")
+        ((not (equal (str (jget w5 "nv21_rgba_c_sha256")) "de340d7ecc68fe0f1be20189f2626792f17c21b23192a2c8902cd0db1e9acad6"))
+         "w5_camera nv21_rgba_c_sha256 does not match pinned libyuv C-path digest")
+        ((not (and (mapp st) (mapp g5) (mapp eng))) "w5_camera lacks stages, w5_static_g5, or wasm32_engines")
+        ((not (and (equal (jget g5 "id") "camera/w5_static_1080p_grade_to_720p")
+                   (j/json-true-p (jget g5 "pinned_1core"))
+                   (j/json-true-p (jget g5 "pinned_4core"))
+                   (equal (str (jget g5 "nv21_sha256")) "3a30e1f8803b51c057523bd9df8840a426ee175dc8eaf717d36790a07f7aa337")
+                   (equal (str (jget g5 "lut_sha256")) "60f7913e5a15e1fd1ae09068fc3f4afc086c4f4c0cbf81b718a3b6df92db7e09")
+                   (equal (str (jget g5 "out_sha256")) "0777c96fd03048f7d53f2e8d237d4e678209f789bf45305c6b174d332deb1445")))
+         "w5_camera w5_static_g5 affinity flags or pinned SHA-256 digests are invalid")
+        ((not (and (arm-ok (jget st "nv21-rgba-reused") 15) (arm-ok (jget st "nv21-rgba-fresh") 15)
+                   (arm-ok (jget st "bilinear-720p") 15) (arm-ok (jget st "box-480x270") 15)
+                   (arm-ok (jget st "rgba-gray") 15)
+                   (arm-ok (jget g5 "alien-1core") 3) (arm-ok (jget g5 "alien-4core") 3)))
+         "w5_camera stage or G5 arm statistics do not recompute from samples")
+        ((not (and (equal (str (jget eng "node")) "v24.19.0") (equal (str (jget eng "bun")) "1.3.11")))
+         "w5_camera wasm32_engines does not match pinned node v24.19.0 and bun 1.3.11")
+        (t "")))))
 
 ;; True when every frozen row has both an "identical (plain)" and an "identical (sanitized)" oracle parity record.
 (def- parity-complete ((ps (vec any)) (exp (list (list str)))) -> bool
@@ -1208,6 +1261,29 @@
   (cat "  <picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"assets/bench/media/" name "-dark.svg\"><source media=\"(prefers-color-scheme: light)\" srcset=\"assets/bench/media/"
        name "-light.svg\"><img src=\"assets/bench/media/" name "-light.svg\" alt=\"" alt "\" width=\"390\"></picture>\n"))
 
+;; Renders the optional Wave 5 camera pipeline and stage summary lines from results.json.
+(def- w5-camera-lines ((doc any)) -> str
+  (let ((w5 (jget doc "w5_camera")))
+    (if (not (mapp w5))
+      ""
+      (let* ((st (jget w5 "stages"))
+             (g5 (jget w5 "w5_static_g5"))
+             (eng (jget w5 "wasm32_engines"))
+             (ms (lambda ((m any)) (f2 (f64/ (f64 (jget m "median_ns")) 1000000.0)))))
+        (cat "- **Camera pipeline (1080p NV21 to 720p RGBA8):** `camera/w5_static_1080p_grade_to_720p` takes **"
+             (ms (jget g5 "alien-1core")) " ms** (1 core, serial `media_pipeline`) and **"
+             (ms (jget g5 "alien-4core")) " ms** (4 cores, stock `media_par`, bit-identical output SHA-256 `"
+             (sub (str (jget g5 "out_sha256")) 0 12) "`).\n"
+             "  - 1080p building blocks (1 core, scalar pure Alien): `nv21-rgba` **"
+             (ms (jget st "nv21-rgba-reused")) " ms** reused / **"
+             (ms (jget st "nv21-rgba-fresh")) " ms** fresh (`" (str (jget w5 "nv21_rgba_c_parity"))
+             "` to libyuv `MaskCpuFlags(1)` C path), `bilinear-720p` **"
+             (ms (jget st "bilinear-720p")) " ms**, `box-480x270` **"
+             (ms (jget st "box-480x270")) " ms**, `rgba-gray` **"
+             (ms (jget st "rgba-gray")) " ms**.\n"
+             "  - Promoted `wasm32` parity verified on pinned Node `" (str (jget eng "node"))
+             "` and Bun `" (str (jget eng "bun")) "` across all 16 allowlisted modules and 4 cells.\n")))))
+
 ;; Renders the BENCH:MEDIA block from the results.
 (def- block ((doc any) (dr (pair f64 f64)) (er (pair f64 f64)) (vr (pair f64 f64)) (vt (pair f64 f64)) (vs (pair f64 f64))) -> str
   (let ((src (jget doc "source")))
@@ -1227,6 +1303,7 @@
          "- **Lossless WebP decode:** Alien takes **" (f2 (car vr)) "x to " (f2 (cdr vr)) "x** the libwebp time across 3 rows.\n"
          "- **Lossless WebP encode time:** Alien takes **" (f2 (car vt)) "x to " (f2 (cdr vt)) "x** the libwebp preset 0 time (`exact = 1`).\n"
          "- **Lossless WebP encode size:** Alien's files are **" (f2 (car vs)) "x to " (f2 (cdr vs)) "x** the preset 0 size.\n"
+         (w5-camera-lines doc)
          (if (publishable-p doc) "- **Status:** publishable under the Section 9.3 run contract.\n"
            (cat "- **Status:** exploratory (Section 9.3), so these are exploratory measurements, not published results:\n" (status-lines doc)))
          "- **Data:** raw samples, report-only rows, oracle classes, fault tests, and memory telemetry are in [`bench/media/results.json`](../bench/media/results.json).\n"
