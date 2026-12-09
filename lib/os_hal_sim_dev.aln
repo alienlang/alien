@@ -41,11 +41,11 @@
     sim-nvme-run-transducer
     SimNvmeIoRes make-simnvmeiores simnvmeiores-p simnvmeiores-ctrl simnvmeiores-ok simnvmeiores-code
     simnvmeiores-cqe simnvmeiores-data simnvmeiores-lost
-    sim-nvme-read-lba sim-nvme-durable-lba sim-nvme-submit-sqe sim-nvme-power-cut
+    sim-nvme-read-lba sim-nvme-durable-lba sim-nvme-submit-admin-sqe sim-nvme-submit-sqe sim-nvme-power-cut
     sim-nvme-map-frame sim-nvme-unmap-frame sim-nvme-free-frame
     sim-nvme-queue-delayed-dma sim-nvme-deliver-delayed-dma
     ;; 3. Joint NIC LinkBackend & fault-join simulator
-    CREDIT-ACTIVE CREDIT-HANDOFF CREDIT-RELEASED CREDIT-FENCED CREDIT-LOST
+    CREDIT-ACTIVE CREDIT-HANDOFF CREDIT-RELEASED CREDIT-FENCED CREDIT-LOST CREDIT-PENDING
     SimLinkCredit make-simlinkcredit simlinkcredit-p simlinkcredit-id simlinkcredit-ifc-epoch
     simlinkcredit-qid simlinkcredit-buf-id simlinkcredit-gen simlinkcredit-ticket simlinkcredit-state
     SimNicLoan make-simnicloan simnicloan-p simnicloan-buf-id simnicloan-group simnicloan-ticket
@@ -61,7 +61,8 @@
     sim-nic-make-default-qual sim-nic-bring-up sim-nic-auto-reattach-p
     sim-link-state sim-link-hw-addr sim-link-post-credit-acquire sim-link-post-credit-release
     sim-link-tx-frame sim-link-rx-frame sim-nic-lend-buf
-    sim-nic-quarantine-race sim-nic-revoke-slot sim-nic-planned-quiesce)
+    sim-nic-quarantine-race sim-nic-ack-alias-shootdown sim-nic-revoke-slot sim-nic-revoke-slot-timeout
+    sim-nic-planned-quiesce sim-nic-claim-paused-race)
 
   (import result :as res)
   (import os_hal_core :as hc)
@@ -135,21 +136,23 @@
            (b3 (sim-set-u16 b2 528 awupf)))
       b3))
 
-  ;; Build a 4096-byte Identify Namespace 1 fixture with NSZE, LBA size (512->9, 4096->12), metadata size,
-  ;; NSFEAT, NAWUPF, NABO and NABSPF.
+  ;; Build a 4096-byte Identify Namespace 1 fixture with NVMe 1.4/2.0 exact byte offsets:
+  ;; NSZE 0..7, NSFEAT 24, NLBAF 25 (0), FLBAS 26 (0), NAWUPF 36..37, NABO 42..43, NABSPF 44..45,
+  ;; LBAF0 at 128..131 (MS 128..129, LBADS 130).
   (def sim-nvme-make-id-ns ((nsze i64) (lba-size i64) (meta-size i64) (nsfeat i64)
                             (nawupf i64) (nabo i64) (nabspf i64)) -> str
     (let* ((lbads (cond ((fx= lba-size 512) 9) ((fx= lba-size 4096) 12) (t 0)))
            (b0 (sim-fill-bytes 4096 0))
            (b1 (sim-set-u64 b0 0 nsze))
            (b2 (sim-set-u8 b1 24 nsfeat))
-           (b3 (sim-set-u8 b2 26 0))
-           (b4 (sim-set-u16 b3 68 nawupf))
-           (b5 (sim-set-u16 b4 72 nabo))
-           (b6 (sim-set-u16 b5 74 nabspf))
-           (b7 (sim-set-u16 b6 128 meta-size))
-           (b8 (sim-set-u8 b7 130 lbads)))
-      b8))
+           (b3 (sim-set-u8 b2 25 0))
+           (b4 (sim-set-u8 b3 26 0))
+           (b5 (sim-set-u16 b4 36 nawupf))
+           (b6 (sim-set-u16 b5 42 nabo))
+           (b7 (sim-set-u16 b6 44 nabspf))
+           (b8 (sim-set-u16 b7 128 meta-size))
+           (b9 (sim-set-u8 b8 130 lbads)))
+      b9))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Deterministic NVMe Controller Simulator
@@ -387,7 +390,15 @@
     (if (fx>= i count) acc
       (read-lbas-loop c slba count (fx+ i 1) (cat acc (sim-nvme-read-lba c (fx+ slba i))))))
 
+  ;; Remove all older volatile entries for lba when a durable (FUA or VWC=0) write supersedes them.
+  (def- drop-volatile-lba ((vs (list SimNvmeVolatile)) (lba i64)) -> (list SimNvmeVolatile)
+    (cond
+      ((null vs) nil)
+      ((fx= (simnvmevolatile-lba (car vs)) lba) (drop-volatile-lba (cdr vs) lba))
+      (t (cons (car vs) (drop-volatile-lba (cdr vs) lba)))))
+
   ;; Apply a write of count LBAs to durable or volatile storage depending on fua and has-vwc.
+  ;; A durable write (FUA or VWC=0) immediately drops any older volatile entry for the same LBA.
   (def- write-lbas-loop ((dur (map i64 str)) (vol (list SimNvmeVolatile)) (slba i64) (count i64)
                          (lba-sz i64) (data str) (to-dur bool) (i i64))
       -> (pair (map i64 str) (list SimNvmeVolatile))
@@ -395,8 +406,10 @@
       (let* ((chunk (sub data (fx* i lba-sz) (fx* (fx+ i 1) lba-sz)))
              (lba (fx+ slba i)))
         (if to-dur
-          (write-lbas-loop (put dur lba chunk) vol slba count lba-sz data to-dur (fx+ i 1))
-          (write-lbas-loop dur (cons (make-simnvmevolatile lba chunk) vol) slba count lba-sz data to-dur (fx+ i 1))))))
+          (write-lbas-loop (put dur lba chunk) (drop-volatile-lba vol lba)
+            slba count lba-sz data to-dur (fx+ i 1))
+          (write-lbas-loop dur (cons (make-simnvmevolatile lba chunk) vol)
+            slba count lba-sz data to-dur (fx+ i 1))))))
 
   ;; Commit all volatile entries in chronological order (oldest first) onto durable map.
   (def- flush-volatile-list ((dur (map i64 str)) (vs (list SimNvmeVolatile))) -> (map i64 str)
@@ -429,8 +442,68 @@
       (simnvmectrl-inject-cfs c) (simnvmectrl-inject-timeout c) (simnvmectrl-inject-bad-readback c)
       (simnvmectrl-inject-lost-cid c) (simnvmectrl-inject-unmatched c) wc fc (simnvmectrl-admin-count c)))
 
+  ;; Rebuild ctrl after an Admin SQE executes (updates admin-tail and admin-count).
+  (def- ctrl-with-admin ((c SimNvmeCtrl) (tail i64)) -> SimNvmeCtrl
+    (make-simnvmectrl
+      (simnvmectrl-cap-lo c) (simnvmectrl-cap-hi c) (simnvmectrl-ver c) (simnvmectrl-cc c)
+      (simnvmectrl-csts c) (simnvmectrl-aqa c) (simnvmectrl-asq-lo c) (simnvmectrl-asq-hi c)
+      (simnvmectrl-acq-lo c) (simnvmectrl-acq-hi c) (simnvmectrl-dstrd c) tail
+      (simnvmectrl-io-queues c) (simnvmectrl-id-ctrl c) (simnvmectrl-id-ns c)
+      (simnvmectrl-lba-size c) (simnvmectrl-num-lbas c) (simnvmectrl-has-vwc c)
+      (simnvmectrl-durable c) (simnvmectrl-volatile c) (simnvmectrl-dma-lo c) (simnvmectrl-dma-hi c)
+      (simnvmectrl-mapped-frames c) (simnvmectrl-freed-frames c) (simnvmectrl-delayed c)
+      (simnvmectrl-inject-cfs c) (simnvmectrl-inject-timeout c) (simnvmectrl-inject-bad-readback c)
+      (simnvmectrl-inject-lost-cid c) (simnvmectrl-inject-unmatched c)
+      (simnvmectrl-write-count c) (simnvmectrl-flush-count c) (fx+ (simnvmectrl-admin-count c) 1)))
+
+  ;; Execute a real 64-byte Admin SQE (Identify 0x06, Set Features 0x09, Create CQ 0x05, Create SQ 0x01)
+  ;; posted to the Admin SQ ring with wrapped tail < admin-depth, returning a real 16-byte CQE.
+  (def sim-nvme-submit-admin-sqe ((c SimNvmeCtrl) (sq-tail i64) (admin-depth i64) (phase i64) (sqe str))
+      -> SimNvmeIoRes
+    (cond
+      ((simnvmectrl-inject-cfs c) (make-simnvmeiores c nil "ERR_DEV_FAULT" "" "" nil))
+      ((not (fx= (fxand (simnvmectrl-csts c) 1) 1)) (make-simnvmeiores c nil "ERR_STATE" "" "" nil))
+      ((or (not (fx= (len sqe) 64)) (fx< admin-depth 2) (fx< sq-tail 0) (fx>= sq-tail admin-depth))
+       (make-simnvmeiores c nil "ERR_ARG" "" "" nil))
+      (t
+       (let* ((dw0 (rd-u32 sqe 0))
+              (op (fxand dw0 255))
+              (cid (fxand (fxshr dw0 16) 65535))
+              (prp1 (rd-u52 sqe 24))
+              (dw10 (rd-u32 sqe 40))
+              (dw11 (rd-u32 sqe 44))
+              (prp-ok (and (fx= (fxand prp1 4095) 0) (fx>= prp1 (simnvmectrl-dma-lo c))
+                           (fx<= 4096 (fx- (simnvmectrl-dma-hi c) prp1))))
+              (c2 (ctrl-with-admin c sq-tail)))
+         (cond
+           ((fx= op 6)
+            (if (not prp-ok)
+              (make-simnvmeiores c nil "ERR_ARG" "" "" nil)
+              (let ((data (if (fx= dw10 1) (simnvmectrl-id-ctrl c) (simnvmectrl-id-ns c))))
+                (make-simnvmeiores c2 t "" (enc-cqe 0 sq-tail 0 cid phase 0) data nil))))
+           ((fx= op 9)
+            (if (not (fx= (fxand dw10 255) 7))
+              (make-simnvmeiores c nil "ERR_ARG" "" "" nil)
+              (let* ((req-q (fx+ (fxand dw11 65535) 1))
+                     (neg-q (if (fx< req-q (simnvmectrl-io-queues c)) req-q (simnvmectrl-io-queues c)))
+                     (r-dw0 (fxor (fx- neg-q 1) (fxshl (fx- neg-q 1) 16))))
+                (make-simnvmeiores c2 t "" (enc-cqe r-dw0 sq-tail 0 cid phase 0) "" nil))))
+           ((or (fx= op 5) (fx= op 1))
+            (if (or (not prp-ok) (fx<= (fxand dw10 65535) 0) (not (fx= (fxand dw11 1) 1)))
+              (make-simnvmeiores c nil "ERR_ARG" "" "" nil)
+              (make-simnvmeiores c2 t "" (enc-cqe 0 sq-tail 0 cid phase 0) "" nil)))
+           (t (make-simnvmeiores c nil "ERR_ARG" "" "" nil)))))))
+
+  ;; True iff byte-len fits within the controller's advertised MDTS (0 = PRP cap only).
+  (def- sim-mdts-ok-p ((c SimNvmeCtrl) (byte-len i64)) -> bool
+    (let ((mdts (byte (simnvmectrl-id-ctrl c) 77)))
+      (cond
+        ((fx= mdts 0) (fx<= byte-len 2097152))
+        ((fx> mdts 20) nil)
+        (t (fx<= byte-len (fxshl 4096 mdts))))))
+
   ;; Execute a 64-byte NVMe I/O SQE (READ 0x02, WRITE 0x01, FLUSH 0x00) on SimNvmeCtrl.
-  ;; Enforces PRP validation, FUA/VWC durability, lost-CID and unmatched-CQE injection, and CSTS.CFS.
+  ;; Enforces PRP validation, MDTS bounds, FUA/VWC durability, lost-CID/unmatched-CQE injection, and CSTS.CFS.
   (def sim-nvme-submit-sqe ((c SimNvmeCtrl) (qid i64) (sq-head i64) (phase i64) (sqe str) (wdata str))
       -> SimNvmeIoRes
     (cond
@@ -457,21 +530,25 @@
                    (c2 (ctrl-with-io c dur2 nil (simnvmectrl-write-count c) (fx+ (simnvmectrl-flush-count c) 1))))
               (make-simnvmeiores c2 (not lost) (if lost "ERR_DEV_TIMEOUT" "") cqe "" lost)))
            ((fx= op 2)
-            (if (or (not (sim-prp-ok-p c prp1 prp2 byte-len)) (fx> (fx+ slba count) (simnvmectrl-num-lbas c)))
-              (make-simnvmeiores c nil "ERR_ARG" "" "" nil)
-              (let ((rdata (read-lbas-loop c slba count 0 "")))
-                (make-simnvmeiores c (not lost) (if lost "ERR_DEV_TIMEOUT" "") cqe rdata lost))))
+            (cond
+              ((not (sim-mdts-ok-p c byte-len)) (make-simnvmeiores c nil "ERR_LIMIT" "" "" nil))
+              ((or (not (sim-prp-ok-p c prp1 prp2 byte-len)) (fx> (fx+ slba count) (simnvmectrl-num-lbas c)))
+               (make-simnvmeiores c nil "ERR_ARG" "" "" nil))
+              (t (let ((rdata (read-lbas-loop c slba count 0 "")))
+                   (make-simnvmeiores c (not lost) (if lost "ERR_DEV_TIMEOUT" "") cqe rdata lost)))))
            ((fx= op 1)
-            (if (or (not (sim-prp-ok-p c prp1 prp2 byte-len))
-                    (fx> (fx+ slba count) (simnvmectrl-num-lbas c))
-                    (not (fx= (len wdata) byte-len)))
-              (make-simnvmeiores c nil "ERR_ARG" "" "" nil)
-              (let* ((to-dur (or fua (not (simnvmectrl-has-vwc c))))
-                     (upd (write-lbas-loop (simnvmectrl-durable c) (simnvmectrl-volatile c)
-                            slba count lba-sz wdata to-dur 0))
-                     (c2 (ctrl-with-io c (car upd) (cdr upd)
-                           (fx+ (simnvmectrl-write-count c) 1) (simnvmectrl-flush-count c))))
-                (make-simnvmeiores c2 (not lost) (if lost "ERR_DEV_TIMEOUT" "") cqe "" lost))))
+            (cond
+              ((not (sim-mdts-ok-p c byte-len)) (make-simnvmeiores c nil "ERR_LIMIT" "" "" nil))
+              ((or (not (sim-prp-ok-p c prp1 prp2 byte-len))
+                   (fx> (fx+ slba count) (simnvmectrl-num-lbas c))
+                   (not (fx= (len wdata) byte-len)))
+               (make-simnvmeiores c nil "ERR_ARG" "" "" nil))
+              (t (let* ((to-dur (or fua (not (simnvmectrl-has-vwc c))))
+                        (upd (write-lbas-loop (simnvmectrl-durable c) (simnvmectrl-volatile c)
+                               slba count lba-sz wdata to-dur 0))
+                        (c2 (ctrl-with-io c (car upd) (cdr upd)
+                              (fx+ (simnvmectrl-write-count c) 1) (simnvmectrl-flush-count c))))
+                   (make-simnvmeiores c2 (not lost) (if lost "ERR_DEV_TIMEOUT" "") cqe "" lost)))))
            (t (make-simnvmeiores c nil "ERR_ARG" "" "" nil)))))))
 
   ;; Apply subset of volatile writes selected by bitmask reorder-mask onto durable map (arbitrary reordering).
@@ -569,6 +646,8 @@
   (def CREDIT-FENCED () -> i64 3)
   ;; Credit state: retired lost by quarantine without qualified barrier (never FREE again).
   (def CREDIT-LOST () -> i64 4)
+  ;; Credit state: retiring, pending BOTH CPU ring-alias TLB shootdown AND IOMMU barrier.
+  (def CREDIT-PENDING () -> i64 5)
 
   ;; Preallocated LinkBackend post credit bound to (ifc-epoch, qid, buf-id, gen, ticket).
   (struct SimLinkCredit
@@ -747,59 +826,76 @@
          (make-simlinkres n2 t "" (hc/hal-ok (ht/DvInt frame-len) 0)
                           (vec (simnic-ifc-epoch n) buf-id gen frame-len))))))
 
-  ;; Kernel NIC buffer loan (frame_kind 2): rejects wrong group or wrong lifecycle ticket!
+  ;; Kernel NIC buffer loan (frame_kind 2): rejects wrong group or wrong lifecycle ticket; installs the
+  ;; loaned DMA mapping into HalReg under the kernel dom=1 NIC DMA slot so slot revocation sweeps it!
   (def sim-nic-lend-buf ((n SimNic) (group-id i64) (ticket i64) (buf-id i64)) -> SimLinkRes
     (cond
-      ((or (not (fx= group-id (simnic-group-id n))) (not (fx= ticket (simnic-ticket n))))
+      ((or (not (fx= group-id (simnic-group-id n))) (not (fx= ticket (simnic-ticket n))) (fx<= buf-id 0))
        (make-simlinkres n nil "ERR_RIGHTS" (hc/hal-err 1 "ERR_RIGHTS" 0) (vec)))
       ((not (nic-group-running-p n))
        (make-simlinkres n nil "ERR_STALE" (hc/hal-err 1 "ERR_STALE" 0) (vec)))
       (t
-       (let* ((ln (make-simnicloan buf-id group-id ticket (CREDIT-ACTIVE)))
-              (n2 (nic-update n (simnic-reg n) (simnic-up n) (simnic-next-credit-id n)
-                    (simnic-credits n) (cons ln (simnic-loans n)) (simnic-tx-emitted n)
-                    (simnic-rx-delivered n) (simnic-rx-dropped-oversize n)
-                    (simnic-fault-restart-pending n) (simnic-provisional-disposed n)
-                    (simnic-quiesced n) (simnic-backing-released n))))
-         (make-simlinkres n2 t "" (hc/hal-ok (ht/DvInt buf-id) 0) (vec buf-id))))))
+       (let* ((iova (fx+ 524288 (fx* buf-id 4096)))
+              (req (hc/make-installreq 2 (simnic-dma-slot-id n) (simnic-dma-slot-epoch n)
+                     1 1 1 1 iova 4096 3 0 0 0 2 1 1 0 63 0 0))
+              (ir (hc/hal-install (simnic-reg n) req)))
+         (if (not (hc/halres-ok ir))
+           (make-simlinkres n nil (hc/halres-code ir) (hc/hal-err 1 (hc/halres-code ir) 0) (vec))
+           (let* ((fin (hc/hal-install-finish (hc/halres-reg ir) group-id nil (simnic-dma-slot-id n) 0))
+                  (ln (make-simnicloan buf-id group-id ticket (CREDIT-ACTIVE)))
+                  (n2 (nic-update n (hc/halres-reg fin) (simnic-up n) (simnic-next-credit-id n)
+                        (simnic-credits n) (cons ln (simnic-loans n)) (simnic-tx-emitted n)
+                        (simnic-rx-delivered n) (simnic-rx-dropped-oversize n)
+                        (simnic-fault-restart-pending n) (simnic-provisional-disposed n)
+                        (simnic-quiesced n) (simnic-backing-released n))))
+             (make-simlinkres n2 t "" (hc/hal-ok (ht/DvInt buf-id) 0) (vec buf-id))))))))
 
-  ;; Retire all ACTIVE credits to target-state (CREDIT-FENCED or CREDIT-LOST) exactly once.
+  ;; Retire all ACTIVE or PENDING credits to target-state (CREDIT-PENDING, CREDIT-FENCED or CREDIT-LOST).
   (def- retire-active-credits ((cs (list SimLinkCredit)) (target-st i64)) -> (list SimLinkCredit)
     (if (null cs) nil
       (let* ((c (car cs))
-             (c2 (if (fx= (simlinkcredit-state c) (CREDIT-ACTIVE))
+             (st (simlinkcredit-state c))
+             (c2 (if (or (fx= st (CREDIT-ACTIVE)) (fx= st (CREDIT-PENDING)))
                    (make-simlinkcredit (simlinkcredit-id c) (simlinkcredit-ifc-epoch c)
                      (simlinkcredit-qid c) (simlinkcredit-buf-id c) (simlinkcredit-gen c)
                      (simlinkcredit-ticket c) target-st)
                    c)))
         (cons c2 (retire-active-credits (cdr cs) target-st)))))
 
-  ;; Retire all ACTIVE loans to target-state (CREDIT-FENCED or CREDIT-LOST).
+  ;; Retire all ACTIVE or PENDING loans to target-state (CREDIT-PENDING, CREDIT-FENCED or CREDIT-LOST).
   (def- retire-active-loans ((ls (list SimNicLoan)) (target-st i64)) -> (list SimNicLoan)
     (if (null ls) nil
       (let* ((l (car ls))
-             (l2 (if (fx= (simnicloan-state l) (CREDIT-ACTIVE))
+             (st (simnicloan-state l))
+             (l2 (if (or (fx= st (CREDIT-ACTIVE)) (fx= st (CREDIT-PENDING)))
                    (make-simnicloan (simnicloan-buf-id l) (simnicloan-group l) (simnicloan-ticket l) target-st)
                    l)))
         (cons l2 (retire-active-loans (cdr ls) target-st)))))
 
-  ;; Exercise quarantine racing acquired post-credits: latches quarantine in HalReg, runs teardown, and
-  ;; retires every active credit and loan exactly once as CREDIT-FENCED (if qualified-barrier) or CREDIT-LOST.
-  ;; Sets fault-restart-pending iff automatic reattach is allowed for the profile and not quiesced.
+  ;; Exercise quarantine racing acquired post-credits: latches quarantine in HalReg, runs checked teardown,
+  ;; and NEVER returns CREDIT-FENCED before BOTH nic_drv CPU ring-alias TLB shootdown AND IOMMU barrier
+  ;; complete (returns CREDIT-PENDING until sim-nic-revoke-slot completes both acks, or CREDIT-LOST on
+  ;; unqualified barrier/timeout).
   (def sim-nic-quarantine-race ((n SimNic) (qualified-barrier bool)) -> SimLinkRes
     (let* ((gid (simnic-group-id n))
-           (r1 (hc/halres-reg (hc/hal-enter-quarantine (simnic-reg n) gid 1 (hc/CAUSE-DEVICE-FATAL))))
-           (r2 (hc/halres-reg (hc/hal-teardown-fence r1 gid 1)))
-           (r3 (hc/halres-reg (hc/hal-teardown-irq-cleared r2 gid 1)))
-           (r4 (hc/halres-reg (hc/hal-teardown-complete r3 gid 1 t qualified-barrier)))
-           (ret-st (if qualified-barrier (CREDIT-FENCED) (CREDIT-LOST)))
+           (res1 (hc/hal-enter-quarantine (simnic-reg n) gid 1 (hc/CAUSE-DEVICE-FATAL)))
+           (res2 (hc/hal-teardown-fence (hc/halres-reg res1) gid 1))
+           (res3 (hc/hal-teardown-irq-cleared (hc/halres-reg res2) gid 1))
+           (res4 (hc/hal-teardown-complete (hc/halres-reg res3) gid 1 t qualified-barrier))
+           (hal-ok (and (hc/halres-ok res1) (hc/halres-ok res2) (hc/halres-ok res3) (hc/halres-ok res4)))
+           (ret-st (cond
+                     ((or (not hal-ok) (not qualified-barrier)) (CREDIT-LOST))
+                     ((simnic-backing-released n) (CREDIT-FENCED))
+                     (t (CREDIT-PENDING))))
            (creds2 (retire-active-credits (simnic-credits n) ret-st))
            (loans2 (retire-active-loans (simnic-loans n) ret-st))
-           (auto-re (and qualified-barrier (not (simnic-quiesced n)) (sim-nic-auto-reattach-p (simnic-profile n))))
-           (n2 (nic-update n r4 nil (simnic-next-credit-id n) creds2 loans2
+           (auto-re (and hal-ok qualified-barrier (not (simnic-quiesced n))
+                         (sim-nic-auto-reattach-p (simnic-profile n))))
+           (n2 (nic-update n (hc/halres-reg res4) nil (simnic-next-credit-id n) creds2 loans2
                  (simnic-tx-emitted n) (simnic-rx-delivered n) (simnic-rx-dropped-oversize n)
                  auto-re (simnic-provisional-disposed n) (simnic-quiesced n) (simnic-backing-released n))))
-      (make-simlinkres n2 t "" (hc/hal-ok (ht/DvInt ret-st) 0) (vec ret-st (if auto-re 1 0)))))
+      (make-simlinkres n2 hal-ok (if hal-ok "" (hc/halres-code res4))
+                       (hc/hal-ok (ht/DvInt ret-st) 0) (vec ret-st (if auto-re 1 0)))))
 
   ;; True iff act-list contains an action of kind k.
   (def- has-act-kind-p ((acts (list hc/HalAct)) (k i64)) -> bool
@@ -813,9 +909,25 @@
           ((fx= (hc/halact-kind (car acts)) (hc/ACT-IOTLB-INVALIDATE)) (hc/halact-a (car acts)))
           (t (find-iotlb-ticket (cdr acts)))))
 
-  ;; Revoke kernel dom=1 NIC DMA slot and verify backing pages are released ONLY after BOTH the nic_drv
-  ;; kind-3 CPU ring alias shootdown AND the qualified IOMMU barrier complete (order=0: alias then barrier;
-  ;; order=1: barrier then alias). Returns val = (vec saw-unmap-alias rel-after-first rel-after-both).
+  ;; Complete the nic_drv kind-3 CPU ring-alias TLB shootdown after quarantine teardown: transitions
+  ;; CREDIT-PENDING credits & loans to CREDIT-FENCED ONLY when HalReg emits ACT-RELEASE-FRAMES (meaning
+  ;; BOTH the CPU ring-alias shootdown AND the qualified IOMMU barrier have completed).
+  (def sim-nic-ack-alias-shootdown ((n SimNic)) -> SimLinkRes
+    (let* ((res (hc/hal-alias-shootdown-done (simnic-reg n) (simnic-dma-slot-id n) (simnic-dma-slot-epoch n)
+                  (simnic-drv-dom n) (simnic-drv-gen n) (simnic-ring-alias n)))
+           (rel (has-act-kind-p (hc/halres-acts res) (hc/ACT-RELEASE-FRAMES)))
+           (final-st (if rel (CREDIT-FENCED) (CREDIT-PENDING)))
+           (creds2 (if rel (retire-active-credits (simnic-credits n) final-st) (simnic-credits n)))
+           (loans2 (if rel (retire-active-loans (simnic-loans n) final-st) (simnic-loans n)))
+           (n2 (nic-update n (hc/halres-reg res) nil (simnic-next-credit-id n) creds2 loans2
+                 (simnic-tx-emitted n) (simnic-rx-delivered n) (simnic-rx-dropped-oversize n)
+                 (simnic-fault-restart-pending n) (simnic-provisional-disposed n) (simnic-quiesced n) rel)))
+      (make-simlinkres n2 (and (hc/halres-ok res) rel) "" (hc/hal-ok (ht/DvInt final-st) 0)
+                       (vec (if rel 1 0) final-st))))
+
+  ;; Revoke kernel dom=1 NIC DMA slot and verify backing pages and credits/loans become CREDIT-FENCED ONLY
+  ;; after BOTH nic_drv kind-3 CPU ring alias shootdown AND qualified IOMMU barrier complete (order=0: alias
+  ;; then barrier; order=1: barrier then alias). Returns val = (vec saw-unmap-alias rel-after-first rel-after-both).
   (def sim-nic-revoke-slot ((n SimNic) (order i64)) -> SimLinkRes
     (let* ((rev (hc/hal-revoke-slot (simnic-reg n) (simnic-dma-slot-id n)))
            (saw-alias (has-act-kind-p (hc/halres-acts rev) (hc/ACT-UNMAP-ALIAS)))
@@ -835,21 +947,81 @@
                    (hc/hal-iommu-barrier-done (hc/halres-reg res1) gid tkt t)
                    (hc/hal-alias-shootdown-done (hc/halres-reg res1) sid sep dom dgen abase)))
            (rel2 (has-act-kind-p (hc/halres-acts res2) (hc/ACT-RELEASE-FRAMES)))
-           (n2 (nic-update n (hc/halres-reg res2) nil (simnic-next-credit-id n) (simnic-credits n)
-                 (simnic-loans n) (simnic-tx-emitted n) (simnic-rx-delivered n)
-                 (simnic-rx-dropped-oversize n) (simnic-fault-restart-pending n)
-                 (simnic-provisional-disposed n) (simnic-quiesced n) rel2)))
+           (final-st (if (and (not rel1) rel2) (CREDIT-FENCED) (CREDIT-PENDING)))
+           (creds2 (retire-active-credits (simnic-credits n) final-st))
+           (loans2 (retire-active-loans (simnic-loans n) final-st))
+           (n2 (nic-update n (hc/halres-reg res2) nil (simnic-next-credit-id n) creds2 loans2
+                 (simnic-tx-emitted n) (simnic-rx-delivered n) (simnic-rx-dropped-oversize n)
+                 (simnic-fault-restart-pending n) (simnic-provisional-disposed n) (simnic-quiesced n) rel2)))
       (make-simlinkres n2 (and saw-alias (not rel1) rel2) ""
                        (hc/hal-ok (ht/DvInt (if rel2 1 0)) 0)
                        (vec (if saw-alias 1 0) (if rel1 1 0) (if rel2 1 0)))))
 
+  ;; Revoke kernel dom=1 NIC DMA slot when the IOMMU barrier times out (barrier-ok = nil): ACT-RELEASE-FRAMES
+  ;; is NEVER emitted, backing stays pinned, and active/pending credits & loans retire CREDIT-LOST.
+  (def sim-nic-revoke-slot-timeout ((n SimNic) (order i64)) -> SimLinkRes
+    (let* ((rev (hc/hal-revoke-slot (simnic-reg n) (simnic-dma-slot-id n)))
+           (tkt (find-iotlb-ticket (hc/halres-acts rev)))
+           (r1 (hc/halres-reg rev))
+           (gid (simnic-group-id n))
+           (dom (simnic-drv-dom n))
+           (dgen (simnic-drv-gen n))
+           (abase (simnic-ring-alias n))
+           (sid (simnic-dma-slot-id n))
+           (sep (simnic-dma-slot-epoch n))
+           (res1 (if (fx= order 0)
+                   (hc/hal-alias-shootdown-done r1 sid sep dom dgen abase)
+                   (hc/hal-iommu-barrier-done r1 gid tkt nil)))
+           (res2 (if (fx= order 0)
+                   (hc/hal-iommu-barrier-done (hc/halres-reg res1) gid tkt nil)
+                   (hc/hal-alias-shootdown-done (hc/halres-reg res1) sid sep dom dgen abase)))
+           (rel (or (has-act-kind-p (hc/halres-acts res1) (hc/ACT-RELEASE-FRAMES))
+                    (has-act-kind-p (hc/halres-acts res2) (hc/ACT-RELEASE-FRAMES))))
+           (creds2 (retire-active-credits (simnic-credits n) (CREDIT-LOST)))
+           (loans2 (retire-active-loans (simnic-loans n) (CREDIT-LOST)))
+           (n2 (nic-update n (hc/halres-reg res2) nil (simnic-next-credit-id n) creds2 loans2
+                 (simnic-tx-emitted n) (simnic-rx-delivered n) (simnic-rx-dropped-oversize n)
+                 nil (simnic-provisional-disposed n) (simnic-quiesced n) nil)))
+      (make-simlinkres n2 (not rel) "" (hc/hal-ok (ht/DvInt (CREDIT-LOST)) 0)
+                       (vec (if rel 1 0) (CREDIT-LOST)))))
+
   ;; Planned net-quiesce supersedes any in-progress automatic fault restart and disposes provisional resources.
+  ;; Retires active credits/loans to CREDIT-FENCED ONLY if backing is already released, else CREDIT-PENDING.
   (def sim-nic-planned-quiesce ((n SimNic)) -> SimLinkRes
     (let* ((had-pending (simnic-fault-restart-pending n))
+           (ret-st (if (simnic-backing-released n) (CREDIT-FENCED) (CREDIT-PENDING)))
            (n2 (nic-update n (simnic-reg n) nil (simnic-next-credit-id n)
-                 (retire-active-credits (simnic-credits n) (CREDIT-FENCED))
-                 (retire-active-loans (simnic-loans n) (CREDIT-FENCED))
+                 (retire-active-credits (simnic-credits n) ret-st)
+                 (retire-active-loans (simnic-loans n) ret-st)
                  (simnic-tx-emitted n) (simnic-rx-delivered n) (simnic-rx-dropped-oversize n)
                  nil had-pending t (simnic-backing-released n))))
       (make-simlinkres n2 t "" (hc/hal-ok (ht/DvInt (if had-pending 1 0)) 0)
-                       (vec (if had-pending 1 0))))))
+                       (vec (if had-pending 1 0) ret-st))))
+
+  ;; Exercise a paused installer admission claim (hal-install before hal-install-finish) and an active
+  ;; reservation (hal-reserve) racing the quarantine latch in HalReg: teardown fence MUST fail while the
+  ;; installer claim is held, and succeeds only after the paused claim drains via hal-install-finish.
+  (def sim-nic-claim-paused-race ((n SimNic)) -> SimLinkRes
+    (let* ((gid (simnic-group-id n))
+           (sid (simnic-dma-slot-id n))
+           (sep (simnic-dma-slot-epoch n))
+           (r-res (hc/hal-reserve (simnic-reg n) gid))
+           (tkt (if (and (hc/halres-ok r-res) (not (null (hc/halres-acts r-res))))
+                  (hc/halact-a (car (hc/halres-acts r-res))) 1))
+           (req (hc/make-installreq 2 sid sep 1 1 1 1 786432 4096 3 0 0 0 2 1 1 0 63 0 0))
+           (r-ins (hc/hal-install (hc/halres-reg r-res) req))
+           (r-q (hc/hal-enter-quarantine (hc/halres-reg r-ins) gid 1 (hc/CAUSE-DEVICE-FATAL)))
+           (r-early (hc/hal-teardown-fence (hc/halres-reg r-q) gid 1))
+           (r-fin (hc/hal-install-finish (hc/halres-reg r-q) gid nil sid 0))
+           (r-done (hc/hal-reserve-done (hc/halres-reg r-fin) gid tkt))
+           (r-fence (hc/hal-teardown-fence (hc/halres-reg r-done) gid 1))
+           (ok (and (hc/halres-ok r-res) (hc/halres-ok r-ins) (hc/halres-ok r-q)
+                    (not (hc/halres-ok r-early)) (hc/halres-ok r-fin)
+                    (hc/halres-ok r-done) (hc/halres-ok r-fence)))
+           (n2 (nic-update n (hc/halres-reg r-fence) nil (simnic-next-credit-id n)
+                 (retire-active-credits (simnic-credits n) (CREDIT-PENDING))
+                 (retire-active-loans (simnic-loans n) (CREDIT-PENDING))
+                 (simnic-tx-emitted n) (simnic-rx-delivered n) (simnic-rx-dropped-oversize n)
+                 nil (simnic-provisional-disposed n) (simnic-quiesced n) (simnic-backing-released n))))
+      (make-simlinkres n2 ok "" (hc/hal-ok (ht/DvInt (if ok 1 0)) 0)
+                       (vec (if (not (hc/halres-ok r-early)) 1 0) (if (hc/halres-ok r-fence) 1 0))))))
