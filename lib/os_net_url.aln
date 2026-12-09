@@ -60,17 +60,53 @@
   (def- hex-char ((v i64)) -> i64
     (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
 
-  ;; Lowercase ASCII string loop.
-  (def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  ;; Return true iff s[off..off+n) equals target[0..n) byte-for-byte.
+  (def- str-eq-at-loop ((s str) (off i64) (target str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
+      t
+      (and (fx= (byte s (fx+ off i)) (byte target i))
+           (str-eq-at-loop s off target (fx+ i 1) n))))
+
+  ;; Return true iff s[start..end) equals lowercase literal target ASCII case-insensitively.
+  (def- ascii-eq-lower-range ((s str) (start i64) (end i64) (target str)) -> bool
+    (let ((n (len target)))
+      (if (not (fx= (fx- end start) n))
+        nil
+        (ascii-eq-lower-loop s start target 0 n))))
+
+  ;; Byte loop for ascii-eq-lower-range.
+  (def- ascii-eq-lower-loop ((s str) (off i64) (target str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let* ((c (byte s (fx+ off i)))
+             (lc (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c)))
+        (and (fx= lc (byte target i))
+             (ascii-eq-lower-loop s off target (fx+ i 1) n)))))
+
+  ;; Check if s[start..end) contains any uppercase ASCII letter 'A'..'Z'.
+  (def- has-upper-loop ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      nil
+      (let ((c (byte s i)))
+        (if (and (fx>= c 65) (fx<= c 90))
+          t
+          (has-upper-loop s (fx+ i 1) end)))))
+
+  ;; Lowercase ASCII bytes in s[i..end) into sb.
+  (def- ascii-lower-range-loop ((s str) (i i64) (end i64) (sb !strbuf)) -> str
+    (if (fx>= i end)
       (strbuf-to-str sb)
       (let* ((c (byte s i))
-             (lc (if (ascii-upper-p c) (fx+ c 32) c)))
-        (ascii-lower-loop s (fx+ i 1) n (strbuf-push-byte! sb lc)))))
+             (lc (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c)))
+        (ascii-lower-range-loop s (fx+ i 1) end (strbuf-push-byte! sb lc)))))
 
-  ;; Return ASCII-lowercased copy of s.
-  (def- ascii-to-lower ((s str)) -> str
-    (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
+  ;; Return ASCII-lowercased copy of s[start..end), avoiding strbuf when already lowercase.
+  (def- ascii-to-lower-range ((s str) (start i64) (end i64)) -> str
+    (cond
+      ((has-upper-loop s start end)
+       (ascii-lower-range-loop s start end (strbuf-new (fx- end start))))
+      ((and (fx= start 0) (fx= end (len s))) s)
+      (t (sub s start end))))
 
   ;; Scan s for printable ASCII bytes (32..126).
   (def- printable-ascii-loop ((s str) (i i64) (n i64)) -> bool
@@ -85,14 +121,15 @@
   (def os-net-printable-ascii-p ((s str)) -> bool
     (printable-ascii-loop s 0 (len s)))
 
-  ;; Scan s for visible ASCII (33..126) with no backslash (92).
-  (def- visible-no-bs-loop ((s str) (i i64) (n i64)) -> bool
+  ;; Scan s[0..n) verifying visible ASCII (33..126) with no backslash (92) while recording
+  ;; the first '#' index (or n if absent). Returns -2 on any invalid byte.
+  (def- scan-url-visible-find-hash ((s str) (i i64) (n i64) (hash i64)) -> i64
     (if (fx>= i n)
-      t
+      (if (fx< hash 0) n hash)
       (let ((c (byte s i)))
         (if (and (fx>= c 33) (fx<= c 126) (not (fx= c 92)))
-          (visible-no-bs-loop s (fx+ i 1) n)
-          nil))))
+          (scan-url-visible-find-hash s (fx+ i 1) n (if (and (fx< hash 0) (fx= c 35)) i hash))
+          -2))))
 
   ;; Find first index >= i where (byte s idx) == target, or -1 if absent.
   (def- find-byte ((s str) (i i64) (n i64) (target i64)) -> i64
@@ -110,15 +147,10 @@
           i
           (find-auth-end s (fx+ i 1) n)))))
 
-  ;; True iff s ends with suffix.
-  (def- str-ends-with ((s str) (suffix str)) -> bool
-    (let ((ns (len s)) (nf (len suffix)))
-      (and (fx>= ns nf) (equal (sub s (fx- ns nf) ns) suffix))))
-
-  ;; True iff s starts with prefix.
+  ;; True iff s starts with prefix (zero allocation).
   (def- str-starts-with ((s str) (prefix str)) -> bool
     (let ((ns (len s)) (np (len prefix)))
-      (and (fx>= ns np) (equal (sub s 0 np) prefix))))
+      (and (fx>= ns np) (str-eq-at-loop s 0 prefix 0 np))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. RFC 9110 token & field-value validators (sections 2.3, 6.4)
@@ -187,25 +219,46 @@
           (let ((nv (fx+ (fx* acc 10) (fx- c 48))))
             (if (fx> nv max-v) -1 (parse-dec-loop s (fx+ i 1) end nv max-v)))))))
 
+  ;; True iff s[start..end) is a strict dotted-quad IPv4 literal (zero allocations).
+  (def- ipv4-range-valid-p ((s str) (start i64) (end i64)) -> bool
+    (let ((slen (fx- end start)))
+      (if (or (fx< slen 7) (fx> slen 15) (not (ascii-digit-p (byte s start))))
+        nil
+        (let ((d1 (find-byte s start end 46)))
+          (if (fx< d1 0)
+            nil
+            (let ((d2 (find-byte s (fx+ d1 1) end 46)))
+              (if (fx< d2 0)
+                nil
+                (let ((d3 (find-byte s (fx+ d2 1) end 46)))
+                  (if (or (fx< d3 0) (fx>= (find-byte s (fx+ d3 1) end 46) 0))
+                    nil
+                    (and (fx>= (parse-v4-octet s start d1) 0)
+                         (fx>= (parse-v4-octet s (fx+ d1 1) d2) 0)
+                         (fx>= (parse-v4-octet s (fx+ d2 1) d3) 0)
+                         (fx>= (parse-v4-octet s (fx+ d3 1) end) 0)))))))))))
+
   ;; Parse strict dotted-quad IPv4 literal into a 4-element list of octets 0..255.
   (def os-net-parse-ipv4 ((s str)) -> (res/Result (list i64) str)
-    (let* ((n (len s))
-           (d1 (find-byte s 0 n 46)))
-      (if (fx< d1 0)
+    (let ((n (len s)))
+      (if (or (fx< n 7) (fx> n 15) (not (ascii-digit-p (byte s 0))))
         (res/Err "ERR_ARG: invalid ipv4")
-        (let ((d2 (find-byte s (fx+ d1 1) n 46)))
-          (if (fx< d2 0)
+        (let ((d1 (find-byte s 0 n 46)))
+          (if (fx< d1 0)
             (res/Err "ERR_ARG: invalid ipv4")
-            (let ((d3 (find-byte s (fx+ d2 1) n 46)))
-              (if (or (fx< d3 0) (fx>= (find-byte s (fx+ d3 1) n 46) 0))
+            (let ((d2 (find-byte s (fx+ d1 1) n 46)))
+              (if (fx< d2 0)
                 (res/Err "ERR_ARG: invalid ipv4")
-                (let ((o0 (parse-v4-octet s 0 d1))
-                      (o1 (parse-v4-octet s (fx+ d1 1) d2))
-                      (o2 (parse-v4-octet s (fx+ d2 1) d3))
-                      (o3 (parse-v4-octet s (fx+ d3 1) n)))
-                  (if (or (fx< o0 0) (fx< o1 0) (fx< o2 0) (fx< o3 0))
+                (let ((d3 (find-byte s (fx+ d2 1) n 46)))
+                  (if (or (fx< d3 0) (fx>= (find-byte s (fx+ d3 1) n 46) 0))
                     (res/Err "ERR_ARG: invalid ipv4")
-                    (res/Ok (list o0 o1 o2 o3)))))))))))
+                    (let ((o0 (parse-v4-octet s 0 d1))
+                          (o1 (parse-v4-octet s (fx+ d1 1) d2))
+                          (o2 (parse-v4-octet s (fx+ d2 1) d3))
+                          (o3 (parse-v4-octet s (fx+ d3 1) n)))
+                      (if (or (fx< o0 0) (fx< o1 0) (fx< o2 0) (fx< o3 0))
+                        (res/Err "ERR_ARG: invalid ipv4")
+                        (res/Ok (list o0 o1 o2 o3)))))))))))))
 
   ;; Format 4 IPv4 octets as canonical dotted decimal string.
   (def os-net-format-ipv4 ((o0 i64) (o1 i64) (o2 i64) (o3 i64)) -> str
@@ -441,29 +494,40 @@
     (let ((n (len s)))
       (and (fx>= n 1) (fx<= n 253) (dns-labels-loop s 0 n))))
 
-  ;; True iff canonical DNS name equals suffix or ends with "." + suffix.
-  (def- under-suffix-p ((name str) (suffix str)) -> bool
-    (or (equal name suffix) (str-ends-with name (cat "." suffix))))
+  ;; True iff canonical DNS name equals suffix or ends with "." + suffix (zero allocations).
+  (def- under-suffix-p ((name str) (n i64) (suffix str) (ns i64)) -> bool
+    (cond
+      ((fx= n ns) (str-eq-at-loop name 0 suffix 0 ns))
+      ((fx> n ns)
+       (let ((dot-pos (fx- (fx- n ns) 1)))
+         (and (fx= (byte name dot-pos) 46)
+              (str-eq-at-loop name (fx+ dot-pos 1) suffix 0 ns))))
+      (t nil)))
 
   ;; True iff canonical DNS name is refused by the Section 5.1 finite special-use name denylist.
-  ;; Includes single-label names, localhost variants, and the 8 reserved suffixes.
+  ;; Includes single-label names, localhost variants, and the 8 reserved suffixes (zero allocations).
   (def os-net-special-use-name-p ((name str)) -> bool
     (let ((n (len name)))
-      (or (fx< (find-byte name 0 n 46) 0)
-          (under-suffix-p name "localhost")
-          (equal name "localhost.localdomain")
-          (equal name "localhost6")
-          (equal name "localhost6.localdomain6")
-          (equal name "ip6-localhost")
-          (equal name "ip6-loopback")
-          (under-suffix-p name "local")
-          (under-suffix-p name "localdomain")
-          (under-suffix-p name "home.arpa")
-          (under-suffix-p name "internal")
-          (under-suffix-p name "arpa")
-          (under-suffix-p name "invalid")
-          (under-suffix-p name "onion")
-          (under-suffix-p name "alt"))))
+      (if (or (fx= n 0) (fx< (find-byte name 0 n 46) 0))
+        t
+        (let ((last (byte name (fx- n 1))))
+          (cond
+            ((fx= last 116)
+             (or (under-suffix-p name n "localhost" 9)
+                 (under-suffix-p name n "alt" 3)))
+            ((fx= last 110)
+             (or (under-suffix-p name n "localdomain" 11)
+                 (under-suffix-p name n "onion" 5)))
+            ((fx= last 108)
+             (or (under-suffix-p name n "local" 5)
+                 (under-suffix-p name n "internal" 8)))
+            ((fx= last 97)
+             (under-suffix-p name n "arpa" 4))
+            ((fx= last 100)
+             (under-suffix-p name n "invalid" 7))
+            ((fx= last 54)
+             (equal name "localhost6.localdomain6"))
+            (t nil))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. Canonical origin-form path validator (sections 5.1, 9.2 V4)
@@ -471,7 +535,9 @@
 
   ;; True iff byte c is an RFC 3986 unreserved, sub-delims, ':' or '@' byte (pchar minus pct-encoded).
   (def- pchar-byte-p ((c i64)) -> bool
-    (or (ascii-digit-p c) (ascii-lower-p c) (ascii-upper-p c)
+    (or (and (fx>= c 97) (fx<= c 122))
+        (and (fx>= c 48) (fx<= c 57))
+        (and (fx>= c 65) (fx<= c 90))
         (fx= c 45) (fx= c 46) (fx= c 95) (fx= c 126)
         (fx= c 33) (fx= c 36) (fx= c 38) (fx= c 39) (fx= c 40) (fx= c 41)
         (fx= c 42) (fx= c 43) (fx= c 44) (fx= c 59) (fx= c 61)
@@ -481,49 +547,89 @@
   (def- hexdig-p ((c i64)) -> bool
     (or (ascii-digit-p c) (and (fx>= c 97) (fx<= c 102)) (and (fx>= c 65) (fx<= c 70))))
 
-  ;; Scan s[i..n) against the RFC 3986 path grammar (pchar / "/"), plus "?" when allow-q is set
+  ;; Scan s[i..end) against the RFC 3986 path grammar (pchar / "/"), plus "?" when allow-q is set
   ;; (the query grammar); every '%' must start a pct-encoded triplet, which is preserved verbatim.
-  (def- uri-chars-loop ((s str) (i i64) (n i64) (allow-q bool)) -> bool
-    (if (fx>= i n)
+  (def- uri-chars-loop ((s str) (i i64) (end i64) (allow-q bool)) -> bool
+    (if (fx>= i end)
       t
       (let ((c (byte s i)))
         (cond
+          ((or (and (fx>= c 97) (fx<= c 122))
+               (and (fx>= c 48) (fx<= c 57))
+               (and (fx>= c 65) (fx<= c 90))
+               (fx= c 47))
+           (uri-chars-loop s (fx+ i 1) end allow-q))
           ((fx= c 37)
-           (and (fx< (fx+ i 2) n) (hexdig-p (byte s (fx+ i 1))) (hexdig-p (byte s (fx+ i 2)))
-                (uri-chars-loop s (fx+ i 3) n allow-q)))
-          ((or (pchar-byte-p c) (fx= c 47) (and allow-q (fx= c 63)))
-           (uri-chars-loop s (fx+ i 1) n allow-q))
+           (and (fx< (fx+ i 2) end) (hexdig-p (byte s (fx+ i 1))) (hexdig-p (byte s (fx+ i 2)))
+                (uri-chars-loop s (fx+ i 3) end allow-q)))
+          ((or (pchar-byte-p c) (and allow-q (fx= c 63)))
+           (uri-chars-loop s (fx+ i 1) end allow-q))
           (t nil)))))
 
+  ;; True iff s[pos..pos+3) is "%2e" or "%2E" (caller ensures pos+3 <= end).
+  (def- pct-2e-at-p ((s str) (pos i64)) -> bool
+    (and (fx= (byte s pos) 37)
+         (fx= (byte s (fx+ pos 1)) 50)
+         (let ((c2 (byte s (fx+ pos 2))))
+           (or (fx= c2 101) (fx= c2 69)))))
+
   ;; True iff the path segment s[start..end) is a dot segment: ".", "..", or a percent-encoded
-  ;; spelling of either ("%2e", ".%2e", "%2e.", "%2e%2e", case-insensitive).
+  ;; spelling of either ("%2e", ".%2e", "%2e.", "%2e%2e", case-insensitive) with zero allocations.
   (def- dot-segment-p ((s str) (start i64) (end i64)) -> bool
-    (let ((seg (ascii-to-lower (sub s start end))))
-      (or (equal seg ".") (equal seg "..") (equal seg "%2e")
-          (equal seg ".%2e") (equal seg "%2e.") (equal seg "%2e%2e"))))
+    (let ((slen (fx- end start)))
+      (if (or (fx< slen 1) (fx> slen 6))
+        nil
+        (let ((c0 (byte s start)))
+          (cond
+            ((fx= c0 46)
+             (cond
+               ((fx= slen 1) t)
+               ((fx= slen 2) (fx= (byte s (fx+ start 1)) 46))
+               ((fx= slen 4) (pct-2e-at-p s (fx+ start 1)))
+               (t nil)))
+            ((fx= c0 37)
+             (cond
+               ((fx= slen 3) (pct-2e-at-p s start))
+               ((fx= slen 4) (and (pct-2e-at-p s start) (fx= (byte s (fx+ start 3)) 46)))
+               ((fx= slen 6) (and (pct-2e-at-p s start) (pct-2e-at-p s (fx+ start 3))))
+               (t nil)))
+            (t nil))))))
 
-  ;; Scan the '/'-separated segments of path s starting after the '/' at index start; nil on a dot segment.
-  (def- no-dot-segments-loop ((s str) (start i64) (n i64)) -> bool
-    (let* ((sl (find-byte s start n 47))
-           (end (if (fx< sl 0) n sl)))
-      (and (not (dot-segment-p s start end))
-           (or (fx< sl 0) (no-dot-segments-loop s (fx+ sl 1) n)))))
+  ;; Single-pass canonical path validator over s[start..end): checks RFC 3986 path chars and rejects
+  ;; dot segments without any heap allocation.
+  (def- canonical-path-scan ((s str) (i i64) (end i64) (seg-start i64)) -> bool
+    (if (fx>= i end)
+      (not (dot-segment-p s seg-start end))
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 47)
+           (and (not (dot-segment-p s seg-start i))
+                (canonical-path-scan s (fx+ i 1) end (fx+ i 1))))
+          ((or (and (fx>= c 97) (fx<= c 122))
+               (and (fx>= c 48) (fx<= c 57))
+               (and (fx>= c 65) (fx<= c 90)))
+           (canonical-path-scan s (fx+ i 1) end seg-start))
+          ((fx= c 37)
+           (and (fx< (fx+ i 2) end) (hexdig-p (byte s (fx+ i 1))) (hexdig-p (byte s (fx+ i 2)))
+                (canonical-path-scan s (fx+ i 3) end seg-start)))
+          ((pchar-byte-p c)
+           (canonical-path-scan s (fx+ i 1) end seg-start))
+          (t nil)))))
 
-  ;; True iff path s (non-empty, starting with '/') is canonical: RFC 3986 path bytes with valid
-  ;; percent-escapes, no dot segments, and no leading "//" (which would read as an authority).
-  (def- canonical-path-p ((s str)) -> bool
-    (let ((n (len s)))
-      (and (fx>= n 1)
-           (fx= (byte s 0) 47)
-           (not (and (fx>= n 2) (fx= (byte s 1) 47)))
-           (uri-chars-loop s 0 n nil)
-           (no-dot-segments-loop s 1 n))))
+  ;; True iff path s[start..end) (non-empty, starting with '/') is canonical: RFC 3986 path bytes
+  ;; with valid percent-escapes, no dot segments, and no leading "//".
+  (def- canonical-path-range-p ((s str) (start i64) (end i64)) -> bool
+    (let ((slen (fx- end start)))
+      (and (fx>= slen 1)
+           (fx= (byte s start) 47)
+           (not (and (fx>= slen 2) (fx= (byte s (fx+ start 1)) 47)))
+           (canonical-path-scan s (fx+ start 1) end (fx+ start 1)))))
 
   ;; True iff s is a canonical origin-form path without query or fragment, 1..max-len B: starts
   ;; with '/', RFC 3986 path grammar with valid percent-escapes, no dot segments, no leading "//".
   (def os-net-valid-origin-path-p ((s str) (max-len i64)) -> bool
     (let ((n (len s)))
-      (and (fx>= n 1) (fx<= n max-len) (canonical-path-p s))))
+      (and (fx>= n 1) (fx<= n max-len) (canonical-path-range-p s 0 n))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Host patterns & derivation narrowing (section 5.2)
@@ -532,19 +638,26 @@
   ;; Classify a host pattern: 0=invalid, 1=exact DNS, 2=exact IPv4, 3=exact IPv6,
   ;; 4=single-label wildcard "*.<suffix>" (>= 2 suffix labels), 5=global "*".
   (def os-net-host-pattern-kind ((pat str)) -> i64
-    (cond
-      ((equal pat "*") 5)
-      ((str-starts-with pat "*.")
-       (let ((suf (sub pat 2 (len pat))))
-         (if (and (os-net-canonical-dns-name-p suf)
-                  (fx>= (find-byte suf 0 (len suf) 46) 0)
-                  (not (os-net-special-use-name-p suf)))
-           4
-           0)))
-      ((res/ok-p (os-net-parse-ipv4 pat)) 2)
-      ((res/ok-p (os-net-parse-ipv6-canonical pat)) 3)
-      ((and (os-net-canonical-dns-name-p pat) (not (os-net-special-use-name-p pat))) 1)
-      (t 0)))
+    (let ((n (len pat)))
+      (if (fx= n 0)
+        0
+        (let ((c0 (byte pat 0)))
+          (cond
+            ((fx= c0 42)
+             (cond
+               ((fx= n 1) 5)
+               ((and (fx>= n 3) (fx= (byte pat 1) 46))
+                (let ((suf (sub pat 2 n)))
+                  (if (and (os-net-canonical-dns-name-p suf)
+                           (fx>= (find-byte suf 0 (fx- n 2) 46) 0)
+                           (not (os-net-special-use-name-p suf)))
+                    4
+                    0)))
+               (t 0)))
+            ((and (ascii-digit-p c0) (ipv4-range-valid-p pat 0 n)) 2)
+            ((and (fx>= (find-byte pat 0 n 58) 0) (res/ok-p (os-net-parse-ipv6-canonical pat))) 3)
+            ((and (os-net-canonical-dns-name-p pat) (not (os-net-special-use-name-p pat))) 1)
+            (t 0))))))
 
   ;; True iff pat is a valid Section 5.2 host pattern.
   (def os-net-valid-host-pattern-p ((pat str)) -> bool
@@ -612,107 +725,330 @@
       ((equal scheme "http") 80)
       (t 0)))
 
-  ;; Parse strict decimal port 1..65535 without leading zeros; returns -1 on error.
-  (def- parse-port ((s str)) -> i64
-    (let ((n (len s)))
+  ;; Parse strict decimal port 1..65535 without leading zeros in s[start..end); returns -1 on error.
+  (def- parse-port-range ((s str) (start i64) (end i64)) -> i64
+    (let ((slen (fx- end start)))
       (cond
-        ((or (fx<= n 0) (fx> n 5)) -1)
-        ((fx= (byte s 0) 48) -1)
-        (t (let ((v (parse-dec-loop s 0 n 0 65535)))
+        ((or (fx<= slen 0) (fx> slen 5)) -1)
+        ((fx= (byte s start) 48) -1)
+        (t (let ((v (parse-dec-loop s start end 0 65535)))
              (if (fx>= v 1) v -1))))))
 
-  ;; Parse authority host + optional port. Returns Result (host . (host-kind . port)) str.
-  (def- parse-authority ((auth str) (scheme str)) -> (res/Result (pair str (pair i64 i64)) str)
-    (let ((n (len auth)))
-      (cond
-        ((fx= n 0) (res/Err "ERR_ARG: empty authority"))
-        ((fx>= (find-byte auth 0 n 64) 0) (res/Err "ERR_ARG: userinfo forbidden"))
-        ((fx>= (find-byte auth 0 n 37) 0) (res/Err "ERR_ARG: percent-encoding in host forbidden"))
-        ((fx= (byte auth 0) 91)
-         (let ((rb (find-byte auth 1 n 93)))
-           (if (fx< rb 0)
-             (res/Err "ERR_ARG: unclosed ipv6 bracket")
-             (let* ((hraw (sub auth 1 rb))
-                    (v6r (os-net-parse-ipv6-canonical hraw)))
-               (if (res/err-p v6r)
-                 (res/Err (res/err-err v6r))
-                 (parse-auth-port hraw 3 (sub auth (fx+ rb 1) n) scheme))))))
-        (t
-         (let* ((col (find-byte auth 0 n 58))
-                (hraw (if (fx< col 0) auth (sub auth 0 col)))
-                (prest (if (fx< col 0) "" (sub auth col n))))
-           (cond
-             ((fx= (len hraw) 0) (res/Err "ERR_ARG: empty host"))
-             ((res/ok-p (os-net-parse-ipv4 hraw))
-              (parse-auth-port hraw 2 prest scheme))
-             (t
-              (let* ((hl (ascii-to-lower hraw))
-                     (hlen (len hl))
-                     (hstrip (if (and (fx> hlen 1) (fx= (byte hl (fx- hlen 1)) 46))
-                               (sub hl 0 (fx- hlen 1))
-                               hl)))
-                (cond
-                  ((not (os-net-canonical-dns-name-p hstrip))
-                   (res/Err "ERR_ARG: invalid host"))
-                  ((os-net-special-use-name-p hstrip)
-                   (res/Err "ERR_RIGHTS: special-use name"))
-                  (t (parse-auth-port hstrip 1 prest scheme)))))))))))
+  ;; Single-pass scan of authority s[i..end): returns -2 if '@' present, -3 if '%' present
+  ;; (and no '@'), else first ':' index (or -1 if absent).
+  (def- scan-auth-loop ((s str) (i i64) (end i64) (col i64) (has-pct bool)) -> i64
+    (if (fx>= i end)
+      (if has-pct -3 col)
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 64) -2)
+          ((fx= c 37) (scan-auth-loop s (fx+ i 1) end col t))
+          ((and (fx= c 58) (fx< col 0)) (scan-auth-loop s (fx+ i 1) end i has-pct))
+          (t (scan-auth-loop s (fx+ i 1) end col has-pct))))))
 
-  ;; Validate optional ":port" suffix or apply scheme default port.
-  (def- parse-auth-port ((host str) (hkind i64) (prest str) (scheme str)) -> (res/Result (pair str (pair i64 i64)) str)
+  ;; Validate optional ":port" suffix in raw[pstart..aend) or apply default port dp.
+  (def- parse-auth-port-range ((host str) (hkind i64) (raw str) (pstart i64) (aend i64)
+                               (dp i64)) -> (res/Result (pair str (pair i64 i64)) str)
     (cond
-      ((fx= (len prest) 0)
-       (let ((dp (os-net-scheme-default-port scheme)))
-         (if (fx= dp 0)
-           (res/Err "ERR_ARG: explicit port required")
-           (res/Ok (cons host (cons hkind dp))))))
-      ((not (fx= (byte prest 0) 58))
+      ((fx>= pstart aend)
+       (if (fx= dp 0)
+         (res/Err "ERR_ARG: explicit port required")
+         (res/Ok (cons host (cons hkind dp)))))
+      ((not (fx= (byte raw pstart) 58))
        (res/Err "ERR_ARG: malformed port separator"))
       (t
-       (let ((p (parse-port (sub prest 1 (len prest)))))
+       (let ((p (parse-port-range raw (fx+ pstart 1) aend)))
          (if (fx< p 0)
            (res/Err "ERR_ARG: invalid port")
            (res/Ok (cons host (cons hkind p))))))))
 
-  ;; Split path from "?query" (the second component keeps its leading '?', or is "" when the URL has
-  ;; no query delimiter, so an explicitly empty query "/?" stays distinct from "/").
-  (def- split-path-query ((pq str) (n i64)) -> (pair str str)
-    (let ((qm (find-byte pq 0 n 63)))
-      (cond
-        ((fx= n 0) (cons "/" ""))
-        ((fx= qm 0) (cons "/" pq))
-        ((fx< qm 0) (cons pq ""))
-        (t (cons (sub pq 0 qm) (sub pq qm n))))))
-
-  ;; Parse path + optional query (fragment already stripped) against the RFC 3986 grammar.
-  ;; Returns Result (path . "?query"-or-"") str.
-  (def- parse-path-query ((pq str)) -> (res/Result (pair str str) str)
-    (let ((n (len pq)))
-      (cond
-        ((fx> n 8192) (res/Err "ERR_ARG: path and query exceed 8192 B"))
-        ((and (fx> n 0) (not (fx= (byte pq 0) 47)) (not (fx= (byte pq 0) 63)))
-         (res/Err "ERR_ARG: path must start with /"))
-        (t (let* ((pp (split-path-query pq n))
-                  (path (car pp))
-                  (q (cdr pp)))
+  ;; Parse authority host + optional port directly from raw[astart..aend).
+  (def- parse-authority-range ((raw str) (astart i64) (aend i64)
+                               (dp i64)) -> (res/Result (pair str (pair i64 i64)) str)
+    (if (fx>= astart aend)
+      (res/Err "ERR_ARG: empty authority")
+      (let ((scan (scan-auth-loop raw astart aend -1 nil)))
+        (cond
+          ((fx= scan -2) (res/Err "ERR_ARG: userinfo forbidden"))
+          ((fx= scan -3) (res/Err "ERR_ARG: percent-encoding in host forbidden"))
+          ((fx= (byte raw astart) 91)
+           (let ((rb (find-byte raw (fx+ astart 1) aend 93)))
+             (if (fx< rb 0)
+               (res/Err "ERR_ARG: unclosed ipv6 bracket")
+               (let* ((hraw (sub raw (fx+ astart 1) rb))
+                      (v6r (os-net-parse-ipv6-canonical hraw)))
+                 (if (res/err-p v6r)
+                   (res/Err (res/err-err v6r))
+                   (parse-auth-port-range hraw 3 raw (fx+ rb 1) aend dp))))))
+          (t
+           (let ((hend (if (fx< scan 0) aend scan))
+                 (pstart (if (fx< scan 0) aend scan)))
              (cond
-               ((not (canonical-path-p path)) (res/Err "ERR_ARG: invalid or non-canonical path"))
-               ((not (uri-chars-loop q (if (fx> (len q) 0) 1 0) (len q) t))
-                (res/Err "ERR_ARG: invalid query bytes"))
-               (t (res/Ok pp))))))))
+               ((fx<= hend astart) (res/Err "ERR_ARG: empty host"))
+               ((ipv4-range-valid-p raw astart hend)
+                (parse-auth-port-range (sub raw astart hend) 2 raw pstart aend dp))
+               (t
+                (let* ((hend2 (if (and (fx> (fx- hend astart) 1) (fx= (byte raw (fx- hend 1)) 46))
+                                (fx- hend 1)
+                                hend))
+                       (hstrip (ascii-to-lower-range raw astart hend2)))
+                  (cond
+                    ((not (os-net-canonical-dns-name-p hstrip))
+                     (res/Err "ERR_ARG: invalid host"))
+                    ((os-net-special-use-name-p hstrip)
+                     (res/Err "ERR_RIGHTS: special-use name"))
+                    (t (parse-auth-port-range hstrip 1 raw pstart aend dp))))))))))))
 
-  ;; Assemble canonical ParsedUrl after scheme, authority, and path/query have validated.
-  ;; qraw is "" (no query) or "?" followed by the query bytes; the target keeps the delimiter.
-  (def- build-parsed-url ((scheme str) (sbit i64) (host str) (hkind i64) (port i64)
-                          (path str) (qraw str)) -> ParsedUrl
-    (let* ((dhost (if (fx= hkind 3) (cat "[" host "]") host))
-           (dp (os-net-scheme-default-port scheme))
-           (psuf (if (and (fx> dp 0) (fx= port dp)) "" (cat ":" (str port))))
-           (origin (cat scheme "://" dhost psuf))
-           (query (if (fx= (len qraw) 0) "" (sub qraw 1 (len qraw))))
-           (target (cat path qraw))
-           (canon (cat origin target)))
-      (make-parsedurl scheme sbit host hkind (fx> hkind 1) port path query target origin canon)))
+  ;; Match scheme in raw[0..col) ASCII case-insensitively with zero allocations.
+  ;; Returns (canonical-scheme . sbit), or ("" . 0) if unsupported.
+  (def- match-scheme-range ((raw str) (col i64)) -> (pair str i64)
+    (cond
+      ((fx= col 5)
+       (if (ascii-eq-lower-range raw 0 5 "https") (cons "https" 1) (cons "" 0)))
+      ((fx= col 4)
+       (cond
+         ((ascii-eq-lower-range raw 0 4 "http") (cons "http" 8))
+         ((ascii-eq-lower-range raw 0 4 "alnr") (cons "alnr" 4))
+         (t (cons "" 0))))
+      ((fx= col 3)
+       (cond
+         ((ascii-eq-lower-range raw 0 3 "wss") (cons "wss" 2))
+         ((ascii-eq-lower-range raw 0 3 "tcp") (cons "tcp" 16))
+         ((ascii-eq-lower-range raw 0 3 "udp") (cons "udp" 32))
+         (t (cons "" 0))))
+      (t (cons "" 0))))
+
+  ;; Return default port for scheme bit (1=https, 2=wss, 8=http), or 0 if explicit port required.
+  (def- scheme-bit-default-port ((sbit i64)) -> i64
+    (cond
+      ((or (fx= sbit 1) (fx= sbit 2)) 443)
+      ((fx= sbit 8) 80)
+      (t 0)))
+
+  ;; Validate path/query in raw[aend..nf) and assemble ParsedUrl with minimal allocations.
+  (def- finish-url-parse ((raw str) (aend i64) (nf i64) (scheme str) (sbit i64) (dp i64)
+                          (host str) (hkind i64) (port i64)) -> (res/Result ParsedUrl str)
+    (let ((pqlen (fx- nf aend)))
+      (cond
+        ((fx> pqlen 8192) (res/Err "ERR_ARG: path and query exceed 8192 B"))
+        ((and (fx> pqlen 0) (not (fx= (byte raw aend) 47)) (not (fx= (byte raw aend) 63)))
+         (res/Err "ERR_ARG: path must start with /"))
+        (t
+         (let* ((qm (if (fx= pqlen 0) -1 (find-byte raw aend nf 63)))
+                (has-q (fx>= qm 0))
+                (empty-path (or (fx= pqlen 0) (fx= qm aend)))
+                (pend (if has-q qm nf)))
+           (cond
+             ((and (not empty-path) (not (canonical-path-range-p raw aend pend)))
+              (res/Err "ERR_ARG: invalid or non-canonical path"))
+             ((and has-q (not (uri-chars-loop raw (fx+ qm 1) nf t)))
+              (res/Err "ERR_ARG: invalid query bytes"))
+             (t
+              (let* ((path (if empty-path "/" (sub raw aend pend)))
+                     (query (if has-q (sub raw (fx+ qm 1) nf) ""))
+                     (target (cond
+                               ((fx= pqlen 0) "/")
+                               ((fx= qm aend) (cat "/" (sub raw qm nf)))
+                               (t (sub raw aend nf))))
+                     (dhost (if (fx= hkind 3) (cat "[" host "]") host))
+                     (origin (if (and (fx> dp 0) (fx= port dp))
+                               (cat scheme "://" dhost)
+                               (cat scheme "://" dhost ":" (str port))))
+                     (canon (cat origin target)))
+                (cond
+                  ((fx> (len canon) 8192)
+                   (res/Err "ERR_ARG: canonical url exceeds 8192 B"))
+                  ((or (fx= sbit 2) (fx= sbit 4))
+                   (res/Err "ERR_NOSYS: scheme deferred in v1"))
+                  (t (res/Ok (make-parsedurl scheme sbit host hkind (fx> hkind 1)
+                                             port path query target origin canon))))))))))))
+
+  ;; Check that every byte in s[i..n) is visible ASCII (33..126) with no backslash (92).
+  (def- visible-no-bs-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (byte s i)))
+        (if (and (fx>= c 33) (fx<= c 126) (not (fx= c 92)))
+          (visible-no-bs-loop s (fx+ i 1) n)
+          nil))))
+
+  ;; Fast-path single-pass DNS host scanner on raw[i..n) for lowercase non-IPv4 multi-label names.
+  ;; Returns host end index (>= start) when raw[start..end) is a valid lowercase multi-label DNS
+  ;; name (no trailing dot, not special-use) terminated by ':', '/', '?', '#', or end-of-string.
+  ;; Returns -1 to fall back to the general parser.
+  (def- fast-scan-dns-host ((s str) (i i64) (n i64) (start i64) (lstart i64)
+                            (has-dot bool) (all-dig bool)) -> i64
+    (if (fx>= i n)
+      (fast-finish-dns-host s start i lstart has-dot all-dig)
+      (let ((c (byte s i)))
+        (cond
+          ((and (fx>= c 97) (fx<= c 122))
+           (fast-scan-dns-host s (fx+ i 1) n start lstart has-dot nil))
+          ((fx= c 46)
+           (let ((llen (fx- i lstart)))
+             (if (or (fx< llen 1) (fx> llen 63) (fx= (byte s (fx- i 1)) 45))
+               -1
+               (fast-scan-dns-host s (fx+ i 1) n start (fx+ i 1) t t))))
+          ((and (fx>= c 48) (fx<= c 57))
+           (fast-scan-dns-host s (fx+ i 1) n start lstart has-dot all-dig))
+          ((fx= c 45)
+           (if (fx= i lstart)
+             -1
+             (fast-scan-dns-host s (fx+ i 1) n start lstart has-dot nil)))
+          ((or (fx= c 58) (fx= c 47) (fx= c 63) (fx= c 35))
+           (fast-finish-dns-host s start i lstart has-dot all-dig))
+          (t -1)))))
+
+  ;; Finalize fast-scan-dns-host: verify total length <= 253, multi-label, valid final label
+  ;; (not all-digits, not starting with "0x"), and fast special-use last-byte check.
+  (def- fast-finish-dns-host ((s str) (start i64) (end i64) (lstart i64)
+                              (has-dot bool) (all-dig bool)) -> i64
+    (let ((hlen (fx- end start))
+          (llen (fx- end lstart)))
+      (if (or (not has-dot) (fx< hlen 1) (fx> hlen 253) (fx< llen 1) (fx> llen 63)
+              all-dig (fx= (byte s (fx- end 1)) 45)
+              (and (fx>= llen 2) (fx= (byte s lstart) 48) (fx= (byte s (fx+ lstart 1)) 120)))
+        -1
+        (let ((last (byte s (fx- end 1))))
+          (if (or (fx= last 116) (fx= last 110) (fx= last 108)
+                  (fx= last 97) (fx= last 100) (fx= last 54))
+            -1
+            end)))))
+
+  ;; Fast-path port parser starting after ':' at i; returns packed (fxor (fxshl port 14) next-pos)
+  ;; with zero heap allocation, or -1 on fallback.
+  (def- fast-scan-port-packed ((s str) (i i64) (n i64) (acc i64) (digs i64)) -> i64
+    (if (fx>= i n)
+      (if (and (fx>= digs 1) (fx>= acc 1)) (fxor (fxshl acc 14) i) -1)
+      (let ((c (byte s i)))
+        (cond
+          ((and (fx>= c 48) (fx<= c 57))
+           (if (or (and (fx= digs 0) (fx= c 48)) (fx>= digs 5))
+             -1
+             (let ((nv (fx+ (fx* acc 10) (fx- c 48))))
+               (if (fx> nv 65535) -1 (fast-scan-port-packed s (fx+ i 1) n nv (fx+ digs 1))))))
+          ((or (fx= c 47) (fx= c 63) (fx= c 35))
+           (if (and (fx>= digs 1) (fx>= acc 1)) (fxor (fxshl acc 14) i) -1))
+          (t -1)))))
+
+  ;; Fast-path single-pass path scanner starting at pstart+1 (after leading '/').
+  ;; Stops at '?', '#', or n; returns stop index, or -1 on invalid byte / dot segment.
+  (def- fast-scan-path ((s str) (i i64) (n i64) (seg-start i64)) -> i64
+    (if (fx>= i n)
+      (if (dot-segment-p s seg-start n) -1 n)
+      (let ((c (byte s i)))
+        (cond
+          ((or (and (fx>= c 97) (fx<= c 122))
+               (and (fx>= c 48) (fx<= c 57))
+               (and (fx>= c 65) (fx<= c 90))
+               (fx= c 45) (fx= c 95) (fx= c 46))
+           (fast-scan-path s (fx+ i 1) n seg-start))
+          ((fx= c 47)
+           (if (dot-segment-p s seg-start i)
+             -1
+             (fast-scan-path s (fx+ i 1) n (fx+ i 1))))
+          ((or (fx= c 63) (fx= c 35))
+           (if (dot-segment-p s seg-start i) -1 i))
+          ((fx= c 37)
+           (if (and (fx< (fx+ i 2) n) (hexdig-p (byte s (fx+ i 1))) (hexdig-p (byte s (fx+ i 2))))
+             (fast-scan-path s (fx+ i 3) n seg-start)
+             -1))
+          ((pchar-byte-p c)
+           (fast-scan-path s (fx+ i 1) n seg-start))
+          (t -1)))))
+
+  ;; Fast-path single-pass query scanner starting after '?'; stops at '#' or n; returns -1 on invalid.
+  (def- fast-scan-query ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((c (byte s i)))
+        (cond
+          ((or (and (fx>= c 97) (fx<= c 122))
+               (and (fx>= c 48) (fx<= c 57))
+               (and (fx>= c 65) (fx<= c 90))
+               (fx= c 61) (fx= c 38) (fx= c 45) (fx= c 95) (fx= c 46))
+           (fast-scan-query s (fx+ i 1) n))
+          ((fx= c 35) i)
+          ((fx= c 37)
+           (if (and (fx< (fx+ i 2) n) (hexdig-p (byte s (fx+ i 1))) (hexdig-p (byte s (fx+ i 2))))
+             (fast-scan-query s (fx+ i 3) n)
+             -1))
+          ((or (pchar-byte-p c) (fx= c 47) (fx= c 63))
+           (fast-scan-query s (fx+ i 1) n))
+          (t -1)))))
+
+  ;; Single-pass fast path for canonical lowercase http:// and https:// URLs with multi-label DNS host.
+  ;; Falls back to url-parse-slow on any edge case, ensuring 100% identical results and error codes.
+  (def- url-parse-fast-http ((raw str) (n i64) (scheme str) (sbit i64) (dp i64)
+                             (astart i64)) -> (res/Result ParsedUrl str)
+    (let ((hend (fast-scan-dns-host raw astart n astart astart nil t)))
+      (if (fx< hend 0)
+        (url-parse-slow raw n)
+        (let* ((has-col (and (fx< hend n) (fx= (byte raw hend) 58)))
+               (packed (if has-col (fast-scan-port-packed raw (fx+ hend 1) n 0 0) 0))
+               (port (if has-col (if (fx< packed 0) -1 (fxshr packed 14)) dp))
+               (aend (if has-col (if (fx< packed 0) 0 (fxand packed 16383)) hend)))
+          (if (fx< port 0)
+            (url-parse-slow raw n)
+            (let* ((has-slash (and (fx< aend n) (fx= (byte raw aend) 47)))
+                   (dbl-slash (and has-slash (fx< (fx+ aend 1) n) (fx= (byte raw (fx+ aend 1)) 47))))
+              (if dbl-slash
+                (url-parse-slow raw n)
+                (let ((pend (if has-slash (fast-scan-path raw (fx+ aend 1) n (fx+ aend 1)) aend)))
+                  (if (fx< pend 0)
+                    (url-parse-slow raw n)
+                    (let* ((has-q (and (fx< pend n) (fx= (byte raw pend) 63)))
+                           (nf (if has-q (fast-scan-query raw (fx+ pend 1) n) pend)))
+                      (if (or (fx< nf 0)
+                              (and (fx< nf n)
+                                   (or (not (fx= (byte raw nf) 35))
+                                       (not (visible-no-bs-loop raw (fx+ nf 1) n)))))
+                        (url-parse-slow raw n)
+                        (let* ((host (sub raw astart hend))
+                               (path (if has-slash (sub raw aend pend) "/"))
+                               (query (if has-q (sub raw (fx+ pend 1) nf) ""))
+                               (target (cond
+                                         (has-slash (if has-q (sub raw aend nf) path))
+                                         (has-q (cat "/" (sub raw pend nf)))
+                                         (t "/")))
+                               (same-orig (or (not has-col) (not (fx= port dp))))
+                               (origin (cond
+                                         ((fx= port dp) (sub raw 0 hend))
+                                         (t (sub raw 0 aend))))
+                               (canon (cond
+                                        ((and same-orig has-slash (fx= nf n)) raw)
+                                        ((and same-orig has-slash) (sub raw 0 nf))
+                                        (t (cat origin target)))))
+                          (if (fx> (len canon) 8192)
+                            (res/Err "ERR_ARG: canonical url exceeds 8192 B")
+                            (res/Ok (make-parsedurl scheme sbit host 1 nil port
+                                                    path query target origin canon)))))))))))))))
+
+  ;; General fallback URL parser handling all schemes, IPv4/IPv6 literals, uppercase normalization,
+  ;; special-use names, trailing dots, and exact error precedence.
+  (def- url-parse-slow ((raw str) (n i64)) -> (res/Result ParsedUrl str)
+    (let ((nf (scan-url-visible-find-hash raw 0 n -1)))
+      (if (fx= nf -2)
+        (res/Err "ERR_ARG: invalid url bytes")
+        (let ((col (find-byte raw 0 nf 58)))
+          (if (or (fx<= col 0) (fx> (fx+ col 3) nf)
+                  (not (fx= (byte raw (fx+ col 1)) 47))
+                  (not (fx= (byte raw (fx+ col 2)) 47)))
+            (res/Err "ERR_ARG: missing scheme://")
+            (let* ((sm (match-scheme-range raw col))
+                   (scheme (car sm))
+                   (sbit (cdr sm)))
+              (if (fx= sbit 0)
+                (res/Err "ERR_ARG: unsupported scheme")
+                (let* ((astart (fx+ col 3))
+                       (aend (find-auth-end raw astart nf))
+                       (dp (scheme-bit-default-port sbit))
+                       (ar (parse-authority-range raw astart aend dp)))
+                  (if (res/err-p ar)
+                    (res/Err (res/err-err ar))
+                    (let ((av (res/ok-val ar)))
+                      (finish-url-parse raw aend nf scheme sbit dp
+                                        (car av) (car (cdr av)) (cdr (cdr av)))))))))))))
 
   ;; Parse and canonicalize a Section 5.1 URL.
   ;; Returns ERR_ARG on syntax errors, ERR_RIGHTS on special-use names, ERR_NOSYS on wss/alnr.
@@ -720,40 +1056,13 @@
     (let ((n (len raw)))
       (cond
         ((or (fx= n 0) (fx> n 8192)) (res/Err "ERR_ARG: url length out of bounds"))
-        ((not (visible-no-bs-loop raw 0 n)) (res/Err "ERR_ARG: invalid url bytes"))
-        (t
-         (let* ((hash (find-byte raw 0 n 35))
-                (nofrag (if (fx< hash 0) raw (sub raw 0 hash)))
-                (nf (len nofrag))
-                (col (find-byte nofrag 0 nf 58)))
-           (if (or (fx<= col 0) (fx> (fx+ col 3) nf)
-                   (not (fx= (byte nofrag (fx+ col 1)) 47))
-                   (not (fx= (byte nofrag (fx+ col 2)) 47)))
-             (res/Err "ERR_ARG: missing scheme://")
-             (let* ((scheme (ascii-to-lower (sub nofrag 0 col)))
-                    (sbit (os-net-scheme-bit scheme)))
-               (if (fx= sbit 0)
-                 (res/Err "ERR_ARG: unsupported scheme")
-                 (parse-after-scheme nofrag (fx+ col 3) nf scheme sbit)))))))))
-
-  ;; Parse authority and path/query after "scheme://" at astart. wss and alnr are parsed fully (so a
-  ;; malformed, oversized-canonical, or special-use URL keeps its ERR_ARG / ERR_RIGHTS) and only then
-  ;; refused with ERR_NOSYS. Canonical serialization must also fit 8,192 B so parse is idempotent.
-  (def- parse-after-scheme ((nofrag str) (astart i64) (nf i64) (scheme str) (sbit i64))
-    -> (res/Result ParsedUrl str)
-    (let* ((aend (find-auth-end nofrag astart nf))
-           (ar (parse-authority (sub nofrag astart aend) scheme)))
-      (if (res/err-p ar)
-        (res/Err (res/err-err ar))
-        (let ((pqr (parse-path-query (sub nofrag aend nf))))
-          (if (res/err-p pqr)
-            (res/Err (res/err-err pqr))
-            (let* ((av (res/ok-val ar))
-                   (pqv (res/ok-val pqr))
-                   (pu (build-parsed-url scheme sbit (car av) (car (cdr av))
-                                         (cdr (cdr av)) (car pqv) (cdr pqv))))
-              (cond
-                ((fx> (len (parsedurl-canonical pu)) 8192)
-                 (res/Err "ERR_ARG: canonical url exceeds 8192 B"))
-                ((or (fx= sbit 2) (fx= sbit 4)) (res/Err "ERR_NOSYS: scheme deferred in v1"))
-                (t (res/Ok pu))))))))))
+        ((and (fx>= n 8) (fx= (byte raw 0) 104) (fx= (byte raw 1) 116)
+              (fx= (byte raw 2) 116) (fx= (byte raw 3) 112))
+         (cond
+           ((and (fx= (byte raw 4) 115) (fx= (byte raw 5) 58)
+                 (fx= (byte raw 6) 47) (fx= (byte raw 7) 47))
+            (url-parse-fast-http raw n "https" 1 443 8))
+           ((and (fx= (byte raw 4) 58) (fx= (byte raw 5) 47) (fx= (byte raw 6) 47))
+            (url-parse-fast-http raw n "http" 8 80 7))
+           (t (url-parse-slow raw n))))
+        (t (url-parse-slow raw n))))))
