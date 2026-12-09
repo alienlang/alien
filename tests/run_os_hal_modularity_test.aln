@@ -202,11 +202,10 @@
 
 
 ;; Implementation status, separate from profile and board selection: every module row or artifact that is not on
-;; disk yet, with its owning track (os_hal_leaf waits for the Typed Alien-S intrinsics of D4a). A missing file
-;; that is not listed here fails, and so does a listed one that exists: the owning track removes its line in the
-;; commit that lands the file.
+;; disk yet, with its owning track. A missing file that is not listed here fails, and so does a listed one that
+;; exists: the owning track removes its line in the commit that lands the file.
 (def- hal-pending () -> (list any)
-  '(("os_hal_leaf" "ahal-2a") ("os_hal_stage1" "ahal-8") ("os_hal_flash" "ahal-2b")
+  '(("os_hal_stage1" "ahal-8") ("os_hal_flash" "ahal-2b")
     ("os_hal_flash_ro" "ahal-2b") ("os_time" "ahal-4a")
     ("os_time_auth" "ahal-4b") ("os_rng" "ahal-4b") ("os_power" "ahal-4a") ("os_power_xn" "ahal-4b")
     ("os_hal_pci" "ahal-5") ("os_hal_iommu" "ahal-5")
