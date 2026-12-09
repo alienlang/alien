@@ -30,6 +30,9 @@ public final class AlienDBBridgeEmitter: @unchecked Sendable {
     /// Bridge identifier byte limit (rejects 65-to-120-byte standalone SDK names).
     public static let maxStoreIdBytes = 64
 
+    /// Maximum coalesced hint entries retained in memory.
+    public static let maxCoalescedEntries = 256
+
     private struct HintKey: Hashable {
         let storeId: String
         let queryTag: String
@@ -45,11 +48,20 @@ public final class AlienDBBridgeEmitter: @unchecked Sendable {
 
     public init() {}
 
-    /// Validate a bridge store-id or query-tag using both Swift bounds and C adm_bridge_validate_store_id.
+    /// Validate a bridge store-id: strict database-name charset [A-Za-z0-9_-] (1..64 bytes) plus C validator.
     public static func validateStoreId(_ storeId: String) throws {
         let utf8 = Array(storeId.utf8)
         guard !utf8.isEmpty && utf8.count <= maxStoreIdBytes else {
             throw AlienDBError.invalidBridgeStoreId(storeId)
+        }
+        for b in utf8 {
+            let ok = (b >= 48 && b <= 57)
+                || (b >= 65 && b <= 90)
+                || (b >= 97 && b <= 122)
+                || b == 45 || b == 95
+            if !ok {
+                throw AlienDBError.invalidBridgeStoreId(storeId)
+            }
         }
         let rc: Int32 = storeId.withCString { cStr in
             adm_bridge_validate_store_id(cStr)
@@ -138,6 +150,11 @@ public final class AlienDBBridgeEmitter: @unchecked Sendable {
         let prev = coalesced[key] ?? 0
         let shouldDeliver: Bool
         if hint.generation >= prev {
+            if coalesced[key] == nil && coalesced.count >= Self.maxCoalescedEntries {
+                if let oldest = coalesced.min(by: { $0.value < $1.value })?.key {
+                    coalesced.removeValue(forKey: oldest)
+                }
+            }
             coalesced[key] = hint.generation
             shouldDeliver = true
         } else {
