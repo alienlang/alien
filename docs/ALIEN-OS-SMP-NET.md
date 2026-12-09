@@ -22,15 +22,13 @@ Requirements: `cc`, `as`, `ld`, `build/alien-compiler`, `build/alien-ir-verify` 
 
 ## 1. Components
 
-| Path | Role |
-|---|---|
-| `net_emit.aln` | Typed Alien-S leaves and their emitter. The leaves are the virtio-net driver, the network stack and services, the scheduler core and the LAPIC timer, IPI and TLB shootdown protocol. The emitter writes the x86-64 leaf blob at the compiler's checked text VMA (`0x4000c0`), an assembler wrapper exporting each leaf, and x86-64 and AArch64 MIR dumps. |
-| `build_smp_net.aln` | Build driver. It unlinks every earlier output before emitting, then gates the build on `alien-ir-verify --strict-unpriv` (45/45 x86-64 and 45/45 AArch64 leaf functions, the same 45 names in both dumps) and exact `.globl` export parity (21 wrapper exports, each aliasing into the blob and verified in both dumps) before it links any guest; `--check-mir WORK [VERIFIER]` re-runs only that gate. |
-| `net_c.c` | Bare-metal C twin of every exported leaf (`gcc -O3 -mgeneral-regs-only`), with the same layouts and checks, including the hardened S1 capability rules (retired objects never resurrect, epochs saturate to `-1` instead of wrapping, non-positive epochs never authorize) and modulo-2^64 unsigned cursor arithmetic; a failed check traps with `ud2` |
-| `smp_entry.S` | Xen PVH 32-bit entry, kernel page tables and long mode, the real-mode AP trampoline linked at `0x8000`, uniform 22-quadword trap frame stubs with `SWAPGS`, and the Ring-3 domain code |
-| `smp_kernel.c` | Freestanding platform glue: per-CPU GDT, TSS and IST stacks, `IA32_GS_BASE`, xAPIC setup, AP bring-up, per-domain page tables, scheduler and shootdown orchestration, the serial shell |
-| `kvm_smp_net.c`, `vmm_vnet.h`, `vmm_wire.h`, `wire_frames.h`, `vnet_unit_test.c` | Rootless VMM: 64 MiB RAM, 1 to 4 vCPU threads on the in-kernel irqchip, line-buffered COM1, ACPI-style poweroff, the VirtIO 1.2 network device (`vmm_vnet.h` plus its host unit test `vnet_unit_test.c`) and the scripted wire client |
-| `net_linux.c`, `leaf_bench.c`, `leaf_security_test.c` | Linux socket baselines, the direct-call leaf benchmark and the negative security parity probe of both twins |
+- **`net_emit.aln`:** Typed Alien-S leaves and their emitter. The leaves are the virtio-net driver, the network stack and services, the scheduler core and the LAPIC timer, IPI and TLB shootdown protocol. The emitter writes the x86-64 leaf blob at the compiler's checked text VMA (`0x4000c0`), an assembler wrapper exporting each leaf, and x86-64 and AArch64 MIR dumps.
+- **`build_smp_net.aln`:** Build driver. It unlinks every earlier output before emitting, then gates the build on `alien-ir-verify --strict-unpriv` (45/45 x86-64 and 45/45 AArch64 leaf functions, the same 45 names in both dumps) and exact `.globl` export parity (21 wrapper exports, each aliasing into the blob and verified in both dumps) before it links any guest; `--check-mir WORK [VERIFIER]` re-runs only that gate.
+- **`net_c.c`:** Bare-metal C twin of every exported leaf (`gcc -O3 -mgeneral-regs-only`), with the same layouts and checks, including the hardened S1 capability rules (retired objects never resurrect, epochs saturate to `-1` instead of wrapping, non-positive epochs never authorize) and modulo-2^64 unsigned cursor arithmetic; a failed check traps with `ud2`
+- **`smp_entry.S`:** Xen PVH 32-bit entry, kernel page tables and long mode, the real-mode AP trampoline linked at `0x8000`, uniform 22-quadword trap frame stubs with `SWAPGS`, and the Ring-3 domain code
+- **`smp_kernel.c`:** Freestanding platform glue: per-CPU GDT, TSS and IST stacks, `IA32_GS_BASE`, xAPIC setup, AP bring-up, per-domain page tables, scheduler and shootdown orchestration, the serial shell
+- **`kvm_smp_net.c`, `vmm_vnet.h`, `vmm_wire.h`, `wire_frames.h`, `vnet_unit_test.c`:** Rootless VMM: 64 MiB RAM, 1 to 4 vCPU threads on the in-kernel irqchip, line-buffered COM1, ACPI-style poweroff, the VirtIO 1.2 network device (`vmm_vnet.h` plus its host unit test `vnet_unit_test.c`) and the scripted wire client
+- **`net_linux.c`, `leaf_bench.c`, `leaf_security_test.c`:** Linux socket baselines, the direct-call leaf benchmark and the negative security parity probe of both twins
 
 The guest links the same entry stubs and glue twice, once against the Alien-S blob (`smpnet-aos.elf`) and once against the C twin (`smpnet-c.elf`); only the leaf implementation differs.
 
@@ -129,13 +127,41 @@ SMP_NET_CPU_BASE=24 taskset -c 24-27 build/alien-run --lib-dir lib bench/alien_o
 <details>
 <summary>Full network matrix: AlienOS vs C -O3 (poll & doorbell modes)</summary>
 
-| Workload (median RTT, us) | AlienOS poll | C -O3 poll | Alien-S/C (wins) | AlienOS doorbell | C -O3 doorbell | Alien-S/C (wins) |
-|---|---:|---:|---:|---:|---:|---:|
-| UDP echo, 64 B | 10.66 | 10.70 | 1.008 (11/31) | 22.83 | 22.79 | 0.997 (16/31) |
-| RPC add | 11.60 | 11.51 | 1.003 (12/31) | 23.09 | 23.20 | 0.991 (18/31) |
-| HTTP/1.0 GET | 11.68 | 11.59 | 0.997 (16/31) | 23.31 | 23.36 | 0.998 (16/31) |
-| UDP echo, 1472 B | 14.91 | 14.88 | 1.002 (15/31) | 26.54 | 26.38 | 1.003 (13/31) |
-| Throughput, 64 B, 32 in flight (kpps, higher is better) | 358.5 | 356.6 | 1.002 (17/31) | 203.5 | 205.0 | 0.988 (11/31) |
+- **UDP echo, 64 B:**
+  - **AlienOS poll:** 10.66
+  - **C -O3 poll:** 10.70
+  - **Alien-S/C (wins):** 1.008 (11/31)
+  - **AlienOS doorbell:** 22.83
+  - **C -O3 doorbell:** 22.79
+  - **Alien-S/C (wins):** 0.997 (16/31)
+- **RPC add:**
+  - **AlienOS poll:** 11.60
+  - **C -O3 poll:** 11.51
+  - **Alien-S/C (wins):** 1.003 (12/31)
+  - **AlienOS doorbell:** 23.09
+  - **C -O3 doorbell:** 23.20
+  - **Alien-S/C (wins):** 0.991 (18/31)
+- **HTTP/1.0 GET:**
+  - **AlienOS poll:** 11.68
+  - **C -O3 poll:** 11.59
+  - **Alien-S/C (wins):** 0.997 (16/31)
+  - **AlienOS doorbell:** 23.31
+  - **C -O3 doorbell:** 23.36
+  - **Alien-S/C (wins):** 0.998 (16/31)
+- **UDP echo, 1472 B:**
+  - **AlienOS poll:** 14.91
+  - **C -O3 poll:** 14.88
+  - **Alien-S/C (wins):** 1.002 (15/31)
+  - **AlienOS doorbell:** 26.54
+  - **C -O3 doorbell:** 26.38
+  - **Alien-S/C (wins):** 1.003 (13/31)
+- **Throughput, 64 B, 32 in flight (kpps, higher is better):**
+  - **AlienOS poll:** 358.5
+  - **C -O3 poll:** 356.6
+  - **Alien-S/C (wins):** 1.002 (17/31)
+  - **AlienOS doorbell:** 203.5
+  - **C -O3 doorbell:** 205.0
+  - **Alien-S/C (wins):** 0.988 (11/31)
 
 </details>
 
@@ -149,13 +175,31 @@ SMP_NET_CPU_BASE=24 taskset -c 24-27 build/alien-run --lib-dir lib bench/alien_o
 <details>
 <summary>Full AlienOS vs Linux baseline table</summary>
 
-| Workload (median RTT, us) | AlienOS poll | Linux UDP loopback | Linux Unix socketpair | Linux Unix, spinning server |
-|---|---:|---:|---:|---:|
-| UDP echo, 64 B | 10.66 | 18.98 | 15.68 | **8.75** |
-| RPC add | 11.60 | 19.13 | 15.89 | **9.33** |
-| HTTP/1.0 GET | 11.68 | 19.20 | 16.08 | **9.45** |
-| UDP echo, 1472 B | 14.91 | 19.51 | 16.51 | **9.93** |
-| Throughput, 64 B (kpps) | 358.5 | 197.0 | **469.2** | 460.8 |
+- **UDP echo, 64 B:**
+  - **AlienOS poll:** 10.66
+  - **Linux UDP loopback:** 18.98
+  - **Linux Unix socketpair:** 15.68
+  - **Linux Unix, spinning server:** **8.75**
+- **RPC add:**
+  - **AlienOS poll:** 11.60
+  - **Linux UDP loopback:** 19.13
+  - **Linux Unix socketpair:** 15.89
+  - **Linux Unix, spinning server:** **9.33**
+- **HTTP/1.0 GET:**
+  - **AlienOS poll:** 11.68
+  - **Linux UDP loopback:** 19.20
+  - **Linux Unix socketpair:** 16.08
+  - **Linux Unix, spinning server:** **9.45**
+- **UDP echo, 1472 B:**
+  - **AlienOS poll:** 14.91
+  - **Linux UDP loopback:** 19.51
+  - **Linux Unix socketpair:** 16.51
+  - **Linux Unix, spinning server:** **9.93**
+- **Throughput, 64 B (kpps):**
+  - **AlienOS poll:** 358.5
+  - **Linux UDP loopback:** 197.0
+  - **Linux Unix socketpair:** **469.2**
+  - **Linux Unix, spinning server:** 460.8
 
 </details>
 
@@ -170,31 +214,64 @@ The committed capture predates the hardened C twin (section 7). Against the hard
 <details>
 <summary>Paired Alien-S/C medians against the previous and the hardened C twin (uncommitted local runs: CPU 24, 31 rounds, median of 3 runs)</summary>
 
-| Leaf path | Previous twin | Hardened twin |
-|---|---:|---:|
-| `sched_tick` (7 runnable domains) | 0.905 | 0.930 |
-| UDP echo, 1472 B | 0.856 | 0.872 |
-| HTTP/1.0 GET | 0.879 | 0.889 |
-| UDP echo, 64 B | 0.991 | 0.986 |
-| RPC add | 0.982 | 0.982 |
-| ARP reply | 0.973 | 0.963 |
-| UDP echo, 64 B, 32 frames per poll | 0.953 | 0.937 |
-| **Geomean** | **0.933** | **0.936** |
+- **`sched_tick` (7 runnable domains):**
+  - **Previous twin:** 0.905
+  - **Hardened twin:** 0.930
+- **UDP echo, 1472 B:**
+  - **Previous twin:** 0.856
+  - **Hardened twin:** 0.872
+- **HTTP/1.0 GET:**
+  - **Previous twin:** 0.879
+  - **Hardened twin:** 0.889
+- **UDP echo, 64 B:**
+  - **Previous twin:** 0.991
+  - **Hardened twin:** 0.986
+- **RPC add:**
+  - **Previous twin:** 0.982
+  - **Hardened twin:** 0.982
+- **ARP reply:**
+  - **Previous twin:** 0.973
+  - **Hardened twin:** 0.963
+- **UDP echo, 64 B, 32 frames per poll:**
+  - **Previous twin:** 0.953
+  - **Hardened twin:** 0.937
+- **Geomean:**
+  - **Previous twin:** **0.933**
+  - **Hardened twin:** **0.936**
 
 </details>
 
 <details>
 <summary>Full 7-workload direct-call leaf table</summary>
 
-| Leaf path (cycles per frame or tick) | Alien-S | C -O3 | Alien-S/C (Alien-S wins) |
-|---|---:|---:|---:|
-| `sched_tick` (7 runnable domains) | **65.41** | 70.78 | 0.923 (31/31) |
-| UDP echo, 1472 B | **510.38** | 592.57 | 0.861 (31/31) |
-| HTTP/1.0 GET | **168.38** | 193.12 | 0.870 (31/31) |
-| UDP echo, 64 B | **151.70** | 155.42 | 0.977 (28/31) |
-| RPC add | **150.26** | 154.67 | 0.975 (28/31) |
-| ARP reply | **109.30** | 110.81 | 0.987 (24/31) |
-| UDP echo, 64 B, 32 frames per poll | **52.58** | 55.65 | 0.945 (30/31) |
+- **`sched_tick` (7 runnable domains):**
+  - **Alien-S:** **65.41**
+  - **C -O3:** 70.78
+  - **Alien-S/C (Alien-S wins):** 0.923 (31/31)
+- **UDP echo, 1472 B:**
+  - **Alien-S:** **510.38**
+  - **C -O3:** 592.57
+  - **Alien-S/C (Alien-S wins):** 0.861 (31/31)
+- **HTTP/1.0 GET:**
+  - **Alien-S:** **168.38**
+  - **C -O3:** 193.12
+  - **Alien-S/C (Alien-S wins):** 0.870 (31/31)
+- **UDP echo, 64 B:**
+  - **Alien-S:** **151.70**
+  - **C -O3:** 155.42
+  - **Alien-S/C (Alien-S wins):** 0.977 (28/31)
+- **RPC add:**
+  - **Alien-S:** **150.26**
+  - **C -O3:** 154.67
+  - **Alien-S/C (Alien-S wins):** 0.975 (28/31)
+- **ARP reply:**
+  - **Alien-S:** **109.30**
+  - **C -O3:** 110.81
+  - **Alien-S/C (Alien-S wins):** 0.987 (24/31)
+- **UDP echo, 64 B, 32 frames per poll:**
+  - **Alien-S:** **52.58**
+  - **C -O3:** 55.65
+  - **Alien-S/C (Alien-S wins):** 0.945 (30/31)
 
 </details>
 
@@ -222,14 +299,30 @@ Key optimizations include shared hot-path changes, x86-64 leaf codegen improveme
 <details>
 <summary>Full SMP scheduling and shootdown matrix</summary>
 
-| Metric | Alien-S | C -O3 | Alien-S/C (Alien-S wins) |
-|---|---:|---:|---:|
-| Domain work, 1 vCPU (M increments/s) | **376.1** | 370.6 | 1.026 (20/31) |
-| Domain work, 2 vCPUs (M increments/s) | 792.7 | **824.9** | 0.971 (14/31) |
-| Domain work, 4 vCPUs (M increments/s) | 1,653.6 | **1,675.2** | 0.992 (15/31) |
-| Timer tick, 1 vCPU (cycles, glue + leaf + EOI) | 10,211 | **10,020** | 1.015 (7/31) |
-| TLB shootdown, 2 vCPUs, 1 target (us) | **24.86** | 24.93 | 0.994 (19/31) |
-| TLB shootdown, 4 vCPUs, 3 targets (us) | 28.38 | **28.29** | 1.006 (13/31) |
+- **Domain work, 1 vCPU (M increments/s):**
+  - **Alien-S:** **376.1**
+  - **C -O3:** 370.6
+  - **Alien-S/C (Alien-S wins):** 1.026 (20/31)
+- **Domain work, 2 vCPUs (M increments/s):**
+  - **Alien-S:** 792.7
+  - **C -O3:** **824.9**
+  - **Alien-S/C (Alien-S wins):** 0.971 (14/31)
+- **Domain work, 4 vCPUs (M increments/s):**
+  - **Alien-S:** 1,653.6
+  - **C -O3:** **1,675.2**
+  - **Alien-S/C (Alien-S wins):** 0.992 (15/31)
+- **Timer tick, 1 vCPU (cycles, glue + leaf + EOI):**
+  - **Alien-S:** 10,211
+  - **C -O3:** **10,020**
+  - **Alien-S/C (Alien-S wins):** 1.015 (7/31)
+- **TLB shootdown, 2 vCPUs, 1 target (us):**
+  - **Alien-S:** **24.86**
+  - **C -O3:** 24.93
+  - **Alien-S/C (Alien-S wins):** 0.994 (19/31)
+- **TLB shootdown, 4 vCPUs, 3 targets (us):**
+  - **Alien-S:** 28.38
+  - **C -O3:** **28.29**
+  - **Alien-S/C (Alien-S wins):** 1.006 (13/31)
 
 </details>
 

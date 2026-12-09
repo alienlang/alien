@@ -1,6 +1,6 @@
 # AlienOS Boot, Packages & Keystore: Signed App Bundles, Measured & Verified Boot, Atomic A/B Updates, Hardware-Sealed Keys & Declarative `os_init`
 
-- **Status**: approved (v1.20, maintainer-after-escalation per `docs/DESIGN-REVIEW.md`; the crypto owner approved CS-1..CS-9, which gated bpk-2/bpk-4): escalated after Round 19 under the Design Review Guide, with the maintainer's Option B rescope applied and the remaining non-core findings deferred to the wave plan of Section 13. v1.20 proposes resolutions for every Round 19 finding (Section 0.20) on top of the Round 18 to Round 9 resolutions (Sections 0.19 to 0.10). With the coordinating owner's approval v1 is a deliberately narrow, provable core: release-listed signed `AOSA1` system bundles, measured and verified boot, atomic A/B updates with anti-rollback, trust-anchor rotation committed by Stage 1 under the ceremony writer, a device-bound TPM keystore (`KC-DEVICE`: the kernel-internal AlienFS `AOSK` KEKs) and the declarative `os_init` supervisor. Dynamic install of store-signed apps, recovery-hosted service tooling, user-factor keys and lock/unlock, app-facing key operations, consent-gated grants, writable `T3-Wasm` persistence, the `T1-Enc` DICE keystore, owner features, schema-changing system releases with trial snapshots, store identity migration and OTP anchor rotation move to dedicated post-v1 amendments (Section 13), and native-backend network updates wait for AlienNet's native TCP. It aligns with the AlienNet v20.0, Desktop Shell v1.65 and HW-HAL v1.18 drafts and the ratified domain-id partition. Sections 0.20 to 0.10 map the latest eleven rounds' findings; the maps of Rounds 0 to 8 are recorded in this file's history (v1.1 to v1.9), and the normative sections are authoritative. Tracks `bpk-1` and `bpk-2` are implemented: the 24 decision roots (`lib/os_boot_access.aln`), `B0..B22`, the Appendix D witnesses and the Appendix C pin certificate are machine-checked by `make verify-alienboot` (Section 3.4), and the codecs, the streaming `BlobRef` verifier, `SIG-HYBRID-1`, the boot KDF, the `os_init` policy checks and `alien-pkg` pass every Appendix C vector they own in `tests/run_os_bpk_codec_test.aln` (also run by `make verify-alienboot`); of track `bpk-3`, the `AOSC` layer of `lib/os_boot_ctl.aln` (the record codec, scan and selection table, `BCB-RESET`, the publication ledgers, the step 7 and W1/W3/C2/C5 transitions and the sans-I/O dual-mirror plans; its `BootBackend` wrappers and `FloorPort` floor sequencing are pending) is implemented, with the `AOSC` subset of Section 12 item 4 in `tests/run_os_vboot_test.aln` (Appendix C items 10 and 18, crash cuts on a simulated medium; the fault-injection fixture shared with AlienFS is pending); nothing else is implemented yet, and every number marked as a target is a design target until measured by the tracks of Section 13.
+- **Status**: approved (v1.20, maintainer-after-escalation per `docs/DESIGN-REVIEW.md`; the crypto owner approved CS-1..CS-9, which gated bpk-2/bpk-4): escalated after Round 19 under the Design Review Guide, with the maintainer's Option B rescope applied and the remaining non-core findings deferred to the wave plan of Section 13. v1.20 proposes resolutions for every Round 19 finding (Section 0.20) on top of the Round 18 to Round 9 resolutions (Sections 0.19 to 0.10). With the coordinating owner's approval v1 is a deliberately narrow, provable core: release-listed signed `AOSA1` system bundles, measured and verified boot, atomic A/B updates with anti-rollback, trust-anchor rotation committed by Stage 1 under the ceremony writer, a device-bound TPM keystore (`KC-DEVICE`: the kernel-internal AlienFS `AOSK` KEKs) and the declarative `os_init` supervisor. Dynamic install of store-signed apps, recovery-hosted service tooling, user-factor keys and lock/unlock, app-facing key operations, consent-gated grants, writable `T3-Wasm` persistence, the `T1-Enc` DICE keystore, owner features, schema-changing system releases with trial snapshots, store identity migration and OTP anchor rotation move to dedicated post-v1 amendments (Section 13), and native-backend network updates wait for AlienNet's native TCP. It aligns with the AlienNet v20.0, Desktop Shell v1.65 and HW-HAL v1.18 drafts and the ratified domain-id partition. Sections 0.20 to 0.10 map the latest eleven rounds' findings; the maps of Rounds 0 to 8 are recorded in this file's history (v1.1 to v1.9), and the normative sections are authoritative. Tracks `bpk-1` and `bpk-2` are implemented: the 24 decision roots (`lib/os_boot_access.aln`), `B0..B22`, the Appendix D witnesses and the Appendix C pin certificate are machine-checked by `make verify-alienboot` (Section 3.4), and the codecs, the streaming `BlobRef` verifier, `SIG-HYBRID-1`, the boot KDF, the `os_init` policy checks and `alien-pkg` pass every Appendix C vector they own in `tests/run_os_bpk_codec_test.aln` (also run by `make verify-alienboot`); of track `bpk-3`, `lib/os_boot_ctl.aln` (the `AOSC` record codec, scan and selection table, `BCB-RESET`, the publication ledgers, the step 7 and W1/W3/C2/C5 transitions, the sans-I/O dual-mirror plans, the `BootBackend` execution wrappers, `FloorPort` floor sequencing and the anchor-copy planner), `lib/os_keystore_be.aln` and `lib/os_keystore_sim.aln` are implemented and checked by `tests/run_os_vboot_test.aln` (Appendix C items 10 and 18, crash cuts on a simulated medium, the shared AlienFS `SimMedia` NOR fault-injection fixture, `FloorPort`, the anchor-copy planner, and the Section 6.6 writer table; the TPM marshalling/Stage 1 modules, Stage 1 driver and kernel commit service remain pending); nothing else is implemented yet, and every number marked as a target is a design target until measured by the tracks of Section 13.
 - **Scope**: The trust and lifecycle layer of AlienOS across the 4 architectural tiers and their v1 deployable profiles (`T0` embedded-min, `T1` embedded-io, `T2` server-hw, `T3-Wasm` desktop-wasm, `T3-HW` desktop-hw; `T1-Enc` and `T1-TLS` are deferred, Section 1.4):
   1. **Signed Alien App Bundles (`AOSA1`)**: declarative, script-free, content-addressed bundles whose payload is a set of AlienFS `BlobRef` Merkle trees; in v1 every bundle is release-listed, authorized by the release signature and holding exactly the boot-certified rows of its domain (dynamic install of store-signed apps is a post-v1 amendment).
   2. **Measured & Verified Boot**: a hybrid post-quantum signature chain (`Ed25519` AND `ML-DSA-65`) from an authenticated Stage 1 through the kernel and `os_init`, binding the AlienFS (`AOSP1`, `AOSBS1`), AlienNet (`AOSN1`), `os_init` (`AOSI1`), desktop (`AOSD1`), HW-HAL (`AOSH1`) and bundle (`AOSA1`) digests into one signed release manifest (`AOSU1`) and one measurement chain (`AOSV1`).
@@ -317,7 +317,7 @@ Round 9 reviewer finding ids: `X9-` (1 CRITICAL, 7 HIGH, 13 MEDIUM, 5 LOW), `Y9-
 - **`lib/os_boot_sig.aln`** (`<= 600` LOC): hybrid statement verification. Imports `result`, `os_boot_codec`, read-only `crypto` (`ed25519-verify`, `ed25519-point-status`) and `crypto_mldsa` (`mldsa-expand-pk`, `mldsa-verify-expanded`) (co-sign item CS-1).
 - **`lib/os_boot_kdf.aln`** (`<= 300` LOC): the Stage 1 key-derivation facade that reproduces `crypto_safe` `derive-subkey` byte for byte through read-only `crypto` `hkdf-sha256`, so Stage 1 never links `crypto_safe` (CS-3; a crypto-owned facade may replace it).
 - **`lib/os_boot_policy.aln`** (`<= 900` LOC, runtime-compatible pure leaf): canonical `AOSI1` decode and validation (Section 9.1) and the policy-join checks of Section 5.3, linked into the kernel on every profile that boots a policy at run time and into host tooling; `T0`'s compiled policy passes the same checks at build time, and its digest is checked at boot. Imports `result`, `os_sys`, `os_boot_codec`; zero crypto.
-- **`lib/os_boot_ctl.aln`** (`<= 1,400` LOC): the self-contained `AOSC` codec, dual-mirror protocol, `BCB-RESET`, the A/B wrappers and floor sequencing over a `BootBackend` (the `read-slice`/`write-slice`/`erase-block`/`is-range-blank`/`flush`/geometry subset of AlienFS `FsBackend`) and an injected `FloorPort` (two function values, `floor-read` and `floor-step`: bound to `os_keystore_be` in Stage 1 and to the keystore broker on TPM profiles, and a read-only port over the handoff floors whose `floor-step` returns `ERR_NOSYS` on profiles without a keystore). Imports `result`, `os_sys`, `os_boot_access`; no `os_keystore*` module.
+- **`lib/os_boot_ctl.aln`** (`<= 1,400` LOC): the self-contained `AOSC` codec, dual-mirror protocol, `BCB-RESET`, the A/B wrappers and floor sequencing over a `BootBackend` (the `read-slice`/`write-slice`/`erase-block`/`is-range-blank`/`flush`/geometry subset of AlienFS `FsBackend`) and an injected `FloorPort` (three function values, `floor-claim` for a fresh per-step target-bound live claim, `floor-read` and `floor-step`: bound to `os_keystore_be` in Stage 1 and to the keystore broker on TPM profiles, and a read-only port over the handoff floors whose `floor-step` returns `ERR_NOSYS` on profiles without a keystore). Imports `result`, `os_sys`, `os_boot_access`; no `os_keystore*` module.
 - **`lib/os_keystore_be.aln`** (`<= 1,200` LOC): the backend trait (`be-*`) over the HW-HAL RNG, OTP, TPM transport and RPMB layers, bound to `os_hal_tpm` and `os_hal_otp` in Stage 1 and to the `os_hal_rot_drv` adapters at runtime. Imports `result`, `os_sys` (error tokens only in Stage 1).
 - **`lib/os_keystore_sim.aln`** (`<= 900` LOC, test-only): deterministic fault-injecting simulator backend that enforces the writer table of Section 6.6; rejected by every non-test profile's link check.
 - **`lib/os_keystore.aln`** (`<= 1,700` LOC): `KeystoreCap` broker, key hierarchy, freshness records and the `AOSK` anchor hook. Imports `result`, `os_sys`, `os_boot_access`, `os_keystore_be`, read-only `crypto_safe`.
@@ -341,12 +341,30 @@ Round 9 reviewer finding ids: `X9-` (1 CRITICAL, 7 HIGH, 13 MEDIUM, 5 LOW), `Y9-
 - **Storage writability** (HW-HAL v1.14): the only v1-writable backends are NVMe, the RAM test backend and hosted `T2`'s host storage; raw flash and VirtIO-Blk are read-only at run time in v1. A profile whose device storage is read-only has no runtime `AOSC` write path and mounts its store read-only, so every system boot on it is restricted (no trial, no C2 or C5, no format, no `AOSK` transition); a TPM profile therefore requires a v1-writable device-store backend.
 - **Per-profile runtime summary** (linked keystore modules, minted keystore capability, floors, rotation and the kernel's commit steps):
 
-| Profile | Keystore modules, `os_fs_crypto` | `KeystoreCap` | Floors | Rotation | Commit steps (C6 is the kernel's RAM record, which `os_init` requests; R0 where a TPM anchor exists) |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `T0`, `T1` | none | none | from the handoff; moved only by tooling | none (embedded epoch-1 set) | C6 only: no runtime `AOSC` write path in v1, every boot restricted (Section 7.4) |
-| hosted `T2`, and native `T2` without a TPM | none | none | none (reported absent) | none (embedded epoch-1 set) | C2, C5, C6 on a v1-writable backend; C6 only (restricted) on a read-only one |
-| `T2` native, `T3-HW` with a TPM (on a v1-writable backend) | linked | `os_init`: `KS-COUNTER` | TPM counters | C3 by Stage 1 | R0, C2, C4, C4r, C5, C6 |
-| `T3-Wasm` | none | none | none | none | none (no `AOSC`) |
+- **`T0`, `T1`:**
+  - **Keystore modules, `os_fs_crypto`:** none
+  - **`KeystoreCap`:** none
+  - **Floors:** from the handoff; moved only by tooling
+  - **Rotation:** none (embedded epoch-1 set)
+  - **Commit steps (C6 is the kernel's RAM record, which `os_init` requests; R0 where a TPM anchor exists):** C6 only: no runtime `AOSC` write path in v1, every boot restricted (Section 7.4)
+- **hosted `T2`, and native `T2` without a TPM:**
+  - **Keystore modules, `os_fs_crypto`:** none
+  - **`KeystoreCap`:** none
+  - **Floors:** none (reported absent)
+  - **Rotation:** none (embedded epoch-1 set)
+  - **Commit steps (C6 is the kernel's RAM record, which `os_init` requests; R0 where a TPM anchor exists):** C2, C5, C6 on a v1-writable backend; C6 only (restricted) on a read-only one
+- **`T2` native, `T3-HW` with a TPM (on a v1-writable backend):**
+  - **Keystore modules, `os_fs_crypto`:** linked
+  - **`KeystoreCap`:** `os_init`: `KS-COUNTER`
+  - **Floors:** TPM counters
+  - **Rotation:** C3 by Stage 1
+  - **Commit steps (C6 is the kernel's RAM record, which `os_init` requests; R0 where a TPM anchor exists):** R0, C2, C4, C4r, C5, C6
+- **`T3-Wasm`:**
+  - **Keystore modules, `os_fs_crypto`:** none
+  - **`KeystoreCap`:** none
+  - **Floors:** none
+  - **Rotation:** none
+  - **Commit steps (C6 is the kernel's RAM record, which `os_init` requests; R0 where a TPM anchor exists):** none (no `AOSC`)
 
 ### 2.3 Hard Import and Authority Rules (`tests/run_os_bpk_modularity_test.aln`)
 
@@ -733,12 +751,18 @@ Stage 1 has three kinds of exit. An **early halt** (in steps 0 to 2) closes the 
 4. **Steering**: read the ceremony request record `AOSCR1` if one exists (a kernel-owned mailbox in the anchors partition, written only by the boot commit service on behalf of recovery or of a console-originated request (v1 has no desktop production of the mailbox, as agreed with the Desktop Shell, SPINE-8, so v1 requests are recovery- or console-originated); it is a proposal only, and the dedicated `FACTORY-RESET` hold of step 5 works without any record); it is a valid proposal only if this boot has a persistent index, the request names this device's `device_id` and the previous durable logical index (a positive `boot_index - 1`; a boot whose `CTR-BOOT` step did not apply leaves no index of its own), so a request is offered in at most one boot and never again whether or not it was performed. Then select the `AOSC` record by the table of Section 7.2, which also says when `BCB-RESET` runs (with the envelope results of step 3) and when the boot is restricted; when a block is `UNKNOWN`, the boot is read-only for `AOSC`: it routes by the other block's `VALID` record if there is one (no `PENDING` slot boots, a `GOOD` slot boots restricted) and otherwise takes only recovery. A system slot is a candidate only if its envelope admits and its `aosu1` equals `AOSC.release_x`.
 5. **Reset resume and ceremonies**: the reset state is decided by this table, before any routing, from the ceremony-only `ResetIntent = (phase, t, g0)` (Section 8.7), the vendor-written `ResetProgress` and the `AOSK` freshness record's `hw.gen`:
 
-   | `ResetIntent` | Other state | Stage 1 action |
-   | :--- | :--- | :--- |
-   | phase `1` | any (recovery trigger and `CTR-BOOT` exhaustion included) | complete phase 1 now, without asking again (it writes only TPM records), then continue with the next row |
-   | phase `2` | `ResetProgress = (t, 2)` and `hw.gen >= g0 + 1` | write the completion fence `ResetIntent = (0, t, g0)` under `W-CEREMONY`, then route ordinarily |
-   | phase `2` | otherwise | a **phase-2 boot** if step 6 chooses a system slot in `MODE-VENDOR`; a recovery or development boot never formats, and the phase stays pending |
-   | phase `0` | any | no reset in progress; `ResetProgress` is ignored |
+   - **phase `1`:**
+     - **Other state:** any (recovery trigger and `CTR-BOOT` exhaustion included)
+     - **Stage 1 action:** complete phase 1 now, without asking again (it writes only TPM records), then continue with the next row
+   - **phase `2`:**
+     - **Other state:** `ResetProgress = (t, 2)` and `hw.gen >= g0 + 1`
+     - **Stage 1 action:** write the completion fence `ResetIntent = (0, t, g0)` under `W-CEREMONY`, then route ordinarily
+   - **phase `2`:**
+     - **Other state:** otherwise
+     - **Stage 1 action:** a **phase-2 boot** if step 6 chooses a system slot in `MODE-VENDOR`; a recovery or development boot never formats, and the phase stays pending
+   - **phase `0`:**
+     - **Other state:** any
+     - **Stage 1 action:** no reset in progress; `ResetProgress` is ignored
 
    Only `W-CEREMONY` can write `ResetIntent`, so no kernel can start, resume or reopen a reset: before the fence a forged `ResetProgress` can only skip a format (the mount then fails, an availability fault) or repeat one, whose genesis is bound to the single successor `g0 -> g0 + 1` (Section 8.6), and after the fence it is ignored. Otherwise, if a valid `AOSCR1` was read, Stage 1 copies it once into an owned buffer and validates it (Appendix B.3: one of `DEV-ENABLE`, `DEV-DISABLE`, `FACTORY-RESET`); it treats the request only as a proposal: on a board with a trusted pre-boot console it shows the canonical action and the full request digest in groups together with an 8-character confirmation code derived from that digest, and performs exactly the action of that buffer under `W-CEREMONY` only if the operator types the code while holding the presence control within a bounded prompt time (default `60 s`, inside the watchdog budget); the code is a human affordance, and the security property is that the executed bytes are the displayed bytes. On a board without such a console only `FACTORY-RESET` is available, through a dedicated 10-second presence hold. A request that is not confirmed is discarded. After a performed ceremony Stage 1 re-reads every record it changed and derives the routing of step 6 from the records as re-read.
 5a. **Rotation commit (C3)** (TPM boards only; Section 4.5 step 5): C3 runs only in an unrestricted boot whose routing verdict, computed before C3 from the same inputs step 6 uses, is the ordinary system path: `CTR-BOOT` not exhausted and its step applied, no physical recovery or development trigger held, `AOSC.flags` bit 0 clear, no phase-2 boot and no reset ceremony in this boot, `bcb_degraded = 0`, `bcb_write_frozen = 0`, both `AOSC` blocks classified with no `UNKNOWN` block, the selected record's `bcb_seq` below `BA-MAX-ID` (so step 7 can publish), and the selected record marking the rotating release's slot `active` and `GOOD`, with that slot's `aosu1` equal to `AOSC.release_x`, root 5 true for it (bootable), and an envelope that admits at effective epoch `e + 1` (step 3). Stage 1 then runs pre-checks (i) to (iii); check (iii) verifies one recovery slot in full as a pre-check only (among the recovery slots whose envelope names `AOSU1.next_recovery`, the one with the higher `(svn, release_seq)`, ties to recovery A; only that slot is tried, and its verdict includes the boot-policy compatibility of Section 7.4 V3, for which Stage 1 compares the recovery release's `aosh1` with the board-map digest pinned in its own board build; a release that changes the board map therefore needs a Stage 1 replacement (Section 6.6) or re-provisioning before a rotation can name it as the next recovery), and `CTR-TRUST-EPOCH` must have a usable step (Section 7.3): its verdict is not reused, and if step 6 later chooses that slot, the selection loop verifies it again into the copy that runs, so a C3 boot performs at most one payload verification more than the loop's bound (`B22`). If all hold, Stage 1 writes `HwAnchor`, reads it back, steps `CTR-TRUST-EPOCH` and reads it back (an unknown outcome of either is a late halt; a halt after the `HwAnchor` write is completed by step 2 of the next boot), reloads the anchor set from the new copy and recomputes steps 3 and 4 under the committed epoch, discarding every epoch-`e` verdict, so no epoch-`e` slot can be chosen after the commit; `c3_state = 1` (committed in this boot). A failed pre-check writes nothing: `c3_state = 3` with the failed check's code, and the boot continues with the rotation uncommitted. Stage 1 finalizes `c3_state` after step 6: a boot in which the rotation is pending, every condition holds except that the rotating slot is still `PENDING`, (i) and (ii) hold, the named recovery slot's envelope admits under the new set at epoch `e + 1` at the final recovery floor, the selected record leaves, after this boot's decrement, the `3` `bcb_seq` values of the publication ledger (this boot's C2, then the C3 boot's decrement and its C2 refresh, Section 7.4 W3), and step 6 chose the rotating slot, reports `c3_state = 2`, a request that the next boot attempt C3 (it guarantees no commit: the next boot re-runs every pre-check); every other boot without a commit reports `0` (or `3` after a failed pre-check). A step 7 publication that fails after a commit leaves C3 committed: the new epoch is in force, and the boot continues restricted by the rules of step 7.
@@ -776,18 +800,36 @@ Stage 1 has three kinds of exit. An **early halt** (in steps 0 to 2) closes the 
 
 - **Writer table** (enforced below the kernel; `MODE-RECOVERY` and `MODE-DEV` hold no writer secret at all; every record is its own TPM index, so field-level rights are index-level rights). Provisioning, performed by Stage 1, writes the initial value of every record through whichever branch the record's policy offers (Stage 1 derives every writer secret, Section 8.2); the table lists every later write. `S_ceremony` never leaves Stage 1:
 
-| Record | `W-CEREMONY` (Stage 1 only) | `W-VENDOR` (vendor-mode kernel) |
-| :--- | :--- | :--- |
-| Lineage, device id, SRK and seed pins, creation evidence, counter bases, provisioned marker | none (write-locked at provisioning, `TPMA_NV_WRITEDEFINE`) | none |
-| `CTR-BOOT` | one step per boot | none |
-| `HwAnchor` | rotation commit C3 (Section 4.5 step 5) | none |
-| `CTR-TRUST-EPOCH` | rotation commit C3 and completing an interrupted commit | none |
-| `ModeRecord` (development flag) | development enable or disable | none |
-| `CTR-SVN`, `CTR-RECOVERY-SVN` | none | floor steps C4, C4r |
-| `CTR-WIPE-EPOCH`, wipe salt | factory reset phase 1 (Stage 1 alone also reads the salt, Section 8.3) | none (never read by the runtime path) |
-| `ResetIntent` (phase, target epoch, start generation) | factory reset phase 1 (start marker, then phase `2`), and the completion fence (phase `0`, written once `ResetProgress = (t, 2)` and `hw.gen >= g0 + 1`, Section 6.2 step 5) | none |
-| `ResetProgress` (target epoch, formatter step) | none | formatter milestones, step `2` after the verified reformat |
-| `AOSK` freshness record | none | transitions, including the formatter's genesis transition (Section 8.6) |
+- **Lineage, device id, SRK and seed pins, creation evidence, counter bases, provisioned marker:**
+  - **`W-CEREMONY` (Stage 1 only):** none (write-locked at provisioning, `TPMA_NV_WRITEDEFINE`)
+  - **`W-VENDOR` (vendor-mode kernel):** none
+- **`CTR-BOOT`:**
+  - **`W-CEREMONY` (Stage 1 only):** one step per boot
+  - **`W-VENDOR` (vendor-mode kernel):** none
+- **`HwAnchor`:**
+  - **`W-CEREMONY` (Stage 1 only):** rotation commit C3 (Section 4.5 step 5)
+  - **`W-VENDOR` (vendor-mode kernel):** none
+- **`CTR-TRUST-EPOCH`:**
+  - **`W-CEREMONY` (Stage 1 only):** rotation commit C3 and completing an interrupted commit
+  - **`W-VENDOR` (vendor-mode kernel):** none
+- **`ModeRecord` (development flag):**
+  - **`W-CEREMONY` (Stage 1 only):** development enable or disable
+  - **`W-VENDOR` (vendor-mode kernel):** none
+- **`CTR-SVN`, `CTR-RECOVERY-SVN`:**
+  - **`W-CEREMONY` (Stage 1 only):** none
+  - **`W-VENDOR` (vendor-mode kernel):** floor steps C4, C4r
+- **`CTR-WIPE-EPOCH`, wipe salt:**
+  - **`W-CEREMONY` (Stage 1 only):** factory reset phase 1 (Stage 1 alone also reads the salt, Section 8.3)
+  - **`W-VENDOR` (vendor-mode kernel):** none (never read by the runtime path)
+- **`ResetIntent` (phase, target epoch, start generation):**
+  - **`W-CEREMONY` (Stage 1 only):** factory reset phase 1 (start marker, then phase `2`), and the completion fence (phase `0`, written once `ResetProgress = (t, 2)` and `hw.gen >= g0 + 1`, Section 6.2 step 5)
+  - **`W-VENDOR` (vendor-mode kernel):** none
+- **`ResetProgress` (target epoch, formatter step):**
+  - **`W-CEREMONY` (Stage 1 only):** none
+  - **`W-VENDOR` (vendor-mode kernel):** formatter milestones, step `2` after the verified reformat
+- **`AOSK` freshness record:**
+  - **`W-CEREMONY` (Stage 1 only):** none
+  - **`W-VENDOR` (vendor-mode kernel):** transitions, including the formatter's genesis transition (Section 8.6)
 
 - **TPM 2.0** (object and index templates and the session rules in Appendix B.12): Stage 1 drives the TPM itself through `BOOT-STAGE1`; after the handoff the kernel's keystore broker sends its commands through the HW-HAL runtime transport, which on `T2`/`T3-HW` runs in the Ring-3 `tpm_drv` (`dom=37`, MMIO only, no DMA) and on other tiers in the kernel (HW-HAL Section 5.5). The transport is trusted for availability only (A5). Every protected command runs in a fresh policy session bound to the bind index `B_idx`, with `continueSession = 0`, a command HMAC over its `cpHash` keyed with the record's secret `authValue` `S_rec` (through `PolicyAuthValue`) and a verified response HMAC over its `rpHash`; its `PolicySecret` names the exact command through `cpHashA` and uses `expiration = 0`, so the TPM issues no usable timeout and only the null ticket, and no command in this design redeems a ticket. The broker verifies every response HMAC with its own key (`sessionKey`, derived from `B`, with `S_rec`), so the integrity of everything it accepts never depends on the transport. `TPM2_StartAuthSession` itself is unauthenticated, so a transport can strip or substitute the binding; the record `authValue` `S_rec` therefore keeps a transport from issuing an authorized command itself or changing its attributes (Section 8.2), and the runtime path carries no secret at all (Section 8.1), so nothing depends on the binding. Any outcome without a verified response HMAC (every TPM error code, which TPM 2.0 never authenticates, a timeout or a malformed response) is indeterminate and is resolved by the single rule of Section 8.1. Provisioning (Section 8.2) defines every record of the table in the owner hierarchy with `TPMA_NV_POLICYWRITE` and `TPMA_NV_NO_DA` (so dictionary-attack lockout can never block a write), never sets `TPMA_NV_ORDERLY`, `TPMA_NV_READ_STCLEAR` or `TPMA_NV_WRITE_STCLEAR`, and gives each record exactly one `authPolicy`: the `PolicyOR` of one branch per permitted (writer, command) pair, reads included, or that single branch when only one pair exists; every branch is `PolicySecret(A_w) AND PolicyAuthValue AND PolicyCommandCode(cc)`, where `A_w` is a writer-authority index whose `authValue` is that writer's secret and the `PolicySecret` is authorized by an HMAC keyed with `S_w`, so the secret itself never crosses the bus. A recovery or development kernel or a compromised `tpm_drv`, which can send the TPM any command it likes, holds no `S_w` and therefore cannot write any record, read the wipe salt, unseal the seed, or clear the TPM. Records are read through `TPMA_NV_AUTHREAD` with their `authValue` `S_rec` in a bound session whose response HMAC is verified; the wipe salt is read only through a `W-CEREMONY` read branch, that is, only by Stage 1. Floors, epochs and `CTR-BOOT` are `TPM_NT_COUNTER` indices interpreted relative to their recorded base. Provisioning then empties the hierarchy policies, sets the dictionary-attack parameters, and replaces the endorsement, lockout and owner authorizations (in that order) with random values that it discards, so no software can undefine, redefine or clear anything; `TPMA_NV_POLICY_DELETE` is not used (it requires the platform hierarchy).
 - **TPM clear and re-provisioning**: only a platform-hierarchy clear can remove the records. A fresh TPM, a cleared TPM and a substituted TPM are indistinguishable once no trusted marker survives, and all of them are `EMPTY` and require the destructive `PROVISION` ceremony; Stage 1 detects a clear or substitution only as the loss of the marker and the pinned names. A physically replaced or interposed TPM is out of scope (Section 1.3); because without `R` Stage 1 cannot tell a genuine TPM from a lookalike that copies its public records, a failed unseal ends in an early halt (Section 6.2 step 1). Re-provisioning creates a fresh `R` and `device_id`, so all device data is lost, and it restores the factory trust state (`lineage_id` and epoch 1 from Stage 1's build) and zero logical floors; Stage 1 enforces its built-in `s1_min_svn` as a lower bound on every system floor, so system releases below the minimum of the Stage 1 build that actually runs never boot again (the minimum applies to system releases only, and a minimum that survives a Stage 1 replacement needs a separate platform guarantee). A physical attacker able to clear the TPM through the firmware can thereby return a device to its factory trust epoch and to releases at or above `s1_min_svn`, a stated residual for physically possessed devices (Section 1.3); a headless board without a console cannot re-provision in the field at all (an availability residual). On boards where the platform hierarchy is open to boot code and Stage R does not enforce Stage 1, substituted boot code could clear the TPM, so floors and anchors are reported unprotected there.
@@ -818,15 +860,27 @@ Stage 1 has three kinds of exit. An **early halt** (in steps 0 to 2) closes the 
 - **Protocol**: shares with AlienFS Section 5.1 only the physical rules (trusted-geometry slot classification, normal publication with byte-compared readback of both mirrors, and rollover Steps 1 to 4), re-instantiated in `os_boot_ctl` for 128-byte records because the `T0` Stage 1 cannot import `os_fs_log`; its scan and selection table is the standalone priority-ordered table below, which intentionally differs from AlienFS's 4-row table (for example a sole highest record beside a trailing torn slot is selected here as `DURABLE-SINGLE`, where AlienFS would take Row 4, because `AOSC` is untrusted steering whose loss only resets steering). For that same reason, `os_boot_ctl`'s rollover Step 1 has one AOSC-specific fallback without relaxing AlienFS: whenever the pinned peer has trailing `INVALID` slots and at least one blank slot remains, Step 1 appends a verified clean copy past them just as AlienFS does; if no blank slot remains on that peer, Step 1 performs a qualified `flush` and byte-compared `readback` of the peer's existing highest `VALID` copy rather than permanently stalling steering, because row 6 below selects that durable sole highest record across a crash cut whatever `INVALID` slots trail it. One shared fault-injection fixture runs against both. The erase-evidence invariant applies to the `bcb` backend. Crash guarantees assume an honest, qualified backend: a hostile transport can only deny service, because no `AOSC` state is authority (P1).
 - **Classification**: each slot reads as `BLANK`, `VALID` (a record passing every predicate of Appendix B.7), `INVALID` (readable but failing them, which covers the AlienFS torn-write and invalid-header cases) or `UNKNOWN` (a read error or an incomplete scan). Each block is then `BLANK` (every slot blank), `VALID(r)` (the highest-sequence `VALID` slots all hold the identical record `r`; identical duplicates count as one), `CONFLICT` (two different `VALID` records share the highest `bcb_seq`), `NOVALID` (readable, not blank, no `VALID` slot) or `UNKNOWN` (any `UNKNOWN` slot). **Selection** over the two blocks, by this priority-ordered table (the first matching row wins; `H` is the highest `bcb_seq` among all `VALID` slots of both blocks, those inside a `CONFLICT` block included):
 
-  | Priority | Condition | Outcome |
-  | ---: | :--- | :--- |
-  | 1 | any block `UNKNOWN` | restricted, no `AOSC` write; route by the other block's `VALID` record if there is one (no `PENDING` slot boots, a `GOOD` slot boots restricted), otherwise recovery only |
-  | 2 | some block is `CONFLICT` at sequence `H` | `RESET-CONFLICT` (runs `BCB-RESET`) |
-  | 3 | both blocks `VALID` with the identical record | that record, `DURABLE-DUAL` |
-  | 4 | both blocks `VALID` at the same sequence with different records | `RESET-CONFLICT` |
-  | 5 | both blocks `VALID` at different sequences | the record at `H`, `DURABLE-SINGLE`, the other block due a mirror repair |
-  | 6 | exactly one block `VALID` (the other `BLANK`, `NOVALID`, or `CONFLICT` below `H`), whatever torn slots trail it | its record, `DURABLE-SINGLE` |
-  | 7 | no `VALID` block at all | `RESET-NO-SELECTION` (runs `BCB-RESET`) |
+  - **1:**
+    - **Condition:** any block `UNKNOWN`
+    - **Outcome:** restricted, no `AOSC` write; route by the other block's `VALID` record if there is one (no `PENDING` slot boots, a `GOOD` slot boots restricted), otherwise recovery only
+  - **2:**
+    - **Condition:** some block is `CONFLICT` at sequence `H`
+    - **Outcome:** `RESET-CONFLICT` (runs `BCB-RESET`)
+  - **3:**
+    - **Condition:** both blocks `VALID` with the identical record
+    - **Outcome:** that record, `DURABLE-DUAL`
+  - **4:**
+    - **Condition:** both blocks `VALID` at the same sequence with different records
+    - **Outcome:** `RESET-CONFLICT`
+  - **5:**
+    - **Condition:** both blocks `VALID` at different sequences
+    - **Outcome:** the record at `H`, `DURABLE-SINGLE`, the other block due a mirror repair
+  - **6:**
+    - **Condition:** exactly one block `VALID` (the other `BLANK`, `NOVALID`, or `CONFLICT` below `H`), whatever torn slots trail it
+    - **Outcome:** its record, `DURABLE-SINGLE`
+  - **7:**
+    - **Condition:** no `VALID` block at all
+    - **Outcome:** `RESET-NO-SELECTION` (runs `BCB-RESET`)
 
   A selected record with `flags` bit 2 set also runs `BCB-RESET`, except that the `UNKNOWN` row 1 overrides the bit-2 trigger; elsewhere in this document "Row 1" names `RESET-NO-SELECTION` and "Row 4" names `RESET-CONFLICT`. The decision fixtures cover trailing torn slots, `CONFLICT` in either or both blocks, and an exhausted reset headroom.
 - **Commit evidence**: a publication commits only with the writer's own successful qualified flush followed by a byte-compared readback of the new record; in the same boot a selection that merely sees the new record (it may come from a volatile cache) is not commit evidence. A publication without commit evidence, and any scan that found an `UNKNOWN` block, latches `bcb_write_frozen` for the rest of the boot: no further `AOSC` write happens (Stage 1 and the kernel alike), no `PENDING` slot is booted or confirmed, and the next boot reconciles by a fresh scan. A stale selection can at worst produce a `CONFLICT`, which the next boot's `BCB-RESET` resolves. Two `PUB-SINGLE` cases differ: with the peer block readable, the second mirror is ordinary post-commit repair; when the post-commit scan of the second mirror finds it `UNKNOWN`, the latch is set although the first mirror committed, so Stage 1 keeps the consumed decrement (the committed record is the new steering state), clears every `PENDING` candidate (no C2 could be written for it) and continues the bounded selection loop with `GOOD` candidates, which boot restricted, and recovery. `DURABLE-DUAL` and `DURABLE-SINGLE` are scan classifications of what is on the media; a writer's own publication result is `PUB-DUAL` or `PUB-SINGLE` from its commit evidence (Section 10.2).
@@ -852,16 +906,30 @@ Stage 1 has three kinds of exit. An **early halt** (in steps 0 to 2) closes the 
 - **W0 Prepare**: (a) for a rotating release only, write the new `AOST1` into the copy that the anchor-copy planner's decision table names (below); the written copy is `reserved` once armed, until the rotation commits or is superseded; (b) for a release that carries a recovery release, write it into the recovery slot that does not survive; the surviving one (the admissible slot with the higher `(svn, release_seq)` among those that pass full slot verification) was chosen and verified at V3 checkpoint 1, before W1, so a refused update never clears a system fallback for nothing. Each write is flushed, read back and re-verified by full slot verification (Section 7.1) or, for an anchor copy, its digest.
 - **Anchor-copy planner** (one executable rule for R0 and W0; external flashing follows its own contract above): per-copy states are computed by Stage 1 over one final snapshot, taken after step 7: the steering record that this boot's last publication committed (or the selected record when nothing was published), the verified slot identities of step 3 and the effective set of the slot step 6 chose; the handoff carries the computed per-copy states and the snapshot's inputs that it has fields for, and every planner user recomputes the states after each change to its inputs (an R0 or W0 unit, a W1, a tooling target-slot readback, or Stage 1 marking a slot `BAD`): `matching` (hashes to `HwAnchor.aost1`), `reserved` (hashes to the new `aost1` of the one reserving rotation, chosen among the verified, steering-joined rotations that are still uncommitted (new epoch `hw_epoch + 1`; a committed `TrustPackage` never reserves) by priority: the rotation of the slot step 6 chose, if it carries one; otherwise that of the snapshot's `PENDING` slot with the higher `(svn, release_seq)`, ties to slot A; otherwise that of its `active` `GOOD` slot; untrusted steering that lists two different genuine rotations reserves only the first by this priority, and a skipped or `BAD` slot never reserves), and `free`. At most one copy is `reserved`: if both hash to the pending rotation's set, copy B is `reserved` and copy A `free`. At trust epoch 1 the committed set is Stage 1's embedded one, so no copy is `matching`, every copy is `free` or `reserved`, and R0 never runs. A reservation ends only when its rotation commits (the copy becomes `matching`) or its reserving slot stops carrying the rotation: a kernel update clears that slot first (the pipeline runs W1 before W0, so the slot is `EMPTY` and the copy `free` before W0 writes; no crash cut between them destroys a listed rotation's copy); a rotation reserved by the running slot ends only by its own commit. The kernel's rotating W0 path is specified but has no v1 caller (TPM hardware has no update ingress and hosted `T2` does not rotate): in v1 a rotation is staged only by external flashing. The planner is re-evaluated after every committed R0 or W0 unit:
 
-  | Copies (A, B) | R0 (epoch 2 or later) writes the committed set into | W0 or tooling then writes the prepared set into (the state after any R0 of the same run) |
-  | :--- | :--- | :--- |
-  | `matching`, `matching` | nothing | B |
-  | `matching`, `free` | B (giving `matching`, `matching`) | B |
-  | `free`, `matching` | A (giving `matching`, `matching`) | B |
-  | `free`, `free` (epoch 2 or later; the committed bytes come from a `TrustPackage`) | A, then B | B |
-  | `matching`, `reserved` or `reserved`, `matching` | nothing | nothing if the `reserved` copy already holds this rotation's set; otherwise refused (`ERR_STATE`) until the reservation ends |
-  | `reserved`, `free` or `free`, `reserved` (epoch 2 or later) | the `free` copy (giving one `matching` and one `reserved`) | as the previous row |
-  | `free`, `free` at trust epoch 1 | never runs | A |
-  | `free`, `reserved` or `reserved`, `free` at trust epoch 1 | never runs | nothing if the `reserved` copy already holds this rotation's set; otherwise refused (`ERR_STATE`) until the reservation ends, then the freed copy |
+  - **`matching`, `matching`:**
+    - **R0 (epoch 2 or later) writes the committed set into:** nothing
+    - **W0 or tooling then writes the prepared set into (the state after any R0 of the same run):** B
+  - **`matching`, `free`:**
+    - **R0 (epoch 2 or later) writes the committed set into:** B (giving `matching`, `matching`)
+    - **W0 or tooling then writes the prepared set into (the state after any R0 of the same run):** B
+  - **`free`, `matching`:**
+    - **R0 (epoch 2 or later) writes the committed set into:** A (giving `matching`, `matching`)
+    - **W0 or tooling then writes the prepared set into (the state after any R0 of the same run):** B
+  - **`free`, `free` (epoch 2 or later; the committed bytes come from a `TrustPackage`):**
+    - **R0 (epoch 2 or later) writes the committed set into:** A, then B
+    - **W0 or tooling then writes the prepared set into (the state after any R0 of the same run):** B
+  - **`matching`, `reserved` or `reserved`, `matching`:**
+    - **R0 (epoch 2 or later) writes the committed set into:** nothing
+    - **W0 or tooling then writes the prepared set into (the state after any R0 of the same run):** nothing if the `reserved` copy already holds this rotation's set; otherwise refused (`ERR_STATE`) until the reservation ends
+  - **`reserved`, `free` or `free`, `reserved` (epoch 2 or later):**
+    - **R0 (epoch 2 or later) writes the committed set into:** the `free` copy (giving one `matching` and one `reserved`)
+    - **W0 or tooling then writes the prepared set into (the state after any R0 of the same run):** as the previous row
+  - **`free`, `free` at trust epoch 1:**
+    - **R0 (epoch 2 or later) writes the committed set into:** never runs
+    - **W0 or tooling then writes the prepared set into (the state after any R0 of the same run):** A
+  - **`free`, `reserved` or `reserved`, `free` at trust epoch 1:**
+    - **R0 (epoch 2 or later) writes the committed set into:** never runs
+    - **W0 or tooling then writes the prepared set into (the state after any R0 of the same run):** nothing if the `reserved` copy already holds this rotation's set; otherwise refused (`ERR_STATE`) until the reservation ends, then the freed copy
 
   The last `matching` copy is never overwritten. Recovery-hosted tooling publishes exactly the `flags` bit 2 record of its contract, so the next boot's `BCB-RESET` lists the written release `PENDING` before the planner runs, and its copy is then `reserved`; a cut before that publication leaves the copy `free`, and the repeated tool run rewrites it.
 - **R0 Anchor-copy repair** (TPM profiles at trust epoch 2 or later, in any boot whose handoff reports fewer than two copies matching `HwAnchor` and a copy that is neither matching nor reserved, Section 6.2 step 2; in a system boot with a live token and a complete steering snapshot (no `UNKNOWN` block and a committed or fully classified selection; with incomplete evidence R0 is deferred, since a hidden record could reserve a copy), since the bytes are self-authenticating by digest and the write changes no authority; at trust epoch 1 the committed set is the one embedded in Stage 1, a permanent source, so no disk copy needs to match and R0 never runs): write the handoff's verified committed anchor bytes (whose `sha256` equals `HwAnchor.aost1`) into a copy that is neither matching nor reserved (copy A when both are free, otherwise the free one), never into a reserved copy holding a prepared rotation's new set, until two copies match or the only other copy is reserved; flush, read back and compare the digest; it is idempotent, an interrupted write leaves that copy non-matching and is repeated at the next boot, and no C5, W2 or tooling write may overwrite a slot whose `TrustPackage` carries those bytes until at least one anchor copy matches them and, outside a prepared rotation, two do. R0 never blocks C2, C4 or C4r; it runs after C2 and before W0 and C5.
@@ -978,15 +1046,34 @@ All derivations use read-only `crypto_safe` `derive-subkey` on `GcmSiv256Key` (H
 - **Service directory**: `os_init` publishes each service's current `(dom_id, instance_id, gen)`; the kernel mints IPC endpoint capabilities at hydration, only from each dependent's v1 IPC authority, bound to the callee's current generation, and re-mints them when that generation changes; a dependency's restart sends dependents a typed `peer-restarted` notice and they re-acquire endpoints from the kernel (`os_init` hands out no endpoint capability). Discovery is not authorization: a dependent receives an endpoint only if its v1 IPC authority (a `requires` edge to that service intersected with its release-signed manifest IPC request for it, Section 5.2) names that service and op.
 - **Bootstrap channels** (closed, directed and typed; outside the `requires` bijection of Section 5.2; each end bound to its current incarnation and re-minted by the kernel when either changes; gated with SPINE-6; they apply to every supervised service except the Desktop Shell's decoder sandbox `17 ui-decode`, an on-demand job the desktop starts through the verified gate per decode, which holds only its typed reply channel to `dom=14` (Desktop Shell Section 3), receives no startup, progress or ordinary IPC capability, and is checked by a negative live-capability test):
 
-| Channel | From | To | Operations |
-| :--- | :--- | :--- | :--- |
-| Startup | every service domain | `os_init` | `READY`, `HEARTBEAT`, `PROGRESS` |
-| Lifecycle notice | `os_init` | every service domain | `peer-restarted`, stop request |
-| Watchdog challenge | kernel | every HW-HAL critical client | a fresh challenge and its answer (HW-HAL v1.14 Section 5.4) |
-| Broker request | kernel | `entropyd` (`RngCap READ`), `powerd` (watchdog arming, petting and power calls) | the HW-HAL broker interfaces |
-| Driver request | kernel (keystore broker, AlienFS) | `tpm_drv`, `blk_drv` | the HW-HAL driver interface of the certified device rows |
-| Entropy seed | kernel | `entropyd` | one `STAGE1-SEED` delivery (Section 8.2) |
-| Release and restart | desktop TCB (`dom=14`) | `os_init` | `EV-RELEASE`, `RESTART` requests with their receipts (Section 9.5) |
+- **Startup:**
+  - **From:** every service domain
+  - **To:** `os_init`
+  - **Operations:** `READY`, `HEARTBEAT`, `PROGRESS`
+- **Lifecycle notice:**
+  - **From:** `os_init`
+  - **To:** every service domain
+  - **Operations:** `peer-restarted`, stop request
+- **Watchdog challenge:**
+  - **From:** kernel
+  - **To:** every HW-HAL critical client
+  - **Operations:** a fresh challenge and its answer (HW-HAL v1.14 Section 5.4)
+- **Broker request:**
+  - **From:** kernel
+  - **To:** `entropyd` (`RngCap READ`), `powerd` (watchdog arming, petting and power calls)
+  - **Operations:** the HW-HAL broker interfaces
+- **Driver request:**
+  - **From:** kernel (keystore broker, AlienFS)
+  - **To:** `tpm_drv`, `blk_drv`
+  - **Operations:** the HW-HAL driver interface of the certified device rows
+- **Entropy seed:**
+  - **From:** kernel
+  - **To:** `entropyd`
+  - **Operations:** one `STAGE1-SEED` delivery (Section 8.2)
+- **Release and restart:**
+  - **From:** desktop TCB (`dom=14`)
+  - **To:** `os_init`
+  - **Operations:** `EV-RELEASE`, `RESTART` requests with their receipts (Section 9.5)
 
   Replies travel on the reply channel of the call they answer; no other channel exists outside the bijection.
 - **Stop order**: reverse topological order with per-service deadlines, then AlienFS flush; `AOSC` is not touched by shutdown.
@@ -1017,16 +1104,46 @@ All derivations use read-only `crypto_safe` `derive-subkey` on `GcmSiv256Key` (H
 - **Health token**: the **health set** is the critical set together with its transitive `requires` closure (critical or not), and it is used everywhere health is judged: root 8's counts, the token's generation vector, invalidation and the settle timestamp. An exit, restart or `READY` loss of any member counts as a critical lifecycle event for health (it invalidates the token). Readiness is kernel-observed against the current dependency generations: each member has a readiness version that the kernel advances under `LifecycleLock` whenever one of its dependencies changes generation, and a `READY` counts only if it carries the current version, so a delayed `READY` from before a dependency's restart never counts. This affects health eligibility only, never whether a driver fault resets the system. When root 8 holds over the health set (every member `READY`, no exits since `ready_since`, `now - ready_since >= trial_settle_ms`, before the boot's trial deadline) and the kernel has verified, in this boot, every system bundle of the running slot (manifest digest, offsets and every blob CID over the bytes read back), so that a partially written slot can never be confirmed, and the profile's store condition holds, where `ready_since` is the newest currently valid `READY` transition of any health-set member, captured by the kernel together with its readiness version at the observation (a dependent re-reports `READY` after every `peer-restarted` notice, an obligation of Section 9.2, so a dependency restart never leaves health unreachable), (`T0` and `T1`: none, both are storeless in v1; hosted `T2` and native `T2` without a TPM: the plaintext device store mounted with its boot Spaces verified; TPM profiles: the anchored mount, with the `AOSK` reconciliation of Section 8.6 and the boot Spaces verified, and on a phase-2 boot also the read-back `ResetProgress = (t, step 2)` of a completed format), and every HW-HAL trial-critical watchdog client has spawned and answered its first heartbeat challenge (the HW-HAL v1.14 Section 5.4 precondition of `wdt-trial-confirm`; validation requires the `AOSI1` critical set to contain every HW-HAL critical client of the board other than `os_init`, which is the boot-critical client outside the service graph whose first heartbeat and progress reports satisfy its part of the condition; every other heartbeat counts only for the client's current generation, and a missed heartbeat is a critical lifecycle event that invalidates the token), the service issues a token bound to `(boot_nonce, choice, aosu1, digest of the health set, digest of the health set's (instance_id, gen) vector, issue time, store-status version, mount generation)` (on `T0` and `T1`, which have no random source, `boot_index` takes the nonce's place). The trial deadline is one absolute instant, `handoff_ms + trial_deadline_ms`, and bounds only the first issuance in a boot: a token issued before it licenses C2 and `wdt-trial-confirm` after it too, until a critical lifecycle event invalidates it; a later token requires root 8 again but no deadline. No token is issued after a policy-digest mismatch.
 - **Per-boot health rules** (exhaustive; `T3-Wasm` has no `AOSC`, no token and no commit sequence):
 
-| Boot | Store condition of the token | Boot identity in the token | Watchdog milestone | Commit steps |
-| :--- | :--- | :--- | :--- | :--- |
-| `T0` system | none (no AlienFS) | `boot_index` (no random source) | the token alone (a restricted `GOOD` boot) | C6 only (no runtime `AOSC` write path in v1) |
-| `T1` system | none: `T1` is storeless in v1 (HW-HAL v1.18 admits its raw-flash `ALIENFS-STORE` extent only as an unmounted reservation, so no device store is mounted and no store capability is minted) | `boot_index` (no random source) | the token alone (a restricted `GOOD` boot) | C6 only (no runtime `AOSC` write path in v1) |
-| hosted `T2`, native `T2` without a TPM, system | plaintext device store mounted, boot Spaces verified | `boot_nonce` from the kernel `RngCap` (the host's random source on hosted `T2`), or a RAM-only boot-instance value where none is qualified | token, plus the committed C2 for a `PENDING` slot (token alone for a `GOOD` slot and on a read-only backend) | C2, C5, C6 on a v1-writable backend; C6 only on a read-only one (Section 2.2) |
-| hosted `T2`, native `T2` without a TPM, restricted (read-only backend, or a restriction of the TPM row above) | as above | as above | the token alone (a `GOOD` slot) | C6 only |
-| TPM profile system | anchored mount and `AOSK` reconciliation; on a phase-2 boot also `ResetProgress = (t, 2)` | `boot_nonce` | token, plus the committed C2 for a `PENDING` slot | R0, C2, C4, C4r, C5, C6 (C3 by Stage 1) |
-| TPM profile system, restricted (`bcb_degraded`, `bcb_write_frozen`, an `UNKNOWN` block, exhausted `bcb_seq`, or a `PUB-SINGLE` publication whose second mirror froze further writes) | as above | `boot_nonce` | the token alone (a `GOOD` slot) | C4, C4r (TPM steps, no `AOSC` write), R0 (anchors partition only) and C6; no C2 or C5 |
-| recovery (every profile) | no promotion token: recovery mounts no device store, holds no writer secret and issues only a watchdog verdict | the verdict is bound to `boot_nonce`, or `boot_index` where there is no random source | recovery's own critical services `READY` within its deadline | none (recovery writes no `AOSC` confirmation) |
-| development (`MODE-DEV`) | no token | none | the development image's own, after its banner | none |
+- **`T0` system:**
+  - **Store condition of the token:** none (no AlienFS)
+  - **Boot identity in the token:** `boot_index` (no random source)
+  - **Watchdog milestone:** the token alone (a restricted `GOOD` boot)
+  - **Commit steps:** C6 only (no runtime `AOSC` write path in v1)
+- **`T1` system:**
+  - **Store condition of the token:** none: `T1` is storeless in v1 (HW-HAL v1.18 admits its raw-flash `ALIENFS-STORE` extent only as an unmounted reservation, so no device store is mounted and no store capability is minted)
+  - **Boot identity in the token:** `boot_index` (no random source)
+  - **Watchdog milestone:** the token alone (a restricted `GOOD` boot)
+  - **Commit steps:** C6 only (no runtime `AOSC` write path in v1)
+- **hosted `T2`, native `T2` without a TPM, system:**
+  - **Store condition of the token:** plaintext device store mounted, boot Spaces verified
+  - **Boot identity in the token:** `boot_nonce` from the kernel `RngCap` (the host's random source on hosted `T2`), or a RAM-only boot-instance value where none is qualified
+  - **Watchdog milestone:** token, plus the committed C2 for a `PENDING` slot (token alone for a `GOOD` slot and on a read-only backend)
+  - **Commit steps:** C2, C5, C6 on a v1-writable backend; C6 only on a read-only one (Section 2.2)
+- **hosted `T2`, native `T2` without a TPM, restricted (read-only backend, or a restriction of the TPM row above):**
+  - **Store condition of the token:** as above
+  - **Boot identity in the token:** as above
+  - **Watchdog milestone:** the token alone (a `GOOD` slot)
+  - **Commit steps:** C6 only
+- **TPM profile system:**
+  - **Store condition of the token:** anchored mount and `AOSK` reconciliation; on a phase-2 boot also `ResetProgress = (t, 2)`
+  - **Boot identity in the token:** `boot_nonce`
+  - **Watchdog milestone:** token, plus the committed C2 for a `PENDING` slot
+  - **Commit steps:** R0, C2, C4, C4r, C5, C6 (C3 by Stage 1)
+- **TPM profile system, restricted (`bcb_degraded`, `bcb_write_frozen`, an `UNKNOWN` block, exhausted `bcb_seq`, or a `PUB-SINGLE` publication whose second mirror froze further writes):**
+  - **Store condition of the token:** as above
+  - **Boot identity in the token:** `boot_nonce`
+  - **Watchdog milestone:** the token alone (a `GOOD` slot)
+  - **Commit steps:** C4, C4r (TPM steps, no `AOSC` write), R0 (anchors partition only) and C6; no C2 or C5
+- **recovery (every profile):**
+  - **Store condition of the token:** no promotion token: recovery mounts no device store, holds no writer secret and issues only a watchdog verdict
+  - **Boot identity in the token:** the verdict is bound to `boot_nonce`, or `boot_index` where there is no random source
+  - **Watchdog milestone:** recovery's own critical services `READY` within its deadline
+  - **Commit steps:** none (recovery writes no `AOSC` confirmation)
+- **development (`MODE-DEV`):**
+  - **Store condition of the token:** no token
+  - **Boot identity in the token:** none
+  - **Watchdog milestone:** the development image's own, after its banner
+  - **Commit steps:** none
 - **Authorization unit and linearization**: every irreversible step is executed by the commit service itself, one at a time, under `BootCoordinator`, through a kernel-owned phase machine that enforces the order C2, C4, C4r, R0 (when the handoff reports it), C5, and then the update writes in the order W1, W0, W2, W3, each step's target identity, same-boot evidence and the restricted-mode refusals. The authorization unit is one publication transaction of `AOSC` (its commit point is the first mirror's commit evidence; the second mirror is post-commit repair under its own evidence rules, Section 7.2) or one single counter step of C4 or C4r (C3 is Stage 1's, Section 6.2 step 5a). Under `LifecycleLock`, the same lock under which critical lifecycle events are recorded, the service validates that the token is live, and publishes an immutable submission claim for exactly that unit by one compare-and-claim on the kernel's 128-bit store-status word `(version u48, eligible u1, mount_gen u15, claim_seq u64)` (pending with AlienFS, SPINE-5 (l); profiles that issue no claims, `T0`, `T1` and read-only media, keep no status word; every profile that issues claims, which is every profile with a runtime `AOSC` write path or a TPM, requires a qualified 128-bit compare-and-swap, and no fallback lock exists). Representable limits: `version` saturates at `2^48 - 1`, a terminal ineligible state for the rest of the boot; the kernel assigns `mount_gen` as a 15-bit tag advanced by each mount publication, and its wrap is likewise terminal for the boot; claim records live in a bounded ring of 64 per-boot slots indexed by `claim_seq mod 64`, a slot being reused only after the outcome of its unit is recorded (a claim that would reuse an unrecorded slot is refused); `claim_seq` is 64-bit and is not exhausted within a boot, whose protected commands are bounded by the per-boot budget of Section 11. Eligibility, mount identity and version change together: AlienFS's mount publishes `(v + 1, 1, g, c)`, and every loss or replacement of eligibility is one compare-and-swap at its first cut that sets `(v + 1, 0, g, c)` (the election of a quarantine, not its finalization; the broker's freeze of the `AOSK` freshness record; a mount withdrawal) or, for a replacement or requalification, `(v + 1, 1, g', c)`; `version` is never reused. Token issuance takes one snapshot of the word, requires `eligible = 1` and binds `(version, mount_gen)` (Appendix A); on profiles without a status word (`T0`, `T1`, read-only media) the binding is `(0, 0)`. A claim is published by writing its record into the per-boot claim slot `claim_seq + 1` (release ordering) and then `CAS(word, (v, 1, g, c), (v, 1, g, c + 1))` with the token's `v` and `g`, so it succeeds only while the snapshot's eligibility still holds; claim publication and every eligibility change therefore share one serialization point, and no claim can follow an invalidation; I/O stays outside it; the claim's publication is the authorization point. A critical event recorded before it invalidates the token and no claim is published; one recorded after it does not revoke the published claim, whose I/O then runs outside `LifecycleLock`; the next unit needs a new validation. An advance interrupted by an invalidation therefore stops at a value inside `[old, target]`, which is safe (Section 7.3), and resumes at the next live token. Two fences override every claim: while `bcb_write_frozen` is latched (Section 7.2) the phase machine refuses every `AOSC`-writing step (W1, W3, C2 and C5); C4, C4r and R0 stay permitted for a `GOOD` slot with a live claim, and C6 (a kernel-checked RAM transition on the live token and the applicable floor and epoch evidence, which needs no media claim) is permitted on every profile with a token, as the per-boot table above lists, subject to the rotation fence of Section 4.5 step 7; and the single C3 reboot transition: when the handoff reports `c3_state = 2` (which Stage 1 reports only when the chosen slot is the rotating slot), the C2 of this boot is a durable `PENDING -> GOOD` transition of exactly that release, and it has committed, the commit service performs no further step and reboots the device once (by the HW-HAL v1.18 `kernel-reset(reason)`, SPINE-9 (q), never through the public `POWER` capability), so that Stage 1 performs C3 (Section 4.5 step 5); `c3_state` values `0`, `1` and `3` never cause a reboot, and a C2 that only refreshes a `GOOD` slot never does. Each unit's outcome (including no-op and indeterminate outcomes) is recorded before the next is considered, and C6 runs only after readbacks show that every applicable floor step committed (C4 and C4r exist only on TPM profiles; elsewhere they are not applicable, never successful readbacks) and, for a release that carries a `TrustPackage`, that the handoff's committed epoch equals the release's epoch (the rotation is committed, in this or an earlier boot).
 - **Ordering**: in every system boot `os_init` waits for the token and then requests C2 (confirm, or reset `tries` on a `GOOD` slot), C4, C4r, R0 (when the handoff reports it), C5, C6 and C7; for a rotating release whose rotation is not yet committed `os_init` requests only C2, and only when the handoff reports `c3_state = 2` does the boot reboot once after C2 has committed, so that Stage 1 performs C3 at the next boot's start (Section 4.5 step 9; `c3_state = 3` never triggers a reboot, and a blocked pre-check is repaired only by service tooling or a later update); each step's failure leaves the earlier ones committed. The per-boot table above is authoritative for which steps exist: `T0`, `T1` and every profile on read-only media request only the RAM-only C6 notification (restricted boots, Section 2.2), and their floors move only through tooling (Section 7.3). A critical service reaching `ACT-FAIL-SYSTEM` triggers an orderly reboot without confirmation (the same kernel-internal reset path), and the watchdog deadline resets a boot that never produces a token.
 
@@ -1043,15 +1160,34 @@ All derivations use read-only `crypto_safe` `derive-subkey` on `GcmSiv256Key` (H
 
 One acyclic order (a DAG, drawn here as ranks) covers this specification, AlienFS, AlienNet, the HW-HAL and the Desktop Shell's shared leaf. A path acquires locks only in strictly increasing rank and may skip any; two instances of one rank are taken in ascending id; rank 10 stands for the HW-HAL's own internal order (its named internal edges and tie rules, HW-HAL Section 4.3), never for a sort of unrelated device classes by id; and `PermitLock` (Desktop Shell Section 4.2) is the innermost kernel leaf below everything in the table, which this specification never takes (Section 9.5).
 
-| Rank | Lock | Owner | Use |
-| ---: | :--- | :--- | :--- |
-| B1 | `BootCoordinator` | kernel | boot commit service: update writes, commit steps, every `AOSC` publication |
-| B3 | `InitTableLock` | `os_init` | service table and event filter |
-| B4 | `KeystoreCoordinator` | kernel | CPU only over cached state: gate checks and key derivation |
-| B5 | `LifecycleLock`, then `CapTableLock` | kernel | domain table, lifecycle events, token checks, generation-conditional action claims (never I/O, teardown or verification) |
-| 1 to 9 | AlienNet Section 4.1 ranks 1 to 9 | AlienFS, AlienNet | `StoreCoordinator`, `DeliveryGate`, `SpaceCommitBarrier`, `NetCoordinator`, `NetDeliveryGate`, `ConnBarrier`, `NetSlotLock`, `DomainProvLock`, then `AOSK` and `Log/AOSB` or `IfcQueueLock` |
-| B6 | `HwCounterLock` | kernel | every keystore backend call, held across one device operation bounded by the HAL deadline |
-| 10 | HW-HAL device locks | HW-HAL | innermost; waits bounded by the HAL's own command deadlines |
+- **B1:**
+  - **Lock:** `BootCoordinator`
+  - **Owner:** kernel
+  - **Use:** boot commit service: update writes, commit steps, every `AOSC` publication
+- **B3:**
+  - **Lock:** `InitTableLock`
+  - **Owner:** `os_init`
+  - **Use:** service table and event filter
+- **B4:**
+  - **Lock:** `KeystoreCoordinator`
+  - **Owner:** kernel
+  - **Use:** CPU only over cached state: gate checks and key derivation
+- **B5:**
+  - **Lock:** `LifecycleLock`, then `CapTableLock`
+  - **Owner:** kernel
+  - **Use:** domain table, lifecycle events, token checks, generation-conditional action claims (never I/O, teardown or verification)
+- **1 to 9:**
+  - **Lock:** AlienNet Section 4.1 ranks 1 to 9
+  - **Owner:** AlienFS, AlienNet
+  - **Use:** `StoreCoordinator`, `DeliveryGate`, `SpaceCommitBarrier`, `NetCoordinator`, `NetDeliveryGate`, `ConnBarrier`, `NetSlotLock`, `DomainProvLock`, then `AOSK` and `Log/AOSB` or `IfcQueueLock`
+- **B6:**
+  - **Lock:** `HwCounterLock`
+  - **Owner:** kernel
+  - **Use:** every keystore backend call, held across one device operation bounded by the HAL deadline
+- **10:**
+  - **Lock:** HW-HAL device locks
+  - **Owner:** HW-HAL
+  - **Use:** innermost; waits bounded by the HAL's own command deadlines
 
 - **No upward calls**: AlienFS, AlienNet, the HAL and the kernel never call upward; values they need (`KEK_root`, verified entry frames, certified rows) are computed above and passed down. The `AOSK` anchor hook is a function value supplied at mount that takes only B6 (never B4), and SPINE-5 (b) requires AlienFS to call it with no lock of ranks 4 to 8 held.
 - **I/O under locks**: AlienNet's no-wait rule (its `K5`) covers its own locks, including `IfcQueueLock` at rank 9; AlienFS ranks 1 to 3 and its rank-9 locks are held across media I/O, and HW-HAL rank-10 waits are bounded by the HAL's own deadlines, as AlienFS, the HW-HAL and AlienNet specify; B6 is held across exactly one TPM or OTP operation bounded by the HAL command deadline, and is never taken while any AlienNet lock (ranks 4 to 8, or `IfcQueueLock`) is held. B1 and B3 may be held across storage I/O and backend calls; B4 and B5 are never held across any I/O, any AlienFS or AlienNet call (whose locks may be held across media I/O) or any wait on a Ring-3 driver, so every protocol that needs both runs in reserve, submit and finalize phases, as the `AOSK` hook does (Section 8.6). `os_init` releases B3 before every call into the boot commit service (B1) and holds B3 across any other synchronous kernel call only when that call takes no lock ranked at or below B3 and never waits on `os_init` itself; lifecycle events, receipts and release requests reach `os_init` as queued messages that it handles after releasing them.
@@ -1067,14 +1203,42 @@ Every public operation returns `(BootOutcome state' result)`, and the decision t
 - **Scope**: the table decides transition operations; a state-free query (for example a `KS-COUNTER` read) that completes returns `BootOk` with its value, and one that fails before any state change returns `BootErrClean` (an authenticated read that exhausts its retries is the evidence row of the table below).
 - **Units** (the one inventory of independently returned units; a parent combines its units' flags by the rules below):
 
-  | Unit | Dispatch cut | Durable evidence | Claim | Freeze scope | Parent mapping |
-  | :--- | :--- | :--- | :--- | :--- | :--- |
-  | `AOSC` publication (W1, W3, decrement, C2, C5, `BCB-RESET`, tooling bit 2) | the first erase or write command of the publication | qualified flush, then byte-compared readback of the first mirror | for the kernel's W1, W3, C2 and C5 a fresh live claim each; Stage 1's and the tooling's publications need none | `bcb_write_frozen` for the boot | committed at the first mirror's evidence; the second mirror is post-commit repair |
-  | C4 or C4r counter step | the step's `PolicySecret` (the conservative issued cut of Section 8.1) | authenticated readback within `[old, target]` | a live claim | that counter until the next boot | the step commits at its readback; the parent floor advance commits only at the exact target |
-  | W0 anchor-copy write, R0 copy write | the first write command | qualified flush, then the digest-compared readback | a live claim (system boots only) | none | one unit per copy |
-  | W0 recovery-slot write, W2 slot write | the first write command | qualified flush, then full slot verification of the read-back bytes | a live claim (system boots only) | none | one unit per slot |
-  | `AOSK` hardware commit (the hook) | the target session's `PolicySecret` for the `NV_Write` of `pend` or of the commit (Section 8.1) | authenticated readback | none (AlienFS's own operation) | that freshness record until the next boot | as in Section 8.6 |
-  | `AOSCR1` mailbox write (a non-authorizing proposal) | the first write command | qualified flush, then byte-compared readback | the verified-recovery authorization in a recovery boot, or a console-originated request | none | one unit |
+  - **`AOSC` publication (W1, W3, decrement, C2, C5, `BCB-RESET`, tooling bit 2):**
+    - **Dispatch cut:** the first erase or write command of the publication
+    - **Durable evidence:** qualified flush, then byte-compared readback of the first mirror
+    - **Claim:** for the kernel's W1, W3, C2 and C5 a fresh live claim each; Stage 1's and the tooling's publications need none
+    - **Freeze scope:** `bcb_write_frozen` for the boot
+    - **Parent mapping:** committed at the first mirror's evidence; the second mirror is post-commit repair
+  - **C4 or C4r counter step:**
+    - **Dispatch cut:** the step's `PolicySecret` (the conservative issued cut of Section 8.1)
+    - **Durable evidence:** authenticated readback within `[old, target]`
+    - **Claim:** a live claim
+    - **Freeze scope:** that counter until the next boot
+    - **Parent mapping:** the step commits at its readback; the parent floor advance commits only at the exact target
+  - **W0 anchor-copy write, R0 copy write:**
+    - **Dispatch cut:** the first write command
+    - **Durable evidence:** qualified flush, then the digest-compared readback
+    - **Claim:** a live claim (system boots only)
+    - **Freeze scope:** none
+    - **Parent mapping:** one unit per copy
+  - **W0 recovery-slot write, W2 slot write:**
+    - **Dispatch cut:** the first write command
+    - **Durable evidence:** qualified flush, then full slot verification of the read-back bytes
+    - **Claim:** a live claim (system boots only)
+    - **Freeze scope:** none
+    - **Parent mapping:** one unit per slot
+  - **`AOSK` hardware commit (the hook):**
+    - **Dispatch cut:** the target session's `PolicySecret` for the `NV_Write` of `pend` or of the commit (Section 8.1)
+    - **Durable evidence:** authenticated readback
+    - **Claim:** none (AlienFS's own operation)
+    - **Freeze scope:** that freshness record until the next boot
+    - **Parent mapping:** as in Section 8.6
+  - **`AOSCR1` mailbox write (a non-authorizing proposal):**
+    - **Dispatch cut:** the first write command
+    - **Durable evidence:** qualified flush, then byte-compared readback
+    - **Claim:** the verified-recovery authorization in a recovery boot, or a console-originated request
+    - **Freeze scope:** none
+    - **Parent mapping:** one unit
 
   A unit whose command was never dispatched is `BootErrClean` unless its evidence is unknown (for example a failed scan), which makes it `BootErrIndeterminate`; a dispatched unit that a readback proves was not applied is `BootErrClean` only when the readback also proves that no byte changed (for `AOSC`, the scan shows the old record in every slot touched), and otherwise `BootErrIndeterminate`.
 - **Variants**: `BootOk` (committed and complete, or a no-op), `BootErrClean` (nothing was issued and no evidence is unknown; retry is safe), `BootErrIndeterminate` (something was issued or evidence is unknown, and the commit point is not verified; the reconciler named below runs before any further write to the same object, and an indeterminate hardware command freezes its object until the next boot, Section 8.1), `BootCommittedRepairPending` (committed, with a follow-up failed or deferred; the follow-up is retried only under its own evidence rules).
@@ -1082,22 +1246,62 @@ Every public operation returns `(BootOutcome state' result)`, and the decision t
 - **Precedence**: once an operation's commit point is verified, every later failure (including an AlienFS `FsErrClean` of a cleanup step) yields `BootCommittedRepairPending`; before it, a clean failure after an earlier durable inner step yields `BootErrIndeterminate`. An inner operation's outcome (an `AOSK` publication inside a wipe, an AlienFS commit inside a format) never replaces the parent's: the parent's own commit point alone decides, so for an anchored object nothing is committed before its hardware commit (step 3 of Section 8.6) is verified.
 - **`AOSC` publication results**: a publication commits only with commit evidence (Section 7.2: the writer's own successful qualified flush and byte-compared readback of the new record); a separate dual flag records whether both mirrors hold it. A same-boot selection without that evidence counts as not committed (`BootErrIndeterminate`, resolved by the next boot's selection). With evidence, the publication result is `PUB-DUAL(new)` (committed, no repair pending: `BootOk`) or `PUB-SINGLE(new)` (committed, mirror repair pending until the next publication restores both copies: `BootCommittedRepairPending`); these writer-evidence results are distinct from the scan classifications of Section 7.2; a proved non-application (the readback shows the old record) is `BootErrClean` only if no byte of the target block was written, otherwise `BootErrIndeterminate`; an incomplete scan (`UNKNOWN`) is `BootErrIndeterminate` and the boot is restricted. A boot-time decrement (Section 6.2 step 7), W3 and C2 each require only the commit; nothing in v1 requires the dual flag before proceeding.
 
-| Public operation | Commit point | Evidence | Reconciler |
-| :--- | :--- | :--- | :--- |
-| System update armed (W3) | commit evidence for the new record (steering only) | qualified flush and byte-compared readback | selection (Stage 1, `os_boot_ctl`) |
-| System update accepted (C2) | commit evidence for the new record | qualified flush and byte-compared readback | selection at the next boot |
-| Other `AOSC` publication (W1, the decrement, C5, `BCB-RESET`, the tooling `flags` bit 2 record) | commit evidence for the new record | qualified flush and byte-compared readback | selection at the next boot |
-| `AOSK` catalogue change | the hook's hardware commit after AlienFS's own commitment | `FsOutcome`, then readback | AlienFS mount with `reconcile` |
-| Floor or recovery floor | exact counter readback equal to the target | readback per step | next token-holding boot |
-| Rotation commit (Stage 1, step 5a) | `HwAnchor` write | readback | Stage 1: step 5a again at the next unrestricted boot before the write; the counter-gap completion of step 2 after it |
-| Release confirmed (C6) | the kernel-held `release-confirmed` record is set (RAM only) | kernel state | set again at the next boot |
-| Collection (C7) | each staging deletion | AlienFS outcome | repeated at the next boot |
-| Anchor-copy repair (R0) | one independently returned unit per copy, each committed by its digest-compared readback | qualified flush and readback | repeated at the next boot whose handoff reports it |
-| Update prepare (W0) | W0 is a sequence of independently returned units, one per write, each with its own commit point (the anchor copy's digest readback, or the recovery slot's full verification); a partial W0 has committed the units already read back (its anchor copy is a prepared copy, `reserved` only once armed), which a retry of the same release reuses | readback and full slot verification | the same update repeats the missing unit |
-| Authenticated read that exhausts its retries | none (a read) | the authenticated response | `BootErrIndeterminate` with the object frozen until the next boot (Section 8.1) |
-| Slot write (W2) | full slot verification of the read-back target | readback | the target stays `EMPTY` until it passes |
-| `AOSCR1` mailbox write | the byte-compared readback of the record after a qualified flush | qualified flush and readback | the request is offered once (Section 6.2 step 4), so a failed write is re-requested |
-| Factory reset | `ResetIntent` phase 1 written | `ResetIntent`, `ResetProgress` and counters | Stage 1 resume by `ResetIntent`, formatter resume by `ResetProgress` |
+- **System update armed (W3):**
+  - **Commit point:** commit evidence for the new record (steering only)
+  - **Evidence:** qualified flush and byte-compared readback
+  - **Reconciler:** selection (Stage 1, `os_boot_ctl`)
+- **System update accepted (C2):**
+  - **Commit point:** commit evidence for the new record
+  - **Evidence:** qualified flush and byte-compared readback
+  - **Reconciler:** selection at the next boot
+- **Other `AOSC` publication (W1, the decrement, C5, `BCB-RESET`, the tooling `flags` bit 2 record):**
+  - **Commit point:** commit evidence for the new record
+  - **Evidence:** qualified flush and byte-compared readback
+  - **Reconciler:** selection at the next boot
+- **`AOSK` catalogue change:**
+  - **Commit point:** the hook's hardware commit after AlienFS's own commitment
+  - **Evidence:** `FsOutcome`, then readback
+  - **Reconciler:** AlienFS mount with `reconcile`
+- **Floor or recovery floor:**
+  - **Commit point:** exact counter readback equal to the target
+  - **Evidence:** readback per step
+  - **Reconciler:** next token-holding boot
+- **Rotation commit (Stage 1, step 5a):**
+  - **Commit point:** `HwAnchor` write
+  - **Evidence:** readback
+  - **Reconciler:** Stage 1: step 5a again at the next unrestricted boot before the write; the counter-gap completion of step 2 after it
+- **Release confirmed (C6):**
+  - **Commit point:** the kernel-held `release-confirmed` record is set (RAM only)
+  - **Evidence:** kernel state
+  - **Reconciler:** set again at the next boot
+- **Collection (C7):**
+  - **Commit point:** each staging deletion
+  - **Evidence:** AlienFS outcome
+  - **Reconciler:** repeated at the next boot
+- **Anchor-copy repair (R0):**
+  - **Commit point:** one independently returned unit per copy, each committed by its digest-compared readback
+  - **Evidence:** qualified flush and readback
+  - **Reconciler:** repeated at the next boot whose handoff reports it
+- **Update prepare (W0):**
+  - **Commit point:** W0 is a sequence of independently returned units, one per write, each with its own commit point (the anchor copy's digest readback, or the recovery slot's full verification); a partial W0 has committed the units already read back (its anchor copy is a prepared copy, `reserved` only once armed), which a retry of the same release reuses
+  - **Evidence:** readback and full slot verification
+  - **Reconciler:** the same update repeats the missing unit
+- **Authenticated read that exhausts its retries:**
+  - **Commit point:** none (a read)
+  - **Evidence:** the authenticated response
+  - **Reconciler:** `BootErrIndeterminate` with the object frozen until the next boot (Section 8.1)
+- **Slot write (W2):**
+  - **Commit point:** full slot verification of the read-back target
+  - **Evidence:** readback
+  - **Reconciler:** the target stays `EMPTY` until it passes
+- **`AOSCR1` mailbox write:**
+  - **Commit point:** the byte-compared readback of the record after a qualified flush
+  - **Evidence:** qualified flush and readback
+  - **Reconciler:** the request is offered once (Section 6.2 step 4), so a failed write is re-requested
+- **Factory reset:**
+  - **Commit point:** `ResetIntent` phase 1 written
+  - **Evidence:** `ResetIntent`, `ResetProgress` and counters
+  - **Reconciler:** Stage 1 resume by `ResetIntent`, formatter resume by `ResetProgress`
 
 - **ABI**: every public operation returns its `BootOutcome` (with `state'`) inside a successful `os_sys` trap result; an outer trap error is reserved for a state-free rejection before anything was issued, because the `os_sys` trap failure path restores the input state and would otherwise lose a freeze, a claim or a pending repair. A frozen TPM object (Section 8.1) is reconciled only in a later boot; a media write with `BootCommittedRepairPending` is repaired by its own evidence rules in the same boot when it can, and at the next boot when `bcb_write_frozen` forbids it (an `AOSC` mirror waits for the next publication).
 - **AlienFS mapping inside a step**: `FsOk` continues; `FsErrClean` maps to `BootErrClean` only while `issued = false` and nothing is committed; `FsCommittedRepairPending` and `FsErrIndeterminate` map to `BootErrIndeterminate` before the parent's own commit point is verified and to `BootCommittedRepairPending` after it (AlienFS has already quarantined itself as single owner; this layer never calls `enter-quarantine`).
@@ -1162,7 +1366,7 @@ Design targets until committed in `bench/alien_os/bpk_results.json` (Native = x8
 1. **Formal** (`make verify-alienboot`, track `bpk-1`): the extraction gate (the frozen emitted companions and signatures), `OsBootAccessExtracted` (`'extracted`, `lib/os_boot_access.aln`), `OsBootAccessSafety`, `OsBootAccessObligations` and `AlienOsBootCert` registered in `bench/verify/run_verify.aln`; byte-exact re-extraction; `B0..B22` and every Appendix D witness; `0 sorry`, `-DwarningAsError=true`, name-matched `#print axioms`; mutation gate (always-false and always `-1` mutants of every root, plus one targeted mutant per bracketed condition or branch of Appendix D) MUST fail. Wired into `make verify`.
 2. **Roots** (`tests/run_os_boot_access_test.aln`): every root at every boundary, argument-swap mutations, and the threaded sequence tests behind `B4`, `B15`, `B16` and `B22`.
 3. **Codecs and vectors** (`tests/run_os_bpk_codec_test.aln`): every Appendix C value recomputed from the regenerable fixtures; bit flips, truncation, trailing bytes, unsorted or duplicate keys, oversize lengths caught before allocation, the Appendix B.11 validation order, name grammars, the 64/65-leaf and empty-object `BlobRef` boundaries, and signed negative fixtures re-signed with the demo keys so they reach the intended check.
-4. **Verified boot and A/B** (`tests/run_os_vboot_test.aln`, simulator backend with fault injection at every write, flush and readback; currently implements the `AOSC` layer subset with a local simulator, while the shared AlienFS/`AOSC` fault-injection fixture and the Stage 1/TPM/kernel scenarios remain in track `bpk-3`): every cut of Sections 7.2 and 7.5; every slot and block classification including `UNKNOWN`, `NOVALID`, `CONFLICT` and identical duplicates; a `BCB-RESET` from Rows 1 and 4 and from bit 2, cut after each block, with a failed readback in the middle (the reset stops and the next boot selects the durable record); a same-boot selection after an uncertain flush (never commit evidence; `bcb_write_frozen` latched, no later `AOSC` write in that boot); an `UNKNOWN` block beside a `VALID` one (read-only routing) and beside none (recovery only); a read error on an envelope or payload (skip-this-boot, never `BAD`); `T0`/`T1` health checks using Stage 1's envelope verdict, every `T0`/`T1` and read-only-media boot restricted (no decrement, no `PENDING` boot, no runtime `AOSC` write), and a crash-looping tooling-written `GOOD` release left only through the physical recovery trigger; a reset-record fixture and its same-boot successor (bit 3 cleared); a platform hierarchy that stays enabled (early halt, never a handoff of any kind); a saved session left by a TPM Restart and a Stage 1 probe session (both flushed, none remaining at handoff); RAM contents of a vendor boot after a warm reset into development or recovery (zeroed, including poisoned slack inside preserved pages and changed memory layouts between boots); a boot from blank media where the boot drivers launch from the RAM copy of the payload region; a failed unseal (early halt); an `EMPTY` TPM with and without a confirmed provisioning (reboot into `OPERATIONAL`, or early halt); every Stage 1 mutation left unknown (early halt, except a `CTR-BOOT` step and a PCR 13 extend after a confirmed idle interface); an `AOSCR1` replayed in a later boot, written in a non-persistent boot or naming another `device_id` (ignored); a phase-2 boot cut at every milestone (resumed at the recorded step) and a format that always fails (tries exhausted, then the peer and recovery); forged `GOOD` state (no irreversible kernel step without a live token, the deadline resets an unhealthy boot, a restricted `GOOD` boot confirms the watchdog on the token alone, and a forged `GOOD` of a genuinely co-signed rotating release lets Stage 1 commit C3 early with the verified next-epoch recovery in place); a release whose `schema_epoch` differs (refused at V1); tampered envelope, unbound `TrustPackage`, rotating release without the current-set co-signature or without a verified next recovery meeting the final floor, a slot that passes its CIDs but fails full slot verification (refused at W2, V3, W0, C3 and C4r), a running slot with a missing system bundle (no health token), payload leaf tampering, admission failures after a CID match (proven failures only are marked `BAD`); an older validly signed release below the floor (`ERR_ROLLBACK`); cross-class and cross-tier releases; an all-zero `aosh1` on `T2`/`T3` (refused); rotation with a crash at every step including between the anchor and counter writes (completed by step 2 of the next boot), a rotating release confirmed by C2 and committed by Stage 1 at the next boot, a C3 boot whose rotating slot then fails its payload (no epoch-`e` slot is chosen; recovery runs), C3 skipped in every restricted boot, pre-checks (i) to (iii) failing one at a time (`c3_state = 3`, no reboot loop), a lost current anchor copy restored from a slot's `TrustPackage`, and a compromised-release kernel that tries to write `HwAnchor`, `CTR-TRUST-EPOCH` or `ResetIntent` (refused by the TPM); both recovery slots bad and root 6 call counts; ceremonies whose request is swapped after display (refused) and requests on a board without a console (only `FACTORY-RESET`); recovery and development key separation, and development refused with the recovery trigger held or during a reset; OTP interrupted-burn readbacks; range fetches with gaps, overlaps, duplicate `Content-Range` headers, short or long bodies or a changing total (aborted); and a KVM end-to-end boot through the VMM-side Stage 1 (`[SKIP]` without `/dev/kvm`).
+4. **Verified boot and A/B** (`tests/run_os_vboot_test.aln`, simulator backend with fault injection at every write, flush and readback; currently exercises `os_boot_ctl` over both a volatile-cache simulator and the shared AlienFS `SimMedia` NOR fault-injection fixture, `FloorPort`, the anchor-copy planner, and `os_keystore_be`/`os_keystore_sim`, while the Stage 1/TPM/kernel scenarios remain in track `bpk-3`): every cut of Sections 7.2 and 7.5; every slot and block classification including `UNKNOWN`, `NOVALID`, `CONFLICT` and identical duplicates; a `BCB-RESET` from Rows 1 and 4 and from bit 2, cut after each block, with a failed readback in the middle (the reset stops and the next boot selects the durable record); a same-boot selection after an uncertain flush (never commit evidence; `bcb_write_frozen` latched, no later `AOSC` write in that boot); an `UNKNOWN` block beside a `VALID` one (read-only routing) and beside none (recovery only); a read error on an envelope or payload (skip-this-boot, never `BAD`); `T0`/`T1` health checks using Stage 1's envelope verdict, every `T0`/`T1` and read-only-media boot restricted (no decrement, no `PENDING` boot, no runtime `AOSC` write), and a crash-looping tooling-written `GOOD` release left only through the physical recovery trigger; a reset-record fixture and its same-boot successor (bit 3 cleared); a platform hierarchy that stays enabled (early halt, never a handoff of any kind); a saved session left by a TPM Restart and a Stage 1 probe session (both flushed, none remaining at handoff); RAM contents of a vendor boot after a warm reset into development or recovery (zeroed, including poisoned slack inside preserved pages and changed memory layouts between boots); a boot from blank media where the boot drivers launch from the RAM copy of the payload region; a failed unseal (early halt); an `EMPTY` TPM with and without a confirmed provisioning (reboot into `OPERATIONAL`, or early halt); every Stage 1 mutation left unknown (early halt, except a `CTR-BOOT` step and a PCR 13 extend after a confirmed idle interface); an `AOSCR1` replayed in a later boot, written in a non-persistent boot or naming another `device_id` (ignored); a phase-2 boot cut at every milestone (resumed at the recorded step) and a format that always fails (tries exhausted, then the peer and recovery); forged `GOOD` state (no irreversible kernel step without a live token, the deadline resets an unhealthy boot, a restricted `GOOD` boot confirms the watchdog on the token alone, and a forged `GOOD` of a genuinely co-signed rotating release lets Stage 1 commit C3 early with the verified next-epoch recovery in place); a release whose `schema_epoch` differs (refused at V1); tampered envelope, unbound `TrustPackage`, rotating release without the current-set co-signature or without a verified next recovery meeting the final floor, a slot that passes its CIDs but fails full slot verification (refused at W2, V3, W0, C3 and C4r), a running slot with a missing system bundle (no health token), payload leaf tampering, admission failures after a CID match (proven failures only are marked `BAD`); an older validly signed release below the floor (`ERR_ROLLBACK`); cross-class and cross-tier releases; an all-zero `aosh1` on `T2`/`T3` (refused); rotation with a crash at every step including between the anchor and counter writes (completed by step 2 of the next boot), a rotating release confirmed by C2 and committed by Stage 1 at the next boot, a C3 boot whose rotating slot then fails its payload (no epoch-`e` slot is chosen; recovery runs), C3 skipped in every restricted boot, pre-checks (i) to (iii) failing one at a time (`c3_state = 3`, no reboot loop), a lost current anchor copy restored from a slot's `TrustPackage`, and a compromised-release kernel that tries to write `HwAnchor`, `CTR-TRUST-EPOCH` or `ResetIntent` (refused by the TPM); both recovery slots bad and root 6 call counts; ceremonies whose request is swapped after display (refused) and requests on a board without a console (only `FACTORY-RESET`); recovery and development key separation, and development refused with the recovery trigger held or during a reset; OTP interrupted-burn readbacks; range fetches with gaps, overlaps, duplicate `Content-Range` headers, short or long bodies or a changing total (aborted); and a KVM end-to-end boot through the VMM-side Stage 1 (`[SKIP]` without `/dev/kvm`).
 5. **TPM hostile transport** (the Stage 1 scenarios in `tests/run_os_keystore_tpm_s1_test.aln`, track `bpk-3`, and the runtime scenarios in `tests/run_os_keystore_tpm_test.aln`, track `bpk-4`; a reference TPM 2.0 simulator behind a hostile transport model; `[SKIP]` without one, a track without a simulator validates nothing about hostile-transport behavior, and no such claim is made before it passes; recorded simulator transcripts cover a protected write, an `AUTHREAD` read, the auxiliary `PolicySecret`, a single-branch and an `OR`-branch policy, saved-context cleanup and a TPM Restart): a malicious `tpm_drv` that opens its own sessions in vendor mode, hijacks a session the kernel satisfied, substitutes parameters, omits auxiliary sessions, replays, reorders, delays a write past a readback, forges an error response and then lets the command complete late (the object stays frozen until the next boot, whose authenticated readback decides), strips or substitutes the binding of `TPM2_StartAuthSession` and then tries to issue the authorized command itself or with changed session attributes such as parameter decryption (refused through `PolicyAuthValue` with `S_rec`; the test checks the actual NV contents, not only the broker's outcome), and times out every command (all writes MUST fail or freeze, never succeed); a check that no command uses a non-zero `expiration` and that no runtime command or response carries a secret; seed creation data with `creationPCR = {2, 4, 7, 16}`, another bank, another locality, another parent or a non-empty `outsideInfo` (refused); a TPM clear followed by lookalike provisioning (refused by the creation data and writer-authority checks); a cut at every provisioning step, including right after the SRK persist, between the seed `Create`, `Load` and `EvictControl`, between the marker write and its lock, and between each hierarchy-authorization change (`INCOMPLETE` undone, completion after the marker); a resident unsigned or third-party boot-services driver (unseal fails through PCR 2 or 7); counters with arbitrary initial values (correct logical values); `CTR-BOOT` across disorderly resets (never repeats); `TPM_RC_NV_RATE` from Stage 1 (resolved by the completion predicate and readback) and from the kernel path (the object freezes until the next boot).
 6. **System bundles and `os_init`** (`tests/run_os_init_test.aln`): a modified system-bundle entry or resource (refused by verify-before-map and `pinned_cid`); a bundle whose requests differ from its certified rows, declares `SCOPE-USER` or carries a keystore request (refused by the release builder); a forged plaintext root re-mint field naming a packaged domain or `os_init` (no capability minted); re-signed manifests that bypass the release builder with `sig_policy != 0`, a non-zero `publisher_key_id`, `SCOPE-USER`, a keystore request, `optional = 1`, a `conf_cls != 0` resource or a resource above 1 MiB (each refused by the manifest-only stage at V2, W2, in full slot verification and at launch), and a correctly signed manifest with an unmatched IPC request or a `dom_sinks_cap` mismatch, which passes V2 and is refused by the boot-time policy join; a `ui-decode` with a `requires` edge, a grant row or a `crit` flag (refused); respawn through the verified gate only, and every other creation route refused for packaged domains; the boot drivers launched from the RAM copy of the payload region; instance-tagged stale and late events; supervisor-caused `KFAILED`; restart storms; quarantine release by a burned receipt with a generation-conditional re-instantiation (replays and stale incarnations refused); and the live capability table of `os_init`.
 7. **Keystore** (`tests/run_os_keystore_test.aln`): Appendix C derivation and tag vectors; `DSK` released only in `MODE-VENDOR` boots and only for the live wipe epoch; no app-facing key operation in v1 (the reserved `ASK` and `FK` KATs are checked as vectors only); freshness with forks before and after anchoring, crashes between every step of a transition, a genesis repeated after a cut, a pending genesis committed instead of replaced, an unreadable genesis image (no write), every row of the genesis table of Section 8.6 including an authenticated but unmatched image and a rewound milestone, a factory reset followed by a mount (the catalogue's initial `table_gen` is the record's successor), a genesis that leaves co-located `AOSC` blocks untouched, a stale `pend` replaced by the phase-2 rule (never below `gen` or `cur`), a forged `ResetProgress` (a skipped or repeated format, never data loss), and an `AOSK` change through every AlienFS writer including compaction and Step C repairs; a factory reset cut at every substep, phase and milestone: after the `CTR-WIPE-EPOCH` step no old device key is released again (the old-key release fence), and the cryptographic-erasure claim holds only after the verified salt replacement, subject to the residual of Section 8.7.
@@ -1176,16 +1380,22 @@ Owned files are disjoint across tracks; the shared spine files (`lib/os_sys.aln`
 
 - **`bpk-1-proven-boot-lean`** (deps: none): `lib/os_boot_access.aln`, `lib/os_boot_cert.aln`, `bench/verify/os/{OsBootAccessExtracted,OsBootAccessSafety,OsBootAccessObligations,AlienOsBootCert}.lean`, `tests/run_os_boot_access_test.aln`, and the shared spine edits; first deliverable: the extraction gate.
 - **`bpk-2-codecs-signatures`** (deps: `bpk-1`; implemented): `lib/os_boot_codec.aln`, `lib/os_boot_blob.aln`, `lib/os_boot_sig.aln`, `lib/os_boot_kdf.aln`, `lib/os_boot_policy.aln` (the Section 9.1 rules that need no companion rows, and the Section 5.3 policy join; the `AOSN1` update-row shape and the pre-mount closure over HW-HAL device rows join it with `bpk-5`, and until then a non-zero `update_grant_id` is refused), `tools/scripts/alien-pkg.aln`, `tests/run_os_bpk_codec_test.aln` (API and vector freeze at merge; the admissible v1 fixture of Appendix C and codec-level fixtures for the three baselines of item 17 are frozen there, each passing codec-level slot verification with its blob mutation failing that blob's CID; their payloads are demo bytes and the `T2` fixture's `aosh1` a placeholder, so the loadable images and the qualified test board map that make them executable baselines, and the first rejections item 17 names (V2, the launch's `cid_ok`, the health token's readback), land with `bpk-3` (the boot driver) and `bpk-5` (launch and health token); the `AOSC` vectors of items 10 and 18 are checked with `os_boot_ctl` in `bpk-3`; `os_boot_kdf` meets the logging half of CS-4, and the retirement of its salt-bearing buffers is a `bpk-3` Stage 1 obligation, since Alien strings cannot be overwritten in place).
-- **`bpk-3-verified-boot-ab`** (deps: `bpk-2`, SPINE-9; the `AOSC` layer of `lib/os_boot_ctl.aln` and the `AOSC` subset of `tests/run_os_vboot_test.aln` implemented, the rest pending): `lib/os_boot_ctl.aln`, `lib/os_keystore_be.aln`, `lib/os_keystore_sim.aln`, `lib/os_keystore_tpm_wire.aln` (the shared TPM marshalling leaf, with link-symbol checks), `lib/os_keystore_tpm_s1.aln`, the kernel's boot commit service and formatter integration, `examples/alien_os/boot_stage1/{stage1.aln,README.md}`, `tests/run_os_vboot_test.aln`, `tests/run_os_keystore_tpm_s1_test.aln`.
+- **`bpk-3-verified-boot-ab`** (deps: `bpk-2`, SPINE-9; `lib/os_boot_ctl.aln`, `lib/os_keystore_be.aln`, `lib/os_keystore_sim.aln` and their suites in `tests/run_os_vboot_test.aln` implemented, the TPM and Stage 1/kernel modules pending): `lib/os_boot_ctl.aln`, `lib/os_keystore_be.aln`, `lib/os_keystore_sim.aln`, `lib/os_keystore_tpm_wire.aln` (the shared TPM marshalling leaf, with link-symbol checks), `lib/os_keystore_tpm_s1.aln`, the kernel's boot commit service and formatter integration, `examples/alien_os/boot_stage1/{stage1.aln,README.md}`, `tests/run_os_vboot_test.aln`, `tests/run_os_keystore_tpm_s1_test.aln`.
 - **`bpk-4-keystore`** (deps: `bpk-1`, `bpk-3`; AlienFS `afs-4`; SPINE-5 (b, k, l, m)): `lib/os_keystore.aln`, `lib/os_keystore_tpm.aln` (the kernel sessions), `tests/run_os_keystore_test.aln` and `tests/run_os_keystore_tpm_test.aln` (the runtime TPM tests; the Stage 1 TPM tests are `tests/run_os_keystore_tpm_s1_test.aln`, owned by `bpk-3`).
 - **`bpk-5-packages-init`** (deps: `bpk-2`, `bpk-3`, `bpk-4`, SPINE-5 (l, m), SPINE-6, SPINE-7, SPINE-8): `lib/os_init.aln`, `lib/os_init_pkg.aln` (system-bundle launch), the kernel's verified launch gate and resource broker integration, `tests/run_os_init_test.aln`.
 - **`bpk-6-wasm-modularity-bench`** (deps: all): `examples/alien_os/bpk_wasm.aln`, `tests/run_os_bpk_modularity_test.aln`, `bench/alien_os/bpk_bench.aln`, `bench/alien_os/bpk_results.json`, responsive Light/Dark benchmark SVGs.
 - **Review decisions and deferred findings** (Design Review Guide, `docs/DESIGN-REVIEW.md`): the review passed round 15 without closing the gate, so after round 19 it escalated to the maintainer, who approved the rescope of Option B (TPM-hardware releases only by powered-off external flashing; device-key confidentiality and vendor-writer integrity only on verified-boot boards; no networking fixture in the signed `T3-Wasm` demo and no decoder jobs on signed boot-pkg profiles in v1) and the move of the remaining non-core findings into this wave plan. Each deferred finding keeps its invariant and test:
 
-  | Finding | Class, severity | Invariant | Test | Wave |
-  | :--- | :--- | :--- | :--- | :--- |
-  | `X19-M13` joint lifecycle publication cut | non-core (companion integration), MEDIUM | a domain becomes runnable only after every companion's final publication of its rows has committed under that companion's own guard, and a retired generation's rows are torn down by each companion before the identity is reused; no companion keeps acting on a retired generation past its own fence, and receipt burn keeps the no-edge rule of Section 9.5 | `tests/run_os_init_test.aln`: an AlienNet publication and an armed desktop ticket racing a claimed restart, and a spawn whose companion publication fails | settle by test in wave `bpk-5` |
-  | `X19-M7`, `Z19-M3` decoder-job admission contract | non-core (Desktop Shell integration), MEDIUM; gated off in v1 | a decoder job runs only from a release-listed bundle whose entry `BlobRef` CID matches the bundle and whose raw `sha256` matches the Shell's `DomRow.module_cid`, with a Section 5.2-valid `app_id`; v1 launches none | joint vectors with the Desktop Shell, and a negative test that no signed v1 profile launches a decoder job | settle by spike or test in wave `bpk-5`, with the Desktop Shell |
+  - **`X19-M13` joint lifecycle publication cut:**
+    - **Class, severity:** non-core (companion integration), MEDIUM
+    - **Invariant:** a domain becomes runnable only after every companion's final publication of its rows has committed under that companion's own guard, and a retired generation's rows are torn down by each companion before the identity is reused; no companion keeps acting on a retired generation past its own fence, and receipt burn keeps the no-edge rule of Section 9.5
+    - **Test:** `tests/run_os_init_test.aln`: an AlienNet publication and an armed desktop ticket racing a claimed restart, and a spawn whose companion publication fails
+    - **Wave:** settle by test in wave `bpk-5`
+  - **`X19-M7`, `Z19-M3` decoder-job admission contract:**
+    - **Class, severity:** non-core (Desktop Shell integration), MEDIUM; gated off in v1
+    - **Invariant:** a decoder job runs only from a release-listed bundle whose entry `BlobRef` CID matches the bundle and whose raw `sha256` matches the Shell's `DomRow.module_cid`, with a Section 5.2-valid `app_id`; v1 launches none
+    - **Test:** joint vectors with the Desktop Shell, and a negative test that no signed v1 profile launches a decoder job
+    - **Wave:** settle by spike or test in wave `bpk-5`, with the Desktop Shell
 
   LOW findings stay in the review record.
 - **Post-v1** (out of scope here): the recovery-hosted service tooling amendment (survivability-preserving re-imaging and rotation staging from a recovery boot, using the HW-HAL `SERVICE` partition); the writer-credential rollover amendment (a ceremony-owned, crash-safe re-keying of `S_vendor`, `S_rec` and `B`, so that recovery from a vendor-kernel compromise needs no re-provisioning, Section 1.3); the install amendment (dynamic install of store-signed apps: the `.aosa` container and its signature envelope, publisher keys and rotation, the anchored package registry with its journal and reachability rules, install, update, uninstall and reinstall transactions, launch-time grant recomputation under signed ceilings with launch claims and AlienNet derivation, roots 11, 12, 13 and 15, and `TC-STORE`/`TC-UNTRUSTED` apps); the user-factor amendment (`KC-AFU` and `KC-UNLOCKED` keys with a hardware attempt limit, user stores, enrollment and factor change from the lock screen, the keystore lock fence as one transition with the Desktop Shell's `LOCKING` step, `SCOPE-USER`, root 22 and `ERR_LOCKED`); the consent amendment (INSTALL receipts, the journaled staging reservation, consent keys, durable consent and re-consent); writable `T3-Wasm` persistence with a WebCrypto-wrapped seed; the `T1-Enc` DICE keystore; OTP anchor rotation; owner features (a device owner set, owner-signed apps `TC-OWNER`/`SIGPOL-OWNER`, headless consent statements, signed owner instructions and an owner-signed OS mode: mode `2`, statement kinds `6` to `9` and `11`, the HW-HAL `OWNER-SVN` counter); schema-changing system releases with kernel trial snapshots of the data they migrate; `AOSK` store identity migration; native-backend update fetch once AlienNet adds native TCP; A/B Stage 1 policy slots through `PolicyAuthorizeNV`; `T1-TLS` once AlienNet supports it; remote attestation (quotes and DICE alias certificates); microcontroller and execute-in-place Stage 1; boot-Space evolution and sealed-Space reclamation; the TrustZone backend once an RPMB transport exists.
@@ -1485,63 +1695,186 @@ Provisioned = AOSPV1 (B.3)                                            ; written 
 
 Each document is processed strictly in this order: read only the listed framing, check every length against the cap before allocating, authenticate, then decode and apply the semantic rules.
 
-| Document | Cap | Read before authentication | Authenticated by | Semantic rules after authentication |
-| :--- | :--- | :--- | :--- | :--- |
-| Slot image | slot partition size | magic, three `u32` lengths, then the region length computed from the authenticated `AOSU1` | `AOSU1` signature, CIDs | region length = `kernel_size + init_size + sum(bundle_len)` |
-| `AOSU1_wire` | `65,536 B` | nothing | `SigBlock` (kind 2 or 3) | B.6 order and offsets; `trust_pkg_digest`, `next_recovery` and the package presence agree; `release_kind` in `{1, 2}`; `max_tries` in `1..7`, `release_seq` in `1..BA-MAX-ID` and a positive, representable `trial_deadline_ms` on profiles with a trial (checked by the authenticated decoder that Stage 1, V1, flashing tools and full slot verification share) |
-| `SigBlock` | `54,481 B` | `count`, then per entry `key_id` (fixed sizes), checked strictly ascending (unique) before any signature | per-entry signatures | none further |
-| `TrustPackage` | `118,489 B` | two `u32` lengths; present only in a `REL-SYSTEM` release (`release_kind = 1`, signed with statement kind 2), refused in any recovery release | digest in `AOSU1`, kind-1 statement | B.2; root 10 |
-| `AOST1_wire` | `64,000 B` | nothing | `HwAnchor.aost1` or the kind-1 statement | Section 4.2 validation |
-| `SysBundle` | `65,540 B` plus blob sizes | the `u32` length | `aosa1` listed in the verified `AOSU1` | `sig_policy = 0`; blob sizes from the manifest; every CID |
-| `AOSA1_wire` | `65,536 B` | nothing | statement or `AOSU1` membership | Section 5.2 names, orders, `n_ui <= 1` |
-| `AOSI1_wire` | `65,536 B` | nothing | `AOSU1.aosi1` | Section 9.1 validation |
-| `AOSFB1` | anchors partition region | the `u32` lengths | `AOSBS1` digest equal to `aosbs1_pin`, then every CID | exactly the referenced objects |
-| `AOSC` | `128 B` | all bytes (CRC first; geometry is a trusted board constant) | nothing (steering only) | Section 7.2 |
-| `AOSCR1` | exactly `64 B` | all bytes (fixed layout) | console confirmation of the displayed request (Section 6.2 step 5) | a defined action; this boot persistent; `device_id` equal; `boot_index` positive and equal to the live index minus 1 |
-| `AOSUPD1` | each slot image at most its partition size, and the checked total including the 24 framing bytes | magic and the two `u64` lengths (exact-limit and one-byte-over cases are tested) | the contained slot images (as above) | Section 7.4 |
-| Install-amendment formats (`.aosa`, `AOSSIG1`, `AOSAPR1`, registry state) | n/a | n/a | n/a | not decoded by any v1 path |
-| Release confirmation | `4,096 B` | the Desktop Shell's receipt frame | the kernel `receipt-burn` transition | Section 9.5 |
+- **Slot image:**
+  - **Cap:** slot partition size
+  - **Read before authentication:** magic, three `u32` lengths, then the region length computed from the authenticated `AOSU1`
+  - **Authenticated by:** `AOSU1` signature, CIDs
+  - **Semantic rules after authentication:** region length = `kernel_size + init_size + sum(bundle_len)`
+- **`AOSU1_wire`:**
+  - **Cap:** `65,536 B`
+  - **Read before authentication:** nothing
+  - **Authenticated by:** `SigBlock` (kind 2 or 3)
+  - **Semantic rules after authentication:** B.6 order and offsets; `trust_pkg_digest`, `next_recovery` and the package presence agree; `release_kind` in `{1, 2}`; `max_tries` in `1..7`, `release_seq` in `1..BA-MAX-ID` and a positive, representable `trial_deadline_ms` on profiles with a trial (checked by the authenticated decoder that Stage 1, V1, flashing tools and full slot verification share)
+- **`SigBlock`:**
+  - **Cap:** `54,481 B`
+  - **Read before authentication:** `count`, then per entry `key_id` (fixed sizes), checked strictly ascending (unique) before any signature
+  - **Authenticated by:** per-entry signatures
+  - **Semantic rules after authentication:** none further
+- **`TrustPackage`:**
+  - **Cap:** `118,489 B`
+  - **Read before authentication:** two `u32` lengths; present only in a `REL-SYSTEM` release (`release_kind = 1`, signed with statement kind 2), refused in any recovery release
+  - **Authenticated by:** digest in `AOSU1`, kind-1 statement
+  - **Semantic rules after authentication:** B.2; root 10
+- **`AOST1_wire`:**
+  - **Cap:** `64,000 B`
+  - **Read before authentication:** nothing
+  - **Authenticated by:** `HwAnchor.aost1` or the kind-1 statement
+  - **Semantic rules after authentication:** Section 4.2 validation
+- **`SysBundle`:**
+  - **Cap:** `65,540 B` plus blob sizes
+  - **Read before authentication:** the `u32` length
+  - **Authenticated by:** `aosa1` listed in the verified `AOSU1`
+  - **Semantic rules after authentication:** `sig_policy = 0`; blob sizes from the manifest; every CID
+- **`AOSA1_wire`:**
+  - **Cap:** `65,536 B`
+  - **Read before authentication:** nothing
+  - **Authenticated by:** statement or `AOSU1` membership
+  - **Semantic rules after authentication:** Section 5.2 names, orders, `n_ui <= 1`
+- **`AOSI1_wire`:**
+  - **Cap:** `65,536 B`
+  - **Read before authentication:** nothing
+  - **Authenticated by:** `AOSU1.aosi1`
+  - **Semantic rules after authentication:** Section 9.1 validation
+- **`AOSFB1`:**
+  - **Cap:** anchors partition region
+  - **Read before authentication:** the `u32` lengths
+  - **Authenticated by:** `AOSBS1` digest equal to `aosbs1_pin`, then every CID
+  - **Semantic rules after authentication:** exactly the referenced objects
+- **`AOSC`:**
+  - **Cap:** `128 B`
+  - **Read before authentication:** all bytes (CRC first; geometry is a trusted board constant)
+  - **Authenticated by:** nothing (steering only)
+  - **Semantic rules after authentication:** Section 7.2
+- **`AOSCR1`:**
+  - **Cap:** exactly `64 B`
+  - **Read before authentication:** all bytes (fixed layout)
+  - **Authenticated by:** console confirmation of the displayed request (Section 6.2 step 5)
+  - **Semantic rules after authentication:** a defined action; this boot persistent; `device_id` equal; `boot_index` positive and equal to the live index minus 1
+- **`AOSUPD1`:**
+  - **Cap:** each slot image at most its partition size, and the checked total including the 24 framing bytes
+  - **Read before authentication:** magic and the two `u64` lengths (exact-limit and one-byte-over cases are tested)
+  - **Authenticated by:** the contained slot images (as above)
+  - **Semantic rules after authentication:** Section 7.4
+- **Install-amendment formats (`.aosa`, `AOSSIG1`, `AOSAPR1`, registry state):**
+  - **Cap:** n/a
+  - **Read before authentication:** n/a
+  - **Authenticated by:** n/a
+  - **Semantic rules after authentication:** not decoded by any v1 path
+- **Release confirmation:**
+  - **Cap:** `4,096 B`
+  - **Read before authentication:** the Desktop Shell's receipt frame
+  - **Authenticated by:** the kernel `receipt-burn` transition
+  - **Semantic rules after authentication:** Section 9.5
 
 ### B.12 TPM 2.0 Object & Index Templates and Per-Command Sessions
 
 Every name below is pinned by the board profile in its provisioned state (`TPMA_NV_WRITTEN` set and, for write-once records, `TPMA_NV_WRITELOCKED` set), except the device-specific SRK and seed names, which live in the write-locked pin record; commands name each index by its current Name, which TPM 2.0 changes when the index is first written and again when it is write-locked. A branch `B(w, cc)` is `PolicySecret(A_w)` AND `PolicyAuthValue` AND `PolicyCommandCode(cc)`; each index has exactly one `authPolicy`, the `PolicyOR` of the branches listed (or the single branch when only one is listed). `W` and `C` abbreviate `W-VENDOR` and `W-CEREMONY`; every protected index has `TPMA_NV_POLICYWRITE`, `TPMA_NV_NO_DA`, no `TPMA_NV_ORDERLY` and no `*_STCLEAR` attribute, and `authValue = S_rec`; every write is the full index at offset 0. No object or index in v1 is dictionary-attack protected. The fixed inventory, in marker order, with its normative handles (NV indices in the TCG owner range `0x01800000..0x01BFFFFF`, persistent objects in the owner range `0x81000000..0x817FFFFF`; a board profile may not move them): `A_ceremony` `0x01A1B000`, `A_vendor` `0x01A1B001`, `B_idx` `0x01A1B002`, lineage `0x01A1B003`, device id `0x01A1B004`, pin record `0x01A1B005`, creation evidence `0x01A1B006`, counter bases `0x01A1B007`, provisioned marker `0x01A1B008`, `HwAnchor` `0x01A1B009`, `ModeRecord` `0x01A1B00A`, `ResetIntent` `0x01A1B00B`, `ResetProgress` `0x01A1B00C`, wipe salt `0x01A1B00D`, `CTR-SVN` `0x01A1B00E`, `CTR-RECOVERY-SVN` `0x01A1B00F`, `CTR-TRUST-EPOCH` `0x01A1B010`, `CTR-WIPE-EPOCH` `0x01A1B011`, `CTR-BOOT` `0x01A1B012`, and the `AOSK` freshness record `0x01A1B013`; the SRK at `0x8101A1B0` and the seed object at `0x8101A1B1`. The board profile pins every index's template (size, type and attributes as in this table) and its provisioned Name; track `bpk-3` publishes the computed Names as conformance vectors.
 
-| Object or index | Type and extra attributes | `authPolicy` branches |
-| :--- | :--- | :--- |
-| SRK | persistent ECC P-256 storage primary (TCG template) at the pinned SRK handle, owner hierarchy | empty `authValue` |
-| Seed object | keyedHash sealed data, 32 B, at the pinned seed handle; `fixedTPM`, `fixedParent`, `userWithAuth = 0`, `adminWithPolicy = 1`, `noDA`; `creationPCR = {2, 4, 7, 12}` (SHA-256 bank) | `PolicyPCR(2, 4, 7 = provisioned values, 12 = 0) AND PolicyCommandCode(Unseal)` |
-| `A_ceremony`, `A_vendor`, `B_idx` | ordinary, 1 B; `AUTHREAD`, `AUTHWRITE`, `WRITEDEFINE`, `NO_DA`, written and write-locked before any other index is defined; `authValue` = `S_ceremony`, `S_vendor`, `B` | empty `authPolicy` (usable only through their `authValue`) |
-| Lineage (64 B), device id, pin record, creation evidence, counter bases, provisioned marker | ordinary; `AUTHREAD`, `WRITEDEFINE` | `B(C, NV_Write)`, `B(C, NV_WriteLock)` |
-| `HwAnchor` | ordinary; `AUTHREAD` | `B(C, NV_Write)` (provisioning and the Stage 1 rotation commit; no kernel can write it) |
-| `AOSK` freshness record | ordinary, 72 B; `AUTHREAD` | `B(W, NV_Write)` |
-| `ModeRecord` | ordinary, 1 B; `AUTHREAD` | `B(C, NV_Write)` |
-| `ResetIntent` | ordinary, 13 B; `AUTHREAD` | `B(C, NV_Write)` (no kernel can start, resume or reopen a reset) |
-| `ResetProgress` | ordinary, 5 B; `AUTHREAD` | `B(W, NV_Write)` (provisioning writes its initial value through the kernel branch, since Stage 1 derives `S_vendor`) |
-| Wipe salt | ordinary, 36 B; `POLICYREAD` | `B(C, NV_Write)`, `B(C, NV_Read)` (Stage 1 only; no runtime branch exists) |
-| `CTR-SVN`, `CTR-RECOVERY-SVN` | `TPM_NT_COUNTER`; `AUTHREAD` | `B(W, NV_Increment)` |
-| `CTR-TRUST-EPOCH` | `TPM_NT_COUNTER`; `AUTHREAD` | `B(C, NV_Increment)` |
-| `CTR-WIPE-EPOCH`, `CTR-BOOT` | `TPM_NT_COUNTER`; `AUTHREAD` (never `ORDERLY`) | `B(C, NV_Increment)` |
-| Hierarchies | owner, endorsement and lockout `authPolicy` empty; authorizations random and discarded last (endorsement, lockout, owner); platform hierarchy disabled (`phEnable` clear) before every handoff | none usable after provisioning |
+- **SRK:**
+  - **Type and extra attributes:** persistent ECC P-256 storage primary (TCG template) at the pinned SRK handle, owner hierarchy
+  - **`authPolicy` branches:** empty `authValue`
+- **Seed object:**
+  - **Type and extra attributes:** keyedHash sealed data, 32 B, at the pinned seed handle; `fixedTPM`, `fixedParent`, `userWithAuth = 0`, `adminWithPolicy = 1`, `noDA`; `creationPCR = {2, 4, 7, 12}` (SHA-256 bank)
+  - **`authPolicy` branches:** `PolicyPCR(2, 4, 7 = provisioned values, 12 = 0) AND PolicyCommandCode(Unseal)`
+- **`A_ceremony`, `A_vendor`, `B_idx`:**
+  - **Type and extra attributes:** ordinary, 1 B; `AUTHREAD`, `AUTHWRITE`, `WRITEDEFINE`, `NO_DA`, written and write-locked before any other index is defined; `authValue` = `S_ceremony`, `S_vendor`, `B`
+  - **`authPolicy` branches:** empty `authPolicy` (usable only through their `authValue`)
+- **Lineage (64 B), device id, pin record, creation evidence, counter bases, provisioned marker:**
+  - **Type and extra attributes:** ordinary; `AUTHREAD`, `WRITEDEFINE`
+  - **`authPolicy` branches:** `B(C, NV_Write)`, `B(C, NV_WriteLock)`
+- **`HwAnchor`:**
+  - **Type and extra attributes:** ordinary; `AUTHREAD`
+  - **`authPolicy` branches:** `B(C, NV_Write)` (provisioning and the Stage 1 rotation commit; no kernel can write it)
+- **`AOSK` freshness record:**
+  - **Type and extra attributes:** ordinary, 72 B; `AUTHREAD`
+  - **`authPolicy` branches:** `B(W, NV_Write)`
+- **`ModeRecord`:**
+  - **Type and extra attributes:** ordinary, 1 B; `AUTHREAD`
+  - **`authPolicy` branches:** `B(C, NV_Write)`
+- **`ResetIntent`:**
+  - **Type and extra attributes:** ordinary, 13 B; `AUTHREAD`
+  - **`authPolicy` branches:** `B(C, NV_Write)` (no kernel can start, resume or reopen a reset)
+- **`ResetProgress`:**
+  - **Type and extra attributes:** ordinary, 5 B; `AUTHREAD`
+  - **`authPolicy` branches:** `B(W, NV_Write)` (provisioning writes its initial value through the kernel branch, since Stage 1 derives `S_vendor`)
+- **Wipe salt:**
+  - **Type and extra attributes:** ordinary, 36 B; `POLICYREAD`
+  - **`authPolicy` branches:** `B(C, NV_Write)`, `B(C, NV_Read)` (Stage 1 only; no runtime branch exists)
+- **`CTR-SVN`, `CTR-RECOVERY-SVN`:**
+  - **Type and extra attributes:** `TPM_NT_COUNTER`; `AUTHREAD`
+  - **`authPolicy` branches:** `B(W, NV_Increment)`
+- **`CTR-TRUST-EPOCH`:**
+  - **Type and extra attributes:** `TPM_NT_COUNTER`; `AUTHREAD`
+  - **`authPolicy` branches:** `B(C, NV_Increment)`
+- **`CTR-WIPE-EPOCH`, `CTR-BOOT`:**
+  - **Type and extra attributes:** `TPM_NT_COUNTER`; `AUTHREAD` (never `ORDERLY`)
+  - **`authPolicy` branches:** `B(C, NV_Increment)`
+- **Hierarchies:**
+  - **Type and extra attributes:** owner, endorsement and lockout `authPolicy` empty; authorizations random and discarded last (endorsement, lockout, owner); platform hierarchy disabled (`phEnable` clear) before every handoff
+  - **`authPolicy` branches:** none usable after provisioning
 
 **Per-command sessions.** Authorization by command class: every kernel command that authorizes an NV object (a protected write, increment or `AUTHREAD` read) uses a target session bound to `B_idx`; `PCR_Extend` uses the empty password session, and `PCR_Read` has no authorization handle; `StartAuthSession`, `FlushContext`, `NV_ReadPublic`, `GetCapability` and `GetRandom` take no authorization. The bound target session has `tpmKey = TPM_RH_NULL`, `symmetric = TPM_ALG_NULL`, `authHash = SHA256`, a 32-byte `nonceCaller` (in Stage 1 drawn from `TPM2_GetRandom` with exact-length accumulation, a short reply being re-requested and never padded; at run time constructed by the kernel as Section 8.2 specifies, so it never repeats), `continueSession = 0`, no audit or encryption attribute; a `PolicySecret` is additionally authorized by an auxiliary unbound HMAC session whose HMAC key is `sessionKey_aux || S_w`. The broker computes every HMAC as HMAC-SHA256 under `sessionKey || authValue` (the `authValue` is `S_rec` for every protected record and `S_w` in the auxiliary session, whose own session key is empty because it is unbound and unsalted) over the TPM authorization transcript beginning with `cpHash` (command code, handle Names, parameters), followed by `nonceCaller`, `nonceTPM` and the session attributes as TPM 2.0 Part 1 defines, and verifies every response HMAC over the transcript beginning with `rpHash` (response code, command code, response parameters), followed by `nonceTPM`, then `nonceCaller`, then the session attributes, as TPM 2.0 Part 1 orders them with its own key; TPM structures are big-endian, the one exception to Appendix B.1. Because `TPM2_StartAuthSession` is unauthenticated, a transport may strip or substitute a binding; the table therefore never relies on the binding for confidentiality, and no runtime command or response carries a secret. The exact byte transcripts (nonce order, attribute bytes, HMAC inputs, the null ticket `TPM_ST_AUTH_SECRET` with an empty digest that `expiration = 0` returns, and the creation data's locality bitmap `TPMA_LOCALITY` = `0x01`) are frozen as conformance vectors by track `bpk-3`.
 
-| Command | Issuer | Authorization | Completion predicate and outcome rule |
-| :--- | :--- | :--- | :--- |
-| `NV_Write`, `NV_Increment`, `NV_WriteLock` on a protected record | Stage 1, kernel | a fresh policy session satisfying the record's branch, in this exact order: `PolicySecret(A_w, nonceTPM, cpHashA, "", 0)` authorized by an auxiliary HMAC session keyed with `S_w`, then `PolicyAuthValue`, then `PolicyCommandCode(cc)`, then `PolicyOR` over the record's branch digests (omitted for a single-branch record); the final command's HMAC keys on `sessionKey || S_rec` | readback of the value, or of `old`/`old + 1`, or of `TPMA_NV_WRITELOCKED`; kernel: issued from the `PolicySecret` on, and anything but a verified response HMAC freezes the object (Section 8.1) |
-| `NV_Read` of the wipe salt | Stage 1 only | the `B(C, NV_Read)` branch | a read: may be repeated |
-| `NV_Read` of records | Stage 1, kernel | kernel: an HMAC session bound to `B_idx` with the record's `authValue` `S_rec` (`AUTHREAD`); Stage 1: the same, after the unseal | a read: re-read in a fresh session up to 4 times; kernel: only then is the object frozen |
-| `NV_ReadPublic` | Stage 1 only | none (the command has no authorization handle); the kernel uses the pinned names instead | Stage 1 compares the returned public area's Name with the pin |
-| `Unseal` of the seed | Stage 1 | a policy session: `PolicyPCR` and `PolicyCommandCode` | a read; failure is an early halt |
-| `PolicySecret`, `PolicyAuthValue`, `PolicyPCR`, `PolicyCommandCode`, `PolicyOR` | Stage 1, kernel | the policy session (and, for `PolicySecret`, the HMAC session keyed with `S_w`) | no state outside the session; a failure aborts the operation (on the kernel path, an unverified outcome after a `PolicySecret` was sent still freezes the object) |
-| `StartAuthSession`, `FlushContext` | Stage 1, kernel | none (unauthenticated) | the binding is never relied on; Stage 1 flushes every loaded and saved session it finds at the start of each boot and every session it started before each handoff or halt, verified with `GetCapability(TPM_CAP_HANDLES)` (a remaining session is a halt) |
-| `NV_Write`, `NV_WriteLock` of `A_ceremony`, `A_vendor`, `B_idx` | Stage 1 only, at provisioning | an HMAC session keyed with the index's own `authValue` (`AUTHWRITE`), never a password session, so the secret, which `NV_DefineSpace` already carried once, is not re-sent | `TPMA_NV_WRITTEN` and `TPMA_NV_WRITELOCKED` read back with `NV_ReadPublic`, and the Name recomputed |
-| `PCR_Extend` | Stage 1 (PCRs 12, 13), kernel (PCR 14) | the empty password session (`TPM_RS_PW`) on the PCR handle; no response evidence | PCR 12: the readback decides, and the closed value is exactly `sha256(32 x 0x00 || pcr12_close)`; PCR 13: an unknown outcome, after a confirmed idle interface, marks the measurement report incomplete; PCR 14 is an unauthenticated runtime log path that the transport can also extend |
-| `PCR_Read` | Stage 1, kernel | none (the command has no authorization handle); no response evidence | a read: may be repeated; never authenticated evidence |
-| `CreatePrimary`, `Create`, `Load` (SRK and seed) | Stage 1 only, at provisioning | the owner hierarchy with its still-empty authorization, and the SRK | transient objects with no persistent effect: lost ones are re-created after a TPM Reset; `Create` returns the creation data and ticket kept in RAM |
-| `EvictControl` (SRK and seed) | Stage 1 only, at provisioning and cleanup | the owner hierarchy with its still-empty authorization | the persistent handle's presence and Name, read back |
-| `NV_DefineSpace`, `NV_UndefineSpace` | Stage 1 only | the owner hierarchy while its authorization is empty | the index's presence and public area, read back |
-| `HierarchyChangeAuth`, `DictionaryAttackParameters` (`maxTries`, `recoveryTime`, `lockoutRecovery`), `HierarchyControl` | Stage 1 only | the hierarchy with its current (empty) authorization | `TPM_PT_PERMANENT` (`ownerAuthSet`, `endorsementAuthSet`, `lockoutAuthSet`), the reported dictionary-attack parameters, and `TPM_PT_STARTUP_CLEAR` (`phEnable`); v1 never sets a hierarchy policy, it only verifies with `GetCapability` that they are empty |
-| `GetRandom`, `CertifyCreation`, `GetCapability` | Stage 1 only | none, or as the TPM requires | reads: may be repeated |
+- **`NV_Write`, `NV_Increment`, `NV_WriteLock` on a protected record:**
+  - **Issuer:** Stage 1, kernel
+  - **Authorization:** a fresh policy session satisfying the record's branch, in this exact order: `PolicySecret(A_w, nonceTPM, cpHashA, "", 0)` authorized by an auxiliary HMAC session keyed with `S_w`, then `PolicyAuthValue`, then `PolicyCommandCode(cc)`, then `PolicyOR` over the record's branch digests (omitted for a single-branch record); the final command's HMAC keys on `sessionKey || S_rec`
+  - **Completion predicate and outcome rule:** readback of the value, or of `old`/`old + 1`, or of `TPMA_NV_WRITELOCKED`; kernel: issued from the `PolicySecret` on, and anything but a verified response HMAC freezes the object (Section 8.1)
+- **`NV_Read` of the wipe salt:**
+  - **Issuer:** Stage 1 only
+  - **Authorization:** the `B(C, NV_Read)` branch
+  - **Completion predicate and outcome rule:** a read: may be repeated
+- **`NV_Read` of records:**
+  - **Issuer:** Stage 1, kernel
+  - **Authorization:** kernel: an HMAC session bound to `B_idx` with the record's `authValue` `S_rec` (`AUTHREAD`); Stage 1: the same, after the unseal
+  - **Completion predicate and outcome rule:** a read: re-read in a fresh session up to 4 times; kernel: only then is the object frozen
+- **`NV_ReadPublic`:**
+  - **Issuer:** Stage 1 only
+  - **Authorization:** none (the command has no authorization handle); the kernel uses the pinned names instead
+  - **Completion predicate and outcome rule:** Stage 1 compares the returned public area's Name with the pin
+- **`Unseal` of the seed:**
+  - **Issuer:** Stage 1
+  - **Authorization:** a policy session: `PolicyPCR` and `PolicyCommandCode`
+  - **Completion predicate and outcome rule:** a read; failure is an early halt
+- **`PolicySecret`, `PolicyAuthValue`, `PolicyPCR`, `PolicyCommandCode`, `PolicyOR`:**
+  - **Issuer:** Stage 1, kernel
+  - **Authorization:** the policy session (and, for `PolicySecret`, the HMAC session keyed with `S_w`)
+  - **Completion predicate and outcome rule:** no state outside the session; a failure aborts the operation (on the kernel path, an unverified outcome after a `PolicySecret` was sent still freezes the object)
+- **`StartAuthSession`, `FlushContext`:**
+  - **Issuer:** Stage 1, kernel
+  - **Authorization:** none (unauthenticated)
+  - **Completion predicate and outcome rule:** the binding is never relied on; Stage 1 flushes every loaded and saved session it finds at the start of each boot and every session it started before each handoff or halt, verified with `GetCapability(TPM_CAP_HANDLES)` (a remaining session is a halt)
+- **`NV_Write`, `NV_WriteLock` of `A_ceremony`, `A_vendor`, `B_idx`:**
+  - **Issuer:** Stage 1 only, at provisioning
+  - **Authorization:** an HMAC session keyed with the index's own `authValue` (`AUTHWRITE`), never a password session, so the secret, which `NV_DefineSpace` already carried once, is not re-sent
+  - **Completion predicate and outcome rule:** `TPMA_NV_WRITTEN` and `TPMA_NV_WRITELOCKED` read back with `NV_ReadPublic`, and the Name recomputed
+- **`PCR_Extend`:**
+  - **Issuer:** Stage 1 (PCRs 12, 13), kernel (PCR 14)
+  - **Authorization:** the empty password session (`TPM_RS_PW`) on the PCR handle; no response evidence
+  - **Completion predicate and outcome rule:** PCR 12: the readback decides, and the closed value is exactly `sha256(32 x 0x00 || pcr12_close)`; PCR 13: an unknown outcome, after a confirmed idle interface, marks the measurement report incomplete; PCR 14 is an unauthenticated runtime log path that the transport can also extend
+- **`PCR_Read`:**
+  - **Issuer:** Stage 1, kernel
+  - **Authorization:** none (the command has no authorization handle); no response evidence
+  - **Completion predicate and outcome rule:** a read: may be repeated; never authenticated evidence
+- **`CreatePrimary`, `Create`, `Load` (SRK and seed):**
+  - **Issuer:** Stage 1 only, at provisioning
+  - **Authorization:** the owner hierarchy with its still-empty authorization, and the SRK
+  - **Completion predicate and outcome rule:** transient objects with no persistent effect: lost ones are re-created after a TPM Reset; `Create` returns the creation data and ticket kept in RAM
+- **`EvictControl` (SRK and seed):**
+  - **Issuer:** Stage 1 only, at provisioning and cleanup
+  - **Authorization:** the owner hierarchy with its still-empty authorization
+  - **Completion predicate and outcome rule:** the persistent handle's presence and Name, read back
+- **`NV_DefineSpace`, `NV_UndefineSpace`:**
+  - **Issuer:** Stage 1 only
+  - **Authorization:** the owner hierarchy while its authorization is empty
+  - **Completion predicate and outcome rule:** the index's presence and public area, read back
+- **`HierarchyChangeAuth`, `DictionaryAttackParameters` (`maxTries`, `recoveryTime`, `lockoutRecovery`), `HierarchyControl`:**
+  - **Issuer:** Stage 1 only
+  - **Authorization:** the hierarchy with its current (empty) authorization
+  - **Completion predicate and outcome rule:** `TPM_PT_PERMANENT` (`ownerAuthSet`, `endorsementAuthSet`, `lockoutAuthSet`), the reported dictionary-attack parameters, and `TPM_PT_STARTUP_CLEAR` (`phEnable`); v1 never sets a hierarchy policy, it only verifies with `GetCapability` that they are empty
+- **`GetRandom`, `CertifyCreation`, `GetCapability`:**
+  - **Issuer:** Stage 1 only
+  - **Authorization:** none, or as the TPM requires
+  - **Completion predicate and outcome rule:** reads: may be repeated
 
 **Stage 1 class rule.** Stage 1 never re-issues a mutation blindly: after a timeout it cancels the command through the CRB or TIS interface and waits for the interface to report idle within `TIMEOUT_B`; a read is then re-issued, and for a mutation its completion predicate above decides. An outcome that stays unknown ends the boot in an early or late halt (the next boot classifies again), except, each only after the interface was confirmed idle, a `CTR-BOOT` step (the boot continues with a non-persistent index) and a PCR 13 extend (the report is marked incomplete). Stage 1 never steps `CTR-BOOT` at its usable bound (Section 7.3).
 

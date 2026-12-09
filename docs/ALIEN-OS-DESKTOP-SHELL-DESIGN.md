@@ -183,17 +183,33 @@ Dependencies are acyclic (and `os_sys <- os_keystore_fixture`): `os_ui_access <-
 
 ### 3.1 Desktop Demo Profile Domains
 
-| `dom` | Role & Execution | Desktop Authority (`AOSD1` row, Appendix B.3) |
-| :--- | :--- | :--- |
-| `1 kernel`, `2 init` | Operators; kernel compartment | No row. The kernel holds the consent ledger, publication tickets, capture-permit pages and media delivery records on both tiers; `os_init` launches apps and supervised principals, starts consent owners at boot, and owns `INSTALL` consents and `EV-RELEASE` (Section 7.7). |
-| `3 files` (AlienFiles) | Trusted app; Worker / Ring-3; started at boot | Windows and object tiles of objects it may read; owner of `PHOTO-PICK` consents; speaker. AlienFS: full `user_photos` `SpaceCap` (`ops=63`, `sinks=27`, `meta=3`). AlienNet: none (`net_recv_ok = 0`). |
-| `5 alien-browser` (AlienBrowser) | Trusted app (chrome plus its `net` service); requires the browser gate below | Windows; derives commit-only sub-surfaces only into the tab principals it supervises; speaker. |
-| `6 alien-pic` (AlienPic) | Trusted app; Worker / Ring-3 | Windows; may request `PHOTO-PICK` and `CAMERA`; speaker. AlienFS: `user_photos` `OP-CREATE` only, `alienpic_logs`. AlienNet: one FLOW-only upload grant. |
-| `11 sec-inspector` (Inspector) | Trusted system app | Windows; `INSPECT`. AlienNet: none (no row). |
-| `14 display` | Desktop TCB: compositor, router, window manager, AlienShell launcher, consent overlays, system menu | Every layer, raw input, presentation evidence, the `SYSTEM-ACTION` confirmations, the `POWER`, `TIME SET` and `INPUT AUTHORIZE` broker grants. |
-| `16 media` | Desktop TCB: media broker | Sensor and speaker devices; protected preview surfaces; owner of `CAMERA` and `MIC` consents. |
-| `17 ui-decode` | Untrusted zero-capability sandbox inside the sink boundary | Decodes object and picker tiles for `dom=14`, one job per fresh generation (`T3-HW`) or fresh Wasm instance (`T3-Wasm`); its only channel is the reply channel to `dom=14`. |
-| tabs | AlienBrowser's untrusted pool principals (`tab-0..tab-7`, `embed-0..embed-3`); AlienOS principals only once the browser gate defines supervised domains | No row and no NetCap; until then they draw only inside `alien-browser`'s own windows; afterwards commit-only sub-surfaces derived by their supervising browser; nothing else. |
+- **`1 kernel`, `2 init`:**
+  - **Role & Execution:** Operators; kernel compartment
+  - **Desktop Authority (`AOSD1` row, Appendix B.3):** No row. The kernel holds the consent ledger, publication tickets, capture-permit pages and media delivery records on both tiers; `os_init` launches apps and supervised principals, starts consent owners at boot, and owns `INSTALL` consents and `EV-RELEASE` (Section 7.7).
+- **`3 files` (AlienFiles):**
+  - **Role & Execution:** Trusted app; Worker / Ring-3; started at boot
+  - **Desktop Authority (`AOSD1` row, Appendix B.3):** Windows and object tiles of objects it may read; owner of `PHOTO-PICK` consents; speaker. AlienFS: full `user_photos` `SpaceCap` (`ops=63`, `sinks=27`, `meta=3`). AlienNet: none (`net_recv_ok = 0`).
+- **`5 alien-browser` (AlienBrowser):**
+  - **Role & Execution:** Trusted app (chrome plus its `net` service); requires the browser gate below
+  - **Desktop Authority (`AOSD1` row, Appendix B.3):** Windows; derives commit-only sub-surfaces only into the tab principals it supervises; speaker.
+- **`6 alien-pic` (AlienPic):**
+  - **Role & Execution:** Trusted app; Worker / Ring-3
+  - **Desktop Authority (`AOSD1` row, Appendix B.3):** Windows; may request `PHOTO-PICK` and `CAMERA`; speaker. AlienFS: `user_photos` `OP-CREATE` only, `alienpic_logs`. AlienNet: one FLOW-only upload grant.
+- **`11 sec-inspector` (Inspector):**
+  - **Role & Execution:** Trusted system app
+  - **Desktop Authority (`AOSD1` row, Appendix B.3):** Windows; `INSPECT`. AlienNet: none (no row).
+- **`14 display`:**
+  - **Role & Execution:** Desktop TCB: compositor, router, window manager, AlienShell launcher, consent overlays, system menu
+  - **Desktop Authority (`AOSD1` row, Appendix B.3):** Every layer, raw input, presentation evidence, the `SYSTEM-ACTION` confirmations, the `POWER`, `TIME SET` and `INPUT AUTHORIZE` broker grants.
+- **`16 media`:**
+  - **Role & Execution:** Desktop TCB: media broker
+  - **Desktop Authority (`AOSD1` row, Appendix B.3):** Sensor and speaker devices; protected preview surfaces; owner of `CAMERA` and `MIC` consents.
+- **`17 ui-decode`:**
+  - **Role & Execution:** Untrusted zero-capability sandbox inside the sink boundary
+  - **Desktop Authority (`AOSD1` row, Appendix B.3):** Decodes object and picker tiles for `dom=14`, one job per fresh generation (`T3-HW`) or fresh Wasm instance (`T3-Wasm`); its only channel is the reply channel to `dom=14`.
+- **tabs:**
+  - **Role & Execution:** AlienBrowser's untrusted pool principals (`tab-0..tab-7`, `embed-0..embed-3`); AlienOS principals only once the browser gate defines supervised domains
+  - **Desktop Authority (`AOSD1` row, Appendix B.3):** No row and no NetCap; until then they draw only inside `alien-browser`'s own windows; afterwards commit-only sub-surfaces derived by their supervising browser; nothing else.
 
 AlienBrowser joins the desktop demo once `P1` and `P5` land together with the browser companion items: an AlienOS-core supervised domain table that gives its tab principals domain ids (with `net_recv_ok = 0`, as AlienNet v5.0 requires of every non-certified domain), with the kernel recording each tab's supervising domain and generation (AlienNet Section 1.4), and the browser's all-endpoint drain contract (an incarnation-bound crash and respawn drain, plus a desktop routing dependency binding every input forwarded over a commit-only `SUB` to the painted `SUB` and its tab incarnation, chrome-queued events and deferred cursor responses for a retired tab retiring at `DRAIN_SLOT` and the binding rechecked before chrome forwards input or mints a browser gesture; restored tabs are post-v1, every supervised tab being covered by the v1 checkpoint, restore and fork refusal of Section 3.2 from its creation). Its chrome, tabs and internal service domains communicate over IPC, which the interim rule of Section 3.3 denies, and its service topology is owned by [`docs/ALIEN-BROWSER-DESIGN.md`](ALIEN-BROWSER-DESIGN.md). On `T3`, a tab submits pixels into a commit-only sub-surface; `alien-browser` keeps the `InputCap` for the tab rectangle and forwards input to the tab itself, so chrome remains the exclusive receiver of raw input and the minter of browser `gesture_id`s as that design's Section 2 requires; `DRAIN_SLOT`, `nav_token` and `TabPolicy` are unchanged, and the desktop joins the drain (Section 5.5). The browser-internal `compositor` service is replaced on `T3` by `os_display` (coordination item).
 
@@ -240,32 +256,78 @@ Mirroring AlienFS `FsOutcome` and AlienNet `NetOutcome`, every desktop call retu
 
 ### 3.5 Desktop Service Calls
 
-| Call | Caller & Cap | Checks Beyond Principal, Interim Rule & Egress Gate |
-| :--- | :--- | :--- |
-| `ui_surface_create(root, kind, w, h, gesture)` | `APP` (`WINDOW`) via `DESKTOP-ROOT`; refused for `dom=11` | Root 5; quota; size bounds. A nonzero gesture valid under Root 10 (`FOCUS-REQ-TTL-MS`) is consumed into a one-use `APP-SELF` focus authorization for the new window, which maps directly above the requester's focused window with focus pending and is evaluated by Root 9 at its first presentation, like a launch grant. `gesture = 0`: the first window of an instance holding a live launch grant maps on top and takes focus at its first presentation (Section 9.2); any other window maps below the focused window, unfocused. |
-| `ui_buf_reserve(slot, purpose, seq, len)` | `SURFACE` with `COMMIT` (`FRAME`) or `SPEAKER` with `PLAY` (`AUDIO`) | Gate; byte reservation; returns a reservation handle consumable only by the matching call. |
-| `ui_commit(slot, frame_seq, fmt, payload)` | `SURFACE` with `COMMIT` | Root 6; Section 5.3 pipeline; `payload` is inline for `FMT-COMPACT`, a reservation for `FMT-PIXEL`. |
-| `ui_surface_geometry(slot, w, h)` | `SURFACE` with `GEOMETRY-REQ` | Clamped by `os_wm`; exposure-arming; refused for `dom=11`, whose one window the TCB creates, places and sizes. |
-| `ui_surface_reserve_rects(slot, rects)` | `SURFACE` owner of a `WINDOW` | Up to 4 content rectangles no child sub-surface may overlap (Section 5.2); an update that would intersect an existing child is refused, so that child must be revoked or destroyed first; this call and `ui_surface_derive` linearize under the parent's `SurfaceBarrier`. |
-| `ui_surface_derive(slot, to_dom, rect, rights, in_mask, lease)` | `SURFACE` with `DERIVE-SUB` | Root 17 (`tgt_allowed`: `sub_mode = 1` and `to_dom` a live tab principal supervised by the caller's instance); IPC-class gate; rect inside the parent content and outside its reserved rectangles. |
-| `ui_surface_destroy(slot)`, `ui_surface_revoke(slot)` | Owner or ancestor owner; destroy refused for `dom=11` | Exempt from both gates (authority-reducing). |
-| `ui_configure_ack(slot, seq)` | `SURFACE` | `seq` equals the pending configure. |
-| `ui_object_tile(slot, rect, obj_id, space_slot)` | `SURFACE` with `COMMIT`; `space_slot` a durable slot of the caller with `OP-READ` and sink `1` | Synchronous caller-local checks only; a fixed tile charge; the AlienFS export, decoding and every object-dependent outcome happen inside the sink and appear only as the tile or a placeholder (Section 5.6). |
-| `ui_input_recv(islot, after_seq, max)` | `INPUT` | Cursor read of `<= 32` queued events (ingress; Section 3.3). |
-| `ui_focus_request(islot, gesture)` | `INPUT` with `FOCUS-REQ` | Roots 9 and 10; UI egress (the choice of window changes what is displayed), so sink `2` on the requester's provenance at custody of the request; user-directed TCB focus changes are exempt. |
-| `ui_consent_request(root, kind, gesture, params)` | `APP` with `kind` in `consent_mask` | UI gate (its parameters are rendered); Root 12; returns a consent handle. |
-| `ui_consent_poll(handle)` | Requester instance | Outcome only, non-destructive (every stored poll result, deferred `os_k_read` and minimal-result read included, is materialized only with `qstate = RUNNING`, `session_state = UNLOCKED` and `framed_ro = 0` at the read cut, a fenced read returning only `ERR_STATE` without consuming the outcome or restarting its TTL); foreign handles get `ERR_PERM` (checked first, whatever the state: an explicit exception to the global precedence of Appendix C that reveals only ownership, never an outcome while fenced), and a handle whose outcome has retired gets the uniform `ERR_STATE`, a replayed or cached poll response included; handles are never reused within an endpoint. |
-| `ui_result_read(handle)` | The endpoint that received the minimal record | The full result of an already committed call; never re-executes it or replays a move; one ordinary request debit; every result record is bounded to fit one response. |
-| `ui_tile_export(handle, tile, obj_id, space_slot)` (the owner-local consent handle, Section 7.1) | Owner of a `PHOTO-PICK` record in `PENDING` or `PRESENTED` | AlienFS `flow-export(SINK-UI-RENDER)` into the record's UI-sink endpoint (Section 7.4); the owner's live provenance must admit sink `16` under AlienFS `A14`. |
-| `ui_consent_complete(handle, decision)` (the owner-local consent handle) | Registered owner | Root 13, then the mint ticket (Section 7.1). |
-| `ui_media_place(mslot, wslot, rect)` | `CAMERA` holder with the session's bound window's `SURFACE` cap carrying `HOST-MEDIA` | Preview rect inside that window's content; the camera is powered only after placement. |
-| `ui_media_recv(mslot)` | `CAMERA` / `MIC` holder | Root 14 and the atomic publication (ingress). |
-| `ui_media_close(mslot)` | Holder | Exempt; starts power-off and linger. |
-| `ui_audio_play(sslot, pcm)` | `SPEAKER` with `PLAY` | PCM bounds (Section 8.5); blocks above the inline limit travel as an `AUDIO` reservation. |
-| `ui_inspect(root, table, after)` | `INSPECT` | Metadata pages `< 8 KiB` (ingress). |
-| `ui_inspect_revoke(root, target, gesture)` | `INSPECT` | Fresh inspector gesture; opens a TCB confirmation (Section 7.8). |
-| `ui_sys_confirm_request(kind, args)` | `os_init` only | `INSTALL` (Section 7.7). |
-| `ui_host_input`, `ui_host_input_watermark`, `ui_host_present`, `ui_host_sync_draw`, `ui_host_vblank`, `ui_host_visibility`, `ui_host_sensor`, `ui_host_speaker`, `ui_host_sak`, `ui_host_device` | Dedicated host-ingress endpoint | Bound at boot to the host broker (`T3-Wasm`) or to `inputd`, the scanout driver, the sensor drivers and the speaker driver (`T3-HW`), each variant only to its own producer; any other principal, operators included, gets `ERR_PERM`. |
+- **`ui_surface_create(root, kind, w, h, gesture)`:**
+  - **Caller & Cap:** `APP` (`WINDOW`) via `DESKTOP-ROOT`; refused for `dom=11`
+  - **Checks Beyond Principal, Interim Rule & Egress Gate:** Root 5; quota; size bounds. A nonzero gesture valid under Root 10 (`FOCUS-REQ-TTL-MS`) is consumed into a one-use `APP-SELF` focus authorization for the new window, which maps directly above the requester's focused window with focus pending and is evaluated by Root 9 at its first presentation, like a launch grant. `gesture = 0`: the first window of an instance holding a live launch grant maps on top and takes focus at its first presentation (Section 9.2); any other window maps below the focused window, unfocused.
+- **`ui_buf_reserve(slot, purpose, seq, len)`:**
+  - **Caller & Cap:** `SURFACE` with `COMMIT` (`FRAME`) or `SPEAKER` with `PLAY` (`AUDIO`)
+  - **Checks Beyond Principal, Interim Rule & Egress Gate:** Gate; byte reservation; returns a reservation handle consumable only by the matching call.
+- **`ui_commit(slot, frame_seq, fmt, payload)`:**
+  - **Caller & Cap:** `SURFACE` with `COMMIT`
+  - **Checks Beyond Principal, Interim Rule & Egress Gate:** Root 6; Section 5.3 pipeline; `payload` is inline for `FMT-COMPACT`, a reservation for `FMT-PIXEL`.
+- **`ui_surface_geometry(slot, w, h)`:**
+  - **Caller & Cap:** `SURFACE` with `GEOMETRY-REQ`
+  - **Checks Beyond Principal, Interim Rule & Egress Gate:** Clamped by `os_wm`; exposure-arming; refused for `dom=11`, whose one window the TCB creates, places and sizes.
+- **`ui_surface_reserve_rects(slot, rects)`:**
+  - **Caller & Cap:** `SURFACE` owner of a `WINDOW`
+  - **Checks Beyond Principal, Interim Rule & Egress Gate:** Up to 4 content rectangles no child sub-surface may overlap (Section 5.2); an update that would intersect an existing child is refused, so that child must be revoked or destroyed first; this call and `ui_surface_derive` linearize under the parent's `SurfaceBarrier`.
+- **`ui_surface_derive(slot, to_dom, rect, rights, in_mask, lease)`:**
+  - **Caller & Cap:** `SURFACE` with `DERIVE-SUB`
+  - **Checks Beyond Principal, Interim Rule & Egress Gate:** Root 17 (`tgt_allowed`: `sub_mode = 1` and `to_dom` a live tab principal supervised by the caller's instance); IPC-class gate; rect inside the parent content and outside its reserved rectangles.
+- **`ui_surface_destroy(slot)`, `ui_surface_revoke(slot)`:**
+  - **Caller & Cap:** Owner or ancestor owner; destroy refused for `dom=11`
+  - **Checks Beyond Principal, Interim Rule & Egress Gate:** Exempt from both gates (authority-reducing).
+- **`ui_configure_ack(slot, seq)`:**
+  - **Caller & Cap:** `SURFACE`
+  - **Checks Beyond Principal, Interim Rule & Egress Gate:** `seq` equals the pending configure.
+- **`ui_object_tile(slot, rect, obj_id, space_slot)`:**
+  - **Caller & Cap:** `SURFACE` with `COMMIT`; `space_slot` a durable slot of the caller with `OP-READ` and sink `1`
+  - **Checks Beyond Principal, Interim Rule & Egress Gate:** Synchronous caller-local checks only; a fixed tile charge; the AlienFS export, decoding and every object-dependent outcome happen inside the sink and appear only as the tile or a placeholder (Section 5.6).
+- **`ui_input_recv(islot, after_seq, max)`:**
+  - **Caller & Cap:** `INPUT`
+  - **Checks Beyond Principal, Interim Rule & Egress Gate:** Cursor read of `<= 32` queued events (ingress; Section 3.3).
+- **`ui_focus_request(islot, gesture)`:**
+  - **Caller & Cap:** `INPUT` with `FOCUS-REQ`
+  - **Checks Beyond Principal, Interim Rule & Egress Gate:** Roots 9 and 10; UI egress (the choice of window changes what is displayed), so sink `2` on the requester's provenance at custody of the request; user-directed TCB focus changes are exempt.
+- **`ui_consent_request(root, kind, gesture, params)`:**
+  - **Caller & Cap:** `APP` with `kind` in `consent_mask`
+  - **Checks Beyond Principal, Interim Rule & Egress Gate:** UI gate (its parameters are rendered); Root 12; returns a consent handle.
+- **`ui_consent_poll(handle)`:**
+  - **Caller & Cap:** Requester instance
+  - **Checks Beyond Principal, Interim Rule & Egress Gate:** Outcome only, non-destructive (every stored poll result, deferred `os_k_read` and minimal-result read included, is materialized only with `qstate = RUNNING`, `session_state = UNLOCKED` and `framed_ro = 0` at the read cut, a fenced read returning only `ERR_STATE` without consuming the outcome or restarting its TTL); foreign handles get `ERR_PERM` (checked first, whatever the state: an explicit exception to the global precedence of Appendix C that reveals only ownership, never an outcome while fenced), and a handle whose outcome has retired gets the uniform `ERR_STATE`, a replayed or cached poll response included; handles are never reused within an endpoint.
+- **`ui_result_read(handle)`:**
+  - **Caller & Cap:** The endpoint that received the minimal record
+  - **Checks Beyond Principal, Interim Rule & Egress Gate:** The full result of an already committed call; never re-executes it or replays a move; one ordinary request debit; every result record is bounded to fit one response.
+- **`ui_tile_export(handle, tile, obj_id, space_slot)` (the owner-local consent handle, Section 7.1):**
+  - **Caller & Cap:** Owner of a `PHOTO-PICK` record in `PENDING` or `PRESENTED`
+  - **Checks Beyond Principal, Interim Rule & Egress Gate:** AlienFS `flow-export(SINK-UI-RENDER)` into the record's UI-sink endpoint (Section 7.4); the owner's live provenance must admit sink `16` under AlienFS `A14`.
+- **`ui_consent_complete(handle, decision)` (the owner-local consent handle):**
+  - **Caller & Cap:** Registered owner
+  - **Checks Beyond Principal, Interim Rule & Egress Gate:** Root 13, then the mint ticket (Section 7.1).
+- **`ui_media_place(mslot, wslot, rect)`:**
+  - **Caller & Cap:** `CAMERA` holder with the session's bound window's `SURFACE` cap carrying `HOST-MEDIA`
+  - **Checks Beyond Principal, Interim Rule & Egress Gate:** Preview rect inside that window's content; the camera is powered only after placement.
+- **`ui_media_recv(mslot)`:**
+  - **Caller & Cap:** `CAMERA` / `MIC` holder
+  - **Checks Beyond Principal, Interim Rule & Egress Gate:** Root 14 and the atomic publication (ingress).
+- **`ui_media_close(mslot)`:**
+  - **Caller & Cap:** Holder
+  - **Checks Beyond Principal, Interim Rule & Egress Gate:** Exempt; starts power-off and linger.
+- **`ui_audio_play(sslot, pcm)`:**
+  - **Caller & Cap:** `SPEAKER` with `PLAY`
+  - **Checks Beyond Principal, Interim Rule & Egress Gate:** PCM bounds (Section 8.5); blocks above the inline limit travel as an `AUDIO` reservation.
+- **`ui_inspect(root, table, after)`:**
+  - **Caller & Cap:** `INSPECT`
+  - **Checks Beyond Principal, Interim Rule & Egress Gate:** Metadata pages `< 8 KiB` (ingress).
+- **`ui_inspect_revoke(root, target, gesture)`:**
+  - **Caller & Cap:** `INSPECT`
+  - **Checks Beyond Principal, Interim Rule & Egress Gate:** Fresh inspector gesture; opens a TCB confirmation (Section 7.8).
+- **`ui_sys_confirm_request(kind, args)`:**
+  - **Caller & Cap:** `os_init` only
+  - **Checks Beyond Principal, Interim Rule & Egress Gate:** `INSTALL` (Section 7.7).
+- **`ui_host_input`, `ui_host_input_watermark`, `ui_host_present`, `ui_host_sync_draw`, `ui_host_vblank`, `ui_host_visibility`, `ui_host_sensor`, `ui_host_speaker`, `ui_host_sak`, `ui_host_device`:**
+  - **Caller & Cap:** Dedicated host-ingress endpoint
+  - **Checks Beyond Principal, Interim Rule & Egress Gate:** Bound at boot to the host broker (`T3-Wasm`) or to `inputd`, the scanout driver, the sensor drivers and the speaker driver (`T3-HW`), each variant only to its own producer; any other principal, operators included, gets `ERR_PERM`.
 
 Appendix C gives every call's parameters, cap kind and right, sink authority, cleanup and error precedence.
 
@@ -659,14 +721,24 @@ There is no global hook, pointer-position query, key-state query, occlusion quer
 - `PENDING-INDICATOR -> ACTIVE` once a presented frame that passed the strip self-check contains this session's indicator and is sealed with the session's prepared enable epoch; its `presented_frame_seq` becomes `ind_seq`.
 - **Enable and delivery transitions** (one normative table; the kernel holds `MediaSessionLock[s]`, with `PermitLock` as a leaf):
 
-| Transition | Requires | Effect |
-|---|---|---|
-| `PREPARE` (mint, or a re-prepare) | `PENDING-INDICATOR` at mint; at a re-prepare `PENDING-INDICATOR` or `ACTIVE` after a resumable pause, the paused cycle's authoritative `OFF`, and an authenticated, sequenced `dom=14` display-state report after both showing the qualifying view, with a fresh heartbeat; the fresh enable epoch is bound to the resulting `power_epoch` | fresh enable epoch; renewal-enable `0`; delivery-enabled `0`; page `expires_ms = 0` |
-| `ENABLE` | the first qualifying latch sealed with that `(enable epoch, power_epoch)` pair (necessarily presented after any paused cycle's `OFF`), Root 15 evaluated with the candidate `ACTIVE` state, a fresh heartbeat, `qstate = RUNNING` | `ACTIVE` (from `PENDING-INDICATOR`), renewal-enable `1` and the first permit, published atomically |
-| `POWER-ON` | renewal-enable `1`, a current permit, Root 15, for `CAMERA` the preview placed, the previous cycle's authoritative `OFF` (epoch `1` counts as `OFF` only after a qualified boot-time `OFF` observation; without one the kernel commands `OFF` and keeps the sensor unknown, indicator on, until a qualified `OFF` arrives); its request publication is a `PermitLock` fence entry (Section 4.2) | `ON-REQUESTED` with a new `cmd_id` in the current `power_epoch` (established by the preceding `OFF`) |
-| `DELIVER-ON` | the authenticated `ON` acknowledgment of the current power cycle and a current permit | delivery-enabled `1` |
-| `PAUSE` (resumable) | hide, minimize, unmap, a watchdog scheduling gap (Section 4.2: the old cycle shut down; resuming needs a qualified `OFF`, a fresh enable epoch and a new qualifying presentation), a known lost scanout record (`T3-HW`, Section 3.4: reconciled to `OFF`; resuming needs a fresh enable epoch and fresh trusted presentation evidence), a certified sensor producer retirement or replacement (`P6`: re-prepare requires the resolved new producer's qualified `OFF` and a fresh enable epoch), a rejected latch record, an unclosed `vb_seq` gap or a certified scanout producer retirement or replacement (`P3`: revoked at the cut, delivery disabled and power commanded off; re-prepare only after the authoritative `OFF` and fresh trusted presentation evidence, terminal stops dominating), loss of the qualifying view or a `view_epoch` bump (`T3-Wasm`), a lapse (a renewal attempt that finds the permit already expired is a lapse first, never a renewal), `PowerLost` cause `2`, or `4` when the kernel correlates it with its own expiry-driven rail-off of that cycle | delivery-enabled `0`; revocation (generation bumped, renewal-enable `0`, enable epoch cleared, `expires_ms = 0`); power-off |
-| `STOP` (terminal) | Stop, close, lease end, owner crash, the lock fence, quarantine, display or media death, the end of the display, session or owner generation, `PowerLost` cause `1`, `3`, or `4` not so correlated, and every other stop condition of Section 8.1 not listed under `PAUSE` | as `PAUSE`, then `LINGER`; dominates every later resume report, `ON` acknowledgment and resumable `PowerLost` classification; a later `OFF` acknowledgment of the outstanding command, or a `PowerLost`, is still accepted only to complete the power-off (`OFF`, `off_ack_ms`) and never sets renewal-enable or delivery-enabled |
+- **`PREPARE` (mint, or a re-prepare):**
+  - **Requires:** `PENDING-INDICATOR` at mint; at a re-prepare `PENDING-INDICATOR` or `ACTIVE` after a resumable pause, the paused cycle's authoritative `OFF`, and an authenticated, sequenced `dom=14` display-state report after both showing the qualifying view, with a fresh heartbeat; the fresh enable epoch is bound to the resulting `power_epoch`
+  - **Effect:** fresh enable epoch; renewal-enable `0`; delivery-enabled `0`; page `expires_ms = 0`
+- **`ENABLE`:**
+  - **Requires:** the first qualifying latch sealed with that `(enable epoch, power_epoch)` pair (necessarily presented after any paused cycle's `OFF`), Root 15 evaluated with the candidate `ACTIVE` state, a fresh heartbeat, `qstate = RUNNING`
+  - **Effect:** `ACTIVE` (from `PENDING-INDICATOR`), renewal-enable `1` and the first permit, published atomically
+- **`POWER-ON`:**
+  - **Requires:** renewal-enable `1`, a current permit, Root 15, for `CAMERA` the preview placed, the previous cycle's authoritative `OFF` (epoch `1` counts as `OFF` only after a qualified boot-time `OFF` observation; without one the kernel commands `OFF` and keeps the sensor unknown, indicator on, until a qualified `OFF` arrives); its request publication is a `PermitLock` fence entry (Section 4.2)
+  - **Effect:** `ON-REQUESTED` with a new `cmd_id` in the current `power_epoch` (established by the preceding `OFF`)
+- **`DELIVER-ON`:**
+  - **Requires:** the authenticated `ON` acknowledgment of the current power cycle and a current permit
+  - **Effect:** delivery-enabled `1`
+- **`PAUSE` (resumable):**
+  - **Requires:** hide, minimize, unmap, a watchdog scheduling gap (Section 4.2: the old cycle shut down; resuming needs a qualified `OFF`, a fresh enable epoch and a new qualifying presentation), a known lost scanout record (`T3-HW`, Section 3.4: reconciled to `OFF`; resuming needs a fresh enable epoch and fresh trusted presentation evidence), a certified sensor producer retirement or replacement (`P6`: re-prepare requires the resolved new producer's qualified `OFF` and a fresh enable epoch), a rejected latch record, an unclosed `vb_seq` gap or a certified scanout producer retirement or replacement (`P3`: revoked at the cut, delivery disabled and power commanded off; re-prepare only after the authoritative `OFF` and fresh trusted presentation evidence, terminal stops dominating), loss of the qualifying view or a `view_epoch` bump (`T3-Wasm`), a lapse (a renewal attempt that finds the permit already expired is a lapse first, never a renewal), `PowerLost` cause `2`, or `4` when the kernel correlates it with its own expiry-driven rail-off of that cycle
+  - **Effect:** delivery-enabled `0`; revocation (generation bumped, renewal-enable `0`, enable epoch cleared, `expires_ms = 0`); power-off
+- **`STOP` (terminal):**
+  - **Requires:** Stop, close, lease end, owner crash, the lock fence, quarantine, display or media death, the end of the display, session or owner generation, `PowerLost` cause `1`, `3`, or `4` not so correlated, and every other stop condition of Section 8.1 not listed under `PAUSE`
+  - **Effect:** as `PAUSE`, then `LINGER`; dominates every later resume report, `ON` acknowledgment and resumable `PowerLost` classification; a later `OFF` acknowledgment of the outstanding command, or a `PowerLost`, is still accepted only to complete the power-off (`OFF`, `off_ack_ms`) and never sets renewal-enable or delivery-enabled
 
 - **`ACTIVE`**: power is requested (`OFF -> ON-REQUESTED`) only while Root 15 holds, a current permit exists and, for `CAMERA`, the preview has been placed in the bound window with `ui_media_place`. Results tagged with an older `power_epoch` are discarded and their tracks or streams stopped at once. Whenever Root 15 stops holding (for example the page becomes hidden or the requester window is minimized or unmapped), the broker and the kernel, in order: (1) disable delivery, by clearing the session's delivery-enabled bit in a kernel step that holds the session's `MediaSessionLock` (every delivery invalidator, of any class, takes that lock and clears that bit, taking `PermitLock` as a leaf inside it); (2) revoke the permit; (3) request power-off (`OFF-REQUESTED`); (4) discard every queued sample of the closing power cycle; (5) on acknowledgment set `OFF` and `off_ack_ms`. A permit that lapses without revocation is a power-off by the driver (a new `power_epoch`) and takes the same path; power is requested again only through this `ACTIVE` rule, as a new power cycle. A started sensor that does not acknowledge within `SENSOR-OFF-ACK-MS` is quarantined: unusable until reboot, indicator on.
 - `ACTIVE -> LINGER` and `PENDING-INDICATOR -> LINGER` on `ui_media_close`, lease expiry, owner crash or generation change, a user stop (strip indicator click, system menu, inspector stop), the lock fence, or quarantine, through the same shutdown sequence.
@@ -1071,42 +1143,210 @@ The `T3-HW` profile uses the same layout and rows with `sak_chord = 2`, `privacy
 - **Handles**: every slot, surface, consent, session, gesture, reservation, tile and inspector-row handle is a per-domain handle in `1..M`; `0` is never a handle.
 - **Per-call schema** (app calls first; "UI" is the `req_sink = 2` gate on the call's cap, "IPC" the `req_sink = 4` gate, "none" an ingress or authority-reducing call; every call also passes the principal check, the interim rule and the global checks below):
 
-| Call | Parameters (beyond the handles) | Cap kind & right | Gates | Custody & cleanup | Call-specific errors, in order |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `ui_surface_create` | `kind = 0`; `w, h` per Section 5.1; `gesture` handle or `0` | `DESKTOP-ROOT`, `CREATE-SURFACE`; refused for `dom=11` | UI | a valid gesture is consumed even if Root 9 then refuses focus (the window maps unfocused) | `ERR_ARG` size, `ERR_QUOTA` surfaces |
-| `ui_buf_reserve` | `purpose in {FRAME, AUDIO}`; `seq` valid id; `FRAME`: `1 <= len <= max_frame_bytes`; `AUDIO`: `1 <= len <= 16,384` | `FRAME`: `SURFACE`, `COMMIT`; `AUDIO`: `SPEAKER`, `PLAY` | UI | purpose-tagged reservation with a fresh move id, consumable only by the matching call; expires after `1,000 ms` and is scrubbed | `ERR_LIMIT` outstanding reservations, `ERR_QUOTA` bytes or the surface's credit occupied (a reservation outstanding or a return move undelivered or, on `T3-Wasm`, unacknowledged) |
-| `ui_commit` | `fmt in {1, 2}`; compact `payload <= 3,900 B` or the Section 5.3 pixel header | `SURFACE`, `COMMIT` | UI at the call for an inline payload; for a reserved payload the one provenance check is the one at accepted custody (Section 3.3), plus live lifecycle and binding checks | request credit debited at admission; every later failure is committed, and a reserved commit's bytes are scrubbed | Section 5.3 order, which is normative: pre-decode binding and arithmetic checks (`ERR_SIZE`, `ERR_ARG` configure for a pixel header), then `ERR_LIMIT` rate, then `ERR_QUOTA`, then the post-decode compact checks (`ERR_ARG` embedded configure) |
-| `ui_surface_geometry` | `w, h` per Section 5.1 (clamped) | `SURFACE`, `GEOMETRY-REQ` | UI | none | `ERR_RIGHTS` for `dom=11`, `ERR_ARG` |
-| `ui_surface_reserve_rects` | at most 4 rectangles inside the content, intersecting no existing child | `SURFACE` of an own `WINDOW` | UI | none | `ERR_ARG`, `ERR_STATE` an existing child intersects |
-| `ui_surface_derive` | `to_dom` valid id; `rect` inside the parent content and outside its reserved rectangles; `rights in 0..15`; `in_mask in 0..31`; `lease` `0` (only under a boot-long parent) or a timestamp | `SURFACE`, `DERIVE-SUB` (`sink_mask = 6`) | UI and IPC | mints a `SURFACE` cap (`c_rights`, `c_lease`, `depth = p_depth + 1`) and, only if `c_in_mask != 0`, an `INPUT` cap, to the live instance of `to_dom`; Root 17's `p_in_mask` is the `in_mask` of the caller's live `InputCap` on the parent (`0` if none) | `ERR_RIGHTS` Root 17, `ERR_QUOTA` slots or surfaces |
-| `ui_surface_destroy` | none | own `SURFACE`; refused for `dom=11` | none | children destroyed, buffers scrubbed | none |
-| `ui_surface_revoke` | none | ancestor `SURFACE` | none (authority-reducing) | the target's subtree destroyed | none |
-| `ui_configure_ack` | `seq` valid id | `SURFACE` | none | none | `ERR_STATE` not the pending configure |
-| `ui_object_tile` | `rect` inside the caller's surface, at most `512 x 512`; `obj_id` valid id; `space_slot` a live, durable AlienFS slot of the caller with `OP-READ` and sink `1` in its own masks | `SURFACE`, `COMMIT` | UI, AlienFS `flow-export(SINK-UI-RENDER)` with the `P9` per-chunk continuation | a fixed `UI-TILE-MAX-BYTES` of `UI-TILE-BUDGET` held for exactly `UI-TILE-SLOT-MS`; `4 x w x h` charged to `UI-TILE-RESIDENT` until the tile is replaced or destroyed; every object-dependent check (local-read eligibility included) and every size, stream and decode failure appear only as the placeholder; no partial tile | `ERR_RIGHTS` slot not durable or without `OP-READ` and sink `1`, `ERR_LIMIT` no free slot, `ERR_QUOTA` resident bitmaps (all caller-local) |
-| `ui_input_recv` | `after_seq` the receiver's cursor (Section 3.3); `1 <= max <= 32` | `INPUT` | none | a cursor read, never replay-cached: returns events with `ev_seq > after_seq`, retiring those at or below it; stops at `max` events or the encoded response-byte limit; every response carries the input epoch and the retirement floor, and each pointer event an `outside` flag (`1` for a captured edge off the canvas, with no coordinates, Section 5.4), a transient record exempt from the reset fence | `ERR_ARG` an `after_seq` beyond the last issued `ev_seq`; a set reset marker is returned first as `11 OVERFLOW` (Section 6.3) |
-| `ui_focus_request` | `gesture` handle | `INPUT`, `FOCUS-REQ` | UI (the choice of window is displayed; the staged `APP-SELF` of a gesture-assisted `ui_surface_create` likewise) | the gesture is consumed | `ERR_RIGHTS` Roots 9 and 10 |
-| `ui_consent_request` | `kind in {1, 2, 4}`; `gesture` handle; `params` per Section 7.2 | `DESKTOP-ROOT`; `kind` in `consent_mask` | UI (its parameters are rendered) | the gesture is consumed once the requester-local checks pass, before shared state is read | requester-local, before the gesture is consumed: `ERR_LIMIT` cooldown, `ERR_STATE` send authority the overlay cannot represent, an `egress_epoch` mismatch, `CAMERA`/`MIC` on a `T3-HW` profile without `indicator_takeover_qualified`, or a picker or media admission without `P5`'s projection and freeze and without a non-expansion boot certificate, `ERR_RIGHTS` other conjuncts; requester-local `ERR_LIMIT` for a full outcome pool or a disclosure that does not fit; shared (owner role, pending, a free `PHOTO-PICK` ticket credit, global rate): `UiCommitted(NOT-ADMITTED)` |
-| `ui_consent_poll` | none | own consent handle | none | none | `ERR_PERM` foreign (first, whatever the state, an explicit exception to the global precedence), then `ERR_STATE` while fenced (the outcome kept), then `ERR_STATE` retired (a replayed or cached response included) |
-| `ui_result_read` | an endpoint-local result-record handle from a minimal response record (Section 3.4); one ordinary request debit; every result record fits one response | own endpoint | none | returns that operation's full result record, in its per-operation response schema, without re-executing the call or replaying a move; the record lives and is evicted with its response record, and a result whose typed dependency is stale (Section 3.3) materializes as the uniform committed `ERR_STATE` | the uniform committed `ERR_STATE` for a foreign, evicted or unknown handle |
-| `ui_tile_export` | the owner-local consent handle (`ERR_PERM` never issued to this owner incarnation, `ERR_STATE` closed); `tile in 0..63`; `obj_id` valid id; `space_slot` an AlienFS slot of the caller | owner of the record | AlienFS `flow-export(SINK-UI-RENDER)`; the owner's provenance admits sink `16` under `A14` | encoded bytes charged to `UI-PICKER-BUDGET` inside the sink; eligibility and budget outcomes appear only as the TCB tile or a placeholder | `ERR_STATE` record state, `ERR_RIGHTS` slot or provenance (caller-local only) |
-| `ui_consent_complete` | the owner-local consent handle; `decision in {1, 2}` | owner of the record | none | the ticket is armed on result `1` | `ERR_PERM` a handle never issued to this owner incarnation, `ERR_STATE` an issued handle whose record has closed or the record state, `ERR_RIGHTS` Root 13 |
-| `ui_media_place` | `rect` per Section 5.2 | `CAMERA`, `PREVIEW` (lifecycle and right checked), plus the session's bound window's `SURFACE` cap with `HOST-MEDIA`, which is the egress cap for the placement geometry | UI on the `SURFACE` cap (a local-only `cam_sinks = 1` camera can still place its preview) | enables camera power (Section 8.2) | `ERR_RIGHTS` not the bound window, `ERR_ARG` |
-| `ui_media_recv` | none | `CAMERA`, `STILL` or `MIC`, `CAPTURE` | none | an uncertain DMA freeze is `UiCommitted(NOT-DELIVERED)`; with no free outbound slot the sample stays queued | `ERR_STATE` nothing queued, `ERR_LIMIT` no outbound slot, `ERR_RIGHTS` Root 14 |
-| `ui_media_close` | none | own media cap | none | power-off and linger | none |
-| `ui_audio_play` | at most 4,096 frames, `1..2` channels, 16-bit PCM at 48 kHz, inline when the encoded envelope fits `UI-MAX-REQ-BYTES`, else an `AUDIO` reservation handle | `SPEAKER`, `PLAY` | UI (inline) or at accepted custody (reservation) | the reservation is consumed exactly once | `ERR_STATE` on `T3-HW` when the live speaker row lacks `output_confined_qualified`, `ERR_ARG` bounds, `ERR_LIMIT` queue |
-| `ui_inspect` | `table in {1 domains, 2 desktop, 3 consents, 4 grants, 5 net}`; `after` a cursor or `0` | `DESKTOP-ROOT` of a row with `INSPECT` | none | none | `ERR_RIGHTS` |
-| `ui_inspect_revoke` | `target` an inspector-row handle; `gesture` handle | `DESKTOP-ROOT` of a row with `INSPECT` | none | opens a `SYSTEM-ACTION` confirmation; the gesture is consumed | `ERR_STATE` a record pending, `ERR_RIGHTS` Root 10 |
-| `ui_sys_confirm_request` | `kind = 8`; `args` the staged bundle reference defined by boot-pkg | `os_init` endpoint | none | reserves the receipt slot | `ERR_STATE` a record pending |
-| `ui_host_input` | `{kind (an input event, `COMP-START` or `COMP-END` carrying the host-issued episode id in `source_episode`, on T3-HW a HW-HAL `LOSS` marker naming its attachment and carrying its `req_gen`, or on T3-Wasm LOSS or REGAIN carrying one snapshot `{keys_down[], pointers[{pointer_id, pointer_type, contact_state, held_buttons 0..63, valid}]}`), t_us, t_lo_us and t_hi_us (T3-HW observation interval), earliest_t_us and latest_t_us (coalesced), seq_epoch and in_seq (T3-HW), view_epoch (T3-Wasm), device_instance_id, attach_epoch, pointer_id, pointer_type in {mouse, pen, touch}, contact_phase, button (only `PTR-DOWN` and `PTR-UP` carry a changed-button identifier `0..5`, `5` the pen eraser; motion, hover and wheel records carry the explicit sentinel `255`, the DOM's `-1`), buttons (`0..63`, the held-button bitmap after this edge; an out-of-domain value is handled as an input loss), ime (`ordinary`, `ime_owned` or `uncertain`, on key events), x, y, wheel_dx, wheel_dy, key_code, modifiers, repeat, text, source_episode, pos_tag (`INSIDE` or `OUTSIDE`; an `OUTSIDE` pointer record carries no hit-testable coordinates, Section 5.4), auth_class (`T3-HW` native input: `AUTHORIZED` or `BOOTSTRAP`, `inputd`'s observation-time classification, which must agree with the kernel's observation-time authorization history before current authorization and bootstrap eligibility are checked separately, a disagreement being loss at that sequence position: the edge is never routed, the attachment becomes `unknown`, its lifetimes retire, dependent quiet checks are invalidated and a barrier-qualified snapshot is requested, the reset handshake starting if it cannot be reconciled; the router binds the attachment's authorization generation in effect over the event's whole observation interval, which must be unique (non-uniqueness is observation-history loss, as for an `auth_class` disagreement, Section 6.1), to the enqueue or activation and requires it equal to the live generation at publication, a generation unique over the interval but changed before publication permitting only physical-state updates), sak_seq, auth_gen and auth_at_obs (`T3-HW` `KEY-DOWN`: the press's Secure Attention sequence and the attachment's per-entry generation in effect at observation, `P7`, `0` for every other key)}`; `x`, `y` and the wheel deltas are signed 32-bit values, ranged separately from counters | host-ingress endpoint | none | none | `ERR_ARG` |
-| `ui_host_present` (`T3-Wasm`) | tagged variants: `write-cut{boot_id, display_epoch, authority_gen, submission_id, draw_id, written, draw_t_us}` (synchronous, from the write cut of Section 10.1; record-only: it records `NOT-WRITTEN` or `WRITTEN(draw_t_us)` and never settles, releases the slot or qualifies evidence), `cancelled{boot_id, display_epoch, authority_gen, submission_id, draw_id}` (a takeover-cancelled report callback; settle-only), and the report `{boot_id, display_epoch, draw_id, frame_seq, authority_gen, submission_id, reject_reason (0 when qualified), view_epoch, draw_t_us, t_us, qualified, visible, top_level, no_opener, in_viewport, identity_transform, one_to_one}` (`qualified = 0` reports a rejected frame with a closed `reject_reason`: a snapshot or `view_epoch` mismatch is `VIEW_CHANGED`; a failing `visible`, `in_viewport`, `identity_transform` or `one_to_one` is `VIEW_NONQUALIFYING`; a draw superseded, generation-retired, refused at the write cut by the `submission_id` high-water mark of its `authority_gen` or a missing Root 16 indicator, or retired by a scheduling gap is `RETIRED`, the kernel's outstanding draw record tracking `NOT-WRITTEN` or `WRITTEN(draw_t_us)`: a write refusal is a no-write report bound to the recorded write-cut decision with no draw timestamp, an invalidated completed write keeps its draw timestamp but is never promoted to evidence, and all three variants naming an exact outstanding record are admitted by the pre-filter dispatcher in every state (Section 4.2); every `write-cut`, report or `cancelled` matching an exact outstanding record that is already invalidated (by a takeover, a write refusal or an earlier gap-detecting entry), or invalidated by this report tripping the gap detector, is classified as retirement against the kernel's draw record before its claims are checked (a `write-cut` then only records its bit, leaving settlement to the report or `cancelled`), settling the credit and buffer exactly once (a late second settlement is a no-op), keeping the written or unwritten distinction, releasing the one-unreported slot and never qualifying evidence or restoring authority; either way the buffer settles once and recomposition is requested, never a presentation interval, loss, contradiction or fault; anything else is `DRAW_FAULT`; the kernel classifies against its own draw and view records, a claimed reason contradicting them counting as `DRAW_FAULT`) | host-ingress endpoint | none | an unsubmitted frame or buffer is a quarantine trigger; `T3-Wasm` has no `RECOVERING` (Section 4.2); a synchronous in-page call from the shim that cannot be lost (Section 3.4), dispatched against the live outstanding draw record: a draw retired by a takeover, superseded before its report check, refused at the write cut or retired by a gap is never a loss or a contradiction, while an authenticated report inconsistent with a live draw (`reject_reason` `DRAW_FAULT`) is a quarantine trigger | `ERR_ARG` |
-| `ui_host_sync_draw` (`T3-Wasm`: `framed_ro` lock or emergency draws, and unframed synchronous emergency draws) | `{boot_id, display_epoch, fence_gen, authority_gen, draw_class (LOCK or EMERGENCY, from the live product state), draw_id}` | host-ingress endpoint bound to the shim | none | admitted by the pre-filter dispatcher (cleanup-ingress allowlist), also while quarantined; matched once against the live fence generation and the exact synchronous draw of the selected class; satisfies only the unframed quarantine finish or that fence's frame prerequisite, never `EV-R` | uniform `ERR_STATE` |
-| `ui_host_vblank` (`T3-HW`, `P3`) | the `blank-complete{boot_id, blanker_incarnation, display_epoch, fence_gen, scanout_gen, blank_id}` variant (a pending `P3` criterion: admitted by the cleanup pre-filter, matched once to the exact outstanding blanking request, verified under the fence to still hold with any required annunciation, satisfying only that fence's prerequisite or `takeover_complete`, never latch evidence); latch records `{vb_seq, reporter_incarnation, latch_serial, authority_gen, submission_incarnation, submission_id, retired_below, frame_seq, t_us}`, one per vertical blank, `vb_seq` contiguous, plus a pending `baseline {boot_id, reporter_incarnation, scanout_gen, first_vb_seq, latch_serial, latched {authority_gen, submission_incarnation, submission_id}}` after a driver restart (a rejected record still advances `vb_seq` and marks the latched state untrusted, `P3`); retirement acknowledgments `{reporter_incarnation, authority_gen, submission_id, submission_incarnation}` (a latch regressing within an authority generation, or naming a stale one, is rejected) | host-ingress endpoint | none | a gap in latch records holds dispatch (Section 6.1); `blank-complete` lies outside `vb_seq` and never waits for it | `ERR_ARG` |
-| `ui_host_input_watermark` (`T3-HW`, `P3`) | `{seq_epoch, in_seq, through_t_us, retaining, retain_last or an explicit empty-range marker (with the reset tuple, once frozen, until echoed by `adv_seen`)}`, at least every 10 ms (a watermark of a retired `seq_epoch` is ignored; `retaining = 1` while a frozen reset-retention range is not yet fully acknowledged) | host-ingress endpoint | none | advances input completeness (Section 6.1) | `ERR_ARG` |
-| `ui_host_visibility` | `{view_epoch, visible, intersecting, contained, identity_transform, one_to_one, origin_x, origin_y (signed 32-bit, like pointer coordinates; a negative origin is a valid, non-qualifying view), dpr_milli, t_us}` | host-ingress endpoint | none | a synchronous in-page call that cannot be lost (Section 3.4; a `view_epoch` first seen on an input record is never a loss); a new `view_epoch` retires pointer lifetimes (Section 5.4) | `ERR_ARG` |
-| `ui_host_sensor` | a closed union: `sample {sensor, SampleIdentity (boot_id, display_epoch, attach_epoch, sess_id, sess_epoch, power_epoch, acq_id, still id or block number, capture_ms, producer_incarnation)}` plus the sample buffer, the identity bound at trusted capture or ingestion and never restamped from live state; in-band inside the sequenced control envelope `{sensor, boot_id, attachment, producer_incarnation, lane_seq, body}` of `P6`: `power-ack {sess_id, cmd_id, prior_power_epoch, power_epoch, state}` and `power-off-observed {sess_id, prior_power_epoch, cause, observed_off_us}`, a raw driver observation that enters the kernel power-loss transition of Section 8.1 (the HW-HAL `PowerLost` tuple, with the resulting `power_epoch`, is that transition's notification, never an ingress mutation); out of band, never queued behind a lane gap: `power-state {sensor, boot_id, attachment, producer_incarnation, resync_gen, covers_lane_seq, cmd_frontier, power_epoch, state}`, the reply to the kernel's outbound `power-resync{sensor, boot_id, attachment, resync_gen, cmd_frontier}`, accepted once for the exact outstanding `resync_gen` (a `cmd_frontier` below the requested one is unknown power state, followed by a fresh off command); and `acquisition {acq_id, state}` on `T3-Wasm` | host-ingress endpoint | none | stale samples dropped and scrubbed; an acknowledgment accepted once, for the outstanding `cmd_id` only (an exact duplicate is re-acknowledged without being reapplied); in-band records apply in `lane_seq` order, a gap disabling delivery until a `power-state` resync; a `power-off-observed` enters the power-loss transition, which supersedes the outstanding command; power-state reports use the bounded per-device control lane, never the sample share | `ERR_ARG` |
-| `ui_host_sak` (`T3-HW`, `P7`) | `{boot_id, attachment, attach_epoch, sak_seq, t_obs_us, auth_gen, auth_at_obs}` (`auth_at_obs` also on the ordinary chord record and compared between the copies, a disagreement being `MISMATCHED`) (the same `sak_seq` as the ordinary chord record of that press), a lock-only, replay-bound Secure Attention signal outside the input sequence | host-ingress endpoint bound to `inputd` | none | accepted once per `sak_seq` only with `auth_at_obs = 1` and a currently authorized entry, also while the frontiers are blocked; it is one copy of a press under the `P7` state machine and its observation-and-claim rule, arming the lock fallback for an `UNCLAIMED` entry in either arrival order (pending for `UI-MAX-INPUT-LAG-MS` when `UNLOCKED` with the same fence generation at observation and at the claim, unless the ordinary copy claims the menu first; the lock fence otherwise; any other combination only re-showing the overlay or doing nothing) (a pending criterion) | `ERR_ARG` |
-| `ui_host_speaker` (`T3-HW`) | the `period-retired{boot_id, speaker_incarnation, speaker_gen, period_id}` variant (Section 8.5) and `{boot_id, speaker_incarnation, speaker_gen, cmd_id, state in {FLUSHED, FAILED, UNKNOWN}}` (its own single-command protocol, outside the sensor control envelope) answering the kernel's `speaker-flush{boot_id, speaker_incarnation, speaker_gen (the issuing generation's value, after the election or a `LOCKING` entry), cmd_id}` | host-ingress endpoint bound exclusively to the kernel-certified live speaker endpoint | none | a `period-retired` matched once against the exact outstanding period tuple (also across a generation bump) and serialized with a covering flush; a flush acknowledgment accepted once, for the outstanding `cmd_id` (the latest flush stays acceptable across a `LOCKING` that reuses it because its attested coverage includes every older period; otherwise the waiter follows the replacement command, and only its matching `FLUSHED` satisfies the covered fences), also while quarantined; an exact duplicate is re-acknowledged at the transport level without being accepted a second time; only `FLUSHED`, attesting that every older-generation submission retired and the device was flushed or muted at its qualified cut, counts as success; `FAILED`, `UNKNOWN`, a stale, duplicate or wrong-source acknowledgment and a timeout do not | `ERR_ARG` |
-| `ui_host_device` | `{device_instance_id, attach_epoch, device_kind, event in {attach, detach, authorized, revoked, snapshot, seq-reset, inventory}, seq_epoch, in_seq, t_lo_us, t_hi_us}` (a tagged union: on `T3-HW` every delta variant, `attach`, `detach`, `authorized`, `revoked` and `snapshot`, carries `seq_epoch`, the global `in_seq` and its observation interval with `P7`, gated off until `P7`; the control variants `seq-reset` and `inventory` have their own layout, in which `seq_epoch` names the new sequencer epoch, not a delta position); a `seq-reset` carries `{boot_id, producer_incarnation, request_id, retired_seq_epoch, seq_epoch, cut_us, first_in_seq}` and an `inventory` the same tuple plus the `auth_version` of the kernel authorization record at the cut and the complete list of present attachments `(device_instance_id, attach_epoch, class, baseline, baseline_valid)` taken at that one cut, both answering the router's outbound `seq-reset-request{boot_id, retired_seq_epoch, request_id}` and acknowledged by its `seq-reset-ack{boot_id, producer_incarnation, seq_epoch, request_id, next_in_seq, adv_seen (the echoed frozen `retain_last` or empty-range marker, set only after the matching advertisement)}`; both are authenticated control records outside the delta prefix (Section 0.3 `P3`); on `T3-HW` a `snapshot` carries `{in_seq (global namespace), observation cut, buttons, reason (attach, authorization or resync), req_gen (allocated by `inputd`), request_id (echoed, `0` for attach and authorization), keys_down[], contacts_down[]}` and answers the router's outbound `resync-request{boot_id, seq_epoch, attachment, attach_epoch, request_id, after_in_seq}` or an authorization, its observation cut following the loss or authorization it repairs (it applies only if its `req_gen` is at least that of the newest loss marker seen for the attachment) (on `T3-Wasm` snapshots travel inside `ui_host_input` `LOSS` and `REGAIN` items instead) | host-ingress endpoint | none | detach and revoke retire lifetimes; snapshots and authorization records apply to the observation-only history once their `in_seq` prefix is complete, and on the dispatch side after every earlier held item | `ERR_ARG` |
+- **`ui_surface_create`:**
+  - **Parameters (beyond the handles):** `kind = 0`; `w, h` per Section 5.1; `gesture` handle or `0`
+  - **Cap kind & right:** `DESKTOP-ROOT`, `CREATE-SURFACE`; refused for `dom=11`
+  - **Gates:** UI
+  - **Custody & cleanup:** a valid gesture is consumed even if Root 9 then refuses focus (the window maps unfocused)
+  - **Call-specific errors, in order:** `ERR_ARG` size, `ERR_QUOTA` surfaces
+- **`ui_buf_reserve`:**
+  - **Parameters (beyond the handles):** `purpose in {FRAME, AUDIO}`; `seq` valid id; `FRAME`: `1 <= len <= max_frame_bytes`; `AUDIO`: `1 <= len <= 16,384`
+  - **Cap kind & right:** `FRAME`: `SURFACE`, `COMMIT`; `AUDIO`: `SPEAKER`, `PLAY`
+  - **Gates:** UI
+  - **Custody & cleanup:** purpose-tagged reservation with a fresh move id, consumable only by the matching call; expires after `1,000 ms` and is scrubbed
+  - **Call-specific errors, in order:** `ERR_LIMIT` outstanding reservations, `ERR_QUOTA` bytes or the surface's credit occupied (a reservation outstanding or a return move undelivered or, on `T3-Wasm`, unacknowledged)
+- **`ui_commit`:**
+  - **Parameters (beyond the handles):** `fmt in {1, 2}`; compact `payload <= 3,900 B` or the Section 5.3 pixel header
+  - **Cap kind & right:** `SURFACE`, `COMMIT`
+  - **Gates:** UI at the call for an inline payload; for a reserved payload the one provenance check is the one at accepted custody (Section 3.3), plus live lifecycle and binding checks
+  - **Custody & cleanup:** request credit debited at admission; every later failure is committed, and a reserved commit's bytes are scrubbed
+  - **Call-specific errors, in order:** Section 5.3 order, which is normative: pre-decode binding and arithmetic checks (`ERR_SIZE`, `ERR_ARG` configure for a pixel header), then `ERR_LIMIT` rate, then `ERR_QUOTA`, then the post-decode compact checks (`ERR_ARG` embedded configure)
+- **`ui_surface_geometry`:**
+  - **Parameters (beyond the handles):** `w, h` per Section 5.1 (clamped)
+  - **Cap kind & right:** `SURFACE`, `GEOMETRY-REQ`
+  - **Gates:** UI
+  - **Custody & cleanup:** none
+  - **Call-specific errors, in order:** `ERR_RIGHTS` for `dom=11`, `ERR_ARG`
+- **`ui_surface_reserve_rects`:**
+  - **Parameters (beyond the handles):** at most 4 rectangles inside the content, intersecting no existing child
+  - **Cap kind & right:** `SURFACE` of an own `WINDOW`
+  - **Gates:** UI
+  - **Custody & cleanup:** none
+  - **Call-specific errors, in order:** `ERR_ARG`, `ERR_STATE` an existing child intersects
+- **`ui_surface_derive`:**
+  - **Parameters (beyond the handles):** `to_dom` valid id; `rect` inside the parent content and outside its reserved rectangles; `rights in 0..15`; `in_mask in 0..31`; `lease` `0` (only under a boot-long parent) or a timestamp
+  - **Cap kind & right:** `SURFACE`, `DERIVE-SUB` (`sink_mask = 6`)
+  - **Gates:** UI and IPC
+  - **Custody & cleanup:** mints a `SURFACE` cap (`c_rights`, `c_lease`, `depth = p_depth + 1`) and, only if `c_in_mask != 0`, an `INPUT` cap, to the live instance of `to_dom`; Root 17's `p_in_mask` is the `in_mask` of the caller's live `InputCap` on the parent (`0` if none)
+  - **Call-specific errors, in order:** `ERR_RIGHTS` Root 17, `ERR_QUOTA` slots or surfaces
+- **`ui_surface_destroy`:**
+  - **Parameters (beyond the handles):** none
+  - **Cap kind & right:** own `SURFACE`; refused for `dom=11`
+  - **Gates:** none
+  - **Custody & cleanup:** children destroyed, buffers scrubbed
+  - **Call-specific errors, in order:** none
+- **`ui_surface_revoke`:**
+  - **Parameters (beyond the handles):** none
+  - **Cap kind & right:** ancestor `SURFACE`
+  - **Gates:** none (authority-reducing)
+  - **Custody & cleanup:** the target's subtree destroyed
+  - **Call-specific errors, in order:** none
+- **`ui_configure_ack`:**
+  - **Parameters (beyond the handles):** `seq` valid id
+  - **Cap kind & right:** `SURFACE`
+  - **Gates:** none
+  - **Custody & cleanup:** none
+  - **Call-specific errors, in order:** `ERR_STATE` not the pending configure
+- **`ui_object_tile`:**
+  - **Parameters (beyond the handles):** `rect` inside the caller's surface, at most `512 x 512`; `obj_id` valid id; `space_slot` a live, durable AlienFS slot of the caller with `OP-READ` and sink `1` in its own masks
+  - **Cap kind & right:** `SURFACE`, `COMMIT`
+  - **Gates:** UI, AlienFS `flow-export(SINK-UI-RENDER)` with the `P9` per-chunk continuation
+  - **Custody & cleanup:** a fixed `UI-TILE-MAX-BYTES` of `UI-TILE-BUDGET` held for exactly `UI-TILE-SLOT-MS`; `4 x w x h` charged to `UI-TILE-RESIDENT` until the tile is replaced or destroyed; every object-dependent check (local-read eligibility included) and every size, stream and decode failure appear only as the placeholder; no partial tile
+  - **Call-specific errors, in order:** `ERR_RIGHTS` slot not durable or without `OP-READ` and sink `1`, `ERR_LIMIT` no free slot, `ERR_QUOTA` resident bitmaps (all caller-local)
+- **`ui_input_recv`:**
+  - **Parameters (beyond the handles):** `after_seq` the receiver's cursor (Section 3.3); `1 <= max <= 32`
+  - **Cap kind & right:** `INPUT`
+  - **Gates:** none
+  - **Custody & cleanup:** a cursor read, never replay-cached: returns events with `ev_seq > after_seq`, retiring those at or below it; stops at `max` events or the encoded response-byte limit; every response carries the input epoch and the retirement floor, and each pointer event an `outside` flag (`1` for a captured edge off the canvas, with no coordinates, Section 5.4), a transient record exempt from the reset fence
+  - **Call-specific errors, in order:** `ERR_ARG` an `after_seq` beyond the last issued `ev_seq`; a set reset marker is returned first as `11 OVERFLOW` (Section 6.3)
+- **`ui_focus_request`:**
+  - **Parameters (beyond the handles):** `gesture` handle
+  - **Cap kind & right:** `INPUT`, `FOCUS-REQ`
+  - **Gates:** UI (the choice of window is displayed; the staged `APP-SELF` of a gesture-assisted `ui_surface_create` likewise)
+  - **Custody & cleanup:** the gesture is consumed
+  - **Call-specific errors, in order:** `ERR_RIGHTS` Roots 9 and 10
+- **`ui_consent_request`:**
+  - **Parameters (beyond the handles):** `kind in {1, 2, 4}`; `gesture` handle; `params` per Section 7.2
+  - **Cap kind & right:** `DESKTOP-ROOT`; `kind` in `consent_mask`
+  - **Gates:** UI (its parameters are rendered)
+  - **Custody & cleanup:** the gesture is consumed once the requester-local checks pass, before shared state is read
+  - **Call-specific errors, in order:** requester-local, before the gesture is consumed: `ERR_LIMIT` cooldown, `ERR_STATE` send authority the overlay cannot represent, an `egress_epoch` mismatch, `CAMERA`/`MIC` on a `T3-HW` profile without `indicator_takeover_qualified`, or a picker or media admission without `P5`'s projection and freeze and without a non-expansion boot certificate, `ERR_RIGHTS` other conjuncts; requester-local `ERR_LIMIT` for a full outcome pool or a disclosure that does not fit; shared (owner role, pending, a free `PHOTO-PICK` ticket credit, global rate): `UiCommitted(NOT-ADMITTED)`
+- **`ui_consent_poll`:**
+  - **Parameters (beyond the handles):** none
+  - **Cap kind & right:** own consent handle
+  - **Gates:** none
+  - **Custody & cleanup:** none
+  - **Call-specific errors, in order:** `ERR_PERM` foreign (first, whatever the state, an explicit exception to the global precedence), then `ERR_STATE` while fenced (the outcome kept), then `ERR_STATE` retired (a replayed or cached response included)
+- **`ui_result_read`:**
+  - **Parameters (beyond the handles):** an endpoint-local result-record handle from a minimal response record (Section 3.4); one ordinary request debit; every result record fits one response
+  - **Cap kind & right:** own endpoint
+  - **Gates:** none
+  - **Custody & cleanup:** returns that operation's full result record, in its per-operation response schema, without re-executing the call or replaying a move; the record lives and is evicted with its response record, and a result whose typed dependency is stale (Section 3.3) materializes as the uniform committed `ERR_STATE`
+  - **Call-specific errors, in order:** the uniform committed `ERR_STATE` for a foreign, evicted or unknown handle
+- **`ui_tile_export`:**
+  - **Parameters (beyond the handles):** the owner-local consent handle (`ERR_PERM` never issued to this owner incarnation, `ERR_STATE` closed); `tile in 0..63`; `obj_id` valid id; `space_slot` an AlienFS slot of the caller
+  - **Cap kind & right:** owner of the record
+  - **Gates:** AlienFS `flow-export(SINK-UI-RENDER)`; the owner's provenance admits sink `16` under `A14`
+  - **Custody & cleanup:** encoded bytes charged to `UI-PICKER-BUDGET` inside the sink; eligibility and budget outcomes appear only as the TCB tile or a placeholder
+  - **Call-specific errors, in order:** `ERR_STATE` record state, `ERR_RIGHTS` slot or provenance (caller-local only)
+- **`ui_consent_complete`:**
+  - **Parameters (beyond the handles):** the owner-local consent handle; `decision in {1, 2}`
+  - **Cap kind & right:** owner of the record
+  - **Gates:** none
+  - **Custody & cleanup:** the ticket is armed on result `1`
+  - **Call-specific errors, in order:** `ERR_PERM` a handle never issued to this owner incarnation, `ERR_STATE` an issued handle whose record has closed or the record state, `ERR_RIGHTS` Root 13
+- **`ui_media_place`:**
+  - **Parameters (beyond the handles):** `rect` per Section 5.2
+  - **Cap kind & right:** `CAMERA`, `PREVIEW` (lifecycle and right checked), plus the session's bound window's `SURFACE` cap with `HOST-MEDIA`, which is the egress cap for the placement geometry
+  - **Gates:** UI on the `SURFACE` cap (a local-only `cam_sinks = 1` camera can still place its preview)
+  - **Custody & cleanup:** enables camera power (Section 8.2)
+  - **Call-specific errors, in order:** `ERR_RIGHTS` not the bound window, `ERR_ARG`
+- **`ui_media_recv`:**
+  - **Parameters (beyond the handles):** none
+  - **Cap kind & right:** `CAMERA`, `STILL` or `MIC`, `CAPTURE`
+  - **Gates:** none
+  - **Custody & cleanup:** an uncertain DMA freeze is `UiCommitted(NOT-DELIVERED)`; with no free outbound slot the sample stays queued
+  - **Call-specific errors, in order:** `ERR_STATE` nothing queued, `ERR_LIMIT` no outbound slot, `ERR_RIGHTS` Root 14
+- **`ui_media_close`:**
+  - **Parameters (beyond the handles):** none
+  - **Cap kind & right:** own media cap
+  - **Gates:** none
+  - **Custody & cleanup:** power-off and linger
+  - **Call-specific errors, in order:** none
+- **`ui_audio_play`:**
+  - **Parameters (beyond the handles):** at most 4,096 frames, `1..2` channels, 16-bit PCM at 48 kHz, inline when the encoded envelope fits `UI-MAX-REQ-BYTES`, else an `AUDIO` reservation handle
+  - **Cap kind & right:** `SPEAKER`, `PLAY`
+  - **Gates:** UI (inline) or at accepted custody (reservation)
+  - **Custody & cleanup:** the reservation is consumed exactly once
+  - **Call-specific errors, in order:** `ERR_STATE` on `T3-HW` when the live speaker row lacks `output_confined_qualified`, `ERR_ARG` bounds, `ERR_LIMIT` queue
+- **`ui_inspect`:**
+  - **Parameters (beyond the handles):** `table in {1 domains, 2 desktop, 3 consents, 4 grants, 5 net}`; `after` a cursor or `0`
+  - **Cap kind & right:** `DESKTOP-ROOT` of a row with `INSPECT`
+  - **Gates:** none
+  - **Custody & cleanup:** none
+  - **Call-specific errors, in order:** `ERR_RIGHTS`
+- **`ui_inspect_revoke`:**
+  - **Parameters (beyond the handles):** `target` an inspector-row handle; `gesture` handle
+  - **Cap kind & right:** `DESKTOP-ROOT` of a row with `INSPECT`
+  - **Gates:** none
+  - **Custody & cleanup:** opens a `SYSTEM-ACTION` confirmation; the gesture is consumed
+  - **Call-specific errors, in order:** `ERR_STATE` a record pending, `ERR_RIGHTS` Root 10
+- **`ui_sys_confirm_request`:**
+  - **Parameters (beyond the handles):** `kind = 8`; `args` the staged bundle reference defined by boot-pkg
+  - **Cap kind & right:** `os_init` endpoint
+  - **Gates:** none
+  - **Custody & cleanup:** reserves the receipt slot
+  - **Call-specific errors, in order:** `ERR_STATE` a record pending
+- **`ui_host_input`:**
+  - **Parameters (beyond the handles):** `{kind (an input event, `COMP-START` or `COMP-END` carrying the host-issued episode id in `source_episode`, on T3-HW a HW-HAL `LOSS` marker naming its attachment and carrying its `req_gen`, or on T3-Wasm LOSS or REGAIN carrying one snapshot `{keys_down[], pointers[{pointer_id, pointer_type, contact_state, held_buttons 0..63, valid}]}`), t_us, t_lo_us and t_hi_us (T3-HW observation interval), earliest_t_us and latest_t_us (coalesced), seq_epoch and in_seq (T3-HW), view_epoch (T3-Wasm), device_instance_id, attach_epoch, pointer_id, pointer_type in {mouse, pen, touch}, contact_phase, button (only `PTR-DOWN` and `PTR-UP` carry a changed-button identifier `0..5`, `5` the pen eraser; motion, hover and wheel records carry the explicit sentinel `255`, the DOM's `-1`), buttons (`0..63`, the held-button bitmap after this edge; an out-of-domain value is handled as an input loss), ime (`ordinary`, `ime_owned` or `uncertain`, on key events), x, y, wheel_dx, wheel_dy, key_code, modifiers, repeat, text, source_episode, pos_tag (`INSIDE` or `OUTSIDE`; an `OUTSIDE` pointer record carries no hit-testable coordinates, Section 5.4), auth_class (`T3-HW` native input: `AUTHORIZED` or `BOOTSTRAP`, `inputd`'s observation-time classification, which must agree with the kernel's observation-time authorization history before current authorization and bootstrap eligibility are checked separately, a disagreement being loss at that sequence position: the edge is never routed, the attachment becomes `unknown`, its lifetimes retire, dependent quiet checks are invalidated and a barrier-qualified snapshot is requested, the reset handshake starting if it cannot be reconciled; the router binds the attachment's authorization generation in effect over the event's whole observation interval, which must be unique (non-uniqueness is observation-history loss, as for an `auth_class` disagreement, Section 6.1), to the enqueue or activation and requires it equal to the live generation at publication, a generation unique over the interval but changed before publication permitting only physical-state updates), sak_seq, auth_gen and auth_at_obs (`T3-HW` `KEY-DOWN`: the press's Secure Attention sequence and the attachment's per-entry generation in effect at observation, `P7`, `0` for every other key)}`; `x`, `y` and the wheel deltas are signed 32-bit values, ranged separately from counters
+  - **Cap kind & right:** host-ingress endpoint
+  - **Gates:** none
+  - **Custody & cleanup:** none
+  - **Call-specific errors, in order:** `ERR_ARG`
+- **`ui_host_present` (`T3-Wasm`):**
+  - **Parameters (beyond the handles):** tagged variants: `write-cut{boot_id, display_epoch, authority_gen, submission_id, draw_id, written, draw_t_us}` (synchronous, from the write cut of Section 10.1; record-only: it records `NOT-WRITTEN` or `WRITTEN(draw_t_us)` and never settles, releases the slot or qualifies evidence), `cancelled{boot_id, display_epoch, authority_gen, submission_id, draw_id}` (a takeover-cancelled report callback; settle-only), and the report `{boot_id, display_epoch, draw_id, frame_seq, authority_gen, submission_id, reject_reason (0 when qualified), view_epoch, draw_t_us, t_us, qualified, visible, top_level, no_opener, in_viewport, identity_transform, one_to_one}` (`qualified = 0` reports a rejected frame with a closed `reject_reason`: a snapshot or `view_epoch` mismatch is `VIEW_CHANGED`; a failing `visible`, `in_viewport`, `identity_transform` or `one_to_one` is `VIEW_NONQUALIFYING`; a draw superseded, generation-retired, refused at the write cut by the `submission_id` high-water mark of its `authority_gen` or a missing Root 16 indicator, or retired by a scheduling gap is `RETIRED`, the kernel's outstanding draw record tracking `NOT-WRITTEN` or `WRITTEN(draw_t_us)`: a write refusal is a no-write report bound to the recorded write-cut decision with no draw timestamp, an invalidated completed write keeps its draw timestamp but is never promoted to evidence, and all three variants naming an exact outstanding record are admitted by the pre-filter dispatcher in every state (Section 4.2); every `write-cut`, report or `cancelled` matching an exact outstanding record that is already invalidated (by a takeover, a write refusal or an earlier gap-detecting entry), or invalidated by this report tripping the gap detector, is classified as retirement against the kernel's draw record before its claims are checked (a `write-cut` then only records its bit, leaving settlement to the report or `cancelled`), settling the credit and buffer exactly once (a late second settlement is a no-op), keeping the written or unwritten distinction, releasing the one-unreported slot and never qualifying evidence or restoring authority; either way the buffer settles once and recomposition is requested, never a presentation interval, loss, contradiction or fault; anything else is `DRAW_FAULT`; the kernel classifies against its own draw and view records, a claimed reason contradicting them counting as `DRAW_FAULT`)
+  - **Cap kind & right:** host-ingress endpoint
+  - **Gates:** none
+  - **Custody & cleanup:** an unsubmitted frame or buffer is a quarantine trigger; `T3-Wasm` has no `RECOVERING` (Section 4.2); a synchronous in-page call from the shim that cannot be lost (Section 3.4), dispatched against the live outstanding draw record: a draw retired by a takeover, superseded before its report check, refused at the write cut or retired by a gap is never a loss or a contradiction, while an authenticated report inconsistent with a live draw (`reject_reason` `DRAW_FAULT`) is a quarantine trigger
+  - **Call-specific errors, in order:** `ERR_ARG`
+- **`ui_host_sync_draw` (`T3-Wasm`: `framed_ro` lock or emergency draws, and unframed synchronous emergency draws):**
+  - **Parameters (beyond the handles):** `{boot_id, display_epoch, fence_gen, authority_gen, draw_class (LOCK or EMERGENCY, from the live product state), draw_id}`
+  - **Cap kind & right:** host-ingress endpoint bound to the shim
+  - **Gates:** none
+  - **Custody & cleanup:** admitted by the pre-filter dispatcher (cleanup-ingress allowlist), also while quarantined; matched once against the live fence generation and the exact synchronous draw of the selected class; satisfies only the unframed quarantine finish or that fence's frame prerequisite, never `EV-R`
+  - **Call-specific errors, in order:** uniform `ERR_STATE`
+- **`ui_host_vblank` (`T3-HW`, `P3`):**
+  - **Parameters (beyond the handles):** the `blank-complete{boot_id, blanker_incarnation, display_epoch, fence_gen, scanout_gen, blank_id}` variant (a pending `P3` criterion: admitted by the cleanup pre-filter, matched once to the exact outstanding blanking request, verified under the fence to still hold with any required annunciation, satisfying only that fence's prerequisite or `takeover_complete`, never latch evidence); latch records `{vb_seq, reporter_incarnation, latch_serial, authority_gen, submission_incarnation, submission_id, retired_below, frame_seq, t_us}`, one per vertical blank, `vb_seq` contiguous, plus a pending `baseline {boot_id, reporter_incarnation, scanout_gen, first_vb_seq, latch_serial, latched {authority_gen, submission_incarnation, submission_id}}` after a driver restart (a rejected record still advances `vb_seq` and marks the latched state untrusted, `P3`); retirement acknowledgments `{reporter_incarnation, authority_gen, submission_id, submission_incarnation}` (a latch regressing within an authority generation, or naming a stale one, is rejected)
+  - **Cap kind & right:** host-ingress endpoint
+  - **Gates:** none
+  - **Custody & cleanup:** a gap in latch records holds dispatch (Section 6.1); `blank-complete` lies outside `vb_seq` and never waits for it
+  - **Call-specific errors, in order:** `ERR_ARG`
+- **`ui_host_input_watermark` (`T3-HW`, `P3`):**
+  - **Parameters (beyond the handles):** `{seq_epoch, in_seq, through_t_us, retaining, retain_last or an explicit empty-range marker (with the reset tuple, once frozen, until echoed by `adv_seen`)}`, at least every 10 ms (a watermark of a retired `seq_epoch` is ignored; `retaining = 1` while a frozen reset-retention range is not yet fully acknowledged)
+  - **Cap kind & right:** host-ingress endpoint
+  - **Gates:** none
+  - **Custody & cleanup:** advances input completeness (Section 6.1)
+  - **Call-specific errors, in order:** `ERR_ARG`
+- **`ui_host_visibility`:**
+  - **Parameters (beyond the handles):** `{view_epoch, visible, intersecting, contained, identity_transform, one_to_one, origin_x, origin_y (signed 32-bit, like pointer coordinates; a negative origin is a valid, non-qualifying view), dpr_milli, t_us}`
+  - **Cap kind & right:** host-ingress endpoint
+  - **Gates:** none
+  - **Custody & cleanup:** a synchronous in-page call that cannot be lost (Section 3.4; a `view_epoch` first seen on an input record is never a loss); a new `view_epoch` retires pointer lifetimes (Section 5.4)
+  - **Call-specific errors, in order:** `ERR_ARG`
+- **`ui_host_sensor`:**
+  - **Parameters (beyond the handles):** a closed union: `sample {sensor, SampleIdentity (boot_id, display_epoch, attach_epoch, sess_id, sess_epoch, power_epoch, acq_id, still id or block number, capture_ms, producer_incarnation)}` plus the sample buffer, the identity bound at trusted capture or ingestion and never restamped from live state; in-band inside the sequenced control envelope `{sensor, boot_id, attachment, producer_incarnation, lane_seq, body}` of `P6`: `power-ack {sess_id, cmd_id, prior_power_epoch, power_epoch, state}` and `power-off-observed {sess_id, prior_power_epoch, cause, observed_off_us}`, a raw driver observation that enters the kernel power-loss transition of Section 8.1 (the HW-HAL `PowerLost` tuple, with the resulting `power_epoch`, is that transition's notification, never an ingress mutation); out of band, never queued behind a lane gap: `power-state {sensor, boot_id, attachment, producer_incarnation, resync_gen, covers_lane_seq, cmd_frontier, power_epoch, state}`, the reply to the kernel's outbound `power-resync{sensor, boot_id, attachment, resync_gen, cmd_frontier}`, accepted once for the exact outstanding `resync_gen` (a `cmd_frontier` below the requested one is unknown power state, followed by a fresh off command); and `acquisition {acq_id, state}` on `T3-Wasm`
+  - **Cap kind & right:** host-ingress endpoint
+  - **Gates:** none
+  - **Custody & cleanup:** stale samples dropped and scrubbed; an acknowledgment accepted once, for the outstanding `cmd_id` only (an exact duplicate is re-acknowledged without being reapplied); in-band records apply in `lane_seq` order, a gap disabling delivery until a `power-state` resync; a `power-off-observed` enters the power-loss transition, which supersedes the outstanding command; power-state reports use the bounded per-device control lane, never the sample share
+  - **Call-specific errors, in order:** `ERR_ARG`
+- **`ui_host_sak` (`T3-HW`, `P7`):**
+  - **Parameters (beyond the handles):** `{boot_id, attachment, attach_epoch, sak_seq, t_obs_us, auth_gen, auth_at_obs}` (`auth_at_obs` also on the ordinary chord record and compared between the copies, a disagreement being `MISMATCHED`) (the same `sak_seq` as the ordinary chord record of that press), a lock-only, replay-bound Secure Attention signal outside the input sequence
+  - **Cap kind & right:** host-ingress endpoint bound to `inputd`
+  - **Gates:** none
+  - **Custody & cleanup:** accepted once per `sak_seq` only with `auth_at_obs = 1` and a currently authorized entry, also while the frontiers are blocked; it is one copy of a press under the `P7` state machine and its observation-and-claim rule, arming the lock fallback for an `UNCLAIMED` entry in either arrival order (pending for `UI-MAX-INPUT-LAG-MS` when `UNLOCKED` with the same fence generation at observation and at the claim, unless the ordinary copy claims the menu first; the lock fence otherwise; any other combination only re-showing the overlay or doing nothing) (a pending criterion)
+  - **Call-specific errors, in order:** `ERR_ARG`
+- **`ui_host_speaker` (`T3-HW`):**
+  - **Parameters (beyond the handles):** the `period-retired{boot_id, speaker_incarnation, speaker_gen, period_id}` variant (Section 8.5) and `{boot_id, speaker_incarnation, speaker_gen, cmd_id, state in {FLUSHED, FAILED, UNKNOWN}}` (its own single-command protocol, outside the sensor control envelope) answering the kernel's `speaker-flush{boot_id, speaker_incarnation, speaker_gen (the issuing generation's value, after the election or a `LOCKING` entry), cmd_id}`
+  - **Cap kind & right:** host-ingress endpoint bound exclusively to the kernel-certified live speaker endpoint
+  - **Gates:** none
+  - **Custody & cleanup:** a `period-retired` matched once against the exact outstanding period tuple (also across a generation bump) and serialized with a covering flush; a flush acknowledgment accepted once, for the outstanding `cmd_id` (the latest flush stays acceptable across a `LOCKING` that reuses it because its attested coverage includes every older period; otherwise the waiter follows the replacement command, and only its matching `FLUSHED` satisfies the covered fences), also while quarantined; an exact duplicate is re-acknowledged at the transport level without being accepted a second time; only `FLUSHED`, attesting that every older-generation submission retired and the device was flushed or muted at its qualified cut, counts as success; `FAILED`, `UNKNOWN`, a stale, duplicate or wrong-source acknowledgment and a timeout do not
+  - **Call-specific errors, in order:** `ERR_ARG`
+- **`ui_host_device`:**
+  - **Parameters (beyond the handles):** `{device_instance_id, attach_epoch, device_kind, event in {attach, detach, authorized, revoked, snapshot, seq-reset, inventory}, seq_epoch, in_seq, t_lo_us, t_hi_us}` (a tagged union: on `T3-HW` every delta variant, `attach`, `detach`, `authorized`, `revoked` and `snapshot`, carries `seq_epoch`, the global `in_seq` and its observation interval with `P7`, gated off until `P7`; the control variants `seq-reset` and `inventory` have their own layout, in which `seq_epoch` names the new sequencer epoch, not a delta position); a `seq-reset` carries `{boot_id, producer_incarnation, request_id, retired_seq_epoch, seq_epoch, cut_us, first_in_seq}` and an `inventory` the same tuple plus the `auth_version` of the kernel authorization record at the cut and the complete list of present attachments `(device_instance_id, attach_epoch, class, baseline, baseline_valid)` taken at that one cut, both answering the router's outbound `seq-reset-request{boot_id, retired_seq_epoch, request_id}` and acknowledged by its `seq-reset-ack{boot_id, producer_incarnation, seq_epoch, request_id, next_in_seq, adv_seen (the echoed frozen `retain_last` or empty-range marker, set only after the matching advertisement)}`; both are authenticated control records outside the delta prefix (Section 0.3 `P3`); on `T3-HW` a `snapshot` carries `{in_seq (global namespace), observation cut, buttons, reason (attach, authorization or resync), req_gen (allocated by `inputd`), request_id (echoed, `0` for attach and authorization), keys_down[], contacts_down[]}` and answers the router's outbound `resync-request{boot_id, seq_epoch, attachment, attach_epoch, request_id, after_in_seq}` or an authorization, its observation cut following the loss or authorization it repairs (it applies only if its `req_gen` is at least that of the newest loss marker seen for the attachment) (on `T3-Wasm` snapshots travel inside `ui_host_input` `LOSS` and `REGAIN` items instead)
+  - **Cap kind & right:** host-ingress endpoint
+  - **Gates:** none
+  - **Custody & cleanup:** detach and revoke retire lifetimes; snapshots and authorization records apply to the observation-only history once their `in_seq` prefix is complete, and on the dispatch side after every earlier held item
+  - **Call-specific errors, in order:** `ERR_ARG`
 
 - **Error precedence** (the first failing check is reported; a root's `false` result is reported with the code of its first failing conjunct in this order; every desktop call debits request credit at envelope admission, so every failure after step 2 is a committed denial carrying the code): (1) `ERR_PRINCIPAL`; (2) the per-domain request credit (`ERR_LIMIT`, Section 3.4); (3) `ERR_STATE` for a desktop-wide state (`qstate != RUNNING`, except what the pre-filter dispatcher of Section 4.2 takes first: the cleanup-ingress allowlist and every authenticated latch, retirement or `baseline` record of the scanout producer, before this check and before any `display_epoch` filtering; `framed_ro`, except the same cleanup items during its teardown; and any session state but `UNLOCKED` (`NEVER-UNLOCKED`, `LOCKING`, `LOCKED`, `UNLOCKING-DISPLAY`) for every app, consent and system-confirmation call except the unlock path); (4) `ERR_ARG` for a parameter outside its domain or the caller-local `after_seq` state check of `ui_input_recv`; (5) `ERR_PERM` for an unknown or foreign handle (uniform); (6) `ERR_KIND` for a wrong cap kind; (7) `ERR_REVOKED` for an inactive cap or dead target, then `ERR_STALE` for a boot, generation, epoch or `display_epoch` mismatch; (8) `ERR_RIGHTS` for a missing right, the interim rule or allowlist, either egress gate, an ineligible object or a root's policy denial; (9) the call-specific checks of the table, in its order, with `ERR_MOVED` for a returned buffer's old handle.
 
