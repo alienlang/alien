@@ -315,6 +315,82 @@
     (assert-err "platt-reject-pinf-w" (lambda () (ev/fit-platt-calibration z2 y2 w-pinf 10)))
     (assert-err "boot-reject-pinf-w" (lambda () (ev/paired-bootstrap-ne-delta z2 z2 y2 w-pinf g2 2 10 1)))))
 
+
+(def test-online-ewma-bias-step () !try
+  ;; Constant logits z=0.0 (p=0.5) on true prevalence p*=0.2 => optimal delta = log(0.2/0.8) = -ln(4).
+  (let* ((logits (f64-vec-from-list '(0.0 0.0 0.0 0.0 0.0)))
+         (labels (f64-vec-from-list '(1.0 0.0 0.0 0.0 0.0)))
+         (weights (f64-vec-from-list '(1.0 1.0 1.0 1.0 1.0)))
+         (b1 (ev/online-ewma-bias-step logits labels weights 0.0 1.0 0.0))
+         (b-half (ev/online-ewma-bias-step logits labels weights 0.0 0.5 0.0))
+         (b-nan (ev/online-ewma-bias-step (f64-vec-from-list (list (num/f64-nan) 0.0))
+                                          (f64-vec-from-list '(1.0 0.0))
+                                          (f64-vec-from-list '(1.0 1.0)) 0.0 0.5 0.0))
+         (b-zw (ev/online-ewma-bias-step logits labels
+                                         (f64-vec-from-list '(0.0 0.0 0.0 0.0 0.0))
+                                         0.42 0.5 0.0))
+         (w-neg (f64-vec-from-list '(-1.0 1.0)))
+         (w-inf (f64-vec-from-list (list (f64/ 1.0 0.0) 1.0)))
+         (z2 (f64-vec-from-list '(0.0 0.0)))
+         (y2 (f64-vec-from-list '(1.0 0.0))))
+    (assert-close "ewma-exact-neg-ln4" -1.3862943611198906 b1 1e-11)
+    (assert-close "ewma-half-decay" -0.6931471805599453 b-half 1e-11)
+    (assert-true "ewma-nan-prop" (num/f64-nan-p b-nan))
+    (assert-close "ewma-zero-weight-noop" 0.42 b-zw 1e-12)
+    (assert-err "ewma-reject-neg-w" (lambda () (ev/online-ewma-bias-step z2 y2 w-neg 0.0 0.5 0.0)))
+    (assert-err "ewma-reject-inf-w" (lambda () (ev/online-ewma-bias-step z2 y2 w-inf 0.0 0.5 0.0)))
+    (assert-err "ewma-reject-bad-decay" (lambda () (ev/online-ewma-bias-step z2 y2 (f64-vec-from-list '(1.0 1.0)) 0.0 0.0 0.0)))))
+
+(def test-streaming-windowed-drift-and-edge-cases () !try
+  ;; 4 chronological windows: W0 calibrated around p~0.25, W1..W3 suffer positive
+  ;; prevalence jump (p~0.75) while raw logits stay negative -> causal EWMA tracks
+  ;; the shift strictly from past windows and cuts both NE and calibration drift.
+  (let* ((logits (f64-vec-from-list
+                   '(-0.5 -1.5 -1.5 -1.5
+                     -0.5 -0.5 -0.5 -1.5
+                     -0.5 -0.5 -0.5 -1.5
+                     -0.5 -0.5 -0.5 -1.5)))
+         (labels (f64-vec-from-list
+                   '(1.0 0.0 0.0 0.0
+                     1.0 1.0 1.0 0.0
+                     1.0 1.0 1.0 0.0
+                     1.0 1.0 1.0 0.0)))
+         (weights (f64-vec-from-list
+                    '(1.0 1.0 1.0 1.0
+                      1.0 1.0 1.0 1.0
+                      1.0 1.0 1.0 1.0
+                      1.0 1.0 1.0 1.0)))
+         (wids (i64-vec-from-list '(0 0 0 0 1 1 1 1 2 2 2 2 3 3 3 3)))
+         (res (ev/eval-streaming-windowed-ne logits labels weights wids 4 0.8 1e-4))
+         (ws (ev/streamingcalsummary-windows res))
+         (w0 (at ws 0))
+         (w3 (at ws 3))
+         (js (ev/streaming-cal-summary-json "stream_eval" res)))
+    ;; Strictly causal: window 0 applies bias = 0.0 exact.
+    (assert-close "stream-w0-causal-zero" 0.0 (ev/streamingwindowmetric-ewma-bias-applied w0) 1e-12)
+    (assert-close "stream-w0-raw-eq-ewma"
+      (ev/streamingwindowmetric-raw-ne w0) (ev/streamingwindowmetric-ewma-ne w0) 1e-12)
+    ;; By window 3, EWMA tracked the upward prevalence jump (bias > 0.8) and slashed NE & cal drift.
+    (assert-true "stream-w3-pos-bias" (f64> (ev/streamingwindowmetric-ewma-bias-applied w3) 0.8))
+    (assert-true "stream-w3-ewma-beats-raw"
+      (f64< (ev/streamingwindowmetric-ewma-ne w3) (ev/streamingwindowmetric-raw-ne w3)))
+    (assert-true "stream-global-ewma-beats-raw"
+      (f64< (ev/streamingcalsummary-ewma-ne res) (ev/streamingcalsummary-raw-ne res)))
+    (assert-true "stream-final-bias-pos" (f64> (ev/streamingcalsummary-final-ewma-bias res) 1.0))
+    (assert-true "stream-json-ok" (fx> (len js) 40)))
+  ;; Edge case: empty middle window (w=1) and all-zero window (w=0) stay finite / safe.
+  (let* ((logits (f64-vec-from-list '(-2.0 -1.0 1.0 -1.0)))
+         (labels (f64-vec-from-list '(0.0 0.0 1.0 0.0)))
+         (weights (f64-vec-from-list '(1.0 1.0 1.0 1.0)))
+         (wids (i64-vec-from-list '(0 0 2 2)))
+         (res (ev/eval-streaming-windowed-ne logits labels weights wids 3 0.5 0.01))
+         (ws (ev/streamingcalsummary-windows res)))
+    (assert-true "stream-empty-win-count0" (fx= (ev/streamingwindowmetric-count (at ws 1)) 0))
+    (assert-true "stream-empty-win-nan" (num/f64-nan-p (ev/streamingwindowmetric-raw-ne (at ws 1))))
+    (assert-true "stream-global-finite" (num/f64-finite-p (ev/streamingcalsummary-ewma-ne res)))
+    (assert-err "stream-reject-oob-wid"
+      (lambda () (ev/eval-streaming-windowed-ne logits labels weights (i64-vec-from-list '(0 0 3 2)) 3 0.5 0.01)))))
+
 (def main () !try
   (test-constant-baseline)
   (test-weighted-auc-and-ne)
@@ -324,4 +400,6 @@
   (test-numerical-and-json-hardening)
   (test-bootstrap-variance-and-scale-edges)
   (test-bootstrap65k-auc-ratio-and-weight-reject)
+  (test-online-ewma-bias-step)
+  (test-streaming-windowed-drift-and-edge-cases)
   "M19_EVAL_RECSYS_OK")
