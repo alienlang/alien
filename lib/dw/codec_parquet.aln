@@ -457,7 +457,7 @@
           (s/DwStrDict
            (match vs
              ((pqv/Dict ix (pqv/Bytes gs))
-              (if (fx= (len gs) 1)
+              (if (and (fx= (len gs) 1) (fx> (pqb/seg-count (at gs 0)) 0))
                 (let* ((seg (at gs 0))
                        (dict (extract-seg-dict seg 0 (pqb/seg-count seg) (pvec-empty)))
                        (codes (copy-dict-codes ix off 0 n (i32-vec-make n 0))))
@@ -719,7 +719,8 @@
                     (footer-col-stat-lp sc pf op ci (fx+ rg 1) ng cnt b2))))
                ((pq/Float lo)
                 (if (not (f64= lo lo)) nil
-                  (let* ((v (s/DwValF64 (s/dw-f64-canon lo)))
+                  (let* ((c (s/dw-f64-canon lo))
+                         (v (match ty (s/DwF32 (s/DwValF32 c)) (_ (s/DwValF64 c))))
                          (b2 (if (or (s/dw-val-null-p best) (fx< (s/dw-val-cmp v best) 0)) v best)))
                     (footer-col-stat-lp sc pf op ci (fx+ rg 1) ng cnt b2))))
                (_ (if (fx= rows 0) (footer-col-stat-lp sc pf op ci (fx+ rg 1) ng cnt best) nil))))
