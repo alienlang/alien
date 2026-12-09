@@ -670,23 +670,40 @@
                   (w1 (w-set (w-set w 7 next-off) 15 (fx+ hops 1))))
              (ht/drv-continue (ht/drvstate-with-words st w1) (list (ht/MmioRd 0 next-off 4 5))))))))
 
-  ;; Handle PAGESIZE check (tag 9), full (MaxSlotsEn+1)*8 DCBAA & scratchpad bounds/disjointness, DMA writes, and RS=1.
+  ;; Handle PAGESIZE check (tag 9), full (MaxSlotsEn+1)*8 DCBAA, ring (CRCR/ERSTBA/ERDP) & scratchpad
+  ;; bounds/pairwise disjointness, DMA writes, and RS=1.
   (def- step-pagesize-and-run ((st ht/DrvState) (w (vec i64)) (lo i64)) -> ht/DrvStep
-    (let* ((dcbaa (at w 0)) (slots (at w 8)) (sp-cnt (at w 10)) (sp-arr (at w 11))
+    (let* ((dcbaa (at w 0)) (crcr (at w 1)) (erst (at w 2)) (erdp (at w 3))
+           (slots (at w 8)) (sp-cnt (at w 10)) (sp-arr (at w 11))
            (ilo (at w 12)) (ihi (at w 13))
            (pages (decode-u64-list (ht/drvstate-bytes st) 0 nil))
-           (dcbaa-span (fx* (fx+ slots 1) 8))
-           (dcbaa-ok (and (fx>= slots 0) (fx<= slots 255) (fx= (fxand dcbaa 63) 0)
-                          (dma-span-ok-p dcbaa dcbaa-span ilo ihi)))
+           (dcbaa-span (fx* (fx+ slots 1) 8)) (dcbaa-end (fx+ dcbaa dcbaa-span))
+           (crcr-end (fx+ crcr 64)) (erst-end (fx+ erst 32)) (erdp-end (fx+ erdp 64))
+           (rings-ok (and (fx>= slots 0) (fx<= slots 255)
+                          (fx= (fxand dcbaa 63) 0) (dma-span-ok-p dcbaa dcbaa-span ilo ihi)
+                          (fx= (fxand crcr 63) 0) (dma-span-ok-p crcr 64 ilo ihi)
+                          (fx= (fxand erst 63) 0) (dma-span-ok-p erst 32 ilo ihi)
+                          (fx= (fxand erdp 63) 0) (dma-span-ok-p erdp 64 ilo ihi)
+                          (ranges-disjoint-p dcbaa dcbaa-end crcr crcr-end)
+                          (ranges-disjoint-p dcbaa dcbaa-end erst erst-end)
+                          (ranges-disjoint-p dcbaa dcbaa-end erdp erdp-end)
+                          (ranges-disjoint-p crcr crcr-end erst erst-end)
+                          (ranges-disjoint-p crcr crcr-end erdp erdp-end)
+                          (ranges-disjoint-p erst erst-end erdp erdp-end)))
            (sp-ok (and (xhci-scratchpad-ok-p sp-cnt sp-arr ilo ihi)
                        (xhci-scratchpad-pages-ok-p sp-cnt pages ilo ihi)))
-           (disj-ok (and dcbaa-ok sp-ok
+           (disj-ok (and rings-ok sp-ok
                          (or (fx= sp-cnt 0)
-                             (let ((dcbaa-end (fx+ dcbaa dcbaa-span))
-                                   (sp-end (fx+ sp-arr (fx* sp-cnt 8))))
+                             (let ((sp-end (fx+ sp-arr (fx* sp-cnt 8))))
                                (and (ranges-disjoint-p dcbaa dcbaa-end sp-arr sp-end)
+                                    (ranges-disjoint-p crcr crcr-end sp-arr sp-end)
+                                    (ranges-disjoint-p erst erst-end sp-arr sp-end)
+                                    (ranges-disjoint-p erdp erdp-end sp-arr sp-end)
                                     (sp-pages-disjoint-p sp-cnt pages sp-arr sp-end)
-                                    (sp-pages-disjoint-p sp-cnt pages dcbaa dcbaa-end)))))))
+                                    (sp-pages-disjoint-p sp-cnt pages dcbaa dcbaa-end)
+                                    (sp-pages-disjoint-p sp-cnt pages crcr crcr-end)
+                                    (sp-pages-disjoint-p sp-cnt pages erst erst-end)
+                                    (sp-pages-disjoint-p sp-cnt pages erdp erdp-end)))))))
       (cond
         ((fx= (fxand lo 1) 0) (ht/drv-finish st (hc/hal-err 1 "ERR_NOSYS" lo)))
         ((not disj-ok) (ht/drv-finish st (hc/hal-err 1 "ERR_ARG" sp-cnt)))
@@ -929,12 +946,13 @@
     (fail-count i64) (last-fail-us i64) (pending-cmd i64) (pending-cmd-id i64) (next-cmd-id i64)
     (rb-plan (list i64)) (cmds (list i64)))
 
-  ;; Initialize enumeration state for a port at speed with slot-id enabled and Address Device (BSR=0, DCS=1).
-  (def xhci-enum-init ((speed i64) (slot-id i64)) -> (res/Result XhciEnumState str)
+  ;; Initialize enumeration state for a port at speed with slot-id enabled and Address Device (BSR=0, DCS=1),
+  ;; seeded with a controller-scoped monotonic cmd-seq (>= 1) so command IDs never reset across lifetimes.
+  (def xhci-enum-init ((speed i64) (slot-id i64) (cmd-seq i64)) -> (res/Result XhciEnumState str)
     (let ((mps (xhci-initial-ep0-mps speed)))
-      (if (or (fx< mps 0) (fx< slot-id 1) (fx> slot-id 255))
+      (if (or (fx< mps 0) (fx< slot-id 1) (fx> slot-id 255) (fx< cmd-seq 1))
         (res/Err "ERR_ARG")
-        (res/Ok (make-xhcienumstate 2 speed slot-id mps 0 0 0 nil t nil 0 -1 0 0 3 nil
+        (res/Ok (make-xhcienumstate 2 speed slot-id mps 0 0 0 nil t nil 0 -1 0 0 (fx+ cmd-seq 2) nil
                                     (list (TRB-ENABLE-SLOT) (TRB-ADDRESS-DEVICE)))))))
 
   ;; Apply decoded bMaxPacketSize0 ONLY from phase 3 (not quarantined, no pending command):
@@ -962,7 +980,8 @@
                           (fx+ cid 1))))))))))
 
   ;; Enforce strict enumeration phase order (2->3 DevDesc8, 3->4/5 ONLY via plan-ep0-eval, 4->5 on EvalCtx
-  ;; matching exact pending-cmd-id & CC-SUCCESS, 5->6 ConfigEp, 6->7/8 SetCfg, 7->8 SetProto, 8->10 SetIdle).
+  ;; matching exact pending-cmd-id, 5->6 issues ConfigEp with pending-cmd-id, 6->7/8 requires ConfigEp
+  ;; pending-cmd-id match, 7->8 SetProto, 8->10 SetIdle).
   (def xhci-enum-step-order ((es XhciEnumState) (next-phase i64) (cc i64) (cmd-id i64)
                              (cfg-val i64) (subclass i64)) -> (res/Result XhciEnumState str)
     (let ((ph (xhcienumstate-phase es)) (pcmd (xhcienumstate-pending-cmd es))
@@ -977,14 +996,22 @@
             ((and (fx= ph 5) (fx= next-phase 6) (fx= pcmd 0) (fx= cc (CC-SUCCESS)))
              (let ((cid (xhcienumstate-next-cmd-id es)))
                (res/Ok (xhcienumstate-with-next-cmd-id
-                         (xhcienumstate-with-cmds
-                           (xhcienumstate-with-ep-configured
-                             (xhcienumstate-with-subclass
-                               (xhcienumstate-with-cfg-val (xhcienumstate-with-phase es 6) cfg-val) subclass) t)
-                           (append (xhcienumstate-cmds es) (list (TRB-CONFIGURE-EP))))
+                         (xhcienumstate-with-pending-cmd-id
+                           (xhcienumstate-with-pending-cmd
+                             (xhcienumstate-with-cmds
+                               (xhcienumstate-with-ep-configured
+                                 (xhcienumstate-with-subclass
+                                   (xhcienumstate-with-cfg-val (xhcienumstate-with-phase es 6) cfg-val) subclass) t)
+                               (append (xhcienumstate-cmds es) (list (TRB-CONFIGURE-EP))))
+                             (TRB-CONFIGURE-EP))
+                           cid)
                          (fx+ cid 1)))))
-            ((and (fx= ph 6) (fx= next-phase 7) (fx= pcmd 0) (fx= cc (CC-SUCCESS)) (xhcienumstate-ep-configured es))
-             (res/Ok (xhcienumstate-with-phase es (if (xhci-enum-needs-set-protocol-p (xhcienumstate-subclass es)) 7 8))))
+            ((and (fx= ph 6) (fx= next-phase 7) (fx= pcmd (TRB-CONFIGURE-EP)) (fx> pcid 0)
+                  (fx= cmd-id pcid) (fx= cc (CC-SUCCESS)) (xhcienumstate-ep-configured es))
+             (res/Ok (xhcienumstate-with-pending-cmd-id
+                       (xhcienumstate-with-pending-cmd
+                         (xhcienumstate-with-phase es (if (xhci-enum-needs-set-protocol-p (xhcienumstate-subclass es)) 7 8))
+                         0) 0)))
             ((and (fx= ph 7) (fx= next-phase 8) (fx= pcmd 0) (fx= cc (CC-SUCCESS)))
              (res/Ok (xhcienumstate-with-phase es 8)))
             ((and (fx= ph 8) (fx= next-phase 9) (fx= pcmd 0) (xhci-enum-on-set-idle-cc cc))
@@ -1117,10 +1144,12 @@
     (deq-past-retired bool) (clear-halt-done bool) (quarantined bool)
     (pending-cmd i64) (pending-cmd-id i64) (next-cmd-id i64) (rem-us i64))
 
-  ;; Begin endpoint recovery on completion code cc with a 1-second bounded deadline; ctx-fresh starts nil.
-  (def xhci-rec-begin ((cc i64) (is-control bool)) -> XhciRecState
+  ;; Begin endpoint recovery on completion code cc with a 1-second bounded deadline and controller-scoped
+  ;; monotonic cmd-seq (>= 1); ctx-fresh starts nil, invalid cmd-seq (< 1) quarantines immediately.
+  (def xhci-rec-begin ((cc i64) (is-control bool) (cmd-seq i64)) -> XhciRecState
     (make-xhcirecstate (EP-STATE-DISABLED) nil cc is-control (fx= cc (CC-STALL)) nil nil
-                       (fx= cc (CC-CTX-STATE-ERR)) 0 0 1 (XHCI-FAIL-WINDOW-US)))
+                       (or (fx= cc (CC-CTX-STATE-ERR)) (fx< cmd-seq 1)) 0 0
+                       (if (fx>= cmd-seq 1) cmd-seq 1) (XHCI-FAIL-WINDOW-US)))
 
   ;; Record a fresh output-context endpoint-state read; refuses to clear an outstanding pending-cmd
   ;; (preserving pending-cmd and ctx-fresh = nil) and immediately quarantines on Disabled/Context-State-Error.
