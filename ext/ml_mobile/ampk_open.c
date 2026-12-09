@@ -643,6 +643,7 @@ static int open_validate_structure(ampk_model *m, stream_cursor *cur, uint8_t *r
                                          m->lay.rank_bmp_size, r1 + m->lay.trie_off,
                                          m->lay.trie_size, &m->tok, e);
         if (rc != AMPK_OK) return rc;
+        ampk_tok_build_vocab_idx(&m->tok, r1 + m->lay.vocab_idx_off, m->lay.vocab_idx_size);
         m->has_tok = 1u;
     }
     int rc = ampk_init_roles(m, e);

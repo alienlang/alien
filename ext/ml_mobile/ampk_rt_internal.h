@@ -60,6 +60,8 @@ typedef struct {
     uint64_t rank_bmp_size;
     uint64_t trie_off;
     uint64_t trie_size;
+    uint64_t vocab_idx_off;
+    uint64_t vocab_idx_size;
     uint64_t meta_off, tensors_off, plan_off, memplan_off, tok_off;
     uint32_t eff_ctx;
     uint32_t eff_threads;
@@ -71,7 +73,8 @@ typedef struct {
     uint32_t child_count;
     int32_t token_id;
     uint8_t edge_byte;
-    uint8_t pad[3];
+    uint8_t tok_flags; /* 1 = control special (PARSE_SPECIAL only), 2 = user-defined added (always matched) */
+    uint8_t pad[2];
 } ampk_trie_node;
 
 /* Token table offsets and immutable open-time lookup structures parsed from TOKENIZER (Appendix A.8). */
@@ -91,6 +94,9 @@ typedef struct {
     uint64_t blob_off;
     const ampk_trie_node *trie;
     uint32_t trie_nodes;
+    uint32_t has_user_defined;
+    const uint32_t *vocab_idx;
+    uint32_t vocab_idx_len;
     int32_t byte_tok[256];
 } ampk_tok_info;
 
@@ -172,15 +178,26 @@ static inline int ampk_add48(uint64_t a, uint64_t b, uint64_t *out) {
     return 1;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#define AMPK_INTERNAL __attribute__((visibility("hidden")))
+#else
+#define AMPK_INTERNAL
+#endif
+
 /* Freestanding layout & tokenizer validation & execution helpers (ampk_run.c). */
-int ampk_compute_layout(const ampk_prefix_info *pi, const ampk_open_opts *opts, uint64_t r0_struct_bytes,
-                        uint64_t worker_stack_bytes, ampk_layout *lay, ampk_budget_info *binfo, ampk_err *e);
-int ampk_validate_tokenizer(const ampk_prefix_info *pi, const uint8_t *sec, uint64_t sec_size,
-                            uint8_t *rank_bmp, uint64_t rank_bmp_size,
-                            uint8_t *trie_mem, uint64_t trie_size, ampk_tok_info *out, ampk_err *e);
-int ampk_init_roles(ampk_model *m, ampk_err *e);
+AMPK_INTERNAL int ampk_compute_layout(const ampk_prefix_info *pi, const ampk_open_opts *opts, uint64_t r0_struct_bytes,
+                                      uint64_t worker_stack_bytes, ampk_layout *lay, ampk_budget_info *binfo, ampk_err *e);
+AMPK_INTERNAL int ampk_validate_tokenizer(const ampk_prefix_info *pi, const uint8_t *sec, uint64_t sec_size,
+                                          uint8_t *rank_bmp, uint64_t rank_bmp_size,
+                                          uint8_t *trie_mem, uint64_t trie_size, ampk_tok_info *out, ampk_err *e);
+static inline uint64_t ampk_tok_vocab_idx_bytes(uint32_t arch, uint32_t vocab, uint32_t merges) {
+    if (arch != AMPK_ARCH_LLAMA || merges == 0u || vocab == 0u || vocab > 262144u) return 0u;
+    return 4ull * (uint64_t)vocab;
+}
+AMPK_INTERNAL void ampk_tok_build_vocab_idx(ampk_tok_info *tok, uint8_t *buf, uint64_t buf_sz);
+AMPK_INTERNAL int ampk_init_roles(ampk_model *m, ampk_err *e);
 typedef int (*ampk_tok_iter_fn)(const void *ctx, uint32_t idx, int32_t *out);
-int ampk_prefill_iter(ampk_model *m, int32_t n, ampk_tok_iter_fn iter, const void *ctx, ampk_err *e);
+AMPK_INTERNAL int ampk_prefill_iter(ampk_model *m, int32_t n, ampk_tok_iter_fn iter, const void *ctx, ampk_err *e);
 
 /* Text STEP executor (ampk_ops_text.c). */
 int ampk_exec_step(ampk_model *m, uint32_t pos, uint32_t n, int run_terminal);
