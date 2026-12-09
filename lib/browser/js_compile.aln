@@ -954,6 +954,20 @@
             (match (if (null scalar) (exec-verified prog realm limits) scalar)
             ((res/Ok r1) (res/Ok (cons (js/JUndef) r1)))
             ((res/Err e) (if (equal e "BAIL") (js/js-exec-source src realm limits) (res/Err e)))))))))
+
+  ;; Same JBC fast path as `js-exec-fast` for eligible loops, falling back to `js-exec-source-no-flush` so
+  ;; forgiving multi-statement & multi-listener turns flush queued `setTimeout` timers once per turn.
+  (def- js-exec-fast-no-flush ((src str) (realm js/JsRealm) (limits lim/BrowserLimits))
+      -> (res/Result (pair js/JsVal js/JsRealm) str)
+    (if (fx> (len src) (clamp-jbc-budget (lim/browserlimits-max-doc-bytes limits) 1024 16777216))
+      (res/Err "ERR_LIMIT: JS source exceeds max_doc_bytes")
+      (let ((prog (js-compile src)))
+        (if (null prog)
+          (js/js-exec-source-no-flush src realm limits)
+          (let ((scalar (try-scalar-dom prog realm limits)))
+            (match (if (null scalar) (exec-verified prog realm limits) scalar)
+              ((res/Ok r1) (res/Ok (cons (js/JUndef) r1)))
+              ((res/Err e) (if (equal e "BAIL") (js/js-exec-source-no-flush src realm limits) (res/Err e)))))))))
   ;; --- Forgiving web runtime: pure JNative builtins, bounded JSON, source-level statement runner, state snapshot ---
 
   ;; Value of a JsVal as a number (ES ToNumber subset: strings parse as decimal numbers, otherwise NaN).
@@ -1533,56 +1547,71 @@
   ;; Run statements in order (fn? t: only function declarations, fn? nil: everything else, so declarations are
   ;; hoisted). Unsupported, forbidden, throwing or failing statements are skipped and counted; resource exhaustion
   ;; or 64 failures stop the script; a top-level `return` (event handler bodies) ends it.
-  (def- run-stmts ((ss (list str)) (fn? bool) (r js/JsRealm) (lims lim/BrowserLimits) (ran i64) (sk i64) (fails i64))
+  (def- run-stmts ((ss (list str)) (fn? bool) (r js/JsRealm) (lims lim/BrowserLimits) (ran i64) (sk i64) (fails i64) (no-flush? bool))
       -> (tuple js/JsRealm i64 i64)
     (if (null ss)
       (vec r ran sk)
       (let* ((s (car ss)) (isfn (equal (head-word s) "function")))
         (cond
-          ((not (equal isfn fn?)) (run-stmts (cdr ss) fn? r lims ran sk fails))
-          ((unsupported-stmt? s) (run-stmts (cdr ss) fn? r lims ran (+ sk 1) fails))
+          ((not (equal isfn fn?)) (run-stmts (cdr ss) fn? r lims ran sk fails no-flush?))
+          ((unsupported-stmt? s) (run-stmts (cdr ss) fn? r lims ran (+ sk 1) fails no-flush?))
           (t
-           (match (js-exec-fast (rw-src s 0) r lims)
-             ((res/Ok pr)
-              (let ((r1 (cdr pr)))
-                (if (has (js/jsrealm-vars r1) " ret")
-                  (vec (js/make-jsrealm (del (js/jsrealm-vars r1) " ret") (js/jsrealm-dom r1) (js/jsrealm-logs r1)
-                         (js/jsrealm-effects r1) (js/jsrealm-fuel-used r1) (js/jsrealm-heap-bytes r1)
-                         (js/jsrealm-dom-mutations r1) (js/jsrealm-listeners r1))
-                       (+ ran 1) sk)
-                  (run-stmts (cdr ss) fn? r1 lims (+ ran 1) sk fails))))
-             ((res/Err e)
-              (cond ((resource-err? e) (vec (penalize r lims t) ran (+ sk (len ss))))
-                    ((>= fails 64) (vec (penalize r lims nil) ran (+ sk (len ss))))
-                    (t (run-stmts (cdr ss) fn? (penalize r lims nil) lims ran (+ sk 1) (+ fails 1)))))))))))
+           (let ((src1 (rw-src s 0)))
+             (match (if no-flush? (js-exec-fast-no-flush src1 r lims) (js-exec-fast src1 r lims))
+               ((res/Ok pr)
+                (let ((r1 (cdr pr)))
+                  (if (has (js/jsrealm-vars r1) " ret")
+                    (vec (js/make-jsrealm (del (js/jsrealm-vars r1) " ret") (js/jsrealm-dom r1) (js/jsrealm-logs r1)
+                           (js/jsrealm-effects r1) (js/jsrealm-fuel-used r1) (js/jsrealm-heap-bytes r1)
+                           (js/jsrealm-dom-mutations r1) (js/jsrealm-listeners r1))
+                         (+ ran 1) sk)
+                    (run-stmts (cdr ss) fn? r1 lims (+ ran 1) sk fails no-flush?))))
+               ((res/Err e)
+                (cond ((resource-err? e) (vec (js/js-penalize-err r lims t) ran (+ sk (len ss))))
+                      ((>= fails 64) (vec (penalize r lims nil) ran (+ sk (len ss))))
+                      (t (run-stmts (cdr ss) fn? (penalize r lims nil) lims ran (+ sk 1) (+ fails 1) no-flush?)))))))))))
+
+  ;; Statement-by-statement forgiving runner without mid-turn timer flush (preserves full penalize/exhaust semantics).
+  (def- js-exec-forgiving-no-flush ((src str) (realm js/JsRealm) (limits lim/BrowserLimits))
+      -> (tuple js/JsRealm i64 i64)
+    (let ((lims (lim/browser-clamp-limits limits)))
+      (if (or (> (len src) (lim/browserlimits-max-doc-bytes lims))
+              (>= (js/jsrealm-fuel-used realm) (lim/browserlimits-max-vm-fuel lims)))
+        (vec realm 0 1)
+        (let* ((ss (split-go src 0 (len src) 0 0 0 nil nil))
+               (a (run-stmts ss t realm lims 0 0 0 t))
+               (b (if (>= (js/jsrealm-fuel-used (at a 0)) (lim/browserlimits-max-vm-fuel lims))
+                    (vec (at a 0) 0 0) (run-stmts ss nil (at a 0) lims 0 0 0 t))))
+          (vec (at b 0) (+ (at a 1) (at b 1)) (+ (at a 2) (at b 2)))))))
 
   ;; Forgiving script runner for real web pages: (realm ran skipped). The source is split into top-level statements
   ;; (with automatic semicolon insertion); function declarations are hoisted; statements using unsupported ES2024
   ;; syntax (import/export, class, async/await, destructuring, regex literals) or unknown globals
   ;; are skipped one by one instead of aborting the script. Every statement still runs under the js_vm fuel, heap,
   ;; DOM-mutation and forbidden-sink checks, with the JBC fast path for eligible numeric loops.
-  (def js-exec-forgiving ((src str) (realm js/JsRealm) (limits lim/BrowserLimits)) -> (tuple js/JsRealm i64 i64)
-    (let ((lims (lim/browser-clamp-limits limits)))
-      (if (or (> (len src) (lim/browserlimits-max-doc-bytes lims))
-              (>= (js/jsrealm-fuel-used realm) (lim/browserlimits-max-vm-fuel lims)))
-        (vec realm 0 1)
-        (let* ((ss (split-go src 0 (len src) 0 0 0 nil nil))
-               (a (run-stmts ss t realm lims 0 0 0))
-               (b (if (>= (js/jsrealm-fuel-used (at a 0)) (lim/browserlimits-max-vm-fuel lims))
-                    (vec (at a 0) 0 0) (run-stmts ss nil (at a 0) lims 0 0 0))))
-          (vec (at b 0) (+ (at a 1) (at b 1)) (+ (at a 2) (at b 2)))))))
+  (def js-exec-forgiving ((src str) (realm js/JsRealm) (limits lim/BrowserLimits))
+      -> (tuple js/JsRealm i64 i64)
+    (let* ((res0 (js-exec-forgiving-no-flush src realm limits))
+           (r1 (match (js/js-flush-timers (at res0 0) limits)
+                 ((res/Ok rf) rf)
+                 ((res/Err _) (js/js-penalize-err (at res0 0) limits t)))))
+      (vec r1 (at res0 1) (at res0 2))))
 
   ;; Run each handler source with the forgiving runner.
   (def- dispatch-go ((hs (list str)) (r js/JsRealm) (lims lim/BrowserLimits) (ran i64) (sk i64)) -> (tuple js/JsRealm i64 i64)
     (if (null hs)
       (vec r ran sk)
-      (let ((x (js-exec-forgiving (car hs) r lims)))
+      (let ((x (js-exec-forgiving-no-flush (car hs) r lims)))
         (dispatch-go (cdr hs) (at x 0) lims (+ ran (at x 1)) (+ sk (at x 2))))))
 
   ;; Dispatch an event to node-id's listeners with the forgiving runner: (realm ran skipped).
   (def js-dispatch-forgiving ((realm js/JsRealm) (node-id str) (evt-name str) (limits lim/BrowserLimits))
       -> (tuple js/JsRealm i64 i64)
-    (dispatch-go (js/js-listeners-for realm node-id evt-name) realm limits 0 0))
+    (let* ((res0 (dispatch-go (js/js-listeners-for realm node-id evt-name) realm limits 0 0))
+           (r1 (match (js/js-flush-timers (at res0 0) limits)
+                 ((res/Ok rf) rf)
+                 ((res/Err _) (js/js-penalize-err (at res0 0) limits t)))))
+      (vec r1 (at res0 1) (at res0 2))))
 
   ;; --- Persisted page script state (variables and listeners as re-evaluable sources) ---
 
