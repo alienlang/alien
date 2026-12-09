@@ -2211,10 +2211,13 @@ def xa_air_fmt_fn_extra_attrs(xs, acc):
         return reverse(acc)
     else:
         x = head(xs)
-        return xa_air_fmt_fn_extra_attrs(tail(xs), cons(
-            (xa_air_sym_repr(x) if stringp(x) else (xa_air_wproof_fmt_body(x) if (pairp(x) and al_equal(head(x), "wproof-body")) else xa_std_format_sexp(x))),
-            acc
-        ))
+        if al_equal(x, "mod-local"):
+            return xa_air_fmt_fn_extra_attrs(tail(xs), acc)
+        else:
+            return xa_air_fmt_fn_extra_attrs(tail(xs), cons(
+                (xa_air_sym_repr(x) if stringp(x) else (xa_air_wproof_fmt_body(x) if (pairp(x) and al_equal(head(x), "wproof-body")) else xa_std_format_sexp(x))),
+                acc
+            ))
 
 # Collects formatted (effects ...), (caps ...), and extra attribute entries for a function header.
 def xa_air_fmt_fn_attrs(fn):

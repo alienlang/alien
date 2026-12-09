@@ -2549,7 +2549,8 @@ def xav_x64_lower_edge_non_edges() -> list[Any]:
         "rt_b_fx_add",
         "rt_b_equal",
         "rt_w1d_strbuf_writable",
-        "rt_w2s_jit_init_freeze"
+        "rt_w2s_jit_init_freeze",
+        "rt_sha1_blocks_shani"
     ]
 
 # RW data words the lowering reads RIP-relative (CPU feature flags): data references, never code-item edges.
