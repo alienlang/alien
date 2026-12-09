@@ -85,18 +85,20 @@
     (let ((nxt-raw (fxand (fx+ (tm/monoclock-last-raw mc) step-ticks) mask)))
       (extend-n (res/ok-val (tm/time-mono-extend-counter mc nxt-raw)) (fx- n 1) step-ticks mask))))
 
-;; Complete an SBSA pet transducer with 64-bit WCV (wlo, whi).
+;; Complete an SBSA pet transducer with coherent hi-lo-hi 64-bit WCV (wlo, whi).
 (def- finish-sbsa-pet ((wdt ht/WatchdogOps) (step (? ht/DrvStep)) (wlo i64) (whi i64)) -> ht/DrvStep
   (if (null step) (ht/drv-finish (ht/drv-idle-state) (hc/hal-err 1 "ERR_STATE" 0))
     (let* ((f (ht/watchdogops-step wdt))
-           (s1 (funcall f (ht/drvstep-state step) (ht/EvRead 3 wlo 0))))
-      (funcall f (ht/drvstep-state s1) (ht/EvRead 4 whi 0)))))
+           (s1 (funcall f (ht/drvstep-state step) (ht/EvRead 4 whi 0)))
+           (s2 (funcall f (ht/drvstep-state s1) (ht/EvRead 5 wlo 0))))
+      (funcall f (ht/drvstep-state s2) (ht/EvRead 6 whi 0)))))
 
-;; Complete an SBSA arm transducer with 64-bit WCV (wlo, whi).
+;; Complete an SBSA arm transducer with coherent hi-lo-hi 64-bit WCV (wlo, whi).
 (def- finish-sbsa-arm ((wdt ht/WatchdogOps) (step ht/DrvStep) (wlo i64) (whi i64)) -> ht/DrvStep
   (let* ((f (ht/watchdogops-step wdt))
-         (s1 (funcall f (ht/drvstep-state step) (ht/EvRead 1 wlo 0))))
-    (funcall f (ht/drvstep-state s1) (ht/EvRead 2 whi 0))))
+         (s1 (funcall f (ht/drvstep-state step) (ht/EvRead 1 whi 0)))
+         (s2 (funcall f (ht/drvstep-state s1) (ht/EvRead 2 wlo 0))))
+    (funcall f (ht/drvstep-state s2) (ht/EvRead 3 whi 0))))
 
 ;; Push a little-endian u32 into sb for independent 120-byte AOSTP1 golden construction.
 (def- g-u32 ((sb !strbuf) (v i64)) -> !strbuf
@@ -785,19 +787,19 @@
          (pet-s1 (hc/hal-drive gw 30 tkw (ht/watchdogops-step sbsa-19m2) (funcall (ht/watchdogops-pet-begin sbsa-19m2)) (ht/EvStart)))
          (pet-done (finish-sbsa-pet sbsa-19m2 pet-s1 999999 0))
          (bad-pet-as-arm (pw/power-wdt-arm-confirm (car arm-30s) reg0 pet-done))
-         ;; Readback verifies WCS EN=1 and returns 8-byte WCV; EN=0 faults
+         ;; Readback verifies WCS EN=1 and returns coherent hi-lo-hi 8-byte WCV; EN=0 faults
          (rb-ok (drive-seq gw 30 tkw (ht/watchdogops-step sbsa-19m2) (funcall (ht/watchdogops-readback-begin sbsa-19m2))
-                           (list (ht/EvRead 5 1 0) (ht/EvRead 6 777 0) (ht/EvRead 7 888 0))))
+                           (list (ht/EvRead 7 1 0) (ht/EvRead 8 888 0) (ht/EvRead 9 777 0) (ht/EvRead 10 888 0))))
          (rb-dis (drive-seq gw 30 tkw (ht/watchdogops-step sbsa-19m2) (funcall (ht/watchdogops-readback-begin sbsa-19m2))
-                            (list (ht/EvRead 5 0 0)))))
+                            (list (ht/EvRead 7 0 0)))))
     (list
       (ck "SBSA rejects zero CNTFRQ, unwired watchdog & timeout > hw max"
           (and (err-code-p bad-zero "ERR_ARG") (err-code-p arm-unw "ERR_NOSYS") (err-code-p arm-over "ERR_ARG")))
-      (ck "SBSA 19.2 MHz 30 s WS1 -> 15 s WS0 WOR_L=288,000,000 + WOR_U=0 (leaf parity)"
+      (ck "SBSA 19.2 MHz 30 s WS1 -> 15 s WS0 WOR_L=288,000,000 + WOR_U=0 + hi-lo-hi WCV"
           (equal (ht/drvstep-ops (cdr arm-30s))
                  (list (ht/MmioWr 0 8 4 288000000 0) (ht/MmioWr 0 12 4 0 0) (ht/Fence (ht/FENCE-WRITE))
                        (ht/MmioWr 0 0 4 1 0) (ht/Fence (ht/FENCE-FULL))
-                       (ht/MmioRd 0 16 4 1) (ht/MmioRd 0 20 4 2))))
+                       (ht/MmioRd 0 20 4 1) (ht/MmioRd 0 16 4 2) (ht/MmioRd 0 20 4 3))))
       (ck "SBSA odd-ms precision: 1001 ms @ 1 MHz -> 500500 ticks; 1001 ms @ 1 kHz -> 500 ticks, credits 1000 ms"
           (and (equal (car (ht/drvstep-ops (cdr arm-odd1m))) (ht/MmioWr 0 8 4 500500 0))
                (equal (car (ht/drvstep-ops (cdr arm-odd1k))) (ht/MmioWr 0 8 4 500 0))
@@ -817,10 +819,10 @@
       (ck "SBSA arm-confirm refuses 15s-for-30s & pet-as-arm step confusion"
           (and (equal (ht/dev-outcome-token (cdr bad-xarm)) "ERR_STALE")
                (equal (ht/dev-outcome-token (cdr bad-pet-as-arm)) "ERR_STALE")))
-      (ck "SBSA pet golden BusOps match os_hal_leaf (WRR, FENCE-FULL, WCV_LO, WCV_HI)"
+      (ck "SBSA pet golden BusOps match os_hal_leaf (WRR, FENCE-FULL, hi-lo-hi WCV)"
           (equal (ht/drvstep-ops pet-s1)
                  (list (ht/MmioWr 1 0 4 0 0) (ht/Fence (ht/FENCE-FULL))
-                       (ht/MmioRd 0 16 4 3) (ht/MmioRd 0 20 4 4))))
+                       (ht/MmioRd 0 20 4 4) (ht/MmioRd 0 16 4 5) (ht/MmioRd 0 20 4 6))))
       (ck "SBSA readback verifies WCS EN=1 and returns 8-byte WCV"
           (and (ht/drvstep-done rb-ok)
                (equal (ht/dev-outcome-value (ht/drvstep-out rb-ok)) (ht/DvBytes (pw/power-wcv-encode 777 888)))
@@ -906,6 +908,102 @@
           (and (fx= (ht/dev-outcome-tag (cdr abt-fp)) 0)
                (equal (ht/dev-outcome-token (cdr late-fp)) "ERR_STALE")
                (fx= (ht/dev-outcome-tag (pw/powerres-outcome cm-abtfp)) 0))))))
+
+;; Feed one hi1-lo-hi2 triple to an SBSA pet step.
+(def- feed-pet-triple ((wdt ht/WatchdogOps) (step ht/DrvStep) (hi1 i64) (wlo i64) (hi2 i64)) -> ht/DrvStep
+  (let* ((f (ht/watchdogops-step wdt))
+         (s1 (funcall f (ht/drvstep-state step) (ht/EvRead 4 hi1 0)))
+         (s2 (funcall f (ht/drvstep-state s1) (ht/EvRead 5 wlo 0))))
+    (funcall f (ht/drvstep-state s2) (ht/EvRead 6 hi2 0))))
+
+;; Feed n consecutive torn hi-lo-hi triples to an SBSA pet step.
+(def- feed-torn-n ((wdt ht/WatchdogOps) (step ht/DrvStep) (n i64)) -> ht/DrvStep
+  (if (or (fx<= n 0) (ht/drvstep-done step)) step
+    (feed-torn-n wdt (feed-pet-triple wdt step n 4294967294 (fx+ n 1)) (fx- n 1))))
+
+;; Test R6 regressions: coherent hi-lo-hi WCV carry/tear (H1), stale counter rejection (H1), unwired-wdt panic commit (H2), 2 Hz WCV=1 rejection (M1).
+(def- test-wdt-coherence-and-unwired () -> (list (pair str bool))
+  (let* ((sbsa (res/ok-val (pw/power-wdt-sbsa-ops 1000 30000 1000000)))
+         (sbsa-2hz (res/ok-val (pw/power-wdt-sbsa-ops 1000 30000 2)))
+         (dr (make-running-dev 20 8))
+         (plat-q (pw/power-plat-a64-psci-ops (ht/FW-HVC) 65536 t 4))
+         (plat-nq (pw/power-plat-a64-psci-ops (ht/FW-HVC) 65536 nil 4))
+         (g-nowdt-q (hc/hal-reg-with-now (hc/halres-reg (hc/hal-wire-platform (car dr) 20 plat-q)) 2000))
+         (g-nowdt-nq (hc/hal-reg-with-now (hc/halres-reg (hc/hal-wire-platform (car dr) 20 plat-nq)) 2000))
+         (g1m (wire-wdt g-nowdt-q 30 sbsa))
+         (g2hz (wire-wdt g-nowdt-q 30 sbsa-2hz))
+         ;; H1a: WCV high-word carry between reads (0:4294967294 -> 1:7499998) retries and succeeds on coherent read -> ERR_DEV_TIMEOUT (7399 ms <= 8000 ms fence)!
+         (pbm (make-confirmed-pb t))
+         (adm1 (pw/power-admit pbm g1m (pw/make-poweradmitreq 71 1 1 1 1 1 7 (pw/PWR-POWEROFF) 3 0 0 0)))
+         (fp1 (pw/power-final-pet-begin (pw/powerres-broker adm1) (pw/powerres-reg adm1) 71 2000 8000))
+         (s-fp1 (let ((x (cdr (cdr fp1)))) (if (null x) (ht/drv-finish (ht/drv-idle-state) (hc/hal-err 1 "ERR_STATE" 0)) x)))
+         (torn1 (feed-pet-triple sbsa s-fp1 0 4294967294 1))
+         (coh1 (feed-pet-triple sbsa torn1 1 7499998 1))
+         (res-coh (pw/power-final-pet-complete (car fp1) (pw/powerres-reg adm1) coh1 100000 1))
+         ;; H1b: Persistent tear across all 4 retries (5 torn reads) fails closed with ERR_DEV_TIMEOUT -> needs-immediate-reset = t!
+         (torn5 (feed-torn-n sbsa s-fp1 5))
+         (res-torn5 (pw/power-final-pet-complete (car fp1) (pw/powerres-reg adm1) torn5 100000 1))
+         ;; H1c: Stale counter sample (below observed last-cnt, behind elapsed HalReg.now-ms, or WCV-now_cnt > armed_ms) -> needs-immediate-reset = t!
+         (pb-obs (res/ok-val (pw/power-observe-counter pbm g1m 100000 1)))
+         (adm-st (pw/power-admit pb-obs g1m (pw/make-poweradmitreq 72 1 1 1 1 1 7 (pw/PWR-POWEROFF) 3 0 0 0)))
+         (fp-st (pw/power-final-pet-begin (pw/powerres-broker adm-st) (pw/powerres-reg adm-st) 72 2000 5000))
+         (wcv-ok (finish-sbsa-pet sbsa (cdr (cdr fp-st)) 20100000 1))
+         (res-back (pw/power-final-pet-complete (car fp-st) (pw/powerres-reg adm-st) wcv-ok 50000 1))
+         (g1m-5s (hc/hal-reg-with-now (pw/powerres-reg adm-st) 5000))
+         (res-stale-dt (pw/power-final-pet-complete (car fp-st) g1m-5s wcv-ok 100000 1))
+         (res-fresh-dt (pw/power-final-pet-complete (car fp-st) g1m-5s wcv-ok 3100000 1))
+         (res-over-arm (pw/power-final-pet-complete (car fp1) (pw/powerres-reg adm1) (finish-sbsa-pet sbsa (cdr (cdr fp1)) 40000000 0) 1000000 0))
+         ;; H2: Unwired watchdog on latched panic reset -> final-pet-begin sets FINAL-PET + needs-immediate-reset -> qualified force=1 commits, non-qualified refused!
+         (kr-q (pw/power-kernel-reset pbm g-nowdt-q (pw/RST-REASON-PANIC)))
+         (rid-q (pw/powerbroker-transition-req (pw/powerres-broker kr-q)))
+         (fp-nowdt-q (pw/power-final-pet-begin (pw/powerres-broker kr-q) (pw/powerres-reg kr-q) rid-q 2000 5000))
+         (cm-nowdt-f0 (pw/power-commit (car fp-nowdt-q) (pw/powerres-reg kr-q) 20 rid-q 1 1 1 0 1))
+         (cm-nowdt-ok (pw/power-commit (car fp-nowdt-q) (pw/powerres-reg kr-q) 20 rid-q 0 0 0 1 1))
+         (kr-nq (pw/power-kernel-reset pbm g-nowdt-nq (pw/RST-REASON-PANIC)))
+         (rid-nq (pw/powerbroker-transition-req (pw/powerres-broker kr-nq)))
+         (fp-nowdt-nq (pw/power-final-pet-begin (pw/powerres-broker kr-nq) (pw/powerres-reg kr-nq) rid-nq 2000 5000))
+         (cm-nowdt-nq (pw/power-commit (car fp-nowdt-nq) (pw/powerres-reg kr-nq) 20 rid-nq 0 0 0 1 1))
+         ;; M1: Low-frequency 2 Hz SBSA rejects exact 64-bit WCV=1 with now_cnt=0 and 100 ms fence (sets needs-immediate-reset = t)!
+         (adm-2hz (pw/power-admit pbm g2hz (pw/make-poweradmitreq 73 1 1 1 1 1 7 (pw/PWR-POWEROFF) 3 0 0 0)))
+         (fp-2hz (pw/power-final-pet-begin (pw/powerres-broker adm-2hz) (pw/powerres-reg adm-2hz) 73 2000 100))
+         (res-2hz-wcv1 (pw/power-final-pet-complete (car fp-2hz) (pw/powerres-reg adm-2hz) (finish-sbsa-pet sbsa-2hz (cdr (cdr fp-2hz)) 1 0) 0 0))
+         (res-2hz-wcv2 (pw/power-final-pet-complete (car fp-2hz) (pw/powerres-reg adm-2hz) (finish-sbsa-pet sbsa-2hz (cdr (cdr fp-2hz)) 2 0) 0 0)))
+    (list
+      (ck "H1 WCV high-word carry retries hi-lo-hi & coherent 1:7499998 rejects short fence (ERR_DEV_TIMEOUT)"
+          (and (not (ht/drvstep-done torn1))
+               (equal (ht/drvstep-ops torn1) (list (ht/MmioRd 0 20 4 4) (ht/MmioRd 0 16 4 5) (ht/MmioRd 0 20 4 6)))
+               (ht/drvstep-done coh1)
+               (equal (ht/dev-outcome-token (cdr res-coh)) "ERR_DEV_TIMEOUT")
+               (pw/powerbroker-needs-immediate-reset (car res-coh))))
+      (ck "H1 persistent WCV tear across 4 retries fails closed ERR_DEV_TIMEOUT & forces immediate reset"
+          (and (ht/drvstep-done torn5)
+               (equal (ht/dev-outcome-token (ht/drvstep-out torn5)) "ERR_DEV_TIMEOUT")
+               (equal (ht/dev-outcome-token (cdr res-torn5)) "ERR_DEV_TIMEOUT")
+               (pw/powerbroker-needs-immediate-reset (car res-torn5))))
+      (ck "H1 stale counter sample (backwards, behind HalReg.now-ms, or WCV-cnt > armed_ms) rejected; fresh passes"
+          (and (equal (ht/dev-outcome-token (cdr res-back)) "ERR_DEV_TIMEOUT")
+               (pw/powerbroker-needs-immediate-reset (car res-back))
+               (equal (ht/dev-outcome-token (cdr res-stale-dt)) "ERR_DEV_TIMEOUT")
+               (pw/powerbroker-needs-immediate-reset (car res-stale-dt))
+               (equal (ht/dev-outcome-token (cdr res-over-arm)) "ERR_DEV_TIMEOUT")
+               (pw/powerbroker-needs-immediate-reset (car res-over-arm))
+               (fx= (ht/dev-outcome-tag (cdr res-fresh-dt)) 0)
+               (not (pw/powerbroker-needs-immediate-reset (car res-fresh-dt)))))
+      (ck "H2 unwired watchdog panic-reset -> final-pet-begin -> DMA-qualified force=1 commits PWR-REBOOT; force=0 & non-DMA refused"
+          (and (equal (ht/dev-outcome-token (car (cdr fp-nowdt-q))) "ERR_NOSYS")
+               (fx= (pw/powerbroker-transition-state (car fp-nowdt-q)) (pw/PWR-ST-FINAL-PET))
+               (pw/powerbroker-final-pet-done (car fp-nowdt-q))
+               (pw/powerbroker-needs-immediate-reset (car fp-nowdt-q))
+               (equal (ht/dev-outcome-token (pw/powerres-outcome cm-nowdt-f0)) "ERR_STATE")
+               (fx= (ht/dev-outcome-tag (pw/powerres-outcome cm-nowdt-ok)) 0)
+               (equal (ht/dev-outcome-value (pw/powerres-outcome cm-nowdt-ok)) (ht/DvInt (pw/PWR-REBOOT)))
+               (equal (ht/dev-outcome-token (pw/powerres-outcome cm-nowdt-nq)) "ERR_STATE")))
+      (ck "M1 2 Hz low-frequency SBSA rejects WCV=1 with now_cnt=0 & 100 ms fence; WCV=2 succeeds"
+          (and (equal (ht/dev-outcome-token (cdr res-2hz-wcv1)) "ERR_DEV_TIMEOUT")
+               (pw/powerbroker-needs-immediate-reset (car res-2hz-wcv1))
+               (fx= (pw/powerbroker-commit-deadline-ms (car res-2hz-wcv1)) 2000)
+               (fx= (ht/dev-outcome-tag (cdr res-2hz-wcv2)) 0)
+               (equal (ht/dev-outcome-value (cdr res-2hz-wcv2)) (ht/DvInt 900)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 6. Power admit/commit, fencing (DEAD/PH-ENABLING), fallback, takeover & x86
@@ -1320,11 +1418,12 @@
          (r5b (section "5b. post-trial pet, C2, A M8 & readback=nil" (test-watchdog-and-trial-b)))
          (r5c (section "5c. SBSA watchdog leaf parity" (test-sbsa-goldens)))
          (r5d (section "5d. wdt boot/dev binding, window & abort" (test-wdt-binding-and-abort)))
+         (r5e (section "5e. wdt WCV coherence, freshness, unwired & 2Hz" (test-wdt-coherence-and-unwired)))
          (r6a (section "6a. PetLock, admit & fencing matrix" (test-power-admit-commit-a)))
          (r6b (section "6b. takeover bound & immediate fallback" (test-power-admit-commit-b)))
          (r6c (section "6c. platform callbacks (PSCI & x86-64)" (test-platform-goldens)))
          (r7 (section "7. deterministic fuzz" (test-fuzz)))
-         (rs (list r1a r1b r2a r2b r3a r3b r4 r5a r5b r5c r5d r6a r6b r6c r7))
+         (rs (list r1a r1b r2a r2b r3a r3b r4 r5a r5b r5c r5d r5e r6a r6b r6c r7))
          (tot (sum-col rs 0 0))
          (fail (sum-col rs 1 0)))
     (print "[SKIP] weak-memory seqlock leg: deferred (Typed Alien-S shared-memory atomics not yet available)")
