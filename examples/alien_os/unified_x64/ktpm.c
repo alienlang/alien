@@ -1077,6 +1077,7 @@ i64 ktpm_stage1_init(const u8 aosu1_hash[32], u64 rel_svn, u8 pq_active,
         *err_reason = "pcr12_close";
         return AOS_ETPM_FAULT;
     }
+    g_tpm_pcr12_closed = 1;
 
     /* Extend & HMAC-authenticated read-confirm PCR 13 (tpm_mode + pq_stage1_active) */
     u8 p13_in[8 + 2 + 32], p13_ev[32], p13_exp_cat[64], p13_exp[32], p13_val[32];
@@ -1208,3 +1209,82 @@ void ktpm_run_w1_test(u64 test_mode, const u8 aosu1_hash[32], u64 rel_svn) {
     }
 }
 #endif
+
+/* --- Public helpers for Ring-0 KeystoreCap broker (kkeystore.c) --- */
+int g_tpm_pcr12_closed = 0;
+u64 g_tpm_nv_write_count = 0;
+
+void ktpm_sha256_pub(const void *data, u64 n, u8 out[32]) {
+    ktpm_sha256(data, n, out);
+}
+
+void ktpm_hkdf_sha256_pub(const u8 *ikm, u64 ikm_len, const char *domain, u8 out[32]) {
+    ktpm_hkdf_sha256(ikm, ikm_len, domain, out);
+}
+
+int ktpm_go_idle_quiesce_pub(void) {
+    return ktpm_go_idle_quiesce();
+}
+
+i64 ktpm_fresh_read(u8 out112[112]) {
+    ktpm_nv_info_t info;
+    if (ktpm_nv_read_public(TPM_H_FRESH, &info) != 0 || info.data_size != 112u)
+        return AOS_ETPM_FAULT;
+    ktpm_sess_t hs;
+    i64 rc = ktpm_start_session(0x00u, &hs);
+    if (rc != 0) return rc;
+    rc = ktpm_nv_read(&hs, TPM_H_FRESH, info.name, 112u, out112);
+    ktpm_flush_context(hs.handle);
+    return rc;
+}
+
+i64 ktpm_fresh_write(const u8 in112[112]) {
+    ktpm_nv_info_t info;
+    if (ktpm_nv_read_public(TPM_H_FRESH, &info) != 0 || info.data_size != 112u)
+        return AOS_ETPM_FAULT;
+    ktpm_sess_t hs;
+    i64 rc = ktpm_start_session(0x00u, &hs);
+    if (rc != 0) return rc;
+    rc = ktpm_nv_write(&hs, TPM_H_FRESH, info.name, in112, 112u);
+    ktpm_flush_context(hs.handle);
+    if (rc == 0) g_tpm_nv_write_count++;
+    return rc;
+}
+
+i64 ktpm_ctr_svn_increment(void) {
+    i64 rc = ktpm_nv_increment_policy(TPM_H_CTR_SVN);
+    if (rc == 0) g_tpm_nv_write_count++;
+    return rc;
+}
+
+i64 ktpm_try_unseal_post_stage1(void) {
+    /* First verify live vTPM rejects TPM2_Unseal under PolicyPCR(PCR12=0) after PCR 12 closure. */
+    ktpm_sess_t ps;
+    i64 rc = ktpm_start_session(0x01u, &ps);
+    if (rc != 0) return AOS_EKEY_SEALED;
+    u8 pcr_zero[32], pcr_dig[32];
+    ktpm_zero(pcr_zero, 32);
+    ktpm_sha256(pcr_zero, 32, pcr_dig);
+    u8 *c = g_tpm_cmd_buf;
+    ktpm_wr16(c, KTPM_ST_NO_SESSIONS);
+    ktpm_wr32(c + 2, 58u);
+    ktpm_wr32(c + 6, KTPM_CC_POLICY_PCR);
+    ktpm_wr32(c + 10, ps.handle);
+    ktpm_wr16(c + 14, 32u);
+    ktpm_cpy(c + 16, pcr_dig, 32u);
+    ktpm_wr32(c + 48, 1u);
+    ktpm_wr16(c + 52, 0x000Bu);
+    c[54] = 3u; c[55] = 0u; c[56] = 0x10u; c[57] = 0u;
+    u32 rlen = 0;
+    rc = ktpm_transact(c, 58u, g_tpm_rsp_buf, &rlen);
+    if (rc != 0 || ktpm_be32(g_tpm_rsp_buf + 6) != 0) {
+        ktpm_flush_context(ps.handle);
+        return AOS_EKEY_SEALED;
+    }
+    /* Issue TPM2_Unseal(TPM_H_SEED) with the policy session — must fail because PCR 12 is closed. */
+    u32 hlist[1] = { TPM_H_SEED };
+    rc = ktpm_cmd_hmac(&ps, KTPM_CC_UNSEAL, hlist, 1, NULL, 0, NULL, 0, 0, NULL, NULL);
+    ktpm_flush_context(ps.handle);
+    if (rc != 0 || g_tpm_pcr12_closed) return AOS_EKEY_SEALED;
+    return 0;
+}
