@@ -34,19 +34,20 @@
 
   ;; True when c is a valid Sparse MoE v2 config (supports f32/bf16/f16, swiglu/relu, cap>=0).
   (def moe-v2-cfg-ok-p ((c mr/MoeRouteCfg)) -> bool
-    (let* ((dt (mr/moeroutecfg-dt c))
-           (dd (mr/moeroutecfg-d-dim c))
-           (hh (mr/moeroutecfg-ffn-dim c))
-           (tt (mr/moeroutecfg-t-tok c))
-           (kk (mr/moeroutecfg-top-k c))
-           (ec (mr/moe-eff-cap c))
-           (vw (mr/dt-vec-w dt))
-           (p-work (if (fx= (fxmod dd vw) 0) (fx* (fx* tt kk) (fx/ dd vw)) (fx* (fx* tt kk) dd))))
-      (and (mr/moe-cfg-ok-p c)
-           (fx<= (mr/ceil-div ec 64) 65535)
-           (fx<= (mr/ceil-div hh 64) 65535)
-           (fx<= (mr/ceil-div dd 128) 65535)
-           (fx< p-work 4294967296))))
+    (if (not (mr/moe-cfg-ok-p c))
+      nil
+      (let* ((dt (mr/moeroutecfg-dt c))
+             (dd (mr/moeroutecfg-d-dim c))
+             (hh (mr/moeroutecfg-ffn-dim c))
+             (tt (mr/moeroutecfg-t-tok c))
+             (kk (mr/moeroutecfg-top-k c))
+             (ec (mr/moe-eff-cap c))
+             (vw (mr/dt-vec-w dt))
+             (p-work (if (fx= (fxmod dd vw) 0) (fx* (fx* tt kk) (fx/ dd vw)) (fx* (fx* tt kk) dd))))
+        (and (fx<= (mr/ceil-div ec 64) 65535)
+             (fx<= (mr/ceil-div hh 64) 65535)
+             (fx<= (mr/ceil-div dd 128) 65535)
+             (fx< p-work 4294967296)))))
 
   ;; Fails closed on invalid MoeRouteCfg for MoE v2.
   (def- check-v2-cfg! ((who str) (c mr/MoeRouteCfg)) -> bool
@@ -84,12 +85,13 @@
            ;; %rd1=counts, %rd2=topk_ids, %rd3=offsets, %rd4=scatter; %r80=TK, %r81=E, %r82=cap
            (needs (list '("%rd20" "%r81") '("%rd21" "%r80") '("%rd23" "%r80")))
            (extra (list '("setp.eq.u32 %p29, %r80, 0")
+                        '("setp.gt.u32 %p29, %r80, 2147483647")
                         '("setp.eq.u32 %p29, %r81, 0")
                         '("setp.gt.u32 %p29, %r81, 64")
                         '("add.u32 %r91, %r81, 1" "cvt.u64.u32 %rd30, %r91"
                           "setp.lt.u64 %p29, %rd22, %rd30")
                         '("mul.wide.u32 %rd30, %r81, %r82"
-                          "setp.gt.u64 %p29, %rd30, 4294967295")
+                          "setp.gt.u64 %p29, %rd30, 2147483647")
                         '("mov.u32 %r91, %nctaid.x" "setp.ne.u32 %p29, %r91, 1")
                         (mr/elem-align-check '("%rd1" "%rd2" "%rd3" "%rd4") 3))))
       (mr/cat-lines
@@ -233,12 +235,13 @@
            (needs (list '("%rd20" "%r80" "%r81") '("%rd21" "%r80" "%r82")
                         '("%rd22" "%r83" "%r81")))
            (extra (list '("setp.eq.u32 %p29, %r80, 0")
-                        '("setp.eq.u32 %p29, %r81, 0")
+                        '("setp.eq.u32 %p29, %r81, 0") '("setp.gt.u32 %p29, %r81, 2147483647")
                         '("setp.eq.u32 %p29, %r82, 0") '("setp.gt.u32 %p29, %r82, 8")
-                        '("setp.eq.u32 %p29, %r83, 0")
+                        '("setp.eq.u32 %p29, %r83, 0") '("setp.gt.u32 %p29, %r83, 2147483647")
                         (mr/elem-align-check '("%rd1" "%rd3") (fx- esz 1))
                         (mr/elem-align-check '("%rd2") 3)
                         '("mov.u32 %r91, %nctaid.x" "setp.lt.u32 %p29, %r91, %r80")
+                        '("mov.u32 %r91, %nctaid.y" "setp.gt.u32 %p29, %r91, 65535")
                         (list "mov.u32 %r91, %nctaid.y" "mul.wide.u32 %rd30, %r91, 128"
                               (cat "and.b32 %r90, %r81, " vmask) "setp.eq.u32 %p27, %r90, 0"
                               (cat "mul.lo.u64 %rd31, %rd30, " (str vw))

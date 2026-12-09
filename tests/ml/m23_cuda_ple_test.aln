@@ -217,7 +217,32 @@
     (check "missing ref fails closed"
       (fails-p (lambda () (cp/ple-fwd-plan-build c-ok (put (map) (cp/ple-atoms-fwd-name 'bf16) 1) (map)))))
     (check "12 kernels per arch" (fx= (length (cp/ple-all-kernels-for "sm_80")) 12))
+    (check-ple-ptx-guards (cp/ple-all-kernels-for "sm_80"))
     t))
+
+;; Returns index of sub in ptx, or (len ptx) if absent.
+(def- ple-idx-or-end ((ptx str) (sub str)) -> i64
+  (let ((i (string-find ptx sub 0))) (if (fx>= i 0) i (len ptx))))
+
+;; Audits fail-closed trap ordering, pointer alignment, grid coverage/wrap caps, and 2^31-1 bounds for all PLE kernels.
+(def- check-ple-ptx-guards ((ks (list cp/PleKSpec))) -> bool
+  (if (null ks) t
+    (let* ((k (car ks))
+           (nm (cp/plekspec-name k))
+           (ptx (cp/plekspec-ptx k))
+           (tpos (string-find ptx "trap;" 0)))
+      (check (cat nm ": has trap;") (fx>= tpos 0))
+      (check (cat nm ": trap before ld.global") (fx< tpos (ple-idx-or-end ptx "ld.global")))
+      (check (cat nm ": trap before st.global") (fx< tpos (ple-idx-or-end ptx "st.global")))
+      (check (cat nm ": guards 4B ptr align before trap") (fx< (ple-idx-or-end ptx "and.b64 %rd30, %rd30, 3;") tpos))
+      (check (cat nm ": guards %nctaid.x before trap") (fx< (ple-idx-or-end ptx "%nctaid.x") tpos))
+      (check (cat nm ": guards %nctaid.y before trap") (fx< (ple-idx-or-end ptx "%nctaid.y") tpos))
+      (check (cat nm ": guards 2^31-1 ceiling before trap") (fx< (ple-idx-or-end ptx "2147483647") tpos))
+      (if (s/contains nm "atoms")
+        (check (cat nm ": guards eps_bits < 0x7F800000 before trap")
+               (fx< (ple-idx-or-end ptx "2139095040") tpos))
+        t)
+      (check-ple-ptx-guards (cdr ks)))))
 
 (def- find-ptxas () -> str (!fs !exec !try)
   (let ((p0 (sh/which "ptxas")))
