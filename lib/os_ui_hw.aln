@@ -430,8 +430,8 @@
                                 (rec-tok i64) (unlock-tok i64) (now-ms i64)) -> (res/Result UiHwScanout str)
     (let ((qs (uihwscanout-qstate s)) (ls (uihwscanout-lock-state s)))
       (cond
-        ((not (and (uihwscanout-producer-baselined s) (valid-id-p sub-id) strip-ok))
-         (res/Err "ERR_STATE: unbaselined scanout, invalid sub_id or strip self-check failed"))
+        ((not (and (uihwscanout-producer-baselined s) (valid-id-p sub-id) (valid-nat-p now-ms) strip-ok))
+         (res/Err "ERR_STATE: unbaselined scanout, invalid sub_id/time or strip self-check failed"))
         ((or (fx<= sub-id (uihwscanout-last-submitted-id s))
              (has (uihwscanout-pending-subs s) sub-id) (has (uihwscanout-retired-subs s) sub-id))
          (res/Err "ERR_STATE: non-increasing, duplicate or retired submission id"))
@@ -584,8 +584,8 @@
     (let ((pvb (uihwscanout-vb-seq s)) (pser (uihwscanout-last-latch-serial s)))
       (cond
         ((or (not (uihwscanout-producer-baselined s)) (not (fx= prod-inc (uihwscanout-producer-inc s)))
-             (not (valid-nat-p vb-seq)) (not (valid-id-p latch-serial)))
-         (res/Err "ERR_STALE: vblank from uncertified or stale producer"))
+             (not (valid-nat-p vb-seq)) (not (valid-id-p latch-serial)) (not (valid-nat-p now-ms)))
+         (res/Err "ERR_STALE: vblank from uncertified/stale producer or invalid timestamp"))
         ((or (fx<= vb-seq pvb) (fx< latch-serial pser)) (res/Err "ERR_STALE: backwards vb_seq / latch_serial"))
         ((and (fx= latch-serial pser) (fx= sub-id (uihwscanout-last-hw-latched-sub-id s)) (fx> sub-id 0))
          (res/Ok (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
@@ -673,10 +673,11 @@
   ;; Clear recovery retry counter ONLY after 2,000 ms of continuous frontiers_usable=t in RUNNING.
   (def os-ui-hw-scanout-tick-reset-terminal ((s UiHwScanout) (now-ms i64) (frontiers-usable bool)) -> UiHwScanout
     (cond
-      ((not (fx= (uihwscanout-qstate s) (HW-QSTATE-RUNNING))) s)
+      ((or (not (fx= (uihwscanout-qstate s) (HW-QSTATE-RUNNING))) (not (valid-id-p now-ms))) s)
       ((not frontiers-usable) (sc-with-reset s (uihwscanout-recovery-retries s) 0 (uihwscanout-blanked s) 0))
       ((fx= (uihwscanout-reset-terminal-since-ms s) 0)
        (sc-with-reset s (uihwscanout-recovery-retries s) now-ms (uihwscanout-blanked s) 0))
+      ((fx< now-ms (uihwscanout-reset-terminal-since-ms s)) s)
       ((fx>= (fx- now-ms (uihwscanout-reset-terminal-since-ms s)) (HW-RESET-TERMINAL-MS))
        (sc-with-reset s 0 0 (uihwscanout-blanked s) 0))
       (t s)))
@@ -696,7 +697,8 @@
       ((or (not (fx= (uihwscanout-qstate s) (HW-QSTATE-QUARANTINED)))
            (fx= (uihwscanout-blank-req-id s) 0) (not (fx= req-id (uihwscanout-blank-req-id s))))
        (res/Err "ERR_STALE: blank-complete does not match live blank request"))
-      ((fx<= blank-serial (uihwscanout-last-latch-serial s)) (res/Err "ERR_STALE: non-monotonic blank serial"))
+      ((or (not (valid-id-p blank-serial)) (fx<= blank-serial (uihwscanout-last-latch-serial s)))
+       (res/Err "ERR_STALE: invalid or non-monotonic blank serial"))
       (t
        (res/Ok (make-uihwscanout (uihwscanout-boot-id s) (uihwscanout-display-epoch s) (uihwscanout-scanout-gen s)
                  (uihwscanout-fence-gen s) (uihwscanout-authority-gen s) (uihwscanout-lock-state s)
@@ -829,11 +831,12 @@
   (def- ingest-rec-event ((b UiHwInputBridge) (rec inpd/InputRecord) (att i64) (aep i64) (akey str) (seq i64))
     -> UiHwInputStep
     (let* ((tlo (inpd/inputrecord-t-lo-us rec)) (thi (inpd/inputrecord-t-hi-us rec))
-           (bad-iv (or (fx< tlo 0) (fx< thi tlo)))
+           (bad-iv (or (not (valid-nat-p tlo)) (not (valid-nat-p thi)) (fx< thi tlo)))
            (ek (inpd/inputrecord-ev-kind rec)) (code (inpd/inputrecord-code rec))
            (unk (if (has (uihwinputbridge-att-unknown b) att) (get (uihwinputbridge-att-unknown b) att) t))
+           (live-ep (and (has (uihwinputbridge-att-epochs b) att) (fx= (get (uihwinputbridge-att-epochs b) att) aep)))
            (live-ag (if (has (uihwinputbridge-att-auth b) akey) (get (uihwinputbridge-att-auth b) akey) 0))
-           (authed (and (fx> live-ag 0) (inpd/inputrecord-authorized rec)))
+           (authed (and live-ep (fx> live-ag 0) (inpd/inputrecord-authorized rec)))
            (obs-ag (if authed live-ag 0))
            (routed (and (not bad-iv) (not unk) authed
                         (fx= (uihwinputbridge-lock-state b) (HW-LOCK-UNLOCKED))
@@ -867,7 +870,7 @@
          (make-uihwinputstep b nil "ERR_STALE" nil (HW-SAK-NOOP)))
         ((fx= k (inpd/REC-WATERMARK))
          (let ((wm (inpd/inputrecord-through-t-us rec)))
-           (if (or (fx< wm 0) (fx> wm (fx+ now-us (HW-CLOCK-SKEW-US))))
+           (if (or (not (valid-nat-p now-us)) (not (valid-nat-p wm)) (fx> wm (fx+ now-us (HW-CLOCK-SKEW-US))))
              (drop-authenticated-rec b seq "ERR_ARG")
              (let* ((nwm (if (fx> wm (uihwinputbridge-watermark-us b)) wm (uihwinputbridge-watermark-us b)))
                     (nb (make-uihwinputbridge (uihwinputbridge-boot-id b) (uihwinputbridge-inputd b)
@@ -1056,8 +1059,14 @@
                      acc)))
         (inv-to-held (cdr inv) nacc))))
 
+  ;; Populate att-epochs map from live inventory entries.
+  (def- inv-to-epochs ((inv (list inpd/InvEntry)) (acc (map i64 i64))) -> (map i64 i64)
+    (if (null inv) acc
+      (let ((e (car inv)))
+        (inv-to-epochs (cdr inv) (put acc (inpd/inventry-attachment e) (inpd/inventry-attach-epoch e))))))
+
   ;; Execute kernel-initiated seq_epoch reset on real os_hal_inputd: resets watermark to 0, populates
-  ;; att-unknown & att-held from InvEntry baselines, and intersects auth with real (att-id, att-epoch) pairs.
+  ;; att-unknown, att-epochs & att-held from InvEntry baselines, and intersects auth with real (att-id, att-epoch) pairs.
   (def os-ui-hw-input-seq-reset ((b UiHwInputBridge) (req-id i64) (new-ep i64) (cut-us i64))
     -> (res/Result UiHwInputBridge str)
     (let* ((st0 (uihwinputbridge-inputd b))
@@ -1074,13 +1083,15 @@
                    (kept (inpd/inputd-router-intersect-auth pairs inv))
                    (nauth (rebuild-auth-eps kept (uihwinputbridge-att-auth b) (map)))
                    (nunk (inv-to-unknown inv (map)))
-                   (nheld (inv-to-held inv (map))))
+                   (neps (inv-to-epochs inv (map)))
+                   (nheld (inv-to-held inv (map)))
+                   (nloss (if (fx> cut-us (uihwinputbridge-last-loss-us b)) cut-us (uihwinputbridge-last-loss-us b))))
               (res/Ok (make-uihwinputbridge
                         (uihwinputbridge-boot-id b) (inpd/inputdres-state r2) new-ep 3 0 (map) nunk nauth
-                        (uihwinputbridge-att-epochs b) (uihwinputbridge-sak-table b) (uihwinputbridge-sak-hwm b)
+                        neps (uihwinputbridge-sak-table b) (uihwinputbridge-sak-hwm b)
                         (uihwinputbridge-lock-state b) (uihwinputbridge-fence-gen b)
-                        (uihwinputbridge-last-lock-trans-us b) cut-us
-                        (list (make-uihwhistentry cut-us cut-us 0 0 0 0 0 0 nil)) 0 nheld (uihwinputbridge-dropped-count b)))))))))
+                        (uihwinputbridge-last-lock-trans-us b) nloss
+                        (list (make-uihwhistentry nloss nloss 0 0 0 0 0 0 nil)) 0 nheld (uihwinputbridge-dropped-count b)))))))))
 
   ;; Compact helper updating UiHwInputBridge SAK table & HWM while preserving all other fields.
   (def- upd-ibr-sak ((b UiHwInputBridge) (st (map str UiHwSakEntry)) (hwm (map str i64))) -> UiHwInputBridge
@@ -1101,7 +1112,8 @@
            (ls (uihwinputbridge-lock-state b)) (fg (uihwinputbridge-fence-gen b))
            (tied (fx<= t-obs-us (uihwinputbridge-last-lock-trans-us b))))
       (cond
-        ((not (and (valid-id-p att) (valid-id-p att-ep) (valid-id-p sak-seq))) (make-uihwinputstep b nil "ERR_ARG" nil (HW-SAK-NOOP)))
+        ((not (and (valid-id-p att) (valid-id-p att-ep) (valid-id-p sak-seq) (valid-nat-p t-obs-us) (valid-nat-p auth-gen)))
+         (make-uihwinputstep b nil "ERR_ARG" nil (HW-SAK-NOOP)))
         ((has (uihwinputbridge-sak-table b) pkey)
          (let* ((e (get (uihwinputbridge-sak-table b) pkey)) (st (uihwsakentry-state e))
                 (same (and (fx= (uihwsakentry-t-obs-us e) t-obs-us) (fx= (uihwsakentry-auth-gen e) auth-gen)
@@ -1141,7 +1153,8 @@
   (def os-ui-hw-sak-timeout ((b UiHwInputBridge) (att i64) (att-ep i64) (sak-seq i64) (now-us i64)) -> UiHwInputStep
     (let* ((akey (att-ep-key att att-ep)) (pkey (cat akey ":" (str sak-seq)))
            (live-auth (if (has (uihwinputbridge-att-auth b) akey) (get (uihwinputbridge-att-auth b) akey) 0)))
-      (if (not (has (uihwinputbridge-sak-table b) pkey)) (make-uihwinputstep b nil "ERR_STALE" nil (HW-SAK-NOOP))
+      (if (or (not (valid-nat-p now-us)) (not (has (uihwinputbridge-sak-table b) pkey)))
+        (make-uihwinputstep b nil "ERR_STALE" nil (HW-SAK-NOOP))
         (let ((e (get (uihwinputbridge-sak-table b) pkey)))
           (if (and (fx= (uihwsakentry-state e) (HW-SAK-PENDING))
                    (fx>= (fx- now-us (uihwsakentry-t-obs-us e)) (HW-INPUT-LAG-MAX-US))
@@ -1217,7 +1230,8 @@
                    (sens/sensorkernelstate-power-epoch s0) (sens/sensorkernelstate-display-epoch s0) expires-ms)))
       (cond
         ((uihwsensorbridge-power-unresolved b) (make-uihwsensorstep b nil "ERR_STATE" t))
-        ((not (and pres-ok (fx> expires-ms now-ms) (fx<= (fx- expires-ms now-ms) (HW-SENSOR-PERMIT-MS))))
+        ((not (and pres-ok (valid-nat-p now-ms) (valid-id-p expires-ms)
+                   (fx> expires-ms now-ms) (fx<= (fx- expires-ms now-ms) (HW-SENSOR-PERMIT-MS))))
          (make-uihwsensorstep b nil "ERR_EXPIRED" nil))
         ((not (sens/sensor-check-root27 s0 cand now-ms))
          (make-uihwsensorstep b nil "ERR_RIGHTS" nil))
@@ -1325,6 +1339,7 @@
     (let* ((s0 (uihwsensorbridge-sensor b))
            (st (sens/sensorkernelstate-with-ui-indicator (sens/sensorkernelstate-with-led-readback s0 led-rb) ui-ind)))
       (cond
+        ((not (valid-nat-p now-ms)) (res/Err "ERR_ARG"))
         ((or (not (uihwsensorbridge-boot-off-qualified b)) (uihwsensorbridge-power-unresolved b)) (res/Err "ERR_STATE"))
         ((not (fx= prod-inc (sens/sensorkernelstate-producer-inc st))) (res/Err "ERR_STALE"))
         (t
@@ -1383,6 +1398,7 @@
       (let* ((f (car stk)) (hl (uihwlockframe-lock-id f)) (ho (uihwlockframe-obj-id f))
              (hr (lock-rank hl)) (nr (lock-rank lid)))
         (cond
+          ((or (fx< hl (LOCK-CONSENT-LEDGER)) (fx> hl (LOCK-LIFECYCLE))) "ERR_ARG: invalid held lock id")
           ((fx= hl (LOCK-PERMIT)) "ERR_LOCK_ORDER: PermitLock is an innermost leaf")
           ((fx= lid (LOCK-LIFECYCLE)) "ERR_LOCK_ORDER: LifecycleLock is outermost-only (rank 0)")
           ((and (fx= hl (LOCK-LIFECYCLE)) (fx= lid (LOCK-PERMIT))) "ERR_LOCK_ORDER: LifecycleLock -> PermitLock")
@@ -1416,12 +1432,13 @@
   ;; Construct a fresh RUNNING claim word with 0 in-flight publication claims.
   (def os-ui-hw-claim-new () -> UiHwClaimWord (make-uihwclaimword (HW-QSTATE-RUNNING) 0 1 t 0))
 
-  ;; CAS (RUNNING, n) -> (RUNNING, n + 1): fails closed once election moves qstate out of RUNNING.
+  ;; CAS (RUNNING, n) -> (RUNNING, n + 1): fails closed once election moves qstate out of RUNNING or claims invalid.
   (def os-ui-hw-claim-enter ((cw UiHwClaimWord)) -> (res/Result UiHwClaimWord str)
-    (if (not (fx= (uihwclaimword-qstate cw) (HW-QSTATE-RUNNING)))
-      (res/Err "ERR_STATE: publication claim refused after election")
-      (res/Ok (make-uihwclaimword (HW-QSTATE-RUNNING) (fx+ (uihwclaimword-claims cw) 1)
-                (uihwclaimword-permit-rev-gen cw) (uihwclaimword-permit-enabled cw) (uihwclaimword-permit-exp-ms cw)))))
+    (let ((c (uihwclaimword-claims cw)))
+      (if (or (not (fx= (uihwclaimword-qstate cw) (HW-QSTATE-RUNNING))) (not (valid-nat-p c)) (fx>= c 4503599627370495))
+        (res/Err "ERR_STATE: publication claim refused after election or invalid claim count")
+        (res/Ok (make-uihwclaimword (HW-QSTATE-RUNNING) (fx+ c 1)
+                  (uihwclaimword-permit-rev-gen cw) (uihwclaimword-permit-enabled cw) (uihwclaimword-permit-exp-ms cw))))))
 
   ;; Release one in-flight publication claim (claims -> claims - 1).
   (def os-ui-hw-claim-exit ((cw UiHwClaimWord)) -> (res/Result UiHwClaimWord str)

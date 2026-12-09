@@ -468,7 +468,32 @@
                       (ir/SOut 0 (ir/XVar "d"))))
          (st3 (ir/make-step "n0" (ir/SKFrame) 1 1 body3))
          (k3 (ir/make-kernel "licm_sh" 16 1 1 (list 48000) 4 8 4 nil 8192 regs1 (list st3)))
-         (sp3 (licm/step-split-licm k3 st3)))
+         (sp3 (licm/step-split-licm k3 st3))
+         ;; Case 4 (R239): SFor body shadowing loop counter "i" via inner `(SLet "i" i32 ...)` must bind subsequent
+         ;; XVar/IVar "i" to the alpha-renamed local, NOT the loop iteration constant `k`!
+         (body4 (list (ir/SLet "acc" f32 (ir/XF32 0))
+                      (ir/SFor "i" 2
+                        (list (ir/SLet "i" i32 (ir/XInt i32 1))
+                              (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc")
+                                               (ir/XLoad f32 "pr" (ir/IMask 1 (ir/IVar "i")))))))
+                      (ir/SOut 0 (ir/XVar "acc"))))
+         (st4 (ir/make-step "n0" (ir/SKFrame) 1 1 body4))
+         (k4 (ir/make-kernel "licm_loop_sh" 16 1 1 (list 48000) 4 8 4 nil 8192 regs1 (list st4)))
+         (sp4 (licm/step-split-licm k4 st4))
+         (sh4-ok (match (car (cdr (cdr sp4)))
+                   ((ir/SSet _ (ir/XFBin _ _ _ (ir/XLoad _ _ (ir/IMask _ (ir/IVar nm)))))
+                    (not (equal nm "i")))
+                   (_ nil)))
+         ;; Case 4b (R426): an XVar read of the shadowed counter must also bind the alpha-renamed local.
+         (body4b (list (ir/SLet "ai" i32 (ir/XInt i32 0))
+                       (ir/SFor "i" 2
+                         (list (ir/SLet "i" i32 (ir/XInt i32 5))
+                               (ir/SSet "ai" (ir/XIBin (ir/IAddW) i32 (ir/XVar "ai") (ir/XVar "i")))))
+                       (ir/SOut 0 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "ai")))))
+         (st4b (ir/make-step "n0" (ir/SKFrame) 1 1 body4b))
+         (k4b (ir/make-kernel "licm_loop_sh_x" 16 1 1 (list 48000) 4 8 4 nil 8192 regs1 (list st4b)))
+         (sp4b (licm/step-split-licm k4b st4b))
+         (sh4b-ok (r426-sset-ok (append (car sp4b) (cdr sp4b)) 0)))
     (and (fx>= (len (car sp-sv)) 24)
          (null (chk/kernel-check-violations k1))
          (fx= (len (car sp1)) 1)
@@ -477,7 +502,22 @@
          (match (ew/emit-wasm p2 nil) ((res/Ok b) (null (wa/audit-wasm p2 nil b))) (_ nil))
          ;; Shadowed `c` evicted from `inv`, so `d` (which depends on shadowed `c`) MUST NOT be hoisted!
          (fx= (len (car sp3)) 1)
-         (fx= (len (cdr sp3)) 3))))
+         (fx= (len (cdr sp3)) 3)
+         sh4-ok
+         sh4b-ok)))
+
+;; True when both unrolled `SSet "ai"` adds read the alpha-renamed shadowing local, never the counter or its constant.
+(def- r426-sset-ok ((ss (list ir/Stmt)) (seen i64)) -> bool
+  (if (null ss)
+    (fx= seen 2)
+    (match (car ss)
+      ((ir/SSet nm2 e)
+       (if (not (equal nm2 "ai"))
+         (r426-sset-ok (cdr ss) seen)
+         (match e
+           ((ir/XIBin _ _ _ (ir/XVar nm)) (if (or (equal nm "i") (equal nm "ai")) nil (r426-sset-ok (cdr ss) (fx+ seen 1))))
+           (_ nil))))
+      (_ (r426-sset-ok (cdr ss) seen)))))
 
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def- first-fail ((xs (list bool)) (i i64)) -> i64

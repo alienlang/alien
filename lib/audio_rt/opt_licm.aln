@@ -42,7 +42,8 @@
   (def- wrap-i32 ((v int)) -> i64
     (let ((w (ev/wrap32 v))) (if (fixnump w) w 0)))
 
-  ;; Substitute loop counter `vn -> k` and apply lexical rename map `ren` to every `IVar` inside `ix`.
+  ;; Substitute loop counter `vn -> k` and apply lexical rename map `ren` to every `IVar` inside `ix`
+  ;; (`ren-stmts` passes vn = "" once an inner `(SLet vn ...)` shadows the counter, so `ren` then wins).
   (def- ren-ix ((ix ir/IExpr) (vn str) (k i64) (ren (map str str))) -> ir/IExpr
     (match ix
       ((ir/IVar nm)
@@ -61,7 +62,8 @@
       ((ir/IClamp lo hi a) (ir/IClamp lo hi (ren-ix a vn k ren)))
       (_ ix)))
 
-  ;; Apply lexical rename map `ren` and substitute loop counter `vn -> k` throughout expression `e`.
+  ;; Apply lexical rename map `ren` and substitute loop counter `vn -> k` throughout expression `e`
+  ;; (vn is "" after an inner binding shadows the counter, so shadowed reads resolve to their alpha-renamed local).
   (def- ren-expr ((e ir/Expr) (vn str) (k i64) (ren (map str str))) -> ir/Expr
     (match e
       ((ir/XVar nm)
@@ -98,8 +100,9 @@
         ((ir/SLet nm ty e)
          (let* ((e1 (ren-expr e vn k ren))
                 (nnm (cat bpfx (str nid)))
-                (ren1 (map-put ren nm nnm)))
-           (ren-stmts (cdr ss) vn k bpfx (fx+ nid 1) ren1 (cons (ir/SLet nnm ty e1) acc))))
+                (ren1 (map-put ren nm nnm))
+                (vn1 (if (equal nm vn) "" vn)))
+           (ren-stmts (cdr ss) vn1 k bpfx (fx+ nid 1) ren1 (cons (ir/SLet nnm ty e1) acc))))
         ((ir/SSet nm e)
          (let ((nnm (or (map-get ren nm) nm)))
            (ren-stmts (cdr ss) vn k bpfx nid ren (cons (ir/SSet nnm (ren-expr e vn k ren)) acc))))
