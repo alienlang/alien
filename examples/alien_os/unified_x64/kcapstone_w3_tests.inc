@@ -881,6 +881,8 @@ static _Noreturn void w3_test_neg8_nic(void) {
     nb_test_set_grant_concurrency(0u, 0u);
     doms[ai_s].untrusted = 1;
     if (c_completed != 8u) test_fail("neg8_burst_incomplete", (i64)c_completed);
+    if (nb_test_net_idx_calls() < net_io_before + 16ull)
+        test_fail("neg8_net_idx_pos", (i64)(nb_test_net_idx_calls() - net_io_before));
     if (nb_test_free_pool_slots() != G_DMA_NET_POOL_FRAMES || nb_test_in_flight() != 0 ||
         nb_test_grant_live_conns(1) != 0)
         test_fail("neg8_burst_leak", (i64)nb_test_free_pool_slots());
