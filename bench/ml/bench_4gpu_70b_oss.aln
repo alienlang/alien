@@ -147,9 +147,9 @@
 ;; Prefill Forward Pass (parallel FLASH_ATTN_FWD BF16 BSHD + TP AllReduce)
 ;; ---------------------------------------------------------------------------
 
-;; Prefill activation buffers (includes logits and argmax output for LM head).
+;; Prefill activation buffers (includes norm slot for Tensor-Core FA2, logits and argmax output).
 (struct PBuf (x i64) (h i64) (qkv i64) (q i64) (k i64) (v i64)
-  (lse i64) (att i64) (tout i64) (ff i64) (ffo i64) (toks i64)
+  (lse i64) (norm i64) (att i64) (tout i64) (ff i64) (ffo i64) (toks i64)
   (logits i64) (out-ids i64))
 
 ;; Allocates prefill buffers for sequence length sl.
@@ -164,6 +164,7 @@
       (must "pk" (cg/cg-alloc! sess "bf16" (fx* (fx* sl hkv) dh)))
       (must "pv" (cg/cg-alloc! sess "bf16" (fx* (fx* sl hkv) dh)))
       (must "plse" (cg/cg-alloc! sess "f32" (fx* sl hq)))
+      (must "pnorm" (cg/cg-alloc! sess "f32" (fx* 2 (fx* sl hq))))
       (must "patt" (cg/cg-alloc! sess "bf16" (fx* (fx* sl hq) dh)))
       (must "ptout" (cg/cg-alloc! sess "bf16" (fx* sl d)))
       (must "pff" (cg/cg-alloc! sess "bf16" (fx* sl (fx* 2 ff))))
@@ -177,10 +178,69 @@
   (rt/rt-free sess (pbuf-x pb)) (rt/rt-free sess (pbuf-h pb))
   (rt/rt-free sess (pbuf-qkv pb)) (rt/rt-free sess (pbuf-q pb))
   (rt/rt-free sess (pbuf-k pb)) (rt/rt-free sess (pbuf-v pb))
-  (rt/rt-free sess (pbuf-lse pb)) (rt/rt-free sess (pbuf-att pb))
-  (rt/rt-free sess (pbuf-tout pb)) (rt/rt-free sess (pbuf-ff pb))
-  (rt/rt-free sess (pbuf-ffo pb)) (rt/rt-free sess (pbuf-toks pb))
-  (rt/rt-free sess (pbuf-logits pb)) (rt/rt-free sess (pbuf-out-ids pb)) t)
+  (rt/rt-free sess (pbuf-lse pb)) (rt/rt-free sess (pbuf-norm pb))
+  (rt/rt-free sess (pbuf-att pb)) (rt/rt-free sess (pbuf-tout pb))
+  (rt/rt-free sess (pbuf-ff pb)) (rt/rt-free sess (pbuf-ffo pb))
+  (rt/rt-free sess (pbuf-toks pb)) (rt/rt-free sess (pbuf-logits pb))
+  (rt/rt-free sess (pbuf-out-ids pb)) t)
+
+;; ---------------------------------------------------------------------------
+;; Multi-Stream Compute/Comm Overlap Context (fork/join CUDA Graph capture)
+;; ---------------------------------------------------------------------------
+
+;; Holds high-priority comm stream and disable-timing events for overlapped capture.
+(struct OvCtx (comm i64) (efork i64) (ec0 i64) (ec1 i64) (em0 i64) (em1 i64)
+  (ear1 (list i64)) (ear2 (list i64)) (ts-cap i64))
+
+;; Creates n disable-timing CUDA events.
+(def- make-events! ((sess rt/RtSession) (n i64) (acc (list i64))) -> (list i64) (!io !net !try)
+  (if (fx<= n 0) (reverse acc)
+    (make-events! sess (fx- n 1)
+      (cons (parse-i64 (must "ev-mk" (rt/rt-rpc sess "EVENT_CREATE 2")) 0) acc))))
+
+;; Frees a list of CUDA events.
+(def- free-events! ((sess rt/RtSession) (evs (list i64))) -> bool (!io !net !try)
+  (if (null evs) t
+    (progn (must "ev-fr" (rt/rt-rpc sess (cat "EVENT_FREE " (str (car evs)))))
+           (free-events! sess (cdr evs)))))
+
+;; Allocates high-priority comm stream and events for 2-stream overlap.
+(def- alloc-ov! ((sess rt/RtSession) (ts-cap i64)) -> OvCtx (!io !net !try)
+  (let* ((comm (parse-i64 (must "st-mk" (rt/rt-rpc sess "STREAM_CREATE -1")) 0))
+         (e5 (make-events! sess 5 nil))
+         (ear1 (make-events! sess 8 nil))
+         (ear2 (make-events! sess 8 nil)))
+    (make-ovctx comm (nth 0 e5) (nth 1 e5) (nth 2 e5) (nth 3 e5) (nth 4 e5) ear1 ear2 ts-cap)))
+
+;; Destroys the overlap comm stream and all events.
+(def- free-ov! ((sess rt/RtSession) (ov OvCtx)) -> bool (!io !net !try)
+  (free-events! sess (list (ovctx-efork ov) (ovctx-ec0 ov) (ovctx-ec1 ov)
+                           (ovctx-em0 ov) (ovctx-em1 ov)))
+  (free-events! sess (ovctx-ear1 ov))
+  (free-events! sess (ovctx-ear2 ov))
+  (must "st-fr" (rt/rt-rpc sess (cat "STREAM_FREE " (str (ovctx-comm ov)))))
+  t)
+
+;; Records event eid on stream sid.
+(def- ev-rec! ((sess rt/RtSession) (eid i64) (sid i64)) -> bool (!io !net !try)
+  (must "ev-rec" (rt/rt-rpc sess (cat "EVENT_RECORD " (str eid) " " (str sid)))) t)
+
+;; Makes stream sid wait for event eid.
+(def- st-wait! ((sess rt/RtSession) (sid i64) (eid i64)) -> bool (!io !net !try)
+  (must "st-wt" (rt/rt-rpc sess (cat "STREAM_WAIT_EVENT " (str sid) " " (str eid)))) t)
+
+;; Switches active capture stream to sid.
+(def- cap-set! ((sess rt/RtSession) (sid i64)) -> bool (!io !net !try)
+  (must "cap-set" (rt/rt-rpc sess (cat "STREAM_CAP_SET " (str sid)))) t)
+
+;; Sets two-shot grid cap (0 = default 32).
+(def- ts-cap! ((sess rt/RtSession) (cap i64)) -> bool (!io !net !try)
+  (must "ts-cap" (rt/rt-rpc sess (cat "DIST_TS_CAP " (str cap)))) t)
+
+;; Launches a sliced in-place sum AllReduce on [elem-off, elem-off + numel).
+(def- ar-slice! ((sess rt/RtSession) (pg i64) (seq i64) (h i64) (off i64) (n i64)) -> bool (!io !net !try)
+  (must "ar-sl" (rt/rt-rpc sess (cat "DIST_ALLREDUCE_SLICE " (str pg) " " (str seq)
+    " sum " (str h) " " (str h) " " (str off) " " (str n)))) t)
 
 ;; Builds list [start, start+1, ..., start+n-1].
 (def- iota ((start i64) (n i64) (acc (list i64))) -> (list i64)
@@ -190,82 +250,152 @@
 (def- repeat-n ((x i64) (n i64) (acc (list i64))) -> (list i64)
   (if (fx<= n 0) acc (repeat-n x (fx- n 1) (cons x acc))))
 
-;; One prefill layer: RMSNorm -> QKV GEMM -> RoPE -> FlashAttn -> Wo GEMM -> AllReduce ->
-;; Residual+RMSNorm -> GateUp GEMM -> SwiGLU -> Down GEMM -> AllReduce -> Residual+RMSNorm.
-(def- prefill-layer! ((sess rt/RtSession) (m ModelSt) (pb PBuf) (lw LayerW)
-                      (sl i64) (pg i64) (seq i64) (next-norm i64))
-  -> i64 (!io !net !try)
-  (let* ((d (tp-d)) (hq (tp-hq)) (hkv (tp-hkv)) (dh (tp-dh)) (ff (tp-ff)) (qw (tp-qkv)))
-    ;; QKV linear
-    (must "pf qkv" (xf/xf-gemm! sess (pbuf-h pb) (layerw-wqkv lw) (pbuf-qkv pb)
-                                 1 sl (tp-qkv) d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
-    ;; RoPE Q
+;; Runs QKV projection + Q/K RoPE + V copy for row slice [row0, row0 + rows).
+(def- pf-qkv-rope-chunk! ((sess rt/RtSession) (m ModelSt) (pb PBuf) (lw LayerW)
+                         (row0 i64) (rows i64)) -> bool (!io !net !try)
+  (let* ((d (tp-d)) (hq (tp-hq)) (hkv (tp-hkv)) (dh (tp-dh)) (qw (tp-qkv))
+         (qoff (fx* row0 qw)))
+    (must "pf qkv" (xf/xf-gemm! sess (xf/xf-at (pbuf-h pb) (fx* row0 d)) (layerw-wqkv lw)
+                                 (xf/xf-at (pbuf-qkv pb) qoff)
+                                 1 rows qw d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
     (must "pf rope-q" (xf/xf-rope-fwd! sess
-      (list (xf/xf-at (pbuf-qkv pb) 0) nil nil)
-      (list (pbuf-q pb) nil nil)
+      (list (xf/xf-at (pbuf-qkv pb) qoff) nil nil)
+      (list (xf/xf-at (pbuf-q pb) (fx* row0 (fx* hq dh))) nil nil)
       (modelst-rope-cos m) (modelst-rope-sin m)
-      1 sl hq dh 1 0 qw 0 (fx* hq dh) nil 0))
-    ;; RoPE K + copy V
+      1 rows hq dh 1 0 qw 0 (fx* hq dh) nil row0))
     (must "pf rope-kv" (xf/xf-rope-fwd! sess
-      (list (xf/xf-at (pbuf-qkv pb) (fx* hq dh)) (xf/xf-at (pbuf-qkv pb) (fx* (fx+ hq hkv) dh)) nil)
-      (list (pbuf-k pb) (pbuf-v pb) nil)
+      (list (xf/xf-at (pbuf-qkv pb) (fx+ qoff (fx* hq dh)))
+            (xf/xf-at (pbuf-qkv pb) (fx+ qoff (fx* (fx+ hq hkv) dh))) nil)
+      (list (xf/xf-at (pbuf-k pb) (fx* row0 (fx* hkv dh)))
+            (xf/xf-at (pbuf-v pb) (fx* row0 (fx* hkv dh))) nil)
       (modelst-rope-cos m) (modelst-rope-sin m)
-      1 sl hkv dh 1 0 qw 0 (fx* hkv dh) nil 0))
-    ;; FlashAttention BF16 BSHD (parallel over full sequence)
-    (must "pf flash" (rt/rt-rpc sess (cat "FLASH_ATTN_FWD " (str (pbuf-q pb)) " " (str (pbuf-k pb))
-      " " (str (pbuf-v pb)) " " (str (pbuf-att pb)) " " (str (pbuf-lse pb))
-      " 0 1 " (str hq) " " (str hkv) " " (str sl) " " (str sl) " " (str dh)
-      " " (str (f64/ 1.0 (f64sqrt (f64 dh)))) " 1 bshd")))
-    ;; Wo linear -> AllReduce (sum partial outputs across TP ranks)
-    (must "pf wo" (xf/xf-gemm! sess (pbuf-att pb) (layerw-wo lw) (pbuf-tout pb)
-                                1 sl d (tp-wo-in) nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
-    (must "pf ar1" (rt/rt-dist-allreduce-into sess pg seq "sum" (pbuf-tout pb) (pbuf-tout pb)))
-    ;; Residual + RMSNorm for MLP
-    (must "pf rrn" (xf/xf-residual-rmsnorm-fwd! sess (pbuf-tout pb) (pbuf-x pb) nil (layerw-norm2 lw)
-                                                 (pbuf-x pb) (pbuf-h pb) nil sl d 0.00001))
-    ;; GateUp linear
-    (must "pf gu" (xf/xf-gemm! sess (pbuf-h pb) (layerw-wgu lw) (pbuf-ff pb)
-                                1 sl (fx* 2 ff) d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
-    ;; SwiGLU
-    (must "pf swi" (xf/xf-swiglu-fwd! sess (xf/xf-at (pbuf-ff pb) 0) (xf/xf-at (pbuf-ff pb) ff)
-                                       (pbuf-ffo pb) sl ff (fx* 2 ff)))
-    ;; Down linear -> AllReduce
-    (must "pf dn" (xf/xf-gemm! sess (pbuf-ffo pb) (layerw-wdn lw) (pbuf-tout pb)
-                                1 sl d ff nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
-    (must "pf ar2" (rt/rt-dist-allreduce-into sess pg (fx+ seq 1) "sum" (pbuf-tout pb) (pbuf-tout pb)))
-    ;; Residual + RMSNorm for next layer
-    (must "pf rrn2" (xf/xf-residual-rmsnorm-fwd! sess (pbuf-tout pb) (pbuf-x pb) nil next-norm
-                                                  (pbuf-x pb) (pbuf-h pb) nil sl d 0.00001))
-    (fx+ seq 2)))
+      1 rows hkv dh 1 0 qw 0 (fx* hkv dh) nil row0))
+    t))
 
-;; Runs all 80 layers for prefill.
-(def- prefill-all-layers! ((sess rt/RtSession) (m ModelSt) (pb PBuf) (sl i64) (pg i64) (seq i64)
-                           (ls (list LayerW))) -> i64 (!io !net !try)
+;; Runs Wo projection for prefill chunk c (rows [c*csz, (c+1)*csz)).
+(def- pf-wo-chunk! ((sess rt/RtSession) (pb PBuf) (lw LayerW) (c i64) (csz i64)) -> bool (!io !net !try)
+  (let ((d (tp-d)) (row0 (fx* c csz)))
+    (must "pf wo" (xf/xf-gemm! sess (xf/xf-at (pbuf-att pb) (fx* row0 (tp-wo-in))) (layerw-wo lw)
+                                (xf/xf-at (pbuf-tout pb) (fx* row0 d))
+                                1 csz d (tp-wo-in) nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+    t))
+
+;; Runs RRN + GateUp + SwiGLU + Down for prefill chunk c (rows [c*csz, (c+1)*csz)).
+(def- pf-mlp-chunk! ((sess rt/RtSession) (pb PBuf) (lw LayerW) (c i64) (csz i64)) -> bool (!io !net !try)
+  (let* ((d (tp-d)) (ff (tp-ff)) (row0 (fx* c csz))
+         (od (fx* row0 d)) (of2 (fx* row0 (fx* 2 ff))) (of1 (fx* row0 ff)))
+    (must "pf rrn" (xf/xf-residual-rmsnorm-fwd! sess (xf/xf-at (pbuf-tout pb) od) (xf/xf-at (pbuf-x pb) od)
+                                                 nil (layerw-norm2 lw)
+                                                 (xf/xf-at (pbuf-x pb) od) (xf/xf-at (pbuf-h pb) od)
+                                                 nil csz d 0.00001))
+    (must "pf gu" (xf/xf-gemm! sess (xf/xf-at (pbuf-h pb) od) (layerw-wgu lw) (xf/xf-at (pbuf-ff pb) of2)
+                                1 csz (fx* 2 ff) d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+    (must "pf swi" (xf/xf-swiglu-fwd! sess (xf/xf-at (pbuf-ff pb) of2) (xf/xf-at (pbuf-ff pb) (fx+ of2 ff))
+                                       (xf/xf-at (pbuf-ffo pb) of1) csz ff (fx* 2 ff)))
+    (must "pf dn" (xf/xf-gemm! sess (xf/xf-at (pbuf-ffo pb) of1) (layerw-wdn lw) (xf/xf-at (pbuf-tout pb) od)
+                                1 csz d ff nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+    t))
+
+;; Runs chunked 1 MiB AR on comm stream (overlapped when cap-p is true, else on stream 0).
+(def- pf-comm-ar! ((sess rt/RtSession) (ov OvCtx) (pg i64) (seq i64) (h i64)
+                   (off i64) (n i64) (wait-e i64) (done-e i64) (cap-p bool)) -> i64 (!io !net !try)
+  (if cap-p
+    (let ((cm (ovctx-comm ov)))
+      (cap-set! sess cm)
+      (st-wait! sess cm wait-e)
+      (ts-cap! sess (ovctx-ts-cap ov))
+      (ar-slice! sess pg seq h off n)
+      (ts-cap! sess 0)
+      (ev-rec! sess done-e cm)
+      (cap-set! sess 0)
+      (fx+ seq 1))
+    (progn (ar-slice! sess pg seq h off n) (fx+ seq 1))))
+
+;; Interleaves Wo+AR1 and MLP+AR2 across chunks c..k-1 for one prefill layer.
+(def- pf-ov-chunks! ((sess rt/RtSession) (ov OvCtx) (pb PBuf) (lw LayerW) (pg i64) (seq i64)
+                     (c i64) (k i64) (csz i64) (cap-p bool)) -> i64 (!io !net !try)
+  (if (fx>= c k)
+    (let* ((last (fx- k 1))
+           (em (if (fx= (fxand last 1) 0) (ovctx-em0 ov) (ovctx-em1 ov)))
+           (off (fx* (fx* last csz) (tp-d))))
+      (if cap-p (st-wait! sess 0 (nth last (ovctx-ear1 ov))) nil)
+      (pf-mlp-chunk! sess pb lw last csz)
+      (if cap-p (ev-rec! sess em 0) nil)
+      (pf-comm-ar! sess ov pg seq (pbuf-tout pb) off (fx* csz (tp-d)) em (nth last (ovctx-ear2 ov)) cap-p))
+    (let* ((ec (if (fx= (fxand c 1) 0) (ovctx-ec0 ov) (ovctx-ec1 ov)))
+           (off (fx* (fx* c csz) (tp-d))))
+      (pf-wo-chunk! sess pb lw c csz)
+      (if cap-p (ev-rec! sess ec 0) nil)
+      (let ((s1 (pf-comm-ar! sess ov pg seq (pbuf-tout pb) off (fx* csz (tp-d)) ec (nth c (ovctx-ear1 ov)) cap-p)))
+        (if (fx= c 0)
+          (pf-ov-chunks! sess ov pb lw pg s1 (fx+ c 1) k csz cap-p)
+          (let* ((prev (fx- c 1))
+                 (em (if (fx= (fxand prev 1) 0) (ovctx-em0 ov) (ovctx-em1 ov)))
+                 (poff (fx* (fx* prev csz) (tp-d))))
+            (if cap-p (st-wait! sess 0 (nth prev (ovctx-ear1 ov))) nil)
+            (pf-mlp-chunk! sess pb lw prev csz)
+            (if cap-p (ev-rec! sess em 0) nil)
+            (let ((s2 (pf-comm-ar! sess ov pg s1 (pbuf-tout pb) poff (fx* csz (tp-d))
+                                   em (nth prev (ovctx-ear2 ov)) cap-p)))
+              (pf-ov-chunks! sess ov pb lw pg s2 (fx+ c 1) k csz cap-p))))))))
+
+;; Runs RRN2 + next-layer QKV/RoPE for chunks c..k-1 as each chunk's AR2 completes.
+(def- pf-ov-tail! ((sess rt/RtSession) (ov OvCtx) (m ModelSt) (pb PBuf) (next-norm i64) (next-lw any)
+                   (c i64) (k i64) (csz i64) (cap-p bool)) -> bool (!io !net !try)
+  (if (fx>= c k) t
+    (let* ((d (tp-d)) (row0 (fx* c csz)) (od (fx* row0 d)))
+      (if cap-p (st-wait! sess 0 (nth c (ovctx-ear2 ov))) nil)
+      (must "pf rrn2" (xf/xf-residual-rmsnorm-fwd! sess (xf/xf-at (pbuf-tout pb) od) (xf/xf-at (pbuf-x pb) od)
+                                                    nil next-norm
+                                                    (xf/xf-at (pbuf-x pb) od) (xf/xf-at (pbuf-h pb) od)
+                                                    nil csz d 0.00001))
+      (if (not (null next-lw)) (pf-qkv-rope-chunk! sess m pb next-lw row0 csz) nil)
+      (pf-ov-tail! sess ov m pb next-norm next-lw (fx+ c 1) k csz cap-p))))
+
+;; Runs all 80 prefill layers with Tensor-Core FA2 and 2-stream 1 MiB two-shot overlap.
+(def- prefill-ov-layers! ((sess rt/RtSession) (ov OvCtx) (m ModelSt) (pb PBuf) (sl i64) (csz i64)
+                          (pg i64) (seq i64) (ls (list LayerW)) (cap-p bool)) -> i64 (!io !net !try)
   (if (null ls) seq
     (let* ((lw (car ls)) (rest (cdr ls))
-           (nn (if (null rest) (modelst-fnorm m) (layerw-norm1 (car rest))))
-           (seq2 (prefill-layer! sess m pb lw sl pg seq nn)))
-      (prefill-all-layers! sess m pb sl pg seq2 rest))))
+           (hq (tp-hq)) (hkv (tp-hkv)) (dh (tp-dh)) (k (fx/ sl csz))
+           (next-lw (if (null rest) nil (car rest)))
+           (nn (if (null rest) (modelst-fnorm m) (layerw-norm1 (car rest)))))
+      ;; Tensor-Core FlashAttention-2 BF16 BSHD over full sequence
+      (must "pf fa2" (rt/rt-rpc sess (cat "FLASH_ATTN_TRAIN_FWD " (str (pbuf-q pb)) " " (str (pbuf-k pb))
+        " " (str (pbuf-v pb)) " " (str (pbuf-att pb)) " " (str (pbuf-lse pb)) " " (str (pbuf-norm pb))
+        " 1 " (str hq) " " (str hkv) " " (str sl) " " (str sl) " " (str dh)
+        " " (str (f64/ 1.0 (f64sqrt (f64 dh)))) " 1 bshd")))
+      (let ((seq2 (pf-ov-chunks! sess ov pb lw pg seq 0 k csz cap-p)))
+        (pf-ov-tail! sess ov m pb nn next-lw 0 k csz cap-p)
+        (prefill-ov-layers! sess ov m pb sl csz pg seq2 rest cap-p)))))
 
-;; Full prefill forward pass: embed -> 80 layers -> GEMM head on last token.
-(def- prefill-fwd! ((sess rt/RtSession) (m ModelSt) (pb PBuf) (sl i64) (pg i64) (seq i64))
-  -> i64 (!io !net !try)
-  (let ((d (tp-d)) (ls (modelst-layers m)))
-    ;; Rank-masked vocab-sharded embedding: only rank 0 owns tokens 1..S
+;; Runs chunked 1 MiB embedding AllReduce across chunks c..k-1.
+(def- pf-emb-ar! ((sess rt/RtSession) (pb PBuf) (pg i64) (seq i64) (c i64) (k i64) (csz i64)) -> i64 (!io !net !try)
+  (if (fx>= c k) seq
+    (let ((off (fx* (fx* c csz) (tp-d))))
+      (ar-slice! sess pg seq (pbuf-x pb) off (fx* csz (tp-d)))
+      (pf-emb-ar! sess pb pg (fx+ seq 1) (fx+ c 1) k csz))))
+
+;; Full prefill forward pass: embed -> 80 overlapped layers -> LM head + argmax.
+(def- prefill-fwd! ((sess rt/RtSession) (ov OvCtx) (m ModelSt) (pb PBuf) (sl i64)
+                    (pg i64) (seq i64) (cap-p bool)) -> i64 (!io !net !try)
+  (let* ((d (tp-d)) (ls (modelst-layers m)) (csz 64) (k (fx/ sl csz)))
     (if (fx= (modelst-rank m) 0)
       (must "pf emb" (xf/xf-embed-fwd-v! sess (modelst-emb m) (pbuf-toks pb) nil
                                           (pbuf-x pb) sl d sl sl nil (tp-v) 0))
       (must "pf zero" (xf/xf-zero! sess (pbuf-x pb) (fx* sl d))))
-    (must "pf ar-emb" (rt/rt-dist-allreduce-into sess pg seq "sum" (pbuf-x pb) (pbuf-x pb)))
-    (must "pf rms0" (xf/xf-rmsnorm-fwd! sess (pbuf-x pb) (layerw-norm1 (car ls))
-                                         (pbuf-h pb) nil sl d 0.00001))
-    (let ((seq2 (prefill-all-layers! sess m pb sl pg (fx+ seq 1) ls)))
-      ;; LM head on last token [1, D] -> logits [1, V_local] -> argmax
-      (must "pf head" (xf/xf-gemm! sess (xf/xf-at (pbuf-h pb) (fx* (fx- sl 1) d))
-                                    (modelst-head m) (pbuf-logits pb)
-                                    1 1 (tp-v) d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
-      (must "pf argmax" (xf/xf-argmax! sess (pbuf-logits pb) (pbuf-out-ids pb) 1 (tp-v) 1 nil 0))
-      seq2)))
+    (let ((seq1 (pf-emb-ar! sess pb pg seq 0 k csz)))
+      (must "pf rms0" (xf/xf-rmsnorm-fwd! sess (pbuf-x pb) (layerw-norm1 (car ls))
+                                           (pbuf-h pb) nil sl d 0.00001))
+      (pf-qkv-rope-chunk! sess m pb (car ls) 0 sl)
+      (if cap-p (progn (ev-rec! sess (ovctx-efork ov) 0)
+                       (st-wait! sess (ovctx-comm ov) (ovctx-efork ov))) nil)
+      (let ((seq2 (prefill-ov-layers! sess ov m pb sl csz pg seq1 ls cap-p)))
+        (must "pf head" (xf/xf-gemm! sess (xf/xf-at (pbuf-h pb) (fx* (fx- sl 1) d))
+                                      (modelst-head m) (pbuf-logits pb)
+                                      1 1 (tp-v) d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+        (must "pf argmax" (xf/xf-argmax! sess (pbuf-logits pb) (pbuf-out-ids pb) 1 (tp-v) 1 nil 0))
+        seq2))))
 
 ;; ---------------------------------------------------------------------------
 ;; Decode Forward Pass (single-step, BF16, paged KV + TP AllReduce)
@@ -335,27 +465,20 @@
   -> i64 (!io !net !try)
   (let* ((d (tp-d)) (hq (tp-hq)) (hkv (tp-hkv)) (dh (tp-dh)) (ff (tp-ff)) (qw (tp-qkv))
          (ms (dbuf-max-seq db)))
-    ;; QKV linear
     (must "dc qkv" (xf/xf-gemm! sess (dbuf-h db) (layerw-wqkv lw) (dbuf-qkv db)
                                  1 bsz qw d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
-    ;; KV append: fused RoPE Q/K + write K/V into cache at positions (matching PyTorch k_mem/v_mem copy)
     (must "dc kv-append" (xf/xf-kv-append! sess (dbuf-qkv db) nil (dbuf-q db) kc vc
                                             (modelst-rope-cos m) (modelst-rope-sin m)
                                             (dbuf-pos db) bsz 1 hq hkv dh ms qw t))
-    ;; Decode attention: FLASH_ATTN_FWD BHSD Sq=1 causal=0 over full KV cache
     (must "dc flash" (rt/rt-rpc sess (cat "FLASH_ATTN_FWD "
       (str (dbuf-q db)) " " (str kc) " " (str vc) " " (str (dbuf-att db))
       " " (str (dbuf-lse db)) " 0 " (str bsz) " " (str hq) " " (str hkv)
-      " 1 " (str ms) " " (str dh) " " (str (f64/ 1.0 (f64sqrt (f64 dh))))
-      " 0")))
-    ;; Wo linear -> AllReduce
+      " 1 " (str ms) " " (str dh) " " (str (f64/ 1.0 (f64sqrt (f64 dh)))) " 0")))
     (must "dc wo" (xf/xf-gemm! sess (dbuf-att db) (layerw-wo lw) (dbuf-tout db)
                                 1 bsz d (tp-wo-in) nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
     (must "dc ar1" (rt/rt-dist-allreduce-into sess pg seq "sum" (dbuf-tout db) (dbuf-tout db)))
-    ;; Residual + RMSNorm
     (must "dc rrn" (xf/xf-residual-rmsnorm-fwd! sess (dbuf-tout db) (dbuf-x db) nil (layerw-norm2 lw)
                                                  (dbuf-x db) (dbuf-h db) nil bsz d 0.00001))
-    ;; GateUp -> SwiGLU -> Down -> AllReduce
     (must "dc gu" (xf/xf-gemm! sess (dbuf-h db) (layerw-wgu lw) (dbuf-ff db)
                                 1 bsz (fx* 2 ff) d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
     (must "dc swi" (xf/xf-swiglu-fwd! sess (xf/xf-at (dbuf-ff db) 0) (xf/xf-at (dbuf-ff db) ff)
@@ -363,7 +486,6 @@
     (must "dc dn" (xf/xf-gemm! sess (dbuf-ffo db) (layerw-wdn lw) (dbuf-tout db)
                                 1 bsz d ff nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
     (must "dc ar2" (rt/rt-dist-allreduce-into sess pg (fx+ seq 1) "sum" (dbuf-tout db) (dbuf-tout db)))
-    ;; Residual + RMSNorm for next layer
     (must "dc rrn2" (xf/xf-residual-rmsnorm-fwd! sess (dbuf-tout db) (dbuf-x db) nil next-norm
                                                   (dbuf-x db) (dbuf-h db) nil bsz d 0.00001))
     (fx+ seq 2)))
@@ -383,7 +505,6 @@
 (def- decode-fwd! ((sess rt/RtSession) (m ModelSt) (db DBuf) (bsz i64) (pg i64) (seq i64))
   -> i64 (!io !net !try)
   (let ((d (tp-d)) (ls (modelst-layers m)))
-    ;; Rank-masked vocab-sharded embedding: only rank 0 owns tokens 1..B
     (if (fx= (modelst-rank m) 0)
       (must "dc emb" (xf/xf-embed-fwd-v! sess (modelst-emb m) (dbuf-toks db) nil
                                           (dbuf-x db) bsz d 1 1 nil (tp-v) 0))
@@ -392,7 +513,6 @@
     (must "dc rms0" (xf/xf-rmsnorm-fwd! sess (dbuf-x db) (layerw-norm1 (car ls))
                                          (dbuf-h db) nil bsz d 0.00001))
     (let ((seq2 (decode-all-layers! sess m db bsz pg (fx+ seq 1) ls (dbuf-k-cache db) (dbuf-v-cache db))))
-      ;; Final RMSNorm + LM head GEMM on all B rows + argmax
       (must "dc head" (xf/xf-gemm! sess (dbuf-h db) (modelst-head m) (dbuf-logits db)
                                     1 bsz (tp-v) (tp-d) nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
       (must "dc argmax" (xf/xf-argmax! sess (dbuf-logits db) (dbuf-out-ids db) bsz (tp-v) 1 nil 0))
@@ -417,49 +537,167 @@
   (let ((raw (get (must "info" (rt/rt-info sess)) "last_batch_ms")))
     (if (null raw) 0.0 (f64 raw))))
 
-;; Benchmarks prefill with CUDA Graph capture, returns GPU ms.
-(def- bench-prefill! ((sess rt/RtSession) (m ModelSt) (sl i64) (pg i64)
+;; Runs attention compute (optional prev-RRN + QKV + KV-append + FA + Wo) for one decode half.
+(def- dec-ov-attn! ((sess rt/RtSession) (m ModelSt) (db DBuf) (lw LayerW)
+                    (hb i64) (kc i64) (vc i64) (first-p bool)) -> bool (!io !net !try)
+  (let ((d (tp-d)) (hq (tp-hq)) (hkv (tp-hkv)) (dh (tp-dh)) (qw (tp-qkv)) (ms (dbuf-max-seq db)))
+    (if first-p nil
+      (must "ov rrn0" (xf/xf-residual-rmsnorm-fwd! sess (dbuf-tout db) (dbuf-x db) nil (layerw-norm1 lw)
+                                                    (dbuf-x db) (dbuf-h db) nil hb d 0.00001)))
+    (must "ov qkv" (xf/xf-gemm! sess (dbuf-h db) (layerw-wqkv lw) (dbuf-qkv db)
+                                 1 hb qw d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+    (must "ov kv" (xf/xf-kv-append! sess (dbuf-qkv db) nil (dbuf-q db) kc vc
+                                     (modelst-rope-cos m) (modelst-rope-sin m)
+                                     (dbuf-pos db) hb 1 hq hkv dh ms qw t))
+    (must "ov fa" (rt/rt-rpc sess (cat "FLASH_ATTN_FWD " (str (dbuf-q db)) " " (str kc) " " (str vc)
+      " " (str (dbuf-att db)) " " (str (dbuf-lse db)) " 0 " (str hb) " " (str hq) " " (str hkv)
+      " 1 " (str ms) " " (str dh) " " (str (f64/ 1.0 (f64sqrt (f64 dh)))) " 0")))
+    (must "ov wo" (xf/xf-gemm! sess (dbuf-att db) (layerw-wo lw) (dbuf-tout db)
+                                1 hb d (tp-wo-in) nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+    t))
+
+;; Runs FFN compute (RRN + GateUp + SwiGLU + Down) for one decode half.
+(def- dec-ov-ffn! ((sess rt/RtSession) (db DBuf) (lw LayerW) (hb i64)) -> bool (!io !net !try)
+  (let ((d (tp-d)) (ff (tp-ff)))
+    (must "ov rrn" (xf/xf-residual-rmsnorm-fwd! sess (dbuf-tout db) (dbuf-x db) nil (layerw-norm2 lw)
+                                                 (dbuf-x db) (dbuf-h db) nil hb d 0.00001))
+    (must "ov gu" (xf/xf-gemm! sess (dbuf-h db) (layerw-wgu lw) (dbuf-ff db)
+                                1 hb (fx* 2 ff) d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+    (must "ov swi" (xf/xf-swiglu-fwd! sess (xf/xf-at (dbuf-ff db) 0) (xf/xf-at (dbuf-ff db) ff)
+                                       (dbuf-ffo db) hb ff (fx* 2 ff)))
+    (must "ov dn" (xf/xf-gemm! sess (dbuf-ffo db) (layerw-wdn lw) (dbuf-tout db)
+                                1 hb d ff nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+    t))
+
+;; Enqueues one half's full-buffer AllReduce on comm stream (or stream 0 when eager).
+(def- dec-ov-ar! ((sess rt/RtSession) (ov OvCtx) (pg i64) (seq i64) (h i64)
+                  (ec i64) (ear i64) (cap-p bool)) -> i64 (!io !net !try)
+  (if cap-p
+    (let ((cm (ovctx-comm ov)))
+      (ev-rec! sess ec 0)
+      (cap-set! sess cm)
+      (st-wait! sess cm ec)
+      (ts-cap! sess (ovctx-ts-cap ov))
+      (must "ov ar" (rt/rt-dist-allreduce-into sess pg seq "sum" h h))
+      (ts-cap! sess 0)
+      (ev-rec! sess ear cm)
+      (cap-set! sess 0)
+      (fx+ seq 1))
+    (progn (must "ov ar" (rt/rt-dist-allreduce-into sess pg seq "sum" h h)) (fx+ seq 1))))
+
+;; Runs all 80 decode layers ping-ponging halves db0 and db1 across stream 0 and comm stream.
+(def- dec-ov-layers! ((sess rt/RtSession) (ov OvCtx) (m ModelSt) (db0 DBuf) (db1 DBuf) (hb i64)
+                      (pg i64) (seq i64) (ls (list LayerW)) (kc0 (list i64)) (vc0 (list i64))
+                      (kc1 (list i64)) (vc1 (list i64)) (first-p bool) (cap-p bool)) -> i64 (!io !net !try)
+  (if (null ls) seq
+    (let ((lw (car ls)) (ear0 (nth 0 (ovctx-ear1 ov))) (ear1 (nth 1 (ovctx-ear1 ov))))
+      ;; Phase 0: Attention (half 0 then half 1)
+      (if (and cap-p (not first-p)) (st-wait! sess 0 ear0) nil)
+      (dec-ov-attn! sess m db0 lw hb (car kc0) (car vc0) first-p)
+      (let ((s1 (dec-ov-ar! sess ov pg seq (dbuf-tout db0) (ovctx-ec0 ov) ear0 cap-p)))
+        (if (and cap-p (not first-p)) (st-wait! sess 0 ear1) nil)
+        (dec-ov-attn! sess m db1 lw hb (car kc1) (car vc1) first-p)
+        (let ((s2 (dec-ov-ar! sess ov pg s1 (dbuf-tout db1) (ovctx-ec1 ov) ear1 cap-p)))
+          ;; Phase 1: FFN (half 0 then half 1)
+          (if cap-p (st-wait! sess 0 ear0) nil)
+          (dec-ov-ffn! sess db0 lw hb)
+          (let ((s3 (dec-ov-ar! sess ov pg s2 (dbuf-tout db0) (ovctx-em0 ov) ear0 cap-p)))
+            (if cap-p (st-wait! sess 0 ear1) nil)
+            (dec-ov-ffn! sess db1 lw hb)
+            (let ((s4 (dec-ov-ar! sess ov pg s3 (dbuf-tout db1) (ovctx-em1 ov) ear1 cap-p)))
+              (dec-ov-layers! sess ov m db0 db1 hb pg s4 (cdr ls)
+                              (cdr kc0) (cdr vc0) (cdr kc1) (cdr vc1) nil cap-p))))))))
+
+;; Runs embed + AR + RMSNorm0 on one decode half.
+(def- dec-ov-emb! ((sess rt/RtSession) (m ModelSt) (db DBuf) (hb i64) (pg i64) (seq i64)) -> i64 (!io !net !try)
+  (let ((d (tp-d)) (ls (modelst-layers m)))
+    (if (fx= (modelst-rank m) 0)
+      (must "ov emb" (xf/xf-embed-fwd-v! sess (modelst-emb m) (dbuf-toks db) nil
+                                          (dbuf-x db) hb d 1 1 nil (tp-v) 0))
+      (must "ov zero" (xf/xf-zero! sess (dbuf-x db) (fx* hb d))))
+    (must "ov ar-e" (rt/rt-dist-allreduce-into sess pg seq "sum" (dbuf-x db) (dbuf-x db)))
+    (must "ov rms0" (xf/xf-rmsnorm-fwd! sess (dbuf-x db) (layerw-norm1 (car ls))
+                                         (dbuf-h db) nil hb d 0.00001))
+    (fx+ seq 1)))
+
+;; Runs final RRN + LM head + argmax on one decode half.
+(def- dec-ov-head! ((sess rt/RtSession) (m ModelSt) (db DBuf) (hb i64)) -> bool (!io !net !try)
+  (must "ov rrn-f" (xf/xf-residual-rmsnorm-fwd! sess (dbuf-tout db) (dbuf-x db) nil (modelst-fnorm m)
+                                                 (dbuf-x db) (dbuf-h db) nil hb (tp-d) 0.00001))
+  (must "ov head" (xf/xf-gemm! sess (dbuf-h db) (modelst-head m) (dbuf-logits db)
+                                1 hb (tp-v) (tp-d) nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+  (must "ov argmax" (xf/xf-argmax! sess (dbuf-logits db) (dbuf-out-ids db) hb (tp-v) 1 nil 0))
+  t)
+
+;; Full overlapped micro-batched decode step (mb=2) across db0 and db1.
+(def- decode-ov-fwd! ((sess rt/RtSession) (ov OvCtx) (m ModelSt) (db0 DBuf) (db1 DBuf) (hb i64)
+                      (pg i64) (seq i64) (cap-p bool)) -> i64 (!io !net !try)
+  (let* ((s1 (dec-ov-emb! sess m db0 hb pg seq))
+         (s2 (dec-ov-emb! sess m db1 hb pg s1)))
+    (if cap-p (progn (ev-rec! sess (ovctx-efork ov) 0)
+                     (st-wait! sess (ovctx-comm ov) (ovctx-efork ov))) nil)
+    (let ((s3 (dec-ov-layers! sess ov m db0 db1 hb pg s2 (modelst-layers m)
+                              (dbuf-k-cache db0) (dbuf-v-cache db0)
+                              (dbuf-k-cache db1) (dbuf-v-cache db1) t cap-p)))
+      (if cap-p (progn (st-wait! sess 0 (nth 0 (ovctx-ear1 ov)))
+                       (st-wait! sess 0 (nth 1 (ovctx-ear1 ov)))) nil)
+      (dec-ov-head! sess m db0 hb)
+      (dec-ov-head! sess m db1 hb)
+      s3)))
+
+;; Benchmarks prefill with 2-stream overlapped CUDA Graph capture, returns GPU ms.
+(def- bench-prefill! ((sess rt/RtSession) (ov OvCtx) (m ModelSt) (sl i64) (pg i64)
                       (iters i64) (warmup i64)) -> f64 (!io !fs !net !try)
   (let* ((pb (alloc-pbuf! sess sl))
          (seq0 1000)
-         ;; Eager warmup
-         (_ws (prefill-fwd! sess m pb sl pg seq0))
+         (_ws (prefill-fwd! sess ov m pb sl pg seq0 nil))
          (_sy (must "sync-pf-w" (rt/rt-sync sess)))
-         ;; CUDA Graph capture
-         (seq1 (fx+ seq0 200))
+         (seq1 (fx+ seq0 2000))
          (_cb (must "cg-begin-pf" (cg/cg-begin! sess)))
-         (_ce (prefill-fwd! sess m pb sl pg seq1))
+         (_ce (prefill-fwd! sess ov m pb sl pg seq1 t))
          (gid (must "cg-end-pf" (cg/cg-end! sess)))
-         ;; Warm replays
          (_wr (must "cg-warm-pf" (cg/cg-run! sess gid t warmup)))
-         ;; Timed replays
          (_tr (must "cg-run-pf" (cg/cg-run! sess gid t iters)))
          (ms (last-batch-ms! sess)))
     (must "cg-free-pf" (cg/cg-free! sess gid))
     (free-pbuf! sess pb)
     ms))
 
-;; Benchmarks decode with CUDA Graph capture. Returns GPU ms/step.
-(def- bench-decode! ((sess rt/RtSession) (m ModelSt) (bsz i64) (ctx i64)
+;; Benchmarks decode with CUDA Graph capture (mb=2 2-stream overlap for B >= 16). Returns GPU ms/step.
+(def- bench-decode! ((sess rt/RtSession) (ov OvCtx) (m ModelSt) (bsz i64) (ctx i64)
                      (pg i64) (steps i64) (warmup i64)) -> f64 (!io !fs !net !try)
-  (let* ((db (alloc-dbuf! sess bsz ctx))
-         (seq0 2000)
-         ;; Eager warmup
-         (_ws (decode-fwd! sess m db bsz pg seq0))
-         (_sy (must "sync-dc-w" (rt/rt-sync sess)))
-         ;; CUDA Graph capture
-         (seq1 (fx+ seq0 200))
-         (_cb (must "cg-begin-dc" (cg/cg-begin! sess)))
-         (_ce (decode-fwd! sess m db bsz pg seq1))
-         (gid (must "cg-end-dc" (cg/cg-end! sess)))
-         ;; Warm replays
-         (_wr (must "cg-warm-dc" (cg/cg-run! sess gid t warmup)))
-         ;; Timed replays
-         (_tr (must "cg-run-dc" (cg/cg-run! sess gid t steps)))
-         (ms (last-batch-ms! sess)))
-    (must "cg-free-dc" (cg/cg-free! sess gid))
-    (free-dbuf! sess db)
-    ms))
+  (if (fx>= bsz 16)
+    (let* ((hb (fx/ bsz 2))
+           (db0 (alloc-dbuf! sess hb ctx))
+           (db1 (alloc-dbuf! sess hb ctx))
+           (seq0 2000)
+           (_ws (decode-ov-fwd! sess ov m db0 db1 hb pg seq0 nil))
+           (_sy (must "sync-dc-w" (rt/rt-sync sess)))
+           (seq1 (fx+ seq0 1000))
+           (_cb (must "cg-begin-dc" (cg/cg-begin! sess)))
+           (_ce (decode-ov-fwd! sess ov m db0 db1 hb pg seq1 t))
+           (gid (must "cg-end-dc" (cg/cg-end! sess)))
+           (_wr (must "cg-warm-dc" (cg/cg-run! sess gid t warmup)))
+           (_tr (must "cg-run-dc" (cg/cg-run! sess gid t steps)))
+           (ms (last-batch-ms! sess)))
+      (must "cg-free-dc" (cg/cg-free! sess gid))
+      (free-dbuf! sess db0)
+      (free-dbuf! sess db1)
+      ms)
+    (let* ((db (alloc-dbuf! sess bsz ctx))
+           (seq0 2000)
+           (_ws (decode-fwd! sess m db bsz pg seq0))
+           (_sy (must "sync-dc-w" (rt/rt-sync sess)))
+           (seq1 (fx+ seq0 200))
+           (_cb (must "cg-begin-dc" (cg/cg-begin! sess)))
+           (_ce (decode-fwd! sess m db bsz pg seq1))
+           (gid (must "cg-end-dc" (cg/cg-end! sess)))
+           (_wr (must "cg-warm-dc" (cg/cg-run! sess gid t warmup)))
+           (_tr (must "cg-run-dc" (cg/cg-run! sess gid t steps)))
+           (ms (last-batch-ms! sess)))
+      (must "cg-free-dc" (cg/cg-free! sess gid))
+      (free-dbuf! sess db)
+      ms)))
 
 ;; ---------------------------------------------------------------------------
 ;; JSON Output
@@ -473,16 +711,36 @@
          ",\"tokens_per_second\":" (f2 tok-s)
          ",\"reps_ms\":[" (f4 a) "," (f4 b) "," (f4 c) "]}")))
 
-;; Emits the full JSON string with all 5 cells.
+;; Parses an integer key=val field from a space-separated RPC reply.
+(def- parse-kv-i ((raw str) (prefix str) (defv i64)) -> i64
+  (parse-kv-go (s/split-ws raw) prefix defv))
+
+;; Tail helper scanning space-separated key=val tokens.
+(def- parse-kv-go ((xs (list str)) (prefix str) (defv i64)) -> i64
+  (cond ((null xs) defv)
+        ((s/starts-with (car xs) prefix)
+         (parse-i64 (sub (car xs) (len prefix) (len (car xs))) defv))
+        (t (parse-kv-go (cdr xs) prefix defv))))
+
+;; Formats numeric NCCL version (e.g. 22703) as "2.27.3".
+(def- fmt-nccl-ver ((v i64)) -> str
+  (if (fx<= v 0) "unknown"
+    (cat (str (fx/ v 10000)) "." (str (fx/ (fxmod v 10000) 100)) "." (str (fxmod v 100)))))
+
+;; Emits the full JSON string with all 5 cells and programmatic runtime provenance.
 (def- emit-json ((d1a f64) (d1b f64) (d1c f64) (d8a f64) (d8b f64) (d8c f64)
                 (d32a f64) (d32b f64) (d32c f64) (p128a f64) (p128b f64) (p128c f64)
-                (p512a f64) (p512b f64) (p512c f64) (steps i64) (warmup i64)) -> str
+                (p512a f64) (p512b f64) (p512c f64) (steps i64) (warmup i64)
+                (nccl-ver str) (shm-dis i64) (ah i64)) -> str
   (cat "{" (json-cell "decode_bf16_B1_S512" "ms_per_step" d1a d1b d1c 1)
        "," (json-cell "decode_bf16_B8_S512" "ms_per_step" d8a d8b d8c 8)
        "," (json-cell "decode_bf16_B32_S512" "ms_per_step" d32a d32b d32c 32)
        "," (json-cell "prefill_bf16_S128" "ttft_ms" p128a p128b p128c 128)
        "," (json-cell "prefill_bf16_S512" "ttft_ms" p512a p512b p512c 512)
-       ",\"steps\":" (str steps) ",\"warmup\":" (str warmup) "}"))
+       ",\"steps\":" (str steps) ",\"warmup\":" (str warmup)
+       ",\"_meta\":{\"alien_nccl_version\":\"" nccl-ver
+       "\",\"nccl_shm_disable\":" (str shm-dis)
+       ",\"active_handles\":" (str ah) "}}"))
 
 ;; ---------------------------------------------------------------------------
 ;; Worker (one GPU rank)
@@ -493,37 +751,46 @@
                     (steps i64) (warmup i64) (out-json str)) -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((sess (must "start" (rt/rt-start-device rt-bin "cuda" rank)))
          (_fa (must "fa" (rt/rt-rpc sess "FLASH_ATTN_PREPARE")))
+         (_l3 (must "l3" (rt/rt-rpc sess "L3_PREPARE")))
          (_di (must "dist" (rt/rt-dist-init sess 0 rank w "nccl" "127.0.0.1" port "70b_inf" 120000)))
-         ;; Enable graph-capturable NCCL collectives on pg 0
+         ;; Enable graph-capturable collectives + 1 MiB host two-shot channel on pg 0
          (_dg (must "dist-graph" (rt/rt-rpc sess "DIST_GRAPH_ENABLE 0 1")))
-         ;; One eager verified AllReduce to negotiate graph collectives
+         (_do (must "dist-os" (rt/rt-rpc sess "DIST_ONESHOT 0 1048576")))
+         ;; One eager verified AllReduce to negotiate graph collectives and two-shot channel
          (probe-h (must "probe" (rt/rt-fill sess "bf16" 64 1.0)))
          (_par (must "probe-ar" (rt/rt-dist-allreduce-into sess 0 999 "sum" probe-h probe-h)))
          (_psy (must "probe-sync" (rt/rt-sync sess)))
          (_pfr (rt/rt-free sess probe-h))
+         (ov (alloc-ov! sess 4))
          (max-seq 1024)
-         (m (alloc-model! sess max-seq rank)))
-    ;; Run all 5 cells with 3 reps each
-    (let* ((d1a (bench-decode! sess m 1 512 0 steps warmup))
-           (d1b (bench-decode! sess m 1 512 0 steps warmup))
-           (d1c (bench-decode! sess m 1 512 0 steps warmup))
-           (d1 (median3 d1a d1b d1c))
-           (d8a (bench-decode! sess m 8 512 0 steps warmup))
-           (d8b (bench-decode! sess m 8 512 0 steps warmup))
-           (d8c (bench-decode! sess m 8 512 0 steps warmup))
-           (d8 (median3 d8a d8b d8c))
-           (d32a (bench-decode! sess m 32 512 0 steps warmup))
-           (d32b (bench-decode! sess m 32 512 0 steps warmup))
-           (d32c (bench-decode! sess m 32 512 0 steps warmup))
-           (d32 (median3 d32a d32b d32c))
-           (p128a (bench-prefill! sess m 128 0 steps warmup))
-           (p128b (bench-prefill! sess m 128 0 steps warmup))
-           (p128c (bench-prefill! sess m 128 0 steps warmup))
-           (p128 (median3 p128a p128b p128c))
-           (p512a (bench-prefill! sess m 512 0 steps warmup))
-           (p512b (bench-prefill! sess m 512 0 steps warmup))
-           (p512c (bench-prefill! sess m 512 0 steps warmup))
-           (p512 (median3 p512a p512b p512c)))
+         (m (alloc-model! sess max-seq rank))
+         ;; Run all 5 cells with 3 reps each
+         (d1a (bench-decode! sess ov m 1 512 0 steps warmup))
+         (d1b (bench-decode! sess ov m 1 512 0 steps warmup))
+         (d1c (bench-decode! sess ov m 1 512 0 steps warmup))
+         (d1 (median3 d1a d1b d1c))
+         (d8a (bench-decode! sess ov m 8 512 0 steps warmup))
+         (d8b (bench-decode! sess ov m 8 512 0 steps warmup))
+         (d8c (bench-decode! sess ov m 8 512 0 steps warmup))
+         (d8 (median3 d8a d8b d8c))
+         (d32a (bench-decode! sess ov m 32 512 0 steps warmup))
+         (d32b (bench-decode! sess ov m 32 512 0 steps warmup))
+         (d32c (bench-decode! sess ov m 32 512 0 steps warmup))
+         (d32 (median3 d32a d32b d32c))
+         (p128a (bench-prefill! sess ov m 128 0 steps warmup))
+         (p128b (bench-prefill! sess ov m 128 0 steps warmup))
+         (p128c (bench-prefill! sess ov m 128 0 steps warmup))
+         (p128 (median3 p128a p128b p128c))
+         (p512a (bench-prefill! sess ov m 512 0 steps warmup))
+         (p512b (bench-prefill! sess ov m 512 0 steps warmup))
+         (p512c (bench-prefill! sess ov m 512 0 steps warmup))
+         (p512 (median3 p512a p512b p512c))
+         (pg-info (must "pg-info" (rt/rt-rpc sess "DIST_PG_INFO 0")))
+         (nccl-ver (fmt-nccl-ver (parse-kv-i pg-info "nccl_version=" 0)))
+         (shm-dis (parse-i64 (sh/getenv-or "NCCL_SHM_DISABLE" "0") 0)))
+    (free-model! sess m)
+    (free-ov! sess ov)
+    (let ((ah (active-handles! sess)))
       (if (fx= rank 0)
         (progn
           (print-err (cat "METRIC decode bf16 B=1 S_kv=512 ms=" (f4 d1) " tok_s=" (f2 (f64/ 1000.0 d1))))
@@ -534,11 +801,10 @@
           ;; Write JSON if --out-json specified
           (if (fx> (len out-json) 0)
             (sh/write-atomic out-json (emit-json d1a d1b d1c d8a d8b d8c d32a d32b d32c
-                                                 p128a p128b p128c p512a p512b p512c steps warmup) 420)
+                                                 p128a p128b p128c p512a p512b p512c steps warmup
+                                                 nccl-ver shm-dis ah) 420)
             nil))
-        nil))
-    (free-model! sess m)
-    (let ((ah (active-handles! sess)))
+        nil)
       (must "dist-free" (rt/rt-dist-destroy sess 0))
       (rt/rt-stop sess)
       (if (not (fx= ah 0))
@@ -550,17 +816,18 @@
 ;; Coordinator
 ;; ---------------------------------------------------------------------------
 
-;; Spawns W worker processes.
+;; Spawns W worker processes with NCCL_SHM_DISABLE=0 explicitly set in the child environment.
 (def- spawn-workers! ((self str) (rt-bin str) (w i64) (port str)
                       (steps str) (warmup str) (out-json str)
                       (r i64) (acc (list i64))) -> (list i64) (!exec)
   (if (fx>= r w) (reverse acc)
-    (spawn-workers! self rt-bin w port steps warmup out-json (fx+ r 1)
-      (cons (proc-spawn (list self "--call" "xa-cli-main" "--"
-                              "--role" "worker" "--rt" rt-bin
-                              "--rank" (str r) "--world" (str w)
-                              "--port" port "--steps" steps "--warmup" warmup
-                              "--out-json" out-json)) acc))))
+    (let ((shm-env (cat "NCCL_SHM_DISABLE=" (sh/getenv-or "ALIEN_BENCH_NCCL_SHM_DISABLE" "0"))))
+      (spawn-workers! self rt-bin w port steps warmup out-json (fx+ r 1)
+        (cons (proc-spawn (list "/usr/bin/env" shm-env self "--call" "xa-cli-main" "--"
+                                "--role" "worker" "--rt" rt-bin
+                                "--rank" (str r) "--world" (str w)
+                                "--port" port "--steps" steps "--warmup" warmup
+                                "--out-json" out-json)) acc)))))
 
 ;; Waits on all workers.
 (def- wait-all! ((pids (list i64))) -> bool (!exec)
