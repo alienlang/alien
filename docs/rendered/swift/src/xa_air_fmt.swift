@@ -2347,18 +2347,22 @@ func xaAirFmtFnExtraAttrs(_ xs: Any?, _ acc: Any?) -> Any? {
         return reverse(acc)
     } else {
         let x = xs.0
-        return xaAirFmtFnExtraAttrs(
-            xs.1,
-            (({
-                if stringp(x) {
-                    return xaAirSymRepr(x)
-                } else if (pairp(x) && x.0 == "wproof-body") {
-                    return xaAirWproofFmtBody(x)
-                } else {
-                    return xaStdFormatSexp(x)
-                }
-            }()), acc)
-        )
+        if x == "mod-local" {
+            return xaAirFmtFnExtraAttrs(xs.1, acc)
+        } else {
+            return xaAirFmtFnExtraAttrs(
+                xs.1,
+                (({
+                    if stringp(x) {
+                        return xaAirSymRepr(x)
+                    } else if (pairp(x) && x.0 == "wproof-body") {
+                        return xaAirWproofFmtBody(x)
+                    } else {
+                        return xaStdFormatSexp(x)
+                    }
+                }()), acc)
+            )
+        }
     }
 }
 

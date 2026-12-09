@@ -52,7 +52,8 @@ private func xavA64TcPlainLoadP(_ ins: [Any], _ toff: Int64) -> Bool {
 /// `xav-tier2-verify-mod` validates `M-IN` against the bound AIR-L signature and every caller's out-slot stores),
 /// or 0 otherwise.
 func xavT2FnInBytes(_ fent: Any?, _ lmod: Any?) -> Int64 {
-    if (lmod == nil || !(pairp(fent) && xavListLen(fent) == 7)) {
+    let rawLmod = xavA64CspRawLmod(lmod)
+    if (rawLmod == nil || !(pairp(fent) && xavListLen(fent) == 7)) {
         return 0
     } else {
         let t2 = xavT2FindSection(nth(6, fent))

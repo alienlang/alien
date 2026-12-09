@@ -523,6 +523,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   (void)(al_print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)"));
   (void)(al_print("  --compiler <path>   Compiler binary (default: next to this executable)"));
   (void)(al_print("  --legacy-dump       Accept historical -v1 MIR dump roots (reserved; no gate passes it)"));
+  (void)(al_print("  --strict-binding    Reject an AArch64 csp-v1 AIR binding the post-emission passes left inconsistent"));
   (void)(al_print("  --image <exe>       Verify linked x86-64 ELF against --air-file <dump> (rt-air-v1) or inspect layout with --x64-edge-table"));
   (void)(al_print("  --x64-edge-table    Print the x86-64 lowering edge table and check that every row is well formed"));
   (void)(al_print("  --verbose, -v       Print per-target verification details"));
@@ -758,6 +759,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       }
     } else if (al_equal(a, "--legacy-dump")) {
       return xav_parse_args_loop(rem, al_put(cfg, "legacy-dump", true));
+    } else if (al_equal(a, "--strict-binding")) {
+      return xav_parse_args_loop(rem, al_put(cfg, "strict-binding", true));
     } else if (al_equal(a, "--image")) {
       if (al_is_null(rem) || al_truthy(al_get(cfg, "image"))) {
         return std::pair<bool, AlVal>{nullptr, "expected one --image <exe>"};
@@ -1393,7 +1396,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       return xav_run_ct_mode(cfg, t0);
     } else if (!(al_is_null(al_get(cfg, "air-file")))) {
       const auto ap = al_get(cfg, "air-file");
-      const auto rt_tbls = xav_make_rt_tables_opts(al_get(cfg, "strict-unpriv"));
+      const auto rt0 = xav_make_rt_tables_opts(al_get(cfg, "strict-unpriv"));
+      const auto rt1 = al_if(al_truthy(al_get(cfg, "legacy-dump")), [&]() { return xav_a64_csp_legacy_tbls(rt0); }, [&]() { return rt0; });
+      const auto rt_tbls = al_if(al_truthy(al_get(cfg, "strict-binding")), [&]() { return xav_a64_csp_strict_tbls(rt1); }, [&]() { return rt1; });
       const auto [ok, msg, af, mf, mi] = xav_a64_verify_air_file_rt(ap, rt_tbls);
       if (al_truthy(ok)) {
         return xav_finish(

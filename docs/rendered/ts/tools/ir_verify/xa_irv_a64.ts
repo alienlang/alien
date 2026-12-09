@@ -6590,6 +6590,8 @@ export function xavA64VerifyFormRt(form: unknown, rtTbls: readonly unknown[]): [
     return [null, "malformed xa-air-a64-mir-dump root form", 0n, 0n, 0n];
   } else if (((nth(2n, form) === null) && (nth(3n, form) === null) && (nth(4n, form) === null))) {
     return [null, "empty xa-air-a64-mir-dump (no AIR or AArch64 MIR input)", 0n, 0n, 0n];
+  } else if ((al_equal(nth(1n, xavMirDumpRootOf(form, "a64")), 1n) && (!al_truthy(xavA64CspLegacyP(rtTbls))))) {
+    return [null, "-v1 xa-air-a64-mir-dump root requires --legacy-dump (use the versioned -v2 dump)", 0n, 0n, 0n];
   } else if ((!(xavMirDumpFormEvErr(form, "a64") === null))) {
     return [null, ("[" + nth(1n, form) + " A64-MIR] " + al_str(xavMirDumpFormEvErr(form, "a64"))), 0n, 0n, 0n];
   } else {
@@ -6633,7 +6635,7 @@ export function xavA64VerifyFormRt(form: unknown, rtTbls: readonly unknown[]): [
   }),
   new Map(),
   cfgs
-), 0n, 0n, lmod);
+), 0n, 0n, xavA64CspPrepForm(form, lmod, mirFns, rtTbls));
           if ((!al_truthy(okM))) {
             return [null, ("[" + mode + " A64-MIR] " + msgM), al_wrap((nfH + nfL)), mf, mi];
           } else {

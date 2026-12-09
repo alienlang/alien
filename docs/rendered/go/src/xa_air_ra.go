@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 275 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 276 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3699,14 +3699,25 @@ func xaAirRaXcMark(blocks any, i any, n any, mk any, acc any) any {
 	}
 }
 
-// `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on x86-64 targets that pin `r12`, or
-// `air-fn` itself when there are none, they hold more than two calls, or it has a handler, catch or arena region.
+// True for the targets whose cold-block calls become cold safepoints: x86-64 when `r12` is pinned (the no-heap-regs twin
+// descriptors unpin it) and AArch64, whose no-heap-regs exclusion is per call (xa-be-a64-mir-cold-call).
+func xaAirRaTgtColdCallsP(target any) any {
+	nm := xaAirRaTgtName(target)
+	return alOr(
+		alAnd(alEqual(nm, "x86-64"), func() any { return xaAirRaTgtIsPinnedP(target, "r12") }),
+		func() any {
+			return alEqual(nm, "aarch64")
+		},
+	)
+}
+
+// `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
+// (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than two calls, or it has a
+// handler, catch or arena region.
 func xaAirRaXcMarkExitCalls(airFn any, target any) any {
 	blocks := xaAirFnBlocks(airFn)
 	n := func() any { if vecp(blocks) { return alLen(blocks) }; return 0 }()
-	if ((n < 2) ||
-		(!(alEqual(xaAirRaTgtName(target), "x86-64"))) ||
-		(!(alTruthy(xaAirRaTgtIsPinnedP(target, "r12"))))) {
+	if ((n < 2) || (!alTruthy(xaAirRaTgtColdCallsP(target)))) {
 		return airFn
 	} else {
 		bi := xaAirRaXcBlocks(

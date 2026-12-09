@@ -4286,6 +4286,8 @@ func xavA64VerifyFormRt(_ form: Any?, _ rtTbls: [Any]) -> (Bool, String, Int64, 
         return (nil, "malformed xa-air-a64-mir-dump root form", 0, 0, 0)
     } else if ((nth(2, form)) == nil && (nth(3, form)) == nil && (nth(4, form)) == nil) {
         return (nil, "empty xa-air-a64-mir-dump (no AIR or AArch64 MIR input)", 0, 0, 0)
+    } else if (nth(1, xavMirDumpRootOf(form, "a64")) == 1 && !(xavA64CspLegacyP(rtTbls) != nil)) {
+        return (nil, "-v1 xa-air-a64-mir-dump root requires --legacy-dump (use the versioned -v2 dump)", 0, 0, 0)
     } else if (xavMirDumpFormEvErr(form, "a64")) != nil {
         return (nil, "[" + nth(1, form) + " A64-MIR] " + String(xavMirDumpFormEvErr(form, "a64")), 0, 0, 0)
     } else {
@@ -4337,7 +4339,7 @@ func xavA64VerifyFormRt(_ form: Any?, _ rtTbls: [Any]) -> (Bool, String, Int64, 
                         ),
                         0,
                         0,
-                        lmod
+                        xavA64CspPrepForm(form, lmod, mirFns, rtTbls)
                     )
                     if !(okM != nil) {
                         return (nil, "[" + mode + " A64-MIR] " + msgM, nfH + nfL, mf, mi)
