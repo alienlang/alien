@@ -732,6 +732,17 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
     - Selective dirty-page warm reset: **203.5 us** to banner, **221.2 us** to `ps`, **78.3 us** restore-only.
     - Full warm reset: **761.5 us**; cold KVM boot: **1.67 ms**.
   - **SMP + `virtio-net`:** **7/7** direct-call leaves beat GCC `-O3` (`0.933x` 31-round geomean; [SMP + Net guide](ALIEN-OS-SMP-NET.md), [`smp_net_results.json`](../bench/alien_os/smp_net_results.json), [`bench-os-smp-net.svg`](assets/bench-os-smp-net.svg)).
+  - **AlienNet (`-O2` native scalar roots, codec & T0/T1 footprint):**
+    - `os-net-zone-v4`: **8.12 ns** p50 (`13.94 ns` p99, target `< 10 ns`).
+    - `os-net-zone-v6`: **8.05 ns** p50 (`14.57 ns` p99, target `< 20 ns`).
+    - `os-net-tx-chunk-ok`: **20.10 ns** p50 (`28.70 ns` p99, target `< 30 ns`).
+    - `os-net-dial-allowed-core`: **40.94 ns** p50 (`66.60 ns` p99, target `< 60 ns` / `< 150 ns`).
+    - `os-net-url-parse`: **547.83 ns** p50 (`617.71 ns` p99).
+    - `os-net-policy-validate` (`aosn1_demo_t2h`): **2.46 us** p50 (`2.66 us` p99).
+    - `l2l3-eth-build-unpadded` + zero-padding (50 B to 60 B): **47.85 ns** p50 (`63.50 ns` p99).
+    - Footprint: `T0` **0 B** network code/data; `T1` **16 KiB A.6 static data design budget** (`16,384 B`, **0 B** crypto); full standalone `embedded_net_udp.o` `3,030.4 KiB` `.text` / `525.0 KiB` `.data+.bss` (including Alien runtime, broker, FS store, and demo).
+    - Reproduce: `./build/alien -O2 --lib-dir lib --file bench/alien_os/aliennet_bench.aln --bin /tmp/aliennet_bench_O2 && /tmp/aliennet_bench_O2 --write`.
+    - Source & runner: [`bench/alien_os/aliennet_bench.aln`](../bench/alien_os/aliennet_bench.aln), [`bench/alien_os/aliennet_results.json`](../bench/alien_os/aliennet_results.json).
   - **Formal proofs:** **215** public (`389` total) Init-only Lean 4.36.0 microkernel proofs ([Formal guide](ALIEN-OS-FORMAL.md)).
   - **Reports:**
     - IPC & KVM: [`bench/alien_os/README.md`](../bench/alien_os/README.md) ([`results.json`](../bench/alien_os/results.json)), [`bench/alien_os/kvm/README.md`](../bench/alien_os/kvm/README.md) ([`results.json`](../bench/alien_os/kvm/results.json)).
@@ -757,6 +768,10 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-den-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-den-2-light.svg"><img src="assets/bench/os-den-2-light.svg" alt="AlienOS: 1,000 Domains Live PSS Footprint" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-den-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-den-3-light.svg"><img src="assets/bench/os-den-3-light.svg" alt="AlienOS: 50k 4-Stage RPC Throughput" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-den-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-den-4-light.svg"><img src="assets/bench/os-den-4-light.svg" alt="AlienOS: 100-Domain Fault Storm Recovery" width="390"></picture>
+</p>
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench-aliennet-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench-aliennet-light.svg"><img src="assets/bench-aliennet-light.svg" alt="AlienNet Native -O2 Benchmarks" width="390"></picture>
 </p>
 
 #### Built-in Cryptography (`crypto`, PQC & Classical vs OpenSSL 3.5.9 & Go 1.27.3)
