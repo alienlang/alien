@@ -22,11 +22,35 @@
     nativeframerxout-udp-dgram
     NativeFenceOut make-nativefenceout nativefenceout-p
     nativefenceout-broker nativefenceout-ifc-fsm nativefenceout-tuple-tbl nativefenceout-link
+    NativeArpOut make-nativearpout nativearpout-p
+    nativearpout-hit nativearpout-rate-limited nativearpout-arp nativearpout-dst-hw nativearpout-req-frame
+    NativeDnsEntropyOut make-nativednsentropyout nativednsentropyout-p
+    nativednsentropyout-entropy nativednsentropyout-query-id nativednsentropyout-cand-ports
+    NativeCloseOut make-nativecloseout nativecloseout-p
+    nativecloseout-ok-close nativecloseout-ret-cid nativecloseout-broker nativecloseout-outcome
+    NativeRecvOut make-nativerecvout nativerecvout-p
+    nativerecvout-broker nativerecvout-outcome nativerecvout-bytes
+    NativePollOut make-nativepollout nativepollout-p
+    nativepollout-broker nativepollout-outcome
+    NativeBootLinkOut make-nativebootlinkout nativebootlinkout-p
+    nativebootlinkout-link nativebootlinkout-arp nativebootlinkout-icmp-rate
+    NativeResumeOut make-nativeresumeout nativeresumeout-p
+    nativeresumeout-ok nativeresumeout-code nativeresumeout-broker
+    nativeresumeout-ifc-fsm nativeresumeout-tuple-tbl nativeresumeout-epoch
+    nativeresumeout-arp nativeresumeout-link nativeresumeout-outcome
+    NativeTeardownLinkOut make-nativeteardownlinkout nativeteardownlinkout-p
+    nativeteardownlinkout-arp nativeteardownlinkout-link nativeteardownlinkout-outcome
     ;; Shared driver-neutral helpers
     native-core-check-sys-errors native-core-close-succeeded-p
     native-core-ipv4-str-to-bytes native-core-caller-from-op
     native-core-find-tuple-by-rec native-core-link-with-state
-    native-core-outcome-err-call
+    native-core-outcome-err-call native-core-boot-preflight native-core-build-link-facts
+    native-core-boot-init-link-arp-icmp native-core-open-scheme-gate
+    native-core-udp-payload-valid-p native-core-prepare-udp-tx-frame
+    native-core-arp-resolve-or-req native-core-draw-dns-entropy
+    native-core-add-tx-tuple native-core-complete-tx-tuple native-core-select-local-port
+    native-core-close-udp native-core-recv-udp native-core-poll-udp
+    native-core-post-teardown-link native-core-resume-publish-up
     ;; Driver-neutral RX frame dispatch, UDP matching, delivery, fence & T1 frame bridge
     native-core-dispatch-rx native-core-match-udp-conn
     native-core-deliver-udp-rx native-core-fence-ifc
@@ -82,6 +106,40 @@
     (ifc-fsm ifc/IfcLifecycle)
     (tuple-tbl ifc/TupleTable)
     (link l2/LinkFacts))
+
+  ;; Result of driver-neutral ARP lookup or rate-limited ARP request generation.
+  (struct NativeArpOut
+    (hit bool) (rate-limited bool) (arp l2/ArpCache) (dst-hw str) (req-frame str))
+
+  ;; Result of drawing DNS query ID and 16 candidate ephemeral ports from HW-HAL entropy.
+  (struct NativeDnsEntropyOut
+    (entropy ent/HalEntropyState) (query-id i64) (cand-ports (list i64)))
+
+  ;; Result of driver-neutral native UDP handle close and ownership verification.
+  (struct NativeCloseOut
+    (ok-close bool) (ret-cid i64) (broker cs/NetBrokerState) (outcome abi/NetOutcome))
+
+  ;; Result of driver-neutral native UDP recv.
+  (struct NativeRecvOut
+    (broker cs/NetBrokerState) (outcome abi/NetOutcome) (bytes str))
+
+  ;; Result of driver-neutral native UDP poll.
+  (struct NativePollOut
+    (broker cs/NetBrokerState) (outcome abi/NetOutcome))
+
+  ;; Initial driver-neutral L2/L3 link facts, ARP cache, and ICMP rate window at native boot.
+  (struct NativeBootLinkOut
+    (link l2/LinkFacts) (arp l2/ArpCache) (icmp-rate l2/RateWindow))
+
+  ;; Result of driver-neutral HW-HAL resume publish-up transition (Section 7.2).
+  (struct NativeResumeOut
+    (ok bool) (code str) (broker cs/NetBrokerState) (ifc-fsm ifc/IfcLifecycle)
+    (tuple-tbl ifc/TupleTable) (epoch i64) (arp l2/ArpCache)
+    (link l2/LinkFacts) (outcome abi/NetOutcome))
+
+  ;; Result of driver-neutral post-teardown ARP/LinkFacts/outcome finalization (Section 7.2).
+  (struct NativeTeardownLinkOut
+    (arp l2/ArpCache) (link l2/LinkFacts) (outcome abi/NetOutcome))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Shared Driver-Neutral Utilities
@@ -253,4 +311,176 @@
   ;; Sweep one broker CLOSING-RETIRE handle via os_net_core_v2.
   (def native-core-retire-sweep ((st cs/NetBrokerState) (handle i64)
                                  (physical-done bool)) -> cs/NetBrokerState
-    (corev2/net-retire-sweep st handle physical-done)))
+    (corev2/net-retire-sweep st handle physical-done))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Driver-Neutral Boot Preflight, ARP, Entropy, Tuple & Socket Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validate driver-neutral native loop boot invariants: os_sys codes, native backend,
+  ;; T1/T1-TLS profile rejection (v2 Section 1.1), unicast MAC, VMM/HAL flags, and test-entropy gate.
+  (def native-core-boot-preflight ((own-hw str) (is-native bool) (is-vmm bool) (is-hal bool)
+                                   (hw-hal-present bool) (is-t1 bool) (is-t1-tls bool)
+                                   (entropy ent/HalEntropyState)
+                                   (allow-test-entropy bool)) -> (res/Result bool str)
+    (cond
+      ((not (native-core-check-sys-errors)) (res/Err "ERR_STATE: sys_err_mismatch"))
+      ((not is-native) (res/Err "ERR_ARG: native_backend_required"))
+      (is-t1 (res/Err "ERR_ARG: native_loop_rejects_t1"))
+      (is-t1-tls (res/Err "ERR_ARG: native_loop_rejects_t1_tls"))
+      ((not (l2/l2l3-mac-unicast-p own-hw)) (res/Err "ERR_ARG: invalid_own_hw_addr"))
+      ((and is-vmm is-hal) (res/Err "ERR_RIGHTS: vmm_requires_virtio_backend"))
+      ((and is-vmm hw-hal-present) (res/Err "ERR_RIGHTS: vmm_hw_hal_conflict"))
+      ((and (fx= (ent/halentropystate-mode entropy) (ent/ENTROPY-MODE-TEST-INJECT))
+            (not allow-test-entropy))
+       (res/Err "ERR_RIGHTS: test_entropy_not_allowed"))
+      (t (res/Ok t))))
+
+  ;; Construct HAL or virtio LinkFacts for an initial UP native interface.
+  (def native-core-build-link-facts ((is-hal bool) (iid i64) (iep i64) (own-hw str)
+                                     (addr str) (plen i64) (mtu i64)) -> l2/LinkFacts
+    (if is-hal
+      (l2/make-linkfacts-hal iid iep t own-hw addr plen mtu)
+      (l2/make-linkfacts-virtio iid iep t own-hw addr plen mtu)))
+
+  ;; Fail closed on native UDP open whenever caller/broker/slot checks fail or scheme-bit != 32 (udp).
+  (def native-core-open-scheme-gate ((st cs/NetBrokerState) (caller cs/NetCaller)
+                                     (slot-id i64) (scheme-bit i64)) -> (res/Result bool str)
+    (cond
+      ((not (cs/net-principal-live-p st caller)) (res/Err "ERR_PRINCIPAL"))
+      ((core/net-quarantined-p st) (res/Err "ERR_STATE"))
+      ((or (not (has (cs/netbrokerstate-slots st) slot-id))
+           (not (cs/net-slot-usable-for-s0-p st caller (get (cs/netbrokerstate-slots st) slot-id))))
+       (res/Err "ERR_RIGHTS"))
+      ((not (fx= scheme-bit 32)) (res/Err "ERR_NOSYS"))
+      (t (res/Ok t))))
+
+  ;; True iff payload length is positive and fits within IPv4+UDP MTU payload bound (mtu - 28).
+  (def native-core-udp-payload-valid-p ((lk l2/LinkFacts) (payload str)) -> bool
+    (let ((n (len payload)))
+      (and (fx> n 0) (fx<= n (fx- (l2/linkfacts-mtu lk) 28)))))
+
+  ;; Resolve next-hop IP in ARP cache or emit a rate-limited ARP request frame on miss.
+  (def native-core-arp-resolve-or-req ((arp0 l2/ArpCache) (lk l2/LinkFacts)
+                                       (ip str) (now-ms i64)) -> NativeArpOut
+    (let* ((arp-r (l2/l2l3-arp-cache-lookup arp0 ip now-ms))
+           (arp1 (car arp-r)))
+      (match (cdr arp-r)
+        ((res/Some dst-hw) (make-nativearpout t nil arp1 dst-hw ""))
+        ((res/None)
+         (match (l2/l2l3-arp-try-request arp1 lk ip now-ms)
+           ((res/Err _) (make-nativearpout nil t arp1 "" ""))
+           ((res/Ok pair) (make-nativearpout nil nil (car pair) "" (cdr pair))))))))
+
+  ;; Draw random 16-bit DNS query ID and 16 candidate ephemeral ports from HW-HAL entropy.
+  (def native-core-draw-dns-entropy ((ent0 ent/HalEntropyState)) -> (res/Result NativeDnsEntropyOut str)
+    (match (ent/hal-entropy-draw-u16 ent0)
+      ((res/Err e) (res/Err e))
+      ((res/Ok id-pair)
+       (match (ent/hal-entropy-draw-candidate-ports (car id-pair) 16)
+         ((res/Err e) (res/Err e))
+         ((res/Ok ports-pair)
+          (res/Ok (make-nativednsentropyout (car ports-pair) (cdr id-pair) (cdr ports-pair))))))))
+
+  ;; Increment in-flight TX counter on the TupleEntry for (cid, nil) in ttm[iid]; returns (ttm2 . tok-id).
+  (def native-core-add-tx-tuple ((ttm (map i64 ifc/TupleTable)) (iid i64)
+                                 (cid i64)) -> (pair (map i64 ifc/TupleTable) i64)
+    (if (not (has ttm iid))
+      (cons ttm 0)
+      (let ((te-opt (native-core-find-tuple-by-rec (get ttm iid) cid nil)))
+        (if (null te-opt)
+          (cons ttm 0)
+          (let ((tok-id (ifc/tupleentry-token-id te-opt)))
+            (if (fx> tok-id 0)
+              (cons (put ttm iid (ifc/net-tuple-add-tx (get ttm iid) tok-id)) tok-id)
+              (cons ttm 0)))))))
+
+  ;; Return the local UDP port reserved for conn cid in ttm[iid], or fallback if absent.
+  (def native-core-select-local-port ((ttm (map i64 ifc/TupleTable)) (iid i64) (cid i64)
+                                      (fallback i64)) -> i64
+    (if (not (has ttm iid))
+      fallback
+      (let ((te-opt (native-core-find-tuple-by-rec (get ttm iid) cid nil)))
+        (if (null te-opt) fallback (ifc/tupleentry-local-port te-opt)))))
+
+  ;; Complete in-flight TX tuple token tok-id on ttm[iid] at now-ms.
+  (def native-core-complete-tx-tuple ((ttm (map i64 ifc/TupleTable)) (iid i64)
+                                      (tok-id i64) (now-ms i64)) -> (map i64 ifc/TupleTable)
+    (if (and (fx> tok-id 0) (has ttm iid))
+      (put ttm iid (native-core-tx-complete-tuple (get ttm iid) tok-id now-ms))
+      ttm))
+
+  ;; Close an owned native UDP handle via core/net-close and report confirmed conn-id to retire.
+  (def native-core-close-udp ((st0 cs/NetBrokerState) (caller cs/NetCaller)
+                              (handle i64) (handle-gen i64)) -> NativeCloseOut
+    (let* ((h-opt (cs/net-lookup-owned-handle st0 caller handle handle-gen))
+           (oid (if (null h-opt) 0 (cs/nethandleentry-op-id h-opt)))
+           (cid (if (and (not (null h-opt)) (fx> oid 0) (has (cs/netbrokerstate-ops st0) oid))
+                  (cs/oprecord-conn-id (get (cs/netbrokerstate-ops st0) oid))
+                  0))
+           (cr (core/net-close st0 caller handle handle-gen))
+           (ok-close (and (not (null h-opt)) (native-core-close-succeeded-p cr handle)))
+           (ret-cid (if (and ok-close (fx> cid 0)) cid 0)))
+      (make-nativecloseout ok-close ret-cid (cs/netcallresult-state cr) (cs/netcallresult-outcome cr))))
+
+  ;; Receive published UDP datagram bytes via core/net-recv.
+  (def native-core-recv-udp ((st0 cs/NetBrokerState) (caller cs/NetCaller)
+                             (handle i64) (handle-gen i64) (max-bytes i64)) -> NativeRecvOut
+    (let ((cr (core/net-recv st0 caller handle handle-gen max-bytes)))
+      (make-nativerecvout (cs/netcallresult-state cr) (cs/netcallresult-outcome cr)
+                          (cs/netcallresult-bytes cr))))
+
+  ;; Poll a native UDP handle via core/net-poll.
+  (def native-core-poll-udp ((st0 cs/NetBrokerState) (caller cs/NetCaller)
+                             (handle i64) (handle-gen i64)) -> NativePollOut
+    (let ((cr (core/net-poll st0 caller handle handle-gen)))
+      (make-nativepollout (cs/netcallresult-state cr) (cs/netcallresult-outcome cr))))
+
+  ;; Initialize driver-neutral LinkFacts, ARP cache, and ICMPv4 10/s rate window at boot.
+  (def native-core-boot-init-link-arp-icmp ((is-hal bool) (iid i64) (iep i64) (own-hw str)
+                                            (addr str) (plen i64) (mtu i64)
+                                            (now-ms i64)) -> NativeBootLinkOut
+    (make-nativebootlinkout
+      (native-core-build-link-facts is-hal iid iep own-hw addr plen mtu)
+      (l2/l2l3-arp-cache-new nil iep now-ms)
+      (l2/l2l3-rate-window-new now-ms (l2/ICMP-MAX-ECHO-PER-SEC))))
+
+  ;; Build an unpadded Ethernet+IPv4+UDP TX frame for a connected UDP conn and advance IP ID.
+  (def native-core-prepare-udp-tx-frame ((c cs/ConnRecord) (lports (map i64 i64)) (cid i64)
+                                         (dst-hw str) (lk l2/LinkFacts) (ip-id i64)
+                                         (payload str)) -> (res/Result (pair str i64) str)
+    (let ((lport (get-or lports cid 49152)))
+      (match (native-core-t1-build-udp-frame
+               dst-hw lk (cs/connrecord-src-addr c) (cs/connrecord-peer-literal c)
+               lport (cs/connrecord-peer-port c) ip-id payload)
+        ((res/Err e) (res/Err e))
+        ((res/Ok uframe) (res/Ok (cons uframe (fxand (fx+ ip-id 1) 65535)))))))
+
+  ;; Finalize ARP epoch invalidation, link-down LinkFacts, and teardown outcome after fence/quiesce.
+  (def native-core-post-teardown-link ((lk l2/LinkFacts) (arp0 l2/ArpCache) (new-ep i64)
+                                       (td-ok bool) (td-code str)
+                                       (st1 cs/NetBrokerState)) -> NativeTeardownLinkOut
+    (let ((q (core/net-quarantined-p st1)))
+      (make-nativeteardownlinkout
+        (l2/l2l3-arp-cache-invalidate-epoch arp0 new-ep)
+        (native-core-link-with-state lk new-ep nil)
+        (if td-ok
+          (cs/net-outcome-ok td-code 1 0 0 0 "" 0 0 q)
+          (cs/net-outcome-clean "device_dead" q)))))
+
+  ;; Publish UP after HW-HAL buffer reclamation, invalidating ARP and updating LinkFacts (Section 7.2).
+  (def native-core-resume-publish-up ((st1 cs/NetBrokerState) (ifc1 ifc/IfcLifecycle)
+                                      (tbl1 ifc/TupleTable) (tkt i64) (caller cs/NetCaller)
+                                      (lk l2/LinkFacts) (arp0 l2/ArpCache)) -> NativeResumeOut
+    (let ((pr (ifc/net-ifc-publish-up st1 ifc1 tbl1 tkt caller)))
+      (if (not (ifc/ifcfsmresult-ok pr))
+        (make-nativeresumeout nil (ifc/ifcfsmresult-code pr) st1 ifc1 tbl1
+                              (ifc/ifclifecycle-ticket-epoch ifc1) arp0 lk (ifc/ifcfsmresult-outcome pr))
+        (let* ((st2 (ifc/ifcfsmresult-broker pr))
+               (ifc2 (ifc/ifcfsmresult-ifc pr))
+               (tbl2 (ifc/ifcfsmresult-tuple-tbl pr))
+               (ep2 (ifc/ifclifecycle-ticket-epoch ifc2)))
+          (make-nativeresumeout t "up" st2 ifc2 tbl2 ep2
+                                (l2/l2l3-arp-cache-invalidate-epoch arp0 ep2)
+                                (native-core-link-with-state lk ep2 t)
+                                (ifc/ifcfsmresult-outcome pr)))))))
