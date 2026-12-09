@@ -117,8 +117,11 @@
 ;; Run --n4 under ALIEN_ACR_OLD_POOL_CAP=cap and return its reported VmSize (KiB), failing on any child error.
 (def- n4-vmsize ((cap str)) -> i64 (!io !fs-ro !exec)
   ;; Set the host environment before exec, including when binfmt starts QEMU. Its glibc arenas otherwise add
-  ;; 64 MiB apiece to /proc/self/status, swamping the guest's slab delta. Pin both spellings of the glibc setting.
-  (let* ((env (list (cat "ALIEN_ACR_OLD_POOL_CAP=" cap) "MALLOC_ARENA_MAX=1" "GLIBC_TUNABLES=glibc.malloc.arena_max=1"))
+  ;; 64 MiB apiece and default 128 KiB top-pad brk steps add +/-64 KiB noise to /proc/self/status, swamping
+  ;; the guest's 64 KiB slab delta. Pin both spellings of the glibc arena_max and top_pad settings.
+  (let* ((env (list (cat "ALIEN_ACR_OLD_POOL_CAP=" cap)
+                    "MALLOC_ARENA_MAX=1" "MALLOC_TOP_PAD_=0"
+                    "GLIBC_TUNABLES=glibc.malloc.arena_max=1:glibc.malloc.top_pad=0"))
          (r (reexec-self env (list "--gc-size" "65536") "--n4"))
          (out (nth 1 r))
          (vm (marker-int out "N4-VMSIZE=")))

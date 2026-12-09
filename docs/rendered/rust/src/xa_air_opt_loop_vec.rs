@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 162 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1508,6 +1508,8 @@ pub fn xa_air_opt_lv_map_leaf(a: Val, ety: Val, kind: Val, sc: i64, tag_p: Val, 
         let bo = xa_air_opt_lv_byte_op(a, kind, 11, lp, iv, fx);
         if ((!bo.is_none()) && (tail(bo) == tag_p)) {
             vec![sym("vec"), head(bo)]
+        } else if al_truthy(&(xa_air_opt_loop_inv_i64_p(a, lp, fx))) {
+            vec![sym("sc"), a, tag_p]
         } else {
             None
         }
@@ -1578,6 +1580,36 @@ pub fn xa_air_opt_lv_f32_fused_root(a: Val, lp: Val, fx: Val) -> Val {
     }
 }
 
+/// Matches a masked wrapping byte add `((a + b) & 255)` (or tagged `& 2040`) for `u8-vec` maps: returns `('bin "v.add" l0 l1)` or nil.
+// local
+fn xa_air_opt_lv_match_u8_add(op: Val, args: Val, tag_p: Val, lp: Val, iv: Val, fx: Val) -> Val {
+    let mask = (if al_truthy(&(tag_p)) { 2040 } else { 255 });
+    let m1 = ((op == "l.and") && ((xa_list_len(args) == 2) && (xa_air_opt_loop_imm(nth(1, args)) == mask)));
+    let m0 = (
+        (!al_truthy(&(m1))) &&
+        ((op == "l.and") && ((xa_list_len(args) == 2) && (xa_air_opt_loop_imm(nth(0, args)) == mask)))
+    );
+    let in_ = (if al_truthy(&(m1)) { nth(0, args) } else { (if al_truthy(&(m0)) { nth(1, args) } else { None }) });
+    let ia = if ((!in_.is_none()) && (xa_air_opt_loop_def_op(in_, fx) == "l.add")) {
+        xa_air_opt_loop_def_args(in_, fx)
+    } else {
+        None
+    };
+    if (!(xa_list_len(ia) == 2)) {
+        None
+    } else {
+        let l0 = xa_air_opt_lv_map_leaf(nth(0, ia), "i8", "u8-vec", 1, tag_p, lp, iv, fx);
+        let l1 = xa_air_opt_lv_map_leaf(nth(1, ia), "i8", "u8-vec", 1, tag_p, lp, iv, fx);
+        if ((!l0.is_none()) &&
+            (!l1.is_none()) &&
+            (al_eq(head(l0), sym("vec")) || al_eq(head(l1), sym("vec")))) {
+            vec![sym("bin"), "v.add", l0, l1]
+        } else {
+            None
+        }
+    }
+}
+
 /// Matches an elementwise map expression tree: a binary op, unfused axpy, or an already fused ternary op.
 /// A fused op comes from an explicit builtin or fast H2L contraction, never from an unfused vector expression.
 pub fn xa_air_opt_lv_map_expr(val: Val, ety: Val, kind: Val, sc: i64, lp: Val, iv: Val, fx: Val) -> Val {
@@ -1609,6 +1641,11 @@ pub fn xa_air_opt_lv_map_expr(val: Val, ety: Val, kind: Val, sc: i64, lp: Val, i
         al_truthy(&(xa_air_opt_licm_var_p(v0))) &&
         (xa_air_opt_licm_type_of(nth(1, v0), fx[2]) == ety)) {
         xa_air_opt_lv_map_fused(op, args, ety, kind, sc, lp, iv, fx)
+    } else if ((ety == "i8") &&
+        al_truthy(&(tr_p)) &&
+        (op == "l.and") &&
+        (!(xa_air_opt_lv_match_u8_add(op, args, tag_p, lp, iv, fx)).is_none())) {
+        xa_air_opt_lv_match_u8_add(op, args, tag_p, lp, iv, fx)
     } else if (vop.is_none() || (!(xa_list_len(args) == 2))) {
         None
     } else if ((ety == "i32") && (op == "l.mul") && al_truthy(&(tag_p))) {
@@ -1856,7 +1893,7 @@ pub fn xa_air_opt_lv_match_map(lp: Val, iv: Val, fx: Val) -> Val {
             } else {
                 e3
             };
-            if expr.is_none() {
+            if (expr.is_none() || al_truthy(&(xa_air_opt_list_has_eq_p(xa_air_opt_lv_expr_vecs(expr), dstop)))) {
                 None
             } else {
                 vec![ety, kind, sc, lanes, dstop, didx, pwf_idx, expr]
@@ -2365,6 +2402,31 @@ pub fn xa_air_opt_lv_map_sc_val(ety: Val, expr: Val, lp: Val, fx: Val, am: Val, 
         let cge = xa_air_opt_loop_emit(tail(su), "lv_s1", "b1", "l.ge", vec![head(su), vec![sym("imm-i"), lo]], fx);
         let cle = xa_air_opt_loop_emit(tail(cge), "lv_s2", "b1", "l.le", vec![head(su), vec![sym("imm-i"), hi]], fx);
         vec![head(su), cons(head(cge), cons(head(cle), conds)), tail(cle)]
+    } else if (ety == "i8") {
+        let tag_p = nth(1, sc_info);
+        let tl = if al_truthy(&(tag_p)) {
+            xa_air_opt_loop_emit(tail(msc), "lv_tl", "i64", "l.and", vec![head(msc), vec![sym("imm-i"), 7]], fx)
+        } else {
+            None
+        };
+        let ct = if al_truthy(&(tag_p)) {
+            xa_air_opt_loop_emit(tail(tl), "lv_tf", "b1", "l.eq", vec![head(tl), vec![sym("imm-i"), 0]], fx)
+        } else {
+            None
+        };
+        let su = if al_truthy(&(tag_p)) {
+            xa_air_opt_loop_emit(tail(ct), "lv_su", "i64", "l.sar", vec![head(msc), vec![sym("imm-i"), 3]], fx)
+        } else {
+            msc
+        };
+        let cs0 = (if al_truthy(&(tag_p)) { cons(head(ct), conds) } else { conds });
+        let wrap_p = (al_eq(head(expr), sym("bin")) && (nth(1, expr) == "v.add"));
+        if al_truthy(&(wrap_p)) {
+            vec![head(su), cs0, tail(su)]
+        } else {
+            let cu = xa_air_opt_loop_emit(tail(su), "lv_s8", "b1", "l.ult", vec![head(su), vec![sym("imm-i"), 256]], fx);
+            vec![head(su), cons(head(cu), cs0), tail(cu)]
+        }
     } else {
         vec![head(msc), conds, tail(msc)]
     }
