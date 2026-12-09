@@ -46,6 +46,11 @@
 (def- err-code-p ((r (res/Result any str)) (c str)) -> bool
   (match r ((res/Err e) (equal e c)) (_ nil)))
 
+;; Add watchdog device dev (class 7, detached group 2) and wire w onto reg.
+(def- wire-wdt ((g hc/HalReg) (dev i64) (w ht/WatchdogOps)) -> hc/HalReg
+  (let ((g1 (hc/halres-reg (hc/hal-add-device g dev 7 2))))
+    (hc/halres-reg (hc/hal-wire-watchdog g1 dev w))))
+
 ;; Build a running HalReg with one device of class cls in group 1 and return (reg . ticket).
 (def- make-running-dev ((dev i64) (cls i64)) -> (pair hc/HalReg i64)
   (let* ((g0 (hc/hal-reg-empty 7 1000 1 1 1))
@@ -608,13 +613,13 @@
 
 ;; Test os_init critical & freeze, trial progress/boundaries, heartbeat/stall, restarted critical & slot PENDING/GOOD C2.
 (def- test-watchdog-and-trial-a () -> (list (pair str bool))
-  (let* ((reg0 (hc/hal-reg-empty 7 2000 1 1 1))
-         (sbsa (res/ok-val (pw/power-wdt-sbsa-ops 1000 30000 1000000)))
-         (cfg (pw/make-powerconfig 7 30000 10000 30000 60000 120000 5000 nil t nil t))
+  (let* ((sbsa (res/ok-val (pw/power-wdt-sbsa-ops 1000 30000 1000000)))
+         (reg0 (wire-wdt (hc/hal-reg-empty 7 2000 1 1 1) 30 sbsa))
+         (cfg (pw/make-powerconfig 7 30 30000 10000 30000 60000 120000 5000 nil t nil t))
          (pb0 (res/ok-val (pw/power-broker-init cfg 1000)))
          ;; os_init critical from boot; cannot mark non-critical; fresh broker without progress cannot pet
          (bad-noncrit (pw/power-add-client pb0 2 1000 1000 nil (pw/WDT-ACT-RESET)))
-         (pet-fresh (pw/power-periodic-pet-begin pb0 reg0 sbsa 2000 1 nil nil))
+         (pet-fresh (pw/power-periodic-pet-begin pb0 reg0 2000 1 nil nil))
          (prog-unsp (pw/power-trial-progress pb0 1 1500))
          (pb1 (res/ok-val (pw/power-add-client pb0 33 1000 1000 t (pw/WDT-ACT-RESTART))))
          (pb2 (res/ok-val (pw/power-add-client pb1 40 500 500 nil (pw/WDT-ACT-RESTART))))
@@ -628,13 +633,13 @@
          (prog-b-ok (pw/power-trial-progress pb4 1 120999))
          (prog-b-no (pw/power-trial-progress pb4 1 121000))
          ;; Skewed caller now-ms != halreg-now-ms rejected ERR_ARG
-         (pet-skew (pw/power-periodic-pet-begin pb4 reg0 sbsa 999999 1 nil nil))
-         (pet-b1 (pw/power-periodic-pet-begin pb4 reg0 sbsa 2000 1 nil nil))
+         (pet-skew (pw/power-periodic-pet-begin pb4 reg0 999999 1 nil nil))
+         (pet-b1 (pw/power-periodic-pet-begin pb4 reg0 2000 1 nil nil))
          (pet-c1 (pw/power-periodic-pet-complete (car pet-b1) reg0 (finish-sbsa-pet sbsa (cdr (cdr pet-b1)) 20000000 0)))
          (pb5 (car pet-c1))
          ;; Unchanged WCV refused without updating last-confirmed-pet-ms
          (reg25 (hc/hal-reg-with-now reg0 2500))
-         (pet-b2 (pw/power-periodic-pet-begin pb5 reg25 sbsa 2500 2 nil nil))
+         (pet-b2 (pw/power-periodic-pet-begin pb5 reg25 2500 2 nil nil))
          (pet-same (pw/power-periodic-pet-complete (car pet-b2) reg25 (finish-sbsa-pet sbsa (cdr (cdr pet-b2)) 20000000 0)))
          ;; Challenge/heartbeat: duplicate, old gen, exact deadline (>=), driver stall preserved across set-work-outstanding
          (pb6 (res/ok-val (pw/power-client-spawn (res/ok-val (pw/power-client-spawn pb5 33 1 2500)) 40 1 2500)))
@@ -673,7 +678,7 @@
 ;; Test post-trial pet guards (powerd, tick, wdt quarantine, restarted critical no 2nd grace), C2 & A M8, and readback=nil pet.
 (def- test-watchdog-and-trial-b () -> (list (pair str bool))
   (let* ((sbsa (res/ok-val (pw/power-wdt-sbsa-ops 1000 30000 1000000)))
-         (cfg (pw/make-powerconfig 7 30000 10000 30000 60000 120000 5000 nil t nil t))
+         (cfg (pw/make-powerconfig 7 30 30000 10000 30000 60000 120000 5000 nil t nil t))
          (pb0 (res/ok-val (pw/power-add-client (res/ok-val (pw/power-broker-init cfg 1000)) 33 1000 1000 t (pw/WDT-ACT-RESTART))))
          (pb1 (res/ok-val (pw/power-client-spawn pb0 2 1 1000)))
          (cfm-unsp (pw/power-trial-confirm pb1 t t 2500))
@@ -692,35 +697,35 @@
          (cfm-noht (pw/power-trial-confirm pb4 nil t 2700))
          (cfm-noc2 (pw/power-trial-confirm pb4 t nil 2700))
          (pb5 (res/ok-val (pw/power-trial-confirm pb4 t t 2700)))
-         (reg28 (hc/hal-reg-empty 7 2800 1 1 1))
-         (pet-nopd (pw/power-periodic-pet-begin pb5 reg28 sbsa 2800 1 nil nil))
-         (pet-okb (pw/power-periodic-pet-begin pb5 reg28 sbsa 2800 1 t nil))
+         (reg28 (wire-wdt (hc/hal-reg-empty 7 2800 1 1 1) 30 sbsa))
+         (pet-nopd (pw/power-periodic-pet-begin pb5 reg28 2800 1 nil nil))
+         (pet-okb (pw/power-periodic-pet-begin pb5 reg28 2800 1 t nil))
          (pet-okc (pw/power-periodic-pet-complete (car pet-okb) reg28 (finish-sbsa-pet sbsa (cdr (cdr pet-okb)) 10000 0)))
          (pb6 (car pet-okc))
          (reg29 (hc/hal-reg-with-now reg28 2900))
-         (pet-notk (pw/power-periodic-pet-begin pb6 reg29 sbsa 2900 1 t nil))
-         (pet-wq (pw/power-periodic-pet-begin pb6 reg29 sbsa 2900 2 t t))
+         (pet-notk (pw/power-periodic-pet-begin pb6 reg29 2900 1 t nil))
+         (pet-wq (pw/power-periodic-pet-begin pb6 reg29 2900 2 t t))
          ;; Critical client 33 restarted twice without answering gets NO second grace on either respawn!
          (pb7 (res/ok-val (pw/power-client-spawn pb6 33 2 2900)))
-         (pet-rst1 (pw/power-periodic-pet-begin pb7 reg29 sbsa 2900 2 t nil))
+         (pet-rst1 (pw/power-periodic-pet-begin pb7 reg29 2900 2 t nil))
          (pb7b (res/ok-val (pw/power-client-spawn pb7 33 3 2950)))
-         (pet-rst2 (pw/power-periodic-pet-begin pb7b (hc/hal-reg-with-now reg29 2950) sbsa 2950 2 t nil))
+         (pet-rst2 (pw/power-periodic-pet-begin pb7b (hc/hal-reg-with-now reg29 2950) 2950 2 t nil))
          ;; Unrestricted GOOD slot (slot-pending=nil) confirms without C2; restricted + kernel powerd (A M8)
-         (cfg-good (pw/make-powerconfig 7 30000 10000 30000 0 60000 5000 nil nil nil t))
+         (cfg-good (pw/make-powerconfig 7 30 30000 10000 30000 0 60000 5000 nil nil nil t))
          (pg0 (res/ok-val (pw/power-client-spawn (res/ok-val (pw/power-broker-init cfg-good 1000)) 2 1 1000)))
          (chg (res/ok-val (pw/power-issue-challenge pg0 2 1050 2050)))
          (cfm-good (pw/power-trial-confirm (car (pw/power-heartbeat (car chg) 2 1 (cdr chg) 1080 1)) t nil 1100))
-         (cfg-kr (pw/make-powerconfig 7 30000 10000 30000 0 60000 5000 t t t nil))
+         (cfg-kr (pw/make-powerconfig 7 30 30000 10000 30000 0 60000 5000 t t t nil))
          (pkr0 (res/ok-val (pw/power-client-spawn (res/ok-val (pw/power-broker-init cfg-kr 1000)) 2 1 1000)))
          (chkr (res/ok-val (pw/power-issue-challenge pkr0 2 1050 2050)))
          (pkr1 (res/ok-val (pw/power-trial-confirm (car (pw/power-heartbeat (car chkr) 2 1 (cdr chkr) 1080 1)) t nil 1100)))
-         (reg12 (hc/hal-reg-empty 7 1200 1 1 1))
-         (pkr-b (pw/power-periodic-pet-begin pkr1 reg12 sbsa 1200 1 nil nil))
+         (reg12 (wire-wdt (hc/hal-reg-empty 7 1200 1 1 1) 30 sbsa))
+         (pkr-b (pw/power-periodic-pet-begin pkr1 reg12 1200 1 nil nil))
          ;; With wdt-readback=nil: arm step (phase 12) rejected ERR_STALE without clearing pending; valid pet step increments pet-count WITHOUT advancing last-confirmed-pet-ms!
-         (arm-step (finish-sbsa-arm sbsa (cdr (res/ok-val (pw/power-wdt-arm pb0 reg12 sbsa 15000))) 500 0))
+         (arm-step (finish-sbsa-arm sbsa (cdr (res/ok-val (pw/power-wdt-arm pb0 reg12 15000))) 500 0))
          (pkr-bad-step (pw/power-periodic-pet-complete (car pkr-b) reg12 arm-step))
          (pkr-ok (pw/power-periodic-pet-complete (car pkr-bad-step) reg12 (finish-sbsa-pet sbsa (cdr (cdr pkr-b)) 1000 0)))
-         (pkr-stall (pw/power-periodic-pet-begin (car pkr-ok) (hc/hal-reg-with-now reg12 1300) sbsa 1300 1 t nil)))
+         (pkr-stall (pw/power-periodic-pet-begin (car pkr-ok) (hc/hal-reg-with-now reg12 1300) 1300 1 t nil)))
     (list
       (ck "trial confirm rejects unspawned, missing token & PENDING without C2"
           (and (err-code-p cfm-unsp "ERR_STATE") (err-code-p cfm-noht "ERR_PERM")
@@ -743,21 +748,24 @@
 
 ;; Test SBSA leaf-exact WOR_L + WOR_U=0, odd-ms tick precision, arm-confirm fault release & once-only arming, readback & max check.
 (def- test-sbsa-goldens () -> (list (pair str bool))
-  (let* ((cfg (pw/make-powerconfig 7 30000 10000 30000 0 60000 5000 t t nil t))
+  (let* ((cfg (pw/make-powerconfig 7 30 30000 10000 30000 0 60000 5000 t t nil t))
          (pb0 (res/ok-val (pw/power-broker-init cfg 1000)))
-         (reg0 (hc/hal-reg-empty 7 1000 1 1 1))
          (bad-zero (pw/power-wdt-sbsa-ops 1000 30000 0))
          (sbsa-19m2 (res/ok-val (pw/power-wdt-sbsa-ops 1000 30000 19200000)))
          (sbsa-1m (res/ok-val (pw/power-wdt-sbsa-ops 1000 30000 1000000)))
          (sbsa-1k (res/ok-val (pw/power-wdt-sbsa-ops 1000 30000 1000)))
-         (arm-over (pw/power-wdt-arm pb0 reg0 sbsa-19m2 30001))
+         (reg0 (wire-wdt (hc/hal-reg-empty 7 1000 1 1 1) 30 sbsa-19m2))
+         (reg1m (wire-wdt (hc/hal-reg-empty 7 1000 1 1 1) 30 sbsa-1m))
+         (reg1k (wire-wdt (hc/hal-reg-empty 7 1000 1 1 1) 30 sbsa-1k))
+         (arm-unw (pw/power-wdt-arm pb0 (hc/hal-reg-empty 7 1000 1 1 1) 15000))
+         (arm-over (pw/power-wdt-arm pb0 reg0 30001))
          ;; 30,000 ms total reset (WS1 = 2*WS0) -> 15,000 ms WS0 -> 15 * 19,200,000 = 288,000,000 ticks!
-         (arm-30s (res/ok-val (pw/power-wdt-arm pb0 reg0 sbsa-19m2 30000)))
-         (arm-15s (res/ok-val (pw/power-wdt-arm pb0 reg0 sbsa-19m2 15000)))
+         (arm-30s (res/ok-val (pw/power-wdt-arm pb0 reg0 30000)))
+         (arm-15s (res/ok-val (pw/power-wdt-arm pb0 reg0 15000)))
          ;; Odd-ms precision: 1001 ms at 1 MHz -> 500500 ticks (1001 ms); at 1 kHz -> 500 ticks (conservative 1000 ms)!
-         (arm-odd1m (res/ok-val (pw/power-wdt-arm pb0 reg0 sbsa-1m 1001)))
-         (arm-odd1k (res/ok-val (pw/power-wdt-arm pb0 reg0 sbsa-1k 1001)))
-         (odd1k-cfm (pw/power-wdt-arm-confirm (car arm-odd1k) reg0 (finish-sbsa-arm sbsa-1k (cdr arm-odd1k) 500 0)))
+         (arm-odd1m (res/ok-val (pw/power-wdt-arm pb0 reg1m 1001)))
+         (arm-odd1k (res/ok-val (pw/power-wdt-arm pb0 reg1k 1001)))
+         (odd1k-cfm (pw/power-wdt-arm-confirm (car arm-odd1k) reg1k (finish-sbsa-arm sbsa-1k (cdr arm-odd1k) 500 0)))
          (drw (make-running-dev 30 7))
          (gw (hc/halres-reg (hc/hal-wire-watchdog (car drw) 30 sbsa-19m2)))
          (tkw (cdr drw))
@@ -765,12 +773,12 @@
          (a15-cfm (pw/power-wdt-arm-confirm (car arm-15s) reg0 a15-done))
          (pb-armed (car a15-cfm))
          ;; Re-arming after confirmed arm is refused ERR_STATE!
-         (rearm-after (pw/power-wdt-arm pb-armed reg0 sbsa-19m2 15000))
+         (rearm-after (pw/power-wdt-arm pb-armed reg0 15000))
          ;; Failed/faulted arm releases PetLock so re-arming AND panic kernel-reset both succeed!
          (a30-fault (funcall (ht/watchdogops-step sbsa-19m2) (ht/drvstep-state (cdr arm-30s)) (ht/EvFault 7)))
          (a30-fres (pw/power-wdt-arm-confirm (car arm-30s) reg0 a30-fault))
          (pb-after-flt (car a30-fres))
-         (rearm-ok (pw/power-wdt-arm pb-after-flt reg0 sbsa-19m2 15000))
+         (rearm-ok (pw/power-wdt-arm pb-after-flt reg0 15000))
          (kr-after-flt (pw/power-kernel-reset pb-after-flt reg0 (pw/RST-REASON-PANIC)))
          ;; Cross-arm & cross-op confusion: 15s arm completion (wrong op-seq/params) & pet step refused ERR_STALE!
          (bad-xarm (pw/power-wdt-arm-confirm (car arm-30s) reg0 a15-done))
@@ -783,7 +791,8 @@
          (rb-dis (drive-seq gw 30 tkw (ht/watchdogops-step sbsa-19m2) (funcall (ht/watchdogops-readback-begin sbsa-19m2))
                             (list (ht/EvRead 5 0 0)))))
     (list
-      (ck "SBSA rejects zero CNTFRQ & timeout > hw max" (and (err-code-p bad-zero "ERR_ARG") (err-code-p arm-over "ERR_ARG")))
+      (ck "SBSA rejects zero CNTFRQ, unwired watchdog & timeout > hw max"
+          (and (err-code-p bad-zero "ERR_ARG") (err-code-p arm-unw "ERR_NOSYS") (err-code-p arm-over "ERR_ARG")))
       (ck "SBSA 19.2 MHz 30 s WS1 -> 15 s WS0 WOR_L=288,000,000 + WOR_U=0 (leaf parity)"
           (equal (ht/drvstep-ops (cdr arm-30s))
                  (list (ht/MmioWr 0 8 4 288000000 0) (ht/MmioWr 0 12 4 0 0) (ht/Fence (ht/FENCE-WRITE))
@@ -817,13 +826,94 @@
                (equal (ht/dev-outcome-value (ht/drvstep-out rb-ok)) (ht/DvBytes (pw/power-wcv-encode 777 888)))
                (fx= (ht/dev-outcome-tag (ht/drvstep-out rb-dis)) 3))))))
 
+;; Test cross-boot/wrong-device watchdog replay refusal (H1), conservative WCV-now_cnt window check (H1), and serialized abort-pending recovery (H2).
+(def- test-wdt-binding-and-abort () -> (list (pair str bool))
+  (let* ((sbsa (res/ok-val (pw/power-wdt-sbsa-ops 1000 30000 1000000)))
+         ;; Cross-boot replay (H1): boot 7 arm completion delivered to boot 8 with identical dev=30, timeout & freq -> ERR_STALE!
+         (cfg7 (pw/make-powerconfig 7 30 30000 10000 30000 0 60000 5000 t nil nil t))
+         (cfg8 (pw/make-powerconfig 8 30 30000 10000 30000 0 60000 5000 t nil nil t))
+         (pb7 (res/ok-val (pw/power-broker-init cfg7 1000)))
+         (pb8 (res/ok-val (pw/power-broker-init cfg8 1000)))
+         (r7 (wire-wdt (hc/hal-reg-empty 7 1000 1 1 1) 30 sbsa))
+         (r8 (wire-wdt (hc/hal-reg-empty 8 1000 1 1 1) 30 sbsa))
+         (arm7 (res/ok-val (pw/power-wdt-arm pb7 r7 15000)))
+         (arm8 (res/ok-val (pw/power-wdt-arm pb8 r8 15000)))
+         (a7-done (finish-sbsa-arm sbsa (cdr arm7) 5000000 0))
+         (xboot-res (pw/power-wdt-arm-confirm (car arm8) r8 a7-done))
+         ;; Wrong-device completion (H1): dev 31 arm completion delivered to dev 30 broker in same boot -> ERR_STALE!
+         (cfg31 (pw/make-powerconfig 7 31 30000 10000 30000 0 60000 5000 t nil nil t))
+         (pb31 (res/ok-val (pw/power-broker-init cfg31 1000)))
+         (r31 (wire-wdt (hc/hal-reg-empty 7 1000 1 1 1) 31 sbsa))
+         (arm31 (res/ok-val (pw/power-wdt-arm pb31 r31 15000)))
+         (a31-done (finish-sbsa-arm sbsa (cdr arm31) 5000000 0))
+         (xdev-res (pw/power-wdt-arm-confirm (car arm7) r7 a31-done))
+         ;; Advancing WCV without sufficient remaining window (H1): WCV=1 @ now_cnt=0 and WCV=5M @ now_cnt=1M (< 5000 ms fence) -> immediate reset!
+         (dr (make-running-dev 20 8))
+         (plat-q (pw/power-plat-a64-psci-ops (ht/FW-HVC) 65536 t 4))
+         (plat-nq (pw/power-plat-a64-psci-ops (ht/FW-HVC) 65536 nil 4))
+         (g0 (wire-wdt (hc/hal-reg-with-now (hc/halres-reg (hc/hal-wire-platform (car dr) 20 plat-q)) 2000) 30 sbsa))
+         (g0-nq (wire-wdt (hc/hal-reg-with-now (hc/halres-reg (hc/hal-wire-platform (car dr) 20 plat-nq)) 2000) 30 sbsa))
+         (pbm (make-confirmed-pb t))
+         (adm1 (pw/power-admit pbm g0 (pw/make-poweradmitreq 55 1 1 1 1 1 7 (pw/PWR-POWEROFF) 3 0 0 0)))
+         (fp1 (pw/power-final-pet-begin (pw/powerres-broker adm1) (pw/powerres-reg adm1) 55 2000 5000))
+         (fp1-wcv1 (pw/power-final-pet-complete (car fp1) (pw/powerres-reg adm1) (finish-sbsa-pet sbsa (cdr (cdr fp1)) 1 0) 0 0))
+         (fp1-short (pw/power-final-pet-complete (car fp1) (pw/powerres-reg adm1) (finish-sbsa-pet sbsa (cdr (cdr fp1)) 5000000 0) 1000000 0))
+         (fp1-behind (pw/power-final-pet-complete (car fp1) (pw/powerres-reg adm1) (finish-sbsa-pet sbsa (cdr (cdr fp1)) 500000 0) 1000000 0))
+         ;; Missing arm completion -> panic blocked -> abort(exec-stopped=nil) refused -> abort(t) succeeds -> late completion ERR_STALE -> panic reset + qualified commit!
+         (kr-blocked (pw/power-kernel-reset (car arm7) (hc/hal-reg-with-now g0 62000) (pw/RST-REASON-PANIC)))
+         (abt-busy (pw/power-wdt-abort-pending (car arm7) g0 nil))
+         (abt-ok (pw/power-wdt-abort-pending (car arm7) g0 t))
+         (late-after-abt (pw/power-wdt-arm-confirm (car abt-ok) g0 a7-done))
+         (kr-after-abt (pw/power-kernel-reset (car abt-ok) g0 (pw/RST-REASON-PANIC)))
+         (cm-abt-f0 (pw/power-commit (pw/powerres-broker kr-after-abt) (pw/powerres-reg kr-after-abt) 20
+                                     (pw/powerbroker-transition-req (pw/powerres-broker kr-after-abt)) 1 1 1 0 1))
+         (kr-nq (pw/power-kernel-reset (car abt-ok) g0-nq (pw/RST-REASON-PANIC)))
+         (cm-abt-nq (pw/power-commit (pw/powerres-broker kr-nq) (pw/powerres-reg kr-nq) 20
+                                     (pw/powerbroker-transition-req (pw/powerres-broker kr-nq)) 0 0 0 1 1))
+         (cm-abt-ok (pw/power-commit (pw/powerres-broker kr-after-abt) (pw/powerres-reg kr-after-abt) 20
+                                     (pw/powerbroker-transition-req (pw/powerres-broker kr-after-abt)) 0 0 0 1 1))
+         ;; Aborting a hung post-latch final pet clears pending, refuses late final-pet completion ERR_STALE, and allows qualified immediate reset!
+         (abt-fp (pw/power-wdt-abort-pending (car fp1) (pw/powerres-reg adm1) t))
+         (late-fp (pw/power-final-pet-complete (car abt-fp) (pw/powerres-reg adm1)
+                                               (finish-sbsa-pet sbsa (cdr (cdr fp1)) 40000000 0) 1000000 0))
+         (cm-abtfp (pw/power-commit (car abt-fp) (pw/powerres-reg adm1) 20 55 0 0 0 1 1)))
+    (list
+      (ck "H1 cross-boot replay: boot-7 arm completion refused ERR_STALE on boot-8 without arming"
+          (and (equal (ht/dev-outcome-token (cdr xboot-res)) "ERR_STALE")
+               (not (pw/powerbroker-wdt-armed (car xboot-res)))))
+      (ck "H1 wrong-device replay: dev-31 arm completion refused ERR_STALE on dev-30 broker"
+          (and (equal (ht/dev-outcome-token (cdr xdev-res)) "ERR_STALE")
+               (not (pw/powerbroker-wdt-armed (car xdev-res)))))
+      (ck "H1 WCV=1, WCV<worst-fence, and WCV<=now-cnt all force needs-immediate-reset (no bogus deadline)"
+          (and (equal (ht/dev-outcome-token (cdr fp1-wcv1)) "ERR_DEV_TIMEOUT")
+               (pw/powerbroker-needs-immediate-reset (car fp1-wcv1))
+               (fx= (pw/powerbroker-commit-deadline-ms (car fp1-wcv1)) 2000)
+               (equal (ht/dev-outcome-token (cdr fp1-short)) "ERR_DEV_TIMEOUT")
+               (pw/powerbroker-needs-immediate-reset (car fp1-short))
+               (equal (ht/dev-outcome-token (cdr fp1-behind)) "ERR_DEV_TIMEOUT")
+               (pw/powerbroker-needs-immediate-reset (car fp1-behind))))
+      (ck "H2 hung arm blocks panic; abort requires exec-stopped=t, refuses late completion ERR_STALE & enables qualified immediate reset"
+          (and (equal (ht/dev-outcome-token (pw/powerres-outcome kr-blocked)) "ERR_STATE")
+               (equal (ht/dev-outcome-token (cdr abt-busy)) "ERR_STATE")
+               (fx= (ht/dev-outcome-tag (cdr abt-ok)) 0)
+               (pw/powerbroker-needs-immediate-reset (car abt-ok))
+               (equal (ht/dev-outcome-token (cdr late-after-abt)) "ERR_STALE")
+               (fx= (ht/dev-outcome-tag (pw/powerres-outcome kr-after-abt)) 0)
+               (equal (ht/dev-outcome-token (pw/powerres-outcome cm-abt-f0)) "ERR_STATE")
+               (equal (ht/dev-outcome-token (pw/powerres-outcome cm-abt-nq)) "ERR_STATE")
+               (fx= (ht/dev-outcome-tag (pw/powerres-outcome cm-abt-ok)) 0)))
+      (ck "H2 aborting hung final pet refuses late completion ERR_STALE & enables qualified immediate reset"
+          (and (fx= (ht/dev-outcome-tag (cdr abt-fp)) 0)
+               (equal (ht/dev-outcome-token (cdr late-fp)) "ERR_STALE")
+               (fx= (ht/dev-outcome-tag (pw/powerres-outcome cm-abtfp)) 0))))))
+
 ;; ---------------------------------------------------------------------------
 ;; 6. Power admit/commit, fencing (DEAD/PH-ENABLING), fallback, takeover & x86
 ;; ---------------------------------------------------------------------------
 
 ;; Build a confirmed PowerBroker with os_init spawned and answered at t=1100.
 (def- make-confirmed-pb ((wdt-rb bool)) -> pw/PowerBroker
-  (let* ((cfg (pw/make-powerconfig 7 30000 10000 30000 0 60000 5000 t nil nil wdt-rb))
+  (let* ((cfg (pw/make-powerconfig 7 30 30000 10000 30000 0 60000 5000 t nil nil wdt-rb))
          (p0 (res/ok-val (pw/power-broker-init cfg 1000)))
          (p1 (res/ok-val (pw/power-client-spawn p0 2 1 1000)))
          (ch (res/ok-val (pw/power-issue-challenge p1 2 1050 2050)))
@@ -837,10 +927,10 @@
          (dr (make-running-dev 20 8))
          (plat-q (pw/power-plat-a64-psci-ops (ht/FW-HVC) 65536 t 4))
          (plat-nq (pw/power-plat-a64-psci-ops (ht/FW-HVC) 65536 nil 4))
-         (g0 (hc/hal-reg-with-now (hc/halres-reg (hc/hal-wire-platform (car dr) 20 plat-q)) 1500))
-         (g0-nq (hc/hal-reg-with-now (hc/halres-reg (hc/hal-wire-platform (car dr) 20 plat-nq)) 1500))
+         (g0 (wire-wdt (hc/hal-reg-with-now (hc/halres-reg (hc/hal-wire-platform (car dr) 20 plat-q)) 1500) 30 sbsa))
+         (g0-nq (wire-wdt (hc/hal-reg-with-now (hc/halres-reg (hc/hal-wire-platform (car dr) 20 plat-nq)) 1500) 30 sbsa))
          ;; PetLock mutual exclusion: while periodic pet is in-flight, BOTH power-admit AND power-kernel-reset refuse ERR_STATE!
-         (pre-pet (pw/power-periodic-pet-begin pb1 g0 sbsa 1500 1 t nil))
+         (pre-pet (pw/power-periodic-pet-begin pb1 g0 1500 1 t nil))
          (req-off (pw/make-poweradmitreq 50 1 1 1 1 1 7 (pw/PWR-POWEROFF) 3 0 0 0))
          (req-user (pw/make-poweradmitreq 50 1 14 14 2 2 7 (pw/PWR-REBOOT) 3 1 1 1))
          (req-user0 (pw/make-poweradmitreq 50 1 14 14 2 2 7 (pw/PWR-REBOOT) 3 0 0 0))
@@ -849,12 +939,12 @@
          (kr-lock (pw/power-kernel-reset (car pre-pet) g0 (pw/RST-REASON-PANIC)))
          ;; External HalReg latch stops periodic pet begin, arm & refuses late completion!
          (g-ext (hc/halres-reg (hc/hal-power-latch g0 77)))
-         (pet-ext-b (pw/power-periodic-pet-begin pb1 g-ext sbsa 1500 1 t nil))
+         (pet-ext-b (pw/power-periodic-pet-begin pb1 g-ext 1500 1 t nil))
          (pet-ext-c (pw/power-periodic-pet-complete (car pre-pet) g-ext (finish-sbsa-pet sbsa (cdr (cdr pre-pet)) 1000 0)))
-         (arm-ext (pw/power-wdt-arm pb1 g-ext sbsa 15000))
+         (arm-ext (pw/power-wdt-arm pb1 g-ext 15000))
          ;; Device-group quarantine does NOT stop periodic pet
          (gq (hc/halres-reg (hc/hal-enter-quarantine g0 1 77 (hc/CAUSE-IOMMU-FAULT))))
-         (pet-q (pw/power-periodic-pet-begin pb1 gq sbsa 1500 1 t nil))
+         (pet-q (pw/power-periodic-pet-begin pb1 gq 1500 1 t nil))
          ;; Admit refuses user, kernel-with-oneshot & wrong boot; succeeds after PetLock released & blocks concurrent admit
          (r-user (pw/power-admit pb1 g0 req-user))
          (r-user0 (pw/power-admit pb1 g0 req-user0))
@@ -864,15 +954,15 @@
          (pb2 (pw/powerres-broker r-adm)) (g2 (hc/hal-reg-with-now (pw/powerres-reg r-adm) 2000))
          (r-race (pw/power-admit pb2 g2 (pw/make-poweradmitreq 51 1 1 1 1 1 7 (pw/PWR-REBOOT) 3 0 0 0)))
          ;; Post-admission arming is refused BOTH before and after final-pet completion!
-         (arm-post-adm (pw/power-wdt-arm pb2 g2 sbsa 15000))
+         (arm-post-adm (pw/power-wdt-arm pb2 g2 15000))
          ;; Final pet checks skewed now-ms & once-only; commit refuses skipped final pet
          (cm-nofp (pw/power-commit pb2 g2 20 50 1 1 1 0 1))
-         (fp-skew (pw/power-final-pet-begin pb2 g2 sbsa 50 999999 5000))
-         (fp-b (pw/power-final-pet-begin pb2 g2 sbsa 50 2000 5000))
-         (fp-c (pw/power-final-pet-complete (car fp-b) g2 (finish-sbsa-pet sbsa (cdr (cdr fp-b)) 5000000 0)))
+         (fp-skew (pw/power-final-pet-begin pb2 g2 50 999999 5000))
+         (fp-b (pw/power-final-pet-begin pb2 g2 50 2000 5000))
+         (fp-c (pw/power-final-pet-complete (car fp-b) g2 (finish-sbsa-pet sbsa (cdr (cdr fp-b)) 31000000 0) 1000000 0))
          (pb3 (car fp-c))
-         (fp-dup (pw/power-final-pet-begin pb3 g2 sbsa 50 2000 5000))
-         (arm-post-fp (pw/power-wdt-arm pb3 g2 sbsa 15000))
+         (fp-dup (pw/power-final-pet-begin pb3 g2 50 2000 5000))
+         (arm-post-fp (pw/power-wdt-arm pb3 g2 15000))
          ;; Fencing matrix: RUNNING, GS-DEAD (failed teardown), GS-FENCED/PH-ENABLING (respawn) ALL refused on ordinary commit!
          (g-dead (teardown-group1 g2 nil nil))
          (g-fenced (teardown-group1 g2 t t))
@@ -923,11 +1013,11 @@
          (dr (make-running-dev 20 8))
          (plat-q (pw/power-plat-a64-psci-ops (ht/FW-HVC) 65536 t 4))
          (plat-nq (pw/power-plat-a64-psci-ops (ht/FW-HVC) 65536 nil 4))
-         (g0 (hc/hal-reg-with-now (hc/halres-reg (hc/hal-wire-platform (car dr) 20 plat-q)) 2000))
-         (g0-nq (hc/hal-reg-with-now (hc/halres-reg (hc/hal-wire-platform (car dr) 20 plat-nq)) 2000))
+         (g0 (wire-wdt (hc/hal-reg-with-now (hc/halres-reg (hc/hal-wire-platform (car dr) 20 plat-q)) 2000) 30 sbsa))
+         (g0-nq (wire-wdt (hc/hal-reg-with-now (hc/halres-reg (hc/hal-wire-platform (car dr) 20 plat-nq)) 2000) 30 sbsa))
          ;; Stale watchdog completion: periodic pet begins, times out, admit + final-pet begins, old pet completion arrives -> ERR_STALE!
          (pb0 (make-confirmed-pb t))
-         (old-pet (pw/power-periodic-pet-begin pb0 g0 sbsa 2000 1 t nil))
+         (old-pet (pw/power-periodic-pet-begin pb0 g0 2000 1 t nil))
          (old-pet-done (finish-sbsa-pet sbsa (cdr (cdr old-pet)) 9000000 0))
          (old-pet-to (let ((s (cdr (cdr old-pet))))
                        (if (null s) (ht/drv-finish (ht/drv-idle-state) (hc/hal-err 1 "ERR_STATE" 0))
@@ -935,9 +1025,9 @@
          (pb1 (car (pw/power-periodic-pet-complete (car old-pet) g0 old-pet-to)))
          (r-adm (pw/power-admit pb1 g0 (pw/make-poweradmitreq 50 1 1 1 1 1 7 (pw/PWR-POWEROFF) 3 0 0 0)))
          (g2 (pw/powerres-reg r-adm))
-         (fp-b (pw/power-final-pet-begin (pw/powerres-broker r-adm) g2 sbsa 50 2000 5000))
-         (fp-stale (pw/power-final-pet-complete (car fp-b) g2 old-pet-done))
-         (pb-fp (car (pw/power-final-pet-complete (car fp-stale) g2 (finish-sbsa-pet sbsa (cdr (cdr fp-b)) 5000000 0))))
+         (fp-b (pw/power-final-pet-begin (pw/powerres-broker r-adm) g2 50 2000 5000))
+         (fp-stale (pw/power-final-pet-complete (car fp-b) g2 old-pet-done 1000000 0))
+         (pb-fp (car (pw/power-final-pet-complete (car fp-stale) g2 (finish-sbsa-pet sbsa (cdr (cdr fp-b)) 31000000 0) 1000000 0)))
          ;; Ordinary transition with confirmed final pet (known expiry 27000, kernel-forced=nil) can use deadline path at >= 27000!
          (cm-ord-dl-pre (pw/power-commit pb-fp (hc/hal-reg-with-now g2 26999) 20 50 0 0 0 1 1))
          (g2-nq (hc/hal-reg-with-now (hc/halres-reg (hc/hal-power-latch g0-nq 50)) 27000))
@@ -948,7 +1038,7 @@
          (kr2 (pw/power-kernel-reset (pw/powerres-broker kr1) g2 (pw/RST-REASON-WDT-EXPIRE)))
          (kr3 (pw/power-kernel-reset (pw/powerres-broker kr2) g2 (pw/RST-REASON-FENCE-BUDGET)))
          (pb-kr3 (pw/powerres-broker kr3))
-         (fp-after-kr (pw/power-final-pet-begin pb-kr3 g2 sbsa 50 2000 5000))
+         (fp-after-kr (pw/power-final-pet-begin pb-kr3 g2 50 2000 5000))
          (cm-early (pw/power-commit pb-kr3 g2 20 50 0 0 0 1 1))
          (cm-late (pw/power-commit pb-kr3 (hc/hal-reg-with-now g2 27000) 20 50 0 0 0 1 1))
          (kr-for (pw/power-kernel-reset pb1 (hc/halres-reg (hc/hal-power-latch g0 77)) (pw/RST-REASON-PANIC)))
@@ -957,8 +1047,8 @@
          (pb-nr (make-confirmed-pb nil))
          (r-ord (pw/power-admit pb-nr g0 (pw/make-poweradmitreq 60 1 1 1 1 1 7 (pw/PWR-POWEROFF) 3 0 0 0)))
          (g-ord (pw/powerres-reg r-ord))
-         (ord-fpb (pw/power-final-pet-begin (pw/powerres-broker r-ord) g-ord sbsa 60 2000 1000))
-         (ord-fpc (pw/power-final-pet-complete (car ord-fpb) g-ord (finish-sbsa-pet sbsa (cdr (cdr ord-fpb)) 9999 0)))
+         (ord-fpb (pw/power-final-pet-begin (pw/powerres-broker r-ord) g-ord 60 2000 1000))
+         (ord-fpc (pw/power-final-pet-complete (car ord-fpb) g-ord (finish-sbsa-pet sbsa (cdr (cdr ord-fpb)) 9999 0) 0 0))
          (pb-imm (car ord-fpc))
          (cm-ord-f0 (pw/power-commit pb-imm g-ord 20 60 1 1 1 0 1))
          (g-ord-nq (hc/halres-reg (hc/hal-power-latch g0-nq 60)))
@@ -1005,18 +1095,20 @@
          (psci-o2 (hc/hal-drive g0 20 tk (ht/platformops-step plat-a64) (ht/drvstep-state psci-o1) (ht/EvRead 2 0 0)))
          (psci-c1 (hc/hal-drive g0 20 tk (ht/platformops-step plat-a64) (funcall (ht/platformops-cpu-on-begin plat-a64) 1 4096) (ht/EvStart)))
          (psci-c2 (hc/hal-drive g0 20 tk (ht/platformops-step plat-a64) (ht/drvstep-state psci-c1) (ht/EvRead 3 0 0)))
-         ;; Invalid x86 configs refused (missing slp-typa, bad FADT GAS width=3, unaligned bit-offset=4)
-         (x-bad (pw/power-plat-x64-ops 4 4 -1 -1 1 t 4))
-         (x-badw (pw/power-plat-x64-ops-gas 2 0 -1 -1 90 3 0 t 4))
-         (x-badbo (pw/power-plat-x64-ops-gas 2 0 -1 -1 90 4 4 t 4))
+         ;; Invalid x86 configs refused (missing slp-typa, bad FADT GAS width=3, unaligned bit-offset=4, unqualified CF9 bit 4)
+         (x-bad (pw/power-plat-x64-ops 4 4 -1 -1 1 t t 4))
+         (x-badw (pw/power-plat-x64-ops-gas 2 0 -1 -1 90 3 0 nil t 4))
+         (x-badbo (pw/power-plat-x64-ops-gas 2 0 -1 -1 90 4 4 nil t 4))
+         (x-badcf9a (pw/power-plat-x64-ops 4 0 -1 -1 1 nil t 4))
+         (x-badcf9b (pw/power-plat-x64-ops-gas 30 6 5 3 90 4 16 nil t 4))
          ;; 64-bit FADT GAS with bit-offset 32 (fval=0x5a) and 56 (fval=0xff) emit valid u32 hi-lane BusOps through hal-drive!
-         (x-g64a (res/ok-val (pw/power-plat-x64-ops-gas 2 0 -1 -1 90 8 32 t 4)))
-         (x-g64b (res/ok-val (pw/power-plat-x64-ops-gas 2 0 -1 -1 255 8 56 t 4)))
+         (x-g64a (res/ok-val (pw/power-plat-x64-ops-gas 2 0 -1 -1 90 8 32 nil t 4)))
+         (x-g64b (res/ok-val (pw/power-plat-x64-ops-gas 2 0 -1 -1 255 8 56 nil t 4)))
          (g-x64 (hc/halres-reg (hc/hal-wire-platform (car dr) 20 x-g64a)))
          (xg64-1 (hc/hal-drive g-x64 20 tk (ht/platformops-step x-g64a) (funcall (ht/platformops-reset-begin x-g64a) 1) (ht/EvStart)))
          (xg64-2 (hc/hal-drive g-x64 20 tk (ht/platformops-step x-g64b) (funcall (ht/platformops-reset-begin x-g64b) 1) (ht/EvStart)))
-         ;; 32-bit FADT GAS with bit-offset 16 + CF9 (2-step) + VMM (bit 16 before triple-fault bit 8!) + triple-fault
-         (x-gas (res/ok-val (pw/power-plat-x64-ops-gas 30 6 5 3 90 4 16 t 4)))
+         ;; 32-bit FADT GAS with bit-offset 16 + board-qualified CF9 (2-step) + VMM (bit 16 before triple-fault bit 8!) + triple-fault
+         (x-gas (res/ok-val (pw/power-plat-x64-ops-gas 30 6 5 3 90 4 16 t t 4)))
          (xf-1 (funcall (ht/platformops-step x-gas) (funcall (ht/platformops-reset-begin x-gas) 1) (ht/EvStart)))
          (xf-1s (funcall (ht/platformops-step x-gas) (ht/drvstep-state xf-1) (ht/EvComplete 1 0)))
          (xf-2 (funcall (ht/platformops-step x-gas) (ht/drvstep-state xf-1s) (ht/EvComplete 2 0)))
@@ -1032,7 +1124,7 @@
          (xo-2s (funcall (ht/platformops-step x-gas) (ht/drvstep-state xo-2) (ht/EvComplete 1 0)))
          (xo-3 (funcall (ht/platformops-step x-gas) (ht/drvstep-state xo-2s) (ht/EvComplete 2 0)))
          ;; Zero-action x86 platform returns ERR_NOSYS with 0 ops
-         (x-zero (res/ok-val (pw/power-plat-x64-ops 0 0 -1 -1 1 nil 4)))
+         (x-zero (res/ok-val (pw/power-plat-x64-ops 0 0 -1 -1 1 nil nil 4)))
          (xr-z (funcall (ht/platformops-step x-zero) (funcall (ht/platformops-reset-begin x-zero) 1) (ht/EvStart)))
          (xo-z (funcall (ht/platformops-step x-zero) (funcall (ht/platformops-off-begin x-zero) 2) (ht/EvStart))))
     (list
@@ -1044,8 +1136,9 @@
       (ck "PSCI CPU_ON golden FID & return 0 is DevOk"
           (and (equal (ht/drvstep-ops psci-c1) (list (ht/FwCall 1 3288334339 1 4096 0 3)))
                (fx= (ht/dev-outcome-tag (ht/drvstep-out psci-c2)) 0)))
-      (ck "x86 rejects invalid slp-typa, FADT width & bit-offset; zero-action gives ERR_NOSYS"
+      (ck "x86 rejects invalid slp-typa, FADT width, bit-offset & unqualified CF9 (L1); zero-action gives ERR_NOSYS"
           (and (err-code-p x-bad "ERR_ARG") (err-code-p x-badw "ERR_ARG") (err-code-p x-badbo "ERR_ARG")
+               (err-code-p x-badcf9a "ERR_ARG") (err-code-p x-badcf9b "ERR_ARG")
                (null (ht/drvstep-ops xr-z)) (equal (ht/dev-outcome-token (ht/drvstep-out xr-z)) "ERR_NOSYS")
                (null (ht/drvstep-ops xo-z)) (equal (ht/dev-outcome-token (ht/drvstep-out xo-z)) "ERR_NOSYS")))
       (ck "x86 64-bit FADT GAS high-lane (bit-off 32 & 56) splits into valid u32 hi limb through hal-drive"
@@ -1128,13 +1221,13 @@
         (fuzz-time-loop (fx- n 1) s1 tb1 mc)))))
 
 ;; Check PowerBroker + HalReg invariants after one fuzz step.
-(def- power-inv-p ((pb pw/PowerBroker) (reg hc/HalReg) (sbsa ht/WatchdogOps) (prev-req i64) (prev-pets i64)) -> bool
+(def- power-inv-p ((pb pw/PowerBroker) (reg hc/HalReg) (prev-req i64) (prev-pets i64)) -> bool
   (let* ((req (pw/powerbroker-transition-req pb))
          (latch (hc/halreg-power-latch reg))
          (k-now (hc/halreg-now-ms reg))
          (no-pet-when-latched
            (or (fx= req 0)
-               (fx= (ht/dev-outcome-tag (car (cdr (pw/power-periodic-pet-begin pb reg sbsa k-now (fx+ (pw/powerbroker-last-tick-seq pb) 1) t nil)))) 1))))
+               (fx= (ht/dev-outcome-tag (car (cdr (pw/power-periodic-pet-begin pb reg k-now (fx+ (pw/powerbroker-last-tick-seq pb) 1) t nil)))) 1))))
     (and (fx= req latch)
          (or (fx= prev-req 0) (fx= req prev-req))
          (fx>= (pw/powerbroker-pet-count pb) prev-pets)
@@ -1160,7 +1253,7 @@
                          (vec (car hb) reg-t (fx= (ht/dev-outcome-tag (cdr hb)) 0))))
                       (_ (vec pb reg-t nil))))
                    ((fx= op 2)
-                    (let ((b (pw/power-periodic-pet-begin pb reg-t sbsa nnow ntk t nil)))
+                    (let ((b (pw/power-periodic-pet-begin pb reg-t nnow ntk t nil)))
                       (if (fx= (ht/dev-outcome-tag (car (cdr b))) 0)
                         (let ((c (pw/power-periodic-pet-complete (car b) reg-t (finish-sbsa-pet sbsa (cdr (cdr b)) (fx* ntk 10000) 0))))
                           (vec (car c) reg-t (fx= (ht/dev-outcome-tag (cdr c)) 0)))
@@ -1176,15 +1269,15 @@
                       (vec pb reg-t nil)))
                    (t
                     (if (fx= (pw/powerbroker-transition-state pb) (pw/PWR-ST-ADMITTED))
-                      (let ((fb (pw/power-final-pet-begin pb reg-t sbsa (pw/powerbroker-transition-req pb) nnow 1000)))
+                      (let ((fb (pw/power-final-pet-begin pb reg-t (pw/powerbroker-transition-req pb) nnow 1000)))
                         (if (fx= (ht/dev-outcome-tag (car (cdr fb))) 0)
-                          (let ((fc (pw/power-final-pet-complete (car fb) reg-t (finish-sbsa-pet sbsa (cdr (cdr fb)) (fx* ntk 20000) 0))))
+                          (let ((fc (pw/power-final-pet-complete (car fb) reg-t (finish-sbsa-pet sbsa (cdr (cdr fb)) (fx+ (fx* ntk 20000) 30000000) 0) (fx* ntk 20000) 0)))
                             (vec (car fc) reg-t (fx= (ht/dev-outcome-tag (cdr fc)) 0)))
                           (vec pb reg-t nil)))
                       (let ((r (pw/power-commit pb reg-t 20 (pw/powerbroker-transition-req pb) 1 1 1 0 1)))
                         (vec (pw/powerres-broker r) (pw/powerres-reg r) (fx= (ht/dev-outcome-tag (pw/powerres-outcome r)) 0)))))))
            (pb1 (at res3 0)) (reg1 (at res3 1)) (ok1 (if (at res3 2) (fxor ok-mask (fxshl 1 op)) ok-mask)))
-      (if (not (power-inv-p pb1 reg1 sbsa prev-req prev-pets)) nil
+      (if (not (power-inv-p pb1 reg1 prev-req prev-pets)) nil
         (fuzz-power-loop (fx- n 1) s1 pb1 reg1 sbsa nnow ntk nmask ok1)))))
 
 ;; Run deterministic fuzz checks for both brokers.
@@ -1195,12 +1288,12 @@
          (tsc (ht/make-clocksource (tm/CLK-TSC) 1000000000 64 100 t nil 0 100
                                    (lambda () (ht/drv-idle-state)) (lambda (st _ev) (ht/drv-finish st (hc/hal-ok (ht/DvNone) 0)))))
          (mc0 (res/ok-val (tm/time-mono-init tsc 0 0 4294967 32 0)))
-         (pcfg (pw/make-powerconfig 7 30000 10000 30000 0 120000 5000 t nil nil t))
+         (pcfg (pw/make-powerconfig 7 30 30000 10000 30000 0 120000 5000 t nil nil t))
          (pb0 (res/ok-val (pw/power-broker-init pcfg 1000)))
          (sbsa (res/ok-val (pw/power-wdt-sbsa-ops 1000 30000 1000000)))
          (plat (pw/power-plat-a64-psci-ops (ht/FW-HVC) 65536 t 4))
          (g0 (hc/halres-reg (hc/hal-add-device (hc/hal-reg-empty 7 1000 1 1 1) 20 8 1)))
-         (reg0 (hc/halres-reg (hc/hal-wire-platform g0 20 plat))))
+         (reg0 (wire-wdt (hc/halres-reg (hc/hal-wire-platform g0 20 plat)) 30 sbsa)))
     (list
       (ck "200-step TimeBroker deterministic fuzz invariants" (fuzz-time-loop 200 424242 tb0 mc0))
       (ck "200-step PowerBroker+HalReg fuzz visits & succeeds all 6 ops through commit"
@@ -1226,11 +1319,12 @@
          (r5a (section "5a. watchdog clients, trial & heartbeats" (test-watchdog-and-trial-a)))
          (r5b (section "5b. post-trial pet, C2, A M8 & readback=nil" (test-watchdog-and-trial-b)))
          (r5c (section "5c. SBSA watchdog leaf parity" (test-sbsa-goldens)))
+         (r5d (section "5d. wdt boot/dev binding, window & abort" (test-wdt-binding-and-abort)))
          (r6a (section "6a. PetLock, admit & fencing matrix" (test-power-admit-commit-a)))
          (r6b (section "6b. takeover bound & immediate fallback" (test-power-admit-commit-b)))
          (r6c (section "6c. platform callbacks (PSCI & x86-64)" (test-platform-goldens)))
          (r7 (section "7. deterministic fuzz" (test-fuzz)))
-         (rs (list r1a r1b r2a r2b r3a r3b r4 r5a r5b r5c r6a r6b r6c r7))
+         (rs (list r1a r1b r2a r2b r3a r3b r4 r5a r5b r5c r5d r6a r6b r6c r7))
          (tot (sum-col rs 0 0))
          (fail (sum-col rs 1 0)))
     (print "[SKIP] weak-memory seqlock leg: deferred (Typed Alien-S shared-memory atomics not yet available)")
