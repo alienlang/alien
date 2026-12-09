@@ -1259,6 +1259,7 @@ static int v_renumber(Rec *R, uint32_t idx, void *arg) {
 }
 
 int am_reconcile_recovery(AmApp *app) {
+    if (app->next_view_epoch >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
     uint8_t *src = app->tree_buf[app->tree_active];
     uint8_t *dst = app->tree_buf[1U - app->tree_active];
     AmTreeHdr *sh = am_tree_hdr(src);

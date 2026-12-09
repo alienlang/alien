@@ -702,9 +702,10 @@
       (pop-params-rev (emit-op-u st (we/OP-LOCAL-SET) (+ 2 i)) (- i 1))))
 
   ;; Charge backedge fuel on self-tail loop jump; traps AM_ERR_FUEL to $exit on exhaustion.
+  ;; Matches am_aot_charge_fuel(ctx, 1) and build-local-enter-fn (traps when fuel <= 1).
   (def- emit-tail-fuel ((st WFnSt)) -> WFnSt
     (let* ((s1 (emit-mem (emit-op-u st (we/OP-LOCAL-GET) 0) (we/OP-I64-LOAD) 3 48))
-           (s2 (emit-b1 (emit-i64 s1 0) (we/OP-I64-LE-S)))
+           (s2 (emit-b1 (emit-i64 s1 1) (we/OP-I64-LE-S)))
            (s3 (emit-op-u s2 (we/OP-IF) 64))
            (s4 (emit-mem (emit-i64 (emit-op-u s3 (we/OP-LOCAL-GET) 0) 0) (we/OP-I64-STORE) 3 48))
            (s5 (emit s4 (emit-trap-bytes (p/AM-ERR-FUEL) (+ (wfnst-bdepth s4) 1))))
