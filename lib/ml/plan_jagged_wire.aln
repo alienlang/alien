@@ -133,12 +133,14 @@
            (cat "sequence length " (str slen) " at batch " (str i) " exceeds max-seq-len " (str max-seq-len)))
           (t (check-cu-i32-loop cu (fx+ i 1) b-cnt max-seq-len))))))
 
-  ;; Pure host-side i32 cu_seqlens validator: checks len >= 2, cu[0]==0, cu[B]==total-l, monotonic, len <= max-seq-len.
+  ;; Pure host-side i32 cu_seqlens validator: checks 1 <= B <= 65535, max-seq-len >= 0, cu[0]==0, cu[B]==total-l, monotonic, len <= max-seq-len.
   (def jagged-cu-i32-error ((cu i32-vec) (total-l i64) (max-seq-len i64)) -> str
     (let ((n (i32-vec-len cu)))
       (cond
         ((fx< n 2) "cu_seqlens must have length >= 2")
+        ((fx> (fx- n 1) 65535) "cu_seqlens batch count exceeds CUDA gridDim.z limit 65535")
         ((fx< total-l 0) "total-l must be >= 0")
+        ((fx< max-seq-len 0) "max-seq-len must be >= 0")
         ((not (fx= (i32-vec-ref cu 0) 0))
          (cat "cu_seqlens[0] must be 0, got " (str (i32-vec-ref cu 0))))
         ((not (fx= (i32-vec-ref cu (fx- n 1)) total-l))
