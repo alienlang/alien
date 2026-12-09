@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 114 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 115 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -253,7 +253,21 @@ export function xaBeX64LoadImmTypedArgs(items: unknown, locMap: unknown, vmap: u
   }
 }
 
-/** Split `ret` operands into GPR return items and FP/SIMD return items while preserving vector types. */
+/**
+ * Split `ret` operands into GPR return items and FP/SIMD return items while preserving vector types.
+ * Count GPR return lanes of `rets` (FP/SIMD reps return in XMM regs), matching `xa-be-x64-partition-ret-args`.
+ */
+export function xaBeX64RetGprCount(rets: unknown, n: unknown): unknown {
+  if ((rets === null)) {
+    return n;
+  } else {
+    const r0 = head(rets);
+    const rty = ((r0 === null) ? "val" : (pairp(r0) ? r0 : al_str(r0)));
+    const rk = xaAirRaRepKind(xaAirRaNormRep(rty));
+    return xaBeX64RetGprCount(tail(rets), ((al_eq(rk, sym("fp")) || al_eq(rk, sym("simd"))) ? n : al_wrap((n + 1n))));
+  }
+}
+
 export function xaBeX64PartitionRetArgs(args: unknown, rets: unknown, valtbl: unknown, gacc: unknown, facc: unknown): unknown {
   if ((args === null)) {
     return cons(reverse(gacc), reverse(facc));
@@ -436,13 +450,17 @@ export function xaBeX64EmitRet(args: unknown, airFn: unknown, ctx: unknown, st: 
     );
     const st3 = xaBeX64LoadImmTypedArgs(immItems, locMap, vmap, fr, dataMap, st2);
     const framelessP = xaBeX64FrFramelessP(fr);
-    const st4 = (al_truthy(noTcP) ? st3 : (al_truthy(rawMvP) ? xaBeX64Emit([70n, 11n, 224n], st3) : (() => {
-      const __th_1 = st3;
-      const __th_2 = xaBeX64Emit([4n, 11n, ng], __th_1);
-      const __th_3 = xaBeX64Emit([71n, 216n, 11n], __th_2);
-      const __th_4 = xaBeX64Emit((al_truthy(framelessP) ? [14n, 11n, 4n, 8n] : [14n, 11n, 5n, 16n]), __th_3);
-      return xaBeX64Emit([71n, 224n, 11n], __th_4);
-    })()));
+    const st4 = (
+      (al_truthy(noTcP) || al_truthy(rawMvP))
+        ? st3
+        : (() => {
+          const __th_1 = st3;
+          const __th_2 = xaBeX64Emit([4n, 11n, ng], __th_1);
+          const __th_3 = xaBeX64Emit([71n, 216n, 11n], __th_2);
+          const __th_4 = xaBeX64Emit((al_truthy(framelessP) ? [14n, 11n, 4n, 8n] : [14n, 11n, 5n, 16n]), __th_3);
+          return xaBeX64Emit([71n, 224n, 11n], __th_4);
+        })()
+    );
     const __th_1 = st4;
     const __th_2 = xaBeX64EmitProfExit(fr, __th_1);
     const __th_3 = xaBeX64EmitEpilogue(fr, __th_2);
