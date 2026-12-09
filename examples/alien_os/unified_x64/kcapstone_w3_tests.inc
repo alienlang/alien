@@ -671,9 +671,10 @@ static _Noreturn void w3_test_neg7_net(void) {
     u64 after_wop = nb_test_set_wire_op_id(prev_wop);
     if (after_wop != (1ull << 52) - 1ull) test_fail("neg7d_wop_wrap", 1);
 
-    /* (c2) Forged OP_FS_BROKER_FETCH replies from files (framing mismatch & photo_cid substitution) MUST fail closed
+    /* (c2) Forged OP_FS_BROKER_FETCH replies from files (framing mismatch, photo_cid substitution & corrupted envelope
+     *      magic/version/opcode/err_code) MUST fail closed
      *      with ZERO Cap32 burn on h_keep! */
-    for (int fmode = 0; fmode < 2; ++fmode) {
+    for (int fmode = 0; fmode < 6; ++fmode) {
         u64 fva = U_HEAP + 106ull * PG;
         (void)sys_mem_cap((unsigned)files_s, SYS_MEM_UNMAP, fva, 1);
         if (sys_mem_cap((unsigned)files_s, SYS_MEM_ALLOC_PAGES, fva, 1) != 1) test_fail("neg7d_forged_alloc", fmode);
@@ -685,7 +686,7 @@ static _Noreturn void w3_test_neg7_net(void) {
         i64 fmsg = w1_call_recv(ap_s, &frdx, &fpva, &frtok);
         if (fpva) (void)sys_mem_cap(ap_s, SYS_MEM_UNMAP, fpva, 1);
         u32 ferr = fmsg >= 0 ? (u32)((fmsg >> 16) & 0xffffu) : 0xffffu;
-        u32 want_err = (fmode == 0) ? CAP_ERR_ARG : CAP_ERR_STALE;
+        u32 want_err = (fmode == 1) ? CAP_ERR_STALE : CAP_ERR_ARG;
         if (fmsg < 0 || frtok != f_otok || ferr != want_err ||
             (rd_u16(g_cap32_tbl, hk_slot * 32ull + 26ull) & 3u) != 3u || nb_test_in_flight() != 0)
             test_fail("neg7d_forged_files", (i64)((fmode << 16) | ferr));
