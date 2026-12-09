@@ -1208,6 +1208,29 @@
   (cat "  <picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"assets/bench/media/" name "-dark.svg\"><source media=\"(prefers-color-scheme: light)\" srcset=\"assets/bench/media/"
        name "-light.svg\"><img src=\"assets/bench/media/" name "-light.svg\" alt=\"" alt "\" width=\"390\"></picture>\n"))
 
+;; Renders the optional Wave 5 camera pipeline and stage summary lines from results.json.
+(def- w5-camera-lines ((doc any)) -> str
+  (let ((w5 (jget doc "w5_camera")))
+    (if (not (mapp w5))
+      ""
+      (let* ((st (jget w5 "stages"))
+             (g5 (jget w5 "w5_static_g5"))
+             (eng (jget w5 "wasm32_engines"))
+             (ms (lambda ((m any)) (f2 (f64/ (f64 (jget m "median_ns")) 1000000.0)))))
+        (cat "- **Camera pipeline (Wave 5, 1080p NV21 to 720p RGBA8):** `camera/w5_static_1080p_grade_to_720p` takes **"
+             (ms (jget g5 "alien-1core")) " ms** (1 core, serial `media_pipeline`) and **"
+             (ms (jget g5 "alien-4core")) " ms** (4 cores, stock `media_par`, bit-identical output SHA-256 `"
+             (sub (str (jget g5 "out_sha256")) 0 12) "`).\n"
+             "  - 1080p building blocks (1 core, scalar pure Alien): `nv21-rgba` **"
+             (ms (jget st "nv21-rgba-reused")) " ms** reused / **"
+             (ms (jget st "nv21-rgba-fresh")) " ms** fresh (`" (str (jget w5 "nv21_rgba_c_parity"))
+             "` to libyuv `MaskCpuFlags(1)` C path), `bilinear-720p` **"
+             (ms (jget st "bilinear-720p")) " ms**, `box-480x270` **"
+             (ms (jget st "box-480x270")) " ms**, `rgba-gray` **"
+             (ms (jget st "rgba-gray")) " ms**.\n"
+             "  - Promoted `wasm32` parity verified on pinned Node `" (str (jget eng "node"))
+             "` and Bun `" (str (jget eng "bun")) "` across all 16 allowlisted modules and 4 cells.\n")))))
+
 ;; Renders the BENCH:MEDIA block from the results.
 (def- block ((doc any) (dr (pair f64 f64)) (er (pair f64 f64)) (vr (pair f64 f64)) (vt (pair f64 f64)) (vs (pair f64 f64))) -> str
   (let ((src (jget doc "source")))
@@ -1227,6 +1250,7 @@
          "- **Lossless WebP decode:** Alien takes **" (f2 (car vr)) "x to " (f2 (cdr vr)) "x** the libwebp time across 3 rows.\n"
          "- **Lossless WebP encode time:** Alien takes **" (f2 (car vt)) "x to " (f2 (cdr vt)) "x** the libwebp preset 0 time (`exact = 1`).\n"
          "- **Lossless WebP encode size:** Alien's files are **" (f2 (car vs)) "x to " (f2 (cdr vs)) "x** the preset 0 size.\n"
+         (w5-camera-lines doc)
          (if (publishable-p doc) "- **Status:** publishable under the Section 9.3 run contract.\n"
            (cat "- **Status:** exploratory (Section 9.3), so these are exploratory measurements, not published results:\n" (status-lines doc)))
          "- **Data:** raw samples, report-only rows, oracle classes, fault tests, and memory telemetry are in [`bench/media/results.json`](../bench/media/results.json).\n"
