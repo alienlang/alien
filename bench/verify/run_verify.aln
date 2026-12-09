@@ -4907,12 +4907,12 @@
                                "(def xa-umac-def-has-spec-p "
                                "(def xa-xao-collect-mg-pub-syms "
                                "(def xa-xao-collect-mg-priv-syms ")))
-              ;; `xme4` is the signed per-unit expansion-cache key version carrying XAO literal-alias metadata.
+              ;; `xme6` is the signed per-unit expansion-cache key version carrying XAO literal-alias & type-export metadata.
               (miss-lk (rv-first-missing-substr linker-code
                          (list "(def xal-sha256-multi-hex "
                                "\"alien-xao-cache-v1\\n\""
                                "\"xmac2\""
-                               "\"xme4\""))))
+                               "\"xme6\""))))
          (cond
            ((not (and (has cmap "MAX_MACRO_WAVES") (= (get cmap "MAX_MACRO_WAVES") 16)))
             (cons 'err "Live macro parity gate: MAX_MACRO_WAVES != 16 in alien_macro_proofs.lean!"))
@@ -5709,7 +5709,71 @@
                                   (eq (car r-res) 'err) (eq (car r-qual) 'err))
                "unsupported explicit binders (_, pattern, __rv_scrut, qualified) must fail closed"))
          (lean-bin (sh/find-lean)))
-    (if (null lean-bin) ok (rv-st-pattern-def-contract-lean tdir lean-bin ok))))
+    (if (null lean-bin)
+      (progn
+        (print "[SKIP] pattern-def explicit-binder live Lean kernel self-test: lean not found")
+        (cons ok t))
+      (cons (rv-st-pattern-def-contract-lean tdir lean-bin ok) nil))))
+
+;; Unit self-tests for contract completeness (dropped/duplicate entries, wired into both the static and the
+;; clean-scope layers) and protected/_root_. decoy rejection across def, theorem and abbrev declarations.
+(def rv-st-contract-completeness-and-protected (tdir ok) (!io !fs !exec !try)
+  (let* ((c-ok (rv-check-contract-completeness (list "theorem p1_plain : True") "MediaProofs.lean"))
+         (c-dup (rv-check-contract-completeness
+                  (list "def f : Nat := 0" "def f : Nat := 0") "MediaProofs.lean"))
+         (p-code (cat "namespace MediaProofs\n"
+                      "protected def areaOverlapSum : Nat := 0\n"
+                      "def _root_.clampRange : Nat := 0\n"
+                      "def clampRange : Nat := 0\n"
+                      "protected theorem p1_plain : True := trivial\n"
+                      "theorem _root_.p2_plain : True := trivial\n"
+                      "theorem p2_plain : True := trivial\n"
+                      "abbrev _root_.chOf : Nat := 0\n"
+                      "instance _root_.accv : Inhabited Nat := ⟨0⟩\n"
+                      "def accv : Nat := 0\n"
+                      "def chOf : Nat := 0\n"
+                      "end MediaProofs\n"))
+         (ext (rv-extract-contract-decls-loop p-code 0 (len p-code) 0 -1 nil t (map) (map) (map)))
+         (decls (at ext 0))
+         (prot-set (at ext 1))
+         (root-set (at ext 2))
+         (e-pdef (rv-check-contract-entries decls prot-set root-set
+                   (list "def areaOverlapSum : Nat := 0") "MediaProofs.lean"))
+         (e-root (rv-check-contract-entries decls prot-set root-set
+                   (list "def clampRange : Nat := 0") "MediaProofs.lean"))
+         (e-pthm (rv-check-contract-entries decls prot-set root-set
+                   (list "theorem p1_plain : True") "MediaProofs.lean"))
+         (ok (rv-st-check ok (and (eq (car c-ok) 'err) (s/contains (cdr c-ok) "missing required theorem"))
+               "contract completeness check must reject contracts missing required theorem entries"))
+         (ok (rv-st-check ok (and (eq (car c-dup) 'err) (s/contains (cdr c-dup) "duplicate contract entry"))
+               "contract completeness check must reject duplicate contract entries"))
+         (ok (rv-st-check ok (and (eq (car e-pdef) 'err) (s/contains (cdr e-pdef) "protected"))
+               "static contract binder must reject protected def declarations"))
+         (ok (rv-st-check ok (and (eq (car e-root) 'err) (s/contains (cdr e-root) "_root_."))
+               "static contract binder must reject _root_. decoy declarations colliding with contract keys"))
+         (ok (rv-st-check ok (and (eq (car e-pthm) 'err) (s/contains (cdr e-pthm) "protected"))
+               "static contract binder must reject protected theorem declarations"))
+         (e-rthm (rv-check-contract-entries decls prot-set root-set (list "theorem p2_plain : True") "MediaProofs.lean"))
+         (e-rabb (rv-check-contract-entries decls prot-set root-set (list "def chOf : Nat := 0") "MediaProofs.lean"))
+         (ok (rv-st-check ok (and (eq (car e-rthm) 'err) (s/contains (cdr e-rthm) "_root_."))
+               "static contract binder must reject _root_. theorem decoys colliding with contract keys"))
+         (ok (rv-st-check ok (and (eq (car e-rabb) 'err) (s/contains (cdr e-rabb) "_root_."))
+               "static contract binder must reject _root_. abbrev decoys colliding with contract keys"))
+         (e-rins (rv-check-contract-entries decls prot-set root-set (list "def accv : Nat := 0") "MediaProofs.lean"))
+         (ok (rv-st-check ok (and (eq (car e-rins) 'err) (s/contains (cdr e-rins) "_root_."))
+               "static contract binder must reject _root_. instance decoys colliding with contract keys"))
+         (croot (sh/path-join tdir "contract_root"))
+         (_mk (sh/mkdir-p (sh/path-join croot "bench/verify/media")))
+         (_w (rv-try-write-file (sh/path-join croot "bench/verify/media/MediaContract.txt") "theorem p1_plain : True\n"))
+         (raw1 "namespace MediaProofs\ntheorem p1_plain : True := trivial\nend MediaProofs\n")
+         (w-static (rv-check-file-contract raw1 "MediaProofs.lean" croot))
+         (w-kernel (rv-run-lean-contract-check croot "bench/verify/media/MediaContract.txt" "MediaProofs.lean" "MediaProofs"
+                     tdir "" nil 60))
+         (ok (rv-st-check ok (and (eq (car w-static) 'err) (s/contains (cdr w-static) "missing required theorem"))
+               "static contract gate must reject an incomplete contract file"))
+         (ok (rv-st-check ok (and (eq (car w-kernel) 'err) (s/contains (cdr w-kernel) "missing required theorem"))
+               "clean-scope contract gate must reject an incomplete contract file before running Lean")))
+    ok))
 
 ;; Run the complete --summary-selftest suite covering headlines, fail-closed log validation, and CLI exit-2 regressions.
 (def rv-run-summary-selftest (self-exe) (!io !fs !exec !try)
@@ -7158,11 +7222,17 @@
              (ok (rv-st-check ok (equal (rv-build-synth-axiom-audits (list "A.t" "B.u") nil)
                                         "#print axioms _root_.A.t\n#print axioms _root_.B.u\n")
                    "synthetic ACR axiom audit builder must emit _root_-qualified #print axioms lines"))
-             ;; Pattern-def explicit-binder contract renderer unit + live Lean kernel self-tests.
-             (ok (rv-st-pattern-def-contract-units tdir ok))
+             ;; Pattern-def explicit-binder contract renderer unit + live Lean kernel self-tests, plus completeness/protected audits.
+             (pat-r (rv-st-pattern-def-contract-units tdir ok))
+             (ok (rv-st-contract-completeness-and-protected tdir (car pat-r)))
+             (had-skip (cdr pat-r))
              (_rm (sh/rm-rf tdir)))
         (if ok
-          (progn (print "[PASS] run_verify.aln summary-selftest") 0)
+          (progn
+            (print (if had-skip
+                     "[PASS-WITH-SKIPS] run_verify.aln summary-selftest (lean not found; live Lean checks skipped)"
+                     "[PASS] run_verify.aln summary-selftest"))
+            0)
           1)))))
 
 ;; ===========================================================================
@@ -9112,68 +9182,82 @@
   (put m k (cons v (if (has m k) (get m k) nil))))
 
 ;; Extract every top-level/namespace `theorem` header and `def`/`private def` definition from comments-only-stripped
-;; Lean code into a map keyed by `"theorem <name>"` or `"def <name>"` -> list of whitespace-collapsed texts.
-(def rv-extract-contract-decls-loop (code i n depth priv-pos gap acc)
+;; Lean code into #(decls prot-set root-set): decls maps `"theorem <name>"`/`"def <name>"` -> normalized texts,
+;; prot-set records `protected` contract declarations, and root-set records `_root_.`-qualified decoy declarations.
+(def rv-extract-contract-decls-loop (code i n depth priv-pos prot-p gap decls prot-set root-set)
   (if (fx>= i n)
-    acc
+    (vec decls prot-set root-set)
     (let ((c (byte code i)))
       (cond
-        ((rv-ws-p c) (rv-extract-contract-decls-loop code (fx+ i 1) n depth priv-pos t acc))
+        ((rv-ws-p c) (rv-extract-contract-decls-loop code (fx+ i 1) n depth priv-pos prot-p t decls prot-set root-set))
         ((let ((le (rv-skip-lean-literal code i n gap))) (fx> le 0))
-         (rv-extract-contract-decls-loop code (rv-skip-lean-literal code i n gap) n depth -1 t acc))
+         (rv-extract-contract-decls-loop code (rv-skip-lean-literal code i n gap) n depth -1 nil t decls prot-set root-set))
         ((or (fx= c 40) (fx= c 91) (fx= c 123))
-         (rv-extract-contract-decls-loop code (fx+ i 1) n (fx+ depth 1) -1 nil acc))
+         (rv-extract-contract-decls-loop code (fx+ i 1) n (fx+ depth 1) -1 nil nil decls prot-set root-set))
         ((or (fx= c 41) (fx= c 93) (fx= c 125))
-         (rv-extract-contract-decls-loop code (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0) -1 nil acc))
+         (rv-extract-contract-decls-loop code (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0) -1 nil nil decls prot-set root-set))
         ((or (rv-utf8-brace-open-p code i n) (rv-utf8-angle-open-p code i n))
-         (rv-extract-contract-decls-loop code (fx+ i 3) n (fx+ depth 1) -1 nil acc))
+         (rv-extract-contract-decls-loop code (fx+ i 3) n (fx+ depth 1) -1 nil nil decls prot-set root-set))
         ((or (rv-utf8-brace-close-p code i n) (rv-utf8-angle-close-p code i n))
-         (rv-extract-contract-decls-loop code (fx+ i 3) n (if (fx> depth 0) (fx- depth 1) 0) -1 nil acc))
+         (rv-extract-contract-decls-loop code (fx+ i 3) n (if (fx> depth 0) (fx- depth 1) 0) -1 nil nil decls prot-set root-set))
         ((rv-digit-p c)
-         (rv-extract-contract-decls-loop code (rv-scan-lean-numeral code i n) n depth -1 nil acc))
+         (rv-extract-contract-decls-loop code (rv-scan-lean-numeral code i n) n depth -1 nil nil decls prot-set root-set))
         ((fx= c 46)
          (let ((de (rv-scan-dots code i n)))
            (if (and (fx= (fxmod (fx- de i) 3) 1) (fx> (rv-lean-id-first-len code de n) 0))
-             (rv-extract-contract-decls-loop code (rv-lean-ident-end code de n) n depth -1 nil acc)
-             (rv-extract-contract-decls-loop code de n depth -1 nil acc))))
+             (rv-extract-contract-decls-loop code (rv-lean-ident-end code de n) n depth -1 nil nil decls prot-set root-set)
+             (rv-extract-contract-decls-loop code de n depth -1 nil nil decls prot-set root-set))))
         ((fx> (rv-lean-id-first-len code i n) 0)
          (let* ((ed (rv-lean-ident-end code i n))
                 (tok (sub code i ed)))
            (cond
              ((and (fx= depth 0) (equal tok "private"))
-              (rv-extract-contract-decls-loop code ed n depth i nil acc))
-             ((and (fx= depth 0) (rv-decl-modifier-p tok))
-              (rv-extract-contract-decls-loop code ed n depth priv-pos nil acc))
+              (rv-extract-contract-decls-loop code ed n depth i prot-p nil decls prot-set root-set))
+             ((and (fx= depth 0) (equal tok "protected"))
+              (rv-extract-contract-decls-loop code ed n depth priv-pos t nil decls prot-set root-set))
+             ((and (fx= depth 0) (or (rv-decl-modifier-p tok) (equal tok "public") (equal tok "meta")))
+              (rv-extract-contract-decls-loop code ed n depth priv-pos prot-p nil decls prot-set root-set))
              ((and (fx= depth 0) (equal tok "theorem"))
               (let* ((p (rv-skip-ws code ed n))
                      (ned (rv-lean-name-end code p n))
                      (nm (if (fx> ned p) (sub code p ned) ""))
+                     (rset2 (if (and (fx> ned p) (not (rv-lean-kw-p nm)) (s/starts-with nm "_root_."))
+                              (put root-set (rv-last-dot-comp nm) nm)
+                              root-set))
                      (asgn (if (and (fx> ned p) (not (rv-lean-kw-p nm)))
                              (rv-find-thm-assign code ned n 0 nil 0 t)
                              -1)))
                 (if (fx< asgn 0)
-                  (rv-extract-contract-decls-loop code ed n depth -1 nil acc)
-                  (->> (rv-norm-ws (sub code i asgn))
-                    (rv-map-push-list acc (cat "theorem " nm))
-                    (rv-extract-contract-decls-loop code
-                      (fx+ asgn 2)
-                      n
-                      depth
-                      -1
-                      nil)))))
+                  (rv-extract-contract-decls-loop code ed n depth -1 nil nil decls prot-set rset2)
+                  (let* ((hk (cat "theorem " nm))
+                         (pset2 (if prot-p (put prot-set hk t) prot-set))
+                         (d2 (rv-map-push-list decls hk (rv-norm-ws (sub code i asgn)))))
+                    (rv-extract-contract-decls-loop code (fx+ asgn 2) n depth -1 nil nil d2 pset2 rset2)))))
              ((and (fx= depth 0) (equal tok "def"))
               (let* ((p (rv-skip-ws code ed n))
                      (ned (rv-lean-name-end code p n))
                      (nm (if (fx> ned p) (sub code p ned) "")))
                 (if (or (fx<= ned p) (rv-lean-kw-p nm))
-                  (rv-extract-contract-decls-loop code ed n depth -1 nil acc)
+                  (rv-extract-contract-decls-loop code ed n depth -1 nil nil decls prot-set root-set)
                   (let* ((dend (rv-find-def-end code ned n 0 t))
-                         (st (if (fx>= priv-pos 0) priv-pos i)))
-                    (->> (rv-norm-ws (sub code st dend))
-                      (rv-map-push-list acc (cat "def " nm))
-                      (rv-extract-contract-decls-loop code dend n depth -1 t))))))
-             (t (rv-extract-contract-decls-loop code ed n depth -1 nil acc)))))
-        (t (rv-extract-contract-decls-loop code (fx+ i 1) n depth -1 nil acc))))))
+                         (st (if (fx>= priv-pos 0) priv-pos i))
+                         (hk (cat "def " nm))
+                         (pset2 (if prot-p (put prot-set hk t) prot-set))
+                         (rset2 (if (s/starts-with nm "_root_.")
+                                  (put root-set (rv-last-dot-comp nm) nm)
+                                  root-set))
+                         (d2 (rv-map-push-list decls hk (rv-norm-ws (sub code st dend)))))
+                    (rv-extract-contract-decls-loop code dend n depth -1 nil t d2 pset2 rset2)))))
+             ((and (fx= depth 0) (or (rv-ext-decl-kw-p tok) (equal tok "instance")))
+              (let* ((p (rv-skip-ws code ed n))
+                     (ned (rv-lean-name-end code p n))
+                     (nm (if (fx> ned p) (sub code p ned) ""))
+                     (rset2 (if (and (fx> ned p) (not (rv-lean-kw-p nm)) (s/starts-with nm "_root_."))
+                              (put root-set (rv-last-dot-comp nm) nm)
+                              root-set)))
+                (rv-extract-contract-decls-loop code ed n depth -1 nil nil decls prot-set rset2)))
+             (t (rv-extract-contract-decls-loop code ed n depth -1 nil nil decls prot-set root-set)))))
+        (t (rv-extract-contract-decls-loop code (fx+ i 1) n depth -1 nil nil decls prot-set root-set))))))
 
 ;; Parse a frozen contract file into a list of multi-line (or single-line) declaration entries.
 ;; A non-blank line starting at column 0 starts a new entry; indented lines continue it; blank lines end it.
@@ -9208,17 +9292,62 @@
              (kw (if (equal pfx "private def ") "def " pfx)))
         (if (fx> ed st) (cat kw (sub ln st ed)) nil)))))
 
-;; Verify every frozen contract entry binds to exactly one top-level/namespace declaration of that keyword and name
-;; whose comment-stripped (strings-preserved) normalized header matches verbatim (no substring search).
-(def rv-check-contract-entries (decls entries label)
+;; Extract the unqualified declaration name from a `"theorem <name>"` or `"def <name>"` contract head key.
+(def rv-contract-head-name (hk)
+  (cond
+    ((s/starts-with hk "theorem ") (sub hk 8 (len hk)))
+    ((s/starts-with hk "def ") (sub hk 4 (len hk)))
+    (t "")))
+
+;; Validate syntax and uniqueness of every contract entry key, returning ('ok . seen-map) or ('err . msg).
+(def rv-collect-contract-entry-keys (entries label seen)
+  (if (null entries)
+    (cons 'ok seen)
+    (let* ((want (rv-norm-ws (car entries)))
+           (hk (rv-contract-head-key want))
+           (snip (sub want 0 (if (fx< (len want) 72) (len want) 72))))
+      (cond
+        ((fx= (len want) 0) (rv-collect-contract-entry-keys (cdr entries) label seen))
+        ((null hk) (cons 'err (cat label ": malformed contract entry '" snip "'")))
+        ((has seen hk) (cons 'err (cat label ": duplicate contract entry '" hk "'")))
+        (t (rv-collect-contract-entry-keys (cdr entries) label (put seen hk t)))))))
+
+;; Collect required theorem stems of label that have no `"theorem <stem>"` entry in contract key set seen.
+(def rv-check-contract-completeness-loop (reqs seen missing)
+  (if (null reqs)
+    (reverse missing)
+    (let* ((stem (rv-last-dot-comp (car reqs)))
+           (want (cat "theorem " stem)))
+      (rv-check-contract-completeness-loop (cdr reqs) seen
+        (if (has seen want) missing (cons stem missing))))))
+
+;; Fail closed unless entries is non-empty, duplicate-free, and covers every required theorem of label exactly once.
+(def rv-check-contract-completeness (entries label)
+  (let ((rk (rv-collect-contract-entry-keys entries label (map))))
+    (if (not (eq (car rk) 'ok))
+      rk
+      (let ((missing (rv-check-contract-completeness-loop (rv-required-theorems label) (cdr rk) nil)))
+        (if (null missing)
+          (cons 'ok (cdr rk))
+          (cons 'err (cat label ": contract file missing required theorem entry(s): "
+                          (string-join missing ", "))))))))
+
+;; Verify every frozen contract entry binds to exactly one non-protected top-level/namespace declaration of that
+;; keyword and name, with no `_root_.` decoy colliding on its short name, and matching verbatim after ws-normalization.
+(def rv-check-contract-entries (decls prot-set root-set entries label)
   (if (null entries)
     (cons 'ok nil)
     (let* ((want (rv-norm-ws (car entries)))
            (hk (rv-contract-head-key want))
            (snip (sub want 0 (if (fx< (len want) 72) (len want) 72))))
       (cond
-        ((fx= (len want) 0) (rv-check-contract-entries decls (cdr entries) label))
+        ((fx= (len want) 0) (rv-check-contract-entries decls prot-set root-set (cdr entries) label))
         ((null hk) (cons 'err (cat label ": malformed contract entry '" snip "'")))
+        ((has prot-set hk)
+         (cons 'err (cat label ": forbidden 'protected' modifier on contract declaration '" hk "'")))
+        ((has root-set (rv-contract-head-name hk))
+         (cons 'err (cat label ": forbidden '_root_.' decoy declaration '"
+                         (get root-set (rv-contract-head-name hk)) "' colliding with contract '" hk "'")))
         ((not (has decls hk))
          (cons 'err (cat label ": statement contract mismatch for '" snip "'")))
         (t
@@ -9228,7 +9357,7 @@
               (cons 'err (cat label ": duplicate or shadowed contract declaration '" hk "'")))
              ((not (equal (car hits) want))
               (cons 'err (cat label ": statement contract mismatch for '" snip "'")))
-             (t (rv-check-contract-entries decls (cdr entries) label)))))))))
+             (t (rv-check-contract-entries decls prot-set root-set (cdr entries) label)))))))))
 
 ;; Repository-relative path of the frozen statement contract for label, or nil when label has none.
 (def rv-contract-relpath (label)
@@ -9238,7 +9367,7 @@
     ((equal label "AlienDbSafety.lean") "bench/verify/db/AlienDbSafetyContract.txt")
     (t nil)))
 
-;; Checks a proof file against its frozen statement contract file via exact per-declaration binding.
+;; Checks a proof file against its frozen statement contract file via completeness and exact per-declaration binding.
 (def rv-check-file-contract (raw label root) (!fs-ro !exec !try)
   (let ((rel (rv-contract-relpath label)))
     (cond
@@ -9248,12 +9377,15 @@
        (let ((rd (rv-read-nonlink-file (sh/path-join root rel))))
          (if (not (car rd))
            (cons 'err (cat label ": cannot read " rel ": " (cdr rd)))
-           (let* ((entries (rv-parse-contract-entries (cdr rd)))
-                  (code (rv-strip-lean-comments-only raw))
-                  (decls (rv-extract-contract-decls-loop code 0 (len code) 0 -1 t (map))))
+           (let ((entries (rv-parse-contract-entries (cdr rd))))
              (if (null entries)
                (cons 'err (cat label ": " rel " is empty"))
-               (rv-check-contract-entries decls entries label)))))))))
+               (let ((cc (rv-check-contract-completeness entries label)))
+                 (if (not (eq (car cc) 'ok))
+                   cc
+                   (let* ((code (rv-strip-lean-comments-only raw))
+                          (ext (rv-extract-contract-decls-loop code 0 (len code) 0 -1 nil t (map) (map) (map))))
+                     (rv-check-contract-entries (at ext 0) (at ext 1) (at ext 2) entries label))))))))))))
 
 ;; Find the first bare `:` (neither `:=` nor `::`) at bracket depth 0 in entry starting from i, or -1.
 (def rv-find-entry-colon (s i n depth gap)
@@ -9470,24 +9602,29 @@
          (if (not (car rd))
            (cons 'err (cat label ": cannot read " rel ": " (cdr rd)))
            (let* ((entries (rv-parse-contract-entries (cdr rd)))
-                  (body (rv-render-contract-entries-loop mod entries nil)))
-             (if (not (eq (car body) 'ok))
-               (cons 'err (cat label ": " (cdr body)))
-               (let* ((chk-path (sh/path-join snap-dir "_ContractCheck.lean"))
-                      (src (cat hdr (cdr body) "end _ContractCheck\n"))
-                      (wr (rv-try-write-file chk-path src)))
-                 (if (not (car wr))
-                   (cons 'err (cat label ": failed to write _ContractCheck.lean: " (cdr wr)))
-                   (let* ((res (sh/exec-timeout tsecs env-pairs (list lean-bin "-DwarningAsError=true" chk-path) ""))
-                          (out (cat (at res 1) (at res 2))))
-                     (cond
-                       ((not (fx= (at res 0) 0))
-                        (cons 'err (cat label ": clean-environment Lean contract verification failed (exit "
-                                        (str (at res 0)) ")" (if (fx> (len out) 0) (cat "\n" out) ""))))
-                       ((fx> (len (s/trim out)) 0)
-                        (cons 'err (cat label ": clean-environment Lean contract verification printed unexpected output\n"
-                                        out)))
-                       (t (cons 'ok nil))))))))))))))
+                  (cc (if (null entries)
+                        (cons 'err (cat label ": " rel " is empty"))
+                        (rv-check-contract-completeness entries label))))
+             (if (not (eq (car cc) 'ok))
+               cc
+               (let ((body (rv-render-contract-entries-loop mod entries nil)))
+                 (if (not (eq (car body) 'ok))
+                   (cons 'err (cat label ": " (cdr body)))
+                   (let* ((chk-path (sh/path-join snap-dir "_ContractCheck.lean"))
+                          (src (cat hdr (cdr body) "end _ContractCheck\n"))
+                          (wr (rv-try-write-file chk-path src)))
+                     (if (not (car wr))
+                       (cons 'err (cat label ": failed to write _ContractCheck.lean: " (cdr wr)))
+                       (let* ((res (sh/exec-timeout tsecs env-pairs (list lean-bin "-DwarningAsError=true" chk-path) ""))
+                              (out (cat (at res 1) (at res 2))))
+                         (cond
+                           ((not (fx= (at res 0) 0))
+                            (cons 'err (cat label ": clean-environment Lean contract verification failed (exit "
+                                            (str (at res 0)) ")" (if (fx> (len out) 0) (cat "\n" out) ""))))
+                           ((fx> (len (s/trim out)) 0)
+                            (cons 'err (cat label ": clean-environment Lean contract verification printed unexpected output\n"
+                                            out)))
+                           (t (cons 'ok nil))))))))))))))))
 
 ;; Insert each string in keys into map acc.
 (def rv-copy-map-keys (keys acc)
