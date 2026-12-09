@@ -1,5 +1,5 @@
-import { AlienWebHost } from "./am_web_host.mjs";
-import { AlienWebNativeRegistry, installStandardServices, scanFlatJson } from "./am_web_native.mjs";
+import { AlienWebHost } from "./alien_touch_web.mjs";
+import { AlienWebNativeRegistry, installStandardServices, scanFlatJson } from "./alien_touch_web.mjs";
 const M = (n) => document.querySelector(`meta[name="${n}"]`)?.content || "";
 const E = (d, t, c, x) => { const e = d.createElement(t); if (c) e.className = c; if (x != null) e.textContent = x; return e; };
 const Q = (s) => new URLSearchParams(s);
