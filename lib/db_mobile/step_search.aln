@@ -1,35 +1,32 @@
 ;;; Pure search-profile ADMQ/ADMR state machine wrapping step_core + instant BM25 search & ADMF/ADMD segments
-;;; (docs/ALIEN-DB-MOBILE-DESIGN.md sections 6.4, 7.1-7.7, 15.2).
-;;; Strictly zero vector imports so `profile_search` links no HNSW/vector code while rejecting vector structures
-;;; and OP-VECTOR-SEARCH with STATUS-UNSUPPORTED-PROFILE.
+;;; (docs/ALIEN-DB-MOBILE-DESIGN.md sections 6.3, 6.4, 7.1-7.7, 15.2).
+;;; Strictly zero vector imports so `profile_search` links no HNSW/vector code.
+;;; Seals: PHASE-READY & writable/quiescent gates on search maintain actions, durable manifest STRUCT-KIND-SEARCH
+;;; registration & drop (enabling profile downgrade after checkpoint), fail-closed index updates on publish
+;;; (zero swallowed search-put errors, zero ADMR re-decode), and live-query invalidation on layout install.
 ;;; Pure (--caps none --strict-types); zero generic (str x); 100% tail-recursive.
 (module db_mobile.step_search
   (export
-    SearchState searchstate-core searchstate-indexes searchstate-caches searchstate-staged-ops
+    SearchState searchstate-core searchstate-indexes searchstate-caches
     SearchStepOut searchstepout-state searchstepout-resp searchstepout-poisoned
     search-state-new search-state-with-core search-step-msg search-step-raw search-step-raw-budget)
 
   (import result :as res)
   (import db.types :as dbt)
   (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.codec :as cd)
   (import db_mobile.engine :as en)
-  (import db_mobile.live :as lv)
   (import db_mobile.search :as srch)
   (import db_mobile.search_seg :as sseg)
   (import db_mobile.step_codec :as sc)
   (import db_mobile.step_core :as core)
 
-  ;; Staged search write action applied only when its transaction LSN publishes (section 6.4).
-  (data SearchStageOp
-    (SStagePut (tid i64) (pk i64))
-    (SStageDel (tid i64) (pk i64)))
-
-  ;; Search-profile handle state: CoreState + per-table SearchIndex + keystroke SearchCache + staged write hooks.
+  ;; Search-profile handle state: CoreState + per-table SearchIndex + keystroke SearchCache.
   (struct SearchState
     (core core/CoreState)
     (indexes (map i64 srch/SearchIndex))
-    (caches (map i64 srch/SearchCache))
-    (staged-ops (map i64 (list SearchStageOp))))
+    (caches (map i64 srch/SearchCache)))
 
   ;; Output of executing one search-profile ADMQ step.
   (struct SearchStepOut
@@ -39,11 +36,11 @@
 
   ;; Construct an uninitialized SearchState for profile (PROFILE-SEARCH or PROFILE-FULL).
   (def search-state-new ((profile i64) (decode-budget i64)) -> SearchState
-    (make-searchstate (core/core-state-new profile decode-budget) (map) (map) (map)))
+    (make-searchstate (core/core-state-new profile decode-budget) (map) (map)))
 
   ;; Return a copy of st with updated CoreState.
   (def search-state-with-core ((st SearchState) (c core/CoreState)) -> SearchState
-    (make-searchstate c (searchstate-indexes st) (searchstate-caches st) (searchstate-staged-ops st)))
+    (make-searchstate c (searchstate-indexes st) (searchstate-caches st)))
 
   ;; Build an error SearchStepOut.
   (def- fail-out ((st SearchState) (code i64) (msg str)) -> SearchStepOut
@@ -56,7 +53,7 @@
                         (fx= (core/corestate-phase (searchstate-core st)) (core/PHASE-POISONED))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Search Definition, Index Sync & Maintenance Helpers
+  ;; Search Definition Registration, Drop, Maintenance & Publish Sync
   ;; ---------------------------------------------------------------------------
 
   ;; Decode FieldSpec vector from MvList [[col-idx, weight-f64], ...].
@@ -74,7 +71,7 @@
                (dec-fields-loop xs (fx+ i 1) n (vec-set out i (srch/make-fieldspec ci w)))))))
         (_ (res/Err (sc/STATUS-BAD-REQUEST))))))
 
-  ;; Backfill an empty SearchIndex from all existing live rows of tid in snap.
+  ;; Backfill an empty SearchIndex from all live rows of tid in published DbSnap (called only at quiescent point!).
   (def- backfill-rows-loop ((idx srch/SearchIndex) (rows (map i64 dbt/DbRow)) (pks (list i64)))
       -> (res/Result srch/SearchIndex srch/SearchErr)
     (if (null pks)
@@ -84,40 +81,50 @@
           ((res/Err e) (res/Err e))
           ((res/Ok idx1) (backfill-rows-loop idx1 rows (cdr pks)))))))
 
-  ;; Register a table's SearchDef: action 10 [10, tid, def-ver, fields, rank-has-col, rank-col, rank-desc].
+  ;; Register SearchDef: action 10 [10, tid, def-ver, fields, rank-has-col, rank-col, rank-desc].
+  ;; Enforces section 6.3 quiescent gate (READY, writable, 0 staged txns, published == durable) and records
+  ;; STRUCT-KIND-SEARCH in CoreState.active-structs so manifests enforce section 15.2 profile gating!
   (def- maintain-search-register ((st SearchState) (xs (vec pr/Mv))) -> SearchStepOut
-    (let ((eng (core/corestate-eng (searchstate-core st))))
-      (if (or (null eng) (not (fx= (vec-len xs) 7)))
-        (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid search-register args")
-        (let ((tid (sc/mv-as-int (vec-ref xs 1))) (dv (sc/mv-as-int (vec-ref xs 2)))
-              (fls (sc/mv-as-list (vec-ref xs 3))) (rh (sc/mv-as-bool-tag (vec-ref xs 4)))
-              (rc (sc/mv-as-int (vec-ref xs 5))) (rd (sc/mv-as-bool-tag (vec-ref xs 6))))
-          (if (or (null tid) (null dv) (null fls) (fx< rh 0) (null rc) (fx< rd 0)
-                  (fx< (vec-len fls) 1) (fx> (vec-len fls) (srch/SEARCH-MAX-FIELDS)))
-            (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid search definition")
-            (let ((nf (vec-len fls)))
-              (match (dec-fields-loop fls 0 nf (vec-make nf (srch/make-fieldspec 0 1.0)))
-                ((res/Err e) (fail-out st e "adms: invalid search fields"))
-                ((res/Ok fvec)
-                 (let ((sd (srch/make-searchdef tid dv fvec (srch/make-staticrankspec (fx= rh 1) rc (fx= rd 1)))))
-                   (match (srch/search-index-new sd)
-                     ((res/Err se) (fail-out st (sc/status-from-search (srch/search-err-code se))
-                                             (srch/search-err-msg se)))
-                     ((res/Ok idx0)
-                      (let* ((tbls (en/dbsnap-tables (en/engine-pub-snap eng)))
-                             (idx-r (if (has tbls tid)
-                                      (let ((rows (en/tablesnap-rows (get tbls tid))))
-                                        (backfill-rows-loop idx0 rows (map-keys rows)))
-                                      (res/Ok idx0))))
-                        (match idx-r
-                          ((res/Err se) (fail-out st (sc/status-from-search (srch/search-err-code se))
-                                                  (srch/search-err-msg se)))
-                          ((res/Ok idx1)
-                           (let ((st1 (make-searchstate (searchstate-core st) (put (searchstate-indexes st) tid idx1)
-                                                        (del (searchstate-caches st) tid)
-                                                        (searchstate-staged-ops st))))
-                             (ok-out st1 (sc/mv-list-2 (pr/MvInt (srch/search-index-live-n idx1))
-                                                       (pr/MvInt (srch/search-index-gen idx1)))))))))))))))))))
+    (let* ((c (searchstate-core st)) (eng (core/corestate-eng c)))
+      (cond
+        ((not (core/core-state-quiescent-p c))
+         (fail-out st (sc/status-from-eng (en/EngInvalidState))
+                   "adms: search-register requires ready, writable, quiescent handle"))
+        ((or (null eng) (not (fx= (vec-len xs) 7)))
+         (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid search-register args"))
+        (t
+         (let ((tid (sc/mv-as-int (vec-ref xs 1))) (dv (sc/mv-as-int (vec-ref xs 2)))
+               (fls (sc/mv-as-list (vec-ref xs 3))) (rh (sc/mv-as-bool-tag (vec-ref xs 4)))
+               (rc (sc/mv-as-int (vec-ref xs 5))) (rd (sc/mv-as-bool-tag (vec-ref xs 6))))
+           (if (or (null tid) (null dv) (null fls) (fx< rh 0) (null rc) (fx< rd 0)
+                   (fx< tid 1) (fx< dv 1) (fx< (vec-len fls) 1) (fx> (vec-len fls) (srch/SEARCH-MAX-FIELDS)))
+             (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid search definition")
+             (let ((nf (vec-len fls)))
+               (match (dec-fields-loop fls 0 nf (vec-make nf (srch/make-fieldspec 0 1.0)))
+                 ((res/Err e) (fail-out st e "adms: invalid search fields"))
+                 ((res/Ok fvec)
+                  (let ((sd (srch/make-searchdef tid dv fvec (srch/make-staticrankspec (fx= rh 1) rc (fx= rd 1)))))
+                    (match (srch/search-index-new sd)
+                      ((res/Err se) (fail-out st (sc/status-from-search (srch/search-err-code se))
+                                              (srch/search-err-msg se)))
+                      ((res/Ok idx0)
+                       (let* ((tbls (en/dbsnap-tables (en/engine-pub-snap eng)))
+                              (idx-r (if (has tbls tid)
+                                       (let ((rows (en/tablesnap-rows (get tbls tid))))
+                                         (backfill-rows-loop idx0 rows (cd/sort-i64 (map-keys rows) nil)))
+                                       (res/Ok idx0))))
+                         (match idx-r
+                           ((res/Err se) (fail-out st (sc/status-from-search (srch/search-err-code se))
+                                                   (srch/search-err-msg se)))
+                           ((res/Ok idx1)
+                            (match (core/core-state-register-struct
+                                     c (sg/make-structentry tid dv (sg/STRUCT-KIND-SEARCH) t))
+                              ((res/Err e) (fail-out st e "adms: too many local structures"))
+                              ((res/Ok c1)
+                               (let ((st1 (make-searchstate c1 (put (searchstate-indexes st) tid idx1)
+                                                            (del (searchstate-caches st) tid))))
+                                 (ok-out st1 (sc/mv-list-2 (pr/MvInt (srch/search-index-live-n idx1))
+                                                           (pr/MvInt (srch/search-index-gen idx1))))))))))))))))))))))
 
   ;; Encode PersistedSearchSeg list into an MvList [[seg-id, admf-bytes, admd-bytes], ...].
   (def- seg-pairs-mv-loop ((ps (list sseg/PersistedSearchSeg)) (i i64) (out (!vec pr/Mv))) -> (vec pr/Mv)
@@ -146,121 +153,102 @@
                (dec-seg-pairs-loop xs (fx+ i 1) n (cons (sseg/make-persistedsearchseg sid a d) acc))))))
         (_ (res/Err (sc/STATUS-BAD-REQUEST))))))
 
-  ;; Handle search-specific OP-MAINTAIN actions 10..14 (register, flush-delta, merge, encode-segs, reopen-segs).
+  ;; Handle search OP-MAINTAIN actions 10..15 (10=register, 11=flush-delta, 12=merge, 13=encode-segs,
+  ;; 14=reopen-segs, 15=drop-search). Enforces READY & writable gate on every mutating action!
   (def- handle-search-maintain ((st SearchState) (act i64) (xs (vec pr/Mv))) -> SearchStepOut
-    (cond
-      ((fx= act 10) (maintain-search-register st xs))
-      ((and (fx= act 11) (fx= (vec-len xs) 2))
-       (let ((tid (sc/mv-as-int (vec-ref xs 1))))
-         (if (or (null tid) (not (has (searchstate-indexes st) tid)))
-           (fail-out st (sc/STATUS-INDEX-UNAVAILABLE) "adms: search index not found")
-           (let* ((idx1 (srch/search-flush-delta (get (searchstate-indexes st) tid)))
-                  (c1 (core/core-state-invalidate-struct (searchstate-core st) tid))
-                  (st1 (make-searchstate c1 (put (searchstate-indexes st) tid idx1)
-                                         (del (searchstate-caches st) tid) (searchstate-staged-ops st))))
-             (ok-out st1 (sc/mv-list-2 (pr/MvInt (srch/search-index-seg-count idx1))
-                                       (pr/MvInt (srch/search-index-gen idx1))))))))
-      ((and (fx= act 12) (fx= (vec-len xs) 3))
-       (let ((tid (sc/mv-as-int (vec-ref xs 1))) (md (sc/mv-as-int (vec-ref xs 2))))
-         (if (or (null tid) (null md) (not (has (searchstate-indexes st) tid)))
-           (fail-out st (sc/STATUS-INDEX-UNAVAILABLE) "adms: search index not found")
-           (let* ((idx1 (srch/search-merge-budgeted (get (searchstate-indexes st) tid) md))
-                  (c1 (core/core-state-invalidate-struct (searchstate-core st) tid))
-                  (st1 (make-searchstate c1 (put (searchstate-indexes st) tid idx1)
-                                         (del (searchstate-caches st) tid) (searchstate-staged-ops st))))
-             (ok-out st1 (sc/mv-list-2 (pr/MvInt (srch/search-index-seg-count idx1))
-                                       (pr/MvInt (srch/search-index-gen idx1))))))))
-      ((and (fx= act 13) (fx= (vec-len xs) 2))
-       (let ((tid (sc/mv-as-int (vec-ref xs 1))))
-         (if (or (null tid) (not (has (searchstate-indexes st) tid)))
-           (fail-out st (sc/STATUS-INDEX-UNAVAILABLE) "adms: search index not found")
-           (let ((idx (get (searchstate-indexes st) tid)))
-             (match (sseg/search-index-encode-segs idx)
-               ((res/Err se) (fail-out st (sc/status-from-search-seg (sseg/search-seg-err-code se))
-                                       (sseg/search-seg-err-msg se)))
-               ((res/Ok ps)
-                (let* ((n (len ps))
-                       (pmv (if (fx= n 0) (sc/mv-list-0) (pr/MvList (seg-pairs-mv-loop ps 0 (vec-make n (pr/MvNull)))))))
-                  (ok-out st (sc/mv-list-3 (pr/MvInt (srch/search-index-gen idx))
-                                           (pr/MvInt (srch/search-index-next-seg-id idx)) pmv)))))))))
-      ((and (fx= act 14) (fx= (vec-len xs) 5))
-       (let ((tid (sc/mv-as-int (vec-ref xs 1))) (igen (sc/mv-as-int (vec-ref xs 2)))
-             (nsid (sc/mv-as-int (vec-ref xs 3))) (pmv (sc/mv-as-list (vec-ref xs 4))))
-         (if (or (null tid) (null igen) (null nsid) (null pmv) (not (has (searchstate-indexes st) tid)))
-           (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid search-reopen args")
-           (match (dec-seg-pairs-loop pmv 0 (vec-len pmv) nil)
-             ((res/Err e) (fail-out st e "adms: invalid search segment pair list"))
-             ((res/Ok ps)
-              (let ((sd (srch/search-index-def (get (searchstate-indexes st) tid))))
-                (match (sseg/search-index-reopen sd t igen nsid ps)
-                  ((res/Err se) (fail-out st (sc/status-from-search-seg (sseg/search-seg-err-code se))
-                                          (sseg/search-seg-err-msg se)))
-                  ((res/Ok idx1)
-                   (let ((st1 (make-searchstate (searchstate-core st) (put (searchstate-indexes st) tid idx1)
-                                                (del (searchstate-caches st) tid) (searchstate-staged-ops st))))
-                     (ok-out st1 (sc/mv-list-2 (pr/MvInt (srch/search-index-live-n idx1))
-                                               (pr/MvInt (srch/search-index-seg-count idx1)))))))))))))
-      (t (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid search maintain action"))))
+    (let* ((c (searchstate-core st)) (eng (core/corestate-eng c)))
+      (cond
+        ((or (not (fx= (core/corestate-phase c) (core/PHASE-READY))) (null eng))
+         (fail-out st (sc/STATUS-NOT-OPEN) "adms: search maintenance requires ready handle"))
+        ((and (not (fx= act 13)) (en/engine-read-only eng))
+         (fail-out st (sc/status-from-eng (en/EngReadOnly)) "adms: search maintenance forbidden on read-only handle"))
+        ((fx= act 10) (maintain-search-register st xs))
+        ((and (fx= act 11) (fx= (vec-len xs) 2))
+         (let ((tid (sc/mv-as-int (vec-ref xs 1))))
+           (if (or (null tid) (not (has (searchstate-indexes st) tid)))
+             (fail-out st (sc/STATUS-INDEX-UNAVAILABLE) "adms: search index not found")
+             (let* ((idx1 (srch/search-flush-delta (get (searchstate-indexes st) tid)))
+                    (c1 (core/core-state-invalidate-struct c tid))
+                    (st1 (make-searchstate c1 (put (searchstate-indexes st) tid idx1)
+                                           (del (searchstate-caches st) tid))))
+               (ok-out st1 (sc/mv-list-2 (pr/MvInt (srch/search-index-seg-count idx1))
+                                         (pr/MvInt (srch/search-index-gen idx1))))))))
+        ((and (fx= act 12) (fx= (vec-len xs) 3))
+         (let ((tid (sc/mv-as-int (vec-ref xs 1))) (md (sc/mv-as-int (vec-ref xs 2))))
+           (if (or (null tid) (null md) (not (has (searchstate-indexes st) tid)))
+             (fail-out st (sc/STATUS-INDEX-UNAVAILABLE) "adms: search index not found")
+             (let* ((idx1 (srch/search-merge-budgeted (get (searchstate-indexes st) tid) md))
+                    (c1 (core/core-state-invalidate-struct c tid))
+                    (st1 (make-searchstate c1 (put (searchstate-indexes st) tid idx1)
+                                           (del (searchstate-caches st) tid))))
+               (ok-out st1 (sc/mv-list-2 (pr/MvInt (srch/search-index-seg-count idx1))
+                                         (pr/MvInt (srch/search-index-gen idx1))))))))
+        ((and (fx= act 13) (fx= (vec-len xs) 2))
+         (let ((tid (sc/mv-as-int (vec-ref xs 1))))
+           (if (or (null tid) (not (has (searchstate-indexes st) tid)))
+             (fail-out st (sc/STATUS-INDEX-UNAVAILABLE) "adms: search index not found")
+             (let ((idx (get (searchstate-indexes st) tid)))
+               (match (sseg/search-index-encode-segs idx)
+                 ((res/Err se) (fail-out st (sc/status-from-search-seg (sseg/search-seg-err-code se))
+                                         (sseg/search-seg-err-msg se)))
+                 ((res/Ok ps)
+                  (let* ((n (len ps))
+                         (pmv (if (fx= n 0) (sc/mv-list-0) (pr/MvList (seg-pairs-mv-loop ps 0 (vec-make n (pr/MvNull)))))))
+                    (ok-out st (sc/mv-list-3 (pr/MvInt (srch/search-index-gen idx))
+                                             (pr/MvInt (srch/search-index-next-seg-id idx)) pmv)))))))))
+        ((and (fx= act 14) (fx= (vec-len xs) 5))
+         (if (not (core/core-state-quiescent-p c))
+           (fail-out st (sc/status-from-eng (en/EngInvalidState)) "adms: search-reopen requires quiescent handle")
+           (let ((tid (sc/mv-as-int (vec-ref xs 1))) (igen (sc/mv-as-int (vec-ref xs 2)))
+                 (nsid (sc/mv-as-int (vec-ref xs 3))) (pmv (sc/mv-as-list (vec-ref xs 4))))
+             (if (or (null tid) (null igen) (null nsid) (null pmv) (not (has (searchstate-indexes st) tid)))
+               (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid search-reopen args")
+               (match (dec-seg-pairs-loop pmv 0 (vec-len pmv) nil)
+                 ((res/Err e) (fail-out st e "adms: invalid search segment pair list"))
+                 ((res/Ok ps)
+                  (let ((sd (srch/search-index-def (get (searchstate-indexes st) tid))))
+                    (match (sseg/search-index-reopen sd t igen nsid ps)
+                      ((res/Err se) (fail-out st (sc/status-from-search-seg (sseg/search-seg-err-code se))
+                                              (sseg/search-seg-err-msg se)))
+                      ((res/Ok idx1)
+                       (let ((st1 (make-searchstate (core/core-state-invalidate-struct c tid)
+                                                    (put (searchstate-indexes st) tid idx1)
+                                                    (del (searchstate-caches st) tid))))
+                         (ok-out st1 (sc/mv-list-2 (pr/MvInt (srch/search-index-live-n idx1))
+                                                   (pr/MvInt (srch/search-index-seg-count idx1))))))))))))))
+        ((and (fx= act 15) (fx= (vec-len xs) 2))
+         (if (not (core/core-state-quiescent-p c))
+           (fail-out st (sc/status-from-eng (en/EngInvalidState)) "adms: search-drop requires quiescent handle")
+           (let ((tid (sc/mv-as-int (vec-ref xs 1))))
+             (if (null tid)
+               (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid search-drop tid")
+               (let* ((c1 (core/core-state-drop-struct c tid))
+                      (st1 (make-searchstate c1 (del (searchstate-indexes st) tid)
+                                             (del (searchstate-caches st) tid))))
+                 (ok-out st1 (sc/mv-list-1 (pr/MvBool t))))))))
+        (t (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid search maintain action")))))
 
-  ;; Collect SearchStageOps from an OP-WRITE ops list for tables that have a registered SearchIndex.
-  (def- extract-stage-ops ((idxs (map i64 srch/SearchIndex)) (xs (vec pr/Mv)) (i i64) (n i64)
-                           (acc (list SearchStageOp))) -> (list SearchStageOp)
-    (if (fx>= i n)
-      (reverse acc)
-      (match (vec-ref xs i)
-        ((pr/MvList item)
-          (let ((k (if (fx>= (vec-len item) 3) (sc/mv-as-int (vec-ref item 0)) nil))
-                (tid (if (fx>= (vec-len item) 3) (sc/mv-as-int (vec-ref item 1)) nil)))
-            (cond
-              ((or (null k) (null tid) (not (has idxs tid)))
-               (extract-stage-ops idxs xs (fx+ i 1) n acc))
-              ((or (fx= k 1) (fx= k 2))
-               (match (sc/mv-to-dbrow (vec-ref item 2))
-                 ((res/Ok row) (extract-stage-ops idxs xs (fx+ i 1) n (cons (SStagePut tid (dbt/dbrow-pk row)) acc)))
-                 ((res/Err _) (extract-stage-ops idxs xs (fx+ i 1) n acc))))
-              ((or (fx= k 3) (fx= k 4))
-               (let ((pk (sc/mv-as-int (vec-ref item 2))))
-                 (if (null pk)
-                   (extract-stage-ops idxs xs (fx+ i 1) n acc)
-                   (let ((sop (if (fx= k 3) (SStagePut tid pk) (SStageDel tid pk))))
-                     (extract-stage-ops idxs xs (fx+ i 1) n (cons sop acc))))))
-              (t (extract-stage-ops idxs xs (fx+ i 1) n acc)))))
-        (_ (extract-stage-ops idxs xs (fx+ i 1) n acc)))))
-
-  ;; Apply one list of published SearchStageOps against the published engine snapshot.
-  (def- apply-search-ops ((eng en/Engine) (idxs (map i64 srch/SearchIndex)) (caches (map i64 srch/SearchCache))
-                          (ops (list SearchStageOp))) -> (pair (map i64 srch/SearchIndex) (map i64 srch/SearchCache))
+  ;; Apply published WriteOps to registered SearchIndexes; fails closed by marking index unavailable on any put error
+  ;; (never silently drops a row while claiming the index is valid!).
+  (def- apply-published-ops ((idxs (map i64 srch/SearchIndex)) (caches (map i64 srch/SearchCache))
+                            (ops (list cd/WriteOp)))
+      -> (pair (map i64 srch/SearchIndex) (map i64 srch/SearchCache))
     (if (null ops)
       (cons idxs caches)
       (match (car ops)
-        ((SStagePut tid pk)
+        ((cd/OpPut tid row)
          (if (not (has idxs tid))
-           (apply-search-ops eng idxs caches (cdr ops))
-           (match (en/eng-get-row eng tid pk)
-             ((res/Ok r)
-              (if (null r)
-                (apply-search-ops eng idxs caches (cdr ops))
-                (match (srch/search-put (get idxs tid) pk (dbt/dbrow-vals r) nil)
-                  ((res/Ok idx1) (apply-search-ops eng (put idxs tid idx1) (del caches tid) (cdr ops)))
-                  ((res/Err _) (apply-search-ops eng idxs caches (cdr ops))))))
-             ((res/Err _) (apply-search-ops eng idxs caches (cdr ops))))))
-        ((SStageDel tid pk)
+           (apply-published-ops idxs caches (cdr ops))
+           (let ((idx (get idxs tid)))
+             (match (srch/search-put idx (dbt/dbrow-pk row) (dbt/dbrow-vals row) nil)
+               ((res/Ok idx1) (apply-published-ops (put idxs tid idx1) (del caches tid) (cdr ops)))
+               ((res/Err _) (apply-published-ops (put idxs tid (srch/search-mark-unavailable idx))
+                                                 (del caches tid) (cdr ops)))))))
+        ((cd/OpDel tid pk)
          (if (not (has idxs tid))
-           (apply-search-ops eng idxs caches (cdr ops))
+           (apply-published-ops idxs caches (cdr ops))
            (let ((idx1 (srch/search-delete (get idxs tid) pk)))
-             (apply-search-ops eng (put idxs tid idx1) (del caches tid) (cdr ops))))))))
-
-  ;; Drain all staged search hooks with LSN <= pub-lsn and apply them to SearchIndexes.
-  (def- sync-published-search ((eng en/Engine) (idxs (map i64 srch/SearchIndex)) (caches (map i64 srch/SearchCache))
-                               (st-ops (map i64 (list SearchStageOp))) (ks (list i64)) (pub-lsn i64))
-      -> (pair (pair (map i64 srch/SearchIndex) (map i64 srch/SearchCache)) (map i64 (list SearchStageOp)))
-    (if (null ks)
-      (cons (cons idxs caches) st-ops)
-      (let ((k (car ks)))
-        (if (fx<= k pub-lsn)
-          (let ((pr0 (apply-search-ops eng idxs caches (get st-ops k))))
-            (sync-published-search eng (car pr0) (cdr pr0) (del st-ops k) (cdr ks) pub-lsn))
-          (sync-published-search eng idxs caches st-ops (cdr ks) pub-lsn)))))
+             (apply-published-ops (put idxs tid idx1) (del caches tid) (cdr ops))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; OP-SEARCH Handler
@@ -277,22 +265,21 @@
 
   ;; OP-SEARCH body: [tid, query-str, k, all-prefix, unranked-matches-only].
   (def- handle-search ((st SearchState) (body pr/Mv)) -> SearchStepOut
-    (let* ((c (searchstate-core st))
-           (eng (core/corestate-eng c)))
+    (let* ((c (searchstate-core st)) (eng (core/corestate-eng c)))
       (if (or (not (fx= (core/corestate-phase c) (core/PHASE-READY))) (null eng))
         (fail-out st (sc/STATUS-NOT-OPEN) "adms: database not ready")
         (let ((xs (sc/mv-as-list body)))
           (if (or (null xs) (not (fx= (vec-len xs) 5)))
             (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid search request")
-            (let ((tid (sc/mv-as-int (vec-ref xs 0)))
-                  (q (sc/mv-as-str (vec-ref xs 1)))
-                  (k (sc/mv-as-int (vec-ref xs 2)))
-                  (ap (sc/mv-as-bool-tag (vec-ref xs 3)))
+            (let ((tid (sc/mv-as-int (vec-ref xs 0))) (q (sc/mv-as-str (vec-ref xs 1)))
+                  (k (sc/mv-as-int (vec-ref xs 2))) (ap (sc/mv-as-bool-tag (vec-ref xs 3)))
                   (unr (sc/mv-as-bool-tag (vec-ref xs 4))))
               (cond
                 ((or (null tid) (null q) (null k) (fx< ap 0) (fx< unr 0))
                  (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid search parameters"))
                 ((not (has (searchstate-indexes st) tid))
+                 (fail-out st (sc/STATUS-INDEX-UNAVAILABLE) "adms: search index unavailable"))
+                ((not (srch/search-index-available-p (get (searchstate-indexes st) tid)))
                  (fail-out st (sc/STATUS-INDEX-UNAVAILABLE) "adms: search index unavailable"))
                 (t
                  (let* ((idx (get (searchstate-indexes st) tid))
@@ -321,8 +308,7 @@
                                  (caches1 (if (null nc)
                                             (del (searchstate-caches st) tid)
                                             (put (searchstate-caches st) tid nc)))
-                                 (st1 (make-searchstate c (searchstate-indexes st) caches1
-                                                        (searchstate-staged-ops st))))
+                                 (st1 (make-searchstate c (searchstate-indexes st) caches1)))
                             (ok-out st1 (sc/mv-list-5 (pr/MvInt hid) (pr/MvInt lsn) hmv
                                                       (pr/MvBool (srch/searchqueryresult-cache-hit qr0))
                                                       (pr/MvInt (srch/search-index-gen idx))))))))))))))))))
@@ -331,36 +317,16 @@
   ;; Top-Level Search-Profile Step Dispatcher
   ;; ---------------------------------------------------------------------------
 
-  ;; Wrap a CoreStepOut, synchronizing published search hooks on OP-WRITE / OP-PERSISTED / OP-FLUSHED.
-  (def- wrap-core-out ((st SearchState) (op i64) (body pr/Mv) (co core/StepOut)) -> SearchStepOut
+  ;; Wrap a CoreStepOut, applying structured last-published-ops directly (zero ADMR re-decode!).
+  (def- wrap-core-out ((st SearchState) (co core/StepOut)) -> SearchStepOut
     (let* ((c1 (core/stepout-state co))
            (resp (core/stepout-resp co))
            (pois (core/stepout-poisoned co))
-           (eng1 (core/corestate-eng c1)))
-      (cond
-        ((and (fx= op (pr/OP-WRITE)) (not (null eng1)))
-         (match (pr/admr-decode resp (pr/ADMP-MAX-HEAP-BYTES))
-           ((res/Ok rmsg)
-            (if (not (fx= (pr/msg-code rmsg) (sc/STATUS-OK)))
-              (make-searchstepout (search-state-with-core st c1) resp pois)
-              (let* ((rxs (sc/mv-as-list (pr/msg-body rmsg)))
-                     (lsn (if (and (not (null rxs)) (fx>= (vec-len rxs) 1)) (sc/mv-as-int (vec-ref rxs 0)) nil))
-                     (bxs (sc/mv-as-list body))
-                     (ops-v (if (and (not (null bxs)) (fx>= (vec-len bxs) 1)) (sc/mv-as-list (vec-ref bxs 0)) nil))
-                     (sops (if (null ops-v) nil (extract-stage-ops (searchstate-indexes st) ops-v 0 (vec-len ops-v) nil)))
-                     (st-ops1 (if (or (null lsn) (null sops))
-                                (searchstate-staged-ops st)
-                                (put (searchstate-staged-ops st) lsn sops))))
-                (make-searchstepout (make-searchstate c1 (searchstate-indexes st) (searchstate-caches st) st-ops1)
-                                    resp pois))))
-           ((res/Err _) (make-searchstepout (search-state-with-core st c1) resp pois))))
-        ((and (or (fx= op (pr/OP-PERSISTED)) (fx= op (pr/OP-FLUSHED))) (not (null eng1)))
-         (let* ((pub (en/engine-published-lsn eng1))
-                (st-ops (searchstate-staged-ops st))
-                (res0 (sync-published-search eng1 (searchstate-indexes st) (searchstate-caches st)
-                                             st-ops (map-keys st-ops) pub)))
-           (make-searchstepout (make-searchstate c1 (car (car res0)) (cdr (car res0)) (cdr res0)) resp pois)))
-        (t (make-searchstepout (search-state-with-core st c1) resp pois)))))
+           (pub-ops (core/corestate-last-published-ops c1)))
+      (if (null pub-ops)
+        (make-searchstepout (search-state-with-core st c1) resp pois)
+        (let ((pr0 (apply-published-ops (searchstate-indexes st) (searchstate-caches st) pub-ops)))
+          (make-searchstepout (make-searchstate c1 (car pr0) (cdr pr0)) resp pois)))))
 
   ;; Execute one decoded ADMQ Msg under SearchState.
   (def search-step-msg ((st SearchState) (msg pr/Msg)) -> SearchStepOut
@@ -373,10 +339,10 @@
         ((fx= op (pr/OP-MAINTAIN))
          (let* ((xs (sc/mv-as-list body))
                 (act (if (and (not (null xs)) (fx>= (vec-len xs) 1)) (sc/mv-as-int (vec-ref xs 0)) nil)))
-           (if (and (not (null xs)) (not (null act)) (fx>= act 10) (fx<= act 14))
+           (if (and (not (null xs)) (not (null act)) (fx>= act 10) (fx<= act 15))
              (handle-search-maintain st act xs)
-             (wrap-core-out st op body (core/core-step-msg c msg)))))
-        (t (wrap-core-out st op body (core/core-step-msg c msg))))))
+             (wrap-core-out st (core/core-step-msg c msg)))))
+        (t (wrap-core-out st (core/core-step-msg c msg))))))
 
   ;; Decode one raw ADMQ binary request under an explicit heap budget and execute it under SearchState.
   (def search-step-raw-budget ((st SearchState) (raw str) (budget i64)) -> SearchStepOut
