@@ -7,6 +7,7 @@
 (module dw.parquet_footer_fast
   (export
     dw-pq-open-footer-fast
+    dw-pq-fast-inflate-plain-page
     dw-pq-fast-decode-plain-chunk)
 
   (import result :as r)
@@ -488,7 +489,7 @@
       (cond
         ((fx< q 0) nil)
         ((fx= tag 0)
-         (if (or (not (fx= q end)) (fx< ver 0) (fx< frows 0) (null root) (not has-gs)) nil
+         (if (or (not (fx= q end)) (fx< ver 0) (fx< frows 0) (not (fx= frows tot)) (null root) (not has-gs)) nil
            (m/make-file "" ver root (apply vec ls) (apply vec gs) tot cb nil (f64-vec-make 0 0.0))))
         (t
          (case fid
@@ -616,9 +617,23 @@
                 (bind ((ok bool) (rem2 i64)) (bp1-all-ones-p buf q ng rem)
                   (if ok (rle1-all-ones-p buf (fx+ q ng) end rem2) nil))))))))))
 
-  ;; Fast single-page V1 PLAIN non-null column chunk decoder (zero Thrift Map, zero page list, zero extra copy!).
-  ;; Returns nil if multi-page, dictionary, V2, CRC-checked, nullable with nulls, or non-PLAIN so caller falls back to full pqp/scan-chunk.
-  (def dw-pq-fast-decode-plain-chunk ((ty s/DwType) (raw-s str) (ch m/Chunk) (rows i64)) -> (? c/DwColChunk)
+  ;; Verify every element of i64-vec v[i..n) fits in Alien's 61-bit signed fixnum domain (zero-alloc on valid lanes).
+  (def- i64-all-fixnum-p ((v i64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (if (and (fixnump (i64-vec-ref v i))
+                (fixnump (i64-vec-ref v (fx+ i 1)))
+                (fixnump (i64-vec-ref v (fx+ i 2)))
+                (fixnump (i64-vec-ref v (fx+ i 3))))
+         (i64-all-fixnum-p v (fx+ i 4) n)
+         nil))
+      ((fx>= i n) t)
+      ((fixnump (i64-vec-ref v i)) (i64-all-fixnum-p v (fx+ i 1) n))
+      (t nil)))
+
+  ;; Inflate and validate a single-page V1 PLAIN non-null column chunk without copying into a typed vector.
+  ;; Returns (decompressed-bytes . value-start-offset) when exact length and NEON-C1 caps hold, else nil.
+  (def dw-pq-fast-inflate-plain-page ((ty s/DwType) (raw-s str) (ch m/Chunk) (rows i64)) -> (? (pair str i64))
     (let* ((leaf (m/chunk-leaf ch))
            (pty (m/leaf-type leaf))
            (end (len raw-s))
@@ -632,29 +647,45 @@
         nil
         (bind ((q i64) (kind i64) (raw i64) (csz i64) (nv i64) (enc i64) (de i64) (has-crc bool))
           (parse-ph1 raw-s 0 end 0 -1 -1 -1 -1 -1 -1 nil)
-          (if (or (fx< q 0) has-crc (not (fx= kind 0)) (not (fx= enc 0)) (not (fx= nv rows))
-                  (fx< csz 0) (fx> csz (fx- end q)) (fx< raw (fx* rows elem-sz)))
-            nil
-            (let ((ip (inflate-page-fast raw-s q (fx+ q csz) raw (m/chunk-codec ch))))
-              (if (null ip)
-                nil
-                (let* ((buf (car ip))
-                       (b0 (cdr ip))
-                       (stop (fx+ b0 raw))
-                       (ldef (m/leaf-def leaf))
-                       (vstart (cond
-                                 ((fx= ldef 0) b0)
-                                 ((and (fx= ldef 1) (fx= de 3) (fx<= 4 (fx- stop b0)))
-                                  (let ((dl (bytes-u32-at buf b0))
-                                        (d0 (fx+ b0 4)))
-                                    (if (and (fx<= dl (fx- stop d0))
-                                             (rle1-all-ones-p buf d0 (fx+ d0 dl) rows))
-                                      (fx+ d0 dl)
-                                      -1)))
-                                 (t -1))))
-                  (cond
-                    ((or (fx< vstart 0) (not (fx= (fx- stop vstart) (fx* rows elem-sz))))
-                     nil)
-                    ((fx= pty 1) (c/ChunkI32 (bytes-to-i32-vec buf vstart rows) nil))
-                    ((fx= pty 2) (c/ChunkI64 (bytes-to-i64-vec buf vstart rows) nil))
-                    (t (c/ChunkF64 (bytes-to-f64-vec buf vstart rows) nil))))))))))))
+          (let* ((data-sz (fx* rows elem-sz))
+                 (max-raw (fx+ data-sz (fx+ 20 rows))))
+            (if (or (fx< q 0) has-crc (not (fx= kind 0)) (not (fx= enc 0)) (not (fx= nv rows))
+                    (fx< csz 0) (fx> csz (fx- end q))
+                    (fx< raw data-sz) (fx> raw (s/DW-MAX-COL-UNCOMP)) (fx> raw max-raw))
+              nil
+              (let ((ip (inflate-page-fast raw-s q (fx+ q csz) raw (m/chunk-codec ch))))
+                (if (null ip)
+                  nil
+                  (let* ((buf (car ip))
+                         (b0 (cdr ip))
+                         (stop (fx+ b0 raw))
+                         (ldef (m/leaf-def leaf))
+                         (vstart (cond
+                                   ((fx= ldef 0) b0)
+                                   ((and (fx= ldef 1) (fx= de 3) (fx<= 4 (fx- stop b0)))
+                                    (let ((dl (bytes-u32-at buf b0))
+                                          (d0 (fx+ b0 4)))
+                                      (if (and (fx<= dl (fx- stop d0))
+                                               (rle1-all-ones-p buf d0 (fx+ d0 dl) rows))
+                                        (fx+ d0 dl)
+                                        -1)))
+                                   (t -1))))
+                    (if (or (fx< vstart 0) (not (fx= (fx- stop vstart) data-sz)))
+                      nil
+                      (cons buf vstart)))))))))))
+
+  ;; Fast single-page V1 PLAIN non-null column chunk decoder (zero Thrift Map, zero page list, zero extra copy!).
+  ;; Returns nil if multi-page, dictionary, V2, CRC-checked, nullable with nulls, or non-PLAIN so caller falls back to full pqp/scan-chunk.
+  (def dw-pq-fast-decode-plain-chunk ((ty s/DwType) (raw-s str) (ch m/Chunk) (rows i64)) -> (? c/DwColChunk)
+    (let ((ip (dw-pq-fast-inflate-plain-page ty raw-s ch rows)))
+      (if (null ip)
+        nil
+        (let ((pty (m/leaf-type (m/chunk-leaf ch)))
+              (buf (car ip))
+              (vstart (cdr ip)))
+          (cond
+            ((fx= pty 1) (c/ChunkI32 (bytes-to-i32-vec buf vstart rows) nil))
+            ((fx= pty 2)
+             (let ((iv (bytes-to-i64-vec buf vstart rows)))
+               (if (i64-all-fixnum-p iv 0 rows) (c/ChunkI64 iv nil) nil)))
+            (t (c/ChunkF64 (bytes-to-f64-vec buf vstart rows) nil))))))))

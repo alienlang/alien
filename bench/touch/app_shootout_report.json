@@ -175,7 +175,7 @@
     },
     "lean4_formal_verification": {
       "module": "lib/touch/verify_touch_theorems.lean",
-      "theorems_verified": 202,
+      "theorems_verified": 277,
       "sorry_count": 0,
       "init_only": true
     },
@@ -225,7 +225,7 @@
     },
     "lean4_formal_verification": {
       "module": "lib/touch/verify_touch_theorems.lean",
-      "theorems_verified": 202,
+      "theorems_verified": 277,
       "sorry_count": 0,
       "init_only": true
     }
@@ -263,11 +263,11 @@
       "design_doc": "docs/TOUCH-PROTOCOL-V2-DESIGN.md (unanimous 3-way review approved)",
       "layout_v2_and_ambs_v2_e2e": "AmLayoutStyle.layout_flags (0 B growth) + Pass-1 persisted wrap_line + single-pass RTL mirror + shared AmAmbsHostGate across iOS/Android/Web",
       "wasm32_aot_core_gz_bytes": 32917,
-      "wasm32_release_gz_bytes": 46168,
+      "wasm32_release_gz_bytes": 46235,
       "wasm32_release_stack_bytes": 12704,
       "live_devtools_and_aot_cli": "devtools-http loopback HUD (--live) + touch_cli build --release --aot-only + O(log N) touch_cli symbolicate",
       "companion_pillar_studio": "examples/alienpic/studio/ (touch.bridges + live ext/ml_mobile AMPK A8_32/Q8_0 kernels, 0 B core bloat)",
-      "lean4_theorems_verified": 202
+      "lean4_theorems_verified": 277
     }
   },
   "wave14_db_varlist_and_live_verification": {
@@ -296,11 +296,11 @@
     },
     "wave14c_varlist_primitives_and_lean4": {
       "design_doc": "docs/TOUCH-VARLIST-PRIM-DESIGN.md (v3 unanimous 3-way review approved)",
-      "wasm32_release_gz_bytes": 48449,
+      "wasm32_release_gz_bytes": 48411,
       "wasm32_release_stack_bytes": 12704,
       "slab_growth_bytes": 0,
       "cli_a11y_lint": "examples/touch/touch_cli.aln a11y-lint [--strict] (0 B release impact)",
-      "lean4_theorems_verified": 202
+      "lean4_theorems_verified": 277
     },
     "wave14d_android15_ndk_r27b_live_check": {
       "device": "Android 15 Emulator (SDK 35, NDK r27b Wave 14C runtime)",
@@ -323,9 +323,9 @@
       "x86_64_branch_miss_reduction_pct": -32.7,
       "w1_to_w5_p50_reduction_pct_range": "-8.0% to -42.8%",
       "am_runtime_c_loc": 1500,
-      "wasm32_release_raw_bytes": 104726,
-      "wasm32_release_gz6_bytes": 45386,
-      "wasm32_gz6_reclaimed_bytes": 3063,
+      "wasm32_release_raw_bytes": 104698,
+      "wasm32_release_gz6_bytes": 45343,
+      "wasm32_gz6_reclaimed_bytes": 3068,
       "wasm32_release_stack_witness_bytes": 12704,
       "wasm32_ip_hits": 0
     },
@@ -353,6 +353,188 @@
         "app_aot_wasm_bytes": 60148,
         "vm_reload_tape_symbols": 0
       }
+    }
+  },
+  "wave16_binary_size_redteam_alienpic22_aot_and_lean227": {
+    "wave16a_wasm32_lto_and_db_mobile_consolidation": {
+      "wasm32_release_raw_bytes": 96975,
+      "wasm32_release_gz6_bytes": 44040,
+      "wasm32_gz6_reclaimed_vs_wave14_bytes": 4371,
+      "wasm32_release_stack_witness_bytes": 13536,
+      "wasm32_dev_raw_bytes": 123436,
+      "wasm32_dev_gz6_bytes": 54907,
+      "wasm32_ip_hits": 0,
+      "alienpic_db_wasm_delta_raw_bytes": -23450,
+      "alienpic_db_wasm_delta_gz9_bytes": -8458,
+      "alienpic_db_engine": "pure lib/db_mobile/{log,registers,search_norm} (0 desktop db.store, 0 B core bloat)"
+    },
+    "wave16b_redteam_and_100pct_host_loc_hygiene": {
+      "providers": [
+        "Claude Opus",
+        "GPT Sol",
+        "Gemini 3.1 Pro"
+      ],
+      "verified_fixes_with_regressions": 6,
+      "max_touch_file_loc": 1958,
+      "host_splits_loc": {
+        "AMUIKitHost.m": "2937 -> 1908",
+        "am_ios_reconciler.c": "2530 -> 1958",
+        "AlienViewReconciler.java": "2290 -> 1800",
+        "am_jni_bridge.c": "2186 -> 1678"
+      },
+      "core_web_js_gz9_bytes": 24456,
+      "core_web_js_gz6_bytes": 24537,
+      "slice_w_host_tests_passed": 115
+    },
+    "wave16c_alienpic_2_2": {
+      "live_url": "https://alienlang.github.io/alien/alienpic/",
+      "a11y_lint_strict_findings": 0,
+      "e2e_flows_passed": 25,
+      "cold_ui_shell_gz9_bytes": 79883,
+      "glue_gz9_bytes": 6136,
+      "features": "live fold-v1 BM25 search bar + Top #id jump, Pull-to-Refresh HLC LWW multi-device sync (ADML-OP-SYNC-MERGE)"
+    },
+    "wave16d_direct_arm64_and_wasm32_aot": {
+      "apple_silicon_alienpic22_direct_arm64_pinch_p50_us": 11.58,
+      "apple_silicon_alienpic22_direct_arm64_pinch_p99_us": 14.5,
+      "apple_silicon_alienpic22_clang_o2_pinch_p50_us": 12.29,
+      "apple_silicon_alienpic22_clang_o2_pinch_p99_us": 15.33,
+      "speedup_direct_arm64_vs_rn_v8_p50": 1.94,
+      "speedup_direct_arm64_vs_rn_v8_p99": 9.1,
+      "apple_silicon_tap_like_direct_arm64_p50_us": 0.33,
+      "apple_silicon_tap_like_clang_o2_p50_us": 0.42,
+      "speedup_tap_like_vs_clang_o2": 1.27,
+      "wasm32_aot_adversarial_parity_cases": 33,
+      "wasm32_aot_core_plus_alienpic_gz9_bytes": 39769
+    },
+    "wave16e_lean227": {
+      "lean4_public_theorems_verified": 227,
+      "lean4_total_theorems_verified": 235
+    }
+  },
+  "wave17_leaf_arm64_native_parity_cli_live_ios_and_lean252": {
+    "wave17a_leaf_arm64_and_wasm32_aot": {
+      "new_leaf_arm64_stubs": [
+        "STUB-CSTR",
+        "STUB-VAL-EQ",
+        "STUB-STR-EQ",
+        "STUB-STR-CAT",
+        "STUB-STR-FROM-INT"
+      ],
+      "apple_silicon_alienpic22_direct_arm64_pinch_p50_us": 11.17,
+      "apple_silicon_alienpic22_direct_arm64_pinch_p99_us": 12.08,
+      "apple_silicon_alienpic22_clang_o2_pinch_p50_us": 11.71,
+      "apple_silicon_alienpic22_clang_o2_pinch_p99_us": 14.33,
+      "speedup_vs_clang_o2_pinch_p50": 1.049,
+      "speedup_vs_clang_o2_pinch_p99": 1.186,
+      "speedup_vs_rn_v8_pinch_p50": 2.01,
+      "speedup_vs_rn_v8_pinch_p99": 10.93,
+      "apple_silicon_alienpic22_direct_arm64_scroll_p50_us": 10.92,
+      "apple_silicon_alienpic22_clang_o2_scroll_p50_us": 11.88,
+      "speedup_vs_clang_o2_scroll_p50": 1.088,
+      "wasm32_aot_adversarial_parity_cases": 34,
+      "wasm32_aot_core_plus_alienpic_gz9_bytes": 39776
+    },
+    "wave17b_native_3platform_parity_and_studio_v4": {
+      "ios_swiftui_db_bridge": "AlienPicLocalDbStore (UserDefaults + BM25 search + 60-bit HLC LWW + touch.bridge.db.v1, Xcode 27 Swift 6 -warnings-as-errors)",
+      "android_m3_db_bridge": "AlienPicLocalDb (SharedPreferences + BM25 search + HLC LWW + non-reentrant EffectHandler, javac --release 8 -Xlint:all -Werror)",
+      "studio_v4_pillars": "ml_mobile + db_mobile (ADML/SimFs + Wave 1 AQL query/group + live-query SHA-256 dedup + 120-bit XOR Merkle sync_tree) + audio_rt + mobile_media (0 B core bloat)"
+    },
+    "wave17c_cli_dx_playground_a11y_and_e2e28": {
+      "cli_subcommands_added": [
+        "doctor",
+        "bench",
+        "replay"
+      ],
+      "playground_a11y_strict_findings": 0,
+      "alienpic_a11y_strict_findings": 0,
+      "alienpic_e2e_flows_passed": 28,
+      "cold_ui_shell_gz9_bytes": 79884,
+      "glue_gz9_bytes": 6141,
+      "gh_pages_wasm_ip_hits": 0
+    },
+    "wave17d_live_ios26_capture_and_host_fix": {
+      "device": "iPhone 17 Pro (iOS 26.2 Simulator, Apple Silicon ARM64)",
+      "live_fix": "AMUIKitHost.m dispatchCommittedEffects on textChanged:, toggleChanged:, and modalDismiss (instant BM25 search)",
+      "screens_verified": [
+        "Feed + HLC 1 + BM25 Top #2",
+        "AM_PRES_SHEET Comment Drawer",
+        "Photo Detail + SwiftUI WorldCard",
+        "Native iOS 26.2 Light Mode"
+      ]
+    },
+    "wave17e_lean252_and_redteam_pass2": {
+      "lean4_public_theorems_verified": 252,
+      "lean4_total_theorems_verified": 260,
+      "split_host_audit": "Opus (4 iOS headers CLEAN) + Gemini (am_jni_v2_prim.h CLEAN) + defensive overlayGet guard in AlienReconcilerSupport.java"
+    }
+  },
+  "wave18_leaf_arm64_web_bundle_studio_v5_maturation_and_lean277": {
+    "wave18a_leaf_arm64_core_luts_and_wasm32_let_prop": {
+      "core_c_opts": [
+        "am_protocol.h O(1) 30-entry prop default/valid LUTs",
+        "am_vm.c cold noinline mk_vnode_oom_slow & profile range hoist",
+        "am_layout.c ctz64 keep_mask fast path"
+      ],
+      "new_leaf_arm64_stubs": [
+        "STUB-MK-VNODE (argc==2 152B)",
+        "STUB-MK-EFFECT (kind 1..5 24B)",
+        "STUB-STR-BYTE-LEN (-19)",
+        "STUB-STRUCT-TAG-OF (-20)"
+      ],
+      "apple_silicon_alienpic22_direct_arm64_pinch_p50_us": 10.29,
+      "apple_silicon_alienpic22_direct_arm64_pinch_p99_us": 12.75,
+      "apple_silicon_alienpic22_clang_o2_pinch_p50_us": 11.33,
+      "apple_silicon_alienpic22_clang_o2_pinch_p99_us": 15.21,
+      "speedup_vs_clang_o2_pinch_p50": 1.101,
+      "speedup_vs_clang_o2_pinch_p99": 1.193,
+      "speedup_vs_rn_v8_pinch_p50": 2.18,
+      "speedup_vs_rn_v8_pinch_p99": 10.35,
+      "apple_silicon_alienpic22_direct_arm64_scroll_p50_us": 9.71,
+      "apple_silicon_alienpic22_clang_o2_scroll_p50_us": 10.83,
+      "speedup_vs_clang_o2_scroll_p50": 1.115,
+      "release_vm_wasm_raw_bytes": 95973,
+      "release_vm_wasm_gz9_bytes": 43788,
+      "aot_core_wasm_raw_bytes": 75402,
+      "aot_core_wasm_gz9_bytes": 33728,
+      "wasm32_aot_adversarial_parity_cases": 38
+    },
+    "wave18b_web_consolidation_and_size_gate": {
+      "consolidated_core_js_file": "alien_touch_web.mjs",
+      "consolidated_core_js_gz9_bytes": 22395,
+      "http_module_fetches_eliminated": 6,
+      "cold_ui_shell_gz9_bytes": 77959,
+      "shell_glue_gz9_bytes": 6136,
+      "size_budget_gate_files_audited_zero_bloat": 63,
+      "gh_pages_wasm_ip_hits": 0
+    },
+    "wave18c_studio_v5_all_4_pillars": {
+      "db_mobile_sync": "2-device Phone<->Tablet requester/responder Merkle sync (SyncManager + sync-respond, 4 rows, HLC LWW PK2=950, identical 120-bit root)",
+      "audio_rt_w2": "adsp_w6_comp_lim 32-frame lookahead stereo dB compressor + brickwall peak limiter (48 kHz/128f, +6 dBFS clamped <= 1.01f)",
+      "ml_mobile_track5": "ampk_verify_hash streaming XXH64 integrity (AMPK_OK intact, fail-closed on 1-bit tamper) + Q8_0/A8_32 classification",
+      "core_bloat_bytes": 0
+    },
+    "wave18d_maturation_3provider_audit": {
+      "providers": [
+        "Opus 4.6",
+        "GPT-5.5",
+        "Gemini 3.1 Pro"
+      ],
+      "packs_audited": 6,
+      "fixes_landed": [
+        "touch_cli.aln replay ml<0 AMMR guard",
+        "fe.aln mirtype-same? MEIf schema unification",
+        "am_vm.c mk_vnode_oom_slow explicit rt_err(AM_ERR_OOM)"
+      ],
+      "clean_packs": [
+        "am_codec.c+am_anim.c+am_ambp_stream.c",
+        "touch_dev_daemon+posix+inc_compile",
+        "AlienPicNativeViews.swift+AlienPicActivity.java"
+      ]
+    },
+    "wave18e_lean277_and_docs_sync": {
+      "lean4_public_theorems_verified": 277,
+      "lean4_total_theorems_verified": 285
     }
   }
 }

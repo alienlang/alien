@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 247 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 248 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -337,7 +337,7 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
                 al_wrap((3 + tl))
             }
         }
-        152 | 153 | 154 | 158 | 159 | 160 | 179 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 199 | 201 | 203 | 204 | 205 | 206 | 208 | 209 => {
+        152 | 153 | 154 | 158 | 159 | 160 | 179 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 199 | 201 | 203 | 204 | 205 | 206 | 208 | 209 | 240 | 241 | 242 => {
             if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
                 5
             } else {
@@ -371,7 +371,7 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
         171 => {
             al_wrap((4 + xa_mem_tail_len(nth(2, ins), nth(3, ins))))
         }
-        155 | 156 => {
+        155 | 156 | 239 => {
             if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
                 6
             } else {
@@ -1092,6 +1092,18 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         160 => {
             xa_enc_0f38_xx_raw(205, nth(1, ins), nth(2, ins), acc)
         }
+        239 => {
+            xa_enc_0f3a_xxi_raw(204, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        240 => {
+            xa_enc_0f38_xx_raw(200, nth(1, ins), nth(2, ins), acc)
+        }
+        241 => {
+            xa_enc_0f38_xx_raw(201, nth(1, ins), nth(2, ins), acc)
+        }
+        242 => {
+            xa_enc_0f38_xx_raw(202, nth(1, ins), nth(2, ins), acc)
+        }
         161 => {
             xa_enc_vex_rrr_pp_raw(2, 1, 1, 0, 185, nth(1, ins), nth(2, ins), nth(3, ins), acc)
         }
@@ -1658,7 +1670,7 @@ pub fn xa_enc_pfx_0f3a_xxi_raw(pfx: Val, opc3: Val, xdst: Val, xsrc: Val, imm8: 
     }
 }
 
-/// Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha256rnds2/msg1/msg2).
+/// Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2).
 pub fn xa_enc_0f38_xx_raw(opc3: Val, xdst: Val, xsrc: Val, acc: Val) -> Val {
     let d = xa_chk_reg16(xdst, "0f38-xx");
     let s = xa_chk_reg16(xsrc, "0f38-xx");
@@ -1669,6 +1681,21 @@ pub fn xa_enc_0f38_xx_raw(opc3: Val, xdst: Val, xsrc: Val, acc: Val) -> Val {
         cons(xa_pk5(xa_rex(0, dhi, 0, shi), 15, 56, opc3, mrm), acc)
     } else {
         cons(xa_pk4(15, 56, opc3, mrm), acc)
+    }
+}
+
+/// Encode unprefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate SHA-NI ops ([REX] 0x0F 0x3A opc3 ModRM imm8: sha1rnds4).
+pub fn xa_enc_0f3a_xxi_raw(opc3: Val, xdst: Val, xsrc: Val, imm8: Val, acc: Val) -> Val {
+    let d = xa_chk_reg16(xdst, "0f3a-xxi");
+    let s = xa_chk_reg16(xsrc, "0f3a-xxi");
+    let ib = xa_chk_u8(imm8, "0f3a-xxi");
+    let dhi = xa_reg_hi(d);
+    let shi = xa_reg_hi(s);
+    let mrm = xa_modrm(3, xa_reg_lo(d), xa_reg_lo(s));
+    if ((dhi == 1) || (shi == 1)) {
+        cons(xa_pk6(xa_rex(0, dhi, 0, shi), 15, 58, opc3, mrm, ib), acc)
+    } else {
+        cons(xa_pk5(15, 58, opc3, mrm, ib), acc)
     }
 }
 

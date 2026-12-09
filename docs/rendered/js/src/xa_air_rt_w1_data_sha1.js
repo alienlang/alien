@@ -221,10 +221,19 @@ function xaAirRtW1dSha1CompressRoutine() {
   ];
 }
 
-/** SHA-1 block-zero helper, raw driver and `bytes-sha1` builtin entrypoint. */
+/** SHA-1 block-zero helper, HW leaf stub, raw driver and `bytes-sha1` builtin entrypoint. */
 // local
 function xaAirRtW1dSha1HashRoutines() {
   return [
+    [
+      sym("routine"),
+      "rt_sha1_blocks_shani",
+      [[sym("st"), sym("ptr")], [sym("blk"), sym("i64")], [sym("nblks"), sym("i64")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard"), sym("noinline"), sym("hw-sha1")],
+      [sym("ret")]
+    ],
     [
       sym("routine"),
       "rt_w1d_sha1_zero64",
@@ -252,6 +261,11 @@ function xaAirRtW1dSha1HashRoutines() {
         sym("let*"),
         [
           [sym("iv"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_sha1_iv"]]]],
+          [
+            sym("shani"),
+            sym("i64"),
+            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_sha_ni"]], 0n]
+          ],
           [sym("scr"), sym("ptr"), [sym("alloca"), 224n]],
           [sym("st"), sym("ptr"), sym("scr")],
           [sym("wp"), sym("ptr"), [sym("ptr+"), sym("scr"), 24n]],
@@ -259,14 +273,25 @@ function xaAirRtW1dSha1HashRoutines() {
           [sym("nfull"), sym("i64"), [sym("shr"), sym("mlen"), 6n]],
           [sym("rem"), sym("i64"), [sym("and"), sym("mlen"), 63n]]
         ],
-        [sym("memcpy"), sym("st"), sym("iv"), 20n],
+        [sym("store"), sym("i64"), sym("st"), 0n, [sym("load"), sym("i64"), sym("iv"), 0n]],
+        [sym("store"), sym("i64"), sym("st"), 8n, [sym("load"), sym("i64"), sym("iv"), 8n]],
+        [sym("store"), sym("i32"), sym("st"), 16n, [sym("load"), sym("i32"), sym("iv"), 16n]],
         [
           sym("if"),
           [sym(">"), sym("nfull"), 0n],
-          [sym("call-void"), "rt_w1d_sha1_compress", sym("st"), sym("mp"), sym("nfull"), sym("wp")]
+          [
+            sym("if"),
+            [sym("=="), sym("shani"), 1n],
+            [sym("call-void"), "rt_sha1_blocks_shani", sym("st"), sym("mp"), sym("nfull")],
+            [sym("call-void"), "rt_w1d_sha1_compress", sym("st"), sym("mp"), sym("nfull"), sym("wp")]
+          ]
         ],
         [sym("call-void"), "rt_w1d_sha1_zero64", sym("blk")],
-        [sym("call-void"), "rt_w1d_sha1_zero64", [sym("ptr+"), sym("blk"), 64n]],
+        [
+          sym("if"),
+          [sym(">="), sym("rem"), 56n],
+          [sym("call-void"), "rt_w1d_sha1_zero64", [sym("ptr+"), sym("blk"), 64n]]
+        ],
         [
           sym("if"),
           [sym(">"), sym("rem"), 0n],
@@ -289,12 +314,17 @@ function xaAirRtW1dSha1HashRoutines() {
             [sym("bswap64"), [sym("shl"), sym("mlen"), 3n]]
           ],
           [
-            sym("call-void"),
-            "rt_w1d_sha1_compress",
-            sym("st"),
-            [sym("ptr->i64"), sym("blk")],
-            sym("nb"),
-            sym("wp")
+            sym("if"),
+            [sym("=="), sym("shani"), 1n],
+            [sym("call-void"), "rt_sha1_blocks_shani", sym("st"), [sym("ptr->i64"), sym("blk")], sym("nb")],
+            [
+              sym("call-void"),
+              "rt_w1d_sha1_compress",
+              sym("st"),
+              [sym("ptr->i64"), sym("blk")],
+              sym("nb"),
+              sym("wp")
+            ]
           ]
         ],
         [
@@ -318,7 +348,23 @@ function xaAirRtW1dSha1HashRoutines() {
             [sym("bswap32"), [sym("load"), sym("i32"), sym("st"), 16n]]
           ]
         ],
-        [sym("call-void"), "rt_w1d_aead_zero_buf", sym("scr"), 224n]
+        [
+          sym("if"),
+          [sym("=="), sym("shani"), 1n],
+          [
+            sym("progn"),
+            [sym("store"), sym("i64"), sym("st"), 0n, 0n],
+            [sym("store"), sym("i64"), sym("st"), 8n, 0n],
+            [sym("store"), sym("i64"), sym("st"), 16n, 0n],
+            [sym("call-void"), "rt_w1d_sha1_zero64", sym("blk")],
+            [
+              sym("if"),
+              [sym(">="), sym("rem"), 56n],
+              [sym("call-void"), "rt_w1d_sha1_zero64", [sym("ptr+"), sym("blk"), 64n]]
+            ]
+          ],
+          [sym("call-void"), "rt_w1d_aead_zero_buf", sym("scr"), 224n]
+        ]
       ]
     ],
     [
@@ -391,14 +437,20 @@ function xaAirRtW1dHmacSha1Routines() {
         [
           [sym("iv"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_sha1_iv"]]]],
           [sym("hcp"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_hmac_consts"]]]],
+          [
+            sym("shani"),
+            sym("i64"),
+            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_sha_ni"]], 0n]
+          ],
           [sym("ip_c"), sym("i64"), [sym("load"), sym("i64"), sym("hcp"), 0n]],
           [sym("op_c"), sym("i64"), [sym("load"), sym("i64"), sym("hcp"), 16n]],
-          [sym("scr"), sym("ptr"), [sym("alloca"), 352n]],
+          [sym("scr"), sym("ptr"), [sym("alloca"), 408n]],
           [sym("st"), sym("ptr"), sym("scr")],
           [sym("wp"), sym("ptr"), [sym("ptr+"), sym("scr"), 24n]],
           [sym("ipad"), sym("ptr"), [sym("ptr+"), sym("scr"), 88n]],
-          [sym("opad"), sym("ptr"), [sym("ptr+"), sym("scr"), 152n]],
-          [sym("blk"), sym("ptr"), [sym("ptr+"), sym("scr"), 216n]],
+          [sym("blk"), sym("ptr"), [sym("ptr+"), sym("scr"), 152n]],
+          [sym("opad"), sym("ptr"), [sym("ptr+"), sym("scr"), 280n]],
+          [sym("oblk"), sym("ptr"), [sym("ptr+"), sym("scr"), 344n]],
           [sym("nfull"), sym("i64"), [sym("shr"), sym("mlen"), 6n]],
           [sym("rem"), sym("i64"), [sym("and"), sym("mlen"), 63n]],
           [sym("j"), sym("i64"), 0n]
@@ -425,15 +477,15 @@ function xaAirRtW1dHmacSha1Routines() {
           ],
           [sym("set!"), sym("j"), [sym("+"), sym("j"), 8n]]
         ],
-        [sym("memcpy"), sym("st"), sym("iv"), 20n],
-        [sym("call-void"), "rt_w1d_sha1_compress", sym("st"), [sym("ptr->i64"), sym("ipad")], 1n, sym("wp")],
+        [sym("store"), sym("i64"), sym("st"), 0n, [sym("load"), sym("i64"), sym("iv"), 0n]],
+        [sym("store"), sym("i64"), sym("st"), 8n, [sym("load"), sym("i64"), sym("iv"), 8n]],
+        [sym("store"), sym("i32"), sym("st"), 16n, [sym("load"), sym("i32"), sym("iv"), 16n]],
+        [sym("call-void"), "rt_w1d_sha1_zero64", sym("blk")],
         [
           sym("if"),
-          [sym(">"), sym("nfull"), 0n],
-          [sym("call-void"), "rt_w1d_sha1_compress", sym("st"), sym("mp"), sym("nfull"), sym("wp")]
+          [sym(">="), sym("rem"), 56n],
+          [sym("call-void"), "rt_w1d_sha1_zero64", [sym("ptr+"), sym("blk"), 64n]]
         ],
-        [sym("call-void"), "rt_w1d_sha1_zero64", sym("blk")],
-        [sym("call-void"), "rt_w1d_sha1_zero64", [sym("ptr+"), sym("blk"), 64n]],
         [
           sym("if"),
           [sym(">"), sym("rem"), 0n],
@@ -456,55 +508,91 @@ function xaAirRtW1dHmacSha1Routines() {
             [sym("bswap64"), [sym("shl"), [sym("+"), sym("mlen"), 64n], 3n]]
           ],
           [
-            sym("call-void"),
-            "rt_w1d_sha1_compress",
-            sym("st"),
-            [sym("ptr->i64"), sym("blk")],
-            sym("nb"),
-            sym("wp")
+            sym("if"),
+            [sym("=="), sym("shani"), 1n],
+            [
+              sym("if"),
+              [sym("=="), sym("nfull"), 0n],
+              [
+                sym("call-void"),
+                "rt_sha1_blocks_shani",
+                sym("st"),
+                [sym("ptr->i64"), sym("ipad")],
+                [sym("+"), sym("nb"), 1n]
+              ],
+              [
+                sym("progn"),
+                [sym("call-void"), "rt_sha1_blocks_shani", sym("st"), [sym("ptr->i64"), sym("ipad")], 1n],
+                [sym("call-void"), "rt_sha1_blocks_shani", sym("st"), sym("mp"), sym("nfull")],
+                [sym("call-void"), "rt_sha1_blocks_shani", sym("st"), [sym("ptr->i64"), sym("blk")], sym("nb")]
+              ]
+            ],
+            [
+              sym("progn"),
+              [sym("call-void"), "rt_w1d_sha1_compress", sym("st"), [sym("ptr->i64"), sym("ipad")], 1n, sym("wp")],
+              [
+                sym("if"),
+                [sym(">"), sym("nfull"), 0n],
+                [sym("call-void"), "rt_w1d_sha1_compress", sym("st"), sym("mp"), sym("nfull"), sym("wp")]
+              ],
+              [
+                sym("call-void"),
+                "rt_w1d_sha1_compress",
+                sym("st"),
+                [sym("ptr->i64"), sym("blk")],
+                sym("nb"),
+                sym("wp")
+              ]
+            ]
           ]
         ],
-        [sym("call-void"), "rt_w1d_sha1_zero64", sym("blk")],
+        [sym("call-void"), "rt_w1d_sha1_zero64", sym("oblk")],
         [
           sym("store"),
           sym("i32"),
-          sym("blk"),
+          sym("oblk"),
           0n,
           [sym("bswap32"), [sym("load"), sym("i32"), sym("st"), 0n]]
         ],
         [
           sym("store"),
           sym("i32"),
-          sym("blk"),
+          sym("oblk"),
           4n,
           [sym("bswap32"), [sym("load"), sym("i32"), sym("st"), 4n]]
         ],
         [
           sym("store"),
           sym("i32"),
-          sym("blk"),
+          sym("oblk"),
           8n,
           [sym("bswap32"), [sym("load"), sym("i32"), sym("st"), 8n]]
         ],
         [
           sym("store"),
           sym("i32"),
-          sym("blk"),
+          sym("oblk"),
           12n,
           [sym("bswap32"), [sym("load"), sym("i32"), sym("st"), 12n]]
         ],
         [
           sym("store"),
           sym("i32"),
-          sym("blk"),
+          sym("oblk"),
           16n,
           [sym("bswap32"), [sym("load"), sym("i32"), sym("st"), 16n]]
         ],
-        [sym("store"), sym("i8"), sym("blk"), 20n, [sym("trunc"), sym("i8"), 128n]],
-        [sym("store"), sym("i64"), sym("blk"), 56n, [sym("bswap64"), 672n]],
-        [sym("memcpy"), sym("st"), sym("iv"), 20n],
-        [sym("call-void"), "rt_w1d_sha1_compress", sym("st"), [sym("ptr->i64"), sym("opad")], 1n, sym("wp")],
-        [sym("call-void"), "rt_w1d_sha1_compress", sym("st"), [sym("ptr->i64"), sym("blk")], 1n, sym("wp")],
+        [sym("store"), sym("i8"), sym("oblk"), 20n, [sym("trunc"), sym("i8"), 128n]],
+        [sym("store"), sym("i64"), sym("oblk"), 56n, [sym("bswap64"), 672n]],
+        [sym("store"), sym("i64"), sym("st"), 0n, [sym("load"), sym("i64"), sym("iv"), 0n]],
+        [sym("store"), sym("i64"), sym("st"), 8n, [sym("load"), sym("i64"), sym("iv"), 8n]],
+        [sym("store"), sym("i32"), sym("st"), 16n, [sym("load"), sym("i32"), sym("iv"), 16n]],
+        [
+          sym("if"),
+          [sym("=="), sym("shani"), 1n],
+          [sym("call-void"), "rt_sha1_blocks_shani", sym("st"), [sym("ptr->i64"), sym("opad")], 2n],
+          [sym("call-void"), "rt_w1d_sha1_compress", sym("st"), [sym("ptr->i64"), sym("opad")], 2n, sym("wp")]
+        ],
         [
           sym("let"),
           [[sym("o"), sym("ptr"), [sym("i64->ptr"), sym("op")]]],
@@ -526,7 +614,26 @@ function xaAirRtW1dHmacSha1Routines() {
             [sym("bswap32"), [sym("load"), sym("i32"), sym("st"), 16n]]
           ]
         ],
-        [sym("call-void"), "rt_w1d_aead_zero_buf", sym("scr"), 352n]
+        [
+          sym("if"),
+          [sym("=="), sym("shani"), 1n],
+          [
+            sym("progn"),
+            [sym("store"), sym("i64"), sym("st"), 0n, 0n],
+            [sym("store"), sym("i64"), sym("st"), 8n, 0n],
+            [sym("store"), sym("i64"), sym("st"), 16n, 0n],
+            [sym("call-void"), "rt_w1d_sha1_zero64", sym("ipad")],
+            [sym("call-void"), "rt_w1d_sha1_zero64", sym("blk")],
+            [
+              sym("if"),
+              [sym(">="), sym("rem"), 56n],
+              [sym("call-void"), "rt_w1d_sha1_zero64", [sym("ptr+"), sym("blk"), 64n]]
+            ],
+            [sym("call-void"), "rt_w1d_sha1_zero64", sym("opad")],
+            [sym("call-void"), "rt_w1d_sha1_zero64", sym("oblk")]
+          ],
+          [sym("call-void"), "rt_w1d_aead_zero_buf", sym("scr"), 408n]
+        ]
       ]
     ],
     [

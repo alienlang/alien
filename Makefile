@@ -68,7 +68,7 @@ endif
 TMPL_SHARDS := $(addprefix src/xa_air_rt_x64_tmpl_,core.aln num.aln data.aln sys.aln sb.aln par.aln pal.aln)
 TMPL_GEN_SRCS := tests/run_air_m4b_gen_templates.aln tests/air_m4b_gen_templates.aln \
 	lib/str.aln lib/cli.aln lib/sh.aln lib/testkit.aln
-COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln ir_asm_enc.aln obj_elf.aln obj_macho.aln obj_coff.aln obj_wasm.aln stdlib.aln stdlib_embed.aln air.aln air_fmt.aln air_verify.aln air_selftest.aln air_lower.aln air_lower_plan.aln air_lower_expr.aln air_lower_mod.aln air_lower_dual.aln air_lower_h2l.aln air_lower_h2l_ops.aln air_lower_h2l_flow.aln air_lower_tvec.aln ffi_abi.aln air_rt.aln air_rt_expand.aln air_rt_core.aln air_rt_core_str.aln air_rt_link.aln air_rt_pal.aln air_rt_pal_ffi.aln air_rt_pal_lib.aln air_rt_pal_win.aln air_rt_w1_num.aln air_rt_w1_num_big.aln air_rt_w1_data.aln air_rt_w1_data_hamt_a.aln air_rt_w1_data_hamt_b.aln air_rt_w1_data_str.aln air_rt_w1_data_pvec.aln air_rt_w1_data_bytes.aln air_rt_w1_data_poly.aln air_rt_w1_data_aead.aln air_rt_w1_data_blake2b.aln air_rt_w1_data_sha1.aln air_rt_w1_sys.aln air_rt_w1_sys_gc.aln air_rt_w1_sys_gc_b.aln air_rt_w1_sys_io.aln air_rt_w1_fd.aln air_rt_w1_uring.aln air_rt_w2_sb.aln air_rt_w2_sb_iso.aln air_rt_w2_par.aln air_rt_w2_par_lock.aln air_rt_w2_par_pool.aln air_rt_w2_par_tcp.aln air_rt_x64_tmpl.aln air_rt_x64_tmpl_core.aln air_rt_x64_tmpl_num.aln air_rt_x64_tmpl_data.aln air_rt_x64_tmpl_sys.aln air_rt_x64_tmpl_sb.aln air_rt_x64_tmpl_par.aln air_rt_x64_tmpl_pal.aln air_opt.aln air_opt_airh.aln air_opt_sroa.aln air_opt_ipa.aln air_opt_ipa_ret.aln air_opt_airl_a.aln air_opt_licm.aln air_opt_loop.aln air_opt_loop_vec.aln air_opt_loop_slp.aln air_opt_loop_bw.aln air_opt_kb.aln air_opt_airl_b.aln air_opt_pwf.aln air_opt_selftest.aln air_ra.aln air_ra_live.aln air_ra_alloc.aln air_ra_emit.aln be_x64.aln be_x64_isel_a.aln be_x64_isel_b.aln be_x64_term.aln be_x64_peep.aln be_x64_opts_a.aln be_x64_opts_b.aln be_x64_api.aln be_x64_selftest_a.aln be_x64_selftest_b.aln be_x64_leaf.aln be_a64.aln be_a64_asm_a.aln be_a64_asm_b.aln be_a64_elf.aln be_a64_abi.aln be_a64_isel_a.aln be_a64_isel_b.aln be_a64_term.aln be_a64_api_a.aln be_a64_api_b.aln be_a64_peep.aln be_a64_prog_a.aln be_a64_prog_b.aln be_a64_selftest_a.aln be_a64_selftest_b.aln be_wasm.aln be_wasm_isel.aln be_wasm_vec.aln comp_mac.aln comp_mac_struct.aln comp_newtype.aln comp_mac_match.aln comp_mpat.aln comp_mac_expand.aln comp_mac_hygiene.aln comp_mac_module.aln comp_traits.aln comp_traits_mono.aln comp_traits_prepass.aln comp_traits_mp.aln comp_traits_at.aln comp_traits_xu.aln comp_tref.aln comp_trdyn.aln comp_types.aln comp_types_unify.aln comp_types_join.aln comp_types_bipoly.aln comp_types_apply.aln comp_types_chk.aln comp_types_strict.aln comp_nt_erase.aln comp_o2.aln comp_o2_rewrite.aln comp_o2_fbip.aln comp_o2_noalloc.aln comp_caps.aln comp_caps_check.aln comp_borrow.aln comp_effclaim.aln comp_sym.aln comp_vecn.aln comp_vecn_lin.aln comp_vecn_unify.aln comp_refine.aln comp_refine_ctr.aln comp_rec.aln comp_rec_ty.aln comp_mty.aln comp_mod.aln comp_mod_xao.aln comp_mod_iface.aln comp_mod_macro.aln comp_mod_mprelude.aln comp_mod_mir.aln comp_mod_tramp.aln comp_mod_m4b.aln comp_mod_obj.aln comp_modscope.aln comp_word.aln comp_aead_x64.aln comp_aead_a64.aln dwarf_cfi.aln dwarf.aln dwarf_obj.aln dwarf_stmt.aln dwarf_a64.aln dwarf_loc.aln acr_driver.aln acr_x64_switch.aln acr_a64_switch.aln acr_links.aln acr_runtime.aln acr_runtime_core.aln acr_runtime_sched.aln acr_dirty_io.aln acr_dirty_io_pool.aln acr_reactor.aln acr_reactor_uring.aln acr_reactor_core.aln acr_reactor_net.aln acr_reactor_node.aln acr_reactor_tcp.aln acr_uring_pbuf.aln acr_par.aln acr_pass.aln acr_compile.aln acr_compile_a64.aln)
+COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln ir_asm_enc.aln obj_elf.aln obj_macho.aln obj_coff.aln obj_wasm.aln stdlib.aln stdlib_embed.aln air.aln air_fmt.aln air_verify.aln air_selftest.aln air_lower.aln air_lower_plan.aln air_lower_expr.aln air_lower_mod.aln air_lower_dual.aln air_lower_h2l.aln air_lower_h2l_ops.aln air_lower_h2l_flow.aln air_lower_tvec.aln ffi_abi.aln air_rt.aln air_rt_expand.aln air_rt_core.aln air_rt_core_str.aln air_rt_link.aln air_rt_pal.aln air_rt_pal_ffi.aln air_rt_pal_lib.aln air_rt_pal_win.aln air_rt_w1_num.aln air_rt_w1_num_big.aln air_rt_w1_data.aln air_rt_w1_data_hamt_a.aln air_rt_w1_data_hamt_b.aln air_rt_w1_data_str.aln air_rt_w1_data_pvec.aln air_rt_w1_data_bytes.aln air_rt_w1_data_poly.aln air_rt_w1_data_aead.aln air_rt_w1_data_blake2b.aln air_rt_w1_data_sha1.aln air_rt_w1_data_hmac.aln air_rt_w1_data_modexp.aln air_rt_w1_data_siv.aln air_rt_w1_sys.aln air_rt_w1_sys_gc.aln air_rt_w1_sys_gc_b.aln air_rt_w1_sys_io.aln air_rt_w1_fd.aln air_rt_w1_uring.aln air_rt_w2_sb.aln air_rt_w2_sb_iso.aln air_rt_w2_par.aln air_rt_w2_par_lock.aln air_rt_w2_par_pool.aln air_rt_w2_par_tcp.aln air_rt_x64_tmpl.aln air_rt_x64_tmpl_core.aln air_rt_x64_tmpl_num.aln air_rt_x64_tmpl_data.aln air_rt_x64_tmpl_sys.aln air_rt_x64_tmpl_sb.aln air_rt_x64_tmpl_par.aln air_rt_x64_tmpl_pal.aln air_opt.aln air_opt_airh.aln air_opt_sroa.aln air_opt_ipa.aln air_opt_ipa_ret.aln air_opt_airl_a.aln air_opt_licm.aln air_opt_loop.aln air_opt_loop_vec.aln air_opt_loop_slp.aln air_opt_loop_bw.aln air_opt_kb.aln air_opt_airl_b.aln air_opt_pwf.aln air_opt_selftest.aln air_ra.aln air_ra_live.aln air_ra_alloc.aln air_ra_emit.aln be_x64.aln be_x64_isel_a.aln be_x64_isel_b.aln be_x64_term.aln be_x64_peep.aln be_x64_opts_a.aln be_x64_opts_b.aln be_x64_api.aln be_x64_selftest_a.aln be_x64_selftest_b.aln be_x64_leaf.aln be_a64.aln be_a64_asm_a.aln be_a64_asm_b.aln be_a64_elf.aln be_a64_abi.aln be_a64_isel_a.aln be_a64_isel_b.aln be_a64_term.aln be_a64_api_a.aln be_a64_api_b.aln be_a64_peep.aln be_a64_prog_a.aln be_a64_prog_b.aln be_a64_selftest_a.aln be_a64_selftest_b.aln be_wasm.aln be_wasm_isel.aln be_wasm_vec.aln comp_mac.aln comp_mac_struct.aln comp_newtype.aln comp_mac_match.aln comp_mpat.aln comp_mac_expand.aln comp_mac_hygiene.aln comp_mac_module.aln comp_traits.aln comp_traits_mono.aln comp_traits_prepass.aln comp_traits_mp.aln comp_traits_at.aln comp_traits_xu.aln comp_tref.aln comp_trdyn.aln comp_types.aln comp_types_unify.aln comp_types_join.aln comp_types_bipoly.aln comp_types_apply.aln comp_types_chk.aln comp_types_strict.aln comp_nt_erase.aln comp_o2.aln comp_o2_rewrite.aln comp_o2_fbip.aln comp_o2_noalloc.aln comp_caps.aln comp_caps_check.aln comp_borrow.aln comp_effclaim.aln comp_sym.aln comp_vecn.aln comp_vecn_lin.aln comp_vecn_unify.aln comp_refine.aln comp_refine_ctr.aln comp_rec.aln comp_rec_ty.aln comp_mty.aln comp_mod.aln comp_mod_xao.aln comp_mod_iface.aln comp_mod_macro.aln comp_mod_mprelude.aln comp_mod_mir.aln comp_mod_tramp.aln comp_mod_m4b.aln comp_mod_obj.aln comp_modscope.aln comp_word.aln comp_aead_x64.aln comp_aead_simd_x64.aln comp_aead_a64.aln dwarf_cfi.aln dwarf.aln dwarf_obj.aln dwarf_stmt.aln dwarf_a64.aln dwarf_loc.aln acr_driver.aln acr_x64_switch.aln acr_a64_switch.aln acr_links.aln acr_runtime.aln acr_runtime_core.aln acr_runtime_sched.aln acr_dirty_io.aln acr_dirty_io_pool.aln acr_reactor.aln acr_reactor_uring.aln acr_reactor_core.aln acr_reactor_net.aln acr_reactor_node.aln acr_reactor_tcp.aln acr_uring_pbuf.aln acr_par.aln acr_pass.aln acr_compile.aln acr_compile_a64.aln)
 TMPL_NON_SHARD_MODULES := $(filter-out $(TMPL_SHARDS),$(COMPILER_MODULES))
 # alien-render source shards, in concatenation order: shared core, shared Python/JS/TS/Rust renderer,
 # then Compact, Go, Erlang, C++, Swift, Kotlin, the self-tests and finally the tools/xa_render.aln CLI driver.
@@ -94,7 +94,7 @@ LEAN_MODULES := $(T9C_MODULES) tools/verify/xa_verify_t21.aln $(LEAN_MODULES)
 # alien-fmt source shards, in concatenation order: core/parser/analysis/flattening, macro folding, span-reindenting
 # emitter, macro discovery, self-test suite, then the tools/xa_fmt.aln CLI driver.
 FMT_MODULES := $(addprefix tools/fmt/xa_fmt_,core.aln fold.aln emit.aln discover.aln t15.aln t18.aln t18b.aln t21.aln t21a.aln selftest.aln) tools/xa_fmt.aln
-IR_VERIFY_MODULES := tools/ir_verify/xa_irv_core.aln tools/ir_verify/xa_ir_verify_r2_03.aln $(addprefix tools/ir_verify/xa_irv_,dataflow.aln encoder.aln air.aln mir.aln mir_step.aln mir_policy.aln mir_interproc.aln a64.aln a64_csp.aln a64_tier2.aln a64_frame.aln ct_air.aln ct.aln ct_a64.aln ct_leaf.aln ct_leaf_a64.aln tests_neg_a.aln tests_neg_b.aln tests_policy.aln tests_nhr.aln tests_a64.aln elf_bind.aln fpre.aln tests_sip.aln selftest.aln) tools/xa_ir_verify.aln
+IR_VERIFY_MODULES := tools/ir_verify/xa_irv_core.aln tools/ir_verify/xa_ir_verify_r2_03.aln $(addprefix tools/ir_verify/xa_irv_,dataflow.aln encoder.aln air.aln mir.aln mir_step.aln mir_policy.aln mir_interproc.aln a64.aln a64_csp.aln a64_csp_bind.aln a64_tier2.aln a64_frame.aln ct_air.aln ct.aln ct_a64.aln ct_leaf.aln ct_leaf_a64.aln tests_neg_a.aln tests_neg_b.aln tests_policy.aln tests_nhr.aln tests_a64.aln tests_a64_csp.aln elf_bind.aln fpre.aln tests_sip.aln selftest.aln) tools/xa_ir_verify.aln
 # alien CLI source shards, in concatenation order: core/parsing, daemon/JIT, compile/eval-fast, import/macro bundler,
 # verification/pruner/streams, then the tools/xa_cli.aln driver.
 CLI_MODULES := $(addprefix tools/alien_cli/xa_cli_,core.aln daemon_jit.aln compile.aln bundle.aln verify.aln) tools/xa_cli.aln
@@ -296,7 +296,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-os-unified-extract test-alienfs verify-alienfs verify-aliennet test-aliennet verify-alienboot verify-alienhal test-os-hal test-os-unified verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-media verify-dw verify-touch verify-browser verify-contracts verify-domains verify-os-ui test-os-desktop test-media bench-media
+.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-os-unified-extract test-alienfs verify-alienfs verify-aliennet test-aliennet verify-alienboot verify-alienhal test-os-hal test-os-unified test-os-capstone verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-media verify-dw verify-touch verify-browser verify-contracts verify-domains verify-os-ui test-os-desktop test-media bench-media
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -1003,13 +1003,13 @@ MLM_ISA := -mcpu=generic -march=armv8-a
 MLM_ISA_DOTPROD := -mcpu=generic -march=armv8.2-a+dotprod
 endif
 MLM_CFLAGS := -std=c11 -O2 -ffp-contract=off -fno-fast-math -fno-lto -Wall -Wextra -Werror
-MLM_UNITS := ampk_tier_scalar ampk_tier_neon ampk_tiers ampk_cpu
-# The cold validation units, built for size (Section 7.1).
-MLM_COLD_UNITS := ampk_validate ampk_plan ampk_plan_ops
+MLM_UNITS := ampk_tier_scalar ampk_tier_neon ampk_tiers ampk_cpu ampk_ops_text
+# The cold validation, open, pool, state, sampler and tokenizer units, built for size (Section 7.1).
+MLM_COLD_UNITS := ampk_validate ampk_plan ampk_plan_ops ampk_run ampk_sample ampk_tok ampk_pool ampk_open ampk_ffi
 MLM_COLD_FLAGS := -Os
 MLM_TEST_JOBS ?= 4
 MLM_TEST_ARGS ?= --full
-.PHONY: ml-mobile-runtime test-ml-mobile
+.PHONY: ml-mobile-runtime test-ml-mobile verify-ml-mobile
 ml-mobile-runtime: $(MLM_BUILD)/libampk.a
 
 $(MLM_BUILD)/libampk.a: $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_DIR)/%.c) $(MLM_DIR)/ampk_tier_dotprod.c $(MLM_DIR)/ampk_fenv.c $(wildcard $(MLM_DIR)/*.h) Makefile
@@ -1027,6 +1027,21 @@ $(MLM_BUILD)/libampk.a: $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_D
 # and the AArch64 decoded-object canaries llvm-objdump (or LLVM_OBJDUMP) on non-AArch64 hosts.
 test-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-fmt
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; trap 'exit 1' HUP INT TERM; build/alien-run --lib-dir lib tests/ml_mobile/run_ml_mobile_tests.aln $(MLM_TEST_ARGS) --jobs $(MLM_TEST_JOBS) "$$TD"
+
+# Run the Lean 4 formal-verification gate for ml_mobile (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 10.1 & Appendix B):
+# checks pinned Lean 4.36.0 version + commit, byte-exact alien-lean extraction freshness on single-read snapshots,
+# run_verify.aln --verify-acr-file (0 sorry, standard axioms only, public theorem count equality), kernel-elaborated
+# SHA-256 obligation closures for all 23 obligations, and 16 self-tests. Fails closed (exit 1) if lean is missing.
+verify-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-lean
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	build/alien-run --lib-dir lib bench/verify/ml_mobile/check_manifest.aln \
+	  bench/verify/ml_mobile/MlMobileQuantContracts.lean \
+	  bench/verify/ml_mobile/MlMobileLayoutContracts.lean \
+	  bench/verify/ml_mobile/MlMobilePlanContracts.lean \
+	  bench/verify/ml_mobile/MlMobileQuantProofs.lean \
+	  bench/verify/ml_mobile/MlMobileLayoutProofs.lean \
+	  bench/verify/ml_mobile/MlMobilePlanProofs.lean
 
 # Run C11 sanitizer gate (-Wall -Wextra -Werror + ASan+UBSan, trapping UBSan, and Valgrind on stage0_vm.c, AlienTouch core & ml_mobile units).
 SAN_STRICT_FLAG ?=
@@ -1261,13 +1276,17 @@ verify-alienfs: build/alien-compiler build/alien build/alien-lean build/alien-ru
 # BlobRef streaming, SIG-HYBRID-1, the boot KDF, the os_init policy checks and tools/scripts/alien-pkg.aln against
 # every Appendix C vector they own), then tests/run_os_vboot_test.aln (lib/os_boot_ctl.aln AOSC codec, selection,
 # transitions, BootBackend execution over the shared AlienFS NOR SimMedia fixture, FloorPort sequencing, anchor-copy
-# planner, and lib/os_keystore_be.aln + lib/os_keystore_sim.aln). FAILS, exit 1, if lean is missing from PATH.
+# planner, and lib/os_keystore_be.aln + lib/os_keystore_sim.aln), then tests/run_os_keystore_tpm_s1_test.aln
+# (lib/os_keystore_tpm_wire.aln and lib/os_keystore_tpm_s1.aln Appendix B.12 conformance vectors, CS-7 ct-eq,
+# creation checks, Section 6.2 (i)-(v) verification, 10-step PROVISION and crash cuts over an in-process TCG TPM 2.0
+# emulator; external reference TPM simulator hostile-transport validation remains pending). FAILS, exit 1, if lean is missing.
 verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_boot_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_bpk_codec_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_vboot_test.aln
+	build/alien-run --lib-dir lib tests/run_os_vboot_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_keystore_tpm_s1_test.aln
 
 # Verify the HW-HAL Proven Device Access Lean 4 proofs (bench/verify/os/{OsDevAccessExtracted,OsDevAccessSafety}.lean:
 # 0-drift re-extraction from lib/os_dev_access.aln, H1..H27 inventory, static gate, lean -DwarningAsError=true,
@@ -1278,7 +1297,11 @@ verify-alienhal: build/alien-compiler build/alien build/alien-lean build/alien-r
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_dev_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_alienhal_platform_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_hal_core_test.aln
+	build/alien-run --lib-dir lib tests/run_os_hal_core_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_rot_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_bus_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_brokers_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_flash_test.aln
 
 # Verify the AlienOS desktop decision kernel (Track osh-1): runtime witnesses, the AOSD1 golden vector and the
 # Lean 4 gate over OsUiAccessExtracted/Safety/Obligations (docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md Section 4.5).
@@ -1291,12 +1314,15 @@ verify-os-ui: build/alien-compiler build/alien build/alien-lean build/alien-run
 test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib tests/run_os_ui_access_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_desktop_test.aln
+	build/alien-run --lib-dir lib tests/run_os_desktop_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_desktop_svc_test.aln; \
+	build/alien-run --lib-dir lib examples/alien_os/desktop/apps/test_desktop_apps.aln
 
 # Verify the AlienNet decision-kernel Lean 4 proofs (bench/verify/os/{OsNetAccessExtracted,OsNetAccessSafety,
 # OsNetAccessObligations,AlienOsNetCert,OsNetAccessBridge}.lean: 0-drift re-extraction from lib/os_net_access.aln,
 # byte-exact certificate freshness, N17 AlienFS provenance bridge, lean -DwarningAsError=true, 100% #print axioms,
-# mutation tests, plus the runtime kernel, URL, AOSN1, ABI, L2/L3/UDP, DNS, NetBroker core, pipeline, and FLOW checks). FAILS, exit 1, if lean is missing.
+# mutation tests, plus the runtime kernel, URL, AOSN1, ABI, L2/L3/UDP, DNS, NetBroker core, pipeline, FLOW,
+# HTTP/1.1, host TLS/TCP, T2 host-loop, and modularity checks). FAILS, exit 1, if lean is missing.
 verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
@@ -1305,9 +1331,15 @@ verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/run_aliennet_dns_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_pipe_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_flow_test.aln
+	build/alien-run --lib-dir lib tests/run_aliennet_flow_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_proto_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_modularity_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_integration_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_mock_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_flow_exec_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_fuzz_test.aln
 
-# Run the AlienNet runtime checks only (no Lean): kernel roots, URL grammar, AOSN1, ABI, L2/L3/UDP, DNS, NetBroker core, pipeline, and FLOW.
+# Run the AlienNet runtime checks only (no Lean): kernel roots, URL grammar, AOSN1, ABI, L2/L3/UDP, DNS, NetBroker core, pipeline, FLOW, HTTP/1.1, host TLS/TCP, T2 host-loop, modularity, native integration, hosted FLOW execution, and deterministic mutation fuzzing.
 test-aliennet: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln; \
@@ -1315,7 +1347,14 @@ test-aliennet: build/alien-compiler build/alien build/alien-run
 	build/alien-run --lib-dir lib tests/run_aliennet_dns_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_test.aln; \
 	build/alien-run --lib-dir lib tests/run_aliennet_pipe_test.aln; \
-	build/alien-run --lib-dir lib tests/run_aliennet_flow_test.aln
+	build/alien-run --lib-dir lib tests/run_aliennet_flow_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_proto_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_net_modularity_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_integration_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_mock_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_flow_exec_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_fuzz_test.aln; \
+	build/alien-run --lib-dir lib bench/alien_os/aliennet_bench.aln --check
 
 # Run the HW-HAL core API suites (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 3 and 11): the strict pure build of
 # lib/os_hal_types.aln, the pure builds of lib/os_hal_leaf.aln and lib/os_hal_core.aln, the os_hal_types/
@@ -1327,16 +1366,40 @@ test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-ver
 	build/alien --caps none --strict-types --lib-dir lib --file lib/os_hal_types.aln --bin "$$tmp/os_hal_types.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_leaf.aln --bin "$$tmp/os_hal_leaf.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_core.aln --bin "$$tmp/os_hal_core.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_pci.aln --bin "$$tmp/os_hal_pci.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_iommu.aln --bin "$$tmp/os_hal_iommu.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_sim_plat.aln --bin "$$tmp/os_hal_sim_plat.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_gic.aln --bin "$$tmp/os_hal_gic.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_psci.aln --bin "$$tmp/os_hal_psci.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_tpm.aln --bin "$$tmp/os_hal_tpm.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_otp.aln --bin "$$tmp/os_hal_otp.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_stage1.aln --bin "$$tmp/os_hal_stage1.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_rot_drv.aln --bin "$$tmp/os_hal_rot_drv.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_time.aln --bin "$$tmp/os_time.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_power.aln --bin "$$tmp/os_power.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_flash_ro.aln --bin "$$tmp/os_hal_flash_ro.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_flash.aln --bin "$$tmp/os_hal_flash.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_sim_flash.aln --bin "$$tmp/os_hal_sim_flash.bin"; \
 	build/alien-run --lib-dir lib tests/run_os_hal_core_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_hal_leaf_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_hal_modularity_test.aln; \
-	build/alien-run --lib-dir lib tests/run_alienhal_platform_test.aln
+	build/alien-run --lib-dir lib tests/run_alienhal_platform_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_rot_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_bus_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_brokers_test.aln; \
+	build/alien-run --lib-dir lib tests/run_alienhal_flash_test.aln
 
 # Run the AlienOS unified SMP + Ring-3 KVM suite (D4a MMIO/ISA MIR gate, pre-KVM ELF64/CLI/file guards,
 # Ring-3 AC/DF/UMIP witness, --nosmap/--noumip, watchdog, XSAVE, VirtIO-Blk/Net/GPU/Input, Cap32, IPC, faults).
 test-os-unified: build/alien-compiler build/alien-ir-verify build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib tests/run_os_unified_test.aln
+
+# Run the AlienOS Capstone Wave-1 full adversarial & positive KVM suite (preflight, offline packer/leaf gates,
+# 4-vCPU KVM verified boot + FloorPort + AlienFS persistence + cold reboot, NEG-1/2/3/7D/8, strict VMM CLI).
+test-os-capstone: build/alien build/alien-compiler build/alien-ir-verify build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	./build/alien-run --lib-dir lib tests/run_os_capstone_test.aln --require-kvm
 
 # Verify the generic hardware sensor-interlock FSM Lean 4 proof (bench/verify/interlock/InterlockFsm.lean)
 # and compiled-binary equivalence + SHA-256 tamper detection (bench/verify/interlock/interlock_fsm.aln).
@@ -1429,7 +1492,7 @@ check: all stage0-smoke
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/gen-w8-vectors.aln --check
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS=0 CC="$(CC)" MAKE="$(MAKE)" build/alien-runner all
 	@$(MAKE) --no-print-directory test-db-mobile
-	@UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract verify-os-unified-extract verify-alienboot verify-os-ui verify-audio-rt
+	@UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract verify-os-unified-extract verify-alienboot verify-os-ui verify-audio-rt verify-ml-mobile
 
 # Run pure-Alien differential fuzzer with Lean 4 oracle
 fuzz: all
@@ -1506,7 +1569,7 @@ verify-ml: build/alien-compiler build/alien build/alien-run
 # contracts) in parallel. With UPDATE_BENCH_DOCS=0 (gate mode) run_verify extracts once and writes its JSON to a temp
 # file, leaving the tracked bench/verify/verif_results.json and docs untouched; otherwise (benchmark mode) it reports
 # the median of 5 extractions, rewrites verif_results.json and regenerates the benchmark docs itself.
-verify: all verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract verify-os-unified-extract verify-alienfs verify-aliennet verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt
+verify: all verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract verify-os-unified-extract verify-alienfs verify-aliennet verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt verify-ml-mobile
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner deps
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS="$${UPDATE_BENCH_DOCS:-1}" ./bench/verify/run_verify.aln
 

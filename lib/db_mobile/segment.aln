@@ -228,11 +228,15 @@
         (t (let ((d (find-dash name 4 (fx- n 5))))
              (and (fx> d 4) (canon-u60-p name 4 d nil) (canon-u60-p name (fx+ d 1) (fx- n 5) t)))))))
 
-  ;; Parse a canonical ASCII decimal u60 integer in s[i..end) (caller verified canon-u60-p).
-  (def- parse-u60-loop ((s str) (i i64) (end i64) (acc i64)) -> i64
+  ;; Value of the decimal digits s[i..end) accumulated onto acc, or -1 on a non-digit or once the value would exceed
+  ;; 2^60 - 1 (one forward pass, no allocation, overflow-safe: 115292150460684697 = (2^60 - 1) div 10).
+  (def- dec-u60 ((s str) (i i64) (end i64) (acc i64)) -> i64
     (if (fx>= i end)
       acc
-      (parse-u60-loop s (fx+ i 1) end (fx+ (fx* acc 10) (fx- (at s i) 48)))))
+      (let ((d (fx- (at s i) 48)))
+        (if (or (fx< d 0) (fx> d 9) (fx> acc 115292150460684697) (and (fx= acc 115292150460684697) (fx> d 5)))
+          -1
+          (dec-u60 s (fx+ i 1) end (fx+ (fx* acc 10) d))))))
 
   ;; True iff name is the exact S1 log filename `log-<seq>.adml` (<= 30 bytes, seq >= 1), zero-alloc and L1-safe.
   (def log-filename-valid-p ((seq i64) (name str)) -> bool
@@ -242,8 +246,8 @@
            (fx<= n 30)
            (string-eq-at name 0 "log-")
            (string-eq-at name (fx- n 5) ".adml")
-           (canon-u60-p name 4 (fx- n 5) nil)
-           (fx= (parse-u60-loop name 4 (fx- n 5) 0) seq))))
+           (fx> (at name 4) 48)
+           (fx= (dec-u60 name 4 (fx- n 5) 0) seq))))
 
   ;; True iff kind requires a non-zero owner-struct-id and def-version (search, search-del, vector).
   (def- seg-owned-kind-p ((kind i64)) -> bool

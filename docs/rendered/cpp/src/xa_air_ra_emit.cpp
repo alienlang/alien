@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 153 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -515,6 +515,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_ra_chk_save_slots(auto pairs, auto gc_floor, auto n_gc_slots, auto gc_cap_p, auto owned_m, auto target, auto seen, auto pos, auto errs);
 [[nodiscard]] AlVal xa_air_ra_chk_pairs_raw_sizes(auto pairs, auto m);
 [[nodiscard]] AlVal xa_air_ra_check_result_core(auto mfn, auto target, auto res, auto pr);
+[[nodiscard]] AlVal xa_air_ra_chk_a64_csp_blks(auto blks, auto i, auto n, auto counted_p, auto plan, auto errs);
+[[nodiscard]] AlVal xa_air_ra_chk_a64_csp_insts(auto ms, auto i, auto n, auto errs);
+[[nodiscard]] AlVal xa_air_ra_chk_plan_has_gc_p(auto plan);
+[[nodiscard]] AlVal xa_air_ra_chk_ents_have_gc_p(auto ents);
 [[nodiscard]] AlVal xa_air_ra_ae_scrubs_locs_p(auto loc_map, auto locs, auto vids);
 [[nodiscard]] AlVal xa_air_ra_bs_csp_bare_mfn(auto fl);
 [[nodiscard]] AlVal xa_air_ra_bs_csp_press_mfn(auto n, auto two_p);
@@ -3193,8 +3197,94 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     target,
     errs16
   );
-  const auto final_errs = al_reverse(errs18);
+  const auto errs19 = [&]() -> AlVal {
+    if (al_equal(xa_air_ra_tgt_name(target), "aarch64")) {
+      return xa_air_ra_chk_a64_csp_blks(
+        al_at_c<3>(mfn),
+        int64_t{0},
+        al_len(al_at_c<3>(mfn)),
+        counted_p,
+        plan,
+        errs18
+      );
+    } else {
+      return errs18;
+    }
+  }();
+  const auto final_errs = al_reverse(errs19);
   return al_list(al_is_null(final_errs), final_errs);
+}
+
+/// AArch64 cold-safepoint kinds (W13-A): every MIR flag-256 instruction of blocks [i, n) is a flag-257 `l.alloc` or a
+/// clobber-free `call` / `call.u` / `call.rt` that kept its safepoint and call bits (never `call.clo`, `call.ext*`, a
+/// `nogc` or NHR-demoted call), and a plan holding a GC save slot needs a counted frame.
+[[nodiscard]] AlVal xa_air_ra_chk_a64_csp_blks(auto blks, auto i, auto n, auto counted_p, auto plan, auto errs) {
+  if (i >= n) {
+    if ((!al_truthy(counted_p)) && al_truthy(xa_air_ra_chk_plan_has_gc_p(plan))) {
+      return al_cons("A64 cold-safepoint save plan holds a GC save slot in an uncounted frame", errs);
+    } else {
+      return errs;
+    }
+  } else {
+    const auto ms = al_at_c<4>(al_vec_ref(blks, i));
+    return xa_air_ra_chk_a64_csp_blks(
+      blks,
+      al_fx_add(i, int64_t{1}),
+      n,
+      counted_p,
+      plan,
+      xa_air_ra_chk_a64_csp_insts(ms, int64_t{0}, al_len(ms), errs)
+    );
+  }
+}
+
+/// Per-instruction body of xa-air-ra-chk-a64-csp-blks over minsts[i, n).
+[[nodiscard]] AlVal xa_air_ra_chk_a64_csp_insts(auto ms, auto i, auto n, auto errs) {
+  if (i >= n) {
+    return errs;
+  } else {
+    const auto mi = al_vec_ref(ms, i);
+    const auto op = al_at_c<0>(mi);
+    const auto fl = al_at_c<4>(mi);
+    const auto bad = ((!((fl & int64_t{256}) == int64_t{0})) &&
+      (!(al_truthy([&]() -> AlVal {
+        if (al_equal(op, "l.alloc")) {
+          return ((fl & int64_t{259}) == int64_t{257});
+        } else {
+          return ((al_equal(op, "call") || al_equal(op, "call.u") || al_equal(op, "call.rt")) &&
+            ((fl & int64_t{3}) == int64_t{3}) &&
+            al_is_null(al_at_c<3>(mi)));
+        }
+      }()))));
+    return xa_air_ra_chk_a64_csp_insts(
+      ms,
+      al_fx_add(i, int64_t{1}),
+      n,
+      al_if(al_truthy(bad), [&]() { return al_cons(al_cat("A64 cold safepoint on an ineligible instruction: ", al_str(op)), errs); }, [&]() { return errs; })
+    );
+  }
+}
+
+/// True when a save plan `((pos (reg save-loc rk) ...) ...)` uses a GC save slot.
+[[nodiscard]] AlVal xa_air_ra_chk_plan_has_gc_p(auto plan) {
+  if (al_is_null(plan)) {
+    return nullptr;
+  } else if (al_truthy(xa_air_ra_chk_ents_have_gc_p(al_tail(al_head(plan))))) {
+    return true;
+  } else {
+    return xa_air_ra_chk_plan_has_gc_p(al_tail(plan));
+  }
+}
+
+/// True when one position's save entries use a GC save slot.
+[[nodiscard]] AlVal xa_air_ra_chk_ents_have_gc_p(auto ents) {
+  if (al_is_null(ents)) {
+    return nullptr;
+  } else if (al_truthy(xa_air_ra_gc_slot_p(al_nth(int64_t{1}, al_head(ents))))) {
+    return true;
+  } else {
+    return xa_air_ra_chk_ents_have_gc_p(al_tail(ents));
+  }
 }
 
 /// Deterministic 50% `val` / 30% `i64` / 10% `f64` / 10% `simd` rep selector for synthetic stress benchmarks.
@@ -5700,6 +5790,124 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return raw_root_ok;
 }
 
+/// AArch64 cold-safepoint call fixture (W13-A): a `val`, an `i64` and an `f64` live across one MIR instruction `op`
+/// with flags `fl` and clobbers `clobs`, all three consumed after it.
+// local
+[[nodiscard]] AlVal xa_air_ra_bs_csp_a64_mfn(auto op, auto fl, auto clobs) {
+  return xa_air_ra_mk_mfn(
+    "csp_a64",
+    xa_air_list_to_vec(
+      al_list(
+        xa_air_ra_mk_vreg(int64_t{0}, "v", "val"),
+        xa_air_ra_mk_vreg(int64_t{1}, "n", "i64"),
+        xa_air_ra_mk_vreg(int64_t{2}, "d", "f64"),
+        xa_air_ra_mk_vreg(int64_t{3}, "r", "val"),
+        xa_air_ra_mk_vreg(int64_t{4}, "s", "i64")
+      )
+    ),
+    xa_air_list_to_vec(
+      al_list(
+        xa_air_ra_mk_mblk(
+          int64_t{0},
+          "entry",
+          true,
+          al_list(int64_t{0}, int64_t{1}, int64_t{2}),
+          xa_air_list_to_vec(
+            al_list(
+              xa_air_ra_mk_minst(
+                op,
+                nullptr,
+                al_list(xa_air_ra_mk_def(int64_t{3}, al_list(al_sym("fixed"), "x0"))),
+                clobs,
+                fl
+              ),
+              xa_air_ra_mk_minst(
+                "l.add",
+                al_list(
+                  xa_air_ra_mk_use(int64_t{0}, al_sym("any")),
+                  xa_air_ra_mk_use(int64_t{1}, al_sym("any")),
+                  xa_air_ra_mk_use(int64_t{2}, al_sym("any")),
+                  xa_air_ra_mk_use(int64_t{3}, al_sym("any"))
+                ),
+                al_list(xa_air_ra_mk_def(int64_t{4}, al_sym("any"))),
+                nullptr,
+                int64_t{0}
+              ),
+              xa_air_ra_mk_minst(
+                "ret",
+                al_list(xa_air_ra_mk_use(int64_t{4}, al_list(al_sym("fixed"), "x0"))),
+                nullptr,
+                nullptr,
+                int64_t{0}
+              )
+            )
+          ),
+          nullptr,
+          nullptr
+        )
+      )
+    ),
+    true,
+    nullptr,
+    nullptr
+  );
+}
+
+/// True when the post-RA checker rejects the allocation of the fixture with MIR instruction `op` / `fl` / `clobs`.
+// local
+[[nodiscard]] AlVal xa_air_ra_bs_csp_a64_rej_p(auto op, auto fl, auto clobs, auto ta64) {
+  const auto m = xa_air_ra_bs_csp_a64_mfn(op, fl, clobs);
+  return al_is_null(al_nth(int64_t{0}, xa_air_ra_check_result(m, ta64, xa_air_ra_allocate(m, ta64))));
+}
+
+/// Bench-suite group (W13-A): an AArch64 cold-safepoint `call` (flags 259, no clobbers) keeps its three crossing values
+/// in caller-saved registers with GC (`val`) and raw (`i64`, `f64`) save slots in a counted frame and passes the
+/// post-RA checker, which rejects the flag on `call.clo`, on a call without its safepoint bit, on a call with clobbers
+/// and a GC save slot in a forged uncounted result.
+// local
+[[nodiscard]] AlVal xa_air_ra_bs_csp_a64(auto ta64) {
+  const auto mfn = xa_air_ra_bs_csp_a64_mfn("call", int64_t{259}, nullptr);
+  const auto res = xa_air_ra_allocate(mfn, ta64);
+  const auto plan = xa_air_ra_res_save_plan(res);
+  const auto ents = al_if(al_is_pair(plan), [&]() { return al_tail(al_head(plan)); }, [&]() { return nullptr; });
+  return al_and(
+    al_nth(int64_t{0}, xa_air_ra_check_result(mfn, ta64, res)),
+    [&]() -> AlVal {
+      return al_and(
+        xa_air_ra_res_counted_p(res),
+        [&]() -> AlVal {
+          return al_and(
+            (xa_list_len(ents) == int64_t{3}),
+            [&]() -> AlVal {
+              return al_and(
+                xa_air_ra_chk_ents_have_gc_p(ents),
+                [&]() -> AlVal {
+                  return al_and(
+                    xa_air_ra_bs_csp_a64_rej_p("call.clo", int64_t{259}, nullptr, ta64),
+                    [&]() -> AlVal {
+                      return al_and(
+                        xa_air_ra_bs_csp_a64_rej_p("call", int64_t{258}, nullptr, ta64),
+                        [&]() -> AlVal {
+                          return al_and(
+                            xa_air_ra_bs_csp_a64_rej_p("call", int64_t{259}, sexp("x0"), ta64),
+                            [&]() -> AlVal {
+                              return al_is_null(al_nth(int64_t{0}, xa_air_ra_check_result(mfn, ta64, xa_air_ra_t_res_with(res, int64_t{5}, nullptr))));
+                            }
+                          );
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
 /// Bench-suite group 13: cold-safepoint plan checker accepts real plans and rejects forged raw-save plans; a nogc cold
 /// safepoint (flag 256 alone) keeps its frame uncounted, and a GC-capable one (flag 257) needs a counted frame.
 // local
@@ -6513,6 +6721,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto liv_eq_ok = al_nth(int64_t{1}, tcl);
   const auto raw_root_ok = xa_air_ra_bs_raw_root(tx64);
   const auto csp_ok = xa_air_ra_bs_csp(tx64);
+  const auto csp_a64_ok = xa_air_ra_bs_csp_a64(ta64);
   const auto cc_chain_ok = al_and(
     xa_air_ra_ccd_test_p(),
     [&]() -> AlVal {
@@ -6607,45 +6816,50 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                                                                                       csp_ok,
                                                                                       [&]() -> AlVal {
                                                                                         return al_and(
-                                                                                          cc_chain_ok,
+                                                                                          csp_a64_ok,
                                                                                           [&]() -> AlVal {
                                                                                             return al_and(
-                                                                                              fast_ae_ok,
+                                                                                              cc_chain_ok,
                                                                                               [&]() -> AlVal {
                                                                                                 return al_and(
-                                                                                                  ce_ar_ok,
+                                                                                                  fast_ae_ok,
                                                                                                   [&]() -> AlVal {
                                                                                                     return al_and(
-                                                                                                      remat_ok,
+                                                                                                      ce_ar_ok,
                                                                                                       [&]() -> AlVal {
                                                                                                         return al_and(
-                                                                                                          remat_f64_ok,
+                                                                                                          remat_ok,
                                                                                                           [&]() -> AlVal {
                                                                                                             return al_and(
-                                                                                                              loop_co_ok,
+                                                                                                              remat_f64_ok,
                                                                                                               [&]() -> AlVal {
                                                                                                                 return al_and(
-                                                                                                                  xa_air_ra_spill_homes_test(),
+                                                                                                                  loop_co_ok,
                                                                                                                   [&]() -> AlVal {
                                                                                                                     return al_and(
-                                                                                                                      xa_air_ra_compact_crossing_test(tx64),
+                                                                                                                      xa_air_ra_spill_homes_test(),
                                                                                                                       [&]() -> AlVal {
                                                                                                                         return al_and(
-                                                                                                                          xa_air_ra_compact_crossing_test(ta64),
+                                                                                                                          xa_air_ra_compact_crossing_test(tx64),
                                                                                                                           [&]() -> AlVal {
                                                                                                                             return al_and(
-                                                                                                                              al_is_null(al_nth(int64_t{0}, neg_chk)),
+                                                                                                                              xa_air_ra_compact_crossing_test(ta64),
                                                                                                                               [&]() -> AlVal {
                                                                                                                                 return al_and(
-                                                                                                                                  al_nth(int64_t{0}, b_stress_x64),
+                                                                                                                                  al_is_null(al_nth(int64_t{0}, neg_chk)),
                                                                                                                                   [&]() -> AlVal {
                                                                                                                                     return al_and(
-                                                                                                                                      al_nth(int64_t{1}, b_stress_x64),
+                                                                                                                                      al_nth(int64_t{0}, b_stress_x64),
                                                                                                                                       [&]() -> AlVal {
                                                                                                                                         return al_and(
-                                                                                                                                          al_nth(int64_t{0}, b_stress_a64),
+                                                                                                                                          al_nth(int64_t{1}, b_stress_x64),
                                                                                                                                           [&]() -> AlVal {
-                                                                                                                                            return al_nth(int64_t{1}, b_stress_a64);
+                                                                                                                                            return al_and(
+                                                                                                                                              al_nth(int64_t{0}, b_stress_a64),
+                                                                                                                                              [&]() -> AlVal {
+                                                                                                                                                return al_nth(int64_t{1}, b_stress_a64);
+                                                                                                                                              }
+                                                                                                                                            );
                                                                                                                                           }
                                                                                                                                         );
                                                                                                                                       }
@@ -6743,6 +6957,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_list(al_sym("remat"), remat_ok),
     al_list(al_sym("remat-f64"), remat_f64_ok),
     al_list(al_sym("loop-coalesce"), loop_co_ok),
+    al_list(al_sym("csp-a64"), csp_a64_ok),
     al_list(al_sym("neg-caught"), al_is_null(al_nth(int64_t{0}, neg_chk))),
     al_list(al_sym("stress-x64"), b_stress_x64),
     al_list(al_sym("stress-a64"), b_stress_a64)

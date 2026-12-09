@@ -14,7 +14,12 @@ const MAX_WAV_BYTES = 8 * 1024 * 1024;
 const MAX_AML_BYTES = 2 * 1024 * 1024;
 const AML_MAX_SCROLL = 2400;
 const LIVE_DEBOUNCE_MS = 80;
-const ASSET_VER = "10.0";
+const ASSET_VER = "11.0";
+const WAL_STORAGE_KEY = "alien_browser_adml_wal_v1";
+const WAL_SALT = "ABRWAL11";
+const ZOOM_MIN = 0.75;
+const ZOOM_MAX = 2.0;
+const ZOOM_STEP = 0.1;
 const MAX_TABS = 12;
 const SUB_MAX_CSS = 6; // external stylesheets fetched per page (Wasm admits <= 8, <= 512 KiB total)
 const SUB_MAX_IMGS = 16; // images fetched per page (Wasm admits <= 24, <= 4,194,304 px total)
@@ -68,6 +73,21 @@ function physDims(vw, vh, dprQ4) {
 
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+
+function bytesToBase64(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 4096) {
+    bin += String.fromCharCode(...bytes.subarray(i, Math.min(bytes.length, i + 4096)));
+  }
+  return btoa(bin);
+}
+
+function base64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
 }
 
 function isAmlSource(src) {
@@ -221,8 +241,8 @@ footer { color: ${c.muted}; font-size: 13px; margin-top: 40px; }
 </head>
 <body>
 <main>
-<h1>AlienBrowser V10</h1>
-<p class="lead">OS-integrated browser engine compiled to WebAssembly (0 imports): HTML, CSS, JS, Zero-Cap PDF, and Pure-Alien WAV PCM decoded and rasterized inside Wasm with TrueType fonts.</p>
+<h1>AlienBrowser V11</h1>
+<p class="lead">OS-integrated browser engine compiled to Lean Split WebAssembly (0 imports): HTML, CSS, JS, Reader Mode, ADML v1 WAL persistence, and lazy on-demand Zero-Cap PDF + Pure-Alien WAV/FLAC PCM.</p>
 <form class="search" action="https://lite.duckduckgo.com/lite/">
 <input name="q" id="home-q" placeholder="Search the web (tap to type)">
 <select name="kl" id="home-preset">
@@ -235,12 +255,12 @@ footer { color: ${c.muted}; font-size: 13px; margin-top: 40px; }
 <div class="badges">
 <svg width="248" height="44"><rect x="0" y="0" width="248" height="44" rx="10" fill="#1a7f37"/><circle cx="22" cy="22" r="10" fill="#ffffff"/><path d="M16 22 l4 5 l9 -11" stroke="#1a7f37" stroke-width="3" fill="none"/><rect x="42" y="13" width="188" height="6" rx="3" fill="#ffffff"/><rect x="42" y="25" width="136" height="5" rx="2" fill="#b6e3c2"/></svg>
 </div>
-<p class="badges">New in V10: Zero-Cap PDF Viewer &middot; Pure-Alien WAV PCM Audio &middot; Hover Preview &middot; Drag-to-Select Copy &middot; 386 Lean 4 Proofs</p>
+<p class="badges">New in V11: Lean Split Wasm32 &middot; 1-Click Reader Mode &middot; ADML v1 WAL Bookmarks &amp; History &middot; Tab Focus &middot; HiDPI Zoom &middot; 408 Lean 4 Proofs</p>
 <details>
-<summary>AlienOS V10 Architecture (AOSN1 + AOSD1 + 386 Lean 4 Proofs)</summary>
-<p>20 isolated microkernel domains, 47 capability objects, AOSN1 network backend #3, AOSD1 tab SUB surface confinement, 605 security assertions, and pure-Alien JPEG/PNG/GIF/WebP/BMP/SVG/WAV/FLAC/PDF/Zstd/Brotli/Gzip codecs.</p>
+<summary>AlienOS V11 Architecture (AOSN1 + AOSD1 + 408 Lean 4 Proofs + 655 Security Assertions)</summary>
+<p>20 isolated microkernel domains, 47 capability objects, AOSN1 network backend #3, AOSD1 tab SUB surface confinement, 655 security assertions, ADML v1 CRC32C-checksummed WAL, and lazy on-demand PDF/WAV/FLAC/Zstd Wasm32 media codecs.</p>
 </details>
-<h2>V10 Media &amp; Built-in Demos</h2>
+<h2>V11 Media &amp; Built-in Demos</h2>
 <div class="grid">
 ${link("about:pdf", "Zero-Cap PDF Viewer", "Open built-in PDF or drop any .pdf file")}
 ${link("about:audio", "Pure-Alien WAV Player", "440 Hz C-major WAV decoded in Wasm PCM")}
@@ -536,8 +556,9 @@ class AlienWasm {
     if (this.onFatal && /out of memory/i.test(String(msg))) this.onFatal(msg);
   }
 
-  // Invoke a raw-byte output export (like browser_web_decode_audio_wav_pcm) that returns byte length >= 0 or -1.
-  callRawBytes(fnName, args, slot, needCap) {
+  // Invoke a raw-byte output export (like browser_web_decode_audio_wav_pcm or browser_storage_export_wal)
+  // that returns byte length >= 0, -1 on error, or (-1 - need) when a larger output buffer is required.
+  callRawBytes(fnName, args, slot, needCap, maxResizeCap = 0) {
     const fn = this.e[fnName];
     if (!fn) return null;
     this.ensure(slot, Math.max(1024, needCap));
@@ -549,6 +570,18 @@ class AlienWasm {
     } catch (err) {
       this.recover(String(err));
       return null;
+    }
+    if (n < -1 && maxResizeCap > 0) {
+      const need = -1 - n;
+      if (need > maxResizeCap) return null;
+      this.ensure(slot, need);
+      if (!slot.ptr || slot.cap < need) return null;
+      try {
+        n = Number(fn(...big, slot.ptr, BigInt(slot.cap)));
+      } catch (err) {
+        this.recover(String(err));
+        return null;
+      }
     }
     if (n < 0) return null;
     return new Uint8Array(this.e.memory.buffer, slot.ptr, n).slice();
@@ -1081,8 +1114,15 @@ async function boot() {
   const btnBack = $("btn-back");
   const btnFwd = $("btn-fwd");
   const btnReload = $("btn-reload");
+  const btnReader = $("btn-reader");
+  const btnStar = $("btn-star");
+  const btnLibrary = $("btn-library");
   const btnMarkup = $("btn-markup");
   const btnDev = $("btn-devtools");
+  const drawerLibrary = $("library-drawer");
+  const libBookmarks = $("lib-bookmarks");
+  const libHistory = $("lib-history");
+  const libWalPill = $("lib-wal-pill");
   const drawerMarkup = $("drawer-markup");
   const drawerDev = $("drawer-devtools");
   const markup = $("markup");
@@ -1115,14 +1155,47 @@ async function boot() {
     `./fonts/mono.ttf?v=${ASSET_VER}`,
   ];
   const getBuf = (u) => fetch(u).then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
-  const [wasmBuf, ...fontBufs] = await Promise.all([getBuf(`./alien_browser.wasm?v=${ASSET_VER}`), ...fontFiles.map(getBuf)]);
+  const [webWasmBuf, ...fontBufs] = await Promise.all([
+    getBuf(`./alien_browser_web.wasm?v=${ASSET_VER}`),
+    ...fontFiles.map(getBuf),
+  ]);
+  let wasmProfile = "lean-web";
+  let wasmBuf = webWasmBuf;
   if (!wasmBuf) {
-    bootMsg.textContent = "Could not load ./alien_browser.wasm";
+    wasmProfile = "full";
+    wasmBuf = await getBuf(`./alien_browser.wasm?v=${ASSET_VER}`);
+  }
+  if (!wasmBuf) {
+    bootMsg.textContent = "Could not load ./alien_browser_web.wasm or ./alien_browser.wasm";
     return;
   }
   const wasmModule = await WebAssembly.compile(wasmBuf);
   const fontBytes = fontBufs.map((buf) => (buf ? new Uint8Array(buf) : null));
   let fontsLoaded = 0;
+  let mediaWasm = null;
+  let mediaPromise = null;
+
+  // Lazily fetch and instantiate alien_browser_media.wasm (0 imports) only on first PDF or audio decode.
+  // When running on the unified full alien_browser.wasm, returns null so inline exports are called directly.
+  async function ensureMediaWasm() {
+    if (wasmProfile === "full") return null;
+    if (mediaWasm) return mediaWasm;
+    if (!mediaPromise) {
+      mediaPromise = (async () => {
+        showSubPill("Loading alien_browser_media.wasm...", 2000);
+        const buf = await getBuf(`./alien_browser_media.wasm?v=${ASSET_VER}`);
+        if (!buf) throw new Error("Could not load ./alien_browser_media.wasm");
+        const mod = await WebAssembly.compile(buf);
+        const inst = await WebAssembly.instantiate(mod, {});
+        mediaWasm = new AlienWasm(inst.exports);
+        return mediaWasm;
+      })().catch((err) => {
+        mediaPromise = null;
+        throw err;
+      });
+    }
+    return mediaPromise;
+  }
 
   // Instantiate the module and load the TrueType fonts (glyphs are rasterized lazily on first paint).
   async function startWasm() {
@@ -1191,8 +1264,12 @@ async function boot() {
     find: { open: false, q: "", matches: [], idx: 0, timer: 0 },
     sel: { dragging: false, x0: 0, y0: 0, x1: 0, y1: 0, text: "", rects: [], suppressClick: false, raf: 0 },
     audio: { ctx: null, src: null, buf: null, info: null, playing: false, label: "" },
+    audioGen: 0,
     osStatus: null,
     hasFrame: false,
+    zoom: 1.0,
+    focusIdx: -1,
+    library: { bookmarks: [], history: [], walBytes: 0, walValid: true },
   };
 
   // Tabs: each keeps its own document snapshot ({ url, title, src (html), kind (mode), scrollY, formVals }) and
@@ -1257,7 +1334,7 @@ async function boot() {
 
   function syncScrollHeight() {
     const h = Math.max(S.cssH, S.contentH);
-    scrollSpacer.style.height = `${h}px`;
+    scrollSpacer.style.height = `${Math.round(h * S.zoom)}px`;
   }
 
   // ----- painting -----
@@ -1323,23 +1400,65 @@ async function boot() {
   }
 
   // Full load of the current document (parse + style + script + layout + paint for HTML, or Zero-Cap PDF).
+  let lastRenderedDoc = null;
   function renderDoc() {
     const d = S.doc;
     if (!d) return;
+    if (d !== lastRenderedDoc) {
+      lastRenderedDoc = d;
+      S.focusIdx = -1;
+      focusedNonTextCtl = null;
+      closeField(false);
+    }
     const need = S.phys.w * S.phys.h * 4;
     const t0 = performance.now();
     let r;
     if (d.kind === "pdf") {
       const dark = prefersDark() ? 1 : 0;
       const pdfBytes = d.pdfBytes instanceof Uint8Array ? d.pdfBytes.subarray(0, MAX_PDF_BYTES) : new Uint8Array(0);
-      const info = W.withStrings([d.url, pdfBytes], (u, b) =>
-        W.callJson("browser_web_load_pdf_json", [...u, ...b, S.cssW, S.cssH, dark]));
-      if (info && info.ok) {
-        S.contentH = Math.max(S.cssH, info.content_h | 0);
-        d.title = info.title || d.title || "PDF Document";
-        d.meta = info;
+      if (wasmProfile === "lean-web") {
+        if (!mediaWasm) {
+          ensureMediaWasm().then(() => { if (S.doc === d) renderDoc(); }).catch((err) => {
+            showSubPill(String(err && err.message ? err.message : "Media module load failed"), 2200);
+          });
+          return;
+        }
+        const info = mediaWasm.withStrings([d.url, pdfBytes], (u, b) =>
+          mediaWasm.callJson("browser_media_load_pdf_json", [...u, ...b, S.cssW, S.cssH, dark]));
+        if (info && info.ok) {
+          d.title = info.title || d.title || "PDF Document";
+          d.meta = info;
+          const c = themeColors();
+          const summaryHtml = `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(d.title)}</title>` +
+            `<style>body{margin:0;background:${c.bg};color:${c.fg};font-family:sans-serif;padding:36px 24px;}` +
+            `main{max-width:720px;margin:0 auto;}h1{margin:0 0 10px;font-size:28px;}` +
+            `.card{padding:16px;background:${c.card};border:1px solid ${c.border};border-radius:10px;margin-top:16px;}` +
+            `p{color:${c.muted};line-height:1.6;}</style></head><body><main>` +
+            `<h1>${escapeHtml(d.title)}</h1>` +
+            `<div class="card"><p><b>Zero-Cap PDF Verified via Lazy alien_browser_media.wasm (0 imports)</b></p>` +
+            `<p>URL: ${escapeHtml(info.url || d.url)}</p>` +
+            `<p>Boxes: ${info.boxes | 0} &middot; Links: ${info.links | 0} &middot; Content height: ${info.content_h | 0}px &middot; Size: ${pdfBytes.length} bytes</p>` +
+            `</div></main></body></html>`;
+          const pdfHtml = (typeof info.html === "string" && info.html.length > 0) ? info.html : summaryHtml;
+          const htmlBytes = capBytes(TE.encode(pdfHtml), MAX_DOC_BYTES);
+          r = W.withStrings(["about:pdf", htmlBytes], (u, h) =>
+            W.call("browser_render_web_rgba", [...u, ...h, ...renderArgsHtml(), S.scrollY, dark], W.frame, need, false));
+          if (r.n <= -2) r = W.call("browser_web_scroll_rgba", [S.scrollY, ...renderArgsHtml()], W.frame, need, false);
+          const meta = W.callJson("browser_web_meta_json", []);
+          S.contentH = Math.max(S.cssH, (meta && meta.ok ? meta.content_h : info.content_h) | 0);
+        } else {
+          r = { n: -1, error: (info && info.error) || "PDF decode failed" };
+        }
+      } else {
+        const info = W.withStrings([d.url, pdfBytes], (u, b) =>
+          W.callJson("browser_web_load_pdf_json", [...u, ...b, S.cssW, S.cssH, dark]));
+        if (info && info.ok) {
+          S.contentH = Math.max(S.cssH, info.content_h | 0);
+          d.title = info.title || d.title || "PDF Document";
+          d.meta = info;
+        }
+        r = W.call("browser_web_scroll_rgba", [S.scrollY, ...renderArgsHtml()], W.frame, need, true);
       }
-      r = W.call("browser_web_scroll_rgba", [S.scrollY, ...renderArgsHtml()], W.frame, need, true);
     } else if (d.kind === "html") {
       const base = d.base || d.url;
       const dark = (d.themed || base.startsWith("aml:") || base.startsWith("about:")) && prefersDark() ? 1 : 0;
@@ -1397,6 +1516,7 @@ async function boot() {
     }
     document.title = S.doc && S.doc.title ? `${S.doc.title} - AlienBrowser` : "AlienBrowser";
     updateTabLabel();
+    updateStarButton();
     if (!drawerDev.hidden) updateDevtools();
   }
 
@@ -1412,31 +1532,43 @@ async function boot() {
   function scrollTo(y) {
     const max = Math.max(0, S.contentH - S.cssH);
     const ny = Math.round(clamp(y, 0, max));
-    if (Math.round(scroller.scrollTop) !== ny) scroller.scrollTop = ny;
+    const targetTop = Math.round(ny * S.zoom);
+    if (Math.round(scroller.scrollTop) !== targetTop) scroller.scrollTop = targetTop;
     if (ny === S.scrollY) return;
     S.scrollY = ny;
     positionField();
     requestPaint();
   }
 
-  // ----- viewport sizing (exact physical pixels) -----
+  // ----- viewport sizing (exact physical pixels with native HiDPI zoom) -----
+
+  function setZoom(nextZoom) {
+    const z = Math.round(clamp(nextZoom, ZOOM_MIN, ZOOM_MAX) * 100) / 100;
+    if (z === S.zoom) return;
+    S.zoom = z;
+    resize();
+    showSubPill(`Zoom: ${Math.round(S.zoom * 100)}%`, 1400);
+  }
 
   function resize() {
     // Clamp to the 4096 CSS px the Wasm layout accepts so host and guest agree on frame dimensions.
-    const cssW = clamp(Math.floor(scroller.clientWidth || viewport.clientWidth), 1, 4096);
-    const cssH = clamp(Math.floor(viewport.clientHeight), 1, 4096);
-    const dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 1));
+    const rawW = clamp(Math.floor(scroller.clientWidth || viewport.clientWidth), 1, 4096);
+    const rawH = clamp(Math.floor(viewport.clientHeight), 1, 4096);
+    const cssW = clamp(Math.floor(rawW / S.zoom), 1, 4096);
+    const cssH = clamp(Math.floor(rawH / S.zoom), 1, 4096);
+    const dpr = Math.min(3, Math.max(0.75, (window.devicePixelRatio || 1) * S.zoom));
     const dprQ4 = Math.round(dpr * 16);
     const phys = physDims(cssW, cssH, dprQ4);
-    if (cssW === S.cssW && cssH === S.cssH && dprQ4 === S.dprQ4 && canvas.width === phys.w) return;
+    if (cssW === S.cssW && cssH === S.cssH && dprQ4 === S.dprQ4 && canvas.width === phys.w &&
+        canvas.style.width === `${rawW}px` && canvas.style.height === `${rawH}px`) return;
     S.cssW = cssW;
     S.cssH = cssH;
     S.dprQ4 = dprQ4;
     S.phys = phys;
     canvas.width = phys.w;
     canvas.height = phys.h;
-    canvas.style.width = `${cssW}px`;
-    canvas.style.height = `${cssH}px`;
+    canvas.style.width = `${rawW}px`;
+    canvas.style.height = `${rawH}px`;
     S.hasFrame = false;
     if (S.doc) {
       if (S.doc.kind === "pdf") {
@@ -1450,6 +1582,7 @@ async function boot() {
         scrollTo(S.scrollY);
       } else requestPaint();
     }
+    positionField();
   }
 
   new ResizeObserver(() => resize()).observe(viewport);
@@ -1479,19 +1612,22 @@ async function boot() {
     closeAudio();
     closeField(false);
     clearSelection(false);
+    S.focusIdx = -1; focusedNonTextCtl = null;
+    if (btnReader) btnReader.setAttribute("aria-pressed", String(!!doc.readerOn));
     S.doc = doc;
     S.formVals = doc.formVals ? { ...doc.formVals } : {};
     S.scrollY = scrollY;
     S.stateN = stateN;
     S.contentH = S.cssH;
     syncScrollHeight();
-    scroller.scrollTop = scrollY;
+    scroller.scrollTop = Math.round(scrollY * S.zoom);
     setUrlBar(doc.url, doc.via);
     try {
       if (W.e.browser_web_clear_subresources) W.e.browser_web_clear_subresources();
     } catch {}
     renderDoc();
     restoreFormVals();
+    updateStarButton();
     if (scrollY) scrollTo(scrollY);
     if (!doc.streaming) startSubresources();
     if (S.find.open) runFind(false);
@@ -1526,6 +1662,9 @@ async function boot() {
       }
       updateNavButtons();
       show(doc);
+      if (doc.via !== "error" && doc.via !== "blocked" && !doc.streaming) {
+        recordHistory(doc.url, tabTitle(doc));
+      }
     };
     pill.classList.remove("show");
     const isBuiltin = url.startsWith("aml://") || url === "about:pdf" || url === "about:audio";
@@ -1544,7 +1683,7 @@ async function boot() {
       S.nav = null;
       S.urlAudit = { ok: true, canonical: url, origin: "about:", builtin: true };
       commit({ kind: "html", url, src: audioDemoHtml(), title: "Pure-Alien WAV Audio Player", via: "builtin", themed: true });
-      decodeAndLoadWav(buildDemoWavBytes(), "440 Hz C-Major Chime (about:audio)");
+      decodeAndLoadWav(buildDemoWavBytes(), "440 Hz C-Major Chime (about:audio)").catch(() => {});
       return;
     }
 
@@ -1622,6 +1761,7 @@ async function boot() {
         S.doc = finalDoc;
         setUrlBar(finalDoc.url, finalDoc.via);
         renderDoc();
+        recordHistory(finalDoc.url, tabTitle(finalDoc));
         if (keepY) scrollTo(keepY);
         startSubresources();
         if (S.find.open) runFind(false);
@@ -1686,7 +1826,7 @@ async function boot() {
 
   function localPoint(ev) {
     const r = canvas.getBoundingClientRect();
-    return { x: Math.floor(ev.clientX - r.left), y: Math.floor(ev.clientY - r.top) };
+    return { x: Math.floor((ev.clientX - r.left) / S.zoom), y: Math.floor((ev.clientY - r.top) / S.zoom) };
   }
 
   function followLink(navUrl, inNewTab = false) {
@@ -1782,7 +1922,7 @@ async function boot() {
   // tap-status-bar-to-top, and desktop trackpad/wheel inertia; Wasm repaints the sticky canvas on scroll.
   scroller.addEventListener("scroll", () => {
     const max = Math.max(0, S.contentH - S.cssH);
-    const ny = Math.round(clamp(scroller.scrollTop, 0, max));
+    const ny = Math.round(clamp(scroller.scrollTop / S.zoom, 0, max));
     if (ny !== S.scrollY) {
       S.scrollY = ny;
       positionField();
@@ -1899,9 +2039,64 @@ async function boot() {
     }
   });
 
+  const TEXT_CTL_KINDS = new Set(["input", "text", "search", "url", "email", "textarea", "password"]);
+
+  let focusedNonTextCtl = null;
+
+  // Cycle keyboard focus across form controls inside the active WebPage via browser_web_focus_next_json.
+  // Returns false at Tab boundaries so focus exits cleanly back to the browser chrome.
+  function focusNextControl(dir) {
+    const d = S.doc;
+    if (!d || (d.kind !== "html" && d.kind !== "pdf") || !W.e.browser_web_focus_next_json) return false;
+    const prevIdx = S.focusIdx;
+    const r = W.callJson("browser_web_focus_next_json", [prevIdx, dir]);
+    if (!r || !r.ok || r.action !== "focus" || !r.ctl) {
+      focusedNonTextCtl = null;
+      return false;
+    }
+    const nextIdx = r.index | 0;
+    const total = r.count | 0;
+    if (total > 0 && prevIdx >= 0 && ((dir > 0 && nextIdx <= prevIdx) || (dir < 0 && nextIdx >= prevIdx))) {
+      S.focusIdx = -1; focusedNonTextCtl = null;
+      focusedNonTextCtl = null;
+      closeField(true);
+      return false;
+    }
+    S.focusIdx = nextIdx;
+    const y = r.y | 0;
+    const h = Math.max(24, r.h | 0);
+    if (y < S.scrollY + 8 || y + h > S.scrollY + S.cssH - 8) {
+      scrollTo(y - Math.floor(S.cssH / 3));
+    }
+    if (TEXT_CTL_KINDS.has(r.kind)) {
+      focusedNonTextCtl = null;
+      openField(r, r.kind);
+    } else {
+      focusedNonTextCtl = r;
+      closeField(true);
+      repaint();
+      showSubPill(`Focus: ${r.name || r.ctl || r.kind} (${nextIdx + 1}/${total}) - Enter/Space to activate`, 1600);
+    }
+    return true;
+  }
+
   viewport.addEventListener("keydown", (ev) => {
     // Keys typed into the floating form field must reach it, not scroll the page.
     if (ev.target === fieldInput || ev.target === fieldArea) return;
+    if ((ev.key === "Enter" || ev.key === " ") && focusedNonTextCtl && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      const c = focusedNonTextCtl;
+      const cx = (c.x | 0) + Math.max(4, Math.floor((c.w | 0) / 2));
+      const cy = (c.y | 0) + Math.max(4, Math.floor((c.h | 0) / 2)) - S.scrollY;
+      ev.preventDefault();
+      click(cx, cy);
+      return;
+    }
+    if (ev.key === "Tab" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      if (focusNextControl(ev.shiftKey ? -1 : 1)) {
+        ev.preventDefault();
+        return;
+      }
+    }
     const page = S.cssH * 0.9;
     const keys = { ArrowDown: 40, ArrowUp: -40, PageDown: page, PageUp: -page, " ": ev.shiftKey ? -page : page };
     if (ev.key in keys) {
@@ -1913,25 +2108,38 @@ async function boot() {
 
   document.addEventListener("keydown", (ev) => {
     const inEditable = ev.target && (ev.target.tagName === "INPUT" || ev.target.tagName === "TEXTAREA");
-    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === "c" && !inEditable && S.sel.text) {
+    const mod = ev.ctrlKey || ev.metaKey;
+    const key = ev.key.toLowerCase();
+    if (mod && !ev.altKey && key === "c" && !inEditable && S.sel.text) {
       ev.preventDefault();
       const txt = S.sel.text;
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(txt).then(() => showSubPill("Copied", 1400), () => showSubPill("Copied", 1400));
       } else showSubPill("Copied", 1400);
-    } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "l") {
+    } else if (mod && key === "l") {
       ev.preventDefault();
       urlInput.focus();
       urlInput.select();
-    } else if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === "f") {
+    } else if (mod && !ev.altKey && key === "f") {
       ev.preventDefault();
       openFind();
-    } else if (ev.altKey && ev.key.toLowerCase() === "t") {
+    } else if ((mod && !ev.altKey && key === "t") || (ev.altKey && key === "t")) {
       ev.preventDefault();
       newTab();
-    } else if (ev.altKey && ev.key.toLowerCase() === "w") {
+    } else if ((mod && !ev.altKey && key === "w") || (ev.altKey && key === "w")) {
+      if (tabs.length > 1) {
+        ev.preventDefault();
+        closeTab(active);
+      }
+    } else if (mod && !ev.altKey && (ev.key === "=" || ev.key === "+")) {
       ev.preventDefault();
-      closeTab(active);
+      setZoom(S.zoom + ZOOM_STEP);
+    } else if (mod && !ev.altKey && ev.key === "-") {
+      ev.preventDefault();
+      setZoom(S.zoom - ZOOM_STEP);
+    } else if (mod && !ev.altKey && ev.key === "0") {
+      ev.preventDefault();
+      setZoom(1.0);
     } else if (ev.altKey && ev.key === "ArrowLeft") {
       ev.preventDefault();
       goBack();
@@ -1963,29 +2171,365 @@ async function boot() {
   btnFwd.addEventListener("click", goForward);
   btnReload.addEventListener("click", reload);
 
-  function toggleDrawer(drawer, btn, other, otherBtn) {
+  function toggleDrawer(drawer, btn, others) {
     const open = drawer.hidden;
     drawer.hidden = !open;
     btn.setAttribute("aria-pressed", String(open));
-    if (open && window.innerWidth <= 720 && !other.hidden) {
-      other.hidden = true;
-      otherBtn.setAttribute("aria-pressed", "false");
+    if (open && window.innerWidth <= 720) {
+      for (const [od, ob] of others) {
+        if (od && !od.hidden) {
+          od.hidden = true;
+          if (ob) ob.setAttribute("aria-pressed", "false");
+        }
+      }
     }
     return open;
   }
 
+  // ----- 1-Click Reader Mode -----
+
+  function toggleReaderMode() {
+    S.focusIdx = -1; focusedNonTextCtl = null; closeField(false);
+    const d = S.doc;
+    if (!d || d.kind !== "html" || !W.e.browser_web_reader_mode_json) {
+      showSubPill("Reader Mode is available on HTML pages", 1600);
+      return;
+    }
+    if (d.readerOn && d.readerOrig) {
+      const orig = d.readerOrig;
+      d.readerOn = false;
+      d.readerOrig = null;
+      if (btnReader) btnReader.setAttribute("aria-pressed", "false");
+      d.src = orig.src;
+      d.title = orig.title;
+      d.themed = orig.themed;
+      d.url = orig.url;
+      d.base = orig.base;
+      renderDoc();
+      scrollTo(orig.scrollY || 0);
+      startSubresources();
+      showSubPill("Original page restored", 1400);
+      return;
+    }
+    const r = W.callJson("browser_web_reader_mode_json", []);
+    if (!r || !r.ok || !r.html) {
+      showSubPill((r && r.error) || "Reader Mode unavailable", 1600);
+      return;
+    }
+    abortSubresources();
+    try {
+      if (W.e.browser_web_clear_subresources) W.e.browser_web_clear_subresources();
+    } catch {}
+    d.readerOrig = { src: d.src, title: d.title, themed: d.themed, url: d.url, base: d.base, scrollY: S.scrollY };
+    d.readerOn = true;
+    if (btnReader) btnReader.setAttribute("aria-pressed", "true");
+    d.src = r.html;
+    d.title = r.title ? `${r.title} (Reader)` : d.title;
+    d.themed = true;
+    d.base = "about:reader";
+    S.scrollY = 0;
+    scroller.scrollTop = 0;
+    renderDoc();
+    const words = r.word_count ?? r.words ?? 0;
+    const secs = r.est_read_sec ?? r.read_sec ?? 0;
+    const mins = r.est_read_min ?? (secs > 0 ? Math.max(1, Math.ceil(secs / 60)) : 0);
+    showSubPill(`Reader Mode: ${words} words (${mins} min read)`, 2000);
+  }
+
+  // ----- Persistent Bookmarks & History (CRC32C + salt-bound corruption/truncation-checked ADML v1 WAL) -----
+
+  const MAX_WAL_FIELD_BYTES = 4000;
+  const MAX_WAL_EXPORT_BYTES = 2 * 1024 * 1024;
+
+  function trimUtf8(str, maxBytes) {
+    const s = String(str || "");
+    if (TE.encode(s).length <= maxBytes) return s;
+    let out = "";
+    let used = 0;
+    for (const ch of s) {
+      const n = TE.encode(ch).length;
+      if (used + n > maxBytes) break;
+      out += ch;
+      used += n;
+    }
+    return out;
+  }
+
+  function sanitizeWalPair(url, title) {
+    const u = String(url || "");
+    if (!u || TE.encode(u).length > MAX_WAL_FIELD_BYTES) return null;
+    return [u, trimUtf8(title || u, MAX_WAL_FIELD_BYTES)];
+  }
+
+  function loadLibraryFromWal() {
+    S.library = { bookmarks: [], history: [], walBytes: 0, walValid: true };
+    if (!W || !W.e.browser_storage_import_wal) return;
+    let rawB64 = null;
+    try { rawB64 = localStorage.getItem(WAL_STORAGE_KEY); } catch { return; }
+    if (!rawB64) return;
+    try {
+      const bytes = base64ToBytes(rawB64);
+      const parsed = W.withStrings([bytes, WAL_SALT], (w, s) =>
+        W.callJson("browser_storage_import_wal", [...w, ...s]));
+      if (!parsed || !Array.isArray(parsed.bookmarks) || !Array.isArray(parsed.history)) {
+        // Fail closed cleanly on any corrupted or truncated WAL blob (CRC32C+salt integrity check, not cryptographic auth).
+        S.library = { bookmarks: [], history: [], walBytes: 0, walValid: false };
+        return;
+      }
+      S.library.bookmarks = parsed.bookmarks
+        .filter((x) => Array.isArray(x) && x.length === 2)
+        .map((x) => sanitizeWalPair(x[0], x[1]))
+        .filter(Boolean);
+      S.library.history = parsed.history
+        .filter((x) => Array.isArray(x) && x.length === 2)
+        .map((x) => sanitizeWalPair(x[0], x[1]))
+        .filter(Boolean);
+      S.library.walBytes = bytes.length;
+      S.library.walValid = true;
+    } catch {
+      S.library = { bookmarks: [], history: [], walBytes: 0, walValid: false };
+    }
+  }
+
+  const MAX_WAL_JSON_BYTES = 1800000;
+
+  // Read latest WAL from localStorage and merge with in-memory bookmarks/history so concurrent windows
+  // navigating do not clobber bookmarks added in another window.
+  function readStoredWalSnapshot() {
+    try {
+      const b64 = localStorage.getItem(WAL_STORAGE_KEY);
+      if (!b64 || !W || !W.e.browser_storage_import_wal) return null;
+      const bytes = base64ToBytes(b64);
+      if (!bytes.length || bytes.length > MAX_WAL_EXPORT_BYTES) return null;
+      const parsed = W.withStrings([bytes, WAL_SALT], (w, s) =>
+        W.callJson("browser_storage_import_wal", [...w, ...s]));
+      if (!parsed || !Array.isArray(parsed.bookmarks) || !Array.isArray(parsed.history)) return null;
+      return parsed;
+    } catch { return null; }
+  }
+
+  function commitLibraryWalSync(bmDelta = null, attempt = 0) {
+    if (!W || !W.e.browser_storage_export_wal) return false;
+    const beforeRaw = (() => { try { return localStorage.getItem(WAL_STORAGE_KEY); } catch { return null; } })();
+    const disk = readStoredWalSnapshot();
+    const bmMap = new Map();
+    const baseBms = disk ? disk.bookmarks : S.library.bookmarks;
+    for (const x of baseBms) {
+      if (Array.isArray(x) && x.length === 2) {
+        const p = sanitizeWalPair(x[0], x[1]);
+        if (p) bmMap.set(p[0], p);
+      }
+    }
+    let deltaAction = "saved";
+    if (bmDelta && bmDelta.remove) {
+      bmMap.delete(bmDelta.remove);
+      deltaAction = "removed";
+    } else if (bmDelta && bmDelta.toggle) {
+      const pair = bmDelta.toggle;
+      if (bmMap.has(pair[0])) {
+        bmMap.delete(pair[0]);
+        deltaAction = "removed";
+      } else {
+        if (bmMap.size >= 256) {
+          showSubPill("Bookmark limit (256) reached", 1800);
+          return false;
+        }
+        bmMap.set(pair[0], pair);
+        deltaAction = "added";
+      }
+    } else if (bmDelta && bmDelta.add) {
+      if (!bmMap.has(bmDelta.add[0]) && bmMap.size >= 256) {
+        showSubPill("Bookmark limit (256) reached", 1800);
+        return false;
+      }
+      bmMap.set(bmDelta.add[0], bmDelta.add);
+      deltaAction = "added";
+    }
+    let bms = Array.from(bmMap.values());
+    const histMap = new Map();
+    const baseHist = disk ? disk.history : S.library.history;
+    for (const x of baseHist) {
+      if (!Array.isArray(x) || x.length !== 2) continue;
+      const p = sanitizeWalPair(x[0], x[1]);
+      if (p) { histMap.delete(p[0]); histMap.set(p[0], p); }
+    }
+    if (bmDelta && bmDelta.histAdd) {
+      const p = sanitizeWalPair(bmDelta.histAdd[0], bmDelta.histAdd[1]);
+      if (p) {
+        const curList = Array.from(histMap.values());
+        const last = curList.length ? curList[curList.length - 1] : null;
+        if (!bmDelta.add && !bmDelta.remove && !bmDelta.toggle && last && last[0] === p[0] && (!p[1] || last[1] === p[1])) {
+          S.library.bookmarks = bms;
+          S.library.history = curList.slice(-512);
+          return "saved";
+        }
+        histMap.delete(p[0]);
+        histMap.set(p[0], p);
+      }
+    }
+    let hist = Array.from(histMap.values()).slice(-512);
+    let payload = JSON.stringify({ bookmarks: bms, history: hist });
+    while (TE.encode(payload).length > MAX_WAL_JSON_BYTES && hist.length > 0) {
+      hist = hist.slice(Math.max(1, Math.floor(hist.length / 4)));
+      payload = JSON.stringify({ bookmarks: bms, history: hist });
+    }
+    if (TE.encode(payload).length > MAX_WAL_JSON_BYTES) {
+      showSubPill("WAL save skipped: payload exceeds 2 MiB budget", 2000);
+      return false;
+    }
+    const walBytes = W.withStrings([payload, WAL_SALT], (j, s) =>
+      W.callRawBytes("browser_storage_export_wal", [...j, ...s], W.json, 256 * 1024, MAX_WAL_EXPORT_BYTES));
+    if (!walBytes || !walBytes.length) {
+      showSubPill("WAL save failed: export rejected", 2000);
+      return false;
+    }
+    try {
+      const curRaw = localStorage.getItem(WAL_STORAGE_KEY);
+      if (curRaw !== beforeRaw) {
+        if (attempt < 3) return commitLibraryWalSync(bmDelta, attempt + 1);
+        showSubPill("WAL save aborted: concurrent edit conflict", 2000);
+        return false;
+      }
+      localStorage.setItem(WAL_STORAGE_KEY, bytesToBase64(walBytes));
+      S.library.bookmarks = bms;
+      S.library.history = hist;
+      S.library.walBytes = walBytes.length;
+      S.library.walValid = true;
+      return deltaAction;
+    } catch {
+      showSubPill("WAL save failed: storage quota exceeded", 2000);
+      return false;
+    }
+  }
+
+  // Serialize cross-window WAL read-modify-write strictly INSIDE Web Locks API (`navigator.locks`) so
+  // concurrent windows commit atomically once under the lock (best-effort CAS abort when Web Locks is absent).
+  let walWriteQueue = Promise.resolve(true);
+  function saveLibraryToWal(bmDelta = null) {
+    const run = () => {
+      if (typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function") {
+        return navigator.locks.request("alien_browser_adml_wal_v1", () => commitLibraryWalSync(bmDelta, 0));
+      }
+      return Promise.resolve(commitLibraryWalSync(bmDelta, 0));
+    };
+    const p = walWriteQueue.then(run, run).catch(() => false);
+    walWriteQueue = p;
+    return p;
+  }
+
+  function isBookmarked(url) {
+    return !!url && S.library.bookmarks.some((b) => b[0] === url);
+  }
+
+  function updateStarButton() {
+    if (!btnStar) return;
+    const on = !!(S.doc && isBookmarked(S.doc.url));
+    btnStar.setAttribute("aria-pressed", String(on));
+    btnStar.title = on ? "Remove bookmark (ADML v1 WAL)" : "Bookmark this page (ADML v1 WAL)";
+  }
+
+  async function toggleBookmark() {
+    if (!S.doc || !S.doc.url) return;
+    const pair = sanitizeWalPair(S.doc.url, tabTitle(S.doc));
+    if (!pair) {
+      showSubPill("URL too long for ADML v1 WAL (>4000 B)", 1800);
+      return;
+    }
+    const res = await saveLibraryToWal({ toggle: pair });
+    if (res === "added") showSubPill("Bookmarked (ADML v1 WAL)", 1400);
+    else if (res === "removed") showSubPill("Bookmark removed", 1400);
+    updateStarButton();
+    renderLibraryDrawer();
+  }
+
+  function recordHistory(url, title) {
+    const pair = sanitizeWalPair(url, title);
+    if (!pair) return;
+    saveLibraryToWal({ histAdd: pair }).then(() => {
+      if (drawerLibrary && !drawerLibrary.hidden) renderLibraryDrawer();
+    }).catch(() => {});
+  }
+
+  // Render bookmarks and history strictly with createElement + textContent (zero innerHTML with untrusted data).
+  function renderLibraryDrawer() {
+    if (!libBookmarks || !libHistory) return;
+    if (libWalPill) {
+      libWalPill.textContent = S.library.walValid
+        ? `ADML v1 WAL (${S.library.walBytes} B)`
+        : "ADML WAL reset";
+      libWalPill.className = S.library.walValid ? "pill ok" : "pill err";
+    }
+    const fillList = (container, items, allowDelete, emptyMsg) => {
+      container.textContent = "";
+      if (!items.length) {
+        const em = document.createElement("div");
+        em.className = "lib-empty";
+        em.textContent = emptyMsg;
+        container.append(em);
+        return;
+      }
+      for (let i = items.length - 1; i >= 0; i--) {
+        const [u, t] = items[i];
+        const row = document.createElement("div");
+        row.className = "lib-item";
+        row.setAttribute("role", "listitem");
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "lib-link";
+        btn.title = u;
+        const ttl = document.createElement("span");
+        ttl.className = "lib-title";
+        ttl.textContent = t || u;
+        const sub = document.createElement("span");
+        sub.className = "lib-url";
+        sub.textContent = u;
+        btn.append(ttl, sub);
+        btn.addEventListener("click", () => navigate(u));
+        row.append(btn);
+        if (allowDelete) {
+          const del = document.createElement("button");
+          del.type = "button";
+          del.className = "lib-del";
+          del.title = "Remove bookmark";
+          del.setAttribute("aria-label", "Remove bookmark");
+          del.textContent = "\u00d7";
+          del.addEventListener("click", async () => {
+            if (S.library.bookmarks.some((b) => b[0] === u)) {
+              await saveLibraryToWal({ remove: u });
+              updateStarButton();
+              renderLibraryDrawer();
+            }
+          });
+          row.append(del);
+        }
+        container.append(row);
+      }
+    };
+    fillList(libBookmarks, S.library.bookmarks, true, "No bookmarks yet. Click the star icon to save a page.");
+    fillList(libHistory, S.library.history, false, "No browsing history yet.");
+  }
+
+  if (btnReader) btnReader.addEventListener("click", toggleReaderMode);
+  if (btnStar) btnStar.addEventListener("click", toggleBookmark);
+  if (btnLibrary && drawerLibrary) {
+    btnLibrary.addEventListener("click", () => {
+      if (toggleDrawer(drawerLibrary, btnLibrary, [[drawerMarkup, btnMarkup], [drawerDev, btnDev]])) {
+        renderLibraryDrawer();
+      }
+    });
+  }
   btnMarkup.addEventListener("click", () => {
-    if (toggleDrawer(drawerMarkup, btnMarkup, drawerDev, btnDev)) {
+    if (toggleDrawer(drawerMarkup, btnMarkup, [[drawerDev, btnDev], [drawerLibrary, btnLibrary]])) {
       syncMarkup(true);
       markup.focus({ preventScroll: true });
     }
   });
   btnDev.addEventListener("click", () => {
-    if (toggleDrawer(drawerDev, btnDev, drawerMarkup, btnMarkup)) updateDevtools();
+    if (toggleDrawer(drawerDev, btnDev, [[drawerMarkup, btnMarkup], [drawerLibrary, btnLibrary]])) updateDevtools();
   });
   if (shieldBadge) {
     shieldBadge.addEventListener("click", () => {
-      if (toggleDrawer(drawerDev, btnDev, drawerMarkup, btnMarkup)) updateDevtools();
+      if (toggleDrawer(drawerDev, btnDev, [[drawerMarkup, btnMarkup], [drawerLibrary, btnLibrary]])) updateDevtools();
     });
   }
 
@@ -2008,6 +2552,7 @@ async function boot() {
   }
 
   function closeAudio() {
+    S.audioGen++;
     stopAudio();
     if (S.audio.ctx) {
       try { S.audio.ctx.close(); } catch {}
@@ -2017,22 +2562,44 @@ async function boot() {
       W.e.alien_wasm_free(W.pcm.ptr, W.pcm.cap);
       W.pcm = { ptr: 0, cap: 0 };
     }
+    if (mediaWasm && mediaWasm.pcm && mediaWasm.pcm.ptr) {
+      mediaWasm.e.alien_wasm_free(mediaWasm.pcm.ptr, mediaWasm.pcm.cap);
+      mediaWasm.pcm = { ptr: 0, cap: 0 };
+    }
     S.audio.buf = null;
     S.audio.info = null;
     if (audioPill) audioPill.hidden = true;
   }
 
-  function decodeAndLoadWav(wavBytes, label) {
+  async function decodeAndLoadWav(wavBytes, label) {
     if (!wavBytes || !wavBytes.length || wavBytes.length > MAX_WAV_BYTES) return false;
-    if (!W.e.browser_web_decode_audio_wav_json || !W.e.browser_web_decode_audio_wav_pcm) return false;
-    const info = W.withStrings([wavBytes], (b) => W.callJson("browser_web_decode_audio_wav_json", b));
+    const doc = S.doc;
+    const gen = S.audioGen;
+    let host = W;
+    let jsonFn = "browser_web_decode_audio_wav_json";
+    let pcmFn = "browser_web_decode_audio_wav_pcm";
+    if (wasmProfile === "lean-web") {
+      try {
+        host = await ensureMediaWasm();
+        jsonFn = "browser_media_decode_audio_json";
+        pcmFn = "browser_media_decode_audio_pcm";
+      } catch {
+        if (S.doc === doc && S.audioGen === gen) {
+          showSubPill("Could not load alien_browser_media.wasm", 1800);
+        }
+        return false;
+      }
+      if (S.doc !== doc || S.audioGen !== gen) return false;
+    }
+    if (!host || !host.e[jsonFn] || !host.e[pcmFn]) return false;
+    const info = host.withStrings([wavBytes], (b) => host.callJson(jsonFn, b));
     if (!info || !info.ok || !info.frames || !info.rate || !info.channels) {
-      showSubPill(info && info.error ? info.error : "WAV decode rejected", 1800);
+      showSubPill(info && info.error ? info.error : "WAV/FLAC decode rejected", 1800);
       return false;
     }
     const needBytes = info.frames * info.channels * 2;
-    const pcmBytes = W.withStrings([wavBytes], (b) =>
-      W.callRawBytes("browser_web_decode_audio_wav_pcm", b, W.pcm, needBytes));
+    const pcmBytes = host.withStrings([wavBytes], (b) =>
+      host.callRawBytes(pcmFn, b, host.pcm, needBytes));
     if (!pcmBytes || pcmBytes.length < 2) {
       showSubPill("WAV PCM decode failed", 1800);
       return false;
@@ -2376,7 +2943,7 @@ async function boot() {
     const audioJobs = audios.map((u) => async () => {
       try {
         const { bytes } = await fetchSubBytes(u, st.ctl.signal, MAX_WAV_BYTES);
-        if (st.live()) decodeAndLoadWav(bytes, u.split("/").pop() || "WAV Audio");
+        if (st.live()) decodeAndLoadWav(bytes, u.split("/").pop() || "WAV Audio").catch(() => {});
       } catch {}
     });
     const jobs = [...css.map((u, i) => () => loadCss(st, u, i)), ...imgs.map((u) => () => loadImg(st, u)), ...audioJobs];
@@ -2443,10 +3010,28 @@ async function boot() {
     return false;
   }
 
+  function syncFocusIdx(ctlId) {
+    if (!ctlId || !W || !W.e.browser_web_focus_next_json) return;
+    let idx = -1;
+    for (let step = 0; step < 64; step++) {
+      const nxt = W.callJson("browser_web_focus_next_json", [idx, 1]);
+      if (!nxt || !nxt.ok || nxt.action !== "focus") break;
+      const ni = nxt.index | 0;
+      if (nxt.ctl === ctlId) {
+        S.focusIdx = ni;
+        return;
+      }
+      if (ni <= idx && step > 0) break;
+      idx = ni;
+      if ((nxt.count | 0) > 0 && step + 1 >= (nxt.count | 0)) break;
+    }
+  }
+
   function handleControlClick(r) {
     const info = r.info || {};
     if (!info.ctl) return false;
-    if (r.kind === "input" || r.kind === "textarea" || r.kind === "password") {
+    syncFocusIdx(info.ctl);
+    if (TEXT_CTL_KINDS.has(r.kind)) {
       openField(info, r.kind);
       return true;
     }
@@ -2465,14 +3050,14 @@ async function boot() {
     return false;
   }
 
-  // Floating 16px editor anchored over the clicked control (16px keeps iOS Safari from zooming).
+  // Floating editor anchored over the clicked control (scaled with S.zoom; never pre-fills passwords from Wasm JSON).
   function openField(info, kind) {
     closeField(true);
     const el = kind === "textarea" ? fieldArea : fieldInput;
     (kind === "textarea" ? fieldInput : fieldArea).hidden = true;
     if (el === fieldInput) fieldInput.type = kind === "password" ? "password" : "text";
     el.hidden = false;
-    el.value = info.value || "";
+    el.value = kind === "password" ? "" : (info.value || "");
     el.placeholder = info.placeholder || "";
     S.field = { ctl: info.ctl, kind, info, el };
     fieldPill.hidden = false;
@@ -2481,7 +3066,7 @@ async function boot() {
     try {
       el.setSelectionRange(el.value.length, el.value.length);
     } catch {}
-    setInput(info.ctl, el.value, false);
+    if (kind !== "password") setInput(info.ctl, el.value, false);
     requestPaint();
   }
 
@@ -2489,13 +3074,20 @@ async function boot() {
     const f = S.field;
     if (!f) return;
     const i = f.info;
-    const w = clamp(i.w | 0, 140, Math.max(140, S.cssW - 8));
-    const h = f.kind === "textarea" ? Math.max(72, i.h | 0) : Math.max(36, i.h | 0);
-    const top = (i.y | 0) - S.scrollY;
-    fieldPill.style.left = `${clamp(i.x | 0, 4, Math.max(4, S.cssW - w - 4))}px`;
-    fieldPill.style.top = `${clamp(top, 4, Math.max(4, S.cssH - h - 4))}px`;
+    const z = S.zoom;
+    const vw = Math.round(S.cssW * z);
+    const vh = Math.round(S.cssH * z);
+    const w = clamp(Math.round((i.w | 0) * z), Math.round(140 * z), Math.max(140, vw - 8));
+    const h = f.kind === "textarea"
+      ? Math.max(Math.round(72 * z), Math.round((i.h | 0) * z))
+      : Math.max(Math.round(36 * z), Math.round((i.h | 0) * z));
+    const left = Math.round((i.x | 0) * z);
+    const top = Math.round(((i.y | 0) - S.scrollY) * z);
+    fieldPill.style.left = `${clamp(left, 4, Math.max(4, vw - w - 4))}px`;
+    fieldPill.style.top = `${clamp(top, 4, Math.max(4, vh - h - 4))}px`;
     fieldPill.style.width = `${w}px`;
     f.el.style.height = `${h}px`;
+    f.el.style.fontSize = `${Math.max(12, Math.round(16 * z))}px`;
   }
 
   function closeField(commit) {
@@ -2529,7 +3121,10 @@ async function boot() {
     const f = S.field;
     if (!f) return;
     const submit = ev.key === "Enter" && (f.kind !== "textarea" || ev.ctrlKey || ev.metaKey);
-    if (submit) {
+    if (ev.key === "Tab" && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      closeField(true);
+      if (focusNextControl(ev.shiftKey ? -1 : 1)) ev.preventDefault();
+    } else if (submit) {
       ev.preventDefault();
       const val = f.el.value;
       if (f.kind !== "password") S.formVals[f.ctl] = val;
@@ -2694,7 +3289,8 @@ async function boot() {
       S.osStatus = W.callJson("browser_os_status_json", []);
     }
     return S.osStatus || {
-      ok: true, lean4_theorems: 386, security_assertions: 605, aosn1_backend: 3, aosd1_confined: true,
+      ok: true, lean4_theorems: 408, security_assertions: 655, wal_format: "ADML-v1", wasm_profile: wasmProfile,
+      aosn1_backend: 3, aosd1_confined: true,
       codecs: ["jpeg", "png", "gif", "webp-lossless", "bmp", "svg", "wav-pcm", "flac-pcm", "pdf", "zstd", "brotli", "gzip"],
     };
   }
@@ -2704,10 +3300,10 @@ async function boot() {
     const chips = [
       `AOSN1 Backend #${os.aosn1_backend ?? 3}`,
       os.aosd1_confined !== false ? "AOSD1 Tab SUB Confined" : "AOSD1 Unconfined",
-      `${os.lean4_theorems ?? 386} Lean 4 Proofs`,
-      `${os.security_assertions ?? 605} Security Assertions`,
-      "Zstd + Brotli",
-      "JPEG + PDF + WAV/FLAC PCM",
+      `${os.lean4_theorems ?? 408} Lean 4 Proofs`,
+      `${os.security_assertions ?? 655} Security Assertions`,
+      `${os.wal_format ?? "ADML-v1"} WAL`,
+      os.wasm_profile === "lean-web" ? "Lean Split Wasm32" : "Full Wasm32",
     ];
     dtShield.innerHTML = chips.map((c) => `<span class="dt-chip">${escapeHtml(c)}</span>`).join("");
   }
@@ -2771,6 +3367,7 @@ async function boot() {
     if (S.doc && S.doc.url.startsWith("aml://") && !S.doc.live) navigate(S.doc.url, { push: false });
   });
 
+  loadLibraryFromWal();
   const firstTab = makeTab();
   tabs.push(firstTab);
   active = firstTab;

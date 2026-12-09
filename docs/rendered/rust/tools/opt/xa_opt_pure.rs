@@ -208,6 +208,14 @@ pub fn xao_pure_op_p(sym_2: Val) -> Val {
         true
     } else if __xar_case_k == sym("u8-vec-sum") {
         true
+    } else if __xar_case_k == sym("crc32-ieee-str") {
+        true
+    } else if __xar_case_k == sym("crc32-ieee-u8-vec") {
+        true
+    } else if __xar_case_k == sym("adler32-update") {
+        true
+    } else if __xar_case_k == sym("adler32-combine") {
+        true
     } else {
         None
     }

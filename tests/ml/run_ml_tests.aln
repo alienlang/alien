@@ -1772,6 +1772,24 @@
       (run-marker-check repo-dir "quant_matmul + nccl_alltoall FFI (CPU and mock CUDA/NCCL)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_quant_dist_ffi_test.aln") nil
         "M15_QUANT_DIST_FFI_OK")
+      (run-marker-check repo-dir "swish_ln + fp8 quant FFI (CPU and mock CUDA/capture)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m16_swish_ln_ffi_test.aln") nil
+        "M16_SWISH_LN_FFI_OK")
+      (run-marker-check repo-dir "sm90a wgmma jagged attn + grouped gemm FFI (CPU and mock CUDA/capture)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m17_sm90a_wgmma_ffi_test.aln") nil
+        "M17_SM90A_WGMMA_FFI_OK")
+      (run-marker-check repo-dir "cublaslt fp8 gemm FFI (CPU and mock CUDA/cuBLASLt/capture)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m18_fp8_lt_ffi_test.aln") nil
+        "M18_FP8_LT_FFI_OK")
+      (run-marker-check repo-dir "recsys evaluation, slice NE, weighted AUC, ECE, Platt calibration & bootstrap CI (--caps none)"
+        (list "build/alien" "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/ml/m19_eval_recsys_test.aln" "--run" "main") nil
+        "M19_EVAL_RECSYS_OK")
+      (run-marker-check repo-dir "recsys convex logit blending, shrunk group Platt, residual correlation & OOF CV (--caps none)"
+        (list "build/alien" "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/ml/m20_ensemble_recsys_test.aln" "--run" "main") nil
+        "M20_ENSEMBLE_RECSYS_OK")
+      (run-marker-check repo-dir "tabular & recsys layers: PLE quantile embeddings, NODE oblivious trees & dense bilinear FM (--caps none)"
+        (list "build/alien" "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/ml/m21_tabular_layers_test.aln" "--run" "main") nil
+        "M21_TABULAR_LAYERS_OK")
       (run-marker-check repo-dir "m13_ffi_inproc_rt_test (runtime_ffi --link-exe drivers, C ABI self-tests)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_ffi_inproc_rt_test.aln") nil
         "[PASS] m13_ffi_inproc_rt_test")
@@ -1904,8 +1922,20 @@
         nil "main" "M13_CR14_DCN_TC_GEMM_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr15_dcn_tc_dyn_test" "tests/ml/m13_cr15_dcn_tc_dyn_test.aln"
         nil "xa-cli-main" "M13_CR15_DCN_TC_DYN_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr16_dcn_tc_16sweep_test" "tests/ml/m13_cr16_dcn_tc_16sweep_test.aln"
+        nil "xa-cli-main" "M13_CR16_DCN_TC_16SWEEP_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr15_seq_vec8_wire_test" "tests/ml/m13_cr15_seq_vec8_wire_test.aln"
         nil "main" "M13_CR15_SEQ_VEC8_WIRE_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr16_seq_vec8_sweep_test" "tests/ml/m13_cr16_seq_vec8_sweep_test.aln"
+        nil "main" "M13_CR16_SEQ_VEC8_SWEEP_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr17_moe_route_fused_test" "tests/ml/m13_cr17_moe_route_fused_test.aln"
+        nil "main" "M13_CR17_MOE_ROUTE_FUSED_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr17_wukong_fm_fused_test" "tests/ml/m13_cr17_wukong_fm_fused_test.aln"
+        nil "main" "M13_CR17_WUKONG_FM_FUSED_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr17_mmoe_ple_fused_test" "tests/ml/m13_cr17_mmoe_ple_fused_test.aln"
+        nil "main" "M13_CR17_MMOE_PLE_FUSED_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr16_sharded_upgrade_test" "tests/ml/m13_cr16_sharded_upgrade_test.aln"
+        nil "main" "M13_CR16_SHARDED_UPGRADE_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr15_tbe_i32_lt_nostall_test" "tests/ml/m13_cr15_tbe_i32_lt_nostall_test.aln"
         nil "main" "M13_CR15_TBE_I32_LT_NOSTALL_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr15_dlrm_train_fused_test" "tests/ml/m13_cr15_dlrm_train_fused_test.aln"

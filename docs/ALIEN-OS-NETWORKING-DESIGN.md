@@ -326,8 +326,8 @@ A deployment is one AlienFS profile plus one network profile.
   - **Track:** `anet-2`
 - **`lib/os_net_core_pipe.aln`:**
   - **Kind:** pure
-  - **Role:** `NetBroker` Phase 2A outbound pipeline (`S1..S9`), DNS LRU cache/rate/rollover/source tickets/route selection (Sections 5.3, 5.4), `K13` redirect stepping (Section 6.4), read-permit FSM, atomic `net-send` reservation+merge, and privileged `net-step` driver step (`--caps none --strict-types`; `os_net_l2l3`-free)
-  - **Imports (exact):** `os_net_abi`, `os_net_access`, `os_net_url`, `os_net_profiles`, `os_net_dns`, `os_net_core_state`, `os_net_core`, `os_net_core_ifc`, `result`
+  - **Role:** `NetBroker` Phase 2A outbound pipeline (`S1..S9`), DNS LRU cache/rate/rollover/source tickets/route selection (Sections 5.3, 5.4), `K13` redirect stepping (Section 6.4), read-permit FSM, atomic `net-send` reservation+merge, and privileged `net-step` driver step (`--caps none --strict-types`; `os_net_l2l3`-free and `os_net_dns`/`dns`-free so `T3-Wasm` mock builds cleanly on `wasm32`)
+  - **Imports (exact):** `os_net_abi`, `os_net_access`, `os_net_url`, `os_net_profiles`, `os_net_core_state`, `os_net_core`, `os_net_core_ifc`, `result`
   - **Track:** `anet-2`
 - **`lib/os_net_dns.aln`:**
   - **Kind:** pure
@@ -352,7 +352,7 @@ A deployment is one AlienFS profile plus one network profile.
 - **`lib/os_net_http1.aln`:**
   - **Kind:** pure
   - **Role:** HTTP/1.1 client framing and the redirect driver
-  - **Imports (exact):** `os_net_abi`, `http1`, `os_net_core`, `os_net_url`, `os_net_access`, `result`
+  - **Imports (exact):** `os_net_abi`, `http1`, `os_net_core_state`, `os_net_core`, `os_net_core_pipe`, `os_net_url`, `os_net_access`, `result`
   - **Track:** `anet-3`
 - **`lib/os_net_entropy_host.aln`:**
   - **Kind:** effectful
@@ -362,17 +362,17 @@ A deployment is one AlienFS profile plus one network profile.
 - **`lib/os_net_tls_host.aln`:**
   - **Kind:** effectful
   - **Role:** `host` transport adapter: TLS and TCP calls (Section 6.2)
-  - **Imports (exact):** `os_net_abi`, `acr_tls`, `acr_tls_asn1`, `acr_net`, `crypto_hash`, `pem`, `os_net_entropy_host`, `os_net_core`, `result`
+  - **Imports (exact):** `os_net_abi`, `acr_tls`, `acr_tls_asn1`, `acr_net`, `crypto_hash`, `pem`, `os_net_entropy_host`, `result`
   - **Track:** `anet-3`
 - **`lib/os_net_host_loop.aln`:**
   - **Kind:** effectful
   - **Role:** `host` broker loop: sequences `os_net_core`, `os_net_dns`, `os_net_http1`, and `os_net_flow` over the transport adapter, and runs every `FsExportCmd` that the pure `os_net_core` and `os_net_flow` transitions emit (including `FsOwnerLookup` and `FsPreflight`) through an executor FUNCTION passed to its flow-capable entry point as a direct higher-order parameter (never stored in a record), synchronously inside the joint section where the command requires it, feeding each typed result back into the pure transition; the pre-amendment root uses the entry point WITHOUT an executor, where `net-flow-export` returns `ERR_NOSYS` at `F0`
-  - **Imports (exact):** `os_sys`, `os_net_abi`, `os_access` (the unamended `os-acc-check-*` wrappers), `os_net_core`, `os_net_dns`, `os_net_http1`, `os_net_flow`, `os_net_tls_host`, `os_fs_core` (the AlienFS CORE runtime: `DomainProvLock`, the `DomainState` read and merge, the freeze flags, the permanent quarantine-latch hook, and the joint guards `DeliveryGate` and `SpaceCommitBarrier`, which the loop takes itself before running `FsPreflight`, `FsOpen`, `FsChunkCheck`, and `FsLatch` through the executor inside the joint section), `result`
+  - **Imports (exact):** `os_sys`, `os_net_abi`, `os_access` (the unamended `os-acc-check-*` wrappers), `os_net_profiles`, `os_net_url`, `os_net_core_state`, `os_net_core`, `os_net_core_ifc`, `os_net_core_pipe`, `os_net_dns`, `os_net_http1`, `os_net_flow`, `os_net_tls_host`, `os_net_entropy_host`, `os_fs_wire`, `os_fs_store`, `os_fs_core` (the AlienFS CORE runtime: `DomainProvLock`, the `DomainState` read and merge, the freeze flags, the permanent quarantine-latch hook, and the joint guards `DeliveryGate` and `SpaceCommitBarrier`, which the loop takes itself before running `FsPreflight`, `FsOpen`, `FsChunkCheck`, and `FsLatch` through the executor inside the joint section), `result`
   - **Track:** `anet-3`
 - **`lib/os_net_flow_exec.aln`:**
   - **Kind:** effectful
   - **Role:** the ONLY module that calls AlienFS's amended EXPORT entry points (the owner lookup, the `os-acc-check-flow` snapshot wrapper, whose AlienFS-owned snapshot it translates into `FlowPreflight`, `fs-export-open`, `fs-export-read`, `fs-export-close`, and the per-chunk export-stream check; the quarantine latch is the permanent CORE hook of `os_fs_core`, called by every broker loop, and `FsLatch` dispatches to that same election): it provides the `FsExportCmd` executor function that the flow-capable entry point of `os_net_host_loop` receives (`FsOwnerLookup` non-waiting before admission, holding no AlienNet lock, evaluated by AlienFS under its own slot-table guard, amendment item 8; `FsPreflight`, `FsOpen`, `FsChunkCheck`, and `FsLatch` non-waiting inside the joint section; `FsRead` and `FsClose` outside every network lock); the pure modules never call it
-  - **Imports (exact):** `os_net_abi`, `os_fs_core`, `os_access`, `os_net_flow`, `os_net_core`, `result`
+  - **Imports (exact):** `os_net_abi`, `os_fs_wire`, `os_fs_store`, `os_fs_core`, `os_access`, `os_net_flow`, `os_net_host_loop`, `result`
   - **Track:** `anet-6`
 - **`lib/os_net_virtio.aln`:**
   - **Kind:** effectful
@@ -391,18 +391,18 @@ A deployment is one AlienFS profile plus one network profile.
   - **Track:** `anet-4`
 - **`lib/os_net_wasm_port.aln`:**
   - **Kind:** effectful
-  - **Role:** shared `KernelPort` glue of both Wasm images (the syscall shim and handle marshalling; no transport)
-  - **Imports (exact):** `os_sys`, `os_net_abi`, `os_net_core`, `os_net_access`, `os_net_url`, `os_fs_core`, `result`
+  - **Role:** shared `KernelPort` glue of both Wasm images (the syscall shim, handle marshalling, and lightweight `WasmFsState` `DomainState` + quarantine-latch projection; no transport and no RAM-disk/WAL `os_fs_store`/`os_fs_core`)
+  - **Imports (exact):** `os_sys`, `os_access`, `os_net_abi`, `os_net_core_state`, `os_net_core`, `os_net_access`, `os_net_url`, `result`
   - **Track:** `anet-5`
 - **`lib/os_net_wasm.aln`:**
   - **Kind:** effectful
   - **Role:** the live `fetch` adapter of `browser-live` (production only)
-  - **Imports (exact):** `os_net_abi`, `os_access`, `os_net_wasm_port`, `os_net_core`, `os_net_url`, `os_fs_core`, `result`
+  - **Imports (exact):** `os_net_abi`, `os_access`, `os_net_wasm_port`, `os_net_core_state`, `os_net_core`, `os_net_access`, `os_net_url`, `result`
   - **Track:** `anet-5`
 - **`lib/os_net_mock.aln`:**
   - **Kind:** effectful
-  - **Role:** deterministic `mock` backend (tests and the offline demo only): owns the demo's sequencing of DNS, HTTP framing, and flows, and executes `FsExportCmd` commands against a simulated store
-  - **Imports (exact):** `os_net_abi`, `os_access`, `os_net_wasm_port`, `os_net_core`, `os_net_access`, `os_net_url`, `os_net_dns`, `os_net_http1`, `os_net_flow`, `os_fs_core`, `result`
+  - **Role:** deterministic `mock` backend (tests and the offline demo only): owns the demo's sequencing of fixture DNS, HTTP framing, and flows, and executes `FsExportCmd` commands against a simulated store
+  - **Imports (exact):** `os_net_abi`, `os_access`, `os_net_wasm_port`, `os_net_core_state`, `os_net_core`, `os_net_core_ifc`, `os_net_core_pipe`, `os_net_access`, `os_net_url`, `os_net_http1`, `os_net_flow`, `os_net_profiles`, `result`
   - **Track:** `anet-5`
 
 `os_access` is the AlienFS module landed by `afs-1`; until it is on `main`, `os_net_core` and `os_net_flow` cannot land (Section 13).
@@ -429,12 +429,12 @@ The gate `tests/run_os_net_modularity_test.aln` distinguishes three checks: (1) 
   - **Forbidden (`0 B` transitive):** `os_net_l2l3`, `os_net_core_t1`, `os_net_tcp`, `os_net_virtio`, `os_net_native_loop`, `os_net_entropy_hal`, `os_net_wasm`, `os_net_mock`, `web.*`, `browser.*`, UI, `touch*`, `raster*`
 - **`T3-Wasm` (production):**
   - **Root file:** `examples/alien_os/net_wasm.aln`
-  - **Network closure (plus the transitive imports above):** `os_net_abi`, `os_access`, `os_fs_core`, `os_net_access`, `os_net_profiles`, `os_net_cert`, `crypto_hash`, `os_net_url`, `os_net_core_state`, `os_net_core`, `os_net_wasm_port`, `os_net_wasm`
-  - **Forbidden (`0 B` transitive):** `os_net_mock`, `os_net_dns`, `dns`, `os_net_flow`, `os_net_http1`, `http*`, `os_net_l2l3`, `os_net_core_t1`, `os_net_virtio`, `os_net_tls_host`, `os_net_entropy_*`, `acr_*`, `web.*`
+  - **Network closure (plus the transitive imports above):** `os_net_abi`, `os_access`, `os_net_access`, `os_net_profiles`, `os_net_url`, `os_net_core_state`, `os_net_core`, `os_net_wasm_port`, `os_net_wasm`, `os_sys`, `result`, `str` (carries the exact AlienFS `DomainState` + quarantine-latch projection via `WasmFsState` without RAM-disk/WAL `os_fs_store`/`os_fs_core`)
+  - **Forbidden (`0 B` transitive):** `os_net_mock`, `os_net_dns`, `dns`, `os_net_flow`, `os_net_http1`, `http*`, `os_net_l2l3`, `os_net_core_t1`, `os_net_virtio`, `os_net_tls_host`, `os_net_entropy_*`, `acr_*`, `web.*`, `os_fs_store`, `os_fs_core`, `os_fs_log`, `os_fs_wire`
 - **`T3-Wasm` (demo and tests):**
   - **Root file:** `examples/alien_os/net_wasm_mock.aln`
-  - **Network closure (plus the transitive imports above):** `os_net_abi`, `os_access`, `os_fs_core`, `os_net_access`, `os_net_profiles`, `os_net_cert`, `crypto_hash`, `os_net_url`, `os_net_core_state`, `os_net_core`, `os_net_core_ifc`, `os_net_core_pipe`, `os_net_wasm_port`, `os_net_mock`, `os_net_dns`, `dns`, `os_net_flow`, `os_net_http1`, `http1`: the two roots share the common core and certificate modules and the glue, and select DISJOINT transport adapters (`os_net_wasm` versus `os_net_mock`)
-  - **Forbidden (`0 B` transitive):** `os_net_wasm`, `os_net_l2l3`, `os_net_core_t1`, `os_net_virtio`, `os_net_tls_host`, `os_net_entropy_*`, `acr_*`, `web.*`
+  - **Network closure (plus the transitive imports above):** `os_net_abi`, `os_access`, `os_net_access`, `os_net_profiles`, `crypto_hash`, `os_net_url`, `os_net_core_state`, `os_net_core`, `os_net_core_ifc`, `os_net_core_pipe`, `os_net_wasm_port`, `os_net_mock`, `os_net_flow`, `os_net_http1`, `http1`, `http1_lex`, `os_sys`, `result`, `str`: the two roots share the common core and `KernelPort` glue, and select DISJOINT transport adapters (`os_net_wasm` versus `os_net_mock`)
+  - **Forbidden (`0 B` transitive):** `os_net_wasm`, `os_net_dns`, `dns`, `os_net_l2l3`, `os_net_core_t1`, `os_net_virtio`, `os_net_tls_host`, `os_net_entropy_*`, `acr_*`, `web.*`, `os_fs_store`, `os_fs_core`, `os_fs_log`, `os_fs_wire`
 - **`T3-HW`:**
   - **Root file:** kernel: `T2` (`native`) root
   - **Network closure (plus the transitive imports above):** kernel as `T2` (`native`); applications link `os_net_client` only
@@ -2079,6 +2079,28 @@ All numbers are design targets until `bench/alien_os/aliennet_results.json` reco
 
 `mock` timings are reported separately and never presented as browser or NIC performance.
 
+
+### 12.1 Measured Native `-O2` Results (`anet-5`)
+
+Measured on x86-64 Linux with `build/alien -O2` via [`bench/alien_os/aliennet_bench.aln`](../bench/alien_os/aliennet_bench.aln) (`10,100` to `402,000` iterations per root; full data in [`bench/alien_os/aliennet_results.json`](../bench/alien_os/aliennet_results.json); reproduce with `./build/alien -O2 --lib-dir lib --file bench/alien_os/aliennet_bench.aln --bin /tmp/aliennet_bench_O2 && /tmp/aliennet_bench_O2 --write`):
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench-aliennet-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench-aliennet-light.svg"><img src="assets/bench-aliennet-light.svg" alt="AlienNet Native -O2 Benchmarks" width="390"></picture>
+</p>
+
+- **`os-net-zone-v4`:** p50 **5.11 ns**, p99 **10.54 ns** (target `< 10 ns`, 402,000 iters)
+- **`os-net-zone-v6`:** p50 **7.19 ns**, p99 **12.19 ns** (target `< 20 ns`, 402,000 iters)
+- **`os-net-tx-chunk-ok`:** p50 **20.33 ns**, p99 **35.44 ns** (target `< 30 ns`, 201,000 iters)
+- **`os-net-dial-allowed-core`:** p50 **42.08 ns**, p99 **56.70 ns** (target `< 60 ns` / `< 150 ns`, 201,000 iters)
+- **`l2l3-eth-build-padded` (A.3.3 50 B -> 60 B):** p50 **24.24 ns**, p99 **36.15 ns** (50,500 iters)
+- **`os-net-url-parse`:** p50 **81.46 ns**, p99 **133.60 ns** (50,500 iters)
+- **`os-net-policy-validate` (`aosn1_demo_t2h`):** p50 **529.72 ns**, p99 **581.70 ns** (50,500 iters)
+- **`os-net-http1-resp-feed` (200 OK head + body):** p50 **893.27 ns**, p99 **950.36 ns** (50,500 iters)
+- **`net-broker-admit` (`S0..S1` request and name-gate admission):** p50 **1,660.71 ns** (`1.66 us`), p99 **1,884.44 ns** (`1.88 us`, 10,100 iters)
+- **Footprint (`T0` / `T1`):** `T0` has **0 B** network code/data; `T1` **16 KiB A.6 static data design budget** (`16,384 B`, **0 B** crypto); the full standalone `examples/alien_os/embedded/embedded_net_udp.aln` ELF64 `.o` (including Alien runtime, broker, FS store, and demo) measures `3,124,703 B` `.text`, `471,224 B` `.data`, and `68,640 B` `.bss` (`3,664,567 B` total) via `size`.
+
+`mock` timings are reported separately and never presented as browser or NIC performance.
+
 ---
 
 ## 13. Verification Matrix & Partitioned 6-Track Roadmap
@@ -2106,11 +2128,11 @@ Every new test file is wired into a new `make test-aliennet` target and passes `
   - **Shared hotspots (append-only, sequenced):** `bench/verify/run_verify.aln` (`OsNetAccessBridge` row and N17 statement pin), `tests/run_os_net_access_test.aln` (N17 manifest and gate), `tests/run_os_formal_test.aln` (`OsNetAccessBridge`), `Makefile` (`test-aliennet`, `verify-aliennet`)
 - **`anet-3-tcp-http-host-tls`:**
   - **Depends on:** `anet-2`, AlienFS `afs-2` (its CORE runtime `os_fs_core`: `DomainState`, `DomainProvLock`, `DeliveryGate`, and the freeze flags, which every complete image needs; not the amendment, since the pre-amendment hosted root calls no amended entry point)
-  - **Owned files:** `lib/os_net_http1.aln`, `lib/os_net_tls_host.aln`, `lib/os_net_host_loop.aln`, `lib/os_net_entropy_host.aln`, `examples/alien_os/net/net_t2_host.aln`, `tests/run_os_net_proto_test.aln`, `tests/run_os_net_modularity_test.aln` (harness plus the `T2` `host` fixture)
-  - **Shared hotspots (append-only, sequenced):** none
+  - **Owned files:** `lib/os_net_http1.aln`, `lib/os_net_tls_host.aln`, `lib/os_net_host_loop.aln`, `lib/os_net_entropy_host.aln`, `examples/alien_os/net/net_t2_host.aln`, `tests/run_os_net_http1_test.aln`, `tests/run_os_net_tls_host_test.aln`, `tests/run_os_net_proto_test.aln`, `tests/run_os_net_modularity_test.aln`, `tests/fixtures/os_net_closures/t2_host.txt`
+  - **Shared hotspots (append-only, sequenced):** `Makefile` (`verify-aliennet`, `test-aliennet`), `docs/cli-and-tooling.md`
 - **`anet-4-virtio-integration`:**
   - **Depends on:** `anet-2`, `anet-3`, AlienFS `afs-2` (its core runtime, as for `anet-3`; native has no FLOW, being UDP-only)
-  - **Owned files:** `lib/os_net_virtio.aln`, `lib/os_net_native_loop.aln`, `lib/os_net_entropy_hal.aln`, `examples/alien_os/embedded/embedded_net_udp.aln`, `examples/alien_os/net/net_t2_native.aln`, `tests/run_aliennet_integration_test.aln`, and the modularity fixtures of these roots
+  - **Owned files:** `lib/os_net_virtio.aln`, `lib/os_net_native_loop.aln`, `lib/os_net_entropy_hal.aln`, `examples/alien_os/embedded/embedded_net_udp.aln`, `examples/alien_os/net/net_t2_native.aln`, `tests/run_os_net_virtio_test.aln`, `tests/run_aliennet_integration_test.aln`, and the modularity fixtures of these roots
   - **Shared hotspots (append-only, sequenced):** none
 - **`anet-5-wasm-demo-bench`:**
   - **Depends on:** `anet-2`, `anet-4`

@@ -1,0 +1,394 @@
+;;; audio_rt.emit_wasm_xf -- leaf WebAssembly dual-instance bank crossfade & warm-up codegen
+;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 5.5, 6.3, 6.5, and 7.3). Pure (--caps none --strict-types).
+;;; Emits inline zero-`call` bytecode for crossfade warm-up replay (`emit-start-xf`), bank-group staging and
+;;; crossfade start/pending-coalescing (`emit-apply-bank-group`), segment-length clamping (`emit-seg-min-xf!`),
+;;; per-frame dual-instance blend + input-history ring recording (`emit-xf-frame-tail`), and Phase 2 retirement
+;;; + queued pending-bank activation (`emit-phase2-xf`). Matches `audio_rt.sched` and `audio_rt.emit_c11` bit-exact.
+(module audio_rt.emit_wasm_xf
+  (export
+    emit-apply-bank-group emit-seg-min-xf! emit-xf-frame-tail emit-phase2-xf)
+
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.xfade :as xf)
+  (import audio_rt.wasm_enc :as we)
+  (import audio_rt.wasm_layout :as wl)
+  (import audio_rt.emit_wasm_expr :as ex)
+  (import audio_rt.emit_wasm_rt :as wrt)
+
+  ;; Allocate `n` locals of type `wt` from `pl`.
+  (def- alloc-ls ((pl ex/Pool) (wt i64) (n i64) (acc (list i64))) -> (pair (list i64) ex/Pool)
+    (if (fx<= n 0)
+      (cons (reverse acc) pl)
+      (let ((ap (ex/pool-alloc pl wt))) (alloc-ls (cdr ap) wt (fx- n 1) (cons (car ap) acc)))))
+
+  ;; Zero-initialize f32 locals `ls` to 0.0f.
+  (def- zero-f32-ls! ((sb !strbuf) (ls (list i64))) -> !strbuf
+    (if (null ls) sb (zero-f32-ls! (we/sb-lset! (we/sb-f32-c! sb 0) (car ls)) (cdr ls))))
+
+  ;; Emit loop copying `cnt` elements of type `el` from `src-addr` to `dst-addr` using i32 loop local `l-i`.
+  (def- emit-copy-reg! ((sb !strbuf) (el ir/Elem) (src-addr i64) (dst-addr i64) (cnt i64) (l-i i64)) -> !strbuf
+    (let* ((sh (match el ((ir/EF64) 3) ((ir/EI64) 3) ((ir/EI16) 1) (_ 2)))
+           ((s0 !strbuf) (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! sb 0) l-i) (we/WT-VOID)) (we/WT-VOID)))
+           ((s1 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! s0 l-i) cnt) (we/OP-I32-GE-U)) 1))
+           ((s2 !strbuf) (we/sb-op! (we/sb-i32-c! (we/sb-lget! s1 l-i) sh) (we/OP-I32-SHL)))
+           ((s3 !strbuf) (we/sb-op! (we/sb-i32-c! (we/sb-lget! s2 l-i) sh) (we/OP-I32-SHL)))
+           ((s4 !strbuf) (match el
+                           ((ir/EF32) (we/sb-f32-st! (we/sb-f32-ld! s3 2 src-addr) 2 dst-addr))
+                           ((ir/EF64) (we/sb-f64-st! (we/sb-f64-ld! s3 3 src-addr) 3 dst-addr))
+                           ((ir/EI32) (we/sb-i32-st! (we/sb-i32-ld! s3 2 src-addr) 2 dst-addr))
+                           ((ir/EI64) (we/sb-i64-st! (we/sb-i64-ld! s3 3 src-addr) 3 dst-addr))
+                           ((ir/EI16) (we/sb-i32-st16! (we/sb-i32-ld16u! s3 1 src-addr) 1 dst-addr))))
+           ((s5 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! s4 l-i) 1) (we/OP-I32-ADD)) l-i)))
+      (we/sb-end! (we/sb-end! (we/sb-br! s5 0)))))
+
+  ;; Load historical frame `l-sl` across channels `c .. chans - 1` into `in-ls`.
+  (def- load-hist-ins! ((sb !strbuf) (hoff i64) (hw i64) (l-sl i64) (c i64) (in-ls (list i64))) -> !strbuf
+    (if (null in-ls) sb
+      (let* ((base (fx+ hoff (fx* (fx* c hw) 4)))
+             ((s1 !strbuf) (we/sb-lset!
+                             (we/sb-f32-ld! (we/sb-op! (we/sb-i32-c! (we/sb-lget! sb l-sl) 2) (we/OP-I32-SHL)) 2 base)
+                             (car in-ls))))
+        (load-hist-ins! s1 hoff hw l-sl (fx+ c 1) (cdr in-ls)))))
+
+  ;; Emit inline crossfade start for bank `bk` from constant source address `src-addr`:
+  ;; copies `src-addr -> target`, resets `st_b`, replays `warm_hist` frames from `st_hist` through Instance B,
+  ;; and sets `fading = 1, prog = 0`. Returns `(encoded-bytes . updated-pool)`.
+  (def- emit-start-xf ((p sc/Program) (wml wl/WasmMemLayout) (pl ex/Pool) (bk sc/BankSpec) (src-addr i64))
+      -> (pair str ex/Pool)
+    (let* ((k (sc/program-kernel p))
+           (sz (sc/bankspec-size bk))
+           (hw (sc/bankspec-warm-hist bk))
+           (t-addr (wl/wasm-region-addr p wml (sc/bankspec-target bk)))
+           (boff (wrt/emit-bank-sched-addr p wml (sc/bankspec-id bk)))
+           (sa (sc/bank-xf-active-state bk))
+           (sb-rn (sc/bank-xf-target-state bk))
+           (si (sc/bank-xf-step-idx k bk))
+           (fstep (nth si (ir/kernel-steps k)))
+           (chans (ir/step-ins fstep))
+           (ap-i (alloc-ls pl (we/WT-I32) 3 nil))
+           (l-i (nth 0 (car ap-i))) (l-hp (nth 1 (car ap-i))) (l-sl (nth 2 (car ap-i)))
+           (pl1 (cdr ap-i))
+           (pre (strbuf-to-str
+                  (wrt/emit-bank-state-resets!
+                    (emit-copy-reg! (strbuf-new 256) (ir/EF32) src-addr t-addr sz l-i)
+                    p wml (list sb-rn) l-i)))
+           (warm-pr
+             (if (fx<= hw 0)
+               (cons "" pl1)
+               (let* ((hoff (wl/wasm-region-addr p wml (sc/bank-xf-hist-region bk)))
+                      (xf-st (xf/step-subst-regions fstep (sc/bankspec-active bk) (sc/bankspec-target bk) sa sb-rn))
+                      (ap-in (alloc-ls pl1 (we/WT-F32) chans nil))
+                      (in-ls (car ap-in))
+                      (ap-out (alloc-ls (cdr ap-in) (we/WT-F32) chans nil))
+                      (out-ls (car ap-out))
+                      (pl2 (cdr ap-out))
+                      (lp-hd
+                        (let* (((w0 !strbuf) (we/sb-lset!
+                                               (we/sb-op! (we/sb-i32-c! (we/sb-i32-ld! (we/sb-i32-c! (strbuf-new 128) 0) 2 boff)
+                                                                        (fx- hw 1))
+                                                          (we/OP-I32-AND))
+                                               l-hp))
+                               ((w1 !strbuf) (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! w0 0) l-i) (we/WT-VOID))
+                                               (we/WT-VOID)))
+                               ((w2 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! w1 l-i) hw) (we/OP-I32-GE-U)) 1))
+                               ((w3 !strbuf) (we/sb-lset!
+                                               (we/sb-op!
+                                                 (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! w2 l-hp) l-i) (we/OP-I32-ADD))
+                                                               (fx- hw 1))
+                                                 (we/OP-I32-AND))
+                                               l-sl)))
+                          (strbuf-to-str (zero-f32-ls! (load-hist-ins! w3 hoff hw l-sl 0 in-ls) out-ls))))
+                      (sp (ex/emit-inlined-step p wml pl2 si xf-st in-ls out-ls))
+                      (lp-tl
+                        (let* (((t0 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! (strbuf-new 32) l-i) 1)
+                                                                     (we/OP-I32-ADD))
+                                               l-i)))
+                          (strbuf-to-str (we/sb-end! (we/sb-end! (we/sb-br! t0 0)))))))
+                 (cons (cat lp-hd (car sp) lp-tl) (cdr sp)))))
+           (post (strbuf-to-str
+                   (we/sb-i32-st! (we/sb-i32-c! (we/sb-i32-c!
+                     (we/sb-i32-st! (we/sb-i32-c! (we/sb-i32-c! (strbuf-new 32) 0) 1) 2 (fx+ boff 4))
+                     0) 0) 2 (fx+ boff 8)))))
+      (cons (cat pre (car warm-pr) post) (cdr warm-pr))))
+
+  ;; Emit one bank-group dispatch chain across `bs`, supporting both immediate (`fade_len == 0`) and
+  ;; dual-instance crossfade (`fade_len > 0`) banks. Returns `(encoded-bytes . updated-pool)`.
+  (def- emit-bank-grp-chain ((p sc/Program) (wml wl/WasmMemLayout) (pl ex/Pool) (bs (list sc/BankSpec))
+                             (l-bid i64) (l-head i64) (l-nmem i64)
+                             (l-ok i64) (l-i i64) (l-src i64) (l-idx i64) (l-fa i64) (l-fb i64))
+      -> (pair str ex/Pool)
+    (if (null bs)
+      (cons "" pl)
+      (let* ((bk (car bs))
+             (bid (sc/bankspec-id bk))
+             (sz (sc/bankspec-size bk))
+             (fl (sc/bankspec-fade-len bk))
+             (a-addr (wl/wasm-region-addr p wml (sc/bankspec-active bk)))
+             (t-addr (wl/wasm-region-addr p wml (sc/bankspec-target bk)))
+             (p-addr (wl/wasm-region-addr p wml (sc/bankspec-pending bk)))
+             (s-addr (wl/wasm-region-addr p wml (sc/bankspec-stage bk)))
+             (l2p-addr (wl/wasm-bank-l2p-addr wml bid))
+             (boff (wrt/emit-bank-sched-addr p wml bid))
+             (evs-addr (wl/wasm-region-addr p wml (sc/program-event-stage p)))
+             ;; Match bid, copy src -> stage, patch members, validate stage
+             (hd-str
+               (let* (((s0 !strbuf) (we/sb-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! (strbuf-new 512) l-bid) bid) (we/OP-I32-EQ))
+                                               (we/WT-VOID)))
+                      ((s1 !strbuf) (we/sb-lset!
+                            (we/sb-select!
+                              (we/sb-i32-ld!
+                                (we/sb-i32-c!
+                                  (we/sb-select!
+                                    (we/sb-i32-ld! (we/sb-i32-c! (we/sb-i32-c! (we/sb-i32-c! (we/sb-i32-c! s0 p-addr) t-addr)
+                                                                               a-addr) 0) 2 (fx+ boff 4)))
+                                  0) 2 (fx+ boff 12)))
+                            l-src))
+                      ((c0 !strbuf) (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! s1 0) l-i) (we/WT-VOID)) (we/WT-VOID)))
+                      ((c1 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! c0 l-i) sz) (we/OP-I32-GE-U)) 1))
+                      ((c2 !strbuf) (we/sb-f32-st!
+                            (we/sb-f32-ld!
+                              (we/sb-op! (we/sb-lget!
+                                (we/sb-op! (we/sb-i32-c! (we/sb-lget!
+                                  (we/sb-op! (we/sb-i32-c! (we/sb-lget! c1 l-i) 2) (we/OP-I32-SHL))
+                                  l-i) 2) (we/OP-I32-SHL))
+                                l-src) (we/OP-I32-ADD))
+                              2 0)
+                            2 s-addr))
+                      ((c3 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! c2 l-i) 1) (we/OP-I32-ADD)) l-i))
+                      ((c4 !strbuf) (we/sb-end! (we/sb-end! (we/sb-br! c3 0))))
+                      ((m0 !strbuf) (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! c4 0) l-i) (we/WT-VOID)) (we/WT-VOID)))
+                      ((m1 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-lget! m0 l-i) l-nmem) (we/OP-I32-GE-U)) 1))
+                      ((m2 !strbuf) (we/sb-lset!
+                            (we/sb-op!
+                              (we/sb-i32-c!
+                                (we/sb-op!
+                                  (we/sb-i32-c!
+                                    (we/sb-op! (we/sb-lget! (we/sb-op! (we/sb-i32-c! (we/sb-lget! m1 l-head) 1) (we/OP-I32-ADD))
+                                                            l-i)
+                                               (we/OP-I32-ADD))
+                                    5)
+                                  (we/OP-I32-SHL))
+                                evs-addr)
+                              (we/OP-I32-ADD))
+                            l-src))
+                      ((m3 !strbuf) (we/sb-lset! (we/sb-i32-ld! (we/sb-lget! m2 l-src) 2 4) l-idx))
+                      ((m4 !strbuf) (we/sb-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! m3 l-idx) sz) (we/OP-I32-LT-U)) (we/WT-VOID)))
+                      ((m5 !strbuf) (we/sb-f32-st!
+                            (we/sb-op! (we/sb-f64-ld! (we/sb-lget!
+                              (we/sb-op! (we/sb-i32-c!
+                                (we/sb-i32-ld! (we/sb-op! (we/sb-i32-c! (we/sb-lget! m4 l-idx) 2) (we/OP-I32-SHL)) 2 l2p-addr)
+                                2) (we/OP-I32-SHL))
+                              l-src) 3 16) (we/OP-F32-DEMOTE-F64))
+                            2 s-addr))
+                      ((m6 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! (we/sb-end! m5) l-i) 1) (we/OP-I32-ADD)) l-i))
+                      ((m7 !strbuf) (we/sb-end! (we/sb-end! (we/sb-br! m6 0))))
+                      ((v1 !strbuf) (wrt/emit-validate-bank-slab! m7 p wml bk l-ok l-i l-fa l-fb))
+                      ((v2 !strbuf) (we/sb-if! (we/sb-op! (we/sb-lget! v1 l-ok) (we/OP-I32-EQZ)) (we/WT-VOID)))
+                      ((v3 !strbuf) (wrt/emit-bump-stat! v2 p wml (sc/STAT-REJECTED-BANKS) -1 1)))
+                 (strbuf-to-str (we/sb-else! v3))))
+             ;; Acceptance branch: immediate install vs dual-instance crossfade start / pending queue
+             (acc-pr
+               (if (fx<= fl 0)
+                 (cons (strbuf-to-str
+                         (we/sb-end!
+                           (wrt/emit-bank-state-resets!
+                             (emit-copy-reg! (strbuf-new 64) (ir/EF32) s-addr a-addr sz l-i)
+                             p wml (sc/bankspec-state-regions bk) l-i)))
+                       pl)
+                 (let* ((xf-pr (emit-start-xf p wml pl bk s-addr))
+                        (if-nf (strbuf-to-str
+                                 (we/sb-if! (we/sb-op! (we/sb-i32-ld! (we/sb-i32-c! (strbuf-new 24) 0) 2 (fx+ boff 4))
+                                                       (we/OP-I32-EQZ))
+                                            (we/WT-VOID))))
+                        (el-fd (strbuf-to-str
+                                 (we/sb-end!
+                                   (we/sb-end!
+                                     (we/sb-i32-st!
+                                       (we/sb-i32-c!
+                                         (we/sb-i32-c!
+                                           (emit-copy-reg! (we/sb-else! (strbuf-new 64)) (ir/EF32) s-addr p-addr sz l-i)
+                                           0)
+                                         1)
+                                       2 (fx+ boff 12)))))))
+                   (cons (cat if-nf (car xf-pr) el-fd) (cdr xf-pr)))))
+             (pl1 (cdr acc-pr))
+             (rest-pr
+               (if (null (cdr bs))
+                 (cons (strbuf-to-str (we/sb-end! (strbuf-new 4))) pl1)
+                 (let ((rp (emit-bank-grp-chain p wml pl1 (cdr bs) l-bid l-head l-nmem l-ok l-i l-src l-idx l-fa l-fb)))
+                   (cons (cat (strbuf-to-str (we/sb-else! (strbuf-new 4))) (car rp) (strbuf-to-str (we/sb-end! (strbuf-new 4))))
+                         (cdr rp))))))
+        (cons (cat hd-str (car acc-pr) (car rest-pr)) (cdr rest-pr)))))
+
+  ;; Emit complete `apply_bank_group` dispatch across all declared banks.
+  (def emit-apply-bank-group ((p sc/Program) (wml wl/WasmMemLayout) (pl ex/Pool)
+                              (l-bid i64) (l-head i64) (l-nmem i64)
+                              (l-ok i64) (l-i i64) (l-src i64) (l-idx i64) (l-fa i64) (l-fb i64))
+      -> (pair str ex/Pool)
+    (emit-bank-grp-chain p wml pl (sc/program-banks p) l-bid l-head l-nmem l-ok l-i l-src l-idx l-fa l-fb))
+
+  ;; Clamp `l-seglen` against `fade_len - prog` for every active crossfading bank.
+  (def emit-seg-min-xf! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (bs (list sc/BankSpec))
+                         (l-seglen i64) (l-tmp i64) (l-rem i64)) -> !strbuf
+    (if (null bs) sb
+      (let* ((bk (car bs)) (fl (sc/bankspec-fade-len bk)))
+        (if (fx<= fl 0)
+          (emit-seg-min-xf! sb p wml (cdr bs) l-seglen l-tmp l-rem)
+          (let* ((boff (wrt/emit-bank-sched-addr p wml (sc/bankspec-id bk)))
+                 ((s0 !strbuf) (we/sb-if! (we/sb-i32-ld! (we/sb-i32-c! sb 0) 2 (fx+ boff 4)) (we/WT-VOID)))
+                 ((s1 !strbuf) (ex/emit-clamp-i32! (we/sb-i32-ld! (we/sb-i32-c! s0 0) 2 (fx+ boff 8)) l-tmp 0 (fx- fl 1)))
+                 ((s2 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-lget! (we/sb-i32-c! (we/sb-lset! s1 l-tmp) fl) l-tmp)
+                                                       (we/OP-I32-SUB))
+                                            l-rem))
+                 ((s3 !strbuf) (we/sb-lset!
+                       (we/sb-select!
+                         (we/sb-op! (we/sb-lget! (we/sb-lget! (we/sb-lget! (we/sb-lget! s2 l-rem) l-seglen) l-rem)
+                                                 l-seglen)
+                                    (we/OP-I32-LT-U)))
+                       l-seglen)))
+            (emit-seg-min-xf! (we/sb-end! s3) p wml (cdr bs) l-seglen l-tmp l-rem))))))
+
+  ;; Emit final-frame exact handoff `out-ls[c] = xb-ls[c]`.
+  (def- emit-final-copy! ((sb !strbuf) (out-ls (list i64)) (xb-ls (list i64))) -> !strbuf
+    (if (null out-ls) sb
+      (emit-final-copy! (we/sb-lset! (we/sb-lget! sb (car xb-ls)) (car out-ls)) (cdr out-ls) (cdr xb-ls))))
+
+  ;; Emit linear blend `out-ls[c] = (omw * out-ls[c]) + (w * xb-ls[c])`.
+  (def- emit-blend-ls! ((sb !strbuf) (out-ls (list i64)) (xb-ls (list i64)) (l-w i64) (l-omw i64)) -> !strbuf
+    (if (null out-ls) sb
+      (let* ((oa (car out-ls)) (ob (car xb-ls))
+             ((s1 !strbuf) (we/sb-op! (we/sb-lget! (we/sb-lget! sb l-omw) oa) (we/OP-F32-MUL)))
+             ((s2 !strbuf) (we/sb-op! (we/sb-lget! (we/sb-lget! s1 l-w) ob) (we/OP-F32-MUL)))
+             ((s3 !strbuf) (we/sb-lset! (we/sb-op! s2 (we/OP-F32-ADD)) oa)))
+        (emit-blend-ls! s3 (cdr out-ls) (cdr xb-ls) l-w l-omw))))
+
+  ;; Store current frame inputs `in-ls` into `st_hist` at slot `l-hp`.
+  (def- store-hist-ins! ((sb !strbuf) (hoff i64) (hw i64) (l-hp i64) (c i64) (in-ls (list i64))) -> !strbuf
+    (if (null in-ls) sb
+      (let* ((base (fx+ hoff (fx* (fx* c hw) 4)))
+             ((s1 !strbuf) (we/sb-f32-st!
+                             (we/sb-lget! (we/sb-op! (we/sb-i32-c! (we/sb-lget! sb l-hp) 2) (we/OP-I32-SHL)) (car in-ls))
+                             2 base)))
+        (store-hist-ins! s1 hoff hw l-hp (fx+ c 1) (cdr in-ls)))))
+
+  ;; Emit dual-instance crossfade evaluation + blend + history recording for crossfading step `si` (bank `bk`).
+  ;; Returns `(encoded-bytes . updated-pool)`.
+  (def emit-xf-frame-tail ((p sc/Program) (wml wl/WasmMemLayout) (pl ex/Pool) (si i64) (st ir/Step)
+                           (bk sc/BankSpec) (in-ls (list i64)) (out-ls (list i64))) -> (pair str ex/Pool)
+    (let* ((ch (ir/step-outs st))
+           (fl (sc/bankspec-fade-len bk))
+           (hw (sc/bankspec-warm-hist bk))
+           (boff (wrt/emit-bank-sched-addr p wml (sc/bankspec-id bk)))
+           (xf-st (xf/step-subst-regions st (sc/bankspec-active bk) (sc/bankspec-target bk)
+                                         (sc/bank-xf-active-state bk) (sc/bank-xf-target-state bk)))
+           (ap-xb (alloc-ls pl (we/WT-F32) ch nil))
+           (xb-ls (car ap-xb))
+           (ap-wf (alloc-ls (cdr ap-xb) (we/WT-F32) 2 nil))
+           (l-w (nth 0 (car ap-wf))) (l-omw (nth 1 (car ap-wf)))
+           (ap-i (alloc-ls (cdr ap-wf) (we/WT-I32) 2 nil))
+           (l-pr (nth 0 (car ap-i))) (l-hp (nth 1 (car ap-i)))
+           (pl1 (cdr ap-i))
+           (hd (strbuf-to-str
+                 (zero-f32-ls!
+                   (we/sb-lset!
+                     (we/sb-i32-ld!
+                       (we/sb-i32-c!
+                         (we/sb-if! (we/sb-i32-ld! (we/sb-i32-c! (strbuf-new 48) 0) 2 (fx+ boff 4)) (we/WT-VOID))
+                         0)
+                       2 (fx+ boff 8))
+                     l-pr)
+                   xb-ls)))
+           (sp (ex/emit-inlined-step p wml pl1 si xf-st in-ls xb-ls))
+           (fl-bits (fe/f32-bits (fe/f32-round (f64 fl))))
+           (one-bits (fe/f32-bits 1.0))
+           (mix-str
+             (let* (((b0 !strbuf) (we/sb-if!
+                                    (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-i32-c! (we/sb-lget! (strbuf-new 128) l-pr) 1)
+                                                                        (we/OP-I32-ADD))
+                                                             fl)
+                                               (we/OP-I32-GE-U))
+                                    (we/WT-VOID)))
+                    ((b1 !strbuf) (emit-final-copy! b0 out-ls xb-ls))
+                    ((b2 !strbuf) (we/sb-else! b1))
+                    ;; w = f32.convert_i32_u(pr + 1) / (float)fl; omw = 1.0f - w
+                    ((b3 !strbuf) (we/sb-lset!
+                                    (we/sb-op!
+                                      (we/sb-f32-c!
+                                        (we/sb-op! (we/sb-op! (we/sb-i32-c! (we/sb-lget! b2 l-pr) 1) (we/OP-I32-ADD))
+                                                   (we/OP-F32-CVT-I32-U))
+                                        fl-bits)
+                                      (we/OP-F32-DIV))
+                                    l-w))
+                    ((b4 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-lget! (we/sb-f32-c! b3 one-bits) l-w) (we/OP-F32-SUB))
+                                               l-omw))
+                    ((b5 !strbuf) (we/sb-end! (emit-blend-ls! b4 out-ls xb-ls l-w l-omw)))
+                    ;; prog = pr + 1
+                    ((b6 !strbuf) (we/sb-i32-st!
+                                    (we/sb-op! (we/sb-i32-c! (we/sb-lget! (we/sb-i32-c! b5 0) l-pr) 1) (we/OP-I32-ADD))
+                                    2 (fx+ boff 8))))
+               (strbuf-to-str (we/sb-end! b6))))
+           (hist-str
+             (if (fx<= hw 0) ""
+               (let* ((hoff (wl/wasm-region-addr p wml (sc/bank-xf-hist-region bk)))
+                      ((h0 !strbuf) (we/sb-lset!
+                                      (we/sb-op! (we/sb-i32-c! (we/sb-i32-ld! (we/sb-i32-c! (strbuf-new 96) 0) 2 boff)
+                                                               (fx- hw 1))
+                                                 (we/OP-I32-AND))
+                                      l-hp))
+                      ((h1 !strbuf) (store-hist-ins! h0 hoff hw l-hp 0 in-ls))
+                      ((h2 !strbuf) (we/sb-i32-st!
+                                      (we/sb-op!
+                                        (we/sb-i32-c! (we/sb-op! (we/sb-i32-c! (we/sb-lget! (we/sb-i32-c! h1 0) l-hp) 1)
+                                                                 (we/OP-I32-ADD))
+                                                      (fx- hw 1))
+                                        (we/OP-I32-AND))
+                                      2 boff)))
+                 (strbuf-to-str h2)))))
+      (cons (cat hd (car sp) mix-str hist-str) (cdr sp))))
+
+  ;; Emit Phase 2 crossfade retirement + queued pending-bank start for all crossfading banks.
+  (def emit-phase2-xf ((p sc/Program) (wml wl/WasmMemLayout) (pl ex/Pool) (bs (list sc/BankSpec)) (acc str))
+      -> (pair str ex/Pool)
+    (if (null bs)
+      (cons acc pl)
+      (let* ((bk (car bs)) (fl (sc/bankspec-fade-len bk)))
+        (if (fx<= fl 0)
+          (emit-phase2-xf p wml pl (cdr bs) acc)
+          (let* ((sz (sc/bankspec-size bk))
+                 (a-addr (wl/wasm-region-addr p wml (sc/bankspec-active bk)))
+                 (t-addr (wl/wasm-region-addr p wml (sc/bankspec-target bk)))
+                 (p-addr (wl/wasm-region-addr p wml (sc/bankspec-pending bk)))
+                 (sa (sc/bank-xf-active-state bk))
+                 (sb-rn (sc/bank-xf-target-state bk))
+                 (sa-addr (wl/wasm-region-addr p wml sa))
+                 (sb-addr (wl/wasm-region-addr p wml sb-rn))
+                 (r-sb (ir/kernel-find-region (sc/program-kernel p) sb-rn))
+                 (sb-el (if (null r-sb) (ir/EF32) (ir/region-elem r-sb)))
+                 (sb-cnt (if (null r-sb) 0 (ir/region-count r-sb)))
+                 (boff (wrt/emit-bank-sched-addr p wml (sc/bankspec-id bk)))
+                 (ap (alloc-ls pl (we/WT-I32) 2 nil))
+                 (l-i (nth 0 (car ap))) (l-hpnd (nth 1 (car ap)))
+                 (pl1 (cdr ap))
+                 (hd (let* (((s0 !strbuf) (we/sb-if!
+                                            (we/sb-op!
+                                              (we/sb-op! (we/sb-i32-c! (we/sb-i32-ld! (we/sb-i32-c!
+                                                (we/sb-op! (we/sb-i32-c! (we/sb-i32-ld! (we/sb-i32-c! (strbuf-new 256) 0)
+                                                                                        2 (fx+ boff 4)) 0)
+                                                           (we/OP-I32-NE))
+                                                0) 2 (fx+ boff 8)) fl) (we/OP-I32-GE-U))
+                                              (we/OP-I32-AND))
+                                            (we/WT-VOID)))
+                            ((s1 !strbuf) (emit-copy-reg! s0 (ir/EF32) t-addr a-addr sz l-i))
+                            ((s2 !strbuf) (emit-copy-reg! s1 sb-el sb-addr sa-addr sb-cnt l-i))
+                            ((s3 !strbuf) (wrt/emit-bank-state-resets! s2 p wml (list sb-rn) l-i))
+                            ((s4 !strbuf) (we/sb-lset! (we/sb-i32-ld! (we/sb-i32-c! s3 0) 2 (fx+ boff 12)) l-hpnd))
+                            ((s5 !strbuf) (we/sb-i32-st! (we/sb-i32-c! (we/sb-i32-c! s4 0) 0) 2 (fx+ boff 4)))
+                            ((s6 !strbuf) (we/sb-i32-st! (we/sb-i32-c! (we/sb-i32-c! s5 0) 0) 2 (fx+ boff 8)))
+                            ((s7 !strbuf) (we/sb-i32-st! (we/sb-i32-c! (we/sb-i32-c! s6 0) 0) 2 (fx+ boff 12)))
+                            ((s8 !strbuf) (we/sb-if! (we/sb-lget! s7 l-hpnd) (we/WT-VOID))))
+                       (strbuf-to-str s8)))
+                 (st-pr (emit-start-xf p wml pl1 bk p-addr))
+                 (tl (strbuf-to-str (we/sb-end! (we/sb-end! (strbuf-new 8))))))
+            (emit-phase2-xf p wml (cdr st-pr) (cdr bs) (cat acc hd (car st-pr) tl))))))))

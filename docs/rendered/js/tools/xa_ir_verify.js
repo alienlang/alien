@@ -95,6 +95,7 @@ function xavPrintHelp() {
   print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)");
   print("  --compiler <path>   Compiler binary (default: next to this executable)");
   print("  --legacy-dump       Accept historical -v1 MIR dump roots (reserved; no gate passes it)");
+  print("  --strict-binding    Reject an AArch64 csp-v1 AIR binding the post-emission passes left inconsistent");
   print("  --image <exe>       Verify linked x86-64 ELF against --air-file <dump> (rt-air-v1) or inspect layout with --x64-edge-table");
   print("  --x64-edge-table    Print the x86-64 lowering edge table and check that every row is well formed");
   print("  --verbose, -v       Print per-target verification details");
@@ -322,6 +323,8 @@ function xavParseArgsLoop(args, cfg) {
       }
     } else if (al_equal(a, "--legacy-dump")) {
       return xavParseArgsLoop(rem, mapPut(cfg, "legacy-dump", true));
+    } else if (al_equal(a, "--strict-binding")) {
+      return xavParseArgsLoop(rem, mapPut(cfg, "strict-binding", true));
     } else if (al_equal(a, "--image")) {
       if (((rem === null) || al_truthy((cfg.get("image") ?? null)))) {
         return cons(null, "expected one --image <exe>");
@@ -924,7 +927,9 @@ function xaCliMain() {
       return xavRunCtMode(cfg, t0);
     } else if ((!((cfg.get("air-file") ?? null) === null))) {
       const ap = (cfg.get("air-file") ?? null);
-      const rtTbls = xavMakeRtTablesOpts((cfg.get("strict-unpriv") ?? null));
+      const rt0 = xavMakeRtTablesOpts((cfg.get("strict-unpriv") ?? null));
+      const rt1 = (al_truthy((cfg.get("legacy-dump") ?? null)) ? xavA64CspLegacyTbls(rt0) : rt0);
+      const rtTbls = (al_truthy((cfg.get("strict-binding") ?? null)) ? xavA64CspStrictTbls(rt1) : rt1);
       const [ok, msg, af, mf, mi] = xavA64VerifyAirFileRt(ap, rtTbls);
       if (al_truthy(ok)) {
         return xavFinish(null, t0, true, ("air-file=" + ap + " air_fns=" + al_str(af) + " mir_fns=" + al_str(mf) + " mir_insts=" + al_str(mi)));

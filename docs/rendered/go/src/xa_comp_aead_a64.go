@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 96 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 100 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2147,5 +2147,109 @@ func xaA64AeadLeafIr(fname any, lbl any) any {
 	} else {
 		panic(alCat("xa-a64-aead-leaf-ir: unknown AEAD leaf ", fname))
 	}
+}
+
+// Materialize a 32-bit SHA-1 round constant (`lo` | `hi << 16`) broadcast across all 4S lanes of `vreg`.
+// local
+func xaA64Sha1K(acc any, vreg any, lo any, hi any) any {
+	__th_1 := acc
+	__th_2 := alCons([]any{alSym("movz"), 3, lo, 0}, __th_1)
+	__th_3 := alCons([]any{alSym("movk"), 3, hi, 1}, __th_2)
+	return alCons([]any{alSym("v-dup-gpr"), alSym("s4"), vreg, 3}, __th_3)
+}
+
+// Emit one 4-round ARMv8 SHA-1 group g (0..19) with inline SHA1SU0/SHA1SU1 schedule update onto reversed acc.
+// local
+func xaA64Sha1Group(acc any, g any) any {
+	m0 := (4 + (g & 3))
+	m1 := (4 + ((g + 1) & 3))
+	m2 := (4 + ((g + 2) & 3))
+	m3 := (4 + ((g + 3) & 3))
+	kreg := (16 + alDiv(g, 5))
+	eCur := func() any { if ((g & 1) == 0) { return 1 }; return 2 }()
+	eNxt := func() any { if ((g & 1) == 0) { return 2 }; return 1 }()
+	op := func() any {
+		if (g < 5) {
+			return alSym("v-sha1c")
+		} else if (g < 10) {
+			return alSym("v-sha1p")
+		} else if (g < 15) {
+			return alSym("v-sha1m")
+		} else {
+			return alSym("v-sha1p")
+		}
+	}()
+	a1 := func() any {
+		__th_1 := acc
+		__th_2 := alCons([]any{alSym("v-add"), alSym("s4"), 3, m0, kreg}, __th_1)
+		__th_3 := alCons([]any{alSym("v-sha1h"), eNxt, 0}, __th_2)
+		return alCons([]any{op, 0, eCur, 3}, __th_3)
+	}()
+	if (g < 16) {
+		__th_1 := a1
+		__th_2 := alCons([]any{alSym("v-sha1su0"), m0, m1, m2}, __th_1)
+		return alCons([]any{alSym("v-sha1su1"), m0, m3}, __th_2)
+	} else {
+		return a1
+	}
+}
+
+// Tail-recursively emit all 20 4-round ARMv8 SHA-1 groups (rounds 0..79).
+// local
+func xaA64Sha1Groups(acc any, g any) any {
+	if (g >= 20) {
+		return acc
+	} else {
+		return xaA64Sha1Groups(xaA64Sha1Group(acc, g), (g + 1))
+	}
+}
+
+// Emit the frameless ARMv8.0-Crypto multi-block SHA-1 leaf at label `lbl`; zeroes scratch vector regs before ret.
+func xaA64Sha1HwIr(lbl any) any {
+	a0 := func() any {
+		__th_1 := []any{[]any{alSym("lbl"), lbl}}
+		__th_2 := alCons([]any{alSym("cmp-i"), 2, 0}, __th_1)
+		return alCons([]any{alSym("bcond"), "le", ".La_sha1_done"}, __th_2)
+	}()
+	a1 := xaA64Sha1K(
+		xaA64Sha1K(xaA64Sha1K(xaA64Sha1K(a0, 16, 31129, 23170), 17, 60321, 28377), 18, 48348, 36635),
+		19,
+		49622,
+		51810,
+	)
+	a2 := func() any {
+		__th_1 := a1
+		__th_2 := alCons([]any{alSym("movz"), 3, 0, 0}, __th_1)
+		__th_3 := alCons([]any{alSym("ldr-q"), 0, 0, 0}, __th_2)
+		__th_4 := alCons([]any{alSym("ldr-s"), 1, 0, 16}, __th_3)
+		__th_5 := alCons([]any{alSym("lbl"), ".La_sha1_blk"}, __th_4)
+		__th_6 := alCons([]any{alSym("v-mov"), 20, 0}, __th_5)
+		__th_7 := alCons([]any{alSym("v-mov"), 21, 1}, __th_6)
+		__th_8 := alCons([]any{alSym("ldr-q"), 4, 1, 0}, __th_7)
+		__th_9 := alCons([]any{alSym("v-rev32"), 4, 4}, __th_8)
+		__th_10 := alCons([]any{alSym("ldr-q"), 5, 1, 16}, __th_9)
+		__th_11 := alCons([]any{alSym("v-rev32"), 5, 5}, __th_10)
+		__th_12 := alCons([]any{alSym("ldr-q"), 6, 1, 32}, __th_11)
+		__th_13 := alCons([]any{alSym("v-rev32"), 6, 6}, __th_12)
+		__th_14 := alCons([]any{alSym("ldr-q"), 7, 1, 48}, __th_13)
+		__th_15 := alCons([]any{alSym("v-rev32"), 7, 7}, __th_14)
+		return alCons([]any{alSym("add-i"), 1, 1, 64}, __th_15)
+	}()
+	a3 := func() any {
+		__th_1 := xaA64Sha1Groups(a2, 0)
+		__th_2 := alCons([]any{alSym("v-add"), alSym("s4"), 0, 0, 20}, __th_1)
+		__th_3 := alCons([]any{alSym("v-add"), alSym("s4"), 1, 1, 21}, __th_2)
+		__th_4 := alCons([]any{alSym("subs-i"), 2, 2, 1}, __th_3)
+		__th_5 := alCons([]any{alSym("bcond"), "ne", ".La_sha1_blk"}, __th_4)
+		__th_6 := alCons([]any{alSym("str-q"), 0, 0, 0}, __th_5)
+		return alCons([]any{alSym("str-s"), 1, 0, 16}, __th_6)
+	}()
+	return reverse(
+		func() any {
+			__th_1 := xaA64aeZeroVregs(a3, []any{0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21})
+			__th_2 := alCons([]any{alSym("lbl"), ".La_sha1_done"}, __th_1)
+			return alCons([]any{alSym("ret")}, __th_2)
+		}(),
+	)
 }
 

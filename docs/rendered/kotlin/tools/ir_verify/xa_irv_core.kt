@@ -1642,6 +1642,10 @@ fun xavRtStrictNoallocSet(): XaiStrSet {
             "rt_b_bytes_byte",
             "rt_b_bytes_find_non_ascii",
             "rt_b_bytes_find_byte_in",
+            "rt_b_crc32_ieee_str",
+            "rt_b_crc32_ieee_u8_vec",
+            "rt_b_adler32_update",
+            "rt_b_adler32_combine",
             "rt_b_bytes_find_json_special",
             "rt_b_bytes_skip_json_ws",
             "rt_b_bytes_find_html_special",
@@ -1680,6 +1684,7 @@ fun xavRtStrictNoallocSet(): XaiStrSet {
             "rt_ryu_ent_mv",
             "rt_slice_chk",
             "rt_sha256_blocks_shani",
+            "rt_sha1_blocks_shani",
             "rt_ffi_find_json_special",
             "rt_ffi_skip_json_ws",
             "rt_ffi_span_eq",
@@ -2941,7 +2946,8 @@ fun xavX64LowerEdgeNonEdges(): List<Any?> {
         "rt_b_recv_stash_put", "rt_b_map_has_sym_raw", "rt_b_map_has_raw",
         "rt_b_map_has", "rt_b_map_get_sym_raw", "rt_b_map_get_raw", "rt_b_map_get",
         "rt_b_fx_sub", "rt_b_fx_mul", "rt_b_fx_mod", "rt_b_fx_div", "rt_b_fx_add",
-        "rt_b_equal", "rt_w1d_strbuf_writable", "rt_w2s_jit_init_freeze"
+        "rt_b_equal", "rt_w1d_strbuf_writable", "rt_w2s_jit_init_freeze",
+        "rt_sha1_blocks_shani"
     )
 }
 

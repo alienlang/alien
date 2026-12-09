@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 12 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 20 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -16,7 +16,7 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_tls_pqc {
-    // export: tls-record-seal, tls-record-open, tls-next-traffic, tls-mldsa-level, tls-mldsa-scheme-kind, tls-mldsa-sign, tls-mldsa-verify, tls-pqc-self-check
+    // export: tls-record-seal, tls-record-open, tls-next-traffic, tls-mldsa-level, tls-mldsa-scheme-kind, tls-mldsa-sign, tls-mldsa-verify, tls-pqc-self-check, tls-slot-alg, tls-slot-klen-tag, tls-slot-from-key, tls-slot-seal, tls-slot-open, tls-slot-next-traffic, tls-slot-wipe-all!
 
     use acr_tls_crypto::*;
 
@@ -78,6 +78,88 @@ pub mod acr_tls_pqc {
         let hl = tls_cipher_hash_len(cipher);
         let next = hkdf_expand_label_h(hl, secret, "traffic upd", "", hl);
         vec![next, tls_traffic_key(cipher, next), tls_traffic_iv(cipher, next)]
+    }
+
+    /// SecretSlot AEAD alg ID for a TLS 1.3 cipher suite: 4865->1 (AES-128-GCM), 4866->2 (AES-256-GCM), 4867->3 (ChaCha20).
+    pub fn tls_slot_alg(cipher: i64) -> i64 {
+        if (cipher == 4865) {
+            1
+        } else if (cipher == 4866) {
+            2
+        } else {
+            3
+        }
+    }
+
+    /// Tagged key length matching tls-record-limit: 16 (AES-128-GCM), 33 (AES-256-GCM), 32 (ChaCha20-Poly1305).
+    pub fn tls_slot_klen_tag(cipher: i64) -> i64 {
+        if (cipher == 4865) {
+            16
+        } else if (cipher == 4866) {
+            33
+        } else {
+            32
+        }
+    }
+
+    /// Build an RFC 8446 Section 7.1 HkdfLabel info string for secret-slot-hkdf-expand / -iv12.
+    // local
+    fn tls_hkdf_label_info(out_len: i64, label: String) -> String {
+        let full = concat("tls13 ", label);
+        concat(bytes_byte(((out_len >> 8) & 255)), bytes_byte((out_len & 255)), bytes_byte(full.len()), full, bytes_byte(0))
+    }
+
+    /// Move a TLS traffic key (16 B, 32 B, or 33 B tagged AES-256) into a non-moving SecretSlot (0 if empty).
+    pub fn tls_slot_from_key(k: String) -> i64 {
+        let n = k.len();
+        if (n == 0) {
+            0
+        } else if (n == 33) {
+            secret_slot_from_bytes((&k[0..32] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+        } else {
+            secret_slot_from_bytes(k)
+        }
+    }
+
+    /// Seal a TLS record reading the key directly from non-moving SecretSlot (zero GC-heap key copy).
+    pub fn tls_slot_seal(cipher: i64, slot: i64, nonce: String, aad: String, plaintext: String) -> String {
+        if ((slot <= 0) || (!(nonce.len() == 12)) || (plaintext.len() > 68719476704)) {
+            panic!("{}", "TLS slot AEAD: invalid slot or nonce");
+        } else {
+            secret_slot_aead_seal(tls_slot_alg(cipher), slot, nonce, aad, plaintext)
+        }
+    }
+
+    /// Open a TLS record reading the key directly from non-moving SecretSlot; nil on auth failure.
+    pub fn tls_slot_open(cipher: i64, slot: i64, nonce: String, aad: String, ct: String) -> Option<String> {
+        if ((slot <= 0) || (ct.len() < 16) || (!(nonce.len() == 12))) {
+            None
+        } else {
+            secret_slot_aead_open(tls_slot_alg(cipher), slot, nonce, aad, ct)
+        }
+    }
+
+    /// RFC 8446 Section 7.2 KeyUpdate directly SecretSlot -> SecretSlot: derives next traffic secret, key, and 12-B IV
+    /// without materializing any secret or key on the GC heap, then deterministically wipes old sec-slot and key-slot.
+    pub fn tls_slot_next_traffic(cipher: i64, sec_slot: i64, key_slot: i64) -> (i64, i64, String) {
+        let halg = (if (cipher == 4866) { 2 } else { 1 });
+        let hl = (if (cipher == 4866) { 48 } else { 32 });
+        let kl = (if (cipher == 4865) { 16 } else { 32 });
+        let nsec = secret_slot_hkdf_expand(halg, sec_slot, tls_hkdf_label_info(hl, "traffic upd"), hl);
+        let nkey = secret_slot_hkdf_expand(halg, nsec, tls_hkdf_label_info(kl, "key"), kl);
+        let niv = secret_slot_hkdf_iv12(halg, nsec, tls_hkdf_label_info(12, "iv"));
+        let _w1 = (if (key_slot > 0) { secret_slot_wipe_bang(key_slot) } else { None });
+        let _w2 = (if (sec_slot > 0) { secret_slot_wipe_bang(sec_slot) } else { None });
+        vec![nsec, nkey, niv]
+    }
+
+    /// Deterministically wipe up to four SecretSlots (0 entries are no-ops).
+    pub fn tls_slot_wipe_all_bang(s1: i64, s2: i64, s3: i64, s4: i64) -> bool {
+        let _1 = (if (s1 > 0) { secret_slot_wipe_bang(s1) } else { None });
+        let _2 = (if (s2 > 0) { secret_slot_wipe_bang(s2) } else { None });
+        let _3 = (if (s3 > 0) { secret_slot_wipe_bang(s3) } else { None });
+        let _4 = (if (s4 > 0) { secret_slot_wipe_bang(s4) } else { None });
+        true
     }
 
     /// FIPS 204 parameter set of an ML-DSA key kind ('mldsa44, 'mldsa65, 'mldsa87), else 0.

@@ -1618,6 +1618,9 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_air_rt_w1_data_aead.aln",
         "src/xa_air_rt_w1_data_blake2b.aln",
         "src/xa_air_rt_w1_data_sha1.aln",
+        "src/xa_air_rt_w1_data_hmac.aln",
+        "src/xa_air_rt_w1_data_modexp.aln",
+        "src/xa_air_rt_w1_data_siv.aln",
         "src/xa_air_rt_w1_sys.aln",
         "src/xa_air_rt_w1_sys_gc.aln",
         "src/xa_air_rt_w1_sys_gc_b.aln",
@@ -1739,6 +1742,7 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_comp_modscope.aln",
         "src/xa_comp_word.aln",
         "src/xa_comp_aead_x64.aln",
+        "src/xa_comp_aead_simd_x64.aln",
         "src/xa_comp_aead_a64.aln",
         "src/xa_dwarf_cfi.aln",
         "src/xa_dwarf.aln",
@@ -2751,7 +2755,9 @@ pub fn xrt_mt_ml_jobs(cfg: Val) -> Val {
         xrt_cmd_job("p10-mt-apple-android-ml", "", xrt_aln_script(repo, "tests/multi_target/p10_mt_apple_android_ml_test.aln", None), env, wd, 300),
         xrt_cmd_job("p11-mt-gpu-fp16-wasm", "", xrt_aln_script(repo, "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln", None), env, wd, 300),
         xrt_cmd_job("p12-wasm32-opt-w2", "", xrt_aln_script(repo, "tests/multi_target/p12_wasm32_opt_w2_test.aln", None), env, wd, 120),
-        xrt_cmd_job("wasm32-serial-par-r6", "", xrt_aln_script(repo, "tests/multi_target/wasm32_serial_par_r6_test.aln", None), env, wd, 180)
+        xrt_cmd_job("wasm32-serial-par-r6", "", xrt_aln_script(repo, "tests/multi_target/wasm32_serial_par_r6_test.aln", None), env, wd, 180),
+        xrt_cmd_job("r2-r3-crc32-adler32", "", xrt_aln_script(repo, "tests/multi_target/r2_r3_crc32_adler32_test.aln", None), env, wd, 180),
+        xrt_cmd_job("w13a-csp-targets", "", xrt_aln_script(repo, "tests/multi_target/w13a_csp_targets_test.aln", None), env, wd, 300)
     ]
 }
 
@@ -2903,6 +2909,13 @@ fn xrt_wave1_core_jobs(repo: Val, need_cd: Val, wd: Val, self_exe: Val, script_p
             need_cd,
             "avx2wide",
             xrt_aln_script(repo, "tests/compiler/avx2_wide_map_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "w13a-a64-cold-call", "", vec![
+            repo,
+            need_cd,
+            "w13acsp",
+            xrt_aln_script(repo, "tests/compiler/w13a_a64_cold_call_test.aln", None),
             env_s
         ]),
         xrt_mk_job(sym("temp-cmd"), "w13c-wproof-airl", "", vec![

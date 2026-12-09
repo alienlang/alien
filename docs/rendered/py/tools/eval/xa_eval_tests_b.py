@@ -312,69 +312,109 @@ def xae_test_parity_builtins():
                                                                                                                 (
                                                                                                                     (
                                                                                                                         (
-                                                                                                                            xae_check_eval(
-                                                                                                                                "par-i32-dot-exact",
-                                                                                                                                "(list (i32-vec-dot (i32-vec-from-list (list 2147483647 2147483647 2147483647)) (i32-vec-from-list (list 2147483647 2147483647 2147483647))) (i32-vec-dot (i32-vec-from-list (list -2147483648 -2147483648)) (i32-vec-from-list (list -2147483648 -2147483648))))",
-                                                                                                                                [13835058042397261827, 9223372036854775808]
+                                                                                                                            (
+                                                                                                                                (
+                                                                                                                                    (
+                                                                                                                                        (
+                                                                                                                                            (
+                                                                                                                                                (
+                                                                                                                                                    (
+                                                                                                                                                        xae_check_eval(
+                                                                                                                                                            "par-i32-dot-exact",
+                                                                                                                                                            "(list (i32-vec-dot (i32-vec-from-list (list 2147483647 2147483647 2147483647)) (i32-vec-from-list (list 2147483647 2147483647 2147483647))) (i32-vec-dot (i32-vec-from-list (list -2147483648 -2147483648)) (i32-vec-from-list (list -2147483648 -2147483648))))",
+                                                                                                                                                            [13835058042397261827, 9223372036854775808]
+                                                                                                                                                        )
+                                                                                                                                                        if al_truthy(xae_check_error(
+                                                                                                                                                            "par-f64-vec-axpy-int",
+                                                                                                                                                            "(f64-vec-axpy 1 (f64-vec-from-list (list (f64 1))) (f64-vec-from-list (list (f64 1))))"
+                                                                                                                                                        ))
+                                                                                                                                                        else None
+                                                                                                                                                    )
+                                                                                                                                                    if al_truthy(xae_check_error("par-f64-vec-scale-int", "(f64-vec-scale (f64-vec-from-list (list (f64 1))) 5)"))
+                                                                                                                                                    else None
+                                                                                                                                                )
+                                                                                                                                                if al_truthy(xae_check_error("par-bigidx-bytes-skip-ws", "(bytes-skip-ws \"hello\" 100000000000000000000)"))
+                                                                                                                                                else None
+                                                                                                                                            )
+                                                                                                                                            if al_truthy(xae_check_error("par-bigidx-bytes-find-byte", "(bytes-find-byte \"hello\" 100000000000000000000 1)"))
+                                                                                                                                            else None
+                                                                                                                                        )
+                                                                                                                                        if al_truthy(xae_check_error("par-bigidx-fx<", "(fx< 0 100000000000000000000)"))
+                                                                                                                                        else None
+                                                                                                                                    )
+                                                                                                                                    if al_truthy(xae_check_eval("par-bigidx-fxshr-literal-neg-masked", "(fxshr -1024 -100000000000000000001)", -1))
+                                                                                                                                    else None
+                                                                                                                                )
+                                                                                                                                if al_truthy(xae_check_eval("par-bigidx-fxshl-literal-masked", "(fxshl 1 100000000000000000003)", 8))
+                                                                                                                                else None
                                                                                                                             )
-                                                                                                                            if al_truthy(xae_check_error(
-                                                                                                                                "par-f64-vec-axpy-int",
-                                                                                                                                "(f64-vec-axpy 1 (f64-vec-from-list (list (f64 1))) (f64-vec-from-list (list (f64 1))))"
-                                                                                                                            ))
+                                                                                                                            if al_truthy(xae_check_error("par-bigidx-fxshl-dynamic", "(let ((n 100000000000000000000)) (fxshl 1 n))"))
                                                                                                                             else None
                                                                                                                         )
-                                                                                                                        if al_truthy(xae_check_error("par-f64-vec-scale-int", "(f64-vec-scale (f64-vec-from-list (list (f64 1))) 5)"))
+                                                                                                                        if al_truthy(xae_check_error("par-bigidx-fx+", "(fx+ 1 100000000000000000000)"))
                                                                                                                         else None
                                                                                                                     )
-                                                                                                                    if al_truthy(xae_check_error("par-bigidx-bytes-skip-ws", "(bytes-skip-ws \"hello\" 100000000000000000000)"))
+                                                                                                                    if al_truthy(xae_check_error("par-bigidx-at", "(at (list 1) 100000000000000000000)"))
                                                                                                                     else None
                                                                                                                 )
-                                                                                                                if al_truthy(xae_check_error("par-bigidx-bytes-find-byte", "(bytes-find-byte \"hello\" 100000000000000000000 1)"))
+                                                                                                                if al_truthy(xae_check_error("par-bigidx-elt", "(elt (list 1) 100000000000000000000)"))
                                                                                                                 else None
                                                                                                             )
-                                                                                                            if al_truthy(xae_check_error("par-bigidx-fx<", "(fx< 0 100000000000000000000)"))
+                                                                                                            if al_truthy(xae_check_error("par-bigidx-string-find", "(string-find \"hello\" \"l\" 100000000000000000000)"))
                                                                                                             else None
                                                                                                         )
-                                                                                                        if al_truthy(xae_check_eval("par-bigidx-fxshr-literal-neg-masked", "(fxshr -1024 -100000000000000000001)", -1))
+                                                                                                        if al_truthy(xae_check_error("par-bigidx-substring", "(substring \"hello\" 100000000000000000000 2)"))
                                                                                                         else None
                                                                                                     )
-                                                                                                    if al_truthy(xae_check_eval("par-bigidx-fxshl-literal-masked", "(fxshl 1 100000000000000000003)", 8))
+                                                                                                    if al_truthy(xae_check_error("par-bigidx-sub", "(sub \"hello\" 0 100000000000000000000)"))
                                                                                                     else None
                                                                                                 )
-                                                                                                if al_truthy(xae_check_error("par-bigidx-fxshl-dynamic", "(let ((n 100000000000000000000)) (fxshl 1 n))"))
+                                                                                                if al_truthy(xae_check_error("par-bigidx-nth", "(nth 100000000000000000000 (list 1 2))"))
                                                                                                 else None
                                                                                             )
-                                                                                            if al_truthy(xae_check_error("par-bigidx-fx+", "(fx+ 1 100000000000000000000)"))
+                                                                                            if al_truthy(xae_check_error("par-df10-slice-eq-nonstring-b", "(slice-eq \"a\" 1)"))
                                                                                             else None
                                                                                         )
-                                                                                        if al_truthy(xae_check_error("par-bigidx-at", "(at (list 1) 100000000000000000000)"))
+                                                                                        if al_truthy(xae_check_error("par-df10-slice-eq-nonstring-a", "(slice-eq 1 \"a\")"))
                                                                                         else None
                                                                                     )
-                                                                                    if al_truthy(xae_check_error("par-bigidx-elt", "(elt (list 1) 100000000000000000000)"))
+                                                                                    if al_truthy(xae_check_error("par-df10-string-join-improper", "(string-join (cons \"a\" 5) \",\")"))
                                                                                     else None
                                                                                 )
-                                                                                if al_truthy(xae_check_error("par-bigidx-string-find", "(string-find \"hello\" \"l\" 100000000000000000000)"))
+                                                                                if al_truthy(xae_check_error("par-df10-string-join-nonlist", "(string-join 5 \",\")"))
                                                                                 else None
                                                                             )
-                                                                            if al_truthy(xae_check_error("par-bigidx-substring", "(substring \"hello\" 100000000000000000000 2)"))
+                                                                            if al_truthy(xae_check_error_msg("r3-adler32-neg-len2", "(adler32-combine 1 1 -1)", "non-negative"))
                                                                             else None
                                                                         )
-                                                                        if al_truthy(xae_check_error("par-bigidx-sub", "(sub \"hello\" 0 100000000000000000000)"))
+                                                                        if al_truthy(xae_check_error_msg("r3-adler32-bad-seed", "(adler32-update 65521 \"\" 0 0)", "non-canonical"))
                                                                         else None
                                                                     )
-                                                                    if al_truthy(xae_check_error("par-bigidx-nth", "(nth 100000000000000000000 (list 1 2))"))
+                                                                    if al_truthy(xae_check_error_msg("r2-crc32-ieee-oob", "(crc32-ieee-str 0 \"abc\" 2 2)", "Index out of bounds"))
                                                                     else None
                                                                 )
-                                                                if al_truthy(xae_check_error("par-df10-slice-eq-nonstring-b", "(slice-eq \"a\" 1)"))
+                                                                if al_truthy(xae_check_eval(
+                                                                    "r3-adler32-combine",
+                                                                    "(adler32-combine (adler32-update 1 \"Wiki\" 0 4) (adler32-update 1 \"pedia\" 0 5) 5)",
+                                                                    300286872
+                                                                ))
                                                                 else None
                                                             )
-                                                            if al_truthy(xae_check_error("par-df10-slice-eq-nonstring-a", "(slice-eq 1 \"a\")"))
+                                                            if al_truthy(xae_check_eval(
+                                                                "r3-adler32-update",
+                                                                "(list (adler32-update 1 \"Wikipedia\" 0 9) (adler32-update 1 (u8-vec-from-list '(87 105 107 105 112 101 100 105 97)) 0 9))",
+                                                                [300286872, 300286872]
+                                                            ))
                                                             else None
                                                         )
-                                                        if al_truthy(xae_check_error("par-df10-string-join-improper", "(string-join (cons \"a\" 5) \",\")"))
+                                                        if al_truthy(xae_check_eval(
+                                                            "r2-crc32-ieee-u8",
+                                                            "(crc32-ieee-u8-vec 0 (u8-vec-from-list '(49 50 51 52 53 54 55 56 57)) 0 9)",
+                                                            3421780262
+                                                        ))
                                                         else None
                                                     )
-                                                    if al_truthy(xae_check_error("par-df10-string-join-nonlist", "(string-join 5 \",\")"))
+                                                    if al_truthy(xae_check_eval("r2-crc32-ieee-str", "(crc32-ieee-str 0 \"123456789\" 0 9)", 3421780262))
                                                     else None
                                                 )
                                                 if al_truthy(xae_check_error_msg("w3-xxh64-low-oob", "(bytes-xxh64-low \"abc\" 2 1 0)", "Index out of bounds"))

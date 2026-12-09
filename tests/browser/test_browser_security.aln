@@ -62,6 +62,9 @@
 (import browser.web_media :as wm)
 (import browser.web_v10 :as w10)
 (import browser.js_dom_v10 :as jd10)
+(import browser.storage_wal :as swal)
+(import browser.web_grid_table :as wgt)
+(import browser.js_dom_v11 :as jd11)
 (import os_ui_access :as ui)
 (import browser.paint_fx :as pfx)
 (import browser.devtools :as dt)
@@ -4313,6 +4316,369 @@ endstream endobj
                    "v10-r6-pure-alien-flac-decode-and-fail-closed" p)))
     p))
 
+;; Flip one byte at index idx of byte string s to simulate storage corruption.
+(def- v11-flip-byte ((s str) (idx i64)) -> str
+  (let* ((b (byte s idx))
+         (nb (fxxor b 1)))
+    (cat (sub s 0 idx) (bytes-byte nb) (sub s (fx+ idx 1) (len s)))))
+
+;; Build a CSS custom-property chain of depth n (--v0 -> var(--v1) -> ... -> 16px).
+(def- v11-var-chain ((i i64) (n i64) (acc (map str str))) -> (map str str)
+  (if (fx>= i n)
+    (put acc (cat "--v" (str n)) "16px")
+    (v11-var-chain (fx+ i 1) n (put acc (cat "--v" (str i)) (cat "var(--v" (str (fx+ i 1)) ")")))))
+
+;; Look up a WebControl by id in cs, returning nil when absent.
+(def- v11-find-ctl ((cs (vec we/WebControl)) (i i64) (n i64) (cid str)) -> (? we/WebControl)
+  (cond
+    ((fx>= i n) nil)
+    ((equal (we/webcontrol-id (at cs i)) cid) (at cs i))
+    (t (v11-find-ctl cs (fx+ i 1) n cid))))
+
+;; Check whether any VNode in a subtree carries a string property containing needle.
+(def- v11-vnode-has-str? ((vn tui/VNode) (needle str)) -> bool
+  (or (v11-props-has-str? (tui/vnode-props-str vn) needle)
+      (v11-vnodes-has-str? (tui/vnode-children vn) needle)))
+
+;; Check whether any PropStr value in ps contains needle.
+(def- v11-props-has-str? ((ps (list tui/PropStr)) (needle str)) -> bool
+  (cond
+    ((null ps) nil)
+    ((>= (string-find (tui/propstr-val (car ps)) needle 0) 0) t)
+    (t (v11-props-has-str? (cdr ps) needle))))
+
+;; Check whether any child VNode in cs contains needle.
+(def- v11-vnodes-has-str? ((cs (list tui/VNode)) (needle str)) -> bool
+  (cond
+    ((null cs) nil)
+    ((v11-vnode-has-str? (car cs) needle) t)
+    (t (v11-vnodes-has-str? (cdr cs) needle))))
+
+;; Round-trip a populated BrowserStorage through ADML v1 WAL export and import.
+(def- v11-wal-storage-rt? ((salt str)) -> bool
+  (let* ((orig (u/make-origin 1 "https" "wal.example.com" 443 nil))
+         (st0 (match (bstor/storage-kv-set (bstor/storage-new) orig orig (lim/CAP-STORAGE) 65536 "k" "val11")
+                ((res/Ok s1) (match (bstor/storage-bookmark-add s1 "https://wal.example.com/" "WalSite" "default" 0)
+                               ((res/Ok s2) (match (bstor/storage-history-record s2 "https://wal.example.com/p" "Page" 0)
+                                              ((res/Ok s3) s3) ((res/Err _) s2)))
+                               ((res/Err _) s1)))
+                ((res/Err _) (bstor/storage-new)))))
+    (match (bstor/storage-export-wal st0 salt)
+      ((res/Ok wb)
+       (match (bstor/storage-import-wal wb salt)
+         ((res/Ok st1)
+          (and (match (bstor/storage-kv-get st1 orig orig (lim/CAP-STORAGE) "k")
+                 ((res/Ok v) (equal v "val11")) ((res/Err _) nil))
+               (= (len (bstor/browserstorage-bookmarks st1)) 1)
+               (= (len (bstor/browserstorage-history st1)) 1)))
+         ((res/Err _) nil)))
+      ((res/Err _) nil))))
+
+;; Group 21a: V11 ADML v1 WAL & Storage (10 checks) + Real-Web CSS var/calc/Grid/Table/Fixed/Controls/Reader (14 checks).
+(def test-group21a-v11-wal-net-css ((p i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         (salt "ABV11SLT")
+         ;; 1. ADML v1 WAL round-trip encode/decode bookmarks + history + kv + perms
+         (w0 (swal/make-browserwalstate
+               (list (cons "https://alien.dev/" "Alien"))
+               (list (cons "https://docs.alien.dev/" "Docs"))
+               (list (cons "https://alien.dev" (cons "theme" "dark")))
+               (list (cons "https://alien.dev" "storage=allow"))
+               0))
+         (wal-raw (match (swal/browser-wal-encode w0 salt) ((res/Ok b) b) ((res/Err _) "")))
+         (p (check (match (swal/browser-wal-decode wal-raw salt)
+                     ((res/Ok w1)
+                      (and (equal (swal/browserwalstate-bookmarks w1) (swal/browserwalstate-bookmarks w0))
+                           (equal (swal/browserwalstate-history w1) (swal/browserwalstate-history w0))
+                           (equal (swal/browserwalstate-kv w1) (swal/browserwalstate-kv w0))
+                           (equal (swal/browserwalstate-perms w1) (swal/browserwalstate-perms w0))
+                           (= (swal/browserwalstate-last-lsn w1) 4)))
+                     ((res/Err _) nil))
+                   "v11-wal-roundtrip-all" p))
+         ;; 2. 1-byte bit-flip corruption rejected
+         (p (check (is-err? (swal/browser-wal-decode (v11-flip-byte wal-raw (- (len wal-raw) 5)) salt))
+                   "v11-wal-bitflip-rejected" p))
+         ;; 3. Truncated frame rejected
+         (p (check (is-err? (swal/browser-wal-decode (sub wal-raw 0 (- (len wal-raw) 3)) salt))
+                   "v11-wal-truncated-rejected" p))
+         ;; 4. Salt mismatch rejected
+         (p (check (is-err? (swal/browser-wal-decode wal-raw "WRONGSAL"))
+                   "v11-wal-salt-mismatch-rejected" p))
+         ;; 5. Trailing garbage rejected
+         (p (check (is-err? (swal/browser-wal-decode (cat wal-raw "TRAIL") salt))
+                   "v11-wal-trailing-garbage-rejected" p))
+         ;; 6. >2 MiB oversize rejected
+         (big-wal (cat (v10-make-big-str 21 "A") "X"))
+         (p (check (is-err? (swal/browser-wal-decode big-wal salt))
+                   "v11-wal-oversize-2mib-rejected" p))
+         ;; 7. >4096 B string rejected
+         (big-s (cat (v10-make-big-str 12 "x") "y"))
+         (p (check (is-err? (swal/browser-wal-append-bookmark (swal/browser-wal-empty) "https://a.dev" big-s))
+                   "v11-wal-str-over-4096-rejected" p))
+         ;; 8. browser-wal-clear-origin-kv isolation
+         (w-kv (match (swal/browser-wal-set-kv (swal/browser-wal-empty) "https://a.example" "k1" "v1")
+                 ((res/Ok s1) (match (swal/browser-wal-set-kv s1 "https://b.example" "k2" "v2")
+                                ((res/Ok s2) s2) ((res/Err _) s1)))
+                 ((res/Err _) (swal/browser-wal-empty))))
+         (w-clr (swal/browser-wal-clear-origin-kv w-kv "https://a.example"))
+         (p (check (and (= (len (swal/browserwalstate-kv w-clr)) 1)
+                        (equal (car (car (swal/browserwalstate-kv w-clr))) "https://b.example"))
+                   "v11-wal-clear-origin-kv-isolated" p))
+         ;; 9. storage-export-wal -> storage-import-wal round-trip
+         (p (check (v11-wal-storage-rt? salt) "v11-storage-export-import-wal-roundtrip" p))
+         ;; 10. browser-wal-to-json JSON escaping
+         (w-esc (match (swal/browser-wal-append-bookmark (swal/browser-wal-empty) "https://esc.dev/" "a\"b\\c\nd\te")
+                  ((res/Ok s1) s1) ((res/Err _) (swal/browser-wal-empty))))
+         (j-esc (swal/browser-wal-to-json w-esc))
+         (p (check (and (>= (string-find j-esc "\\\"" 0) 0)
+                        (>= (string-find j-esc "\\\\" 0) 0)
+                        (>= (string-find j-esc "\\n" 0) 0)
+                        (>= (string-find j-esc "\\t" 0) 0)
+                        (json-valid? j-esc))
+                   "v11-wal-to-json-escaping" p))
+         ;; 11. css-var-resolve normal + fallback
+         (vmap (put (map) "--bg" "#0d1117"))
+         (p (check (and (equal (wgt/css-var-resolve "var(--bg)" vmap) "#0d1117")
+                        (equal (wgt/css-var-resolve "var(--missing, #ffffff)" vmap) "#ffffff"))
+                   "v11-css-var-resolve-normal-and-fallback" p))
+         ;; 12. Direct self-cycle fails closed to ""
+         (p (check (equal (wgt/css-var-resolve "var(--a)" (put (map) "--a" "var(--a)")) "")
+                   "v11-css-var-direct-self-cycle-fail-closed" p))
+         ;; 13. Mutual cycle, 4x DAG bomb, huge fr clamp, and password focus redaction all fail closed cleanly
+         (dag-v (map "--v0" "aaaaaaaaaaaaaaaa" "--v1" "var(--v0) var(--v0) var(--v0) var(--v0)"
+                     "--v2" "var(--v1) var(--v1) var(--v1) var(--v1)" "--v3" "var(--v2) var(--v2) var(--v2) var(--v2)"
+                     "--v4" "var(--v3) var(--v3) var(--v3) var(--v3)" "--v5" "var(--v4) var(--v4) var(--v4) var(--v4)"
+                     "--v6" "var(--v5) var(--v5) var(--v5) var(--v5)"))
+         (pg-pwd (we/web-load-page-v9 "https://example.com/pwd"
+                   "<form><input type=\"password\" id=\"pw\" name=\"pw\" value=\"s3cr3t!\"></form>"
+                   "" (map) (map "pw" "s3cr3t!") "" 800 600 nil nil nil nil nil nil nil lims))
+         (fpwd (we/web-focus-next-control-json pg-pwd "" "Tab"))
+         (p (check (and (equal (wgt/css-var-resolve "var(--a)" (put (put (map) "--a" "var(--b)") "--b" "var(--a)")) "")
+                        (equal (wgt/css-var-resolve "var(--v6)" dag-v) "")
+                        (>= (len (wgt/grid-parse-template "999999999999999999999fr" (map) 16 800)) 1)
+                        (>= (string-find fpwd "\"kind\":\"password\"" 0) 0)
+                        (< (string-find fpwd "s3cr3t!" 0) 0))
+                   "v11-css-var-mutual-cycle-fail-closed" p))
+         ;; 14. Depth > 16 fails closed to ""
+         (p (check (equal (wgt/css-var-resolve "var(--v0)" (v11-var-chain 0 18 (map))) "")
+                   "v11-css-var-depth-gt-16-fail-closed" p))
+         ;; 15. css-calc-eval arithmetic + div-by-zero fail-closed to 0
+         (p (check (and (= (wgt/css-calc-eval "calc(100% - 20px)" 16 400 16) 380)
+                        (= (wgt/css-calc-eval "calc(2rem + 8px)" 16 400 16) 40)
+                        (= (wgt/css-calc-eval "calc(100px / 0)" 16 400 16) 0))
+                   "v11-css-calc-arith-and-div0-fail-closed" p))
+         ;; 16. CSS Grid repeat(3, 1fr) layout
+         (g3 (wgt/grid-resolve-tracks (wgt/grid-parse-template "repeat(3, 1fr)" (map) 16 320) 320 10))
+         (p (check (and (= (len g3) 3) (= (at g3 0) 100) (= (at g3 1) 100) (= (at g3 2) 100))
+                   "v11-css-grid-repeat-3-1fr" p))
+         ;; 17. Degenerate repeat(999999, 1fr) clamped safely <= 64
+         (gbig (wgt/grid-parse-template "repeat(999999, 1fr)" (map) 16 640))
+         (p (check (and (> (len gbig) 0) (<= (len gbig) 64))
+                   "v11-css-grid-repeat-999999-clamped" p))
+         ;; 18. <table> colspan/rowspan parsing & slot assignment
+         (td23 (lh/make-legacynode "td" (put (put (map) "colspan" "2") "rowspan" "3") "" nil 0))
+         (slots (wgt/table-assign-row-slots (list (cons 2 3) (cons 1 1)) (map)))
+         (p (check (and (= (wgt/table-cell-colspan td23) 2)
+                        (= (wgt/table-cell-rowspan td23) 3)
+                        (= (len (car slots)) 2))
+                   "v11-table-colspan-rowspan-layout" p))
+         ;; 19. Huge colspan="99999" / rowspan="99999" clamped <= 32
+         (td99 (lh/make-legacynode "td" (put (put (map) "colspan" "99999") "rowspan" "99999") "" nil 0))
+         (p (check (and (= (wgt/table-cell-colspan td99) 32) (= (wgt/table-cell-rowspan td99) 32))
+                   "v11-table-huge-colspan-clamped-32" p))
+         ;; 20. position: fixed + z-index page load & paint clean
+         (fx-html "<!doctype html><html><head><title>Fix</title><style>.bar{position:fixed;top:0;left:0;z-index:50;background:#112233;color:#fff;padding:8px}</style></head><body><div class=\"bar\">Fixed Nav</div><p>Body text</p></body></html>")
+         (pg-fx (we/web-load-page "https://fix.example.com/" fx-html 320 180 nil nil nil nil nil nil nil lims))
+         (px-fx (we/web-paint-page! (r/buf-make 320 180) 320 180 16 0 pg-fx nil nil nil nil nil nil))
+         (p (check (and (> (len (we/webpage-boxes pg-fx)) 0) (= (len px-fx) (* (* 320 180) 4)))
+                   "v11-position-fixed-zindex-load-paint" p))
+         ;; 21. Checkbox click toggle
+         (ctl-html "<!doctype html><html><body><form><input id=\"cb1\" type=\"checkbox\"><input id=\"r1\" type=\"radio\" name=\"grp\" value=\"a\"><input id=\"r2\" type=\"radio\" name=\"grp\" value=\"b\"></form></body></html>")
+         (pg-c0 (we/web-load-page "https://ctl.example.com/" ctl-html 320 180 nil nil nil nil nil nil nil lims))
+         (cb0 (v11-find-ctl (we/webpage-controls pg-c0) 0 (len (we/webpage-controls pg-c0)) "cb1"))
+         (ck-cb (if (null cb0) (vec pg-c0 "" "" nil)
+                  (we/web-click-page pg-c0 (+ (we/webcontrol-x cb0) 4) (+ (we/webcontrol-y cb0) 4) 0 nil nil nil nil nil nil lims)))
+         (cb1 (v11-find-ctl (we/webpage-controls (at ck-cb 0)) 0 (len (we/webpage-controls (at ck-cb 0))) "cb1"))
+         (p (check (and (not (null cb0)) (at ck-cb 3) (not (null cb1)) (not (equal (we/webcontrol-value cb0) (we/webcontrol-value cb1))))
+                   "v11-checkbox-click-toggle" p))
+         ;; 22. Radio click toggle
+         (rd0 (v11-find-ctl (we/webpage-controls pg-c0) 0 (len (we/webpage-controls pg-c0)) "r2"))
+         (ck-rd (if (null rd0) (vec pg-c0 "" "" nil)
+                  (we/web-click-page pg-c0 (+ (we/webcontrol-x rd0) 4) (+ (we/webcontrol-y rd0) 4) 0 nil nil nil nil nil nil lims)))
+         (rd1 (v11-find-ctl (we/webpage-controls (at ck-rd 0)) 0 (len (we/webpage-controls (at ck-rd 0))) "r2"))
+         (p (check (and (not (null rd0)) (at ck-rd 3) (not (null rd1)) (not (equal (we/webcontrol-value rd0) (we/webcontrol-value rd1))))
+                   "v11-radio-click-toggle" p))
+         ;; 23. Keyboard web-focus-next-control-json Tab / Shift+Tab cycling
+         (ft1 (we/web-focus-next-control-json pg-c0 "" "Tab"))
+         (ft2 (we/web-focus-next-control-json pg-c0 "cb1" "Tab"))
+         (ft3 (we/web-focus-next-control-json pg-c0 "cb1" "Shift+Tab"))
+         (p (check (and (>= (string-find ft1 "\"ctl\":\"cb1\"" 0) 0)
+                        (>= (string-find ft2 "\"ctl\":\"r1\"" 0) 0)
+                        (>= (string-find ft3 "\"ctl\":\"r2\"" 0) 0))
+                   "v11-keyboard-focus-next-control-tab-shifttab" p))
+         ;; 24. web-reader-mode-json extracts title/words/HTML cleanly and strips <script>
+         (rd-html "<!doctype html><html><head><title>V11 Essay</title></head><body><article><h1>V11 Essay</h1><p>Verified pure browser architecture for the modern web.</p><script>alert(1)</script></article></body></html>")
+         (pg-rd (we/web-load-page "https://read.example.com/" rd-html 640 360 nil nil nil nil nil nil nil lims))
+         (rj (w10/web-reader-mode-json pg-rd nil lims))
+         (p (check (and (>= (string-find rj "\"ok\":true" 0) 0)
+                        (>= (string-find rj "V11 Essay" 0) 0)
+                        (>= (string-find rj "\"word_count\":" 0) 0)
+                        (>= (string-find rj "\"html\":" 0) 0)
+                        (< (string-find rj "<script" 0) 0)
+                        (< (string-find rj "alert(1)" 0) 0))
+                   "v11-reader-mode-extract-and-strip-script" p)))
+    p))
+
+;; Group 21b: Sandboxed JS-DOM V11 (12 checks) + AlienTouch Wave 14C/14D (4 checks) + AlienOS afs-2 & Lean V11 (10 checks).
+(def test-group21b-v11-dom-touch-lean ((p i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         (nd0 (jd11/make-jsdomnode "box" "div" "hi" (put (map) "class" "base") nil))
+         (r0 (js/js-realm-with-origin (js/js-realm-new-web (put (map) "box" nd0)) "https://app.example.com/"))
+         ;; 1. classList.add/remove/toggle/contains
+         (cl-src "var e=document.getElementById('box'); e.classList.add('hi'); var c1=e.classList.contains('hi'); e.classList.toggle('hi'); var c2=e.classList.contains('hi'); e.classList.remove('base'); c1 && !c2;")
+         (p (check (match (js/js-exec-source cl-src r0 lims)
+                     ((res/Ok pr)
+                      (and (equal (js/js-val-to-str (car pr)) "true")
+                           (equal (get-or (jd11/jsdomnode-attrs (get (js/jsrealm-dom (cdr pr)) "box")) "class" "x") "")))
+                     ((res/Err _) nil))
+                   "v11-js-classlist-add-remove-toggle-contains" p))
+         ;; 2. dataset data-user-id <-> userId
+         (ds-src "var e=document.getElementById('box'); e.dataset.userId='42'; e.dataset.userId;")
+         (p (check (and (equal (jd11/dataset-prop-to-attr "userId") "data-user-id")
+                        (equal (jd11/dataset-attr-to-prop "data-user-id") "userId")
+                        (match (js/js-exec-source ds-src r0 lims)
+                          ((res/Ok pr)
+                           (and (equal (js/js-val-to-str (car pr)) "42")
+                                (equal (get-or (jd11/jsdomnode-attrs (get (js/jsrealm-dom (cdr pr)) "box")) "data-user-id" "") "42")))
+                          ((res/Err _) nil)))
+                   "v11-js-dataset-camel-kebab" p))
+         ;; 3. document.createElement + appendChild / removeChild
+         (ce-src "var p=document.getElementById('box'); var c=document.createElement('span'); p.appendChild(c); var n1=1; p.removeChild(c); n1;")
+         (p (check (match (js/js-exec-source ce-src r0 lims)
+                     ((res/Ok pr) (null (jd11/jsdomnode-children (get (js/jsrealm-dom (cdr pr)) "box"))))
+                     ((res/Err _) nil))
+                   "v11-js-createelement-append-remove" p))
+         ;; 4. Active-tag creation blocked (<script>, <iframe>, <object>, <embed>)
+         (p (check (and (is-err? (jd11/dom-create-tag-allowed? "script"))
+                        (is-err? (jd11/dom-create-tag-allowed? "iframe"))
+                        (is-err? (jd11/dom-create-tag-allowed? "object"))
+                        (is-err? (jd11/dom-create-tag-allowed? "embed"))
+                        (is-err? (js/js-exec-source "document.createElement('script');" r0 lims)))
+                   "v11-js-createelement-block-active-tags" p))
+         ;; 5. setTimeout deterministic delay ordering
+         (tm-src "setTimeout(function(){ console.log('B'); }, 20); setTimeout(function(){ console.log('A'); }, 5);")
+         (p (check (match (js/js-exec-source tm-src r0 lims)
+                     ((res/Ok pr) (equal (js/jsrealm-logs (cdr pr)) (list "A" "B")))
+                     ((res/Err _) nil))
+                   "v11-js-settimeout-deterministic-order" p))
+         ;; 6. setTimeout 32-timer cap fail-closed
+         (tm33 "for (var i=0; i<33; i=i+1) { setTimeout(function(){}, 1); }")
+         ;; 8b. StepFatal zero-fuel-refund in setTimeout + forgiving multi-listener deferred flush & error penalty
+         (tfat-ok (match (js/js-exec-source "setTimeout(function(){ var o = {}; var k = \"__pro\" + \"to__\"; var x = o[k]; }, 0);" (js/js-realm-new (map)) lims)
+                    ((res/Err _) t) ((res/Ok _) nil)))
+         (btn-dom (map "b1" (js/make-jsdomnode "b1" "button" "" (map) nil) "b2" (js/make-jsdomnode "b2" "button" "" (map) nil)))
+         (r-ev0 (js/js-add-listener (js/js-add-listener (js/js-realm-new btn-dom) "b1" "click" "setTimeout(function(){ console.log(\"timer\"); }, 0);")
+                                    "b1" "click" "console.log(\"listener\");"))
+         (r-ev1 (at (jc/js-dispatch-forgiving r-ev0 "b1" "click" lims) 0))
+         (ev-logs (js/jsrealm-logs r-ev1))
+         (ev-order-ok (and (= (len ev-logs) 2) (equal (car ev-logs) "listener") (equal (car (cdr ev-logs)) "timer")))
+         (r-fe0 (js/js-add-listener (js/js-realm-new btn-dom) "b2" "click" "setTimeout(function(){ var o = {}; var k = \"__pro\" + \"to__\"; var z = o[k]; }, 0);"))
+         (r-fe1 (at (jc/js-dispatch-forgiving r-fe0 "b2" "click" lims) 0))
+         (r-inf0 (js/js-add-listener (js/js-add-listener (js/js-realm-new btn-dom) "b1" "click" "while (true) {}")
+                                     "b1" "click" "console.log(\"second-ran\");"))
+         (r-inf1 (at (jc/js-dispatch-forgiving r-inf0 "b1" "click" lims) 0))
+         (inf-ok (and (>= (js/jsrealm-fuel-used r-inf1) (lim/browserlimits-max-vm-fuel lims))
+                      (null (js/jsrealm-logs r-inf1))))
+         (fe-pen-ok (and inf-ok (>= (js/jsrealm-fuel-used r-fe1) (lim/browserlimits-max-vm-fuel lims))
+                         (match (get-or (js/jsrealm-vars r-fe1) " timers" (js/JArr (vec))) ((js/JArr xs) (= (len xs) 0)) (_ nil))))
+         (p (check (and tfat-ok ev-order-ok fe-pen-ok (is-err? (js/js-exec-source tm33 r0 lims))) "v11-js-settimeout-32-cap-fail-closed" p))
+         ;; 7. setTimeout string-eval ignored/safe
+         (p (check (match (js/js-exec-source "setTimeout('console.log(999)', 1);" r0 lims)
+                     ((res/Ok pr) (null (js/jsrealm-logs (cdr pr))))
+                     ((res/Err _) nil))
+                   "v11-js-settimeout-string-eval-safe" p))
+         ;; 8. dom-plan-fetch-json allows public HTTPS GET
+         (fp-ok (jd11/dom-plan-fetch-json "https://app.example.com/" "https://api.example.com/v1" "GET"))
+         (p (check (and (>= (string-find fp-ok "\"ok\":true" 0) 0) (>= (string-find fp-ok "\"allowed\":true" 0) 0))
+                   "v11-js-fetch-plan-allow-https-get" p))
+         ;; 9. dom-plan-fetch-json denies http://
+         (p (check (>= (string-find (jd11/dom-plan-fetch-json "https://app.example.com/" "http://api.example.com/v1" "GET") "\"allowed\":false" 0) 0)
+                   "v11-js-fetch-plan-deny-http" p))
+         ;; 10. dom-plan-fetch-json denies 169.254.169.254 & 127.0.0.1 SSRF
+         (p (check (and (>= (string-find (jd11/dom-plan-fetch-json "https://app.example.com/" "https://169.254.169.254/latest/meta-data/" "GET") "\"allowed\":false" 0) 0)
+                        (>= (string-find (jd11/dom-plan-fetch-json "https://app.example.com/" "https://127.0.0.1/admin" "GET") "\"allowed\":false" 0) 0))
+                   "v11-js-fetch-plan-deny-ssrf" p))
+         ;; 11. dom-plan-fetch-json denies POST
+         (p (check (>= (string-find (jd11/dom-plan-fetch-json "https://app.example.com/" "https://api.example.com/v1" "POST") "\"allowed\":false" 0) 0)
+                   "v11-js-fetch-plan-deny-post" p))
+         ;; 12. dom-plan-fetch-json denies javascript:
+         (p (check (>= (string-find (jd11/dom-plan-fetch-json "https://app.example.com/" "javascript:alert(1)" "GET") "\"allowed\":false" 0) 0)
+                   "v11-js-fetch-plan-deny-javascript" p))
+         ;; 13. AlienTouch V11 LTR + RTL rendering
+         (sh0 (sh/shell-new 640 480 nil (sv/audit-default-policy)))
+         (sh1 (match (sh/shell-step sh0 (sh/EvTabNew "Docs")) ((res/Ok s) s) ((res/Err _) sh0)))
+         (vn-ltr (tb/browser-shell-to-touch-vnode-v11 sh1 nil nil nil "" "" ""))
+         (vn-rtl (tb/browser-shell-to-touch-vnode-v11 sh1 t t t "" "" ""))
+         (p (check (and (v11-vnode-has-str? vn-ltr "Dir: LTR") (v11-vnode-has-str? vn-rtl "Dir: RTL"))
+                   "v11-touch-vnode-v11-ltr-rtl" p))
+         ;; 14. touch-browser-a11y-audit (lint-a11y = 0 issues, focus-order >= 2)
+         (aud11 (tb/touch-browser-a11y-audit vn-ltr))
+         (p (check (and (tb/toucha11yaudit-ok aud11)
+                        (null (tb/toucha11yaudit-issues aud11))
+                        (>= (len (tb/toucha11yaudit-focus-order aud11)) 2))
+                   "v11-touch-a11y-audit-clean" p))
+         ;; 15. touch-wal-bookmarks-encode -> touch-wal-bookmarks-summary round-trip
+         (twal (match (tb/touch-wal-bookmarks-encode (list "https://alien.dev" "https://docs.alien.dev"))
+                 ((res/Ok b) b) ((res/Err _) "")))
+         (tsum (tb/touch-wal-bookmarks-summary twal))
+         (p (check (and (>= (string-find tsum "Bookmarks: 2" 0) 0) (>= (string-find tsum "LSN 2" 0) 0))
+                   "v11-touch-wal-bookmarks-roundtrip" p))
+         ;; 16. touch-wal-bookmarks-summary corruption fail-closed (header & tail corruption both -> WAL err)
+         (p (check (and (>= (string-find (tb/touch-wal-bookmarks-summary (v11-flip-byte twal 0)) "WAL err" 0) 0)
+                        (>= (string-find (tb/touch-wal-bookmarks-summary (v11-flip-byte twal (- (len twal) 3))) "WAL err" 0) 0))
+                   "v11-touch-wal-bookmarks-tamper-fail-closed" p))
+         ;; 17-19. AlienOS afs-2 storage Space confinement
+         (p (check (and (ob/os-browser-afs2-space-ok 5 t 16777216 4096) (ob/os-browser-afs2-space-ok 5 t 1024 16))
+                   "v11-os-afs2-allow-dom5-encrypted" p))
+         (p (check (and (not (ob/os-browser-afs2-space-ok 4 t 1024 16)) (not (ob/os-browser-afs2-space-ok 5 nil 1024 16)))
+                   "v11-os-afs2-deny-non-dom5-or-unencrypted" p))
+         (p (check (and (not (ob/os-browser-afs2-space-ok 5 t 16777217 16))
+                        (not (ob/os-browser-afs2-space-ok 5 t 0 16))
+                        (not (ob/os-browser-afs2-space-ok 5 t 1024 4097))
+                        (not (ob/os-browser-afs2-space-ok 5 t 1024 0)))
+                   "v11-os-afs2-deny-oversize-or-too-many-objs" p))
+         ;; 20-21. Lean V11 sec-wal-budget-ok boundary & overflow
+         (p (check (and (= (vs/sec-wal-budget-ok 0 0 2097152 4096) 1) (= (vs/sec-wal-budget-ok 2097152 4096 2097152 4096) 1))
+                   "v11-lean-wal-budget-boundary" p))
+         (p (check (and (= (vs/sec-wal-budget-ok 2097153 1 2097152 4096) 0)
+                        (= (vs/sec-wal-budget-ok 100 4097 2097152 4096) 0)
+                        (= (vs/sec-wal-budget-ok -1 0 2097152 4096) 0)
+                        (= (vs/sec-wal-budget-ok 100 1 2097153 4096) 0))
+                   "v11-lean-wal-budget-overflow" p))
+         ;; 22-23. Lean V11 sec-css-var-depth-ok allow 16 / deny 17 / deny visited
+         (p (check (and (= (vs/sec-css-var-depth-ok 0 16 0) 1) (= (vs/sec-css-var-depth-ok 16 16 0) 1))
+                   "v11-lean-css-var-depth-allow-16" p))
+         (p (check (and (= (vs/sec-css-var-depth-ok 17 16 0) 0)
+                        (= (vs/sec-css-var-depth-ok 3 16 1) 0)
+                        (= (vs/sec-css-var-depth-ok 1 17 0) 0))
+                   "v11-lean-css-var-depth-deny-17-and-visited" p))
+         ;; 24-25. Lean V11 sec-timer-queue-ok allow 31 / deny 32 / 0-fuel / neg-delay
+         (p (check (and (= (vs/sec-timer-queue-ok 0 32 0 100) 1) (= (vs/sec-timer-queue-ok 31 32 60000 1) 1))
+                   "v11-lean-timer-queue-allow-31" p))
+         (p (check (and (= (vs/sec-timer-queue-ok 32 32 10 100) 0)
+                        (= (vs/sec-timer-queue-ok 0 32 10 0) 0)
+                        (= (vs/sec-timer-queue-ok 0 32 -1 100) 0)
+                        (= (vs/sec-timer-queue-ok 0 32 60001 100) 0))
+                   "v11-lean-timer-queue-deny-32-fuel0-negdelay" p))
+         ;; 26. Lean V11 sec-fetch-cap-ok allow HTTPS+public+GET+CORS vs HTTP/SSRF/POST/no-CORS deny
+         (p (check (and (= (vs/sec-fetch-cap-ok 1 1 1 1) 1)
+                        (= (vs/sec-fetch-cap-ok 2 1 1 1) 0)
+                        (= (vs/sec-fetch-cap-ok 1 0 1 1) 0)
+                        (= (vs/sec-fetch-cap-ok 1 1 0 1) 0)
+                        (= (vs/sec-fetch-cap-ok 1 1 1 0) 0))
+                   "v11-lean-fetch-cap-allow-vs-deny" p)))
+    p))
+
 (def main () -> i64 (!io !fs-ro !try)
   (let* ((p0 0)
          (p1 (test-group1-url p0))
@@ -4347,7 +4713,9 @@ endstream endobj
          (p30 (test-group18l-blit2d-regressions p29))
          (p31 (test-group19-v9-integration p30))
          (p32 (test-group20a-v10-zstd-os p31))
-         (p33 (test-group20b-v10-media-dom p32)))
-    (if (< p33 0)
+         (p33 (test-group20b-v10-media-dom p32))
+         (p34 (test-group21a-v11-wal-net-css p33))
+         (p35 (test-group21b-v11-dom-touch-lean p34)))
+    (if (< p35 0)
       (error "FAIL: test_browser_security failed")
-      (progn (print (cat "[PASS] test_browser_security: " (str p33) "/" (str p33) " security assertions PASSED\n")) 0))))
+      (progn (print (cat "[PASS] test_browser_security: " (str p35) "/" (str p35) " security assertions PASSED\n")) 0))))

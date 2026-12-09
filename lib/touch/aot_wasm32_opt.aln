@@ -64,6 +64,15 @@
            (_ orig)))
         (t orig))))
 
+  ;; Fold zero-work total string ops on constant string literals.
+  (def- fold-strop ((op str) (es (list fe/MirExpr))) -> fe/MirExpr
+    (let ((orig (fe/MEStrOp op es)))
+      (if (and (equal op "byte-len") (= (len es) 1))
+        (match (car es)
+          ((fe/MEStr s) (in-range (len s) orig))
+          (_ orig))
+        orig)))
+
   ;; Short-circuit compile-time constant boolean prefixes in non-metered (and ...) / (or ...).
   (def- fold-and ((es (list fe/MirExpr))) -> fe/MirExpr
     (cond
@@ -85,15 +94,9 @@
            ((fe/MEInt v) (fe/MEInt v))
            (_ (fe/MEOr es))))))
 
-  ;; Fold (case <const-int> ...) directly to its matching arm body.
+  ;; Check membership of an integer key in a case-arm key list.
   (def- list-has-int? ((ks (list i64)) (v i64)) -> bool
     (cond ((null ks) nil) ((= (car ks) v) t) (t (list-has-int? (cdr ks) v))))
-
-  (def- fold-case-const ((v i64) (arms (list fe/MirCaseArm)) (def-e fe/MirExpr)) -> fe/MirExpr
-    (cond
-      ((null arms) (fold-expr def-e))
-      ((list-has-int? (fe/mircasearm-keys (car arms)) v) (fold-expr (fe/mircasearm-body (car arms))))
-      (t (fold-case-const v (cdr arms) def-e))))
 
   ;; Bound operands before multiplying in the host's fixnum representation.
   (def- small? ((v i64)) -> bool (and (>= v -536870912) (<= v 536870912)))
@@ -109,62 +112,99 @@
         ((fe/MEInt a) (match r ((fe/MEInt b) (fold-int op a b orig)) (_ orig)))
         (_ orig))))
 
-  ;; Rebuild argument lists after recursively simplifying each expression.
-  (def- fold-list ((xs (list fe/MirExpr)) (acc (list fe/MirExpr))) -> (list fe/MirExpr)
-    (if (null xs) (reverse acc) (fold-list (cdr xs) (cons (fold-expr (car xs)) acc))))
+  ;; Propagate pure, zero-work immediate let-bindings (int/bool/nil) while respecting shadowing.
+  (def- map-drop-names ((cenv (map str fe/MirExpr)) (names (list str))) -> (map str fe/MirExpr)
+    (if (null names) cenv (map-drop-names (del cenv (car names)) (cdr names))))
 
-  ;; Rebuild sequential binding initializers without changing evaluation order.
-  (def- fold-binds ((xs (list fe/MirBind)) (acc (list fe/MirBind))) -> (list fe/MirBind)
-    (if (null xs) (reverse acc)
-      (let* ((b (car xs)) (next (fe/make-mirbind (fe/mirbind-name b) (fold-expr (fe/mirbind-val b)))))
-        (fold-binds (cdr xs) (cons next acc)))))
+  (def- fold-list-env ((xs (list fe/MirExpr)) (cenv (map str fe/MirExpr)) (acc (list fe/MirExpr))) -> (list fe/MirExpr)
+    (if (null xs) (reverse acc) (fold-list-env (cdr xs) cenv (cons (fold-env (car xs) cenv) acc))))
 
-  ;; Fold case arm bodies while leaving keys and dispatch unchanged.
-  (def- fold-cases ((xs (list fe/MirCaseArm)) (acc (list fe/MirCaseArm))) -> (list fe/MirCaseArm)
+  (def- fold-cases-env ((xs (list fe/MirCaseArm)) (cenv (map str fe/MirExpr)) (acc (list fe/MirCaseArm))) -> (list fe/MirCaseArm)
     (if (null xs) (reverse acc)
-      (let* ((a (car xs)) (next (fe/make-mircasearm (fe/mircasearm-keys a) (fold-expr (fe/mircasearm-body a)))))
-        (fold-cases (cdr xs) (cons next acc)))))
+      (let* ((a (car xs)) (next (fe/make-mircasearm (fe/mircasearm-keys a) (fold-env (fe/mircasearm-body a) cenv))))
+        (fold-cases-env (cdr xs) cenv (cons next acc)))))
 
-  ;; Preserve constructor and binder metadata while simplifying match bodies.
-  (def- fold-matches ((xs (list fe/MirMatchArm)) (acc (list fe/MirMatchArm))) -> (list fe/MirMatchArm)
+  (def- fold-matches-env ((xs (list fe/MirMatchArm)) (cenv (map str fe/MirExpr)) (acc (list fe/MirMatchArm))) -> (list fe/MirMatchArm)
     (if (null xs) (reverse acc)
-      (let* ((a (car xs)) (next (fe/make-mirmatcharm (fe/mirmatcharm-ctor-name a) (fe/mirmatcharm-type-idx a)
-                                                   (fe/mirmatcharm-ctor-id a) (fe/mirmatcharm-bind-vars a)
-                                                   (fold-expr (fe/mirmatcharm-body a)))))
-        (fold-matches (cdr xs) (cons next acc)))))
+      (let* ((a (car xs))
+             (inner-env (map-drop-names cenv (fe/mirmatcharm-bind-vars a)))
+             (next (fe/make-mirmatcharm (fe/mirmatcharm-ctor-name a) (fe/mirmatcharm-type-idx a)
+                                        (fe/mirmatcharm-ctor-id a) (fe/mirmatcharm-bind-vars a)
+                                        (fold-env (fe/mirmatcharm-body a) inner-env))))
+        (fold-matches-env (cdr xs) cenv (cons next acc)))))
+
+  ;; Only propagate pure immediates that encode as compactly as local.get (avoid bloating 32-bit RGBA locals).
+  (def- prop-imm? ((e fe/MirExpr)) -> bool
+    (match e
+      ((fe/MEInt v) (and (>= v -4096) (<= v 4095)))
+      ((fe/MEBool _) t)
+      ((fe/MENil) t)
+      (_ nil)))
+
+  (def- fold-let-env ((xs (list fe/MirBind)) (body fe/MirExpr) (cenv (map str fe/MirExpr))
+                      (kept (list fe/MirBind))) -> fe/MirExpr
+    (if (null xs)
+      (let ((b1 (fold-env body cenv)))
+        (if (null kept) b1 (fe/MELet (reverse kept) b1)))
+      (let* ((b (car xs))
+             (nm (fe/mirbind-name b))
+             (v1 (fold-env (fe/mirbind-val b) cenv)))
+        (if (prop-imm? v1)
+          (fold-let-env (cdr xs) body (put cenv nm v1) kept)
+          (fold-let-env (cdr xs) body (del cenv nm) (cons (fe/make-mirbind nm v1) kept))))))
+
+  (def- fold-case-const-env ((v i64) (arms (list fe/MirCaseArm)) (def-e fe/MirExpr)
+                             (cenv (map str fe/MirExpr))) -> fe/MirExpr
+    (cond
+      ((null arms) (fold-env def-e cenv))
+      ((list-has-int? (fe/mircasearm-keys (car arms)) v) (fold-env (fe/mircasearm-body (car arms)) cenv))
+      (t (fold-case-const-env v (cdr arms) def-e cenv))))
 
   ;; Drop an unreachable branch only after evaluating the condition at compile time.
-  (def- fold-if ((c fe/MirExpr) (yes fe/MirExpr) (no fe/MirExpr)) -> fe/MirExpr
+  (def- fold-if-env ((c fe/MirExpr) (yes fe/MirExpr) (no fe/MirExpr) (cenv (map str fe/MirExpr))) -> fe/MirExpr
     (match c
-      ((fe/MENil) (fold-expr no))
-      ((fe/MEBool b) (fold-expr (if b yes no)))
-      ((fe/MEInt _) (fold-expr yes))
-      (_ (fe/MEIf c (fold-expr yes) (fold-expr no)))))
+      ((fe/MENil) (fold-env no cenv))
+      ((fe/MEBool b) (fold-env (if b yes no) cenv))
+      ((fe/MEInt _) (fold-env yes cenv))
+      (_ (fe/MEIf c (fold-env yes cenv) (fold-env no cenv)))))
+
+  ;; Drop leading pure immediate expressions in (progn ...) while keeping side-effecting/trapping ones.
+  (def- fold-progn ((es (list fe/MirExpr))) -> fe/MirExpr
+    (cond
+      ((null es) (fe/MENil))
+      ((null (cdr es)) (car es))
+      ((immediate-expr? (car es)) (fold-progn (cdr es)))
+      (t (fe/MEProgn es))))
+
+  (def- fold-env ((e fe/MirExpr) (cenv (map str fe/MirExpr))) -> fe/MirExpr
+    (match e
+      ((fe/MEVar nm) (let ((hit (get cenv nm))) (if (null hit) e hit)))
+      ((fe/MELet bs body) (fold-let-env bs body cenv nil))
+      ((fe/MEIf c yes no) (fold-if-env (fold-env c cenv) yes no cenv))
+      ((fe/MECase sc arms def-e)
+       (let ((sc1 (fold-env sc cenv)))
+         (match sc1
+           ((fe/MEInt v) (fold-case-const-env v arms def-e cenv))
+           (_ (fe/MECase sc1 (fold-cases-env arms cenv nil) (fold-env def-e cenv))))))
+      ((fe/MEMatch sc arms) (fe/MEMatch (fold-env sc cenv) (fold-matches-env arms cenv nil)))
+      ((fe/MEAnd es) (fold-and (fold-list-env es cenv nil)))
+      ((fe/MEOr es) (fold-or (fold-list-env es cenv nil)))
+      ((fe/MENot a) (match (fold-env a cenv)
+                      ((fe/MENil) (fe/MEBool t)) ((fe/MEInt _) (fe/MEBool nil))
+                      ((fe/MEBool b) (fe/MEBool (not b))) (x (fe/MENot x))))
+      ((fe/MEProgn es) (fold-progn (fold-list-env es cenv nil)))
+      ((fe/MEBinOp op l r) (fold-bin op (fold-env l cenv) (fold-env r cenv)))
+      ((fe/MEStrOp op es) (fold-strop op (fold-list-env es cenv nil)))
+      ((fe/MEPrim op es) (fold-prim op (fold-list-env es cenv nil)))
+      ((fe/MEMkStruct tid cid es) (fe/MEMkStruct tid cid (fold-list-env es cenv nil)))
+      ((fe/MEStructGet o fi ti) (fe/MEStructGet (fold-env o cenv) fi ti))
+      ((fe/MEStructPred o tid cid) (fe/MEStructPred (fold-env o cenv) tid cid))
+      ((fe/MEMkVNode k key pr bd ch sy ex)
+       (fe/MEMkVNode k (fold-env key cenv) (fold-env pr cenv) (fold-env bd cenv)
+                     (fold-env ch cenv) (fold-env sy cenv) (fold-env ex cenv)))
+      ((fe/MECall nm fi es tail self) (fe/MECall nm fi (fold-list-env es cenv nil) tail self))
+      (_ e)))
 
   ;; Simplify a checked expression before selecting Wasm instructions.
   (def fold-expr ((e fe/MirExpr)) -> fe/MirExpr
-    (match e
-      ((fe/MELet bs body) (fe/MELet (fold-binds bs nil) (fold-expr body)))
-      ((fe/MEIf c yes no) (fold-if (fold-expr c) yes no))
-      ((fe/MECase sc arms def-e)
-       (let ((sc1 (fold-expr sc)))
-         (match sc1
-           ((fe/MEInt v) (fold-case-const v arms def-e))
-           (_ (fe/MECase sc1 (fold-cases arms nil) (fold-expr def-e))))))
-      ((fe/MEMatch sc arms) (fe/MEMatch (fold-expr sc) (fold-matches arms nil)))
-      ((fe/MEAnd es) (fold-and (fold-list es nil)))
-      ((fe/MEOr es) (fold-or (fold-list es nil)))
-      ((fe/MENot a) (match (fold-expr a)
-                      ((fe/MENil) (fe/MEBool t)) ((fe/MEInt _) (fe/MEBool nil))
-                      ((fe/MEBool b) (fe/MEBool (not b))) (x (fe/MENot x))))
-      ((fe/MEProgn es) (fe/MEProgn (fold-list es nil)))
-      ((fe/MEBinOp op l r) (fold-bin op (fold-expr l) (fold-expr r)))
-      ((fe/MEStrOp op es) (fe/MEStrOp op (fold-list es nil)))
-      ((fe/MEPrim op es) (fold-prim op (fold-list es nil)))
-      ((fe/MEMkStruct tid cid es) (fe/MEMkStruct tid cid (fold-list es nil)))
-      ((fe/MEStructGet o fi ti) (fe/MEStructGet (fold-expr o) fi ti))
-      ((fe/MEStructPred o tid cid) (fe/MEStructPred (fold-expr o) tid cid))
-      ((fe/MEMkVNode k key pr bd ch sy ex)
-       (fe/MEMkVNode k (fold-expr key) (fold-expr pr) (fold-expr bd) (fold-expr ch) (fold-expr sy) (fold-expr ex)))
-      ((fe/MECall nm fi es tail self) (fe/MECall nm fi (fold-list es nil) tail self))
-      (_ e))))
+    (fold-env e (map))))

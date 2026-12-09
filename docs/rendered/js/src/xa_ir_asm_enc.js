@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 247 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 248 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -573,6 +573,9 @@ function xaInstSize(ins, pos) {
     case 206n:
     case 208n:
     case 209n:
+    case 240n:
+    case 241n:
+    case 242n:
     {
       if (((nth(1n, ins) >= 8n) || (nth(2n, ins) >= 8n))) {
         return 5n;
@@ -631,6 +634,7 @@ function xaInstSize(ins, pos) {
     }
     case 155n:
     case 156n:
+    case 239n:
     {
       if (((nth(1n, ins) >= 8n) || (nth(2n, ins) >= 8n))) {
         return 6n;
@@ -1568,6 +1572,22 @@ function xaEncInstRawHigh(ins, vaddr, lbls, acc) {
     {
       return xaEnc0f38XxRaw(205n, nth(1n, ins), nth(2n, ins), acc);
     }
+    case 239n:
+    {
+      return xaEnc0f3aXxiRaw(204n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+    }
+    case 240n:
+    {
+      return xaEnc0f38XxRaw(200n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 241n:
+    {
+      return xaEnc0f38XxRaw(201n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 242n:
+    {
+      return xaEnc0f38XxRaw(202n, nth(1n, ins), nth(2n, ins), acc);
+    }
     case 161n:
     {
       return xaEncVexRrrPpRaw(2n, 1n, 1n, 0n, 185n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
@@ -2215,7 +2235,7 @@ function xaEncPfx0f3aXxiRaw(pfx, opc3, xdst, xsrc, imm8, acc) {
   }
 }
 
-/** Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha256rnds2/msg1/msg2). */
+/** Encode unprefixed 3-byte 0x0F 0x38 XMM-to-XMM SHA-NI ops ([REX] 0x0F 0x38 opc3 ModRM: sha1nexte/msg1/msg2, sha256rnds2/msg1/msg2). */
 function xaEnc0f38XxRaw(opc3, xdst, xsrc, acc) {
   const d = xaChkReg16(xdst, "0f38-xx");
   const s = xaChkReg16(xsrc, "0f38-xx");
@@ -2226,6 +2246,21 @@ function xaEnc0f38XxRaw(opc3, xdst, xsrc, acc) {
     return cons(xaPk5(xaRex(0n, dhi, 0n, shi), 15n, 56n, opc3, mrm), acc);
   } else {
     return cons(xaPk4(15n, 56n, opc3, mrm), acc);
+  }
+}
+
+/** Encode unprefixed 3-byte 0x0F 0x3A XMM-to-XMM immediate SHA-NI ops ([REX] 0x0F 0x3A opc3 ModRM imm8: sha1rnds4). */
+function xaEnc0f3aXxiRaw(opc3, xdst, xsrc, imm8, acc) {
+  const d = xaChkReg16(xdst, "0f3a-xxi");
+  const s = xaChkReg16(xsrc, "0f3a-xxi");
+  const ib = xaChkU8(imm8, "0f3a-xxi");
+  const dhi = xaRegHi(d);
+  const shi = xaRegHi(s);
+  const mrm = xaModrm(3n, xaRegLo(d), xaRegLo(s));
+  if (((dhi === 1n) || (shi === 1n))) {
+    return cons(xaPk6(xaRex(0n, dhi, 0n, shi), 15n, 58n, opc3, mrm, ib), acc);
+  } else {
+    return cons(xaPk5(15n, 58n, opc3, mrm, ib), acc);
   }
 }
 

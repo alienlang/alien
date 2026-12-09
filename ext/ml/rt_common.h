@@ -744,6 +744,10 @@ typedef struct {
     /* Generic INT8 W8A16 / W8A8 quantized matmul state (rt_quant_matmul.h): opaque ctx + teardown hook */
     void *qm_state;
     void (*qm_teardown)(void *st);
+    /* Production cuBLASLt FP8 GEMM engine (rt_cublaslt_fp8.h / rt_ffi_fp8_lt.h) */
+    void *fp8_lt_state;
+    void (*fp8_lt_teardown)(void *st);
+    void (*fp8_lt_on_stream_free)(void *st, CUstream stream);
     /* Hardware 2:4 structured sparse tensor core engine (rt_cuda_sparse24.h) */
     void *sparse24;
     void (*sparse24_teardown)(void *st);

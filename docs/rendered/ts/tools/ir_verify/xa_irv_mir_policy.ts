@@ -490,7 +490,7 @@ export function xavAmirJtblBoundsErr(ins: readonly unknown[], st: XaiAmirSt, tlb
  * Non-prefix runtime lowering/ABI helpers explicitly emitted by AIR/x86-64 lowering for unprivileged user MIR.
  * Dispatches on byte 3 after confirming the "rt_" prefix for O(1) lookup with zero list allocation. Excludes the
  * raw-pointer runtime-internal helpers (rt_call_clo_vec, rt_big_cmp_abs, rt_cstr_to_num, rt_crc32c_hw, rt_el_core,
- * rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
+ * rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_sha1_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
  */
 // local
 function xavAmirRtCoreAllowP(lbl: string): boolean {
@@ -1360,6 +1360,10 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         return 2n;
       } else if (al_equal(nm, "rt_b_at")) {
         return 2n;
+      } else if (al_equal(nm, "rt_b_adler32_combine")) {
+        return 3n;
+      } else if (al_equal(nm, "rt_b_adler32_update")) {
+        return 4n;
       } else {
         return -1n;
       }
@@ -1377,6 +1381,7 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_bytes_sha512") ||
         al_equal(nm, "rt_b_bytes_sha384") ||
         al_equal(nm, "rt_b_bytes_sha1") ||
+        al_equal(nm, "rt_b_bytes_hmac_sha256_init") ||
         al_equal(nm, "rt_b_bytes_keccak_f1600_4x"))) {
         return 1n;
       } else if ((al_equal(nm, "rt_b_bytes_u32_at") ||
@@ -1394,7 +1399,8 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_bytes_scan_atom") ||
         al_equal(nm, "rt_b_bytes_find_html_special") ||
         al_equal(nm, "rt_b_bytes_aes128_ecb_block") ||
-        al_equal(nm, "rt_b_bytes_hmac_sha1"))) {
+        al_equal(nm, "rt_b_bytes_hmac_sha1") ||
+        al_equal(nm, "rt_b_bytes_hmac_sha256_mac"))) {
         return 2n;
       } else if ((al_equal(nm, "rt_b_bytes_patch_u32") ||
         al_equal(nm, "rt_b_bytes_write_file") ||
@@ -1408,7 +1414,8 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_bytes_to_f32_vec") ||
         al_equal(nm, "rt_b_bytes_crc32c") ||
         al_equal(nm, "rt_b_bytes_keccak_absorb") ||
-        al_equal(nm, "rt_b_bytes_blake2b"))) {
+        al_equal(nm, "rt_b_bytes_blake2b") ||
+        al_equal(nm, "rt_b_bytes_modexp_ct"))) {
         return 3n;
       } else if ((al_equal(nm, "rt_b_bytes_find_byte_in") ||
         al_equal(nm, "rt_b_bytes_xxh32") ||
@@ -1424,6 +1431,8 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_bytes_aes256_gcm_open_iv") ||
         al_equal(nm, "rt_b_bytes_chacha20_poly1305_seal") ||
         al_equal(nm, "rt_b_bytes_chacha20_poly1305_open") ||
+        al_equal(nm, "rt_b_bytes_aes256_gcm_siv_seal") ||
+        al_equal(nm, "rt_b_bytes_aes256_gcm_siv_open") ||
         al_equal(nm, "rt_b_bytes_keccak_sponge") ||
         al_equal(nm, "rt_b_bytes_keccak_xof4x"))) {
         return 4n;
@@ -1449,7 +1458,10 @@ function xavAmirRtArityBLo(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_cdar") ||
         al_equal(nm, "rt_b_char_code"))) {
         return 1n;
-      } else if ((al_equal(nm, "rt_b_crc32c_str") || al_equal(nm, "rt_b_crc32c_u8_vec"))) {
+      } else if ((al_equal(nm, "rt_b_crc32c_str") ||
+        al_equal(nm, "rt_b_crc32c_u8_vec") ||
+        al_equal(nm, "rt_b_crc32_ieee_str") ||
+        al_equal(nm, "rt_b_crc32_ieee_u8_vec"))) {
         return 4n;
       } else {
         return -1n;
@@ -1737,7 +1749,9 @@ function xavAmirRtArityBHi(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_sys_getcwd") ||
         al_equal(nm, "rt_b_self"))) {
         return 0n;
-      } else if (al_equal(nm, "rt_b_sys_fd_write_bytes")) {
+      } else if ((al_equal(nm, "rt_b_secret_slot_aead_seal") || al_equal(nm, "rt_b_secret_slot_aead_open"))) {
+        return 5n;
+      } else if ((al_equal(nm, "rt_b_sys_fd_write_bytes") || al_equal(nm, "rt_b_secret_slot_hkdf_expand"))) {
         return 4n;
       } else if (al_equal(nm, "rt_b_strbuf_push_slice")) {
         return 4n;
@@ -1749,7 +1763,9 @@ function xavAmirRtArityBHi(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_sys_fd_read_ptr") ||
         al_equal(nm, "rt_b_sys_fd_read_exact_ptr") ||
         al_equal(nm, "rt_b_sys_fd_write_ptr") ||
-        al_equal(nm, "rt_b_strbuf_push_backref"))) {
+        al_equal(nm, "rt_b_strbuf_push_backref") ||
+        al_equal(nm, "rt_b_secret_slot_hmac_into") ||
+        al_equal(nm, "rt_b_secret_slot_hkdf_iv12"))) {
         return 3n;
       } else if ((al_equal(nm, "rt_b_string_ref") ||
         al_equal(nm, "rt_b_string_join") ||
@@ -1760,6 +1776,8 @@ function xavAmirRtArityBHi(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_sys_fd_read_bytes") ||
         al_equal(nm, "rt_b_slice_ref") ||
         al_equal(nm, "rt_b_slice_eq") ||
+        al_equal(nm, "rt_b_secret_slot_aes128_ecb") ||
+        al_equal(nm, "rt_b_secret_slot_ct_eq") ||
         al_truthy(xavStrStartsWithP(nm, "rt_b_strbuf_push_")))) {
         return 2n;
       } else if ((al_equal(nm, "rt_b_symbolp") ||
@@ -1787,6 +1805,10 @@ function xavAmirRtArityBHi(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_shm_ring_close") ||
         al_equal(nm, "rt_b_strbuf_new") ||
         al_equal(nm, "rt_b_sys_random_bytes") ||
+        al_equal(nm, "rt_b_secret_slot_from_bytes") ||
+        al_equal(nm, "rt_b_secret_slot_random") ||
+        al_equal(nm, "rt_b_secret_slot_len") ||
+        al_equal(nm, "rt_b_secret_slot_wipe") ||
         al_equal(nm, "rt_b_strbuf_len") ||
         al_equal(nm, "rt_b_strbuf_to_str") ||
         al_equal(nm, "rt_b_strbuf_clear"))) {
@@ -2326,7 +2348,8 @@ function xavAmirRtArity(tgt: string): bigint {
     al_equal(tgt, "rt_str_range_to_str") ||
     al_equal(tgt, "rt_str_range_to_sym") ||
     al_equal(tgt, "rt_crc32c_hw") ||
-    al_equal(tgt, "rt_sha256_blocks_shani"))) {
+    al_equal(tgt, "rt_sha256_blocks_shani") ||
+    al_equal(tgt, "rt_sha1_blocks_shani"))) {
     return 3n;
   } else if ((al_equal(tgt, "rt_map_get_str_range") ||
     al_equal(tgt, "rt_str_range_eq") ||

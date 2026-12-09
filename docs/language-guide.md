@@ -326,7 +326,7 @@ Type annotations are optional on `def`/`def-` parameters and return types (`-> T
 - **Fixed-arity heterogeneous tuples:** `(tuple T1 T2 ...)` (erased to `vec` with runtime length-`N` guard)
 - **Multiple return values:** `(values T1 T2 ...)` (return-type position; 1-arg `(values T)` unifies with `T`)
 - **Parameterized futures & typed actors:** `future` (gradual), `(future T)`, `pid` (gradual), `(pid M)`
-- **Packed SIMD vectors:** [`i64-vec`](api-reference.md#packed-i64-vec-7), [`f64-vec`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-24), [`f32-vec`](api-reference.md#packed-8-wide-avx2-f32-vec-10), [`i32-vec`](api-reference.md#packed-8-wide-avx2-i32-vec-9), [`u8-vec`](api-reference.md#packed-32-wide-avx2-u8-vec-11)
+- **Packed SIMD vectors:** [`i64-vec`](api-reference.md#packed-i64-vec-7), [`f64-vec`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-24), [`f32-vec`](api-reference.md#packed-8-wide-avx2-f32-vec-10), [`i32-vec`](api-reference.md#packed-8-wide-avx2-i32-vec-9), [`u8-vec`](api-reference.md#packed-32-wide-avx2-u8-vec-19)
 - **Length-indexed vectors:** `(vec T N)`, `(f64-vec N)`, `(i64-vec N)`, `(f32-vec N)`, `(i32-vec N)`, `(u8-vec N)` (statically known element count `N`)
 - **Effect-parameterized declarations:** `(struct (Name tp ... !e) ...)`, `(data (Name tp ... !e) ...)`, `(type (Name tp ... !e) Target)`, applied as `(Name arg ... !io)`
 - **Traits & constrained generics:** `(trait (Name a ...) [:super ...] [(:type Assoc ...)] ...)`, `(impl (Name T1 ...) ...)`, `(impl ((a Trait) ...) (Name P1 ...) ...)`, constrained headers `(def (f (a Trait) ... [:where (Convert a b) (= (Elem c) i64)]) ...)`
@@ -2619,7 +2619,7 @@ The embedded standard library ([`src/xa_stdlib_embed.aln`](../src/xa_stdlib_embe
 ### Tail Calls
 
 Tail calls execute in constant stack space on both x86-64 and AArch64:
-- **Guarded & indirect tail calls:** `funcall`, `apply`, and functions with scalar or built-in collection return types (`any`, `bool`, `i64`, `f64`, `str`, `sym`, `pair`, `list`, `vec`, `map`, `fn`, `slice`, `pid`, packed SIMD vectors) run in O(1) stack via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1315).
+- **Guarded & indirect tail calls:** `funcall`, `apply`, and functions with scalar or built-in collection return types (`any`, `bool`, `i64`, `f64`, `str`, `sym`, `pair`, `list`, `vec`, `map`, `fn`, `slice`, `pid`, packed SIMD vectors) run in O(1) stack via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L1334).
 - **Direct & raw-`f64` tail calls:** Direct tail calls (including mutual recursion) to known callees with matching `struct`, `data`/ADT, or `pvec` return types jump in O(1) stack. A `def-` returning raw unboxed `f64` ([AIR §7.2](AIR.md#72-entries-and-representations)) executes an indirect closure/`funcall`/`apply`/`dyn` tail call as an ordinary call that checks and unboxes the result (no tail-call loop passes through one).
 
 > **Caveat (Composite Return Guards on Indirect/Cross-Type Tail Calls)**:

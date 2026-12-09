@@ -391,7 +391,7 @@ func xavAmirJtblBoundsErr(_ ins: [Any], _ st: XaiAmirSt, _ tlbl: String, _ span:
 /// Non-prefix runtime lowering/ABI helpers explicitly emitted by AIR/x86-64 lowering for unprivileged user MIR.
 /// Dispatches on byte 3 after confirming the "rt_" prefix for O(1) lookup with zero list allocation. Excludes the
 /// raw-pointer runtime-internal helpers (rt_call_clo_vec, rt_big_cmp_abs, rt_cstr_to_num, rt_crc32c_hw, rt_el_core,
-/// rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
+/// rt_ryu_ent_mv, rt_sha256_blocks_shani, rt_sha1_blocks_shani, rt_vref_f64s, rt_vref_i64s) and rt_error, which user MIR never calls.
 private func xavAmirRtCoreAllowP(_ lbl: String) -> Bool {
     if Int64(lbl.count) < 6 {
         return nil
@@ -955,6 +955,10 @@ private func xavAmirRtArityBLo(_ nm: String, _ c5: Int64) -> Int64 {
             return 2
         } else if nm == "rt_b_at" {
             return 2
+        } else if nm == "rt_b_adler32_combine" {
+            return 3
+        } else if nm == "rt_b_adler32_update" {
+            return 4
         } else {
             return -1
         }
@@ -970,6 +974,7 @@ private func xavAmirRtArityBLo(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_bytes_sha512" ||
             nm == "rt_b_bytes_sha384" ||
             nm == "rt_b_bytes_sha1" ||
+            nm == "rt_b_bytes_hmac_sha256_init" ||
             nm == "rt_b_bytes_keccak_f1600_4x") {
             return 1
         } else if (nm == "rt_b_bytes_u32_at" ||
@@ -987,7 +992,8 @@ private func xavAmirRtArityBLo(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_bytes_scan_atom" ||
             nm == "rt_b_bytes_find_html_special" ||
             nm == "rt_b_bytes_aes128_ecb_block" ||
-            nm == "rt_b_bytes_hmac_sha1") {
+            nm == "rt_b_bytes_hmac_sha1" ||
+            nm == "rt_b_bytes_hmac_sha256_mac") {
             return 2
         } else if (nm == "rt_b_bytes_patch_u32" ||
             nm == "rt_b_bytes_write_file" ||
@@ -1001,7 +1007,8 @@ private func xavAmirRtArityBLo(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_bytes_to_f32_vec" ||
             nm == "rt_b_bytes_crc32c" ||
             nm == "rt_b_bytes_keccak_absorb" ||
-            nm == "rt_b_bytes_blake2b") {
+            nm == "rt_b_bytes_blake2b" ||
+            nm == "rt_b_bytes_modexp_ct") {
             return 3
         } else if (nm == "rt_b_bytes_find_byte_in" ||
             nm == "rt_b_bytes_xxh32" ||
@@ -1017,6 +1024,8 @@ private func xavAmirRtArityBLo(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_bytes_aes256_gcm_open_iv" ||
             nm == "rt_b_bytes_chacha20_poly1305_seal" ||
             nm == "rt_b_bytes_chacha20_poly1305_open" ||
+            nm == "rt_b_bytes_aes256_gcm_siv_seal" ||
+            nm == "rt_b_bytes_aes256_gcm_siv_open" ||
             nm == "rt_b_bytes_keccak_sponge" ||
             nm == "rt_b_bytes_keccak_xof4x") {
             return 4
@@ -1040,7 +1049,10 @@ private func xavAmirRtArityBLo(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_cdar" ||
             nm == "rt_b_char_code") {
             return 1
-        } else if (nm == "rt_b_crc32c_str" || nm == "rt_b_crc32c_u8_vec") {
+        } else if (nm == "rt_b_crc32c_str" ||
+            nm == "rt_b_crc32c_u8_vec" ||
+            nm == "rt_b_crc32_ieee_str" ||
+            nm == "rt_b_crc32_ieee_u8_vec") {
             return 4
         } else {
             return -1
@@ -1294,7 +1306,9 @@ private func xavAmirRtArityBHi(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_sys_getcwd" ||
             nm == "rt_b_self") {
             return 0
-        } else if nm == "rt_b_sys_fd_write_bytes" {
+        } else if (nm == "rt_b_secret_slot_aead_seal" || nm == "rt_b_secret_slot_aead_open") {
+            return 5
+        } else if (nm == "rt_b_sys_fd_write_bytes" || nm == "rt_b_secret_slot_hkdf_expand") {
             return 4
         } else if nm == "rt_b_strbuf_push_slice" {
             return 4
@@ -1306,7 +1320,9 @@ private func xavAmirRtArityBHi(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_sys_fd_read_ptr" ||
             nm == "rt_b_sys_fd_read_exact_ptr" ||
             nm == "rt_b_sys_fd_write_ptr" ||
-            nm == "rt_b_strbuf_push_backref") {
+            nm == "rt_b_strbuf_push_backref" ||
+            nm == "rt_b_secret_slot_hmac_into" ||
+            nm == "rt_b_secret_slot_hkdf_iv12") {
             return 3
         } else if (nm == "rt_b_string_ref" ||
             nm == "rt_b_string_join" ||
@@ -1317,6 +1333,8 @@ private func xavAmirRtArityBHi(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_sys_fd_read_bytes" ||
             nm == "rt_b_slice_ref" ||
             nm == "rt_b_slice_eq" ||
+            nm == "rt_b_secret_slot_aes128_ecb" ||
+            nm == "rt_b_secret_slot_ct_eq" ||
             xavStrStartsWithP(nm, "rt_b_strbuf_push_") != nil) {
             return 2
         } else if (nm == "rt_b_symbolp" ||
@@ -1344,6 +1362,10 @@ private func xavAmirRtArityBHi(_ nm: String, _ c5: Int64) -> Int64 {
             nm == "rt_b_shm_ring_close" ||
             nm == "rt_b_strbuf_new" ||
             nm == "rt_b_sys_random_bytes" ||
+            nm == "rt_b_secret_slot_from_bytes" ||
+            nm == "rt_b_secret_slot_random" ||
+            nm == "rt_b_secret_slot_len" ||
+            nm == "rt_b_secret_slot_wipe" ||
             nm == "rt_b_strbuf_len" ||
             nm == "rt_b_strbuf_to_str" ||
             nm == "rt_b_strbuf_clear") {
@@ -1825,7 +1847,8 @@ private func xavAmirRtArity(_ tgt: String) -> Int64 {
         tgt == "rt_str_range_to_str" ||
         tgt == "rt_str_range_to_sym" ||
         tgt == "rt_crc32c_hw" ||
-        tgt == "rt_sha256_blocks_shani") {
+        tgt == "rt_sha256_blocks_shani" ||
+        tgt == "rt_sha1_blocks_shani") {
         return 3
     } else if (tgt == "rt_map_get_str_range" || tgt == "rt_str_range_eq" || tgt == "rt_clone_thread") {
         return 4

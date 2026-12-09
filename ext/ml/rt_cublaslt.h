@@ -486,6 +486,16 @@ static bool rt_cublaslt_init(RtState *st, char *errbuf, size_t errsz) {
     (void)rt_sym_gemm_no_stall_cache(st);
     /* CR11-W1: load the symbolic GEMM module at startup, so no dispatch ever loads it. */
     if (rt_sym_gemm_mode() != RT_SYM_MODE_OFF) (void)rt_sym_gemm_ensure(st, &lt->sym);
+    const char *allow_mock = getenv("ALIEN_ML_ALLOW_MOCK");
+    const char *mock_lt = getenv("ALIEN_ML_CUBLASLT_LIB");
+    if (allow_mock && strcmp(allow_mock, "1") == 0 && mock_lt && mock_lt[0] != '\0') {
+        if (!rt_lt_open_library(lt, mock_lt, errbuf, errsz)) return false;
+        const char *no_lt = getenv("ALIEN_ML_NO_CUBLASLT_GEMM");
+        lt->plain_enabled = !no_lt || strcmp(no_lt, "1") != 0;
+        if (st->cu.dl_handle)
+            (void)rt_cublas_load_sym(st->cu.dl_handle, "cuEventQuery", &lt->event_query);
+        return true;
+    }
     static const char *const candidates[] = {"libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"};
     size_t first = rt_cublas_driver_supports_v13(st) ? 0 : 1;
     for (size_t i = first; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {

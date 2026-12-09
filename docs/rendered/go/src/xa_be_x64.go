@@ -658,7 +658,8 @@ func xaBeX64RtNogcP(rtName string) bool {
 		case 115:
 			return (alEqual(rtName, "rt_slice_chk") ||
 				alEqual(rtName, "rt_str_range_eq") ||
-				alEqual(rtName, "rt_sha256_blocks_shani"))
+				alEqual(rtName, "rt_sha256_blocks_shani") ||
+				alEqual(rtName, "rt_sha1_blocks_shani"))
 		case 118:
 			return (alEqual(rtName, "rt_val_to_i64") || alEqual(rtName, "rt_val_to_raw_i64"))
 		default:
@@ -1179,7 +1180,8 @@ func xaBeX64RtFixedArity2(rtName any) any {
 		} else if (alEqual(rtName, "rt_slice_chk") ||
 			alEqual(rtName, "rt_str_range_to_str") ||
 			alEqual(rtName, "rt_str_range_to_sym") ||
-			alEqual(rtName, "rt_sha256_blocks_shani")) {
+			alEqual(rtName, "rt_sha256_blocks_shani") ||
+			alEqual(rtName, "rt_sha1_blocks_shani")) {
 			return 3
 		} else if alEqual(rtName, "rt_str_range_eq") {
 			return 4

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 116 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 117 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -476,6 +476,7 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_be_a64_lower_blk_insts_fuse(auto insts, auto i, auto n, auto bstart, auto air_fn, auto ctx, auto st, auto ins, auto op0, auto c0);
 [[nodiscard]] AlVal xa_be_a64_lower_blk_insts(auto insts, auto i, auto n, auto bstart, auto air_fn, auto ctx, auto st);
 [[nodiscard]] AlVal xa_be_a64_try_rotate(auto insts, auto i, auto n, auto air_fn, auto ctx, auto st);
+[[nodiscard]] AlVal xa_be_a64_ev_mark(auto ctx, auto k, auto st);
 [[nodiscard]] AlVal xa_be_a64_block_label(auto labels, auto bid);
 [[nodiscard]] AlVal xa_be_a64_chk_one_inst_g2(auto ins, auto idx, auto errs, auto op);
 [[nodiscard]] AlVal xa_be_a64_chk_v_arr_p(auto op, auto arr);
@@ -3991,7 +3992,8 @@ inline std::string al_string_downcase(std::string s) {
 /// Per-instruction entry of the block lowering loop: the 3-instruction 64-bit rotate idiom first
 /// (`xa-be-a64-try-rotate`), then the 2-instruction isel fusions of `xa-be-a64-lower-blk-insts-fuse`.
 // local
-[[nodiscard]] AlVal xa_be_a64_lower_blk_insts_op(auto insts, auto i, auto n, auto bstart, auto air_fn, auto ctx, auto st, auto ins, auto op0, auto c0) {
+[[nodiscard]] AlVal xa_be_a64_lower_blk_insts_op(auto insts, auto i, auto n, auto bstart, auto air_fn, auto ctx, auto st0, auto ins, auto op0, auto c0) {
+  const auto st = xa_be_a64_ev_mark(ctx, i, st0);
   const auto rot = al_if(((c0 == int64_t{108}) && (al_len(op0) > int64_t{2}) && (al_at_c<2>(op0) == int64_t{115})), [&]() { return xa_be_a64_try_rotate(insts, i, n, air_fn, ctx, st); }, [&]() { return nullptr; });
   if (al_is_null(rot)) {
     return xa_be_a64_lower_blk_insts_fuse(insts, i, n, bstart, air_fn, ctx, st, ins, op0, c0);
@@ -4450,7 +4452,10 @@ inline std::string al_string_downcase(std::string s) {
     const auto ivinfo = xa_air_ra_res_ivinfo(al_at_c<5>(ctx));
     const auto bsh = al_get(xa_air_ra_ivinfo_blk_spans(ivinfo), bid);
     const auto bstart = al_if(al_is_null(bsh), [&]() { return int64_t{0}; }, [&]() { return al_head(bsh); });
-    const auto st0 = xa_be_a64_emit(al_list(al_sym("lbl"), blbl), st);
+    const auto st0 = xa_be_a64_emit(
+      al_list(al_sym("lbl"), blbl),
+      xa_be_a64_ev_mark(ctx, al_fx_sub(int64_t{-1}, bid), st)
+    );
     const auto jmap = al_if((al_len(ctx) > int64_t{11}), [&]() { return al_at_c<11>(ctx); }, [&]() { return nullptr; });
     const auto jlbl = al_if(al_is_null(jmap), [&]() { return nullptr; }, [&]() { return al_get(jmap, bid); });
     const auto st0a = al_if(al_is_null(jlbl), [&]() { return st0; }, [&]() { return xa_be_a64_emit(al_list(al_sym("lbl"), jlbl), st0); });
@@ -4503,7 +4508,11 @@ inline std::string al_string_downcase(std::string s) {
         return ni;
       }
     }();
-    const auto st2 = xa_be_a64_lower_blk_insts(insts, int64_t{0}, emit_n, bstart, air_fn, ctx, st1);
+    const auto st2 = xa_be_a64_ev_mark(
+      ctx,
+      ni,
+      xa_be_a64_lower_blk_insts(insts, int64_t{0}, emit_n, bstart, air_fn, ctx, st1)
+    );
     const auto st3 = [&]() -> AlVal {
       if (al_is_pair(bfus)) {
         const auto fk = al_head(bfus);
@@ -4540,6 +4549,18 @@ inline std::string al_string_downcase(std::string s) {
       }
     }();
     return xa_be_a64_lower_blks_loop(al_tail(ord), air_fn, ctx, st3);
+  }
+}
+
+/// `st` with the evidence marker `(air-mark k)` on both code streams when `ctx` records AIR emission ranges for the
+/// dump evidence (slot 15): `k >= 0` opens instruction `k` of the current block (the terminator is `k = ninsts`),
+/// `k < 0` opens block `-1 - k`. xa-be-a64-ev-strip removes every marker before the post-emission passes.
+[[nodiscard]] AlVal xa_be_a64_ev_mark(auto ctx, auto k, auto st) {
+  if ((al_len(ctx) > int64_t{15}) && (!al_is_null(al_at_c<15>(ctx)))) {
+    const auto m = al_list(al_sym("air-mark"), k);
+    return al_cons(al_cons(m, al_head(st)), al_cons(al_cons(m, al_head(al_tail(st))), al_tail(al_tail(st))));
+  } else {
+    return st;
   }
 }
 
@@ -4738,7 +4759,7 @@ inline std::string al_string_downcase(std::string s) {
       } else {
         return al_cons(al_cat("invalid stlxr operand at #", al_str(idx)), errs);
       }
-    } else if (al_equal(xar_case_k, al_sym("add-r")) || al_equal(xar_case_k, al_sym("adds-r")) || al_equal(xar_case_k, al_sym("sub-r")) || al_equal(xar_case_k, al_sym("subs-r")) || al_equal(xar_case_k, al_sym("add-ext")) || al_equal(xar_case_k, al_sym("sub-ext")) || al_equal(xar_case_k, al_sym("and-r")) || al_equal(xar_case_k, al_sym("bic-r")) || al_equal(xar_case_k, al_sym("orr-r")) || al_equal(xar_case_k, al_sym("eor-r")) || al_equal(xar_case_k, al_sym("orn-r")) || al_equal(xar_case_k, al_sym("mul")) || al_equal(xar_case_k, al_sym("smulh")) || al_equal(xar_case_k, al_sym("umulh")) || al_equal(xar_case_k, al_sym("sdiv")) || al_equal(xar_case_k, al_sym("udiv")) || al_equal(xar_case_k, al_sym("udiv32")) || al_equal(xar_case_k, al_sym("lslv")) || al_equal(xar_case_k, al_sym("lsrv")) || al_equal(xar_case_k, al_sym("asrv")) || al_equal(xar_case_k, al_sym("rorv")) || al_equal(xar_case_k, al_sym("rorv32")) || al_equal(xar_case_k, al_sym("fadd-d")) || al_equal(xar_case_k, al_sym("fsub-d")) || al_equal(xar_case_k, al_sym("fmul-d")) || al_equal(xar_case_k, al_sym("fdiv-d")) || al_equal(xar_case_k, al_sym("fadd-s")) || al_equal(xar_case_k, al_sym("fsub-s")) || al_equal(xar_case_k, al_sym("fmul-s")) || al_equal(xar_case_k, al_sym("fdiv-s")) || al_equal(xar_case_k, al_sym("crc32cb")) || al_equal(xar_case_k, al_sym("crc32ch")) || al_equal(xar_case_k, al_sym("crc32cw")) || al_equal(xar_case_k, al_sym("crc32cx")) || al_equal(xar_case_k, al_sym("v-sha256h")) || al_equal(xar_case_k, al_sym("v-sha256h2")) || al_equal(xar_case_k, al_sym("v-sha256su1")) || al_equal(xar_case_k, al_sym("casal-x")) || al_equal(xar_case_k, al_sym("casal-w")) || al_equal(xar_case_k, al_sym("casal-h")) || al_equal(xar_case_k, al_sym("casal-b")) || al_equal(xar_case_k, al_sym("ldaddal-x")) || al_equal(xar_case_k, al_sym("ldaddal-w")) || al_equal(xar_case_k, al_sym("ldaddal-h")) || al_equal(xar_case_k, al_sym("ldaddal-b")) || al_equal(xar_case_k, al_sym("swpal-x")) || al_equal(xar_case_k, al_sym("swpal-w")) || al_equal(xar_case_k, al_sym("swpal-h")) || al_equal(xar_case_k, al_sym("swpal-b")) || al_equal(xar_case_k, al_sym("ldsetal-x")) || al_equal(xar_case_k, al_sym("ldsetal-w")) || al_equal(xar_case_k, al_sym("ldclral-x")) || al_equal(xar_case_k, al_sym("ldclral-w"))) {
+    } else if (al_equal(xar_case_k, al_sym("add-r")) || al_equal(xar_case_k, al_sym("adds-r")) || al_equal(xar_case_k, al_sym("sub-r")) || al_equal(xar_case_k, al_sym("subs-r")) || al_equal(xar_case_k, al_sym("add-ext")) || al_equal(xar_case_k, al_sym("sub-ext")) || al_equal(xar_case_k, al_sym("and-r")) || al_equal(xar_case_k, al_sym("bic-r")) || al_equal(xar_case_k, al_sym("orr-r")) || al_equal(xar_case_k, al_sym("eor-r")) || al_equal(xar_case_k, al_sym("orn-r")) || al_equal(xar_case_k, al_sym("mul")) || al_equal(xar_case_k, al_sym("smulh")) || al_equal(xar_case_k, al_sym("umulh")) || al_equal(xar_case_k, al_sym("sdiv")) || al_equal(xar_case_k, al_sym("udiv")) || al_equal(xar_case_k, al_sym("udiv32")) || al_equal(xar_case_k, al_sym("lslv")) || al_equal(xar_case_k, al_sym("lsrv")) || al_equal(xar_case_k, al_sym("asrv")) || al_equal(xar_case_k, al_sym("rorv")) || al_equal(xar_case_k, al_sym("rorv32")) || al_equal(xar_case_k, al_sym("fadd-d")) || al_equal(xar_case_k, al_sym("fsub-d")) || al_equal(xar_case_k, al_sym("fmul-d")) || al_equal(xar_case_k, al_sym("fdiv-d")) || al_equal(xar_case_k, al_sym("fadd-s")) || al_equal(xar_case_k, al_sym("fsub-s")) || al_equal(xar_case_k, al_sym("fmul-s")) || al_equal(xar_case_k, al_sym("fdiv-s")) || al_equal(xar_case_k, al_sym("crc32cb")) || al_equal(xar_case_k, al_sym("crc32ch")) || al_equal(xar_case_k, al_sym("crc32cw")) || al_equal(xar_case_k, al_sym("crc32cx")) || al_equal(xar_case_k, al_sym("v-sha1c")) || al_equal(xar_case_k, al_sym("v-sha1p")) || al_equal(xar_case_k, al_sym("v-sha1m")) || al_equal(xar_case_k, al_sym("v-sha1su0")) || al_equal(xar_case_k, al_sym("v-sha256h")) || al_equal(xar_case_k, al_sym("v-sha256h2")) || al_equal(xar_case_k, al_sym("v-sha256su1")) || al_equal(xar_case_k, al_sym("casal-x")) || al_equal(xar_case_k, al_sym("casal-w")) || al_equal(xar_case_k, al_sym("casal-h")) || al_equal(xar_case_k, al_sym("casal-b")) || al_equal(xar_case_k, al_sym("ldaddal-x")) || al_equal(xar_case_k, al_sym("ldaddal-w")) || al_equal(xar_case_k, al_sym("ldaddal-h")) || al_equal(xar_case_k, al_sym("ldaddal-b")) || al_equal(xar_case_k, al_sym("swpal-x")) || al_equal(xar_case_k, al_sym("swpal-w")) || al_equal(xar_case_k, al_sym("swpal-h")) || al_equal(xar_case_k, al_sym("swpal-b")) || al_equal(xar_case_k, al_sym("ldsetal-x")) || al_equal(xar_case_k, al_sym("ldsetal-w")) || al_equal(xar_case_k, al_sym("ldclral-x")) || al_equal(xar_case_k, al_sym("ldclral-w"))) {
       if (al_truthy(xa_be_a64_chk_reg31_p(al_nth(int64_t{1}, ins))) &&
         al_truthy(xa_be_a64_chk_reg31_p(al_nth(int64_t{2}, ins))) &&
         al_truthy(xa_be_a64_chk_reg31_p(al_nth(int64_t{3}, ins)))) {
@@ -5059,7 +5080,7 @@ inline std::string al_string_downcase(std::string s) {
     } else {
       return al_cons(al_cat("invalid signed-dot 3-reg operand at #", al_str(idx)), errs);
     }
-  } else if (al_equal(xar_case_k, al_sym("v-mov")) || al_equal(xar_case_k, al_sym("v-fcvtl")) || al_equal(xar_case_k, al_sym("v-fcvtl2")) || al_equal(xar_case_k, al_sym("v-fcvtl-h")) || al_equal(xar_case_k, al_sym("v-fcvtl2-h")) || al_equal(xar_case_k, al_sym("v-fcvtn-h")) || al_equal(xar_case_k, al_sym("v-fcvtn2-h")) || al_equal(xar_case_k, al_sym("v-sxtl")) || al_equal(xar_case_k, al_sym("v-addp-d")) || al_equal(xar_case_k, al_sym("v-faddp-d")) || al_equal(xar_case_k, al_sym("v-rev32")) || al_equal(xar_case_k, al_sym("v-sha256su0")) || al_equal(xar_case_k, al_sym("v-saddlp-s4"))) {
+  } else if (al_equal(xar_case_k, al_sym("v-mov")) || al_equal(xar_case_k, al_sym("v-fcvtl")) || al_equal(xar_case_k, al_sym("v-fcvtl2")) || al_equal(xar_case_k, al_sym("v-fcvtl-h")) || al_equal(xar_case_k, al_sym("v-fcvtl2-h")) || al_equal(xar_case_k, al_sym("v-fcvtn-h")) || al_equal(xar_case_k, al_sym("v-fcvtn2-h")) || al_equal(xar_case_k, al_sym("v-sxtl")) || al_equal(xar_case_k, al_sym("v-addp-d")) || al_equal(xar_case_k, al_sym("v-faddp-d")) || al_equal(xar_case_k, al_sym("v-rev32")) || al_equal(xar_case_k, al_sym("v-sha1h")) || al_equal(xar_case_k, al_sym("v-sha1su1")) || al_equal(xar_case_k, al_sym("v-sha256su0")) || al_equal(xar_case_k, al_sym("v-saddlp-s4"))) {
     if (al_truthy(xa_be_a64_chk_reg31_p(al_nth(int64_t{1}, ins))) &&
       al_truthy(xa_be_a64_chk_reg31_p(al_nth(int64_t{2}, ins)))) {
       return errs;

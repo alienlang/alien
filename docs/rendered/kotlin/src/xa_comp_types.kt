@@ -2150,7 +2150,7 @@ fun xaTypBuiltinArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
                 if (argc == 2L && idx == 1L && hn == "at") {
                     return 1L
                 } else {
-                    return 0L
+                    return xaWordArgType(hn, argc, idx)
                 }
             }
             else -> {

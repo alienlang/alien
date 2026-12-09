@@ -1,8 +1,8 @@
 ;;; lib/os_net_core_pipe.aln -- Pure NetBroker Phase 2A Pipeline: S1..S9, DNS, Redirects & net-step.
 ;;;
 ;;; Pure (--caps none --strict-types), imports ONLY os_net_abi, os_net_access,
-;;; os_net_url, os_net_profiles, os_net_dns, os_net_core_state, os_net_core,
-;;; os_net_core_ifc, and result.
+;;; os_net_url, os_net_profiles, os_net_core_state, os_net_core,
+;;; os_net_core_ifc, and result (os_net_dns/dns-free so T3-Wasm mock builds on wasm32).
 ;;; Specification: docs/ALIEN-OS-NETWORKING-DESIGN.md Sections 4.1-4.3, 4.6, 4.9, 5.3, 5.4, 6.4, 6.6, 6.7, 7.2, 7.5.
 
 (module os_net_core_pipe
@@ -57,9 +57,9 @@
     net-hdns-udp-post-query net-hdns-udp-reply-eligible-p net-hdns-udp-rollover
     net-s3-speculative net-s3-gated-commit
     ;; Outbound S4..S9 pipeline, net-send & read-start permits (Sections 4.1, 4.3, 6.4)
-    net-s4-commit net-s5-hdial-claim net-s6-session-ready
+    net-s4-commit net-s4-commit-ports net-s5-hdial-claim net-s6-session-ready
     net-pipe-retire-conn net-pipe-retire-resolve
-    net-s8-tx-reserve net-s8-htx-claim net-send
+    net-s8-tx-reserve net-s8-htx-claim net-s8-tx-retire net-send
     net-s9-rx-framing-charge net-s9-complete-m3
     net-read-permit-admit net-read-permit-dispatch net-read-permit-abandon
     ;; Redirect hop stepping (Section 6.4, K13)
@@ -71,7 +71,6 @@
   (import os_net_access :as acc)
   (import os_net_url :as url)
   (import os_net_profiles :as prof)
-  (import os_net_dns :as ndns)
   (import os_net_core_state :as cs)
   (import os_net_core :as core)
   (import os_net_core_ifc :as ifc)
@@ -269,8 +268,8 @@
     (if (or (fx<= ttl-sec 0) (null addrs))
       pipe
       (let* ((now-ms (cs/netbrokerstate-now-ms (netpipestate-broker pipe)))
-             (raw-ms (fx* ttl-sec 1000))
-             (ttl-ms (if (fx> raw-ms (DNS-CACHE-MAX-TTL-MS)) (DNS-CACHE-MAX-TTL-MS) raw-ms))
+             (capped-sec (if (fx> ttl-sec 300) 300 ttl-sec))
+             (ttl-ms (fx* capped-sec 1000))
              (dk (cs/net-dom-gen-key dom-id dom-gen))
              (key (net-dns-cache-key resolver-id ifc-id ifc-epoch dom-id dom-gen qname qtype))
              (cm0 (netpipestate-dns-cache pipe))
@@ -378,16 +377,29 @@
       ((fx= (prof/netresolverspec-resolver-id (car rs)) rid) (car rs))
       (t (find-resolver-loop (cdr rs) rid))))
 
-  ;; Determine active interface (ifc-id, ifc-epoch) for resolver queries (0, 1 on host).
+  ;; Find the lowest ifc-id whose NetInterfaceState is currently up, or (0 . 0) when none is up.
+  (def- pick-up-ifc-loop ((ks (list i64)) (ifcs (map i64 cs/NetInterfaceState))
+                          (best-id i64) (best-ep i64)) -> (pair i64 i64)
+    (if (null ks)
+      (cons best-id best-ep)
+      (let* ((k (car ks))
+             (is (get ifcs k)))
+        (if (and (cs/netinterfacestate-ifc-up is) (or (fx= best-id 0) (fx< k best-id)))
+          (pick-up-ifc-loop (cdr ks) ifcs k (cs/netinterfacestate-ifc-epoch is))
+          (pick-up-ifc-loop (cdr ks) ifcs best-id best-ep)))))
+
+  ;; Determine active interface (ifc-id, ifc-epoch) for resolver queries (0, 1 on host; lowest UP ifc on native).
+  ;; With no UP interface (a Section 7.2 fence), bind to a fenced one so H-DNS fails closed with ifc_reset.
   (def- resolve-ifc-id-epoch ((st cs/NetBrokerState)) -> (pair i64 i64)
     (let ((b (prof/netpolicy-backend (cs/netbrokerstate-policy st))))
       (if (or (fx= b (prof/BACKEND-HOST)) (fx= b (prof/BACKEND-BROWSER-LIVE)))
         (cons 0 1)
-        (let ((ks (map-keys (cs/netbrokerstate-ifcs st))))
-          (if (null ks)
-            (cons 0 0)
-            (let* ((k (car ks)) (is (get (cs/netbrokerstate-ifcs st) k)))
-              (cons k (cs/netinterfacestate-ifc-epoch is))))))))
+        (let* ((ifcs (cs/netbrokerstate-ifcs st))
+               (ks (map-keys ifcs))
+               (up (pick-up-ifc-loop ks ifcs 0 0)))
+          (cond
+            ((or (fx> (car up) 0) (null ks)) up)
+            (t (cons (car ks) (cs/netinterfacestate-ifc-epoch (get ifcs (car ks))))))))))
 
   ;; Consume 1 query slot from a domain generation's 20/s sliding window (Section 5.3).
   (def- dns-rate-try ((pipe NetPipeState) (dom i64) (gen i64)) -> (pair bool NetPipeState)
@@ -516,6 +528,7 @@
            (now-ms (cs/netbrokerstate-now-ms st)))
       (cond
         ((not (fx= (cs/resolverecord-state r) (cs/RES-STATE-ACTIVE))) "closing")
+        ((not (equal (url/parsedurl-host pu) (cs/resolverecord-question r))) "ERR_ARG")
         ((core/net-quarantined-p st) "quarantined")
         ((fx> now-ms (cs/resolverecord-admission-deadline-ms r)) "ERR_NET_TIMEOUT")
         ((not (core/net-source-live-p st oid sid sep 0 0 (if (fx> iid 0) iid -1) iep -1))
@@ -762,29 +775,57 @@
                                                 (cs/net-resolve-with-state r-bumped (cs/RES-STATE-CLOSING))))))
                                 (pipe-fail (net-pipe-with-broker p2 s3) (piperesult-code cl))))))))))))))))))
 
-  ;; Build DnsIfcPrefix list from NetBrokerState interfaces for Section 5.4 effective-zone classification.
-  (def- build-ifc-prefixes-loop ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
-                                 (acc-ps (list ndns/DnsIfcPrefix))) -> (list ndns/DnsIfcPrefix)
+  ;; Scan certified native interfaces for own-address, network/broadcast deny, and on-link membership (Section 5.4).
+  ;; Fails closed (denied = t) if any interface row has a malformed IP or prefix outside 1..32.
+  (def- scan-ifcs-eff-loop ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
+                            (addr str) (on-link bool)) -> (pair bool bool)
     (if (null ks)
-      acc-ps
-      (let ((is (get imap (car ks))))
-        (build-ifc-prefixes-loop
-          (cdr ks) imap
-          (cons (ndns/make-dnsifcprefix (cs/netinterfacestate-addr is)
-                                        (cs/netinterfacestate-prefix-len is))
-                acc-ps)))))
+      (cons nil on-link)
+      (let* ((is (get imap (car ks)))
+             (own (cs/netinterfacestate-addr is))
+             (plen (cs/netinterfacestate-prefix-len is)))
+        (if (or (not (fx= (len own) 4)) (fx< plen 1) (fx> plen 32))
+          (cons t on-link)
+          (let* ((same-pfx (ifc/net-ipv4-on-link-p addr own plen))
+                 (is-nb (and same-pfx (ifc/net-ipv4-network-or-bcast-p addr own plen))))
+            (if (or (equal addr own) is-nb)
+              (cons t on-link)
+              (scan-ifcs-eff-loop (cdr ks) imap addr (or on-link same-pfx))))))))
 
-  ;; Convert a list of 4-byte IPv4 strings into DnsAddrV4 values via os-net-dns-classify-v4.
-  (def- classify-v4-list-loop ((addrs (list str)) (acc-rev (list ndns/DnsAddrV4))) -> (res/Result (list ndns/DnsAddrV4) str)
+  ;; Compute Section 5.4 effective IPv4 zone for one 4-byte address (native interface-aware or raw host).
+  (def- pipe-effective-zone-v4 ((addr str) (is-native bool) (ks (list i64))
+                                (imap (map i64 cs/NetInterfaceState))) -> i64
+    (if (not (fx= (len addr) 4))
+      0
+      (let ((z (acc/os-net-zone-v4 (byte addr 0) (byte addr 1) (byte addr 2) (byte addr 3))))
+        (if (not is-native)
+          z
+          (let* ((scan (scan-ifcs-eff-loop ks imap addr nil))
+                 (denied (car scan))
+                 (on-link (cdr scan)))
+            (cond
+              (denied 0)
+              ((or (fx= z 0) (fx= z 1)) z)
+              (on-link 2)
+              ((fx= z 2) 0)
+              (t z)))))))
+
+  ;; Enforce Section 5.4 strict all-answers zone and sink-ceiling rule over raw 4-byte IPv4 addresses.
+  (def- check-all-v4-addrs-loop ((addrs (list str)) (is-native bool) (ks (list i64))
+                                 (imap (map i64 cs/NetInterfaceState)) (cap-zones i64)
+                                 (cap-sinks i64) (untrusted i64) (lo-dev i64)) -> bool
     (if (null addrs)
-      (res/Ok (reverse acc-rev))
+      t
       (let ((ab (car addrs)))
         (if (not (fx= (len ab) 4))
-          (res/Err "ERR_ARG")
-          (let* ((a (byte ab 0)) (b (byte ab 1)) (c (byte ab 2)) (d (byte ab 3))
-                 (z (ndns/os-net-dns-classify-v4 ab))
-                 (da (ndns/make-dnsaddrv4 ab a b c d z)))
-            (classify-v4-list-loop (cdr addrs) (cons da acc-rev)))))))
+          nil
+          (let* ((z (pipe-effective-zone-v4 ab is-native ks imap))
+                 (zs (acc/os-net-zone-sink z)))
+            (if (and (acc/os-net-zone-ok z cap-zones untrusted lo-dev)
+                     (fx> zs 0)
+                     (fx= (fxand cap-sinks zs) zs))
+              (check-all-v4-addrs-loop (cdr addrs) is-native ks imap cap-zones cap-sinks untrusted lo-dev)
+              nil))))))
 
   ;; Deterministic native longest-prefix route selection (ties: lowest ifc_id, never 127/8 or gateway, Section 5.4).
   (def- select-native-route-loop ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
@@ -824,44 +865,33 @@
                     (pol (cs/netbrokerstate-policy st))
                     (b (prof/netpolicy-backend pol))
                     (is-native (or (fx= b (prof/BACKEND-NATIVE)) (fx= b (prof/BACKEND-NATIVE-VMM))))
-                    (prefixes (if is-native
-                                (build-ifc-prefixes-loop (map-keys (cs/netbrokerstate-ifcs st))
-                                                         (cs/netbrokerstate-ifcs st) nil)
-                                nil))
-                    (zone-fn (if is-native
-                               (lambda ((da ndns/DnsAddrV4)) -> i64
-                                 (ndns/os-net-dns-effective-zone-v4 da prefixes))
-                               ndns/dnsaddrv4-zone)))
-               (match (classify-v4-list-loop addrs nil)
-                 ((res/Err _) (make-s3specresult nil "ERR_RIGHTS: zone" nil ticket from-cache cache-expires-ms))
-                 ((res/Ok daddrs)
-                   (match (ndns/os-net-dns-check-answers-effective
-                            daddrs zone-fn (cs/netcaprecord-zone-mask slot)
-                            (cs/netcaprecord-sink-mask slot)
-                            (b01 (cs/netprincipal-untrusted p))
-                            (cs/netbrokerstate-allow-loopback st))
-                     ((res/Err _) (make-s3specresult nil "ERR_RIGHTS: zone" nil ticket from-cache cache-expires-ms))
-                     ((res/Ok first-da)
-                       (let* ((first-ip (ndns/dnsaddrv4-bytes first-da))
-                              (eff-z (funcall zone-fn first-da)))
-                         (cond
-                           ((not is-native)
-                            (make-s3specresult t "" (make-routechoice 0 1 first-ip "" first-ip eff-z)
-                                               ticket from-cache cache-expires-ms))
-                           ((fx= (ndns/dnsaddrv4-a first-da) 127)
-                            (make-s3specresult nil "ERR_RIGHTS: no_route" nil ticket from-cache cache-expires-ms))
-                           (t
-                            (let ((rt-opt (select-native-route-loop
-                                            (map-keys (cs/netbrokerstate-ifcs st))
-                                            (cs/netbrokerstate-ifcs st) first-ip 0 -1 0 "")))
-                              (if (null rt-opt)
-                                (make-s3specresult nil "ERR_RIGHTS: no_route" nil ticket from-cache cache-expires-ms)
-                                (make-s3specresult
-                                  t ""
-                                  (make-routechoice (routechoice-ifc-id rt-opt) (routechoice-ifc-epoch rt-opt)
-                                                    (routechoice-next-hop rt-opt) (routechoice-src-addr rt-opt)
-                                                    first-ip eff-z)
-                                  ticket from-cache cache-expires-ms)))))))))))))))))
+                    (imap (cs/netbrokerstate-ifcs st))
+                    (iks (if is-native (map-keys imap) nil))
+                    (cap-zones (cs/netcaprecord-zone-mask slot))
+                    (cap-sinks (cs/netcaprecord-sink-mask slot))
+                    (untr (b01 (cs/netprincipal-untrusted p)))
+                    (lo-dev (cs/netbrokerstate-allow-loopback st)))
+               (if (or (not (acc/os-net-sinks-shape-p cap-sinks))
+                       (not (check-all-v4-addrs-loop addrs is-native iks imap cap-zones cap-sinks untr lo-dev)))
+                 (make-s3specresult nil "ERR_RIGHTS: zone" nil ticket from-cache cache-expires-ms)
+                 (let* ((first-ip (car addrs))
+                        (eff-z (pipe-effective-zone-v4 first-ip is-native iks imap)))
+                   (cond
+                     ((not is-native)
+                      (make-s3specresult t "" (make-routechoice 0 1 first-ip "" first-ip eff-z)
+                                         ticket from-cache cache-expires-ms))
+                     ((fx= (byte first-ip 0) 127)
+                      (make-s3specresult nil "ERR_RIGHTS: no_route" nil ticket from-cache cache-expires-ms))
+                     (t
+                      (let ((rt-opt (select-native-route-loop iks imap first-ip 0 -1 0 "")))
+                        (if (null rt-opt)
+                          (make-s3specresult nil "ERR_RIGHTS: no_route" nil ticket from-cache cache-expires-ms)
+                          (make-s3specresult
+                            t ""
+                            (make-routechoice (routechoice-ifc-id rt-opt) (routechoice-ifc-epoch rt-opt)
+                                              (routechoice-next-hop rt-opt) (routechoice-src-addr rt-opt)
+                                              first-ip eff-z)
+                            ticket from-cache cache-expires-ms))))))))))))))
 
   ;; S3 gated commit (Section 4.3): re-checks source-live, source ticket, and fresh clock for cache expiry;
   ;; discards speculative answer without adding DEP-RESOLVER on loss; installs DEP-RESOLVER on success.
@@ -935,11 +965,13 @@
                 (equal (routechoice-next-hop rt2) (routechoice-next-hop route))
                 (equal (routechoice-src-addr rt2) (routechoice-src-addr route))))))))
 
-  ;; S4 commit (Sections 4.1, 4.3, 4.6, 5.3, 5.4): source ticket, native route re-check, dial root,
-  ;; AlienFS egress, atomic native UDP tuple reservation, K7 charge, K3 ONESHOT burn, ConnRecord install.
-  (def net-s4-commit ((pipe NetPipeState) (op-id i64) (route RouteChoice)
-                      (ticket-opt (? DnsSourceTicket)) (pu url/ParsedUrl)
-                      (handle i64) (handle-gen i64) (is-udp-native bool)) -> PipeResult
+  ;; S4 commit with explicit candidate ephemeral ports (Sections 4.1, 4.3, 4.6, 5.3, 5.4, 6.7):
+  ;; source ticket, native route re-check, dial root, AlienFS egress, atomic native UDP tuple reservation
+  ;; using caller-supplied entropy ports (when non-empty), K7 charge, K3 ONESHOT burn, ConnRecord install.
+  (def net-s4-commit-ports ((pipe NetPipeState) (op-id i64) (route RouteChoice)
+                            (ticket-opt (? DnsSourceTicket)) (pu url/ParsedUrl)
+                            (handle i64) (handle-gen i64) (is-udp-native bool)
+                            (candidate-ports (list i64))) -> PipeResult
     (let* ((st (netpipestate-broker pipe))
            (pol (cs/netbrokerstate-policy st))
            (b (prof/netpolicy-backend pol))
@@ -1005,7 +1037,9 @@
                                   nil
                                   (let* ((tbl (if (has ttm iid) (get ttm iid) (ifc/net-tuple-table-new iid)))
                                          (seed (fx+ (fx* op-id 131) (ifc/tupletable-next-token-id tbl)))
-                                         (cands (s4-candidate-ports-loop 0 seed nil)))
+                                         (cands (if (null candidate-ports)
+                                                  (s4-candidate-ports-loop 0 seed nil)
+                                                  candidate-ports)))
                                     (ifc/net-tuple-reserve
                                       tbl iep (cs/oprecord-owner-dom op) (cs/oprecord-owner-gen op)
                                       (routechoice-src-addr route) (routechoice-peer-addr route)
@@ -1065,6 +1099,12 @@
                                              (netpipestate-read-permits pipe) (netpipestate-redirects pipe)
                                              (netpipestate-op-stages pipe) (netpipestate-next-ticket-id pipe))))
                                (pipe-ok pipe2 "s4_committed" 1 0 cid tid)))))))))))))))))
+
+  ;; S4 commit (Sections 4.1, 4.3, 4.6, 5.3, 5.4): delegates to net-s4-commit-ports with default candidates.
+  (def net-s4-commit ((pipe NetPipeState) (op-id i64) (route RouteChoice)
+                      (ticket-opt (? DnsSourceTicket)) (pu url/ParsedUrl)
+                      (handle i64) (handle-gen i64) (is-udp-native bool)) -> PipeResult
+    (net-s4-commit-ports pipe op-id route ticket-opt pu handle handle-gen is-udp-native nil))
 
   ;; Retire a ConnRecord at the pipeline level: close its bound native UDP tuple token (if any),
   ;; mark CLOSING, refund K7 ledgers, retire ConnRecord + unpinned OpRecord, and clear TX queue.
@@ -1374,6 +1414,29 @@
                                  (netpipestate-redirects pipe) (netpipestate-op-stages pipe)
                                  (netpipestate-next-ticket-id pipe))))
                    (pipe-ok pipe2 "htx_claimed" ms2 0 conn-id ticket-id))))))))))
+
+  ;; Remove one spent TxTicket by ticket-id from a connection's TX queue.
+  (def- retire-tx-ticket-loop ((qs (list TxTicket)) (tid i64)
+                               (acc-rev (list TxTicket))) -> (list TxTicket)
+    (if (null qs)
+      (reverse acc-rev)
+      (let ((tkt (car qs)))
+        (if (fx= (txticket-ticket-id tkt) tid)
+          (retire-tx-ticket-loop (cdr qs) tid acc-rev)
+          (retire-tx-ticket-loop (cdr qs) tid (cons tkt acc-rev))))))
+
+  ;; Retire a spent TxTicket from tx-queues[conn-id] once its last transport write returns (Section 4.6).
+  (def net-s8-tx-retire ((pipe NetPipeState) (conn-id i64) (ticket-id i64)) -> NetPipeState
+    (let ((qmap (netpipestate-tx-queues pipe)))
+      (if (not (has qmap conn-id))
+        pipe
+        (let* ((q2 (retire-tx-ticket-loop (get qmap conn-id) ticket-id nil))
+               (qmap2 (if (null q2) (del qmap conn-id) (put qmap conn-id q2))))
+          (make-netpipestate
+            (netpipestate-broker pipe) (netpipestate-dns-cache pipe) (netpipestate-dns-rates pipe)
+            (netpipestate-tuple-tables pipe) (netpipestate-ifcs pipe)
+            qmap2 (netpipestate-read-permits pipe) (netpipestate-redirects pipe)
+            (netpipestate-op-stages pipe) (netpipestate-next-ticket-id pipe))))))
 
   ;; Atomic net-send reservation-and-merge (Sections 4.1, 4.2, K17): adds DEP-PEER, reserves TX unit,
   ;; merges into caller provenance; on merge failure, refunds reservation BEFORE any claim sees it!
@@ -1698,9 +1761,9 @@
                                                        handle handle-gen nil))
                                (pub (core/net-publish-live st1 handle handle-gen (cs/PUB-CLASS-PEER)
                                                            t out head t t))
-                               (st2 (core/net-conn-retire (cs/netcallresult-state pub) conn-id)))
+                               (pipe-ret (net-pipe-retire-conn (net-pipe-with-broker pipe (cs/netcallresult-state pub)) conn-id)))
                           (make-piperesult t "redirect_not_followed: body_too_large; body_discarded"
-                                           (net-pipe-with-broker pipe st2)
+                                           pipe-ret
                                            (cs/netcallresult-outcome pub) 0 conn-id 0)))
                        (t
                         ;; Merge Location/head provenance (K17) into caller BEFORE next hop!
@@ -1731,23 +1794,22 @@
                                    (st-m (cs/net-broker-with-principals
                                            st-d (put (cs/netbrokerstate-principals st-d) odom p2)
                                            (cs/netbrokerstate-next-gen st-d)))
-                                   (st-cl (cs/net-broker-with-conns-resolves
-                                            st-m (put (cs/netbrokerstate-conns st-m) conn-id
-                                                      (cs/net-conn-with-state c (cs/CONN-STATE-CLOSING)))
-                                            (cs/netbrokerstate-resolves st-m)))
-                                   (st-ret0 (core/net-conn-retire (core/net-ledger-refund st-cl conn-id) conn-id))
+                                   (pipe-ret (net-pipe-retire-conn (net-pipe-with-broker pipe st-m) conn-id))
+                                   (st-ret0 (netpipestate-broker pipe-ret))
                                    ;; Clear retired hop's conn binding on OpRecord so next hop S4 can attach fresh conn.
-                                   (op-clr (cs/net-op-with-conn (get (cs/netbrokerstate-ops st-ret0) op-id)
-                                                                0 0 (cs/connrecord-ifc-id c)
-                                                                (cs/connrecord-ifc-epoch c)))
-                                   (st-ret (cs/net-broker-with-ops-handles
-                                             st-ret0 (put (cs/netbrokerstate-ops st-ret0) op-id op-clr)
-                                             (cs/netbrokerstate-handles st-ret0)
-                                             (cs/netbrokerstate-staged st-ret0)
-                                             (cs/netbrokerstate-next-rec-id st-ret0)
-                                             (cs/netbrokerstate-next-handle-id st-ret0)
-                                             (cs/netbrokerstate-next-gen st-ret0)
-                                             (cs/netbrokerstate-total-ops st-ret0)))
+                                   (st-ret (if (not (has (cs/netbrokerstate-ops st-ret0) op-id))
+                                             st-ret0
+                                             (let ((op-clr (cs/net-op-with-conn (get (cs/netbrokerstate-ops st-ret0) op-id)
+                                                                                0 0 (cs/connrecord-ifc-id c)
+                                                                                (cs/connrecord-ifc-epoch c))))
+                                               (cs/net-broker-with-ops-handles
+                                                 st-ret0 (put (cs/netbrokerstate-ops st-ret0) op-id op-clr)
+                                                 (cs/netbrokerstate-handles st-ret0)
+                                                 (cs/netbrokerstate-staged st-ret0)
+                                                 (cs/netbrokerstate-next-rec-id st-ret0)
+                                                 (cs/netbrokerstate-next-handle-id st-ret0)
+                                                 (cs/netbrokerstate-next-gen st-ret0)
+                                                 (cs/netbrokerstate-total-ops st-ret0)))))
                                    (snap (cs/make-netsnapshotauth
                                            (cs/connrecord-slot-id c) (cs/connrecord-slot-epoch c)
                                            (cs/connrecord-ifc-id c)
@@ -1762,12 +1824,12 @@
                                           same-orig (url/parsedurl-canonical next-pu)
                                           next-m next-hdrs next-b snap body-drain-bytes))
                                    (pipe2 (make-netpipestate
-                                            st-ret (netpipestate-dns-cache pipe) (netpipestate-dns-rates pipe)
-                                            (netpipestate-tuple-tables pipe) (netpipestate-ifcs pipe)
-                                            (del (netpipestate-tx-queues pipe) conn-id)
-                                            (netpipestate-read-permits pipe)
-                                            (put rmap op-id rs2) (netpipestate-op-stages pipe)
-                                            (netpipestate-next-ticket-id pipe))))
+                                            st-ret (netpipestate-dns-cache pipe-ret) (netpipestate-dns-rates pipe-ret)
+                                            (netpipestate-tuple-tables pipe-ret) (netpipestate-ifcs pipe-ret)
+                                            (netpipestate-tx-queues pipe-ret)
+                                            (netpipestate-read-permits pipe-ret)
+                                            (put rmap op-id rs2) (netpipestate-op-stages pipe-ret)
+                                            (netpipestate-next-ticket-id pipe-ret))))
                               (pipe-ok pipe2 (if (fx= step 1) "follow_same_origin" "follow_cross_origin")
                                        (cs/oprecord-milestone op-d) 0 0 0)))))))))))))))))
 

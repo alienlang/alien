@@ -24,18 +24,7 @@
   (import dw.aql_exec_fast :as sf)
   (import dw.aql_exec_ext :as ext)
   (import dw.aql_exec_semi :as sj)
-
-  ;; Build W balanced contiguous range pairs [(lo_0 . hi_0) ... (lo_{W-1} . hi_{W-1})] over [0..n).
-  (def- make-ranges ((w i64) (nw i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (fx>= w nw)
-      (reverse acc)
-      (let ((lo (fx/ (fx* w n) nw)) (hi (fx/ (fx* (fx+ w 1) n) nw)))
-        (make-ranges (fx+ w 1) nw n (if (fx< lo hi) (cons (cons lo hi) acc) acc)))))
-
-  ;; Clamp worker count to [1..min(64, n)].
-  (def- clamp-workers ((nw i64) (n i64)) -> i64
-    (let* ((w0 (cond ((fx< nw 1) 1) ((fx> nw 64) 64) (t nw))))
-      (if (fx> w0 n) n w0)))
+  (import dw.aql_exec_util :as au)
 
   ;; Fold list of worker Result<DwGlobalAcc, DwErr> in canonical ascending order.
   (def- fold-glob-results ((rs (list (res/Result av/DwGlobalAcc s/DwErr))) (acc (? av/DwGlobalAcc)))
@@ -55,24 +44,6 @@
       (match (car rs)
         ((res/Err e) (res/Err e))
         ((res/Ok g) (unwrap-grp-results (cdr rs) (cons g acc))))))
-
-  ;; Append all chunks from pvec src into dst.
-  (def- append-chunk-pv ((src (pvec c/DwChunk)) (i i64) (n i64) (dst (pvec c/DwChunk))) -> (pvec c/DwChunk)
-    (if (fx>= i n) dst (append-chunk-pv src (fx+ i 1) n (pvec-push dst (pvec-ref src i)))))
-
-  ;; Merge list of worker Result<(pvec DwChunk), DwErr> in ascending worker order.
-  (def- concat-worker-chunks ((rs (list (res/Result (pvec c/DwChunk) s/DwErr))) (acc (pvec c/DwChunk)))
-                             -> (res/Result (pvec c/DwChunk) s/DwErr)
-    (if (null rs)
-      (res/Ok acc)
-      (match (car rs)
-        ((res/Err e) (res/Err e))
-        ((res/Ok pv) (concat-worker-chunks (cdr rs) (append-chunk-pv pv 0 (pvec-len pv) acc))))))
-
-  ;; Convert plain (pvec DwChunk) into (pvec (pair DwChunk (? DwSelVec))) with nil SelVec (all rows active).
-  (def- chunks->all-items ((chs (pvec c/DwChunk)) (i i64) (n i64)
-                           (acc (pvec (pair c/DwChunk (? c/DwSelVec))))) -> (pvec (pair c/DwChunk (? c/DwSelVec)))
-    (if (fx>= i n) acc (chunks->all-items chs (fx+ i 1) n (pvec-push acc (cons (pvec-ref chs i) nil)))))
 
   ;; Parallel 8-band merge for large DirectArray results (e.g. 50K groups across 8 workers -> 8x faster!).
   (def- merge-band-u8 ((gs (pvec av/DwGrpResult)) (wi i64) (nw i64) (lo i64) (hi i64) (sl i64) (us !u8-vec)) -> u8-vec
@@ -109,54 +80,6 @@
   (def- list->pvec-grps ((gs (list av/DwGrpResult)) (acc (pvec av/DwGrpResult))) -> (pvec av/DwGrpResult)
     (if (null gs) acc (list->pvec-grps (cdr gs) (pvec-push acc (car gs)))))
 
-  ;; Copy band results back into full flat vector (or directly run parallel top-K per band!).
-  (def- copy-u8-band ((src u8-vec) (off i64) (i i64) (n i64) (dst !u8-vec)) -> !u8-vec
-    (if (fx>= i n) dst (copy-u8-band src off (fx+ i 1) n (u8-vec-set dst (fx+ off i) (u8-vec-ref src i)))))
-
-  (def- copy-i64-band ((src i64-vec) (off i64) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
-    (if (fx>= i n) dst (copy-i64-band src off (fx+ i 1) n (i64-vec-set dst (fx+ off i) (i64-vec-ref src i)))))
-
-  (def- copy-f64-band ((src f64-vec) (off i64) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
-    (if (fx>= i n) dst (copy-f64-band src off (fx+ i 1) n (f64-vec-set dst (fx+ off i) (f64-vec-ref src i)))))
-
-  (def- stitch-u8-bands ((bs (list (tuple i64 u8-vec (pvec i64-vec) (pvec f64-vec) (pvec i64-vec)))) (dst !u8-vec)) -> u8-vec
-    (if (null bs) dst
-      (let* ((b (car bs)) (lo (vec-ref b 0)) (su (vec-ref b 1)))
-        (stitch-u8-bands (cdr bs) (copy-u8-band su lo 0 (u8-vec-len su) dst)))))
-
-  (def- stitch-iv-bands ((bs (list (tuple i64 u8-vec (pvec i64-vec) (pvec f64-vec) (pvec i64-vec))))
-                         (ai i64) (na i64) (nslots i64) (dst !i64-vec)) -> i64-vec
-    (cond
-      ((fx>= ai na) dst)
-      ((null bs) dst)
-      (t (stitch-iv-bands (cdr bs) ai na nslots (stitch-iv-one-agg (car bs) 0 na nslots dst)))))
-
-  (def- stitch-iv-one-agg ((b (tuple i64 u8-vec (pvec i64-vec) (pvec f64-vec) (pvec i64-vec)))
-                           (ai i64) (na i64) (nslots i64) (dst !i64-vec)) -> !i64-vec
-    (if (fx>= ai na) dst
-      (let* ((lo (vec-ref b 0)) (sv (pvec-ref (vec-ref b 2) ai)))
-        (stitch-iv-one-agg b (fx+ ai 1) na nslots (copy-i64-band sv (fx+ (fx* ai nslots) lo) 0 (i64-vec-len sv) dst)))))
-
-  (def- stitch-fv-one-agg ((b (tuple i64 u8-vec (pvec i64-vec) (pvec f64-vec) (pvec i64-vec)))
-                           (ai i64) (na i64) (nslots i64) (dst !f64-vec)) -> !f64-vec
-    (if (fx>= ai na) dst
-      (let* ((lo (vec-ref b 0)) (sv (pvec-ref (vec-ref b 3) ai)))
-        (stitch-fv-one-agg b (fx+ ai 1) na nslots (copy-f64-band sv (fx+ (fx* ai nslots) lo) 0 (f64-vec-len sv) dst)))))
-
-  (def- stitch-fv-bands ((bs (list (tuple i64 u8-vec (pvec i64-vec) (pvec f64-vec) (pvec i64-vec))))
-                         (na i64) (nslots i64) (dst !f64-vec)) -> f64-vec
-    (if (null bs) dst (stitch-fv-bands (cdr bs) na nslots (stitch-fv-one-agg (car bs) 0 na nslots dst))))
-
-  (def- stitch-cv-one-agg ((b (tuple i64 u8-vec (pvec i64-vec) (pvec f64-vec) (pvec i64-vec)))
-                           (ai i64) (na i64) (nslots i64) (dst !i64-vec)) -> !i64-vec
-    (if (fx>= ai na) dst
-      (let* ((lo (vec-ref b 0)) (sv (pvec-ref (vec-ref b 4) ai)))
-        (stitch-cv-one-agg b (fx+ ai 1) na nslots (copy-i64-band sv (fx+ (fx* ai nslots) lo) 0 (i64-vec-len sv) dst)))))
-
-  (def- stitch-cv-bands ((bs (list (tuple i64 u8-vec (pvec i64-vec) (pvec f64-vec) (pvec i64-vec))))
-                         (na i64) (nslots i64) (dst !i64-vec)) -> i64-vec
-    (if (null bs) dst (stitch-cv-bands (cdr bs) na nslots (stitch-cv-one-agg (car bs) 0 na nslots dst))))
-
   (def- merge-band-aggs ((gs (pvec av/DwGrpResult)) (nw i64) (lo i64) (hi i64) (nslots i64) (kinds i64-vec)
                          (ai i64) (na i64) (ivs (pvec i64-vec)) (fvs (pvec f64-vec)) (cvs (pvec i64-vec)))
                         -> (tuple (pvec i64-vec) (pvec f64-vec) (pvec i64-vec))
@@ -182,7 +105,7 @@
                (all-additive-kinds-p (av/dwgrpplan-kinds pl) 0 na))
         (let* ((gpv (list->pvec-grps gs (pvec-empty)))
                (ng (pvec-len gpv))
-               (ranges (make-ranges 0 (clamp-workers nw nslots) nslots nil))
+               (ranges (au/dw-make-ranges 0 (au/dw-clamp-workers nw nslots) nslots nil))
                (bands (pmap (lambda ((rg (pair i64 i64)))
                               (let* ((lo (car rg)) (hi (cdr rg)) (blen (fx- hi lo))
                                      (us (merge-band-u8 gpv 0 ng lo hi lo (u8-vec-make blen 0)))
@@ -191,25 +114,15 @@
                                 (vec lo us (vec-ref t3 0) (vec-ref t3 1) (vec-ref t3 2))))
                             ranges)))
           (av/make-dwgrpresult pl cap0 0 (i64-vec-make 0 0) (vec-make 0 "")
-                               (stitch-u8-bands bands (u8-vec-make nslots 0))
-                               (stitch-iv-bands bands 0 na nslots (i64-vec-make (fx* nslots na) 0))
-                               (stitch-fv-bands bands na nslots (f64-vec-make (fx* nslots na) 0.0))
-                               (stitch-cv-bands bands na nslots (i64-vec-make (fx* nslots na) 0))))
+                               (au/dw-stitch-u8-bands bands (u8-vec-make nslots 0))
+                               (au/dw-stitch-iv-bands bands 0 na nslots (i64-vec-make (fx* nslots na) 0))
+                               (au/dw-stitch-fv-bands bands na nslots (f64-vec-make (fx* nslots na) 0.0))
+                               (au/dw-stitch-cv-bands bands na nslots (i64-vec-make (fx* nslots na) 0))))
         (av/dw-vec-grp-merge pl gs))))
 
   ;; True iff column ci has no NULL row in stripes [si..ns) (zone maps AND chunk validity bitmaps).
   (def- col-nonnull-st-p ((sts (pvec c/DwStripe)) (ci i64) (si i64) (ns i64)) -> bool
     (sf/dw-fast-col-nonnull-p sts ci si ns))
-
-  (def- match-cs-f64-aggs ((sc s/DwSchema) (aggs (pvec p/DwAggSpec))) -> i64
-    (if (not (fx= (pvec-len aggs) 2)) -1
-      (let ((a0 (pvec-ref aggs 0)) (a1 (pvec-ref aggs 1)))
-        (if (and (match (p/dwaggspec-op a0) (p/AggCountStar t) (_ nil))
-                 (match (p/dwaggspec-op a1) (p/AggSum t) (_ nil))
-                 (null (p/dwaggspec-expr a1))
-                 (fx>= (p/dwaggspec-col a1) 0) (fx< (p/dwaggspec-col a1) (s/dw-schema-col-count sc))
-                 (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) (p/dwaggspec-col a1))) (s/DwF64 t) (_ nil)))
-          (p/dwaggspec-col a1) -1))))
 
   (def- unwrap-dict-results ((rs (list (res/Result sf/DictGrpResult s/DwErr))) (acc (list sf/DictGrpResult)))
                             -> (res/Result (list sf/DictGrpResult) s/DwErr)
@@ -220,16 +133,6 @@
                           -> (res/Result (list (pair i64-vec f64-vec)) s/DwErr)
     (if (null rs) (res/Ok (reverse acc))
       (match (car rs) ((res/Err e) (res/Err e)) ((res/Ok p0) (unwrap-cs-results (cdr rs) (cons p0 acc))))))
-
-  (def- match-cnt-star-only-p ((aggs (pvec p/DwAggSpec))) -> bool
-    (and (fx= (pvec-len aggs) 1) (match (p/dwaggspec-op (pvec-ref aggs 0)) (p/AggCountStar t) (_ nil))))
-
-  ;; Direct unfiltered table chunks -> (pvec (pair DwChunk (? DwSelVec))) with 0 filter worklist overhead!
-  (def- tbl-all-items-st ((sts (pvec c/DwStripe)) (si i64) (ns i64)
-                          (acc (pvec (pair c/DwChunk (? c/DwSelVec))))) -> (pvec (pair c/DwChunk (? c/DwSelVec)))
-    (if (fx>= si ns) acc
-      (let* ((chs (c/dwstripe-chunks (pvec-ref sts si))) (nc (pvec-len chs)))
-        (tbl-all-items-st sts (fx+ si 1) ns (chunks->all-items chs 0 nc acc)))))
 
   (def- match-dict-str-pred-col ((sc s/DwSchema) (sts (pvec c/DwStripe)) (pr (? p/DwPred))) -> i64
     (if (null pr) -1
@@ -246,37 +149,25 @@
                  (col-nonnull-st-p sts fc 0 (pvec-len sts)))
           fc -1))))
 
-  (def- sum-i64-list ((xs (list i64)) (acc i64)) -> i64
-    (if (null xs) acc (sum-i64-list (cdr xs) (fx+ acc (car xs)))))
-
-  (def- list->pvec-cspair ((xs (list (pair i64-vec f64-vec))) (acc (pvec (pair i64-vec f64-vec)))) -> (pvec (pair i64-vec f64-vec))
-    (if (null xs) acc (list->pvec-cspair (cdr xs) (pvec-push acc (car xs)))))
-
-  (def- fold-m1m-results ((rs (list (res/Result (pair f64 i64) s/DwErr))) (fa f64) (ca i64)) -> (res/Result (pair f64 i64) s/DwErr)
-    (if (null rs) (res/Ok (cons fa ca))
-      (match (car rs)
-        ((res/Err e) (res/Err e))
-        ((res/Ok pr) (fold-m1m-results (cdr rs) (f64+ fa (car pr)) (fx+ ca (cdr pr)))))))
-
   ;; Fallback aggregation on an ALREADY-evaluated columnar DwTable (NEVER re-executes inp row-by-row!).
   (def- par-agg-fallback-tbl ((nw i64) (sc s/DwSchema) (tbl c/DwTable) (pred (? p/DwPred))
                              (gcs (pvec i64)) (aggs (pvec p/DwAggSpec)))
                             -> (res/Result (list (pvec s/DwVal)) s/DwErr) !actors
     (if (null pred)
       (ea/dw-exec-agg-general (re/dw-table->rows tbl) gcs aggs)
-      (let* ((work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (clamp-workers nw nw0)))
+      (let* ((work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (au/dw-clamp-workers nw nw0)))
         (if (fx<= w 1)
           (match (sv/dw-vec-filter-work-slice sc work pred 0 nw0)
             ((res/Err e) (res/Err e))
             ((res/Ok items)
              (ea/dw-exec-agg-general (re/dw-table->rows (sv/dw-vec-chunks->table sc (sv/dw-vec-mat-items items))) gcs aggs)))
-          (let* ((ranges (make-ranges 0 w nw0 nil))
+          (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                  (wres (pmap (lambda ((rg (pair i64 i64)))
                                (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
                                  ((res/Err e) (res/Err e))
                                  ((res/Ok items) (res/Ok (sv/dw-vec-mat-items items)))))
                              ranges)))
-            (match (concat-worker-chunks wres (pvec-empty))
+            (match (au/dw-concat-worker-chunks wres (pvec-empty))
               ((res/Err e) (res/Err e))
               ((res/Ok chs) (ea/dw-exec-agg-general (re/dw-table->rows (sv/dw-vec-chunks->table sc chs)) gcs aggs))))))))
 
@@ -291,15 +182,6 @@
     (if (null rs) (res/Ok (reverse acc))
       (match (car rs) ((res/Err e) (res/Err e)) ((res/Ok st) (unwrap-cd-results (cdr rs) (cons st acc))))))
 
-  (def- concat-row-lists ((ls (list (list (pvec s/DwVal)))) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
-    (if (null ls) (reverse acc) (concat-row-lists (cdr ls) (rev-append-rows (car ls) acc))))
-  (def- rev-append-rows ((xs (list (pvec s/DwVal))) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
-    (if (null xs) acc (rev-append-rows (cdr xs) (cons (car xs) acc))))
-
-  (def- list->pvec-d1h ((ps (list (pair i64-vec u8-vec))) (acc (pvec (pair i64-vec u8-vec))))
-                       -> (pvec (pair i64-vec u8-vec))
-    (if (null ps) acc (list->pvec-d1h (cdr ps) (pvec-push acc (car ps)))))
-
   ;; Parallel vectorized conditional CASE WHEN agg (Global & small-span Direct1 Grouped: Q8, Q12, Q14!).
   (def- try-par-cond-agg ((nw i64) (sc s/DwSchema) (tbl c/DwTable) (pred (? p/DwPred))
                           (gcs (pvec i64)) (aggs (pvec p/DwAggSpec))) -> (res/Result (? (list (pvec s/DwVal))) s/DwErr) !actors
@@ -308,14 +190,14 @@
         (res/Ok nil)
         (let* ((work (sv/dw-vec-collect-stripe-work tbl pred))
                (nw0 (pvec-len work))
-               (w (clamp-workers nw nw0)))
+               (w (au/dw-clamp-workers nw nw0)))
           (cond
             ((fx= (pvec-len gcs) 0)
              (if (fx<= nw0 0)
                (match (ext/dw-ext-cond-global-slice sc cas (pvec-empty) 0 0)
                  ((res/Err e) (res/Err e))
                  ((res/Ok st0) (res/Ok (ext/dw-ext-cond-global-finalize cas st0))))
-               (let* ((ranges (make-ranges 0 w nw0 nil))
+               (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                       (wres (pmap (lambda ((rg (pair i64 i64)))
                                     (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
                                       ((res/Err e) (res/Err e))
@@ -330,13 +212,13 @@
                     (int-ok (match gty (s/DwI64 t) (s/DwI32 t) (s/DwDate32 t) (_ nil)))
                     (sts (c/dwtable-stripes tbl)))
                (if (or (not int-ok) (fx<= nw0 0)) (res/Ok nil)
-                 (let* ((zm0 (col-int-zone-st sts gci 0 (pvec-len sts) nil)))
+                 (let* ((zm0 (au/dw-col-int-zone-st sts gci 0 (pvec-len sts) nil)))
                    (if (null zm0) (res/Ok nil)
                      (match zm0
                        ((c/IntZone mn mx nn _ _)
                         (let ((span (fx+ (fx- mx mn) 1)))
                           (if (or (fx= nn 0) (fx< span 1) (fx> span 8192)) (res/Ok nil)
-                            (let* ((ranges (make-ranges 0 w nw0 nil))
+                            (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                                    (wres (pmap (lambda ((rg (pair i64 i64)))
                                                  (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
                                                    ((res/Err e) (res/Err e))
@@ -347,22 +229,9 @@
                                 ((res/Ok sts2) (res/Ok (ext/dw-ext-cond-grp-finalize cas (ext/dw-ext-cond-grp-merge sts2) mn gty))))))))
                        (_ (res/Ok nil)))))))))))))
 
-  (def- col-int-zone-st ((sts (pvec c/DwStripe)) (ci i64) (si i64) (ns i64) (acc (? c/DwZoneMap))) -> (? c/DwZoneMap)
-    (if (fx>= si ns) acc
-      (let* ((zms (c/dwstripe-zones (pvec-ref sts si))))
-        (if (not (fx< ci (pvec-len zms))) nil
-          (let ((zm (pvec-ref zms ci)))
-            (match zm
-              ((c/IntZone mn mx nn nl fl)
-               (if (null acc)
-                 (col-int-zone-st sts ci (fx+ si 1) ns zm)
-                 (match acc
-                   ((c/IntZone amn amx ann anl afl)
-                    (let ((mn1 (cond ((fx= ann 0) mn) ((fx= nn 0) amn) ((fx< mn amn) mn) (t amn)))
-                          (mx1 (cond ((fx= ann 0) mx) ((fx= nn 0) amx) ((fx> mx amx) mx) (t amx))))
-                      (col-int-zone-st sts ci (fx+ si 1) ns (c/IntZone mn1 mx1 (fx+ ann nn) (fx+ anl nl) (fxor afl fl)))))
-                   (_ nil))))
-              (_ nil)))))))
+  ;; Build integer list [i .. n-1] for parallel partition ids.
+  (def- make-part-ids ((i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc) (make-part-ids (fx+ i 1) n (cons i acc))))
 
   ;; Parallel vectorized Multi-Key (1..3 int keys) GROUP BY + COUNT(DISTINCT) + Optional CASE SUM (Q16, Q21!).
   (def- try-par-grp-cd ((nw i64) (sc s/DwSchema) (tbl c/DwTable) (pred (? p/DwPred))
@@ -370,61 +239,42 @@
                        -> (res/Result (? (list (pvec s/DwVal))) s/DwErr) !actors
     (let ((cdpl (ext/dw-ext-plan-grp-cd tbl gcs aggs)))
       (if (null cdpl) (res/Ok nil)
-        (let* ((work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (clamp-workers nw nw0)))
+        (let* ((work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (au/dw-clamp-workers nw nw0)))
           (if (fx<= nw0 0) (res/Ok (list))
-            (let* ((ranges (make-ranges 0 w nw0 nil))
+            (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
+                   (use-po (and (fx> w 1) (not (null (cdr ranges)))))
                    (wres (pmap (lambda ((rg (pair i64 i64)))
                                  (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
                                    ((res/Err e) (res/Err e))
-                                   ((res/Ok items) (ext/dw-ext-grp-cd-slice sc cdpl items 0 (pvec-len items)))))
+                                   ((res/Ok items)
+                                    (if use-po
+                                      (ext/dw-ext-grp-cd-slice-ponly sc cdpl items 0 (pvec-len items))
+                                      (ext/dw-ext-grp-cd-slice sc cdpl items 0 (pvec-len items))))))
                                ranges)))
               (match (unwrap-cd-results wres nil)
                 ((res/Err e) (res/Err e))
-                ((res/Ok sts) (res/Ok (ext/dw-ext-grp-cd-finalize cdpl (ext/dw-ext-grp-cd-merge sts)))))))))))
+                ((res/Ok sts)
+                 (if (or (fx<= w 1) (null (cdr sts)) (fx< (ext/dw-ext-grp-cd-total-pcnt sts) 16384))
+                   (res/Ok (ext/dw-ext-grp-cd-finalize cdpl (ext/dw-ext-grp-cd-merge sts)))
+                   (let* ((pids (make-part-ids 0 w nil))
+                          (rls (pmap (lambda ((pid i64))
+                                       (ext/dw-ext-grp-cd-finalize cdpl (ext/dw-ext-grp-cd-merge-part sts pid w)))
+                                     pids)))
+                     (res/Ok (au/dw-concat-row-lists rls nil))))))))))))
 
   ;; Parallel stripe builder: each worker builds its own DwStripes (with zone maps) in parallel!
-  (def- build-stripes-range ((sc s/DwSchema) (chs (pvec c/DwChunk)) (lo i64) (hi i64) (acc (pvec c/DwStripe)))
-                             -> (pvec c/DwStripe)
-    (if (fx>= lo hi) acc
-      (let* ((end (let ((e (fx+ lo 32))) (if (fx> e hi) hi e)))
-             (sub (slice-chunk-pv chs lo end (pvec-empty))))
-        (build-stripes-range sc chs end hi (pvec-push acc (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc sub 0))))))
-
-  (def- slice-chunk-pv ((chs (pvec c/DwChunk)) (i i64) (hi i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
-    (if (fx>= i hi) acc (slice-chunk-pv chs (fx+ i 1) hi (pvec-push acc (pvec-ref chs i)))))
-
-  (def- append-stripes-pv ((src (pvec c/DwStripe)) (i i64) (n i64) (dst (pvec c/DwStripe))) -> (pvec c/DwStripe)
-    (if (fx>= i n) dst (append-stripes-pv src (fx+ i 1) n (pvec-push dst (pvec-ref src i)))))
-
-  (def- concat-stripe-pvs ((ls (list (pvec c/DwStripe))) (acc (pvec c/DwStripe))) -> (pvec c/DwStripe)
-    (if (null ls) acc (concat-stripe-pvs (cdr ls) (append-stripes-pv (car ls) 0 (pvec-len (car ls)) acc))))
-
   (def- par-chunks->table ((nw i64) (sc s/DwSchema) (chs (pvec c/DwChunk))) -> c/DwTable !actors
-    (let* ((nc (pvec-len chs)) (n-st (fx/ (fx+ nc 31) 32)) (w (clamp-workers nw n-st)))
+    (let* ((nc (pvec-len chs)) (n-st (fx/ (fx+ nc 31) 32)) (w (au/dw-clamp-workers nw n-st)))
       (if (fx<= w 1)
         (sv/dw-vec-chunks->table sc chs)
-        (let* ((ranges (make-ranges 0 w n-st nil))
+        (let* ((ranges (au/dw-make-ranges 0 w n-st nil))
                (ss (pmap (lambda ((rg (pair i64 i64)))
                            (let* ((lo (fx* (car rg) 32))
                                   (hi0 (fx* (cdr rg) 32))
                                   (hi (if (fx> hi0 nc) nc hi0)))
-                             (build-stripes-range sc chs lo hi (pvec-empty))))
+                             (au/dw-build-stripes-range sc chs lo hi (pvec-empty))))
                          ranges)))
-          (c/dw-table-from-stripes sc (concat-stripe-pvs ss (pvec-empty)))))))
-
-  ;; Extract pure column-index vector when PlanProject is strictly [ExprCol c0, ExprCol c1, ...].
-  (def- extract-col-proj-lp ((es (pvec p/DwExpr)) (i i64) (n i64) (acc (pvec i64))) -> (? (pvec i64))
-    (if (fx>= i n) acc
-      (match (pvec-ref es i)
-        ((p/ExprCol ci) (extract-col-proj-lp es (fx+ i 1) n (pvec-push acc ci)))
-        (_ nil))))
-
-  (def- rename-proj-schema ((sc s/DwSchema) (cols (pvec i64)) (nms (pvec str)) (i i64) (n i64)
-                            (acc (pvec s/DwColDef))) -> s/DwSchema
-    (if (fx>= i n) (s/make-dwschema (s/dwschema-name sc) acc (pvec-empty) 0)
-      (let* ((oc (pvec-ref (s/dwschema-cols sc) (pvec-ref cols i)))
-             (nm (if (fx< i (pvec-len nms)) (pvec-ref nms i) (s/dwcoldef-name oc))))
-        (rename-proj-schema sc cols nms (fx+ i 1) n (pvec-push acc (s/make-dwcoldef nm (s/dwcoldef-type oc) (s/dwcoldef-nullable oc)))))))
+          (c/dw-table-from-stripes sc (au/dw-concat-stripe-pvs ss (pvec-empty)))))))
 
   ;; Parallel High-Cardinality Direct1 + Unboxed Pushed HAVING (span <= 2M; zero-merge L2-resident when stripes disjoint!).
   (def- try-par-direct1-having ((nw i64) (tbl c/DwTable) (pred (? p/DwPred))
@@ -433,17 +283,17 @@
       (cond
         ((null dpl) (res/Ok (cons nil nil)))
         ((and (null pred) (ext/dw-ext-stripes-disjoint-p tbl (pvec-ref gcs 0)))
-         (let* ((sts (c/dwtable-stripes tbl)) (ns (pvec-len sts)) (w (clamp-workers nw ns))
-                (ranges (make-ranges 0 w ns nil))
+         (let* ((sts (c/dwtable-stripes tbl)) (ns (pvec-len sts)) (w (au/dw-clamp-workers nw ns))
+                (ranges (au/dw-make-ranges 0 w ns nil))
                 (rl (pmap (lambda ((rg (pair i64 i64)))
                             (ext/dw-ext-direct1-stripe-having dpl sts (car rg) (cdr rg)))
                           ranges)))
-           (res/Ok (cons t (concat-row-lists rl nil)))))
+           (res/Ok (cons t (au/dw-concat-row-lists rl nil)))))
         (t
          (let* ((sc (c/dwtable-schema tbl))
-                (work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (clamp-workers nw nw0)))
+                (work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (au/dw-clamp-workers nw nw0)))
            (if (fx<= nw0 0) (res/Ok (cons t nil))
-             (let* ((ranges (make-ranges 0 w nw0 nil))
+             (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                     (wres (pmap (lambda ((rg (pair i64 i64)))
                                   (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
                                     ((res/Err e) (res/Err e))
@@ -452,13 +302,13 @@
                (match (unwrap-d1h-results wres nil)
                  ((res/Err e) (res/Err e))
                  ((res/Ok ps)
-                  (let* ((pv (list->pvec-d1h ps (pvec-empty)))
+                  (let* ((pv (au/dw-list->pvec-d1h ps (pvec-empty)))
                          (span (ext/dwdirect1havingplan-span dpl))
-                         (brgs (make-ranges 0 (clamp-workers w span) span nil))
+                         (brgs (au/dw-make-ranges 0 (au/dw-clamp-workers w span) span nil))
                          (rl (pmap (lambda ((rg (pair i64 i64)))
                                      (ext/dw-ext-direct1-band-having dpl pv (car rg) (cdr rg)))
                                    brgs)))
-                    (res/Ok (cons t (concat-row-lists rl nil)))))))))))))
+                    (res/Ok (cons t (au/dw-concat-row-lists rl nil)))))))))))))
 
   (def- unwrap-d1h-results ((rs (list (res/Result (pair i64-vec u8-vec) s/DwErr))) (acc (list (pair i64-vec u8-vec))))
                            -> (res/Result (list (pair i64-vec u8-vec)) s/DwErr)
@@ -506,7 +356,7 @@
                   (lty (s/dwcoldef-type (pvec-ref (s/dwschema-cols lsc) lk)))
                   (lsts (c/dwtable-stripes mltbl)))
              (if (or (fx< ac ln) (not (sv/dw-vec-int-join-type-p lty))) (res/Ok nil)
-               (let ((lzm (col-int-zone-st lsts lk 0 (pvec-len lsts) nil)))
+               (let ((lzm (au/dw-col-int-zone-st lsts lk 0 (pvec-len lsts) nil)))
                  (if (null lzm) (res/Ok nil)
                    (match lzm
                      ((c/IntZone lmin lmax lnn lnl _)
@@ -523,12 +373,12 @@
                                  (if (or (not (sv/dw-vec-int-join-type-p rty)) (fx>= rv (s/dw-schema-col-count rsc)))
                                    (res/Ok nil)
                                    (let* ((rwork (sv/dw-vec-collect-stripe-work mrtbl nil))
-                                          (nw0 (pvec-len rwork)) (w (clamp-workers nw nw0))
+                                          (nw0 (pvec-len rwork)) (w (au/dw-clamp-workers nw nw0))
                                           (knm (s/dwcoldef-name (pvec-ref (s/dwschema-cols lsc) lk)))
                                           (cnm (p/dwaggspec-alias (pvec-ref aggs 0))))
                                      (if (fx<= nw0 0)
                                        (res/Ok (ext/dw-ext-left-join-cnt-finalize mltbl lk lmin (i64-vec-make span 0) knm cnm))
-                                       (let* ((ranges (make-ranges 0 w nw0 nil))
+                                       (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                                               (wres (pmap (lambda ((rg (pair i64 i64)))
                                                             (match (sv/dw-vec-filter-work-slice rsc rwork nil (car rg) (cdr rg))
                                                               ((res/Err e) (res/Err e))
@@ -549,12 +399,12 @@
                           (tbl c/DwTable) (pred (? p/DwPred)) (gcs (pvec i64)) (aggs (pvec p/DwAggSpec))
                           (cnt-only bool) (cs-fcol i64)) -> (res/Result (list (pvec s/DwVal)) s/DwErr) !actors
     (let* ((sc (c/dwtable-schema tbl)) (sts (c/dwtable-stripes tbl))
-           (work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (clamp-workers nw nw0))
+           (work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (au/dw-clamp-workers nw nw0))
            (gcol (pvec-ref gcs 0))
            (dfcol (if (null pred) -2 (match-dict-str-pred-col sc sts pred))))
       (cond
         ((and cnt-only (or (null pred) (fx>= dfcol 0)) (fx> w 1))
-         (let* ((ranges (make-ranges 0 w nw0 nil))
+         (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                 (ds (pmap (lambda ((rg (pair i64 i64)))
                             (sf/dw-fast-dict-like-grp-slice work (car rg) (cdr rg) gcol dfcol pred 4096))
                           ranges)))
@@ -562,7 +412,7 @@
         ((fx<= w 1)
          (sv/dw-vec-eval-plan cfg tables (p/PlanHashAgg inp gcs aggs)))
         (t
-         (let* ((acol (if cnt-only -1 cs-fcol)) (ranges (make-ranges 0 w nw0 nil))
+         (let* ((acol (if cnt-only -1 cs-fcol)) (ranges (au/dw-make-ranges 0 w nw0 nil))
                 (wres (pmap (lambda ((rg (pair i64 i64)))
                               (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
                                 ((res/Err e) (res/Err e))
@@ -590,11 +440,11 @@
                ((res/Ok mrs) (if (not (null mrs)) (res/Ok mrs) (par-agg-fallback-tbl nw sc tbl pred gcs aggs)))))
             ;; Zero-filter-allocation fast path when pred is nil!
             ((null pred)
-             (let* ((all-it (tbl-all-items-st sts 0 (pvec-len sts) (pvec-empty)))
-                    (ni (pvec-len all-it)) (w (clamp-workers nw ni)))
+             (let* ((all-it (au/dw-tbl-all-items-st sts 0 (pvec-len sts) (pvec-empty)))
+                    (ni (pvec-len all-it)) (w (au/dw-clamp-workers nw ni)))
                (if (fx<= w 1)
                  (av/dw-vec-global-finalize sc (av/dw-vec-global-slice sc tbl all-it 0 ni aggs))
-                 (let* ((ranges (make-ranges 0 w ni nil))
+                 (let* ((ranges (au/dw-make-ranges 0 w ni nil))
                         (wres (pmap (lambda ((rg (pair i64 i64)))
                                       (res/Ok (av/dw-vec-global-slice sc tbl all-it (car rg) (cdr rg) aggs)))
                                     ranges)))
@@ -607,18 +457,18 @@
             (t
              (let* ((work (sv/dw-vec-collect-stripe-work tbl pred))
                     (nw0 (pvec-len work))
-                    (w (clamp-workers nw nw0))
+                    (w (au/dw-clamp-workers nw nw0))
                     (dfcol (if (and (fx= (pvec-len aggs) 1)
                                     (match (p/dwaggspec-op (pvec-ref aggs 0)) (p/AggCountStar t) (_ nil)))
                              (match-dict-str-pred-col sc sts pred) -1)))
                (cond
                  ;; Zero-SelVec parallel ChunkStrDict LIKE/Prefix/Eq COUNT(*) (ClickBench Q20!).
                  ((and (fx>= dfcol 0) (fx> w 1))
-                  (let* ((ranges (make-ranges 0 w nw0 nil))
+                  (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                          (cs (pmap (lambda ((rg (pair i64 i64)))
                                      (sf/dw-fast-dict-like-cnt-slice work (car rg) (cdr rg) dfcol pred))
                                    ranges)))
-                    (res/Ok (list (pvec-push (pvec-empty) (s/DwValI64 (sum-i64-list cs 0)))))))
+                    (res/Ok (list (pvec-push (pvec-empty) (s/DwValI64 (au/dw-sum-i64-list cs 0)))))))
                  ((fx<= w 1)
                   (sv/dw-vec-eval-plan cfg tables (p/PlanHashAgg inp gcs aggs)))
                  (t
@@ -637,16 +487,16 @@
                                      (_ nil))))
                                nil)))
                     (if (not (null m1m))
-                      (let* ((ranges (make-ranges 0 w nw0 nil))
+                      (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                              (wres (pmap (lambda ((rg (pair i64 i64)))
                                            (sf/dw-fast-f64-range-m1m-slice sc work (car rg) (cdr rg) (car m1m) (cdr m1m)))
                                          ranges)))
-                        (match (fold-m1m-results wres 0.0 0)
+                        (match (au/dw-fold-m1m-results wres 0.0 0)
                           ((res/Err e) (res/Err e))
                           ((res/Ok pr)
                            (res/Ok (list (pvec-push (pvec-empty)
                                                     (if (fx= (cdr pr) 0) (s/DwValNull) (s/DwValF64 (s/dw-f64-canon (car pr))))))))))
-                      (let* ((ranges (make-ranges 0 w nw0 nil))
+                      (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                              (wres (pmap (lambda ((rg (pair i64 i64)))
                                            (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
                                              ((res/Err e) (res/Err e))
@@ -661,15 +511,15 @@
         ;; Grouped agg: 1-pass fused Direct2 Q1 -> Zero-SelVec/Identity-Dict -> General Dict -> General Direct/Hash!
         (let ((d2q (sf/dw-fast-plan-d2-q1 tbl pred gcs aggs)))
           (if (not (null d2q))
-            (let* ((work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (clamp-workers nw nw0)))
+            (let* ((work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (au/dw-clamp-workers nw nw0)))
               (if (fx<= w 1)
                 (res/Ok (sf/dw-fast-d2-q1-finalize d2q (sf/dw-fast-d2-q1-slice d2q work 0 nw0)))
-                (let* ((ranges (make-ranges 0 w nw0 nil))
+                (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                        (accs (pmap (lambda ((rg (pair i64 i64))) (sf/dw-fast-d2-q1-slice d2q work (car rg) (cdr rg))) ranges)))
                   (res/Ok (sf/dw-fast-d2-q1-finalize d2q (sf/dw-fast-d2-q1-merge d2q accs))))))
             (let ((gpl (av/dw-vec-plan-grp tbl gcs aggs))
-                  (cs-fcol (match-cs-f64-aggs sc aggs))
-                  (cnt-only (match-cnt-star-only-p aggs)))
+                  (cs-fcol (au/dw-match-cs-f64-aggs sc aggs))
+                  (cnt-only (au/dw-match-cnt-star-only-p aggs)))
               (cond
                 ((null gpl)
                  (match (try-par-cond-agg nw sc tbl pred gcs aggs)
@@ -688,12 +538,12 @@
                 (t
                  (let* ((work (sv/dw-vec-collect-stripe-work tbl pred))
                         (nw0 (pvec-len work))
-                        (w (clamp-workers nw nw0)))
+                        (w (au/dw-clamp-workers nw nw0)))
                    (if (fx<= w 1)
                      (match (sv/dw-vec-filter-work-slice sc work pred 0 nw0)
                        ((res/Err e) (res/Err e))
                        ((res/Ok items) (av/dw-vec-grp-finalize (av/dw-vec-grp-slice gpl items 0 (pvec-len items)))))
-                     (let* ((ranges (make-ranges 0 w nw0 nil))
+                     (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                             (wres (pmap (lambda ((rg (pair i64 i64)))
                                           (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
                                             ((res/Err e) (res/Err e))
@@ -733,40 +583,40 @@
          (let* ((use-rng (and (match kind (p/JoinSemi t) (_ nil)) (fx> (ext/dwbitsetjoin-nrows bj) 0)
                               (fx>= (ext/dwbitsetjoin-bmax bj) (ext/dwbitsetjoin-bmin bj))))
                 (lwork (probe-range-work ltbl lpred lk (ext/dwbitsetjoin-bmin bj) (ext/dwbitsetjoin-bmax bj) use-rng))
-                (nw0 (pvec-len lwork)) (w (clamp-workers nw nw0)))
+                (nw0 (pvec-len lwork)) (w (au/dw-clamp-workers nw nw0)))
            (if (fx<= w 1)
              (match (sv/dw-vec-filter-work-slice lsc lwork lpred 0 nw0)
                ((res/Err e) (res/Err e))
                ((res/Ok litems)
                 (res/Ok (sv/dw-vec-chunks->table (sv/dw-vec-make-join-schema lsc rsc kind)
                                                  (ext/dw-ext-probe-bitset-join-slice bj kind lk litems 0 (pvec-len litems))))))
-             (let* ((ranges (make-ranges 0 w nw0 nil))
+             (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                     (wres (pmap (lambda ((rg (pair i64 i64)))
                                   (match (sv/dw-vec-filter-work-slice lsc lwork lpred (car rg) (cdr rg))
                                     ((res/Err e) (res/Err e))
                                     ((res/Ok litems) (res/Ok (ext/dw-ext-probe-bitset-join-slice bj kind lk litems 0 (pvec-len litems))))))
                                 ranges)))
-               (match (concat-worker-chunks wres (pvec-empty))
+               (match (au/dw-concat-worker-chunks wres (pvec-empty))
                  ((res/Err e) (res/Err e))
                  ((res/Ok jchs) (res/Ok (par-chunks->table nw (sv/dw-vec-make-join-schema lsc rsc kind) jchs))))))))
         (flip-ok
          (let* ((ht (sv/dw-vec-build-ht ltbl lk))
                 (use-rng (fx> (sv/dwvechashtable-nrows ht) 0))
                 (rwork (probe-range-work mrtbl nil rk (sv/dwvechashtable-bmin ht) (sv/dwvechashtable-bmax ht) use-rng))
-                (nw0 (pvec-len rwork)) (w (clamp-workers nw nw0)))
+                (nw0 (pvec-len rwork)) (w (au/dw-clamp-workers nw nw0)))
            (if (fx<= w 1)
              (match (sv/dw-vec-filter-work-slice rsc rwork nil 0 nw0)
                ((res/Err e) (res/Err e))
                ((res/Ok ritems)
                 (res/Ok (sv/dw-vec-chunks->table (sv/dw-vec-make-join-schema lsc rsc kind)
                                                  (sv/dw-vec-probe-join-flip-slice ht rk ritems 0 (pvec-len ritems))))))
-             (let* ((ranges (make-ranges 0 w nw0 nil))
+             (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                     (wres (pmap (lambda ((rg (pair i64 i64)))
                                   (match (sv/dw-vec-filter-work-slice rsc rwork nil (car rg) (cdr rg))
                                     ((res/Err e) (res/Err e))
                                     ((res/Ok ritems) (res/Ok (sv/dw-vec-probe-join-flip-slice ht rk ritems 0 (pvec-len ritems))))))
                                 ranges)))
-               (match (concat-worker-chunks wres (pvec-empty))
+               (match (au/dw-concat-worker-chunks wres (pvec-empty))
                  ((res/Err e) (res/Err e))
                  ((res/Ok jchs) (res/Ok (par-chunks->table nw (sv/dw-vec-make-join-schema lsc rsc kind) jchs))))))))
         (t
@@ -777,7 +627,7 @@
                                (fx> (sv/dwvechashtable-nrows ht) 0)
                                (fx< (fx* (sv/dwvechashtable-nrows ht) 4) (c/dwtable-total-rows ltbl))))
                 (lwork (probe-range-work ltbl lpred lk (sv/dwvechashtable-bmin ht) (sv/dwvechashtable-bmax ht) use-rng))
-                (nw0 (pvec-len lwork)) (w (clamp-workers nw nw0)))
+                (nw0 (pvec-len lwork)) (w (au/dw-clamp-workers nw nw0)))
            (if (fx<= w 1)
              (match (if use-semi
                       (sv/dw-vec-filter-work-slice-semi lsc ht lk lwork 0 nw0)
@@ -788,7 +638,7 @@
                               (sv/dw-vec-probe-join-slice ht kind lk litems 0 (pvec-len litems))
                               (sv/dw-vec-probe-join-2k-slice ht lk (pvec-ref lks 1) (pvec-ref rks 1) litems 0 (pvec-len litems)))))
                   (res/Ok (sv/dw-vec-chunks->table (sv/dw-vec-make-join-schema lsc rsc kind) jchs)))))
-             (let* ((ranges (make-ranges 0 w nw0 nil))
+             (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                     (wres (pmap (lambda ((rg (pair i64 i64)))
                                   (match (if use-semi
                                            (sv/dw-vec-filter-work-slice-semi lsc ht lk lwork (car rg) (cdr rg))
@@ -799,7 +649,7 @@
                                                (sv/dw-vec-probe-join-slice ht kind lk litems 0 (pvec-len litems))
                                                (sv/dw-vec-probe-join-2k-slice ht lk (pvec-ref lks 1) (pvec-ref rks 1) litems 0 (pvec-len litems)))))))
                                 ranges)))
-               (match (concat-worker-chunks wres (pvec-empty))
+               (match (au/dw-concat-worker-chunks wres (pvec-empty))
                  ((res/Err e) (res/Err e))
                  ((res/Ok jchs) (res/Ok (par-chunks->table nw (sv/dw-vec-make-join-schema lsc rsc kind) jchs)))))))))))
 
@@ -811,7 +661,13 @@
     (match (try-par-semi-table nw tables kind l r lks rks resid)
       ((res/Err e) (res/Err e))
       ((res/Ok mt)
-       (if (null mt) (par-eval-join-materialized nw cfg tables kind l r lks rks resid) (res/Ok mt)))))
+       (if (not (null mt)) (res/Ok mt)
+         (match (if (and (null resid) (match kind (p/JoinInner t) (_ nil)) (fx= (pvec-len lks) 1) (fx= (pvec-len rks) 1))
+                  (try-par-multi-join-table nw cfg tables (p/PlanHashJoin kind l r lks rks nil nil) nil)
+                  (res/Ok nil))
+           ((res/Err e) (res/Err e))
+           ((res/Ok mj)
+            (if (not (null mj)) (res/Ok mj) (par-eval-join-materialized nw cfg tables kind l r lks rks resid))))))))
 
   ;; Keep the existing materialized hash/probe path for unsupported join shapes and sparse key spans.
   (def- par-eval-join-materialized ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable))
@@ -867,20 +723,11 @@
         ((res/Err e) (res/Err e))
         ((res/Ok t3) (par-filter-rows (cdr rs) pred (if (es/dw-tri-true-p t3) (cons (car rs) acc) acc))))))
 
-  (def- project-schema-cols ((sc s/DwSchema) (proj (pvec i64)) (i i64) (n i64) (acc (pvec s/DwColDef))) -> s/DwSchema
-    (if (fx>= i n) (s/make-dwschema (s/dwschema-name sc) acc (pvec-empty) 0)
-      (project-schema-cols sc proj (fx+ i 1) n (pvec-push acc (pvec-ref (s/dwschema-cols sc) (pvec-ref proj i))))))
-
-  (def- rkeep-from-proj ((proj (pvec i64)) (ln i64) (i i64) (n i64) (acc (pvec i64))) -> (pvec i64)
-    (if (fx>= i n) acc
-      (let ((c (pvec-ref proj i)))
-        (rkeep-from-proj proj ln (fx+ i 1) n (if (fx>= c ln) (pvec-push acc (fx- c ln)) acc)))))
-
   ;; Fused PlanProject(PlanHashJoin JoinInner ...) -> ONLY flattens & gathers requested columns (4x-8x less memcpy & GC!).
   (def- try-par-proj-join-table ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable))
                                  (l p/DwPlan) (r p/DwPlan) (lk i64) (rk i64)
                                  (es (pvec p/DwExpr)) (nms (pvec str))) -> (res/Result (? c/DwTable) s/DwErr) !actors
-    (let ((cproj (extract-col-proj-lp es 0 (pvec-len es) (pvec-empty))))
+    (let ((cproj (au/dw-extract-col-proj-lp es 0 (pvec-len es) (pvec-empty))))
       (if (null cproj) (res/Ok nil)
         (match (par-eval-table nw cfg tables r)
           ((res/Err e) (res/Err e))
@@ -901,7 +748,7 @@
                                 (not (sv/dw-vec-int-join-type-p lty))
                                 (fx> (c/dwtable-total-rows mrtbl) (fx+ (fx* (c/dwtable-total-rows ltbl) 2) 1024)))
                           (res/Ok nil)
-                          (let* ((rk1 (rkeep-from-proj cproj ln 0 (pvec-len cproj) (pvec-empty)))
+                          (let* ((rk1 (au/dw-rkeep-from-proj cproj ln 0 (pvec-len cproj) (pvec-empty)))
                                  (rkeep (if (fx= (pvec-len rk1) 0) (pvec-push (pvec-empty) rk) rk1))
                                  (ht (sv/dw-vec-build-ht-cols mrtbl rk rkeep))
                                  (use-rng (fx> (sv/dwvechashtable-nrows ht) 0))
@@ -910,12 +757,12 @@
                                                 (fx> (sv/dwvechashtable-nrows ht) 0)
                                                 (fx< (fx* (sv/dwvechashtable-nrows ht) 4) (c/dwtable-total-rows ltbl))))
                                  (lwork (probe-range-work ltbl lpred lk (sv/dwvechashtable-bmin ht) (sv/dwvechashtable-bmax ht) use-rng))
-                                 (nw0 (pvec-len lwork)) (w (clamp-workers nw nw0))
+                                 (nw0 (pvec-len lwork)) (w (au/dw-clamp-workers nw nw0))
                                  (jsc (sv/dw-vec-make-join-schema lsc rsc (p/JoinInner)))
-                                 (out-sc (rename-proj-schema jsc cproj nms 0 (pvec-len cproj) (pvec-empty))))
+                                 (out-sc (au/dw-rename-proj-schema jsc cproj nms 0 (pvec-len cproj) (pvec-empty))))
                             (if (fx<= nw0 0)
                               (res/Ok (c/dw-table-from-stripes out-sc (pvec-empty)))
-                              (let* ((ranges (make-ranges 0 w nw0 nil))
+                              (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                                      (wres (pmap (lambda ((rg (pair i64 i64)))
                                                    (match (if use-semi
                                                             (sv/dw-vec-filter-work-slice-semi lsc ht lk lwork (car rg) (cdr rg))
@@ -923,7 +770,7 @@
                                                      ((res/Err e) (res/Err e))
                                                      ((res/Ok litems) (res/Ok (sv/dw-vec-probe-join-proj-slice ht lk ln cproj litems 0 (pvec-len litems))))))
                                                  ranges)))
-                                (match (concat-worker-chunks wres (pvec-empty))
+                                (match (au/dw-concat-worker-chunks wres (pvec-empty))
                                   ((res/Err e) (res/Err e))
                                   ((res/Ok jchs) (res/Ok (par-chunks->table nw out-sc jchs)))))))))))
                    (_ (res/Ok nil)))))))))))
@@ -951,8 +798,8 @@
              (dpl (ext/dw-ext-plan-direct1-having tbl gcs2 aggs2 hpred)))
         (if (or (null dpl) (not (ext/dw-ext-stripes-disjoint-p tbl (pvec-ref gcs2 0))))
           (res/Ok nil)
-          (let* ((sts (c/dwtable-stripes tbl)) (ns (pvec-len sts)) (w (clamp-workers nw ns))
-                 (ranges (make-ranges 0 w ns nil))
+          (let* ((sts (c/dwtable-stripes tbl)) (ns (pvec-len sts)) (w (au/dw-clamp-workers nw ns))
+                 (ranges (au/dw-make-ranges 0 w ns nil))
                  (ps (pmap (lambda ((rg (pair i64 i64)))
                              (ext/dw-ext-direct1-stripe-having-cols dpl sts (car rg) (cdr rg)))
                            ranges))
@@ -960,18 +807,22 @@
                  (anm (p/dwaggspec-alias (pvec-ref aggs2 0))))
             (res/Ok (ext/dw-ext-cols->d1h-table dpl ps knm anm)))))))
 
-  ;; PlanProject(PlanHashJoin JoinInner l r) as a columnar table: fused projected probe, else join then project.
+  ;; PlanProject(PlanHashJoin JoinInner l r) as a columnar table: fused unique-key probe-only, projected probe, else join then project.
   (def- par-eval-proj-join-table ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable)) (l p/DwPlan) (r p/DwPlan)
                                   (lks (pvec i64)) (rks (pvec i64)) (es (pvec p/DwExpr)) (nms (pvec str)))
                                  -> (res/Result (? c/DwTable) s/DwErr) !actors
     (if (and (fx= (pvec-len lks) 1) (fx= (pvec-len rks) 1))
-      (match (try-par-proj-join-table nw cfg tables l r (pvec-ref lks 0) (pvec-ref rks 0) es nms)
+      (match (try-par-multi-probe nw cfg tables (p/PlanHashJoin (p/JoinInner) l r lks rks nil nil) es nms)
         ((res/Err e) (res/Err e))
-        ((res/Ok mt)
-         (if (not (null mt)) (res/Ok mt)
-           (match (par-eval-table nw cfg tables (p/PlanHashJoin (p/JoinInner) l r lks rks nil nil))
+        ((res/Ok mp)
+         (if (not (null mp)) (res/Ok mp)
+           (match (try-par-proj-join-table nw cfg tables l r (pvec-ref lks 0) (pvec-ref rks 0) es nms)
              ((res/Err e) (res/Err e))
-             ((res/Ok mtbl) (res/Ok (if (null mtbl) nil (sv/dw-vec-project-table mtbl es nms))))))))
+             ((res/Ok mt)
+              (if (not (null mt)) (res/Ok mt)
+                (match (par-eval-table nw cfg tables (p/PlanHashJoin (p/JoinInner) l r lks rks nil nil))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok mtbl) (res/Ok (if (null mtbl) nil (sv/dw-vec-project-table mtbl es nms)))))))))))
       (match (par-eval-table nw cfg tables (p/PlanHashJoin (p/JoinInner) l r lks rks nil nil))
         ((res/Err e) (res/Err e))
         ((res/Ok mtbl) (res/Ok (if (null mtbl) nil (sv/dw-vec-project-table mtbl es nms)))))))
@@ -989,18 +840,18 @@
                 (id-p (sv/dw-vec-identity-proj-p proj (s/dw-schema-col-count sc))))
            (if (and (null pred) id-p)
              (res/Ok tbl)
-             (let* ((work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (clamp-workers nw nw0))
+             (let* ((work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (au/dw-clamp-workers nw nw0))
                     (use-proj (if id-p (pvec-empty) proj))
-                    (out-sc (if (fx= (pvec-len use-proj) 0) sc (project-schema-cols sc use-proj 0 (pvec-len use-proj) (pvec-empty)))))
+                    (out-sc (if (fx= (pvec-len use-proj) 0) sc (au/dw-project-schema-cols sc use-proj 0 (pvec-len use-proj) (pvec-empty)))))
                (if (fx<= w 1)
                  (sv/dw-vec-eval-table cfg tables pl)
-                 (let* ((ranges (make-ranges 0 w nw0 nil))
+                 (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                         (wres (pmap (lambda ((rg (pair i64 i64)))
                                       (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
                                         ((res/Err e) (res/Err e))
                                         ((res/Ok items) (res/Ok (sv/dw-vec-mat-items-proj items use-proj)))))
                                     ranges)))
-                   (match (concat-worker-chunks wres (pvec-empty))
+                   (match (au/dw-concat-worker-chunks wres (pvec-empty))
                      ((res/Err e) (res/Err e))
                      ((res/Ok chs) (res/Ok (par-chunks->table nw out-sc chs)))))))))))
       ;; Fused PlanProject(PlanScan ...) -> project ONLY requested columns during parallel scan (5x-10x faster CTEs!).
@@ -1011,22 +862,22 @@
                 (tbl (map-get-or tables tn (c/dw-table-from-stripes empty-sc (pvec-empty))))
                 (sc (c/dwtable-schema tbl))
                 (id-p (sv/dw-vec-identity-proj-p proj (s/dw-schema-col-count sc)))
-                (cproj (if id-p (extract-col-proj-lp es 0 (pvec-len es) (pvec-empty)) nil)))
+                (cproj (if id-p (au/dw-extract-col-proj-lp es 0 (pvec-len es) (pvec-empty)) nil)))
            (if (null cproj)
              (match (par-eval-table nw cfg tables (p/PlanScan tn proj pred))
                ((res/Err e) (res/Err e))
                ((res/Ok mtbl) (res/Ok (if (null mtbl) nil (sv/dw-vec-project-table mtbl es nms)))))
-             (let* ((work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (clamp-workers nw nw0))
-                    (out-sc (rename-proj-schema sc cproj nms 0 (pvec-len cproj) (pvec-empty))))
+             (let* ((work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (au/dw-clamp-workers nw nw0))
+                    (out-sc (au/dw-rename-proj-schema sc cproj nms 0 (pvec-len cproj) (pvec-empty))))
                (if (fx<= nw0 0)
                  (res/Ok (c/dw-table-from-stripes out-sc (pvec-empty)))
-                 (let* ((ranges (make-ranges 0 w nw0 nil))
+                 (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                         (wres (pmap (lambda ((rg (pair i64 i64)))
                                       (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
                                         ((res/Err e) (res/Err e))
                                         ((res/Ok items) (res/Ok (sv/dw-vec-mat-items-proj items cproj)))))
                                     ranges)))
-                   (match (concat-worker-chunks wres (pvec-empty))
+                   (match (au/dw-concat-worker-chunks wres (pvec-empty))
                      ((res/Err e) (res/Err e))
                      ((res/Ok chs) (res/Ok (par-chunks->table nw out-sc chs)))))))))))
       ((p/PlanProject (p/PlanHashJoin p/JoinInner (p/PlanHashJoin p/JoinInner l0 r0 lks0 rks0 nil b0) r lks rks nil b1) es nms)
@@ -1052,25 +903,9 @@
            ((res/Ok mt) (res/Ok (if (null mt) nil (sv/dw-vec-project-table mt es nms)))))
          (res/Ok nil)))
       ((p/PlanFilter inp pred)
-       (match (par-eval-table nw cfg tables inp)
+       (match (par-eval-filter-table nw cfg tables pl inp pred)
          ((res/Err e) (res/Err e))
-         ((res/Ok mtbl)
-          (if (null mtbl) (res/Ok nil)
-            (let* ((sc (c/dwtable-schema mtbl))
-                   (work (sv/dw-vec-collect-stripe-work mtbl pred))
-                   (nw0 (pvec-len work))
-                   (w (clamp-workers nw nw0)))
-              (if (fx<= w 1)
-                (sv/dw-vec-eval-table cfg tables pl)
-                (let* ((ranges (make-ranges 0 w nw0 nil))
-                       (wres (pmap (lambda ((rg (pair i64 i64)))
-                                     (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
-                                       ((res/Err e) (res/Err e))
-                                       ((res/Ok items) (res/Ok (sv/dw-vec-mat-items items)))))
-                                   ranges)))
-                  (match (concat-worker-chunks wres (pvec-empty))
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok chs) (res/Ok (par-chunks->table nw sc chs)))))))))))
+         ((res/Ok mt) (res/Ok mt))))
       ((p/PlanProject inp es nms)
        (match (par-eval-table nw cfg tables inp)
          ((res/Err e) (res/Err e))
@@ -1085,13 +920,6 @@
               ((res/Err e) (res/Err e))
               ((res/Ok crs) (par-eval-table nw cfg (map-put tables nm (re/dw-rows->table nm cns crs)) body)))))))
       (_ (sv/dw-vec-eval-table cfg tables pl))))
-
-  ;; Slice rows[off .. off + lim).
-  (def- par-slice-rows ((rs (list (pvec s/DwVal))) (off i64) (lim i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
-    (cond
-      ((or (null rs) (fx<= lim 0)) (reverse acc))
-      ((fx> off 0) (par-slice-rows (cdr rs) (fx- off 1) lim acc))
-      (t (par-slice-rows (cdr rs) 0 (fx- lim 1) (cons (car rs) acc)))))
 
   (def- par-build-right-star-ht ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable)) (r p/DwPlan) (rk i64) (rgcol i64))
                                 -> (res/Result (? sf/FastStarHT) s/DwErr) !actors
@@ -1140,10 +968,10 @@
             ((res/Ok ht)
              (if (null ht) (res/Ok (cons nil nil))
                (let* ((lwork (sv/dw-vec-collect-stripe-work ltbl lpred)) (nw0 (pvec-len lwork))
-                      (w (clamp-workers nw nw0)) (la (p/dwaggspec-col a1)))
+                      (w (au/dw-clamp-workers nw nw0)) (la (p/dwaggspec-col a1)))
                  (if (fx<= nw0 0)
                    (res/Ok (cons t nil))
-                   (let* ((ranges (make-ranges 0 w nw0 nil))
+                   (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                           (wres (pmap (lambda ((rg (pair i64 i64)))
                                         (match (sv/dw-vec-filter-work-slice lsc lwork lpred (car rg) (cdr rg))
                                           ((res/Err e) (res/Err e))
@@ -1168,57 +996,30 @@
            (par-fused-join-agg-gen nw cfg tables kind ltn lpred r lk rk gcs aggs))))
       (par-fused-join-agg-gen nw cfg tables kind ltn lpred r lk rk gcs aggs)))
 
-  ;; Build a 1-row-zone synthetic DwTable merging zone maps of ltbl and mrtbl so par-fused-join-agg gets REAL DirectArray / HashI64Pair plans!
-  (def- merge-col-zone-st ((sts (pvec c/DwStripe)) (ci i64) (si i64) (ns i64) (acc (? c/DwZoneMap))) -> (? c/DwZoneMap)
-    (if (fx>= si ns) acc
-      (let ((zms (c/dwstripe-zones (pvec-ref sts si))))
-        (if (not (fx< ci (pvec-len zms))) nil
-          (let ((zm (pvec-ref zms ci)))
-            (if (null acc)
-              (merge-col-zone-st sts ci (fx+ si 1) ns zm)
-              (match acc
-                ((c/IntZone amn amx ann anl afl)
-                 (match zm
-                   ((c/IntZone mn mx nn nl fl)
-                    (let ((mn1 (cond ((fx= ann 0) mn) ((fx= nn 0) amn) ((fx< mn amn) mn) (t amn)))
-                          (mx1 (cond ((fx= ann 0) mx) ((fx= nn 0) amx) ((fx> mx amx) mx) (t amx))))
-                      (merge-col-zone-st sts ci (fx+ si 1) ns (c/IntZone mn1 mx1 (fx+ ann nn) (fx+ anl nl) (fxor afl fl)))))
-                   (_ nil)))
-                (_ nil))))))))
-
-  (def- build-join-zones-lp ((sts (pvec c/DwStripe)) (ci i64) (nc i64) (acc (pvec c/DwZoneMap))) -> (pvec c/DwZoneMap)
-    (if (fx>= ci nc) acc
-      (let* ((zm (merge-col-zone-st sts ci 0 (pvec-len sts) nil))
-             (z1 (if (null zm) (c/IntZone 0 0 0 1 0) zm)))
-        (build-join-zones-lp sts (fx+ ci 1) nc (pvec-push acc z1)))))
-
-  (def- make-join-zone-tbl ((jsc s/DwSchema) (ltbl c/DwTable) (rtbl c/DwTable) (kind p/DwJoinKind)) -> c/DwTable
-    (let* ((ln (s/dw-schema-col-count (c/dwtable-schema ltbl)))
-           (rn (s/dw-schema-col-count (c/dwtable-schema rtbl)))
-           (left-only (match kind (p/JoinSemi t) (p/JoinAnti t) (p/JoinNullAwareAnti t) (_ nil)))
-           (z0 (build-join-zones-lp (c/dwtable-stripes ltbl) 0 ln (pvec-empty)))
-           (z1 (if left-only z0 (build-join-zones-lp (c/dwtable-stripes rtbl) 0 rn z0)))
-           (st (c/make-dwstripe 1 (pvec-empty) z1 (pvec-empty) (pvec-empty))))
-      (c/make-dwtable jsc (pvec-push (pvec-empty) st) (c/dwtable-total-rows ltbl) nil)))
-
   (def- par-fused-join-agg-gen ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable))
                                 (kind p/DwJoinKind) (ltn str) (lpred (? p/DwPred)) (r p/DwPlan)
                                 (lk i64) (rk i64) (gcs (pvec i64)) (aggs (pvec p/DwAggSpec))) -> (res/Result (pair bool (list (pvec s/DwVal))) s/DwErr) !actors
     (if (not (map-has tables ltn))
       (res/Err (s/DwErrNotFound (cat "table not found: " ltn)))
-      (match (par-eval-table nw cfg tables r)
-        ((res/Err e) (res/Err e))
-        ((res/Ok mrtbl)
-          (if (null mrtbl)
-            (res/Ok (cons nil nil))
-            (let* ((empty-sc (s/make-dwschema "" (pvec-empty) (pvec-empty) 0))
-                   (ltbl (map-get-or tables ltn (c/dw-table-from-stripes empty-sc (pvec-empty))))
-                   (lsc (c/dwtable-schema ltbl))
-                   (rsc (c/dwtable-schema mrtbl))
-                   (lty (s/dwcoldef-type (pvec-ref (s/dwschema-cols lsc) lk)))
-                   (rty (s/dwcoldef-type (pvec-ref (s/dwschema-cols rsc) rk)))
-                   (jsc (sv/dw-vec-make-join-schema lsc rsc kind))
-                   (is-inner (match kind (p/JoinInner t) (_ nil))))
+      (let* ((empty-sc (s/make-dwschema "" (pvec-empty) (pvec-empty) 0))
+             (ltbl (map-get-or tables ltn (c/dw-table-from-stripes empty-sc (pvec-empty)))))
+        (par-fused-join-agg-tbl nw cfg tables kind ltbl lpred r lk rk gcs aggs))))
+
+  ;; Parallel fused PlanHashAgg over PlanHashJoin on an evaluated left DwTable + right DwPlan.
+  (def- par-fused-join-agg-tbl ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable))
+                                (kind p/DwJoinKind) (ltbl c/DwTable) (lpred (? p/DwPred)) (r p/DwPlan)
+                                (lk i64) (rk i64) (gcs (pvec i64)) (aggs (pvec p/DwAggSpec))) -> (res/Result (pair bool (list (pvec s/DwVal))) s/DwErr) !actors
+    (match (par-eval-table nw cfg tables r)
+      ((res/Err e) (res/Err e))
+      ((res/Ok mrtbl)
+        (if (null mrtbl)
+          (res/Ok (cons nil nil))
+          (let* ((lsc (c/dwtable-schema ltbl))
+                 (rsc (c/dwtable-schema mrtbl))
+                 (lty (s/dwcoldef-type (pvec-ref (s/dwschema-cols lsc) lk)))
+                 (rty (s/dwcoldef-type (pvec-ref (s/dwschema-cols rsc) rk)))
+                 (jsc (sv/dw-vec-make-join-schema lsc rsc kind))
+                 (is-inner (match kind (p/JoinInner t) (_ nil))))
               (cond
                 ((or (not (and (sv/dw-vec-int-join-type-p lty) (sv/dw-vec-int-join-type-p rty)))
                      ;; Defer to par-probe-join-chunks flip path when right table is much bigger than left!
@@ -1237,14 +1038,14 @@
                                            (fx< (fx* (sv/dwvechashtable-nrows ht) 4) (c/dwtable-total-rows ltbl))))
                             (lwork (probe-range-work ltbl lpred lk (sv/dwvechashtable-bmin ht) (sv/dwvechashtable-bmax ht) use-rng))
                             (nw0 (pvec-len lwork))
-                            (w (clamp-workers nw nw0)))
+                            (w (au/dw-clamp-workers nw nw0)))
                        (cond
                          ((not (null cas))
                           (if (fx<= nw0 0)
                             (match (ext/dw-ext-cond-global-slice jsc cas (pvec-empty) 0 0)
                               ((res/Err e) (res/Err e))
                               ((res/Ok st0) (res/Ok (cons t (ext/dw-ext-cond-global-finalize cas st0)))))
-                            (let* ((ranges (make-ranges 0 w nw0 nil))
+                            (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                                    (wres (pmap (lambda ((rg (pair i64 i64)))
                                                  (match (if use-semi
                                                           (sv/dw-vec-filter-work-slice-semi lsc ht lk lwork (car rg) (cdr rg))
@@ -1252,7 +1053,7 @@
                                                    ((res/Err e) (res/Err e))
                                                    ((res/Ok litems)
                                                     (let* ((jchs (sv/dw-vec-probe-join-slice ht kind lk litems 0 (pvec-len litems)))
-                                                           (jitems (chunks->all-items jchs 0 (pvec-len jchs) (pvec-empty))))
+                                                           (jitems (au/dw-chunks->all-items jchs 0 (pvec-len jchs) (pvec-empty))))
                                                       (ext/dw-ext-cond-global-slice jsc cas jitems 0 (pvec-len jitems))))))
                                                ranges)))
                               (match (unwrap-cond-results wres nil)
@@ -1262,7 +1063,7 @@
                           (match (av/dw-vec-global-finalize jsc (av/dw-vec-global-slice jsc nil (pvec-empty) 0 0 aggs))
                             ((res/Err e) (res/Err e)) ((res/Ok rs) (res/Ok (cons t rs)))))
                          (t
-                          (let* ((ranges (make-ranges 0 w nw0 nil))
+                          (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                                  (wres (pmap (lambda ((rg (pair i64 i64)))
                                                (match (if use-semi
                                                         (sv/dw-vec-filter-work-slice-semi lsc ht lk lwork (car rg) (cdr rg))
@@ -1270,7 +1071,7 @@
                                                  ((res/Err e) (res/Err e))
                                                  ((res/Ok litems)
                                                   (let* ((jchs (sv/dw-vec-probe-join-slice ht kind lk litems 0 (pvec-len litems)))
-                                                         (jitems (chunks->all-items jchs 0 (pvec-len jchs) (pvec-empty))))
+                                                         (jitems (au/dw-chunks->all-items jchs 0 (pvec-len jchs) (pvec-empty))))
                                                     (res/Ok (av/dw-vec-global-slice jsc nil jitems 0 (pvec-len jitems) aggs))))))
                                              ranges)))
                             (match (fold-glob-results wres nil)
@@ -1281,7 +1082,7 @@
                                         (av/dw-vec-global-finalize jsc mg))
                                  ((res/Err e) (res/Err e)) ((res/Ok rs) (res/Ok (cons t rs)))))))))))))
                 (t
-                 (let* ((ztbl (make-join-zone-tbl jsc ltbl mrtbl kind))
+                 (let* ((ztbl (au/dw-make-join-zone-tbl jsc ltbl mrtbl kind))
                         (gpl (av/dw-vec-plan-grp ztbl gcs aggs)))
                    (if (null gpl)
                      (res/Ok (cons nil nil))
@@ -1292,10 +1093,10 @@
                                            (fx> (sv/dwvechashtable-nrows ht) 0)
                                            (fx< (fx* (sv/dwvechashtable-nrows ht) 4) (c/dwtable-total-rows ltbl))))
                             (lwork (probe-range-work ltbl lpred lk (sv/dwvechashtable-bmin ht) (sv/dwvechashtable-bmax ht) use-rng))
-                            (nw0 (pvec-len lwork)) (w (clamp-workers nw nw0)))
+                            (nw0 (pvec-len lwork)) (w (au/dw-clamp-workers nw nw0)))
                        (if (fx<= nw0 0)
                          (res/Ok (cons t nil))
-                         (let* ((ranges (make-ranges 0 w nw0 nil))
+                         (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                                 (wres (pmap (lambda ((rg (pair i64 i64)))
                                               (match (if use-semi
                                                        (sv/dw-vec-filter-work-slice-semi lsc ht lk lwork (car rg) (cdr rg))
@@ -1303,7 +1104,7 @@
                                                 ((res/Err e) (res/Err e))
                                                 ((res/Ok litems)
                                                  (let* ((jchs (sv/dw-vec-probe-join-slice ht kind lk litems 0 (pvec-len litems)))
-                                                        (jitems (chunks->all-items jchs 0 (pvec-len jchs) (pvec-empty))))
+                                                        (jitems (au/dw-chunks->all-items jchs 0 (pvec-len jchs) (pvec-empty))))
                                                    (res/Ok (av/dw-vec-grp-slice gpl jitems 0 (pvec-len jitems)))))))
                                             ranges)))
                            (match (unwrap-grp-results wres nil)
@@ -1312,7 +1113,7 @@
                               (if (null gs)
                                 (res/Ok (cons t nil))
                                 (match (av/dw-vec-grp-finalize (par-merge-grps w gpl gs))
-                                  ((res/Err e) (res/Err e)) ((res/Ok rs) (res/Ok (cons t rs))))))))))))))))))))
+                                  ((res/Err e) (res/Err e)) ((res/Ok rs) (res/Ok (cons t rs)))))))))))))))))))
 
   ;; Parallel fused PlanLimit(PlanProject(PlanSort(PlanHashAgg(PlanScan)))) -> 8-thread agg + unboxed Top-K!
   (def- try-par-agg-topn ((nw i64) (tables (map str c/DwTable)) (tn str) (proj (pvec i64)) (pred (? p/DwPred))
@@ -1326,26 +1127,26 @@
         (if (not (sv/dw-vec-identity-proj-p proj (s/dw-schema-col-count sc)))
           (res/Ok nil)
           (let ((gpl (av/dw-vec-plan-grp tbl gcs aggs))
-                (cnt-only (match-cnt-star-only-p aggs)))
+                (cnt-only (au/dw-match-cnt-star-only-p aggs)))
             (cond
               ((null gpl) (res/Ok nil))
               ;; Fast parallel ChunkStrDict DirectArray for TopN (ClickBench Q11, Q21 -> 0 SelVec, 0 hashing!).
               ((and (fx= (pvec-len gcs) 1) cnt-only
                     (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) (pvec-ref gcs 0))) (s/DwStrDict t) (_ nil))
                     (col-nonnull-st-p (c/dwtable-stripes tbl) (pvec-ref gcs 0) 0 (pvec-len (c/dwtable-stripes tbl))))
-               (let* ((work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (clamp-workers nw nw0))
+               (let* ((work (sv/dw-vec-collect-stripe-work tbl pred)) (nw0 (pvec-len work)) (w (au/dw-clamp-workers nw nw0))
                       (gcol (pvec-ref gcs 0))
                       (dfcol (if (null pred) -2 (match-dict-str-pred-col sc (c/dwtable-stripes tbl) pred))))
                  (cond
                    ((fx<= w 1) (res/Ok nil))
                    ((or (null pred) (fx>= dfcol 0))
-                    (let* ((ranges (make-ranges 0 w nw0 nil))
+                    (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                            (ds (pmap (lambda ((rg (pair i64 i64)))
                                        (sf/dw-fast-dict-like-grp-slice work (car rg) (cdr rg) gcol dfcol pred 4096))
                                      ranges)))
                       (res/Ok (sv/dw-vec-topn-rows (sf/dw-fast-dict-cnt-finalize (sf/dw-fast-dict-grp-merge ds 4096)) keys lim off))))
                    (t
-                    (let* ((ranges (make-ranges 0 w nw0 nil))
+                    (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                            (wres (pmap (lambda ((rg (pair i64 i64)))
                                          (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
                                            ((res/Err e) (res/Err e))
@@ -1360,7 +1161,7 @@
               (t
                (let* ((work (sv/dw-vec-collect-stripe-work tbl pred))
                       (nw0 (pvec-len work))
-                      (w (clamp-workers nw nw0))
+                      (w (au/dw-clamp-workers nw nw0))
                       (sts (c/dwtable-stripes tbl))
                       (d1-ok (and (null pred) (fx> w 1) (fx= (av/dwgrpplan-mode gpl) 0) (fx>= (av/dwgrpplan-cap0 gpl) 2048)
                                   (fx= (pvec-len keys) 1) (not (p/dwsortkey-nulls-first (pvec-ref keys 0)))
@@ -1370,7 +1171,7 @@
                    ((and d1-ok (fx= (av/dwgrpplan-na gpl) 1) (fx= (i64-vec-ref (av/dwgrpplan-kinds gpl) 0) 0)
                          (fx= (p/dwsortkey-col (pvec-ref keys 0)) 1) (fx< (c/dwtable-total-rows tbl) 2147483647))
                     (let* ((cap0 (av/dwgrpplan-cap0 gpl)) (min0 (av/dwgrpplan-min0 gpl)) (gcol (pvec-ref gcs 0))
-                           (ranges (make-ranges 0 w nw0 nil))
+                           (ranges (au/dw-make-ranges 0 w nw0 nil))
                            (vs (pmap (lambda ((rg (pair i64 i64)))
                                        (sf/dw-fast-direct1-cnt-slice work (car rg) (cdr rg) gcol min0 cap0))
                                      ranges))
@@ -1384,13 +1185,13 @@
                          (col-nonnull-st-p sts (i64-vec-ref (av/dwgrpplan-acols gpl) 1) 0 (pvec-len sts)))
                     (let* ((cap0 (av/dwgrpplan-cap0 gpl)) (min0 (av/dwgrpplan-min0 gpl))
                            (gcol (pvec-ref gcs 0)) (fcol (i64-vec-ref (av/dwgrpplan-acols gpl) 1))
-                           (ranges (make-ranges 0 w nw0 nil))
+                           (ranges (au/dw-make-ranges 0 w nw0 nil))
                            (ps (pmap (lambda ((rg (pair i64 i64)))
                                        (sf/dw-fast-direct1-cs-slice work (car rg) (cdr rg) gcol fcol min0 cap0))
                                      ranges))
-                           (ppv (list->pvec-cspair ps (pvec-empty)))
+                           (ppv (au/dw-list->pvec-cspair ps (pvec-empty)))
                            (kcap (fx+ off lim)) (desc (p/dwsortkey-desc (pvec-ref keys 0)))
-                           (brgs (make-ranges 0 (clamp-workers w cap0) cap0 nil))
+                           (brgs (au/dw-make-ranges 0 (au/dw-clamp-workers w cap0) cap0 nil))
                            (clists (pmap (lambda ((rg (pair i64 i64)))
                                            (sf/dw-fast-band-merge-topn-cs ppv (car rg) (cdr rg) kcap desc))
                                          brgs)))
@@ -1401,7 +1202,7 @@
                       ((res/Ok items)
                        (res/Ok (av/dw-vec-grp-finalize-topn (av/dw-vec-grp-slice gpl items 0 (pvec-len items)) keys lim off)))))
                    (t
-                    (let* ((ranges (make-ranges 0 w nw0 nil))
+                    (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                            (wres (pmap (lambda ((rg (pair i64 i64)))
                                          (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
                                            ((res/Err e) (res/Err e))
@@ -1427,30 +1228,13 @@
                              (let* ((gpv (list->pvec-grps gs (pvec-empty)))
                                     (cap0 (av/dwgrpplan-cap0 gpl)) (nslots (fx+ cap0 1))
                                     (kcap (fx+ off lim)) (desc (p/dwsortkey-desc (pvec-ref keys 0)))
-                                    (brgs (make-ranges 0 (clamp-workers w cap0) cap0 nil))
+                                    (brgs (au/dw-make-ranges 0 (au/dw-clamp-workers w cap0) cap0 nil))
                                     (clists (pmap (lambda ((rg (pair i64 i64)))
                                                     (sf/dw-fast-band-merge-topn gpv (car rg) (cdr rg) nslots kcap desc))
                                                   brgs)))
                                (res/Ok (sf/dw-fast-merge-topn-cands clists (av/dwgrpplan-min0 gpl) (av/dwgrpplan-gty0 gpl) desc lim off))))
                             (t
                              (res/Ok (av/dw-vec-grp-finalize-topn (par-merge-grps w gpl gs) keys lim off)))))))))))))))))
-
-  ;; True iff plan `pl` references table `nm` anywhere (used to verify single-use CTE fusion soundness!).
-  (def- plan-uses-table-p ((pl p/DwPlan) (nm str)) -> bool
-    (match pl
-      ((p/PlanScan tn _ _) (equal tn nm))
-      ((p/PlanFilter i _) (plan-uses-table-p i nm))
-      ((p/PlanProject i _ _) (plan-uses-table-p i nm))
-      ((p/PlanHashAgg i _ _) (plan-uses-table-p i nm))
-      ((p/PlanSort i _) (plan-uses-table-p i nm))
-      ((p/PlanTopN i _ _ _) (plan-uses-table-p i nm))
-      ((p/PlanLimit i _ _) (plan-uses-table-p i nm))
-      ((p/PlanDistinct i) (plan-uses-table-p i nm))
-      ((p/PlanWindow i _) (plan-uses-table-p i nm))
-      ((p/PlanHashJoin _ l r _ _ _ _) (or (plan-uses-table-p l nm) (plan-uses-table-p r nm)))
-      ((p/PlanSetOp _ l r) (or (plan-uses-table-p l nm) (plan-uses-table-p r nm)))
-      ((p/PlanWith wnm _ cte body) (or (plan-uses-table-p cte nm) (and (not (equal wnm nm)) (plan-uses-table-p body nm))))
-      (_ nil)))
 
   ;; Zero-materialization single-use filter-project CTE fusion into LEFT JOIN + GROUP BY left_key COUNT(right_col) (Q13: 0 MB alloc!).
   (def- try-par-left-join-cnt-direct ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable))
@@ -1473,7 +1257,7 @@
                   (rty (s/dwcoldef-type (pvec-ref (s/dwschema-cols rsc) rk-orig))))
              (if (not (and (sv/dw-vec-int-join-type-p lty) (sv/dw-vec-int-join-type-p rty)))
                (res/Ok nil)
-               (let ((lzm (col-int-zone-st lsts lk 0 (pvec-len lsts) nil)))
+               (let ((lzm (au/dw-col-int-zone-st lsts lk 0 (pvec-len lsts) nil)))
                  (if (null lzm) (res/Ok nil)
                    (match lzm
                      ((c/IntZone lmin lmax lnn lnl _)
@@ -1482,12 +1266,12 @@
                                 (not (check-unique-left-keys-st lsts lk lmin span 0 (pvec-len lsts) (u8-vec-make span 0))))
                           (res/Ok nil)
                           (let* ((rwork (sv/dw-vec-collect-stripe-work rtbl rpred))
-                                 (nw0 (pvec-len rwork)) (w (clamp-workers nw nw0))
+                                 (nw0 (pvec-len rwork)) (w (au/dw-clamp-workers nw nw0))
                                  (knm (s/dwcoldef-name (pvec-ref (s/dwschema-cols lsc) lk)))
                                  (cnm (p/dwaggspec-alias (pvec-ref aggs 0))))
                             (if (fx<= nw0 0)
                               (res/Ok (ext/dw-ext-left-join-cnt-finalize mltbl lk lmin (i64-vec-make span 0) knm cnm))
-                              (let* ((ranges (make-ranges 0 w nw0 nil))
+                              (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
                                      (wres (pmap (lambda ((rg (pair i64 i64)))
                                                    (match (sv/dw-vec-filter-work-slice rsc rwork rpred (car rg) (cdr rg))
                                                      ((res/Err e) (res/Err e))
@@ -1505,7 +1289,7 @@
                              -> (res/Result (? (list (pvec s/DwVal))) s/DwErr) !actors
     (match cte1
       ((p/PlanProject (p/PlanScan rtn rproj rpred) res1 _)
-       (let ((cproj (extract-col-proj-lp res1 0 (pvec-len res1) (pvec-empty))))
+       (let ((cproj (au/dw-extract-col-proj-lp res1 0 (pvec-len res1) (pvec-empty))))
          (if (or (null cproj) (not (map-has tables rtn))) (res/Ok nil)
            (let* ((empty-sc (s/make-dwschema "" (pvec-empty) (pvec-empty) 0))
                   (rtbl (map-get-or tables rtn (c/dw-table-from-stripes empty-sc (pvec-empty)))))
@@ -1514,7 +1298,7 @@
                (match body1
                  ((p/PlanWith nm2 cns2 (p/PlanHashAgg (p/PlanHashJoin p/JoinLeft l (p/PlanScan rnm2 rproj2 nil) lks rks nil _) gcs aggs) body2)
                   (if (and (equal rnm2 nm1) (sv/dw-vec-identity-proj-p rproj2 (pvec-len cproj))
-                           (not (plan-uses-table-p l nm1)) (not (plan-uses-table-p body2 nm1))
+                           (not (au/dw-plan-uses-table-p l nm1)) (not (au/dw-plan-uses-table-p body2 nm1))
                            (fx= (pvec-len lks) 1) (fx= (pvec-len rks) 1) (fx= (pvec-len aggs) 1))
                     (let* ((lk (pvec-ref lks 0)) (rk (pvec-ref rks 0)) (ac (p/dwaggspec-col (pvec-ref aggs 0)))
                            (ln-est (match l
@@ -1614,7 +1398,7 @@
                                 (sv/dw-vec-collect-stripe-work tbl pred)))
                         (n (pvec-len work))
                         (rs (pmap (lambda ((rg (pair i64 i64))) (sj/dw-semi-bits-slice sc work kc lo hi (car rg) (cdr rg)))
-                                  (make-ranges 0 (clamp-workers nw n) n nil))))
+                                  (au/dw-make-ranges 0 (au/dw-clamp-workers nw n) n nil))))
                    (match (unwrap-bits-results rs nil)
                      ((res/Err e) (res/Err e))
                      ((res/Ok bs) (res/Ok (sj/dw-semi-bits-merge bs lo hi)))))))))))))
@@ -1647,8 +1431,8 @@
                                            (match (sj/dw-semi-filter-slice sc work kb mode lk (car rg) (cdr rg))
                                              ((res/Err e) (res/Err e))
                                              ((res/Ok its) (res/Ok (sv/dw-vec-mat-items its)))))
-                                         (make-ranges 0 (clamp-workers nw n) n nil))))
-                          (match (concat-worker-chunks rs (pvec-empty))
+                                         (au/dw-make-ranges 0 (au/dw-clamp-workers nw n) n nil))))
+                          (match (au/dw-concat-worker-chunks rs (pvec-empty))
                             ((res/Err e) (res/Err e))
                             ((res/Ok cs) (res/Ok (par-chunks->table nw (sv/dw-vec-make-join-schema sc sc kind) cs)))))))))))))
           (_ (res/Ok nil))))))
@@ -1677,10 +1461,19 @@
                                       ranges) nil)
         ((res/Err e) (res/Err e))
         ((res/Ok sts)
-         (if (null sts) (res/Ok (cons t nil))
-           (match (ext/dw-ext-grp-cd-finalize-having cdpl (ext/dw-ext-grp-cd-merge sts) hpred)
-             ((res/Err e) (res/Err e))
-             ((res/Ok rs) (res/Ok (cons t rs)))))))))
+         (cond
+           ((null sts) (res/Ok (cons t nil)))
+           ((or (fx<= w 1) (null (cdr sts)) (fx< (ext/dw-ext-grp-cd-total-pcnt sts) 16384))
+            (match (ext/dw-ext-grp-cd-finalize-having cdpl (ext/dw-ext-grp-cd-merge sts) hpred)
+              ((res/Err e) (res/Err e))
+              ((res/Ok rs) (res/Ok (cons t rs)))))
+           (t
+            (match (unwrap-rows-results
+                     (pmap (lambda ((pid i64))
+                             (ext/dw-ext-grp-cd-finalize-having cdpl (ext/dw-ext-grp-cd-merge-part sts pid w) hpred))
+                           (make-part-ids 0 w nil)) nil)
+              ((res/Err e) (res/Err e))
+              ((res/Ok rs) (res/Ok (cons t rs))))))))))
 
   ;; Apply an optional fused HAVING predicate to finalized group rows -> (handled . rows).
   (def- having-rows ((hpred (? p/DwPred)) (rs (list (pvec s/DwVal)))) -> (res/Result (pair bool (list (pvec s/DwVal))) s/DwErr)
@@ -1690,7 +1483,7 @@
   ;; Unwrap per-partition row results and concatenate them in ascending partition order.
   (def- unwrap-rows-results ((rs (list (res/Result (list (pvec s/DwVal)) s/DwErr))) (acc (list (list (pvec s/DwVal)))))
                             -> (res/Result (list (pvec s/DwVal)) s/DwErr)
-    (if (null rs) (res/Ok (concat-row-lists (reverse acc) nil))
+    (if (null rs) (res/Ok (au/dw-concat-row-lists (reverse acc) nil))
       (match (car rs) ((res/Err e) (res/Err e)) ((res/Ok r) (unwrap-rows-results (cdr rs) (cons r acc))))))
 
   ;; Finalize global or grouped aggregates from selection-only probe slices.
@@ -1698,7 +1491,7 @@
                           (kb ext/DwBitSetJoin) (mode i64) (lk i64) (aggs (pvec p/DwAggSpec)) (hpred (? p/DwPred))
                           (gpl (? av/DwGrpPlan)) (cdpl (? ext/DwGrpCdPlan)) (dcol i64))
                          -> (res/Result (pair bool (list (pvec s/DwVal))) s/DwErr) !actors
-    (let* ((nw0 (pvec-len work)) (w (clamp-workers nw nw0)) (ranges (make-ranges 0 w nw0 nil)))
+    (let* ((nw0 (pvec-len work)) (w (au/dw-clamp-workers nw nw0)) (ranges (au/dw-make-ranges 0 w nw0 nil)))
       (cond
         ((fx= st 0)
          (match (fold-glob-results (pmap (lambda ((rg (pair i64 i64)))
@@ -1780,16 +1573,16 @@
                (let ((ix (sj/dw-uniq-idx-build mt rk)))
                  (if (null ix) (res/Ok nil) (mp-build-lp nw cfg tables (cdr js) lsc ln (cons (cons ix lk) acc)))))))))))
 
-  ;; Fused PlanProject over a >= 2-way left-deep unique-key INNER join chain of a base scan: one parallel probe pass
+  ;; Fused PlanProject over a >= 1-way left-deep unique-key INNER join chain of a base scan: one parallel probe pass
   ;; through all direct indexes that gathers ONLY the projected columns (no intermediate joined tables).
   (def- try-par-multi-probe ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable)) (jn p/DwPlan)
                              (es (pvec p/DwExpr)) (nms (pvec str))) -> (res/Result (? c/DwTable) s/DwErr) !actors
-    (let ((cproj (extract-col-proj-lp es 0 (pvec-len es) (pvec-empty)))
+    (let ((cproj (au/dw-extract-col-proj-lp es 0 (pvec-len es) (pvec-empty)))
           (sp (mp-spine jn nil)))
       (cond
         ((null cproj) (res/Ok nil))
         ((null sp) (res/Ok nil))
-        ((or (null (cdr sp)) (null (cdr (cdr sp)))) (res/Ok nil))
+        ((null (cdr sp)) (res/Ok nil))
         (t
          (match (car sp)
            ((p/PlanScan ltn lproj lpred)
@@ -1802,6 +1595,91 @@
                   ((res/Ok bs) (if (null bs) (res/Ok nil) (par-multi-probe-run nw ltbl lsc lpred bs cproj nms)))))))
            (_ (res/Ok nil)))))))
 
+  ;; Evaluate build sides and construct DwMpBuild payloads for a >= 1-way unique-key INNER join chain.
+  (def- mp-join-build-lp ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable)) (js (list (tuple p/DwPlan i64 i64)))
+                          (lsc s/DwSchema) (ln i64) (lrows i64) (acc (list sj/DwMpBuild)))
+                         -> (res/Result (? (list sj/DwMpBuild)) s/DwErr) !actors
+    (if (null js) (res/Ok (reverse acc))
+      (let ((lk (vec-ref (car js) 1)) (rk (vec-ref (car js) 2)))
+        (if (or (fx>= lk ln) (not (sj/dw-semi-int-key-p lsc lk))) (res/Ok nil)
+          (match (par-eval-table nw cfg tables (vec-ref (car js) 0))
+            ((res/Err e) (res/Err e))
+            ((res/Ok mt)
+             (if (or (null mt) (fx> (c/dwtable-total-rows mt) lrows)
+                     (not (sj/dw-semi-int-key-p (c/dwtable-schema mt) rk)))
+               (res/Ok nil)
+               (let ((b (sj/dw-mp-build mt lk rk)))
+                 (if (null b) (res/Ok nil) (mp-join-build-lp nw cfg tables (cdr js) lsc ln lrows (cons b acc)))))))))))
+
+  ;; Convert list of DwMpBuild into pvec in original spine order.
+  (def- list->pvec-mpb ((bs (list sj/DwMpBuild)) (acc (pvec sj/DwMpBuild))) -> (pvec sj/DwMpBuild)
+    (if (null bs) acc (list->pvec-mpb (cdr bs) (pvec-push acc (car bs)))))
+
+  ;; Fused >= 1-way unique-key INNER join chain WITH payload gather + optional post-filter (Q5, Q7, Q8, Q16!).
+  (def- try-par-multi-join-table ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable))
+                                  (jn p/DwPlan) (post-pred (? p/DwPred))) -> (res/Result (? c/DwTable) s/DwErr) !actors
+    (let ((sp (mp-spine jn nil)))
+      (if (or (null sp) (null (cdr sp))) (res/Ok nil)
+        (match (car sp)
+          ((p/PlanScan ltn lproj lpred)
+           (let* ((empty-sc (s/make-dwschema "" (pvec-empty) (pvec-empty) 0))
+                  (ltbl (map-get-or tables ltn (c/dw-table-from-stripes empty-sc (pvec-empty))))
+                  (lsc (c/dwtable-schema ltbl)) (ln (s/dw-schema-col-count lsc)))
+             (if (or (not (map-has tables ltn)) (not (sv/dw-vec-identity-proj-p lproj ln))) (res/Ok nil)
+               (match (mp-join-build-lp nw cfg tables (cdr sp) lsc ln (c/dwtable-total-rows ltbl) nil)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok bs)
+                  (if (null bs) (res/Ok nil)
+                    (let* ((po (sj/dw-mp-sort-probe-order bs))
+                           (jsc (sj/dw-mp-join-schema lsc bs))
+                           (bpv (list->pvec-mpb bs (pvec-empty)))
+                           (work (sv/dw-vec-collect-stripe-work ltbl lpred)) (n (pvec-len work))
+                           (rs (pmap (lambda ((rg (pair i64 i64)))
+                                       (sj/dw-mp-join-slice lsc jsc work (car po) (cdr po) bpv post-pred (car rg) (cdr rg)))
+                                     (au/dw-make-ranges 0 (au/dw-clamp-workers nw n) n nil))))
+                      (match (au/dw-concat-worker-chunks rs (pvec-empty))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok chs) (res/Ok (par-chunks->table nw jsc chs)))))))))))
+          (_ (res/Ok nil))))))
+
+  ;; Parallel columnar PlanFilter with sound disjunctive/conjunctive side-predicate pushdown and fused multi-join (Q5, Q7, Q19!).
+  (def- par-eval-filter-table ((nw i64) (cfg s/DwExecConfig) (tables (map str c/DwTable))
+                               (pl p/DwPlan) (inp p/DwPlan) (pred p/DwPred)) -> (res/Result (? c/DwTable) s/DwErr) !actors
+    (let ((inp2 (match inp
+                  ((p/PlanHashJoin p/JoinInner l r lks rks nil bloom)
+                   (if (match l ((p/PlanHashJoin p/JoinInner _ _ _ _ nil _) t) (_ nil))
+                     inp
+                     (let ((ln (au/dw-plan-col-count tables l)) (rn (au/dw-plan-col-count tables r)))
+                       (if (or (fx< ln 0) (fx< rn 0)) inp
+                         (let ((lp (au/dw-extract-side-pred pred 0 ln 0))
+                               (rp (au/dw-extract-side-pred pred ln (fx+ ln rn) ln)))
+                           (if (and (null lp) (null rp)) inp
+                             (p/PlanHashJoin (p/JoinInner) (au/dw-push-pred-plan tables l lp)
+                                             (au/dw-push-pred-plan tables r rp) lks rks nil bloom)))))))
+                  (_ inp))))
+      (match (try-par-multi-join-table nw cfg tables inp2 pred)
+        ((res/Err e) (res/Err e))
+        ((res/Ok mj)
+         (if (not (null mj)) (res/Ok mj)
+           (match (par-eval-table nw cfg tables inp2)
+             ((res/Err e) (res/Err e))
+             ((res/Ok mtbl)
+              (if (null mtbl) (res/Ok nil)
+                (let* ((sc (c/dwtable-schema mtbl))
+                       (work (sv/dw-vec-collect-stripe-work mtbl pred))
+                       (nw0 (pvec-len work)) (w (au/dw-clamp-workers nw nw0)))
+                  (if (fx<= w 1)
+                    (sv/dw-vec-eval-table cfg tables (p/PlanFilter inp2 pred))
+                    (let* ((ranges (au/dw-make-ranges 0 w nw0 nil))
+                           (wres (pmap (lambda ((rg (pair i64 i64)))
+                                         (match (sv/dw-vec-filter-work-slice sc work pred (car rg) (cdr rg))
+                                           ((res/Err e) (res/Err e))
+                                           ((res/Ok items) (res/Ok (sv/dw-vec-mat-items items)))))
+                                       ranges)))
+                      (match (au/dw-concat-worker-chunks wres (pvec-empty))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok chs) (res/Ok (par-chunks->table nw sc chs)))))))))))))))
+
   ;; Collect the sequential probe index/key arrays used by every worker.
   (def- mp-arrays ((bs (list (pair sj/DwUniqIdx i64))) (ixs (pvec sj/DwUniqIdx)) (lks (pvec i64)))
                   -> (pair (pvec sj/DwUniqIdx) (pvec i64))
@@ -1813,12 +1691,12 @@
                              (bs (list (pair sj/DwUniqIdx i64))) (proj (pvec i64)) (nms (pvec str)))
                             -> (res/Result (? c/DwTable) s/DwErr) !actors
     (let* ((ar (mp-arrays bs (pvec-empty) (pvec-empty)))
-           (sc (rename-proj-schema lsc proj nms 0 (pvec-len proj) (pvec-empty)))
+           (sc (au/dw-rename-proj-schema lsc proj nms 0 (pvec-len proj) (pvec-empty)))
            (work (sv/dw-vec-collect-stripe-work ltbl lpred)) (n (pvec-len work))
            (rs (pmap (lambda ((rg (pair i64 i64)))
                        (sj/dw-mp-slice lsc work (car ar) (cdr ar) proj (car rg) (cdr rg)))
-                     (make-ranges 0 (clamp-workers nw n) n nil))))
-      (match (concat-worker-chunks rs (pvec-empty))
+                     (au/dw-make-ranges 0 (au/dw-clamp-workers nw n) n nil))))
+      (match (au/dw-concat-worker-chunks rs (pvec-empty))
         ((res/Err e) (res/Err e))
         ((res/Ok chs) (res/Ok (par-chunks->table nw sc chs))))))
 
@@ -1831,14 +1709,18 @@
       (match pl
         ((p/PlanEmpty _) (res/Ok nil))
         ((p/PlanLimit (p/PlanProject (p/PlanSort (p/PlanHashAgg (p/PlanScan tn proj pred) gcs aggs) keys) es _) lim off)
-         (match (try-par-agg-topn nw tables tn proj pred gcs aggs keys lim off)
-           ((res/Err e) (res/Err e))
-           ((res/Ok mrs)
-            (if (not (null mrs))
-              (sv/dw-vec-proj-rows mrs es)
-              (match (dw-par-eval-plan nw cfg tables (p/PlanSort (p/PlanHashAgg (p/PlanScan tn proj pred) gcs aggs) keys))
-                ((res/Err e) (res/Err e))
-                ((res/Ok rs) (match (sv/dw-vec-proj-rows rs es) ((res/Err e) (res/Err e)) ((res/Ok p1) (res/Ok (par-slice-rows p1 off lim nil))))))))))
+         (if (au/dw-simple-col-proj-p es (fx+ (pvec-len gcs) (pvec-len aggs)) 0 (pvec-len es))
+           (match (try-par-agg-topn nw tables tn proj pred gcs aggs keys lim off)
+             ((res/Err e) (res/Err e))
+             ((res/Ok mrs)
+              (if (not (null mrs))
+                (sv/dw-vec-proj-rows mrs es)
+                (match (dw-par-eval-plan nw cfg tables (p/PlanSort (p/PlanHashAgg (p/PlanScan tn proj pred) gcs aggs) keys))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok rs) (match (sv/dw-vec-proj-rows rs es) ((res/Err e) (res/Err e)) ((res/Ok p1) (res/Ok (au/dw-slice-rows p1 off lim nil)))))))))
+           (match (dw-par-eval-plan nw cfg tables (p/PlanProject (p/PlanSort (p/PlanHashAgg (p/PlanScan tn proj pred) gcs aggs) keys) es (pvec-empty)))
+             ((res/Err e) (res/Err e))
+             ((res/Ok rs) (res/Ok (au/dw-slice-rows rs off lim nil))))))
         ((p/PlanTopN (p/PlanHashAgg (p/PlanScan tn proj pred) gcs aggs) keys lim off)
          (match (try-par-agg-topn nw tables tn proj pred gcs aggs keys lim off)
            ((res/Err e) (res/Err e))
@@ -1875,6 +1757,28 @@
                       (if (null mtbl)
                         (sv/dw-vec-eval-plan cfg tables pl)
                         (par-agg-on-table nw cfg tables inp mtbl nil gcs aggs)))))))
+              (match (par-eval-table nw cfg tables inp)
+                ((res/Err e) (res/Err e))
+                ((res/Ok mtbl)
+                 (if (null mtbl)
+                   (sv/dw-vec-eval-plan cfg tables pl)
+                   (par-agg-on-table nw cfg tables inp mtbl nil gcs aggs))))))
+           ((p/PlanHashJoin p/JoinInner l r lks rks nil _)
+            (if (and (fx= (pvec-len lks) 1) (fx= (pvec-len rks) 1) (null (mp-spine inp nil)))
+              (match (par-eval-table nw cfg tables l)
+                ((res/Err e) (res/Err e))
+                ((res/Ok mltbl)
+                 (if (null mltbl)
+                   (sv/dw-vec-eval-plan cfg tables pl)
+                   (match (par-fused-join-agg-tbl nw cfg tables (p/JoinInner) mltbl nil r (pvec-ref lks 0) (pvec-ref rks 0) gcs aggs)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok pr)
+                      (if (car pr) (res/Ok (cdr pr))
+                        (match (par-eval-table nw cfg tables inp)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok mtbl)
+                           (if (null mtbl) (sv/dw-vec-eval-plan cfg tables pl)
+                             (par-agg-on-table nw cfg tables inp mtbl nil gcs aggs))))))))))
               (match (par-eval-table nw cfg tables inp)
                 ((res/Err e) (res/Err e))
                 ((res/Ok mtbl)
@@ -1920,7 +1824,7 @@
            ((p/PlanScan _ _ _) (sv/dw-vec-eval-plan cfg tables pl))
            (_ (match (dw-par-eval-plan nw cfg tables inp)
                 ((res/Err e) (res/Err e))
-                ((res/Ok rs) (res/Ok (par-slice-rows rs off lim nil)))))))
+                ((res/Ok rs) (res/Ok (au/dw-slice-rows rs off lim nil)))))))
         ((p/PlanDistinct inp)
          (match (dw-par-eval-plan nw cfg tables inp)
            ((res/Err e) (res/Err e))

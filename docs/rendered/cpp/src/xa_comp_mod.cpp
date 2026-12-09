@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 198 fns, 0 structs | 15 effectful]
+// [Alien pure view (cpp) | 200 fns, 0 structs | 15 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2678,6 +2678,42 @@ using XaCompPred = std::function<bool(A)>;
   }
 }
 
+/// Pack bytes `[lo, hi)` (`1 <= hi - lo <= 6`) of `s` little-endian into a fixnum code chunk (`len` in bits 56..63).
+// local
+[[nodiscard]] AlVal xa_par_pack_str_word(auto s, auto lo, auto hi, auto shift, auto acc) {
+  if (lo >= hi) {
+    return acc;
+  } else {
+    return xa_par_pack_str_word(
+      s,
+      al_fx_add(lo, int64_t{1}),
+      hi,
+      al_fx_add(shift, int64_t{8}),
+      (acc | al_shl(al_at(s, lo), shift))
+    );
+  }
+}
+
+/// Split a raw byte-string chunk in reverse code accumulator `cacc` into 1..6 byte packed fixnum chunks for `i64-vec`.
+// local
+[[nodiscard]] AlVal xa_par_pack_str(auto s, auto pos, auto cacc, auto rev_idx, auto pk_fwd, auto rels_fwd) {
+  if (pos <= int64_t{0}) {
+    return xa_par_pack_cacc(cacc, rev_idx, pk_fwd, rels_fwd);
+  } else {
+    const auto k = al_if((pos >= int64_t{6}), [&]() { return int64_t{6}; }, [&]() { return pos; });
+    const auto lo = al_fx_sub(pos, k);
+    const auto w = xa_par_pack_str_word(s, lo, pos, int64_t{0}, al_shl(k, int64_t{56}));
+    return xa_par_pack_str(
+      s,
+      lo,
+      cacc,
+      al_fx_add(rev_idx, int64_t{1}),
+      al_cons(w, pk_fwd),
+      rels_fwd
+    );
+  }
+}
+
 /// Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer.
 [[nodiscard]] AlVal xa_par_pack_cacc(auto cacc, auto rev_idx, auto pk_fwd, auto rels_fwd) {
   if (al_is_null(cacc)) {
@@ -2691,6 +2727,8 @@ using XaCompPred = std::function<bool(A)>;
         al_cons(int64_t{0}, pk_fwd),
         al_cons(al_cons(rev_idx, el), rels_fwd)
       );
+    } else if (al_is_str(el)) {
+      return xa_par_pack_str(el, al_len(el), al_tail(cacc), rev_idx, pk_fwd, rels_fwd);
     } else {
       return xa_par_pack_cacc(
         al_tail(cacc),

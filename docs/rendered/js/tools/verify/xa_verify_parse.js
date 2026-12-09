@@ -2306,6 +2306,10 @@ function xanReservedOpP(sym_2) {
                     case sym("i64-popcnt"):
                     case sym("i64-ctz"):
                     case sym("i64-clz"):
+                    case sym("crc32-ieee-str"):
+                    case sym("crc32-ieee-u8-vec"):
+                    case sym("adler32-update"):
+                    case sym("adler32-combine"):
                     {
                       return true;
                     }

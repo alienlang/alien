@@ -787,7 +787,13 @@ function xaRtShaniNeededP(rtNames) {
       al_bool((!(xaSbHasP("rt_w1d_sha_update", rtNames) === null))) ||
       (
         al_bool((!(xaSbHasP("rt_sha256_raw", rtNames) === null))) ||
-        al_bool((!(xaSbHasP("rt_hmac_sha256_raw", rtNames) === null)))
+        (
+          al_bool((!(xaSbHasP("rt_hmac_sha256_raw", rtNames) === null))) ||
+          (
+            al_bool((!(xaSbHasP("rt_w1d_hmac_sha256_init_raw", rtNames) === null))) ||
+            al_bool((!(xaSbHasP("rt_w1d_hmac_sha256_mac_raw", rtNames) === null)))
+          )
+        )
       )
     )
   );
@@ -823,10 +829,11 @@ function xaAirM4bNonjitStubsIr(rtNames) {
   );
   const withAead = (al_truthy(xaRtAeadNeededP(rtNames)) ? xaAppendFast(withShani, xaRtAeadX64Ir()) : withShani);
   const withEcc = (al_truthy(xaRtEccNeededP(rtNames)) ? xaAppendFast(withAead, xaRtEccX64Ir()) : withAead);
+  const withModexp = (al_truthy(xaRtModexpNeededP(rtNames)) ? xaAppendFast(withEcc, xaRtModexpX64Ir()) : withEcc);
   if (al_truthy(xaRtFfiBmi2NeededP(rtNames))) {
-    return xaAppendFast(withEcc, xaRtFfiBmi2X64Ir());
+    return xaAppendFast(withModexp, xaRtFfiBmi2X64Ir());
   } else {
-    return withEcc;
+    return withModexp;
   }
 }
 
@@ -868,7 +875,10 @@ function xaAirM4bJitCompatIr() {
     ),
     xaAppendFast(
       reverse(xaAirM4bTrampShaniOnlyIr(null)),
-      xaAppendFast(xaRtAeadX64Ir(), xaAppendFast(xaRtEccX64Ir(), xaRtFfiBmi2X64Ir()))
+      xaAppendFast(
+        xaRtAeadX64Ir(),
+        xaAppendFast(xaRtEccX64Ir(), xaAppendFast(xaRtModexpX64Ir(), xaRtFfiBmi2X64Ir()))
+      )
     )
   );
 }

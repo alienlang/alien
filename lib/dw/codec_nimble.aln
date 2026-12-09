@@ -241,15 +241,15 @@
              ((b1 !u8-vec) (u8-vec-set buf bi (fxor cur (fxshl chunk bo)))))
         (bitpack-write-val b1 (fx+ bit-pos take) (fxshr val take) (fx- rem take)))))
 
-  ;; Pack n unsigned values from i64-vec vals at fixed bit-width w (1..32) into a byte string.
-  (def- bitpack-enc-lp ((vals i64-vec) (i i64) (n i64) (w i64) (lim i64) (nb i64) (buf !u8-vec))
+  ;; Pack n unsigned values from i64-vec vals at fixed bit-width w (1..32) into a byte string (incremental bit-pos).
+  (def- bitpack-enc-lp ((vals i64-vec) (i i64) (n i64) (w i64) (bit-pos i64) (lim i64) (nb i64) (buf !u8-vec))
                        -> (res/Result str s/DwErr)
     (if (fx>= i n)
       (res/Ok (bytes-from-tvec buf 0 nb))
       (let ((v (i64-vec-ref vals i)))
         (if (or (fx< v 0) (fx>= v lim))
           (res/Err (s/DwErrInvalidArg "nimble: bitpack value out of [0, 2^w) range"))
-          (bitpack-enc-lp vals (fx+ i 1) n w lim nb (bitpack-write-val buf (fx* i w) v w))))))
+          (bitpack-enc-lp vals (fx+ i 1) n w (fx+ bit-pos w) lim nb (bitpack-write-val buf bit-pos v w))))))
 
   ;; Encode unsigned i64-vec vals with fixed bit-width w in [1..32] into LSB-first packed bytes.
   (def dw-nimble-bitpack-encode ((vals i64-vec) (w i64)) -> (res/Result str s/DwErr)
@@ -258,7 +258,7 @@
       (let* ((n (i64-vec-len vals))
              (nb (fxshr (fx+ (fx* n w) 7) 3))
              (lim (fxshl 1 w)))
-        (bitpack-enc-lp vals 0 n w lim nb (u8-vec-make nb 0)))))
+        (bitpack-enc-lp vals 0 n w 0 lim nb (u8-vec-make nb 0)))))
 
   ;; Unpack one unsigned value of width rem bits starting at bit-pos from byte string bs[base..).
   (def- bitpack-read-val ((bs str) (base i64) (bit-pos i64) (rem i64) (shift i64) (acc i64)) -> i64
@@ -273,12 +273,16 @@
         (bitpack-read-val bs base (fx+ bit-pos take) (fx- rem take) (fx+ shift take)
           (fxor acc (fxshl chunk shift))))))
 
-  ;; Unpack n values of fixed bit-width w into mutable !i64-vec dst.
-  (def- bitpack-dec-lp ((bs str) (base i64) (i i64) (n i64) (w i64) (dst !i64-vec)) -> i64-vec
+  ;; Unpack n values of fixed bit-width w into mutable !i64-vec dst (1-load bytes-u56-at fast path when 7B remain).
+  (def- bitpack-dec-lp ((bs str) (base i64) (fast-lim i64) (i i64) (n i64) (w i64) (bit-pos i64) (mask i64)
+                        (dst !i64-vec)) -> i64-vec
     (if (fx>= i n)
       dst
-      (bitpack-dec-lp bs base (fx+ i 1) n w
-        (i64-vec-set dst i (bitpack-read-val bs base (fx* i w) w 0 0)))))
+      (let* ((bi (fxshr bit-pos 3))
+             (v (if (fx<= bi fast-lim)
+                  (fxand (fxshr (bytes-u56-at bs (fx+ base bi)) (fxand bit-pos 7)) mask)
+                  (bitpack-read-val bs base bit-pos w 0 0))))
+        (bitpack-dec-lp bs base fast-lim (fx+ i 1) n w (fx+ bit-pos w) mask (i64-vec-set dst i v)))))
 
   ;; Decode n unsigned fixed-width (1..32b) values from bs[base..end), verifying bounds and exact byte length.
   (def dw-nimble-bitpack-decode ((bs str) (base i64) (end i64) (n i64) (w i64))
@@ -294,7 +298,7 @@
        (let ((need (fxshr (fx+ (fx* n w) 7) 3)))
          (if (not (fx= (fx- end base) need))
            (res/Err (s/DwErrCorrupt "nimble: bitpack byte length mismatch"))
-           (res/Ok (bitpack-dec-lp bs base 0 n w (i64-vec-make n 0))))))))
+           (res/Ok (bitpack-dec-lp bs base (fx- need 7) 0 n w 0 (fx- (fxshl 1 w) 1) (i64-vec-make n 0))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Stream Compression (NONE / LZ4 / RFC 8878 ZSTD Raw+RLE Frame)
@@ -446,12 +450,6 @@
        (if (check-bool-vec d 0 (u8-vec-len d))
          (res/Ok (bytes-from-tvec d 0 (u8-vec-len d)))
          (res/Err (s/DwErrInvalidArg "nimble: bool value must be 0 or 1"))))))
-
-  ;; Wire byte length of one encoded element of payload p (for single-stream staging bounds).
-  (def- elem-enc-bytes ((p NimbleStreamData) (i i64)) -> i64
-    (match p
-      ((NsI32 _ _) 4) ((NsI64 _ _) 8) ((NsF32 _ _) 4) ((NsF64 _ _) 8)
-      ((NsBool _ _) 1) ((NsStr d _) (fx+ 4 (len (pvec-ref d i))))))
 
   ;; Append one encoded element of payload p at index i into sb (shared by RLE and Dict).
   (def- push-elem! ((p NimbleStreamData) (i i64) (sb !strbuf)) -> !strbuf
@@ -732,17 +730,17 @@
                  (,name bs (fx+ pos ,step) end (fx- runs 1) (fx+ em rlen) n
                    (,fillfn dst em (fx+ em rlen) v))))))))))
 
-  ;; Read bounded little-endian f32 from bs at off within [0..end).
+  ;; Read bounded little-endian f32 from bs at off within [0..end) without temporary vector allocation.
   (def- read-f32 ((bs str) (off i64) (end i64)) -> (res/Result f64 s/DwErr)
     (if (not (bounds-ok-p off 4 end))
       (res/Err (s/DwErrCorrupt "nimble: truncated f32"))
-      (res/Ok (f32-vec-ref (bytes-to-f32-vec bs off 1) 0))))
+      (res/Ok (bytes-f32-at bs off))))
 
-  ;; Read bounded little-endian f64 from bs at off within [0..end).
+  ;; Read bounded little-endian f64 from bs at off within [0..end) without temporary vector allocation.
   (def- read-f64 ((bs str) (off i64) (end i64)) -> (res/Result f64 s/DwErr)
     (if (not (bounds-ok-p off 8 end))
       (res/Err (s/DwErrCorrupt "nimble: truncated f64"))
-      (res/Ok (f64-vec-ref (bytes-to-f64-vec bs off 1) 0))))
+      (res/Ok (bytes-f64-at bs off))))
 
   ;; Read bounded bool byte (0 or 1) from bs at off within [0..end).
   (def- read-bool ((bs str) (off i64) (end i64)) -> (res/Result i64 s/DwErr)
@@ -882,22 +880,30 @@
                              ((NsF64 dv _) (res/Ok (NsF64 (gather-f64 dv idxs 0 n (f64-vec-make n 0.0)) bm)))
                              (_ (res/Err (s/DwErrCorrupt "nimble: unsupported dict dtype")))))))))))))))))))
 
-  ;; Decode EncDelta sequence into i64-vec with prefix-sum overflow protection.
-  (def- dec-delta-lp ((bs str) (pos i64) (end i64) (i i64) (n i64) (prev i64) (dst !i64-vec))
-                     -> (res/Result i64-vec s/DwErr)
-    (if (fx>= i n)
-      (if (fx= pos end) (res/Ok dst) (res/Err (s/DwErrCorrupt "nimble: trailing bytes in delta stream")))
-      (match (read-uvarint-lp bs pos end 0 0)
-        ((res/Err e) (res/Err e))
-        ((res/Ok pr)
-         (let* ((d (dw-nimble-zigzag-decode (car pr)))
-                (lim (DELTA-LIM)))
-           (if (or (fx> d lim) (fx< d (fx- 0 lim)))
-             (res/Err (s/DwErrCorrupt "nimble: delta step exceeds safe range"))
-             (let ((v (if (fx= i 0) d (fx+ prev d))))
-               (if (or (fx> v lim) (fx< v (fx- 0 lim)))
-                 (res/Err (s/DwErrCorrupt "nimble: delta accumulator overflow"))
-                 (dec-delta-lp bs (cdr pr) end (fx+ i 1) n v (i64-vec-set dst i v))))))))))
+  ;; Decode EncDelta sequence into i64-vec with prefix-sum overflow protection (zero-alloc 1-byte varint fast path).
+  (def- dec-delta-lp ((bs str) (pos i64) (end i64) (i i64) (n i64) (prev i64) (lim i64) (nlim i64) (dst !i64-vec)) -> (res/Result i64-vec s/DwErr)
+    (cond
+      ((fx>= i n)
+       (if (fx= pos end) (res/Ok dst) (res/Err (s/DwErrCorrupt "nimble: trailing bytes in delta stream"))))
+      ((fx>= pos end) (res/Err (s/DwErrCorrupt "nimble: truncated uvarint")))
+      (t
+       (let ((b0 (byte bs pos)))
+         (if (fx< b0 128)
+           (let* ((d (fxxor (fxshr b0 1) (fx- 0 (fxand b0 1))))
+                  (v (if (fx= i 0) d (fx+ prev d))))
+             (if (or (fx> v lim) (fx< v nlim))
+               (res/Err (s/DwErrCorrupt "nimble: delta accumulator overflow"))
+               (dec-delta-lp bs (fx+ pos 1) end (fx+ i 1) n v lim nlim (i64-vec-set dst i v))))
+           (match (read-uvarint-lp bs pos end 0 0)
+             ((res/Err e) (res/Err e))
+             ((res/Ok pr)
+              (let ((d (dw-nimble-zigzag-decode (car pr))))
+                (if (or (fx> d lim) (fx< d nlim))
+                  (res/Err (s/DwErrCorrupt "nimble: delta step exceeds safe range"))
+                  (let ((v (if (fx= i 0) d (fx+ prev d))))
+                    (if (or (fx> v lim) (fx< v nlim))
+                      (res/Err (s/DwErrCorrupt "nimble: delta accumulator overflow"))
+                      (dec-delta-lp bs (cdr pr) end (fx+ i 1) n v lim nlim (i64-vec-set dst i v)))))))))))))
 
   ;; Narrow i64-vec into i32-vec while verifying every value is within signed 32-bit range.
   (def- narrow-i64->i32 ((src i64-vec) (i i64) (n i64) (dst !i32-vec)) -> (res/Result i32-vec s/DwErr)
@@ -913,13 +919,14 @@
                      -> (res/Result NimbleStreamData s/DwErr)
     (if (and (not (fx= dtype (DTYPE-I32))) (not (fx= dtype (DTYPE-I64))))
       (res/Err (s/DwErrCorrupt "nimble: EncDelta only valid for i32/i64"))
-      (match (dec-delta-lp bs base end 0 n 0 (i64-vec-make n 0))
-        ((res/Err e) (res/Err e))
-        ((res/Ok vs)
-         (if (fx= dtype (DTYPE-I64))
-           (res/Ok (NsI64 vs bm))
-           (res/result-map (narrow-i64->i32 vs 0 n (i32-vec-make n 0))
-             (lambda ((v i32-vec)) -> NimbleStreamData (NsI32 v bm))))))))
+      (let ((lim (DELTA-LIM)))
+        (match (dec-delta-lp bs base end 0 n 0 lim (fx- 0 lim) (i64-vec-make n 0))
+          ((res/Err e) (res/Err e))
+          ((res/Ok vs)
+           (if (fx= dtype (DTYPE-I64))
+             (res/Ok (NsI64 vs bm))
+             (res/result-map (narrow-i64->i32 vs 0 n (i32-vec-make n 0))
+               (lambda ((v i32-vec)) -> NimbleStreamData (NsI32 v bm)))))))))
 
   ;; Decode EncBitPack stream body for i32 or i64.
   (def- decode-bitpack ((dtype i64) (bs str) (base i64) (end i64) (n i64) (bm (? i64-vec)))
@@ -1296,10 +1303,19 @@
          (_ (res/Err (s/DwErrTypeError "nimble: expected NsI32 keys stream for weighted map")))))
       (_ (res/Err (s/DwErrTypeError "nimble: expected NsI32 lengths stream for weighted map")))))
 
-  ;; Extract strings from ChunkStrView offsets/bytes into a pvec of strings.
-  (def- str-view->pvec-lp ((offs i64-vec) (bs str) (i i64) (n i64) (acc (pvec str))) -> (pvec str)
-    (if (fx>= i n) acc
-      (str-view->pvec-lp offs bs (fx+ i 1) n (pvec-push acc (sub bs (i64-vec-ref offs i) (i64-vec-ref offs (fx+ i 1)))))))
+  ;; Extract strings from ChunkStrView offsets/bytes into a pvec, validating offs length >= n + 1 and 0 <= s0 <= s1 <= blen.
+  (def- str-view->pvec-lp ((offs i64-vec) (bs str) (blen i64) (i i64) (n i64) (acc (pvec str)))
+                          -> (res/Result (pvec str) s/DwErr)
+    (cond
+      ((or (fx< n 0) (fx< (i64-vec-len offs) (fx+ n 1)))
+       (res/Err (s/DwErrInvalidArg "nimble: ChunkStrView offsets length < nrows + 1")))
+      ((fx>= i n) (res/Ok acc))
+      (t
+       (let ((s0 (i64-vec-ref offs i))
+             (s1 (i64-vec-ref offs (fx+ i 1))))
+         (if (or (not (fixnump s0)) (not (fixnump s1)) (fx< s0 0) (fx< s1 s0) (fx> s1 blen))
+           (res/Err (s/DwErrInvalidArg "nimble: malformed ChunkStrView offsets"))
+           (str-view->pvec-lp offs bs blen (fx+ i 1) n (pvec-push acc (sub bs s0 s1))))))))
 
   ;; Convert a DwColChunk (flat numeric/bool/string or ChunkListI64) into NimbleStreamSpec list.
   (def dw-nimble-from-dw-col-chunk ((col-idx i64) (col c/DwColChunk) (enc NimbleEncoding) (comp NimbleComp))
@@ -1311,10 +1327,12 @@
       ((c/ChunkF64 d bm) (res/Ok (list (make-nimblestreamspec col-idx (RoleFlat) enc comp (NsF64 d bm)))))
       ((c/ChunkBool d bm) (res/Ok (list (make-nimblestreamspec col-idx (RoleFlat) enc comp (NsBool d bm)))))
       ((c/ChunkStrView offs bs _ bm)
-       (if (fx> (len bs) (s/DW-MAX-COL-UNCOMP))
-         (res/Err (s/DwErrValueTooLarge "nimble: string column exceeds 16 MiB uncompressed byte limit"))
-         (let ((vs (str-view->pvec-lp offs bs 0 (fx- (i64-vec-len offs) 1) (pvec-empty))))
-           (res/Ok (list (make-nimblestreamspec col-idx (RoleFlat) enc comp (NsStr vs bm)))))))
+       (let ((blen (len bs)))
+         (if (fx> blen (s/DW-MAX-COL-UNCOMP))
+           (res/Err (s/DwErrValueTooLarge "nimble: string column exceeds 16 MiB uncompressed byte limit"))
+           (res/result-map (str-view->pvec-lp offs bs blen 0 (fx- (i64-vec-len offs) 1) (pvec-empty))
+             (lambda ((vs (pvec str))) -> (list NimbleStreamSpec)
+               (list (make-nimblestreamspec col-idx (RoleFlat) enc comp (NsStr vs bm))))))))
       ((c/ChunkListI64 offs vals bm)
        (dw-nimble-jagged-list-streams col-idx (make-nimblejaggedlist offs vals bm) enc enc comp))
       (_ (res/Err (s/DwErrUnsupported "nimble: DwColChunk variant not directly mapped")))))
