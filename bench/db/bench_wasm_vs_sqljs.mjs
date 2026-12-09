@@ -147,6 +147,7 @@ function buildAlienWasm(tmpDir, profile, caps, gcSize) {
     './build/alien',
     [
       '--target', 'wasm32', '--caps', caps, '--strict-types', '-O2',
+      '--wasm-strip', '--wasm-compact', '--wasm-no-eh', '--wasm-min-pages', '16',
       ...(gcSize ? ['--gc-size', gcSize] : []),
       '--lib-dir', 'lib', '--file', `lib/db/${profile}.aln`,
       '--out-obj', outPath,
