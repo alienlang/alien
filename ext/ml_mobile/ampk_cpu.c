@@ -41,6 +41,7 @@ ampk_cpu_features ampk_cpu_detect(void) {
 
 const ampk_tier *ampk_select_tier(ampk_cpu_features f) {
 #if defined(__aarch64__)
+    if (f.dotprod && f.i8mm) return &ampk_tier_i8mm;
     if (f.dotprod) return &ampk_tier_dotprod;
     return &ampk_tier_neon;
 #else
