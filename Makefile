@@ -968,7 +968,7 @@ test-touch: build/alien-compiler build/alien build/alien-run
 # Run the mobile media suite: golden vectors, PNG and VP8L presubmit fuzz tiers, extraction freshness, and the wasm32 build check
 # (fast tier by default; MEDIA_TIER=full runs the 100,000-mutant tier and adds -O1, -O1 GC64K, and AArch64 under qemu-aarch64).
 test-media: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; trap 'exit 1' HUP INT TERM; build/alien-run --lib-dir lib tests/media/run_media_tests.aln "$$TD"
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; trap 'exit 1' HUP INT TERM; WFLAG="--require-wasm-rt"; [ "$${MEDIA_WASM_OPT:-0}" = "1" ] && WFLAG=""; build/alien-run --lib-dir lib tests/media/run_media_tests.aln $$WFLAG "$$TD"
 
 # Run the mobile media benchmark: pinned C arms, parity, and timed rounds (MEDIA_BENCH_DIR, MEDIA_BENCH_ROUNDS,
 # MEDIA_BENCH_CPU; see bench/media/README.md for the oracle job and chart regeneration).
