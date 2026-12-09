@@ -43,7 +43,7 @@ static u32 g_sb_slot0, g_sb_slot1;
 static u64 g_sp3_gen, g_sp3_next_oid = 1, g_sp3_obj_count = 0;
 static u8 g_sp3_root[32];
 static int g_store_halted = 0;
-static u8 g_blk_buf[4096], g_blk_rb[4096], g_log_stage[4096];
+static u8 g_blk_buf[4096], g_blk_rb[4096], g_log_stage[8192];
 static u32 g_cache_blk = 0xffffffffu;
 static u8 g_cache_buf[4096];
 
@@ -635,14 +635,17 @@ static u16 persist_sp3_create(struct fs_obj *dst_slot, const struct fs_obj *cand
     u_p32(com_pl, cp, 0u); /* sync_deltas count = 0 */
     cp += 4;
 
-    /* 3. Frame 1:BLOB + 2:COMMIT + 0:PAD aligned to prog_unit = 512. */
+    /* 3. Frame 1:BLOB + 2:COMMIT + 0:PAD aligned to a 4 KiB erase-block boundary (also a multiple of prog_unit=512)
+     * so every subsequent append starts at boff == 0 strictly above g_ring_tail and TWO-PHASE erase never touches
+     * any already-committed record! */
     size_t pos = 0;
     pos += encode_aosl_record(1u, g_durable_seq + 1ull, 3ull, blob_pl, 37u + cand->data_len, g_log_stage + pos);
     pos += encode_aosl_record(2u, g_durable_seq + 2ull, 3ull, com_pl, (u32)cp, g_log_stage + pos);
-    size_t raw_gap = (512u - (pos & 511u)) & 511u;
+    size_t raw_gap = (4096u - ((size_t)(g_ring_tail + (u64)pos) & 4095u)) & 4095u;
     if (raw_gap != 0) {
-        size_t pad_tot = raw_gap >= 32u ? raw_gap : raw_gap + 512u;
-        static u8 pad_zeros[544];
+        size_t pad_tot = raw_gap >= 32u ? raw_gap : raw_gap + 4096u;
+        static u8 pad_zeros[4128];
+        if (pos + pad_tot > sizeof g_log_stage) return CAP_ERR_LIMIT;
         u_memset(pad_zeros, 0, pad_tot - 32u);
         pos += encode_aosl_record(0u, 0ull, 0ull, pad_zeros, (u32)(pad_tot - 32u), g_log_stage + pos);
     }
@@ -651,7 +654,8 @@ static u16 persist_sp3_create(struct fs_obj *dst_slot, const struct fs_obj *cand
     if (g_ring_tail < g_log_start || (u64)pos > g_ring_cap || g_ring_tail - g_log_start > g_ring_cap - (u64)pos)
         return CAP_ERR_LIMIT;
 
-    /* 4. Write log bytes at g_ring_tail across 4 KiB blocks: ALWAYS full Deviation D1 TWO-PHASE erase + readback verify! */
+    /* 4. Write log bytes at g_ring_tail across 4 KiB blocks: run full TWO-PHASE erase ONLY on fresh blocks
+     * starting strictly at boff == 0 (>= g_ring_tail), never erasing a block containing already-committed records. */
     u64 cur_off = g_ring_tail;
     size_t written = 0;
     while (written < pos) {
@@ -665,7 +669,7 @@ static u16 persist_sp3_create(struct fs_obj *dst_slot, const struct fs_obj *cand
             return CAP_ERR_DEV_FAULT;
         }
         u_memcpy(g_blk_buf + boff, g_log_stage + written, take);
-        if (!blk_twophase_write_verify(blk, g_blk_buf, 1)) {
+        if (!blk_twophase_write_verify(blk, g_blk_buf, boff == 0)) {
             g_store_halted = 1;
             return CAP_ERR_DEV_FAULT;
         }
