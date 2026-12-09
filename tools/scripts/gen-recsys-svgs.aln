@@ -1,11 +1,11 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/gen-recsys-svgs.aln -- Generates mobile Light/Dark A100 RecSys, Tabular & Cross SVG charts.
+;;; tools/scripts/gen-recsys-svgs.aln -- Generates mobile Light/Dark A100 RecSys, Tabular, Cross & Loss SVGs.
 ;;;
 ;;; Emits 8 responsive 386x416 Light/Dark panel SVGs under docs/assets/bench/ml-recsys-{1..4}-{light,dark}.svg
 ;;; from bench/ml/results_a100_recsys.json, 4 responsive 386x330 Light/Dark panel SVGs under
-;;; docs/assets/bench/ml-tabular-{1..2}-{light,dark}.svg from bench/ml/results_a100_tabular.json, and
-;;; 4 responsive 386x330 Light/Dark panel SVGs under docs/assets/bench/ml-tabular-{3..4}-{light,dark}.svg
-;;; from bench/ml/results_a100_recsys_cross.json (when each JSON is present).
+;;; docs/assets/bench/ml-tabular-{1..2}-{light,dark}.svg from bench/ml/results_a100_tabular.json, 4 under
+;;; docs/assets/bench/ml-tabular-{3..4}-{light,dark}.svg from bench/ml/results_a100_recsys_cross.json, and 4
+;;; under docs/assets/bench/ml-recsys-loss-{1..2}-{light,dark}.svg from bench/ml/results_a100_recsys_loss.json.
 ;;; All badge ratios, win/tie/loss counts, and parity labels are derived dynamically from the JSONs.
 
 (import str :as s)
@@ -243,6 +243,47 @@
         (append (bresp/emit-pair bdir "ml-tabular-3" cp1)
                 (bresp/emit-pair bdir "ml-tabular-4" cp2))))))
 
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_recsys_loss.json when present.
+(def- build-loss-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
+  (let ((lpath (sh/path-join root "bench/ml/results_a100_recsys_loss.json")))
+    (if (not (sh/file-p lpath))
+      nil
+      (let* ((src "results_a100_recsys_loss.json")
+             (lm (load-cell-map lpath src))
+             (bce-cg (list (pick-cell lm src "bce_f32_b4096_t7" "BCE F32 B4K T7" "alien_us" "pt_cudagraph_us")
+                           (pick-cell lm src "bce_bf16_b4096_t8" "BCE BF16 B4K T8" "alien_us" "pt_cudagraph_us")
+                           (pick-cell lm src "bce_f32_b10240_t3" "BCE F32 B10K T3" "alien_us" "pt_cudagraph_us")))
+             (bce-eg (list (pick-cell lm src "bce_f32_b4096_t7" "a" "alien_us" "pt_eager_us")
+                           (pick-cell lm src "bce_bf16_b4096_t8" "b" "alien_us" "pt_eager_us")
+                           (pick-cell lm src "bce_f32_b10240_t3" "c" "alien_us" "pt_eager_us")))
+             (foc-cg (list (pick-cell lm src "focal_f32_b4096_t7" "Focal F32 B4K T7" "alien_us" "pt_cudagraph_us")
+                           (pick-cell lm src "focal_bf16_b4096_t8" "Focal BF16 B4K T8" "alien_us" "pt_cudagraph_us")
+                           (pick-cell lm src "focal_f32_b10240_t3" "Focal F32 B10K T3" "alien_us" "pt_cudagraph_us")))
+             (foc-eg (list (pick-cell lm src "focal_f32_b4096_t7" "a" "alien_us" "pt_eager_us")
+                           (pick-cell lm src "focal_bf16_b4096_t8" "b" "alien_us" "pt_eager_us")
+                           (pick-cell lm src "focal_f32_b10240_t3" "c" "alien_us" "pt_eager_us")))
+             (sb-cg (rows-stats bce-cg 0.0 0.0 0 0 0))
+             (sb-eg (rows-stats bce-eg 0.0 0.0 0 0 0))
+             (sf-cg (rows-stats foc-cg 0.0 0.0 0 0 0))
+             (sf-eg (rows-stats foc-eg 0.0 0.0 0 0 0))
+             (leg "Teal: Alien-ML · Amber: PyTorch 2.8 CG")
+             (lp1 (render-panel-h
+                    "A100-40GB: Fused BCE Loss (us)"
+                    "Alien-ML CUDA Graph vs PyTorch 2.8 Manual CUDAGraph multi-task BCE loss and grad latency."
+                    leg bce-cg
+                    (cat (fmt-x (at sb-cg 0)) "-" (fmt-x (at sb-cg 1)) " vs PT CG (" (fmt-wtl sb-cg) ")")
+                    (cat (fmt-x (at sb-eg 0)) "-" (fmt-x (at sb-eg 1)) " vs PT Eager (" (fmt-wtl sb-eg) ")")
+                    330 44.5))
+             (lp2 (render-panel-h
+                    "A100-40GB: Fused Focal Loss (us)"
+                    "Alien-ML CUDA Graph vs PyTorch 2.8 Manual CUDAGraph multi-task sigmoid focal loss and grad latency."
+                    leg foc-cg
+                    (cat (fmt-x (at sf-cg 0)) "-" (fmt-x (at sf-cg 1)) " vs PT CG (" (fmt-wtl sf-cg) ")")
+                    (cat (fmt-x (at sf-eg 0)) "-" (fmt-x (at sf-eg 1)) " vs PT Eager (" (fmt-wtl sf-eg) ")")
+                    330 44.5)))
+        (append (bresp/emit-pair bdir "ml-recsys-loss-1" lp1)
+                (bresp/emit-pair bdir "ml-recsys-loss-2" lp2))))))
+
 ;; Converts a JSON array of result objects into a name -> object map.
 (def- index-rows ((arr any) (i i64) (n i64) (acc (map str any))) -> (map str any)
   (index-by arr "name" i n acc))
@@ -397,7 +438,7 @@
                         (append (bresp/emit-pair bdir "ml-recsys-3" p3)
                                 (bresp/emit-pair bdir "ml-recsys-4" p4))))))))
 
-;; Reads A100 RecSys/Tabular/Cross JSONs and writes (or --check verifies) up to 16 Light/Dark SVGs.
+;; Reads A100 RecSys/Tabular/Cross/Loss JSONs and writes (or --check verifies) up to 20 Light/Dark SVGs.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro)
   (let* ((argv (sys-argv))
          (check-p (has-flag-p "--check" argv))
@@ -405,10 +446,11 @@
          (bdir (sh/path-join root "docs/assets/bench"))
          (pairs (append (build-recsys-pairs root bdir)
                         (append (build-tabular-pairs root bdir)
-                                (build-cross-pairs root bdir))))
+                                (append (build-cross-pairs root bdir)
+                                        (build-loss-pairs root bdir)))))
          (ntot (len pairs)))
     (sync-all! pairs check-p)
     (print (if check-p
-             (cat "[OK] All " (str ntot) " A100 RecSys/Tabular/Cross SVG charts are up to date.")
-             (cat "[OK] Generated " (str ntot) " A100 RecSys/Tabular/Cross Light/Dark SVG charts under docs/assets/bench/.")))
+             (cat "[OK] All " (str ntot) " A100 RecSys/Tabular/Cross/Loss SVG charts are up to date.")
+             (cat "[OK] Generated " (str ntot) " A100 RecSys/Tabular/Cross/Loss Light/Dark SVG charts under docs/assets/bench/.")))
     0))
