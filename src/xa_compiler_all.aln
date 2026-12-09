@@ -16974,12 +16974,14 @@
   (if (null xs)
     (reverse acc)
     (let ((x (car xs)))
-      (xa-air-fmt-fn-extra-attrs (cdr xs)
-        (cons (cond
-                ((stringp x) (xa-air-sym-repr x))
-                ((and (pairp x) (equal (car x) "wproof-body")) (xa-air-wproof-fmt-body x))
-                (t (xa-std-format-sexp x)))
-          acc)))))
+      (if (equal x "mod-local")
+        (xa-air-fmt-fn-extra-attrs (cdr xs) acc)
+        (xa-air-fmt-fn-extra-attrs (cdr xs)
+          (cons (cond
+                  ((stringp x) (xa-air-sym-repr x))
+                  ((and (pairp x) (equal (car x) "wproof-body")) (xa-air-wproof-fmt-body x))
+                  (t (xa-std-format-sexp x)))
+            acc))))))
 
 ;; Collects formatted (effects ...), (caps ...), and extra attribute entries for a function header.
 (def xa-air-fmt-fn-attrs (fn)
