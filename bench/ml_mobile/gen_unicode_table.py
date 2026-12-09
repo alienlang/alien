@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Generate lib/ml_mobile/tok_unicode.aln from Python's pinned unicodedata tables.
 
+Python exception rationale: Python stdlib unicodedata is the reference source of Unicode General
+Category tables (no external dependency; Section 7.8 requires committing the generated table
+together with its generator against a pinned Unicode version).
+
 Usage:
   python3 bench/ml_mobile/gen_unicode_table.py --write lib/ml_mobile/tok_unicode.aln
   python3 bench/ml_mobile/gen_unicode_table.py --check lib/ml_mobile/tok_unicode.aln
@@ -14,6 +18,8 @@ Unlisted code points have category 0 (Other).
 """
 import sys
 import unicodedata
+
+PINNED_UNICODE_VERSION = "16.0.0"
 
 
 def category_of(cp: int) -> int:
@@ -65,8 +71,7 @@ def render_aln(ranges) -> str:
         "  (def unicode-ranges-vec () -> (vec i64)",
         "    (vec",
     ]
-    # Emit 4 triples (12 ints) per line so file stays ~250 lines and <= 150 lines/function?
-    # Wait: 831 / 4 = 208 lines -> exceeds 150-line function cap! Emit 8 triples (24 ints) per line -> 104 lines!
+    # Emit 8 triples (24 ints) per line so unicode-ranges-vec stays within the 150-line function cap.
     for i in range(0, len(ranges), 8):
         chunk = ranges[i : i + 8]
         flat = " ".join(f"{a} {b} {c}" for a, b, c in chunk)
@@ -116,19 +121,23 @@ def main() -> int:
     content = render_aln(build_ranges())
     path = sys.argv[2]
     if sys.argv[1] == "--write":
+        if unicodedata.unidata_version != PINNED_UNICODE_VERSION:
+            sys.stderr.write(
+                f"[FAIL] refusing --write: host has Unicode {unicodedata.unidata_version}, "
+                f"pinned is {PINNED_UNICODE_VERSION}\n"
+            )
+            return 1
         with open(path, "w", encoding="ascii", newline="\n") as f:
             f.write(content)
         print(f"[OK] wrote {path} (Unicode {unicodedata.unidata_version}, {len(build_ranges())} ranges)")
         return 0
     with open(path, "r", encoding="ascii") as f:
         got = f.read()
-    pinned = ""
-    for line in got.splitlines():
-        if '(def unicode-version () -> str "' in line:
-            pinned = line.split('"')[1]
-            break
-    if pinned != unicodedata.unidata_version:
-        print(f"[SKIP] unicode generator byte-check: host python3 has Unicode {unicodedata.unidata_version}, file pinned to Unicode {pinned}")
+    if unicodedata.unidata_version != PINNED_UNICODE_VERSION:
+        print(
+            f"[SKIP] unicode generator byte-check: host python3 has Unicode {unicodedata.unidata_version}, "
+            f"generator pinned to Unicode {PINNED_UNICODE_VERSION}"
+        )
         return 0
     if got != content:
         sys.stderr.write(f"[FAIL] {path} differs from fresh Unicode {unicodedata.unidata_version} generation\n")
