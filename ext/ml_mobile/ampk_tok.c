@@ -23,6 +23,12 @@ _Static_assert(sizeof(bpe_heap_item) == 8u, "bpe_heap_item must be 8 bytes");
 _Static_assert((uint64_t)AMPK_TOKENIZER_INPUT_CAP * (sizeof(bpe_sym) + sizeof(bpe_heap_item)) ==
                AMPK_TOKENIZER_SCRATCH_BYTES, "TOKENIZER_SCRATCH exact sizing");
 
+#if defined(__clang__)
+#define AMPK_TOK_MINSIZE __attribute__((minsize))
+#else
+#define AMPK_TOK_MINSIZE
+#endif
+
 static int bytes_lt(const uint8_t *a, uint32_t na, const uint8_t *b, uint32_t nb) {
     uint32_t m = na < nb ? na : nb;
     for (uint32_t i = 0; i < m; i++) {
@@ -32,6 +38,7 @@ static int bytes_lt(const uint8_t *a, uint32_t na, const uint8_t *b, uint32_t nb
 }
 
 /* Build immutable BFS sorted-children trie from validated strictly-sorted special_index in Region 1. */
+AMPK_TOK_MINSIZE
 static int build_special_trie(const uint8_t *sec, uint64_t tok_off, uint64_t sp_idx_off,
                               uint64_t blob_off, uint32_t specials, uint32_t sp_bytes,
                               uint8_t *trie_mem, uint64_t trie_size, ampk_tok_info *out, ampk_err *e) {
@@ -50,9 +57,9 @@ static int build_special_trie(const uint8_t *sec, uint64_t tok_off, uint64_t sp_
     nodes[0].child_count = specials;
     nodes[0].token_id = -1;
     nodes[0].edge_byte = 0u;
+    nodes[0].tok_flags = 0u;
     nodes[0].pad[0] = 0u;
     nodes[0].pad[1] = 0u;
-    nodes[0].pad[2] = 0u;
     uint32_t n_nodes = 1u;
     for (uint32_t q = 0u; q < n_nodes; q++) {
         uint32_t lo = nodes[q].first_child;
@@ -62,9 +69,11 @@ static int build_special_trie(const uint8_t *sec, uint64_t tok_off, uint64_t sp_
         nodes[q].pad[1] = 0u;
         if (lo < hi) {
             uint32_t sid0 = ampk_le32(sec + sp_idx_off + 4ull * lo);
-            uint32_t len0 = ampk_le32(sec + tok_off + 12ull * sid0 + 4u);
+            const uint8_t *te0 = sec + tok_off + 12ull * sid0;
+            uint32_t len0 = ampk_le32(te0 + 4u);
             if (len0 == depth) {
                 nodes[q].token_id = (int32_t)sid0;
+                nodes[q].tok_flags = (uint8_t)ampk_le32(te0 + 8u);
                 lo++;
             }
         }
@@ -85,9 +94,9 @@ static int build_special_trie(const uint8_t *sec, uint64_t tok_off, uint64_t sp_
             nodes[n_nodes].child_count = r;
             nodes[n_nodes].token_id = -1;
             nodes[n_nodes].edge_byte = ch;
+            nodes[n_nodes].tok_flags = 0u;
             nodes[n_nodes].pad[0] = (uint8_t)(nd & 0xFFu);
             nodes[n_nodes].pad[1] = (uint8_t)(nd >> 8);
-            nodes[n_nodes].pad[2] = 0u;
             n_nodes++;
             cnt++;
             lo = r;
@@ -101,6 +110,7 @@ static int build_special_trie(const uint8_t *sec, uint64_t tok_off, uint64_t sp_
 }
 
 /* Validate merge table ordering, rank permutation bitmap, and concat bytes (Appendix A.8). */
+AMPK_TOK_MINSIZE
 static int validate_merges(const uint8_t *sec, uint64_t tok_off, uint64_t merge_off, uint64_t blob_off,
                            uint32_t vocab, uint32_t merges, uint8_t *rank_bmp, uint64_t rank_bmp_size,
                            ampk_err *e) {
@@ -138,6 +148,7 @@ static int validate_merges(const uint8_t *sec, uint64_t tok_off, uint64_t merge_
     return AMPK_OK;
 }
 
+AMPK_TOK_MINSIZE
 int ampk_validate_tokenizer(const ampk_prefix_info *pi, const uint8_t *sec, uint64_t sec_size,
                             uint8_t *rank_bmp, uint64_t rank_bmp_size,
                             uint8_t *trie_mem, uint64_t trie_size, ampk_tok_info *out, ampk_err *e) {
@@ -173,20 +184,21 @@ int ampk_validate_tokenizer(const ampk_prefix_info *pi, const uint8_t *sec, uint
     uint64_t range_off = merge_off + 16ull * merges;
     uint64_t blob_off = range_off + 12ull * ranges;
     const uint8_t *blob = sec + blob_off;
-    uint32_t sp_cnt = 0u;
+    uint32_t sp_cnt = 0u, ud_cnt = 0u;
     uint64_t sp_sum = 0u;
     for (uint32_t b = 0; b < 256u; b++) out->byte_tok[b] = -1;
     for (uint32_t i = 0; i < vocab; i++) {
         const uint8_t *te = sec + tok_off + 12ull * i;
         uint32_t toff = ampk_le32(te), tlen = ampk_le32(te + 4u), tfl = ampk_le32(te + 8u);
-        if ((tfl & ~1u) != 0u || tlen > 256u || toff > blob_bytes || tlen > blob_bytes - toff) {
+        if (tfl > 2u || tlen > 256u || toff > blob_bytes || tlen > blob_bytes - toff) {
             return ampk_set_err(e, AMPK_ERR_FORMAT, "bad token entry");
         }
         if (tlen == 1u && tfl == 0u && out->byte_tok[blob[toff]] < 0) out->byte_tok[blob[toff]] = (int32_t)i;
-        if (tfl == 1u) {
+        if (tfl >= 1u) {
             if (tlen == 0u) return ampk_set_err(e, AMPK_ERR_FORMAT, "empty special token");
             sp_cnt++;
             sp_sum += tlen;
+            if (tfl == 2u) ud_cnt++;
         }
     }
     if (sp_cnt != specials || sp_sum != sp_bytes) return ampk_set_err(e, AMPK_ERR_FORMAT, "special count/bytes mismatch");
@@ -201,7 +213,8 @@ int ampk_validate_tokenizer(const ampk_prefix_info *pi, const uint8_t *sec, uint
         uint32_t sid = ampk_le32(sec + sp_idx_off + 4ull * i);
         if (sid >= vocab) return ampk_set_err(e, AMPK_ERR_FORMAT, "special index out of range");
         const uint8_t *te = sec + tok_off + 12ull * sid;
-        if (ampk_le32(te + 8u) != 1u) return ampk_set_err(e, AMPK_ERR_FORMAT, "special index non-special");
+        uint32_t sfl = ampk_le32(te + 8u);
+        if (sfl != 1u && sfl != 2u) return ampk_set_err(e, AMPK_ERR_FORMAT, "special index non-special");
         const uint8_t *sp = blob + ampk_le32(te);
         uint32_t slen = ampk_le32(te + 4u);
         if (prev_sp && !bytes_lt(prev_sp, prev_sp_len, sp, slen)) {
@@ -226,6 +239,7 @@ int ampk_validate_tokenizer(const ampk_prefix_info *pi, const uint8_t *sec, uint
     out->sec = sec; out->sec_size = sec_size; out->family = fam; out->vocab = vocab;
     out->merges = merges; out->ranges = ranges; out->blob_bytes = blob_bytes;
     out->specials = specials; out->special_bytes = sp_bytes;
+    out->has_user_defined = (ud_cnt > 0u) ? 1u : 0u;
     out->tok_tab_off = tok_off; out->merge_off = merge_off; out->range_off = range_off; out->blob_off = blob_off;
     return AMPK_OK;
 }
@@ -282,6 +296,7 @@ static uint32_t ucat_of(const ampk_tok_info *tok, uint32_t cp) {
     return 0u;
 }
 
+AMPK_TOK_MINSIZE
 static size_t match_contraction(const uint8_t *s, size_t pos, size_t end, int ci) {
     if (pos >= end || s[pos] != '\'') return pos;
     size_t rem = end - pos;
@@ -359,8 +374,9 @@ static size_t next_piece_end(const ampk_tok_info *tok, const uint8_t *s, size_t 
 
 /* ---- Special-token trie longest-match walk & binary-search merge lookup ---- */
 
+AMPK_TOK_MINSIZE
 static int trie_longest_match(const ampk_tok_info *tok, const uint8_t *s, size_t pos, size_t end,
-                              int32_t *out_tok, size_t *out_len) {
+                              int parse_sp, int32_t *out_tok, size_t *out_len) {
     if (!tok->trie || tok->trie_nodes == 0u) return 0;
     const ampk_trie_node *nodes = tok->trie;
     uint32_t u = 0u;
@@ -381,7 +397,7 @@ static int trie_longest_match(const ampk_tok_info *tok, const uint8_t *s, size_t
         }
         if (found == UINT32_MAX) break;
         u = found;
-        if (nodes[u].token_id >= 0) {
+        if (nodes[u].token_id >= 0 && (parse_sp || nodes[u].tok_flags == 2u)) {
             best_tok = nodes[u].token_id;
             best_len = step + 1u;
         }
@@ -474,9 +490,96 @@ static void heap_del(bpe_sym *syms, bpe_heap_item *h, uint32_t *hsz, uint32_t sy
     }
 }
 
+/* Strict ordering of ordinary token IDs by (bytes, id) so equal byte strings keep lowest ID first. */
+AMPK_TOK_MINSIZE
+static int tok_id_less(const uint8_t *tab, const uint8_t *blob, uint32_t a, uint32_t b) {
+    const uint8_t *ta = tab + 12ull * a, *tb = tab + 12ull * b;
+    const uint8_t *ba = blob + ampk_le32(ta), *bb = blob + ampk_le32(tb);
+    uint32_t na = ampk_le32(ta + 4u), nb = ampk_le32(tb + 4u);
+    if (bytes_lt(ba, na, bb, nb)) return 1;
+    if (bytes_lt(bb, nb, ba, na)) return 0;
+    return a < b;
+}
+
+/* Iterative max-heap sift-down for worst-case O(V log V) zero-recursion Region-1 heapsort. */
+AMPK_TOK_MINSIZE
+static void vocab_sift_down(const uint8_t *tab, const uint8_t *blob, uint32_t *arr, uint32_t root, uint32_t n) {
+    for (;;) {
+        uint32_t l = (root << 1) + 1u;
+        if (l >= n) break;
+        uint32_t best = l;
+        uint32_t r = l + 1u;
+        if (r < n && tok_id_less(tab, blob, arr[best], arr[r])) best = r;
+        if (!tok_id_less(tab, blob, arr[root], arr[best])) break;
+        uint32_t tmp = arr[root];
+        arr[root] = arr[best];
+        arr[best] = tmp;
+        root = best;
+    }
+}
+
+/* Build immutable sorted ordinary-token index in Region 1 (4*vocab B max 1 MiB, O(V log V) worst case). */
+AMPK_TOK_MINSIZE
+void ampk_tok_build_vocab_idx(ampk_tok_info *tok, uint8_t *buf, uint64_t buf_sz) {
+    if (!tok) return;
+    tok->vocab_idx = NULL;
+    tok->vocab_idx_len = 0u;
+    if (!buf || tok->family != 1u || tok->merges == 0u || tok->vocab == 0u) return;
+    uint64_t need = ampk_tok_vocab_idx_bytes(AMPK_ARCH_LLAMA, tok->vocab, tok->merges);
+    if (need == 0u || buf_sz < need) return;
+    uint32_t *arr = (uint32_t *)(void *)buf;
+    const uint8_t *tab = tok->sec + tok->tok_tab_off;
+    const uint8_t *blob = tok->sec + tok->blob_off;
+    uint32_t n = 0u;
+    for (uint32_t id = 0u; id < tok->vocab; id++) {
+        if (ampk_le32(tab + 12ull * id + 8u) == 0u) arr[n++] = id;
+    }
+    if (n > 1u) {
+        for (uint32_t i = n >> 1; i > 0u; i--) vocab_sift_down(tab, blob, arr, i - 1u, n);
+        for (uint32_t end = n - 1u; end > 0u; end--) {
+            uint32_t tmp = arr[0];
+            arr[0] = arr[end];
+            arr[end] = tmp;
+            vocab_sift_down(tab, blob, arr, 0u, end);
+        }
+    }
+    tok->vocab_idx = arr;
+    tok->vocab_idx_len = n;
+}
+
+/* O(log V) lower-bound binary search for whole piece in ordinary vocabulary (returns lowest matching ID). */
+AMPK_TOK_MINSIZE
+static int32_t find_whole_vocab_tok(const ampk_tok_info *tok, const uint8_t *p, size_t n) {
+    if (!tok->vocab_idx || tok->vocab_idx_len == 0u || n > 256u) return -1;
+    const uint8_t *tab = tok->sec + tok->tok_tab_off;
+    const uint8_t *blob = tok->sec + tok->blob_off;
+    uint32_t lo = 0u, hi = tok->vocab_idx_len;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        const uint8_t *te = tab + 12ull * tok->vocab_idx[mid];
+        if (bytes_lt(blob + ampk_le32(te), ampk_le32(te + 4u), p, (uint32_t)n)) lo = mid + 1u;
+        else hi = mid;
+    }
+    if (lo >= tok->vocab_idx_len) return -1;
+    uint32_t id = tok->vocab_idx[lo];
+    const uint8_t *te = tab + 12ull * id;
+    const uint8_t *tb = blob + ampk_le32(te);
+    uint32_t tl = ampk_le32(te + 4u);
+    return (!bytes_lt(tb, tl, p, (uint32_t)n) && !bytes_lt(p, (uint32_t)n, tb, tl)) ? (int32_t)id : -1;
+}
+
 static int encode_bpe_piece(const ampk_tok_info *tok, uint8_t *scratch, const uint8_t *piece, size_t plen,
                             int32_t *out, int32_t cap, int32_t *out_cnt) {
     if (plen == 0u) return AMPK_OK;
+    if (tok->family == 1u && tok->vocab_idx && plen <= 256u) {
+        int32_t hit = find_whole_vocab_tok(tok, piece, plen);
+        if (hit >= 0) {
+            if (*out_cnt >= cap) return AMPK_ERR_ARG;
+            if (out) out[*out_cnt] = hit;
+            (*out_cnt)++;
+            return AMPK_OK;
+        }
+    }
     if (plen == 1u || tok->merges == 0u) {
         if (out) {
             if (*out_cnt > cap - (int32_t)plen) return AMPK_ERR_ARG;
@@ -533,6 +636,7 @@ static int encode_bpe_piece(const ampk_tok_info *tok, uint8_t *scratch, const ui
     return AMPK_OK;
 }
 
+AMPK_TOK_MINSIZE
 static int encode_literal_span(const ampk_tok_info *tok, uint8_t *scratch, const uint8_t *s,
                                size_t start, size_t end, int32_t *out, int32_t cap, int32_t *out_cnt) {
     size_t pos = start;
@@ -547,10 +651,11 @@ static int encode_literal_span(const ampk_tok_info *tok, uint8_t *scratch, const
 }
 
 /* Execute one tokenization pass (when out == NULL, validates count <= cap without touching caller output). */
+AMPK_TOK_MINSIZE
 static int tokenize_pass(const ampk_tok_info *tok, uint8_t *scratch, const uint8_t *text, size_t len,
                          int parse_sp, int32_t *out, int32_t cap, int32_t *out_cnt) {
     int32_t cnt = 0;
-    if (!parse_sp) {
+    if (!parse_sp && !tok->has_user_defined) {
         int rc = encode_literal_span(tok, scratch, text, 0u, len, out, cap, &cnt);
         if (rc != AMPK_OK) return rc;
         *out_cnt = cnt;
@@ -560,7 +665,7 @@ static int tokenize_pass(const ampk_tok_info *tok, uint8_t *scratch, const uint8
     while (pos < len) {
         int32_t sp_tok = -1;
         size_t sp_len = 0u;
-        if (trie_longest_match(tok, text, pos, len, &sp_tok, &sp_len)) {
+        if (trie_longest_match(tok, text, pos, len, parse_sp, &sp_tok, &sp_len)) {
             if (pos > lit) {
                 int rc = encode_literal_span(tok, scratch, text, lit, pos, out, cap, &cnt);
                 if (rc != AMPK_OK) return rc;
@@ -582,6 +687,7 @@ static int tokenize_pass(const ampk_tok_info *tok, uint8_t *scratch, const uint8
     return AMPK_OK;
 }
 
+AMPK_TOK_MINSIZE
 int ampk_tokenize(ampk_model *m, const uint8_t *text, size_t len, uint32_t flags,
                   int32_t *out, int32_t cap, int32_t *out_n, ampk_err *e) {
     if (!m || !out_n) return ampk_set_err(e, AMPK_ERR_ARG, "null model or out_n");

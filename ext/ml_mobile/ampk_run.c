@@ -230,6 +230,10 @@ int ampk_compute_layout(const ampk_prefix_info *pi, const ampk_open_opts *opts, 
     lay->trie_off = c;
     lay->trie_size = tok_sz > 0u ? (16ull * ((uint64_t)sp_bytes + 1u)) : 0u;
     if (!ampk_add48(c, lay->trie_size, &c) || !ampk_align_up_checked(c, 64u, &c)) return ampk_set_err(e, AMPK_ERR_FORMAT, "r1 overflow");
+    lay->vocab_idx_off = c;
+    lay->vocab_idx_size = tok_sz > 0u ? ampk_tok_vocab_idx_bytes(ampk_meta32(pi, AMPK_M_ARCH),
+                                                                 ampk_meta32(pi, AMPK_M_VOCAB), merges) : 0u;
+    if (!ampk_add48(c, lay->vocab_idx_size, &c) || !ampk_align_up_checked(c, 64u, &c)) return ampk_set_err(e, AMPK_ERR_FORMAT, "r1 overflow");
     lay->plan_work_off = c;
     lay->plan_work_size = (uint64_t)ampk_plan_work_bytes(pi);
     if (!ampk_add48(c, lay->plan_work_size, &c) || !ampk_align_up_checked(c, 64u, &lay->r1_size)) {

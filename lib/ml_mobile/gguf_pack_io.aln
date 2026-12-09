@@ -15,7 +15,7 @@
   (import ml_mobile.gguf_stream :as gs)
   (import ml_mobile.packer_plan :as pp)
   (import ml_mobile.ref_layout :as rl)
-  (export XxhState xxh-init xxh-update xxh-final pack-gguf-file)
+  (export XxhState xxh-init xxh-update xxh-final pack-gguf-file pack-gguf-file-ex)
 
   ;; 64-bit unsigned integer as (lo32 . hi32) pair matching ml.num.
   (type U64 (pair i64 i64))
@@ -208,10 +208,23 @@
                (let ((p2 (pread-exact in-fd (pp/fetchtask-off2 t0) n2)))
                  (if (car p2) (cons t (cat (cdr p1) (cdr p2))) p2))))))))
 
-  ;; Stream one Layout-1 pass (`want-scale=nil` for quant array, `t` for scale array) in R=4 row tiles <= 8 MiB.
+  ;; Repack one tile of `rc` rows for Layout 1 (R=4), Layout 2 (R=8), or Layout 3 (split Q4_K/Q6_K).
+  ;; Returns (ok . (quant-bytes . scale-bytes)) or (nil . (err . "")).
+  (def- pack-tile-rows ((lay i64) (ddt i64) (raw str) (rc i64) (nb i64)) -> (pair bool (pair str str))
+    (cond
+      ((and (fx= lay 1) (fx= ddt 2)) (cons t (rl/pack-layout1-q4-0 raw rc nb)))
+      ((and (fx= lay 1) (fx= ddt 8)) (cons t (rl/pack-layout1-q8-0 raw rc nb)))
+      ((and (fx= lay 2) (fx= ddt 2)) (cons t (rl/pack-layout2-q4-0 raw rc nb)))
+      ((and (fx= lay 2) (fx= ddt 8)) (cons t (rl/pack-layout2-q8-0 raw rc nb)))
+      ((and (fx= lay 3) (fx= ddt 12)) (cons t (rl/pack-layout3-q4-k raw rc nb)))
+      ((and (fx= lay 3) (fx= ddt 14)) (cons t (rl/pack-layout3-q6-k raw rc nb)))
+      (t (cons nil (cons "unsupported (layout, dtype) in tiled repacker" "")))))
+
+  ;; Stream one repacked pass (`want-scale=nil` for quant array, `t` for scale/header array) in <= 8 MiB row tiles
+  ;; (R=4 multiple for Layout 1, R=8 multiple for Layout 2, any row count for Layout 3).
   ;; Returns (ok . (err . (written-bytes . next-xxh))).
-  (def- stream-l1-pass ((in-fd i64) (out-fd i64) (t0 pp/FetchTask) (r i64) (rows i64) (tile-rows i64)
-                        (nb i64) (row-bytes i64) (dst-off i64) (want-scale bool) (written i64) (st XxhState))
+  (def- stream-repack-pass ((in-fd i64) (out-fd i64) (t0 pp/FetchTask) (r i64) (rows i64) (tile-rows i64)
+                            (nb i64) (row-bytes i64) (dst-off i64) (want-scale bool) (written i64) (st XxhState))
     -> (pair bool (pair str (pair i64 XxhState))) (!fs !fs-ro)
     (if (fx>= r rows)
       (cons t (cons "" (cons written st)))
@@ -220,16 +233,17 @@
              (rr (read-tile-rows in-fd t0 r rc row-bytes)))
         (if (not (car rr))
           (cons nil (cons (cdr rr) (cons written st)))
-          (let* ((ddt (pp/fetchtask-dst-dtype t0))
-                 (rep (if (fx= ddt 2) (rl/pack-layout1-q4-0 (cdr rr) rc nb) (rl/pack-layout1-q8-0 (cdr rr) rc nb)))
-                 (piece (if want-scale (cdr rep) (car rep))))
-            (if (not (fx= (pwrite-exact out-fd dst-off piece) 0))
-              (cons nil (cons "fd-pwrite failed streaming Layout-1 tile" (cons written st)))
-              (stream-l1-pass in-fd out-fd t0 (fx+ r rc) rows tile-rows nb row-bytes
-                              (fx+ dst-off (len piece)) want-scale (fx+ written (len piece))
-                              (xxh-update st piece))))))))
+          (let ((rep (pack-tile-rows (pp/fetchtask-layout t0) (pp/fetchtask-dst-dtype t0) (cdr rr) rc nb)))
+            (if (not (car rep))
+              (cons nil (cons (car (cdr rep)) (cons written st)))
+              (let ((piece (if want-scale (cdr (cdr rep)) (car (cdr rep)))))
+                (if (not (fx= (pwrite-exact out-fd dst-off piece) 0))
+                  (cons nil (cons "fd-pwrite failed streaming repacked tile" (cons written st)))
+                  (stream-repack-pass in-fd out-fd t0 (fx+ r rc) rows tile-rows nb row-bytes
+                                      (fx+ dst-off (len piece)) want-scale (fx+ written (len piece))
+                                      (xxh-update st piece))))))))))
 
-  ;; Stream one FetchTask (synthetic RoPE, chunked Layout-0, fast <=16 MiB Layout-1, or tiled >16 MiB Layout-1).
+  ;; Stream one FetchTask (synthetic RoPE, chunked Layout-0, fast <=16 MiB repack, or tiled >16 MiB repack).
   ;; Enforces exact qlen/slen and monotonic non-overlapping offsets.
   (def- stream-one-task ((in-fd i64) (out-fd i64) (woff i64) (cur i64) (t0 pp/FetchTask)
                          (rcos str) (rsin str) (st XxhState))
@@ -268,7 +282,7 @@
                                       (cons cur (cdr (cdr (cdr r2)))))))
                      (t (cons t (cons "" (cons (fx+ qo ql) (cdr (cdr (cdr r2))))))))))))
             ((fx<= (fx+ (pp/fetchtask-len1 t0) (pp/fetchtask-len2 t0)) 16777216)
-             ;; Fast single-pass Layout-1 when raw tensor fits in <= 16 MiB.
+             ;; Fast single-pass repack (Layout 1/2/3) when raw tensor fits in <= 16 MiB.
              (let ((r1 (pread-exact in-fd (pp/fetchtask-off1 t0) (pp/fetchtask-len1 t0))))
                (if (not (car r1))
                  (cons nil (cons (cdr r1) (cons cur st0)))
@@ -281,39 +295,43 @@
                          (let ((qb (car (cdr rep))) (sb (cdr (cdr rep))))
                            (cond
                              ((or (not (fx= (len qb) ql)) (not (fx= (len sb) sl)))
-                              (cons nil (cons (cat "Layout-1 byte count mismatch on " (pp/fetchtask-name t0)) (cons cur st0))))
+                              (cons nil (cons (cat "repack byte count mismatch on " (pp/fetchtask-name t0)) (cons cur st0))))
                              ((not (fx= (pwrite-exact out-fd (fx+ woff qo) qb) 0))
-                              (cons nil (cons "fd-pwrite failed on Layout-1 quant" (cons cur st0))))
+                              (cons nil (cons "fd-pwrite failed on repacked quant" (cons cur st0))))
                              (t (let* ((st1 (xxh-update st0 qb)) (c1 (fx+ qo ql))
                                        (z2 (pwrite-zeros-xxh out-fd (fx+ woff c1) (fx- so c1) st1)))
                                   (cond
                                     ((not (car z2)) (cons nil (cons "scale pad write failed or negative gap" (cons c1 st1))))
                                     ((not (fx= (pwrite-exact out-fd (fx+ woff so) sb) 0))
-                                     (cons nil (cons "fd-pwrite failed on Layout-1 scale" (cons c1 (cdr z2)))))
+                                     (cons nil (cons "fd-pwrite failed on repacked scale" (cons c1 (cdr z2)))))
                                     (t (cons t (cons "" (cons (fx+ so sl) (xxh-update (cdr z2) sb)))))))))))))))))
             (t
-             ;; Row-tiled two-pass Layout-1 for tensors > 16 MiB (peak string strictly <= 8 MiB!).
-             (let* ((dims (pp/fetchtask-dims t0)) (d0 (car dims)) (rows (cadr dims))
-                    (nb (fx/ d0 32)) (bb (if (fx= (pp/fetchtask-dst-dtype t0) 2) 18 34))
-                    (row-b (fx* nb bb))
+             ;; Row-tiled two-pass streaming for Layout 1 (R=4), Layout 2 (R=8), and Layout 3 (Q4_K/Q6_K) > 16 MiB
+             ;; (peak string strictly <= 8 MiB!).
+             (let* ((lay (pp/fetchtask-layout t0)) (ddt (pp/fetchtask-dst-dtype t0))
+                    (dims (pp/fetchtask-dims t0)) (d0 (car dims)) (rows (cadr dims))
+                    (be (if (fx= lay 3) 256 32))
+                    (bb (cond ((fx= ddt 2) 18) ((fx= ddt 8) 34) ((fx= ddt 12) 144) (t 210)))
+                    (rf (cond ((fx= lay 1) 4) ((fx= lay 2) 8) (t 1)))
+                    (nb (fx/ d0 be)) (row-b (fx* nb bb))
                     (raw-tr (fx/ 8388608 row-b))
-                    (tr4 (fx- raw-tr (fxand raw-tr 3)))
-                    (tile-rows (if (fx< tr4 4) 4 tr4))
-                    (qp (stream-l1-pass in-fd out-fd t0 0 rows tile-rows nb row-b (fx+ woff qo) nil 0 st0)))
+                    (tr-al (fx- raw-tr (fxand raw-tr (fx- rf 1))))
+                    (tile-rows (if (fx< tr-al rf) rf tr-al))
+                    (qp (stream-repack-pass in-fd out-fd t0 0 rows tile-rows nb row-b (fx+ woff qo) nil 0 st0)))
                (cond
                  ((not (car qp)) (cons nil (cons (car (cdr qp)) (cons cur st0))))
                  ((not (fx= (car (cdr (cdr qp))) ql))
-                  (cons nil (cons (cat "tiled Layout-1 quant count mismatch on " (pp/fetchtask-name t0))
+                  (cons nil (cons (cat "tiled repack quant count mismatch on " (pp/fetchtask-name t0))
                                   (cons cur (cdr (cdr (cdr qp)))))))
                  (t (let* ((st1 (cdr (cdr (cdr qp)))) (c1 (fx+ qo ql))
                            (z2 (pwrite-zeros-xxh out-fd (fx+ woff c1) (fx- so c1) st1)))
                       (if (not (car z2))
                         (cons nil (cons "tiled scale pad write failed or negative gap" (cons c1 st1)))
-                        (let ((sp (stream-l1-pass in-fd out-fd t0 0 rows tile-rows nb row-b (fx+ woff so) t 0 (cdr z2))))
+                        (let ((sp (stream-repack-pass in-fd out-fd t0 0 rows tile-rows nb row-b (fx+ woff so) t 0 (cdr z2))))
                           (cond
                             ((not (car sp)) (cons nil (cons (car (cdr sp)) (cons c1 (cdr z2)))))
                             ((not (fx= (car (cdr (cdr sp))) sl))
-                             (cons nil (cons (cat "tiled Layout-1 scale count mismatch on " (pp/fetchtask-name t0))
+                             (cons nil (cons (cat "tiled repack scale count mismatch on " (pp/fetchtask-name t0))
                                              (cons c1 (cdr (cdr (cdr sp)))))))
                             (t (cons t (cons "" (cons (fx+ so sl) (cdr (cdr (cdr sp))))))))))))))))))))
 
@@ -350,11 +368,10 @@
   (def- dir-stat-p ((st (? (list i64)))) -> bool
     (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 16384)))
 
-  ;; Stream-pack an on-disk Llama GGUF file `in-path` to a validated AMPK v1 package at `out-path`
-  ;; using `fd-pread`, bounded <= 16 MiB tiles, `fd-pwrite`, and atomic sibling temp-file rename.
-  ;; Returns (t . "") on success or (nil . error-reason) on failure (leaving no partial output).
-  (def pack-gguf-file ((in-path str) (out-path str) (use-l1 bool) (kv-fmt i64)
-                       (p-cap i64) (max-threads i64) (t-max-cap i64)) -> (pair bool str) (!fs !fs-ro)
+  ;; Stream-pack an on-disk GGUF file (Llama 3.2, Qwen2.5, Qwen3, SmolLM2) to AMPK v1 with explicit
+  ;; `weight-mode` (0=Layout 0, 1=Layout 1 Q4_0/Q8_0 + Layout 3 K-quant, 2=Layout 2 Q4_0/Q8_0 + Layout 3 K-quant).
+  (def pack-gguf-file-ex ((in-path str) (out-path str) (weight-mode i64) (kv-fmt i64)
+                          (p-cap i64) (max-threads i64) (t-max-cap i64)) -> (pair bool str) (!fs !fs-ro)
     (let ((in-st (sys-stat in-path)) (out-st (sys-stat out-path)))
       (cond
         ((not (regular-stat-p in-st))
@@ -366,11 +383,16 @@
         (t (let ((in-fd (fd-open in-path 64 0)))
              (if (fx< in-fd 0)
                (cons nil (cat "failed to open input GGUF: " in-path))
-               (let ((res (pack-gguf-from-fd in-fd out-path use-l1 kv-fmt p-cap max-threads t-max-cap)))
+               (let ((res (pack-gguf-from-fd in-fd out-path weight-mode kv-fmt p-cap max-threads t-max-cap)))
                  (progn (fd-close in-fd) res))))))))
 
+  ;; Backward-compatible Wave 1 wrapper (`use-l1 = t` -> weight-mode 1, `nil` -> 0).
+  (def pack-gguf-file ((in-path str) (out-path str) (use-l1 bool) (kv-fmt i64)
+                       (p-cap i64) (max-threads i64) (t-max-cap i64)) -> (pair bool str) (!fs !fs-ro)
+    (pack-gguf-file-ex in-path out-path (if use-l1 1 0) kv-fmt p-cap max-threads t-max-cap))
+
   ;; Inner streaming driver with open `in-fd`.
-  (def- pack-gguf-from-fd ((in-fd i64) (out-path str) (use-l1 bool) (kv-fmt i64)
+  (def- pack-gguf-from-fd ((in-fd i64) (out-path str) (weight-mode i64) (kv-fmt i64)
                            (p-cap i64) (max-threads i64) (t-max-cap i64)) -> (pair bool str) (!fs !fs-ro)
     (let ((fsize (fd-size in-fd)))
       (if (fx< fsize 24)
@@ -379,23 +401,26 @@
                (hdr (cdr (cdr hr))))
           (if (or (not (car hr)) (null hdr))
             (cons nil (car (cdr hr)))
-            (let* ((jr (pp/llama-plan-tasks hdr use-l1 kv-fmt p-cap max-threads t-max-cap))
+            (let* ((jr (pp/text-plan-tasks hdr weight-mode kv-fmt p-cap max-threads t-max-cap))
                    (job (cdr (cdr jr))))
               (cond
                 ((or (not (car jr)) (null job)) (cons nil (car (cdr jr))))
                 ((fx> (pp/llamajob-max-src-end job) fsize)
                  (cons nil "GGUF file truncated before end of tensor payload"))
                 (t
-                 (let* ((rf-off (pp/llamajob-rope-freqs-off job))
-                        (rf-len (pp/llamajob-rope-freqs-len job))
-                        (rf-r (if (fx>= rf-off 0) (pread-exact in-fd rf-off rf-len) (cons t ""))))
-                   (if (not (car rf-r))
-                     (cons nil (cdr rf-r))
-                     (let* ((sr (pp/llama-prepare-stream job (if (fx>= rf-off 0) (cdr rf-r) nil)))
-                            (sl (cdr (cdr sr))))
-                       (if (or (not (car sr)) (null sl))
-                         (cons nil (car (cdr sr)))
-                         (write-stream-ampk in-fd out-path sl)))))))))))))
+                 (let ((sv (pp/llama-validate-structure job)))
+                   (if (not (car sv))
+                     (cons nil (cdr sv))
+                     (let* ((rf-off (pp/llamajob-rope-freqs-off job))
+                            (rf-len (pp/llamajob-rope-freqs-len job))
+                            (rf-r (if (fx>= rf-off 0) (pread-exact in-fd rf-off rf-len) (cons t ""))))
+                       (if (not (car rf-r))
+                         (cons nil (cdr rf-r))
+                         (let* ((sr (pp/llama-prepare-stream job (if (fx>= rf-off 0) (cdr rf-r) nil)))
+                                (sl (cdr (cdr sr))))
+                           (if (or (not (car sr)) (null sl))
+                             (cons nil (car (cdr sr)))
+                             (write-stream-ampk in-fd out-path sl)))))))))))))))
 
   ;; Abort temp file cleanly: close `out-fd` and unlink `tmp-path`.
   (def- abort-tmp ((out-fd i64) (tmp str) (msg str)) -> (pair bool str) !fs
