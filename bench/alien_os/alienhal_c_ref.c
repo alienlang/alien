@@ -319,9 +319,11 @@ static int64_t nvme_4k_qd1_step(const NvmeQualC *qual, NvmeQueueC *q, uint64_t i
   uint64_t off_in_pg = iova & 4095ULL;
   uint64_t prp2 = (off_in_pg == 0ULL) ? 0ULL : ((iova - off_in_pg) + 4096ULL);
   if (prp2 != 0ULL && (prp2 < dma_lo || prp2 + 4096ULL > dma_hi)) return -1;
-  if ((uint64_t)(count * qual->lba_size) != byte_len) return -1;
+  if ((uint64_t)count * (uint64_t)qual->lba_size != byte_len) return -1;
 
   /* 2. Root 7 block-range confinement & MDTS check */
+  if (!nat_p(qual->part_off_lbas) || !nat_p(qual->part_lbas) ||
+      qual->part_off_lbas > ACC_MAX_ID - qual->part_lbas) return -1;
   int64_t cap_lo = qual->part_off_lbas;
   int64_t cap_hi = cap_lo + qual->part_lbas;
   if (!root7_blk_range_ok(cap_lo, cap_hi, (int64_t)slba, count, qual->ns_lbas)) return -1;
@@ -998,23 +1000,41 @@ int main(int argc, char **argv) {
     NvmeQueueC q2;
     nvme_q_init_c(&q2, 1, 32);
     int64_t nv_2prp = nvme_4k_qd1_step(&qual, &q2, 1048580ULL, 16ULL, sqe, cqe);
-    NvmeQualC bad_qual = {4503599627370496LL, 512, 0, 4503599627370496LL, 128};
+    NvmeQualC bad_qual = {4503599627370496LL, 512, 0, 4096, 128};
     NvmeQueueC q3;
     nvme_q_init_c(&q3, 1, 32);
     int64_t nv_bad_ns = nvme_4k_qd1_step(&bad_qual, &q3, 1048576ULL, 16ULL, sqe, cqe);
+    NvmeQualC max_ns_qual = {4503599627370495LL, 512, 0, 4096, 128};
+    NvmeQueueC q4;
+    nvme_q_init_c(&q4, 1, 32);
+    int64_t nv_max_ns = nvme_4k_qd1_step(&max_ns_qual, &q4, 1048576ULL, 16ULL, sqe, cqe);
+    NvmeQueueC q5;
+    nvme_q_init_c(&q5, 1, 32);
+    int64_t nv_bnd_ok = nvme_4k_qd1_step(&qual, &q5, 1048576ULL, 4088ULL, sqe, cqe);
+    NvmeQueueC q6;
+    nvme_q_init_c(&q6, 1, 32);
+    int64_t nv_bnd_bad = nvme_4k_qd1_step(&qual, &q6, 1048576ULL, 4089ULL, sqe, cqe);
+    NvmeQualC ovf_qual = {4096, 512, INT64_MAX, 1, 128};
+    NvmeQueueC q7;
+    nvme_q_init_c(&q7, 1, 32);
+    int64_t nv_ovf_part = nvme_4k_qd1_step(&ovf_qual, &q7, 1048576ULL, 16ULL, sqe, cqe);
     int64_t nv_wrap70 = nvme_batch_c(&qual, 70);
     FdtParseRes fr = fdt_parse_c(dtb.data, dtb.len);
     AcpiWalkRes aw = acpi_walk_server_set(&acpi);
     printf("{\"r5_ok\":%d,\"r5_bad\":%d,\"r5_hwm1\":%d,\"r5_k2_ok\":%d,\"r5_k2_bad\":%d,"
            "\"r14_ok\":%d,\"r14_bad\":%d,\"r24_ok\":%d,\"r24_bad\":%d,"
            "\"tp_val\":%lld,\"tp_stale\":%lld,\"tp_odd\":%lld,"
-           "\"nvme_val\":%lld,\"nvme_2prp_val\":%lld,\"nvme_bad_ns\":%lld,\"nvme_wrap70_dig\":%lld,"
+           "\"nvme_val\":%lld,\"nvme_2prp_val\":%lld,\"nvme_bad_ns\":%lld,"
+           "\"nvme_max_ns\":%lld,\"nvme_bnd_ok\":%lld,\"nvme_bnd_bad\":%lld,"
+           "\"nvme_ovf_part\":%lld,\"nvme_wrap70_dig\":%lld,"
            "\"fdt_ok\":%d,\"fdt_nodes\":%d,\"fdt_props\":%d,\"fdt_checksum\":%llu,"
            "\"acpi_cnt\":%d,\"acpi_dig\":%u}\n",
            r5_ok, r5_bad, r5_hwm1, r5_k2_ok, r5_k2_bad,
            r14_ok, r14_bad, r24_ok, r24_bad,
            (long long)tp_val, (long long)tp_stale, (long long)tp_odd_val,
-           (long long)nv_val, (long long)nv_2prp, (long long)nv_bad_ns, (long long)nv_wrap70,
+           (long long)nv_val, (long long)nv_2prp, (long long)nv_bad_ns,
+           (long long)nv_max_ns, (long long)nv_bnd_ok, (long long)nv_bnd_bad,
+           (long long)nv_ovf_part, (long long)nv_wrap70,
            fr.ok, fr.nodes, fr.props,
            (unsigned long long)fr.checksum,
            aw.count, aw.digest);
