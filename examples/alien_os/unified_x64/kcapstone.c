@@ -55,6 +55,8 @@ static int g_multi_caller;
 static int g_init_slot = -1;
 static volatile int g_init_done;
 static volatile int g_init_exit_code;
+static int g_test_svc_ready_kill_slot = -1;
+static int g_test_revoke_before_step3 = -1;
 
 static struct cap_snapshot g_snaps[CAP_MAX_SNAPS];
 static struct reply_ticket g_tickets[REPLY_TICKET_CAP];
@@ -755,6 +757,14 @@ static i64 sys_dom_ident(unsigned d, u64 out_va) {
                 out.deps[i].dep_ready_ver = doms[ds].ready_ver;
             }
         }
+    } else if (doms[d].dom_id == DOM_INIT) {
+        int fs = find_live_slot_by_dom_id(DOM_FILES);
+        if (fs >= 0) {
+            out.dep_count = 1;
+            out.deps[0].dep_dom_id = DOM_FILES;
+            out.deps[0].dep_dom_gen = doms[fs].dom_gen;
+            out.deps[0].dep_ready_ver = doms[fs].ready_ver;
+        }
     }
     spin_unlock_irqrestore(&permit_lock, prf);
     return dom_copy_to_user(d, out_va, &out, sizeof out) ? 0 : AOS_EFAULT;
@@ -851,6 +861,17 @@ static i64 sys_svc_ready(unsigned d, u64 obs_va, u64 store_gen) {
         return AOS_ESTALE;
     }
 
+    /* Wave-1 test hook (NEG-3c): inject Cut-1 death right between pre-check and Dekker store-then-recheck. */
+    if (g_test_svc_ready_kill_slot >= 0) {
+        unsigned ks = (unsigned)g_test_svc_ready_kill_slot;
+        g_test_svc_ready_kill_slot = -1;
+        spin_unlock_irqrestore(&permit_lock, prf);
+        u64 srf = spin_lock_irqsave(&sched_lock);
+        cut1_end_locked(ks, END_FAULT, -1);
+        spin_unlock_irqrestore(&sched_lock, srf);
+        prf = spin_lock_irqsave(&permit_lock);
+    }
+
     /* Dekker-style seq_cst store-then-recheck against concurrent Cut-1 death. */
     __atomic_store_n(&doms[d].svc_ready, 1, __ATOMIC_SEQ_CST);
     int post_ok = dom_is_live_slot(d) && __atomic_load_n(&doms[d].svc_ready, __ATOMIC_SEQ_CST) == 1 &&
@@ -894,6 +915,10 @@ static void sys_ipc_send_cap(unsigned d, u64 *f) {
     int oneway = !is_reply && ((req_flags & IPC_FLAG_ONEWAY) != 0);
     if (oneway) {
         f[F_RAX] = (u64)AOS_EPERM; /* one-way reserved for kernel-only OP_NIC_TX_RX_CTRL */
+        return;
+    }
+    if (va && va >= U_DMA && va < U_DMA_END) {
+        f[F_RAX] = (u64)AOS_EPERM;
         return;
     }
     if (va && ((va & (PG - 1)) || va < U_HEAP || va >= U_HEAP_END)) {
@@ -1043,6 +1068,15 @@ static void sys_ipc_send_cap(unsigned d, u64 *f) {
         moved_pa = (u64)pa;
     }
 
+    /* Wave-1 test hook (NEG-7D): revoke endpoint between Step-1 reservation and Step-3 commit. */
+    if (g_test_revoke_before_step3 >= 0) {
+        i64 rev_oid = g_test_revoke_before_step3;
+        g_test_revoke_before_step3 = -1;
+        u64 rprf = spin_lock_irqsave(&permit_lock);
+        obj_revoke_all(objs, OBJS_LEN, rev_oid);
+        spin_unlock_irqrestore(&permit_lock, rprf);
+    }
+
     /* Step 3: Post-tombstone cap_egress_allowed + live cap/ticket revalidation + atomic commit. */
     spin_lock(&prov_lock);
     rf = spin_lock_irqsave(&frame_lock);
@@ -1081,6 +1115,8 @@ static void sys_ipc_send_cap(unsigned d, u64 *f) {
         eg_args[18] = 0;
         if (doms[d].ipc_closed || dst->ipc_closed || !dom_is_live_slot((unsigned)dst_slot) || dst->dom_gen != dst_gen)
             err = AOS_ESTALE;
+        else if (live_oid != OBJ_DOM(dst_slot) || (u64)live_obj_ep != cap_obj_ep || live_slot_ep != cap_slot_ep)
+            err = AOS_EREVOKED;
         else if (cap_egress_allowed(eg_args, sizeof eg_args) != 1)
             err = AOS_EPERM;
     } else {
@@ -1506,6 +1542,8 @@ int capstone_syscall_dispatch(unsigned d, unsigned c, u64 *f) {
     return 1;
 }
 
+#include "kcapstone_w1_tests.inc"
+
 /* ---- Boot Stage 1: full verified boot from AOSC -> AOSSLOT1 -> Ed25519 -> AOSU1 -> AOSB1 -> vdev_reset -> init ---- */
 _Noreturn void capstone_boot_stage1(void) {
     /* 1. Verify G_BOOT_INFO & G_FLOOR_MMIO. */
@@ -1716,6 +1754,8 @@ _Noreturn void capstone_boot_stage1(void) {
     kv("apps", app_cnt);
     kv("multi", (u64)g_multi_caller);
     print("\n");
+
+    if (bi->test_mode >= 132 && bi->test_mode <= 183) capstone_run_w1_test(bi->test_mode);
 
     /* 9. Spawn init (dom_id = 2) from verified non-DMA snapshot and run SMP scheduler + Cut-2 reaper! */
     i64 init_h = spawn_from_snapshot(DOM_INIT, -1);
