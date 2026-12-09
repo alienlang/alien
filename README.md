@@ -50,7 +50,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#3-mobile-alientouch">3. Mobile (AlienTouch)</a></strong> (<a href="docs/TOUCH.md">Guide</a> · <a href="https://alienlang.github.io/alien/alienpic/">AlienPic Demo</a> · <a href="https://alienlang.github.io/alien/touch/">Wasm Demo</a> · <a href="docs/assets/touch-iteration-combined.gif">Live GIF</a>)<br>
       • A cross-platform native UI engine for 120 Hz iOS, Android, and Web apps.<br>
-      • <strong>0.15 ms</strong> iOS / <strong>0.28 ms</strong> Android frames (56x/30x under 120 Hz), <strong>333x-4,613x</strong> faster live edits, <strong>300</strong> public Lean proofs.
+      • <strong>0.15 ms</strong> iOS / <strong>0.28 ms</strong> Android frames (56x/30x under 120 Hz), <strong>333x-4,613x</strong> faster live edits, <strong>325</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
