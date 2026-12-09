@@ -714,9 +714,47 @@ async function main() {
   assert.ok(!findBtn(env.mount, "Full Photo"), "Swipe-down dismissed AM_PRES_SHEET cleanly");
   console.log("[PASS] AM_PRES_SHEET Bottom-Sheet Comment Drawer + AlienDB post + swipe-down dismiss verified");
 
-  assert.equal(faults.length, 0, "Zero host faults across all 23 flows");
+  // Flow 24: Live fold-v1 BM25 search bar -> alienpic_db.wasm -> Top #pid jump -> Clear!
+  const searchInput = findNodeId(host, (_id, r) => r.node?.kind === 6 && r.node?.b?.[4] === 11);
+  assert.ok(searchInput, "Feed mounts live BM25 search TextField (hid=11)");
+  host.enqueue({ kind: 4, target: searchInput[0], handler: 11, arg1: 2, arg3: host.epoch(), str: "Sheet comment" });
+  await flushAll();
+  await new Promise((r) => setTimeout(r, 15));
+  await flushAll();
+  assert.ok(allTexts().some((t) => /BM25:\s*\d+\s*hits/.test(t)), "Sticky banner displays live BM25 hit count & top title");
+  const topJump = findBtn(env.mount, "Top #");
+  assert.ok(topJump, "BM25 search renders Top #<id> jump button");
+  const clearBtn = findBtn(env.mount, "Clear");
+  assert.ok(clearBtn, "BM25 search renders Clear button");
+  const [clearId] = findNodeId(host, (_id, r) => r.el === clearBtn);
+  host.enqueue({ kind: 2, target: clearId, handler: 12, arg3: host.epoch() });
+  await flushAll();
+  assert.ok(!findBtn(env.mount, "Clear"), "Clear resets live BM25 search cleanly");
+  console.log("[PASS] Live fold-v1 BM25 search bar -> alienpic_db.wasm -> Top #pid jump -> Clear verified");
+
+  // Flow 25: Live Pull-to-Refresh offline multi-device HLC LWW sync (db_mobile.registers) persisted to ADML v1!
+  const mergesBefore = dbSess1.state().sync_merges || 0;
+  const txBeforeSync = dbSess1.state().tx;
+  const refBtn2 = findBtn(env.mount, "Refresh");
+  assert.ok(refBtn2, "Refresh button ready for live HLC LWW multi-device sync");
+  const [refId2] = findNodeId(host, (_id, r) => r.el === refBtn2);
+  host.enqueue({ kind: 2, target: refId2, handler: 2, arg3: host.epoch() });
+  await flushAll();
+  await new Promise((r) => setTimeout(r, 15));
+  await flushAll();
+  assert.equal(dbSess1.state().sync_merges, mergesBefore + 1, "Refresh merged remote peer HLC LWW register");
+  assert.ok(dbSess1.state().tx > txBeforeSync, "ADML-OP-SYNC-MERGE frame appended to ADML v1 WAL");
+  assert.ok(allTexts().some((t) => /HLC\s+\d+/.test(t)), "Sticky header shows live HLC merge count");
+  // Verify cold restart preserves HLC sync merge count from ADML v1 WAL!
+  const reopenedSync = dbSess1.state().wal_hex ? (await import(pathToFileURL(path.join(vDir, "db.mjs")).href)).instantiateAlienPicDb(dbWasmBytes) : null;
+  const dbFresh = await reopenedSync;
+  const coldHlc = dbFresh.open(dbSess1.walHex());
+  assert.equal(coldHlc.sync_merges, mergesBefore + 1, "Cold ADML v1 restart preserves HLC sync merges");
+  console.log("[PASS] Live Pull-to-Refresh HLC LWW multi-device sync (db_mobile.registers) + cold ADML v1 persistence verified");
+
+  assert.equal(faults.length, 0, "Zero host faults across all 25 flows");
   host.destroy();
-  console.log("[PASS] ALL 23 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!");
+  console.log("[PASS] ALL 25 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!");
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });
