@@ -289,8 +289,8 @@ extern "C" __global__ void mxfp4_sink_attn_prefill(
     u32 B, u32 T, u32 pos0, u32 cache_cap,
     u32 Hq, u32 Hkv, u32 D, u32 window)
 {
-    __shared__ u16 s_k[32 * 128];
-    __shared__ u16 s_v[32 * 128];
+    __shared__ __align__(16) u16 s_k[32 * 128];
+    __shared__ __align__(16) u16 s_v[32 * 128];
 
     u32 t = ctaid_x();
     u32 hkv = ctaid_y();
@@ -422,8 +422,8 @@ extern "C" __global__ void mxfp4_sink_attn_decode(
     float *__restrict__ split_ml,
     u32 B, u32 cache_cap, u32 Hq, u32 Hkv, u32 D, u32 window, u32 nsplits)
 {
-    __shared__ u16 s_k[32 * 128];
-    __shared__ u16 s_v[32 * 128];
+    __shared__ __align__(16) u16 s_k[32 * 128];
+    __shared__ __align__(16) u16 s_v[32 * 128];
 
     u32 sp = ctaid_x();
     u32 hkv = ctaid_y();
@@ -1822,9 +1822,9 @@ static const char RT_MXFP4_PTX[] =
 "\t.reg .b32 \t%r<292>;\n"
 "\t.reg .b64 \t%rd<58>;\n"
 "\t// demoted variable\n"
-"\t.shared .align 2 .b8 _ZZ23mxfp4_sink_attn_prefillE3s_k[8192];\n"
+"\t.shared .align 16 .b8 _ZZ23mxfp4_sink_attn_prefillE3s_k[8192];\n"
 "\t// demoted variable\n"
-"\t.shared .align 2 .b8 _ZZ23mxfp4_sink_attn_prefillE3s_v[8192];\n"
+"\t.shared .align 16 .b8 _ZZ23mxfp4_sink_attn_prefillE3s_v[8192];\n"
 "\n"
 "\tld.param.u64 \t%rd9, [mxfp4_sink_attn_prefill_param_0];\n"
 "\tld.param.u32 \t%r56, [mxfp4_sink_attn_prefill_param_5];\n"
@@ -2918,9 +2918,9 @@ static const char RT_MXFP4_PTX[] =
 "\t.reg .b32 \t%r<303>;\n"
 "\t.reg .b64 \t%rd<75>;\n"
 "\t// demoted variable\n"
-"\t.shared .align 2 .b8 _ZZ22mxfp4_sink_attn_decodeE3s_k[8192];\n"
+"\t.shared .align 16 .b8 _ZZ22mxfp4_sink_attn_decodeE3s_k[8192];\n"
 "\t// demoted variable\n"
-"\t.shared .align 2 .b8 _ZZ22mxfp4_sink_attn_decodeE3s_v[8192];\n"
+"\t.shared .align 16 .b8 _ZZ22mxfp4_sink_attn_decodeE3s_v[8192];\n"
 "\n"
 "\tld.param.u64 \t%rd11, [mxfp4_sink_attn_decode_param_0];\n"
 "\tld.param.u64 \t%rd12, [mxfp4_sink_attn_decode_param_1];\n"
@@ -12695,6 +12695,7 @@ static int rt_mx_sink_prefill(RtState *st, char **a, char *errcode, char *errbuf
     }
     if (B < 1 || T < 1 || pos0 < 0 || cap < 1 || Hq < 1 || Hkv < 1 || (Hq % Hkv) != 0 || (Hq / Hkv) > 8 ||
         (D != 32 && D != 64 && D != 128) || win < 0 || (win > 0 && win > cap) ||
+        (win > 0 && (uint64_t)T + (uint64_t)((pos0 < win - 1) ? pos0 : (win - 1)) > (uint64_t)cap) ||
         (win == 0 && (uint64_t)pos0 + (uint64_t)T > (uint64_t)cap)) {
         RT_MX_ERR("ERR_INVALID_ARG", "MXFP4_SINK_ATTN_PREFILL invalid shape/window/cap");
         return -1;
@@ -12808,7 +12809,8 @@ static int rt_mx_moe_route(RtState *st, char **a, char *errcode, char *errbuf, s
         return -1;
     }
     uint64_t me = 0, mk = 0;
-    if (!rt_mx_mul2((uint64_t)M, (uint64_t)E, &me) || !rt_mx_mul2((uint64_t)M, (uint64_t)Kt, &mk)) {
+    if (!rt_mx_mul2((uint64_t)M, (uint64_t)E, &me) || !rt_mx_mul2((uint64_t)M, (uint64_t)Kt, &mk) ||
+        mk > 0x7fffffffULL) {
         RT_MX_ERR("ERR_INVALID_ARG", "MXFP4_MOE_ROUTE_GROUP size overflow");
         return -1;
     }

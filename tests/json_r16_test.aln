@@ -97,10 +97,65 @@
     (assert-equal "bounded array window" (json/parse "[1") r2)
     (if (fx< ms 1000) t (error (cat "ASSERTION FAILED: 100k bounded parse-range calls took " (str ms) " ms")))))
 
+;; Builds a JSON string of n nested arrays around 0, e.g. nest-arr-str(2) == "[[0]]".
+(def- nest-arr-str ((n i64)) -> str
+  (cat (rep "[" n) "0" (rep "]" n)))
+
+;; Builds a JSON string of n nested objects around 1, e.g. nest-obj-str(2) == "{\"a\":{\"a\":1}}".
+(def- nest-obj-str ((n i64)) -> str
+  (cat (rep "{\"a\":" n) "1" (rep "}" n)))
+
+;; Pins parse-capped and parse-unique-capped boundaries (0, 1, 16, 128), clamping (<0, >128), and duplicate keys.
+(def- test-parse-capped ()
+  (let* ((a16 (nest-arr-str 16))
+         (a17 (nest-arr-str 17))
+         (o16 (nest-obj-str 16))
+         (o17 (nest-obj-str 17))
+         (a128 (nest-arr-str 128))
+         (a129 (nest-arr-str 129))
+         (a200 (nest-arr-str 200))
+         (min-fx -1152921504606846976)
+         (dup "{\"k\":1,\"k\":2}")
+         (dup-esc "{\"\\u0061\":1,\"a\":2}")
+         (dup-nested "{\"o\":{\"k\":1,\"k\":2}}"))
+    ;; cap=0 admits primitives, rejects depth 1; negative caps (incl. -2^60) clamp to 0 without 61-bit wraparound.
+    (assert-equal "parse-capped cap=0 scalar" (cons t 42) (json/parse-capped "42" 0))
+    (assert-equal "parse-capped cap=0 rejects arr" nil (car (json/parse-capped "[0]" 0)))
+    (assert-equal "parse-capped cap=-5 clamps to 0 scalar" (cons t 42) (json/parse-capped "42" -5))
+    (assert-equal "parse-capped cap=-5 rejects arr" nil (car (json/parse-capped "[0]" -5)))
+    (assert-equal "parse-capped cap=-2^60 clamps to 0 scalar" (cons t 42) (json/parse-capped "42" min-fx))
+    (assert-equal "parse-capped cap=-2^60 rejects depth 1" nil (car (json/parse-capped "[0]" min-fx)))
+    (assert-equal "parse-capped cap=-2^60 rejects depth 200" nil (car (json/parse-capped a200 min-fx)))
+    (assert-equal "parse-unique-capped cap=-1 rejects obj" nil (car (json/parse-unique-capped "{}" -1)))
+    (assert-equal "parse-unique-capped cap=-2^60 rejects depth 1" nil (car (json/parse-unique-capped "[0]" min-fx)))
+    (assert-equal "parse-unique-capped cap=-2^60 rejects depth 200" nil (car (json/parse-unique-capped a200 min-fx)))
+    ;; Exact boundary at cap=1 and cap=16 for arrays and objects (kills off-by-one cap mutants).
+    (assert-equal "parse-capped cap=1 arr depth 1 ok" t (car (json/parse-capped "[0]" 1)))
+    (assert-equal "parse-capped cap=1 arr depth 2 err" nil (car (json/parse-capped "[[0]]" 1)))
+    (assert-equal "parse-capped cap=16 arr depth 16 ok" t (car (json/parse-capped a16 16)))
+    (assert-equal "parse-capped cap=16 arr depth 17 err" nil (car (json/parse-capped a17 16)))
+    (assert-equal "parse-capped cap=16 obj depth 16 ok" t (car (json/parse-capped o16 16)))
+    (assert-equal "parse-capped cap=16 obj depth 17 err" nil (car (json/parse-capped o17 16)))
+    (assert-equal "parse-unique-capped cap=16 arr depth 16 ok" t (car (json/parse-unique-capped a16 16)))
+    (assert-equal "parse-unique-capped cap=16 arr depth 17 err" nil (car (json/parse-unique-capped a17 16)))
+    (assert-equal "parse-unique-capped cap=16 obj depth 16 ok" t (car (json/parse-unique-capped o16 16)))
+    (assert-equal "parse-unique-capped cap=16 obj depth 17 err" nil (car (json/parse-unique-capped o17 16)))
+    ;; Upper clamp at 128 (kills missing upper-clamp mutant).
+    (assert-equal "parse-capped cap=200 clamps to 128 ok" t (car (json/parse-capped a128 200)))
+    (assert-equal "parse-capped cap=200 clamps to 128 err" nil (car (json/parse-capped a129 200)))
+    (assert-equal "parse-unique-capped cap=999 clamps to 128 ok" t (car (json/parse-unique-capped a128 999)))
+    (assert-equal "parse-unique-capped cap=999 clamps to 128 err" nil (car (json/parse-unique-capped a129 999)))
+    ;; Duplicate-key semantics: parse-capped keeps last value, parse-unique-capped rejects duplicates.
+    (assert-equal "parse-capped keeps last duplicate" (cons t (put (map) "k" 2)) (json/parse-capped dup 16))
+    (assert-equal "parse-unique-capped rejects duplicate" nil (car (json/parse-unique-capped dup 16)))
+    (assert-equal "parse-unique-capped rejects escaped duplicate" nil (car (json/parse-unique-capped dup-esc 16)))
+    (assert-equal "parse-unique-capped rejects nested duplicate" nil (car (json/parse-unique-capped dup-nested 16)))))
+
 ;; Runs every regression and returns the success marker.
 (def main () (!io !try)
   (progn
     (test-size-limit)
     (test-shape-budget)
     (test-range-bounded)
+    (test-parse-capped)
     "ALL_TESTS_PASSED"))
