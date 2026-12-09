@@ -1,0 +1,401 @@
+;;; tests/audio_rt/a64_enc_test.aln -- pure tests of AArch64 NEON instruction encoder, forbidden-opcode scanner,
+;;; ELF64 relocatable/exec object writer, and Mach-O arm64 object writer
+;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 6.5, 6.6, and 7.4). Pure (--caps none --strict-types); prints 0 on pass.
+
+(import result :as res)
+(import audio_rt.a64_enc :as enc)
+(import audio_rt.obj_elf :as oe)
+(import audio_rt.obj_macho :as om)
+
+;; Read unsigned 16-bit LE integer from byte string `bs` at `off`.
+(def- u16-at ((bs str) (off i64)) -> i64
+  (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8)))
+
+;; Read unsigned 32-bit LE integer from byte string `bs` at `off`.
+(def- u32-at ((bs str) (off i64)) -> i64
+  (fxor (byte bs off)
+        (fxor (fxshl (byte bs (fx+ off 1)) 8)
+              (fxor (fxshl (byte bs (fx+ off 2)) 16)
+                    (fxshl (byte bs (fx+ off 3)) 24)))))
+
+;; Read unsigned 64-bit LE integer at `off`.
+(def- u64-at ((bs str) (off i64)) -> i64
+  (fxor (u32-at bs off) (fxshl (u32-at bs (fx+ off 4)) 32)))
+
+;; Build `n` zero bytes.
+(def- zeros-n ((sb !strbuf) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (zeros-n (strbuf-push-byte! sb 0) (fx- n 1))))
+
+;; Build 16 zero bytes.
+(def- z16 () -> str (strbuf-to-str (zeros-n (strbuf-new 16) 16)))
+
+;; Build string with an embedded NUL byte (`"ab\0cd"`).
+(def- nul-name () -> str
+  (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-new 5) "ab") 0) "cd")))
+
+;; True when byte string `bs` begins with the 4-byte ELF magic `0x7F "ELF"`.
+(def- elf-magic-p ((bs str)) -> bool
+  (and (fx>= (len bs) 4)
+       (fx= (byte bs 0) 127)
+       (equal (sub bs 1 4) "ELF")))
+
+;; 1. Core AArch64 instruction word spot checks, `patch-u32`, and forbidden-opcode scanner.
+(def- t-enc-core () -> bool
+  (let* ((w-nop (enc/enc-nop))
+         (w-ret (enc/enc-ret (enc/REG-LR)))
+         (w-fadd (enc/enc-vfadd-4s 0 1 2))
+         (w-fmla (enc/enc-vfmla-4s 0 1 2))
+         (w-ldar (enc/enc-ldar-w 0 1))
+         (w-stlr (enc/enc-stlr-w 0 1))
+         (w-adrp (enc/enc-adrp 9 0))
+         (w-add0 (enc/enc-add-imm 1 9 9 0 0))
+         (w-addsp (enc/enc-add-imm 1 (enc/REG-SP) (enc/REG-SP) 64 0))
+         (raw (strbuf-to-str (enc/emit-insns! (strbuf-new 16) (list w-adrp w-add0 w-ret))))
+         (patched (enc/patch-u32 raw 4 (enc/enc-add-imm 1 9 9 64 0))))
+    (and (fx= w-nop 3573751839)     ;; 0xD503201F
+         (fx= w-ret 3596551104)     ;; 0xD65F03C0
+         (fx= w-fadd 1310905376)    ;; 0x4E22D420
+         (fx= w-fmla 1310903328)    ;; 0x4E22CC20
+         (fx= w-ldar 2296380448)    ;; 0x88DFFC20
+         (fx= w-stlr 2292186144)    ;; 0x889FFC20
+         (fx= w-addsp 2432762879)   ;; 0x910103FF (add sp, sp, #64)
+         (null (enc/a64-text-forbidden-err raw))
+         ;; Forbidden opcodes rejected: svc #0, udf #0, scalar fmin, NEON fmin/fmax/frecpe/frsqrte,
+         ;; scalar pairwise fmaxp s0/fminnmp d0, and FP16 fmin/frecpe!
+         (not (null (enc/a64-insn-forbidden-err 3556769793)))
+         (not (null (enc/a64-insn-forbidden-err 0)))
+         (not (null (enc/a64-insn-forbidden-err 505567264)))
+         (not (null (enc/a64-insn-forbidden-err 1319302176)))
+         (not (null (enc/a64-insn-forbidden-err 1310913568)))
+         (not (null (enc/a64-insn-forbidden-err 1319229472)))
+         (not (null (enc/a64-insn-forbidden-err 1856100384)))
+         (not (null (enc/a64-insn-forbidden-err 2117138464))) ;; fmaxp s0, v1.2s
+         (not (null (enc/a64-insn-forbidden-err 2129709088))) ;; fminnmp d0, v1.2d
+         (not (null (enc/a64-insn-forbidden-err 1321350176))) ;; fmin v0.8h
+         (not (null (enc/a64-insn-forbidden-err 1324996640))) ;; frecpe v0.8h
+         (fx= (len raw) 12)
+         (fx= (u32-at patched 0) w-adrp)
+         (fx= (u32-at patched 4) (enc/enc-add-imm 1 9 9 64 0))
+         (fx= (u32-at patched 8) w-ret))))
+
+;; 2. ELF64 relocatable object (`ET_REL`) structure, AAELF64 `$x`/`$d`, visibility, relocations, and negative rejections.
+(def- t-elf-reloc () -> bool
+  (let* ((code (strbuf-to-str
+                 (enc/emit-insns! (strbuf-new 28)
+                   (list (enc/enc-adrp 9 0)
+                         (enc/enc-add-imm 1 9 9 0 0)
+                         (enc/enc-ldr-fp-imm 16 0 9 0)
+                         (enc/enc-vfadd-4s 0 0 0)
+                         (enc/enc-ret (enc/REG-LR))
+                         (enc/enc-ret (enc/REG-LR))))))
+         (ro (cat (z16) (z16)))
+         ;; Non-overlapping positive-size symbols: adsp_fn [0,20), adsp_helper [20,24), .Ltbl0 [0,16), .Ltbl1 [16,32)
+         (syms (list (oe/make-objsym "adsp_fn" (oe/SEC-TEXT) 0 20 t)
+                     (oe/make-objsym "adsp_helper" (oe/SEC-TEXT) 20 4 nil)
+                     (oe/make-objsym ".Ltbl0" (oe/SEC-RODATA) 0 16 nil)
+                     (oe/make-objsym ".Ltbl1" (oe/SEC-RODATA) 16 16 nil)))
+         (rels (list (oe/make-objreloc 0 ".Ltbl0" (oe/R-AARCH64-ADR-PREL-PG-HI21) 0)
+                     (oe/make-objreloc 4 ".Ltbl0" (oe/R-AARCH64-ADD-ABS-LO12-NC) 0)))
+         (ok-b (match (oe/emit-elf64-reloc code ro 64 syms rels)
+                 ((res/Err _) nil)
+                 ((res/Ok bs)
+                  (let* ((shoff (u64-at bs 40))
+                         (sh1 (fx+ shoff 64))
+                         (sh2 (fx+ shoff 128))
+                         (sh3 (fx+ shoff 192))
+                         (sh4 (fx+ shoff 256))
+                         (sh5 (fx+ shoff 320))
+                         (sym-off (u64-at bs (fx+ sh5 24)))
+                         (sym-sz (u64-at bs (fx+ sh5 32)))
+                         ;; Symbols: 0=NULL, 1=$x, 2=$d, 3=adsp_helper, 4=.Ltbl0, 5=.Ltbl1, 6=adsp_fn -> first_global=6
+                         (sym-info (u32-at bs (fx+ sh5 44)))
+                         (mx (fx+ sym-off 24))
+                         (md (fx+ sym-off 48))
+                         (l0 (fx+ sym-off (fx* 4 24)))
+                         (g0 (fx+ sym-off (fx* 6 24))))
+                    (and (elf-magic-p bs)
+                         (fx= (u16-at bs 16) 1)     ;; ET_REL
+                         (fx= (u16-at bs 18) 183)   ;; EM_AARCH64
+                         (fx= (u16-at bs 60) 8)
+                         (fx= (u16-at bs 62) 7)
+                         (fx= (u64-at bs (fx+ sh1 32)) (len code))
+                         (fx= (u64-at bs (fx+ sh2 48)) 64)
+                         (fx= (u64-at bs (fx+ sh3 8)) 0)
+                         (fx= (u64-at bs (fx+ sh3 32)) 0)
+                         (fx= (u64-at bs (fx+ sh4 32)) 48)
+                         (fx= sym-sz (fx* 7 24))
+                         (fx= sym-info 6)
+                         (fx= (byte bs (fx+ mx 4)) 0)  ;; $x: STB_LOCAL | STT_NOTYPE
+                         (fx= (u16-at bs (fx+ mx 6)) 1)
+                         (fx= (byte bs (fx+ md 4)) 0)  ;; $d: STB_LOCAL | STT_NOTYPE
+                         (fx= (u16-at bs (fx+ md 6)) 2)
+                         (fx= (byte bs (fx+ l0 4)) 1)  ;; .Ltbl0: STB_LOCAL | STT_OBJECT
+                         (fx= (u16-at bs (fx+ l0 6)) 2)
+                         (fx= (byte bs (fx+ g0 4)) 18) ;; adsp_fn: STB_GLOBAL | STT_FUNC
+                         (fx= (byte bs (fx+ g0 5)) 2)  ;; STV_HIDDEN
+                         (fx= (u16-at bs (fx+ g0 6)) 1))))))
+         ;; Negative controls:
+         (neg-unaligned (match (oe/emit-elf64-reloc "abc" ro 16 nil nil) ((res/Err _) t) (_ nil)))
+         (neg-bad-align (match (oe/emit-elf64-reloc code ro 8 syms rels) ((res/Err _) t) (_ nil)))
+         (neg-dup-sym (match (oe/emit-elf64-reloc code ro 16
+                               (list (oe/make-objsym "a" (oe/SEC-TEXT) 0 4 t)
+                                     (oe/make-objsym "a" (oe/SEC-TEXT) 4 4 t)) nil)
+                        ((res/Err _) t) (_ nil)))
+         (neg-overlap (match (oe/emit-elf64-reloc code ro 16
+                               (list (oe/make-objsym "a" (oe/SEC-TEXT) 0 8 t)
+                                     (oe/make-objsym "b" (oe/SEC-TEXT) 4 4 t)) nil)
+                        ((res/Err _) t) (_ nil)))
+         (neg-zero-sz (match (oe/emit-elf64-reloc code ro 16
+                               (list (oe/make-objsym "a" (oe/SEC-TEXT) 0 0 t)) nil)
+                        ((res/Err _) t) (_ nil)))
+         (neg-nul-nm (match (oe/emit-elf64-reloc code ro 16
+                              (list (oe/make-objsym (nul-name) (oe/SEC-TEXT) 0 4 t)) nil)
+                       ((res/Err _) t) (_ nil)))
+         (neg-ovf-off (match (oe/emit-elf64-reloc code ro 16
+                               (list (oe/make-objsym "a" (oe/SEC-TEXT) 1152921504606846972 4 t)) nil)
+                        ((res/Err _) t) (_ nil)))
+         (neg-exp-ro (match (oe/emit-elf64-reloc code ro 16
+                              (list (oe/make-objsym "tbl" (oe/SEC-RODATA) 0 16 t)) nil)
+                       ((res/Err _) t) (_ nil)))
+         (neg-addend (match (oe/emit-elf64-reloc code ro 16 syms
+                              (list (oe/make-objreloc 0 ".Ltbl0" (oe/R-AARCH64-ADR-PREL-PG-HI21) 4)))
+                       ((res/Err _) t) (_ nil)))
+         (neg-undef (match (oe/emit-elf64-reloc code ro 16 syms
+                             (list (oe/make-objreloc 0 "missing" (oe/R-AARCH64-ADR-PREL-PG-HI21) 0)))
+                      ((res/Err _) t) (_ nil)))
+         (neg-dup-rel (match (oe/emit-elf64-reloc code ro 16 syms
+                               (list (oe/make-objreloc 0 ".Ltbl0" (oe/R-AARCH64-ADR-PREL-PG-HI21) 0)
+                                     (oe/make-objreloc 0 ".Ltbl0" (oe/R-AARCH64-ADR-PREL-PG-HI21) 0)))
+                        ((res/Err _) t) (_ nil)))
+         ;; Unpaired ADD targeting `.Ltbl1` while ADRP targets `.Ltbl0` -> must reject!
+         (neg-unpaired (match (oe/emit-elf64-reloc code ro 16 syms
+                                (list (oe/make-objreloc 0 ".Ltbl0" (oe/R-AARCH64-ADR-PREL-PG-HI21) 0)
+                                      (oe/make-objreloc 4 ".Ltbl1" (oe/R-AARCH64-ADD-ABS-LO12-NC) 0)))
+                         ((res/Err _) t) (_ nil)))
+         ;; Out-of-bounds second reloc [ADD@4, ADRP@999999] must return res/Err cleanly (never throw!).
+         (neg-oob-pair (match (oe/emit-elf64-reloc code ro 16 syms
+                                (list (oe/make-objreloc 4 ".Ltbl0" (oe/R-AARCH64-ADD-ABS-LO12-NC) 0)
+                                      (oe/make-objreloc 999999 ".Ltbl0" (oe/R-AARCH64-ADR-PREL-PG-HI21) 0)))
+                         ((res/Err _) t) (_ nil)))
+         ;; Backwards `add@0; adrp@4` must return res/Err!
+         (rev-code (strbuf-to-str (enc/emit-insns! (strbuf-new 12)
+                                    (list (enc/enc-add-imm 1 9 9 0 0) (enc/enc-adrp 9 0) (enc/enc-ret (enc/REG-LR))))))
+         (neg-rev-pair (match (oe/emit-elf64-reloc rev-code ro 16
+                                (list (oe/make-objsym ".Ltbl0" (oe/SEC-RODATA) 0 16 nil))
+                                (list (oe/make-objreloc 0 ".Ltbl0" (oe/R-AARCH64-ADD-ABS-LO12-NC) 0)
+                                      (oe/make-objreloc 4 ".Ltbl0" (oe/R-AARCH64-ADR-PREL-PG-HI21) 0)))
+                         ((res/Err _) t) (_ nil)))
+         ;; Reserved AAELF64 mapping prefix `$d.k` rejected!
+         (neg-map-pfx (match (oe/emit-elf64-reloc code ro 16
+                               (list (oe/make-objsym "$d.k" (oe/SEC-TEXT) 0 4 t)) nil)
+                        ((res/Err _) t) (_ nil)))
+         (neg-bad-site (match (oe/emit-elf64-reloc code ro 16 syms
+                                (list (oe/make-objreloc 8 ".Ltbl0" (oe/R-AARCH64-ADR-PREL-PG-HI21) 0)))
+                         ((res/Err _) t) (_ nil)))
+         (neg-bad-rt (match (oe/emit-elf64-reloc code ro 16 syms
+                              (list (oe/make-objreloc 0 ".Ltbl0" 257 0)))
+                       ((res/Err _) t) (_ nil)))
+         ;; Raw x18 ADRP (`0x90000012` = 2415919122) at relocation site -> must reject!
+         (x18-code (strbuf-to-str (enc/emit-insns! (strbuf-new 8) (list 2415919122 (enc/enc-ret (enc/REG-LR))))))
+         (neg-x18-rel (match (oe/emit-elf64-reloc x18-code ro 16
+                               (list (oe/make-objsym ".Ltbl0" (oe/SEC-RODATA) 0 16 nil))
+                               (list (oe/make-objreloc 0 ".Ltbl0" (oe/R-AARCH64-ADR-PREL-PG-HI21) 0)))
+                        ((res/Err _) t) (_ nil)))
+         ;; Release ELF rejects `svc #0` (`0xD4000001`) and NEON `fmin` (`0x4EA2F420`)!
+         (svc-code (strbuf-to-str (enc/emit-insns! (strbuf-new 4) (list 3556769793))))
+         (fmin-code (strbuf-to-str (enc/emit-insns! (strbuf-new 4) (list 1319302176))))
+         (neg-svc (match (oe/emit-elf64-reloc svc-code "" 16 nil nil) ((res/Err _) t) (_ nil)))
+         (neg-fmin (match (oe/emit-elf64-reloc fmin-code "" 16 nil nil) ((res/Err _) t) (_ nil))))
+    (and ok-b neg-unaligned neg-bad-align neg-dup-sym neg-overlap neg-zero-sz neg-nul-nm neg-ovf-off
+         neg-exp-ro neg-addend neg-undef neg-dup-rel neg-unpaired neg-oob-pair neg-rev-pair neg-map-pfx
+         neg-bad-site neg-bad-rt neg-x18-rel neg-svc neg-fmin)))
+
+;; 3. ELF64 static executable (`ET_EXEC`) header, 64 KiB RW congruence, PT_GNU_STACK, resolved ADRP/ADD, and negatives.
+(def- t-elf-exec () -> bool
+  (let* ((code (strbuf-to-str
+                 (enc/emit-insns! (strbuf-new 16)
+                   (list (enc/enc-adrp 9 0)
+                         (enc/enc-add-imm 1 9 9 0 0)
+                         (enc/enc-ret (enc/REG-LR))))))
+         (ro (z16))
+         (syms (list (oe/make-objsym ".Ltbl" (oe/SEC-RODATA) 0 16 nil)))
+         (rels (list (oe/make-objreloc 0 ".Ltbl" (oe/R-AARCH64-ADR-PREL-PG-HI21) 0)
+                     (oe/make-objreloc 4 ".Ltbl" (oe/R-AARCH64-ADD-ABS-LO12-NC) 0)))
+         (ok-e (match (oe/emit-elf64-exec code 0 ro 16 syms rels 5242880 "" 4096)
+                 ((res/Err _) nil)
+                 ((res/Ok bs)
+                  (let* ((entry (u64-at bs 24))
+                         ;; 64 hdr + 3*56 phdrs = 232 -> aligned to 16 = 240; rodata_off = align(252,16) = 256
+                         (w0 (u32-at bs 240))
+                         (w1 (u32-at bs 244))
+                         ;; Phdr 1 (RW) at 64 + 56 = 120; Phdr 2 (PT_GNU_STACK) at 64 + 112 = 176
+                         (rw-off (u64-at bs (fx+ 120 8)))
+                         (rw-va (u64-at bs (fx+ 120 16)))
+                         (rw-al (u64-at bs (fx+ 120 48)))
+                         (gs-ty (u32-at bs 176))
+                         (gs-fl (u32-at bs 180)))
+                    (and (elf-magic-p bs)
+                         (fx= (u16-at bs 16) 2)       ;; ET_EXEC
+                         (fx= (u16-at bs 18) 183)     ;; EM_AARCH64
+                         (fx= (u16-at bs 56) 3)       ;; phnum == 3 (RX, RW, GNU_STACK)
+                         (fx= entry (fx+ 4194304 240))
+                         (fx= w0 (enc/enc-adrp 9 0))
+                         (fx= w1 (enc/enc-add-imm 1 9 9 256 0))
+                         (fx= rw-al 65536)
+                         (fx= (fxand rw-off 65535) 0) ;; p_offset % p_align == 0
+                         (fx= (fxand rw-va 65535) 0)  ;; p_vaddr % p_align == 0
+                         (fx= gs-ty 1685382481)       ;; PT_GNU_STACK
+                         (fx= gs-fl 6))))))           ;; PF_R | PF_W (non-exec)
+         ;; When rw-memsz == 0, unused rw-va need not be aligned -> succeeds with phnum == 2!
+         (ok-norw (match (oe/emit-elf64-exec code 0 ro 16 syms rels 123 "" 0)
+                    ((res/Ok bs) (fx= (u16-at bs 56) 2))
+                    (_ nil)))
+         ;; Negatives: unaligned rw-va, overlapping rw-va (0x400000), zero rw-va!
+         (neg-rw-unaligned (match (oe/emit-elf64-exec code 0 ro 16 syms rels 5242881 "" 4096) ((res/Err _) t) (_ nil)))
+         (neg-rw-overlap (match (oe/emit-elf64-exec code 0 ro 16 syms rels 4194304 "" 4096) ((res/Err _) t) (_ nil)))
+         (neg-rw-zero (match (oe/emit-elf64-exec code 0 ro 16 syms rels 0 "" 4096) ((res/Err _) t) (_ nil))))
+    (and ok-e ok-norw neg-rw-unaligned neg-rw-overlap neg-rw-zero)))
+
+;; 4. Mach-O `arm64` `MH_OBJECT` verification across macOS 14, iOS 17, and iOS Sim 17 + atom-safety negatives.
+(def- t-macho-reloc () -> bool
+  (let* ((code (strbuf-to-str
+                 (enc/emit-insns! (strbuf-new 24)
+                   (list (enc/enc-adrp 9 0)
+                         (enc/enc-add-imm 1 9 9 0 0)
+                         (enc/enc-ldr-fp-imm 16 0 9 0)
+                         (enc/enc-ret (enc/REG-LR))
+                         (enc/enc-ret (enc/REG-LR))))))
+         (ro (z16))
+         ;; Pass exported symbols unsorted (`adsp_z` before `adsp_a`) to verify lexicographic sorting!
+         (syms (list (oe/make-objsym "adsp_z" (oe/SEC-TEXT) 16 4 t)
+                     (oe/make-objsym "adsp_a" (oe/SEC-TEXT) 0 16 t)
+                     (oe/make-objsym "Ltbl0" (oe/SEC-RODATA) 0 16 nil)))
+         (rels (list (oe/make-objreloc 0 "Ltbl0" (oe/R-AARCH64-ADR-PREL-PG-HI21) 0)
+                     (oe/make-objreloc 4 "Ltbl0" (oe/R-AARCH64-ADD-ABS-LO12-NC) 0)))
+         (chk-plat
+           (lambda ((plat i64) (want-minos i64)) -> bool
+             (match (om/emit-macho64-reloc plat code ro 32 syms rels)
+               ((res/Err _) nil)
+               ((res/Ok bs)
+                (let* ((ncmds (u32-at bs 16))
+                       (szcmds (u32-at bs 20))
+                       (flags (u32-at bs 24))
+                       (sec1-reloff (u32-at bs (fx+ 32 (fx+ 72 56))))
+                       (sec1-nrel (u32-at bs (fx+ 32 (fx+ 72 60))))
+                       (sec2-addr (u64-at bs (fx+ 32 (fx+ 152 32))))
+                       (sec2-align (u32-at bs (fx+ 32 (fx+ 152 52))))
+                       (bv-cmd (u32-at bs 264))
+                       (bv-plat (u32-at bs 272))
+                       (bv-minos (u32-at bs 276))
+                       (bv-sdk (u32-at bs 280))
+                       (bv-ntools (u32-at bs 284))
+                       (sym-off (u32-at bs 296))
+                       (nsyms (u32-at bs 300))
+                       (str-off (u32-at bs 304))
+                       (str-sz (u32-at bs 308))
+                       (dy-iloc (u32-at bs 320))
+                       (dy-nloc (u32-at bs 324))
+                       (dy-iext (u32-at bs 328))
+                       (dy-next (u32-at bs 332))
+                       (dy-iund (u32-at bs 336))
+                       (dy-nund (u32-at bs 340))
+                       ;; Reloc 0 = offset 4 (PAGEOFF12), reloc 1 = offset 0 (PAGE21), BOTH targeting sym 0 (`_Ltbl0`)!
+                       (r0-addr (u32-at bs sec1-reloff))
+                       (r0-word (u32-at bs (fx+ sec1-reloff 4)))
+                       (r1-addr (u32-at bs (fx+ sec1-reloff 8)))
+                       (r1-word (u32-at bs (fx+ sec1-reloff 12)))
+                       ;; Sym 0 = `_Ltbl0` (local), Sym 1 = `_adsp_a` (sorted first!), Sym 2 = `_adsp_z`
+                       (s0-strx (u32-at bs sym-off))
+                       (s0-type (byte bs (fx+ sym-off 4)))
+                       (s0-sect (byte bs (fx+ sym-off 5)))
+                       (s0-val (u64-at bs (fx+ sym-off 8)))
+                       (s1-strx (u32-at bs (fx+ sym-off 16)))
+                       (s1-type (byte bs (fx+ sym-off 20)))
+                       (s1-sect (byte bs (fx+ sym-off 21)))
+                       (s1-val (u64-at bs (fx+ sym-off 24)))
+                       (s2-strx (u32-at bs (fx+ sym-off 32)))
+                       (s2-val (u64-at bs (fx+ sym-off 40))))
+                  (and (fx= (u32-at bs 0) 4277009103)
+                       (fx= (u32-at bs 4) 16777228)
+                       (fx= (u32-at bs 8) 0)
+                       (fx= (u32-at bs 12) 1)
+                       (fx= ncmds 4)
+                       (fx= szcmds 360)
+                       (fx= flags 8192)
+                       (fx= sec1-nrel 2)
+                       (fx= sec2-addr 32)             ;; align(20, 32) == 32
+                       (fx= sec2-align 5)
+                       (fx= bv-cmd 50)
+                       (fx= bv-plat plat)
+                       (fx= bv-minos want-minos)
+                       (fx= bv-sdk 0)
+                       (fx= bv-ntools 0)
+                       (fx= nsyms 3)
+                       (fx= (fxand str-sz 7) 0)       ;; 8-byte padded strtab
+                       (fx= dy-iloc 0) (fx= dy-nloc 1)
+                       (fx= dy-iext 1) (fx= dy-next 2)
+                       (fx= dy-iund 3) (fx= dy-nund 0)
+                       (fx= r0-addr 4)
+                       (fx= (fxand r0-word 16777215) 0) ;; r_symbolnum == 0 (`_Ltbl0`)
+                       (fx= (fxshr r0-word 28) 4)
+                       (fx= (fxand (fxshr r0-word 24) 1) 0)
+                       (fx= r1-addr 0)
+                       (fx= (fxand r1-word 16777215) 0) ;; r_symbolnum == 0 (`_Ltbl0`)
+                       (fx= (fxshr r1-word 28) 3)
+                       (fx= (fxand (fxshr r1-word 24) 1) 1)
+                       (fx= s0-type 14) (fx= s0-sect 2) (fx= s0-val 32)
+                       (equal (sub bs (fx+ str-off s0-strx) (fx+ (fx+ str-off s0-strx) 6)) "_Ltbl0")
+                       (fx= s1-type 31) (fx= s1-sect 1) (fx= s1-val 0)
+                       (equal (sub bs (fx+ str-off s1-strx) (fx+ (fx+ str-off s1-strx) 7)) "_adsp_a")
+                       (fx= s2-val 16)
+                       (equal (sub bs (fx+ str-off s2-strx) (fx+ (fx+ str-off s2-strx) 7)) "_adsp_z")))))))
+         ;; Negative controls:
+         (neg-plat (match (om/emit-macho64-reloc 99 code ro 16 syms rels) ((res/Err _) t) (_ nil)))
+         (neg-al (match (om/emit-macho64-reloc (om/PLAT-MACOS) code ro 24 syms rels) ((res/Err _) t) (_ nil)))
+         (neg-dup-rel (match (om/emit-macho64-reloc (om/PLAT-MACOS) code ro 16 syms
+                               (list (oe/make-objreloc 0 "Ltbl0" (oe/R-AARCH64-ADR-PREL-PG-HI21) 0)
+                                     (oe/make-objreloc 0 "Ltbl0" (oe/R-AARCH64-ADR-PREL-PG-HI21) 0)))
+                        ((res/Err _) t) (_ nil)))
+         ;; Local `__text` interior symbol rejected under MH_SUBSECTIONS_VIA_SYMBOLS!
+         (neg-loc-txt (match (om/emit-macho64-reloc (om/PLAT-MACOS) code ro 16
+                               (list (oe/make-objsym "adsp_a" (oe/SEC-TEXT) 0 16 t)
+                                     (oe/make-objsym "inner_lbl" (oe/SEC-TEXT) 16 4 nil)) nil)
+                        ((res/Err _) t) (_ nil)))
+         ;; Overlapping / duplicate-address symbols rejected!
+         (neg-ovl (match (om/emit-macho64-reloc (om/PLAT-MACOS) code ro 16
+                           (list (oe/make-objsym "adsp_a" (oe/SEC-TEXT) 0 16 t)
+                                 (oe/make-objsym "adsp_b" (oe/SEC-TEXT) 8 8 t)) nil)
+                    ((res/Err _) t) (_ nil)))
+         ;; Missing offset-0 anchor on symbolized non-empty `__text` rejected!
+         (neg-no0 (match (om/emit-macho64-reloc (om/PLAT-MACOS) code ro 16
+                           (list (oe/make-objsym "adsp_z" (oe/SEC-TEXT) 16 4 t)) nil)
+                    ((res/Err _) t) (_ nil)))
+         ;; Out-of-bounds second reloc [PAGEOFF12@4, PAGE21@999999] returns res/Err cleanly (never throws!).
+         (neg-oob-pair (match (om/emit-macho64-reloc (om/PLAT-MACOS) code ro 16 syms
+                                (list (oe/make-objreloc 4 "Ltbl0" (oe/R-AARCH64-ADD-ABS-LO12-NC) 0)
+                                      (oe/make-objreloc 999999 "Ltbl0" (oe/R-AARCH64-ADR-PREL-PG-HI21) 0)))
+                         ((res/Err _) t) (_ nil)))
+         ;; Cross-atom PAGE21@0 (in adsp_a [0,4)) + PAGEOFF12@4 (in adsp_b [4,16)) rejected!
+         (neg-xatom (match (om/emit-macho64-reloc (om/PLAT-MACOS) code ro 16
+                             (list (oe/make-objsym "adsp_a" (oe/SEC-TEXT) 0 4 t)
+                                   (oe/make-objsym "adsp_b" (oe/SEC-TEXT) 4 16 t)
+                                   (oe/make-objsym "Ltbl0" (oe/SEC-RODATA) 0 16 nil))
+                             rels)
+                      ((res/Err _) t) (_ nil)))
+         ;; Forbidden `svc #0` and `frsqrte` rejected!
+         (svc-code (strbuf-to-str (enc/emit-insns! (strbuf-new 4) (list 3556769793))))
+         (frsq-code (strbuf-to-str (enc/emit-insns! (strbuf-new 4) (list 1856100384))))
+         (neg-svc (match (om/emit-macho64-reloc (om/PLAT-MACOS) svc-code "" 16 nil nil) ((res/Err _) t) (_ nil)))
+         (neg-frsq (match (om/emit-macho64-reloc (om/PLAT-MACOS) frsq-code "" 16 nil nil) ((res/Err _) t) (_ nil))))
+    (and (chk-plat (om/PLAT-MACOS) (om/MINOS-MACOS-14))
+         (chk-plat (om/PLAT-IOS) (om/MINOS-IOS-17))
+         (chk-plat (om/PLAT-IOSSIM) (om/MINOS-IOS-17))
+         neg-plat neg-al neg-dup-rel neg-loc-txt neg-ovl neg-no0 neg-oob-pair neg-xatom neg-svc neg-frsq)))
+
+;; Return 0 when all groups pass, else 1-based failing group index.
+(def- first-fail ((xs (list bool)) (i i64)) -> i64
+  (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
+
+;; Main entry point.
+(def main () -> i64
+  (first-fail (list (t-enc-core) (t-elf-reloc) (t-elf-exec) (t-macho-reloc)) 1))
