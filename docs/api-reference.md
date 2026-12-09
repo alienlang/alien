@@ -1136,6 +1136,10 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-fill dst off count byte)`
   - **Cap:** `pure`
   - **Description:** Fill `dst[off..off+count)` with the low 8 bits of fixnum `byte` via `memset`, checking receiver, bounds, and `byte` before returning on `count = 0`, copying, or writing. Updates affine `!u8-vec` in place and copies shared vectors first.
+- **`u8-vec-eq-range`:**
+  - **Signature:** `(u8-vec-eq-range a a-off b b-off count) -> bool`
+  - **Cap:** `pure`
+  - **Description:** Bytewise range equality over `a[a-off..a-off+count)` and `b[b-off..b-off+count)` using 128-bit SIMD on x86-64/AArch64 and 64-bit word comparison on Wasm32. Validates both `u8-vec` receivers and unsigned bounds, charges Tier-1 sandbox fuel, and borrows affine `!u8-vec` arguments without consuming ownership.
 - **`u8-vec-copy-str`:**
   - **Signature:** `(u8-vec-copy-str v offset s)`
   - **Cap:** `pure`
@@ -1228,7 +1232,7 @@ Pure (`--caps none`) batch columnar analytics kernels powering selection-vector 
 
 Strings in Alien are arbitrary immutable byte sequences. The `bytes-*` operations provide word-at-a-time and SIMD scanning plus little-endian/big-endian binary encoding and decoding:
 - **Modeled in `alien-lean`:** Integer word loads (`bytes-u16-at`..`bytes-u64-at`, `bytes-u16be-at`, `bytes-u32be-at`), `u8-vec` word loads/stores/copy/fill (`u8-vec-u{16,32,56}-at`, `u8-vec-set-u{16,32,56}`, `u8-vec-copy`, `u8-vec-fill`), IEEE CRC-32 and Adler-32 checksums, `strbuf-push-u*!` appends, and `fxmulhi` are modeled byte-exactly (`alien-verify` still rejects them).
-- **Unmodeled in proof tools (rejected fail-closed):** `bytes-find-non-ascii`, `bytes-find-html-special`, `u8-vec-copy-str`, `u8-vec-copy-str-2d`, `u8-vec-blit-2d`, `strbuf-push-backref!`, float loads/appends (`bytes-f64-at`, `bytes-f32-at`, `bytes-f64be-at`, `strbuf-push-f64!`, `strbuf-push-f32!`), ASCII case maps (`bytes-ascii-upcase`, `bytes-ascii-downcase`), and xxHash builtins (`bytes-xxh32`, `bytes-xxh64`, `bytes-xxh64-low`).
+- **Unmodeled in proof tools (rejected fail-closed):** `bytes-find-non-ascii`, `bytes-find-html-special`, `u8-vec-copy-str`, `u8-vec-copy-str-2d`, `u8-vec-blit-2d`, `u8-vec-eq-range`, `strbuf-push-backref!`, float loads/appends (`bytes-f64-at`, `bytes-f32-at`, `bytes-f64be-at`, `strbuf-push-f64!`, `strbuf-push-f32!`), ASCII case maps (`bytes-ascii-upcase`, `bytes-ascii-downcase`), and xxHash builtins (`bytes-xxh32`, `bytes-xxh64`, `bytes-xxh64-low`).
 
 Fixed-width integer loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `bytes-u16be-at`, `bytes-u32be-at`, `bytes-i64-at`, `bytes-u64-at`):
 - **Errors & bounds:** Require a string (`Expected string`) and an in-bounds fixnum offset (`Index out of bounds`).
