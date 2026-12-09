@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 146 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 153 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1544,8 +1544,69 @@ def xa_air_ra_check_result_core(mfn, target, res, pr):
         else xa_air_ra_chk_arena_cfg_blks(order, xa_air_ra_mfn_blks(mfn), al_len(xa_air_ra_mfn_blks(mfn)), acfg_id_map, acfg_arena_in, acfg_cstk_in, errs16a)
     )
     errs18 = xa_air_ra_chk_save_plan(plan, -1, csp_m, gc_floor, n_gc_slots, owned_m, target, errs16)
-    final_errs = reverse(errs18)
+    errs19 = (
+        xa_air_ra_chk_a64_csp_blks(mfn[3], 0, al_len(mfn[3]), counted_p, plan, errs18)
+        if al_equal(xa_air_ra_tgt_name(target), "aarch64")
+        else errs18
+    )
+    final_errs = reverse(errs19)
     return [al_bool((final_errs is None)), final_errs]
+
+# AArch64 cold-safepoint kinds (W13-A): every MIR flag-256 instruction of blocks [i, n) is a flag-257 `l.alloc` or a
+# clobber-free `call` / `call.u` / `call.rt` that kept its safepoint and call bits (never `call.clo`, `call.ext*`, a
+# `nogc` or NHR-demoted call), and a plan holding a GC save slot needs a counted frame.
+def xa_air_ra_chk_a64_csp_blks(blks, i, n, counted_p, plan, errs):
+    if (i >= n):
+        if ((not al_truthy(counted_p)) and al_truthy(xa_air_ra_chk_plan_has_gc_p(plan))):
+            return cons("A64 cold-safepoint save plan holds a GC save slot in an uncounted frame", errs)
+        else:
+            return errs
+    else:
+        ms = (al_vec_ref(blks, i))[4]
+        return xa_air_ra_chk_a64_csp_blks(blks, al_wrap((i + 1)), n, counted_p, plan, xa_air_ra_chk_a64_csp_insts(ms, 0, al_len(ms), errs))
+
+# Per-instruction body of xa-air-ra-chk-a64-csp-blks over minsts[i, n).
+def xa_air_ra_chk_a64_csp_insts(ms, i, n, errs):
+    if (i >= n):
+        return errs
+    else:
+        mi = al_vec_ref(ms, i)
+        op = mi[0]
+        fl = mi[4]
+        bad = (
+            al_bool((not al_num_eq((fl & 256), 0))) and
+            al_bool((not al_truthy((
+                al_bool(al_num_eq((fl & 259), 257))
+                if al_equal(op, "l.alloc")
+                else (
+                    (al_equal(op, "call") or (al_equal(op, "call.u") or al_equal(op, "call.rt"))) and
+                    (al_bool(al_num_eq((fl & 3), 3)) and al_bool((mi[3] is None)))
+                )
+            ))))
+        )
+        return xa_air_ra_chk_a64_csp_insts(ms, al_wrap((i + 1)), n, (
+            cons(("A64 cold safepoint on an ineligible instruction: " + str(op)), errs)
+            if al_truthy(bad)
+            else errs
+        ))
+
+# True when a save plan `((pos (reg save-loc rk) ...) ...)` uses a GC save slot.
+def xa_air_ra_chk_plan_has_gc_p(plan):
+    if (plan is None):
+        return None
+    elif al_truthy(xa_air_ra_chk_ents_have_gc_p(tail(head(plan)))):
+        return True
+    else:
+        return xa_air_ra_chk_plan_has_gc_p(tail(plan))
+
+# True when one position's save entries use a GC save slot.
+def xa_air_ra_chk_ents_have_gc_p(ents):
+    if (ents is None):
+        return None
+    elif al_truthy(xa_air_ra_gc_slot_p(nth(1, head(ents)))):
+        return True
+    else:
+        return xa_air_ra_chk_ents_have_gc_p(tail(ents))
 
 # Deterministic 50% `val` / 30% `i64` / 10% `f64` / 10% `simd` rep selector for synthetic stress benchmarks.
 def xa_air_ra_gen_rep_for(idx):
@@ -3270,6 +3331,102 @@ def xa_air_ra_bs_raw_root(tx64):
     )
     return raw_root_ok
 
+# AArch64 cold-safepoint call fixture (W13-A): a `val`, an `i64` and an `f64` live across one MIR instruction `op`
+# with flags `fl` and clobbers `clobs`, all three consumed after it.
+# local
+def xa_air_ra_bs_csp_a64_mfn(op, fl, clobs):
+    return xa_air_ra_mk_mfn(
+        "csp_a64",
+        xa_air_list_to_vec(
+            [
+                xa_air_ra_mk_vreg(0, "v", "val"),
+                xa_air_ra_mk_vreg(1, "n", "i64"),
+                xa_air_ra_mk_vreg(2, "d", "f64"),
+                xa_air_ra_mk_vreg(3, "r", "val"),
+                xa_air_ra_mk_vreg(4, "s", "i64")
+            ]
+        ),
+        xa_air_list_to_vec(
+            [
+                xa_air_ra_mk_mblk(
+                    0,
+                    "entry",
+                    True,
+                    [0, 1, 2],
+                    xa_air_list_to_vec(
+                        [
+                            xa_air_ra_mk_minst(op, None, [xa_air_ra_mk_def(3, [sym("fixed"), "x0"])], clobs, fl),
+                            xa_air_ra_mk_minst(
+                                "l.add",
+                                [
+                                    xa_air_ra_mk_use(0, sym("any")),
+                                    xa_air_ra_mk_use(1, sym("any")),
+                                    xa_air_ra_mk_use(2, sym("any")),
+                                    xa_air_ra_mk_use(3, sym("any"))
+                                ],
+                                [xa_air_ra_mk_def(4, sym("any"))],
+                                None,
+                                0
+                            ),
+                            xa_air_ra_mk_minst("ret", [xa_air_ra_mk_use(4, [sym("fixed"), "x0"])], None, None, 0)
+                        ]
+                    ),
+                    None,
+                    None
+                )
+            ]
+        ),
+        True,
+        None,
+        None
+    )
+
+# True when the post-RA checker rejects the allocation of the fixture with MIR instruction `op` / `fl` / `clobs`.
+# local
+def xa_air_ra_bs_csp_a64_rej_p(op, fl, clobs, ta64):
+    m = xa_air_ra_bs_csp_a64_mfn(op, fl, clobs)
+    return al_bool((nth(0, xa_air_ra_check_result(m, ta64, xa_air_ra_allocate(m, ta64))) is None))
+
+# Bench-suite group (W13-A): an AArch64 cold-safepoint `call` (flags 259, no clobbers) keeps its three crossing values
+# in caller-saved registers with GC (`val`) and raw (`i64`, `f64`) save slots in a counted frame and passes the
+# post-RA checker, which rejects the flag on `call.clo`, on a call without its safepoint bit, on a call with clobbers
+# and a GC save slot in a forged uncounted result.
+# local
+def xa_air_ra_bs_csp_a64(ta64):
+    mfn = xa_air_ra_bs_csp_a64_mfn("call", 259, None)
+    res = xa_air_ra_allocate(mfn, ta64)
+    plan = xa_air_ra_res_save_plan(res)
+    ents = (tail(head(plan)) if pairp(plan) else None)
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                al_bool((nth(0, xa_air_ra_check_result(mfn, ta64, xa_air_ra_t_res_with(res, 5, None))) is None))
+                                if al_truthy(xa_air_ra_bs_csp_a64_rej_p("call", 259, ["x0"], ta64))
+                                else None
+                            )
+                            if al_truthy(xa_air_ra_bs_csp_a64_rej_p("call", 258, None, ta64))
+                            else None
+                        )
+                        if al_truthy(xa_air_ra_bs_csp_a64_rej_p("call.clo", 259, None, ta64))
+                        else None
+                    )
+                    if al_truthy(xa_air_ra_chk_ents_have_gc_p(ents))
+                    else None
+                )
+                if al_num_eq(xa_list_len(ents), 3)
+                else None
+            )
+            if al_truthy(xa_air_ra_res_counted_p(res))
+            else None
+        )
+        if al_truthy(nth(0, xa_air_ra_check_result(mfn, ta64, res)))
+        else None
+    )
+
 # Bench-suite group 13: cold-safepoint plan checker accepts real plans and rejects forged raw-save plans; a nogc cold
 # safepoint (flag 256 alone) keeps its frame uncounted, and a GC-capable one (flag 257) needs a counted frame.
 # local
@@ -3879,6 +4036,7 @@ def xa_air_ra_bench_suite():
     liv_eq_ok = nth(1, tcl)
     raw_root_ok = xa_air_ra_bs_raw_root(tx64)
     csp_ok = xa_air_ra_bs_csp(tx64)
+    csp_a64_ok = xa_air_ra_bs_csp_a64(ta64)
     cc_chain_ok = (
         (
             (
@@ -3934,41 +4092,45 @@ def xa_air_ra_bench_suite():
                                                                                                                                 (
                                                                                                                                     (
                                                                                                                                         (
-                                                                                                                                            (nth(1, b_stress_a64) if al_truthy(nth(0, b_stress_a64)) else None)
-                                                                                                                                            if al_truthy(nth(1, b_stress_x64))
+                                                                                                                                            (
+                                                                                                                                                (nth(1, b_stress_a64) if al_truthy(nth(0, b_stress_a64)) else None)
+                                                                                                                                                if al_truthy(nth(1, b_stress_x64))
+                                                                                                                                                else None
+                                                                                                                                            )
+                                                                                                                                            if al_truthy(nth(0, b_stress_x64))
                                                                                                                                             else None
                                                                                                                                         )
-                                                                                                                                        if al_truthy(nth(0, b_stress_x64))
+                                                                                                                                        if (nth(0, neg_chk) is None)
                                                                                                                                         else None
                                                                                                                                     )
-                                                                                                                                    if (nth(0, neg_chk) is None)
+                                                                                                                                    if al_truthy(xa_air_ra_compact_crossing_test(ta64))
                                                                                                                                     else None
                                                                                                                                 )
-                                                                                                                                if al_truthy(xa_air_ra_compact_crossing_test(ta64))
+                                                                                                                                if al_truthy(xa_air_ra_compact_crossing_test(tx64))
                                                                                                                                 else None
                                                                                                                             )
-                                                                                                                            if al_truthy(xa_air_ra_compact_crossing_test(tx64))
+                                                                                                                            if al_truthy(xa_air_ra_spill_homes_test())
                                                                                                                             else None
                                                                                                                         )
-                                                                                                                        if al_truthy(xa_air_ra_spill_homes_test())
+                                                                                                                        if al_truthy(loop_co_ok)
                                                                                                                         else None
                                                                                                                     )
-                                                                                                                    if al_truthy(loop_co_ok)
+                                                                                                                    if al_truthy(remat_f64_ok)
                                                                                                                     else None
                                                                                                                 )
-                                                                                                                if al_truthy(remat_f64_ok)
+                                                                                                                if al_truthy(remat_ok)
                                                                                                                 else None
                                                                                                             )
-                                                                                                            if al_truthy(remat_ok)
+                                                                                                            if al_truthy(ce_ar_ok)
                                                                                                             else None
                                                                                                         )
-                                                                                                        if al_truthy(ce_ar_ok)
+                                                                                                        if al_truthy(fast_ae_ok)
                                                                                                         else None
                                                                                                     )
-                                                                                                    if al_truthy(fast_ae_ok)
+                                                                                                    if al_truthy(cc_chain_ok)
                                                                                                     else None
                                                                                                 )
-                                                                                                if al_truthy(cc_chain_ok)
+                                                                                                if al_truthy(csp_a64_ok)
                                                                                                 else None
                                                                                             )
                                                                                             if al_truthy(csp_ok)
@@ -4053,6 +4215,7 @@ def xa_air_ra_bench_suite():
         [sym("remat"), remat_ok],
         [sym("remat-f64"), remat_f64_ok],
         [sym("loop-coalesce"), loop_co_ok],
+        [sym("csp-a64"), csp_a64_ok],
         [sym("neg-caught"), al_bool((nth(0, neg_chk) is None))],
         [sym("stress-x64"), b_stress_x64],
         [sym("stress-a64"), b_stress_a64]

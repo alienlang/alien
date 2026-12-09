@@ -4888,6 +4888,9 @@ pub fn xav_a64_verify_form_rt(form: Val, rt_tbls: Vec<Val>) -> (bool, String, i6
         (None, "malformed xa-air-a64-mir-dump root form", 0, 0, 0)
     } else if ((nth(2, form)).is_none() && (nth(3, form)).is_none() && (nth(4, form)).is_none()) {
         (None, "empty xa-air-a64-mir-dump (no AIR or AArch64 MIR input)", 0, 0, 0)
+    } else if ((nth(1, xav_mir_dump_root_of(form, "a64")) == 1) &&
+        (!al_truthy(&(xav_a64_csp_legacy_p(rt_tbls))))) {
+        (None, "-v1 xa-air-a64-mir-dump root requires --legacy-dump (use the versioned -v2 dump)", 0, 0, 0)
     } else if (!(xav_mir_dump_form_ev_err(form, "a64")).is_none()) {
         (None, concat("[", nth(1, form), " A64-MIR] ", (xav_mir_dump_form_ev_err(form, "a64")).to_string()), 0, 0, 0)
     } else {
@@ -4939,7 +4942,7 @@ pub fn xav_a64_verify_form_rt(form: Val, rt_tbls: Vec<Val>) -> (bool, String, i6
     }),
     HashMap::new(),
     cfgs
-), 0, 0, lmod);
+), 0, 0, xav_a64_csp_prep_form(form, lmod, mir_fns, rt_tbls));
                     if (!al_truthy(&(ok_m))) {
                         (None, concat("[", mode, " A64-MIR] ", msg_m), al_wrap((nf_h + nf_l)), mf, mi)
                     } else {
