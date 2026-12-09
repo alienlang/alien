@@ -76,6 +76,8 @@
 (import browser.devtools :as dt)
 (import browser.wasm_plugin :as wp)
 (import browser.touch_bridge :as tb)
+(import browser.web_v14 :as w14)
+(import browser.storage_alienfs :as safs)
 
 ;; Fast deterministic 31-bit fixnum-safe LCG PRNG (zero BigInt promotion).
 (def lcg-next ((st i64)) -> i64
@@ -1816,6 +1818,73 @@
         (fuzz-v13-loop (fx+ i 1) n r2 seed-req seed-resp rw0 lims)
         (cons (fx+ 7000000 (fx+ i 1)) r2)))))
 
+;; V14 500,000-trial hostile + differential fuzz loop: CSS math/var/transform/sticky, AlienFS AOSOPFS1 A/B mutants,
+;; Reader extractive summarizer, and Lean-verified V14 contracts #53..#57.
+(def fuzz-v14-loop ((i i64) (n i64) (rng i64) (seed-opfs str) (seed-opfs2 str)) -> (pair i64 i64)
+  (if (>= i n)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (r2 (lcg-next r1))
+           (sel (mod r1 6))
+           (ok
+             (cond
+               ((= sel 0)
+                (let* ((vd (- (mod r1 16) 2)) (cd (- (mod (/ r1 7) 24) 2))
+                       (ct (- (mod r2 96) 2)) (eb (- (mod (/ r2 5) 700) 2))
+                       (got (vs/sec-css-var-calc-ok vd cd ct eb))
+                       (want (if (and (>= vd 0) (<= vd 8) (>= cd 0) (<= cd 16)
+                                      (>= ct 0) (<= ct 64) (>= eb 0) (<= eb 512)) 1 0)))
+                  (= got want)))
+               ((= sel 1)
+                (let* ((tx (- (mod r1 10000) 5000)) (ty (- (mod r2 10000) 5000))
+                       (sc (- (mod (/ r1 11) 500) 10)) (sd (- (mod (/ r2 13) 80) 2))
+                       (got (vs/sec-transform-sticky-ok tx ty sc sd))
+                       (want (if (and (>= tx -4096) (<= tx 4096) (>= ty -4096) (<= ty 4096)
+                                      (>= sc 25) (<= sc 400) (>= sd 0) (<= sd 64)) 1 0)))
+                  (= got want)))
+               ((= sel 2)
+                (let* ((cn (- (mod r1 300) 5)) (td (- (mod (/ r1 7) 48) 2))
+                       (sp (- (mod r2 80) 2)) (tb (- (mod (/ r2 3) 9000) 5))
+                       (got (vs/sec-js-dom-mut-v14-ok cn td sp tb))
+                       (want (if (and (>= cn 0) (<= cn 256) (>= td 0) (<= td 32)
+                                      (>= sp 0) (<= sp 64) (>= tb 0) (<= tb 8192)) 1 0)))
+                  (= got want)))
+               ((= sel 3)
+                (let* ((pr (- (mod r1 80) 2)) (mt (- (mod (/ r1 5) 80) 2))
+                       (ce (- (mod r2 300) 2)) (tk (- (mod (/ r2 7) 14) 2))
+                       (got (vs/sec-promise-coll-ok pr mt ce tk))
+                       (want (if (and (>= pr 0) (<= pr 64) (>= mt 0) (<= mt 64)
+                                      (>= ce 0) (<= ce 256) (>= tk 0) (<= tk 8)) 1 0)))
+                  (= got want)))
+               ((= sel 4)
+                (let* ((hm (mod r1 2)) (hc (mod (/ r1 3) 2))
+                       (ob (- (mod r2 300000) 10)) (tb (- (mod (/ r2 3) 4500000) 10))
+                       (got (vs/sec-alienfs-persist-ok hm hc ob tb))
+                       (want (if (and (= hm 1) (= hc 1) (>= ob 32) (<= ob 262144)
+                                      (>= tb 32) (<= tb 4194304) (<= ob tb)) 1 0)))
+                  (= got want)))
+               (t
+                (let ((sub-i (mod (/ r2 17) 4)))
+                  (cond
+                    ((= sub-i 0)
+                     (let* ((m (mutate-str seed-opfs r2))
+                            (ra (safs/alienfs-opfs-select-ab m seed-opfs2)))
+                       (match ra ((res/Ok fr) (>= (safs/opfsframe-gen fr) 1)) ((res/Err _) nil))))
+                    ((= sub-i 1)
+                     (let* ((expr (mutate-str "clamp(12px, 2vw + 4px, 48px)" r2))
+                            (v (w14/v14-eval-math-px expr 16 800 16 1280 720 -1)))
+                       (and (>= v -1000000) (<= v 1000000))))
+                    ((= sub-i 2)
+                     (let* ((ts (mutate-str "translate(15px,-8px) scale(1.25)" r2))
+                            (tr (w14/v14-parse-transform ts 300 200)))
+                       (and (>= (w14/transform2d-tx tr) -4096) (<= (w14/transform2d-tx tr) 4096)
+                            (>= (w14/transform2d-sx-pct tr) 25) (<= (w14/transform2d-sx-pct tr) 400))))
+                    (t
+                     (let* ((txt (mutate-str "AlienBrowser V14 isolates tabs cleanly. AlienFS preserves A/B frames safely." r2))
+                            (sm (rdr/reader-summarize-extractive txt 2)))
+                       (<= (len sm) 2)))))))))
+      (if ok (fuzz-v14-loop (+ i 1) n r2 seed-opfs seed-opfs2) (cons (+ i 1) r2)))))
+
 (def main () -> i64 !io
   (let* ((seed 20261206)
          (lims (lim/make-browserlimits 65536 65536 50 5 32 2048 256 8 1024 65536
@@ -1887,12 +1956,15 @@
          (p14 (if (= (car p13) 0) (fuzz-v9-loop 0 500000 (cdr p13) su-a pol lims) p13))
          (p15 (if (= (car p14) 0) (fuzz-v10-loop 0 500000 (cdr p14) pol lims) p14))
          (p16 (if (= (car p15) 0) (fuzz-v11-loop 0 500000 (cdr p15) seed-wal lims) p15))
+         (seed-opfs (res/ok-val (safs/alienfs-opfs-encode 1 7 "{\"k\":\"v1\"}")))
+         (seed-opfs2 (res/ok-val (safs/alienfs-opfs-encode 2 7 "{\"k\":\"v2\"}")))
          (p17 (if (= (car p16) 0) (fuzz-v12-loop 0 500000 (cdr p16) seed-lbox orig orig-b su-a pol lims) p16))
-         (p18 (if (= (car p17) 0) (fuzz-v13-loop 0 500000 (cdr p17) seed-admc-req seed-admc-resp rw0 lims) p17)))
-    (if (= (car p18) 0)
+         (p18 (if (= (car p17) 0) (fuzz-v13-loop 0 500000 (cdr p17) seed-admc-req seed-admc-resp rw0 lims) p17))
+         (p19 (if (= (car p18) 0) (fuzz-v14-loop 0 500000 (cdr p18) seed-opfs seed-opfs2) p18)))
+    (if (= (car p19) 0)
       (progn
-        (print (cat "[PASS] test_browser_fuzz: 7500000/7500000 hostile + differential trials clean "
-                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 + 500k v8.1 + 1000k v8.1-w2 + 500k v8.1-w3 + 500k v9 + 500k v10 + 500k v11 + 500k v12 + 500k v13, seed="
+        (print (cat "[PASS] test_browser_fuzz: 8000000/8000000 hostile + differential trials clean "
+                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 + 500k v8.1 + 1000k v8.1-w2 + 500k v8.1-w3 + 500k v9 + 500k v10 + 500k v11 + 500k v12 + 500k v13 + 500k v14, seed="
                     (str seed) ")\n"))
         0)
-      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p18)) " (seed=" (str seed) ")")))))
+      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p19)) " (seed=" (str seed) ")")))))
