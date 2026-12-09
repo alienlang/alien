@@ -2,8 +2,9 @@
 ;;;
 ;;; Discovers all non-rendered Markdown docs and benchmark result JSONs across the
 ;;; repository, enforces docs/README.md index coverage, rejects prose em dashes
-;;; outside empty table cells, enforces README.md table rules (allowing only
-;;; delimited 2-column README-ICON-TABLE HTML blocks), verifies paired
+;;; outside empty table cells, enforces the repo-wide No-Table Policy ([README-TABLE]
+;;; on README.md allowing only delimited 2-column README-ICON-TABLE HTML blocks, and
+;;; [NO-TABLE] across all other non-rendered docs), verifies paired
 ;;; <!-- BENCH:<NAME>:START/END --> markers, catches unmatched ](target) garbled
 ;;; Markdown link tails, guards against OSS IP leaks, flags stale pre-migration
 ;;; CLI paths, and enforces Makefile verify:/test-* target, layout-dir, and rendered-lang doc sync.
@@ -624,21 +625,15 @@
         (cons (cat "[OSS-IP] " rel ":" (str ln) ": forbidden internal token '/Users/'") e2)
         e2)))
 
-  ;; Identifies the intentional Repository Layout Migration table rows in AGENTS.md (allowing padded cells).
+  ;; Identifies the intentional Repository Layout Migration bullet rows in AGENTS.md (allowing leading whitespace).
   (def- sdh-agents-migration-row-p ((doc-rel str) (line str)) -> bool
     (if (not (equal doc-rel "AGENTS.md"))
       nil
       (let ((tr (s/trim-left line)))
-        (if (or (fx= (len tr) 0) (not (fx= (byte tr 0) 124)))
-          nil
-          (let ((p2 (bytes-find-byte tr 1 124)))
-            (if (fx< p2 0)
-              nil
-              (let ((cell1 (s/trim (sub tr 1 p2))))
-                (or (equal cell1 "`scripts/`")
-                    (equal cell1 "`bootstrap/`")
-                    (equal cell1 "`src_rendered/`")
-                    (equal cell1 "`verify/acr/`")))))))))
+        (or (s/starts-with tr "- `scripts/` ->")
+            (s/starts-with tr "- `bootstrap/` ->")
+            (s/starts-with tr "- `src_rendered/` ->")
+            (s/starts-with tr "- `verify/acr/` ->")))))
 
   ;; Scans line[pos..) for a bare "verify/acr/" occurrence not directly preceded by "bench/".
   (def- sdh-has-bare-verify-acr-loop ((line str) (pos i64)) -> bool
@@ -781,13 +776,22 @@
            (sdh-ci-match-at line pos tag 0 tlen)
            (sdh-html-tag-bound-p line (fx+ pos tlen) n))))
 
-  ;; Scans line[pos..n) for an opening HTML <table> tag (case-insensitive, bounded by HTML whitespace/>/'/').
-  (def- sdh-has-html-table-loop ((line str) (pos i64) (n i64)) -> bool
-    (let ((hit (sdh-ci-find-from line pos "<table")))
-      (cond
-        ((fx< hit 0) nil)
-        ((sdh-html-tag-bound-p line (fx+ hit 6) n) t)
-        (t (sdh-has-html-table-loop line (fx+ hit 1) n)))))
+  ;; Scans line[i..n) outside inline code spans for an opening HTML <table> tag (case-insensitive, bounded by HTML whitespace/>/'/').
+  (def- sdh-has-html-table-loop ((line str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte line i)))
+        (cond
+          ((and (fx= b 92) (fx< (fx+ i 1) n)
+                (let ((nx (byte line (fx+ i 1)))) (or (fx= nx 92) (fx= nx 96))))
+           (sdh-has-html-table-loop line (fx+ i 2) n))
+          ((fx= b 96)
+           (let* ((end-run (sdh-skip-byte-run line i n 96))
+                  (close-bt (sdh-find-closing-backticks line end-run n (fx- end-run i))))
+             (sdh-has-html-table-loop line (if (fx>= close-bt 0) close-bt end-run) n)))
+          ((and (fx= b 60) (sdh-html-tag-at-p line i n "<table"))
+           t)
+          (t (sdh-has-html-table-loop line (fx+ i 1) n))))))
 
   ;; Returns t when line is a Markdown pipe-table delimiter row (including inside blockquotes).
   (def- sdh-line-is-pipe-table-sep-p ((line str)) -> bool
@@ -1037,7 +1041,7 @@
                       errs-rev))
            (sdh-check-itbl-end doc-rel ln icon-tbl errs-rev)))
         ((or (null icon-tbl) (not (at icon-tbl 0)))
-         (if (sdh-line-is-md-table-sep-p line)
+         (if (sdh-line-is-md-table-sep-p vis-line)
            (vec icon-tbl
                 (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
                            ": Markdown table separator in README.md (use nested bullets per AGENTS.md)")
@@ -1453,9 +1457,15 @@
                    (cons (cat "[EM-DASH] " doc-rel ":" (str ln) ": prose em-dash (U+2014) outside empty table cell")
                          errs-rev)
                    errs-rev))
-             (rt (if (and (not in-fence) (equal doc-rel "README.md"))
-                   (sdh-check-readme-table-line doc-rel ln line vis-line in-comm icon-tbl e1)
-                   (vec icon-tbl e1)))
+             (rt (cond
+                   ((and (not in-fence) (equal doc-rel "README.md"))
+                    (sdh-check-readme-table-line doc-rel ln line vis-line in-comm icon-tbl e1))
+                   ((and (not in-fence) (sdh-line-is-md-table-sep-p vis-line))
+                    (vec icon-tbl
+                         (cons (cat "[NO-TABLE] " doc-rel ":" (str ln)
+                                    ": table disallowed under No-Table Policy (use nested bullets or selectable HTML <blockquote>/<details> boxes per AGENTS.md)")
+                               e1)))
+                   (t (vec icon-tbl e1))))
              (next-icon-tbl (at rt 0))
              (e2 (at rt 1))
              (e2b (if (and (not in-fence) (equal doc-rel "README.md"))

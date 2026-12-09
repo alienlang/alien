@@ -206,7 +206,7 @@
                (cat (nth 1 r-fake) (nth 2 r-fake)))))
     t))
 
-;; Stage a clean synthetic repository exercising expanded doc discovery, table em dashes, migration table exemptions, and skipped dirs.
+;; Stage a clean synthetic repository exercising expanded doc discovery, No-Table Policy compliance, migration bullet exemptions, and skipped dirs.
 (def- r13-make-clean-hygiene-repo ((repo str) (em str)) -> bool !fs
   (progn
     (sys-mkdir repo)
@@ -237,19 +237,17 @@
            "```\n"))
     (write-file (cat repo "/AGENTS.md")
       (cat "# Agent Rules\n\n"
-           "| Old Path | New Path |\n"
-           "|---|---|\n"
-           "| `scripts/` | `tools/scripts/` |\n"
-           "| `bootstrap/` | `tools/bootstrap/` |\n"
-           "| `src_rendered/` | `docs/rendered/` |\n"
-           "| `verify/acr/` | `bench/verify/acr/` |\n\n"
+           "- `scripts/` -> `tools/scripts/`\n"
+           "- `bootstrap/` -> `tools/bootstrap/`\n"
+           "- `src_rendered/` -> `docs/rendered/`\n"
+           "- `verify/acr/` -> `bench/verify/acr/`\n\n"
            "Valid path: `bench/verify/acr/A.lean`.\n"))
     (write-file (cat repo "/docs/README.md") "# Docs Index\n\n- [Indexed](indexed.md#intro)\n- [Rendered](rendered/): `py/`\n")
     (write-file (cat repo "/docs/indexed.md")
       (cat "# Intro\n\nClean indexed doc.\n\n"
-           "| Col | Empty | Trail |\n"
-           "|---|---|---|\n"
-           "| a | " em " | " em "\n"))
+           "- **Col:** a\n"
+           "  - **Empty:** n/a\n"
+           "  - **Trail:** n/a\n"))
     (write-file (cat repo "/docs/rendered/README.md") "# Rendered\n\nOverview: `py/`.\n")
     (write-file (cat repo "/docs/rendered/py/ignored.md") (cat "# Skip\n\nBad " em " host.corp.example\n"))
     (write-file (cat repo "/bench/sub/README.md") "# Bench Sub\n\nClean.\n")
@@ -399,15 +397,13 @@
          (em (bytes-concat (list (bytes-byte 226) (bytes-byte 128) (bytes-byte 148))))
          (repo (cat work "/hyg_edges"))
          (_mk (r13-make-clean-hygiene-repo repo em))
-         ;; H1 PASS + H2 PASS + M5 PASS (padded AGENTS.md rows, indented fence, inline code em dash, multi-pipe trailing cell).
+         ;; H1 PASS + H2 PASS + M5 PASS (indented AGENTS.md migration bullets, indented fence, inline code em dash, multi-pipe trailing cell).
          (_wa (write-file (cat repo "/AGENTS.md")
                 (cat "# Agent Rules\n\n"
-                     "| Old Path | New Path |\n"
-                     "|---|---|\n"
-                     "  |   `scripts/`   |   `tools/scripts/`   |\n"
-                     "|  `bootstrap/`  |  `tools/bootstrap/`  |\n"
-                     "|  `src_rendered/`  |  `docs/rendered/`  |\n"
-                     "|   `verify/acr/`   |   `bench/verify/acr/`   |\n")))
+                     "  - `scripts/` -> `tools/scripts/`\n"
+                     "- `bootstrap/` -> `tools/bootstrap/`\n"
+                     "  - `src_rendered/` -> `docs/rendered/`\n"
+                     "- `verify/acr/` -> `bench/verify/acr/`\n")))
          (_wb (write-file (cat repo "/bench/sub/README.md")
                 "# Bench Sub\n\nSee `verify/acr/A.lean` and `../verify/acr/B.lean`.\n"))
          (_we (write-file (cat repo "/examples/demo/README.md")
@@ -1468,6 +1464,65 @@
                (cat (nth 1 r-b3) e3))))
     t))
 
+;; Verify [NO-TABLE] rejects Markdown pipe tables, blockquote tables, and HTML <table> tags in non-README docs while allowing fenced tables, inline code, HTML comments, and selectable HTML boxes.
+(def- test-sync-no-table-policy ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (em (bytes-concat (list (bytes-byte 226) (bytes-byte 128) (bytes-byte 148))))
+         (repo (cat work "/hyg_no_table"))
+         (_mk (r13-make-clean-hygiene-repo repo em))
+         (_wdr (write-file (cat repo "/docs/README.md")
+                 "# Docs Index\n\n- [Indexed](indexed.md#intro)\n- [Orphan](orphan.md)\n- [Rendered](rendered/): `py/`\n"))
+         ;; Negative: pipe table, blockquote table, and HTML <table> in docs/orphan.md and AGENTS.md.
+         (_wo-bad (write-file (cat repo "/docs/orphan.md")
+                    (cat "# Orphan\n\n"
+                         "| A | B |\n"
+                         "| --- | ---: |\n"
+                         "| 1 | 2 |\n\n"
+                         "> | C | D |\n"
+                         "> |---|---|\n\n"
+                         "<table><tr><td>x</td></tr></table>\n")))
+         (_wa-bad (write-file (cat repo "/AGENTS.md")
+                    (cat "# Agent Rules\n\n"
+                         "| Old Path | New Path |\n"
+                         "|---|---|\n"
+                         "- `scripts/` -> `tools/scripts/`\n\n"
+                         "<TABLE border=\"1\"><tr><td>y</td></tr></TABLE>\n")))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (err-bad (nth 2 r-bad))
+         (_1 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains err-bad "[NO-TABLE] docs/orphan.md:4: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[NO-TABLE] docs/orphan.md:8: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[NO-TABLE] docs/orphan.md:10: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[NO-TABLE] AGENTS.md:4: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[NO-TABLE] AGENTS.md:7: table disallowed under No-Table Policy"))
+               "sync-doc-hygiene [NO-TABLE] catches Markdown pipe tables, blockquote tables, and HTML <table> tags in docs/orphan.md and AGENTS.md"
+               (cat (nth 1 r-bad) err-bad)))
+         ;; Positive: fenced tables, inline code <table>, HTML comments, nested bullets, and <blockquote>/<details> boxes pass.
+         (_wo-ok (write-file (cat repo "/docs/orphan.md")
+                   (cat "# Orphan\n\n"
+                        "- **Key:** Value mentioning `<table><tr>` and `SELECT * FROM <table>`.\n"
+                        "<!-- <table><tr><td>commented</td></tr></table> -->\n\n"
+                        "<blockquote>\n\n- **Layer 0:** Core runtime\n\n</blockquote>\n\n"
+                        "<details>\n<summary>Details</summary>\n\n- **Item:** ok\n\n</details>\n\n"
+                        "```markdown\n"
+                        "| A | B |\n"
+                        "|---|---|\n"
+                        "<table><tr><td>fenced</td></tr></table>\n"
+                        "```\n")))
+         (_wa-ok (write-file (cat repo "/AGENTS.md")
+                   (cat "# Agent Rules\n\n"
+                        "- `scripts/` -> `tools/scripts/`\n"
+                        "- `bootstrap/` -> `tools/bootstrap/`\n"
+                        "- `src_rendered/` -> `docs/rendered/`\n"
+                        "- `verify/acr/` -> `bench/verify/acr/`\n\n"
+                        "```text\n| Fenced | OK |\n|---|---|\n<table></table>\n```\n")))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-hygiene allows fenced tables, inline code <table>, HTML comments, nested bullets, and <blockquote>/<details> boxes"
+               (cat (nth 1 r-ok) (nth 2 r-ok)))))
+    t))
+
 ;; Verify tests/ml/run_ml_tests.aln CLI help, fail-closed invalid ALIEN_BIN, and xa-cli-main wiring for m8_llama.
 (def- test-ml-runner ((root str)) -> bool (!fs-ro !exec)
   (let* ((runner (cat root "/build/alien-run"))
@@ -1509,6 +1564,7 @@
                  (test-sync-rendered-lang-doc-edges root work)
                  (test-readme-icon-table root work)
                  (test-readme-icon-table-hardening root work)
+                 (test-sync-no-table-policy root work)
                  (test-svg-hygiene root work)
                  (test-update-bench-docs root work)
                  (test-render-src root work)
