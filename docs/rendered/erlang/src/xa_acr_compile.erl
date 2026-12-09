@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 59 fns, 0 structs | 13 effectful]
+% [Alien pure view (erlang) | 60 fns, 0 structs | 14 effectful]
 -module(alien_mod).
--export([xa_acr_c_par_compile_user_chunk/1, xa_acr_front_opts/7, xa_acr_lib_forms/0, xa_acr_lib_expected_sigs/0, xa_acr_lib_td/2, xa_acr_lib_user_refs/2, xa_acr_lib_rt_lbls/3, xa_acr_add_core_opt_roots/2, xa_acr_lib_lbls/2, xa_acr_all_bclo_fn_lbls/1, xa_acr_lib_shutdown_gate_x64/2, xa_acr_compile_x64_obj_td/7, xa_acr_compile_x64_obj_cli/0, xa_acr_obj_write_outputs/3, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_compile_elf_opts/7, xa_acr_c_quad_after_p/3, xa_acr_selftest_frame_guard/0, xa_acr_selftest_x64_android/0, xa_acr_selftest_all/0]).
+-export([xa_acr_c_par_compile_user_chunk/1, xa_acr_front_opts/7, xa_acr_lib_forms/0, xa_acr_lib_expected_sigs/0, xa_acr_lib_td/2, xa_acr_lib_user_refs/2, xa_acr_lib_rt_lbls/3, xa_acr_add_core_opt_roots/2, xa_acr_lib_lbls/2, xa_acr_all_bclo_fn_lbls/1, xa_acr_lib_shutdown_gate_x64/2, xa_acr_compile_x64_obj_td/7, xa_acr_compile_x64_obj_td_fpc/8, xa_acr_compile_x64_obj_cli/0, xa_acr_obj_write_outputs/3, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_compile_elf_opts/7, xa_acr_c_quad_after_p/3, xa_acr_selftest_frame_guard/0, xa_acr_selftest_x64_android/0, xa_acr_selftest_all/0]).
 
 %% Verify lowered SSA argument types match the exact expected native ABI parameter types.
 % local
@@ -1958,6 +1958,11 @@ xa_acr_x64_shani_tramp_ir(T2, RtMod, OptFns, UserLfuncs) ->
 %% xa-obj-finish-x64 (object layout, .bss split); nursery-bytes sizes the main TC nursery of an executable.
 % !caps: (!jit !io !try)
 xa_acr_compile_x64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) ->
+    xa_acr_compile_x64_obj_td_fpc(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes, nil).
+
+%% `xa-acr-compile-x64-obj-td` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback).
+% !caps: (!jit !io !try)
+xa_acr_compile_x64_obj_td_fpc(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes, FpContract) ->
     Td0 = case is_list(Td) of
         true -> xa_tgt_lookup(Td);
         false -> Td
@@ -1975,14 +1980,15 @@ xa_acr_compile_x64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
         true -> LibPfx;
         false -> ""
     end,
-    S1 = xa_air_m4b_stage1_user_mt_opts(
+    S1 = xa_air_m4b_stage1_user_mt_fpc(
         Forms,
         "all",
         true,
         true,
         O2P,
         xa_mt_opts_mk_cli(Td1, true, LibP, Pfx, nil, nil, nil),
-        PreemptP
+        PreemptP,
+        FpContract
     ),
     TopFn = al_nth(0, S1),
     FnLblMap0 = al_nth(1, S1),
@@ -2225,9 +2231,20 @@ xa_acr_compile_x64_obj_cli() ->
         false -> error("xa-acr-compile-x64-obj-cli: missing --file <path.aln>")
     end,
     Forms = xa_obj_read_forms_loop([FilePath], nil),
-    _Th1 = xa_obj_main_nursery_bytes_td(maps:get("gc-size", Opts, nil), xa_tgt_lookup(Tgt)),
-    _Th2 = xa_acr_compile_x64_obj_td(Forms, Tgt, O2, true, LibP, LibPfx, _Th1),
-    xa_acr_obj_write_outputs(Opts, OutObj, _Th2).
+    xa_acr_obj_write_outputs(
+        Opts,
+        OutObj,
+        xa_acr_compile_x64_obj_td_fpc(
+            Forms,
+            Tgt,
+            O2,
+            true,
+            LibP,
+            LibPfx,
+            xa_obj_main_nursery_bytes_td(maps:get("gc-size", Opts, nil), xa_tgt_lookup(Tgt)),
+            maps:get("fp-contract", Opts, nil)
+        )
+    ).
 
 %% Write an ACR object result (bytes . ffi) plus the optional --emit-header / --emit-modulemap outputs; returns out-obj.
 % !caps: (!io !fs !try)
