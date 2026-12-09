@@ -1,8 +1,8 @@
 ;;; lib/os_hal_stage1.aln -- BOOT-STAGE1 freestanding UDS, TPM buffer retirement, and scrub-and-enter
 ;;;
 ;;; Freestanding pre-kernel Stage-1 operations (docs/ALIEN-OS-HW-HAL-DESIGN.md Section 5.5, 7.1, 13.1):
-;;; UDS read-once & pre-handoff locks, SPINE-9(n) TPM CRB/TIS buffer retirement with authenticated
-;;; TpmRetireReceipt finalization, and SPINE-9(m) verified page-map scrub-and-enter.
+;;; UDS read-once & pre-handoff locks, SPINE-9(n) TPM CRB/TIS buffer retirement with opaque TpmRetireOp
+;;; and unforgeable TpmRetireReceipt, and SPINE-9(m) verified 4 KiB page-map scrub-and-enter.
 ;;; Pure (--caps none), imports result, os_hal_leaf, os_hal_tpm, os_hal_otp, and os_hal_types only.
 
 (module os_hal_stage1
@@ -14,8 +14,9 @@
     tpmretirecfg-crb-extents tpmretirecfg-crb-bounds tpmretirecfg-crb-fw-off tpmretirecfg-crb-fw-size
     tpmretirecfg-tis-repl-cmd tpmretirecfg-tis-repl-min-rsp tpmretirecfg-tis-max-secret-rsp tpmretirecfg-tis-dur-ms
     TpmRetireReceipt tpmretirereceipt-p tpmretirereceipt-retired tpmretirereceipt-if-kind
-    tpmretirereceipt-verified-bytes tpm-retire-finalize tpm-retire-receipt-no-tpm
-    tpm-retire-buffers tpm-retire-buffers-step
+    tpmretirereceipt-verified-bytes tpm-retire-receipt-matches-cfg-p tpm-retire-receipt-no-tpm
+    TpmRetireOp tpmretireop-p tpmretireop-if-kind tpmretireop-win tpmretireop-done tpmretireop-receipt
+    tpm-retire-buffers tpm-retire-step
     MemRange make-memrange memrange-p memrange-lo memrange-hi
     Stage1Plan make-stage1plan stage1plan-p stage1plan-arch stage1plan-irqs-masked
     stage1plan-boot-cpu-only stage1plan-dma-quiesced stage1plan-vendor-handoff
@@ -89,93 +90,84 @@
     (if-kind i64) (win i64) (crb-extents (res/Option tpm/CrbExtents)) (crb-bounds (res/Option tpm/CrbBoardBounds))
     (crb-fw-off i64) (crb-fw-size i64) (tis-repl-cmd str) (tis-repl-min-rsp i64) (tis-max-secret-rsp i64) (tis-dur-ms i64))
 
-  ;; Non-forgeable retirement witness minted only by tpm-retire-finalize from a verified terminal step.
-  (struct TpmRetireReceipt (retired bool) (if-kind i64) (verified-bytes i64))
+  ;; Unforgeable retirement witness minted exclusively by tpm-retire-step on genuine hardware completion.
+  (struct TpmRetireReceipt (retired bool) (if-kind i64) (verified-bytes i64) (cfg-sig str))
 
-  ;; Encode 32-bit big-endian integer as 4 bytes.
-  (def- u32-be ((v i64)) -> str
-    (bytes-concat (list (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
-                        (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255)))))
+  ;; Opaque in-flight retirement operation (constructor private; stepped only via tpm-retire-step).
+  (struct TpmRetireOp
+    (if-kind i64) (win i64) (cfg-sig str) (st ht/DrvState) (done bool) (receipt (res/Option TpmRetireReceipt)))
 
   ;; Read 32-bit big-endian integer from s at off.
   (def- rd-u32-be ((s str) (off i64)) -> i64
     (fxor (fxshl (byte s off) 24)
           (fxor (fxshl (byte s (fx+ off 1)) 16) (fxor (fxshl (byte s (fx+ off 2)) 8) (byte s (fx+ off 3))))))
 
-  ;; Build the 26-byte authenticated retirement proof payload stamped only by terminal retirement phases.
-  (def- retire-proof-bytes ((ifk i64) (w i64) (tot i64) (a i64) (b i64) (c i64)) -> str
-    (bytes-concat (list "ARET1" (bytes-byte (fxand ifk 255))
-                        (u32-be w) (u32-be tot) (u32-be a) (u32-be b) (u32-be c))))
+  ;; Build canonical identity signature binding a TpmRetireReceipt to the exact CRB geometry or TIS transcript.
+  (def- retire-cfg-sig ((cfg TpmRetireCfg)) -> str
+    (let ((k (tpmretirecfg-if-kind cfg)) (w (tpmretirecfg-win cfg)))
+      (cond
+        ((fx= k (tpm/TPM-IF-CRB))
+         (match (tpmretirecfg-crb-extents cfg)
+           ((res/Some ex)
+            (cat "CRB:" (str w) ":" (str (tpm/crbextents-cmd-addr ex)) ":" (str (tpm/crbextents-cmd-size ex))
+                 ":" (str (tpm/crbextents-rsp-addr ex)) ":" (str (tpm/crbextents-rsp-size ex))
+                 ":" (str (tpmretirecfg-crb-fw-off cfg)) ":" (str (tpmretirecfg-crb-fw-size cfg))))
+           (_ "")))
+        ((fx= k (tpm/TPM-IF-TIS))
+         (cat "TIS:" (str w) ":" (str (tpmretirecfg-tis-max-secret-rsp cfg)) ":"
+              (str (tpmretirecfg-tis-repl-min-rsp cfg)) ":" (tpmretirecfg-tis-repl-cmd cfg)))
+        (t ""))))
 
-  ;; Mint a TpmRetireReceipt ONLY from a terminal completed tpm-retire-buffers-step matching cfg.
-  (def tpm-retire-finalize ((cfg TpmRetireCfg) (step ht/DrvStep)) -> (res/Result TpmRetireReceipt str)
-    (let ((k (tpmretirecfg-if-kind cfg)) (w (tpmretirecfg-win cfg)) (ph (ht/drvstate-phase (ht/drvstep-state step))))
-      (if (not (ht/drvstep-done step)) (res/Err "ERR_STATE")
-        (match (ht/drvstep-out step)
-          ((ht/DevOk (ht/DvBytes p) d)
-           (cond
-             ((or (not (fx= d 0)) (not (fx= (len p) 26))) (res/Err "ERR_STATE"))
-             ((and (fx= k (tpm/TPM-IF-CRB)) (fx= ph 19))
-              (match (tpmretirecfg-crb-extents cfg)
-                ((res/Some ex)
-                 (match (tpmretirecfg-crb-bounds cfg)
-                   ((res/Some b)
-                    (let* ((csz (tpm/crbextents-cmd-size ex)) (rsz (tpm/crbextents-rsp-size ex))
-                           (fwsz (tpmretirecfg-crb-fw-size cfg)) (tot (fx+ csz (fx+ rsz fwsz))))
-                      (if (and (tpm/tpm-crb-extents-match-bounds-p ex b (tpm/crbboardbounds-win-base b) (tpm/crbboardbounds-win-len b))
-                               (equal p (retire-proof-bytes k w tot csz rsz fwsz)))
-                        (res/Ok (make-tpmretirereceipt t k tot))
-                        (res/Err "ERR_STATE"))))
-                   (_ (res/Err "ERR_ARG"))))
-                (_ (res/Err "ERR_ARG"))))
-             ((and (fx= k (tpm/TPM-IF-TIS)) (fx= ph 22))
-              (let ((tot (rd-u32-be p 10)) (smax (tpmretirecfg-tis-max-secret-rsp cfg)) (rmin (tpmretirecfg-tis-repl-min-rsp cfg)))
-                (if (and (tpm/tpm-tis-benign-cmd-p (tpmretirecfg-tis-repl-cmd cfg))
-                         (fx>= tot smax) (fx>= tot rmin) (fx>= tot (tpm/TPM-HDR-BYTES))
-                         (equal p (retire-proof-bytes k w tot smax rmin 0)))
-                  (res/Ok (make-tpmretirereceipt t k tot))
-                  (res/Err "ERR_STATE"))))
-             (t (res/Err "ERR_STATE"))))
-          (_ (res/Err "ERR_STATE"))))))
+  ;; True iff receipt rcpt is a genuine retired witness bound to the exact config cfg.
+  (def tpm-retire-receipt-matches-cfg-p ((rcpt TpmRetireReceipt) (cfg TpmRetireCfg)) -> bool
+    (let ((sig (retire-cfg-sig cfg)))
+      (and (tpmretirereceipt-retired rcpt) (not (equal sig "")) (equal (tpmretirereceipt-cfg-sig rcpt) sig))))
 
   ;; Mint a no-TPM retirement witness for boards without a TPM (has-tpm = nil).
   (def tpm-retire-receipt-no-tpm () -> TpmRetireReceipt
-    (make-tpmretirereceipt nil 0 0))
+    (make-tpmretirereceipt nil 0 0 ""))
 
-  ;; Begin TPM buffer retirement: CRB locality/size-verify/cancel/cmdReady/zero-fill/readback/goIdle/relinquish,
-  ;; or TIS FIFO drain + benign non-secret replacement transcript verified on full body and length.
-  (def tpm-retire-buffers ((cfg TpmRetireCfg)) -> ht/DrvState
-    (let ((k (tpmretirecfg-if-kind cfg)) (w (tpmretirecfg-win cfg)))
+  ;; Construct a failing TpmRetireOp with sentinel phase ph (-1 ERR_ARG, -2 ERR_NOSYS).
+  (def- bad-retire-op ((k i64) (w i64) (ph i64)) -> TpmRetireOp
+    (make-tpmretireop k w "" (ht/make-drvstate ph (vec 0) "") nil (res/None)))
+
+  ;; Begin TPM buffer retirement returning an opaque TpmRetireOp stepped only through tpm-retire-step.
+  ;; CRB verifies hardware sizes+addresses+CTRL_STS+zero-fill+readback; TIS drains+runs feasible benign cmd.
+  (def tpm-retire-buffers ((cfg TpmRetireCfg)) -> TpmRetireOp
+    (let ((k (tpmretirecfg-if-kind cfg)) (w (tpmretirecfg-win cfg)) (sig (retire-cfg-sig cfg)))
       (cond
-        ((or (fx< w 0) (fx> w 5)) (ht/make-drvstate -1 (vec 0) ""))
+        ((or (fx< w 0) (fx> w 5)) (bad-retire-op k w -1))
         ((fx= k (tpm/TPM-IF-CRB))
          (match (tpmretirecfg-crb-extents cfg)
-           ((res/None) (ht/make-drvstate -1 (vec 0) ""))
            ((res/Some ex)
             (match (tpmretirecfg-crb-bounds cfg)
-              ((res/None) (ht/make-drvstate -1 (vec 0) ""))
               ((res/Some b)
                (let ((fwo (tpmretirecfg-crb-fw-off cfg)) (fws (tpmretirecfg-crb-fw-size cfg))
                      (wl (tpm/crbboardbounds-win-len b)))
                  (if (or (not (tpm/tpm-crb-extents-match-bounds-p ex b (tpm/crbboardbounds-win-base b) wl))
                          (fx< fws 0) (fx> fws (tpm/TPM-MAX-BUF-BYTES))
                          (and (fx> fws 0) (or (fx< fwo (tpm/CRB-HDR-END)) (fx> (fx+ fwo fws) wl))))
-                   (ht/make-drvstate -1 (vec 0) "")
-                   (ht/make-drvstate 10
-                     (vec w (tpm/crbextents-cmd-off ex) (tpm/crbextents-cmd-size ex)
-                          (tpm/crbextents-rsp-off ex) (tpm/crbextents-rsp-size ex) 0 0 fwo fws)
-                     ""))))))))
+                   (bad-retire-op k w -1)
+                   (make-tpmretireop k w sig
+                     (ht/make-drvstate 10
+                       (vec w (tpm/crbextents-cmd-off ex) (tpm/crbextents-cmd-size ex)
+                            (tpm/crbextents-rsp-off ex) (tpm/crbextents-rsp-size ex) 0 0 fwo fws
+                            (tpm/crbextents-cmd-addr ex) (tpm/crbextents-rsp-addr ex) 0) "") nil (res/None)))))
+              (_ (bad-retire-op k w -1))))
+           (_ (bad-retire-op k w -1))))
         ((fx= k (tpm/TPM-IF-TIS))
          (let ((rcmd (tpmretirecfg-tis-repl-cmd cfg)) (rmin (tpmretirecfg-tis-repl-min-rsp cfg))
                (smax (tpmretirecfg-tis-max-secret-rsp cfg)) (dur (tpmretirecfg-tis-dur-ms cfg)))
-           (if (or (not (tpm/tpm-tis-benign-cmd-p rcmd))
-                   (fx< smax (tpm/TPM-HDR-BYTES)) (fx< rmin smax) (fx> rmin (tpm/TPM-MAX-BUF-BYTES))
-                   (fx< dur 1) (fx> dur (tpm/TPM-DUR-LONG-MS)))
-             (ht/make-drvstate -2 (vec 0) "")
-             (let ((cc (rd-u32-be rcmd 6)) (qcap (if (fx>= (len rcmd) 14) (rd-u32-be rcmd 10) 0)))
-               (ht/make-drvstate 20
-                 (vec w smax rmin dur 1 (tpm/TPM-MAX-BUF-BYTES) 0 0 0 0 0 0 0 0 0 cc qcap) rcmd)))))
-        (t (ht/make-drvstate -1 (vec 0) "")))))
+           (if (or (not (tpm/tpm-tis-benign-cmd-p rcmd)) (fx< smax (tpm/TPM-HDR-BYTES)) (fx< rmin smax)
+                   (fx> rmin (tpm/tpm-tis-benign-max-rsp rcmd)) (fx< dur 1) (fx> dur (tpm/TPM-DUR-LONG-MS)))
+             (bad-retire-op k w -2)
+             (let ((cc (rd-u32-be rcmd 6)) (qcap (if (fx>= (len rcmd) 14) (rd-u32-be rcmd 10) 0))
+                   (qcnt (if (fx>= (len rcmd) 22) (rd-u32-be rcmd 18) 0)))
+               (make-tpmretireop k w sig
+                 (ht/make-drvstate 30
+                   (vec w smax rmin dur 1 (tpm/TPM-MAX-BUF-BYTES) 0 0 0 0 0 0 0 0 0 cc qcap qcnt) rcmd)
+                 nil (res/None))))))
+        (t (bad-retire-op k w -1)))))
 
   ;; Emit n 1-byte zero MmioWr operations starting at base-off.
   (def- crb-zero-ops ((w i64) (base-off i64) (n i64) (i i64) (acc (list ht/BusOp))) -> (list ht/BusOp)
@@ -190,14 +182,11 @@
   ;; Bounded poll helper for CRB retirement using elapsed-us at ws[6], sampling through the last slice.
   (def- crb-ret-repoll ((st ht/DrvState) (budget i64) (off i64) (tg i64) (rel (list ht/BusOp))) -> ht/DrvStep
     (let* ((ws (ht/drvstate-words st)) (w (at ws 0)) (el (at ws 6)) (rem (fx- budget el)))
-      (if (fx<= rem 0)
-        (ht/make-drvstep st rel t (ht/DevErrIndeterminate "ERR_DEV_TIMEOUT" (ht/drvstate-phase st)))
-        (let* ((q (fxshr budget 4))
-               (s (cond ((fx< q 1000) 1000) ((fx> q (ht/DELAY-US-MAX)) (ht/DELAY-US-MAX)) (t q)))
+      (if (fx<= rem 0) (ht/make-drvstep st rel t (ht/DevErrIndeterminate "ERR_DEV_TIMEOUT" (ht/drvstate-phase st)))
+        (let* ((q (fxshr budget 4)) (s (cond ((fx< q 1000) 1000) ((fx> q (ht/DELAY-US-MAX)) (ht/DELAY-US-MAX)) (t q)))
                (d (if (fx< rem s) rem s)) (nrem (fx- rem d)))
           (ht/drv-continue (ht/make-drvstate (ht/drvstate-phase st) (vec-set ws 6 (fx+ el d)) "")
-                           (list (ht/DelayUs d) (ht/MmioRd w off 4 tg)
-                                 (ht/WaitEvent (ht/WAIT-POLL) (if (fx> nrem 0) nrem 1))))))))
+                           (cons (ht/DelayUs d) (crb-rd-poll w off tg (if (fx> nrem 0) nrem 1))))))))
 
   ;; Map unified CRB retirement readback index idx into MMIO byte offset across cmd, rsp, and fw extents.
   (def- crb-ret-off ((ws (vec i64)) (idx i64)) -> i64
@@ -210,9 +199,39 @@
   (def- crb-rd-poll ((w i64) (off i64) (tg i64) (us i64)) -> (list ht/BusOp)
     (list (ht/MmioRd w off 4 tg) (ht/WaitEvent (ht/WAIT-POLL) us)))
 
-  ;; Handle CRB retirement read events across phases 11..19 (locality, HW size check, START/cancel,
-  ;; cmdReady, unified zero-fill+readback across cmd+rsp+fw, strict goIdle, strict relinquish).
-  (def- retire-crb-on-read ((st ht/DrvState) (tg i64) (lo i64)) -> ht/DrvStep
+  ;; Helper: emit a CRB 4-byte control write followed by control read + WaitEvent poll.
+  (def- crb-wr-poll ((w i64) (woff i64) (v i64) (roff i64) (tg i64) (us i64)) -> (list ht/BusOp)
+    (cons (ht/MmioWr w woff 4 v 0) (crb-rd-poll w roff tg us)))
+
+  ;; Handle CRB retirement phases 11..16: locality grant + full hardware size AND address verification.
+  (def- retire-crb-probe ((st ht/DrvState) (tg i64) (lo i64) (hi i64)) -> ht/DrvStep
+    (let* ((ph (ht/drvstate-phase st)) (ws (ht/drvstate-words st)) (w (at ws 0)) (ab (crb-abort-ops w)))
+      (cond
+        ((and (fx= ph 11) (fx= tg 50))
+         (if (and (fx= (fxand lo 130) 130) (fx= (fxand lo (tpm/CRB-LOC-ACTIVE-MASK)) 0))
+           (ht/drv-continue (ht/make-drvstate 12 (vec-set ws 6 0) "") (list (ht/MmioRd w (tpm/CRB-CTRL-CMD-SIZE) 4 58)))
+           (crb-ret-repoll st (tpm/TPM-TIMEOUT-A-US) (tpm/CRB-LOC-STATE) 50 ab)))
+        ((and (fx= ph 12) (fx= tg 58))
+         (if (fx= lo (at ws 2)) (ht/drv-continue (ht/make-drvstate 13 ws "") (list (ht/MmioRd w (tpm/CRB-CTRL-CMD-LADDR) 4 60)))
+           (ht/make-drvstep st ab t (ht/DevErrIndeterminate "ERR_DEV_FAULT" lo))))
+        ((and (fx= ph 13) (fx= tg 60))
+         (ht/drv-continue (ht/make-drvstate 14 (vec-set ws 11 lo) "") (list (ht/MmioRd w (tpm/CRB-CTRL-CMD-HADDR) 4 61))))
+        ((and (fx= ph 14) (fx= tg 61))
+         (if (and (fx>= lo 0) (fx<= lo 1048575) (fx= (fxor (at ws 11) (fxshl lo 32)) (at ws 9)))
+           (ht/drv-continue (ht/make-drvstate 15 ws "") (list (ht/MmioRd w (tpm/CRB-CTRL-RSP-SIZE) 4 59)))
+           (ht/make-drvstep st ab t (ht/DevErrIndeterminate "ERR_DEV_FAULT" lo))))
+        ((and (fx= ph 15) (fx= tg 59))
+         (if (fx= lo (at ws 4)) (ht/drv-continue (ht/make-drvstate 16 ws "") (list (ht/MmioRd w (tpm/CRB-CTRL-RSP-ADDR) 8 62)))
+           (ht/make-drvstep st ab t (ht/DevErrIndeterminate "ERR_DEV_FAULT" lo))))
+        ((and (fx= ph 16) (fx= tg 62))
+         (if (and (fx>= hi 0) (fx<= hi 1048575) (fx= (fxor lo (fxshl hi 32)) (at ws 10)))
+           (ht/drv-continue (ht/make-drvstate 17 (vec-set ws 6 0) "") (crb-rd-poll w (tpm/CRB-CTRL-START) 51 (tpm/TPM-TIMEOUT-D-US)))
+           (ht/make-drvstep st ab t (ht/DevErrIndeterminate "ERR_DEV_FAULT" lo))))
+        (t (ht/make-drvstep st ab t (ht/DevErrIndeterminate "ERR_STATE" ph))))))
+
+  ;; Handle CRB retirement phases 17..23: START/cancel, cmdReady, CTRL_STS (!ERROR && !IDLE),
+  ;; zero-fill+readback across cmd+rsp+fw, strict goIdle, and strict relinquish.
+  (def- retire-crb-scrub ((st ht/DrvState) (tg i64) (lo i64)) -> ht/DrvStep
     (let* ((ph (ht/drvstate-phase st)) (ws (ht/drvstate-words st))
            (w (at ws 0)) (coff (at ws 1)) (csz (at ws 2)) (roff (at ws 3)) (rsz (at ws 4))
            (idx (at ws 5)) (fwo (at ws 7)) (fws (at ws 8)) (tot (fx+ csz (fx+ rsz fws)))
@@ -220,139 +239,127 @@
            (rel-ops (list (ht/MmioWr w (tpm/CRB-LOC-CTRL) 4 (tpm/CRB-LOC-RELINQUISH) 0)
                           (ht/MmioRd w (tpm/CRB-LOC-STATE) 4 99))))
       (cond
-        ((and (fx= ph 11) (fx= tg 50))
-         (if (and (fx= (fxand lo (fxor (tpm/CRB-LOC-VALID) (tpm/CRB-LOC-ASSIGNED)))
-                       (fxor (tpm/CRB-LOC-VALID) (tpm/CRB-LOC-ASSIGNED)))
-                  (fx= (fxand lo (tpm/CRB-LOC-ACTIVE-MASK)) 0))
-           (ht/drv-continue (ht/make-drvstate 12 (vec-set ws 6 0) "") (list (ht/MmioRd w (tpm/CRB-CTRL-CMD-SIZE) 4 58)))
-           (crb-ret-repoll st (tpm/TPM-TIMEOUT-A-US) (tpm/CRB-LOC-STATE) 50 ab)))
-        ((and (fx= ph 12) (fx= tg 58))
-         (if (fx= lo csz)
-           (ht/drv-continue (ht/make-drvstate 13 (vec-set ws 6 0) "") (list (ht/MmioRd w (tpm/CRB-CTRL-RSP-SIZE) 4 59)))
-           (ht/make-drvstep st ab t (ht/DevErrIndeterminate "ERR_DEV_FAULT" lo))))
-        ((and (fx= ph 13) (fx= tg 59))
-         (if (fx= lo rsz)
-           (ht/drv-continue (ht/make-drvstate 14 (vec-set ws 6 0) "") (crb-rd-poll w (tpm/CRB-CTRL-START) 51 (tpm/TPM-TIMEOUT-D-US)))
-           (ht/make-drvstep st ab t (ht/DevErrIndeterminate "ERR_DEV_FAULT" lo))))
-        ((and (fx= ph 14) (fx= tg 51))
+        ((and (fx= ph 17) (fx= tg 51))
          (if (fx= (fxand lo (tpm/CRB-START-BIT)) 0)
-           (ht/drv-continue (ht/make-drvstate 16 (vec-set ws 6 0) "")
-                            (cons (ht/MmioWr w (tpm/CRB-CTRL-REQ) 4 (tpm/CRB-REQ-CMD-READY) 0)
-                                  (crb-rd-poll w (tpm/CRB-CTRL-REQ) 53 (tpm/TPM-TIMEOUT-C-US))))
-           (ht/drv-continue (ht/make-drvstate 15 (vec-set ws 6 0) "")
-                            (cons (ht/MmioWr w (tpm/CRB-CTRL-CANCEL) 4 1 0)
-                                  (crb-rd-poll w (tpm/CRB-CTRL-START) 52 (tpm/TPM-TIMEOUT-B-US))))))
-        ((and (fx= ph 15) (fx= tg 52))
+           (ht/drv-continue (ht/make-drvstate 19 (vec-set ws 6 0) "")
+                            (crb-wr-poll w (tpm/CRB-CTRL-REQ) (tpm/CRB-REQ-CMD-READY) (tpm/CRB-CTRL-REQ) 53 (tpm/TPM-TIMEOUT-C-US)))
+           (ht/drv-continue (ht/make-drvstate 18 (vec-set ws 6 0) "")
+                            (crb-wr-poll w (tpm/CRB-CTRL-CANCEL) 1 (tpm/CRB-CTRL-START) 52 (tpm/TPM-TIMEOUT-B-US)))))
+        ((and (fx= ph 18) (fx= tg 52))
          (if (fx= (fxand lo (tpm/CRB-START-BIT)) 0)
-           (ht/drv-continue (ht/make-drvstate 16 (vec-set ws 6 0) "")
+           (ht/drv-continue (ht/make-drvstate 19 (vec-set ws 6 0) "")
                             (cons (ht/MmioWr w (tpm/CRB-CTRL-CANCEL) 4 0 0)
-                                  (cons (ht/MmioWr w (tpm/CRB-CTRL-REQ) 4 (tpm/CRB-REQ-CMD-READY) 0)
-                                        (crb-rd-poll w (tpm/CRB-CTRL-REQ) 53 (tpm/TPM-TIMEOUT-C-US)))))
-           (crb-ret-repoll st (tpm/TPM-TIMEOUT-B-US) (tpm/CRB-CTRL-START) 52
-                           (cons (ht/MmioWr w (tpm/CRB-CTRL-CANCEL) 4 0 0) ab))))
-        ((and (fx= ph 16) (fx= tg 53))
+                                  (crb-wr-poll w (tpm/CRB-CTRL-REQ) (tpm/CRB-REQ-CMD-READY) (tpm/CRB-CTRL-REQ) 53 (tpm/TPM-TIMEOUT-C-US))))
+           (crb-ret-repoll st (tpm/TPM-TIMEOUT-B-US) (tpm/CRB-CTRL-START) 52 (cons (ht/MmioWr w (tpm/CRB-CTRL-CANCEL) 4 0 0) ab))))
+        ((and (fx= ph 19) (fx= tg 53))
          (if (fx= (fxand lo (tpm/CRB-REQ-CMD-READY)) 0)
+           (ht/drv-continue (ht/make-drvstate 20 (vec-set ws 6 0) "") (crb-rd-poll w (tpm/CRB-CTRL-STS) 63 (tpm/TPM-TIMEOUT-D-US)))
+           (crb-ret-repoll st (tpm/TPM-TIMEOUT-C-US) (tpm/CRB-CTRL-REQ) 53 ab)))
+        ((and (fx= ph 20) (fx= tg 63))
+         (if (not (fx= (fxand lo (fxor (tpm/CRB-STS-ERROR) (tpm/CRB-STS-IDLE))) 0))
+           (ht/make-drvstep st ab t (ht/DevErrIndeterminate "ERR_DEV_FAULT" lo))
            (let* ((fw-ops (if (fx> fws 0) (crb-zero-ops w fwo fws 0 nil) nil))
                   (ops (append (crb-zero-ops w coff csz 0 nil)
-                               (append (crb-zero-ops w roff rsz 0 nil)
-                                       (append fw-ops (list (ht/Fence (ht/FENCE-FULL)) (ht/MmioRd w coff 1 54)))))))
-             (ht/drv-continue (ht/make-drvstate 17 (vec-set (vec-set ws 5 0) 6 0) "") ops))
-           (crb-ret-repoll st (tpm/TPM-TIMEOUT-C-US) (tpm/CRB-CTRL-REQ) 53 ab)))
-        ((and (fx= ph 17) (fx= tg 54))
+                               (append (crb-zero-ops w roff rsz 0 nil) (append fw-ops (list (ht/Fence (ht/FENCE-FULL)) (ht/MmioRd w coff 1 54)))))))
+             (ht/drv-continue (ht/make-drvstate 21 (vec-set (vec-set ws 5 0) 6 0) "") ops))))
+        ((and (fx= ph 21) (fx= tg 54))
          (if (not (fx= lo 0))
            (ht/make-drvstep st ab t (ht/DevErrIndeterminate "ERR_DEV_FAULT" (crb-ret-off ws idx)))
            (let ((nidx (fx+ idx 1)))
              (if (fx< nidx tot)
-               (ht/drv-continue (ht/make-drvstate 17 (vec-set ws 5 nidx) "") (list (ht/MmioRd w (crb-ret-off ws nidx) 1 54)))
-               (ht/drv-continue (ht/make-drvstate 18 (vec-set ws 6 0) "")
-                                (cons (ht/MmioWr w (tpm/CRB-CTRL-REQ) 4 (tpm/CRB-REQ-GO-IDLE) 0)
-                                      (crb-rd-poll w (tpm/CRB-CTRL-STS) 56 (tpm/TPM-TIMEOUT-C-US))))))))
-        ((and (fx= ph 18) (fx= tg 56))
+               (ht/drv-continue (ht/make-drvstate 21 (vec-set ws 5 nidx) "") (list (ht/MmioRd w (crb-ret-off ws nidx) 1 54)))
+               (ht/drv-continue (ht/make-drvstate 22 (vec-set ws 6 0) "")
+                                (crb-wr-poll w (tpm/CRB-CTRL-REQ) (tpm/CRB-REQ-GO-IDLE) (tpm/CRB-CTRL-STS) 56 (tpm/TPM-TIMEOUT-C-US)))))))
+        ((and (fx= ph 22) (fx= tg 56))
          (cond
-           ((not (fx= (fxand lo (tpm/CRB-STS-ERROR)) 0))
-            (ht/make-drvstep st rel-ops t (ht/DevErrIndeterminate "ERR_DEV_FAULT" ph)))
+           ((not (fx= (fxand lo (tpm/CRB-STS-ERROR)) 0)) (ht/make-drvstep st rel-ops t (ht/DevErrIndeterminate "ERR_DEV_FAULT" ph)))
            ((not (fx= (fxand lo (tpm/CRB-STS-IDLE)) 0))
-            (ht/drv-continue (ht/make-drvstate 19 (vec-set ws 6 0) "")
-                             (cons (ht/MmioWr w (tpm/CRB-LOC-CTRL) 4 (tpm/CRB-LOC-RELINQUISH) 0)
-                                   (crb-rd-poll w (tpm/CRB-LOC-STATE) 57 (tpm/TPM-TIMEOUT-A-US)))))
+            (ht/drv-continue (ht/make-drvstate 23 (vec-set ws 6 0) "")
+                             (crb-wr-poll w (tpm/CRB-LOC-CTRL) (tpm/CRB-LOC-RELINQUISH) (tpm/CRB-LOC-STATE) 57 (tpm/TPM-TIMEOUT-A-US))))
            (t (crb-ret-repoll st (tpm/TPM-TIMEOUT-C-US) (tpm/CRB-CTRL-STS) 56 rel-ops))))
-        ((and (fx= ph 19) (fx= tg 57))
+        ((and (fx= ph 23) (fx= tg 57))
          (if (and (not (fx= (fxand lo (tpm/CRB-LOC-VALID)) 0)) (fx= (fxand lo (tpm/CRB-LOC-ASSIGNED)) 0)
                   (fx= (fxand lo (tpm/CRB-LOC-ACTIVE-MASK)) 0))
-           (ht/drv-finish st (ht/DevOk (ht/DvBytes (retire-proof-bytes (tpm/TPM-IF-CRB) w tot csz rsz fws)) 0))
+           (ht/drv-finish st (ht/DevOk (ht/DvInt tot) 0))
            (crb-ret-repoll st (tpm/TPM-TIMEOUT-A-US) (tpm/CRB-LOC-STATE) 57 nil)))
         (t (ht/make-drvstep st ab t (ht/DevErrIndeterminate "ERR_STATE" ph))))))
 
-  ;; Step CRB buffer retirement across phases 10..19.
+  ;; Step CRB buffer retirement across phases 10..23.
   (def- retire-crb-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
     (let* ((ph (ht/drvstate-phase st)) (ws (ht/drvstate-words st)) (w (at ws 0))
-           (ab (if (fx= ph 15) (cons (ht/MmioWr w (tpm/CRB-CTRL-CANCEL) 4 0 0) (crb-abort-ops w)) (crb-abort-ops w))))
+           (ab (if (fx= ph 18) (cons (ht/MmioWr w (tpm/CRB-CTRL-CANCEL) 4 0 0) (crb-abort-ops w)) (crb-abort-ops w))))
       (match ev
         ((ht/EvStart)
          (if (fx= ph 10)
            (ht/drv-continue (ht/make-drvstate 11 (vec-set ws 6 0) "")
-                            (cons (ht/MmioWr w (tpm/CRB-LOC-CTRL) 4 (tpm/CRB-LOC-REQ-ACCESS) 0)
-                                  (crb-rd-poll w (tpm/CRB-LOC-STATE) 50 (tpm/TPM-TIMEOUT-A-US))))
+                            (crb-wr-poll w (tpm/CRB-LOC-CTRL) (tpm/CRB-LOC-REQ-ACCESS) (tpm/CRB-LOC-STATE) 50 (tpm/TPM-TIMEOUT-A-US)))
            (ht/drv-finish st (ht/DevErrIndeterminate "ERR_STATE" ph))))
-        ((ht/EvRead tg lo _) (retire-crb-on-read st tg lo))
+        ((ht/EvRead tg lo hi) (if (fx<= ph 16) (retire-crb-probe st tg lo hi) (retire-crb-scrub st tg lo)))
         ((ht/EvTimeout _) (ht/make-drvstep st ab t (ht/DevErrIndeterminate "ERR_DEV_TIMEOUT" ph)))
         ((ht/EvFault c) (ht/make-drvstep st ab t (ht/DevErrIndeterminate "ERR_DEV_FAULT" c)))
         (_ (ht/make-drvstep st ab t (ht/DevErrIndeterminate "ERR_STATE" ph))))))
 
-  ;; Pack a 10-word TIS sub-state into retire state words at indices 5..14 (preserving cc/qcap at 15..16).
+  ;; Pack a 10-word TIS sub-state into retire state words at indices 5..14 (preserving cc/qcap/qcnt at 15..17).
   (def- pack-tis-ws ((ws (vec i64)) (sub-ph i64) (tw (vec i64))) -> (vec i64)
     (vec (at ws 0) (at ws 1) (at ws 2) (at ws 3) sub-ph (at tw 0) (at tw 1) (at tw 2) (at tw 3)
-         (at tw 4) (at tw 5) (at tw 6) (at tw 7) (at tw 8) (at tw 9) (at ws 15) (at ws 16)))
+         (at tw 4) (at tw 5) (at tw 6) (at tw 7) (at tw 8) (at tw 9) (at ws 15) (at ws 16) (at ws 17)))
 
   ;; Unpack the 10-word TIS sub-state from retire state words.
   (def- unpack-tis-st ((ws (vec i64)) (b str)) -> ht/DrvState
     (ht/make-drvstate (at ws 4)
       (vec (at ws 5) (at ws 6) (at ws 7) (at ws 8) (at ws 9) (at ws 10) (at ws 11) (at ws 12) (at ws 13) (at ws 14)) b))
 
-  ;; Step TIS buffer retirement: phase 20/21 drains FIFO, phase 22 runs benign replacement transcript.
+  ;; Step TIS buffer retirement: phase 30/31 drains FIFO, phase 32 runs benign replacement transcript.
   (def- retire-tis-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
-    (let* ((ph (ht/drvstate-phase st)) (ws (ht/drvstate-words st)) (w (at ws 0))
-           (smax (at ws 1)) (rmin (at ws 2)) (dur (at ws 3)))
+    (let* ((ph (ht/drvstate-phase st)) (ws (ht/drvstate-words st)) (w (at ws 0)) (smax (at ws 1)) (rmin (at ws 2)) (dur (at ws 3)))
       (cond
-        ((or (fx= ph 20) (fx= ph 21))
-         (let* ((d-st (if (fx= ph 20) (tpm/tpm-tis-drain-begin w (tpm/TPM-MAX-BUF-BYTES))
+        ((or (fx= ph 30) (fx= ph 31))
+         (let* ((d-st (if (fx= ph 30) (tpm/tpm-tis-drain-begin w (tpm/TPM-MAX-BUF-BYTES))
                         (ht/make-drvstate (at ws 4) (vec w (at ws 5) (at ws 6) (at ws 7) (at ws 8)) "")))
                 (step (tpm/tpm-tis-drain-step d-st ev)))
            (cond
              ((not (ht/drvstep-done step))
-              (let* ((ns (ht/drvstep-state step)) (nw (ht/drvstate-words ns)))
-                (ht/drv-continue
-                  (ht/make-drvstate 21
-                    (vec-set (vec-set (vec-set (vec-set (vec-set ws 4 (ht/drvstate-phase ns)) 5 (at nw 1)) 6 (at nw 2)) 7 (at nw 3)) 8 (at nw 4))
-                    (ht/drvstate-bytes st))
-                  (ht/drvstep-ops step))))
+              (let* ((ns (ht/drvstep-state step)) (nw (ht/drvstate-words ns))
+                     (ws2 (vec-set (vec-set (vec-set (vec-set (vec-set ws 4 (ht/drvstate-phase ns)) 5 (at nw 1)) 6 (at nw 2)) 7 (at nw 3)) 8 (at nw 4))))
+                (ht/drv-continue (ht/make-drvstate 31 ws2 (ht/drvstate-bytes st)) (ht/drvstep-ops step))))
              ((not (fx= (ht/dev-outcome-tag (ht/drvstep-out step)) 0)) (ht/make-drvstep st (ht/drvstep-ops step) t (ht/drvstep-out step)))
              (t (let* ((t1 (tpm/tpm-tis-step (tpm/tpm-tis-begin w (ht/drvstate-bytes st) (tpm/TPM-MAX-BUF-BYTES) dur) (ht/EvStart)))
                        (ns (ht/drvstep-state t1)) (ops (append (ht/drvstep-ops step) (ht/drvstep-ops t1))))
                   (if (ht/drvstep-done t1) (ht/make-drvstep st ops t (ht/drvstep-out t1))
-                    (ht/drv-continue (ht/make-drvstate 22 (pack-tis-ws ws (ht/drvstate-phase ns) (ht/drvstate-words ns)) (ht/drvstate-bytes ns)) ops)))))))
-        ((fx= ph 22)
+                    (ht/drv-continue (ht/make-drvstate 32 (pack-tis-ws ws (ht/drvstate-phase ns) (ht/drvstate-words ns)) (ht/drvstate-bytes ns)) ops)))))))
+        ((fx= ph 32)
          (let* ((t1 (tpm/tpm-tis-step (unpack-tis-st ws (ht/drvstate-bytes st)) ev)) (ns (ht/drvstep-state t1)))
            (if (not (ht/drvstep-done t1))
-             (ht/drv-continue (ht/make-drvstate 22 (pack-tis-ws ws (ht/drvstate-phase ns) (ht/drvstate-words ns)) (ht/drvstate-bytes ns))
-                              (ht/drvstep-ops t1))
+             (ht/drv-continue (ht/make-drvstate 32 (pack-tis-ws ws (ht/drvstate-phase ns) (ht/drvstate-words ns)) (ht/drvstate-bytes ns)) (ht/drvstep-ops t1))
              (match (ht/drvstep-out t1)
                ((ht/DevOk (ht/DvBytes rsp) rc)
-                (if (and (fx= rc 0) (tpm/tpm-tis-benign-rsp-cc-ok-p (at ws 15) (at ws 16) rsp) (fx>= (len rsp) smax) (fx>= (len rsp) rmin))
-                  (ht/make-drvstep st (ht/drvstep-ops t1) t
-                                   (ht/DevOk (ht/DvBytes (retire-proof-bytes (tpm/TPM-IF-TIS) w (len rsp) smax rmin 0)) 0))
+                (if (and (fx= rc 0) (tpm/tpm-tis-benign-rsp-cc-ok-p (at ws 15) (at ws 16) (at ws 17) rsp) (fx>= (len rsp) smax) (fx>= (len rsp) rmin))
+                  (ht/make-drvstep st (ht/drvstep-ops t1) t (ht/DevOk (ht/DvInt (len rsp)) 0))
                   (ht/make-drvstep st (ht/drvstep-ops t1) t (ht/DevErrIndeterminate "ERR_DEV_FAULT" (len rsp)))))
                (err-out (ht/make-drvstep st (ht/drvstep-ops t1) t err-out))))))
         (t (ht/drv-finish st (ht/DevErrIndeterminate "ERR_STATE" ph))))))
 
-  ;; Step the TPM buffer retirement transducer (CRB zero+verify or TIS drain+replacement).
-  (def tpm-retire-buffers-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
-    (let ((ph (ht/drvstate-phase st)))
-      (cond ((fx= ph -1) (ht/drv-finish st (ht/DevErrClean "ERR_ARG" 0)))
-            ((fx= ph -2) (ht/drv-finish st (ht/DevErrClean "ERR_NOSYS" 0)))
-            ((and (fx>= ph 10) (fx<= ph 19)) (retire-crb-step st ev))
-            ((and (fx>= ph 20) (fx<= ph 22)) (retire-tis-step st ev))
-            (t (ht/drv-finish st (ht/DevErrIndeterminate "ERR_STATE" ph))))))
+  ;; Step an opaque TpmRetireOp; mints an unforgeable TpmRetireReceipt inside op ONLY on genuine terminal Ok.
+  (def tpm-retire-step ((op TpmRetireOp) (ev ht/DevEvent)) -> (pair TpmRetireOp ht/DrvStep)
+    (let* ((st (tpmretireop-st op)) (ph (ht/drvstate-phase st)) (k (tpmretireop-if-kind op)))
+      (if (tpmretireop-done op)
+        (cons op (ht/drv-finish st (ht/DevErrIndeterminate "ERR_STATE" ph)))
+        (let* ((step (cond ((fx= ph -1) (ht/drv-finish st (ht/DevErrClean "ERR_ARG" 0)))
+                           ((fx= ph -2) (ht/drv-finish st (ht/DevErrClean "ERR_NOSYS" 0)))
+                           ((and (fx>= ph 10) (fx<= ph 23)) (retire-crb-step st ev))
+                           ((and (fx>= ph 30) (fx<= ph 32)) (retire-tis-step st ev))
+                           (t (ht/drv-finish st (ht/DevErrIndeterminate "ERR_STATE" ph)))))
+               (done (ht/drvstep-done step))
+               (rcpt (if (not done) (res/None)
+                       (match (ht/drvstep-out step)
+                         ((ht/DevOk (ht/DvInt tot) d)
+                          (if (and (fx= d 0) (fx>= tot (tpm/TPM-HDR-BYTES))
+                                   (or (and (fx= k (tpm/TPM-IF-CRB)) (fx= ph 23))
+                                       (and (fx= k (tpm/TPM-IF-TIS)) (fx= ph 32))))
+                            (res/Some (make-tpmretirereceipt t k tot (tpmretireop-cfg-sig op)))
+                            (res/None)))
+                         (_ (res/None))))))
+          (cons (make-tpmretireop k (tpmretireop-win op) (tpmretireop-cfg-sig op) (ht/drvstep-state step) done rcpt) step)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Stage-1 Scrub-and-Enter Enforcement & Page Zeroization (SPINE-9(m))
@@ -453,12 +460,11 @@
 
   ;; True iff every 4 KiB page across all ranges in rs is present in pages.
   (def- ranges-covered-p ((pages (map i64 str)) (rs (list MemRange))) -> bool
-    (if (null rs) t
-      (and (range-covered-p pages (memrange-lo (car rs)) (memrange-hi (car rs)))
-           (ranges-covered-p pages (cdr rs)))))
+    (if (null rs) t (and (range-covered-p pages (memrange-lo (car rs)) (memrange-hi (car rs))) (ranges-covered-p pages (cdr rs)))))
 
-  ;; Verify live locks (stage1-verify-locks), opaque TpmRetireReceipt, SPINE-9(m) invariants, full
-  ;; 4 KiB page-map validity/coverage, and execute deterministic page zeroization over pages.
+  ;; Verify live locks (stage1-verify-locks), unforgeable TpmRetireReceipt, SPINE-9(m) invariants, and
+  ;; 4 KiB validity/coverage of the caller-supplied physical page map, zeroing every writable and
+  ;; conventional-RAM page outside the allowlist in scrubbed-pages (hardware scrub/entry is D4d leaf).
   (def stage1-scrub-and-enter ((p Stage1Plan) (bank otp/OtpBank) (phenable-rsp str) (has-tpm bool)
                                (rcpt TpmRetireReceipt) (pages (map i64 str))) -> (res/Result ScrubResult str)
     (let ((arch (stage1plan-arch p)) (al (stage1plan-allowlist p))
@@ -472,22 +478,15 @@
                  (or (not (tpmretirereceipt-retired rcpt))
                      (and (not (fx= (tpmretirereceipt-if-kind rcpt) (tpm/TPM-IF-CRB)))
                           (not (fx= (tpmretirereceipt-if-kind rcpt) (tpm/TPM-IF-TIS))))
-                     (fx< (tpmretirereceipt-verified-bytes rcpt) (tpm/TPM-HDR-BYTES))))
-            (res/Err "ERR_STATE"))
+                     (fx< (tpmretirereceipt-verified-bytes rcpt) (tpm/TPM-HDR-BYTES)))) (res/Err "ERR_STATE"))
            ((or (not (stage1plan-irqs-masked p)) (not (stage1plan-boot-cpu-only p))
-                (not (stage1plan-dma-quiesced p)) (not (stage1plan-secret-page-separate p)))
-            (res/Err "ERR_STATE"))
-           ((or (fx< (stage1plan-handoff-bytes p) 1) (fx> (stage1plan-handoff-bytes p) (BOOT-HANDOFF-MAX-BYTES)))
-            (res/Err "ERR_ARG"))
-           ((or (null al) (null wr) (not (ranges-ok-p al)) (not (ranges-ok-p wr)) (not (ranges-ok-p ram)))
-            (res/Err "ERR_ARG"))
+                (not (stage1plan-dma-quiesced p)) (not (stage1plan-secret-page-separate p))) (res/Err "ERR_STATE"))
+           ((or (fx< (stage1plan-handoff-bytes p) 1) (fx> (stage1plan-handoff-bytes p) (BOOT-HANDOFF-MAX-BYTES))) (res/Err "ERR_ARG"))
+           ((or (null al) (null wr) (not (ranges-ok-p al)) (not (ranges-ok-p wr)) (not (ranges-ok-p ram))) (res/Err "ERR_ARG"))
            ((lists-overlap-p wr al) (res/Err "ERR_STATE"))
-           ((not (addr-in-ranges-p (stage1plan-entry-addr p) al)) (res/Err "ERR_ARG"))
-           ((not (pages-valid-p pages (map-keys pages))) (res/Err "ERR_ARG"))
+           ((or (not (addr-in-ranges-p (stage1plan-entry-addr p) al)) (not (pages-valid-p pages (map-keys pages)))) (res/Err "ERR_ARG"))
            (t (let* ((scrub-ram (or (not (stage1plan-vendor-handoff p)) (stage1plan-ran-reset-phase12 p)))
-                     (ram-scrub (if scrub-ram (subtract-ranges ram al) nil))
-                     (all-scrub (append wr ram-scrub)))
-                (if (not (ranges-covered-p pages all-scrub))
-                  (res/Err "ERR_ARG")
+                     (ram-scrub (if scrub-ram (subtract-ranges ram al) nil)) (all-scrub (append wr ram-scrub)))
+                (if (not (ranges-covered-p pages all-scrub)) (res/Err "ERR_ARG")
                   (res/Ok (make-scrubresult wr scrub-ram ram-scrub (reg-mask-for p)
                                             (stage1plan-entry-addr p) (stage1-apply-scrub pages all-scrub))))))))))))

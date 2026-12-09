@@ -30,7 +30,7 @@
     ;; TPM 2.0 header/property constants and helpers
     TPM-ST-NO-SESSIONS TPM-ST-SESSIONS TPM-CC-GET-CAPABILITY TPM-CAP-TPM-PROPERTIES TPM-PT-STARTUP-CLEAR
     tpm-rsp-parse-hdr tpm-cmd-get-startup-clear tpm-startup-clear-phenable-zero-p
-    tpm-tis-benign-cmd-p tpm-tis-benign-rsp-ok-p tpm-tis-benign-rsp-cc-ok-p
+    tpm-tis-benign-cmd-p tpm-tis-benign-max-rsp tpm-tis-benign-rsp-ok-p tpm-tis-benign-rsp-cc-ok-p
     ;; CRB extent bounds and pinning (CrbExtents constructor is private to tpm-crb-pin-extents)
     CrbBoardBounds make-crbboardbounds crbboardbounds-p crbboardbounds-win-base crbboardbounds-win-len
     crbboardbounds-pin-cmd-lo crbboardbounds-pin-cmd-hi crbboardbounds-pin-rsp-lo crbboardbounds-pin-rsp-hi
@@ -183,8 +183,8 @@
   (def TPM-CC-GET-CAPABILITY () -> i64 378)
   ;; TPM_CAP_TPM_PROPERTIES (6).
   (def TPM-CAP-TPM-PROPERTIES () -> i64 6)
-  ;; TPM_PT_STARTUP_CLEAR (0x00000105).
-  (def TPM-PT-STARTUP-CLEAR () -> i64 261)
+  ;; TPM_PT_STARTUP_CLEAR (0x00000201 = PT_VAR + 1, TCG TPM 2.0 Part 2 Table 23).
+  (def TPM-PT-STARTUP-CLEAR () -> i64 513)
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Byte Helpers, Bounded Poll Helper, and Startup-Clear Verification
@@ -206,11 +206,8 @@
 
   ;; Encode unsigned 32-bit big-endian integer as 4-byte string.
   (def- u32-be ((v i64)) -> str
-    (bytes-concat
-      (list (bytes-byte (fxand (fxshr v 24) 255))
-            (bytes-byte (fxand (fxshr v 16) 255))
-            (bytes-byte (fxand (fxshr v 8) 255))
-            (bytes-byte (fxand v 255)))))
+    (bytes-concat (list (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
+                        (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255)))))
 
   ;; Final transducer step with cleanup ops and outcome out.
   (def- fin-ops ((st ht/DrvState) (ops (list ht/BusOp)) (out ht/DevOutcome)) -> ht/DrvStep
@@ -219,11 +216,7 @@
   ;; Compute bounded poll delay quantum (1..DELAY-US-MAX) for total budget tot and remaining rem.
   (def- poll-step-us ((tot i64) (rem i64)) -> i64
     (let* ((q (fxshr tot 4))
-           (s
-             (cond
-               ((fx< q 1000) 1000)
-               ((fx> q (ht/DELAY-US-MAX)) (ht/DELAY-US-MAX))
-               (t q))))
+           (s (cond ((fx< q 1000) 1000) ((fx> q (ht/DELAY-US-MAX)) (ht/DELAY-US-MAX)) (t q))))
       (if (fx< rem s) rem s)))
 
   ;; Re-poll register (off, width, tg) using cumulative elapsed-us at ws[ei] against budget-us.
@@ -250,19 +243,34 @@
           (res/Err "ERR_CORRUPT")
           (res/Ok (vec hk psz rc))))))
 
-  ;; True iff cmd is an approved non-session benign TPM 2.0 command (GetCapability, GetTestResult, TestParms).
+  ;; True iff cmd is an approved non-session benign TPM 2.0 command (GetCapability(TPM_PROPERTIES),
+  ;; GetTestResult, or TestParms) with valid capability selector and positive bounded property count.
   (def tpm-tis-benign-cmd-p ((cmd str)) -> bool
     (match (tpm-rsp-parse-hdr cmd)
       ((res/Err _) nil)
       ((res/Ok h)
        (and (fx= (at h 0) (TPM-ST-NO-SESSIONS))
             (fx= (at h 1) (len cmd))
-            (or (and (fx= (at h 2) (TPM-CC-GET-CAPABILITY)) (fx= (len cmd) 22))
+            (or (and (fx= (at h 2) (TPM-CC-GET-CAPABILITY)) (fx= (len cmd) 22)
+                     (fx= (rd-u32-be cmd 10) (TPM-CAP-TPM-PROPERTIES))
+                     (fx>= (rd-u32-be cmd 18) 1) (fx<= (rd-u32-be cmd 18) 509))
                 (and (fx= (at h 2) 380) (fx= (len cmd) 10))
                 (and (fx= (at h 2) 394) (fx>= (len cmd) 12)))))))
 
-  ;; Validate a benign TIS response body against expected command code cc and capability qcap.
-  (def tpm-tis-benign-rsp-cc-ok-p ((cc i64) (qcap i64) (rsp str)) -> bool
+  ;; Maximum conforming response byte length producible by benign command cmd (0 if not benign).
+  (def tpm-tis-benign-max-rsp ((cmd str)) -> i64
+    (if (not (tpm-tis-benign-cmd-p cmd)) 0
+      (let ((cc (rd-u32-be cmd 6)))
+        (cond
+          ((fx= cc (TPM-CC-GET-CAPABILITY))
+           (let ((m (fx+ 19 (fx* (rd-u32-be cmd 18) 8))))
+             (if (fx> m (TPM-MAX-BUF-BYTES)) (TPM-MAX-BUF-BYTES) m)))
+          ((fx= cc 380) (TPM-MAX-BUF-BYTES))
+          ((fx= cc 394) (TPM-HDR-BYTES))
+          (t 0)))))
+
+  ;; Validate a benign TIS response body against command code cc, capability qcap, and max count qcnt.
+  (def tpm-tis-benign-rsp-cc-ok-p ((cc i64) (qcap i64) (qcnt i64) (rsp str)) -> bool
     (match (tpm-rsp-parse-hdr rsp)
       ((res/Err _) nil)
       ((res/Ok h)
@@ -270,10 +278,10 @@
          (and (fx= (at h 0) (TPM-ST-NO-SESSIONS)) (fx= (at h 1) rlen) (fx= (at h 2) 0)
               (cond
                 ((fx= cc (TPM-CC-GET-CAPABILITY))
-                 (and (fx>= rlen 19)
+                 (and (fx= qcap (TPM-CAP-TPM-PROPERTIES)) (fx>= rlen 19)
                       (let ((more (byte rsp 10)) (rcap (rd-u32-be rsp 11)) (cnt (rd-u32-be rsp 15)))
                         (and (or (fx= more 0) (fx= more 1)) (fx= rcap qcap)
-                             (if (fx= qcap (TPM-CAP-TPM-PROPERTIES)) (fx= rlen (fx+ 19 (fx* cnt 8))) t)))))
+                             (fx>= cnt 1) (fx<= cnt qcnt) (fx= rlen (fx+ 19 (fx* cnt 8)))))))
                 ((fx= cc 380)
                  (and (fx>= rlen 16)
                       (let ((dsz (rd-u16-be rsp 10)))
@@ -284,37 +292,28 @@
   ;; Strictly validate the response body for an approved benign TIS replacement command.
   (def tpm-tis-benign-rsp-ok-p ((cmd str) (rsp str)) -> bool
     (if (not (tpm-tis-benign-cmd-p cmd)) nil
-      (tpm-tis-benign-rsp-cc-ok-p (rd-u32-be cmd 6) (if (fx>= (len cmd) 14) (rd-u32-be cmd 10) 0) rsp)))
+      (tpm-tis-benign-rsp-cc-ok-p (rd-u32-be cmd 6)
+                                  (if (fx>= (len cmd) 14) (rd-u32-be cmd 10) 0)
+                                  (if (fx>= (len cmd) 22) (rd-u32-be cmd 18) 0) rsp)))
 
   ;; Build the 22-byte TPM2_GetCapability(TPM_CAP_TPM_PROPERTIES, TPM_PT_STARTUP_CLEAR, 1) command.
   (def tpm-cmd-get-startup-clear () -> str
-    (bytes-concat
-      (list (u16-be (TPM-ST-NO-SESSIONS))
-            (u32-be 22)
-            (u32-be (TPM-CC-GET-CAPABILITY))
-            (u32-be (TPM-CAP-TPM-PROPERTIES))
-            (u32-be (TPM-PT-STARTUP-CLEAR))
-            (u32-be 1))))
+    (bytes-concat (list (u16-be (TPM-ST-NO-SESSIONS)) (u32-be 22) (u32-be (TPM-CC-GET-CAPABILITY))
+                        (u32-be (TPM-CAP-TPM-PROPERTIES)) (u32-be (TPM-PT-STARTUP-CLEAR)) (u32-be 1))))
 
   ;; Strictly verify a 27-byte TPM2_GetCapability(TPM_CAP_TPM_PROPERTIES, TPM_PT_STARTUP_CLEAR)
   ;; response: tag == 0x8001, paramSize == 27, rc == 0, moreData in {0,1}, cap == 6, count == 1,
-  ;; property == TPM_PT_STARTUP_CLEAR, and phEnable (bit 0) == 0.
+  ;; property == TPM_PT_STARTUP_CLEAR (0x201), and phEnable (bit 0) == 0.
   (def tpm-startup-clear-phenable-zero-p ((rsp str)) -> bool
-    (if (not (fx= (len rsp) 27))
-      nil
+    (if (not (fx= (len rsp) 27)) nil
       (match (tpm-rsp-parse-hdr rsp)
         ((res/Err _) nil)
         ((res/Ok h)
          (let ((more (byte rsp 10)) (cap (rd-u32-be rsp 11)) (cnt (rd-u32-be rsp 15))
                (prop (rd-u32-be rsp 19)) (val (rd-u32-be rsp 23)))
-           (and (fx= (at h 0) (TPM-ST-NO-SESSIONS))
-                (fx= (at h 1) 27)
-                (fx= (at h 2) 0)
-                (or (fx= more 0) (fx= more 1))
-                (fx= cap (TPM-CAP-TPM-PROPERTIES))
-                (fx= cnt 1)
-                (fx= prop (TPM-PT-STARTUP-CLEAR))
-                (fx= (fxand val 1) 0)))))))
+           (and (fx= (at h 0) (TPM-ST-NO-SESSIONS)) (fx= (at h 1) 27) (fx= (at h 2) 0)
+                (or (fx= more 0) (fx= more 1)) (fx= cap (TPM-CAP-TPM-PROPERTIES))
+                (fx= cnt 1) (fx= prop (TPM-PT-STARTUP-CLEAR)) (fx= (fxand val 1) 0)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. CRB Extent Bounds and Pinning (Section 5.5)
@@ -396,11 +395,10 @@
 
   ;; Encode unsigned 64-bit little-endian integer as 8 bytes.
   (def- u64-le ((v i64)) -> str
-    (bytes-concat
-      (list (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))
-            (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 24) 255))
-            (bytes-byte (fxand (fxshr v 32) 255)) (bytes-byte (fxand (fxshr v 40) 255))
-            (bytes-byte (fxand (fxshr v 48) 255)) (bytes-byte (fxand (fxshr v 56) 255)))))
+    (bytes-concat (list (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))
+                        (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 24) 255))
+                        (bytes-byte (fxand (fxshr v 32) 255)) (bytes-byte (fxand (fxshr v 40) 255))
+                        (bytes-byte (fxand (fxshr v 48) 255)) (bytes-byte (fxand (fxshr v 56) 255)))))
 
   ;; Step the CRB extent-discovery transducer; completes with DevOk (DvBytes 32B) or DevErrClean/Indeterminate.
   (def tpm-crb-probe-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
@@ -414,29 +412,17 @@
              (ht/drv-finish st (ht/DevErrIndeterminate "ERR_STATE" ph))))
           ((ht/EvRead tg lo hi)
            (cond
-             ((and (fx= ph 2) (fx= tg 10))
-              (ht/drv-continue (ht/make-drvstate 3 (vec-set ws 7 lo) "")
-                               (list (ht/MmioRd w (CRB-CTRL-CMD-LADDR) 4 11))))
-             ((and (fx= ph 3) (fx= tg 11))
-              (ht/drv-continue (ht/make-drvstate 4 (vec-set ws 8 lo) "")
-                               (list (ht/MmioRd w (CRB-CTRL-CMD-HADDR) 4 12))))
-             ((and (fx= ph 4) (fx= tg 12))
-              (ht/drv-continue (ht/make-drvstate 5 (vec-set ws 9 lo) "")
-                               (list (ht/MmioRd w (CRB-CTRL-RSP-SIZE) 4 13))))
-             ((and (fx= ph 5) (fx= tg 13))
-              (ht/drv-continue (ht/make-drvstate 6 (vec-set ws 10 lo) "")
-                               (list (ht/MmioRd w (CRB-CTRL-RSP-ADDR) 8 14))))
+             ((and (fx= ph 2) (fx= tg 10)) (ht/drv-continue (ht/make-drvstate 3 (vec-set ws 7 lo) "") (list (ht/MmioRd w (CRB-CTRL-CMD-LADDR) 4 11))))
+             ((and (fx= ph 3) (fx= tg 11)) (ht/drv-continue (ht/make-drvstate 4 (vec-set ws 8 lo) "") (list (ht/MmioRd w (CRB-CTRL-CMD-HADDR) 4 12))))
+             ((and (fx= ph 4) (fx= tg 12)) (ht/drv-continue (ht/make-drvstate 5 (vec-set ws 9 lo) "") (list (ht/MmioRd w (CRB-CTRL-RSP-SIZE) 4 13))))
+             ((and (fx= ph 5) (fx= tg 13)) (ht/drv-continue (ht/make-drvstate 6 (vec-set ws 10 lo) "") (list (ht/MmioRd w (CRB-CTRL-RSP-ADDR) 8 14))))
              ((and (fx= ph 6) (fx= tg 14))
               (let ((b (make-crbboardbounds (at ws 1) (at ws 2) (at ws 3) (at ws 4) (at ws 5) (at ws 6))))
                 (match (tpm-crb-pin-extents b (at ws 8) (at ws 9) (at ws 7) lo hi (at ws 10))
                   ((res/Err code) (ht/drv-finish st (ht/DevErrClean code 0)))
                   ((res/Ok ex)
-                   (ht/drv-finish st
-                     (ht/DevOk (ht/DvBytes (bytes-concat (list (u64-le (crbextents-cmd-off ex))
-                                                               (u64-le (crbextents-cmd-size ex))
-                                                               (u64-le (crbextents-rsp-off ex))
-                                                               (u64-le (crbextents-rsp-size ex)))))
-                               0))))))
+                   (ht/drv-finish st (ht/DevOk (ht/DvBytes (bytes-concat (list (u64-le (crbextents-cmd-off ex)) (u64-le (crbextents-cmd-size ex))
+                                                                               (u64-le (crbextents-rsp-off ex)) (u64-le (crbextents-rsp-size ex))))) 0))))))
              (t (ht/drv-finish st (ht/DevErrIndeterminate "ERR_STATE" ph)))))
           ((ht/EvTimeout _) (ht/drv-finish st (ht/DevErrIndeterminate "ERR_DEV_TIMEOUT" ph)))
           ((ht/EvFault c) (ht/drv-finish st (ht/DevErrIndeterminate "ERR_DEV_FAULT" c)))
@@ -496,43 +482,34 @@
                               (append wops (list (ht/MmioRd w (TIS-STS-0) 4 next-tg)
                                                  (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-C-US))))))))))
 
+  ;; Continue TIS receive: read next FIFO byte if burst credit brem > 0, else poll STS in phase 7.
+  (def- tis-rx-next ((ws (vec i64)) (w i64) (brem i64) (buf str)) -> ht/DrvStep
+    (if (fx> brem 0)
+      (ht/drv-continue (ht/make-drvstate 8 (vec-set ws 5 brem) buf) (list (ht/MmioRd w (TIS-DATA-FIFO-0) 1 8)))
+      (ht/drv-continue (ht/make-drvstate 7 (tis-clr-el (vec-set ws 5 0)) buf)
+                       (list (ht/MmioRd w (TIS-STS-0) 4 7) (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-A-US))))))
+
   ;; Handle TIS read-phase step after receiving one FIFO byte b.
   (def- tis-on-rx-byte ((st ht/DrvState) (b i64)) -> ht/DrvStep
     (let* ((ws (ht/drvstate-words st)) (w (at ws 0)) (max-rsp (at ws 1))
            (brem (fx- (at ws 5) 1)) (exp (at ws 6))
            (buf (cat (ht/drvstate-bytes st) (bytes-byte (fxand b 255)))) (blen (len buf)))
       (cond
-        ((fx< blen (TPM-HDR-BYTES))
-         (if (fx> brem 0)
-           (ht/drv-continue (ht/make-drvstate 8 (vec-set ws 5 brem) buf)
-                            (list (ht/MmioRd w (TIS-DATA-FIFO-0) 1 8)))
-           (ht/drv-continue (ht/make-drvstate 7 (tis-clr-el (vec-set ws 5 0)) buf)
-                            (list (ht/MmioRd w (TIS-STS-0) 4 7) (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-A-US))))))
+        ((fx< blen (TPM-HDR-BYTES)) (tis-rx-next ws w brem buf))
         ((fx= blen (TPM-HDR-BYTES))
          (match (tpm-rsp-parse-hdr buf)
            ((res/Err code) (fin-ops st (tis-rel-ops w) (ht/DevErrIndeterminate code 0)))
            ((res/Ok h)
-             (let ((psz (at h 1)) (rc (at h 2)))
-               (if (or (fx< psz (TPM-HDR-BYTES)) (fx> psz max-rsp))
-                 (fin-ops st (tis-rel-ops w) (ht/DevErrIndeterminate "ERR_CORRUPT" psz))
-                 (let ((ws2 (tis-clr-el (vec-set (vec-set (vec-set ws 5 brem) 6 psz) 7 rc))))
-                   (cond
-                     ((fx= psz (TPM-HDR-BYTES))
-                      (ht/drv-continue (ht/make-drvstate 9 ws2 buf)
-                                       (list (ht/MmioRd w (TIS-STS-0) 4 9)
-                                             (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-C-US)))))
-                     ((fx> brem 0)
-                      (ht/drv-continue (ht/make-drvstate 8 ws2 buf)
-                                       (list (ht/MmioRd w (TIS-DATA-FIFO-0) 1 8))))
-                     (t (ht/drv-continue (ht/make-drvstate 7 ws2 buf)
-                                         (list (ht/MmioRd w (TIS-STS-0) 4 7)
-                                               (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-A-US))))))))))))
-        ((fx< blen exp)
-         (if (fx> brem 0)
-           (ht/drv-continue (ht/make-drvstate 8 (vec-set ws 5 brem) buf)
-                            (list (ht/MmioRd w (TIS-DATA-FIFO-0) 1 8)))
-           (ht/drv-continue (ht/make-drvstate 7 (tis-clr-el (vec-set ws 5 0)) buf)
-                            (list (ht/MmioRd w (TIS-STS-0) 4 7) (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-A-US))))))
+            (let ((psz (at h 1)) (rc (at h 2)))
+              (if (or (fx< psz (TPM-HDR-BYTES)) (fx> psz max-rsp))
+                (fin-ops st (tis-rel-ops w) (ht/DevErrIndeterminate "ERR_CORRUPT" psz))
+                (let ((ws2 (tis-clr-el (vec-set (vec-set (vec-set ws 5 brem) 6 psz) 7 rc))))
+                  (if (fx= psz (TPM-HDR-BYTES))
+                    (ht/drv-continue (ht/make-drvstate 9 ws2 buf)
+                                     (list (ht/MmioRd w (TIS-STS-0) 4 9)
+                                           (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-C-US))))
+                    (tis-rx-next ws2 w brem buf))))))))
+        ((fx< blen exp) (tis-rx-next ws w brem buf))
         (t (ht/drv-continue (ht/make-drvstate 9 (tis-clr-el (vec-set ws 5 brem)) buf)
                             (list (ht/MmioRd w (TIS-STS-0) 4 9)
                                   (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-C-US))))))))
@@ -593,8 +570,15 @@
                (if (fx> bc 0)
                  (ht/drv-continue (ht/make-drvstate 8 (tis-clr-el (vec-set ws 5 bc)) (ht/drvstate-bytes st))
                                   (list (ht/MmioRd w (TIS-DATA-FIFO-0) 1 8)))
-                 (repoll-reg st 9 (TPM-TIMEOUT-A-US) (TIS-STS-0) 4 7 rel)))
+                 (repoll-reg (ht/drvstate-with-phase st 71) 9 (TPM-TIMEOUT-A-US) (TIS-STS-0) 4 71 rel)))
              (repoll-reg st 8 bgt (TIS-STS-0) 4 7 rel))))
+        ((and (fx= ph 71) (fx= tg 71))
+         (if (and (fx= (fxand lo (fxor (TIS-STS-VALID) (TIS-STS-DATA-AVAIL)))
+                       (fxor (TIS-STS-VALID) (TIS-STS-DATA-AVAIL)))
+                  (fx> (tis-burst-count lo) 0))
+           (ht/drv-continue (ht/make-drvstate 8 (tis-clr-el (vec-set ws 5 (tis-burst-count lo))) (ht/drvstate-bytes st))
+                            (list (ht/MmioRd w (TIS-DATA-FIFO-0) 1 8)))
+           (repoll-reg st 9 (TPM-TIMEOUT-A-US) (TIS-STS-0) 4 71 rel)))
         ((and (fx= ph 8) (fx= tg 8)) (tis-on-rx-byte st lo))
         ((and (fx= ph 9) (fx= tg 9))
          (cond
@@ -650,12 +634,12 @@
                                  (list (ht/MmioRd w (TIS-STS-0) 4 21)
                                        (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-C-US))))
                 (repoll-reg st 3 (TPM-TIMEOUT-A-US) (TIS-ACCESS-0) 1 20 rel)))
-             ((and (fx= ph 3) (fx= tg 21))
+             ((and (fx= ph 3) (or (fx= tg 21) (fx= tg 23)))
               (cond
                 ((fx= (fxand lo (TIS-STS-VALID)) 0) (repoll-reg st 3 (TPM-TIMEOUT-C-US) (TIS-STS-0) 4 21 rel))
                 ((fx= (fxand lo (TIS-STS-DATA-AVAIL)) 0) (fin-ops st rel (ht/DevOk (ht/DvInt (at ws 2)) 0)))
                 ((fx>= (at ws 2) (at ws 1)) (fin-ops st rel (ht/DevErrIndeterminate "ERR_DEV_FAULT" (at ws 2))))
-                ((fx<= (tis-burst-count lo) 0) (repoll-reg st 4 (TPM-TIMEOUT-A-US) (TIS-STS-0) 4 21 rel))
+                ((fx<= (tis-burst-count lo) 0) (repoll-reg st 4 (TPM-TIMEOUT-A-US) (TIS-STS-0) 4 23 rel))
                 (t (ht/drv-continue (ht/make-drvstate 4 (vec-set (vec-set ws 3 0) 4 0) "")
                                     (list (ht/MmioRd w (TIS-DATA-FIFO-0) 1 22))))))
              ((and (fx= ph 4) (fx= tg 22))
@@ -802,10 +786,16 @@
            (repoll-reg st 10 (TPM-TIMEOUT-A-US) (CRB-LOC-STATE) 4 31 (crb-idle-ops w))))
         ((and (fx= ph 3) (fx= tg 32))
          (if (fx= (fxand lo (CRB-REQ-CMD-READY)) 0)
+           (ht/drv-continue (ht/make-drvstate 34 (vec-set ws 10 0) (ht/drvstate-bytes st))
+                            (list (ht/MmioRd w (CRB-CTRL-STS) 4 30)
+                                  (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-D-US))))
+           (repoll-reg st 10 (TPM-TIMEOUT-C-US) (CRB-CTRL-REQ) 4 32 (crb-idle-ops w))))
+        ((and (fx= ph 34) (fx= tg 30))
+         (if (fx= (fxand lo (fxor (CRB-STS-ERROR) (CRB-STS-IDLE))) 0)
            (ht/drv-continue (ht/make-drvstate 35 (vec-set ws 10 0) (ht/drvstate-bytes st))
                             (list (ht/MmioRd w (CRB-CTRL-START) 4 35)
                                   (ht/WaitEvent (ht/WAIT-POLL) (TPM-TIMEOUT-D-US))))
-           (repoll-reg st 10 (TPM-TIMEOUT-C-US) (CRB-CTRL-REQ) 4 32 (crb-idle-ops w))))
+           (crb-enter-idle st 2 "")))
         ((and (fx= ph 35) (fx= tg 35))
          (if (not (fx= (fxand lo (CRB-START-BIT)) 0))
            (crb-enter-idle st 4 "")
