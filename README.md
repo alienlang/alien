@@ -384,7 +384,7 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
   - **0.46 ms** incremental edits even at **25,000 LOC** (**186.5x** faster than cold) with automatic state migration
   - One pure `--strict-types --caps none` codebase across iOS UIKit, Android Views, and Web/PWA (`wasm32`) with zero JS bridge
   - 120 Hz animations, flexbox wrap/RTL & variable-height 10K `LazyList`, swipe/sheet/pull primitives, 3-platform embedded `AlienDB Mobile` (`ADML v1` + HLC LWW sync + BM25 search via `touch.bridge.db.v1`), all-pillar `AlienPic Studio` (`ml_mobile` Llama-3.2/Qwen3 BPE + `audio_rt` feedback DSP, `0 B` core bloat), CLI `doctor`/`bench`/`replay`/`a11y-lint --strict`, and live DevTools with deterministic gesture replay
-  - **300** public (**308** total) zero-sorry Lean 4 proofs ([Architecture & Guide](docs/TOUCH.md), [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
+  - **325** public (**335** total) zero-sorry Lean 4 proofs ([Architecture & Guide](docs/TOUCH.md), [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
 
 ![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](docs/assets/touch-iteration-combined.gif)
 
