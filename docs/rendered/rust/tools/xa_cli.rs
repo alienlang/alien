@@ -386,6 +386,8 @@ fn xac_check_only_conflict_err(opts: XacOpts) -> Val {
         "--check-only cannot be combined with --acr"
     } else if al_truthy(&(opts.get("lib"))) {
         "--check-only cannot be combined with --lib"
+    } else if al_truthy(&(opts.get("strict-c-abi"))) {
+        "--check-only cannot be combined with --strict-c-abi"
     } else if (!opts.get("assemble").is_none()) {
         "--check-only cannot be combined with --assemble"
     } else {
@@ -921,7 +923,7 @@ pub fn xac_acr_conflict_err(opts: XacOpts) -> Val {
             (!opts.get("sdk-version").is_none()))) {
         cons(
             "compile",
-            concat("--acr on ", opts.get("target"), " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size,", " --strict-types and -O2")
+            concat("--acr on ", opts.get("target"), " supports --file, --lib, --lib-prefix, --emit-header, --emit-modulemap, --gc-size,", " --strict-types, --strict-c-abi and -O2")
         )
     } else if (al_truthy(&(xac_acr_obj_target_p(opts))) && al_truthy(&(opts.get("no-typecheck")))) {
         cons("compile", concat("--acr on ", opts.get("target"), " does not support --no-typecheck"))
@@ -1114,6 +1116,8 @@ pub fn xac_first_mt_flag(opts: XacOpts) -> Val {
         "--link-staticlib"
     } else if al_truthy(&(opts.get("lib"))) {
         "--lib"
+    } else if al_truthy(&(opts.get("strict-c-abi"))) {
+        "--strict-c-abi"
     } else if (!opts.get("lib-prefix").is_none()) {
         "--lib-prefix"
     } else if (!opts.get("emit-header").is_none()) {
@@ -1288,6 +1292,8 @@ pub fn xac_mt_conflict_err(opts: XacOpts) -> Val {
         cons("cli", "--lib-prefix requires --lib (or --link-shared/--link-staticlib, or an iOS target)")
     } else if ((!opts.get("emit-header").is_none()) && (!al_truthy(&(xac_obj_mode_p(opts))))) {
         cons("cli", "--emit-header requires --out-obj, --link-exe, --link-shared, or --link-staticlib")
+    } else if (al_truthy(&(opts.get("strict-c-abi"))) && (!al_truthy(&(xac_obj_mode_p(opts))))) {
+        cons("cli", "--strict-c-abi requires --out-obj, --link-exe, --link-shared, or --link-staticlib")
     } else if (((!opts.get("link-libs-rev").is_none()) || (!opts.get("link-dirs-rev").is_none())) &&
         opts.get("link-exe").is_none() &&
         opts.get("link-shared").is_none()) {

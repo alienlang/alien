@@ -47374,9 +47374,15 @@
 (def xa-ffi-mk-extern (alien-name c-sym params-typed ret-type)
   (list 'extern-c alien-name c-sym params-typed ret-type))
 
-;; Construct a normalized export-c declaration record: (export-c c-sym alien-fn params-typed ret-type).
+;; Construct a normalized export-c declaration record: (export-c c-sym alien-fn params-typed ret-type [on-error]).
 (def xa-ffi-mk-export (c-sym alien-fn params-typed ret-type)
   (list 'export-c c-sym alien-fn params-typed ret-type))
+
+;; Construct a normalized export-c declaration record with an optional non-zero integer error sentinel at slot 5.
+(def xa-ffi-mk-export-err (c-sym alien-fn params-typed ret-type on-error)
+  (if (or (null on-error) (equal on-error 0))
+    (list 'export-c c-sym alien-fn params-typed ret-type)
+    (list 'export-c c-sym alien-fn params-typed ret-type on-error)))
 
 ;; Return the Alien-side binding name of an extern-c declaration.
 (def xa-ffi-ext-alien-name (d) (nth 1 d))
@@ -47395,6 +47401,10 @@
 (def xa-ffi-exp-params (d) (nth 3 d))
 ;; Return the FFI return type string of an export-c declaration.
 (def xa-ffi-exp-ret (d) (nth 4 d))
+;; Return the compile-time integer error sentinel of an export-c declaration (default 0).
+(def xa-ffi-exp-on-error (d)
+  (let ((t5 (cdr (cdr (cdr (cdr (cdr d)))))))
+    (if (pairp t5) (car t5) 0)))
 
 ;; Check whether an ASCII byte code is a valid C identifier leading character (`A-Z`, `a-z`, `_`).
 (def xa-ffi-c-ident-start-p (c)
@@ -47678,40 +47688,75 @@
              (t
               (xa-ffi-mk-extern (str aname-sym) c-sym params rty)))))))))
 
-;; Parse and validate a top-level `(export-c "c_sym" alien-fn ((p0 ty0) ...) -> ret-ty)` form.
+;; Return true when FFI return type `rty` supports a custom integer/pointer `:on-error` sentinel.
+(def xa-ffi-on-error-ret-valid-p (rty)
+  (and (stringp rty)
+       (or (equal rty "i64")
+           (equal rty "u64")
+           (equal rty "i32")
+           (equal rty "u32")
+           (equal rty "c-ptr"))))
+
+;; Return true when integer `v` fits in the exact signed or unsigned range of FFI return type `rty`.
+(def xa-ffi-on-error-in-range-p (rty v)
+  (cond
+    ((equal rty "i32") (and (>= v -2147483648) (<= v 2147483647)))
+    ((equal rty "u32") (and (>= v 0) (<= v 4294967295)))
+    ((equal rty "i64") (and (>= v -9223372036854775808) (<= v 9223372036854775807)))
+    ((or (equal rty "u64") (equal rty "c-ptr")) (and (>= v 0) (<= v 18446744073709551615)))
+    (t nil)))
+
+;; Validate the optional trailing `:on-error <const-int>` clause of an 8-element `export-c` form.
+(def xa-ffi-parse-export-on-error (form ctx rty)
+  (let ((kw (nth 6 form))
+        (val (nth 7 form)))
+    (cond
+      ((or (null (symbolp kw)) (not (equal (string-downcase (str kw)) ":on-error")))
+       (error (cat "FFI error in " (cat ctx (cat ": unknown export-c option " (cat (str kw) " (expected :on-error <const-int>)"))))))
+      ((null (xa-ffi-on-error-ret-valid-p rty))
+       (error (cat "FFI error in " (cat ctx (cat ": :on-error is only allowed on integer/pointer return types (i64, int, u64, i32, u32, c-ptr), not " rty)))))
+      ((or (null (numberp val)) (f64p val))
+       (error (cat "FFI error in " (cat ctx (cat ": :on-error value must be a compile-time integer literal, got " (str val))))))
+      ((null (xa-ffi-on-error-in-range-p rty val))
+       (error (cat "FFI error in " (cat ctx (cat ": :on-error value " (cat (str val) (cat " is out of range for return type " rty)))))))
+      (t val))))
+
+;; Parse and validate a top-level `(export-c "c_sym" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])` form.
 (def xa-ffi-parse-export (form)
-  (if (or (null (pairp form)) (not (fx= (xa-ffi-list-len form) 6)))
-    (error "FFI error: export-c requires (export-c \"c_sym\" alien-fn ((p0 ty0) ...) -> ret-ty)")
-    (let* ((c-sym (nth 1 form))
-           (afn-sym (nth 2 form))
-           (raw-ps (nth 3 form))
-           (arrow (nth 4 form))
-           (raw-ret (nth 5 form)))
-      (cond
-        ((null (xa-ffi-c-ident-p c-sym))
-         (error (cat "FFI error: export-c C symbol must be a valid C identifier: " (str c-sym))))
-        ((or (null (symbolp afn-sym)) (null afn-sym) (eq afn-sym t))
-         (error "FFI error: export-c target function must be a non-reserved symbol"))
-        ((fx< (xa-ffi-list-len raw-ps) 0)
-         (error (cat "FFI error in export-c " (cat c-sym ": parameter list must be a proper list"))))
-        ((fx> (xa-ffi-list-len raw-ps) 16)
-         (error (cat "FFI error in export-c " (cat c-sym (cat ": too many parameters (" (cat (str (xa-ffi-list-len raw-ps)) ", max 16)"))))))
-        ((or (null (symbolp arrow)) (not (equal (str arrow) "->")))
-         (error (cat "FFI error in export-c " (cat c-sym ": expected -> before return type"))))
-        ((xa-ffi-raw-c-fn-form-p raw-ret)
-         (error (cat "FFI error in export-c " (cat c-sym ": c-fn is not allowed as a return type in v2.0"))))
-        (t
-         (let* ((_ns (xa-ffi-check-c-symbol-namespace c-sym))
-                (ctx (cat "export-c " c-sym))
-                (params (xa-ffi-parse-params-loop-opts raw-ps nil nil ctx nil nil))
-                (rty (xa-ffi-type-tok raw-ret)))
-           (cond
-             ((equal rty "c-str")
-              (error (cat "FFI error in " (cat ctx ": c-str is param-only and disallowed as return type in v1"))))
-             ((null (xa-ffi-ret-type-valid-p rty))
-              (error (cat "FFI error in " (cat ctx (cat ": invalid FFI return type " (str raw-ret))))))
-             (t
-              (xa-ffi-mk-export c-sym (str afn-sym) params rty)))))))))
+  (let ((flen (if (pairp form) (xa-ffi-list-len form) -1)))
+    (if (not (or (fx= flen 6) (fx= flen 8)))
+      (error "FFI error: export-c requires (export-c \"c_sym\" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])")
+      (let* ((c-sym (nth 1 form))
+             (afn-sym (nth 2 form))
+             (raw-ps (nth 3 form))
+             (arrow (nth 4 form))
+             (raw-ret (nth 5 form)))
+        (cond
+          ((null (xa-ffi-c-ident-p c-sym))
+           (error (cat "FFI error: export-c C symbol must be a valid C identifier: " (str c-sym))))
+          ((or (null (symbolp afn-sym)) (null afn-sym) (eq afn-sym t))
+           (error "FFI error: export-c target function must be a non-reserved symbol"))
+          ((fx< (xa-ffi-list-len raw-ps) 0)
+           (error (cat "FFI error in export-c " (cat c-sym ": parameter list must be a proper list"))))
+          ((fx> (xa-ffi-list-len raw-ps) 16)
+           (error (cat "FFI error in export-c " (cat c-sym (cat ": too many parameters (" (cat (str (xa-ffi-list-len raw-ps)) ", max 16)"))))))
+          ((or (null (symbolp arrow)) (not (equal (str arrow) "->")))
+           (error (cat "FFI error in export-c " (cat c-sym ": expected -> before return type"))))
+          ((xa-ffi-raw-c-fn-form-p raw-ret)
+           (error (cat "FFI error in export-c " (cat c-sym ": c-fn is not allowed as a return type in v2.0"))))
+          (t
+           (let* ((_ns (xa-ffi-check-c-symbol-namespace c-sym))
+                  (ctx (cat "export-c " c-sym))
+                  (params (xa-ffi-parse-params-loop-opts raw-ps nil nil ctx nil nil))
+                  (rty (xa-ffi-type-tok raw-ret)))
+             (cond
+               ((equal rty "c-str")
+                (error (cat "FFI error in " (cat ctx ": c-str is param-only and disallowed as return type in v1"))))
+               ((null (xa-ffi-ret-type-valid-p rty))
+                (error (cat "FFI error in " (cat ctx (cat ": invalid FFI return type " (str raw-ret))))))
+               (t
+                (let ((on-err (if (fx= flen 8) (xa-ffi-parse-export-on-error form ctx rty) 0)))
+                  (xa-ffi-mk-export-err c-sym (str afn-sym) params rty on-err)))))))))))
 
 ;; Parse and validate a compile-time `(ffi-callback alien-fn ((p0 ty0) ...) -> ret-ty)` expression form.
 (def xa-ffi-parse-callback (form)
@@ -47899,20 +47944,75 @@
         (t
          (error (cat "FFI error: extern-c symbol collides with " (cat (str (car hit)) (cat " symbol " nsym)))))))))
 
-;; Check every `(export-c ...)` parameter type against the target Alien function's normalized and raw types.
-(def xa-ffi-check-exp-params-loop (ffi-ps norm-ps raw-ps idx csym afn)
+;; Return true when object-CLI flag `a` consumes a following value argument after `--`.
+(def xa-ffi-cli-obj-val-flag-p (a)
+  (xa-ffi-str-in-p a
+    (list "--target" "--out-obj" "--gc-size" "--lib-prefix" "--emit-header" "--emit-modulemap"
+          "--minos" "--sdk-version" "--caps" "--file" "--aln-manifest" "--wasm-min-pages" "--wasm-max-pages"
+          "--debug-comp-dir" "--debug-src" "--debug-rt" "--debug-rt-root")))
+
+;; Scan compiler argv after `--` for `--strict-c-abi`, skipping values of value-taking object flags.
+(def xa-ffi-cli-strict-c-abi-after-dd-p (argv seen-dd)
+  (if (not (pairp argv))
+    nil
+    (let ((a (car argv))
+          (rest (cdr argv)))
+      (cond
+        ((not seen-dd)
+         (xa-ffi-cli-strict-c-abi-after-dd-p rest (equal a "--")))
+        ((equal a "--strict-c-abi") t)
+        ((xa-ffi-cli-obj-val-flag-p a)
+         (if (pairp rest) (xa-ffi-cli-strict-c-abi-after-dd-p (cdr rest) t) nil))
+        (t (xa-ffi-cli-strict-c-abi-after-dd-p rest t))))))
+
+;; Return true when `--strict-c-abi` was passed after `--` in the compiler process argv (nil under Stage-0 VM).
+(def xa-ffi-cli-strict-c-abi-p () (!io !try)
+  (let ((r (xa-try (lambda () (sys-argv)))))
+    (if (and (eq (vec-ref r 0) 'ok) (pairp (vec-ref r 1)))
+      (xa-ffi-cli-strict-c-abi-after-dd-p (cdr (vec-ref r 1)) nil)
+      nil)))
+
+;; Return true when C FFI parameter type `fty` is `i64` (int64_t) targeting a narrow 61-bit Alien `i64`/`fixnum` param.
+(def xa-ffi-strict-i64-narrow-p (fty nty raw-ty)
+  (and (equal fty "i64")
+       (or (equal nty 1)
+           (let ((ratom (xa-ffi-raw-type-atom raw-ty)))
+             (or (equal ratom "i64") (equal ratom "fixnum"))))))
+
+;; Raise an actionable `--strict-c-abi` diagnostic for a narrow 61-bit Alien parameter paired with C `i64`.
+(def xa-ffi-strict-i64-err (ctx idx afn raw-ty)
+  (let* ((ratom (xa-ffi-raw-type-atom raw-ty))
+         (disp (if (or (equal ratom "i64") (equal ratom "fixnum")) ratom "i64")))
+    (error (cat "FFI error in "
+             (cat ctx
+               (cat ": --strict-c-abi rejects narrow 61-bit Alien parameter "
+                 (cat (str idx)
+                   (cat " (" (cat disp (cat ") of "
+                     (cat afn " for C i64 (int64_t); declare the Alien parameter as full 64-bit int (or narrow the C ABI type to i32/u32)")))))))))))
+
+;; Check every `(export-c ...)` parameter type against the target Alien function's normalized and raw types, enforcing
+;; `--strict-c-abi` 64-bit integer soundness when `strict-p` is non-nil.
+(def xa-ffi-check-exp-params-loop-opts (ffi-ps norm-ps raw-ps idx csym afn strict-p)
   (if (null ffi-ps)
     t
     (let* ((fty (cdr (car ffi-ps)))
            (nty (if (pairp norm-ps) (car norm-ps) 0))
            (rty (if (pairp raw-ps) (car raw-ps) nil)))
-      (if (xa-ffi-alien-type-compat-p fty nty rty nil)
-        (xa-ffi-check-exp-params-loop (cdr ffi-ps)
-          (if (pairp norm-ps) (cdr norm-ps) nil)
-          (if (pairp raw-ps) (cdr raw-ps) nil)
-          (fx+ idx 1) csym afn)
-        (error (cat "FFI error in export-c "
-                 (cat csym (cat ": parameter " (cat (str idx) (cat " of " (cat afn (cat " is incompatible with FFI type " fty))))))))))))
+      (cond
+        ((and strict-p (xa-ffi-strict-i64-narrow-p fty nty rty))
+         (xa-ffi-strict-i64-err (cat "export-c " csym) idx afn rty))
+        ((xa-ffi-alien-type-compat-p fty nty rty nil)
+         (xa-ffi-check-exp-params-loop-opts (cdr ffi-ps)
+           (if (pairp norm-ps) (cdr norm-ps) nil)
+           (if (pairp raw-ps) (cdr raw-ps) nil)
+           (fx+ idx 1) csym afn strict-p))
+        (t
+         (error (cat "FFI error in export-c "
+                  (cat csym (cat ": parameter " (cat (str idx) (cat " of " (cat afn (cat " is incompatible with FFI type " fty)))))))))))))
+
+;; Check every `(export-c ...)` parameter type against the target Alien function's normalized and raw types.
+(def xa-ffi-check-exp-params-loop (ffi-ps norm-ps raw-ps idx csym afn)
+  (xa-ffi-check-exp-params-loop-opts ffi-ps norm-ps raw-ps idx csym afn nil))
 
 ;; Detect optional-arity markers even when parsed as ordinary parameter names.
 (def xa-ffi-optional-param-p (ps)
@@ -47935,11 +48035,16 @@
            (afn (xa-ffi-exp-alien-fn d))
            (ps (xa-ffi-exp-params d))
            (rty (xa-ffi-exp-ret d))
+           (on-err (xa-ffi-exp-on-error d))
+           (strict-p (xa-cmod-strict-c-abi-p mod))
            (nsym (xa-ffi-norm-sym sym-pfx csym))
            (_ns (if (null (xa-ffi-internal-prefix csym)) (xa-ffi-check-c-symbol-namespace nsym) t))
            (why (xa-ffi-export-reserved-why csym pal-imports))
            (_why (if (null why) t (error (cat "FFI error: export-c symbol " (cat csym (cat " is reserved: " why))))))
            (_rok (xa-ffi-check-abi-regs ps isa (cat "export-c " csym)))
+           (_werr (if (and (equal isa "wasm32") (equal rty "c-ptr") (> on-err 4294967295))
+                    (error (cat "FFI error in export-c " (cat csym ": :on-error value for wasm32 c-ptr must fit in u32 [0, 4294967295]")))
+                    t))
            (hit (xa-sb-get-val nsym tbl)))
       (if (not (null hit))
         (error (cat "FFI error: export-c symbol collides with " (cat (str (car hit)) (cat " symbol " nsym))))
@@ -47966,7 +48071,7 @@
                     (raw-rec (if (null stypes) nil (xa-sb-get-val (cat " ?ffi_raw:" afn) stypes)))
                     (raw-ps (if (pairp raw-rec) (car raw-rec) nil))
                     (raw-ret (if (pairp raw-rec) (cdr raw-rec) nil))
-                    (_pok (xa-ffi-check-exp-params-loop ps norm-ps raw-ps 0 csym afn)))
+                    (_pok (xa-ffi-check-exp-params-loop-opts ps norm-ps raw-ps 0 csym afn strict-p)))
                (if (null (xa-ffi-alien-type-compat-p rty norm-ret raw-ret t))
                  (error (cat "FFI error in export-c "
                           (cat csym (cat ": return type of " (cat afn (cat " is incompatible with FFI type " rty))))))
@@ -48255,20 +48360,29 @@
       (xa-ffi-cb-descs-frozen (cdr ds)
         (cons (list (nth 0 d) (nth 1 d) (xa-ffi-cb-params-2list (nth 2 d) nil) (nth 3 d)) acc)))))
 
-;; Check every callback parameter type against the target Alien function's normalized and raw parameter types.
-(def xa-ffi-check-cb-params-loop (ffi-ps norm-ps raw-ps idx afn)
+;; Check every callback parameter type against the target Alien function's normalized and raw parameter types,
+;; enforcing `--strict-c-abi` 64-bit integer soundness when `strict-p` is non-nil.
+(def xa-ffi-check-cb-params-loop-opts (ffi-ps norm-ps raw-ps idx afn strict-p)
   (if (null ffi-ps)
     t
     (let* ((fty (cdr (car ffi-ps)))
            (nty (if (pairp norm-ps) (car norm-ps) 0))
            (rty (if (pairp raw-ps) (car raw-ps) nil)))
-      (if (xa-ffi-alien-type-compat-p fty nty rty nil)
-        (xa-ffi-check-cb-params-loop (cdr ffi-ps)
-          (if (pairp norm-ps) (cdr norm-ps) nil)
-          (if (pairp raw-ps) (cdr raw-ps) nil)
-          (fx+ idx 1) afn)
-        (error (cat "FFI error in ffi-callback "
-                 (cat afn (cat ": parameter " (cat (str idx) (cat " of " (cat afn (cat " is incompatible with FFI type " fty))))))))))))
+      (cond
+        ((and strict-p (xa-ffi-strict-i64-narrow-p fty nty rty))
+         (xa-ffi-strict-i64-err (cat "ffi-callback " afn) idx afn rty))
+        ((xa-ffi-alien-type-compat-p fty nty rty nil)
+         (xa-ffi-check-cb-params-loop-opts (cdr ffi-ps)
+           (if (pairp norm-ps) (cdr norm-ps) nil)
+           (if (pairp raw-ps) (cdr raw-ps) nil)
+           (fx+ idx 1) afn strict-p))
+        (t
+         (error (cat "FFI error in ffi-callback "
+                  (cat afn (cat ": parameter " (cat (str idx) (cat " of " (cat afn (cat " is incompatible with FFI type " fty)))))))))))))
+
+;; Check every callback parameter type against the target Alien function's normalized and raw parameter types.
+(def xa-ffi-check-cb-params-loop (ffi-ps norm-ps raw-ps idx afn)
+  (xa-ffi-check-cb-params-loop-opts ffi-ps norm-ps raw-ps idx afn nil))
 
 ;; Validate all collected callback descriptors against their target top-level Alien `def` functions.
 (def xa-ffi-validate-callbacks-loop (cbs mod isa funs ftypes stypes utbl)
@@ -48302,7 +48416,7 @@
                 (raw-rec (if (null stypes) nil (xa-sb-get-val (cat " ?ffi_raw:" afn) stypes)))
                 (raw-ps (if (pairp raw-rec) (car raw-rec) nil))
                 (raw-ret (if (pairp raw-rec) (cdr raw-rec) nil))
-                (_pok (xa-ffi-check-cb-params-loop ps norm-ps raw-ps 0 afn)))
+                (_pok (xa-ffi-check-cb-params-loop-opts ps norm-ps raw-ps 0 afn (xa-cmod-strict-c-abi-p mod))))
            (if (null (xa-ffi-alien-type-compat-p rty norm-ret raw-ret t))
              (error (cat "FFI error in ffi-callback "
                       (cat afn (cat ": return type of " (cat afn (cat " is incompatible with FFI type " rty))))))
@@ -48771,18 +48885,27 @@
            (res (xa-ffi-collect-cb-typedefs-params ps pfx cb-map idx lines-rev exports)))
       (xa-ffi-collect-cb-typedefs-decls (cdr decls) pfx (nth 0 res) (nth 1 res) (nth 2 res) exports))))
 
-;; Format all `(export-c ...)` entries into C99 function prototype lines, using `cb-map` for any callback typedefs.
-(def xa-ffi-emit-exports-loop-cb (exps cb-map acc)
+;; Format all `(export-c ...)` entries into C99 function prototype lines, using `cb-map` for callback typedefs and
+;; annotating non-zero `:on-error` sentinels with `<pfx>alien_last_error()`.
+(def xa-ffi-emit-exports-loop-cb-pfx (exps cb-map pfx acc)
   (if (null exps)
     acc
     (let* ((d (car exps))
            (csym (xa-ffi-exp-c-sym d))
            (ps (xa-ffi-exp-params d))
            (rty (xa-ffi-exp-ret d))
+           (on-err (xa-ffi-exp-on-error d))
            (ret-c (xa-ffi-type-to-c99 rty))
            (ps-c (xa-ffi-c99-params-loop-cb ps 0 (map) cb-map ""))
-           (line (cat (xa-ffi-c99-decl ret-c csym) (cat "(" (cat ps-c ");\n")))))
-      (xa-ffi-emit-exports-loop-cb (cdr exps) cb-map (cat acc line)))))
+           (note (if (equal on-err 0)
+                   ""
+                   (cat " /* returns " (cat (str on-err) (cat " on runtime/lifecycle error; inspect " (cat pfx "alien_last_error() */"))))))
+           (line (cat (xa-ffi-c99-decl ret-c csym) (cat "(" (cat ps-c (cat ");" (cat note "\n")))))))
+      (xa-ffi-emit-exports-loop-cb-pfx (cdr exps) cb-map pfx (cat acc line)))))
+
+;; Format all `(export-c ...)` entries into C99 function prototype lines, using `cb-map` for any callback typedefs.
+(def xa-ffi-emit-exports-loop-cb (exps cb-map acc)
+  (xa-ffi-emit-exports-loop-cb-pfx exps cb-map "" acc))
 
 ;; Format all `(export-c ...)` entries into C99 function prototype lines.
 (def xa-ffi-emit-exports-loop (exps acc)
@@ -48848,7 +48971,7 @@
              (body (if (null exports)
                      ""
                      (cat "/* User-exported Alien functions (export-c) */\n"
-                       (cat (xa-ffi-emit-exports-loop-cb exports cb-map "") "\n"))))
+                       (cat (xa-ffi-emit-exports-loop-cb-pfx exports cb-map pfx "") "\n"))))
              (ftr (cat "#ifdef __cplusplus\n}\n#endif\n\n#endif /* " (cat guard " */\n"))))
         (xa-ffi-join-strs (list hdr incs cb-sec life body ftr) "")))))
 
@@ -200359,12 +200482,13 @@ SG U2 ^ !SG0 xA8w
 
 ;; Emit SysV gs: x86-64 C-ABI export trampoline IR by delegating to the unified FFI v2 trampoline.
 (def xa-be-x64-emit-export-c-tramp-lbl-opts (export-decl lib-pfx alien-fn-lbl)
-  (xa-be-x64-emit-export-c-tramp-sysv-v2
+  (xa-be-x64-emit-export-c-tramp-sysv-v2-err
     (xa-ffi-exp-c-sym export-decl)
     (if (stringp alien-fn-lbl) alien-fn-lbl (str (xa-ffi-exp-alien-fn export-decl)))
     (xa-ffi-exp-params export-decl)
     (str (xa-ffi-exp-ret export-decl))
-    nil))
+    nil
+    (xa-ffi-exp-on-error export-decl)))
 
 ;; Emit x86-64 C-ABI export trampoline IR for one export-c declaration targeting resolved AIR label alien-fn-lbl.
 (def xa-be-x64-emit-export-c-tramp-lbl (export-decl lib-pfx alien-fn-lbl)
@@ -201081,15 +201205,23 @@ SG U2 ^ !SG0 xA8w
     (xa-be-x64-win64-restore-xmms (fx+ k 1)
       (cons (list 81 k 4 (fx+ 32 (fx* (fx- k 6) 16))) acc))))
 
-;; Emit Win64 C-ABI export-c / callback trampoline (saves nonvol GPRs + xmm6..15, preserves LastError, pins r15=tc).
-(def xa-be-x64-emit-export-c-tramp-win64 (c-sym alien-fn params ret-ty)
+;; Emit the C-ABI error return sentinel into rax (plus xmm0=0 for f32/f64); on-err=0 keeps xor eax, eax byte-identical.
+(def xa-be-x64-tramp-err-ret-onto (ret-ty on-err acc)
+  (let* ((fp-ret-p (or (equal ret-ty "f64") (equal ret-ty "f32")))
+         (r0 (if (or (null on-err) (equal on-err 0))
+               (cons (list 163 0 0) acc)
+               (cons (list 4 0 on-err) acc))))
+    (if fp-ret-p (cons (list 168 0 0) r0) r0)))
+
+;; Emit Win64 C-ABI export-c / callback trampoline with explicit `:on-error` sentinel (saves nonvol GPRs + xmm6..15,
+;; preserves LastError, pins r15=tc).
+(def xa-be-x64-emit-export-c-tramp-win64-err (c-sym alien-fn params ret-ty on-err)
   (let* ((nparams (xa-list-len params))
          (m-slots (if (fx> nparams 0) nparams 1))
          (base-off (fx- -16 (fx* m-slots 8)))
          (outer-off (fx- base-off 120))
          (raw-frame (fx+ (fx* m-slots 8) 128))
          (frame-sz (if (fx= (fxand raw-frame 15) 0) raw-frame (fx+ raw-frame 8)))
-         (fp-ret-p (or (equal ret-ty "f64") (equal ret-ty "f32")))
          (tc-offs '(208 63392 320 504 344 352 360 376 384 392 65496 200 216 224 70064))
          (l-fail (cat ".Ltramp_fail_" c-sym))
          (l-catch (cat ".Ltramp_catch_" c-sym))
@@ -201208,8 +201340,7 @@ SG U2 ^ !SG0 xA8w
                 (cons (list 12 11 1))
                 (cons (list 71 70040 11))
                 (cons (list 2 10 5 outer-off))))
-         (a18 (let ((z1 (cons (list 163 0 0) a17)))
-                (if fp-ret-p (cons (list 168 0 0) z1) z1)))
+         (a18 (xa-be-x64-tramp-err-ret-onto ret-ty on-err a17))
          (a19 (xa-be-x64-win64-restore-xmms 6 (cons (list 1 4 10) a18)))
          (a20 (->> a19
                 (cons (list 11 4 264))
@@ -201217,10 +201348,7 @@ SG U2 ^ !SG0 xA8w
                 (cons (list 19 6)) (cons (list 19 7)) (cons (list 19 5)) (cons (list 19 3))
                 (cons (list 21))))
          ;; Init/attach failure path
-         (a21 (->> a20
-                (cons (list 0 l-fail))
-                (cons (list 163 0 0))))
-         (a22 (if fp-ret-p (cons (list 168 0 0) a21) a21))
+         (a22 (xa-be-x64-tramp-err-ret-onto ret-ty on-err (cons (list 0 l-fail) a20)))
          (a23 (xa-be-x64-win64-restore-xmms 6 a22))
          (a24 (->> a23
                 (cons (list 11 4 264))
@@ -201228,6 +201356,10 @@ SG U2 ^ !SG0 xA8w
                 (cons (list 19 6)) (cons (list 19 7)) (cons (list 19 5)) (cons (list 19 3))
                 (cons (list 21)))))
     (reverse a24)))
+
+;; Emit Win64 C-ABI export-c / callback trampoline with default zero error sentinel.
+(def xa-be-x64-emit-export-c-tramp-win64 (c-sym alien-fn params ret-ty)
+  (xa-be-x64-emit-export-c-tramp-win64-err c-sym alien-fn params ret-ty 0))
 
 ;; Emit SysV FFI v2 TC entry setup (fast non-reentrant 4-slot path when gs: and (TC[70040]|TC[70072])==0,
 ;; else full 15-slot save + catch-return barrier) onto reversed IR accumulator acc.
@@ -201440,9 +201572,10 @@ SG U2 ^ !SG0 xA8w
       (cons (list 2 10 5 outer-off))
       (cons (list 0 l-epi-er)))))
 
-;; Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64),
-;; saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot non-reentrant fast path on gs:.
-(def xa-be-x64-emit-export-c-tramp-sysv-v2 (c-sym alien-fn params ret-ty tc-r15-p)
+;; Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64)
+;; and explicit `:on-error` sentinel, saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot
+;; non-reentrant fast path on gs:.
+(def xa-be-x64-emit-export-c-tramp-sysv-v2-err (c-sym alien-fn params ret-ty tc-r15-p on-err)
   (let* ((nparams (xa-list-len params))
          (arg-cnts (xa-be-x64-count-param-tys params 0 0))
          (ngpr (car arg-cnts))
@@ -201452,7 +201585,6 @@ SG U2 ^ !SG0 xA8w
          (outer-off (fx- base-off 120))
          (raw-frame (fx+ (fx* m-slots 8) 128))
          (frame-sz (if (fx= (fxand raw-frame 15) 0) raw-frame (fx+ raw-frame 8)))
-         (fp-ret-p (or (equal ret-ty "f64") (equal ret-ty "f32")))
          (tc-offs '(208 63392 320 504 344 352 360 376 384 392 65496 200 216 224 70064))
          (l-fail (cat ".Ltramp_fail_" c-sym))
          (l-pr-ok (cat ".Ltramp_prok_" c-sym))
@@ -201521,24 +201653,24 @@ SG U2 ^ !SG0 xA8w
                 (cons (list 21))))
          (a17 (xa-be-x64-tramp-sysv-catch-onto c-sym tc-offs base-off outer-off tc-r15-p a14))
          (a18 (if tc-r15-p a17 (xa-be-x64-tramp-emit-gs-restore l-pr-er l-dn-er a17)))
-         (a19 (let ((z1 (cons (list 163 0 0) a18)))
-                (if fp-ret-p (cons (list 168 0 0) z1) z1)))
+         (a19 (xa-be-x64-tramp-err-ret-onto ret-ty on-err a18))
          (a20 (->> a19
                 (cons (list 1 4 10))
                 (cons (list 11 4 152))
                 (cons (list 19 15)) (cons (list 19 14)) (cons (list 19 13))
                 (cons (list 19 12)) (cons (list 19 5)) (cons (list 19 3))
                 (cons (list 21))))
-         (a21 (->> a20
-                (cons (list 0 l-fail))
-                (cons (list 163 0 0))))
-         (a22 (if fp-ret-p (cons (list 168 0 0) a21) a21))
+         (a22 (xa-be-x64-tramp-err-ret-onto ret-ty on-err (cons (list 0 l-fail) a20)))
          (a23 (->> a22
                 (cons (list 11 4 152))
                 (cons (list 19 15)) (cons (list 19 14)) (cons (list 19 13))
                 (cons (list 19 12)) (cons (list 19 5)) (cons (list 19 3))
                 (cons (list 21)))))
     (reverse a23)))
+
+;; Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with default zero error sentinel.
+(def xa-be-x64-emit-export-c-tramp-sysv-v2 (c-sym alien-fn params ret-ty tc-r15-p)
+  (xa-be-x64-emit-export-c-tramp-sysv-v2-err c-sym alien-fn params ret-ty tc-r15-p 0))
 
 ;; Count GPR and FP parameters in an export-c parameter list, returning (cons ng nf).
 (def xa-be-x64-count-param-tys (params ng nf)
@@ -201555,17 +201687,18 @@ SG U2 ^ !SG0 xA8w
          (alien-fn (if (stringp flbl) flbl (str (xa-ffi-exp-alien-fn export-decl))))
          (params (xa-ffi-exp-params export-decl))
          (ret-ty (str (xa-ffi-exp-ret export-decl)))
+         (on-err (xa-ffi-exp-on-error export-decl))
          (win64-p (and (not (null td)) (xa-tgt-win64-abi-p td)))
          (tc-r15-p (and (not (null td)) (xa-tgt-tc-r15-p td))))
     (cond
       (win64-p
-       (xa-be-x64-emit-export-c-tramp-win64 c-sym alien-fn params ret-ty))
+       (xa-be-x64-emit-export-c-tramp-win64-err c-sym alien-fn params ret-ty on-err))
       (tc-r15-p
-       (xa-be-x64-emit-export-c-tramp-sysv-v2 c-sym alien-fn params ret-ty t))
+       (xa-be-x64-emit-export-c-tramp-sysv-v2-err c-sym alien-fn params ret-ty t on-err))
       ;; Every other x86-64 target (Linux, gs: TC) takes the unified FFI v2 trampoline, which also maintains
       ;; rt_lib_err_active exactly; xa-be-x64-emit-export-c-tramps-td puts the TC-free leaf entry in front of it for
       ;; qualifying --lib exports.
-      (t (xa-be-x64-emit-export-c-tramp-sysv-v2 c-sym alien-fn params ret-ty nil)))))
+      (t (xa-be-x64-emit-export-c-tramp-sysv-v2-err c-sym alien-fn params ret-ty nil on-err)))))
 
 ;; Push a catch-return barrier record {prev, rbp, rsp, rt_bad_ret} above the outer frames' records onto the reversed
 ;; trampoline IR (gs:[208] is saved and restored by the caller on both exits), matching the SysV v1 export-c trampoline:
@@ -202887,12 +203020,13 @@ SG U2 ^ !SG0 xA8w
       (reverse r)
       nil)))
 
-;; Emit a SysV x86-64 --lib export-c trampoline that tries the leaf path first: guard the library state, range check
-;; and tag the C scalars in place, then fall into the verified clone, which returns straight to the C caller. A guard
-;; miss jumps to the general FFI v2 trampoline at .Ltramp_slow_<c-sym> with every C argument register intact.
-(def xa-be-x64-emit-export-c-tramp-leaf (c-sym alien-fn params ret-ty clone)
+;; Emit a SysV x86-64 --lib export-c trampoline with explicit `:on-error` sentinel that tries the leaf path first:
+;; guard the library state, range check and tag the C scalars in place, then fall into the verified clone, which
+;; returns straight to the C caller. A guard miss jumps to the general FFI v2 trampoline at .Ltramp_slow_<c-sym>
+;; with every C argument register intact.
+(def xa-be-x64-emit-export-c-tramp-leaf-err (c-sym alien-fn params ret-ty on-err clone)
   (let* ((l-slow (cat ".Ltramp_slow_" c-sym))
-         (slow (xa-be-x64-emit-export-c-tramp-sysv-v2 c-sym alien-fn params ret-ty nil))
+         (slow (xa-be-x64-emit-export-c-tramp-sysv-v2-err c-sym alien-fn params ret-ty nil on-err))
          (g0 (->> (list (list 0 c-sym))
                (cons (list 16 11 "rt_lib_init_state"))
                (cons (list 33 11 1))
@@ -202906,6 +203040,10 @@ SG U2 ^ !SG0 xA8w
     (if (equal (car slow) (list 0 c-sym))
       (xa-rev-prepend g2 (xa-append-fast clone (cons (list 0 l-slow) (cdr slow))))
       (error (cat "xa-be-x64-emit-export-c-tramp-leaf: general trampoline must start at its C symbol: " c-sym)))))
+
+;; Emit a SysV x86-64 --lib export-c leaf-entry trampoline with default zero error sentinel.
+(def xa-be-x64-emit-export-c-tramp-leaf (c-sym alien-fn params ret-ty clone)
+  (xa-be-x64-emit-export-c-tramp-leaf-err c-sym alien-fn params ret-ty 0 clone))
 
 ;; Report whether target descriptor td takes the leaf entry: x86-64 Linux with the gs:-based TC (nil is the default
 ;; x86-64-linux target); Android-x64 tc-r15 and Win64 keep the general trampoline.
@@ -202937,7 +203075,7 @@ SG U2 ^ !SG0 xA8w
                   (xa-be-x64-leaf-clone-ir (cdr hit) flbl (cat ".Lleaf_" c-sym) (cat ".Llf_" (cat c-sym "_"))
                     (xa-be-x64-leaf-fix-regs params 0 nil) ret-ty)
                   nil)))
-    (if (null clone) nil (xa-be-x64-emit-export-c-tramp-leaf c-sym flbl params ret-ty clone))))
+    (if (null clone) nil (xa-be-x64-emit-export-c-tramp-leaf-err c-sym flbl params ret-ty (xa-ffi-exp-on-error d) clone))))
 
 ;; Tail-recursively emit each export's trampoline (the leaf entry when idx proves it, else the general one), flattened.
 (def xa-be-x64-emit-export-c-tramps-loop (exps lib-pfx td fn-lbl-map idx acc)
@@ -218842,13 +218980,15 @@ SG U2 ^ !SG0 xA8w
 (def xa-be-a64-mt-opts-with-lse (mo lse-mode)
   (if (null lse-mode)
     mo
-    (list (if (pairp mo) (xa-nth-safe 0 mo) nil)
-          (if (pairp mo) (xa-nth-safe 1 mo) nil)
-          (if (pairp mo) (xa-nth-safe 2 mo) nil)
-          (if (pairp mo) (xa-nth-safe 3 mo) "")
-          (if (pairp mo) (xa-nth-safe 4 mo) 0)
-          (if (pairp mo) (xa-nth-safe 5 mo) 0)
-          (if (eq lse-mode 'off) 'off 'on))))
+    (let ((strict-c (if (pairp mo) (xa-nth-safe 7 mo) nil))
+          (base (list (if (pairp mo) (xa-nth-safe 0 mo) nil)
+                      (if (pairp mo) (xa-nth-safe 1 mo) nil)
+                      (if (pairp mo) (xa-nth-safe 2 mo) nil)
+                      (if (pairp mo) (xa-nth-safe 3 mo) "")
+                      (if (pairp mo) (xa-nth-safe 4 mo) 0)
+                      (if (pairp mo) (xa-nth-safe 5 mo) 0)
+                      (if (eq lse-mode 'off) 'off 'on))))
+      (if (null strict-c) base (xa-append-fast base (list strict-c))))))
 
 ;; Return `cmod` with ARMv8.1-A LSE override (`'on`/`'off`) stored in `mt-opts` slot 6 when `lse-mode` is non-nil.
 (def xa-be-a64-cmod-with-lse (cmod lse-mode)
@@ -235293,13 +235433,19 @@ SG U2 ^ !SG0 xA8w
        (xa-be-a64-emit-store-off-onto 's 0 31 ret-off 17)))
     (t (error (cat "xa-be-a64-emit-export-c-tramp: unsupported FFI return type: " (str ret-ty))))))
 
-;; Emit zero/0.0 error sentinel in C ABI return register (`x0` or `d0`).
-(def xa-be-a64-tramp-zero-ret (ret-ty acc)
+;; Emit the C-ABI error return sentinel in `x0` (or `d0` for `f32`/`f64`); `on-err=0` keeps `movz x0, #0` byte-identical.
+(def xa-be-a64-tramp-err-ret (ret-ty on-err acc)
   (cond
     ((equal ret-ty "void") acc)
     ((or (equal ret-ty "f64") (equal ret-ty "f32"))
      (cons (list 'fmov-dx 0 31) acc))
-    (t (cons (list 'movz 0 0 0) acc))))
+    ((or (null on-err) (equal on-err 0))
+     (cons (list 'movz 0 0 0) acc))
+    (t (xa-be-a64-emit-imm64-onto 0 on-err acc))))
+
+;; Emit zero/0.0 error sentinel in C ABI return register (`x0` or `d0`).
+(def xa-be-a64-tramp-zero-ret (ret-ty acc)
+  (xa-be-a64-tramp-err-ret ret-ty 0 acc))
 
 ;; Standalone TC acquisition onto acc: x0 = rt_sa_main_tc only when sp lies inside the registered main-thread stack
 ;; [TC[504] - 64 KiB, rt_sa_main_sp_hi), else branch to fail-lbl (never trusts the caller's callee-saved x28).
@@ -235345,8 +235491,8 @@ SG U2 ^ !SG0 xA8w
           (cons (list 'lbl done)))))))
 
 ;; Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params,
-;; with explicit `lse-p` controlling ARMv8.1-A LSE vs ARMv8.0 LL/SC in `rt_lib_err_active` decrement.
-(def xa-be-a64-emit-c-tramp-core-lse (c-sym alien-fn params ret-ty lib-p tgt-desc lse-p)
+;; with explicit `lse-p` and `:on-error` sentinel `on-err` (ARMv8.1-A LSE vs ARMv8.0 LL/SC in `rt_lib_err_active`).
+(def xa-be-a64-emit-c-tramp-core-lse-err (c-sym alien-fn params ret-ty lib-p tgt-desc lse-p on-err)
   (let* ((m (xa-list-len params))
          (cls-list (xa-be-a64-classify-args params tgt-desc 0))
          (gc-bytes (xa-be-a64-align-up (fx* (fx+ m 3) 8) 16))
@@ -235484,18 +235630,22 @@ SG U2 ^ !SG0 xA8w
                 (xa-be-a64-emit-load-off-onto 'x 16 28 70040 17)
                 (cons (list 'sub-i 16 16 1))
                 (xa-be-a64-emit-store-off-onto 'x 16 28 70040 17)
-                (xa-be-a64-tramp-zero-ret ret-ty)
+                (xa-be-a64-tramp-err-ret ret-ty on-err)
                 (cons (list 'b epi-lbl))))
          ;; 9. Attach failure path & common C-ABI epilogue
          (a15 (->> a14
                 (cons (list 'lbl fail-lbl))
-                (xa-be-a64-tramp-zero-ret ret-ty)
+                (xa-be-a64-tramp-err-ret ret-ty on-err)
                 (cons (list 'lbl epi-lbl))
                 (xa-be-a64-tramp-load-regs 'd c-fprs)
                 (xa-be-a64-tramp-load-regs 'x c-gprs)
                 (xa-be-a64-emit-add-off-onto 31 31 frame-sz 17)
                 (cons (list 'ret)))))
     (reverse a15)))
+
+;; Emit an AArch64 C-ABI entry trampoline with explicit `lse-p` and default zero error sentinel.
+(def xa-be-a64-emit-c-tramp-core-lse (c-sym alien-fn params ret-ty lib-p tgt-desc lse-p)
+  (xa-be-a64-emit-c-tramp-core-lse-err c-sym alien-fn params ret-ty lib-p tgt-desc lse-p 0))
 
 ;;; ============================================================================
 ;;; TC-free C-ABI leaves for AArch64 --lib objects
@@ -235935,8 +236085,9 @@ SG U2 ^ !SG0 xA8w
   (let* ((c-sym (xa-ffi-exp-c-sym export-decl))
          (alien-fn (if (stringp alien-fn-lbl) alien-fn-lbl (str (xa-ffi-exp-alien-fn export-decl))))
          (params (xa-ffi-exp-params export-decl))
-         (ret-ty (xa-ffi-exp-ret export-decl)))
-    (xa-be-a64-emit-c-tramp-core-lse c-sym alien-fn params ret-ty lib-p tgt-desc lse-p)))
+         (ret-ty (xa-ffi-exp-ret export-decl))
+         (on-err (xa-ffi-exp-on-error export-decl)))
+    (xa-be-a64-emit-c-tramp-core-lse-err c-sym alien-fn params ret-ty lib-p tgt-desc lse-p on-err)))
 
 ;; Emit an AArch64 C-ABI export trampoline with explicit lib-p mode and resolved AIR function label.
 (def xa-be-a64-emit-export-c-tramp-lbl-opts (export-decl lib-pfx tgt-desc alien-fn-lbl lib-p)
@@ -241999,15 +242150,18 @@ SG U2 ^ !SG0 xA8w
        (error "unsupported on wasm32: export-c returning c-str (moving-heap pointers never cross wasm exports)"))
       (else (error (cat "unsupported on wasm32: export-c result type " s))))))
 
-;; Zero/sentinel value of an FFI result valtype for error returns.
-(def xa-be-wasm-ffi-zero (ty acc)
-  (let ((vt (xa-be-wasm-ffi-vt ty)) (s (str ty)))
+;; Error sentinel value of an FFI result valtype for export-c error returns.
+(def xa-be-wasm-ffi-err-val (ty on-err acc)
+  (let ((vt (xa-be-wasm-ffi-vt ty)) (s (str ty)) (v (if (null on-err) 0 on-err)))
     (cond
       ((equal s "void") acc)
-      ((fx= vt 126) (xa-obj-wasm-i64-const 0 acc))
+      ((fx= vt 126) (xa-obj-wasm-i64-const v acc))
       ((fx= vt 124) (xa-obj-wasm-f64-const-bits 0 acc))
       ((fx= vt 125) (xa-obj-wasm-f32-const-bits 0 acc))
-      (t (xa-obj-wasm-i32-const 0 acc)))))
+      (t (xa-obj-wasm-i32-const v acc)))))
+
+;; Zero/sentinel value of an FFI result valtype for error returns.
+(def xa-be-wasm-ffi-zero (ty acc) (xa-be-wasm-ffi-err-val ty 0 acc))
 
 ;; Convert each export parameter into a val stored in frame slot i.
 (def xa-be-wasm-exp-params (ps i fx mc acc)
@@ -242047,7 +242201,7 @@ SG U2 ^ !SG0 xA8w
                  (xa-be-wasm-exp-params ps 0 fx mc)
                  (xa-be-wasm-acc-append call)
                  (xa-be-wasm-ffi-out ret mc)))
-         (a0 (xa-be-wasm-helper-guard sv bt body (xa-be-wasm-ffi-zero ret nil) mc)))
+         (a0 (xa-be-wasm-helper-guard sv bt body (xa-be-wasm-ffi-err-val ret (xa-ffi-exp-on-error d) nil) mc)))
     (list csym pvts (if (null rvt) nil (list rvt)) (xa-append-fast (xa-be-wasm-gen-locals) (xa-be-wasm-state-locals)) a0)))
 
 ;; Wasm valtypes of FFI parameters.
@@ -320415,6 +320569,30 @@ SG U2 ^ !SG0 xA8w
   (let ((mo (xa-cmod-mt-opts mod)))
     (if (and (pairp mo) (numberp (nth 5 mo))) (nth 5 mo) 0)))
 
+;; Return `mt-opts` with slot 7 (`strict-c-abi`) set when `strict-p` is non-nil, preserving slots 0..6; else `mo` unchanged.
+(def xa-mt-opts-with-strict-c-abi (mo strict-p)
+  (if (null strict-p)
+    mo
+    (list (if (pairp mo) (xa-nth-safe 0 mo) nil)
+          (if (pairp mo) (xa-nth-safe 1 mo) nil)
+          (if (pairp mo) (xa-nth-safe 2 mo) nil)
+          (if (pairp mo) (xa-nth-safe 3 mo) "")
+          (if (pairp mo) (xa-nth-safe 4 mo) 0)
+          (if (pairp mo) (xa-nth-safe 5 mo) 0)
+          (if (pairp mo) (xa-nth-safe 6 mo) nil)
+          t)))
+
+;; Construct `mt-opts` with optional AArch64 LSE override and CLI `--strict-c-abi` flag attached.
+(def xa-mt-opts-mk-cli (tgt-desc out-obj-p lib-mode-p lib-prefix minos sdk-ver lse-mode) (!io !try)
+  (xa-mt-opts-with-strict-c-abi
+    (xa-be-a64-mt-opts-with-lse (xa-mt-opts-mk tgt-desc out-obj-p lib-mode-p lib-prefix minos sdk-ver) lse-mode)
+    (xa-ffi-cli-strict-c-abi-p)))
+
+;; Return non-nil when `--strict-c-abi` is active on `mod` (`mt-opts` slot 7).
+(def xa-cmod-strict-c-abi-p (mod)
+  (let ((mo (xa-cmod-mt-opts mod)))
+    (and (pairp mo) (not (null (xa-nth-safe 7 mo))))))
+
 ;; Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8, slot 10 (`acr-preempt`) and slot 11.
 (def xa-cflags-with-mt (cflags mt-opts)
   (if (null mt-opts)
@@ -340446,7 +340624,7 @@ SG U2 ^ !SG0 xA8w
 ;; Frontend, AIR-H lowering, and AIR-L optimization stage for object builds; returns only the minimized payload
 ;; `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
 (def xa-obj-prep-lmod (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash) (!io !try !jit)
-  (let* ((mt-opts (xa-be-a64-mt-opts-with-lse (xa-mt-opts-mk td t lib-p pfx minos sdk) (xa-be-a64-cli-lse-p)))
+  (let* ((mt-opts (xa-mt-opts-mk-cli td t lib-p pfx minos sdk (xa-be-a64-cli-lse-p)))
          (cmod0 (xa-xao-cmod-fp-contract
                   (xa-air-prep-cmod-mt-stash forms caps-str shk o2 contracts tc-mode mt-opts allow-stash)))
          (ffi (xa-cmod-ffi cmod0))
@@ -340616,6 +340794,7 @@ SG U2 ^ !SG0 xA8w
         ((equal a "--caps") (xa-obj-cli-parse (cdr rest) (put opts "caps" (car rest))))
         ((equal a "--no-typecheck") (xa-obj-cli-parse rest (put opts "tc" t)))
         ((equal a "--strict-types") (xa-obj-cli-parse rest (put opts "tc" 'strict)))
+        ((equal a "--strict-c-abi") (xa-obj-cli-parse rest (put opts "strict-c-abi" t)))
         ((equal a "--shake") (xa-obj-cli-parse rest (put opts "shake" t)))
         ((equal a "--no-shake") (xa-obj-cli-parse rest (put opts "shake" nil)))
         ((equal a "--check-contracts") (xa-obj-cli-parse rest (put opts "contracts" t)))
@@ -383316,7 +383495,7 @@ SG U2 ^ !SG0 xA8w
          (_achk (if (and (xa-tgt-x64-p td1) (xa-tgt-android-p td1)) t
                   (error (cat "acr-compile-x64-obj: not an x86-64 Android target: " (str td)))))
          (pfx (if (stringp lib-pfx) lib-pfx ""))
-         (s1 (xa-air-m4b-stage1-user-mt-opts forms "all" t t o2-p (xa-mt-opts-mk td1 t lib-p pfx nil nil) preempt-p))
+         (s1 (xa-air-m4b-stage1-user-mt-opts forms "all" t t o2-p (xa-mt-opts-mk-cli td1 t lib-p pfx nil nil nil) preempt-p))
          (top-fn (nth 0 s1))
          (fn-lbl-map0 (nth 1 s1))
          (cmod0b (nth 2 s1))
@@ -384619,7 +384798,7 @@ SG U2 ^ !SG0 xA8w
          (lib-p1 (or lib-p (xa-tgt-ios-p td1)))
          (pfx (if (stringp lib-pfx) lib-pfx ""))
          ;; Object frontend: target capability denials, FFI validation and export-c / ffi-callback shake roots.
-         (s1 (xa-air-m4b-stage1-user-mt-opts forms "all" t t o2-p (xa-be-a64-mt-opts-with-lse (xa-mt-opts-mk td1 t lib-p1 pfx nil nil) (xa-be-a64-cli-lse-p)) preempt-p))
+         (s1 (xa-air-m4b-stage1-user-mt-opts forms "all" t t o2-p (xa-mt-opts-mk-cli td1 t lib-p1 pfx nil nil (xa-be-a64-cli-lse-p)) preempt-p))
          (top-fn (nth 0 s1))
          (fn-lbl-map0 (nth 1 s1))
          (cmod0b (nth 2 s1))

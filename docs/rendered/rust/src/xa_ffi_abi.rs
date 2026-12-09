@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 160 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -21,9 +21,18 @@ pub fn xa_ffi_mk_extern(alien_name: Val, c_sym: Val, params_typed: Val, ret_type
     vec![sym("extern-c"), alien_name, c_sym, params_typed, ret_type]
 }
 
-/// Construct a normalized export-c declaration record: (export-c c-sym alien-fn params-typed ret-type).
+/// Construct a normalized export-c declaration record: (export-c c-sym alien-fn params-typed ret-type [on-error]).
 pub fn xa_ffi_mk_export(c_sym: Val, alien_fn: Val, params_typed: Val, ret_type: Val) -> Val {
     vec![sym("export-c"), c_sym, alien_fn, params_typed, ret_type]
+}
+
+/// Construct a normalized export-c declaration record with an optional non-zero integer error sentinel at slot 5.
+pub fn xa_ffi_mk_export_err(c_sym: Val, alien_fn: Val, params_typed: Val, ret_type: Val, on_error: Val) -> Val {
+    if (on_error.is_none() || (on_error == 0)) {
+        vec![sym("export-c"), c_sym, alien_fn, params_typed, ret_type]
+    } else {
+        vec![sym("export-c"), c_sym, alien_fn, params_typed, ret_type, on_error]
+    }
 }
 
 /// Return the Alien-side binding name of an extern-c declaration.
@@ -64,6 +73,16 @@ pub fn xa_ffi_exp_params(d: Val) -> Val {
 /// Return the FFI return type string of an export-c declaration.
 pub fn xa_ffi_exp_ret(d: Val) -> Val {
     nth(4, d)
+}
+
+/// Return the compile-time integer error sentinel of an export-c declaration (default 0).
+pub fn xa_ffi_exp_on_error(d: Val) -> Val {
+    let t5 = tail(tail(tail(tail(tail(d)))));
+    if pairp(t5) {
+        head(t5)
+    } else {
+        0
+    }
 }
 
 /// Check whether an ASCII byte code is a valid C identifier leading character (`A-Z`, `a-z`, `_`).
@@ -486,10 +505,51 @@ pub fn xa_ffi_parse_extern(form: Val) -> Val {
     }
 }
 
-/// Parse and validate a top-level `(export-c "c_sym" alien-fn ((p0 ty0) ...) -> ret-ty)` form.
+/// Return true when FFI return type `rty` supports a custom integer/pointer `:on-error` sentinel.
+pub fn xa_ffi_on_error_ret_valid_p(rty: Val) -> Val {
+    (
+        stringp(rty) &&
+        ((rty == "i64") || ((rty == "u64") || ((rty == "i32") || ((rty == "u32") || (rty == "c-ptr")))))
+    )
+}
+
+/// Return true when integer `v` fits in the exact signed or unsigned range of FFI return type `rty`.
+pub fn xa_ffi_on_error_in_range_p(rty: Val, v: Val) -> Val {
+    if (rty == "i32") {
+        ((v >= -2147483648) && (v <= 2147483647))
+    } else if (rty == "u32") {
+        ((v >= 0) && (v <= 4294967295))
+    } else if (rty == "i64") {
+        ((v >= -9223372036854775808) && (v <= 9223372036854775807))
+    } else if ((rty == "u64") || (rty == "c-ptr")) {
+        ((v >= 0) && (v <= 18446744073709551615i128))
+    } else {
+        None
+    }
+}
+
+/// Validate the optional trailing `:on-error <const-int>` clause of an 8-element `export-c` form.
+pub fn xa_ffi_parse_export_on_error(form: Val, ctx: Val, rty: Val) -> Val {
+    let kw = nth(6, form);
+    let val = nth(7, form);
+    if (symbolp(kw).is_none() || (!(string_downcase(kw.to_string()) == ":on-error"))) {
+        panic!("{}", concat("FFI error in ", concat(ctx, concat(": unknown export-c option ", concat(kw.to_string(), " (expected :on-error <const-int>)")))));
+    } else if xa_ffi_on_error_ret_valid_p(rty).is_none() {
+        panic!("{}", concat("FFI error in ", concat(ctx, concat(": :on-error is only allowed on integer/pointer return types (i64, int, u64, i32, u32, c-ptr), not ", rty))));
+    } else if (numberp(val).is_none() || f64p(val)) {
+        panic!("{}", concat("FFI error in ", concat(ctx, concat(": :on-error value must be a compile-time integer literal, got ", val.to_string()))));
+    } else if (xa_ffi_on_error_in_range_p(rty, val)).is_none() {
+        panic!("{}", concat("FFI error in ", concat(ctx, concat(": :on-error value ", concat(val.to_string(), concat(" is out of range for return type ", rty))))));
+    } else {
+        val
+    }
+}
+
+/// Parse and validate a top-level `(export-c "c_sym" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])` form.
 pub fn xa_ffi_parse_export(form: Val) -> Val {
-    if (pairp(form).is_none() || (!(xa_ffi_list_len(form) == 6))) {
-        panic!("{}", "FFI error: export-c requires (export-c \"c_sym\" alien-fn ((p0 ty0) ...) -> ret-ty)");
+    let flen = (if pairp(form) { xa_ffi_list_len(form) } else { -1 });
+    if (!((flen == 6) || (flen == 8))) {
+        panic!("{}", "FFI error: export-c requires (export-c \"c_sym\" alien-fn ((p0 ty0) ...) -> ret-ty [:on-error <const-int>])");
     } else {
         let c_sym = nth(1, form);
         let afn_sym = nth(2, form);
@@ -518,7 +578,8 @@ pub fn xa_ffi_parse_export(form: Val) -> Val {
             } else if xa_ffi_ret_type_valid_p(rty).is_none() {
                 panic!("{}", concat("FFI error in ", concat(ctx, concat(": invalid FFI return type ", raw_ret.to_string()))));
             } else {
-                xa_ffi_mk_export(c_sym, afn_sym.to_string(), params, rty)
+                let on_err = (if (flen == 8) { xa_ffi_parse_export_on_error(form, ctx, rty) } else { 0 });
+                xa_ffi_mk_export_err(c_sym, afn_sym.to_string(), params, rty, on_err)
             }
         }
     }
@@ -836,20 +897,112 @@ pub fn xa_ffi_validate_externs_loop(exts: Val, isa: Val, sym_pfx: Val, funs: Val
     }
 }
 
-/// Check every `(export-c ...)` parameter type against the target Alien function's normalized and raw types.
-pub fn xa_ffi_check_exp_params_loop(ffi_ps: Val, norm_ps: Val, raw_ps: Val, idx: Val, csym: Val, afn: Val) -> Val {
+/// Return true when object-CLI flag `a` consumes a following value argument after `--`.
+pub fn xa_ffi_cli_obj_val_flag_p(a: Val) -> Val {
+    xa_ffi_str_in_p(a, vec![
+        "--target",
+        "--out-obj",
+        "--gc-size",
+        "--lib-prefix",
+        "--emit-header",
+        "--emit-modulemap",
+        "--minos",
+        "--sdk-version",
+        "--caps",
+        "--file",
+        "--aln-manifest",
+        "--wasm-min-pages",
+        "--wasm-max-pages",
+        "--debug-comp-dir",
+        "--debug-src",
+        "--debug-rt",
+        "--debug-rt-root"
+    ])
+}
+
+/// Scan compiler argv after `--` for `--strict-c-abi`, skipping values of value-taking object flags.
+pub fn xa_ffi_cli_strict_c_abi_after_dd_p(argv: Val, seen_dd: Val) -> Val {
+    if (!pairp(argv)) {
+        None
+    } else {
+        let a = head(argv);
+        let rest = tail(argv);
+        if (!al_truthy(&(seen_dd))) {
+            xa_ffi_cli_strict_c_abi_after_dd_p(rest, (a == "--"))
+        } else if (a == "--strict-c-abi") {
+            true
+        } else if al_truthy(&(xa_ffi_cli_obj_val_flag_p(a))) {
+            if pairp(rest) {
+                xa_ffi_cli_strict_c_abi_after_dd_p(tail(rest), true)
+            } else {
+                None
+            }
+        } else {
+            xa_ffi_cli_strict_c_abi_after_dd_p(rest, true)
+        }
+    }
+}
+
+/// Return true when `--strict-c-abi` was passed after `--` in the compiler process argv (nil under Stage-0 VM).
+// !caps: (!io !try)
+pub fn xa_ffi_cli_strict_c_abi_p() -> Val {
+    let r = xa_try(
+        (|| {
+            sys_argv()
+        })
+    );
+    if (al_eq(r[0], sym("ok")) && pairp(r[1])) {
+        xa_ffi_cli_strict_c_abi_after_dd_p(tail(r[1]), None)
+    } else {
+        None
+    }
+}
+
+/// Return true when C FFI parameter type `fty` is `i64` (int64_t) targeting a narrow 61-bit Alien `i64`/`fixnum` param.
+pub fn xa_ffi_strict_i64_narrow_p(fty: Val, nty: Val, raw_ty: Val) -> Val {
+    if (fty == "i64") {
+        if (nty == 1) {
+            true
+        } else {
+            {
+                let ratom = xa_ffi_raw_type_atom(raw_ty);
+                ((ratom == "i64") || (ratom == "fixnum"))
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// Raise an actionable `--strict-c-abi` diagnostic for a narrow 61-bit Alien parameter paired with C `i64`.
+pub fn xa_ffi_strict_i64_err(ctx: Val, idx: Val, afn: Val, raw_ty: Val) -> Val {
+    let ratom = xa_ffi_raw_type_atom(raw_ty);
+    let disp = (if ((ratom == "i64") || (ratom == "fixnum")) { ratom } else { "i64" });
+    panic!("{}", concat("FFI error in ", concat(ctx, concat(": --strict-c-abi rejects narrow 61-bit Alien parameter ", concat(idx.to_string(), concat(" (", concat(disp, concat(") of ", concat(afn, " for C i64 (int64_t); declare the Alien parameter as full 64-bit int (or narrow the C ABI type to i32/u32)")))))))));
+}
+
+/// Check every `(export-c ...)` parameter type against the target Alien function's normalized and raw types, enforcing
+/// `--strict-c-abi` 64-bit integer soundness when `strict-p` is non-nil.
+pub fn xa_ffi_check_exp_params_loop_opts(ffi_ps: Val, norm_ps: Val, raw_ps: Val, idx: Val, csym: Val, afn: Val, strict_p: Val) -> Val {
     if ffi_ps.is_none() {
         true
     } else {
         let fty = tail(head(ffi_ps));
         let nty = (if pairp(norm_ps) { head(norm_ps) } else { 0 });
         let rty = (if pairp(raw_ps) { head(raw_ps) } else { None });
-        if al_truthy(&(xa_ffi_alien_type_compat_p(fty, nty, rty, None))) {
-            xa_ffi_check_exp_params_loop(tail(ffi_ps), (if pairp(norm_ps) { tail(norm_ps) } else { None }), (if pairp(raw_ps) { tail(raw_ps) } else { None }), al_wrap((idx + 1)), csym, afn)
+        if (al_truthy(&(strict_p)) && al_truthy(&(xa_ffi_strict_i64_narrow_p(fty, nty, rty)))) {
+            xa_ffi_strict_i64_err(concat("export-c ", csym), idx, afn, rty)
+        } else if al_truthy(&(xa_ffi_alien_type_compat_p(fty, nty, rty, None))) {
+            xa_ffi_check_exp_params_loop_opts(tail(ffi_ps), (if pairp(norm_ps) { tail(norm_ps) } else { None }), (if pairp(raw_ps) { tail(raw_ps) } else { None }), al_wrap((idx + 1)), csym, afn, strict_p)
         } else {
             panic!("{}", concat("FFI error in export-c ", concat(csym, concat(": parameter ", concat(idx.to_string(), concat(" of ", concat(afn, concat(" is incompatible with FFI type ", fty))))))));
         }
     }
+}
+
+/// Check every `(export-c ...)` parameter type against the target Alien function's normalized and raw types.
+pub fn xa_ffi_check_exp_params_loop(ffi_ps: Val, norm_ps: Val, raw_ps: Val, idx: Val, csym: Val, afn: Val) -> Val {
+    xa_ffi_check_exp_params_loop_opts(ffi_ps, norm_ps, raw_ps, idx, csym, afn, None)
 }
 
 /// Detect optional-arity markers even when parsed as ordinary parameter names.
@@ -884,6 +1037,8 @@ pub fn xa_ffi_validate_exports_loop(exps: Val, mod_: Val, isa: Val, sym_pfx: Val
         let afn = xa_ffi_exp_alien_fn(d);
         let ps = xa_ffi_exp_params(d);
         let rty = xa_ffi_exp_ret(d);
+        let on_err = xa_ffi_exp_on_error(d);
+        let strict_p = xa_cmod_strict_c_abi_p(mod_);
         let nsym = xa_ffi_norm_sym(sym_pfx, csym);
         let _ns = if xa_ffi_internal_prefix(csym).is_none() {
             xa_ffi_check_c_symbol_namespace(nsym)
@@ -897,6 +1052,11 @@ pub fn xa_ffi_validate_exports_loop(exps: Val, mod_: Val, isa: Val, sym_pfx: Val
             panic!("{}", concat("FFI error: export-c symbol ", concat(csym, concat(" is reserved: ", why))))
         };
         let _rok = xa_ffi_check_abi_regs(ps, isa, concat("export-c ", csym));
+        let _werr = if ((isa == "wasm32") && (rty == "c-ptr") && (on_err > 4294967295)) {
+            panic!("{}", concat("FFI error in export-c ", concat(csym, ": :on-error value for wasm32 c-ptr must fit in u32 [0, 4294967295]")))
+        } else {
+            true
+        };
         let hit = xa_sb_get_val(nsym, tbl);
         if (!hit.is_none()) {
             panic!("{}", concat("FFI error: export-c symbol collides with ", concat(head(hit).to_string(), concat(" symbol ", nsym))));
@@ -925,7 +1085,7 @@ pub fn xa_ffi_validate_exports_loop(exps: Val, mod_: Val, isa: Val, sym_pfx: Val
                 let raw_rec = (if stypes.is_none() { None } else { xa_sb_get_val(concat(" ?ffi_raw:", afn), stypes) });
                 let raw_ps = (if pairp(raw_rec) { head(raw_rec) } else { None });
                 let raw_ret = (if pairp(raw_rec) { tail(raw_rec) } else { None });
-                let _pok = xa_ffi_check_exp_params_loop(ps, norm_ps, raw_ps, 0, csym, afn);
+                let _pok = xa_ffi_check_exp_params_loop_opts(ps, norm_ps, raw_ps, 0, csym, afn, strict_p);
                 if (xa_ffi_alien_type_compat_p(rty, norm_ret, raw_ret, true)).is_none() {
                     panic!("{}", concat("FFI error in export-c ", concat(csym, concat(": return type of ", concat(afn, concat(" is incompatible with FFI type ", rty))))));
                 } else {
@@ -1342,20 +1502,28 @@ pub fn xa_ffi_cb_descs_frozen(ds: Val, acc: Val) -> Val {
     }
 }
 
-/// Check every callback parameter type against the target Alien function's normalized and raw parameter types.
-pub fn xa_ffi_check_cb_params_loop(ffi_ps: Val, norm_ps: Val, raw_ps: Val, idx: Val, afn: Val) -> Val {
+/// Check every callback parameter type against the target Alien function's normalized and raw parameter types,
+/// enforcing `--strict-c-abi` 64-bit integer soundness when `strict-p` is non-nil.
+pub fn xa_ffi_check_cb_params_loop_opts(ffi_ps: Val, norm_ps: Val, raw_ps: Val, idx: Val, afn: Val, strict_p: Val) -> Val {
     if ffi_ps.is_none() {
         true
     } else {
         let fty = tail(head(ffi_ps));
         let nty = (if pairp(norm_ps) { head(norm_ps) } else { 0 });
         let rty = (if pairp(raw_ps) { head(raw_ps) } else { None });
-        if al_truthy(&(xa_ffi_alien_type_compat_p(fty, nty, rty, None))) {
-            xa_ffi_check_cb_params_loop(tail(ffi_ps), (if pairp(norm_ps) { tail(norm_ps) } else { None }), (if pairp(raw_ps) { tail(raw_ps) } else { None }), al_wrap((idx + 1)), afn)
+        if (al_truthy(&(strict_p)) && al_truthy(&(xa_ffi_strict_i64_narrow_p(fty, nty, rty)))) {
+            xa_ffi_strict_i64_err(concat("ffi-callback ", afn), idx, afn, rty)
+        } else if al_truthy(&(xa_ffi_alien_type_compat_p(fty, nty, rty, None))) {
+            xa_ffi_check_cb_params_loop_opts(tail(ffi_ps), (if pairp(norm_ps) { tail(norm_ps) } else { None }), (if pairp(raw_ps) { tail(raw_ps) } else { None }), al_wrap((idx + 1)), afn, strict_p)
         } else {
             panic!("{}", concat("FFI error in ffi-callback ", concat(afn, concat(": parameter ", concat(idx.to_string(), concat(" of ", concat(afn, concat(" is incompatible with FFI type ", fty))))))));
         }
     }
+}
+
+/// Check every callback parameter type against the target Alien function's normalized and raw parameter types.
+pub fn xa_ffi_check_cb_params_loop(ffi_ps: Val, norm_ps: Val, raw_ps: Val, idx: Val, afn: Val) -> Val {
+    xa_ffi_check_cb_params_loop_opts(ffi_ps, norm_ps, raw_ps, idx, afn, None)
 }
 
 /// Validate all collected callback descriptors against their target top-level Alien `def` functions.
@@ -1392,7 +1560,7 @@ pub fn xa_ffi_validate_callbacks_loop(cbs: Val, mod_: Val, isa: Val, funs: Val, 
             let raw_rec = (if stypes.is_none() { None } else { xa_sb_get_val(concat(" ?ffi_raw:", afn), stypes) });
             let raw_ps = (if pairp(raw_rec) { head(raw_rec) } else { None });
             let raw_ret = (if pairp(raw_rec) { tail(raw_rec) } else { None });
-            let _pok = xa_ffi_check_cb_params_loop(ps, norm_ps, raw_ps, 0, afn);
+            let _pok = xa_ffi_check_cb_params_loop_opts(ps, norm_ps, raw_ps, 0, afn, xa_cmod_strict_c_abi_p(mod_));
             if (xa_ffi_alien_type_compat_p(rty, norm_ret, raw_ret, true)).is_none() {
                 panic!("{}", concat("FFI error in ffi-callback ", concat(afn, concat(": return type of ", concat(afn, concat(" is incompatible with FFI type ", rty))))));
             } else {
@@ -2161,8 +2329,9 @@ pub fn xa_ffi_collect_cb_typedefs_decls(decls: Val, pfx: Val, cb_map: Val, idx: 
     }
 }
 
-/// Format all `(export-c ...)` entries into C99 function prototype lines, using `cb-map` for any callback typedefs.
-pub fn xa_ffi_emit_exports_loop_cb(exps: Val, cb_map: Val, acc: Val) -> Val {
+/// Format all `(export-c ...)` entries into C99 function prototype lines, using `cb-map` for callback typedefs and
+/// annotating non-zero `:on-error` sentinels with `<pfx>alien_last_error()`.
+pub fn xa_ffi_emit_exports_loop_cb_pfx(exps: Val, cb_map: Val, pfx: Val, acc: Val) -> Val {
     if exps.is_none() {
         acc
     } else {
@@ -2170,11 +2339,22 @@ pub fn xa_ffi_emit_exports_loop_cb(exps: Val, cb_map: Val, acc: Val) -> Val {
         let csym = xa_ffi_exp_c_sym(d);
         let ps = xa_ffi_exp_params(d);
         let rty = xa_ffi_exp_ret(d);
+        let on_err = xa_ffi_exp_on_error(d);
         let ret_c = xa_ffi_type_to_c99(rty);
         let ps_c = xa_ffi_c99_params_loop_cb(ps, 0, HashMap::new(), cb_map, "");
-        let line = concat(xa_ffi_c99_decl(ret_c, csym), concat("(", concat(ps_c, ");\n")));
-        xa_ffi_emit_exports_loop_cb(tail(exps), cb_map, concat(acc, line))
+        let note = if (on_err == 0) {
+            ""
+        } else {
+            concat(" /* returns ", concat(on_err.to_string(), concat(" on runtime/lifecycle error; inspect ", concat(pfx, "alien_last_error() */"))))
+        };
+        let line = concat(xa_ffi_c99_decl(ret_c, csym), concat("(", concat(ps_c, concat(");", concat(note, "\n")))));
+        xa_ffi_emit_exports_loop_cb_pfx(tail(exps), cb_map, pfx, concat(acc, line))
     }
+}
+
+/// Format all `(export-c ...)` entries into C99 function prototype lines, using `cb-map` for any callback typedefs.
+pub fn xa_ffi_emit_exports_loop_cb(exps: Val, cb_map: Val, acc: Val) -> Val {
+    xa_ffi_emit_exports_loop_cb_pfx(exps, cb_map, "", acc)
 }
 
 /// Format all `(export-c ...)` entries into C99 function prototype lines.
@@ -2271,7 +2451,7 @@ pub fn xa_ffi_emit_header_ext(exports: Val, externs: Val, lib_pfx: Val) -> Val {
         let body = if exports.is_none() {
             ""
         } else {
-            concat("/* User-exported Alien functions (export-c) */\n", concat(xa_ffi_emit_exports_loop_cb(exports, cb_map, ""), "\n"))
+            concat("/* User-exported Alien functions (export-c) */\n", concat(xa_ffi_emit_exports_loop_cb_pfx(exports, cb_map, pfx, ""), "\n"))
         };
         let ftr = concat("#ifdef __cplusplus\n}\n#endif\n\n#endif /* ", concat(guard, " */\n"));
         xa_ffi_join_strs(vec![hdr, incs, cb_sec, life, body, ftr], "")
