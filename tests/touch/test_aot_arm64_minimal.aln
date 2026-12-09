@@ -23,6 +23,7 @@
 (import touch.aot_arm64_emit :as em)
 (import touch.aot_arm64_enc :as enc)
 (import touch.aot_arm64_mir :as mir)
+(import touch.aot_arm64_opt :as ao)
 (import touch.aot_arm64_stubs :as stubs)
 (import touch.fe :as fe)
 (import touch.proto_ids :as p)
@@ -707,39 +708,60 @@
     (match fr
       ((fe/FeErr _ m) (progn (print (cat "[FAIL] w23c fe-compile: " m)) 1))
       ((fe/FeOk m)
-       (let* ((r-ios (aa/aot-arm64-emit-obj m "w23c" (aa/TgtIosArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
-              (bs (aa/aot-arm64-ok-bytes r-ios))
-              (flags (read-u32-le bs 24))
-              ;; Mach-O layout: 32B header + 72B LC_SEGMENT_64 + 80B __text section_64 -> __const starts @184:
-              ;; vmaddr u64 @184+32=216, fileoff u32 @184+48=232.
-              (const-addr (read-u32-le bs 216))
-              (const-off  (read-u32-le bs 232))
-              ;; Require fe-compile to succeed AND aot-arm64-emit-obj to fail with the exact 4096 B page-guard error.
-              (huge-err (match fr-huge
-                          ((fe/FeErr _ _) nil)
-                          ((fe/FeOk mh)
-                           (let ((rh (aa/aot-arm64-emit-obj mh "w23ch" (aa/TgtIosArm64) 0)))
-                             (let ((msg (aa/aot-arm64-err-msg rh)))
-                               (and (= (aa/aot-arm64-err-code rh) (p/AM-ERR-VERIFY))
-                                    (>= (len msg) 48)
-                                    (equal (sub msg 0 48) "aot_arm64: stack frame exceeds 4096 B page guard")))))))
-              (okbig-ok (match fr-okbig
-                          ((fe/FeErr _ _) nil)
-                          ((fe/FeOk mb)
-                           (not (aa/aot-arm64-err? (aa/aot-arm64-emit-obj mb "w23cb" (aa/TgtIosArm64) 0)))))))
-         (cond
-           ((not norm-ok)
-            (progn (print "[FAIL] w23c u32/bool return normalization opcodes missing in stubs") 1))
-           ((not (= flags 0))
-            (progn (print (cat "[FAIL] w23c full Mach-O must clear MH_SUBSECTIONS_VIA_SYMBOLS, got flags=" (str flags))) 1))
-           ((or (not (= (fxand const-addr 7) 0)) (not (= (fxand const-off 7) 0)))
-            (progn (print (cat "[FAIL] w23c Mach-O __const misaligned: addr=" (str const-addr) " off=" (str const-off))) 1))
-           ((not huge-err)
-            (progn (print "[FAIL] w23c oversized >4096 B stack frame was not rejected with exact 4096 B page-guard error") 1))
-           ((not okbig-ok)
-            (progn (print "[FAIL] w23c accepted <=4096 B near-boundary stack frame unexpectedly rejected") 1))
-           (t
-            (progn (print "[PASS] w23c ARM64 audit guards: Mach-O flags=0, 8B-aligned __const, u32/bool ret norm & 4096B frame cap (reject+accept) verified") 0))))))))
+        (let* ((r-ios (aa/aot-arm64-emit-obj m "w23c" (aa/TgtIosArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
+               (bs (aa/aot-arm64-ok-bytes r-ios))
+               (flags (read-u32-le bs 24))
+               ;; Mach-O layout: 32B header + 72B LC_SEGMENT_64 + 80B __text section_64 -> __const starts @184:
+               ;; vmaddr u64 @184+32=216, fileoff u32 @184+48=232.
+               (const-addr (read-u32-le bs 216))
+               (const-off  (read-u32-le bs 232))
+               ;; Require fe-compile to succeed AND aot-arm64-emit-obj to fail with the exact 4096 B page-guard error.
+               (huge-err
+                 (match fr-huge
+                   ((fe/FeErr _ _) nil)
+                   ((fe/FeOk mh)
+                     (let* ((rh (aa/aot-arm64-emit-obj mh "w23ch" (aa/TgtIosArm64) 0))
+                            (msg (aa/aot-arm64-err-msg rh)))
+                       (and (= (aa/aot-arm64-err-code rh) (p/AM-ERR-VERIFY))
+                            (>= (len msg) 48)
+                            (equal (sub msg 0 48) "aot_arm64: stack frame exceeds 4096 B page guard"))))))
+               (okbig-ok (match fr-okbig
+                           ((fe/FeErr _ _) nil)
+                           ((fe/FeOk mb)
+                            (not (aa/aot-arm64-err? (aa/aot-arm64-emit-obj mb "w23cb" (aa/TgtIosArm64) 0)))))))
+          (cond
+            ((not norm-ok)
+             (progn (print "[FAIL] w23c u32/bool return normalization opcodes missing in stubs") 1))
+            ((not (= flags 0))
+             (progn (print (cat "[FAIL] w23c full Mach-O must clear MH_SUBSECTIONS_VIA_SYMBOLS, got flags=" (str flags))) 1))
+            ((or (not (= (fxand const-addr 7) 0)) (not (= (fxand const-off 7) 0)))
+             (progn (print (cat "[FAIL] w23c Mach-O __const misaligned: addr=" (str const-addr) " off=" (str const-off))) 1))
+            ((not huge-err)
+             (progn (print "[FAIL] w23c oversized >4096 B stack frame was not rejected with exact 4096 B page-guard error") 1))
+            ((not okbig-ok)
+             (progn (print "[FAIL] w23c accepted <=4096 B near-boundary stack frame unexpectedly rejected") 1))
+            (t
+             (progn (print "[PASS] w23c ARM64 audit guards: Mach-O flags=0, 8B-aligned __const, u32/bool ret norm & 4096B frame cap (reject+accept) verified") 0))))))))
+
+;; Verify aot_arm64_opt never drops string literal conditions whose materialization can fail at runtime.
+(def- check-opt-str-materialization () -> i64 (!io)
+  (let* ((src1 (cat "(def init () -> i64 (if \"hi\" 42 0))\n"
+                    "(def update ((s i64) (ev Event)) (cons s nil))\n"
+                    "(def view ((s i64)) (v-text 1 (default-style) \"ok\"))\n"))
+         (src2 (cat "(def init () -> bool (not \"hi\"))\n"
+                    "(def update ((s bool) (ev Event)) (cons s nil))\n"
+                    "(def view ((s bool)) (v-text 1 (default-style) \"ok\"))\n"))
+         (ok1 (match (fe/fe-compile src1)
+                ((fe/FeErr _ _) nil)
+                ((fe/FeOk m) (match (ao/fold-expr (fe/mirfn-body (car (fe/mirmod-fns m))))
+                               ((fe/MEIf _ _ _) t) (_ nil)))))
+         (ok2 (match (fe/fe-compile src2)
+                ((fe/FeErr _ _) nil)
+                ((fe/FeOk m) (match (ao/fold-expr (fe/mirfn-body (car (fe/mirmod-fns m))))
+                               ((fe/MENot _) t) (_ nil))))))
+    (if (and ok1 ok2)
+      (progn (print "[PASS] aot_arm64_opt preserves string literal materialization in if/not") 0)
+      (progn (print "[FAIL] aot_arm64_opt dropped string literal condition") 1))))
 
 ;; Top-level test driver: emit for every (target, profile) combination.
 (def- run-all () -> i64 (!io !fs-ro)
@@ -769,8 +791,9 @@
          (f16 (check-w392-cstr-guard))
          (f17 (check-w22e-struct-vec3-reg-stubs))
          (f18 (check-w23a-vec45-struct4-leaf))
-         (f19 (check-w23c-audit-guards)))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 f19))))))))))))))))))))
+         (f19 (check-w23c-audit-guards))
+         (f20 (check-opt-str-materialization)))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 f20)))))))))))))))))))))
 
 ;; Entry point: discard SCRATCH_DIR arg if supplied; exit 0 on all-pass.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro)

@@ -94,10 +94,6 @@
            ((fe/MEInt v) (fe/MEInt v))
            (_ (fe/MEOr es))))))
 
-  ;; Check membership of an integer key in a case-arm key list.
-  (def- list-has-int? ((ks (list i64)) (v i64)) -> bool
-    (cond ((null ks) nil) ((= (car ks) v) t) (t (list-has-int? (cdr ks) v))))
-
   ;; Bound operands before multiplying in the host's fixnum representation.
   (def- small? ((v i64)) -> bool (and (>= v -536870912) (<= v 536870912)))
 
@@ -153,13 +149,6 @@
           (fold-let-env (cdr xs) body (put cenv nm v1) kept)
           (fold-let-env (cdr xs) body (del cenv nm) (cons (fe/make-mirbind nm v1) kept))))))
 
-  (def- fold-case-const-env ((v i64) (arms (list fe/MirCaseArm)) (def-e fe/MirExpr)
-                             (cenv (map str fe/MirExpr))) -> fe/MirExpr
-    (cond
-      ((null arms) (fold-env def-e cenv))
-      ((list-has-int? (fe/mircasearm-keys (car arms)) v) (fold-env (fe/mircasearm-body (car arms)) cenv))
-      (t (fold-case-const-env v (cdr arms) def-e cenv))))
-
   ;; Drop an unreachable branch only after evaluating the condition at compile time.
   (def- fold-if-env ((c fe/MirExpr) (yes fe/MirExpr) (no fe/MirExpr) (cenv (map str fe/MirExpr))) -> fe/MirExpr
     (match c
@@ -182,10 +171,8 @@
       ((fe/MELet bs body) (fold-let-env bs body cenv nil))
       ((fe/MEIf c yes no) (fold-if-env (fold-env c cenv) yes no cenv))
       ((fe/MECase sc arms def-e)
-       (let ((sc1 (fold-env sc cenv)))
-         (match sc1
-           ((fe/MEInt v) (fold-case-const-env v arms def-e cenv))
-           (_ (fe/MECase sc1 (fold-cases-env arms cenv nil) (fold-env def-e cenv))))))
+       ;; Leave case dispatch metered at runtime so key equality work matches VM/C11.
+       (fe/MECase (fold-env sc cenv) (fold-cases-env arms cenv nil) (fold-env def-e cenv)))
       ((fe/MEMatch sc arms) (fe/MEMatch (fold-env sc cenv) (fold-matches-env arms cenv nil)))
       ((fe/MEAnd es) (fold-and (fold-list-env es cenv nil)))
       ((fe/MEOr es) (fold-or (fold-list-env es cenv nil)))

@@ -343,15 +343,17 @@
   (def- lower-into-slots ((es (list fe/MirExpr)) (env (list (pair str i64))) (st WFnSt)) -> WLowRes
     (let ((n (len es)))
       ;; The core has 4096 i64 slots; the wrapper reserves one for *err.
-      (if (> n 4095)
-        (WLowErr (p/AM-ERR-VERIFY) "aot_wasm32: aggregate exceeds scratch capacity (4095 slots)")
-        (if (<= n 64)
-          (match (lower-args-stack es env (note-slots st n))
-            ((WLowErr c m) (WLowErr c m))
-            ((WLowOk s1) (WLowOk (drain-stack-slots s1 n))))
-          (match (lower-slot-pairs es env (note-slots st n))
-            ((WLowErr c m) (WLowErr c m))
-            ((WLowOk s1) (WLowOk (store-slots s1 (- n 1)))))))))
+      (cond
+        ((> n 4095)
+         (WLowErr (p/AM-ERR-VERIFY) "aot_wasm32: aggregate exceeds scratch capacity (4095 slots)"))
+        ((<= n 64)
+         (match (lower-args-stack es env (note-slots st n))
+           ((WLowErr c m) (WLowErr c m))
+           ((WLowOk s1) (WLowOk (drain-stack-slots s1 n)))))
+        (t
+         (match (lower-slot-pairs es env (note-slots st n))
+           ((WLowErr c m) (WLowErr c m))
+           ((WLowOk s1) (WLowOk (store-slots s1 (- n 1)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Control Flow: let, if, case, match, and, or, not, progn
@@ -792,23 +794,25 @@
       ((fe/MEStrOp op args) (lower-strop op args env st in-tail))
       ((fe/MEPrim op args) (lower-prim op args env st in-tail))
       ((fe/MEMkStruct tidx cid args)
-       (if (= tidx 32000)
-         (WLowErr (p/AM-ERR-VERIFY) "Event constructors cannot be called directly")
-         (let ((n (len args))
-               ;; Plain structs (cid==0) pass compact (tidx+1) < 65536 (2B LEB vs 4B); __w_mk_struct shifts <<16.
-               (tag (if (= cid 0) (+ tidx 1) (opt/runtime-struct-tag tidx cid))))
-           (if (and (> n 0) (opt/all-const-amvals? args))
-             (let* ((ir (wpool-intern-kvec (wfnst-pool st) (opt/encode-kvec-bytes args)))
-                    (s1 (with-pool st (car ir)))
-                    (s3 (emit-op-s s1 (we/OP-I32-CONST) tag))
-                    (s4 (emit-ro-addr s3 (cdr ir)))
-                    (s5 (emit-op-s s4 (we/OP-I32-CONST) n)))
-               (WLowOk (emit-err-maybe (emit-op-u s5 (we/OP-CALL) (FN-LOCAL-MK-STRUCT)) in-tail)))
-             (if (and (>= n 1) (<= n 6))
+        (if (= tidx 32000)
+          (WLowErr (p/AM-ERR-VERIFY) "Event constructors cannot be called directly")
+          (let ((n (len args))
+                ;; Plain structs (cid==0) pass compact (tidx+1) < 65536 (2B LEB vs 4B); __w_mk_struct shifts <<16.
+                (tag (if (= cid 0) (+ tidx 1) (opt/runtime-struct-tag tidx cid))))
+            (cond
+              ((and (> n 0) (opt/all-const-amvals? args))
+               (let* ((ir (wpool-intern-kvec (wfnst-pool st) (opt/encode-kvec-bytes args)))
+                      (s1 (with-pool st (car ir)))
+                      (s3 (emit-op-s s1 (we/OP-I32-CONST) tag))
+                      (s4 (emit-ro-addr s3 (cdr ir)))
+                      (s5 (emit-op-s s4 (we/OP-I32-CONST) n)))
+                 (WLowOk (emit-err-maybe (emit-op-u s5 (we/OP-CALL) (FN-LOCAL-MK-STRUCT)) in-tail))))
+              ((and (>= n 1) (<= n 6))
                (match (lower-args-stack args env (emit-op-s st (we/OP-I32-CONST) tag))
                  ((WLowErr c m) (WLowErr c m))
                  ((WLowOk s1)
-                  (WLowOk (emit-err-maybe (emit-op-u s1 (we/OP-CALL) (+ (FN-LOCAL-MK-STRUCT1) (- n 1))) in-tail))))
+                  (WLowOk (emit-err-maybe (emit-op-u s1 (we/OP-CALL) (+ (FN-LOCAL-MK-STRUCT1) (- n 1))) in-tail)))))
+              (t
                (let ((base 0))
                  (match (lower-into-slots args env st)
                    ((WLowErr c m) (WLowErr c m))
@@ -982,15 +986,15 @@
                     (cat (bytes-byte (we/OP-I64-CONST)) (we/s64-leb 1) (bytes-byte (we/OP-END)))))
 
   (def- compile-all-fns ((fns (list fe/MirFn)) (idx i64) (live (map i64 bool))
-                         (wp WPool) (acc (list str)))
-      -> (res/Result (pair (list str) WPool) (pair i64 str))
-    (if (null fns)
-      (res/Ok (cons (reverse acc) wp))
-      (if (not (has live idx))
-        (compile-all-fns (cdr fns) (+ idx 1) live wp (cons (dead-stub-body) acc))
-        (match (compile-one-fn (car fns) wp)
-          ((res/Err e) (res/Err e))
-          ((res/Ok pr) (compile-all-fns (cdr fns) (+ idx 1) live (cdr pr) (cons (car pr) acc)))))))
+                         (wp WPool) (acc (list str))) -> (res/Result (pair (list str) WPool) (pair i64 str))
+    (cond
+      ((null fns) (res/Ok (cons (reverse acc) wp)))
+      ((not (has live idx))
+       (compile-all-fns (cdr fns) (+ idx 1) live wp (cons (dead-stub-body) acc)))
+      (t
+       (match (compile-one-fn (car fns) wp)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pr) (compile-all-fns (cdr fns) (+ idx 1) live (cdr pr) (cons (car pr) acc)))))))
 
   ;; Exported vtable wrappers:
   ;;   kind 0: init(ctx:i32, out:i32) -> i32
