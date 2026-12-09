@@ -1136,7 +1136,8 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_bytes_to_f32_vec") or
             al_equal(nm, "rt_b_bytes_crc32c") or
             al_equal(nm, "rt_b_bytes_keccak_absorb") or
-            al_equal(nm, "rt_b_bytes_blake2b")):
+            al_equal(nm, "rt_b_bytes_blake2b") or
+            al_equal(nm, "rt_b_bytes_modexp_ct")):
             return 3
         elif (al_equal(nm, "rt_b_bytes_find_byte_in") or
             al_equal(nm, "rt_b_bytes_xxh32") or

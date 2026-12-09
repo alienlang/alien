@@ -873,10 +873,11 @@ func xaAirM4bNonjitStubsIr(rtNames any) any {
 	withShani := func() any { if alTruthy(xaRtShaniNeededP(rtNames)) { return xaAppendFast(base, reverse(xaAirM4bTrampShaniOnlyIr(nil))) }; return base }()
 	withAead := func() any { if alTruthy(xaRtAeadNeededP(rtNames)) { return xaAppendFast(withShani, xaRtAeadX64Ir()) }; return withShani }()
 	withEcc := func() any { if alTruthy(xaRtEccNeededP(rtNames)) { return xaAppendFast(withAead, xaRtEccX64Ir()) }; return withAead }()
+	withModexp := func() any { if alTruthy(xaRtModexpNeededP(rtNames)) { return xaAppendFast(withEcc, xaRtModexpX64Ir()) }; return withEcc }()
 	if alTruthy(xaRtFfiBmi2NeededP(rtNames)) {
-		return xaAppendFast(withEcc, xaRtFfiBmi2X64Ir())
+		return xaAppendFast(withModexp, xaRtFfiBmi2X64Ir())
 	} else {
-		return withEcc
+		return withModexp
 	}
 }
 
@@ -924,7 +925,10 @@ func xaAirM4bJitCompatIr() any {
 		),
 		xaAppendFast(
 			reverse(xaAirM4bTrampShaniOnlyIr(nil)),
-			xaAppendFast(xaRtAeadX64Ir(), xaAppendFast(xaRtEccX64Ir(), xaRtFfiBmi2X64Ir())),
+			xaAppendFast(
+				xaRtAeadX64Ir(),
+				xaAppendFast(xaRtEccX64Ir(), xaAppendFast(xaRtModexpX64Ir(), xaRtFfiBmi2X64Ir())),
+			),
 		),
 	)
 }

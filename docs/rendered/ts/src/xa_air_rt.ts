@@ -720,8 +720,23 @@ export function xaAirRtNogcExtP(fnm: unknown): unknown {
                                                           (
                                                             al_equal(fnm, "rt_ecc_lookup_hw") ||
                                                             (
-                                                              al_equal(fnm, "rt_ffi_bmi2_probe") ||
-                                                              (al_equal(fnm, "rt_ffi_leb128_dec_bmi2") || al_equal(fnm, "rt_ffi_leb128_enc_bmi2"))
+                                                              al_equal(fnm, "rt_modexp_hw_probe") ||
+                                                              (
+                                                                al_equal(fnm, "rt_mont_mul_hw") ||
+                                                                (
+                                                                  al_equal(fnm, "rt_mont_sqr_hw") ||
+                                                                  (
+                                                                    al_equal(fnm, "rt_mont_gather_hw") ||
+                                                                    (
+                                                                      al_equal(fnm, "rt_mont_rmodn_hw") ||
+                                                                      (
+                                                                        al_equal(fnm, "rt_ffi_bmi2_probe") ||
+                                                                        (al_equal(fnm, "rt_ffi_leb128_dec_bmi2") || al_equal(fnm, "rt_ffi_leb128_enc_bmi2"))
+                                                                      )
+                                                                    )
+                                                                  )
+                                                                )
+                                                              )
                                                             )
                                                           )
                                                         )
@@ -794,15 +809,20 @@ export function xaAirRtDefaultSigs(): unknown {
   const m_36 = xaSbPut("rt_fe25519_ed_dbl_hw", ["i64"], m_35);
   const m_37 = xaSbPut("rt_fe25519_ed_add_hw", ["i64"], m_36);
   const m_38 = xaSbPut("rt_ecc_lookup_hw", ["i64"], m_37);
-  const m_39 = xaSbPut("rt_ffi_bmi2_probe", ["i64"], m_38);
-  const m_40 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["val"], m_39);
-  const m_41 = xaSbPut("rt_ffi_leb128_enc_bmi2", ["val"], m_40);
-  const m_42 = xaSbPut("rt_b_xa_try", ["val"], m_41);
-  const m_43 = xaSbPut("rt_unwind_return", null, m_42);
-  const m_44 = xaSbPut("rt_lib_run_init_on_tc", ["i64"], m_43);
-  const m_45 = xaSbPut("rt_restore_heap_regs", null, m_44);
-  const m_46 = xaSbPut("xa_init_program", null, m_45);
-  return m_46;
+  const m_39 = xaSbPut("rt_modexp_hw_probe", ["i64"], m_38);
+  const m_40 = xaSbPut("rt_mont_mul_hw", ["i64"], m_39);
+  const m_41 = xaSbPut("rt_mont_sqr_hw", ["i64"], m_40);
+  const m_42 = xaSbPut("rt_mont_gather_hw", ["i64"], m_41);
+  const m_43 = xaSbPut("rt_mont_rmodn_hw", ["i64"], m_42);
+  const m_44 = xaSbPut("rt_ffi_bmi2_probe", ["i64"], m_43);
+  const m_45 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["val"], m_44);
+  const m_46 = xaSbPut("rt_ffi_leb128_enc_bmi2", ["val"], m_45);
+  const m_47 = xaSbPut("rt_b_xa_try", ["val"], m_46);
+  const m_48 = xaSbPut("rt_unwind_return", null, m_47);
+  const m_49 = xaSbPut("rt_lib_run_init_on_tc", ["i64"], m_48);
+  const m_50 = xaSbPut("rt_restore_heap_regs", null, m_49);
+  const m_51 = xaSbPut("xa_init_program", null, m_50);
+  return m_51;
 }
 
 /** Pre-scans module forms to collect every routine's declared return-type list before lowering calls. */

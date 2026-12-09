@@ -1107,7 +1107,11 @@ pub fn xcl_x64_ecc_leaves() -> Val {
         "rt_p256_madd_hw",
         "rt_fe25519_ed_dbl_hw",
         "rt_fe25519_ed_add_hw",
-        "rt_ecc_lookup_hw"
+        "rt_ecc_lookup_hw",
+        "rt_mont_mul_hw",
+        "rt_mont_sqr_hw",
+        "rt_mont_gather_hw",
+        "rt_mont_rmodn_hw"
     ]
 }
 
@@ -1149,7 +1153,7 @@ pub fn xcl_policy(arch: String, name: String) -> Val {
             vec!["rt_sha1_blocks_shani", 2, 0]
         ]
     };
-    if ((arch == "x86-64") && (name == "rt_ecc_hw_probe")) {
+    if ((arch == "x86-64") && ((name == "rt_ecc_hw_probe") || (name == "rt_modexp_hw_probe"))) {
         vec![0, 0]
     } else if ((arch == "x86-64") && al_truthy(&(member(name, xcl_x64_ecc_leaves())))) {
         vec![3, 0]
@@ -1209,7 +1213,8 @@ pub fn xcl_known_leaves(arch: String) -> Val {
                 "rt_pqmul_avx2",
                 "rt_sha256_blocks_shani",
                 "rt_sha1_blocks_shani",
-                "rt_ecc_hw_probe"
+                "rt_ecc_hw_probe",
+                "rt_modexp_hw_probe"
             ],
             xcl_x64_ecc_leaves()
         )
@@ -1300,7 +1305,10 @@ pub fn xcl_audit(code: String, p: i64, size: i64, addr: i64, arch: String, sym_2
     let pk = al_at(pol, 0);
     let av = xcl_av(arch, pk);
     let ctxk = (if (arch == "aarch64") { 0 } else { 7 });
-    let init_regs = (if (pk == 1) { vec![cons(ctxk, 3)] } else { (if ((arch == "x86-64") && ((sym_2 == "rt_p256_madd_hw") || (sym_2 == "rt_fe25519_ed_add_hw"))) { vec![cons(2, 2)] } else { (if ((arch == "x86-64") && (sym_2 == "rt_ecc_lookup_hw")) { vec![cons(8, 2)] } else { None }) }) });
+    let init_regs = (if (pk == 1) { vec![cons(ctxk, 3)] } else { (if ((arch == "x86-64") &&
+        ((sym_2 == "rt_p256_madd_hw") ||
+            (sym_2 == "rt_fe25519_ed_add_hw") ||
+            (sym_2 == "rt_mont_gather_hw"))) { vec![cons(2, 2)] } else { (if ((arch == "x86-64") && (sym_2 == "rt_ecc_lookup_hw")) { vec![cons(8, 2)] } else { None }) }) });
     let st0 = xcl_init_st(al_at(av, 0), init_regs);
     let extra = (if (pol.len() > 2) { al_at(pol, 2) } else { None });
     let strict_cc = al_eq(extra, sym("strict-cc"));
