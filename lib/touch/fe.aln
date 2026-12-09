@@ -598,15 +598,35 @@
       ((struct-type-named? (mirctor-name (car cs)) types) (res/Some (mirctor-name (car cs))))
       (t (first-struct-name-collision (cdr cs) types))))
 
-  ;; Populate struct fields, ADT constructors, and derived ctor/accessor/pred tables.
+  ;; True iff name already exists across any generated ctor, accessor, or predicate table.
+  (def- helper-name-taken? ((nm str) (ctors (list bi/CtorInfo)) (accs (list bi/AccessorInfo))
+                            (preds (list bi/PredInfo))) -> bool
+    (or (res/some-p (bi/find-ctor ctors nm))
+        (res/some-p (bi/find-accessor accs nm))
+        (res/some-p (bi/find-pred preds nm))))
+
+  ;; Populate struct field accessors, returning Err on any collision with ctors, preds, or accessors.
   (def- register-struct-helpers ((tname str) (tidx i64) (fs (list MirField))
-                                 (fidx i64) (accs (list bi/AccessorInfo))) -> (list bi/AccessorInfo)
+                                 (fidx i64) (ctors (list bi/CtorInfo))
+                                 (preds (list bi/PredInfo))
+                                 (accs (list bi/AccessorInfo)))
+      -> (res/Result (list bi/AccessorInfo) str)
     (if (null fs)
-      accs
+      (res/Ok accs)
       (let* ((fnm (mirfield-name (car fs)))
-             (a1 (bi/make-accessorinfo (cat tname "-" fnm) tidx fidx))
-             (a2 (bi/make-accessorinfo (cat (sx/ascii-lower tname) "-" fnm) tidx fidx)))
-        (register-struct-helpers tname tidx (cdr fs) (+ fidx 1) (cons a2 (cons a1 accs))))))
+             (n1 (cat tname "-" fnm))
+             (n2 (cat (sx/ascii-lower tname) "-" fnm)))
+        (cond
+          ((helper-name-taken? n1 ctors accs preds)
+           (res/Err (cat "duplicate generated accessor name: " n1)))
+          ((and (not (equal n2 n1)) (helper-name-taken? n2 ctors accs preds))
+           (res/Err (cat "duplicate generated accessor name: " n2)))
+          (t
+           (let* ((a1 (bi/make-accessorinfo n1 tidx fidx))
+                  (accs1 (if (equal n2 n1)
+                           (cons a1 accs)
+                           (cons (bi/make-accessorinfo n2 tidx fidx) (cons a1 accs)))))
+             (register-struct-helpers tname tidx (cdr fs) (+ fidx 1) ctors preds accs1)))))))
 
   ;; Register constructors and predicates for all ADT variants.
   (def- register-adt-ctors ((tidx i64) (cs (list MirCtor)) (ctors (list bi/CtorInfo))
@@ -775,30 +795,45 @@
                          (match (parse-field-specs (cdr (cdr items)) stubs nil)
                            ((res/Err e) (P1Err (p/AM-ERR-SCHEMA-MISMATCH) e))
                            ((res/Ok fs)
-                            (cond
-                              ((res/some-p (bi/find-ctor ctors (cat "make-" tname)))
-                               (P1Err (p/AM-ERR-INVALID)
-                                      (cat "duplicate constructor name: make-" tname)))
-                              ;; A struct named like a builtin constructor (EvTap,
-                              ;; AmstI59, ...) would make `(T ...)` patterns
-                              ;; ambiguous; user ADT constructors are checked
-                              ;; against every struct stub in the data branch.
-                              ((res/some-p (bi/find-ctor ctors tname))
-                               (P1Err (p/AM-ERR-INVALID)
-                                      (cat "constructor name collides with struct type name: " tname)))
-                              (t
-                               (let* ((td (make-mirtypedef tname tidx nil fs nil))
-                                      (c1 (bi/make-ctorinfo (cat "make-" tname) tidx 0 (len fs)))
-                                      (c2 (bi/make-ctorinfo (cat "make-" (sx/ascii-lower tname)) tidx 0 (len fs)))
-                                      (p1 (bi/make-predinfo (cat tname "-p") tidx 0))
-                                      (p2 (bi/make-predinfo (cat (sx/ascii-lower tname) "-p") tidx 0))
-                                      (accs1 (register-struct-helpers tname tidx fs 0 accs)))
-                                 (run-pass1-loop (cdr forms) stubs cap-mask
-                                                 (cons td types)
-                                                 (cons c2 (cons c1 ctors))
-                                                 accs1
-                                                 (cons p2 (cons p1 preds))
-                                                 fns fidx))))))))))
+                            (let* ((cn1 (cat "make-" tname))
+                                   (cn2 (cat "make-" (sx/ascii-lower tname)))
+                                   (pn1 (cat tname "-p"))
+                                   (pn2 (cat (sx/ascii-lower tname) "-p")))
+                              (cond
+                                ((or (helper-name-taken? cn1 ctors accs preds)
+                                     (and (not (equal cn2 cn1)) (helper-name-taken? cn2 ctors accs preds)))
+                                 (P1Err (p/AM-ERR-INVALID)
+                                        (cat "duplicate constructor name: " cn1)))
+                                ((or (helper-name-taken? pn1 ctors accs preds)
+                                     (and (not (equal pn2 pn1)) (helper-name-taken? pn2 ctors accs preds)))
+                                 (P1Err (p/AM-ERR-INVALID)
+                                        (cat "duplicate predicate name: " pn1)))
+                                ;; A struct named like a builtin constructor (EvTap,
+                                ;; AmstI59, ...) would make `(T ...)` patterns
+                                ;; ambiguous; user ADT constructors are checked
+                                ;; against every struct stub in the data branch.
+                                ((res/some-p (bi/find-ctor ctors tname))
+                                 (P1Err (p/AM-ERR-INVALID)
+                                        (cat "constructor name collides with struct type name: " tname)))
+                                (t
+                                 (let* ((c1 (bi/make-ctorinfo cn1 tidx 0 (len fs)))
+                                        (ctors1 (if (equal cn2 cn1) (cons c1 ctors)
+                                                  (cons (bi/make-ctorinfo cn2 tidx 0 (len fs)) (cons c1 ctors))))
+                                        (p1 (bi/make-predinfo pn1 tidx 0))
+                                        (preds1 (if (equal pn2 pn1) (cons p1 preds)
+                                                  (cons (bi/make-predinfo pn2 tidx 0) (cons p1 preds)))))
+                                   ;; Check generated accessors against ctors1, prior preds (so a struct's own
+                                   ;; field named `p` keeps native accessor precedence), and existing accessors.
+                                   (match (register-struct-helpers tname tidx fs 0 ctors1 preds accs)
+                                     ((res/Err msg) (P1Err (p/AM-ERR-INVALID) msg))
+                                     ((res/Ok accs1)
+                                      (let ((td (make-mirtypedef tname tidx nil fs nil)))
+                                        (run-pass1-loop (cdr forms) stubs cap-mask
+                                                        (cons td types)
+                                                        ctors1
+                                                        accs1
+                                                        preds1
+                                                        fns fidx))))))))))))))
                    (_ (P1Err (p/AM-ERR-INVALID) "struct name must be a symbol"))))
                 ((equal hd "data")
                  (match (car (cdr items))
@@ -1009,39 +1044,41 @@
                       ((ExOk ee) (ExOk (MEIf ce te ee))))))))))))
         (_ (ExErr (p/AM-ERR-INVALID) "cond clause must be a list")))))
 
-  ;; Lower case arms and default branch.
+  ;; Lower case arms and default branch (rejecting duplicate or non-final defaults).
   (def- lower-case-arms ((arms (list sx/SExpr)) (env FeEnv) (locals (list str))
                          (in-tail bool) (acc (list MirCaseArm))
-                         (def-e MirExpr)) -> ExprRes
+                         (def-e MirExpr) (seen-def bool)) -> ExprRes
     (if (null arms)
       (ExOk (MECase (MENil) (reverse acc) def-e))
-      (match (car arms)
-        ((sx/SList cl)
-         (if (< (len cl) 2)
-           (ExErr (p/AM-ERR-INVALID) "case arm requires key and body")
-           (match (lower-body (cdr cl) env locals in-tail)
-             ((ExErr c m) (ExErr c m))
-             ((ExOk be)
-              (match (car cl)
-                ((sx/SBool tv)
-                 (if tv
-                   (lower-case-arms (cdr arms) env locals in-tail acc be)
-                   (ExErr (p/AM-ERR-INVALID) "invalid false key in case")))
-                ((sx/SSym s)
-                 (if (or (equal s "else") (equal s "_"))
-                   (lower-case-arms (cdr arms) env locals in-tail acc be)
-                   (ExErr (p/AM-ERR-INVALID) (cat "case key must be integer or t: " s))))
-                ((sx/SInt k)
-                 (lower-case-arms (cdr arms) env locals in-tail
-                                  (cons (make-mircasearm (list k) be) acc) def-e))
-                ((sx/SList ks)
-                 (match (sx/parse-case-keys ks nil)
-                   ((res/Err e) (ExErr (p/AM-ERR-INVALID) e))
-                   ((res/Ok iks)
-                    (lower-case-arms (cdr arms) env locals in-tail
-                                     (cons (make-mircasearm iks be) acc) def-e))))
-                (_ (ExErr (p/AM-ERR-INVALID) "invalid case arm key")))))))
-        (_ (ExErr (p/AM-ERR-INVALID) "case arm must be a list")))))
+      (if seen-def
+        (ExErr (p/AM-ERR-INVALID) "case default arm must be last and unique")
+        (match (car arms)
+          ((sx/SList cl)
+           (if (< (len cl) 2)
+             (ExErr (p/AM-ERR-INVALID) "case arm requires key and body")
+             (match (lower-body (cdr cl) env locals in-tail)
+               ((ExErr c m) (ExErr c m))
+               ((ExOk be)
+                (match (car cl)
+                  ((sx/SBool tv)
+                   (if tv
+                     (lower-case-arms (cdr arms) env locals in-tail acc be t)
+                     (ExErr (p/AM-ERR-INVALID) "invalid false key in case")))
+                  ((sx/SSym s)
+                   (if (or (equal s "else") (equal s "_"))
+                     (lower-case-arms (cdr arms) env locals in-tail acc be t)
+                     (ExErr (p/AM-ERR-INVALID) (cat "case key must be integer or t: " s))))
+                  ((sx/SInt k)
+                   (lower-case-arms (cdr arms) env locals in-tail
+                                    (cons (make-mircasearm (list k) be) acc) def-e nil))
+                  ((sx/SList ks)
+                   (match (sx/parse-case-keys ks nil)
+                     ((res/Err e) (ExErr (p/AM-ERR-INVALID) e))
+                     ((res/Ok iks)
+                      (lower-case-arms (cdr arms) env locals in-tail
+                                       (cons (make-mircasearm iks be) acc) def-e nil))))
+                  (_ (ExErr (p/AM-ERR-INVALID) "invalid case arm key")))))))
+          (_ (ExErr (p/AM-ERR-INVALID) "case arm must be a list"))))))
 
   ;; Resolve a constructor pattern head: a registered constructor (user ADT,
   ;; struct `make-*`, Event, AmstVal) or, as in native Alien, a struct type
@@ -1460,7 +1497,7 @@
                  (match (lower-expr (nth 1 items) env locals nil)
                    ((ExErr c m) (ExErr c m))
                    ((ExOk sc)
-                    (match (lower-case-arms (cdr (cdr items)) env locals in-tail nil (MENil))
+                    (match (lower-case-arms (cdr (cdr items)) env locals in-tail nil (MENil) nil)
                       ((ExErr c m) (ExErr c m))
                       ((ExOk ce)
                        (match ce

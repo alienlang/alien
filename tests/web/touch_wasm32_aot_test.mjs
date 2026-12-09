@@ -563,7 +563,29 @@ async function runAdversarial() {
       assert.deepEqual(aot.p2, vm.p2, `${nm}: Direct Wasm32 AOT tap matches VM byte-for-byte`);
     }
 
-    return count + 10;
+    // Wave 19D: self-tail backedge at fuel==1 must trap AM_ERR_FUEL immediately before reaching n==0.
+    // Under buggy fuel<=0, the backedge decrements 1->0 and reaches n==0 ("DONE"), incrementing constStrCalls to 2!
+    const tfPfx = compileFixture({
+      name: "w19d_tail_fuel1", a: 1, b: 0,
+      defs: '(def- spin ((n i64) (s str)) -> str (if (<= n 0) (str-cat s "DONE") (spin (- n 1) (str-cat s "!"))))',
+      expr: '(spin a (State-label s))',
+    });
+    let tfArmed = false, tfConstCalls = 0;
+    const tfAot = await runAot(tfPfx, AM_PROFILE_LEGACY_V1, {
+      beforeTap: () => { tfArmed = true; },
+      hook: (name, args, mem) => {
+        if (tfArmed && name === "am_rt_const_str") {
+          tfConstCalls++;
+          if (tfConstCalls === 1) {
+            new DataView(mem.buffer).setBigInt64(args[0] + 48, 1n, true);
+          }
+        }
+      },
+    });
+    assert.equal(tfConstCalls, 1, "w19d_tail_fuel1: backedge at fuel==1 must trap before reaching n==0 base case");
+    assert.equal(tfAot.p2.status, AM_ERR_FUEL, "w19d_tail_fuel1: self-tail backedge at fuel==1 must trap AM_ERR_FUEL");
+
+    return count + 11;
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
