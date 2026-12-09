@@ -107,34 +107,32 @@ The reference kernel keeps a private [capability index](../lib/os_ref_index.aln)
 
 Every failure string is `CODE: detail` with one registry code. `(os-err-code s)` returns the code. Drivers MUST map native messages onto the registry and MUST NOT emit other codes.
 
-| Code | Meaning |
-|---|---|
-| `ERR_ARG` | Malformed argument (type, range, length bound, empty name). |
-| `ERR_PATH` | Path rejected by the canonicalizer, or outside the slot prefix. |
-| `ERR_RIGHTS` | Slot is valid but lacks a required right, or `revoke-obj` through a narrowed prefix. |
-| `ERR_REVOKED` | The slot or an ancestor was revoked, evicted, or (one-shot) consumed. |
-| `ERR_STALE` | The slot or an ancestor no longer matches an object epoch, owner generation or boot id. |
-| `ERR_PRINCIPAL` | Caller principal does not name a live domain instance (`boot_id`, `dom`, `gen`). |
-| `ERR_STATE` | Operation invalid in the current lifecycle, frame or transfer state. |
-| `ERR_MOVED` | Frame handle used after move, release, unmap, abort or reclamation (told only to the frame's owner or a tombstoned former owner, section 6.3). |
-| `ERR_PERM` | Not the owner, not the required principal, a handle not issued by the scheduler, or a frame handle the caller does not hold. |
-| `ERR_ENOENT` / `ERR_EXIST` | Missing file, directory, or DNS name; file exists on create, or file/directory conflict. |
-| `ERR_CAS` | `(boot_id, expected_rev)` precondition failed. |
-| `ERR_QUOTA` | Per-file, total byte, or file-count quota exceeded. |
-| `ERR_RO` | Immutable prefix or the `framed_ro` latch forbids the operation. |
-| `ERR_ONESHOT` | One-shot slot used for delegation, a non-consuming op, or outside its argument. |
-| `ERR_DST` / `ERR_SIZE` | IPC destination not in `allowed_dst`, or payload over `max_bytes` (direct and staged). |
-| `ERR_LIMIT` | Bounded table, effect queue, step budget, per-domain frame quota, per-sender reservation cap, or 52-bit counter exhausted. |
-| `ERR_NOSYS` | Op not implemented by this driver profile (section 9.4). |
-| `ERR_KIND` | Handle kind does not fit the request. |
-| `ERR_CORRUPT` | On-media checksum, AEAD tag, wire framing, policy floor, or manifest integrity check failed. |
-| `ERR_SIG` | A required signature is missing, below threshold, of a disabled role, or a trusted key's signature fails ([boot, packages & keystore design](ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md)). |
-| `ERR_ROLLBACK` | A floor, epoch or freshness record would move backwards, or a same-generation fork or an unauthorized successor was presented. |
-| `ERR_DEV_FAULT` | Device-reported failure, bus or IOMMU fault, or quarantine ([HW-HAL design](ALIEN-OS-HW-HAL-DESIGN.md) Section 4.2). |
-| `ERR_DEV_TIMEOUT` | A bounded device wait expired (HW-HAL design Section 4.2). |
-| `ERR_NET_RESET` | A network transport, TLS handshake, or interface reset or refused the connection ([AlienNet](ALIEN-OS-NETWORKING-DESIGN.md) Section 11). |
-| `ERR_NET_TIMEOUT` | A network resolution, connect, handshake, read, write, or persist deadline expired. |
-| `ERR_NET_PROTO` | A network peer or resolver violated a protocol or framing rule. |
+- **`ERR_ARG`:** Malformed argument (type, range, length bound, empty name).
+- **`ERR_PATH`:** Path rejected by the canonicalizer, or outside the slot prefix.
+- **`ERR_RIGHTS`:** Slot is valid but lacks a required right, or `revoke-obj` through a narrowed prefix.
+- **`ERR_REVOKED`:** The slot or an ancestor was revoked, evicted, or (one-shot) consumed.
+- **`ERR_STALE`:** The slot or an ancestor no longer matches an object epoch, owner generation or boot id.
+- **`ERR_PRINCIPAL`:** Caller principal does not name a live domain instance (`boot_id`, `dom`, `gen`).
+- **`ERR_STATE`:** Operation invalid in the current lifecycle, frame or transfer state.
+- **`ERR_MOVED`:** Frame handle used after move, release, unmap, abort or reclamation (told only to the frame's owner or a tombstoned former owner, section 6.3).
+- **`ERR_PERM`:** Not the owner, not the required principal, a handle not issued by the scheduler, or a frame handle the caller does not hold.
+- **`ERR_ENOENT` / `ERR_EXIST`:** Missing file, directory, or DNS name; file exists on create, or file/directory conflict.
+- **`ERR_CAS`:** `(boot_id, expected_rev)` precondition failed.
+- **`ERR_QUOTA`:** Per-file, total byte, or file-count quota exceeded.
+- **`ERR_RO`:** Immutable prefix or the `framed_ro` latch forbids the operation.
+- **`ERR_ONESHOT`:** One-shot slot used for delegation, a non-consuming op, or outside its argument.
+- **`ERR_DST` / `ERR_SIZE`:** IPC destination not in `allowed_dst`, or payload over `max_bytes` (direct and staged).
+- **`ERR_LIMIT`:** Bounded table, effect queue, step budget, per-domain frame quota, per-sender reservation cap, or 52-bit counter exhausted.
+- **`ERR_NOSYS`:** Op not implemented by this driver profile (section 9.4).
+- **`ERR_KIND`:** Handle kind does not fit the request.
+- **`ERR_CORRUPT`:** On-media checksum, AEAD tag, wire framing, policy floor, or manifest integrity check failed.
+- **`ERR_SIG`:** A required signature is missing, below threshold, of a disabled role, or a trusted key's signature fails ([boot, packages & keystore design](ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md)).
+- **`ERR_ROLLBACK`:** A floor, epoch or freshness record would move backwards, or a same-generation fork or an unauthorized successor was presented.
+- **`ERR_DEV_FAULT`:** Device-reported failure, bus or IOMMU fault, or quarantine ([HW-HAL design](ALIEN-OS-HW-HAL-DESIGN.md) Section 4.2).
+- **`ERR_DEV_TIMEOUT`:** A bounded device wait expired (HW-HAL design Section 4.2).
+- **`ERR_NET_RESET`:** A network transport, TLS handshake, or interface reset or refused the connection ([AlienNet](ALIEN-OS-NETWORKING-DESIGN.md) Section 11).
+- **`ERR_NET_TIMEOUT`:** A network resolution, connect, handshake, read, write, or persist deadline expired.
+- **`ERR_NET_PROTO`:** A network peer or resolver violated a protocol or framing rule.
 
 ### 3.3 Exact 52-bit Counters & Length Bounds
 
@@ -624,13 +622,11 @@ Apps import only `os` and `str`. The test suite checks the import list and compi
 
 ## 13. File Plan & Verification
 
-| File | Target LOC |
-|---|---|
-| `lib/os_sys.aln`, `lib/os.aln`, `lib/os_vfs.aln` | ~250, ~700, ~250 |
-| `lib/os_ref.aln`, `os_ref_index.aln`, `os_ref_ipc.aln`, `os_ref_life.aln` | ~700, ~350, ~500, ~500 |
-| `lib/os_service.aln`, `lib/os_host.aln` | ~450, ~250 |
-| `examples/alien_os/os_app_driver.aln`, `os_apps.aln` | ~450, ~200 |
-| `tests/os_app_api_test.aln` | ~700 |
+- **`lib/os_sys.aln`, `lib/os.aln`, `lib/os_vfs.aln`:** ~250, ~700, ~250
+- **`lib/os_ref.aln`, `os_ref_index.aln`, `os_ref_ipc.aln`, `os_ref_life.aln`:** ~700, ~350, ~500, ~500
+- **`lib/os_service.aln`, `lib/os_host.aln`:** ~450, ~250
+- **`examples/alien_os/os_app_driver.aln`, `os_apps.aln`:** ~450, ~200
+- **`tests/os_app_api_test.aln`:** ~700
 
 Verification gates:
 
@@ -649,18 +645,16 @@ Verification gates:
 
 ## 14. Risks & Open Work
 
-| Risk | Mitigation |
-|---|---|
-| Forged handles | Scheduler registry rejects unissued handles; driver re-checks owner and validity. Tested. |
-| Demo kernel lacks generations per slot, prefixes, CAS and staged IPC | Profile `1` with `ERR_NOSYS`; full semantics on `os_ref` and the host adapter. |
-| Live stateful Wasm | Kernel compartment (section 10.3); runtime cell is follow-up work. |
-| Host commit races | Advisory, re-resolved per file, documented like `fs_safe`. |
-| Snapshot growth | Bounded retention and `< 8 KiB` cursor pages. |
-| Frame-table exhaustion | Per-domain live-frame quota covering owned, staged and in-flight frames, with a quota-checked `ipc_recv` (half the table, section 9.3). Two or more colluding domains can still fill the table between them, and quotas are per domain rather than per supervision subtree, so a manifest `supervisor` that spawns children multiplies its share; an operator crash of any hog reclaims its frames. A receiver that never drains keeps its senders' in-flight frames charged to them. |
-| Channel queue monopolization | Per-sender reservation cap (half the queue bound, section 6.2). Direct sends to a receiver that never drains can still fill a shared channel; the receiver controls that by draining, and per-destination shares or reservation deadlines are open work. |
-| Cap-table quota is per target, not per grantor | One `G` holder can fill the 512-slot table with valid slots across several targets, so hydration fails `ERR_LIMIT` (retryable) until an operator revokes the grantor's root or crashes it. Open work. |
-| Foreign frame probing | Owner-first handle checks with tombstones: strangers get one uniform `ERR_PERM` (section 6.3). |
-| Snapshot metadata visibility | Any `R` holder on `sysinfo` sees all VFS paths, frame owners and move counts, and audit lines (section 10.2); intended for operators and granted only to `kernel`, `init` and `shell` by default. |
+- **Forged handles:** Scheduler registry rejects unissued handles; driver re-checks owner and validity. Tested.
+- **Demo kernel lacks generations per slot, prefixes, CAS and staged IPC:** Profile `1` with `ERR_NOSYS`; full semantics on `os_ref` and the host adapter.
+- **Live stateful Wasm:** Kernel compartment (section 10.3); runtime cell is follow-up work.
+- **Host commit races:** Advisory, re-resolved per file, documented like `fs_safe`.
+- **Snapshot growth:** Bounded retention and `< 8 KiB` cursor pages.
+- **Frame-table exhaustion:** Per-domain live-frame quota covering owned, staged and in-flight frames, with a quota-checked `ipc_recv` (half the table, section 9.3). Two or more colluding domains can still fill the table between them, and quotas are per domain rather than per supervision subtree, so a manifest `supervisor` that spawns children multiplies its share; an operator crash of any hog reclaims its frames. A receiver that never drains keeps its senders' in-flight frames charged to them.
+- **Channel queue monopolization:** Per-sender reservation cap (half the queue bound, section 6.2). Direct sends to a receiver that never drains can still fill a shared channel; the receiver controls that by draining, and per-destination shares or reservation deadlines are open work.
+- **Cap-table quota is per target, not per grantor:** One `G` holder can fill the 512-slot table with valid slots across several targets, so hydration fails `ERR_LIMIT` (retryable) until an operator revokes the grantor's root or crashes it. Open work.
+- **Foreign frame probing:** Owner-first handle checks with tombstones: strangers get one uniform `ERR_PERM` (section 6.3).
+- **Snapshot metadata visibility:** Any `R` holder on `sysinfo` sees all VFS paths, frame owners and move counts, and audit lines (section 10.2); intended for operators and granted only to `kernel`, `init` and `shell` by default.
 
 ---
 

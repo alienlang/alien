@@ -11,25 +11,79 @@ Pinned 3-round interleaved benchmark suite (`192-vCPU AMD EPYC Genoa`, Linux x86
 
 ## 1. 5-Engine Scorecard (3-Round Pinned Medians)
 
-| Workload | AlienBrowser (`-O2`) | C11 (`-O3`) | Rust (`-O3`) | Bun (JSC) | Node.js (V8) | Speedup |
-| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **Full-Fidelity 720p Paint** (200 cards, rounded corners + glyphs) | **104 us** (`9,615 FPS`) | 222 us | 279 us | 1,322 us | 1,623 us | **2.13x** C11, **2.68x** Rust, **12.7x** Bun, **15.6x** Node |
-| **Dirty-Tile Repaint** (1/15 tile, full fidelity) | **8 us** (`125,000 FPS`) | 30 us | 35 us | 106 us | 213 us | **3.75x** C11, **4.38x** Rust, **13.3x** Bun, **26.6x** Node |
-| **Dirty-Tile Repaint** (vs flat fill-only baselines) | **8 us** (full fidelity) | 11 us (flat) | 11 us (flat) | 27 us (flat) | 71 us (flat) | **#1:** Full fidelity beats flat C11/Rust by **1.38x** (`8 vs 11 us`), Bun/Node by **3.38x-8.88x** |
-| **20-Domain Tab Isolation Recycle** (`DRAIN_SLOT` vs proc/VM ctx) | **8 us** | 125 us (`fork`) | 378 us (`Command`) | 124 us (`vm`) | 509 us (`vm`) | **15.5x** Bun, **15.6x** C11, **47.3x** Rust, **63.6x** Node |
-| **Sandboxed Reactive Update** (`AMLV1` / Legacy JS `JBC`) | **55 ns** / **68 ns** | 42 ns (native) | 33 ns (native) | 480 ns | 297 ns | **AMLV1 5.40x** V8 & **8.73x** JSC; **Legacy JS JBC 4.37x** V8 & **7.06x** JSC |
+- **Full-Fidelity 720p Paint** (200 cards, rounded corners + glyphs):
+  - **AlienBrowser (`-O2`):** **104 us** (`9,615 FPS`)
+  - **C11 (`-O3`):** 222 us
+  - **Rust (`-O3`):** 279 us
+  - **Bun (JSC):** 1,322 us
+  - **Node.js (V8):** 1,623 us
+  - **Speedup:** **2.13x** C11, **2.68x** Rust, **12.7x** Bun, **15.6x** Node
+- **Dirty-Tile Repaint** (1/15 tile, full fidelity):
+  - **AlienBrowser (`-O2`):** **8 us** (`125,000 FPS`)
+  - **C11 (`-O3`):** 30 us
+  - **Rust (`-O3`):** 35 us
+  - **Bun (JSC):** 106 us
+  - **Node.js (V8):** 213 us
+  - **Speedup:** **3.75x** C11, **4.38x** Rust, **13.3x** Bun, **26.6x** Node
+- **Dirty-Tile Repaint** (vs flat fill-only baselines):
+  - **AlienBrowser (`-O2`):** **8 us** (full fidelity)
+  - **C11 (`-O3`):** 11 us (flat)
+  - **Rust (`-O3`):** 11 us (flat)
+  - **Bun (JSC):** 27 us (flat)
+  - **Node.js (V8):** 71 us (flat)
+  - **Speedup:** **#1:** Full fidelity beats flat C11/Rust by **1.38x** (`8 vs 11 us`), Bun/Node by **3.38x-8.88x**
+- **20-Domain Tab Isolation Recycle** (`DRAIN_SLOT` vs proc/VM ctx):
+  - **AlienBrowser (`-O2`):** **8 us**
+  - **C11 (`-O3`):** 125 us (`fork`)
+  - **Rust (`-O3`):** 378 us (`Command`)
+  - **Bun (JSC):** 124 us (`vm`)
+  - **Node.js (V8):** 509 us (`vm`)
+  - **Speedup:** **15.5x** Bun, **15.6x** C11, **47.3x** Rust, **63.6x** Node
+- **Sandboxed Reactive Update** (`AMLV1` / Legacy JS `JBC`):
+  - **AlienBrowser (`-O2`):** **55 ns** / **68 ns**
+  - **C11 (`-O3`):** 42 ns (native)
+  - **Rust (`-O3`):** 33 ns (native)
+  - **Bun (JSC):** 480 ns
+  - **Node.js (V8):** 297 ns
+  - **Speedup:** **AMLV1 5.40x** V8 & **8.73x** JSC; **Legacy JS JBC 4.37x** V8 & **7.06x** JSC
 
 ## 2. AML (`.amlb` v2 / `AMLP1`) vs Legacy HTML5+CSS4+JS Pipeline
 
-| Stage (200-card / ~1,000-node 720p page) | `.amlb` v2 / `AMLP1` | `.aml` (Text) | Legacy HTML5+CSS4 | Advantage |
-| :--- | :---: | :---: | :---: | :--- |
-| **Wire Size (Raw / Gzip)** | **5,748 B** (`1,246 B` gz) | 18,478 B (`910 B` gz) | 20,041 B (`905 B` gz) | **3.49x** smaller raw wire (`30 B` `AMLP1` live patch) |
-| **Parse + Security Audit** | **35 us** | 351 us | 1,149 us | **32.8x** faster than Legacy HTML5+CSS4 |
-| **2D Grid Layout** | **33 us** | 33 us | 23 us | Sub-35 us full 200-card 2D CSS Grid layout |
-| **720p Full-Fidelity Paint** | **104 us** | 104 us | 82 us | Native `u8-vec-copy-str-2d` + `u8-vec-blit-2d` 10-row run-cache + zero-overdraw band compositor |
-| **Cold 720p First Frame (E2E)** | **206 us** | 540 us | 1,278 us | **6.20x** faster cold load than Legacy HTML5+CSS4 |
-| **Live `AMLP1` Diff (`30 B` CRC-32)** | **1 us** layout / **9 us** E2E | - | - | **111,111** live incremental updates/sec |
-| **Reactive Handler (`AMLV1` / `JBC`)** | **55 ns** (`AMLV1`) | - | **68 ns** (`JBC`) / `101,000 ns` (`AST`) | **AMLV1 5.40x** V8 & **8.73x** JSC; **JBC 1,485x** vs AST |
+- **Wire Size (Raw / Gzip):**
+  - **`.amlb` v2 / `AMLP1`:** **5,748 B** (`1,246 B` gz)
+  - **`.aml` (Text):** 18,478 B (`910 B` gz)
+  - **Legacy HTML5+CSS4:** 20,041 B (`905 B` gz)
+  - **Advantage:** **3.49x** smaller raw wire (`30 B` `AMLP1` live patch)
+- **Parse + Security Audit:**
+  - **`.amlb` v2 / `AMLP1`:** **35 us**
+  - **`.aml` (Text):** 351 us
+  - **Legacy HTML5+CSS4:** 1,149 us
+  - **Advantage:** **32.8x** faster than Legacy HTML5+CSS4
+- **2D Grid Layout:**
+  - **`.amlb` v2 / `AMLP1`:** **33 us**
+  - **`.aml` (Text):** 33 us
+  - **Legacy HTML5+CSS4:** 23 us
+  - **Advantage:** Sub-35 us full 200-card 2D CSS Grid layout
+- **720p Full-Fidelity Paint:**
+  - **`.amlb` v2 / `AMLP1`:** **104 us**
+  - **`.aml` (Text):** 104 us
+  - **Legacy HTML5+CSS4:** 82 us
+  - **Advantage:** Native `u8-vec-copy-str-2d` + `u8-vec-blit-2d` 10-row run-cache + zero-overdraw band compositor
+- **Cold 720p First Frame (E2E):**
+  - **`.amlb` v2 / `AMLP1`:** **206 us**
+  - **`.aml` (Text):** 540 us
+  - **Legacy HTML5+CSS4:** 1,278 us
+  - **Advantage:** **6.20x** faster cold load than Legacy HTML5+CSS4
+- **Live `AMLP1` Diff (`30 B` CRC-32):**
+  - **`.amlb` v2 / `AMLP1`:** **1 us** layout / **9 us** E2E
+  - **`.aml` (Text):** -
+  - **Legacy HTML5+CSS4:** -
+  - **Advantage:** **111,111** live incremental updates/sec
+- **Reactive Handler (`AMLV1` / `JBC`):**
+  - **`.amlb` v2 / `AMLP1`:** **55 ns** (`AMLV1`)
+  - **`.aml` (Text):** -
+  - **Legacy HTML5+CSS4:** **68 ns** (`JBC`) / `101,000 ns` (`AST`)
+  - **Advantage:** **AMLV1 5.40x** V8 & **8.73x** JSC; **JBC 1,485x** vs AST
 
 ## 3. Live Loopback QUIC HTTP/3 Transport-to-Pixel & Wasm32 Profiles
 

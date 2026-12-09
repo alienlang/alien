@@ -72,19 +72,19 @@ build/alien-run --lib-dir lib tests/crypto/crypto_footgun_audit.aln --caps
 
 - **Hybrid post-quantum defaults:** TLS 1.3 and QUIC negotiate `X25519MLKEM768` (`0x11EC`) by default with ML-DSA-44/65/87 certificate support and live OpenSSL 3.5.9 interop verified on both x86-64 and AArch64 (`qemu-aarch64`).
 - **Native throughput vs OpenSSL 3.5.9 & Go 1.27.3** (single-source [`bench/crypto/results.json`](../bench/crypto/results.json), 16/16 SHA-256 output digest parity verified before timing on AMD EPYC Genoa x86-64):
-  - **5/5 PQC `#1` over both OpenSSL and Go:** `mlkem768_encaps` **2.24x** OpenSSL / **4.55x** Go; `mlkem768_decaps` **2.13x** / **2.75x**; `mlkem768_keygen` **1.77x** / **2.34x**; `mldsa65_verify` **3.32x** / **3.77x**; `mldsa65_sign` **1.82x** / **1.33x**.
-  - **Classical ECC & symmetric:** `x25519` **#1** over both (**1.11x** OpenSSL / **1.47x** Go); `ed25519_sign` **1.13x** OpenSSL; `ed25519_verify` **1.37x** OpenSSL; `aes128gcm_16k` & `aes256gcm_16k` **2.47x / 2.45x** Go; `sha256_64k` **1.00x** parity with both.
-- **Zero-bloat opt-in Wasm32 parity:** [`tests/crypto/wasm32_crypto_test.aln`](../tests/crypto/wasm32_crypto_test.aln) verifies bit-exact SHA-256 and 15 crypto transcript digests across native x86-64, `wasm32-web`, and `wasm32-wasi` (Node 24 and Bun 1.3.11) with tree-shaken minimal `.wasm` footprints of **109-147 KB** and zero PQC/X.509/TLS transitive pull-in unless imported.
+  - **5/5 PQC `#1` over both OpenSSL and Go:** `mlkem768_encaps` **2.30x** OpenSSL / **4.60x** Go; `mlkem768_decaps` **2.17x** / **2.84x**; `mlkem768_keygen` **1.78x** / **2.36x**; `mldsa65_verify` **3.07x** / **3.49x**; `mldsa65_sign` **1.80x** / **1.32x**.
+  - **Classical ECC & symmetric:** `x25519` **#1** over both (**1.07x** OpenSSL / **1.43x** Go); `ed25519_sign` **1.21x** OpenSSL; `ed25519_verify` **1.33x** OpenSSL; `aes128gcm_16k` & `aes256gcm_16k` **2.62x / 2.56x** Go; `sha256_64k` **1.00x** parity with both.
+- **Zero-bloat opt-in Wasm32 parity:** [`tests/crypto/wasm32_crypto_test.aln`](../tests/crypto/wasm32_crypto_test.aln) verifies bit-exact SHA-256 and 20 crypto transcript digests (including arbitrary-IV AES-GCM, BLAKE2b, and legacy SHA-1/HMAC-SHA1 builtins) across native x86-64, `wasm32-web`, and `wasm32-wasi` (Node 24 and Bun 1.3.11) with tree-shaken minimal `.wasm` footprints of **110-141 KB** and zero PQC/X.509/TLS transitive pull-in unless imported.
 
 ---
 
 ## 6. One-Command Full Strict Verification
 
 ```bash
-# Run all 8 verification steps (73 checks, 0 skips allowed in strict mode):
+# Run all 8 verification steps (74 checks, 0 skips allowed in strict mode):
 VERIFY_CRYPTO_STRICT=1 make verify-crypto
 # Expected:
-# === verify-crypto: 73 passed, 0 failed, proofs: 26 file(s) / 2136 theorem(s), 0 distinct skip(s) ===
+# === verify-crypto: 74 passed, 0 failed, proofs: 27 file(s) / 1328 theorem(s), 0 distinct skip(s) ===
 # VERIFY_CRYPTO_OK
 ```
 

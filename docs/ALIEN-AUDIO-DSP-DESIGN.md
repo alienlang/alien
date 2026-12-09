@@ -216,18 +216,36 @@ The compiler core is pure Alien (`--caps none --strict-types`). Only thin driver
   - bit casts between `f32` and `i32` and between `f64` and `i64`; a float-to-integer bit cast always takes a `canon` value, while an integer-to-float reinterpretation needs no `canon` but is guarded when its operand depends on `state` (§5.3, *Encoded floats*).
 - **Integer arithmetic.** Every operation names its width, and its signedness wherever it matters:
 
-  | Operations | Types | Meaning |
-  |---|---|---|
-  | `add`, `sub`, `mul`, bitwise, `select` | `i32`, `i64`, integer lanes | wrapping modulo 2^width |
-  | `mul32x32to64_s`, `mul32x32to64_u` | `i32` to `i64` | exact 64-bit product |
-  | `mulhi_s`, `mulhi_u` | `i32` | high 32 bits of the 64-bit product |
-  | `shl`, `shr_u`, `shr_s` | `i32`, `i64` | count taken modulo the width |
-  | `clz32`, `clz64` | `i32`, `i64` | 32 or 64 for zero |
-  | `lt_s`, `lt_u`, `le_s`, `le_u`, `eq` | `i32`, `i64` | comparisons |
-  | `add_sat_s`, `sub_sat_s` | `i32`; `i16x8`, `i32x4` lanes | saturate to the element range |
-  | `sat16` | `i32` | clamp to `[-32768, 32767]` |
-  | `div_s`, `rem_s` | `i32` | total: divisor 0 gives 0; `INT_MIN / -1` gives `INT_MIN`, remainder 0 |
-  | `mask k`, `clamp_s lo hi` | `i32` | AND with 2^k - 1 (0 <= k <= 30); clamp with constants `lo <= hi` |
+  - **`add`, `sub`, `mul`, bitwise, `select`:**
+    - **Types:** `i32`, `i64`, integer lanes
+    - **Meaning:** wrapping modulo 2^width
+  - **`mul32x32to64_s`, `mul32x32to64_u`:**
+    - **Types:** `i32` to `i64`
+    - **Meaning:** exact 64-bit product
+  - **`mulhi_s`, `mulhi_u`:**
+    - **Types:** `i32`
+    - **Meaning:** high 32 bits of the 64-bit product
+  - **`shl`, `shr_u`, `shr_s`:**
+    - **Types:** `i32`, `i64`
+    - **Meaning:** count taken modulo the width
+  - **`clz32`, `clz64`:**
+    - **Types:** `i32`, `i64`
+    - **Meaning:** 32 or 64 for zero
+  - **`lt_s`, `lt_u`, `le_s`, `le_u`, `eq`:**
+    - **Types:** `i32`, `i64`
+    - **Meaning:** comparisons
+  - **`add_sat_s`, `sub_sat_s`:**
+    - **Types:** `i32`; `i16x8`, `i32x4` lanes
+    - **Meaning:** saturate to the element range
+  - **`sat16`:**
+    - **Types:** `i32`
+    - **Meaning:** clamp to `[-32768, 32767]`
+  - **`div_s`, `rem_s`:**
+    - **Types:** `i32`
+    - **Meaning:** total: divisor 0 gives 0; `INT_MIN / -1` gives `INT_MIN`, remainder 0
+  - **`mask k`, `clamp_s lo hi`:**
+    - **Types:** `i32`
+    - **Meaning:** AND with 2^k - 1 (0 <= k <= 30); clamp with constants `lo <= hi`
 
 - **Lane operations:** `splat`, `extract`, `insert`, and horizontal add in a fixed pairwise order.
 - **Memory:** scalar and vector `load` and `store` at an index expression (§6.2) into a slab region or a constant table.
