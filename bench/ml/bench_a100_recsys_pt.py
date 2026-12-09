@@ -18,7 +18,7 @@ verifies live numeric output parity against Alien's dumped output binaries (--pa
 Workloads (6 OSS RecSys & 16-bit sequence-op families, 33 cells):
   1. DLRM (B=4096, 26 tables x 64, bottom 13-512-256-64, top 415-512-256-1) infer & train
   2. DCN-V2 (B=4096, D=512, 4 cross layers; f32 includes D->1 head + BCE) infer & train
-  3. MMoE (B=4096, D_in=512, H=1024, E_dim=512, TW=256, E=8, T=4; train uses f32 master weights) infer & train
+  3. MMoE (B=4096, D_in=1024, E_dim=512, TW=256, E=8, T=4, native dtype weights & grads) infer & train
   4. Jagged HSTU Stack (B=64, S_max=128, L=4, Dm=256, H=4, Dh=64) infer
   5. Sparse MoE (T=4096, D=512, H=1024, E=8, K=2, SwiGLU, fair sorted dispatch) infer
   6. 16-bit Sequence Ops ([65536, 384], bf16 & f16): ln_fwd, colsum, bar_silu, ams_silu, ln_dwdb
@@ -448,15 +448,14 @@ def bench_dcnv2(windows, warmup, k, parity_dir):
                 "pytorch_us": us, "pytorch_mode": mode, "pytorch_modes": modes, "batch_k": k, **par,
             })
 
-            p_x0 = x0.detach().clone().requires_grad_(True)
             p_ws = [w.detach().clone().requires_grad_(True) for w in ws]
             p_bs = [b.detach().clone().requires_grad_(True) for b in bs]
-            params = [p_x0] + p_ws + p_bs
+            params = p_ws + p_bs
 
             def train_step():
-                h = p_x0
+                h = x0
                 for w, b in zip(p_ws, p_bs):
-                    h = p_x0 * F.linear(h, w, b) + h
+                    h = x0 * F.linear(h, w, b) + h
                 return torch.autograd.grad(h, params, grad_outputs=dy)
 
             nm_tr = f"dcnv2_b4096_d512_l4_train_{dt_name}"
@@ -472,42 +471,32 @@ def bench_dcnv2(windows, warmup, k, parity_dir):
 
 
 # ---------------------------------------------------------------------------
-# 3. MMoE (B=4096, E=8, T=4)
+# 3. MMoE (B=4096, D_in=1024, E_dim=512, TW=256, E=8, T=4)
 # ---------------------------------------------------------------------------
 
 def bench_mmoe(windows, warmup, k, parity_dir):
     rows = []
-    B, D_in, H, E_dim, TW, E, T = 4096, 512, 1024, 512, 256, 8, 4
+    B, D_in, E_dim, TW, E, T = 4096, 1024, 512, 256, 8, 4
     for dt_name in ("f32", "bf16", "f16"):
         dt = DT_MAP[dt_name]
         x = det_rand((B, D_in), 3001, 0.5, dt)
-        w0 = det_rand((H, D_in), 3002, 0.044, dt)
-        b0 = torch.zeros(H, device=DEV, dtype=dt)
-        w1 = det_rand((H, H), 3003, 0.031, dt)
-        b1 = torch.zeros(H, device=DEV, dtype=dt)
-        w_exp = det_rand((E * E_dim, H), 3004, 0.031, dt)
-        b_exp = torch.zeros(E * E_dim, device=DEV, dtype=dt)
-        w_gate = det_rand((T * E, H), 3005, 0.031, dt)
-        b_gate = torch.zeros(T * E, device=DEV, dtype=dt)
+        w_exp = det_rand((E * E_dim, D_in), 3004, 0.031, dt)
+        w_gate = det_rand((T * E, D_in), 3005, 0.031, dt)
         w_t0 = det_rand((T, TW, E_dim), 3006, 0.044, dt)
-        b_t0 = torch.zeros((T, 1, TW), device=DEV, dtype=torch.float32)
         w_t1 = det_rand((T, 1, TW), 3007, 0.062, dt)
-        b_t1 = torch.zeros((T, 1, 1), device=DEV, dtype=torch.float32)
 
         def fwd_infer():
-            h = F.relu(F.linear(x, w0, b0))
-            h = F.relu(F.linear(h, w1, b1))
-            exp = F.relu(F.linear(h, w_exp, b_exp)).view(B, E, E_dim)
-            gate = torch.softmax(F.linear(h, w_gate, b_gate).view(B, T, E).float(), dim=-1).to(dt)
+            exp = F.relu(F.linear(x, w_exp)).view(B, E, E_dim)
+            gate = torch.softmax(F.linear(x, w_gate).view(B, T, E).float(), dim=-1).to(dt)
             comb = torch.bmm(gate, exp).transpose(0, 1)  # [T, B, E_dim]
-            th = F.relu(torch.bmm(comb, w_t0.transpose(1, 2)).float() + b_t0).to(dt)
-            logits = (torch.bmm(th, w_t1.transpose(1, 2)).float() + b_t1).squeeze(-1)  # [T, B]
+            th = F.relu(torch.bmm(comb, w_t0.transpose(1, 2)))
+            logits = torch.bmm(th, w_t1.transpose(1, 2)).squeeze(-1)  # [T, B]
             return logits
 
         nm = f"mmoe_b4096_e8_t4_infer_{dt_name}"
         with torch.no_grad():
             ref = fwd_infer()
-        par = check_parity(parity_dir, nm, "f32", ref, compute_dt=dt_name)
+        par = check_parity(parity_dir, nm, dt_name, ref, compute_dt=dt_name)
         us, mode, modes = bench_best_of(nm, fwd_infer, warmup, windows, k, no_grad=True)
         print(f"  {nm}: {us:.2f} us ({mode}) parity={par['parity_status']} ({par['parity_rel_l2']})", flush=True)
         rows.append({
@@ -515,39 +504,29 @@ def bench_mmoe(windows, warmup, k, parity_dir):
             "pytorch_us": us, "pytorch_mode": mode, "pytorch_modes": modes, "batch_k": k, **par,
         })
 
-        # Train step: exact match with Alien's f32 master weights + in-step cast to dt + f32 grads
-        x32 = det_rand((B, D_in), 3001, 0.5, torch.float32)
-        y = det_rand_bin((B, T), 3008)
+        # Train step: exact match with Alien packed MMoE train (native dtype weights & grads, BCE loss)
+        y = det_rand_bin((T, B), 3008)
         p_list = [
-            det_rand((H, D_in), 3002, 0.044, torch.float32).requires_grad_(True),
-            torch.zeros(H, device=DEV, dtype=torch.float32, requires_grad=True),
-            det_rand((H, H), 3003, 0.031, torch.float32).requires_grad_(True),
-            torch.zeros(H, device=DEV, dtype=torch.float32, requires_grad=True),
-            det_rand((E * E_dim, H), 3004, 0.031, torch.float32).requires_grad_(True),
-            torch.zeros(E * E_dim, device=DEV, dtype=torch.float32, requires_grad=True),
-            det_rand((T * E, H), 3005, 0.031, torch.float32).requires_grad_(True),
-            torch.zeros(T * E, device=DEV, dtype=torch.float32, requires_grad=True),
-            det_rand((T, TW, E_dim), 3006, 0.044, torch.float32).requires_grad_(True),
-            torch.zeros((T, 1, TW), device=DEV, dtype=torch.float32, requires_grad=True),
-            det_rand((T, 1, TW), 3007, 0.062, torch.float32).requires_grad_(True),
-            torch.zeros((T, 1, 1), device=DEV, dtype=torch.float32, requires_grad=True),
+            x.detach().clone().requires_grad_(True),
+            w_exp.detach().clone().requires_grad_(True),
+            w_gate.detach().clone().requires_grad_(True),
+            w_t0.detach().clone().requires_grad_(True),
+            w_t1.detach().clone().requires_grad_(True),
         ]
 
         def train_step():
-            pw0, pb0, pw1, pb1, pwe, pbe, pwg, pbg, pwt0, pbt0, pwt1, pbt1 = p_list
-            h = F.relu(F.linear(x32.to(dt), pw0.to(dt), pb0.to(dt)))
-            h = F.relu(F.linear(h, pw1.to(dt), pb1.to(dt)))
-            exp = F.relu(F.linear(h, pwe.to(dt), pbe.to(dt))).view(B, E, E_dim)
-            gate = torch.softmax(F.linear(h, pwg.to(dt), pbg.to(dt)).view(B, T, E).float(), dim=-1).to(dt)
+            px, pwe, pwg, pwt0, pwt1 = p_list
+            exp = F.relu(F.linear(px, pwe)).view(B, E, E_dim)
+            gate = torch.softmax(F.linear(px, pwg).view(B, T, E).float(), dim=-1).to(dt)
             comb = torch.bmm(gate, exp).transpose(0, 1)
-            th = F.relu(torch.bmm(comb, pwt0.to(dt).transpose(1, 2)).float() + pbt0).to(dt)
-            logits = (torch.bmm(th, pwt1.to(dt).transpose(1, 2)).float() + pbt1).squeeze(-1).transpose(0, 1)
-            loss = F.binary_cross_entropy_with_logits(logits, y) * T
+            th = F.relu(torch.bmm(comb, pwt0.transpose(1, 2)))
+            logits = torch.bmm(th, pwt1.transpose(1, 2)).squeeze(-1)
+            loss = F.binary_cross_entropy_with_logits(logits.float(), y) * T
             return torch.autograd.grad(loss, p_list)
 
         nm_tr = f"mmoe_b4096_e8_t4_train_{dt_name}"
-        ref_tr = train_step()[10]
-        par_tr = check_parity(parity_dir, nm_tr, "f32", ref_tr, compute_dt=dt_name)
+        ref_tr = train_step()[4]
+        par_tr = check_parity(parity_dir, nm_tr, dt_name, ref_tr, compute_dt=dt_name)
         us_tr, mode_tr, modes_tr = bench_best_of(nm_tr, train_step, warmup, windows, k, no_grad=False)
         print(f"  {nm_tr}: {us_tr:.2f} us ({mode_tr}) parity={par_tr['parity_status']} ({par_tr['parity_rel_l2']})", flush=True)
         rows.append({
@@ -619,8 +598,8 @@ def bench_sparse_moe(windows, warmup, k, parity_dir):
         dt = DT_MAP[dt_name]
         x = det_rand((T_tok, D), 5001, 0.5, dt)
         logits = det_rand((T_tok, E), 5002, 1.0, torch.float32)
-        w_up = det_rand((E, 2 * H, D), 5003, 0.044, dt)
-        w_down = det_rand((E, D, H), 5004, 0.031, dt)
+        w_up = det_rand((E, D, 2 * H), 5003, 0.044, dt)
+        w_down = det_rand((E, H, D), 5004, 0.031, dt)
 
         def fwd_sorted():
             top_v, top_i = torch.topk(logits, K, dim=-1)
@@ -636,9 +615,9 @@ def bench_sparse_moe(windows, warmup, k, parity_dir):
             for e in range(E):
                 c = cnt[e]
                 xe = xs[s:s + c]
-                ug = F.linear(xe, w_up[e])
+                ug = torch.matmul(xe, w_up[e])
                 g_act, u = ug.chunk(2, dim=-1)
-                outs.append(F.linear(F.silu(g_act) * u, w_down[e]))
+                outs.append(torch.matmul(F.silu(g_act) * u, w_down[e]))
                 s += c
             ys = torch.cat(outs, dim=0) * ws[:, None]
             return torch.zeros_like(x).index_add_(0, tok, ys)
