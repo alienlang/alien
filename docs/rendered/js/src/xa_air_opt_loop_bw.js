@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 232 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -454,6 +454,35 @@ function xaAirOptBwLrootAll(ns, cx, d, stk, r) {
   }
 }
 
+/** True when the facts of SSA value `vn` prove an immutable string, whose byte length at +6 never changes. */
+function xaAirOptBwStrP(vn, cx) {
+  return xaAirOptLicmStrKindP(xaAirOptLicmFactsOf(vn, al_vec_ref(cx, 2n)));
+}
+
+/**
+ * Length root (xa-air-opt-bw-lroot) of S when operand `n` is `(l.load (type i64) S (i 6))` and that root is a string
+ * proven by its facts (xa-air-opt-bw-str-p), so `n` is its byte length; else nil.
+ */
+function xaAirOptBwStrCount(n, cx) {
+  const as = xaAirOptLoopDefArgs(n, cx);
+  const vr = (
+    (al_equal(xaAirOptLoopDefOp(n, cx), "l.load") &&
+      (xaListLen(as) === 3n) &&
+      pairp(nth(0n, as)) &&
+      al_eq(head(nth(0n, as)), sym("imm-type")) &&
+      al_equal(al_str(nth(1n, nth(0n, as))), "i64") &&
+      al_truthy(xaAirOptLicmVarP(nth(1n, as))) &&
+      al_equal(xaAirOptLoopImm(nth(2n, as)), 6n))
+      ? xaAirOptBwLroot(nth(1n, nth(1n, as)), cx, 0n, null)
+      : null
+  );
+  if ((stringp(vr) && al_truthy(xaAirOptBwStrP(vr, cx)))) {
+    return vr;
+  } else {
+    return null;
+  }
+}
+
 /**
  * Length root (xa-air-opt-bw-lroot) of V when operand `n` is `(l.load (type i64) V (i 3))` and that root is a vector
  * proven at block `b` (xa-air-opt-bw-vec-p), so `n` is its element count; else nil.
@@ -480,8 +509,8 @@ function xaAirOptBwCount(n, b, cx) {
 }
 
 /**
- * `(V . lk)` of bound operand `n` of a check in block `b`: lk 'r for the element count of V, 't for that count
- * shifted left by 3 (the bound of an 8-byte lane's tagged index). Nil for any other bound.
+ * `(V . lk)` of bound operand `n` of a check in block `b`: lk 'r/'rs for the raw length of a vector/string, 't/'ts for
+ * that count shifted left by 3 (the bound of a tagged index). Nil for any other bound.
  */
 /** @param {bigint} b */
 function xaAirOptBwBound(n, b, cx) {
@@ -490,30 +519,41 @@ function xaAirOptBwBound(n, b, cx) {
     (xaListLen(as) === 2n) &&
     al_equal(xaAirOptLoopImm(nth(1n, as)), 3n))) {
     const v = xaAirOptBwCount(nth(0n, as), b, cx);
-    if ((v === null)) {
-      return null;
-    } else {
+    if ((!(v === null))) {
       return cons(v, true);
+    } else {
+      const sv = xaAirOptBwStrCount(nth(0n, as), cx);
+      if ((sv === null)) {
+        return null;
+      } else {
+        return cons(sv, sym("ts"));
+      }
     }
   } else {
     const v = xaAirOptBwCount(n, b, cx);
-    if ((v === null)) {
-      return null;
-    } else {
+    if ((!(v === null))) {
       return cons(v, sym("r"));
+    } else {
+      const sv = xaAirOptBwStrCount(n, cx);
+      if ((sv === null)) {
+        return null;
+      } else {
+        return cons(sv, sym("rs"));
+      }
     }
   }
 }
 
 /**
- * `(form root k)` of the index `a` of a check against a bound of shape `lk`: 't a tagged root + k (for 't bounds), 's
- * an untagged `(l.sar root+k 3)`, 'p a raw root + k, 'c a constant k in [0, 2^31). Nil otherwise.
+ * `(form root k)` of the index `a` of a check against a bound of shape `lk`: 't a tagged root + k (for 't/'ts bounds),
+ * 's an untagged `(l.sar root+k 3)` (including `(l.add (l.sar W 3) d)` -> `root + (k + 8*d)` for |d| <= 131071),
+ * 'p a raw root + k, 'c a constant k in [0, 2^31). Nil otherwise.
  */
 function xaAirOptBwForm(a, lk, cx) {
   const l = xaAirOptBwLin(a, cx, 0n, 0n);
   if ((l === null)) {
     return null;
-  } else if (al_eq(lk, true)) {
+  } else if ((al_eq(lk, true) || al_eq(lk, sym("ts")))) {
     if ((head(l) === null)) {
       return null;
     } else {
@@ -527,16 +567,19 @@ function xaAirOptBwForm(a, lk, cx) {
     }
   } else {
     const r = [sym("var"), head(l)];
+    const d = tail(l);
     const as = xaAirOptLoopDefArgs(r, cx);
     const w = (
-      (al_equal(tail(l), 0n) &&
+      (numberp(d) &&
+        (d >= -131071n) &&
+        (d <= 131071n) &&
         al_equal(xaAirOptLoopDefOp(r, cx), "l.sar") &&
         (xaListLen(as) === 2n) &&
         al_equal(xaAirOptLoopImm(nth(1n, as)), 3n))
-        ? xaAirOptBwLin(nth(0n, as), cx, 0n, 0n)
+        ? xaAirOptBwLin(nth(0n, as), cx, al_wrap((d * 8n)), 0n)
         : null
     );
-    if (((!(w === null)) && (!(head(w) === null)))) {
+    if (((!(w === null)) && (!(head(w) === null)) && (tail(w) >= -1048576n) && (tail(w) <= 1048576n))) {
       return [sym("s"), head(w), tail(w)];
     } else {
       return [sym("p"), head(l), tail(l)];
@@ -773,7 +816,7 @@ function xaAirOptBwRootAvailP(r, h, cx) {
 
 /**
  * True when a guard at the end of head block `h` can evaluate member site `s`: its root is available there (or it
- * has none), and so is its bound, or else its vector, proven a vector there too, whose count the guard then reads.
+ * has none), and so is its bound, or else its vector/string, proven there too, whose count the guard then reads.
  */
 /** @param {bigint} h */
 function xaAirOptBwEligP(s, h, cx) {
@@ -781,7 +824,15 @@ function xaAirOptBwEligP(s, h, cx) {
     al_truthy(((nth(7n, s) === null) ? true : xaAirOptBwRootAvailP(nth(7n, s), h, cx)))
       ? al_or(
         xaAirOptBwAvailP(nth(9n, s), h, cx),
-        () => (al_truthy(xaAirOptBwAvailP(nth(4n, s), h, cx)) ? xaAirOptBwVecP(nth(4n, s), h, cx) : null)
+        () => (
+          al_truthy(xaAirOptBwAvailP(nth(4n, s), h, cx))
+            ? (
+              (al_eq(nth(5n, s), sym("rs")) || al_eq(nth(5n, s), sym("ts")))
+                ? xaAirOptBwStrP(nth(4n, s), cx)
+                : xaAirOptBwVecP(nth(4n, s), h, cx)
+            )
+            : null
+        )
       )
       : null
   );
@@ -1872,22 +1923,24 @@ function xaAirOptBwGAdd(root, k, gname, acc) {
 
 /**
  * `(insts . operand)` of site `s`'s bound at head `h`: its own bound when available there, else the count word of its
- * vector (shifted left by 3 for a 't bound) emitted as `gname` and `gname`s.
+ * vector (+3) or string (+6) (shifted left by 3 for a 't/'ts bound) emitted as `gname` and `gname`s.
  */
 /** @param {bigint} h */
 function xaAirOptBwGBound(s, h, cx, gname, acc) {
   if (al_truthy(xaAirOptBwAvailP(nth(9n, s), h, cx))) {
     return cons(acc, [sym("var"), nth(9n, s)]);
   } else {
+    const lk = nth(5n, s);
+    const off = ((al_eq(lk, sym("rs")) || al_eq(lk, sym("ts"))) ? 6n : 3n);
     const ld = xaAirMkInst(
       [[gname, "i64"]],
       "l.load",
-      [[sym("imm-type"), "i64"], [sym("var"), nth(4n, s)], [sym("imm-i"), 3n]],
+      [[sym("imm-type"), "i64"], [sym("var"), nth(4n, s)], [sym("imm-i"), off]],
       null,
       null,
       null
     );
-    if (al_eq(nth(5n, s), true)) {
+    if ((al_eq(lk, true) || al_eq(lk, sym("ts")))) {
       return cons(
         cons(
           xaAirMkInst(
@@ -3420,11 +3473,39 @@ function xaAirOptSuNoAbnInstsP(insts, i, n) {
   }
 }
 
+/**
+ * O(nb) zero-alloc precheck: true iff some non-entry block matches the minimal `xa-air-opt-su-match` header shape
+ * (1 plain `i64` param, 1 instruction, `loop-header` attr, `br` terminator). Avoids `blks-pri` on 99% of functions.
+ */
+// local
+/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb */
+function xaAirOptSuHasCandP(blocks, b, nb) {
+  if ((b >= nb)) {
+    return null;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const ps = xaAirBlkParams(blk);
+    if ((pairp(ps) &&
+      (tail(ps) === null) &&
+      (al_len(xaAirBlkInsts(blk)) === 1n) &&
+      al_truthy(xaAirOptTagsHasP(xaAirBlkAttrs(blk), "loop-header")) &&
+      al_truthy((() => {
+        const ty = xaAirVParamType(head(ps));
+        return al_equal((stringp(ty) ? ty : al_str(ty)), "i64");
+      })()))) {
+      return true;
+    } else {
+      return xaAirOptSuHasCandP(blocks, al_wrap((b + 1n)), nb);
+    }
+  }
+}
+
 /** Unrolls small counted early-exit scan loops (2x or 4x with exact tail) in AIR-L function `fn`. */
 function xaAirOptLUnrollScanFn(fn) {
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
   if (((nb < 5n) ||
+    (!(al_truthy(xaAirOptSuHasCandP(blocks, 1n, nb)))) ||
     al_truthy(xaAirOptHasHandlerP(blocks, 0n, nb)) ||
     (!(al_truthy(xaAirOptSuNoAbnBlksP(blocks, 0n, nb)))))) {
     return fn;
