@@ -49,12 +49,14 @@
      "tests/fixtures/os_net_closures/t3_wasm_prod.txt"
      ("os_net_mock" "os_net_dns" "dns" "os_net_flow" "os_net_http1" "http*"
       "os_net_l2l3" "os_net_core_t1" "os_net_virtio" "os_net_tls_host"
-      "os_net_entropy_*" "acr_*" "web.*"))
+      "os_net_entropy_*" "acr_*" "web.*"
+      "os_fs_store" "os_fs_core" "os_fs_log" "os_fs_wire"))
     ("T3-Wasm-mock"
      "examples/alien_os/net_wasm_mock.aln"
      "tests/fixtures/os_net_closures/t3_wasm_mock.txt"
-     ("os_net_wasm" "os_net_l2l3" "os_net_core_t1" "os_net_virtio"
-      "os_net_tls_host" "os_net_entropy_*" "acr_*" "web.*"))
+     ("os_net_wasm" "os_net_dns" "dns" "os_net_l2l3" "os_net_core_t1" "os_net_virtio"
+      "os_net_tls_host" "os_net_entropy_*" "acr_*" "web.*"
+      "os_fs_store" "os_fs_core" "os_fs_log" "os_fs_wire"))
     ("AlienBrowser-chrome"
      "examples/alien_os/net/alien_browser_chrome.aln"
      "tests/fixtures/os_net_closures/browser_chrome.txt"
@@ -85,7 +87,7 @@
     ("os_net_core" ("os_net_abi" "os_access" "os_net_access" "os_net_url" "os_net_profiles" "os_net_core_state" "result"))
     ("os_net_core_ifc" ("os_net_abi" "os_access" "os_net_access" "os_net_profiles" "os_net_core_state" "os_net_core" "result"))
     ("os_net_core_t1" ("os_net_abi" "os_net_access" "os_net_url" "os_net_profiles" "os_net_l2l3" "os_net_core_state" "os_net_core" "os_net_core_ifc" "result"))
-    ("os_net_core_pipe" ("os_net_abi" "os_net_access" "os_net_url" "os_net_profiles" "os_net_dns" "os_net_core_state" "os_net_core" "os_net_core_ifc" "result"))
+    ("os_net_core_pipe" ("os_net_abi" "os_net_access" "os_net_url" "os_net_profiles" "os_net_core_state" "os_net_core" "os_net_core_ifc" "result"))
     ("os_net_dns" ("os_net_abi" "dns" "os_net_access" "result"))
     ("os_net_l2l3" ("os_net_abi" "os_net_access" "result"))
     ("os_net_client" ("os_net_abi" "result"))
@@ -97,9 +99,9 @@
     ("os_net_entropy_hal" ("os_sys" "result"))
     ("os_net_virtio" ("os_sys" "os_net_abi" "os_access" "os_net_l2l3" "os_net_core_state" "os_net_core" "os_net_core_ifc" "os_net_core_t1" "os_fs_store" "os_fs_core" "result"))
     ("os_net_native_loop" ("os_sys" "os_net_abi" "os_net_profiles" "os_net_url" "os_net_l2l3" "os_net_virtio" "os_net_dns" "os_net_entropy_hal" "os_net_core_state" "os_net_core" "os_net_core_ifc" "os_net_core_pipe" "os_fs_store" "result"))
-    ("os_net_wasm_port" ("os_sys" "os_access" "os_net_abi" "os_net_core_state" "os_net_core" "os_net_access" "os_net_url" "os_fs_store" "os_fs_core" "result"))
-    ("os_net_wasm" ("os_net_abi" "os_access" "os_net_wasm_port" "os_net_core_state" "os_net_core" "os_net_access" "os_net_url" "os_fs_store" "os_fs_core" "result"))
-    ("os_net_mock" ("os_net_abi" "os_access" "os_net_wasm_port" "os_net_core_state" "os_net_core" "os_net_core_ifc" "os_net_core_pipe" "os_net_access" "os_net_url" "os_net_dns" "os_net_http1" "os_net_flow" "os_net_profiles" "os_fs_store" "os_fs_core" "result"))
+    ("os_net_wasm_port" ("os_sys" "os_access" "os_net_abi" "os_net_core_state" "os_net_core" "os_net_access" "os_net_url" "result"))
+    ("os_net_wasm" ("os_net_abi" "os_access" "os_net_wasm_port" "os_net_core_state" "os_net_core" "os_net_access" "os_net_url" "result"))
+    ("os_net_mock" ("os_net_abi" "os_access" "os_net_wasm_port" "os_net_core_state" "os_net_core" "os_net_core_ifc" "os_net_core_pipe" "os_net_access" "os_net_url" "os_net_http1" "os_net_flow" "os_net_profiles" "result"))
     ("os_net_flow_exec" ("os_net_abi" "os_fs_wire" "os_fs_store" "os_fs_core" "os_access" "os_net_flow" "os_net_host_loop" "result"))))
 
 ;; ---------------------------------------------------------------------------

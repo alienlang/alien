@@ -2,21 +2,17 @@
 ;;; examples/alien_os/net_wasm_mock.aln -- Demo T3-Wasm (mock) root booting aosn1_demo_t2h (Sections 2.4, 8.3).
 ;;;
 ;;; Links ONLY the demo T3-Wasm closure:
-;;;   os_net_abi, os_access, os_fs_core, os_fs_store, os_fs_log, os_fs_wire,
-;;;   os_net_access, os_net_profiles, os_net_url, os_net_core_state,
-;;;   os_net_core, os_net_core_ifc, os_net_core_pipe, os_net_dns, os_net_http1,
-;;;   os_net_flow, os_net_wasm_port, os_net_mock, crypto_hash, result.
-;;; ZERO os_net_cert, ZERO os_net_wasm, ZERO os_net_l2l3, ZERO os_net_core_t1, ZERO os_net_virtio,
-;;; ZERO os_net_tls_host, ZERO os_net_entropy_*, ZERO acr_*.
+;;;   os_net_abi, os_access, os_net_access, os_net_profiles, os_net_url,
+;;;   os_net_core_state, os_net_core, os_net_core_ifc, os_net_core_pipe,
+;;;   os_net_http1, os_net_flow, os_net_wasm_port, os_net_mock, crypto_hash, result.
+;;; ZERO os_fs_store/log/wire/core, ZERO os_net_cert, ZERO os_net_wasm, ZERO os_net_dns, ZERO dns,
+;;; ZERO os_net_l2l3, ZERO os_net_core_t1, ZERO os_net_virtio, ZERO os_net_tls_host,
+;;; ZERO os_net_entropy_*, ZERO acr_*.
 ;;;
 ;;; Boots aosn1_demo_t2h on mock, executes flagship AlienPic photo_7 upload and AlienBrowser
 ;;; chrome fetch end-to-end offline, and exits 0.
 
 (import result :as res)
-(import os_fs_wire :as fsw)
-(import os_fs_log :as fsl)
-(import os_fs_store :as fss)
-(import os_fs_core :as fsc)
 (import os_access :as acc-fs)
 (import os_net_abi :as abi)
 (import os_net_access :as acc)
@@ -27,7 +23,6 @@
 (import os_net_core :as core)
 (import os_net_core_ifc :as ifc)
 (import os_net_core_pipe :as pipe)
-(import os_net_dns :as ndns)
 (import os_net_http1 :as h1)
 (import os_net_flow :as flow)
 (import os_net_wasm_port :as wp)
@@ -39,18 +34,14 @@
     passed
     (progn (print-err (cat "[FAIL] net_wasm_mock: " msg)) nil)))
 
-;; Format a minimal RAM-backed AlienFS store with T2/demo registry domains.
-(def- make-mock-fs-store () -> (res/Result fss/FsStore str)
-  (let* ((be (fsl/os-fs-make-ram-backend 4096 1 131072))
-         (rf (fss/os-fs-format be (fsl/os-fs-make-sim-media 131072) 1 "0123456789abcdef" "t3m-boot")))
-    (match rf
-      ((res/Err e) (res/Err e))
-      ((res/Ok st0)
-       (let* ((st1 (fss/os-fs-register-domain st0 1 "kernel" nil))
-              (st2 (fss/os-fs-register-domain st1 3 "files" nil))
-              (st3 (fss/os-fs-register-domain st2 5 "alien-browser" nil))
-              (st4 (fss/os-fs-register-domain st3 6 "alien-pic" nil)))
-         (res/Ok st4))))))
+;; Build minimal WasmFsState with T2/demo registry domains (Section 8.3).
+(def- make-mock-fs-state () -> wp/WasmFsState
+  (let* ((st0 (wp/os-net-wasm-fs-new))
+         (st1 (wp/os-net-wasm-fs-register-domain st0 1 "kernel" nil))
+         (st2 (wp/os-net-wasm-fs-register-domain st1 3 "files" nil))
+         (st3 (wp/os-net-wasm-fs-register-domain st2 5 "alien-browser" nil))
+         (st4 (wp/os-net-wasm-fs-register-domain st3 6 "alien-pic" nil)))
+    st4))
 
 ;; Demo T3-Wasm (mock) self-verification entry point (Section 2.4, 8.3, 10.1, 10.2).
 (def xa-cli-main () -> i64 !io
@@ -59,11 +50,10 @@
          (enc-r (prof/os-net-policy-encode pol))
          (ok (chk (and (res/ok-p enc-r) (fx= (len (ch/digest (res/ok-val enc-r))) 32))
                   "aosn1_demo_t2h validates and hashes" ok))
-         (fs-r (make-mock-fs-store))
-         (ok (chk (res/ok-p fs-r) "RAM AlienFS store formatted" ok)))
+         (fs-st (make-mock-fs-state)))
     (if (not ok)
       1
-      (let* ((boot-r (nm/os-net-mock-boot 1 1000 pol (res/ok-val fs-r) nil nil (cs/net-boot-prereqs-ok)))
+      (let* ((boot-r (nm/os-net-mock-boot 1 1000 pol fs-st nil nil (cs/net-boot-prereqs-ok)))
              (ok (chk (res/ok-p boot-r) "mock backend booted on aosn1_demo_t2h" ok)))
         (if (not ok)
           1
