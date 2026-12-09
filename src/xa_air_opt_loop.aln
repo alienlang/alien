@@ -266,10 +266,37 @@
       nil
       (vec h body bids (car latches) pre hname la pa))))
 
-;; True when header parameter `vn` (at index k) is passed back unchanged by the latch.
+;; Incoming edge arguments for a parameter `u` of a non-header body block of `lp`, or nil.
+(def xa-air-opt-loop-join-in-args (u lp fx)
+  (let* ((site (if (xa-air-opt-licm-var-p u) (xa-air-opt-licm-site (nth 1 u) (vec-ref fx 2) (vec-ref fx 0)) nil))
+         (m (if (and (pairp site) (null (nth 1 site))) (nth 0 site) nil))
+         (mb (if (numberp m) (vec-ref (vec-ref fx 0) m) nil))
+         (as (if (or (null mb) (fx= m (vec-ref lp 0)) (not (has (vec-ref lp 1) m)))
+               'no
+               (xa-air-opt-loop-in-args (xa-air-opt-loop-param-idx (xa-air-blk-params mb) (nth 1 u) 0)
+                 (get (vec-ref fx 3) m) (vec-ref fx 0) (xa-air-blk-name mb) nil))))
+    (if (or (eq as 'no) (null as)) nil as)))
+
+;; True when every operand of worklist `ws` equals `want`, directly or through non-header body joins of `lp`.
+(def xa-air-opt-loop-inv-wl (ws want lp fx seen (n i64))
+  (cond
+    ((null ws) t)
+    ((equal (car ws) want) (xa-air-opt-loop-inv-wl (cdr ws) want lp fx seen n))
+    ((or (fx> n 16) (not (xa-air-opt-licm-var-p (car ws)))) nil)
+    ((has seen (nth 1 (car ws))) (xa-air-opt-loop-inv-wl (cdr ws) want lp fx seen n))
+    (t
+     (let ((as (xa-air-opt-loop-join-in-args (car ws) lp fx)))
+       (if (null as)
+         nil
+         (xa-air-opt-loop-inv-wl (append as (cdr ws)) want lp fx (put seen (nth 1 (car ws)) t) (fx+ n 1)))))))
+
+;; True when header parameter `vn` (at index k) is passed back unchanged by the latch (directly or through
+;; non-header body joins, as xa-air-opt-loop-fwd's merged latch).
 (def xa-air-opt-loop-inv-param-p (vn lp fx)
-  (let ((k (xa-air-opt-loop-param-idx (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))) vn 0)))
-    (and (fx>= k 0) (equal (nth k (vec-ref lp 6)) (list 'var vn)))))
+  (let* ((k (xa-air-opt-loop-param-idx (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))) vn 0))
+         (la (if (fx< k 0) nil (nth k (vec-ref lp 6))))
+         (want (list 'var vn)))
+    (and (fx>= k 0) (or (equal la want) (xa-air-opt-loop-inv-wl (list la) want lp fx (map) 0)))))
 
 ;;; ============================================================================
 ;;; 3. Invariant Materialization at the Loop Entry
@@ -580,24 +607,27 @@
          nil)))
     (t nil)))
 
-;; Plain step shared by the arguments that every in-edge passes for the parameter `u` of a non-header body block (a
-;; merged latch, xa-air-opt-loop-fwd), or nil.
-(def xa-air-opt-loop-join-step (u p pval lp fx)
-  (let* ((site (if (xa-air-opt-licm-var-p u) (xa-air-opt-licm-site (nth 1 u) (vec-ref fx 2) (vec-ref fx 0)) nil))
-         (m (if (and (pairp site) (null (nth 1 site))) (nth 0 site) nil))
-         (mb (if (numberp m) (vec-ref (vec-ref fx 0) m) nil))
-         (as (if (or (null mb) (fx= m (vec-ref lp 0)) (not (has (vec-ref lp 1) m)))
-               'no
-               (xa-air-opt-loop-in-args (xa-air-opt-loop-param-idx (xa-air-blk-params mb) (nth 1 u) 0)
-                 (get (vec-ref fx 3) m) (vec-ref fx 0) (xa-air-blk-name mb) nil))))
-    (if (or (eq as 'no) (null as)) nil (xa-air-opt-loop-same-step as p pval fx nil))))
-
-;; The plain step (xa-air-opt-loop-plain-step) every operand of `as` has, seeded by `c`, or nil.
-(def xa-air-opt-loop-same-step (as p pval fx c)
-  (if (null as)
-    c
-    (let ((c1 (xa-air-opt-loop-plain-step (car as) p pval fx)))
-      (if (and (numberp c1) (or (null c) (equal c c1))) (xa-air-opt-loop-same-step (cdr as) p pval fx c1) nil))))
+;; Step `(c ovf-p slow-rs)` shared by every operand of worklist `ws` (walking non-header body joins of `lp`), each
+;; operand a plain step (or, when `pval`, an overflow-merge step) with the same step `c`, or nil.
+(def xa-air-opt-loop-join-iv (ws p pval lp fx c ovf rs seen (n i64))
+  (cond
+    ((null ws) (if (numberp c) (list c ovf rs) nil))
+    ((or (fx> n 16) (not (xa-air-opt-licm-var-p (car ws)))) nil)
+    (t
+     (let* ((a (car ws))
+            (c1 (xa-air-opt-loop-plain-step a p pval fx))
+            (ov (if (or (numberp c1) (not pval)) nil (xa-air-opt-loop-ovf-step a lp p fx))))
+       (cond
+         ((and (numberp c1) (or (null c) (equal c c1)))
+          (xa-air-opt-loop-join-iv (cdr ws) p pval lp fx c1 ovf rs seen n))
+         ((and (pairp ov) (or (null c) (equal c (nth 0 ov))))
+          (xa-air-opt-loop-join-iv (cdr ws) p pval lp fx (nth 0 ov) t (append (nth 1 ov) rs) seen n))
+         ((has seen (nth 1 a)) (xa-air-opt-loop-join-iv (cdr ws) p pval lp fx c ovf rs seen n))
+         (t
+          (let ((nx (xa-air-opt-loop-join-in-args a lp fx)))
+            (if (null nx)
+              nil
+              (xa-air-opt-loop-join-iv (append nx (cdr ws)) p pval lp fx c ovf rs (put seen (nth 1 a) t) (fx+ n 1))))))))))
 
 ;; Classifies one incoming edge `q -> M` of an overflow-merge latch value: ('fast c flag) for `(l.fix.word w)` of a
 ;; `l.add.ovf` result, ('slow r flag) when q is reached only from the true arm of `br flag` in block r, else nil.
@@ -684,13 +714,18 @@
       nil
       (let* ((u (nth k (vec-ref lp 6)))
              (c1 (xa-air-opt-loop-plain-step u pn pval fx))
-             (c0 (if (or (numberp c1) (fx= gm 0)) c1 (xa-air-opt-loop-join-step u pn pval lp fx)))
-             (ov (if (or (numberp c0) (not pval)) nil (xa-air-opt-loop-ovf-step u lp pn fx)))
-             (c (if (pairp ov) (nth 0 ov) c0)))
+             (ov0 (if (or (numberp c1) (not pval)) nil (xa-air-opt-loop-ovf-step u lp pn fx)))
+             (jv (if (or (numberp c1) (pairp ov0) (fx= gm 0))
+                   nil
+                   (let ((as (xa-air-opt-loop-join-in-args u lp fx)))
+                     (if (null as) nil (xa-air-opt-loop-join-iv as pn pval lp fx nil nil nil (map) 0)))))
+             (c (cond ((numberp c1) c1) ((pairp ov0) (nth 0 ov0)) ((pairp jv) (nth 0 jv)) (t nil)))
+             (ovp (or (pairp ov0) (and (pairp jv) (nth 1 jv))))
+             (rs (cond ((pairp ov0) (nth 1 ov0)) ((pairp jv) (nth 2 jv)) (t nil))))
         (cond
           ((and (nth 9 g) (numberp c) (not (fx= (fxand c (fx- c 1)) 0))) nil)
-          ((or (numberp c0) (pairp ov))
-           (vec k pn pval x (nth 2 g) c (nth 3 g) (nth 4 g) (if (numberp c0) 'add 'ovf) (if (numberp c0) nil (nth 1 ov))
+          ((numberp c)
+           (vec k pn pval x (nth 2 g) c (nth 3 g) (nth 4 g) (if ovp 'ovf 'add) rs
                 (nth 0 g) (nth 5 g) (nth 6 g) (nth 7 g) (nth 8 g) (nth 9 g)))
           (t nil))))))
 
@@ -2385,32 +2420,48 @@
     rm
     (xa-air-opt-loop-fwd-rm (cdr ps) blocks bm (put rm (car ps) (xa-air-opt-loop-retarget (vec-ref blocks (car ps)) bm nil nil)))))
 
+;; True when block `tgt` is reachable from worklist `wl` without passing through blocks `s1` or `s2`.
+(def xa-air-opt-loop-reaches-p (wl (tgt i64) (s1 i64) (s2 i64) fx seen)
+  (if (null wl)
+    nil
+    (let ((b (car wl)))
+      (cond
+        ((not (numberp b)) (xa-air-opt-loop-reaches-p (cdr wl) tgt s1 s2 fx seen))
+        ((fx= b tgt) t)
+        ((or (fx= b s1) (fx= b s2) (has seen b)) (xa-air-opt-loop-reaches-p (cdr wl) tgt s1 s2 fx seen))
+        (t (xa-air-opt-loop-reaches-p
+             (xa-air-opt-loop-ref-ids (xa-air-opt-loop-blk-refs (vec-ref (vec-ref fx 0) b)) (vec-ref fx 1) (cdr wl))
+             tgt s1 s2 fx (put seen b t)))))))
+
 ;; BCE of a loop of header `h` with the latches `ls`, rebuilt by xa-air-opt-loop-fwd: first with every latch merged
 ;; (the paths of one loop body), then (two latches) with each latch in turn, largest natural loop first, closing an
-;; inner loop: (new-fn . header-names) for the first that versions, else nil. `cs` lists the candidate predecessor
-;; sets; an inner loop, whose dispatch runs on every outer iteration, needs at least `mn` (4) checks to pay for it.
+;; inner loop whose guard exit reaches the separated outer latch: (new-fn . header-names) or nil. `cs` lists
+;; `(preds . outer-latch)` candidates; an inner loop needs at least `mn` (4) checks to pay for its per-outer-trip guard.
 (def xa-air-opt-loop-sep-bce (cs fn fx (h i64) (mn i64))
   (if (null cs)
     nil
-    (let* ((f1 (xa-air-opt-loop-fwd fn fx h (car cs)))
+    (let* ((cand (car cs))
+           (f1 (xa-air-opt-loop-fwd fn fx h (car cand)))
            (fx1 (xa-air-opt-loop-fcx f1))
            (lp (if (null fx1) nil (xa-air-opt-loop-rec-n h fx1 128)))
            (iv (if (and (not (null lp)) (numberp (vec-ref lp 4))) (xa-air-opt-loop-iv-x lp fx1 2) nil))
-           (r (if (null iv) nil (xa-air-opt-loop-bce-n f1 fx1 lp iv mn))))
+           (ok (and (not (null iv))
+                    (or (null (cdr cand))
+                        (xa-air-opt-loop-reaches-p (list (get (vec-ref fx1 1) (nth 1 (vec-ref iv 7))))
+                          (cdr cand) h (vec-ref lp 4) fx1 (map)))))
+           (r (if (not ok) nil (xa-air-opt-loop-bce-n f1 fx1 lp iv mn))))
       (if (null r) (xa-air-opt-loop-sep-bce (cdr cs) fn fx h 4) r))))
 
-;; Candidate predecessor sets of xa-air-opt-loop-sep-bce for header `h` with latches `ls`: all latches, then, for two
-;; latches only, each by decreasing natural-loop instruction count with every other predecessor of h (splitting more
-;; latches, as radix-4 FFT stages, nests short inner trips behind a dispatch per outer trip and measured slower).
+;; Candidate `(preds . outer-latch)` entries of xa-air-opt-loop-sep-bce for header `h` with latches `ls`: all latches
+;; merged (`outer-latch` nil), then, for two latches only, each by decreasing natural-loop size with every other pred.
 (def xa-air-opt-loop-sep-sets (ls fx (h i64))
-  (cons ls
-    (if (pairp (cdr (cdr ls))) nil (xa-air-opt-loop-sep-each (xa-air-opt-loop-by-size ls fx h nil) (get (vec-ref fx 3) h) nil))))
-
-;; Predecessor lists `ps` without each latch of `ls` in turn.
-(def xa-air-opt-loop-sep-each (ls ps acc)
-  (if (null ls)
-    (reverse acc)
-    (xa-air-opt-loop-sep-each (cdr ls) ps (cons (xa-air-opt-licm-outside-preds ps (put (map) (car ls) t) nil) acc))))
+  (cons (cons ls nil)
+    (if (pairp (cdr (cdr ls)))
+      nil
+      (let ((ord (xa-air-opt-loop-by-size ls fx h nil))
+            (ps (get (vec-ref fx 3) h)))
+        (list (cons (xa-air-opt-licm-outside-preds ps (put (map) (nth 0 ord) t) nil) (nth 1 ord))
+              (cons (xa-air-opt-licm-outside-preds ps (put (map) (nth 1 ord) t) nil) (nth 0 ord)))))))
 
 ;; Latches `ls` of header `h` by decreasing natural-loop size, inserted as (latch size) into `acc`.
 (def xa-air-opt-loop-by-size (ls fx (h i64) acc)
