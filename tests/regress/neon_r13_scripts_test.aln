@@ -206,7 +206,7 @@
                (cat (nth 1 r-fake) (nth 2 r-fake)))))
     t))
 
-;; Stage a clean synthetic repository exercising expanded doc discovery, table em dashes, migration table exemptions, and skipped dirs.
+;; Stage a clean synthetic repository exercising expanded doc discovery, No-Table Policy compliance, migration bullet exemptions, and skipped dirs.
 (def- r13-make-clean-hygiene-repo ((repo str) (em str)) -> bool !fs
   (progn
     (sys-mkdir repo)
@@ -237,19 +237,17 @@
            "```\n"))
     (write-file (cat repo "/AGENTS.md")
       (cat "# Agent Rules\n\n"
-           "| Old Path | New Path |\n"
-           "|---|---|\n"
-           "| `scripts/` | `tools/scripts/` |\n"
-           "| `bootstrap/` | `tools/bootstrap/` |\n"
-           "| `src_rendered/` | `docs/rendered/` |\n"
-           "| `verify/acr/` | `bench/verify/acr/` |\n\n"
+           "- `scripts/` -> `tools/scripts/`\n"
+           "- `bootstrap/` -> `tools/bootstrap/`\n"
+           "- `src_rendered/` -> `docs/rendered/`\n"
+           "- `verify/acr/` -> `bench/verify/acr/`\n\n"
            "Valid path: `bench/verify/acr/A.lean`.\n"))
     (write-file (cat repo "/docs/README.md") "# Docs Index\n\n- [Indexed](indexed.md#intro)\n- [Rendered](rendered/): `py/`\n")
     (write-file (cat repo "/docs/indexed.md")
       (cat "# Intro\n\nClean indexed doc.\n\n"
-           "| Col | Empty | Trail |\n"
-           "|---|---|---|\n"
-           "| a | " em " | " em "\n"))
+           "- **Col:** a\n"
+           "  - **Empty:** n/a\n"
+           "  - **Trail:** n/a\n"))
     (write-file (cat repo "/docs/rendered/README.md") "# Rendered\n\nOverview: `py/`.\n")
     (write-file (cat repo "/docs/rendered/py/ignored.md") (cat "# Skip\n\nBad " em " host.corp.example\n"))
     (write-file (cat repo "/bench/sub/README.md") "# Bench Sub\n\nClean.\n")
@@ -399,15 +397,13 @@
          (em (bytes-concat (list (bytes-byte 226) (bytes-byte 128) (bytes-byte 148))))
          (repo (cat work "/hyg_edges"))
          (_mk (r13-make-clean-hygiene-repo repo em))
-         ;; H1 PASS + H2 PASS + M5 PASS (padded AGENTS.md rows, indented fence, inline code em dash, multi-pipe trailing cell).
+         ;; H1 PASS + H2 PASS + M5 PASS (indented AGENTS.md migration bullets, indented fence, inline code em dash).
          (_wa (write-file (cat repo "/AGENTS.md")
                 (cat "# Agent Rules\n\n"
-                     "| Old Path | New Path |\n"
-                     "|---|---|\n"
-                     "  |   `scripts/`   |   `tools/scripts/`   |\n"
-                     "|  `bootstrap/`  |  `tools/bootstrap/`  |\n"
-                     "|  `src_rendered/`  |  `docs/rendered/`  |\n"
-                     "|   `verify/acr/`   |   `bench/verify/acr/`   |\n")))
+                     "  - `scripts/` -> `tools/scripts/`\n"
+                     "- `bootstrap/` -> `tools/bootstrap/`\n"
+                     "  - `src_rendered/` -> `docs/rendered/`\n"
+                     "- `verify/acr/` -> `bench/verify/acr/`\n")))
          (_wb (write-file (cat repo "/bench/sub/README.md")
                 "# Bench Sub\n\nSee `verify/acr/A.lean` and `../verify/acr/B.lean`.\n"))
          (_we (write-file (cat repo "/examples/demo/README.md")
@@ -418,7 +414,6 @@
                 (cat "# Intro\n\n"
                      "Routes: `(route \"/home/feed\" h)`, `GET /home/feed`, `/api/users/42/posts`, `/Users/Shared/cache`, `/Users/user/repo`, https://example.com/home/docs, `/home/user/repo`.\n"
                      "Inline code em dash: `" em "`, `&mdash;`, `&#8212;`.\n"
-                     "a | b | " em "\n"
                      "- List item with indented fence:\n"
                      "    ```text\n"
                      "    indented " em " ok\n"
@@ -445,13 +440,15 @@
                               (r13-contains h1-err "docs/indexed.md:7: forbidden internal token '/Users/'"))
                "sync-doc-hygiene H1 flags leaked local /home/ and /Users/ paths"
                (cat (nth 1 r-h1) h1-err)))
-         ;; M3 (HTML entity em dashes) + M5 (prose with single pipe | em) + L2 (make/makefile fence).
+         ;; M3 (HTML entity em dashes) + M5 (pipe-bounded em dashes disallowed under No-Table Policy) + L2 (make/makefile fence).
          (_wm3 (write-file (cat repo "/docs/indexed.md")
                  (cat "# Intro\n\n"
                       "E1 &mdash; text\n"
                       "E2 &#08212; text\n"
                       "E3 &#X02014; text\n"
                       "Prose with a pipe | " em "\n"
+                      "a | b | " em "\n"
+                      "- Item | " em " | Value\n"
                       "```makefile\n"
                       "./scripts/old.sh\n"
                       "```\n")))
@@ -462,8 +459,10 @@
                               (r13-contains m3-err "[EM-DASH] docs/indexed.md:4:")
                               (r13-contains m3-err "[EM-DASH] docs/indexed.md:5:")
                               (r13-contains m3-err "[EM-DASH] docs/indexed.md:6:")
-                              (r13-contains m3-err "[STALE-PATH] docs/indexed.md:8: pre-migration path './scripts/'"))
-               "sync-doc-hygiene catches M3 entities, M5 single-pipe prose em dash, and L2 makefile fence"
+                              (r13-contains m3-err "[EM-DASH] docs/indexed.md:7:")
+                              (r13-contains m3-err "[EM-DASH] docs/indexed.md:8:")
+                              (r13-contains m3-err "[STALE-PATH] docs/indexed.md:10: pre-migration path './scripts/'"))
+               "sync-doc-hygiene catches M3 entities, pipe-bounded em dashes, and L2 makefile fence"
                (cat (nth 1 r-m3) m3-err)))
          (_wclean (write-file (cat repo "/docs/indexed.md") "# Intro\n\nClean.\n"))
          ;; M4 (non-results bench JSON scanned) + M2 (symlinked bench JSON fails closed).
@@ -1468,6 +1467,163 @@
                (cat (nth 1 r-b3) e3))))
     t))
 
+;; Verify [NO-TABLE] rejects Markdown pipe tables, blockquote tables, and HTML <table> tags in non-README docs while allowing fenced tables, inline code, HTML comments, and selectable HTML boxes.
+(def- test-sync-no-table-policy ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (em (bytes-concat (list (bytes-byte 226) (bytes-byte 128) (bytes-byte 148))))
+         (repo (cat work "/hyg_no_table"))
+         (_mk (r13-make-clean-hygiene-repo repo em))
+         (_wdr (write-file (cat repo "/docs/README.md")
+                 "# Docs Index\n\n- [Indexed](indexed.md#intro)\n- [Orphan](orphan.md)\n- [Rendered](rendered/): `py/`\n"))
+         ;; Negative: pipe table, blockquote table, HTML <table>, M3 attribute-backtick/Type-6 bypasses, and M1 non-canonical AGENTS.md migration bullet.
+         (_wo-bad (write-file (cat repo "/docs/orphan.md")
+                    (cat "# Orphan\n\n"
+                         "| A | B |\n"
+                         "| --- | ---: |\n"
+                         "| 1 | 2 |\n\n"
+                         "> | C | D |\n"
+                         "> |---|---|\n\n"
+                         "<table><tr><td>x</td></tr></table>\n\n"
+                         "<div title=\"`\"><table><tr><td>b1</td></tr></table><!-- ` -->\n\n"
+                         "<div title=\"`\"><table><tr><td>b2</td></tr></table>`\n\n"
+                         "Note <span title=\"`\"><table><tr><td>b3</td></tr></table><!-- ` -->\n"
+                         "Note <span title=\"`\"><table><tr><td>b4</td></tr></table>`\n\n"
+                         "<div>\n"
+                         "`<table><tr><td>BYPASS</td></tr></table>`\n"
+                         "</div>\n")))
+         (_wa-bad (write-file (cat repo "/AGENTS.md")
+                    (cat "# Agent Rules\n\n"
+                         "| Old Path | New Path |\n"
+                         "|---|---|\n"
+                         "- `scripts/` -> `tools/scripts/`\n"
+                         "- `scripts/` -> `lib/exp/foo.aln` and `./scripts/bad.sh`\n\n"
+                         "<TABLE border=\"1\"><tr><td>y</td></tr></TABLE>\n")))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (err-bad (nth 2 r-bad))
+         (_1 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains err-bad "[NO-TABLE] docs/orphan.md:4: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[NO-TABLE] docs/orphan.md:8: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[NO-TABLE] docs/orphan.md:10: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[NO-TABLE] docs/orphan.md:12: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[NO-TABLE] docs/orphan.md:14: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[NO-TABLE] docs/orphan.md:16: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[NO-TABLE] docs/orphan.md:17: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[NO-TABLE] docs/orphan.md:20: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[NO-TABLE] AGENTS.md:4: table disallowed under No-Table Policy")
+                              (r13-contains err-bad "[STALE-PATH] AGENTS.md:6: pre-migration path './scripts/'")
+                              (r13-contains err-bad "[STALE-PATH] AGENTS.md:6: pre-flattening path 'lib/exp/'")
+                              (r13-contains err-bad "[NO-TABLE] AGENTS.md:8: table disallowed under No-Table Policy"))
+               "sync-doc-hygiene [NO-TABLE] and [STALE-PATH] catch pipe/blockquote/HTML tables, attribute-backtick and Type-6 HTML-block bypasses, and non-canonical AGENTS.md migration bullets"
+               (cat (nth 1 r-bad) err-bad)))
+         ;; Positive: fenced tables, inline code <table> (incl. after Type-6 block blank line), quoted title="<table>", HTML comments, nested bullets, and <blockquote>/<details> boxes pass.
+         (_wo-ok (write-file (cat repo "/docs/orphan.md")
+                   (cat "# Orphan\n\n"
+                        "- **Key:** Value mentioning `<table><tr>` and `SELECT * FROM <table>`.\n"
+                        "<!-- <table><tr><td>commented</td></tr></table> -->\n\n"
+                        "<div title=\"<table>\">ok</div>\n\n"
+                        "Inline code after blank-terminated div: `<table>`.\n\n"
+                        "<blockquote>\n\n- **Layer 0:** Core runtime\n\n</blockquote>\n\n"
+                        "<details>\n<summary>Details</summary>\n\n- **Item:** ok\n\n</details>\n\n"
+                        "```markdown\n"
+                        "| A | B |\n"
+                        "|---|---|\n"
+                        "<table><tr><td>fenced</td></tr></table>\n"
+                        "```\n")))
+         (_wa-ok (write-file (cat repo "/AGENTS.md")
+                   (cat "# Agent Rules\n\n"
+                        "- `scripts/` -> `tools/scripts/`\n"
+                        "- `bootstrap/` -> `tools/bootstrap/`\n"
+                        "- `src_rendered/` -> `docs/rendered/`\n"
+                        "- `verify/acr/` -> `bench/verify/acr/`\n\n"
+                        "```text\n| Fenced | OK |\n|---|---|\n<table></table>\n```\n")))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-hygiene allows fenced tables, inline code <table>, HTML comments, nested bullets, and <blockquote>/<details> boxes"
+               (cat (nth 1 r-ok) (nth 2 r-ok)))))
+    t))
+
+;; Verify [COMPILER-MOD-COUNT] catches stale totals/splits, unsupported Makefile forms, and respects code/comment blocks.
+(def- test-sync-compiler-mod-count-doc ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/hyg_comp_mods"))
+         (_d0 (sys-mkdir repo))
+         (_d1 (sys-mkdir (cat repo "/docs")))
+         (_wmk (write-file (cat repo "/Makefile")
+                 "COMPILER_MODULES := $(addprefix src/xa_,a.aln b.aln c.aln acr_one.aln acr_two.aln)\n"))
+         ;; Stale totals and independent valid-total split corruptions across all 6 core docs must fail.
+         (_wrm1 (write-file (cat repo "/README.md")
+                  (cat "# Repo\n\n"
+                       "- **4-module** compiler (**3** core + **2** ACR)\n"
+                       "- 5 Stage-0 compiler sources (`4` core + `2` ACR `xa_acr_*.aln`)\n"
+                       "- See [Docs](docs/README.md).\n")))
+         (_wdr1 (write-file (cat repo "/docs/README.md")
+                  "# Docs\n\n- [ACR](ACR.md)\n- [CLI](cli-and-tooling.md)\n- [Internals](internals.md)\n- [Intro](language-intro.md)\n- 5-module compiler layout (4 core modules plus 1 opt-in ACR modules).\n"))
+         (_wac1 (write-file (cat repo "/docs/ACR.md")
+                  "# ACR\n\n- Modules (`src/`, 1 of 5 `COMPILER_MODULES`).\n"))
+         (_wcl1 (write-file (cat repo "/docs/cli-and-tooling.md")
+                  "# CLI\n\n- Re-assembles from the 4 modules in `COMPILER_MODULES` (`3` core + `2` ACR).\n"))
+         (_win1 (write-file (cat repo "/docs/internals.md")
+                  "# Internals\n\nOrganized into **4 modular `.aln` files** (3 core modules plus 2 opt-in ACR modules).\nRather than listing all 4 modules; `COMPILER_MODULES` is authoritative.\n"))
+         (_wli1 (write-file (cat repo "/docs/language-intro.md")
+                  "# Intro\n\n- The entire 5-module compiler (`3` core + `1` opt-in ACR).\nOne compiler (4 Stage-0 Alien modules: 3 core + 2 opt-in ACR).\n"))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (e-bad (nth 2 r-bad))
+         (_1 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] README.md:3: stale compiler module count '4'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] README.md:4: stale core compiler module count '4'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/README.md:7: stale core compiler module count '4'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/README.md:7: stale ACR compiler module count '1'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/ACR.md:3: stale ACR compiler module count '1'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/cli-and-tooling.md:3: stale compiler module count '4'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/internals.md:3: stale compiler module count '4'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/internals.md:4: stale compiler module count '4'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/language-intro.md:3: stale ACR compiler module count '1'")
+                              (r13-contains e-bad "[COMPILER-MOD-COUNT] docs/language-intro.md:4: stale compiler module count '4'"))
+               "sync-doc-hygiene catches stale compiler totals and independent core/ACR splits across all 6 core docs"
+               (cat (nth 1 r-bad) e-bad)))
+         ;; Positive: exact counts pass; indented/blockquoted fences, HTML comments, and unrelated ACR mentions do not trigger.
+         (_wrm2 (write-file (cat repo "/README.md")
+                  (cat "# Repo\n\n"
+                       "- **5-module** compiler (**3** core + **2** ACR) with 4 ACR workers\n"
+                       "- 5 Stage-0 compiler sources (`3` core + `2` ACR `xa_acr_*.aln`)\n"
+                       "<!-- 4-module compiler (2 core + 2 ACR) -->\n\n"
+                       "    ```\n    4-module compiler (2 core + 2 ACR)\n\n"
+                       "> ```txt\n> 4-module compiler (2 core + 2 ACR)\n> ```\n"
+                       "- See [Docs](docs/README.md).\n")))
+         (_wdr2 (write-file (cat repo "/docs/README.md")
+                  "# Docs\n\n- [ACR](ACR.md)\n- [CLI](cli-and-tooling.md)\n- [Internals](internals.md)\n- [Intro](language-intro.md)\n- 5-module compiler layout (3 core modules plus 2 opt-in ACR modules).\n"))
+         (_wac2 (write-file (cat repo "/docs/ACR.md")
+                  "# ACR\n\n- Modules (`src/`, 2 of 5 `COMPILER_MODULES`).\n"))
+         (_wcl2 (write-file (cat repo "/docs/cli-and-tooling.md")
+                  "# CLI\n\n- Re-assembles from the 5 modules in `COMPILER_MODULES` (`3` core + `2` ACR).\n"))
+         (_win2 (write-file (cat repo "/docs/internals.md")
+                  "# Internals\n\nOrganized into **5 modular `.aln` files** (3 core modules plus 2 opt-in ACR modules).\nRather than listing all 5 modules; `COMPILER_MODULES` is authoritative.\n"))
+         (_wli2 (write-file (cat repo "/docs/language-intro.md")
+                  "# Intro\n\n- The entire 5-module compiler (`3` core + `2` opt-in ACR).\nOne compiler (5 Stage-0 Alien modules: 3 core + 2 opt-in ACR).\n"))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-hygiene passes with exact counts, indented/blockquoted fences, and unrelated ACR worker counts"
+               (cat (nth 1 r-ok) (nth 2 r-ok))))
+         ;; Partial RHS with trailing token fails closed.
+         (_wmk-part (write-file (cat repo "/Makefile")
+                      "COMPILER_MODULES := $(addprefix src/xa_,a.aln) src/xa_b.aln\n"))
+         (r-part (r13-exec (list runner script "--root" repo "--check")))
+         (_3 (r13-assert (and (fx= (nth 0 r-part) 1)
+                              (r13-contains (nth 2 r-part) "[COMPILER-MOD-COUNT] Makefile: failed to parse COMPILER_MODULES"))
+               "sync-doc-hygiene fails closed on partial COMPILER_MODULES RHS"
+               (cat (nth 1 r-part) (nth 2 r-part))))
+         ;; Unsupported += or duplicate assignment fails closed.
+         (_wmk-dup (write-file (cat repo "/Makefile")
+                     "COMPILER_MODULES := $(addprefix src/xa_,a.aln)\nCOMPILER_MODULES += src/xa_b.aln\n"))
+         (r-dup (r13-exec (list runner script "--root" repo "--check")))
+         (_4 (r13-assert (and (fx= (nth 0 r-dup) 1)
+                              (r13-contains (nth 2 r-dup) "[COMPILER-MOD-COUNT] Makefile: unsupported or duplicate COMPILER_MODULES assignment"))
+               "sync-doc-hygiene fails closed on unsupported or duplicate COMPILER_MODULES assignment"
+               (cat (nth 1 r-dup) (nth 2 r-dup)))))
+    t))
+
 ;; Verify tests/ml/run_ml_tests.aln CLI help, fail-closed invalid ALIEN_BIN, and xa-cli-main wiring for m8_llama.
 (def- test-ml-runner ((root str)) -> bool (!fs-ro !exec)
   (let* ((runner (cat root "/build/alien-run"))
@@ -1507,8 +1663,10 @@
                  (test-sync-layout-dir-doc root work)
                  (test-sync-rendered-lang-doc root work)
                  (test-sync-rendered-lang-doc-edges root work)
+                 (test-sync-compiler-mod-count-doc root work)
                  (test-readme-icon-table root work)
                  (test-readme-icon-table-hardening root work)
+                 (test-sync-no-table-policy root work)
                  (test-svg-hygiene root work)
                  (test-update-bench-docs root work)
                  (test-render-src root work)
