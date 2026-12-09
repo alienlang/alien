@@ -5162,7 +5162,20 @@ def xa_air_v_verify_fn_opts(fn, mod_attrs, fn_map, data_map, allow_priv_p):
         if ((priv_p is None) and al_truthy(xa_air_v_has_attr_p(fattrs, "entry")))
         else e0a
     )
-    e1a = xa_air_v_check_fn_rets(frets, 0, fn_name, e0b)
+    e0c = (
+        xa_air_v_push_err(
+            e0b,
+            fn_name,
+            None,
+            None,
+            "Function attr hw-sha1/a64-aead-hw requires privileged module"
+        )
+        if ((priv_p is None) and
+            (al_truthy(xa_air_v_has_attr_p(fattrs, "hw-sha1")) or
+                al_truthy(xa_air_v_has_attr_p(fattrs, "a64-aead-hw"))))
+        else e0b
+    )
+    e1a = xa_air_v_check_fn_rets(frets, 0, fn_name, e0c)
     rmvc = xa_air_v_count_mv_types(frets, 0, 0)
     e1b = (
         xa_air_v_push_err(

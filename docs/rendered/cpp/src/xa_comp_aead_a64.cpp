@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 96 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 100 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2693,5 +2693,135 @@ template <typename C> inline auto al_reverse(const C& xs) {
   } else {
     throw std::runtime_error(al_str(al_cat("xa-a64-aead-leaf-ir: unknown AEAD leaf ", fname)));
   }
+}
+
+/// Materialize a 32-bit SHA-1 round constant (`lo` | `hi << 16`) broadcast across all 4S lanes of `vreg`.
+// local
+[[nodiscard]] AlVal xa_a64_sha1_k(auto acc, auto vreg, auto lo, auto hi) {
+  [[maybe_unused]] const auto _x_th_1 = acc;
+  [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("movz"), int64_t{3}, lo, int64_t{0}), _x_th_1);
+  [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(al_sym("movk"), int64_t{3}, hi, int64_t{1}), _x_th_2);
+  return al_cons(al_list(al_sym("v-dup-gpr"), al_sym("s4"), vreg, int64_t{3}), _x_th_3);
+}
+
+/// Emit one 4-round ARMv8 SHA-1 group g (0..19) with inline SHA1SU0/SHA1SU1 schedule update onto reversed acc.
+// local
+[[nodiscard]] AlVal xa_a64_sha1_group(auto acc, auto g) {
+  const auto m0 = (int64_t{4} + (g & int64_t{3}));
+  const auto m1 = (int64_t{4} + ((g + int64_t{1}) & int64_t{3}));
+  const auto m2 = (int64_t{4} + ((g + int64_t{2}) & int64_t{3}));
+  const auto m3 = (int64_t{4} + ((g + int64_t{3}) & int64_t{3}));
+  const auto kreg = (int64_t{16} + al_div(g, int64_t{5}));
+  const auto e_cur = (((g & int64_t{1}) == int64_t{0}) ? int64_t{1} : int64_t{2});
+  const auto e_nxt = (((g & int64_t{1}) == int64_t{0}) ? int64_t{2} : int64_t{1});
+  const auto op = [&]() -> AlVal {
+    if (g < int64_t{5}) {
+      return al_sym("v-sha1c");
+    } else if (g < int64_t{10}) {
+      return al_sym("v-sha1p");
+    } else if (g < int64_t{15}) {
+      return al_sym("v-sha1m");
+    } else {
+      return al_sym("v-sha1p");
+    }
+  }();
+  const auto a1 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = acc;
+    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("v-add"), al_sym("s4"), int64_t{3}, m0, kreg), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(al_sym("v-sha1h"), e_nxt, int64_t{0}), _x_th_2);
+    return al_cons(al_list(op, int64_t{0}, e_cur, int64_t{3}), _x_th_3);
+  }();
+  if (g < int64_t{16}) {
+    [[maybe_unused]] const auto _x_th_1 = a1;
+    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("v-sha1su0"), m0, m1, m2), _x_th_1);
+    return al_cons(al_list(al_sym("v-sha1su1"), m0, m3), _x_th_2);
+  } else {
+    return a1;
+  }
+}
+
+/// Tail-recursively emit all 20 4-round ARMv8 SHA-1 groups (rounds 0..79).
+// local
+[[nodiscard]] AlVal xa_a64_sha1_groups(auto acc, auto g) {
+  if (g >= int64_t{20}) {
+    return acc;
+  } else {
+    return xa_a64_sha1_groups(xa_a64_sha1_group(acc, g), (g + int64_t{1}));
+  }
+}
+
+/// Emit the frameless ARMv8.0-Crypto multi-block SHA-1 leaf at label `lbl`; zeroes scratch vector regs before ret.
+[[nodiscard]] AlVal xa_a64_sha1_hw_ir(auto lbl) {
+  const auto a0 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = al_list(al_list(al_sym("lbl"), lbl));
+    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("cmp-i"), int64_t{2}, int64_t{0}), _x_th_1);
+    return al_cons(al_list(al_sym("bcond"), "le", ".La_sha1_done"), _x_th_2);
+  }();
+  const auto a1 = xa_a64_sha1_k(
+    xa_a64_sha1_k(
+      xa_a64_sha1_k(
+        xa_a64_sha1_k(a0, int64_t{16}, int64_t{31129}, int64_t{23170}),
+        int64_t{17},
+        int64_t{60321},
+        int64_t{28377}
+      ),
+      int64_t{18},
+      int64_t{48348},
+      int64_t{36635}
+    ),
+    int64_t{19},
+    int64_t{49622},
+    int64_t{51810}
+  );
+  const auto a2 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = a1;
+    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("movz"), int64_t{3}, int64_t{0}, int64_t{0}), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(al_sym("ldr-q"), int64_t{0}, int64_t{0}, int64_t{0}), _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(al_sym("ldr-s"), int64_t{1}, int64_t{0}, int64_t{16}), _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(al_sym("lbl"), ".La_sha1_blk"), _x_th_4);
+    [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(al_sym("v-mov"), int64_t{20}, int64_t{0}), _x_th_5);
+    [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(al_sym("v-mov"), int64_t{21}, int64_t{1}), _x_th_6);
+    [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(al_sym("ldr-q"), int64_t{4}, int64_t{1}, int64_t{0}), _x_th_7);
+    [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(al_sym("v-rev32"), int64_t{4}, int64_t{4}), _x_th_8);
+    [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(al_sym("ldr-q"), int64_t{5}, int64_t{1}, int64_t{16}), _x_th_9);
+    [[maybe_unused]] const auto _x_th_11 = al_cons(al_list(al_sym("v-rev32"), int64_t{5}, int64_t{5}), _x_th_10);
+    [[maybe_unused]] const auto _x_th_12 = al_cons(al_list(al_sym("ldr-q"), int64_t{6}, int64_t{1}, int64_t{32}), _x_th_11);
+    [[maybe_unused]] const auto _x_th_13 = al_cons(al_list(al_sym("v-rev32"), int64_t{6}, int64_t{6}), _x_th_12);
+    [[maybe_unused]] const auto _x_th_14 = al_cons(al_list(al_sym("ldr-q"), int64_t{7}, int64_t{1}, int64_t{48}), _x_th_13);
+    [[maybe_unused]] const auto _x_th_15 = al_cons(al_list(al_sym("v-rev32"), int64_t{7}, int64_t{7}), _x_th_14);
+    return al_cons(al_list(al_sym("add-i"), int64_t{1}, int64_t{1}, int64_t{64}), _x_th_15);
+  }();
+  const auto a3 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = xa_a64_sha1_groups(a2, int64_t{0});
+    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("v-add"), al_sym("s4"), int64_t{0}, int64_t{0}, int64_t{20}), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(al_sym("v-add"), al_sym("s4"), int64_t{1}, int64_t{1}, int64_t{21}), _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(al_sym("subs-i"), int64_t{2}, int64_t{2}, int64_t{1}), _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(al_sym("bcond"), "ne", ".La_sha1_blk"), _x_th_4);
+    [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(al_sym("str-q"), int64_t{0}, int64_t{0}, int64_t{0}), _x_th_5);
+    return al_cons(al_list(al_sym("str-s"), int64_t{1}, int64_t{0}, int64_t{16}), _x_th_6);
+  }();
+  return al_reverse([&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = xa_a64ae_zero_vregs(
+      a3,
+      sexp(
+        int64_t{0},
+        int64_t{1},
+        int64_t{2},
+        int64_t{3},
+        int64_t{4},
+        int64_t{5},
+        int64_t{6},
+        int64_t{7},
+        int64_t{16},
+        int64_t{17},
+        int64_t{18},
+        int64_t{19},
+        int64_t{20},
+        int64_t{21}
+      )
+    );
+    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("lbl"), ".La_sha1_done"), _x_th_1);
+    return al_cons(al_list(al_sym("ret")), _x_th_2);
+  }());
 }
 

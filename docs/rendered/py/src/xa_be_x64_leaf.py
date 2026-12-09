@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 145 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 171 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3195,4 +3195,506 @@ def xa_be_x64_lower_isa(ins, dsts, args, loc_map, vmap, fr, data_map, st):
         return xa_be_x64_emit([237], st)
     else:
         raise RuntimeError(("xa_be_x64: unsupported or wrong-arch l.isa kind: " + kind))
+
+# Concatenate a list of raw byte integers into a binary string for `(ascii ...)`.
+# local
+def xa_md_bytes_loop(bs, acc):
+    if (bs is None):
+        return bytes_concat(reverse(acc))
+    else:
+        return xa_md_bytes_loop(tail(bs), cons(bytes_byte(head(bs)), acc))
+
+# Emit raw x86-64 instruction bytes onto an xa-asm accumulator.
+# local
+def xa_md_emit_bytes(acc, bs):
+    return xa_asm(acc, ascii(xa_md_bytes_loop(bs, None)))
+
+# Store a list of 32-bit little-endian words to `[rsp + off]` using scratch GPR `tmp`.
+# local
+def xa_md_store_u32s(acc, tmp, off, ws):
+    if (ws is None):
+        return acc
+    else:
+        return xa_md_store_u32s(xa_asm(acc, mov_ri(tmp, head(ws)), mov_mr32(4, off, tmp)), tmp, (off + 4), tail(ws))
+
+# Materialize a 128-bit constant via instructions into `[rsp + off]` and load into `xmm` (clobbers `tmp`).
+# local
+def xa_md_load_xmm128(acc, xmm, tmp, off, ws):
+    return xa_asm(xa_md_store_u32s(acc, tmp, off, ws), movdqu_xm(xmm, 4, off))
+
+# Materialize a 256-bit constant via instructions into `[rsp + off]` and load into `ymm` (clobbers `tmp`).
+# local
+def xa_md_load_ymm256(acc, ymm, tmp, off, ws):
+    return xa_asm(xa_md_store_u32s(acc, tmp, off, ws), vmovdqu_ym(ymm, 4, off))
+
+# Compute optional REX prefix (0 when unnecessary) for two register indices (reg, rm).
+# local
+def xa_md_rex(reg, rm):
+    r = (4 if (reg >= 8) else 0)
+    b = (1 if (rm >= 8) else 0)
+    if (al_num_eq(r, 0) and al_num_eq(b, 0)):
+        return 0
+    else:
+        return (64 + r + b)
+
+# Compute register-to-register ModRM byte (`11 reg[2:0] rm[2:0]`).
+# local
+def xa_md_modrm(reg, rm):
+    return (192 + ((reg % 8) * 8) + (rm % 8))
+
+# Emit `66 [REX] 0F opc2 ModRM` (pand=0xDB, pmaddwd=0xF5, psadbw=0xF6).
+# local
+def xa_md_sse2(acc, opc2, dst, src):
+    rex = xa_md_rex(dst, src)
+    m = xa_md_modrm(dst, src)
+    return xa_md_emit_bytes(acc, ([102, 15, opc2, m] if al_num_eq(rex, 0) else [102, rex, 15, opc2, m]))
+
+# Emit `66 [REX] 0F 38 opc3 ModRM` (pmaddubsw=0x04).
+# local
+def xa_md_sse38(acc, opc3, dst, src):
+    rex = xa_md_rex(dst, src)
+    m = xa_md_modrm(dst, src)
+    return xa_md_emit_bytes(acc, ([102, 15, 56, opc3, m] if al_num_eq(rex, 0) else [102, rex, 15, 56, opc3, m]))
+
+# Emit `pclmulqdq dst, src, imm8` (`66 [REX] 0F 3A 44 ModRM imm8`).
+# local
+def xa_md_pclmul(acc, dst, src, imm):
+    rex = xa_md_rex(dst, src)
+    m = xa_md_modrm(dst, src)
+    return xa_md_emit_bytes(acc, ([102, 15, 58, 68, m, imm] if al_num_eq(rex, 0) else [102, rex, 15, 58, 68, m, imm]))
+
+# Emit `66 [REX.B] 0F opc /ext dst, imm8` (pslld=0x72/6, psrldq=0x73/3).
+# local
+def xa_md_sse_shift(acc, opc, ext, dst, imm):
+    rex = xa_md_rex(0, dst)
+    m = xa_md_modrm(ext, dst)
+    return xa_md_emit_bytes(acc, ([102, 15, opc, m, imm] if al_num_eq(rex, 0) else [102, rex, 15, opc, m, imm]))
+
+# Emit a 3-byte VEX instruction (pp=66) with explicit W, L, map (1=0F, 2=0F38, 3=0F3A), vvvv, opcode, reg, rm,
+# and optional trailing imm8 (`imm < 0` omits imm8).
+# local
+def xa_md_vex(acc, mmmmm, w, l, vvvv, opc, reg, rm, imm):
+    r_inv = (0 if (reg >= 8) else 128)
+    b_inv = (0 if (rm >= 8) else 32)
+    b1 = (r_inv + 64 + b_inv + mmmmm)
+    b2 = ((w * 128) + ((15 - vvvv) * 8) + (l * 4) + 1)
+    m = xa_md_modrm(reg, rm)
+    return xa_md_emit_bytes(acc, ([196, b1, b2, opc, m] if (imm < 0) else [196, b1, b2, opc, m, imm]))
+
+# Emit `rt_media_hw_probe(rdi=envp) -> rax`: bit 0 = 1 (probed), bit 1 = PCLMULQDQ, bit 2 = AVX2, bit 3 = SSSE3.
+# `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only); `=2` clears AVX2 (bit 2) to exercise the SSSE3 leaf.
+# local
+def xa_rt_media_probe_x64_ir():
+    return reverse(
+        xa_asm(
+            None,
+            label("rt_media_hw_probe"),
+            mov_ri(6, -1),
+            cmp_ri(7, 0),
+            jcc("e", 5),
+            sub_ri(4, 24),
+            mov_ri(0, 1162431553),
+            mov_mr32(4, 0, 0),
+            mov_ri(0, 1330536270),
+            mov_mr32(4, 4, 0),
+            mov_ri(0, 1599555679),
+            mov_mr32(4, 8, 0),
+            mov_ri(0, 1229210957),
+            mov_mr32(4, 12, 0),
+            mov_ri(0, 65),
+            mov_mr8(4, 16, 0),
+            mov_ri(0, 61),
+            mov_mr8(4, 17, 0),
+            mov_rr(8, 7),
+            label(1),
+            mov_rm(9, 8, 0),
+            cmp_ri(9, 0),
+            jcc("e", 4),
+            add_ri(8, 8),
+            mov_rr(10, 4),
+            mov_ri(11, 18),
+            label(2),
+            cmp_ri(11, 0),
+            jcc("e", 3),
+            movzx_rm8(0, 9, 0),
+            movzx_rm8(2, 10, 0),
+            cmp_rr(0, 2),
+            jcc("ne", 1),
+            add_ri(9, 1),
+            add_ri(10, 1),
+            sub_ri(11, 1),
+            jmp(2),
+            label(3),
+            movzx_rm8(0, 9, 1),
+            cmp_ri(0, 0),
+            jcc("ne", 1),
+            movzx_rm8(0, 9, 0),
+            cmp_ri(0, 49),
+            jcc("e", 9),
+            cmp_ri(0, 50),
+            jcc("ne", 1),
+            mov_ri(6, -5),
+            jmp(4),
+            label(9),
+            add_ri(4, 24),
+            mov_ri(0, 1),
+            ret(),
+            label(4),
+            add_ri(4, 24),
+            label(5),
+            push(3),
+            mov_ri(8, 1),
+            xor_rr(0, 0),
+            cpuid(),
+            mov_rr(11, 0),
+            cmp_ri(11, 1),
+            jcc("b", 8),
+            mov_ri(0, 1),
+            xor_rr(1, 1),
+            cpuid(),
+            mov_rr(9, 1),
+            test_ri(9, 2),
+            jcc("e", 6),
+            or_ri(8, 2),
+            label(6),
+            test_ri(9, 512),
+            jcc("e", 7),
+            or_ri(8, 8),
+            label(7),
+            cmp_ri(11, 7),
+            jcc("b", 8),
+            mov_rr(10, 9),
+            and_ri(10, 402653184),
+            cmp_ri(10, 402653184),
+            jcc("ne", 8),
+            xor_rr(1, 1),
+            xgetbv(),
+            and_ri(0, 6),
+            cmp_ri(0, 6),
+            jcc("ne", 8),
+            mov_ri(0, 7),
+            xor_rr(1, 1),
+            cpuid(),
+            test_ri(3, 32),
+            jcc("e", 8),
+            or_ri(8, 4),
+            label(8),
+            and_rr(8, 6),
+            pop(3),
+            mov_rr(0, 8),
+            ret()
+        )
+    )
+
+# Fold one 128-bit XMM accumulator `reg` by key `keyreg` (`[k_lo, k_hi]`) and XOR with `[rsi + off]`.
+# local
+def xa_md_crc_fold_mem(acc, reg, keyreg, off):
+    a0 = xa_asm(acc, movdqa_xx(4, reg))
+    a1 = xa_md_pclmul(xa_md_pclmul(a0, reg, keyreg, 0), 4, keyreg, 17)
+    return xa_asm(a1, movdqu_xm(7, 6, off), pxor_xx(reg, 4), pxor_xx(reg, 7))
+
+# Fold 128-bit XMM `src` into `dst` using key `keyreg` (`[rk3, rk4]`).
+# local
+def xa_md_crc_fold_reg(acc, src, dst, keyreg):
+    a0 = xa_asm(acc, movdqa_xx(4, src))
+    a1 = xa_md_pclmul(xa_md_pclmul(a0, src, keyreg, 0), 4, keyreg, 17)
+    return xa_asm(a1, pxor_xx(dst, src), pxor_xx(dst, 4))
+
+# Emit `rt_crc32_ieee_hw(rdi=seed_u32, rsi=ptr, rdx=len16) -> rax=crc_u32` (len16 >= 64, multiple of 16).
+# 4-way 64-byte PCLMULQDQ folding + 16-byte fold + 128->64->32 Barrett reduction for IEEE 0xEDB88320.
+# local
+def xa_rt_crc32_ieee_x64_ir():
+    a0 = xa_asm(
+        None,
+        label("rt_crc32_ieee_hw"),
+        sub_ri(4, 24),
+        movdqu_xm(0, 6, 0),
+        movdqu_xm(1, 6, 16),
+        movdqu_xm(2, 6, 32),
+        movdqu_xm(3, 6, 48),
+        mov_rr32(0, 7),
+        mov_ri(1, 4294967295),
+        xor_rr(0, 1),
+        movq_xr(4, 0),
+        pxor_xx(0, 4),
+        add_ri(6, 64),
+        sub_ri(2, 64),
+        cmp_ri(2, 64),
+        jcc("b", 2)
+    )
+    a1 = xa_asm(xa_md_load_xmm128(a0, 5, 0, 0, [1413753812, 1, 3336836502, 1]), label(1))
+    a2 = xa_md_crc_fold_mem(xa_md_crc_fold_mem(xa_md_crc_fold_mem(xa_md_crc_fold_mem(a1, 0, 5, 0), 1, 5, 16), 2, 5, 32), 3, 5, 48)
+    a3 = xa_md_load_xmm128(xa_asm(a2, add_ri(6, 64), sub_ri(2, 64), cmp_ri(2, 64), jcc("ae", 1), label(2)), 6, 0, 0, [1964611536, 1, 3433693342, 0])
+    a4 = xa_md_crc_fold_reg(xa_md_crc_fold_reg(xa_md_crc_fold_reg(a3, 0, 1, 6), 1, 2, 6), 2, 3, 6)
+    a5 = xa_asm(
+        xa_md_crc_fold_mem(xa_asm(a4, label(3), cmp_ri(2, 16), jcc("b", 4)), 3, 6, 0),
+        add_ri(6, 16),
+        sub_ri(2, 16),
+        jmp(3),
+        label(4)
+    )
+    a6 = xa_asm(
+        xa_md_pclmul(xa_md_sse_shift(xa_asm(a5, movdqa_xx(4, 3)), 115, 3, 4, 8), 3, 6, 16),
+        pxor_xx(3, 4)
+    )
+    a7 = xa_md_load_xmm128(a6, 5, 0, 0, [1674404132, 1, 0, 0])
+    a8 = xa_asm(
+        xa_md_pclmul(xa_md_sse2(xa_md_sse_shift(xa_asm(a7, mov_ri(0, 4294967295), movq_xr(7, 0), movdqa_xx(4, 3)), 115, 3, 4, 4), 219, 3, 7), 3, 5, 0),
+        pxor_xx(3, 4)
+    )
+    a9 = xa_md_load_xmm128(a8, 5, 0, 0, [4144043585, 1, 3681617473, 1])
+    a10 = xa_md_pclmul(xa_md_sse2(xa_md_pclmul(xa_md_sse2(xa_asm(a9, movdqa_xx(4, 3)), 219, 3, 7), 3, 5, 0), 219, 3, 7), 3, 5, 16)
+    return reverse(
+        xa_asm(
+            a10,
+            pxor_xx(3, 4),
+            movq_rx(0, 3),
+            shr_ri(0, 32),
+            mov_ri(1, 4294967295),
+            xor_rr(0, 1),
+            add_ri(4, 24),
+            ret()
+        )
+    )
+
+# Horizontally reduce 8x u32 lanes of `ymm` (0 or 1) into zero-extended 32-bit GPR `dst` (8 or 9) via VEX ops.
+# local
+def xa_md_adler_avx_hsum(acc, ymm, dst):
+    a0 = xa_md_vex(acc, 3, 0, 1, 0, 57, ymm, 7, 1)
+    a1 = xa_md_vex(a0, 1, 0, 0, ymm, 254, ymm, 7, -1)
+    a2 = xa_md_vex(a1, 1, 0, 0, 0, 112, 7, ymm, 238)
+    a3 = xa_md_vex(a2, 1, 0, 0, ymm, 254, ymm, 7, -1)
+    a4 = xa_md_vex(a3, 1, 0, 0, 0, 112, 7, ymm, 85)
+    a5 = xa_md_vex(a4, 1, 0, 0, ymm, 254, ymm, 7, -1)
+    return xa_md_vex(a5, 1, 0, 0, 0, 126, ymm, dst, -1)
+
+# Emit the AVX2 32-byte/iter body of `rt_adler32_hw` (r8=a, r9=b, rsi=ptr, rdx=len32 > 0); jumps to label 9 on exit.
+# local
+def xa_md_adler_avx_onto(acc):
+    a0 = xa_md_load_ymm256(acc, 4, 0, 0, [488513312, 421141276, 353769240, 286397204, 219025168, 151653132, 84281096, 16909060])
+    a1 = xa_md_load_ymm256(a0, 5, 0, 0, [65537, 65537, 65537, 65537, 65537, 65537, 65537, 65537])
+    a2 = xa_asm(
+        a1,
+        vpxor_yyy(6, 6, 6),
+        label(1),
+        mov_rr(10, 2),
+        shr_ri(10, 5),
+        mov_ri(11, 128),
+        cmp_rr(10, 11),
+        cmovcc("a", 10, 11),
+        mov_rr(11, 10),
+        shl_ri(11, 5),
+        sub_rr(2, 11)
+    )
+    a3 = xa_asm(
+        xa_md_vex(xa_md_vex(a2, 1, 1, 0, 0, 110, 0, 8, -1), 1, 1, 0, 0, 110, 1, 9, -1),
+        vpxor_yyy(2, 2, 2),
+        label(2),
+        vmovdqu_ym(3, 6, 0),
+        vpaddd_yyy(2, 2, 0)
+    )
+    a4 = xa_md_vex(a3, 1, 0, 1, 3, 246, 7, 6, -1)
+    a5 = xa_md_vex(xa_md_vex(xa_asm(a4, vpaddd_yyy(0, 0, 7)), 2, 0, 1, 3, 4, 3, 4, -1), 1, 0, 1, 3, 245, 3, 5, -1)
+    a6 = xa_asm(a5, vpaddd_yyy(1, 1, 3), add_ri(6, 32), sub_ri(10, 1), jcc("ne", 2))
+    a7 = xa_asm(xa_md_vex(a6, 1, 0, 1, 2, 114, 6, 2, 5), vpaddd_yyy(1, 1, 2))
+    a8 = xa_md_adler_avx_hsum(xa_md_adler_avx_hsum(a7, 0, 8), 1, 9)
+    return xa_asm(
+        a8,
+        mov_rr(1, 2),
+        mov_ri(11, 65521),
+        mov_rr(0, 8),
+        xor_rr(2, 2),
+        div_r(11),
+        mov_rr(8, 2),
+        mov_rr(0, 9),
+        xor_rr(2, 2),
+        div_r(11),
+        mov_rr(9, 2),
+        mov_rr(2, 1),
+        cmp_ri(2, 0),
+        jcc("ne", 1),
+        vzeroupper(),
+        jmp(9)
+    )
+
+# Emit the SSSE3 16-byte/iter body of `rt_adler32_hw` (label 5 entry, r8=a, r9=b, rsi=ptr, rdx=len16 > 0).
+# local
+def xa_md_adler_ssse3_onto(acc):
+    a0 = xa_md_load_xmm128(xa_asm(acc, label(5)), 4, 0, 0, [219025168, 151653132, 84281096, 16909060])
+    a1 = xa_md_load_xmm128(a0, 5, 0, 0, [65537, 65537, 65537, 65537])
+    a2 = xa_asm(
+        a1,
+        pxor_xx(6, 6),
+        label(6),
+        mov_rr(10, 2),
+        shr_ri(10, 4),
+        mov_ri(11, 128),
+        cmp_rr(10, 11),
+        cmovcc("a", 10, 11),
+        mov_rr(11, 10),
+        shl_ri(11, 4),
+        sub_rr(2, 11),
+        movq_xr(0, 8),
+        movq_xr(1, 9),
+        pxor_xx(2, 2),
+        label(7),
+        movdqu_xm(3, 6, 0),
+        paddd_xx(2, 0),
+        movdqa_xx(7, 3)
+    )
+    a3 = xa_md_sse2(xa_md_sse38(xa_asm(xa_md_sse2(a2, 246, 7, 6), paddd_xx(0, 7)), 4, 3, 4), 245, 3, 5)
+    a4 = xa_asm(
+        xa_md_sse_shift(xa_asm(a3, paddd_xx(1, 3), add_ri(6, 16), sub_ri(10, 1), jcc("ne", 7)), 114, 6, 2, 4),
+        paddd_xx(1, 2),
+        pshufd_xxi(7, 0, 238),
+        paddd_xx(0, 7),
+        pshufd_xxi(7, 0, 85),
+        paddd_xx(0, 7)
+    )
+    a5 = xa_md_emit_bytes(a4, [102, 65, 15, 126, 192])
+    a6 = xa_asm(a5, pshufd_xxi(7, 1, 238), paddd_xx(1, 7), pshufd_xxi(7, 1, 85), paddd_xx(1, 7))
+    a7 = xa_md_emit_bytes(a6, [102, 65, 15, 126, 201])
+    return xa_asm(
+        a7,
+        mov_rr(1, 2),
+        mov_ri(11, 65521),
+        mov_rr(0, 8),
+        xor_rr(2, 2),
+        div_r(11),
+        mov_rr(8, 2),
+        mov_rr(0, 9),
+        xor_rr(2, 2),
+        div_r(11),
+        mov_rr(9, 2),
+        mov_rr(2, 1),
+        cmp_ri(2, 0),
+        jcc("ne", 6)
+    )
+
+# Emit `rt_adler32_hw(rdi=state_u32, rsi=ptr, rdx=len, rcx=mode) -> rax=state_u32`.
+# mode == 2 runs AVX2 32B/iter (len % 32 == 0, len >= 32); mode == 1 runs SSSE3 16B/iter (len % 16 == 0, len >= 16).
+# local
+def xa_rt_adler32_x64_ir():
+    a0 = xa_asm(
+        None,
+        label("rt_adler32_hw"),
+        sub_ri(4, 40),
+        mov_rr(8, 7),
+        and_ri(8, 65535),
+        mov_rr(9, 7),
+        shr_ri(9, 16),
+        and_ri(9, 65535),
+        cmp_ri(1, 2),
+        jcc("ne", 5)
+    )
+    a1 = xa_md_adler_ssse3_onto(xa_md_adler_avx_onto(a0))
+    return reverse(xa_asm(a1, label(9), shl_ri(9, 16), or_rr(9, 8), mov_rr(0, 9), add_ri(4, 40), ret()))
+
+# Dispatch hand-assembled x86-64 SysV `x64-hw-leaf` runtime leaves by routine name.
+def xa_x64_media_leaf_ir(fname):
+    if al_equal(fname, "rt_media_hw_probe"):
+        return xa_rt_media_probe_x64_ir()
+    elif al_equal(fname, "rt_crc32_ieee_hw"):
+        return xa_rt_crc32_ieee_x64_ir()
+    elif al_equal(fname, "rt_adler32_hw"):
+        return xa_rt_adler32_x64_ir()
+    else:
+        raise RuntimeError(("xa-x64-media-leaf-ir: unknown x64-hw-leaf " + fname))
+
+# Shift every numeric local label (0=label, 5=jcc, 7=jmp) in a media leaf IR by `base` so labels stay unique across chunks.
+# local
+def xa_md_rebase_lbls(ir, base, acc):
+    if (ir is None):
+        return reverse(acc)
+    else:
+        ins = head(ir)
+        op = head(ins)
+        ni = ([op, al_wrap((base + nth(1, ins)))] if ((al_num_eq(op, 0) or al_num_eq(op, 7)) and numberp(nth(1, ins))) else ([op, nth(1, ins), al_wrap((base + nth(2, ins)))] if (al_num_eq(op, 5) and numberp(nth(2, ins))) else ins))
+        return xa_md_rebase_lbls(tail(ir), base, cons(ni, acc))
+
+# Compile one `x64-hw-leaf` media routine, reserving 16 unique numeric labels in `cmod` so XAO and .o bundles never collide.
+def xa_x64_compile_media_leaf(fname, cmod):
+    bl = xa_be_x64_reserve_blk_lbls(16, cmod)
+    base = head(bl)
+    cmod2 = tail(bl)
+    ir = xa_md_rebase_lbls(xa_x64_media_leaf_ir(fname), base, None)
+    return xa_air_ok([ir, cmod2, [0, 0, 0, sym("fast"), [None, 0, True, 0]]])
+
+# Emit one 4-round Intel SHA-NI SHA-1 group g (0..19) with interleaved message-schedule expansion onto reversed acc.
+# local
+def xa_be_x64_sha1_group(g, acc):
+    m0 = (3 + (g & 3))
+    m1 = (3 + ((g + 1) & 3))
+    m2 = (3 + ((g + 2) & 3))
+    m3 = (3 + ((g + 3) & 3))
+    e_cur = (1 if al_num_eq((g & 1), 0) else 2)
+    e_nxt = (2 if al_num_eq((g & 1), 0) else 1)
+    imm = al_div(g, 5)
+    a1 = (cons([156, m0, 9], cons([81, m0, 6, (g * 16)], acc)) if (g < 4) else acc)
+    a2 = (cons([154, 1, 3], a1) if al_num_eq(g, 0) else cons([240, e_cur, m0], a1))
+    a3 = cons([152, e_nxt, 0], a2)
+    a4 = (cons([242, m1, m0], a3) if ((g >= 3) and (g <= 18)) else a3)
+    a5 = cons([239, 0, e_cur, imm], a4)
+    a6 = (cons([241, m3, m0], a5) if ((g >= 1) and (g <= 16)) else a5)
+    if ((g >= 2) and (g <= 17)):
+        return cons([168, m2, m0], a6)
+    else:
+        return a6
+
+# Tail-recursively emit all 20 4-round SHA-NI SHA-1 groups (rounds 0..79).
+# local
+def xa_be_x64_sha1_groups(g, acc):
+    if (g >= 20):
+        return acc
+    else:
+        return xa_be_x64_sha1_groups((g + 1), xa_be_x64_sha1_group(g, acc))
+
+# Emit the frameless x86-64 SHA-NI multi-block SHA-1 leaf `rt_sha1_blocks_shani(rdi=st_u32x5, rsi=msg, rdx=nblks)`;
+# preserves all callee-saved registers and zeroes rax and xmm0..xmm9 before returning.
+def xa_be_x64_sha1_hw_ir(lbl, l_lp, l_ret):
+    __th_1 = [
+        [152, 8, 1],
+        [152, 7, 0],
+        [0, l_lp],
+        [155, 9, 9, 27],
+        [180, 9, "m4b_shani_shuf"],
+        [155, 1, 1, 21],
+        [79, 1, 0],
+        [135, 0, 7, 16],
+        [155, 0, 0, 27],
+        [81, 0, 7, 0],
+        [5, "le", l_ret],
+        [10, 2, 0],
+        [0, lbl]
+    ]
+    __th_2 = xa_be_x64_sha1_groups(0, __th_1)
+    __th_3 = xa_rev_prepend(
+        [
+            [240, 1, 8],
+            [154, 0, 7],
+            [11, 6, 64],
+            [12, 2, 1],
+            [5, "ne", l_lp],
+            [155, 0, 0, 27],
+            [151, 7, 0, 0],
+            [155, 1, 1, 27],
+            [80, 0, 1],
+            [136, 7, 16, 0],
+            [163, 0, 0],
+            [168, 0, 0],
+            [168, 1, 1],
+            [168, 2, 2],
+            [168, 3, 3],
+            [168, 4, 4],
+            [168, 5, 5],
+            [168, 6, 6],
+            [168, 7, 7],
+            [168, 8, 8],
+            [168, 9, 9],
+            [0, l_ret],
+            [21]
+        ],
+        __th_2
+    )
+    return reverse(__th_3)
 
