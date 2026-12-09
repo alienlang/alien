@@ -1217,23 +1217,23 @@
 ;; The linker clang uses for freestanding AArch64 builds: $LLD, else ld.lld on PATH, else nil.
 (def- find-lld () -> (? str) (!fs-ro !exec) (tc/find-lld))
 
-;; Link one freestanding AArch64 test program (static, no libc) from main-src and the executor units.
-(def- build-a64-test ((cl str) (lld str) (main-src str) (bin str)) -> (vec any) (!io !fs-ro !exec)
-  (let* ((tgt (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-fno-stack-protector" "-O2"))
+;; Link one freestanding AArch64 test program (static, no libc) with custom compiler flags.
+(def- build-a64-test-flags ((cl str) (lld str) (main-src str) (extra (list str)) (bin str)) -> (vec any) (!io !fs-ro !exec)
+  (let* ((tgt (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-fno-stack-protector") extra))
          (fenv (cat bin "-fenv.o"))
          (dp (cat bin "-dotprod.o"))
          (i8 (cat bin "-i8mm.o"))
          (c1 (sh/exec-cmd (cons cl (append (base-flags) (append tgt (list "-frounding-math" "-c"
                                            "ext/ml_mobile/ampk_fenv.c" "-o" fenv)))) ""))
          (c2 (if (fx= (at c1 0) 0)
-               (sh/exec-cmd (cons cl (append (base-flags) (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod"
-                                             "-ffreestanding" "-fno-stack-protector" "-O2" "-c" "ext/ml_mobile/ampk_tier_dotprod.c"
-                                             "-o" dp))) "")
+               (sh/exec-cmd (cons cl (append (base-flags) (append (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod"
+                                             "-ffreestanding" "-fno-stack-protector") (append extra (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c"
+                                             "-o" dp))))) "")
                c1))
          (c3 (if (fx= (at c2 0) 0)
-               (sh/exec-cmd (cons cl (append (base-flags) (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod+i8mm"
-                                             "-ffreestanding" "-fno-stack-protector" "-O2" "-c" "ext/ml_mobile/ampk_tier_i8mm.c"
-                                             "-o" i8))) "")
+               (sh/exec-cmd (cons cl (append (base-flags) (append (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod+i8mm"
+                                             "-ffreestanding" "-fno-stack-protector") (append extra (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c"
+                                             "-o" i8))))) "")
                c2)))
     (if (not (fx= (at c3 0) 0))
       c3
@@ -1242,6 +1242,10 @@
                                     "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c" main-src
                                     (input-of "nolibc") dp i8 fenv "-o" bin))))
                    ""))))
+
+;; Link one freestanding AArch64 test program at -O2.
+(def- build-a64-test ((cl str) (lld str) (main-src str) (bin str)) -> (vec any) (!io !fs-ro !exec)
+  (build-a64-test-flags cl lld main-src (list "-O2") bin))
 
 ;; fenv_test on AArch64 for every tier, and dispatch under three CPU models, all under qemu-aarch64; or SKIP lines.
 (def- run-a64-tests ((dir str)) -> i64 (!io !fs !fs-ro !exec)
@@ -1255,11 +1259,15 @@
                 (dbin (cat dir "/dispatch-test-a64"))
                 (dc (build-a64-test cl lld (input-of "dispatch-main") dbin))
                 (gbin (cat dir "/guard-test-a64"))
-                (gc (build-a64-test cl lld (input-of "guard-main") gbin)))
+                (gc (build-a64-test cl lld (input-of "guard-main") gbin))
+                (gubin (cat dir "/guard-test-a64-ubsan"))
+                (guc (build-a64-test-flags cl lld (input-of "guard-main")
+                                           (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") gubin)))
            (fx+ (fx+ (fx+ (fx+ (guard-tiers "guard test aarch64" gc (list qemu "-cpu" "max" gbin) (list "scalar" "neon" "dotprod" "i8mm"))
-                               (guard-canary "aarch64" gc (list qemu "-cpu" "max" gbin)))
-                          (fx+ (fenv-report "FP environment test aarch64 scalar" fc (list qemu "-cpu" "max" fbin "scalar"))
-                               (fenv-report "FP environment test aarch64 neon" fc (list qemu "-cpu" "max" fbin "neon"))))
+                               (guard-tiers "guard test aarch64 UBSan" guc (list qemu "-cpu" "max" gubin) (list "scalar" "neon" "dotprod" "i8mm")))
+                          (fx+ (guard-canary "aarch64" gc (list qemu "-cpu" "max" gbin))
+                               (fx+ (fenv-report "FP environment test aarch64 scalar" fc (list qemu "-cpu" "max" fbin "scalar"))
+                                    (fenv-report "FP environment test aarch64 neon" fc (list qemu "-cpu" "max" fbin "neon")))))
                      (fx+ (fenv-report "FP environment test aarch64 dotprod" fc (list qemu "-cpu" "max" fbin "dotprod"))
                           (fenv-report "FP environment test aarch64 i8mm" fc (list qemu "-cpu" "max" fbin "i8mm"))))
                 (fx+ (fenv-report "dispatch test aarch64 cortex-a53" dc (list qemu "-cpu" "cortex-a53" dbin "neon" "0" "0"))

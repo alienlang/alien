@@ -477,6 +477,15 @@ static int32_t ffi_wgmma_jagged_attn_cpu(
                         scores[ki] = s;
                         if (s > m || isnan(s)) m = s;
                     }
+                    if (m == -INFINITY) {
+                        /* Every visible score is -inf: the GPU kernels use -inf as their mask sentinel, so
+                         * treat the row as fully masked (out 0, lse -inf), as they do. */
+                        for (int64_t d = 0; d < D; ++d) {
+                            ffi_wgmma_store_val(sout->host_ptr, out_off + d, 0.0, out_dt);
+                        }
+                        if (slse) ((float *)slse->host_ptr)[h * total_q + q_tok] = -INFINITY;
+                        continue;
+                    }
                     double sum_w = 0.0;
                     for (int64_t ki = 0; ki < k_lim; ++ki) {
                         double w = exp(scores[ki] - m);
