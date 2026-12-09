@@ -1956,6 +1956,8 @@
         nil "main" "M23_CUDA_PLE_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m24_cuda_recsys_cross_test" "tests/ml/m24_cuda_recsys_cross_test.aln"
         nil "main" "M24_CUDA_RECSYS_CROSS_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m30_cuda_bfm_tc_test" "tests/ml/m30_cuda_bfm_tc_test.aln"
+        nil "xa-cli-main" "M30_CUDA_BFM_TC_CPU_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m27_cuda_recsys_loss_test" "tests/ml/m27_cuda_recsys_loss_test.aln"
         nil "main" "M27_CUDA_RECSYS_LOSS_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m28_cuda_recsys_sparse_emb_test" "tests/ml/m28_cuda_recsys_sparse_emb_test.aln"
