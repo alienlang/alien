@@ -42,6 +42,58 @@ struct reaper_item {
     u64 dom_gen;
 };
 
+#define CONSENT_TICKET_CAP 16u
+#define CTICKET_FREE 0u
+#define CTICKET_ARMED 1u
+#define CTICKET_PUBLISHED 2u
+#define CTICKET_CANCELLED 3u
+
+struct consent_ticket {
+    u8 state;
+    u8 cancelled;
+    u16 dest_port;
+    u16 proto;
+    u16 res;
+    u64 ticket_id;
+    u32 req_dom_id;
+    u32 owner_dom_id;
+    u64 req_dom_gen;
+    u64 owner_dom_gen;
+    u64 display_dom_gen;
+    u64 space_id;
+    u64 obj_id;
+    u64 obj_ver;
+    u64 expiry_ms;
+    u64 confirm_ms;
+    u64 presented_egress_epoch;
+    u64 picker_space_epoch;
+    u32 obj_meta_epoch;
+    u32 sink;
+    u32 dest_ip;
+    u32 ev_m_gen;
+    u8 photo_cid[32];
+};
+
+struct consent_bind {
+    u8 active;
+    u8 res0;
+    u16 dest_port;
+    u16 proto;
+    u16 res1;
+    u32 dst_dom_id;
+    u32 obj_meta_epoch;
+    u64 dst_dom_gen;
+    u64 space_id;
+    u64 obj_id;
+    u64 obj_ver;
+    u64 expiry_ms;
+    u64 presented_egress_epoch;
+    u64 picker_space_epoch;
+    u32 sink;
+    u32 dest_ip;
+    u8 photo_cid[32];
+};
+
 /* ---- Capstone global state ---- */
 static volatile u32 lifecycle_lock, permit_lock, prov_lock, shoot_lock;
 static volatile u32 g_health_state = HEALTH_NOT_READY;
@@ -53,9 +105,21 @@ static u64 g_next_reply_tok;
 static u32 g_aosu1_svn;
 static u32 g_floor_svn;
 static int g_multi_caller;
+static int g_wave2_mode;
 static int g_init_slot = -1;
 static volatile int g_init_done;
 static volatile int g_init_exit_code;
+
+/* Wave-2 Cap32, ConsentTicket, ConsentBindTable & SpaceEpoch state (all under PermitLock IRQ-save). */
+static u8 g_cap32_tbl[CAP32_LEN] __attribute__((aligned(64)));
+static struct consent_bind g_consent_bind[32];
+static struct consent_ticket g_consent_tickets[CONSENT_TICKET_CAP];
+static u64 g_next_consent_tid;
+static u64 g_live_egress_epoch = 1;
+static u32 g_ev_m_gen = 1;
+static u64 g_space_epoch[4] = {0, 2, 2, 2};
+static u64 g_space_mut_owner_gen[4];
+static u8 g_space_needs_reconcile[4];
 #ifdef CAPSTONE_W1_TESTS
 static int g_test_svc_ready_kill_slot = -1;
 static int g_test_svc_ready_post_store_kill_slot = -1;
@@ -276,6 +340,7 @@ static int parse_aosa1_entry(const u8 *w, u64 n, u8 app_id_out[96], u64 *app_id_
 static int svc_in_active_manifest(u32 dom_id) {
     if (dom_id == DOM_BLK_DRV || dom_id == DOM_FILES) return 1;
     if (g_multi_caller && dom_id == DOM_PROBE) return 1;
+    if (g_wave2_mode && (dom_id == DOM_DISPLAY || dom_id == DOM_ALIEN_PIC)) return 1;
     return 0;
 }
 
@@ -295,8 +360,11 @@ static int transitive_deps_ready(u32 dom_id, int depth) {
 
 static int all_crit_ready(void) {
     static const u32 crit_w1[2] = {DOM_BLK_DRV, DOM_FILES};
-    for (unsigned i = 0; i < 2; ++i) {
-        int s = find_live_slot_by_dom_id(crit_w1[i]);
+    static const u32 crit_w2[3] = {DOM_BLK_DRV, DOM_FILES, DOM_DISPLAY};
+    const u32 *crit = g_wave2_mode ? crit_w2 : crit_w1;
+    unsigned n = g_wave2_mode ? 3u : 2u;
+    for (unsigned i = 0; i < n; ++i) {
+        int s = find_live_slot_by_dom_id(crit[i]);
         if (s < 0) return 0;
         if (__atomic_load_n(&doms[s].svc_ready, __ATOMIC_SEQ_CST) != 1) return 0;
     }
@@ -444,7 +512,7 @@ static i64 spawn_from_snapshot(u32 dom_id, int parent_slot) {
     m->parent = parent_slot;
     m->entry = g64(cap_verify_buf, 24);
     m->arg[0] = dom_id;
-    m->arg[1] = (u64)g_multi_caller;
+    m->arg[1] = (u64)(g_wave2_mode ? 2 : g_multi_caller);
     m->arg[2] = g_aosu1_svn;
     m->role_kind = dom_id == DOM_INIT ? 1u : (sd ? sd->role_kind : 2u);
     m->untrusted = dom_id == DOM_INIT ? 0u : (sd ? sd->untrusted : 0u);
@@ -470,6 +538,10 @@ static i64 spawn_from_snapshot(u32 dom_id, int parent_slot) {
     }
     if (capmask & (1u << CAP_FLOOR)) {
         cap_mint(caps, CAPS_DOM, objs, OBJS_LEN, (i64)(CAP_FLOOR | ((u64)OBJ_FLOOR << 32)), AOS_R_USE | AOS_R_WRITE);
+    }
+    if (dom_id == DOM_DISPLAY) {
+        cap_mint(caps, CAPS_DOM, objs, OBJS_LEN, (i64)(CAP_GPU | ((u64)OBJ_GPU << 32)), AOS_R_USE | AOS_R_WRITE);
+        cap_mint(caps, CAPS_DOM, objs, OBJS_LEN, (i64)(CAP_INP | ((u64)OBJ_INP << 32)), AOS_R_USE);
     }
     if (obj_init(objs, OBJS_LEN, OBJ_DOM(slot), slot, 8) != 0) panic("capstone dom obj");
     cap_mint(caps, CAPS_DOM, objs, OBJS_LEN, (i64)(CAP_SELF | ((u64)OBJ_DOM(slot) << 32)), AOS_R_USE | AOS_R_RECV);
@@ -548,6 +620,17 @@ static void wake_slot_under_framelock(unsigned s) {
     spin_unlock_irqrestore(&sched_lock, srf);
 }
 
+void capstone_inp_wake_slot(unsigned slot) {
+    if (slot >= ST_ND) return;
+    u64 srf = spin_lock_irqsave(&sched_lock);
+    if (doms[slot].used && doms[slot].inp_wait && g32(st, ST_DOM(slot) + D_STATE) == DS_BLOCKED) {
+        doms[slot].inp_wait = 0;
+        sched_wake(st, ST_LEN, slot);
+        for (unsigned c = 0; c < ncpu; ++c) kick_cpu(c);
+    }
+    spin_unlock_irqrestore(&sched_lock, srf);
+}
+
 void capstone_timer_tick(void) {
     u64 now = clock_ns();
     u64 rf = spin_lock_irqsave(&frame_lock);
@@ -561,6 +644,11 @@ void capstone_timer_tick(void) {
         }
     }
     spin_unlock_irqrestore(&frame_lock, rf);
+    /* Also wake any domain blocked in SYS_INP_RECV(flags & 1) past its 500 ms deadline. */
+    for (unsigned s = 0; s < ST_ND; ++s) {
+        if (doms[s].used && doms[s].inp_wait && doms[s].inp_deadline_ns && now >= doms[s].inp_deadline_ns)
+            capstone_inp_wake_slot(s);
+    }
 }
 
 /* ---- Two-Cut SMP Quiescence Reaper ---- */
@@ -718,9 +806,44 @@ int capstone_reaper_step(void) {
     invalidate_dependents_bfs(dying_id);
     obj_revoke_all(objs, OBJS_LEN, OBJ_DOM(slot));
     memset(caps_of(slot), 0, CAPS_DOM);
+    if (dying_id == DOM_DISPLAY) {
+        obj_revoke_all(objs, OBJS_LEN, OBJ_GPU);
+        obj_revoke_all(objs, OBJS_LEN, OBJ_INP);
+        g_ev_m_gen++;
+        for (unsigned i = 0; i < CONSENT_TICKET_CAP; ++i) {
+            if (g_consent_tickets[i].state == CTICKET_ARMED) {
+                g_consent_tickets[i].state = CTICKET_CANCELLED;
+                g_consent_tickets[i].cancelled = 1;
+            }
+        }
+    }
+    for (unsigned s = 0; s < 32; ++s) {
+        if (g_consent_bind[s].active && g_consent_bind[s].dst_dom_id == dying_id &&
+            g_consent_bind[s].dst_dom_gen == dying_gen) {
+            (void)cap32_revoke_slot(g_cap32_tbl, CAP32_LEN, (i64)s);
+            memset(&g_consent_bind[s], 0, sizeof g_consent_bind[s]);
+        }
+    }
+    for (unsigned i = 0; i < CONSENT_TICKET_CAP; ++i) {
+        struct consent_ticket *tk = &g_consent_tickets[i];
+        if (tk->state == CTICKET_ARMED &&
+            ((tk->req_dom_id == dying_id && tk->req_dom_gen == dying_gen) ||
+             (tk->owner_dom_id == dying_id && tk->owner_dom_gen == dying_gen))) {
+            tk->state = CTICKET_CANCELLED;
+            tk->cancelled = 1;
+        }
+    }
+    if (dying_id == DOM_FILES) {
+        for (unsigned sid = 1; sid <= 3; ++sid) {
+            if ((g_space_epoch[sid] & 1ull) == 1ull && g_space_mut_owner_gen[sid] == dying_gen) {
+                g_space_needs_reconcile[sid] = 1;
+                g_space_mut_owner_gen[sid] = 0;
+            }
+        }
+    }
     spin_unlock_irqrestore(&permit_lock, prf);
 
-    /* Cut 2 Step 3: HW driver reset & callee ticket fault expiry. */
+    /* Cut 2 Step 3: HW driver reset / display emergency overlay takeover & callee ticket fault expiry. */
     int dma_reset_acked = 0;
     if (is_blk_drv) {
         capstone_blk_clear_owner(slot);
@@ -730,6 +853,10 @@ int capstone_reaper_step(void) {
             capstone_blk_quarantine_latch_locked();
             spin_unlock_irqrestore(&frame_lock, rf);
         }
+    }
+    if (dying_id == DOM_DISPLAY) {
+        capstone_inp_clear_waiter(slot);
+        (void)capstone_gpu_emergency_takeover(500);
     }
     rf = spin_lock_irqsave(&frame_lock);
     for (unsigned i = 0; i < REPLY_TICKET_CAP; ++i) {
@@ -811,13 +938,31 @@ static i64 sys_dom_ident(unsigned d, u64 out_va) {
             }
         }
     } else if (doms[d].dom_id == DOM_INIT) {
+        u32 idx = 0;
         int fs = find_live_slot_by_dom_id(DOM_FILES);
         if (fs >= 0) {
-            out.dep_count = 1;
-            out.deps[0].dep_dom_id = DOM_FILES;
-            out.deps[0].dep_dom_gen = doms[fs].dom_gen;
-            out.deps[0].dep_ready_ver = doms[fs].ready_ver;
+            out.deps[idx].dep_dom_id = DOM_FILES;
+            out.deps[idx].dep_dom_gen = doms[fs].dom_gen;
+            out.deps[idx].dep_ready_ver = doms[fs].ready_ver;
+            ++idx;
         }
+        if (g_wave2_mode) {
+            int ds = find_live_slot_by_dom_id(DOM_DISPLAY);
+            if (ds >= 0) {
+                out.deps[idx].dep_dom_id = DOM_DISPLAY;
+                out.deps[idx].dep_dom_gen = doms[ds].dom_gen;
+                out.deps[idx].dep_ready_ver = doms[ds].ready_ver;
+                ++idx;
+            }
+            int ps = find_live_slot_by_dom_id(DOM_ALIEN_PIC);
+            if (ps >= 0) {
+                out.deps[idx].dep_dom_id = DOM_ALIEN_PIC;
+                out.deps[idx].dep_dom_gen = doms[ps].dom_gen;
+                out.deps[idx].dep_ready_ver = doms[ps].ready_ver;
+                ++idx;
+            }
+        }
+        out.dep_count = idx;
     }
     spin_unlock_irqrestore(&permit_lock, prf);
     return dom_copy_to_user(d, out_va, &out, sizeof out) ? 0 : AOS_EFAULT;
@@ -1538,6 +1683,365 @@ static i64 sys_console_cap(unsigned d, u64 slot, u64 va, u64 n) {
     return (i64)n;
 }
 
+/* ---- Wave-2 Syscall 20: SYS_CAP32_OP (TICKET_CREATE, MINT, REVOKE, SNAPSHOT_EGRESS, SpaceEpoch ops) ---- */
+static i64 sys_cap32_op(unsigned d, u64 op, u64 arg, u64 aux) {
+    (void)aux;
+    u32 caller_id = doms[d].dom_id;
+
+    if (op == CAP32_OP_TICKET_CREATE) {
+        if (caller_id != DOM_DISPLAY) return AOS_EPERM;
+        if (arg < U_HEAP || arg >= U_HEAP_END || sizeof(struct consent_ticket_req) > U_HEAP_END - arg) return AOS_EINVAL;
+        struct consent_ticket_req req;
+        if (!dom_copy_from_user(d, &req, arg, sizeof req)) return AOS_EFAULT;
+        if (req.reserved != 0 || req.space_id < 1 || req.space_id > 3 || req.owner_dom_id != DOM_FILES ||
+            req.obj_id == 0 || req.obj_meta_epoch == 0 || req.req_dom_id == 0 || req.req_dom_id == DOM_FILES)
+            return AOS_EINVAL;
+
+        u64 prf = spin_lock_irqsave(&permit_lock);
+        if ((g_space_epoch[req.space_id] & 1ull) != 0 || g_space_needs_reconcile[req.space_id]) {
+            spin_unlock_irqrestore(&permit_lock, prf);
+            return AOS_EAGAIN;
+        }
+        if (req.picker_space_epoch != g_space_epoch[req.space_id] ||
+            req.presented_egress_epoch != g_live_egress_epoch || req.ev_m_gen != g_ev_m_gen) {
+            spin_unlock_irqrestore(&permit_lock, prf);
+            return AOS_ESTALE;
+        }
+        int rslot = find_live_slot_by_dom_id(req.req_dom_id);
+        int oslot = find_live_slot_by_dom_id(req.owner_dom_id);
+        if (rslot < 0 || doms[rslot].dom_gen != req.req_dom_gen || oslot < 0) {
+            spin_unlock_irqrestore(&permit_lock, prf);
+            return AOS_ESTALE;
+        }
+        int free_i = -1;
+        for (unsigned i = 0; i < CONSENT_TICKET_CAP; ++i) {
+            if (g_consent_tickets[i].state == CTICKET_FREE) {
+                free_i = (int)i;
+                break;
+            }
+        }
+        if (free_i < 0) {
+            for (unsigned i = 0; i < CONSENT_TICKET_CAP; ++i) {
+                if (g_consent_tickets[i].state != CTICKET_ARMED) {
+                    free_i = (int)i;
+                    break;
+                }
+            }
+        }
+        if (free_i < 0) {
+            spin_unlock_irqrestore(&permit_lock, prf);
+            return AOS_ENOMEM;
+        }
+        struct consent_ticket *tk = &g_consent_tickets[free_i];
+        memset(tk, 0, sizeof *tk);
+        tk->state = CTICKET_ARMED;
+        tk->cancelled = 0;
+        tk->ticket_id = ++g_next_consent_tid;
+        tk->req_dom_id = req.req_dom_id;
+        tk->owner_dom_id = req.owner_dom_id;
+        tk->req_dom_gen = req.req_dom_gen;
+        tk->owner_dom_gen = doms[oslot].dom_gen;
+        tk->display_dom_gen = doms[d].dom_gen;
+        tk->space_id = req.space_id;
+        tk->obj_id = req.obj_id;
+        tk->obj_ver = req.obj_ver;
+        tk->expiry_ms = req.expiry_ms;
+        tk->confirm_ms = clock_ns() / 1000000ull;
+        tk->presented_egress_epoch = req.presented_egress_epoch;
+        tk->picker_space_epoch = req.picker_space_epoch;
+        tk->obj_meta_epoch = req.obj_meta_epoch;
+        tk->sink = req.sink;
+        tk->dest_ip = req.dest_ip;
+        tk->dest_port = req.dest_port;
+        tk->proto = req.proto;
+        tk->ev_m_gen = req.ev_m_gen;
+        memcpy(tk->photo_cid, req.photo_cid, 32);
+        u64 tid = tk->ticket_id;
+        spin_unlock_irqrestore(&permit_lock, prf);
+        return (i64)tid;
+    }
+
+    if (op == CAP32_OP_MINT) {
+        if (caller_id != DOM_FILES) return AOS_EPERM;
+        if (arg < U_HEAP || arg >= U_HEAP_END || sizeof(struct cap32_mint_req) > U_HEAP_END - arg) return AOS_EINVAL;
+        struct cap32_mint_req req;
+        if (!dom_copy_from_user(d, &req, arg, sizeof req)) return AOS_EFAULT;
+        if (req.space_id < 1 || req.space_id > 3 || req.ticket_id == 0) return AOS_EINVAL;
+
+        u64 prf = spin_lock_irqsave(&permit_lock);
+        if ((g_space_epoch[req.space_id] & 1ull) != 0 || g_space_needs_reconcile[req.space_id]) {
+            spin_unlock_irqrestore(&permit_lock, prf);
+            return AOS_EAGAIN;
+        }
+        struct consent_ticket *tk = 0;
+        for (unsigned i = 0; i < CONSENT_TICKET_CAP; ++i) {
+            if (g_consent_tickets[i].state != CTICKET_FREE && g_consent_tickets[i].ticket_id == req.ticket_id) {
+                tk = &g_consent_tickets[i];
+                break;
+            }
+        }
+        if (!tk) {
+            spin_unlock_irqrestore(&permit_lock, prf);
+            return AOS_EREVOKED;
+        }
+        u64 now_ms = clock_ns() / 1000000ull;
+        int rslot = find_live_slot_by_dom_id(tk->req_dom_id);
+        int dslot = find_live_slot_by_dom_id(DOM_DISPLAY);
+        int bound_match = (req.dst_dom_id == tk->req_dom_id && req.dst_dom_gen == tk->req_dom_gen &&
+                           req.space_id == tk->space_id && req.obj_id == tk->obj_id && req.obj_ver == tk->obj_ver &&
+                           req.expiry_ms == tk->expiry_ms && req.sink == tk->sink && req.dest_ip == tk->dest_ip &&
+                           mem_eq(req.photo_cid, tk->photo_cid, 32));
+        u64 mint_args[36];
+        mint_args[0] = caller_id;
+        mint_args[1] = tk->owner_dom_id;
+        mint_args[2] = tk->req_dom_id;
+        mint_args[3] = 1ull; /* PHOTO-PICK */
+        mint_args[4] = 3ull; /* CONFIRMED */
+        mint_args[5] = 1ull; /* ALLOW */
+        mint_args[6] = rslot >= 0 ? 1ull : 0ull;
+        mint_args[7] = tk->req_dom_gen;
+        mint_args[8] = rslot >= 0 ? doms[rslot].dom_gen : 0ull;
+        mint_args[9] = g_boot_id;
+        mint_args[10] = g_boot_id;
+        mint_args[11] = tk->owner_dom_gen;
+        mint_args[12] = doms[d].dom_gen;
+        mint_args[13] = rslot >= 0 ? 1ull : 0ull;
+        mint_args[14] = tk->obj_id;
+        mint_args[15] = (u64)bound_match;
+        mint_args[16] = (tk->space_id == 2 && tk->obj_id >= 1) ? 1ull : 0ull;
+        mint_args[17] = now_ms;
+        mint_args[18] = tk->expiry_ms;
+        mint_args[19] = tk->confirm_ms;
+        mint_args[20] = 5000ull;
+        mint_args[21] = 1ull;
+        mint_args[22] = 0ull;
+        mint_args[23] = capstone_display_quarantined() ? 1ull : 0ull;
+        mint_args[24] = tk->state == CTICKET_ARMED ? 1ull : 0ull;
+        mint_args[25] = tk->cancelled ? 1ull : 0ull;
+        mint_args[26] = tk->display_dom_gen;
+        mint_args[27] = dslot >= 0 ? doms[dslot].dom_gen : 0ull;
+        mint_args[28] = tk->ev_m_gen;
+        mint_args[29] = g_ev_m_gen;
+        mint_args[30] = tk->presented_egress_epoch;
+        mint_args[31] = g_live_egress_epoch;
+        mint_args[32] = tk->picker_space_epoch;
+        mint_args[33] = g_space_epoch[tk->space_id];
+        mint_args[34] = tk->obj_meta_epoch;
+        mint_args[35] = req.obj_meta_epoch;
+
+        if (capstone_consent_mint_admit(mint_args, sizeof mint_args) != 1) {
+            i64 err = AOS_EPERM;
+            if (tk->state != CTICKET_ARMED || tk->cancelled || now_ms > tk->expiry_ms) err = AOS_EREVOKED;
+            else if (rslot < 0 || doms[rslot].dom_gen != tk->req_dom_gen || dslot < 0 ||
+                     doms[dslot].dom_gen != tk->display_dom_gen || doms[d].dom_gen != tk->owner_dom_gen ||
+                     tk->ev_m_gen != g_ev_m_gen || tk->presented_egress_epoch != g_live_egress_epoch ||
+                     tk->picker_space_epoch != g_space_epoch[tk->space_id] || req.obj_meta_epoch != tk->obj_meta_epoch)
+                err = AOS_ESTALE;
+            spin_unlock_irqrestore(&permit_lock, prf);
+            return err;
+        }
+
+        /* Select free non-saturated Cap32 slot BEFORE mutating ticket state (all-or-nothing publication). */
+        int free_slot = -1;
+        for (unsigned s = 0; s < 32; ++s) {
+            u16 fl = rd_u16(g_cap32_tbl, (u64)s * 32ull + 26ull);
+            u32 se = g32(g_cap32_tbl, (u64)s * 32ull + 20ull);
+            if ((fl & CAP32_FLAG_LIVE) == 0 && se < 2147483646u) {
+                free_slot = (int)s;
+                break;
+            }
+        }
+        if (free_slot < 0) {
+            spin_unlock_irqrestore(&permit_lock, prf);
+            return AOS_ENOMEM;
+        }
+        i64 h = cap32_mint(g_cap32_tbl, CAP32_LEN, objs, OBJS_LEN,
+                           (i64)((u64)free_slot | ((u64)OBJ_CONSENT << 32)),
+                           (i64)((u64)AOS_R_USE | ((u64)(CAP32_FLAG_LIVE | CAP32_FLAG_ONESHOT) << 32)));
+        if (h < 0) {
+            spin_unlock_irqrestore(&permit_lock, prf);
+            return AOS_ENOMEM;
+        }
+        tk->state = CTICKET_PUBLISHED;
+        struct consent_bind *cb = &g_consent_bind[free_slot];
+        memset(cb, 0, sizeof *cb);
+        cb->active = 1;
+        cb->dst_dom_id = tk->req_dom_id;
+        cb->dst_dom_gen = tk->req_dom_gen;
+        cb->space_id = tk->space_id;
+        cb->obj_id = tk->obj_id;
+        cb->obj_ver = tk->obj_ver;
+        cb->obj_meta_epoch = tk->obj_meta_epoch;
+        cb->expiry_ms = tk->expiry_ms;
+        cb->presented_egress_epoch = tk->presented_egress_epoch;
+        cb->picker_space_epoch = tk->picker_space_epoch;
+        cb->sink = tk->sink;
+        cb->dest_ip = tk->dest_ip;
+        cb->dest_port = tk->dest_port;
+        cb->proto = tk->proto;
+        memcpy(cb->photo_cid, tk->photo_cid, 32);
+        spin_unlock_irqrestore(&permit_lock, prf);
+        return h;
+    }
+
+    if (op == CAP32_OP_REVOKE) {
+        if (caller_id != DOM_INIT && caller_id != DOM_FILES && caller_id != DOM_DISPLAY) return AOS_EPERM;
+        u64 slot = arg & 0xffffffffull;
+        if (slot >= 32) return AOS_EINVAL;
+        u64 prf = spin_lock_irqsave(&permit_lock);
+        (void)cap32_revoke_slot(g_cap32_tbl, CAP32_LEN, (i64)slot);
+        memset(&g_consent_bind[slot], 0, sizeof g_consent_bind[slot]);
+        spin_unlock_irqrestore(&permit_lock, prf);
+        return 0;
+    }
+
+    if (op == CAP32_OP_SNAPSHOT_EGRESS) {
+        if (caller_id != DOM_DISPLAY) return AOS_EPERM;
+        if (arg < U_HEAP || arg >= U_HEAP_END || sizeof(struct egress_snapshot) > U_HEAP_END - arg) return AOS_EINVAL;
+        struct egress_snapshot snap;
+        memset(&snap, 0, sizeof snap);
+        u64 prf = spin_lock_irqsave(&permit_lock);
+        snap.egress_epoch = g_live_egress_epoch;
+        snap.dest_ip = 0x0a2a0001u; /* 10.42.0.1 */
+        snap.dest_port = 4242u;
+        snap.proto = 17u; /* UDP */
+        snap.zone_mask = 2u; /* LAN */
+        snap.max_req_bytes = 1400u;
+        snap.flags = 1u;
+        snap.res = 0u;
+        spin_unlock_irqrestore(&permit_lock, prf);
+        return dom_copy_to_user(d, arg, &snap, sizeof snap) ? 0 : AOS_EFAULT;
+    }
+
+    if (op >= CAP32_OP_SPACE_MUT_BEGIN && op <= CAP32_OP_SNAPSHOT_SPACE_EPOCH) {
+        if (caller_id != DOM_FILES) return AOS_EPERM;
+        if (arg < 1 || arg > 3) return AOS_EINVAL;
+        u64 sid = arg;
+        u64 prf = spin_lock_irqsave(&permit_lock);
+        i64 ret = AOS_EINVAL;
+        if (op == CAP32_OP_SNAPSHOT_SPACE_EPOCH) {
+            if ((g_space_epoch[sid] & 1ull) != 0 || g_space_needs_reconcile[sid]) ret = AOS_EAGAIN;
+            else ret = (i64)g_space_epoch[sid];
+        } else if (op == CAP32_OP_SPACE_MUT_BEGIN) {
+            if ((g_space_epoch[sid] & 1ull) != 0 || g_space_needs_reconcile[sid]) ret = AOS_EBUSY;
+            else {
+                g_space_mut_owner_gen[sid] = doms[d].dom_gen;
+                g_space_epoch[sid]++;
+                ret = (i64)g_space_epoch[sid];
+            }
+        } else if (op == CAP32_OP_SPACE_MUT_END) {
+            if ((g_space_epoch[sid] & 1ull) == 0) ret = AOS_EINVAL;
+            else if (g_space_needs_reconcile[sid] || g_space_mut_owner_gen[sid] != doms[d].dom_gen) ret = AOS_EPERM;
+            else {
+                g_space_mut_owner_gen[sid] = 0;
+                g_space_epoch[sid]++;
+                ret = (i64)g_space_epoch[sid];
+            }
+        } else if (op == CAP32_OP_SPACE_MUT_RECOVER) {
+            if ((g_space_epoch[sid] & 1ull) == 0 || !g_space_needs_reconcile[sid]) ret = AOS_EINVAL;
+            else {
+                g_space_needs_reconcile[sid] = 0;
+                g_space_mut_owner_gen[sid] = 0;
+                g_space_epoch[sid]++;
+                ret = (i64)g_space_epoch[sid];
+            }
+        }
+        spin_unlock_irqrestore(&permit_lock, prf);
+        return ret;
+    }
+
+    return AOS_EINVAL;
+}
+
+/* ---- Wave-2 Syscall 21: SYS_GPU_COMMIT ---- */
+static i64 sys_gpu_commit(unsigned d, u64 gpu_cap, u64 band, u64 rect_xy, u64 rect_wh, u64 buf_va) {
+    if (band > 1) return AOS_EINVAL;
+    i64 need = band == 0 ? AOS_R_USE : (AOS_R_USE | AOS_R_WRITE);
+    if (band == 1 && doms[d].dom_id != DOM_DISPLAY) return AOS_EPERM;
+    if (cap_obj_permit(d, gpu_cap, need) != (i64)OBJ_GPU) return AOS_EPERM;
+    if (capstone_display_quarantined()) return AOS_EIO;
+    if ((rect_xy >> 32) != 0 || (rect_wh >> 32) != 0) return AOS_EINVAL;
+
+    u32 rx = (u32)(rect_xy & 0xffffu);
+    u32 ry = (u32)((rect_xy >> 16) & 0xffffu);
+    u32 rw = (u32)(rect_wh & 0xffffu);
+    u32 rh = (u32)((rect_wh >> 16) & 0xffffu);
+    i64 lim = (i64)VGPU_W | ((i64)(band == 0 ? VGPU_CLIENT_H : VGPU_OVL_H) << 16);
+    if (vgpu_rect_safe((i64)rect_xy, (i64)rect_wh, lim) != 1) return AOS_EINVAL;
+
+    u64 total_bytes = (u64)rw * (u64)rh * 4ull;
+    if (total_bytes == 0 || buf_va < U_HEAP || buf_va >= U_HEAP_END || total_bytes > U_HEAP_END - buf_va)
+        return AOS_EINVAL;
+
+    /* Pre-validate every user page in [buf_va, buf_va + total_bytes) before acquiring GpuLock. */
+    u64 pg_lo = buf_va & ~(PG - 1);
+    u64 pg_hi = (buf_va + total_bytes + PG - 1) & ~(PG - 1);
+    u8 *pt = dom_pt(d);
+    for (u64 pg = pg_lo; pg < pg_hi; pg += PG) {
+        if (upt_lookup(pt, PG, (i64)pg, 0) < 0) return AOS_EFAULT;
+    }
+    return capstone_gpu_commit_user(d, (u32)band, rx, ry, rw, rh, buf_va, 500);
+}
+
+/* ---- Wave-2 Syscall 22: SYS_INP_RECV ---- */
+static int sys_inp_recv(unsigned d, unsigned c, u64 *f) {
+    u64 inp_cap = f[F_RDI], out_va = f[F_RSI], flags = f[F_RDX];
+    if (doms[d].dom_id != DOM_DISPLAY || cap_obj_permit(d, inp_cap, AOS_R_USE) != (i64)OBJ_INP) {
+        f[F_RAX] = (u64)AOS_EPERM;
+        return 0;
+    }
+    if (out_va < U_HEAP || out_va >= U_HEAP_END || sizeof(struct cap_inp_event) > U_HEAP_END - out_va) {
+        f[F_RAX] = (u64)AOS_EINVAL;
+        return 0;
+    }
+    /* Verify writable user buffer. */
+    u64 pg_lo = out_va & ~(PG - 1);
+    u64 pg_hi = (out_va + sizeof(struct cap_inp_event) + PG - 1) & ~(PG - 1);
+    for (u64 pg = pg_lo; pg < pg_hi; pg += PG) {
+        if (upt_lookup(dom_pt(d), PG, (i64)pg, 1) < 0) {
+            f[F_RAX] = (u64)AOS_EFAULT;
+            return 0;
+        }
+    }
+
+    struct cap_inp_event ev;
+    if ((flags & 1ull) == 0) {
+        if (!capstone_inp_try_pop(&ev)) {
+            f[F_RAX] = (u64)AOS_EAGAIN;
+            return 0;
+        }
+        doms[d].inp_deadline_ns = 0;
+        f[F_RAX] = dom_copy_to_user(d, out_va, &ev, sizeof ev) ? 0 : (u64)AOS_EFAULT;
+        return 0;
+    }
+
+    u64 now = clock_ns();
+    if (doms[d].inp_deadline_ns == 0) doms[d].inp_deadline_ns = now + 500000000ull;
+    if (capstone_inp_try_pop(&ev)) {
+        doms[d].inp_deadline_ns = 0;
+        capstone_inp_clear_waiter(d);
+        f[F_RAX] = dom_copy_to_user(d, out_va, &ev, sizeof ev) ? 0 : (u64)AOS_EFAULT;
+        return 0;
+    }
+    if (now >= doms[d].inp_deadline_ns) {
+        doms[d].inp_deadline_ns = 0;
+        capstone_inp_clear_waiter(d);
+        f[F_RAX] = (u64)AOS_EIO;
+        return 0;
+    }
+    if (capstone_inp_arm_wait(d, &ev)) {
+        doms[d].inp_deadline_ns = 0;
+        f[F_RAX] = dom_copy_to_user(d, out_va, &ev, sizeof ev) ? 0 : (u64)AOS_EFAULT;
+        return 0;
+    }
+    u64 srf = spin_lock_irqsave(&sched_lock);
+    if (dom_is_live_slot(d)) f[F_RIP] -= 2;
+    resched_locked(f, c);
+    spin_unlock_irqrestore(&sched_lock, srf);
+    stop_if_idle_now(c);
+    return 1;
+}
+
 int capstone_syscall_dispatch(unsigned d, unsigned c, u64 *f) {
     u64 entry_gen = doms[d].dom_gen;
     __atomic_add_fetch(&doms[d].active_syscalls, 1, __ATOMIC_SEQ_CST);
@@ -1614,6 +2118,9 @@ int capstone_syscall_dispatch(unsigned d, unsigned c, u64 *f) {
     case SYS_CLOCK_NS: f[F_RAX] = clock_ns(); break;
     case SYS_CONSOLE_WRITE: f[F_RAX] = (u64)sys_console_cap(d, f[F_RDI], f[F_RSI], f[F_RDX]); break;
     case SYS_BLK_IO: f[F_RAX] = (u64)sys_blk_io_cap(d, f); break;
+    case SYS_CAP32_OP: f[F_RAX] = (u64)sys_cap32_op(d, f[F_RDI], f[F_RSI], f[F_RDX]); break;
+    case SYS_GPU_COMMIT: f[F_RAX] = (u64)sys_gpu_commit(d, f[F_RDI], f[F_RSI], f[F_RDX], f[F_R10], f[F_R8]); break;
+    case SYS_INP_RECV: sw = sys_inp_recv(d, c, f); break;
     case SYS_DOM_IDENT: f[F_RAX] = (u64)sys_dom_ident(d, f[F_RDI]); break;
     case SYS_FLOOR_OP: sys_floor_op(d, f); break;
     case SYS_DOMAIN_SPAWN_CERT: f[F_RAX] = (u64)sys_spawn_cert(d, f[F_RDI], f[F_RSI]); break;
@@ -1765,9 +2272,18 @@ _Noreturn void capstone_boot_stage1(void) {
         !mem_eq(d_aosn1, CAP_DIGEST_AOSN1, 32) || !mem_eq(d_aosd1, CAP_DIGEST_AOSD1, 32) ||
         !mem_eq(d_aosh1, CAP_DIGEST_AOSH1, 32))
         boot_err("ERR_CORRUPT", "policy_digest");
-    if (mem_eq(d_aosi1, CAP_DIGEST_AOSI1_W1, 32)) g_multi_caller = 0;
-    else if (mem_eq(d_aosi1, CAP_DIGEST_AOSI1_MC, 32)) g_multi_caller = 1;
-    else boot_err("ERR_CORRUPT", "policy_digest_aosi1");
+    if (mem_eq(d_aosi1, CAP_DIGEST_AOSI1_W1, 32)) {
+        g_multi_caller = 0;
+        g_wave2_mode = 0;
+    } else if (mem_eq(d_aosi1, CAP_DIGEST_AOSI1_MC, 32)) {
+        g_multi_caller = 1;
+        g_wave2_mode = 0;
+    } else if (mem_eq(d_aosi1, CAP_DIGEST_AOSI1_W2, 32)) {
+        g_multi_caller = 0;
+        g_wave2_mode = 1;
+    } else {
+        boot_err("ERR_CORRUPT", "policy_digest_aosi1");
+    }
 
     u64 region_len = CAP_SLOT_A_CAP - (u64)payload_base;
     if (kernel_sz == 0 || init_sz == 0 || init_sz > CAP_MAX_ELF_BYTES || kernel_sz > region_len ||
@@ -1843,7 +2359,20 @@ _Noreturn void capstone_boot_stage1(void) {
     if (capstone_blk_reset_sync(500) != 0) boot_err("ERR_DEV_TIMEOUT", "vdev_reset");
 
     g_aosu1_svn = rel_svn;
+    if (obj_init(objs, OBJS_LEN, OBJ_CONSENT, 255, OBJ_CONSENT) != 0) panic("consent obj");
+    if (obj_init(objs, OBJS_LEN, OBJ_GPU, 255, OBJ_GPU) != 0) panic("gpu obj");
+    if (obj_init(objs, OBJS_LEN, OBJ_INP, 255, OBJ_INP) != 0) panic("inp obj");
     if (obj_init(objs, OBJS_LEN, OBJ_FLOOR, 255, OBJ_FLOOR) != 0) panic("floor obj");
+    memset(g_cap32_tbl, 0, sizeof g_cap32_tbl);
+    memset(g_consent_bind, 0, sizeof g_consent_bind);
+    memset(g_consent_tickets, 0, sizeof g_consent_tickets);
+    g_live_egress_epoch = 1;
+    g_ev_m_gen = 1;
+    g_space_epoch[1] = g_space_epoch[2] = g_space_epoch[3] = 2;
+    if (g_wave2_mode) {
+        if (!capstone_gpu_boot_init()) boot_err("ERR_DEV_FAULT", "gpu_init");
+        capstone_inp_boot_init();
+    }
 
     print("CAPSTONE_STAGE1_OK svn=");
     num(g_aosu1_svn);
