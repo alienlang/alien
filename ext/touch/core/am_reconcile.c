@@ -773,9 +773,18 @@ static void emit_props(Rec *R, AmPw *w, const AmTNode *n, const AmTNode *o) {
     bool tf = n->kind == AM_VIEW_TEXT_FIELD;
     bool emit_text = (n->flags & AM_TN_EMIT_TEXT) != 0U;
     if (o != NULL && nc == oc && !tf) {
+        _Static_assert(offsetof(AmTProp, prop_id) == 0U &&
+                       offsetof(AmTProp, is_str) == 2U &&
+                       offsetof(AmTProp, _pad) == 3U &&
+                       offsetof(AmTProp, i32) == 4U &&
+                       sizeof(int32_t) == 4U,
+                       "AmTProp first-8B layout must match fast compare");
         for (; i < nc; ++i) {
-            if (np[i].prop_id != op[i].prop_id) { j = i; goto prop_merge; }
-            if (!tprop_eq(R->nb, &np[i], R->ob, &op[i])) emit_set(w, R->nb, n->node_id, &np[i]);
+            const AmTProp *a = &np[i];
+            const AmTProp *b = &op[i];
+            if (!a->is_str && am_memcmp(a, b, 8U) == 0) continue;
+            if (a->prop_id != b->prop_id) { j = i; goto prop_merge; }
+            if (!tprop_eq(R->nb, a, R->ob, b)) emit_set(w, R->nb, n->node_id, a);
         }
         j = oc;
     }
@@ -1001,7 +1010,24 @@ static int rec_emit(Rec *R, AmPw *w, bool full) {
     if (po != NULL) {
         for (uint32_t k = 0; k < N; ++k) {
             uint32_t idx = po[k];
-            if (R->nn[idx].child_count == 0U) continue;
+            const AmTNode *P = &R->nn[idx];
+            uint32_t cn = P->child_count;
+            if (cn == 0U) continue;
+            /* Fast path: matched parent whose children all matched in strictly increasing order
+             * produces 0 MOVE_CHILD and 0 INSERT_CHILD ops (skip v_children call + LIS). */
+            if (!full && P->match != 0U) {
+                uint32_t prev_m = 0;
+                bool ok = true;
+                for (uint32_t ci = 0; ci < cn; ++ci) {
+                    uint32_t mi = R->nn[P->first_child + ci].match;
+                    if (mi <= prev_m) { ok = false; break; }
+                    prev_m = mi;
+                }
+                if (ok) {
+                    if (am_ctx_charge_work(R->ctx, (int64_t)cn) != AM_OK) return AM_ERR_FUEL;
+                    continue;
+                }
+            }
             if ((rc = v_children(R, idx, &ea)) != AM_OK) return rc;
         }
     } else {
