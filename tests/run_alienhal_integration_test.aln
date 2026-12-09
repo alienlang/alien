@@ -138,140 +138,220 @@
          (inp/make-uievent (inp/EV-KEY-UP) t-us att cx cy 0 code 0 ""))
         (t (inp/make-uievent (inp/EV-LOSS) t-us att cx cy 0 0 0 ""))))))
 
-;; Leg 1a: Drive real HID keyboard/pointer/wheel reports through os_hal_hid into os_hal_inputd.
-(def- test-leg1-hid-inputd () -> (list (pair str bool))
-  (let* (;; xHCI Interrupt-IN transfer TRB enqueue + residual extraction fed into os_hal_hid mouse decoder.
-         (xring0 (res/ok-val (xhci/xhci-prod-ring-init 65536 16)))
-         (xtrb (xhci/xhci-trb-make 1 1 0 1 3 131072 0 (fxor (fxshl 1 24) 0)))
-         (xenq (xhci/xhci-prod-enqueue-trb xring0 xtrb))
-         (xres (xhci/xhci-trb-residual xtrb))
-         ;; Mouse boot baseline + wheel coalescing at one position (two wheel ticks within 10ms).
-         (ms0 (hid/hid-mouse-state-init))
-         (dm0 (hid/hid-decode-mouse ms0 (mouse-rep 0 0 0 0) 4 xres 1000 1100 t))
-         (ms1 (hid/hiddecoderes-mouse-state dm0))
-         (dm1 (hid/hid-decode-mouse ms1 (mouse-rep 0 0 0 2) 4 0 2000 2100 t))
-         (dm2 (hid/hid-decode-mouse (hid/hiddecoderes-mouse-state dm1) (mouse-rep 0 0 0 3) 4 0 3000 3200 t))
+;; Result of one completed xHCI Interrupt-IN transfer (DMA payload + polled Transfer Event TRB).
+(struct XhciIntrRes
+  (ok bool) (cc i64) (residual i64) (trb-type i64) (buf str)
+  (prod xhci/XhciProdRing) (ev xhci/XhciEventRing))
+
+;; Build a vector of n cycle-0 placeholder TRBs for an initially empty xHCI Event Ring.
+(def- leg1-xhci-zero-trbs ((n i64)) -> (vec xhci/XhciTrb)
+  (vec-make n (xhci/make-xhcitrb 0 0 0 0)))
+
+;; Execute one Interrupt-IN transfer: enqueue TRB-NORMAL on prod, consume, DMA wire-bytes into buf-iova,
+;; post Transfer Event TRB (cc + residual) onto ev, poll via xhci-evring-poll, and return DMA payload + residual.
+(def- leg1-xhci-intr-in ((prod xhci/XhciProdRing) (ev xhci/XhciEventRing) (slot i64) (ep i64)
+                        (buf-iova i64) (req-len i64) (wire-bytes str)) -> XhciIntrRes
+  (let* ((trb (xhci/xhci-trb-make (xhci/TRB-NORMAL) 1 0 slot ep buf-iova 0 req-len))
+         (enq (xhci/xhci-prod-enqueue-trb prod trb))
+         (cons-r (if (xhci/xhcitdenqres-ok enq) (xhci/xhci-prod-ring-consume (xhci/xhcitdenqres-ring enq) 1) (res/Err "ERR_STATE")))
+         (prod1 (if (res/ok-p cons-r) (res/ok-val cons-r) (xhci/xhcitdenqres-ring enq)))
+         (actual (if (fx< (len wire-bytes) req-len) (len wire-bytes) req-len))
+         (resid (fx- req-len actual))
+         (cc (if (fx= resid 0) (xhci/CC-SUCCESS) (xhci/CC-SHORT-PACKET)))
+         (dma (put (map) buf-iova (sub wire-bytes 0 actual)))
+         (ev-trb (xhci/xhci-trb-make (xhci/TRB-EV-TRANSFER) (xhci/xhcieventring-ccs ev) 0 slot ep
+                                     (xhci/xhciprodring-base-iova prod) 0 (fxor (fxshl cc 24) resid)))
+         (trbs1 (put (xhci/xhcieventring-seg0-trbs ev) (xhci/xhcieventring-deq-idx ev) ev-trb))
+         (ev-arm (xhci/make-xhcieventring (xhci/xhcieventring-seg0-base ev) (xhci/xhcieventring-seg0-size ev)
+                                          (xhci/xhcieventring-seg1-base ev) (xhci/xhcieventring-seg1-size ev)
+                                          (xhci/xhcieventring-seg-idx ev) (xhci/xhcieventring-deq-idx ev)
+                                          (xhci/xhcieventring-ccs ev) trbs1 (xhci/xhcieventring-seg1-trbs ev)))
+         (poll (xhci/xhci-evring-poll ev-arm))
+         (pt (xhci/xhcievpollres-trb poll)))
+    (make-xhciintrres (and (xhci/xhcitdenqres-ok enq) (res/ok-p cons-r) (xhci/xhcievpollres-has-ev poll))
+                      (xhci/xhci-trb-comp-code pt) (xhci/xhci-trb-residual pt)
+                      (xhci/xhci-trb-type pt) (get dma buf-iova) prod1 (xhci/xhcievpollres-ring poll))))
+
+;; Live Leg 1a artifacts handed directly into Leg 1b (rec-sak, inputd state, kbd state, xHCI rings).
+(struct Leg1aLive
+  (checks (list (pair str bool))) (rec-sak (? inpd/InputRecord))
+  (st inpd/InputdState) (ks hid/HidKbdState)
+  (prod xhci/XhciProdRing) (ev xhci/XhciEventRing))
+
+;; Leg 1a: Drive real xHCI Interrupt-IN completions -> os_hal_hid -> os_hal_inputd, returning checks + live SAK record.
+(def- run-leg1-hid-inputd () -> Leg1aLive
+  (let* ((xr0 (res/ok-val (xhci/xhci-prod-ring-init 65536 16)))
+         (ev0 (res/ok-val (xhci/xhci-evring-init 131072 16 0 0 (leg1-xhci-zero-trbs 16) (vec))))
+         ;; Mouse transfers through xHCI Interrupt-IN -> DMA buffer + polled residual -> hid-decode-mouse!
+         (xm0 (leg1-xhci-intr-in xr0 ev0 1 3 196608 4 (mouse-rep 0 0 0 0)))
+         (dm0 (hid/hid-decode-mouse (hid/hid-mouse-state-init) (xhciintrres-buf xm0) 4 (xhciintrres-residual xm0) 1000 1100 t))
+         (xm1 (leg1-xhci-intr-in (xhciintrres-prod xm0) (xhciintrres-ev xm0) 1 3 196608 4 (mouse-rep 0 0 0 2)))
+         (dm1 (hid/hid-decode-mouse (hid/hiddecoderes-mouse-state dm0) (xhciintrres-buf xm1) 4 (xhciintrres-residual xm1) 2000 2100 t))
+         (xm2 (leg1-xhci-intr-in (xhciintrres-prod xm1) (xhciintrres-ev xm1) 1 3 196608 4 (mouse-rep 0 0 0 3)))
+         (dm2 (hid/hid-decode-mouse (hid/hiddecoderes-mouse-state dm1) (xhciintrres-buf xm2) 4 (xhciintrres-residual xm2) 3000 3200 t))
+         ;; Short-packet xHCI Interrupt-IN (2B on 4B TRB -> CC-SHORT-PACKET, residual=2) triggers HID-LOSS-SHORT!
+         (xm-short (leg1-xhci-intr-in (xhciintrres-prod xm2) (xhciintrres-ev xm2) 1 3 196608 4 (cat (bytes-byte 0) (bytes-byte 0))))
+         (dm-short (hid/hid-decode-mouse (hid/hiddecoderes-mouse-state dm2) (xhciintrres-buf xm-short) 4 (xhciintrres-residual xm-short) 3300 3350 t))
          (w-coal (hid/hid-coalesce-events (append (hid/hiddecoderes-events dm1) (hid/hiddecoderes-events dm2))
                                           (hid/HID-MAX-COALESCE-US)))
          (w-ev (car w-coal))
-         ;; Keyboard boot baseline + ErrorRollOver loss + recovery + SAK chord (LCtrl+LAlt+Del).
-         (ks0 (hid/hid-kbd-state-init))
-         (dk0 (hid/hid-decode-kbd ks0 (kbd-rep 0 0 0) 8 0 1000 1100))
-         (ks1 (hid/hiddecoderes-kbd-state dk0))
-         (dk-err (hid/hid-decode-kbd ks1 (kbd-rep 0 (hid/HID-KEY-ROLLOVER) 0) 8 0 1500 1600))
-         (dk-rec (hid/hid-decode-kbd (hid/hiddecoderes-kbd-state dk-err) (kbd-rep 0 0 0) 8 0 1700 1800))
-         (dk-sak (hid/hid-decode-kbd (hid/hiddecoderes-kbd-state dk-rec) (kbd-rep 5 (hid/HID-KEY-DELETE) 0) 8 0 4000 4100))
-         ;; Wire into inputd: att 10 (mouse, authorized), att 20 (kbd, authorized), att 30 (repairing mouse).
+         ;; Keyboard boot reports through xHCI Interrupt-IN -> ErrorRollOver -> recovery -> SAK chord (LCtrl+LAlt+Del).
+         (xk0 (leg1-xhci-intr-in (xhciintrres-prod xm-short) (xhciintrres-ev xm-short) 2 3 200704 8 (kbd-rep 0 0 0)))
+         (dk0 (hid/hid-decode-kbd (hid/hid-kbd-state-init) (xhciintrres-buf xk0) 8 (xhciintrres-residual xk0) 1000 1100))
+         (xk-err (leg1-xhci-intr-in (xhciintrres-prod xk0) (xhciintrres-ev xk0) 2 3 200704 8 (kbd-rep 0 (hid/HID-KEY-ROLLOVER) 0)))
+         (dk-err (hid/hid-decode-kbd (hid/hiddecoderes-kbd-state dk0) (xhciintrres-buf xk-err) 8 (xhciintrres-residual xk-err) 1500 1600))
+         (xk-rec (leg1-xhci-intr-in (xhciintrres-prod xk-err) (xhciintrres-ev xk-err) 2 3 200704 8 (kbd-rep 0 0 0)))
+         (dk-rec (hid/hid-decode-kbd (hid/hiddecoderes-kbd-state dk-err) (xhciintrres-buf xk-rec) 8 (xhciintrres-residual xk-rec) 1700 1800))
+         (xk-sak (leg1-xhci-intr-in (xhciintrres-prod xk-rec) (xhciintrres-ev xk-rec) 2 3 200704 8 (kbd-rep 5 (hid/HID-KEY-DELETE) 0)))
+         (dk-sak (hid/hid-decode-kbd (hid/hiddecoderes-kbd-state dk-rec) (xhciintrres-buf xk-sak) 8 (xhciintrres-residual xk-sak) 4000 4100))
+         ;; Wire into inputd: att 10 (mouse), att 20 (kbd), att 30 (repairing unauthorized mouse).
          (st0 (inpd/inputd-init 1 t (inpd/INPUTD-ROUTER-DOM) 3 (inpd/INPUTD-SHELL-DOM) t 1))
          (r-a1 (inpd/inputd-attach st0 10 (inpd/INPUT-CLASS-MOUSE) t 32 10 1000))
          (r-a2 (inpd/inputd-attach (inpd/inputdres-state r-a1) 20 (inpd/INPUT-CLASS-KBD) t 32 10 1000))
          (r-a3 (inpd/inputd-attach (inpd/inputdres-state r-a2) 30 (inpd/INPUT-CLASS-MOUSE) nil 32 10 1000))
-         ;; Complete baseline for att 10 and att 20; leave att 30 repairing (pending-cut = t) and unauthorized!
          (r-b1 (inpd/inputd-complete-snapshot-baseline (inpd/inputdres-state r-a3) 10 1 1100 1200 0 nil 0))
          (r-b2 (inpd/inputd-complete-snapshot-baseline (inpd/inputdres-state r-b1) 20 1 1100 1200 0 nil 0))
-         (st-live (inpd/inputdres-state r-b2))
-         ;; Submit coalesced wheel event on att 10 while att 30 is repairing -> global lane NOT stalled!
          (rep-w (hid-ev->inpd-rep 10 1 w-ev 0 nil 0 3200))
-         (r-w (inpd/inputd-submit-report st-live rep-w 1 (inpd/INPUTD-ROUTER-DOM) 1 1 1))
-         ;; Submit SAK event from dk-sak on att 20 -> delivered with sak = t!
+         (r-w (inpd/inputd-submit-report (inpd/inputdres-state r-b2) rep-w 1 (inpd/INPUTD-ROUTER-DOM) 1 1 1))
          (sak-evs (hid/hiddecoderes-events dk-sak))
          (sak-last (car (reverse sak-evs)))
          (rep-sak (hid-ev->inpd-rep 20 1 sak-last 5 (list (hid/HID-KEY-DELETE)) 0 4100))
          (r-sak (inpd/inputd-submit-report (inpd/inputdres-state r-w) rep-sak 1 (inpd/INPUTD-ROUTER-DOM) 1 1 1))
          (rec-sak (find-inpd-kind (inpd/inputdres-records r-sak) (inpd/REC-EVENT)))
-         ;; Negative: unauthorized att 30 report is dropped by route check, and control lane authorize still fits.
+         ;; Negatives with exact error codes: unauthorized att 30 -> ERR_RIGHTS; stale epoch -> ERR_STALE.
          (rep-unauth (hid-ev->inpd-rep 30 1 w-ev 0 nil 0 4300))
          (r-unauth (inpd/inputd-submit-report (inpd/inputdres-state r-sak) rep-unauth 1 (inpd/INPUTD-ROUTER-DOM) 1 1 1))
          (r-auth30 (inpd/inputd-authorize (inpd/inputdres-state r-unauth) 1 30 1 t nil nil 4500))
-         ;; Negative: wrong attach-epoch on att 10 rejected.
          (rep-bad-ep (hid-ev->inpd-rep 10 99 w-ev 0 nil 0 4600))
          (r-bad-ep (inpd/inputd-submit-report (inpd/inputdres-state r-auth30) rep-bad-ep 1 (inpd/INPUTD-ROUTER-DOM) 1 1 1))
-         ;; Round-robin batch across att 10 and att 20 preserves fairness without starving either attachment.
          (qmap (put (put (map) 10 (list rep-w)) 20 (list rep-sak)))
-         (r-rr (inpd/inputd-process-rr-batch (inpd/inputdres-state r-bad-ep) qmap 2 1 (inpd/INPUTD-ROUTER-DOM) 1 1 1)))
-    (list
-      (ck "xhci->hid: Interrupt-IN TRB enqueues on xHCI producer ring and feeds residual=0 into hid-decode-mouse"
-          (and (xhci/xhcitdenqres-ok xenq) (fx= xres 0) (not (hid/hiddecoderes-loss dm0))))
-      (ck "hid-mouse: bounded wheel coalescing at one position sums delta=5 and widens interval"
-          (and (fx= (length w-coal) 1) (fx= (hid/hidevent-wheel w-ev) 5)
-               (fx= (hid/hidevent-t-lo-us w-ev) 2000) (fx= (hid/hidevent-t-hi-us w-ev) 3200)))
-      (ck "hid-kbd: ErrorRollOver emits explicit loss and first valid report adopts baseline with 0 phantom edges"
-          (and (hid/hiddecoderes-loss dk-err) (fx= (hid/hiddecoderes-loss-reason dk-err) (hid/HID-LOSS-ROLLOVER))
-               (hid/hiddecoderes-baseline-adopted dk-rec) (null (hid/hiddecoderes-events dk-rec))))
-      (ck "hid-kbd: Ctrl+Alt+Delete sets hid-kbd-sak-p and marks Hidevent sak=t"
-          (and (hid/hid-kbd-sak-p 5 (hid/HID-KEY-DELETE)) (not (null sak-evs)) (hid/hidevent-sak sak-last)))
-      (ck "inputd: repairing att 30 never stalls global lane for healthy att 10 wheel event"
-          (and (inpd/inputdres-ok r-w) (fx= (count-inpd-kind (inpd/inputdres-records r-w) (inpd/REC-EVENT) 0) 1)))
-      (ck "inputd: SAK full-chord event delivered with sak=t on global lane"
-          (and (inpd/inputdres-ok r-sak) (not (null rec-sak)) (inpd/inputrecord-sak rec-sak)))
-      (ck "inputd: unauthorized att 30 report blocked while control-lane authorize succeeds"
-          (and (not (inpd/inputdres-ok r-unauth)) (inpd/inputdres-ok r-auth30)
-               (fx= (count-inpd-kind (inpd/inputdres-records r-auth30) (inpd/REC-AUTHORIZE) 0) 1)))
-      (ck "inputd: stale attach-epoch report rejected fail-closed"
-          (not (inpd/inputdres-ok r-bad-ep)))
-      (ck "inputd: round-robin batch serves both mouse and keyboard attachments fairly"
-          (and (inpd/inputdres-ok r-rr) (fx= (count-inpd-kind (inpd/inputdres-records r-rr) (inpd/REC-EVENT) 0) 2))))))
+         (r-rr (inpd/inputd-process-rr-batch (inpd/inputdres-state r-bad-ep) qmap 2 1 (inpd/INPUTD-ROUTER-DOM) 1 1 1))
+         (cks
+           (list
+             (ck "xhci->hid: Interrupt-IN completion delivers DMA report + polled residual=0 to hid-decode-mouse"
+                 (and (xhciintrres-ok xm0) (fx= (xhciintrres-trb-type xm0) (xhci/TRB-EV-TRANSFER))
+                      (fx= (xhciintrres-cc xm0) (xhci/CC-SUCCESS)) (fx= (xhciintrres-residual xm0) 0)
+                      (not (hid/hiddecoderes-loss dm0))))
+             (ck "xhci->hid: short-packet Interrupt-IN (residual=2) propagates CC-SHORT-PACKET into HID-LOSS-SHORT"
+                 (and (xhciintrres-ok xm-short) (fx= (xhciintrres-cc xm-short) (xhci/CC-SHORT-PACKET))
+                      (fx= (xhciintrres-residual xm-short) 2) (hid/hiddecoderes-loss dm-short)
+                      (fx= (hid/hiddecoderes-loss-reason dm-short) (hid/HID-LOSS-SHORT))))
+             (ck "hid-mouse: bounded wheel coalescing at one position sums delta=5 and widens interval"
+                 (and (fx= (length w-coal) 1) (fx= (hid/hidevent-wheel w-ev) 5)
+                      (fx= (hid/hidevent-t-lo-us w-ev) 2000) (fx= (hid/hidevent-t-hi-us w-ev) 3200)))
+             (ck "hid-kbd: ErrorRollOver emits explicit loss and first valid report adopts baseline with 0 phantom edges"
+                 (and (hid/hiddecoderes-loss dk-err) (fx= (hid/hiddecoderes-loss-reason dk-err) (hid/HID-LOSS-ROLLOVER))
+                      (hid/hiddecoderes-baseline-adopted dk-rec) (null (hid/hiddecoderes-events dk-rec))))
+             (ck "hid-kbd: Ctrl+Alt+Delete via xHCI sets hid-kbd-sak-p and marks HidEvent sak=t"
+                 (and (xhciintrres-ok xk-sak) (hid/hid-kbd-sak-p 5 (hid/HID-KEY-DELETE))
+                      (not (null sak-evs)) (hid/hidevent-sak sak-last)))
+             (ck "inputd: repairing att 30 never stalls global lane for healthy att 10 wheel event"
+                 (and (inpd/inputdres-ok r-w) (fx= (count-inpd-kind (inpd/inputdres-records r-w) (inpd/REC-EVENT) 0) 1)))
+             (ck "inputd: SAK full-chord event delivered with sak=t on global lane"
+                 (and (inpd/inputdres-ok r-sak) (not (null rec-sak)) (inpd/inputrecord-sak rec-sak)))
+             (ck "inputd: unauthorized att 30 report blocked (ERR_RIGHTS) while control-lane authorize succeeds"
+                 (and (not (inpd/inputdres-ok r-unauth)) (equal (inpd/inputdres-code r-unauth) "ERR_RIGHTS")
+                      (inpd/inputdres-ok r-auth30)
+                      (fx= (count-inpd-kind (inpd/inputdres-records r-auth30) (inpd/REC-AUTHORIZE) 0) 1)))
+             (ck "inputd: stale attach-epoch report rejected fail-closed with ERR_STALE"
+                 (and (not (inpd/inputdres-ok r-bad-ep)) (equal (inpd/inputdres-code r-bad-ep) "ERR_STALE")))
+             (ck "inputd: round-robin batch serves both mouse and keyboard attachments fairly"
+                 (and (inpd/inputdres-ok r-rr) (fx= (count-inpd-kind (inpd/inputdres-records r-rr) (inpd/REC-EVENT) 0) 2))))))
+    (make-leg1alive cks rec-sak (inpd/inputdres-state r-sak) (hid/hiddecoderes-kbd-state dk-sak)
+                    (xhciintrres-prod xk-sak) (xhciintrres-ev xk-sak))))
 
-;; Build a presented desktop UiSceneRing with window a (100,100,300x200), child sub c (120,120,80x80), and strip_h=40.
-(def- leg1-build-desktop-ring ((phs (list i64))) -> (pair disp/UiSceneRing (pair disp/UiDisplay (pair i64 i64)))
-  (let* ((d0 (disp/make-uidisplay 800 600 40 1 1 1 (map) (map) (map) (map) (map) (map) (map) (map)))
+;; Build a presented 2-window desktop UiSceneRing with focus on (fdom, fsid, fep) at timestamp t-us.
+(def- leg1-build-desktop-ring ((phs (list i64)) (fdom i64) (fsid-idx i64) (fep i64) (t-us i64)) -> (vec any)
+  (let* ((d0 (disp/make-uidisplay 1024 600 40 1 1 1 (map) (map) (map) (map) (map) (map) (map) (map)))
          (ra (res/ok-val (disp/os-display-create-window d0 3 1 8 100 100 400 300)))
          (d1 (disp/uisurfacemade-display ra))
          (a (disp/uisurfacemade-surface-id ra))
          (rc (res/ok-val (disp/os-display-create-sub d1 a 3 1 (ui/KIND-SUB) 3 8 120 120 80 80)))
          (d2 (disp/uisurfacemade-display rc))
          (c (disp/uisurfacemade-surface-id rc))
-         (sc (disp/os-display-scene d2))
-         (ex (disp/os-display-expose-ex sc phs nil sc nil nil (map) 1000 nil))
-         (binds (put (map) a (fxor (ucaps/IN-POINTER) (fxor (ucaps/IN-WHEEL) (ucaps/IN-KEY)))))
-         (strip (disp/make-uistrip nil "" "" nil 1 1 (vec)))
-         (sn (disp/make-uisnapshot 1 1000 1 1 1 1 1 1 sc ex binds nil nil strip phs))
+         (rb (res/ok-val (disp/os-display-create-window d2 4 1 8 520 100 360 200)))
+         (d3 (disp/uisurfacemade-display rb))
+         (b (disp/uisurfacemade-surface-id rb))
+         (fsid (if (fx= fsid-idx 1) b a))
+         (sc (disp/os-display-scene d3))
+         (ex (disp/os-display-expose-ex sc phs nil sc nil nil (map) t-us nil))
+         (mask (fxor (ucaps/IN-POINTER) (fxor (ucaps/IN-WHEEL) (ucaps/IN-KEY))))
+         (binds (put (put (map) a mask) b mask))
+         (strip (disp/make-uistrip nil "" "" nil fep 1 (vec fdom 1 fsid fep)))
+         (sn (disp/make-uisnapshot 1 t-us 1 1 1 1 1 fep sc ex binds nil nil strip phs))
          (ring (res/ok-val (disp/os-display-ring-present (disp/os-display-ring-new 8) sn))))
-    (cons ring (cons d2 (cons a c)))))
+    (vec ring d3 a c b)))
 
-;; Leg 1b: Translate live os_hal_inputd records into real os_input WYSIWYC router, grab, and SAK checks.
-(def- test-leg1-input-router () -> (list (pair str bool))
-  (let* ((desk (leg1-build-desktop-ring nil))
-         (ring (car desk))
-         (d2 (car (cdr desk)))
-         (a (car (cdr (cdr desk))))
-         (c (cdr (cdr (cdr desk))))
-         (geps (disp/uiscene-geom-eps (disp/os-display-scene d2)))
-         (imasks (put (map) a (fxor (ucaps/IN-POINTER) (fxor (ucaps/IN-WHEEL) (ucaps/IN-KEY)))))
-         (live (inp/make-uiliveinput geps imasks))
-         ;; Drive a real mouse click through os_hal_hid -> os_hal_inputd -> inpd-rec->uiev!
-         (ms0 (hid/hiddecoderes-mouse-state (hid/hid-decode-mouse (hid/hid-mouse-state-init) (mouse-rep 0 0 0 0) 4 0 1000 1100 t)))
-         (dm-dn (hid/hid-decode-mouse ms0 (mouse-rep 1 0 0 0) 4 0 1500000 1500050 t))
-         (st0 (inpd/inputd-init 1 t (inpd/INPUTD-ROUTER-DOM) 3 (inpd/INPUTD-SHELL-DOM) t 1))
-         (st1 (inpd/inputdres-state (inpd/inputd-attach st0 10 (inpd/INPUT-CLASS-MOUSE) t 32 10 1000)))
-         (st2 (inpd/inputdres-state (inpd/inputd-complete-snapshot-baseline st1 10 1 1100 1200 0 nil 0)))
+;; Find the first HidEvent of kind k in evs (or car evs if none).
+(def- find-hid-kind ((evs (list hid/HidEvent)) (k i64)) -> hid/HidEvent
+  (cond ((null (cdr evs)) (car evs))
+        ((fx= (hid/hidevent-kind (car evs)) k) (car evs))
+        (t (find-hid-kind (cdr evs) k))))
+
+;; Leg 1b: Translate live Leg 1a records (pointer + SAK + chord release + key) into os_input router, grab, SAK & Root 9 focus.
+(def- test-leg1-input-router ((l1a Leg1aLive)) -> (list (pair str bool))
+  (let* ((desk (leg1-build-desktop-ring nil 3 0 2 1000))
+         (ring (at desk 0)) (d3 (at desk 1)) (a (at desk 2)) (c (at desk 3)) (b (at desk 4))
+         (geps (disp/uiscene-geom-eps (disp/os-display-scene d3)))
+         (mask (fxor (ucaps/IN-POINTER) (fxor (ucaps/IN-WHEEL) (ucaps/IN-KEY))))
+         (live (inp/make-uiliveinput geps (put (put (map) a mask) b mask)))
+         ;; Live mouse click through xHCI -> hid-decode-mouse -> inputd -> inpd-rec->uiev!
+         (xm0 (leg1-xhci-intr-in (leg1alive-prod l1a) (leg1alive-ev l1a) 1 3 196608 4 (mouse-rep 0 0 0 0)))
+         (ms0 (hid/hiddecoderes-mouse-state (hid/hid-decode-mouse (hid/hid-mouse-state-init) (xhciintrres-buf xm0) 4 (xhciintrres-residual xm0) 1000 1100 t)))
+         (xm1 (leg1-xhci-intr-in (xhciintrres-prod xm0) (xhciintrres-ev xm0) 1 3 196608 4 (mouse-rep 1 0 0 0)))
+         (dm-dn (hid/hid-decode-mouse ms0 (xhciintrres-buf xm1) 4 (xhciintrres-residual xm1) 1500000 1500050 t))
          (rep-dn (hid-ev->inpd-rep 10 1 (car (hid/hiddecoderes-events dm-dn)) 0 nil 1 1500050))
-         (r-dn (inpd/inputd-submit-report st2 rep-dn 1 (inpd/INPUTD-ROUTER-DOM) 1 1 1))
+         (r-dn (inpd/inputd-submit-report (leg1alive-st l1a) rep-dn 1 (inpd/INPUTD-ROUTER-DOM) 1 1 1))
          (rec-dn (find-inpd-kind (inpd/inputdres-records r-dn) (inpd/REC-EVENT)))
-         ;; Route press at (150, 150) inside child sub c (ancestor-falls-back to owner a).
          (ev-dn (inpd-rec->uiev rec-dn 150 150))
          (rt-app (inp/os-input-route-pointer-ex ring live nil ev-dn 1 nil 1))
-         ;; Route press in top strip (150, 20) -> display TCB (route=1).
-         (ev-strip (inpd-rec->uiev rec-dn 150 20))
-         (rt-strip (inp/os-input-route-pointer-ex ring live nil ev-strip 1 nil 1))
-         ;; Negative: wrong view_epoch (2 != 1) drops event (route=0); secure mode routes to display (route=1).
+         (rt-strip (inp/os-input-route-pointer-ex ring live nil (inpd-rec->uiev rec-dn 150 20) 1 nil 1))
          (rt-bad-ep (inp/os-input-route-pointer-ex ring live nil ev-dn 1 nil 2))
          (rt-secure (inp/os-input-route-pointer-ex ring live nil ev-dn 1 t 1))
          ;; Grab lifecycle: press starts grab on a (hit-sid=c); placeholder on c retires grab on present!
          (gr1 (inp/os-input-grab-after nil live ev-dn rt-app))
-         (desk-ph (leg1-build-desktop-ring (list c)))
-         (sn-ph (disp/os-display-ring-latest (car desk-ph)))
+         (sn-ph (disp/os-display-ring-latest (at (leg1-build-desktop-ring (list c) 3 0 1 1000) 0)))
          (cancel-ph (if (null sn-ph) nil (inp/os-input-grab-on-present gr1 sn-ph)))
-         ;; SAK full-chord swallowing: dedicated SAK triggers OPEN-MENU when unlocked, SHOW-LOCK when locked,
-         ;; NONE when unauthorized, and swallows chord keys until full release.
-         (ev-sak-dn (inp/make-uievent (inp/EV-KEY-DOWN) 3000 20 0 0 0 (inp/KEY-SAK-DEDICATED) 0 ""))
-         (ev-sak-up (inp/make-uievent (inp/EV-KEY-UP) 3100 20 0 0 0 (inp/KEY-SAK-DEDICATED) 0 ""))
-         (ev-other (inp/make-uievent (inp/EV-KEY-DOWN) 3050 20 0 0 0 65 0 ""))
-         (sak0 (inp/os-input-sak-swallow-start (inp/os-input-sak-new) (list (inp/KEY-SAK-DEDICATED) 224)))
+         ;; Live SAK from Leg 1a's rec-sak via inpd-rec->uiev + live chord release through xHCI->HID->inputd!
+         (ev-sak-dn (inpd-rec->uiev (leg1alive-rec-sak l1a) 0 0))
+         (xk-rel (leg1-xhci-intr-in (xhciintrres-prod xm1) (xhciintrres-ev xm1) 2 3 200704 8 (kbd-rep 0 0 0)))
+         (dk-rel (hid/hid-decode-kbd (leg1alive-ks l1a) (xhciintrres-buf xk-rel) 8 (xhciintrres-residual xk-rel) 1501000 1501050))
+         (rel-ev (find-hid-kind (hid/hiddecoderes-events dk-rel) (hid/HID-EV-KEY-UP)))
+         (r-rel (inpd/inputd-submit-report (inpd/inputdres-state r-dn) (hid-ev->inpd-rep 20 1 rel-ev 0 nil 0 1501050)
+                                           1 (inpd/INPUTD-ROUTER-DOM) 1 1 1))
+         (ev-sak-up (inpd-rec->uiev (find-inpd-kind (inpd/inputdres-records r-rel) (inpd/REC-EVENT)) 0 0))
+         ;; Live normal key 'a' (HID 4) through xHCI->HID->inputd->inpd-rec->uiev for SAK non-swallow & Root 9 focus!
+         (xk-a (leg1-xhci-intr-in (xhciintrres-prod xk-rel) (xhciintrres-ev xk-rel) 2 3 200704 8 (kbd-rep 0 4 0)))
+         (dk-a (hid/hid-decode-kbd (hid/hiddecoderes-kbd-state dk-rel) (xhciintrres-buf xk-a) 8 (xhciintrres-residual xk-a) 1502000 1502050))
+         (r-ka (inpd/inputd-submit-report (inpd/inputdres-state r-rel)
+                                          (hid-ev->inpd-rep 20 1 (car (hid/hiddecoderes-events dk-a)) 0 (list 4) 0 1502050)
+                                          1 (inpd/INPUTD-ROUTER-DOM) 1 1 1))
+         (ev-ka (inpd-rec->uiev (find-inpd-kind (inpd/inputdres-records r-ka) (inpd/REC-EVENT)) 0 0))
+         (sak0 (inp/os-input-sak-swallow-start (inp/os-input-sak-new) (list (inp/KEY-SAK-DEDICATED) (inp/uievent-key ev-sak-up))))
          (sw-dn (inp/os-input-sak-swallowed-p sak0 ev-sak-dn))
-         (sw-other (inp/os-input-sak-swallowed-p sak0 ev-other))
-         (sak1 (inp/os-input-sak-after (inp/os-input-sak-after sak0 ev-sak-up)
-                                       (inp/make-uievent (inp/EV-KEY-UP) 3200 20 0 0 0 224 0 ""))))
+         (sw-ka (inp/os-input-sak-swallowed-p sak0 ev-ka))
+         (sak1 (inp/os-input-sak-after (inp/os-input-sak-after sak0 (inp/make-uievent (inp/EV-KEY-UP) 1501050 20 0 0 0 (inp/KEY-SAK-DEDICATED) 0 "")) ev-sak-up))
+         ;; Root 9 focus transition: allow pointer focus on a & b; refuse secure-mode & unauthorized background steal;
+         ;; move focus a -> b, emit EV-KEY-CANCEL for a's held key, and route next key to b!
+         (f-ok-a (inp/os-input-focus-allowed ring (inp/FOCUS-ORIGIN-POINTER) nil t t a 3 14 nil t t nil))
+         (f-ok-b (inp/os-input-focus-allowed ring (inp/FOCUS-ORIGIN-POINTER) nil t t b 4 14 nil t t nil))
+         (f-sec-no (inp/os-input-focus-allowed ring (inp/FOCUS-ORIGIN-POINTER) t t t b 4 14 nil t t nil))
+         (f-steal-no (inp/os-input-focus-allowed ring (inp/FOCUS-ORIGIN-SELF) nil t t b 4 4 nil nil nil nil))
+         (fa (inp/os-input-focus-move (inp/os-input-focus-new) 3 1 a))
+         (rt-ka (inp/os-input-route-key ring live fa (inp/os-input-keys-new) ev-ka 1 t 1502500))
+         (ks1 (inp/os-input-keys-after (inp/os-input-keys-new) ev-ka rt-ka))
+         (fcanc (inp/os-input-focus-cancels ks1 a))
+         (ks2 (inp/os-input-keys-on-focus-change ks1 a))
+         ;; Live key 'b' (HID 5) after focus moves to b routes to b (held key 'a' was cancelled on a!).
+         (xk-b (leg1-xhci-intr-in (xhciintrres-prod xk-a) (xhciintrres-ev xk-a) 2 3 200704 8 (kbd-rep 0 4 5)))
+         (dk-b (hid/hid-decode-kbd (hid/hiddecoderes-kbd-state dk-a) (xhciintrres-buf xk-b) 8 (xhciintrres-residual xk-b) 1502200 1502250))
+         (r-kb (inpd/inputd-submit-report (inpd/inputdres-state r-ka)
+                                          (hid-ev->inpd-rep 20 1 (car (hid/hiddecoderes-events dk-b)) 0 (list 4 5) 0 1502250)
+                                          1 (inpd/INPUTD-ROUTER-DOM) 1 1 1))
+         (ev-kb (inpd-rec->uiev (find-inpd-kind (inpd/inputdres-records r-kb) (inpd/REC-EVENT)) 0 0))
+         (fb (inp/os-input-focus-move fa 4 1 b))
+         (ring-b (at (leg1-build-desktop-ring nil 4 1 (inp/uifocus-epoch fb) 1000) 0))
+         (rt-kb (inp/os-input-route-key ring-b live fb ks2 ev-kb 1 t 1502500)))
     (list
       (ck "os_input: live inputd click on child sub c routes WYSIWYC to owner window a (route=2)"
           (and (fx= (inp/uiroute-route rt-app) 2) (fx= (inp/uiroute-target rt-app) a)
@@ -283,14 +363,20 @@
       (ck "os_input: press starts grab and placeholder on press-point chain retires grab with EV-PTR-CANCEL"
           (and (not (null gr1)) (fx= (inp/uigrab-surface-id gr1) a) (not (null cancel-ph))
                (fx= (inp/uicancel-kind cancel-ph) (inp/EV-PTR-CANCEL))))
-      (ck "os_input: SAK action matrix (unlocked->MENU, locked->LOCK, unauthorized->NONE)"
-          (and (inp/os-input-is-sak-p ev-sak-dn 1 40 nil)
+      (ck "os_input: live Leg 1a rec-sak translates via inpd-rec->uiev into SAK action matrix"
+          (and (fx= (inp/uievent-key ev-sak-dn) (inp/KEY-SAK-DEDICATED))
+               (inp/os-input-is-sak-p ev-sak-dn 1 40 nil)
                (fx= (inp/os-input-sak-action (inp/SESSION-UNLOCKED) 1) (inp/SAK-OPEN-MENU))
                (fx= (inp/os-input-sak-action (inp/SESSION-LOCKED) 1) (inp/SAK-SHOW-LOCK))
                (fx= (inp/os-input-sak-action (inp/SESSION-UNLOCKED) 0) (inp/SAK-NONE))))
-      (ck "os_input: SAK full-chord swallow absorbs chord keys, ignores unrelated keys, clears after release"
-          (and sw-dn (not sw-other)
-               (not (inp/os-input-sak-swallowed-p sak1 ev-sak-up)))))))
+      (ck "os_input: SAK full-chord swallow absorbs live SAK, ignores live key 'a', clears after release"
+          (and sw-dn (not sw-ka) (not (inp/os-input-sak-swallowed-p sak1 ev-sak-up))))
+      (ck "os_input: Root 9 focus transition a->b cancels a's held key and routes live key to b"
+          (and f-ok-a f-ok-b (not f-sec-no) (not f-steal-no)
+               (fx= (inp/uiroute-route rt-ka) 2) (fx= (inp/uiroute-target rt-ka) a)
+               (fx= (length fcanc) 1) (fx= (inp/uicancel-kind (car fcanc)) (inp/EV-KEY-CANCEL))
+               (fx= (inp/uicancel-target (car fcanc)) a) (fx= (inp/uicancel-key (car fcanc)) 4)
+               (fx= (inp/uiroute-route rt-kb) 2) (fx= (inp/uiroute-target rt-kb) b))))))
 
 ;; Mint a confirmed os_consent UiReceipt for a SYSTEM-ACTION power transition.
 (def- leg1-mint-consent-receipt ((boot-id i64) (disp-ep i64) (req-id i64) (digest str)
@@ -330,16 +416,48 @@
            (s2 (funcall f (ht/drvstep-state s1) (ht/EvRead 5 wlo 0))))
       (funcall f (ht/drvstep-state s2) (ht/EvRead 6 whi 0)))))
 
-;; Drive 5-stage device teardown on one isolation group in HalReg during a consented power transition.
-(def- leg1-run-5stage-teardown ((reg hc/HalReg) (grp i64) (worker i64)) -> hc/HalReg
-  (let* ((r1 (hc/halres-reg (pxn/power-xn-teardown-fence reg grp worker)))
-         (r2 (hc/halres-reg (pxn/power-xn-teardown-readback-ack r1 grp worker t)))
-         (r3 (hc/halres-reg (pxn/power-xn-teardown-shutdown-ack r2 grp worker t)))
-         (r4 (hc/halres-reg (pxn/power-xn-teardown-irq-ack r3 grp worker)))
-         (r5 (hc/halres-reg (pxn/power-xn-teardown-complete r4 grp worker t t))))
-    r5))
+;; Propagate os_consent ScanoutAuthority lock state jointly into os_power_xn PermitState.
+(def- leg1-sync-permit-lock ((pm pxn/PermitState) (lg cons/UiConsentLedger)) -> pxn/PermitState
+  (pxn/permit-set-lock-fence pm (cons/os-consent-locked-p (cons/uiconsentledger-scanout lg))))
 
-;; Leg 1c: Exercise os_consent UiReceipt + lock fence alongside os_power_xn consented power-off & 5-stage teardown.
+;; Joint consent-burn + power-admission helper: propagates ScanoutAuthority lock state into PermitState,
+;; burns UiReceipt in os_consent first, and only admits in os_power_xn when burn succeeds.
+(def- leg1-joint-admit ((lg cons/UiConsentLedger) (rid i64) (req-id i64) (pwr-dom i64) (pwr-gen i64)
+                        (digest str) (plat-dev i64) (now-ms i64) (xn pxn/PowerXnState) (pb pw/PowerBroker)
+                        (reg hc/HalReg) (pm pxn/PermitState) (req pxn/PowerConsentReq))
+    -> (vec any)
+  (let* ((pm-sync (leg1-sync-permit-lock pm lg))
+         (burn (cons/os-consent-receipt-burn lg rid req-id pwr-dom pwr-gen digest
+                                             (cons/SYSTGT-PLATFORM) plat-dev 0 0 digest now-ms)))
+    (if (res/err-p burn)
+      (let ((ad-ref (pxn/power-xn-admit-and-latch xn pb reg pm-sync req)))
+        (vec burn ad-ref nil))
+      (let* ((lg1 (res/ok-val burn))
+             (brcpt (get (cons/uiconsentledger-receipts lg1) rid))
+             (ad-ok (if (cons/uireceipt-burned brcpt)
+                      (pxn/power-xn-admit-and-latch xn pb reg pm-sync req)
+                      (pxn/power-xn-admit-and-latch xn pb reg (pxn/permit-set-lock-fence pm-sync t) req))))
+        (vec burn ad-ok (cons/uireceipt-burned brcpt))))))
+
+;; True iff a PowerXnRes refused with exact error code, 0 burn, unchanged XN-IDLE phase, and power-latch == 0.
+(def- leg1-admit-refused-p ((r pxn/PowerXnRes) (cid i64) (want-code str) (expect-unconsumed bool)) -> bool
+  (and (equal (ht/dev-outcome-token (pxn/powerxnres-outcome r)) want-code)
+       (not (pxn/powerxnres-burned r))
+       (fx= (pxn/powerxnstate-phase (pxn/powerxnres-xn r)) (pxn/XN-IDLE))
+       (fx= (hc/halreg-power-latch (pxn/powerxnres-reg r)) 0)
+       (or (not expect-unconsumed) (not (pxn/permit-consumed-p (pxn/powerxnres-permit r) cid)))))
+
+;; Drive 5-stage device teardown on one isolation group in HalReg, asserting EVERY stage's acknowledgement.
+(def- leg1-run-5stage-teardown ((reg hc/HalReg) (grp i64) (worker i64)) -> (pair hc/HalReg bool)
+  (let* ((r1 (pxn/power-xn-teardown-fence reg grp worker))
+         (r2 (pxn/power-xn-teardown-readback-ack (hc/halres-reg r1) grp worker t))
+         (r3 (pxn/power-xn-teardown-shutdown-ack (hc/halres-reg r2) grp worker t))
+         (r4 (pxn/power-xn-teardown-irq-ack (hc/halres-reg r3) grp worker))
+         (r5 (pxn/power-xn-teardown-complete (hc/halres-reg r4) grp worker t t)))
+    (cons (hc/halres-reg r5)
+          (and (hc/halres-ok r1) (hc/halres-ok r2) (hc/halres-ok r3) (hc/halres-ok r4) (hc/halres-ok r5)))))
+
+;; Leg 1c: Exercise joint os_consent <-> os_power_xn lock fence, receipt burn, refusals, and 5-stage teardown.
 (def- test-leg1-consent-power-xn () -> (list (pair str bool))
   (let* ((boot-id 7) (disp-ep 1) (req-id 42) (plat-dev 20) (pwr-dom 31) (pwr-gen 1)
          (reason "user-poweroff")
@@ -347,19 +465,15 @@
          (minted (leg1-mint-consent-receipt boot-id disp-ep req-id digest pwr-dom pwr-gen 1000))
          (lg (car minted))
          (rcpt0 (cdr minted))
-         (rcpt (if (null rcpt0)
-                 (cons/make-uireceipt 0 boot-id 0 0 0 0 "" (vec) 0 0 0 0 "" 0 0 0 nil nil)
-                 rcpt0))
+         (rcpt (if (null rcpt0) (cons/make-uireceipt 0 boot-id 0 0 0 0 "" (vec) 0 0 0 0 "" 0 0 0 nil nil) rcpt0))
          (cid (cons/uireceipt-consent-id rcpt))
          (rid (cons/uireceipt-receipt-id rcpt))
          (exp-ms (cons/uireceipt-expires-ms rcpt))
-         ;; Bridge UiReceipt into PermitState under PermitLock.
          (pm0 (res/ok-val (pxn/permit-init boot-id 1 disp-ep pwr-gen)))
          (prcpt (pxn/make-permitreceipt cid boot-id (pw/PWR-POWEROFF) (cons/uireceipt-action-digest rcpt)
                                         1 (cons/uireceipt-display-epoch rcpt)
                                         (cons/uireceipt-consumer-epoch rcpt) exp-ms))
          (pm1 (res/ok-val (pxn/permit-mint-receipt pm0 prcpt)))
-         ;; Setup PowerBroker + HalReg with platform PSCI ops + 1 running device group (grp=1).
          (pcfg (pw/make-powerconfig boot-id 30 30000 10000 30000 60000 60000 5000 nil nil t t))
          (pb0-raw (res/ok-val (pw/power-broker-init pcfg 1000)))
          (sbsa (res/ok-val (pw/power-wdt-sbsa-ops 1000 30000 1000000)))
@@ -376,71 +490,83 @@
          (xn0 (pxn/power-xn-init (list 1)))
          (req-ok (pxn/make-powerconsentreq req-id cid 1 pwr-dom pwr-dom 1 pwr-gen boot-id
                                            (pw/PWR-POWEROFF) 3 1 reason plat-dev 1 disp-ep pwr-gen exp-ms))
-         ;; Negative 1: Lock fence active in BOTH os_consent and os_power_xn blocks burn and admission!
+         ;; Negative 1: Lock fence propagated jointly from os_consent ScanoutAuthority -> PermitState blocks both!
          (lg-lock (cons/os-consent-ledger-enter-locking lg 1800))
-         (burn-lock (cons/os-consent-receipt-burn lg-lock rid req-id pwr-dom pwr-gen digest
-                                                  (cons/SYSTGT-PLATFORM) plat-dev 0 0 digest 1850))
-         (pm-lock (pxn/permit-set-lock-fence pm1 t))
-         (ad-lock (pxn/power-xn-admit-and-latch xn0 pb0 reg-now pm-lock req-ok))
-         ;; Negative 2: Wrong action digest (tampered reason) refused with zero burn.
+         (j-lock (leg1-joint-admit lg-lock rid req-id pwr-dom pwr-gen digest plat-dev 1850 xn0 pb0 reg-now pm1 req-ok))
+         (burn-lock (at j-lock 0)) (ad-lock (at j-lock 1))
+         ;; Negative 2 & 3: Tampered digest, bumped consent-epoch, expired deadline -> ERR_RIGHTS + unchanged latch/phase.
          (req-bad-dig (pxn/make-powerconsentreq req-id cid 1 pwr-dom pwr-dom 1 pwr-gen boot-id
                                                 (pw/PWR-POWEROFF) 3 1 "tampered-reason" plat-dev 1 disp-ep pwr-gen exp-ms))
          (ad-bad-dig (pxn/power-xn-admit-and-latch xn0 pb0 reg-now pm1 req-bad-dig))
-         ;; Negative 3: Stale consent epoch (bumped) and expired deadline refused with zero burn.
-         (pm-bumped (pxn/permit-bump-consent-epoch pm1))
-         (ad-stale-ep (pxn/power-xn-admit-and-latch xn0 pb0 reg-now pm-bumped req-ok))
+         (ad-stale-ep (pxn/power-xn-admit-and-latch xn0 pb0 reg-now (pxn/permit-bump-consent-epoch pm1) req-ok))
          (ad-expired (pxn/power-xn-admit-and-latch xn0 pb0 reg-exp pm1 req-ok))
-         ;; Positive: Burn UiReceipt in os_consent + drive full consented power-off with 5-stage teardown!
-         (burn-ok (cons/os-consent-receipt-burn lg rid req-id pwr-dom pwr-gen digest
-                                                (cons/SYSTGT-PLATFORM) plat-dev 0 0 digest 1850))
+         ;; Positive: Joint burn in os_consent feeds directly into os_power_xn admission; replay refused!
+         (j-ok (leg1-joint-admit lg rid req-id pwr-dom pwr-gen digest plat-dev 1850 xn0 pb0 reg-now pm1 req-ok))
+         (burn-ok (at j-ok 0)) (ad-ok (at j-ok 1))
          (burn-replay (cons/os-consent-receipt-burn (res/ok-val burn-ok) rid req-id pwr-dom pwr-gen digest
                                                     (cons/SYSTGT-PLATFORM) plat-dev 0 0 digest 1860))
-         (ad-ok (pxn/power-xn-admit-and-latch xn0 pb0 reg-now pm1 req-ok))
          (ad-replay (pxn/power-xn-admit-and-latch xn0 pb0 reg-now (pxn/powerxnres-permit ad-ok) req-ok))
+         ;; Final pet -> quiesce -> drain -> planned-fence!
          (reg-fp (hc/hal-reg-with-now (pxn/powerxnres-reg ad-ok) 2000))
          (pb-obs (res/ok-val (pw/power-observe-counter (pxn/powerxnres-broker ad-ok) reg-fp 2000000 0)))
          (fp1 (pxn/power-xn-final-pet-begin (pxn/powerxnres-xn ad-ok) pb-obs reg-fp 2000 5000))
-         (fp-step (leg1-finish-sbsa-pet sbsa (cdr (cdr fp1)) 17000000 0))
-         (fp2 (pxn/power-xn-final-pet-complete (pxn/powerxnres-xn ad-ok) (car fp1)
-                                               reg-fp (pxn/powerxnres-permit ad-ok)
-                                               fp-step 2000000 0))
-         (q-fs (res/ok-val (pxn/power-xn-fs-quiesce (pxn/powerxnres-xn fp2))))
-         (q-net (res/ok-val (pxn/power-xn-net-quiesce q-fs 1)))
-         (drn (pxn/power-xn-drain-groups q-net (pxn/powerxnres-broker fp2) (pxn/powerxnres-reg fp2)
-                                         (pxn/powerxnres-permit fp2)))
+         (fp2 (pxn/power-xn-final-pet-complete (pxn/powerxnres-xn ad-ok) (car fp1) reg-fp (pxn/powerxnres-permit ad-ok)
+                                               (leg1-finish-sbsa-pet sbsa (cdr (cdr fp1)) 17000000 0) 2000000 0))
+         (q-net (res/ok-val (pxn/power-xn-net-quiesce (res/ok-val (pxn/power-xn-fs-quiesce (pxn/powerxnres-xn fp2))) 1)))
+         (drn (pxn/power-xn-drain-groups q-net (pxn/powerxnres-broker fp2) (pxn/powerxnres-reg fp2) (pxn/powerxnres-permit fp2)))
          (pf (pxn/power-xn-planned-fence-group (pxn/powerxnres-xn drn) (pxn/powerxnres-broker drn)
                                                (pxn/powerxnres-reg drn) (pxn/powerxnres-permit drn) 2 1 nil))
-         (reg-fenced (leg1-run-5stage-teardown (pxn/powerxnres-reg pf) 2 1))
-         (xn-fenced (pxn/power-xn-check-all-fenced (pxn/powerxnres-xn pf) reg-fenced))
-         (cm (pxn/power-xn-commit xn-fenced (pxn/powerxnres-broker pf) reg-fenced (pxn/powerxnres-permit pf) plat-dev 0 pwr-dom))
+         ;; Negative 4 (Sol M1): Missing teardown acks OR failed barrier ack block commit with ERR_STATE!
+         (td-part1 (pxn/power-xn-teardown-fence (pxn/powerxnres-reg pf) 2 1))
+         (xn-unfenced (pxn/power-xn-check-all-fenced (pxn/powerxnres-xn pf) (hc/halres-reg td-part1)))
+         (cm-miss (pxn/power-xn-commit xn-unfenced (pxn/powerxnres-broker pf) (hc/halres-reg td-part1)
+                                       (pxn/powerxnres-permit pf) plat-dev 0 pwr-dom))
+         (td-fail-r (pxn/power-xn-teardown-complete
+                      (hc/halres-reg (pxn/power-xn-teardown-irq-ack
+                        (hc/halres-reg (pxn/power-xn-teardown-shutdown-ack
+                          (hc/halres-reg (pxn/power-xn-teardown-readback-ack (hc/halres-reg td-part1) 2 1 t))
+                          2 1 t)) 2 1)) 2 1 t nil))
+         (xn-fail (pxn/power-xn-check-all-fenced (pxn/powerxnres-xn pf) (hc/halres-reg td-fail-r)))
+         (cm-fail (pxn/power-xn-commit xn-fail (pxn/powerxnres-broker pf) (hc/halres-reg td-fail-r)
+                                       (pxn/powerxnres-permit pf) plat-dev 0 pwr-dom))
+         ;; Positive: All 5 teardown stages acknowledged -> commit + PLAT-ACT-POWEROFF!
+         (td-ok (leg1-run-5stage-teardown (pxn/powerxnres-reg pf) 2 1))
+         (xn-fenced (pxn/power-xn-check-all-fenced (pxn/powerxnres-xn pf) (car td-ok)))
+         (cm (pxn/power-xn-commit xn-fenced (pxn/powerxnres-broker pf) (car td-ok) (pxn/powerxnres-permit pf) plat-dev 0 pwr-dom))
          (act (pxn/power-xn-platform-action (pxn/powerxnres-xn cm) (pxn/powerxnres-broker cm)
                                             (pxn/powerxnres-reg cm) (pxn/powerxnres-permit cm) plat-dev t))
-         ;; Preflight check: passes unlocked, fails locked with zero burn.
          (pf-ok (pxn/power-xn-preflight xn0 pb0 reg-now pm1 req-ok))
-         (pf-lock (pxn/power-xn-preflight xn0 pb0 reg-now pm-lock req-ok))
-         ;; Power-fail latch check: unstarted op returns clean error, started op returns indeterminate.
+         (pf-lock (pxn/power-xn-preflight xn0 pb0 reg-now (leg1-sync-permit-lock pm1 lg-lock) req-ok))
          (xn-pfail (pxn/power-xn-latch-power-fail (pxn/powerxnres-xn ad-ok)))
          (pf-clean (pxn/power-xn-check-power-fail xn-pfail 2 0 0 0))
          (pf-indet (pxn/power-xn-check-power-fail xn-pfail 2 1 0 0)))
     (list
-      (ck "consent+power_xn: preflight passes unlocked and refuses when lock fence is active"
-          (and (fx= (ht/dev-outcome-tag pf-ok) 0)
-               (not (fx= (ht/dev-outcome-tag pf-lock) 0))))
-      (ck "consent+power_xn: lock fence blocks both os_consent receipt-burn and power_xn admit (0 burn)"
-          (and (res/err-p burn-lock) (not (pxn/powerxnres-burned ad-lock))
-               (not (pxn/permit-consumed-p (pxn/powerxnres-permit ad-lock) cid))))
-      (ck "consent+power_xn: tampered action reason/digest refused with 0 burn"
-          (and (not (pxn/powerxnres-burned ad-bad-dig))
-               (not (pxn/permit-consumed-p (pxn/powerxnres-permit ad-bad-dig) cid))))
-      (ck "consent+power_xn: bumped consent-epoch and expired deadline both refused with 0 burn"
-          (and (not (pxn/powerxnres-burned ad-stale-ep)) (not (pxn/powerxnres-burned ad-expired))))
-      (ck "consent+power_xn: valid UiReceipt burns once in os_consent and refuses oneshot replay"
-          (and (res/ok-p burn-ok) (res/err-p burn-replay)))
-      (ck "consent+power_xn: valid PermitReceipt burns once in power_xn and refuses oneshot replay"
+      (ck "consent+power_xn: preflight passes unlocked and refuses (ERR_RIGHTS) under ScanoutAuthority lock"
+          (and (fx= (ht/dev-outcome-tag pf-ok) 0) (equal (ht/dev-outcome-token pf-lock) "ERR_RIGHTS")))
+      (ck "consent+power_xn: ScanoutAuthority lock fence blocks burn (ERR_STATE) and power_xn admit (ERR_RIGHTS, 0 latch)"
+          (and (res/err-p burn-lock) (s/starts-with (res/err-err burn-lock) "ERR_STATE")
+               (leg1-admit-refused-p ad-lock cid "ERR_RIGHTS" t)))
+      (ck "consent+power_xn: tampered action digest refused (ERR_RIGHTS, 0 burn, unchanged latch/phase)"
+          (leg1-admit-refused-p ad-bad-dig cid "ERR_RIGHTS" t))
+      (ck "consent+power_xn: bumped consent-epoch and expired deadline refused (ERR_RIGHTS, unchanged latch/phase)"
+          (and (leg1-admit-refused-p ad-stale-ep cid "ERR_RIGHTS" t)
+               (leg1-admit-refused-p ad-expired cid "ERR_RIGHTS" t)))
+      (ck "consent+power_xn: valid UiReceipt burns once in os_consent and refuses oneshot replay (ERR_ONESHOT)"
+          (and (res/ok-p burn-ok) (at j-ok 2) (res/err-p burn-replay)
+               (s/starts-with (res/err-err burn-replay) "ERR_ONESHOT")))
+      (ck "consent+power_xn: joint burn admits power_xn once and refuses oneshot replay (ERR_ONESHOT)"
           (and (pxn/powerxnres-burned ad-ok) (pxn/permit-consumed-p (pxn/powerxnres-permit ad-ok) cid)
-               (not (pxn/powerxnres-burned ad-replay))))
-      (ck "consent+power_xn: 5-stage device teardown fences group and commits PLAT-ACT-POWEROFF"
-          (and (pxn/powerxnstate-devs-fenced xn-fenced)
+               (fx= (pxn/powerxnstate-phase (pxn/powerxnres-xn ad-ok)) (pxn/XN-LATCHED))
+               (leg1-admit-refused-p ad-replay cid "ERR_ONESHOT" nil)))
+      (ck "consent+power_xn: missing or failed teardown ack blocks commit with ERR_STATE"
+          (and (not (pxn/powerxnstate-devs-fenced xn-unfenced))
+               (equal (ht/dev-outcome-token (pxn/powerxnres-outcome cm-miss)) "ERR_STATE")
+               (not (fx= (pxn/powerxnstate-phase (pxn/powerxnres-xn cm-miss)) (pxn/XN-COMMITTED)))
+               (not (pxn/powerxnstate-devs-fenced xn-fail))
+               (equal (ht/dev-outcome-token (pxn/powerxnres-outcome cm-fail)) "ERR_STATE")
+               (not (fx= (pxn/powerxnstate-phase (pxn/powerxnres-xn cm-fail)) (pxn/XN-COMMITTED)))))
+      (ck "consent+power_xn: all 5 teardown acks succeed, fence group, and commit PLAT-ACT-POWEROFF"
+          (and (cdr td-ok) (pxn/powerxnstate-devs-fenced xn-fenced)
                (fx= (pxn/powerxnstate-phase (pxn/powerxnres-xn cm)) (pxn/XN-COMMITTED))
                (fx= (pxn/powerxnstate-platform-action (pxn/powerxnres-xn act)) (pxn/PLAT-ACT-POWEROFF))))
       (ck "consent+power_xn: latched power-fail maps unstarted op to clean error and started op to indeterminate"
@@ -496,7 +622,19 @@
        (_ (res/Err "ERR_STATE"))))
     (_ (res/Err "ERR_STATE"))))
 
-;; Leg 2a: Feed live qualified os_rng entropy into os_net_entropy_hal and verify fail-closed negatives.
+;; Compute expected ephemeral UDP port (49152..65535) from a 2-byte big-endian RNG draw.
+(def- leg2-bytes->port ((bs str)) -> i64
+  (fx+ 49152 (fxand (fxor (fxshl (byte bs 0) 8) (byte bs 1)) 16383)))
+
+;; Open, ingest 1152 startup samples, and reseed a fresh healthy qualified RngState.
+(def- leg2-make-seeded-rng () -> rng/RngState
+  (let* ((gen0 (rng/make-rnggen128 1 2 3 4))
+         (sp (rng/make-rngsourcespec 1 (rng/RNG-SRC-MMIO-TRNG) 1 2 11 178 512 t t))
+         ((st0 rng/RngState) (rng/rng-state-open 1 gen0 t nil 100 (list sp) (leg2-make-drbg-ops)))
+         ((st1 rng/RngState) (leg2-ingest-samples st0 1 0 1152)))
+    (rng/rng-state-reseed st1 "")))
+
+;; Leg 2a: Feed live qualified os_rng entropy into os_net_entropy_hal and verify byte parity & fail-closed negatives.
 (def- test-leg2-rng-entropy () -> (list (pair str bool))
   (let* ((gen0 (rng/make-rnggen128 1 2 3 4))
          (sp (rng/make-rngsourcespec 1 (rng/RNG-SRC-MMIO-TRNG) 1 2 11 178 512 t t))
@@ -507,60 +645,81 @@
          (out-unseeded (leg2-rng-outcome->res (rng/rng-state-outcome st-unseeded2)))
          (ent0 (nent/hal-entropy-hw-new t t))
          (draw-unseeded (nent/hal-entropy-draw-with-hw ent0 16 (lambda ((_n i64)) -> (res/Result str str) out-unseeded)))
-         ;; Seed os_rng via 1024 startup samples + reseed -> healthy & qualified!
+         ;; Seed os_rng via startup samples + reseed -> healthy & qualified!
          ((st-s0 rng/RngState) (rng/rng-state-open 1 gen0 t nil 100 (list sp) drbg))
          ((st-s1 rng/RngState) (leg2-ingest-samples st-s0 1 0 1152))
          ((st-s2 rng/RngState) (rng/rng-state-reseed st-s1 ""))
          ((st-s3 rng/RngState) (rng/rng-state-release st-s2 5 32 1000 4096))
          (r-pool (leg2-rng-outcome->res (rng/rng-state-outcome st-s3)))
+         (pool-bs (res/ok-val r-pool))
          ((st-s4 rng/RngState) (rng/rng-state-release st-s3 5 16 1000 4096))
          (r-live (leg2-rng-outcome->res (rng/rng-state-outcome st-s4)))
-         ;; Refill HalEntropyState pool from os_rng and draw bytes + ephemeral port!
+         (live-bs (res/ok-val r-live))
+         ;; Refill HalEntropyState pool from os_rng and verify exact byte parity across bytes + port + drain!
          (ent-ref (nent/hal-entropy-hw-refill ent0 32 (lambda ((_n i64)) -> (res/Result str str) r-pool)))
          (d-bytes (if (res/ok-p ent-ref) (nent/hal-entropy-draw-bytes (res/ok-val ent-ref) 16) (res/Err "ERR_STATE")))
          (d-port (if (res/ok-p d-bytes) (nent/hal-entropy-draw-ephemeral-port (car (res/ok-val d-bytes))) (res/Err "ERR_STATE")))
-         ;; Direct draw-with-hw from live os_rng release bytes + candidate ports + quota exhaustion negative!
          (d-hw (nent/hal-entropy-draw-with-hw ent0 16 (lambda ((_n i64)) -> (res/Result str str) r-live)))
-         ((st-s5 rng/RngState) (rng/rng-state-release st-s4 5 8 1000 4096))
-         (r-ports (leg2-rng-outcome->res (rng/rng-state-outcome st-s5)))
-         (d-cands (nent/hal-entropy-draw-candidate-ports-with-hw ent0 4
-                    (lambda ((n i64)) -> (res/Result str str)
-                      (match r-ports ((res/Ok bs) (res/Ok (sub bs 0 n))) ((res/Err e) (res/Err e))))))
-         ((st-lim rng/RngState) (rng/rng-state-release st-s5 5 64 1000 60))
+         ;; Advance os_rng across 4 distinct sequential 2-byte draws for candidate ports!
+         ((st-p1 rng/RngState) (rng/rng-state-release st-s4 5 2 1000 4096))
+         (pb0 (res/ok-val (leg2-rng-outcome->res (rng/rng-state-outcome st-p1))))
+         ((st-p2 rng/RngState) (rng/rng-state-release st-p1 5 2 1000 4096))
+         (pb1 (res/ok-val (leg2-rng-outcome->res (rng/rng-state-outcome st-p2))))
+         ((st-p3 rng/RngState) (rng/rng-state-release st-p2 5 2 1000 4096))
+         (pb2 (res/ok-val (leg2-rng-outcome->res (rng/rng-state-outcome st-p3))))
+         ((st-p4 rng/RngState) (rng/rng-state-release st-p3 5 2 1000 4096))
+         (pb3 (res/ok-val (leg2-rng-outcome->res (rng/rng-state-outcome st-p4))))
+         (ent-p (nent/hal-entropy-hw-refill ent0 8 (lambda ((_n i64)) -> (res/Result str str) (res/Ok (cat pb0 pb1 pb2 pb3)))))
+         (d-cands (if (res/ok-p ent-p) (nent/hal-entropy-draw-candidate-ports (res/ok-val ent-p) 4) (res/Err "ERR_STATE")))
+         (dp0 (nent/hal-entropy-draw-ephemeral-port-with-hw ent0 (lambda ((_n i64)) -> (res/Result str str) (res/Ok pb0))))
+         (dp1 (nent/hal-entropy-draw-ephemeral-port-with-hw (car (res/ok-val dp0)) (lambda ((_n i64)) -> (res/Result str str) (res/Ok pb1))))
+         (dp2 (nent/hal-entropy-draw-ephemeral-port-with-hw (car (res/ok-val dp1)) (lambda ((_n i64)) -> (res/Result str str) (res/Ok pb2))))
+         (dp3 (nent/hal-entropy-draw-ephemeral-port-with-hw (car (res/ok-val dp2)) (lambda ((_n i64)) -> (res/Result str str) (res/Ok pb3))))
+         (hw-ports (list (cdr (res/ok-val dp0)) (cdr (res/ok-val dp1)) (cdr (res/ok-val dp2)) (cdr (res/ok-val dp3))))
+         (exp-ports (list (leg2-bytes->port pb0) (leg2-bytes->port pb1)
+                          (leg2-bytes->port pb2) (leg2-bytes->port pb3)))
+         ;; Quota overflow negative (64 > 60 cap).
+         ((st-lim rng/RngState) (rng/rng-state-release st-p4 5 64 1000 60))
          (out-lim (leg2-rng-outcome->res (rng/rng-state-outcome st-lim)))
          (d-lim (nent/hal-entropy-draw-with-hw ent0 64 (lambda ((_n i64)) -> (res/Result str str) out-lim)))
          ;; Exhaust remaining pool -> next draw fails closed with ERR_STATE.
          (d-drain (if (res/ok-p d-port) (nent/hal-entropy-draw-bytes (car (res/ok-val d-port)) 14) (res/Err "ERR_STATE")))
          (d-exhaust (if (res/ok-p d-drain) (nent/hal-entropy-draw-bytes (car (res/ok-val d-drain)) 1) (res/Err "ERR_STATE")))
-         ;; Fault-injected / disabled / unhealthy os_rng / quarantined os_rng all fail closed with ERR_STATE.
+         ;; Unhealthy negative (from st-lim) AND separate clean quarantine negative (from fresh healthy seeded state)!
          ((st-bad rng/RngState) (rng/rng-state-mark-unhealthy st-lim 1))
          ((st-bad2 rng/RngState) (rng/rng-state-release st-bad 5 16 1000 4096))
          (out-bad (leg2-rng-outcome->res (rng/rng-state-outcome st-bad2)))
          (d-unhealthy (nent/hal-entropy-draw-with-hw ent0 16 (lambda ((_n i64)) -> (res/Result str str) out-bad)))
-         ((st-q rng/RngState) (rng/rng-state-set-quarantined st-bad2 t))
+         ((st-q0 rng/RngState) (leg2-make-seeded-rng))
+         ((st-q rng/RngState) (rng/rng-state-set-quarantined st-q0 t))
          ((st-q2 rng/RngState) (rng/rng-state-release st-q 5 16 1000 4096))
          (out-q (leg2-rng-outcome->res (rng/rng-state-outcome st-q2)))
+         (d-quar (nent/hal-entropy-draw-with-hw ent0 16 (lambda ((_n i64)) -> (res/Result str str) out-q)))
          (d-fault (nent/hal-entropy-draw-bytes (nent/hal-entropy-inject-fault (res/ok-val ent-ref)) 4))
          (d-dis (nent/hal-entropy-draw-bytes (nent/hal-entropy-disabled) 4)))
     (list
       (ck "os_rng->entropy_hal: unseeded os_rng fails closed with ERR_STATE"
           (and (res/err-p out-unseeded) (res/err-p draw-unseeded) (equal (res/err-err draw-unseeded) "ERR_STATE")))
-      (ck "os_rng->entropy_hal: seeded os_rng refills HalEntropyState and serves 16B + ephemeral port"
-          (and (res/ok-p r-pool) (res/ok-p ent-ref) (res/ok-p d-bytes)
-               (fx= (len (cdr (res/ok-val d-bytes))) 16) (res/ok-p d-port)
-               (fx>= (cdr (res/ok-val d-port)) 49152) (fx<= (cdr (res/ok-val d-port)) 65535)))
-      (ck "os_rng->entropy_hal: hal-entropy-draw-with-hw delivers live 16B and bumps draw count"
-          (and (res/ok-p d-hw) (fx= (len (cdr (res/ok-val d-hw))) 16)
+      (ck "os_rng->entropy_hal: seeded os_rng refills pool with exact non-zero byte parity for 16B + port + drain"
+          (and (not (equal pool-bs (repeat-byte 0 32))) (res/ok-p ent-ref) (res/ok-p d-bytes)
+               (equal (cdr (res/ok-val d-bytes)) (sub pool-bs 0 16))
+               (res/ok-p d-port) (fx= (cdr (res/ok-val d-port)) (leg2-bytes->port (sub pool-bs 16 18)))
+               (res/ok-p d-drain) (equal (cdr (res/ok-val d-drain)) (sub pool-bs 18 32))))
+      (ck "os_rng->entropy_hal: draw-with-hw delivers exact non-zero live os_rng bytes and bumps draw count"
+          (and (not (equal live-bs (repeat-byte 0 16))) (not (equal live-bs (sub pool-bs 0 16)))
+               (res/ok-p d-hw) (equal (cdr (res/ok-val d-hw)) live-bs)
                (fx= (nent/halentropystate-draws (car (res/ok-val d-hw))) 1)))
-      (ck "os_rng->entropy_hal: draw-candidate-ports-with-hw returns 4 ephemeral ports from live os_rng"
-          (and (res/ok-p d-cands) (fx= (length (cdr (res/ok-val d-cands))) 4)))
+      (ck "os_rng->entropy_hal: candidate-port draws advance os_rng across 4 distinct draws with exact ports"
+          (and (not (equal pb0 pb1)) (not (equal pb1 pb2)) (not (equal pb2 pb3)) (not (equal pb0 pb3))
+               (res/ok-p d-cands) (equal (cdr (res/ok-val d-cands)) exp-ports)
+               (equal hw-ports exp-ports)))
       (ck "os_rng->entropy_hal: os_rng quota overflow fails closed in entropy_hal with ERR_STATE"
           (and (res/err-p out-lim) (res/err-p d-lim) (equal (res/err-err d-lim) "ERR_STATE")))
       (ck "os_rng->entropy_hal: exhausted pool fails closed with ERR_STATE"
           (and (res/ok-p d-drain) (res/err-p d-exhaust) (equal (res/err-err d-exhaust) "ERR_STATE")))
-      (ck "os_rng->entropy_hal: unhealthy & quarantined os_rng fail closed with ERR_STATE"
+      (ck "os_rng->entropy_hal: unhealthy os_rng AND clean quarantined os_rng both fail closed with ERR_STATE"
           (and (res/err-p out-bad) (res/err-p d-unhealthy) (equal (res/err-err d-unhealthy) "ERR_STATE")
-               (res/err-p out-q)))
+               (res/err-p out-q) (res/err-p d-quar) (equal (res/err-err d-quar) "ERR_STATE")))
       (ck "os_rng->entropy_hal: fault-injected and disabled states fail closed with ERR_STATE"
           (and (res/err-p d-fault) (equal (res/err-err d-fault) "ERR_STATE")
                (res/err-p d-dis) (equal (res/err-err d-dis) "ERR_STATE"))))))
@@ -574,14 +733,29 @@
       (map) (map) (map) (map) (map) (map) (map)
       (put (map) 1 is) (map) 0 0 0 0 0 nil t 0)))
 
-;; Leg 2b: Joint LinkBackend qualification, L2/L3 RX/TX K12 flow, fault-join dual-order release, and teardown.
+;; Collect SimNic loan buffer IDs whose state equals target-st (in ascending/reversed order).
+(def- leg2-loan-ids-with-state ((ls (list sim/SimNicLoan)) (target-st i64) (acc (list i64))) -> (list i64)
+  (cond ((null ls) acc)
+        ((fx= (sim/simnicloan-state (car ls)) target-st)
+         (leg2-loan-ids-with-state (cdr ls) target-st (cons (sim/simnicloan-buf-id (car ls)) acc)))
+        (t (leg2-loan-ids-with-state (cdr ls) target-st acc))))
+
+;; Derive a virtio TeardownAck directly from SimNic fault-join/quarantine results (fenced loans vs lost loans).
+(def- leg2-sim-nics->teardown-ack ((nic-fenced sim/SimNic) (nic-lost sim/SimNic) (rel-ok bool)) -> nvirt/TeardownAck
+  (let* ((f-rx (cons 0 (leg2-loan-ids-with-state (sim/simnic-loans nic-fenced) (sim/CREDIT-FENCED) nil)))
+         (l-rx (leg2-loan-ids-with-state (sim/simnic-loans nic-lost) (sim/CREDIT-LOST) nil)))
+    (nvirt/make-teardownack t t t rel-ok rel-ok rel-ok rel-ok f-rx l-rx (list 0 1 2 3) nil nil nil)))
+
+;; Leg 2b: Joint LinkBackend qualification, L2/L3 RX/TX K12 handoff, fault-join release, and broker quarantine.
 (def- test-leg2-link-backend () -> (list (pair str bool))
   (let* ((qual (sim/sim-nic-make-default-qual))
          (nic0 (sim/sim-nic-bring-up "T2" (res/Some qual) 1 10 1 100))
-         ;; Negative 1: unqualified backend stays down and refuses credit acquisition.
+         ;; Negative 1: unqualified (None) AND wrong-layout (rx-prefix=12) backends stay down & refuse credits!
          (nic-unq (sim/sim-nic-bring-up "T2" (res/None) 1 10 1 100))
          (cr-unq (sim/sim-link-post-credit-acquire nic-unq 1 0 0 1 100))
-         ;; Wire qualified HAL LinkBackend into os_net_l2l3 + os_net_virtio + os_net_core.
+         (bad-qual (ht/make-linkqual 12 (ht/LINK-RX-SPAN)
+                     (fxor (ht/LINK-QUAL-OVERSIZE-DROP) (ht/LINK-QUAL-COMPLETION-AFTER-EMISSION)) 0))
+         (nic-badq (sim/sim-nic-bring-up "T2" (res/Some bad-qual) 1 10 1 100))
          (my-mac (sim/sim-link-hw-addr nic0))
          (peer-mac (cat (bytes-byte 2) (bytes-byte 17) (bytes-byte 34) (bytes-byte 51) (bytes-byte 68) (bytes-byte 99)))
          (my-ip (cat (bytes-byte 10) (bytes-byte 0) (bytes-byte 2) (bytes-byte 15)))
@@ -590,73 +764,92 @@
          (st (leg2-make-broker my-ip))
          (drv0 (nvirt/hal-state-new 1 1 4 4 65536 131072 nil t))
          (drv1 (nvirt/virtio-post-all-rx st drv0))
-         ;; Build a real bare Ethernet+IPv4+UDP frame (rx-prefix=0, <= 1514 B) and deliver RX.
+         ;; RX handoff: drive SimNic RX descriptor values (ifc-epoch, buf-id, gen, len) directly into virtio-complete-rx!
          (udp-fr (res/ok-val (l2/l2l3-udp-build-eth-frame my-mac peer-mac peer-ip my-ip 53000 8080 1 "hello-hal" 1500)))
          (rx0-gen (nvirt/dmabufentry-gen (get (nvirt/virtiodriverstate-rx-bufs drv1) 0)))
          (rx1-gen (nvirt/dmabufentry-gen (get (nvirt/virtiodriverstate-rx-bufs drv1) 1)))
          (sim-rx (sim/sim-link-rx-frame nic0 0 rx0-gen (len udp-fr)))
-         (rx-comp (nvirt/virtio-complete-rx st drv1 facts 1 0 rx0-gen (len udp-fr) udp-fr))
+         (rxv (sim/simlinkres-val sim-rx))
+         (rx-comp (nvirt/virtio-complete-rx st drv1 facts (at rxv 0) (at rxv 1) (at rxv 2) (at rxv 3) udp-fr))
          (eth-ok (l2/l2l3-eth-parse (nvirt/virtiodriverstate-private-rx-copy (nvirt/virtiorxcompresult-drv rx-comp)) facts))
          (ip-ok (if (res/ok-p eth-ok) (l2/l2l3-ipv4-parse (l2/ethframe-payload (res/ok-val eth-ok)) facts) (res/Err "no-eth")))
          (u-ok (if (res/ok-p ip-ok) (l2/l2l3-udp-parse (res/ok-val ip-ok) 1500) (res/Err "no-ip")))
-         ;; TX path: post TX via virtio-post-tx + acquire credit + tx-frame + complete TX.
+         ;; TX handoff: drive SimNic TX completion descriptor (ifc-epoch, buf-id, gen, len) directly into virtio-complete-tx!
          (tx-fr (res/ok-val (l2/l2l3-udp-build-eth-frame peer-mac my-mac my-ip peer-ip 8080 53000 2 "ack-hal" 1500)))
          (tx-post (nvirt/virtio-post-tx st (nvirt/virtiorxcompresult-drv rx-comp) 1 0 tx-fr 0 nil))
          (tx0-gen (nvirt/dmabufentry-gen (get (nvirt/virtiodriverstate-tx-bufs (nvirt/virtiopostresult-drv tx-post)) 0)))
          (cr-tx (sim/sim-link-post-credit-acquire (sim/simlinkres-nic sim-rx) 1 1 0 tx0-gen 100))
-         (tx-cid (at (sim/simlinkres-val cr-tx) 0))
-         (sim-tx (sim/sim-link-tx-frame (sim/simlinkres-nic cr-tx) tx-cid 1 0 tx0-gen 131072 (len tx-fr)))
-         (tx-comp (nvirt/virtio-complete-tx (nvirt/virtiopostresult-drv tx-post) facts 1 0 tx0-gen (len tx-fr)))
-         ;; Negative 2: pre-DMA oversize RX frame (1515 B > 1514 B) dropped by LinkBackend AND ring-faulted in virtio!
+         (sim-tx (sim/sim-link-tx-frame (sim/simlinkres-nic cr-tx) (at (sim/simlinkres-val cr-tx) 0) 1 0 tx0-gen 131072 (len tx-fr)))
+         (txv (sim/simlinkres-val sim-tx))
+         (tx-comp (nvirt/virtio-complete-tx (nvirt/virtiopostresult-drv tx-post) facts (at txv 0) (at txv 1) (at txv 2) (at txv 3)))
+         ;; Negative 2a: Pre-DMA oversize 1515B dropped by SimNic with ERR_LIMIT & empty descriptor (never delivered)!
          (sim-ov (sim/sim-link-rx-frame (sim/simlinkres-nic sim-tx) 1 rx1-gen 1515))
-         (rx-ov (nvirt/virtio-complete-rx st (nvirt/virtiotxcompresult-drv tx-comp) facts 1 1 rx1-gen 1515 (repeat-byte 65 1515)))
-         ;; Fault-join release order: BOTH CPU-alias-first (order=0) and IOMMU-first (order=1) release backing;
-         ;; timeout (premature page release) keeps backing-released = nil!
+         ;; Negative 2b (separate): Hostile malformed 1515B completion injected into virtio triggers ring_violation!
+         (rx-mal (nvirt/virtio-complete-rx st (nvirt/virtiotxcompresult-drv tx-comp) facts 1 1 rx1-gen 1515 (repeat-byte 65 1515)))
+         ;; Fault-join release order: BOTH alias-first (0) and IOMMU-first (1) release; timeout keeps backing pinned!
          (nic-o0 (sim/sim-nic-revoke-slot (sim/sim-nic-bring-up "T2" (res/Some qual) 1 10 1 100) 0))
          (nic-o1 (sim/sim-nic-revoke-slot (sim/sim-nic-bring-up "T2" (res/Some qual) 1 10 1 100) 1))
          (nic-to (sim/sim-nic-revoke-slot-timeout (sim/sim-nic-bring-up "T2" (res/Some qual) 1 10 1 100) 0))
-         ;; K12 fault teardown via os_net_virtio: lost buffer 2 is NEVER reusable (virtio-buf-reusable-p = nil).
-         (ifc0 (nifc/net-ifc-lifecycle-new 1 1 t))
-         (tbl0 (nifc/net-tuple-table-new 1))
-         (ack (nvirt/make-teardownack t t t t t t t (list 0 1 3) (list 2) (list 0 1 2 3) nil nil nil))
-         (td (nvirt/virtio-fault-teardown st ifc0 tbl0 (nvirt/virtiorxcompresult-drv rx-ov) ack nil nil))
-         (td-rxm (nvirt/virtiodriverstate-rx-bufs (nvirt/teardownresult-drv td))))
+         ;; Derive TeardownAck directly from SimNic quarantine-race + alias-shootdown loan states (fenced {1,3}, lost {2})!
+         (nf0 (sim/simlinkres-nic (sim/sim-nic-lend-buf (sim/simlinkres-nic (sim/sim-nic-lend-buf
+                (sim/sim-nic-bring-up "T2" (res/Some qual) 1 10 1 100) 1 100 1)) 1 100 3)))
+         (nf-fin (sim/simlinkres-nic (sim/sim-nic-ack-alias-shootdown (sim/simlinkres-nic (sim/sim-nic-quarantine-race nf0 t)))))
+         (nl0 (sim/simlinkres-nic (sim/sim-nic-lend-buf (sim/sim-nic-bring-up "T2" (res/Some qual) 1 10 1 100) 1 100 2)))
+         (nl-fin (sim/simlinkres-nic (sim/sim-nic-quarantine-race nl0 nil)))
+         (ack (leg2-sim-nics->teardown-ack nf-fin nl-fin
+                (and (sim/simnic-backing-released (sim/simlinkres-nic nic-o0))
+                     (sim/simnic-backing-released (sim/simlinkres-nic nic-o1)))))
+         (td (nvirt/virtio-fault-teardown st (nifc/net-ifc-lifecycle-new 1 1 t) (nifc/net-tuple-table-new 1)
+                                          (nvirt/virtiorxcompresult-drv rx-mal) ack nil nil))
+         (td-rxm (nvirt/virtiodriverstate-rx-bufs (nvirt/teardownresult-drv td)))
+         ;; Directly exercise os_net_core quarantine latch/finalize on fatal NIC ring fault!
+         (ql (ncore/net-quarantine-latch st "nic-ring-violation"))
+         (st-q (ncore/net-quarantine-finalize (ncs/netquarlatchresult-state ql) ql)))
     (list
-      (ck "linkbackend: unqualified backend stays down and refuses post-credit-acquire"
+      (ck "linkbackend: unqualified (None) and wrong-layout (rx-prefix=12) backends stay down and refuse credits"
           (and (not (sim/simnic-up nic-unq)) (not (sim/simlinkres-ok cr-unq))
-               (equal (sim/simlinkres-code cr-unq) "ERR_STALE")))
-      (ck "linkbackend: qualified HAL backend exposes rx-prefix=0, rx-span=1514 and comes up"
-          (and (sim/simnic-up nic0) (fx= (l2/linkfacts-rx-prefix facts) 0) (fx= (l2/linkfacts-rx-span facts) 1514)))
-      (ck "linkbackend+l2l3: bare Ethernet+IPv4+UDP frame completes RX and parses payload intact"
+               (equal (sim/simlinkres-code cr-unq) "ERR_STALE")
+               (not (ht/link-qualified-p bad-qual)) (not (sim/simnic-up nic-badq))))
+      (ck "linkbackend: qualified HAL backend LinkQual matches l2l3 LinkFacts (rx-prefix=0, rx-span=1514)"
+          (and (sim/simnic-up nic0) (fx= (ht/linkqual-rx-prefix qual) 0) (fx= (ht/linkqual-rx-span qual) 1514)
+               (fx= (l2/linkfacts-rx-prefix facts) (ht/linkqual-rx-prefix qual))
+               (fx= (l2/linkfacts-rx-span facts) (ht/linkqual-rx-span qual))))
+      (ck "linkbackend+l2l3: SimNic RX descriptor hands off to virtio-complete-rx and parses UDP payload intact"
           (and (sim/simlinkres-ok sim-rx) (equal (nvirt/virtiorxcompresult-kind rx-comp) "frame")
                (res/ok-p u-ok) (equal (l2/udpdatagram-payload (res/ok-val u-ok)) "hello-hal")))
-      (ck "linkbackend+virtio: TX post, credit handoff, emission, and K12 completion succeed"
+      (ck "linkbackend+virtio: TX post, credit handoff, SimNic TX descriptor handoff, and K12 completion succeed"
           (and (nvirt/virtiopostresult-ok tx-post) (sim/simlinkres-ok cr-tx)
                (sim/simlinkres-ok sim-tx) (equal (nvirt/virtiotxcompresult-kind tx-comp) "ok")))
-      (ck "linkbackend+virtio: pre-DMA oversize 1515B dropped by NIC and triggers ring_violation in virtio"
-          (and (not (sim/simlinkres-ok sim-ov))
+      (ck "linkbackend: pre-DMA oversize 1515B dropped with ERR_LIMIT and zero delivery descriptor"
+          (and (not (sim/simlinkres-ok sim-ov)) (equal (sim/simlinkres-code sim-ov) "ERR_LIMIT")
+               (fx= (len (sim/simlinkres-val sim-ov)) 0)
                (fx= (sim/simnic-rx-dropped-oversize (sim/simlinkres-nic sim-ov)) 1)
-               (equal (nvirt/virtiorxcompresult-kind rx-ov) "ring_violation")
-               (nvirt/virtiorxcompresult-ring-fault rx-ov)))
+               (fx= (sim/simnic-rx-delivered (sim/simlinkres-nic sim-ov)) 1)))
+      (ck "virtio+net_core: hostile malformed 1515B completion triggers ring_violation and broker quarantine"
+          (and (equal (nvirt/virtiorxcompresult-kind rx-mal) "ring_violation")
+               (nvirt/virtiorxcompresult-ring-fault rx-mal)
+               (not (ncore/net-quarantined-p st)) (ncore/net-quarantined-p st-q)))
       (ck "linkbackend: fault-join releases backing in BOTH alias-first (0) and IOMMU-first (1) orders"
           (and (sim/simlinkres-ok nic-o0) (sim/simnic-backing-released (sim/simlinkres-nic nic-o0))
                (sim/simlinkres-ok nic-o1) (sim/simnic-backing-released (sim/simlinkres-nic nic-o1))))
       (ck "linkbackend: premature page release blocked on fault-join timeout (backing-released=nil)"
           (and (sim/simlinkres-ok nic-to) (not (sim/simnic-backing-released (sim/simlinkres-nic nic-to)))
                (fx= (at (sim/simlinkres-val nic-to) 0) 0)))
-      (ck "linkbackend+virtio: K12 teardown marks fenced buf reusable and lost buf 2 permanently non-reusable"
+      (ck "linkbackend+virtio: SimNic-derived TeardownAck marks fenced buf reusable and lost buf 2 non-reusable"
           (and (nvirt/teardownresult-ok td)
-               (nvirt/virtio-buf-reusable-p (get td-rxm 0))
+               (nvirt/virtio-buf-reusable-p (get td-rxm 1))
                (not (nvirt/virtio-buf-reusable-p (get td-rxm 2))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; LEG 3: Joint Root-of-Trust & Stage-1 Boot Keystore
 ;; ---------------------------------------------------------------------------
 
-;; In-process TCG TPM 2.0 core responder behind both TIS FIFO and CRB MMIO bus models.
+;; In-process stateful TCG TPM 2.0 core responder behind both TIS FIFO and CRB MMIO bus models.
+;; Tracks loaded sessions, session keys, session nonceTPM, per-session policy flags, PCR 12, and NV counters.
 (struct IntTpmCore
   (rng-ctr i64) (sessions (list i64)) (next-sess i64) (pcr12 str) (seed32 str)
   (nv-ctrs (map i64 i64)) (nv-names (map i64 str)) (sess-keys (map i64 str))
+  (sess-nt (map i64 str)) (sess-pol (map i64 i64))
   (s-vendor str) (s-rec str) (bind-auth str) (ev-size i64))
 
 ;; Initialize IntTpmCore with one stale session, zero PCR 12, 32-byte sealed seed, and NV counter 1.
@@ -666,7 +859,7 @@
          (n-svn (tw/tpm-inv-pinned-name h-svn ev-sz)))
     (make-inttpmcore 1 (list 33554432) 33554433 (repeat-byte 0 32) seed32
                      (put (map) h-svn 100) (put (map) h-svn n-svn)
-                     (map) s-vendor s-rec bind-auth ev-sz)))
+                     (map) (map) (map) s-vendor s-rec bind-auth ev-sz)))
 
 ;; Build a TPM2 response frame with tag, rc, and payload.
 (def- leg3-tpm-rsp ((tag i64) (rc i64) (body str)) -> str
@@ -682,19 +875,27 @@
 (def- enc-u32-list ((xs (list i64)) (acc (list str))) -> str
   (if (null xs) (string-join (reverse acc) "") (enc-u32-list (cdr xs) (cons (tw/tpm-u32 (car xs)) acc))))
 
-;; Helper: clone IntTpmCore updating rng-ctr, sessions, next-sess, pcr12, nv-ctrs, and sess-keys.
+;; Helper: clone IntTpmCore updating dynamic state maps and counters.
 (def- leg3-core-upd ((core IntTpmCore) (rc i64) (sess (list i64)) (ns i64) (p12 str)
-                     (nv (map i64 i64)) (sk (map i64 str))) -> IntTpmCore
-  (make-inttpmcore rc sess ns p12 (inttpmcore-seed32 core) nv (inttpmcore-nv-names core) sk
+                     (nv (map i64 i64)) (sk (map i64 str)) (snt (map i64 str)) (spol (map i64 i64))) -> IntTpmCore
+  (make-inttpmcore rc sess ns p12 (inttpmcore-seed32 core) nv (inttpmcore-nv-names core) sk snt spol
                    (inttpmcore-s-vendor core) (inttpmcore-s-rec core) (inttpmcore-bind-auth core)
                    (inttpmcore-ev-size core)))
 
+;; Parse a single TPM2 command authorization entry at offset off -> (vec sh nc attrs got-dig).
+(def- leg3-parse-auth ((cmd str) (off i64)) -> (vec any)
+  (let* ((sh (tw/tpm-rd-u32 cmd off))
+         (nc-p (tw/tpm-rd-2b cmd (fx+ off 4)))
+         (attrs (byte cmd (cdr nc-p)))
+         (dig-p (tw/tpm-rd-2b cmd (fx+ (cdr nc-p) 1))))
+    (vec sh (car nc-p) attrs (car dig-p))))
+
 ;; Build a single-session TPM_ST_SESSIONS response with real TCG Part 1 response HMAC.
-(def- leg3-sess-rsp ((core IntTpmCore) (cc i64) (sh i64) (nc str) (auth-val str) (params str)) -> str
+(def- leg3-sess-rsp ((core IntTpmCore) (cc i64) (sh i64) (nc str) (aval str) (params str)) -> str
   (let* ((skey (get-or (inttpmcore-sess-keys core) sh ""))
          (nt (sha256 (cat "TPM-RNT:" (str sh) ":" (str cc))))
          (rph (tw/tpm-rp-hash (tw/TPM-RC-SUCCESS) cc params))
-         (hm (tw/tpm-rsp-hmac skey auth-val rph nt nc 0))
+         (hm (tw/tpm-rsp-hmac skey aval rph nt nc 0))
          (body (cat (tw/tpm-u32 (len params)) params (tw/tpm-2b nt) (bytes-byte 0) (tw/tpm-2b hm))))
     (leg3-tpm-rsp (tw/TPM-ST-SESSIONS) (tw/TPM-RC-SUCCESS) body)))
 
@@ -704,6 +905,92 @@
     (string-join (reverse acc) "")
     (leg3-prop-pairs (fx+ prop 1) (fx- n 1) (cons (cat (tw/tpm-u32 prop) (tw/tpm-u32 0)) acc))))
 
+;; Dispatch stateful policy and Unseal commands enforcing PolicyPCR/PolicyCommandCode/PolicySecret/PolicyAuthValue.
+(def- leg3-tpm-exec-policy ((core IntTpmCore) (cc i64) (cmd str)) -> (pair IntTpmCore str)
+  (cond
+    ((fx= cc (tw/TPM-CC-POLICY-PCR))
+     (let* ((sh (tw/tpm-rd-u32 cmd 10))
+            (sp1 (put (inttpmcore-sess-pol core) sh (fxor (get-or (inttpmcore-sess-pol core) sh 0) 1))))
+       (cons (leg3-core-upd core (inttpmcore-rng-ctr core) (inttpmcore-sessions core) (inttpmcore-next-sess core)
+                            (inttpmcore-pcr12 core) (inttpmcore-nv-ctrs core) (inttpmcore-sess-keys core)
+                            (inttpmcore-sess-nt core) sp1)
+             (leg3-tpm-rsp (tw/TPM-ST-NO-SESSIONS) (tw/TPM-RC-SUCCESS) ""))))
+    ((fx= cc (tw/TPM-CC-POLICY-AUTHVALUE))
+     (let* ((sh (tw/tpm-rd-u32 cmd 10))
+            (sp1 (put (inttpmcore-sess-pol core) sh (fxor (get-or (inttpmcore-sess-pol core) sh 0) 8))))
+       (cons (leg3-core-upd core (inttpmcore-rng-ctr core) (inttpmcore-sessions core) (inttpmcore-next-sess core)
+                            (inttpmcore-pcr12 core) (inttpmcore-nv-ctrs core) (inttpmcore-sess-keys core)
+                            (inttpmcore-sess-nt core) sp1)
+             (leg3-tpm-rsp (tw/TPM-ST-NO-SESSIONS) (tw/TPM-RC-SUCCESS) ""))))
+    ((fx= cc (tw/TPM-CC-POLICY-COMMANDCODE))
+     (let* ((sh (tw/tpm-rd-u32 cmd 10))
+            (tcc (tw/tpm-rd-u32 cmd 14))
+            (bit (cond ((fx= tcc (tw/TPM-CC-UNSEAL)) 2) ((fx= tcc (tw/TPM-CC-NV-INCREMENT)) 4) (t 0)))
+            (sp1 (put (inttpmcore-sess-pol core) sh (fxor (get-or (inttpmcore-sess-pol core) sh 0) bit))))
+       (cons (leg3-core-upd core (inttpmcore-rng-ctr core) (inttpmcore-sessions core) (inttpmcore-next-sess core)
+                            (inttpmcore-pcr12 core) (inttpmcore-nv-ctrs core) (inttpmcore-sess-keys core)
+                            (inttpmcore-sess-nt core) sp1)
+             (leg3-tpm-rsp (tw/TPM-ST-NO-SESSIONS) (tw/TPM-RC-SUCCESS) ""))))
+    ((fx= cc (tw/TPM-CC-POLICY-OR))
+     (cons core (leg3-tpm-rsp (tw/TPM-ST-NO-SESSIONS) (tw/TPM-RC-SUCCESS) "")))
+    ((fx= cc (tw/TPM-CC-POLICY-SECRET))
+     (let* ((ah (tw/tpm-rd-u32 cmd 10)) (psh (tw/tpm-rd-u32 cmd 14)) (asz (tw/tpm-rd-u32 cmd 18))
+            (aa (leg3-parse-auth cmd 22)) (ash (at aa 0)) (anc (at aa 1)) (attrs (at aa 2)) (got-dig (at aa 3))
+            (ps-params (sub cmd (fx+ 22 asz) (len cmd)))
+            (av-name (tw/tpm-inv-pinned-name ah (inttpmcore-ev-size core)))
+            (ps-cph (tw/tpm-cp-hash cc (cat av-name (tw/tpm-u32 psh)) ps-params))
+            (ant (get-or (inttpmcore-sess-nt core) ash ""))
+            (exp-dig (tw/tpm-cmd-hmac "" (inttpmcore-s-vendor core) ps-cph anc ant attrs)))
+       (if (not (equal got-dig exp-dig))
+         (cons core (leg3-tpm-rsp (tw/TPM-ST-NO-SESSIONS) 2466 ""))
+         (let* ((sp1 (put (inttpmcore-sess-pol core) psh (fxor (get-or (inttpmcore-sess-pol core) psh 0) 16)))
+                (core1 (leg3-core-upd core (inttpmcore-rng-ctr core) (inttpmcore-sessions core)
+                                      (inttpmcore-next-sess core) (inttpmcore-pcr12 core) (inttpmcore-nv-ctrs core)
+                                      (inttpmcore-sess-keys core) (inttpmcore-sess-nt core) sp1))
+                (ps (cat (tw/tpm-2b "") (tw/tpm-u16 (tw/TPM-ST-AUTH-SECRET)) (tw/tpm-u32 (tw/TPM-RH-NULL)) (tw/tpm-2b ""))))
+           (cons core1 (leg3-sess-rsp core1 cc ash anc (inttpmcore-s-vendor core1) ps))))))
+    ((fx= cc (tw/TPM-CC-UNSEAL))
+     (let* ((sh (tw/tpm-rd-u32 cmd 18))
+            (pf (get-or (inttpmcore-sess-pol core) sh 0))
+            (p12-open (equal (inttpmcore-pcr12 core) (repeat-byte 0 32))))
+       (if (or (not p12-open) (not (fx= (fxand pf 3) 3)))
+         (cons core (leg3-tpm-rsp (tw/TPM-ST-NO-SESSIONS) 2461 ""))
+         (let* ((p2b (tw/tpm-2b (inttpmcore-seed32 core))) (nt (sha256 "TPM-UNSEAL-NT"))
+                (body (cat (tw/tpm-u32 (len p2b)) p2b (tw/tpm-2b nt) (bytes-byte 0) (tw/tpm-2b ""))))
+           (cons core (leg3-tpm-rsp (tw/TPM-ST-SESSIONS) (tw/TPM-RC-SUCCESS) body))))))
+    (t (cons core (leg3-tpm-rsp (tw/TPM-ST-NO-SESSIONS) 323 "")))))
+
+;; Dispatch bound-session NV_Read and policy-authorized NV_Increment verifying TCG Part 1 command HMACs.
+(def- leg3-tpm-exec-nv ((core IntTpmCore) (cc i64) (cmd str)) -> (pair IntTpmCore str)
+  (let* ((nv-h (tw/tpm-rd-u32 cmd 14)) (asz (tw/tpm-rd-u32 cmd 18))
+         (aa (leg3-parse-auth cmd 22)) (sh (at aa 0)) (nc (at aa 1)) (attrs (at aa 2)) (got-dig (at aa 3))
+         (params (sub cmd (fx+ 22 asz) (len cmd)))
+         (nv-name (tw/tpm-inv-pinned-name nv-h (inttpmcore-ev-size core)))
+         (cph (tw/tpm-cp-hash cc (cat nv-name nv-name) params))
+         (skey (get-or (inttpmcore-sess-keys core) sh ""))
+         (snt (get-or (inttpmcore-sess-nt core) sh ""))
+         (exp-dig (tw/tpm-cmd-hmac skey (inttpmcore-s-rec core) cph nc snt attrs))
+         (pf (get-or (inttpmcore-sess-pol core) sh 0)))
+    (cond
+      ((and (fx= cc (tw/TPM-CC-NV-INCREMENT)) (not (fx= (fxand pf 28) 28)))
+       (cons core (leg3-tpm-rsp (tw/TPM-ST-NO-SESSIONS) 2461 "")))
+      ((not (equal got-dig exp-dig))
+       (cons core (leg3-tpm-rsp (tw/TPM-ST-NO-SESSIONS) 2466 "")))
+      ((fx= cc (tw/TPM-CC-NV-READ))
+       (let* ((raw (if (fx= nv-h (tw/TPM-H-CTR-BASE))
+                     (let ((b100 (cat (bytes-byte 100) (repeat-byte 0 7)))) (cat b100 b100 b100 b100 b100))
+                     (let ((val (get-or (inttpmcore-nv-ctrs core) nv-h 0)))
+                       (cat (tw/tpm-u32 (fxshr val 32)) (tw/tpm-u32 (fxand val 4294967295))))))
+              (p2b (tw/tpm-2b raw)))
+         (cons core (leg3-sess-rsp core cc sh nc (inttpmcore-s-rec core) p2b))))
+      (t
+       (let* ((nv-m (put (inttpmcore-nv-ctrs core) nv-h (fx+ (get-or (inttpmcore-nv-ctrs core) nv-h 0) 1)))
+              (core1 (leg3-core-upd core (inttpmcore-rng-ctr core) (inttpmcore-sessions core)
+                                    (inttpmcore-next-sess core) (inttpmcore-pcr12 core) nv-m
+                                    (inttpmcore-sess-keys core) (inttpmcore-sess-nt core)
+                                    (inttpmcore-sess-pol core))))
+         (cons core1 (leg3-sess-rsp core1 cc sh nc (inttpmcore-s-rec core1) "")))))))
+
 ;; Dispatch one TPM2 command buffer against IntTpmCore, returning (pair updated-core response-bytes).
 (def- leg3-tpm-exec ((core IntTpmCore) (cmd str)) -> (pair IntTpmCore str)
   (let* ((cc (tw/tpm-rd-u32 cmd 6)))
@@ -712,29 +999,25 @@
        (let* ((want (tw/tpm-rd-u16 cmd 10)) (n (if (fx> want 32) 32 want))
               (c (inttpmcore-rng-ctr core)) (bs (sub (sha256 (cat "TPM-RNG:" (str c))) 0 n))
               (core1 (leg3-core-upd core (fx+ c 1) (inttpmcore-sessions core) (inttpmcore-next-sess core)
-                                    (inttpmcore-pcr12 core) (inttpmcore-nv-ctrs core) (inttpmcore-sess-keys core))))
+                                    (inttpmcore-pcr12 core) (inttpmcore-nv-ctrs core) (inttpmcore-sess-keys core)
+                                    (inttpmcore-sess-nt core) (inttpmcore-sess-pol core))))
          (cons core1 (leg3-tpm-rsp (tw/TPM-ST-NO-SESSIONS) (tw/TPM-RC-SUCCESS) (tw/tpm-2b bs)))))
       ((fx= cc (tw/TPM-CC-GET-CAPABILITY))
-       (let* ((cap (tw/tpm-rd-u32 cmd 10))
-              (prop (tw/tpm-rd-u32 cmd 14))
+       (let* ((cap (tw/tpm-rd-u32 cmd 10)) (prop (tw/tpm-rd-u32 cmd 14))
               (cnt (if (fx>= (len cmd) 22) (tw/tpm-rd-u32 cmd 18) 1)))
          (if (fx= cap (tw/TPM-CAP-HANDLES))
            (let* ((hi (fxand prop 4278190080))
                   (hs (if (fx= hi (tw/TPM-HT-LOADED-SESSION)) (inttpmcore-sessions core) nil))
                   (body (cat (bytes-byte 0) (tw/tpm-u32 cap) (tw/tpm-u32 (length hs)) (enc-u32-list hs nil))))
              (cons core (leg3-tpm-rsp (tw/TPM-ST-NO-SESSIONS) (tw/TPM-RC-SUCCESS) body)))
-           (let* ((n
-                    (cond
-                      ((fx< cnt 1) 1)
-                      ((fx> cnt 64) 64)
-                      (t cnt)))
+           (let* ((n (cond ((fx< cnt 1) 1) ((fx> cnt 64) 64) (t cnt)))
                   (body (cat (bytes-byte 0) (tw/tpm-u32 cap) (tw/tpm-u32 n) (leg3-prop-pairs prop n nil))))
              (cons core (leg3-tpm-rsp (tw/TPM-ST-NO-SESSIONS) (tw/TPM-RC-SUCCESS) body))))))
       ((fx= cc (tw/TPM-CC-FLUSH-CONTEXT))
        (let* ((h (tw/tpm-rd-u32 cmd 10))
               (core1 (leg3-core-upd core (inttpmcore-rng-ctr core) (remove-i64 (inttpmcore-sessions core) h nil)
-                                    (inttpmcore-next-sess core) (inttpmcore-pcr12 core)
-                                    (inttpmcore-nv-ctrs core) (inttpmcore-sess-keys core))))
+                                    (inttpmcore-next-sess core) (inttpmcore-pcr12 core) (inttpmcore-nv-ctrs core)
+                                    (inttpmcore-sess-keys core) (inttpmcore-sess-nt core) (inttpmcore-sess-pol core))))
          (cons core1 (leg3-tpm-rsp (tw/TPM-ST-NO-SESSIONS) (tw/TPM-RC-SUCCESS) ""))))
       ((fx= cc (tw/TPM-CC-PCR-READ))
        (let ((body (cat (tw/tpm-u32 1) (tw/tpm-u32 1) (tw/tpm-u16 (tw/TPM-ALG-SHA256)) (bytes-byte 3)
@@ -747,7 +1030,7 @@
               (new-p12 (sha256 (cat (inttpmcore-pcr12 core) dig)))
               (core1 (leg3-core-upd core (inttpmcore-rng-ctr core) (inttpmcore-sessions core)
                                     (inttpmcore-next-sess core) new-p12 (inttpmcore-nv-ctrs core)
-                                    (inttpmcore-sess-keys core))))
+                                    (inttpmcore-sess-keys core) (inttpmcore-sess-nt core) (inttpmcore-sess-pol core))))
          (cons core1 (leg3-tpm-rsp (tw/TPM-ST-SESSIONS) (tw/TPM-RC-SUCCESS)
                                    (cat (tw/tpm-u32 0) (tw/tpm-2b "") (bytes-byte 1) (tw/tpm-2b ""))))))
       ((fx= cc (tw/TPM-CC-START-AUTH-SESSION))
@@ -761,39 +1044,21 @@
               (nt (sha256 (cat "TPM-NT:" (str sh))))
               (skey (if (fx= bind-h (tw/TPM-RH-NULL)) "" (tw/tpm-session-key (inttpmcore-bind-auth core) nt nc)))
               (core1 (leg3-core-upd core (inttpmcore-rng-ctr core) (append (inttpmcore-sessions core) (list sh))
-                                    (fx+ (inttpmcore-next-sess core) 1) (inttpmcore-pcr12 core)
-                                    (inttpmcore-nv-ctrs core) (put (inttpmcore-sess-keys core) sh skey))))
+                                    (fx+ (inttpmcore-next-sess core) 1) (inttpmcore-pcr12 core) (inttpmcore-nv-ctrs core)
+                                    (put (inttpmcore-sess-keys core) sh skey)
+                                    (put (inttpmcore-sess-nt core) sh nt)
+                                    (put (inttpmcore-sess-pol core) sh 0))))
          (cons core1 (leg3-tpm-rsp (tw/TPM-ST-NO-SESSIONS) (tw/TPM-RC-SUCCESS) (cat (tw/tpm-u32 sh) (tw/tpm-2b nt))))))
       ((or (fx= cc (tw/TPM-CC-POLICY-PCR)) (fx= cc (tw/TPM-CC-POLICY-COMMANDCODE))
-           (fx= cc (tw/TPM-CC-POLICY-OR)) (fx= cc (tw/TPM-CC-POLICY-AUTHVALUE)))
-       (cons core (leg3-tpm-rsp (tw/TPM-ST-NO-SESSIONS) (tw/TPM-RC-SUCCESS) "")))
-      ((fx= cc (tw/TPM-CC-POLICY-SECRET))
-       (let* ((sh (tw/tpm-rd-u32 cmd 22)) (nc (car (tw/tpm-rd-2b cmd 26)))
-              (ps (cat (tw/tpm-2b "") (tw/tpm-u16 (tw/TPM-ST-AUTH-SECRET)) (tw/tpm-u32 (tw/TPM-RH-NULL)) (tw/tpm-2b ""))))
-         (cons core (leg3-sess-rsp core cc sh nc (inttpmcore-s-vendor core) ps))))
-      ((fx= cc (tw/TPM-CC-UNSEAL))
-       (let* ((p2b (tw/tpm-2b (inttpmcore-seed32 core))) (nt (sha256 "TPM-UNSEAL-NT"))
-              (body (cat (tw/tpm-u32 (len p2b)) p2b (tw/tpm-2b nt) (bytes-byte 0) (tw/tpm-2b ""))))
-         (cons core (leg3-tpm-rsp (tw/TPM-ST-SESSIONS) (tw/TPM-RC-SUCCESS) body))))
-      ((fx= cc (tw/TPM-CC-NV-READ))
-       (let* ((nv-h (tw/tpm-rd-u32 cmd 14)) (sh (tw/tpm-rd-u32 cmd 22)) (nc (car (tw/tpm-rd-2b cmd 26)))
-              (raw (if (fx= nv-h (tw/TPM-H-CTR-BASE))
-                     (let ((b100 (cat (bytes-byte 100) (repeat-byte 0 7)))) (cat b100 b100 b100 b100 b100))
-                     (let ((val (get-or (inttpmcore-nv-ctrs core) nv-h 0)))
-                       (cat (tw/tpm-u32 (fxshr val 32)) (tw/tpm-u32 (fxand val 4294967295))))))
-              (p2b (tw/tpm-2b raw)))
-         (cons core (leg3-sess-rsp core cc sh nc (inttpmcore-s-rec core) p2b))))
-      ((fx= cc (tw/TPM-CC-NV-INCREMENT))
-       (let* ((nv-h (tw/tpm-rd-u32 cmd 14)) (sh (tw/tpm-rd-u32 cmd 22)) (nc (car (tw/tpm-rd-2b cmd 26)))
-              (nv-m (put (inttpmcore-nv-ctrs core) nv-h (fx+ (get-or (inttpmcore-nv-ctrs core) nv-h 0) 1)))
-              (core1 (leg3-core-upd core (inttpmcore-rng-ctr core) (inttpmcore-sessions core)
-                                    (inttpmcore-next-sess core) (inttpmcore-pcr12 core) nv-m
-                                    (inttpmcore-sess-keys core))))
-         (cons core1 (leg3-sess-rsp core1 cc sh nc (inttpmcore-s-rec core1) ""))))
+           (fx= cc (tw/TPM-CC-POLICY-OR)) (fx= cc (tw/TPM-CC-POLICY-AUTHVALUE))
+           (fx= cc (tw/TPM-CC-POLICY-SECRET)) (fx= cc (tw/TPM-CC-UNSEAL)))
+       (leg3-tpm-exec-policy core cc cmd))
+      ((or (fx= cc (tw/TPM-CC-NV-READ)) (fx= cc (tw/TPM-CC-NV-INCREMENT)))
+       (leg3-tpm-exec-nv core cc cmd))
       (t (cons core (leg3-tpm-rsp (tw/TPM-ST-NO-SESSIONS) 323 ""))))))
 
-;; Simulated TIS FIFO MMIO bus wrapping IntTpmCore.
-(struct TisBus (core IntTpmCore) (loc-active bool) (cmd-buf str) (rsp-buf str) (rsp-pos i64) (fault bool))
+;; Simulated TIS FIFO MMIO bus wrapping IntTpmCore with transport send-count tracking.
+(struct TisBus (core IntTpmCore) (loc-active bool) (cmd-buf str) (rsp-buf str) (rsp-pos i64) (fault bool) (send-count i64))
 
 ;; True iff rest contains another MmioWr or MmioRd after the current MmioRd.
 (def- leg3-has-more-mmio-p ((ops (list ht/BusOp))) -> bool
@@ -823,16 +1088,16 @@
                                  ((not (fx= (fxand val (tpm/TIS-ACC-ACTIVE-LOC)) 0))
                                   nil)
                                  (t (tisbus-loc-active b)))))
-                         (make-tisbus (tisbus-core b) act "" "" 0 nil)))
+                         (make-tisbus (tisbus-core b) act "" "" 0 nil (tisbus-send-count b))))
                       ((fx= off (tpm/TIS-STS-0))
                        (if (not (fx= (fxand val (tpm/TIS-STS-GO)) 0))
                          (let ((er (leg3-tpm-exec (tisbus-core b) (tisbus-cmd-buf b))))
-                           (make-tisbus (car er) (tisbus-loc-active b) "" (cdr er) 0 nil))
-                         (make-tisbus (tisbus-core b) (tisbus-loc-active b) "" "" 0 nil)))
+                           (make-tisbus (car er) (tisbus-loc-active b) "" (cdr er) 0 nil (tisbus-send-count b)))
+                         (make-tisbus (tisbus-core b) (tisbus-loc-active b) "" "" 0 nil (tisbus-send-count b))))
                       ((fx= off (tpm/TIS-DATA-FIFO-0))
                        (make-tisbus (tisbus-core b) (tisbus-loc-active b)
                                     (cat (tisbus-cmd-buf b) (bytes-byte (fxand val 255)))
-                                    (tisbus-rsp-buf b) (tisbus-rsp-pos b) nil))
+                                    (tisbus-rsp-buf b) (tisbus-rsp-pos b) nil (tisbus-send-count b)))
                       (t b))))
               (if (null rest) (cons b1 (ht/EvComplete 0 0)) (leg3-tis-exec-ops b1 rest))))
           ((ht/MmioRd _ off _ tag)
@@ -855,7 +1120,7 @@
                       (let* ((pos (tisbus-rsp-pos b))
                              (ch (if (fx< pos (len (tisbus-rsp-buf b))) (byte (tisbus-rsp-buf b) pos) 0))
                              (b1 (make-tisbus (tisbus-core b) (tisbus-loc-active b) (tisbus-cmd-buf b)
-                                              (tisbus-rsp-buf b) (fx+ pos 1) nil)))
+                                              (tisbus-rsp-buf b) (fx+ pos 1) nil (tisbus-send-count b))))
                         (cons b1 (ht/EvRead tag ch 0))))
                      (t (cons b (ht/EvRead tag 0 0))))))
              (if (leg3-has-more-mmio-p rest) (leg3-tis-exec-ops (car res-rd) rest) res-rd)))
@@ -959,15 +1224,22 @@
     ((ht/DevErrReset code _) (ts1/make-tpmtxres bus 2 "" code))
     ((ht/DevErrIndeterminate code _) (ts1/make-tpmtxres bus 3 "" code))))
 
-;; Construct a Stage-1 TpmTransport driving real os_hal_tpm TIS FIFO state machine.
+;; Construct a Stage-1 TpmTransport driving real os_hal_tpm TIS FIFO state machine and counting sends.
+;; On a faulted bus, cancel reports non-idle (nil) AND recovers the underlying bus (fault=nil) so any
+;; post-halt send would visibly increment send-count if halted were not enforced.
 (def- leg3-make-tis-s1-tx () -> ts1/TpmTransport
   (ts1/make-tpmtransport
     (lambda ((b any) (cmd str)) -> ts1/TpmTxRes
-      (let* ((st0 (tpm/tpm-tis-begin 1 cmd 1024 (tpm/TPM-DUR-SHORT-MS)))
-             (r (leg3-run-tis b st0 (ht/EvStart) 4096)))
+      (let* ((b-inc (make-tisbus (tisbus-core b) (tisbus-loc-active b) (tisbus-cmd-buf b)
+                                 (tisbus-rsp-buf b) (tisbus-rsp-pos b) (tisbus-fault b)
+                                 (fx+ (tisbus-send-count b) 1)))
+             (st0 (tpm/tpm-tis-begin 1 cmd 1024 (tpm/TPM-DUR-SHORT-MS)))
+             (r (leg3-run-tis b-inc st0 (ht/EvStart) 4096)))
         (leg3-outcome->s1-tx (car r) (cdr r))))
     (lambda ((b any)) -> (pair any bool)
-      (cons b (not (tisbus-fault b))))))
+      (if (tisbus-fault b)
+        (cons (make-tisbus (tisbus-core b) nil "" "" 0 nil (tisbus-send-count b)) nil)
+        (cons b t)))))
 
 ;; Construct a Stage-1 TpmTransport driving real os_hal_tpm CRB state machine.
 (def- leg3-make-crb-s1-tx ((ex tpm/CrbExtents)) -> ts1/TpmTransport
@@ -989,11 +1261,11 @@
          (ex (res/ok-val (tpm/tpm-crb-pin-extents bounds 128 0 3968 128 0 3968)))
          (crb-tx (leg3-make-crb-s1-tx ex))
          ;; 1. TIS FIFO: GetRandom(32) + FlushAllSessions (sweeping stale 0x02000000 session).
-         (s1-tis0 (ts1/tpm-s1-init (make-tisbus core0 nil "" "" 0 nil)))
+         (s1-tis0 (ts1/tpm-s1-init (make-tisbus core0 nil "" "" 0 nil 0)))
          (r-rnd-tis (ts1/tpm-s1-get-random tis-tx s1-tis0 32))
          (r-fl-tis (ts1/tpm-s1-flush-all-sessions tis-tx (ts1/tpms1res-state r-rnd-tis)))
          (core-after-fl (tisbus-core (ts1/tpms1state-tx-state (ts1/tpms1res-state r-fl-tis))))
-         ;; 2. CRB: GetRandom(32) + Unseal seed + immediate PCR 12 close!
+         ;; 2. CRB: GetRandom(32) + stateful policy Unseal + immediate PCR 12 close!
          (s1-crb0 (ts1/tpm-s1-init (make-crbbus core0 nil nil "" "" nil)))
          (r-rnd-crb (ts1/tpm-s1-get-random crb-tx s1-crb0 32))
          (p2 (sha256 "pcr2")) (p4 (sha256 "pcr4")) (p7 (sha256 "pcr7"))
@@ -1002,10 +1274,18 @@
          (core-after-uns (crbbus-core (ts1/tpms1state-tx-state (ts1/tpms1res-state r-uns))))
          ;; Negative: re-unsealing after PCR 12 is closed MUST fail closed with ERR_STATE!
          (r-uns2 (ts1/tpm-s1-unseal-seed crb-tx (ts1/tpms1res-state r-uns) p2 p4 p7 cdig))
-         ;; 3. Negative: non-idle transport fault latches halt and blocks subsequent Stage-1 calls!
-         (s1-bad0 (ts1/tpm-s1-init (make-tisbus core0 nil "" "" 0 t)))
+         ;; Negative (Sol H3): direct Unseal without PolicyPCR+PolicyCommandCode fails with TPM_RC_POLICY_FAIL (2461)!
+         (sa-pol (leg3-tpm-exec core0 (tw/tpm-cmd-start-auth-session (tw/TPM-RH-NULL) (repeat-byte 7 32) (tw/TPM-SE-POLICY))))
+         (bad-sh (tw/tpm-rd-u32 (cdr sa-pol) 10))
+         (uns-nopol (leg3-tpm-exec (car sa-pol) (tw/tpm-cmd-unseal (tw/TPM-H-SEED) (tw/tpm-auth-entry bad-sh (repeat-byte 7 32) 0 ""))))
+         ;; 3. Negative (Sol H3): non-idle transport fault latches halt, underlying bus recovers (fault=nil),
+         ;; and subsequent Stage-1 call sends ZERO frames (send-count stays 1) and returns ERR_DEV_FAULT!
+         (s1-bad0 (ts1/tpm-s1-init (make-tisbus core0 nil "" "" 0 t 0)))
          (r-fault (ts1/tpm-s1-get-random tis-tx s1-bad0 16))
-         (r-after (ts1/tpm-s1-get-random tis-tx (ts1/tpms1res-state r-fault) 16)))
+         (bus-f (ts1/tpms1state-tx-state (ts1/tpms1res-state r-fault)))
+         (sc-before (tisbus-send-count bus-f))
+         (r-after (ts1/tpm-s1-get-random tis-tx (ts1/tpms1res-state r-fault) 16))
+         (sc-after (tisbus-send-count (ts1/tpms1state-tx-state (ts1/tpms1res-state r-after)))))
     (list
       (ck "tpm_s1+hal_tpm(TIS): GetRandom(32) executes through TIS FIFO MMIO state machine"
           (and (fx= (ts1/tpms1res-status r-rnd-tis) (be/BE-ST-OK)) (fx= (len (ts1/tpms1res-bytes r-rnd-tis)) 32)))
@@ -1013,16 +1293,19 @@
           (and (fx= (ts1/tpms1res-status r-fl-tis) (be/BE-ST-OK)) (null (inttpmcore-sessions core-after-fl))))
       (ck "tpm_s1+hal_tpm(CRB): GetRandom(32) executes through CRB MMIO state machine"
           (and (fx= (ts1/tpms1res-status r-rnd-crb) (be/BE-ST-OK)) (fx= (len (ts1/tpms1res-bytes r-rnd-crb)) 32)))
-      (ck "tpm_s1+hal_tpm(CRB): unseal-seed returns 32B seed AND immediately closes PCR 12"
+      (ck "tpm_s1+hal_tpm(CRB): stateful policy Unseal returns 32B seed AND immediately closes PCR 12"
           (and (fx= (ts1/tpms1res-status r-uns) (be/BE-ST-OK))
                (equal (ts1/tpms1res-bytes r-uns) seed32)
                (not (equal (inttpmcore-pcr12 core-after-uns) (repeat-byte 0 32)))))
-      (ck "tpm_s1+hal_tpm(CRB): second unseal-seed after PCR 12 closure fails closed with ERR_STATE"
+      (ck "tpm_s1+hal_tpm(CRB): second unseal-seed fails closed with ERR_STATE and missing-policy Unseal fails RC=2461"
           (and (fx= (ts1/tpms1res-status r-uns2) (be/BE-ST-CLEAN))
-               (equal (ts1/tpms1res-bytes r-uns2) "")))
-      (ck "tpm_s1+hal_tpm(TIS): transport fault latches non-idle halt and blocks subsequent calls"
+               (s/starts-with (ts1/tpms1res-err r-uns2) "ERR_STATE")
+               (equal (ts1/tpms1res-bytes r-uns2) "")
+               (fx= (tw/tpm-rd-u32 (cdr uns-nopol) 6) 2461)))
+      (ck "tpm_s1+hal_tpm(TIS): non-idle halt sends 0 frames after bus recovery and returns ERR_DEV_FAULT"
           (and (ts1/tpm-s1-nonidle-p r-fault) (ts1/tpms1state-halted (ts1/tpms1res-state r-fault))
-               (ts1/tpm-s1-nonidle-p r-after))))))
+               (not (tisbus-fault bus-f)) (fx= sc-before 1) (ts1/tpm-s1-nonidle-p r-after) (fx= sc-after 1)
+               (s/starts-with (ts1/tpms1res-err r-after) "ERR_DEV_FAULT"))))))
 
 ;; Bus state carrying live HalReg + TisBus for os_keystore_tpm/tpm-rt-transport-from-rot.
 (struct RotLiveBus (reg hc/HalReg) (tis TisBus))
@@ -1048,7 +1331,7 @@
          (reg0 (hc/halres-reg resv))
          (tk (hc/halreg-seq reg0))
          (sess (res/ok-val (rot/rot-tpm-open-session reg0 dcfg)))
-         (rst0 (trt/make-tpmrotstate tk sess 179 (make-rotlivebus reg0 (make-tisbus core0 nil "" "" 0 nil))))
+         (rst0 (trt/make-tpmrotstate tk sess 179 (make-rotlivebus reg0 (make-tisbus core0 nil "" "" 0 nil 0))))
          ;; Build TpmRtTransport backed by live HalReg + TisBus + deterministic RngCap!
          (tx (trt/tpm-rt-transport-from-rot
                (lambda ((bs any)) -> hc/HalReg (rotlivebus-reg bs))
@@ -1085,21 +1368,34 @@
                    (lambda ((_bs any)) -> i64 5000)
                    (lambda ((bs any) (_h (list i64))) -> (pair any bool) (cons bs t))))
          (be-rev (trt/tpm-rt-backend tx-rev))
-         (r-rev ((be/keystorebackend-counter-read be-rev) (be/beres-state r-c1) (be/BE-CTR-SVN))))
+         (r-rev ((be/keystorebackend-counter-read be-rev) (be/beres-state r-c1) (be/BE-CTR-SVN)))
+         ;; Negatives (Sol H3): tampered NV_Read command HMAC fails RC=2466; NV_Increment missing policy fails RC=2461!
+         (sa-h (leg3-tpm-exec core0 (tw/tpm-cmd-start-auth-session (tw/TPM-H-B-IDX) (repeat-byte 9 32) (tw/TPM-SE-HMAC))))
+         (h-sh (tw/tpm-rd-u32 (cdr sa-h) 10))
+         (bad-nvr (leg3-tpm-exec (car sa-h) (tw/tpm-cmd-nv-read (tw/TPM-H-CTR-SVN)
+                                              (tw/tpm-auth-entry h-sh (repeat-byte 9 32) 0 (repeat-byte 1 32)) 8)))
+         (sa-p (leg3-tpm-exec core0 (tw/tpm-cmd-start-auth-session (tw/TPM-H-B-IDX) (repeat-byte 9 32) (tw/TPM-SE-POLICY))))
+         (p-sh (tw/tpm-rd-u32 (cdr sa-p) 10))
+         (bad-nvi (leg3-tpm-exec (car sa-p) (tw/tpm-cmd-nv-increment (tw/TPM-H-CTR-SVN)
+                                              (tw/tpm-auth-entry p-sh (repeat-byte 9 32) 0 (repeat-byte 1 32))))))
     (list
       (ck "keystore_tpm+rot_drv: runtime root-secret & close-root fail closed with ERR_RIGHTS"
           (and (fx= (be/beres-status r-root) (be/BE-ST-CLEAN))
                (fx= (be/beres-status r-close) (be/BE-ST-CLEAN))
-               (s/starts-with (be/beres-err r-root) "ERR_RIGHTS")))
+               (s/starts-with (be/beres-err r-root) "ERR_RIGHTS")
+               (s/starts-with (be/beres-err r-close) "ERR_RIGHTS")))
       (ck "keystore_tpm+rot_drv: runtime random draws 16B from HW-HAL RngCap"
           (and (fx= (be/beres-status r-rand) (be/BE-ST-OK)) (fx= (len (be/beres-bytes r-rand)) 16)))
-      (ck "keystore_tpm+rot_drv: counter-read decodes BE u64 minus base (=0) through TIS MMIO"
+      (ck "keystore_tpm+rot_drv: counter-read decodes BE u64 minus base (=0) with verified command HMAC"
           (and (fx= (be/beres-status r-c0) (be/BE-ST-OK)) (fx= (be/beres-num r-c0) 0)))
-      (ck "keystore_tpm+rot_drv: bound-session counter-step increments NV counter to 1 through TIS MMIO"
+      (ck "keystore_tpm+rot_drv: bound-session counter-step verifies PolicySecret+PolicyAuthValue+HMAC -> 1"
           (and (fx= (be/beres-status r-inc) (be/BE-ST-OK))
                (fx= (be/beres-status r-c1) (be/BE-ST-OK)) (fx= (be/beres-num r-c1) 1)))
-      (ck "keystore_tpm+rot_drv: revoking HAL TPM slot in live HalReg immediately fails closed"
-          (not (fx= (be/beres-status r-rev) (be/BE-ST-OK)))))))
+      (ck "keystore_tpm+rot_drv: tampered NV_Read HMAC (RC=2466) and missing-policy NV_Increment (RC=2461) rejected"
+          (and (fx= (tw/tpm-rd-u32 (cdr bad-nvr) 6) 2466) (fx= (tw/tpm-rd-u32 (cdr bad-nvi) 6) 2461)))
+      (ck "keystore_tpm+rot_drv: revoking HAL TPM slot in live HalReg immediately fails closed with ERR_REVOKED"
+          (and (not (fx= (be/beres-status r-rev) (be/BE-ST-OK)))
+               (s/starts-with (be/beres-err r-rev) "ERR_REVOKED"))))))
 
 ;; Drive s1/tpm-retire-step to completion against TisBus and return the minted receipt option.
 (def- leg3-run-retire-tis ((b TisBus) (op s1/TpmRetireOp) (ev ht/DevEvent) (rem i64)) -> (res/Option s1/TpmRetireReceipt)
@@ -1127,7 +1423,7 @@
          (adv-after-lock (otp/otp-counter-advance bank-locked (otp/OTP-CTR-SVN) 6))
          ;; Drive tpm-retire-buffers over TisBus to mint a genuine TpmRetireReceipt!
          (core0 (leg3-tpm-core-init (sha256 "s") (sha256 "sv") (sha256 "sr") (sha256 "a")))
-         (tis0 (make-tisbus core0 nil "" "" 0 nil))
+         (tis0 (make-tisbus core0 nil "" "" 0 nil 0))
          (ph-rsp (cdr (leg3-tpm-exec core0 (tpm/tpm-cmd-get-startup-clear))))
          (rcfg (s1/make-tpmretirecfg (tpm/TPM-IF-TIS) 1 (res/None) (res/None) 0 0
                                      (tpm/tpm-cmd-get-startup-clear) 19 19 (tpm/TPM-DUR-SHORT-MS) 1))
@@ -1144,39 +1440,39 @@
                                                     (s1/tpm-retire-receipt-no-tpm) pages))
          (locks-unlocked (s1/stage1-verify-locks bank1 ph-rsp t)))
     (list
-      (ck "os_hal_otp: thermometer counter advances to 5 and sticky program-lock blocks further advances"
+      (ck "os_hal_otp: thermometer counter advances to 5 and sticky program-lock blocks further advances (ERR_RO)"
           (and (res/ok-p (otp/otp-counter-read bank1 (otp/OTP-CTR-SVN)))
                (fx= (res/ok-val (otp/otp-counter-read bank1 (otp/OTP-CTR-SVN))) 5)
                (otp/otp-all-locked-p bank-locked)
-               (match (cdr adv-after-lock) ((ht/DevErrClean _ _) t) (_ nil))))
+               (match (cdr adv-after-lock) ((ht/DevErrClean code _) (equal code "ERR_RO")) (_ nil))))
       (ck "os_hal_stage1: tpm-retire-buffers completes over TIS and mints matching TpmRetireReceipt"
           (and (s1/tpmretirereceipt-retired rcpt) (s1/tpm-retire-receipt-matches-cfg-p rcpt rcfg)))
-      (ck "os_hal_stage1: stage1-verify-locks refuses unlocked OTP bank"
-          (res/err-p locks-unlocked))
+      (ck "os_hal_stage1: stage1-verify-locks refuses unlocked OTP bank with ERR_STATE"
+          (and (res/err-p locks-unlocked) (equal (res/err-err locks-unlocked) "ERR_STATE")))
       (ck "os_hal_stage1: stage1-scrub-and-enter scrubs secret page 0, preserves allowlisted page 4096"
           (and (res/ok-p enter-ok)
                (equal (get (s1/scrubresult-scrubbed-pages (res/ok-val enter-ok)) 0) (repeat-byte 0 4096))
                (equal (get (s1/scrubresult-scrubbed-pages (res/ok-val enter-ok)) 4096) (repeat-byte 85 4096))))
-      (ck "os_hal_stage1: stage1-scrub-and-enter fails closed on mismatched TpmRetireReceipt"
-          (res/err-p enter-bad-rcpt)))))
+      (ck "os_hal_stage1: stage1-scrub-and-enter fails closed on mismatched TpmRetireReceipt with ERR_STATE"
+          (and (res/err-p enter-bad-rcpt) (equal (res/err-err enter-bad-rcpt) "ERR_STATE"))))))
 
 ;; ---------------------------------------------------------------------------
 ;; LEG 4: Joint AlienFS Overwritable Storage (RamFs + NVMe)
 ;; ---------------------------------------------------------------------------
 
-;; Map a HAL DevOutcome error code into AlienFS FsBackend error prefix (Root 23 indeterminate vs clean).
+;; Map a HAL DevOutcome error code into AlienFS FsBackend error prefix (Root 23: DevErrClean -> ERR_NOT_ISSUED, ONLY DevErrIndeterminate -> ERR_INDETERMINATE).
 (def- leg4-hal-err->fs-err ((out ht/DevOutcome)) -> str
   (match out
     ((ht/DevErrIndeterminate code _) (cat "ERR_INDETERMINATE: " code))
-    ((ht/DevErrReset code _) (cat "ERR_INDETERMINATE: " code))
-    ((ht/DevErrClean code _) (cat "ERR_IO: " code))
+    ((ht/DevErrReset code _) (cat "ERR_STALE: " code))
+    ((ht/DevErrClean code _) (cat "ERR_NOT_ISSUED: " code))
     (_ "ERR_OK")))
 
-;; Wrapper state for RamFs FsBackend adapter tracking mount token and active promotion.
-(struct RamFsWrap (fs sfl/RamFs) (mtok i64))
+;; Wrapper state for RamFs FsBackend adapter tracking mount token and last driver DevOutcome.
+(struct RamFsWrap (fs sfl/RamFs) (mtok i64) (last-out ht/DevOutcome))
 
-;; Build a real AlienFS fsw/FsBackend backed by os_hal_sim_flash/RamFs (32 x 4 KiB blocks = 128 KiB).
-(def- leg4-make-ramfs-backend () -> fsw/FsBackend
+;; Build a real AlienFS fsw/FsBackend backed by os_hal_sim_flash/RamFs (fault-mode: 0=ok, 1=stale-prom, 2=clean-wr, 3=indet-fl).
+(def- leg4-make-ramfs-backend ((fault-mode i64)) -> fsw/FsBackend
   (fsw/make-fsbackend
     "hal-sim-flash-ramfs" 4096 512 131072 nil t
     ;; read-slice
@@ -1187,16 +1483,19 @@
           (e (res/Err (leg4-hal-err->fs-err e))))))
     ;; write-slice
     (lambda ((m any) (off i64) (data str)) -> (pair any (res/Result bool str))
-      (let ((r (sfl/ramfs-write (ramfswrap-fs m) (ramfswrap-mtok m) off data)))
-        (match (sfl/ramfsres-out r)
-          ((ht/DevOk _ _) (cons (make-ramfswrap (sfl/ramfsres-fs r) (ramfswrap-mtok m)) (res/Ok t)))
-          (e (cons (make-ramfswrap (sfl/ramfsres-fs r) (ramfswrap-mtok m)) (res/Err (leg4-hal-err->fs-err e)))))))
+      (let* ((tok (if (fx= fault-mode 2) 999 (ramfswrap-mtok m)))
+             (r (sfl/ramfs-write (ramfswrap-fs m) tok off data))
+             (o (sfl/ramfsres-out r)))
+        (match o
+          ((ht/DevOk _ _) (cons (make-ramfswrap (sfl/ramfsres-fs r) (ramfswrap-mtok m) o) (res/Ok t)))
+          (e (cons (make-ramfswrap (sfl/ramfsres-fs r) (ramfswrap-mtok m) o) (res/Err (leg4-hal-err->fs-err e)))))))
     ;; erase-block
     (lambda ((m any) (blk i64)) -> (pair any (res/Result bool str))
-      (let ((r (sfl/ramfs-erase (ramfswrap-fs m) (ramfswrap-mtok m) blk)))
-        (match (sfl/ramfsres-out r)
-          ((ht/DevOk _ _) (cons (make-ramfswrap (sfl/ramfsres-fs r) (ramfswrap-mtok m)) (res/Ok t)))
-          (e (cons (make-ramfswrap (sfl/ramfsres-fs r) (ramfswrap-mtok m)) (res/Err (leg4-hal-err->fs-err e)))))))
+      (let* ((r (sfl/ramfs-erase (ramfswrap-fs m) (ramfswrap-mtok m) blk))
+             (o (sfl/ramfsres-out r)))
+        (match o
+          ((ht/DevOk _ _) (cons (make-ramfswrap (sfl/ramfsres-fs r) (ramfswrap-mtok m) o) (res/Ok t)))
+          (e (cons (make-ramfswrap (sfl/ramfsres-fs r) (ramfswrap-mtok m) o) (res/Err (leg4-hal-err->fs-err e)))))))
     ;; is-range-blank
     (lambda ((m any) (off i64) (n i64)) -> (res/Result bool str)
       (res/Ok (sfl/ramfs-is-range-blank (ramfswrap-fs m) off n)))
@@ -1208,16 +1507,19 @@
     (lambda ((m any)) -> (pair any (res/Result (pair i64 i64) str))
       (let* ((tok (fx+ (ramfswrap-mtok m) 1))
              (r (sfl/ramfs-open-ro (ramfswrap-fs m) tok))
+             (o (sfl/ramfsres-out r))
              (gen (sfl/ramfs-attachment-generation (sfl/ramfsres-fs r))))
-        (match (sfl/ramfsres-out r)
-          ((ht/DevOk _ _) (cons (make-ramfswrap (sfl/ramfsres-fs r) tok) (res/Ok (cons tok gen))))
+        (match o
+          ((ht/DevOk _ _) (cons (make-ramfswrap (sfl/ramfsres-fs r) tok o) (res/Ok (cons tok gen))))
           (e (cons m (res/Err (leg4-hal-err->fs-err e)))))))
     ;; promote-rw
     (lambda ((m any) (tok i64) (exp-gen i64) (_wit str)) -> (pair any (res/Result bool str))
-      (let ((r (sfl/ramfs-promote-rw (ramfswrap-fs m) tok exp-gen)))
-        (match (sfl/ramfsres-out r)
-          ((ht/DevOk _ _) (cons (make-ramfswrap (sfl/ramfsres-fs r) tok) (res/Ok t)))
-          (e (cons (make-ramfswrap (sfl/ramfsres-fs r) tok) (res/Err (leg4-hal-err->fs-err e)))))))
+      (let* ((fs0 (if (fx= fault-mode 1) (sfl/ramfs-bump-generation (ramfswrap-fs m)) (ramfswrap-fs m)))
+             (r (sfl/ramfs-promote-rw fs0 tok exp-gen))
+             (o (sfl/ramfsres-out r)))
+        (match o
+          ((ht/DevOk _ _) (cons (make-ramfswrap (sfl/ramfsres-fs r) tok o) (res/Ok t)))
+          (e (cons (make-ramfswrap (sfl/ramfsres-fs r) tok o) (res/Err (leg4-hal-err->fs-err e)))))))
     ;; read-key-block
     (lambda ((m any) (ab i64)) -> (res/Result str str)
       (let* ((off (fx* (fx+ 2 ab) 4096))
@@ -1227,16 +1529,23 @@
           (e (res/Err (leg4-hal-err->fs-err e))))))
     ;; write-key-block
     (lambda ((m any) (ab i64) (kbytes str)) -> (pair any (res/Result bool str))
-      (let ((r (sfl/ramfs-write-key-block (ramfswrap-fs m) (ramfswrap-mtok m) ab kbytes)))
-        (match (sfl/ramfsres-out r)
-          ((ht/DevOk _ _) (cons (make-ramfswrap (sfl/ramfsres-fs r) (ramfswrap-mtok m)) (res/Ok t)))
-          (e (cons (make-ramfswrap (sfl/ramfsres-fs r) (ramfswrap-mtok m)) (res/Err (leg4-hal-err->fs-err e)))))))
+      (let* ((r (sfl/ramfs-write-key-block (ramfswrap-fs m) (ramfswrap-mtok m) ab kbytes))
+             (o (sfl/ramfsres-out r)))
+        (match o
+          ((ht/DevOk _ _) (cons (make-ramfswrap (sfl/ramfsres-fs r) (ramfswrap-mtok m) o) (res/Ok t)))
+          (e (cons (make-ramfswrap (sfl/ramfsres-fs r) (ramfswrap-mtok m) o) (res/Err (leg4-hal-err->fs-err e)))))))
     ;; flush
     (lambda ((m any)) -> (pair any (res/Result bool str))
-      (let ((r (sfl/ramfs-flush (ramfswrap-fs m) (ramfswrap-mtok m))))
-        (match (sfl/ramfsres-out r)
-          ((ht/DevOk _ _) (cons (make-ramfswrap (sfl/ramfsres-fs r) (ramfswrap-mtok m)) (res/Ok t)))
-          (e (cons (make-ramfswrap (sfl/ramfsres-fs r) (ramfswrap-mtok m)) (res/Err (leg4-hal-err->fs-err e)))))))))
+      (let* ((fs0 (if (fx= fault-mode 3)
+                    (let* ((w0 (sfl/ramfs-write-begin (ramfswrap-fs m) (ramfswrap-mtok m) (fx* 21 4096) (repeat-byte 77 512)))
+                           (wseq (match (sfl/ramfsres-out w0) ((ht/DevOk (ht/DvInt s) _) s) (_ 0))))
+                      (sfl/ramfs-fail-pending-write (sfl/ramfsres-fs w0) wseq t))
+                    (ramfswrap-fs m)))
+             (r (sfl/ramfs-flush fs0 (ramfswrap-mtok m)))
+             (o (sfl/ramfsres-out r)))
+        (match o
+          ((ht/DevOk _ _) (cons (make-ramfswrap (sfl/ramfsres-fs r) (ramfswrap-mtok m) o) (res/Ok t)))
+          (e (cons (make-ramfswrap (sfl/ramfsres-fs r) (ramfswrap-mtok m) o) (res/Err (leg4-hal-err->fs-err e)))))))))
 
 ;; Leg 4a: Exercise real os_fs_core + os_fs_log + os_fs_store over os_hal_sim_flash (RamFs).
 (def- test-leg4-alienfs-ramfs () -> (list (pair str bool))
@@ -1244,10 +1553,10 @@
          (geom (sfl/make-fsgeom 4096 512 131072 (sfl/FS-EV-TWO-PHASE) (sfl/FS-CTRL-TWO-PHASE) nil t))
          ((clk1 sfl/RamFsClock) (sfl/ramfs-init clk0 "ramfs-0000000001" 1 geom 10 20))
          (rfs0 (res/ok-val (sfl/ramfs-clock-fs clk1)))
-         (be (leg4-make-ramfs-backend))
+         (ok0 (hc/hal-ok (ht/DvNone) 0))
+         (be (leg4-make-ramfs-backend 0))
          (u16 (repeat-byte 17 16))
-         ;; Format, register domains, create space, mint root cap, create object, atomic tx commit!
-         (fmt (fss/os-fs-format be (make-ramfswrap rfs0 0) 1 u16 "ramfs-nonce"))
+         (fmt (fss/os-fs-format be (make-ramfswrap rfs0 0 ok0) 1 u16 "ramfs-nonce"))
          (st0 (fss/os-fs-register-domain (fss/os-fs-register-domain (res/ok-val fmt) 1 "kernel" nil) 3 "app" nil))
          (o-sp (fsc/os-fs-create-space st0 1 "docs" 3 0 nil nil 65536 0 32 4 16384 4096))
          (mc (fss/os-fs-mint-root-cap (fsw/fsoutcome-store o-sp) 1))
@@ -1259,63 +1568,116 @@
          (o-tx (fsc/os-fs-tx-commit (fsw/fsoutcome-store o-c1) tx1 2200))
          (st-comm (fsw/fsoutcome-store o-tx))
          (w-comm (fss/fsstore-media st-comm))
-         ;; Inject an unflushed volatile write on block 20, then trigger ramfs-power-cut(0) and remount!
+         ;; Dirty crash-cut: write volatile block 20, verify non-blank & byte 0 == 99 BEFORE cut, cut, verify blank AFTER!
          (r-vol (sfl/ramfs-write-begin (ramfswrap-fs w-comm) (ramfswrap-mtok w-comm) (fx* 20 4096) (repeat-byte 99 512)))
-         (rfs-cut (sfl/ramfs-power-cut (sfl/ramfsres-fs r-vol) 0))
-         (rmnt (fss/os-fs-mount be (make-ramfswrap rfs-cut (ramfswrap-mtok w-comm)) 1 nil 0 "reboot-ramfs"
+         (w-dirty (make-ramfswrap (sfl/ramfsres-fs r-vol) (ramfswrap-mtok w-comm) (sfl/ramfsres-out r-vol)))
+         (rd-dirty-pre ((fsw/fsbackend-read-slice be) w-dirty (fx* 20 4096) 512))
+         (pre-blank (sfl/ramfs-is-range-blank (ramfswrap-fs w-dirty) (fx* 20 4096) 4096))
+         (rfs-cut (sfl/ramfs-power-cut (ramfswrap-fs w-dirty) 0))
+         (rmnt (fss/os-fs-mount be (make-ramfswrap rfs-cut (ramfswrap-mtok w-comm) ok0) 1 nil 0 "reboot-ramfs"
                                 (fss/fsstore-domains st-comm) nil nil nil 4096))
          (st-rec (res/ok-val rmnt))
+         (rd-post-cut ((fsw/fsbackend-read-slice be) (fss/fsstore-media st-rec) (fx* 20 4096) 4096))
          (mc2 (fss/os-fs-mint-root-cap st-rec 1))
          (rd1 (fsc/os-fs-read (car (res/ok-val mc2)) (oacc/caprecord-slot-id (cdr (res/ok-val mc2))) 3 3000 1 1))
          (rd2 (fsc/os-fs-read (car (res/ok-val mc2)) (oacc/caprecord-slot-id (cdr (res/ok-val mc2))) 3 3000 1 2))
-         ;; Negative 1: Attachment-generation bump refuses promote-rw with ERR_STALE!
-         (r-ro (sfl/ramfs-open-ro rfs-cut 50))
-         (gen-old (sfl/ramfs-attachment-generation (sfl/ramfsres-fs r-ro)))
-         (rfs-bumped (sfl/ramfs-bump-generation (sfl/ramfsres-fs r-ro)))
-         (r-prom-bad (sfl/ramfs-promote-rw rfs-bumped 50 gen-old))
-         ;; Negative 2: Exclusive erase refused while a pending write targets the same block!
-         (r-wblk (sfl/ramfs-write-begin (ramfswrap-fs w-comm) (ramfswrap-mtok w-comm) (fx* 21 4096) (repeat-byte 77 512)))
-         (wseq (match (sfl/ramfsres-out r-wblk)
-                 ((ht/DevOk (ht/DvInt s) _) s)
-                 (_ 0)))
-         (r-eblk (sfl/ramfs-erase-begin (sfl/ramfsres-fs r-wblk) (ramfswrap-mtok w-comm) 21))
-         ;; Negative 3: Root 23 indeterminate (failed pending write on flush) vs clean error (write on non-erased block)!
-         (rfs-indet (sfl/ramfs-fail-pending-write (sfl/ramfsres-fs r-wblk) wseq t))
-         (fl-indet (sfl/ramfs-flush rfs-indet (ramfswrap-mtok w-comm)))
-         (w-clean-err (sfl/ramfs-write-begin (ramfswrap-fs w-comm) (ramfswrap-mtok w-comm) 0 (repeat-byte 1 512)))
-         ;; Verify blank detection and erase restore on unused block 25!
+         ;; Directly exercise os_fs_log/os-fs-scan-superblocks on recovered media!
+         (scan-rec (fsl/os-fs-scan-superblocks be (fss/fsstore-media st-rec)))
+         ;; Negative 1 (Sol M3): Stale promotion routed through fss/os-fs-mount fails with ERR_STALE!
+         (mnt-stale (fss/os-fs-mount (leg4-make-ramfs-backend 1) (make-ramfswrap rfs-cut 50 ok0) 1 nil 0 "stale-ramfs"
+                                     (fss/fsstore-domains st-comm) nil nil nil 4096))
+         ;; Negative 2 (Sol M3): Busy erase routed through fsl/os-fs-erase-blocks-range (pending write on blk 21)!
+         (w-rec (fss/fsstore-media st-rec))
+         (p-b21 (sfl/ramfs-write-begin (ramfswrap-fs w-rec) (ramfswrap-mtok w-rec) (fx* 21 4096) (repeat-byte 77 512)))
+         (w-busy (make-ramfswrap (sfl/ramfsres-fs p-b21) (ramfswrap-mtok w-rec) ok0))
+         (er-busy (fsl/os-fs-erase-blocks-range be w-busy 21 22 nil))
+         ;; Negative 3 (Sol M3): Root 23 clean (DevErrClean) vs indeterminate (DevErrIndeterminate) via mounted fsc/os-fs-create!
+         (st-cln (res/ok-val (fss/os-fs-mount (leg4-make-ramfs-backend 2) (make-ramfswrap rfs-cut 60 ok0) 1 nil 0 "cln-ramfs"
+                                              (fss/fsstore-domains st-comm) nil nil nil 4096)))
+         (mc-cln (fss/os-fs-mint-root-cap st-cln 1))
+         (o-cln (fsc/os-fs-create (car (res/ok-val mc-cln)) (oacc/caprecord-slot-id (cdr (res/ok-val mc-cln)))
+                                  3 3100 1 2 1 27 0 "" nil (map) "clean-fail"))
+         (st-ind (res/ok-val (fss/os-fs-mount (leg4-make-ramfs-backend 3) (make-ramfswrap rfs-cut 70 ok0) 1 nil 0 "ind-ramfs"
+                                              (fss/fsstore-domains st-comm) nil nil nil 4096)))
+         (mc-ind (fss/os-fs-mint-root-cap st-ind 1))
+         (o-ind (fsc/os-fs-create (car (res/ok-val mc-ind)) (oacc/caprecord-slot-id (cdr (res/ok-val mc-ind)))
+                                  3 3200 1 2 1 27 0 "" nil (map) "indet-fail"))
          (b0-blank (sfl/ramfs-is-range-blank (ramfswrap-fs w-comm) 0 4096))
          (b25-blank (sfl/ramfs-is-range-blank (ramfswrap-fs w-comm) (fx* 25 4096) 4096))
-         (r-w25 (sfl/ramfs-write (ramfswrap-fs w-comm) (ramfswrap-mtok w-comm) (fx* 25 4096) (repeat-byte 66 512)))
-         (r-fl25 (sfl/ramfs-flush (sfl/ramfsres-fs r-w25) (ramfswrap-mtok w-comm)))
-         (r-e25 (sfl/ramfs-erase (sfl/ramfsres-fs r-fl25) (ramfswrap-mtok w-comm) 25))
-         (b25-restored (sfl/ramfs-is-range-blank (sfl/ramfsres-fs r-e25) (fx* 25 4096) 4096)))
+         (r-e25 (sfl/ramfs-erase (sfl/ramfsres-fs (sfl/ramfs-flush (sfl/ramfsres-fs (sfl/ramfs-write (ramfswrap-fs w-comm) (ramfswrap-mtok w-comm) (fx* 25 4096) (repeat-byte 66 512))) (ramfswrap-mtok w-comm))) (ramfswrap-mtok w-comm) 25)))
     (list
       (ck "alienfs+ramfs: format, create-space, create, and atomic tx-commit succeed"
           (and (res/ok-p fmt) (fx= (fsw/fsoutcome-kind o-sp) (fsw/FS-OUTCOME-OK))
                (fx= (fsw/fsoutcome-kind o-c1) (fsw/FS-OUTCOME-OK))
                (fx= (fsw/fsoutcome-kind o-tx) (fsw/FS-OUTCOME-OK))))
-      (ck "alienfs+ramfs: crash-cut discards volatile write and remount recovers both committed objects"
-          (and (res/ok-p rmnt) (res/ok-p (cdr rd1)) (equal (res/ok-val (cdr rd1)) "hello-ramfs-v1")
-               (res/ok-p (cdr rd2)) (equal (res/ok-val (cdr rd2)) "tx-ramfs-v2")))
-      (ck "alienfs+ramfs: attachment-generation change refuses promote-rw with ERR_STALE"
-          (match (sfl/ramfsres-out r-prom-bad) ((ht/DevErrClean code _) (equal code "ERR_STALE")) (_ nil)))
-      (ck "alienfs+ramfs: exclusive erase refused while a write is pending on the block"
-          (match (sfl/ramfsres-out r-eblk) ((ht/DevErrClean _ _) t) (_ nil)))
-      (ck "alienfs+ramfs: Root 23 maps indeterminate vs clean write failures distinctly"
-          (and (s/starts-with (leg4-hal-err->fs-err (sfl/ramfsres-out fl-indet)) "ERR_INDETERMINATE")
-               (s/starts-with (leg4-hal-err->fs-err (sfl/ramfsres-out w-clean-err)) "ERR_IO")))
+      (ck "alienfs+ramfs: crash-cut discards dirty volatile blk 20 (99 -> 0xFF) and recovers both objects"
+          (and (fx= (ht/dev-outcome-tag (sfl/ramfsres-out r-vol)) 0) (not pre-blank)
+               (res/ok-p rd-dirty-pre) (fx= (byte (res/ok-val rd-dirty-pre) 0) 99)
+               (res/ok-p rmnt) (not (null (fsw/mountscanresult-sb scan-rec)))
+               (res/ok-p (cdr rd1)) (equal (res/ok-val (cdr rd1)) "hello-ramfs-v1")
+               (res/ok-p (cdr rd2)) (equal (res/ok-val (cdr rd2)) "tx-ramfs-v2")
+               (sfl/ramfs-is-range-blank rfs-cut (fx* 20 4096) 4096)
+               (res/ok-p rd-post-cut) (all-ff-p (res/ok-val rd-post-cut) 0 4096)))
+      (ck "alienfs+ramfs: stale promotion routed through os-fs-mount refuses with ERR_STALE"
+          (and (res/err-p mnt-stale) (s/contains (res/err-err mnt-stale) "ERR_STALE")))
+      (ck "alienfs+ramfs: busy erase routed through os-fs-erase-blocks-range refuses cleanly (DevErrClean)"
+          (and (res/err-p (at er-busy 2)) (not (at er-busy 1))
+               (match (ramfswrap-last-out (at er-busy 0)) ((ht/DevErrClean _ _) t) (_ nil))))
+      (ck "alienfs+ramfs: Root 23 routes DevErrClean->ERR-CLEAN and DevErrIndeterminate->INDETERMINATE+quarantine"
+          (and (fx= (fsw/fsoutcome-kind o-cln) (fsw/FS-OUTCOME-ERR-CLEAN))
+               (not (fss/os-fs-store-quarantined-p (fsw/fsoutcome-store o-cln)))
+               (match (ramfswrap-last-out (fss/fsstore-media (fsw/fsoutcome-store o-cln)))
+                 ((ht/DevErrClean code _) (equal code "ERR_STALE")) (_ nil))
+               (fx= (fsw/fsoutcome-kind o-ind) (fsw/FS-OUTCOME-INDETERMINATE))
+               (fss/os-fs-store-quarantined-p (fsw/fsoutcome-store o-ind))
+               (match (ramfswrap-last-out (fss/fsstore-media (fsw/fsoutcome-store o-ind)))
+                 ((ht/DevErrIndeterminate _ _) t) (_ nil))))
       (ck "alienfs+ramfs: is-range-blank distinguishes formatted block 0 from blank/re-erased block 25"
-          (and (not b0-blank) b25-blank b25-restored)))))
+          (and (not b0-blank) b25-blank (sfl/ramfs-is-range-blank (sfl/ramfsres-fs r-e25) (fx* 25 4096) 4096))))))
 
-;; Wrapper state for NVMe FsBackend adapter (NvmeFsState + NvmeQueueState + SimNvmeCtrl + HalReg + mount token).
-(struct NvmeFsWrap (fs nvme/NvmeFsState) (q nvme/NvmeQueueState) (ctrl sim/SimNvmeCtrl) (reg hc/HalReg) (mtok i64))
+;; Wrapper state for NVMe FsBackend adapter (NvmeFsState + NvmeQueueState + SimNvmeCtrl + HalReg + mtok + last-out).
+(struct NvmeFsWrap (fs nvme/NvmeFsState) (q nvme/NvmeQueueState) (ctrl sim/SimNvmeCtrl)
+                   (reg hc/HalReg) (mtok i64) (last-out ht/DevOutcome))
 
-;; Read n-lbas consecutive 512-byte LBAs starting at lba from SimNvmeCtrl.
-(def- leg4-nvme-read-lbas ((c sim/SimNvmeCtrl) (lba i64) (n i64) (acc (list str))) -> str
-  (if (fx<= n 0)
-    (string-join (reverse acc) "")
-    (leg4-nvme-read-lbas c (fx+ lba 1) (fx- n 1) (cons (sim/sim-nvme-read-lba c lba) acc))))
+;; True iff every byte in s[i..n) equals 0xFF.
+(def- all-ff-p ((s str) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((not (fx= (byte s i) 255)) nil)
+        (t (all-ff-p s (fx+ i 1) n))))
+
+;; Read cnt LBAs starting at slba via REAL os_hal_nvme READ SQE/CQE (enforcing attachment-gen, Root 7 & MDTS).
+(def- leg4-nvme-read-lbas-drv ((w NvmeFsWrap) (slba i64) (cnt i64) (acc str)) -> (res/Result str str)
+  (cond
+    ((nvme/nvmefsstate-gen-ended (nvmefswrap-fs w)) (res/Err "ERR_STALE"))
+    ((fx<= cnt 0) (res/Ok acc))
+    (t
+     (let* ((qual (nvme/nvmefsstate-qual (nvmefswrap-fs w)))
+            (mx0 (nvme/nvmequal-max-xfer-lbas qual))
+            (mx (if (fx> mx0 8) 8 mx0))
+            (step (if (fx< cnt mx) cnt mx))
+            (q0 (nvmefswrap-q w))
+            (cid (nvme/nvme-q-alloc-cid q0))
+            (plan-r (nvme/nvme-build-prp 65536 (fx* step 512) 65536 262144 196608 131072)))
+       (if (res/err-p plan-r) (res/Err (res/err-err plan-r))
+         (let* ((plan (res/ok-val plan-r))
+                (sqe-r (nvme/nvme-build-sqe-rw-plan (nvme/NVME-IO-READ) cid 1 qual plan slba step nil)))
+           (if (res/err-p sqe-r) (res/Err (res/err-err sqe-r))
+             (let ((qsub (nvme/nvme-q-submit q0 cid (nvme/NVME-IO-READ) 0 (fx/ slba 8))))
+               (if (res/err-p qsub) (res/Err (res/err-err qsub))
+                 (let* ((q1 (res/ok-val qsub))
+                        (sio (sim/sim-nvme-submit-sqe (nvmefswrap-ctrl w) (nvme/nvmequeuestate-qid q1)
+                               (nvme/nvmequeuestate-sq-tail q1) (nvme/nvmequeuestate-cq-phase q1)
+                               (res/ok-val sqe-r) (nvme/nvmeprpplan-list-pages plan)))
+                        (c1 (sim/simnvmeiores-ctrl sio))
+                        (qr (nvme/nvme-q-on-io-result q1 (nvmefswrap-reg w) 5 1 (sim/simnvmectrl-csts c1)
+                              (sim/simnvmeiores-lost sio) (sim/simnvmeiores-cqe sio)))
+                        (mr (car qr)))
+                   (if (or (not (sim/simnvmeiores-ok sio)) (not (nvme/nvmematchres-ok mr)))
+                     (res/Err "ERR_IO")
+                     (let ((w1 (make-nvmefswrap (nvmefswrap-fs w) (nvme/nvmematchres-q mr) c1
+                                                (hc/halres-reg (cdr qr)) (nvmefswrap-mtok w) (nvmefswrap-last-out w))))
+                       (leg4-nvme-read-lbas-drv w1 (fx+ slba step) (fx- cnt step)
+                                                (cat acc (sim/simnvmeiores-data sio)))))))))))))))
 
 ;; Write aligned 512B-multiple payload at lba via real nvme-fs-admit-write + sim-nvme-submit-sqe + complete.
 (def- leg4-nvme-write-lbas ((w NvmeFsWrap) (lba i64) (data str)) -> (pair NvmeFsWrap (res/Result bool str))
@@ -1336,26 +1698,30 @@
                     (sim/simnvmeiores-lost sio) (sim/simnvmeiores-cqe sio)))
               (mr (car qr)) (reg2 (hc/halres-reg (cdr qr))) (q2 (nvme/nvmematchres-q mr))
               (cmp (nvme/nvme-fs-complete-write fs1 wseq (nvme/nvme-fs-attachment-gen fs1)
-                     (nvme/nvmematchres-proof mr) nil nil)))
-         (match (nvme/nvmefsres-out cmp)
-           ((ht/DevOk _ _)
-            (cons (make-nvmefswrap (nvme/nvmefsres-state cmp) q2 c2 reg2 (nvmefswrap-mtok w)) (res/Ok t)))
-           (e (cons (make-nvmefswrap (nvme/nvmefsres-state cmp) q2 c2 reg2 (nvmefswrap-mtok w))
+                     (nvme/nvmematchres-proof mr) nil (sim/simnvmeiores-lost sio)))
+              (co (nvme/nvmefsres-out cmp)))
+         (match co
+           ((ht/DevOk _ _) (cons (make-nvmefswrap (nvme/nvmefsres-state cmp) q2 c2 reg2 (nvmefswrap-mtok w) co) (res/Ok t)))
+           (e (cons (make-nvmefswrap (nvme/nvmefsres-state cmp) q2 c2 reg2 (nvmefswrap-mtok w) co)
                     (res/Err (leg4-hal-err->fs-err e)))))))
-      (e (cons w (res/Err (leg4-hal-err->fs-err e)))))))
+      (e (cons (make-nvmefswrap (nvmefswrap-fs w) (nvmefswrap-q w) (nvmefswrap-ctrl w) (nvmefswrap-reg w) (nvmefswrap-mtok w) e)
+               (res/Err (leg4-hal-err->fs-err e)))))))
 
 ;; Flush volatile NVMe write cache via real nvme-fs-flush-submit + sim-nvme-submit-sqe + nvme-fs-flush-complete.
-(def- leg4-nvme-flush ((w NvmeFsWrap)) -> (pair NvmeFsWrap (res/Result bool str))
+(def- leg4-nvme-flush ((w NvmeFsWrap) (inject-timeout bool)) -> (pair NvmeFsWrap (res/Result bool str))
   (let* ((fs (nvmefswrap-fs w))
          (fr (nvme/nvmefsstate-write-seq fs))
-         (sub (nvme/nvme-fs-flush-submit fs (nvmefswrap-q w) fr)))
-    (match (nvme/nvmefsiores-out sub)
+         (sub (nvme/nvme-fs-flush-submit fs (nvmefswrap-q w) fr))
+         (so (nvme/nvmefsiores-out sub)))
+    (match so
       ((ht/DevOk _ _)
        (if (and (fx> (len (nvme/nvmefsiores-val sub)) 1) (fx= (at (nvme/nvmefsiores-val sub) 1) 1))
          (cons (make-nvmefswrap (nvme/nvmefsiores-state sub) (nvme/nvmefsiores-q sub)
-                 (nvmefswrap-ctrl w) (nvmefswrap-reg w) (nvmefswrap-mtok w)) (res/Ok t))
+                 (nvmefswrap-ctrl w) (nvmefswrap-reg w) (nvmefswrap-mtok w) so) (res/Ok t))
          (let* ((q1 (nvme/nvmefsiores-q sub))
-                (sio (sim/sim-nvme-submit-sqe (nvmefswrap-ctrl w) (nvme/nvmequeuestate-qid q1)
+                (fl-cid (at (nvme/nvmefsiores-val sub) 0))
+                (c-in (if inject-timeout (sim/sim-nvme-with-lost-cid (nvmefswrap-ctrl w) fl-cid) (nvmefswrap-ctrl w)))
+                (sio (sim/sim-nvme-submit-sqe c-in (nvme/nvmequeuestate-qid q1)
                        (nvme/nvmequeuestate-sq-tail q1) (nvme/nvmequeuestate-cq-phase q1)
                        (nvme/nvmefsiores-sqe sub) nil))
                 (c2 (sim/simnvmeiores-ctrl sio))
@@ -1364,66 +1730,174 @@
                 (mr (car qr)) (reg2 (hc/halres-reg (cdr qr))) (q2 (nvme/nvmematchres-q mr))
                 (cmp (nvme/nvme-fs-flush-complete (nvme/nvmefsiores-state sub)
                        (nvme/nvme-fs-attachment-gen (nvme/nvmefsiores-state sub))
-                       (nvme/nvmematchres-proof mr) nil)))
-           (match (nvme/nvmefsres-out cmp)
+                       (nvme/nvmematchres-proof mr) (sim/simnvmeiores-lost sio)))
+                (co (nvme/nvmefsres-out cmp)))
+           (match co
              ((ht/DevOk _ _)
-              (cons (make-nvmefswrap (nvme/nvmefsres-state cmp) q2 c2 reg2 (nvmefswrap-mtok w)) (res/Ok t)))
-             (e (cons (make-nvmefswrap (nvme/nvmefsres-state cmp) q2 c2 reg2 (nvmefswrap-mtok w))
+              (cons (make-nvmefswrap (nvme/nvmefsres-state cmp) q2 c2 reg2 (nvmefswrap-mtok w) co) (res/Ok t)))
+             (e (cons (make-nvmefswrap (nvme/nvmefsres-state cmp) q2 c2 reg2 (nvmefswrap-mtok w) co)
                       (res/Err (leg4-hal-err->fs-err e))))))))
-      (e (cons w (res/Err (leg4-hal-err->fs-err e)))))))
+      (e (cons (make-nvmefswrap fs (nvmefswrap-q w) (nvmefswrap-ctrl w) (nvmefswrap-reg w) (nvmefswrap-mtok w) e)
+               (res/Err (leg4-hal-err->fs-err e)))))))
 
-;; Mark all blank (all-0xFF) 4 KiB blocks [blk..n) verified in NvmeFsState via nvme-fs-mark-blank-verified.
-(def- leg4-nvme-mark-blanks ((fs nvme/NvmeFsState) (c sim/SimNvmeCtrl) (blk i64) (n i64)) -> nvme/NvmeFsState
-  (if (fx>= blk n)
-    fs
-    (let* ((raw (leg4-nvme-read-lbas c (fx* blk 8) 8 nil))
-           (fs1 (if (all-ff-p raw 0 (len raw))
-                  (nvme/nvmefsres-state (nvme/nvme-fs-mark-blank-verified fs blk raw))
-                  fs)))
-      (leg4-nvme-mark-blanks fs1 c (fx+ blk 1) n))))
+;; Return idx-th element of a list of vecs.
+(def- leg4-nth-vec ((xs (list (vec i64))) (idx i64)) -> (vec i64)
+  (cond ((null xs) (vec 0 1)) ((fx= idx 0) (car xs)) (t (leg4-nth-vec (cdr xs) (fx- idx 1)))))
 
-;; Two-phase erase one 4 KiB block (8 LBAs) on NVMe: 0x00 pass -> flush -> 0xFF pass -> flush -> mark blank.
+;; Execute one erase pass (0x00 or 0xFF) via REAL nvme-fs-erase-submit-seg + SimNvmeCtrl + nvme-fs-complete-write.
+(def- leg4-nvme-erase-pass ((w NvmeFsWrap) (blk i64) (etok (vec i64)) (is-ff bool) (fill-b i64)
+                            (idx i64) (n i64)) -> (pair NvmeFsWrap (res/Result bool str))
+  (if (fx>= idx n)
+    (cons w (res/Ok t))
+    (let* ((qual (nvme/nvmefsstate-qual (nvmefswrap-fs w)))
+           (seg-cnt (match (nvme/nvme-plan-erase-pass qual blk)
+                      ((res/Ok segs) (at (leg4-nth-vec segs idx) 1)) ((res/Err _) 1)))
+           (pl (res/ok-val (nvme/nvme-build-prp 65536 (fx* seg-cnt 512) 65536 262144 196608 131072)))
+           (c-dma (sim/sim-nvme-write-dma (nvmefswrap-ctrl w) 65536 (repeat-byte fill-b (fx* seg-cnt 512))))
+           (sub (nvme/nvme-fs-erase-submit-seg (nvmefswrap-fs w) (nvmefswrap-q w) blk etok is-ff idx pl nil
+                  (sim/simnvmectrl-dma-mem c-dma)))
+           (so (nvme/nvmefsiores-out sub)))
+      (if (not (fx= (ht/dev-outcome-tag so) 0))
+        (cons (make-nvmefswrap (nvmefswrap-fs w) (nvmefswrap-q w) c-dma (nvmefswrap-reg w) (nvmefswrap-mtok w) so)
+              (res/Err (leg4-hal-err->fs-err so)))
+        (let* ((wid (at (nvme/nvmefsiores-val sub) 0))
+               (q1 (nvme/nvmefsiores-q sub))
+               (ior (sim/sim-nvme-submit-sqe c-dma (nvme/nvmequeuestate-qid q1)
+                      (nvme/nvmequeuestate-sq-tail q1) (nvme/nvmequeuestate-cq-phase q1)
+                      (nvme/nvmefsiores-sqe sub) nil))
+               (c2 (sim/simnvmeiores-ctrl ior))
+               (qr (nvme/nvme-q-on-io-result q1 (nvmefswrap-reg w) 5 1 (sim/simnvmectrl-csts c2)
+                     (sim/simnvmeiores-lost ior) (sim/simnvmeiores-cqe ior)))
+               (mr (car qr)) (reg2 (hc/halres-reg (cdr qr))) (q2 (nvme/nvmematchres-q mr))
+               (agen (nvme/nvme-fs-attachment-gen (nvme/nvmefsiores-state sub)))
+               (cmp (nvme/nvme-fs-complete-write (nvme/nvmefsiores-state sub) wid agen
+                      (nvme/nvmematchres-proof mr) nil (sim/simnvmeiores-lost ior)))
+               (co (nvme/nvmefsres-out cmp))
+               (w1 (make-nvmefswrap (nvme/nvmefsres-state cmp) q2 c2 reg2 (nvmefswrap-mtok w) co)))
+          (if (not (fx= (ht/dev-outcome-tag co) 0))
+            (cons w1 (res/Err (leg4-hal-err->fs-err co)))
+            (leg4-nvme-erase-pass w1 blk etok is-ff fill-b (fx+ idx 1) n)))))))
+
+;; Run post-FF verify READ chunks via REAL nvme-fs-erase-submit-verify-read + nvme-fs-complete-erase using live DMA readback.
+(def- leg4-nvme-erase-verify ((w NvmeFsWrap) (blk i64) (etok (vec i64))) -> (pair NvmeFsWrap (res/Result bool str))
+  (let* ((fs0 (nvmefswrap-fs w))
+         (qual (nvme/nvmefsstate-qual fs0))
+         (eb (nvme/nvmequal-erase-blk-lbas qual))
+         (mx (nvme/nvmequal-max-xfer-lbas qual))
+         (voff (if (has (nvme/nvmefsstate-erasing fs0) blk)
+                 (nvme/nvmeerasetx-ver-off (get (nvme/nvmefsstate-erasing fs0) blk)) 0))
+         (rem (fx- eb voff))
+         (step (if (fx< rem mx) rem mx))
+         (vplan (res/ok-val (nvme/nvme-build-prp 65536 (fx* step 512) 65536 262144 196608 131072)))
+         (vsub (nvme/nvme-fs-erase-submit-verify-read fs0 (nvmefswrap-q w) blk vplan))
+         (vq (nvme/nvmefsiores-q vsub))
+         (vio (sim/sim-nvme-submit-sqe (nvmefswrap-ctrl w) (nvme/nvmequeuestate-qid vq)
+                (nvme/nvmequeuestate-sq-tail vq) (nvme/nvmequeuestate-cq-phase vq)
+                (nvme/nvmefsiores-sqe vsub) nil))
+         (c1 (sim/simnvmeiores-ctrl vio))
+         (vqr (nvme/nvme-q-on-io-result vq (nvmefswrap-reg w) 5 1 (sim/simnvmectrl-csts c1)
+                (sim/simnvmeiores-lost vio) (sim/simnvmeiores-cqe vio)))
+         (mr (car vqr)) (q1 (nvme/nvmematchres-q mr)) (reg1 (hc/halres-reg (cdr vqr)))
+         (pf (nvme/nvmematchres-proof mr)))
+    (cond
+      ((or (not (fx= (ht/dev-outcome-tag (nvme/nvmefsiores-out vsub)) 0))
+           (not (sim/simnvmeiores-ok vio)) (not (nvme/nvmematchres-ok mr)))
+       (cons (make-nvmefswrap (nvme/nvmefsiores-state vsub) q1 c1 reg1 (nvmefswrap-mtok w) (nvme/nvmefsiores-out vsub))
+             (res/Err (leg4-hal-err->fs-err (nvme/nvmefsiores-out vsub)))))
+      ((fx< (fx+ voff step) eb)
+       (let* ((vc (nvme/nvme-fs-erase-verify-chunk (nvme/nvmefsiores-state vsub) blk pf (sim/simnvmectrl-dma-mem c1)))
+              (vo (nvme/nvmefsres-out vc))
+              (w1 (make-nvmefswrap (nvme/nvmefsres-state vc) q1 c1 reg1 (nvmefswrap-mtok w) vo)))
+         (if (not (fx= (ht/dev-outcome-tag vo) 0))
+           (cons w1 (res/Err (leg4-hal-err->fs-err vo)))
+           (leg4-nvme-erase-verify w1 blk etok))))
+      (t
+       (let* ((done (nvme/nvme-fs-complete-erase (nvme/nvmefsiores-state vsub) blk etok t t nil pf (sim/simnvmectrl-dma-mem c1)))
+              (do (nvme/nvmefsres-out done))
+              (w1 (make-nvmefswrap (nvme/nvmefsres-state done) q1 c1 reg1 (nvmefswrap-mtok w) do)))
+         (if (fx= (ht/dev-outcome-tag do) 0) (cons w1 (res/Ok t)) (cons w1 (res/Err (leg4-hal-err->fs-err do)))))))))
+
+;; Full REAL nvme-fs-* two-phase erase transaction: begin-erase -> 0x00 pass -> flush -> ff-begin -> 0xFF pass -> flush -> verify-read + complete-erase!
 (def- leg4-nvme-erase-blk ((w NvmeFsWrap) (blk i64)) -> (pair NvmeFsWrap (res/Result bool str))
-  (let* ((lba (fx* blk 8))
-         (p0 (leg4-nvme-write-lbas w lba (repeat-byte 0 4096))))
-    (if (res/err-p (cdr p0)) p0
-      (let ((f0 (leg4-nvme-flush (car p0))))
-        (if (res/err-p (cdr f0)) f0
-          (let ((p1 (leg4-nvme-write-lbas (car f0) lba (repeat-byte 255 4096))))
-            (if (res/err-p (cdr p1)) p1
-              (let ((f1 (leg4-nvme-flush (car p1))))
-                (if (res/err-p (cdr f1)) f1
-                  (let* ((w1 (car f1))
-                         (fs2 (nvme/nvmefsres-state (nvme/nvme-fs-mark-blank-verified (nvmefswrap-fs w1) blk (repeat-byte 255 4096)))))
-                    (cons (make-nvmefswrap fs2 (nvmefswrap-q w1) (nvmefswrap-ctrl w1) (nvmefswrap-reg w1) (nvmefswrap-mtok w1))
-                          (res/Ok t))))))))))))
+  (let* ((qual (nvme/nvmefsstate-qual (nvmefswrap-fs w)))
+         (n (match (nvme/nvme-plan-erase-pass qual blk) ((res/Ok s) (length s)) ((res/Err _) 0)))
+         (bg (nvme/nvme-fs-begin-erase (nvmefswrap-fs w) blk))
+         (bo (nvme/nvmefsres-out bg)))
+    (if (not (fx= (ht/dev-outcome-tag bo) 0))
+      (cons (make-nvmefswrap (nvmefswrap-fs w) (nvmefswrap-q w) (nvmefswrap-ctrl w) (nvmefswrap-reg w) (nvmefswrap-mtok w) bo)
+            (res/Err (leg4-hal-err->fs-err bo)))
+      (let* ((etok (nvme/nvmefsres-val bg))
+             (w0 (make-nvmefswrap (nvme/nvmefsres-state bg) (nvmefswrap-q w) (nvmefswrap-ctrl w) (nvmefswrap-reg w) (nvmefswrap-mtok w) bo))
+             (p0 (leg4-nvme-erase-pass w0 blk etok nil 0 0 n)))
+        (if (res/err-p (cdr p0)) p0
+          (let ((f0 (leg4-nvme-flush (car p0) nil)))
+            (if (res/err-p (cdr f0)) f0
+              (let* ((w1 (car f0))
+                     (ffb (nvme/nvme-fs-erase-ff-begin (nvmefswrap-fs w1) blk etok))
+                     (ffo (nvme/nvmefsres-out ffb)))
+                (if (not (fx= (ht/dev-outcome-tag ffo) 0))
+                  (cons (make-nvmefswrap (nvme/nvmefsres-state ffb) (nvmefswrap-q w1) (nvmefswrap-ctrl w1) (nvmefswrap-reg w1) (nvmefswrap-mtok w1) ffo)
+                        (res/Err (leg4-hal-err->fs-err ffo)))
+                  (let* ((w2 (make-nvmefswrap (nvme/nvmefsres-state ffb) (nvmefswrap-q w1) (nvmefswrap-ctrl w1) (nvmefswrap-reg w1) (nvmefswrap-mtok w1) ffo))
+                         (p1 (leg4-nvme-erase-pass w2 blk etok t 255 0 n)))
+                    (if (res/err-p (cdr p1)) p1
+                      (let ((f1 (leg4-nvme-flush (car p1) nil)))
+                        (if (res/err-p (cdr f1)) f1
+                          (leg4-nvme-erase-verify (car f1) blk etok))))))))))))))
 
-;; True iff every byte in s[i..n) equals 0xFF.
-(def- all-ff-p ((s str) (i i64) (n i64)) -> bool
-  (cond ((fx>= i n) t)
-        ((not (fx= (byte s i) 255)) nil)
-        (t (all-ff-p s (fx+ i 1) n))))
+;; Mark all blank (all-0xFF) 4 KiB blocks [blk..n) verified in NvmeFsState using REAL NVMe READ readback.
+(def- leg4-nvme-mark-blanks ((w NvmeFsWrap) (blk i64) (n i64)) -> nvme/NvmeFsState
+  (if (fx>= blk n)
+    (nvmefswrap-fs w)
+    (let* ((rd (leg4-nvme-read-lbas-drv w (fx* blk 8) 8 ""))
+           (fs1 (if (and (res/ok-p rd) (all-ff-p (res/ok-val rd) 0 (len (res/ok-val rd))))
+                  (nvme/nvmefsres-state (nvme/nvme-fs-mark-blank-verified (nvmefswrap-fs w) blk (res/ok-val rd)))
+                  (nvmefswrap-fs w))))
+      (leg4-nvme-mark-blanks (make-nvmefswrap fs1 (nvmefswrap-q w) (nvmefswrap-ctrl w) (nvmefswrap-reg w) (nvmefswrap-mtok w) (nvmefswrap-last-out w))
+                             (fx+ blk 1) n))))
 
-;; Build a real AlienFS fsw/FsBackend backed by os_hal_nvme + os_hal_sim_dev (SimNvmeCtrl, 256 LBAs = 128 KiB).
-(def- leg4-make-nvme-backend () -> fsw/FsBackend
+;; Verify every 4 KiB block covering [off, off+n) is blank via REAL NVMe READ + nvme-fs-is-range-blank-p.
+(def- leg4-nvme-range-blank-loop ((w NvmeFsWrap) (blk i64) (end-blk i64)) -> (res/Result bool str)
+  (if (fx>= blk end-blk)
+    (res/Ok t)
+    (let ((rd (leg4-nvme-read-lbas-drv w (fx* blk 8) 8 "")))
+      (cond
+        ((res/err-p rd) (res/Err (res/err-err rd)))
+        ((nvme/nvme-fs-is-range-blank-p (nvmefswrap-fs w) blk (res/ok-val rd))
+         (leg4-nvme-range-blank-loop w (fx+ blk 1) end-blk))
+        (t (res/Ok nil))))))
+
+;; Build a real AlienFS fsw/FsBackend backed by os_hal_nvme + os_hal_sim_dev (fault-mode: 0=ok, 1=stale-prom, 2=clean-wr, 3=indet-fl).
+(def- leg4-make-nvme-backend ((fault-mode i64)) -> fsw/FsBackend
   (fsw/make-fsbackend
     "hal-nvme-sim-dev" 4096 512 131072 nil t
-    ;; read-slice
+    ;; read-slice (through real NVMe READ SQE/CQE)
     (lambda ((m any) (off i64) (n i64)) -> (res/Result str str)
       (let* ((lba0 (fx/ off 512)) (rem (fxmod off 512))
              (nlbas (fx/ (fx+ rem (fx+ n 511)) 512))
-             (raw (leg4-nvme-read-lbas (nvmefswrap-ctrl m) lba0 nlbas nil)))
-        (res/Ok (sub raw rem (fx+ rem n)))))
+             (rd (leg4-nvme-read-lbas-drv m lba0 nlbas "")))
+        (if (res/err-p rd) rd (res/Ok (sub (res/ok-val rd) rem (fx+ rem n))))))
     ;; write-slice
     (lambda ((m any) (off i64) (data str)) -> (pair any (res/Result bool str))
-      (leg4-nvme-write-lbas m (fx/ off 512) data))
-    ;; erase-block
+      (let ((w-in (if (fx= fault-mode 2)
+                    (make-nvmefswrap (nvme/nvme-fs-end-generation (nvmefswrap-fs m)) (nvmefswrap-q m)
+                                     (nvmefswrap-ctrl m) (nvmefswrap-reg m) (nvmefswrap-mtok m) (nvmefswrap-last-out m))
+                    m)))
+        (leg4-nvme-write-lbas w-in (fx/ off 512) data)))
+    ;; erase-block (through full real nvme-fs-* erase transaction)
     (lambda ((m any) (blk i64)) -> (pair any (res/Result bool str))
       (leg4-nvme-erase-blk m blk))
-    ;; is-range-blank
+    ;; is-range-blank (real NVMe READ SQE/CQE + nvme-fs-is-range-blank-p for full 4 KiB blocks, sub-block READ for slots)
     (lambda ((m any) (off i64) (n i64)) -> (res/Result bool str)
-      (let* ((raw (leg4-nvme-read-lbas (nvmefswrap-ctrl m) (fx/ off 512) (fx/ n 512) nil)))
-        (res/Ok (all-ff-p raw 0 (len raw)))))
+      (if (and (fx= (fxmod off 4096) 0) (fx= (fxmod n 4096) 0) (fx> n 0))
+        (leg4-nvme-range-blank-loop m (fx/ off 4096) (fx/ (fx+ off n) 4096))
+        (let* ((lba0 (fx/ off 512)) (rem (fxmod off 512))
+               (nlbas (fx/ (fx+ rem (fx+ n 511)) 512))
+               (rd (leg4-nvme-read-lbas-drv m lba0 nlbas "")))
+          (if (res/err-p rd) (res/Err (res/err-err rd))
+            (let ((sl (sub (res/ok-val rd) rem (fx+ rem n))))
+              (res/Ok (and (not (has (nvme/nvmefsstate-erasing (nvmefswrap-fs m)) (fx/ off 4096)))
+                           (all-ff-p sl 0 (len sl)))))))))
     ;; range-maybe-torn
     (lambda ((_m any) (_off i64) (_n i64)) -> (res/Result bool str) (res/Ok nil))
     ;; range-pending-erase
@@ -1432,49 +1906,53 @@
     (lambda ((m any)) -> (pair any (res/Result (pair i64 i64) str))
       (let* ((tok (if (fx= (nvmefswrap-mtok m) 0) 1 (nvmefswrap-mtok m)))
              (r (nvme/nvme-fs-open-ro (nvmefswrap-fs m) tok))
+             (o (nvme/nvmefsres-out r))
              (gen (nvme/nvme-fs-attachment-gen (nvme/nvmefsres-state r))))
-        (match (nvme/nvmefsres-out r)
+        (match o
           ((ht/DevOk _ _)
-           (cons (make-nvmefswrap (nvme/nvmefsres-state r) (nvmefswrap-q m) (nvmefswrap-ctrl m) (nvmefswrap-reg m) tok)
+           (cons (make-nvmefswrap (nvme/nvmefsres-state r) (nvmefswrap-q m) (nvmefswrap-ctrl m) (nvmefswrap-reg m) tok o)
                  (res/Ok (cons tok gen))))
           (e (cons m (res/Err (leg4-hal-err->fs-err e)))))))
     ;; promote-rw
     (lambda ((m any) (tok i64) (exp-gen i64) (_wit str)) -> (pair any (res/Result bool str))
-      (let ((r (nvme/nvme-fs-promote-rw (nvmefswrap-fs m) tok exp-gen)))
-        (match (nvme/nvmefsres-out r)
+      (let* ((fs0 (if (fx= fault-mode 1) (nvme/nvme-fs-end-generation (nvmefswrap-fs m)) (nvmefswrap-fs m)))
+             (r (nvme/nvme-fs-promote-rw fs0 tok exp-gen))
+             (o (nvme/nvmefsres-out r)))
+        (match o
           ((ht/DevOk _ _)
-           (let ((fs1 (leg4-nvme-mark-blanks (nvme/nvmefsres-state r) (nvmefswrap-ctrl m) 0 32)))
-             (cons (make-nvmefswrap fs1 (nvmefswrap-q m) (nvmefswrap-ctrl m) (nvmefswrap-reg m) tok)
-                   (res/Ok t))))
-          (e (cons (make-nvmefswrap (nvme/nvmefsres-state r) (nvmefswrap-q m) (nvmefswrap-ctrl m) (nvmefswrap-reg m) tok)
+           (let* ((w1 (make-nvmefswrap (nvme/nvmefsres-state r) (nvmefswrap-q m) (nvmefswrap-ctrl m) (nvmefswrap-reg m) tok o))
+                  (fs1 (leg4-nvme-mark-blanks w1 0 32)))
+             (cons (make-nvmefswrap fs1 (nvmefswrap-q m) (nvmefswrap-ctrl m) (nvmefswrap-reg m) tok o) (res/Ok t))))
+          (e (cons (make-nvmefswrap (nvme/nvmefsres-state r) (nvmefswrap-q m) (nvmefswrap-ctrl m) (nvmefswrap-reg m) tok o)
                    (res/Err (leg4-hal-err->fs-err e)))))))
-    ;; read-key-block
+    ;; read-key-block (through real NVMe READ SQE/CQE)
     (lambda ((m any) (ab i64)) -> (res/Result str str)
-      (res/Ok (leg4-nvme-read-lbas (nvmefswrap-ctrl m) (fx* (fx+ 2 ab) 8) 8 nil)))
+      (let ((lba (nvme/nvme-fs-write-key-block-lba (nvme/nvmefsstate-qual (nvmefswrap-fs m)) ab)))
+        (if (fx< lba 0) (res/Err "ERR_ARG") (leg4-nvme-read-lbas-drv m lba 8 ""))))
     ;; write-key-block
     (lambda ((m any) (ab i64) (kbytes str)) -> (pair any (res/Result bool str))
-      (leg4-nvme-write-lbas m (fx* (fx+ 2 ab) 8) kbytes))
+      (let ((lba (nvme/nvme-fs-write-key-block-lba (nvme/nvmefsstate-qual (nvmefswrap-fs m)) ab)))
+        (if (fx< lba 0) (cons m (res/Err "ERR_ARG")) (leg4-nvme-write-lbas m lba kbytes))))
     ;; flush
     (lambda ((m any)) -> (pair any (res/Result bool str))
-      (leg4-nvme-flush m))))
+      (leg4-nvme-flush m (fx= fault-mode 3)))))
 
-;; Leg 4b: Exercise real os_fs_core + os_fs_log + os_fs_store over os_hal_nvme + os_hal_sim_dev.
+;; Leg 4b: Exercise real os_fs_core + os_fs_log + os_fs_store over REAL os_hal_nvme + os_hal_sim_dev.
 (def- test-leg4-alienfs-nvme () -> (list (pair str bool))
   (let* ((ctrl0 (sim/sim-nvme-ctrl-v14-lbas 256))
          (id0 (res/ok-val (nvme/nvme-decode-identify (sim/simnvmectrl-ver ctrl0)
                             (sim/simnvmectrl-id-ctrl ctrl0) (sim/simnvmectrl-id-ns ctrl0))))
          (qual (nvme/nvme-qualify-partition id0 0 256 (nvme/NVME-EVIDENCE-TWO-PHASE)))
          (reg0 (hc/halres-reg (hc/hal-attach (hc/halres-reg (hc/hal-add-device (hc/hal-reg-empty 1 1000 1 1 1) 50 13 5)) 5 45 1)))
+         (ok0 (hc/hal-ok (ht/DvNone) 0))
          (fs0 (nvme/nvme-fs-init qual 1 1 10 20))
          ((qa0 nvme/NvmeQueueAlloc) (nvme/nvme-q-alloc-init))
          ((qa1 nvme/NvmeQueueAlloc) (nvme/nvme-fs-create-queue qa0 fs0 1 16))
-         (q0 (nvme/nvme-q-alloc-queue qa1))
-         (fs1 (nvme/nvme-q-alloc-state qa1))
-         (w0 (make-nvmefswrap fs1 q0 ctrl0 reg0 0))
-         (be (leg4-make-nvme-backend))
+         (w0 (make-nvmefswrap (nvme/nvme-q-alloc-state qa1) (nvme/nvme-q-alloc-queue qa1) ctrl0 reg0 0 ok0))
+         (be (leg4-make-nvme-backend 0))
          (u16 (repeat-byte 34 16))
-         ;; Format, register domains, create space, mint root cap, create + atomic tx-commit!
          (fmt (fss/os-fs-format be w0 1 u16 "nvme-nonce"))
+         (w-fmt (fss/fsstore-media (res/ok-val fmt)))
          (st0 (fss/os-fs-register-domain (fss/os-fs-register-domain (res/ok-val fmt) 1 "kernel" nil) 3 "app" nil))
          (o-sp (fsc/os-fs-create-space st0 1 "nvme-sp" 3 0 nil nil 65536 0 32 4 16384 4096))
          (mc (fss/os-fs-mint-root-cap (fsw/fsoutcome-store o-sp) 1))
@@ -1486,50 +1964,77 @@
          (o-tx (fsc/os-fs-tx-commit (fsw/fsoutcome-store o-c1) tx1 4200))
          (st-comm (fsw/fsoutcome-store o-tx))
          (w-comm (fss/fsstore-media st-comm))
-         ;; Trigger sim-nvme-power-cut + end-generation + reattach + remount!
-         (ctrl-cut (sim/sim-nvme-power-cut (nvmefswrap-ctrl w-comm) 0))
-         (fs-re (nvme/nvme-fs-reattach (nvme/nvme-fs-end-generation (nvmefswrap-fs w-comm)) 2 30 40))
+         ;; Dirty NVMe crash-cut (Opus L5 + Sol H4): write unflushed volatile block 20, verify dirty BEFORE cut, cut, verify blank AFTER!
+         (w-dirty-r (leg4-nvme-write-lbas w-comm (fx* 20 8) (repeat-byte 99 512)))
+         (w-dirty (car w-dirty-r))
+         (rd-dirty-pre ((fsw/fsbackend-read-slice be) w-dirty (fx* 20 4096) 512))
+         (pre-blank ((fsw/fsbackend-is-range-blank be) w-dirty (fx* 20 4096) 4096))
+         (ctrl-cut (sim/sim-nvme-power-cut (nvmefswrap-ctrl w-dirty) 0))
+         (fs-re (nvme/nvme-fs-reattach (nvme/nvme-fs-end-generation (nvmefswrap-fs w-dirty)) 2 30 40))
          ((qa2 nvme/NvmeQueueAlloc) (nvme/nvme-fs-create-queue qa1 fs-re 2 16))
-         (w-re (make-nvmefswrap (nvme/nvme-q-alloc-state qa2) (nvme/nvme-q-alloc-queue qa2) ctrl-cut reg0 1))
+         (w-re (make-nvmefswrap (nvme/nvme-q-alloc-state qa2) (nvme/nvme-q-alloc-queue qa2) ctrl-cut reg0 1 ok0))
          (rmnt (fss/os-fs-mount be w-re 1 nil 0 "reboot-nvme" (fss/fsstore-domains st-comm) nil nil nil 4096))
          (st-rec (res/ok-val rmnt))
+         (w-live (fss/fsstore-media st-rec))
+         (post-blank ((fsw/fsbackend-is-range-blank be) w-live (fx* 20 4096) 4096))
+         (rd-post-cut ((fsw/fsbackend-read-slice be) w-live (fx* 20 4096) 4096))
          (mc2 (fss/os-fs-mint-root-cap st-rec 1))
          (rd1 (fsc/os-fs-read (car (res/ok-val mc2)) (oacc/caprecord-slot-id (cdr (res/ok-val mc2))) 3 5000 1 1))
          (rd2 (fsc/os-fs-read (car (res/ok-val mc2)) (oacc/caprecord-slot-id (cdr (res/ok-val mc2))) 3 5000 1 2))
-         ;; Negative 1: Attachment-generation change refuses nvme-fs-promote-rw with ERR_STALE!
-         (ro-r (nvme/nvme-fs-open-ro (nvmefswrap-fs w-re) 1))
-         (fs-ended (nvme/nvme-fs-end-generation (nvme/nvmefsres-state ro-r)))
-         (prom-bad (nvme/nvme-fs-promote-rw fs-ended 1 2))
-         ;; Negative 2: Exclusive erase refused while an active write is in-flight on block 22!
-         (w-live (fss/fsstore-media st-rec))
-         (plan1 (res/ok-val (nvme/nvme-build-prp 65536 512 65536 262144 196608 131072)))
-         (adm-inflight (nvme/nvme-fs-admit-write (nvmefswrap-fs w-live) (nvmefswrap-q w-live) (fx* 22 8) 1 plan1 nil))
-         (wseq-in (at (nvme/nvmefsiores-val adm-inflight) 0))
-         (fs-inflight (nvme/nvme-fs-mark-write-issued (nvme/nvmefsiores-state adm-inflight) wseq-in))
-         (erase-busy (nvme/nvme-fs-begin-erase fs-inflight 22))
-         ;; Negative 3: Root 23 indeterminate (lost CQE / None proof) vs clean error (out-of-range LBA pre-submit)!
-         (cmp-indet (nvme/nvme-fs-complete-write fs-inflight wseq-in 2 (res/None) nil t))
-         (adm-clean (nvme/nvme-fs-admit-write (nvmefswrap-fs w-live) (nvmefswrap-q w-live) 99999 1 plan1 nil))
-         ;; Two-phase erase on unused block 25 (0x00 -> flush -> 0xFF -> flush) leaves block blank-verified!
-         (er25 (leg4-nvme-erase-blk w-live 25))
-         (raw25 (leg4-nvme-read-lbas (nvmefswrap-ctrl (car er25)) (fx* 25 8) 8 nil)))
+         ;; Negative 1 (Sol M3): Stale promotion routed through fss/os-fs-mount refuses with ERR_STALE!
+         (mnt-stale (fss/os-fs-mount (leg4-make-nvme-backend 1) w-re 1 nil 0 "stale-nvme"
+                                     (fss/fsstore-domains st-comm) nil nil nil 4096))
+         ;; Negative 2 (Sol M3): Busy erase routed through fsl/os-fs-erase-blocks-range (in-flight write on blk 21)!
+         (pl1 (res/ok-val (nvme/nvme-build-prp 65536 512 65536 262144 196608 131072)))
+         (a-b21 (nvme/nvme-fs-admit-write (nvmefswrap-fs w-live) (nvmefswrap-q w-live) (fx* 21 8) 1 pl1 nil))
+         (fs-b21 (nvme/nvme-fs-mark-write-issued (nvme/nvmefsiores-state a-b21) (at (nvme/nvmefsiores-val a-b21) 0)))
+         (w-busy (make-nvmefswrap fs-b21 (nvme/nvmefsiores-q a-b21) (nvmefswrap-ctrl w-live) reg0 1 ok0))
+         (er-busy (fsl/os-fs-erase-blocks-range be w-busy 21 22 nil))
+         ;; Negative 3 (Sol M3): Root 23 clean (DevErrClean) vs indeterminate (DevErrIndeterminate) via mounted fsc/os-fs-create-space!
+         (fs-fmt-re (nvme/nvme-fs-reattach (nvme/nvme-fs-end-generation (nvmefswrap-fs w-fmt)) 2 35 45))
+         ((qa3 nvme/NvmeQueueAlloc) (nvme/nvme-fs-create-queue qa2 fs-fmt-re 3 16))
+         (w-fmt-re (make-nvmefswrap (nvme/nvme-q-alloc-state qa3) (nvme/nvme-q-alloc-queue qa3)
+                                    (nvmefswrap-ctrl w-fmt) reg0 1 ok0))
+         (st-cln (res/ok-val (fss/os-fs-mount (leg4-make-nvme-backend 2) w-fmt-re 1 nil 0 "cln-nvme"
+                                              (fss/fsstore-domains st-comm) nil nil nil 4096)))
+         (o-cln (fsc/os-fs-create-space st-cln 1 "cln-sp" 3 0 nil nil 65536 0 32 4 16384 4096))
+         (st-ind (res/ok-val (fss/os-fs-mount (leg4-make-nvme-backend 3) w-fmt-re 1 nil 0 "ind-nvme"
+                                              (fss/fsstore-domains st-comm) nil nil nil 4096)))
+         (o-ind (fsc/os-fs-create-space st-ind 1 "ind-sp" 3 0 nil nil 65536 0 32 4 16384 4096))
+         ;; Full REAL nvme-fs-* two-phase erase + verify-read + complete-erase on dirty block 25!
+         (w25-d (car (leg4-nvme-write-lbas w-live (fx* 25 8) (repeat-byte 66 512))))
+         (w25-f (car (leg4-nvme-flush w25-d nil)))
+         (er25 (leg4-nvme-erase-blk w25-f 25))
+         (rd25 (leg4-nvme-read-lbas-drv (car er25) (fx* 25 8) 8 "")))
     (list
-      (ck "alienfs+nvme: format, create-space, create, and atomic tx-commit succeed over NVMe SQE/CQE"
+      (ck "alienfs+nvme: format, create-space, create, and atomic tx-commit succeed over real NVMe READ/WRITE/ERASE"
           (and (res/ok-p fmt) (fx= (fsw/fsoutcome-kind o-sp) (fsw/FS-OUTCOME-OK))
                (fx= (fsw/fsoutcome-kind o-c1) (fsw/FS-OUTCOME-OK))
                (fx= (fsw/fsoutcome-kind o-tx) (fsw/FS-OUTCOME-OK))))
-      (ck "alienfs+nvme: power-cut + reattach + remount recovers both committed objects intact"
-          (and (res/ok-p rmnt) (res/ok-p (cdr rd1)) (equal (res/ok-val (cdr rd1)) "hello-nvme-v1")
-               (res/ok-p (cdr rd2)) (equal (res/ok-val (cdr rd2)) "tx-nvme-v2")))
-      (ck "alienfs+nvme: attachment-generation end refuses promote-rw with ERR_STALE"
-          (match (nvme/nvmefsres-out prom-bad) ((ht/DevErrClean code _) (equal code "ERR_STALE")) (_ nil)))
-      (ck "alienfs+nvme: exclusive erase refused while write is in-flight on block 22"
-          (match (nvme/nvmefsres-out erase-busy) ((ht/DevErrClean _ _) t) (_ nil)))
-      (ck "alienfs+nvme: Root 23 maps lost CQE to ERR_INDETERMINATE and bad LBA to ERR_IO (clean)"
-          (and (s/starts-with (leg4-hal-err->fs-err (nvme/nvmefsres-out cmp-indet)) "ERR_INDETERMINATE")
-               (s/starts-with (leg4-hal-err->fs-err (nvme/nvmefsiores-out adm-clean)) "ERR_IO")))
-      (ck "alienfs+nvme: two-phase erase (0x00->flush->0xFF->flush) restores block 25 to all-0xFF blank"
-          (and (res/ok-p (cdr er25)) (all-ff-p raw25 0 (len raw25)))))))
+      (ck "alienfs+nvme: power-cut discards dirty volatile blk 20 (99 -> 0xFF) and recovers both objects intact"
+          (and (res/ok-p (cdr w-dirty-r)) (res/ok-p rd-dirty-pre) (fx= (byte (res/ok-val rd-dirty-pre) 0) 99)
+               (res/ok-p pre-blank) (not (res/ok-val pre-blank))
+               (res/ok-p rmnt) (res/ok-p (cdr rd1)) (equal (res/ok-val (cdr rd1)) "hello-nvme-v1")
+               (res/ok-p (cdr rd2)) (equal (res/ok-val (cdr rd2)) "tx-nvme-v2")
+               (res/ok-p post-blank) (res/ok-val post-blank)
+               (res/ok-p rd-post-cut) (all-ff-p (res/ok-val rd-post-cut) 0 4096)))
+      (ck "alienfs+nvme: stale promotion routed through os-fs-mount refuses with ERR_STALE"
+          (and (res/err-p mnt-stale) (s/contains (res/err-err mnt-stale) "ERR_STALE")))
+      (ck "alienfs+nvme: busy erase routed through os-fs-erase-blocks-range refuses cleanly (DevErrClean)"
+          (and (res/err-p (at er-busy 2)) (not (at er-busy 1))
+               (match (nvmefswrap-last-out (at er-busy 0)) ((ht/DevErrClean _ _) t) (_ nil))))
+      (ck "alienfs+nvme: Root 23 routes DevErrClean->ERR-CLEAN and DevErrIndeterminate->INDETERMINATE+quarantine"
+          (and (fx= (fsw/fsoutcome-kind o-cln) (fsw/FS-OUTCOME-ERR-CLEAN))
+               (not (fss/os-fs-store-quarantined-p (fsw/fsoutcome-store o-cln)))
+               (match (nvmefswrap-last-out (fss/fsstore-media (fsw/fsoutcome-store o-cln)))
+                 ((ht/DevErrClean code _) (equal code "ERR_STALE")) (_ nil))
+               (fx= (fsw/fsoutcome-kind o-ind) (fsw/FS-OUTCOME-INDETERMINATE))
+               (fss/os-fs-store-quarantined-p (fsw/fsoutcome-store o-ind))
+               (match (nvmefswrap-last-out (fss/fsstore-media (fsw/fsoutcome-store o-ind)))
+                 ((ht/DevErrIndeterminate _ _) t) (_ nil))))
+      (ck "alienfs+nvme: real nvme-fs-* erase transaction + verify-read restores dirty blk 25 to all-0xFF blank"
+          (and (res/ok-p (cdr er25)) (res/ok-p rd25)
+               (nvme/nvme-fs-is-range-blank-p (nvmefswrap-fs (car er25)) 25 (res/ok-val rd25)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Entry Point
@@ -1537,8 +2042,9 @@
 
 ;; Run all four cross-subsystem integration legs and exit non-zero on any failure.
 (def xa-cli-main () -> i64 !io
-  (let* ((r1a (section "Leg 1a. P7 HID -> inputd pipeline" (test-leg1-hid-inputd)))
-         (r1b (section "Leg 1b. P7 inputd -> os_input WYSIWYC router" (test-leg1-input-router)))
+  (let* ((l1a (run-leg1-hid-inputd))
+         (r1a (section "Leg 1a. P7 HID -> inputd pipeline" (leg1alive-checks l1a)))
+         (r1b (section "Leg 1b. P7 inputd -> os_input WYSIWYC router" (test-leg1-input-router l1a)))
          (r1c (section "Leg 1c. P7 os_consent <-> os_power_xn teardown" (test-leg1-consent-power-xn)))
          (r2a (section "Leg 2a. os_rng <-> os_net_entropy_hal" (test-leg2-rng-entropy)))
          (r2b (section "Leg 2b. LinkBackend <-> os_net_{virtio,l2l3,core}" (test-leg2-link-backend)))
