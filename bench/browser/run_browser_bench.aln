@@ -227,10 +227,10 @@
          (_ (bench-layout leg-doc env0 200))
          (t5b (sys-time-ns))
          ;; B3a Full 720p Paint (AML vs Legacy) + B3b Dirty-Tile Incremental Repaint (1/15 dirty tile!)
-         (cmds0 (pt/build-display-list box0))
-         (cmds1 (pt/build-display-list box1))
-         (lcmds0 (pt/build-display-list lbox0))
          (vp (lay/make-rectq4 0 0 (* 1280 16) (* 720 16)))
+         (cmds0 (pt/build-display-list-visible box0 (map) vp))
+         (cmds1 (pt/build-display-list-visible box1 (map) vp))
+         (lcmds0 (pt/build-display-list-visible lbox0 (map) vp))
          (fr0 (match (pt/compositor-validate-display-list "tab-0" 1 1 vp cmds0 (map) 0 lims) ((res/Ok f) f) ((res/Err e) (error e))))
          (fr1 (match (pt/compositor-validate-display-list "tab-0" 1 1 vp cmds1 (map) 0 lims) ((res/Ok f) f) ((res/Err e) (error e))))
          (lfr0 (match (pt/compositor-validate-display-list "tab-0" 1 1 vp lcmds0 (map) 0 lims) ((res/Ok f) f) ((res/Err e) (error e))))
@@ -299,7 +299,8 @@
          (jbc-ns (/ (- tj1 tj0) 5000))
          (jfast-us (/ (- tj2 tj1) 1000000))
          (js-us (/ (- t11 t10) 200000)))
-    (print (cat "=== AlienBrowser V8 Benchmark Results: AML vs Legacy (200-card / ~1,000-node corpus) ===\n"
+    (print (cat "=== AlienBrowser V11 Benchmark Results: AML vs Legacy (200-card / ~1,000-node corpus) ===\n"
+                "  Suite          : alien_browser_v11\n"
                 "  W1 Wire Size   : HTML+CSS=" (str (len html-src)) " B (gz " (str gz-html) " B)"
                 " | .aml=" (str (len aml-src)) " B (gz " (str gz-aml) " B)"
                 " | .amlb-v2=" (str (len amlb)) " B (gz " (str gz-amlb) " B; v1=" (str (len amlb-v1)) " B)\n"
