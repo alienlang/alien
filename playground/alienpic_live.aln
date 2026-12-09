@@ -222,18 +222,18 @@
   (v-node 4 k (vec (make-prop 2 fg) (make-prop 3 sz) (make-prop 4 700) (make-prop 100 s))
     nil nil (default-style) nil))
 
-;; Render a rounded tappable button bound to handler ID hid.
+;; Render a rounded tappable button bound to handler ID hid (>= 704 q4 = 44 pt a11y target).
 (def btn ((k i64) (bg i64) (fg i64) (lbl str) (hid i64))
   (v-node 5 k (vec (make-prop 1 bg) (make-prop 2 fg) (make-prop 3 192) (make-prop 4 700)
                 (make-prop 5 240) (make-prop 100 lbl))
     (vec (make-bind 2 hid)) nil
-    (make-style -1 448 0 536870911 0 536870911 48 128 48 128 0 0 1 -1 1 1 255) nil))
+    (make-style -1 704 0 536870911 0 536870911 48 128 48 128 0 0 1 -1 1 1 255) nil))
 
-;; Render one native bottom bar icon tab with platform chrome indicator.
-(def pg-tab ((k i64) (nm str) (act bool) (fg i64) (hid i64))
+;; Render one native bottom bar icon tab with platform chrome indicator & 44 pt a11y target.
+(def pg-tab ((k i64) (nm str) (lbl str) (act bool) (fg i64) (hid i64))
   (v-node 7 k (vec (make-prop 2 fg) (make-prop 102 nm)
-                (make-prop 104 (if act "chrome:tab_active" "")))
-    (vec (make-bind 2 hid)) nil (rs 448 80) nil))
+                (make-prop 103 lbl) (make-prop 104 (if act "chrome:tab_active" "")))
+    (vec (make-bind 2 hid)) nil (rs 704 80) nil))
 
 ;; Render an image view with pinch/pan transform and spring snap-back animation.
 (def pimg ((k i64) (photo str) (x (vec i64)) (act bool) (h i64))
@@ -326,22 +326,24 @@
                  (vec (tx 1 (vec-get pl 3) 272 "AlienPic Live")
                    (btn 2 (vec-get pl 6) -1 "+ Upload" 10)
                    (btn 3 (vec-get pl 7) -1 "AI" 11)
+                   (btn 5 (vec-get pl 5) (vec-get pl 3) "Sync" 2)
                    (btn 4 (vec-get pl 5) (vec-get pl 3) (if (= dk 1) "Light" "Dark") 1))
-                 (rs 800 112) nil)
+                 (rs 864 112) nil)
                (v-node 12 5 (vec (make-prop 108 "alienpic.sync_bridge") (make-prop 109 sync-cfg))
                  (vec (make-bind 18 99)) nil (vs 432 0 0) nil)
                (v-node 2 3 (vec (make-prop 1 (vec-get pl 0))) nil
                  (vec (chip fw pl -1) (chip fw pl 0) (chip fw pl 1) (chip fw pl 2)
                    (chip fw pl 3) (chip fw pl 4) (chip fw pl 5))
-                 (rs 592 80) nil)
+                 (make-style -1 800 0 536870911 0 536870911 48 80 48 80 80 0 1 -1 1 0 255
+                   (pack-layout-flags 1 0 0)) nil)
                (v-node 9 4 (vec (make-prop 20 (vec-get m 2)))
                  (vec (make-bind 12 2))
                  nil (vs -1 0 1) (vec 42 n 5520 1 4 0 (vec-get m 3)))
                (v-node 2 6 (vec (make-prop 1 (vec-get pl 1)) (make-prop 104 "chrome:tabbar")) nil
-                 (vec (pg-tab 1 "icon:feed" (< fw 0) (vec-get pl 3) 3)
-                   (pg-tab 2 "icon:worlds" (>= fw 0) (vec-get pl 4) 5)
-                   (pg-tab 3 "icon:studio" nil (vec-get pl 4) 1))
-                 (make-style -1 752 0 536870911 0 536870911 64 128 64 128 0 0 1 -1 1 4 255) nil))
+                 (vec (pg-tab 1 "icon:feed" "Feed" (< fw 0) (vec-get pl 3) 3)
+                   (pg-tab 2 "icon:worlds" "Worlds" (>= fw 0) (vec-get pl 4) 5)
+                   (pg-tab 3 "icon:studio" "Theme" nil (vec-get pl 4) 1))
+                 (make-style -1 832 0 536870911 0 536870911 64 128 64 128 0 0 1 -1 1 4 255) nil))
              (vs -1 0 0) nil)))
     (cond
       ((and (= smode 1) (>= aidx 0) (< aidx n))
