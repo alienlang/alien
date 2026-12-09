@@ -1,10 +1,11 @@
 #!/usr/bin/env alien-run
-;;; tools/os_capstone_pack.aln -- AlienOS Capstone Wave 1 Policy Certificate Validator, Signer & Disk Packer
+;;; tools/os_capstone_pack.aln -- AlienOS Capstone Wave 1+2 Policy Certificate Validator, Signer & Disk Packer
 ;;;
 ;;; Consumes unmodified peer AlienOS decision kernels and wire codecs to validate all six CAPSTONE-KVM-V1
 ;;; policy certificates (AOSP1, AOSBS1, AOSN1, AOSD1, AOSH1, AOSI1), run SIG-HYBRID-1 (Ed25519 + ML-DSA-65)
-;;; offline signing and verification, emit capstone_policy_tables.h, pack 8 MiB capstone_disk.img images
-;;; (Regions 0..3 including seeded AlienFS CoW volume) with NEG-1/2/3 variants, and verify Region 3 mounts.
+;;; offline signing and verification, emit capstone_policy_tables.h, pack 8 MiB Wave-1 and Wave-2
+;;; capstone_disk.img images (Regions 0..3 including seeded AlienFS CoW volume) with NEG-1/2/3 variants,
+;;; and verify Region 3 mounts.
 
 (import result :as res)
 (import str :as s)
@@ -784,8 +785,8 @@
       ((not (valid-variant-p variant)) (res/Err (cat "unknown --variant: " variant)))
       ((and (equal variant "bad_bundle_alienpic") (not w2))
        (res/Err "bad_bundle_alienpic requires Wave-2 --display and --alienpic"))
-      ((and w2 multi)
-       (res/Err "multi_caller cannot be combined with Wave-2 --display/--alienpic"))
+      ((and w2 (or multi (not (equal probe-elf ""))))
+       (res/Err "--probe / multi_caller cannot be combined with Wave-2 --display/--alienpic"))
       ((and (equal variant "bad_elf_entry") (fx< (len files-elf) 32))
        (res/Err "bad_elf_entry requires files ELF >= 32 bytes"))
       (t
@@ -1113,18 +1114,21 @@
          (ap-path (flag-val args "--alienpic" ""))
          (has-d (not (equal d-path "")))
          (has-ap (not (equal ap-path "")))
+         (has-p (not (equal p-path "")))
          (svn-s (flag-val args "--svn" "2"))
          (r-svn (parse-strict-svn svn-s))
          (variant (flag-val args "--variant" "normal"))
          (in0 (list k-path i-path b-path f-path))
-         (in1 (if (equal p-path "") in0 (append in0 (list p-path))))
+         (in1 (if has-p (append in0 (list p-path)) in0))
          (in-files (if (and has-d has-ap) (append in1 (list d-path ap-path)) in1)))
     (cond
       ((or (equal out-path "") (equal k-path "") (equal i-path "") (equal b-path "") (equal f-path ""))
        (progn (print-err "[FAIL] --pack-disk requires OUT.img --kernel --init --blk --files") 1))
       ((not (eq has-d has-ap))
        (progn (print-err "[FAIL] --display and --alienpic must be passed together") 1))
-      ((and (equal variant "multi_caller") (equal p-path ""))
+      ((and has-p (or has-d has-ap))
+       (progn (print-err "[FAIL] --probe cannot be combined with --display/--alienpic") 1))
+      ((and (equal variant "multi_caller") (not has-p))
        (progn (print-err "[FAIL] --variant multi_caller requires --probe PROBE.elf") 1))
       ((res/err-p r-svn)
        (progn (print-err (cat "[FAIL] " (res/err-err r-svn))) 1))
@@ -1143,18 +1147,24 @@
                       (i-elf (read-file i-path))
                       (b-elf (read-file b-path))
                       (f-elf (read-file f-path))
-                      (p-elf (if (equal p-path "") "" (read-file p-path)))
+                      (p-elf (if has-p (read-file p-path) ""))
                       (d-elf (if has-d (read-file d-path) ""))
-                      (ap-elf (if has-ap (read-file ap-path) ""))
-                      (r-img (pack-capstone-disk d (res/ok-val r-anc) k-elf i-elf b-elf f-elf
-                                                 p-elf d-elf ap-elf svn variant)))
-                 (if (res/err-p r-img)
-                   (progn (print-err (cat "[FAIL] " (res/err-err r-img))) 1)
-                   (progn
-                     (write-file out-path (res/ok-val r-img))
-                     (print (cat "[PASS] packed " out-path " (" (str (len (res/ok-val r-img)))
-                                 " B, variant=" variant ", svn=" (str svn) ")"))
-                     0)))))))))))
+                      (ap-elf (if has-ap (read-file ap-path) "")))
+                 (cond
+                   ((and has-d (fx= (len d-elf) 0))
+                    (progn (print-err "[FAIL] --display ELF file is empty (0 bytes)") 1))
+                   ((and has-ap (fx= (len ap-elf) 0))
+                    (progn (print-err "[FAIL] --alienpic ELF file is empty (0 bytes)") 1))
+                   (t
+                    (let ((r-img (pack-capstone-disk d (res/ok-val r-anc) k-elf i-elf b-elf f-elf
+                                                     p-elf d-elf ap-elf svn variant)))
+                      (if (res/err-p r-img)
+                        (progn (print-err (cat "[FAIL] " (res/err-err r-img))) 1)
+                        (progn
+                          (write-file out-path (res/ok-val r-img))
+                          (print (cat "[PASS] packed " out-path " (" (str (len (res/ok-val r-img)))
+                                      " B, variant=" variant ", svn=" (str svn) ")"))
+                          0))))))))))))))
 
 ;; Handle --verify-fs-region DISK.img.
 (def- cmd-verify-fs ((disk-path str)) -> i64 (!io !fs-ro)

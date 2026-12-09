@@ -52,7 +52,7 @@
       (rm-stale work (cdr names) (and ok removed)))))
 
 ;; Compiles the emitter and emits both the unprivileged leaf blob (x64 + A64 dumps), the D4a ISA leaf blob,
-;; and the Capstone Wave-1 leaf blob (x64 + A64 dumps).
+;; and the Capstone Wave 1+2 leaf blob (x64 + A64 dumps).
 (def- build-leaves ((work str)) -> bool (!fs-ro !fs !io !exec)
   (let* ((emit-src (cat work "/emitter.aln"))
          (exe (cat work "/emitter"))
@@ -77,7 +77,7 @@
                                                  (cat work "/capstone-leaves.x64.airdump")))
          (emit-call exe "xa-capstone-emit-a64-dump" (list (cat work "/capstone-leaves.a64.airdump"))))))
 
-;; Expected leaf counts for the unprivileged module, privileged D4a x86-64 ISA module, and Capstone Wave-1 module.
+;; Expected leaf counts for the unprivileged module, privileged D4a x86-64 ISA module, and Capstone Wave 1+2 module.
 (def- want-leaf-fns () -> i64 60)
 (def- want-isa-fns () -> i64 6)
 (def- want-capstone-fns () -> i64 48)
@@ -85,6 +85,18 @@
 ;; Exact ordered D4a ISA exports emitted by xa-uk-isa-src in kernel_emit.aln.
 (def- expected-isa-exports () -> (list str)
   (list "uk_in8" "uk_out8" "uk_out16" "uk_rdtsc" "uk_rdmsr" "uk_wrmsr"))
+
+;; Exact 48 Capstone Wave 1+2 exports emitted by xa-capstone-mod-src in capstone_leaves.aln.
+(def- expected-capstone-exports () -> (list str)
+  (list "sha256_init_k0" "sha256_init_k1" "sha256_init" "sha256_compress" "sha256_update" "sha256_final"
+        "cap_sha256" "cap_aosb1_leaf" "cap_aosb1_node" "cap_crc32c" "aosc_slot_ok" "cap_aosc_valid"
+        "cap_aosc_check" "cap_aosslot1_frame_check" "cap_ba_release_admit" "cap_egress_allowed"
+        "ipc_ring_push32" "ipc_take32" "ipc_retire32" "sha512_init_k0" "sha512_init_k1" "sha512_init_k2"
+        "sha512_init_k3" "sha512_init" "sha512_compress" "sha512_update" "sha512_final" "fe_set_u"
+        "fe_copy" "fe_carry" "fe_add" "fe_sub" "fe_mul" "fe_pack" "fe_eq" "fe_pow2523" "ed_load_fe_consts"
+        "ed_load_base_l" "ed_scalar_lt_l" "ed_mod_l" "pt_add" "pt_scalarmult" "ed_decode_valid"
+        "cap_ed25519_verify" "cap_ui_commit_allowed" "cap_ui_consent_admit" "cap_ui_activation_ok"
+        "capstone_consent_mint_admit"))
 
 ;; Checks a fixed proper-list length without trusting arbitrary parsed S-expressions.
 (def- list-size-p ((value any) (n i64)) -> bool
@@ -196,7 +208,7 @@
            ".incbin \"unified-isa.elf\"," (str (at blob 0)) "," (str (at blob 1)) "\n"
            ".section .note.GNU-stack,\"\",@progbits\n" body))))
 
-;; Canonical wrapper text for the 44 unprivileged Capstone Wave-1 leaves.
+;; Canonical wrapper text for the 48 unprivileged Capstone Wave 1+2 leaves.
 (def- canonical-capstone-wrapper ((blob any) (lmap (list pair))) -> (? str)
   (let ((body (export-stanzas (map-names lmap nil) "capstone_leaves" lmap "")))
     (if (null body) nil
@@ -291,19 +303,20 @@
            (let ((vp (verify-dump verifier p nil (want-isa-fns) "D4a ISA x86-64")))
              (if (fx> (len vp) 0) vp (verify-isa-unpriv-reject verifier p)))))))))
 
-;; Anchored Capstone MIR gate: 44/44 x86-64 == AArch64 structural parity, canonical map/wrapper parity,
-;; and anchored --strict-unpriv verify-dump on both targets. Returns "" on pass or first failure reason.
+;; Anchored Capstone MIR gate: 48/48 x86-64 == AArch64 == expected-capstone-exports structural parity,
+;; canonical map/wrapper parity, and anchored --strict-unpriv verify-dump on both targets.
 (def- capstone-mir-gate ((work str) (verifier str)) -> str (!fs-ro !exec)
   (let* ((xp (cat work "/capstone-leaves.x64.airdump"))
          (ap (cat work "/capstone-leaves.a64.airdump"))
          (xs (dump-names xp t))
          (as (dump-names ap nil))
+         (want (s/sort-strings (expected-capstone-exports)))
          (nw (want-capstone-fns)))
     (cond
       ((or (null xs) (null as)) "missing or malformed Capstone x86-64 or AArch64 MIR dump")
-      ((not (and (fx= (length xs) nw) (equal xs as)))
-       (cat "Capstone x86-64 (" (str (length xs)) ") and AArch64 (" (str (length as)) ") dumps do not hold the same "
-            (str nw) " leaves"))
+      ((not (and (fx= (length xs) nw) (equal xs as) (equal xs want)))
+       (cat "Capstone x86-64 (" (str (length xs)) ") and AArch64 (" (str (length as))
+            ") dumps do not match the expected " (str nw) " leaves"))
       (t
        (let ((par (blob-parity work "capstone-leaves" xs nw 'capstone)))
          (if (fx> (len par) 0) par
@@ -341,7 +354,7 @@
                (let ((va (verify-dump verifier a-path t (want-leaf-fns) "AArch64")))
                  (if (fx> (len va) 0) va (isa-gate work verifier)))))))))))
 
-;; Prints the gate verdict; checks legacy (60/60 + 6/6) and Capstone (44/44 when required or present).
+;; Prints the gate verdict; checks legacy (60/60 + 6/6) and Capstone (48/48 when required or present).
 (def- report-gate ((work str) (verifier str) (require-cap bool)) -> bool (!fs-ro !exec !io)
   (let* ((do-cap (or require-cap (has-capstone-artifacts work)))
          (why-leg (mir-gate work verifier))
@@ -383,7 +396,7 @@
                    120)
            (build-user work cc ld (cdr names) (fx+ k 1))))))
 
-;; Compiles and links the Wave-1 Capstone Ring-3 service ELFs.
+;; Compiles and links the Capstone Wave 1+2 Ring-3 service ELFs.
 (def- build-cap-users ((work str) (cc str) (ld str) (names (list str))) -> bool (!fs-ro !io !exec)
   (if (null names) t
     (let* ((name (car names))
