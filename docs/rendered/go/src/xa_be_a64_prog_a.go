@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 64 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 65 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2800,8 +2800,8 @@ func xaBeA64TrampTryIrC() any {
 	}
 }
 
-// Emit AArch64 JIT/sandbox invocation and unwind trampolines plus optional hardware SHA-256 and CRC32C leaves.
-func xaBeA64TrampSbIrOpts(shaniP any, crc32cP any) any {
+// Emit AArch64 JIT/sandbox invocation and unwind trampolines plus optional hardware SHA-256, CRC32C, and CPU detect.
+func xaBeA64TrampSbIrOptsCpu(shaniP any, crc32cP any, cpuDetP any) any {
 	return xaAppendFast(
 		xaBeA64TrampSbIrP1(),
 		xaAppendFast(
@@ -2814,13 +2814,18 @@ func xaBeA64TrampSbIrOpts(shaniP any, crc32cP any) any {
 						func() any { if alTruthy(shaniP) { return xaBeA64TrampSha256HwIr() }; return nil }(),
 						xaAppendFast(
 							func() any { if alTruthy(crc32cP) { return xaBeA64TrampCrc32cHwIr() }; return nil }(),
-							xaBeA64TrampCpuDetectIr(),
+							func() any { if alTruthy(cpuDetP) { return xaBeA64TrampCpuDetectIr() }; return nil }(),
 						),
 					),
 				),
 			),
 		),
 	)
+}
+
+// Emit AArch64 JIT/sandbox invocation and unwind trampolines plus optional hardware SHA-256 and CRC32C leaves.
+func xaBeA64TrampSbIrOpts(shaniP any, crc32cP any) any {
+	return xaBeA64TrampSbIrOptsCpu(shaniP, crc32cP, true)
 }
 
 // Emit AArch64 JIT/sandbox invocation and unwind trampolines (`rt_jit_invoke_tramp`, `rt_sb_catch_a64`,

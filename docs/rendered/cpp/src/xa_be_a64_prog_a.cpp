@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 64 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 65 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3138,8 +3138,8 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
   );
 }
 
-/// Emit AArch64 JIT/sandbox invocation and unwind trampolines plus optional hardware SHA-256 and CRC32C leaves.
-[[nodiscard]] AlVal xa_be_a64_tramp_sb_ir_opts(auto shani_p, auto crc32c_p) {
+/// Emit AArch64 JIT/sandbox invocation and unwind trampolines plus optional hardware SHA-256, CRC32C, and CPU detect.
+[[nodiscard]] AlVal xa_be_a64_tramp_sb_ir_opts_cpu(auto shani_p, auto crc32c_p, auto cpu_det_p) {
   return xa_append_fast(
     xa_be_a64_tramp_sb_ir_p1(),
     xa_append_fast(
@@ -3152,13 +3152,18 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
             al_if(al_truthy(shani_p), [&]() { return xa_be_a64_tramp_sha256_hw_ir(); }, [&]() { return nullptr; }),
             xa_append_fast(
               al_if(al_truthy(crc32c_p), [&]() { return xa_be_a64_tramp_crc32c_hw_ir(); }, [&]() { return nullptr; }),
-              xa_be_a64_tramp_cpu_detect_ir()
+              al_if(al_truthy(cpu_det_p), [&]() { return xa_be_a64_tramp_cpu_detect_ir(); }, [&]() { return nullptr; })
             )
           )
         )
       )
     )
   );
+}
+
+/// Emit AArch64 JIT/sandbox invocation and unwind trampolines plus optional hardware SHA-256 and CRC32C leaves.
+[[nodiscard]] AlVal xa_be_a64_tramp_sb_ir_opts(auto shani_p, auto crc32c_p) {
+  return xa_be_a64_tramp_sb_ir_opts_cpu(shani_p, crc32c_p, true);
 }
 
 /// Emit AArch64 JIT/sandbox invocation and unwind trampolines (`rt_jit_invoke_tramp`, `rt_sb_catch_a64`,
