@@ -629,7 +629,7 @@
       (let ((target (get-or opts "--target" "")) (out (get-or opts "--out" "")))
         (if (and (not (equal out ""))
                  (member target (list "ambc" "aot-c11" "ios-arm64" "android-arm64" "android-apk" "wasm" "all")))
-          (if (and (has opts "--aot-only") (member target (list "ambc" "android-apk" "all")))
+          (if (and (has opts "--aot-only") (member target (list "ambc" "android-apk")))
             (fail (cat "build: --aot-only is not supported for --target " target))
             (build-app path target out (has opts "--release") (has opts "--aot-only")
                        (has opts "--direct-arm64") (has opts "--a11y-strict")))
