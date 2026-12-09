@@ -1084,8 +1084,6 @@ static void gpu_reset(Vdev *v) {
     memset(g->res_h, 0, sizeof g->res_h);
     g->scanout_res = 0;
     g->seen_client_flush = 0;
-    g->b1_logged = 0;
-    g->b1_wall_ns = 0;
     g->stall_pending = 0;
     memset(g->scanout, 0, sizeof g->scanout);
 }

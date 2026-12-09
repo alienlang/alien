@@ -1,11 +1,12 @@
 #!/usr/bin/env alien-run
 ;;; bench/alien_os/capstone/run_bench.aln -- AlienOS Capstone 4-vCPU KVM benchmark runner (CAP-B1..CAP-B3).
-;;; Runs quiet-window pinned 4-vCPU KVM measurements on clean release unified.elf (CAP-B1, CAP-B2)
+;;; Runs pinned 4-vCPU KVM measurements on clean release unified.elf (CAP-B1, CAP-B2)
 ;;; and unified_test.elf (CAP-B3), with --scanout-ppm disabled during timed iterations, plus a
 ;;; separate correctness validation pass with --scanout-ppm and --verify-fs-region.
+;;; Enforces 1-minute host loadavg <= 4.0 by default unless --allow-noisy is passed.
 ;;; Usage from repo root:
 ;;;   build/alien-run --lib-dir lib bench/alien_os/capstone/run_bench.aln
-;;;     [--pin C0,C1,C2,C3] [--warmup N] [--iters N]
+;;;     [--pin C0,C1,C2,C3] [--warmup N] [--iters N] [--allow-noisy]
 ;;;     [--out-json PATH] [--out-svg-light PATH] [--out-svg-dark PATH] [--work DIR]
 
 (import sh :as sh)
@@ -116,6 +117,20 @@
   (let ((xs (s/split-ws (read-file "/proc/loadavg"))))
     (cat (car xs) " " (cadr xs) " " (nth 2 xs))))
 
+;; Parse 1-minute loadavg string (e.g. "3.25 ...") as integer hundredths (325), or -1 on error.
+(def- parse-load1-x100 ((la str)) -> i64
+  (let* ((tok (car (s/split-ws la)))
+         (parts (s/split-char tok ".")))
+    (if (null parts)
+      -1
+      (let* ((w (parse-digits (car parts) 0 0 nil))
+             (fstr (if (pairp (cdr parts)) (cadr parts) "00"))
+             (f2 (cond ((fx= (len fstr) 0) "00")
+                       ((fx= (len fstr) 1) (cat fstr "0"))
+                       (t (sub fstr 0 2))))
+             (f (parse-digits f2 0 0 nil)))
+        (if (or (fx< w 0) (fx< f 0)) -1 (fx+ (fx* w 100) f))))))
+
 ;; Public Linux kernel major.minor.patch release without host-specific build tags.
 (def- linux-release () -> str !fs-ro
   (car (s/split-char (s/trim (read-file "/proc/sys/kernel/osrelease")) "-")))
@@ -137,6 +152,7 @@
         ((and (equal a "--out-svg-light") (pairp rest)) (parse-args (cdr rest) (put opts "out-svg-light" (car rest))))
         ((and (equal a "--out-svg-dark") (pairp rest)) (parse-args (cdr rest) (put opts "out-svg-dark" (car rest))))
         ((and (equal a "--work") (pairp rest)) (parse-args (cdr rest) (put opts "work" (car rest))))
+        ((equal a "--allow-noisy") (parse-args rest (put opts "allow-noisy" "1")))
         (t (error (cat "unknown or incomplete argument: " a)))))))
 
 ;; Build unified_x64 binaries (unified.elf, unified_test.elf, kvm_unified, cap_* ELFs) in work.
@@ -188,6 +204,8 @@
          (b1-wall (parse-kv err "cap_b1_wall_us"))
          (b1-line (line-with out "CAP_B1_GUEST"))
          (b2-line (line-with out "CAP_B2_GUEST"))
+         (sk-line (line-with out "CAP_TSC_SKEW"))
+         (sk-us (parse-kv sk-line "max_us"))
          (s1-us (parse-kv b1-line "stage1_us"))
          (sp-us (parse-kv b1-line "spawn_us"))
          (ff-us (parse-kv b1-line "first_flush_us"))
@@ -202,10 +220,13 @@
                   (has-sub out "space3_oid=1")
                   (has-sub err "udp_rx=1")
                   (fx= fl 2)
-                  (fx> b1-wall 0) (fx>= s1-us 0) (fx>= sp-us 0) (fx> ff-us 0)
+                  (fx>= sk-us 0)
+                  (fx> b1-wall 0) (fx> s1-us 0) (fx> sp-us 0) (fx> ff-us 0)
+                  (fx<= (fx+ s1-us sp-us) ff-us)
                   (fx> st-ns 0) (fx> ov-ns st-ns) (fx> cf-ns ov-ns) (fx> en-ns cf-ns)))
       (error (cat "CAP-B1/B2 run failed: rc=" (str (at r 0)) " floor=" (str fl)
-                  " b1_wall=" (str b1-wall) " out=" (s/trim out) " err=" (s/trim err)))
+                  " b1_wall=" (str b1-wall) " s1=" (str s1-us) " sp=" (str sp-us) " ff=" (str ff-us)
+                  " sk=" (str sk-us) " out=" (s/trim out) " err=" (s/trim err)))
       (let* ((tot-ns (fx- en-ns st-ns))
              (exp-ns (fx- cf-ns ov-ns))
              (excl-ns (fx- tot-ns exp-ns)))
@@ -217,7 +238,8 @@
                "b1_first_flush_us" ff-us
                "b2_total_us" (fx/ tot-ns 1000)
                "b2_exposure_us" (fx/ exp-ns 1000)
-               "b2_excl_us" (fx/ excl-ns 1000)))))))
+               "b2_excl_us" (fx/ excl-ns 1000)
+               "tsc_skew_us" sk-us))))))
 
 ;; Execute one pinned 4-vCPU CAP-B3 crash-reclaim-respawn run on unified_test.elf.
 (def- run-b3-once ((work str) (golden str) (pin str)) -> map (!fs-ro !fs !exec)
@@ -239,13 +261,17 @@
          (out (at r 1))
          (err (at r 2))
          (b3-line (line-with out "CAP_B3_GUEST"))
+         (sk-line (line-with out "CAP_TSC_SKEW"))
+         (sk-us (parse-kv sk-line "max_us"))
+         (pf-vec (parse-kv b3-line "pf_vec"))
          (rec-us (parse-kv b3-line "recovery_us"))
          (rec-ns (parse-kv b3-line "recovery_ns"))
          (g1 (parse-kv b3-line "g1"))
          (g2 (parse-kv b3-line "g2")))
-    (if (not (and (fx= (at r 0) 0) (fx> rec-ns 0) (fx> g2 g1) (fx> g1 0)))
-      (error (cat "CAP-B3 run failed: rc=" (str (at r 0)) " out=" (s/trim out) " err=" (s/trim err)))
-      (map "b3_recovery_us" rec-us "b3_recovery_ns" rec-ns))))
+    (if (not (and (fx= (at r 0) 0) (fx= pf-vec 14) (fx>= sk-us 0) (fx> rec-ns 0) (fx> g2 g1) (fx> g1 0)))
+      (error (cat "CAP-B3 run failed: rc=" (str (at r 0)) " pf_vec=" (str pf-vec) " sk=" (str sk-us)
+                  " out=" (s/trim out) " err=" (s/trim err)))
+      (map "b3_recovery_us" rec-us "b3_recovery_ns" rec-ns "tsc_skew_us" sk-us))))
 
 ;; Append sample value v to list stored under key in map m.
 (def- add-sample ((m map) (key str) (v i64)) -> map
@@ -273,13 +299,15 @@
               (add-sample
                 (add-sample
                   (add-sample
-                    (add-sample m "b1_wall_us" (get s "b1_wall_us"))
-                    "b1_stage1_us" (get s "b1_stage1_us"))
-                  "b1_spawn_us" (get s "b1_spawn_us"))
-                "b1_first_flush_us" (get s "b1_first_flush_us"))
-              "b2_total_us" (get s "b2_total_us"))
-            "b2_exposure_us" (get s "b2_exposure_us"))
-          "b2_excl_us" (get s "b2_excl_us"))
+                    (add-sample
+                      (add-sample m "b1_wall_us" (get s "b1_wall_us"))
+                      "b1_stage1_us" (get s "b1_stage1_us"))
+                    "b1_spawn_us" (get s "b1_spawn_us"))
+                  "b1_first_flush_us" (get s "b1_first_flush_us"))
+                "b2_total_us" (get s "b2_total_us"))
+              "b2_exposure_us" (get s "b2_exposure_us"))
+            "b2_excl_us" (get s "b2_excl_us"))
+          "tsc_skew_us" (get s "tsc_skew_us"))
         work golden pin (fx+ k 1) n))))
 
 ;; Run n warmup iterations of CAP-B3.
@@ -297,8 +325,10 @@
       (print-err (cat "  timed  CAP-B3    " (str (fx+ k 1)) "/" (str n)
                       " recovery_us=" (str (get s "b3_recovery_us"))))
       (timed-b3
-        (add-sample (add-sample m "b3_recovery_us" (get s "b3_recovery_us"))
-                    "b3_recovery_ns" (get s "b3_recovery_ns"))
+        (add-sample
+          (add-sample (add-sample m "b3_recovery_us" (get s "b3_recovery_us"))
+                      "b3_recovery_ns" (get s "b3_recovery_ns"))
+          "tsc_skew_us" (get s "tsc_skew_us"))
         work golden pin (fx+ k 1) n))))
 
 ;; True when P6 320x200 RGB PPM byte string b has exact pixel (r,g,bl) at (x,y).
@@ -485,14 +515,17 @@
                 (cat (fmt-iqr-ms r) ", p95 " (fmt-us (get r "p95"))) (get pal "c2")))))
 
 ;; Render the complete 390-wide mobile-friendly SVG chart (light or dark).
-(def- render-svg ((st map) (iters i64) (pin str) (dark bool)) -> str
+(def- render-svg ((st map) (iters i64) (pin str) (quiet bool) (load-before str) (dark bool)) -> str
   (let* ((pal (theme-colors dark))
+         (env-line (if quiet
+                     (cat "Quiet window, zero PPM disk I/O.")
+                     (cat "Load " (car (s/split-ws load-before)) " (--allow-noisy), no PPM I/O.")))
          (top (cat "<text x=\"18\" y=\"30\" font-size=\"18\" font-weight=\"700\" fill=\"" (get pal "title")
                    "\">AlienOS Capstone (4-vCPU KVM)</text>\n"
                    "<text x=\"18\" y=\"50\" font-size=\"13.5\" fill=\"" (get pal "muted") "\">Median of "
                    (str iters) " runs, pinned CPUs " pin ".</text>\n"
-                   "<text x=\"18\" y=\"68\" font-size=\"13.5\" fill=\"" (get pal "muted")
-                   "\">Absolute latencies, zero PPM disk I/O.</text>\n"))
+                   "<text x=\"18\" y=\"68\" font-size=\"13.5\" fill=\"" (get pal "muted") "\">"
+                   env-line "</text>\n"))
          (p1 (svg-panel top 82 "CAP-B1: Cold Boot to First Frame"
                         "Host CLOCK_MONOTONIC + guest clock_ns()" (b1-svg-rows st pal) pal))
          (p2 (svg-panel (car p1) (cdr p1) "CAP-B2: Signed App Vertical Slice"
@@ -536,82 +569,101 @@
          (known-freq (cpu-flag-in cpuinfo "tsc_known_freq"))
          (tsc-scale (cpu-flag-in cpuinfo "tsc_scale"))
          (hyp (cpu-flag-in cpuinfo "hypervisor"))
-         (load-before (read-loadavg)))
-    (print-err (cat "capstone bench: work=" work " pin=" pin " warmup=" (str warmup) " iters=" (str iters)))
-    (build-unified work)
-    (let* ((golden-rel (cat work "/golden_rel.img"))
-           (golden-test (cat work "/golden_test.img"))
-           (_ (pack-w3-disk work (cat work "/unified.elf") golden-rel))
-           (_ (pack-w3-disk work (cat work "/unified_test.elf") golden-test))
-           (_ (warmup-b1b2 work golden-rel pin 0 warmup))
-           (m1 (timed-b1b2 (map) work golden-rel pin 0 iters))
-           (_ (warmup-b3 work golden-test pin 0 warmup))
-           (m2 (timed-b3 m1 work golden-test pin 0 iters))
-           (val (run-validation-pass work golden-rel pin))
-           (load-after (read-loadavg))
-           (st (compute-all-stats m2))
-           (host-meta
-             (map "isa" "x86-64"
-                  "cpu_model" (cpu-model cpuinfo)
-                  "logical_cpus" ncpus
-                  "pinned_cpus" pin
-                  "vcpus" 4
-                  "linux_release" (linux-release)
-                  "hypervisor_guest" (if hyp (json/json-true) (json/json-false))
-                  "constant_tsc" (if const-tsc (json/json-true) (json/json-false))
-                  "invariant_tsc" (if nonstop-tsc (json/json-true) (json/json-false))
-                  "tsc_known_freq" (if known-freq (json/json-true) (json/json-false))
-                  "tsc_scale" (if tsc-scale (json/json-true) (json/json-false))
-                  "page_cache_state" "warm_per_iter_disk_copy_clean_region3_and_floor1"
-                  "scanout_ppm_during_timed_runs" (json/json-false)
-                  "host_loadavg_before" load-before
-                  "host_loadavg_after" load-after))
-           (report
-             (map "schema" "alien-os-capstone-bench/1"
-                  "profile" "CAPSTONE-KVM-V1"
-                  "warmup_iters" warmup
-                  "timed_iters" iters
-                  "host" host-meta
-                  "validation" val
-                  "cap_b1" (map "clock_wall" "host_CLOCK_MONOTONIC"
-                                "clock_guest" "guest_clock_ns"
-                                "kernel" "release_unified_elf"
-                                "wall_us" (get st "b1_wall_us")
-                                "guest_stage1_us" (get st "b1_stage1_us")
-                                "guest_spawn_us" (get st "b1_spawn_us")
-                                "guest_first_flush_us" (get st "b1_first_flush_us"))
-                  "cap_b2" (map "clock" "single_clock_guest_clock_ns"
-                                "kernel" "release_unified_elf"
-                                "input_delay_ms" 450
-                                "total_us" (get st "b2_total_us")
-                                "observed_exposure_us" (get st "b2_exposure_us")
-                                "elapsed_excl_exposure_us" (get st "b2_excl_us"))
-                  "cap_b3" (map "clock" "guest_clock_ns"
-                                "kernel" "unified_test_elf_bench_b3"
-                                "recovery_us" (get st "b3_recovery_us")))))
-      (write-file out-json (cat (json/encode-pretty report) "\n"))
-      (write-file out-light (render-svg st iters pin nil))
-      (write-file out-dark (render-svg st iters pin t))
-      (if (fx= (len custom-work) 0)
-        (sh/exec-timeout 30 nil (list "rm" "-rf" work) "")
-        (vec 0 "" ""))
-      (print (cat "CAP-B1 wall median=" (fmt-us (get (get st "b1_wall_us") "median"))
-                  " (" (fmt-iqr-ms (get st "b1_wall_us"))
-                  ", p95=" (fmt-us (get (get st "b1_wall_us") "p95")) ")"))
-      (print (cat "CAP-B1 guest stage1=" (fmt-us (get (get st "b1_stage1_us") "median"))
-                  " spawn=" (fmt-us (get (get st "b1_spawn_us") "median"))
-                  " first_flush=" (fmt-us (get (get st "b1_first_flush_us") "median"))))
-      (print (cat "CAP-B2 total=" (fmt-ms1 (get (get st "b2_total_us") "median"))
-                  " exposure=" (fmt-ms1 (get (get st "b2_exposure_us") "median"))
-                  " excl_exposure=" (fmt-ms1 (get (get st "b2_excl_us") "median"))
-                  " (" (fmt-iqr-ms (get st "b2_excl_us"))
-                  ", p95=" (fmt-ms1 (get (get st "b2_excl_us") "p95")) ")"))
-      (print (cat "CAP-B3 recovery=" (fmt-us (get (get st "b3_recovery_us") "median"))
-                  " (" (fmt-iqr-ms (get st "b3_recovery_us"))
-                  ", p95=" (fmt-us (get (get st "b3_recovery_us") "p95")) ")"))
-      (print (cat "loadavg before=" load-before " after=" load-after))
-      (print (cat "wrote " out-json ", " out-light ", " out-dark))
-      0)))
+         (allow-noisy (equal (get-or opts "allow-noisy" "0") "1"))
+         (load-before (read-loadavg))
+         (load1-x100 (parse-load1-x100 load-before))
+         (quiet-window (and (fx>= load1-x100 0) (fx<= load1-x100 400))))
+    (if (and (not quiet-window) (not allow-noisy))
+      (progn
+        (print-err (cat "[FAIL] host 1-minute loadavg is " (car (s/split-ws load-before))
+                        " (> 4.0); wait for a quiet window or pass --allow-noisy"))
+        1)
+      (progn
+        (print-err (cat "capstone bench: work=" work " pin=" pin " warmup=" (str warmup)
+                        " iters=" (str iters) " quiet_window=" (if quiet-window "true" "false")
+                        " loadavg=" load-before))
+        (build-unified work)
+        (let* ((golden-rel (cat work "/golden_rel.img"))
+               (golden-test (cat work "/golden_test.img"))
+               (_ (pack-w3-disk work (cat work "/unified.elf") golden-rel))
+               (_ (pack-w3-disk work (cat work "/unified_test.elf") golden-test))
+               (_ (warmup-b1b2 work golden-rel pin 0 warmup))
+               (m1 (timed-b1b2 (map) work golden-rel pin 0 iters))
+               (_ (warmup-b3 work golden-test pin 0 warmup))
+               (m2 (timed-b3 m1 work golden-test pin 0 iters))
+               (val (run-validation-pass work golden-rel pin))
+               (load-after (read-loadavg))
+               (st (compute-all-stats m2))
+               (skew-st (stats (get m2 "tsc_skew_us")))
+               (max-skew-us (get skew-st "max"))
+               (host-meta
+                 (map "isa" "x86-64"
+                      "cpu_model" (cpu-model cpuinfo)
+                      "logical_cpus" ncpus
+                      "pinned_cpus" pin
+                      "vcpus" 4
+                      "linux_release" (linux-release)
+                      "hypervisor_guest" (if hyp (json/json-true) (json/json-false))
+                      "constant_tsc" (if const-tsc (json/json-true) (json/json-false))
+                      "invariant_tsc" (if nonstop-tsc (json/json-true) (json/json-false))
+                      "tsc_known_freq" (if known-freq (json/json-true) (json/json-false))
+                      "tsc_scale" (if tsc-scale (json/json-true) (json/json-false))
+                      "max_vcpu_tsc_skew_us" max-skew-us
+                      "quiet_window" (if quiet-window (json/json-true) (json/json-false))
+                      "page_cache_state" "warm_per_iter_disk_copy_clean_region3_and_floor1"
+                      "scanout_ppm_during_timed_runs" (json/json-false)
+                      "host_loadavg_before" load-before
+                      "host_loadavg_after" load-after))
+               (report
+                 (map "schema" "alien-os-capstone-bench/1"
+                      "profile" "CAPSTONE-KVM-V1"
+                      "warmup_iters" warmup
+                      "timed_iters" iters
+                      "host" host-meta
+                      "validation" val
+                      "cap_b1" (map "clock_wall" "host_CLOCK_MONOTONIC"
+                                    "clock_guest" "guest_clock_ns"
+                                    "kernel" "release_unified_elf"
+                                    "wall_us" (get st "b1_wall_us")
+                                    "guest_stage1_us" (get st "b1_stage1_us")
+                                    "guest_spawn_us" (get st "b1_spawn_us")
+                                    "guest_first_flush_us" (get st "b1_first_flush_us"))
+                      "cap_b2" (map "clock" "single_clock_guest_clock_ns"
+                                    "kernel" "release_unified_elf"
+                                    "input_delay_ms" 450
+                                    "total_us" (get st "b2_total_us")
+                                    "observed_exposure_us" (get st "b2_exposure_us")
+                                    "elapsed_excl_exposure_us" (get st "b2_excl_us"))
+                      "cap_b3" (map "clock" "guest_clock_ns"
+                                    "kernel" "unified_test_elf_bench_b3"
+                                    "pf_vec" 14
+                                    "recovery_us" (get st "b3_recovery_us")))))
+          (write-file out-json (cat (json/encode-pretty report) "\n"))
+          (write-file out-light (render-svg st iters pin quiet-window load-before nil))
+          (write-file out-dark (render-svg st iters pin quiet-window load-before t))
+          (if (fx= (len custom-work) 0)
+            (sh/exec-timeout 30 nil (list "rm" "-rf" work) "")
+            (vec 0 "" ""))
+          (print (cat "CAP-B1 wall median=" (fmt-us (get (get st "b1_wall_us") "median"))
+                      " (" (fmt-iqr-ms (get st "b1_wall_us"))
+                      ", p95=" (fmt-us (get (get st "b1_wall_us") "p95")) ")"))
+          (print (cat "CAP-B1 guest stage1=" (fmt-us (get (get st "b1_stage1_us") "median"))
+                      " spawn=" (fmt-us (get (get st "b1_spawn_us") "median"))
+                      " first_flush=" (fmt-us (get (get st "b1_first_flush_us") "median"))))
+          (print (cat "CAP-B2 total=" (fmt-ms1 (get (get st "b2_total_us") "median"))
+                      " exposure=" (fmt-ms1 (get (get st "b2_exposure_us") "median"))
+                      " excl_exposure=" (fmt-ms1 (get (get st "b2_excl_us") "median"))
+                      " (" (fmt-iqr-ms (get st "b2_excl_us"))
+                      ", p95=" (fmt-ms1 (get (get st "b2_excl_us") "p95")) ")"))
+          (print (cat "CAP-B3 recovery=" (fmt-us (get (get st "b3_recovery_us") "median"))
+                      " (" (fmt-iqr-ms (get st "b3_recovery_us"))
+                      ", p95=" (fmt-us (get (get st "b3_recovery_us") "p95"))
+                      ", pf_vec=14)"))
+          (print (cat "max_vcpu_tsc_skew_us=" (str max-skew-us)
+                      " quiet_window=" (if quiet-window "true" "false")
+                      " loadavg before=" load-before " after=" load-after))
+          (print (cat "wrote " out-json ", " out-light ", " out-dark))
+          0)))))
 
 ;; Entrypoint: preflight host tools and /dev/kvm, then run CAP-B1..CAP-B3.
 (def xa-cli-main () -> i64 (!fs-ro !fs !exec !io)
