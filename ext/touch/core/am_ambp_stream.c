@@ -183,30 +183,16 @@ bool am_ambs_reader_is_aborted(const AmAmbpStreamReader *r) {
 /* ========================================================================= */
 
 static bool ambs_tuple_gt(uint32_t e1, uint32_t s1, uint32_t e2, uint32_t s2) {
-    return e1 > e2 || (e1 == e2 && s1 > s2);
+    return (((uint64_t)e1 << 32) | (uint64_t)s1) > (((uint64_t)e2 << 32) | (uint64_t)s2);
 }
 
-static bool ambs_tuple_le(uint32_t e1, uint32_t s1, uint32_t e2, uint32_t s2) {
-    return !ambs_tuple_gt(e1, s1, e2, s2);
+static bool ambs_gate_gt_applied(const AmAmbsHostGate *g, uint32_t epoch, uint32_t seq) {
+    return !g->has_applied || ambs_tuple_gt(epoch, seq, g->applied_epoch, g->applied_seq);
 }
 
-static void ambs_gate_watermark(const AmAmbsHostGate *g,
-                                bool *has_wm, uint32_t *wm_epoch, uint32_t *wm_seq) {
-    *has_wm = false;
-    *wm_epoch = 0U;
-    *wm_seq = 0U;
-    if (g->has_applied) {
-        *has_wm = true;
-        *wm_epoch = g->applied_epoch;
-        *wm_seq = g->applied_seq;
-    }
-    if (g->has_inflight) {
-        if (!*has_wm || ambs_tuple_gt(g->inflight_epoch, g->inflight_seq, *wm_epoch, *wm_seq)) {
-            *has_wm = true;
-            *wm_epoch = g->inflight_epoch;
-            *wm_seq = g->inflight_seq;
-        }
-    }
+static bool ambs_gate_exceeds_wm(const AmAmbsHostGate *g, uint32_t epoch, uint32_t seq) {
+    return ambs_gate_gt_applied(g, epoch, seq) &&
+           (!g->has_inflight || ambs_tuple_gt(epoch, seq, g->inflight_epoch, g->inflight_seq));
 }
 
 int am_ambs_gate_init(AmAmbsHostGate *g, uint8_t *dst, uint32_t dst_cap) {
@@ -224,10 +210,7 @@ int am_ambs_gate_admit_direct(const AmAmbsHostGate *g, const uint8_t *bp, size_t
     uint32_t epoch = 0U, seq = 0U, ops = 0U;
     int rc = am_ambp_parse_header(bp, bp_len, &flags, &epoch, &seq, &ops);
     if (rc != AM_OK) return rc;
-    bool has_wm = false;
-    uint32_t wm_e = 0U, wm_s = 0U;
-    ambs_gate_watermark(g, &has_wm, &wm_e, &wm_s);
-    if (has_wm && !ambs_tuple_gt(epoch, seq, wm_e, wm_s)) {
+    if (!ambs_gate_exceeds_wm(g, epoch, seq)) {
         return AM_ERR_RELOAD_SEQ;
     }
     if (out_epoch != NULL) *out_epoch = epoch;
@@ -237,15 +220,14 @@ int am_ambs_gate_admit_direct(const AmAmbsHostGate *g, const uint8_t *bp, size_t
 
 int am_ambs_gate_commit_direct(AmAmbsHostGate *g, uint32_t epoch, uint32_t seq) {
     if (g == NULL) return AM_ERR_INVALID;
+    if (!ambs_gate_gt_applied(g, epoch, seq)) {
+        return AM_ERR_RELOAD_SEQ;
+    }
     g->has_applied = 1U;
     g->applied_epoch = epoch;
     g->applied_seq = seq;
-    if (g->has_inflight && ambs_tuple_le(g->inflight_epoch, g->inflight_seq, epoch, seq)) {
-        g->has_inflight = 0U;
-        g->chunk0_full_reset = 0U;
-        g->reader.aborted = 1U;
-        g->reader.complete = 0U;
-        g->reader.dst_used = 0U;
+    if (g->has_inflight && !ambs_tuple_gt(g->inflight_epoch, g->inflight_seq, epoch, seq)) {
+        am_ambs_gate_abort_inflight(g);
     }
     return AM_OK;
 }
@@ -274,10 +256,7 @@ int am_ambs_gate_feed_chunk(AmAmbsHostGate *g, const uint8_t *chunk, uint32_t ch
     if (h.chunk_idx == 0U) {
         /* Universal admission against wm = max(applied, inflight) WITHOUT disturbing
          * any active in-flight stream on rejection! */
-        bool has_wm = false;
-        uint32_t wm_e = 0U, wm_s = 0U;
-        ambs_gate_watermark(g, &has_wm, &wm_e, &wm_s);
-        if (has_wm && !ambs_tuple_gt(h.view_epoch, h.frame_seq, wm_e, wm_s)) {
+        if (!ambs_gate_exceeds_wm(g, h.view_epoch, h.frame_seq)) {
             return AM_ERR_RELOAD_SEQ;
         }
         rc = am_ambs_reader_init(&g->reader, g->dst, g->dst_cap);
@@ -293,6 +272,11 @@ int am_ambs_gate_feed_chunk(AmAmbsHostGate *g, const uint8_t *chunk, uint32_t ch
         g->chunk0_full_reset = (h.flags & AMBS_FLAG_FULL_RESET) != 0U ? 1U : 0U;
     } else {
         if (!g->has_inflight) return AM_ERR_RELOAD_SEQ;
+        /* A delayed continuation from an older superseded frame must be rejected
+         * without disturbing the newer active in-flight stream. */
+        if (ambs_tuple_gt(g->inflight_epoch, g->inflight_seq, h.view_epoch, h.frame_seq)) {
+            return AM_ERR_RELOAD_SEQ;
+        }
         rc = am_ambs_reader_feed(&g->reader, chunk, chunk_len);
         if (rc != AM_OK) {
             am_ambs_gate_abort_inflight(g);
@@ -317,7 +301,7 @@ int am_ambs_gate_feed_chunk(AmAmbsHostGate *g, const uint8_t *chunk, uint32_t ch
         am_ambs_gate_abort_inflight(g);
         return AM_ERR_INVALID;
     }
-    if (g->has_applied && !ambs_tuple_gt(bp_epoch, bp_seq, g->applied_epoch, g->applied_seq)) {
+    if (!ambs_gate_gt_applied(g, bp_epoch, bp_seq)) {
         am_ambs_gate_abort_inflight(g);
         return AM_ERR_RELOAD_SEQ;
     }
@@ -330,11 +314,16 @@ int am_ambs_gate_feed_chunk(AmAmbsHostGate *g, const uint8_t *chunk, uint32_t ch
 
 int am_ambs_gate_commit_ambs(AmAmbsHostGate *g, uint32_t epoch, uint32_t seq) {
     if (g == NULL) return AM_ERR_INVALID;
+    if (!g->has_inflight || !am_ambs_reader_is_complete(&g->reader) ||
+        epoch != g->inflight_epoch || seq != g->inflight_seq ||
+        !ambs_gate_gt_applied(g, epoch, seq)) {
+        return AM_ERR_RELOAD_SEQ;
+    }
     g->has_applied = 1U;
     g->applied_epoch = epoch;
     g->applied_seq = seq;
-    g->has_inflight = 0U;
-    g->chunk0_full_reset = 0U;
+    am_ambs_gate_abort_inflight(g);
+    g->reader.aborted = 0U;
     return AM_OK;
 }
 
