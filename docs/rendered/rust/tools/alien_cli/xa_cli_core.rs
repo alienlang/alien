@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 173 fns, 0 structs | 52 effectful]
+// [Alien pure view (rust) | 174 fns, 0 structs | 52 effectful]
 // effects: sys-exec=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2681,6 +2681,21 @@ fn xac_str_flag_key(a: String) -> Val {
     }
 }
 
+/// Consume and validate --wasm-min-pages / --wasm-max-pages as an integer in 1..65536.
+pub fn xac_take_wasm_pages(flag: String, rest: XacStrList, opts: XacOpts, key: String) -> XacResult<Val> {
+    if rest.is_none() {
+        cons(None, concat("missing value for ", flag, " (expected integer 1..65536)"))
+    } else {
+        let raw = head(rest);
+        let n = xac_parse_uint(raw);
+        if ((!n.is_none()) && (n >= 1) && (n <= 65536)) {
+            xac_parse_args_loop(tail(rest), map_put(opts, key, n.to_string()))
+        } else {
+            cons(None, concat(flag, " expects a page count from 1 to 65536, got: ", raw))
+        }
+    }
+}
+
 /// Map unsigned-integer CLI flags to their options map key, or nil when not a simple uint flag.
 // local
 fn xac_uint_flag_key(a: String) -> Val {
@@ -2694,10 +2709,6 @@ fn xac_uint_flag_key(a: String) -> Val {
         "workers"
     } else if (a == "--bench") {
         "bench"
-    } else if (a == "--wasm-min-pages") {
-        "wasm-min-pages"
-    } else if (a == "--wasm-max-pages") {
-        "wasm-max-pages"
     } else {
         None
     }
@@ -2739,6 +2750,10 @@ pub fn xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult<Val> {
             xac_set_acr_workers((&a[14..a.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), rest, opts)
         } else if (a == "--target") {
             xac_take_target(rest, opts)
+        } else if (a == "--wasm-min-pages") {
+            xac_take_wasm_pages(a, rest, opts, "wasm-min-pages")
+        } else if (a == "--wasm-max-pages") {
+            xac_take_wasm_pages(a, rest, opts, "wasm-max-pages")
         } else if (a == "--a64-lse") {
             xac_parse_args_loop(rest, map_put(opts, "a64-lse", "on"))
         } else if (a == "--no-a64-lse") {

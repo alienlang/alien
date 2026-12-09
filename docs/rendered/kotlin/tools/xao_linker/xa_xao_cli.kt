@@ -2,12 +2,12 @@
 // [Alien pure view (kotlin) | 57 fns, 0 structs | 36 effectful]
 // effects: sys-exec=21
 
-// Options vec (14 slots):
+// Options vec (15 slots):
 // 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
-// 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop")
+// 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop") 14:a64-lse ("", "on" or "off")
 // Construct the default CLI options vector expected by xal-parse-cli.
 private fun xalDefaultCliOpts(): List<Any?> {
-    return listOf("", "", "", "", 4L, 180224L, null, null, "x86_64-linux", "", null, "", null, "")
+    return listOf("", "", "", "", 4L, 180224L, null, null, "x86_64-linux", "", null, "", null, "", "")
 }
 
 // Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, and typecheck mode.
@@ -73,6 +73,13 @@ fun xalParseCli(args: XalStrlist, opts: List<Any?>): Any? {
                         return Pair(null, "Internal error: --fp-contract requires a 12-slot options vector")
                     } else {
                         return xalParseCli(rem, (opts + (11L to sub(flag, 14L, flag.size))))
+                    }
+                }
+                (flag == "--a64-lse" || flag == "--no-a64-lse") -> {
+                    if (opts.size < 15L) {
+                        return Pair(null, "Internal error: --a64-lse requires a 15-slot options vector")
+                    } else {
+                        return xalParseCli(rem, (opts + (14L to if (flag == "--a64-lse") "on" else "off")))
                     }
                 }
                 flag == "--strict-types" -> {

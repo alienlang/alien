@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 193 fns, 0 structs | 20 effectful]
+// [Alien pure view (rust) | 194 fns, 0 structs | 21 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2553,10 +2553,19 @@ pub fn xa_air_m4b_stage1_user_mt(forms: Val, caps_str: Val, shk: Val, pure: Val,
 /// Prepare lowered user AIR for multi-target callers, checking it against unprivileged rules under sandboxing or a cap grant.
 // !caps: (!jit !io !try)
 pub fn xa_air_m4b_stage1_user_mt_opts(forms: Val, caps_str: Val, shk: Val, pure: Val, o2: Val, mt_opts: Val, preempt_p: Val) -> Val {
+    xa_air_m4b_stage1_user_mt_fpc(forms, caps_str, shk, pure, o2, mt_opts, preempt_p, None)
+}
+
+/// `xa-air-m4b-stage1-user-mt-opts` threading an explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback).
+// !caps: (!jit !io !try)
+pub fn xa_air_m4b_stage1_user_mt_fpc(forms: Val, caps_str: Val, shk: Val, pure: Val, o2: Val, mt_opts: Val, preempt_p: Val, fp_contract: Val) -> Val {
     let cmod00 = if mt_opts.is_none() {
-        xa_air_prep_cmod_opts(forms, caps_str, shk, None, pure, o2, None, None, true)
+        xa_xao_cmod_fp_contract_mode(
+            xa_air_prep_cmod_opts(forms, caps_str, shk, None, pure, o2, None, None, true),
+            fp_contract
+        )
     } else {
-        xa_xao_cmod_fp_contract(
+        xa_xao_cmod_fp_contract_mode(
             xa_air_prep_cmod_core(
                 forms,
                 caps_str,
@@ -2571,7 +2580,8 @@ pub fn xa_air_m4b_stage1_user_mt_opts(forms: Val, caps_str: Val, shk: Val, pure:
                 None,
                 None,
                 mt_opts
-            )
+            ),
+            fp_contract
         )
     };
     let cmod0 = (if al_truthy(&(preempt_p)) { xa_cmod_with_acr_preempt(cmod00) } else { cmod00 });

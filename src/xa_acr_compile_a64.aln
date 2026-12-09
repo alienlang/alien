@@ -989,6 +989,10 @@
 ;; routine shaking, post-RA CFG checks, acr_max_frame patch) and xa-obj-finish-a64 (object layout, .bss split);
 ;; nursery-bytes (--gc-size, xa-obj-main-nursery-bytes-td) sizes the main TC nursery of a non-library entry point.
 (def xa-acr-compile-a64-obj-td (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes) (!jit !io !try)
+  (xa-acr-compile-a64-obj-td-fpc forms td o2-p preempt-p lib-p lib-pfx nursery-bytes nil))
+
+;; `xa-acr-compile-a64-obj-td` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback).
+(def xa-acr-compile-a64-obj-td-fpc (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes fp-contract) (!jit !io !try)
   (let* ((td0 (xa-acr-a64-check-obj-target td))
          (td1 (xa-acr-lib-td td0 (or lib-p (xa-tgt-ios-p td0))))
          (apple-p (xa-tgt-apple-p td1))
@@ -999,7 +1003,7 @@
          (lib-p1 (or lib-p (xa-tgt-ios-p td1)))
          (pfx (if (stringp lib-pfx) lib-pfx ""))
          ;; Object frontend: target capability denials, FFI validation and export-c / ffi-callback shake roots.
-         (s1 (xa-air-m4b-stage1-user-mt-opts forms "all" t t o2-p (xa-mt-opts-mk-cli td1 t lib-p1 pfx nil nil (xa-be-a64-cli-lse-p)) preempt-p))
+         (s1 (xa-air-m4b-stage1-user-mt-fpc forms "all" t t o2-p (xa-mt-opts-mk-cli td1 t lib-p1 pfx nil nil (xa-be-a64-cli-lse-p)) preempt-p fp-contract))
          (top-fn (nth 0 s1))
          (fn-lbl-map0 (nth 1 s1))
          (cmod0b (nth 2 s1))
@@ -1156,10 +1160,10 @@
                   (error "xa-acr-compile-a64-obj-cli: missing --file <path.aln>")))
          (_chk3 (xa-acr-a64-check-obj-target tgt))
          (forms (xa-obj-read-forms-loop (list file-path) nil)))
-    (->> _chk3
-      (xa-obj-main-nursery-bytes-td (get opts "gc-size"))
-      (xa-acr-compile-a64-obj-td forms _chk3 o2 t lib-p lib-pfx)
-      (xa-acr-obj-write-outputs opts out-obj))))
+    (xa-acr-obj-write-outputs opts out-obj
+      (xa-acr-compile-a64-obj-td-fpc forms _chk3 o2 t lib-p lib-pfx
+        (xa-obj-main-nursery-bytes-td (get opts "gc-size") _chk3)
+        (get opts "fp-contract")))))
 
 ;; Check that an AArch64 ASM IR list contains zero raw svc instructions.
 (def- xa-acr-a64-ir-has-svc-p (ir)

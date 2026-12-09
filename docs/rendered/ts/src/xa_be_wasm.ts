@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 267 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 263 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2217,7 +2217,8 @@ export function xaBeWasmStubSpecs(): unknown {
         [126n, 126n, 126n, 126n, 126n, 126n],
         null
       ],
-      ["rt_wasm_host_return", null, null, null, null]
+      ["rt_wasm_host_return", null, null, null, null],
+      ["rt_wasm_sync_memlim", null, null, null, null]
     ]
   );
 }
@@ -2337,7 +2338,12 @@ export function xaBeWasmStubBody(nm: unknown, mc: unknown): unknown {
           : xaObjWasmI64Const(-5n, null)
       )
     ]
-  ), "rt_wasm_oob_trap"([null, xaBeWasmFatalStubBody("rt_wasm_msg_oob", al_len(xaBeWasmMsgOob()), mc)]), "rt_wasm_stack_trap"([null, xaBeWasmFatalStubBody("rt_wasm_msg_stk", al_len(xaBeWasmMsgStk()), mc)]), "rt_wasm_reset_state"([[127n], xaBeWasmResetStateBody(mc)]), "rt_wasm_restore_state"([null, xaBeWasmRestoreStateBody(mc)]), "rt_wasm_host_return"([[127n], xaBeWasmHostReturnBody(mc)]), else_(xaBeWasmCompactStubBody(nm, mc)));
+  ), "rt_wasm_oob_trap"([null, xaBeWasmFatalStubBody("rt_wasm_msg_oob", al_len(xaBeWasmMsgOob()), mc)]), "rt_wasm_stack_trap"([null, xaBeWasmFatalStubBody("rt_wasm_msg_stk", al_len(xaBeWasmMsgStk()), mc)]), "rt_wasm_reset_state"([[127n], xaBeWasmResetStateBody(mc)]), "rt_wasm_restore_state"([null, xaBeWasmRestoreStateBody(mc)]), "rt_wasm_host_return"([[127n], xaBeWasmHostReturnBody(mc)]), "rt_wasm_sync_memlim"(
+    [
+      [126n],
+      xaBeWasmAsm(null, msize(), op(173n), i64(16n), op(134n), i64(4096n), op(125n), ltee(0n), gget(xaBeWasmGMemlim()), op(82n), if_(64n), lget(0n), gset(xaBeWasmGMemlim()), xaBeWasmSyncLims([1n, 2n, 4n, 8n, 16n]), end())
+    ]
+  ), else_(xaBeWasmCompactStubBody(nm, mc)));
 }
 
 /** Body of an outlined bounds-checked address check `(addr: i64) -> i32` for width nb (1/2/4/8/16). */
@@ -2506,7 +2512,7 @@ export function xaBeWasmRestoreImpRec(mc: unknown, acc: unknown): unknown {
  * routines run (a collection they trigger walks that chain), and the record stays reserved until its fields are read.
  */
 export function xaBeWasmHostReturnBody(mc: unknown): unknown {
-  return xaBeWasmAsm(null, xaBeWasmRestoreImpRec(mc), lget(0n), mem(41n, 3n, 40n), op(167n), gset(xaBeWasmGAct()), lget(0n), mem(41n, 3n, 0n), gset(xaBeWasmGImpRec()), lget(0n), op(173n), i64(xaBeWasmHostRecSize()), op(124n), gset(xaBeWasmGSsp()));
+  return xaBeWasmAsm(null, callFn("rt_wasm_sync_memlim", mc), xaBeWasmRestoreImpRec(mc), lget(0n), mem(41n, 3n, 40n), op(167n), gset(xaBeWasmGAct()), lget(0n), mem(41n, 3n, 0n), gset(xaBeWasmGImpRec()), lget(0n), op(173n), i64(xaBeWasmHostRecSize()), op(124n), gset(xaBeWasmGSsp()));
 }
 
 /**
@@ -3105,11 +3111,12 @@ export function xaBeWasmInitCatch(mc: unknown, acc: unknown): unknown {
 }
 
 /**
- * Enter wasm from the host: when the in-wasm flag is still set, an uncatchable trap killed the previous activation, so
- * rt_wasm_reset_state recovers its shadow stack, arenas and FFI buffers first; then mark wasm code as running.
+ * Enter wasm from the host: refresh the linear-memory bounds-check globals after any host memory.grow(); when the
+ * in-wasm flag is still set, an uncatchable trap killed the previous activation, so rt_wasm_reset_state recovers its
+ * shadow stack, arenas and FFI buffers first; then mark wasm code as running.
  */
 export function xaBeWasmEnter(mc: unknown, acc: unknown): unknown {
-  return xaBeWasmAsm(acc, gget(xaBeWasmGAct()), if_(64n), callFn("rt_wasm_reset_state", mc), end(), i32(1n), gset(xaBeWasmGAct()));
+  return xaBeWasmAsm(acc, callFn("rt_wasm_sync_memlim", mc), gget(xaBeWasmGAct()), if_(64n), callFn("rt_wasm_reset_state", mc), end(), i32(1n), gset(xaBeWasmGAct()));
 }
 
 /** Leave wasm for the host: clear the in-wasm flag. */
@@ -3648,27 +3655,6 @@ export function xaBeWasmTypeIdx(pv: unknown, rv: unknown, mc: unknown): unknown 
   }
 }
 
-/**
- * Turn compiled records (name pv rv locals body-rev) into post-processed funcs (typeidx locals body-rev targets lmap) with
- * resolved data addresses, type indices and trap branches (xa-obj-wasm-pp-body), ready for xa-obj-wasm-pp-shake.
- */
-export function xaBeWasmFinishFuncs(recs: unknown, amap: unknown, mc: unknown, acc: unknown, names: unknown): unknown {
-  if ((recs === null)) {
-    return [reverse(acc), mc, reverse(names)];
-  } else {
-    const r = head(recs);
-    const tr = xaBeWasmTypeIdx(nth(1n, r), nth(2n, r), mc);
-    const pp = xaObjWasmPpBody(
-      xaBeWasmResolveBody(nth(4n, r), amap, null),
-      xaObjWasmLen(nth(1n, r)),
-      nth(3n, r),
-      nth(2n, r),
-      xaBeWasmFidx("rt_wasm_oob_trap", mc)
-    );
-    return xaBeWasmFinishFuncs(tail(recs), amap, tail(tr), cons([head(tr), nth(2n, pp), nth(0n, pp), nth(1n, pp), nth(3n, pp)], acc), cons(nth(0n, r), names));
-  }
-}
-
 /** Build an inverse map `new-idx -> debug-name` for all surviving functions in `remap`. */
 export function xaBeWasmNameByNew(names: unknown, i: unknown, remap: unknown, m: unknown): unknown {
   if ((names === null)) {
@@ -3814,29 +3800,6 @@ export function xaBeWasmGenExports(exps: unknown, mc: unknown, acc: unknown): un
   }
 }
 
-/** Collect every data label named by `(a64 lbl _)` / `(a32 lbl _)` placeholders in reversed body `rev`. */
-export function xaBeWasmCollectBodyRefs(rev: unknown, m: unknown): unknown {
-  if ((rev === null)) {
-    return m;
-  } else {
-    const x = head(rev);
-    return xaBeWasmCollectBodyRefs(tail(rev), (
-      (pairp(x) && (al_eq(head(x), sym("a64")) || al_eq(head(x), sym("a32"))))
-        ? mapPut(m, nth(1n, x), true)
-        : m
-    ));
-  }
-}
-
-/** Collect all data labels referenced across compiled records `(name pv rv locals body-rev)`. */
-export function xaBeWasmCollectRecsRefs(recs: unknown, m: unknown): unknown {
-  if ((recs === null)) {
-    return m;
-  } else {
-    return xaBeWasmCollectRecsRefs(tail(recs), xaBeWasmCollectBodyRefs(nth(4n, head(recs)), m));
-  }
-}
-
 /** Filter function names to those whose static closure or export-name label is referenced in `ref-lbls`. */
 export function xaBeWasmUsedFnclos(names: unknown, mod: unknown, refLbls: unknown, acc: unknown): unknown {
   if ((names === null)) {
@@ -3965,33 +3928,6 @@ export function xaBeWasmWasiImports(wasi: unknown): unknown {
   }
 }
 
-/**
- * Assemble and lay out static linear-memory data (runtime + fixpoint-filtered user + own data), returning
- * `(list segs amap ffi-base ffi-limit mmap-base mc4)`.
- */
-export function xaBeWasmLayoutData(preRecs: unknown, bcloRefs: unknown, mc3: unknown): unknown {
-  const rtdata = xaNormInsts(xaBeWasmRtData(bcloRefs));
-  const owndata = xaBeWasmOwnData();
-  const refLbls = xaBeWasmCollectDataRefs(owndata, xaBeWasmCollectDataRefs(rtdata, xaBeWasmCollectRecsRefs(preRecs, new Map())));
-  const udata = xaBeWasmUserDataFor((mc3.get("cmod") ?? null), refLbls);
-  const dataAll = xaAppendFast(rtdata, xaAppendFast(udata, owndata));
-  const base = xaBeWasmDataBase(mc3);
-  const p1 = xaBeWasmDataPass1(dataAll, base, new Map());
-  const ffiBase = xaBeWasmAlign(head(p1), 65536n);
-  const ffiLimit = (ffiBase + xaBeWasmFfiSize(mc3));
-  const mmapBase = ffiLimit;
-  const amap = (() => {
-    const __th_1 = tail(p1);
-    const __th_2 = xaBeWasmMput("rt_wasm_scratch_cells", xaBeWasmScratch(mc3), __th_1);
-    const __th_3 = xaBeWasmMput("rt_wasm_mmap_base", mmapBase, __th_2);
-    const __th_4 = xaBeWasmMput("rt_wasm_ffi_base", ffiBase, __th_3);
-    return xaBeWasmMput("rt_wasm_ffi_limit", ffiLimit, __th_4);
-  })();
-  const p2 = xaBeWasmDataPass2(dataAll, base, amap, mc3, null);
-  const segs = xaBeWasmSegments(reverse(head(p2)), base);
-  return [segs, amap, ffiBase, ffiLimit, mmapBase, tail(p2)];
-}
-
 /** Verify user AIR before emitting Wasm. Lowering marks modules with validated extern-c imports privileged for FFI. */
 export function xaBeWasmCompileMod(cmod: unknown, lmod: unknown, topFn: unknown, fnLblMap: unknown, dataMap: unknown, libP: unknown, libPfx: unknown, exps: unknown, exts: unknown, tgtDesc: unknown, nurseryBytes: unknown): unknown {
   const ffiPrivP = (pairp(exts) ? xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged") : null);
@@ -4014,8 +3950,8 @@ export function xaBeWasmCompileMod(cmod: unknown, lmod: unknown, topFn: unknown,
       "rt_intern_buf",
       "rt_cstr_to_num",
       "rt_b_cons",
-      "rt_b_vec",
       "rt_b_map_from_pairs",
+      "rt_b_vec",
       "rt_err_arity_clo",
       "rt_err_notfn",
       "rt_err_not_vec",
@@ -4034,19 +3970,7 @@ export function xaBeWasmCompileMod(cmod: unknown, lmod: unknown, topFn: unknown,
       "rt_gc_run",
       "rt_w1s_io_err",
       "rt_w1s_chk_cap",
-      "rt_u64_to_val",
-      "rt_ffi_i64_to_val",
-      "rt_ffi_u64_to_val",
-      "rt_ffi_val_to_i64",
-      "rt_ffi_val_to_u64",
-      "rt_ffi_val_to_i32",
-      "rt_ffi_val_to_u32",
-      "rt_ffi_box_f64",
-      "rt_ffi_val_to_f64",
-      "rt_ffi_val_to_f32",
-      "rt_ffi_val_to_bool",
-      "rt_ffi_bool_to_val",
-      "rt_ffi_cstr_to_val"
+      "rt_u64_to_val"
     ]
   );
   const rtPr = xaAirRtShakenModAndLblMapOpts(td, lmod, extraRoots, null);
@@ -4146,16 +4070,20 @@ export function xaBeWasmCompileMod(cmod: unknown, lmod: unknown, topFn: unknown,
       )
     )
   );
-  const dl = xaBeWasmLayoutData(preRecs, bcloRefs1, mc3);
+  const genNames = xaBeWasmRecNames(xaAppendFast(gens, helpers), null);
+  const exports0 = cons(["memory", 2n, 0n], xaBeWasmExportsFor(genNames, al_wrap((genBase + 2n)), null));
+  const expFidxs = xaBeWasmExportFidxs(exports0, null);
+  const dl = xaBeWasmLayoutDataShaken(preRecs, nimp, expFidxs, bcloRefs1, mc3);
   const segs = nth(0n, dl);
   const amap = nth(1n, dl);
   const ffiBase = nth(2n, dl);
   const ffiLimit = nth(3n, dl);
   const mmapBase = nth(4n, dl);
   const mc4 = nth(5n, dl);
+  const liveSeen = nth(6n, dl);
   const thunks = xaBeWasmThunkRecs((mc4.get("thunk-ord") ?? null), mc4, null);
   const allRecs = xaAppendFast(preRecs, thunks);
-  const fin = xaBeWasmFinishFuncs(allRecs, amap, mc4, null, null);
+  const fin = xaBeWasmFinishFuncsLive(allRecs, nimp, thunkBase, liveSeen, amap, mc4, null, null);
   const mc5 = nth(1n, fin);
   const impR = xaBeWasmImportTypes(imports, mc5, null);
   const mc6 = tail(impR);
@@ -4165,10 +4093,8 @@ export function xaBeWasmCompileMod(cmod: unknown, lmod: unknown, topFn: unknown,
   const maxPages = nth(1n, mplan);
   const impMem = nth(2n, mplan);
   const nthunk = (mc6.get("nthunk") ?? null);
-  const genNames = xaBeWasmRecNames(xaAppendFast(gens, helpers), null);
-  const exports0 = cons(["memory", 2n, 0n], xaBeWasmExportsFor(genNames, al_wrap((genBase + 2n)), null));
   const tslots = xaBeWasmIotaFrom(thunkBase, nthunk, null);
-  const shk = xaObjWasmPpShake(nth(0n, fin), nimp, xaAppendFast(tslots, xaBeWasmExportFidxs(exports0, null)));
+  const shk = xaObjWasmPpShake(nth(0n, fin), nimp, xaAppendFast(tslots, expFidxs));
   const remap = tail(shk);
   const exports = xaBeWasmRemapExports(exports0, remap, null);
   const types = xaObjWasmPpTypes(reverse((mc6.get("typelist") ?? null)), head(impR), head(shk));

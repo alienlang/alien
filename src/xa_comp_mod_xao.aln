@@ -1820,7 +1820,7 @@
          (strict-tc (if (equal objid "std_") nil (xa-cli-strict-types-p)))
          (mod0a (xa-cmod-new))
          (mod0b (if (or no-tc strict-tc) (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-tc nil no-tc strict-tc))) mod0a))
-         (mod0 (xa-xao-cmod-fp-contract (xa-cmod-upd mod0b :objpfx objid)))
+         (mod0 (xa-be-a64-cmod-with-lse (xa-xao-cmod-fp-contract (xa-cmod-upd mod0b :objpfx objid)) (xa-be-a64-cli-lse-p)))
          (mod0e (xa-xao-seed-externs extalist mod0))
          (mod1a (xa-xif-scan-unit mforms objid (xa-tgx-ext-items ifitems) ifm privmap mod0e))
          (_ffi (xa-ffi-validate-mod mod1a))
@@ -1913,11 +1913,11 @@
   (xa-compile-xao-a64-core-fmt forms0 objid extalist forcehooks ifitems t nil))
 
 ;; Compile the AIR-based AArch64 runtime (with trampolines and JIT symtab) into `_runtime` `XAO1` or `XAO7`.
-(def xa-compile-rt-xao-a64-fmt (xao7-p)
+(def xa-compile-rt-xao-a64-fmt (xao7-p) (!io !try)
   (let* ((rt-pr (xa-air-rt-full-mod-and-lbl-map "aarch64"))
          (rt-mod (car rt-pr))
          (rt-fn-lbl-map (cdr rt-pr))
-         (cmod0 (xa-cmod-upd (xa-cmod-new) :objpfx "_rt_"))
+         (cmod0 (xa-be-a64-cmod-with-lse (xa-cmod-upd (xa-cmod-new) :objpfx "_rt_") (xa-be-a64-cli-lse-p)))
          (rt-res (xa-be-a64-compile-mod-par-opts rt-mod rt-fn-lbl-map cmod0 nil t nil nil))
          (rt-pl (if (xa-air-err-p rt-res) (error (cdr rt-res)) (cdr rt-res)))
          (rt-irs (nth 0 rt-pl))
@@ -1947,11 +1947,11 @@
       (xa-xao-format-a64 "_runtime" "NONE" tres gres mres cres nil (xa-cmod-new) 0))))
 
 ;; Compile the AArch64 runtime into `XAO1` text format.
-(def xa-compile-rt-xao-a64 ()
+(def xa-compile-rt-xao-a64 () (!io !try)
   (xa-compile-rt-xao-a64-fmt nil))
 
 ;; Compile the AArch64 runtime into `XAO7` binary format.
-(def xa-compile-rt-xao7-a64 ()
+(def xa-compile-rt-xao7-a64 () (!io !try)
   (xa-compile-rt-xao-a64-fmt t))
 
 ;; Compile the embedded standard library for AArch64 into a `std_` `XAO1` object.
@@ -1998,11 +1998,16 @@
 (def xa-xao-fp-contract-key (mode)
   (if (equal mode "fast") "fp-contract=fast" ""))
 
+;; Apply explicit float-contraction mode (`"fast"` or `"off"`, nil falls back to `xa-cli-fp-contract`) to `cmod`.
+(def xa-xao-cmod-fp-contract-mode (cmod mode) (!io !try)
+  (let* ((eff (if (stringp mode) mode (xa-cli-fp-contract)))
+         (k (xa-xao-fp-contract-key eff)))
+    (if (equal k "") cmod (xa-cmod-set-cflags cmod (xa-xao-cflags-put11 (xa-cmod-cflags cmod) 0 k nil)))))
+
 ;; XAO unit module `cmod` carrying the `--fp-contract` key as slot 11 of its compiler flags (read back by
 ;; xa-cmod-fp-contract-key); the default (off) returns `cmod` itself, so every object stays byte-identical.
 (def xa-xao-cmod-fp-contract (cmod) (!io !try)
-  (let ((k (xa-xao-fp-contract-key (xa-cli-fp-contract))))
-    (if (equal k "") cmod (xa-cmod-set-cflags cmod (xa-xao-cflags-put11 (xa-cmod-cflags cmod) 0 k nil)))))
+  (xa-xao-cmod-fp-contract-mode cmod nil))
 
 ;; Compiler flags `cf` padded with nil to 11 slots, then `k` as slot 11 (any later slots are dropped).
 (def xa-xao-cflags-put11 (cf i k acc)

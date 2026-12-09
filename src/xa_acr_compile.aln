@@ -1136,13 +1136,17 @@
 ;; Mirrors xa-acr-compile-a64-obj-td (optional routine shaking, post-RA CFG checks, acr_max_frame patch) and
 ;; xa-obj-finish-x64 (object layout, .bss split); nursery-bytes sizes the main TC nursery of an executable.
 (def xa-acr-compile-x64-obj-td (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes) (!jit !io !try)
+  (xa-acr-compile-x64-obj-td-fpc forms td o2-p preempt-p lib-p lib-pfx nursery-bytes nil))
+
+;; `xa-acr-compile-x64-obj-td` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback).
+(def xa-acr-compile-x64-obj-td-fpc (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes fp-contract) (!jit !io !try)
   (let* ((td0 (if (stringp td) (xa-tgt-lookup td) td))
          (_tchk (if (null td0) (error (cat "acr-compile-x64-obj: unknown target: " (str td))) t))
          (td1 (xa-acr-lib-td td0 lib-p))
          (_achk (if (and (xa-tgt-x64-p td1) (xa-tgt-android-p td1)) t
                   (error (cat "acr-compile-x64-obj: not an x86-64 Android target: " (str td)))))
          (pfx (if (stringp lib-pfx) lib-pfx ""))
-         (s1 (xa-air-m4b-stage1-user-mt-opts forms "all" t t o2-p (xa-mt-opts-mk-cli td1 t lib-p pfx nil nil nil) preempt-p))
+         (s1 (xa-air-m4b-stage1-user-mt-fpc forms "all" t t o2-p (xa-mt-opts-mk-cli td1 t lib-p pfx nil nil nil) preempt-p fp-contract))
          (top-fn (nth 0 s1))
          (fn-lbl-map0 (nth 1 s1))
          (cmod0b (nth 2 s1))
@@ -1303,9 +1307,10 @@
          (_chk2 (if (and (stringp file-path) (fx> (len file-path) 0)) t
                   (error "xa-acr-compile-x64-obj-cli: missing --file <path.aln>")))
          (forms (xa-obj-read-forms-loop (list file-path) nil)))
-    (->> (xa-obj-main-nursery-bytes-td (get opts "gc-size") (xa-tgt-lookup tgt))
-      (xa-acr-compile-x64-obj-td forms tgt o2 t lib-p lib-pfx)
-      (xa-acr-obj-write-outputs opts out-obj))))
+    (xa-acr-obj-write-outputs opts out-obj
+      (xa-acr-compile-x64-obj-td-fpc forms tgt o2 t lib-p lib-pfx
+        (xa-obj-main-nursery-bytes-td (get opts "gc-size") (xa-tgt-lookup tgt))
+        (get opts "fp-contract")))))
 
 ;; Write an ACR object result (bytes . ffi) plus the optional --emit-header / --emit-modulemap outputs; returns out-obj.
 (def xa-acr-obj-write-outputs (opts out-obj res) (!io !fs !try)

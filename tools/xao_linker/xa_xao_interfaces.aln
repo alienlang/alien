@@ -443,6 +443,13 @@
   (let ((m (if verify-ir (cat tc-mode "+verify-ir") tc-mode)))
     (if (equal fpc "fast") (cat m "+fp-contract=fast") m)))
 
+;; Append `+a64-lse` or `+no-a64-lse` onto a compiler build mode when an AArch64 LSE override is active.
+(def xal-compiler-build-mode-lse ((mode str) (lse str)) -> str
+  (cond
+    ((equal lse "on") (cat mode "+a64-lse"))
+    ((equal lse "off") (cat mode "+no-a64-lse"))
+    (t mode)))
+
 ;; Detect the verification suffix in an internally constructed compiler build mode.
 (def xal-verify-ir-mode-p ((mode str)) -> bool
   (fx>= (string-find mode "+verify-ir" 0) 0))

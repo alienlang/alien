@@ -181,7 +181,9 @@ fun xacBuildXao(opts: XacOpts, compiler: String, selfDir: String, binPath: Strin
                                     }
                                 }
                                 val fpc = opts["fp-contract"]
-                                val cmd = reverse(if (fpc == null) r7 else Pair("--fp-contract=" + fpc, r7))
+                                val r8 = if (fpc == null) r7 else Pair("--fp-contract=" + fpc, r7)
+                                val lseF = if (xacA64TargetP(opts) != null) xacA64LseFlag(opts) else null
+                                val cmd = reverse(if (lseF == null) r8 else Pair(lseF, r8))
                                 val ex = sysExec(cmd, "")
                                 val rc = nth(0L, ex)
                                 val out = nth(1L, ex)
@@ -1188,7 +1190,9 @@ fun xacAppleAcrObjArgv(opts: XacOpts, compiler: String, objPath: String): XacStr
     val r2s = xacPushOptFlag(r2c, "--strict-c-abi", opts["strict-c-abi"])
     val lseF = if (xacAnyA64TargetP(opts) != null) xacA64LseFlag(opts) else null
     val r2d = if (lseF != null) Pair(lseF, r2s) else r2s
-    val r3 = Pair(if (opts["o2"] != null) "-O2" else "-O1", r2d)
+    val fpc = opts["fp-contract"]
+    val r2e = if (fpc == null) r2d else Pair("--fp-contract=" + fpc, r2d)
+    val r3 = Pair(if (opts["o2"] != null) "-O2" else "-O1", r2e)
     val r4 = xacPushOptKv(r3, "--file", opts["file"])
     return reverse(r4)
 }

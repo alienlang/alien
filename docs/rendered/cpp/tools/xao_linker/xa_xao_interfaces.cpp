@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 252 fns, 0 structs | 48 effectful]
+// [Alien pure view (cpp) | 253 fns, 0 structs | 48 effectful]
 // effects: sys-exec=5, spawn=3
 
 #include <any>
@@ -1405,6 +1405,17 @@ template <typename A = AlVal>
     return al_cat(m, "+fp-contract=fast");
   } else {
     return m;
+  }
+}
+
+/// Append `+a64-lse` or `+no-a64-lse` onto a compiler build mode when an AArch64 LSE override is active.
+[[nodiscard]] std::string xal_compiler_build_mode_lse(std::string mode, std::string lse) {
+  if (al_equal(lse, "on")) {
+    return al_cat(mode, "+a64-lse");
+  } else if (al_equal(lse, "off")) {
+    return al_cat(mode, "+no-a64-lse");
+  } else {
+    return mode;
   }
 }
 
