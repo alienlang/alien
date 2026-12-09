@@ -593,7 +593,7 @@ Operands are evaluated once, left to right. After evaluation, the operations che
 
 Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-guarded), per-process `getrandom` HashDoS seed, and zero-allocation no-op `put`. Use `get`, `put`, `del`, `has`, and `len` from [Section 1](#1-1-token-type-directed-polymorphic-operations) or the explicit `map-*` builtins below.
 
-- **[`map`](../src/xa_air_lower_plan.aln#L1230) *(form)*:**
+- **[`map`](../src/xa_air_lower_plan.aln#L1231) *(form)*:**
   - **Signature:** `(map k1 v1 ...)`
   - **Cap:** `pure`
   - **Description:** Special-form constructor for a HAMT map (`(map)` for empty). Non-empty literals whose keys are all distinct quoted keywords (`':k`) infer a closed literal-mode [`record`](language-guide.md#typed-structural-records-record) type (checked bidirectionally against an expected record type); `(map)` / `make-map` never infer a record. As a first-class value (`(apply map kvs)`, `(funcall map k v)`) it is the variadic constructor, raising `map expects even number of key/value arguments` on an odd argument count.
@@ -1140,6 +1140,38 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-eq-range a a-off b b-off count) -> bool`
   - **Cap:** `pure`
   - **Description:** Bytewise range equality over `a[a-off..a-off+count)` and `b[b-off..b-off+count)` using 128-bit SIMD on x86-64/AArch64 and 64-bit word comparison on Wasm32. Validates both `u8-vec` receivers and unsigned bounds, charges Tier-1 sandbox fuel, and borrows affine `!u8-vec` arguments without consuming ownership.
+- **`u8-vec-byte-op`:**
+  - **Signature:** `(u8-vec-byte-op op dst doff a aoff b boff count) -> u8-vec`
+  - **Cap:** `pure`
+  - **Description:** Byte-lane binary operation over `count` bytes (`op` in `0..5`: wrapping add, wrapping sub, exact floor average `(a+b)>>1`, absdiff, min, max) where `a` and `b` accept `u8-vec` or `str`. Preserves exact pre-write snapshot semantics on overlapping two-source aliases, supports affine `!u8-vec` FBIP updates, and dispatches to AVX2/SSSE3/NEON or portable scalar (`ALIEN_NO_HW_MEDIA=1` forces scalar, `=2` forces SSSE3).
+- **`u8-vec-lut256`:**
+  - **Signature:** `(u8-vec-lut256 dst doff src soff lut count) -> u8-vec`
+  - **Cap:** `pure`
+  - **Description:** Applies a 256-byte lookup table `lut` (`len(lut) >= 256`) to `count` bytes from `src[soff..]` into `dst[doff..]`. Routes overlapping `dst == lut` or backward `dst == src` aliases through copy-first cloning and supports affine `!u8-vec` FBIP updates.
+- **`u8-vec-swizzle4`:**
+  - **Signature:** `(u8-vec-swizzle4 dst doff src soff perm count-px) -> u8-vec`
+  - **Cap:** `pure`
+  - **Description:** Permutes 4-byte pixels (`count-px` pixels) using four 3-bit lane selectors packed in `perm` (`0..3` source lane, `4` writes `0x00`, `5` writes `0xff`). Uses AVX2/SSSE3 `vpshufb`/`pshufb` or NEON `tbl` with affine `!u8-vec` FBIP support.
+- **`u8-vec-deinterleave`:**
+  - **Signature:** `(u8-vec-deinterleave dst doff dstride src soff ch count-px) -> u8-vec`
+  - **Cap:** `pure`
+  - **Description:** Deinterleaves `count-px` packed `ch`-channel pixels (`ch` in `{2, 3, 4}`) from `src[soff..]` into `ch` planar spans spaced by `dstride` bytes in `dst[doff..]`. Dispatches to NEON `ld2`/`ld3`/`ld4` and x86-64 SSSE3/AVX2.
+- **`u8-vec-interleave`:**
+  - **Signature:** `(u8-vec-interleave dst doff src soff sstride ch count-px) -> u8-vec`
+  - **Cap:** `pure`
+  - **Description:** Inverse of `u8-vec-deinterleave`: interleaves `ch` planar spans (`ch` in `{2, 3, 4}`, spaced by `sstride`) from `src[soff..]` into `count-px` packed pixels at `dst[doff..]`. Dispatches to NEON `st2`/`st3`/`st4` and x86-64 SSSE3/AVX2.
+- **`u8-vec-macc-u8`:**
+  - **Signature:** `(u8-vec-macc-u8 dst doff s0 s1 s2 s3 offs spec) -> u8-vec`
+  - **Cap:** `pure`
+  - **Description:** Exact signed 32-bit multiply-accumulate over `1..4` direct `u8-vec` source lanes (`offs` length-4 `i64-vec`, `spec` length-12 `i64-vec` `[n_lanes count c0..c3 st0..st3 bias shift]` with `|c_k| <= 65535`, `st_k` in `{0, 1, 2, 3, 4, -2, -4}`, `|bias| <= 2^29`, `0 <= shift <= 31`), clamping `sar(acc, shift)` to `[0, 255]`. Borrows `s0..s3`, `offs`, and `spec` read-only for zero-alloc affine loops.
+- **`u8-vec-resample-h`:**
+  - **Signature:** `(u8-vec-resample-h dst16 doff16 src soff taps-idx taps-w taps-off params) -> i32-vec`
+  - **Cap:** `pure`
+  - **Description:** Metered, overflow-free horizontal FIR resampler from `u8-vec` `src` into `i32-vec` `dst16` (`params` length-5 `i64-vec` `[out-count ch mode round-bias shift-or-div]`), using signed 64-bit accumulators and deterministic `clamp_i32` stores across AVX2, NEON, and portable scalar.
+- **`u8-vec-resample-v16`:**
+  - **Signature:** `(u8-vec-resample-v16 dst doff hbuf hstride taps-idx taps-w taps-off params) -> u8-vec`
+  - **Cap:** `pure`
+  - **Description:** Metered, overflow-free vertical FIR resampler from signed `i32-vec` `hbuf` into `u8-vec` `dst` (`params` length-9 `i64-vec` `[dst-w dst-h ch sy0 y0 dstride mode round-bias shift-or-div]`), using unconditional 64-bit SIMD accumulators (`vpmuldq`/`vpaddq` on AVX2, `smlal`/`smlal2` on NEON) matching 64-bit portable scalar for all `i32` inputs.
 - **`u8-vec-copy-str`:**
   - **Signature:** `(u8-vec-copy-str v offset s)`
   - **Cap:** `pure`
@@ -1809,11 +1841,11 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](ACR.md#structu
   - **Signature:** `(par-let ((x e1) (y e2) ...) body...)`
   - **Cap:** `pure`
   - **Description:** Structured fork-join with 2-level nested divide-and-conquer, `!T` unique bindings, and Lean 4 extraction.
-- **[`pmap-vec`](../src/xa_air_rt_w2_par_pool.aln#L1700):**
+- **[`pmap-vec`](../src/xa_air_rt_w2_par_pool.aln#L1729):**
   - **Signature:** `(pmap-vec f v)`
   - **Cap:** `pure`
   - **Description:** Chunked parallel map of pure function `f` over vector `v`.
-- **[`pfold`](../src/xa_air_rt_w2_par_pool.aln#L2092):**
+- **[`pfold`](../src/xa_air_rt_w2_par_pool.aln#L2123):**
   - **Signature:** `(pfold f c e xs)`
   - **Cap:** `pure`
   - **Description:** Deterministic parallel map-reduce with fixed `K = clamp(n/32, 1, 4096)` chunk tree; bit-identical across cores and `alien-eval`. The result joins `e` with the combiner's result as `map-fold` joins its sides.
@@ -1821,11 +1853,11 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](ACR.md#structu
   - **Signature:** `(future expr)`
   - **Cap:** `pure`
   - **Description:** Start an asynchronous pure computation on the current runtime (inline fallback inside sandboxes). Statically infers `(future T)` from `expr : T`.
-- **[`force`](../src/xa_air_rt_w2_par_pool.aln#L2515):**
+- **[`force`](../src/xa_air_rt_w2_par_pool.aln#L2543):**
   - **Signature:** `(force fut)`
   - **Cap:** `pure`
   - **Description:** Wait for and return the result of a `future`. Unwraps `(future T) -> T` (or gradual `future -> any`) and statically rejects non-future arguments.
-- **[`futurep`](../src/xa_air_rt_w2_par_pool.aln#L2431):**
+- **[`futurep`](../src/xa_air_rt_w2_par_pool.aln#L2459):**
   - **Signature:** `(futurep x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is a `future` (tag `5`, subtag `176`; runtime guard on both targets and in `alien-eval`). Narrows `(? (future T))` to `(future T)` and `any` to `future`.
@@ -1835,32 +1867,32 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](ACR.md#structu
 - **Typed actors (`(pid M)`):** Actor handles may be typed as `(pid M)` or left as bare untyped `pid` (rejected under `--strict-types`; see [Language Guide: Typed Actors](language-guide.md#typed-actors-pid-m)).
 - **Effect-parameterized types:** `struct`, `data`, and `type` declarations storing callbacks can abstract over capabilities (`(struct (Router !e) (handle (fn (str) i64 !e)))`, applied as `(Router !io)` or `(Router !pure)`; see [Language Guide: Effect-Parameterized Types](language-guide.md#effect-parameterized-struct-data--type-e)).
 
-- **[`pmap`](../src/xa_air_rt_w2_par_pool.aln#L1594):**
+- **[`pmap`](../src/xa_air_rt_w2_par_pool.aln#L1622):**
   - **Signature:** `(pmap f xs)`
   - **Cap:** `!actors`
   - **Description:** Parallel map of pure function `f` over list `xs`. Stock `pmap` borrows read-only inputs (`<= 126` items, no `mmap`/`munmap`); ACR maps with green actors.
-- **[`spawn`](../src/xa_air_rt_w2_par.aln#L1437):**
+- **[`spawn`](../src/xa_air_rt_w2_par.aln#L1438):**
   - **Signature:** `(spawn fn args-list)`
   - **Cap:** `!actors`
   - **Description:** Spawn a new OS-thread (`clone`) actor with a private `2 MiB` nursery running `(apply fn args-list)` and return its `pid` (`args-list` must be a proper list before the actor starts).
   - **Type Checking:** Checks `args-list` against `fn`'s parameters like `apply` (refined-newtype and effect-claiming params reject `any`, bare `list`, or raw base values; pass mixed-type args as a `(list ...)` literal).
-- **[`self`](../src/xa_air_rt_w2_par.aln#L1074):**
+- **[`self`](../src/xa_air_rt_w2_par.aln#L1075):**
   - **Signature:** `(self)`
   - **Cap:** `!actors`
   - **Description:** Return the calling actor's own `pid`.
-- **[`pidp`](../src/xa_air_rt_w2_par.aln#L1067):**
+- **[`pidp`](../src/xa_air_rt_w2_par.aln#L1068):**
   - **Signature:** `(pidp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is an actor handle (`pid` or `(pid M)`). Drives flow-sensitive narrowing on `(? (pid M))`, closed unions `(or ...)`, and `any`.
-- **[`send`](../src/xa_air_rt_w2_par.aln#L1544):**
+- **[`send`](../src/xa_air_rt_w2_par.aln#L1545):**
   - **Signature:** `(send p msg)`
   - **Cap:** `!actors`
   - **Description:** Non-blocking lock-free MPSC send of immutable `msg` to actor handle `p`. When `p` has type `(pid M)`, `msg` must match `M`; bare `pid` stays untyped. (Binaries `>= 4 KB` sent zero-copy via `SHARED_BIN`; closures always rejected; futures rejected for TCP pids. Under `--acr` a uniquely owned `!i64-vec` or `!f64-vec` of `>= 64 KiB` moves to a local receiver without a copy and `send` then returns an empty vector; see [ACR linear moves](ACR.md#isolation-scheduling-work-stealing-pooling-and-fault-tolerance).)
-- **[`recv`](../src/xa_air_rt_w2_par.aln#L1682):**
+- **[`recv`](../src/xa_air_rt_w2_par.aln#L1683):**
   - **Signature:** `(recv)`
   - **Cap:** `!actors`
   - **Description:** Block (`futex`) until the next mailbox message arrives and return it.
-- **[`recv-timeout`](../src/xa_air_rt_w2_par.aln#L1700):**
+- **[`recv-timeout`](../src/xa_air_rt_w2_par.aln#L1701):**
   - **Signature:** `(recv-timeout ms)`
   - **Cap:** `!actors`
   - **Description:** Block up to `ms` milliseconds for a message; returns `(cons 'ok msg)` on arrival or `nil` on timeout.
@@ -1868,11 +1900,11 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](ACR.md#structu
   - **Signature:** `(recv-match (pat [:when g] body...) ... ((:after ms) body...))`
   - **Cap:** `!actors`
   - **Description:** Selective Erlang-style mailbox receive with GC-rooted FIFO stash for unmatched messages, `:when` guards, and monotonic `:after` timeout.
-- **[`monitor`](../src/xa_air_rt_w2_par.aln#L1785):**
+- **[`monitor`](../src/xa_air_rt_w2_par.aln#L1786):**
   - **Signature:** `(monitor pid)`
   - **Cap:** `!actors`
   - **Description:** Monitor local actor `pid` for a `(down pid normal)` or `(down pid error)` message. A missing local PID produces `(down pid noproc)`.
-- **[`make-pid`](../src/xa_air_rt_w2_par.aln#L1052):**
+- **[`make-pid`](../src/xa_air_rt_w2_par.aln#L1053):**
   - **Signature:** `(make-pid node-id actor-id)`
   - **Cap:** `!net`
   - **Description:** Construct a remote `pid` targeting `actor-id` on connected node `node-id`.

@@ -2695,8 +2695,10 @@
 
 ;; Dispatch hand-assembled AArch64 `a64-media-hw` checksum leaves by routine name.
 (def xa-a64-media-leaf-ir (fname lbl)
-  (cond
-    ((equal fname "rt_media_hw_probe") (xa-a64md-probe-ir lbl))
-    ((equal fname "rt_crc32_ieee_hw") (xa-a64md-crc32-ieee-ir lbl))
-    ((equal fname "rt_adler32_hw") (xa-a64md-adler32-ir lbl))
-    (t (error (cat "xa-a64-media-leaf-ir: unknown a64-media-hw leaf " fname)))))
+  (let ((r4 (xa-a64-r4-media-leaf-ir fname lbl)))
+    (cond
+      ((not (null r4)) r4)
+      ((equal fname "rt_media_hw_probe") (xa-a64md-probe-ir lbl))
+      ((equal fname "rt_crc32_ieee_hw") (xa-a64md-crc32-ieee-ir lbl))
+      ((equal fname "rt_adler32_hw") (xa-a64md-adler32-ir lbl))
+      (t (error (cat "xa-a64-media-leaf-ir: unknown a64-media-hw leaf " fname))))))
