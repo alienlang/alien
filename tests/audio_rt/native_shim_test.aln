@@ -112,7 +112,7 @@
          (r-ob (if (and (not (null oboe-inc)) (not (equal oboe-inc "")))
                  (if-some (cxx (find-tool "clang++"))
                    (let ((r (sh/exec-cmd (list cxx "-std=c++17" "-fsyntax-only" "-DADSP_HAS_OBOE"
-                                               (cat "-I" inc) (cat "-I" oboe-inc)
+                                               (cat "-I" inc) "-isystem" oboe-inc
                                                (sh/path-join root "tests/audio_rt/native_oboe_test.cc")) "")))
                      (if (fx= (at r 0) 0) (progn (print "[OK] native_shim_test (ADSP_HAS_OBOE syntax)") 0)
                        (progn (print-err (cat "[FAIL] ADSP_HAS_OBOE syntax:\n" (at r 2))) 1)))
