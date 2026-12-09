@@ -178,40 +178,46 @@
         (convert-rows-go! d1 doff dstride ybuf ybase ystride ubuf ubase ustride
                           vbuf vbase vstride cps mcode w y0 (fx+ y 1) y1))))
 
-  ;; Converts rows [y0, y1) of any validated 4:2:0 YUV Frame into affine dst[dst-off..] in place.
+  ;; Converts rows [y0, y1) of any validated 4:2:0 YUV Frame into affine dst[dst-off..] in place (totality-guarded).
   (def yuv-convert-rows-into! ((src mf/Frame) (mode YuvMode) (y0 i64) (y1 i64)
                                (dst !u8-vec) (dst-off i64) (dst-stride i64)) -> !u8-vec
     (let* ((fmt (mf/frame-format src))
            (w (mf/frame-width src))
-           (mc (mode-code mode))
-           (py (mf/frame-plane src 0))
-           (ybuf (mf/frame-buffer src (mf/plane-slot py)))
-           (ybase (mf/plane-offset py))
-           (ystride (mf/plane-row-stride py)))
-      (cond
-        ((eq fmt 'nv12)
-         (let* ((pc (mf/frame-plane src 1))
-                (cbuf (mf/frame-buffer src (mf/plane-slot pc)))
-                (cbase (mf/plane-offset pc))
-                (cstride (mf/plane-row-stride pc)))
-           (convert-rows-go! dst dst-off dst-stride ybuf ybase ystride
-                             cbuf cbase cstride cbuf (fx+ cbase 1) cstride 2 mc w y0 y0 y1)))
-        ((eq fmt 'nv21)
-         (let* ((pc (mf/frame-plane src 1))
-                (cbuf (mf/frame-buffer src (mf/plane-slot pc)))
-                (cbase (mf/plane-offset pc))
-                (cstride (mf/plane-row-stride pc)))
-           (convert-rows-go! dst dst-off dst-stride ybuf ybase ystride
-                             cbuf (fx+ cbase 1) cstride cbuf cbase cstride 2 mc w y0 y0 y1)))
-        (t
-         (let* ((pu (mf/frame-plane src 1))
-                (pv (mf/frame-plane src 2))
-                (ubuf (mf/frame-buffer src (mf/plane-slot pu)))
-                (vbuf (mf/frame-buffer src (mf/plane-slot pv))))
-           (convert-rows-go! dst dst-off dst-stride ybuf ybase ystride
-                             ubuf (mf/plane-offset pu) (mf/plane-row-stride pu)
-                             vbuf (mf/plane-offset pv) (mf/plane-row-stride pv)
-                             (mf/plane-pixel-stride pu) mc w y0 y0 y1))))))
+           (h (mf/frame-height src))
+           (rows (fx- y1 y0)))
+      (if (or (not (mf/format-is-yuv? fmt))
+              (fx< y0 0) (fx<= rows 0) (fx> y1 h)
+              (not (mg/plane-in-bounds? (u8-vec-len dst) dst-off rows dst-stride (fxshl w 2) 8589934592)))
+        dst
+        (let* ((mc (mode-code mode))
+               (py (mf/frame-plane src 0))
+               (ybuf (mf/frame-buffer src (mf/plane-slot py)))
+               (ybase (mf/plane-offset py))
+               (ystride (mf/plane-row-stride py)))
+          (cond
+            ((eq fmt 'nv12)
+             (let* ((pc (mf/frame-plane src 1))
+                    (cbuf (mf/frame-buffer src (mf/plane-slot pc)))
+                    (cbase (mf/plane-offset pc))
+                    (cstride (mf/plane-row-stride pc)))
+               (convert-rows-go! dst dst-off dst-stride ybuf ybase ystride
+                                 cbuf cbase cstride cbuf (fx+ cbase 1) cstride 2 mc w y0 y0 y1)))
+            ((eq fmt 'nv21)
+             (let* ((pc (mf/frame-plane src 1))
+                    (cbuf (mf/frame-buffer src (mf/plane-slot pc)))
+                    (cbase (mf/plane-offset pc))
+                    (cstride (mf/plane-row-stride pc)))
+               (convert-rows-go! dst dst-off dst-stride ybuf ybase ystride
+                                 cbuf (fx+ cbase 1) cstride cbuf cbase cstride 2 mc w y0 y0 y1)))
+            (t
+             (let* ((pu (mf/frame-plane src 1))
+                    (pv (mf/frame-plane src 2))
+                    (ubuf (mf/frame-buffer src (mf/plane-slot pu)))
+                    (vbuf (mf/frame-buffer src (mf/plane-slot pv))))
+               (convert-rows-go! dst dst-off dst-stride ybuf ybase ystride
+                                 ubuf (mf/plane-offset pu) (mf/plane-row-stride pu)
+                                 vbuf (mf/plane-offset pv) (mf/plane-row-stride pv)
+                                 (mf/plane-pixel-stride pu) mc w y0 y0 y1))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Public allocating and reused-destination YUV->RGBA8 entry points
