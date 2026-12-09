@@ -2559,16 +2559,20 @@ xa_air_fmt_fn_extra_attrs(Xs, Acc) ->
         true -> lists:reverse(Acc);
         false ->
             X = al_car(Xs),
-            xa_air_fmt_fn_extra_attrs(
-                al_cdr(Xs),
-                al_cons(case is_list(X) of
-                    true -> xa_air_sym_repr(X);
-                    false -> case ((is_list(X) andalso X =/= []) andalso (al_car(X) =:= "wproof-body")) of
-                        true -> xa_air_wproof_fmt_body(X);
-                        false -> xa_std_format_sexp(X)
-                    end
-                end, Acc)
-            )
+            case (X =:= "mod-local") of
+                true -> xa_air_fmt_fn_extra_attrs(al_cdr(Xs), Acc);
+                false ->
+                    xa_air_fmt_fn_extra_attrs(
+                        al_cdr(Xs),
+                        al_cons(case is_list(X) of
+                            true -> xa_air_sym_repr(X);
+                            false -> case ((is_list(X) andalso X =/= []) andalso (al_car(X) =:= "wproof-body")) of
+                                true -> xa_air_wproof_fmt_body(X);
+                                false -> xa_std_format_sexp(X)
+                            end
+                        end, Acc)
+                    )
+            end
     end.
 
 %% Collects formatted (effects ...), (caps ...), and extra attribute entries for a function header.

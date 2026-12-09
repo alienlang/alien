@@ -93,13 +93,13 @@
                   (list (gr/GNodePort 1 0))))
          (lp (list 0.1 0.2 0.1 -1.0 0.4))
          (g-shbk (gr/make-graph "shbk" 64 1 1 (list 48000) 4 8 8 nil 32768 nil
-                   (list (gr/make-gbank 0 "b0" 1 t 100.0 0.001 lp))
+                   (list (gr/make-gbank 0 "b0" 1 t 100.0 0.001 lp 0 0))
                    (list (gr/make-gnode 0 "f0" (gr/NBiquad 1 1 0) (list (gr/GIn 0)))
                          (gr/make-gnode 1 "f1" (gr/NBiquad 1 1 0) (list (gr/GNodePort 0 0))))
                    (list (gr/GNodePort 1 0))))
          ;; Unused oversized bank (100M sections) must be rejected immediately without allocating!
          (g-hugebk (gr/make-graph "hbk" 64 1 1 (list 48000) 4 8 8 nil 32768 nil
-                     (list (gr/make-gbank 0 "huge" 100000000 t 100.0 0.001 nil)) nil (list (gr/GIn 0))))
+                     (list (gr/make-gbank 0 "huge" 100000000 t 100.0 0.001 nil 0 0)) nil (list (gr/GIn 0))))
          ;; Duplicate param name.
          (g-dupp (single-node-graph "dupp" 1 1 nil
                    (list (gr/make-gparam 0 "g" 0.0 2.0 1.0 0.0) (gr/make-gparam 1 "g" 0.0 2.0 1.0 0.0)) nil
@@ -139,7 +139,7 @@
                    (gr/NGain 1 0) (list (gr/GNodePort 0 0)) (list (gr/GNodePort 0 0))))
          (g-badhdr (gr/make-graph "1bad" 0 -1 0 nil 99 -5 0 nil -1 nil nil nil nil))
          (g-nanbk (single-node-graph "nanbk" 1 1 nil nil
-                    (list (gr/make-gbank 0 "b" 1 t (f64/ 0.0 0.0) 0.001 lp))
+                    (list (gr/make-gbank 0 "b" 1 t (f64/ 0.0 0.0) 0.001 lp 0 0))
                     (gr/NBiquad 1 1 0) (list (gr/GIn 0)) (list (gr/GNodePort 0 0))))
          (g-zero (gr/make-graph "zero_nd" 64 1 1 (list 48000) 4 8 4 nil 16384 nil nil nil (list (gr/GIn 0)))))
     (and (null (gr/graph-violations g-gm))

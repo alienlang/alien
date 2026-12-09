@@ -1487,7 +1487,7 @@
 (def xa-os-s-dump-a64-mir (m labels out-path) !fs-rw
   (let* ((fns (xa-air-mod-funcs m))
          (smir (xa-dump-air-a64-fns-loop fns labels (map) (xa-cmod-new) (xa-air-ra-target-a64) nil nil (cons "(\n" nil))))
-    (write-file out-path (xa-cat3 "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil\n" smir ")\n"))
+    (write-file out-path (xa-cat3 (xa-be-a64-mir-dump-head "a64-alien-s" nil nil) smir ")\n"))
     "ok"))
 
 ;; Lower and dump every optimized Typed Alien-S function for each target without filtering the module.
