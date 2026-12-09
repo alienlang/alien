@@ -488,11 +488,11 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **103** Lean 4 proof files prove **7,752 public / 9,149 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **105** Lean 4 proof files prove **7,801 public / 9,250 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
-- **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-dw`, `verify-browser`, `verify-touch`, `verify-contracts`
+- **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-media`, `verify-dw`, `verify-browser`, `verify-touch`, `verify-contracts`
 - **OS, interlock & audio:** `make verify-os`, `make verify-os-extract`, `make verify-alienfs`, `make verify-aliennet`, `make verify-alienboot`, `make verify-alienhal`, `make verify-interlock`, `make verify-os-ui`, `make verify-audio-rt`
 
 - **Shared Extracted Prelude:**
@@ -546,9 +546,15 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **AlienDB Safety & Extracted Code:**
   - **Directory / Files:** [`bench/verify/db/`](../bench/verify/db/) (`AlienDbSafety.lean`, `AlienDbExtracted.lean`, `AlienDbExtractedProof.lean`)
   - **Files:** 3
-  - **Public Theorems:** 386
-  - **Total Theorems:** 567
-  - **Make Target / Notes:** `make verify-db` (via `verify-domains`; `AlienDbSafety.lean` 356 public / 510 total + `AlienDbExtractedProof.lean` 30 public / 57 total, imports `AlienPrelude.lean` + `check-db-extraction.aln` 0-drift gate)
+  - **Public Theorems:** 419
+  - **Total Theorems:** 615
+  - **Make Target / Notes:** `make verify-db` (via `verify-domains`; `AlienDbSafety.lean` 356 public / 510 total + `AlienDbExtractedProof.lean` 63 public / 105 total, imports `AlienPrelude.lean` + `check-db-extraction.aln` 0-drift gate)
+- **Mobile Media Geometry & Predictor:**
+  - **Directory / Files:** [`bench/verify/media/`](../bench/verify/media/) (`MediaExtracted.lean`, `MediaProofs.lean`)
+  - **Files:** 2
+  - **Public Theorems:** 16
+  - **Total Theorems:** 53
+  - **Make Target / Notes:** `make verify-media` (via `verify-domains`; P1 scanline bytes, P2 Adam7 partition & scatter bounds, P3 branchless Paeth equivalence directly over `alien-lean`-extracted `lib/png_geom.aln`, imports `AlienPrelude.lean` + frozen `MediaContract.txt` + `check-media-extraction.aln` 0-drift gate; regenerate with `./bench/verify/run_verify.aln --media-extract`)
 - **AlienDW Optimizer & GPU Layout:**
   - **Directory / Files:** [`bench/verify/dw/DwOptProofs.lean`](../bench/verify/dw/DwOptProofs.lean)
   - **Files:** 1
@@ -621,9 +627,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Make Target / Notes:** `make verify-mvc` (also run by `make verify`; imports `AlienPrelude.lean`; see [Verified Privacy Guide](ALIEN-PRIVACY-GUIDE.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **103**
-  - **Public Theorems:** **7,752**
-  - **Total Theorems:** **9,149**
+  - **Files:** **105**
+  - **Public Theorems:** **7,801**
+  - **Total Theorems:** **9,250**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
