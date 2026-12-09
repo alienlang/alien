@@ -272,35 +272,92 @@
             nil
             (not (sdh-list-marker-at-p line (sdh-skip-hws line 0 n) n)))))))
 
-  ;; Skips an HTML tag starting at '<' when followed by an ASCII letter or '/', honoring quoted attribute values; returns index after '>' or -1.
-  (def- sdh-skip-html-tag-loop ((line str) (i i64) (n i64) (q i64)) -> i64
+  ;; Tests whether byte b is an ASCII letter (A-Z or a-z).
+  (def- sdh-ascii-alpha-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+
+  ;; Advances past CommonMark HTML tag-name continuation bytes (ASCII letters, digits, or '-').
+  (def- sdh-skip-html-tag-name ((line str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((b (byte line i)))
+        (if (or (sdh-ascii-alpha-p b) (and (fx>= b 48) (fx<= b 57)) (fx= b 45))
+          (sdh-skip-html-tag-name line (fx+ i 1) n)
+          i))))
+
+  ;; Advances past CommonMark HTML attribute-name continuation bytes (letters, digits, '_', '.', ':', '-').
+  (def- sdh-skip-html-attr-name ((line str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((b (byte line i)))
+        (if (or (sdh-ascii-alpha-p b) (and (fx>= b 48) (fx<= b 57))
+                (fx= b 95) (fx= b 46) (fx= b 58) (fx= b 45))
+          (sdh-skip-html-attr-name line (fx+ i 1) n)
+          i))))
+
+  ;; Advances past unquoted CommonMark HTML attribute-value bytes (excluding whitespace, quotes, '=', '<', '>', '`').
+  (def- sdh-skip-html-unquoted-val ((line str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((b (byte line i)))
+        (if (or (fx<= b 32) (fx= b 34) (fx= b 39) (fx= b 61) (fx= b 60) (fx= b 62) (fx= b 96))
+          i
+          (sdh-skip-html-unquoted-val line (fx+ i 1) n)))))
+
+  ;; Advances past a quoted or unquoted CommonMark HTML attribute value starting at i, returning end index or -1.
+  (def- sdh-skip-html-attr-val ((line str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       -1
       (let ((b (byte line i)))
         (cond
-          ((fx> q 0)
-           (if (fx= b q)
-             (sdh-skip-html-tag-loop line (fx+ i 1) n 0)
-             (sdh-skip-html-tag-loop line (fx+ i 1) n q)))
-          ((or (fx= b 34) (fx= b 39)) (sdh-skip-html-tag-loop line (fx+ i 1) n b))
-          ((or (fx= b 60) (fx= b 96)) -1)
-          ((fx= b 62) (fx+ i 1))
-          (t (sdh-skip-html-tag-loop line (fx+ i 1) n 0))))))
+          ((or (fx= b 34) (fx= b 39))
+           (let ((cl (bytes-find-byte line (fx+ i 1) b)))
+             (if (fx>= cl 0) (fx+ cl 1) -1)))
+          (t
+           (let ((end (sdh-skip-html-unquoted-val line i n)))
+             (if (fx> end i) end -1)))))))
 
-  ;; Attempts to skip an HTML tag at line[i] (honoring quoted attributes), returning index after '>' or -1 when not an HTML tag.
+  ;; Parses CommonMark HTML open-tag attributes and closing '>' / '/>' after tag name, returning index after '>' or -1.
+  (def- sdh-skip-html-open-attrs ((line str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte line i)))
+        (cond
+          ((fx= b 62) (fx+ i 1))
+          ((fx= b 47)
+           (if (and (fx< (fx+ i 1) n) (fx= (byte line (fx+ i 1)) 62)) (fx+ i 2) -1))
+          ((sdh-hws-p b)
+           (let ((p (sdh-skip-hws line i n)))
+             (cond
+               ((fx>= p n) -1)
+               ((fx= (byte line p) 62) (fx+ p 1))
+               ((fx= (byte line p) 47)
+                (if (and (fx< (fx+ p 1) n) (fx= (byte line (fx+ p 1)) 62)) (fx+ p 2) -1))
+               (t
+                (let ((a0 (byte line p)))
+                  (if (or (sdh-ascii-alpha-p a0) (fx= a0 95) (fx= a0 58))
+                    (let* ((ae (sdh-skip-html-attr-name line (fx+ p 1) n))
+                           (eqp (sdh-skip-hws line ae n)))
+                      (if (and (fx< eqp n) (fx= (byte line eqp) 61))
+                        (let* ((vs (sdh-skip-hws line (fx+ eqp 1) n))
+                               (ve (sdh-skip-html-attr-val line vs n)))
+                          (if (fx< ve 0) -1 (sdh-skip-html-open-attrs line ve n)))
+                        (sdh-skip-html-open-attrs line ae n)))
+                    -1))))))
+          (t -1)))))
+
+  ;; Attempts to skip a CommonMark HTML open or close tag at line[i] (honoring quoted attributes), returning index after '>' or -1.
   (def- sdh-skip-html-tag ((line str) (i i64) (n i64)) -> i64
     (if (fx< (fx+ i 1) n)
       (let ((c1 (byte line (fx+ i 1))))
         (cond
-          ((or (and (fx>= c1 65) (fx<= c1 90))
-               (and (fx>= c1 97) (fx<= c1 122)))
-           (sdh-skip-html-tag-loop line (fx+ i 2) n 0))
+          ((sdh-ascii-alpha-p c1)
+           (sdh-skip-html-open-attrs line (sdh-skip-html-tag-name line (fx+ i 2) n) n))
           ((and (fx= c1 47)
                 (fx< (fx+ i 2) n)
-                (let ((c2 (byte line (fx+ i 2))))
-                  (or (and (fx>= c2 65) (fx<= c2 90))
-                      (and (fx>= c2 97) (fx<= c2 122)))))
-           (sdh-skip-html-tag-loop line (fx+ i 3) n 0))
+                (sdh-ascii-alpha-p (byte line (fx+ i 2))))
+           (let ((p (sdh-skip-hws line (sdh-skip-html-tag-name line (fx+ i 3) n) n)))
+             (if (and (fx< p n) (fx= (byte line p) 62)) (fx+ p 1) -1)))
           (t -1)))
       -1))
 
@@ -881,21 +938,6 @@
              (sdh-skip-paren-target line (fx+ i 1) n (fx- depth 1))))
           (t (sdh-skip-paren-target line (fx+ i 1) n depth))))))
 
-  ;; Advances past an HTML comment ("<!-- ... -->") or tag ("<tag ...>") at i (when not preceded by an ident byte), or -1.
-  (def- sdh-skip-sprint-html-tag ((line str) (i i64) (n i64)) -> i64
-    (cond
-      ((and (fx<= (fx+ i 4) n) (string-eq-at line i "<!--"))
-       (let ((cl (string-find line "-->" (fx+ i 2))))
-         (if (fx>= cl 0) (fx+ cl 3) -1)))
-      ((and (or (fx= i 0) (not (sdh-ident-byte-p (byte line (fx- i 1)))))
-            (fx< (fx+ i 1) n))
-       (let ((nx (sdh-lower-byte (byte line (fx+ i 1)))))
-         (if (or (fx= nx 47) (and (fx>= nx 97) (fx<= nx 122)))
-           (let ((gt (bytes-find-byte line (fx+ i 2) 62)))
-             (if (fx>= gt 0) (fx+ gt 1) -1))
-           -1)))
-      (t -1)))
-
   ;; Advances past a reference-style Markdown link label after "][" until "]", or -1 if unclosed.
   (def- sdh-skip-bracket-ref ((line str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
@@ -996,7 +1038,7 @@
                     (and (fx<= (fx+ i 8) n) (sdh-ci-match-at line i "https://" 0 8))))
            (sdh-line-sprint-label-loop line (sdh-skip-url-end line i n) n))
           ((fx= b 60)
-           (let ((cl (sdh-skip-sprint-html-tag line i n)))
+           (let ((cl (sdh-skip-html-tag line i n)))
              (sdh-line-sprint-label-loop line (if (fx>= cl 0) cl (fx+ i 1)) n)))
           (t
            (let ((lbl (sdh-timeless-label-at line i n)))
@@ -1153,9 +1195,6 @@
                    (t (vec icon-tbl e1))))
              (next-icon-tbl (at rt 0))
              (e2 (at rt 1))
-             (in-bench-now (if (not in-fence)
-                             (at (sdh-step-bench-line line (not (null bench-open))) 0)
-                             nil))
              (e2b (cond
                     ((and (not in-fence) (equal doc-rel "README.md"))
                      (let ((lbl (sdh-line-sprint-label vis-line)))
@@ -1165,7 +1204,7 @@
                                     ": sprint/wave label '" lbl
                                     "' in README.md prose (keep README.md timeless per AGENTS.md)")
                                e2))))
-                    ((and (not in-fence) (not in-bench-now) (sdh-timeless-guide-p doc-rel))
+                    ((and (not in-fence) (sdh-timeless-guide-p doc-rel))
                      (let ((lbl (sdh-line-sprint-label vis-line)))
                        (if (null lbl)
                          e2
@@ -1180,7 +1219,7 @@
              (next-gl-bt (at gl 0))
              (next-gl-br (at gl 1))
              (e2c (at gl 2))
-             (bm (if (not in-fence)
+             (bm (if (and (not in-fence) (not in-comm))
                    (sdh-check-bench-markers doc-rel ln line bench-open bench-seen e2c)
                    (vec bench-open bench-seen e2c)))
              (next-bench (at bm 0))
