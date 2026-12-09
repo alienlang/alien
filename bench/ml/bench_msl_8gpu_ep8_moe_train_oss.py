@@ -689,9 +689,10 @@ def run_merge(args):
             "nccl_shm_disable": 0,
             "allow_tf32": False,
             "precision_disclosure": {
-                "alien_ml": "W4A16 group-128 frozen base + FP32 master / BF16 shadow LoRA (r=16) + FP32/BF16 trainable router + activation checkpointing",
-                "pytorch": "BF16 frozen base + FP32 master / BF16 LoRA (r=16) + FP32/BF16 trainable router + gradient checkpointing + batched torch.bmm expert MLP (torch._grouped_mm is SM90-only on PyTorch 2.8)",
+                "alien_ml": "W4A16 group-128 frozen base + FP32 master / BF16 shadow LoRA (r=16) + FP32/BF16 trainable router + selective MoE comm-checkpointing (caches dispatch/combine A2A outputs + routing within VRAM budget, recomputes local Gate/Up/SwiGLU, avoids A2A re-execution in backward; falls back to full remat above budget)",
+                "pytorch": "BF16 frozen base + FP32 master / BF16 LoRA (r=16) + FP32/BF16 trainable router + full per-layer torch.utils.checkpoint (re-executes both A2As in backward) + batched torch.bmm expert MLP (torch._grouped_mm is SM90-only on PyTorch 2.8)",
             },
+            "vram_measurement_note": "Both frameworks report per-GPU system VRAM (vram_total - vram_free via cuMemGetInfo / torch.cuda.mem_get_info) with symmetric between-cell pool trimming (L3_TRIM_POOL / torch.cuda.empty_cache).",
             "compiled_expert_mlp": pt.get("compiled_expert_mlp", True),
             "trials_per_cell": aln.get("trials", 3),
             "warmup_steps": aln.get("warmup", 3),
