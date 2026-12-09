@@ -488,7 +488,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **116** Lean 4 proof files prove **8,037 public / 9,737 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **116** Lean 4 proof files prove **8,047 public / 9,747 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -500,12 +500,12 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Public Theorems:** 49
   - **Total Theorems:** 80
   - **Make Target / Notes:** `make verify-os-unified-extract` (also run by `make verify`; 0-drift extraction from `examples/alien_os/unified_x64/{kernel_emit,virtio_gpu_input,capstone_leaves,capstone_net_leaves}.aln` + 49 `#print axioms`-audited theorems; see [AlienOS Extracted-Code & SMP Proofs](ALIEN-OS-FORMAL-EXTRACT.md))
-- **AlienOS Capstone Compositional Bridge Proofs (`C1..C7`):**
+- **AlienOS Capstone Compositional Bridge Proofs (`C1..C7` + Boot Stage-1 & IPC32):**
   - **Directory / Files:** [`bench/verify/os/OsCapstoneBridge.lean`](../bench/verify/os/OsCapstoneBridge.lean)
   - **Files:** 1
-  - **Public Theorems:** 34
-  - **Total Theorems:** 44
-  - **Make Target / Notes:** `make verify-os-capstone` (also run by `make verify` and `make check`; Init-only Lean 4.36.0 compositional bridge over `ExtractedUnified` + `UnifiedRefinementProofs` covering `C1..C7`, `C4b` AlienNet parity, `C5` policy join with live `CAP_SVC_TABLE`/`kernel.h` parity, `C6a`/`C6b` consent & export admission with post-burn/replay + mutation witnesses, and `C7` dial/export SSRF impossibility, 34/34 `#print axioms`-audited; see [AlienOS Capstone V2 Integration Design](ALIEN-OS-CAPSTONE-DESIGN.md))
+  - **Public Theorems:** 44
+  - **Total Theorems:** 54
+  - **Make Target / Notes:** `make verify-os-capstone` (also run by `make verify` and `make check`; Init-only Lean 4.36.0 compositional bridge over `ExtractedUnified` + `UnifiedRefinementProofs` covering `C1..C7`, direct Boot Stage-1 `AOSC`/`AOSSLOT1`/Root-3/egress & `IpcDesc32` proofs, `C4b` AlienNet parity, `C5` structural policy join with live `CAP_SVC_TABLE`/`CAP_NET_GRANTS`/`kernel.h` `OBJ_*` parity, `C6a`/`C6b` consent & export admission with post-burn/replay + mutation witnesses, and `C7` dial/export SSRF impossibility, 44/44 `#print axioms`-audited; see [AlienOS Capstone V2 Integration Design](ALIEN-OS-CAPSTONE-DESIGN.md))
 
 - **Shared Extracted Prelude:**
   - **Directory / Files:** [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean)
@@ -654,8 +654,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **116**
-  - **Public Theorems:** **8,037**
-  - **Total Theorems:** **9,737**
+  - **Public Theorems:** **8,047**
+  - **Total Theorems:** **9,747**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

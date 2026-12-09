@@ -412,6 +412,13 @@
   ;;   symbol table + string table
   ;; ---------------------------------------------------------------------------
 
+  ;; Lookup parameter count for MIR function index idx (-1 if not found).
+  (def- mir-fn-arity ((fns (list fe/MirFn)) (idx i64)) -> i64
+    (cond
+      ((null fns) -1)
+      ((= (fe/mirfn-fn-idx (car fns)) idx) (len (fe/mirfn-params (car fns))))
+      (t (mir-fn-arity (cdr fns) idx))))
+
   ;; Validate MirMod metadata (accepts both Milestone 1 trivial and full Milestone 2 MIR).
   (def- validate-mir-mod ((m fe/MirMod)) -> (res/Result bool str)
     (let* ((fns (fe/mirmod-fns m))
@@ -431,6 +438,16 @@
          (res/Err "aot_arm64: migrate entry index out of bounds"))
         ((and (not (= er 65535)) (or (< er 0) (>= er nfns)))
          (res/Err "aot_arm64: render-row entry index out of bounds"))
+        ((and (not (mir/mir-is-trivial? m)) (not (= (mir-fn-arity fns ei) 0)))
+         (res/Err "aot_arm64: init entrypoint must take 0 parameters"))
+        ((and (not (mir/mir-is-trivial? m)) (not (= (mir-fn-arity fns eu) 2)))
+         (res/Err "aot_arm64: update entrypoint must take 2 parameters"))
+        ((and (not (mir/mir-is-trivial? m)) (not (= (mir-fn-arity fns ev) 1)))
+         (res/Err "aot_arm64: view entrypoint must take 1 parameter"))
+        ((and (not (mir/mir-is-trivial? m)) (not (= er 65535)) (not (= (mir-fn-arity fns er) 3)))
+         (res/Err "aot_arm64: render-row entrypoint must take 3 parameters"))
+        ((and (not (mir/mir-is-trivial? m)) (not (= em 65535)) (not (= (mir-fn-arity fns em) 2)))
+         (res/Err "aot_arm64: migrate entrypoint must take 2 parameters"))
         ((or (< cm 0) (> cm 4294967295))
          (res/Err "aot_arm64: cap-mask out of u32 range"))
         ((and (not (= hlen 0)) (not (= hlen 8)) (not (= hlen 32)))
