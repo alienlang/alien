@@ -50,11 +50,15 @@ The `qemu-*` workloads in [`results.json`](results.json) ran as **AArch64 ELFs u
 
 Reran `3108207b0` with single-CPU rows on CPU 28 and fan-out on CPUs 28-31. These are seven-round medians. The x86-64 `perf stat` profile used seven alternating runs of 5,000,000 checked operations per arm and counted user-space retired instructions. Instruction wins do not imply wall-time wins.
 
-| Primitive | x86-64 instructions/op, Alien-S / GCC `-O3` | x86-64 ns/op, Alien-S / GCC `-O3` |
-|---|---:|---:|
-| Two-ring IPC | **152 / 166** | **6.84 / 7.56** |
-| CapSlot | **120 / 145** | 7.34 / **7.23** |
-| Frame | **46 / 47** | 3.07 / 3.05 |
+- **Two-ring IPC:**
+  - **x86-64 instructions/op, Alien-S / GCC `-O3`:** **152 / 166**
+  - **x86-64 ns/op, Alien-S / GCC `-O3`:** **6.84 / 7.56**
+- **CapSlot:**
+  - **x86-64 instructions/op, Alien-S / GCC `-O3`:** **120 / 145**
+  - **x86-64 ns/op, Alien-S / GCC `-O3`:** 7.34 / **7.23**
+- **Frame:**
+  - **x86-64 instructions/op, Alien-S / GCC `-O3`:** **46 / 47**
+  - **x86-64 ns/op, Alien-S / GCC `-O3`:** 3.07 / 3.05
 
 Under **QEMU 11.0.3 user mode** with the same CPU pin, AArch64 Alien-S beat freestanding Clang 21.1.0 `-O3` on two-ring IPC (**86.12 vs 88.30 ns/op**) and CapSlot (**83.47 vs 87.84**). Frame was within 0.6% (**34.70 vs 34.49**). Guest libc controls were skipped again because the cross GCC was unavailable. These timings are not measurements on AArch64 hardware.
 
@@ -64,13 +68,21 @@ The native SDK took **1.578 ms** in the mixed SDK suite (1.530 ms in a separate 
 
 On CPU 28, we rotated four arms (old and new Alien-S, old and hardened GCC `-O3`) through 24 rounds of 5,000,000 checked CapSlot operations. Each arm had a discarded warm-up. The VM exposed an AMD EPYC Genoa PMU. Counts below are user-space medians per completed mint/check/revoke cycle.
 
-| CapSlot metric | Alien-S before → after | GCC before → after |
-|---|---:|---:|
-| Elapsed ns | 7.179 → 6.844 | 6.855 → 6.852 |
-| User cycles | 21.047 → 20.047 | 20.085 → 20.033 |
-| Retired instructions | 120 → 118 | 145 → 121 |
-| Retired branches | 28 → 28 | 34 → 24 |
-| L1 data loads | 28 → 27 | 41 → 37 |
+- **Elapsed ns:**
+  - **Alien-S before → after:** 7.179 → 6.844
+  - **GCC before → after:** 6.855 → 6.852
+- **User cycles:**
+  - **Alien-S before → after:** 21.047 → 20.047
+  - **GCC before → after:** 20.085 → 20.033
+- **Retired instructions:**
+  - **Alien-S before → after:** 120 → 118
+  - **GCC before → after:** 145 → 121
+- **Retired branches:**
+  - **Alien-S before → after:** 28 → 28
+  - **GCC before → after:** 34 → 24
+- **L1 data loads:**
+  - **Alien-S before → after:** 28 → 27
+  - **GCC before → after:** 41 → 37
 
 - **What cost cycles.** Disassembly shows that the old Alien-S backedge reloaded the trip count from its stack frame before comparing it to the completed count. The new loop counts down after all three status checks; the decrement produces the branch flags and the original bound is used only at exit. The compiler had already converted the old `sum += allowed` to an increment of one. The new loop saved one load, two instructions, and 4.75% user cycles. The same leaves and operations ran before and after; there is no padding or alignment override.
 - **What did not explain the gap.** Alien-S mint stores and check/revoke loads match at 64 bits for object ID/epoch, 32 bits for rights/slot epoch, and 16 bits for flags. GCC coalesces the slot epoch, kind, and flags into an 8-byte store; its subsequent loads fit inside that store. Branch and L1 data misses were rare. A separate 12-round `perf stat` pass found fewer than 100 non-forwardable store/load conflicts per million operations in every arm, despite millions of successful forwards. The old Alien-S op queue was empty for 3.20 cycles/op vs 1.21 for old GCC; the countdown reduced it to 2.10. This supports a front-end contribution, not a store-width stall. The loop also changes instruction placement, so the measurements do not apportion the gain between the removed dependency and placement.
@@ -87,15 +99,34 @@ On CPU 28, we rotated four arms (old and new Alien-S, old and hardened GCC `-O3`
 
 Tightened `cap_check` (selecting zero epoch on missing rights so missing rights and non-positive epochs are both rejected before `obj_get_epoch`), `cap_mint` (checking the masked slot bound before the epoch lookup), and `phys_alloc_frame` / `phys_free_frame` (signed whole-word `sar(len, 3)` bounds with zero residual bounds traps). This refreshed snapshot captures both the W12-4 Layer-0 changes and the cumulative W9-2/W9-4/W11-2 SDK and AArch64 Layer-0 optimizations. [`results.json`](results.json) records 35 measured arms and six skipped arms, not 35 wins and six losses. The seven pinned rounds used CPU 28 for single-CPU workloads, CPUs 28-31 for fan-out, GCC 14.4.1, freestanding AArch64 Clang 21.1.0, and QEMU 11.0.3:
 
-| Workload (7-round median, pinned CPU 28) | Alien-S / SDK | C `-O3` comparator | Delta / note |
-|---|---:|---:|---|
-| x86-64 Two-ring IPC | **6.81 ns/op** | 7.08 ns/op (GCC) | **-3.73%** |
-| x86-64 CapSlot | **6.82 ns/op** | 6.90 ns/op (GCC) | **-1.20%** (parity band; 5M PMU `20.03 vs 20.04` cyc/op) |
-| x86-64 Frame | **3.11 ns/op** | 3.13 ns/op (GCC) | **-0.67%** (parity band; 5M PMU `9.02 vs 9.03` cyc/op) |
-| AArch64 QEMU Two-ring IPC | **80.83 ns/op** | 84.37 ns/op (Clang) | **-4.20%** (QEMU user-mode, not AArch64 hardware) |
-| AArch64 QEMU CapSlot | **82.40 ns/op** | 85.65 ns/op (Clang) | **-3.80%** (QEMU user-mode) |
-| AArch64 QEMU Frame | **32.90 ns/op** | 34.24 ns/op (Clang) | **-3.91%** (QEMU user-mode) |
-| Reference SDK native / Wasm32 | **0.816 ms / 12.007 ms** | n/a (sim) | Cumulative vs Wave 9 `1.522 / 30.531 ms` |
+- **x86-64 Two-ring IPC:**
+  - **Alien-S / SDK:** **6.81 ns/op**
+  - **C `-O3` comparator:** 7.08 ns/op (GCC)
+  - **Delta / note:** **-3.73%**
+- **x86-64 CapSlot:**
+  - **Alien-S / SDK:** **6.82 ns/op**
+  - **C `-O3` comparator:** 6.90 ns/op (GCC)
+  - **Delta / note:** **-1.20%** (parity band; 5M PMU `20.03 vs 20.04` cyc/op)
+- **x86-64 Frame:**
+  - **Alien-S / SDK:** **3.11 ns/op**
+  - **C `-O3` comparator:** 3.13 ns/op (GCC)
+  - **Delta / note:** **-0.67%** (parity band; 5M PMU `9.02 vs 9.03` cyc/op)
+- **AArch64 QEMU Two-ring IPC:**
+  - **Alien-S / SDK:** **80.83 ns/op**
+  - **C `-O3` comparator:** 84.37 ns/op (Clang)
+  - **Delta / note:** **-4.20%** (QEMU user-mode, not AArch64 hardware)
+- **AArch64 QEMU CapSlot:**
+  - **Alien-S / SDK:** **82.40 ns/op**
+  - **C `-O3` comparator:** 85.65 ns/op (Clang)
+  - **Delta / note:** **-3.80%** (QEMU user-mode)
+- **AArch64 QEMU Frame:**
+  - **Alien-S / SDK:** **32.90 ns/op**
+  - **C `-O3` comparator:** 34.24 ns/op (Clang)
+  - **Delta / note:** **-3.91%** (QEMU user-mode)
+- **Reference SDK native / Wasm32:**
+  - **Alien-S / SDK:** **0.816 ms / 12.007 ms**
+  - **C `-O3` comparator:** n/a (sim)
+  - **Delta / note:** Cumulative vs Wave 9 `1.522 / 30.531 ms`
 
 - **K1 Ring-0 KVM confirmation (CPU 28, 7 VMM procs x 3 rounds x 50k iters):** Alien-S wins **5/5** functional workloads vs fastest C `-O3` (`cap_check` **0.870x**, `frame_alloc_free` **0.959x**, `pte_map` **0.876x**, `ipc_send_recv` **0.979x**, `cap_mint_check_revoke` **0.992x**), with 12/12 traps, 200k differential fuzz, and strict MIR 27/28 x64 & 28/28 A64 passing.
 - **Spread caveat:** In the four-worker `fanout` row, Node Workers (`651-961 ms`) and C pthreads (`186-259 ms`) exhibit wide run-to-run spread; ranking conclusions should not be drawn from small differences between those two arms.
