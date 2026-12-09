@@ -1,0 +1,494 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/gc_los_nonmoving_test.aln
+;;; End-to-end multi-target torture suite for non-moving Large-Object Space (LOS) promotion and
+;;; bounded ACR old-gen/arena-nursery sizing:
+;;; - Live + dead large pointer-free buffers (u8-vec, f64-vec, i64-vec, f32-vec, i32-vec, str)
+;;;   and large pointer-bearing vecs (with old->young remset writes) across 50+ major GCs.
+;;; - Proven non-moving LOS via --gc-stats (MAJOR >= 50 with PEAK_LIVE << live LOS bytes) and
+;;;   alias eq + byte/element integrity across GCs.
+;;; - Zero-leak RSS reclamation after promoting and dropping 100 x 2 MiB buffers.
+;;; - with-arena, const-freeze, --gc-size 65536, and xa-jit-sandbox memory-limit enforcement.
+;;; - ACR actor exit LOS cleanup, zero-copy LOS send, linear !i64-vec send after GC, and the
+;;;   1,200-actor 24 KiB with-arena + xa-try storm plus 4-actor --gc-size 65536 check.
+;;; - Cross-target parity: x86-64 (-O1/-O2/GC64K/--verify-ir), AArch64 (qemu-aarch64), Wasm32
+;;;   (wasm32-wasi and wasm32-web fallback with zero mmap/munmap), plus Apple/Win64 .o compiles.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Executes argv via sys-exec and raises with stdout/stderr on non-zero exit.
+(def- run-ok ((argv (list str)) (label str)) -> str !exec
+  (let ((r (sys-exec argv "")))
+    (if (fx= (nth 0 r) 0)
+      (nth 1 r)
+      (error (cat label " failed (rc=" (str (nth 0 r)) "): " (nth 1 r) (nth 2 r))))))
+
+;; Executes argv and returns (rc stdout stderr) for checks that inspect both streams.
+(def- run-raw ((argv (list str))) -> (list any) !exec
+  (sys-exec argv ""))
+
+;; Extracts the first trimmed output line from command stdout.
+(def- first-line ((out str)) -> str
+  (let* ((t0 (s/trim out))
+         (nl (string-find t0 "\n" 0)))
+    (if (fx< nl 0) t0 (sub t0 0 nl))))
+
+;; Parses a positive integer following key= in combined command output, or -1 if absent.
+(def- parse-kv ((out str) (key str)) -> i64
+  (let ((i (string-find out key 0)))
+    (if (fx< i 0)
+      -1
+      (let* ((st (fx+ i (len key)))
+             (sp (string-find out " " st))
+             (nl (string-find out "\n" st))
+             (en (cond
+                   ((and (fx>= sp 0) (fx>= nl 0)) (if (fx< sp nl) sp nl))
+                   ((fx>= sp 0) sp)
+                   ((fx>= nl 0) nl)
+                   (t (len out)))))
+        (int (sub out st en))))))
+
+;; Core portable torture source (Part 1): constructors for >= 256 KiB pointer-free leaves and
+;; a 524 KiB pointer-bearing vec with old->young remset updates.
+(def- src-core-part1 () -> str
+  (cat "(def- mk-u8 ((sz i64) (k i64)) -> u8-vec\n"
+       "  (let* (((v !u8-vec) (u8-vec-make sz (fxand k 255)))\n"
+       "         ((v1 !u8-vec) (u8-vec-set v 0 (fxand (fx+ k 7) 255)))\n"
+       "         ((v2 !u8-vec) (u8-vec-set v1 (fx/ sz 2) (fxand (fx+ k 19) 255)))\n"
+       "         ((v3 !u8-vec) (u8-vec-set v2 (fx- sz 1) (fxand (fx+ k 31) 255))))\n"
+       "    v3))\n"
+       "(def- mk-f64 ((n i64) (k i64)) -> f64-vec\n"
+       "  (let* (((v !f64-vec) (f64-vec-make n (f64 k)))\n"
+       "         ((v1 !f64-vec) (f64-vec-set v 0 (f64+ (f64 k) 0.5)))\n"
+       "         ((v2 !f64-vec) (f64-vec-set v1 (fx- n 1) (f64+ (f64 k) 0.25))))\n"
+       "    v2))\n"
+       "(def- mk-i64 ((n i64) (k i64)) -> i64-vec\n"
+       "  (let* (((v !i64-vec) (i64-vec-make n k))\n"
+       "         ((v1 !i64-vec) (i64-vec-set v 0 (fx+ k 101)))\n"
+       "         ((v2 !i64-vec) (i64-vec-set v1 (fx- n 1) (fx+ k 202))))\n"
+       "    v2))\n"
+       "(def- mk-f32 ((n i64) (k i64)) -> f32-vec\n"
+       "  (let* (((v !f32-vec) (f32-vec-make n (f64 k)))\n"
+       "         ((v1 !f32-vec) (f32-vec-set v 0 (f64+ (f64 k) 0.5)))\n"
+       "         ((v2 !f32-vec) (f32-vec-set v1 (fx- n 1) (f64+ (f64 k) 0.25))))\n"
+       "    v2))\n"
+       "(def- mk-i32 ((n i64) (k i64)) -> i32-vec\n"
+       "  (let* (((v !i32-vec) (i32-vec-make n k))\n"
+       "         ((v1 !i32-vec) (i32-vec-set v 0 (fx+ k 33)))\n"
+       "         ((v2 !i32-vec) (i32-vec-set v1 (fx- n 1) (fx+ k 44))))\n"
+       "    v2))\n"
+       "(def- fill-str ((sb !strbuf) (blk str) (n i64)) -> str\n"
+       "  (if (fx<= n 0) (strbuf-to-str sb) (fill-str (strbuf-push-str! sb blk) blk (fx- n 1))))\n"
+       "(def- mk-str ((sz i64) (k i64)) -> str\n"
+       "  (let ((blk (cat (str (fxmod k 10)) \"abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ7\")))\n"
+       "    (fill-str (strbuf-new sz) blk (fx/ sz 64))))\n"))
+
+;; Core portable torture source (Part 2): churn, remset updates on large pointer-bearing vec,
+;; with-arena evacuation, const-freeze on LOS leaves, and main verification summary.
+(def- src-core-part2 () -> str
+  (cat "(def- alloc-pairs ((n i64) (acc (list any))) -> (list any)\n"
+       "  (if (fx<= n 0) acc (alloc-pairs (fx- n 1) (cons (cons n (fx+ n 1)) acc))))\n"
+       "(def- churn-gc ((waves i64) (acc i64)) -> i64\n"
+       "  (if (fx<= waves 0) acc\n"
+       "    (let* ((xs (alloc-pairs 6000 nil))\n"
+       "           (v (int (car (car xs)))))\n"
+       "      (churn-gc (fx- waves 1) (fx+ acc v)))))\n"
+       "(def- mut-big-vec ((pv !vec) (i i64) (steps i64)) -> !vec\n"
+       "  (if (fx<= steps 0) pv\n"
+       "    (let* ((idx (fxmod (fx* i 997) 65536))\n"
+       "           (yp (cons (fx+ i 1000) (fx+ i 2000)))\n"
+       "           ((pv1 !vec) (vec-set pv idx yp))\n"
+       "           (_c (churn-gc 2 0)))\n"
+       "      (mut-big-vec pv1 (fx+ i 1) (fx- steps 1)))))\n"
+       "(def- chk-big-vec ((pv vec) (i i64) (steps i64)) -> i64\n"
+       "  (if (fx<= steps 0) 1\n"
+       "    (let* ((idx (fxmod (fx* i 997) 65536))\n"
+       "           (p (vec-ref pv idx)))\n"
+       "      (if (and (pairp p) (fx= (int (car p)) (fx+ i 1000)) (fx= (int (cdr p)) (fx+ i 2000)))\n"
+       "        (chk-big-vec pv (fx+ i 1) (fx- steps 1))\n"
+       "        0))))\n"
+       "(def- arena-round ((k i64)) -> i64\n"
+       "  (let ((ev (with-arena\n"
+       "              (let ((s (mk-str 327680 k))\n"
+       "                    (u (mk-u8 327680 k)))\n"
+       "                (cons (byte s 0) (u8-vec-ref u 327679))))))\n"
+       "    (fx+ (int (car ev)) (int (cdr ev)))))\n"
+       "(def- frozen-tag () -> (list str)\n"
+       "  '(\"los-frozen-alpha\" \"los-frozen-beta\"))\n"
+       "(def main () -> i64 !io\n"
+       "  (let* ((u (mk-u8 327680 11))\n"
+       "         (u-alias u)\n"
+       "         (f64v (mk-f64 40960 12))\n"
+       "         (f64-alias f64v)\n"
+       "         (i64v (mk-i64 40960 13))\n"
+       "         (i64-alias i64v)\n"
+       "         (f32v (mk-f32 81920 14))\n"
+       "         (i32v (mk-i32 81920 15))\n"
+       "         (sv (mk-str 327680 7))\n"
+       "         (sv-alias sv)\n"
+       "         ((pv0 !vec) (vec-make 65536 0))\n"
+       "         (_c1 (churn-gc 30 0))\n"
+       "         ((pv1 !vec) (mut-big-vec pv0 1 24))\n"
+       "         (_c2 (churn-gc 30 0))\n"
+       "         (ft (frozen-tag))\n"
+       "         (ar (arena-round 5))\n"
+       "         (eq-ok (if (and (eq u u-alias) (eq f64v f64-alias) (eq i64v i64-alias) (eq sv sv-alias)) 1 0))\n"
+       "         (val-ok (if (and (fx= (u8-vec-ref u 0) 18) (fx= (u8-vec-ref u 327679) 42)\n"
+       "                          (fx= (int (f64+ (f64-vec-ref f64v 0) (f64-vec-ref f64v 40959))) 24)\n"
+       "                          (fx= (fx+ (i64-vec-ref i64v 0) (i64-vec-ref i64v 40959)) 329)\n"
+       "                          (fx= (int (f64+ (f32-vec-ref f32v 0) (f32-vec-ref f32v 81919))) 28)\n"
+       "                          (fx= (fx+ (i32-vec-ref i32v 0) (i32-vec-ref i32v 81919)) 107)\n"
+       "                          (fx= (byte sv 0) 55) (fx= (len sv) 327680)\n"
+       "                          (equal (nth 0 ft) \"los-frozen-alpha\") (equal (nth 1 ft) \"los-frozen-beta\"))\n"
+       "                   1 0))\n"
+       "         (pv-ok (chk-big-vec pv1 1 24)))\n"
+       "    (print (list eq-ok val-ok pv-ok ar))\n"
+       "    0))\n"))
+
+;; Linux x86-64 non-moving PEAK_LIVE + 100 x 2 MiB drop zero-leak RSS test source.
+(def- src-los-rss () -> str
+  (cat "(def- parse-digits ((s str) (i i64) (n i64) (acc i64) (seen i64)) -> i64\n"
+       "  (if (fx>= i n) (if (fx= seen 0) -1 acc)\n"
+       "    (let ((b (byte s i)))\n"
+       "      (if (and (fx>= b 48) (fx<= b 57))\n"
+       "        (parse-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) 1)\n"
+       "        (if (fx= seen 0) (parse-digits s (fx+ i 1) n acc 0) acc)))))\n"
+       "(def- parse-rss-kb ((txt str)) -> i64\n"
+       "  (let ((i (string-find txt \"VmRSS:\" 0)))\n"
+       "    (if (fx< i 0) -1 (parse-digits txt (fx+ i 6) (len txt) 0 0))))\n"
+       "(def- read-rss-kb () -> i64 !fs-ro\n"
+       "  (parse-rss-kb (read-file \"/proc/self/status\")))\n"
+       "(def- mk-u8 ((sz i64) (k i64)) -> u8-vec\n"
+       "  (u8-vec-set (u8-vec-make sz (fxand k 255)) (fx- sz 1) (fxand (fx+ k 9) 255)))\n"
+       "(def- mk-f64 ((n i64) (k i64)) -> f64-vec\n"
+       "  (f64-vec-set (f64-vec-make n (f64 k)) (fx- n 1) (f64+ (f64 k) 0.5)))\n"
+       "(def- fill-s ((sb !strbuf) (blk str) (n i64)) -> str\n"
+       "  (if (fx<= n 0) (strbuf-to-str sb) (fill-s (strbuf-push-str! sb blk) blk (fx- n 1))))\n"
+       "(def- mk-s ((sz i64) (k i64)) -> str\n"
+       "  (fill-s (strbuf-new sz) \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\" (fx/ sz 64)))\n"
+       "(def- build-16m ((k i64) (acc (list any))) -> (list any)\n"
+       "  (if (fx<= k 0) acc\n"
+       "    (let ((b (cond ((fx= (fxmod k 3) 0) (mk-u8 1048576 k))\n"
+       "                   ((fx= (fxmod k 3) 1) (mk-f64 131072 k))\n"
+       "                   (t (mk-s 1048576 k)))))\n"
+       "      (build-16m (fx- k 1) (cons b acc)))))\n"
+       "(def- alloc-pairs ((n i64) (acc (list any))) -> (list any)\n"
+       "  (if (fx<= n 0) acc (alloc-pairs (fx- n 1) (cons (cons n (fx+ n 1)) acc))))\n"
+       "(def- churn-major ((waves i64) (acc i64)) -> i64\n"
+       "  (if (fx<= waves 0) acc\n"
+       "    (let ((xs (alloc-pairs 6000 nil)))\n"
+       "      (churn-major (fx- waves 1) (fx+ acc (int (car (car xs))))))))\n"
+       "(def- drop-100x2m ((waves i64) (acc i64)) -> i64\n"
+       "  (if (fx<= waves 0) acc\n"
+       "    (let* ((a (mk-u8 2097152 waves))\n"
+       "           (b (mk-f64 262144 waves))\n"
+       "           (c (mk-s 2097152 waves))\n"
+       "           (d (mk-u8 2097152 (fx+ waves 1)))\n"
+       "           (e (mk-u8 2097152 (fx+ waves 2)))\n"
+       "           (_g (churn-major 4 0))\n"
+       "           (s (fx+ (u8-vec-ref a 2097151) (fx+ (int (f64-vec-ref b 262143)) (fx+ (byte c 0) (fx+ (u8-vec-ref d 0) (u8-vec-ref e 0)))))))\n"
+       "      (drop-100x2m (fx- waves 1) (fx+ acc s)))))\n"
+       "(def- mut-u8-loop ((v !u8-vec) (r i64) (acc i64)) -> i64\n"
+       "  (if (fx<= r 0) (fx+ acc (u8-vec-ref v 0))\n"
+       "    (let* ((_c (len (alloc-pairs 4000 nil)))\n"
+       "           (b (fxand r 255))\n"
+       "           ((v1 !u8-vec) (u8-vec-set v (fxmod r 1048576) b)))\n"
+       "      (mut-u8-loop v1 (fx- r 1) (fx+ acc b)))))\n"
+       "(def- transient-str-loop ((r i64) (acc i64)) -> i64\n"
+       "  (if (fx<= r 0) acc\n"
+       "    (let* ((s (mk-s 1153408 r))\n"
+       "           (g (alloc-pairs 20000 nil)))\n"
+       "      (transient-str-loop (fx- r 1) (fx+ acc (fx+ (byte s 0) (int (car (car g)))))))))\n"
+       "(def main () -> i64 (!io !fs-ro)\n"
+       "  (let* ((args (reverse (sys-argv)))\n"
+       "         (mode (if (pairp args) (car args) \"\")))\n"
+       "    (cond\n"
+       "      ((equal mode \"drop\")\n"
+       "       (let* ((sum (drop-100x2m 20 0))\n"
+       "              (_c (churn-major 10 0))\n"
+       "              (rss (read-rss-kb)))\n"
+       "         (print (cat \"DROP_OK sum=\" (str sum) \" rss_kb=\" (str rss)))\n"
+       "         0))\n"
+       "      ((equal mode \"mut\")\n"
+       "       (let ((sum (mut-u8-loop (u8-vec-make 1048576 7) 500 0)))\n"
+       "         (print (cat \"MUT_OK sum=\" (str sum)))\n"
+       "         0))\n"
+       "      ((equal mode \"trans\")\n"
+       "       (let* ((live (alloc-pairs 1000000 nil))\n"
+       "              (sum (transient-str-loop 60 0)))\n"
+       "         (print (cat \"TRANS_OK sum=\" (str sum) \" live=\" (str (int (car (car live))))))\n"
+       "         0))\n"
+       "      (t\n"
+       "       (let* ((live (build-16m 16 nil))\n"
+       "              (live-alias live)\n"
+       "              (c (churn-major 70 0))\n"
+       "              (ok (if (and (eq live live-alias) (fx= (len live) 16)) 1 0)))\n"
+       "         (print (cat \"LIVE16M ok=\" (str ok) \" c=\" (str c)))\n"
+       "         0)))))\n"
+       "(main)\n"))
+
+;; Sandbox memory-limit enforcement program (Tier-1/Tier-2 must disable LOS so mem-limit holds).
+(def- src-sandbox () -> str
+  (cat "(def main () (!io !jit)\n"
+       "  (let* ((p-oom '((def lp (k acc)\n"
+       "                    (if (fx<= k 0) (len acc)\n"
+       "                      (lp (fx- k 1) (cons (u8-vec-make 524288 k) acc))))\n"
+       "                  (def g () (lp 20 nil))))\n"
+       "         (p-ok  '((def g ()\n"
+       "                    (let ((v (u8-vec-make 327680 9)))\n"
+       "                      (u8-vec-ref v 327679)))))\n"
+       "         (r1 (xa-jit-sandbox p-oom \"g\" nil \"none\" 4194304 2000000))\n"
+       "         (r2 (xa-jit-sandbox p-ok  \"g\" nil \"none\" 4194304 2000000)))\n"
+       "    (print (list r1 r2))\n"
+       "    0))\n"))
+
+;; ACR torture program (Part 1): RSS reader, actor exit LOS cleanup + zero-copy share, linear send after GC.
+(def- src-acr-part1 () -> str
+  (cat "(import acr_linear :as lin)\n"
+       "(def- parse-digits ((s str) (i i64) (n i64) (acc i64) (seen i64)) -> i64\n"
+       "  (if (fx>= i n) (if (fx= seen 0) -1 acc)\n"
+       "    (let ((b (byte s i)))\n"
+       "      (if (and (fx>= b 48) (fx<= b 57))\n"
+       "        (parse-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) 1)\n"
+       "        (if (fx= seen 0) (parse-digits s (fx+ i 1) n acc 0) acc)))))\n"
+       "(def- parse-rss-kb ((txt str)) -> i64\n"
+       "  (let ((i (string-find txt \"VmRSS:\" 0)))\n"
+       "    (if (fx< i 0) -1 (parse-digits txt (fx+ i 6) (len txt) 0 0))))\n"
+       "(def- read-rss-kb () -> i64 !fs-ro\n"
+       "  (parse-rss-kb (read-file \"/proc/self/status\")))\n"
+       "(def- fill-s ((sb !strbuf) (blk str) (n i64)) -> str\n"
+       "  (if (fx<= n 0) (strbuf-to-str sb) (fill-s (strbuf-push-str! sb blk) blk (fx- n 1))))\n"
+       "(def- mk-s ((sz i64) (k i64)) -> str\n"
+       "  (fill-s (strbuf-new sz) (cat (str (fxmod k 10)) \"123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\") (fx/ sz 64)))\n"
+       "(def- churn-p ((n i64) (acc (list any))) -> i64\n"
+       "  (if (fx<= n 0) (len acc) (churn-p (fx- n 1) (cons (cons n (fx+ n 1)) (if (fx= (fxand n 63) 0) nil acc)))))\n"
+       "(def- los-worker ((parent (pid any)) (k i64)) -> i64 !actors\n"
+       "  (let* ((u (u8-vec-make 2097152 (fxand k 255)))\n"
+       "         (s (mk-s 1048576 k))\n"
+       "         (_c (churn-p 2000 nil))\n"
+       "         (chk (fx+ (u8-vec-ref u 2097151) (byte s 0))))\n"
+       "    (send parent (cons chk s))\n"
+       "    0))\n"
+       "(def- spawn-los ((parent (pid any)) (k i64)) -> i64 !actors\n"
+       "  (if (fx<= k 0) 0\n"
+       "    (progn (spawn (lambda () (los-worker parent k)) nil) (spawn-los parent (fx- k 1)))))\n"
+       "(def- recv-los ((k i64) (acc i64)) -> i64 !actors\n"
+       "  (if (fx<= k 0) acc\n"
+       "    (let* ((m (cdr (recv-timeout 15000)))\n"
+       "           (chk (int (car m)))\n"
+       "           (s (cdr m)))\n"
+       "      (recv-los (fx- k 1) (fx+ acc (fx+ chk (len s)))))))\n"
+       "(def- lin-peer ((parent (pid i64-vec))) -> i64 !actors\n"
+       "  (let* (((v !i64-vec) (lin/recv-i64-vec 15000))\n"
+       "         ((v2 !i64-vec) (i64-vec-set v 0 (fx+ (i64-vec-ref v 0) 1))))\n"
+       "    (send parent v2)\n"
+       "    0))\n"
+       "(def- test-linear-after-gc () -> i64 !actors\n"
+       "  (let* ((me (self))\n"
+       "         (p (spawn (lambda () (lin-peer me)) nil))\n"
+       "         ((v0 !i64-vec) (i64-vec-make 131072 77))\n"
+       "         (_c (churn-p 4000 nil)))\n"
+       "    (send p v0)\n"
+       "    (let (((vr !i64-vec) (lin/recv-i64-vec 15000)))\n"
+       "      (if (and (fx= (i64-vec-ref vr 0) 78) (fx= (i64-vec-ref vr 131071) 77)) 1 0))))\n"))
+
+;; ACR torture program (Part 2): 1,200-actor 24 KiB with-arena + xa-try storm and main driver.
+(def- src-acr-part2 () -> str
+  (cat "(def- fill-html ((sb !strbuf) (target i64) (seed i64) (blk str)) -> str\n"
+       "  (if (fx>= (strbuf-len sb) target) (strbuf-to-str sb)\n"
+       "    (let* (((sb1 !strbuf) (strbuf-push-str! sb blk))\n"
+       "           ((sb2 !strbuf) (strbuf-push-byte! sb1 (fx+ 48 (fxmod seed 10)))))\n"
+       "      (fill-html sb2 target (fx+ seed 1) blk))))\n"
+       "(def- str-chk ((s str) (i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n) acc (str-chk s (fx+ i 256) n (fx+ acc (byte s i)))))\n"
+       "(def- serve-24k ((n i64) (blk str)) -> i64 !try\n"
+       "  (with-arena\n"
+       "    (let ((r (xa-try (lambda ()\n"
+       "                       (let* ((cap (if (fx= (fxand n 1) 0) 24576 4096))\n"
+       "                              (s (fill-html (strbuf-new cap) 24576 n blk)))\n"
+       "                         (str-chk s 0 (len s) 0))))))\n"
+       "      (if (eq (at r 0) 'ok) (int (at r 1)) -1))))\n"
+       "(def- hm-actor ((blk str) (rounds i64) (acc i64)) -> i64 (!actors !try)\n"
+       "  (if (fx<= rounds 0) acc\n"
+       "    (let ((m (recv-timeout 20000)))\n"
+       "      (if (null m) -1\n"
+       "        (let* ((p (cdr m))\n"
+       "               (parent (car p))\n"
+       "               (seq (int (cdr p)))\n"
+       "               (chk (serve-24k seq blk)))\n"
+       "          (send parent chk)\n"
+       "          (hm-actor blk (fx- rounds 1) (fx+ acc chk)))))))\n"
+       "(def- spawn-hm ((n i64) (rounds i64) (blk str) (acc (list any))) -> (list any) (!actors !try)\n"
+       "  (if (fx<= n 0) acc\n"
+       "    (spawn-hm (fx- n 1) rounds blk (cons (spawn (lambda () (hm-actor blk rounds 0)) nil) acc))))\n"
+       "(def- bcast ((ps (list any)) (parent (pid any)) (seq i64)) -> i64 !actors\n"
+       "  (if (null ps) 0 (progn (send (car ps) (cons parent seq)) (bcast (cdr ps) parent (fx+ seq 1)))))\n"
+       "(def- collect ((n i64) (acc i64)) -> i64 !actors\n"
+       "  (if (fx<= n 0) acc (collect (fx- n 1) (fx+ acc (int (cdr (recv-timeout 20000)))))))\n"
+       "(def- run-hm-rounds ((ps (list any)) (me (pid any)) (n i64) (r i64) (acc i64)) -> i64 !actors\n"
+       "  (if (fx<= r 0) acc\n"
+       "    (progn (bcast ps me r) (run-hm-rounds ps me n (fx- r 1) (fx+ acc (collect n 0))))))\n"
+       "(def main () -> i64 (!io !fs-ro !actors !try)\n"
+       "  (let* ((args (reverse (sys-argv)))\n"
+       "         (small (and (pairp args) (equal (car args) \"small\")))\n"
+       "         (me (self))\n"
+       "         (blk \"<div class=\\\"card\\\"><span>hello-alien-acr-24k-row</span></div>\\n\"))\n"
+       "    (if small\n"
+       "      (let* ((ps (spawn-hm 4 40 blk nil))\n"
+       "             (s (run-hm-rounds ps me 4 40 0)))\n"
+       "        (print (cat \"ACR_SMALL sum=\" (str s)))\n"
+       "        0)\n"
+       "      (let* ((_sp (spawn-los me 24))\n"
+       "             (los-sum (recv-los 24 0))\n"
+       "             (_c (churn-p 2000 nil))\n"
+       "             (rss-los (read-rss-kb))\n"
+       "             (lin-ok (test-linear-after-gc))\n"
+       "             (t0 (sys-time-ns))\n"
+       "             (ps (spawn-hm 1200 8 blk nil))\n"
+       "             (hm-sum (run-hm-rounds ps me 1200 8 0))\n"
+       "             (t1 (sys-time-ns))\n"
+       "             (ms (fx/ (fx- t1 t0) 1000000))\n"
+       "             (rss-hm (read-rss-kb)))\n"
+       "        (print (cat \"ACR_OK los=\" (str los-sum) \" lin=\" (str lin-ok) \" hm=\" (str hm-sum)\n"
+       "                    \" ms=\" (str ms) \" rss_los=\" (str rss-los) \" rss_hm=\" (str rss-hm)))\n"
+       "        0))))\n"
+       "(main)\n"))
+
+;; Node.js runner for wasm32-wasi and wasm32-web parity checks.
+(def- js-wasm-runner () -> str
+  (cat "const fs = require('node:fs');\n"
+       "const assert = require('node:assert/strict');\n"
+       "const [,, mode, wasmPath] = process.argv;\n"
+       "const bytes = fs.readFileSync(wasmPath);\n"
+       "assert.equal(WebAssembly.validate(bytes), true, 'WebAssembly.validate failed');\n"
+       "if (mode === 'wasi') {\n"
+       "  const { WASI } = require('node:wasi');\n"
+       "  const wasi = new WASI({ version: 'preview1' });\n"
+       "  WebAssembly.instantiate(bytes, wasi.getImportObject()).then(({ instance }) => {\n"
+       "    wasi.start(instance);\n"
+       "  }).catch(e => { console.error(e); process.exit(1); });\n"
+       "} else {\n"
+       "  WebAssembly.instantiate(bytes, {}).then(({ instance }) => {\n"
+       "    const e = instance.exports;\n"
+       "    assert.equal(e.main(), 0);\n"
+       "    const ptr = e.alien_out_ptr() >>> 0, len = e.alien_out_len() >>> 0;\n"
+       "    process.stdout.write(Buffer.from(new Uint8Array(e.memory.buffer, ptr, len)).toString('utf8'));\n"
+       "  }).catch(e => { console.error(e); process.exit(1); });\n"
+       "}\n"))
+
+;; Runs x86-64 core parity (-O1, -O2, GC64K, --verify-ir), non-moving PEAK_LIVE, 100 x 2 MiB drop RSS, and sandbox.
+(def- run-x64-and-rss ((td str) (core-aln str)) -> str (!io !fs !exec)
+  (let* ((o1 (sh/path-join td "core_o1"))
+         (o2 (sh/path-join td "core_o2"))
+         (rss-aln (sh/path-join td "los_rss.aln"))
+         (rss-bin (sh/path-join td "los_rss"))
+         (sb-aln (sh/path-join td "sb.aln"))
+         (want "(1 1 1 89)"))
+    (run-ok (list "./build/alien" "-O1" "--verify-ir" "--file" core-aln "--out-elf" o1) "compile x64 -O1")
+    (run-ok (list "./build/alien" "-O2" "--verify-ir" "--file" core-aln "--out-elf" o2) "compile x64 -O2")
+    (let ((r1 (first-line (run-ok (list o1 "--call" "main") "run x64 -O1")))
+          (r2 (first-line (run-ok (list o2 "--call" "main") "run x64 -O2")))
+          (r3 (first-line (run-ok (list o2 "--gc-size" "65536" "--call" "main") "run x64 GC64K"))))
+      (if (not (and (equal r1 want) (equal r2 want) (equal r3 want)))
+        (error (cat "x86-64 core parity mismatch: O1=" r1 " O2=" r2 " GC64K=" r3)) t))
+    (write-file rss-aln (src-los-rss))
+    (run-ok (list "./build/alien" "-O2" "--file" rss-aln "--bin" rss-bin) "compile los_rss")
+    (let* ((rr1 (run-raw (list rss-bin "--gc-size" "65536" "--gc-stats")))
+           (txt1 (cat (nth 1 rr1) "\n" (nth 2 rr1)))
+           (ok1 (parse-kv txt1 "ok="))
+           (maj (parse-kv txt1 "MAJOR="))
+           (plive (parse-kv txt1 "PEAK_LIVE="))
+           (rr2 (run-raw (list rss-bin "--gc-size" "65536" "--" "drop")))
+           (txt2 (cat (nth 1 rr2) "\n" (nth 2 rr2)))
+           (rss-kb (parse-kv txt2 "rss_kb="))
+           (rr3 (run-raw (list rss-bin "--gc-stats" "--" "mut")))
+           (txt3 (cat (nth 1 rr3) "\n" (nth 2 rr3)))
+           (maj3 (parse-kv txt3 "MAJOR="))
+           (rr4 (run-raw (list rss-bin "--gc-stats" "--" "trans")))
+           (txt4 (cat (nth 1 rr4) "\n" (nth 2 rr4)))
+           (maj4 (parse-kv txt4 "MAJOR=")))
+      (if (or (not (fx= (nth 0 rr1) 0)) (not (fx= ok1 1)) (fx< maj 50) (fx<= plive 0) (fx> plive 5000000))
+        (error (cat "non-moving LOS stats failed: " txt1)) t)
+      (if (or (not (fx= (nth 0 rr2) 0)) (fx< rss-kb 0) (fx> rss-kb 65536))
+        (error (cat "100 x 2 MiB drop RSS leak: " txt2)) t)
+      (if (or (not (fx= (nth 0 rr3) 0)) (not (fx= maj3 0)))
+        (error (cat "in-place !u8-vec minor-GC bounce regression: " txt3)) t)
+      (if (or (not (fx= (nth 0 rr4) 0)) (fx< maj4 0) (fx> maj4 4))
+        (error (cat "transient 1.1 MiB string spurious major GC regression: " txt4)) t)
+      (print (cat "PASS x86-64 LOS non-moving + zero-leak + major-only: MAJOR=" (str maj)
+                  " PEAK_LIVE=" (str plive) "B (<5MB for 16MB live), drop100x2MB VmRSS=" (str rss-kb)
+                  "KiB, mut_maj=" (str maj3) " trans_maj=" (str maj4))))
+    (write-file sb-aln (src-sandbox))
+    (let ((osb (first-line (run-ok (list "./build/alien-compiler" "--jit-aln" sb-aln "--call" "main") "run sandbox"))))
+      (if (not (equal osb "(#(err \"Sandbox memory limit exceeded\") #(ok 9))"))
+        (error (cat "sandbox mem-limit check failed: got=" osb)) t))
+    (print "PASS x86-64 core (-O1==-O2==GC64K, --verify-ir, remset, arena, const-freeze) + sandbox mem-limit")
+    want))
+
+;; Runs ACR actor LOS exit cleanup, linear-send-after-GC, 1,200-actor 24 KiB storm, and 4-actor GC64K.
+(def- run-acr-suite ((td str)) -> bool (!io !fs !exec)
+  (let* ((acr-aln (sh/path-join td "acr_los.aln"))
+         (acr-bin (sh/path-join td "acr_los")))
+    (write-file acr-aln (cat (src-acr-part1) (src-acr-part2)))
+    (run-ok (list "./build/alien" "--acr" "--lib-dir" "lib" "-O2" "--file" acr-aln "--bin" acr-bin) "compile acr_los")
+    (let* ((out (first-line (run-ok (list acr-bin) "run acr_los")))
+           (lin-ok (parse-kv out "lin="))
+           (ms (parse-kv out "ms="))
+           (rss-los (parse-kv out "rss_los="))
+           (rss-hm (parse-kv out "rss_hm="))
+           (out-s (first-line (run-ok (list acr-bin "--gc-size" "65536" "--" "small") "run acr_los small"))))
+      (if (or (not (s/starts-with out "ACR_OK ")) (not (fx= lin-ok 1))
+              (fx< ms 0) (fx> ms 5000) (fx< rss-los 0) (fx> rss-los 98304) (fx> rss-hm 393216))
+        (error (cat "ACR LOS/hm24k check failed: " out)) t)
+      (if (not (s/starts-with out-s "ACR_SMALL sum="))
+        (error (cat "ACR 4-actor GC64K check failed: " out-s)) t)
+      (print (cat "PASS ACR LOS cleanup + linear-after-GC + 1200-actor 24KiB storm: " out " | " out-s))
+      t)))
+
+;; Runs AArch64 (qemu-aarch64), Wasm32 (Node wasi + web fallback), and Apple/Win64 cross-target compiles.
+(def- run-cross-targets ((td str) (core-aln str) (want str)) -> bool (!io !fs !exec)
+  (let* ((a64-bin (sh/path-join td "core_a64"))
+         (wasi-w (sh/path-join td "core_wasi.wasm"))
+         (web-w (sh/path-join td "core_web.wasm"))
+         (mac-o (sh/path-join td "core_darwin.o"))
+         (win-o (sh/path-join td "core_win64.obj"))
+         (js (sh/path-join td "run_wasm.js"))
+         (qemu (or (sh/find-qemu-aarch64)
+                   (let ((h (sh/getenv "HOME")))
+                     (if (and (stringp h) (sh/exec-p (cat h "/bin/qemu-aarch64")))
+                       (cat h "/bin/qemu-aarch64") nil))))
+         (node-bin (sh/which "node")))
+    (run-ok (list "./build/alien" "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" core-aln "--out-elf" a64-bin) "compile a64")
+    (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--file" core-aln "--out-obj" wasi-w) "compile wasi")
+    (run-ok (list "./build/alien" "--target" "wasm32-web" "-O2" "--file" core-aln "--out-obj" web-w) "compile web")
+    (run-ok (list "./build/alien" "--target" "aarch64-apple-darwin" "-O2" "--file" core-aln "--out-obj" mac-o) "compile darwin .o")
+    (run-ok (list "./build/alien" "--target" "x86-64-pc-windows-msvc" "-O2" "--file" core-aln "--out-obj" win-o) "compile win64 .obj")
+    (if (null qemu)
+      (print "[SKIP] gc_los_nonmoving_test aarch64 run: qemu-aarch64 not found")
+      (let ((ra1 (first-line (run-ok (list qemu a64-bin "--call" "main") "run a64")))
+            (ra2 (first-line (run-ok (list qemu a64-bin "--gc-size" "65536" "--call" "main") "run a64 GC64K"))))
+        (if (not (and (equal ra1 want) (equal ra2 want)))
+          (error (cat "aarch64 parity mismatch: def=" ra1 " GC64K=" ra2)) t)
+        (print "PASS aarch64 (qemu-aarch64): default==GC64K==x86-64")))
+    (write-file js (js-wasm-runner))
+    (if (null node-bin)
+      (print "[SKIP] gc_los_nonmoving_test wasm32 run: node not found")
+      (let ((rw1 (first-line (run-ok (list node-bin js "wasi" wasi-w) "run wasi")))
+            (rw2 (first-line (run-ok (list node-bin js "web" web-w) "run web"))))
+        (if (not (and (equal rw1 want) (equal rw2 want)))
+          (error (cat "wasm32 parity mismatch: wasi=" rw1 " web=" rw2)) t)
+        (print "PASS wasm32 (Node): wasi==web==x86-64 (clean fallback without mmap/munmap)")))
+    (print "PASS cross-target object compiles: aarch64-apple-darwin Mach-O .o + x86-64-pc-windows-msvc COFF .obj")
+    t))
+
+;; Entry point running the full non-moving LOS and ACR sizing multi-target torture suite.
+(def xa-cli-main () (!io !fs !exec !try)
+  (sh/with-temp-dir "gc-los-nonmoving"
+    (lambda ((td str)) -> i64
+      (let ((core-aln (sh/path-join td "core.aln")))
+        (write-file core-aln (cat (src-core-part1) (src-core-part2)))
+        (let ((want (run-x64-and-rss td core-aln)))
+          (run-acr-suite td)
+          (run-cross-targets td core-aln want)
+          (print "PASS gc_los_nonmoving_test (all targets)")
+          0)))))

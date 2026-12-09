@@ -1080,8 +1080,27 @@ private fun xaAirRtW2sGuardPart05(): Any? {
                                     "let*",
                                     listOf(
                                         listOf("sbm", "i64", listOf("tc-load", "sandbox")),
-                                        listOf("ac", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 122992L)), 0L)),
-                                        listOf("nsz0", "i64", listOf("tc-load", "nursery-size"))
+                                        listOf(
+                                            "ac",
+                                            "i64",
+                                            listOf(
+                                                "and",
+                                                listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 122992L)), 0L),
+                                                1048575L
+                                            )
+                                        ),
+                                        listOf("nsz0", "i64", listOf("tc-load", "nursery-size")),
+                                        listOf("adep", "i64", listOf("tc-load", "arena-depth")),
+                                        listOf(
+                                            "ac_lim",
+                                            "i64",
+                                            listOf(
+                                                "if",
+                                                listOf(">", "adep", 0L),
+                                                listOf("-", "ac", listOf("shr", "ac", 2L)),
+                                                listOf("shr", "ac", 1L)
+                                            )
+                                        )
                                     ),
                                     listOf(
                                         "if",
@@ -1091,7 +1110,7 @@ private fun xaAirRtW2sGuardPart05(): Any? {
                                             listOf("!=", "ac", 0L),
                                             listOf("u<", "nsz0", "ac"),
                                             listOf("u<=", "sz", 131072L),
-                                            listOf("u<=", listOf("shl", "sz", 1L), "ac"),
+                                            listOf("u<=", "sz", "ac_lim"),
                                             listOf("==", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 122904L)), 0L), 0L),
                                             listOf("or", listOf("==", "sbm", 0L), listOf("==", "sbm", 3L))
                                         ),
@@ -1105,16 +1124,22 @@ private fun xaAirRtW2sGuardPart05(): Any? {
                                                 listOf(
                                                     listOf("cg", "i64", listOf("hp-get")),
                                                     listOf("lg", "i64", listOf("hl-get")),
-                                                    listOf("ng", "i64", listOf("+", "cg", "sz"))
+                                                    listOf("ng", "i64", listOf("+", "cg", "sz")),
+                                                    listOf("nsz1", "i64", listOf("tc-load", "nursery-size")),
+                                                    listOf(
+                                                        "nlim",
+                                                        "i64",
+                                                        listOf(
+                                                            "if",
+                                                            listOf(">", "adep", 0L),
+                                                            listOf("-", "nsz1", listOf("shr", "nsz1", 2L)),
+                                                            listOf("shr", "nsz1", 1L)
+                                                        )
+                                                    )
                                                 ),
                                                 listOf(
                                                     "if",
-                                                    listOf(
-                                                        "and",
-                                                        listOf("u>=", "ng", "cg"),
-                                                        listOf("u<=", "ng", "lg"),
-                                                        listOf("u<=", "sz", listOf("shr", listOf("tc-load", "nursery-size"), 1L))
-                                                    ),
+                                                    listOf("and", listOf("u>=", "ng", "cg"), listOf("u<=", "ng", "lg"), listOf("u<=", "sz", "nlim")),
                                                     listOf("progn", listOf("hp-set", "ng"), listOf("ret", "cg"))
                                                 )
                                             )
@@ -1238,13 +1263,29 @@ private fun xaAirRtW2sGuardPart06(): Any? {
                 listOf(listOf("nsz", "i64", listOf("tc-load", "nursery-size"))),
                 listOf(
                     "if",
-                    listOf(
-                        "or",
-                        listOf("==", "nsz", 0L),
-                        listOf("==", listOf("tc-load", "nursery-start"), 0L),
-                        listOf("u<=", "sz", listOf("shr", "nsz", 1L))
-                    ),
+                    listOf("or", listOf("==", "nsz", 0L), listOf("==", listOf("tc-load", "nursery-start"), 0L)),
                     listOf("ret", 0L)
+                ),
+                listOf(
+                    "let*",
+                    listOf(
+                        listOf("tc", "i64", listOf("tc-load", "base")),
+                        listOf(
+                            "lim",
+                            "i64",
+                            listOf(
+                                "if",
+                                listOf(
+                                    "and",
+                                    listOf(">", listOf("tc-load", "arena-depth"), 0L),
+                                    listOf("!=", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 122888L)), 0L), 0L)
+                                ),
+                                listOf("-", "nsz", listOf("shr", "nsz", 2L)),
+                                listOf("shr", "nsz", 1L)
+                            )
+                        )
+                    ),
+                    listOf("if", listOf("u<=", "sz", "lim"), listOf("ret", 0L))
                 ),
                 listOf(
                     "ret",
