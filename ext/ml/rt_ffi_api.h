@@ -588,6 +588,81 @@ RT_FFI_API int32_t alien_ml_ffi_nccl_comm_wait(RtFfiState *st, int32_t pg_id, in
 /* Drains the dedicated NCCL comm stream boundedly on the host (no-op on CPU/local). */
 RT_FFI_API int32_t alien_ml_ffi_nccl_comm_sync(RtFfiState *st, int32_t pg_id);
 
+/* -------------------------------------------------------------------------
+ * Fused SwishLN / RMSNorm + Dynamic-Amax FP8 Quantization (CUDA-Graph Safe)
+ * ------------------------------------------------------------------------- */
+
+/* Unified SwishLN / RMSNorm modes (match RtSwishLnMode in rt_cuda_swish_ln.h). */
+#define RT_FFI_SWISHLN_SILU_LN   0u /* y = SiLU(LayerNorm(x + res))            */
+#define RT_FFI_SWISHLN_GATED_LN  1u /* y = (x + res) * sigmoid(LayerNorm(x+r)) */
+#define RT_FFI_SWISHLN_SILU_RMS  2u /* y = SiLU(RMSNorm(x + res))              */
+#define RT_FFI_SWISHLN_GATED_RMS 3u /* y = (x + res) * sigmoid(RMSNorm(x+r))   */
+
+/* Forward descriptor (fixed 120-byte ABI, 8-byte aligned, no padding holes).
+ * Optional handles are 0 when omitted. Writable outputs must be pairwise disjoint
+ * from all other non-empty inputs and outputs. */
+typedef struct {
+    uint64_t x_h;           /* required: [M, D], BF16 or F32 */
+    uint64_t res_h;         /* optional (0 = none): [M, D], same dtype as x_h */
+    uint64_t gamma_h;       /* optional (0 = ones): [D], BF16 or F32 */
+    uint64_t beta_h;        /* optional (0 = zeros): [D], BF16 or F32 (matches gamma_h dtype if both set) */
+    uint64_t res_out_h;     /* optional (0 = none): [M, D], same dtype as x_h */
+    uint64_t y_out_h;       /* optional (0 = none): [M, D], same dtype as x_h */
+    uint64_t y_fp8_h;       /* optional (0 = none): [M, D], U8 (OFP8 E4M3FN) */
+    uint64_t mean_h;        /* optional (0 = none): [M], F32 (0.0f for RMS modes) */
+    uint64_t rstd_h;        /* optional (0 = none): [M], F32 */
+    uint64_t row_scale_h;   /* optional (0 = none): [M], F32 (written when fp8_inv_scale == 0) */
+    uint64_t global_amax_h; /* optional (0 = none): [1], U32/I32/F32 (caller zeroes before launch) */
+    int64_t M;              /* rows >= 0 */
+    int64_t D;              /* cols >= 0 */
+    float eps;              /* finite > 0.0f */
+    float fp8_inv_scale;    /* finite >= 0.0f (0.0f = dynamic per-row; >0 = static/delayed) */
+    uint32_t mode;          /* RT_FFI_SWISHLN_* (0..3) */
+    uint32_t reserved;      /* must be 0 */
+} RtFfiSwishLnFwdDesc;
+
+/* Backward descriptor (fixed 144-byte ABI, 8-byte aligned, no padding holes).
+ * Computes dX (+ optional E5M2 grad quant & amax) and/or deterministic 2-stage
+ * dGamma / dBeta. Optional handles are 0 when omitted. */
+typedef struct {
+    uint64_t dy_h;          /* required: [M, D], BF16 or F32 */
+    uint64_t x_in_h;        /* required: [M, D], same dtype as dy_h (post-residual x + res) */
+    uint64_t gamma_h;       /* optional (0 = ones): [D], BF16 or F32 */
+    uint64_t beta_h;        /* optional (0 = zeros): [D], BF16 or F32 (matches gamma_h dtype if both set) */
+    uint64_t mean_h;        /* required for LN modes (0,1); optional (0) for RMS modes (2,3): [M], F32 */
+    uint64_t rstd_h;        /* required: [M], F32 */
+    uint64_t dx_out_h;      /* optional (0 = none): [M, D], same dtype as dy_h */
+    uint64_t dx_e5m2_h;     /* optional (0 = none): [M, D], U8 (OFP8 E5M2) */
+    uint64_t row_scale_h;   /* optional (0 = none): [M], F32 (written when fp8_inv_scale == 0) */
+    uint64_t global_amax_h; /* optional (0 = none): [1], U32/I32/F32 (caller zeroes before launch) */
+    uint64_t dgamma_h;      /* optional (0 = none): [D], F32 or BF16 */
+    uint64_t dbeta_h;       /* optional (0 = none): [D], F32 or BF16 (matches dgamma_h dtype if both set) */
+    uint64_t part_dg_h;     /* optional (0 = session scratch): >= [tiles * D], F32 */
+    uint64_t part_db_h;     /* optional (0 = session scratch): >= [tiles * D], F32 */
+    int64_t M;              /* rows >= 0 */
+    int64_t D;              /* cols >= 0 */
+    float fp8_inv_scale;    /* finite >= 0.0f (0.0f = dynamic per-row E5M2; >0 = static/delayed) */
+    uint32_t mode;          /* RT_FFI_SWISHLN_* (0..3) */
+    int32_t tiles;          /* 0 = auto (min(max((M+7)/8, 1), 32)), else 1..65535 */
+    uint32_t reserved;      /* must be 0 */
+} RtFfiSwishLnBwdDesc;
+
+/* Pre-loads SwishLN PTX modules on CUDA and optionally reserves dwdb partial-reduction
+ * scratch (dwdb_scratch_elems float elements each for part_dg and part_db, 0 = modules only).
+ * Must be called before CUDA Graph capture if SwishLN has not yet run eagerly on the session.
+ * Validated no-op on CPU sessions. */
+RT_FFI_API int32_t alien_ml_ffi_swish_ln_prepare(RtFfiState *st, int64_t dwdb_scratch_elems);
+
+/* Executes fused SwishLN / RMSNorm forward (+ optional residual, BF16/F32 out, FP8 E4M3FN
+ * quant & dynamic/global amax) on CPU or CUDA. Strictly CUDA-Graph capture safe once prepared
+ * (zero host syncs, zero allocations during capture). */
+RT_FFI_API int32_t alien_ml_ffi_swish_ln_fwd(RtFfiState *st, const RtFfiSwishLnFwdDesc *desc);
+
+/* Executes fused SwishLN / RMSNorm backward (dX + optional E5M2 quant & amax, and/or
+ * deterministic 2-stage dGamma / dBeta) on CPU or CUDA. Strictly CUDA-Graph capture safe once
+ * prepared (with caller-supplied part_dg_h/part_db_h or pre-reserved session scratch). */
+RT_FFI_API int32_t alien_ml_ffi_swish_ln_bwd(RtFfiState *st, const RtFfiSwishLnBwdDesc *desc);
+
 #ifdef __cplusplus
 }
 #endif
