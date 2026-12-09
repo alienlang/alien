@@ -623,11 +623,110 @@
   (let ((m (campaign 7 20 (make-opts 3 2 10 10 4 30 20 20 15 10 4 t t t) t (make-tally 0 0 0 "" (vec-make 7 0)))))
     (fx> (tally-bad m) 0)))
 
+;; Unwraps a RaftNode result in deterministic regression tests.
+(def- unwrap-nd ((res (r/Result rf/RaftNode str))) -> rf/RaftNode
+  (match res ((r/Ok n) n) ((r/Err e) (error e))))
+
+;; Committed entries must never be truncated or overwritten by a conflicting AppendEntries RPC.
+(def- test-commit-trunc-refused () -> bool
+  (let* ((cfg (rf/raft-default-config))
+         (n0 (unwrap-nd (rf/raft-new 2 (list 1 2 3) cfg 7)))
+         (es1 (list (rl/make-logentry 1 1 (rl/EntryNormal) "a")
+                    (rl/make-logentry 1 2 (rl/EntryNormal) "b")
+                    (rl/make-logentry 1 3 (rl/EntryNormal) "c")))
+         (rpc1 (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/make-appendreq 1 1 0 0 3 1 es1)))))
+    (bind ((n1 rf/RaftNode) (_r1 (list rl/RaftRpc)) (_rd1 (list rf/ReadyItem)) (_p1 (list rf/PersistAction)))
+      (rf/raft-step n0 (rf/InRpc rpc1))
+      (let* ((bad-es (list (rl/make-logentry 2 2 (rl/EntryNormal) "bad")))
+             (rpc2 (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/make-appendreq 2 1 1 1 2 2 bad-es)))))
+        (bind ((n2 rf/RaftNode) (r2 (list rl/RaftRpc)) (_rd2 (list rf/ReadyItem)) (p2 (list rf/PersistAction)))
+          (rf/raft-step n1 (rf/InRpc rpc2))
+          (let ((rejected (match r2
+                            ((cons rpc _)
+                             (match (rl/raftrpc-body rpc)
+                               ((rl/BodyAppendResp ar)
+                                (and (not (rl/appendresp-success ar))
+                                     (fx= (rl/appendresp-conflict-index ar) 4)))
+                               (_ nil)))
+                            (_ nil)))
+                (only-hs (match p2
+                           ((cons (rf/PersistHardState 2 0) nil) t)
+                           (_ nil))))
+            (and rejected only-hs
+                 (fx= (rf/raft-last-index n2) 3)
+                 (fx= (rf/raftnode-commit-index n2) 3)
+                 (fx= (rl/raft-log-term (rf/raftnode-log n2) 2) 1))))))))
+
+;; InstallSnapshot must drop a retained suffix whose ConfChange conflicts with snapshot peers so restart succeeds, both
+;; from the engine state and from a disk rebuilt only from the returned PersistActions (README host contract).
+(def- test-install-snap-conf-suffix () -> bool
+  (let* ((cfg (rf/raft-default-config))
+         (n0 (unwrap-nd (rf/raft-new 2 (list 1 2 3) cfg 7)))
+         (d0 (make-disk 0 0 0 0 "" (list 1 2 3) (map) 0 ""))
+         (cc-add4 (match (rl/raft-encode-conf-change (rl/make-confchange (rl/ConfAddNode) 4)) ((r/Ok b) b) (_ "")))
+         (cc-rem4 (match (rl/raft-encode-conf-change (rl/make-confchange (rl/ConfRemoveNode) 4)) ((r/Ok b) b) (_ "")))
+         (es (list (rl/make-logentry 1 1 (rl/EntryConfChange) cc-add4)
+                   (rl/make-logentry 1 2 (rl/EntryNormal) "x")
+                   (rl/make-logentry 1 3 (rl/EntryConfChange) cc-rem4)))
+         (rpc1 (rl/make-raftrpc 1 2 (rl/BodyAppendReq (rl/make-appendreq 1 1 0 0 0 1 es)))))
+    (bind ((n1 rf/RaftNode) (_r1 (list rl/RaftRpc)) (_rd1 (list rf/ReadyItem)) (p1 (list rf/PersistAction)))
+      (rf/raft-step n0 (rf/InRpc rpc1))
+      (let ((snap-rpc (rl/make-raftrpc 1 2 (rl/BodyInstallSnapReq (rl/make-installsnapreq 1 1 2 1 (list 1 2 3) "snap")))))
+        (bind ((n2 rf/RaftNode) (_r2 (list rl/RaftRpc)) (_rd2 (list rf/ReadyItem)) (p2 (list rf/PersistAction)))
+          (rf/raft-step n1 (rf/InRpc snap-rpc))
+          (let ((d2 (apply-pers (apply-pers d0 p1 nil) p2 nil)))
+            (and (fx= (rl/raftlog-count (rf/raftnode-log n2)) 0)
+                 (equal (rf/raftnode-peers n2) (list 1 2 3))
+                 (r/ok-p (rf/raft-restart (rf/raft-extract-state n2) cfg 7))
+                 (equal (disk-diff d2 n2 t) "")
+                 (r/ok-p (rf/raft-restart (disk-state d2 2) cfg 7)))))))))
+
+;; TimeoutNow at raft-max-term - 1 must still persist the term advance when start-election declines at the ceiling.
+(def- test-timeout-now-max-term-persist () -> bool
+  (let* ((cfg (rf/raft-default-config))
+         (n0 (unwrap-nd (rf/raft-new 2 (list 1 2 3) cfg 7)))
+         (hi (fx- (rl/raft-max-term) 1))
+         (rpc (rl/make-raftrpc 1 2 (rl/BodyTimeoutNow (rl/make-timeoutnow hi 1)))))
+    (bind ((n1 rf/RaftNode) (_r1 (list rl/RaftRpc)) (_rd1 (list rf/ReadyItem)) (p1 (list rf/PersistAction)))
+      (rf/raft-step n0 (rf/InRpc rpc))
+      (and (fx= (rf/raftnode-current-term n1) hi)
+           (match p1
+             ((cons (rf/PersistHardState tm 0) nil) (fx= tm hi))
+             (_ nil))))))
+
+;; Extreme 61-bit boundary indices and lengths must not wrap inside raft_log slice, truncate, or peer replay.
+(def- test-log-boundary-wrap () -> bool
+  (let* ((cc-add4 (match (rl/raft-encode-conf-change (rl/make-confchange (rl/ConfAddNode) 4)) ((r/Ok b) b) (_ "")))
+         (es (list (rl/make-logentry 1 11 (rl/EntryNormal) "a")
+                   (rl/make-logentry 1 12 (rl/EntryConfChange) cc-add4)
+                   (rl/make-logentry 1 13 (rl/EntryNormal) "c")))
+         (lg (rl/raft-log-append-list (rl/make-raftlog 10 1 "S" (list 1 2 3) (pvec-empty) 0) es))
+         (i61-max 1152921504606846975)
+         (i61-min -1152921504606846976)
+         (s1 (rl/raft-log-slice lg 12 i61-max))
+         (s2 (rl/raft-log-slice-bytes lg 12 i61-max 65536))
+         (s3 (rl/raft-log-slice lg i61-min 5))
+         (s4 (rl/raft-log-slice-bytes lg i61-min 5 65536))
+         (tr (rl/raft-log-truncate-from lg i61-min))
+         (ff (rl/raft-log-find-first-term lg i61-min 1))
+         (rp (rl/raft-log-recompute-peers lg i61-min 64)))
+    (and (fx= (len s1) 2)
+         (fx= (len s2) 2)
+         (null s3)
+         (null s4)
+         (fx= (rl/raftlog-count tr) 0)
+         (fx= ff 11)
+         (match rp ((r/Ok ps) (equal ps (list 1 2 3))) (_ nil)))))
+
 ;; Entry point: the marker prints only when every regression and the campaign hold.
 (def main () -> str
   (cond ((not (test-non-member-clock)) "FAIL: non-member election clock frozen")
         ((not (test-lagging-new-member-prevote)) "FAIL: lagging new member deadlocks Pre-Vote after leader crash")
         ((not (test-restart-validation)) "FAIL: raft-restart state validation")
+        ((not (test-commit-trunc-refused)) "FAIL: committed log truncated on conflicting AppendEntries")
+        ((not (test-install-snap-conf-suffix)) "FAIL: InstallSnapshot retained incompatible ConfChange suffix")
+        ((not (test-timeout-now-max-term-persist)) "FAIL: TimeoutNow dropped PersistHardState at max term")
+        ((not (test-log-boundary-wrap)) "FAIL: raft_log 61-bit boundary wraparound")
         ((not (oracle-is-live)) "FAIL: persist oracle missed a host that drops term updates")
         (t (let* ((tl (run-profiles (profiles) 1 400 (run-seeds (canary-seeds) (car (profiles)) (make-tally 0 0 0 "" (vec-make 7 0)))))
                   (sv (tally-stats tl)))

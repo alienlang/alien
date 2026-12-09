@@ -405,6 +405,54 @@
           (ck "repro: GOAWAY debug data fits the peer's frame size"
               (fx<= (len (cdr (h2/h2-send-goaway (srv0) 0 (rep "d" 20000)))) 16393)))))))
 
+;; Additional hardening regressions: WebSocket span wraparound and header smuggling, HTTP/2 Host smuggling,
+;; and padded empty DATA flood accounting.
+(def- t-hardening ((tl Tally)) -> Tally
+  (let* ((i61-max 1152921504606846975)
+         (i61-min -1152921504606846976)
+         (k "dGhlIHNhbXBsZSBub25jZQ==")
+         (h2-ws-host (hp/hpack-pairs-to-fields (list (cons ":method" "GET") (cons ":scheme" "https")
+                                                     (cons ":path" "/") (cons "host" "good.com evil.com"))))
+         (h2-ui-host (hp/hpack-pairs-to-fields (list (cons ":method" "GET") (cons ":scheme" "https")
+                                                     (cons ":path" "/") (cons "host" "user@evil.com"))))
+         (h2-ok-host (hp/hpack-pairs-to-fields (list (cons ":method" "GET") (cons ":scheme" "https")
+                                                     (cons ":path" "/") (cons "host" "example.com"))))
+         (e-ws (bind ((err str) (_m str) (_c i64)) (fv/h2-validate-request h2-ws-host nil) err))
+         (e-ui (bind ((err str) (_m str) (_c i64)) (fv/h2-validate-request h2-ui-host nil) err))
+         (e-ok (bind ((err str) (_m str) (_c i64)) (fv/h2-validate-request h2-ok-host nil) err))
+         (lim (h2/h2limits-with-max-empty-frames (h2/h2-limits-default) 4))
+         (pad0 (fr/h2-encode-data-padded 1 "" nil 0))
+         (pad-flood (bind ((s0 h2/H2Conn) (_o0 str)) (h2/h2-conn-new t (h2/h2-settings-default) lim)
+                      (let ((w (cat (fr/h2-preface) (fr/h2-encode-settings nil)
+                                    (hdrs 1 (get-req) nil) pad0 pad0 pad0 pad0 pad0)))
+                        (bind ((s1 h2/H2Conn) (_ev (list h2/H2Event)) (o1 str)) (h2/h2-conn-feed s0 w)
+                          (and (h2/h2-conn-closed s1) (fx= (goaway-code o1) 11)))))))
+    (->> tl
+      (ck "repro: ws-mask-span rejects wraparound start + n" (equal (ws/ws-mask-span "hello" i61-max 4 "abcd") ""))
+      (ck "repro: ws-frame-encode-span rejects wraparound end - start"
+          (equal (ws/ws-frame-encode-span t 0 2 "hello" 1 i61-min "") ""))
+      (ck "control: ws-mask-span masks valid slice" (fx= (len (ws/ws-mask-span "hello" 1 3 "abcd")) 3))
+      (ck "repro: ws-handshake-request rejects space in extra header name"
+          (res/err-p (ws/ws-handshake-request "example.com" "/" k (list (cons "Host " "evil.com")))))
+      (ck "repro: ws-handshake-request rejects CTL in extra header value"
+          (res/err-p (ws/ws-handshake-request "example.com" "/" k (list (cons "Origin" (cat "a" (bytes-byte 11) "b"))))))
+      (ck "repro: ws-handshake-response rejects CTL in extra header value"
+          (res/err-p (ws/ws-handshake-response (ws/ws-accept-key k) (list (cons "X-A" (cat "v" (bytes-byte 127)))))))
+      (ck "repro: ws-handshake-request rejects CTL in host"
+          (res/err-p (ws/ws-handshake-request (cat "example.com" (bytes-byte 127)) "/" k nil)))
+      (ck "repro: ws-handshake-request rejects CTL in path"
+          (res/err-p (ws/ws-handshake-request "example.com" (cat "/" (bytes-byte 7)) k nil)))
+      (ck "repro: ws-handshake-response rejects whitespace in accept"
+          (res/err-p (ws/ws-handshake-response "bad accept" nil)))
+      (ck "repro: ws-handshake-response rejects empty accept"
+          (res/err-p (ws/ws-handshake-response "" nil)))
+      (ck "control: ws-handshake-response accepts canonical accept"
+          (res/ok-p (ws/ws-handshake-response (ws/ws-accept-key k) nil)))
+      (ck "repro: http2_fields rejects whitespace in host header" (not (equal e-ws "")))
+      (ck "repro: http2_fields rejects userinfo in host header" (not (equal e-ui "")))
+      (ck "control: http2_fields accepts clean host without :authority" (equal e-ok ""))
+      (ck "repro: padded empty DATA frames trip max-empty-frames ENHANCE_YOUR_CALM" pad-flood))))
+
 ;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
@@ -429,7 +477,8 @@
               (t-tombstone-shift)
               (t-huffman)
               (t-edges)
-              (t-lows))))
+              (t-lows)
+              (t-hardening))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "h2_ws_regress_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"

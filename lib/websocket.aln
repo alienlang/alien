@@ -101,20 +101,22 @@
          (let ((last (byte key 21)))
            (or (fx= last 65) (fx= last 81) (fx= last 103) (fx= last 119)))))
 
-  ;; True when s has no CR, LF or NUL (header injection guard).
-  (def- clean-header ((s str)) -> bool
-    (and (fx< (string-find s "\r" 0) 0) (fx< (string-find s "\n" 0) 0) (fx< (string-find s (bytes-byte 0) 0) 0)))
+  ;; True when every byte of s[i..n) is printable ASCII VCHAR (0x21..0x7E).
+  (def- vchar-run ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((b (byte s i))) (and (fx>= b 33) (fx<= b 126))) (vchar-run s (fx+ i 1) n))
+      (t nil)))
 
-  ;; True when s is non-empty and free of SP, HTAB, CR, LF and NUL (a request-line or Host token).
+  ;; True when s is a non-empty VCHAR token (request-line target, Host, or Sec-WebSocket-Accept).
   (def- clean-token ((s str)) -> bool
-    (and (fx> (len s) 0) (fx< (string-find s " " 0) 0) (fx< (string-find s "\t" 0) 0) (clean-header s)))
+    (and (fx> (len s) 0) (vchar-run s 0 (len s))))
 
-  ;; True when every (name . value) pair is free of CR, LF and NUL and the name is non-empty without a colon.
+  ;; True when every (name . value) pair has an RFC 9110 token name and a CTL-free field value.
   (def- clean-headers ((hs (list (pair str str)))) -> bool
     (cond
       ((null hs) t)
-      ((and (fx> (len (car (car hs))) 0) (clean-header (car (car hs))) (fx< (string-find (car (car hs)) ":" 0) 0)
-            (clean-header (cdr (car hs))))
+      ((and (http/http-token? (car (car hs))) (http/http-field-value? (cdr (car hs))))
        (clean-headers (cdr hs)))
       (t nil)))
 
@@ -125,8 +127,8 @@
       (header-lines (cdr hs) (cons (cat (car (car hs)) ": " (cdr (car hs)) "\r\n") acc))))
 
   ;; The client opening handshake request for host, path, a 16-octet Base64 key and extra headers (for example
-  ;; Origin or Sec-WebSocket-Protocol); fails on CR/LF/NUL injection, SP or HTAB in the host or path, a bad key or a
-  ;; path not starting with "/".
+  ;; Origin or Sec-WebSocket-Protocol); fails unless host and path are printable-ASCII (VCHAR) tokens, the path
+  ;; starts with "/", the key is valid and every extra header has an RFC 9110 token name and a CTL-free value.
   (def ws-handshake-request ((host str) (path str) (key str) (extra (list (pair str str)))) -> (res/Result str str)
     (cond
       ((not (ws-key-valid key)) (res/Err "websocket: Sec-WebSocket-Key must be Base64 of 16 octets"))
@@ -198,9 +200,9 @@
         ((or (null key) (not (ws-key-valid key))) (res/Err "websocket: invalid Sec-WebSocket-Key"))
         (t (res/Ok (ws-accept-key key))))))
 
-  ;; The 101 Switching Protocols response for an accept value and extra headers (CR/LF/NUL injection fails).
+  ;; The 101 Switching Protocols response for an accept value and extra headers (malformed headers/accept fail).
   (def ws-handshake-response ((accept str) (extra (list (pair str str)))) -> (res/Result str str)
-    (if (or (not (clean-header accept)) (not (clean-headers extra)))
+    (if (or (not (clean-token accept)) (not (clean-headers extra)))
       (res/Err "websocket: invalid response header")
       (res/Ok (cat "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
                    accept "\r\n" (header-lines extra nil) "\r\n"))))
@@ -363,7 +365,7 @@
 
   ;; Masks (or unmasks) s[start..start+n) with a 4-octet key; out-of-range spans or keys yield "".
   (def ws-mask-span ((s str) (start i64) (n i64) (key str)) -> str
-    (if (or (not (fx= (len key) 4)) (fx< start 0) (fx< n 0) (fx> (fx+ start n) (len s)))
+    (if (or (not (fx= (len key) 4)) (fx< start 0) (fx< n 0) (fx> start (len s)) (fx> n (fx- (len s) start)))
       ""
       (mask-run s start n (bytes-u32-at key 0))))
 
@@ -385,14 +387,14 @@
   ;; Encodes one frame carrying s[start..end) without copying the span first; key is "" for an unmasked frame or 4
   ;; octets to mask it while copying. The length always uses the minimal form; an out-of-range span yields "".
   (def ws-frame-encode-span ((fin bool) (rsv i64) (op i64) (s str) (start i64) (end i64) (key str)) -> str
-    (let ((n (fx- end start)))
-      (cond
-        ((or (fx< start 0) (fx< n 0) (fx> end (len s))) "")
-        ((fx= (len key) 4)
-         (let ((k (bytes-u32-at key 0)))
-           (strbuf-to-str (mask-28 s start 0 n (mask-word k 0) (mask-word k 3) (mask-word k 2) (mask-word k 1) k
-                                   (strbuf-push-str! (push-header (strbuf-new (fx+ n 22)) fin rsv op n 128) key)))))
-        (t (strbuf-to-str (strbuf-push-slice! (push-header (strbuf-new (fx+ n 14)) fin rsv op n 0) s start end))))))
+    (if (or (fx< start 0) (fx< end start) (fx> end (len s)))
+      ""
+      (let ((n (fx- end start)))
+        (if (fx= (len key) 4)
+          (let ((k (bytes-u32-at key 0)))
+            (strbuf-to-str (mask-28 s start 0 n (mask-word k 0) (mask-word k 3) (mask-word k 2) (mask-word k 1) k
+                                    (strbuf-push-str! (push-header (strbuf-new (fx+ n 22)) fin rsv op n 128) key))))
+          (strbuf-to-str (strbuf-push-slice! (push-header (strbuf-new (fx+ n 14)) fin rsv op n 0) s start end))))))
 
   ;; Encodes one frame; key is "" for an unmasked frame or 4 octets to mask it. The length always uses the minimal
   ;; form.
