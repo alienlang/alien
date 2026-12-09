@@ -42,17 +42,23 @@ static void view_ten(const ampk_model *m, uint32_t vid, ten_ref *out) {
     out->s = m->weights_base + soff;
 }
 
-/* Dequantize a single row `r` of an embedding/weight tensor (F32, F16, Q8_0 or Q4_0, layout 0 or 1). */
-static void dequant_row(const ten_ref *t, uint32_t r, float *dst) {
+/* Dequantize a single row `r` of an embedding/weight tensor (F32, F16, Q8_0 or Q4_0, layout 0 or 1).
+ * Returns AMPK_OK or AMPK_ERR_UNSUPPORTED for deferred types/layouts (Q4_K, Q6_K, layout >= 2). */
+static int dequant_row(const ten_ref *t, uint32_t r, float *dst) {
     uint32_t k = t->d0;
+    if (t->dt == AMPK_DT_Q4_K || t->dt == AMPK_DT_Q6_K || t->layout > AMPK_LAYOUT_I4) {
+        return AMPK_ERR_UNSUPPORTED;
+    }
     if (t->dt == AMPK_DT_F32) {
+        if (t->layout != AMPK_LAYOUT_GGUF) return AMPK_ERR_UNSUPPORTED;
         AMPK_MEMCPY(dst, t->q + (uint64_t)r * 4u * k, (size_t)k * 4u);
-        return;
+        return AMPK_OK;
     }
     if (t->dt == AMPK_DT_F16) {
+        if (t->layout != AMPK_LAYOUT_GGUF) return AMPK_ERR_UNSUPPORTED;
         const uint8_t *p = t->q + (uint64_t)r * 2u * k;
         for (uint32_t j = 0; j < k; j++) dst[j] = ampk_f16_to_f32(ampk_load_u16(p + 2u * j));
-        return;
+        return AMPK_OK;
     }
     uint32_t nb = k / 32u;
     if (t->dt == AMPK_DT_Q8_0) {
@@ -63,7 +69,9 @@ static void dequant_row(const ten_ref *t, uint32_t r, float *dst) {
                 float d = ampk_f16_to_f32(ampk_load_u16(blk));
                 for (uint32_t j = 0; j < 32u; j++) dst[32u * b + j] = d * (float)(int8_t)blk[2u + j];
             }
-        } else {
+            return AMPK_OK;
+        }
+        if (t->layout == AMPK_LAYOUT_I4) {
             uint32_t rg = r >> 2, lane = r & 3u;
             for (uint32_t b = 0; b < nb; b++) {
                 uint64_t idx = ((uint64_t)rg * nb + b) * 4u + lane;
@@ -71,8 +79,9 @@ static void dequant_row(const ten_ref *t, uint32_t r, float *dst) {
                 const uint8_t *ql = t->q + idx * 32u;
                 for (uint32_t j = 0; j < 32u; j++) dst[32u * b + j] = d * (float)(int8_t)ql[j];
             }
+            return AMPK_OK;
         }
-        return;
+        return AMPK_ERR_UNSUPPORTED;
     }
     if (t->dt == AMPK_DT_Q4_0) {
         if (t->layout == AMPK_LAYOUT_GGUF) {
@@ -85,7 +94,9 @@ static void dequant_row(const ten_ref *t, uint32_t r, float *dst) {
                     dst[32u * b + 16u + j] = d * (float)((int32_t)(blk[2u + j] >> 4) - 8);
                 }
             }
-        } else {
+            return AMPK_OK;
+        }
+        if (t->layout == AMPK_LAYOUT_I4) {
             uint32_t rg = r >> 2, lane = r & 3u;
             for (uint32_t b = 0; b < nb; b++) {
                 uint64_t idx = ((uint64_t)rg * nb + b) * 4u + lane;
@@ -97,19 +108,25 @@ static void dequant_row(const ten_ref *t, uint32_t r, float *dst) {
                     dst[32u * b + 16u + j] = d * (float)((int32_t)(raw >> 4) - 8);
                 }
             }
+            return AMPK_OK;
         }
     }
+    return AMPK_ERR_UNSUPPORTED;
 }
 
-/* Op 1: EMBED. Checks every token id against vocab before gathering. */
+/* Op 1: EMBED. Rejects deferred layouts/types and checks every token id against vocab before gathering. */
 static int exec_embed(const ampk_model *m, const uint32_t *v, uint32_t n) {
     ten_ref wt;
     view_ten(m, v[0], &wt);
+    if (wt.dt == AMPK_DT_Q4_K || wt.dt == AMPK_DT_Q6_K || wt.layout > AMPK_LAYOUT_I4) {
+        return AMPK_ERR_UNSUPPORTED;
+    }
     for (uint32_t r = 0; r < n; r++) {
         int32_t tok;
         AMPK_MEMCPY(&tok, view_buf_row(m, v[1], r), 4);
         if (tok < 0 || (uint32_t)tok >= wt.rows) return AMPK_ERR_ARG;
-        dequant_row(&wt, (uint32_t)tok, (float *)(void *)view_buf_row(m, v[2], r));
+        int rc = dequant_row(&wt, (uint32_t)tok, (float *)(void *)view_buf_row(m, v[2], r));
+        if (rc != AMPK_OK) return rc;
     }
     return AMPK_OK;
 }
@@ -144,7 +161,9 @@ static int exec_norm(const ampk_model *m, uint32_t op, uint32_t fl, const uint32
         } else {
             var = ampk_sum_sq_f32(x, dim) * inv_d;
         }
-        float denom = ampk_sqrt_f32(var + eps);
+        float ve = var + eps;
+        if (!ampk_is_finite(ve)) return AMPK_ERR_NONFINITE;
+        float denom = ampk_sqrt_f32(ve);
         if (!quant32) {
             float *y = (float *)(void *)dst_u8;
             for (uint32_t j = 0; j < dim; j++) {
@@ -179,7 +198,9 @@ static int exec_head_rmsnorm(const ampk_model *m, const uint32_t *v, uint32_t n_
         float *row = (float *)(void *)view_buf_row(m, v[0], r);
         for (uint32_t h = 0; h < n_heads; h++) {
             float *x = row + (uint64_t)h * hd;
-            float rms = ampk_sqrt_f32(ampk_sum_sq_f32(x, hd) * inv_hd + eps);
+            float ve = ampk_sum_sq_f32(x, hd) * inv_hd + eps;
+            if (!ampk_is_finite(ve)) return AMPK_ERR_NONFINITE;
+            float rms = ampk_sqrt_f32(ve);
             for (uint32_t j = 0; j < hd; j++) x[j] = (x[j] / rms) * w[j];
         }
     }
@@ -316,8 +337,23 @@ static int exec_elem_op(const ampk_model *m, uint32_t op, uint32_t fl, const uin
             const float *x = (const float *)(const void *)view_buf_row(m, v[0], r);
             float *d = (float *)(void *)view_buf_row(m, v[1], r);
             for (uint32_t j = 0; j < i0; j++) {
-                if (!ampk_is_finite(x[j])) return AMPK_ERR_NONFINITE;
-                d[j] = (op == AMPK_OP_SILU) ? ampk_silu_f32(x[j]) : ampk_gelu_f32(x[j], i1);
+                float xv = x[j];
+                if (!ampk_is_finite(xv)) return AMPK_ERR_NONFINITE;
+                if (op == AMPK_OP_SILU) {
+                    d[j] = ampk_silu_f32(xv);
+                } else if (i1 == 1u) {
+                    float inner = 0.7978845608f * (xv + 0.044715f * ((xv * xv) * xv));
+                    if (!ampk_is_finite(inner)) return AMPK_ERR_NONFINITE;
+                    d[j] = 0.5f * xv * (1.0f + ampk_tanh_f32(inner));
+                } else if (i1 == 2u) {
+                    float arg = 1.702f * xv;
+                    if (!ampk_is_finite(arg)) return AMPK_ERR_NONFINITE;
+                    d[j] = xv * ampk_sigmoid_f32(arg);
+                } else {
+                    float arg = xv * 0.7071067811865475f;
+                    if (!ampk_is_finite(arg)) return AMPK_ERR_NONFINITE;
+                    d[j] = 0.5f * xv * (1.0f + ampk_erf_f32(arg));
+                }
             }
         }
         return AMPK_OK;

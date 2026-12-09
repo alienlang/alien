@@ -18,14 +18,25 @@ int ampk_validate_tokenizer(const ampk_prefix_info *pi, const uint8_t *sec, uint
     uint32_t blob_bytes = ampk_le32(sec + 16u), specials = ampk_le32(sec + 20u);
     uint32_t sp_bytes = ampk_le32(sec + 24u), res = ampk_le32(sec + 28u);
     uint32_t kind = ampk_meta32(pi, AMPK_M_MODEL_KIND);
+    uint32_t arch = ampk_meta32(pi, AMPK_M_ARCH);
     if (res != 0u || vocab != ampk_meta32(pi, AMPK_M_VOCAB) ||
         merges != ampk_meta32(pi, AMPK_M_MERGES) || sp_bytes != ampk_meta32(pi, AMPK_M_SPECIAL_BYTES) ||
         specials > 1024u) {
         return ampk_set_err(e, AMPK_ERR_FORMAT, "tokenizer header mismatch");
     }
-    if (kind == AMPK_KIND_TEXT && (fam < 1u || fam > 3u)) return ampk_set_err(e, AMPK_ERR_FORMAT, "bad text tokenizer family");
-    if (kind == AMPK_KIND_WHISPER && (fam != 4u || merges != 0u || ranges != 0u)) {
-        return ampk_set_err(e, AMPK_ERR_FORMAT, "bad whisper tokenizer header");
+    if (kind == AMPK_KIND_TEXT) {
+        uint32_t want_fam = (arch == AMPK_ARCH_LLAMA) ? 1u
+                            : (arch == AMPK_ARCH_QWEN2 || arch == AMPK_ARCH_QWEN3) ? 2u
+                            : (arch == AMPK_ARCH_SMOLLM2) ? 3u : 0u;
+        if (want_fam == 0u || fam != want_fam) {
+            return ampk_set_err(e, AMPK_ERR_FORMAT, "tokenizer family does not match text architecture");
+        }
+    } else if (kind == AMPK_KIND_WHISPER) {
+        if (fam != 4u || merges != 0u || ranges != 0u) {
+            return ampk_set_err(e, AMPK_ERR_FORMAT, "bad whisper tokenizer header");
+        }
+    } else {
+        return ampk_set_err(e, AMPK_ERR_FORMAT, "tokenizer forbidden for this model kind");
     }
     uint64_t need = 32ull + 12ull * vocab + 4ull * specials + 16ull * merges + 12ull * ranges + blob_bytes;
     if (sec_size != need) return ampk_set_err(e, AMPK_ERR_FORMAT, "tokenizer exact length mismatch");
