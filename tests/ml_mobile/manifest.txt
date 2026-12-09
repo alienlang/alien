@@ -7,6 +7,7 @@ tests/ml_mobile/manifest.txt manifest
 tests/ml_mobile/run_ml_mobile_tests.aln manifest,fmt,size
 tests/ml_mobile/mlm_test_common.aln kernels,builds,format,plan,fmt,size
 tests/ml_mobile/mlm_fixture_lib.aln format,plan,fmt,size
+tests/ml_mobile/mlm_plan_cases.aln plan,fmt,size
 tests/ml_mobile/test_kernels_bitexact.aln kernels,fmt,size
 tests/ml_mobile/test_kernel_builds.aln builds,fmt,size
 tests/ml_mobile/kernels_harness.c kernels,size
@@ -27,3 +28,4 @@ lib/ml_mobile/ampk_defs.aln pure,format,plan,fmt
 lib/ml_mobile/ampk_format.aln pure,format,plan,fmt
 lib/ml_mobile/ampk_check.aln pure,format,plan,fmt
 lib/ml_mobile/ampk_plan_check.aln pure,format,plan,fmt
+lib/ml_mobile/ampk_plan_ops_check.aln pure,format,plan,fmt

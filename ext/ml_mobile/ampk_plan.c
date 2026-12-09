@@ -246,14 +246,16 @@ static int check_roles(const uint8_t *m, const ampk_prefix_info *pi, ampk_diag *
 }
 
 int ampk_validate_plan(const uint8_t *plan, uint64_t plan_len, const uint8_t *memplan, uint64_t memplan_len,
-                       const uint8_t *tensors, uint64_t tensors_len, const ampk_prefix_info *pi, ampk_diag *d) {
+                       const uint8_t *tensors, uint64_t tensors_len, const ampk_prefix_info *pi,
+                       void *work, size_t work_bytes, ampk_diag *d) {
     d->check = AMPK_CHK_OK;
     d->where = 0;
     if (pi->idx[AMPK_SEC_TENSORS] < 0 || pi->idx[AMPK_SEC_PLAN] < 0 || pi->idx[AMPK_SEC_MEMPLAN] < 0 || tensors_len < 16 ||
         ampk_meta32(pi, AMPK_M_BUFFER_COUNT) > AMPK_BUFFER_COUNT_MAX ||
         tensors_len != pi->sec[pi->idx[AMPK_SEC_TENSORS]].size ||
-        tensors_len != 16u + 64u * (uint64_t)ampk_le32(tensors) + 16u * (uint64_t)ampk_le32(tensors + 4)) {
-        return AMPK_ERR_ARG; /* not an accepted prefix and TENSORS section */
+        tensors_len != 16u + 64u * (uint64_t)ampk_le32(tensors) + 16u * (uint64_t)ampk_le32(tensors + 4) ||
+        work == 0 || work_bytes < ampk_plan_work_bytes(pi)) {
+        return AMPK_ERR_ARG; /* not an accepted prefix/TENSORS or insufficient workspace */
     }
     int rc;
     if ((rc = check_plan_header(plan, plan_len, pi, d)) != AMPK_OK) return rc;
@@ -262,5 +264,6 @@ int ampk_validate_plan(const uint8_t *plan, uint64_t plan_len, const uint8_t *me
     if ((rc = check_op_records(plan, d)) != AMPK_OK) return rc;
     if ((rc = check_memplan_header(memplan, memplan_len, pi, d)) != AMPK_OK) return rc;
     if ((rc = check_buffers(memplan, d)) != AMPK_OK) return rc;
-    return check_roles(memplan, pi, d);
+    if ((rc = check_roles(memplan, pi, d)) != AMPK_OK) return rc;
+    return ampk_validate_plan_ops(plan, memplan, tensors, pi, work, work_bytes, d);
 }
