@@ -28,7 +28,7 @@
     psci-system-off-begin psci-system-reset-begin psci-step
     ;; PlatformOps wiring (zero anonymous lambdas)
     psci-reset-begin-hvc psci-reset-begin-smc psci-off-begin-hvc psci-off-begin-smc
-    psci-cpu-on-begin-hvc psci-cpu-on-begin-smc psci-platform-ops)
+    psci-cpu-on-begin-legacy psci-cpu-on-begin-hvc psci-cpu-on-begin-smc psci-platform-ops)
 
   (import result :as res)
   (import os_hal_core :as hc)
@@ -99,6 +99,8 @@
   (def- OP-SYSTEM-OFF () -> i64 5)
   ;; Internal op kind: SYSTEM_RESET.
   (def- OP-SYSTEM-RESET () -> i64 6)
+  ;; Internal op kind: legacy 2-arg cpu-on-begin refused cleanly with ERR_NOSYS.
+  (def- OP-UNSUPPORTED () -> i64 7)
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Conduit, version, return-code and CPU-table helpers
@@ -259,6 +261,8 @@
       (cond
         ((not (fx= ph 0))
          (ht/drv-finish st (hc/hal-err (if (psci-mutating-p op ph) 3 1) "ERR_STATE" 0)))
+        ((fx= op (OP-UNSUPPORTED))
+         (ht/drv-finish st (hc/hal-err 1 "ERR_NOSYS" 0)))
         ((not (psci-conduit-valid-p cd))
          (ht/drv-finish st (hc/hal-err 1 "ERR_ARG" 0)))
         ((fx= op (OP-VERSION))
@@ -409,11 +413,15 @@
   (def psci-off-begin-smc ((method i64)) -> ht/DrvState
     (if (fx= method 1) (psci-system-off-begin (ht/FW-SMC)) (ht/make-drvstate 0 (vec 0 0) "")))
 
-  ;; Named PlatformOps cpu-on-begin for HVC conduit; binds ctx-id (1..2^32-1, 0 refused) as context_id and attempt-id.
+  ;; Legacy 2-arg PlatformOps cpu-on-begin: fails cleanly with ERR_NOSYS and 0 ops so replay cannot bypass ctx-id.
+  (def psci-cpu-on-begin-legacy ((_mpidr i64) (_entry i64)) -> ht/DrvState
+    (ht/make-drvstate 0 (vec (OP-UNSUPPORTED) 0) ""))
+
+  ;; Named PlatformOps cpu-on-begin-bound for HVC conduit; binds ctx-id (1..2^32-1, 0 refused) as context_id/attempt-id.
   (def psci-cpu-on-begin-hvc ((mpidr i64) (entry i64) (ctx-id i64)) -> ht/DrvState
     (psci-cpu-on-begin (ht/FW-HVC) mpidr entry ctx-id 0 64 100000 ctx-id))
 
-  ;; Named PlatformOps cpu-on-begin for SMC conduit; binds ctx-id (1..2^32-1, 0 refused) as context_id and attempt-id.
+  ;; Named PlatformOps cpu-on-begin-bound for SMC conduit; binds ctx-id (1..2^32-1, 0 refused) as context_id/attempt-id.
   (def psci-cpu-on-begin-smc ((mpidr i64) (entry i64) (ctx-id i64)) -> ht/DrvState
     (psci-cpu-on-begin (ht/FW-SMC) mpidr entry ctx-id 0 64 100000 ctx-id))
 
@@ -424,7 +432,9 @@
       (res/Err "ERR_ARG")
       (let ((po (if (fx= conduit (ht/FW-HVC))
                   (ht/make-platformops 2 1 1 conduit version -1 -1 dma-reset-qualified cpu-count
-                    psci-reset-begin-hvc psci-off-begin-hvc psci-cpu-on-begin-hvc psci-step)
+                    psci-reset-begin-hvc psci-off-begin-hvc psci-cpu-on-begin-legacy psci-step
+                    psci-cpu-on-begin-hvc)
                   (ht/make-platformops 2 1 1 conduit version -1 -1 dma-reset-qualified cpu-count
-                    psci-reset-begin-smc psci-off-begin-smc psci-cpu-on-begin-smc psci-step))))
+                    psci-reset-begin-smc psci-off-begin-smc psci-cpu-on-begin-legacy psci-step
+                    psci-cpu-on-begin-smc))))
         (if (hc/hal-platform-ok-p po) (res/Ok po) (res/Err "ERR_ARG"))))))
