@@ -1295,15 +1295,27 @@ public final class AndroidViewBackend implements AlienViewBackend {
             }
             case AmProtocol.PROP_FG_RGBA: {
                 int fgArgb = AndroidViewTypes.rgbaToArgb(value);
-                if (rec.hasFgColor && rec.fgColorArgb == fgArgb) break;
                 rec.hasFgColor = true;
                 rec.fgColorArgb = fgArgb;
                 if (v instanceof PooledTextView) {
+                    /* PooledTextView.applyColor deduplicates against its live color (updated by tintM3Children). */
                     ((PooledTextView) v).applyColor(rec.fgColorArgb);
                 } else if (v instanceof TextView) {
-                    ((TextView) v).setTextColor(rec.fgColorArgb);
+                    /* Skip only when the live list is already this single color: a stateful theme list whose
+                     * current color happens to match must still be replaced, or disabled/pressed states keep it. */
+                    ColorStateList cur = ((TextView) v).getTextColors();
+                    if (cur == null || cur.isStateful() || cur.getDefaultColor() != rec.fgColorArgb) {
+                        ((TextView) v).setTextColor(rec.fgColorArgb);
+                    }
                 } else if (v instanceof ImageView && rec.isIcon) {
-                    AndroidViewTypes.setNodeImageTint(rec, ColorStateList.valueOf(rec.fgColorArgb));
+                    ImageView iv = (ImageView) v;
+                    boolean hadFilter = (iv.getColorFilter() != null);
+                    if (hadFilter) iv.clearColorFilter();
+                    ColorStateList curTint = iv.getImageTintList();
+                    if (hadFilter || curTint == null || curTint.isStateful()
+                            || curTint.getDefaultColor() != rec.fgColorArgb) {
+                        AndroidViewTypes.setNodeImageTint(rec, ColorStateList.valueOf(rec.fgColorArgb));
+                    }
                 }
                 break;
             }

@@ -748,7 +748,7 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
   UIView *v = n.view;
   switch (p) {
   case AM_PROP_BG_RGBA: {
-    if (n.hasBgRgba && n.lastBgRgba == x)
+    if (n.hasBgRgba && n.lastBgRgba == x && v.layer.animationKeys.count == 0)
       break;
     n.lastBgRgba = x;
     n.hasBgRgba = YES;
@@ -824,7 +824,7 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
     v.layer.borderColor = color(x).CGColor;
     break;
   case AM_PROP_OPACITY_Q8: {
-    if (n.hasOpacityQ8 && n.lastOpacityQ8 == x)
+    if (n.hasOpacityQ8 && n.lastOpacityQ8 == x && v.layer.animationKeys.count == 0)
       break;
     n.lastOpacityQ8 = x;
     n.hasOpacityQ8 = YES;

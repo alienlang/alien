@@ -34,36 +34,51 @@
 ;; Synthetic MIR-Mob builders
 ;; ---------------------------------------------------------------------------
 
+;; Standard 2-parameter (x, y) signature for valid ABI-compliant update entrypoints.
+(def- i59-upd-params () -> (list fe/MirParam)
+  (list (fe/make-mirparam "x" (fe/MTI59))
+        (fe/make-mirparam "y" (fe/MTI59))))
+
 ;; Wrap a view-body expression into a 1-parameter (x i64) view at fn-idx=2.
 (def- i59-view-fn ((body fe/MirExpr)) -> fe/MirFn
   (fe/make-mirfn "view" 2 nil
     (list (fe/make-mirparam "x" (fe/MTI59)))
     (fe/MTI59) body))
 
-;; Wrap a 2-parameter (x, y) view at fn-idx=2.
-(def- i59-view-fn2 ((body fe/MirExpr)) -> fe/MirFn
-  (fe/make-mirfn "view" 2 nil
-    (list (fe/make-mirparam "x" (fe/MTI59))
-          (fe/make-mirparam "y" (fe/MTI59)))
-    (fe/MTI59) body))
-
-;; Wrap a 3-parameter (x, y, z) view at fn-idx=2.
-(def- i59-view-fn3 ((body fe/MirExpr)) -> fe/MirFn
-  (fe/make-mirfn "view" 2 nil
-    (list (fe/make-mirparam "x" (fe/MTI59))
-          (fe/make-mirparam "y" (fe/MTI59))
-          (fe/make-mirparam "z" (fe/MTI59)))
-    (fe/MTI59) body))
-
-;; Build a complete MirMod around a single view function at fn-idx=2.
+;; Build a complete MirMod around a single 1-parameter view function at fn-idx=2.
 (def- wrap-mir ((view-fn fe/MirFn)) -> fe/MirMod
   (fe/make-mirmod
     0 nil (fe/MTNil) "" ""
     (list
       (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 0))
-      (fe/make-mirfn "update" 1 nil nil (fe/MTNil) (fe/MENil))
+      (fe/make-mirfn "update" 1 nil (i59-upd-params) (fe/MTNil) (fe/MENil))
       view-fn)
     0 1 2 65535 65535))
+
+;; Build a complete MirMod around a 2-parameter (x, y) update body at fn-idx=1.
+(def- wrap-mir-upd2 ((body fe/MirExpr)) -> fe/MirMod
+  (fe/make-mirmod
+    0 nil (fe/MTNil) "" ""
+    (list
+      (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 0))
+      (fe/make-mirfn "update" 1 nil (i59-upd-params) (fe/MTI59) body)
+      (i59-view-fn (fe/MENil)))
+    0 1 2 65535 65535))
+
+;; Build a complete MirMod around a 3-parameter (x, y, z) render-row body at fn-idx=3.
+(def- wrap-mir-rrow3 ((body fe/MirExpr)) -> fe/MirMod
+  (fe/make-mirmod
+    0 nil (fe/MTNil) "" ""
+    (list
+      (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 0))
+      (fe/make-mirfn "update" 1 nil (i59-upd-params) (fe/MTNil) (fe/MENil))
+      (i59-view-fn (fe/MENil))
+      (fe/make-mirfn "render_row" 3 nil
+        (list (fe/make-mirparam "x" (fe/MTI59))
+              (fe/make-mirparam "y" (fe/MTI59))
+              (fe/make-mirparam "z" (fe/MTI59)))
+        (fe/MTI59) body))
+    0 1 2 65535 3))
 
 ;; Build a MirMod with helper fns at indices >= 3 and a view calling them.
 (def- wrap-mir-with-fns ((view-fn fe/MirFn) (helpers (list fe/MirFn))) -> fe/MirMod
@@ -72,7 +87,7 @@
     (append
       (list
         (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 0))
-        (fe/make-mirfn "update" 1 nil nil (fe/MTNil) (fe/MENil))
+        (fe/make-mirfn "update" 1 nil (i59-upd-params) (fe/MTNil) (fe/MENil))
         view-fn)
       helpers)
     0 1 2 65535 65535))
@@ -241,7 +256,7 @@
 ;; Check general inline MUL+SMULH+CMP-ASR63 and non-pow2 fallback.
 (def- check-mul-general () -> i64 (!io)
   (+ (fuzz-one "mul-general"
-       (wrap-mir (i59-view-fn2 (fe/MEBinOp "*" (fe/MEVar "x") (fe/MEVar "y"))))
+       (wrap-mir-upd2 (fe/MEBinOp "*" (fe/MEVar "x") (fe/MEVar "y")))
        (list (enc/ins-mul 11 9 10)
              (enc/ins-smulh 12 9 10)
              (enc/ins-cmp-asr63 12 11)
@@ -258,7 +273,7 @@
   (let ((divz-w (car (enc/encode-imm64-words 9 (p/AM-ERR-DIV-ZERO))))
         (ovf-w (car (enc/encode-imm64-words 9 (p/AM-ERR-OVERFLOW)))))
     (+ (fuzz-one "div inline SDIV + AM_ERR_DIV_ZERO(-3) + OVERFLOW(-2) stubs"
-         (wrap-mir (i59-view-fn2 (fe/MEBinOp "/" (fe/MEVar "x") (fe/MEVar "y"))))
+         (wrap-mir-upd2 (fe/MEBinOp "/" (fe/MEVar "x") (fe/MEVar "y")))
          (list (enc/ins-sdiv 11 9 10)
                (enc/ins-lsl5 13 11)
                (enc/ins-asr5 13 13)
@@ -266,7 +281,7 @@
                ovf-w)
          256)
        (fuzz-one "mod inline SDIV+MSUB + AM_ERR_DIV_ZERO(-3) stub"
-         (wrap-mir (i59-view-fn2 (fe/MEBinOp "%" (fe/MEVar "x") (fe/MEVar "y"))))
+         (wrap-mir-upd2 (fe/MEBinOp "%" (fe/MEVar "x") (fe/MEVar "y")))
          (list (enc/ins-sdiv 11 9 10)
                (enc/ins-msub 11 11 10 9)
                divz-w)
@@ -290,19 +305,19 @@
               (enc/ins-asr61 10 0))
         256)
       (fuzz-one "mob-clamp branchless CMP+CSEL+LDP+bad-range trap"
-        (wrap-mir (i59-view-fn3
-                    (fe/MEPrim "mob-clamp" (list (fe/MEVar "x") (fe/MEVar "y") (fe/MEVar "z")))))
+        (wrap-mir-rrow3
+          (fe/MEPrim "mob-clamp" (list (fe/MEVar "x") (fe/MEVar "y") (fe/MEVar "z"))))
         (list (enc/ins-ldp 1 2 21 0)
               (enc/ins-cmp-reg 2 0)
               (enc/ins-csel 1 2 1 (enc/cc-lt))
               (enc/ins-csel 0 0 1 (enc/cc-gt)))
         256)
       (fuzz-one "mob-min CSEL LT"
-        (wrap-mir (i59-view-fn2 (fe/MEPrim "mob-min" (list (fe/MEVar "x") (fe/MEVar "y")))))
+        (wrap-mir-upd2 (fe/MEPrim "mob-min" (list (fe/MEVar "x") (fe/MEVar "y"))))
         (list (enc/ins-csel 0 1 0 (enc/cc-lt)))
         256)
       (fuzz-one "mob-max CSEL GT"
-        (wrap-mir (i59-view-fn2 (fe/MEPrim "mob-max" (list (fe/MEVar "x") (fe/MEVar "y")))))
+        (wrap-mir-upd2 (fe/MEPrim "mob-max" (list (fe/MEVar "x") (fe/MEVar "y"))))
         (list (enc/ins-csel 0 1 0 (enc/cc-gt)))
         256))))
 
@@ -496,12 +511,12 @@
   (sum-fails
     (list
       (fuzz-one "combo mod-pow2 + mob-abs + mul-pow2 + add"
-        (wrap-mir (i59-view-fn2
-                    (fe/MEBinOp "+"
-                      (fe/MEBinOp "mob-mod-trunc" (fe/MEVar "x") (fe/MEInt 4))
-                      (fe/MEBinOp "*"
-                        (fe/MEPrim "mob-abs" (list (fe/MEVar "y")))
-                        (fe/MEInt 8)))))
+        (wrap-mir-upd2
+          (fe/MEBinOp "+"
+            (fe/MEBinOp "mob-mod-trunc" (fe/MEVar "x") (fe/MEInt 4))
+            (fe/MEBinOp "*"
+              (fe/MEPrim "mob-abs" (list (fe/MEVar "y")))
+              (fe/MEInt 8))))
         (list (enc/ins-cneg 10 9 (enc/cc-lt))
               (enc/ins-cneg 10 10 (enc/cc-lt))
               (enc/ins-negs 9 0)
@@ -515,12 +530,12 @@
               (enc/ins-and-lowbits 10 10 2))
         256)
       (fuzz-one "shared cold-stub reuse across + * - / % chain"
-        (wrap-mir (i59-view-fn2
-                    (fe/MEBinOp "+"
-                      (fe/MEBinOp "*" (fe/MEVar "x") (fe/MEVar "y"))
-                      (fe/MEBinOp "-"
-                        (fe/MEBinOp "/" (fe/MEVar "x") (fe/MEVar "y"))
-                        (fe/MEBinOp "%" (fe/MEVar "x") (fe/MEVar "y"))))))
+        (wrap-mir-upd2
+          (fe/MEBinOp "+"
+            (fe/MEBinOp "*" (fe/MEVar "x") (fe/MEVar "y"))
+            (fe/MEBinOp "-"
+              (fe/MEBinOp "/" (fe/MEVar "x") (fe/MEVar "y"))
+              (fe/MEBinOp "%" (fe/MEVar "x") (fe/MEVar "y")))))
         (list (enc/ins-mul 11 9 10)
               (enc/ins-sdiv 11 9 10)
               (enc/ins-msub 11 11 10 9)
@@ -647,7 +662,7 @@
                    (m5-dispatch (append ops (append (m7-leaf-ops)
                      (append (m7-divmod-ops '(3 5 7 10 100 999 9999 10000))
                        (append (m7-copy-ops 0) (cons (fe/MECall "loop" 7 (list x) t nil)
-                         (m7-branch-ops x)))))) 0)))
+                         (append (m7-branch-ops x) (list (fe/MEStr "fresh")))))))) 0)))
          (long (fe/make-mirfn "long" 3 nil (cdr ps) (fe/MTI59) (long-m5-body 3000))))
     (fe/make-mirmod 0 nil (fe/MTNil) "" "12345678"
       (append (list (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 0))
@@ -721,6 +736,65 @@ static int m7_copies(void) {
     }
     return 0;
 }
+static AmApp cstr_app;
+static _Alignas(8) uint8_t s0_mem[64], s1_mem[64];
+static AmVal s0_strs[4], s1_strs[4];
+_Static_assert(offsetof(AmExecCtx, spaces) + 3U * sizeof(const AmArena *) == 40U, \"spaces[3]\");
+_Static_assert(offsetof(AmExecCtx, nspaces) == 80U, \"nspaces\");
+_Static_assert(offsetof(AmExecCtx, code_slot) == 112U, \"code_slot\");
+_Static_assert(offsetof(AmCodeSlot, strs) == 136U, \"strs\");
+_Static_assert(offsetof(AmCodeSlot, str_arena) == 144U, \"str_arena\");
+_Static_assert(offsetof(AmApp, cfg) + offsetof(AmSlabConfig, bc_max_strs) == 104U, \"bc_max_strs\");
+static AmVal seed_str(AmArena *a, const char *s, uint32_t len) {
+    AmObjHdr *h = am_arena_alloc_obj(a, AM_TAG_STR, len);
+    uint8_t *dst = (uint8_t *)h + 8;
+    for (uint32_t i = 0; i < len; ++i) dst[i] = (uint8_t)s[i];
+    h->flags = AM_OBJ_FLAG_FROZEN;
+    return am_val_make_ptr(h, AM_TAG_STR);
+}
+static int m8_cstr_case(uint32_t nspaces, const AmArena *sp1, const AmArena *sp3,
+                        const AmArena *sp4, int want_rc, AmVal want_val, int want_alloc) {
+    am_arena_init(&alloc, memory, 128, 213);
+    for (size_t j = 0; j < 128; ++j) memory[j] = 0xa5;
+    AmExecCtx want = {.app = &cstr_app, .arena = &alloc,
+                      .spaces = {&alloc, sp1, &obj, sp3, sp4}, .nspaces = nspaces,
+                      .fuel = 10, .work = 10, .code_slot = &cstr_app.code[0]};
+    AmVal wr = AM_TRUE, gr = AM_TRUE;
+    int rc = r80_c11_get_vtable()->fn_update(&want, am_val_from_i59(56), AM_NIL, &wr);
+    size_t used = alloc.used;
+    for (size_t j = 0; j < 128; ++j) expected[j] = memory[j];
+    am_arena_init(&alloc, memory, 128, 213);
+    for (size_t j = 0; j < 128; ++j) memory[j] = 0xa5;
+    AmExecCtx got = {.app = &cstr_app, .arena = &alloc,
+                     .spaces = {&alloc, sp1, &obj, sp3, sp4}, .nspaces = nspaces,
+                     .fuel = 10, .work = 10, .code_slot = &cstr_app.code[0]};
+    int gc = r80_arm_get_vtable()->fn_update(&got, am_val_from_i59(56), AM_NIL, &gr);
+    if (rc != want_rc || gc != rc || got.trap != want.trap || got.work != want.work ||
+        alloc.used != used || gr != wr) return 1;
+    if (want_val != 0U && wr != want_val) return 1;
+    if (want_alloc && used == 0U) return 1;
+    if (!want_alloc && used != 0U) return 1;
+    for (size_t j = 0; j < 128; ++j) if (memory[j] != expected[j]) return 1;
+    return 0;
+}
+static int m8_cstr_guard(void) {
+    cstr_app.cfg.bc_max_strs = 4U;
+    am_arena_init(&cstr_app.code[0].str_arena, s0_mem, sizeof(s0_mem), AM_ARENA_CODE);
+    am_arena_init(&cstr_app.code[1].str_arena, s1_mem, sizeof(s1_mem), AM_ARENA_CODE);
+    cstr_app.code[0].loaded = true; cstr_app.code[0].is_aot = true; cstr_app.code[0].strs = s0_strs;
+    cstr_app.code[1].loaded = true; cstr_app.code[1].is_aot = true; cstr_app.code[1].strs = s1_strs;
+    s0_strs[0] = seed_str(&cstr_app.code[0].str_arena, \"STALE0\", 6U);
+    s1_strs[0] = seed_str(&cstr_app.code[1].str_arena, \"SLOT1\", 5U);
+    if (m8_cstr_case(4U, &unrelated, &cstr_app.code[0].str_arena, NULL, AM_OK, s0_strs[0], 0)) return 240;
+    if (m8_cstr_case(3U, &unrelated, &cstr_app.code[0].str_arena, NULL, AM_OK, 0U, 1)) return 241;
+    if (m8_cstr_case(4U, &unrelated, &cstr_app.code[1].str_arena, NULL, AM_OK, s1_strs[0], 0)) return 242;
+    if (m8_cstr_case(4U, &unrelated, &unrelated, NULL, AM_OK, 0U, 1)) return 243;
+    if (m8_cstr_case(4U, &cstr_app.code[0].str_arena, &cstr_app.code[1].str_arena, NULL, AM_ERR_INVALID, 0U, 0)) return 244;
+    if (m8_cstr_case(5U, &unrelated, &cstr_app.code[0].str_arena, &cstr_app.code[0].str_arena, AM_ERR_INVALID, 0U, 0)) return 245;
+    if (m8_cstr_case(5U, &unrelated, &cstr_app.code[0].str_arena, &cstr_app.code[1].str_arena, AM_ERR_INVALID, 0U, 0)) return 246;
+    if (m8_cstr_case(4U, &unrelated, &unrelated, &cstr_app.code[0].str_arena, AM_OK, 0U, 1)) return 247;
+    return 0;
+}
 ")
 
 ;; Syscall-only native fixture. Compare real return code, sticky trap, meters, output
@@ -729,6 +803,19 @@ static int m7_copies(void) {
   (cat "#include \"am_runtime.h\"
 extern const AmAotVTable *r80_arm_get_vtable(void);
 extern const AmAotVTable *r80_c11_get_vtable(void);
+void *memset(void *d, int c, size_t n);
+void *memcpy(void *d, const void *s, size_t n);
+void *memset(void *d, int c, size_t n) {
+    volatile uint8_t *p = (volatile uint8_t *)d;
+    for (size_t i = 0; i < n; ++i) p[i] = (uint8_t)c;
+    return d;
+}
+void *memcpy(void *d, const void *s, size_t n) {
+    volatile uint8_t *dp = (volatile uint8_t *)d;
+    const uint8_t *sp = (const uint8_t *)s;
+    for (size_t i = 0; i < n; ++i) dp[i] = sp[i];
+    return d;
+}
 static _Alignas(8) uint8_t memory[33000], expected[33000], input[64], other[32];
 static AmArena alloc, obj, shadow, unrelated, no_base;
 static AmExecCtx reset(size_t cap, int64_t work, int trap, unsigned depth, int64_t fuel) {
@@ -822,7 +909,8 @@ static int accessors(void) {
     if (compare(14, AM_FALSE, 0, 0, AM_ERR_UTF8, 0, 10)) return 55;
     if ((rc = m7_leaves()) != 0) return rc;
     if ((rc = m7_divmod()) != 0) return rc;
-    return m7_copies();
+    if ((rc = m7_copies()) != 0) return rc;
+    return m8_cstr_guard();
 }
 __attribute__((noreturn)) void _start(void) {
     register long status __asm__(\"x0\") = test();
@@ -919,8 +1007,9 @@ __attribute__((noreturn)) void _start(void) {
       ((res/Ok cm)
        (let* ((text (mir/compiledmodule-text cm))
               (moves (count-insn text (u32-le (enc/ins-mov 23 1)) 0 0)))
-         (if (= moves 1) 0
-           (progn (print "[FAIL] M7 leaf was not inlined") 1)))))))
+         ;; update (2 params) and view (1 param) each emit 1 mov x23,x1; inlined leaf emits 0.
+         (if (= moves 2) 0
+           (progn (print (cat "[FAIL] M7 leaf was not inlined (mov x23,x1 count=" (str moves) ")")) 1)))))))
 
 ;; Reject ambiguous function IDs and cap clones for highly shared functions.
 (def- check-inline-bounds () -> i64 (!io)

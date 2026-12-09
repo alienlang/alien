@@ -21,7 +21,9 @@
 (import result :as res)
 (import touch.aot_arm64 :as aa)
 (import touch.aot_arm64_emit :as em)
+(import touch.aot_arm64_enc :as enc)
 (import touch.aot_arm64_mir :as mir)
+(import touch.aot_arm64_stubs :as stubs)
 (import touch.fe :as fe)
 (import touch.proto_ids :as p)
 (import str :as s)
@@ -477,6 +479,30 @@
       (progn (print "[PASS] w20c ARM64 guards: direct-MIR entry arity & 14/19/26-bit branch bounds verified") 0)
       (progn (print "[FAIL] w20c ARM64 guards check failed") 1))))
 
+;; True iff ARM64 instruction word w appears in ws.
+(def- has-word? ((ws (list i64)) (w i64)) -> bool
+  (cond
+    ((null ws) nil)
+    ((= (car ws) w) t)
+    (t (has-word? (cdr ws) w))))
+
+;; Verify __a64_cstr matches am_vm.c's exact nspaces==4 && spaces[3]==&slot->str_arena guard.
+(def- check-w392-cstr-guard () -> i64 (!io)
+  (let* ((cs (stubs/emit-used-stubs (put (map) (stubs/STUB-CSTR) 1)))
+         (ws (if (null cs) nil (stubs/stubchunk-words (car cs))))
+         (has-cmp4 (has-word? ws (enc/ins-cmp-w-imm 11 4)))
+         (has-sp3  (has-word? ws (enc/ins-ldr-x 11 19 5)))
+         (has-sa   (has-word? ws (enc/ins-add-imm 12 10 144)))
+         (has-eq   (has-word? ws (enc/ins-cmp-reg 11 12)))
+         (n-words  (len ws))
+         ;; Word 6 (after cmp w11,#4 at word 5) must be b.ne (cond=1), never b.hi (cond=8).
+         (b4-cond  (if (> n-words 6) (fxand (nth 6 ws) 15) -1)))
+    (if (and has-cmp4 (= b4-cond (enc/cc-ne)) has-sp3 has-sa has-eq)
+      (progn (print (cat "[PASS] w392 __a64_cstr guard: nspaces==4 (b.ne) & spaces[3]==&slot->str_arena ("
+                         (str (* n-words 4)) " B)")) 0)
+      (progn (print (cat "[FAIL] w392 __a64_cstr guard: cmp4=" (str has-cmp4) " b4_cond=" (str b4-cond)
+                         " sp3=" (str has-sp3) " sa=" (str has-sa) " eq=" (str has-eq))) 1))))
+
 ;; Top-level test driver: emit for every (target, profile) combination.
 (def- run-all () -> i64 (!io !fs-ro)
   (let* ((f1 (check-one "ios-legacy" (aa/TgtIosArm64)
@@ -501,8 +527,9 @@
          (f12 (check-mirmod-metadata))
          (f13 (check-w19a-stubs))
          (f14 (check-w20c-arm64-guards))
-         (f15 (check-w21e-vec-reg-stubs)))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 f15))))))))))))))))
+         (f15 (check-w21e-vec-reg-stubs))
+         (f16 (check-w392-cstr-guard)))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 f16)))))))))))))))))
 
 ;; Entry point: discard SCRATCH_DIR arg if supplied; exit 0 on all-pass.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro)
