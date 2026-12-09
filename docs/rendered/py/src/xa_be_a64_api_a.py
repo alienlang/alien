@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 131 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 135 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2720,6 +2720,39 @@ def xa_be_a64_w256_exits_match_p(as4, as2, h4vs, h2vs):
         else:
             return None
 
+# Build renaming map `old-param-name -> (var new-param-name)` across parallel parameter lists `ps1` and `ps2`.
+# local
+def xa_be_a64_w256_param_vren(ps1, ps2, m):
+    if ((ps1 is None) or (ps2 is None)):
+        return m
+    else:
+        return xa_be_a64_w256_param_vren(tail(ps1), tail(ps2), map_put(m, xa_air_v_param_name(head(ps1)), [sym("var"), xa_air_v_param_name(head(ps2))]))
+
+# True when `h4`'s parameter facts cover `h2`'s parameter facts (modulo `h2 -> h4` parameter renaming).
+# local
+def xa_be_a64_w256_pfacts_ok_p(p4s, p2s, vren):
+    if ((p4s is None) and (p2s is None)):
+        return True
+    elif ((p4s is None) or (p2s is None)):
+        return None
+    else:
+        f4 = xa_air_v_param_facts(head(p4s))
+        f2 = xa_air_opt_bw_ren_facts(xa_air_v_param_facts(head(p2s)), vren, None)
+        if al_truthy(xa_air_opt_licm_facts_sub_p(f2, f4)):
+            return xa_be_a64_w256_pfacts_ok_p(tail(p4s), tail(p2s), vren)
+        else:
+            return None
+
+# Remove `"lv-avx2"` from block attribute list `attrs`, preserving any other attributes.
+# local
+def xa_be_a64_w256_drop_avx2_attr(attrs, acc):
+    if (attrs is None):
+        return reverse(acc)
+    elif al_equal(head(attrs), "lv-avx2"):
+        return xa_be_a64_w256_drop_avx2_attr(tail(attrs), acc)
+    else:
+        return xa_be_a64_w256_drop_avx2_attr(tail(attrs), cons(head(attrs), acc))
+
 # Validate one `lv-avx2` select block `b` (either preheader-based `p4`/`p2` or CFG-threaded directly to `h4`/`h2`):
 # returns `(list b ent4 p2i h2i vzi h0nm hv h4vars mode)` (`mode`: `'direct`, `'pre2`, or `'hdr2`) or nil.
 # local
@@ -2823,8 +2856,10 @@ def xa_be_a64_w256_one_sel(b: int, blocks, blkidx, preds_m):
             lim4 = xa_be_a64_w256_hdr_lim(xa_air_blk_insts(h4), 0, al_len(xa_air_blk_insts(h4)), None)
             lim2 = xa_be_a64_w256_hdr_lim(xa_air_blk_insts(h2), 0, al_len(xa_air_blk_insts(h2)), None)
             same_lim = (al_bool((not (lim4 is None))) and al_equal(lim4, lim2))
-            h4vs = xa_air_opt_loop_param_vars(xa_air_blk_params(h4), None)
-            h2vs = xa_air_opt_loop_param_vars(xa_air_blk_params(h2), None)
+            h4ps = xa_air_blk_params(h4)
+            h2ps = xa_air_blk_params(h2)
+            h4vs = xa_air_opt_loop_param_vars(h4ps, None)
+            h2vs = xa_air_opt_loop_param_vars(h2ps, None)
             ex_ok = (
                 (
                     xa_be_a64_w256_exits_match_p(tail(jvz), nth(2, ex2), h4vs, h2vs)
@@ -2836,7 +2871,11 @@ def xa_be_a64_w256_one_sel(b: int, blocks, blkidx, preds_m):
             )
             chain_ok = (
                 (
-                    xa_be_a64_w256_ptys_eq_p(xa_air_blk_params(h4), xa_air_blk_params(h2))
+                    (
+                        xa_be_a64_w256_pfacts_ok_p(h4ps, h2ps, xa_be_a64_w256_param_vren(h2ps, h4ps, {}))
+                        if al_truthy(xa_be_a64_w256_ptys_eq_p(h4ps, h2ps))
+                        else None
+                    )
                     if al_equal(e4, e2)
                     else None
                 )
@@ -2901,7 +2940,7 @@ def xa_be_a64_w256_apply_cfg(sels, blocks, valtbl, bmap, taken):
             xa_air_blk_params(sblk),
             xa_air_blk_insts(sblk),
             xa_air_opt_loop_jump(ent4),
-            None
+            xa_be_a64_w256_drop_avx2_attr(xa_air_blk_attrs(sblk), None)
         )
         vref = ([sym("blk-ref"), xa_air_blk_name(al_vec_ref(blocks, p2i)), h4vs] if al_eq(mode, sym("pre2")) else ([sym("blk-ref"), h2nm, h4vs] if al_eq(mode, sym("hdr2")) else [sym("blk-ref"), h0nm, hv]))
         nvz = xa_air_mk_blk(
@@ -2931,16 +2970,23 @@ def xa_be_a64_w256_apply_cfg(sels, blocks, valtbl, bmap, taken):
             )
             return xa_be_a64_w256_apply_cfg(tail(sels), blocks, valtbl, map_put(bm1, p2i, np2), tail(rn))
 
-# Allocate fresh parameter names matching parameter list `ps`: returns `(new-params . taken)`.
+# Allocate fresh parameter names matching parameter list `ps`, renaming intra-list `len-of` facts: returns `(new-params . taken)`.
 # local
 def xa_be_a64_w256_fresh_params(ps, valtbl, taken, acc):
+    r = xa_be_a64_w256_fresh_names(ps, valtbl, taken, {}, None)
+    vren = nth(0, r)
+    rps = xa_air_opt_bw_ren_defs(ps, vren, None)
+    return cons(rps, nth(1, r))
+
+# Allocate one fresh `a64w_p_*` name per param in `ps`, populating `vren` (`old -> (var new)`): returns `(vren taken)`.
+# local
+def xa_be_a64_w256_fresh_names(ps, valtbl, taken, vren, acc):
     if (ps is None):
-        return cons(reverse(acc), taken)
+        return [vren, taken]
     else:
         p = head(ps)
         nm = xa_air_opt_licm_fresh("a64w_p", "_", 0, valtbl, taken)
-        np = ([nm, nth(1, p), nth(2, p)] if pairp(tail(tail(p))) else [nm, nth(1, p)])
-        return xa_be_a64_w256_fresh_params(tail(ps), valtbl, map_put(taken, nm, True), cons(np, acc))
+        return xa_be_a64_w256_fresh_names(tail(ps), valtbl, map_put(taken, nm, True), map_put(vren, xa_air_v_param_name(p), [sym("var"), nm]), cons(nm, acc))
 
 # Emit or reuse `off + 16` for a paired 128-bit load/store: returns `(list off2 insts-rev offm taken)`.
 # local
@@ -3210,7 +3256,10 @@ def xa_be_a64_fq_bin_p(op):
         al_equal(op, "v.add") or
         (
             al_equal(op, "v.sub") or
-            (al_equal(op, "v.mul") or (al_equal(op, "v.min") or al_equal(op, "v.max")))
+            (
+                al_equal(op, "v.mul") or
+                (al_equal(op, "v.div") or (al_equal(op, "v.min") or al_equal(op, "v.max")))
+            )
         )
     )
 

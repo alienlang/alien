@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 60 fns, 0 structs | 14 effectful]
+// [Alien pure view (go) | 76 fns, 0 structs | 14 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -135,6 +135,7 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alList(xs ...any) []any { return xs }
 func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
@@ -145,6 +146,8 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
+func alQuasiquote(x any) any { return x }
+func alUnquote(x any) any { return x }
 
 // Verify lowered SSA argument types match the exact expected native ABI parameter types.
 // local
@@ -663,6 +666,270 @@ func xaAcrCPatchMaxFrame(xs any, mf any, acc any) any {
 	}
 }
 
+// Return the 13-byte x86-64 prefetch sequence warming incoming stack frame and TC lines behind wrgsbase:
+// prefetcht0 (%rsi) [0F 18 0E], prefetcht0 (%rdx) [0F 18 0A], prefetcht0 0x1e000(%rdx) [0F 18 8A 00 E0 01 00].
+// local
+func xaAcrCSwitchPrefetchBytes() any {
+	return bytesConcat(
+		[]any{
+			bytesByte(15),
+			bytesByte(24),
+			bytesByte(14),
+			bytesByte(15),
+			bytesByte(24),
+			bytesByte(10),
+			bytesByte(15),
+			bytesByte(24),
+			bytesByte(138),
+			bytesU32(122880),
+		},
+	)
+}
+
+// Inject prefetcht0 hints right before the first (push 5) inside rt_acr_ctx_switch (post-validation, pre-wrgsbase).
+// Matches both numeric (xa-op-id) and string opcodes; fails closed if rt_acr_ctx_switch or its prologue push is missing.
+// local
+func xaAcrCPatchSwitchLoop(xs any, inSw any, done any, acc any) any {
+	if (xs == nil) {
+		if alTruthy(done) {
+			return reverse(acc)
+		} else {
+			panic("acr-compile: rt_acr_ctx_switch prologue missing for prefetch injection")
+		}
+	} else if ((!alTruthy(done)) &&
+		(alEqual(alHead(xs), []any{xaOpId("label"), "rt_acr_ctx_switch"}) ||
+			alEqual(alHead(xs), []any{"label", "rt_acr_ctx_switch"}))) {
+		return xaAcrCPatchSwitchLoop(alTail(xs), true, nil, alCons(alHead(xs), acc))
+	} else if (alTruthy(inSw) &&
+		(!alTruthy(done)) &&
+		(alEqual(alHead(xs), []any{xaOpId("push"), 5}) || alEqual(alHead(xs), []any{"push", 5}))) {
+		return xaAcrCPatchSwitchLoop(
+			alTail(xs),
+			nil,
+			true,
+			alCons(alHead(xs), alCons([]any{xaOpId("ascii"), xaAcrCSwitchPrefetchBytes()}, acc)),
+		)
+	} else {
+		return xaAcrCPatchSwitchLoop(alTail(xs), inSw, done, alCons(alHead(xs), acc))
+	}
+}
+
+// Apply the x86-64 rt_acr_ctx_switch prefetch transform to an ACR handwritten ASM IR list.
+// local
+func xaAcrCPatchSwitchIr(asmIr any) any {
+	return xaAcrCPatchSwitchLoop(asmIr, nil, nil, nil)
+}
+
+// Build an Alien-S statement storing worker w's approximate stealable Split Chase-Lev deque length into out-sym
+// (max(0, load-acq(stc+128000 [CL_SPLIT]) - load-acq(stc+127936 [CL_TOP])); 0 when stc is null).
+func xaAcrClLenSetForm(wSym any, outSym any) any {
+	return alQuasiquote(alList(alSym("let"), alList(alList(alSym("cl_ls"), alSym("i64"), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 48))), alList(alSym("if"), alList(alSym("=="), alSym("cl_ls"), 0), alList(alSym("set!"), alUnquote(outSym), 0), alList(alSym("let"), alList(alList(alSym("cl_ld"), alSym("i64"), alList(alSym("-"), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ls"), 128000)), 0), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ls"), 127936)), 0)))), alList(alSym("set!"), alUnquote(outSym), alList(alSym("if"), alList(alSym(">"), alSym("cl_ld"), 0), alSym("cl_ld"), 0))))))
+}
+
+// Build an Alien-S statement storing worker w's exact owner-side Split Chase-Lev depth (bottom - top) into out-sym.
+// Owner-only: reads CL_BOT (+128064) and refreshes CL_CTOP (+128072) only when non-empty.
+func xaAcrClOwnerDepthForm(wSym any, outSym any) any {
+	return alQuasiquote(alList(alSym("let*"), alList(alList(alSym("cl_ds"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 48)), alList(alSym("cl_db"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ds"), 128064)), 0)), alList(alSym("cl_dc"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ds"), 128072)), 0))), alList(alSym("if"), alList(alSym("<="), alSym("cl_db"), alSym("cl_dc")), alList(alSym("set!"), alUnquote(outSym), 0), alList(alSym("let"), alList(alList(alSym("cl_dt"), alSym("i64"), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ds"), 127936)), 0))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ds"), 128072)), 0, alSym("cl_dt")), alList(alSym("set!"), alUnquote(outSym), alList(alSym("if"), alList(alSym(">"), alSym("cl_db"), alSym("cl_dt")), alList(alSym("-"), alSym("cl_db"), alSym("cl_dt")), 0))))))
+}
+
+// Build an Alien-S form setting empty-sym to 1 iff owner worker w's Split Chase-Lev deque is empty.
+// Uses owner-private CL_BOT (+128064) and CL_CTOP (+128072) for a zero-atomic fast check.
+func xaAcrClOwnerEmptyForm(wSym any, emptySym any) any {
+	return alQuasiquote(alList(alSym("let*"), alList(alList(alSym("cl_es"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 48)), alList(alSym("cl_eb"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_es"), 128064)), 0)), alList(alSym("cl_ec"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_es"), 128072)), 0))), alList(alSym("if"), alList(alSym("<="), alSym("cl_eb"), alSym("cl_ec")), alList(alSym("set!"), alUnquote(emptySym), 1), alList(alSym("if"), alList(alSym(">"), alSym("cl_eb"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_es"), 128000)), 0)), alList(alSym("set!"), alUnquote(emptySym), 0), alList(alSym("let"), alList(alList(alSym("cl_et"), alSym("i64"), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_es"), 127936)), 0))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_es"), 128072)), 0, alSym("cl_et")), alList(alSym("set!"), alUnquote(emptySym), alList(alSym("if"), alList(alSym("<="), alSym("cl_eb"), alSym("cl_et")), 1, 0)))))))
+}
+
+// Build an Alien-S owner push into worker w's 256-slot Split Chase-Lev deque (sched TC +127936 CL_TOP, +128000
+// CL_SPLIT, +128064 CL_BOT, +128072 CL_CTOP, +128128 CL_BUF[256]). When pub-all-p is set or any peer worker is
+// idle (acr_idle_sleepers/acr_idle_nappers != 0), publishes CL_SPLIT = CL_BOT immediately via store-rel; otherwise
+// keeps up to 8 items private for zero-fence pops. Spills to locked FIFO rt_acr_runq_push_locked when full (256).
+func xaAcrClPushExForm(wSym any, actSym any, heldLockP any, pubAllP any) any {
+	return alQuasiquote(alList(alSym("let*"), alList(alList(alSym("cl_ps"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 48)), alList(alSym("cl_pb"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ps"), 128064)), 0)), alList(alSym("cl_pt"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ps"), 128072)), 0))), alList(alSym("if"), alList(alSym(">="), alList(alSym("-"), alSym("cl_pb"), alSym("cl_pt")), 256), alList(alSym("progn"), alList(alSym("set!"), alSym("cl_pt"), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ps"), 127936)), 0)), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ps"), 128072)), 0, alSym("cl_pt")))), alList(alSym("if"), alList(alSym("<"), alList(alSym("-"), alSym("cl_pb"), alSym("cl_pt")), 256), alList(alSym("let"), alList(alList(alSym("cl_nb"), alSym("i64"), alList(alSym("+"), alSym("cl_pb"), 1)), alList(alSym("cl_sp"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ps"), 128000)), 0))), alList(alSym("storex"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ps"), 128128)), alList(alSym("and"), alSym("cl_pb"), 255), 8, 0, alUnquote(actSym)), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ps"), 128064)), 0, alSym("cl_nb")), alUnquote(func() any { if alTruthy(pubAllP) { return alQuasiquote(alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ps"), 128000)), 0, alSym("cl_nb"))) }; return alQuasiquote(alList(alSym("if"), alList(alSym("or"), alList(alSym("!="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_idle_sleepers")), 0), 0), alList(alSym("!="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_idle_nappers")), 0), 0)), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ps"), 128000)), 0, alSym("cl_nb")), alList(alSym("if"), alList(alSym(">="), alList(alSym("-"), alSym("cl_nb"), alSym("cl_sp")), 16), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ps"), 128000)), 0, alList(alSym("-"), alSym("cl_nb"), 8))))) }())), alUnquote(func() any { if alTruthy(heldLockP) { return alQuasiquote(alList(alSym("call-void"), "rt_acr_runq_push_locked", alUnquote(wSym), alUnquote(actSym))) }; return alQuasiquote(alList(alSym("progn"), alList(alSym("if"), alList(alSym("!="), alList(alSym("xchg"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 0, 1), 0), alList(alSym("call-void"), "rt_spin_lock", alUnquote(wSym))), alList(alSym("call-void"), "rt_acr_runq_push_locked", alUnquote(wSym), alUnquote(actSym)), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 0, 0))) }()))))
+}
+
+// Build an Alien-S owner push into worker w's Split Chase-Lev deque (publishes immediately when any peer is idle).
+func xaAcrClPushForm(wSym any, actSym any, heldLockP any) any {
+	return xaAcrClPushExForm(wSym, actSym, heldLockP, nil)
+}
+
+// Build an Alien-S owner push that unconditionally publishes CL_SPLIT = CL_BOT (delivery wakes & stolen remainders).
+func xaAcrClPushPubForm(wSym any, actSym any, heldLockP any) any {
+	return xaAcrClPushExForm(wSym, actSym, heldLockP, true)
+}
+
+// Build an Alien-S Split Chase-Lev owner LIFO pop into out-sym (0 if empty).
+// Private fast path (CL_BOT > CL_SPLIT): zero fence, zero lock, zero CAS (~2 ns), publishing any remaining private
+// items immediately if an idle peer appeared. Split boundary (CL_BOT == CL_SPLIT): reclaims at most 1 item while
+// any peer is idle (leaving the rest public for thieves), or up to 8 items when all workers are busy.
+func xaAcrClPopBottomForm(wSym any, outSym any) any {
+	return alQuasiquote(alList(alSym("let*"), alList(alList(alSym("cl_bs"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 48)), alList(alSym("cl_b0"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_bs"), 128064)), 0)), alList(alSym("cl_s0"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_bs"), 128000)), 0))), alList(alSym("if"), alList(alSym(">"), alSym("cl_b0"), alSym("cl_s0")), alList(alSym("let"), alList(alList(alSym("cl_b"), alSym("i64"), alList(alSym("-"), alSym("cl_b0"), 1))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_bs"), 128064)), 0, alSym("cl_b")), alList(alSym("set!"), alUnquote(outSym), alList(alSym("loadx"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_bs"), 128128)), alList(alSym("and"), alSym("cl_b"), 255), 8, 0)), alList(alSym("if"), alList(alSym("and"), alList(alSym(">"), alSym("cl_b"), alSym("cl_s0")), alList(alSym("or"), alList(alSym("!="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_idle_sleepers")), 0), 0), alList(alSym("!="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_idle_nappers")), 0), 0))), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_bs"), 128000)), 0, alSym("cl_b")))), alList(alSym("if"), alList(alSym(">"), alSym("cl_s0"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_bs"), 128072)), 0)), alList(alSym("let*"), alList(alList(alSym("cl_av"), alSym("i64"), alList(alSym("-"), alSym("cl_s0"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_bs"), 128072)), 0))), alList(alSym("cl_idle"), alSym("i64"), alList(alSym("if"), alList(alSym("or"), alList(alSym("!="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_idle_sleepers")), 0), 0), alList(alSym("!="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_idle_nappers")), 0), 0)), 1, 0)), alList(alSym("cl_tk0"), alSym("i64"), alList(alSym("shr"), alList(alSym("+"), alSym("cl_av"), 1), 1)), alList(alSym("cl_tk"), alSym("i64"), alList(alSym("if"), alList(alSym("!="), alSym("cl_idle"), 0), 1, alList(alSym("if"), alList(alSym("<"), alSym("cl_tk0"), 1), 1, alList(alSym("if"), alList(alSym(">"), alSym("cl_tk0"), 8), 8, alSym("cl_tk0"))))), alList(alSym("cl_ns"), alSym("i64"), alList(alSym("-"), alSym("cl_s0"), alSym("cl_tk")))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_bs"), 128000)), 0, alSym("cl_ns")), alList(alSym("fence")), alList(alSym("let"), alList(alList(alSym("cl_t"), alSym("i64"), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_bs"), 127936)), 0))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_bs"), 128072)), 0, alSym("cl_t")), alList(alSym("if"), alList(alSym("<"), alSym("cl_t"), alSym("cl_ns")), alList(alSym("let"), alList(alList(alSym("cl_p"), alSym("i64"), alList(alSym("-"), alSym("cl_s0"), 1))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_bs"), 128064)), 0, alSym("cl_p")), alList(alSym("set!"), alUnquote(outSym), alList(alSym("loadx"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_bs"), 128128)), alList(alSym("and"), alSym("cl_p"), 255), 8, 0))), alList(alSym("if"), alList(alSym("<"), alSym("cl_t"), alList(alSym("-"), alSym("cl_s0"), 1)), alList(alSym("let"), alList(alList(alSym("cl_p"), alSym("i64"), alList(alSym("-"), alSym("cl_s0"), 1))), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_bs"), 128000)), 0, alList(alSym("+"), alSym("cl_t"), 1)), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_bs"), 128064)), 0, alSym("cl_p")), alList(alSym("set!"), alUnquote(outSym), alList(alSym("loadx"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_bs"), 128128)), alList(alSym("and"), alSym("cl_p"), 255), 8, 0))), alList(alSym("if"), alList(alSym("=="), alSym("cl_t"), alList(alSym("-"), alSym("cl_s0"), 1)), alList(alSym("let"), alList(alList(alSym("cl_a"), alSym("i64"), alList(alSym("loadx"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_bs"), 128128)), alList(alSym("and"), alSym("cl_t"), 255), 8, 0))), alList(alSym("let-mv"), alList(alList(alSym("_cl_o"), alSym("i64")), alList(alSym("cl_ok"), alSym("b1"))), alList(alSym("cas"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_bs"), 127936)), 0, alSym("cl_t"), alList(alSym("+"), alSym("cl_t"), 1)), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_bs"), 128000)), 0, alList(alSym("+"), alSym("cl_t"), 1)), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_bs"), 128064)), 0, alList(alSym("+"), alSym("cl_t"), 1)), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_bs"), 128072)), 0, alList(alSym("+"), alSym("cl_t"), 1)), alList(alSym("if"), alSym("cl_ok"), alList(alSym("progn"), alList(alSym("if"), alList(alSym("=="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 152), 0), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 160, alList(alSym("+"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 160), 1))), alList(alSym("set!"), alUnquote(outSym), alSym("cl_a")))))), alList(alSym("progn"), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_bs"), 128000)), 0, alSym("cl_t")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_bs"), 128064)), 0, alSym("cl_t"))))))))))))
+}
+
+// Build an Alien-S Split Chase-Lev owner FIFO pop from CL_TOP into out-sym (0 if empty).
+// Publishes any private items when public is empty so FIFO fairness never stalls behind private slots.
+func xaAcrClPopTopForm(wSym any, outSym any) any {
+	return alQuasiquote(alList(alSym("let*"), alList(alList(alSym("cl_ts"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 48)), alList(alSym("cl_tb"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ts"), 128064)), 0))), alList(alSym("if"), alList(alSym(">"), alSym("cl_tb"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ts"), 128072)), 0)), alList(alSym("let"), alList(alList(alSym("cl_sp"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ts"), 128000)), 0))), alList(alSym("if"), alList(alSym("and"), alList(alSym("<"), alSym("cl_sp"), alSym("cl_tb")), alList(alSym("<="), alSym("cl_sp"), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ts"), 127936)), 0))), alList(alSym("progn"), alList(alSym("set!"), alSym("cl_sp"), alSym("cl_tb")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ts"), 128000)), 0, alSym("cl_sp")))), alList(alSym("while"), alList(alSym("=="), 1, 1), alList(alSym("let"), alList(alList(alSym("cl_tt"), alSym("i64"), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ts"), 127936)), 0))), alList(alSym("if"), alList(alSym(">="), alSym("cl_tt"), alSym("cl_sp")), alList(alSym("progn"), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ts"), 128072)), 0, alSym("cl_tt")), alList(alSym("if"), alList(alSym("<"), alSym("cl_sp"), alSym("cl_tb")), alList(alSym("progn"), alList(alSym("set!"), alSym("cl_sp"), alSym("cl_tb")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ts"), 128000)), 0, alSym("cl_sp")), alList(alSym("continue")))), alList(alSym("break")))), alList(alSym("let"), alList(alList(alSym("cl_ta"), alSym("i64"), alList(alSym("loadx"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ts"), 128128)), alList(alSym("and"), alSym("cl_tt"), 255), 8, 0))), alList(alSym("let-mv"), alList(alList(alSym("_cl_to"), alSym("i64")), alList(alSym("cl_tok"), alSym("b1"))), alList(alSym("cas"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ts"), 127936)), 0, alSym("cl_tt"), alList(alSym("+"), alSym("cl_tt"), 1)), alList(alSym("if"), alSym("cl_tok"), alList(alSym("progn"), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("cl_ts"), 128072)), 0, alList(alSym("+"), alSym("cl_tt"), 1)), alList(alSym("if"), alList(alSym("and"), alList(alSym("=="), alList(alSym("+"), alSym("cl_tt"), 1), alSym("cl_tb")), alList(alSym("=="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 152), 0)), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 160, alList(alSym("+"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 160), 1))), alList(alSym("set!"), alUnquote(outSym), alSym("cl_ta")), alList(alSym("break"))))))))))))
+}
+
+// Build an Alien-S form flushing worker w's batched load delta (tc+127576) and Chase-Lev stolen-out count
+// (tc+127944) into w+56 while holding w.lock.
+func xaAcrClFlushLoadLockedForm(wSym any, tcSym any) any {
+	return alQuasiquote(alList(alSym("let"), alList(alList(alSym("cl_ld"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alUnquote(tcSym), 127576)), 0)), alList(alSym("cl_so"), alSym("i64"), alList(alSym("if"), alList(alSym("!="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alUnquote(tcSym), 127944)), 0), 0), alList(alSym("xchg"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alUnquote(tcSym), 127944)), 0, 0), 0))), alList(alSym("if"), alList(alSym("or"), alList(alSym("!="), alSym("cl_ld"), 0), alList(alSym("!="), alSym("cl_so"), 0)), alList(alSym("progn"), alList(alSym("if"), alList(alSym("!="), alSym("cl_ld"), 0), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alUnquote(tcSym), 127576)), 0, 0)), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 56, alList(alSym("+"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 56), alList(alSym("-"), alSym("cl_ld"), alSym("cl_so"))))))))
+}
+
+// Build an Alien-S form (caller holds w.lock and MUST release w.lock via this form!) that pops 1 FIFO actor
+// when servicing an I/O-woken batch (streak > 0 or cl_hd+128 != 0, keeping subsequent I/O actors in w+8 for
+// 1-atomic strict-FIFO park_wait_io handoffs), else detaches w+8 in O(1) when w+152 <= available Split Chase-Lev
+// room (~5 ns locked, zero actor cache misses inside w.lock) or unlinks a bounded 16-actor prefix otherwise.
+func xaAcrClDrainOvfUnlockForm(wSym any, tcSym any, actSym any) any {
+	return alQuasiquote(alList(alSym("let"), alList(alList(alSym("cl_hd"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 8)), alList(alSym("cl_ovf"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 152)), alList(alSym("cl_b"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alUnquote(tcSym), 128064)), 0)), alList(alSym("cl_t"), alSym("i64"), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alUnquote(tcSym), 127936)), 0)), alList(alSym("cl_batch"), alSym("i64"), 0)), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alUnquote(tcSym), 128072)), 0, alSym("cl_t")), alList(alSym("if"), alList(alSym("!="), alSym("cl_hd"), 0), alList(alSym("if"), alList(alSym("or"), alList(alSym(">"), alSym("streak"), 0), alList(alSym("!="), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cl_hd")), 128), 0)), alList(alSym("let"), alList(alList(alSym("cl_nx0"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cl_hd")), 56))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cl_hd")), 56, 0), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 8, alSym("cl_nx0")), alList(alSym("if"), alList(alSym("=="), alSym("cl_nx0"), 0), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 16, 0)), alList(alSym("call-void"), "rt_acr_runq_dec_locked", alUnquote(wSym), 1), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 0, 0), alList(alSym("set!"), alUnquote(actSym), alSym("cl_hd")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cl_hd")), 16, 1)), alList(alSym("let"), alList(alList(alSym("cl_room"), alSym("i64"), alList(alSym("-"), 256, alList(alSym("-"), alSym("cl_b"), alSym("cl_t"))))), alList(alSym("if"), alList(alSym("and"), alList(alSym(">"), alSym("cl_ovf"), 0), alList(alSym("<="), alSym("cl_ovf"), alSym("cl_room"))), alList(alSym("progn"), alList(alSym("set!"), alSym("cl_batch"), alSym("cl_hd")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 8, 0), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 16, 0), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 152, 0), alList(alSym("if"), alList(alSym("and"), alList(alSym("=="), alSym("cl_ovf"), 1), alList(alSym("<="), alSym("cl_b"), alSym("cl_t"))), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 160, alList(alSym("+"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 160), 1))), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 0, 0)), alList(alSym("let"), alList(alList(alSym("cl_lim"), alSym("i64"), alList(alSym("if"), alList(alSym(">"), alSym("cl_room"), 16), 16, alSym("cl_room"))), alList(alSym("cl_cur"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cl_hd")), 56)), alList(alSym("cl_dr"), alSym("i64"), 0)), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cl_hd")), 56, 0), alList(alSym("set!"), alUnquote(actSym), alSym("cl_hd")), alList(alSym("while"), alList(alSym("and"), alList(alSym("!="), alSym("cl_cur"), 0), alList(alSym("<"), alSym("cl_dr"), alSym("cl_lim"))), alList(alSym("let"), alList(alList(alSym("cl_nx"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cl_cur")), 56))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cl_cur")), 56, 0), alList(alSym("storex"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alUnquote(tcSym), 128128)), alList(alSym("and"), alList(alSym("+"), alSym("cl_b"), alSym("cl_dr")), 255), 8, 0, alSym("cl_cur")), alList(alSym("set!"), alSym("cl_dr"), alList(alSym("+"), alSym("cl_dr"), 1)), alList(alSym("set!"), alSym("cl_cur"), alSym("cl_nx")))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 8, alSym("cl_cur")), alList(alSym("if"), alList(alSym("=="), alSym("cl_cur"), 0), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 16, 0)), alList(alSym("let"), alList(alList(alSym("cl_rem"), alSym("i64"), alList(alSym("-"), alSym("cl_ovf"), alList(alSym("+"), alSym("cl_dr"), 1)))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 152, alList(alSym("if"), alList(alSym(">"), alSym("cl_rem"), 0), alSym("cl_rem"), 0))), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 0, 0), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cl_hd")), 16, 1), alList(alSym("if"), alList(alSym(">"), alSym("cl_dr"), 0), alList(alSym("let"), alList(alList(alSym("cl_nb"), alSym("i64"), alList(alSym("+"), alSym("cl_b"), alSym("cl_dr")))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alUnquote(tcSym), 128064)), 0, alSym("cl_nb")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alUnquote(tcSym), 128000)), 0, alSym("cl_nb")), alList(alSym("fence")), alList(alSym("if"), alList(alSym("!="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_idle_sleepers")), 0), 0), alList(alSym("call-void"), "rt_acr_wake_sleeping_peer", alUnquote(wSym))))))))), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 0, 0)), alList(alSym("if"), alList(alSym("!="), alSym("cl_batch"), 0), alList(alSym("let"), alList(alList(alSym("cl_cur2"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cl_batch")), 56)), alList(alSym("cl_dr2"), alSym("i64"), 0)), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cl_batch")), 56, 0), alList(alSym("set!"), alUnquote(actSym), alSym("cl_batch")), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cl_batch")), 16, 1), alList(alSym("while"), alList(alSym("!="), alSym("cl_cur2"), 0), alList(alSym("let"), alList(alList(alSym("cl_nx2"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cl_cur2")), 56))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cl_cur2")), 56, 0), alList(alSym("storex"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alUnquote(tcSym), 128128)), alList(alSym("and"), alList(alSym("+"), alSym("cl_b"), alSym("cl_dr2")), 255), 8, 0, alSym("cl_cur2")), alList(alSym("set!"), alSym("cl_dr2"), alList(alSym("+"), alSym("cl_dr2"), 1)), alList(alSym("set!"), alSym("cl_cur2"), alSym("cl_nx2")))), alList(alSym("if"), alList(alSym(">"), alSym("cl_dr2"), 0), alList(alSym("let"), alList(alList(alSym("cl_nb2"), alSym("i64"), alList(alSym("+"), alSym("cl_b"), alSym("cl_dr2")))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alUnquote(tcSym), 128064)), 0, alSym("cl_nb2")), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alUnquote(tcSym), 128000)), 0, alSym("cl_nb2")), alList(alSym("fence")), alList(alSym("if"), alList(alSym("!="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_idle_sleepers")), 0), 0), alList(alSym("call-void"), "rt_acr_wake_sleeping_peer", alUnquote(wSym)))))))))
+}
+
+// Build an Alien-S lock-free Split Chase-Lev steal loop from victim's public [CL_TOP .. CL_SPLIT) into thief w
+// (zero victim.lock, zero w.lock). Steals up to clamp(v_cl / 2, 1, 16) actors via single-element cas(CL_TOP, t, t+1).
+func xaAcrClStealVictimForm(wSym any, widSym any, victimSym any, vStcSym any, vClSym any, snapSym any) any {
+	return alQuasiquote(alList(alSym("let*"), alList(alList(alSym("cl_want"), alSym("i64"), alList(alSym("shr"), alUnquote(vClSym), 1)), alList(alSym("cl_lim"), alSym("i64"), alList(alSym("if"), alList(alSym("<"), alSym("cl_want"), 1), 1, alList(alSym("if"), alList(alSym(">"), alSym("cl_want"), 16), 16, alSym("cl_want")))), alList(alSym("cl_got"), alSym("i64"), 0), alList(alSym("cl_fail"), alSym("i64"), 0), alList(alSym("cl_first"), alSym("i64"), 0)), alList(alSym("while"), alList(alSym("and"), alList(alSym("<"), alSym("cl_got"), alSym("cl_lim")), alList(alSym("<"), alSym("cl_fail"), 3)), alList(alSym("let"), alList(alList(alSym("cl_st"), alSym("i64"), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alUnquote(vStcSym), 127936)), 0))), alList(alSym("fence")), alList(alSym("let"), alList(alList(alSym("cl_ss"), alSym("i64"), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alUnquote(vStcSym), 128000)), 0))), alList(alSym("if"), alList(alSym(">="), alSym("cl_st"), alSym("cl_ss")), alList(alSym("break"))), alList(alSym("let"), alList(alList(alSym("cl_sa"), alSym("i64"), alList(alSym("loadx"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alUnquote(vStcSym), 128128)), alList(alSym("and"), alSym("cl_st"), 255), 8, 0))), alList(alSym("let-mv"), alList(alList(alSym("_cl_so"), alSym("i64")), alList(alSym("cl_sok"), alSym("b1"))), alList(alSym("cas"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alUnquote(vStcSym), 127936)), 0, alSym("cl_st"), alList(alSym("+"), alSym("cl_st"), 1)), alList(alSym("if"), alSym("cl_sok"), alList(alSym("progn"), alList(alSym("set!"), alSym("cl_fail"), 0), alList(alSym("xadd"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alUnquote(vStcSym), 127944)), 0, 1), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cl_sa")), 8, alUnquote(widSym)), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cl_sa")), 56, 0), alList(alSym("if"), alList(alSym("=="), alSym("cl_first"), 0), alList(alSym("progn"), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cl_sa")), 16, 1), alList(alSym("set!"), alSym("cl_first"), alSym("cl_sa"))), alList(alSym("progn"), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cl_sa")), 16, 0), alUnquote(xaAcrClPushPubForm(wSym, alSym("cl_sa"), nil)))), alList(alSym("set!"), alSym("cl_got"), alList(alSym("+"), alSym("cl_got"), 1))), alList(alSym("set!"), alSym("cl_fail"), alList(alSym("+"), alSym("cl_fail"), 1)))))))), alList(alSym("if"), alList(alSym("!="), alSym("cl_first"), 0), alList(alSym("progn"), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(snapSym)), 8, 0), alList(alSym("let"), alList(alList(alSym("cl_ldp"), alSym("i64"), alList(alSym("+"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alUnquote(wSym)), 48), 127576))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cl_ldp")), 0, alList(alSym("+"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("cl_ldp")), 0), alSym("cl_got")))), alList(alSym("if"), alList(alSym(">"), alSym("cl_got"), 1), alList(alSym("call-void"), "rt_acr_wake_sleeping_peer", alUnquote(wSym)), alList(alSym("if"), alList(alSym("and"), alList(alSym(">"), alUnquote(vClSym), alSym("cl_got")), alList(alSym("!="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("sym-addr"), "acr_idle_sleepers")), 0), 0)), alList(alSym("call-void"), "rt_acr_signal_sleeping_peer", alUnquote(wSym)))), alList(alSym("ret"), alSym("cl_first"))))))
+}
+
+// Build the direct act -> next switch body inside rt_acr_park_wait_io (caller holds w.lock and verified
+// next != 0, next != act, next+24 != 0, next+32 != 0, act+216 == 0). Releases w.lock on resume via w+96 = w - 64.
+func xaAcrClParkIoSwitchForm() any {
+	return []any{
+		alSym("let"),
+		[]any{
+			[]any{
+				alSym("ntc"),
+				alSym("i64"),
+				[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("next")}, 32},
+			},
+		},
+		[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("act")}, 16, 5},
+		[]any{
+			alSym("store"),
+			alSym("i64"),
+			[]any{alSym("i64->ptr"), alSym("act")},
+			120,
+			[]any{
+				alSym("+"),
+				[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("act")}, 120},
+				1,
+			},
+		},
+		[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("act")}, 128, 0},
+		[]any{
+			alSym("store"),
+			alSym("i64"),
+			[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("ntc"), 122896}},
+			0,
+			alSym("w"),
+		},
+		[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("next")}, 16, 1},
+		[]any{
+			alSym("store"),
+			alSym("i64"),
+			[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("ntc"), 122912}},
+			0,
+			0,
+		},
+		[]any{
+			alSym("store"),
+			alSym("i64"),
+			[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("ntc"), 122928}},
+			0,
+			0,
+		},
+		[]any{
+			alSym("store"),
+			alSym("i64"),
+			[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("ntc"), 122880}},
+			0,
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("=="),
+					[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("next")}, 192},
+					2,
+				},
+				0,
+				[]any{
+					alSym("load-acq"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_slice_budget"}},
+					0,
+				},
+			},
+		},
+		[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("w")}, 88, alSym("next")},
+		[]any{
+			alSym("store"),
+			alSym("i64"),
+			[]any{alSym("i64->ptr"), alSym("w")},
+			96,
+			[]any{alSym("-"), alSym("w"), 64},
+		},
+		[]any{
+			alSym("store"),
+			alSym("i64"),
+			[]any{alSym("i64->ptr"), alSym("w")},
+			120,
+			[]any{alSym("+"), alSym("streak"), 1},
+		},
+		[]any{alSym("set!"), alSym("handed"), 1},
+		[]any{
+			alSym("call-void"),
+			"rt_acr_ctx_switch",
+			[]any{alSym("+"), alSym("act"), 24},
+			[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("next")}, 24},
+			alSym("ntc"),
+		},
+		[]any{
+			alSym("let"),
+			[]any{
+				[]any{
+					alSym("w2"),
+					alSym("i64"),
+					[]any{
+						alSym("load"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("+"), []any{alSym("tc-load"), alSym("base")}, 122896}},
+						0,
+					},
+				},
+			},
+			[]any{
+				alSym("if"),
+				[]any{alSym("!="), alSym("w2"), 0},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{
+							alSym("prev"),
+							alSym("i64"),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("w2")}, 96},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("!="), alSym("prev"), 0},
+						[]any{
+							alSym("progn"),
+							[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("w2")}, 96, 0},
+							[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("prev")}, 64, 0},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+// Build the direct actor -> actor I/O handoff + empty-queue inline non-blocking epoll shard poll for rt_acr_park_wait_io.
+// Checks w+8 FIRST; if local queues (w+8, w+80, Split Chase-Lev) are all empty, runs ONE inline non-blocking shard
+// poll (skipping the redundant poll in rt_acr_worker_entry via stc+128080 if empty) to eliminate actor -> sched_tc ->
+// actor double wrgsbase without adding syscalls or delaying newly accepted actors in w+80.
+func xaAcrClParkIoHandoffForm() any {
+	return alQuasiquote(alList(alSym("let"), alList(alList(alSym("stc"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("w")), 48))), alList(alSym("if"), alList(alSym("and"), alList(alSym("=="), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("w")), 184), 0), alList(alSym("<"), alSym("streak"), 15), alList(alSym("=="), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("act")), 144), 0)), alList(alSym("progn"), alList(alSym("impl"), alList(alSym("acr-no-reactor"), alList(alSym("progn"))), alList(alSym("portable"), alList(alSym("if"), alList(alSym("and"), alList(alSym("=="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alSym("w")), 8), 0), alList(alSym("=="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alSym("w")), 80), 0), alList(alSym("=="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alSym("act")), 192), 0), alList(alSym("<="), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("stc"), 128064)), 0), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("stc"), 128072)), 0)), alList(alSym("!="), alList(alSym("call"), "rt_acr_reactor_shard_has_waiters", alSym("w")), 0)), alList(alSym("progn"), alList(alSym("call-void"), "rt_acr_reactor_poll_shard", alSym("w"), 0, 0, 0, 0), alList(alSym("if"), alList(alSym("!="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alSym("act")), 216), 0), alList(alSym("continue"))), alList(alSym("if"), alList(alSym("=="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alSym("w")), 8), 0), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("stc"), 128080)), 0, 1)))))), alList(alSym("if"), alList(alSym("!="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alSym("w")), 8), 0), alList(alSym("progn"), alList(alSym("if"), alList(alSym("!="), alList(alSym("xchg"), alSym("i64"), alList(alSym("i64->ptr"), alSym("w")), 0, 1), 0), alList(alSym("call-void"), "rt_spin_lock", alSym("w"))), alList(alSym("if"), alList(alSym("!="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alSym("act")), 216), 0), alList(alSym("progn"), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alSym("w")), 0, 0), alList(alSym("continue")))), alList(alSym("let"), alList(alList(alSym("next"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("w")), 8))), alList(alSym("if"), alList(alSym("and"), alList(alSym("!="), alSym("next"), 0), alList(alSym("!="), alSym("next"), alSym("act")), alList(alSym("!="), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("next")), 24), 0), alList(alSym("!="), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("next")), 32), 0)), alList(alSym("let"), alList(alList(alSym("nxt"), alSym("i64"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("next")), 56))), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("next")), 56, 0), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("w")), 8, alSym("nxt")), alList(alSym("call-void"), "rt_acr_runq_dec_locked", alSym("w"), 1), alList(alSym("if"), alList(alSym("=="), alSym("nxt"), 0), alList(alSym("store"), alSym("i64"), alList(alSym("i64->ptr"), alSym("w")), 16, 0)), alUnquote(xaAcrClParkIoSwitchForm())), alList(alSym("call-void"), "rt_spin_unlock", alSym("w")))))), alList(alSym("if"), alList(alSym("and"), alList(alSym("=="), alSym("handed"), 0), alList(alSym(">"), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("stc"), 128064)), 0), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alList(alSym("+"), alSym("stc"), 128072)), 0))), alList(alSym("let"), alList(alList(alSym("next"), alSym("i64"), 0)), alUnquote(xaAcrClPopTopForm(alSym("w"), alSym("next"))), alList(alSym("if"), alList(alSym("!="), alSym("next"), 0), alList(alSym("if"), alList(alSym("and"), alList(alSym("!="), alSym("next"), alSym("act")), alList(alSym("!="), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("next")), 24), 0), alList(alSym("!="), alList(alSym("load"), alSym("i64"), alList(alSym("i64->ptr"), alSym("next")), 32), 0)), alList(alSym("progn"), alList(alSym("if"), alList(alSym("!="), alList(alSym("xchg"), alSym("i64"), alList(alSym("i64->ptr"), alSym("w")), 0, 1), 0), alList(alSym("call-void"), "rt_spin_lock", alSym("w"))), alList(alSym("if"), alList(alSym("!="), alList(alSym("load-acq"), alSym("i64"), alList(alSym("i64->ptr"), alSym("act")), 216), 0), alList(alSym("progn"), alUnquote(xaAcrClPushForm(alSym("w"), alSym("next"), true)), alList(alSym("store-rel"), alSym("i64"), alList(alSym("i64->ptr"), alSym("w")), 0, 0), alList(alSym("continue")))), alUnquote(xaAcrClParkIoSwitchForm())), alUnquote(xaAcrClPushForm(alSym("w"), alSym("next"), nil))))))))))
+}
+
 // Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation.
 // local
 func xaAcrCFullManifest() any {
@@ -692,7 +959,7 @@ func xaAcrCFullManifestR15(r15P any) any {
 		),
 	)
 	allAsm := xaAppendFast(
-		func() any { if alTruthy(r15P) { return xaAcrRtAsmIrR15() }; return xaAcrRtAsmIr() }(),
+		xaAcrCPatchSwitchIr(func() any { if alTruthy(r15P) { return xaAcrRtAsmIrR15() }; return xaAcrRtAsmIr() }()),
 		func() any { if alTruthy(r15P) { return xaAcrReactorX64AsmIrAndroid() }; return xaAcrReactorX64AsmIr() }(),
 	)
 	allRoots := xaAppendFast(xaAcrRtAsmRoots(), xaAcrReactorAsmRoots(true))

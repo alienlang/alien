@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 131 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 135 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3810,6 +3810,50 @@ func xaBeA64W256ExitsMatchP(as4 any, as2 any, h4vs any, h2vs any) any {
 	}
 }
 
+// Build renaming map `old-param-name -> (var new-param-name)` across parallel parameter lists `ps1` and `ps2`.
+// local
+func xaBeA64W256ParamVren(ps1 any, ps2 any, m any) any {
+	if ((ps1 == nil) || (ps2 == nil)) {
+		return m
+	} else {
+		return xaBeA64W256ParamVren(
+			alTail(ps1),
+			alTail(ps2),
+			alPut(m, xaAirVParamName(alHead(ps1)), []any{alSym("var"), xaAirVParamName(alHead(ps2))}),
+		)
+	}
+}
+
+// True when `h4`'s parameter facts cover `h2`'s parameter facts (modulo `h2 -> h4` parameter renaming).
+// local
+func xaBeA64W256PfactsOkP(p4s any, p2s any, vren any) any {
+	if ((p4s == nil) && (p2s == nil)) {
+		return true
+	} else if ((p4s == nil) || (p2s == nil)) {
+		return nil
+	} else {
+		f4 := xaAirVParamFacts(alHead(p4s))
+		f2 := xaAirOptBwRenFacts(xaAirVParamFacts(alHead(p2s)), vren, nil)
+		if alTruthy(xaAirOptLicmFactsSubP(f2, f4)) {
+			return xaBeA64W256PfactsOkP(alTail(p4s), alTail(p2s), vren)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Remove `"lv-avx2"` from block attribute list `attrs`, preserving any other attributes.
+// local
+func xaBeA64W256DropAvx2Attr(attrs any, acc any) any {
+	if (attrs == nil) {
+		return reverse(acc)
+	} else if alEqual(alHead(attrs), "lv-avx2") {
+		return xaBeA64W256DropAvx2Attr(alTail(attrs), acc)
+	} else {
+		return xaBeA64W256DropAvx2Attr(alTail(attrs), alCons(alHead(attrs), acc))
+	}
+}
+
 // Validate one `lv-avx2` select block `b` (either preheader-based `p4`/`p2` or CFG-threaded directly to `h4`/`h2`):
 // returns `(list b ent4 p2i h2i vzi h0nm hv h4vars mode)` (`mode`: `'direct`, `'pre2`, or `'hdr2`) or nil.
 // local
@@ -3944,8 +3988,10 @@ func xaBeA64W256OneSel(b int64, blocks any, blkidx any, predsM any) any {
 			lim4 := xaBeA64W256HdrLim(xaAirBlkInsts(h4), 0, alLen(xaAirBlkInsts(h4)), nil)
 			lim2 := xaBeA64W256HdrLim(xaAirBlkInsts(h2), 0, alLen(xaAirBlkInsts(h2)), nil)
 			sameLim := ((!(lim4 == nil)) && alEqual(lim4, lim2))
-			h4vs := xaAirOptLoopParamVars(xaAirBlkParams(h4), nil)
-			h2vs := xaAirOptLoopParamVars(xaAirBlkParams(h2), nil)
+			h4ps := xaAirBlkParams(h4)
+			h2ps := xaAirBlkParams(h2)
+			h4vs := xaAirOptLoopParamVars(h4ps, nil)
+			h2vs := xaAirOptLoopParamVars(h2ps, nil)
 			exOk := alAnd(
 				(!(ex2 == nil)),
 				func() any {
@@ -3963,7 +4009,12 @@ func xaBeA64W256OneSel(b int64, blocks any, blkidx any, predsM any) any {
 					return alAnd(
 						alEqual(e4, e2),
 						func() any {
-							return xaBeA64W256PtysEqP(xaAirBlkParams(h4), xaAirBlkParams(h2))
+							return alAnd(
+								xaBeA64W256PtysEqP(h4ps, h2ps),
+								func() any {
+									return xaBeA64W256PfactsOkP(h4ps, h2ps, xaBeA64W256ParamVren(h2ps, h4ps, map[any]any{}))
+								},
+							)
 						},
 					)
 				},
@@ -4043,7 +4094,7 @@ func xaBeA64W256ApplyCfg(sels any, blocks any, valtbl any, bmap any, taken any) 
 			xaAirBlkParams(sblk),
 			xaAirBlkInsts(sblk),
 			xaAirOptLoopJump(ent4),
-			nil,
+			xaBeA64W256DropAvx2Attr(xaAirBlkAttrs(sblk), nil),
 		)
 		vref := func() any {
 			if alEq(mode, alSym("pre2")) {
@@ -4084,16 +4135,30 @@ func xaBeA64W256ApplyCfg(sels any, blocks any, valtbl any, bmap any, taken any) 
 	}
 }
 
-// Allocate fresh parameter names matching parameter list `ps`: returns `(new-params . taken)`.
+// Allocate fresh parameter names matching parameter list `ps`, renaming intra-list `len-of` facts: returns `(new-params . taken)`.
 // local
 func xaBeA64W256FreshParams(ps any, valtbl any, taken any, acc any) any {
+	r := xaBeA64W256FreshNames(ps, valtbl, taken, map[any]any{}, nil)
+	vren := nth(0, r)
+	rps := xaAirOptBwRenDefs(ps, vren, nil)
+	return alCons(rps, nth(1, r))
+}
+
+// Allocate one fresh `a64w_p_*` name per param in `ps`, populating `vren` (`old -> (var new)`): returns `(vren taken)`.
+// local
+func xaBeA64W256FreshNames(ps any, valtbl any, taken any, vren any, acc any) any {
 	if (ps == nil) {
-		return alCons(reverse(acc), taken)
+		return []any{vren, taken}
 	} else {
 		p := alHead(ps)
 		nm := xaAirOptLicmFresh("a64w_p", "_", 0, valtbl, taken)
-		np := func() any { if pairp(alTail(alTail(p))) { return []any{nm, nth(1, p), nth(2, p)} }; return []any{nm, nth(1, p)} }()
-		return xaBeA64W256FreshParams(alTail(ps), valtbl, alPut(taken, nm, true), alCons(np, acc))
+		return xaBeA64W256FreshNames(
+			alTail(ps),
+			valtbl,
+			alPut(taken, nm, true),
+			alPut(vren, xaAirVParamName(p), []any{alSym("var"), nm}),
+			alCons(nm, acc),
+		)
 	}
 }
 
@@ -4454,6 +4519,7 @@ func xaBeA64FqBinP(op any) any {
 	return (alEqual(op, "v.add") ||
 		alEqual(op, "v.sub") ||
 		alEqual(op, "v.mul") ||
+		alEqual(op, "v.div") ||
 		alEqual(op, "v.min") ||
 		alEqual(op, "v.max"))
 }
