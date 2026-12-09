@@ -80,7 +80,7 @@
       ]
     },
     "script_sha256": {
-      "bench/ml/bench_msl_4gpu_live_serving_oss.aln": "357de5007a0776e6c51779ab32cb6a076c16cf54e92c7df7d2257c35747a1fb2",
+      "bench/ml/bench_msl_4gpu_live_serving_oss.aln": "068bd3f0e662e4870256bfcf085c046fd6afb33d7bfec9d60bfc4f56ff168217",
       "bench/ml/bench_msl_4gpu_live_serving_oss.py": "8aa8858bf17930f5e3f5f3c10a7c04eea381ca1e14bde4b74435ccc3c6575743",
       "tests/ml/m15_msl_4gpu_live_serving_oss_parity_test.aln": "24c79732f6bba24c13f5aa2298ac69d5978fbaf4657801f2611959892d95aa14"
     }
