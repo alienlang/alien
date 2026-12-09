@@ -1,4 +1,4 @@
-/* AMPK Wave 1 text STEP op executor (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5, 6.1, 6.2, 8 and 9.1).
+/* AMPK text STEP op executor (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5, 6.1, 6.2, 8 and 9.1).
  * 100% freestanding C11 (zero OS headers, zero libm, zero heap allocations): compiles across x86-64,
  * AArch64 (-nostdlibinc) and wasm32 (-ffreestanding), bit-identical across all tiers and thread counts. */
 #include "ampk_math.h"
@@ -45,7 +45,7 @@ static void view_ten(const ampk_model *m, uint32_t vid, ten_ref *out) {
 #if defined(__clang__)
 #define AMPK_COLD_OP __attribute__((noinline, minsize))
 #elif defined(__GNUC__)
-#define AMPK_COLD_OP __attribute__((noinline, optimize("Os")))
+#define AMPK_COLD_OP __attribute__((noinline, optimize("Os", "fp-contract=off")))
 #else
 #define AMPK_COLD_OP
 #endif
