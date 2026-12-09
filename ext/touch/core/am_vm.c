@@ -697,7 +697,7 @@ static AmVal mk_vnode_oom_slow(AmExecCtx *ctx, uint32_t profile, uint8_t k, int6
         return rt_err(ctx, err, frc);
     }
     size_t exact_binds = am_align8((size_t)m.nb * sizeof(AmBindEntry));
-    if (m.nb >= bn) return AM_NIL;
+    if (m.nb >= bn) return rt_err(ctx, err, AM_ERR_OOM);
     ctx->trap = 0;
     AmObjHdr *h = rt_alloc_uninit(ctx, AM_TAG_VNODE, base + props_al + exact_binds + 8U * (size_t)cn, err);
     if (h == NULL) return AM_NIL;
