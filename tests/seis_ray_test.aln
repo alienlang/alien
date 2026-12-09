@@ -289,9 +289,37 @@
                                 (join (digest "clay Rayleigh Airy" vr)
                                   (join (digest "sed2 near-cutoff" vs) (digest "clay m1 near-cutoff" vm)))))))))))))))))))
 
+;; Deeply evanescent high-contrast and large-slowness interfaces must avoid O((p*w)^2) cancellation in both
+;; seis-zoeppritz (P incidence) and seis-zoeppritz-matrix (4x4 full scattering matrix), and stay continuous at p*w = 2.
+(def- evanescent-scattering () -> Report
+  (let ((p1 (f64/ (math/sin 0.5) 1.0))
+        (p3 (f64/ (math/sin 1.5) 1.2e-8)))
+    (expect ((z1 (ray/seis-zoeppritz 1.0 0.5 1.0 1e8 5e7 1.0 0.5))
+             (m1 (ray/seis-zoeppritz-matrix 1.0 0.5 1.0 1e8 5e7 1.0 p1))
+             (z3 (ray/seis-zoeppritz 1.2e-8 1e-8 1e-8 1e8 8e7 1e8 1.5))
+             (m3 (ray/seis-zoeppritz-matrix 1.2e-8 1e-8 1e-8 1e8 8e7 1e8 p3))
+             (m5 (ray/seis-zoeppritz-matrix 5.0 3.0 2.5 6.0 3.5 2.8 1e5))
+             (m8 (ray/seis-zoeppritz-matrix 5.0 3.0 2.5 6.0 3.5 2.8 1e8))
+             (ms0 (ray/seis-zoeppritz-matrix 1.4123795745429828 0.8154377275603203 8781.51371048355
+                    7141.063247218931 4122.894788081993 8745563.983936602 0.0004850960557570807))
+             (ms1 (ray/seis-zoeppritz-matrix 1.4123795745429828 0.8154377275603203 8781.51371048355
+                    7141.063247218931 4122.894788081993 8745563.983936602 0.0004850960557570808)))
+      (let* ((ref1 (packed 0.76228764236915 9.24197446337077e-16 -0.870259103885181 -7.05687278144807e-16))
+             (ref3 (packed -0.909444405417162 -2.24432162549974e-49 -0.162489543257673 -3.60389902425253e-49))
+             (col1 (packed (at m1 0) (at m1 1) (at m1 8) (at m1 9) (at m1 16) (at m1 17) (at m1 24) (at m1 25)))
+             (col3 (packed (at m3 0) (at m3 1) (at m3 8) (at m3 9) (at m3 16) (at m3 17) (at m3 24) (at m3 25)))
+             (tpp-err (max2 (abs (f64- (at m5 16) 0.8051383378970981)) (abs (f64- (at m8 16) 0.8051383378970733)))))
+        (join (report "evanescent 1e8 contrast amps" (gap z1 ref1 0 4 0.0) 1e-13)
+          (join (report "evanescent 1e16 contrast amps" (gap z3 ref3 0 4 0.0) 1e-13)
+            (join (report "evanescent flux conservation" (max2 (flux-error z1) (flux-error z3)) 1e-13)
+              (join (report "evanescent matrix vs P column" (max2 (gap z1 col1 0 8 0.0) (gap z3 col3 0 8 0.0)) 1e-13)
+                (join (report "evanescent crustal matrix Tpp" tpp-err 1e-13)
+                  (join (report "matrix p*w=2 seam continuity" (gap ms0 ms1 0 32 0.0) 1e-11)
+                    (join (digest "evanescent 1e8" z1) (digest "evanescent 1e16" z3))))))))))))
+
 ;; Run all checked oracles and emit the exact transcript only when all acceptance criteria pass.
 (def main () -> str
-  (let* ((base (join (join (join (travel) (spherical)) (join (scattering) (scattering-matrix)))
+  (let* ((base (join (join (join (travel) (spherical)) (join (scattering) (join (scattering-matrix) (evanescent-scattering))))
                      (join (join (love) (rayleigh)) (join (location) (focal)))))
          (dispersion (join (lvz-group t) (join (lvz-group nil) (join (lvz-phase) (steep-basin-group)))))
          (x (join base (join dispersion (join (join (noisy-location nil) (noisy-location t)) (reflection-endpoint))))))

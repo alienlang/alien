@@ -70,9 +70,10 @@
   (def audio-decode ((s str)) -> (res/Result pcm/Pcm str)
     (audio-decode-limits s (pcm/default-limits)))
 
-  ;; Lowercase 0x-prefixed hex of a mask.
+  ;; Lowercase 0x-prefixed hex of a 32-bit unsigned channel mask.
   (def- mask-hex ((v i64)) -> str
-    (cat "0x" (hex-digits v (if (fx= v 0) "0" ""))))
+    (let ((u (fxand v 4294967295)))
+      (cat "0x" (hex-digits u (if (fx= u 0) "0" "")))))
 
   ;; Hex digits of v (most significant first).
   (def- hex-digits ((v i64) (acc str)) -> str
@@ -463,12 +464,13 @@
              (z (cond ((fx> y hi) hi) ((fx< y lo) lo) (t y))))
         (shift-clip v (i64-vec-set out i z) (fx+ i 1) n lo hi))))
 
-  ;; Widens integer lanes by left shift k > 0 and clips to [lo, hi] (#505 writable-BCE).
-  (def- shift-left ((v i64-vec) (out !i64-vec) (i i64) (n i64) (k i64) (lo i64) (hi i64)) -> !i64-vec
+  ;; Widens integer lanes by left shift k > 0 and clips to [lo, hi] without shift overflow (#505 writable-BCE).
+  (def- shift-left ((v i64-vec) (out !i64-vec) (i i64) (n i64) (k i64) (lo i64) (hi i64)
+                    (lo-in i64) (hi-in i64)) -> !i64-vec
     (if (fx>= i n) out
-      (let* ((y (fxshl (i64-vec-ref v i) k))
-             (z (cond ((fx> y hi) hi) ((fx< y lo) lo) (t y))))
-        (shift-left v (i64-vec-set out i z) (fx+ i 1) n k lo hi))))
+      (let* ((x (i64-vec-ref v i))
+             (z (cond ((fx> x hi-in) hi) ((fx< x lo-in) lo) (t (fxshl x k)))))
+        (shift-left v (i64-vec-set out i z) (fx+ i 1) n k lo hi lo-in hi-in))))
 
   ;; Narrows integer lanes by right shift rk > 0 rounded half away from zero branchlessly and clipped to [lo, hi]:
   ;; (x + h + (x >> 60)) >> rk matches half-away-from-zero for all signed 61-bit fixnums (#505 writable-BCE).
@@ -489,7 +491,7 @@
                     (src (pcm/pcm-samples p)) ((out !i64-vec) (i64-vec-make n 0)))
                (res/Ok (pcm/make-pcm (pcm/pcm-rate p) (pcm/pcm-channels p) bits (pcm/container-of bits) (pcm/pcm-frames p) nil
                                      (cond ((fx= k 0) (shift-clip src out 0 n lo hi))
-                                           ((fx> k 0) (shift-left src out 0 n k lo hi))
+                                           ((fx> k 0) (shift-left src out 0 n k lo hi (fxshr lo k) (fxshr hi k)))
                                            (t (let ((rk (fx- 0 k))) (shift-right src out 0 n rk (fxshl 1 (fx- rk 1)) lo hi))))
                                      (pcm/empty-f64) (pcm/pcm-mask p)))))))
 

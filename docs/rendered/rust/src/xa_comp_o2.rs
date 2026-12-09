@@ -2721,7 +2721,8 @@ pub fn xa_o2_cse_bi2_p(hn: Val, args: Val, rtenv: Val, mset: Val, ctxinfo: Val) 
                 "bytes-skip-ws",
                 "bytes-scan-atom",
                 "bytes-u32-at",
-                "bytes-crc32c"
+                "bytes-crc32c",
+                "bytes-find-html-special"
             )
         )
     }
@@ -3730,18 +3731,18 @@ pub fn xa_typ_pred_refine_fact(tp: Val, tgt: Val) -> Val {
 /// denotes: a failed `f64p` leaves `int`, a failed `numberp` / `integerp` leaves `f64`, and a held `numberp` proves the
 /// exact `int`, as `integerp` already does. Every other type, closed unions included (`xa-gtyp-or-refine-mem` refines
 /// their `num` members the same way), goes to `xa-gtyp-narrow-pred-type` in its `xa-gtyp-narrow-canon` form.
-pub fn xa_gtyp_narrow_pred_num(bn: Val, cur0: Val, truth: Val) -> Val {
+pub fn xa_gtyp_narrow_pred_num(bn: Val, cur0: Val, truth: Val, st0: Val) -> Val {
     let cur = xa_gtyp_narrow_canon(cur0, None);
     let isopt = (pairp(cur) && (head(cur) == "?"));
     let inner = (if al_truthy(&(isopt)) { nth(1, cur) } else { cur });
     if ((!(inner == "num")) || xa_gtyp_narrow_pred_bn_p(bn).is_none()) {
-        xa_gtyp_narrow_pred_type(bn, cur, truth)
+        xa_gtyp_narrow_pred_type(bn, cur, truth, st0)
     } else if truth.is_none() {
-        xa_gtyp_narrow_or_pred(bn, vec!["int", "f64"], isopt, None)
+        xa_gtyp_narrow_or_pred(bn, vec!["int", "f64"], isopt, None, st0)
     } else if (bn == "numberp") {
         cons(true, "int")
     } else {
-        xa_gtyp_narrow_pred_type(bn, cur, truth)
+        xa_gtyp_narrow_pred_type(bn, cur, truth, st0)
     }
 }
 
@@ -3760,14 +3761,17 @@ pub fn xa_gtyp_narrow_canon(cur: Val, opt: Val) -> Val {
 }
 
 /// Classifies a held `f64p` on a local of generic type `tp0` for `xa-gtyp-f64-refine`: `'f64` refines it to `f64`,
-/// `'keep` leaves it to `xa-gtyp-narrow-pred-num` (type parameters, unresolved variables, unions), and `'dead` prunes
-/// the branch, only for a type with no f64 value. `nil` is never an f64, so a nullable `(? T)` is dead exactly when `T` is.
+/// `'keep` leaves it to `xa-gtyp-narrow-pred-num` (type parameters, unresolved variables, unions, newtypes, which it
+/// reads through their erased base), and `'dead` prunes the branch, only for a type with no f64 value. `nil` is never
+/// an f64, so a nullable `(? T)` is dead exactly when `T` is.
 pub fn xa_gtyp_f64p_kind(tp0: Val, subst: Val) -> Val {
     let tp = xa_gtyp_deref(tp0, subst);
     let isopt = (pairp(tp) && (head(tp) == "?"));
     let in_ = (if al_truthy(&(isopt)) { xa_gtyp_deref(nth(1, tp), subst) } else { tp });
     if (al_truthy(&(isopt)) && pairp(in_) && (head(in_) == "?")) {
         xa_gtyp_f64p_kind(in_, subst)
+    } else if al_truthy(&(xa_mty_nt_member_p(in_, xa_sb_get_val(" ?st0", subst)))) {
+        sym("keep")
     } else if (in_.is_none() ||
         (in_ == 0) ||
         al_truthy(&(xa_str_in(in_, "f64", "float", "any", "__err__", "num")))) {

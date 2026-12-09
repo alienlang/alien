@@ -1023,7 +1023,7 @@ function xarCompactStrLoop(s, i, n, seg, acc, lastWs) {
 
 /**
  * Strip line breaks (including U+2028/U+2029), NUL bytes, and ill-formed UTF-8 bytes, and break `* /`
- * inside block comments so rendered comments stay syntactically safe across all targets.
+ * and `/ *` inside block comments so rendered comments stay syntactically safe across all targets (including Rust nested comments).
  */
 function xarSanitizeCommentLoop(s, i, n, seg, isBlock, acc) {
   if ((i >= n)) {
@@ -1044,11 +1044,16 @@ function xarSanitizeCommentLoop(s, i, n, seg, isBlock, acc) {
       const acc2 = xarCoreMFlush(s, seg, i, acc);
       return xarSanitizeCommentLoop(s, al_wrap((i + 3n)), n, al_wrap((i + 3n)), isBlock, cons(" ", acc2));
     } else if ((al_truthy(isBlock) &&
-      (cc === 42n) &&
       (al_wrap((i + 1n)) < n) &&
-      (al_at(s, al_wrap((i + 1n))) === 47n))) {
-      const acc2 = xarCoreMFlush(s, seg, i, acc);
-      return xarSanitizeCommentLoop(s, al_wrap((i + 2n)), n, al_wrap((i + 2n)), isBlock, cons("* /", acc2));
+      al_truthy((() => {
+        const d = al_at(s, al_wrap((i + 1n)));
+        return (
+          (al_bool((cc === 42n)) && al_bool((d === 47n))) ||
+          (al_bool((cc === 47n)) && al_bool((d === 42n)))
+        );
+      })()))) {
+      const acc2 = xarCoreMFlush(s, seg, al_wrap((i + 1n)), acc);
+      return xarSanitizeCommentLoop(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), isBlock, cons(" ", acc2));
     } else if ((cc >= 128n)) {
       const k = xarUtf8SeqLen(s, i, n);
       if ((k > 0n)) {

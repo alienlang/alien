@@ -146,9 +146,41 @@
                  (r-mismatch (funcall mw-h (mk-req "POST" "/items"
                                              (list (cons "origin" origin)
                                                    (cons "cookie" (cat "__Host-csrf=" tok))
-                                                   (cons "x-csrf-token" "other.token")) (wt/ReqEmpty)) env)))
+                                                   (cons "x-csrf-token" "other.token")) (wt/ReqEmpty)) env))
+                 (cfg-null (auth/csrf-cfg-build secret "__Host-csrf" "x-csrf-token" "null"))
+                 (r-dup-orig (funcall mw-h (mk-req "POST" "/items"
+                                             (list (cons "origin" origin)
+                                                   (cons "origin" "https://evil.example.com")
+                                                   (cons "sec-fetch-site" "same-origin")
+                                                   (cons "cookie" (cat "__Host-csrf=" tok))
+                                                   (cons "x-csrf-token" tok)) (wt/ReqEmpty)) env))
+                 (r-dup-sfs (funcall mw-h (mk-req "POST" "/items"
+                                            (list (cons "origin" origin)
+                                                  (cons "sec-fetch-site" "same-origin")
+                                                  (cons "sec-fetch-site" "cross-site")
+                                                  (cons "cookie" (cat "__Host-csrf=" tok))
+                                                  (cons "x-csrf-token" tok)) (wt/ReqEmpty)) env))
+                 (r-dup-hdr (funcall mw-h (mk-req "POST" "/items"
+                                            (list (cons "origin" origin)
+                                                  (cons "sec-fetch-site" "same-origin")
+                                                  (cons "cookie" (cat "__Host-csrf=" tok))
+                                                  (cons "x-csrf-token" tok)
+                                                  (cons "x-csrf-token" "evil")) (wt/ReqEmpty)) env))
+                 (r-dup-cookie (funcall mw-h (mk-req "POST" "/items"
+                                               (list (cons "origin" origin)
+                                                     (cons "sec-fetch-site" "same-origin")
+                                                     (cons "cookie" (cat "__Host-csrf=" tok "; __Host-csrf=tossed"))
+                                                     (cons "x-csrf-token" tok)) (wt/ReqEmpty)) env))
+                 (r-dup-form (funcall mw-h (mk-req "POST" "/items" hdrs-form
+                                             (wt/ReqBytes (cat "csrf_token=" tok "&csrf_token=evil"))) env))
+                 (r-dup-ct (funcall mw-h (mk-req "POST" "/items"
+                                           (cons (cons "content-type" "text/plain") hdrs-form)
+                                           (wt/ReqBytes (cat "csrf_token=" tok))) env))
+                 (big-form (cat (rep-str-auth "a&" 16000 (strbuf-new 32000)) "csrf_token=" tok))
+                 (r-big-form (funcall mw-h (mk-req "POST" "/items" hdrs-form (wt/ReqBytes big-form)) env)))
             (and
               (chk "csrf-reject-weak-cfg" (match cfg-bad ((res/Err _) t) (_ nil)))
+              (chk "csrf-reject-null-origin-cfg" (match cfg-null ((res/Err _) t) (_ nil)))
               (chk "csrf-verify-valid" (auth/csrf-verify secret "sess-99" tok tok))
               (chk "csrf-verify-wrong-session" (not (auth/csrf-verify secret "sess-other" tok tok)))
               (chk "csrf-verify-mismatch" (not (auth/csrf-verify secret "sess-99" tok "bad")))
@@ -160,11 +192,22 @@
               (chk "csrf-patch-ok" (fx= (wt/webresp-status r-patch-ok) 200))
               (chk "csrf-delete-ok" (fx= (wt/webresp-status r-del-ok) 200))
               (chk "csrf-form-token-ok" (fx= (wt/webresp-status r-form-ok) 200))
+              (chk "csrf-big-form-linear-ok" (fx= (wt/webresp-status r-big-form) 200))
               (chk "csrf-reject-missing-origin" (fx= (wt/webresp-status r-no-orig) 403))
               (chk "csrf-reject-cross-site" (fx= (wt/webresp-status r-cross) 403))
               (chk "csrf-reject-bad-origin" (fx= (wt/webresp-status r-bad-orig) 403))
               (chk "csrf-reject-missing-cookie" (fx= (wt/webresp-status r-no-cookie) 403))
-              (chk "csrf-reject-mismatch-token" (fx= (wt/webresp-status r-mismatch) 403))))))))))
+              (chk "csrf-reject-mismatch-token" (fx= (wt/webresp-status r-mismatch) 403))
+              (chk "csrf-reject-dup-origin" (fx= (wt/webresp-status r-dup-orig) 403))
+              (chk "csrf-reject-dup-sfs" (fx= (wt/webresp-status r-dup-sfs) 403))
+              (chk "csrf-reject-dup-hdr" (fx= (wt/webresp-status r-dup-hdr) 403))
+              (chk "csrf-reject-dup-cookie" (fx= (wt/webresp-status r-dup-cookie) 403))
+              (chk "csrf-reject-dup-form" (fx= (wt/webresp-status r-dup-form) 403))
+              (chk "csrf-reject-dup-ct" (fx= (wt/webresp-status r-dup-ct) 403))))))))))
+
+;; Repeat piece n times into sb for O(N) form-body scanner regression tests.
+(def- rep-str-auth ((piece str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-str-auth piece (fx- n 1) (strbuf-push-str! sb piece))))
 
 ;; 4. OAuth2 PKCE S256 RFC 7636 Appendix B test vector and charset/length checks.
 (def- test-pkce () -> bool

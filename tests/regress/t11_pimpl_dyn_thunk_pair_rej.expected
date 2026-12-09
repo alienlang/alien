@@ -1,0 +1,1 @@
+COMPILE-ERROR: Impl error: pack-dyn receivers (pair list (list bool)) and (pair (list list) bool) both generate __xat_dyn_w_pairz5flistz5flistz5fbool_w

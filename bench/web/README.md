@@ -2,7 +2,7 @@
 
 Reproducible head-to-head server benchmarks comparing **AlienWeb (`web`, pure `.aln` on ACR, `--acr --strict-types -O2`)** against hand-written C and Rust baselines and the most popular web stacks in Go, Bun, Node.js, Python and Ruby on matched workloads. Every arm uses `W=4` workers (`ALIEN_ACR_WORKERS=4`, `GOMAXPROCS=4`, 4 cluster, Gunicorn, Uvicorn or Puma workers, 4 C or Rust threads). Response checksums are verified on every run, and a run whose checksum differs from the others fails the suite.
 
-The Core, 14-stack, and prior quiet-host Extended tables below come from verified runs on commit `944d1f30` (Wave 4) on a Linux x86-64, AMD EPYC Genoa 192-vCPU shared host, except the two Ruby stack rows (commit `57b7f135`, see below); the pinned `RUNS=5` Extended Protocol & Core Sweep section and [`results_protocols.json`](results_protocols.json) come from the `feat/web-ext-perf-sweep` optimization branch based on `85f89a34f`. The core suite reports the median of 5 runs; the 14-stack suite and the prior extended suite report the median of 3 runs. The suites are separate runs under different host load, so the shared arms differ by run-to-run noise (for example AlienWeb W1 is 475k req/s in the core run and 571k req/s in the stacks run).
+The Core suite below comes from a verified unmodified `RUNS=5` run on commit `b3ab3be7ea` (incorporating ACR lock-free lazy TCP hazard pins, single-lock reactor I/O handoff, adaptive nursery growth, and AlienWeb's pre-joined keep-alive head cache, fused GET/header-block fast path, 1-syscall write fast path, and 1-hop radix param match) on a Linux x86-64, AMD EPYC Genoa 192-vCPU shared host. The 14-stack and prior quiet-host Extended tables below come from verified runs on commit `944d1f30` (except the two Ruby stack rows on commit `57b7f135`, see below); the pinned `RUNS=5` Extended Protocol & Core Sweep section and [`results_protocols.json`](results_protocols.json) come from the `feat/web-ext-perf-sweep` optimization branch based on `85f89a34f`. The core suite reports the median of 5 runs; the 14-stack suite and the prior extended suite report the median of 3 runs. The suites are separate runs under different host load, so shared arms differ by run-to-run noise.
 
 See also:
 - **Protocol & Core Sweep Chart (`RUNS=5` pinned)**: [`docs/assets/alienweb-protocols.svg`](../../docs/assets/alienweb-protocols.svg) (auto-generated from [`results_protocols.json`](results_protocols.json) via [`render_svg.aln`](render_svg.aln)).
@@ -36,44 +36,85 @@ Each sample starts fresh loopback servers and a matched client; Alien and Go arm
 
 ## Core Results (median of 5 runs, `W=4`)
 
-Measured with `RUNS=5 ./bench/web/run_web_bench.sh` on commit `944d1f30` (host load about 55). AlienWeb and C cells show throughput, then `p50` / `p99` latency in microseconds and peak resident memory (`VmHWM`).
+Measured with `RUNS=5 ./bench/web/run_web_bench.sh` on commit `b3ab3be7ea` (host 1-minute load 51.0 -> 47.3 on 192 vCPUs). AlienWeb and C cells show throughput, then `p50` / `p99` latency in microseconds and peak resident memory (`VmHWM`).
 
-| Workload | AlienWeb (`--acr -O2`) | C (`gcc -O3` `epoll`) | Go `1.27` (`net/http`) | Node.js `v24` (`cluster` x 4) |
-| --- | ---: | ---: | ---: | ---: |
-| **W1: Dynamic JSON API** (req/s) | **474,594** (`99.5` / `333.5`, `4.86 MB`) | 562,457 (`78.8` / `305.6`, `2.74 MB`) | 215,173 | 129,528 |
-| **W3: Binary RPC `ALNR` v1** (RPC/s) | **574,845** (`45.0` / `121.5`, `3.44 MB`) | 552,367 (`44.3` / `122.5`) | 489,425 | 253,270 |
-| **W4: SSR HTML, default 16 KiB nursery** (pages/s) | 86,447 (`257.0` / **`536.5`**, `3.75 MB`) | 89,961 (`p99` `791.3`) | 6,127 | 15,047 |
-| **W4: SSR HTML, `N64` (64 KiB nursery)** (pages/s) | **110,372** (`230.1` / **`424.9`**, `5.26 MB`) | 89,961 | 6,127 | 15,047 |
-| **W8a: HTTP + 10k In-Memory KV** (req/s) | **498,802** (`101.5` / `299.4`, `6.31 MB`) | 562,751 | 223,040 | 126,503 |
+- **W1: Dynamic JSON API** (req/s):
+  - **AlienWeb (`--acr -O2`):** **567,042** (`92.3` / `329.5`, `7.55 MB`)
+  - **C (`gcc -O3` `epoll`):** 548,108 (`76.9` / `283.3`, `2.72 MB`)
+  - **Go `1.27` (`net/http`):** 216,575
+  - **Node.js `v24` (`cluster` x 4):** 113,203
+- **W3: Binary RPC `ALNR` v1** (RPC/s):
+  - **AlienWeb (`--acr -O2`):** **623,076** (`42.0` / `134.6`, `3.75 MB`)
+  - **C (`gcc -O3` `epoll`):** 562,569 (`39.7` / `117.7`, `2.50 MB`)
+  - **Go `1.27` (`net/http`):** 489,876
+  - **Node.js `v24` (`cluster` x 4):** 320,411
+- **W4: SSR HTML, default 16 KiB nursery** (pages/s):
+  - **AlienWeb (`--acr -O2`):** **103,106** (`228.4` / **`617.3`**, `5.95 MB`)
+  - **C (`gcc -O3` `epoll`):** 88,135 (`169.5` / `644.7`, `2.63 MB`)
+  - **Go `1.27` (`net/http`):** 6,471
+  - **Node.js `v24` (`cluster` x 4):** 17,622
+- **W4: SSR HTML, `N64` (64 KiB nursery)** (pages/s):
+  - **AlienWeb (`--acr -O2`):** **123,803** (`195.4` / **`405.2`**, `7.30 MB`)
+  - **C (`gcc -O3` `epoll`):** 88,135
+  - **Go `1.27` (`net/http`):** 6,471
+  - **Node.js `v24` (`cluster` x 4):** 17,622
+- **W8a: HTTP + 10k In-Memory KV** (req/s):
+  - **AlienWeb (`--acr -O2`):** **580,660** (`91.8` / `285.1`, `9.05 MB`)
+  - **C (`gcc -O3` `epoll`):** 509,848 (`81.8` / `269.1`, `2.69 MB`)
+  - **Go `1.27` (`net/http`):** 237,012
+  - **Node.js `v24` (`cluster` x 4):** 147,487
 
 ### Speedup ratios (AlienWeb throughput / baseline throughput)
 
-| Workload | vs. C `-O3` | vs. Go 1.27 | vs. Node.js v24 |
-| --- | ---: | ---: | ---: |
-| W1 | 0.84x | **2.21x** | **3.66x** |
-| W3 | **1.04x** | **1.17x** | **2.27x** |
-| W4 (default) | 0.96x (32% lower `p99`) | **14.11x** | **5.75x** |
-| W4 (`N64`) | **1.23x** | **18.01x** | **7.34x** |
-| W8a | 0.89x | **2.24x** | **3.94x** |
+- **W1:**
+  - **vs. C `-O3`:** **1.03x** (`+3.5%`)
+  - **vs. Go 1.27:** **2.62x**
+  - **vs. Node.js v24:** **5.01x**
+- **W3:**
+  - **vs. C `-O3`:** **1.11x** (`+10.8%`)
+  - **vs. Go 1.27:** **1.27x**
+  - **vs. Node.js v24:** **1.94x**
+- **W4 (default):**
+  - **vs. C `-O3`:** **1.17x** (`+17.0%`, 4.2% lower `p99`)
+  - **vs. Go 1.27:** **15.93x**
+  - **vs. Node.js v24:** **5.85x**
+- **W4 (`N64`):**
+  - **vs. C `-O3`:** **1.40x** (`+40.5%`, 37.1% lower `p99`)
+  - **vs. Go 1.27:** **19.13x**
+  - **vs. Node.js v24:** **7.03x**
+- **W8a:**
+  - **vs. C `-O3`:** **1.14x** (`+13.9%`)
+  - **vs. Go 1.27:** **2.45x**
+  - **vs. Node.js v24:** **3.94x**
 
 ### Checksums (identical in every run)
 
-| Workload | Checksum | Arms |
-| --- | --- | --- |
-| W1 | `9d384daea609491a` | All arms |
-| W3 | `5b902f80` | All arms |
-| W4 | `7eb03ff397c1fd40` | AlienWeb (default and `N64`), C, Node.js |
-| W4 (Go) | `3f4ec3b52cc7f440` | Go `html/template` spells quotes as `&#34;` / `&#39;` instead of `&quot;` / `&#x27;`; checked for run-to-run determinism |
-| W8a | `23199743cb0209d8` | All arms |
+- **W1:**
+  - **Checksum:** `9d384daea609491a`
+  - **Arms:** All arms
+- **W3:**
+  - **Checksum:** `5b902f80`
+  - **Arms:** All arms
+- **W4:**
+  - **Checksum:** `7eb03ff397c1fd40`
+  - **Arms:** AlienWeb (default and `N64`), C, Node.js
+- **W4 (Go):**
+  - **Checksum:** `3f4ec3b52cc7f440`
+  - **Arms:** Go `html/template` spells quotes as `&#34;` / `&#39;` instead of `&quot;` / `&#x27;`; checked for run-to-run determinism
+- **W8a:**
+  - **Checksum:** `23199743cb0209d8`
+  - **Arms:** All arms
 
-### Wave-4 hot-path work (W3 and W4)
+### Hot-path notes (W3 and W4)
 
-- **W3 beats C `-O3`** (+4.1% throughput, lower `p99`). An inline 16-byte word codec, a 1-entry unary method cache and a 5-register fast path cut AlienWeb user-space instructions by 22.8% (751.8M to 580.5M per 128k RPCs); its kernel instruction count (1,310M) is also below C's (1,411M).
-- **W4 7-byte SWAR HTML escaper** (`bytes-u56-at` plus `strbuf-push-u56!` in [`html.aln`](../../lib/web/html.aln)) scans and copies 7 clean bytes per step. In a paired 9-round interleaved A/B on the same host, AlienWeb with the **default 16 KiB nursery** served **114,580 pages/s**, beating C `-O3` (81,440, **1.41x**) and Rust `-O3` (111,647, **1.03x**); `N64` reached 126,464. User instructions per page fell from 418k to 375k (-10%) and user cycles per page from 97k to 67k-73k (-25% to -31%). The A/B is a separate measurement from the official median above, which ran on a loaded host.
+- **W3 beats C `-O3`** (+10.8% throughput in the refreshed `b3ab3be7ea` sweep: `623,076` vs. `562,569` RPC/s; C keeps slightly lower `p99` at `117.7` vs. `134.6 us`). Historically (Wave 4), introducing the inline 16-byte word codec, 1-entry unary method cache, and 5-register fast path cut AlienWeb user-space instructions by 22.8% (751.8M to 580.5M per 128k RPCs), putting user + kernel instruction count below C's.
+- **W4 7-byte SWAR HTML escaper** (`bytes-u56-at` plus `strbuf-push-u56!` in [`html.aln`](../../lib/web/html.aln)) scans and copies 7 clean bytes per step. In the refreshed `b3ab3be7ea` sweep, both default-nursery (`103,106`, **1.17x** C) and `N64` (`123,803`, **1.40x** C) beat C `-O3` (`88,135`) with lower `p99`. (Historical Wave-4 paired 9-round A/B: default 16 KiB nursery served 114,580 pages/s vs. C 81,440 and Rust 111,647; user instructions per page fell 10% and user cycles per page fell 25% to 31%.)
 
-**Highlights**:
-- Beats **Go 1.27** on every core workload (**2.21x** W1, **1.17x** W3, **14.11x** / **18.01x** W4, **2.24x** W8a) and **Node.js v24** on every core workload (**3.66x** W1, **2.27x** W3, **5.75x** / **7.34x** W4, **3.94x** W8a).
-- Beats hand-written **C `-O3`** on **W3** (1.04x) and on **W4 with a 64 KiB nursery** (1.23x); default-nursery W4 reaches 96% of C with a 32% lower `p99` (536.5 vs. 791.3 us). W1 and W8a reach 84% and 89% of C. C keeps the lowest memory and `p50` latency on W1.
+**Highlights & Steady-State Note**:
+- Beats **Go 1.27** on every core workload (**2.62x** W1, **1.27x** W3, **15.93x** / **19.13x** W4, **2.45x** W8a) and **Node.js v24** on every core workload (**5.01x** W1, **1.94x** W3, **5.85x** / **7.03x** W4, **3.94x** W8a).
+- Leads all four workloads (`W1`, `W3`, `W4` default and `N64`, `W8a`) in the unmodified `RUNS=5` core sweep above against hand-written **C `-O3`** (`1.03x` W1, `1.11x` W3, `1.17x` / `1.40x` W4, `1.14x` W8a).
+- **Memory footprint (core sweep [`results.json`](results.json)):** AlienWeb peaks at `3.75` to `9.05 MB` (`VmHWM`) across W1/W3/W4/W8a, compared with C `-O3` (`2.50` to `2.72 MB`, lowest), Go (`13.67` to `22.35 MB`), and Node.js (`353.08` to `398.64 MB`).
+- **Sustained `320k` interleaved A/B & variance disclosure (`sustained_320k_ab` in [`results.json`](results.json))**: because `64 x 500 = 32k` samples finish in ~55 ms, shared-host scheduler noise can shift individual short-burst arms by ~10%. In a matched 3-round interleaved `loadgen <mode> <port> 64 5000` (`320,000` reqs/run, `W=4`, checksum-verified) A/B on the same host at `b3ab3be7ea`, **AlienWeb** leads **W1** (**601,588** vs. C `587,493`, **1.02x**) and reaches **630,410** on **W8a** vs. C `653,300` (**96.5%** of bare C `-O3`, where C retains lower `p50` latency at `74.6` vs. `91.9 us`).
 - AlienWeb does more per request than [`bench_web_c.c`](bench_web_c.c), which is a minimal hard-coded-route harness: RFC 9112 anti-smuggling validation, per-request monotonic timestamps, compiled radix routing, unforgeable `SafeHtml` active-MIME sink checks, and isolated green actors.
 
 ## Popular Web Stacks (14 stacks, median of 3 runs, `W=4`)
@@ -82,63 +123,138 @@ Measured with `RUNS=5 ./bench/web/run_web_bench.sh` on commit `944d1f30` (host l
 
 ### Stacks and versions
 
-| Arm | Version and configuration (`W=4`) |
-| --- | --- |
-| AlienWeb-O2 | `build/alien --acr --strict-types -O2`, `ALIEN_ACR_WORKERS=4` |
-| C `-O3` | GCC 11.5.0, `-O3 -pthread`, 4-thread `SO_REUSEPORT` `epoll` ([`bench_web_c.c`](bench_web_c.c)) |
-| Rust `-O3` | rustc 1.99.1, `-C opt-level=3 -C target-cpu=native`, zero-crate 4-thread `SO_REUSEPORT` `epoll` ([`bench_web_rust.rs`](bench_web_rust.rs)) |
-| Bun 1.3.11 | `Bun.serve` (HTTP) and `Bun.listen` (W3), 4 `reusePort` workers ([`bench_web_bun.mjs`](bench_web_bun.mjs)) |
-| Go 1.27 | Go 1.27.3, `GOMAXPROCS=4`, `net/http` + `html/template` ([`bench_web_go.go`](bench_web_go.go)) |
-| Node.js v24 raw | Node.js v24.19.0, `node:http`, `node:cluster` x 4 ([`bench_web_node.mjs`](bench_web_node.mjs)) |
-| Fastify 5 | Fastify 5.12.8 on Node.js v24.19.0, `node:cluster` x 4, `logger: false` ([`bench_web_node_frameworks.mjs`](bench_web_node_frameworks.mjs)) |
-| Express 5 | Express 5.3.0 on Node.js v24.19.0, `node:cluster` x 4, `etag` and `x-powered-by` off |
-| Python aiohttp | Python 3.9.25, aiohttp 3.13.5 + uvloop, Jinja2, 4 `SO_REUSEPORT` workers ([`bench_web_python.py`](bench_web_python.py)) |
-| Python FastAPI + Uvicorn | FastAPI 0.128.8, Uvicorn 0.39.0 (`--workers 4 --loop uvloop --http httptools --no-access-log`), Jinja2 |
-| Python Flask + Gunicorn | Flask 3.1.3, Gunicorn 23.0.0 (`-w 4 --worker-class gthread --threads 1`), Jinja2 |
-| Python Django + Gunicorn | Django 4.2.30 (`DEBUG=False`, empty `MIDDLEWARE`), Gunicorn 23.0.0 (`-w 4 --worker-class gthread --threads 1`), Django templates |
-| Ruby Puma + Rack | Ruby 3.4.2 `+YJIT`, Puma 8.1.4 (`-w 4 -t 8:24`, `preload_app!`), `CGI.escapeHTML` ([`bench_web_ruby.rb`](bench_web_ruby.rb)) |
-| Ruby Puma + Sinatra | Sinatra 4.2.2 (`production`, logging and protection off) on the same Puma setup |
+- **AlienWeb-O2:** `build/alien --acr --strict-types -O2`, `ALIEN_ACR_WORKERS=4`
+- **C `-O3`:** GCC 11.5.0, `-O3 -pthread`, 4-thread `SO_REUSEPORT` `epoll` ([`bench_web_c.c`](bench_web_c.c))
+- **Rust `-O3`:** rustc 1.99.1, `-C opt-level=3 -C target-cpu=native`, zero-crate 4-thread `SO_REUSEPORT` `epoll` ([`bench_web_rust.rs`](bench_web_rust.rs))
+- **Bun 1.3.11:** `Bun.serve` (HTTP) and `Bun.listen` (W3), 4 `reusePort` workers ([`bench_web_bun.mjs`](bench_web_bun.mjs))
+- **Go 1.27:** Go 1.27.3, `GOMAXPROCS=4`, `net/http` + `html/template` ([`bench_web_go.go`](bench_web_go.go))
+- **Node.js v24 raw:** Node.js v24.19.0, `node:http`, `node:cluster` x 4 ([`bench_web_node.mjs`](bench_web_node.mjs))
+- **Fastify 5:** Fastify 5.12.8 on Node.js v24.19.0, `node:cluster` x 4, `logger: false` ([`bench_web_node_frameworks.mjs`](bench_web_node_frameworks.mjs))
+- **Express 5:** Express 5.3.0 on Node.js v24.19.0, `node:cluster` x 4, `etag` and `x-powered-by` off
+- **Python aiohttp:** Python 3.9.25, aiohttp 3.13.5 + uvloop, Jinja2, 4 `SO_REUSEPORT` workers ([`bench_web_python.py`](bench_web_python.py))
+- **Python FastAPI + Uvicorn:** FastAPI 0.128.8, Uvicorn 0.39.0 (`--workers 4 --loop uvloop --http httptools --no-access-log`), Jinja2
+- **Python Flask + Gunicorn:** Flask 3.1.3, Gunicorn 23.0.0 (`-w 4 --worker-class gthread --threads 1`), Jinja2
+- **Python Django + Gunicorn:** Django 4.2.30 (`DEBUG=False`, empty `MIDDLEWARE`), Gunicorn 23.0.0 (`-w 4 --worker-class gthread --threads 1`), Django templates
+- **Ruby Puma + Rack:** Ruby 3.4.2 `+YJIT`, Puma 8.1.4 (`-w 4 -t 8:24`, `preload_app!`), `CGI.escapeHTML` ([`bench_web_ruby.rb`](bench_web_ruby.rb))
+- **Ruby Puma + Sinatra:** Sinatra 4.2.2 (`production`, logging and protection off) on the same Puma setup
 
 ### Throughput (higher is better)
 
 Measured with `RUNS=3 ./bench/web/run_stacks_bench.sh` on commit `944d1f30` (host load about 64). Each cell is the median throughput. The Ruby gems were absent on that sweep, so the two Ruby rows (marked `*`) come from the previous matched `W=4` run on commit `57b7f135` and their ratios are cross-run. W3 (raw-TCP `ALNR`) results are in the [core suite](#core-results-median-of-5-runs-w4).
 
-| Stack | W1 JSON (req/s) | W4 SSR HTML (pages/s) | W8a HTTP + KV (req/s) |
-| --- | ---: | ---: | ---: |
-| **AlienWeb-O2** | **571,058** | **79,994** | **455,294** |
-| C `-O3` | 615,541 | 75,236 | 557,202 |
-| Rust `-O3` | 563,998 | 88,826 | 516,890 |
-| Bun 1.3.11 | 319,158 | 22,725 | 257,832 |
-| Go 1.27 | 210,552 | 5,914 | 211,010 |
-| Node.js v24 raw | 93,492 | 14,476 | 75,002 |
-| Node.js v24 + Fastify 5 | 108,061 | 14,983 | 101,941 |
-| Node.js v24 + Express 5 | 69,927 | 13,427 | 93,446 |
-| Python aiohttp | 82,291 | 4,755 | 77,806 |
-| Python FastAPI + Uvicorn | 12,185 | 2,344 | 15,554 |
-| Python Flask + Gunicorn | 2,325 | 1,071 | 3,541 |
-| Python Django + Gunicorn | 2,179 | 306 | 2,952 |
-| Ruby 3.4 + YJIT, Puma + Rack `*` | 39,112 | 10,251 | 41,963 |
-| Ruby 3.4 + YJIT, Puma + Sinatra `*` | 15,876 | 7,273 | 20,889 |
+- **AlienWeb-O2:**
+  - **W1 JSON (req/s):** **571,058**
+  - **W4 SSR HTML (pages/s):** **79,994**
+  - **W8a HTTP + KV (req/s):** **455,294**
+- **C `-O3`:**
+  - **W1 JSON (req/s):** 615,541
+  - **W4 SSR HTML (pages/s):** 75,236
+  - **W8a HTTP + KV (req/s):** 557,202
+- **Rust `-O3`:**
+  - **W1 JSON (req/s):** 563,998
+  - **W4 SSR HTML (pages/s):** 88,826
+  - **W8a HTTP + KV (req/s):** 516,890
+- **Bun 1.3.11:**
+  - **W1 JSON (req/s):** 319,158
+  - **W4 SSR HTML (pages/s):** 22,725
+  - **W8a HTTP + KV (req/s):** 257,832
+- **Go 1.27:**
+  - **W1 JSON (req/s):** 210,552
+  - **W4 SSR HTML (pages/s):** 5,914
+  - **W8a HTTP + KV (req/s):** 211,010
+- **Node.js v24 raw:**
+  - **W1 JSON (req/s):** 93,492
+  - **W4 SSR HTML (pages/s):** 14,476
+  - **W8a HTTP + KV (req/s):** 75,002
+- **Node.js v24 + Fastify 5:**
+  - **W1 JSON (req/s):** 108,061
+  - **W4 SSR HTML (pages/s):** 14,983
+  - **W8a HTTP + KV (req/s):** 101,941
+- **Node.js v24 + Express 5:**
+  - **W1 JSON (req/s):** 69,927
+  - **W4 SSR HTML (pages/s):** 13,427
+  - **W8a HTTP + KV (req/s):** 93,446
+- **Python aiohttp:**
+  - **W1 JSON (req/s):** 82,291
+  - **W4 SSR HTML (pages/s):** 4,755
+  - **W8a HTTP + KV (req/s):** 77,806
+- **Python FastAPI + Uvicorn:**
+  - **W1 JSON (req/s):** 12,185
+  - **W4 SSR HTML (pages/s):** 2,344
+  - **W8a HTTP + KV (req/s):** 15,554
+- **Python Flask + Gunicorn:**
+  - **W1 JSON (req/s):** 2,325
+  - **W4 SSR HTML (pages/s):** 1,071
+  - **W8a HTTP + KV (req/s):** 3,541
+- **Python Django + Gunicorn:**
+  - **W1 JSON (req/s):** 2,179
+  - **W4 SSR HTML (pages/s):** 306
+  - **W8a HTTP + KV (req/s):** 2,952
+- **Ruby 3.4 + YJIT, Puma + Rack `*`:**
+  - **W1 JSON (req/s):** 39,112
+  - **W4 SSR HTML (pages/s):** 10,251
+  - **W8a HTTP + KV (req/s):** 41,963
+- **Ruby 3.4 + YJIT, Puma + Sinatra `*`:**
+  - **W1 JSON (req/s):** 15,876
+  - **W4 SSR HTML (pages/s):** 7,273
+  - **W8a HTTP + KV (req/s):** 20,889
 
 AlienWeb peaks at 4.86 MB (W1), 3.69 MB (W4) and 6.30 MB (W8a). On W1 its `p99` is 318.6 us vs. Rust's 402.9 us; on W4 its `p99` is 924.1 us vs. C 930.6 us and Rust 957.0 us.
 
 ### AlienWeb speedup (AlienWeb throughput / stack throughput)
 
-| Stack | W1 | W4 | W8a |
-| --- | ---: | ---: | ---: |
-| C `-O3` | 0.93x | **1.06x** | 0.82x |
-| Rust `-O3` | **1.01x** | 0.90x | 0.88x |
-| Bun 1.3.11 | **1.79x** | **3.52x** | **1.77x** |
-| Go 1.27 | **2.71x** | **13.5x** | **2.16x** |
-| Node.js v24 raw | **6.11x** | **5.53x** | **6.07x** |
-| Fastify 5 | **5.28x** | **5.34x** | **4.47x** |
-| Express 5 | **8.17x** | **5.96x** | **4.87x** |
-| Python aiohttp | **6.94x** | **16.8x** | **5.85x** |
-| Python FastAPI + Uvicorn | **46.9x** | **34.1x** | **29.3x** |
-| Python Flask + Gunicorn | **246x** | **74.7x** | **129x** |
-| Python Django + Gunicorn | **262x** | **261x** | **154x** |
-| Ruby Puma + Rack `*` | **14.6x** | **7.80x** | **10.8x** |
-| Ruby Puma + Sinatra `*` | **36.0x** | **11.0x** | **21.8x** |
+- **C `-O3`:**
+  - **W1:** 0.93x
+  - **W4:** **1.06x**
+  - **W8a:** 0.82x
+- **Rust `-O3`:**
+  - **W1:** **1.01x**
+  - **W4:** 0.90x
+  - **W8a:** 0.88x
+- **Bun 1.3.11:**
+  - **W1:** **1.79x**
+  - **W4:** **3.52x**
+  - **W8a:** **1.77x**
+- **Go 1.27:**
+  - **W1:** **2.71x**
+  - **W4:** **13.5x**
+  - **W8a:** **2.16x**
+- **Node.js v24 raw:**
+  - **W1:** **6.11x**
+  - **W4:** **5.53x**
+  - **W8a:** **6.07x**
+- **Fastify 5:**
+  - **W1:** **5.28x**
+  - **W4:** **5.34x**
+  - **W8a:** **4.47x**
+- **Express 5:**
+  - **W1:** **8.17x**
+  - **W4:** **5.96x**
+  - **W8a:** **4.87x**
+- **Python aiohttp:**
+  - **W1:** **6.94x**
+  - **W4:** **16.8x**
+  - **W8a:** **5.85x**
+- **Python FastAPI + Uvicorn:**
+  - **W1:** **46.9x**
+  - **W4:** **34.1x**
+  - **W8a:** **29.3x**
+- **Python Flask + Gunicorn:**
+  - **W1:** **246x**
+  - **W4:** **74.7x**
+  - **W8a:** **129x**
+- **Python Django + Gunicorn:**
+  - **W1:** **262x**
+  - **W4:** **261x**
+  - **W8a:** **154x**
+- **Ruby Puma + Rack `*`:**
+  - **W1:** **14.6x**
+  - **W4:** **7.80x**
+  - **W8a:** **10.8x**
+- **Ruby Puma + Sinatra `*`:**
+  - **W1:** **36.0x**
+  - **W4:** **11.0x**
+  - **W8a:** **21.8x**
 
 ### Notes and caveats
 
@@ -195,19 +311,80 @@ Optimizations behind this sweep (all general-purpose in `lib/`):
 
 Measured with `RUNS=3 ./bench/web/run_extended_bench.sh` on commit `944d1f30`. Ranges and "quiet" figures come from additional runs on a lightly loaded host, as noted.
 
-| Workload | Arm | Rate/s | `p50` (us) | `p99` (us) | Peak RSS | Speedup | Verified checksum |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **W2: TLS 1.3 + H2 JSON** | AlienWeb | **34,742** (quiet **41,687**) | **342** | **1,003** | **5.39 MB** | **1.28x** | `b20edaed5236ae10` |
-| | Go 1.27 | 27,107 (quiet 32,405) | 471 | 1,203 | 14.21 MB | 1.00x | `b20edaed5236ae10` |
-| **W2b: HTTP/3 + QUIC JSON** | AlienWeb `h3_server` | 13,610 to 15,359 | | | 8.5 to 9.2 MB | no Go arm | `b20edaed5236ae10` |
-| **W5: Live CDC, 1,000 subs (1:1)** | AlienWeb | 684,425 | 934 | **1,683** | 44.9 MB | 0.92x | `aa6c4cf9...6078` |
-| | Go 1.27 | **744,369** | | 3,064 | | 1.00x | same |
-| **W5: Live CDC, 5,000 subs (1:1)** | AlienWeb | **773,544** | | **7,834** | 160.5 MB | **1.02x** | `176c4e21...9e0d` |
-| | Go 1.27 | 760,033 | | 14,104 | **88.5 MB** | 1.00x | same |
-| **W6: AlienWeb + AlienDB MVCC** | AlienWeb | 85,611 (A/B 105,058 to 114,191) | | | **9.59 MB** | 0.92x | `604b54657b80246a` |
-| | Go 1.27 | **92,664** (A/B 106,758) | | | 13.79 MB | 1.00x | `604b54657b80246a` |
-| **W7: `wasm32-web` RPC** | Wasm `ALNR` + ACR server | **49,191** (peak 66,577) | | | **2.58 MB** (server) | **1.76x to 1.97x** | every answer verified |
-| | Node JSON + Node server | 27.9k to 30.9k | | | 81 to 85 MB (server) | 1.00x | every answer verified |
+- **W2: TLS 1.3 + H2 JSON:**
+  - **Arm:** AlienWeb
+  - **Rate/s:** **34,742** (quiet **41,687**)
+  - **`p50` (us):** **342**
+  - **`p99` (us):** **1,003**
+  - **Peak RSS:** **5.39 MB**
+  - **Speedup:** **1.28x**
+  - **Verified checksum:** `b20edaed5236ae10`
+- **W2: TLS 1.3 + H2 JSON:**
+  - **Arm:** Go 1.27
+  - **Rate/s:** 27,107 (quiet 32,405)
+  - **`p50` (us):** 471
+  - **`p99` (us):** 1,203
+  - **Peak RSS:** 14.21 MB
+  - **Speedup:** 1.00x
+  - **Verified checksum:** `b20edaed5236ae10`
+- **W2b: HTTP/3 + QUIC JSON:**
+  - **Arm:** AlienWeb `h3_server`
+  - **Rate/s:** 13,610 to 15,359
+  - **Peak RSS:** 8.5 to 9.2 MB
+  - **Speedup:** no Go arm
+  - **Verified checksum:** `b20edaed5236ae10`
+- **W5: Live CDC, 1,000 subs (1:1):**
+  - **Arm:** AlienWeb
+  - **Rate/s:** 684,425
+  - **`p50` (us):** 934
+  - **`p99` (us):** **1,683**
+  - **Peak RSS:** 44.9 MB
+  - **Speedup:** 0.92x
+  - **Verified checksum:** `aa6c4cf9...6078`
+- **W5: Live CDC, 1,000 subs (1:1):**
+  - **Arm:** Go 1.27
+  - **Rate/s:** **744,369**
+  - **`p99` (us):** 3,064
+  - **Speedup:** 1.00x
+  - **Verified checksum:** same
+- **W5: Live CDC, 5,000 subs (1:1):**
+  - **Arm:** AlienWeb
+  - **Rate/s:** **773,544**
+  - **`p99` (us):** **7,834**
+  - **Peak RSS:** 160.5 MB
+  - **Speedup:** **1.02x**
+  - **Verified checksum:** `176c4e21...9e0d`
+- **W5: Live CDC, 5,000 subs (1:1):**
+  - **Arm:** Go 1.27
+  - **Rate/s:** 760,033
+  - **`p99` (us):** 14,104
+  - **Peak RSS:** **88.5 MB**
+  - **Speedup:** 1.00x
+  - **Verified checksum:** same
+- **W6: AlienWeb + AlienDB MVCC:**
+  - **Arm:** AlienWeb
+  - **Rate/s:** 85,611 (A/B 105,058 to 114,191)
+  - **Peak RSS:** **9.59 MB**
+  - **Speedup:** 0.92x
+  - **Verified checksum:** `604b54657b80246a`
+- **W6: AlienWeb + AlienDB MVCC:**
+  - **Arm:** Go 1.27
+  - **Rate/s:** **92,664** (A/B 106,758)
+  - **Peak RSS:** 13.79 MB
+  - **Speedup:** 1.00x
+  - **Verified checksum:** `604b54657b80246a`
+- **W7: `wasm32-web` RPC:**
+  - **Arm:** Wasm `ALNR` + ACR server
+  - **Rate/s:** **49,191** (peak 66,577)
+  - **Peak RSS:** **2.58 MB** (server)
+  - **Speedup:** **1.76x to 1.97x**
+  - **Verified checksum:** every answer verified
+- **W7: `wasm32-web` RPC:**
+  - **Arm:** Node JSON + Node server
+  - **Rate/s:** 27.9k to 30.9k
+  - **Peak RSS:** 81 to 85 MB (server)
+  - **Speedup:** 1.00x
+  - **Verified checksum:** every answer verified
 
 W2, W5 and W6 rates are requests or deliveries per second and the speedup is relative to Go. W7 is relative to the matched keep-alive Node JSON arm. W2b uses the same workload and checksum as W2; it has no Go arm because no QUIC library is vendored. Full W5 checksums: 1,000 subscribers `aa6c4cf938acf7d9055661a8ca504781dcfb78cf00f730609e43c7825a4d6078`, 5,000 subscribers `176c4e2198879760b77e7eca1dd9fa3b19f0350f427a99d0bc45e8c596869e0d`.
 

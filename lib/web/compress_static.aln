@@ -1,12 +1,13 @@
 ;;; Startup verification and exact byte validators for pre-compressed static variants.
 (module web.compress_static
-  (export static-bundle-add-precompressed)
+  (export static-bundle-add-precompressed static-bundle-add-precompressed-br)
   (import result :as res)
   (import web.static_bundle :as sb)
   (import web.http_cond :as hc)
   (import web.conditional :as cnd)
   (import deflate :as df)
   (import zstd :as zstd)
+  (import brotli :as br)
 
   ;; Keep only verified savings for a coding; a skipped variant must not leave old bytes behind.
   (def- register-smaller ((b sb/StaticBundle) (path str) (identity str) (coding hc/Coding) (bytes str))
@@ -39,4 +40,17 @@
             ((or (fx< gzip-level 1) (fx> gzip-level 9)) (res/Err "static-bundle: gzip level must be 1..9"))
             (t (match (verify-gzip b url-path identity gzip-level)
                  ((res/Ok updated) (verify-zstd updated url-path identity zst))
-                 ((res/Err msg) (res/Err msg))))))))
+                 ((res/Err msg) (res/Err msg)))))))
+
+  ;; Verify offline Brotli bytes against the in-memory identity before registering a strong-tagged br variant.
+  (def static-bundle-add-precompressed-br ((b sb/StaticBundle) (url-path str) (bytes str) (d br/BrotliDict))
+    -> (res/Result sb/StaticBundle str)
+    (let ((identity (get (sb/staticbundle-contents b) url-path)))
+      (if (null identity)
+        (res/Err "static-bundle: pre-compressed br variant requires in-memory identity bytes")
+        (match (br/brotli-decompress-limits d bytes (len identity) 16777216)
+          ((br/BrotliOk out)
+           (if (equal out identity)
+             (register-smaller b url-path identity (hc/CodingBr) bytes)
+             (res/Err "static-bundle: br variant does not match identity")))
+          (_ (res/Err "static-bundle: invalid br variant")))))))

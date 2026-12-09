@@ -263,7 +263,7 @@ def xa_rec_tparam_p(low, tpctx):
         (
             True
             if ((not (nth(2, tpctx) is None)) and (not (xa_sb_has_p(low, nth(2, tpctx)) is None)))
-            else (xa_all_tparams_has_p(low, nth(0, tpctx), nth(1, tpctx)) if al_truthy(nth(3, tpctx)) else None)
+            else (xa_all_tparams_type_p(low, nth(0, tpctx), nth(1, tpctx)) if al_truthy(nth(3, tpctx)) else None)
         )
         if (not (tpctx is None))
         else None
@@ -1411,7 +1411,11 @@ def xa_rec_cw_bi_frame(bn, args, argc):
     elif (al_equal(bn, "map") and (not al_eq(xa_rec_cw_lit_keys(args, None), sym("bad")))):
         return [sym("rlit"), xa_rec_cw_lit_keys(args, None)]
     else:
-        return [sym("bi"), bn, argc]
+        vf = xa_vlin_sv_cw_frame(bn, args, argc)
+        if (vf is None):
+            return [sym("bi"), bn, argc]
+        else:
+            return vf
 
 # Keys of a `(map ':k1 v1 ...)` literal's argument ASTs in order, or `'bad` unless every key is a quoted keyword and
 # the arguments pair up.
@@ -1494,7 +1498,9 @@ def xa_rec_cw_get_kind(k, bn, ks, ctx):
 # Run one closed-world record frame (`rput`, `rget`, `rlit`) over kind stack `vs`, returning `(new-stack . ctx)` (the
 # context's field-table memo slot 9 is filled for the record a `put`/`get` reads).
 def xa_rec_cw_step(fr, vs, ctx):
-    if al_eq(head(fr), sym("rlit")):
+    if al_eq(head(fr), sym("vop")):
+        return xa_vlin_sv_cw_step(fr, vs, ctx)
+    elif al_eq(head(fr), sym("rlit")):
         pr = xa_air_l_cw_take(vs, al_wrap((2 * xa_list_len(nth(1, fr)))), None)
         return cons(cons(xa_rec_cw_lit_kind(nth(1, fr), head(pr), None), tail(pr)), ctx)
     else:

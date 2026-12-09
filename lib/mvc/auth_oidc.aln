@@ -1,0 +1,259 @@
+;;; lib/mvc/auth_oidc.aln -- Wave 8 Track D pure OIDC Authorization Code + PKCE (S256) flow core (mvc.auth_oidc)
+;;; 100% pure (--caps none --strict-types, --target wasm32). Provider boot validation (per-provider redirect URIs,
+;;; pinned https token and JWKS endpoints), the sealed v3 flow blob (intent login or link), start URLs and callback
+;;; validation through web.oidc (D18), the token request body and client authentication, ID token verification over
+;;; a pinned algorithm list, email claims re-parsed with json/parse-unique (email_verified counts only when
+;;; json-true-p holds), the linking decision table, the tenant-host allowlist and JWKS kid lookups. OIDC is never a
+;;; step-up factor in v1. The ACR shell (mvc.auth_flows) owns the HTTP client, the JWKS cache and every write.
+
+(module mvc.auth_oidc
+  (export
+    ClientAuth ClientSecretBasic ClientSecretPost ClientPublic
+    OidcProvider make-oidcprovider oidcprovider-id oidcprovider-disc oidcprovider-client oidcprovider-client-auth
+    oidcprovider-allowed-algs oidcprovider-email-authority
+    oidc-provider-id-ok-p oidc-provider-error oidc-find-provider
+    OidcFlow make-oidcflow oidcflow-intent oidcflow-uid oidcflow-epoch oidcflow-stepup-pk oidcflow-stepup-rv
+    oidcflow-stepup-tag oidcflow-state oidcflow-nonce oidcflow-verifier oidcflow-provider oidcflow-return-to
+    oidc-flow-encode oidc-flow-decode oidc-start-url oidc-callback-check oidc-token-request oidc-token-id-token
+    oidc-verify-claims oidc-email-claims OidcLink LnLogin LnLinkSession LnTryEmail LnCreate LnRefuse oidc-link-decision
+    oidc-email-authoritative-p oidc-host-tenant oidc-token-kid oidc-jwks-has-kid oidc-jwks-usable-p oidc-basic-auth)
+
+  (import result :as res)
+  (import crypto :as crypto)
+  (import json :as json)
+  (import uri :as uri)
+  (import web.oidc :as oidc)
+  (import web.webhook_core :as whc)
+  (import webauth :as webauth)
+  (import mvc.auth_core :as ac)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Providers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Token endpoint client authentication.
+  (data ClientAuth (ClientSecretBasic (secret str)) (ClientSecretPost (secret str)) (ClientPublic))
+
+  ;; One configured provider: id ^[a-z0-9_]{1,16}$, discovery, client registration, client authentication, the pinned
+  ;; ID token algorithms and the optional email-authority hook (tenant, iss, email) -> bool.
+  (struct OidcProvider (id str) (disc oidc/OidcDiscovery) (client oidc/OidcClientCfg) (client-auth ClientAuth)
+    (allowed-algs (list str)) (email-authority (? (fn (str str str) bool !pure))))
+
+  ;; True iff s matches ^[a-z0-9_]{1,16}$.
+  (def oidc-provider-id-ok-p ((s str)) -> bool
+    (and (fx>= (len s) 1) (fx<= (len s) 16) (id-bytes-p s 0)))
+
+  ;; True iff s[i..] is [a-z0-9_].
+  (def- id-bytes-p ((s str) (i i64)) -> bool
+    (or (fx>= i (len s))
+        (let ((b (byte s i))) (and (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 95)) (id-bytes-p s (fx+ i 1))))))
+
+  ;; True iff url passes the SSRF URL policy (https on the allowed ports, loopback http only under the test flag).
+  (def- endpoint-ok-p ((pol whc/SsrfPolicy) (url str)) -> bool
+    (match (whc/webhook-validate-url pol url) ((res/Ok _) t) ((res/Err _) nil)))
+
+  ;; True iff alg is one of the asymmetric JWKS signing algorithms accepted by web.oidc (never "none" or HMAC).
+  (def- asymmetric-alg-p ((alg str)) -> bool
+    (or (equal alg "RS256") (equal alg "RS384") (equal alg "RS512") (equal alg "PS256") (equal alg "PS384")
+        (equal alg "PS512") (equal alg "ES256") (equal alg "ES384") (equal alg "ES512") (equal alg "EdDSA")))
+
+  ;; True iff every algorithm in algs is an approved asymmetric JWKS algorithm.
+  (def- algs-ok-p ((algs (list str))) -> bool
+    (or (null algs) (and (asymmetric-alg-p (car algs)) (algs-ok-p (cdr algs)))))
+
+  ;; Boot validation of one provider (nil when acceptable): id, exact per-provider redirect_uri, endpoints, algs.
+  (def oidc-provider-error ((p OidcProvider) (origin str) (pol whc/SsrfPolicy)) -> (? str)
+    (let ((d (oidcprovider-disc p)) (id (oidcprovider-id p)) (algs (oidcprovider-allowed-algs p)))
+      (cond
+        ((not (oidc-provider-id-ok-p id)) "oidc: provider id must match ^[a-z0-9_]{1,16}$")
+        ((not (equal (oidc/oidcclientcfg-redirect-uri (oidcprovider-client p)) (cat origin "/auth/oidc/" id "/callback")))
+         "oidc: redirect_uri must be <origin>/auth/oidc/<id>/callback")
+        ((not (endpoint-ok-p pol (oidc/oidcdiscovery-authorization-endpoint d)))
+         "oidc: authorization_endpoint refused by the SSRF policy")
+        ((not (endpoint-ok-p pol (oidc/oidcdiscovery-token-endpoint d))) "oidc: token_endpoint refused by the SSRF policy")
+        ((not (endpoint-ok-p pol (oidc/oidcdiscovery-jwks-uri d))) "oidc: jwks_uri refused by the SSRF policy")
+        ((null algs) "oidc: allowed-algs must be non-empty")
+        ((not (algs-ok-p algs)) "oidc: allowed-algs must contain only asymmetric JWKS algorithms")
+        (t nil))))
+
+  ;; Provider with id, or nil.
+  (def oidc-find-provider ((ps (list OidcProvider)) (id str)) -> (? OidcProvider)
+    (cond ((null ps) nil) ((equal (oidcprovider-id (car ps)) id) (car ps)) (t (oidc-find-provider (cdr ps) id))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Sealed flow blob (v3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Flow state sealed into the oidc:<id> challenge row: intent ('login or 'link), the session's uid and epoch, the
+  ;; observed stepup-ok incarnation (link only, zero for login), state, nonce, PKCE verifier, provider, return-to.
+  (struct OidcFlow (intent sym) (uid i64) (epoch i64) (stepup-pk i64) (stepup-rv i64) (stepup-tag str) (state str)
+    (nonce str) (verifier str) (provider str) (return-to str))
+
+  ;; Byte encoding of a flow (version 3).
+  (def oidc-flow-encode ((f OidcFlow)) -> str
+    (cat (ac/u8be 3) (ac/u8be (if (eq (oidcflow-intent f) 'link) 2 1)) (ac/u64be (oidcflow-uid f)) (ac/u64be (oidcflow-epoch f))
+         (ac/u64be (oidcflow-stepup-pk f)) (ac/u64be (oidcflow-stepup-rv f)) (ac/lp16 (oidcflow-stepup-tag f))
+         (ac/lp16 (oidcflow-state f)) (ac/lp16 (oidcflow-nonce f)) (ac/lp16 (oidcflow-verifier f))
+         (ac/lp16 (oidcflow-provider f)) (ac/lp16 (oidcflow-return-to f))))
+
+  ;; Read n consecutive u16be-prefixed fields from off, or nil.
+  (def- fields ((s str) (off i64) (n i64) (acc (list str))) -> (? (pair (list str) i64))
+    (if (fx<= n 0) (cons (reverse acc) off)
+      (let ((x (ac/lp-read s off))) (if (null x) nil (fields s (cdr x) (fx- n 1) (cons (car x) acc))))))
+
+  ;; Decode a flow blob, or nil when malformed or not version 3.
+  (def oidc-flow-decode ((s str)) -> (? OidcFlow)
+    (if (or (fx< (len s) 34) (not (fx= (byte s 0) 3)) (not (or (fx= (byte s 1) 1) (fx= (byte s 1) 2)))) nil
+      (let ((fs (fields s 34 6 nil)))
+        (if (or (null fs) (not (fx= (cdr fs) (len s)))) nil
+          (let ((v (car fs)))
+            (make-oidcflow (if (fx= (byte s 1) 2) 'link 'login) (ac/u64be-at s 2) (ac/u64be-at s 10) (ac/u64be-at s 18)
+              (ac/u64be-at s 26) (nth 0 v) (nth 1 v) (nth 2 v) (nth 3 v) (nth 4 v) (nth 5 v)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Start, callback and token exchange (D18)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Authorization URL for the flow (S256 challenge computed by web.oidc, reuse of the three values refused).
+  (def oidc-start-url ((p OidcProvider) (f OidcFlow)) -> (res/Result str str)
+    (oidc/oidc-build-auth-url (oidcprovider-client p) (oidcprovider-disc p) (oidcflow-state f) (oidcflow-nonce f)
+      (oidcflow-verifier f)))
+
+  ;; Validate a callback against the sealed state (constant time), provider errors and RFC 9207 iss; a present iss must
+  ;; equal the provider's issuer. Returns the authorization code.
+  (def oidc-callback-check ((p OidcProvider) (raw-query str) (f OidcFlow)) -> (res/Result str str)
+    (match (oidc/oidc-validate-callback-disc raw-query (oidcflow-state f) (oidcprovider-disc p))
+      ((res/Err e) (res/Err e))
+      ((res/Ok cb)
+       (let ((iss (oidc/oidccallback-iss cb)))
+         (if (and (not (null iss)) (not (equal iss (oidc/oidcdiscovery-issuer (oidcprovider-disc p)))))
+           (res/Err "oidc: iss mismatch")
+           (res/Ok (oidc/oidccallback-code cb)))))))
+
+  ;; Standard base64 alphabet byte for a 6-bit value.
+  (def- b64-char ((v i64)) -> str
+    (bytes-byte (byte "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" (fxand v 63))))
+
+  ;; Padded standard base64 of s[i..] (the RFC 7617 Basic credentials encoding; not a cryptographic operation).
+  (def- b64-loop ((s str) (i i64) (acc (list str))) -> str
+    (let ((n (fx- (len s) i)))
+      (if (fx<= n 0) (bytes-concat (reverse acc))
+        (let* ((b0 (byte s i)) (b1 (if (fx> n 1) (byte s (fx+ i 1)) 0)) (b2 (if (fx> n 2) (byte s (fx+ i 2)) 0))
+               (w (fxor (fxshl b0 16) (fxor (fxshl b1 8) b2))))
+          (b64-loop s (fx+ i 3)
+            (cons (cat (b64-char (fxshr w 18)) (b64-char (fxshr w 12)) (if (fx> n 1) (b64-char (fxshr w 6)) "=")
+                       (if (fx> n 2) (b64-char w) "=")) acc))))))
+
+  ;; Authorization header value for ClientSecretBasic: both parts percent-encoded first (RFC 6749 section 2.3.1).
+  (def oidc-basic-auth ((id str) (secret str)) -> (res/Result str str)
+    (match (uri/uri-encode-component id)
+      ((res/Err e) (res/Err e))
+      ((res/Ok a) (match (uri/uri-encode-component secret)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok b) (res/Ok (cat "Basic " (b64-loop (cat a ":" b) 0 nil))))))))
+
+  ;; Token request (headers . form body) with the client authentication; cred-scope is set by the caller whenever
+  ;; the body carries a client secret.
+  (def oidc-token-request ((p OidcProvider) (code str) (verifier str)) -> (res/Result (pair (list (pair str str)) str) str)
+    (let* ((c (oidcprovider-client p)) (cid (oidc/oidcclientcfg-client-id c))
+           (base (list (cons "grant_type" "authorization_code") (cons "code" code)
+                       (cons "redirect_uri" (oidc/oidcclientcfg-redirect-uri c)) (cons "code_verifier" verifier)))
+           (ct (cons "content-type" "application/x-www-form-urlencoded")))
+      (match (oidcprovider-client-auth p)
+        ((ClientSecretBasic s)
+         (match (oidc-basic-auth cid s)
+           ((res/Err e) (res/Err e))
+           ((res/Ok h) (form-body (list ct (cons "authorization" h)) base))))
+        ((ClientSecretPost s) (form-body (list ct) (append base (list (cons "client_id" cid) (cons "client_secret" s)))))
+        ((ClientPublic) (form-body (list ct) (append base (list (cons "client_id" cid))))))))
+
+  ;; Form-encode the body pairs.
+  (def- form-body ((hs (list (pair str str))) (kvs (list (pair str str)))) -> (res/Result (pair (list (pair str str)) str) str)
+    (match (uri/uri-query-encode kvs 'form)
+      ((res/Err e) (res/Err e))
+      ((res/Ok b) (res/Ok (cons hs b)))))
+
+  ;; The ID token of a token endpoint response.
+  (def oidc-token-id-token ((body str)) -> (res/Result str str)
+    (match (oidc/oidc-parse-token-response body)
+      ((res/Err e) (res/Err e))
+      ((res/Ok tr) (res/Ok (oidc/oidctokenresp-id-token tr)))))
+
+  ;; Verify the ID token (exact iss, aud, nonce, exp, iat window, pinned algorithms) against a JWKS document.
+  (def oidc-verify-claims ((p OidcProvider) (id-token str) (jwks str) (nonce str) (now-unix i64))
+      -> (res/Result oidc/OidcIdTokenClaims str)
+    (oidc/oidc-verify-id-token-jwks-json id-token jwks (oidcprovider-allowed-algs p)
+      (oidc/oidc-verify-cfg (oidcprovider-disc p) (oidcprovider-client p) nonce now-unix)))
+
+  ;; Erase the declared type of a raw JSON node already narrowed by a runtime predicate.
+  (def- (erase a b) ((x a)) -> b
+    (let ((k 1)) (vec-ref (vec 0 x) k)))
+
+  ;; (email . verified) re-parsed from raw-json; verified only for the JSON literal true, never a string or Alien t.
+  (def oidc-email-claims ((c oidc/OidcIdTokenClaims)) -> (pair (? str) bool)
+    (let ((parsed (json/parse-unique (oidc/oidcidtokenclaims-raw-json c))))
+      (if (or (not (car parsed)) (not (mapp (cdr parsed)))) (cons nil nil)
+        (let* ((obj (cdr parsed)) (e (get obj "email")))
+          (cons (if (stringp e) (erase e) nil) (json/json-true-p (get obj "email_verified")))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Linking decisions, tenant hosts and JWKS kids
+  ;; ---------------------------------------------------------------------------
+
+  ;; Linking outcome: log into an identity's uid, link to the session, try the email owner (then create), create
+  ;; through the app hook, or refuse with an HTTP status.
+  (data OidcLink (LnLogin (uid i64)) (LnLinkSession (uid i64)) (LnTryEmail) (LnCreate) (LnRefuse (status i64)))
+
+  ;; The decision table: login requires an anonymous session (409 when authenticated); login + identity logs in; link
+  ;; links to the session (409 for another uid's identity); login without identity tries the email owner only for an
+  ;; authoritative issuer, a verified email and an allowlisted tenant, and otherwise asks create-account.
+  (def oidc-link-decision ((intent sym) (identity-uid (? i64)) (session-uid i64) (authoritative bool) (verified bool)
+                           (tenant-ok bool) (has-email bool)) -> OidcLink
+    (cond
+      ((eq intent 'link)
+       (cond ((fx<= session-uid 0) (LnRefuse 403))
+             ((null identity-uid) (LnLinkSession session-uid))
+             ((fx= identity-uid session-uid) (LnLogin session-uid))
+             (t (LnRefuse 409))))
+      ((fx> session-uid 0) (LnRefuse 409))
+      ((not (null identity-uid)) (LnLogin identity-uid))
+      ((and authoritative verified tenant-ok has-email) (LnTryEmail))
+      (t (LnCreate))))
+
+  ;; True iff the provider has an email-authority hook and it holds for (tenant, iss, email).
+  (def oidc-email-authoritative-p ((p OidcProvider) (tenant str) (iss str) (email str)) -> bool
+    (let ((h (oidcprovider-email-authority p))) (and (not (null h)) (funcall h tenant iss email))))
+
+  ;; Tenant of an allowlisted host, or nil.
+  (def oidc-host-tenant ((hosts (list (pair str str))) (host str)) -> (? str)
+    (cond ((null hosts) nil) ((equal (car (car hosts)) host) (cdr (car hosts))) (t (oidc-host-tenant (cdr hosts) host))))
+
+  ;; kid of a compact JWS header, or nil.
+  (def oidc-token-kid ((token str)) -> (? str)
+    (let ((dot (bytes-find-byte token 0 46)))
+      (if (or (fx< dot 1) (fx> dot 4096)) nil
+        (match (crypto/base64url-nopad-decode (sub token 0 dot))
+          ((res/Err _) nil)
+          ((res/Ok h)
+           (let ((parsed (json/parse-unique h)))
+             (if (and (car parsed) (mapp (cdr parsed)))
+               (let ((k (get (cdr parsed) "kid"))) (if (stringp k) (erase k) nil))
+               nil)))))))
+
+  ;; True iff a JWKS document lists a key with this kid.
+  (def oidc-jwks-has-kid ((jwks str) (kid str)) -> bool
+    (let ((parsed (json/parse-unique jwks)))
+      (and (car parsed) (mapp (cdr parsed))
+           (let ((ks (get (cdr parsed) "keys"))) (and (vecp ks) (kid-loop (erase ks) 0 kid))))))
+
+  ;; True iff a fetched JWKS body parses (with the same strict RFC 7517 parser the ID token check uses) to at least
+  ;; one usable signing key, so a 200 error page or truncated document never replaces the last good one.
+  (def oidc-jwks-usable-p ((doc str)) -> bool
+    (match (webauth/jwks-parse doc) ((res/Ok ks) (fx>= (webauth/jwks-key-count ks) 1)) ((res/Err _) nil)))
+
+  ;; True iff some key object of ks from i carries an explicit string kid equal to kid.
+  (def- (kid-loop v) ((ks (vec v)) (i i64) (kid str)) -> bool
+    (and (fx< i (len ks))
+         (or (let ((k (at ks i)))
+               (and (mapp k) (let ((kv (get k "kid"))) (and (stringp kv) (equal (erase kv) kid)))))
+             (kid-loop ks (fx+ i 1) kid)))))

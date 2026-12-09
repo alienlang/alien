@@ -1,0 +1,148 @@
+;;; tests/ml_mobile/rt_ffi_e2e.aln -- Native Alien FFI executable verifying lib/ml_mobile/rt.aln
+;;; against libampk.a (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 7.10 and Section 10.2).
+;;; Exercises exact 64-bit XXH64 logits hash parity with C, atomic chunked rt-prefill, unboxed
+;;; rt-decode-bits/rt-sample-bits, rt-reset(keep_pos), GPT-2 byte-level rt-token-bytes,
+;;; 64->32 truncation guards, invalid/stale ABA handle rejection, and pointer-free rt-last-error.
+;;; Compiled natively by tests/ml_mobile/test_packer_rt.aln.
+
+(import ml_mobile.rt :as rt)
+
+;; Hex digit for 0..15.
+(def- hx ((n i64)) -> str (sub "0123456789abcdef" n (fx+ n 1)))
+
+;; Format unsigned 32-bit integer as 8 lowercase hex chars.
+(def- hex8 ((u i64) (sh i64) (acc (list str))) -> str
+  (if (fx< sh 0)
+    (bytes-concat (reverse acc))
+    (hex8 u (fx- sh 4) (cons (hx (fxand (fxshr u sh) 15)) acc))))
+
+;; Build prompt tokens matching runtime_harness.c: (i * 17 + 3) % vocab for i in [lo, hi).
+(def- make-prompt ((i i64) (hi i64) (vocab i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i hi)
+    (reverse acc)
+    (make-prompt (fx+ i 1) hi vocab (cons (fxmod (fx+ (fx* i 17) 3) vocab) acc))))
+
+;; Gather all vocab logit IEEE-754 f32 words into little-endian bytes for XXH64 parity with C.
+(def- gather-logits ((h i64) (i i64) (v i64) (acc (list str))) -> (? str) !ffi
+  (if (fx>= i v)
+    (bytes-concat (reverse acc))
+    (let ((b (rt/rt-logit-bits h i)))
+      (if (fx< b 0) nil (gather-logits h (fx+ i 1) v (cons (bytes-u32 b) acc))))))
+
+;; Compute 16-hex-digit XXH64 of the active logits matching runtime_harness.c hash_f32_bits.
+(def- logits-xxh64-hex ((h i64) (v i64)) -> (? str) !ffi
+  (let ((bs (gather-logits h 0 v nil)))
+    (if (null bs)
+      nil
+      (let* ((d (bytes-xxh64 bs 0 (len bs) 0))
+             (lo (mod d 4294967296))
+             (hi (/ (- d lo) 4294967296)))
+        (cat (hex8 hi 28 nil) (hex8 lo 28 nil))))))
+
+;; Negative & bounds-check tests before/after main run; returns 0 on pass or 1 on fail.
+(def- run-negatives ((path str)) -> i64 (!io !ffi)
+  (let* ((bad-o (rt/rt-open "/nonexistent/ampk/missing.ampk" 0 0 1 268435456 t))
+         (e1 (rt/rt-last-error))
+         (neg-ceil (rt/rt-open path 0 0 1 -1 t))
+         (bad-c0 (rt/rt-close 0))
+         (bad-c-hi (rt/rt-close 4294967297))
+         (bad-a0 (rt/rt-append 0 1))
+         (bad-l0 (rt/rt-logit-bits 0 0)))
+    (cond
+      ((or (fx>= bad-o 0) (fx= (car e1) 0) (fx= (len (cdr e1)) 0))
+       (print-err "[FAIL] rt-ffi-e2e bad path did not set rt-last-error") 1)
+      ((fx>= neg-ceil 0)
+       (print-err "[FAIL] rt-ffi-e2e negative ceiling accepted") 1)
+      ((or (fx>= bad-c0 0) (fx>= bad-c-hi 0) (fx>= bad-a0 0) (fx>= bad-l0 0))
+       (print-err "[FAIL] rt-ffi-e2e invalid/truncated handle accepted") 1)
+      (t 0))))
+
+;; Run decode & reset + ABA stale-handle checks on open handle `h`.
+(def- run-e2e ((path str) (h i64)) -> i64 (!io !ffi)
+  (let* ((empty-pre (rt/rt-prefill h nil))
+         (bad-pre (rt/rt-prefill h (list 3 999999)))
+         (v-after-bad (rt/rt-vocab h))
+         (hi-app (rt/rt-append h 4294967296))
+         (hi-res (rt/rt-reset h 4294967296)))
+    (cond
+      ((or (fx>= empty-pre 0) (fx>= bad-pre 0) (not (fx= v-after-bad 0)))
+       (print-err "[FAIL] rt-ffi-e2e atomic prefill violated") 1)
+      ((or (fx>= hi-app 0) (fx>= hi-res 0))
+       (print-err "[FAIL] rt-ffi-e2e 64->32 arg truncation accepted") 1)
+      (t (let* ((r0 (rt/rt-prefill h (make-prompt 0 68 256 nil)))
+                (v (rt/rt-vocab h))
+                (hpre (if (and (fx= r0 0) (fx> v 0)) (logits-xxh64-hex h v) nil))
+                (oob-l (rt/rt-logit-bits h v))
+                ;; Test partial reset(60) + prefill(8) matches full prefill(68) hash bit-for-bit.
+                (rr60 (rt/rt-reset h 60))
+                (v-nol (rt/rt-vocab h))
+                (rp8 (rt/rt-prefill h (make-prompt 60 68 256 nil)))
+                (hres (if (and (fx= rr60 0) (fx= v-nol 0) (fx= rp8 0)) (logits-xxh64-hex h v) nil))
+                ;; Compare rt-sample (f64) with rt-sample-bits (unboxed f32 bits) on exact binary32 values:
+                ;; 0.75=0x3f400000, 0.875=0x3f600000, 0.0625=0x3d800000, 1.25=0x3fa00000.
+                (sb-exact (rt/rt-sample-bits h 1061158912 40 1063256064 1031798784 1067450368 7 0))
+                (sf-exact (rt/rt-sample h 0.75 40 0.875 0.0625 1.25 7 0))
+                ;; Match runtime_harness.c cmd_e2e sampling params: {0.7, 40, 0.9, 0.05, 1.15, 0x123456789ABCDEF0}.
+                (d0 (rt/rt-decode h 0.7 40 0.9 0.05 1.15 2596069104 305419896))
+                (d1 (rt/rt-decode h 0.7 40 0.9 0.05 1.15 2596069104 305419896))
+                (d2 (rt/rt-decode h 0.7 40 0.9 0.05 1.15 2596069104 305419896))
+                (hafter (if (and (fx>= d0 0) (fx>= d1 0) (fx>= d2 0)) (logits-xxh64-hex h v) nil))
+                ;; Verify GPT-2 unmapped space token (id 32 == " "), special token (id 257 == "<|eot_id|>"),
+                ;; Alien bounds guard (-1 -> nil), and C vocab bounds guard (999999 -> nil + rt-last-error != 0).
+                (t-sp (rt/rt-token-bytes h 32))
+                (t-eot (rt/rt-token-bytes h 257))
+                (t-neg (rt/rt-token-bytes h -1))
+                (t-oob (rt/rt-token-bytes h 999999))
+                (e-tok (rt/rt-last-error))
+                ;; Verify rt-tokenize (empty string -> (t . nil), specials ON/OFF, interior NUL -> (nil . nil)).
+                (tk-emp (rt/rt-tokenize h "" nil))
+                (tk-sp (rt/rt-tokenize h "<|eot_id|> hi" t))
+                (tk-lit (rt/rt-tokenize h "<|eot_id|>" nil))
+                (tk-nul (rt/rt-tokenize h (cat "a" (bytes-byte 0)) nil))
+                (c1 (rt/rt-close h))
+                ;; ABA stale-handle test: reopen -> new generation handle; stale `h` must fail append & close!
+                (h2 (rt/rt-open path 0 0 2 268435456 t))
+                (aba-a (rt/rt-append h 1))
+                (aba-c (rt/rt-close h))
+                (h2-a (rt/rt-append h2 1))
+                (c2 (rt/rt-close h2)))
+           (cond
+             ((or (null hpre) (null hres) (not (equal hpre hres)))
+              (print-err "[FAIL] rt-ffi-e2e prefill vs reset(60)+prefill(8) hash mismatch") 1)
+             ((fx>= oob-l 0)
+              (print-err "[FAIL] rt-ffi-e2e OOB logit-bits did not return < 0") 1)
+             ((or (fx< sb-exact 0) (not (fx= sb-exact sf-exact)))
+              (print-err "[FAIL] rt-ffi-e2e sample-bits != sample") 1)
+             ((null hafter)
+              (print-err "[FAIL] rt-ffi-e2e decode failed") 1)
+             ((or (not (equal t-sp " ")) (not (equal t-eot "<|eot_id|>"))
+                  (not (null t-neg)) (not (null t-oob)) (fx= (car e-tok) 0))
+              (print-err "[FAIL] rt-ffi-e2e token-bytes GPT-2/special/error check failed") 1)
+             ((or (not (car tk-emp)) (not (null (cdr tk-emp)))
+                  (not (car tk-sp)) (not (equal (cdr tk-sp) (list 257 32 104 105)))
+                  (not (car tk-lit)) (not (equal (cdr tk-lit) (list 60 124 101 111 116 95 105 100 124 62)))
+                  (car tk-nul))
+              (print-err "[FAIL] rt-ffi-e2e rt-tokenize empty/special/literal/nul check failed") 1)
+             ((or (not (fx= c1 0)) (fx<= h2 0) (fx= h2 h) (fx>= aba-a 0) (fx>= aba-c 0)
+                  (not (fx= h2-a 0)) (not (fx= c2 0)))
+              (print-err "[FAIL] rt-ffi-e2e ABA stale-handle check failed") 1)
+             (t (print (cat "[PASS] rt-ffi-e2e handle=" (cat (str h)
+                            (cat " hash=" (cat hpre
+                            (cat " dec=" (cat (str d0) (cat "," (cat (str d1) (cat "," (cat (str d2)
+                            (cat " after=" hafter))))))))))))
+                0)))))))
+
+;; Entry point: argv[1] = path to .ampk file.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((args (sys-argv)))
+    (if (fx< (len args) 2)
+      (progn (print-err "usage: rt_ffi_e2e <model.ampk>") 2)
+      (let* ((path (cadr args))
+             (fn (run-negatives path)))
+        (if (not (fx= fn 0))
+          1
+          (let ((h (rt/rt-open path 0 0 2 268435456 t)))
+            (if (fx<= h 0)
+              (let ((e (rt/rt-last-error)))
+                (print-err (cat "[FAIL] rt-ffi-e2e open: " (cat (str (car e)) (cat " " (cdr e))))) 1)
+              (run-e2e path h))))))))

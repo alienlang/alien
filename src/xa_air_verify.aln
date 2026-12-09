@@ -520,7 +520,7 @@
                          (xa-air-v-push-err ep fn-name blk-name src "l.tc.load must have 1 dst")))
                    (e2 (if (pairp dsts)
                          (let* ((dty (xa-air-v-dst-type (car dsts)))
-                                (ea (if (or (null mty) (xa-air-type-eq-p dty mty))
+                                (ea (if (and (not (xa-air-v-type-is-p dty "ptr")) (or (null mty) (xa-air-type-eq-p dty mty)))
                                       e1
                                       (xa-air-v-push-err e1 fn-name blk-name src "l.tc.load dst type mismatches imm-type"))))
                            (if (and scanned-p (null (xa-air-v-type-is-p dty "val")))
@@ -538,7 +538,8 @@
                 ((fx= nrem 2)
                  (let* ((val-op (nth 1 rem))
                         (vty (xa-air-v-op-type val-op valtbl))
-                        (e1 (if (or (null mty) (and (not (null vty)) (xa-air-type-eq-p vty mty)))
+                        (e1 (if (and (not (null vty)) (not (xa-air-v-type-is-p vty "ptr"))
+                                    (or (null mty) (xa-air-type-eq-p vty mty)))
                               e0
                               (xa-air-v-push-err e0 fn-name blk-name src "l.tc.store value type mismatches imm-type"))))
                    (if (and scanned-p (or (null vty) (null (xa-air-v-type-is-p vty "val"))))
@@ -550,7 +551,8 @@
                         (val-op (nth 2 rem))
                         (vty (xa-air-v-op-type val-op valtbl))
                         (e1 (xa-air-v-check-tc-idx idx-op opstr sname qwords priv-p valtbl fn-name blk-name src e0))
-                        (e2 (if (or (null mty) (and (not (null vty)) (xa-air-type-eq-p vty mty)))
+                        (e2 (if (and (not (null vty)) (not (xa-air-v-type-is-p vty "ptr"))
+                                    (or (null mty) (xa-air-type-eq-p vty mty)))
                               e1
                               (xa-air-v-push-err e1 fn-name blk-name src "l.tc.store value type mismatches imm-type"))))
                    (if (and scanned-p (or (null vty) (null (xa-air-v-type-is-p vty "val"))))
@@ -1433,9 +1435,12 @@
                    errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " must produce vec dst")))))
          (xa-air-v-check-all-args-type args d0ty valtbl fn-name blk-name src opstr e1)))
       ((or (equal opstr "v.div") (equal opstr "v.sqrt"))
-       ;; Lane-wise IEEE-754 quotient and square root: one `(vec f64 2)` result from operands of that type.
-       (let ((e1 (if (and (fx= ndsts 1) (xa-air-v-vec-type-p d0ty) (equal (str (nth 1 d0ty)) "f64") (equal (nth 2 d0ty) 2))
-                   errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " must produce one (vec f64 2) dst")))))
+       ;; Lane-wise IEEE-754 quotient and square root: one `(vec f64 2)` or `(vec f64 4)` result from operands of that
+       ;; type (x86-64 divpd / sqrtpd or AVX vdivpd / vsqrtpd; the 4-lane form is x86-64 only, see
+       ;; xa-air-opt-lv-avx2-strip-fn).
+       (let ((e1 (if (and (fx= ndsts 1) (xa-air-v-vec-type-p d0ty) (equal (str (nth 1 d0ty)) "f64")
+                          (or (equal (nth 2 d0ty) 2) (equal (nth 2 d0ty) 4)))
+                   errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr " must produce one (vec f64 2) or (vec f64 4) dst")))))
          (xa-air-v-check-all-args-type args d0ty valtbl fn-name blk-name src opstr e1)))
       ((equal opstr "v.broadcast")
        (let* ((has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
@@ -1567,7 +1572,8 @@
       (equal opstr "l.hl.set")
       (equal opstr "l.sym.addr")
       (equal opstr "l.alloca")
-      (equal opstr "l.icache.flush")))
+      (equal opstr "l.icache.flush")
+      (equal opstr "l.isa")))
 
 ;; Closure, pointer, header-pointer, symbol, alloca, and cache-flush ops.
 (def xa-air-v-check-inst-typing-misc (inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs)
@@ -1643,6 +1649,7 @@
                     e1 (xa-air-v-push-err e1 fn-name blk-name src "l.icache.flush arg0 must have type i64"))))
          (if (and (not (null t1)) (xa-air-v-type-is-p t1 "i64"))
            e2 (xa-air-v-push-err e2 fn-name blk-name src "l.icache.flush arg1 must have type i64"))))
+      ((equal opstr "l.isa") (xa-air-v-check-isa-inst inst valtbl fn-name blk-name errs))
       (t errs))))
 
 ;; True for opcodes handled by xa-air-v-check-inst-typing-sys.
@@ -1733,7 +1740,124 @@
              e1))))
       (t errs))))
 
-;; Dispatches operand, result, and call-signature checks, preserving diagnostics for unhandled opcodes.
+;; Check that a uniform-result operation defines only values of the requested type.
+(def xa-air-v-uniform-dsts-p (dsts ty)
+  (cond
+    ((null dsts) t)
+    ((xa-air-v-type-is-p (xa-air-v-dst-type (car dsts)) ty)
+     (xa-air-v-uniform-dsts-p (cdr dsts) ty))
+    (t nil)))
+
+;; Validate operands before they cross a boxed ABI, including the kind of static-data references.
+(def xa-air-v-operands-typed-p (args ty valtbl data-map)
+  (cond
+    ((null args) t)
+    ((if (equal ty "val")
+       (xa-air-v-op-is-val-p (car args) valtbl data-map)
+       (xa-air-v-type-is-p (xa-air-v-op-type (car args) valtbl) ty))
+     (xa-air-v-operands-typed-p (cdr args) ty valtbl data-map))
+    (t nil)))
+
+;; Match the 45 canonical __acr_b_* builtin closure symbols emitted by xa-acr-pass.
+(def- xa-air-v-acr-clo-target-p (name)
+  (and (string-eq-at name 0 "__acr_b_")
+    (let ((s (sub name 8 (len name))))
+      (or (equal s "self") (equal s "spawn") (equal s "send") (equal s "recv")
+          (equal s "recv_timeout") (equal s "recv_mbox_raw") (equal s "monitor")
+          (equal s "read_file") (equal s "write_file") (equal s "append_file")
+          (equal s "bytes_write_file") (equal s "fd_flock") (equal s "fd_fdatasync")
+          (equal s "fd_fsync_dir") (equal s "sys_stat") (equal s "sys_mkdir")
+          (equal s "sys_rename") (equal s "sys_unlink") (equal s "read_line")
+          (equal s "sys_exec") (equal s "proc_spawn") (equal s "proc_write")
+          (equal s "proc_read_line") (equal s "proc_wait") (equal s "sys_lstat")
+          (equal s "sys_readlink") (equal s "sys_getcwd") (equal s "sys_readdir")
+          (equal s "unix_listen") (equal s "unix_connect") (equal s "unix_accept")
+          (equal s "unix_read_line") (equal s "unix_read_line_bounded")
+          (equal s "unix_write") (equal s "unix_write_bounded") (equal s "unix_close")
+          (equal s "future") (equal s "force") (equal s "pmap") (equal s "pmap_vec")
+          (equal s "pfold") (equal s "par_run") (equal s "node_listen")
+          (equal s "node_connect") (equal s "shm_ring_call")))))
+
+;; Require a known local target, or a capture-free registered builtin, ACR builtin, or XAO sibling.
+(def xa-air-v-boxed-clo-target-p (args fn-map)
+  (let ((name (xa-air-v-op-arg1 (car args))))
+    (if (not (stringp name))
+      nil
+      (let* ((alias (string-eq-at name 0 "__xa_b_"))
+             (fn (xa-air-v-clo-local name fn-map)))
+        (if (null fn)
+          (and (null (cdr args))
+            (or (xa-air-v-acr-clo-target-p name)
+                (not (null (xa-air-v-clo-ext name fn-map)))
+                (let ((bi (xa-builtin-info (if alias (sub name 7 (len name)) name))))
+                  (and (pairp bi) (not (null (nth 2 bi)))))))
+          t)))))
+
+;; Resolve an explicit struct layout to the ABI type of its fields.
+(def xa-air-v-struct-field-type (op)
+  (if (eq (xa-air-v-op-tag op) 'imm-kind)
+    (let ((k (xa-air-v-op-arg1 op)))
+      (cond ((equal k "raw-i64-struct") "i64")
+            ((equal k "raw-f64-struct") "f64")
+            ((or (equal k "struct") (equal k "vec")) "val")
+            (t nil)))
+    nil))
+
+;; Match construction and field access to the tagged or raw struct layout.
+(def xa-air-v-struct-typing-p (op args dsts valtbl data-map)
+  (let* ((new-p (equal op "h.struct.new"))
+         (kind-p (if new-p (eq (xa-air-v-op-tag (car args)) 'imm-kind) (fx= (xa-list-len args) 3)))
+         (field (if kind-p (xa-air-v-struct-field-type (car args)) "val"))
+         (rem (if kind-p (cdr args) args)))
+    (and (not (null field)) (pairp dsts) (null (cdr dsts))
+      (xa-air-v-uniform-dsts-p dsts (if new-p "val" field))
+      (if new-p
+        (xa-air-v-operands-typed-p rem field valtbl data-map)
+        (and (pairp rem) (pairp (cdr rem)) (null (cdr (cdr rem)))
+          (xa-air-v-op-is-val-p (car rem) valtbl data-map)
+          (let ((idx (xa-air-v-op-type (nth 1 rem) valtbl)))
+            (or (xa-air-v-type-is-p idx "val") (xa-air-v-type-is-p idx "i64"))))))))
+
+;; Match boxed closure ABI, structured control results, and machine intrinsic types.
+;; Generic instruction validation also checks opcode arity and operand shape.
+(def xa-air-v-extra-typing-p (op args dsts valtbl data-map fn-map)
+  (cond
+    ((or (equal op "call.clo") (equal op "h.mv.call"))
+     (and (pairp args) (xa-air-v-uniform-dsts-p dsts "val")
+       (xa-air-v-operands-typed-p args "val" valtbl data-map)))
+    ((equal op "h.clo.new")
+     (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+       (pairp dsts) (null (cdr dsts)) (xa-air-v-uniform-dsts-p dsts "val")
+       (xa-air-v-operands-typed-p (cdr args) "val" valtbl data-map)
+       (xa-air-v-boxed-clo-target-p args fn-map)))
+    ((or (equal op "h.struct.new") (equal op "h.struct.get"))
+     (xa-air-v-struct-typing-p op args dsts valtbl data-map))
+    ((equal op "h.case")
+     (and (pairp args) (xa-air-v-op-is-val-p (car args) valtbl data-map)
+       (xa-air-v-uniform-dsts-p dsts "val")))
+    ((equal op "h.catch.enter")
+     (and (null dsts) (pairp args) (null (cdr args)) (eq (xa-air-v-op-tag (car args)) 'blk-ref)))
+    ((equal op "h.catch.exit")
+     (and (null dsts) (xa-air-v-operands-typed-p args "val" valtbl data-map)))
+    ((equal op "h.fuel")
+     (and (null dsts) (or (null args) (xa-air-v-type-is-p (xa-air-v-op-type (car args) valtbl) "i64"))))
+    ((or (equal op "h.arena.enter") (equal op "l.spin-hint")) (and (null dsts) (null args)))
+    ((equal op "l.cycles")
+     (and (null args) (pairp dsts) (null (cdr dsts)) (xa-air-v-uniform-dsts-p dsts "i64")))
+    ((equal op "l.cpu.has")
+     (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym) (pairp dsts) (null (cdr dsts))
+       (let ((ty (xa-air-v-dst-type (car dsts))))
+         (or (xa-air-v-type-is-p ty "b1") (xa-air-v-raw-int-type-p ty)))))
+    (t nil)))
+
+;; Identify the boxed control and machine operations checked by the extra typing rules.
+(def xa-air-v-extra-typing-op-p (op)
+  (or (equal op "call.clo") (equal op "h.mv.call") (equal op "h.clo.new")
+      (equal op "h.struct.new") (equal op "h.struct.get") (equal op "h.case")
+      (equal op "h.catch.enter") (equal op "h.catch.exit") (equal op "h.fuel")
+      (equal op "h.arena.enter") (equal op "l.spin-hint") (equal op "l.cycles") (equal op "l.cpu.has")))
+
+;; Dispatch operand, result and call-signature checks, rejecting operations without a typing rule.
 (def xa-air-v-check-inst-typing (inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs)
   (let ((opstr (str (xa-air-inst-op inst))))
     (cond
@@ -1754,9 +1878,19 @@
        (xa-air-v-check-inst-typing-vec-b inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
       ((xa-air-v-typing-misc-op-p opstr)
        (xa-air-v-check-inst-typing-misc inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
+      ((xa-air-v-typing-w13-op-p opstr) (xa-air-v-check-inst-typing-w13 inst valtbl fn-name blk-name errs))
+      ((or (equal opstr "l.tc.load") (equal opstr "l.tc.store"))
+       (xa-air-v-check-tc-op opstr (xa-air-inst-args inst) (xa-air-inst-dsts inst) valtbl priv-p
+         fn-name blk-name (xa-air-inst-src inst) errs))
+      ((xa-air-v-extra-typing-op-p opstr)
+       (if (xa-air-v-extra-typing-p opstr (xa-air-inst-args inst) (xa-air-inst-dsts inst) valtbl data-map fn-map)
+         (if (xa-air-v-any-call-op-p opstr)
+           (xa-air-v-check-inst-typing-sys inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs)
+           errs)
+         (xa-air-v-push-err errs fn-name blk-name (xa-air-inst-src inst) (cat "Invalid operands or destinations for " opstr))))
       ((xa-air-v-typing-sys-op-p opstr)
        (xa-air-v-check-inst-typing-sys inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
-      (t errs))))
+      (t (xa-air-v-push-err errs fn-name blk-name (xa-air-inst-src inst) (cat "No typing rule for AIR opcode " opstr))))))
 
 
 ;;; ============================================================================
@@ -2083,7 +2217,6 @@
             (xa-air-v-push-err e6 fn-name blk-name src
               "h.catch.enter requires exactly 1 (blk HANDLER) argument"))
           e6)
-        (xa-air-v-check-tc-op opstr args dsts valtbl priv-p fn-name blk-name src)
         (xa-air-v-check-ptr-mem opstr args dsts valtbl priv-p fn-name blk-name src)
         (xa-air-v-check-const-offset opstr
           args
@@ -2449,6 +2582,46 @@
         (t
          (xa-air-v-check-attr-caps (cdr attrs) allowed fn-name blk-name src opstr errs has-cap))))))
 
+;; `(own . deps)` plus one op's charges (what xa-air-v-check-op-caps-eff requires of it, a module callee or closure
+;; target counted as a dependency instead of by its caps, its declared caps forgiven on the closure's caps attrs, and
+;; no (dyn Trait) thunk charged), or 'unk once a direct call leaves the module.
+(def xa-air-v-eff-add (acc op args attrs fn-map)
+  (if (eq acc 'unk)
+    acc
+    (let* ((opstr (str op))
+           (cn (xa-air-v-callee-name args))
+           (dep (xa-air-v-eff-dep opstr args fn-map))
+           (pa (xa-air-v-get-attr attrs "pure"))
+           (am (xa-air-v-cap-minus (xa-air-v-attrs-req-mask attrs 0) (xa-air-v-clo-decl-mask opstr args fn-map)))
+           (ext (if (and (equal opstr "h.clo.new") (not (xa-air-v-dyn-thunk-p cn))) (xa-air-v-clo-ext cn fn-map) nil)))
+      (if (and (null dep) (xa-air-v-call-op-p opstr) (stringp cn))
+        'unk
+        (cons (fxor (fxor (car acc) (xa-air-v-req-mask (xa-air-v-op-extra-cap (xa-air-op-info op)) 0))
+                    (fxor (fxor am (xa-air-v-req-mask (if (null ext) nil (nth 2 ext)) 0))
+                          (if (and (or (equal opstr "call.clo") (equal opstr "tailcall.clo") (equal opstr "h.mv.call"))
+                                   (or (null pa) (null (cdr pa))))
+                            256 0)))
+              (if (null dep) (cdr acc) (cons dep (cdr acc))))))))
+
+;; `(own . deps)` charges of insts[i..n) onto `acc` (xa-air-v-eff-add).
+(def xa-air-v-eff-insts (insts i n fn-map acc)
+  (if (or (eq acc 'unk) (fx>= i n))
+    acc
+    (let ((ins (xa-air-v-inst-at insts i)))
+      (xa-air-v-eff-insts insts (fx+ i 1) n fn-map
+        (xa-air-v-eff-add acc (xa-air-inst-op ins) (xa-air-inst-args ins) (xa-air-inst-attrs ins) fn-map)))))
+
+;; `(own . deps)` charges of the instructions and terminators of blocks[b..) onto `acc`, or 'unk.
+(def xa-air-v-eff-blks (blocks b nb fn-map acc)
+  (if (or (eq acc 'unk) (fx>= b nb))
+    acc
+    (let* ((blk (xa-air-v-blk-at blocks b))
+           (insts (xa-air-blk-insts blk))
+           (a1 (xa-air-v-eff-insts insts 0 (xa-air-v-ninsts insts) fn-map acc))
+           (tm (xa-air-blk-term blk)))
+      (xa-air-v-eff-blks blocks (fx+ b 1) nb fn-map
+        (if (null tm) a1 (xa-air-v-eff-add a1 (xa-air-term-op tm) (xa-air-term-args tm) (xa-air-term-attrs tm) fn-map))))))
+
 ;; Checks privilege/capability constraints for one op or terminator and accumulates its effect bitmask.
 (def xa-air-v-check-op-caps-eff (op args attrs src priv-p fn-caps fn-map fn-name blk-name used-eff errs)
   (let* ((opstr (str op))
@@ -2469,7 +2642,8 @@
          (e1 (if priv-p
                e0
                (let* ((ea (xa-air-v-check-cap-allowed extra-cap fn-caps fn-name blk-name src opstr e0))
-                      (cr (xa-air-v-check-attr-caps attrs fn-caps fn-name blk-name src opstr ea nil))
+                      (cr (xa-air-v-check-attr-caps attrs (xa-air-v-attr-allowed opstr args fn-caps fn-map)
+                            fn-name blk-name src opstr ea nil))
                       (has-cap (car cr))
                       (eb (cdr cr))
                       (ec (if (and (equal opstr "l.sys") (null has-cap))
@@ -2484,11 +2658,12 @@
                         (xa-air-v-check-cap-allowed "dyn" fn-caps fn-name blk-name src opstr ec))))
                    ((equal opstr "h.clo.new")
                     (let* ((cname (xa-air-v-callee-name args))
-                           (ch (if (null cname) nil (xa-sb-has-p cname fn-map))))
-                      (if (null ch)
-                        ec
-                        (xa-air-v-check-cap-allowed (xa-air-fn-caps (xa-sb-get-val cname fn-map)) fn-caps
-                          fn-name blk-name src (xa-cat3 opstr " " cname) ec))))
+                           (local (xa-air-v-clo-local cname fn-map))
+                           (ext (xa-air-v-clo-ext cname fn-map)))
+                      (if (and (or local ext) (not (xa-air-v-dyn-thunk-p cname)))
+                        (xa-air-v-check-cap-allowed (if local (xa-air-v-fn-eff-caps cname local fn-map) (nth 2 ext)) fn-caps
+                          fn-name blk-name src (xa-cat3 opstr " " cname) ec)
+                        ec)))
                    (t ec)))))
          (rg-a (xa-air-v-get-attr attrs "ret-guard"))
          (rg-trap (if (and (not (null rg-a)) (not (equal (cdr rg-a) "any"))) 32 0)))
@@ -2505,7 +2680,7 @@
                   (u2 (fxor (fxor (fxor (fxor used-eff ceff) attr-eff) call-trap) rec-div))
                   (e2 (if priv-p
                         e1
-                        (xa-air-v-check-cap-allowed (xa-air-fn-caps callee) fn-caps
+                        (xa-air-v-check-cap-allowed (xa-air-v-fn-eff-caps cname callee fn-map) fn-caps
                           fn-name blk-name src (xa-cat3 opstr " " cname) e1))))
              (cons u2 e2)))))
       ((or (equal opstr "call.rt") (equal opstr "tailcall.rt"))
@@ -2607,7 +2782,11 @@
          (e0b (if (and (null priv-p) (xa-air-v-has-attr-p fattrs "entry"))
                 (xa-air-v-push-err e0a fn-name nil nil "Function attr entry requires privileged module")
                 e0a))
-         (e1a (xa-air-v-check-fn-rets frets 0 fn-name e0b))
+         (e0c (if (and (null priv-p)
+                       (or (xa-air-v-has-attr-p fattrs "hw-sha1") (xa-air-v-has-attr-p fattrs "a64-aead-hw")))
+                (xa-air-v-push-err e0b fn-name nil nil "Function attr hw-sha1/a64-aead-hw requires privileged module")
+                e0b))
+         (e1a (xa-air-v-check-fn-rets frets 0 fn-name e0c))
          (rmvc (xa-air-v-count-mv-types frets 0 0))
          (e1b (if (and (xa-air-v-has-attr-p fattrs "var-results")
                         (not (equal frets '("val" "val" "val" "val" "val" "val" "val" "val"))))
@@ -2765,6 +2944,11 @@
 
 ;; Verifies an AIR module's attributes, static data, entry aliases, and functions with optional privilege allowance.
 (def xa-air-verify-mod-opts (mod allow-priv-p)
+  (xa-air-verify-mod-ext-opts mod allow-priv-p nil))
+
+;; Verify a module with optional compiler-validated sibling closure signatures; AIR names are string keys. The W13-C
+;; backstop (xa-air-wproof-verify-mod) rejects unproven worker calls and leaked claim facts.
+(def xa-air-verify-mod-ext-opts (mod allow-priv-p ext-sigs)
   (let* ((funcs (xa-air-mod-funcs mod))
          (mod-attrs (xa-air-mod-attrs mod))
          (data-list (xa-air-mod-data mod))
@@ -2776,11 +2960,14 @@
          (data-map (car dm-res))
          (e0 (cdr dm-res))
          (fm-res (xa-air-v-build-fn-map funcs (map) e0))
-         (fn-map (car fm-res))
+         (fn-map0 (if ext-sigs (put (car fm-res) 'xa-verify-extern-sigs ext-sigs) (car fm-res)))
+         (fn-map (xa-air-v-attach-eff-caps funcs fn-map0 mod-priv-p))
          (e1 (cdr fm-res))
          (e1b (xa-air-v-check-all-entry-aliases funcs fn-map (map) e1))
-         (e2 (xa-air-v-verify-funcs-loop funcs mod-attrs fn-map data-map allow-priv-p e1b))
-         (errs (reverse e2)))
+         (e2 (xa-air-wproof-verify-mod funcs (xa-air-v-verify-funcs-loop funcs mod-attrs fn-map data-map allow-priv-p e1b)))
+         (abi-err (xa-air-w13b-verify-abi-mod mod))
+         (e3 (if (null abi-err) e2 (cons (cat "[AIR verify] " (cat (str (xa-air-mod-name mod)) (cat ": " abi-err))) e2)))
+         (errs (reverse e3)))
     (list (null errs) errs)))
 
 ;; Public entry point verifying an unprivileged air-mod record.

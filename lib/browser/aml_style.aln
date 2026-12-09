@@ -6,7 +6,7 @@
   (export StyleEnv make-styleenv styleenv-p styleenv-tokens styleenv-styles
           empty-style-env parse-color-rgba parse-px-q4 parse-byte-quota
           parse-theme-form apply-style-kv-pair style-with-w style-with-h
-          style-with-min-w style-with-max-w style-with-pad-all style-with-margin-all
+          style-with-min-w style-with-max-w style-with-pad-all style-with-margin-all style-with-margin-lr
           style-with-bg style-with-fg style-with-border style-with-gap
           style-with-radius style-with-font-size style-with-opacity
           style-with-align style-with-justify style-with-text-flags style-with-grid-cols)
@@ -189,6 +189,19 @@
         (ast/computedstyle-font-size-q4 st) (ast/computedstyle-opacity-q8 st)
         (ast/computedstyle-align-justify st) (ast/computedstyle-text-weight-flags st) (ast/computedstyle-grid-cols st))))
 
+  ;; Set horizontal margins (margin-l-q4 and margin-r-q4; -1 encodes auto horizontal centering).
+  (def style-with-margin-lr ((st ast/ComputedStyle) (ml0 i64) (mr0 i64)) -> ast/ComputedStyle
+    (let ((ml (clamp-i16 ml0)) (mr (clamp-i16 mr0)))
+      (ast/make-computedstyle (ast/computedstyle-w-q4 st) (ast/computedstyle-h-q4 st)
+        (ast/computedstyle-min-w-q4 st) (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st)
+        (ast/computedstyle-max-h-q4 st) (ast/computedstyle-pad-t-q4 st) (ast/computedstyle-pad-r-q4 st)
+        (ast/computedstyle-pad-b-q4 st) (ast/computedstyle-pad-l-q4 st) (ast/computedstyle-margin-t-q4 st)
+        mr (ast/computedstyle-margin-b-q4 st) ml
+        (ast/computedstyle-bg-rgba st) (ast/computedstyle-fg-rgba st) (ast/computedstyle-border-rgba st)
+        (ast/computedstyle-gap-q4 st) (ast/computedstyle-border-w-q4 st) (ast/computedstyle-radius-q4 st)
+        (ast/computedstyle-font-size-q4 st) (ast/computedstyle-opacity-q8 st)
+        (ast/computedstyle-align-justify st) (ast/computedstyle-text-weight-flags st) (ast/computedstyle-grid-cols st))))
+
   (def style-with-bg ((st ast/ComputedStyle) (c i64)) -> ast/ComputedStyle
     (ast/make-computedstyle (ast/computedstyle-w-q4 st) (ast/computedstyle-h-q4 st)
       (ast/computedstyle-min-w-q4 st) (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st)
@@ -337,6 +350,10 @@
          ((equal key "max-w") (match (parse-px-q4 rv) ((res/Err e) (res/Err e)) ((res/Ok q) (res/Ok (style-with-max-w st q)))))
          ((equal key "pad") (match (parse-px-q4 rv) ((res/Err e) (res/Err e)) ((res/Ok q) (res/Ok (style-with-pad-all st q)))))
          ((equal key "margin") (match (parse-px-q4 rv) ((res/Err e) (res/Err e)) ((res/Ok q) (res/Ok (style-with-margin-all st q)))))
+         ((equal key "margin-x") (match (parse-px-q4 rv) ((res/Err e) (res/Err e)) ((res/Ok q) (res/Ok (style-with-margin-lr st q q)))))
+         ((equal key "margin-auto")
+          (let ((on? (equal (sx/sx-atom-str rv) "true")))
+            (res/Ok (style-with-margin-lr st (if on? -1 0) (if on? -1 0)))))
          ((equal key "gap") (match (parse-px-q4 rv) ((res/Err e) (res/Err e)) ((res/Ok q) (res/Ok (style-with-gap st q)))))
          ((equal key "radius") (match (parse-px-q4 rv) ((res/Err e) (res/Err e)) ((res/Ok q) (res/Ok (style-with-radius st q)))))
          ((equal key "font-size") (match (parse-px-q4 rv) ((res/Err e) (res/Err e)) ((res/Ok q) (res/Ok (style-with-font-size st q)))))
@@ -382,11 +399,16 @@
           (match rv
             ((sx/SxInt c) (res/Ok (style-with-grid-cols st c)))
             ((sx/SxList xs)
-             (if (and (= (len xs) 2) (equal (sx/sx-atom-str (car xs)) "auto-fit"))
-               (match (parse-px-q4 (car (cdr xs)))
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok mw) (res/Ok (style-with-min-w (style-with-grid-cols st 0) mw))))
-               (res/Err "ERR_STYLE: invalid cols spec")))
+             (cond
+               ((and (= (len xs) 2) (equal (sx/sx-atom-str (car xs)) "auto-fit"))
+                (match (parse-px-q4 (car (cdr xs)))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok mw) (res/Ok (style-with-min-w (style-with-grid-cols st 0) mw)))))
+               ((and (= (len xs) 3) (equal (sx/sx-atom-str (car xs)) "repeat"))
+                (match (car (cdr xs))
+                  ((sx/SxInt c) (res/Ok (style-with-grid-cols st c)))
+                  (_ (res/Err "ERR_STYLE: repeat expects integer column count"))))
+               (t (res/Err "ERR_STYLE: invalid cols spec"))))
             (_ (res/Err "ERR_STYLE: invalid cols value"))))
          (t (res/Err (cat "ERR_UNKNOWN_KEY: unknown style key " key)))))))
 

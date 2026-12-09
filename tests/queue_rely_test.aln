@@ -238,15 +238,25 @@
   (match (rel/queue-newsvendor 'weibull 1000.0 1.0 1e-308 1e308)
     ((r/Err _) nil) ((r/Ok x) (f64< (err x 0.2421029046736178) 1e-14))))
 
+;; Underflowed or subnormal up/down probability must fail closed instead of returning degraded MTTR/MTBF.
+(def- review-ctmc-underflow ((lim q/QueueLimits)) -> bool
+  (and (match (rel/queue-ctmc-avail lim 1 2 1 1.0 0.0 1e200) ((r/Err _) t) ((r/Ok _) nil))
+       (match (rel/queue-ctmc-avail lim 1 11 1 1.0 0.0 1e30) ((r/Err _) t) ((r/Ok _) nil))
+       (match (rel/queue-ctmc-avail lim 2 12 2 1.0 0.5 1e30) ((r/Err _) t) ((r/Ok _) nil))
+       (match (rel/queue-ctmc-avail lim 1 2 1 1.0 0.0 6.31e161) ((r/Err _) t) ((r/Ok _) nil))
+       (match (rel/queue-ctmc-avail lim 2 3 1 1.0 1.0 1.51e162) ((r/Err _) t) ((r/Ok _) nil))
+       (match (rel/queue-ctmc-avail lim 1 2 1 1.7976931348623157e308 0.0 1e-10) ((r/Err _) t) ((r/Ok _) nil))))
+
 ;; Report each review case independently so the same runner can prove pre-fix failures.
 (def review () -> str
   (let ((lim (q/queue-default-limits)))
     (cat "QUEUE_REVIEW priority=" (str (review-priority lim)) " qr=" (str (and (review-qr 1e161) (review-qr 1e162)))
-      " excess=" (str (review-excess lim)) " mva=" (str (review-mva lim)) " weibull=" (str (review-weibull)))))
+      " excess=" (str (review-excess lim)) " mva=" (str (review-mva lim)) " weibull=" (str (review-weibull))
+      " ctmc_underflow=" (str (review-ctmc-underflow lim)))))
 
 ;; Emit exact raw outputs only after all independent numerical assertions pass.
 (def main () -> str
   (let ((lim (q/queue-default-limits)) (review0 (review)))
-    (check (equal review0 "QUEUE_REVIEW priority=t qr=t excess=t mva=t weibull=t") review0)
+    (check (equal review0 "QUEUE_REVIEW priority=t qr=t excess=t mva=t weibull=t ctmc_underflow=t") review0)
     (cat "QUEUE_RELY_OK " (markov lim) "\n" (jackson lim) "\n" (closed lim) "\n" (components lim) "\n"
       (repair-inventory lim) "\n" (routing-escape lim) "\n" review0 " ALL_TESTS_PASSED")))

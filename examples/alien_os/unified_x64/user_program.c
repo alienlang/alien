@@ -38,6 +38,12 @@ i64 user_main(u64 mode, u64 n, u64 unused) {
             ++ctrl[0];
         }
     if (mode == 3) return 42;
+    if (mode == 10) __asm__ volatile("std; pushfq; orq $0x40000, (%%rsp); popfq; ud2" ::: "memory");
+    if (mode == 11)
+        __asm__ volatile("std; pushfq; orq $0x40000, (%%rsp); popfq; mov (%0), %%rax; ud2"
+                         : : "r"((u64)U_SHARED) : "rax", "memory");
+    if (mode == 12) __asm__ volatile("std; pushfq; orq $0x40000, (%%rsp); popfq; hlt; ud2" ::: "memory");
+    if (mode == 13) __asm__ volatile("sgdt (%0); ud2" : : "r"(&ctrl[2]) : "memory");
     if (n == 0 || n > 10000000) n = 100000;
     u64 t0 = rdtsc();
     for (u64 i = 0; i < n; ++i) sys0(SYS_CLOCK_NS);

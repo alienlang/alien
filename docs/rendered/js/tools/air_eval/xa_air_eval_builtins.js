@@ -853,6 +853,22 @@ function xaireBuiltinRtAlias(bname) {
     {
       return "rt_b_f64_sqrt";
     }
+    case "f64-fma":
+    {
+      return "rt_b_f64_fma";
+    }
+    case "f32-fma":
+    {
+      return "rt_b_f32_fma";
+    }
+    case "f16-bits->f32":
+    {
+      return "rt_b_f16_bits_to_f32";
+    }
+    case "f32->f16-bits":
+    {
+      return "rt_b_f32_to_f16_bits";
+    }
     case "reverse":
     {
       return "rt_b_reverse";
@@ -3625,6 +3641,8 @@ function xaireExecLConv(inst, st) {
       case sym("l.cvt.f64.i64"):
       case sym("l.cvt.f32.f64"):
       case sym("l.cvt.f64.f32"):
+      case sym("l.f16.widen"):
+      case sym("l.f16.narrow"):
       {
         const d0ty = (pairp(dsts) ? nth(1n, head(dsts)) : "f64");
         const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
@@ -4204,6 +4222,8 @@ function xaireExecInst(inst, st) {
     case sym("l.cvt.f64.i64"):
     case sym("l.cvt.f32.f64"):
     case sym("l.cvt.f64.f32"):
+    case sym("l.f16.widen"):
+    case sym("l.f16.narrow"):
     {
       return xaireExecLConv(inst, st);
     }
@@ -4268,6 +4288,9 @@ function xaireExecInst(inst, st) {
     case sym("v.min"):
     case sym("v.max"):
     case sym("v.fma"):
+    case sym("v.sdot"):
+    case sym("v.f16.widen"):
+    case sym("v.f16.narrow"):
     case sym("v.broadcast"):
     case sym("v.cmpeq"):
     case sym("v.cmpgt"):

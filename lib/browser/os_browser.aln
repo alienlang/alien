@@ -29,7 +29,10 @@
           os-browser-admit-nav os-browser-check-net-req os-browser-check-storage-put
           os-browser-grant-clipboard os-browser-consume-clipboard
           os-browser-derive-file-oneshot os-browser-staged-check
-          os-browser-storage-save-vfs os-browser-storage-load-vfs)
+          os-browser-storage-save-vfs os-browser-storage-load-vfs
+          os-browser-aosd1-tab-surface-ok os-browser-aosd1-media-cap-ok
+          os-browser-aosn1-zone-ok os-browser-afs2-space-ok
+          os-browser-anet5-strip-headers os-browser-anet5-nav-req-ok?)
 
   (import result :as res)
   (import json :as json)
@@ -37,6 +40,10 @@
   (import os_ref :as r)
   (import os_ref_life :as life)
   (import os_vfs :as vfs)
+  (import os_ui_access :as ui)
+  (import os_ui_profiles :as uip)
+  (import os_net_access :as ona)
+  (import os_net_url :as onu)
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
@@ -213,21 +220,32 @@
         (res/Ok (make-browserosstate (at b 1) (map) (map) (map) 1 1 (sha256 (cat (str boot-id) ":" entropy-seed))
                                      (map) (map))))))
 
-  ;; Find the active capability slot ID owned by `dom` targeting `obj-id` with required right bit.
-  (def- find-slot-loop ((kst (map str any)) (cids (list str)) (dom str) (obj-id str) (req-r i64)) -> str
-    (if (null cids)
-      ""
-      (let* ((cid (car cids))
-             (c (get (get kst "caps") cid)))
-        (if (and (equal (get c "owner") dom)
-                 (equal (get c "obj") obj-id)
-                 (get c "live")
-                 (not (= (fxand (get c "rights") req-r) 0)))
-          cid
-          (find-slot-loop kst (cdr cids) dom obj-id req-r)))))
+  ;; Unsigned bytewise string order (the canonical map-keys order for string keys, shorter prefix first).
+  (def- cid-lt? ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((fx>= i nb) nil)
+      ((fx>= i na) t)
+      ((fx= (byte a i) (byte b i)) (cid-lt? a b (fx+ i 1) na nb))
+      (t (fx< (byte a i) (byte b i)))))
 
+  ;; True when capability record c is live, owned by dom, targets obj-id, and grants a req-r right bit.
+  (def- cap-matches? ((c any) (dom str) (obj-id str) (req-r i64)) -> bool
+    (and (mapp c)
+      (eq (get-or c "active" nil) t)
+      (not (eq (get-or c "slot_retired" nil) t))
+      (equal (get-or c "owner" nil) dom)
+      (equal (get-or c "obj" nil) obj-id)
+      (let ((rt (get-or c "rights" 0))) (and (fixnump rt) (not (fx= (fxand rt req-r) 0))))))
+
+  ;; Smallest matching capability ID in canonical map-keys order (identical to scanning map-keys first-match),
+  ;; found by one allocation-free map-fold pass instead of sorting every cap key per lookup; "" when none matches.
   (def- find-cap-slot ((kst (map str any)) (dom str) (obj-id str) (req-r i64)) -> str
-    (find-slot-loop kst (map-keys (get kst "caps")) dom obj-id req-r))
+    (map-fold (lambda ((best str) (cid any) (c any)) -> str
+                (if (and (stringp cid) (cap-matches? c dom obj-id req-r)
+                         (or (fx= (len best) 0) (cid-lt? cid best 0 (len cid) (len best))))
+                  cid
+                  best))
+              "" (get kst "caps")))
 
   ;; Update BrowserOsState kernel state helper.
   (def- with-kst ((bs BrowserOsState) (kst (map str any))) -> BrowserOsState
@@ -235,25 +253,188 @@
       (browserosstate-next-nav-id bs) (browserosstate-next-gesture-id bs) (browserosstate-token-seed bs)
       (browserosstate-clip-grants bs) (browserosstate-storage-used bs)))
 
-  ;; Trusted adapter frame allocation: enforces 8-frame per-principal quota BEFORE invoking os-alloc-frame!
+  ;; Strip optional IPv6 brackets and ASCII-lowercase a host string for AOSN1 checks.
+  (def- aosn1-norm-host ((s str)) -> str
+    (let* ((n (len s))
+           (inner (if (and (fx>= n 2) (fx= (byte s 0) 91) (fx= (byte s (fx- n 1)) 93))
+                    (sub s 1 (fx- n 1))
+                    s)))
+      (bytes-ascii-downcase inner)))
+
+  ;; True when host is a standard loopback hostname allowed only when allow-loopback is set.
+  (def- aosn1-loopback-name-p ((h str)) -> bool
+    (or (equal h "localhost") (equal h "localhost.localdomain")
+        (equal h "ip6-localhost") (equal h "ip6-loopback")))
+
+  ;; Verify an isolated browser tab surface against AlienOS Desktop Shell AOSD1 Roots 5 & 6:
+  ;; enforces KIND-SUB, LAYER-APP, HOLDER-UNTRUSTED, c_in_mask = 0, active non-quarantined cap,
+  ;; monotonic frame sequence, AOSD1 profile framebuffer ceiling, and UI egress sink admission.
+  (def os-browser-aosd1-tab-surface-ok ((kind i64) (layer i64) (holder i64) (c-in-mask i64)
+                                        (cap-active i64) (quarantined i64)
+                                        (boot-id i64) (dom-id i64) (gen i64)
+                                        (frame-seq i64) (last-seq i64) (frame-bytes i64)
+                                        (now-ms i64) (lease-exp i64)) -> bool
+    (let* ((params (uip/os-ui-prof-demo-params))
+           (max-fb (fx* 4 (fx* (uip/uiprofparams-screen-w params) (uip/uiprofparams-screen-h params)))))
+      (and (fx= (vs/sec-aosd1-tab-sub-ok kind c-in-mask holder quarantined) 1)
+           (fx= layer (ui/LAYER-APP))
+           (fx= holder (ui/HOLDER-UNTRUSTED))
+           (fx= cap-active 1)
+           (ui/os-ui-layer-allowed-core kind layer holder quarantined)
+           (ui/os-ui-commit-allowed-core
+             cap-active 0 1
+             boot-id boot-id dom-id dom-id gen gen 1 1 1 1
+             (ui/CAP-SURFACE) 1 kind layer holder
+             frame-seq last-seq frame-bytes max-fb
+             2 0 0 2
+             quarantined now-ms lease-exp))))
+
+  ;; Verify an AlienOS Desktop Shell AOSD1 media capability (CAP-CAMERA / CAP-MIC / CAP-SPEAKER)
+  ;; held by HOLDER-MEDIA against Roots 3 & 4 (lease freshness, active unrevoked lifecycle, non-quarantined).
+  (def os-browser-aosd1-media-cap-ok ((cap-kind i64) (holder i64) (cap-active i64) (tgt-dead i64)
+                                      (anc-alive i64) (quarantined i64)
+                                      (boot-id i64) (owner-dom i64) (caller-dom i64)
+                                      (cap-gen i64) (caller-gen i64)
+                                      (now-ms i64) (lease-exp i64)) -> bool
+    (and (or (fx= cap-kind (ui/CAP-CAMERA))
+             (fx= cap-kind (ui/CAP-MIC))
+             (fx= cap-kind (ui/CAP-SPEAKER)))
+         (fx= holder (ui/HOLDER-MEDIA))
+         (fx= quarantined 0)
+         (ui/os-ui-lease-ok now-ms lease-exp)
+         (ui/os-ui-lifecycle-ok cap-active tgt-dead anc-alive
+                                boot-id boot-id owner-dom caller-dom
+                                cap-gen caller-gen 1 1 1 1)))
+
+  ;; Gate browser tab egress host/IP against AlienNet AOSN1 IPv4/IPv6 zone classification and denylists.
+  ;; Permits external zone 3 and canonical public DNS names (plus zone 1 loopback when allow-loopback is true);
+  ;; fails closed on metadata, link-local, LAN/ULA, GUA-denied, and special-use hosts.
+  (def os-browser-aosn1-zone-ok ((host str) (allow-loopback bool)) -> bool
+    (let ((h (aosn1-norm-host host)))
+      (if (fx= (len h) 0)
+        nil
+        (match (onu/os-net-parse-ipv4 h)
+          ((res/Ok os)
+           (let ((a (at os 0)) (b (at os 1)) (c (at os 2)) (d (at os 3)))
+             (if (ona/os-net-v4-deny-p a b c d)
+               nil
+               (let* ((z (ona/os-net-zone-v4 a b c d))
+                      (vz (cond ((fx= z 3) 0) ((fx= z 2) 1) ((fx= z 1) 2) (t 3))))
+                 (fx= (vs/sec-aosn1-zone-ok vz 0 (if allow-loopback 1 0) 0) 1)))))
+          ((res/Err _)
+           (match (onu/os-net-parse-ipv6-canonical h)
+             ((res/Ok hs)
+              (let ((h0 (at hs 0)) (h1 (at hs 1)) (h2 (at hs 2)) (h3 (at hs 3))
+                    (h4 (at hs 4)) (h5 (at hs 5)) (h6 (at hs 6)) (h7 (at hs 7)))
+                (if (ona/os-net-v6-gua-deny-p h0 h1)
+                  nil
+                  (let* ((z (ona/os-net-zone-v6 h0 h1 h2 h3 h4 h5 h6 h7))
+                         (vz (cond ((fx= z 3) 0) ((fx= z 2) 1) ((fx= z 1) 2) (t 3))))
+                    (fx= (vs/sec-aosn1-zone-ok vz 0 (if allow-loopback 1 0) 0) 1)))))
+             ((res/Err _)
+              (if (onu/os-net-special-use-name-p h)
+                (and allow-loopback (aosn1-loopback-name-p h))
+                (onu/os-net-canonical-dns-name-p h)))))))))
+
+  ;; Verify an AlienFS (afs-2) browser storage Space configuration stays confined to the storage domain:
+  ;; requires owner-dom = 5, encrypted = t, 0 < max-bytes <= 16 MiB, and 0 < max-objs <= 4096.
+  (def os-browser-afs2-space-ok ((owner-dom i64) (encrypted bool) (max-bytes i64) (max-objs i64)) -> bool
+    (and (fx= owner-dom 5)
+         encrypted
+         (fx> max-bytes 0)
+         (fx<= max-bytes 16777216)
+         (fx> max-objs 0)
+         (fx<= max-objs 4096)))
+
+  ;; True when header name contains whitespace, CTL (<= 32 or >= 127), or `:` (non-tchar smuggling).
+  (def- anet5-hdr-name-bad-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (if (or (fx<= b 32) (fx>= b 127) (fx= b 58))
+          t
+          (anet5-hdr-name-bad-p s (fx+ i 1) n)))))
+
+  ;; True iff header name is invalid (empty/whitespace/CTL/colon) or an AlienNet Section 6.4 broker-owned/hop-by-hop header.
+  (def- anet5-broker-owned-hdr-p ((name str)) -> bool
+    (let ((n (len name)))
+      (if (or (fx= n 0) (anet5-hdr-name-bad-p name 0 n))
+        t
+        (let ((lc (bytes-ascii-downcase name)))
+          (or (equal lc "accept-encoding")
+              (equal lc "host")
+              (equal lc "content-length")
+              (equal lc "transfer-encoding")
+              (equal lc "connection")
+              (equal lc "keep-alive")
+              (equal lc "te")
+              (equal lc "trailer")
+              (equal lc "upgrade")
+              (equal lc "expect")
+              (equal lc "via")
+              (equal lc "max-forwards")
+              (equal lc "idempotency-key")
+              (equal lc "forwarded")
+              (equal lc "x-forwarded-for")
+              (and (fx>= (len lc) 6) (equal (sub lc 0 6) "proxy-")))))))
+
+  ;; Tail-recursive filter stripping AlienNet Section 6.4 broker-owned headers while preserving order.
+  (def- anet5-strip-hdrs-loop ((hs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null hs)
+      (reverse acc)
+      (let ((p (car hs)))
+        (if (anet5-broker-owned-hdr-p (car p))
+          (anet5-strip-hdrs-loop (cdr hs) acc)
+          (anet5-strip-hdrs-loop (cdr hs) (cons p acc))))))
+
+  ;; Case-insensitively strip all AlienNet Section 6.4 broker-owned and hop-by-hop headers
+  ;; (accept-encoding, host, content-length, transfer-encoding, connection, keep-alive, te,
+  ;; trailer, upgrade, expect, via, max-forwards, idempotency-key, proxy-*).
+  (def os-browser-anet5-strip-headers ((headers (list (pair str str)))) -> (list (pair str str))
+    (anet5-strip-hdrs-loop headers nil))
+
+  ;; Validate an HTTPS/HTTP navigation request against AlienNet Section 8.2:
+  ;; requires method in {GET, HEAD, POST}, redirect-limit = 0, valid http/https URL, and
+  ;; non-private AOSN1 target host (loopback permitted only when allow-loopback is true).
+  (def os-browser-anet5-nav-req-ok? ((url str) (method str) (redirect-limit i64) (allow-loopback bool)) -> bool
+    (if (or (not (or (equal method "GET") (equal method "HEAD") (equal method "POST")))
+            (not (fx= redirect-limit 0)))
+      nil
+      (match (u/sec-url-parse url (u/make-urlpolicy t nil allow-loopback 0))
+        ((res/Err _) nil)
+        ((res/Ok su)
+         (let ((sid (u/safeurl-scheme-id su)))
+           (and (or (fx= sid (vs/SCHEME-HTTP)) (fx= sid (vs/SCHEME-HTTPS)))
+                (os-browser-aosn1-zone-ok (u/safeurl-host su) allow-loopback)))))))
+
+  ;; Trusted adapter frame allocation: enforces 8-frame per-principal quota AND AOSD1 tab surface commit policy
+  ;; BEFORE invoking os-alloc-frame!
   (def os-browser-alloc-frame ((bs BrowserOsState) (dom str) (label str) (data str))
       -> (res/Result (pair BrowserOsState str) str)
     (let* ((kst (browserosstate-kst bs))
            (cur (get-or (browserosstate-inflight bs) dom 0))
-           (is-untrusted (not (null (member dom (pool-slots))))))
-      (if (and is-untrusted (>= cur 8))
-        (res/Err "ERR_QUOTA: untrusted domain exceeded 8 in-flight frame quota")
-        (let* ((p (r/ref-principal-of kst dom))
-               (tr (life/ref-trap kst p "mem_alloc_pages" (vec 1 label data))))
-          (if (not (at tr 1))
-            (res/Err (str (at tr 2)))
-            (let* ((kst1 (at tr 0))
-                   (h (str (at tr 2)))
-                   (inf1 (put (browserosstate-inflight bs) dom (+ cur 1)))
-                   (bs1 (make-browserosstate kst1 (browserosstate-policies bs) inf1 (browserosstate-retired bs)
-                          (browserosstate-next-nav-id bs) (browserosstate-next-gesture-id bs)
-                          (browserosstate-token-seed bs) (browserosstate-clip-grants bs) (browserosstate-storage-used bs))))
-              (res/Ok (cons bs1 h))))))))
+           (is-untrusted (not (null (member dom (pool-slots)))))
+           (p (r/ref-principal-of kst dom))
+           (pgen (let ((g (y/principal-gen p))) (if (fx>= g 1) g 1)))
+           (fbytes (if (fx> (len data) 0) (len data) 1)))
+      (cond
+        ((and is-untrusted (>= cur 8))
+         (res/Err "ERR_QUOTA: untrusted domain exceeded 8 in-flight frame quota"))
+        ((and is-untrusted
+              (not (os-browser-aosd1-tab-surface-ok (ui/KIND-SUB) (ui/LAYER-APP) (ui/HOLDER-UNTRUSTED) 0
+                     1 0 1 5 pgen (fx+ cur 1) cur fbytes 1 0)))
+         (res/Err "ERR_AOSD1_SURFACE: tab surface commit denied by AlienOS Desktop Shell policy"))
+        (t
+         (let ((tr (life/ref-trap kst p "mem_alloc_pages" (vec 1 label data))))
+           (if (not (at tr 1))
+             (res/Err (str (at tr 2)))
+             (let* ((kst1 (at tr 0))
+                    (h (let ((hs (at tr 2))) (if (and (vecp hs) (fx> (len hs) 0)) (str (at hs 0)) (str hs))))
+                    (inf1 (put (browserosstate-inflight bs) dom (+ cur 1)))
+                    (bs1 (make-browserosstate kst1 (browserosstate-policies bs) inf1 (browserosstate-retired bs)
+                           (browserosstate-next-nav-id bs) (browserosstate-next-gesture-id bs)
+                           (browserosstate-token-seed bs) (browserosstate-clip-grants bs) (browserosstate-storage-used bs))))
+               (res/Ok (cons bs1 h)))))))))
 
   ;; Trusted adapter frame release: calls mem_unmap and reconciles per-principal quota atomically.
   (def os-browser-release-frame ((bs BrowserOsState) (owner-dom str) (credit-dom str) (handle str))
@@ -283,33 +464,64 @@
             (res/Err (str (at tr 2)))
             (res/Ok (with-kst bs (at tr 0))))))))
 
+  ;; Fold step of find-drain-slots: offer capability cid to every (doms[i], objs[i]) lookup it matches,
+  ;; keeping the canonical-order smallest cid per lookup (best[i] is "" while nothing matched).
+  (def- offer-drain-cap ((best (vec str)) (cid str) (c (map str any)) (doms (vec str)) (objs (vec str)) (i i64)) -> (vec str)
+    (if (fx>= i (len doms))
+      best
+      (let ((b (at best i)))
+        (offer-drain-cap
+          (if (and (cap-matches? c (at doms i) (at objs i) 16)
+                   (or (fx= (len b) 0) (cid-lt? cid b 0 (len cid) (len b))))
+            (put best i cid)
+            best)
+          cid c doms objs (fx+ i 1)))))
+
+  ;; One map-fold pass answering find-cap-slot (rights bit 16) for all DRAIN_SLOT lookups at once:
+  ;; element i equals (find-cap-slot kst doms[i] objs[i] 16).
+  (def- find-drain-slots ((kst (map str any)) (doms (vec str)) (objs (vec str))) -> (vec str)
+    (map-fold (lambda ((best (vec str)) (cid any) (c any)) -> (vec str)
+                (if (and (stringp cid) (mapp c) (and (eq (get-or c "active" nil) t) (not (eq (get-or c "slot_retired" nil) t))))
+                  (offer-drain-cap best cid c doms objs 0)
+                  best))
+              (vec "" "" "" "" "") (get kst "caps")))
+
   ;; Drain all pending frames addressed to `svc-dom` on `chan-obj`, releasing every frame immediately.
-  (def- drain-one-chan ((kst (map str any)) (svc-dom str) (chan-obj str) (guard i64)) -> (map str any)
-    (if (<= guard 0)
+  ;; `slot` is (find-cap-slot kst svc-dom chan-obj 16), precomputed by the caller for the first round.
+  (def- drain-chan-slot ((kst (map str any)) (svc-dom str) (chan-obj str) (guard i64) (slot str)) -> (map str any)
+    (if (or (<= guard 0) (= (len slot) 0))
       kst
-      (let ((slot (find-cap-slot kst svc-dom chan-obj 16)))
-        (if (= (len slot) 0)
+      (let* ((p (r/ref-principal-of kst svc-dom))
+             (tr (life/ref-trap kst p "ipc_recv" (vec slot))))
+        (if (or (not (at tr 1)) (null (at tr 2)))
           kst
-          (let* ((p (r/ref-principal-of kst svc-dom))
-                 (tr (life/ref-trap kst p "ipc_recv" (vec slot))))
-            (if (or (not (at tr 1)) (null (at tr 2)))
-              kst
-              (let* ((kst1 (at tr 0))
-                     (h (str (at tr 2)))
-                     (tr2 (life/ref-trap kst1 p "mem_unmap" (vec h))))
-                (drain-one-chan (if (at tr2 1) (at tr2 0) kst1) svc-dom chan-obj (- guard 1)))))))))
+          (let* ((kst1 (at tr 0))
+                 (h (str (at tr 2)))
+                 (tr2 (life/ref-trap kst1 p "mem_unmap" (vec h)))
+                 (kst2 (if (at tr2 1) (at tr2 0) kst1))
+                 (g1 (- guard 1)))
+            (drain-chan-slot kst2 svc-dom chan-obj g1 (if (<= g1 0) "" (find-cap-slot kst2 svc-dom chan-obj 16))))))))
+
+  ;; Drain one service channel, reusing the fused-pass slot while the kernel state is still the scanned one.
+  (def- drain-next ((kprev (map str any)) (kcur (map str any)) (slots (vec str)) (i i64) (svc-dom str) (chan-obj str))
+      -> (map str any)
+    (drain-chan-slot kcur svc-dom chan-obj 65
+      (if (eq kprev kcur) (at slots i) (find-cap-slot kcur svc-dom chan-obj 16))))
 
   ;; Synchronous DRAIN_SLOT(u): chrome itself AND net/storage/decode/compositor drain all outbound channels
   ;; (ch-u-svc, ch-u-comp) and release frames; resets per-slot inflight quota and purges TabPolicy.
+  ;; All five capability lookups share one fused scan of the kernel cap table while no frame was drained.
   (def os-browser-drain-slot ((bs BrowserOsState) (slot str)) -> BrowserOsState
     (let* ((csvc (cat "ch-" slot "-svc"))
            (ccomp (cat "ch-" slot "-comp"))
            (k0 (browserosstate-kst bs))
-           (k1 (drain-one-chan k0 "chrome" csvc 65))
-           (k2 (drain-one-chan k1 "net" csvc 65))
-           (k3 (drain-one-chan k2 "storage" csvc 65))
-           (k4 (drain-one-chan k3 "decode" csvc 65))
-           (k5 (drain-one-chan k4 "compositor" ccomp 65))
+           (slots (find-drain-slots k0 (vec "chrome" "net" "storage" "decode" "compositor")
+                                    (vec csvc csvc csvc csvc ccomp)))
+           (k1 (drain-chan-slot k0 "chrome" csvc 65 (at slots 0)))
+           (k2 (drain-next k0 k1 slots 1 "net" csvc))
+           (k3 (drain-next k0 k2 slots 2 "storage" csvc))
+           (k4 (drain-next k0 k3 slots 3 "decode" csvc))
+           (k5 (drain-next k0 k4 slots 4 "compositor" ccomp))
            (inf1 (put (browserosstate-inflight bs) slot 0))
            (pols1 (del (browserosstate-policies bs) slot)))
       (make-browserosstate k5 pols1 inf1 (browserosstate-retired bs)
@@ -408,6 +620,14 @@
          (res/Err "ERR_ADMIT: img_origins without CAP_IMG_ALLOWLIST"))
         ((and (not (null (caprequest-embed-origins req))) (= (fxand cm (lim/CAP-EMBED)) 0))
          (res/Err "ERR_ADMIT: embed_origins without CAP_EMBED"))
+        ((and (not (u/origin-opaque (navresult-final-origin nav)))
+              (not (equal (u/origin-scheme (navresult-final-origin nav)) "aml"))
+              (fx> (len (u/origin-host (navresult-final-origin nav))) 0)
+              (not (os-browser-aosn1-zone-ok (u/origin-host (navresult-final-origin nav)) (u/urlpolicy-allow-loopback upol))))
+         (res/Err "ERR_AOSN1_ZONE: navigation origin host/IP denied by AlienNet zone policy"))
+        ((not (os-browser-aosd1-tab-surface-ok (ui/KIND-SUB) (ui/LAYER-APP) (ui/HOLDER-UNTRUSTED) 0
+                1 0 1 5 1 1 0 4096 1 0))
+         (res/Err "ERR_AOSD1_SURFACE: tab surface policy rejected by AlienOS Desktop Shell"))
         (t
          (match (os-browser-recycle-slot bs slot)
            ((res/Err e) (res/Err e))
@@ -455,23 +675,25 @@
          (match (u/sec-url-parse target-url upol)
            ((res/Err e) (res/Err e))
            ((res/Ok su)
-             (match (u/sec-url-check-subresource (tabpolicy-origin tp) su upol)
-               ((res/Err e) (res/Err e))
-               ((res/Ok _)
-                 (let* ((same? (u/origin-same? (u/safeurl-origin su) (tabpolicy-origin tp)))
-                        (cm (tabpolicy-cap-mask tp))
-                        (cap-ok (cond
-                                  (is-img (not (= (fxand cm (lim/CAP-IMG-ALLOWLIST)) 0)))
-                                  (same? (not (= (fxand cm (lim/CAP-NET-SAME-ORIGIN)) 0)))
-                                  (t (not (= (fxand cm (lim/CAP-NET-ALLOWLIST)) 0)))))
-                        (orig-s (u/origin-to-str (u/safeurl-origin su)))
-                        (allowed (if is-img (tabpolicy-img-origins tp) (tabpolicy-net-origins tp))))
-                   (cond
-                     ((not cap-ok)
-                      (res/Err "ERR_CAP_DENIED: runtime request lacks required CAP_NET_SAME_ORIGIN/ALLOWLIST bit"))
-                     ((sv/origin-in-list? orig-s allowed) (res/Ok su))
-                     (t
-                      (res/Err "ERR_CAP_DENIED: runtime target origin outside TabPolicy allowlist"))))))))))))
+            (if (not (os-browser-aosn1-zone-ok (u/safeurl-host su) (u/urlpolicy-allow-loopback upol)))
+              (res/Err "ERR_AOSN1_ZONE: target host/IP denied by AlienNet zone policy")
+              (match (u/sec-url-check-subresource (tabpolicy-origin tp) su upol)
+                ((res/Err e) (res/Err e))
+                ((res/Ok _)
+                  (let* ((same? (u/origin-same? (u/safeurl-origin su) (tabpolicy-origin tp)))
+                         (cm (tabpolicy-cap-mask tp))
+                         (cap-ok (cond
+                                   (is-img (not (= (fxand cm (lim/CAP-IMG-ALLOWLIST)) 0)))
+                                   (same? (not (= (fxand cm (lim/CAP-NET-SAME-ORIGIN)) 0)))
+                                   (t (not (= (fxand cm (lim/CAP-NET-ALLOWLIST)) 0)))))
+                         (orig-s (u/origin-to-str (u/safeurl-origin su)))
+                         (allowed (if is-img (tabpolicy-img-origins tp) (tabpolicy-net-origins tp))))
+                    (cond
+                      ((not cap-ok)
+                       (res/Err "ERR_CAP_DENIED: runtime request lacks required CAP_NET_SAME_ORIGIN/ALLOWLIST bit"))
+                      ((sv/origin-in-list? orig-s allowed) (res/Ok su))
+                      (t
+                       (res/Err "ERR_CAP_DENIED: runtime target origin outside TabPolicy allowlist")))))))))))))
 
   ;; Authoritative runtime per-origin storage quota check (collapses all quota failures to indistinguishable ERR_QUOTA).
   (def os-browser-check-storage-put ((bs BrowserOsState) (slot str) (gen i64) (nav-token i64) (nbytes i64))
@@ -579,12 +801,39 @@
        (let ((s1 (vs/sec-frame-step frame-state owner-gen caller-gen (vs/OP-STAGE-COMMIT-OK))))
          (if (< s1 0) (res/Err "ERR_STATE: invalid staged commit transition") (res/Ok s1))))))
 
-  ;; Persist a StorageSnapshot to AlienOS VFS strictly beneath `/browser/profiles/<name>.alst` (chrome-only!).
+  ;; Extract VFS Space quota/object limits for afs-2 confinement checks (defaults: 4 MiB, 256 objects).
+  ;; Validate caller domain, quota bounds, and attached `owner_dom`/`encrypted` Space metadata when present
+  ;; (true cryptographic Space ownership/encryption requires mounted AlienFS afs-2 Space descriptors).
+  (def- vfs-afs2-ok? ((v (map str any)) (caller-dom str) (nbytes i64)) -> bool
+    (let* ((qtot (let ((q (get-or v "quota_total" 4194304))) (if (fixnump q) q 4194304)))
+           (mfiles (let ((m (get-or v "max_files" 256))) (if (fixnump m) m 256)))
+           (has-meta (or (has v "owner_dom") (has v "encrypted")))
+           (meta-ok
+             (if (not has-meta)
+               t
+               (and (has v "owner_dom") (has v "encrypted")
+                    (fixnump (get v "owner_dom"))
+                    (equal (get v "encrypted") t))))
+           (odom
+             (cond
+               (has-meta
+                (if (and (has v "owner_dom") (fixnump (get v "owner_dom"))) (get v "owner_dom") 0))
+               ((equal caller-dom "chrome") 5)
+               (t 0)))
+           (enc (if has-meta (equal (get-or v "encrypted" nil) t) t)))
+      (and (equal caller-dom "chrome") meta-ok
+           (os-browser-afs2-space-ok odom enc qtot mfiles)
+           (os-browser-afs2-space-ok odom enc nbytes mfiles))))
+
+  ;; Persist a StorageSnapshot to the in-memory AlienOS VFS strictly beneath `/browser/profiles/<name>.alst`
+  ;; (chrome-only, enforcing path/quota limits and validating attached `owner_dom`/`encrypted` Space metadata).
   (def os-browser-storage-save-vfs ((v (map str any)) (caller-dom str) (path str) (snap bstor/StorageSnapshot))
       -> (res/Result (map str any) str)
     (cond
       ((not (equal caller-dom "chrome"))
        (res/Err "ERR_RIGHTS: only trusted chrome domain may persist profile snapshots"))
+      ((not (vfs-afs2-ok? v caller-dom 1))
+       (res/Err "ERR_AFS2_SPACE: VFS storage space violates afs-2 confinement policy"))
       ((or (not (bstor/storage-vfs-path-valid? path))
            (not (vfs/os-vfs-canon-p path))
            (not (vfs/os-vfs-under-p path "/browser/profiles")))
@@ -593,21 +842,26 @@
        (match (bstor/storage-encode-snapshot snap)
          ((res/Err e) (res/Err e))
          ((res/Ok blob)
-          (let* ((st-res (vfs/os-vfs-stat v path))
-                 (exists? (vec-ref st-res 0))
-                 (meta (if exists? (vec-ref st-res 1) nil))
-                 (rev (if (and exists? (mapp meta)) (get-or meta "rev" 0) 0))
-                 (wr (vfs/os-vfs-write v path blob rev (not exists?))))
-            (if (vec-ref wr 0)
-              (res/Ok (vec-ref wr 2))
-              (res/Err (cat "ERR_STORAGE_VFS_WRITE: " (str (vec-ref wr 1)))))))))))
+          (if (not (vfs-afs2-ok? v caller-dom (len blob)))
+            (res/Err "ERR_AFS2_SPACE: encoded snapshot violates afs-2 byte/object ceiling")
+            (let* ((st-res (vfs/os-vfs-stat v path))
+                   (exists? (vec-ref st-res 0))
+                   (meta (if exists? (vec-ref st-res 1) nil))
+                   (rev (if (and exists? (mapp meta)) (get-or meta "rev" 0) 0))
+                   (wr (vfs/os-vfs-write v path blob rev (not exists?))))
+              (if (vec-ref wr 0)
+                (res/Ok (vec-ref wr 2))
+                (res/Err (cat "ERR_STORAGE_VFS_WRITE: " (str (vec-ref wr 1))))))))))))
 
-  ;; Load and CRC-verify a StorageSnapshot from AlienOS VFS strictly beneath `/browser/profiles/<name>.alst` (chrome-only!).
+  ;; Load and CRC-verify a StorageSnapshot from AlienOS VFS strictly beneath `/browser/profiles/<name>.alst`
+  ;; (chrome-only!), actively enforcing AlienFS (afs-2) Space confinement via `os-browser-afs2-space-ok`.
   (def os-browser-storage-load-vfs ((v (map str any)) (caller-dom str) (path str))
       -> (res/Result bstor/StorageSnapshot str)
     (cond
       ((not (equal caller-dom "chrome"))
        (res/Err "ERR_RIGHTS: only trusted chrome domain may load profile snapshots"))
+      ((not (vfs-afs2-ok? v caller-dom 1))
+       (res/Err "ERR_AFS2_SPACE: VFS storage space violates afs-2 confinement policy"))
       ((or (not (bstor/storage-vfs-path-valid? path))
            (not (vfs/os-vfs-canon-p path))
            (not (vfs/os-vfs-under-p path "/browser/profiles")))
@@ -616,7 +870,7 @@
        (let ((rd (vfs/os-vfs-read v path)))
          (if (vec-ref rd 0)
            (let ((raw (str (vec-ref rd 1))))
-             (if (fx> (len raw) 16777216)
-               (res/Err "ERR_STORAGE_SNAP: VFS snapshot exceeds 16 MiB ceiling")
+             (if (not (vfs-afs2-ok? v caller-dom (len raw)))
+               (res/Err "ERR_STORAGE_SNAP: VFS snapshot violates afs-2 16 MiB ceiling")
                (bstor/storage-decode-snapshot raw)))
            (res/Err (cat "ERR_STORAGE_VFS_READ: " (str (vec-ref rd 1))))))))))

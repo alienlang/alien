@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 214 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 215 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -10,6 +10,7 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -2110,6 +2111,20 @@ def xa_air_ra_csp_insts(minsts, i, n, blk_start, acc):
             if al_num_eq(((al_vec_ref(minsts, i))[4] & 256), 0)
             else cons(al_wrap((blk_start + al_wrap((2 * al_wrap((i + 1)))))), acc)
         ))
+
+# Whether `val` spills may take GC slots: only when the frame is counted anyway, exactly the frame finalizer's test
+# minus its own GC-slot term. Cold safepoints are left out: a GC-capable one already sets the MIR has-safepoint flag,
+# and a nogc one keeps the frame uncounted, so a GC-slot spill there would force a counted frame on an `r12`/`r13`
+# unlocked no-heap-regs function.
+def xa_air_ra_allow_gc_spill_p(mfn, catch_p, sps):
+    return (
+        True
+        if (not (mfn[4] is None))
+        else al_or(
+            (al_bool((not (mfn[5] is None))) if al_truthy(catch_p) else None),
+            lambda: al_bool((not (sps is None)))
+        )
+    )
 
 # Prepends the partner events of one edge-copy list (`(dst . src)` to `ein`, `(src . dst)` to `eout`; self-copies
 # skipped).

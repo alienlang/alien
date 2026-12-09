@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 136 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 117 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -15,8 +15,6 @@ alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, us
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
-fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
-fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// True when `fn` carries the `-O2` `loop-opt` attribute.
@@ -90,7 +88,8 @@ pub fn xa_air_ipa_origin_name(fn_: Val) -> Val {
     }
 }
 
-/// Strips `entry`, `ffi-export`, and `ipa-owner` attributes from `attrs` for a specialized clone.
+/// Strips `entry`, `ffi-export`, `ipa-owner`, `raw-mv`, `raw-f64-v2`, and `closed-world` attributes from `attrs`
+/// for a specialized clone (IPA clones emit plain calls without `(attr abi ...)`).
 pub fn xa_air_ipa_strip_clone_attrs(attrs: Val, acc: Val) -> Val {
     if attrs.is_none() {
         reverse(acc)
@@ -102,13 +101,41 @@ pub fn xa_air_ipa_strip_clone_attrs(attrs: Val, acc: Val) -> Val {
             if (a == "ffi-export") {
                 true
             } else {
-                if pairp(a) {
-                    {
-                        let k = head(a).to_string();
-                        ((k == "entry") || ((k == "ffi-export") || (k == "ipa-owner")))
-                    }
+                if (a == "raw-mv") {
+                    true
                 } else {
-                    None
+                    if (a == "raw-f64-v2") {
+                        true
+                    } else {
+                        if (a == "closed-world") {
+                            true
+                        } else {
+                            al_or(
+                                if symbolp(a) {
+                                    {
+                                        let s = symbol_to_string(a);
+                                        ((s == "raw-mv") || ((s == "raw-f64-v2") || (s == "closed-world")))
+                                    }
+                                } else {
+                                    None
+                                },
+                                || if pairp(a) {
+                                    {
+                                        let k = head(a).to_string();
+                                        (
+                                            (k == "entry") ||
+                                            (
+                                                (k == "ffi-export") ||
+                                                ((k == "ipa-owner") || ((k == "raw-mv") || ((k == "raw-f64-v2") || (k == "closed-world"))))
+                                            )
+                                        )
+                                    }
+                                } else {
+                                    None
+                                }
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -116,6 +143,24 @@ pub fn xa_air_ipa_strip_clone_attrs(attrs: Val, acc: Val) -> Val {
         xa_air_ipa_strip_clone_attrs(tail(attrs), acc)
     } else {
         xa_air_ipa_strip_clone_attrs(tail(attrs), cons(head(attrs), acc))
+    }
+}
+
+/// Attributes of a W13-C twin of a function with attributes `attrs`: the clone strip, but keeping the W13-B convention
+/// flags (`raw-mv`, `raw-f64-v2`, `closed-world`), since a twin has the same parameters and reps and its redirected call
+/// sites keep their `(attr abi ...)` clause.
+pub fn xa_air_ipa_twin_attrs(attrs: Val) -> Val {
+    let a0 = xa_air_ipa_strip_clone_attrs(attrs, None);
+    let a1 = if al_truthy(&(xa_air_v_has_attr_p(attrs, "closed-world"))) {
+        cons("closed-world", a0)
+    } else {
+        a0
+    };
+    let a2 = (if al_truthy(&(xa_air_v_has_attr_p(attrs, "raw-mv"))) { cons("raw-mv", a1) } else { a1 });
+    if al_truthy(&(xa_air_v_has_attr_p(attrs, "raw-f64-v2"))) {
+        cons("raw-f64-v2", a2)
+    } else {
+        a2
     }
 }
 
@@ -895,11 +940,12 @@ pub fn xa_air_ipa_get_lam_tgt(lname: Val, lfn: Val, nc: i64, caller_attrs: Val, 
 }
 
 /// Obtains or builds the specialized HOF clone for `(hof idx lname lfn nc an)` within clone budgets (<=4/callee, <=24/mod).
-/// Returns `(spec-name . st2)` or nil.
+/// Returns `(spec-name . st2)` or nil. The cache key `<idx>:<nc>:<len hname>:<hname><lname>` is injective (decimal
+/// integers, length-prefixed `hname`), so no function-name text can make two specializations share one clone.
 pub fn xa_air_ipa_get_hof_spec(hof: Val, idx: i64, lname: Val, lfn: Val, nc: i64, an: Val, caller_attrs: Val, st: Val) -> Val {
     let hname = xa_air_fn_name(hof);
     let hcache = nth(2, st);
-    let hkey = concat(hname, concat("x01", concat(idx.to_string(), concat("x01", concat(lname, concat("x01", nc.to_string()))))));
+    let hkey = concat(idx.to_string(), concat(":", concat(nc.to_string(), concat(":", concat(hname.len().to_string(), concat(":", concat(hname, lname)))))));
     let hit = hcache.get(hkey);
     if (!hit.is_none()) {
         cons(hit, st)
@@ -1219,646 +1265,6 @@ pub fn xa_air_ipa_spec_hof(funcs: Val, data_kinds: Val) -> Val {
         let fm2 = xa_air_sroa_fn_map(r1, HashMap::new());
         let st2 = vec![fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), None];
         head(xa_air_ipa_spec_hof_loop(r1, r1, st2, None, None))
-    }
-}
-
-/// Finds the instruction index defining SSA variable `nm` in `insts`, or -1.
-pub fn xa_air_ipa_find_def_idx(insts: Val, i: i64, n: i64, nm: Val) -> Val {
-    if (i >= n) {
-        -1
-    } else if (xa_air_sroa_dst1(al_vec_ref(insts, i)) == nm) {
-        i
-    } else {
-        xa_air_ipa_find_def_idx(insts, al_wrap((i + 1)), n, nm)
-    }
-}
-
-/// Resolves `opnd` to a constant symbol name if defined in `fn` by `(h.const (sym S))`, else nil.
-pub fn xa_air_ipa_const_sym_of(opnd: Val, fn_: Val) -> Val {
-    if (!(al_eq(xa_air_v_op_tag(opnd), sym("var")))) {
-        None
-    } else {
-        let ve = xa_air_fn_valtbl(fn_).get(xa_air_v_op_arg1(opnd));
-        if (ve.is_none() || (!(nth(5, ve) == "h.const"))) {
-            None
-        } else {
-            let ins = al_vec_ref(xa_air_blk_insts(al_vec_ref(xa_air_fn_blocks(fn_), nth(3, ve))), nth(4, ve));
-            let args = xa_air_inst_args(ins);
-            if (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) {
-                xa_air_v_op_arg1(head(args)).to_string()
-            } else {
-                None
-            }
-        }
-    }
-}
-
-/// Scans instructions between `alloc-idx+1` and `tag-idx-1` for stores into raw-i64-struct `pnm`.
-/// Returns `(sym-name slots-map del-map store-cnt)` or nil on mismatch.
-pub fn xa_air_ipa_scan_raw_stores(insts: Val, i: i64, end: i64, pnm: Val, nf: i64, fn_: Val, sym_nm: Val, slots: Val, dels: Val, scnt: i64) -> Val {
-    if (i >= end) {
-        if ((!sym_nm.is_none()) && (slots.len() == nf) && (scnt == al_wrap((nf + 1)))) {
-            vec![sym_nm, slots, dels, scnt]
-        } else {
-            None
-        }
-    } else {
-        let ins = al_vec_ref(insts, i);
-        let op = xa_air_inst_op(ins).to_string();
-        let args = xa_air_inst_args(ins);
-        let p_used = xa_air_ipa_ops_ref_p(args, map_put(HashMap::new(), pnm, true));
-        if (!al_truthy(&(p_used))) {
-            xa_air_ipa_scan_raw_stores(insts, al_wrap((i + 1)), end, pnm, nf, fn_, sym_nm, slots, dels, scnt)
-        } else if (!((op == "l.store") &&
-            (xa_list_len(args) == 4) &&
-            al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) &&
-            (xa_air_v_op_arg1(nth(1, args)) == pnm))) {
-            None
-        } else {
-            let sty = xa_air_sroa_imm_type(nth(0, args));
-            let off = xa_air_sroa_imm_int(nth(2, args));
-            let val_op = nth(3, args);
-            if ((sty == "val") && (!off.is_none()) && (off == 8) && sym_nm.is_none()) {
-                let sn = xa_air_ipa_const_sym_of(val_op, fn_);
-                if sn.is_none() {
-                    None
-                } else {
-                    xa_air_ipa_scan_raw_stores(insts, al_wrap((i + 1)), end, pnm, nf, fn_, sn, slots, map_put(dels, i, true), al_wrap((scnt + 1)))
-                }
-            } else if ((sty == "i64") && (!off.is_none()) && (off >= 16) && (al_mod(al_wrap((off - 16)), 8) == 0)) {
-                let slot = al_wrap(al_div(al_wrap((off - 16)), 8));
-                if ((slot < 0) || (slot >= nf) || slots.contains_key(slot)) {
-                    None
-                } else {
-                    xa_air_ipa_scan_raw_stores(insts, al_wrap((i + 1)), end, pnm, nf, fn_, sym_nm, map_put(slots, slot, val_op), map_put(dels, i, true), al_wrap((scnt + 1)))
-                }
-            } else {
-                None
-            }
-        }
-    }
-}
-
-/// Collects ordered slot operands `0..nf-1` from `slots-map`.
-pub fn xa_air_ipa_slots_list(slots: Val, k: i64, nf: i64, acc: Val) -> Val {
-    if (k >= nf) {
-        reverse(acc)
-    } else {
-        xa_air_ipa_slots_list(slots, al_wrap((k + 1)), nf, cons(slots.get(k), acc))
-    }
-}
-
-/// Recognizes a fresh `raw-i64-struct` allocation ending at `tag-idx` in `insts`, returning `(shape ftys fops dels)` or nil.
-pub fn xa_air_ipa_match_raw_ret(insts: Val, tag_idx: i64, tag_ins: Val, fn_: Val, use_cnt: Val) -> Val {
-    let targs = xa_air_inst_args(tag_ins);
-    if (!((xa_list_len(targs) == 2) &&
-        al_eq(xa_air_v_op_tag(head(targs)), sym("var")) &&
-        (xa_air_sroa_imm_int(nth(1, targs)) == 5))) {
-        None
-    } else {
-        let pnm = xa_air_v_op_arg1(head(targs));
-        let aidx = xa_air_ipa_find_def_idx(insts, 0, tag_idx, pnm);
-        if (aidx < 0) {
-            None
-        } else {
-            let ains = al_vec_ref(insts, aidx);
-            let aop = xa_air_inst_op(ains).to_string();
-            let aargs = xa_air_inst_args(ains);
-            let sz = if ((aop == "l.alloc") && (xa_list_len(aargs) == 2)) {
-                xa_air_sroa_imm_int(nth(0, aargs))
-            } else {
-                None
-            };
-            let hdr = (if (!sz.is_none()) { xa_air_sroa_imm_int(nth(1, aargs)) } else { None });
-            let nf = if ((!sz.is_none()) && (sz >= 24) && (al_mod(al_wrap((sz - 16)), 8) == 0)) {
-                al_wrap(al_div(al_wrap((sz - 16)), 8))
-            } else {
-                -1
-            };
-            if ((nf < 1) ||
-                (nf > 4) ||
-                hdr.is_none() ||
-                (!((hdr & 255) == 152)) ||
-                (!(xa_air_ipa_get_cnt(use_cnt, pnm) == al_wrap((nf + 2))))) {
-                None
-            } else {
-                let sr = xa_air_ipa_scan_raw_stores(insts, al_wrap((aidx + 1)), tag_idx, pnm, nf, fn_, None, HashMap::new(), map_put(map_put(HashMap::new(), aidx, true), tag_idx, true), 0);
-                if sr.is_none() {
-                    None
-                } else {
-                    vec![
-                        vec![sym("raw-i64"), sz, hdr, nth(0, sr), nf],
-                        xa_air_ipa_repeat(nf, "i64", None),
-                        xa_air_ipa_slots_list(nth(1, sr), 0, nf, None),
-                        nth(2, sr)
-                    ]
-                }
-            }
-        }
-    }
-}
-
-/// Recognizes a single `ret` block's fresh aggregate return `(shape ftys fops dels)` or nil.
-pub fn xa_air_ipa_match_ret_blk(blk: Val, fn_: Val, use_cnt: Val) -> Val {
-    let term = xa_air_blk_term(blk);
-    let targs = xa_air_term_args(term);
-    if (!(pairp(targs) && tail(targs).is_none() && al_eq(xa_air_v_op_tag(head(targs)), sym("var")))) {
-        None
-    } else {
-        let rv = xa_air_v_op_arg1(head(targs));
-        let insts = xa_air_blk_insts(blk);
-        let ni = insts.len();
-        let didx = if (xa_air_ipa_get_cnt(use_cnt, rv) == 1) {
-            xa_air_ipa_find_def_idx(insts, 0, ni, rv)
-        } else {
-            -1
-        };
-        if (didx < 0) {
-            None
-        } else {
-            let ins = al_vec_ref(insts, didx);
-            let op = xa_air_inst_op(ins).to_string();
-            let args = xa_air_inst_args(ins);
-            let na = xa_list_len(args);
-            if ((op == "h.cons") && (na == 2)) {
-                vec![vec![sym("cons")], vec!["val", "val"], args, map_put(HashMap::new(), didx, true)]
-            } else if ((op == "h.vec.new") && (na >= 1) && (na <= 5)) {
-                let sym0 = (if (na >= 2) { xa_air_ipa_const_sym_of(head(args), fn_) } else { None });
-                if (!sym0.is_none()) {
-                    vec![
-                        vec![sym("vec"), na, sym0],
-                        xa_air_ipa_repeat(al_wrap((na - 1)), "val", None),
-                        tail(args),
-                        map_put(HashMap::new(), didx, true)
-                    ]
-                } else if (na <= 4) {
-                    vec![
-                        vec![sym("vec"), na, None],
-                        xa_air_ipa_repeat(na, "val", None),
-                        args,
-                        map_put(HashMap::new(), didx, true)
-                    ]
-                } else {
-                    None
-                }
-            } else if (op == "l.tag") {
-                xa_air_ipa_match_raw_ret(insts, didx, ins, fn_, use_cnt)
-            } else {
-                None
-            }
-        }
-    }
-}
-
-/// Walks all blocks of `fn` verifying every `ret` returns the same fresh aggregate shape; returns `(shape ftys rmap)` or nil.
-pub fn xa_air_ipa_ret_scan_blks(blocks: Val, b: i64, nb: i64, fn_: Val, use_cnt: Val, shape: Val, ftys: Val, rmap: Val) -> Val {
-    if (b >= nb) {
-        if (shape.is_none() || (rmap.len() == 0)) {
-            None
-        } else {
-            vec![shape, ftys, rmap]
-        }
-    } else {
-        let blk = al_vec_ref(blocks, b);
-        let term = xa_air_blk_term(blk);
-        let op = (if term.is_none() { "" } else { xa_air_term_op(term).to_string() });
-        if ((op == "jump") || (op == "br") || (op == "switch") || (op == "trap")) {
-            xa_air_ipa_ret_scan_blks(blocks, al_wrap((b + 1)), nb, fn_, use_cnt, shape, ftys, rmap)
-        } else if (op == "ret") {
-            let m = xa_air_ipa_match_ret_blk(blk, fn_, use_cnt);
-            if (m.is_none() || ((!shape.is_none()) && (!(shape == nth(0, m))))) {
-                None
-            } else {
-                xa_air_ipa_ret_scan_blks(blocks, al_wrap((b + 1)), nb, fn_, use_cnt, nth(0, m), nth(1, m), map_put(rmap, b, cons(nth(2, m), nth(3, m))))
-            }
-        } else {
-            None
-        }
-    }
-}
-
-/// True when every terminator of `blocks` from `b` is a `jump` / `br` / `switch` / `trap`, or a `ret` of one variable
-/// its own block defines by `h.cons`, `h.vec.new` or `l.tag`: the use-count-free shape test xa-air-ipa-ret-scan-blks
-/// needs to pass, so the whole-function use count is only taken for a function that can still match.
-pub fn xa_air_ipa_ret_shape_p(blocks: Val, b: i64, nb: i64) -> Val {
-    if (b >= nb) {
-        true
-    } else {
-        let blk = al_vec_ref(blocks, b);
-        let term = xa_air_blk_term(blk);
-        let op = (if term.is_none() { "" } else { xa_air_term_op(term).to_string() });
-        if ((op == "jump") || (op == "br") || (op == "switch") || (op == "trap")) {
-            xa_air_ipa_ret_shape_p(blocks, al_wrap((b + 1)), nb)
-        } else if (!(op == "ret")) {
-            None
-        } else {
-            let targs = xa_air_term_args(term);
-            let insts = xa_air_blk_insts(blk);
-            let di = if (pairp(targs) && tail(targs).is_none() && al_eq(xa_air_v_op_tag(head(targs)), sym("var"))) {
-                xa_air_ipa_find_def_idx(insts, 0, insts.len(), xa_air_v_op_arg1(head(targs)))
-            } else {
-                -1
-            };
-            let dop = (if (di < 0) { "" } else { (xa_air_inst_op(al_vec_ref(insts, di))).to_string() });
-            if ((dop == "h.cons") || (dop == "h.vec.new") || (dop == "l.tag")) {
-                xa_air_ipa_ret_shape_p(blocks, al_wrap((b + 1)), nb)
-            } else {
-                None
-            }
-        }
-    }
-}
-
-/// Analyzes `fn` as a single-shape fresh-aggregate returner; returns `(shape ftys rmap)` or nil.
-pub fn xa_air_ipa_ret_analyze(fn_: Val) -> Val {
-    if ((!(xa_air_fn_rets(fn_) == vec!["val"])) ||
-        (!(al_truthy(&(xa_air_ipa_ret_shape_p(xa_air_fn_blocks(fn_), 0, xa_air_fn_blocks(fn_).len()))))) ||
-        (!(al_truthy(&(xa_air_ipa_callee_ok_p(fn_, 600)))))) {
-        None
-    } else {
-        let blocks = xa_air_fn_blocks(fn_);
-        let nb = blocks.len();
-        let use_cnt = xa_air_opt_count_uses_blks(blocks, 0, nb, HashMap::new());
-        xa_air_ipa_ret_scan_blks(blocks, 0, nb, fn_, use_cnt, None, None, HashMap::new())
-    }
-}
-
-/// Drops instruction indices in `dels` from `insts`.
-pub fn xa_air_ipa_drop_inst_idxs(insts: Val, i: i64, n: i64, dels: Val, acc: Val) -> Val {
-    if (i >= n) {
-        xa_air_list_to_vec(reverse(acc))
-    } else {
-        xa_air_ipa_drop_inst_idxs(insts, al_wrap((i + 1)), n, dels, (if dels.contains_key(i) { acc } else { cons(al_vec_ref(insts, i), acc) }))
-    }
-}
-
-/// Rewrites blocks of `fn` into its unboxed multi-return clone body.
-pub fn xa_air_ipa_ret_clone_blks(blocks: Val, b: i64, nb: i64, rmap: Val, acc: Val) -> Val {
-    if (b >= nb) {
-        xa_air_list_to_vec(reverse(acc))
-    } else {
-        let blk = al_vec_ref(blocks, b);
-        let ri = rmap.get(b);
-        if ri.is_none() {
-            xa_air_ipa_ret_clone_blks(blocks, al_wrap((b + 1)), nb, rmap, cons(blk, acc))
-        } else {
-            let insts = xa_air_blk_insts(blk);
-            let ninsts = xa_air_ipa_drop_inst_idxs(insts, 0, insts.len(), tail(ri), None);
-            let t0 = xa_air_blk_term(blk);
-            let nterm = xa_air_mk_term("ret", head(ri), xa_air_term_src(t0), None);
-            xa_air_ipa_ret_clone_blks(blocks, al_wrap((b + 1)), nb, rmap, cons(
-                xa_air_mk_blk(
-                    xa_air_blk_id(blk),
-                    xa_air_blk_name(blk),
-                    xa_air_blk_params(blk),
-                    ninsts,
-                    nterm,
-                    xa_air_blk_attrs(blk)
-                ),
-                acc
-            ))
-        }
-    }
-}
-
-/// Clones `fn` into an unboxed multi-return function `new-name` returning `ftys`.
-pub fn xa_air_ipa_ret_clone(fn_: Val, new_name: Val, ftys: Val, rmap: Val, caller_attrs: Val) -> Val {
-    let blocks = xa_air_fn_blocks(fn_);
-    let nblks = xa_air_ipa_ret_clone_blks(blocks, 0, blocks.len(), rmap, None);
-    let nattrs = xa_air_ipa_clone_attrs(xa_air_fn_attrs(fn_), caller_attrs, xa_air_ipa_origin_name(fn_));
-    xa_air_opt_rebuild_fn(
-        xa_air_mk_fn(
-            new_name,
-            xa_air_fn_params(fn_),
-            ftys,
-            xa_air_fn_effects(fn_),
-            xa_air_fn_caps(fn_),
-            nblks,
-            HashMap::new(),
-            None,
-            HashMap::new(),
-            nattrs
-        ),
-        nblks
-    )
-}
-
-/// True when `nm` immediately escapes in `insts` (passed to any call or compared by `h.eq`).
-pub fn xa_air_ipa_var_escapes_insts_p(insts: Val, i: i64, n: i64, vset: Val) -> Val {
-    if (i >= n) {
-        None
-    } else {
-        let ins = al_vec_ref(insts, i);
-        let op = xa_air_inst_op(ins).to_string();
-        if (((op == "call") ||
-                (op == "call.u") ||
-                (op == "call.rt") ||
-                (op == "call.clo") ||
-                (op == "h.mv.call") ||
-                (op == "h.eq")) &&
-            al_truthy(&(xa_air_ipa_ops_ref_p(xa_air_inst_args(ins), vset)))) {
-            true
-        } else {
-            xa_air_ipa_var_escapes_insts_p(insts, al_wrap((i + 1)), n, vset)
-        }
-    }
-}
-
-/// True when `nm` immediately escapes in non-cold `blocks` (direct `ret`, `tailcall*`, call arg, or `h.eq`).
-pub fn xa_air_ipa_var_escapes_p(blocks: Val, b: i64, nb: i64, vset: Val) -> Val {
-    if (b >= nb) {
-        None
-    } else {
-        let blk = al_vec_ref(blocks, b);
-        let cold_p = xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "cold");
-        let insts = xa_air_blk_insts(blk);
-        let term = xa_air_blk_term(blk);
-        let top = (if term.is_none() { "" } else { xa_air_term_op(term).to_string() });
-        if ((!al_truthy(&(cold_p))) &&
-            (al_truthy(&(xa_air_ipa_var_escapes_insts_p(insts, 0, insts.len(), vset))) ||
-                (((top == "ret") || (top == "tailcall") || (top == "tailcall.u") || (top == "tailcall.clo")) &&
-                    al_truthy(&(xa_air_ipa_ops_ref_p(xa_air_term_args(term), vset)))))) {
-            true
-        } else {
-            xa_air_ipa_var_escapes_p(blocks, al_wrap((b + 1)), nb, vset)
-        }
-    }
-}
-
-/// Allocates fresh SSA destination specs `(name ty)` for each field type in `ftys`.
-pub fn xa_air_ipa_fresh_dsts(ftys: Val, used: Val, cnt: i64, dsts: Val, vars: Val) -> Val {
-    if ftys.is_none() {
-        vec![reverse(dsts), reverse(vars), used, cnt]
-    } else {
-        let fr = xa_air_opt_fresh_var("ipa_f", cnt, used);
-        let nm = head(fr);
-        let ncnt = tail(fr);
-        xa_air_ipa_fresh_dsts(tail(ftys), map_put(used, nm, true), ncnt, cons(vec![nm, head(ftys)], dsts), cons(vec![sym("var"), nm], vars))
-    }
-}
-
-/// Emits raw-i64-struct field stores `off = 16 + 8*k` onto reversed `acc`.
-pub fn xa_air_ipa_emit_raw_stores(fvars: Val, pvar: Val, k: i64, src: Val, acc: Val) -> Val {
-    if fvars.is_none() {
-        acc
-    } else {
-        xa_air_ipa_emit_raw_stores(tail(fvars), pvar, al_wrap((k + 1)), src, cons(
-            xa_air_mk_inst(
-                None,
-                "l.store",
-                vec![
-                    vec![sym("imm-type"), "i64"],
-                    pvar,
-                    vec![sym("imm-i"), al_wrap((16 + al_wrap((k * 8))))],
-                    head(fvars)
-                ],
-                None,
-                src,
-                None
-            ),
-            acc
-        ))
-    }
-}
-
-/// Emits local reconstruction of `r-dst` from unboxed field vars `fvars` according to `shape`, onto reversed `acc`.
-pub fn xa_air_ipa_emit_recon(shape: Val, r_dst: Val, fvars: Val, src: Val, used: Val, cnt: i64, acc: Val) -> Val {
-    let kind = head(shape);
-    if al_eq(kind, sym("cons")) {
-        vec![cons(xa_air_mk_inst(vec![r_dst], "h.cons", fvars, None, src, None), acc), used, cnt]
-    } else if al_eq(kind, sym("vec")) {
-        let sym0 = nth(2, shape);
-        if sym0.is_none() {
-            vec![cons(xa_air_mk_inst(vec![r_dst], "h.vec.new", fvars, None, src, None), acc), used, cnt]
-        } else {
-            let fr = xa_air_opt_fresh_var("ipa_s", cnt, used);
-            let snm = head(fr);
-            let ncnt = tail(fr);
-            let u1 = map_put(used, snm, true);
-            let cins = xa_air_mk_inst(vec![vec![snm, "val"]], "h.const", vec![vec![sym("imm-sym"), sym0]], None, src, None);
-            let vins = xa_air_mk_inst(vec![r_dst], "h.vec.new", cons(vec![sym("var"), snm], fvars), None, src, None);
-            vec![cons(vins, cons(cins, acc)), u1, ncnt]
-        }
-    } else if al_eq(kind, sym("raw-i64")) {
-        let sz = nth(1, shape);
-        let hdr = nth(2, shape);
-        let sym0 = nth(3, shape);
-        let f1 = xa_air_opt_fresh_var("ipa_s", cnt, used);
-        let snm = head(f1);
-        let u1 = map_put(used, snm, true);
-        let f2 = xa_air_opt_fresh_var("ipa_p", tail(f1), u1);
-        let pnm = head(f2);
-        let u2 = map_put(u1, pnm, true);
-        let pvar = vec![sym("var"), pnm];
-        let cins = xa_air_mk_inst(vec![vec![snm, "val"]], "h.const", vec![vec![sym("imm-sym"), sym0]], None, src, None);
-        let ains = xa_air_mk_inst(
-            vec![vec![pnm, "ptr"]],
-            "l.alloc",
-            vec![vec![sym("imm-i"), sz], vec![sym("imm-i"), hdr]],
-            None,
-            src,
-            None
-        );
-        let s0 = xa_air_mk_inst(
-            None,
-            "l.store",
-            vec![vec![sym("imm-type"), "val"], pvar, vec![sym("imm-i"), 8], vec![sym("var"), snm]],
-            None,
-            src,
-            None
-        );
-        let acc1 = xa_air_ipa_emit_raw_stores(fvars, pvar, 0, src, cons(s0, cons(ains, cons(cins, acc))));
-        let tins = xa_air_mk_inst(vec![r_dst], "l.tag", vec![pvar, vec![sym("imm-i"), 5]], None, src, None);
-        vec![cons(tins, acc1), u2, tail(f2)]
-    } else {
-        vec![acc, used, cnt]
-    }
-}
-
-/// Obtains or builds the unboxed multi-return clone of `helper` in state `st = (fm ret-info rcache tot next-id new-fns)`.
-pub fn xa_air_ipa_get_ret_spec(hname: Val, hfn: Val, info: Val, caller_attrs: Val, st: Val) -> Val {
-    let rcache = nth(2, st);
-    let hit = rcache.get(hname);
-    if (!hit.is_none()) {
-        cons(hit, st)
-    } else if (nth(3, st) >= 24) {
-        None
-    } else {
-        let fr = xa_air_ipa_fresh_name("ret", nth(4, st), nth(0, st));
-        let snm = head(fr);
-        let nid = tail(fr);
-        let sfn = xa_air_ipa_ret_clone(hfn, snm, nth(1, info), nth(2, info), caller_attrs);
-        let st2 = vec![
-            map_put(nth(0, st), snm, sfn),
-            nth(1, st),
-            map_put(rcache, hname, snm),
-            al_wrap((nth(3, st) + 1)),
-            nid,
-            cons(sfn, nth(5, st))
-        ];
-        cons(snm, st2)
-    }
-}
-
-/// Rewrites eligible fresh-aggregate return calls in one caller block.
-pub fn xa_air_ipa_ret_caller_insts(insts: Val, i: i64, n: i64, caller: Val, caller_caps: Val, cblocks: Val, cnb: Val, st: Val, used: Val, cnt: i64, acc: Val, chg: Val) -> Val {
-    if (i >= n) {
-        vec![(if al_truthy(&(chg)) { xa_air_list_to_vec(reverse(acc)) } else { insts }), st, used, cnt, chg]
-    } else {
-        let ins = al_vec_ref(insts, i);
-        let op = xa_air_inst_op(ins).to_string();
-        let args = xa_air_inst_args(ins);
-        let dsts = xa_air_inst_dsts(ins);
-        let vt = xa_air_fn_valtbl(caller);
-        let hname = if ((op == "call") &&
-                pairp(args) &&
-                al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) &&
-                pairp(dsts) &&
-                tail(dsts).is_none() &&
-                (xa_air_v_dst_type(head(dsts)).to_string() == "val") &&
-                al_truthy(&(xa_air_ipa_call_ok_p(ins, vt)))) {
-            xa_air_v_op_arg1(head(args)).to_string()
-        } else {
-            None
-        };
-        let info = if (hname.is_none() || (hname == xa_air_fn_name(caller))) {
-            None
-        } else {
-            (nth(1, st)).get(hname)
-        };
-        let hfn = (if info.is_none() { None } else { (nth(0, st)).get(hname) });
-        if (hfn.is_none() ||
-            (!(al_truthy(&(xa_air_cap_allowed_p(
-                {
-                    let c = xa_air_fn_caps(hfn);
-                    if numberp(c) {
-                        c
-                    } else {
-                        0
-                    }
-                },
-                caller_caps
-            ))))) ||
-            (!(al_truthy(&(xa_air_opt_h_inline_args_match_p(tail(args), xa_air_fn_params(hfn), vt))))) ||
-            al_truthy(&(xa_air_ipa_var_escapes_p(cblocks, 0, cnb, map_put(HashMap::new(), xa_air_v_dst_name(head(dsts)), true))))) {
-            xa_air_ipa_ret_caller_insts(insts, al_wrap((i + 1)), n, caller, caller_caps, cblocks, cnb, st, used, cnt, cons(ins, acc), chg)
-        } else {
-            let sr = xa_air_ipa_get_ret_spec(hname, hfn, info, xa_air_fn_attrs(caller), st);
-            if sr.is_none() {
-                xa_air_ipa_ret_caller_insts(insts, al_wrap((i + 1)), n, caller, caller_caps, cblocks, cnb, st, used, cnt, cons(ins, acc), chg)
-            } else {
-                let snm = head(sr);
-                let st2 = tail(sr);
-                let ftys = nth(1, info);
-                let fd = xa_air_ipa_fresh_dsts(ftys, used, cnt, None, None);
-                let cattrs = (if (xa_list_len(ftys) >= 2) { vec![vec!["mv-exact", true]] } else { None });
-                let cins = xa_air_mk_inst(
-                    nth(0, fd),
-                    "call",
-                    cons(vec![sym("imm-sym"), snm], tail(args)),
-                    None,
-                    xa_air_inst_src(ins),
-                    cattrs
-                );
-                let rc = xa_air_ipa_emit_recon(nth(0, info), head(dsts), nth(1, fd), xa_air_inst_src(ins), nth(2, fd), nth(3, fd), cons(cins, acc));
-                xa_air_ipa_ret_caller_insts(insts, al_wrap((i + 1)), n, caller, caller_caps, cblocks, cnb, st2, nth(1, rc), nth(2, rc), nth(0, rc), true)
-            }
-        }
-    }
-}
-
-/// Rewrites all blocks of `caller` for return-value SROA.
-pub fn xa_air_ipa_ret_caller_blks(blocks: Val, b: i64, nb: i64, caller: Val, caller_caps: Val, st: Val, used: Val, cnt: i64, acc: Val, chg: Val) -> Val {
-    if (b >= nb) {
-        vec![(if al_truthy(&(chg)) { xa_air_list_to_vec(reverse(acc)) } else { blocks }), st, chg]
-    } else {
-        let blk = al_vec_ref(blocks, b);
-        let insts = xa_air_blk_insts(blk);
-        let ir = xa_air_ipa_ret_caller_insts(insts, 0, insts.len(), caller, caller_caps, blocks, nb, st, used, cnt, None, None);
-        let nblk = if al_truthy(&(nth(4, ir))) {
-            xa_air_mk_blk(
-                xa_air_blk_id(blk),
-                xa_air_blk_name(blk),
-                xa_air_blk_params(blk),
-                nth(0, ir),
-                xa_air_blk_term(blk),
-                xa_air_blk_attrs(blk)
-            )
-        } else {
-            blk
-        };
-        xa_air_ipa_ret_caller_blks(blocks, al_wrap((b + 1)), nb, caller, caller_caps, nth(1, ir), nth(2, ir), nth(3, ir), cons(nblk, acc), (if al_truthy(&(chg)) { chg } else { nth(4, ir) }))
-    }
-}
-
-/// Applies return-value SROA call-site rewriting to one `-O2` (`loop-opt`) caller.
-pub fn xa_air_ipa_ret_caller(fn_: Val, st: Val) -> Val {
-    if (!al_truthy(&(xa_air_ipa_loop_opt_p(fn_)))) {
-        cons(fn_, st)
-    } else {
-        let blocks = xa_air_fn_blocks(fn_);
-        let nb = blocks.len();
-        let ccaps = {
-            let c = xa_air_fn_caps(fn_);
-            if numberp(c) {
-                c
-            } else {
-                0
-            }
-        };
-        let used = {
-            let v = xa_air_fn_valtbl(fn_);
-            if mapp(v) {
-                v
-            } else {
-                HashMap::new()
-            }
-        };
-        let r = xa_air_ipa_ret_caller_blks(blocks, 0, nb, fn_, ccaps, st, used, 0, None, None);
-        if al_truthy(&(nth(2, r))) {
-            cons(xa_air_opt_rebuild_fn(fn_, nth(0, r)), nth(1, r))
-        } else {
-            cons(fn_, nth(1, r))
-        }
-    }
-}
-
-/// Builds the map of single-shape fresh-aggregate returners across `funcs`.
-pub fn xa_air_ipa_build_ret_info(fs: Val, acc: Val) -> Val {
-    if fs.is_none() {
-        acc
-    } else {
-        let fn_ = head(fs);
-        let an = xa_air_ipa_ret_analyze(fn_);
-        xa_air_ipa_build_ret_info(tail(fs), (if an.is_none() { acc } else { map_put(acc, xa_air_fn_name(fn_), an) }))
-    }
-}
-
-/// Iterates Pass B across all module functions, appending cloned unboxed return helpers.
-pub fn xa_air_ipa_ret_sroa_loop(fs: Val, orig: Val, st: Val, acc: Val, chg: Val) -> Val {
-    if fs.is_none() {
-        if (!al_truthy(&(chg))) {
-            orig
-        } else {
-            xa_append_fast(reverse(acc), reverse(nth(5, st)))
-        }
-    } else {
-        let fn_ = head(fs);
-        let r = xa_air_ipa_ret_caller(fn_, st);
-        let nfn = head(r);
-        xa_air_ipa_ret_sroa_loop(tail(fs), orig, tail(r), cons(nfn, acc), (if al_truthy(&(chg)) { chg } else { (!(al_eq(nfn, fn_))) }))
-    }
-}
-
-/// Pass B entry point: specializes fresh-aggregate returners for `-O2` (`loop-opt`) callers.
-pub fn xa_air_ipa_ret_sroa(funcs: Val, data_kinds: Val) -> Val {
-    let rinfo = xa_air_ipa_build_ret_info(funcs, HashMap::new());
-    if (rinfo.len() == 0) {
-        funcs
-    } else {
-        let fm = xa_air_sroa_fn_map(funcs, HashMap::new());
-        let st = vec![fm, rinfo, HashMap::new(), 0, 0, None];
-        xa_air_ipa_ret_sroa_loop(funcs, funcs, st, None, None)
     }
 }
 
@@ -2786,17 +2192,123 @@ pub fn xa_air_sroa_bx_has_box_p(blocks: Val, b: Val, nb: Val) -> Val {
     }
 }
 
-/// f64 box forwarding over one function, with module data kinds `dk` (label -> kind, or nil). Returns `fn` itself when
-/// it has no box, has a catch or arena region or a handler block, or nothing changes.
-pub fn xa_air_sroa_bx_fn(fn_: Val, dk: Val) -> Val {
+/// Raw `f64` operand an instruction triple from `i` boxes with H-to-L's own inline sequence (`l.alloc (i 16) (i 4312)`,
+/// the payload stored at offset 8, `l.tag` 5, as a raw-struct field read emits it) when the pointer has no other use,
+/// or nil.
+pub fn xa_air_sroa_bx_raw_box_op(insts: Val, i: i64, n: i64, uses: Val) -> Val {
+    if (al_wrap((i + 2)) >= n) {
+        None
+    } else {
+        let a = al_vec_ref(insts, i);
+        let s = al_vec_ref(insts, al_wrap((i + 1)));
+        let t2 = al_vec_ref(insts, al_wrap((i + 2)));
+        let aa = xa_air_inst_args(a);
+        let sa = xa_air_inst_args(s);
+        let ta = xa_air_inst_args(t2);
+        let p = xa_air_sroa_dst1(a);
+        if ((!p.is_none()) &&
+            (xa_air_inst_op(a).to_string() == "l.alloc") &&
+            (xa_air_sroa_imm_int(nth(0, aa)) == 16) &&
+            (xa_air_sroa_imm_int(nth(1, aa)) == 4312) &&
+            (xa_air_ipa_get_cnt(uses, p) == 2) &&
+            (xa_air_inst_op(s).to_string() == "l.store") &&
+            (xa_list_len(sa) == 4) &&
+            (xa_air_sroa_imm_type(nth(0, sa)) == "f64") &&
+            (xa_air_sroa_vname(nth(1, sa)) == p) &&
+            (xa_air_sroa_imm_int(nth(2, sa)) == 8) &&
+            (xa_air_inst_op(t2).to_string() == "l.tag") &&
+            (!xa_air_sroa_dst1(t2).is_none()) &&
+            (xa_list_len(ta) == 2) &&
+            (xa_air_sroa_vname(nth(0, ta)) == p) &&
+            (xa_air_sroa_imm_int(nth(1, ta)) == 5)) {
+            nth(3, sa)
+        } else {
+            None
+        }
+    }
+}
+
+/// Instructions of one block from `i` with every inline raw box triple folded into one `h.f64.box`. Returns
+/// `(insts-rev . changed)`.
+pub fn xa_air_sroa_bx_canon_insts(insts: Val, i: i64, n: i64, uses: Val, acc: Val, chg: Val) -> Val {
+    if (i >= n) {
+        cons(acc, chg)
+    } else {
+        let x = xa_air_sroa_bx_raw_box_op(insts, i, n, uses);
+        if x.is_none() {
+            xa_air_sroa_bx_canon_insts(insts, al_wrap((i + 1)), n, uses, cons(al_vec_ref(insts, i), acc), chg)
+        } else {
+            let t2 = al_vec_ref(insts, al_wrap((i + 2)));
+            xa_air_sroa_bx_canon_insts(insts, al_wrap((i + 3)), n, uses, cons(
+                xa_air_mk_inst(
+                    xa_air_inst_dsts(t2),
+                    "h.f64.box",
+                    vec![x],
+                    vec![vec!["kind", "f64"]],
+                    xa_air_inst_src(t2),
+                    None
+                ),
+                acc
+            ), true)
+        }
+    }
+}
+
+/// Blocks from `b` with their inline raw `f64` boxes folded (`xa-air-sroa-bx-canon-insts`), or nil when none folds.
+pub fn xa_air_sroa_bx_canon_blks(blocks: Val, b: i64, nb: i64, uses: Val, acc: Val, chg: Val) -> Val {
+    if (b >= nb) {
+        if al_truthy(&(chg)) {
+            xa_air_list_to_vec(reverse(acc))
+        } else {
+            None
+        }
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let insts = xa_air_blk_insts(blk);
+        let r = xa_air_sroa_bx_canon_insts(insts, 0, insts.len(), uses, None, None);
+        xa_air_sroa_bx_canon_blks(blocks, al_wrap((b + 1)), nb, uses, cons(
+            if al_truthy(&(tail(r))) {
+                xa_air_mk_blk(
+                    xa_air_blk_id(blk),
+                    xa_air_blk_name(blk),
+                    xa_air_blk_params(blk),
+                    xa_air_list_to_vec(reverse(head(r))),
+                    xa_air_blk_term(blk),
+                    xa_air_blk_attrs(blk)
+                )
+            } else {
+                blk
+            },
+            acc
+        ), (if al_truthy(&(chg)) { chg } else { tail(r) }))
+    }
+}
+
+/// `fn` with the inline raw `f64` boxes of its field reads written as `h.f64.box`, so forwarding can drop them.
+pub fn xa_air_sroa_bx_canon(fn_: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let nb = blocks.len();
+    let r = xa_air_sroa_bx_canon_blks(blocks, 0, nb, xa_air_opt_count_uses_blks(blocks, 0, nb, HashMap::new()), None, None);
+    if r.is_none() {
+        fn_
+    } else {
+        xa_air_opt_rebuild_fn(fn_, r)
+    }
+}
+
+/// f64 box forwarding over one function, with module data kinds `dk` (label -> kind, or nil), after folding its inline
+/// raw `f64` boxes into `h.f64.box` (`xa-air-sroa-bx-canon`). Returns `fn0` itself when it has no box, has a catch or
+/// arena region or a handler block, or nothing changes.
+pub fn xa_air_sroa_bx_fn(fn0: Val, dk: Val) -> Val {
+    let fn_ = xa_air_sroa_bx_canon(fn0);
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
     if (!(al_truthy(&(xa_air_sroa_bx_has_box_p(blocks, 0, nb))))) {
-        fn_
+        fn0
     } else {
         let sc = xa_air_sroa_bx_scan(blocks, 0, nb, dk, vec![HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), None, HashMap::new()], HashMap::new());
         if (((nth(0, sc)).len() == 0) || al_truthy(&(nth(4, sc)))) {
-            fn_
+            fn0
         } else {
             xa_air_sroa_bx_apply(fn_, blocks, nb, sc)
         }
@@ -2820,8 +2332,8 @@ pub fn xa_air_ipa_st_src_b() -> Val {
 }
 
 /// Runs the IPA self-test: checks HOF specialization, return-value SROA, gating, arity safety, `ipa-owner`,
-/// mode-attr propagation (`no-loop-vec`, `acr-preempt`), `bmask` stripping, and AIR verifier.
-/// Returns nil on success or a list of failing check names.
+/// mode-attr propagation (`no-loop-vec`, `acr-preempt`), `bmask` stripping, and AIR verifier, then the return-slot
+/// fixtures (`xa-air-ipa-ret-selftest`). Returns nil on success or a list of failing check names.
 pub fn xa_air_ipa_selftest() -> Val {
     let pr = xa_air_parse_str(concat("(air-module st_ipa\n", concat(xa_air_ipa_st_src_a(), xa_air_ipa_st_src_b())));
     if al_truthy(&(xa_air_err_p(pr))) {
@@ -2936,7 +2448,7 @@ pub fn xa_air_ipa_selftest() -> Val {
                     "ipa-drop-bmask"
                 )
             ],
-            None
+            xa_air_ipa_ret_selftest()
         )
     }
 }

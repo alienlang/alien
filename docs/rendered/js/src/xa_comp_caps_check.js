@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 165 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 167 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -922,6 +922,9 @@ function xaUqRo2argP(hn) {
     "f32-vec-ref",
     "i32-vec-ref",
     "u8-vec-ref",
+    "u8-vec-u16-at",
+    "u8-vec-u32-at",
+    "u8-vec-u56-at",
     "at",
     "get",
     "has",
@@ -1004,12 +1007,16 @@ function xaUqFreshRoP(hn, argc) {
 
 /**
  * Index of the packed vector an in-place SIMD builtin updates while only borrowing its other arguments (the f32
- * gather-dot builtins update their trailing out f64-vec, the f64 beam builtins and beam step their leading f64-vec
- * and the diversity selection its leading i32-vec), else -1.
+ * gather-dot builtins update their trailing out f64-vec, the f64 beam builtins and beam step their leading f64-vec,
+ * the diversity selection its leading i32-vec and `u8-vec-blit-2d` its destination u8-vec), else -1.
  */
 function xaUqRoUpdIdx(hn, argc) {
   if ((al_equal(argc, 8n) && al_equal(hn, "f32-vec-dot-batch"))) {
     return 7n;
+  } else if ((al_equal(argc, 8n) && al_equal(hn, "u8-vec-blit-2d"))) {
+    return 0n;
+  } else if ((al_equal(argc, 5n) && al_equal(hn, "u8-vec-copy"))) {
+    return 0n;
   } else if ((al_equal(argc, 7n) && al_equal(hn, "f32-vec-dot-rows"))) {
     return 6n;
   } else if ((al_equal(argc, 6n) && al_truthy(xaStrIn(hn, "u8-vec-hamming-rows", "u8-vec-adc-rows")))) {
@@ -1021,7 +1028,7 @@ function xaUqRoUpdIdx(hn, argc) {
     (al_equal(argc, 10n) && al_equal(hn, "f32-vec-rng-select")) ||
     (al_equal(argc, 10n) && al_equal(hn, "f32-beam-step")) ||
     (al_equal(argc, 10n) && al_equal(hn, "f32-beam-search")) ||
-    (al_equal(argc, 4n) && al_truthy(xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul"))))) {
+    (al_equal(argc, 4n) && al_truthy(xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))))) {
     return 0n;
   } else {
     return -1n;
@@ -1039,14 +1046,39 @@ function xaUqDropNth(args, tidx, i, acc) {
   }
 }
 
+/** Borrow pairs `bs` without those naming variable `nm`, in order. */
+function xaUqDropBorrowNm(bs, nm, acc) {
+  if ((bs === null)) {
+    return reverse(acc);
+  } else if (al_equal(tail(head(bs)), nm)) {
+    return xaUqDropBorrowNm(tail(bs), nm, acc);
+  } else {
+    return xaUqDropBorrowNm(tail(bs), nm, cons(head(bs), acc));
+  }
+}
+
 /**
- * Evaluates an xa-uq-ro-upd-idx updater: borrow the other arguments read-only, then consume the updated f64-vec
+ * Borrows the sibling arguments `ro` of an xa-uq-ro-upd-idx updater must keep alive. `u8-vec-blit-2d` and
+ * `u8-vec-copy` may also read their own bare-symbol destination as the source (an in-place move/scroll): the runtime
+ * reads every source byte before the call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
+ */
+function xaUqRoUpdBorrows(hn, ro, targ, env) {
+  const bs = xaUqCollectRoBorrows(ro, env, null);
+  if ((al_truthy(xaStrIn(hn, "u8-vec-blit-2d", "u8-vec-copy")) && symbolp(targ) && (!(targ === null)))) {
+    return xaUqDropBorrowNm(bs, al_str(targ), null);
+  } else {
+    return bs;
+  }
+}
+
+/**
+ * Evaluates an xa-uq-ro-upd-idx updater: borrow the other arguments read-only, then consume the updated packed vector
  * (uniqueness flows to the result, as for `f64-vec-axpy`) and reject a borrowed `!T` consumed by that target.
  */
 function xaUqEvalRoUpd(hn, args, tidx, env, dead, uid, kstk, state) {
   const ro = xaUqDropNth(args, tidx, 0n, null);
   const targ = nth(tidx, args);
-  const bs = xaUqCollectRoBorrows(ro, env, null);
+  const bs = xaUqRoUpdBorrows(hn, ro, targ, env);
   const k3 = ((bs === null) ? kstk : cons([sym("chk-borrows"), bs], kstk));
   const k2 = cons([sym("ro-upd-done"), env, xaAirLRoUpdBase(hn), hn], k3);
   return xaUqEvalRoArgsLoop(ro, env, dead, uid, cons([sym("ro-upd-target"), targ, env], k2), state);
@@ -1067,7 +1099,16 @@ function xaUqUpdResultBase(hn, vbase) {
     return "f32-vec";
   } else if (al_equal(hn, "i32-vec-set")) {
     return "i32-vec";
-  } else if (al_truthy(xaStrIn(hn, "u8-vec-set", "u8-vec-copy-str"))) {
+  } else if (al_truthy(xaStrIn(
+    hn,
+    "u8-vec-set",
+    "u8-vec-set-u16",
+    "u8-vec-set-u32",
+    "u8-vec-set-u56",
+    "u8-vec-copy-str",
+    "u8-vec-copy-str-2d",
+    "u8-vec-fill"
+  ))) {
     return "u8-vec";
   } else if (al_equal(hn, "vec-set")) {
     return "vec";
@@ -1095,9 +1136,14 @@ function xaUqUpdTargetIdx(hn, argc) {
         al_equal(hn, "f32-vec-set") ||
         al_equal(hn, "i32-vec-set") ||
         al_equal(hn, "u8-vec-set") ||
+        al_equal(hn, "u8-vec-set-u16") ||
+        al_equal(hn, "u8-vec-set-u32") ||
+        al_equal(hn, "u8-vec-set-u56") ||
         al_equal(hn, "u8-vec-copy-str") ||
         al_equal(hn, "map-put") ||
         al_equal(hn, "ffi-read-f64-vec-into!"))) ||
+    (al_equal(argc, 4n) && al_equal(hn, "u8-vec-fill")) ||
+    (al_equal(argc, 5n) && al_equal(hn, "u8-vec-copy-str-2d")) ||
     (al_equal(argc, 2n) && (al_equal(hn, "map-del") || al_equal(hn, "del"))))) {
     return 0n;
   } else {
@@ -1652,7 +1698,7 @@ function xaUqEvalCall(hn, args, borrowP, env, dead, uid, kstk, state) {
           const uhit = xaUqUtblGet(hn, utbl);
           const pu = (((uhit === null) || (tail(uhit) === null)) ? null : head(tail(uhit)));
           const ru = (((uhit === null) || (tail(uhit) === null)) ? null : tail(tail(uhit)));
-          const bs = xaBorCollectLent(args, pu, env, null);
+          const bs = xaBorCollectLent(xaNtUnprojArgs(args, xaNthSafe(4n, state), null), pu, env, null);
           const k1 = cons([sym("ret-fn"), ru], kstk);
           return xaUqEvalFnArgs(args, 0n, pu, hn, env, dead, uid, ((bs === null) ? k1 : cons([sym("chk-borrows"), bs], k1)), state);
         } else {
@@ -1669,7 +1715,8 @@ function xaUqEvalCall(hn, args, borrowP, env, dead, uid, kstk, state) {
             (al_equal(argc, 2n) && al_truthy(xaUqRo2argP(bhn))) ||
             (al_equal(argc, 3n) &&
               al_truthy(xaStrIn(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) ||
-            (al_equal(argc, 4n) && al_equal(bhn, "crc32c-u8-vec")) ||
+            (al_equal(argc, 4n) &&
+              al_truthy(xaStrIn(bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update"))) ||
             (al_equal(argc, 5n) &&
               al_truthy(xaStrIn(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at"))))) {
             return xaUqEvalRoArgs(args, env, dead, uid, kstk, state);

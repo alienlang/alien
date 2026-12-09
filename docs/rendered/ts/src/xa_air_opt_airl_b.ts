@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 207 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 208 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -317,14 +317,11 @@ export function xaAirOptHBothFixAttrsP(attrs: unknown): unknown {
   return (pairp(attrs) ? xaAirOptHBothFixAttrsLoop(attrs, 0n) : null);
 }
 
-/** Returns the logical complement predicate key for proven-fixnum AIR-H comparisons (`lt <-> ge`, `le <-> gt`), else nil. */
+/** Returns the logical complement predicate key for AIR-H fixnum and AIR-L integer comparisons, else nil. */
 export function xaAirOptGvnNegKey(key: unknown): unknown {
-  if (((!stringp(key)) ||
-    (al_len(key) < 11n) ||
-    (!(al_at(key, 0n) === 104n)) ||
-    (!(al_at(key, 2n) === 102n)))) {
+  if (((!stringp(key)) || (al_len(key) < 5n))) {
     return null;
-  } else {
+  } else if (((al_at(key, 0n) === 104n) && (al_len(key) >= 11n) && (al_at(key, 2n) === 102n))) {
     const p = al_sub(key, 0n, 11n);
     if (al_equal(p, "h.fxcmp.lt:")) {
       return ("h.fxcmp.ge:" + al_sub(key, 11n, al_len(key)));
@@ -337,6 +334,10 @@ export function xaAirOptGvnNegKey(key: unknown): unknown {
     } else {
       return null;
     }
+  } else if (((al_at(key, 0n) === 108n) && (al_at(key, 1n) === 46n))) {
+    return xaAirOptGvnNegLKey(key);
+  } else {
+    return null;
   }
 }
 
@@ -366,7 +367,13 @@ export function xaAirOptGvnOpP(op: unknown, hi: unknown): unknown {
       return (
         (c0 === 108n)
           ? al_or(
-            ((c2 === 97n) ? al_equal(op, "l.and") : ((c2 === 101n) ? al_equal(op, "l.eq") : ((c2 === 102n) ? al_equal(op, "l.fix.word") : ((c2 === 103n) ? (al_equal(op, "l.gt") || al_equal(op, "l.ge")) : ((c2 === 105n) ? al_equal(op, "l.i64.to.ptr") : ((c2 === 108n) ? (al_equal(op, "l.load.imm") || al_equal(op, "l.load")) : ((c2 === 110n) ? al_equal(op, "l.ne") : ((c2 === 117n) ? al_equal(op, "l.ult") : ((c2 === 118n) ? al_equal(op, "l.val.bits") : null))))))))),
+            ((c2 === 97n) ? al_equal(op, "l.and") : ((c2 === 101n) ? al_equal(op, "l.eq") : ((c2 === 102n) ? al_equal(op, "l.fix.word") : ((c2 === 103n) ? (al_equal(op, "l.gt") || al_equal(op, "l.ge")) : ((c2 === 105n) ? al_equal(op, "l.i64.to.ptr") : ((c2 === 108n) ? (
+              al_equal(op, "l.load.imm") ||
+              (al_equal(op, "l.load") || (al_equal(op, "l.lt") || al_equal(op, "l.le")))
+            ) : ((c2 === 110n) ? al_equal(op, "l.ne") : ((c2 === 117n) ? (
+              al_equal(op, "l.ult") ||
+              (al_equal(op, "l.ule") || (al_equal(op, "l.ugt") || al_equal(op, "l.uge")))
+            ) : ((c2 === 118n) ? al_equal(op, "l.val.bits") : null))))))))),
             () => xaAirOptGvnArithOpP(op)
           )
           : null
@@ -492,14 +499,12 @@ export function xaAirOptGvnFxcmpKey(op: unknown, a: unknown, b: unknown): unknow
   }
 }
 
-/** Keys equality-to-immediate and unsigned bounds tests, preserving the direction of l.ult. */
+/** Keys AIR-L integer comparison tests, canonicalizing only symmetric equality/inequality (`l.eq`/`l.ne`). */
 export function xaAirOptGvnTestKey(op: unknown, a: unknown, b: unknown): unknown {
   if ((al_eq(xaAirVOpTag(a), sym("var")) && al_eq(xaAirVOpTag(b), sym("imm-i")))) {
     return (op + ":i" + al_str(xaAirVOpArg1(b)) + ":" + xaAirVOpArg1(a));
-  } else if (((!(al_equal(op, "l.ult"))) &&
-    al_eq(xaAirVOpTag(b), sym("var")) &&
-    al_eq(xaAirVOpTag(a), sym("imm-i")))) {
-    return (op + ":i" + al_str(xaAirVOpArg1(a)) + ":" + xaAirVOpArg1(b));
+  } else if ((al_eq(xaAirVOpTag(b), sym("var")) && al_eq(xaAirVOpTag(a), sym("imm-i")))) {
+    return (op + ((al_equal(op, "l.eq") || al_equal(op, "l.ne")) ? ":i" : ":ri") + al_str(xaAirVOpArg1(a)) + ":" + xaAirVOpArg1(b));
   } else if ((al_eq(xaAirVOpTag(a), sym("var")) && al_eq(xaAirVOpTag(b), sym("var")))) {
     const an = xaAirVOpArg1(a);
     return (op + ":v" + al_str(al_len(an)) + ":" + an + xaAirVOpArg1(b));
@@ -563,14 +568,8 @@ export function xaAirOptGvnKey(op: unknown, args: unknown, attrs: unknown, hi: u
     } else {
       return xaAirOptGvnArithKey(args, "#l.and|");
     }
-  } else if (((!al_truthy(hi)) && (al_equal(op, "l.eq") || al_equal(op, "l.ne") || al_equal(op, "l.ult")))) {
+  } else if (((!al_truthy(hi)) && (attrs === null) && al_truthy(xaAirOptLCmpOpP(op)))) {
     return xaAirOptGvnTestKey(op, a, b);
-  } else if (((!al_truthy(hi)) &&
-    (al_equal(op, "l.gt") || al_equal(op, "l.ge")) &&
-    al_eq(atag, sym("var")) &&
-    al_eq(btag, sym("imm-i")) &&
-    al_equal(xaAirVOpArg1(b), 0n))) {
-    return (op + ":i0:" + xaAirVOpArg1(a));
   } else if (((!al_truthy(hi)) &&
     (al_equal(op, "l.load.imm") || al_equal(op, "l.load")) &&
     al_eq(atag, sym("imm-type")) &&
@@ -1020,16 +1019,10 @@ function xaAirOptGvnInsts(insts: readonly unknown[], i: bigint, n: bigint, av: u
       const pred = (
         al_truthy(hi)
           ? (al_equal(op, "h.is") ? true : (al_equal(op, "h.null?") ? true : xaAirOptHFix2CmpP(op)))
-          : (
-            al_equal(op, "l.eq") ||
-            (
-              al_equal(op, "l.ne") ||
-              (al_equal(op, "l.ult") || (al_equal(op, "l.gt") || al_equal(op, "l.ge")))
-            )
-          )
+          : xaAirOptLCmpOpP(op)
       );
       const known = ((al_truthy(pred) && al_truthy(avNonempty)) ? nth(3n, (avM.get(("?" + key)) ?? null)) : null);
-      if ((!(known === null))) {
+      if (((!(known === null)) && (al_truthy(hi) || al_truthy(xaAirVTypeIsP(xaAirVDstType(dst), "b1"))))) {
         const src = (pairp(ie) ? head(ie) : null);
         const truth = al_eq(known, sym("true"));
         const prefix = (al_truthy(chg) ? acc : xaAirOptGvnPrefix(insts, 0n, i, null));
@@ -4418,10 +4411,11 @@ export function xaAirOptLKindGuardFold(fn: unknown): unknown {
  * box sinking (xa-air-opt-licm-sink-fn), branchless f64 min/max fusion (xa-air-opt-l-fminmax-fn), natural-loop
  * invariant code motion (xa-air-opt-licm-fn), on `loop-opt` functions the counted-loop pass (xa-air-opt-loop-fn) and
  * straight-line bounds-check window coalescing (xa-air-opt-bw-fn), and, last, writable-flag threading between chained
- * in-place FBIP updates (xa-air-opt-pwf-fn, final CFG).
+ * in-place FBIP updates (xa-air-opt-pwf-fn, final CFG); W13-C first drops stale peer facts (xa-air-wproof-peer-drop)
+ * and last revalidates (or demotes) `wproof` sites on the result.
  */
 export function xaAirOptLFn(fn0: unknown): unknown {
-  const f0 = xaAirOptLFminmaxFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLFnCore(fn0))));
+  const f0 = xaAirOptLFminmaxFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0)))));
   const f1 = xaAirOptLicmFn(f0);
   const caps1 = xaAirFnCaps(f1);
   const f2 = (
@@ -4432,7 +4426,7 @@ export function xaAirOptLFn(fn0: unknown): unknown {
       ? xaAirOptLFnCore(f1)
       : f1
   );
-  return xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(f2))));
+  return xaAirWproofLCheck(xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLUnrollScanFn(f2)))))));
 }
 
 /**
@@ -4441,7 +4435,7 @@ export function xaAirOptLFn(fn0: unknown): unknown {
  * reduction folds the branches they decide.
  */
 export function xaAirOptLFnCore(fn0: unknown): unknown {
-  const fn = xaAirOptLDomPropFn(xaAirOptKbFn(xaAirOptKbF64Fn(xaAirOptLKindGuardFold(fn0))));
+  const fn = xaAirOptLDomPropFn(xaAirOptKdFn(xaAirOptKbFn(xaAirOptKbF64Fn(xaAirOptLKindGuardFold(fn0)))));
   const blocks0 = xaAirFnBlocks(fn);
   const valtbl0 = xaAirFnValtbl(fn);
   const blkidx0 = xaAirFnBlkidx(fn);
@@ -4578,7 +4572,8 @@ export function xaAirOptLMod(lmod: unknown): unknown {
   if ((!(pairp(lmod) && al_eq(head(lmod), sym("air-mod"))))) {
     return xaAirErr("xa-air-opt-l-mod: expected air-mod record");
   } else {
-    const fns1 = xaAirOptLFnsLoop(xaAirModFuncs(lmod), null);
+    const fns0 = xaAirOptKdModPass(xaAirModFuncs(lmod), xaAirModData(lmod));
+    const fns1 = xaAirOptLFnsLoop(fns0, null);
     const privP = xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged");
     const fns = xaAirLFixEffectsOpts(fns1, privP);
     return xaAirOk(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns, xaAirModAttrs(lmod)));
@@ -4594,11 +4589,7 @@ function xaAirOptLIdxConstDisp(idxOp: unknown, scOp: unknown, dispOp: unknown, c
   } else {
     const k = tail(kc);
     const sc = xaAirVOpArg1(scOp);
-    const d = (
-      (dispOp === null)
-        ? 0n
-        : (al_eq(xaAirVOpTag(dispOp), sym("imm-i")) ? xaAirVOpArg1(dispOp) : null)
-    );
+    const d = ((dispOp === null) ? 0n : (al_eq(xaAirVOpTag(dispOp), sym("imm-i")) ? xaAirVOpArg1(dispOp) : null));
     if (((d === null) ||
       (!numberp(k)) ||
       (!numberp(sc)) ||
@@ -4699,5 +4690,36 @@ export function xaAirOptLSrVoidInst(insts: unknown, i: unknown, n: unknown, valt
     xaAirOptLSrAcc(insts, i, ins1, acc, chg, schg1),
     (al_truthy(chg) ? chg : schg1)
   );
+}
+
+/** Returns the logical complement key for an AIR-L integer comparison predicate key (`l.eq:`..`l.ugt:`), else nil. */
+// local
+function xaAirOptGvnNegLKey(key: unknown): unknown {
+  const n = al_len(key);
+  const p5 = al_sub(key, 0n, 5n);
+  const p6 = ((n >= 6n) ? al_sub(key, 0n, 6n) : "");
+  if (al_equal(p5, "l.eq:")) {
+    return ("l.ne:" + al_sub(key, 5n, n));
+  } else if (al_equal(p5, "l.ne:")) {
+    return ("l.eq:" + al_sub(key, 5n, n));
+  } else if (al_equal(p5, "l.lt:")) {
+    return ("l.ge:" + al_sub(key, 5n, n));
+  } else if (al_equal(p5, "l.ge:")) {
+    return ("l.lt:" + al_sub(key, 5n, n));
+  } else if (al_equal(p5, "l.le:")) {
+    return ("l.gt:" + al_sub(key, 5n, n));
+  } else if (al_equal(p5, "l.gt:")) {
+    return ("l.le:" + al_sub(key, 5n, n));
+  } else if (al_equal(p6, "l.ult:")) {
+    return ("l.uge:" + al_sub(key, 6n, n));
+  } else if (al_equal(p6, "l.uge:")) {
+    return ("l.ult:" + al_sub(key, 6n, n));
+  } else if (al_equal(p6, "l.ule:")) {
+    return ("l.ugt:" + al_sub(key, 6n, n));
+  } else if (al_equal(p6, "l.ugt:")) {
+    return ("l.ule:" + al_sub(key, 6n, n));
+  } else {
+    return null;
+  }
 }
 

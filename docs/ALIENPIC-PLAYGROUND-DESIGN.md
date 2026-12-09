@@ -2,7 +2,7 @@
 
 Status: **v7.4 (Opus / Codex / Neon Reviewed Specification)**
 Code Location: `examples/alienpic/playground/`
-Live Target URL: **`https://yariv.github.io/alien/playground/`** (published on `gh-pages` alongside untouched `https://yariv.github.io/alien/alienpic/`, linked prominently from root [`README.md`](../README.md))
+Live Target URL: **`https://alienlang.github.io/alien/playground/`** (published on `gh-pages` alongside untouched `https://alienlang.github.io/alien/alienpic/`, linked prominently from root [`README.md`](../README.md))
 
 ---
 
@@ -14,21 +14,54 @@ Transform the zero-server AlienPic Playground (`examples/alienpic/playground/`) 
 
 Core pure-Alien libraries were compiled with `build/alien --target wasm32-web -O2 --lib-dir lib` on `origin/main` (`cdabb0cc9`) and timed in Node v24 (V8):
 
-| Module | Pure `.aln` Dependencies | Raw Size | Gzip Size | Measured Probe (Node v24) / Target | Loading & Thread |
-|---|---|---:|---:|---|---|
-| `alien_touch_vm_dev.wasm` | `ext/touch/core/*` (C11->wasm32) | 103 KiB | 42 KiB | `< 1 ms` hot-reload (measured) | Eager, main thread |
-| `alien_touch_compiler.wasm` | `touch.{fe,bc_emit}` | 525 KiB | 210 KiB | `10-15 ms` full compile (measured) | Eager, main thread |
-| `alienpic_backend.wasm` | `web.*` + `db.{store,btree,aql,sql_render,graph,wal}` | 1.07 MiB | 449 KiB | `2-8 ms` HTTP/MVCC/AQL/WAL (measured) | Eager, main thread |
-| `alien_os.wasm` | `examples/alien_os/os_wasm_live.aln` (`os*`) | 457 KiB | 190 KiB | Sub-500 KiB stateful capability microkernel (0 imports) | Eager, main thread |
-| `alienpic_warehouse.wasm` | `dw.{schema,column,format,aql,aql_exec_vec,sql_render}` | 2.35 MiB | 961 KiB | Wave 9 vectorized AlienQL (`aql_exec_vec`: CTEs, `:window`, `:having`, `:distinct`, set ops) + export-only `sql_render`; 40K direct-column scan `< 80 ms` (gated in Group 10) | Lazy, **`playground_wh_worker.mjs`** |
-| `alienpic_ml.wasm` | `ml.{tensor,ops,autograd,nn,optim,recsys_models,math_pure}` | 925 KiB | 378 KiB | `3.5 ms` DCNv2 fwd+bwd (measured); 32-row mini-batch `< 40 ms` | Lazy, **`playground_ml_worker.mjs`** |
-| `alienpic_llm.wasm` | Pure KV-cached `f32-vec` RoPE SwiGLU + `ml.{bpe,sampling}` | 792 KiB | 327 KiB | KV-cached Mini-GPT (`787,584` params, INT8 `ALNM1` pack) | On-demand, **`playground_llm_worker.mjs`** |
+- **`alien_touch_vm_dev.wasm`:**
+  - **Pure `.aln` Dependencies:** `ext/touch/core/*` (C11->wasm32)
+  - **Raw Size:** 103 KiB
+  - **Gzip Size:** 42 KiB
+  - **Measured Probe (Node v24) / Target:** `< 1 ms` hot-reload (measured)
+  - **Loading & Thread:** Eager, main thread
+- **`alien_touch_compiler.wasm`:**
+  - **Pure `.aln` Dependencies:** `touch.{fe,bc_emit}`
+  - **Raw Size:** 525 KiB
+  - **Gzip Size:** 210 KiB
+  - **Measured Probe (Node v24) / Target:** `10-15 ms` full compile (measured)
+  - **Loading & Thread:** Eager, main thread
+- **`alienpic_backend.wasm`:**
+  - **Pure `.aln` Dependencies:** `web.*` + `db.{store,btree,aql,sql_render,graph,wal}`
+  - **Raw Size:** 1.07 MiB
+  - **Gzip Size:** 449 KiB
+  - **Measured Probe (Node v24) / Target:** `2-8 ms` HTTP/MVCC/AQL/WAL (measured)
+  - **Loading & Thread:** Eager, main thread
+- **`alien_os.wasm`:**
+  - **Pure `.aln` Dependencies:** `examples/alien_os/os_wasm_live.aln` (`os*`)
+  - **Raw Size:** 457 KiB
+  - **Gzip Size:** 190 KiB
+  - **Measured Probe (Node v24) / Target:** Sub-500 KiB stateful capability microkernel (0 imports)
+  - **Loading & Thread:** Eager, main thread
+- **`alienpic_warehouse.wasm`:**
+  - **Pure `.aln` Dependencies:** `dw.{schema,column,format,aql,aql_exec_vec,sql_render}`
+  - **Raw Size:** 2.35 MiB
+  - **Gzip Size:** 961 KiB
+  - **Measured Probe (Node v24) / Target:** Wave 9 vectorized AlienQL (`aql_exec_vec`: CTEs, `:window`, `:having`, `:distinct`, set ops) + export-only `sql_render`; 40K direct-column scan `< 80 ms` (gated in Group 10)
+  - **Loading & Thread:** Lazy, **`playground_wh_worker.mjs`**
+- **`alienpic_ml.wasm`:**
+  - **Pure `.aln` Dependencies:** `ml.{tensor,ops,autograd,nn,optim,recsys_models,math_pure}`
+  - **Raw Size:** 925 KiB
+  - **Gzip Size:** 378 KiB
+  - **Measured Probe (Node v24) / Target:** `3.5 ms` DCNv2 fwd+bwd (measured); 32-row mini-batch `< 40 ms`
+  - **Loading & Thread:** Lazy, **`playground_ml_worker.mjs`**
+- **`alienpic_llm.wasm`:**
+  - **Pure `.aln` Dependencies:** Pure KV-cached `f32-vec` RoPE SwiGLU + `ml.{bpe,sampling}`
+  - **Raw Size:** 792 KiB
+  - **Gzip Size:** 327 KiB
+  - **Measured Probe (Node v24) / Target:** KV-cached Mini-GPT (`787,584` params, INT8 `ALNM1` pack)
+  - **Loading & Thread:** On-demand, **`playground_llm_worker.mjs`**
 
 *Transfer-size note*: GitHub Pages (Fastly CDN) compresses text assets (`.js`/`.css`/`.html`/`.json`/`.svg`), while `.wasm`, `.alndw`, and `.alnm` may transfer near raw size (and INT8 weights compress minimally). Eager cold shell is ~4.7 MiB raw (~1.35 MiB gzipped): expect ~0.5-1.5 s cold boot on desktop broadband and ~2-4 s on mid-range mobile. Warehouse, ML, LLM, and optional data/model packs load strictly lazily or on demand.
 
 ### Feasibility Scope
 - **Included in this build**:
-  1. Dedicated GH Page at `https://yariv.github.io/alien/playground/` on `gh-pages` (root `gh-pages/index.html` keeps redirecting to `./alienpic/` so existing bookmarks stay unbroken; root `README.md` links both).
+  1. Dedicated GH Page at `https://alienlang.github.io/alien/playground/` on `gh-pages` (root `gh-pages/index.html` keeps redirecting to `./alienpic/` so existing bookmarks stay unbroken; root `README.md` links both).
   2. Official Alien Cosmic Dark + Crisp Light themes and SVG brand assets (including new `docs/assets/alien-ml-icon{,-dark,-mono}.svg`).
   3. Top-level **4-Tab Workbench** (`Web`, `DB`, `Warehouse`, `ML`) beside the persistent live **AlienPic** preview (collapsible view switch below `960 px`).
   4. Prepopulated **AlienDB** OLTP tables + batched live event capture into **AlienDW** columnar `ALNDW1` tables (`users_dim`, `account_events`, `engagement_events`) with starter pack (2,200 total rows) + downloadable full pack (50,200 total rows).
@@ -44,18 +77,36 @@ Core pure-Alien libraries were compiled with `build/alien --target wasm32-web -O
 
 All colors, typography, and SVG icons match `docs/assets/alien-*.svg` and `docs/assets/bench-*.svg`:
 
-| CSS Token | Cosmic Dark (`alien-lockup-dark.svg`) | Crisp Light (`alien-lockup-light.svg`, `bench-*.svg`) |
-|---|---|---|
-| `--bg` | `#0b1120` | `#ffffff` |
-| `--surface` | `#111827` | `#f6f8fa` |
-| `--surface-2` | `#162033` | `#ffffff` |
-| `--border` | `#24324a` | `#d0d7de` |
-| `--divider` | `#1b263b` | `#eaeef2` |
-| `--text` | `#f0fdfa` | `#1f2328` |
-| `--muted` | `#94a3b8` | `#57606a` |
-| `--accent` (Alien Teal) | `#5eead4` (grad `#5eead4 -> #14b8a6 -> #0d9488`) | `#0f766e` (grad `#14b8a6 -> #0f766e`) |
-| `--accent-soft` | `rgba(20, 184, 166, 0.16)` | `rgba(15, 118, 110, 0.10)` |
-| `--ok` / `--warn` / `--err` | `#22c55e` / `#f59e0b` / `#ef4444` | `#16a34a` / `#d97706` / `#dc2626` |
+- **`--bg`:**
+  - **Cosmic Dark (`alien-lockup-dark.svg`):** `#0b1120`
+  - **Crisp Light (`alien-lockup-light.svg`, `bench-*.svg`):** `#ffffff`
+- **`--surface`:**
+  - **Cosmic Dark (`alien-lockup-dark.svg`):** `#111827`
+  - **Crisp Light (`alien-lockup-light.svg`, `bench-*.svg`):** `#f6f8fa`
+- **`--surface-2`:**
+  - **Cosmic Dark (`alien-lockup-dark.svg`):** `#162033`
+  - **Crisp Light (`alien-lockup-light.svg`, `bench-*.svg`):** `#ffffff`
+- **`--border`:**
+  - **Cosmic Dark (`alien-lockup-dark.svg`):** `#24324a`
+  - **Crisp Light (`alien-lockup-light.svg`, `bench-*.svg`):** `#d0d7de`
+- **`--divider`:**
+  - **Cosmic Dark (`alien-lockup-dark.svg`):** `#1b263b`
+  - **Crisp Light (`alien-lockup-light.svg`, `bench-*.svg`):** `#eaeef2`
+- **`--text`:**
+  - **Cosmic Dark (`alien-lockup-dark.svg`):** `#f0fdfa`
+  - **Crisp Light (`alien-lockup-light.svg`, `bench-*.svg`):** `#1f2328`
+- **`--muted`:**
+  - **Cosmic Dark (`alien-lockup-dark.svg`):** `#94a3b8`
+  - **Crisp Light (`alien-lockup-light.svg`, `bench-*.svg`):** `#57606a`
+- **`--accent` (Alien Teal):**
+  - **Cosmic Dark (`alien-lockup-dark.svg`):** `#5eead4` (grad `#5eead4 -> #14b8a6 -> #0d9488`)
+  - **Crisp Light (`alien-lockup-light.svg`, `bench-*.svg`):** `#0f766e` (grad `#14b8a6 -> #0f766e`)
+- **`--accent-soft`:**
+  - **Cosmic Dark (`alien-lockup-dark.svg`):** `rgba(20, 184, 166, 0.16)`
+  - **Crisp Light (`alien-lockup-light.svg`, `bench-*.svg`):** `rgba(15, 118, 110, 0.10)`
+- **`--ok` / `--warn` / `--err`:**
+  - **Cosmic Dark (`alien-lockup-dark.svg`):** `#22c55e` / `#f59e0b` / `#ef4444`
+  - **Crisp Light (`alien-lockup-light.svg`, `bench-*.svg`):** `#16a34a` / `#d97706` / `#dc2626`
 
 ### Exact Brand Asset Mapping
 Bundled under `./assets/brand/` (matching unsuffixed light icon filenames in `docs/assets/`):
@@ -75,12 +126,22 @@ Bundled under `./assets/brand/` (matching unsuffixed light icon filenames in `do
 ### Dedicated Per-Subsystem ES Module Workers (Zero UI Blocking)
 Every heavy Wasm engine runs in its own same-origin ES Module Web Worker (`worker-src 'self'`, never `blob:` workers) so terminating or unloading one subsystem never disrupts any other:
 
-| Subsystem | Thread / Worker | Target Working Memory (measured in Group 10-12) | Crash / Unload Behavior |
-|---|---|---:|---|
-| AlienUI VM + Compiler + Backend | Main thread (`< 10 ms` turns) | ~45 MiB combined | Sync guard; last-good state retained |
-| AlienDW Warehouse | `./playground_wh_worker.mjs` | Target `<= 96 MiB` (256 MiB Wasm hard ceiling) | Terminate & respawn from cached `ALNDW1` packs + IDB delta |
-| Alien-ML RecSys | `./playground_ml_worker.mjs` | Target `<= 64 MiB` | Terminate & respawn from cached `recsys_pretrained.alnm` |
-| Alien-ML Mini-LLM | `./playground_llm_worker.mjs` | Target `<= 48 MiB` | Explicit **Unload** button + 5-min idle terminate (reclaims full linear memory) |
+- **AlienUI VM + Compiler + Backend:**
+  - **Thread / Worker:** Main thread (`< 10 ms` turns)
+  - **Target Working Memory (measured in Group 10-12):** ~45 MiB combined
+  - **Crash / Unload Behavior:** Sync guard; last-good state retained
+- **AlienDW Warehouse:**
+  - **Thread / Worker:** `./playground_wh_worker.mjs`
+  - **Target Working Memory (measured in Group 10-12):** Target `<= 96 MiB` (256 MiB Wasm hard ceiling)
+  - **Crash / Unload Behavior:** Terminate & respawn from cached `ALNDW1` packs + IDB delta
+- **Alien-ML RecSys:**
+  - **Thread / Worker:** `./playground_ml_worker.mjs`
+  - **Target Working Memory (measured in Group 10-12):** Target `<= 64 MiB`
+  - **Crash / Unload Behavior:** Terminate & respawn from cached `recsys_pretrained.alnm`
+- **Alien-ML Mini-LLM:**
+  - **Thread / Worker:** `./playground_llm_worker.mjs`
+  - **Target Working Memory (measured in Group 10-12):** Target `<= 48 MiB`
+  - **Crash / Unload Behavior:** Explicit **Unload** button + 5-min idle terminate (reclaims full linear memory)
 
 - **Bounded Cooperative Turns & Cancellation**:
   - ML training runs **1 mini-batch step per Worker message turn** (`batch_size <= 64`, target `< 40 ms`/turn). Between turns, `playground_ml_worker.mjs` checks for `CANCEL` (aborting cleanly while preserving the previous deployed weights) and services `SCORE_BATCH` online ranking requests with strict priority over queued training steps.
@@ -259,7 +320,7 @@ Each table is a standard `ALNDW1` DEFLATE stripe (`lib/dw/format.aln`, local dic
 
 ### 6.3 Content-Hashed Packs, Same-Origin Integrity & Failure UX
 - `packs/manifest.json` carries a `build_id` and is fetched with `{ cache: "no-store" }`. Every pack filename is content-hashed (`<id>-<sha12>.{alndw,alnm}`), and `build_playground.aln` stamps `?v=<build_id>` on Wasm/ES-module URLs to avoid deploy skew under GitHub Pages `max-age=600`.
-- **Shared-Origin Threat Model**: `yariv.github.io` shares origin storage across user Pages repos. Manifest SHA-256 verifies integrity against corruption/truncation, not independent authenticity; every pack is **re-verified against SHA-256 on every Cache API hit** and decoded as `TrustUntrusted`.
+- **Shared-Origin Threat Model**: `alienlang.github.io` shares origin storage across org Pages repos. Manifest SHA-256 verifies integrity against corruption/truncation, not independent authenticity; every pack is **re-verified against SHA-256 on every Cache API hit** and decoded as `TrustUntrusted`.
 - **Cache Namespace & Failure UX**: Uses `caches.open("alien-playground-packs-v2")` (disjoint from `alienpic-rel-*`), evicts superseded hashes, supports streaming progress + **Cancel** (`AbortController`) + **Retry**, degrades gracefully to in-memory on `QuotaExceededError` or Safari Private Mode, and exposes a **Packs** popover with cached sizes, hashes, and **Unload / Clear Cache**.
 
 ### 6.4 Profile B CSP, Framed Read-Only Lockout & GitHub Pages Layout
@@ -286,4 +347,4 @@ Each table is a standard `ALNDW1` DEFLATE stripe (`lib/dw/format.aln`, local dic
    - **Group 12 (Mini-LLM Parity, `kind = 2` Negative Validation, Pack Integrity & Prompt-Injection Defense)**: Gate A KV-cache vs. `ml.nn/minigpt-forward` `< 1e-4` parity across `pos = 0..15` on identical dequantized weights; Gate B INT8 top-1 (`>= 98%`) & tool parity; **single-field negative mutations on a valid `kind = 2` `ALNM1` pack (rebuilding affected lengths and both CRCs and asserting the exact targeted error message)** covering odd head dim, `n_layers <= 0`, `n_heads <= 0`, `max_seq < 64`, `max_seq > 256`, **`eos_id = -1`** (verifying range check runs first), `eos_id >= vocab_size`, **in-vocab non-special `eos_id`**, **mismatched `eos_id` vs. BPE resolved EOS**, `q8_row` scale `> 1e35` / `<= 0`, vocab/merge count mismatch, undefined merge operand, **duplicate merge pair**, **colliding merged byte string**, **empty `""` special token**, **1-byte special token**, **65-byte special token**, **duplicate special token**, **special token matching a merged token expansion**, per-token `> 64 B` merge overflow, and aggregate BPE table `> 65,536 B` overflow (using a dedicated larger-vocab metadata fixture); pinned 30-prompt fixture `tests/web/alienpic_llm_ood_prompts.json` (`>= 17/20` in-domain paraphrases, `>= 9/10` off-topic abstentions); prompt-injection test proving untrusted captions/comments never trigger mutating tools; **Stop, `gen_cap`-only truncation (short prompt), joint `gen_cap`/`max_seq` truncation (full prompt), final-permitted-step EOS (`complete`), and independent `max_seq` unit guard** checks (including queued Worker completions); single-use full-argument confirmation invalidation (**including explorer-switch invalidation regression**); `manifest.json` SHA-256 verification.
    - **Group 13 (Alien Theme, Framed Read-Only Lockout & GH Pages Bundle)**: Verify dark/light Alien CSS tokens, official SVG icons + new `alien-ml-icon*.svg`, Profile B CSP (`worker-src 'self'`), **framed cold boot + reads produce zero IndexedDB/Cache writes** and reject all mutations at dispatch, zero inline styles/HTML sinks, and `README.md` GH Pages link.
 2. **Real Browser Verification**: Run headless browser check for CSP, Workers, and framed lockout when Chromium/Playwright is installed (or report `[SKIP]` cleanly per repo dependency rules).
-3. **Repo Gates & Live Deploy**: Phase 0 (`build/alien-test --only 0`), `alien-fmt --check`, `sync-doc-links.aln --check`, cross-model adversarial code review before landing on `origin/main`, and live `gh-pages` deployment to `https://yariv.github.io/alien/playground/`.
+3. **Repo Gates & Live Deploy**: Phase 0 (`build/alien-test --only 0`), `alien-fmt --check`, `sync-doc-links.aln --check`, cross-model adversarial code review before landing on `origin/main`, and live `gh-pages` deployment to `https://alienlang.github.io/alien/playground/`.

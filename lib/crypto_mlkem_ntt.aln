@@ -536,10 +536,10 @@
   (def byte-decode ((s str) (off i64) (n i64) (d i64) (dst !i64-vec) (o i64)) -> !i64-vec
     (let ((end (fx+ o n)))
       (cond
-        ((fx= d 12) (dec-d12 s off dst o end))
-        ((fx= d 10) (dec-d10 s off dst o end))
-        ((fx= d 4) (dec-d4 s off dst o end))
-        ((fx= d 1) (dec-d1 s off dst o end))
+        ((and (fx= d 12) (fx= (fxand n 3) 0)) (dec-d12 s off dst o end))
+        ((and (fx= d 10) (fx= (fxand n 3) 0)) (dec-d10 s off dst o end))
+        ((and (fx= d 4) (fx= (fxand n 7) 0)) (dec-d4 s off dst o end))
+        ((and (fx= d 1) (fx= (fxand n 7) 0)) (dec-d1 s off dst o end))
         (t (dec-loop s off dst o n d (fx- (fxshl 1 d) 1) 0 0)))))
 
   ;; Count coefficients of v[i..end) that are >= q without a data-dependent branch (sign bit of q - 1 - x).
@@ -552,9 +552,10 @@
   (def count-ge-q ((v i64-vec) (o i64) (n i64)) -> i64
     (ge-q-loop v o (fx+ o n) 0))
 
-  ;; ByteDecode_12 of n coefficients from s[off..) failing closed on any 12-bit value >= q (encapsulation keys).
+  ;; ByteDecode_12 of n coefficients from s[off..) failing closed on invalid bounds or any 12-bit value >= q.
   (def byte-decode-12-checked ((s str) (off i64) (n i64)) -> (res/Result i64-vec str)
-    (if (fx< (len s) (fx+ off (fxshr (fx* n 12) 3)))
+    (if (or (fx< off 0) (fx< n 0) (fx> n 33554432) (fx> off (len s))
+            (fx< (fx- (len s) off) (fxshr (fx+ (fx* n 12) 7) 3)))
       (res/Err "mlkem: ByteDecode_12 input too short")
       (let ((v (byte-decode s off n 12 (i64-vec-make n 0) 0)))
         (if (fx= (count-ge-q v 0 n) 0)

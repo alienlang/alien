@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 69 fns, 0 structs | 13 effectful]
+// [Alien pure view (ts) | 70 fns, 0 structs | 14 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -162,8 +162,6 @@ function xaAcrA64ScanAsmLbls(insts: unknown, seen: unknown, acc: unknown): unkno
 function xaAcrA64StripSvcApple(ir: unknown, acc: unknown): unknown {
   if ((ir === null)) {
     return reverse(acc);
-  } else if (al_equal(head(ir), [sym("lbl"), "rt_acr_sys_epoll_wait"])) {
-    return xaAcrA64StripSvcApple(xaAcrA64SkipToRet(tail(ir)), acc);
   } else if (al_equal(head(ir), [sym("lbl"), "rt_acr_madvise"])) {
     return xaAcrA64StripSvcApple(xaAcrA64SkipToRet(tail(ir)), xaRevPrepend(
       [
@@ -249,17 +247,9 @@ export function xaAcrA64ManifestFor(a64AsmIr: unknown, td: unknown): unknown {
       throw new Error(tail(lsr));
     } else {
       const linuxK = ((td === null) ? true : xaTgtLinuxKernelP(td));
-      const dioForms = xaAcrCDropDioEpollForms(xaAcrDioForms(), null);
-      const dioSigs = xaAcrCDropDioEpollSigs(xaAcrDioExpectedSigs(), null);
       const asmRoots = (
         al_truthy(linuxK)
-          ? xaAppendFast(
-            xaAcrRtAsmRoots(),
-            xaAppendFast(
-              xaAcrReactorAsmRoots(null),
-              [["rt_acr_sys_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]]]
-            )
-          )
+          ? xaAppendFast(xaAcrRtAsmRoots(), xaAcrReactorAsmRoots(null))
           : xaAcrRtAsmRoots()
       );
       return xaAcrMkManifest(
@@ -267,7 +257,7 @@ export function xaAcrA64ManifestFor(a64AsmIr: unknown, td: unknown): unknown {
         xaAppendFast(
           xaAcrRtForms(),
           xaAppendFast(
-            dioForms,
+            xaAcrDioForms(),
             xaAppendFast(
               xaAcrReactorForms(),
               xaAppendFast(xaAcrReactorAppleFormsFor(td), xaAppendFast(xaAcrParForms(), xaAcrLibForms()))
@@ -277,7 +267,7 @@ export function xaAcrA64ManifestFor(a64AsmIr: unknown, td: unknown): unknown {
         xaAppendFast(
           xaAcrRtExpectedSigs(),
           xaAppendFast(
-            dioSigs,
+            xaAcrDioExpectedSigs(),
             xaAppendFast(
               xaAcrReactorExpectedSigs(),
               xaAppendFast(
@@ -1314,7 +1304,11 @@ function xaAcrA64LowerAndVerifyOpt(man: unknown, optData: unknown, optRforms: un
     al_truthy(xaAirRtTargetPalSysP(td))
       ? xaAppendFast(
         optData,
-        head(xaAirRtSplitModItems(xaAppendFast(xaAirRtPalData(), xaAirRtW1sData()), null, null))
+        head(xaAirRtSplitModItems(
+          xaAppendFast(xaAirRtPalData(), xaAppendFast(xaAirRtW1sData(), xaAirRtW2sData())),
+          null,
+          null
+        ))
       )
       : optData
   );
@@ -1407,6 +1401,12 @@ export function xaAcrA64CheckObjTarget(td: unknown): unknown {
  */
 /** @caps (!jit !io !try) */
 export function xaAcrCompileA64ObjTd(forms: unknown, td: unknown, o2P: unknown, preemptP: unknown, libP: unknown, libPfx: unknown, nurseryBytes: unknown): unknown {
+  return xaAcrCompileA64ObjTdFpc(forms, td, o2P, preemptP, libP, libPfx, nurseryBytes, null);
+}
+
+/** `xa-acr-compile-a64-obj-td` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback). */
+/** @caps (!jit !io !try) */
+export function xaAcrCompileA64ObjTdFpc(forms: unknown, td: unknown, o2P: unknown, preemptP: unknown, libP: unknown, libPfx: unknown, nurseryBytes: unknown, fpContract: unknown): unknown {
   const td0 = xaAcrA64CheckObjTarget(td);
   const td1 = xaAcrLibTd(td0, (al_truthy(libP) ? libP : xaTgtIosP(td0)));
   const appleP = xaTgtAppleP(td1);
@@ -1414,14 +1414,15 @@ export function xaAcrCompileA64ObjTd(forms: unknown, td: unknown, o2P: unknown, 
   const pthreadP = (al_truthy(appleP) ? appleP : androidP);
   const libP1 = (al_truthy(libP) ? libP : xaTgtIosP(td1));
   const pfx = (stringp(libPfx) ? libPfx : "");
-  const s1 = xaAirM4bStage1UserMtOpts(
+  const s1 = xaAirM4bStage1UserMtFpc(
     forms,
     "all",
     true,
     true,
     o2P,
-    xaBeA64MtOptsWithLse(xaMtOptsMk(td1, true, libP1, pfx, null, null), xaBeA64CliLseP()),
-    preemptP
+    xaMtOptsMkCli(td1, true, libP1, pfx, null, null, xaBeA64CliLseP()),
+    preemptP,
+    fpContract
   );
   const topFn = nth(0n, s1);
   const fnLblMap0 = nth(1n, s1);
@@ -1599,10 +1600,11 @@ export function xaAcrCompileA64ObjCli(): unknown {
   );
   const _chk3 = xaAcrA64CheckObjTarget(tgt);
   const forms = xaObjReadFormsLoop([filePath], null);
-  const __th_1 = _chk3;
-  const __th_2 = xaObjMainNurseryBytesTd((opts.get("gc-size") ?? null), __th_1);
-  const __th_3 = xaAcrCompileA64ObjTd(forms, _chk3, o2, true, libP, libPfx, __th_2);
-  return xaAcrObjWriteOutputs(opts, outObj, __th_3);
+  return xaAcrObjWriteOutputs(
+    opts,
+    outObj,
+    xaAcrCompileA64ObjTdFpc(forms, _chk3, o2, true, libP, libPfx, xaObjMainNurseryBytesTd((opts.get("gc-size") ?? null), _chk3), (opts.get("fp-contract") ?? null))
+  );
 }
 
 /** Check that an AArch64 ASM IR list contains zero raw svc instructions. */

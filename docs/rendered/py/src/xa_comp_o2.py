@@ -2372,7 +2372,8 @@ def xa_o2_cse_bi2_p(hn, args, rtenv, mset, ctxinfo):
                 "bytes-skip-ws",
                 "bytes-scan-atom",
                 "bytes-u32-at",
-                "bytes-crc32c"
+                "bytes-crc32c",
+                "bytes-find-html-special"
             )
         )
 
@@ -3235,18 +3236,18 @@ def xa_typ_pred_refine_fact(tp, tgt):
 # denotes: a failed `f64p` leaves `int`, a failed `numberp` / `integerp` leaves `f64`, and a held `numberp` proves the
 # exact `int`, as `integerp` already does. Every other type, closed unions included (`xa-gtyp-or-refine-mem` refines
 # their `num` members the same way), goes to `xa-gtyp-narrow-pred-type` in its `xa-gtyp-narrow-canon` form.
-def xa_gtyp_narrow_pred_num(bn, cur0, truth):
+def xa_gtyp_narrow_pred_num(bn, cur0, truth, st0):
     cur = xa_gtyp_narrow_canon(cur0, None)
     isopt = (pairp(cur) and al_equal(head(cur), "?"))
     inner = (nth(1, cur) if al_truthy(isopt) else cur)
     if ((not al_equal(inner, "num")) or (xa_gtyp_narrow_pred_bn_p(bn) is None)):
-        return xa_gtyp_narrow_pred_type(bn, cur, truth)
+        return xa_gtyp_narrow_pred_type(bn, cur, truth, st0)
     elif (truth is None):
-        return xa_gtyp_narrow_or_pred(bn, ["int", "f64"], isopt, None)
+        return xa_gtyp_narrow_or_pred(bn, ["int", "f64"], isopt, None, st0)
     elif al_equal(bn, "numberp"):
         return cons(True, "int")
     else:
-        return xa_gtyp_narrow_pred_type(bn, cur, truth)
+        return xa_gtyp_narrow_pred_type(bn, cur, truth, st0)
 
 # Canonical form of a local's type before predicate narrowing: a gradual `0` / `any` is the unknown `nil`, and nested
 # nullable wrappers collapse through `xa-gtyp-mk-opt`, so every spelling of a type narrows like its canonical form.
@@ -3261,14 +3262,17 @@ def xa_gtyp_narrow_canon(cur, opt):
         return cur
 
 # Classifies a held `f64p` on a local of generic type `tp0` for `xa-gtyp-f64-refine`: `'f64` refines it to `f64`,
-# `'keep` leaves it to `xa-gtyp-narrow-pred-num` (type parameters, unresolved variables, unions), and `'dead` prunes
-# the branch, only for a type with no f64 value. `nil` is never an f64, so a nullable `(? T)` is dead exactly when `T` is.
+# `'keep` leaves it to `xa-gtyp-narrow-pred-num` (type parameters, unresolved variables, unions, newtypes, which it
+# reads through their erased base), and `'dead` prunes the branch, only for a type with no f64 value. `nil` is never
+# an f64, so a nullable `(? T)` is dead exactly when `T` is.
 def xa_gtyp_f64p_kind(tp0, subst):
     tp = xa_gtyp_deref(tp0, subst)
     isopt = (pairp(tp) and al_equal(head(tp), "?"))
     in_ = (xa_gtyp_deref(nth(1, tp), subst) if al_truthy(isopt) else tp)
     if (al_truthy(isopt) and pairp(in_) and al_equal(head(in_), "?")):
         return xa_gtyp_f64p_kind(in_, subst)
+    elif al_truthy(xa_mty_nt_member_p(in_, xa_sb_get_val(" ?st0", subst))):
+        return sym("keep")
     elif ((in_ is None) or
         al_equal(in_, 0) or
         al_truthy(xa_str_in(in_, "f64", "float", "any", "__err__", "num"))):

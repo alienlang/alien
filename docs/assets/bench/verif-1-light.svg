@@ -9,10 +9,10 @@
   <text x="16.0" y="89.0" font-size="14.5" font-weight="700" fill="#1f2328">Alien</text>
   <text x="370.0" y="89.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">103 LOC</text>
   <rect x="16.0" y="96.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="96.0" width="70.9" height="11.0" rx="4" fill="#0f766e"/>
-  <text x="16.0" y="116.0" font-size="13.0" fill="#57606a">4.9 ms AST extraction (1,992 LOC)</text>
+  <rect x="16.0" y="96.0" width="69.6" height="11.0" rx="4" fill="#0f766e"/>
+  <text x="16.0" y="116.0" font-size="13.0" fill="#57606a">3.8 ms AST extraction (2,125 LOC)</text>
   <text x="16.0" y="144.0" font-size="14.5" font-weight="600" fill="#57606a">C11 Machine Model</text>
-  <text x="370.0" y="144.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">514 LOC</text>
+  <text x="370.0" y="144.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">524 LOC</text>
   <rect x="16.0" y="151.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
   <rect x="16.0" y="151.0" width="354.0" height="11.0" rx="4" fill="#475569"/>
   <text x="16.0" y="171.0" font-size="13.0" fill="#57606a">Manual heap + int64 UB model</text>

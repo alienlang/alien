@@ -39,16 +39,23 @@
   ;; Narrow only after the nominal record's raw fields have been checked.
   (def- (typed-var a) ((x a)) -> TsaVar (let ((k 1)) (at (vec 0 x) k)))
 
-  ;; Copies src[from..end) into the private buffer from position to.
-  (def- copy-lanes ((dst !f64-vec) (src f64-vec) (to i64) (from i64) (end i64)) -> !f64-vec
-    (if (fx>= from end) dst (copy-lanes (f64-vec-set dst to (f64-vec-ref src from)) src (fx+ to 1) (fx+ from 1) end)))
+  ;; Copies count lanes from src[from0..from0+count) into dst[to0..to0+count), 4 lanes per step for #621/#641.
+  (def- copy-lanes ((dst !f64-vec) (src f64-vec) (to0 i64) (from0 i64) (i i64) (count i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ i 4) count)
+       (let* ((a (f64-vec-ref src (fx+ from0 i))) (b (f64-vec-ref src (fx+ from0 (fx+ i 1))))
+              (c (f64-vec-ref src (fx+ from0 (fx+ i 2)))) (d (f64-vec-ref src (fx+ from0 (fx+ i 3))))
+              ((d1 !f64-vec) (f64-vec-set (f64-vec-set dst (fx+ to0 i) a) (fx+ to0 (fx+ i 1)) b)))
+         (copy-lanes (f64-vec-set (f64-vec-set d1 (fx+ to0 (fx+ i 2)) c) (fx+ to0 (fx+ i 3)) d) src to0 from0 (fx+ i 4) count)))
+      ((fx< i count) (copy-lanes (f64-vec-set dst (fx+ to0 i) (f64-vec-ref src (fx+ from0 i))) src to0 from0 (fx+ i 1) count))
+      (t dst)))
 
   ;; Writes the lag blocks of design rows i..n-1: block l of row i is the K-row of date start+i-1-l.
   (def- design-rows ((out !f64-vec) (y f64-vec) (k i64) (p i64) (w i64) (start i64) (i i64) (n i64) (l i64)) -> f64-vec
     (cond ((fx>= i n) out)
           ((fx>= l p) (design-rows out y k p w start (fx+ i 1) n 0))
           (t (let ((from (fx* (fx- (fx+ start i) (fx+ 1 l)) k)))
-               (design-rows (copy-lanes out y (fx+ (fx* i w) (fx+ 1 (fx* l k))) from (fx+ from k)) y k p w start i n
+               (design-rows (copy-lanes out y (fx+ (fx* i w) (fx+ 1 (fx* l k))) from 0 k) y k p w start i n
                  (fx+ l 1))))))
 
   ;; A packed VAR design has a leading one and one block of K predictors per lag; the buffer starts as all ones and
@@ -58,63 +65,76 @@
 
   ;; Rows i..n-1 of the K-column target block that starts at date start.
   (def- target ((y f64-vec) (k i64) (n i64) (start i64)) -> f64-vec
-    (copy-lanes (f64-vec-make (fx* n k) 0.0) y 0 (fx* start k) (fx* (fx+ start n) k)))
+    (copy-lanes (f64-vec-make (fx* n k) 0.0) y 0 (fx* start k) 0 (fx* n k)))
 
-  ;; Four sequential dot products of a strided a-lane run with four adjacent b-columns, each summed in index order from
-  ;; 0.0 exactly as c/mat-mul and c/mat-t-mul sum one; the sums land in out[o..o+3].
-  (def- dot4 ((out !f64-vec) (a f64-vec) (b f64-vec) (pa i64) (pb i64) (sa i64) (sb i64) (end i64) (o i64)
+  ;; Four sequential dot products of a strided a-lane run with four adjacent b-columns via #505-BCE induction i in [0, n).
+  (def- dot4 ((out !f64-vec) (a f64-vec) (b f64-vec) (pa0 i64) (pb0 i64) (sa i64) (sb i64) (i i64) (n i64) (o i64)
               (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec
-    (if (fx>= pa end)
+    (if (fx>= i n)
       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out o s0) (fx+ o 1) s1) (fx+ o 2) s2) (fx+ o 3) s3)
-      (let* ((x (f64-vec-ref a pa)) (p0 (f64* x (f64-vec-ref b pb))) (p1 (f64* x (f64-vec-ref b (fx+ pb 1))))
+      (let* ((x (f64-vec-ref a (fx+ pa0 (fx* i sa)))) (pb (fx+ pb0 (fx* i sb)))
+             (p0 (f64* x (f64-vec-ref b pb))) (p1 (f64* x (f64-vec-ref b (fx+ pb 1))))
              (p2 (f64* x (f64-vec-ref b (fx+ pb 2)))) (p3 (f64* x (f64-vec-ref b (fx+ pb 3)))))
-        (dot4 out a b (fx+ pa sa) (fx+ pb sb) sa sb end o (f64+ s0 p0) (f64+ s1 p1) (f64+ s2 p2) (f64+ s3 p3)))))
+        (dot4 out a b pa0 pb0 sa sb (fx+ i 1) n o (f64+ s0 p0) (f64+ s1 p1) (f64+ s2 p2) (f64+ s3 p3)))))
 
-  ;; Six sequential dot products of a strided a-lane run with six adjacent b-columns, each summed in index order from
-  ;; 0.0 like dot4; the sums land in out[o..o+5].
-  (def- dot6 ((out !f64-vec) (a f64-vec) (b f64-vec) (pa i64) (pb i64) (sa i64) (sb i64) (end i64) (o i64)
+  ;; Six sequential dot products of a strided a-lane run with six adjacent b-columns via #505-BCE induction i in [0, n).
+  (def- dot6 ((out !f64-vec) (a f64-vec) (b f64-vec) (pa0 i64) (pb0 i64) (sa i64) (sb i64) (i i64) (n i64) (o i64)
               (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64)) -> !f64-vec
-    (if (fx>= pa end)
+    (if (fx>= i n)
       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out o s0) (fx+ o 1) s1) (fx+ o 2) s2)
                                   (fx+ o 3) s3) (fx+ o 4) s4) (fx+ o 5) s5)
-      (let* ((x (f64-vec-ref a pa)) (p0 (f64* x (f64-vec-ref b pb))) (p1 (f64* x (f64-vec-ref b (fx+ pb 1))))
+      (let* ((x (f64-vec-ref a (fx+ pa0 (fx* i sa)))) (pb (fx+ pb0 (fx* i sb)))
+             (p0 (f64* x (f64-vec-ref b pb))) (p1 (f64* x (f64-vec-ref b (fx+ pb 1))))
              (p2 (f64* x (f64-vec-ref b (fx+ pb 2)))) (p3 (f64* x (f64-vec-ref b (fx+ pb 3))))
              (p4 (f64* x (f64-vec-ref b (fx+ pb 4)))) (p5 (f64* x (f64-vec-ref b (fx+ pb 5)))))
-        (dot6 out a b (fx+ pa sa) (fx+ pb sb) sa sb end o (f64+ s0 p0) (f64+ s1 p1) (f64+ s2 p2) (f64+ s3 p3) (f64+ s4 p4)
+        (dot6 out a b pa0 pb0 sa sb (fx+ i 1) n o (f64+ s0 p0) (f64+ s1 p1) (f64+ s2 p2) (f64+ s3 p3) (f64+ s4 p4)
           (f64+ s5 p5)))))
 
-  ;; One column of dot4, for the columns left over after blocks of six or four.
-  (def- dot1 ((out !f64-vec) (a f64-vec) (b f64-vec) (pa i64) (pb i64) (sa i64) (sb i64) (end i64) (o i64) (s0 f64))
+  ;; One column of dot4 via #505-BCE induction i in [0, n), for columns left over after blocks of six or four.
+  (def- dot1 ((out !f64-vec) (a f64-vec) (b f64-vec) (pa0 i64) (pb0 i64) (sa i64) (sb i64) (i i64) (n i64) (o i64) (s0 f64))
     -> !f64-vec
-    (if (fx>= pa end) (f64-vec-set out o s0)
-      (let ((p0 (f64* (f64-vec-ref a pa) (f64-vec-ref b pb))))
-        (dot1 out a b (fx+ pa sa) (fx+ pb sb) sa sb end o (f64+ s0 p0)))))
+    (if (fx>= i n) (f64-vec-set out o s0)
+      (let ((p0 (f64* (f64-vec-ref a (fx+ pa0 (fx* i sa))) (f64-vec-ref b (fx+ pb0 (fx* i sb))))))
+        (dot1 out a b pa0 pb0 sa sb (fx+ i 1) n o (f64+ s0 p0)))))
 
   ;; Fills out = A*B (trans nil, A rows x inner) or A'*B (trans, A inner x rows) for B inner x cols, row by row and
   ;; six or four columns at a time, with the exact sums of c/mat-mul and c/mat-t-mul but no transposed copies.
   (def- prod-rows ((out !f64-vec) (a f64-vec) (b f64-vec) (rows i64) (inner i64) (cols i64) (trans bool) (r i64) (c i64))
     -> !f64-vec
-    (let* ((pa (if trans r (fx* r inner))) (sa (if trans rows 1)) (end (fx+ pa (fx* inner sa))) (o (fx+ (fx* r cols) c)))
+    (let* ((pa (if trans r (fx* r inner))) (sa (if trans rows 1)) (o (fx+ (fx* r cols) c)))
       (cond ((fx>= r rows) out)
             ((fx>= c cols) (prod-rows out a b rows inner cols trans (fx+ r 1) 0))
             ((fx<= (fx+ c 6) cols)
-             (prod-rows (dot6 out a b pa c sa cols end o 0.0 0.0 0.0 0.0 0.0 0.0) a b rows inner cols trans r (fx+ c 6)))
+             (prod-rows (dot6 out a b pa c sa cols 0 inner o 0.0 0.0 0.0 0.0 0.0 0.0) a b rows inner cols trans r (fx+ c 6)))
             ((fx<= (fx+ c 4) cols)
-             (prod-rows (dot4 out a b pa c sa cols end o 0.0 0.0 0.0 0.0) a b rows inner cols trans r (fx+ c 4)))
-            (t (prod-rows (dot1 out a b pa c sa cols end o 0.0) a b rows inner cols trans r (fx+ c 1))))))
+             (prod-rows (dot4 out a b pa c sa cols 0 inner o 0.0 0.0 0.0 0.0) a b rows inner cols trans r (fx+ c 4)))
+            (t (prod-rows (dot1 out a b pa c sa cols 0 inner o 0.0) a b rows inner cols trans r (fx+ c 1))))))
 
   ;; The product of prod-rows in a fresh buffer.
   (def- prod ((a f64-vec) (b f64-vec) (rows i64) (inner i64) (cols i64) (trans bool)) -> !f64-vec
     (prod-rows (f64-vec-make (fx* rows cols) 0.0) a b rows inner cols trans 0 0))
 
-  ;; Replaces each fitted lane by its residual target - fitted, the exact value of f64-vec-axpy with factor -1.
-  (def- residual-lanes ((fit !f64-vec) (y f64-vec) (i i64)) -> f64-vec
-    (if (fx>= i (len fit)) fit (residual-lanes (f64-vec-set fit i (f64- (f64-vec-ref y i) (f64-vec-ref fit i))) y (fx+ i 1))))
+  ;; Replaces each fitted lane by its residual target - fitted via #641 SIMD subpd.
+  (def- residual-lanes ((fit !f64-vec) (y f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) fit (residual-lanes (f64-vec-set fit i (f64- (f64-vec-ref y i) (f64-vec-ref fit i))) y (fx+ i 1) n)))
 
-  ;; Residuals of a fitted coefficient matrix and the df-corrected residual covariance.
+  ;; Divides every lane by peak without materializing 1/peak for large residual scaling.
+  (def- divide-lanes ((src f64-vec) (peak f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out (divide-lanes src peak (fx+ i 1) n (f64-vec-set out i (f64/ (f64-vec-ref src i) peak)))))
+
+  ;; Residuals of a fitted coefficient matrix and the df-corrected residual covariance (rescaled on Gram overflow).
   (def- residual-cov ((x f64-vec) (y f64-vec) (coef f64-vec) (n i64) (w i64) (k i64)) -> (pair f64-vec f64-vec)
-    (let ((err (residual-lanes (prod x coef n w k nil) y 0)))
-      (cons err (f64-vec-scale (prod err err k n k t) (f64/ 1.0 (f64 (fx- n w)))))))
+    (let* ((err (residual-lanes (prod x coef n w k nil) y 0 (fx* n k)))
+           (inv-df (f64/ 1.0 (f64 (fx- n w))))
+           (raw (f64-vec-scale (prod err err k n k t) inv-df)))
+      (if (c/ctrl-vec-finite? raw)
+        (cons err raw)
+        (let ((peak (if (c/ctrl-vec-finite? err) (c/mat-max-abs err) 0.0)))
+          (if (and (f64> peak 0.0) (c/ctrl-finite? peak))
+            (let* ((es (divide-lanes err peak 0 (len err) (f64-vec-make (len err) 0.0)))
+                   (cs (f64-vec-scale (prod es es k n k t) inv-df)))
+              (cons err (f64-vec-scale (f64-vec-scale cs peak) peak)))
+            (cons err raw))))))
 
   ;; Construct the standard companion whose first block row holds the lag coefficient matrices.
   (def- companion ((coef f64-vec) (k i64) (s i64)) -> f64-vec

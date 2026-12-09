@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 55 fns, 0 structs | 34 effectful]
-// effects: sys-exec=20
+// [Alien pure view (go) | 57 fns, 0 structs | 36 effectful]
+// effects: sys-exec=21
 package alien
 
 // Alien semantics helpers used below
@@ -156,18 +156,19 @@ func alPut(m any, k, v any) any {
 }
 func alValues(xs ...any) []any { return xs }
 
-// Options vec (10 slots):
-// 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode
-// Construct the default 10-slot CLI options vector expected by xal-parse-cli.
+// Options vec (15 slots):
+// 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
+// 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop") 14:a64-lse ("", "on" or "off")
+// Construct the default CLI options vector expected by xal-parse-cli.
 // local
 func xalDefaultCliOpts() []any {
-	return []any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", ""}
+	return []any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", "", nil, "", nil, "", ""}
 }
 
-// Parse alien-link CLI flags into the 10-slot options vector, validating target, worker count (0..64), BSS size, and typecheck mode.
+// Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, and typecheck mode.
 func xalParseCli(args XalStrlist, opts []any) any {
-	if (alLen(opts) < 10) {
-		return alValues(nil, "Internal error: xal-parse-cli requires a 10-slot options vector")
+	if (alLen(opts) < 11) {
+		return alValues(nil, "Internal error: xal-parse-cli requires an 11-slot options vector")
 	} else if (args == nil) {
 		return alValues(opts, nil)
 	} else {
@@ -179,6 +180,48 @@ func xalParseCli(args XalStrlist, opts []any) any {
 			return xalParseCli(rem, alPut(opts, 7, true))
 		} else if alEqual(flag, "--json") {
 			return xalParseCli(rem, alPut(opts, 6, true))
+		} else if alEqual(flag, "--verify-ir") {
+			return xalParseCli(rem, alPut(opts, 10, true))
+		} else if (alEqual(flag, "-O2") || alEqual(flag, "--O2")) {
+			if (alLen(opts) < 14) {
+				return alValues(nil, "Internal error: -O2 requires a 14-slot options vector")
+			} else if alEqual(alAt(opts, 13), "acr-coop") {
+				return alValues(nil, "CLI error: --acr-coop cannot be combined with -O2")
+			} else {
+				return xalParseCli(rem, alPut(opts, 12, true))
+			}
+		} else if alEqual(flag, "--acr") {
+			if (alLen(opts) < 14) {
+				return alValues(nil, "Internal error: --acr requires a 14-slot options vector")
+			} else {
+				return xalParseCli(
+					rem,
+					func() any { if alEqual(alAt(opts, 13), "acr-coop") { return opts }; return alPut(opts, 13, "acr") }(),
+				)
+			}
+		} else if alEqual(flag, "--acr-coop") {
+			if (alLen(opts) < 14) {
+				return alValues(nil, "Internal error: --acr-coop requires a 14-slot options vector")
+			} else if alTruthy(alAt(opts, 12)) {
+				return alValues(nil, "CLI error: --acr-coop cannot be combined with -O2")
+			} else {
+				return xalParseCli(rem, alPut(opts, 13, "acr-coop"))
+			}
+		} else if (alEqual(flag, "--fp-contract=fast") || alEqual(flag, "--fp-contract=off")) {
+			if (alLen(opts) < 12) {
+				return alValues(nil, "Internal error: --fp-contract requires a 12-slot options vector")
+			} else {
+				return xalParseCli(rem, alPut(opts, 11, alSub(flag, 14, alLen(flag))))
+			}
+		} else if (alEqual(flag, "--a64-lse") || alEqual(flag, "--no-a64-lse")) {
+			if (alLen(opts) < 15) {
+				return alValues(nil, "Internal error: --a64-lse requires a 15-slot options vector")
+			} else {
+				return xalParseCli(
+					rem,
+					alPut(opts, 14, func() any { if alEqual(flag, "--a64-lse") { return "on" }; return "off" }()),
+				)
+			}
 		} else if alEqual(flag, "--strict-types") {
 			if alEqual(alAt(opts, 9), "notc") {
 				return alValues(nil, "CLI error: --strict-types cannot be combined with --no-typecheck")
@@ -2936,16 +2979,76 @@ func xalStXifResolution(comp string) any {
 																																							nil,
 																																						),
 																																						func() any {
-																																							return xalStXifBuild(
-																																								comp,
-																																								"cross-unit &rest packing (bare and typed, direct and apply)",
-																																								[]any{
-																																									"(def g (a &rest xs) (list a xs))\n         (def u1-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))",
-																																									"(def fwd (q) (g q 20 30))",
-																																									"(def main () (list (g 10 20) (u1-sum 10 1 2 3) (fwd 10) (apply g 10 (list 1 2)) (g 10)))",
+																																							return alOr(
+																																								xalStXifBuild(
+																																									comp,
+																																									"cross-unit &rest packing (bare and typed, direct and apply)",
+																																									[]any{
+																																										"(def g (a &rest xs) (list a xs))\n         (def u1-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))",
+																																										"(def fwd (q) (g q 20 30))",
+																																										"(def main () (list (g 10 20) (u1-sum 10 1 2 3) (fwd 10) (apply g 10 (list 1 2)) (g 10)))",
+																																									},
+																																									"((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))",
+																																									nil,
+																																								),
+																																								func() any {
+																																									return alOr(
+																																										xalStXifBuild(
+																																											comp,
+																																											"private defmacro with cross-unit module import",
+																																											[]any{
+																																												"(module m1 (export f) (def f () -> i64 42))",
+																																												"(module m2 (export g) (import m1 :as m1) (defmacro id (x) x) (def g () -> i64 (id (m1/f))))",
+																																												"(import m2 :as m2) (def main () -> i64 (m2/g))",
+																																											},
+																																											"42",
+																																											nil,
+																																										),
+																																										func() any {
+																																											return alOr(
+																																												xalStXifBuild(
+																																													comp,
+																																													"private defmacro with unqualified cross-unit import",
+																																													[]any{
+																																														"(module m1 (export f) (def f () -> i64 40))",
+																																														"(module m2 (export g) (import m1) (defmacro add2 (x) `(+ ,x 2)) (def g () -> i64 (add2 (f))))",
+																																														"(import m2 :as m2) (def main () -> i64 (m2/g))",
+																																													},
+																																													"42",
+																																													nil,
+																																												),
+																																												func() any {
+																																													return alOr(
+																																														xalStXifBuild(
+																																															comp,
+																																															"private defmacro calling imported sibling pure helper",
+																																															[]any{
+																																																"(module mh (export mk) (def- bump ((n i64)) -> i64 (+ n 2)) (def mk ((n i64)) -> i64 (bump n)))",
+																																																"(module m2 (export g) (import mh :as h) (def- w ((n i64)) -> i64 (h/mk n)) (defmacro gen () (w 40)) (def g () -> i64 (gen)))",
+																																																"(import m2 :as m2) (def main () -> i64 (m2/g))",
+																																															},
+																																															"42",
+																																															nil,
+																																														),
+																																														func() any {
+																																															return xalStXifBuild(
+																																																comp,
+																																																"chained private-macro helper called by needed sibling private macro",
+																																																[]any{
+																																																	"(module ma (export mk) (defmacro twice (x) `(* 2 ,x)) (def mk ((n i64)) -> i64 (twice n)))",
+																																																	"(module mb (export g em) (import ma :as a) (defmacro gen () (a/mk 21)) (defmacro em () 0) (def g () -> i64 (gen)))",
+																																																	"(import mb :as b) (def main () -> i64 (+ (b/em) (b/g)))",
+																																																},
+																																																"42",
+																																																nil,
+																																															)
+																																														},
+																																													)
+																																												},
+																																											)
+																																										},
+																																									)
 																																								},
-																																								"((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))",
-																																								nil,
 																																							)
 																																						},
 																																					)
@@ -3527,6 +3630,71 @@ func xalStR16XaoChecks(comp string, qemu string) any {
 	)
 }
 
+// Exercise real linker argv and require a fresh compile or cache hit in exactly the requested verification mode.
+// local
+// !caps: !exec
+func xalStVerifyIrModes(argv XalStrlist, modes []bool, misses []int64) *string {
+	if (modes == nil) {
+		return nil
+	} else {
+		verified := alHead(modes)
+		r := sysExec(
+			func() any { if alTruthy(verified) { return append(argv, []any{"--verify-ir"}) }; return argv }(),
+			"",
+		)
+		want := alCat("\"user_misses\": ", alStr(alHead(misses)), ",")
+		if ((alHead(r) == 0) && (stringFind(alHead(alTail(r)), want, 0) >= 0)) {
+			return xalStVerifyIrModes(argv, alTail(modes), alTail(misses))
+		} else {
+			return alCat("XAO --verify-ir cache mode=", alStr(verified), ": expected ", want, "\n", alHead(alTail(r)), nth(2, r))
+		}
+	}
+}
+
+// Check cold and warm cache isolation, including a first-class function from another unit, on both ISAs.
+// local
+// !caps: (!io !fs !exec !try)
+func xalStVerifyIr(comp string) *string {
+	td, err := xalMktempDir("xa_verify_ir")
+	if alTruthy(err) {
+		return err
+	} else {
+		man := xalPathJoin(td, "test.manifest")
+		paths := xalStXifWriteUnits(
+			td,
+			[]any{
+				alCat("(def bump ((x i64)) -> i64 (+ x 1)) (def through (f) f)", "(def read-len ((v (&vec i64))) -> i64 !io (print (len v)) (len v))"),
+				alCat("(def main () (let ((f (through bump))) (funcall f 41)))", "(def borrow-demo () -> i64 !io (let (((v (!vec i64)) (vec 1 2 3))) (read-len v)))"),
+			},
+			0,
+			nil,
+		)
+		_w := bytesWriteFile(bytesConcat(paths), man, 384)
+		argv := []any{
+			alHead(sysArgv()),
+			"--manifest",
+			man,
+			"--compiler",
+			comp,
+			"--json",
+			"--out-elf",
+			xalPathJoin(td, "out.elf"),
+			"--cache-dir",
+			xalPathJoin(td, "cache"),
+		}
+		modes := []any{nil, true, true, nil}
+		misses := []any{2, 2, 0, 0}
+		problem := alOr(
+			xalStVerifyIrModes(argv, modes, misses),
+			func() any {
+				return xalStVerifyIrModes(append(argv, []any{"--target", "aarch64-linux"}), modes, misses)
+			},
+		)
+		xalRmTempDir(td)
+		return problem
+	}
+}
+
 // Run reader parity, XAO1 escaping, cache/alias security, AArch64, and end-to-end ELF64 linker self-tests.
 // !caps: (!io !fs !exec !actors !try)
 func xalRunSelfTestAll(comp string) (any, any) {
@@ -3552,11 +3720,16 @@ func xalRunSelfTestAll(comp string) (any, any) {
 			return alCat("Compiler not found: ", comp)
 		} else if ((!(alEqual(comp, ""))) || alTruthy(xalStatQuiet("build/alien-compiler"))) {
 			c := func() any { if alEqual(comp, "") { return "build/alien-compiler" }; return comp }()
-			err := alOr(xalStXifResolution(c), func() any { return xalStXifT9cCrossUnit(c) })
+			err := alOr(
+				xalStVerifyIr(c),
+				func() any {
+					return alOr(xalStXifResolution(c), func() any { return xalStXifT9cCrossUnit(c) })
+				},
+			)
 			if alTruthy(err) {
 				return err
 			} else {
-				_p := print("[PASS] XIF field resolution, Wave-2 aliases, reserved names, untyped cross-unit values and Wave-T9C cross-unit traits/impl coherence (x86-64 AIR)")
+				_p := print("[PASS] Verified XAO cache isolation (both targets); XIF field resolution, aliases, names, cross-unit values and traits (x86-64 AIR)")
 				qemu := xalStFindQemu()
 				aerr := xalStXifAdtBases(c, qemu)
 				if alTruthy(aerr) {

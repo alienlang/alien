@@ -6,6 +6,7 @@
 (import dw.schema :as s)
 (import dw.column :as c)
 (import dw.dist_net :as dn)
+(import dw.server_wire :as sw)
 
 ;; Assert predicate holds or raise descriptive error.
 (def- assert-true ((ok bool) (msg str)) -> bool
@@ -55,18 +56,135 @@
         (progn (dn/dw-net-worker-stop w1)
                (assert-true nil (cat "start worker 2 failed: " (s/dw-err-msg e)))))
        ((res/Ok w2)
-        (let* ((rq1 (dn/dw-net-rpc-q1 w1 0 1000000 0 0.0))
+        (let* ((w1-unauth (dn/dw-net-worker-with-token w1 ""))
+               (r-unauth (dn/dw-net-rpc-q1 w1-unauth 0 1000000 0 0.0))
+               (rq1 (dn/dw-net-rpc-q1 w1 0 1000000 0 0.0))
                (rfl (dn/dw-net-rpc-flight-get w1 "metrics"))
                (rcl (dn/dw-net-cluster-q1 (s/dw-pvec-from-list (list w1 w2)) 0 1000000 0 0.0))
                (rs1 (dn/dw-net-worker-stop w1))
                (rs2 (dn/dw-net-worker-stop w2)))
-          (and (assert-true (res/ok-p rq1) "rpc-q1 ok")
+          (and (assert-true (fx>= (len (dn/dwnetworkerhandle-auth-token w1)) 16) "default worker generates >=16B auth token")
+               (assert-true (res/err-p r-unauth) "default worker rejects unauthenticated local peer")
+               (assert-true (res/ok-p rq1) "rpc-q1 ok")
                (match rfl
                  ((res/Err e) (assert-true nil (cat "flight-get failed: " (s/dw-err-msg e))))
                  ((res/Ok ft) (assert-true (fx= (c/dwtable-total-rows ft) 3) "flight-get rows=3")))
                (assert-true (res/ok-p rcl) "cluster-q1 ok")
                (assert-true (res/ok-p rs1) "worker 1 stop ok")
                (assert-true (res/ok-p rs2) "worker 2 stop ok"))))))))
+
+;; Send `rem` unauthenticated Q1 probes to `bad-w` to verify bad-conn bursts never permanently kill the worker.
+(def- send-bad-probes-lp ((bad-w dn/DwNetWorkerHandle) (rem i64)) -> bool !io
+  (if (fx<= rem 0)
+    t
+    (let ((r (dn/dw-net-rpc-q1 bad-w 0 1000000 0 0.0)))
+      (if (res/ok-p r)
+        nil
+        (send-bad-probes-lp bad-w (fx- rem 1))))))
+
+;; Test ALNX1 bearer auth token rejection/acceptance & junk-connection resilience past old 64-conn kill cap.
+(def- test-auth-and-junk-resilience ((tbl c/DwTable)) -> bool (!io !fs-ro !actors !try)
+  (let ((short-r (dn/dw-net-worker-start-synth-auth 3 0 50 tbl 4 "too-short"))
+        (tok "alnx1-secret-token-0123456789abcdef"))
+    (assert-true (res/err-p short-r) "short auth token rejected")
+    (match (dn/dw-net-worker-start-synth-auth 3 0 50 tbl 4 tok)
+      ((res/Err e) (assert-true nil (cat "start auth worker failed: " (s/dw-err-msg e))))
+      ((res/Ok w)
+       (let* ((w-wrong (dn/dw-net-worker-with-token w "alnx1-wrong-token-0123456789abcdef"))
+              (w-empty (dn/dw-net-worker-with-token w ""))
+              (r-wq1 (dn/dw-net-rpc-q1 w-wrong 0 1000000 0 0.0))
+              (r-wfl (dn/dw-net-rpc-flight-get w-wrong "metrics"))
+              (r-wst (dn/dw-net-worker-stop w-wrong))
+              (r-eq1 (dn/dw-net-rpc-q1 w-empty 0 1000000 0 0.0))
+              (r-est (dn/dw-net-worker-stop w-empty))
+              ;; Exceed old permanent 64 bad-connection kill cap; worker must stay alive!
+              (junk-ok (send-bad-probes-lp w-wrong 68))
+              (r-ok-q1 (dn/dw-net-rpc-q1 w 0 1000000 0 0.0))
+              (r-ok-fl (dn/dw-net-rpc-flight-get w "metrics"))
+              (r-ok-st (dn/dw-net-worker-stop w)))
+         (and (assert-true (res/err-p r-wq1) "wrong-token Q1 rejected")
+              (assert-true (res/err-p r-wfl) "wrong-token FLIGHT-GET rejected")
+              (assert-true (res/err-p r-wst) "wrong-token STOP rejected")
+              (assert-true (res/err-p r-eq1) "empty-token Q1 rejected")
+              (assert-true (res/err-p r-est) "empty-token STOP rejected")
+              (assert-true junk-ok "68 bad probes all rejected")
+              (assert-true (res/ok-p r-ok-q1) "valid Q1 still succeeds after 68+ junk probes")
+              (assert-true (res/ok-p r-ok-fl) "valid FLIGHT-GET succeeds")
+              (assert-true (res/ok-p r-ok-st) "valid STOP succeeds")))))))
+
+;; Test safe-read-capped enforces byte cap and rejects symlinks via O_NOFOLLOW.
+(def- test-safe-read-capped ((tbl c/DwTable)) -> bool (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "dw-dist-net-cap"
+    (lambda ((dir str)) -> bool
+      (match (dn/dw-iceberg-write-dir! dir "00000000-0000-4000-8000-000000000002" tbl)
+        ((res/Err e) (assert-true nil (cat "setup iceberg dir failed: " (s/dw-err-msg e))))
+        ((res/Ok _)
+         (let* ((vh (cat dir "/metadata/version-hint.text"))
+                ;; 1) Oversized version-hint.text (> 64 B cap) must be rejected.
+                (big "111111111111111111111111111111111111111111111111111111111111111111111111")
+                (_w (write-file vh big))
+                (r-cap (dn/dw-iceberg-read-dir dir "metrics"))
+                ;; 2) Symlinked version-hint.text must be rejected (O_NOFOLLOW + lstat).
+                (tgt (cat dir "/real_hint.text"))
+                (_w2 (write-file tgt "1"))
+                (_u (sys-unlink vh))
+                (_ln (sys-exec (list "ln" "-s" tgt vh) ""))
+                (r-sym (dn/dw-iceberg-read-dir dir "metrics"))
+                ;; 3) Symlinked intermediate metadata/ directory must also be rejected!
+                (mdir (cat dir "/metadata"))
+                (mreal (cat dir "/metadata_real"))
+                (_u2 (sys-unlink vh))
+                (_w3 (write-file vh "1"))
+                (_mv (sys-rename mdir mreal))
+                (_ln2 (sys-exec (list "ln" "-s" mreal mdir) ""))
+                (r-mdir-sym (dn/dw-iceberg-read-dir dir "metrics")))
+           (and (assert-true (res/err-p r-cap) "oversized version-hint.text rejected by cap")
+                (assert-true (res/err-p r-sym) "symlinked version-hint.text rejected by O_NOFOLLOW")
+                (assert-true (res/err-p r-mdir-sym) "symlinked metadata/ directory rejected"))))))))
+
+;; Send `rem` bad ALNR auth probes to verify bad-conn bursts never decrement `idle-left` or `rem`.
+(def- send-alnr-bad-lp ((port i64) (bad str) (q str) (rem i64)) -> bool !io
+  (if (fx<= rem 0)
+    t
+    (match (sw/dw-alnr-client-call "127.0.0.1" port (sw/ALNR-OP-AQL-CSV) bad q)
+      ((res/Ok p) (if (fx= (car p) 1) (send-alnr-bad-lp port bad q (fx- rem 1)) nil))
+      (_ nil))))
+
+;; Send `rem` bad HTTP auth probes to verify bad-conn bursts never decrement `idle-left` or `rem`.
+(def- send-http-bad-lp ((port i64) (hbad str) (rem i64)) -> bool !io
+  (if (fx<= rem 0)
+    t
+    (match (sw/dw-http-client-call "127.0.0.1" port hbad)
+      ((res/Ok r) (if (fx>= (string-find r "401" 0) 0) (send-http-bad-lp port hbad (fx- rem 1)) nil))
+      (_ nil))))
+
+;; Test ALNR & HTTP server_wire reject unauth junk bursts without exhausting max-reqs=1 or idle-left.
+(def- test-server-wire-quota ((tbl c/DwTable)) -> bool (!io !actors !try)
+  (let* ((tok "secret-token-123456")
+         (bad "wrong-token-0000000")
+         (q "(query :from metrics :select ((count *) (sum val)))")
+         (tabs (map-put (make-map) "metrics" tbl))
+         (wcat (sw/make-dwwirecatalog tabs (sw/dw-server-default-cfg 0 tok)))
+         (alnr-ok
+           (match (sw/dw-alnr-server-start wcat 1)
+             ((res/Err _) nil)
+             ((res/Ok port)
+              (let* ((junk-ok (send-alnr-bad-lp port bad q 36))
+                     (ok (sw/dw-alnr-client-call "127.0.0.1" port (sw/ALNR-OP-AQL-CSV) tok q)))
+                (and junk-ok
+                     (match ok ((res/Ok p) (and (fx= (car p) 0) (fx>= (string-find (cdr p) "3,7.5" 0) 0))) (_ nil)))))))
+         (hbad (cat "POST /query/aql HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer " bad "\r\nContent-Length: " (str (len q)) "\r\n\r\n" q))
+         (hok (cat "POST /query/aql HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer " tok "\r\nContent-Length: " (str (len q)) "\r\n\r\n" q))
+         (http-ok
+           (match (sw/dw-http-server-start wcat 1)
+             ((res/Err _) nil)
+             ((res/Ok port)
+              (let* ((junk-ok (send-http-bad-lp port hbad 36))
+                     (ok (sw/dw-http-client-call "127.0.0.1" port hok)))
+                (and junk-ok
+                     (match ok ((res/Ok r) (fx>= (string-find r "3,7.5" 0) 0)) (_ nil))))))))
+    (and (assert-true alnr-ok "ALNR max-reqs=1 survives 36 bad-auth probes")
+         (assert-true http-ok "HTTP max-reqs=1 survives 36 bad-auth probes"))))
 
 ;; Entrypoint for dw_dist_net_test.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
@@ -76,5 +194,8 @@
     (assert-true (fx= (dn/ALNX-OP-STOP) 3) "ALNX-OP-STOP=3")
     (test-iceberg-dir tbl)
     (test-loopback-cluster tbl)
+    (test-auth-and-junk-resilience tbl)
+    (test-safe-read-capped tbl)
+    (test-server-wire-quota tbl)
     (print "DW_DIST_NET_OK ALL_TESTS_PASSED")
     0))

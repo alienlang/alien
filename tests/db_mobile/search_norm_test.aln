@@ -1,0 +1,357 @@
+;;; Pure tests for lib/db_mobile/search_norm.aln: exact 218-code-point fold-v1 conformance vectors (all 26 ASCII A..Z
+;;; and all 192 U+00C0..U+017F code points), +/-1 separator range boundaries across all blocks, 4-byte UTF-8 tokens &
+;;; strict RFC 3629 malformed boundaries, exhaustive 0..255 norm-codec bijection + bucket transitions, and bit-exact
+;;; IEEE-754 golden vectors for bm25-ln, bm25-idf, and bm25-field-score (pure --caps none --strict-types).
+;;; Prints 0 when every group passes, else 1-based failing group index.
+
+(import result :as res)
+(import db_mobile.search_norm :as sn)
+
+;; Fail-closed assertion helper.
+(def- chk ((_name str) (ok bool)) -> bool ok)
+
+;; Extract NormErr code (0 when Ok).
+(def- (err-code a) ((r (res/Result a sn/NormErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (sn/norm-err-code e))))
+
+;; Encode one Unicode scalar value cp into its canonical UTF-8 byte string.
+(def- utf8-cp ((cp i64)) -> str
+  (cond
+    ((fx<= cp 127) (bytes-byte cp))
+    ((fx<= cp 2047)
+     (cat (bytes-byte (fxor 192 (fxshr cp 6))) (bytes-byte (fxor 128 (fxand cp 63)))))
+    ((fx<= cp 65535)
+     (cat (bytes-byte (fxor 224 (fxshr cp 12)))
+          (cat (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
+               (bytes-byte (fxor 128 (fxand cp 63))))))
+    (t
+     (cat (bytes-byte (fxor 240 (fxshr cp 18)))
+          (cat (bytes-byte (fxor 128 (fxand (fxshr cp 12) 63)))
+               (cat (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
+                    (bytes-byte (fxor 128 (fxand cp 63)))))))))
+
+;; True iff f64 x has exact IEEE-754 little-endian u32 halves (lo, hi).
+(def- f64-bits-eq-p ((r (res/Result f64 sn/NormErr)) (lo i64) (hi i64)) -> bool
+  (match r
+    ((res/Err _) nil)
+    ((res/Ok x)
+     (let ((b (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) x))))
+       (and (fx= (bytes-u32-at b 0) lo) (fx= (bytes-u32-at b 4) hi))))))
+
+;; Return index of next ASCII space in s[i..n), or n if none (100% tail-recursive).
+(def- next-space ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (char-code-at s i) 32) i)
+    (t (next-space s (fx+ i 1) n))))
+
+;; Verify exact fold-v1 mapping for every code point in [cp..hi] ("-" denotes separator U+00D7/U+00F7).
+(def- check-fold-table ((cp i64) (hi i64) (exp str) (pos i64) (elen i64)) -> bool
+  (if (fx> cp hi)
+    (fx>= pos elen)
+    (let* ((sp (next-space exp pos elen))
+           (want (sub exp pos sp))
+           (nxt (if (fx< sp elen) (fx+ sp 1) elen)))
+      (if (equal want "-")
+        (if (not (sn/is-token-cp-p cp)) (check-fold-table (fx+ cp 1) hi exp nxt elen) nil)
+        (bind (b1 b2) (sn/fold-v1-cp cp)
+          (let ((got (if (not (fx= b2 0)) (cat (bytes-byte b1) (bytes-byte b2)) (bytes-byte b1))))
+            (if (and (sn/is-token-cp-p cp) (equal got want))
+              (check-fold-table (fx+ cp 1) hi exp nxt elen)
+              nil)))))))
+
+;; Verify norm-encode(norm-decode(b)) == b and strict monotonicity for every b in [i..255] (100% tail-recursive).
+(def- check-all-norms ((b i64) (prev i64)) -> bool
+  (if (fx> b 255)
+    t
+    (let ((dec (sn/norm-decode b)))
+      (if (and (fx= (sn/norm-encode dec) b)
+               (or (fx= b 0) (fx> dec prev))
+               (fx< dec 16777216))
+        (check-all-norms (fx+ b 1) dec)
+        nil))))
+
+;; Group 1a: exact 218-code-point fold-v1 conformance vectors & +/-1 separator boundaries.
+(def- g-fold-table () -> bool
+  (let* ((exp-ascii "a b c d e f g h i j k l m n o p q r s t u v w x y z")
+         (exp-lat1 (cat "a a a a a a ae c e e e e i i i i d n o o o o o - o u u u u y th ss "
+                        "a a a a a a ae c e e e e i i i i d n o o o o o - o u u u u y th y"))
+         (exp-ea1 (cat "a a a a a a c c c c c c c c d d d d e e e e e e e e e e g g g g g g g g "
+                       "h h h h i i i i i i i i i i ij ij j j k k k l l l l l l l"))
+         (exp-ea2 (cat "l l l n n n n n n n n n o o o o o o oe oe r r r r r r s s s s s s s s "
+                       "t t t t t t u u u u u u u u u u u u w w y y y z z z z z z s")))
+    (and (chk "exact 218-entry fold-v1 table (all 26 ASCII A..Z + all 192 U+00C0..U+017F)"
+              (and (fx= (sn/FOLD-VERSION) 1)
+                   (fx= (sn/norm-err-code (sn/NormBadUtf8)) 1)
+                   (fx= (sn/norm-err-code (sn/NormBadArg)) 2)
+                   (fx> (len (sn/norm-err-msg (sn/NormBadUtf8))) 5)
+                   (check-fold-table 65 90 exp-ascii 0 (len exp-ascii))
+                   (check-fold-table 192 255 exp-lat1 0 (len exp-lat1))
+                   (check-fold-table 256 319 exp-ea1 0 (len exp-ea1))
+                   (check-fold-table 320 383 exp-ea2 0 (len exp-ea2))
+                   (sn/is-combining-mark-p 768) (sn/is-combining-mark-p 879)
+                   (not (sn/is-combining-mark-p 767)) (not (sn/is-combining-mark-p 880))))
+         (chk "+/-1 separator & ASCII boundaries across 0..9, a..z, U+0080..00BF, 00D7/00F7, 2000..FF65"
+              (and (not (sn/is-token-cp-p 47)) (sn/is-token-cp-p 48) (sn/is-token-cp-p 57) (not (sn/is-token-cp-p 58))
+                   (not (sn/is-token-cp-p 96)) (sn/is-token-cp-p 97) (sn/is-token-cp-p 122) (not (sn/is-token-cp-p 123))
+                   (not (sn/is-token-cp-p 127)) (not (sn/is-token-cp-p 128))
+                   (not (sn/is-token-cp-p 160)) (not (sn/is-token-cp-p 191)) (sn/is-token-cp-p 192)
+                   (sn/is-token-cp-p 214) (not (sn/is-token-cp-p 215)) (sn/is-token-cp-p 216)
+                   (sn/is-token-cp-p 246) (not (sn/is-token-cp-p 247)) (sn/is-token-cp-p 248)
+                   (sn/is-token-cp-p 8191) (not (sn/is-token-cp-p 8192))
+                   (not (sn/is-token-cp-p 8303)) (sn/is-token-cp-p 8304)
+                   (sn/is-token-cp-p 12287) (not (sn/is-token-cp-p 12288))
+                   (not (sn/is-token-cp-p 12351)) (sn/is-token-cp-p 12352)
+                   (sn/is-token-cp-p 65071) (not (sn/is-token-cp-p 65072))
+                   (not (sn/is-token-cp-p 65103)) (sn/is-token-cp-p 65104)
+                   (sn/is-token-cp-p 65279) (not (sn/is-token-cp-p 65280)) (not (sn/is-token-cp-p 65295))
+                   (sn/is-token-cp-p 65296) (sn/is-token-cp-p 65305)
+                   (not (sn/is-token-cp-p 65306)) (not (sn/is-token-cp-p 65312))
+                   (sn/is-token-cp-p 65313) (sn/is-token-cp-p 65338)
+                   (not (sn/is-token-cp-p 65339)) (not (sn/is-token-cp-p 65344))
+                   (sn/is-token-cp-p 65345) (sn/is-token-cp-p 65370)
+                   (not (sn/is-token-cp-p 65371)) (not (sn/is-token-cp-p 65381)) (sn/is-token-cp-p 65382)
+                   (sn/is-token-cp-p 55295) (not (sn/is-token-cp-p 55296)) (not (sn/is-token-cp-p 57343))
+                   (sn/is-token-cp-p 57344) (sn/is-token-cp-p 1114111) (not (sn/is-token-cp-p 1114112)))))))
+
+;; Group 1b: end-to-end tokenization (multi-token, ligatures, valid UTF-8 boundary edges, truncated/malformed UTF-8).
+(def- g-tokenize-utf8 () -> bool
+  (let* ((pre-cafe (cat "Caf" (utf8-cp 233)))
+         (dec-cafe (cat "Cafe" (utf8-cp 769)))
+         (cjk (cat (utf8-cp 26481) (utf8-cp 20140)))
+         (ext-add (utf8-cp 7680))
+         (tok-4b (cat (utf8-cp 65536) (cat (utf8-cp 128512) (utf8-cp 1114111))))
+         (ligs (cat (utf8-cp 223) (cat " " (cat (utf8-cp 198) (cat " " (cat (utf8-cp 338)
+                 (cat " " (cat (utf8-cp 254) (cat " " (utf8-cp 306))))))))))
+         (non-ascii-seps (cat "ab09" (cat (utf8-cp 215) (cat "cd" (cat (utf8-cp 8212)
+                           (cat "EF" (cat (utf8-cp 12288) (cat "g" (cat (utf8-cp 65281) "z")))))))))
+         ;; Valid multi-byte UTF-8 boundary edges: U+00A0 (C2 A0 sep), U+00FF, U+07FF, U+0800, U+0FFF (E0 BF BF),
+         ;; U+D000 (ED 80 80), U+D7FF, U+E000, U+FF21, U+FFFF, U+3FFFF (F0 BF BF BF), U+100000 (F4 80 80 80):
+         (utf8-edges (cat (utf8-cp 255) (cat (utf8-cp 160) (cat (utf8-cp 2047) (cat " " (cat (utf8-cp 2048)
+                       (cat " " (cat (utf8-cp 4095) (cat " " (cat (utf8-cp 53248) (cat " " (cat (utf8-cp 55295)
+                         (cat " " (cat (utf8-cp 57344) (cat " " (cat (utf8-cp 65313)
+                           (cat " " (cat (utf8-cp 65535) (cat " " (cat (utf8-cp 262143)
+                             (cat " " (utf8-cp 1048576))))))))))))))))))))))
+         ;; Extra UTF-8 accept edges: U+40000 (F1 80 80 80), U+FFFFF (F3 BF BF BF), U+00C0 (C3 80), DEL (0x7F),
+         ;; and U+1F640 (F0 9F 99 80, kills 4-byte b1 shift 12->11):
+         (u-f1 (utf8-cp 262144))
+         (u-f3 (utf8-cp 1048575))
+         (u-c380 (utf8-cp 192))
+         (u-del (cat "a" (bytes-byte 127)))
+         (u-1f640 (utf8-cp 128576))
+         (trail-sep-cm (cat "foo " (utf8-cp 879)))
+         (trail-tok-cm (cat "foo" (utf8-cp 879)))
+         ;; Malformed & truncated-at-EOF UTF-8 sequences (all lead/continuation/bounds failure branches):
+         (bad-cont (bytes-byte 128))
+         (bad-c1 (cat (bytes-byte 193) (bytes-byte 128)))
+         (bad-2c1 (cat (bytes-byte 194) (bytes-byte 65)))
+         (bad-ov2 (cat (bytes-byte 192) (bytes-byte 175)))
+         (bad-ov3a (cat (bytes-byte 224) (cat (bytes-byte 128) (bytes-byte 175))))
+         (bad-ov3b (cat (bytes-byte 224) (cat (bytes-byte 159) (bytes-byte 191))))
+         (bad-surr (cat (bytes-byte 237) (cat (bytes-byte 160) (bytes-byte 128))))
+         (bad-3c1 (cat (bytes-byte 226) (cat (bytes-byte 65) (bytes-byte 128))))
+         (bad-3c3 (cat (bytes-byte 226) (cat (bytes-byte 130) (bytes-byte 65))))
+         (bad-ov4a (cat (bytes-byte 240) (cat (bytes-byte 128) (cat (bytes-byte 128) (bytes-byte 175)))))
+         (bad-ov4b (cat (bytes-byte 240) (cat (bytes-byte 143) (cat (bytes-byte 191) (bytes-byte 191)))))
+         (bad-hi4 (cat (bytes-byte 244) (cat (bytes-byte 144) (cat (bytes-byte 128) (bytes-byte 128)))))
+         (bad-4c1 (cat (bytes-byte 241) (cat (bytes-byte 65) (cat (bytes-byte 128) (bytes-byte 128)))))
+         (bad-4c2 (cat (bytes-byte 240) (cat (bytes-byte 144) (cat (bytes-byte 65) (bytes-byte 128)))))
+         (bad-4c4 (cat (bytes-byte 240) (cat (bytes-byte 144) (cat (bytes-byte 128) (bytes-byte 65)))))
+         (bad-f5 (cat (bytes-byte 245) (cat (bytes-byte 128) (cat (bytes-byte 128) (bytes-byte 128)))))
+         (trunc-2 (cat "ab" (bytes-byte 194)))
+         (trunc-3 (cat "ab" (cat (bytes-byte 226) (bytes-byte 130))))
+         (trunc-4 (cat "ab" (cat (bytes-byte 240) (cat (bytes-byte 144) (bytes-byte 128))))))
+    (and (chk "tokenization: Cafe, ligatures, non-ASCII seps, all valid UTF-8 boundary edges (incl. U+D000)"
+              (and (match (sn/tokenize-text pre-cafe)
+                     ((res/Ok xs) (and (fx= (len xs) 1) (equal (sn/searchtoken-text (car xs)) "cafe")
+                                       (fx= (sn/searchtoken-cp-len (car xs)) 4))) (_ nil))
+                   (match (sn/tokenize-text dec-cafe)
+                     ((res/Ok xs) (and (fx= (len xs) 1) (equal (sn/searchtoken-text (car xs)) "cafe")
+                                       (fx= (sn/searchtoken-cp-len (car xs)) 4))) (_ nil))
+                   (match (sn/tokenize-text tok-4b)
+                     ((res/Ok xs) (and (fx= (len xs) 1) (equal (sn/searchtoken-text (car xs)) tok-4b)
+                                       (fx= (sn/searchtoken-cp-len (car xs)) 3))) (_ nil))
+                   (match (sn/tokenize-text cjk)
+                     ((res/Ok xs) (and (fx= (len xs) 1) (equal (sn/searchtoken-text (car xs)) cjk)
+                                       (fx= (sn/searchtoken-cp-len (car xs)) 2))) (_ nil))
+                   (match (sn/tokenize-text ext-add)
+                     ((res/Ok xs) (and (fx= (len xs) 1) (equal (sn/searchtoken-text (car xs)) ext-add)
+                                       (fx= (sn/searchtoken-cp-len (car xs)) 1))) (_ nil))
+                   (match (sn/tokenize-text ligs)
+                     ((res/Ok xs)
+                      (and (fx= (len xs) 5)
+                           (equal (sn/searchtoken-text (car xs)) "ss") (fx= (sn/searchtoken-cp-len (car xs)) 2)
+                           (equal (sn/searchtoken-text (car (cdr xs))) "ae")
+                           (fx= (sn/searchtoken-cp-len (car (cdr xs))) 2)
+                           (equal (sn/searchtoken-text (car (cdr (cdr xs)))) "oe")
+                           (fx= (sn/searchtoken-cp-len (car (cdr (cdr xs)))) 2)
+                           (equal (sn/searchtoken-text (car (cdr (cdr (cdr xs))))) "th")
+                           (fx= (sn/searchtoken-cp-len (car (cdr (cdr (cdr xs))))) 2)
+                           (equal (sn/searchtoken-text (car (cdr (cdr (cdr (cdr xs)))))) "ij")
+                           (fx= (sn/searchtoken-cp-len (car (cdr (cdr (cdr (cdr xs)))))) 2))) (_ nil))
+                   (match (sn/tokenize-text non-ascii-seps)
+                     ((res/Ok xs)
+                      (and (fx= (len xs) 5)
+                           (equal (sn/searchtoken-text (car xs)) "ab09")
+                           (equal (sn/searchtoken-text (car (cdr xs))) "cd")
+                           (equal (sn/searchtoken-text (car (cdr (cdr xs)))) "ef")
+                           (equal (sn/searchtoken-text (car (cdr (cdr (cdr xs))))) "g")
+                           (equal (sn/searchtoken-text (car (cdr (cdr (cdr (cdr xs)))))) "z"))) (_ nil))
+                   ;; Exact U+D000, U+40000 (F1 80 80 80), U+FFFFF (F3 BF BF BF), C3 80 (À->"a"), DEL, U+1F640:
+                   (match (sn/tokenize-text (utf8-cp 53248))
+                     ((res/Ok xs) (and (fx= (len xs) 1) (equal (sn/searchtoken-text (car xs)) (utf8-cp 53248))
+                                       (fx= (sn/searchtoken-cp-len (car xs)) 1))) (_ nil))
+                   (match (sn/tokenize-text u-f1)
+                     ((res/Ok xs) (and (fx= (len xs) 1) (equal (sn/searchtoken-text (car xs)) u-f1)
+                                       (fx= (sn/searchtoken-cp-len (car xs)) 1))) (_ nil))
+                   (match (sn/tokenize-text u-f3)
+                     ((res/Ok xs) (and (fx= (len xs) 1) (equal (sn/searchtoken-text (car xs)) u-f3)
+                                       (fx= (sn/searchtoken-cp-len (car xs)) 1))) (_ nil))
+                   (match (sn/tokenize-text u-c380)
+                     ((res/Ok xs) (and (fx= (len xs) 1) (equal (sn/searchtoken-text (car xs)) "a")
+                                       (fx= (sn/searchtoken-cp-len (car xs)) 1))) (_ nil))
+                   (match (sn/tokenize-text u-del)
+                     ((res/Ok xs) (and (fx= (len xs) 1) (equal (sn/searchtoken-text (car xs)) "a")
+                                       (fx= (sn/searchtoken-cp-len (car xs)) 1))) (_ nil))
+                   (match (sn/tokenize-text u-1f640)
+                     ((res/Ok xs) (and (fx= (len xs) 1) (equal (sn/searchtoken-text (car xs)) u-1f640)
+                                       (fx= (sn/searchtoken-cp-len (car xs)) 1))) (_ nil))
+                   (match (sn/tokenize-text utf8-edges)
+                     ((res/Ok xs)
+                      (and (fx= (len xs) 11)
+                           (equal (sn/searchtoken-text (car xs)) "y")
+                           (equal (sn/searchtoken-text (car (reverse xs))) (utf8-cp 1048576)))) (_ nil))
+                   (match (sn/count-folded-cps (cat (utf8-cp 223) (cat cjk (utf8-cp 769))))
+                     ((res/Ok n) (fx= n 4)) (_ nil))
+                   (match (sn/tokenize-query trail-sep-cm)
+                     ((res/Ok tq) (and (fx= (len (sn/tokenizedquery-tokens tq)) 1)
+                                       (sn/tokenizedquery-ends-with-sep tq))) (_ nil))
+                   (match (sn/tokenize-query trail-tok-cm)
+                     ((res/Ok tq) (and (fx= (len (sn/tokenizedquery-tokens tq)) 1)
+                                       (equal (sn/searchtoken-text (car (sn/tokenizedquery-tokens tq))) "foo")
+                                       (not (sn/tokenizedquery-ends-with-sep tq)))) (_ nil))
+                   (match (sn/tokenize-query "")
+                     ((res/Ok tq) (and (null (sn/tokenizedquery-tokens tq)) (sn/tokenizedquery-ends-with-sep tq)))
+                     (_ nil))))
+         (chk "strict RFC 3629 UTF-8 rejects all malformed & EOF-truncated 2B/3B/4B sequences"
+              (and (fx= (err-code (sn/tokenize-query bad-cont)) 1)
+                   (fx= (err-code (sn/tokenize-text bad-cont)) 1)
+                   (fx= (err-code (sn/tokenize-query bad-c1)) 1)
+                   (fx= (err-code (sn/tokenize-query bad-2c1)) 1)
+                   (fx= (err-code (sn/tokenize-query bad-ov2)) 1)
+                   (fx= (err-code (sn/tokenize-query bad-ov3a)) 1)
+                   (fx= (err-code (sn/tokenize-query bad-ov3b)) 1)
+                   (fx= (err-code (sn/tokenize-query bad-surr)) 1)
+                   (fx= (err-code (sn/tokenize-query bad-3c1)) 1)
+                   (fx= (err-code (sn/tokenize-query bad-3c3)) 1)
+                   (fx= (err-code (sn/tokenize-query bad-ov4a)) 1)
+                   (fx= (err-code (sn/tokenize-query bad-ov4b)) 1)
+                   (fx= (err-code (sn/tokenize-query bad-hi4)) 1)
+                   (fx= (err-code (sn/tokenize-query bad-4c1)) 1)
+                   (fx= (err-code (sn/tokenize-query bad-4c2)) 1)
+                   (fx= (err-code (sn/tokenize-query bad-4c4)) 1)
+                   (fx= (err-code (sn/tokenize-query bad-f5)) 1)
+                   (fx= (err-code (sn/tokenize-query trunc-2)) 1)
+                   (fx= (err-code (sn/tokenize-query trunc-3)) 1)
+                   (fx= (err-code (sn/tokenize-query trunc-4)) 1)
+                   (fx= (err-code (sn/tokenize-query (bytes-byte 226))) 1)
+                   (fx= (err-code (sn/count-folded-cps bad-surr)) 1))))))
+
+;; Group 1 wrapper calling both fold-table and tokenization/UTF-8 checks.
+(def- g-fold-tokenize () -> bool (and (g-fold-table) (g-tokenize-utf8)))
+
+;; Group 2: Integer-exact norm codec (exhaustive 0..255 bijection, bucket transitions, saturation, negative clamp).
+(def- g-norm-codec () -> bool
+  (and (chk "exhaustive 0..255 norm-encode(norm-decode(b)) == b, strictly monotone, all < 2^24"
+            (check-all-norms 0 -1))
+       (chk "exact bucket boundaries (0, 127, 128, 143/144, 255/256/257/287/288, 255 -> 7864320)"
+            (and (fx= (sn/norm-encode -5) 0) (fx= (sn/norm-decode -5) 0)
+                 (fx= (sn/norm-encode 0) 0) (fx= (sn/norm-decode 0) 0)
+                 (fx= (sn/norm-encode 127) 127) (fx= (sn/norm-decode 127) 127)
+                 (fx= (sn/norm-encode 128) 128) (fx= (sn/norm-decode 128) 128)
+                 (fx= (sn/norm-encode 143) 128) (fx= (sn/norm-encode 144) 129) (fx= (sn/norm-decode 129) 144)
+                 (fx= (sn/norm-encode 255) 135) (fx= (sn/norm-encode 256) 136) (fx= (sn/norm-encode 257) 136)
+                 (fx= (sn/norm-encode 287) 136) (fx= (sn/norm-encode 288) 137) (fx= (sn/norm-decode 137) 288)
+                 (fx= (sn/norm-decode 255) 7864320) (fx= (sn/norm-decode 300) 7864320)
+                 (fx= (sn/norm-encode 7864320) 255) (fx= (sn/norm-encode 100000000) 255)))))
+
+;; Group 3: Bit-exact IEEE-754 golden vectors for bm25-ln, bm25-idf, unequal-length bm25-field-score, and bounds.
+(def- g-bm25 () -> bool
+  (let* ((nan-val (f64/ 0.0 0.0))
+         (inf-val (f64/ 1.0 0.0))
+         (ninf-val (f64/ -1.0 0.0))
+         (neg-zero (f64* -1.0 0.0))
+         (sub-val (f64* 1.0e-300 1.0e-15))
+         (i100-10 (match (sn/bm25-idf 100 10) ((res/Ok v) v) ((res/Err _) 0.0))))
+    (and (chk "bm25-ln bit-exact IEEE-754 golden vectors (1, 1.414, 1.45, 2, e, 10, 0.5, 1e100, 1e-315)"
+              (and (f64-bits-eq-p (sn/bm25-ln 1.0) 0 0)
+                   (f64-bits-eq-p (sn/bm25-ln 1.414) 2407106115 1071000521)
+                   (f64-bits-eq-p (sn/bm25-ln 1.45) 2194723946 1071105970)
+                   (f64-bits-eq-p (sn/bm25-ln 2.0) 4277811695 1072049730)
+                   (f64-bits-eq-p (sn/bm25-ln 2.718281828459045) 0 1072693248)
+                   (f64-bits-eq-p (sn/bm25-ln 10.0) 3149223190 1073900465)
+                   (f64-bits-eq-p (sn/bm25-ln 0.5) 4277811695 3219533378)
+                   (f64-bits-eq-p (sn/bm25-ln 1.0e100) 3041613042 1080870981)
+                   (f64-bits-eq-p (sn/bm25-ln sub-val) 2985841629 3230050947)
+                   (fx= (err-code (sn/bm25-ln 0.0)) 2) (fx= (err-code (sn/bm25-ln -1.0)) 2)
+                   (fx= (err-code (sn/bm25-ln nan-val)) 2) (fx= (err-code (sn/bm25-ln inf-val)) 2)))
+         (chk "bm25-idf bit-exact golden vectors (df=0, df=10, df=100, N=2^31-1) & rejects N>2^31-1"
+              (and (f64-bits-eq-p (sn/bm25-idf 100 0) 2264596847 1075133354)
+                   (f64-bits-eq-p (sn/bm25-idf 100 10) 2038846508 1073880102)
+                   (f64-bits-eq-p (sn/bm25-idf 100 100) 2663250655 1064588252)
+                   (f64-bits-eq-p (sn/bm25-idf 2147483647 2147483647) 4293918720 1039138815)
+                   (fx= (err-code (sn/bm25-idf 0 0)) 2)
+                   (fx= (err-code (sn/bm25-idf 2147483648 1)) 2)
+                   (fx= (err-code (sn/bm25-idf 10 -1)) 2)
+                   (fx= (err-code (sn/bm25-idf 10 11)) 2)))
+         (chk "bm25-field-score bit-exact operation-order vectors, tf==0 guards, & num/den overflow checks"
+              (and (f64-bits-eq-p (sn/bm25-field-score 2.5 i100-10 3 4 12.5) 3026302454 1076154885)
+                   (f64-bits-eq-p (sn/bm25-field-score 2.5 i100-10 3 30 12.5) 296025545 1075535148)
+                   ;; Exact 1-ULP operation-order vectors distinguishing BOTH numerator & denominator reassociations!
+                   (f64-bits-eq-p (sn/bm25-field-score 2.5 i100-10 1 7 12.5) 1641423528 1075551053)
+                   (f64-bits-eq-p (sn/bm25-field-score 1.0 i100-10 10 30 3.0) 477015267 1074046139)
+                   (f64-bits-eq-p (sn/bm25-field-score 1.0 i100-10 1 7 10.0) 477015266 1074046139)
+                   (f64-bits-eq-p (sn/bm25-field-score 2.5 i100-10 7 2 5.3) 34043318 1076285693)
+                   ;; Pin w*(idf*tf), (w*tf)*idf, and (b/avg)*dlf reassociation killers:
+                   (f64-bits-eq-p (sn/bm25-field-score 2.5 1.1 7 7 12.5) 4123256661 1075164401)
+                   (f64-bits-eq-p (sn/bm25-field-score 2.5 1.1 7 2 5.3) 3222551407 1075195010)
+                   (f64-bits-eq-p (sn/bm25-field-score 0.3 1.7 3 7 12.5) 3509137319 1072451777)
+                   (f64-bits-eq-p (sn/bm25-field-score 1.0 1.1 1 9 10.0) 814211810 1072847304)
+                   (f64-bits-eq-p (sn/bm25-field-score 0.0 2.0 3 4 12.5) 0 0)
+                   (f64-bits-eq-p (sn/bm25-field-score neg-zero 1.0 1 1 1.0) 0 0)
+                   (f64-bits-eq-p (sn/bm25-field-score 2.0 2.0 0 0 0.0) 0 0)
+                   (fx= (err-code (sn/bm25-field-score 1000.0 1.0 1 1 1.0)) 0)
+                   ;; tf==0 still validates weight, idf, doc-len, and avg-len finiteness & sign!
+                   (fx= (err-code (sn/bm25-field-score nan-val 1.0 0 0 0.0)) 2)
+                   (fx= (err-code (sn/bm25-field-score 1.0 nan-val 0 0 0.0)) 2)
+                   (fx= (err-code (sn/bm25-field-score 1.0 inf-val 0 0 0.0)) 2)
+                   (fx= (err-code (sn/bm25-field-score 1.0 1.0 0 -1 1.0)) 2)
+                   (fx= (err-code (sn/bm25-field-score 1.0 1.0 0 0 -1.0)) 2)
+                   (fx= (err-code (sn/bm25-field-score 1.0 1.0 0 0 nan-val)) 2)
+                   ;; Intermediate numerator OR denominator overflow to +Inf / NaN rejected (2):
+                   (fx= (err-code (sn/bm25-field-score 1000.0 1.0e308 1 1 1.0)) 2)
+                   (fx= (err-code (sn/bm25-field-score 1000.0 1.0e308 1 7864320 5.0e-324)) 2)
+                   (fx= (err-code (sn/bm25-field-score 1.0 1.0 1 1 5.0e-324)) 2)
+                   (fx= (err-code (sn/bm25-field-score 1.0 1.0 1 100 1.0e-308)) 2)
+                   ;; Non-finite idf / avg-len / weight & out-of-range doc-len rejected (2):
+                   (fx= (err-code (sn/bm25-field-score -0.1 1.0 1 5 5.0)) 2)
+                   (fx= (err-code (sn/bm25-field-score 1000.1 1.0 1 5 5.0)) 2)
+                   (fx= (err-code (sn/bm25-field-score nan-val 1.0 1 5 5.0)) 2)
+                   (fx= (err-code (sn/bm25-field-score 1.0 nan-val 1 5 5.0)) 2)
+                   (fx= (err-code (sn/bm25-field-score 1.0 inf-val 1 5 5.0)) 2)
+                   (fx= (err-code (sn/bm25-field-score 1.0 ninf-val 1 5 5.0)) 2)
+                   (fx= (err-code (sn/bm25-field-score 1.0 -0.1 1 5 5.0)) 2)
+                   (fx= (err-code (sn/bm25-field-score 1.0 1.0 -1 5 5.0)) 2)
+                   (fx= (err-code (sn/bm25-field-score 1.0 1.0 1 0 5.0)) 2)
+                   (fx= (err-code (sn/bm25-field-score 1.0 1.0 1 16777216 5.0)) 2)
+                   (fx= (err-code (sn/bm25-field-score 1.0 1.0 1 5 0.0)) 2)
+                   (fx= (err-code (sn/bm25-field-score 1.0 1.0 1 5 nan-val)) 2)
+                   (fx= (err-code (sn/bm25-field-score 1.0 1.0 1 5 inf-val)) 2))))))
+
+;; Return 0 when all groups pass, else 1-based failing group index.
+(def main () -> i64
+  (cond
+    ((not (g-fold-tokenize)) 1)
+    ((not (g-norm-codec)) 2)
+    ((not (g-bm25)) 3)
+    (t 0)))

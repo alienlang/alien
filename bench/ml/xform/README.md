@@ -3,11 +3,9 @@
 These files exercise `ext/ml/rt_cuda_xform_ops.h`, the runtime's built-in PTX 7.0 Transformer kernel
 pack, through the Alien client `lib/ml/cuda_xform_ops.aln`.
 
-| File | Purpose |
-| --- | --- |
-| `parity_xform_pt.py`, `parity_xform.aln` | Per-kernel fwd/bwd parity against PyTorch (f32 `< 1e-5`, bf16 `< 5e-3`) |
-| `gpt4l_ref_pt.py`, `bench_gpt4l_xform.aln` | GPT-4L training step (fwd + bwd + clip + AdamW in one CUDA Graph), loss and parameter parity against PyTorch, timing |
-| `decode_ref_pt.py`, `bench_decode_xform.aln`, `run_decode_xform.sh` | GPT-2 / Llama-3 KV-cache decode with a static per-token CUDA Graph, logits parity, timing |
+- **`parity_xform_pt.py`, `parity_xform.aln`:** Per-kernel fwd/bwd parity against PyTorch (f32 `< 1e-5`, bf16 `< 5e-3`)
+- **`gpt4l_ref_pt.py`, `bench_gpt4l_xform.aln`:** GPT-4L training step (fwd + bwd + clip + AdamW in one CUDA Graph), loss and parameter parity against PyTorch, timing
+- **`decode_ref_pt.py`, `bench_decode_xform.aln`, `run_decode_xform.sh`:** GPT-2 / Llama-3 KV-cache decode with a static per-token CUDA Graph, logits parity, timing
 
 Environment used on the A100 host:
 
@@ -38,14 +36,36 @@ bench/ml/xform/run_decode_xform.sh        # PyTorch reference data, Alien runs, 
 
 ## Results (NVIDIA A100-SXM4-80GB, PyTorch 2.17 with TF32 off, single-GPU locked run)
 
-| Workload | Alien (wall / GPU) | PyTorch eager | PyTorch best | Parity vs PyTorch |
-| --- | --- | --- | --- | --- |
-| GPT-4L train step f32 (fused attention) | 3.25 / 3.18 ms | 17.6 ms (brief: 8.50) | compile 6.8 ms | loss 3.8e-6, step-1 grads 2.8e-9 abs (3e-7 rel) |
-| GPT-4L train step bf16 (cuBLAS BMM attention) | 1.23 / 1.17 ms | 20.3 ms (brief: 9.91) | compile 9.1 ms | loss 2.1e-4 vs autocast |
-| gpt2_16 decode | 0.066 ms/tok | 1.33 ms/tok (brief: 1.276) | CUDA graph 0.095 | logits 7.6e-6 |
-| gpt2_128 decode | 0.066 ms/tok | 1.35 ms/tok | CUDA graph 0.094 | logits 1.1e-5 |
-| llama3_16 decode (GQA, RoPE, SwiGLU) | 0.139 ms/tok | 4.82 ms/tok | CUDA graph 0.435 | logits 4.8e-7 |
-| llama3_128 decode | 0.157 ms/tok | 4.58 ms/tok | CUDA graph 0.400 | logits 4.8e-7 |
+- **GPT-4L train step f32 (fused attention):**
+  - **Alien (wall / GPU):** 3.25 / 3.18 ms
+  - **PyTorch eager:** 17.6 ms (brief: 8.50)
+  - **PyTorch best:** compile 6.8 ms
+  - **Parity vs PyTorch:** loss 3.8e-6, step-1 grads 2.8e-9 abs (3e-7 rel)
+- **GPT-4L train step bf16 (cuBLAS BMM attention):**
+  - **Alien (wall / GPU):** 1.23 / 1.17 ms
+  - **PyTorch eager:** 20.3 ms (brief: 9.91)
+  - **PyTorch best:** compile 9.1 ms
+  - **Parity vs PyTorch:** loss 2.1e-4 vs autocast
+- **gpt2_16 decode:**
+  - **Alien (wall / GPU):** 0.066 ms/tok
+  - **PyTorch eager:** 1.33 ms/tok (brief: 1.276)
+  - **PyTorch best:** CUDA graph 0.095
+  - **Parity vs PyTorch:** logits 7.6e-6
+- **gpt2_128 decode:**
+  - **Alien (wall / GPU):** 0.066 ms/tok
+  - **PyTorch eager:** 1.35 ms/tok
+  - **PyTorch best:** CUDA graph 0.094
+  - **Parity vs PyTorch:** logits 1.1e-5
+- **llama3_16 decode (GQA, RoPE, SwiGLU):**
+  - **Alien (wall / GPU):** 0.139 ms/tok
+  - **PyTorch eager:** 4.82 ms/tok
+  - **PyTorch best:** CUDA graph 0.435
+  - **Parity vs PyTorch:** logits 4.8e-7
+- **llama3_128 decode:**
+  - **Alien (wall / GPU):** 0.157 ms/tok
+  - **PyTorch eager:** 4.58 ms/tok
+  - **PyTorch best:** CUDA graph 0.400
+  - **Parity vs PyTorch:** logits 4.8e-7
 
 PyTorch eager GPT-4L on this shared host is CPU-launch-bound (649 to 775 kernels per step); its pure
 GPU time is 7.3 ms (f32) / 5.3 ms (bf16). bf16 keeps cuBLAS tensor-core BMMs for attention because they

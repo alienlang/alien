@@ -69,6 +69,11 @@
       ;; Affine newtype and `&Buf` borrow erasure.
       (cat "(newtype Buf (!vec i64))"
            " (def peek ((b &Buf)) -> i64 (ensures (>= result 0)) (len (buf-val b)))")
+      ;; `&N` borrows of newtypes over plain (non-unique) container bases.
+      (cat "(newtype Names (vec str)) (newtype Ids i64-vec)"
+           " (def nn ((n &Names)) -> i64 (ensures (>= result 0)) (vec-len (names-val n)))"
+           " (def il ((m &Ids)) -> i64 (ensures (>= result 0)) (i64-vec-len (ids-val m)))"
+           " (def both ((n &Names) (m &Ids)) -> i64 (ensures (>= result 0)) (+ (nn n) (il m)))")
       ;; Legacy macro struct shape `(struct S ((val i64)))` still read by xan-norm-struct-form.
       (cat "(struct OldBox ((val i64)))"
            " (def ok-old ((x i64)) -> i64 (ensures (= result x)) (OldBox-val (make-OldBox x)))")

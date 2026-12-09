@@ -861,7 +861,9 @@
        (cond
          ((or (eq h 'i64-vec-make) (eq h 'i64-vec-from-list) (eq h 'i64-vec-set)) 'i64vec)
          ((or (eq h 'i32-vec-make) (eq h 'i32-vec-from-list) (eq h 'i32-vec-set) (eq h 'i32-vec-add)) 'i32vec)
-         ((or (eq h 'u8-vec-make) (eq h 'u8-vec-from-list) (eq h 'u8-vec-set)) 'u8vec)
+         ((or (eq h 'u8-vec-make) (eq h 'u8-vec-from-list) (eq h 'u8-vec-set)
+              (eq h 'u8-vec-set-u16) (eq h 'u8-vec-set-u32) (eq h 'u8-vec-set-u56)
+              (eq h 'u8-vec-copy) (eq h 'u8-vec-fill)) 'u8vec)
          ((or (eq h 'f32-vec-make) (eq h 'f32-vec-from-list) (eq h 'f32-vec-set)
               (eq h 'f32-vec-add) (eq h 'f32-vec-scale)) 'f32vec)
          ((or (eq h 'f64-vec-make) (eq h 'f64-vec-from-list) (eq h 'f64-vec-set)) 'f64vec)

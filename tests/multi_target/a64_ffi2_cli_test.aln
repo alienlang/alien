@@ -679,6 +679,11 @@
 ;; Group 7: Android NDK link path exercised through a clang + ld.lld NDK shim.
 ;; ------------------------------------------------------------------------------------------------
 
+;; Arguments the CLI places between the staged object and the output path of an Android --link-shared: the default
+;; DT_SONAME (the output file name), a non-executable stack, a hard error on text relocations, then -llog -o.
+(def android-hardened-link-tail (soname)
+  (list "-Xlinker" "-soname" "-Xlinker" soname "-Wl,-z,noexecstack" "-Wl,-z,text" "-llog" "-o"))
+
 ;; Build a fake $ANDROID_NDK_HOME whose aarch64-linux-android26-clang shim delegates to host clang + ld.lld.
 (def write-ndk-shim (ndk clang lld log) (!fs !exec)
   (let* ((bin (pj ndk "toolchains/llvm/prebuilt/linux-x86_64/bin"))
@@ -707,13 +712,16 @@
              (st1 (chk st (and (ok-p r) (s/contains (at r 2) (cat "xa_cli: link: '" shim "' '-shared'")))
                        (cat "Android --link-shared prints and runs the exact NDK clang command"
                             (if (ok-p r) "" (cat ": " (s/trim (combined-out r)))))))
-             (st2 (chk st1 (and (equal (car largs) "-shared") (equal (nth 2 largs) "-llog") (equal (nth 3 largs) "-o")
+             (st2 (chk st1 (and (equal (car largs) "-shared") (fx= (len largs) 11)
+                                (equal (reverse (cdr (reverse (cdr (cdr largs))))) (android-hardened-link-tail "libw5_android.so"))
                                 (not (s/contains (slurp log) "-pthread")))
-                       "Android NDK link argv is -shared <obj> -llog -o <out> (no -pthread)"))
+                       "Android NDK link argv is -shared <obj> -Xlinker -soname -Xlinker <so> -Wl,-z,noexecstack -Wl,-z,text -llog -o <out> (no -pthread)"))
              (st3 (chk st2 (and (fx= (file-u16 so 16) 3) (fx= (file-u16 so 18) 183)) "Android link output is an AArch64 ELF ET_DYN shared object")))
         (if (null readobj)
-          (skip st3 "Android .so has no TEXTREL" "llvm-readobj not found")
-          (chk st3 (not (s/contains (at (run (list readobj "--dynamic-table" so)) 1) "TEXTREL")) "Android .so has no TEXTREL dynamic entry"))))))
+          (skip (skip st3 "Android .so has no TEXTREL" "llvm-readobj not found") "Android .so DT_SONAME" "llvm-readobj not found")
+          (let* ((dyn (at (run (list readobj "--dynamic-table" so)) 1))
+                 (st4 (chk st3 (not (s/contains dyn "TEXTREL")) "Android .so has no TEXTREL dynamic entry")))
+            (chk st4 (and (s/contains dyn "SONAME") (s/contains dyn "[libw5_android.so]")) "Android .so DT_SONAME is the --link-shared file name")))))))
 
 ;; ------------------------------------------------------------------------------------------------
 ;; Group 8: tools/scripts/build-xcframework.aln (3 Apple slices + deterministic plan when xcodebuild is absent).

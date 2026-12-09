@@ -18,8 +18,9 @@
     DbEngine make-dbengine dbengine-p dbengine-snap dbengine-history dbengine-min-retained-tx
     dbengine-leases dbengine-next-lease-id dbengine-fenced dbengine-max-mem-rows
     db-empty-snap db-empty-engine db-create-table db-table-by-id db-table-by-name
-    db-snap-get db-snap-put db-snap-put-direct db-snap-bulk-put-rows db-snap-del db-snap-count db-snap-all-rows
-    db-index-eq db-index-range db-index-range-desc db-pk-range db-ordered-index-from-ints
+    db-snap-get db-snap-put db-snap-put-direct db-snap-bulk-put-rows db-load-sorted-checkpoint-rows
+    db-snap-del db-snap-count db-snap-all-rows
+    db-index-eq db-index-range db-index-range-after db-index-range-desc db-pk-range db-ordered-index-from-ints
     db-build-col-segment db-ensure-col-segment db-col-sum-i64 db-col-sum-where-ge
     db-txn-begin db-txn-create-table db-txn-get db-txn-put db-txn-del db-txn-overwrite-batch
     db-exec-txn db-begin-si db-commit-si db-release-lease db-prune-history db-prune-expired
@@ -433,29 +434,22 @@
   (def- iv-gt-p ((va i64) (pka i64) (vb i64) (pkb i64)) -> bool
     (or (fx> va vb) (and (fx= va vb) (fx> pka pkb))))
 
-  ;; Inner gap-insertion shift for shellsort over interleaved (val, pk) array arr.
-  (def- iv-shell-shift ((arr !i64-vec) (j i64) (gap i64) (kv i64) (kp i64)) -> !i64-vec
-    (if (fx< j gap)
-      (let ((jo (fxshl j 1))) (i64-vec-set (i64-vec-set arr jo kv) (fx+ jo 1) kp))
-      (let* ((po (fxshl (fx- j gap) 1))
-             (pv (i64-vec-ref arr po)) (pp (i64-vec-ref arr (fx+ po 1))))
-        (if (iv-gt-p pv pp kv kp)
-          (let ((jo (fxshl j 1)))
-            (iv-shell-shift (i64-vec-set (i64-vec-set arr jo pv) (fx+ jo 1) pp) (fx- j gap) gap kv kp))
-          (let ((jo (fxshl j 1))) (i64-vec-set (i64-vec-set arr jo kv) (fx+ jo 1) kp))))))
-
-  ;; One gap pass of shellsort over interleaved (val, pk) array arr[0..n).
-  (def- iv-shell-pass ((arr !i64-vec) (i i64) (n i64) (gap i64)) -> !i64-vec
-    (if (fx>= i n)
-      arr
-      (let* ((io (fxshl i 1))
-             (kv (i64-vec-ref arr io))
-             (kp (i64-vec-ref arr (fx+ io 1))))
-        (iv-shell-pass (iv-shell-shift arr i gap kv kp) (fx+ i 1) n gap))))
-
-  ;; Shellsort driver over interleaved (val, pk) array arr[0..n) with halving gaps.
-  (def- iv-shell-loop ((arr !i64-vec) (n i64) (gap i64)) -> i64-vec
-    (if (fx<= gap 0) arr (iv-shell-loop (iv-shell-pass arr gap n gap) n (fxshr gap 1))))
+  ;; Shellsort over interleaved (val, pk) pairs arr[0..n) with halving gaps, as one compact state loop.
+  ;; j < 0 starts inserting element i of the current gap pass; j >= 0 shifts the held pair (kv, kp) down.
+  (def- iv-shell ((arr !i64-vec) (n i64) (gap i64) (i i64) (j i64) (kv i64) (kp i64)) -> i64-vec
+    (cond
+      ((fx<= gap 0) arr)
+      ((fx< j 0)
+       (if (fx>= i n)
+         (iv-shell arr n (fxshr gap 1) (fxshr gap 1) -1 0 0)
+         (let* ((io (fxshl i 1)) (v (i64-vec-ref arr io)) (pk (i64-vec-ref arr (fx+ io 1))))
+           (iv-shell arr n gap i i v pk))))
+      (t
+       (let* ((jo (fxshl j 1)) (po (fxshl (fx- j gap) 1)) (shift (fx>= j gap))
+              (pv (if shift (i64-vec-ref arr po) 0)) (pp (if shift (i64-vec-ref arr (fx+ po 1)) 0)))
+         (if (and shift (iv-gt-p pv pp kv kp))
+           (iv-shell (i64-vec-set (i64-vec-set arr jo pv) (fx+ jo 1) pp) n gap i (fx- j gap) kv kp)
+           (iv-shell (i64-vec-set (i64-vec-set arr jo kv) (fx+ jo 1) kp) n gap (fx+ i 1) -1 0 0))))))
 
   ;; Pack parallel (vals, pks)[0..n) into interleaved !i64-vec of length 2*n.
   (def- pack-iv-loop ((vals i64-vec) (pks i64-vec) (out !i64-vec) (i i64) (n i64)) -> !i64-vec
@@ -467,7 +461,7 @@
 
   ;; Sort parallel (vals, pks)[0..n) in ascending (val, pk) order via compact in-place shellsort.
   (def- iv-sort ((vals i64-vec) (pks i64-vec) (n i64)) -> i64-vec
-    (iv-shell-loop (pack-iv-loop vals pks (i64-vec-make (fxshl n 1) 0) 0 n) n (fxshr n 1)))
+    (iv-shell (pack-iv-loop vals pks (i64-vec-make (fxshl n 1) 0) 0 n) n (fxshr n 1) (fxshr n 1) -1 0 0))
 
   ;; Build an ordered index from unsorted integer lanes with unique PKs; reject unequal lengths.
   (def db-ordered-index-from-ints ((vals i64-vec) (pks i64-vec)) -> bt/OrdTree
@@ -517,8 +511,9 @@
                               (if (or (fx= i 0) (fx> x max-v)) x max-v)))
             (_ nil))))))
 
-  ;; Build an ordered secondary index OrdTree in bulk from rows[0..n) using O(N) counting sort or O(N log N) heapsort.
-  (def- bulk-build-ord-idx ((rows (vec dbt/DbRow)) (pks i64-vec) (pks-asc bool) (col-pos i64) (n i64)) -> (? bt/OrdTree)
+  ;; Use counting sort for dense columns, or optionally Shellsort for trusted input.
+  (def- bulk-build-ord-idx ((rows (vec dbt/DbRow)) (pks i64-vec) (pks-asc bool) (col-pos i64) (n i64)
+                           (sort-wide bool)) -> (? bt/OrdTree)
     (let ((ext (extract-int-col rows col-pos 0 n (i64-vec-make n 0) 0 0)))
       (if (null ext)
         nil
@@ -526,13 +521,15 @@
                (min-v (vec-ref ext 1))
                (max-v (vec-ref ext 2))
                (span (fx- max-v min-v)))
-          (if (and pks-asc (fx>= span 0) (fx<= span 65536))
-            (let* ((r (fx+ span 1))
-                   (pr (csort-scatter vals pks
-                                      (csort-prefix (csort-hist vals (i64-vec-make r 0) min-v 0 n) 0 r 0)
-                                      (i64-vec-make n 0) (i64-vec-make n 0) min-v 0 n)))
-              (build-ord-iv-range (car pr) (cdr pr) 0 n))
-            (build-ord-interleaved-range (iv-sort vals pks n) 0 n))))))
+          (cond
+            ((and pks-asc (fx>= span 0) (fx<= span 65536))
+             (let* ((r (fx+ span 1))
+                    (pr (csort-scatter vals pks
+                                       (csort-prefix (csort-hist vals (i64-vec-make r 0) min-v 0 n) 0 r 0)
+                                       (i64-vec-make n 0) (i64-vec-make n 0) min-v 0 n)))
+               (build-ord-iv-range (car pr) (cdr pr) 0 n)))
+            (sort-wide (build-ord-interleaved-range (iv-sort vals pks n) 0 n))
+            (t nil))))))
 
   ;; Populate !map rows and parallel pks vector in one affine FBIP pass while validating arity, floats, and unique PKs.
   (def- bulk-fill-rows-loop ((rows (vec dbt/DbRow)) (ncols i64) (i i64) (n i64)
@@ -556,7 +553,7 @@
 
   ;; Build all secondary indexes for a bulk-loaded empty table using O(N) sorted OrdTree construction when possible.
   (def- bulk-build-idxs-loop ((schema dbt/TableSchema) (icols (list (pair dbt/IndexDef i64)))
-                              (rows (vec dbt/DbRow)) (pks i64-vec) (pks-asc bool) (n i64)
+                              (rows (vec dbt/DbRow)) (pks i64-vec) (pks-asc bool) (n i64) (sort-wide bool)
                               (hmap (map str (map str (map i64 bool)))) (omap (map str bt/OrdTree)))
       -> (pair (map str (map str (map i64 bool))) (map str bt/OrdTree))
     (if (null icols)
@@ -566,13 +563,13 @@
              (pos (cdr entry))
              (iname (dbt/indexdef-name ix)))
         (if (dbt/indexdef-ordered ix)
-          (let ((tr (bulk-build-ord-idx rows pks pks-asc pos n)))
+          (let ((tr (bulk-build-ord-idx rows pks pks-asc pos n sort-wide)))
             (if (not (null tr))
-              (bulk-build-idxs-loop schema (cdr icols) rows pks pks-asc n hmap (put omap iname tr))
+              (bulk-build-idxs-loop schema (cdr icols) rows pks pks-asc n sort-wide hmap (put omap iname tr))
               (let ((pr (bulk-index-fallback schema (list ix) rows 0 n hmap omap)))
-                (bulk-build-idxs-loop schema (cdr icols) rows pks pks-asc n (car pr) (cdr pr)))))
+                (bulk-build-idxs-loop schema (cdr icols) rows pks pks-asc n sort-wide (car pr) (cdr pr)))))
           (let ((pr (bulk-index-fallback schema (list ix) rows 0 n hmap omap)))
-            (bulk-build-idxs-loop schema (cdr icols) rows pks pks-asc n (car pr) (cdr pr)))))))
+            (bulk-build-idxs-loop schema (cdr icols) rows pks pks-asc n sort-wide (car pr) (cdr pr)))))))
 
   ;; Fallback per-row secondary indexing for non-integer ordered indexes or hash indexes during bulk load.
   (def- bulk-index-fallback ((schema dbt/TableSchema) (idxs (list dbt/IndexDef)) (rows (vec dbt/DbRow))
@@ -599,15 +596,15 @@
             ((res/Err e) (res/Err e))
             ((res/Ok s1) (bulk-put-seq-loop s1 tid rows (fx+ i 1) n)))))))
 
-  ;; Transactional batch row insert into table tid rejecting duplicate PKs on both empty and non-empty tables:
-  ;; when empty, populates the PK HAMT via affine FBIP and builds pk-ord + integer ordered secondary indexes in O(N).
-  (def db-snap-bulk-put-rows ((snap DbSnap) (tid i64) (rows (vec dbt/DbRow))) -> (res/Result DbSnap dbt/DbErr)
+  ;; Bulk-load the HAMT and indexes; sorted checkpoints avoid the quadratic sort path.
+  (def- db-bulk-put ((snap DbSnap) (tid i64) (rows (vec dbt/DbRow)) (checkpoint bool)) -> (res/Result DbSnap dbt/DbErr)
     (let ((td (table-by-id-opt snap tid))
           (n (len rows)))
       (cond
         ((null td) (res/Err (dbt/DbErrNotFound (cat "table id not found: " (str tid)))))
         ((fx= n 0) (res/Ok snap))
-        ((fx> (len (tabledata-rows td)) 0) (bulk-put-seq-loop snap tid rows 0 n))
+        ((fx> (len (tabledata-rows td)) 0)
+         (if checkpoint (res/Err (dbt/DbErrConflict "checkpoint table must be empty")) (bulk-put-seq-loop snap tid rows 0 n)))
         (t
          (match (bulk-fill-rows-loop rows (tabledata-ncols td) 0 n (map) (i64-vec-make n 0) 0 t)
            ((res/Err e) (res/Err e))
@@ -615,17 +612,24 @@
             (let* ((rmap (vec-ref tri 0))
                    (pks (vec-ref tri 1))
                    (pks-asc (vec-ref tri 2))
-                   (pk-ord (if pks-asc
-                             (build-ord-pk-range pks 0 n)
-                             (build-ord-interleaved-range (iv-sort pks pks n) 0 n)))
-                   (schema (tabledata-schema td))
-                   (icols (tabledata-idx-cols td))
-                   (ipr (bulk-build-idxs-loop schema icols rows pks pks-asc n
+                   (schema (tabledata-schema td)) (icols (tabledata-idx-cols td)))
+              (if (and checkpoint (not pks-asc)) (res/Err (dbt/DbErrConstraint "checkpoint keys must be sorted"))
+                (let* ((pk-ord (if pks-asc (build-ord-pk-range pks 0 n)
+                                 (build-ord-interleaved-range (iv-sort pks pks n) 0 n)))
+                       (ipr (bulk-build-idxs-loop schema icols rows pks pks-asc n (not checkpoint)
                                               (tabledata-hash-idxs td) (tabledata-ord-idxs td)))
-                   (td2 (make-tabledata schema rmap (car ipr) (cdr ipr) pk-ord (map)
-                                        (tabledata-ncols td) icols)))
-              (res/Ok (make-dbsnap (dbsnap-db-uuid snap) (dbsnap-tx-id snap) (dbsnap-lsn snap)
-                                   (put (dbsnap-tables snap) tid td2) (dbsnap-name-to-id snap))))))))))
+                       (td2 (make-tabledata schema rmap (car ipr) (cdr ipr) pk-ord (map) (tabledata-ncols td) icols)))
+                  (res/Ok (make-dbsnap (dbsnap-db-uuid snap) (dbsnap-tx-id snap) (dbsnap-lsn snap)
+                                    (put (dbsnap-tables snap) tid td2) (dbsnap-name-to-id snap))))))))))))
+
+  ;; Insert rows transactionally and reject duplicate PKs, using bulk index builds for empty tables.
+  (def db-snap-bulk-put-rows ((snap DbSnap) (tid i64) (rows (vec dbt/DbRow))) -> (res/Result DbSnap dbt/DbErr)
+    (db-bulk-put snap tid rows nil))
+
+  ;; Restore sorted rows into a freshly created table, or do nothing for an empty batch.
+  ;; Wide ordered columns use O(n log n) AVL inserts.
+  (def db-load-sorted-checkpoint-rows ((snap DbSnap) (tid i64) (rows (vec dbt/DbRow))) -> (res/Result DbSnap dbt/DbErr)
+    (db-bulk-put snap tid rows t))
 
   ;; Delete row by PK in snap if present, updating all secondary indexes synchronously.
   (def db-snap-del ((snap DbSnap) (tid i64) (pk i64)) -> (res/Result DbSnap dbt/DbErr)
@@ -717,6 +721,11 @@
             nil
             (fetch-pks-loop (tabledata-rows td) (bt/ord-range tr lo hi limit) nil))))))
 
+  ;; Keyset page of an ordered secondary index: rows in [lo, hi] strictly after (av, apk) in (val, pk) order.
+  (def db-index-range-after ((snap DbSnap) (tid i64) (idx-name str) (lo dbt/DbVal) (hi dbt/DbVal) (av dbt/DbVal) (apk i64) (limit i64)) -> (list dbt/DbRow)
+    (let ((td (table-by-id-opt snap tid)))
+      (if (null td) nil (let ((tr (get (tabledata-ord-idxs td) idx-name))) (if (null tr) nil (fetch-pks-loop (tabledata-rows td) (bt/ord-range-after tr lo hi av apk limit) nil))))))
+
   ;; Execute a descending ordered range scan [lo, hi] on an ordered secondary index (limit < 0 = all).
   (def db-index-range-desc ((snap DbSnap) (tid i64) (idx-name str) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64))
       -> (list dbt/DbRow)
@@ -750,49 +759,59 @@
               ((next !i64-vec) (fill-colseg-pks left (i64-vec-set out mid (bt/ordkey-pk key)) start)))
          (fill-colseg-pks right next (fx+ mid 1))))))
 
+  ;; Integer value of column col-idx in the row stored under pk, or nil for a missing row or non-integer value.
+  (def- row-int-at ((rows (map i64 dbt/DbRow)) (pk i64) (col-idx i64)) -> (? i64)
+    (let ((row (get rows pk)))
+      (if (null row) nil
+        (match (vec-ref (dbt/dbrow-vals row) col-idx)
+          ((dbt/DbInt n) n)
+          (_ nil)))))
+
   ;; Project the sorted PKs into the value and validity lanes. Non-integers stay zero-filled.
   (def- fill-colseg-loop ((rows (map i64 dbt/DbRow)) (pks i64-vec) (col-idx i64) (i i64)
                           (vals !i64-vec) (valid !i64-vec)) -> (tuple i64-vec i64-vec)
     (if (fx= i (len pks))
       (vec vals valid)
-      (let* ((row (get rows (at pks i))) (dv (at (dbt/dbrow-vals row) col-idx)))
-        (match dv
-          ((dbt/DbInt n)
-           (fill-colseg-loop rows pks col-idx (fx+ i 1) (i64-vec-set vals i n) (i64-vec-set valid i 1)))
-          (_ (fill-colseg-loop rows pks col-idx (fx+ i 1) vals valid))))))
+      (let ((n (row-int-at rows (i64-vec-ref pks i) col-idx)))
+        (if (null n)
+          (fill-colseg-loop rows pks col-idx (fx+ i 1) vals valid)
+          (fill-colseg-loop rows pks col-idx (fx+ i 1) (i64-vec-set vals i n) (i64-vec-set valid i 1))))))
+
+  ;; Validate table tid and col-idx, returning the table or the exact lookup/bounds error.
+  (def- colseg-table ((snap DbSnap) (tid i64) (col-idx i64)) -> (res/Result TableData dbt/DbErr)
+    (let ((td (table-by-id-opt snap tid)))
+      (cond
+        ((null td) (res/Err (dbt/DbErrNotFound (cat "table id not found: " (str tid)))))
+        ((or (fx< col-idx 0) (fx>= col-idx (len (dbt/tableschema-cols (tabledata-schema td)))))
+         (res/Err (dbt/DbErrRange (cat "col-idx out of bounds: " (str col-idx)))))
+        (t (res/Ok td)))))
+
+  ;; Project column col-idx of a validated table into a fresh ColSegment in ascending PK order.
+  (def- td-col-segment ((snap DbSnap) (td TableData) (tid i64) (col-idx i64)) -> ColSegment
+    (let* ((tree (tabledata-pk-ord td))
+           (n (bt/ord-size tree))
+           (pks (fill-colseg-pks tree (i64-vec-make n 0) 0))
+           (lanes (fill-colseg-loop (tabledata-rows td) pks col-idx 0 (i64-vec-make n 0) (i64-vec-make n 0))))
+      (make-colsegment (dbsnap-db-uuid snap) tid (dbsnap-tx-id snap) col-idx pks (at lanes 0) (at lanes 1))))
 
   ;; Materialize an immutable ColSegment keyed by (db_uuid, tid, snap_tx_id) with col-idx bounds check.
   (def db-build-col-segment ((snap DbSnap) (tid i64) (col-idx i64)) -> (res/Result ColSegment dbt/DbErr)
-    (let ((td (table-by-id-opt snap tid)))
-      (if (null td)
-        (res/Err (dbt/DbErrNotFound (cat "table id not found: " (str tid))))
-        (let ((ncols (len (dbt/tableschema-cols (tabledata-schema td)))))
-          (if (or (fx< col-idx 0) (fx>= col-idx ncols))
-            (res/Err (dbt/DbErrRange (cat "col-idx out of bounds: " (str col-idx))))
-            (let* ((tree (tabledata-pk-ord td))
-                   (n (bt/ord-size tree))
-                   (pks (fill-colseg-pks tree (i64-vec-make n 0) 0))
-                   (lanes (fill-colseg-loop (tabledata-rows td) pks col-idx 0 (i64-vec-make n 0) (i64-vec-make n 0))))
-              (res/Ok (make-colsegment (dbsnap-db-uuid snap) tid (dbsnap-tx-id snap) col-idx
-                                       pks (at lanes 0) (at lanes 1)))))))))
+    (match (colseg-table snap tid col-idx)
+      ((res/Err e) (res/Err e))
+      ((res/Ok td) (res/Ok (td-col-segment snap td tid col-idx)))))
 
   ;; Materialize and cache ColSegment inside snap for subsequent zero-build SIMD scans.
   (def db-ensure-col-segment ((snap DbSnap) (tid i64) (col-idx i64)) -> (res/Result DbSnap dbt/DbErr)
-    (let ((td (table-by-id-opt snap tid)))
-      (cond
-        ((null td)
-         (res/Err (dbt/DbErrNotFound (cat "table id not found: " (str tid)))))
-        ((has (tabledata-col-segs td) col-idx) (res/Ok snap))
-        (t
-         (match (db-build-col-segment snap tid col-idx)
-           ((res/Err e) (res/Err e))
-           ((res/Ok seg)
-            (let ((td2 (make-tabledata (tabledata-schema td) (tabledata-rows td)
-                                       (tabledata-hash-idxs td) (tabledata-ord-idxs td)
-                                       (tabledata-pk-ord td) (put (tabledata-col-segs td) col-idx seg)
-                                       (tabledata-ncols td) (tabledata-idx-cols td))))
-              (res/Ok (make-dbsnap (dbsnap-db-uuid snap) (dbsnap-tx-id snap) (dbsnap-lsn snap)
-                                   (put (dbsnap-tables snap) tid td2) (dbsnap-name-to-id snap))))))))))
+    (match (colseg-table snap tid col-idx)
+      ((res/Err e) (res/Err e))
+      ((res/Ok td)
+       (if (has (tabledata-col-segs td) col-idx) (res/Ok snap)
+         (let ((td2 (make-tabledata (tabledata-schema td) (tabledata-rows td)
+                                    (tabledata-hash-idxs td) (tabledata-ord-idxs td) (tabledata-pk-ord td)
+                                    (put (tabledata-col-segs td) col-idx (td-col-segment snap td tid col-idx))
+                                    (tabledata-ncols td) (tabledata-idx-cols td))))
+           (res/Ok (make-dbsnap (dbsnap-db-uuid snap) (dbsnap-tx-id snap) (dbsnap-lsn snap)
+                                (put (dbsnap-tables snap) tid td2) (dbsnap-name-to-id snap))))))))
 
   ;; Sum all non-null values in a ColSegment with checked 61-bit overflow detection.
   (def- col-sum-checked-loop ((vals i64-vec) (valid i64-vec) (i i64) (n i64) (acc i64) (cnt i64)) -> (res/Result (pair i64 i64) dbt/DbErr)

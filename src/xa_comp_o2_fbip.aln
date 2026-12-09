@@ -337,6 +337,9 @@
                             (equal hn "f32-vec-set")
                             (equal hn "i32-vec-set")
                             (equal hn "u8-vec-set")
+                            (equal hn "u8-vec-set-u16")
+                            (equal hn "u8-vec-set-u32")
+                            (equal hn "u8-vec-set-u56")
                             (equal hn "f64-vec-axpy"))
                           (fxor m1 4))
                          (t m1))))
@@ -534,7 +537,8 @@
                  "f32-vec-make" "f32-vec-add" "f32-vec-scale" "i32-vec-make" "i32-vec-add" "u8-vec-make"))
               ((equal argc 3)
                (xa-str-in hn "i64-vec-set" "vec-set" "f64-vec-set" "f64-vec-axpy"
-                 "f32-vec-set" "i32-vec-set" "u8-vec-set"))
+                 "f32-vec-set" "i32-vec-set" "u8-vec-set"
+                 "u8-vec-set-u16" "u8-vec-set-u32" "u8-vec-set-u56"))
               (t nil))))))))
 
 ;; Pushes a sequence onto the FBIP flat-vector linear-ownership stack, forwarding `tail` only to the last form.
@@ -624,7 +628,7 @@
         ((equal argc 2)
          (cond
            ((xa-str-in hn "i64-vec-ref" "vec-ref" "f64-vec-ref" "f32-vec-ref"
-              "i32-vec-ref" "u8-vec-ref" "at")
+              "i32-vec-ref" "u8-vec-ref" "u8-vec-u16-at" "u8-vec-u32-at" "u8-vec-u56-at" "at")
             (if (xa-o2-is-var-p (car args) active)
               (cons t (cons (list (nth 1 args) nil active shad) rem))
               nil))
@@ -665,7 +669,10 @@
             (equal op "put")
             (equal op "f32-vec-set")
             (equal op "i32-vec-set")
-            (equal op "u8-vec-set"))
+            (equal op "u8-vec-set")
+            (equal op "u8-vec-set-u16")
+            (equal op "u8-vec-set-u32")
+            (equal op "u8-vec-set-u56"))
           (if (xa-o2-is-var-p (car args) active)
             (cons 1 (list (nth 1 args) (nth 2 args)))
             nil))

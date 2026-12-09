@@ -1,0 +1,1366 @@
+#!/usr/bin/env alien-run
+;;; tests/run_aliennet_pipe_test.aln -- Adversarial transition & race tests for AlienNet Phase 2A.
+;;;
+;;; Verifies lib/os_net_core_ifc.aln and lib/os_net_core_pipe.aln against
+;;; docs/ALIEN-OS-NETWORKING-DESIGN.md Sections 4.1-4.3, 4.6, 4.9, 5.3, 5.4, 6.4, 6.6, 6.7, 7.2, 7.5.
+
+(import result :as res)
+(import os_net_abi :as abi)
+(import os_net_access :as acc)
+(import os_net_url :as url)
+(import os_net_profiles :as prof)
+(import os_net_dns :as ndns)
+(import os_net_l2l3 :as l2)
+(import os_net_core_state :as cs)
+(import os_net_core :as core)
+(import os_net_core_ifc :as ifc)
+(import os_net_core_t1 :as t1mod)
+(import os_net_core_pipe :as pipe)
+
+;; Assert ok is true; prints [FAIL] and returns nil on failure.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok
+    passed
+    (progn (print-err (cat "[FAIL] aliennet-pipe: " msg)) nil)))
+
+;; Build a caller identity on boot 1.
+(def- mk-caller ((dom i64) (gen i64)) -> cs/NetCaller
+  (cs/make-netcaller 1 dom gen))
+
+;; True iff NetResult is NetOk.
+(def- res-ok-p ((r abi/NetResult)) -> bool
+  (match r
+    ((abi/NetOk) t) ((abi/NetPending) nil) ((abi/NetErrCall) nil)
+    ((abi/NetErrClean) nil) ((abi/NetErrReset) nil) ((abi/NetErrIndeterminate) nil)))
+
+;; True iff NetResult is NetErrCall.
+(def- res-call-p ((r abi/NetResult)) -> bool
+  (match r
+    ((abi/NetErrCall) t) ((abi/NetOk) nil) ((abi/NetPending) nil)
+    ((abi/NetErrClean) nil) ((abi/NetErrReset) nil) ((abi/NetErrIndeterminate) nil)))
+
+;; True iff NetResult is NetErrClean.
+(def- res-clean-p ((r abi/NetResult)) -> bool
+  (match r
+    ((abi/NetErrClean) t) ((abi/NetOk) nil) ((abi/NetPending) nil)
+    ((abi/NetErrCall) nil) ((abi/NetErrReset) nil) ((abi/NetErrIndeterminate) nil)))
+
+;; True iff NetResult is NetErrReset.
+(def- res-reset-p ((r abi/NetResult)) -> bool
+  (match r
+    ((abi/NetErrReset) t) ((abi/NetOk) nil) ((abi/NetPending) nil)
+    ((abi/NetErrCall) nil) ((abi/NetErrClean) nil) ((abi/NetErrIndeterminate) nil)))
+
+;; True iff NetResult is NetErrIndeterminate.
+(def- res-indet-p ((r abi/NetResult)) -> bool
+  (match r
+    ((abi/NetErrIndeterminate) t) ((abi/NetOk) nil) ((abi/NetPending) nil)
+    ((abi/NetErrCall) nil) ((abi/NetErrClean) nil) ((abi/NetErrReset) nil)))
+
+;; Find first slot ID owned by dom with cap-kind.
+(def- find-slot-loop ((ks (list i64)) (slots (map i64 cs/NetCapRecord)) (dom i64) (kind i64)) -> i64
+  (if (null ks)
+    0
+    (let* ((k (car ks)) (s (get slots k)))
+      (if (and (fx= (cs/netcaprecord-owner-dom s) dom) (fx= (cs/netcaprecord-cap-kind s) kind))
+        k
+        (find-slot-loop (cdr ks) slots dom kind)))))
+
+;; Find first slot ID owned by dom with cap-kind in broker state.
+(def- find-slot ((st cs/NetBrokerState) (dom i64) (kind i64)) -> i64
+  (find-slot-loop (map-keys (cs/netbrokerstate-slots st)) (cs/netbrokerstate-slots st) dom kind))
+
+;; Boot canonical T2-host demo policy at now-ms = 1000.
+(def- boot-t2h () -> pipe/NetPipeState
+  (match (cs/net-broker-boot 1 1000 (prof/os-net-demo-policy-t2h) nil nil (cs/net-boot-prereqs-ok))
+    ((res/Ok st) (pipe/net-pipe-new st nil))
+    ((res/Err e) (error (cat "boot-t2h failed: " e)))))
+
+;; Boot canonical T1 native UDP demo policy at now-ms = 1000.
+(def- boot-t1 () -> cs/NetBrokerState
+  (match (cs/net-broker-boot 1 1000 (prof/os-net-demo-policy-t1) nil nil (cs/net-boot-prereqs-ok))
+    ((res/Ok st) st)
+    ((res/Err e) (error (cat "boot-t1 failed: " e)))))
+
+;; Build a T2-native policy with a LAN UDP resolver (mode 2) and LAN UDP grant for DNS rollover/route tests.
+(def- boot-t2-native () -> pipe/NetPipeState
+  (let* ((z32 (prof/os-net-zero-digest32))
+         (doms (list (prof/make-netdomainspec (prof/DOM-KERNEL) nil t)
+                     (prof/make-netdomainspec (prof/DOM-INIT) nil t)
+                     (prof/make-netdomainspec (prof/DOM-COUNTER) nil t)))
+         (ifcs (list (prof/make-netinterfacespec 1 1 (prof/os-net-ipv4-bytes 10 0 0 2) 24
+                                                 (prof/os-net-ipv4-bytes 0 0 0 0) 1500)))
+         (resolvers (list (prof/make-netresolverspec
+                            1 2 0 0 0 "dns.lan" 53 ""
+                            (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 10 0 0 53))))))
+         (hmap (list (prof/make-nethostmapentry "pinned.svc.lan"
+                       (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 10 0 0 20))))))
+         (grants (list (prof/make-netgrantspec (prof/DOM-COUNTER) 1 0 1 16 2 32 0 0 0 1 0 0
+                                               1000 65000 4 0 65536 65536 0 63 0 "" "*.svc.lan")))
+         (pol (prof/make-netpolicy (prof/PROFILE-T2) (prof/BACKEND-NATIVE) 2 z32 z32
+                                   doms ifcs resolvers nil hmap grants)))
+    (match (cs/net-broker-boot 1 1000 pol nil nil (cs/net-boot-prereqs-ok))
+      ((res/Ok st) (pipe/net-pipe-new st t))
+      ((res/Err e) (error (cat "boot-t2-native failed: " e))))))
+
+;; Build a T2-host policy with a browser grant having max_conns = 1 and max_redirects = 3,
+;; plus a second grant with ingress_sinks = 0 (lacks sink 16) for K17 redirect provenance tests.
+(def- boot-t2h-redir () -> pipe/NetPipeState
+  (let* ((z32 (prof/os-net-zero-digest32))
+         (ca32 (match (prof/os-net-hex-to-bytes "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
+                 ((res/Ok b) b) ((res/Err _) z32)))
+         (doms (list (prof/make-netdomainspec (prof/DOM-KERNEL) nil t)
+                     (prof/make-netdomainspec (prof/DOM-ALIEN-BROWSER) nil t)
+                     (prof/make-netdomainspec (prof/DOM-ALIEN-PIC) nil t)))
+         (resolvers (list (prof/make-netresolverspec
+                            1 1 2 0 1 "dns.example" 443 "/dns-query"
+                            (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 93 184 216 34))))))
+         (pins (list (prof/make-netpinset 1 (list ca32))))
+         (hmap (list (prof/make-nethostmapentry "a.example"
+                       (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 93 184 216 10))))
+                     (prof/make-nethostmapentry "b.example"
+                       (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 93 184 216 11))))))
+         (grants (list (prof/make-netgrantspec (prof/DOM-ALIEN-BROWSER) 1 0 1 16 4 1 1 0 0 1 3 0
+                                               443 443 1 3 1048576 1048576 0 63 0 "" "*")
+                       (prof/make-netgrantspec (prof/DOM-ALIEN-PIC) 2 0 1 16 4 1 1 0 0 1 0 0
+                                               443 443 2 3 1048576 1048576 0 0 0 "" "*")))
+         (pol (prof/make-netpolicy (prof/PROFILE-T2) (prof/BACKEND-HOST) 0 z32 ca32
+                                   doms nil resolvers pins hmap grants)))
+    (match (cs/net-broker-boot 1 1000 pol nil nil (cs/net-boot-prereqs-ok))
+      ((res/Ok st) (pipe/net-pipe-new st nil))
+      ((res/Err e) (error (cat "boot-t2h-redir failed: " e))))))
+
+;; ---------------------------------------------------------------------------
+;; Test Group 1: DNS Cache, Resolution Order, S1, H-DNS, UDP Rollover & S3
+;; ---------------------------------------------------------------------------
+
+;; Fill n distinct DNS cache entries for (dom, gen) to test 64-entry LRU eviction.
+(def- fill-dns-cache-loop ((p pipe/NetPipeState) (i i64) (n i64)
+                           (tkt pipe/DnsSourceTicket)) -> pipe/NetPipeState
+  (if (fx>= i n)
+    p
+    (let* ((p1 (pipe/net-pipe-with-now p (fx+ 1000 i)))
+           (q (cat "h" (str i) ".example"))
+           (p2 (pipe/net-dns-cache-put p1 (prof/DOM-ALIEN-BROWSER) 1 1 0 1 q 1
+                                       (list (prof/os-net-ipv4-bytes 93 184 216 10)) 600 tkt)))
+      (fill-dns-cache-loop p2 (fx+ i 1) n tkt))))
+
+;; Test DNS cache: TTL 0 never cached, TTL clamped to 300s, 64-entry LRU, ifc-drop & quarantine-drop.
+(def- test-dns-cache () -> bool !io
+  (let* ((ok t)
+         (p0 (boot-t2h))
+         (tkt (pipe/make-dnssourceticket 1 1 0 1))
+         ;; TTL 0 must never be cached.
+         (p-zero (pipe/net-dns-cache-put p0 (prof/DOM-ALIEN-BROWSER) 1 1 0 1 "zero.example" 1
+                                         (list (prof/os-net-ipv4-bytes 93 184 216 1)) 0 tkt))
+         (g-zero (pipe/net-dns-cache-get p-zero 1 0 1 (prof/DOM-ALIEN-BROWSER) 1 "zero.example" 1))
+         (ok (chk (null (cdr g-zero)) "TTL 0 must never be cached" ok))
+         ;; Fill 65 entries -> h0.example evicted (LRU), TTL clamped to 300_000 ms (1000 + 300000 = 301000).
+         (p65 (fill-dns-cache-loop p0 0 65 tkt))
+         (g0 (pipe/net-dns-cache-get p65 1 0 1 (prof/DOM-ALIEN-BROWSER) 1 "h0.example" 1))
+         (g1 (pipe/net-dns-cache-get p65 1 0 1 (prof/DOM-ALIEN-BROWSER) 1 "h1.example" 1))
+         (e1 (cdr g1))
+         (ok (chk (null (cdr g0)) "65th cache entry evicts LRU h0.example" ok))
+         (ok (chk (and (not (null e1))
+                       (fx= (pipe/dnscacheentry-expires-ms e1) 301001))
+                  "TTL clamped to 300_000 ms" ok))
+         ;; Interface reset drops that interface's entries; quarantine drops all.
+         (tkt1 (pipe/make-dnssourceticket 1 1 1 1))
+         (p-ifc (pipe/net-dns-cache-put p65 (prof/DOM-ALIEN-BROWSER) 1 1 1 1 "lan.example" 1
+                                        (list (prof/os-net-ipv4-bytes 10 0 0 9)) 60 tkt1))
+         (p-drop1 (pipe/net-dns-cache-drop-ifc p-ifc 1))
+         (g-lan (pipe/net-dns-cache-get p-drop1 1 1 1 (prof/DOM-ALIEN-BROWSER) 1 "lan.example" 1))
+         (g-host (pipe/net-dns-cache-get p-drop1 1 0 1 (prof/DOM-ALIEN-BROWSER) 1 "h2.example" 1))
+         (ok (chk (null (cdr g-lan)) "ifc reset drops that ifc's DNS cache entries" ok))
+         (ok (chk (not (null (cdr g-host))) "ifc reset preserves other ifc entries" ok))
+         (p-q (pipe/net-dns-cache-drop-all p-drop1))
+         (g-q (pipe/net-dns-cache-get p-q 1 0 1 (prof/DOM-ALIEN-BROWSER) 1 "h2.example" 1))
+         (ok (chk (null (cdr g-q)) "quarantine drops all DNS cache entries" ok)))
+    ok))
+
+;; Test S1 resolution order, UDP H-DNS claim, reply eligibility, rollover with all 3 failure causes.
+(def- test-dns-s1-hdns-rollover () -> bool !io
+  (let* ((ok t)
+         (p0 (boot-t2-native))
+         (caller (mk-caller (prof/DOM-COUNTER) 1))
+         (sid (find-slot (pipe/netpipestate-broker p0) (prof/DOM-COUNTER) (cs/NET-CAP-KIND-ENDPOINT)))
+         ;; Host-map hit: needs-query = 0, authoritative.
+         (cr-hm (core/net-open (pipe/netpipestate-broker p0) caller sid "udp://pinned.svc.lan:5000"))
+         (h-hm (abi/netoutcome-handle (cs/netcallresult-outcome cr-hm)))
+         (op-hm (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles (cs/netcallresult-state cr-hm)) h-hm)))
+         (p1 (pipe/net-pipe-with-broker p0 (cs/netcallresult-state cr-hm)))
+         (s1-hm (pipe/net-s1-name-gate p1 op-hm "udp://pinned.svc.lan:5000"))
+         (ok (chk (and (pipe/piperesult-ok s1-hm) (equal (pipe/piperesult-code s1-hm) "host_map"))
+                  "S1 resolves certified host-map authoritatively" ok))
+         ;; Dynamic name -> S1 creates ResolveRecord.
+         (cr-dy (core/net-open (pipe/netpipestate-broker p1) caller sid "udp://app.svc.lan:5000"))
+         (h-dy (abi/netoutcome-handle (cs/netcallresult-outcome cr-dy)))
+         (op-dy (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles (cs/netcallresult-state cr-dy)) h-dy)))
+         (p2 (pipe/net-pipe-with-broker p1 (cs/netcallresult-state cr-dy)))
+         (s1-dy (pipe/net-s1-name-gate p2 op-dy "udp://app.svc.lan:5000"))
+         (rid (pipe/piperesult-res-id s1-dy))
+         (ok (chk (and (pipe/piperesult-ok s1-dy) (fx> rid 0)) "S1 creates ResolveRecord" ok))
+         ;; H-DNS claim UDP attempt 1.
+         (hd1 (pipe/net-hdns-claim (pipe/piperesult-pipe s1-dy) rid (pipe/DNS-PHASE-UDP-ATTEMPT)
+                                   t "udp://app.svc.lan:5000" (list 50001 50002)))
+         (ok (chk (pipe/piperesult-ok hd1) "H-DNS claims UDP attempt 1" ok))
+         ;; Reply NOT eligible BEFORE query post permit is consumed!
+         (ok (chk (not (pipe/net-hdns-udp-reply-eligible-p (pipe/piperesult-pipe hd1) rid 1))
+                  "UDP reply ineligible before query post permit consumed" ok))
+         ;; Consume query post permit -> now reply IS eligible!
+         (post1 (pipe/net-hdns-udp-post-query (pipe/piperesult-pipe hd1) rid))
+         (ok (chk (pipe/piperesult-ok post1) "UDP query post consumes attempt permit" ok))
+         (ok (chk (pipe/net-hdns-udp-reply-eligible-p (pipe/piperesult-pipe post1) rid 1)
+                  "UDP reply eligible after query post permit consumed" ok))
+         ;; Rollover attempt 1 -> attempt 2 succeeds (record stays ACTIVE, attempt-gen bumped to 2).
+         (p-t1 (pipe/net-pipe-with-now (pipe/piperesult-pipe post1) 2100))
+         (roll-ok (pipe/net-hdns-udp-rollover p-t1 rid "udp://app.svc.lan:5000" (list 50001 50002)))
+         (ok (chk (pipe/piperesult-ok roll-ok) "UDP rollover claims attempt 2 while keeping record ACTIVE" ok))
+         (ok (chk (not (pipe/net-hdns-udp-reply-eligible-p (pipe/piperesult-pipe roll-ok) rid 1))
+                  "Late attempt-1 reply rejected after rollover" ok))
+         ;; Rollover failure cause 1: admission budget elapsed (> 5000 ms since S1) -> ERR_NET_TIMEOUT.
+         (p-late (pipe/net-pipe-with-now (pipe/piperesult-pipe post1) 6500))
+         (roll-to (pipe/net-hdns-udp-rollover p-late rid "udp://app.svc.lan:5000" (list 50002)))
+         (ok (chk (and (not (pipe/piperesult-ok roll-to))
+                       (equal (pipe/piperesult-code roll-to) "ERR_NET_TIMEOUT"))
+                  "Rollover attempt-2 admission-budget expiry -> ERR_NET_TIMEOUT" ok))
+         ;; Rollover failure cause 2: 16 colliding draws -> ERR_LIMIT (50001 is held!).
+         (roll-lim (pipe/net-hdns-udp-rollover p-t1 rid "udp://app.svc.lan:5000" (list 50001)))
+         (ok (chk (and (not (pipe/piperesult-ok roll-lim))
+                       (equal (pipe/piperesult-code roll-lim) "ERR_LIMIT"))
+                  "Rollover attempt-2 port collision -> ERR_LIMIT" ok))
+         ;; Rollover failure cause 3: authority denial (slot revoked) -> broker-generated outcome.
+         (rev (core/net-revoke (pipe/netpipestate-broker p-t1) caller sid))
+         (p-rev (pipe/net-pipe-with-broker p-t1 (cs/netcallresult-state rev)))
+         (roll-rev (pipe/net-hdns-udp-rollover p-rev rid "udp://app.svc.lan:5000" (list 50002)))
+         (ok (chk (and (not (pipe/piperesult-ok roll-rev))
+                       (equal (pipe/piperesult-code roll-rev) "revoked"))
+                  "Rollover attempt-2 authority denial -> revoked" ok)))
+    ok))
+
+;; Test S3 strict all-answers, native longest-prefix route selection, and cache expiry vs revocation race.
+(def- test-s3-route-and-races () -> bool !io
+  (let* ((ok t)
+         (p0 (boot-t2-native))
+         (caller (mk-caller (prof/DOM-COUNTER) 1))
+         (sid (find-slot (pipe/netpipestate-broker p0) (prof/DOM-COUNTER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (cr (core/net-open (pipe/netpipestate-broker p0) caller sid "udp://app.svc.lan:5000"))
+         (h (abi/netoutcome-handle (cs/netcallresult-outcome cr)))
+         (op-id (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles (cs/netcallresult-state cr)) h)))
+         (p1 (pipe/net-pipe-with-broker p0 (cs/netcallresult-state cr)))
+         (tkt (pipe/make-dnssourceticket 1 1 1 1))
+         ;; Strict all-answers: mixed LAN + PUBLIC rejected.
+         (s3-mix (pipe/net-s3-speculative p1 op-id
+                   (list (prof/os-net-ipv4-bytes 10 0 0 10) (prof/os-net-ipv4-bytes 93 184 216 34))
+                   tkt nil 0))
+         (ok (chk (and (not (pipe/s3specresult-ok s3-mix))
+                       (equal (pipe/s3specresult-code s3-mix) "ERR_RIGHTS: zone"))
+                  "S3 strict all-answers rejects mixed zones" ok))
+         ;; Off-link LAN address rejected (never routed through gateway).
+         (s3-off (pipe/net-s3-speculative p1 op-id (list (prof/os-net-ipv4-bytes 10 0 99 5)) tkt nil 0))
+         (ok (chk (not (pipe/s3specresult-ok s3-off)) "S3 rejects off-link LAN address" ok))
+         ;; Own interface IP -> ZONE-DENY.
+         (s3-own (pipe/net-s3-speculative p1 op-id (list (prof/os-net-ipv4-bytes 10 0 0 2)) tkt nil 0))
+         (ok (chk (not (pipe/s3specresult-ok s3-own)) "S3 denies own interface address" ok))
+         ;; Valid on-link address -> route selected with next_hop = addr, src_addr = ifc.ip.
+         (dst-ip (prof/os-net-ipv4-bytes 10 0 0 10))
+         (s3-ok (pipe/net-s3-speculative p1 op-id (list dst-ip) tkt t 2000))
+         (rt (pipe/s3specresult-route s3-ok))
+         (ok (chk (and (pipe/s3specresult-ok s3-ok) (not (null rt))
+                       (equal (pipe/routechoice-next-hop rt) dst-ip)
+                       (equal (pipe/routechoice-src-addr rt) (prof/os-net-ipv4-bytes 10 0 0 2)))
+                  "S3 selects deterministic native on-link route" ok))
+         ;; Cache expiry race at S3 gated step: fresh clock >= 2000 -> cache_expired_miss, NO DEP-RESOLVER!
+         (p-exp (pipe/net-pipe-with-now p1 2000))
+         (g-exp (pipe/net-s3-gated-commit p-exp op-id s3-ok))
+         (op-exp (get (cs/netbrokerstate-ops (pipe/netpipestate-broker (pipe/piperesult-pipe g-exp))) op-id))
+         (ok (chk (and (not (pipe/piperesult-ok g-exp))
+                       (equal (pipe/piperesult-code g-exp) "cache_expired_miss")
+                       (fx= (cs/oprecord-deps op-exp) 0))
+                  "S3 gated cache expiry -> miss without adding DEP-RESOLVER" ok))
+         ;; Revocation race at S3 gated step: revoked slot discards answer without adding DEP-RESOLVER!
+         (rev (core/net-revoke (pipe/netpipestate-broker p1) caller sid))
+         (p-rev (pipe/net-pipe-with-broker p1 (cs/netcallresult-state rev)))
+         (g-rev (pipe/net-s3-gated-commit p-rev op-id s3-ok))
+         (op-rev (get (cs/netbrokerstate-ops (pipe/netpipestate-broker (pipe/piperesult-pipe g-rev))) op-id))
+         (ok (chk (and (not (pipe/piperesult-ok g-rev)) (fx= (cs/oprecord-deps op-rev) 0))
+                  "S3 gated revocation discards answer without adding DEP-RESOLVER" ok))
+         ;; Live S3 gated commit installs DEP-RESOLVER.
+         (g-live (pipe/net-s3-gated-commit p1 op-id s3-ok))
+         (op-live (get (cs/netbrokerstate-ops (pipe/netpipestate-broker (pipe/piperesult-pipe g-live))) op-id))
+         (ok (chk (and (pipe/piperesult-ok g-live)
+                       (fx= (fxand (cs/oprecord-deps op-live) (cs/DEP-RESOLVER)) (cs/DEP-RESOLVER)))
+                  "S3 gated commit installs DEP-RESOLVER" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; Test Group 2: Outbound S4..S9 Pipeline, S6 key-ok/epoch, S8 Prov Raise, net-send & Read Permits
+;; ---------------------------------------------------------------------------
+
+;; Helper to parse a valid test URL without boilerplate.
+(def- must-parse-url ((u str)) -> url/ParsedUrl
+  (match (url/os-net-url-parse u)
+    ((res/Ok pu) pu)
+    ((res/Err e) (error (cat "must-parse-url: " e)))))
+
+;; Test S4 commit, S5 H-DIAL, S6 key-ok=0 & slot-epoch bump, S8 provenance raise, S9 framing & M3, read permits.
+(def- test-s4-to-s9-pipeline () -> bool !io
+  (let* ((ok t)
+         (p0 (boot-t2h-redir))
+         (caller (mk-caller (prof/DOM-ALIEN-BROWSER) 1))
+         (sid (find-slot (pipe/netpipestate-broker p0) (prof/DOM-ALIEN-BROWSER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (cr (core/net-request (pipe/netpipestate-broker p0) caller sid
+                               "https://a.example/upload" "POST" nil "hello" 0))
+         (h (abi/netoutcome-handle (cs/netcallresult-outcome cr)))
+         (hgen (abi/netoutcome-handle-gen (cs/netcallresult-outcome cr)))
+         (st1 (cs/netcallresult-state cr))
+         (oid (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles st1) h)))
+         (p1 (pipe/net-pipe-with-broker p0 st1))
+         (pu (must-parse-url "https://a.example/upload"))
+         (rt (pipe/make-routechoice 0 1 (prof/os-net-ipv4-bytes 93 184 216 10) ""
+                                    (prof/os-net-ipv4-bytes 93 184 216 10) 3))
+         ;; S4 commit installs CONNECTING ConnRecord at M1.
+         (s4 (pipe/net-s4-commit p1 oid rt nil pu h hgen nil))
+         (cid (pipe/piperesult-conn-id s4))
+         (ok (chk (and (pipe/piperesult-ok s4) (fx> cid 0)) "S4 commits CONNECTING ConnRecord" ok))
+         ;; S5 H-DIAL claim adds DEP-PEER.
+         (s5 (pipe/net-s5-hdial-claim (pipe/piperesult-pipe s4) cid))
+         (ok (chk (pipe/piperesult-ok s5) "S5 H-DIAL claim succeeds" ok))
+         ;; S6 with key-ok = 0 (K15) fails with ERR_RIGHTS: tls_identity!
+         (s6-badk (pipe/net-s6-session-ready (pipe/piperesult-pipe s5) cid h hgen 13 1 1 1 1 1 0 0))
+         (ok (chk (and (not (pipe/piperesult-ok s6-badk))
+                       (equal (pipe/piperesult-code s6-badk) "ERR_RIGHTS: tls_identity"))
+                  "S6 rejects key-ok = 0 (K15)" ok))
+         ;; S6 after slot-epoch bump (revoke) fails with revoked!
+         (rev-s6 (core/net-revoke (pipe/netpipestate-broker (pipe/piperesult-pipe s5)) caller sid))
+         (p-rev-s6 (pipe/net-pipe-with-broker (pipe/piperesult-pipe s5) (cs/netcallresult-state rev-s6)))
+         (s6-bads (pipe/net-s6-session-ready p-rev-s6 cid h hgen 13 1 1 1 1 1 0 1))
+         (ok (chk (and (not (pipe/piperesult-ok s6-bads))
+                       (equal (pipe/piperesult-code s6-bads) "revoked"))
+                  "S6 rejects slot_epoch bump" ok))
+         ;; S6 valid handshake moves CONNECTING -> READY.
+         (s6-ok (pipe/net-s6-session-ready (pipe/piperesult-pipe s5) cid h hgen 13 1 1 1 1 1 0 1))
+         (ok (chk (pipe/piperesult-ok s6-ok) "S6 valid session moves to READY" ok))
+         ;; S8 reserve framing head + first payload chunk.
+         (r-head (pipe/net-s8-tx-reserve (pipe/piperesult-pipe s6-ok) cid t "POST /upload HTTP/1.1\r\n\r\n"))
+         (r-body (pipe/net-s8-tx-reserve (pipe/piperesult-pipe r-head) cid nil "hello"))
+         (tid-body (pipe/piperesult-ticket-id r-body))
+         (ok (chk (and (pipe/piperesult-ok r-head) (pipe/piperesult-ok r-body))
+                  "S8 reserves framing and payload tickets" ok))
+         ;; Provenance raise during S8: raise caller hwm to SECRET (3) / sinks = 0 ->
+         ;; blocks NEW S8 reservations, while already-reserved immutable ticket STILL claims H-TX!
+         (p-res (pipe/piperesult-pipe r-body))
+         (st-res (pipe/netpipestate-broker p-res))
+         (pr-old (get (cs/netbrokerstate-principals st-res) (prof/DOM-ALIEN-BROWSER)))
+         (pr-hi (cs/net-principal-with-prov pr-old 3 0 0 nil))
+         (st-hi (cs/net-broker-with-principals
+                  st-res (put (cs/netbrokerstate-principals st-res) (prof/DOM-ALIEN-BROWSER) pr-hi)
+                  (cs/netbrokerstate-next-gen st-res)))
+         (p-hi (pipe/net-pipe-with-broker p-res st-hi))
+         (r-blocked (pipe/net-s8-tx-reserve p-hi cid nil "more"))
+         (ok (chk (and (not (pipe/piperesult-ok r-blocked))
+                       (equal (pipe/piperesult-code r-blocked) "ERR_RIGHTS"))
+                  "Provenance raise during S8 blocks NEW reservations" ok))
+         (htx-ok (pipe/net-s8-htx-claim p-hi cid tid-body))
+         (ok (chk (and (pipe/piperesult-ok htx-ok)
+                       (fx= (abi/netoutcome-milestone (pipe/piperesult-outcome htx-ok)) 2))
+                  "Already-reserved immutable request unit claims H-TX after provenance raise (M2)" ok))
+         ;; S9 RX framing ledger: 262,144 B passes; +1 byte fails ERR_NET_PROTO.
+         (f-ok (pipe/net-s9-rx-framing-charge (pipe/piperesult-pipe s6-ok) cid 262144))
+         (f-ov (pipe/net-s9-rx-framing-charge (pipe/piperesult-pipe f-ok) cid 1))
+         (ok (chk (and (pipe/piperesult-ok f-ok) (not (pipe/piperesult-ok f-ov))
+                       (equal (pipe/piperesult-code f-ov) "ERR_NET_PROTO"))
+                  "S9 RX framing ledger enforces 262,144 B cap" ok))
+         ;; Read-start permit state machine: ADMITTED -> DISPATCHED (blocks later ABANDON),
+         ;; and ADMITTED -> ABANDONED (blocks later DISPATCH).
+         (c-rdy (get (cs/netbrokerstate-conns (pipe/netpipestate-broker (pipe/piperesult-pipe s6-ok))) cid))
+         (pm1 (pipe/net-read-permit-admit (pipe/piperesult-pipe s6-ok) oid cid
+                                          (cs/connrecord-conn-gen c-rdy) 65536 nil 0 0))
+         (pid1 (pipe/piperesult-ticket-id pm1))
+         (d1 (pipe/net-read-permit-dispatch (pipe/piperesult-pipe pm1) pid1))
+         (ab1 (pipe/net-read-permit-abandon (pipe/piperesult-pipe d1) pid1))
+         (ok (chk (and (pipe/piperesult-ok pm1) (pipe/piperesult-ok d1) (not (pipe/piperesult-ok ab1)))
+                  "Read permit ADMITTED -> DISPATCHED wins over later ABANDON" ok))
+         (pm2 (pipe/net-read-permit-admit (pipe/piperesult-pipe d1) oid cid
+                                          (cs/connrecord-conn-gen c-rdy) 65536 nil 0 0))
+         (pid2 (pipe/piperesult-ticket-id pm2))
+         (ab2 (pipe/net-read-permit-abandon (pipe/piperesult-pipe pm2) pid2))
+         (d2 (pipe/net-read-permit-dispatch (pipe/piperesult-pipe ab2) pid2))
+         (ok (chk (and (pipe/piperesult-ok ab2) (not (pipe/piperesult-ok d2)))
+                  "Read permit ADMITTED -> ABANDONED blocks later DISPATCH" ok))
+         ;; S9 M3 terminal completion elects NetOk.
+         (head200 (abi/make-netresponsehead 200 (list (cons "Content-Length" "2")) 2))
+         (m3 (pipe/net-s9-complete-m3 (pipe/piperesult-pipe htx-ok) h hgen cid head200))
+         (ok (chk (and (pipe/piperesult-ok m3)
+                       (res-ok-p (abi/netoutcome-res (pipe/piperesult-outcome m3)))
+                       (fx= (abi/netoutcome-milestone (pipe/piperesult-outcome m3)) 3))
+                  "S9 M3 terminal completion publishes NetOk" ok)))
+    ok))
+
+;; Test net-send atomic reservation-and-merge (K17): merge failure refunds reservation before any claim.
+(def- test-net-send-atomic-merge () -> bool !io
+  (let* ((ok t)
+         (p0 (boot-t2-native))
+         (caller (mk-caller (prof/DOM-COUNTER) 1))
+         (sid (find-slot (pipe/netpipestate-broker p0) (prof/DOM-COUNTER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (cr (core/net-open (pipe/netpipestate-broker p0) caller sid "udp://pinned.svc.lan:5000"))
+         (h (abi/netoutcome-handle (cs/netcallresult-outcome cr)))
+         (hgen (abi/netoutcome-handle-gen (cs/netcallresult-outcome cr)))
+         (st1 (cs/netcallresult-state cr))
+         (oid (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles st1) h)))
+         (p1 (pipe/net-pipe-with-broker p0 st1))
+         (pu (must-parse-url "udp://pinned.svc.lan:5000"))
+         (rt (pipe/make-routechoice 1 1 (prof/os-net-ipv4-bytes 10 0 0 20)
+                                    (prof/os-net-ipv4-bytes 10 0 0 2)
+                                    (prof/os-net-ipv4-bytes 10 0 0 20) 2))
+         (s4 (pipe/net-s4-commit p1 oid rt nil pu h hgen t))
+         (cid (pipe/piperesult-conn-id s4))
+         (p2 (pipe/piperesult-pipe s4))
+         ;; Normal net-send reserves unit and merges.
+         (ns1 (pipe/net-send p2 caller h hgen "ping"))
+         (ok (chk (and (pipe/piperesult-ok ns1) (fx> (pipe/piperesult-ticket-id ns1) 0))
+                  "net-send atomically reserves and merges on READY stream" ok))
+         ;; Corrupt op.ing-hwm to out-of-range (99) so S8 passes but K17 merge fails ->
+         ;; reservation is refunded BEFORE any claim sees it and network quarantine is latched!
+         (p3 (pipe/piperesult-pipe ns1))
+         (st3 (pipe/netpipestate-broker p3))
+         (op0 (get (cs/netbrokerstate-ops st3) oid))
+         (op-bad (cs/net-op-with-deps-ing op0 (cs/DEP-PEER) 99 0 63))
+         (st-bad (cs/net-broker-with-ops-handles
+                   st3 (put (cs/netbrokerstate-ops st3) oid op-bad)
+                   (cs/netbrokerstate-handles st3) (cs/netbrokerstate-staged st3)
+                   (cs/netbrokerstate-next-rec-id st3) (cs/netbrokerstate-next-handle-id st3)
+                   (cs/netbrokerstate-next-gen st3) (cs/netbrokerstate-total-ops st3)))
+         (p-bad (pipe/net-pipe-with-broker p3 st-bad))
+         (q-before (len (get (pipe/netpipestate-tx-queues p-bad) cid)))
+         (ns-fail (pipe/net-send p-bad caller h hgen "should-refund"))
+         (q-after (len (get (pipe/netpipestate-tx-queues (pipe/piperesult-pipe ns-fail)) cid)))
+         (ok (chk (and (not (pipe/piperesult-ok ns-fail))
+                       (res-indet-p (abi/netoutcome-res (pipe/piperesult-outcome ns-fail)))
+                       (equal (pipe/piperesult-code ns-fail) "quarantined")
+                       (fx= q-before q-after)
+                       (core/net-quarantined-p (pipe/netpipestate-broker (pipe/piperesult-pipe ns-fail))))
+                  "net-send merge failure refunds reservation before any claim and latches quarantine" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; Test Group 3: Redirect Hop Stepping (K13, Section 6.4)
+;; ---------------------------------------------------------------------------
+
+;; Test K13 redirect chains: A->B->B, A->B->A (chain-sticky), method conversion, max_conns=1,
+;; 64 KiB drain event, pre-M1 retained-head fallback, and ingress_sinks without 16.
+(def- test-redirects-k13 () -> bool !io
+  (let* ((ok t)
+         ;; Method conversion rules (Section 6.4).
+         (c301 (pipe/net-redirect-convert-method 301 "POST" "body"))
+         (c303 (pipe/net-redirect-convert-method 303 "PUT" "body"))
+         (c303h (pipe/net-redirect-convert-method 303 "HEAD" ""))
+         (c307 (pipe/net-redirect-convert-method 307 "POST" "body"))
+         (ok (chk (and (equal (car c301) "GET") (equal (cdr c301) "")
+                       (equal (car c303) "GET") (equal (cdr c303) "")
+                       (equal (car c303h) "HEAD")
+                       (equal (car c307) "POST") (equal (cdr c307) "body"))
+                  "Redirect method conversions (301/303/307) match Section 6.4" ok))
+         ;; Boot policy where browser has max_conns = 1, max_redirects = 3.
+         (p0 (boot-t2h-redir))
+         (caller (mk-caller (prof/DOM-ALIEN-BROWSER) 1))
+         (sid (find-slot (pipe/netpipestate-broker p0) (prof/DOM-ALIEN-BROWSER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (hdrs (list (cons "Authorization" "Bearer secret")))
+         (cr (core/net-request (pipe/netpipestate-broker p0) caller sid
+                               "https://a.example/start" "GET" hdrs "" 3))
+         (h (abi/netoutcome-handle (cs/netcallresult-outcome cr)))
+         (hgen (abi/netoutcome-handle-gen (cs/netcallresult-outcome cr)))
+         (st1 (cs/netcallresult-state cr))
+         (oid (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles st1) h)))
+         (p1 (pipe/net-redirect-init (pipe/net-pipe-with-broker p0 st1) oid
+                                     "https://a.example/start" "GET" hdrs "" 3))
+         (pu-a (must-parse-url "https://a.example/start"))
+         (rt-a (pipe/make-routechoice 0 1 (prof/os-net-ipv4-bytes 93 184 216 10) ""
+                                      (prof/os-net-ipv4-bytes 93 184 216 10) 3))
+         (s4-1 (pipe/net-s4-commit p1 oid rt-a nil pu-a h hgen nil))
+         (cid1 (pipe/piperesult-conn-id s4-1))
+         (s5-1 (pipe/net-s5-hdial-claim (pipe/piperesult-pipe s4-1) cid1))
+         (s6-1 (pipe/net-s6-session-ready (pipe/piperesult-pipe s5-1) cid1 h hgen 13 1 1 1 1 1 0 1))
+         ;; Check 64 KiB drain limit: 65537 B triggers head-only redirect event!
+         (h302-b (abi/make-netresponsehead 302 (list (cons "Location" "https://b.example/step1")) 65537))
+         (ev-big (pipe/net-redirect-evaluate (pipe/piperesult-pipe s6-1) oid h hgen cid1 h302-b 65537))
+         (ok (chk (and (pipe/piperesult-ok ev-big)
+                       (equal (pipe/piperesult-code ev-big)
+                              "redirect_not_followed: body_too_large; body_discarded"))
+                  "Redirect body > 64 KiB triggers head-only redirect event" ok))
+         ;; Hop 0 -> 1: A -> B (cross-origin, strips Authorization, retires conn1 & refunds K7 ledger!).
+         (ev1 (pipe/net-redirect-evaluate (pipe/piperesult-pipe s6-1) oid h hgen cid1 h302-b 100))
+         (p-h1 (pipe/piperesult-pipe ev1))
+         (rs1 (get (pipe/netpipestate-redirects p-h1) oid))
+         (ok (chk (and (pipe/piperesult-ok ev1)
+                       (equal (pipe/piperesult-code ev1) "follow_cross_origin")
+                       (not (pipe/redirectstate-chain-same-origin rs1))
+                       (fx= (core/net-ledger-conn-room (pipe/netpipestate-broker p-h1) sid) 1))
+                  "A->B cross-origin strips headers and refunds K7 ledger for max_conns=1" ok))
+         ;; Hop 1 S4 succeeds on max_conns = 1!
+         (pu-b (must-parse-url "https://b.example/step1"))
+         (rt-b (pipe/make-routechoice 0 1 (prof/os-net-ipv4-bytes 93 184 216 11) ""
+                                      (prof/os-net-ipv4-bytes 93 184 216 11) 3))
+         (s4-2 (pipe/net-s4-commit p-h1 oid rt-b nil pu-b h hgen nil))
+         (cid2 (pipe/piperesult-conn-id s4-2))
+         (s5-2 (pipe/net-s5-hdial-claim (pipe/piperesult-pipe s4-2) cid2))
+         (s6-2 (pipe/net-s6-session-ready (pipe/piperesult-pipe s5-2) cid2 h hgen 13 1 1 1 1 1 0 1))
+         (ok (chk (pipe/piperesult-ok s4-2) "max_conns = 1 cap commits redirect hop 2" ok))
+         ;; Hop 1 -> 2: B -> A (A->B->A is STILL cross-origin because same-origin is chain-sticky!).
+         (h302-a (abi/make-netresponsehead 302 (list (cons "Location" "https://a.example/back")) 0))
+         (ev2 (pipe/net-redirect-evaluate (pipe/piperesult-pipe s6-2) oid h hgen cid2 h302-a 0))
+         (ok (chk (and (pipe/piperesult-ok ev2)
+                       (equal (pipe/piperesult-code ev2) "follow_cross_origin")
+                       (not (pipe/redirectstate-chain-same-origin
+                              (get (pipe/netpipestate-redirects (pipe/piperesult-pipe ev2)) oid))))
+                  "A->B->A stays cross-origin (chain-sticky same-origin)" ok))
+         ;; Retained-head fallback when next hop fails before its M1.
+         (fb (pipe/net-redirect-hop-fail-pre-m1 (pipe/piperesult-pipe ev2) oid h hgen "ERR_ENOENT"))
+         (ok (chk (and (pipe/piperesult-ok fb)
+                       (res-ok-p (abi/netoutcome-res (pipe/piperesult-outcome fb)))
+                       (equal (pipe/piperesult-code fb) "redirect_not_followed: ERR_ENOENT; body_discarded"))
+                  "Next-hop pre-M1 failure publishes retained 3xx head fallback" ok))
+         ;; Grant with ingress_sinks without 16 (DOM-ALIEN-PIC): K17 Location merge blocks next hop's S1/S4!
+         (pic-caller (mk-caller (prof/DOM-ALIEN-PIC) 1))
+         (pic-sid (find-slot (pipe/netpipestate-broker p0) (prof/DOM-ALIEN-PIC) (cs/NET-CAP-KIND-ENDPOINT)))
+         (cr-pic (core/net-request (pipe/netpipestate-broker p0) pic-caller pic-sid
+                                   "https://a.example/pic" "GET" nil "" 2))
+         (hp (abi/netoutcome-handle (cs/netcallresult-outcome cr-pic)))
+         (hgp (abi/netoutcome-handle-gen (cs/netcallresult-outcome cr-pic)))
+         (stp (cs/netcallresult-state cr-pic))
+         (op-pic (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles stp) hp)))
+         (pp1 (pipe/net-redirect-init (pipe/net-pipe-with-broker p0 stp) op-pic
+                                      "https://a.example/pic" "GET" nil "" 2))
+         (s4p (pipe/net-s4-commit pp1 op-pic rt-a nil pu-a hp hgp nil))
+         (cidp (pipe/piperesult-conn-id s4p))
+         (s5p (pipe/net-s5-hdial-claim (pipe/piperesult-pipe s4p) cidp))
+         (s6p (pipe/net-s6-session-ready (pipe/piperesult-pipe s5p) cidp hp hgp 13 1 1 1 1 1 0 1))
+         (evp (pipe/net-redirect-evaluate (pipe/piperesult-pipe s6p) op-pic hp hgp cidp h302-b 0))
+         (s4p-next (pipe/net-s4-commit (pipe/piperesult-pipe evp) op-pic rt-b nil pu-b hp hgp nil))
+         (ok (chk (and (pipe/piperesult-ok evp) (not (pipe/piperesult-ok s4p-next))
+                       (equal (pipe/piperesult-code s4p-next) "ERR_RIGHTS"))
+                  "ingress_sinks without 16 merges on Location and blocks next hop at S4" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; Test Group 4: T1 Synchronous UDP Send Transaction, Port Allocator & RX Hold
+;; ---------------------------------------------------------------------------
+
+;; Build a T1 LinkFacts for 192.168.1.20/24 on virtio (ifc 1, epoch 1, MTU 1500, matching demo policy).
+(def- mk-t1-link () -> l2/LinkFacts
+  (l2/make-linkfacts-virtio 1 1 t (l2/l2l3-mac-bytes 2 0 0 0 0 2)
+                            (prof/os-net-ipv4-bytes 192 168 1 20) 24 1500))
+
+;; Test T1 Steps 0..5, PENDING before quota/post, deterministic ports, next_open_not_before, RX hold & poll.
+(def- test-t1-udp-transaction () -> bool !io
+  (let* ((ok t)
+         (st0 (boot-t1))
+         (link (mk-t1-link))
+         (t1-0 (t1mod/net-t1-state-new 1 link 1000 50))
+         (caller (mk-caller (prof/DOM-COUNTER) 1))
+         (sid (find-slot st0 (prof/DOM-COUNTER) (cs/NET-CAP-KIND-ENDPOINT)))
+         ;; Open endpoint 0 -> NetOk directly, deterministic port 49152!
+         (o0 (t1mod/net-t1-open st0 t1-0 caller sid "udp://collector.lan:9000"))
+         (h0 (abi/netoutcome-handle (t1mod/t1callresult-outcome o0)))
+         (hg0 (abi/netoutcome-handle-gen (t1mod/t1callresult-outcome o0)))
+         (ep0 (get (t1mod/t1state-endpoints (t1mod/t1callresult-t1 o0)) 0))
+         (ok (chk (and (res-ok-p (abi/netoutcome-res (t1mod/t1callresult-outcome o0)))
+                       (fx= (t1mod/t1endpointslot-local-port ep0) 49152))
+                  "T1 net-open returns NetOk directly with deterministic port 49152" ok))
+         ;; Step 0: non-frozen input or empty payload -> trap-level ERR_ARG, nothing touched!
+         (s0-bad1 (t1mod/net-t1-send (t1mod/t1callresult-broker o0) (t1mod/t1callresult-t1 o0)
+                                   caller h0 hg0 "hi" nil))
+         (s0-bad2 (t1mod/net-t1-send (t1mod/t1callresult-broker o0) (t1mod/t1callresult-t1 o0)
+                                   caller h0 hg0 "" t))
+         (ok (chk (and (equal (t1mod/t1callresult-trap-err s0-bad1) "ERR_ARG")
+                       (equal (t1mod/t1callresult-trap-err s0-bad2) "ERR_ARG"))
+                  "T1 Step 0 rejects non-frozen / zero-len payload with trap ERR_ARG" ok))
+         ;; Step 3 ARP MISS: adds PEER, posts ARP request (uses 1 TX credit), returns NetErrCall(ERR_LIMIT).
+         (s3-miss (t1mod/net-t1-send (t1mod/t1callresult-broker o0) (t1mod/t1callresult-t1 o0)
+                                   caller h0 hg0 "hello" t))
+         (ok (chk (and (res-call-p (abi/netoutcome-res (t1mod/t1callresult-outcome s3-miss)))
+                       (equal (abi/netoutcome-code (t1mod/t1callresult-outcome s3-miss)) "ERR_LIMIT")
+                       (not (null (t1mod/t1callresult-posted-frame s3-miss)))
+                       (fx= (t1mod/t1state-tx-free-credits (t1mod/t1callresult-t1 s3-miss)) 2))
+                  "T1 Step 3 ARP miss posts ARP request and returns NetErrCall(ERR_LIMIT)" ok))
+         ;; Populate ARP cache via valid ARP reply for collector.lan (192.168.1.10), return ARP TX credit.
+         (t1-after-arp (t1mod/net-t1-tx-complete (t1mod/t1callresult-t1 s3-miss) 0 t 1010))
+         (peer-hw (l2/l2l3-mac-bytes 2 0 0 0 0 10))
+         (arp-pl (match (l2/l2l3-arp-build-payload (l2/ARP-OP-REPLY) peer-hw
+                                                   (prof/os-net-ipv4-bytes 192 168 1 10)
+                                                   (l2/linkfacts-mac link) (l2/linkfacts-ipv4 link))
+                   ((res/Ok pl) pl) ((res/Err e) (error e))))
+         (arp-rep (match (l2/l2l3-arp-parse arp-pl) ((res/Ok pkt) pkt) ((res/Err e) (error e))))
+         (arp-eth (l2/make-ethframe (l2/linkfacts-mac link) peer-hw (l2/ETH-TYPE-ARP) arp-pl 42))
+         (arp2 (match (l2/l2l3-arp-handle-reply (t1mod/t1state-arp t1-after-arp) arp-eth arp-rep link 1010)
+                 ((res/Ok ac) ac) ((res/Err e) (error (cat "arp reply: " e)))))
+         (t1-hit (t1mod/make-t1state 1 link (t1mod/t1state-clock t1-after-arp) arp2
+                                   (t1mod/t1state-icmp-rate t1-after-arp)
+                                   (t1mod/t1state-tx-free-credits t1-after-arp)
+                                   (t1mod/t1state-endpoints t1-after-arp)
+                                   (t1mod/t1state-rx-hold t1-after-arp)
+                                   (t1mod/t1state-next-ip-id t1-after-arp)))
+         ;; Step 4 & 5 ARP HIT at now-ms = 1010: posts UDP frame, advances to M2, returns NetOk!
+         (st-1010 (cs/net-broker-with-now (t1mod/t1callresult-broker s3-miss) 1010))
+         (s5-hit (t1mod/net-t1-send st-1010 t1-hit caller h0 hg0 "hello" t))
+         (ok (chk (and (res-ok-p (abi/netoutcome-res (t1mod/t1callresult-outcome s5-hit)))
+                       (fx= (abi/netoutcome-milestone (t1mod/t1callresult-outcome s5-hit)) 2)
+                       (not (null (t1mod/t1callresult-posted-frame s5-hit))))
+                  "T1 Steps 4-5 ARP hit posts UDP datagram and reaches M2" ok))
+         ;; Single private RX hold: deliver 6-byte datagram, undersize recv (3 B) -> NetErrCall(ERR_SIZE) KEEPS it,
+         ;; full recv (16 B) delivers it!
+         (rx-del (t1mod/net-t1-rx-deliver (t1mod/t1callresult-broker s5-hit) (t1mod/t1callresult-t1 s5-hit) 0 "abcdef"))
+         (r-small (t1mod/net-t1-recv (car rx-del) (cdr rx-del) caller h0 hg0 3))
+         (ok (chk (and (res-call-p (abi/netoutcome-res (t1mod/t1callresult-outcome r-small)))
+                       (equal (abi/netoutcome-code (t1mod/t1callresult-outcome r-small)) "ERR_SIZE")
+                       (t1mod/t1rxhold-present (t1mod/t1state-rx-hold (t1mod/t1callresult-t1 r-small))))
+                  "T1 undersize net-recv returns NetErrCall(ERR_SIZE) and KEEPS datagram" ok))
+         (r-full (t1mod/net-t1-recv (t1mod/t1callresult-broker r-small) (t1mod/t1callresult-t1 r-small) caller h0 hg0 16))
+         (ok (chk (and (res-ok-p (abi/netoutcome-res (t1mod/t1callresult-outcome r-full)))
+                       (equal (t1mod/t1callresult-bytes r-full) "abcdef")
+                       (not (t1mod/t1rxhold-present (t1mod/t1state-rx-hold (t1mod/t1callresult-t1 r-full)))))
+                  "T1 full net-recv copies held datagram and clears RX hold" ok))
+         ;; PENDING quarantine before quota/post: Step 1 / poll finalizes endpoint with NetErrIndeterminate (M2)!
+         (lr (core/net-quarantine-latch (t1mod/t1callresult-broker r-full) "test_pending"))
+         (p-pol (t1mod/net-t1-poll (cs/netquarlatchresult-state lr) (t1mod/t1callresult-t1 r-full) caller h0 hg0))
+         (ok (chk (and (res-indet-p (abi/netoutcome-res (t1mod/t1callresult-outcome p-pol)))
+                       (equal (abi/netoutcome-code (t1mod/t1callresult-outcome p-pol)) "quarantined"))
+                  "T1 net-poll finalizes PENDING quarantine as NetErrIndeterminate after M2" ok))
+         ;; Close endpoint 0 -> next_open_not_before = 1000 + 50 + 2000 = 3050 survives release!
+         (t1-txc (t1mod/net-t1-tx-complete (t1mod/t1callresult-t1 s5-hit) 0 nil 1020))
+         (cl0 (t1mod/net-t1-close (t1mod/t1callresult-broker s5-hit) t1-txc caller h0 hg0))
+         ;; Reopen at 2000 ms uses index 1 (49152+4096 = 53248) because index 0 is held until 3050 ms!
+         (st-2000 (cs/net-broker-with-now (t1mod/t1callresult-broker cl0) 2000))
+         (o1 (t1mod/net-t1-open st-2000 (t1mod/t1callresult-t1 cl0) caller sid "udp://collector.lan:9000"))
+         (ep1 (get (t1mod/t1state-endpoints (t1mod/t1callresult-t1 o1)) 1))
+         (ok (chk (and (res-ok-p (abi/netoutcome-res (t1mod/t1callresult-outcome o1)))
+                       (fx= (t1mod/t1endpointslot-local-port ep1) 53248))
+                  "T1 next_open_not_before blocks index 0 reuse before deadline (opens index 1 = 53248)" ok))
+         ;; Close o1 (max_conns = 1) and reopen at 3100 ms -> reuses index 0 with incremented port cursor = 49153!
+         (h1 (abi/netoutcome-handle (t1mod/t1callresult-outcome o1)))
+         (hg1 (abi/netoutcome-handle-gen (t1mod/t1callresult-outcome o1)))
+         (cl1 (t1mod/net-t1-close (t1mod/t1callresult-broker o1) (t1mod/t1callresult-t1 o1) caller h1 hg1))
+         (st-3100 (cs/net-broker-with-now (t1mod/t1callresult-broker cl1) 3100))
+         (o0b (t1mod/net-t1-open st-3100 (t1mod/t1callresult-t1 cl1) caller sid "udp://collector.lan:9000"))
+         (ep0b (get (t1mod/t1state-endpoints (t1mod/t1callresult-t1 o0b)) 0))
+         (ok (chk (and (res-ok-p (abi/netoutcome-res (t1mod/t1callresult-outcome o0b)))
+                       (fx= (t1mod/t1endpointslot-local-port ep0b) 49153))
+                  "T1 reuses index 0 after next_open_not_before with next deterministic port 49153" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; Test Group 5: Tuple Retirement Table (Sections 4.6, 6.7)
+;; ---------------------------------------------------------------------------
+
+;; Build a list of n copies of the same colliding port p to test 16-draw exhaustion.
+(def- repeat-port-loop ((p i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (repeat-port-loop p (fx- n 1) (cons p acc))))
+
+;; Test Tuple Retirement Table: LIVE -> CLOSED_DRAINING -> HELD -> FREE, 2 s hold, 16-draw exhaustion.
+(def- test-tuple-retirement () -> bool !io
+  (let* ((ok t)
+         (t0 (ifc/net-tuple-table-new 1))
+         (lip (prof/os-net-ipv4-bytes 10 0 0 2))
+         (pip (prof/os-net-ipv4-bytes 10 0 0 10))
+         ;; Reserve port 50000 -> LIVE.
+         (r1 (ifc/net-tuple-reserve t0 1 6 1 lip pip 5000 nil 1 1 0 (list 50000) 1000))
+         (tid1 (ifc/tupleallocresult-token-id r1))
+         (ok (chk (and (ifc/tupleallocresult-ok r1) (fx= (ifc/tupleallocresult-local-port r1) 50000))
+                  "Tuple table reserves LIVE port 50000" ok))
+         ;; 16 colliding draws on 50000 -> ERR_LIMIT!
+         (r-coll (ifc/net-tuple-reserve (ifc/tupleallocresult-table r1) 1 6 1 lip pip 5000 nil 2 1 0
+                                        (repeat-port-loop 50000 16 nil) 1000))
+         (ok (chk (and (not (ifc/tupleallocresult-ok r-coll))
+                       (equal (ifc/tupleallocresult-code r-coll) "ERR_LIMIT"))
+                  "Tuple table returns ERR_LIMIT after 16 colliding draws" ok))
+         ;; Add 1 TX post, close -> CLOSED_DRAINING; tx-complete -> HELD (until 1050 + 2000 = 3050).
+         (t2 (ifc/net-tuple-add-tx (ifc/tupleallocresult-table r1) tid1))
+         (t3 (ifc/net-tuple-close t2 tid1 1010))
+         (e3 (get (ifc/tupletable-entries t3) tid1))
+         (ok (chk (fx= (ifc/tupleentry-state e3) (ifc/TUPLE-STATE-CLOSED-DRAINING))
+                  "Tuple with outstanding TX moves LIVE -> CLOSED_DRAINING" ok))
+         (t4 (ifc/net-tuple-tx-complete t3 tid1 1050))
+         (e4 (get (ifc/tupletable-entries t4) tid1))
+         (ok (chk (and (fx= (ifc/tupleentry-state e4) (ifc/TUPLE-STATE-HELD))
+                       (fx= (ifc/tupleentry-hold-until-ms e4) 3050))
+                  "Tuple tx-complete moves CLOSED_DRAINING -> HELD for 2 s" ok))
+         ;; Port 50000 still busy at 3049 ms, FREE and reusable at 3050 ms!
+         (ok (chk (ifc/net-tuple-port-busy-p t4 lip 50000 3049) "Port busy during 2 s hold" ok))
+         (r2 (ifc/net-tuple-reserve t4 1 6 1 lip pip 5000 nil 2 1 0 (list 50000) 3050))
+         (ok (chk (and (ifc/tupleallocresult-ok r2) (fx= (ifc/tupleallocresult-local-port r2) 50000))
+                  "Tuple becomes FREE after 2 s hold and port 50000 is reusable" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; Test Group 6: Interface Lifecycle FSM & Group 7: net-step (Sections 4.9, 7.2, 7.5)
+;; ---------------------------------------------------------------------------
+
+;; Test every Interface Lifecycle FSM edge and net-step ERR_PERM.
+(def- test-ifc-fsm-and-net-step () -> bool !io
+  (let* ((ok t)
+         ;; 1. quiesce/resume on host backend -> ERR_NOSYS!
+         (ph (boot-t2h))
+         (kern (mk-caller (prof/DOM-KERNEL) 1))
+         (ksid-h (find-slot (pipe/netpipestate-broker ph) (prof/DOM-KERNEL) (cs/NET-CAP-KIND-ADMIN)))
+         (ifc-h (ifc/net-ifc-lifecycle-new 0 1 nil))
+         (tt-h (ifc/net-tuple-table-new 0))
+         (qh (ifc/net-ifc-on-quiesce (pipe/netpipestate-broker ph) ifc-h tt-h kern ksid-h 0 0 0))
+         (rh (ifc/net-ifc-on-resume (pipe/netpipestate-broker ph) ifc-h tt-h kern ksid-h 0 0 0))
+         (ok (chk (and (equal (ifc/ifcfsmresult-code qh) "ERR_NOSYS")
+                       (equal (ifc/ifcfsmresult-code rh) "ERR_NOSYS"))
+                  "quiesce/resume return ERR_NOSYS on host backend" ok))
+         ;; 2. Native HW-HAL interface: UP -> FENCING(fault) -> quiesce JOINS -> FENCING(planned),
+         ;;    second quiesce joins as PASSIVE, fault is ABSORBED -> DOWN(planned) -> resume -> STARTING
+         ;;    -> superseded by fault with ONE epoch bump -> starter-relinquish -> complete-fence -> DOWN(fault)
+         ;;    -> start-recovery -> STARTING(fault) -> publish-up -> UP!
+         (pn (boot-t2-native))
+         (st0 (pipe/netpipestate-broker pn))
+         (ksid (find-slot st0 (prof/DOM-KERNEL) (cs/NET-CAP-KIND-ADMIN)))
+         (i0 (get (pipe/netpipestate-ifcs pn) 1))
+         (tt0 (get (pipe/netpipestate-tuple-tables pn) 1))
+         ;; Fault: UP -> FENCING(fault), epoch 1 -> 2.
+         (f1 (ifc/net-ifc-on-fault st0 i0 tt0))
+         (ok (chk (and (fx= (ifc/ifclifecycle-fsm-state (ifc/ifcfsmresult-ifc f1)) (ifc/IFC-FSM-FENCING))
+                       (fx= (ifc/ifclifecycle-cause (ifc/ifcfsmresult-ifc f1)) (ifc/IFC-CAUSE-FAULT))
+                       (fx= (ifc/ifclifecycle-ticket-epoch (ifc/ifcfsmresult-ifc f1)) 2))
+                  "UP -> FENCING(fault) bumps epoch to 2" ok))
+         ;; Planned quiesce JOINS fault fence -> FENCING(planned)!
+         (q1 (ifc/net-ifc-on-quiesce (ifc/ifcfsmresult-broker f1) (ifc/ifcfsmresult-ifc f1)
+                                     (ifc/ifcfsmresult-tuple-tbl f1) kern ksid 0 0 0))
+         (ok (chk (and (ifc/ifcfsmresult-ok q1)
+                       (equal (ifc/ifcfsmresult-code q1) "joined_fault_fence")
+                       (fx= (ifc/ifclifecycle-cause (ifc/ifcfsmresult-ifc q1)) (ifc/IFC-CAUSE-PLANNED)))
+                  "Planned quiesce joins FENCING(fault) -> FENCING(planned)" ok))
+         ;; Fault during planned FENCING is ABSORBED!
+         (fa (ifc/net-ifc-on-fault (ifc/ifcfsmresult-broker q1) (ifc/ifcfsmresult-ifc q1)
+                                   (ifc/ifcfsmresult-tuple-tbl q1)))
+         (ok (chk (and (equal (ifc/ifcfsmresult-code fa) "fault_absorbed")
+                       (fx= (ifc/ifclifecycle-cause (ifc/ifcfsmresult-ifc fa)) (ifc/IFC-CAUSE-PLANNED)))
+                  "Fault absorbed during planned FENCING" ok))
+         ;; Complete fence -> DOWN(planned).
+         (dn1 (ifc/net-ifc-complete-fence (ifc/ifcfsmresult-broker fa) (ifc/ifcfsmresult-ifc fa)
+                                          (ifc/ifcfsmresult-tuple-tbl fa)
+                                          (ifc/ifclifecycle-ticket (ifc/ifcfsmresult-ifc fa)) t))
+         (ok (chk (and (ifc/ifcfsmresult-ok dn1)
+                       (fx= (ifc/ifclifecycle-fsm-state (ifc/ifcfsmresult-ifc dn1)) (ifc/IFC-FSM-DOWN)))
+                  "FENCING(planned) completes to DOWN(planned)" ok))
+         ;; One-shot CAS DOWN(planned) -> STARTING(planned); second resume fails ERR_STATE!
+         (rs1 (ifc/net-ifc-on-resume (ifc/ifcfsmresult-broker dn1) (ifc/ifcfsmresult-ifc dn1)
+                                     (ifc/ifcfsmresult-tuple-tbl dn1) kern ksid 0 0 0))
+         (rs2 (ifc/net-ifc-on-resume (ifc/ifcfsmresult-broker rs1) (ifc/ifcfsmresult-ifc rs1)
+                                     (ifc/ifcfsmresult-tuple-tbl rs1) kern ksid 0 0 0))
+         (ok (chk (and (ifc/ifcfsmresult-ok rs1)
+                       (fx= (ifc/ifclifecycle-fsm-state (ifc/ifcfsmresult-ifc rs1)) (ifc/IFC-FSM-STARTING))
+                       (not (ifc/ifcfsmresult-ok rs2))
+                       (equal (ifc/ifcfsmresult-code rs2) "ERR_STATE"))
+                  "One-shot DOWN(planned) -> STARTING CAS rejects second claimant with ERR_STATE" ok))
+         ;; Supersede STARTING with fault -> ONE epoch bump (2 -> 3), partial-start-pending = t!
+         (old-tkt (ifc/ifclifecycle-ticket (ifc/ifcfsmresult-ifc rs1)))
+         (sup (ifc/net-ifc-on-fault (ifc/ifcfsmresult-broker rs1) (ifc/ifcfsmresult-ifc rs1)
+                                    (ifc/ifcfsmresult-tuple-tbl rs1)))
+         (ok (chk (and (fx= (ifc/ifclifecycle-fsm-state (ifc/ifcfsmresult-ifc sup)) (ifc/IFC-FSM-FENCING))
+                       (fx= (ifc/ifclifecycle-ticket-epoch (ifc/ifcfsmresult-ifc sup)) 3)
+                       (ifc/ifclifecycle-partial-start-pending (ifc/ifcfsmresult-ifc sup)))
+                  "STARTING superseded by fault bumps epoch ONCE (2->3) and waits relinquish" ok))
+         ;; Stale starter relinquishes -> fence completes to DOWN(fault) -> recovery -> STARTING -> UP!
+         (rel (ifc/net-ifc-starter-relinquish (ifc/ifcfsmresult-broker sup) (ifc/ifcfsmresult-ifc sup)
+                                              (ifc/ifcfsmresult-tuple-tbl sup) old-tkt t ""))
+         (dn2 (ifc/net-ifc-complete-fence (ifc/ifcfsmresult-broker rel) (ifc/ifcfsmresult-ifc rel)
+                                          (ifc/ifcfsmresult-tuple-tbl rel)
+                                          (ifc/ifclifecycle-ticket (ifc/ifcfsmresult-ifc rel)) t))
+         (rec (ifc/net-ifc-start-recovery (ifc/ifcfsmresult-broker dn2) (ifc/ifcfsmresult-ifc dn2)
+                                          (ifc/ifcfsmresult-tuple-tbl dn2)))
+         (up1 (ifc/net-ifc-publish-up (ifc/ifcfsmresult-broker rec) (ifc/ifcfsmresult-ifc rec)
+                                      (ifc/ifcfsmresult-tuple-tbl rec)
+                                      (ifc/ifclifecycle-ticket (ifc/ifcfsmresult-ifc rec)) nil))
+         (ok (chk (and (ifc/ifcfsmresult-ok up1)
+                       (fx= (ifc/ifclifecycle-fsm-state (ifc/ifcfsmresult-ifc up1)) (ifc/IFC-FSM-UP)))
+                  "Superseded relinquish -> DOWN(fault) -> recovery -> UP succeeds" ok))
+         ;; Unconfirmed fence -> DEAD + quarantine + fresh refusal on quiesce/resume!
+         (f-dead (ifc/net-ifc-on-fault (ifc/ifcfsmresult-broker up1) (ifc/ifcfsmresult-ifc up1)
+                                       (ifc/ifcfsmresult-tuple-tbl up1)))
+         (dead1 (ifc/net-ifc-complete-fence (ifc/ifcfsmresult-broker f-dead) (ifc/ifcfsmresult-ifc f-dead)
+                                            (ifc/ifcfsmresult-tuple-tbl f-dead)
+                                            (ifc/ifclifecycle-ticket (ifc/ifcfsmresult-ifc f-dead)) nil))
+         (ok (chk (and (fx= (ifc/ifclifecycle-fsm-state (ifc/ifcfsmresult-ifc dead1)) (ifc/IFC-FSM-DEAD))
+                       (core/net-quarantined-p (ifc/ifcfsmresult-broker dead1)))
+                  "Unconfirmed fence transitions to DEAD and latches network quarantine" ok))
+         ;; 3. net-step: ERR_PERM for non-kernel; DOM-KERNEL dispatches real S1->S3->S4 (hostmap)
+         ;;    and real S1->S2 (creating a real ResolveRecord!) -> awaiting_io (DNS name)!
+         (ctr (mk-caller (prof/DOM-COUNTER) 1))
+         (csid (find-slot st0 (prof/DOM-COUNTER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (cro (core/net-open st0 ctr csid "udp://pinned.svc.lan:5000"))
+         (ho (abi/netoutcome-handle (cs/netcallresult-outcome cro)))
+         (opo (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles (cs/netcallresult-state cro)) ho)))
+         (pn1 (pipe/net-pipe-with-broker pn (cs/netcallresult-state cro)))
+         (step-bad (pipe/net-step pn1 ctr opo))
+         (step-hm1 (pipe/net-step pn1 kern opo))
+         (step-hm2 (pipe/net-step (pipe/piperesult-pipe step-hm1) kern opo))
+         (step-hm3 (pipe/net-step (pipe/piperesult-pipe step-hm2) kern opo))
+         (cr-dns (core/net-open (pipe/netpipestate-broker pn1) ctr csid "udp://app.svc.lan:5000"))
+         (hd (abi/netoutcome-handle (cs/netcallresult-outcome cr-dns)))
+         (opd (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles (cs/netcallresult-state cr-dns)) hd)))
+         (pn-dns (pipe/net-pipe-with-broker pn1 (cs/netcallresult-state cr-dns)))
+         (step-d1 (pipe/net-step pn-dns kern opd))
+         (step-d2 (pipe/net-step (pipe/piperesult-pipe step-d1) kern opd))
+         (rid-d1 (pipe/piperesult-res-id step-d1))
+         (ok (chk (and (not (pipe/piperesult-ok step-bad))
+                       (equal (pipe/piperesult-code step-bad) "ERR_PERM")
+                       (pipe/piperesult-ok step-hm1)
+                       (equal (pipe/piperesult-code step-hm1) "host_map")
+                       (fx= (pipe/piperesult-ticket-id step-hm1) (pipe/STAGE-S3))
+                       (pipe/piperesult-ok step-hm2)
+                       (equal (pipe/piperesult-code step-hm2) "s3_committed")
+                       (fx= (pipe/piperesult-ticket-id step-hm2) (pipe/STAGE-S4))
+                       (equal (pipe/piperesult-code step-hm3) "awaiting_io")
+                       (pipe/piperesult-ok step-d1)
+                       (equal (pipe/piperesult-code step-d1) "resolve_created")
+                       (fx> rid-d1 0)
+                       (has (cs/netbrokerstate-resolves (pipe/netpipestate-broker (pipe/piperesult-pipe step-d1))) rid-d1)
+                       (fx= (pipe/piperesult-ticket-id step-d1) (pipe/STAGE-S2))
+                       (equal (pipe/piperesult-code step-d2) "awaiting_io")
+                       (fx= (pipe/piperesult-ticket-id step-d2) (pipe/STAGE-S2)))
+                  "net-step dispatches real S1/S3 transitions and returns awaiting_io for I/O stages" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; Test Group 8: CR1 Regression Tests (T1, IFC, Pipeline)
+;; ---------------------------------------------------------------------------
+
+;; Regression tests for T1 CR1 findings: Neon C1, Codex H4/Opus M1/Neon H2, Opus M2/Neon H1,
+;; Codex M1, and Neon M5/Opus L5.
+(def- test-t1-cr1-regressions () -> bool !io
+  (let* ((ok t)
+         (st0 (boot-t1))
+         (link (mk-t1-link))
+         (t1-0 (t1mod/net-t1-state-new 1 link 1000 50))
+         (victim (mk-caller (prof/DOM-COUNTER) 1))
+         (attacker (mk-caller (prof/DOM-INIT) 1))
+         (bad-boot (cs/make-netcaller 99 (prof/DOM-COUNTER) 1))
+         (sid (find-slot st0 (prof/DOM-COUNTER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (o0 (t1mod/net-t1-open st0 t1-0 victim sid "udp://collector.lan:9000"))
+         (st1 (t1mod/t1callresult-broker o0))
+         (t1-1 (t1mod/t1callresult-t1 o0))
+         (h0 (abi/netoutcome-handle (t1mod/t1callresult-outcome o0)))
+         (hg0 (abi/netoutcome-handle-gen (t1mod/t1callresult-outcome o0)))
+         ;; Seed ARP entry for collector.lan (192.168.1.10) via note-pending + reply, then deliver an RX datagram.
+         (peer-ip (prof/os-net-ipv4-bytes 192 168 1 10))
+         (peer-hw (l2/l2l3-mac-bytes 2 0 0 0 0 9))
+         (arp-p (l2/l2l3-arp-cache-note-pending (t1mod/t1state-arp t1-1) peer-ip 1000))
+         (arp-pl (match (l2/l2l3-arp-build-payload (l2/ARP-OP-REPLY) peer-hw peer-ip
+                                                   (l2/linkfacts-mac link) (l2/linkfacts-ipv4 link))
+                   ((res/Ok pl) pl) ((res/Err e) (error e))))
+         (arp-rep (match (l2/l2l3-arp-parse arp-pl) ((res/Ok pkt) pkt) ((res/Err e) (error e))))
+         (arp-eth (l2/make-ethframe (l2/linkfacts-mac link) peer-hw (l2/ETH-TYPE-ARP) arp-pl 42))
+         (arp1 (match (l2/l2l3-arp-handle-reply arp-p arp-eth arp-rep link 1000)
+                 ((res/Ok ac) ac) ((res/Err e) (error e))))
+         (t1-arp (t1mod/make-t1state 1 link (t1mod/t1state-clock t1-1) arp1
+                                     (t1mod/t1state-icmp-rate t1-1) (t1mod/t1state-tx-free-credits t1-1)
+                                     (t1mod/t1state-endpoints t1-1) (t1mod/t1state-rx-hold t1-1) 1))
+         (drx (t1mod/net-t1-rx-deliver st1 t1-arp 0 "secret"))
+         (st-rx (car drx))
+         (t1-rx (cdr drx))
+         ;; Neon C1: foreign domain & bad boot-id rejected with ERR_PERM and zero state mutation!
+         (atk-s (t1mod/net-t1-send st-rx t1-rx attacker h0 hg0 "hijack" t))
+         (atk-r (t1mod/net-t1-recv st-rx t1-rx attacker h0 hg0 64))
+         (atk-p (t1mod/net-t1-poll st-rx t1-rx attacker h0 hg0))
+         (atk-c (t1mod/net-t1-close st-rx t1-rx attacker h0 hg0))
+         (bb-r (t1mod/net-t1-recv st-rx t1-rx bad-boot h0 hg0 64))
+         (ok (chk (and (equal (t1mod/t1callresult-trap-err atk-s) "ERR_PERM")
+                       (null (t1mod/t1callresult-posted-frame atk-s))
+                       (equal (t1mod/t1callresult-trap-err atk-r) "ERR_PERM")
+                       (equal (t1mod/t1callresult-bytes atk-r) "")
+                       (equal (t1mod/t1callresult-trap-err atk-p) "ERR_PERM")
+                       (equal (t1mod/t1callresult-trap-err atk-c) "ERR_PERM")
+                       (equal (t1mod/t1callresult-trap-err bb-r) "ERR_PERM")
+                       (t1mod/t1endpointslot-in-use (get (t1mod/t1state-endpoints (t1mod/t1callresult-t1 atk-c)) 0))
+                       (t1mod/t1rxhold-present (t1mod/t1state-rx-hold (t1mod/t1callresult-t1 atk-c))))
+                  "Neon C1: T1 send/recv/poll/close block cross-domain & bad-boot handle hijacking" ok))
+         ;; Opus M2 / Neon H1: cumulative payload-claimed and payload-delivered across send+send+recv+recv!
+         (s1 (t1mod/net-t1-send st-rx t1-rx victim h0 hg0 "12345" t))
+         (s2 (t1mod/net-t1-send (t1mod/t1callresult-broker s1) (t1mod/t1callresult-t1 s1) victim h0 hg0 "1234567" t))
+         (r1 (t1mod/net-t1-recv (t1mod/t1callresult-broker s2) (t1mod/t1callresult-t1 s2) victim h0 hg0 64))
+         (drx2 (t1mod/net-t1-rx-deliver (t1mod/t1callresult-broker r1) (t1mod/t1callresult-t1 r1) 0 "abcd"))
+         (r2 (t1mod/net-t1-recv (car drx2) (cdr drx2) victim h0 hg0 64))
+         (ep-cid (t1mod/t1endpointslot-conn-id (get (t1mod/t1state-endpoints (t1mod/t1callresult-t1 r2)) 0)))
+         (c-r2 (get (cs/netbrokerstate-conns (t1mod/t1callresult-broker r2)) ep-cid))
+         (ok (chk (and (fx= (abi/netoutcome-payload-claimed (t1mod/t1callresult-outcome s2)) 12)
+                       (fx= (abi/netoutcome-payload-claimed (t1mod/t1callresult-outcome r1)) 12)
+                       (fx= (abi/netoutcome-payload-delivered (t1mod/t1callresult-outcome r1)) 6)
+                       (fx= (abi/netoutcome-payload-claimed (t1mod/t1callresult-outcome r2)) 12)
+                       (fx= (abi/netoutcome-payload-delivered (t1mod/t1callresult-outcome r2)) 10)
+                       (fx= (cs/connrecord-payload-recv c-r2) 10))
+                  "Opus M2 / Neon H1: T1 accumulates payload-claimed & payload-delivered monotonically" ok))
+         ;; Codex H4 / Opus M1 / Neon H2: max_resp_bytes quota enforced on T1 recv!
+         (c-lim (cs/make-connrecord
+                  (cs/connrecord-conn-id c-r2) (cs/connrecord-conn-gen c-r2) (cs/connrecord-op-id c-r2)
+                  (cs/connrecord-mode c-r2) (cs/connrecord-state c-r2) (cs/connrecord-slot-id c-r2)
+                  (cs/connrecord-slot-epoch c-r2) (cs/connrecord-oneshot c-r2) (cs/connrecord-boot-id c-r2)
+                  (cs/connrecord-owner-dom c-r2) (cs/connrecord-owner-gen c-r2) (cs/connrecord-net-epoch c-r2)
+                  (cs/connrecord-ifc-id c-r2) (cs/connrecord-ifc-epoch c-r2) (cs/connrecord-next-hop c-r2)
+                  (cs/connrecord-src-addr c-r2) (cs/connrecord-transport-id c-r2)
+                  (cs/connrecord-peer-literal c-r2) (cs/connrecord-peer-port c-r2)
+                  (cs/connrecord-peer-zone c-r2) (cs/connrecord-sink c-r2) (cs/connrecord-sni c-r2)
+                  (cs/connrecord-scheme c-r2) (cs/connrecord-payload-sent c-r2) 10 0 0
+                  (cs/connrecord-max-req-bytes c-r2) 12
+                  (cs/connrecord-ingress-cls c-r2) (cs/connrecord-ingress-sinks c-r2)
+                  (cs/connrecord-lease-exp c-r2) (cs/connrecord-anc-slots c-r2)
+                  0 (cs/connrecord-flow-snapshot c-r2) 0 0 0 "" 0 0 nil 2))
+         (st-lim (cs/net-broker-with-conns-resolves
+                   (t1mod/t1callresult-broker r2)
+                   (put (cs/netbrokerstate-conns (t1mod/t1callresult-broker r2)) ep-cid c-lim)
+                   (cs/netbrokerstate-resolves (t1mod/t1callresult-broker r2))))
+         (drx3 (t1mod/net-t1-rx-deliver st-lim (t1mod/t1callresult-t1 r2) 0 "123"))
+         (rq-over (t1mod/net-t1-recv (car drx3) (cdr drx3) victim h0 hg0 64))
+         (ok (chk (and (res-call-p (abi/netoutcome-res (t1mod/t1callresult-outcome rq-over)))
+                       (equal (abi/netoutcome-code (t1mod/t1callresult-outcome rq-over)) "ERR_QUOTA")
+                       (equal (t1mod/t1callresult-bytes rq-over) "")
+                       (not (t1mod/t1rxhold-present (t1mod/t1state-rx-hold (t1mod/t1callresult-t1 rq-over)))))
+                  "Codex H4 / Opus M1 / Neon H2: T1 recv enforces max_resp_bytes quota and drops over-quota" ok))
+         ;; Codex M1: net-t1-close runs Step 1 selection on idle quarantined endpoint (no NetOk mask!).
+         (lrq (core/net-quarantine-latch st1 "test_quar"))
+         (st-q (core/net-quarantine-finalize (cs/netquarlatchresult-state lrq) lrq))
+         (cl-q (t1mod/net-t1-close st-q t1-1 victim h0 hg0))
+         (ok (chk (and (res-reset-p (abi/netoutcome-res (t1mod/t1callresult-outcome cl-q)))
+                       (equal (abi/netoutcome-code (t1mod/t1callresult-outcome cl-q)) "quarantined"))
+                  "Codex M1: T1 close runs Step 1 selection and does not mask quarantine as NetOk" ok))
+         ;; Neon M5 / Opus L5: ARP miss on merge failure suppresses ARP FrameCmd & keeps TX credits;
+         ;; frame-build failure in steps45 does not charge ledger, consume TX credit, or return NetOk!
+         (ep0-oid (t1mod/t1endpointslot-op-id (get (t1mod/t1state-endpoints t1-1) 0)))
+         (op-bad (cs/net-op-with-deps-ing (get (cs/netbrokerstate-ops st1) ep0-oid) (cs/DEP-PEER) 99 0 63))
+         (st-mfail (cs/net-broker-with-ops-handles
+                     st1 (put (cs/netbrokerstate-ops st1) ep0-oid op-bad)
+                     (cs/netbrokerstate-handles st1) (cs/netbrokerstate-staged st1)
+                     (cs/netbrokerstate-next-rec-id st1) (cs/netbrokerstate-next-handle-id st1)
+                     (cs/netbrokerstate-next-gen st1) (cs/netbrokerstate-total-ops st1)))
+         (arp-mf (t1mod/net-t1-send st-mfail t1-1 victim h0 hg0 "hi" t))
+         (bad-link (l2/make-linkfacts-virtio 1 1 t "bad" (prof/os-net-ipv4-bytes 192 168 1 20) 24 1500))
+         (t1-bl (t1mod/make-t1state 1 bad-link (t1mod/t1state-clock t1-arp) arp1
+                                    (t1mod/t1state-icmp-rate t1-arp) 3
+                                    (t1mod/t1state-endpoints t1-arp) (t1mod/t1state-rx-hold t1-arp) 1))
+         (fb-fail (t1mod/net-t1-send st1 t1-bl victim h0 hg0 "hi" t))
+         (ok (chk (and (null (t1mod/t1callresult-posted-frame arp-mf))
+                       (fx= (t1mod/t1state-tx-free-credits (t1mod/t1callresult-t1 arp-mf)) 3)
+                       (not (res-ok-p (abi/netoutcome-res (t1mod/t1callresult-outcome fb-fail))))
+                       (fx= (t1mod/t1state-tx-free-credits (t1mod/t1callresult-t1 fb-fail)) 3)
+                       (fx= (t1mod/t1endpointslot-outstanding-posts
+                              (get (t1mod/t1state-endpoints (t1mod/t1callresult-t1 fb-fail)) 0)) 0))
+                  "Neon M5 / Opus L5: ARP-miss merge fail suppresses cmd; frame-build fail does not commit" ok)))
+    ok))
+
+;; Regression tests for IFC CR1 findings: Codex H1, Neon H5, Neon M4, Opus L7.
+(def- test-ifc-cr1-regressions () -> bool !io
+  (let* ((ok t)
+         (pn (boot-t2-native))
+         (st0 (pipe/netpipestate-broker pn))
+         (ifc0 (ifc/net-ifc-lifecycle-new 1 1 t))
+         (tbl0 (ifc/net-tuple-table-new 1))
+         (r1 (ifc/net-tuple-reserve tbl0 1 (prof/DOM-COUNTER) 1 "10.0.0.2" "10.0.0.20" 5000 nil 1 1 0
+                                    (list 50001) 1000))
+         (tid1 (ifc/tupleallocresult-token-id r1))
+         (tbl1 (ifc/net-tuple-add-tx (ifc/tupleallocresult-table r1) tid1))
+         ;; Codex H1: fence entry moves LIVE(tx>0) -> CLOSED_DRAINING (NOT HELD!), so +2000ms sweep keeps it!
+         (f1 (ifc/net-ifc-on-fault st0 ifc0 tbl1))
+         (tbl-f1 (ifc/ifcfsmresult-tuple-tbl f1))
+         (e-f1 (get (ifc/tupletable-entries tbl-f1) tid1))
+         (tbl-sw-early (ifc/net-tuple-sweep tbl-f1 3500))
+         ;; Neon M4: net-tuple-add-tx on CLOSED_DRAINING leaves outstanding-tx unchanged!
+         (tbl-add-cd (ifc/net-tuple-add-tx tbl-f1 tid1))
+         (e-cd (get (ifc/tupletable-entries tbl-add-cd) tid1))
+         ;; Confirmed retirement at t=4000 moves CLOSED_DRAINING -> HELD; busy at 5999, freed at 6000!
+         (st-f4 (cs/net-broker-with-now (ifc/ifcfsmresult-broker f1) 4000))
+         (dn1 (ifc/net-ifc-complete-fence st-f4 (ifc/ifcfsmresult-ifc f1) tbl-f1
+                                          (ifc/ifclifecycle-ticket (ifc/ifcfsmresult-ifc f1)) t))
+         (tbl-dn (ifc/ifcfsmresult-tuple-tbl dn1))
+         (e-dn (get (ifc/tupletable-entries tbl-dn) tid1))
+         (tbl-add-held (ifc/net-tuple-add-tx tbl-dn tid1))
+         (ok (chk (and (fx= (ifc/tupleentry-state e-f1) (ifc/TUPLE-STATE-CLOSED-DRAINING))
+                       (fx= (ifc/tupleentry-outstanding-tx e-f1) 1)
+                       (has (ifc/tupletable-entries tbl-sw-early) tid1)
+                       (fx= (ifc/tupleentry-outstanding-tx e-cd) 1)
+                       (fx= (ifc/tupleentry-state e-dn) (ifc/TUPLE-STATE-HELD))
+                       (fx= (ifc/tupleentry-outstanding-tx (get (ifc/tupletable-entries tbl-add-held) tid1)) 0)
+                       (ifc/net-tuple-port-busy-p tbl-dn "10.0.0.2" 50001 5999)
+                       (not (ifc/net-tuple-port-busy-p tbl-dn "10.0.0.2" 50001 6000)))
+                  "Codex H1 & Neon M4: fence entry drains (no early hold), confirm starts 2s hold, add-tx ignores non-LIVE" ok))
+         ;; Neon H5: bumped admin slot-epoch refuses net-ifc-publish-up!
+         (kern (mk-caller (prof/DOM-KERNEL) 1))
+         (asid (find-slot st0 (prof/DOM-KERNEL) (cs/NET-CAP-KIND-ADMIN)))
+         (q1 (ifc/net-ifc-on-quiesce st0 ifc0 tbl0 kern asid 0 0 0))
+         (dn-p (ifc/net-ifc-complete-fence (ifc/ifcfsmresult-broker q1) (ifc/ifcfsmresult-ifc q1)
+                                           (ifc/ifcfsmresult-tuple-tbl q1)
+                                           (ifc/ifclifecycle-ticket (ifc/ifcfsmresult-ifc q1)) t))
+         (res1 (ifc/net-ifc-on-resume (ifc/ifcfsmresult-broker dn-p) (ifc/ifcfsmresult-ifc dn-p)
+                                      (ifc/ifcfsmresult-tuple-tbl dn-p) kern asid 0 0 0))
+         (st-res (ifc/ifcfsmresult-broker res1))
+         (aslot (get (cs/netbrokerstate-slots st-res) asid))
+         (aslot-bump (cs/make-netcaprecord
+                       asid (cs/netcaprecord-cap-kind aslot) (cs/netcaprecord-parent-slot-id aslot)
+                       (cs/netcaprecord-parent-slot-epoch aslot) (cs/netcaprecord-depth aslot)
+                       (cs/netcaprecord-boot-id aslot) (cs/netcaprecord-owner-dom aslot)
+                       (cs/netcaprecord-owner-gen aslot) (cs/netcaprecord-grantor-dom aslot)
+                       (cs/netcaprecord-net-epoch aslot) (fx+ (cs/netcaprecord-slot-epoch aslot) 1)
+                       (cs/netcaprecord-op-mask aslot) (cs/netcaprecord-sink-mask aslot)
+                       (cs/netcaprecord-zone-mask aslot) (cs/netcaprecord-scheme-mask aslot)
+                       (cs/netcaprecord-tls-mode aslot) (cs/netcaprecord-kex-policy aslot)
+                       (cs/netcaprecord-pin-set-id aslot) (cs/netcaprecord-resolver-id aslot)
+                       (cs/netcaprecord-meta-mask aslot) (cs/netcaprecord-flags aslot)
+                       (cs/netcaprecord-host-pattern aslot) (cs/netcaprecord-port-min aslot)
+                       (cs/netcaprecord-port-max aslot) (cs/netcaprecord-max-conns aslot)
+                       (cs/netcaprecord-max-redirects aslot) (cs/netcaprecord-max-req-bytes aslot)
+                       (cs/netcaprecord-max-resp-bytes aslot) (cs/netcaprecord-ingress-cls aslot)
+                       (cs/netcaprecord-ingress-sinks aslot) (cs/netcaprecord-flow-method aslot)
+                       (cs/netcaprecord-flow-path aslot) (cs/netcaprecord-lease-exp aslot) t
+                       (cs/netcaprecord-active-conns aslot) (cs/netcaprecord-bound aslot)
+                       (cs/netcaprecord-burned-by-conn aslot) (cs/netcaprecord-burned-by-gen aslot)
+                       (cs/netcaprecord-refs aslot)))
+         (st-bump (cs/net-broker-with-slots st-res (put (cs/netbrokerstate-slots st-res) asid aslot-bump)
+                                            (cs/netbrokerstate-next-slot-id st-res)
+                                            (cs/netbrokerstate-total-slots st-res)))
+         (pub-bad (ifc/net-ifc-publish-up st-bump (ifc/ifcfsmresult-ifc res1)
+                                          (ifc/ifcfsmresult-tuple-tbl res1)
+                                          (ifc/ifclifecycle-ticket (ifc/ifcfsmresult-ifc res1)) kern))
+         (ok (chk (and (not (ifc/ifcfsmresult-ok pub-bad))
+                       (equal (ifc/ifcfsmresult-code pub-bad) "ERR_STATE"))
+                  "Neon H5: net-ifc-publish-up refuses bumped admin slot-epoch" ok))
+         ;; Opus L7: backwards clock jump does NOT free rate-window credit!
+         (rw0 (ifc/net-rate-window-new 1 2000))
+         (rw1 (match (ifc/net-rate-window-try rw0 2000) ((res/Ok w) w) ((res/Err _) rw0)))
+         (rw-back (ifc/net-rate-window-try rw1 1500))
+         (ok (chk (match rw-back ((res/Err _) t) ((res/Ok _) nil))
+                  "Opus L7: backwards clock jump cannot free rate-window credit" ok)))
+    ok))
+
+;; Regression tests for Pipe CR1 findings: Codex H2/Opus M5/L2/L7, Codex H3/Neon H3/Opus L1,
+;; Opus M2/Neon H1, Neon H4, and Neon M1/Opus L3.
+(def- test-pipe-cr1-regressions () -> bool !io
+  (let* ((ok t)
+         (p0 (boot-t2-native))
+         (caller (mk-caller (prof/DOM-COUNTER) 1))
+         (sid (find-slot (pipe/netpipestate-broker p0) (prof/DOM-COUNTER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (cr (core/net-open (pipe/netpipestate-broker p0) caller sid "udp://app.svc.lan:5000"))
+         (h (abi/netoutcome-handle (cs/netcallresult-outcome cr)))
+         (hgen (abi/netoutcome-handle-gen (cs/netcallresult-outcome cr)))
+         (oid (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles (cs/netcallresult-state cr)) h)))
+         (p1 (pipe/net-pipe-with-broker p0 (cs/netcallresult-state cr)))
+         (s1 (pipe/net-s1-name-gate p1 oid "udp://app.svc.lan:5000"))
+         (rid (pipe/piperesult-res-id s1))
+         ;; Codex H2 / Opus M5 / L7: duplicate UDP claim refused (no tuple leak); early rollover refused!
+         (hd1 (pipe/net-hdns-claim (pipe/piperesult-pipe s1) rid (pipe/DNS-PHASE-UDP-ATTEMPT)
+                                   t "udp://app.svc.lan:5000" (list 50010 50011)))
+         (hd-dup (pipe/net-hdns-claim (pipe/piperesult-pipe hd1) rid (pipe/DNS-PHASE-UDP-ATTEMPT)
+                                      t "udp://app.svc.lan:5000" (list 50012)))
+         (roll-early (pipe/net-hdns-udp-rollover (pipe/piperesult-pipe hd1) rid
+                                                 "udp://app.svc.lan:5000" (list 50012)))
+         (tcount (ifc/tupletable-total-count (get (pipe/netpipestate-tuple-tables (pipe/piperesult-pipe hd-dup)) 1)))
+         ;; Opus L2: DoH phase is NOT UDP-reply-eligible!
+         (hd-doh (pipe/net-hdns-claim (pipe/piperesult-pipe s1) rid (pipe/DNS-PHASE-DOH-CONNECT)
+                                      nil "udp://app.svc.lan:5000" nil))
+         (doh-elig (pipe/net-hdns-udp-reply-eligible-p (pipe/piperesult-pipe hd-doh) rid 1))
+         (ok (chk (and (not (pipe/piperesult-ok hd-dup)) (equal (pipe/piperesult-code hd-dup) "ERR_STATE")
+                       (fx= tcount 1)
+                       (not (pipe/piperesult-ok roll-early)) (equal (pipe/piperesult-code roll-early) "ERR_STATE")
+                       (pipe/piperesult-ok hd-doh) (not doh-elig))
+                  "Codex H2 / Opus M5 / L2 / L7: duplicate claim & early rollover blocked, DoH not UDP-eligible" ok))
+         ;; Neon H4: DoH read permit admit & dispatch reject RES-STATE-CLOSING ResolveRecord!
+         (p-doh (pipe/piperesult-pipe hd-doh))
+         (st-d (pipe/netpipestate-broker p-doh))
+         (r-act (get (cs/netbrokerstate-resolves st-d) rid))
+         (pm-ok (pipe/net-read-permit-admit p-doh oid rid (cs/resolverecord-res-gen r-act) 1024 t 1 5000))
+         (pid-doh (pipe/piperesult-ticket-id pm-ok))
+         (st-cl (cs/net-broker-with-conns-resolves
+                  st-d (cs/netbrokerstate-conns st-d)
+                  (put (cs/netbrokerstate-resolves st-d) rid (cs/net-resolve-with-state r-act (cs/RES-STATE-CLOSING)))))
+         (pm-admit-cl (pipe/net-read-permit-admit (pipe/net-pipe-with-broker p-doh st-cl) oid rid
+                                                  (cs/resolverecord-res-gen r-act) 1024 t 1 5000))
+         (pm-disp-cl (pipe/net-read-permit-dispatch
+                       (pipe/net-pipe-with-broker (pipe/piperesult-pipe pm-ok) st-cl) pid-doh))
+         (ok (chk (and (pipe/piperesult-ok pm-ok)
+                       (not (pipe/piperesult-ok pm-admit-cl))
+                       (not (pipe/piperesult-ok pm-disp-cl)))
+                  "Neon H4: DoH read permit admit and dispatch reject CLOSING ResolveRecord" ok))
+         ;; Codex H3 / Neon H3 / Opus L1: S4 requires ticket for DNS name, rejects ifc=0 / 127/8, reserves tuple!
+         (pu-dns (must-parse-url "udp://app.svc.lan:5000"))
+         (rt-ok (pipe/make-routechoice 1 1 (prof/os-net-ipv4-bytes 10 0 0 20)
+                                       (prof/os-net-ipv4-bytes 10 0 0 2) (prof/os-net-ipv4-bytes 10 0 0 20) 2))
+         (rt-ifc0 (pipe/make-routechoice 0 1 (prof/os-net-ipv4-bytes 10 0 0 20) ""
+                                         (prof/os-net-ipv4-bytes 10 0 0 20) 2))
+         (rt-127 (pipe/make-routechoice 1 1 (prof/os-net-ipv4-bytes 127 0 0 1)
+                                        (prof/os-net-ipv4-bytes 10 0 0 2) (prof/os-net-ipv4-bytes 127 0 0 1) 1))
+         (tkt-ok (pipe/make-dnssourceticket 1 1 1 1))
+         (s4-notkt (pipe/net-s4-commit p1 oid rt-ok nil pu-dns h hgen t))
+         (s4-ifc0 (pipe/net-s4-commit p1 oid rt-ifc0 tkt-ok pu-dns h hgen t))
+         (s4-127 (pipe/net-s4-commit p1 oid rt-127 tkt-ok pu-dns h hgen t))
+         (s4-good (pipe/net-s4-commit p1 oid rt-ok tkt-ok pu-dns h hgen t))
+         (tup-after (ifc/tupletable-total-count (get (pipe/netpipestate-tuple-tables (pipe/piperesult-pipe s4-good)) 1)))
+         (ok (chk (and (not (pipe/piperesult-ok s4-notkt)) (equal (pipe/piperesult-code s4-notkt) "ERR_STATE")
+                       (not (pipe/piperesult-ok s4-ifc0))
+                       (not (pipe/piperesult-ok s4-127))
+                       (pipe/piperesult-ok s4-good) (fx= tup-after 1))
+                  "Codex H3 / Neon H3 / Opus L1: S4 requires DNS ticket, rejects ifc=0/127, reserves UDP tuple" ok))
+         ;; Opus M2 / Neon H1: S8 H-TX accumulates payload-claimed; S9 M3 preserves it!
+         (cid-g (pipe/piperesult-conn-id s4-good))
+         (r-u1 (pipe/net-s8-tx-reserve (pipe/piperesult-pipe s4-good) cid-g nil "0123456789"))
+         (r-u2 (pipe/net-s8-tx-reserve (pipe/piperesult-pipe r-u1) cid-g nil "abc"))
+         (c-u1 (pipe/net-s8-htx-claim (pipe/piperesult-pipe r-u2) cid-g (pipe/piperesult-ticket-id r-u1)))
+         (c-u2 (pipe/net-s8-htx-claim (pipe/piperesult-pipe c-u1) cid-g (pipe/piperesult-ticket-id r-u2)))
+         (op-u2 (get (cs/netbrokerstate-ops (pipe/netpipestate-broker (pipe/piperesult-pipe c-u2))) oid))
+         (m3-g (pipe/net-s9-complete-m3 (pipe/piperesult-pipe c-u2) h hgen cid-g nil))
+         (ok (chk (and (fx= (cs/oprecord-payload-claimed op-u2) 13)
+                       (fx= (abi/netoutcome-payload-claimed (pipe/piperesult-outcome m3-g)) 13))
+                  "Opus M2 / Neon H1: S8 H-TX accumulates payload-claimed and S9 M3 preserves it" ok))
+         ;; Neon M1 / Opus L3: mixed-case duplicate Location headers rejected with ERR_NET_PROTO!
+         (ph (boot-t2h-redir))
+         (bc (mk-caller (prof/DOM-ALIEN-BROWSER) 1))
+         (bsid (find-slot (pipe/netpipestate-broker ph) (prof/DOM-ALIEN-BROWSER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (bcr (core/net-request (pipe/netpipestate-broker ph) bc bsid "https://a.example/x" "GET" nil "" 2))
+         (bh (abi/netoutcome-handle (cs/netcallresult-outcome bcr)))
+         (bhg (abi/netoutcome-handle-gen (cs/netcallresult-outcome bcr)))
+         (boid (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles (cs/netcallresult-state bcr)) bh)))
+         (ph1 (pipe/net-redirect-init (pipe/net-pipe-with-broker ph (cs/netcallresult-state bcr)) boid
+                                      "https://a.example/x" "GET" nil "" 2))
+         (rt-a (pipe/make-routechoice 0 1 (prof/os-net-ipv4-bytes 93 184 216 10) ""
+                                      (prof/os-net-ipv4-bytes 93 184 216 10) 3))
+         (s4b (pipe/net-s4-commit ph1 boid rt-a nil (must-parse-url "https://a.example/x") bh bhg nil))
+         (hdup (abi/make-netresponsehead 302 (list (cons "Location" "https://a.example/1")
+                                                   (cons "LOCATION" "https://b.example/2")) 0))
+         (ev-dup (pipe/net-redirect-evaluate (pipe/piperesult-pipe s4b) boid bh bhg (pipe/piperesult-conn-id s4b) hdup 0))
+         (hup (abi/make-netresponsehead 302 (list (cons "LOCATION" "https://b.example/2")) 0))
+         (ev-up (pipe/net-redirect-evaluate (pipe/piperesult-pipe s4b) boid bh bhg (pipe/piperesult-conn-id s4b) hup 0))
+         (ok (chk (and (not (pipe/piperesult-ok ev-dup))
+                       (equal (pipe/piperesult-code ev-dup) "ERR_NET_PROTO")
+                       (pipe/piperesult-ok ev-up)
+                       (equal (pipe/piperesult-code ev-up) "follow_cross_origin"))
+                  "Neon M1 / Opus L3: case-insensitive Location matching catches mixed-case duplicates" ok)))
+    ok))
+
+;; Helper: run n T1 open+close cycles advancing clock by 3 s each (Codex N-H1 regression).
+(def- t1-open-close-cycles ((st cs/NetBrokerState) (t1 t1mod/T1State) (caller cs/NetCaller)
+                            (sid i64) (now-ms i64) (left i64)) -> (pair bool (pair cs/NetBrokerState t1mod/T1State))
+  (if (fx<= left 0)
+    (cons t (cons st t1))
+    (let* ((st0 (cs/net-broker-with-now st now-ms))
+           (o (t1mod/net-t1-open st0 t1 caller sid "udp://collector.lan:9000")))
+      (if (not (res-ok-p (abi/netoutcome-res (t1mod/t1callresult-outcome o))))
+        (cons nil (cons (t1mod/t1callresult-broker o) (t1mod/t1callresult-t1 o)))
+        (let* ((h (abi/netoutcome-handle (t1mod/t1callresult-outcome o)))
+               (hg (abi/netoutcome-handle-gen (t1mod/t1callresult-outcome o)))
+               (cl (t1mod/net-t1-close (t1mod/t1callresult-broker o) (t1mod/t1callresult-t1 o) caller h hg)))
+          (t1-open-close-cycles (t1mod/t1callresult-broker cl) (t1mod/t1callresult-t1 cl)
+                                caller sid (fx+ now-ms 3000) (fx- left 1)))))))
+
+;; Helper: run n native UDP S4 + pipe-retire-conn cycles 5 s apart (Opus H1 regression).
+(def- native-s4-retire-cycles ((p pipe/NetPipeState) (caller cs/NetCaller) (sid i64)
+                               (now-ms i64) (left i64)) -> (pair bool pipe/NetPipeState)
+  (if (fx<= left 0)
+    (cons t p)
+    (let* ((st0 (cs/net-broker-with-now (pipe/netpipestate-broker p) now-ms))
+           (cr (core/net-open st0 caller sid "udp://pinned.svc.lan:5000"))
+           (h (abi/netoutcome-handle (cs/netcallresult-outcome cr)))
+           (hg (abi/netoutcome-handle-gen (cs/netcallresult-outcome cr)))
+           (st1 (cs/netcallresult-state cr))
+           (oid (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles st1) h)))
+           (p1 (pipe/net-pipe-with-broker p st1))
+           (rt (pipe/make-routechoice 1 1 (prof/os-net-ipv4-bytes 10 0 0 20)
+                                      (prof/os-net-ipv4-bytes 10 0 0 2)
+                                      (prof/os-net-ipv4-bytes 10 0 0 20) 2))
+           (s4 (pipe/net-s4-commit p1 oid rt nil (must-parse-url "udp://pinned.svc.lan:5000") h hg t)))
+      (if (not (pipe/piperesult-ok s4))
+        (cons nil (pipe/piperesult-pipe s4))
+        (let* ((cid (pipe/piperesult-conn-id s4))
+               (cl (core/net-close (pipe/netpipestate-broker (pipe/piperesult-pipe s4)) caller h hg))
+               (p2 (pipe/net-pipe-retire-conn
+                     (pipe/net-pipe-with-broker (pipe/piperesult-pipe s4) (cs/netcallresult-state cl)) cid)))
+          (native-s4-retire-cycles p2 caller sid (fx+ now-ms 5000) (fx- left 1)))))))
+
+;; Test Group 13: CR2 regressions (T1 260 cycles, S4/DNS 70 tuple cycles, redirect progress,
+;; idle T1 close merge fail, native forged ifc=0 ticket, UDP claim with DoH phase, link-down reason).
+(def- test-cr2-regressions () -> bool !io
+  (let* ((ok t)
+         ;; 1. Codex N-H1: 260 T1 open/close cycles succeed without leaking conns or ops (cap 256).
+         (st-t1 (boot-t1))
+         (c-cnt (mk-caller (prof/DOM-COUNTER) 1))
+         (csid (find-slot st-t1 (prof/DOM-COUNTER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (link (l2/make-linkfacts-virtio 1 1 t (l2/l2l3-mac-bytes 2 0 0 0 0 1)
+                                         (prof/os-net-ipv4-bytes 192 168 1 20) 24 1500))
+         (t1-0 (t1mod/net-t1-state-new 1 link 1000 50))
+         (cyc (t1-open-close-cycles st-t1 t1-0 c-cnt csid 1000 260))
+         (st-cyc (car (cdr cyc)))
+         (ok (chk (and (car cyc) (fx= (cs/netbrokerstate-total-conns st-cyc) 0)
+                       (fx= (cs/netbrokerstate-total-ops st-cyc) 0))
+                  "Codex N-H1: 260 T1 open/close cycles retire conns & ops with zero leak" ok))
+         ;; 2. Opus H1: 70 native UDP S4 + net-pipe-retire-conn cycles retire tuples cleanly (past 64 cap).
+         (pn (boot-t2-native))
+         (nsid (find-slot (pipe/netpipestate-broker pn) (prof/DOM-COUNTER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (ncyc (native-s4-retire-cycles pn c-cnt nsid 1000 70))
+         (ok (chk (car ncyc)
+                  "Opus H1: 70 native UDP S4 + net-pipe-retire-conn cycles retire tuple tokens cleanly" ok))
+         ;; 3. Opus M2 / Codex N-M1: redirect hop 2 S4 preserves hop 1 payload-claimed (5 -> 5).
+         (pr (boot-t2h-redir))
+         (cbr (mk-caller (prof/DOM-ALIEN-BROWSER) 1))
+         (bsid (find-slot (pipe/netpipestate-broker pr) (prof/DOM-ALIEN-BROWSER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (rq (core/net-request (pipe/netpipestate-broker pr) cbr bsid "https://a.example/p" "POST" nil "12345" 2))
+         (rh (abi/netoutcome-handle (cs/netcallresult-outcome rq)))
+         (rhg (abi/netoutcome-handle-gen (cs/netcallresult-outcome rq)))
+         (rst1 (cs/netcallresult-state rq))
+         (roid (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles rst1) rh)))
+         (pr1 (pipe/net-redirect-init (pipe/net-pipe-with-broker pr rst1) roid
+                                      "https://a.example/p" "POST" nil "12345" 2))
+         (rt-a (pipe/make-routechoice 0 1 (prof/os-net-ipv4-bytes 93 184 216 10) ""
+                                      (prof/os-net-ipv4-bytes 93 184 216 10) 3))
+         (s4a (pipe/net-s4-commit pr1 roid rt-a nil (must-parse-url "https://a.example/p") rh rhg nil))
+         (c1 (pipe/piperesult-conn-id s4a))
+         (s6a (pipe/net-s6-session-ready
+                (pipe/piperesult-pipe (pipe/net-s5-hdial-claim (pipe/piperesult-pipe s4a) c1))
+                c1 rh rhg 13 1 1 1 1 1 0 1))
+         (rsv (pipe/net-s8-tx-reserve (pipe/piperesult-pipe s6a) c1 nil "12345"))
+         (clm (pipe/net-s8-htx-claim (pipe/piperesult-pipe rsv) c1 (pipe/piperesult-ticket-id rsv)))
+         (h307 (abi/make-netresponsehead 307 (list (cons "location" "https://a.example/p2")) 0))
+         (ev (pipe/net-redirect-evaluate (pipe/piperesult-pipe clm) roid rh rhg c1 h307 0))
+         (s4b (pipe/net-s4-commit (pipe/piperesult-pipe ev) roid rt-a nil
+                                  (must-parse-url "https://a.example/p2") rh rhg nil))
+         (ok (chk (and (pipe/piperesult-ok s4b)
+                       (fx= (cs/oprecord-payload-claimed
+                              (get (cs/netbrokerstate-ops (pipe/netpipestate-broker (pipe/piperesult-pipe s4b))) roid))
+                            5))
+                  "Opus M2 / Codex N-M1: redirect hop 2 S4 preserves cumulative payload-claimed=5" ok))
+         ;; 4. Neon L1 & Codex N-L1: forged ifc=0 ticket rejected on native; UDP claim with DoH phase ERR_ARG.
+         (ok (chk (not (pipe/net-source-ticket-valid-p (pipe/netpipestate-broker pn)
+                                                       (pipe/make-dnssourceticket 1 1 0 1)))
+                  "Neon L1: host-style ifc=0 source ticket rejected on native backend" ok))
+         (cr-d (core/net-open (pipe/netpipestate-broker pn) c-cnt nsid "udp://app.svc.lan:5000"))
+         (dh (abi/netoutcome-handle (cs/netcallresult-outcome cr-d)))
+         (dst1 (cs/netcallresult-state cr-d))
+         (doid (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles dst1) dh)))
+         (s1d (pipe/net-s1-name-gate (pipe/net-pipe-with-broker pn dst1) doid "udp://app.svc.lan:5000"))
+         (bad-udp (pipe/net-hdns-claim (pipe/piperesult-pipe s1d) (pipe/piperesult-res-id s1d)
+                                       (pipe/DNS-PHASE-DOH-CONNECT) t "udp://app.svc.lan:5000" (list 50001)))
+         (ok (chk (and (not (pipe/piperesult-ok bad-udp))
+                       (equal (pipe/piperesult-code bad-udp) "ERR_ARG"))
+                  "Codex N-L1: UDP H-DNS claim with DoH phase rejected with ERR_ARG" ok))
+         ;; 5. Neon M1: idle T1 close with failing provenance merge returns quarantined, NOT NetOk!
+         (o-mf (t1mod/net-t1-open st-t1 t1-0 c-cnt csid "udp://collector.lan:9000"))
+         (st-mf0 (t1mod/t1callresult-broker o-mf))
+         (h-mf (abi/netoutcome-handle (t1mod/t1callresult-outcome o-mf)))
+         (hg-mf (abi/netoutcome-handle-gen (t1mod/t1callresult-outcome o-mf)))
+         (oid-mf (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles st-mf0) h-mf)))
+         (op-mf (get (cs/netbrokerstate-ops st-mf0) oid-mf))
+         (op-bad (cs/net-op-with-deps-ing op-mf (cs/DEP-PEER) 99 0 63))
+         (st-mf1 (cs/net-broker-with-ops-handles
+                   st-mf0 (put (cs/netbrokerstate-ops st-mf0) oid-mf op-bad)
+                   (cs/netbrokerstate-handles st-mf0) (cs/netbrokerstate-staged st-mf0)
+                   (cs/netbrokerstate-next-rec-id st-mf0) (cs/netbrokerstate-next-handle-id st-mf0)
+                   (cs/netbrokerstate-next-gen st-mf0) (cs/netbrokerstate-total-ops st-mf0)))
+         (cl-mf (t1mod/net-t1-close st-mf1 (t1mod/t1callresult-t1 o-mf) c-cnt h-mf hg-mf))
+         (ok (chk (and (not (res-ok-p (abi/netoutcome-res (t1mod/t1callresult-outcome cl-mf))))
+                       (equal (abi/netoutcome-code (t1mod/t1callresult-outcome cl-mf)) "quarantined"))
+                  "Neon M1: idle T1 close merge failure returns quarantined, never NetOk" ok)))
+    ok))
+
+;; Test Group 14: deep audit regressions (negative tuple drain-bound, missing ifc publish-up,
+;; DNS TTL overflow cap, H-DNS host mismatch, T1 open-fail conn/ledger rollback, UP ifc selection).
+(def- test-audit-regressions () -> bool !io
+  (let* ((ok t)
+         ;; 1. Negative and huge positive drain-bound-ms must be rejected with ERR_ARG so 2s hold cannot be bypassed.
+         (tbl0 (ifc/net-tuple-table-new 1))
+         (neg-ta (ifc/net-tuple-reserve tbl0 1 6 1 "192.168.1.20" "192.168.1.50" 53 nil 1 1 -5000 (list 50001) 1000))
+         (big-ta (ifc/net-tuple-reserve tbl0 1 6 1 "192.168.1.20" "192.168.1.50" 53 nil 1 1
+                                        1152921504606845975 (list 50001) 1000))
+         (ok (chk (and (not (ifc/tupleallocresult-ok neg-ta))
+                       (equal (ifc/tupleallocresult-code neg-ta) "ERR_ARG")
+                       (not (ifc/tupleallocresult-ok big-ta))
+                       (equal (ifc/tupleallocresult-code big-ta) "ERR_ARG"))
+                  "net-tuple-reserve rejects negative and >60s drain-bound-ms with ERR_ARG" ok))
+         ;; 2. net-ifc-publish-up with missing ifc-id and ticket-epoch=-1 fails closed with ERR_STATE (no crash).
+         (pn (boot-t2-native))
+         (st-pn (pipe/netpipestate-broker pn))
+         (bad-ifc (ifc/make-ifclifecycle 99 (ifc/IFC-FSM-STARTING) (ifc/IFC-CAUSE-FAULT) 1 -1
+                                         0 0 0 0 0 nil t t nil 0))
+         (pub-miss (ifc/net-ifc-publish-up st-pn bad-ifc tbl0 1 nil))
+         (ok (chk (and (not (ifc/ifcfsmresult-ok pub-miss))
+                       (equal (ifc/ifcfsmresult-code pub-miss) "ERR_STATE"))
+                  "net-ifc-publish-up fails closed on missing ifc-id with ticket-epoch=-1" ok))
+         ;; 3. Huge ttl-sec whose *1000 wraps negative in 61-bit fixnum (ceil(2^60/1000)) still caps cleanly to 300,000 ms.
+         (tkt1 (pipe/make-dnssourceticket 1 1 1 1))
+         (pc-big (pipe/net-dns-cache-put pn 6 1 1 1 1 "bigttl.lan" 1
+                                         (list (prof/os-net-ipv4-bytes 192 168 1 50))
+                                         1152921504606847 tkt1))
+         (ck-big (pipe/net-dns-cache-get pc-big 1 1 1 6 1 "bigttl.lan" 1))
+         (ce-big (cdr ck-big))
+         (ok (chk (if (null ce-big)
+                    nil
+                    (fx= (pipe/dnscacheentry-expires-ms ce-big)
+                         (fx+ (cs/netbrokerstate-now-ms st-pn) (pipe/DNS-CACHE-MAX-TTL-MS))))
+                  "net-dns-cache-put caps huge ttl-sec to 300,000 ms without 61-bit wraparound" ok))
+         ;; 4. net-hdns-claim rejects mismatched url-str host vs ResolveRecord.question.
+         (c-cnt (mk-caller (prof/DOM-COUNTER) 1))
+         (nsid (find-slot st-pn (prof/DOM-COUNTER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (cr-d (core/net-open st-pn c-cnt nsid "udp://app.svc.lan:5000"))
+         (dh (abi/netoutcome-handle (cs/netcallresult-outcome cr-d)))
+         (dst1 (cs/netcallresult-state cr-d))
+         (doid (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles dst1) dh)))
+         (s1d (pipe/net-s1-name-gate (pipe/net-pipe-with-broker pn dst1) doid "udp://app.svc.lan:5000"))
+         (mis-hdns (pipe/net-hdns-claim (pipe/piperesult-pipe s1d) (pipe/piperesult-res-id s1d)
+                                        (pipe/DNS-PHASE-UDP-ATTEMPT) t "udp://other.svc.lan:5000" (list 50002)))
+         (ok (chk (and (not (pipe/piperesult-ok mis-hdns))
+                       (equal (pipe/piperesult-code mis-hdns) "ERR_ARG"))
+                  "net-hdns-claim rejects mismatched url-str host vs ResolveRecord.question" ok))
+         ;; 5. T1 net-t1-open retires pre-admitted ConnRecord when all 4 T1 slots are in hold (zero conn leak).
+         (st-t1 (boot-t1))
+         (csid (find-slot st-t1 (prof/DOM-COUNTER) (cs/NET-CAP-KIND-ENDPOINT)))
+         (link (l2/make-linkfacts-virtio 1 1 t (l2/l2l3-mac-bytes 2 0 0 0 0 1)
+                                         (prof/os-net-ipv4-bytes 192 168 1 20) 24 1500))
+         (t1-0 (t1mod/net-t1-state-new 1 link 1000 50))
+         (busy-eps (put (put (put (put (map)
+                                       0 (t1mod/make-t1endpointslot 0 nil 0 0 0 0 0 0 0 9000 0 50 nil))
+                                  1 (t1mod/make-t1endpointslot 1 nil 0 0 0 0 0 0 0 9000 0 50 nil))
+                             2 (t1mod/make-t1endpointslot 2 nil 0 0 0 0 0 0 0 9000 0 50 nil))
+                        3 (t1mod/make-t1endpointslot 3 nil 0 0 0 0 0 0 0 9000 0 50 nil)))
+         (t1-busy (t1mod/make-t1state 1 link (t1mod/t1state-clock t1-0) (t1mod/t1state-arp t1-0)
+                                      (t1mod/t1state-icmp-rate t1-0) (t1mod/t1state-tx-free-credits t1-0)
+                                      busy-eps (t1mod/t1state-rx-hold t1-0) (t1mod/t1state-next-ip-id t1-0)))
+         (o5 (t1mod/net-t1-open st-t1 t1-busy c-cnt csid "udp://collector.lan:9000"))
+         (st-o5 (t1mod/t1callresult-broker o5))
+         (ok (chk (and (equal (abi/netoutcome-code (t1mod/t1callresult-outcome o5)) "ERR_LIMIT")
+                       (fx= (cs/netbrokerstate-total-conns st-o5) 0))
+                  "net-t1-open retires pre-admitted ConnRecord on busy-slots ERR_LIMIT (zero leak)" ok))
+         ;; 6. A fault fence on the single native interface (ifc_up = 0, epoch bumped) must make the next S1 resolve
+         ;;    fail closed at H-DNS (ifc_reset) instead of binding to pseudo-interface 0 and claiming a tuple there.
+         (pf (boot-t2-native))
+         (c6 (core/net-open (pipe/netpipestate-broker pf) c-cnt
+                            (find-slot (pipe/netpipestate-broker pf) (prof/DOM-COUNTER) (cs/NET-CAP-KIND-ENDPOINT))
+                            "udp://app.svc.lan:5000"))
+         (st6 (cs/netcallresult-state c6))
+         (oid6 (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles st6)
+                                             (abi/netoutcome-handle (cs/netcallresult-outcome c6)))))
+         (fence6 (ifc/net-ifc-on-fault st6 (ifc/net-ifc-lifecycle-new 1 1 nil) (ifc/net-tuple-table-new 1)))
+         (s1f (pipe/net-s1-name-gate (pipe/net-pipe-with-broker pf (ifc/ifcfsmresult-broker fence6)) oid6
+                                     "udp://app.svc.lan:5000"))
+         (hdf (pipe/net-hdns-claim (pipe/piperesult-pipe s1f) (pipe/piperesult-res-id s1f)
+                                   (pipe/DNS-PHASE-UDP-ATTEMPT) t "udp://app.svc.lan:5000" (list 50020)))
+         (ok (chk (and (ifc/ifcfsmresult-ok fence6) (not (pipe/piperesult-ok hdf))
+                       (equal (pipe/piperesult-code hdf) "ifc_reset")
+                       (not (has (pipe/netpipestate-tuple-tables (pipe/piperesult-pipe hdf)) 0)))
+                  "H-DNS after the native interface fence fails closed with ifc_reset (no pseudo-ifc 0 tuple)" ok)))
+    ok))
+
+;; Entry point executing all Phase 2A adversarial test groups.
+(def xa-cli-main () -> i64 !io
+  (let* ((ok t)
+         (ok (and (test-dns-cache) ok))
+         (ok (and (test-dns-s1-hdns-rollover) ok))
+         (ok (and (test-s3-route-and-races) ok))
+         (ok (and (test-s4-to-s9-pipeline) ok))
+         (ok (and (test-net-send-atomic-merge) ok))
+         (ok (and (test-redirects-k13) ok))
+         (ok (and (test-t1-udp-transaction) ok))
+         (ok (and (test-tuple-retirement) ok))
+         (ok (and (test-ifc-fsm-and-net-step) ok))
+         (ok (and (test-t1-cr1-regressions) ok))
+         (ok (and (test-ifc-cr1-regressions) ok))
+         (ok (and (test-pipe-cr1-regressions) ok))
+         (ok (and (test-cr2-regressions) ok))
+         (ok (and (test-audit-regressions) ok)))
+    (if ok
+      (progn (print "[PASS] aliennet-pipe: all Phase 2A adversarial tests passed (14 groups)") 0)
+      (progn (print-err "[FAIL] aliennet-pipe: one or more tests failed") 1))))

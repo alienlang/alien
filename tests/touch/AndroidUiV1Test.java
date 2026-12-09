@@ -16,7 +16,7 @@ public final class AndroidUiV1Test {
 
     private static void testHttpsUrlVectors() {
         String[] urls = {
-            "https://yariv.github.io/alien/alienpic/",
+            "https://alienlang.github.io/alien/alienpic/",
             "https://example.com/@zorp/post?ref=AlienPic#top",
             "https://example.com?q=a/b",
             "https://example.com#frag/x",
@@ -45,7 +45,7 @@ public final class AndroidUiV1Test {
     private static void testJsonServiceVectors() {
         AlienNativeRegistries.ServiceArgs a = new AlienNativeRegistries.ServiceArgs();
         check(AlienNativeRegistries.validateServiceJson("native.share",
-            "{\"title\":\"AlienPic\",\"text\":\"Europa\",\"url\":\"https://yariv.github.io/alien/alienpic/\"}", a)
+            "{\"title\":\"AlienPic\",\"text\":\"Europa\",\"url\":\"https://alienlang.github.io/alien/alienpic/\"}", a)
             == AmProtocol.AM_OK && "AlienPic".equals(a.title) && "Europa".equals(a.text),
             "valid_share_all_fields");
         check(AlienNativeRegistries.validateServiceJson("native.share",

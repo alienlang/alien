@@ -243,6 +243,70 @@
 (def- kids-bomb () -> str
   (raw-doc (list "<< /Type /Catalog /Pages 2 0 R >>" "<< /Type /Pages /Kids 3 0 R /Count 1 >>" (cat "[" (rep "<< /Type /Pages /Kids 3 0 R >> " 5000) "]")) ""))
 
+;; A document whose /Annots array holds 2,000 shared link references to verify bounded annotation scanning.
+(def- many-annots-doc () -> str
+  (raw-doc (list "<< /Type /Catalog /Pages 2 0 R >>" "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots 4 0 R >>"
+                 (cat "[" (rep "5 0 R " 2000) "]")
+                 "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /A << /S /URI /URI (https://example.com) >> >>")
+           ""))
+
+;; A document whose /Annots array holds 128 shared references to a non-dictionary string to verify every entry is charged.
+(def- nondict-annots-doc () -> str
+  (raw-doc (list "<< /Type /Catalog /Pages 2 0 R >>" "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots 4 0 R >>"
+                 (cat "[" (rep "5 0 R " 128) "]")
+                 "(not-an-annot-dict)")
+           ""))
+
+;; Counts annotations read from page 0 under max-n limit.
+(def- annots-limit-check ((s str) (lim po/Limits) (max-n i64)) -> str
+  (match (rd/open-limited s lim)
+    ((r/Err e) e)
+    ((r/Ok d) (match (rd/pages d)
+                ((r/Err e) e)
+                ((r/Ok ps) (cat "OK " (str (length (rd/page-annots-limit d ps (at ps 0) max-n)))))))))
+
+;; Runs memoized page-annots-scan on page 0 and reports "<annots>/<used>".
+(def- annots-scan-check ((s str) (lim po/Limits) (max-n i64)) -> str
+  (match (rd/open-limited s lim)
+    ((r/Err e) e)
+    ((r/Ok d) (match (rd/pages d)
+                ((r/Err e) e)
+                ((r/Ok ps)
+                 (let ((sc (rd/page-annots-scan d ps (at ps 0) max-n (rd/annotscan-empty))))
+                   (cat "OK " (str (length (rd/annotscan-annots sc))) "/" (str (rd/annotscan-used sc)))))))))
+
+;; A single-page document with 80 direct non-link widgets followed by 16 direct URI links.
+(def- mixed-annots-doc () -> str
+  (raw-doc (list "<< /Type /Catalog /Pages 2 0 R >>" "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots 4 0 R >>"
+                 (cat "[" (rep "<< /Type /Annot /Subtype /Widget >> " 80)
+                      (rep "<< /Type /Annot /Subtype /Link /A << /S /URI /URI (https://example.com/ok) >> >> " 16) "]"))
+           ""))
+
+;; Distinct junk dictionary pairs "/K<i> 0" for i in [i, n).
+(def- junk-pairs ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc) (junk-pairs (fx+ i 1) n (cons (cat "/K" (str i) " 0") acc))))
+
+;; A single-page document whose 4,096 direct annotations share one 4,096-pair action dictionary (5 0 R).
+(def- shared-action-doc () -> str
+  (raw-doc (list "<< /Type /Catalog /Pages 2 0 R >>" "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Annots 4 0 R >>"
+                 (cat "[" (rep "<< /A 5 0 R >> " 4096) "]")
+                 (cat "<< " (string-join (junk-pairs 0 4096 nil) " ") " /URI () >>"))
+           ""))
+
+;; Runs memoized page-link-uris-scan on page 0 and reports "<links>/<visited>".
+(def- links-scan-check ((s str) (lim po/Limits) (max-v i64) (max-l i64)) -> str
+  (match (rd/open-limited s lim)
+    ((r/Err e) e)
+    ((r/Ok d) (match (rd/pages d)
+                ((r/Err e) e)
+                ((r/Ok ps)
+                 (let ((sc (rd/page-link-uris-scan d (at ps 0) max-v max-l (rd/linkuriscan-empty))))
+                   (cat "OK " (str (length (rd/linkuriscan-uris sc))) "/" (str (rd/linkuriscan-used sc)))))))))
+
 ;; A FlateDecode stream with absurd predictor parameters.
 (def- bad-predictor () -> str
   (doc-with-content (stm "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 99999999999 /Colors 16 >>" (pf/flate-encode "BT ET" 6))))
@@ -497,7 +561,34 @@
           (check "truncated dictionary" "pdf: unterminated" (lambda () -> str (match (po/parse-object "<< /A [1 2") ((r/Ok _) "OK") ((r/Err e) e))) b)
           (check "missing header" "pdf: missing %PDF header" (lambda () -> str (full-read "not a pdf at all" lim)) b)
           (check "encrypted trailer" "pdf: encrypted documents are not supported"
-                 (lambda () -> str (full-read (raw-doc (list "<< /Type /Catalog /Pages 2 0 R >>" "<< /Type /Pages /Kids [] /Count 0 >>") "/Encrypt << /Filter /Standard >>") lim)) b))))
+                 (lambda () -> str (full-read (raw-doc (list "<< /Type /Catalog /Pages 2 0 R >>" "<< /Type /Pages /Kids [] /Count 0 >>") "/Encrypt << /Filter /Standard >>") lim)) b)
+          (check "bounded page-annots-limit caps 2000 shared refs" "OK 64"
+                 (lambda () -> str (annots-limit-check (many-annots-doc) lim 64)) b)
+          (check "memoized page-annots-scan deduplicates shared refs and charges all visited entries" "OK 1/64"
+                 (lambda () -> str (annots-scan-check (many-annots-doc) lim 64)) b)
+          (check "memoized page-annots-scan charges non-dict entries against budget" "OK 0/64"
+                 (lambda () -> str (annots-scan-check (nondict-annots-doc) lim 64)) b)
+          (check "split page-links-scan preserves all links past non-link widgets" "OK 16/96"
+                 (lambda () -> str (links-scan-check (mixed-annots-doc) lim 4096 256)) b)
+          (check "split page-links-scan stops cleanly at link budget" "OK 8/88"
+                 (lambda () -> str (links-scan-check (mixed-annots-doc) lim 4096 8)) b)
+          (check "split page-links-scan reads a shared action dictionary once" "OK 0/4096"
+                 (lambda () -> str (links-scan-check (shared-action-doc) lim 32768 256)) b)
+          (check "oversized array rejected by container element cap" "pdf: container exceeds element limit"
+                 (lambda () -> str
+                   (let ((arr (cat "[" (rep "0 " 5000) "]")))
+                     (bind ((o po/Obj) (_p i64)) (po/parse-value arr 0 (len arr) 0 (po/limits-with-max-objects lim 4096))
+                       (match o ((po/PErr m) m) (_ "OK"))))) b)
+          (check "oversized nested arrays share container element cap" "pdf: container exceeds element limit"
+                 (lambda () -> str
+                   (let* ((row (cat "[" (rep "0 " 50) "] ")) (arr (cat "[" (rep row 100) "]")))
+                     (bind ((o po/Obj) (_p i64)) (po/parse-value arr 0 (len arr) 0 (po/limits-with-max-objects lim 4096))
+                       (match o ((po/PErr m) m) (_ "OK"))))) b)
+          (check "oversized dictionary rejected by container element cap" "pdf: container exceeds element limit"
+                 (lambda () -> str
+                   (let ((dstr (cat "<<" (rep "/K 0 " 5000) ">>")))
+                     (bind ((o po/Obj) (_p i64)) (po/parse-value dstr 0 (len dstr) 0 (po/limits-with-max-objects lim 4096))
+                       (match o ((po/PErr m) m) (_ "OK"))))) b))))
 
 ;; ---------------------------------------------------------------------------
 ;; Writer output cap and truncation sweep

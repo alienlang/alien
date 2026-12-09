@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 87 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 89 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -218,7 +218,7 @@ pub fn xa_vlu_tmap_names_loop(ks: Val, tmap: Val, acc: Val) -> Val {
         let nm = head(ks);
         let v = tmap.get(nm);
         xa_vlu_tmap_names_loop(tail(ks), tmap, if al_truthy(&(xa_vecn_len_var_p(v))) {
-            xa_avl_put(xa_gtyp_uv_key(nth(1, v)), nm, acc)
+            xa_avl_put(xa_gtyp_uv_key(nth(1, v)), xa_gtyp_lr_plain(nm), acc)
         } else {
             acc
         })
@@ -1122,7 +1122,7 @@ pub fn xa_vlu_apply_vn(hn: Val, ft0: Val, args_orig: Val, arg_vals: Val, env: Va
     if al_truthy(&(nth(3, ap))) {
         xa_gtyp_call_fn_type(hn, ft0, nth(0, ap), nth(1, ap), env, state, nth(2, ap))
     } else {
-        let dyn1 = xa_gtyp_chk_apply_claims(tail(arg_vals), rem_orig, nth(1, ft0), env, state, nth(2, ap));
+        let dyn1 = xa_gtyp_chk_apply_claims(hn, tail(arg_vals), rem_orig, nth(1, ft0), env, state, nth(2, ap));
         let npre = (if pairp(tail(arg_vals)) { (xa_list_len(tail(arg_vals)) - 1) } else { 0 });
         let av = xa_vlu_apply_unk_tail(nth(0, ap), npre, head(dyn1), None);
         let r = xa_gtyp_call_fn_type(hn, ft0, av, nth(1, ap), env, state, dyn1);
@@ -1616,14 +1616,47 @@ pub fn xa_vlu_eval_slice(hn: Val, argc: Val, args_orig: Val, arg_vals: Val, env:
     }
 }
 
-/// Dispatches the six Wave-T21 length-aware vector builtins in the generic checker.
+/// Dispatches the six Wave-T21 length-aware vector builtins in the generic checker. A `vecp`-refined type parameter
+/// operand (`("tp" a "vec")`, `xa-vlu-tp-operands`) holds elements nothing types here: one whose instance owes a
+/// negative effect obligation is refused as an element read of it is (`xa-vlu-tp-neg-chk`), and under
+/// `--strict-types` the result stays an opaque vector derived from the parameter, as `vec-set` keeps it, rather than a
+/// bare `vec`.
 pub fn xa_vlu_eval_bi(hn: Val, argc: Val, args_orig: Val, arg_vals: Val, env: Val, state: Val, dyn_: Val) -> Val {
-    if ((hn == "vec-append") && (argc == 2)) {
-        xa_vlu_eval_append(arg_vals, state, dyn_)
-    } else if ((hn == "vec-push") && (argc == 2)) {
-        xa_vlu_eval_push(args_orig, arg_vals, state, dyn_)
+    let tps = xa_vlu_tp_operands(hn, argc, arg_vals, head(dyn_));
+    let _ng = xa_vlu_tp_neg_chk(hn, tps, state, dyn_);
+    let res = (if ((hn == "vec-append") && (argc == 2)) { xa_vlu_eval_append(arg_vals, state, dyn_) } else { (if ((hn == "vec-push") && (argc == 2)) { xa_vlu_eval_push(args_orig, arg_vals, state, dyn_) } else { xa_vlu_eval_slice(hn, argc, args_orig, arg_vals, env, state, dyn_) }) });
+    if (pairp(tps) && al_truthy(&(state[10])) && (!(head(res) == "__err__"))) {
+        cons(xa_gtyp_tp_derived(head(tps), "#vx", "vec"), tail(res))
     } else {
-        xa_vlu_eval_slice(hn, argc, args_orig, arg_vals, env, state, dyn_)
+        res
+    }
+}
+
+/// The `vecp`-refined type parameter operands (`("tp" a "vec")`) of vector builtin `hn`: its receiver, and the second
+/// vector of `vec-append`.
+pub fn xa_vlu_tp_operands(hn: Val, argc: Val, arg_vals: Val, subst: Val) -> Val {
+    let d0 = xa_gtyp_deref(nth(0, arg_vals), subst);
+    let d1 = if ((hn == "vec-append") && (argc == 2)) {
+        xa_gtyp_deref(nth(1, arg_vals), subst)
+    } else {
+        None
+    };
+    let r1 = (if al_truthy(&(xa_gtyp_vec_tp_p(d1))) { vec![d1] } else { None });
+    if al_truthy(&(xa_gtyp_vec_tp_p(d0))) {
+        cons(d0, r1)
+    } else {
+        r1
+    }
+}
+
+/// Refuses vector builtin `hn` copying the elements of a type parameter operand of `tps` whose instance owes a negative
+/// effect obligation (`xa-gtyp-vecref-neg-chk`); returns t otherwise.
+pub fn xa_vlu_tp_neg_chk(hn: Val, tps: Val, state: Val, dyn_: Val) -> Val {
+    if tps.is_none() {
+        true
+    } else {
+        let _r = xa_gtyp_vecref_neg_chk(hn, head(tps), None, state, cons(None, dyn_));
+        xa_vlu_tp_neg_chk(hn, tail(tps), state, dyn_)
     }
 }
 

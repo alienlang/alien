@@ -128,9 +128,9 @@
              ((res/Ok created) (ctl/redirect-to (cat "/posts/" (str (post-id created)))))))))))
 
   (:action api-posts ((ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors)
-    (match (post-paginate-after (app/mvcservices-repo s) 0 50)
+    (match (post-paginate-after-json (app/mvcservices-repo s) 0 50)
       ((res/Err e) (ctl/render-repo-err ctx e))
-      ((res/Ok ps) (ctl/render-json 200 (posts->json ps))))))
+      ((res/Ok body) (ctl/render-json 200 body)))))
 
 ;; Declarative REST + Bearer API routes.
 (rt/defroutes bench-routes ((s app/MvcServices)) (:effects !io !actors)

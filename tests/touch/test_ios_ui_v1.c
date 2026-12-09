@@ -10,6 +10,10 @@
  *      through AMUIKitMockRuntime: AM_VIEW_NATIVE, pinch/pan/double-tap/native-event,
  *      AM_EFF_NATIVE + effect-result round-trip, NATIVE_KIND swap DESTROY+CREATE, and
  *      existing iOS smoke regression cleanliness.
+ *   5. Dev-only AmDevTape on the iOS host: start/checkpoint, recording of committed
+ *      taps only, replay of the tape against edited AMBC, trap rollback to the exact
+ *      prior committed state, the 64-turn cap, and stop/restart (compiled out with
+ *      -DALIEN_TOUCH_RELEASE, which must link zero tape symbols).
  */
 #define _POSIX_C_SOURCE 200809L
 #include "AMUIKitMockRuntime.h"
@@ -32,7 +36,7 @@ static void need(bool ok, const char *msg) {
 
 static void test_https_url_vectors(void) {
     static const struct { const char *url; bool accept; } vecs[15] = {
-        { "https://yariv.github.io/alien/alienpic/", true },
+        { "https://alienlang.github.io/alien/alienpic/", true },
         { "https://example.com/@zorp/post?ref=AlienPic#top", true },
         { "https://example.com?q=a/b", true },
         { "https://example.com#frag/x", true },
@@ -61,7 +65,7 @@ static void test_https_url_vectors(void) {
 
 static void test_json_service_vectors(void) {
     AmNativeServiceArgs a;
-    const char *s1 = "{\"title\":\"AlienPic\",\"text\":\"Europa\",\"url\":\"https://yariv.github.io/alien/alienpic/\"}";
+    const char *s1 = "{\"title\":\"AlienPic\",\"text\":\"Europa\",\"url\":\"https://alienlang.github.io/alien/alienpic/\"}";
     need(am_validate_native_service_json("native.share", (const uint8_t *)s1, strlen(s1), &a) == AM_OK &&
          a.has_title && a.has_text && a.has_url, "valid_share_all_fields");
 
@@ -327,12 +331,221 @@ static void test_present_screen_id_zero(void) {
     puts("[PASS] iOS parse_present accepts screen_id=0 (protocol parity with core/Alien/Android)");
 }
 
+#ifndef ALIEN_TOUCH_RELEASE
+/* ========================================================================= */
+/* Dev-only AmDevTape record + replay + rollback on the iOS host             */
+/* ========================================================================= */
+
+/* Minimal AMBC writer: one I59 State, three functions, no strings. */
+typedef struct {
+    uint32_t code[3][24];
+    uint32_t n[3];
+    uint8_t consts[8 * 12];
+    uint32_t nconst;
+} TapeBc;
+
+static void tb_emit(TapeBc *b, int fn, uint32_t w) {
+    need(b->n[fn] < 24U, "tape AMBC function capacity");
+    b->code[fn][b->n[fn]++] = w;
+}
+
+static void tb_abc(TapeBc *b, int fn, uint8_t op, uint8_t a, uint8_t x, uint8_t y) {
+    tb_emit(b, fn, am_bc_enc_abc(op, a, x, y));
+}
+
+static void tb_imm(TapeBc *b, int fn, uint8_t r, int16_t v) {
+    tb_emit(b, fn, am_bc_enc_ad_s16(AM_OP_LOAD_IMM, r, v));
+}
+
+/* Counter app: a tap on handler 1 maps n to n + 1 (mode 1), 2n + 10 (mode 2)
+ * or traps dividing by zero (mode 3); view() is a single key-103 button. */
+static uint8_t *tape_counter_ambc(int mode, size_t *out_len) {
+    TapeBc b;
+    memset(&b, 0, sizeof(b));
+    tb_imm(&b, 0, 0, 0);
+    tb_abc(&b, 0, AM_OP_RET, 0, 0, 0);
+
+    tb_abc(&b, 1, AM_OP_STRUCT_GET, 2, 1, 1);
+    tb_imm(&b, 1, 3, 1);
+    tb_abc(&b, 1, AM_OP_CMP_EQ, 4, 2, 3);
+    tb_emit(&b, 1, am_bc_enc_ad_s16(AM_OP_JMP_IF_FALSE, 4, 0));
+    uint32_t jif = b.n[1] - 1U;
+    if (mode == 1) {
+        tb_imm(&b, 1, 5, 1);
+        tb_abc(&b, 1, AM_OP_ADD, 6, 0, 5);
+    } else if (mode == 2) {
+        tb_imm(&b, 1, 5, 2);
+        tb_abc(&b, 1, AM_OP_MUL, 6, 0, 5);
+        tb_imm(&b, 1, 5, 10);
+        tb_abc(&b, 1, AM_OP_ADD, 6, 6, 5);
+    } else {
+        tb_imm(&b, 1, 5, 1);
+        tb_imm(&b, 1, 7, 0);
+        tb_abc(&b, 1, AM_OP_DIV, 6, 5, 7);
+    }
+    tb_abc(&b, 1, AM_OP_LOAD_NIL, 7, 0, 0);
+    tb_abc(&b, 1, AM_OP_PRIM, 8, 6, AM_PRIM_CONS);
+    tb_abc(&b, 1, AM_OP_RET, 8, 0, 0);
+    b.code[1][jif] = am_bc_enc_ad_s16(AM_OP_JMP_IF_FALSE, 4, (int16_t)(b.n[1] - jif - 1U));
+    tb_abc(&b, 1, AM_OP_MOV, 6, 0, 0);
+    tb_abc(&b, 1, AM_OP_LOAD_NIL, 7, 0, 0);
+    tb_abc(&b, 1, AM_OP_PRIM, 8, 6, AM_PRIM_CONS);
+    tb_abc(&b, 1, AM_OP_RET, 8, 0, 0);
+
+    tb_imm(&b, 2, 20, AM_EV_TAP);
+    tb_imm(&b, 2, 21, 1);
+    tb_abc(&b, 2, AM_OP_PRIM, 22, 20, AM_PRIM_CONS);
+    tb_abc(&b, 2, AM_OP_MAKE_VEC, 13, 22, 1);
+    tb_imm(&b, 2, 10, AM_VIEW_BUTTON);
+    tb_imm(&b, 2, 11, 103);
+    tb_abc(&b, 2, AM_OP_LOAD_NIL, 12, 0, 0);
+    tb_abc(&b, 2, AM_OP_MAKE_VNODE, 14, 10, 4);
+    tb_abc(&b, 2, AM_OP_RET, 14, 0, 0);
+
+    static const uint16_t arity[3] = { 0, 2, 1 }, locals[3] = { 2, 16, 32 };
+    uint32_t words = b.n[0] + b.n[1] + b.n[2];
+    size_t len = 48U + 4U + 12U * 3U + 4U * words + 4U + sizeof(g_schema_i59) + 32U;
+    uint8_t *o = (uint8_t *)calloc(1, len);
+    need(o != NULL, "tape AMBC alloc");
+    am_wr_u32(o, AM_MAGIC_AMBC);
+    am_wr_u16(o + 4, 1);
+    am_wr_u32(o + 8, (uint32_t)len);
+    am_wr_u64(o + 16, am_schema_hash(g_schema_i59, sizeof(g_schema_i59)));
+    am_wr_u16(o + 32, 3);
+    am_wr_u16(o + 34, 0);
+    am_wr_u16(o + 36, 1);
+    am_wr_u16(o + 38, 2);
+    am_wr_u16(o + 40, AM_BC_ENTRY_ABSENT);
+    am_wr_u16(o + 42, AM_BC_ENTRY_ABSENT);
+    am_wr_u32(o + 44, words);
+    size_t p = 52; /* zero constants, then a zero-length string pool */
+    uint32_t pc = 0;
+    for (int i = 0; i < 3; ++i, p += 12) {
+        am_wr_u32(o + p, pc);
+        am_wr_u32(o + p + 4, pc + b.n[i]);
+        am_wr_u16(o + p + 8, arity[i]);
+        am_wr_u16(o + p + 10, locals[i]);
+        pc += b.n[i];
+    }
+    for (int i = 0; i < 3; ++i)
+        for (uint32_t k = 0; k < b.n[i]; ++k, p += 4) am_wr_u32(o + p, b.code[i][k]);
+    am_wr_u32(o + p, sizeof(g_schema_i59));
+    memcpy(o + p + 4, g_schema_i59, sizeof(g_schema_i59));
+    p += 4U + sizeof(g_schema_i59);
+    need(p + 32U == len, "tape AMBC layout");
+    am_sha256(o, len - 32U, o + len - 32U);
+    *out_len = len;
+    return o;
+}
+
+static int64_t tape_state(AmIosHost *h) {
+    return am_val_to_i59(am_ios_host_app(h)->committed_state);
+}
+
+static uint32_t tape_button(const AmMockUIKit *mock) {
+    for (uint32_t i = 0; i < mock->next_slot; ++i)
+        if (mock->views[i].alive && mock->views[i].kind == AM_VIEW_BUTTON) return mock->views[i].node_id;
+    return 0U;
+}
+
+static int tape_tap(AmIosHost *h, const AmMockUIKit *mock) {
+    return am_ios_host_send_tap(h, tape_button(mock), 1, am_ios_host_view_epoch(h), 0);
+}
+
+static void test_ios_dev_tape(void) {
+    size_t l1 = 0, l2 = 0, l3 = 0;
+    uint8_t *base = tape_counter_ambc(1, &l1);
+    uint8_t *edit = tape_counter_ambc(2, &l2);
+    uint8_t *trap = tape_counter_ambc(3, &l3);
+    const uint32_t flags = AM_RELOAD_FLAG_DIFF | AM_RELOAD_FLAG_AUTO_MIGRATE;
+    AmMockUIKit *mock = (AmMockUIKit *)calloc(1, sizeof(*mock));
+    need(mock != NULL, "tape mock alloc");
+    am_mock_uikit_init(mock);
+    AMUIKitOps ops = am_mock_uikit_ops();
+    AmIosHost *h = am_ios_host_create_with_config_profile(AM_PROFILE_LEGACY_V1, 0, &ops, mock, &AM_SLAB_COMPACT);
+    need(h != NULL, "tape host create");
+    AmTapeReplayReport rep;
+    need(am_ios_host_tape_start(h) < 0, "tape start without code is refused");
+    need(am_ios_host_load_bytecode(h, base, l1) == AM_OK, "tape load base AMBC");
+    need(am_ios_host_send_viewport(h, 390 * 16, 844 * 16, 0, 0, 16) == AM_OK, "tape viewport");
+    need(tape_button(mock) != 0U, "tape counter button mounted");
+    need(am_ios_host_tape_count(h) == 0U && !am_ios_host_tape_recording(h), "no tape before start");
+    need(am_ios_host_tape_replay_reload(h, edit, l2, flags, &rep) == AM_ERR_INVALID &&
+         rep.failed_turn_idx == -1, "replay without a checkpoint is refused");
+    need(tape_tap(h, mock) == AM_OK && tape_state(h) == 1, "pre-tape tap commits");
+
+    /* (a) Checkpoint n = 1, then record five committed taps (n = 6). */
+    need(am_ios_host_tape_start(h) == AM_OK && am_ios_host_tape_recording(h), "tape start");
+    for (int i = 0; i < 5; ++i) need(tape_tap(h, mock) == AM_OK, "recorded tap");
+    need(tape_state(h) == 6 && am_ios_host_tape_count(h) == 5U, "five taps recorded");
+    need(am_ios_host_send_tap(h, tape_button(mock), 1, am_ios_host_view_epoch(h) + 7U, 0) < 0 &&
+         am_ios_host_tape_count(h) == 5U, "rejected stale tap is not recorded");
+    uint8_t stale[AM_AMEV_HDR_SIZE];
+    need(am_amev_write_header(stale, sizeof(stale), 0, 0, 0, 0) == AM_AMEV_HDR_SIZE, "stale AMEV header");
+    /* A stale empty batch first commits a recovery turn (recorded, no events);
+     * repeating it is dropped by the core with AM_OK and no turn (not recorded). */
+    need(am_ios_host_step_raw(h, stale, sizeof(stale)) == AM_OK && am_ios_host_tape_count(h) == 6U,
+         "committed recovery turn recorded");
+    need(am_ios_host_step_raw(h, stale, sizeof(stale)) == AM_OK && am_ios_host_tape_count(h) == 6U &&
+         tape_state(h) == 6, "core-dropped batch is not recorded");
+
+    /* (b) Replay the tape through the edited update(): 1 -> 12 -> 34 -> 78 -> 166 -> 342
+     * (the recovery turn carries no events). */
+    uint32_t code_epoch = am_app_committed_code_epoch(am_ios_host_app(h));
+    uint32_t button = tape_button(mock);
+    need(am_ios_host_tape_replay_reload(h, edit, l2, flags, &rep) == AM_OK, "replay edited AMBC");
+    need(rep.turns_replayed == 6U && rep.failed_turn_idx == -1 &&
+         rep.reload.mode == AM_RELOAD_MODE_SAME_SCHEMA && rep.reload.was_full_reset == 0U,
+         "replay report: six turns, same schema, differential");
+    need(tape_state(h) == 342 && am_ios_host_tape_count(h) == 6U, "replayed state from checkpoint");
+    need(am_app_committed_code_epoch(am_ios_host_app(h)) == code_epoch + 1U, "replay commits new code");
+    need(tape_button(mock) == button && !am_ios_host_is_bulk_update(h), "differential replay keeps views");
+
+    /* (c) A trapping edit rolls back to the exact prior committed host state. */
+    uint32_t ve = am_ios_host_view_epoch(h), fs = am_ios_host_frame_seq(h), live = mock->live_count;
+    uint32_t calls = mock->mutation_calls;
+    need(am_ios_host_tape_replay_reload(h, trap, l3, flags, &rep) == AM_ERR_DIV_ZERO, "trap replay fails");
+    need(rep.failed_turn_idx == 0 && rep.turns_replayed == 0U, "trap names the first recorded turn");
+    need(tape_state(h) == 342 && am_ios_host_view_epoch(h) == ve && am_ios_host_frame_seq(h) == fs &&
+         am_app_committed_code_epoch(am_ios_host_app(h)) == code_epoch + 1U &&
+         mock->live_count == live && mock->mutation_calls == calls, "trap rollback is exact");
+    need(am_ios_host_tape_count(h) == 6U && am_ios_host_tape_recording(h), "trap leaves the tape intact");
+
+    /* (d) Recording continues on the replayed code, then stop freezes the tape. */
+    need(tape_tap(h, mock) == AM_OK && tape_state(h) == 694 && am_ios_host_tape_count(h) == 7U,
+         "post-replay tap recorded");
+    need(am_ios_host_tape_stop(h) == AM_OK && !am_ios_host_tape_recording(h), "tape stop");
+    need(tape_tap(h, mock) == AM_OK && am_ios_host_tape_count(h) == 7U, "stopped tape records nothing");
+    need(am_ios_host_tape_replay_reload(h, base, l1, flags, &rep) == AM_OK && tape_state(h) == 7 &&
+         rep.turns_replayed == 7U, "replay base AMBC: checkpoint 1 plus six recorded taps");
+
+    /* (e) Restart re-checkpoints; the 64-turn cap stops recording instead of truncating. */
+    need(am_ios_host_tape_start(h) == AM_OK && am_ios_host_tape_count(h) == 0U, "tape restart");
+    for (uint32_t i = 0; i < AM_DEV_TAPE_MAX_TURNS + 6U; ++i) need(tape_tap(h, mock) == AM_OK, "cap tap");
+    need(am_ios_host_tape_count(h) == AM_DEV_TAPE_MAX_TURNS && !am_ios_host_tape_recording(h),
+         "full tape stops recording");
+    need(am_ios_host_tape_replay_reload(h, base, l1, flags, &rep) == AM_OK &&
+         rep.turns_replayed == AM_DEV_TAPE_MAX_TURNS && tape_state(h) == 7 + (int64_t)AM_DEV_TAPE_MAX_TURNS,
+         "replay of a full tape");
+
+    am_ios_host_destroy(h);
+    free(mock);
+    free(base);
+    free(edit);
+    free(trap);
+    puts("[PASS] iOS host AmDevTape start/record/replay/rollback/stop/cap");
+}
+#endif
+
 int main(void) {
     test_https_url_vectors();
     test_json_service_vectors();
     test_trs_golden_point();
     test_ios_reconciler_ui_v1();
     test_present_screen_id_zero();
+#ifndef ALIEN_TOUCH_RELEASE
+    test_ios_dev_tape();
+#endif
     puts("\n[PASS] Slice M2a iOS UI v1 Acceptance Suite");
     return 0;
 }

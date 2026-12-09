@@ -93,9 +93,9 @@
     ((let ((op (car (car ir)))) (fx= (if (numberp op) op (xa-op-id op)) 47)) t)
     (t (xa-air-m4b-gen-abs-p (cdr ir)))))
 
-;; Compile a runtime routine live into module `mod`; ctx is #(sigs fn-labels data-map target bclo-table).
+;; Compile a runtime routine live with the whole-runtime preconditions in context slot 5.
 (def xa-air-m4b-gen-live (form ctx mod)
-  (xa-air-par-rt-compile-one form "x86-64" (at ctx 0) (at ctx 1) (at ctx 2) mod (at ctx 3)))
+  (xa-air-par-rt-compile-one form "x86-64" (at ctx 0) (at ctx 1) (at ctx 2) mod (at ctx 3) (at ctx 5)))
 
 ;; Return f64 text that the table can store and the linker's `f64` reads back to the same value, or nil.
 (def xa-air-m4b-gen-f64-text (v)
@@ -219,11 +219,17 @@
 ;; Return a fresh module that compiles at -O2 (the x86-64 backend's -O2 GC-slot pass rewrites some frames).
 (def xa-air-m4b-gen-o2-mod () (xa-cmod-upd (xa-cmod-new) :o2 t))
 
-;; Record the portable dependencies in first-seen order. The live selector scans the same body.
-(def xa-air-m4b-gen-deps (form bclo-tbl)
+;; Add only dependencies introduced by FP legalization; preserve existing raw graph order for all other edges.
+(def- xa-air-m4b-gen-fpx-deps (refs out)
+  (if (null refs) out
+    (xa-air-m4b-gen-fpx-deps (cdr refs) (if (xa-be-x64-fpx-soft-nogc-p (car refs)) (cons (car refs) out) out))))
+
+;; Record the source dependencies plus actual exact-soft calls emitted in the legalized AIR.
+(def xa-air-m4b-gen-deps (form bclo-tbl afn)
   (let* ((body (nth 4 (xa-air-rt-parse-routine-hdr form)))
-         (refs (xa-air-rt-raw-scan-body body "x86-64" bclo-tbl nil)))
-    (reverse (cdr (xa-air-m4b-dedup-refs-loop refs (map) nil)))))
+         (refs (xa-air-rt-raw-scan-body body "x86-64" bclo-tbl nil))
+         (soft (xa-air-m4b-gen-fpx-deps (xa-air-rt-shake-scan-mod-fns (list afn) nil) nil)))
+    (reverse (cdr (xa-air-m4b-dedup-refs-loop (xa-append-fast refs soft) (map) nil)))))
 
 ;; Compile one routine live into the fresh module `mod0` and capture its template row
 ;; (name aligned end-id events bclos defs size segments data form), or a "name: reason" string when it stays live.
@@ -248,7 +254,7 @@
           (list (xa-air-m4b-gen-label (xa-air-rt-routine-name form)) (xa-air-m4b-tmpl-align-p ir) end-id
                 (xa-air-m4b-gen-sort evs nil) (xa-air-rt-fn-bclo-list (nth 2 res) (at ctx 4)) defs (car sst)
                 (cdr segs) data form
-                (xa-air-m4b-gen-deps form (at ctx 4))))))))
+                (xa-air-m4b-gen-deps form (at ctx 4) (nth 2 res))))))))
 
 ;; Test whether two rows of one routine encode the same record (everything but the form).
 (def xa-air-m4b-gen-same-row-p (a b)
@@ -515,12 +521,21 @@
                     (xa-air-m4b-gen-reloc-refs (nth 7 row) (nth 8 row) (nth 4 row)) aliases bclo-tbl (map))))
     (xa-air-m4b-gen-check-edge-loop (map-keys targets) known mandatory name)))
 
+;; Add zero-byte standalone ELF aliases whose target is in `mandatory` onto `acc`.
+(def- xa-air-m4b-gen-zero-stub-lbls (alts mandatory acc)
+  (if (null alts)
+    acc
+    (let ((edge (car alts)))
+      (xa-air-m4b-gen-zero-stub-lbls (cdr alts) mandatory
+        (if (xa-sb-has-p (cdr edge) mandatory) (xa-lbl-put (car edge) t acc) acc)))))
+
 ;; Check that the fixed startup/CLI trampoline and static ABI data need only mandatory routines or existing stubs.
 (def xa-air-m4b-gen-check-root-edges (aliases bclo-tbl mandatory)
   (let* ((sst (xa-stream-add-ir (xa-air-m4b-trampoline-ir) 0 (xa-stream-new 0 nil)))
          (refs (xa-air-m4b-gen-reloc-refs (nth 2 sst) (xa-air-m4b-rt-data-opts nil nil) nil))
          (targets (xa-air-m4b-gen-canonical-refs refs aliases bclo-tbl (map)))
-         (stubs (xa-air-m4b-collect-data-lbls (xa-air-m4b-nonjit-stubs-ir mandatory) (map))))
+         (stubs (xa-air-m4b-gen-zero-stub-lbls (xa-air-rt-zero-stub-alts) mandatory
+                  (xa-air-m4b-collect-data-lbls (xa-air-m4b-nonjit-stubs-ir mandatory) (map)))))
     (xa-air-m4b-gen-check-edge-loop (map-keys targets) stubs mandatory "static ELF roots")))
 
 ;; Verify graph closure for all emitted records, not just routines exercised by one compiled program.
@@ -606,11 +621,17 @@
 (def xa-air-m4b-gen-bucket (k acc)
   (let ((b (xa-sb-get-val k acc))) (if (null b) nil (reverse b))))
 
+;; Emit one precondition record per member, including routines that must remain live.
+(def- xa-air-m4b-gen-fpre-lines (names fpre rev)
+  (if (null names) (reverse rev)
+    (xa-air-m4b-gen-fpre-lines (cdr names) fpre
+      (if (xa-sb-get-val (car names) fpre) (cons (cat "(fpre " (car names) " avx2-fma)\n") rev) rev))))
+
 ;; Encode one shard's rows into its self-contained table text (its own dictionary, pool, link line and records), so
 ;; routines of other shards never shift its indices. The link line's labels are interned after every record's, so they
 ;; never renumber a record. A shard with neither rows nor first-position names gets the empty table the live path reads
 ;; as "no records".
-(def xa-air-m4b-gen-shard-text (rows fa als)
+(def xa-air-m4b-gen-shard-text (rows fa als fpre)
   (if (and (null rows) (null fa))
     ""
     (let* ((counts (xa-air-m4b-gen-count-rows rows (map)))
@@ -620,6 +641,7 @@
            (dict-line (string-join (reverse (nth 2 (cdr lk))) " "))
            (pool-line (string-join (xa-air-m4b-gen-pool-lines (reverse (nth 2 (nth 2 enc))) nil) " ")))
       (bytes-concat (list dict-line "\n" pool-line "\n" (car lk) "\n"
+                          (bytes-concat (xa-air-m4b-gen-fpre-lines fa fpre nil))
                           (if (null (car enc)) "" (cat (string-join (car enc) "\n") "\n")))))))
 
 ;; Intern labels in order. Returns (reversed two-character indices . dict).
@@ -670,14 +692,14 @@
       (xa-air-m4b-gen-row-aliases (cdr rows) (xa-air-m4b-gen-alias-pairs (car row) (map-keys al) acc)))))
 
 ;; Build the per-shard plan (name rows lives text) in shard order; `seen` holds the routines earlier groups declare.
-(def xa-air-m4b-gen-plan (groups buckets lbuckets k seen acc)
+(def xa-air-m4b-gen-plan (groups buckets lbuckets k seen fpre acc)
   (if (null groups)
     (reverse acc)
     (let* ((rows (xa-air-m4b-gen-bucket k buckets))
            (fa (xa-air-m4b-gen-first-names (cdr (car groups)) seen nil)))
-      (xa-air-m4b-gen-plan (cdr groups) buckets lbuckets (fx+ k 1) (cdr fa)
+      (xa-air-m4b-gen-plan (cdr groups) buckets lbuckets (fx+ k 1) (cdr fa) fpre
         (cons (list (car (car groups)) rows (xa-air-m4b-gen-bucket k lbuckets)
-                    (xa-air-m4b-gen-shard-text rows (car fa) (xa-air-m4b-gen-row-aliases rows nil)))
+                    (xa-air-m4b-gen-shard-text rows (car fa) (xa-air-m4b-gen-row-aliases rows nil) fpre))
           acc)))))
 
 ;; Collect the shard table texts in shard order, as xa-air-m4b-tmpl-index expects them.
@@ -745,7 +767,7 @@
 ;; the same fallback stubs and, from the prepared per-record closure lists, the same data closures.
 (def xa-air-m4b-gen-verify-select (u-refs bclos has-quos-p index bclo-tbl prep cmod what)
   (let* ((fast (xa-air-m4b-select-rt-raw-indexed u-refs cmod nil bclos has-quos-p bclo-tbl index))
-         (fastp (xa-air-m4b-select-rt-raw-prep u-refs cmod nil bclos has-quos-p bclo-tbl index prep (not (xa-cmod-o2-p cmod))))
+         (fastp (xa-air-m4b-select-rt-raw-prep u-refs cmod nil bclos has-quos-p bclo-tbl index prep t))
          (slow (xa-air-m4b-select-rt-raw-indexed u-refs cmod nil bclos has-quos-p bclo-tbl nil))
          (names (xa-air-m4b-gen-routine-names (nth 1 slow) nil))
          (stubs (xa-air-m4b-nonjit-stubs-ir (nth 4 slow))))
@@ -791,12 +813,41 @@
        (and (xa-air-m4b-gen-verify-link-tier index names bclo-tbl nil)
             (xa-air-m4b-gen-verify-link-tier index names bclo-tbl t))))))
 
+;; Count canonical RIP-relative feature reads, rejecting address materialization before any peephole pass.
+(def- xa-air-m4b-gen-fpx-read-count (ir label n)
+  (if (null ir) n
+    (let* ((i (car ir)) (op (car i)))
+      (cond ((and (equal op 15) (equal (nth 2 i) label)) (error "unfolded x64 feature flag address"))
+            (t (xa-air-m4b-gen-fpx-read-count (cdr ir) label
+                 (if (and (equal op 16) (equal (nth 2 i) label)) (fx+ n 1) n)))))))
+
+;; Exercise the canonical rewrite on a shared cast, and require the FP16 cold path to be present in unpeepholed MIR,
+;; with an F16C flag read at each dispatch's own guard (no call between read and test; layout may duplicate one).
+(def- xa-air-m4b-gen-check-fpx ()
+  (let* ((src (cat "(air-module flags (attrs privileged) (func flag_fixture () -> (i64) (attrs (effects read))"
+                   " (block entry () (= (a i64) (l.sym.addr (sym rt_has_avx2_fma))) (= (p ptr) (l.i64.to.ptr a))"
+                   " (= (x i64) (l.load (type i64) p (i 0))) (= (y i64) (l.load (type i64) p (i 0)))"
+                   " (= (w f32) (l.f16.widen x)) (= (z i64) (l.f16.narrow w))"
+                   " (= (r i64) (l.add y z)) (ret r))))"))
+         (parsed (xa-air-parse-str src))
+         (fn (if (car parsed) (car (xa-air-mod-funcs (cdr parsed))) (error (cdr parsed))))
+         (afn (xa-be-x64-legalize-fpx fn nil nil))
+         (r (xa-be-x64-compile-fn-legalized afn (map) (map) (xa-cmod-new) nil t
+              (xa-air-ra-target-x64) nil nil nil 'local nil))
+         (ir (if (xa-air-err-p r) (error (cdr r)) (car (cdr r)))))
+    (if (and (fx= (xa-air-m4b-gen-fpx-read-count ir "rt_has_avx2_fma" 0) 2)
+             (fx>= (xa-air-m4b-gen-fpx-read-count ir "rt_has_f16c" 0) 2)
+             (xa-be-x64-ir-has-op-p ir 225) (xa-be-x64-ir-has-op-p ir 226)
+             (member '(9 "rt_f16_to_f32") ir) (member '(9 "rt_f32_to_f16") ir)) t
+      (error "x64 FP16 legalization did not emit the feature load, hot ops and real cold calls"))))
+
 ;; Build the generated region of every shard for the current compiler source, after requiring the combined index to
 ;; reproduce a live compile of each routine.
 (def xa-air-m4b-gen-regions ()
-  (let* ((raw (xa-air-rt-full-raw-and-lbl-map))
+  (let* ((_fixture (xa-air-m4b-gen-check-fpx))
+         (raw (xa-air-rt-full-raw-and-lbl-map))
          (ctx (vec (nth 2 raw) (nth 3 raw) (xa-be-x64-build-data-map-loop (car raw) (map)) (xa-air-ra-target-x64)
-                (xa-air-rt-bclo-table)))
+                (xa-air-rt-bclo-table) (xa-air-rt-fpre-table)))
          (rl (xa-air-m4b-gen-rows (nth 1 raw) ctx (map) nil nil))
          (rows (car rl))
          (aliases (nth 1 (xa-air-rt-raw-build-maps (nth 1 raw) (map) (map) (map) nil)))
@@ -806,8 +857,14 @@
          (groups (xa-air-m4b-gen-shards))
          (owners (xa-air-m4b-gen-owners groups 0 (map)))
          (plan (xa-air-m4b-gen-plan groups (xa-air-m4b-gen-split-rows rows owners (map))
-                 (xa-air-m4b-gen-split-lives (cdr rl) owners (map)) 0 (map) nil))
-         (index (xa-air-m4b-tmpl-index (xa-air-m4b-gen-plan-texts plan nil)))
+                 (xa-air-m4b-gen-split-lives (cdr rl) owners (map)) 0 (map) (at ctx 5) nil))
+         (texts (xa-air-m4b-gen-plan-texts plan nil))
+         (index (xa-air-m4b-tmpl-index texts))
+         (_fp (xa-air-m4b-gen-verify-fpre index (at ctx 5)))
+         (_fast (xa-air-m4b-gen-verify-fpre (xa-comp-tmpl-index texts) (at ctx 5)))
+         (memo (xa-air-m4b-tmpl-fpre-only texts (map)))
+         (_memo (if (xa-air-v-set-eq-p memo (at ctx 5) (map-keys memo)) t
+                  (error "x64 feature metadata cache differs from the live runtime")))
          (_ok (xa-air-m4b-gen-verify rows index ctx))
          (_lk (xa-air-m4b-gen-verify-link index (nth 1 raw) aliases (at ctx 4))))
     (xa-air-m4b-gen-regions-loop plan nil)))
@@ -854,9 +911,17 @@
         (error (cat "xa-air-m4b-tmpl-text-" name " not found in " path))
         (xa-air-m4b-gen-read-texts (cdr groups) module (cons text acc))))))
 
-;; Build the committed template index from the shard modules beside `module`.
+;; Ensure that the shard records neither omit nor introduce a computed runtime precondition.
+(def- xa-air-m4b-gen-verify-fpre (index expected)
+  (let ((p (xa-air-m4b-tmpl-fpre-table index)))
+    (if (xa-air-v-set-eq-p p expected (map-keys p)) t
+      (error "x64 template feature preconditions differ from the live runtime"))))
+
+;; Build and check the committed template index from the shard modules beside `module`.
 (def xa-air-m4b-gen-committed-index (module) !fs-ro
-  (xa-air-m4b-tmpl-index (xa-air-m4b-gen-read-texts (xa-air-m4b-gen-shards) module nil)))
+  (let ((i (xa-air-m4b-tmpl-index (xa-air-m4b-gen-read-texts (xa-air-m4b-gen-shards) module nil))))
+    (xa-air-m4b-gen-verify-fpre i (xa-air-rt-fpre-table))
+    i))
 
 ;; Count the records whose routine is in `names`, their string binds, and the binds whose string `strs` already holds.
 ;; Returns (linked hits binds).

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 253 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 259 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -475,12 +475,15 @@ func xaTrTyIdent(ty any) any {
 // z-encoded name may not, so two types of different nesting could in principle share a component;
 // `xa-tr-chk-impl-name-uniq` and `xa-tr-enqueue` compare the canonical owner key and reject that fail-closed,
 // which keeps one generated helper from silently answering two targets. Records mangle in canonical field order,
-// and the empty closed record `(record)` reads `record`. nil for a non-type shape.
+// and the empty closed record `(record)` reads `record`. An argument no component spells gets one anyway
+// (`xa-tr-ty-arg-comp`), so `(list (fn (i64) i64))` reads `list_fn_z28i64z29_i64`. Every `(struct X)` reference is
+// read as `X` first, as `xa-tr-ty-key` reads it, so an alias-expanded `(fn ((struct Pt) i64) i64)` and the written
+// `(fn (Pt i64) i64)` share one component. nil for a non-type shape.
 func xaTrTyComp(ty any) any {
-	return xaTrTyComp1(xaTrRecCanon(ty))
+	return xaTrTyComp1(xaTrUnstruct(xaTrRecCanon(ty), nil))
 }
 
-// Worker of `xa-tr-ty-comp` over an already canonical type expression.
+// Worker of `xa-tr-ty-comp` over an already canonical type expression with no `(struct X)` reference.
 func xaTrTyComp1(ty any) any {
 	nm := xaTrTyname(ty)
 	if (!(nm == nil)) {
@@ -498,18 +501,35 @@ func xaTrTyComp1(ty any) any {
 	}
 }
 
-// Appends one `_<component>` per type argument of a constructor application, nil when any argument has none.
+// Appends one `_<component>` per type argument of a constructor application (`xa-tr-ty-arg-comp`).
 func xaTrTyCompArgs(xs any, acc any) any {
 	if (xs == nil) {
 		return acc
 	} else if ((pairp(xs) == nil) || (acc == nil)) {
 		return nil
 	} else {
-		return xaTrTyCompArgs(alTail(xs), xaTrTyCompJoin(acc, xaTrTyComp1(alHead(xs))))
+		return xaTrTyCompArgs(alTail(xs), xaTrTyCompJoin(acc, xaTrTyArgComp(alHead(xs))))
 	}
 }
 
-// Joins one more mangled component onto a constructor's, propagating the nil of an unmangleable argument.
+// Component of one constructor argument: its own (`xa-tr-ty-comp-1`), else the z-encoding of its printed form (`()`
+// for nil) for a shape no component spells, such as a `fn` type's parameter list `(i64)`, `()` or
+// `((list i64) str)`, a pure `()` effect set or a literal vector length. Printing is injective under the One Reader
+// rule and the encoding holds no `_`, so no two such arguments share a component; a printed form can still meet a type
+// name (`(i64)` and a struct named `|(i64)|`) or a `_` join, which the owner-key checks above and in
+// `xa-trdyn-thunk` reject.
+func xaTrTyArgComp(x any) any {
+	c := xaTrTyComp1(x)
+	if (!(c == nil)) {
+		return c
+	} else if (x == nil) {
+		return xaTrZenc("()")
+	} else {
+		return xaTrZenc(formatSexp(x))
+	}
+}
+
+// Joins one more mangled component onto a constructor's; a nil component (none since `xa-tr-ty-arg-comp`) propagates.
 func xaTrTyCompJoin(acc any, c any) any {
 	if (c == nil) {
 		return nil
@@ -1921,7 +1941,7 @@ func xaTrRegImplMethods(recs any, tlow any, tyident any, tycomp any, ctx any) an
 		return ctx
 	} else {
 		m := nth(0, alHead(recs))
-		owner := alCat(tlow, alCat("|", alCat(tyident, alCat("|", m))))
+		owner := xaTrK3(tlow, tyident, m)
 		mangled := xaTrImplNameC(tlow, tycomp, m)
 		ctx1 := xaTrChkImplNameUniq(mangled, owner, ctx)
 		return xaTrRegImplMethods(
@@ -1978,7 +1998,7 @@ func xaTrLowerImpl(f any, ctx any) any {
 	tyhit := func() any { if (tylow == nil) { return nil }; return xaAvlGet(alCat("ty:", tylow), ctx) }()
 	_tyk := func() any { if ((alTruthy(tylow) && alTruthy(xaTrPrimTypeP(tylow))) || (!(tyhit == nil))) { return true }; return func() any { panic(alCat("Impl error: invalid target type ", alCat(tydisp, alCat(" for trait ", alCat(tdisp, "; a structured target is implemented by (impl ((a Trait) ...) (Trait (C a ...)) ...)"))))) }() }()
 	tycomp := xaTrZenc(tylow)
-	ikey := alCat("i:", alCat(tlow, alCat("|", tylow)))
+	ikey := alCat("i:", xaTrK2(tlow, tylow))
 	_dup := func() any { if alTruthy(xaSbHasP(ikey, ctx)) { return func() any { panic(alCat("Impl error: duplicate impl of trait ", alCat(tdisp, alCat(" for ", tydisp)))) }() }; return true }()
 	ds := alTail(alTail(f))
 	_d0 := func() any { if pairp(ds) { return true }; return func() any { panic(alCat("Impl error: impl of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, " has no methods"))))) }() }()
@@ -2134,7 +2154,7 @@ func xaTrLowerPimpl(f any, ctx any) any {
 	targs := xaTrTargNames(alTail(tysym), tps, nil, nil)
 	_ta := func() any { if (alTruthy(targs) && alEqual(xaListLen(targs), xaListLen(tps))) { return true }; return func() any { panic(alCat("Impl error: target ", alCat(tydisp, alCat(" of trait ", alCat(tdisp, " must apply its constructor to each declared type parameter exactly once"))))) }() }()
 	_ca := xaTrChkCtor(chead, xaListLen(targs), tdisp, tydisp, ctx)
-	pkey := alCat("p:", alCat(tlow, alCat("|", chead)))
+	pkey := alCat("p:", xaTrK2(tlow, chead))
 	_dup := func() any { if alTruthy(xaSbHasP(pkey, ctx)) { return func() any { panic(alCat("Impl error: overlapping impls of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, " and for an earlier target of the same constructor"))))) }() }; return true }()
 	hps := xaTrefPimplHps(xaTrPimplHps(tps0, nil), nth(1, psplit), nth(2, psplit))
 	hcomp := xaTrZenc(chead)
@@ -2508,12 +2528,12 @@ func xaTrHasAnyImplP(tlow any, ty any, ctx any) any {
 	ident := xaTrTyIdent(ty)
 	head := xaTrTyHead(ty)
 	return alOr(
-		alAnd(ident, func() any { return xaSbHasP(alCat("i:", alCat(tlow, alCat("|", ident))), ctx) }),
+		alAnd(ident, func() any { return xaSbHasP(alCat("i:", xaTrK2(tlow, ident)), ctx) }),
 		func() any {
 			return alAnd(
 				pairp(ty),
 				func() any {
-					return alAnd(head, func() any { return xaSbHasP(alCat("p:", alCat(tlow, alCat("|", head))), ctx) })
+					return alAnd(head, func() any { return xaSbHasP(alCat("p:", xaTrK2(tlow, head)), ctx) })
 				},
 			)
 		},
@@ -2551,8 +2571,8 @@ func xaTrSuperOkP(slow any, rec any, ctx any) any {
 func xaTrPsuperOkP(slow any, ty any, cps any, ctx any) any {
 	ident := xaTrTyIdent(ty)
 	head := func() any { if (pairp(ty) && alTruthy(xaProperListP(ty))) { return xaTrTyHead(ty) }; return nil }()
-	hit := func() any { if (head == nil) { return nil }; return xaAvlGet(alCat("p:", alCat(slow, alCat("|", head))), ctx) }()
-	if (alTruthy(ident) && alTruthy(xaSbHasP(alCat("i:", alCat(slow, alCat("|", ident))), ctx))) {
+	hit := func() any { if (head == nil) { return nil }; return xaAvlGet(alCat("p:", xaTrK2(slow, head)), ctx) }()
+	if (alTruthy(ident) && alTruthy(xaSbHasP(alCat("i:", xaTrK2(slow, ident)), ctx))) {
 		return true
 	} else if (hit == nil) {
 		return nil
@@ -2879,7 +2899,7 @@ func xaTrSeedImpl(f any, ctx any) any {
 				nth(1, f),
 				nth(2, f),
 				xaTrZenc(nth(2, f)),
-				xaAvlPut(alCat("i:", alCat(nth(1, f), alCat("|", nth(2, f)))), nth(2, f), ctx),
+				xaAvlPut(alCat("i:", xaTrK2(nth(1, f), nth(2, f))), nth(2, f), ctx),
 			),
 		)
 	}
@@ -4415,6 +4435,47 @@ func xaTgxLinkSigOne(ls any, seen any, acc any) any {
 			xaAvlPut(nth(0, alHead(ls)), true, seen),
 			alCons([]any{alSym("xif-sig"), nth(0, alHead(ls)), nth(1, alHead(ls)), nth(5, alHead(ls))}, acc),
 		)
+	}
+}
+
+// Key part `<len>:<s>`, whose byte-length prefix delimits `s` whatever bytes it holds.
+func xaTrKlen(s any) any {
+	return alCat(alStr(alLen(s)), alCat(":", s))
+}
+
+// Injective trait-table key of two components, `<len a>:<a>|<b>`. `|` is legal inside a symbol (`a|b` reads as one
+// name), so the old `<a>|<b>` spelling let trait `a|b` at type `c` and trait `a` at type `b|c` share one key (a false
+// duplicate impl, or one impl's method helper answering another impl's call); the length prefix rules that out.
+func xaTrK2(a any, b any) any {
+	return alCat(xaTrKlen(a), alCat("|", b))
+}
+
+// Injective key of three components (`im:` method helpers, `normalize|` paths): `xa-tr-k2` nested on the last two.
+func xaTrK3(a any, b any, c any) any {
+	return xaTrK2(a, xaTrK2(b, c))
+}
+
+// Decimal value of the bytes of `k` in [i, e), or -1 when one of them is not a digit.
+func xaTrKNum(k any, i any, e any, acc any) any {
+	if (i >= e) {
+		return acc
+	} else if ((alAt(k, i) >= 48) && (alAt(k, i) <= 57)) {
+		return xaTrKNum(k, (i + 1), e, ((acc * 10) + (alAt(k, i) - 48)))
+	} else {
+		return -1
+	}
+}
+
+// Components `(a . b)` of the `xa-tr-k2` key that starts at byte `off` of `k` (after its table tag), or nil when the
+// text there is not one.
+func xaTrK2Split(k any, off any) any {
+	c := stringFind(k, ":", off)
+	n := func() any { if (c > off) { return xaTrKNum(k, off, c, 0) }; return -1 }()
+	e := (c + (1 + n))
+	if ((n < 0) || (e >= alLen(k)) || (!(alEqual(alAt(k, e), 124)))) {
+		return nil
+	} else {
+		return alCons(alSub(k, (c + 1), e), alSub(k, (e + 1), alLen(k)))
 	}
 }
 

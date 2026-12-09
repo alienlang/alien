@@ -697,34 +697,52 @@
       (let ((df (f64- (f32-vec-ref q qoff) (f64-vec-ref cents coff))))
         (sub-l2-f32-f64 q (fx+ qoff 1) qend cents (fx+ coff 1) (f64+ acc (f64* df df))))))
 
-  ;; Fast 6-param register-only LUT filler for dsub == 8, ksub == 256 (zero stack args, zero inner calls).
-  (def- fill-lut-d8-256! ((q f32-vec) (qo i64) (cents f64-vec) (co i64) (li i64) (lut !f64-vec)) -> !f64-vec
-    (let* ((d0 (f64- (f32-vec-ref q qo) (f64-vec-ref cents co)))
-           (d1 (f64- (f32-vec-ref q (fx+ qo 1)) (f64-vec-ref cents (fx+ co 1))))
-           (d2 (f64- (f32-vec-ref q (fx+ qo 2)) (f64-vec-ref cents (fx+ co 2))))
-           (d3 (f64- (f32-vec-ref q (fx+ qo 3)) (f64-vec-ref cents (fx+ co 3))))
-           (d4 (f64- (f32-vec-ref q (fx+ qo 4)) (f64-vec-ref cents (fx+ co 4))))
-           (d5 (f64- (f32-vec-ref q (fx+ qo 5)) (f64-vec-ref cents (fx+ co 5))))
-           (d6 (f64- (f32-vec-ref q (fx+ qo 6)) (f64-vec-ref cents (fx+ co 6))))
-           (d7 (f64- (f32-vec-ref q (fx+ qo 7)) (f64-vec-ref cents (fx+ co 7))))
-           (acc (f64+ (f64+ (f64+ (f64* d0 d0) (f64* d1 d1)) (f64+ (f64* d2 d2) (f64* d3 d3)))
-                      (f64+ (f64+ (f64* d4 d4) (f64* d5 d5)) (f64+ (f64* d6 d6) (f64* d7 d7)))))
-           ((lut1 !f64-vec) (f64-vec-set lut li acc)))
-      (if (fx= (fxand li 255) 255)
-        lut1
-        (fill-lut-d8-256! q qo cents (fx+ co 8) (fx+ li 1) lut1))))
+  ;; Register-hoisted #505-BCE LUT filler for dsub == 8, ksub == 256 (zero q reloads, zero inner bounds checks).
+  (def- fill-lut-d8-256-loop! ((q0 f64) (q1 f64) (q2 f64) (q3 f64) (q4 f64) (q5 f64) (q6 f64) (q7 f64)
+                               (cents &f64-vec) (co0 i64) (lb i64) (c i64) (lut !f64-vec)) -> !f64-vec
+    (if (fx>= c 256)
+      lut
+      (let* ((co (fx+ co0 (fxshl c 3)))
+             (d0 (f64- q0 (f64-vec-ref cents co)))
+             (d1 (f64- q1 (f64-vec-ref cents (fx+ co 1))))
+             (d2 (f64- q2 (f64-vec-ref cents (fx+ co 2))))
+             (d3 (f64- q3 (f64-vec-ref cents (fx+ co 3))))
+             (d4 (f64- q4 (f64-vec-ref cents (fx+ co 4))))
+             (d5 (f64- q5 (f64-vec-ref cents (fx+ co 5))))
+             (d6 (f64- q6 (f64-vec-ref cents (fx+ co 6))))
+             (d7 (f64- q7 (f64-vec-ref cents (fx+ co 7))))
+             (acc (f64+ (f64+ (f64+ (f64* d0 d0) (f64* d1 d1)) (f64+ (f64* d2 d2) (f64* d3 d3)))
+                        (f64+ (f64+ (f64* d4 d4) (f64* d5 d5)) (f64+ (f64* d6 d6) (f64* d7 d7))))))
+        (fill-lut-d8-256-loop! q0 q1 q2 q3 q4 q5 q6 q7 cents co0 lb (fx+ c 1)
+          (f64-vec-set lut (fx+ lb c) acc)))))
 
-  ;; Fast 6-param register-only LUT filler for dsub == 4, ksub == 256 (zero stack args, zero inner calls).
+  ;; Fast hoisted LUT filler for dsub == 8, ksub == 256 (loads q[qo..qo+7] once into XMM registers).
+  (def- fill-lut-d8-256! ((q f32-vec) (qo i64) (cents f64-vec) (co i64) (li i64) (lut !f64-vec)) -> !f64-vec
+    (fill-lut-d8-256-loop! (f32-vec-ref q qo) (f32-vec-ref q (fx+ qo 1))
+      (f32-vec-ref q (fx+ qo 2)) (f32-vec-ref q (fx+ qo 3))
+      (f32-vec-ref q (fx+ qo 4)) (f32-vec-ref q (fx+ qo 5))
+      (f32-vec-ref q (fx+ qo 6)) (f32-vec-ref q (fx+ qo 7))
+      cents co li 0 lut))
+
+  ;; Register-hoisted #505-BCE LUT filler for dsub == 4, ksub == 256 (zero q reloads, zero inner bounds checks).
+  (def- fill-lut-d4-256-loop! ((q0 f64) (q1 f64) (q2 f64) (q3 f64)
+                               (cents &f64-vec) (co0 i64) (lb i64) (c i64) (lut !f64-vec)) -> !f64-vec
+    (if (fx>= c 256)
+      lut
+      (let* ((co (fx+ co0 (fxshl c 2)))
+             (d0 (f64- q0 (f64-vec-ref cents co)))
+             (d1 (f64- q1 (f64-vec-ref cents (fx+ co 1))))
+             (d2 (f64- q2 (f64-vec-ref cents (fx+ co 2))))
+             (d3 (f64- q3 (f64-vec-ref cents (fx+ co 3))))
+             (acc (f64+ (f64+ (f64* d0 d0) (f64* d1 d1)) (f64+ (f64* d2 d2) (f64* d3 d3)))))
+        (fill-lut-d4-256-loop! q0 q1 q2 q3 cents co0 lb (fx+ c 1)
+          (f64-vec-set lut (fx+ lb c) acc)))))
+
+  ;; Fast hoisted LUT filler for dsub == 4, ksub == 256 (loads q[qo..qo+3] once into XMM registers).
   (def- fill-lut-d4-256! ((q f32-vec) (qo i64) (cents f64-vec) (co i64) (li i64) (lut !f64-vec)) -> !f64-vec
-    (let* ((d0 (f64- (f32-vec-ref q qo) (f64-vec-ref cents co)))
-           (d1 (f64- (f32-vec-ref q (fx+ qo 1)) (f64-vec-ref cents (fx+ co 1))))
-           (d2 (f64- (f32-vec-ref q (fx+ qo 2)) (f64-vec-ref cents (fx+ co 2))))
-           (d3 (f64- (f32-vec-ref q (fx+ qo 3)) (f64-vec-ref cents (fx+ co 3))))
-           (acc (f64+ (f64+ (f64* d0 d0) (f64* d1 d1)) (f64+ (f64* d2 d2) (f64* d3 d3))))
-           ((lut1 !f64-vec) (f64-vec-set lut li acc)))
-      (if (fx= (fxand li 255) 255)
-        lut1
-        (fill-lut-d4-256! q qo cents (fx+ co 4) (fx+ li 1) lut1))))
+    (fill-lut-d4-256-loop! (f32-vec-ref q qo) (f32-vec-ref q (fx+ qo 1))
+      (f32-vec-ref q (fx+ qo 2)) (f32-vec-ref q (fx+ qo 3))
+      cents co li 0 lut))
 
   ;; Populates M x 256 ADC distance lookup table lut[s*256 + c] in place from f32 query q[qoff..qoff+dim).
   (def- fill-lut-f32! ((q f32-vec) (qoff i64) (cents f64-vec) (m i64) (dsub i64) (ksub i64)
@@ -785,46 +803,152 @@
   (defmacro adc16-lu (lut j c)
     `(f64-vec-ref ,lut (fx+ ,(* 256 j) ,c)))
 
-  ;; Sum of the LUT entries of subspaces j and j + 4 (j a literal) for bytes k of the little-endian code words w, w4.
-  (defmacro adc16-pair (lut j w w4 k)
-    `(f64+ (adc16-lu ,lut ,j (fxand (fxshr ,w ,(* 8 k)) 255)) (adc16-lu ,lut ,(+ j 4) (fxand (fxshr ,w4 ,(* 8 k)) 255))))
+  ;; Minimum LUT entry in subspace slice [off..end) for exact lower-bound pruning (#505 BCE).
+  (def- lut-sub-min ((lut &f64-vec) (i i64) (end i64) (mn f64)) -> f64
+    (if (fx>= i end)
+      mn
+      (let ((v (f64-vec-ref lut i)))
+        (lut-sub-min lut (fx+ i 1) end (if (f64< v mn) v mn)))))
 
-  ;; Early-abandon ADC scan of the 16-byte code rows at bytes rp, rp + 16, .. below re of cs (the code rows as one
-  ;; string, read four bytes per load) into beam b of s. Every LUT entry is a sum of squares (never negative), so the
-  ;; 8-subspace partial sum, rounded in the same order as u8-vec-adc-rows' four interleaved sums, is a lower bound
-  ;; of its distance; t1 is the worst kept key once the beam is full (+inf before), so a row whose bound exceeds t1
-  ;; can never be admitted and is skipped. The rest merge one at a time, so the beam ends exactly as with the
-  ;; chunked builtin scan.
-  (def- adc16-scan ((s !f64-vec) (cs str) (lut &f64-vec) (b i64) (ei i32-vec) (eu u8-vec) (rp i64) (re i64) (t1 f64))
-      -> !f64-vec
+  ;; Sum of per-subspace minimums over subspaces [s..hi) of a 16-subspace LUT (0.0 if any min is nonfinite).
+  (def- lut-rem-sum ((lut &f64-vec) (s i64) (hi i64) (ksub i64) (acc f64)) -> f64
+    (if (fx>= s hi)
+      (if (and (f64> acc 0.0) (f64< acc 1.0e299)) acc 0.0)
+      (let* ((off (fxshl s 8))
+             (m0 (f64-vec-ref lut off))
+             (mn (lut-sub-min lut (fx+ off 1) (fx+ off ksub) m0)))
+        (if (and (or (f64> mn 0.0) (f64= mn 0.0)) (f64< mn 1.0e299))
+          (lut-rem-sum lut (fx+ s 1) hi ksub (f64+ acc mn))
+          0.0))))
+
+  ;; Conservative IEEE-754-safe partial threshold t1 * (1 + 1e-12) - rem * (1 - 1e-12) (never prunes d <= t1).
+  (def- adc16-thresh ((t1 f64) (rem f64)) -> f64
+    (if (and (f64> rem 0.0) (f64< rem 1.0e299) (f64< t1 1.0e299) (f64> t1 1.0e-290))
+      (f64- (f64* t1 1.000000000001) (f64* rem 0.999999999999))
+      t1))
+
+  ;; Two-stage subspaces 4..7 -> 8..15 evaluation in exact u8-vec-adc-rows order given preloaded subspaces 0..3.
+  ;; Rejects at 8 subspaces via t8 (returning -1.0 without loading w2/w3) when partial8 > t8.
+  (defmacro adc16-eval-rest (cs lut rp l0 l1 l2 l3 t8)
+    `(let* ((_w1 (bytes-u32-at ,cs (fx+ ,rp 4)))
+            (_q0 (f64+ ,l0 (adc16-lu ,lut 4 (fxand _w1 255))))
+            (_q1 (f64+ ,l1 (adc16-lu ,lut 5 (fxand (fxshr _w1 8) 255))))
+            (_q2 (f64+ ,l2 (adc16-lu ,lut 6 (fxand (fxshr _w1 16) 255))))
+            (_q3 (f64+ ,l3 (adc16-lu ,lut 7 (fxshr _w1 24)))))
+       (if (f64< ,t8 (f64+ (f64+ _q0 _q1) (f64+ _q2 _q3)))
+         -1.0
+         (let* ((_w2 (bytes-u32-at ,cs (fx+ ,rp 8)))
+                (_w3 (bytes-u32-at ,cs (fx+ ,rp 12)))
+                (_s0 (f64+ (f64+ _q0 (adc16-lu ,lut 8 (fxand _w2 255)))
+                           (adc16-lu ,lut 12 (fxand _w3 255))))
+                (_s1 (f64+ (f64+ _q1 (adc16-lu ,lut 9 (fxand (fxshr _w2 8) 255)))
+                           (adc16-lu ,lut 13 (fxand (fxshr _w3 8) 255))))
+                (_s2 (f64+ (f64+ _q2 (adc16-lu ,lut 10 (fxand (fxshr _w2 16) 255)))
+                           (adc16-lu ,lut 14 (fxand (fxshr _w3 16) 255))))
+                (_s3 (f64+ (f64+ _q3 (adc16-lu ,lut 11 (fxshr _w2 24)))
+                           (adc16-lu ,lut 15 (fxshr _w3 24)))))
+           (f64+ (f64+ _s0 _s1) (f64+ _s2 _s3))))))
+
+  ;; 6-GPR #505-BCE 8->16 early-abandon ADC scan for dsub == 1 (1D subspaces have high per-subspace variance so 8->16
+  ;; avoids redundant 4-subspace branch mispredicts while still using tight t8 = t1 - rem8 and zero TLS spills).
+  (def- adc16-scan8 ((s !f64-vec) (cs str) (lut &f64-vec) (emp (pair i32-vec u8-vec))
+                     (rp i64) (re i64) (t1 f64) (t8 f64)) -> !f64-vec
     (if (fx>= rp re)
       s
       (let* ((w0 (bytes-u32-at cs rp))
              (w1 (bytes-u32-at cs (fx+ rp 4)))
-             (a0 (adc16-pair lut 0 w0 w1 0))
-             (a1 (adc16-pair lut 1 w0 w1 1))
-             (a2 (adc16-pair lut 2 w0 w1 2))
-             (a3 (adc16-pair lut 3 w0 w1 3)))
-        (if (f64< t1 (f64+ (f64+ a0 a1) (f64+ a2 a3)))
-          (adc16-scan s cs lut b ei eu (fx+ rp 16) re t1)
-          (adc16-rest s cs lut b ei eu rp re t1 a0 a1 a2 a3)))))
+             (q0 (f64+ (adc16-lu lut 0 (fxand w0 255)) (adc16-lu lut 4 (fxand w1 255))))
+             (q1 (f64+ (adc16-lu lut 1 (fxand (fxshr w0 8) 255)) (adc16-lu lut 5 (fxand (fxshr w1 8) 255))))
+             (q2 (f64+ (adc16-lu lut 2 (fxand (fxshr w0 16) 255)) (adc16-lu lut 6 (fxand (fxshr w1 16) 255))))
+             (q3 (f64+ (adc16-lu lut 3 (fxshr w0 24)) (adc16-lu lut 7 (fxshr w1 24)))))
+        (if (f64< t8 (f64+ (f64+ q0 q1) (f64+ q2 q3)))
+          (adc16-scan8 s cs lut emp (fx+ rp 16) re t1 t8)
+          (let* ((w2 (bytes-u32-at cs (fx+ rp 8)))
+                 (w3 (bytes-u32-at cs (fx+ rp 12)))
+                 (s0 (f64+ (f64+ q0 (adc16-lu lut 8 (fxand w2 255))) (adc16-lu lut 12 (fxand w3 255))))
+                 (s1 (f64+ (f64+ q1 (adc16-lu lut 9 (fxand (fxshr w2 8) 255))) (adc16-lu lut 13 (fxand (fxshr w3 8) 255))))
+                 (s2 (f64+ (f64+ q2 (adc16-lu lut 10 (fxand (fxshr w2 16) 255))) (adc16-lu lut 14 (fxand (fxshr w3 16) 255))))
+                 (s3 (f64+ (f64+ q3 (adc16-lu lut 11 (fxshr w2 24))) (adc16-lu lut 15 (fxshr w3 24))))
+                 (d (f64+ (f64+ s0 s1) (f64+ s2 s3))))
+            (if (or (f64< d t1) (f64< (f64-vec-ref s 1035) (f64-vec-ref s 1032)))
+              (let* (((sm !f64-vec) (f64-beam-merge (f64-vec-set s 0 d) 0 (car emp) (fxshr rp 4) 1 1032 (cdr emp)))
+                     (nt1 (if (f64< (f64-vec-ref sm 1035) (f64-vec-ref sm 1032)) (adc16-inf) (f64-vec-ref sm 1036)))
+                     (nt8 (adc16-thresh nt1 (f64-vec-ref sm 2))))
+                (adc16-scan8 sm cs lut emp (fx+ rp 16) re nt1 nt8))
+              (adc16-scan8 s cs lut emp (fx+ rp 16) re t1 t8)))))))
 
-  ;; Subspaces 8 .. 15 of adc16-scan's row at byte rp: merges the exact distance ((s0 + s1) + (s2 + s3), sj summing
-  ;; subspaces j, j + 4, j + 8, j + 12 in order) unless the beam is full and it is not below t1, then refreshes t1.
-  (def- adc16-rest ((s !f64-vec) (cs str) (lut &f64-vec) (b i64) (ei i32-vec) (eu u8-vec) (rp i64) (re i64) (t1 f64)
-                    (a0 f64) (a1 f64) (a2 f64) (a3 f64)) -> !f64-vec
-    (let* ((w2 (bytes-u32-at cs (fx+ rp 8)))
-           (w3 (bytes-u32-at cs (fx+ rp 12)))
-           (s0 (f64+ (f64+ a0 (adc16-lu lut 8 (fxand w2 255))) (adc16-lu lut 12 (fxand w3 255))))
-           (s1 (f64+ (f64+ a1 (adc16-lu lut 9 (fxand (fxshr w2 8) 255))) (adc16-lu lut 13 (fxand (fxshr w3 8) 255))))
-           (s2 (f64+ (f64+ a2 (adc16-lu lut 10 (fxand (fxshr w2 16) 255))) (adc16-lu lut 14 (fxand (fxshr w3 16) 255))))
-           (s3 (f64+ (f64+ a3 (adc16-lu lut 11 (fxshr w2 24))) (adc16-lu lut 15 (fxshr w3 24))))
-           (d (f64+ (f64+ s0 s1) (f64+ s2 s3))))
-      (if (and (not (f64< (f64-vec-ref s (fx+ b 3)) (f64-vec-ref s b))) (not (f64< d t1)))
-        (adc16-scan s cs lut b ei eu (fx+ rp 16) re t1)
-        (let* (((sm !f64-vec) (f64-beam-merge (f64-vec-set s 0 d) 0 ei (fxshr rp 4) 1 b eu))
-               (nt (if (f64< (f64-vec-ref sm (fx+ b 3)) (f64-vec-ref sm b)) (adc16-inf) (f64-vec-ref sm (fx+ b 4)))))
-          (adc16-scan sm cs lut b ei eu (fx+ rp 16) re nt)))))
+  ;; Initializes adc16 lower-bound scratch slots (s[1]=rem4, s[2]=rem8) and dispatches 8->16 (dsub==1) or 4->8->16.
+  (def- adc16-run ((s !f64-vec) (cs str) (lut &f64-vec) (emp (pair i32-vec u8-vec))
+                   (rp i64) (re i64) (ksub i64) (dsub i64)) -> !f64-vec
+    (let* ((rem8 (lut-rem-sum lut 8 16 ksub 0.0))
+           (inf (adc16-inf)))
+      (if (fx<= dsub 1)
+        (adc16-scan8 (f64-vec-set s 2 rem8) cs lut emp rp re inf inf)
+        (let* ((rem4 (lut-rem-sum lut 4 16 ksub 0.0))
+               ((s1 !f64-vec) (f64-vec-set (f64-vec-set s 1 rem4) 2 rem8))
+               (re2 (fx- re 16)))
+          (adc16-scan s1 cs lut emp rp re2 inf inf inf)))))
+
+  ;; 2-row-unrolled #505-BCE 4->8->16 early-abandon ADC scan of 16-byte code rows [rp..re2+16) into beam 1032 of s.
+  ;; Keeps all 6 integer/ptr params in GPRs (zero TLS spills) and 3 f64 bounds (t1, t4, t8) in XMMs; uses (fx>= rp re2)
+  ;; exit so #505 BCE hoists both u32 loads, rejects on 4 subspaces then 8 subspaces before loading w2/w3, exact sums/ties.
+  (def- adc16-scan ((s !f64-vec) (cs str) (lut &f64-vec) (emp (pair i32-vec u8-vec))
+                    (rp i64) (re2 i64) (t1 f64) (t4 f64) (t8 f64)) -> !f64-vec
+    (if (fx>= rp re2)
+      (adc16-tail s cs lut emp rp (fx+ re2 16) t1 t4 t8)
+      (let* ((wa (bytes-u32-at cs rp))
+             (wb (bytes-u32-at cs (fx+ rp 16)))
+             (a0 (adc16-lu lut 0 (fxand wa 255)))
+             (a1 (adc16-lu lut 1 (fxand (fxshr wa 8) 255)))
+             (a2 (adc16-lu lut 2 (fxand (fxshr wa 16) 255)))
+             (a3 (adc16-lu lut 3 (fxshr wa 24)))
+             (b0 (adc16-lu lut 0 (fxand wb 255)))
+             (b1 (adc16-lu lut 1 (fxand (fxshr wb 8) 255)))
+             (b2 (adc16-lu lut 2 (fxand (fxshr wb 16) 255)))
+             (b3 (adc16-lu lut 3 (fxshr wb 24)))
+             (pa (f64+ (f64+ a0 a1) (f64+ a2 a3)))
+             (pb (f64+ (f64+ b0 b1) (f64+ b2 b3))))
+        (if (and (f64< t4 pa) (f64< t4 pb))
+          (adc16-scan s cs lut emp (fx+ rp 32) re2 t1 t4 t8)
+          (let ((da (if (f64< t4 pa) -1.0 (adc16-eval-rest cs lut rp a0 a1 a2 a3 t8))))
+            (cond
+              ((and (not (f64< da 0.0))
+                    (or (f64< da t1) (f64< (f64-vec-ref s 1035) (f64-vec-ref s 1032))))
+               (adc16-admit s cs lut emp rp re2 da))
+              ((f64< t4 pb) (adc16-scan s cs lut emp (fx+ rp 32) re2 t1 t4 t8))
+              (t
+               (let ((db (adc16-eval-rest cs lut (fx+ rp 16) b0 b1 b2 b3 t8)))
+                 (if (and (not (f64< db 0.0))
+                          (or (f64< db t1) (f64< (f64-vec-ref s 1035) (f64-vec-ref s 1032))))
+                   (adc16-admit s cs lut emp (fx+ rp 16) re2 db)
+                   (adc16-scan s cs lut emp (fx+ rp 32) re2 t1 t4 t8))))))))))
+
+  ;; Trailing single-row handler when remaining bytes <= 16.
+  (def- adc16-tail ((s !f64-vec) (cs str) (lut &f64-vec) (emp (pair i32-vec u8-vec))
+                    (rp i64) (re i64) (t1 f64) (t4 f64) (t8 f64)) -> !f64-vec
+    (if (fx>= rp re)
+      s
+      (let* ((w0 (bytes-u32-at cs rp))
+             (l0 (adc16-lu lut 0 (fxand w0 255)))
+             (l1 (adc16-lu lut 1 (fxand (fxshr w0 8) 255)))
+             (l2 (adc16-lu lut 2 (fxand (fxshr w0 16) 255)))
+             (l3 (adc16-lu lut 3 (fxshr w0 24))))
+        (if (f64< t4 (f64+ (f64+ l0 l1) (f64+ l2 l3)))
+          s
+          (let ((d (adc16-eval-rest cs lut rp l0 l1 l2 l3 t8)))
+            (if (and (not (f64< d 0.0))
+                     (or (f64< d t1) (f64< (f64-vec-ref s 1035) (f64-vec-ref s 1032))))
+              (f64-beam-merge (f64-vec-set s 0 d) 0 (car emp) (fxshr rp 4) 1 1032 (cdr emp))
+              s))))))
+
+  ;; Cold beam-admission path for adc16-scan: merges row rp/16 with exact distance d, refreshes (t1, t4, t8), resumes.
+  (def- adc16-admit ((s !f64-vec) (cs str) (lut &f64-vec) (emp (pair i32-vec u8-vec))
+                     (rp i64) (re2 i64) (d f64)) -> !f64-vec
+    (let* (((sm !f64-vec) (f64-beam-merge (f64-vec-set s 0 d) 0 (car emp) (fxshr rp 4) 1 1032 (cdr emp)))
+           (nt1 (if (f64< (f64-vec-ref sm 1035) (f64-vec-ref sm 1032)) (adc16-inf) (f64-vec-ref sm 1036)))
+           (nt4 (adc16-thresh nt1 (f64-vec-ref sm 1)))
+           (nt8 (adc16-thresh nt1 (f64-vec-ref sm 2))))
+      (adc16-scan sm cs lut emp (fx+ rp 16) re2 nt1 nt4 nt8)))
 
   ;; Positive infinity: the admission bound of adc16-scan while its beam is still filling.
   (def- adc16-inf () -> f64 (f64/ 1.0 0.0))
@@ -872,8 +996,9 @@
     (let* ((n (h/ann-fix (pqindex-n idx)))
            (d (h/ann-fix (pqindex-dim idx)))
            (m (h/ann-fix (pqindex-m idx)))
+           (ksub (h/ann-fix (pqindex-ksub idx)))
            ((lut1 !f64-vec) (fill-lut-f32! q qoff (pqindex-centroids idx) m
-                              (h/ann-fix (pqindex-dsub idx)) (h/ann-fix (pqindex-ksub idx)) 0 0 lut))
+                              (h/ann-fix (pqindex-dsub idx)) ksub 0 0 lut))
            ((s0 !f64-vec) (f64-beam-reset s (adc-beam) cand 0))
            ((s1 !f64-vec) (scan-adc-range! s0 (pqindex-codes idx) m lut1 ei 0 n (adc-beam) eu))
            ((s2 !f64-vec) (f64-beam-sort s1 (adc-beam) cand)))
@@ -916,49 +1041,50 @@
   ;; Extracts ADC hits from affine scratch s and tail-calls back into pq-batch-loop (zero scratch allocs).
   (def- pq-batch-extract ((s !f64-vec) (lut !f64-vec) (idx PqIndex) (queries f32-vec)
                           (i i64) (nq i64) (d i64) (ki i64) (cand i64) (do-rerank bool)
-                          (ei i32-vec) (eu u8-vec) (cs str) (j i64) (hacc (list h/AnnHit))
+                          (emp (pair i32-vec u8-vec)) (cs str) (j i64) (hacc (list h/AnnHit))
                           (acc (list (vec h/AnnHit)))) -> (list (vec h/AnnHit))
     (let ((lim (if do-rerank cand ki)))
       (if (fx>= j lim)
         (let* ((sorted (h/ann-sort-hits hacc))
                (final (if do-rerank (take-top-hits sorted 0 (imin ki (len sorted)) nil) sorted)))
-          (pq-batch-loop s lut idx queries (fx+ i 1) nq d ki cand do-rerank ei eu cs (cons final acc)))
+          (pq-batch-loop s lut idx queries (fx+ i 1) nq d ki cand do-rerank emp cs (cons final acc)))
         (let ((v (f64-vec-ref s (fx+ (adc-beam) (fx+ 4 (fx* 2 j))))))
           (if (not (f64< v 1.0e299))
             (let* ((sorted (h/ann-sort-hits hacc))
                    (final (if do-rerank (take-top-hits sorted 0 (imin ki (len sorted)) nil) sorted)))
-              (pq-batch-loop s lut idx queries (fx+ i 1) nq d ki cand do-rerank ei eu cs (cons final acc)))
+              (pq-batch-loop s lut idx queries (fx+ i 1) nq d ki cand do-rerank emp cs (cons final acc)))
             (let* ((id (f64->int (f64-vec-ref s (fx+ (adc-beam) (fx+ 5 (fx* 2 j))))))
                    (dist (if do-rerank
                            (h/ann-exact-l2-at queries (fx* i d) (pqindex-raw-slab idx) (fx* id d) 0 d 0.0)
                            v)))
-              (pq-batch-extract s lut idx queries i nq d ki cand do-rerank ei eu cs
+              (pq-batch-extract s lut idx queries i nq d ki cand do-rerank emp cs
                 (fx+ j 1) (cons (h/make-annhit id dist) hacc) acc)))))))
 
   ;; Scans code rows [start..n) into beam b while preserving affine ownership of both scratch s and lut: 16-byte rows
-  ;; through the early-abandon adc16-scan over the code string cs, other widths through chunked u8-vec-adc-rows.
+  ;; through the early-abandon adc16-scan over cs, other widths through chunked u8-vec-adc-rows.
   (def- pq-batch-scan ((s !f64-vec) (lut !f64-vec) (idx PqIndex) (queries f32-vec)
                        (i i64) (nq i64) (d i64) (ki i64) (cand i64) (do-rerank bool)
-                       (start i64) (n i64) (m i64) (ei i32-vec) (eu u8-vec) (cs str)
+                       (start i64) (n i64) (m i64) (emp (pair i32-vec u8-vec)) (cs str)
                        (acc (list (vec h/AnnHit)))) -> (list (vec h/AnnHit))
     (cond
       ((fx>= start n)
        (let* (((s2 !f64-vec) (f64-beam-sort s (adc-beam) cand)))
-         (pq-batch-extract s2 lut idx queries i nq d ki cand do-rerank ei eu cs 0 nil acc)))
-      ((fx= m 16)
-       (let (((s1 !f64-vec) (adc16-scan s cs lut (adc-beam) ei eu (fx* start 16) (fx* n 16) (adc16-inf))))
-         (pq-batch-scan s1 lut idx queries i nq d ki cand do-rerank n n m ei eu cs acc)))
+         (pq-batch-extract s2 lut idx queries i nq d ki cand do-rerank emp cs 0 nil acc)))
+      ((and (fx= m 16) (fx> (len cs) 0))
+       (let (((s1 !f64-vec) (adc16-run s cs lut emp (fx* start 16) (fx* n 16)
+                              (h/ann-fix (pqindex-ksub idx)) (h/ann-fix (pqindex-dsub idx)))))
+         (pq-batch-scan s1 lut idx queries i nq d ki cand do-rerank n n m emp cs acc)))
       (t
        (let* ((cnt (imin (adc-chunk) (fx- n start)))
               ((s1 !f64-vec) (u8-vec-adc-rows (pqindex-codes idx) m lut start cnt s))
-              ((s2 !f64-vec) (f64-beam-merge s1 0 ei start cnt (adc-beam) eu)))
+              ((s2 !f64-vec) (f64-beam-merge s1 0 (car emp) start cnt (adc-beam) (cdr emp))))
          (pq-batch-scan s2 lut idx queries i nq d ki cand do-rerank
-           (fx+ start cnt) n m ei eu cs acc)))))
+           (fx+ start cnt) n m emp cs acc)))))
 
   ;; Runs a batch of PQ queries reusing one affine scratch s and one affine LUT across all queries.
   (def- pq-batch-loop ((s !f64-vec) (lut !f64-vec) (idx PqIndex) (queries f32-vec)
                        (i i64) (nq i64) (d i64) (ki i64) (cand i64) (do-rerank bool)
-                       (ei i32-vec) (eu u8-vec) (cs str) (acc (list (vec h/AnnHit)))) -> (list (vec h/AnnHit))
+                       (emp (pair i32-vec u8-vec)) (cs str) (acc (list (vec h/AnnHit)))) -> (list (vec h/AnnHit))
     (if (fx>= i nq)
       (reverse acc)
       (let* ((n (h/ann-fix (pqindex-n idx)))
@@ -966,7 +1092,7 @@
              ((lut1 !f64-vec) (fill-lut-f32! queries (fx* i d) (pqindex-centroids idx) m
                                 (h/ann-fix (pqindex-dsub idx)) (h/ann-fix (pqindex-ksub idx)) 0 0 lut))
              ((s0 !f64-vec) (f64-beam-reset s (adc-beam) cand 0)))
-        (pq-batch-scan s0 lut1 idx queries i nq d ki cand do-rerank 0 n m ei eu cs acc))))
+        (pq-batch-scan s0 lut1 idx queries i nq d ki cand do-rerank 0 n m emp cs acc))))
 
   ;; Builds nq empty hit vectors for empty-index batch queries.
   (def- empty-pq-batch ((nq i64) (acc (list (vec h/AnnHit)))) -> (vec (vec h/AnnHit))
@@ -1005,11 +1131,11 @@
                     ((or (fx> slanes max-l) (fx> (fx* m 256) max-l))
                      (res/Err "pq: scratch exceeds AnnLimits max-lanes"))
                     (t
-                     (res/Ok (apply vec
-                               (pq-batch-loop (f64-vec-make slanes 0.0) (f64-vec-make (fx* m 256) 0.0)
-                                 idx queries 0 nq d ki cand (fx> rk 0)
-                                 (i32-vec-make 0 0) (u8-vec-make 0 0)
-                                 (if (fx= m 16) (bytes-from-tvec (pqindex-codes idx) 0 (fx* n 16)) "") nil))))))))))))))
+                     (let ((cs (if (and (fx= m 16) (fx> nq 1)) (bytes-from-tvec (pqindex-codes idx) 0 (fx* n 16)) ""))
+                           (emp (cons (i32-vec-make 0 0) (u8-vec-make 0 0))))
+                       (res/Ok (apply vec
+                                 (pq-batch-loop (f64-vec-make slanes 0.0) (f64-vec-make (fx* m 256) 0.0)
+                                   idx queries 0 nq d ki cand (fx> rk 0) emp cs nil)))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. IVF-PQ (coarse k-means inverted file + residual PQ encoding)

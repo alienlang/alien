@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 175 fns, 0 structs | 12 effectful]
+// [Alien pure view (js) | 178 fns, 0 structs | 12 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -77,6 +77,40 @@ function al_mod(a, b) { // integer floored modulo: result has the sign of b
   return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+function al_soft_fma(a, b, c, p, minExp) {
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return a * b + c;
+  if (!Number.isFinite(c)) return c;
+  const view = new DataView(new ArrayBuffer(8));
+  function unpack(x) {
+    view.setFloat64(0, x);
+    const bits = view.getBigUint64(0), e = Number((bits >> 52n) & 2047n);
+    const negative = (bits >> 63n) !== 0n;
+    const m = (bits & ((1n << 52n) - 1n)) | (e === 0 ? 0n : 1n << 52n);
+    return [negative ? -m : m, Math.max(1, e) - 1075, negative];
+  }
+  const [am, ae, an] = unpack(a), [bm, be, bn] = unpack(b), [cm, ce, cn] = unpack(c);
+  const pe = ae + be, base = Math.min(pe, ce);
+  const sum = ((am * bm) << BigInt(pe - base)) + (cm << BigInt(ce - base));
+  if (sum === 0n) return an !== bn && cn ? -0 : 0;
+  const mag = sum < 0n ? -sum : sum;
+  const shift = Math.max(0, mag.toString(2).length - p, minExp - base);
+  let q = mag >> BigInt(shift);
+  if (shift > 0) {
+    const half = 1n << BigInt(shift - 1), rem = mag - (q << BigInt(shift));
+    if (rem > half || (rem === half && (q & 1n) !== 0n)) q += 1n;
+  }
+  const e = base + shift;
+  // Construct the scale exactly (including subnormal powers of two).
+  view.setBigUint64(0, e < -1022 ? 1n << BigInt(e + 1074) : BigInt(Math.min(e, 1024) + 1023) << 52n);
+  const rounded = Number(q) * view.getFloat64(0);
+  return sum < 0n ? -rounded : rounded;
+}
+function al_f64_fma(a, b, c) {
+  return al_soft_fma(a, b, c, 53, -1074);
+}
+function al_f32_fma(a, b, c) {
+  return Math.fround(al_soft_fma(Math.fround(a), Math.fround(b), Math.fround(c), 24, -149));
+}
 
 /** Wraps a generated builtin argument expression in the matching xae-expect-* runtime type guard. */
 function xaeBmacWrapArg(expr, kind, bname) {
@@ -198,6 +232,39 @@ function xaeBmacBuild(fname, bname, caps, op, kinds, asym, gsym) {
 function xaeDefB(fname, bname, op, ...kinds) {
   return xaeBmacBuild(fname, bname, null, op, kinds, sym("a#"), sym("g#"));
 }
+
+/** Normalize only FMA NaNs so the source and AIR evaluators model the portable Wasm result. */
+// local
+/** @param {number} x @returns {number} */
+function xaeFmaResult(x) {
+  if ((x === x)) {
+    return x;
+  } else {
+    return bitsToF64(9221120237041090560n);
+  }
+}
+
+/** Delegate to the native exact fallback or fused instruction, not a multiply and add. */
+// local
+/** @param {number} a @param {number} b @param {number} c @returns {number} */
+function xaeFma64(a, b, c) {
+  return xaeFmaResult(al_f64_fma(a, b, c));
+}
+
+/** Round inputs and result at binary32 precision through the public builtin. */
+// local
+/** @param {number} a @param {number} b @param {number} c @returns {number} */
+function xaeFma32(a, b, c) {
+  return xaeFmaResult(al_f32_fma(a, b, c));
+}
+
+xaeDefB(xaeBF64Fma, "f64-fma", xaeFma64, f64numF64, f64numF64, f64numF64);
+
+xaeDefB(xaeBF32Fma, "f32-fma", xaeFma32, f64numF64, f64numF64, f64numF64);
+
+xaeDefB(xaeBF16Widen, "f16-bits->f32", f16BitsToF32, int);
+
+xaeDefB(xaeBF16Narrow, "f32->f16-bits", f32ToF16Bits, f64numF64);
 
 /** Defines a capability-annotated 0-to-3-arg builtin handler delegating to a native Alien primitive. */
 // macro

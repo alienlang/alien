@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 163 fns, 3 structs | 70 effectful]
+# [Alien pure view (python) | 170 fns, 3 structs | 72 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -46,7 +46,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_tls
 
-# export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, acr-tls-session-secrets, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+# export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-write-deadline, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, acr-tls-session-secrets, acr-tls-dir-slots, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
 import acr_net
 
@@ -563,6 +563,10 @@ class AcrTls__TLSConnMeta:
     ticket_scope: str
     ticket_epoch: int
     ticket_base_ns: int
+    c_key_slot: int
+    s_key_slot: int
+    c_sec_slot: int
+    s_sec_slot: int
 
 # Single-owner application traffic state: acquiring the socket epoch spends the previous state. It keeps
 # both traffic secrets for KeyUpdate and per-connection metadata. The field count is a stable
@@ -604,6 +608,28 @@ class AcrTls__TLSServerCfg:
     ticket_lifetime: int
     cert_request_msg: str
     ee_cache: list[tuple[str, str]]
+
+# Seal one bounded TLSInnerPlaintext using a non-moving SecretSlot (zero GC-heap key copy).
+# local
+def acr_tls__tls_seal_slot(cipher: int, slot: int, iv: str, seq: Word64, ct: int, body: str) -> str | None:
+    if ((not al_truthy(tls_seq_ok(seq))) or (al_len(body) > 16384)):
+        return None
+    else:
+        inner = (body + bytes_byte(ct))
+        aad = tls_header(23, al_wrap((al_len(inner) + 16)))
+        return (aad + tls_slot_seal(cipher, slot, tls_nonce(iv, seq), aad, inner))
+
+# Authenticate and decode one encrypted record using a non-moving SecretSlot (zero GC-heap key copy).
+# local
+def acr_tls__tls_decrypt_record_slot(rec: Tlsrecord, cipher: int, slot: int, iv: str, seq: Word64) -> tuple[int, str] | None:
+    if ((not al_num_eq(al_at(rec, 0), 23)) or (not al_truthy(tls_seq_ok(seq)))):
+        return None
+    else:
+        inner = tls_slot_open(cipher, slot, tls_nonce(iv, seq), al_at(rec, 1), al_at(rec, 2))
+        if ((inner is None) or (al_len(inner) > 16624)):
+            return None
+        else:
+            return tls_strip_inner(inner, al_wrap((al_len(inner) - 1)))
 
 # Seal one bounded TLSInnerPlaintext under (key, iv XOR seq), authenticating the exact outer header; nil once seq
 # is exhausted or body exceeds 16 KiB. Sealing is pure: the owner of seq writes the record at most once.
@@ -1548,21 +1574,45 @@ def acr_tls__tls_client_flight(fd: int, hk: dict[str, str], tr: str, cfg: Tlscli
 def acr_tls__tls_client_process_hs(fd: int, hk: dict[str, str], tr: str, cfg: Tlsclientcfg, deadline: int, cipher: int, resumed: bool, peer: str, ticket_alpn: str) -> AcrTls__TLSConnection | None:
     return acr_tls__tls_client_flight(fd, hk, tr, cfg, deadline, 8, tls_seq_zero(), "", make_x509publickey(sym("none"), "", 0), cipher, ticket_alpn, "", peer, resumed)
 
-# Install application traffic keys and secrets only after the expected Finished is verified.
+# Install application traffic keys and secrets in non-moving SecretSlots only after expected Finished is verified.
+# Live traffic keys (c-key, s-key) are cleared to "" on TLSConnection so zero GC copies of active AEAD keys persist.
 # local
 def acr_tls__tls_app_connection(fd: int, ak: dict[str, str], client: bool, cipher: int, alpn: str, peer: str, resumed: bool, res_secret: str) -> AcrTls__TLSConnection:
+    cks = tls_slot_from_key(ak.get(sym("c-key")))
+    sks = tls_slot_from_key(ak.get(sym("s-key")))
+    css = secret_slot_from_bytes(ak.get(sym("c-ap")))
+    sss = secret_slot_from_bytes(ak.get(sym("s-ap")))
     return acr_tls__make_tlsconnection(
         fd,
         client,
-        ak.get(sym("c-key")),
+        "",
         ak.get(sym("c-iv")),
-        ak.get(sym("s-key")),
+        "",
         ak.get(sym("s-iv")),
         tls_seq_zero(),
         tls_seq_zero(),
         ak.get(sym("c-ap")),
         ak.get(sym("s-ap")),
-        acr_tls__make_tlsconnmeta(None, cipher, alpn, peer, "", 0, 0, 0, resumed, res_secret, "", "", 0, 0)
+        acr_tls__make_tlsconnmeta(
+            None,
+            cipher,
+            alpn,
+            peer,
+            "",
+            0,
+            0,
+            0,
+            resumed,
+            res_secret,
+            "",
+            "",
+            0,
+            0,
+            cks,
+            sks,
+            css,
+            sss
+        )
     )
 
 # Send the client's second flight, then install application keys derived from the transcript through
@@ -1691,9 +1741,9 @@ def acr_tls__acr_tls_server_cfg_opts(cert_der: str, key: str, opts: dict[str, st
         (al_truthy(tk_on) and ((tlife <= 0) or (tlife > 604800)))):
         return None
     else:
-        tkey = ("" if (not al_truthy(tk_on)) else (hmac_sha256(
+        tkey = ("" if ((not al_truthy(tk_on)) or (not (roots is None))) else (hmac_sha256(
             tls_psk_ticket_key_32(tk_raw),
-            ("alien-tls13-server-scope-v1" + bytes_u32_be(tlife) + cert_der)
+            ("alien-tls13-server-scope-v2" + bytes_u32_be(tlife) + cert_der)
         ) if (not al_equal(tk_raw, "")) else sys_random_bytes(32)))
         alpn_list = tls_alpn_csv(alpn_s, 0, None)
         return acr_tls__make_tlsservercfg(
@@ -1977,11 +2027,12 @@ def acr_tls__tls_server_emit_ticket(conn: AcrTls__TLSConnection, cfg: AcrTls__TL
         stkt = make_tlsserverticket(cipher, x509_now_seconds(), life, age_add, psk, alpn, peer)
         blob = tls_psk_seal_server_ticket(tkey, nonce12, stkt)
         nst = tls_psk_build_nst(life, age_add, tnonce, blob)
-        seq = acr_tls__tls_write_hs(acr_tls__tlsconnection_fd(conn), acr_tls__tlsconnection_s_key(conn), acr_tls__tlsconnection_s_iv(conn), acr_tls__tlsconnection_s_seq(conn), nst, 0)
-        if (seq is None):
-            return tls_abort(acr_tls__tlsconnection_fd(conn))
+        rec = acr_tls__tls_seal_tx(conn, 22, nst)
+        ok = (None if (rec is None) else acr_tcp_write(acr_tls__tlsconnection_fd(conn), rec, 10000))
+        if (ok is None):
+            return acr_tls__tls_abort_conn_bang(conn)
         else:
-            return acr_tls__tls_update_seq(conn, None, seq)
+            return acr_tls__tls_update_seq(conn, None, tls_seq_next(acr_tls__tlsconnection_s_seq(conn)))
 
 # Verify the reassembled client Finished over ftr (the transcript through the client's last message),
 # then derive application keys from tr (through server Finished) and emit NewSessionTicket if configured.
@@ -2036,17 +2087,57 @@ def acr_tls__tls_update_seq(c: AcrTls__TLSConnection, client_dir: bool, seq: Wor
 
 # RFC 8446 7.2: replace one direction's traffic secret with its "traffic upd" successor under the suite hash,
 # restart its sequence at zero, and record whether this side now owes the peer a KeyUpdate.
+# When live SecretSlots are installed, derives next secret/key/IV SecretSlot -> SecretSlot and wipes old slots.
 # local
 def acr_tls__tls_rotate(c: AcrTls__TLSConnection, client_dir: bool, owed: bool) -> AcrTls__TLSConnection:
-    nx = tls_next_traffic(
-        (
-            acr_tls__tlsconnection_c_secret(c)
-            if al_truthy(client_dir)
-            else acr_tls__tlsconnection_s_secret(c)
-        ),
-        (acr_tls__tlsconnection_c_key(c) if al_truthy(client_dir) else acr_tls__tlsconnection_s_key(c))
+    m = acr_tls__tlsconnection_meta(c)
+    ks = (
+        acr_tls__tlsconnmeta_c_key_slot(m)
+        if al_truthy(client_dir)
+        else acr_tls__tlsconnmeta_s_key_slot(m)
     )
-    return acr_tls__tls_set_dir(c, client_dir, al_at(nx, 0), al_at(nx, 1), al_at(nx, 2), tls_seq_zero(), owed)
+    ss = (
+        acr_tls__tlsconnmeta_c_sec_slot(m)
+        if al_truthy(client_dir)
+        else acr_tls__tlsconnmeta_s_sec_slot(m)
+    )
+    if (ss > 0):
+        nx = tls_slot_next_traffic(acr_tls__tlsconnmeta_cipher(m), ss, ks)
+        m1 = acr_tls__tlsconnmeta_with_update_owed(m, owed)
+        m2 = (
+            acr_tls__tlsconnmeta_with_c_sec_slot(
+                acr_tls__tlsconnmeta_with_c_key_slot(m1, al_at(nx, 1)),
+                al_at(nx, 0)
+            )
+            if al_truthy(client_dir)
+            else acr_tls__tlsconnmeta_with_s_sec_slot(
+                acr_tls__tlsconnmeta_with_s_key_slot(m1, al_at(nx, 1)),
+                al_at(nx, 0)
+            )
+        )
+        return acr_tls__make_tlsconnection(
+            acr_tls__tlsconnection_fd(c),
+            acr_tls__tlsconnection_client(c),
+            ("" if al_truthy(client_dir) else acr_tls__tlsconnection_c_key(c)),
+            (al_at(nx, 2) if al_truthy(client_dir) else acr_tls__tlsconnection_c_iv(c)),
+            (acr_tls__tlsconnection_s_key(c) if al_truthy(client_dir) else ""),
+            (acr_tls__tlsconnection_s_iv(c) if al_truthy(client_dir) else al_at(nx, 2)),
+            (tls_seq_zero() if al_truthy(client_dir) else acr_tls__tlsconnection_c_seq(c)),
+            (acr_tls__tlsconnection_s_seq(c) if al_truthy(client_dir) else tls_seq_zero()),
+            ("" if al_truthy(client_dir) else acr_tls__tlsconnection_c_secret(c)),
+            (acr_tls__tlsconnection_s_secret(c) if al_truthy(client_dir) else ""),
+            m2
+        )
+    else:
+        nx = tls_next_traffic(
+            (
+                acr_tls__tlsconnection_c_secret(c)
+                if al_truthy(client_dir)
+                else acr_tls__tlsconnection_s_secret(c)
+            ),
+            (acr_tls__tlsconnection_c_key(c) if al_truthy(client_dir) else acr_tls__tlsconnection_s_key(c))
+        )
+        return acr_tls__tls_set_dir(c, client_dir, al_at(nx, 0), al_at(nx, 1), al_at(nx, 2), tls_seq_zero(), owed)
 
 # This endpoint's write sequence (the client direction for a client).
 # local
@@ -2069,30 +2160,47 @@ def acr_tls__tls_claim(c: AcrTls__TLSConnection, dir: int, retire: bool) -> AcrT
         (not al_truthy(acr_tcp_owner_cas(acr_tls__tlsconnection_fd(c), lane, e, next)))):
         return None
     elif ((not al_truthy(retire)) and al_num_eq(next, -1)):
-        return tls_abort(acr_tls__tlsconnection_fd(c))
+        return acr_tls__tls_abort_conn_bang(c)
     else:
         return acr_tls__tlsconnection_with_meta(c, acr_tls__tlsconnmeta_with_epoch(m, next))
+
+# Effective key-length tag for record budget checks (16 AES-128, 33 AES-256, 32 ChaCha20).
+# local
+def acr_tls__tls_dir_klen(c: AcrTls__TLSConnection, client_dir: bool) -> int:
+    m = acr_tls__tlsconnection_meta(c)
+    sl = (
+        acr_tls__tlsconnmeta_c_key_slot(m)
+        if al_truthy(client_dir)
+        else acr_tls__tlsconnmeta_s_key_slot(m)
+    )
+    if (sl > 0):
+        return tls_slot_klen_tag(acr_tls__tlsconnmeta_cipher(m))
+    else:
+        return al_len((acr_tls__tlsconnection_c_key(c) if al_truthy(client_dir) else acr_tls__tlsconnection_s_key(c)))
 
 # Seal one record of content type ct under this endpoint's current transmit key and sequence (nil when exhausted).
 # local
 def acr_tls__tls_seal_tx(c: AcrTls__TLSConnection, ct: int, body: str) -> str | None:
     client = acr_tls__tlsconnection_client(c)
-    key = (acr_tls__tlsconnection_c_key(c) if al_truthy(client) else acr_tls__tlsconnection_s_key(c))
+    m = acr_tls__tlsconnection_meta(c)
+    sl = (
+        acr_tls__tlsconnmeta_c_key_slot(m)
+        if al_truthy(client)
+        else acr_tls__tlsconnmeta_s_key_slot(m)
+    )
     seq = acr_tls__tls_write_seq(c)
-    if (tls_seq_count(seq) >= tls_record_limit(al_len(key), None)):
+    iv = (acr_tls__tlsconnection_c_iv(c) if al_truthy(client) else acr_tls__tlsconnection_s_iv(c))
+    if (tls_seq_count(seq) >= tls_record_limit(acr_tls__tls_dir_klen(c, client), None)):
         return None
+    elif (sl > 0):
+        return acr_tls__tls_seal_slot(acr_tls__tlsconnmeta_cipher(m), sl, iv, seq, ct, body)
     else:
-        return acr_tls__tls_seal(key, (acr_tls__tlsconnection_c_iv(c) if al_truthy(client) else acr_tls__tlsconnection_s_iv(c)), seq, ct, body)
+        return acr_tls__tls_seal((acr_tls__tlsconnection_c_key(c) if al_truthy(client) else acr_tls__tlsconnection_s_key(c)), iv, seq, ct, body)
 
 # True once the next transmit record must be a KeyUpdate to keep the key within its RFC 8446 5.5 record budget.
 # local
 def acr_tls__tls_tx_at_limit(c: AcrTls__TLSConnection) -> bool:
-    key = (
-        acr_tls__tlsconnection_c_key(c)
-        if al_truthy(acr_tls__tlsconnection_client(c))
-        else acr_tls__tlsconnection_s_key(c)
-    )
-    return al_bool((tls_seq_count(acr_tls__tls_write_seq(c)) >= al_wrap((tls_record_limit(al_len(key), None) - 1))))
+    return al_bool((tls_seq_count(acr_tls__tls_write_seq(c)) >= al_wrap((tls_record_limit(acr_tls__tls_dir_klen(c, acr_tls__tlsconnection_client(c)), None) - 1))))
 
 # Seal a KeyUpdate under the current transmit key, then switch this side's sending keys (RFC 8446 4.6.3),
 # returning (next state . sealed record); sending it settles any owed update.
@@ -2104,18 +2212,26 @@ def acr_tls__tls_seal_ku(c: AcrTls__TLSConnection, request: bool) -> tuple[AcrTl
     else:
         return cons(acr_tls__tls_rotate(c, acr_tls__tlsconnection_client(c), None), rec)
 
-# Flush the already sealed pending batch. ACR resumes short sends from the exact offset in this string;
-# nil means the offset is no longer available to TLS and this batch must never be retried.
+# Flush the already sealed pending batch before deadline (absolute monotonic ns, or < 0 for the default
+# 10 s per-batch budget). ACR resumes short sends from the exact offset in this string; nil means the
+# offset is no longer available to TLS and this batch must never be retried.
 # local
 # !caps: !io
-def acr_tls__tls_flush(c: AcrTls__TLSConnection, acc: list[str]) -> bool:
+def acr_tls__tls_flush(c: AcrTls__TLSConnection, acc: list[str], deadline: int) -> bool:
     return (
         True
         if (acc is None)
         else (
-            lambda pending:
-                al_equal(acr_tcp_write_opt(acr_tls__tlsconnection_fd(c), pending, 10000), al_len(pending))
-        )(bytes_concat(reverse(acc)))
+            lambda left:
+                (
+                    (
+                        lambda pending:
+                            al_equal(acr_tcp_write_opt(acr_tls__tlsconnection_fd(c), pending, (10000 if (left < 0) else left)), al_len(pending))
+                    )(bytes_concat(reverse(acc)))
+                    if (not al_num_eq(left, 0))
+                    else None
+                )
+        )(tls_ms_left(deadline))
     )
 
 # Pure sealing step of acr-tls-write: seal any owed or budget KeyUpdate and then data from off in records of at
@@ -2143,17 +2259,20 @@ def acr_tls__tls_seal_batch(c: AcrTls__TLSConnection, data: str, off: int, acc: 
         return [c, off, acc]
 
 # Seal and write batches until data is sent. The transmit lane is already claimed, so only this call can seal
-# these sequence numbers; a failed write is terminal (the socket closes), so a sealed sequence is never resealed.
+# these sequence numbers; a failed write is terminal (wiping all slots on c and any rotated successor before closing).
 # local
 # !caps: !io
-def acr_tls__tls_write_loop(c: AcrTls__TLSConnection, data: str, off: int) -> AcrTls__TLSConnection | None:
+def acr_tls__tls_write_loop(c: AcrTls__TLSConnection, data: str, off: int, deadline: int) -> AcrTls__TLSConnection | None:
     b = acr_tls__tls_seal_batch(c, data, off, None, 0)
-    if ((b is None) or (not al_truthy(acr_tls__tls_flush(c, al_at(b, 2))))):
-        return tls_abort(acr_tls__tlsconnection_fd(c))
+    if (b is None):
+        return acr_tls__tls_abort_conn_bang(c)
+    elif (not al_truthy(acr_tls__tls_flush(c, al_at(b, 2), deadline))):
+        acr_tls__tls_wipe_conn_slots_bang(al_at(b, 0))
+        return acr_tls__tls_abort_conn_bang(c)
     elif (al_at(b, 1) >= al_len(data)):
         return al_at(b, 0)
     else:
-        return acr_tls__tls_write_loop(al_at(b, 0), data, al_at(b, 1))
+        return acr_tls__tls_write_loop(al_at(b, 0), data, al_at(b, 1), deadline)
 
 # Write application data, first sending any KeyUpdate the peer requested and rotating before a key reaches its
 # record limit (2^23 AES-128-GCM, 2^36 ChaCha20-Poly1305). Use only the returned state: nil for a stale or
@@ -2164,7 +2283,20 @@ def acr_tls__acr_tls_write(conn: AcrTls__TLSConnection, data: str) -> AcrTls__TL
     if (c is None):
         return None
     else:
-        return acr_tls__tls_write_loop(c, data, 0)
+        return acr_tls__tls_write_loop(c, data, 0, -1)
+
+# Write application data bounded by one absolute monotonic deadline (sys-time-ns / acr-monotonic-ns); a
+# deadline <= 0 or already reached fails closed instead of waiting indefinitely. Use only the returned state:
+# nil for a stale or handed-off state leaves the socket alone, otherwise nil is terminal and closes the socket.
+# !caps: !io
+def acr_tls__acr_tls_write_deadline(conn: AcrTls__TLSConnection, data: str, deadline_ns: int) -> AcrTls__TLSConnection | None:
+    c = acr_tls__tls_claim(conn, 1, None)
+    if (c is None):
+        return None
+    elif ((deadline_ns <= 0) or al_num_eq(tls_ms_left(deadline_ns), 0)):
+        return acr_tls__tls_abort_conn_bang(c)
+    else:
+        return acr_tls__tls_write_loop(c, data, 0, deadline_ns)
 
 # Send a TLS 1.3 KeyUpdate and move to the next sending keys; request-peer asks the peer to update too.
 # Use only the returned state; nil as for acr-tls-write.
@@ -2175,10 +2307,13 @@ def acr_tls__acr_tls_key_update(conn: AcrTls__TLSConnection, request_peer: bool)
         return None
     else:
         ku = acr_tls__tls_seal_ku(c, request_peer)
-        if ((not (ku is None)) and al_truthy(acr_tls__tls_flush(c, [tail(ku)]))):
+        if (ku is None):
+            return acr_tls__tls_abort_conn_bang(c)
+        elif al_truthy(acr_tls__tls_flush(c, [tail(ku)], -1)):
             return head(ku)
         else:
-            return tls_abort(acr_tls__tlsconnection_fd(conn))
+            acr_tls__tls_wipe_conn_slots_bang(head(ku))
+            return acr_tls__tls_abort_conn_bang(c)
 
 # Atomically retire both directions of the original socket owner. A stale handoff has no side effects.
 # !caps: !io
@@ -2187,20 +2322,32 @@ def acr_tls__acr_tls_handoff(conn: AcrTls__TLSConnection) -> AcrTls__TLSConnecti
 
 # Consume the original state and create write-only and read-only owners for the WSS actor pair.
 # One CAS retires the original epoch and enables both lanes without losing buffered input or sequences.
+# Each lane receives strictly its own direction's SecretSlots (zeroing the peer lane's slots) so wipes never race.
 # !caps: !io
 def acr_tls__acr_tls_handoff_duplex(conn: AcrTls__TLSConnection) -> tuple[AcrTls__TLSConnection, AcrTls__TLSConnection] | None:
     m = acr_tls__tlsconnection_meta(conn)
     if (al_num_eq(acr_tls__tlsconnmeta_lane(m), 0) and
         al_truthy(acr_tcp_owner_cas(acr_tls__tlsconnection_fd(conn), 0, acr_tls__tlsconnmeta_epoch(m), -2))):
+        cli = acr_tls__tlsconnection_client(conn)
+        m_tx0 = (
+            acr_tls__tlsconnmeta_with_s_sec_slot(acr_tls__tlsconnmeta_with_s_key_slot(m, 0), 0)
+            if al_truthy(cli)
+            else acr_tls__tlsconnmeta_with_c_sec_slot(acr_tls__tlsconnmeta_with_c_key_slot(m, 0), 0)
+        )
+        m_rx0 = (
+            acr_tls__tlsconnmeta_with_c_sec_slot(acr_tls__tlsconnmeta_with_c_key_slot(m, 0), 0)
+            if al_truthy(cli)
+            else acr_tls__tlsconnmeta_with_s_sec_slot(acr_tls__tlsconnmeta_with_s_key_slot(m, 0), 0)
+        )
         return cons(
             acr_tls__tlsconnection_with_meta(
                 conn,
-                acr_tls__tlsconnmeta_with_epoch(acr_tls__tlsconnmeta_with_lane(m, 1), -2)
+                acr_tls__tlsconnmeta_with_epoch(acr_tls__tlsconnmeta_with_lane(m_tx0, 1), -2)
             ),
             acr_tls__tlsconnection_with_meta(
                 conn,
                 acr_tls__tlsconnmeta_with_update_owed(
-                    acr_tls__tlsconnmeta_with_epoch(acr_tls__tlsconnmeta_with_lane(m, 2), 0),
+                    acr_tls__tlsconnmeta_with_epoch(acr_tls__tlsconnmeta_with_lane(m_rx0, 2), 0),
                     None
                 )
             )
@@ -2238,7 +2385,7 @@ def acr_tls__tls_limit_self_check() -> bool:
         tls_seq_zero(),
         sec,
         sec,
-        acr_tls__make_tlsconnmeta(None, 4865, "", "", "", 0, 0, 0, None, "", "", "", 0, 0)
+        acr_tls__make_tlsconnmeta(None, 4865, "", "", "", 0, 0, 0, None, "", "", "", 0, 0, 0, 0, 0, 0)
     )
     b = acr_tls__tls_seal_batch(conn, "hi", 0, None, 0)
     recs = (None if (b is None) else reverse(al_at(b, 2)))
@@ -2260,7 +2407,7 @@ def acr_tls__tls_limit_self_check() -> bool:
         tls_seq_zero(),
         sec,
         sec,
-        acr_tls__make_tlsconnmeta(None, 4867, "", "", "", 0, 0, 0, None, "", "", "", 0, 0)
+        acr_tls__make_tlsconnmeta(None, 4867, "", "", "", 0, 0, 0, None, "", "", "", 0, 0, 0, 0, 0, 0)
     )
     return (
         (
@@ -2386,26 +2533,38 @@ def acr_tls__tls_ph_apply(c: AcrTls__TLSConnection, msgs: list[str], aligned: bo
 # !caps: (!io !e)
 def acr_tls__tls_read_loop[R](conn: AcrTls__TLSConnection, deadline: int, pend: list[str], have: int, want: int, budget: int, notify: Callable[[], bool]) -> tuple[AcrTls__TLSConnection, R] | None:
     client = acr_tls__tlsconnection_client(conn)
+    m = acr_tls__tlsconnection_meta(conn)
     seq = (
         acr_tls__tlsconnection_s_seq(conn)
         if al_truthy(client)
         else acr_tls__tlsconnection_c_seq(conn)
+    )
+    rslot = (
+        acr_tls__tlsconnmeta_s_key_slot(m)
+        if al_truthy(client)
+        else acr_tls__tlsconnmeta_c_key_slot(m)
     )
     rkey = (
         acr_tls__tlsconnection_s_key(conn)
         if al_truthy(client)
         else acr_tls__tlsconnection_c_key(conn)
     )
-    if ((budget <= 0) or (not al_truthy(acr_tls__tls_rx_budget_ok(seq, rkey)))):
+    rklen = acr_tls__tls_dir_klen(conn, al_bool((not al_truthy(client))))
+    if ((budget <= 0) or
+        (not (al_truthy(tls_seq_ok(seq)) and (tls_seq_count(seq) < tls_record_limit(rklen, True))))):
         return None
     else:
-        m = acr_tls__tlsconnection_meta(conn)
         rr = acr_tls__tls_buf_record(acr_tls__tlsconnection_fd(conn), acr_tls__tlsconnmeta_rbuf(m), acr_tls__tlsconnmeta_roff(m), deadline)
         rec = (None if (rr is None) else al_at(rr, 0))
+        riv = (acr_tls__tlsconnection_s_iv(conn) if al_truthy(client) else acr_tls__tlsconnection_c_iv(conn))
         dec = (
             None
             if (rec is None)
-            else acr_tls__tls_decrypt_record(rec, rkey, (acr_tls__tlsconnection_s_iv(conn) if al_truthy(client) else acr_tls__tlsconnection_c_iv(conn)), seq)
+            else (
+                acr_tls__tls_decrypt_record_slot(rec, acr_tls__tlsconnmeta_cipher(m), rslot, riv, seq)
+                if (rslot > 0)
+                else acr_tls__tls_decrypt_record(rec, rkey, riv, seq)
+            )
         )
         if (dec is None):
             return None
@@ -2438,9 +2597,15 @@ def acr_tls__tls_read_loop[R](conn: AcrTls__TLSConnection, deadline: int, pend: 
                             else c2
                         )
                         if (al_truthy(signal) and (not al_truthy(notify()))):
+                            acr_tls__tls_wipe_conn_slots_bang(ready)
                             return None
                         else:
-                            return acr_tls__tls_read_loop(ready, deadline, al_at(sp, 1), al_at(sp, 2), al_at(sp, 3), al_wrap((budget - 1)), notify)
+                            res = acr_tls__tls_read_loop(ready, deadline, al_at(sp, 1), al_at(sp, 2), al_at(sp, 3), al_wrap((budget - 1)), notify)
+                            if (res is None):
+                                acr_tls__tls_wipe_conn_slots_bang(ready)
+                                return None
+                            else:
+                                return res
             elif (not al_num_eq(have, 0)):
                 return None
             elif (al_num_eq(ct, 23) or
@@ -2448,6 +2613,9 @@ def acr_tls__tls_read_loop[R](conn: AcrTls__TLSConnection, deadline: int, pend: 
                     al_num_eq(al_len(body), 2) and
                     al_num_eq(al_at(body, 0), 1) and
                     al_num_eq(al_at(body, 1), 0))):
+                if ((not al_num_eq(ct, 23)) and
+                    al_num_eq(acr_tls__tlsconnmeta_lane(acr_tls__tlsconnection_meta(next)), 2)):
+                    acr_tls__tls_wipe_conn_slots_bang(next)
                 return cons(next, (body if al_num_eq(ct, 23) else sym("eof")))
             else:
                 return None
@@ -2533,7 +2701,7 @@ def acr_tls__tls_post_hs_self_check() -> bool:
         make_word64(0, 7),
         sec,
         sec,
-        acr_tls__make_tlsconnmeta(None, 4867, "", "", "", 0, 0, 0, None, "", "", "", 0, 0)
+        acr_tls__make_tlsconnmeta(None, 4867, "", "", "", 0, 0, 0, None, "", "", "", 0, 0, 0, 0, 0, 0)
     )
     ku = (bytes_byte(24) + bytes_u24_be(1) + bytes_byte(1))
     nst = (bytes_byte(4) + bytes_u24_be(15) + bytes_u32_be(3600) + bytes_u32_be(0) + bytes_byte(1) + "a" + bytes_u16_be(1) + "b" + bytes_u16_be(0))
@@ -2561,7 +2729,7 @@ def acr_tls__tls_post_hs_self_check() -> bool:
         tls_seq_zero(),
         sec,
         sec,
-        acr_tls__make_tlsconnmeta(None, 4867, "", "", "", 0, 0, 0, None, sec, "", "", 0, 0)
+        acr_tls__make_tlsconnmeta(None, 4867, "", "", "", 0, 0, 0, None, sec, "", "", 0, 0, 0, 0, 0, 0)
     ), sec, 1796577727, 27842997000000)
     cap0 = acr_tls__tls_ph_apply(anc, [nst], True, 27843017000000)
     tkt0 = ("" if (cap0 is None) else acr_tls__acr_tls_take_ticket(cap0))
@@ -2634,7 +2802,7 @@ def acr_tls__tls_post_hs_self_check() -> bool:
         else None
     )
 
-# Spend the RX state before opening records. Failed claimed reads close; rejected claims leave the socket alone.
+# Spend the RX state before opening records. Failed claimed reads wipe slots & close; rejected claims leave socket alone.
 # local
 # !caps: (!io !e)
 def acr_tls__tls_read_owned[R](conn: AcrTls__TLSConnection, timeout_ms: int, notify: Callable[[], bool]) -> tuple[AcrTls__TLSConnection, R] | None:
@@ -2644,7 +2812,7 @@ def acr_tls__tls_read_owned[R](conn: AcrTls__TLSConnection, timeout_ms: int, not
     else:
         result = acr_tls__tls_read_loop(c, tls_deadline(timeout_ms), None, 0, -1, 32, notify)
         if (result is None):
-            return tls_abort(acr_tls__tlsconnection_fd(c))
+            return acr_tls__tls_abort_conn_bang(c)
         else:
             return result
 
@@ -2670,20 +2838,53 @@ def acr_tls__acr_tls_read_duplex[R](conn: AcrTls__TLSConnection, timeout_ms: int
 # !caps: !io
 def acr_tls__tls_send_close(c: AcrTls__TLSConnection) -> bool:
     rec = acr_tls__tls_seal_tx(c, 21, bytes_u16_be(256))
-    return (acr_tls__tls_flush(c, [rec]) if (not (rec is None)) else None)
+    return (acr_tls__tls_flush(c, [rec], -1) if (not (rec is None)) else None)
 
-# Consume TLS state and send close_notify. On success the socket owner must drain/close the raw fd;
-# on failure close immediately because the last write's offset may be unknown.
+# Wipe all live SecretSlots on conn (idempotent no-op for already-wiped or 0 slots).
+# local
+def acr_tls__tls_wipe_conn_slots_bang(c: AcrTls__TLSConnection) -> bool:
+    m = acr_tls__tlsconnection_meta(c)
+    return tls_slot_wipe_all_bang(
+        acr_tls__tlsconnmeta_c_key_slot(m),
+        acr_tls__tlsconnmeta_s_key_slot(m),
+        acr_tls__tlsconnmeta_c_sec_slot(m),
+        acr_tls__tlsconnmeta_s_sec_slot(m)
+    )
+
+# Wipe all live SecretSlots on conn and abort the underlying socket, returning nil.
+# local
+# !caps: !io
+def acr_tls__tls_abort_conn_bang[A](c: AcrTls__TLSConnection) -> A | None:
+    acr_tls__tls_wipe_conn_slots_bang(c)
+    return tls_abort(acr_tls__tlsconnection_fd(c))
+
+# Export cipher and live SecretSlot handles #(cipher c-key-slot s-key-slot c-sec-slot s-sec-slot) for acr_grpc_tls.
+def acr_tls__acr_tls_dir_slots(conn: AcrTls__TLSConnection) -> tuple[int, int, int, int, int]:
+    m = acr_tls__tlsconnection_meta(conn)
+    return [
+        acr_tls__tlsconnmeta_cipher(m),
+        acr_tls__tlsconnmeta_c_key_slot(m),
+        acr_tls__tlsconnmeta_s_key_slot(m),
+        acr_tls__tlsconnmeta_c_sec_slot(m),
+        acr_tls__tlsconnmeta_s_sec_slot(m)
+    ]
+
+# Consume TLS state, send close_notify, and deterministically wipe all live SecretSlots.
 # !caps: !io
 def acr_tls__acr_tls_close_notify(conn: AcrTls__TLSConnection) -> bool:
     c = acr_tls__tls_claim(conn, 1, True)
-    if ((c is None) or al_truthy(acr_tls__tls_send_close(c))):
-        return al_bool((not (c is None)))
-    else:
-        tls_abort(acr_tls__tlsconnection_fd(c))
+    if (c is None):
         return None
+    else:
+        ok = acr_tls__tls_send_close(c)
+        acr_tls__tls_wipe_conn_slots_bang(c)
+        if al_truthy(ok):
+            return True
+        else:
+            tls_abort(acr_tls__tlsconnection_fd(c))
+            return None
 
-# Consume the live state, send close_notify when possible and release the socket once.
+# Consume the live state, send close_notify when possible, wipe all live SecretSlots, and release the socket once.
 # !caps: !io
 def acr_tls__acr_tls_close(conn: AcrTls__TLSConnection) -> bool:
     c = acr_tls__tls_claim(conn, 1, True)
@@ -2691,11 +2892,12 @@ def acr_tls__acr_tls_close(conn: AcrTls__TLSConnection) -> bool:
         return None
     else:
         acr_tls__tls_send_close(c)
+        acr_tls__tls_wipe_conn_slots_bang(c)
         return acr_tcp_close(acr_tls__tlsconnection_fd(c))
 
-# Copy of conn with every traffic key, IV, traffic and resumption secret, ticket and read-ahead dropped and the
-# fd and epoch retired, so rebinding the caller's handle releases the last references to the session secrets.
+# Deterministically wipe all SecretSlots and return a scrubbed handle with empty strings and retired fd/epoch.
 def acr_tls__acr_tls_scrub(conn: AcrTls__TLSConnection) -> AcrTls__TLSConnection:
+    _w = acr_tls__tls_wipe_conn_slots_bang(conn)
     m = acr_tls__tlsconnection_meta(conn)
     return acr_tls__make_tlsconnection(
         -1,
@@ -2721,6 +2923,10 @@ def acr_tls__acr_tls_scrub(conn: AcrTls__TLSConnection) -> AcrTls__TLSConnection
             "",
             "",
             "",
+            0,
+            0,
+            0,
+            0,
             0,
             0
         )

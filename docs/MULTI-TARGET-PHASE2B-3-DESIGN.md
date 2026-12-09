@@ -25,18 +25,96 @@ In `src/xa_air.aln`, define named capability mask helpers derived directly from 
 ### 1.2 Ten Canonical Target Descriptors (`xa-tgt-lookup`)
 8-tuple `(name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain)`. Note that kernel-common (`"linux-kernel"`) and glibc-userland (`"linux-glibc"`) tags are **explicitly split** so Android NEVER silently inherits glibc-specific routines:
 
-| Canonical Triple | Aliases | `isa` | `os` | `obj-fmt` | `sym-pfx` | `macho-plat` | `caps-deny` | `impl-chain` |
-|---|---|---|---|---|---|---|---|---|
-| `x86-64-linux` | `x86_64-linux`, `x86-64` | `"x86-64"` | `"linux"` | `"elf64"` | `""` | `0` | `0` | `("x86-64-linux" "linux-glibc" "linux" "linux-kernel" "x86-64" "portable")` |
-| `aarch64-linux` | `arm64-linux`, `aarch64` | `"aarch64"` | `"linux"` | `"elf64"` | `""` | `0` | `0` | `("aarch64-linux" "linux-glibc" "linux" "linux-kernel" "aarch64" "portable")` |
-| `aarch64-apple-darwin` | `aarch64-darwin`, `arm64-apple-darwin`, `arm64-macos` | `"aarch64"` | `"darwin"` | `"macho64"` | `"_"` | `1` | `0` | `("aarch64-apple-darwin" "darwin" "apple" "aarch64" "portable")` |
-| `aarch64-apple-ios` | `arm64-ios` | `"aarch64"` | `"ios"` | `"macho64"` | `"_"` | `2` | `80` | `("aarch64-apple-ios" "ios" "apple" "aarch64" "portable")` |
-| `aarch64-apple-ios-sim` | `arm64-ios-sim` | `"aarch64"` | `"ios-sim"` | `"macho64"` | `"_"` | `7` | `80` | `("aarch64-apple-ios-sim" "ios-sim" "ios" "apple" "aarch64" "portable")` |
-| `aarch64-linux-android` | `aarch64-android`, `arm64-android`, `android-arm64` | `"aarch64"` | `"android"` | `"elf64"` | `""` | `0` | `112` | `("aarch64-linux-android" "android" "linux-kernel" "aarch64" "portable")` |
-| `x86-64-linux-android` | `x86_64-linux-android`, `android-x64` | `"x86-64"` | `"android"` | `"elf64"` | `""` | `0` | `112` | `("x86-64-linux-android" "android" "linux-kernel" "x86-64" "portable")` |
-| `x86-64-pc-windows-msvc` | `x86_64-pc-windows-msvc`, `x86-64-windows`, `win64` | `"x86-64"` | `"windows"` | `"coff64"` | `""` | `0` | `64` | `("x86-64-pc-windows-msvc" "windows" "x86-64" "portable")` |
-| `wasm32-unknown-unknown` | `wasm32`, `wasm32-web` | `"wasm32"` | `"wasm"` | `"wasm32"` | `""` | `0` | `126` | `("wasm32-unknown-unknown" "wasm32" "portable")` |
-| `wasm32-wasi` | `wasm32-wasip1` | `"wasm32"` | `"wasi"` | `"wasm32"` | `""` | `0` | `120` | `("wasm32-wasi" "wasi" "wasm32" "portable")` |
+- **`x86-64-linux`:**
+  - **Aliases:** `x86_64-linux`, `x86-64`
+  - **`isa`:** `"x86-64"`
+  - **`os`:** `"linux"`
+  - **`obj-fmt`:** `"elf64"`
+  - **`sym-pfx`:** `""`
+  - **`macho-plat`:** `0`
+  - **`caps-deny`:** `0`
+  - **`impl-chain`:** `("x86-64-linux" "linux-glibc" "linux" "linux-kernel" "x86-64" "portable")`
+- **`aarch64-linux`:**
+  - **Aliases:** `arm64-linux`, `aarch64`
+  - **`isa`:** `"aarch64"`
+  - **`os`:** `"linux"`
+  - **`obj-fmt`:** `"elf64"`
+  - **`sym-pfx`:** `""`
+  - **`macho-plat`:** `0`
+  - **`caps-deny`:** `0`
+  - **`impl-chain`:** `("aarch64-linux" "linux-glibc" "linux" "linux-kernel" "aarch64" "portable")`
+- **`aarch64-apple-darwin`:**
+  - **Aliases:** `aarch64-darwin`, `arm64-apple-darwin`, `arm64-macos`
+  - **`isa`:** `"aarch64"`
+  - **`os`:** `"darwin"`
+  - **`obj-fmt`:** `"macho64"`
+  - **`sym-pfx`:** `"_"`
+  - **`macho-plat`:** `1`
+  - **`caps-deny`:** `0`
+  - **`impl-chain`:** `("aarch64-apple-darwin" "darwin" "apple" "aarch64" "portable")`
+- **`aarch64-apple-ios`:**
+  - **Aliases:** `arm64-ios`
+  - **`isa`:** `"aarch64"`
+  - **`os`:** `"ios"`
+  - **`obj-fmt`:** `"macho64"`
+  - **`sym-pfx`:** `"_"`
+  - **`macho-plat`:** `2`
+  - **`caps-deny`:** `80`
+  - **`impl-chain`:** `("aarch64-apple-ios" "ios" "apple" "aarch64" "portable")`
+- **`aarch64-apple-ios-sim`:**
+  - **Aliases:** `arm64-ios-sim`
+  - **`isa`:** `"aarch64"`
+  - **`os`:** `"ios-sim"`
+  - **`obj-fmt`:** `"macho64"`
+  - **`sym-pfx`:** `"_"`
+  - **`macho-plat`:** `7`
+  - **`caps-deny`:** `80`
+  - **`impl-chain`:** `("aarch64-apple-ios-sim" "ios-sim" "ios" "apple" "aarch64" "portable")`
+- **`aarch64-linux-android`:**
+  - **Aliases:** `aarch64-android`, `arm64-android`, `android-arm64`
+  - **`isa`:** `"aarch64"`
+  - **`os`:** `"android"`
+  - **`obj-fmt`:** `"elf64"`
+  - **`sym-pfx`:** `""`
+  - **`macho-plat`:** `0`
+  - **`caps-deny`:** `112`
+  - **`impl-chain`:** `("aarch64-linux-android" "android" "linux-kernel" "aarch64" "portable")`
+- **`x86-64-linux-android`:**
+  - **Aliases:** `x86_64-linux-android`, `android-x64`
+  - **`isa`:** `"x86-64"`
+  - **`os`:** `"android"`
+  - **`obj-fmt`:** `"elf64"`
+  - **`sym-pfx`:** `""`
+  - **`macho-plat`:** `0`
+  - **`caps-deny`:** `112`
+  - **`impl-chain`:** `("x86-64-linux-android" "android" "linux-kernel" "x86-64" "portable")`
+- **`x86-64-pc-windows-msvc`:**
+  - **Aliases:** `x86_64-pc-windows-msvc`, `x86-64-windows`, `win64`
+  - **`isa`:** `"x86-64"`
+  - **`os`:** `"windows"`
+  - **`obj-fmt`:** `"coff64"`
+  - **`sym-pfx`:** `""`
+  - **`macho-plat`:** `0`
+  - **`caps-deny`:** `64`
+  - **`impl-chain`:** `("x86-64-pc-windows-msvc" "windows" "x86-64" "portable")`
+- **`wasm32-unknown-unknown`:**
+  - **Aliases:** `wasm32`, `wasm32-web`
+  - **`isa`:** `"wasm32"`
+  - **`os`:** `"wasm"`
+  - **`obj-fmt`:** `"wasm32"`
+  - **`sym-pfx`:** `""`
+  - **`macho-plat`:** `0`
+  - **`caps-deny`:** `126`
+  - **`impl-chain`:** `("wasm32-unknown-unknown" "wasm32" "portable")`
+- **`wasm32-wasi`:**
+  - **Aliases:** `wasm32-wasip1`
+  - **`isa`:** `"wasm32"`
+  - **`os`:** `"wasi"`
+  - **`obj-fmt`:** `"wasm32"`
+  - **`sym-pfx`:** `""`
+  - **`macho-plat`:** `0`
+  - **`caps-deny`:** `120`
+  - **`impl-chain`:** `("wasm32-wasi" "wasi" "wasm32" "portable")`
 
 Target predicates in `src/xa_air.aln`:
 - Existing `xa-tgt-linux-p` stays `(equal (nth 2 td) "linux")` (pure GNU/static Linux).
@@ -233,13 +311,26 @@ Windows x64 NEVER touches `gs:` (which points to the Windows TEB) and NEVER uses
 ### 5.3 PE/COFF x86-64 `.obj` Writer & Real `.pdata`/`.xdata` Unwind Records (`src/xa_obj_coff.aln`)
 - **Sections**: `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, `.pdata` (`IMAGE_FILE_MACHINE_AMD64 = 0x8664`, `TimeDateStamp = 0`).
 - **COFF Relocation Semantics Table** (REL inline addends, NOT ELF RELA!):
-  | Relocation Kind | COFF Type | Inline Section Bytes Written | Use Case |
-  |---|---|---|---|
-  | `x64-plt32` / `call rel32` | `IMAGE_REL_AMD64_REL32 (4)` | `addend + 4` (`0` for standard `call rel32`) | Direct calls & RIP-rel with 0 trailing bytes |
-  | `x64-pc32` (0 trailing imm) | `IMAGE_REL_AMD64_REL32 (4)` | `addend + 4` | `lea reg, [rip+disp32]`, `mov reg, [rip+disp32]` |
-  | `x64-pc32` (`K=1..5` trailing bytes) | `IMAGE_REL_AMD64_REL32_1..5 (5..9)` | `addend + 4 + K` | RIP-rel instructions with `K`-byte immediate |
-  | `x64-abs64` | `IMAGE_REL_AMD64_ADDR64 (1)` | `addend` (8 bytes LE) | `.data`/`.rdata` 64-bit symbol pointers |
-  | `.pdata` RVA | `IMAGE_REL_AMD64_ADDR32NB (3)` | `offset` (4 bytes LE) | `BeginAddress`, `EndAddress`, `UnwindInfoAddress` |
+  - **`x64-plt32` / `call rel32`:**
+    - **COFF Type:** `IMAGE_REL_AMD64_REL32 (4)`
+    - **Inline Section Bytes Written:** `addend + 4` (`0` for standard `call rel32`)
+    - **Use Case:** Direct calls & RIP-rel with 0 trailing bytes
+  - **`x64-pc32` (0 trailing imm):**
+    - **COFF Type:** `IMAGE_REL_AMD64_REL32 (4)`
+    - **Inline Section Bytes Written:** `addend + 4`
+    - **Use Case:** `lea reg, [rip+disp32]`, `mov reg, [rip+disp32]`
+  - **`x64-pc32` (`K=1..5` trailing bytes):**
+    - **COFF Type:** `IMAGE_REL_AMD64_REL32_1..5 (5..9)`
+    - **Inline Section Bytes Written:** `addend + 4 + K`
+    - **Use Case:** RIP-rel instructions with `K`-byte immediate
+  - **`x64-abs64`:**
+    - **COFF Type:** `IMAGE_REL_AMD64_ADDR64 (1)`
+    - **Inline Section Bytes Written:** `addend` (8 bytes LE)
+    - **Use Case:** `.data`/`.rdata` 64-bit symbol pointers
+  - **`.pdata` RVA:**
+    - **COFF Type:** `IMAGE_REL_AMD64_ADDR32NB (3)`
+    - **Inline Section Bytes Written:** `offset` (4 bytes LE)
+    - **Use Case:** `BeginAddress`, `EndAddress`, `UnwindInfoAddress`
 - **Prologue-Derived `.xdata` / `.pdata` Unwind Records**:
   - Emit a 12-byte `RUNTIME_FUNCTION` entry in `.pdata` (3 `IMAGE_REL_AMD64_ADDR32NB` relocs) for **every non-leaf function** (user `def`, runtime routines, `export-c` trampolines, lifecycle exports, `ffi-callback` thunks).
   - Derive `.xdata` `UNWIND_INFO` (`Version=1, Flags=0`) directly from the function's actual prologue metadata: `UWOP_PUSH_NONVOL (0)`, `UWOP_SET_FPREG (3)`, `UWOP_ALLOC_SMALL (2)` when frame `<= 128B`, **`UWOP_ALLOC_LARGE (1)`** when frame `> 128B`, and **`UWOP_SAVE_XMM128 (8)`** for saved `xmm6..xmm15`, emitted in descending `CodeOffset` order with even-slot padding!
@@ -355,14 +446,24 @@ Implemented as an **Alien script** (`tools/scripts/mt-swarm.aln`, run via `alien
 - `Makefile` (exact 44 `COMPILER_MODULES`), `tools/xa_self_test.aln`, `tools/xa_run_tests.aln`.
 
 ### Wave 1: 6 Strictly Disjoint Parallel Neon Workers (ZERO Overlapping Files!)
-| Worker | Branch (`refs/heads/...`) | Exclusive Owned Files (100% Disjoint) |
-|---|---|---|
-| **W1: Apple 2B + Android PAL + CI** | `feat/mt2-w1-apple-android` | `src/xa_air_rt_pal.aln`, `src/xa_air_rt_w1_sys.aln`, `src/xa_air_rt_w2_par.aln`, `src/xa_acr_reactor.aln`, `src/xa_acr_runtime.aln`, `src/xa_acr_dirty_io.aln`, `src/xa_acr_compile_a64.aln`, `.github/workflows/multi-target.yml`, `tests/multi_target/phase2b_apple_test.aln`, `tests/multi_target/android_ndk_test.aln` |
-| **W2: FFI v2 Frontend, Lowering & 5 Tools** | `feat/mt2-w2-ffiv2-front` | `src/xa_ffi_abi.aln`, `src/xa_comp_mac.aln`, `src/xa_air_lower.aln`, `tools/xa_fmt.aln`, `tools/xa_render.aln`, `tools/xa_eval_ext.aln`, `tools/xa_verify.aln`, `tools/xa_lean.aln`, `tests/multi_target/ffi_v2_test.aln` |
-| **W3: Wasm32 Encoder & AIR-L Backend** | `feat/mt2-w3-wasm32` | `src/xa_obj_wasm.aln`, `src/xa_be_wasm.aln`, `tests/multi_target/wasm32_e2e_test.aln` |
-| **W4: Win64 COFF, Win32 PAL, `tc-r15` & x64 FFI v2** | `feat/mt2-w4-win64-x64` | `src/xa_obj_coff.aln`, `src/xa_air_rt_pal_win.aln`, `src/xa_ir_asm.aln`, `src/xa_be_x64.aln`, `tests/multi_target/win64_coff_test.aln` |
-| **W5: AArch64 FFI v2, Driver, CLI & XCFramework** | `feat/mt2-w5-a64-cli` | `src/xa_be_a64.aln`, `src/xa_comp_mod.aln`, `tools/xa_cli.aln`, `tools/scripts/build-xcframework.aln`, `tests/multi_target/a64_ffi2_cli_test.aln` |
-| **W6: `exact-markdown` PoC & Persistent Alien Swarm** | `feat/mt2-w6-exact-swarm` | `tests/multi_target/exact_markdown_poc/*`, `tests/multi_target/mt_perf_bench.aln`, `tests/multi_target/mt_fuzz_oracle.aln`, `tools/scripts/mt-swarm.aln` |
+- **W1: Apple 2B + Android PAL + CI:**
+  - **Branch (`refs/heads/...`):** `feat/mt2-w1-apple-android`
+  - **Exclusive Owned Files (100% Disjoint):** `src/xa_air_rt_pal.aln`, `src/xa_air_rt_w1_sys.aln`, `src/xa_air_rt_w2_par.aln`, `src/xa_acr_reactor.aln`, `src/xa_acr_runtime.aln`, `src/xa_acr_dirty_io.aln`, `src/xa_acr_compile_a64.aln`, `.github/workflows/multi-target.yml`, `tests/multi_target/phase2b_apple_test.aln`, `tests/multi_target/android_ndk_test.aln`
+- **W2: FFI v2 Frontend, Lowering & 5 Tools:**
+  - **Branch (`refs/heads/...`):** `feat/mt2-w2-ffiv2-front`
+  - **Exclusive Owned Files (100% Disjoint):** `src/xa_ffi_abi.aln`, `src/xa_comp_mac.aln`, `src/xa_air_lower.aln`, `tools/xa_fmt.aln`, `tools/xa_render.aln`, `tools/xa_eval_ext.aln`, `tools/xa_verify.aln`, `tools/xa_lean.aln`, `tests/multi_target/ffi_v2_test.aln`
+- **W3: Wasm32 Encoder & AIR-L Backend:**
+  - **Branch (`refs/heads/...`):** `feat/mt2-w3-wasm32`
+  - **Exclusive Owned Files (100% Disjoint):** `src/xa_obj_wasm.aln`, `src/xa_be_wasm.aln`, `tests/multi_target/wasm32_e2e_test.aln`
+- **W4: Win64 COFF, Win32 PAL, `tc-r15` & x64 FFI v2:**
+  - **Branch (`refs/heads/...`):** `feat/mt2-w4-win64-x64`
+  - **Exclusive Owned Files (100% Disjoint):** `src/xa_obj_coff.aln`, `src/xa_air_rt_pal_win.aln`, `src/xa_ir_asm.aln`, `src/xa_be_x64.aln`, `tests/multi_target/win64_coff_test.aln`
+- **W5: AArch64 FFI v2, Driver, CLI & XCFramework:**
+  - **Branch (`refs/heads/...`):** `feat/mt2-w5-a64-cli`
+  - **Exclusive Owned Files (100% Disjoint):** `src/xa_be_a64.aln`, `src/xa_comp_mod.aln`, `tools/xa_cli.aln`, `tools/scripts/build-xcframework.aln`, `tests/multi_target/a64_ffi2_cli_test.aln`
+- **W6: `exact-markdown` PoC & Persistent Alien Swarm:**
+  - **Branch (`refs/heads/...`):** `feat/mt2-w6-exact-swarm`
+  - **Exclusive Owned Files (100% Disjoint):** `tests/multi_target/exact_markdown_poc/*`, `tests/multi_target/mt_perf_bench.aln`, `tests/multi_target/mt_fuzz_oracle.aln`, `tools/scripts/mt-swarm.aln`
 
 ### Wave 2: Coordinator Integration, Derived Regeneration & Adversarial Reviews
 - Single coordinator owns merging W1..W6, regenerating `src/xa_compiler_all.aln`, the `src/xa_air_rt_x64_tmpl_*.aln` template shards, `docs/rendered/`, and docs (`docs/MULTI-TARGET.md`, `sync-doc-links --check`), running ALL 8 verification gates, running independent read-only Red-Team reviews (Neon + Opus) + final post-rebase Merge Adversarial Review, fast-forward pushing to `origin/main`, deleting merged remote topic branches, and verifying the persistent swarm is live and healthy!

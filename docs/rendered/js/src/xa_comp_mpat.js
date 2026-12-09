@@ -926,8 +926,13 @@ function xaMpatRevItems(stk0, stk) {
   }
 }
 
-/** Compiles a struct or variant pattern: header test, then one temporary per non-wildcard field. */
-function xaMpatPcNominal(p, v, sdx, rem, steps, gid, ctx) {
+/**
+ * Compiles a struct or variant pattern: header test, then one temporary per non-wildcard field. The fields read a
+ * value narrowed by a marker naming the variant (or the struct) and the priors `apri` of a top-level position, so the
+ * checker decides its admissibility as it does a typed match's variant or struct arm (a vector forging the header, a
+ * newtype over the nominal); a struct's fields then read that narrowed value.
+ */
+function xaMpatPcNominal(p, v, sdx, apri, rem, steps, gid, ctx) {
   const stbl = nth(3n, ctx);
   const hn = xaMpatHn(p);
   const args = tail(p);
@@ -944,8 +949,8 @@ function xaMpatPcNominal(p, v, sdx, rem, steps, gid, ctx) {
     const rds = xaMpatVrefReads(nf, 1n, v, null);
     const sds = (
       (shit === null)
-        ? xaMpatVarSds(nf, 1n, head(gp), xaMpatMark(sdx, [sym("__xa_mty"), stringToSymbol(nth(0n, vrec)), null, sym("variant")]), hn, stbl, null)
-        : xaMpatVrefReads(nf, 1n, sdx, null)
+        ? xaMpatVarSds(nf, 1n, head(gp), xaMpatMark(sdx, [sym("__xa_mty"), stringToSymbol(nth(0n, vrec)), null, sym("variant"), stringToSymbol(hn), apri]), hn, stbl, null)
+        : xaMpatVrefReads(nf, 1n, xaMpatMark(sdx, [sym("__xa_mty"), stringToSymbol(hn), null, sym("struct"), stringToSymbol(hn), apri]), null)
     );
     const r = xaMpatPcSlots(args, 1n, v, sdx, rds, sds, null, steps1, tail(gp));
     return [xaMpatRevItems(nth(0n, r), rem), nth(1n, r), nth(2n, r)];
@@ -1409,7 +1414,7 @@ function xaMpatPcPat(it, rem, steps, outs, gid, ctx) {
   } else if (al_equal(hn, "or")) {
     throw new Error("Match error: internal: or pattern reached the probe compiler");
   } else {
-    const r = xaMpatPcNominal(p, v, sdx, rem, steps, gid, ctx);
+    const r = xaMpatPcNominal(p, v, sdx, (al_truthy(top) ? nth(1n, ctx) : null), rem, steps, gid, ctx);
     return [nth(0n, r), nth(1n, r), outs, nth(2n, r)];
   }
 }

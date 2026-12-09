@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 57 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 62 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_m4b_tmpl_corrupt/0, xa_air_m4b_tmpl_b64_val/1, xa_air_m4b_tmpl_lut/2, xa_air_m4b_tmpl_ch/3, xa_air_m4b_tmpl_idx/3, xa_air_m4b_tmpl_num_loop/4, xa_air_m4b_tmpl_num/3, xa_air_m4b_tmpl_digits_p/3, xa_air_m4b_tmpl_int/3, xa_air_m4b_tmpl_tok_end/3, xa_air_m4b_tmpl_w48/3, xa_air_m4b_tmpl_wpart/6, xa_air_m4b_tmpl_run_len/2, xa_air_m4b_tmpl_run/5, xa_air_m4b_tmpl_bytes/4, xa_air_m4b_tmpl_words/4, xa_air_m4b_tmpl_pieces/5, xa_air_m4b_tmpl_records/8, xa_air_m4b_tmpl_max_shards/0, xa_air_m4b_tmpl_link_at/3, xa_air_m4b_tmpl_shard/5, xa_air_m4b_tmpl_index_loop/6, xa_air_m4b_tmpl_index/1, xa_air_m4b_tmpl_find/3, xa_air_m4b_tmpl_align_op_p/1, xa_air_m4b_tmpl_align_p/1, xa_air_m4b_tmpl_align/1, xa_air_m4b_cmod_set_id/2, xa_air_m4b_tmpl_event/7, xa_air_m4b_tmpl_events/8, xa_air_m4b_tmpl_label/3, xa_air_m4b_tmpl_bclos/6, xa_air_m4b_tmpl_defs/9, xa_air_m4b_tmpl_data_ins/6, xa_air_m4b_tmpl_data/7, xa_air_m4b_tmpl_skip_deps/3, xa_air_m4b_tmpl_tok_end_nl/2, xa_air_m4b_tmpl_push_deps/6, xa_air_m4b_tmpl_deps/3, xa_air_m4b_tmpl_start_deps/3, xa_air_m4b_tmpl_link_aliases/5, xa_air_m4b_tmpl_link_info/4, xa_air_m4b_tmpl_standalone_link_info/2, xa_air_m4b_standalone_jit_stubs/3, xa_air_m4b_tmpl_err_roots/2, xa_air_m4b_tmpl_reach/6, xa_air_m4b_tmpl_kept/4, xa_air_m4b_tmpl_code/8, xa_air_m4b_tmpl_link/5, xa_air_m4b_tmpl_texts/0, xa_air_m4b_tmpl_any_text_p/1, xa_air_m4b_tmpl_have_p/0, xa_air_m4b_full_runtime_ref_p/1, xa_air_m4b_any_full_runtime_ref_p/1, xa_air_m4b_mod_uses_jit_p/2, xa_air_m4b_unbacked_jit_roots/4]).
+-export([xa_air_m4b_tmpl_corrupt/0, xa_air_m4b_tmpl_b64_val/1, xa_air_m4b_tmpl_lut/2, xa_air_m4b_tmpl_ch/3, xa_air_m4b_tmpl_idx/3, xa_air_m4b_tmpl_num_loop/4, xa_air_m4b_tmpl_num/3, xa_air_m4b_tmpl_digits_p/3, xa_air_m4b_tmpl_int/3, xa_air_m4b_tmpl_tok_end/3, xa_air_m4b_tmpl_w48/3, xa_air_m4b_tmpl_wpart/6, xa_air_m4b_tmpl_run_len/2, xa_air_m4b_tmpl_run/5, xa_air_m4b_tmpl_bytes/4, xa_air_m4b_tmpl_words/4, xa_air_m4b_tmpl_pieces/5, xa_air_m4b_tmpl_records/8, xa_air_m4b_tmpl_max_shards/0, xa_air_m4b_tmpl_link_at/3, xa_air_m4b_tmpl_read_fpre/4, xa_air_m4b_tmpl_shard/6, xa_air_m4b_tmpl_index_loop/7, xa_air_m4b_tmpl_index/1, xa_air_m4b_tmpl_fpre_table/1, xa_air_m4b_tmpl_fpre_only/2, xa_air_m4b_tmpl_fpre_p/2, xa_air_m4b_tmpl_find/3, xa_air_m4b_tmpl_align_op_p/1, xa_air_m4b_tmpl_align_p/1, xa_air_m4b_tmpl_align/1, xa_air_m4b_cmod_set_id/2, xa_air_m4b_tmpl_event/7, xa_air_m4b_tmpl_events/8, xa_air_m4b_tmpl_label/3, xa_air_m4b_tmpl_bclos/6, xa_air_m4b_tmpl_defs/9, xa_air_m4b_tmpl_data_ins/6, xa_air_m4b_tmpl_data/7, xa_air_m4b_tmpl_skip_deps/3, xa_air_m4b_tmpl_tok_end_nl/2, xa_air_m4b_tmpl_push_deps/6, xa_air_m4b_tmpl_deps/3, xa_air_m4b_tmpl_start_deps/3, xa_air_m4b_tmpl_link_aliases/5, xa_air_m4b_tmpl_link_info/4, xa_air_m4b_tmpl_standalone_link_info_alts/2, xa_air_m4b_tmpl_standalone_link_info/2, xa_air_m4b_standalone_jit_stubs/3, xa_air_m4b_tmpl_err_roots/2, xa_air_m4b_tmpl_reach/6, xa_air_m4b_tmpl_kept/4, xa_air_m4b_tmpl_code/8, xa_air_m4b_tmpl_link/5, xa_air_m4b_tmpl_texts/0, xa_air_m4b_tmpl_any_text_p/1, xa_air_m4b_tmpl_have_p/0, xa_air_m4b_full_runtime_ref_p/1, xa_air_m4b_any_full_runtime_ref_p/1, xa_air_m4b_mod_uses_jit_p/2, xa_air_m4b_unbacked_jit_roots/4]).
 
 %% Abort an air-m4b compile on a malformed template table instead of linking wrong code.
 xa_air_m4b_tmpl_corrupt() ->
@@ -241,13 +241,33 @@ xa_air_m4b_tmpl_link_at(S, I, N) ->
         false -> -1
     end.
 
-%% Parse one shard table into its #(text labels pieces link) sub-index, where link is the offset of its link line or -1,
-%% and add its records to the shared name maps. Returns (sub o1 o2); an empty shard (a stubbed or routine-free table)
-%% contributes no records.
-xa_air_m4b_tmpl_shard(Lut, Text, Shard, O1, O2) ->
+%% Read the optional feature-precondition lines between link metadata and machine records (public: the MIR
+%% emitter in src/xa_comp_mod_mir.aln reads them too, so a per-module XAO build must link it).
+xa_air_m4b_tmpl_read_fpre(Text, I, N, P) ->
+    case ((I >= N) orelse (not al_truthy(string_eq_at(Text, I, "(fpre ")))) of
+        true -> al_cons(I, P);
+        false ->
+            Start = al_wrap((I + 6)),
+            E = string_find(Text, " ", Start),
+            Eol = string_find(Text, "\n", Start),
+            Name = case (E > Start) of
+                true -> al_sub(Text, Start, E);
+                false -> ""
+            end,
+            case ((Name =:= "") orelse
+                (not (Eol =:= al_wrap((E + 10)))) orelse
+                (not al_truthy(string_eq_at(Text, E, " avx2-fma)"))) orelse
+                al_truthy(xa_sb_get_val(Name, P))) of
+                true -> xa_air_m4b_tmpl_corrupt();
+                false -> xa_air_m4b_tmpl_read_fpre(Text, al_wrap((Eol + 1)), N, xa_sb_put(Name, true, P))
+            end
+    end.
+
+%% Parse the shard sub-index and extend the shared record and feature-precondition name maps.
+xa_air_m4b_tmpl_shard(Lut, Text, Shard, O1, O2, Fpre) ->
     N = al_len(Text),
     case (N =:= 0) of
-        true -> [al_vec([Text, al_vec([]), al_vec([]), -1]), O1, O2];
+        true -> [al_vec([Text, al_vec([]), al_vec([]), -1]), O1, O2, Fpre];
         false ->
             E1 = string_find(Text, "\n", 0),
             E2 = case (E1 < 0) of
@@ -263,38 +283,78 @@ xa_air_m4b_tmpl_shard(Lut, Text, Shard, O1, O2) ->
                         false -> al_wrap((string_find(Text, "\n", Lk) + 1))
                     end,
                     Dict = xa_air_list_to_vec(xa_air_m4b_tmpl_words(Text, 0, E1, nil)),
-                    Recs = xa_air_m4b_tmpl_records(Lut, Text, R0, N, Dict, Shard, O1, O2),
+                    Features = xa_air_m4b_tmpl_read_fpre(Text, R0, N, Fpre),
+                    Recs = xa_air_m4b_tmpl_records(Lut, Text, al_car(Features), N, Dict, Shard, O1, O2),
                     [
                         al_vec([Text, Dict, xa_air_m4b_tmpl_pieces(Lut, Text, al_wrap((E1 + 1)), E2, nil), Lk]),
                         al_car(Recs),
-                        al_cdr(Recs)
+                        al_cdr(Recs),
+                        al_cdr(Features)
                     ]
             end
     end.
 
 %% Parse the shard tables in order, numbering them exactly as the record starts encode them.
-xa_air_m4b_tmpl_index_loop(Lut, Texts, Shard, Subs, O1, O2) ->
+xa_air_m4b_tmpl_index_loop(Lut, Texts, Shard, Subs, O1, O2, Fpre) ->
     case (Texts =:= nil orelse Texts =:= []) of
-        true -> al_vec([xa_air_list_to_vec(lists:reverse(Subs)), nil, nil, O1, Lut, O2]);
+        true -> al_vec([xa_air_list_to_vec(lists:reverse(Subs)), nil, nil, O1, Lut, O2, Fpre]);
         false -> case (Shard >= xa_air_m4b_tmpl_max_shards()) of
             true -> xa_air_m4b_tmpl_corrupt();
-            false -> R = xa_air_m4b_tmpl_shard(Lut, al_car(Texts), Shard, O1, O2),
+            false -> R = xa_air_m4b_tmpl_shard(Lut, al_car(Texts), Shard, O1, O2, Fpre),
             xa_air_m4b_tmpl_index_loop(
                 Lut,
                 al_cdr(Texts),
                 al_wrap((Shard + 1)),
                 al_cons(al_car(R), Subs),
                 al_nth(1, R),
-                al_nth(2, R)
+                al_nth(2, R),
+                al_nth(3, R)
             )
         end
     end.
 
 %% Parse every shard's dictionary, pool and record starts once per air-m4b compile; the runtime workers share the
-%% result. Returns #(subs nil nil records lut o2-records); all-empty shards have no records, so every routine
-%% compiles live.
+%% result. Empty shards have no records, so their routines compile live.
 xa_air_m4b_tmpl_index(Texts) ->
-    xa_air_m4b_tmpl_index_loop(xa_air_m4b_tmpl_lut(255, nil), Texts, 0, nil, #{}, #{}).
+    xa_air_m4b_tmpl_index_loop(xa_air_m4b_tmpl_lut(255, nil), Texts, 0, nil, #{}, #{}, #{}).
+
+%% Expose shard feature metadata for whole-runtime equality checks.
+xa_air_m4b_tmpl_fpre_table(Index) ->
+    al_at(Index, 6).
+
+%% Read only the generated feature metadata without decoding machine records or allocating the large label dictionaries.
+xa_air_m4b_tmpl_fpre_only(Texts, P) ->
+    case (Texts =:= nil orelse Texts =:= []) of
+        true -> P;
+        false ->
+            S = al_car(Texts),
+            N = al_len(S),
+            E1 = case (N > 0) of
+                true -> string_find(S, "\n", 0);
+                false -> -1
+            end,
+            E2 = case (E1 >= 0) of
+                true -> string_find(S, "\n", al_wrap((E1 + 1)));
+                false -> -1
+            end,
+            Lk = case (E2 >= 0) of
+                true -> xa_air_m4b_tmpl_link_at(S, al_wrap((E2 + 1)), N);
+                false -> -1
+            end,
+            R0 = case (Lk >= 0) of
+                true -> al_wrap((string_find(S, "\n", Lk) + 1));
+                false -> al_wrap((E2 + 1))
+            end,
+            Next = case (E2 >= 0) of
+                true -> al_cdr(xa_air_m4b_tmpl_read_fpre(S, R0, N, P));
+                false -> P
+            end,
+            xa_air_m4b_tmpl_fpre_only(al_cdr(Texts), Next)
+    end.
+
+%% True when the shard records a computed AVX2/FMA precondition for this routine.
+xa_air_m4b_tmpl_fpre_p(Index, Name) ->
+    xa_sb_has_p(Name, xa_air_m4b_tmpl_fpre_table(Index)).
 
 %% Return the packed start of the record to link for a routine into module `mod`: its -O2 variant when the module
 %% compiles at -O2 and the routine has one, else its plain record; nil when the routine has no template.
@@ -629,14 +689,13 @@ xa_air_m4b_tmpl_have_jit_alts_p(Alts, Recs) ->
             end
     end.
 
-%% Return (routine-names aliases records), optionally binding the compact static alternatives.
-xa_air_m4b_tmpl_standalone_link_info(Index, CompactP) ->
+%% Return (routine-names aliases records), binding the given alias list `alts` when non-nil and present in shards.
+xa_air_m4b_tmpl_standalone_link_info_alts(Index, Alts) ->
     Li = xa_air_m4b_tmpl_link_info(Index, 0, nil, #{}),
     Recs = al_at(Index, 3),
-    Alts = xa_air_rt_standalone_jit_alts(),
     case (Li =:= nil orelse Li =:= []) of
         true -> nil;
-        false -> case (not al_truthy(CompactP)) of
+        false -> case (Alts =:= nil orelse Alts =:= []) of
             true -> [al_car(Li), al_cdr(Li), Recs];
             false -> case al_truthy(xa_air_m4b_tmpl_have_jit_alts_p(Alts, Recs)) of
                 true -> Link = xa_air_rt_standalone_jit_aliases(Alts, Recs, al_cdr(Li)),
@@ -645,6 +704,16 @@ xa_air_m4b_tmpl_standalone_link_info(Index, CompactP) ->
             end
         end
     end.
+
+%% Return (routine-names aliases records), optionally binding the compact static alternatives.
+xa_air_m4b_tmpl_standalone_link_info(Index, CompactP) ->
+    xa_air_m4b_tmpl_standalone_link_info_alts(
+        Index,
+        case al_truthy(CompactP) of
+            true -> xa_air_rt_standalone_jit_alts();
+            false -> nil
+        end
+    ).
 
 %% Emit original runtime entry labels for the alternatives reached by the standalone dependency walk.
 xa_air_m4b_standalone_jit_stubs(Alts, RtNames, Acc) ->

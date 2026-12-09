@@ -212,10 +212,10 @@
   ;; Decoded HEALTH reply.
   (struct DanHealth (primary bool) (gid i64) (lo i64) (hi i64) (flo i64) (fhi i64) (seq i64) (kv i64) (intents i64) (docs i64))
 
-  ;; Client session: routing mode, seed ports, routing view, port -> fd sessions, client id, txid counter and the
-  ;; number of pipelined replies still owed per port (asynchronous 2PC secondary commits).
+  ;; Client session: routing mode, seed ports, routing view, port -> fd sessions, client id, txid counter, per-session
+  ;; nonce and the number of pipelined replies still owed per port (asynchronous 2PC secondary commits).
   (struct DanSess (hash bool) (seeds (list i64)) (routes (list DanRoute)) (conns (map i64 i64)) (id i64) (ctr i64)
-    (pend (map i64 i64)) (used (map i64 i64)))
+    (nonce i64) (pend (map i64 i64)) (used (map i64 i64)))
 
   ;; Synthetic status: the request was never sent (safe to retry).
   (def- NOT-SENT () -> i64 254)
@@ -225,19 +225,22 @@
 
   ;; Copy of s with new connections.
   (def- with-conns ((s DanSess) (c (map i64 i64))) -> DanSess
-    (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) c (dansess-id s) (dansess-ctr s) (dansess-pend s) (dansess-used s)))
+    (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) c (dansess-id s) (dansess-ctr s) (dansess-nonce s) (dansess-pend s) (dansess-used s)))
 
   ;; Copy of s with new owed-reply counts.
   (def- with-pend ((s DanSess) (p (map i64 i64))) -> DanSess
-    (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) (dansess-conns s) (dansess-id s) (dansess-ctr s) p (dansess-used s)))
+    (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) (dansess-conns s) (dansess-id s) (dansess-ctr s) (dansess-nonce s) p (dansess-used s)))
 
   ;; Copy of s with a new routing view.
   (def- with-routes ((s DanSess) (rs (list DanRoute))) -> DanSess
-    (make-dansess (dansess-hash s) (dansess-seeds s) rs (dansess-conns s) (dansess-id s) (dansess-ctr s) (dansess-pend s) (dansess-used s)))
+    (make-dansess (dansess-hash s) (dansess-seeds s) rs (dansess-conns s) (dansess-id s) (dansess-ctr s) (dansess-nonce s) (dansess-pend s) (dansess-used s)))
 
-  ;; Open a session for client id (0 < id < 2^22) and discover the routing view.
+  ;; Open a session for client id (0 < id < 2^22) with a per-session nonce and discover the routing view.
   (def dist-alnr-session ((seeds (list i64)) (hash bool) (id i64)) -> DanSess !io
-    (dist-alnr-refresh (make-dansess hash seeds nil (map) id 0 (map) (map))))
+    (if (or (fx<= id 0) (fx>= id 4194304))
+      (error "dist-alnr-session: client id out of range")
+      (let ((nonce (fxand (dbt/crc32c (cat (str id) ":" (str (net/acr-monotonic-ns)))) 4294967295)))
+        (dist-alnr-refresh (make-dansess hash seeds nil (map) id 0 nonce (map) (map))))))
 
   ;; Close every TCP session of s after collecting any owed pipelined replies (so queued commits are processed first).
   (def dist-alnr-close ((s DanSess)) -> bool !io
@@ -262,11 +265,11 @@
 
   ;; Cached or new TCP session to port (-1 when the connect fails). A cached session idle for over 2 ms that already
   ;; shows EOF or stray bytes (its node died or restarted) is replaced before any request is written to it; one that
-  ;; answered within the last 2 ms skips the probe syscall (a node dying inside that window surfaces as LOST, exactly
-  ;; like one dying between a probe and the write).
+  ;; answered or took a pipelined request within the last 2 ms skips the probe syscall (a node dying inside that
+  ;; window surfaces as LOST, exactly like one dying between a probe and the write).
   (def- conn-for ((s DanSess) (port i64)) -> (pair DanSess i64) !io
     (let* ((s0 (drain s port)) (have (get-or (dansess-conns s0) port -1)))
-      (if (and (fx>= have 0) (or (fx< (fx- (net/acr-monotonic-ns) (get-or (dansess-used s0) port 0)) 2000000) (null (net/acr-tcp-read-opt have 1 0))))
+      (if (and (fx>= have 0) (or (fresh-p s0 port) (null (net/acr-tcp-read-opt have 1 0))))
         (cons s0 have)
         (let* ((s1 (forget s0 port)) (c (net/acr-tcp-connect-opt "127.0.0.1" port 1000)))
           (if (null c) (cons s1 -1) (cons (with-conns s1 (put (dansess-conns s1) port c)) c))))))
@@ -276,61 +279,30 @@
     (let ((fd (get-or (dansess-conns s) port -1)) (s1 (with-pend s (del (dansess-pend s) port))))
       (if (fx< fd 0) s1 (let ((_ (net/acr-tcp-close fd))) (with-conns s1 (del (dansess-conns s1) port))))))
 
-  ;; Write a request on port without waiting: its reply is owed and collected before the next use of the session.
-  ;; Returns nil when the request could not be written.
+  ;; Write a request on port without waiting: its reply is owed and collected before the next use of the session
+  ;; (the write refreshes the port's 2 ms liveness window, see piped-call). Returns nil when it could not be written.
   (def- post ((s DanSess) (port i64) (op i64) (body str)) -> (pair DanSess bool) !io
     (let* ((c (conn-for s port)) (frame (rpc/alnr-frame op 7 body))
            (n (if (or (fx< (cdr c) 0) (fx= (len frame) 0)) nil (net/acr-tcp-write-opt (cdr c) frame 5000))))
       (if (and (not (null n)) (fx= n (len frame)))
-        (cons (with-pend (car c) (put (dansess-pend (car c)) port (fx+ 1 (get-or (dansess-pend (car c)) port 0)))) t)
+        (cons (touch (with-pend (car c) (put (dansess-pend (car c)) port (fx+ 1 (get-or (dansess-pend (car c)) port 0)))) port) t)
         (cons (forget (car c) port) nil))))
-
-  ;; Pipelined calls: open one session per distinct port, write every (port, op, body) request before reading any
-  ;; reply, then read the replies in request order. Each reply starts with its status byte (NOT-SENT when it was
-  ;; never written, LOST when no reply arrived; later requests on a broken session are LOST too).
-  (def- pcall ((s DanSess) (reqs (list (tuple i64 i64 str)))) -> (pair DanSess (list str)) !io
-    (let* ((c (open-ports s reqs (map))) (sent (pc-write (car c) (cdr c) reqs nil)))
-      (pc-read (car c) (cdr c) reqs sent nil)))
-
-  ;; Sessions (port -> fd, -1 on connect failure) for the distinct ports of reqs.
-  (def- open-ports ((s DanSess) (reqs (list (tuple i64 i64 str))) (fds (map i64 i64))) -> (pair DanSess (map i64 i64)) !io
-    (cond ((null reqs) (cons s fds))
-          ((has fds (at (car reqs) 0)) (open-ports s (cdr reqs) fds))
-          (t (let ((c (conn-for s (at (car reqs) 0)))) (open-ports (car c) (cdr reqs) (put fds (at (car reqs) 0) (cdr c)))))))
-
-  ;; Write every request; returns per-request written flags in order.
-  (def- pc-write ((s DanSess) (fds (map i64 i64)) (reqs (list (tuple i64 i64 str))) (acc (list bool))) -> (list bool) !io
-    (if (null reqs) (reverse acc)
-      (let* ((r (car reqs)) (fd (get fds (at r 0))) (frame (rpc/alnr-frame (at r 1) 7 (at r 2)))
-             (n (if (or (fx< fd 0) (fx= (len frame) 0)) nil (net/acr-tcp-write-opt fd frame 5000))))
-        (pc-write s fds (cdr reqs) (cons (and (not (null n)) (fx= n (len frame))) acc)))))
-
-  ;; Read the reply of every written request in order, forgetting sessions whose reply stream broke.
-  (def- pc-read ((s DanSess) (fds (map i64 i64)) (reqs (list (tuple i64 i64 str))) (sent (list bool)) (acc (list str)))
-      -> (pair DanSess (list str)) !io
-    (if (null reqs) (cons s (reverse acc))
-      (let* ((r (car reqs)) (port (at r 0)) (fd (get-or (dansess-conns s) port -1)))
-        (cond
-          ((not (car sent)) (pc-read s fds (cdr reqs) (cdr sent) (cons (bytes-byte (NOT-SENT)) acc)))
-          ((or (fx< fd 0) (not (fx= fd (get fds port)))) (pc-read s fds (cdr reqs) (cdr sent) (cons (bytes-byte (LOST)) acc)))
-          (t (let ((f (rpc/alnr-read-frame fd 30000)))
-               (if (or (null f) (fx< (len f) 14) (not (fx= (byte f 8) (at r 1))))
-                 (pc-read (forget s port) fds (cdr reqs) (cdr sent) (cons (bytes-byte (LOST)) acc))
-                 (pc-read s fds (cdr reqs) (cdr sent) (cons (sub f 13 (len f)) acc)))))))))
 
   ;; One request/reply on port; the reply starts with a status byte (NOT-SENT / LOST when transport fails).
   (def- call-port ((s DanSess) (port i64) (op i64) (body str)) -> (pair DanSess str) !io
     (let ((fd (get-or (dansess-conns s) port -1)))
-      (if (and (fx>= fd 0) (fx> (get-or (dansess-pend s) port 0) 0)) (piped-call s port fd op body)
+      (if (and (fx>= fd 0) (fx> (get-or (dansess-pend s) port 0) 0) (fresh-p s port)) (piped-call s port fd op body)
         (let ((c (conn-for s port)))
           (if (fx< (cdr c) 0) (cons (car c) (bytes-byte (NOT-SENT)))
             (let ((r (rpc/alnr-client-call (cdr c) op 7 body)))
               (if (or (null r) (fx= (len r) 0)) (cons (forget (car c) port) (bytes-byte (LOST))) (cons (touch (car c) port) r))))))))
 
-  ;; A request on a session that still owes pipelined replies (asynchronous 2PC secondary commits): written at once,
-  ;; so the node can stage it in the same commit group as the owed request instead of the client first waiting for
-  ;; that reply; then the owed replies are collected and this request's reply is read. An unwritten request is
-  ;; NOT-SENT, one whose session broke afterwards LOST.
+  ;; A request on a session that still owes pipelined replies (asynchronous 2PC secondary commits) and exchanged a
+  ;; frame on port within the last 2 ms: written at once, so the node can stage it in the same commit group as the
+  ;; owed request instead of the client first waiting for that reply; then the owed replies are collected and this
+  ;; request's reply is read. An unwritten request is NOT-SENT, one whose session broke afterwards LOST. An older
+  ;; session takes conn-for's drain and EOF probe first, so a node that died meanwhile is reconnected (NOT-SENT)
+  ;; instead of reporting LOST for a request it never received.
   (def- piped-call ((s DanSess) (port i64) (fd i64) (op i64) (body str)) -> (pair DanSess str) !io
     (let* ((frame (rpc/alnr-frame op 7 body)) (n (if (fx= (len frame) 0) nil (net/acr-tcp-write-opt fd frame 5000))))
       (if (or (null n) (not (fx= n (len frame)))) (cons (forget s port) (bytes-byte (NOT-SENT)))
@@ -340,10 +312,14 @@
               (if (or (null r) (fx< (len r) 14) (not (fx= (byte r 8) op))) (cons (forget d port) (bytes-byte (LOST)))
                 (cons (touch d port) (sub r 13 (len r))))))))))
 
-  ;; Copy of s recording a reply just received on port (lets conn-for skip its liveness probe for 2 ms).
+  ;; Copy of s recording a reply just received (or a pipelined request just written) on port: for the next 2 ms
+  ;; conn-for skips its liveness probe and call-port may pipeline behind owed replies.
   (def- touch ((s DanSess) (port i64)) -> DanSess !io
-    (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) (dansess-conns s) (dansess-id s) (dansess-ctr s) (dansess-pend s)
+    (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) (dansess-conns s) (dansess-id s) (dansess-ctr s) (dansess-nonce s) (dansess-pend s)
       (put (dansess-used s) port (net/acr-monotonic-ns))))
+
+  ;; True when port was touched within the last 2 ms.
+  (def- fresh-p ((s DanSess) (port i64)) -> bool !io (fx< (fx- (net/acr-monotonic-ns) (get-or (dansess-used s) port 0)) 2000000))
 
   ;; Decode a 74-byte HEALTH reply.
   (def- dec-health ((r str)) -> (? DanHealth)
@@ -521,11 +497,14 @@
   (def- tx-call ((s DanSess) (r DanRoute) (op i64) (body str)) -> (pair DanSess i64) !io
     (let ((c (call-port s (danroute-port r) op body))) (cons (car c) (byte (cdr c) 0))))
 
-  ;; Next transaction id of the session (client id in the high bits).
+  ;; Next transaction id of the session (client id in high bits, counter mixed with per-session nonce in low 32 bits).
   (def- next-txid ((s DanSess)) -> (pair DanSess i64)
-    (cons (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) (dansess-conns s) (dansess-id s) (fx+ (dansess-ctr s) 1)
-            (dansess-pend s) (dansess-used s))
-      (fx+ (fx* (dansess-id s) 4294967296) (fx+ (dansess-ctr s) 1))))
+    (let ((c (fx+ (dansess-ctr s) 1)))
+      (if (fx>= c 4294967296)
+        (error "next-txid: session transaction counter exhausted")
+        (cons (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) (dansess-conns s) (dansess-id s) c
+                (dansess-nonce s) (dansess-pend s) (dansess-used s))
+          (fx+ (fx* (dansess-id s) 4294967296) (fxxor c (dansess-nonce s)))))))
 
   ;; Raw PREPARE of writes (key, expected version, new value) on group gid; returns the status (test hook for
   ;; deliberately left prepares that simulate a coordinator crash between the phases).
@@ -765,11 +744,19 @@
       (if (and (fx= (byte (cdr c) 0) 3) (fx> tries 0)) (freeze-retry (pause (car c) 2) r body (fx- tries 1)) c)))
 
   ;; New source and destination intervals when [lo, hi] (an edge of the source) moves to dst.
+  ;; Rejects empty/inverted/out-of-bounds [lo, hi] outside [slo, shi] and 61-bit wraparound adjacency.
   (def- move-ranges ((src DanRoute) (dst DanRoute) (lo i64) (hi i64)) -> (? (tuple i64 i64 i64 i64))
     (let* ((slo (danroute-lo src)) (shi (danroute-hi src)) (dlo (danroute-lo dst)) (dhi (danroute-hi dst))
-           (ns (cond ((and (fx= lo slo) (fx= hi shi)) (cons 1 0)) ((fx= lo slo) (cons (fx+ hi 1) shi)) ((fx= hi shi) (cons slo (fx- lo 1))) (t nil)))
-           (nd (cond ((fx> dlo dhi) (cons lo hi)) ((fx= (fx+ dhi 1) lo) (cons dlo hi)) ((fx= (fx+ hi 1) dlo) (cons lo dhi)) (t nil))))
-      (if (or (null ns) (null nd) (fx> lo hi)) nil (vec (car ns) (cdr ns) (car nd) (cdr nd)))))
+           (ns (cond ((or (fx> lo hi) (fx< lo slo) (fx> hi shi)) nil)
+                     ((and (fx= lo slo) (fx= hi shi)) (cons 1 0))
+                     ((fx= lo slo) (cons (fx+ hi 1) shi))
+                     ((fx= hi shi) (cons slo (fx- lo 1)))
+                     (t nil)))
+           (nd (cond ((fx> dlo dhi) (cons lo hi))
+                     ((and (fx< dhi lo) (fx= (fx+ dhi 1) lo)) (cons dlo hi))
+                     ((and (fx< hi dlo) (fx= (fx+ hi 1) dlo)) (cons lo dhi))
+                     (t nil))))
+      (if (or (null ns) (null nd)) nil (vec (car ns) (cdr ns) (car nd) (cdr nd)))))
 
   ;; Stream copy (or, once frozen, delta) pages of [lo, hi] from src into dst until the last page; returns the running
   ;; (pages . bytes) totals. Every page is one durable, replicated IMPORT_PAGE transaction at the destination.

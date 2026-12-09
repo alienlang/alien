@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 50 fns, 7 structs | 9 effectful]
+// [Alien pure view (rust) | 60 fns, 8 structs | 9 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -19,7 +19,7 @@ fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truth
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_quic_tx {
-    // export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-unprotect-1rtt, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
+    // export: qgso, make-qgso, qgso-ok, qgso-gro, qgso-bursts, qgso-pkts, qgso-with-ok, qgso-with-gro, tx-gso-send, gro-drain, qkeyup, make-qkeyup, qkeyup-tx-sec, qkeyup-rx-sec, qkeyup-tx-phase, qkeyup-rx-phase, qkeyup-updates, qkeyup-first-tx-pn, qkeyup-first-rx-pn, qkeyup-prev-rx-key, qkeyup-prev-rx-iv, qkeyup-tx-pkts, qkeyup-rx-fails, qkeyup-integ-limit, qkeyup-conf-limit, qkeyup-with-tx-pkts, qkeyup-with-integ-limit, qkeyup-with-conf-limit, kuopenres, kuopenres-status, kuopenres-pn, kuopenres-payload, kuopenres-b0, kuopenres-ku, kuopenres-rx-key, kuopenres-rx-iv, kuopenres-rotate-tx, ku-empty, ku-init, ku-can-initiate, ku-derive-key-iv, ku-rotate-tx, ku-inc-tx-pkts, ku-clear-prev, ku-precompute-next-rx, ku-unprotect-1rtt, ku-unprotect-1rtt-cached, hsstepres, hsstepres-err, hsstepres-reason, hsstepres-hs, hsstepres-flow, hsstepres-c0, hsstepres-c1, hsstepres-hs-tx, hsstepres-hs-rx, hsstepres-ap-tx, hsstepres-ap-rx, hsstepres-est, hsstepres-discard, hs-step-msg, streampartres, streampartres-err, streampartres-msg, streampartres-streams, streampartres-new, streampartres-flow, stream-part-check, mig-build-probe, ack-fold, stream-gc-ready, rxpull, rxpull-data, rxpull-rest, rxpull-rest-len, rxpull-fin, pull-rx-chunks, stream-append-tx, stream-reset-tx, fillstep, fillstep-ok, fillstep-st, fillstep-fl, fillstep-off, fillstep-data, fillstep-fin, fillstep-used, fillstep-more, fill-one-stream, split-send-chunks, pto-deadline-val, chunk-dgrams, recv-dgram-batch, stop-reader-generic, close-after-reader-generic, kill-all-generic, close-all-generic, app-frame-room, ku-next-deadline, close-space-idx, mig-finish-probe, protect-space-pkt, bind-any-udp, initial-secrets-raw, conn-idle-expired
 
     use acr_net as net;
 
@@ -213,6 +213,15 @@ pub mod acr_quic_tx {
         }
     }
 
+    /// Discard previous-phase 1-RTT receive keys once the 3-PTO reordering window expires (RFC 9001 Section 6.5).
+    pub fn ku_clear_prev(ku: QKeyUp) -> QKeyUp {
+        if (qkeyup_prev_rx_key(ku).len() == 0) {
+            ku
+        } else {
+            qkeyup_with_prev_rx_iv(qkeyup_with_prev_rx_key(ku, ""), "")
+        }
+    }
+
     /// Derive (key . iv) for a rotated 1-RTT application secret under its hash (HKDF-SHA384 for a 48-byte
     /// TLS_AES_256_GCM_SHA384 secret, else HKDF-SHA256); the header protection key never changes.
     pub fn ku_derive_key_iv(cipher: i64, sec: String) -> (String, String) {
@@ -265,9 +274,21 @@ pub mod acr_quic_tx {
         )
     }
 
+    /// Pre-derive the next-phase 1-RTT receive (secret . (key . iv)) once per epoch so forged flipped-phase packets do 0 HKDF work.
+    pub fn ku_precompute_next_rx(cipher: i64, rx_sec: String) -> (String, (String, String)) {
+        if (!al_truthy(&(qc::quic_secret_len_ok(rx_sec)))) {
+            cons("", cons("", ""))
+        } else {
+            let ns = qc::quic_next_app_secret(rx_sec);
+            let kv = ku_derive_key_iv(cipher, ns);
+            cons(ns, kv)
+        }
+    }
+
     /// Unprotect a 1-RTT short header packet with RFC 9001 Section 6 Key Update and Section 6.4 out-of-order
     /// previous-phase key retention; AEAD authentication MUST succeed before any key update is committed.
-    pub fn ku_unprotect_1rtt(ku: QKeyUp, cipher: i64, pkt: String, pnoff: i64, end: i64, cur_key: String, cur_iv: String, hp: String, largest: i64) -> KuOpenRes {
+    /// Uses precomputed next-phase (n-sec, n-key, n-iv) when provided so unauthenticated packets never trigger HKDF.
+    pub fn ku_unprotect_1rtt_cached(ku: QKeyUp, cipher: i64, pkt: String, pnoff: i64, end: i64, cur_key: String, cur_iv: String, hp: String, largest: i64, n_sec: String, n_key: String, n_iv: String) -> KuOpenRes {
         let u = qc::unmask_short_cipher(cipher, pkt, pnoff, end, hp, largest);
         if u.is_none() {
             ku_fail(ku)
@@ -298,9 +319,11 @@ pub mod acr_quic_tx {
             } else if (!al_truthy(&(qc::quic_secret_len_ok(qkeyup_rx_sec(ku))))) {
                 ku_fail(ku)
             } else {
-                let ns = qc::quic_next_app_secret(qkeyup_rx_sec(ku));
-                let kv = ku_derive_key_iv(cipher, ns);
-                let pt = qc::open_short_unmasked(cipher, pkt, u, end, head(kv), tail(kv));
+                let use_cache = ((n_sec.len() > 0) && ((n_key.len() > 0) && (n_iv.len() > 0)));
+                let ns = (if al_truthy(&(use_cache)) { n_sec } else { qc::quic_next_app_secret(qkeyup_rx_sec(ku)) });
+                let nk = (if al_truthy(&(use_cache)) { n_key } else { head(ku_derive_key_iv(cipher, ns)) });
+                let niv = (if al_truthy(&(use_cache)) { n_iv } else { tail(ku_derive_key_iv(cipher, ns)) });
+                let pt = qc::open_short_unmasked(cipher, pkt, u, end, nk, niv);
                 if pt.is_none() {
                     ku_fail(ku)
                 } else {
@@ -320,10 +343,15 @@ pub mod acr_quic_tx {
                         qkeyup_integ_limit(ku),
                         qkeyup_conf_limit(ku)
                     );
-                    make_kuopenres(2, pn, pt, b0, ku2, head(kv), tail(kv), rot_tx)
+                    make_kuopenres(2, pn, pt, b0, ku2, nk, niv, rot_tx)
                 }
             }
         }
+    }
+
+    /// Unprotect a 1-RTT short header packet without a precomputed next-phase key cache (derives on demand).
+    pub fn ku_unprotect_1rtt(ku: QKeyUp, cipher: i64, pkt: String, pnoff: i64, end: i64, cur_key: String, cur_iv: String, hp: String, largest: i64) -> KuOpenRes {
+        ku_unprotect_1rtt_cached(ku, cipher, pkt, pnoff, end, cur_key, cur_iv, hp, largest, "", "", "")
     }
 
     /// Outcome of processing one TLS 1.3 handshake message inside QUIC CRYPTO frames.
@@ -358,6 +386,25 @@ pub mod acr_quic_tx {
         make_hsstepres(-1, "", hs, fl, "", "", "", "", "", "", None, 0)
     }
 
+    /// Drop ephemeral private material, handshake secrets, and transcript once handshake completes so live QHs cannot
+    /// reconstruct initial 1-RTT secrets after key updates.
+    // local
+    fn qhs_scrub(hs: w::Qhs, step: i64) -> w::Qhs {
+        w::make_qhs(
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            w::qhs_peer_key(hs),
+            step,
+            w::qhs_cipher(hs),
+            w::qhs_cipher_pref(hs)
+        )
+    }
+
     /// Client: ServerHello -> cipher suite, X25519/X25519MLKEM768 secret, handshake traffic secrets.
     // local
     fn hs_cli_sh(hs: w::Qhs, fl: w::Qflow, body: String, raw: String) -> HsStepRes {
@@ -372,15 +419,18 @@ pub mod acr_quic_tx {
             } else {
                 let tr = concat(w::qhs_transcript(hs), raw);
                 let sec = w::hs_secrets(shared, tc::tls_th(cipher, tr));
-                let hs2 = w::qhs_with_cipher(
-                    w::qhs_with_step(
-                        w::qhs_with_s_hs(
-                            w::qhs_with_c_hs(w::qhs_with_hs_secret(w::qhs_with_transcript(hs, tr), nth(0, sec)), nth(1, sec)),
-                            nth(2, sec)
+                let hs2 = w::qhs_with_priv(
+                    w::qhs_with_cipher(
+                        w::qhs_with_step(
+                            w::qhs_with_s_hs(
+                                w::qhs_with_c_hs(w::qhs_with_hs_secret(w::qhs_with_transcript(hs, tr), nth(0, sec)), nth(1, sec)),
+                                nth(2, sec)
+                            ),
+                            1
                         ),
-                        1
+                        cipher
                     ),
-                    cipher
+                    ""
                 );
                 make_hsstepres(-1, "", hs2, fl, "", "", nth(1, sec), nth(2, sec), "", "", None, 0)
             }
@@ -451,7 +501,7 @@ pub mod acr_quic_tx {
             let th = tc::tls_th(w::qhs_cipher(hs), tr);
             let aps = w::ap_secrets(w::qhs_hs_secret(hs), th);
             let cfin = w::hs_wrap(20, w::finished_mac(w::qhs_c_hs(hs), th));
-            let hs2 = w::qhs_with_step(w::qhs_with_transcript(hs, tr), 5);
+            let hs2 = qhs_scrub(hs, 5);
             make_hsstepres(-1, "", hs2, fl, "", cfin, "", "", head(aps), tail(aps), true, 1)
         }
     }
@@ -493,15 +543,18 @@ pub mod acr_quic_tx {
                     let sfin = w::hs_wrap(20, w::finished_mac(nth(2, sec), tc::tls_th(cipher, tr3)));
                     let tr4 = concat(tr3, sfin);
                     let aps = w::ap_secrets(nth(0, sec), tc::tls_th(cipher, tr4));
-                    let hs2 = w::qhs_with_cipher(
-                        w::qhs_with_step(
-                            w::qhs_with_s_hs(
-                                w::qhs_with_c_hs(w::qhs_with_hs_secret(w::qhs_with_transcript(hs, tr4), nth(0, sec)), nth(1, sec)),
-                                nth(2, sec)
+                    let hs2 = w::qhs_with_priv(
+                        w::qhs_with_cipher(
+                            w::qhs_with_step(
+                                w::qhs_with_s_hs(
+                                    w::qhs_with_c_hs(w::qhs_with_hs_secret(w::qhs_with_transcript(hs, tr4), nth(0, sec)), nth(1, sec)),
+                                    nth(2, sec)
+                                ),
+                                11
                             ),
-                            11
+                            cipher
                         ),
-                        cipher
+                        ""
                     );
                     make_hsstepres(
                         -1,
@@ -522,14 +575,14 @@ pub mod acr_quic_tx {
         }
     }
 
-    /// Server: client Finished -> verify MAC and mark handshake established.
+    /// Server: client Finished -> verify MAC, scrub handshake secrets, and mark handshake established.
     // local
     fn hs_srv_fin(hs: w::Qhs, fl: w::Qflow, body: String) -> HsStepRes {
         let expect = w::finished_mac(w::qhs_c_hs(hs), tc::tls_th(w::qhs_cipher(hs), w::qhs_transcript(hs)));
         if (!(al_truthy(&(w::ct_eq(body, expect))))) {
             hs_err(307, "client Finished mismatch", hs, fl)
         } else {
-            make_hsstepres(-1, "", w::qhs_with_step(hs, 12), fl, "", "", "", "", "", "", true, 2)
+            make_hsstepres(-1, "", qhs_scrub(hs, 12), fl, "", "", "", "", "", "", true, 2)
         }
     }
 
@@ -568,15 +621,15 @@ pub mod acr_quic_tx {
         StreamPartRes { err, msg, streams, new, flow }
     }
 
-    /// Implicitly open peer streams of one type with indices from..to (RFC 9000 Section 3.2).
+    /// Implicitly open peer streams of one type with indices from..to in O(n) via reversed accumulation (RFC 9000 3.2).
     // local
-    fn open_peer_loop(cl: bool, uni: bool, from: i64, to: i64, msd: i64, sm: HashMap<i64, w::Qstream>, ns: Vec<i64>, fl: w::Qflow) -> StreamPartRes {
+    fn open_peer_acc(cl: bool, uni: bool, from: i64, to: i64, msd: i64, sm: HashMap<i64, w::Qstream>, acc: Vec<i64>, ns: Vec<i64>, fl: w::Qflow) -> StreamPartRes {
         if (from > to) {
             make_streampartres(
                 -1,
                 "",
                 sm,
-                ns,
+                append(ns, reverse(acc)),
                 if al_truthy(&(uni)) {
                     w::qflow_with_peer_uni_count(fl, al_wrap((to + 1)))
                 } else {
@@ -586,8 +639,14 @@ pub mod acr_quic_tx {
         } else {
             let sid = al_wrap((al_wrap((from * 4)) + al_wrap(((if al_truthy(&(cl)) { 1 } else { 0 }) + (if al_truthy(&(uni)) { 2 } else { 0 })))));
             let st = w::new_stream(sid, (if al_truthy(&(uni)) { 0 } else { w::qflow_peer_sd_bl(fl) }), msd);
-            open_peer_loop(cl, uni, al_wrap((from + 1)), to, msd, map_put(sm, sid, st), append(ns, vec![sid]), fl)
+            open_peer_acc(cl, uni, al_wrap((from + 1)), to, msd, map_put(sm, sid, st), cons(sid, acc), ns, fl)
         }
+    }
+
+    /// Implicitly open peer streams of one type with indices from..to (RFC 9000 Section 3.2).
+    // local
+    fn open_peer_loop(cl: bool, uni: bool, from: i64, to: i64, msd: i64, sm: HashMap<i64, w::Qstream>, ns: Vec<i64>, fl: w::Qflow) -> StreamPartRes {
+        open_peer_acc(cl, uni, from, to, msd, sm, None, ns, fl)
     }
 
     /// Validate a receive-side (send-side = nil) or send-side (send-side = t) stream frame,
@@ -640,14 +699,20 @@ pub mod acr_quic_tx {
         qc::protect_short_cipher(cipher, phase, dcid, pn, la, pl, key, iv, hp)
     }
 
-    /// Fold newly acknowledged packets out of SentTree and through CUBIC in one pass without copying QConn.
-    pub fn ack_fold<F>(sent: w::Senttree<F>, cc: w::Qcong, ps: Vec<w::Qsent<F>>, now: i64) -> (w::Senttree<F>, w::Qcong) {
+    /// Fold newly acknowledged packets ps (in order) through CUBIC.
+    // local
+    fn ack_cc_fold<F>(cc: w::Qcong, ps: Vec<w::Qsent<F>>, now: i64) -> w::Qcong {
         if ps.is_none() {
-            cons(sent, cc)
+            cc
         } else {
-            let p = head(ps);
-            ack_fold(w::sn_del(sent, w::qsent_pn(p)), qcc::cubic_on_ack(cc, p, now), tail(ps), now)
+            ack_cc_fold(qcc::cubic_on_ack(cc, head(ps), now), tail(ps), now)
         }
+    }
+
+    /// Retire the packets ps that the ACK ranges rs cover from SentTree (one O(log n) range cut per ACK range,
+    /// not one delete per packet) and fold them through CUBIC, without copying QConn.
+    pub fn ack_fold<F>(sent: w::Senttree<F>, cc: w::Qcong, ps: Vec<w::Qsent<F>>, rs: Vec<(i64, i64)>, now: i64) -> (w::Senttree<F>, w::Qcong) {
+        cons(w::sn_del_acked(sent, rs), ack_cc_fold(cc, ps, now))
     }
 
     /// True when both receive and transmit directions of stream st are finished so it can be garbage collected.
@@ -658,14 +723,7 @@ pub mod acr_quic_tx {
             ))) {
             al_or(
                 (if al_truthy(&(uni)) { (!al_truthy(&(local))) } else { None }),
-                || al_or(
-                    w::qstream_tx_reset(st),
-                    || if al_truthy(&(w::qstream_tx_fin_sent(st))) {
-                        (w::qstream_tx_pos(st) >= w::qstream_tx_buf(st).len())
-                    } else {
-                        None
-                    }
-                )
+                || al_or(w::qstream_tx_reset(st), || w::stream_tx_done(st))
             )
         } else {
             None
@@ -720,16 +778,121 @@ pub mod acr_quic_tx {
         }
     }
 
-    /// Append outbound data (and FIN) onto stream st, compacting only if a partial tx-pos prefix exists.
+    /// Stream st with its whole send side replaced in one record copy: head chunk, read position in it, forward
+    /// (q) and reversed (rq) tail chunks, unsent byte total, next send offset, FIN requested and FIN sent.
+    // local
+    fn with_tx(st: w::Qstream, head_2: String, pos: i64, q: Vec<String>, rq: Vec<String>, unsent: i64, off: i64, fin: bool, fin_sent: bool) -> w::Qstream {
+        w::make_qstream(
+            w::qstream_id(st),
+            head_2,
+            pos,
+            q,
+            rq,
+            unsent,
+            off,
+            fin,
+            fin_sent,
+            w::qstream_tx_max(st),
+            w::qstream_tx_reset(st),
+            w::qstream_rx_chunks(st),
+            w::qstream_rx_off(st),
+            w::qstream_rx_ready(st),
+            w::qstream_rx_ready_len(st),
+            w::qstream_rx_fin(st),
+            w::qstream_rx_high(st),
+            w::qstream_rx_max(st),
+            w::qstream_rx_read(st),
+            w::qstream_rx_reset(st),
+            w::qstream_fin_delivered(st)
+        )
+    }
+
+    /// Append outbound data (and a latched FIN) onto st in O(1): an empty queue takes data as its head chunk, a busy
+    /// one conses it onto the reversed tail; an empty write stores no chunk and returns st itself when FIN is unchanged.
     pub fn stream_append_tx(st: w::Qstream, data: String, fin: bool) -> w::Qstream {
-        let buf = w::qstream_tx_buf(st);
-        let pos = w::qstream_tx_pos(st);
-        let nbuf = if (pos == 0) {
-            (if (buf.len() == 0) { data } else { concat(buf, data) })
+        let n = data.len();
+        let u = w::qstream_tx_unsent(st);
+        let f = al_or(w::qstream_tx_fin(st), || fin);
+        if (n == 0) {
+            if al_eq(f, w::qstream_tx_fin(st)) {
+                st
+            } else {
+                w::qstream_with_tx_fin(st, f)
+            }
+        } else if (u == 0) {
+            with_tx(st, data, 0, None, None, n, w::qstream_tx_off(st), f, w::qstream_tx_fin_sent(st))
         } else {
-            concat((&buf[pos..buf.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), data)
-        };
-        w::qstream_with_tx_fin(w::qstream_with_tx_pos(w::qstream_with_tx_buf(st, nbuf), 0), fin)
+            with_tx(st, w::qstream_tx_head(st), w::qstream_tx_pos(st), w::qstream_tx_q(st), cons(data, w::qstream_tx_rq(st)), al_wrap((u + n)), w::qstream_tx_off(st), f, w::qstream_tx_fin_sent(st))
+        }
+    }
+
+    /// Abandon the send side (RFC 9000 Section 3.1 "Reset Sent"): mark st reset and drop every queued chunk.
+    pub fn stream_reset_tx(st: w::Qstream) -> w::Qstream {
+        w::qstream_with_tx_reset(
+            with_tx(st, "", 0, None, None, 0, w::qstream_tx_off(st), w::qstream_tx_fin(st), w::qstream_tx_fin_sent(st)),
+            true
+        )
+    }
+
+    /// Bytes taken off the front of a send queue and the queue (head, pos, q, rq) left behind.
+    pub struct TxTake {
+        pub data: String,
+        pub head: String,
+        pub pos: i64,
+        pub q: Vec<String>,
+        pub rq: Vec<String>,
+    }
+
+    pub fn make_txtake(data: String, head: String, pos: i64, q: Vec<String>, rq: Vec<String>) -> TxTake {
+        TxTake { data, head, pos, q, rq }
+    }
+
+    /// One frame payload from the reversed pieces ps (zero-copy when a single piece).
+    // local
+    fn txq_join(ps: Vec<String>) -> String {
+        if tail(ps).is_none() {
+            head(ps)
+        } else {
+            bytes_concat(reverse(ps))
+        }
+    }
+
+    /// Take n > 0 bytes from pos of head on, then from q, then from rq reversed once per refill (amortized O(1) per chunk);
+    /// pieces holds earlier parts newest first. A whole unread head passes through uncopied; an emptied queue leaves "".
+    // local
+    fn txq_take(head_2: String, pos: i64, q: Vec<String>, rq: Vec<String>, n: i64, pieces: Vec<String>) -> TxTake {
+        let hl = head_2.len();
+        let r = al_wrap((hl - pos));
+        if (n < r) {
+            make_txtake(
+                txq_join(cons(
+                    (&head_2[pos..al_wrap((pos + n))] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                    pieces
+                )),
+                head_2,
+                al_wrap((pos + n)),
+                q,
+                rq
+            )
+        } else {
+            let ps = cons(
+                if (pos == 0) {
+                    head_2
+                } else {
+                    (&head_2[pos..hl] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                },
+                pieces
+            );
+            let fq = (if q.is_none() { reverse(rq) } else { q });
+            let frq = (if q.is_none() { None } else { rq });
+            if fq.is_none() {
+                make_txtake(txq_join(ps), "", 0, None, None)
+            } else if (n == r) {
+                make_txtake(txq_join(ps), head(fq), 0, tail(fq), frq)
+            } else {
+                txq_take(head(fq), 0, tail(fq), frq, al_wrap((n - r)), ps)
+            }
+        }
     }
 
     /// Result of carving one STREAM frame payload out of a stream within room and flow credit.
@@ -748,12 +911,10 @@ pub mod acr_quic_tx {
         FillStep { ok, st, fl, off, data, fin, used, more }
     }
 
-    /// Carve one STREAM frame out of st within room bytes and flow credit.
+    /// Carve one STREAM frame out of st within room bytes and stream/connection flow credit, coalescing across
+    /// queued chunk boundaries; FIN rides on the frame that drains the queue (or alone once it is empty).
     pub fn fill_one_stream(st: w::Qstream, fl: w::Qflow, sid: i64, room: i64) -> FillStep {
-        let buf = w::qstream_tx_buf(st);
-        let pos = w::qstream_tx_pos(st);
-        let blen = buf.len();
-        let rem = al_wrap((blen - pos));
+        let rem = w::qstream_tx_unsent(st);
         let off = w::qstream_tx_off(st);
         let hdr = al_wrap((3 + al_wrap((w::vlq_len(sid) + (if (off > 0) { w::vlq_len(off) } else { 0 })))));
         let credit = w::imin(
@@ -766,30 +927,21 @@ pub mod acr_quic_tx {
         } else {
             None
         };
-        if (al_truthy(&(w::qstream_tx_reset(st))) || ((n == 0) && (!al_truthy(&(fin_now))))) {
+        if (al_truthy(&(w::qstream_tx_reset(st))) ||
+            (room < hdr) ||
+            ((n == 0) && (!al_truthy(&(fin_now))))) {
             make_fillstep(None, st, fl, off, "", None, 0, None)
         } else {
-            let npos = al_wrap((pos + n));
-            let st1 = if (npos == blen) {
-                w::qstream_with_tx_pos(w::qstream_with_tx_buf(st, ""), 0)
+            let tk = if (n > 0) {
+                txq_take(w::qstream_tx_head(st), w::qstream_tx_pos(st), w::qstream_tx_q(st), w::qstream_tx_rq(st), n, None)
             } else {
-                w::qstream_with_tx_pos(st, npos)
+                make_txtake("", "", 0, None, None)
             };
-            let st2 = w::qstream_with_tx_fin_sent(
-                w::qstream_with_tx_off(st1, al_wrap((off + n))),
-                al_or(w::qstream_tx_fin_sent(st), || fin_now)
-            );
-            let fl2 = w::qflow_with_tx_data(fl, al_wrap((w::qflow_tx_data(fl) + n)));
-            make_fillstep(
-                true,
-                st2,
-                fl2,
-                off,
-                (&buf[pos..npos] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                fin_now,
-                al_wrap((hdr + n)),
-                w::stream_sendable(st2)
-            )
+            let d = txtake_data(tk);
+            let m = d.len();
+            let st2 = with_tx(st, txtake_head(tk), txtake_pos(tk), txtake_q(tk), txtake_rq(tk), al_wrap((rem - m)), al_wrap((off + m)), w::qstream_tx_fin(st), al_or(w::qstream_tx_fin_sent(st), || fin_now));
+            let fl2 = w::qflow_with_tx_data(fl, al_wrap((w::qflow_tx_data(fl) + m)));
+            make_fillstep(true, st2, fl2, off, d, fin_now, al_wrap((hdr + m)), w::stream_sendable(st2))
         }
     }
 

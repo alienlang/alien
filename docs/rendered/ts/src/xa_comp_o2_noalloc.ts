@@ -170,6 +170,7 @@ export function xaO2NoallocBuiltin2P(hn: unknown, args: unknown, hasraw: unknown
         "byte",
         "bytes-skip-ws",
         "bytes-scan-atom",
+        "bytes-find-html-special",
         "i32-vec-ref",
         "u8-vec-ref"
       )

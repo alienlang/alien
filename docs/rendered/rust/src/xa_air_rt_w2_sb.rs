@@ -28,6 +28,47 @@ pub fn xa_air_rt_w2s_concat(parts: Val) -> Val {
 /// isolated-sandbox diagnostics, worker exec flags, and ok/err result tags.
 pub fn xa_air_rt_w2s_data() -> Val {
     vec![
+        vec![
+            sym("data"),
+            "rt_vdso_clock_clo",
+            "raw",
+            vec![
+                32,
+                32,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                2,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+            ]
+        ],
+        vec![sym("data"), "rt_d_vdso_clock_x64", "raw", "__vdso_clock_gettime"],
+        vec![sym("data"), "rt_d_vdso_clock_a64", "raw", "__kernel_clock_gettime"],
         vec![sym("data"), "rt_d_w2s_ok", "string", "ok"],
         vec![sym("data"), "rt_d_w2s_err", "string", "err"],
         vec![sym("data"), "rt_d_w2s_jit_comp", "string", "xa-jit-compile"],
@@ -5171,7 +5212,16 @@ fn xa_air_rt_w2s_jit_helpers_part_03() -> Val {
                     vec![
                         sym("if"),
                         vec![sym("and"), vec![sym(">"), sym("m"), 0], vec![sym("u<="), sym("m"), -4096]],
-                        vec![sym("ret"), sym("m")]
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("and"),
+                                vec![sym("u<="), sym("m"), 1515870975],
+                                vec![sym("u>"), vec![sym("+"), sym("m"), 33554432], 1515870720]
+                            ],
+                            vec![sym("sys-void"), sym("munmap"), sym("m"), 33554432],
+                            vec![sym("ret"), sym("m")]
+                        ]
                     ]
                 ]
             ],

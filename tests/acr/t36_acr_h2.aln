@@ -1067,7 +1067,7 @@
 (def- fake-behave-script ((fd i64) (r FakeRd) (kind sym) (parent (pid FakeMsg))) -> bool (!io !actors)
   (let ((s (h2/acr-h2-frame-settings nil)))
     (cond
-      ((or (eq kind 'trailers-ok) (eq kind 'stream-overflow) (eq kind 'goaway-upload))
+      ((or (eq kind 'trailers-ok) (eq kind 'interim-8-ok) (eq kind 'stream-overflow) (eq kind 'goaway-upload))
        (fake-behave-ok fd r kind parent))
       (t
        (cond
@@ -1075,6 +1075,9 @@
              ((eq kind 'empty-headers) (fake-write fd (cat s (h2/acr-h2-encode-frame 1 5 1 ""))))
              ((eq kind 'bad-status) (fake-write fd (cat s (hfr 1 5 (list (cons ":status" "20"))))))
              ((eq kind 'interim-es) (fake-write fd (cat s (hfr 1 5 (list (cons ":status" "103"))))))
+             ((eq kind 'interim-9-err)
+              (let ((i103 (hfr 1 4 (list (cons ":status" "103")))))
+                (fake-write fd (cat s (repeat-str-loop i103 9 nil) (hfr 1 4 (list (cons ":status" "200"))) (dfr 1 1 "no")))))
              ((eq kind 'bad-trailers)
               (fake-write fd (cat s (hfr 1 4 (list (cons ":status" "200"))) (hfr 1 4 (list (cons "x-t" "1")))
                               (dfr 1 1 "abc"))))
@@ -1083,6 +1086,9 @@
               (fake-write fd (cat s (h2/acr-h2-encode-frame 5 4 1 (cat (raw-be32 2) (hblk (rq "GET" "/pushed")))))))
              ((eq kind 'clen-mismatch)
               (fake-write fd (cat s (hfr 1 4 (list (cons ":status" "200") (cons "content-length" "5"))) (dfr 1 1 "abc"))))
+             ((or (eq kind 'body-head) (eq kind 'body-204) (eq kind 'body-304))
+              (let ((status (cond ((eq kind 'body-204) "204") ((eq kind 'body-304) "304") (t "200"))))
+                (fake-write fd (cat s (hfr 1 4 (list (cons ":status" status) (cons "content-length" "3"))) (dfr 1 1 "abc")))))
              (t nil))
        (send parent (FakeRep 'term (fake-wait-term fd (fakerd-rest r) 200)))))))
 
@@ -1095,6 +1101,9 @@
                                                (cons "set-cookie" "a=1") (cons "set-cookie" "b=2")))
                               (dfr 1 0 "abc")
                               (hfr 1 5 (list (cons "x-t" "tv") (cons "content-length" "99"))))))
+             ((eq kind 'interim-8-ok)
+              (let ((i103 (hfr 1 4 (list (cons ":status" "103")))))
+                (fake-write fd (cat s (repeat-str-loop i103 8 nil) (hfr 1 4 (list (cons ":status" "200"))) (dfr 1 1 "ok8")))))
              ((eq kind 'stream-overflow)
               (fake-write fd (cat s (h2/acr-h2-frame-window-update 1 2147483647) (h2/acr-h2-frame-window-update 1 1)))
               (let ((r2 (fake-wait fd (fakerd-rest r) 3 1 2000)))
@@ -1135,7 +1144,7 @@
     (check (cat label ": connect") (not (null cli)))
     (if (null cli)
       nil
-      (let ((r (h2/acr-h2-request-timeout cli "GET" "/" (map) "" 5000)))
+      (let ((r (h2/acr-h2-request-timeout cli (if (eq kind 'body-head) "HEAD" "GET") "/" (map) "" 5000)))
         (match r
           ((h2/H2Err d)
            (check (cat label ": " d) (and (not (equal d "request timeout")) (not (equal d "connection closed")))))
@@ -1154,10 +1163,14 @@
     (expect-cli-err 'empty-headers "M10 response without :status rejected" 301 me)
     (expect-cli-err 'bad-status "M10 2-digit :status rejected" 301 me)
     (expect-cli-err 'interim-es "M10 1xx with END_STREAM rejected" 301 me)
+    (expect-cli-err 'interim-9-err "C2-M1 9th interim 1xx rejected" 311 me)
     (expect-cli-err 'bad-trailers "M10 trailers without END_STREAM rejected" 301 me)
     (expect-cli-err 'ping-first "M11 non-SETTINGS first server frame rejected" 701 me)
     (expect-cli-err 'push "M11 PUSH_PROMISE with ENABLE_PUSH=0 rejected" 701 me)
     (expect-cli-err 'clen-mismatch "H2 client content-length mismatch rejected" 301 me)
+    (expect-cli-err 'body-head "H2 rejects DATA on HEAD despite matching content-length" 301 me)
+    (expect-cli-err 'body-204 "H2 rejects DATA on 204 despite matching content-length" 301 me)
+    (expect-cli-err 'body-304 "H2 rejects DATA on 304 despite matching content-length" 301 me)
     ;; HIGH #2 / MEDIUM #16: trailers kept apart, content-length kept, set-cookie values preserved.
     (let ((cli (fake-client 'trailers-ok me)))
       (if (null cli)
@@ -1172,6 +1185,17 @@
              (check "H2 client trailer not merged into headers" (not (has hdrs "x-t")))
              (check "M16 client keeps both set-cookie values" (equal (get-or hdrs "set-cookie" "") "a=1\nb=2")))
             (_ (check "H2 client trailers response ok" nil)))
+          (h2/acr-h2-close cli))))
+    ;; C2-M1: 8 interim 1xx HEADERS followed by 200 OK succeeds cleanly.
+    (let ((cli (fake-client 'interim-8-ok me)))
+      (if (null cli)
+        (check "H2 client 8 interim 1xx connect" nil)
+        (progn
+          (match (h2/acr-h2-request-timeout cli "GET" "/" (map) "" 5000)
+            ((h2/H2Ok status _h body _s _t)
+             (check "C2-M1 8 interim 1xx status 200" (fx= status 200))
+             (check "C2-M1 8 interim 1xx body" (equal body "ok8")))
+            (_ (check "C2-M1 8 interim 1xx response ok" nil)))
           (h2/acr-h2-close cli))))
     ;; MEDIUM #12 client: writer-side stream window overflow fails the request with RST_STREAM.
     (let ((cli (fake-client 'stream-overflow me))

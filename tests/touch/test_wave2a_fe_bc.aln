@@ -3,6 +3,7 @@
 
 (import touch.proto_ids :as p)
 (import touch.fe :as fe)
+(import touch.fe_emit :as fem)
 (import touch.bc_emit :as bc)
 (import touch.aot_c11 :as aot)
 (import result :as res)
@@ -432,10 +433,10 @@
          ;; byte-identical AMBC and keeps every case/match arm.
          (r1 (fe/fe-compile (src-roundtrip)))
          (fails (+ fails (check "rt-compile" (fe/fe-ok? r1))))
-         (s1 (fe/fe-emit-native-alien (fe/fe-ok-mir r1)))
+         (s1 (fem/fe-emit-native-alien (fe/fe-ok-mir r1)))
          (r2 (fe/fe-compile s1))
          (fails (+ fails (check "rt-recompile" (fe/fe-ok? r2))))
-         (s2 (fe/fe-emit-native-alien (fe/fe-ok-mir r2)))
+         (s2 (fem/fe-emit-native-alien (fe/fe-ok-mir r2)))
          (fails (+ fails (check "rt-fixpoint" (equal s1 s2))))
          (fails (+ fails (check "rt-bc-identical"
                            (equal (bc/bc-ok-bytes (bc/bc-emit (fe/fe-ok-mir r1)))
@@ -452,7 +453,7 @@
                                                      (not (r15-contains? s1 "struct-get"))
                                                      (not (r15-contains? s1 "struct-pred"))))))
          (fails (+ fails (check "rt-false-native"
-                           (r15-contains? (fe/fe-emit-native-alien
+                           (r15-contains? (fem/fe-emit-native-alien
                                             (fe/fe-ok-mir (fe/fe-compile (cat "(def init () false) " (tail-src)))))
                                           "(not t)"))))
          ;; H-5: the native-subset helpers compile and run under build/alien.
@@ -460,7 +461,7 @@
          (fails (+ fails (check "native-fe-compile" (fe/fe-ok? rn))))
          (nat-path (cat dir "/r15_native.aln"))
          (nat-bin (cat dir "/r15_native"))
-         (_ (write-file nat-path (cat (native-subset (r15-lines (fe/fe-emit-native-alien (fe/fe-ok-mir rn)) 0 0 nil) nil)
+         (_ (write-file nat-path (cat (native-subset (r15-lines (fem/fe-emit-native-alien (fe/fe-ok-mir rn)) 0 0 nil) nil)
                                       (native-harness))))
          (nb (sys-exec (list "build/alien" "--lib-dir" "lib" "--caps" "io" "--file" nat-path "--bin" nat-bin) ""))
          (fails (+ fails (check "native-build" (= (car nb) 0))))
@@ -530,11 +531,17 @@
                            "(struct State (v VNode)) (def init () -> State (make-State (v-spacer 1 (default-style)))) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
          (fails (+ fails (check-reject "int-overflow-i-mob"
                            "(def init () 288230376151711744) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         ;; Wave 18D: unannotated init MEIf must unify both branches (mismatched VNode else branch fails closed).
+         (fails (+ fails (check-reject "init-if-branch-mismatch-schema"
+                           "(struct MySt (x i64)) (def init () (if t (make-MySt 1) (v-spacer 1 (default-style)))) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         (r-if-ok (fe/fe-compile
+                    "(struct MySt (x i64)) (def init () (if t (make-MySt 1) (make-MySt 2))) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))"))
+         (fails (+ fails (check "init-if-branch-match-ok" (fe/fe-ok? r-if-ok))))
          ;; Positive frontend + native Alien emission + schema hash check.
          (fe-ctr (fe/fe-compile (src-counter)))
          (fails (+ fails (check "fe-counter-ok" (fe/fe-ok? fe-ctr))))
          (fails (+ fails (check "fe-schema-hex-16" (= (len (fe/fe-schema-hash-hex (fe/fe-ok-mir fe-ctr))) 16))))
-         (fails (+ fails (check "fe-emit-native-nonempty" (> (len (fe/fe-emit-native-alien (fe/fe-ok-mir fe-ctr))) 20))))
+         (fails (+ fails (check "fe-emit-native-nonempty" (> (len (fem/fe-emit-native-alien (fe/fe-ok-mir fe-ctr))) 20))))
          ;; Emit all 6 AMBC v1 modules to scratch dir.
          (fails (+ fails (emit-to-file "counter" (src-counter) (cat dir "/app_counter.ambc"))))
          (fails (+ fails (emit-to-file "nul_str" (src-nul-str) (cat dir "/app_nul_str.ambc"))))
@@ -562,6 +569,19 @@
                     (sys-exec (list bin-path dir) "")
                     (cons 1 "skip")))
          (fails (+ fails (check "c-driver-run" (= (car run-res) 0))))
+         ;; Wave 19D: duplicate/non-final case defaults & colliding struct accessors fail closed.
+         (bad-dup-def (fe/fe-compile "(struct State (n i64))\n(def init () -> State (make-State (case 0 (else 1) (else 2))))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+         (bad-mid-def (fe/fe-compile "(struct State (n i64))\n(def init () -> State (make-State (case 9 (else 1) (9 2))))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+         (bad-acc-col (fe/fe-compile "(struct foo (bar-baz i64) (other i64))\n(struct foo-bar (pad i64) (baz i64))\n(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+         (bad-pred-col (fe/fe-compile "(struct a-b (x i64))\n(struct a (b-p i64))\n(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+         (bad-case-col (fe/fe-compile "(struct Foo (a i64))\n(struct foo (b i64))\n(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+         (bad-ctor-col (fe/fe-compile "(struct make (foo i64))\n(struct foo (x i64))\n(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+         (fails (+ fails (check "w19d-case-dup-default-rejected" (fe/fe-err? bad-dup-def))))
+         (fails (+ fails (check "w19d-case-nonfinal-default-rejected" (fe/fe-err? bad-mid-def))))
+         (fails (+ fails (check "w19d-accessor-collision-rejected" (fe/fe-err? bad-acc-col))))
+         (fails (+ fails (check "w19d-accessor-pred-collision-rejected" (fe/fe-err? bad-pred-col))))
+         (fails (+ fails (check "w19d-case-struct-collision-rejected" (fe/fe-err? bad-case-col))))
+         (fails (+ fails (check "w19d-accessor-ctor-collision-rejected" (fe/fe-err? bad-ctor-col))))
          (fails (+ fails (test-r15-fe dir))))
     (if (= fails 0)
       (progn (print "[PASS] test_wave2a_fe_bc: all frontend, AMBC verify, and VM execution checks passed") 0)

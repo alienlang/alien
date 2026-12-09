@@ -185,7 +185,7 @@
 (def xa-rec-tparam-p (low tpctx)
   (and (not (null tpctx))
     (or (and (not (null (nth 2 tpctx))) (not (null (xa-sb-has-p low (nth 2 tpctx)))))
-      (and (nth 3 tpctx) (xa-all-tparams-has-p low (nth 0 tpctx) (nth 1 tpctx))))))
+      (and (nth 3 tpctx) (xa-all-tparams-type-p low (nth 0 tpctx) (nth 1 tpctx))))))
 
 ;; Canonical form of a type symbol: lowercased, a type parameter erased to `any`.
 (def xa-rec-canon-sym (x tpctx)
@@ -1063,7 +1063,7 @@
      (list 'rget (xa-rec-cw-qkey (nth 1 args)) bn))
     ((and (equal argc 0) (equal bn "make-map")) (list 'rlit nil))
     ((and (equal bn "map") (not (eq (xa-rec-cw-lit-keys args nil) 'bad))) (list 'rlit (xa-rec-cw-lit-keys args nil)))
-    (t (list 'bi bn argc))))
+    (t (let ((vf (xa-vlin-sv-cw-frame bn args argc))) (if (null vf) (list 'bi bn argc) vf)))))
 
 ;; Keys of a `(map ':k1 v1 ...)` literal's argument ASTs in order, or `'bad` unless every key is a quoted keyword and
 ;; the arguments pair up.
@@ -1127,6 +1127,7 @@
 ;; context's field-table memo slot 9 is filled for the record a `put`/`get` reads).
 (def xa-rec-cw-step (fr vs ctx)
   (cond
+    ((eq (car fr) 'vop) (xa-vlin-sv-cw-step fr vs ctx))
     ((eq (car fr) 'rlit)
      (let ((pr (xa-air-l-cw-take vs (fx* 2 (xa-list-len (nth 1 fr))) nil)))
        (cons (cons (xa-rec-cw-lit-kind (nth 1 fr) (car pr) nil) (cdr pr)) ctx)))

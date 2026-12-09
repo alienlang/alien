@@ -953,7 +953,7 @@ export function xaeT21NormVecLen(kind: string, expr: unknown): string {
 function xaeT21ChkNames(ns: unknown, tpset: unknown, texpr: unknown): unknown {
   if ((ns === null)) {
     return true;
-  } else if (tpset.has(head(ns))) {
+  } else if (al_truthy(xaeLrTpP(tpset, head(ns)))) {
     return xaeT21ChkNames(tail(ns), tpset, texpr);
   } else {
     return xaeRaise(("Type error: undeclared length variable " + head(ns) + " in " + xaeFormatSexp(texpr)));

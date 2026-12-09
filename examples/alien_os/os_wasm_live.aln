@@ -34,6 +34,26 @@
     nil
     (ffi-read-str ep-ptr ep-len)))
 
+;; Fast O(1)-stack pre-scan rejecting JSON nested deeper than `lim` before recursive parsing (protects compact stacks).
+(def- json-depth-ok-p ((s str) (i i64) (n i64) (d i64) (in-str bool) (lim i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    (in-str
+     (let ((j (bytes-find-json-special s i n)))
+       (if (fx>= j n) t
+         (let ((b (byte s j)))
+           (cond ((fx= b 34) (json-depth-ok-p s (fx+ j 1) n d nil lim))
+                 ((fx= b 92) (json-depth-ok-p s (fx+ j 2) n d t lim))
+                 (t (json-depth-ok-p s (fx+ j 1) n d t lim)))))))
+    (t
+     (let ((b (byte s i)))
+       (cond ((fx= b 34) (json-depth-ok-p s (fx+ i 1) n d t lim))
+             ((or (fx= b 91) (fx= b 123))
+              (let ((d1 (fx+ d 1))) (and (fx<= d1 lim) (json-depth-ok-p s (fx+ i 1) n d1 nil lim))))
+             ((or (fx= b 93) (fx= b 125))
+              (json-depth-ok-p s (fx+ i 1) n (if (fx> d 0) (fx- d 1) 0) nil lim))
+             (t (json-depth-ok-p s (fx+ i 1) n d nil lim)))))))
+
 ;; Boot the stateful kernel service from a monotonic boot id, flags, and optional JSON manifest.
 ;; Stores the booted service in the GC-rooted slot; identical retries before exec replay boot_resp.
 (def os-k-boot ((boot-id i64) (flags i64) (man-ptr any) (man-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
@@ -43,7 +63,8 @@
     ((fx> man-len (max-wire-bytes)) -3)
     ((and (fx> man-len 0) (ffi-ptr-null? man-ptr)) -1)
     (t
-     (let* ((man-text (if (fx= man-len 0) "" (ffi-read-str man-ptr man-len)))
+     (let* ((raw-man (if (fx= man-len 0) "" (ffi-read-str man-ptr man-len)))
+            (man-text (if (or (fx= man-len 0) (json-depth-ok-p raw-man 0 man-len 0 nil 32)) raw-man "{"))
             (r (svc/os-service-k-boot (current-svc) boot-id flags man-text))
             (new-svc (at r 0))
             (st (at r 1))
@@ -66,7 +87,8 @@
       ((fx> req-len (max-wire-bytes)) -3)
       ((or (fx= req-len 0) (ffi-ptr-null? req-ptr)) -1)
       (t
-       (let* ((raw (ffi-read-str req-ptr req-len))
+       (let* ((raw-in (ffi-read-str req-ptr req-len))
+              (raw (if (json-depth-ok-p raw-in 0 req-len 0 nil 32) raw-in "{"))
               (r (svc/os-service-exec cur ep raw))
               (st (at r 1)))
          (if (fx>= st 0)

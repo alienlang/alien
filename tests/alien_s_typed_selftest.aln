@@ -321,8 +321,8 @@
                      (if (!= (at dst 2) 51) (return 84))
                      (if (!= (at dst 3) 68) (return 85))
                      (return 42))))
-         ;; i < lim = min(len src, len dst) and i >= 0 prove both reads and the put! indices; the three put! value checks remain.
-         (chk-xf (xa-sys-t-typed-s-check-fn xf-r target '("rt_prim_oob" "rt_prim_oob" "rt_prim_oob") 5))
+         ;; i < lim = min(len src, len dst) and i >= 0 prove both reads and the put! indices; literal (put! dst i 0) elides its value check, leaving the two dynamic-value put! checks.
+         (chk-xf (xa-sys-t-typed-s-check-fn xf-r target '("rt_prim_oob" "rt_prim_oob") 5))
          (chk-rd (xa-sys-t-typed-s-check-fn chk-r target '("rt_prim_oob" "rt_prim_oob" "rt_prim_oob" "rt_prim_oob") 3))
          (m (xa-air-rt-lower-mod "typed_s_put_loop" (list xf-r chk-r) target))
          (verified (xa-air-verify-mod-opts m t))
@@ -592,10 +592,15 @@
           (let* ((i i64 0) (acc i64 0))
             (while (< i (len s)) (set! acc (+ acc (at s i))) (set! i (+ i 1)))
             (return acc))))
-      (le-bound-overflow-keeps-both ((xa-s-byte-at both))
+      (le-bound-overflow-keeps-both ((xa-s-byte-at end))
         (def f ((s (slice u8))) -> i64
           (let* ((i i64 0) (acc i64 0))
             (while (<= i (len s)) (set! acc (+ acc (at s i))) (set! i (+ i 1)))
+            (return acc))))
+      (le-bound-overflow-pre-inc-keeps-both ((xa-s-byte-at both))
+        (def f ((s (slice u8))) -> i64
+          (let* ((i i64 0) (acc i64 0))
+            (while (<= i (len s)) (set! i (+ i 1)) (set! acc (+ acc (at s i))))
             (return acc))))
       (read-after-increment ((xa-s-byte-at end))
         (def f ((s (slice u8))) -> i64
@@ -656,12 +661,12 @@
           (let* ((i i64 0) (acc i64 0))
             (while (< i (len s)) (set! acc (bit-xor acc (load-u64 s i))) (set! i (+ i 1)))
             (return acc))))
-      (u64-overflowing-bound ((xa-s-load-u64 both))
+      (u64-overflowing-bound ((xa-s-load-u64 end))
         (def f ((s (slice u8))) -> i64
           (let* ((i i64 0) (acc i64 0))
             (while (<= (+ i 8) (len s)) (set! acc (bit-xor acc (load-u64 s i))) (set! i (+ i 8)))
             (return acc))))
-      (u64-unguarded-subtraction ((xa-s-load-u64 both))
+      (u64-unguarded-subtraction ((xa-s-load-u64 end))
         (def f ((s (slice u8))) -> i64
           (let* ((last i64 (- (len s) 8)) (i i64 0) (acc i64 0))
             (while (<= i last) (set! acc (bit-xor acc (load-u64 s i))) (set! i (+ i 8)))
@@ -776,10 +781,15 @@
           (let ((off i64 (shr i -64)))
             (if (>= off (len s)) (return -1))
             (return (at s off)))))
-      (put-index-proven ((xa-s-byte-put none))
+      (put-index-proven ()
         (def f ((d (slice u8 mut))) -> i64
           (let* ((i i64 0))
             (while (< i (len d)) (put! d i 0) (set! i (+ i 1)))
+            (return 0))))
+      (put-index-proven-dynamic-val ((xa-s-byte-put none))
+        (def f ((d (slice u8 mut)) (v i64)) -> i64
+          (let* ((i i64 0))
+            (while (< i (len d)) (put! d i v) (set! i (+ i 1)))
             (return 0))))
       (put-index-unproven ((xa-s-byte-put both))
         (def f ((d (slice u8 mut)) (i i64)) -> i64

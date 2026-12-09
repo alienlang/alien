@@ -321,6 +321,7 @@ export function xaAirLEvalCallControl(hd: unknown, hn: unknown, argc: unknown, a
       const bre = xaAirLFreshBlk("els_", tail(brt));
       const elsB = head(bre);
       const st1 = xaAirOptKbSpGuard(tst, env, thnB, tail(bre));
+      const vg = xaVlinSvIfGuard(tst, env, fnSigs, st1);
       return xaAirLEvalCond(
         tst,
         env,
@@ -328,7 +329,7 @@ export function xaAirLEvalCallControl(hd: unknown, hn: unknown, argc: unknown, a
         elsB,
         true,
         true,
-        cons([sym("if-after-test"), thnB, elsB, thn, els, env, inTail, wantMv], kstk),
+        cons([sym("if-after-test"), thnB, elsB, thn, els, env, inTail, wantMv, vg], kstk),
         st1
       );
     }
@@ -605,7 +606,9 @@ export function xaAirLEvalCallPlanned(hd: unknown, hn: unknown, argc: unknown, a
       } else if (((al_eq(tag, sym("prim-h")) || al_eq(tag, sym("prim-call-rt"))) &&
         ((argc === 3n) ||
           al_truthy(stringEqAt(xaBiName(hn), 0n, "strbuf-")) ||
-          (xaAirLRoUpdIdx(xaBiName(hn), argc) >= 0n)) &&
+          (xaAirLRoUpdIdx(xaBiName(hn), argc) >= 0n) ||
+          ((argc === 4n) && al_equal(xaBiName(hn), "u8-vec-fill")) ||
+          ((argc === 5n) && al_equal(xaBiName(hn), "u8-vec-copy-str-2d"))) &&
         (!(xaAirLFbipUpdLbl(hn, args, env, st) === null)))) {
         return xaAirLEvalArgs(
           args,
@@ -832,11 +835,15 @@ export function xaAirLUniqFreshBase(bn: unknown, argc: unknown): unknown {
 /**
  * Index of the packed vector an in-place SIMD builtin updates and returns (the trailing out f64-vec of the f32
  * gather-dot builtins, the leading f64-vec of the f64 beam builtins and beam step, the leading i32-vec of the
- * diversity selection), else -1.
+ * diversity selection, the destination u8-vec of `u8-vec-blit-2d`), else -1.
  */
 export function xaAirLRoUpdIdx(bn: unknown, argc: unknown): unknown {
   if (((argc === 8n) && al_equal(bn, "f32-vec-dot-batch"))) {
     return 7n;
+  } else if (((argc === 8n) && al_equal(bn, "u8-vec-blit-2d"))) {
+    return 0n;
+  } else if (((argc === 5n) && al_equal(bn, "u8-vec-copy"))) {
+    return 0n;
   } else if (((argc === 7n) && al_equal(bn, "f32-vec-dot-rows"))) {
     return 6n;
   } else if (((argc === 6n) && (al_equal(bn, "u8-vec-hamming-rows") || al_equal(bn, "u8-vec-adc-rows")))) {
@@ -848,7 +855,8 @@ export function xaAirLRoUpdIdx(bn: unknown, argc: unknown): unknown {
     ((argc === 10n) && al_equal(bn, "f32-vec-rng-select")) ||
     ((argc === 10n) && al_equal(bn, "f32-beam-step")) ||
     ((argc === 10n) && al_equal(bn, "f32-beam-search")) ||
-    ((argc === 4n) && (al_equal(bn, "i64-vec-ntt") || al_equal(bn, "i64-vec-pqmul"))))) {
+    ((argc === 4n) &&
+      (al_equal(bn, "i64-vec-ntt") || al_equal(bn, "i64-vec-pqmul") || al_equal(bn, "i64-vec-ecc"))))) {
     return 0n;
   } else {
     return -1n;
@@ -857,12 +865,14 @@ export function xaAirLRoUpdIdx(bn: unknown, argc: unknown): unknown {
 
 /**
  * Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
- * `i64-vec-ntt` and `i64-vec-pqmul`, else f64-vec.
+ * `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
  */
 export function xaAirLRoUpdBase(bn: unknown): unknown {
   if (al_equal(bn, "f32-vec-rng-select")) {
     return "i32-vec";
-  } else if ((al_equal(bn, "i64-vec-ntt") || al_equal(bn, "i64-vec-pqmul"))) {
+  } else if ((al_equal(bn, "u8-vec-blit-2d") || al_equal(bn, "u8-vec-copy"))) {
+    return "u8-vec";
+  } else if ((al_equal(bn, "i64-vec-ntt") || al_equal(bn, "i64-vec-pqmul") || al_equal(bn, "i64-vec-ecc"))) {
     return "i64-vec";
   } else {
     return "f64-vec";
@@ -885,9 +895,16 @@ export function xaAirLUniqUpdIdx(bn: unknown, argc: unknown): unknown {
       al_equal(bn, "f32-vec-set") ||
       al_equal(bn, "i32-vec-set") ||
       al_equal(bn, "u8-vec-set") ||
+      al_equal(bn, "u8-vec-set-u16") ||
+      al_equal(bn, "u8-vec-set-u32") ||
+      al_equal(bn, "u8-vec-set-u56") ||
       al_equal(bn, "u8-vec-copy-str") ||
       al_equal(bn, "map-put") ||
       al_equal(bn, "ffi-read-f64-vec-into!")))) {
+    return 0n;
+  } else if (((argc === 4n) && al_equal(bn, "u8-vec-fill"))) {
+    return 0n;
+  } else if (((argc === 5n) && al_equal(bn, "u8-vec-copy-str-2d"))) {
     return 0n;
   } else {
     return -1n;
@@ -969,10 +986,11 @@ export function xaAirLUniqCallBase(hn: unknown, st: unknown): unknown {
  */
 export function xaAirLStInheritUret(st: unknown, stLam: unknown): unknown {
   const ut = xaAirLNthOrNil(xaAirLStFbip(st), 5n);
-  if ((ut === null)) {
+  const km = (al_truthy(xaVlinSvNotcP(st)) ? xaSbPut(" ?notc", true, new Map()) : null);
+  if (((ut === null) && (km === null))) {
     return stLam;
   } else {
-    return xaAirLStSetFbip(stLam, [null, null, null, null, null, ut]);
+    return xaAirLStSetFbip(stLam, [null, null, km, null, null, ut]);
   }
 }
 
@@ -1025,6 +1043,26 @@ export function xaAirLFbipUpdLbl(hn: unknown, args: unknown, env: unknown, st: u
   } else if (al_equal(bn, "u8-vec-copy-str")) {
     if (al_equal(xaAirLUniqExprBase(head(args), env, st), "u8-vec")) {
       return "rt_fbip_u8_vec_copy_str";
+    } else {
+      return null;
+    }
+  } else if (al_equal(bn, "u8-vec-copy-str-2d")) {
+    if (al_equal(xaAirLUniqExprBase(head(args), env, st), "u8-vec")) {
+      return "rt_fbip_u8_vec_copy_str_2d";
+    } else {
+      return null;
+    }
+  } else if (al_equal(bn, "u8-vec-fill")) {
+    if (al_equal(xaAirLUniqExprBase(head(args), env, st), "u8-vec")) {
+      return "rt_fbip_u8_vec_fill";
+    } else {
+      return null;
+    }
+  } else if ((al_equal(bn, "u8-vec-set-u16") ||
+    al_equal(bn, "u8-vec-set-u32") ||
+    al_equal(bn, "u8-vec-set-u56"))) {
+    if (al_equal(xaAirLUniqExprBase(head(args), env, st), "u8-vec")) {
+      return ("rt_fbip_" + al_sub((nth(1n, xaBuiltinInfo(bn))), 5n, al_len(nth(1n, xaBuiltinInfo(bn)))));
     } else {
       return null;
     }
@@ -1335,7 +1373,7 @@ export function xaAirLEval(expr: unknown, env: unknown, inTail: unknown, wantMv:
     if ((!(vh === null))) {
       return xaAirLReturn([sym("ok"), xaAirLLookupVar(vh, st)], inTail, wantMv, kstk, st);
     } else if ((!(fh === null))) {
-      const fcaps = nth(2n, fh);
+      const fcaps = (al_truthy(xaAirVDynThunkP(nm)) ? 0n : nth(2n, fh));
       const attrs = xaAirLCapsAttrs(fcaps);
       const st0 = xaAirLStAddCap(st, fcaps);
       const r = xaAirLEmit1Attrs("clo", "val", "h.clo.new", [[sym("imm-sym"), nm]], attrs, st0);
@@ -2114,11 +2152,13 @@ function xaAirLContIfAfterTest(vres: unknown, fr: unknown, rem: unknown, st: unk
     const fenv = nth(5n, vres);
     if ((al_truthy(ht) && al_truthy(hf))) {
       const st1 = xaAirLOpenBlkMut(thnB, null, null, st);
-      const ar = xaAirLApplyRefine(thnB, rinfo, tenv, st1);
+      const ar0 = xaAirLApplyRefine(thnB, rinfo, tenv, st1);
+      const ar = xaVlinSvApplyIfGuard(xaAirLNthOrNil(fr, 8n), head(ar0), tail(ar0));
       return xaAirLEval(thn, head(ar), inTail, wantMv, cons([sym("if-after-then"), elsB, els, fenv, rinfo, inTail, wantMv], rem), tail(ar));
     } else if (al_truthy(ht)) {
       const st1 = xaAirLOpenBlkMut(thnB, null, null, st);
-      const ar = xaAirLApplyRefine(thnB, rinfo, tenv, st1);
+      const ar0 = xaAirLApplyRefine(thnB, rinfo, tenv, st1);
+      const ar = xaVlinSvApplyIfGuard(xaAirLNthOrNil(fr, 8n), head(ar0), tail(ar0));
       return xaAirLEval(thn, head(ar), inTail, wantMv, rem, tail(ar));
     } else if (al_truthy(hf)) {
       const st1 = xaAirLOpenBlkMut(elsB, null, null, st);
@@ -3157,7 +3197,7 @@ export function xaAirLLowerDef(defItem: unknown, st: unknown): unknown {
         nth(1n, bi),
         nth(2n, bi),
         nth(3n, bi),
-        xaAirLDefFnAttrs(defItem, retcnt)
+        xaAirW13bDefAttrs(fname, xaAirLStFnsigs(st), xaAirLDefFnAttrs(defItem, retcnt))
       );
       return cons(xaAirOk(fn), st2);
     }
@@ -3169,12 +3209,15 @@ export function xaAirLLowerDef(defItem: unknown, st: unknown): unknown {
  * (plus `no-loop-vec` for a `'no-vec` mark, `acr-preempt` under preemptive ACR) when `-O2` marked field 14.
  */
 export function xaAirLDefFnAttrs(defItem: unknown, retcnt: unknown): unknown {
-  const lo = ((xaListLen(defItem) > 14n) ? nth(14n, defItem) : null);
+  const tag = ((xaListLen(defItem) > 14n) ? nth(14n, defItem) : null);
+  const fast = (pairp(tag) && al_eq(head(tag), sym("fp-contract-fast")));
+  const lo = (al_truthy(fast) ? tail(tag) : tag);
   const a0 = (al_eq(lo, sym("no-vec")) ? ["loop-opt", "no-loop-vec"] : (al_eq(lo, sym("acr-preempt")) ? ["loop-opt", "acr-preempt"] : ((!(lo === null)) ? ["loop-opt"] : null)));
+  const a = (al_truthy(fast) ? cons("fp-contract-fast", a0) : a0);
   if ((retcnt < 0n)) {
-    return cons("var-results", a0);
+    return cons("var-results", a);
   } else {
-    return a0;
+    return a;
   }
 }
 
@@ -3388,7 +3431,11 @@ export function xaAirLS1Specs(names: unknown, ptys: unknown, facts: unknown, acc
 export function xaAirLS1KmCopy(v: unknown, nv: unknown, st: unknown): unknown {
   const km = xaAirLNthOrNil(xaAirLStFbip(st), 2n);
   const hit = ((km === null) ? null : xaSbGetVal(v, km));
-  return xaAirLSaccCopy(v, nv, ((hit === null) ? st : xaAirLStSetFbipAt(st, 2n, xaSbPut(nv, hit, km))));
+  return xaVlinSvCopyVs(
+    v,
+    nv,
+    xaAirLSaccCopy(v, nv, ((hit === null) ? st : xaAirLStSetFbipAt(st, 2n, xaSbPut(nv, hit, km))))
+  );
 }
 
 /**

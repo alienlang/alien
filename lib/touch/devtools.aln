@@ -1,0 +1,349 @@
+;;; lib/touch/devtools.aln -- Wave 12E Pure-Alien DevTools Inspector Model,
+;;; Telemetry Serializer, Self-Contained Companion HTML Emitter & AmDevTape
+;;; Regression Test Exporter.
+;;; 100% pure (--caps none), --strict-types, 0 !dyn, 0 release binary impact.
+
+(module touch.devtools
+  (export DEV-TAPE-MAX-TURNS DEV-BUDGET-120HZ-US
+          DEV-STATE-PRESERVED DEV-STATE-DEFAULTED DEV-STATE-DROPPED DEV-STATE-CHANGED
+          DevWidgetBox make-devwidgetbox devwidgetbox-p
+          devwidgetbox-node-id devwidgetbox-kind devwidgetbox-key
+          devwidgetbox-x-q4 devwidgetbox-y-q4 devwidgetbox-w-q4 devwidgetbox-h-q4 devwidgetbox-depth
+          DevFrameSample make-devframesample devframesample-p
+          devframesample-seq devframesample-step-us devframesample-active-springs
+          devframesample-amdp-bytes devframesample-reload-mode
+          DevStateDiff make-devstatediff devstatediff-p
+          devstatediff-field devstatediff-before devstatediff-after devstatediff-status
+          DevTapeTurn make-devtapeturn devtapeturn-p
+          devtapeturn-turn-idx devtapeturn-ev-kind devtapeturn-node-id
+          devtapeturn-arg0 devtapeturn-arg1 devtapeturn-ts-ms
+          DevSnapshot make-devsnapshot devsnapshot-p
+          devsnapshot-app devsnapshot-seq devsnapshot-widgets devsnapshot-frames
+          devsnapshot-diffs devsnapshot-tape
+          devtools-clamp-tape-idx devtools-frame-budget-x10 devtools-json-escape
+          devtools-snapshot-json devtools-export-tape-test devtools-inspector-html
+          devtools-live-inspector-html)
+
+  (def DEV-TAPE-MAX-TURNS () -> i64 64)
+  (def DEV-BUDGET-120HZ-US () -> i64 8333)
+  (def DEV-STATE-PRESERVED () -> i64 0)
+  (def DEV-STATE-DEFAULTED () -> i64 1)
+  (def DEV-STATE-DROPPED () -> i64 2)
+  (def DEV-STATE-CHANGED () -> i64 3)
+
+  (struct DevWidgetBox
+    (node-id i64)
+    (kind str)
+    (key str)
+    (x-q4 i64)
+    (y-q4 i64)
+    (w-q4 i64)
+    (h-q4 i64)
+    (depth i64))
+
+  (struct DevFrameSample
+    (seq i64)
+    (step-us i64)
+    (active-springs i64)
+    (amdp-bytes i64)
+    (reload-mode str))
+
+  (struct DevStateDiff
+    (field str)
+    (before str)
+    (after str)
+    (status i64))
+
+  (struct DevTapeTurn
+    (turn-idx i64)
+    (ev-kind i64)
+    (node-id i64)
+    (arg0 i64)
+    (arg1 i64)
+    (ts-ms i64))
+
+  (struct DevSnapshot
+    (app str)
+    (seq i64)
+    (widgets (list DevWidgetBox))
+    (frames (list DevFrameSample))
+    (diffs (list DevStateDiff))
+    (tape (list DevTapeTurn)))
+
+  ;; Clamp interactive AmDevTape scrubber index safely into [0, min(count, 64) - 1] (or 0 when empty).
+  (def devtools-clamp-tape-idx ((idx i64) (count i64)) -> i64
+    (let ((capped (if (> count (DEV-TAPE-MAX-TURNS)) (DEV-TAPE-MAX-TURNS) count)))
+      (cond
+        ((<= capped 0) 0)
+        ((< idx 0) 0)
+        ((>= idx capped) (- capped 1))
+        (t idx))))
+
+  ;; Return integer tenths-of-percent of the 8,333 us 120 Hz frame budget (e.g. 125 = 12.5%).
+  (def devtools-frame-budget-x10 ((step-us i64)) -> i64
+    (if (<= step-us 0) 0 (/ (* step-us 1000) (DEV-BUDGET-120HZ-US))))
+
+  ;; Lowercase hex nibble byte for JSON \u00XX control escapes.
+  (def- hex-byte ((n i64)) -> i64
+    (if (< n 10) (+ 48 n) (+ 87 n)))
+
+  ;; Join strings with separator in linear time via !strbuf (preserves empty elements).
+  (def- join-sep-go ((xs (list str)) (sep str) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let* (((s1 !strbuf) (if first sb (strbuf-push-str! sb sep)))
+             ((s2 !strbuf) (strbuf-push-str! s1 (car xs))))
+        (join-sep-go (cdr xs) sep nil s2))))
+
+  ;; Join a list of strings with a separator using linear-time !strbuf accumulation.
+  (def- join-sep ((xs (list str)) (sep str)) -> str
+    (join-sep-go xs sep t (strbuf-new 64)))
+
+  ;; Linear-time strict RFC 8259 + inline-<script>-safe JSON string escaper (escapes '"', '\', '<', controls < 32, U+2028/2029).
+  (def- esc-loop ((txt str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte txt i)))
+        (cond
+          ((= b 34) (esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\\"")))
+          ((= b 92) (esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\\\")))
+          ((= b 60) (esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\u003c")))
+          ((= b 10) (esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\n")))
+          ((= b 13) (esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\r")))
+          ((= b 9) (esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\t")))
+          ((< b 32)
+           (let* (((s1 !strbuf) (strbuf-push-str! sb "\\u00"))
+                  ((s2 !strbuf) (strbuf-push-byte! s1 (hex-byte (fxshr b 4))))
+                  ((s3 !strbuf) (strbuf-push-byte! s2 (hex-byte (fxand b 15)))))
+             (esc-loop txt (+ i 1) n s3)))
+          ((and (= b 226) (< (+ i 2) n) (= (byte txt (+ i 1)) 128)
+                (or (= (byte txt (+ i 2)) 168) (= (byte txt (+ i 2)) 169)))
+           (esc-loop txt (+ i 3) n
+             (strbuf-push-str! sb (if (= (byte txt (+ i 2)) 168) "\\u2028" "\\u2029"))))
+          (t (esc-loop txt (+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  ;; Escape arbitrary UTF-8 string for strict JSON string literal inclusion (inline <script> safe).
+  (def devtools-json-escape ((txt str)) -> str
+    (esc-loop txt 0 (len txt) (strbuf-new (+ (len txt) 16))))
+
+  ;; Escape string for Alien source string literals & single-line header comments (keeps '<' verbatim, blocks control breakouts).
+  (def- aln-esc-loop ((txt str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte txt i)))
+        (cond
+          ((= b 34) (aln-esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\\"")))
+          ((= b 92) (aln-esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\\\")))
+          ((= b 10) (aln-esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\n")))
+          ((= b 13) (aln-esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\r")))
+          ((= b 9) (aln-esc-loop txt (+ i 1) n (strbuf-push-str! sb "\\t")))
+          ((or (< b 32) (= b 127)) (aln-esc-loop txt (+ i 1) n (strbuf-push-byte! sb 32)))
+          (t (aln-esc-loop txt (+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  ;; Clamp widget nesting depth into [0, 64] to bound JSON and HTML indentation.
+  (def- clamp-depth ((d i64)) -> i64
+    (cond
+      ((< d 0) 0)
+      ((> d 64) 64)
+      (t d)))
+
+  (def- jstr ((txt str)) -> str
+    (cat "\"" (devtools-json-escape txt) "\""))
+
+  (def- status-name ((st i64)) -> str
+    (cond
+      ((= st 0) "preserved")
+      ((= st 1) "defaulted")
+      ((= st 2) "dropped")
+      (t "changed")))
+
+  (def- widgets-json ((ws (list DevWidgetBox)) (acc (list str))) -> str
+    (if (null ws)
+      (cat "[" (join-sep (reverse acc) ",") "]")
+      (let ((w (car ws)))
+        (widgets-json (cdr ws)
+                      (cons (cat "{\"id\":" (str (devwidgetbox-node-id w))
+                                 ",\"kind\":" (jstr (devwidgetbox-kind w))
+                                 ",\"key\":" (jstr (devwidgetbox-key w))
+                                 ",\"x\":" (str (devwidgetbox-x-q4 w))
+                                 ",\"y\":" (str (devwidgetbox-y-q4 w))
+                                 ",\"w\":" (str (devwidgetbox-w-q4 w))
+                                 ",\"h\":" (str (devwidgetbox-h-q4 w))
+                                 ",\"depth\":" (str (clamp-depth (devwidgetbox-depth w))) "}")
+                            acc)))))
+
+  (def- frames-json ((fs (list DevFrameSample)) (acc (list str))) -> str
+    (if (null fs)
+      (cat "[" (join-sep (reverse acc) ",") "]")
+      (let ((f (car fs)))
+        (frames-json (cdr fs)
+                     (cons (cat "{\"seq\":" (str (devframesample-seq f))
+                                ",\"step_us\":" (str (devframesample-step-us f))
+                                ",\"budget_x10\":" (str (devtools-frame-budget-x10 (devframesample-step-us f)))
+                                ",\"springs\":" (str (devframesample-active-springs f))
+                                ",\"amdp_bytes\":" (str (devframesample-amdp-bytes f))
+                                ",\"mode\":" (jstr (devframesample-reload-mode f)) "}")
+                           acc)))))
+
+  (def- diffs-json ((ds (list DevStateDiff)) (acc (list str))) -> str
+    (if (null ds)
+      (cat "[" (join-sep (reverse acc) ",") "]")
+      (let ((d (car ds)))
+        (diffs-json (cdr ds)
+                    (cons (cat "{\"field\":" (jstr (devstatediff-field d))
+                               ",\"before\":" (jstr (devstatediff-before d))
+                               ",\"after\":" (jstr (devstatediff-after d))
+                               ",\"status\":" (jstr (status-name (devstatediff-status d))) "}")
+                          acc)))))
+
+  (def- tape-json ((ts (list DevTapeTurn)) (n i64) (acc (list str))) -> str
+    (if (or (null ts) (>= n (DEV-TAPE-MAX-TURNS)))
+      (cat "[" (join-sep (reverse acc) ",") "]")
+      (let ((t1 (car ts)))
+        (tape-json (cdr ts) (+ n 1)
+                   (cons (cat "{\"turn\":" (str (devtapeturn-turn-idx t1))
+                              ",\"ev\":" (str (devtapeturn-ev-kind t1))
+                              ",\"node\":" (str (devtapeturn-node-id t1))
+                              ",\"a0\":" (str (devtapeturn-arg0 t1))
+                              ",\"a1\":" (str (devtapeturn-arg1 t1))
+                              ",\"ts\":" (str (devtapeturn-ts-ms t1)) "}")
+                         acc)))))
+
+  ;; Serialize DevSnapshot to strict JSON consumed by the browser DevTools companion.
+  (def devtools-snapshot-json ((snap DevSnapshot)) -> str
+    (cat "{\"schema\":\"alien.touch.devtools.v1\""
+         ",\"app\":" (jstr (devsnapshot-app snap))
+         ",\"seq\":" (str (devsnapshot-seq snap))
+         ",\"budget_120hz_us\":" (str (DEV-BUDGET-120HZ-US))
+         ",\"widgets\":" (widgets-json (devsnapshot-widgets snap) nil)
+         ",\"frames\":" (frames-json (devsnapshot-frames snap) nil)
+         ",\"state_diffs\":" (diffs-json (devsnapshot-diffs snap) nil)
+         ",\"tape\":" (tape-json (devsnapshot-tape snap) 0 nil) "}"))
+
+  (def- tape-turn-lines ((ts (list DevTapeTurn)) (n i64) (acc (list str))) -> str
+    (if (or (null ts) (>= n (DEV-TAPE-MAX-TURNS)))
+      (join-sep (reverse acc) "\n")
+      (let ((t1 (car ts)))
+        (tape-turn-lines (cdr ts) (+ n 1)
+                         (cons (cat "      (list " (str (devtapeturn-ev-kind t1)) " "
+                                    (str (devtapeturn-node-id t1)) " "
+                                    (str (devtapeturn-arg0 t1)) " "
+                                    (str (devtapeturn-arg1 t1)) " "
+                                    (str (devtapeturn-ts-ms t1)) ")")
+                               acc)))))
+
+  ;; Export recorded AmDevTape turns as a deterministic pure-Alien regression test snippet.
+  (def devtools-export-tape-test ((app-name str) (turns (list DevTapeTurn))) -> str
+    (let ((safe-app (aln-esc-loop app-name 0 (len app-name) (strbuf-new (+ (len app-name) 8))))
+          (body (if (null turns) "  nil" (cat "  (list\n" (tape-turn-lines turns 0 nil) ")"))))
+      (cat ";;; Auto-exported AlienTouch AmDevTape regression test for " safe-app "\n"
+           "(def tape-regression-turns () -> (list (list i64))\n"
+           body ")\n\n"
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (let ((n (len (tape-regression-turns))))\n"
+           "    (print (cat \"[PASS] AmDevTape replay fixture (" safe-app "): \" (str n) \" turn(s)\"))\n"
+           "    0))\n")))
+
+  ;; Emit a self-contained zero-CDN responsive HTML/CSS/JS AlienTouch DevTools companion page.
+  ;; Every JSON string already escapes '<' as \u003c and U+2028/2029, neutralizing </script> and <!-- breakouts.
+  (def devtools-inspector-html ((snap DevSnapshot)) -> str
+    (let ((j (devtools-snapshot-json snap))
+          (reg (jstr (devtools-export-tape-test (devsnapshot-app snap) (devsnapshot-tape snap)))))
+      (cat "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+           "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+           "<title>AlienTouch DevTools Inspector</title>"
+           "<style>body{margin:0;background:#0d1117;color:#e6edf3;font:14px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace}"
+           "header{padding:12px 16px;border-bottom:1px solid #30363d;display:flex;justify-content:space-between;align-items:center}"
+           ".tabs{display:flex;gap:8px;padding:10px 16px;border-bottom:1px solid #21262d;flex-wrap:wrap}"
+           "button{background:#161b22;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:6px 12px;cursor:pointer}"
+           "button.on{background:#1f6feb;border-color:#388bfd}"
+           "main{padding:16px}.card{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:12px;margin-bottom:12px}"
+           ".row{display:flex;justify-content:space-between;padding:4px 6px;border-bottom:1px solid #21262d}"
+           ".bar{height:8px;background:#3fb950;border-radius:4px}.ok{color:#3fb950}.warn{color:#d29922}.drop{color:#f85149}"
+           "pre{background:#010409;padding:10px;border-radius:6px;overflow:auto}</style></head><body>"
+           "<header><strong>AlienTouch DevTools</strong><span id=\"hdr\"></span></header>"
+           "<nav class=\"tabs\">"
+           "<button class=\"on\" onclick=\"tab('tree',this)\">Widget &amp; Box</button>"
+           "<button onclick=\"tab('perf',this)\">120 Hz &amp; Physics</button>"
+           "<button onclick=\"tab('diff',this)\">State AUTO_MIGRATE</button>"
+           "<button onclick=\"tab('tape',this)\">AmDevTape Scrubber</button></nav>"
+           "<main id=\"view\"></main>"
+           "<script>const SNAP=" j ";const REG_ALN=" reg ";"
+           "function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');}"
+           "document.getElementById('hdr').textContent=SNAP.app+' · seq #'+SNAP.seq+' · 120 Hz (8.33 ms)';"
+           "let cur='tree',tIdx=Math.max(0,SNAP.tape.length-1);"
+           "function tab(k,b){cur=k;document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));b.classList.add('on');render();}"
+           "function scrub(v){const hi=Math.max(0,SNAP.tape.length-1);tIdx=Math.max(0,Math.min(hi,Math.trunc(Number(v)||0)));render();}"
+           "function render(){const v=document.getElementById('view');if(cur==='tree'){"
+           "v.innerHTML='<div class=card><h3>Widget Tree &amp; q4 Flexbox Bounds ('+SNAP.widgets.length+')</h3>'+"
+           "SNAP.widgets.map(w=>'<div class=row><span>'+'&nbsp;'.repeat(Math.min(32,Math.max(0,Math.trunc(Number(w.depth)||0)))*2)+'#'+w.id+' '+esc(w.kind)+(w.key?' ['+esc(w.key)+']':'')+'</span>'+"
+           "'<span>('+(w.x/16).toFixed(1)+','+(w.y/16).toFixed(1)+') '+(w.w/16).toFixed(1)+'x'+(w.h/16).toFixed(1)+'pt</span></div>').join('')+'</div>';"
+           "}else if(cur==='perf'){"
+           "v.innerHTML='<div class=card><h3>120 Hz Frame &amp; am_anim Physics Telemetry</h3>'+"
+           "SNAP.frames.map(f=>'<div class=row><span>seq #'+f.seq+' ['+esc(f.mode)+'] AMDP '+f.amdp_bytes+'B · '+f.springs+' springs</span>'+"
+           "'<span>'+(f.step_us/1000).toFixed(2)+' ms ('+(f.budget_x10/10).toFixed(1)+'%)</span></div>').join('')+'</div>';"
+           "}else if(cur==='diff'){"
+           "v.innerHTML='<div class=card><h3>Live State Auto-Migration Diff</h3>'+"
+           "SNAP.state_diffs.map(d=>'<div class=row><span>'+esc(d.field)+'</span><span class='+(d.status==='dropped'?'drop':d.status==='defaulted'?'warn':'ok')+'>'+esc(d.status)+': '+esc(d.before)+' -> '+esc(d.after)+'</span></div>').join('')+'</div>';"
+           "}else{const t=SNAP.tape[tIdx];"
+           "v.innerHTML='<div class=card><h3>Interactive 64-Turn AmDevTape Scrubber ('+SNAP.tape.length+' turns)</h3>'+"
+           "'<input type=range min=0 max='+Math.max(0,SNAP.tape.length-1)+' value='+tIdx+' oninput=\"scrub(this.value)\" style=\"width:100%\">'+"
+           "(t?'<p>Turn #'+t.turn+': ev='+t.ev+' node='+t.node+' a0='+t.a0+' a1='+t.a1+' ts='+t.ts+'ms</p>':'<p>No recorded turns.</p>')+"
+           "'<h4>Exported Pure-Alien Regression Test (.aln)</h4><pre>'+esc(REG_ALN)+'</pre></div>';}}"
+           "render();</script></body></html>\n")))
+
+  ;; Wave 13D: Emit live-streaming DevTools HUD HTML that polls /api/snapshot, renders
+  ;; an interactive click-to-highlight q4 flexbox SVG overlay, and triggers POST /api/scrub?turn=N.
+  (def devtools-live-inspector-html ((snap DevSnapshot)) -> str
+    (let* ((j (devtools-snapshot-json snap))
+           (reg (devtools-json-escape (devtools-export-tape-test (devsnapshot-app snap) (devsnapshot-tape snap)))))
+      (cat "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+           "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+           "<title>AlienTouch Live DevTools</title>"
+           "<style>body{margin:0;background:#0d1117;color:#e6edf3;font:13px/1.45 ui-monospace,SFMono-Regular,monospace}"
+           "header{padding:12px 16px;border-bottom:1px solid #30363d;display:flex;justify-content:space-between;align-items:center}"
+           ".tabs{display:flex;gap:8px;padding:8px 16px;border-bottom:1px solid #21262d;background:#161b22}"
+           ".tabs button,.btn{background:#21262d;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:6px 12px;cursor:pointer}"
+           ".tabs button.on,.btn.pri{background:#1f6feb;border-color:#388bfd}"
+           "main{padding:16px}.card{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:12px;margin-bottom:12px}"
+           ".row{display:flex;justify-content:space-between;padding:4px 6px;border-bottom:1px solid #21262d;cursor:pointer}"
+           ".row.sel{background:#1f6feb33}.ok{color:#3fb950}.warn{color:#d29922}.drop{color:#f85149}"
+           "svg.ov{width:100%;max-width:390px;height:240px;background:#010409;border:1px solid #30363d;border-radius:6px;display:block;margin-bottom:10px}"
+           "pre{background:#010409;padding:10px;border-radius:6px;overflow:auto}</style></head><body>"
+           "<header><strong>AlienTouch Live DevTools</strong><span id=\"hdr\"></span></header>"
+           "<nav class=\"tabs\">"
+           "<button class=\"on\" onclick=\"tab('tree',this)\">Widget &amp; Box</button>"
+           "<button onclick=\"tab('perf',this)\">120 Hz &amp; Physics</button>"
+           "<button onclick=\"tab('diff',this)\">State AUTO_MIGRATE</button>"
+           "<button onclick=\"tab('tape',this)\">AmDevTape Scrubber</button></nav>"
+           "<main id=\"view\"></main>"
+           "<script>let SNAP=" j ";const REG_ALN=" reg ";"
+           "function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');}"
+           "let cur='tree',selId=0,tIdx=Math.max(0,SNAP.tape.length-1),scrubMsg='';"
+           "function hdr(){document.getElementById('hdr').textContent=SNAP.app+' · seq #'+SNAP.seq+' · LIVE 120 Hz (8.33 ms)';}"
+           "function tab(k,b){cur=k;document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));b.classList.add('on');render();}"
+           "function sel(id){selId=id;render();}"
+           "function scrub(v){const hi=Math.max(0,SNAP.tape.length-1);tIdx=Math.max(0,Math.min(hi,Math.trunc(Number(v)||0)));render();}"
+           "async function replay(){try{const r=await fetch('/api/scrub?turn='+tIdx,{method:'POST'});scrubMsg=r.ok?('Replayed turn #'+tIdx):('Scrub err '+r.status);}catch(e){scrubMsg='Offline';}render();}"
+           "function boxSvg(){const rects=SNAP.widgets.map(w=>{const x=Math.max(0,w.x/16),y=Math.max(0,w.y/16),wd=Math.max(1,w.w/16),ht=Math.max(1,w.h/16);"
+           "const on=w.id===selId;return '<rect x='+x+' y='+y+' width='+wd+' height='+ht+' fill=\"'+(on?'#388bfd44':'none')+'\" stroke=\"'+(on?'#58a6ff':'#3fb950')+'\" stroke-width='+(on?2:1)+'/>';}).join('');"
+           "return '<svg class=ov viewBox=\"0 0 390 844\" preserveAspectRatio=\"xMidYMid meet\">'+rects+'</svg>';}"
+           "function render(){hdr();const v=document.getElementById('view');if(cur==='tree'){"
+           "v.innerHTML='<div class=card><h3>Widget Tree &amp; q4 Flexbox Overlay ('+SNAP.widgets.length+')</h3>'+boxSvg()+"
+           "SNAP.widgets.map(w=>'<div class=\"row'+(w.id===selId?' sel':'')+'\" onclick=\"sel('+w.id+')\"><span>'+'&nbsp;'.repeat(Math.min(32,Math.max(0,Math.trunc(Number(w.depth)||0)))*2)+'#'+w.id+' '+esc(w.kind)+(w.key?' ['+esc(w.key)+']':'')+'</span>'+"
+           "'<span>('+(w.x/16).toFixed(1)+','+(w.y/16).toFixed(1)+') '+(w.w/16).toFixed(1)+'x'+(w.h/16).toFixed(1)+'pt</span></div>').join('')+'</div>';"
+           "}else if(cur==='perf'){"
+           "v.innerHTML='<div class=card><h3>120 Hz Frame &amp; am_anim Physics Telemetry</h3>'+"
+           "SNAP.frames.map(f=>'<div class=row><span>seq #'+f.seq+' ['+esc(f.mode)+'] AMDP '+f.amdp_bytes+'B · '+f.springs+' springs</span>'+"
+           "'<span>'+(f.step_us/1000).toFixed(2)+' ms ('+(f.budget_x10/10).toFixed(1)+'%)</span></div>').join('')+'</div>';"
+           "}else if(cur==='diff'){"
+           "v.innerHTML='<div class=card><h3>Live State Auto-Migration Diff</h3>'+"
+           "SNAP.state_diffs.map(d=>'<div class=row><span>'+esc(d.field)+'</span><span class='+(d.status==='dropped'?'drop':d.status==='defaulted'?'warn':'ok')+'>'+esc(d.status)+': '+esc(d.before)+' -> '+esc(d.after)+'</span></div>').join('')+'</div>';"
+           "}else{const t=SNAP.tape[tIdx];"
+           "v.innerHTML='<div class=card><h3>Interactive 64-Turn AmDevTape Scrubber ('+SNAP.tape.length+' turns)</h3>'+"
+           "'<input type=range min=0 max='+Math.max(0,SNAP.tape.length-1)+' value='+tIdx+' oninput=\"scrub(this.value)\" style=\"width:100%\">'+"
+           "'<p><button class=\"btn pri\" onclick=\"replay()\">Rewind &amp; Replay Turn #'+tIdx+' on Device</button> <span>'+esc(scrubMsg)+'</span></p>'+"
+           "(t?'<p>Turn #'+t.turn+': ev='+t.ev+' node='+t.node+' a0='+t.a0+' a1='+t.a1+' ts='+t.ts+'ms</p>':'<p>No recorded turns.</p>')+"
+           "'<h4>Exported Pure-Alien Regression Test (.aln)</h4><pre>'+esc(REG_ALN)+'</pre></div>';}}"
+           "setInterval(async()=>{try{const r=await fetch('/api/snapshot',{cache:'no-store'});if(r.ok){const s=await r.json();if(s&&s.seq!==SNAP.seq){SNAP=s;render();}}}catch{}},250);"
+           "render();</script></body></html>\n"))))

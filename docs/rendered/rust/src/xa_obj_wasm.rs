@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 155 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 158 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -415,6 +415,33 @@ pub fn xa_obj_wasm_enc_imports(is: Val, acc: Val) -> Val {
     }
 }
 
+/// Validate non-shared linear memory limits (1 <= mn <= mx <= 65536).
+pub fn xa_obj_wasm_check_mem_limits(mn: Val, mx: Val) -> Val {
+    if ((!numberp(mn)) || (mn < 1)) {
+        panic!("{}", concat("xa-obj-wasm: invalid memory min pages ", mn.to_string()));
+    } else if ((!numberp(mx)) || (mx < mn) || (mx > 65536)) {
+        panic!("{}", concat("xa-obj-wasm: invalid memory max pages ", mx.to_string(), " (min ", mn.to_string(), ")"));
+    } else {
+        true
+    }
+}
+
+/// Encode one non-shared linear memory import `(module field min max)` (kind 0x02, limits flag 0x01 = min+max).
+pub fn xa_obj_wasm_enc_mem_import(mi: Val, acc: Val) -> Val {
+    let md = nth(0, mi);
+    let fl = nth(1, mi);
+    let mn = nth(2, mi);
+    let mx = nth(3, mi);
+    if ((!stringp(md)) || (md.len() == 0)) {
+        panic!("{}", "xa-obj-wasm: mem-import module must be a non-empty string");
+    } else if ((!stringp(fl)) || (fl.len() == 0)) {
+        panic!("{}", "xa-obj-wasm: mem-import field must be a non-empty string");
+    } else {
+        xa_obj_wasm_check_mem_limits(mn, mx);
+        xa_obj_wasm_limits(mn, mx, cons(2, xa_obj_wasm_name(fl, xa_obj_wasm_name(md, acc))))
+    }
+}
+
 /// Encode the function section (type index per defined function).
 pub fn xa_obj_wasm_enc_funcsec(fs: Val, acc: Val) -> Val {
     if fs.is_none() {
@@ -585,15 +612,39 @@ pub fn xa_obj_wasm_emit(spec: Val) -> Val {
     let funcs = xa_obj_wasm_spec_get(spec, sym("funcs"));
     let table = xa_obj_wasm_spec_get(spec, sym("table"));
     let memory = xa_obj_wasm_spec_get(spec, sym("memory"));
+    let mem_import = xa_obj_wasm_spec_get(spec, sym("mem-import"));
+    let _ = if ((!memory.is_none()) && (!mem_import.is_none())) {
+        panic!("{}", "xa-obj-wasm: cannot both import and define linear memory")
+    } else {
+        true
+    };
+    let __2 = if memory.is_none() {
+        true
+    } else {
+        xa_obj_wasm_check_mem_limits(nth(0, memory), nth(1, memory))
+    };
+    let imp_cnt = al_wrap((xa_obj_wasm_len(imports) + (if mem_import.is_none() { 0 } else { 1 })));
+    let imp_body = if (imp_cnt == 0) {
+        None
+    } else {
+        {
+            let b0 = xa_obj_wasm_enc_imports(imports, xa_obj_wasm_uleb(imp_cnt, None));
+            if mem_import.is_none() {
+                b0
+            } else {
+                xa_obj_wasm_enc_mem_import(mem_import, b0)
+            }
+        }
+    };
     let tags = xa_obj_wasm_spec_get(spec, sym("tags"));
     let globals = xa_obj_wasm_spec_get(spec, sym("globals"));
     let exports = xa_obj_wasm_spec_get(spec, sym("exports"));
-    let _ = xa_obj_wasm_check_exports(exports, HashMap::new());
+    let __3 = xa_obj_wasm_check_exports(exports, HashMap::new());
     let start = xa_obj_wasm_spec_get(spec, sym("start"));
     let elems = xa_obj_wasm_spec_get(spec, sym("elems"));
     let datas = xa_obj_wasm_spec_get(spec, sym("datas"));
     let names = xa_obj_wasm_spec_get(spec, sym("names"));
-    let __2 = if (xa_obj_wasm_len(names) > al_wrap((xa_obj_wasm_len(imports) + xa_obj_wasm_len(funcs)))) {
+    let __4 = if (xa_obj_wasm_len(names) > al_wrap((xa_obj_wasm_len(imports) + xa_obj_wasm_len(funcs)))) {
         panic!("{}", "wasm name section: function index out of range")
     } else {
         true
@@ -601,7 +652,7 @@ pub fn xa_obj_wasm_emit(spec: Val) -> Val {
     let customs = xa_obj_wasm_spec_get(spec, sym("customs"));
     let a0 = xa_obj_wasm_bs(vec![0, 97, 115, 109, 1, 0, 0, 0], None);
     let a1 = xa_obj_wasm_section(1, xa_obj_wasm_enc_types(types, xa_obj_wasm_uleb(xa_obj_wasm_len(types), None)), (!types.is_none()), a0);
-    let a2 = xa_obj_wasm_section(2, xa_obj_wasm_enc_imports(imports, xa_obj_wasm_uleb(xa_obj_wasm_len(imports), None)), (!imports.is_none()), a1);
+    let a2 = xa_obj_wasm_section(2, imp_body, (imp_cnt > 0), a1);
     let a3 = xa_obj_wasm_section(3, xa_obj_wasm_enc_funcsec(funcs, xa_obj_wasm_uleb(xa_obj_wasm_len(funcs), None)), (!funcs.is_none()), a2);
     let a4 = xa_obj_wasm_section(4, if table.is_none() {
         None
@@ -1702,12 +1753,110 @@ pub fn xa_obj_wasm_pp_copy_selftest() -> Val {
     ], None)
 }
 
+/// Verify memory-import binary encoding (alone, alongside function imports, and >256 MiB max pages).
+pub fn xa_obj_wasm_mem_import_selftest() -> Val {
+    let only_mem = xa_obj_wasm_emit(vec![cons(sym("mem-import"), vec!["env", "memory", 16, 4096])]);
+    let with_fn = xa_obj_wasm_emit(vec![
+        cons(sym("types"), vec![vec![None, None]]),
+        cons(sym("imports"), vec![vec!["env", "p", 0]]),
+        cons(sym("mem-import"), vec!["env", "memory", 64, 32768])
+    ]);
+    let big_def = xa_obj_wasm_emit(vec![cons(sym("memory"), vec![16, 65536])]);
+    xa_obj_wasm_pp_check(vec![
+        vec![
+            "mem-import-only",
+            only_mem,
+            vec![
+                0,
+                97,
+                115,
+                109,
+                1,
+                0,
+                0,
+                0,
+                2,
+                17,
+                1,
+                3,
+                101,
+                110,
+                118,
+                6,
+                109,
+                101,
+                109,
+                111,
+                114,
+                121,
+                2,
+                1,
+                16,
+                128,
+                32
+            ]
+        ],
+        vec![
+            "mem-import-with-fn",
+            with_fn,
+            vec![
+                0,
+                97,
+                115,
+                109,
+                1,
+                0,
+                0,
+                0,
+                1,
+                4,
+                1,
+                96,
+                0,
+                0,
+                2,
+                26,
+                2,
+                3,
+                101,
+                110,
+                118,
+                1,
+                112,
+                0,
+                0,
+                3,
+                101,
+                110,
+                118,
+                6,
+                109,
+                101,
+                109,
+                111,
+                114,
+                121,
+                2,
+                1,
+                64,
+                128,
+                128,
+                2
+            ]
+        ],
+        vec!["mem-def-65536", big_def, vec![0, 97, 115, 109, 1, 0, 0, 0, 5, 6, 1, 1, 16, 128, 128, 4]]
+    ], None)
+}
+
 /// CLI entry (`alien-compiler --call xa-obj-wasm-pp-selftest-cli`) failing unless every post-pass case passes.
 // !caps: !io
 pub fn xa_obj_wasm_pp_selftest_cli() -> Val {
-    let bad = xa_append_fast(xa_obj_wasm_pp_selftest(), xa_obj_wasm_pp_copy_selftest());
+    let bad = xa_append_fast(
+        xa_obj_wasm_pp_selftest(),
+        xa_append_fast(xa_obj_wasm_pp_copy_selftest(), xa_obj_wasm_mem_import_selftest())
+    );
     if bad.is_none() {
-        print("[PASS] wasm body post-pass self-test (35 cases)");
+        print("[PASS] wasm body post-pass self-test (38 cases)");
         0
     } else {
         panic!("{}", concat("wasm body post-pass self-test failed: ", format_sexp(bad)));

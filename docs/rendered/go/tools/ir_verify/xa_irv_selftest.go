@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 85 fns, 0 structs | 23 effectful]
-// effects: spawn=1
+// [Alien pure view (go) | 92 fns, 0 structs | 26 effectful]
+// effects: sys-exec=1, spawn=1
 package alien
 
 // Alien semantics helpers used below
@@ -14,6 +14,7 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -146,6 +147,16 @@ func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
 func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alMapGetOr(m any, k any, d any) any {
+	mp, ok := m.(map[any]any)
+	if !ok {
+		panic("map-get-or: expected map")
+	}
+	if v, found := mp[k]; found {
+		return v
+	}
+	return d
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -1338,7 +1349,109 @@ func xavAirMirPosGroup02() []any {
 	}
 }
 
-// Positive MIR fixtures 03, entries 32-50 of xav-air-mir-positive-tests, in original suite order.
+// Builtin closure-name fixture covering strbuf, bytes scanners, fd reads/writes, FFI, and u8-vec word/copy/fill.
+// local
+func xavAirPosBuiltinCloFixture() AlPair {
+	return alCons("air-pos-r28-builtin-clo-strbuf-fd", []any{
+		alSym("air-module"),
+		alSym("m"),
+		[]any{
+			alSym("func"),
+			alSym("f"),
+			nil,
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{
+				alSym("block"),
+				alSym("entry"),
+				nil,
+				[]any{
+					alSym("="),
+					[]any{alSym("a"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("strbuf-new")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("b"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("bytes-find-non-ascii")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("c"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("sys-fd-read-ptr")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("d"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-copy-str")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("e"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("ffi-memcpy")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("f"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-copy-str-2d")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("g"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-blit-2d")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("h"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("bytes-find-html-special")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("i"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-u16-at")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("j"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-u32-at")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("k"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-u56-at")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("l"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-set-u16")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("m"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-set-u32")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("n"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-set-u56")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("o"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-copy")}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("p"), alSym("val")},
+					[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-fill")}},
+				},
+				[]any{alSym("ret"), alSym("a")},
+			},
+		},
+	})
+}
+
+// Positive MIR fixtures 03, entries 32-51 of xav-air-mir-positive-tests, in original suite order.
 // local
 func xavAirMirPosGroup03() []any {
 	return []any{
@@ -1717,6 +1830,23 @@ func xavAirMirPosGroup03() []any {
 			[]any{21},
 		),
 		xavAmirPos(
+			"air-mir-pos-sibvec",
+			"xfn_sibvec_pos_1",
+			0,
+			true,
+			[]any{0, "xfn_sibvec_pos_1"},
+			[]any{210, 0, 7, 6, 0, 0, 0},
+			[]any{210, 15, 12, 13, 8, 3, 1},
+			[]any{210, 8, 13, 12, -129, 0, 2},
+			[]any{210, 9, 7, 1, 4096, 3, 3},
+			[]any{211, 7, 6, 15, 0, 0, 0},
+			[]any{211, 7, 6, 8, 127, 3, 1},
+			[]any{211, 6, 7, 0, -128, 0, 2},
+			[]any{211, 6, 7, 9, 128, 3, 3},
+			[]any{1, 0, 7},
+			[]any{21},
+		),
+		xavAmirPos(
 			"air-mir-pos-s2-io-fence-op186",
 			"xfn_s2_pos_1",
 			0,
@@ -1747,48 +1877,7 @@ func xavAirMirPosGroup03() []any {
 			[]any{19, 5},
 			[]any{21},
 		),
-		alCons("air-pos-r28-builtin-clo-strbuf-fd", []any{
-			alSym("air-module"),
-			alSym("m"),
-			[]any{
-				alSym("func"),
-				alSym("f"),
-				nil,
-				alSym("->"),
-				[]any{alSym("val")},
-				[]any{
-					alSym("block"),
-					alSym("entry"),
-					nil,
-					[]any{
-						alSym("="),
-						[]any{alSym("a"), alSym("val")},
-						[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("strbuf-new")}},
-					},
-					[]any{
-						alSym("="),
-						[]any{alSym("b"), alSym("val")},
-						[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("bytes-find-non-ascii")}},
-					},
-					[]any{
-						alSym("="),
-						[]any{alSym("c"), alSym("val")},
-						[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("sys-fd-read-ptr")}},
-					},
-					[]any{
-						alSym("="),
-						[]any{alSym("d"), alSym("val")},
-						[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-copy-str")}},
-					},
-					[]any{
-						alSym("="),
-						[]any{alSym("e"), alSym("val")},
-						[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("ffi-memcpy")}},
-					},
-					[]any{alSym("ret"), alSym("a")},
-				},
-			},
-		}),
+		xavAirPosBuiltinCloFixture(),
 		xavAmirPos(
 			"air-mir-pos-r61-leasib-scale3-fx",
 			"xfn_n3r61_pos_1",
@@ -2292,7 +2381,11 @@ func xavAirMirPosGroup04() []any {
 			[]any{35, 12, 3},
 			[]any{34, 12, 3},
 			[]any{1, 7, 12},
-			[]any{7, "rt_unwind_return"},
+			[]any{1, 0, 7},
+			[]any{2, 12, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
 		),
 		xavAmirPos(
 			"air-mir-pos-r69-nhr-r13-deliver-after-overwrite",
@@ -2309,7 +2402,11 @@ func xavAirMirPosGroup04() []any {
 			[]any{35, 13, 3},
 			[]any{34, 13, 3},
 			[]any{1, 7, 13},
-			[]any{7, "rt_unwind_return"},
+			[]any{1, 0, 7},
+			[]any{2, 13, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
 		),
 		xavAmirPos(
 			"air-mir-pos-r69-nhr-r12-deliver-after-call",
@@ -2329,7 +2426,11 @@ func xavAirMirPosGroup04() []any {
 			[]any{35, 12, 3},
 			[]any{34, 12, 3},
 			[]any{1, 7, 12},
-			[]any{7, "rt_unwind_return"},
+			[]any{1, 0, 7},
+			[]any{2, 12, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
 		),
 		xavAmirPos(
 			"air-mir-pos-r82-nhr-r12-generic-compares",
@@ -2361,7 +2462,11 @@ func xavAirMirPosGroup04() []any {
 			[]any{35, 12, 3},
 			[]any{34, 12, 3},
 			[]any{1, 7, 12},
-			[]any{7, "rt_unwind_return"},
+			[]any{1, 0, 7},
+			[]any{2, 12, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
 		),
 		xavAmirPos(
 			"air-mir-pos-r71-ctl-fixnum-xchg",
@@ -2403,7 +2508,11 @@ func xavAirMirPosGroup04() []any {
 			[]any{3, 5, -16, 12},
 			[]any{4, 12, 40},
 			[]any{14, 7, 12, 0},
-			[]any{7, "rt_unwind_return"},
+			[]any{1, 0, 7},
+			[]any{2, 12, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
 		),
 		xavAmirPos(
 			"air-mir-pos-r73-a5-push-add-push-fx",
@@ -2720,6 +2829,79 @@ func xavAirMirPosGroup08() []any {
 			[]any{2, 11, 10, 4},
 			[]any{59, 11},
 			[]any{0, ".Lw7x"},
+			[]any{142, 5, -16, 7},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirPos(
+			"air-mir-pos-r142-spill-and-guard",
+			"xfn_r142p_1",
+			1,
+			true,
+			[]any{0, "xfn_r142p_1"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 1},
+			[]any{12, 4, 8},
+			[]any{3, 5, -16, 7},
+			[]any{31, 7, 7},
+			[]any{10, 7, 4},
+			[]any{5, "ne", ".Lr142x"},
+			[]any{2, 10, 5, -16},
+			[]any{2, 11, 10, 4},
+			[]any{59, 11},
+			[]any{0, ".Lr142x"},
+			[]any{142, 5, -16, 7},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirPos(
+			"air-mir-pos-r142-prespill-reg-guard",
+			"xfn_r142p_2",
+			1,
+			true,
+			[]any{0, "xfn_r142p_2"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 1},
+			[]any{12, 4, 8},
+			[]any{3, 5, -16, 7},
+			[]any{10, 6, 0},
+			[]any{5, "e", ".Lr142x"},
+			[]any{14, 11, 7, -4},
+			[]any{13, 11, 7},
+			[]any{5, "ne", ".Lr142x"},
+			[]any{1, 7, 6},
+			[]any{2, 10, 5, -16},
+			[]any{2, 11, 10, 4},
+			[]any{59, 11},
+			[]any{0, ".Lr142x"},
+			[]any{142, 5, -16, 7},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirPos(
+			"air-mir-pos-r142-guard-then-spill",
+			"xfn_r142p_3",
+			1,
+			true,
+			[]any{0, "xfn_r142p_3"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 1},
+			[]any{12, 4, 8},
+			[]any{14, 11, 7, -4},
+			[]any{13, 11, 7},
+			[]any{5, "ne", ".Lr142x"},
+			[]any{3, 5, -16, 7},
+			[]any{1, 7, 6},
+			[]any{2, 10, 5, -16},
+			[]any{2, 11, 10, 4},
+			[]any{59, 11},
+			[]any{0, ".Lr142x"},
 			[]any{142, 5, -16, 7},
 			[]any{1, 4, 5},
 			[]any{19, 5},
@@ -3702,7 +3884,7 @@ func xavAirNegExpectedGroup01() XaiStrPairList {
 		alCons("air-mir-neg-jtbl-clobber-spoof", "xfn_aneg25@10: R3 violation: indirect tail jmp-r with rsp=-88"),
 		alCons("air-mir-neg-fx-guard-self-fallthrough", "xfn_aneg26@16: R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-r1-atomic-gc-slot", "xfn_aneg27@9: R1 violation: raw/uninit value live in GC-root slot"),
-		alCons("air-mir-neg-hdr-mask-rbp-launder", "xfn_aneg28@11: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-hdr-mask-rbp-launder", "xfn_aneg28@10: frame-derived address escapes through a memory store"),
 		alCons("air-mir-neg-nongc-call-clobbers-r12b", "xfn_aneg29@9: unauthorized write to nursery pointer r12"),
 		alCons("air-mir-neg-nongc-call-clobbers-amask", "xfn_aneg30@11: R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-call-clobbered-rcx-gc-slot", "xfn_aneg31@9: R1 violation: raw/uninit value live in GC-root slot"),
@@ -3730,10 +3912,10 @@ func xavAirNegExpectedGroup01() XaiStrPairList {
 		alCons("air-mir-neg-gcd-partial-gpr-below-window", "xfn_aneg53@14: GC slot count 5 covers a raw/uninit slot"),
 		alCons("air-neg-catch-nonhandler", "h.catch.enter target 'hnd' must carry (attrs handler)"),
 		alCons("air-neg-catch-ptr-param", "block arg arity mismatch to 'hnd' (got 0, want 1)"),
-		alCons("air-mir-neg-untag-rbp-launder", "xfn_aneg55@12: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-untag-rbp-launder", "xfn_aneg55@11: frame-derived address escapes through a memory store"),
 		alCons("air-mir-neg-untag-raw-launder", "xfn_aneg56@13: R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-untag-fx-launder", "xfn_aneg57@13: R1 violation: raw/uninit value live in GC-root slot"),
-		alCons("air-mir-neg-untag-rbp-copy", "xfn_aneg58@13: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-untag-rbp-copy", "xfn_aneg58@12: frame-derived address escapes through a memory store"),
 		alCons("air-mir-neg-untag-r13-copy", "xfn_aneg59@13: R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-n22-rbp-write-fallthrough", "xfn_aneg60@10: unauthorized write to frame pointer rbp"),
 		alCons("air-mir-neg-n22-rbp-write-no-catch-prov", "xfn_aneg61@13: catch chain gs:[208] set to a value that is not a catch record"),
@@ -3751,12 +3933,12 @@ func xavAirNegExpectedGroup01() XaiStrPairList {
 		alCons("air-mir-neg-cond-tail-dirty-rbx", "R3 violation: conditional tail jcc to xfn_actgt73"),
 		alCons("air-mir-neg-cond-tail-not-entry", "xfn_aneg74@2: jcc target"),
 		alCons("air-mir-neg-funcall-mv-unclamped-rdx", "R1 violation: raw/uninit value live in GC-root slot"),
-		alCons("air-mir-neg-r203-rbp0-launder", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-rbp0-launder", "xfn_aneg76@12: frame-derived address escapes through a memory store"),
 		alCons("air-mir-neg-r203-tls16-launder", "R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-r203-uninit-launder", "R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-r203-hdr-word-launder", "R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-r203-retaddr-gc-slot", "R1 violation: raw/uninit value live in GC-root slot"),
-		alCons("air-mir-neg-r203-sib-frame-retaddr", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-sib-frame-retaddr", "xfn_aneg81@9: frame-derived address escapes through a memory store"),
 		alCons("air-mir-neg-r203-hdr-gc-slot", "R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-r203-pop-uninit", "R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-shape-bigint-opcode", "xfn_aneg84"),
@@ -3781,11 +3963,11 @@ func xavAirNegExpectedGroup01() XaiStrPairList {
 		alCons("air-mir-neg-r203-unframed-rsp-copy", "R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-r203-rbp-copy-launder", "R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-r203-rsp-copy-across-frame", "R1 violation: raw/uninit value live in GC-root slot"),
-		alCons("air-mir-neg-r203-rbp-chain-saved-rbp", "R1 violation: raw/uninit value live in GC-root slot"),
-		alCons("air-mir-neg-r203-rbp-cmov-copy", "R1 violation: raw/uninit value live in GC-root slot"),
-		alCons("air-mir-neg-r203-rbp-add-rr", "R1 violation: raw/uninit value live in GC-root slot"),
-		alCons("air-mir-neg-r203-rbp-and-raw", "R1 violation: raw/uninit value live in GC-root slot"),
-		alCons("air-mir-neg-r203-rbp-lea-sib", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-rbp-chain-saved-rbp", "xfn_aneg105@10: frame-derived address escapes through a memory store"),
+		alCons("air-mir-neg-r203-rbp-cmov-copy", "xfn_aneg106@10: frame-derived address escapes through a memory store"),
+		alCons("air-mir-neg-r203-rbp-add-rr", "xfn_aneg107@10: frame-derived address escapes through a memory store"),
+		alCons("air-mir-neg-r203-rbp-and-raw", "xfn_aneg108@10: frame-derived address escapes through a memory store"),
+		alCons("air-mir-neg-r203-rbp-lea-sib", "xfn_aneg109@9: frame-derived address escapes through a memory store"),
 		alCons("air-mir-neg-r203-unframed-rsp-unaligned", "R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-deep-movsd-reload", "xfn_aneg112@13: R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-deep-partial-reload", "xfn_aneg113@13: R1 violation: raw/uninit value live in GC-root slot"),
@@ -3805,7 +3987,7 @@ func xavAirNegExpectedGroup02() XaiStrPairList {
 	return []any{
 		alCons("air-mir-neg-uninit-gc-load-launder", "xfn_aneg121@11: R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-uninit-gc-xchg-launder", "xfn_aneg122@12: R1 violation: raw/uninit value live in GC-root slot"),
-		alCons("air-mir-neg-unframed-saved-rbp-launder", "xfn_aneg126@9: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-unframed-saved-rbp-launder", "xfn_aneg126@8: frame-derived address escapes through a memory store"),
 		alCons("air-mir-neg-unframed-stack-launder", "xfn_aneg127@13: R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-unframed-push-pop-raw", "xfn_aneg128@11: R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-gcd-pop-uninit", "xfn_aneg129@8: read of a GC slot never written or left unscanned"),
@@ -3814,7 +3996,7 @@ func xavAirNegExpectedGroup02() XaiStrPairList {
 		alCons("air-mir-neg-cpuid-launder", "xfn_aneg132@10: R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-rdtsc-launder", "xfn_aneg133@9: R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-pop-rbp-launder", "xfn_aneg134@12: frame-derived address escapes through a memory store"),
-		alCons("air-mir-neg-unframed-caller-arg-launder", "xfn_aneg135@9: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-unframed-caller-arg-launder", "xfn_aneg135@8: frame-derived address escapes through a memory store"),
 		alCons("air-mir-neg-fx-guard-vk-other-reg", "xfn_aneg123@13: R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-lea-rip-base-overwritten", "xfn_aneg124@11: R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-copy-eq-one-pred", "xfn_aneg125@20: R1 violation: raw/uninit value live in GC-root slot"),
@@ -4091,7 +4273,7 @@ func xavAirNegExpectedGroup04() XaiStrPairList {
 		alCons("air-mir-neg-r34-h1-acr-dirty-io-job", "xfn_r34_383@5: store through frame-derived address of unknown offset"),
 		alCons("air-mir-neg-r34-h1-jit-root-range", "xfn_r34_384@5: store through frame-derived address of unknown offset"),
 		alCons("air-mir-neg-r34-h1-ffi-host-gs", "xfn_r34_385@5: store through frame-derived address of unknown offset"),
-		alCons("air-mir-neg-r34-h1-acr-actor-two-hop", "xfn_r34_386@6: store through frame-derived address of unknown offset"),
+		alCons("air-mir-neg-r34-h1-acr-actor-two-hop", "xfn_r34_386@5: R4 violation: load through a frame address of unknown offset in no-heap-regs function"),
 		alCons("air-mir-neg-r34-h1-unaligned-past-clean", "xfn_r34_387@5: store through frame-derived address of unknown offset"),
 		alCons("air-mir-neg-r34-h2-tail-rbp", "xfn_r34_388@26: catch-return value rdi is a frame or thread-context pointer or a raw word"),
 		alCons("air-mir-neg-r34-h2-tail-tcb", "xfn_r34_389@26: catch-return value rdi is a frame or thread-context pointer or a raw word"),
@@ -4145,7 +4327,7 @@ func xavAirNegExpectedGroup04() XaiStrPairList {
 		alCons("air-mir-neg-r35-h2-tcb-328-untag", "xfn_r35_437@15: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
 		alCons("air-mir-neg-r35-h2-ctop24-handler-r1", "xfn_r35_438@8: local code label escapes register file outside h.catch.enter handler slot"),
 		alCons("air-mir-neg-r35-h2-tcb-328-xadd", "xfn_r35_439@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
-		alCons("air-mir-neg-r35-h2-sib-fp-idx-r1", "xfn_r35_440@10: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+		alCons("air-mir-neg-r35-h2-sib-fp-idx-r1", "xfn_r35_440@9: frame-derived address escapes through a memory store"),
 		alCons("air-mir-neg-r35-h3-callr-unwind-rbp", "xfn_r35_441@25: forbidden lea-rip of trap/unwind/non-local label: rt_unwind_return"),
 		alCons("air-mir-neg-r35-h3-callr-unwind-tcb", "xfn_r35_442@25: forbidden lea-rip of trap/unwind/non-local label: rt_unwind_return"),
 		alCons("air-mir-neg-r35-h3-callr-unwind-raw", "xfn_r35_443@29: forbidden lea-rip of trap/unwind/non-local label: rt_unwind_return"),
@@ -4395,13 +4577,13 @@ func xavAirNegExpectedGroup06() XaiStrPairList {
 		alCons("air-mir-neg-r16-strbuf-writable-raw-root", "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
 		alCons("air-mir-neg-r16-in-nursery-raw-root", "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
 		alCons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-		alCons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..209: 182"),
+		alCons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..242: 182"),
 		alCons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
 		alCons("air-mir-neg-w10-nhr-wrong-slot", "xfn_w10_678@5: R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function"),
 		alCons("air-mir-neg-w10-nhr-dirty-r12-ret", "xfn_w10_679@9: R3 violation: ret with unrestored callee-saved reg"),
 		alCons("air-mir-neg-w10-nhr-dirty-r13-ret", "xfn_w10_680@9: R3 violation: ret with unrestored callee-saved reg"),
-		alCons("air-mir-neg-w10-nhr-alloc-call", "xfn_w10_681@8: R4 violation: heap-register-clobbering call rt_alloc while r12/r13 borrowed"),
-		alCons("air-mir-neg-w10-nhr-user-call", "xfn_w10_682@8: R4 violation: heap-register-clobbering call xfn_w10_alloc while r12/r13 borrowed"),
+		alCons("air-mir-neg-w10-nhr-alloc-call", "xfn_w10_681@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function"),
+		alCons("air-mir-neg-w10-nhr-user-call", "xfn_w10_682@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function"),
 		alCons("air-mir-neg-w10-nhr-trap-before-save", "xfn_w10_683@5: R4 violation: call/trap rt_err_type before declared r12/r13 save"),
 		alCons("air-mir-neg-s2-fence-kind-3", "xfn_s2_684@2: fence kind out of 0..2 in op 186"),
 		alCons("air-mir-neg-s2-fence-kind-float", "xfn_s2_685@2: fence kind out of 0..2 in op 186"),
@@ -4436,7 +4618,7 @@ func xavAirNegExpectedGroup07() XaiStrPairList {
 		alCons("air-mir-neg-w7-allocclo-const", "xfn_w7c_6@9: rt_alloc_clo code pointer rdi is not the address of a user function entry"),
 		alCons("air-mir-neg-w7-entry-heap-launder", "xfn_w7c_7@5: unverified jmp-r target r11"),
 		alCons("air-mir-neg-w7-funcall-argv0-alu", "xfn_w7c_8@9: closure dispatcher rt_b_funcall called with a forged closure in argv[0]"),
-		alCons("air-mir-neg-w7-inline-fake-closure", "xfn_w7c_9@10: unverified jmp-r target r11"),
+		alCons("air-mir-neg-w7-inline-fake-closure", "xfn_w7c_9@13: unverified jmp-r target r11"),
 		alCons("air-mir-neg-w7-param-offset-closure", "xfn_w7c_10@7: unverified jmp-r target r11"),
 		alCons("air-mir-neg-w7-env-not-guarded", "xfn_w7c_11@6: jmp-r through r11 with a closure environment r10 that is not a guarded closure"),
 		alCons("air-mir-neg-w7-arity-word-target", "xfn_w7c_12@6: unverified jmp-r target r11"),
@@ -4522,7 +4704,7 @@ func xavAirNegExpectedGroup08() XaiStrPairList {
 		alCons("air-mir-neg-adr-sib44-retaddr-leasib3", "xfn_n3r63_695@12: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-adr-sib44-retaddr-imul8", "xfn_n3r63_696@11: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-adr-xmm95-retaddr-shr-shl", "xfn_n3r63_697@12: R1 violation: raw unboxed value in callee-saved GC root reg"),
-		alCons("air-mir-neg-adr-xmm95-savedrbp-andrr", "xfn_n3r63_698@12: R1 violation: raw unboxed value in callee-saved GC root reg"),
+		alCons("air-mir-neg-adr-xmm95-savedrbp-andrr", "xfn_n3r63_698@7: saved frame link escapes into an XMM register"),
 		alCons("air-mir-neg-adr-sib44-rspbase-retaddr", "xfn_n3r63_699@12: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-adr-r12spill-sib44-shr-shl", "xfn_n3r63_700@13: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-adr-sib120-retaddr-shl3", "xfn_n3r63_701@11: R1 violation: raw unboxed value in callee-saved GC root reg"),
@@ -4533,8 +4715,8 @@ func xavAirNegExpectedGroup08() XaiStrPairList {
 		alCons("air-mir-neg-adr-sib40-retaddr-2byte-or", "xfn_n3r63_706@14: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-adr-sib42-retaddr-2dword-or", "xfn_n3r63_707@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-adr-sib44-gcslot-andrr", "xfn_n3r63_708@12: R1 violation: raw unboxed value in callee-saved GC root reg"),
-		alCons("air-mir-neg-adr-xmm97-retaddr-andrr", "xfn_n3r63_709@12: R1 violation: raw unboxed value in callee-saved GC root reg"),
-		alCons("air-mir-neg-adr-xmm114-savedrbp-shl3", "xfn_n3r63_710@11: R1 violation: raw unboxed value in callee-saved GC root reg"),
+		alCons("air-mir-neg-adr-xmm97-retaddr-andrr", "xfn_n3r63_709@7: saved frame link escapes into an XMM register"),
+		alCons("air-mir-neg-adr-xmm114-savedrbp-shl3", "xfn_n3r63_710@7: saved frame link escapes into an XMM register"),
 		alCons("air-mir-neg-adr-sib44-retaddr-cmov-andrr", "xfn_n3r63_711@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-r63-deliver-adr-k38", "xfn_n3r63_712@5: catch-return value rdi is a frame or thread-context pointer or a raw word"),
 	}
@@ -4546,14 +4728,14 @@ func xavAirNegExpectedGroup09() XaiStrPairList {
 	return []any{
 		alCons("air-mir-neg-r65-cvt92-93-retaddr", "xfn_n3r65_713@13: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-r65-cvt92-93-r12", "xfn_n3r65_714@12: R1 violation: raw unboxed value in callee-saved GC root reg"),
-		alCons("air-mir-neg-r65-cvt92-93-savedrbp-andri", "xfn_n3r65_715@12: R1 violation: raw unboxed value in callee-saved GC root reg"),
+		alCons("air-mir-neg-r65-cvt92-93-savedrbp-andri", "xfn_n3r65_715@8: frame-derived address escapes into an XMM register"),
 		alCons("air-mir-neg-r65-movq-magic-cvtt-retaddr", "xfn_n3r65_716@17: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-r65-pmovmskb84-retaddr", "xfn_n3r65_717@12: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-r65-vpmovmskb132-retaddr", "xfn_n3r65_718@12: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-r65-xmmst96-scratch-reload", "xfn_n3r65_719@14: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-r65-xmmst151-scratch-reload", "xfn_n3r65_720@14: R1 violation: raw unboxed value in callee-saved GC root reg"),
-		alCons("air-mir-neg-r65-ymm127-hdr-span-hi", "xfn_n3r65_721@13: R1 violation: raw unboxed value in callee-saved GC root reg"),
-		alCons("air-mir-neg-r65-ymm106-hdr-span-lane3", "xfn_n3r65_722@14: R1 violation: raw unboxed value in callee-saved GC root reg"),
+		alCons("air-mir-neg-r65-ymm127-hdr-span-hi", "xfn_n3r65_721@7: saved frame link escapes into an XMM register"),
+		alCons("air-mir-neg-r65-ymm106-hdr-span-lane3", "xfn_n3r65_722@7: saved frame link escapes into an XMM register"),
 		alCons("air-mir-neg-r65-xmm81-adr-upper-lane", "xfn_n3r65_723@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-r65-cvt92-93-freshptr-andri", "xfn_n3r65_724@12: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-r65-xmmst115-ss-reload", "xfn_n3r65_725@14: R1 violation: raw unboxed value in callee-saved GC root reg"),
@@ -4596,17 +4778,17 @@ func xavAirNegExpectedGroup09() XaiStrPairList {
 		alCons("air-mir-neg-r67-xmm-st98-tcb-mvcnt-reload", "xfn_n3r67_762@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-r67-xmm-st151-tcb-mvcnt-reload", "xfn_n3r67_763@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-r69-adr-ror183-shl3-rbp", "xfn_n3r69_764@11: R1 violation: raw unboxed value in callee-saved GC root reg"),
-		alCons("air-mir-neg-r69-nhr-r12-before-overwrite", "xfn_n3r69_765@9: catch-return value rdi is a frame or thread-context pointer or a raw word"),
-		alCons("air-mir-neg-r69-nhr-r13-before-overwrite", "xfn_n3r69_766@8: catch-return value rdi is a frame or thread-context pointer or a raw word"),
-		alCons("air-mir-neg-r69-nhr-r12-one-arm-launder", "xfn_n3r69_767@15: catch-return value rdi is a frame or thread-context pointer or a raw word"),
-		alCons("air-mir-neg-r69-nhr-r12-saved-slot-reload", "xfn_n3r69_768@10: catch-return value rdi is a frame or thread-context pointer or a raw word"),
-		alCons("air-mir-neg-r69-nhr-r12-after-restore", "xfn_n3r69_769@11: catch-return value rdi is a frame or thread-context pointer or a raw word"),
+		alCons("air-mir-neg-r69-nhr-r12-before-overwrite", "xfn_n3r69_765@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+		alCons("air-mir-neg-r69-nhr-r13-before-overwrite", "xfn_n3r69_766@3: R4 violation: no-heap-regs frame header push-i 1515870722 outside no-heap-regs function"),
+		alCons("air-mir-neg-r69-nhr-r12-one-arm-launder", "xfn_n3r69_767@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+		alCons("air-mir-neg-r69-nhr-r12-saved-slot-reload", "xfn_n3r69_768@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+		alCons("air-mir-neg-r69-nhr-r12-after-restore", "xfn_n3r69_769@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
 		alCons("air-mir-neg-r69-adr-retaddr-fxguard", "xfn_n3r69_770@11: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-r71-rmw-xchg-retaddr", "xfn_n3r71_771@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-r71-rmw-xadd-retaddr", "xfn_n3r71_772@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-r71-rmw-cmpxchg-retaddr", "xfn_n3r71_773@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-r71-rmw-xchg-r12copy", "xfn_n3r71_774@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
-		alCons("air-mir-neg-r71-rmw-xchg-savedrbp", "xfn_n3r71_775@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
+		alCons("air-mir-neg-r71-rmw-xchg-savedrbp", "xfn_n3r71_775@10: frame-derived address escapes through a memory store"),
 		alCons("air-mir-neg-r71-rmw-xadd-old-adr", "xfn_n3r71_776@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-r71-rmw-cmpxchg-old-adr", "xfn_n3r71_777@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-r71-partial8-over-adr", "xfn_n3r71_778@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
@@ -4614,15 +4796,15 @@ func xavAirNegExpectedGroup09() XaiStrPairList {
 		alCons("air-mir-neg-r71-partial32hi-over-adr", "xfn_n3r71_780@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-r71-partial32hi-over-adr-r12", "xfn_n3r71_781@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-r71-xmm-movss-over-adr", "xfn_n3r71_782@16: R1 violation: raw unboxed value in callee-saved GC root reg"),
-		alCons("air-mir-neg-r71-nhr-xchg-hp", "xfn_n3r71_783@12: catch-return value rdi is a frame or thread-context pointer or a raw word"),
-		alCons("air-mir-neg-r71-nhr-xadd-hp", "xfn_n3r71_784@12: catch-return value rdi is a frame or thread-context pointer or a raw word"),
-		alCons("air-mir-neg-r71-nhr-cmpxchg-hpcopy", "xfn_n3r71_785@13: catch-return value rdi is a frame or thread-context pointer or a raw word"),
-		alCons("air-mir-neg-r71-nhr-partial32hi-hp", "xfn_n3r71_786@12: catch-return value rdi is a frame or thread-context pointer or a raw word"),
-		alCons("air-mir-neg-r71-nhr-xchg-unsaved-r13", "xfn_n3r71_787@13: catch-return value rdi is a frame or thread-context pointer or a raw word"),
+		alCons("air-mir-neg-r71-nhr-xchg-hp", "xfn_n3r71_783@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+		alCons("air-mir-neg-r71-nhr-xadd-hp", "xfn_n3r71_784@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+		alCons("air-mir-neg-r71-nhr-cmpxchg-hpcopy", "xfn_n3r71_785@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+		alCons("air-mir-neg-r71-nhr-partial32hi-hp", "xfn_n3r71_786@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+		alCons("air-mir-neg-r71-nhr-xchg-unsaved-r13", "xfn_n3r71_787@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
 		alCons("air-mir-neg-r71-unaligned-movmr-r12", "xfn_n3r71_788@12: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-r71-partial32-store-r12", "xfn_n3r71_789@12: R1 violation: raw unboxed value in callee-saved GC root reg"),
-		alCons("air-mir-neg-r71-nhr-r12-lea0-ptr60-andri", "xfn_n3r71_790@9: catch-return value rdi is a frame or thread-context pointer or a raw word"),
-		alCons("air-mir-neg-r71-nhr-r12-lea1-forge", "xfn_n3r71_791@8: catch-return value rdi is a frame or thread-context pointer or a raw word"),
+		alCons("air-mir-neg-r71-nhr-r12-lea0-ptr60-andri", "xfn_n3r71_790@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
+		alCons("air-mir-neg-r71-nhr-r12-lea1-forge", "xfn_n3r71_791@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"),
 		alCons("air-mir-neg-r71-rc-k57-uninit-root", "xfn_n3r71_792@12: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-r71-frameless-key56-right-merge", "xfn_n3r71_793@11: catch-return value rdi is a frame or thread-context pointer or a raw word"),
 		alCons("air-mir-neg-r73-a1-push-add-sub-reload", "xfn_n3r73_794@16: R1 violation: raw unboxed value in callee-saved GC root reg"),
@@ -4816,6 +4998,43 @@ func xavAirNegExpectedGroup16() XaiStrPairList {
 	}
 }
 
+// Expected rejection reasons of negative group 50 (the SIB vector moves 210 / 211).
+// local
+func xavAirNegExpectedGroup17() XaiStrPairList {
+	return []any{
+		alCons("air-mir-neg-sibvec-rsp-index", "xfn_sibvec_1021@2: forbidden rsp (reg 4) as SIB index in op 210"),
+		alCons("air-mir-neg-sibvec-st-rsp-index", "xfn_sibvec_1022@2: forbidden rsp (reg 4) as SIB index in op 211"),
+		alCons("air-mir-neg-sibvec-kind", "xfn_sibvec_1023@2: invalid SIB vector move operand in op 210"),
+		alCons("air-mir-neg-sibvec-scale", "xfn_sibvec_1024@2: invalid SIB vector move operand in op 211"),
+		alCons("air-mir-neg-sibvec-arity", "xfn_sibvec_1025@2: invalid SIB vector move operand in op 210"),
+		alCons("air-mir-neg-sibvec-float-kind", "xfn_sibvec_1026@2: invalid SIB vector move operand in op 211"),
+		alCons("air-mir-neg-sibvec-handler-xmm", "xfn_sibvec_1027@25: frame, thread-context or code-label word escapes into an XMM register"),
+		alCons("air-mir-neg-sibvec-frame-xmm", "xfn_sibvec_1028@25: frame, thread-context or code-label word escapes into an XMM register"),
+		alCons("air-mir-neg-sibvec-jtbl-xmm", "xfn_sibvec_1029@6: unscaled SIB load from a jump table"),
+		alCons("air-mir-neg-sibvec-frame-base-store", "xfn_sibvec_1030@6: forbidden SIB store via rcx"),
+		alCons("air-mir-neg-sibvec-frame-index-store", "xfn_sibvec_1031@6: forbidden SIB store with frame-derived index"),
+		alCons("air-mir-neg-sibvec-tc-store", "xfn_sibvec_1032@6: forbidden SIB store into the thread context"),
+	}
+}
+
+// Expected rejection reasons of negative group 51 (closure slot-guard spill/reload soundness).
+// local
+func xavAirNegExpectedGroup18() XaiStrPairList {
+	return []any{
+		alCons("air-mir-neg-r142-spill-and-guard-forged", "xfn_r142_1@12: unverified call-r target r11"),
+		alCons("air-mir-neg-r142-spill-and-guard-overwrite", "xfn_r142_2@13: unverified call-r target r11"),
+		alCons("air-mir-neg-r142-prespill-alias-clobber", "xfn_r142_3@15: unverified call-r target r11"),
+		alCons("air-mir-neg-r142-prespill-one-branch", "xfn_r142_4@15: unverified call-r target r11"),
+		alCons("air-mir-neg-r142-prespill-after-call", "xfn_r142_5@13: unverified call-r target r11"),
+		alCons("air-mir-neg-r142-prespill-reg-modified", "xfn_r142_6@12: unverified call-r target r11"),
+		alCons("air-mir-neg-r142-guard-spill-unscanned-gc", "xfn_r142_7@13: unverified call-r target r11"),
+		alCons("air-mir-neg-d4a-in8-raw-root", "xfn_d4a_1@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+		alCons("air-mir-neg-d4a-rdmsr-raw-root", "xfn_d4a_2@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+		alCons("air-mir-neg-d4a-rdrand-raw-root", "xfn_d4a_3@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+		alCons("air-mir-neg-div32-raw-root", "xfn_div32_1@10: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+	}
+}
+
 // Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 // case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
 func xavAirNegExpected() XaiStrPairList {
@@ -4837,6 +5056,8 @@ func xavAirNegExpected() XaiStrPairList {
 			xavAirNegExpectedGroup14(),
 			xavAirNegExpectedGroup15(),
 			xavAirNegExpectedGroup16(),
+			xavAirNegExpectedGroup17(),
+			xavAirNegExpectedGroup18(),
 		},
 		nil,
 	)
@@ -5073,6 +5294,29 @@ func xavStShapeErrors(rtTbls []any) *string {
 	} else if (okv == nil) {
 		return errv
 	} else {
+		return xavStV2DumpErr(rtTbls)
+	}
+}
+
+// Dump-only mode still checks per-entry evidence, but must not ignore a linked-image extension.
+// local
+func xavStV2DumpErr(rtTbls []any) *string {
+	c := alHead(xavShUnitCases())
+	ent := []any{"xfn_p", nth(1, c), 80, true, nth(2, c), nil}
+	eve := []any{"xfn_p", nth(1, c), 80, true, nth(2, c), nil, []any{alSym("ev"), 1, alSym("sec")}}
+	good := []any{alSym("xa-air-mir-dump-v2"), "v2", nil, nil, []any{eve}}
+	bad := []any{alSym("xa-air-mir-dump-v2"), "v2", nil, nil, []any{ent}}
+	img := append(good, []any{[]any{alSym("rt-air-v1")}})
+	ok1, m1, _, _, _ := xavVerifyAirFormRt(good, rtTbls)
+	ok2, m2, _, _, _ := xavVerifyAirFormRt(bad, rtTbls)
+	ok3, m3, _, _, _ := xavVerifyAirFormRt(img, rtTbls)
+	if (ok1 == nil) {
+		return alCat("-v2 x86-64 MIR dump was rejected: ", m1)
+	} else if (alTruthy(ok2) || (!(alTruthy(xavStrContainsP(m2, "lacks its (ev 1 ...) evidence element"))))) {
+		return "-v2 x86-64 MIR dump entry without (ev ...) was not rejected"
+	} else if (alTruthy(ok3) || (!(alTruthy(xavStrContainsP(m3, "requires linked-image verification"))))) {
+		return "dump-only verifier ignored the rt-air-v1 extension"
+	} else {
 		return nil
 	}
 }
@@ -5082,7 +5326,7 @@ func xavStShapeErrors(rtTbls []any) *string {
 // check of xav-st-suite-integrity-err) turns into a self-test failure.
 // local
 func xavAirMirPosCount() int64 {
-	return 121
+	return 125
 }
 
 // First string of `xs` already in `seen` (a repeated fixture name), or nil.
@@ -5173,8 +5417,93 @@ func xavStSuiteIntegrityErr(negs []any, extras []any, poss []any) string {
 	}
 }
 
-// Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'sh`, `'enc`, or `'neg-air`: the fault
-// injections, then the positive MIR fixtures and module-shape checks) using shared runtime tables.
+// Compile and audit the shaken -O2 path without changing the legacy unshaken dump entry used by CT checks.
+// !caps: (!fs-ro !exec !try)
+func xavVerifyLispAirM4bO2Rt(comp string, path string, td string, tag string, rtTbls []any) (any, any, any, any, any) {
+	ap := xavPathJoin(td, alCat(tag, ".airdump"))
+	ok, msg := xavRunCmd(
+	[]any{comp, "--call", "xa-dump-air-m4b-mir-o2-to", "--aln-file-arg", path, "--arg", ap},
+	alCat("dump-air-m4b-o2 ", tag),
+)
+	if alTruthy(ok) {
+		return xavVerifyAirFileRt(ap, rtTbls)
+	} else {
+		return nil, msg, 0, 0, 0
+	}
+}
+
+// Require the native compiler verifier to reject a malformed instruction record for the expected reason.
+// local
+// !caps: !exec
+func xavStNativeTypingCase(comp string, inst any, reason string) bool {
+	blk := []any{
+		alSym("air-blk"),
+		0,
+		"entry",
+		nil,
+		[]any{inst},
+		[]any{alSym("air-term"), "ret", []any{[]any{alSym("imm-nil")}}, nil, nil},
+		nil,
+	}
+	fn := []any{alSym("air-fn"), "typing", nil, []any{"val"}, 0, nil, []any{blk}, nil, nil, nil, nil}
+	src := formatSexp([]any{[]any{alSym("air-mod"), "typing", nil, []any{fn}, nil}, nil})
+	ex := sysExec([]any{comp, "--call", "xa-air-verify-mod-opts", "--args", src}, "")
+	out := nth(1, ex)
+	return ((alHead(ex) == 0) &&
+		alTruthy(stringEqAt(out, 0, "(nil ")) &&
+		(stringFind(out, reason, 0) >= 0))
+}
+
+// Test compiler AIR typing directly, including unknown opcodes that the text parser may discard before verification.
+// local
+// !caps: !exec
+func xavStNativeTyping(comp string) []any {
+	ok := alAnd(
+		xavStNativeTypingCase(
+			comp,
+			[]any{
+				alSym("air-inst"),
+				[]any{[]any{"r", "val"}},
+				"l.tc.load",
+				[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("imm-sym"), "sandbox"}},
+				nil,
+				nil,
+				nil,
+			},
+			"l.tc.load dst type mismatches imm-type",
+		),
+		func() any {
+			return alAnd(
+				xavStNativeTypingCase(
+					comp,
+					[]any{
+						alSym("air-inst"),
+						[]any{[]any{"r", "val"}},
+						"h.struct.get",
+						[]any{[]any{alSym("imm-i"), 1}, []any{alSym("imm-i"), 0}},
+						nil,
+						nil,
+						nil,
+					},
+					"Invalid operands or destinations for h.struct.get",
+				),
+				func() any {
+					return xavStNativeTypingCase(
+						comp,
+						[]any{alSym("air-inst"), nil, "invalid.air", nil, nil, nil, nil},
+						"No typing rule for AIR opcode invalid.air",
+					)
+				},
+			)
+		},
+	)
+	return []any{
+		ok,
+		func() any { if alTruthy(ok) { return "" }; return "native verifier accepted malformed AIR or gave the wrong diagnostic" }(),
+	}
+}
+
+// Run one isolated verifier job using shared read-only runtime tables.
 // !caps: (!fs !exec !try)
 func xavStRunOneRaw(job any, comp string, td string, rtTbls []any, verbose any) any {
 	kind := alAt(job, 0)
@@ -5188,15 +5517,17 @@ func xavStRunOneRaw(job any, comp string, td string, rtTbls []any, verbose any) 
 			ok, msg, af, mf, mi := xavVerifyLispAirRt(comp, path, td, tag, m4bP, rtTbls)
 			return []any{ok, msg, af, mf, mi}
 		}
-	} else if alEq(kind, alSym("air-o2")) {
+	} else if (alEq(kind, alSym("air-o2")) || alEq(kind, alSym("m4b-o2"))) {
 		path := alAt(job, 2)
 		tag := alAt(job, 3)
 		if (!alTruthy(xavFileExistsP(path))) {
 			return []any{nil, alCat("AIR -O2 self-test target missing: ", path), 0, 0, 0}
 		} else {
-			ok, msg, af, mf, mi := xavVerifyLispAirO2Rt(comp, path, td, tag, rtTbls)
+			ok, msg, af, mf, mi := func() any { if alEq(kind, alSym("m4b-o2")) { return xavVerifyLispAirM4bO2Rt(comp, path, td, tag, rtTbls) }; return xavVerifyLispAirO2Rt(comp, path, td, tag, rtTbls) }()
 			return []any{ok, msg, af, mf, mi}
 		}
+	} else if alEq(kind, alSym("native-typing")) {
+		return xavStNativeTyping(comp)
 	} else if alEq(kind, alSym("gcd")) {
 		cases := xavGcdUnitCases()
 		ok, ncnt, logs, err := xavRunGcdUnitsRtLoop(cases, comp, 0, verbose, nil)
@@ -5205,6 +5536,9 @@ func xavStRunOneRaw(job any, comp string, td string, rtTbls []any, verbose any) 
 		cases := xavShUnitCases()
 		ok, ncnt, logs, err := xavRunShUnitsRtLoop(cases, comp, rtTbls, 0, verbose, nil)
 		return []any{ok, ncnt, xavListLen(cases), logs, err}
+	} else if alEq(kind, alSym("sip")) {
+		msg := xavSipSelftest(comp, td)
+		return []any{alEqual(msg, ""), msg}
 	} else if alEq(kind, alSym("enc")) {
 		ok, msg, skipMsg := xavRunCheckEncoderQuiet(comp, td)
 		return []any{ok, msg, skipMsg}
@@ -6083,9 +6417,7 @@ func xavRunShUnitsRtLoop(cases any, comp string, rtTbls []any, cnt int64, verbos
 	}
 }
 
-// Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/word-fx/tri/bits/tail-clo/
-// tailfall regressions), the AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units,
-// and the encoder cross-check in parallel LPT order.
+// Run compiler fixtures, rejection tests, encoder and ELF-binding checks with the heaviest jobs first.
 // !caps: (!io !fs !exec !actors !try)
 func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) {
 	rtTbls := xavMakeRtTables()
@@ -6094,6 +6426,11 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 	tfLp := xavWriteTailfallReg(td)
 	gqlLp := xavWriteGqlReg(comp, td)
 	allJobs := []any{
+		[]any{alSym("neg-air"), "neg:air"},
+		[]any{alSym("a64"), "a64"},
+		[]any{alSym("sip"), "sip"},
+		[]any{alSym("m4b-o2"), "m4b-o2", "bench/verify/verif_targets.aln", "verif_targets_m4b_o2"},
+		[]any{alSym("native-typing"), "native-typing"},
 		[]any{alSym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", nil},
 		[]any{alSym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true},
 		[]any{alSym("air"), "air:reg_gql:air", gqlLp, "reg_gql_air", nil},
@@ -6195,8 +6532,6 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 		},
 		[]any{alSym("gcd"), "gcd"},
 		[]any{alSym("sh"), "sh"},
-		[]any{alSym("a64"), "a64"},
-		[]any{alSym("neg-air"), "neg:air"},
 	}
 	rmap := xavStRunPool(allJobs, comp, td, rtTbls, verbose, jobs)
 	okAp0, af0, mf0, mi0, errAp0 := xavCollectAirO2(xavAirO2SelfTestTargets(), rmap, 0, 0, 0, verbose)
@@ -6239,12 +6574,22 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 									return nil, alCat("AArch64 MIR verification failed: ", alStr(alAt(ra64, 4)))
 								} else if (alHead(cl) == nil) {
 									return nil, alCat("CT leaf auditor unit failed: ", alTail(cl))
+								} else if (!(alTruthy(alAt(alMapGetOr(rmap, "m4b-o2", []any{nil, "missing worker result"}), 0)))) {
+									return nil, alCat("Shaken -O2 self-test: ", alAt(alMapGetOr(rmap, "m4b-o2", []any{nil, "missing worker result"}), 1))
+								} else if (!(alTruthy(alAt(alMapGetOr(rmap, "native-typing", []any{nil, "missing worker result"}), 0)))) {
+									return nil, alCat("Compiler AIR typing self-test: ", alAt(alMapGetOr(rmap, "native-typing", []any{nil, "missing worker result"}), 1))
+								} else if (!(alTruthy(alGet(rmap, "sip")))) {
+									return nil, "ELF/MIR binding self-test: missing worker result"
+								} else if (!(alTruthy(alAt(alGet(rmap, "sip"), 0)))) {
+									return nil, alCat("ELF/MIR binding self-test: ", alAt(alGet(rmap, "sip"), 1))
+								} else if (!(alEqual(xavFpreDecoderUnitTests(), ""))) {
+									return nil, alCat("fpre decoder hardening unit failed: ", xavFpreDecoderUnitTests())
 								} else {
 									return xavStGcdSummary(
 										alGet(rmap, "gcd"),
 										alGet(rmap, "sh"),
 										alCat("targets=5x2+6xO2 air_fns=", alStr(af), " mir_fns=", alStr(mf), " mir_insts=", alStr(mi), " neg_rejected=", alStr(alAt(rnAir, 1)), "/", alStr(alAt(rnAir, 2)), " a64_neg=", alStr(alAt(ra64, 1)), " ", alStr(alAt(ra64, 4)), " ct_leaf_units=", alTail(cl)),
-										alAt(renc, 1),
+										alCat(alAt(renc, 1), " elf_mir_binding=OK"),
 									)
 								}
 							}

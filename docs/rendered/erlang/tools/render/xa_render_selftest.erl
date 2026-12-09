@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 89 fns, 0 structs | 67 effectful]
-% effects: sys-exec=36
+% [Alien pure view (erlang) | 93 fns, 0 structs | 70 effectful]
+% effects: sys-exec=20
 -module(alien_mod).
--export([xar_st_report/3, xar_exec_file_p/1, xar_trusted_sys_path_p/1, xar_which_loop/2, xar_which_local/1, xar_py310_ok_p/1, xar_which_py_loop/3, xar_which_py/0, xar_which/1, xar_trusted_cached_tool_p/2, xar_cache_dir_safe_p/1, xar_write_tool_cache/3, xar_which_cached/2, xar_td_of/1, xar_skip_td_of/1, xar_skip/3, xar_count_nl/3, xar_skip_count/1, xar_okstr/2, xar_preflight_td/1, xar_preflight/0, xar_validate_py/1, xar_validate_js/1, xar_validate_ts/1, xar_validate_rust/2, xar_validate_go/1, xar_validate_erl/2, xar_validate_cpp/1, xar_compile_run_cpp/4, xar_st_synthetic_src/0, xar_trim_ws_end/2, xar_trim/1, xar_make_temp_dir/0, xar_rm_temp_dir/1, xar_st_synthetic/1, xar_st_effects_pure_by_default/1, xar_st_mini_alien/1, xar_st_typed_hints/1, xar_st_compact/0, xar_st_contracts/1, xar_st_adt_and_decreases/1, xar_st_security_fixes/1, xar_st_sprint234/1, xar_st_fid_src/0, xar_st_fidelity/1, xar_st_cf_kept/1, xar_st_cf_safe/1, xar_st_compact_fidelity/0, xar_st_mod_scope_and_refinements/1, xar_st_float_src/0, xar_st_float_literals/1, xar_st_float_check/5, xar_st_js_ints/1, xar_st_bytes_case/1, xar_st_shadowing/1, xar_st_thread_last/1, xar_rc_snippets/0, xar_rc_same/2, xar_rc_check/1, xar_rc_check_all/2, xar_rc_corpus_path/0, xar_rc_py_def_names/4, xar_rc_distinct_p/2, xar_st_reader_parity/1, xar_st_render_py/1, xar_st_run_py/5, xar_st_fix3/1, xar_st_sym_case/1, xar_st_docblocks/1, xar_st_go_check_one/3, xar_st_go/1, xar_st_erl/1, xar_st_compact_shadow_kept_p/1, xar_st_containers_and_helpers/1, xar_st_r4_10_match/1, xar_st_render_raises_p/2, xar_st_render_raises_all_p/2, xar_st_else_or_patterns/1, xar_st_r4_11_sem/1, xar_st_rev_parity/1, xar_st_sol_5_compact/0, xar_st_wave2_edge_checks/1]).
+-export([xar_st_report/3, xar_exec_file_p/1, xar_trusted_sys_path_p/1, xar_which_loop/2, xar_which_local/1, xar_py310_ok_p/1, xar_which_py_loop/3, xar_which_py/0, xar_which/1, xar_trusted_cached_tool_p/2, xar_cache_dir_safe_p/1, xar_write_tool_cache/3, xar_which_cached/2, xar_td_of/1, xar_skip_td_of/1, xar_skip/3, xar_count_nl/3, xar_skip_count/1, xar_okstr/2, xar_exec_expect/7, xar_exec_expect_ok/7, xar_live_skip_note/2, xar_preflight_td/1, xar_preflight/0, xar_validate_py/1, xar_validate_js/1, xar_validate_ts/1, xar_validate_rust/2, xar_validate_go/1, xar_validate_erl/2, xar_validate_cpp/1, xar_compile_run_cpp/4, xar_st_synthetic_src/0, xar_trim_ws_end/2, xar_trim/1, xar_make_temp_dir/0, xar_rm_temp_dir/1, xar_st_synthetic/1, xar_st_effects_pure_by_default/1, xar_st_mini_alien/1, xar_st_typed_hints/1, xar_st_compact/0, xar_st_contracts/1, xar_st_adt_and_decreases/1, xar_st_security_fixes/1, xar_st_sprint234/1, xar_st_fid_src/0, xar_st_fidelity/1, xar_st_cf_kept/1, xar_st_cf_safe/1, xar_st_compact_fidelity/0, xar_st_mod_scope_and_refinements/1, xar_st_float_src/0, xar_st_float_literals/1, xar_st_float_check/5, xar_st_js_ints/1, xar_st_bytes_case/1, xar_st_shadowing/1, xar_st_thread_last/1, xar_rc_snippets/0, xar_rc_same/2, xar_rc_check/1, xar_rc_check_all/2, xar_rc_corpus_path/0, xar_rc_py_def_names/4, xar_rc_distinct_p/2, xar_st_reader_parity/1, xar_st_render_py/1, xar_st_run_py/5, xar_st_fix3/1, xar_st_sym_case/1, xar_st_docblocks/1, xar_st_go_check_one/3, xar_st_go/1, xar_st_erl/1, xar_st_compact_shadow_kept_p/1, xar_st_containers_and_helpers/1, xar_st_r4_10_match/1, xar_st_render_raises_p/2, xar_st_render_raises_all_p/2, xar_st_else_or_patterns/1, xar_st_r4_11_sem/1, xar_st_rev_parity/1, xar_st_sol_5_compact/0, xar_st_wave2_edge_checks/1]).
 
 %% Assert that none of `needles` appear in pre-bound haystack `h`.
 % @macro
@@ -483,6 +483,39 @@ xar_okstr(Ok, Err) ->
             true -> "t";
             false -> "nil"
         end
+    end.
+
+%% Run an optional tool and compare trimmed stdout against `want`, returning (values ok-p detail-str).
+%% When `tool-path` is empty, logs `[SKIP]` and returns `(values t "SKIPPED")` without substituting expected stdout.
+% !caps: (!io !fs !exec)
+xar_exec_expect(ToolName, ToolPath, Argv, StdinS, Want, Label, RefPath) ->
+    case (ToolPath =:= "") of
+        true ->
+            xar_skip(ToolName, Label, RefPath),
+            {values, true, "SKIPPED"};
+        false ->
+            Res = sys_exec(Argv, StdinS),
+            Rc = al_car(Res),
+            Got = xar_trim(al_car(al_cdr(Res))),
+            Err = xar_trim(al_nth(2, Res)),
+            case ((Rc =:= 0) andalso (Got =:= Want)) of
+                true -> {values, true, Got};
+                false -> {values, nil, ("rc=" ++ al_str(Rc) ++ " got=" ++ Got ++ " err=" ++ Err)}
+            end
+    end.
+
+%% Boolean form of `xar-exec-expect` for `let*` bindings: true when the live run matched `want` or the
+%% optional tool is absent (an explicit `[SKIP]` is logged; expected stdout is never substituted).
+% !caps: (!io !fs !exec)
+xar_exec_expect_ok(ToolName, ToolPath, Argv, StdinS, Want, Label, RefPath) ->
+    {values, Ok, _Det} = xar_exec_expect(ToolName, ToolPath, Argv, StdinS, Want, Label, RefPath),
+    Ok.
+
+%% Return a parenthetical note when either optional live-execution detail is "SKIPPED", or "" when both ran.
+xar_live_skip_note(D1, D2) ->
+    case ((D1 =:= "SKIPPED") orelse (D2 =:= "SKIPPED")) of
+        true -> " (optional live exec SKIPPED)";
+        false -> ""
     end.
 
 %% Run dependency preflight for optional external validator tools, print availability, and cache resolved paths in `td` for parallel workers.
@@ -995,7 +1028,9 @@ xar_st_effects_pure_by_default(Td) ->
 % !caps: (!io !fs !exec)
 xar_st_mini_alien(Td) ->
     case (not al_truthy(xar_regular_file_p("bench/mini_alien.aln"))) of
-        true -> xar_st_report("stress-mini-alien", true, "skipped (bench/mini_alien.aln not in cwd)");
+        true ->
+            xar_skip("bench/mini_alien.aln", "stress-mini-alien", (Td ++ "/x")),
+            true;
         false ->
             T0 = sys_time_ns(),
             xar_with_parsed(
@@ -2073,7 +2108,11 @@ xar_st_float_literals(Td) ->
         xar_st_m_render(
             forms,
             (py("py"))(js("js"), ts("ts"), rs("rust")),
-            [xar_st_float_check(Td, py, js, ts, rs)]
+            [begin
+                LitsOk = xar_st_float_check(Td, py, js, ts, rs),
+                BuiltinsOk = xar_st_fpx_check(Td),
+                case al_truthy(LitsOk) of true -> BuiltinsOk; false -> nil end
+            end]
         )
     ).
 
@@ -2089,18 +2128,24 @@ xar_st_float_check(Td, Py, Js, Ts, Rs) ->
     {values, JsOk, JsErr} = xar_validate_js(Jsp),
     Pyb = xar_which_cached("python3", Td),
     Nodeb = xar_which_cached("node", Td),
-    Pr = case (Pyb =:= "") of
-        true ->
-            xar_skip("python3", "float-literals python execution", Pyp),
-            [0, "[1.5, 1e+22, 5e-324, 0.1, 100000.0, 0.25]", ""];
-        false -> sys_exec([Pyb, "-"], (Py ++ "\nprint(plain())\n"))
-    end,
-    Jr = case (Nodeb =:= "") of
-        true ->
-            xar_skip("node", "float-literals node execution", Jsp),
-            [0, "1.5,1e+22,5e-324,0.1,100000,0.25", ""];
-        false -> sys_exec([Nodeb, "-"], (Js ++ "\nconsole.log(plain().join(\",\"));\n"))
-    end,
+    {values, PyRun, PyDet} = xar_exec_expect(
+        "python3",
+        Pyb,
+        [Pyb, "-"],
+        (Py ++ "\nprint(plain())\n"),
+        "[1.5, 1e+22, 5e-324, 0.1, 100000.0, 0.25]",
+        "float-literals python execution",
+        Pyp
+    ),
+    {values, JsRun, JsDet} = xar_exec_expect(
+        "node",
+        Nodeb,
+        [Nodeb, "-"],
+        (Js ++ "\nconsole.log(plain().join(\",\"));\n"),
+        "1.5,1e+22,5e-324,0.1,100000,0.25",
+        "float-literals node execution",
+        Jsp
+    ),
     TxtOk = case al_truthy(xar_has_all(
         Py,
         "(3.14159 * (r * r))",
@@ -2130,10 +2175,7 @@ xar_st_float_check(Td, Py, Js, Ts, Rs) ->
             end;
         false -> nil
     end,
-    RunOk = ((al_car(Pr) =:= 0) andalso
-        (xar_trim(al_car(al_cdr(Pr))) =:= "[1.5, 1e+22, 5e-324, 0.1, 100000.0, 0.25]") andalso
-        (al_car(Jr) =:= 0) andalso
-        (xar_trim(al_car(al_cdr(Jr))) =:= "1.5,1e+22,5e-324,0.1,100000,0.25")),
+    RunOk = case al_truthy(PyRun) of true -> JsRun; false -> nil end,
     Ok = case al_truthy(PyOk) of
         true ->
             case al_truthy(JsOk) of
@@ -2149,12 +2191,103 @@ xar_st_float_check(Td, Py, Js, Ts, Rs) ->
         "float-literals",
         Ok,
         case al_truthy(Ok) of
-            true -> "f64 literals render as py/js/ts/rust float literals (quoted + match patterns too); non-literal tokens stay symbols";
-            false -> ("txt=" ++ xar_st_m_tf(TxtOk) ++ " run=" ++ xar_st_m_tf(RunOk) ++ " py_err=" ++ PyErr ++ " js_err=" ++ JsErr ++ " py=" ++ xar_trim(al_car(al_cdr(Pr))) ++ " js=" ++ xar_trim(al_car(al_cdr(Jr))) ++ "\n" ++ Py)
+            true -> ("f64 literals render as py/js/ts/rust float literals (quoted + match patterns too); non-literal tokens stay symbols" ++ xar_live_skip_note(PyDet, JsDet));
+            false -> ("txt=" ++ xar_st_m_tf(TxtOk) ++ " run=" ++ xar_st_m_tf(RunOk) ++ " py_err=" ++ PyErr ++ " js_err=" ++ JsErr ++ " py=" ++ PyDet ++ " js=" ++ JsDet ++ "\n" ++ Py)
         end
     ).
 
-%% JS/TS integers are BigInt: exact beyond 2^53, floored `/` and `mod` on negatives, integer index use, 61-bit fx wrap,
+%% Exercise each float builtin in every supported renderer, and run the double-rounding traps on Node and Python.
+% local
+% !caps: (!io !fs !exec)
+xar_st_fpx_check(Td) ->
+    xar_with_parsed(
+        "float-builtins",
+        forms,
+        ("(def dfma ((a f64) (b f64) (c f64)) -> f64 (f64-fma a b c))\n" ++ "(def sfma ((a f64) (b f64) (c f64)) -> f64 (f32-fma a b c))\n" ++ "(def widen-half ((h i64)) -> f64 (f16-bits->f32 h))\n" ++ "(def narrow-half ((x f64)) -> i64 (f32->f16-bits x))\n" ++ "(def negative-zero-bits () -> i64 (f32->f16-bits -0.0))\n"),
+        xar_st_m_render(
+            forms,
+            (py("py"))(ts("ts"), js("js"), rs("rust"), cpp("cpp"), go("go")),
+            [begin
+                TxtOk = case al_truthy(xar_has_all(py, "from math import fma", "return al_round_f32(s)", "struct.pack('>e', x)")) of
+                    true ->
+                        case al_truthy(xar_has_all(ts, "function al_soft_fma(a: number", "Math.fround", "h: bigint", "return 0x7e00n")) of
+                            true ->
+                                case al_truthy(xar_has_all(rs, "f64::mul_add", "f32::mul_add", "f64::from_bits", "(x as f32).to_bits()")) of
+                                    true ->
+                                        case al_truthy(xar_has_all(cpp, "#include <bit>", "#include <cmath>", "std::fma(static_cast<float>(a)")) of
+                                            true ->
+                                                xar_has_all(
+                                                    go,
+                                                    "import alMath \"math\"",
+                                                    "alMath.FMA",
+                                                    "alMath.Nextafter",
+                                                    "alMath.Float32bits",
+                                                    "alF16Narrow(alNegZero())"
+                                                );
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                    false -> nil
+                end,
+                Nodeb = xar_which_cached("node", Td),
+                Pyb = xar_which_cached("python3", Td),
+                {values, JsOk, JsDet} = xar_exec_expect(
+                    "node",
+                    Nodeb,
+                    [Nodeb, "-"],
+                    (js ++ "\nconsole.log(dfma(1 + 2**-27, 1 - 2**-27, -1) === -(2**-54)\n" ++ "  && sfma(1 + 2**-12, 1 + 2**-12, 2**-80) === 1 + 2**-11 + 2**-23\n" ++ "  && Object.is(widenHalf(0x18000n), -0) && narrowHalf(NaN) === 0x7e00n\n" ++ "  && narrowHalf(1 + 2**-11 + 2**-30) === 0x3c00n);\n"),
+                    "true",
+                    "float-builtins node execution",
+                    xar_path_join(Td, "fpx.js")
+                ),
+                {values, PyOk, PyDet} = xar_exec_expect(
+                    "python3",
+                    Pyb,
+                    [Pyb, "-"],
+                    (py ++ "\nimport math\nassert sfma(1 + 2**-12, 1 + 2**-12, 2**-80) == 1 + 2**-11 + 2**-23\n" ++ "assert math.copysign(1, widen_half(0x18000)) == -1\n" ++ "assert narrow_half(math.nan) == 0x7e00 and narrow_half(1 + 2**-11 + 2**-30) == 0x3c00\n" ++ "print('ok')\n"),
+                    "ok",
+                    "float-builtins python execution",
+                    xar_path_join(Td, "fpx.py")
+                ),
+                PyFma = case (Pyb =:= "") of
+                    true -> "";
+                    false ->
+                        Probe = sys_exec([Pyb, "-c", "from math import fma"], ""),
+                        case (al_car(Probe) =:= 0) of
+                            true -> Pyb;
+                            false -> ""
+                        end
+                end,
+                DfmaOk = xar_exec_expect_ok(
+                    "Python 3.13+ with math.fma",
+                    PyFma,
+                    [PyFma, "-"],
+                    (py ++ "\nassert dfma(1 + 2**-27, 1 - 2**-27, -1) == -2**-54\nprint('ok')\n"),
+                    "ok",
+                    "float-builtins Python f64-fma execution",
+                    xar_path_join(Td, "fpx-f64.py")
+                ),
+                xar_st_report(
+                    "float-builtins",
+                    case al_truthy(TxtOk) of
+                        true ->
+                            case al_truthy(JsOk) of
+                                true ->
+                                    case al_truthy(PyOk) of true -> DfmaOk; false -> nil end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end,
+                    ("mappings=" ++ xar_st_m_tf(TxtOk) ++ "; Python=" ++ PyDet ++ "; Node=" ++ JsDet)
+                )
+            end]
+        )
+    ).
+
+%% JS/TS integers are BigInt: exact beyond 2^53, floored `/` and `mod` on negatives, 61-bit fx wrap,
 %% and mixing an integer with an f64 is an error as in Alien.  Executes the rendered JS with node (SKIP when absent).
 % !caps: (!io !fs !exec)
 xar_st_js_ints(Td) ->
@@ -2170,25 +2303,20 @@ xar_st_js_ints(Td) ->
                 [begin
                     Nodeb = xar_which_cached("node", Td),
                     Want = "15511210043330985984000000,9007199254740994,-4,1,-4,-1,20,98,6,9007199254740989,12,3,-1152921504606846976,0,1,9999999999800000000001,5,5,5,5,0,1,other,two TypeError 30",
-                    Jr = case (Nodeb =:= "") of
+                    {values, JsRun, JsDet} = xar_exec_expect(
+                        "node",
+                        Nodeb,
+                        [Nodeb, "-"],
+                        (js ++ "\nlet e = \"none\"; try { bad(); } catch (x) { e = x.constructor.name; }\n" ++ "console.log(main().map(String).join(\",\"), e, String(idx(2n)));\n"),
+                        Want,
+                        "js-integers execution",
+                        (Td ++ "/x")
+                    ),
+                    Ok = case al_truthy(JsRun) of
                         true ->
-                            xar_skip("node", "js-integers execution", (Td ++ "/x")),
-                            [0, Want, ""];
-                        false ->
-                            sys_exec(
-                                [Nodeb, "-"],
-                                (js ++ "\nlet e = \"none\"; try { bad(); } catch (x) { e = x.constructor.name; }\n" ++ "console.log(main().map(String).join(\",\"), e, String(idx(2n)));\n")
-                            )
-                    end,
-                    Ok = case (al_car(Jr) =:= 0) of
-                        true ->
-                            case (xar_trim(al_car(al_cdr(Jr))) =:= Want) of
+                            case al_truthy(xar_has_all(js, "9007199254740993n", "integer model: every Alien integer is a BigInt")) of
                                 true ->
-                                    case al_truthy(xar_has_all(js, "9007199254740993n", "integer model: every Alien integer is a BigInt")) of
-                                        true ->
-                                            xar_str_contains_p(ts, "bigint");
-                                        false -> nil
-                                    end;
+                                    xar_str_contains_p(ts, "bigint");
                                 false -> nil
                             end;
                         false -> nil
@@ -2197,8 +2325,8 @@ xar_st_js_ints(Td) ->
                         "js-integers",
                         Ok,
                         case al_truthy(Ok) of
-                            true -> "js/ts integers are exact BigInt (fact 25, 2^53+1, floored negative div/mod, index use, fx wrap); int+f64 throws";
-                            false -> ("js=" ++ xar_trim(al_car(al_cdr(Jr))) ++ " " ++ xar_trim(al_nth(2, Jr)))
+                            true -> ("js/ts integers are exact BigInt (fact 25, 2^53+1, floored negative div/mod, index use, fx wrap); int+f64 throws" ++ xar_live_skip_note(JsDet, ""));
+                            false -> ("js=" ++ JsDet)
                         end
                     )
                 end]
@@ -2220,39 +2348,33 @@ xar_st_bytes_case(Td) ->
             [begin
                 Pyb = xar_which_cached("python3", Td),
                 Nodeb = xar_which_cached("node", Td),
-                Pr = case (Pyb =:= "") of
+                {values, PyRun, PyDet} = xar_exec_expect(
+                    "python3",
+                    Pyb,
+                    [Pyb, "-"],
+                    (py ++ "\nprint(main(), cs(None), cm(None), cs(1), cs(2), cs(5))\n"),
+                    "[6, 195, 195, 3] 9 3 1 1 9",
+                    "bytes-and-nil-case python execution",
+                    (Td ++ "/x")
+                ),
+                {values, JsRun, JsDet} = xar_exec_expect(
+                    "node",
+                    Nodeb,
+                    [Nodeb, "-"],
+                    (js ++ "\nconsole.log(main().join(\",\"), String(cs(null)), String(cm(null)), String(cs(1n)), String(cs(2n)), String(cs(5n)));\n"),
+                    "6,195,195,3 9 3 1 1 9",
+                    "bytes-and-nil-case javascript execution",
+                    (Td ++ "/x")
+                ),
+                Ok = case al_truthy(PyRun) of
                     true ->
-                        xar_skip("python3", "bytes-and-nil-case python execution", (Td ++ "/x")),
-                        [0, "[6, 195, 195, 3] 9 3 1 1 9", ""];
-                    false -> sys_exec([Pyb, "-"], (py ++ "\nprint(main(), cs(None), cm(None), cs(1), cs(2), cs(5))\n"))
-                end,
-                Jr = case (Nodeb =:= "") of
-                    true ->
-                        xar_skip("node", "bytes-and-nil-case javascript execution", (Td ++ "/x")),
-                        [0, "6,195,195,3 9 3 1 1 9", ""];
-                    false ->
-                        sys_exec(
-                            [Nodeb, "-"],
-                            (js ++ "\nconsole.log(main().join(\",\"), String(cs(null)), String(cm(null)), String(cs(1n)), String(cs(2n)), String(cs(5n)));\n")
-                        )
-                end,
-                Ok = case (al_car(Pr) =:= 0) of
-                    true ->
-                        case (xar_trim(al_car(al_cdr(Pr))) =:= "[6, 195, 195, 3] 9 3 1 1 9") of
+                        case al_truthy(JsRun) of
                             true ->
-                                case (al_car(Jr) =:= 0) of
+                                case (not al_truthy(xar_str_contains_p(py, "case None"))) of
                                     true ->
-                                        case (xar_trim(al_car(al_cdr(Jr))) =:= "6,195,195,3 9 3 1 1 9") of
+                                        case (not al_truthy(xar_str_contains_p(js, "case null"))) of
                                             true ->
-                                                case (not al_truthy(xar_str_contains_p(py, "case None"))) of
-                                                    true ->
-                                                        case (not al_truthy(xar_str_contains_p(js, "case null"))) of
-                                                            true ->
-                                                                xar_st_m_chk(rs, [a__has("approximate: byte-string sub"), a__no("None =>")]);
-                                                            false -> nil
-                                                        end;
-                                                    false -> nil
-                                                end;
+                                                xar_st_m_chk(rs, [a__has("approximate: byte-string sub"), a__no("None =>")]);
                                             false -> nil
                                         end;
                                     false -> nil
@@ -2265,8 +2387,8 @@ xar_st_bytes_case(Td) ->
                     "bytes-and-nil-case",
                     Ok,
                     case al_truthy(Ok) of
-                        true -> "py/js len/at/byte/sub use UTF-8 byte semantics; rust marks sub approximate; nil case key never matches";
-                        false -> ("py=" ++ xar_trim(al_car(al_cdr(Pr))) ++ " " ++ xar_trim(al_nth(2, Pr)) ++ " js=" ++ xar_trim(al_car(al_cdr(Jr))) ++ " " ++ xar_trim(al_nth(2, Jr)))
+                        true -> ("py/js len/at/byte/sub use UTF-8 byte semantics; rust marks sub approximate; nil case key never matches" ++ xar_live_skip_note(PyDet, JsDet));
+                        false -> ("py=" ++ PyDet ++ " js=" ++ JsDet)
                     end
                 )
             end]
@@ -2393,14 +2515,16 @@ xar_st_thread_last(Td) ->
                 PyP = xar_path_join(Td, "th.py"),
                 _W = write_file(PyP, 'py-out'),
                 Pyb = xar_which_cached("python3", Td),
-                Pr = case (Pyb =:= "") of
-                    true ->
-                        xar_skip("python3", "thread-last-render python execution", (Td ++ "/x")),
-                        [0, "15\n1\n2\n3\n85", ""];
-                    false -> sys_exec([Pyb, PyP], "")
-                end,
+                {values, PyOk, PyDet} = xar_exec_expect(
+                    "python3",
+                    Pyb,
+                    [Pyb, PyP],
+                    "",
+                    "15\n1\n2\n3\n85",
+                    "thread-last-render python execution",
+                    (Td ++ "/x")
+                ),
                 _U = xar_safe_unlink(PyP),
-                PyOk = ((al_car(Pr) =:= 0) andalso (xar_trim(al_nth(1, Pr)) =:= "15\n1\n2\n3\n85")),
                 JsChk = xar_has_all('js-out', "__th_1", "inc("),
                 RsChk = xar_has_all('rs-out', "__th_1", "inc("),
                 CmpChk = xar_str_contains_p(CmpOut, "(->> 5 inc (- 20) inc)"),
@@ -2427,8 +2551,8 @@ xar_st_thread_last(Td) ->
                     "thread-last-render",
                     Ok,
                     case al_truthy(Ok) of
-                        true -> "py=15,1,2,3,85 js/rs/compact/bad-step ok";
-                        false -> ("py=" ++ xar_trim(al_nth(1, Pr)) ++ xar_st_m_flags([("js")(JsChk), ("rs")(RsChk), ("cmp")(CmpChk), ("bad")(BadChk)]))
+                        true -> ("py=15,1,2,3,85 js/rs/compact/bad-step ok" ++ xar_live_skip_note(PyDet, ""));
+                        false -> ("py=" ++ PyDet ++ xar_st_m_flags([("js")(JsChk), ("rs")(RsChk), ("cmp")(CmpChk), ("bad")(BadChk)]))
                     end
                 )
             end]
@@ -2553,7 +2677,7 @@ xar_st_reader_parity(Td) ->
     ClashSrc = "(def |a b| (x) x)\n(def a_b (x) (|a b| x))\n(def |a-b| (x) (a_b x))\n(def |a;b| (x) x)\n(def main () (list (|a b| 1) (a_b 2) (|a-b| 3) (|a;b| 4)))\n",
     Cres = xar_parse_lisp(ClashSrc),
     case (Cp =:= nil orelse Cp =:= []) of
-        true -> print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)");
+        true -> xar_skip("tests/reader_corpus.aln", "reader-corpus", (Td ++ "/x"));
         false ->
             print(
                 (case (E2 =:= nil orelse E2 =:= []) of
@@ -2842,37 +2966,31 @@ xar_st_sym_case(Td) ->
                 [begin
                     Pyb = xar_which_cached("python3", Td),
                     Nodeb = xar_which_cached("node", Td),
-                    Pr = case (Pyb =:= "") of
+                    {values, PyRun, PyDet} = xar_exec_expect(
+                        "python3",
+                        Pyb,
+                        [Pyb, "-"],
+                        (py ++ "\nprint(\",\".join(map(str, main())))\n"),
+                        Want,
+                        "symbol-case-keys python execution",
+                        (Td ++ "/x")
+                    ),
+                    {values, JsRun, JsDet} = xar_exec_expect(
+                        "node",
+                        Nodeb,
+                        [Nodeb, "-"],
+                        (js ++ "\nconsole.log(main().map(String).join(\",\"), ints().map(String).join(\",\"));\n"),
+                        (Want ++ " 0,0,0,12,0,-7,5,0"),
+                        "symbol-case-keys javascript execution",
+                        (Td ++ "/x")
+                    ),
+                    Ok = case al_truthy(PyRun) of
                         true ->
-                            xar_skip("python3", "symbol-case-keys python execution", (Td ++ "/x")),
-                            [0, Want, ""];
-                        false -> sys_exec([Pyb, "-"], (py ++ "\nprint(\",\".join(map(str, main())))\n"))
-                    end,
-                    Jr = case (Nodeb =:= "") of
-                        true ->
-                            xar_skip("node", "symbol-case-keys javascript execution", (Td ++ "/x")),
-                            [0, (Want ++ " 0,0,0,12,0,-7,5,0"), ""];
-                        false ->
-                            sys_exec(
-                                [Nodeb, "-"],
-                                (js ++ "\nconsole.log(main().map(String).join(\",\"), ints().map(String).join(\",\"));\n")
-                            )
-                    end,
-                    Ok = case (al_car(Pr) =:= 0) of
-                        true ->
-                            case (xar_trim(al_car(al_cdr(Pr))) =:= Want) of
+                            case al_truthy(JsRun) of
                                 true ->
-                                    case (al_car(Jr) =:= 0) of
+                                    case al_truthy(xar_has_all(ts, "const sym = (s: string): symbol => Symbol.for(s)", "case sym(\"a\"):")) of
                                         true ->
-                                            case (xar_trim(al_car(al_cdr(Jr))) =:= (Want ++ " 0,0,0,12,0,-7,5,0")) of
-                                                true ->
-                                                    case al_truthy(xar_has_all(ts, "const sym = (s: string): symbol => Symbol.for(s)", "case sym(\"a\"):")) of
-                                                        true ->
-                                                            xar_st_m_chk(rs, [a__has("== sym(\"a\")"), a__no("const sym")]);
-                                                        false -> nil
-                                                    end;
-                                                false -> nil
-                                            end;
+                                            xar_st_m_chk(rs, [a__has("== sym(\"a\")"), a__no("const sym")]);
                                         false -> nil
                                     end;
                                 false -> nil
@@ -2883,8 +3001,8 @@ xar_st_sym_case(Td) ->
                         "symbol-case-keys",
                         Ok,
                         case al_truthy(Ok) of
-                            true -> "symbol case keys (single and list) and a non-last t/else default behave as in Alien under python3/node; js int skips only space/tab/CR/LF (VT, FF, leading NUL give 0; embedded NUL stops the number)";
-                            false -> ("py=" ++ xar_trim(al_car(al_cdr(Pr))) ++ " " ++ xar_trim(al_nth(2, Pr)) ++ " js=" ++ xar_trim(al_car(al_cdr(Jr))) ++ " " ++ xar_trim(al_nth(2, Jr)))
+                            true -> ("symbol case keys (single and list) and a non-last t/else default behave as in Alien under python3/node; js int skips only space/tab/CR/LF (VT, FF, leading NUL give 0; embedded NUL stops the number)" ++ xar_live_skip_note(PyDet, JsDet));
+                            false -> ("py=" ++ PyDet ++ " js=" ++ JsDet)
                         end
                     )
                 end]
@@ -3341,44 +3459,38 @@ xar_st_containers_and_helpers(Td) ->
                             JsWant = "1,null,7,20,-5,30,-3,5,13|ok|ok|ok|ok|ok|ok",
                             PyDrv = (py ++ "\ndef _chk(fn):\n" ++ "    try:\n" ++ "        fn()\n" ++ "        return 'bad'\n" ++ "    except TypeError:\n" ++ "        return 'ok'\n" ++ "print(\",\".join(map(str, run_demo()))" ++ " + '|' + _chk(lambda: al_vec_get_or([10,20], 5.5, -1))" ++ " + '|' + _chk(lambda: al_vec_get_or([10,20], True, -1))" ++ " + '|' + _chk(lambda: al_vec_get_or('hello', 0, -1))" ++ " + '|' + _chk(lambda: al_map_get_or([0, 20], 0, 99))" ++ " + '|' + _chk(lambda: al_list_head_or('abc', -1))" ++ " + '|' + _chk(lambda: al_list_head_or(42, -1)))\n"),
                             JsDrv = (js ++ "\nfunction _chk(fn) { try { fn(); return 'bad'; } catch (e) { return e instanceof TypeError ? 'ok' : 'bad:' + e; } }\n" ++ "console.log(runDemo().map(String).join(',')" ++ " + '|' + _chk(() => al_vec_get_or([10n, 20n], 5.5, -1n))" ++ " + '|' + _chk(() => al_vec_get_or([10n, 20n], true, -1n))" ++ " + '|' + _chk(() => al_vec_get_or('hello', 0n, -1n))" ++ " + '|' + _chk(() => al_map_get_or([0n, 20n], 0n, 99n))" ++ " + '|' + _chk(() => al_list_head_or('abc', -1n))" ++ " + '|' + _chk(() => al_list_head_or(42n, -1n)));\n"),
-                            Pr = case (Pyb =:= "") of
+                            {values, PyRun, PyDet} = xar_exec_expect(
+                                "python3",
+                                Pyb,
+                                [Pyb, "-"],
+                                PyDrv,
+                                PyWant,
+                                "containers-and-helpers python",
+                                (Td ++ "/x")
+                            ),
+                            {values, JsRun, JsDet} = xar_exec_expect(
+                                "node",
+                                Nodeb,
+                                [Nodeb, "-"],
+                                JsDrv,
+                                JsWant,
+                                "containers-and-helpers node",
+                                (Td ++ "/x")
+                            ),
+                            PyOk = case al_truthy(PyRun) of
                                 true ->
-                                    xar_skip("python3", "containers-and-helpers python", (Td ++ "/x")),
-                                    [0, PyWant, ""];
-                                false -> sys_exec([Pyb, "-"], PyDrv)
-                            end,
-                            Jr = case (Nodeb =:= "") of
-                                true ->
-                                    xar_skip("node", "containers-and-helpers node", (Td ++ "/x")),
-                                    [0, JsWant, ""];
-                                false -> sys_exec([Nodeb, "-"], JsDrv)
-                            end,
-                            PyOk = case (al_car(Pr) =:= 0) of
-                                true ->
-                                    case (xar_trim(al_car(al_cdr(Pr))) =:= PyWant) of
-                                        true ->
-                                            xar_has_all(
-                                                py,
-                                                "pv: list[int]",
-                                                "uv: list[str]",
-                                                "um: dict[str, int]",
-                                                "pr: tuple[str, int]",
-                                                "u: list[int] = v  # !unique",
-                                                "try_parse_lisp(s)"
-                                            );
-                                        false -> nil
-                                    end;
+                                    xar_has_all(
+                                        py,
+                                        "pv: list[int]",
+                                        "uv: list[str]",
+                                        "um: dict[str, int]",
+                                        "pr: tuple[str, int]",
+                                        "u: list[int] = v  # !unique",
+                                        "try_parse_lisp(s)"
+                                    );
                                 false -> nil
                             end,
-                            JsOk = case (al_car(Jr) =:= 0) of
-                                true ->
-                                    case (xar_trim(al_car(al_cdr(Jr))) =:= JsWant) of
-                                        true ->
-                                            xar_str_contains_p(js, "tryParseLisp(s)");
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end,
+                            JsOk = case al_truthy(JsRun) of true -> xar_str_contains_p(js, "tryParseLisp(s)"); false -> nil end,
                             TsOk = xar_has_all(
                                 ts,
                                 "pv: readonly bigint[]",
@@ -3486,8 +3598,8 @@ xar_st_containers_and_helpers(Td) ->
                                 "containers-and-helpers",
                                 Ok,
                                 case al_truthy(Ok) of
-                                    true -> "pvec/!vec/!map types, @unique comments, py/js/go/erl container+index guards, gofmt+erlc, compact shadow guards ok";
-                                    false -> ("py=" ++ al_str(PyOk) ++ ":" ++ xar_trim(al_car(al_cdr(Pr))) ++ " " ++ xar_trim(al_nth(2, Pr)) ++ " js=" ++ al_str(JsOk) ++ ":" ++ xar_trim(al_car(al_cdr(Jr))) ++ " " ++ xar_trim(al_nth(2, Jr)) ++ " ts=" ++ al_str(TsOk) ++ " rs=" ++ al_str(RsOk) ++ " go=" ++ al_str(GoOk) ++ ":" ++ 'go-fmt-err' ++ " erl=" ++ al_str(ErlOk) ++ ":" ++ 'erlc-err' ++ " cmp=" ++ al_str(CmpOk) ++ " sh=" ++ al_str(ShOk))
+                                    true -> ("pvec/!vec/!map types, @unique comments, py/js/go/erl container+index guards, gofmt+erlc, compact shadow guards ok" ++ xar_live_skip_note(PyDet, JsDet));
+                                    false -> ("py=" ++ al_str(PyOk) ++ ":" ++ PyDet ++ " js=" ++ al_str(JsOk) ++ ":" ++ JsDet ++ " ts=" ++ al_str(TsOk) ++ " rs=" ++ al_str(RsOk) ++ " go=" ++ al_str(GoOk) ++ ":" ++ 'go-fmt-err' ++ " erl=" ++ al_str(ErlOk) ++ ":" ++ 'erlc-err' ++ " cmp=" ++ al_str(CmpOk) ++ " sh=" ++ al_str(ShOk))
                                 end
                             ),
                             OkT15 = xar_t15_test_run(Td),
@@ -3533,29 +3645,25 @@ xar_st_r4_10_match(Td) ->
                         Pyb = xar_which_cached("python3", Td),
                         Nodeb = xar_which_cached("node", Td),
                         PyWant = "7 7 7 0 8 8 [1, 2, [3, 4]] [9] empty other [10, 20, 30] nope",
-                        Pr = case (Pyb =:= "") of
-                            true ->
-                                xar_skip("python3", "r4-10 python execution", (Td ++ "/x")),
-                                [0, PyWant, ""];
-                            false ->
-                                sys_exec(
-                                    [Pyb, "-"],
-                                    (py ++ "\nprint(f(A(10, 3)), f(B(3, 10)), fg(A(10, 3)), fg(B(10, 3)), " ++ "fexpr(A(10, 3)), fexpr(B(3, 10)), " ++ "g([1, 2, 3, 4]), g([9]), g(None), g(42), g2([10, 20, 30]), g2([10]))\n")
-                                )
-                        end,
                         JsWant = "7,7,7,0,8,8",
-                        Jr = case (Nodeb =:= "") of
-                            true ->
-                                xar_skip("node", "r4-10 node execution", (Td ++ "/x")),
-                                [0, JsWant, ""];
-                            false ->
-                                sys_exec(
-                                    [Nodeb, "-"],
-                                    (js ++ "\nconsole.log([f(A(10n, 3n)), f(B(3n, 10n)), fg(A(10n, 3n)), fg(B(10n, 3n)), " ++ "fexpr(A(10n, 3n)), fexpr(B(3n, 10n))].map(String).join(\",\"));\n")
-                                )
-                        end,
-                        PyRun = ((al_car(Pr) =:= 0) andalso (xar_trim(al_car(al_cdr(Pr))) =:= PyWant)),
-                        JsRun = ((al_car(Jr) =:= 0) andalso (xar_trim(al_car(al_cdr(Jr))) =:= JsWant)),
+                        {values, PyRun, PyDet} = xar_exec_expect(
+                            "python3",
+                            Pyb,
+                            [Pyb, "-"],
+                            (py ++ "\nprint(f(A(10, 3)), f(B(3, 10)), fg(A(10, 3)), fg(B(10, 3)), " ++ "fexpr(A(10, 3)), fexpr(B(3, 10)), " ++ "g([1, 2, 3, 4]), g([9]), g(None), g(42), g2([10, 20, 30]), g2([10]))\n"),
+                            PyWant,
+                            "r4-10 python execution",
+                            (Td ++ "/x")
+                        ),
+                        {values, JsRun, JsDet} = xar_exec_expect(
+                            "node",
+                            Nodeb,
+                            [Nodeb, "-"],
+                            (js ++ "\nconsole.log([f(A(10n, 3n)), f(B(3n, 10n)), fg(A(10n, 3n)), fg(B(10n, 3n)), " ++ "fexpr(A(10n, 3n)), fexpr(B(3n, 10n))].map(String).join(\",\"));\n"),
+                            JsWant,
+                            "r4-10 node execution",
+                            (Td ++ "/x")
+                        ),
                         RsOk = xar_st_m_chk(
                             rs,
                             [a__has("E::A(x, y) | E::B(y, x) =>", "is_pair(__xar_m)", ".is_none()"), a__no("y_2", "x_2", "===", "null")]
@@ -3587,8 +3695,8 @@ xar_st_r4_10_match(Td) ->
                             "r4-10-match-or-cons-rust",
                             Ok,
                             case al_truthy(Ok) of
-                                true -> "or-pattern bindings (py/js/ts/rust + guarded + expr), flattened cons patterns, Rust non-ADT fallback ok";
-                                false -> (xar_st_m_okstrs([("py_ok")('py-ok', 'py-err'), ("js_ok")('js-ok', 'js-err')]) ++ " py_run=" ++ xar_trim(al_car(al_cdr(Pr))) ++ " " ++ xar_trim(al_nth(2, Pr)) ++ " js_run=" ++ xar_trim(al_car(al_cdr(Jr))) ++ " " ++ xar_trim(al_nth(2, Jr)) ++ xar_st_m_flags([("rs")(RsOk), ("ts")(TsOk), ("py_txt")(PyTxt)]))
+                                true -> ("or-pattern bindings (py/js/ts/rust + guarded + expr), flattened cons patterns, Rust non-ADT fallback ok" ++ xar_live_skip_note(PyDet, JsDet));
+                                false -> (xar_st_m_okstrs([("py_ok")('py-ok', 'py-err'), ("js_ok")('js-ok', 'js-err')]) ++ " py_run=" ++ PyDet ++ " js_run=" ++ JsDet ++ xar_st_m_flags([("rs")(RsOk), ("ts")(TsOk), ("py_txt")(PyTxt)]))
                             end
                         )
                     end
@@ -3649,25 +3757,25 @@ xar_st_else_or_patterns(Td) ->
                             Pyb = xar_which_cached("python3", Td),
                             Nodeb = xar_which_cached("node", Td),
                             PyWant = "[99, 4, 1, 5, 8] 0 3 0",
-                            Pr = case (Pyb =:= "") of
-                                true ->
-                                    xar_skip("python3", "else-pattern python execution", (Td ++ "/x")),
-                                    [0, PyWant, ""];
-                                false -> sys_exec([Pyb, "-"], (py ++ "\nprint(f(), g(0, 5), g(3, 0), g(0, 0))\n"))
-                            end,
                             JsWant = "99,4,1,5,8 0 3 0",
-                            Jr = case (Nodeb =:= "") of
-                                true ->
-                                    xar_skip("node", "else-pattern node execution", (Td ++ "/x")),
-                                    [0, JsWant, ""];
-                                false ->
-                                    sys_exec(
-                                        [Nodeb, "-"],
-                                        (js ++ "\nconsole.log([f().map(String).join(\",\"), g(0n, 5n), g(3n, 0n), g(0n, 0n)].map(String).join(\" \"));\n")
-                                    )
-                            end,
-                            PyRun = ((al_car(Pr) =:= 0) andalso (xar_trim(al_car(al_cdr(Pr))) =:= PyWant)),
-                            JsRun = ((al_car(Jr) =:= 0) andalso (xar_trim(al_car(al_cdr(Jr))) =:= JsWant)),
+                            {values, PyRun, PyDet} = xar_exec_expect(
+                                "python3",
+                                Pyb,
+                                [Pyb, "-"],
+                                (py ++ "\nprint(f(), g(0, 5), g(3, 0), g(0, 0))\n"),
+                                PyWant,
+                                "else-pattern python execution",
+                                (Td ++ "/x")
+                            ),
+                            {values, JsRun, JsDet} = xar_exec_expect(
+                                "node",
+                                Nodeb,
+                                [Nodeb, "-"],
+                                (js ++ "\nconsole.log([f().map(String).join(\",\"), g(0n, 5n), g(3n, 0n), g(0n, 0n)].map(String).join(\" \"));\n"),
+                                JsWant,
+                                "else-pattern node execution",
+                                (Td ++ "/x")
+                            ),
                             RsOk = (not al_truthy(xar_str_contains_p(rs, "WrapElse(_)"))),
                             ErOk = (not al_truthy(xar_str_contains_p(er, "{wrapelse, _} -> Else"))),
                             GoOk = xar_has_all(go, "if __xar_v, ok := __xar_m.(", "else__2 := __xar_v.Item", "return else__2"),
@@ -3706,8 +3814,8 @@ xar_st_else_or_patterns(Td) ->
                                 "else-or-pattern-semantics",
                                 Ok,
                                 case al_truthy(Ok) of
-                                    true -> "nested else binds and top-level else stays the catch-all (py/js live, rust/erl/go text); asymmetric or and unfaithful guarded rust/erl binding ors fail closed";
-                                    false -> (xar_st_m_okstrs([("py_ok")('py-ok', 'py-err'), ("js_ok")('js-ok', 'js-err')]) ++ " py_run=" ++ xar_trim(al_car(al_cdr(Pr))) ++ " " ++ xar_trim(al_nth(2, Pr)) ++ " js_run=" ++ xar_trim(al_car(al_cdr(Jr))) ++ " " ++ xar_trim(al_nth(2, Jr)) ++ xar_st_m_flags([("rs")(RsOk), ("erl")(ErOk), ("go")(GoOk), ("rej_asym")(RejAsym), ("rej_guard")(RejGuard)]))
+                                    true -> ("nested else binds and top-level else stays the catch-all (py/js live, rust/erl/go text); asymmetric or and unfaithful guarded rust/erl binding ors fail closed" ++ xar_live_skip_note(PyDet, JsDet));
+                                    false -> (xar_st_m_okstrs([("py_ok")('py-ok', 'py-err'), ("js_ok")('js-ok', 'js-err')]) ++ " py_run=" ++ PyDet ++ " js_run=" ++ JsDet ++ xar_st_m_flags([("rs")(RsOk), ("erl")(ErOk), ("go")(GoOk), ("rej_asym")(RejAsym), ("rej_guard")(RejGuard)]))
                                 end
                             )
                         end
@@ -3741,25 +3849,25 @@ xar_st_r4_11_sem(Td) ->
                         Pyb = xar_which_cached("python3", Td),
                         Nodeb = xar_which_cached("node", Td),
                         PyWant = "[None, None, True, True, None, 2.5, -2.5, -4, 1, 0, -8, 0, 1, 5, None, True, 12, 0, -3, None, True, 1, 20, 30] [1, 3, 9, 9]",
-                        Pr = case (Pyb =:= "") of
-                            true ->
-                                xar_skip("python3", "r4-11 python execution", (Td ++ "/x")),
-                                [0, PyWant, ""];
-                            false -> sys_exec([Pyb, "-"], (py ++ "\nprint(f(), [cstmt(None), cstmt(0), cstmt(True), cstmt(1.0)])\n"))
-                        end,
                         JsWant = "null,null,true,true,null,2.5,-2.5,-4,1,0,-8,0,1,5,null,true,12,0,-3,null,true,1,20,30 1,3,9,9",
-                        Jr = case (Nodeb =:= "") of
-                            true ->
-                                xar_skip("node", "r4-11 node execution", (Td ++ "/x")),
-                                [0, JsWant, ""];
-                            false ->
-                                sys_exec(
-                                    [Nodeb, "-"],
-                                    (js ++ "\nconsole.log(f().map(String).join(\",\"), [cstmt(null), cstmt(0n), cstmt(true), cstmt(1.0)].map(String).join(\",\"));\n")
-                                )
-                        end,
-                        PyRun = ((al_car(Pr) =:= 0) andalso (xar_trim(al_car(al_cdr(Pr))) =:= PyWant)),
-                        JsRun = ((al_car(Jr) =:= 0) andalso (xar_trim(al_car(al_cdr(Jr))) =:= JsWant)),
+                        {values, PyRun, PyDet} = xar_exec_expect(
+                            "python3",
+                            Pyb,
+                            [Pyb, "-"],
+                            (py ++ "\nprint(f(), [cstmt(None), cstmt(0), cstmt(True), cstmt(1.0)])\n"),
+                            PyWant,
+                            "r4-11 python execution",
+                            (Td ++ "/x")
+                        ),
+                        {values, JsRun, JsDet} = xar_exec_expect(
+                            "node",
+                            Nodeb,
+                            [Nodeb, "-"],
+                            (js ++ "\nconsole.log(f().map(String).join(\",\"), [cstmt(null), cstmt(0n), cstmt(true), cstmt(1.0)].map(String).join(\",\"));\n"),
+                            JsWant,
+                            "r4-11 node execution",
+                            (Td ++ "/x")
+                        ),
                         TsOk = xar_has_all(ts, "0n", "1n", "al_bool", "al_eq", "al_equal", "& 63n"),
                         Ok = case al_truthy('py-ok') of
                             true ->
@@ -3778,8 +3886,8 @@ xar_st_r4_11_sem(Td) ->
                             "r4-11-sem-parity",
                             Ok,
                             case al_truthy(Ok) of
-                                true -> "py/js/ts nil/bool predicates, al_eq/al_equal/al_div/al_int, 0-ary (+)/(*), fxshl/fxshr & 63 match Alien";
-                                false -> (xar_st_m_okstrs([("py_ok")('py-ok', 'py-err'), ("js_ok")('js-ok', 'js-err')]) ++ " py=" ++ xar_trim(al_car(al_cdr(Pr))) ++ " " ++ xar_trim(al_nth(2, Pr)) ++ " js=" ++ xar_trim(al_car(al_cdr(Jr))) ++ " " ++ xar_trim(al_nth(2, Jr)) ++ " ts=" ++ xar_st_m_tf(TsOk))
+                                true -> ("py/js/ts nil/bool predicates, al_eq/al_equal/al_div/al_int, 0-ary (+)/(*), fxshl/fxshr & 63 match Alien" ++ xar_live_skip_note(PyDet, JsDet));
+                                false -> (xar_st_m_okstrs([("py_ok")('py-ok', 'py-err'), ("js_ok")('js-ok', 'js-err')]) ++ " py=" ++ PyDet ++ " js=" ++ JsDet ++ " ts=" ++ xar_st_m_tf(TsOk))
                             end
                         )
                     end
@@ -3813,25 +3921,25 @@ xar_st_rev_parity(Td) ->
                         Pyb = xar_which_cached("python3", Td),
                         Nodeb = xar_which_cached("node", Td),
                         PyWant = "[other, fone, one, other, zero, None, None, True, 15, 15, 10, None, None, True, True, 0, 0, inf, -inf, -inf, inf, None] [two, 1, 2] [1, 2, [3]] [9, True, None]",
-                        Pr = case (Pyb =:= "") of
-                            true ->
-                                xar_skip("python3", "rev-parity python execution", (Td ++ "/x")),
-                                [0, PyWant, ""];
-                            false ->
-                                sys_exec(
-                                    [Pyb, "-"],
-                                    (py ++ "\nprint(sem_extra(), mcons([1, 2]), mcons([1, 2, 3]), mcons_tail([9]))\n")
-                                )
-                        end,
                         JsWant = "Symbol(other),Symbol(fone),Symbol(one),Symbol(other),Symbol(zero),null,null,true,15,15,10,null,null,true,true,0,0,Infinity,-Infinity,-Infinity,Infinity,null",
-                        Jr = case (Nodeb =:= "") of
-                            true ->
-                                xar_skip("node", "rev-parity node execution", (Td ++ "/x")),
-                                [0, JsWant, ""];
-                            false -> sys_exec([Nodeb, "-"], (js ++ "\nconsole.log(semExtra().map(String).join(\",\"));\n"))
-                        end,
-                        PyRun = ((al_car(Pr) =:= 0) andalso (xar_trim(al_car(al_cdr(Pr))) =:= PyWant)),
-                        JsRun = ((al_car(Jr) =:= 0) andalso (xar_trim(al_car(al_cdr(Jr))) =:= JsWant)),
+                        {values, PyRun, PyDet} = xar_exec_expect(
+                            "python3",
+                            Pyb,
+                            [Pyb, "-"],
+                            (py ++ "\nprint(sem_extra(), mcons([1, 2]), mcons([1, 2, 3]), mcons_tail([9]))\n"),
+                            PyWant,
+                            "rev-parity python execution",
+                            (Td ++ "/x")
+                        ),
+                        {values, JsRun, JsDet} = xar_exec_expect(
+                            "node",
+                            Nodeb,
+                            [Nodeb, "-"],
+                            (js ++ "\nconsole.log(semExtra().map(String).join(\",\"));\n"),
+                            JsWant,
+                            "rev-parity node execution",
+                            (Td ++ "/x")
+                        ),
                         PyTxt = xar_st_m_chk(py, [a__has("al_num_eq(", "rest = rest or None"), a__no("case 1:")]),
                         Ok = case al_truthy('py-ok') of
                             true ->
@@ -3850,8 +3958,8 @@ xar_st_rev_parity(Td) ->
                             "rev-h5-m1-m3-m4-l1-l2",
                             Ok,
                             case al_truthy(Ok) of
-                                true -> "H5 numeric match, M1 dict-key al_equal, M3 shadowed expr guard, M4 IEEE f64/0, L1 *rest->None, L2 strict = ok";
-                                false -> (xar_st_m_okstrs([("py_ok")('py-ok', 'py-err'), ("js_ok")('js-ok', 'js-err')]) ++ " py=" ++ xar_trim(al_car(al_cdr(Pr))) ++ " " ++ xar_trim(al_nth(2, Pr)) ++ " js=" ++ xar_trim(al_car(al_cdr(Jr))) ++ " " ++ xar_trim(al_nth(2, Jr)) ++ " txt=" ++ xar_st_m_tf(PyTxt))
+                                true -> ("H5 numeric match, M1 dict-key al_equal, M3 shadowed expr guard, M4 IEEE f64/0, L1 *rest->None, L2 strict = ok" ++ xar_live_skip_note(PyDet, JsDet));
+                                false -> (xar_st_m_okstrs([("py_ok")('py-ok', 'py-err'), ("js_ok")('js-ok', 'js-err')]) ++ " py=" ++ PyDet ++ " js=" ++ JsDet ++ " txt=" ++ xar_st_m_tf(PyTxt))
                             end
                         )
                     end
@@ -3940,7 +4048,7 @@ xar_st_wave2_edge_checks(Td) ->
                     PycRes = case (Pyb =:= "") of
                         true ->
                             xar_skip("python3", "wave2-edge python compile", (Td ++ "/x")),
-                            [0, "", ""];
+                            [0, "", "SKIPPED"];
                         false -> sys_exec([Pyb, "-c", "import sys; compile(open(sys.argv[1]).read(), sys.argv[1], 'exec')", Pyp], "")
                     end,
                     PyOk = (al_car(PycRes) =:= 0),

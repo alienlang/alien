@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 59 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 50 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -43,60 +43,11 @@ function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside 
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
-function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
-  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
-  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
-  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
-}
-function al_int(x) { // int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
-  if (typeof x === "bigint") return x;
-  if (typeof x === "number") { if (!Number.isFinite(x)) throw new RangeError("int of a non-finite float"); return BigInt(Math.trunc(x)); }
-  if (typeof x === "string") { const m = /^[ \t\n\r]*([+-]?[0-9]+)/.exec(x); return m ? BigInt(m[1]) : 0n; }
-  throw new TypeError("int: unsupported operand");
-}
-function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
-  if (typeof a === "bigint" && typeof b === "bigint") {
-    if (b === 0n) throw new Error("division by zero");
-    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
-  }
-  if (typeof a === "number" && typeof b === "number") return a / b;
-  throw new TypeError("Cannot mix integer and float operands");
-}
-function al_mod(a, b) { // integer floored modulo: result has the sign of b
-  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
-  if (b === 0n) throw new Error("division by zero");
-  const m = a % b;
-  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
-}
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 // module acr_ws_wire
 
 // export: u16-be-at, u32-be-at, acr-ws-sha1, acr-ws-base64-encode, acr-ws-accept-key, ws-valid-client-key-p, bytes-ct-eq, acr-ws-rand-bytes, trim-ows, wire-atom-p, header-has-token-ci, head-framing-ok-p, parse-headers-loop, ws-xor-mask-chunks, ws-unmask, encode-ws-frame, ws-valid-utf8-p, encode-close-payload, ws-valid-opcode-p, ws-valid-close-code-p, ws-fast-plen
-
-/** Mask a fixnum to unsigned 32 bits. */
-// local
-/** @param {bigint} x @returns {bigint} */
-function acr_ws_wire__u32(x) {
-  return (x & 4294967295n);
-}
-
-/** Add two 32-bit words modulo 2^32. */
-// local
-/** @param {bigint} a @param {bigint} b @returns {bigint} */
-function acr_ws_wire__u32Plus(a, b) {
-  return (al_wrap((a + b)) & 4294967295n);
-}
-
-/** Overflow-safe 32-bit left rotation by n (1 <= n <= 31) within 61-bit signed fixnums. */
-// local
-/** @param {bigint} v @param {bigint} n @returns {bigint} */
-function acr_ws_wire__u32Rotl(v, n) {
-  const v32 = (v & 4294967295n);
-  const rshift = al_wrap((32n - n));
-  const loMask = al_wrap((al_wrap((1n << (rshift & 63n))) - 1n));
-  return (al_wrap(((v32 & loMask) << (n & 63n))) | (v32 >> (rshift & 63n)));
-}
 
 /** Encode an unsigned 32-bit word as 4 big-endian bytes. */
 // local
@@ -124,95 +75,10 @@ function acr_ws_wire__u32BeAt(s, i) {
   return (al_wrap((acr_ws_wire__u16BeAt(s, i) << 16n)) | acr_ws_wire__u16BeAt(s, al_wrap((i + 2n))));
 }
 
-/** Build n zero bytes tail-recursively. */
-// local
-/** @param {bigint} n @param {readonly string[]} acc @returns {string} */
-function acr_ws_wire__zeroBytesLoop(n, acc) {
-  if ((n <= 0n)) {
-    return bytesConcat(acc);
-  } else if ((n >= 8n)) {
-    return acr_ws_wire__zeroBytesLoop(al_wrap((n - 8n)), cons(bytesU64(0n), acc));
-  } else {
-    return acr_ws_wire__zeroBytesLoop(0n, cons(al_sub(bytesU64(0n), 0n, n), acc));
-  }
-}
-
-/** Return a string of n zero bytes. */
-// local
-/** @param {bigint} n @returns {string} */
-function acr_ws_wire__zeroBytes(n) {
-  return acr_ws_wire__zeroBytesLoop(n, null);
-}
-
-/** Pad message according to RFC 3174 Section 4 (0x80, zero pad to 56 mod 64, 64-bit BE bit length). */
-// local
-/** @param {string} msg @returns {string} */
-function acr_ws_wire__sha1Pad(msg) {
-  const ml = al_len(msg);
-  const mlBits = (ml * 8n);
-  const rem = al_mod(al_wrap((ml + 1n)), 64n);
-  const zerosNeeded = ((rem <= 56n) ? al_wrap((56n - rem)) : al_wrap((120n - rem)));
-  const hiBits = al_int(al_div(mlBits, 4294967296n));
-  const loBits = al_int(al_mod(mlBits, 4294967296n));
-  return (msg + bytesByte(128n) + acr_ws_wire__zeroBytes(zerosNeeded) + acr_ws_wire__bytesU32Be(hiBits) + acr_ws_wire__bytesU32Be(loBits));
-}
-
-/** Fill the 80-word SHA-1 message schedule in-place on a uniquely owned 80-limb !i64-vec. */
-// local
-/** @param {string} msg @param {bigint} off @param {bigint} tIdx @param {bigint[]} w @returns {bigint[]} */
-function acr_ws_wire__sha1Schedule(msg, off, tIdx, w) {
-  if ((tIdx >= 80n)) {
-    return w;
-  } else {
-    const word = (
-      (tIdx < 16n)
-        ? acr_ws_wire__u32BeAt(msg, al_wrap((off + al_wrap((tIdx * 4n)))))
-        : acr_ws_wire__u32Rotl(((al_vec_ref(w, al_wrap((tIdx - 3n))) ^ al_vec_ref(w, al_wrap((tIdx - 8n)))) ^ (al_vec_ref(w, al_wrap((tIdx - 14n))) ^ al_vec_ref(w, al_wrap((tIdx - 16n))))), 1n)
-    );
-    const w1 = i64VecSet(w, tIdx, word);
-    return acr_ws_wire__sha1Schedule(msg, off, al_wrap((tIdx + 1n)), w1);
-  }
-}
-
-/** Run the 80 SHA-1 compression rounds on one 64-byte block and return updated (tuple h0..h4). */
-// local
-/** @param {bigint[]} w @param {bigint} tIdx @param {bigint} a @param {bigint} b @param {bigint} c @param {bigint} d @param {bigint} e @param {bigint} h0 @param {bigint} h1 @param {bigint} h2 @param {bigint} h3 @param {bigint} h4 @returns {[bigint, bigint, bigint, bigint, bigint]} */
-function acr_ws_wire__sha1Rounds(w, tIdx, a, b, c, d, e, h0, h1, h2, h3, h4) {
-  if ((tIdx >= 80n)) {
-    return [
-      acr_ws_wire__u32Plus(h0, a),
-      acr_ws_wire__u32Plus(h1, b),
-      acr_ws_wire__u32Plus(h2, c),
-      acr_ws_wire__u32Plus(h3, d),
-      acr_ws_wire__u32Plus(h4, e)
-    ];
-  } else {
-    const nb = (b ^ 4294967295n);
-    const f = ((tIdx < 20n) ? ((b & c) | (nb & d)) : ((tIdx < 40n) ? ((b ^ c) ^ d) : ((tIdx < 60n) ? (((b & c) | (b & d)) | (c & d)) : ((b ^ c) ^ d))));
-    const k = ((tIdx < 20n) ? 1518500249n : ((tIdx < 40n) ? 1859775393n : ((tIdx < 60n) ? 2400959708n : 3395469782n)));
-    const temp = acr_ws_wire__u32Plus(acr_ws_wire__u32Plus(acr_ws_wire__u32Plus(acr_ws_wire__u32Rotl(a, 5n), f), acr_ws_wire__u32Plus(e, k)), al_vec_ref(w, tIdx));
-    return acr_ws_wire__sha1Rounds(w, al_wrap((tIdx + 1n)), temp, a, acr_ws_wire__u32Rotl(b, 30n), c, d, h0, h1, h2, h3, h4);
-  }
-}
-
-/** Process all 64-byte blocks of padded message and emit the 20-byte big-endian digest. */
-// local
-/** @param {string} padded @param {bigint} off @param {bigint} n @param {bigint} h0 @param {bigint} h1 @param {bigint} h2 @param {bigint} h3 @param {bigint} h4 @returns {string} */
-function acr_ws_wire__sha1Blocks(padded, off, n, h0, h1, h2, h3, h4) {
-  if ((off >= n)) {
-    return (acr_ws_wire__bytesU32Be(h0) + acr_ws_wire__bytesU32Be(h1) + acr_ws_wire__bytesU32Be(h2) + acr_ws_wire__bytesU32Be(h3) + acr_ws_wire__bytesU32Be(h4));
-  } else {
-    const w = acr_ws_wire__sha1Schedule(padded, off, 0n, new Array(al_idx(80n)).fill(0n));
-    const nh = acr_ws_wire__sha1Rounds(w, 0n, h0, h1, h2, h3, h4, h0, h1, h2, h3, h4);
-    return acr_ws_wire__sha1Blocks(padded, al_wrap((off + 64n)), n, al_at(nh, 0n), al_at(nh, 1n), al_at(nh, 2n), al_at(nh, 3n), al_at(nh, 4n));
-  }
-}
-
-/** Compute the raw 20-byte SHA-1 digest of msg (RFC 3174). */
+/** Compute the raw 20-byte SHA-1 digest of msg for RFC 6455 Sec-WebSocket-Accept. */
 /** @param {string} msg @returns {string} */
 function acr_ws_wire__acrWsSha1(msg) {
-  const padded = acr_ws_wire__sha1Pad(msg);
-  return acr_ws_wire__sha1Blocks(padded, 0n, al_len(padded), 1732584193n, 4023233417n, 2562383102n, 271733878n, 3285377520n);
+  return bytesSha1(msg);
 }
 
 /** Map a 6-bit index 0..63 to its RFC 4648 standard Base64 character byte. */

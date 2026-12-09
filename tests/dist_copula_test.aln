@@ -245,6 +245,100 @@
       (bits (close "gumbel h 1e16" gh16 0.5 1e-14)) ":"
       (bits (close "gumbel h 1e20" gh20 0.5 1e-14)))))
 
+;; Verifies deep-tail and near-singular bivariate normal and Student-t CDFs against cancellation-free oracles.
+(def review-elliptical-deep-tail () -> str
+  (let ((g-tail (ok (c/dist-copula-cdf 'gaussian 1e-16 1e-16 0.999999999999 0.0)))
+        (g-neg (ok (d/dist-elliptical-cdf2 -8.0 8.0 -0.999999999999 0.0)))
+        (g-neg10 (ok (d/dist-elliptical-cdf2 -10.0 10.0 -0.999999999999 0.0)))
+        (g-neg11 (ok (d/dist-elliptical-cdf2 -10.0 11.0 -0.999999999999 0.0)))
+        (g-peak (ok (d/dist-elliptical-cdf2 -30.0 -29.9999 0.999999999999 0.0)))
+        (g-mid (ok (d/dist-elliptical-cdf2 -8.0 -8.0 0.5 0.0)))
+        (t-pos (ok (d/dist-elliptical-cdf2 -100.0 -100.0 0.5 10.0)))
+        (t-zero (ok (d/dist-elliptical-cdf2 -50.0 -50.0 0.0 10.0)))
+        (t-neg (ok (d/dist-elliptical-cdf2 -50.0 -50.0 -0.5 10.0))))
+    (cat "ELLIP_TAIL_OK:"
+      (bits (close "gauss tail 1e-16 rho~1" g-tail 9.999952945144312e-17 1e-28)) ":"
+      (bits (close "gauss neg -8,8 rho~-1" g-neg 2.850407190098e-21 1e-32)) ":"
+      (bits (close "gauss neg -10,10 rho~-1" g-neg10 4.341164376924e-29 1e-40)) ":"
+      (bits (close "gauss neg -10,11 rho~-1" g-neg11 7.619661958203e-24 1e-35)) ":"
+      (bits (close "gauss peak -30,-29.9999" g-peak 4.906713927149e-198 1e-209)) ":"
+      (bits (close "gauss -8,-8 rho=0.5" g-mid 1.788660548590e-21 1e-32)) ":"
+      (bits (close "t -100,-100 rho=0.5 df=10" t-pos 1.004066196489e-17 1e-28)) ":"
+      (bits (close "t -50,-50 rho=0 df=10" t-zero 8.585619561526e-16 1e-27)) ":"
+      (bits (close "t -50,-50 rho=-0.5 df=10" t-neg 1.623559606452e-17 1e-28)))))
+
+;; Verifies tail-peak, moderate-input, subnormal, orthant, near-antipodal Frechet, and extreme-quantile Student-t seals.
+(def review-elliptical-seals () -> str
+  (let ((tp1 (ok (d/dist-elliptical-cdf2 -34.78171588135353 18.343440664247268 -0.22112378603001703 0.0)))
+        (tp2 (ok (d/dist-elliptical-cdf2 -20.0 8.0 -1e-8 0.0)))
+        (tp3 (ok (d/dist-elliptical-cdf2 -8.22 -30.0 0.9 0.0)))
+        (tp4 (ok (d/dist-elliptical-cdf2 -35.0 -25.0 0.99 0.0)))
+        (cp1 (ok (c/dist-copula-cdf 'gaussian 1e-5 1e-300 0.5 0.0)))
+        (cp2 (ok (c/dist-copula-cdf 'gaussian 1e-10 1e-300 0.99 0.0)))
+        (m1 (ok (d/dist-elliptical-cdf2 -2.0 4.5 -0.01 0.0)))
+        (m2 (ok (d/dist-elliptical-cdf2 -2.4 1.0 -0.7 0.0)))
+        (m3 (ok (d/dist-elliptical-cdf2 -3.0 2.0 -0.7 0.0)))
+        (m4 (ok (d/dist-elliptical-cdf2 -3.0 5.0 -0.9 0.0)))
+        (cm (ok (c/dist-copula-cdf 'gaussian 0.01 0.01 -0.5 0.0)))
+        (sub1 (ok (d/dist-elliptical-cdf2 -38.0 8.0 -1e-8 0.0)))
+        (sub2 (ok (d/dist-elliptical-cdf2 -38.0 11.0 -0.1 0.0)))
+        (o1 (ok (d/dist-elliptical-cdf2 0.0 0.0 -0.9999999999999999 0.0)))
+        (o2 (ok (d/dist-elliptical-cdf2 0.0 0.0 -0.999999999999 1.0)))
+        (nc (ok (d/dist-elliptical-cdf2 -2.4 -2.4 -0.6999 0.0)))
+        (fl (ok (d/dist-elliptical-cdf2 0.0 0.001 -0.99999999 0.0)))
+        (tp100 (ok (d/dist-elliptical-cdf2 -87.43269432092558 -92.91101009365586 0.13680536537267085 100.0)))
+        (tp1m (ok (d/dist-elliptical-cdf2 -10.0 -10.0 0.5 1000000.0)))
+        (tc1 (ok (c/dist-copula-cdf 'student-t 1e-300 0.5 -0.99 1.0)))
+        (tc2 (ok (c/dist-copula-cdf 'student-t 1e-300 1e-300 -0.99 1.0)))
+        (an1 (ok (d/dist-elliptical-cdf2 -1.0 1.00000001 -0.999999999999 0.0)))
+        (an2 (ok (d/dist-elliptical-cdf2 -5.0 5.00000001 -0.999999999999 0.0)))
+        (at1 (ok (d/dist-elliptical-cdf2 -1.0 1.00000001 -0.999999999999 3.0)))
+        (at2 (ok (d/dist-elliptical-cdf2 -5.0 5.00000001 -0.999999999999 3.0)))
+        (at3 (ok (d/dist-elliptical-cdf2 0.0 1e-8 -0.999999999999 3.0)))
+        (th1 (ok (d/dist-elliptical-cdf2 -1e155 2e155 -0.5 1.0)))
+        (th2 (ok (d/dist-elliptical-cdf2 2e155 -1e155 -0.5 1.0)))
+        (tk1 (ok (d/dist-elliptical-cdf2 -1e300 -1e300 -0.999999999999 0.5)))
+        (tk2 (ok (d/dist-elliptical-cdf2 -1e300 -2e300 -0.999999999999 0.5)))
+        (td1 (ok (d/dist-elliptical-cdf2 -35.0 35.15 -0.999999999999 1e5)))
+        (td2 (ok (d/dist-elliptical-cdf2 -35.0 35.15 -0.5 1e5)))
+        (td3 (ok (d/dist-elliptical-cdf2 -30.0 30.15 -0.5 1e6)))
+        (td4 (ok (d/dist-elliptical-cdf2 -30.0 30.3 -0.5 300.0))))
+    (cat "ELLIP_SEALS_OK:"
+      (bits (close "tail peak -34.78,18.34" tp1 2.2986328610117023e-265 1e-277)) ":"
+      (bits (close "tail -20,8 rho=-1e-8" tp2 2.7536241186062323e-89 1e-101)) ":"
+      (bits (close "tail -8.22,-30 rho=0.9" tp3 4.906713927148188e-198 1e-210)) ":"
+      (bits (close "tail -35,-25 rho=0.99" tp4 1.1249107064724065e-268 1e-280)) ":"
+      (bits (close "copula 1e-5,1e-300 rho=0.5" cp1 1e-300 1e-311)) ":"
+      (bits (close "copula 1e-10,1e-300 rho=0.99" cp2 1e-300 1e-311)) ":"
+      (bits (close "mod -2,4.5 rho=-0.01" m1 0.022750045624190147 1e-15)) ":"
+      (bits (close "mod -2.4,1 rho=-0.7" m2 0.0008991795303902986 1e-16)) ":"
+      (bits (close "mod -3,2 rho=-0.7" m3 0.00046460200904814976 1e-16)) ":"
+      (bits (close "mod -3,5 rho=-0.9" m4 0.0013496114131506863 1e-16)) ":"
+      (bits (close "copula 0.01,0.01 rho=-0.5" cm 1.4809961803321671e-7 1e-19)) ":"
+      (bits (close "subnormal -38,8 rho=-1e-8" sub1 2.8854283600687825e-316 1e-321)) ":"
+      (bits (close "subnormal -38,11 rho=-0.1" sub2 2.8854283600681056e-316 1e-321)) ":"
+      (bits (close "orthant 0,0 rho~-1 norm" o1 2.371593461809983e-9 1e-22)) ":"
+      (bits (close "orthant 0,0 rho~-1 t1" o2 2.2507658945733089e-7 1e-20)) ":"
+      (bits (close "neg -2.4,-2.4 rho=-0.6999" nc 1.4908786142252299e-11 1e-24)) ":"
+      (bits (close "frechet 0,1e-3 rho~-1" fl 0.00039894221391106849 1e-16)) ":"
+      (bits (close "t pos tail df=100" tp100 4.028952448728399e-111 1e-123)) ":"
+      (bits (close "t pos tail df=1e6" tp1m 4.437227290173841e-32 1e-44)) ":"
+      (bits (close "cauchy copula 1e-300,0.5" tc1 5.0e-303 1e-313)) ":"
+      (bits (close "cauchy copula 1e-300,1e-300" tc2 2.5031328369998356e-303 1e-314)) ":"
+      (bits (close "antipodal norm -1,1+1e-8" an1 1.3772911817355595e-7 1e-20)) ":"
+      (bits (close "antipodal norm -5,5+1e-8" an2 8.462369323685472e-13 1e-25)) ":"
+      (bits (close "antipodal t3 -1,1+1e-8" at1 1.4722801545720324e-7 1e-20)) ":"
+      (bits (close "antipodal t3 -5,5+1e-8" at2 7.914718720848561e-9 1e-21)) ":"
+      (bits (close "antipodal t3 0,1e-8" at3 2.2691997944220933e-7 1e-20)) ":"
+      (bits (close "huge t1 -1e155,2e155" th1 2.1740969540139424e-156 1e-168)) ":"
+      (bits (close "huge t1 2e155,-1e155" th2 2.1740969540139424e-156 1e-168)) ":"
+      (bits (close "t0.5 -1e300,-1e300 rho~-1" tk1 1.0610153499918683e-160 1e-172)) ":"
+      (bits (close "t0.5 -1e300,-2e300 rho~-1" tk2 8.663154055801899e-161 1e-173)) ":"
+      (bits (close "t1e5 -35,35.15 rho~-1" td1 4.650077997711331e-267 1e-278)) ":"
+      (bits (close "t1e5 -35,35.15 rho=-0.5" td2 4.675833169799531e-267 1e-278)) ":"
+      (bits (close "t1e6 -30,30.15 rho=-0.5" td3 6.010047116831719e-198 1e-209)) ":"
+      (bits (close "t300 -30,30.3 rho=-0.5" td4 1.3031072100489278e-92 1e-103)))))
+
 ;; Returns a compact, exactly reproducible transcript with real numerical bits.
 (def main () -> str
   (cat "DIST_ORACLES " (sobol) " " (exact-boxes) " " (symmetry) " "
@@ -262,4 +356,5 @@
     (evt-fit 0.0 nil 1.2 1.4492071828431121 -0.043772274776076 -54.41701882846619) " "
     (evt-fit 0.35 nil 1.2 1.4370487095182825 0.3121346896810299 -68.66377390791062) " "
     (recovery 'gaussian 0.58 0.0) " " (recovery 'clayton 1.4 0.0) " " (recovery 'gumbel 1.85 0.0) " "
-    (review-t-boundary) " " (review-evt-tail) " " (review-evt-support) " " (review-copula-high-theta) " ALL_TESTS_PASSED"))
+    (review-t-boundary) " " (review-evt-tail) " " (review-evt-support) " " (review-copula-high-theta) " "
+    (review-elliptical-deep-tail) " " (review-elliptical-seals) " ALL_TESTS_PASSED"))

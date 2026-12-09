@@ -93,7 +93,7 @@ xae_trait_tag_tyname(Tg, Smap) ->
 
 %% Concrete type name a value dispatches on: the five primitives plus the declared struct/data type of a tagged
 %% instance (a BigInt names int). t and nil dispatch as bool (never as sym), matching the typechecker's view of
-%% boolean literals.
+%% boolean literals. A persistent vector names pvec, never vec, since the compiler types it `(pvec T)`.
 % -spec xae_trait_val_tyname(any(), any()) -> string().
 xae_trait_val_tyname(V, Smap) ->
     case (V =:= nil orelse V =:= []) of
@@ -117,12 +117,15 @@ xae_trait_val_tyname(V, Smap) ->
                                     true -> xae_trait_tag_tyname(al_at(Iv, 0), Smap);
                                     false -> xae_type_name(V)
                                 end;
-                                false -> case al_truthy(xae_plain_vec_p(V)) of
-                                    true -> case (al_len(V) >= 1) of
-                                        true -> xae_trait_tag_tyname(al_at(V, 0), Smap);
+                                false -> case (al_truthy(xae_plain_vec_p(V)) andalso al_truthy(al_vecp(V))) of
+                                    true -> "pvec";
+                                    false -> case al_truthy(xae_plain_vec_p(V)) of
+                                        true -> case (al_len(V) >= 1) of
+                                            true -> xae_trait_tag_tyname(al_at(V, 0), Smap);
+                                            false -> xae_type_name(V)
+                                        end;
                                         false -> xae_type_name(V)
-                                    end;
-                                    false -> xae_type_name(V)
+                                    end
                                 end
                             end
                         end
@@ -136,7 +139,8 @@ xae_trait_val_tyname(V, Smap) ->
 %% specific first and the first registered impl wins: an exact i64 or f64 impl beats int, int beats num (a BigInt
 %% starts at int and falls back to an i64 impl last, whose parameter guard then reports the i64 overflow as before),
 %% nil is a bool before it is the empty list, and a cons is a list (only when it is a proper list, see
-%% xae-trait-cand-ok-p) before it is a pair.
+%% xae-trait-cand-ok-p) before it is a pair. A persistent vector is only a pvec: as in compiled code, an impl over
+%% `(vec a)` never answers it.
 xae_trait_val_cands(V, Smap) ->
     case (V =:= nil orelse V =:= []) of
         true -> ["bool", "list"];
@@ -474,11 +478,14 @@ xae_trait_par_chk(Tr, Key, V, Smap) ->
             Trss = al_at(Par, 2),
             case (Kind =:= "list") of
                 true -> xae_trait_desc_chk(V, al_cons(list, 0), Names, Trss, Tr, Key, Smap);
-                false -> case (Kind =:= "vec") of
+                false -> case ((Kind =:= "vec") orelse (Kind =:= "pvec")) of
                     true -> xae_trait_desc_chk(V, al_cons(vec, 0), Names, Trss, Tr, Key, Smap);
-                    false -> case (Kind =:= "pair") of
-                        true -> xae_trait_desc_chk(V, [pair | al_cons(0, 1)], Names, Trss, Tr, Key, Smap);
-                        false -> xae_trait_user_par_chk(V, Key, Names, Trss, Tr, Smap)
+                    false -> case (Kind =:= "?") of
+                        true -> xae_trait_desc_chk(V, al_cons(opt, 0), Names, Trss, Tr, Key, Smap);
+                        false -> case (Kind =:= "pair") of
+                            true -> xae_trait_desc_chk(V, [pair | al_cons(0, 1)], Names, Trss, Tr, Key, Smap);
+                            false -> xae_trait_user_par_chk(V, Key, Names, Trss, Tr, Smap)
+                        end
                     end
                 end
             end
@@ -2255,7 +2262,7 @@ xae_impl_fill_defaults(Ms, Tname, Ty, Tysym, Tp, Btp, Genv, Tbl) ->
                 true -> xae_impl_fill_defaults(al_cdr(Ms), Tname, Ty, Tysym, Tp, Btp, Genv, Tbl);
                 false ->
                     Clo = xae_impl_build_method(
-                        xae_trait_default_form(Rec, Tp, Tysym),
+                        xae_t21n_default_form(Rec, Tp, Tysym, Tname, Ty, xae_genv_structs(Genv)),
                         Rec,
                         Tname,
                         Ty,
@@ -2768,11 +2775,12 @@ xae_impl_plain_hdr_p(H, Smap) ->
         (not al_null(al_car(al_cdr(H)))) andalso
         (not al_null(xae_lookup_trait(string:lowercase(al_str(al_car(H))), Smap)))).
 
-%% Kind and type-argument count of a parameterized impl's type constructor: list, vec and pair are built in, any
-%% other name must be a declared generic struct or data type; (values "" 0) when it is none of them.
+%% Kind and type-argument count of a parameterized impl's type constructor: list, vec, pvec, the option `?` and pair
+%% are built in (the compiler's `xa-tr-ctor-arity`), any other name must be a declared generic struct or data type;
+%% (values "" 0) when it is none of them.
 % -spec xae_impl_par_ctor(string(), any()) -> any().
 xae_impl_par_ctor(Ctor, Smap) ->
-    case ((Ctor =:= "list") orelse (Ctor =:= "vec")) of
+    case ((Ctor =:= "list") orelse (Ctor =:= "vec") orelse (Ctor =:= "pvec") orelse (Ctor =:= "?")) of
         true -> {values, Ctor, 1};
         false -> case (Ctor =:= "pair") of
             true -> {values, Ctor, 2};

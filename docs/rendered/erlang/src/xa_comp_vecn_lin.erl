@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 81 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 120 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_vlin_p/1, xa_vlin_key/1, xa_vlin_parts/1, xa_vlin_in_bound_p/2, xa_vlin_insert/4, xa_vlin_insert_all/2, xa_vlin_coeffs_in_bound_p/2, xa_vlin_collapse/2, xa_vlin_pack/2, xa_vlin_scale_terms/3, xa_vlin_work_add/2, xa_vlin_work_scale/2, xa_vlin_work_slot/1, xa_vlin_add/2, xa_vlin_sub/2, xa_vlin_scale/2, xa_vlin_budget_error/1, xa_vlin_negative_error/1, xa_vlin_scan/5, xa_vlin_push_nodes/3, xa_vlin_parse_work/3, xa_vlin_parse_sum/4, xa_vlin_parse_op/3, xa_vlin_parse_data/2, xa_vlin_parse/1, xa_vlin_name/1, xa_vlin_sum_tail/3, xa_vlin_sum_tree/1, xa_vlin_print_terms/3, xa_vlin_user_tree/1, xa_vlin_fmt_user/1, xa_vlin_desc_suffix/1, xa_vlin_desc_suffix_p/1, xa_vlin_desc_parse/1, xa_vlin_work_nonneg_p/1, xa_vlin_terms_nonneg_p/1, xa_vlin_nonneg_syn_p/1, xa_vlin_nonneg_facts/2, xa_vlin_nonneg_p/2, xa_vlin_check_record_fields/1, xa_vlin_check_names/6, xa_vlin_norm_len/6, xa_vlin_role_items/2, xa_vlin_raw_name/4, xa_vlin_raw_terms/5, xa_vlin_raw_len/4, xa_vlin_ptype_lin/1, xa_vlin_ptype_union_p/1, xa_vlin_union_slots/2, xa_vlin_ptype_slots/1, xa_vlin_union_occs/3, xa_vlin_chk_anchored/3, xa_vlin_chk_anchor_names/3, xa_vlin_chk_param_anchors/3, xa_vlin_check_signature/5, xa_vlin_direct_p/2, xa_vlin_atomic_anchors/3, xa_vlin_mentioned_p/2, xa_vlin_self_anchor/3, xa_vlin_anchor_atoms/3, xa_vlin_anchor_selves/3, xa_vlin_anchor_map/3, xa_vlin_anchor_value/3, xa_vlin_guard_terms/4, xa_vlin_guard_sum/2, xa_vlin_guard_expr/2, xa_vlin_self_guard/2, xa_vlin_param_relation/2, xa_vlin_return_pre/2, xa_vlin_param_guards/4, xa_vlin_wrap_check/2, xa_vlin_params_p/1, xa_vlin_union_guards/6, xa_vlin_union_guard/5, xa_vlin_union_param_guards/5, xa_vlin_return_pres/3, xa_vlin_wrap_param_guards/5, xa_vlin_union_captures/5, xa_vlin_wrap_ret_union/5, xa_vlin_ret_expected/3, xa_vlin_wrap_ret_expected/3]).
+-export([xa_vlin_p/1, xa_vlin_key/1, xa_vlin_parts/1, xa_vlin_in_bound_p/2, xa_vlin_insert/5, xa_vlin_insert_all/2, xa_vlin_coeffs_in_bound_p/2, xa_vlin_collapse/2, xa_vlin_pack/2, xa_vlin_scale_terms/3, xa_vlin_work_add/2, xa_vlin_work_scale/2, xa_vlin_work_slot/1, xa_vlin_add/2, xa_vlin_sub/2, xa_vlin_scale/2, xa_vlin_budget_error/1, xa_vlin_negative_error/1, xa_vlin_scan/5, xa_vlin_push_nodes/3, xa_vlin_parse_work/3, xa_vlin_parse_sum/4, xa_vlin_parse_op/3, xa_vlin_parse_data/2, xa_vlin_parse/1, xa_vlin_name/1, xa_vlin_sum_tail/3, xa_vlin_sum_tree/1, xa_vlin_print_terms/3, xa_vlin_user_tree/1, xa_vlin_fmt_user/1, xa_vlin_desc_suffix/1, xa_vlin_desc_suffix_p/1, xa_vlin_desc_parse/1, xa_vlin_work_nonneg_p/1, xa_vlin_terms_nonneg_p/1, xa_vlin_nonneg_syn_p/1, xa_vlin_nonneg_facts/2, xa_vlin_nonneg_p/2, xa_vlin_check_record_fields/1, xa_vlin_check_names/6, xa_vlin_norm_len/6, xa_vlin_role_items/2, xa_vlin_raw_name/4, xa_vlin_raw_terms/5, xa_vlin_raw_len/4, xa_vlin_ptype_lin/1, xa_vlin_ptype_union_p/1, xa_vlin_union_slots/2, xa_vlin_ptype_slots/1, xa_vlin_union_occs/3, xa_vlin_chk_anchored/3, xa_vlin_chk_anchor_names/3, xa_vlin_chk_param_anchors/3, xa_vlin_check_signature/5, xa_vlin_direct_p/2, xa_vlin_atomic_anchors/3, xa_vlin_mentioned_p/2, xa_vlin_self_anchor/3, xa_vlin_anchor_atoms/3, xa_vlin_anchor_selves/3, xa_vlin_anchor_map/3, xa_vlin_anchor_value/3, xa_vlin_guard_terms/4, xa_vlin_guard_sum/2, xa_vlin_guard_expr/2, xa_vlin_self_guard/2, xa_vlin_param_relation/2, xa_vlin_return_pre/2, xa_vlin_param_guards/4, xa_vlin_wrap_check/2, xa_vlin_params_p/1, xa_vlin_union_guards/6, xa_vlin_union_guard/5, xa_vlin_union_param_guards/5, xa_vlin_return_pres/3, xa_vlin_wrap_param_guards/5, xa_vlin_union_captures/5, xa_vlin_wrap_ret_union/5, xa_vlin_ret_expected/3, xa_vlin_wrap_ret_expected/3, xa_vlin_sv_kind_subtag/1, xa_vlin_sv_subtag_kind/1, xa_vlin_sv_subtag_stride/1, xa_vlin_sv_max_len/1, xa_vlin_sv_make_subtag/1, xa_vlin_sv_set_subtag/1, xa_vlin_sv_km/1, xa_vlin_sv_notc_p/1, xa_vlin_sv_vs_key/1, xa_vlin_sv_ci_key/1, xa_vlin_sv_put_km/3, xa_vlin_sv_find_vs_loop/2, xa_vlin_sv_get_vs/2, xa_vlin_sv_put_vs_dom/5, xa_vlin_sv_put_vs/4, xa_vlin_sv_put_ci/3, xa_vlin_sv_get_ci/2, xa_vlin_sv_copy_vs/3, xa_vlin_sv_mark_notc_defs/2, xa_vlin_sv_strip_defs/2, xa_vlin_sv_cw_dropped_vs/4, xa_vlin_sv_pred_head_subtag/3, xa_vlin_sv_len_call_p/5, xa_vlin_sv_len_eq_n/5, xa_vlin_sv_if_guard/4, xa_vlin_sv_apply_if_guard/3, xa_vlin_sv_note_retguard/3, xa_vlin_sv_note_rt_res/4, xa_vlin_sv_load_val_elems/5, xa_vlin_sv_emit_boxed_segs/4, xa_vlin_sv_copy_bytes/6, xa_vlin_sv_copy_segs/4, xa_vlin_sv_emit_packed_segs/4, xa_vlin_sv_try_slice/6, xa_vlin_sv_try_call_rt/3, xa_vlin_sv_cw_frame/3, xa_vlin_sv_cw_vec_shape/1, xa_vlin_sv_cw_mk_kind/2, xa_vlin_sv_cw_step/3]).
 
 %% Identifies the compound slot; atomic counts and type parameter terms are unchanged.
 xa_vlin_p(X) ->
@@ -41,19 +41,19 @@ xa_vlin_in_bound_p(X, Lim) ->
         false -> nil
     end.
 
-%% Adds signed coefficients by identity and drops zero terms immediately.
-xa_vlin_insert(V, C, Ts, Acc) ->
+%% Adds signed coefficients by identity and drops zero terms immediately; `vk` is `v`'s identity key, computed once
+%% per insertion by the caller rather than on every step of the sorted walk.
+xa_vlin_insert(V, Vk, C, Ts, Acc) ->
     case (C =:= 0) of
         true -> al_cons(true, xa_append_fast(lists:reverse(Acc), Ts));
         false -> case (Ts =:= nil orelse Ts =:= []) of
             true -> al_cons(true, lists:reverse(al_cons(al_cons(V, C), Acc)));
             false -> E = al_car(Ts),
-            Vk = xa_vlin_key(V),
             Ek = xa_vlin_key(al_car(E)),
             case al_truthy(xa_rec_str_lt(Vk, Ek)) of
                 true -> al_cons(true, xa_append_fast(lists:reverse(al_cons(al_cons(V, C), Acc)), Ts));
                 false -> case al_truthy(xa_rec_str_lt(Ek, Vk)) of
-                    true -> xa_vlin_insert(V, C, al_cdr(Ts), al_cons(E, Acc));
+                    true -> xa_vlin_insert(V, Vk, C, al_cdr(Ts), al_cons(E, Acc));
                     false -> N = (C + al_cdr(E)),
                     case al_null(xa_vlin_in_bound_p(N, 1073741824)) of
                         true -> nil;
@@ -75,7 +75,7 @@ xa_vlin_insert_all(Xs, Ts) ->
             V = al_car(al_car(Xs)),
             C = al_cdr(al_car(Xs)),
             R = case al_truthy(xa_vlin_in_bound_p(C, 1073741824)) of
-                true -> xa_vlin_insert(V, C, Ts, nil);
+                true -> xa_vlin_insert(V, xa_vlin_key(V), C, Ts, nil);
                 false -> nil
             end,
             case (R =:= nil orelse R =:= []) of
@@ -524,7 +524,7 @@ xa_vlin_role_items(Names, Rem) ->
 
 %% Converts a canonical surface name to the enclosing unifier's rigid or flexible identity.
 xa_vlin_raw_name(Nm, Rawt, Tmap, St0) ->
-    Hit = xa_avl_get(Nm, Tmap),
+    Hit = xa_gtyp_lr_get(Nm, Tmap),
     case al_truthy(Hit) of
         true -> al_cdr(Hit);
         false -> case al_truthy(xa_sb_has_p(Nm, xa_sb_get_val(" ?all_tparams", St0))) of
@@ -1095,11 +1095,861 @@ xa_vlin_wrap_ret_expected(Body, Rtype, Expected) ->
         ]
     ].
 
+%% Maps a vector family name to its heap header subtag, or nil for non-vector kinds.
+xa_vlin_sv_kind_subtag(K) ->
+    case (K =:= "f64-vec") of
+        true -> 56;
+        false -> case (K =:= "i64-vec") of
+            true -> 136;
+            false -> case (K =:= "f32-vec") of
+                true -> 88;
+                false -> case (K =:= "i32-vec") of
+                    true -> 184;
+                    false -> case (K =:= "u8-vec") of
+                        true -> 248;
+                        false -> case (K =:= "vec") of
+                            true -> 104;
+                            false -> nil
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Maps a vector family header subtag back to its AIR kind name, or nil.
+xa_vlin_sv_subtag_kind(Sub) ->
+    case (Sub =:= 56) of
+        true -> "f64-vec";
+        false -> case (Sub =:= 136) of
+            true -> "i64-vec";
+            false -> case (Sub =:= 88) of
+                true -> "f32-vec";
+                false -> case (Sub =:= 184) of
+                    true -> "i32-vec";
+                    false -> case (Sub =:= 248) of
+                        true -> "u8-vec";
+                        false -> case (Sub =:= 104) of
+                            true -> "vec";
+                            false -> nil
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Returns the byte stride per lane for a vector family header subtag.
+xa_vlin_sv_subtag_stride(Sub) ->
+    case ((Sub =:= 56) orelse (Sub =:= 136) orelse (Sub =:= 104)) of
+        true -> 8;
+        false -> case ((Sub =:= 88) orelse (Sub =:= 184)) of
+            true -> 4;
+            false -> 1
+        end
+    end.
+
+%% Returns the runtime maximum element count enforced by vec-append/vec-sub for subtag `sub`.
+xa_vlin_sv_max_len(Sub) ->
+    case ((Sub =:= 56) orelse (Sub =:= 136) orelse (Sub =:= 104)) of
+        true -> 33554432;
+        false -> case ((Sub =:= 88) orelse (Sub =:= 184)) of
+            true -> 134217724;
+            false -> 268435456
+        end
+    end.
+
+%% Maps a `rt_b_*_vec_make` constructor routine to its vector family subtag, or nil.
+xa_vlin_sv_make_subtag(Rtn) ->
+    case (Rtn =:= "rt_b_f64_vec_make") of
+        true -> 56;
+        false -> case (Rtn =:= "rt_b_i64_vec_make") of
+            true -> 136;
+            false -> case (Rtn =:= "rt_b_f32_vec_make") of
+                true -> 88;
+                false -> case (Rtn =:= "rt_b_i32_vec_make") of
+                    true -> 184;
+                    false -> case (Rtn =:= "rt_b_u8_vec_make") of
+                        true -> 248;
+                        false -> case (Rtn =:= "rt_b_vec_make") of
+                            true -> 104;
+                            false -> nil
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Maps a `rt_{b,fbip}_*_vec_set` updater routine to its vector family subtag, or nil.
+xa_vlin_sv_set_subtag(Rtn) ->
+    case ((Rtn =:= "rt_b_f64_vec_set") orelse (Rtn =:= "rt_fbip_f64_vec_set")) of
+        true -> 56;
+        false -> case ((Rtn =:= "rt_b_i64_vec_set") orelse (Rtn =:= "rt_fbip_i64_vec_set")) of
+            true -> 136;
+            false -> case ((Rtn =:= "rt_b_f32_vec_set") orelse (Rtn =:= "rt_fbip_f32_vec_set")) of
+                true -> 88;
+                false -> case ((Rtn =:= "rt_b_i32_vec_set") orelse (Rtn =:= "rt_fbip_i32_vec_set")) of
+                    true -> 184;
+                    false -> case ((Rtn =:= "rt_b_u8_vec_set") orelse
+                        (Rtn =:= "rt_fbip_u8_vec_set") orelse
+                        (Rtn =:= "rt_b_u8_vec_set_u16") orelse
+                        (Rtn =:= "rt_fbip_u8_vec_set_u16") orelse
+                        (Rtn =:= "rt_b_u8_vec_set_u32") orelse
+                        (Rtn =:= "rt_fbip_u8_vec_set_u32") orelse
+                        (Rtn =:= "rt_b_u8_vec_set_u56") orelse
+                        (Rtn =:= "rt_fbip_u8_vec_set_u56") orelse
+                        (Rtn =:= "rt_b_u8_vec_copy") orelse
+                        (Rtn =:= "rt_fbip_u8_vec_copy") orelse
+                        (Rtn =:= "rt_b_u8_vec_fill") orelse
+                        (Rtn =:= "rt_fbip_u8_vec_fill")) of
+                        true -> 248;
+                        false -> case ((Rtn =:= "rt_b_vec_set") orelse (Rtn =:= "rt_fbip_vec_set")) of
+                            true -> 104;
+                            false -> nil
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Returns the lowering state's known-shape map (FBIP slot 2), or nil when absent.
+xa_vlin_sv_km(St) ->
+    xa_air_l_nth_or_nil(xa_air_l_st_fbip(St), 2).
+
+%% True when lowering runs under `--no-typecheck`, disabling the small-vector fast path completely.
+xa_vlin_sv_notc_p(St) ->
+    Km = xa_vlin_sv_km(St),
+    case (not (Km =:= nil orelse Km =:= [])) of true -> xa_sb_has_p(" ?notc", Km); false -> nil end.
+
+%% Builds the known-shape map key storing an SSA value's proven `(subtag . len)` pair.
+xa_vlin_sv_vs_key(V) ->
+    (V ++ " vs").
+
+%% Builds the known-shape map key storing an SSA value's proven constant fixnum value.
+xa_vlin_sv_ci_key(V) ->
+    (V ++ " ci").
+
+%% Stores a key-value entry into the lowering state's known-shape map (FBIP slot 2).
+xa_vlin_sv_put_km(K, Val, St) ->
+    Km = xa_vlin_sv_km(St),
+    xa_air_l_st_set_fbip_at(
+        St,
+        2,
+        xa_sb_put(
+            K,
+            Val,
+            case (Km =:= nil orelse Km =:= []) of
+                true -> #{};
+                false -> Km
+            end
+        )
+    ).
+
+%% Looks up the first dominating `(subtag . len)` proof of SSA value `v` in `ps`, returning `(pair-or-nil . st)`.
+xa_vlin_sv_find_vs_loop(Ps, St) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> al_cons(nil, St);
+        false ->
+            P = al_car(Ps),
+            Dom = al_nth(2, P),
+            case (Dom =:= nil orelse Dom =:= []) of
+                true -> al_cons(al_cons(al_nth(0, P), al_nth(1, P)), St);
+                false ->
+                    Dr = xa_air_opt_kb_sp_dom_p(nil, Dom, St),
+                    case al_truthy(al_car(Dr)) of
+                        true -> al_cons(al_cons(al_nth(0, P), al_nth(1, P)), al_cdr(Dr));
+                        false -> xa_vlin_sv_find_vs_loop(al_cdr(Ps), al_cdr(Dr))
+                    end
+            end
+    end.
+
+%% Looks up the proven `(subtag . len)` pair of SSA value `v`, or nil under `--no-typecheck` or when unproven.
+xa_vlin_sv_get_vs(V, St) ->
+    case ((not is_list(V)) orelse al_truthy(xa_vlin_sv_notc_p(St))) of
+        true -> nil;
+        false ->
+            Km = xa_vlin_sv_km(St),
+            Hit = case (Km =:= nil orelse Km =:= []) of
+                true -> nil;
+                false -> xa_sb_get_val(xa_vlin_sv_vs_key(V), Km)
+            end,
+            case (not (is_list(Hit) andalso Hit =/= [])) of
+                true -> nil;
+                false -> case is_number(al_car(Hit)) of
+                    true -> case is_number(al_cdr(Hit)) of
+                        true -> Hit;
+                        false -> nil
+                    end;
+                    false -> al_car(xa_vlin_sv_find_vs_loop(Hit, St))
+                end
+            end
+    end.
+
+%% Records a proven `(subtag . len)` pair for SSA value `v` (globally when `dom` is nil, else dominated by block `dom`).
+xa_vlin_sv_put_vs_dom(V, Sub, N, Dom, St) ->
+    case ((not is_list(V)) orelse
+        (not is_number(Sub)) orelse
+        (not is_number(N)) orelse
+        is_float(N) orelse
+        (N < 0) orelse
+        (N > xa_vlin_sv_max_len(Sub)) orelse
+        al_truthy(xa_vlin_sv_notc_p(St))) of
+        true -> St;
+        false -> case (Dom =:= nil orelse Dom =:= []) of
+            true -> xa_vlin_sv_put_km(xa_vlin_sv_vs_key(V), al_cons(Sub, N), St);
+            false -> Km = xa_vlin_sv_km(St),
+            K = xa_vlin_sv_vs_key(V),
+            Old = case (Km =:= nil orelse Km =:= []) of
+                true -> nil;
+                false -> xa_sb_get_val(K, Km)
+            end,
+            Ent = [Sub, N, Dom],
+            case ((is_list(Old) andalso Old =/= []) andalso is_number(al_car(Old))) of
+                true -> St;
+                false -> xa_vlin_sv_put_km(K, al_cons(Ent, xa_air_opt_kb_sp_take(Old, 7, nil)), St)
+            end
+        end
+    end.
+
+%% Records a globally proven `(subtag . len)` pair for SSA value `v` when typechecking is active.
+xa_vlin_sv_put_vs(V, Sub, N, St) ->
+    xa_vlin_sv_put_vs_dom(V, Sub, N, nil, St).
+
+%% Records a constant fixnum value for SSA value `v` when typechecking is active.
+xa_vlin_sv_put_ci(V, N, St) ->
+    case ((not is_list(V)) orelse
+        (not is_number(N)) orelse
+        is_float(N) orelse
+        al_truthy(xa_vlin_sv_notc_p(St))) of
+        true -> St;
+        false -> xa_vlin_sv_put_km(xa_vlin_sv_ci_key(V), N, St)
+    end.
+
+%% Looks up the constant fixnum value recorded for SSA value `v`, or nil when unknown or under `--no-typecheck`.
+xa_vlin_sv_get_ci(V, St) ->
+    case ((not is_list(V)) orelse al_truthy(xa_vlin_sv_notc_p(St))) of
+        true -> nil;
+        false ->
+            Km = xa_vlin_sv_km(St),
+            Hit = case (Km =:= nil orelse Km =:= []) of
+                true -> nil;
+                false -> xa_sb_get_val(xa_vlin_sv_ci_key(V), Km)
+            end,
+            case (is_number(Hit) andalso (not is_float(Hit))) of
+                true -> Hit;
+                false -> nil
+            end
+    end.
+
+%% Copies any globally proven `(sub . N)` vector-shape fact from SSA value `v` to its refinement `nv`.
+xa_vlin_sv_copy_vs(V, Nv, St) ->
+    Km = xa_vlin_sv_km(St),
+    case ((Km =:= nil orelse Km =:= []) orelse (not is_list(V)) orelse (not is_list(Nv))) of
+        true -> St;
+        false ->
+            Vs = xa_sb_get_val(xa_vlin_sv_vs_key(V), Km),
+            case ((is_list(Vs) andalso Vs =/= []) andalso is_number(al_car(Vs))) of
+                true -> xa_air_l_st_set_fbip_at(St, 2, xa_sb_put(xa_vlin_sv_vs_key(Nv), Vs, Km));
+                false -> St
+            end
+    end.
+
+%% Marks every definition in `defs` with a `'notc` kst sentinel so `--no-typecheck` propagates into every worker.
+xa_vlin_sv_mark_notc_defs(Defs, Acc) ->
+    case (Defs =:= nil orelse Defs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            D = al_car(Defs),
+            D12 = xa_air_l_cw_first_n(D, 12, nil),
+            Nd = xa_append_fast(
+                xa_air_l_cw_first_n(D12, 10, nil),
+                xa_air_l_cw_append_kst(xa_air_l_def_tail(D12, 10), [[" ?notc", notc, true]])
+            ),
+            xa_vlin_sv_mark_notc_defs(al_cdr(Defs), al_cons(xa_dws_def_keep(D, Nd), Acc))
+    end.
+
+%% Strips closed-world metadata from `defs` and attaches the `'notc` sentinel when `--no-typecheck` is set.
+xa_vlin_sv_strip_defs(Defs, Cmod) ->
+    Ds = xa_air_l_cw_strip_defs(Defs, nil),
+    case al_truthy(xa_cmod_no_typecheck_p(Cmod)) of
+        true -> xa_vlin_sv_mark_notc_defs(Ds, nil);
+        false -> Ds
+    end.
+
+%% Adds a `'vs` kst entry for a CW-dropped length-indexed typed vector parameter `(S tvec kind N)`.
+xa_vlin_sv_cw_dropped_vs(Pn, G, Ok, Acc) ->
+    case (al_truthy(Ok) andalso
+        is_list(Pn) andalso
+        al_truthy(xa_air_l_cw_st_p(G)) andalso
+        (al_car(G) =:= s) andalso
+        (al_nth(1, G) =:= tvec) andalso
+        is_number(al_nth(3, G))) of
+        true ->
+            Sub = xa_vlin_sv_kind_subtag(al_nth(2, G)),
+            case is_number(Sub) of
+                true -> al_cons([Pn, vs, al_cons(Sub, al_nth(3, G))], Acc);
+                false -> Acc
+            end;
+        false -> Acc
+    end.
+
+%% Resolves a predicate head symbol to the exact vector subtag it enforces (never `vecp`, which accepts raw structs).
+xa_vlin_sv_pred_head_subtag(Hd, Env, FnSigs) ->
+    case (not is_atom(Hd)) of
+        true -> nil;
+        false ->
+            Raw = al_str(Hd),
+            IsAlias = xa_bi_alias_p(Raw),
+            Bn = case al_truthy(IsAlias) of
+                true -> xa_bi_name(Raw);
+                false -> Raw
+            end,
+            case (Raw =:= "__xa_plain_vec_p") of
+                true -> 104;
+                false -> case ((not al_truthy(IsAlias)) andalso (not al_truthy(xa_air_l_kw_free_p(Raw, Env, FnSigs)))) of
+                    true -> nil;
+                    false -> case (Bn =:= "f64-vecp") of
+                        true -> 56;
+                        false -> case (Bn =:= "i64-vecp") of
+                            true -> 136;
+                            false -> case (Bn =:= "f32-vecp") of
+                                true -> 88;
+                                false -> case (Bn =:= "i32-vecp") of
+                                    true -> 184;
+                                    false -> case (Bn =:= "u8-vecp") of
+                                        true -> 248;
+                                        false -> nil
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% True when `e` is a call reading the exact element count of symbol `p` for vector family `sub`.
+xa_vlin_sv_len_call_p(E, P, Sub, Env, FnSigs) ->
+    case (is_list(E) andalso E =/= []) of
+        true ->
+            case al_truthy(xa_air_proper_list_p(E)) of
+                true ->
+                    case (xa_list_len(E) =:= 2) of
+                        true ->
+                            case is_atom(al_car(E)) of
+                                true ->
+                                    case (al_nth(1, E) =:= P) of
+                                        true ->
+                                            begin
+                                                Raw = al_str(al_car(E)),
+                                                IsAlias = xa_bi_alias_p(Raw),
+                                                Bn = case al_truthy(IsAlias) of
+                                                    true -> xa_bi_name(Raw);
+                                                    false -> Raw
+                                                end,
+                                                Ks = xa_vlin_sv_subtag_kind(Sub),
+                                                case (al_truthy(IsAlias) orelse al_truthy(xa_air_l_kw_free_p(Raw, Env, FnSigs))) of
+                                                    true ->
+                                                        ((Bn =:= "len") orelse (is_list(Ks) andalso (Bn =:= (Ks ++ "-len"))));
+                                                    false -> nil
+                                                end
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Extracts constant non-negative length `N` from `(fx= (len p) N)` or `(= (len p) N)` (either operand order).
+xa_vlin_sv_len_eq_n(E, P, Sub, Env, FnSigs) ->
+    case (not ((is_list(E) andalso E =/= []) andalso
+        al_truthy(xa_air_proper_list_p(E)) andalso
+        (xa_list_len(E) =:= 3) andalso
+        is_atom(al_car(E)))) of
+        true -> nil;
+        false ->
+            Raw = al_str(al_car(E)),
+            IsAlias = xa_bi_alias_p(Raw),
+            Bn = case al_truthy(IsAlias) of
+                true -> xa_bi_name(Raw);
+                false -> Raw
+            end,
+            A1 = al_nth(1, E),
+            A2 = al_nth(2, E),
+            case ((al_truthy(IsAlias) orelse al_truthy(xa_air_l_kw_free_p(Raw, Env, FnSigs))) andalso
+                ((Bn =:= "fx=") orelse (Bn =:= "="))) of
+                true ->
+                    case (al_truthy(xa_vlin_sv_len_call_p(A1, P, Sub, Env, FnSigs)) andalso
+                        is_number(A2) andalso
+                        (not is_float(A2)) andalso
+                        (A2 >= 0) andalso
+                        (A2 =< xa_vlin_sv_max_len(Sub))) of
+                        true -> A2;
+                        false -> case (al_truthy(xa_vlin_sv_len_call_p(A2, P, Sub, Env, FnSigs)) andalso
+                            is_number(A1) andalso
+                            (not is_float(A1)) andalso
+                            (A1 >= 0) andalso
+                            (A1 =< xa_vlin_sv_max_len(Sub))) of
+                            true -> A1;
+                            false -> nil
+                        end
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Recognizes an `if` test `(and (PRED p) (fx= (len p) N))` on an immutable local `p`, returning `(pname sub N)` or nil.
+xa_vlin_sv_if_guard(Tst, Env, FnSigs, St) ->
+    case (al_truthy(xa_vlin_sv_notc_p(St)) orelse
+        (not ((is_list(Tst) andalso Tst =/= []) andalso
+            al_truthy(xa_air_proper_list_p(Tst)) andalso
+            (xa_list_len(Tst) =:= 3) andalso
+            is_atom(al_car(Tst)) andalso
+            (al_str(al_car(Tst)) =:= "and") andalso
+            al_truthy(xa_air_l_kw_free_p("and", Env, FnSigs))))) of
+        true -> nil;
+        false ->
+            G1 = al_nth(1, Tst),
+            G2 = al_nth(2, Tst),
+            case (not ((is_list(G1) andalso G1 =/= []) andalso
+                al_truthy(xa_air_proper_list_p(G1)) andalso
+                (xa_list_len(G1) =:= 2) andalso
+                is_atom(al_nth(1, G1)) andalso
+                (not al_null(al_nth(1, G1))) andalso
+                (not (al_nth(1, G1) =:= true)))) of
+                true -> nil;
+                false ->
+                    P = al_nth(1, G1),
+                    Pn = al_str(P),
+                    Vh = xa_sb_get_val(Pn, Env),
+                    Sub = case is_list(Vh) of
+                        true -> xa_vlin_sv_pred_head_subtag(al_car(G1), Env, FnSigs);
+                        false -> nil
+                    end,
+                    N = case is_number(Sub) of
+                        true -> xa_vlin_sv_len_eq_n(G2, P, Sub, Env, FnSigs);
+                        false -> nil
+                    end,
+                    case is_number(N) of
+                        true -> [Pn, Sub, N];
+                        false -> nil
+                    end
+            end
+    end.
+
+%% Installs a block-dominated `(sub . N)` proof at the entry of an `if` true branch without emitting extra IR.
+xa_vlin_sv_apply_if_guard(Vg, Env, St) ->
+    B = xa_air_l_st_bname(St),
+    case ((Vg =:= nil orelse Vg =:= []) orelse (not is_list(B)) orelse al_truthy(xa_vlin_sv_notc_p(St))) of
+        true -> al_cons(Env, St);
+        false ->
+            CurV = xa_sb_get_val(al_nth(0, Vg), Env),
+            case (not is_list(CurV)) of
+                true -> al_cons(Env, St);
+                false -> al_cons(Env, xa_vlin_sv_put_vs_dom(CurV, al_nth(1, Vg), al_nth(2, Vg), B, St))
+            end
+    end.
+
+%% Notes a proven vector shape from a direct callee's single return-guard descriptor `(tvec kind N)` or `(tup N)`.
+xa_vlin_sv_note_retguard(V, Rg0, St) ->
+    case ((not is_list(V)) orelse
+        (not (is_list(Rg0) andalso Rg0 =/= [])) orelse
+        al_truthy(xa_vlin_sv_notc_p(St))) of
+        true -> St;
+        false -> case ((al_car(Rg0) =:= tvec) andalso is_number(al_nth(2, Rg0))) of
+            true -> xa_vlin_sv_put_vs(V, xa_vlin_sv_kind_subtag(al_nth(1, Rg0)), al_nth(2, Rg0), St);
+            false -> case ((al_car(Rg0) =:= tup) andalso is_number(al_nth(1, Rg0))) of
+                true -> xa_vlin_sv_put_vs(V, 104, al_nth(1, Rg0), St);
+                false -> St
+            end
+        end
+    end.
+
+%% Notes proven vector shapes produced by `rt_b_*_vec_make` (constant length) and `rt_{b,fbip}_*_vec_set` (preserved).
+xa_vlin_sv_note_rt_res(RtName, Vnames, ResV, St) ->
+    Rlen = case is_list(RtName) of
+        true -> al_len(RtName);
+        false -> 0
+    end,
+    case ((Rlen < 12) orelse
+        (not is_list(ResV)) orelse
+        al_truthy(xa_vlin_sv_notc_p(St)) orelse
+        (Vnames =:= nil orelse Vnames =:= []) orelse
+        (not (al_truthy(string_eq_at(RtName, al_wrap((Rlen - 9)), "_vec_make")) orelse
+            al_truthy(string_eq_at(RtName, al_wrap((Rlen - 8)), "_vec_set"))))) of
+        true -> St;
+        false ->
+            Msub = xa_vlin_sv_make_subtag(RtName),
+            case is_number(Msub) of
+                true ->
+                    N = xa_vlin_sv_get_ci(al_car(Vnames), St),
+                    case (is_number(N) andalso (N >= 0) andalso (N =< xa_vlin_sv_max_len(Msub))) of
+                        true -> xa_vlin_sv_put_vs(ResV, Msub, N, St);
+                        false -> St
+                    end;
+                false ->
+                    Ssub = xa_vlin_sv_set_subtag(RtName),
+                    case is_number(Ssub) of
+                        true ->
+                            Sv = xa_vlin_sv_get_vs(al_car(Vnames), St),
+                            case ((is_list(Sv) andalso Sv =/= []) andalso (al_car(Sv) =:= Ssub)) of
+                                true -> xa_vlin_sv_put_vs(ResV, Ssub, al_cdr(Sv), St);
+                                false -> St
+                            end;
+                        false -> St
+                    end
+            end
+    end.
+
+%% Loads boxed `val` elements `[idx, end)` from plain vector SSA `src`, prepending them in reverse onto `acc`.
+xa_vlin_sv_load_val_elems(Src, Idx, End, Acc, St) ->
+    case (Idx >= End) of
+        true -> al_cons(Acc, St);
+        false ->
+            R = xa_air_l_emit1(
+                "ve",
+                "val",
+                "l.load",
+                [['imm-type', "val"], [var, Src], ['imm-i', al_wrap((11 + al_wrap((8 * Idx))))]],
+                St
+            ),
+            xa_vlin_sv_load_val_elems(Src, al_wrap((Idx + 1)), End, al_cons([var, al_car(R)], Acc), al_cdr(R))
+    end.
+
+%% Loads boxed `val` elements across `(src lo hi)` segments and constructs a fresh plain vector via `h.vec.new`.
+xa_vlin_sv_emit_boxed_segs(Out, Segs, Acc, St) ->
+    case (Segs =:= nil orelse Segs =:= []) of
+        true ->
+            R = xa_air_l_emit1("vn", "val", "h.vec.new", lists:reverse(Acc), St),
+            al_cons(al_car(R), xa_vlin_sv_put_vs(al_car(R), 104, Out, al_cdr(R)));
+        false ->
+            Seg = al_car(Segs),
+            Lr = xa_vlin_sv_load_val_elems(al_nth(0, Seg), al_nth(1, Seg), al_nth(2, Seg), Acc, St),
+            xa_vlin_sv_emit_boxed_segs(Out, al_cdr(Segs), al_car(Lr), al_cdr(Lr))
+    end.
+
+%% Copies `nbytes` from tagged vector `src` at `src-off` to untagged alloc `p` at `dst-off` using 8/4/1-byte moves.
+xa_vlin_sv_copy_bytes(P, DstOff, Src, SrcOff, Nbytes, St) ->
+    case (Nbytes =< 0) of
+        true -> St;
+        false -> case (Nbytes >= 8) of
+            true -> Lr = xa_air_l_emit1("vw", "i64", "l.load", [['imm-type', "i64"], [var, Src], ['imm-i', SrcOff]], St),
+            St1 = xa_air_l_emit_0(
+                "l.store",
+                [['imm-type', "i64"], [var, P], ['imm-i', DstOff], [var, al_car(Lr)]],
+                al_cdr(Lr)
+            ),
+            xa_vlin_sv_copy_bytes(
+                P,
+                al_wrap((DstOff + 8)),
+                Src,
+                al_wrap((SrcOff + 8)),
+                al_wrap((Nbytes - 8)),
+                St1
+            );
+            false -> case (Nbytes >= 4) of
+                true -> Lr_1 = xa_air_l_emit1("vd", "i32", "l.load", [['imm-type', "i32"], [var, Src], ['imm-i', SrcOff]], St),
+                St1_1 = xa_air_l_emit_0(
+                    "l.store",
+                    [['imm-type', "i32"], [var, P], ['imm-i', DstOff], [var, al_car(Lr_1)]],
+                    al_cdr(Lr_1)
+                ),
+                xa_vlin_sv_copy_bytes(
+                    P,
+                    al_wrap((DstOff + 4)),
+                    Src,
+                    al_wrap((SrcOff + 4)),
+                    al_wrap((Nbytes - 4)),
+                    St1_1
+                );
+                false -> Lr_2 = xa_air_l_emit1("vb", "i8", "l.load", [['imm-type', "i8"], [var, Src], ['imm-i', SrcOff]], St),
+                St1_2 = xa_air_l_emit_0(
+                    "l.store",
+                    [['imm-type', "i8"], [var, P], ['imm-i', DstOff], [var, al_car(Lr_2)]],
+                    al_cdr(Lr_2)
+                ),
+                xa_vlin_sv_copy_bytes(
+                    P,
+                    al_wrap((DstOff + 1)),
+                    Src,
+                    al_wrap((SrcOff + 1)),
+                    al_wrap((Nbytes - 1)),
+                    St1_2
+                )
+            end
+        end
+    end.
+
+%% Copies packed `(src byte-off nbytes)` segments sequentially into untagged alloc `p` starting at `dst-off`.
+xa_vlin_sv_copy_segs(P, DstOff, Segs, St) ->
+    case (Segs =:= nil orelse Segs =:= []) of
+        true -> St;
+        false ->
+            Seg = al_car(Segs),
+            Nb = al_nth(2, Seg),
+            St1 = xa_vlin_sv_copy_bytes(P, DstOff, al_nth(0, Seg), al_nth(1, Seg), Nb, St),
+            xa_vlin_sv_copy_segs(P, al_wrap((DstOff + Nb)), al_cdr(Segs), St1)
+    end.
+
+%% Allocates a packed vector of `(sub . out)`, zeros any trailing padding word, copies `segs`, and tags with `(kind K)`.
+xa_vlin_sv_emit_packed_segs(Sub, Out, Segs, St) ->
+    Stride = xa_vlin_sv_subtag_stride(Sub),
+    KindStr = xa_vlin_sv_subtag_kind(Sub),
+    Rawb = al_wrap((16 + al_wrap((Out * Stride)))),
+    Totb = (al_wrap((Rawb + 7)) band -8),
+    Hdr = al_wrap((al_wrap((Totb * 256)) + Sub)),
+    Pr = xa_air_l_emit1("vp", "ptr", "l.alloc", [['imm-i', Totb], ['imm-i', Hdr]], St),
+    P = al_car(Pr),
+    St1 = xa_air_l_emit_0(
+        "l.store",
+        [['imm-type', "i64"], [var, P], ['imm-i', 8], ['imm-i', Out]],
+        al_cdr(Pr)
+    ),
+    St2 = case (Rawb < Totb) of
+        true ->
+            xa_air_l_emit_0(
+                "l.store",
+                [['imm-type', "i64"], [var, P], ['imm-i', al_wrap((Totb - 8))], ['imm-i', 0]],
+                St1
+            );
+        false -> St1
+    end,
+    St3 = xa_vlin_sv_copy_segs(P, 16, Segs, St2),
+    Tr = xa_air_l_emit1_facts("vr", "val", "l.tag", [[var, P], ['imm-i', 5]], [["kind", KindStr]], St3),
+    al_cons(al_car(Tr), xa_vlin_sv_put_vs(al_car(Tr), Sub, Out, al_cdr(Tr))).
+
+%% Emits a small constant-length slice `[lo, hi)` of proven vector `(v, sub, n)` when within the inline cap, else nil.
+xa_vlin_sv_try_slice(V, Sub, N, Lo, Hi, St) ->
+    Out = case (is_number(Lo) andalso is_number(Hi)) of
+        true -> (Hi - Lo);
+        false -> -1
+    end,
+    Cap = case (Sub =:= 104) of
+        true -> 12;
+        false -> 16
+    end,
+    case (is_number(Lo) andalso
+        is_number(Hi) andalso
+        (Lo >= 0) andalso
+        (Lo =< Hi) andalso
+        (Hi =< N) andalso
+        (Out >= 0) andalso
+        (Out =< Cap)) of
+        true ->
+            case (Sub =:= 104) of
+                true -> xa_vlin_sv_emit_boxed_segs(Out, [[V, Lo, Hi]], nil, St);
+                false ->
+                    Stride = xa_vlin_sv_subtag_stride(Sub),
+                    xa_vlin_sv_emit_packed_segs(
+                        Sub,
+                        Out,
+                        [[V, al_wrap((11 + al_wrap((Lo * Stride)))), al_wrap((Out * Stride))]],
+                        St
+                    )
+            end;
+        false -> nil
+    end.
+
+%% Attempts inline AIR-H lowering for small constant-length `vec-append`, `vec-sub`, `vec-take`, `vec-drop`, `vec-tail`.
+xa_vlin_sv_try_call_rt(RtName, Vnames, St) ->
+    case (al_truthy(xa_vlin_sv_notc_p(St)) orelse (Vnames =:= nil orelse Vnames =:= [])) of
+        true -> nil;
+        false -> case ((RtName =:= "rt_b_vecx_append") andalso (xa_list_len(Vnames) =:= 2)) of
+            true -> Va = al_nth(0, Vnames),
+            Vb = al_nth(1, Vnames),
+            Sa = xa_vlin_sv_get_vs(Va, St),
+            Sb = xa_vlin_sv_get_vs(Vb, St),
+            case ((is_list(Sa) andalso Sa =/= []) andalso
+                (is_list(Sb) andalso Sb =/= []) andalso
+                (al_car(Sa) =:= al_car(Sb)) andalso
+                (al_wrap((al_cdr(Sa) + al_cdr(Sb))) =< 12)) of
+                true ->
+                    Sub = al_car(Sa),
+                    M = al_cdr(Sa),
+                    N = al_cdr(Sb),
+                    Out = al_wrap((M + N)),
+                    case (Sub =:= 104) of
+                        true -> xa_vlin_sv_emit_boxed_segs(Out, [[Va, 0, M], [Vb, 0, N]], nil, St);
+                        false ->
+                            Stride = xa_vlin_sv_subtag_stride(Sub),
+                            xa_vlin_sv_emit_packed_segs(
+                                Sub,
+                                Out,
+                                [[Va, 11, al_wrap((M * Stride))], [Vb, 11, al_wrap((N * Stride))]],
+                                St
+                            )
+                    end;
+                false -> nil
+            end;
+            false -> case ((RtName =:= "rt_b_vecx_sub") andalso (xa_list_len(Vnames) =:= 3)) of
+                true -> Sv = xa_vlin_sv_get_vs(al_nth(0, Vnames), St),
+                case (is_list(Sv) andalso Sv =/= []) of
+                    true ->
+                        xa_vlin_sv_try_slice(
+                            al_nth(0, Vnames),
+                            al_car(Sv),
+                            al_cdr(Sv),
+                            xa_vlin_sv_get_ci(al_nth(1, Vnames), St),
+                            xa_vlin_sv_get_ci(al_nth(2, Vnames), St),
+                            St
+                        );
+                    false -> nil
+                end;
+                false -> case ((RtName =:= "rt_b_vecx_take") andalso (xa_list_len(Vnames) =:= 2)) of
+                    true -> Sv_1 = xa_vlin_sv_get_vs(al_nth(0, Vnames), St),
+                    case (is_list(Sv_1) andalso Sv_1 =/= []) of
+                        true ->
+                            xa_vlin_sv_try_slice(
+                                al_nth(0, Vnames),
+                                al_car(Sv_1),
+                                al_cdr(Sv_1),
+                                0,
+                                xa_vlin_sv_get_ci(al_nth(1, Vnames), St),
+                                St
+                            );
+                        false -> nil
+                    end;
+                    false -> case ((RtName =:= "rt_b_vecx_drop") andalso (xa_list_len(Vnames) =:= 2)) of
+                        true -> Sv_2 = xa_vlin_sv_get_vs(al_nth(0, Vnames), St),
+                        case (is_list(Sv_2) andalso Sv_2 =/= []) of
+                            true ->
+                                xa_vlin_sv_try_slice(
+                                    al_nth(0, Vnames),
+                                    al_car(Sv_2),
+                                    al_cdr(Sv_2),
+                                    xa_vlin_sv_get_ci(al_nth(1, Vnames), St),
+                                    al_cdr(Sv_2),
+                                    St
+                                );
+                            false -> nil
+                        end;
+                        false -> case ((RtName =:= "rt_b_vecx_tail") andalso (xa_list_len(Vnames) =:= 1)) of
+                            true -> Sv_3 = xa_vlin_sv_get_vs(al_nth(0, Vnames), St),
+                            case (is_list(Sv_3) andalso Sv_3 =/= []) of
+                                true -> xa_vlin_sv_try_slice(al_nth(0, Vnames), al_car(Sv_3), al_cdr(Sv_3), 1, al_cdr(Sv_3), St);
+                                false -> nil
+                            end;
+                            false -> nil
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Builds a closed-world frame `'vop` for constant-length vector append/slice builtins, or nil for other builtins.
+xa_vlin_sv_cw_frame(Bn, Args, Argc) ->
+    case ((Bn =:= "vec-append") andalso (Argc =:= 2)) of
+        true -> [vop, append, 0, 0, 2];
+        false -> case ((Bn =:= "vec-tail") andalso (Argc =:= 1)) of
+            true -> [vop, tail, 1, 0, 1];
+            false -> case ((Bn =:= "vec-sub") andalso
+                (Argc =:= 3) andalso
+                is_number(al_nth(1, Args)) andalso
+                (not is_float(al_nth(1, Args))) andalso
+                is_number(al_nth(2, Args)) andalso
+                (not is_float(al_nth(2, Args)))) of
+                true -> [vop, sub, al_nth(1, Args), al_nth(2, Args), 3];
+                false -> case ((Bn =:= "vec-take") andalso
+                    (Argc =:= 2) andalso
+                    is_number(al_nth(1, Args)) andalso
+                    (not is_float(al_nth(1, Args)))) of
+                    true -> [vop, take, 0, al_nth(1, Args), 2];
+                    false -> case ((Bn =:= "vec-drop") andalso
+                        (Argc =:= 2) andalso
+                        is_number(al_nth(1, Args)) andalso
+                        (not is_float(al_nth(1, Args)))) of
+                        true -> [vop, drop, al_nth(1, Args), 0, 2];
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end.
+
+%% Extracts `(air-kind . N)` from a closed-world fixed-length vector kind `(S tvec k N)` or plain-vec kind, else nil.
+xa_vlin_sv_cw_vec_shape(K) ->
+    case (al_truthy(xa_air_l_cw_st_p(K)) andalso
+        (al_car(K) =:= s) andalso
+        (al_nth(1, K) =:= tvec) andalso
+        is_number(al_nth(3, K))) of
+        true -> al_cons(al_nth(2, K), al_nth(3, K));
+        false -> Pl = xa_air_l_cw_st_plain_len(K),
+        case is_number(Pl) of
+            true -> al_cons("vec", Pl);
+            false -> nil
+        end
+    end.
+
+%% Builds a closed-world fixed-length vector kind `(S tvec k N)` or `(S tup N)` for valid length `n`, else `'none`.
+xa_vlin_sv_cw_mk_kind(K, N) ->
+    Sub = xa_vlin_sv_kind_subtag(K),
+    case ((Sub =:= nil orelse Sub =:= []) orelse (N < 0) orelse (N > xa_vlin_sv_max_len(Sub))) of
+        true -> none;
+        false -> case (K =:= "vec") of
+            true -> [s, tup, N];
+            false -> [s, tvec, K, N]
+        end
+    end.
+
+%% Evaluates a `'vop` closed-world frame over kind stack `vs`, preserving exact `(S tvec k N)`/`(S tup N)` shapes.
+xa_vlin_sv_cw_step(Fr, Vs, Ctx) ->
+    Op = al_nth(1, Fr),
+    A = al_nth(2, Fr),
+    B = al_nth(3, Fr),
+    Pr = xa_air_l_cw_take(Vs, al_nth(4, Fr), nil),
+    Ks = xa_air_l_cw_k1_all(al_car(Pr), nil),
+    K0 = al_car(Ks),
+    S0 = xa_vlin_sv_cw_vec_shape(K0),
+    Res = case (K0 =:= bot) of
+        true -> bot;
+        false -> case (S0 =:= nil orelse S0 =:= []) of
+            true -> none;
+            false -> case (Op =:= append) of
+                true -> S1 = xa_vlin_sv_cw_vec_shape(al_nth(1, Ks)),
+                case ((is_list(S1) andalso S1 =/= []) andalso (al_car(S0) =:= al_car(S1))) of
+                    true -> xa_vlin_sv_cw_mk_kind(al_car(S0), (al_cdr(S0) + al_cdr(S1)));
+                    false -> none
+                end;
+                false -> case (Op =:= sub) of
+                    true -> case ((A >= 0) andalso (A =< B) andalso (B =< al_cdr(S0))) of
+                        true -> xa_vlin_sv_cw_mk_kind(al_car(S0), (B - A));
+                        false -> none
+                    end;
+                    false -> case (Op =:= take) of
+                        true -> case ((B >= 0) andalso (B =< al_cdr(S0))) of
+                            true -> xa_vlin_sv_cw_mk_kind(al_car(S0), B);
+                            false -> none
+                        end;
+                        false -> case ((Op =:= drop) orelse (Op =:= tail)) of
+                            true -> case ((A >= 0) andalso (A =< al_cdr(S0))) of
+                                true -> xa_vlin_sv_cw_mk_kind(al_car(S0), (al_cdr(S0) - A));
+                                false -> none
+                            end;
+                            false -> none
+                        end
+                    end
+                end
+            end
+        end
+    end,
+    al_cons(al_cons(Res, al_cdr(Pr)), Ctx).
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
+
+al_wrap(X) when is_integer(X) ->
+    ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);

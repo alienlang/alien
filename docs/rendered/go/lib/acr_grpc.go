@@ -852,16 +852,16 @@ type GsReadNext struct{}
 
 func (GsReadNext) isGsReadAck() {}
 
-// Incremental client-stream/bidi input buffer, O(1) FIFO message queue, and pull waiter state for one stream.
+// Incremental segmented input, O(1) FIFO message queue, and pull waiter state for one stream.
 type GsInState struct {
 	Active bool
-	Buf string
+	Buf gs.Grpcinput
 	Msgs gs.Msgqueue
 	Err *struct{ Head int64; Tail string }
 	Waiter *struct{ Head AlPid[GsAck]; Tail int64 }
 }
 
-func makeGsinstate(active bool, buf string, msgs gs.Msgqueue, err *struct{ Head int64; Tail string }, waiter *struct{ Head AlPid[GsAck]; Tail int64 }) GsInState {
+func makeGsinstate(active bool, buf gs.Grpcinput, msgs gs.Msgqueue, err *struct{ Head int64; Tail string }, waiter *struct{ Head AlPid[GsAck]; Tail int64 }) GsInState {
 	return GsInState{Active: active, Buf: buf, Msgs: msgs, Err: err, Waiter: waiter}
 }
 
@@ -943,12 +943,13 @@ type GsConn struct {
 	ProgressAt int64
 	Activity int64
 	RxProgress int64
+	BufBytes int64
 	Watchers map[AlPid[GsWatchMsg]]int64
 	Idle []AlPid[GsWatchMsg]
 }
 
-func makeGsconn(tr h2.H2transport, dec h2.Hpackctx, enc h2.Hpackctx, streams map[int64]GsStream, lastSid int64, contSid int64, contChunks []string, contEs bool, connRecvWin int64, connUnacked int64, connSendWin int64, peerInitWin int64, peerMaxFrame int64, gotSettings bool, goawayIn bool, wbuf []string, wbytes int64, routesDispatch GsDisp, routesPaths map[string]int64, opts GrpcServerOpts, peerCert string, prefaceUntil int64, contAt int64, progressAt int64, activity int64, rxProgress int64, watchers map[AlPid[GsWatchMsg]]int64, idle []AlPid[GsWatchMsg]) GsConn {
-	return GsConn{Tr: tr, Dec: dec, Enc: enc, Streams: streams, LastSid: lastSid, ContSid: contSid, ContChunks: contChunks, ContEs: contEs, ConnRecvWin: connRecvWin, ConnUnacked: connUnacked, ConnSendWin: connSendWin, PeerInitWin: peerInitWin, PeerMaxFrame: peerMaxFrame, GotSettings: gotSettings, GoawayIn: goawayIn, Wbuf: wbuf, Wbytes: wbytes, RoutesDispatch: routesDispatch, RoutesPaths: routesPaths, Opts: opts, PeerCert: peerCert, PrefaceUntil: prefaceUntil, ContAt: contAt, ProgressAt: progressAt, Activity: activity, RxProgress: rxProgress, Watchers: watchers, Idle: idle}
+func makeGsconn(tr h2.H2transport, dec h2.Hpackctx, enc h2.Hpackctx, streams map[int64]GsStream, lastSid int64, contSid int64, contChunks []string, contEs bool, connRecvWin int64, connUnacked int64, connSendWin int64, peerInitWin int64, peerMaxFrame int64, gotSettings bool, goawayIn bool, wbuf []string, wbytes int64, routesDispatch GsDisp, routesPaths map[string]int64, opts GrpcServerOpts, peerCert string, prefaceUntil int64, contAt int64, progressAt int64, activity int64, rxProgress int64, bufBytes int64, watchers map[AlPid[GsWatchMsg]]int64, idle []AlPid[GsWatchMsg]) GsConn {
+	return GsConn{Tr: tr, Dec: dec, Enc: enc, Streams: streams, LastSid: lastSid, ContSid: contSid, ContChunks: contChunks, ContEs: contEs, ConnRecvWin: connRecvWin, ConnUnacked: connUnacked, ConnSendWin: connSendWin, PeerInitWin: peerInitWin, PeerMaxFrame: peerMaxFrame, GotSettings: gotSettings, GoawayIn: goawayIn, Wbuf: wbuf, Wbytes: wbytes, RoutesDispatch: routesDispatch, RoutesPaths: routesPaths, Opts: opts, PeerCert: peerCert, PrefaceUntil: prefaceUntil, ContAt: contAt, ProgressAt: progressAt, Activity: activity, RxProgress: rxProgress, BufBytes: bufBytes, Watchers: watchers, Idle: idle}
 }
 
 // Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
@@ -1391,7 +1392,7 @@ func gsAckPull(w *struct{ Head AlPid[GsAck]; Tail int64 }, item GrpcRecvItem) bo
 	return true
 }
 
-// Forget stream sid: cancel its handler watcher and release any waiting emit or pull.
+// Forget stream sid: cancel its handler watcher, release buffered request bytes, and wake waiters.
 // local
 // !caps: (!actors !e)
 func gsDrop(st GsConn, sid int64) GsConn {
@@ -1401,6 +1402,7 @@ func gsDrop(st GsConn, sid int64) GsConn {
 	} else {
 		s := alGet(ss, sid)
 		w := gsstreamWatcher(s)
+		nbuf := gs.grpcBufSub(gsconnBufBytes(st), gsstreamRecvBytes(s))
 		if (w == nil) {
 			_ = nil
 		} else {
@@ -1408,7 +1410,7 @@ func gsDrop(st GsConn, sid int64) GsConn {
 		}
 		gsAck(gsstreamWaiter(s), nil)
 		gsAckPull(gsinstateWaiter(gsstreamIn(s)), gs.grpcrecverr(1, "stream cancelled"))
-		return gsconnWithStreams(st, alDel(ss, sid))
+		return gsconnWithBufBytes(gsconnWithStreams(st, alDel(ss, sid)), nbuf)
 	}
 }
 
@@ -1697,13 +1699,17 @@ func gsOnFinish(st GsConn, sid int64, status int64, message string, payload stri
 				sid,
 			)
 		} else {
-			return gsDrain(
-				gsPut(
-					st1,
-					sid,
+			in1 := gsstreamIn(s1)
+			nbuf := gs.grpcBufSub(gsconnBufBytes(st1), gsstreamRecvBytes(s1))
+			s2 := gsstreamWithRecvBytes(
+				gsstreamWithIn(
 					gsstreamWithFinished(gsstreamWithTrailers(s1, gc.statusPairs(status1, message1, md)), true),
+					makeGsinstate(gsinstateActive(in1), gs.grpcInputEmpty(), gs.mqEmpty(), nil, nil),
 				),
+				0,
 			)
+			gsAckPull(gsinstateWaiter(in1), gs.grpcrecverr(1, "stream closed"))
+			return gsDrain(gsPut(gsconnWithBufBytes(st1, nbuf), sid, s2))
 		}
 	}
 }
@@ -1751,10 +1757,19 @@ func gsOnPull(st GsConn, sid int64, replyTo AlPid[GsAck], token int64) GsConn {
 		if (!alTruthy(gs.mqEmptyP(mq))) {
 			pr := gs.mqPop(mq)
 			m := alHead(pr)
+			newHeld := gs.grpcInBuffered(gsinstateBuf(in), alTail(pr))
+			nbuf := alWrap((gs.grpcBufSub(gsconnBufBytes(st), gsstreamRecvBytes(s)) + newHeld))
 			if (!(m == nil)) {
 				gsAckPull(w, gs.grpcrecvmsg(m))
 			}
-			return gsCreditStreamIn(gsPut(st, sid, gsstreamWithIn(s, gsinstateWithMsgs(in, alTail(pr)))), sid)
+			return gsCreditStreamIn(
+				gsPut(
+					gsconnWithBufBytes(st, nbuf),
+					sid,
+					gsstreamWithRecvBytes(gsstreamWithIn(s, gsinstateWithMsgs(in, alTail(pr))), newHeld),
+				),
+				sid,
+			)
 		} else if (!(err == nil)) {
 			gsAckPull(w, gs.grpcrecverr(alHead(err), alTail(err)))
 			return st
@@ -2492,15 +2507,18 @@ func gsDispatchBody(st GsConn, sid int64, s0 GsStream, body string) GsConn {
 	panic("non-exhaustive")
 }
 
-// Dispatch a stream whose request is complete; only a started handler counts as idle-budget progress,
-// so malformed or empty requests cannot keep a connection alive.
+// Dispatch a stream whose request is complete; releases buffered request bytes before running the
+// handler. Only a started handler counts as idle-budget progress.
 // local
 // !caps: (!io !actors !e !try)
 func gsDispatch(st GsConn, sid int64, s GsStream) GsConn {
-	if alTruthy(gsExpiredP(s, net.acrMonotonicNs())) {
-		return gsExpire(st, sid, s)
+	nbuf := gs.grpcBufSub(gsconnBufBytes(st), gsstreamRecvBytes(s))
+	s0 := gsstreamWithRecvBytes(gsstreamWithChunks(s, nil), 0)
+	st0 := gsPut(gsconnWithBufBytes(st, nbuf), sid, s0)
+	if alTruthy(gsExpiredP(s0, net.acrMonotonicNs())) {
+		return gsExpire(st0, sid, s0)
 	} else {
-		return gsDispatchBody(st, sid, gsstreamWithChunks(s, nil), bytesConcat(reverse(gsstreamChunks(s))))
+		return gsDispatchBody(st0, sid, s0, bytesConcat(reverse(gsstreamChunks(s))))
 	}
 }
 
@@ -2550,7 +2568,7 @@ func gsOpenStream(st GsConn, sid int64, pairs []struct{ Head string; Tail string
 			nil,
 			gsDeadline(st, hs, atNs),
 			atNs,
-			makeGsinstate(streamIn, "", gs.mqEmpty(), nil, nil),
+			makeGsinstate(streamIn, gs.grpcInputEmpty(), gs.mqEmpty(), nil, nil),
 		)
 		st1 := gsPut(st, sid, s)
 		if alTruthy(gsExpiredP(s, net.acrMonotonicNs())) {
@@ -2596,6 +2614,8 @@ func gsFinishHeaders(st GsConn, sid int64, block string, es bool, atNs int64) *G
 				),
 			), ""))) {
 				return gsReset(st1, sid, 1)
+			} else if alTruthy(gsstreamFinished(s)) {
+				return gsPut(st1, sid, gsstreamWithRemoteClosed(s, true))
 			} else if alTruthy(gsinstateActive(gsstreamIn(s))) {
 				return gsOnDataStream(st1, sid, s, "", 0, true, atNs)
 			} else {
@@ -2708,69 +2728,80 @@ func gsRxCredit(st GsConn, n int64) GsConn {
 }
 
 // Feed DATA bytes into a streaming-input (client-stream or bidi) stream in O(1) amortized queue time,
-// waking a pull waiter or failing on framing error.
+// enforcing the per-connection buffered request cap and waking a pull waiter or failing on framing error.
 // local
 // !caps: (!actors !e)
 func gsOnDataStream(st GsConn, sid int64, s GsStream, data string, n int64, es bool, atNs int64) GsConn {
 	in := gsstreamIn(s)
-	fr := gs.grpcFeedFrames(gsinstateBuf(in), data, grpcserveroptsMaxRecv(gsconnOpts(st)), es)
-	ferr := gs.grpcfeedresErr(fr)
-	mq1 := gs.mqPushList(gsinstateMsgs(in), gs.grpcfeedresMsgs(fr))
 	pw := gsinstateWaiter(in)
-	deliverMsg := ((!(pw == nil)) && (!alTruthy(gs.mqEmptyP(mq1))))
-	deliverErr := ((!alTruthy(deliverMsg)) && (!(pw == nil)) && (!(ferr == nil)))
-	deliverEof := alAnd(
-		(!alTruthy(deliverMsg)),
-		func() any {
-			return alAnd(
-				(!alTruthy(deliverErr)),
-				func() any {
-					return alAnd((!(pw == nil)), func() any { return es })
-				},
+	baseBuf := gs.grpcBufSub(gsconnBufBytes(st), gsstreamRecvBytes(s))
+	if ((pw == nil) && (alWrap((gsconnBufBytes(st) + alLen(data))) > gs.grpcMaxConnBuf())) {
+		return gsReset(st, sid, 11)
+	} else {
+		fr := gs.grpcFeedFrames(gsinstateBuf(in), data, grpcserveroptsMaxRecv(gsconnOpts(st)), es)
+		ferr := gs.grpcfeedresErr(fr)
+		mq1 := gs.mqPushList(gsinstateMsgs(in), gs.grpcfeedresMsgs(fr))
+		deliverMsg := ((!(pw == nil)) && (!alTruthy(gs.mqEmptyP(mq1))))
+		deliverErr := ((!alTruthy(deliverMsg)) && (!(pw == nil)) && (!(ferr == nil)))
+		deliverEof := alAnd(
+			(!alTruthy(deliverMsg)),
+			func() any {
+				return alAnd(
+					(!alTruthy(deliverErr)),
+					func() any {
+						return alAnd((!(pw == nil)), func() any { return es })
+					},
+				)
+			},
+		)
+		popRes := func() any { if alTruthy(deliverMsg) { return gs.mqPop(mq1) }; return alCons(nil, mq1) }()
+		popM := alHead(popRes)
+		newHeld := gs.grpcInBuffered(gs.grpcfeedresBuf(fr), alTail(popRes))
+		nbuf := alWrap((baseBuf + newHeld))
+		if (nbuf > gs.grpcMaxConnBuf()) {
+			return gsReset(st, sid, 11)
+		} else {
+			in1 := makeGsinstate(
+				true,
+				gs.grpcfeedresBuf(fr),
+				alTail(popRes),
+				func() any { if (gsinstateErr(in) == nil) { return ferr }; return gsinstateErr(in) }(),
+				func() any { if (alTruthy(deliverMsg) || alTruthy(deliverErr) || alTruthy(deliverEof)) { return nil }; return pw }(),
 			)
-		},
-	)
-	popRes := func() any { if alTruthy(deliverMsg) { return gs.mqPop(mq1) }; return alCons(nil, mq1) }()
-	popM := alHead(popRes)
-	in1 := makeGsinstate(
-		true,
-		gs.grpcfeedresBuf(fr),
-		alTail(popRes),
-		func() any { if (gsinstateErr(in) == nil) { return ferr }; return gsinstateErr(in) }(),
-		func() any { if (alTruthy(deliverMsg) || alTruthy(deliverErr) || alTruthy(deliverEof)) { return nil }; return pw }(),
-	)
-	s1 := gsstreamWithIn(
-		gsstreamWithRxAt(
-			gsstreamWithRemoteClosed(
-				gsstreamWithUnacked(
-					gsstreamWithRecvWin(s, alWrap((gsstreamRecvWin(s) - n))),
-					alWrap((gsstreamUnacked(s) + n)),
+			s1 := gsstreamWithIn(
+				gsstreamWithRxAt(
+					gsstreamWithRemoteClosed(
+						gsstreamWithUnacked(
+							gsstreamWithRecvWin(gsstreamWithRecvBytes(s, newHeld), alWrap((gsstreamRecvWin(s) - n))),
+							alWrap((gsstreamUnacked(s) + n)),
+						),
+						es,
+					),
+					func() any { if (alLen(data) > 0) { return atNs }; return gsstreamRxAt(s) }(),
 				),
-				es,
-			),
-			func() any { if (alLen(data) > 0) { return atNs }; return gsstreamRxAt(s) }(),
-		),
-		in1,
-	)
-	st1 := gsCreditStreamIn(gsPut(gsRxCredit(st, alLen(data)), sid, s1), sid)
-	if (alTruthy(deliverMsg) && (!(pw == nil)) && (!(popM == nil))) {
-		gsAckPull(pw, gs.grpcrecvmsg(popM))
-	} else if (alTruthy(deliverErr) && (!(pw == nil)) && (!(ferr == nil))) {
-		gsAckPull(pw, gs.grpcrecverr(alHead(ferr), alTail(ferr)))
-	} else if (alTruthy(deliverEof) && (!(pw == nil))) {
-		gsAckPull(pw, gs.grpcrecveof())
-	} else {
-		_ = nil
-	}
-	if (!(ferr == nil)) {
-		return gsOnFinish(st1, sid, alHead(ferr), alTail(ferr), "", nil, map[any]any{})
-	} else {
-		return st1
+				in1,
+			)
+			st1 := gsCreditStreamIn(gsPut(gsRxCredit(gsconnWithBufBytes(st, nbuf), alLen(data)), sid, s1), sid)
+			if (alTruthy(deliverMsg) && (!(pw == nil)) && (!(popM == nil))) {
+				gsAckPull(pw, gs.grpcrecvmsg(popM))
+			} else if (alTruthy(deliverErr) && (!(pw == nil)) && (!(ferr == nil))) {
+				gsAckPull(pw, gs.grpcrecverr(alHead(ferr), alTail(ferr)))
+			} else if (alTruthy(deliverEof) && (!(pw == nil))) {
+				gsAckPull(pw, gs.grpcrecveof())
+			} else {
+				_ = nil
+			}
+			if (!(ferr == nil)) {
+				return gsOnFinish(st1, sid, alHead(ferr), alTail(ferr), "", nil, map[any]any{})
+			} else {
+				return st1
+			}
+		}
 	}
 }
 
-// Handle DATA: enforce connection and stream receive windows, the request size bound and stream
-// state, buffer the body (or decode incrementally for streaming input), and dispatch on END_STREAM.
+// Handle DATA: enforce connection and stream receive windows, per-stream and per-connection request
+// buffer caps, and stream state; buffer the body (or decode incrementally) and dispatch on END_STREAM.
 // local
 // !caps: (!io !actors !e !try)
 func gsOnData(st GsConn, frame h2.H2frame, atNs int64) *GsConn {
@@ -2785,22 +2816,33 @@ func gsOnData(st GsConn, frame h2.H2frame, atNs int64) *GsConn {
 	} else {
 		st0 := gsCreditConn(gsconnWithConnRecvWin(st, cwin), n)
 		ss := gsconnStreams(st0)
-		if ((!(alHas(ss, sid))) && alTruthy(gsIdleSidP(st0, sid))) {
+		s0 := alMapGetOr(ss, sid, nil)
+		if ((s0 == nil) && alTruthy(gsIdleSidP(st0, sid))) {
 			return gsFatal(st0, 1, "DATA on idle stream")
-		} else if (!(alHas(ss, sid))) {
+		} else if (s0 == nil) {
 			return st0
-		} else if alTruthy(gsstreamRemoteClosed(alGet(ss, sid))) {
+		} else if alTruthy(gsstreamRemoteClosed(s0)) {
 			return gsReset(st0, sid, 5)
-		} else if (alWrap((gsstreamRecvWin(alGet(ss, sid)) - n)) < 0) {
+		} else if (alWrap((gsstreamRecvWin(s0) - n)) < 0) {
 			return gsReset(st0, sid, 3)
-		} else if alTruthy(gsinstateActive(gsstreamIn(alGet(ss, sid)))) {
-			return gsOnDataStream(st0, sid, alGet(ss, sid), gc.stripData(flags, payload), n, es, atNs)
+		} else if alTruthy(gsstreamFinished(s0)) {
+			return gsPut(
+				st0,
+				sid,
+				gsstreamWithRemoteClosed(gsstreamWithRecvWin(s0, alWrap((gsstreamRecvWin(s0) - n))), es),
+			)
+		} else if alTruthy(gsinstateActive(gsstreamIn(s0))) {
+			return gsOnDataStream(st0, sid, s0, gc.stripData(flags, payload), n, es, atNs)
 		} else {
-			s := alGet(ss, sid)
+			s := s0
 			data := gc.stripData(flags, payload)
-			total := alWrap((gsstreamRecvBytes(s) + alLen(data)))
+			dlen := alLen(data)
+			total := alWrap((gsstreamRecvBytes(s) + dlen))
+			nbuf := alWrap((gsconnBufBytes(st0) + dlen))
 			if (total > alWrap((grpcserveroptsMaxRecv(gsconnOpts(st0)) + 5))) {
 				return gsReject(st0, sid, es, 8, "request exceeds max receive message size")
+			} else if (nbuf > gs.grpcMaxConnBuf()) {
+				return gsReset(st0, sid, 11)
 			} else {
 				un := alWrap((gsstreamUnacked(s) + n))
 				credit := ((!alTruthy(es)) && (un >= alWrap(alDiv(gsStreamWindow(), 4))))
@@ -2811,7 +2853,7 @@ func gsOnData(st GsConn, frame h2.H2frame, atNs int64) *GsConn {
 								gsstreamWithRecvBytes(
 									gsstreamWithChunks(
 										s,
-										func() any { if (alLen(data) > 0) { return alCons(data, gsstreamChunks(s)) }; return gsstreamChunks(s) }(),
+										func() any { if (dlen > 0) { return alCons(data, gsstreamChunks(s)) }; return gsstreamChunks(s) }(),
 									),
 									total,
 								),
@@ -2821,12 +2863,15 @@ func gsOnData(st GsConn, frame h2.H2frame, atNs int64) *GsConn {
 						),
 						es,
 					),
-					func() any { if (alLen(data) > 0) { return atNs }; return gsstreamRxAt(s) }(),
+					func() any { if (dlen > 0) { return atNs }; return gsstreamRxAt(s) }(),
 				)
 				st1 := gsPut(
 					gsRxCredit(
-						func() any { if alTruthy(credit) { return gsPush(st0, h2.acrH2FrameWindowUpdate(sid, un)) }; return st0 }(),
-						alLen(data),
+						gsconnWithBufBytes(
+							func() any { if alTruthy(credit) { return gsPush(st0, h2.acrH2FrameWindowUpdate(sid, un)) }; return st0 }(),
+							nbuf,
+						),
+						dlen,
 					),
 					sid,
 					s1,
@@ -3117,7 +3162,11 @@ func gsExpireDue(st GsConn, keys []int64, now int64) GsConn {
 				if alTruthy(gsExpiredP(s, now)) {
 					return gsExpire(st, sid, s)
 				} else if alTruthy(gsStalledP(s, now, gsIdleNs(st))) {
-					return gsReject(st, sid, nil, 1, "request idle timeout")
+					if alTruthy(gsstreamRespStarted(s)) {
+						return gsReset(st, sid, 8)
+					} else {
+						return gsReject(st, sid, nil, 1, "request idle timeout")
+					}
 				} else {
 					return st
 				}
@@ -3433,6 +3482,7 @@ func gsConnRun(tr h2.H2transport, dispatch GsDisp, paths map[string]int64, opts 
 		until,
 		0,
 		now,
+		0,
 		0,
 		0,
 		map[any]any{},

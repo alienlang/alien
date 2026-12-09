@@ -40,6 +40,8 @@
           vnode-with-children vnode-with-scroll-spec
           vnode-get-i32 vnode-get-str vnode-get-field-id vnode-get-list-id
           style-ok?
+          pack-layout-flags layout-flags-valid? layout-flags-wrap
+          layout-flags-align-content layout-flags-rtl
           make-present-entry make-view-tree)
 
   ;; ---------------------------------------------------------------------------
@@ -624,6 +626,33 @@
             (fx>= w -1) (fx<= w 536870911) (fx>= h -1) (fx<= h 536870911) (fx>= b -1) (fx<= b 536870911)
             (fx>= g 0) (fx<= g 4096) (fx>= k 0) (fx<= k 4096) (fx>= a 0) (fx<= a 3) (fx>= j 0) (fx<= j 5)
             (or (fx= sf 255) (and (fx>= sf -1) (fx<= sf 3)))))))
+
+  ;; Pack Layout v2 flags: bits[1:0]=wrap(0..2), [4:2]=align-content(0..5), [5]=rtl(0..1).
+  ;; Returns -1 (fail-closed sentinel) if any field is out of range.
+  (def pack-layout-flags ((wrap i64) (align-content i64) (rtl i64)) -> i64
+    (if (and (>= wrap 0) (<= wrap 2)
+             (>= align-content 0) (<= align-content 5)
+             (>= rtl 0) (<= rtl 1))
+      (+ wrap (+ (* align-content 4) (* rtl 32)))
+      -1))
+
+  ;; True iff f is a valid canonical 8-bit Layout v2 layout_flags value (0..63, no reserved bits).
+  (def layout-flags-valid? ((f i64)) -> bool
+    (and (>= f 0) (<= f 63)
+         (<= (fxand f 3) 2)
+         (<= (fxand (/ f 4) 7) 5)))
+
+  ;; Extract flex-wrap mode (0=NOWRAP, 1=WRAP, 2=WRAP_REVERSE).
+  (def layout-flags-wrap ((f i64)) -> i64
+    (fxand f 3))
+
+  ;; Extract align-content mode (0..5).
+  (def layout-flags-align-content ((f i64)) -> i64
+    (fxand (/ f 4) 7))
+
+  ;; Extract RTL direction bit (0=LTR, 1=RTL).
+  (def layout-flags-rtl ((f i64)) -> i64
+    (fxand (/ f 32) 1))
 
   ;; Construct a presentation stack entry.
   (def make-present-entry ((screen-id i64) (root VNode) (pres-kind i64) (title str)) -> PresentEntry

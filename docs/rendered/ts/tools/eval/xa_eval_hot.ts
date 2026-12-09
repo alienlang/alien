@@ -222,11 +222,7 @@ export function xaeXatPrescanDef(f: unknown, smap: unknown): unknown {
       return smap;
     } else {
       const low = stringDowncase(al_str(fname));
-      const tpset = (
-        pairp(hdr)
-          ? xaeXatHdrTpsetLoop(tail(hdr), new Map())
-          : al_map_get_or(smap, sym("__all_tparams"), new Map())
-      );
+      const tpset = (pairp(hdr) ? xaeXatHdrTpsetLoop(tail(hdr), new Map()) : xaeImplicitTpset(smap));
       const after = tail(tail(tail(f)));
       const hasRet = (
         pairp(after) &&
@@ -344,7 +340,7 @@ export function xaeXatAuditTopDef(f: unknown, smap: unknown): unknown {
   } else {
     const args = tail(f);
     const hinfo = xaeParseFnHdr(head(args));
-    const tpset = (pairp(head(args)) ? al_at(hinfo, 2n) : al_map_get_or(smap, sym("__all_tparams"), new Map()));
+    const tpset = (pairp(head(args)) ? al_at(hinfo, 2n) : xaeImplicitTpset(smap));
     const effset = al_at(hinfo, 4n);
     const params = head(tail(args));
     const after = tail(tail(args));
@@ -855,7 +851,7 @@ function xaeEvalDefForm(args: unknown, lenv: unknown, genv: unknown): unknown {
     const _sh = xaeT18bChkHdrShorthand(head(args), al_str(fname), smap);
     const _cns = xaeValidateConstraints(cns, al_str(fname), smap);
     const _wcns = xaeT18bValidateWhereCons(wcons, al_str(fname), al_at(hinfo, 2n), al_at(hinfo, 4n), smap);
-    const tpset = (pairp(head(args)) ? al_at(hinfo, 2n) : al_map_get_or(smap, sym("__all_tparams"), new Map()));
+    const tpset = (pairp(head(args)) ? al_at(hinfo, 2n) : xaeImplicitTpset(smap));
     const effset = al_at(hinfo, 4n);
     const pinfo = xaeParseParamsWithReqs(head(tail(args)), "defun", smap, tpset, effset);
     const params = al_at(pinfo, 0n);
@@ -1258,7 +1254,7 @@ function xaeEvalCatchReturnD(args: unknown, lenv: unknown, genv: unknown, d: big
 /**
  * Declare an extern-c binding whose body reports unsupported foreign execution. Every declaration of one binding must
  * name the same C symbol and parameter and return types (the compiler's `xa-ffi-validate-externs-loop` rule), recorded
- * under `__xae_ffi:<name>`.
+ * under `__xae_ffi:<name>`, and may not take a generated newtype helper's name.
  */
 // local
 function xaeEvalExternC(args: unknown, genv: unknown): unknown {
@@ -1282,6 +1278,7 @@ function xaeEvalExternC(args: unknown, genv: unknown): unknown {
         ? true
         : xaeRaise(("FFI error: duplicate extern-c binding " + al_str(aname) + " with a different C symbol or signature"))
     );
+    const _nth = xaeT21aChkExternName(aname, xaeGenvStructs(genv));
     const msg = ("FFI error: cannot execute extern-c function '" + al_str(aname) + "' (\"" + csym + "\") in alien-eval interpreter (compile with --out-obj)");
     const clo = xaeMakeCloTr(
       [sym("_ffi_args")],
@@ -1708,7 +1705,7 @@ function xaeEvalSpecialD(hd: unknown, args: unknown, lenv: unknown, genv: unknow
     }
     case sym("import"):
     {
-      return xaeRaise("Module error: import must be at top level");
+      return xaeRaise("Module error: (import ...) is only allowed at top level or inside (module ...)");
     }
     case sym("__xa_vec_lit"):
     {

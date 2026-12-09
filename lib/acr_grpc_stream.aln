@@ -13,11 +13,11 @@
     GrpcStreamResponse make-grpcstreamresponse grpcstreamresponse-status grpcstreamresponse-message
     grpcstreamresponse-messages grpcstreamresponse-headers grpcstreamresponse-trailers
     GrpcRecvItem GrpcRecvMsg GrpcRecvEof GrpcRecvErr
-    GrpcFeedRes make-grpcfeedres grpcfeedres-buf grpcfeedres-msgs grpcfeedres-err
-    grpc-feed-frames grpc-msgs-bytes
+    GrpcFeedRes grpcfeedres-buf grpcfeedres-msgs grpcfeedres-err
+    GrpcInput grpc-input-empty grpc-input-pending-p grpc-feed-frames grpc-msgs-bytes
     MsgQueue make-msgqueue msgqueue-front msgqueue-back msgqueue-count msgqueue-bytes
     mq-empty mq-empty-p mq-push-one mq-push-list mq-pop mq-peek mq-to-list
-    mq-pressure-bytes mq-max-queued-msgs
+    mq-pressure-bytes mq-max-queued-msgs grpc-max-conn-buf grpc-in-buffered grpc-buf-sub
     grpc-tls-link grpc-h2-tls-transport grpc-h2-start-tls grpc-h2-connect-tls grpc-h2-tls-rekey
     grpc-status-name-impl grpc-code-impl gs-decode-frame-impl gs-write-loop-impl tls-opts-ok-impl gs-hs-ms-impl
     GrpcResponse make-grpcresponse grpcresponse-status grpcresponse-message grpcresponse-payload
@@ -140,9 +140,12 @@
     (GrpcRecvEof)
     (GrpcRecvErr (code i64) (detail str)))
 
+  ;; Unfinished gRPC message. The prefix is at most four bytes; payload fragments are compacted in batches.
+  (struct GrpcInput (prefix str) (size i64) (buffered i64) (blocks (list str)) (tail (list str)) (tail-bytes i64))
+
   ;; Result of feeding one DATA chunk into an incremental 5-byte gRPC frame decoder.
   (struct GrpcFeedRes
-    (buf str)
+    (buf GrpcInput)
     (msgs (list str))
     (err (? (pair i64 str))))
 
@@ -217,33 +220,73 @@
   ;; Hard per-stream queued complete-message count cap above which WINDOW_UPDATE credit is withheld.
   (def mq-max-queued-msgs () -> i64 4096)
 
-  ;; Extract complete uncompressed gRPC frames from buf starting at off, enforcing max-recv.
-  (def- feed-loop ((buf str) (off i64) (n i64) (max-recv i64) (acc (list str))) -> GrpcFeedRes
-    (if (fx< (fx- n off) 5)
-      (make-grpcfeedres (if (fx= off 0) buf (sub buf off n)) (reverse acc) nil)
-      (let ((comp (byte buf off))
-            (mlen (gc/rd-u32 buf (fx+ off 1))))
-        (cond
-          ((not (fx= comp 0))
-           (make-grpcfeedres "" (reverse acc) (cons 13 "compressed message without grpc-encoding")))
-          ((fx> mlen max-recv)
-           (make-grpcfeedres "" (reverse acc) (cons 8 "message exceeds max receive message size")))
-          ((fx< (fx- n (fx+ off 5)) mlen)
-           (make-grpcfeedres (if (fx= off 0) buf (sub buf off n)) (reverse acc) nil))
-          (t
-           (let ((end (fx+ (fx+ off 5) mlen)))
-             (feed-loop buf end n max-recv (cons (sub buf (fx+ off 5) end) acc))))))))
+  ;; Per-connection buffered request-body byte cap across all open server streams (16 MiB, matching acr_h2).
+  (def grpc-max-conn-buf () -> i64 16777216)
 
-  ;; Append chunk to leftover buf, decode every complete frame, and flag truncated trailers on END_STREAM.
-  (def grpc-feed-frames ((buf str) (chunk str) (max-recv i64) (es bool)) -> GrpcFeedRes
-    (let* ((combined
-             (cond
-               ((fx= (len buf) 0) chunk)
-               ((fx= (len chunk) 0) buf)
-               (t (cat buf chunk))))
-           (r (feed-loop combined 0 (len combined) max-recv nil)))
-      (if (and (null (grpcfeedres-err r)) es (fx> (len (grpcfeedres-buf r)) 0))
-        (make-grpcfeedres "" (grpcfeedres-msgs r) (cons 13 "truncated grpc message frame"))
+  ;; Total unread request bytes held in a streaming input buffer and its decoded message queue (including 64 B/msg overhead).
+  (def grpc-in-buffered ((buf GrpcInput) (mq MsgQueue)) -> i64
+    (fx+ (fx+ (len (grpcinput-prefix buf)) (grpcinput-buffered buf)) (fx+ (msgqueue-bytes mq) (fx* (msgqueue-count mq) 64))))
+
+  ;; Subtract released bytes from a connection buffer counter, clamping at zero.
+  (def grpc-buf-sub ((cur i64) (delta i64)) -> i64
+    (let ((n (fx- cur delta))) (if (fx> n 0) n 0)))
+
+  ;; Start at a message boundary with no retained bytes.
+  (def grpc-input-empty () -> GrpcInput (make-grpcinput "" -1 0 nil nil 0))
+
+  ;; True for an unfinished prefix or payload (including a parsed prefix with no payload yet).
+  (def grpc-input-pending-p ((in GrpcInput)) -> bool
+    (or (fx>= (grpcinput-size in) 0) (fx> (len (grpcinput-prefix in)) 0)))
+
+  ;; Keep small fragments until 4 KiB is available, then compact once. Each stored block is at least
+  ;; 4 KiB and each unmerged fragment is nonempty, bounding list overhead even on one-byte DATA.
+  (def- input-push ((in GrpcInput) (piece str)) -> GrpcInput
+    (let* ((tail (grpcinput-tail in)) (blocks (grpcinput-blocks in))
+           (pending (fx+ (grpcinput-tail-bytes in) (len piece)))
+           (total (fx+ (grpcinput-buffered in) (len piece))) (size (grpcinput-size in)))
+      (if (fx< pending 4096)
+        (make-grpcinput "" size total blocks (cons piece tail) pending)
+        (let ((block (if (null tail) piece (bytes-concat (reverse (cons piece tail))))))
+          (make-grpcinput "" size total (cons block blocks) nil 0)))))
+
+  ;; Flatten an entire payload once. Unfragmented messages need only the final slice.
+  (def- input-finish ((in GrpcInput) (last str)) -> str
+    (let ((blocks (grpcinput-blocks in)) (tail (grpcinput-tail in)))
+      (if (and (null blocks) (null tail)) last
+        (bytes-concat (append (reverse blocks) (reverse (cons last tail)))))))
+
+  ;; Parse each five-byte prefix once and walk new DATA by offset, retaining only unfinished payload segments.
+  (def- feed-loop ((in GrpcInput) (chunk str) (off i64) (max-recv i64) (acc (list str))) -> GrpcFeedRes
+    (let ((size (grpcinput-size in)) (avail (fx- (len chunk) off)))
+      (cond
+        ((fx= avail 0) (make-grpcfeedres in (reverse acc) nil))
+        ((fx< size 0)
+         (let* ((prefix (grpcinput-prefix in)) (need (fx- 5 (len prefix))))
+           (if (fx< avail need)
+             (make-grpcfeedres (make-grpcinput (cat prefix (sub chunk off (len chunk))) -1 0 nil nil 0) (reverse acc) nil)
+             (let* ((end (fx+ off need))
+                    (buf (if (fx= need 5) chunk (cat prefix (sub chunk off end))))
+                    (start (if (fx= need 5) off 0))
+                    (mlen (gc/rd-u32 buf (fx+ start 1))))
+               (cond
+                 ((not (fx= (byte buf start) 0))
+                  (make-grpcfeedres (grpc-input-empty) (reverse acc) (cons 13 "compressed message without grpc-encoding")))
+                 ((fx> mlen max-recv)
+                  (make-grpcfeedres (grpc-input-empty) (reverse acc) (cons 8 "message exceeds max receive message size")))
+                 ((fx= mlen 0) (feed-loop (grpc-input-empty) chunk end max-recv (cons "" acc)))
+                 (t (feed-loop (make-grpcinput "" mlen 0 nil nil 0) chunk end max-recv acc)))))))
+        (t
+         (let ((need (fx- size (grpcinput-buffered in))))
+           (if (fx< avail need)
+             (make-grpcfeedres (input-push in (sub chunk off (len chunk))) (reverse acc) nil)
+             (let ((end (fx+ off need)))
+               (feed-loop (grpc-input-empty) chunk end max-recv (cons (input-finish in (sub chunk off end)) acc)))))))))
+
+  ;; Decode all complete messages and reject an unfinished prefix or payload on END_STREAM.
+  (def grpc-feed-frames ((buf GrpcInput) (chunk str) (max-recv i64) (es bool)) -> GrpcFeedRes
+    (let ((r (feed-loop buf chunk 0 max-recv nil)))
+      (if (and (null (grpcfeedres-err r)) es (grpc-input-pending-p (grpcfeedres-buf r)))
+        (make-grpcfeedres (grpc-input-empty) (grpcfeedres-msgs r) (cons 13 "truncated grpc message frame"))
         r)))
 
   ;; ---------------------------------------------------------------------------
@@ -511,9 +554,10 @@
     (unacked i64)
     (headers-done bool)
     (http-status i64)
+    (interim i64)
     (headers (map str str))
     (trailers (map str str))
-    (in-buf str)
+    (in-buf GrpcInput)
     (in-msgs MsgQueue)
     (done bool)
     (status i64)
@@ -543,6 +587,8 @@
     (peer-max-frame i64)
     (peer-max-streams i64)
     (goaway-in bool)
+    (got-settings bool)
+    (ctl-recv i64)
     (max-recv i64)
     (max-send i64)
     (wbuf (list str)))
@@ -741,8 +787,8 @@
                            (fx+ (net/acr-monotonic-ns) (fx* (gc/imin timeout-ms 86400000) 1000000))
                            0))
                (pairs (gc-req-pairs (gcconn-scheme st) (gcconn-authority st) path md timeout-ms))
-               (s (make-gcstream (gcconn-peer-init-win st) (mq-empty) 0 0 nil nil (gc-stream-win) 0 nil 0
-                    (map) (map) "" (mq-empty) nil 0 "" deadline nil nil nil nil))
+               (s (make-gcstream (gcconn-peer-init-win st) (mq-empty) 0 0 nil nil (gc-stream-win) 0 nil 0 0
+                    (map) (map) (grpc-input-empty) (mq-empty) nil 0 "" deadline nil nil nil nil))
                (st1 (gc-emit-headers (gc-put (gcconn-with-next-sid st (fx+ sid 2)) sid s) sid pairs nil)))
           (gt/grpc-send reply-to (GcOpenRes tok sid))
           st1))))
@@ -894,37 +940,65 @@
         ((fx< code 0) (cons 13 "missing or malformed grpc-status"))
         (t (cons code msg)))))
 
+  ;; Send GOAWAY with exact RFC 9113 error code, flush, close transport, fail unfinished streams,
+  ;; and serve pending GcRecv/GcFinish/GcClose calls until all streams are collected.
+  (def- gc-fatal ((st GcConn) (code i64) (detail str)) -> (? GcConn) (!io !actors !try)
+    (let ((st1 (gc-push st (h2/acr-h2-frame-goaway 0 code detail))))
+      (gc-flush st1)
+      (gc-closed-loop (gc-shutdown st1 detail))
+      nil))
+
+  ;; Enforce the RFC 9113 control-frame ACK budget for server PING and SETTINGS frames.
+  (def- gc-ctl-reserve ((st GcConn)) -> (? GcConn) (!io !actors !try)
+    (let ((nrecv (fx+ (gcconn-ctl-recv st) 1)))
+      (if (fx> nrecv (h2/acr-h2-max-ctl-frames))
+        (gc-fatal st 11 "control frame flood")
+        (gcconn-with-ctl-recv st nrecv))))
+
   ;; Process a complete decoded HEADERS/CONTINUATION block for client stream sid.
-  (def- gc-finish-headers ((st GcConn) (sid i64) (block str) (es bool)) -> (? GcConn) (!actors !try)
+  (def- gc-finish-headers ((st GcConn) (sid i64) (block str) (es bool)) -> (? GcConn) (!io !actors !try)
     (match (gc/gs-hpack-decode (gcconn-dec st) block 0 0 0 0 nil)
-      ((h2/HpackErr _detail) nil)
+      ((h2/HpackErr detail) (gc-fatal st 9 detail))
       ((h2/HpackOk pairs dec1)
        (let* ((st1 (gcconn-with-dec st dec1))
               (ss (gcconn-streams st1)))
          (if (or (not (has ss sid)) (gcstream-done (get ss sid)))
            st1
            (let ((s (get ss sid)))
-             (if (not (gcstream-headers-done s))
-               (let* ((pr (gc-parse-resp-hdrs pairs 0 (map)))
-                      (hst (car pr))
-                      (hdrs (gc/md-decode (cdr pr))))
-                 (cond
-                   ((and (fx>= hst 100) (fx< hst 200)) st1)
-                   (es
-                    (let* ((st-msg (gc-resolve-status hst hdrs (map) t))
-                           (s1 (gcstream-with-headers (gcstream-with-http-status (gcstream-with-headers-done s t) hst) hdrs)))
-                      (gc-complete-stream (gc-put st1 sid s1) sid (car st-msg) (cdr st-msg) (map))))
-                   (t
-                    (gc-put st1 sid
-                      (gcstream-with-headers (gcstream-with-http-status (gcstream-with-headers-done s t) hst) hdrs)))))
-               ;; Trailing HEADERS block.
-               (let* ((pr (gc-parse-resp-hdrs pairs 0 (map)))
-                      (trl (gc/md-decode (cdr pr)))
-                      (fr (if (fx> (len (gcstream-in-buf s)) 0)
-                            (cons 13 "truncated grpc response frame")
-                            nil))
-                      (st-msg (if (not (null fr)) fr (gc-resolve-status (gcstream-http-status s) (gcstream-headers s) trl nil))))
-                 (gc-complete-stream st1 sid (car st-msg) (cdr st-msg) trl)))))))))
+             (cond
+               ((not (gcstream-headers-done s))
+                (let* ((pr (gc-parse-resp-hdrs pairs 0 (map)))
+                       (hst (car pr))
+                       (hdrs (gc/md-decode (cdr pr))))
+                  (cond
+                    ((and (fx>= hst 100) (fx< hst 200))
+                     (cond
+                       ((or es (fx= hst 101))
+                        (gc-complete-stream (gc-push st1 (h2/acr-h2-frame-rst-stream sid 1)) sid 13
+                          "invalid informational response" (map)))
+                       ((fx>= (gcstream-interim s) 8)
+                        (gc-complete-stream (gc-push st1 (h2/acr-h2-frame-rst-stream sid 11)) sid 13
+                          "too many interim responses" (map)))
+                       (t (gc-put st1 sid (gcstream-with-interim s (fx+ (gcstream-interim s) 1))))))
+                    (es
+                     (let* ((st-msg (gc-resolve-status hst hdrs (map) t))
+                            (s1 (gcstream-with-headers (gcstream-with-http-status (gcstream-with-headers-done s t) hst) hdrs)))
+                       (gc-complete-stream (gc-put st1 sid s1) sid (car st-msg) (cdr st-msg) (map))))
+                    (t
+                     (gc-put st1 sid
+                       (gcstream-with-headers (gcstream-with-http-status (gcstream-with-headers-done s t) hst) hdrs))))))
+               ;; Trailing HEADERS block (RFC 9113 Section 8.1 requires END_STREAM).
+               ((not es)
+                (gc-complete-stream (gc-push st1 (h2/acr-h2-frame-rst-stream sid 1)) sid 13
+                  "trailers without END_STREAM" (map)))
+               (t
+                (let* ((pr (gc-parse-resp-hdrs pairs 0 (map)))
+                       (trl (gc/md-decode (cdr pr)))
+                       (fr (if (grpc-input-pending-p (gcstream-in-buf s))
+                             (cons 13 "truncated grpc response frame")
+                             nil))
+                       (st-msg (if (not (null fr)) fr (gc-resolve-status (gcstream-http-status s) (gcstream-headers s) trl nil))))
+                  (gc-complete-stream st1 sid (car st-msg) (cdr st-msg) trl))))))))))
 
   ;; Credit the connection receive window once a quarter of it is consumed.
   (def- gc-credit-conn ((st GcConn) (n i64)) -> GcConn
@@ -935,7 +1009,7 @@
         (gcconn-with-conn-unacked st un))))
 
   ;; Handle an incoming DATA frame on client stream sid.
-  (def- gc-on-data ((st GcConn) (frame h2/H2Frame)) -> (? GcConn) (!actors !try)
+  (def- gc-on-data ((st GcConn) (frame h2/H2Frame)) -> (? GcConn) (!io !actors !try)
     (let* ((sid (h2/h2frame-stream-id frame))
            (flags (h2/h2frame-flags frame))
            (payload (h2/h2frame-payload frame))
@@ -943,74 +1017,111 @@
            (es (not (fx= (fxand flags 1) 0)))
            (cwin (fx- (gcconn-conn-recv-win st) n)))
       (if (fx< cwin 0)
-        nil
+        (gc-fatal st 3 "connection receive window exceeded")
         (let* ((st0 (gc-credit-conn (gcconn-with-conn-recv-win st cwin) n))
                (ss (gcconn-streams st0)))
           (if (or (not (has ss sid)) (gcstream-done (get ss sid)))
             st0
             (let* ((s (get ss sid))
                    (swin (fx- (gcstream-recv-win s) n)))
-              (if (fx< swin 0)
-                (gc-complete-stream (gc-push st0 (h2/acr-h2-frame-rst-stream sid 3)) sid 13 "stream flow control error" (map))
-                (let* ((data (gc/strip-data flags payload))
-                       (fr (grpc-feed-frames (gcstream-in-buf s) data (gcconn-max-recv st0) es))
-                       (ferr (grpcfeedres-err fr))
-                       (mq1 (mq-push-list (gcstream-in-msgs s) (grpcfeedres-msgs fr)))
-                       (rw (gcstream-recv-waiter s))
-                       (deliver (and (not (null rw)) (not (mq-empty-p mq1))))
-                       (pop-res (if deliver (mq-pop mq1) (cons nil mq1)))
-                       (pop-m (car pop-res))
-                       (rem-mq (cdr pop-res))
-                       (s1 (gcstream-with-recv-waiter
-                             (gcstream-with-in-msgs
-                               (gcstream-with-in-buf
-                                 (gcstream-with-unacked
-                                   (gcstream-with-recv-win s swin)
-                                   (fx+ (gcstream-unacked s) n))
-                                 (grpcfeedres-buf fr))
-                               rem-mq)
-                             (if deliver nil rw)))
-                       (st1 (gc-credit-stream (gc-put st0 sid s1) sid)))
-                  (if (and deliver (not (null pop-m)))
-                    (gc-ack-recv rw (GrpcRecvMsg pop-m))
-                    nil)
-                  (cond
-                    ((not (null ferr))
-                     (gc-complete-stream (gc-push st1 (h2/acr-h2-frame-rst-stream sid 8)) sid
-                       (car ferr) (cdr ferr) (map)))
-                    (es
-                     (let ((st-msg (gc-resolve-status (gcstream-http-status s1) (gcstream-headers s1) (map) t)))
-                       (gc-complete-stream st1 sid (car st-msg) (cdr st-msg) (map))))
-                    (t st1))))))))))
+              (cond
+                ((not (gcstream-headers-done s))
+                 (gc-complete-stream (gc-push st0 (h2/acr-h2-frame-rst-stream sid 1)) sid 13 "DATA before response HEADERS" (map)))
+                ((fx< swin 0)
+                 (gc-complete-stream (gc-push st0 (h2/acr-h2-frame-rst-stream sid 3)) sid 13 "stream flow control error" (map)))
+                (t
+                 (let* ((data (gc/strip-data flags payload))
+                        (fr (grpc-feed-frames (gcstream-in-buf s) data (gcconn-max-recv st0) es))
+                        (ferr (grpcfeedres-err fr))
+                        (mq1 (mq-push-list (gcstream-in-msgs s) (grpcfeedres-msgs fr)))
+                        (rw (gcstream-recv-waiter s))
+                        (deliver (and (not (null rw)) (not (mq-empty-p mq1))))
+                        (pop-res (if deliver (mq-pop mq1) (cons nil mq1)))
+                        (pop-m (car pop-res))
+                        (rem-mq (cdr pop-res))
+                        (s1 (gcstream-with-recv-waiter
+                              (gcstream-with-in-msgs
+                                (gcstream-with-in-buf
+                                  (gcstream-with-unacked
+                                    (gcstream-with-recv-win s swin)
+                                    (fx+ (gcstream-unacked s) n))
+                                  (grpcfeedres-buf fr))
+                                rem-mq)
+                              (if deliver nil rw)))
+                        (st1 (gc-credit-stream (gc-put st0 sid s1) sid)))
+                   (if (and deliver (not (null pop-m)))
+                     (gc-ack-recv rw (GrpcRecvMsg pop-m))
+                     nil)
+                   (cond
+                     ((not (null ferr))
+                      (gc-complete-stream (gc-push st1 (h2/acr-h2-frame-rst-stream sid 8)) sid
+                        (car ferr) (cdr ferr) (map)))
+                     (es
+                      (let ((st-msg (gc-resolve-status (gcstream-http-status s1) (gcstream-headers s1) (map) t)))
+                        (gc-complete-stream st1 sid (car st-msg) (cdr st-msg) (map))))
+                     (t st1)))))))))))
 
-  ;; Adjust every active stream send window by delta when peer SETTINGS_INITIAL_WINDOW_SIZE changes.
-  (def- gc-adjust-wins ((ss (map i64 GcStream)) (ks (list i64)) (delta i64)) -> (map i64 GcStream)
-    (if (null ks) ss
+  ;; Adjust every active stream send window by delta, reporting whether any exceeds 2^31 - 1 (RFC 9113 Section 6.9.2).
+  (def- gc-adjust-wins ((ss (map i64 GcStream)) (ks (list i64)) (delta i64) (over bool))
+      -> (pair (map i64 GcStream) bool)
+    (if (null ks)
+      (cons ss over)
       (let* ((sid (car ks))
              (s (get ss sid)))
-        (gc-adjust-wins (put ss sid (gcstream-with-send-win s (fx+ (gcstream-send-win s) delta)))
-          (cdr ks) delta))))
+        (if (gcstream-done s)
+          (gc-adjust-wins ss (cdr ks) delta over)
+          (let ((nw (fx+ (gcstream-send-win s) delta)))
+            (gc-adjust-wins (put ss sid (gcstream-with-send-win s nw)) (cdr ks) delta (or over (fx> nw 2147483647))))))))
 
-  ;; Apply peer SETTINGS entries from off.
-  (def- gc-settings-loop ((st GcConn) (p str) (off i64)) -> GcConn
+  ;; Apply and validate peer SETTINGS entries from off (RFC 9113 Section 6.5.2), returning (cons err-code st).
+  (def- gc-settings-loop ((st GcConn) (p str) (off i64)) -> (pair i64 GcConn)
     (if (fx>= off (len p))
-      st
+      (cons 0 st)
       (let ((id (gc/rd-u16 p off))
             (v (gc/rd-u32 p (fx+ off 2)))
             (next (fx+ off 6)))
         (cond
           ((fx= id 1) (gc-settings-loop (gcconn-with-enc st (h2/acr-h2-hpack-set-proto-max (gcconn-enc st) v)) p next))
+          ((and (fx= id 2) (not (fx= v 0))) (cons 1 st))
           ((fx= id 3) (gc-settings-loop (gcconn-with-peer-max-streams st v) p next))
           ((fx= id 4)
-           (let ((delta (fx- v (gcconn-peer-init-win st))))
-             (gc-settings-loop
-               (gcconn-with-peer-init-win
-                 (gcconn-with-streams st (gc-adjust-wins (gcconn-streams st) (map-keys (gcconn-streams st)) delta))
-                 v)
-               p next)))
-          ((and (fx= id 5) (fx>= v 16384) (fx<= v 16777215))
-           (gc-settings-loop (gcconn-with-peer-max-frame st v) p next))
+           (if (fx> v 2147483647)
+             (cons 3 st)
+             (let* ((delta (fx- v (gcconn-peer-init-win st)))
+                    (ss (gcconn-streams st))
+                    (adj (gc-adjust-wins ss (map-keys ss) delta nil)))
+               (if (cdr adj)
+                 (cons 3 st)
+                 (gc-settings-loop (gcconn-with-peer-init-win (gcconn-with-streams st (car adj)) v) p next)))))
+          ((fx= id 5)
+           (if (or (fx< v 16384) (fx> v 16777215))
+             (cons 1 st)
+             (gc-settings-loop (gcconn-with-peer-max-frame st v) p next)))
           (t (gc-settings-loop st p next))))))
+
+  ;; Handle WINDOW_UPDATE enforcing RFC 9113 Section 6.9.1 zero-increment and 2^31 - 1 overflow rules.
+  (def- gc-on-window-update ((st GcConn) (sid i64) (inc i64)) -> (? GcConn) (!io !actors !try)
+    (cond
+      ((and (fx= inc 0) (fx= sid 0)) (gc-fatal st 1 "zero connection WINDOW_UPDATE"))
+      ((fx= inc 0)
+       (cond
+         ((has (gcconn-streams st) sid)
+          (gc-complete-stream (gc-push st (h2/acr-h2-frame-rst-stream sid 1)) sid 13 "zero stream WINDOW_UPDATE" (map)))
+         ((or (fx>= sid (gcconn-next-sid st)) (fx= (fxand sid 1) 0))
+          (gc-fatal st 1 "zero WINDOW_UPDATE on idle stream"))
+         (t (gc-push st (h2/acr-h2-frame-rst-stream sid 1)))))
+      ((fx= sid 0)
+       (let ((nw (fx+ (gcconn-conn-send-win st) inc)))
+         (if (fx> nw 2147483647)
+           (gc-fatal st 3 "connection window overflow")
+           (gc-drain (gcconn-with-conn-send-win st nw)))))
+      ((has (gcconn-streams st) sid)
+       (let* ((s (get (gcconn-streams st) sid))
+              (nw (fx+ (gcstream-send-win s) inc)))
+         (if (fx> nw 2147483647)
+           (gc-complete-stream (gc-push st (h2/acr-h2-frame-rst-stream sid 3)) sid 13 "stream send window overflow" (map))
+           (gc-drain (gc-put st sid (gcstream-with-send-win s nw))))))
+      (t st)))
 
   ;; Fail all streams above last-sid when GOAWAY arrives or all streams when connection closes.
   (def- gc-fail-streams ((st GcConn) (ks (list i64)) (last-sid i64) (code i64) (detail str))
@@ -1022,7 +1133,7 @@
           (cdr ks) last-sid code detail))))
 
   ;; Dispatch one incoming HTTP/2 frame on the streaming client connection.
-  (def- gc-on-frame ((st GcConn) (frame h2/H2Frame)) -> (? GcConn) (!actors !try)
+  (def- gc-on-frame ((st GcConn) (frame h2/H2Frame)) -> (? GcConn) (!io !actors !try)
     (let ((ftype (h2/h2frame-ftype frame))
           (flags (h2/h2frame-flags frame))
           (sid (h2/h2frame-stream-id frame))
@@ -1030,15 +1141,19 @@
       (cond
         ((not (fx= (gcconn-cont-sid st) 0))
          (if (or (not (fx= ftype 9)) (not (fx= sid (gcconn-cont-sid st))))
-           nil
+           (gc-fatal st 1 "expected CONTINUATION")
            (let ((chunks (cons payload (gcconn-cont-chunks st))))
              (cond
-               ((or (fx> (len chunks) 64) (fx> (gc/chunks-len chunks 0) 262144)) nil)
+               ((or (fx> (len chunks) 64) (fx> (gc/chunks-len chunks 0) 262144))
+                (gc-fatal st 11 "header block too large"))
                ((fx= (fxand flags 4) 0) (gcconn-with-cont-chunks st chunks))
                (t
                 (gc-finish-headers
                   (gcconn-with-cont-es (gcconn-with-cont-chunks (gcconn-with-cont-sid st 0) nil) nil)
                   sid (bytes-concat (reverse chunks)) (gcconn-cont-es st)))))))
+        ;; RFC 9113 Section 3.4: the server connection preface is a non-ACK SETTINGS frame.
+        ((and (not (gcconn-got-settings st)) (not (and (fx= ftype 4) (fx= (fxand flags 1) 0))))
+         (gc-fatal st 1 "first server frame must be SETTINGS"))
         ((fx= ftype 0) (gc-on-data st frame))
         ((fx= ftype 1)
          (let ((es (not (fx= (fxand flags 1) 0)))
@@ -1050,27 +1165,29 @@
         ((fx= ftype 3)
          (let ((ecode (gc/rd-u32 payload 0)))
            (gc-complete-stream st sid
-             (cond ((fx= ecode 8) 1) ((fx= ecode 7) 14) (t 13))
+             (cond ((fx= ecode 8) 1) ((fx= ecode 7) 14) ((fx= ecode 11) 8) (t 13))
              (cat "stream reset (HTTP/2 error " (str ecode) ")") (map))))
         ((fx= ftype 4)
          (if (not (fx= (fxand flags 1) 0)) st
-           (gc-drain (gc-push (gc-settings-loop st payload 0) (h2/acr-h2-frame-settings-ack)))))
+           (let ((r (gc-settings-loop st payload 0)))
+             (if (not (fx= (car r) 0))
+               (gc-fatal st (car r) "invalid SETTINGS")
+               (let ((st1 (gc-ctl-reserve (gcconn-with-got-settings (cdr r) t))))
+                 (if (null st1) nil (gc-drain (gc-push st1 (h2/acr-h2-frame-settings-ack)))))))))
+        ;; SETTINGS_ENABLE_PUSH=0 is always advertised, so PUSH_PROMISE is a PROTOCOL_ERROR.
+        ((fx= ftype 5) (gc-fatal st 1 "PUSH_PROMISE received with ENABLE_PUSH=0"))
         ((fx= ftype 6)
-         (if (fx= (fxand flags 1) 0) (gc-push st (h2/acr-h2-frame-ping payload t)) st))
+         (if (not (fx= (fxand flags 1) 0)) st
+           (let ((st1 (gc-ctl-reserve st)))
+             (if (null st1) nil (gc-push st1 (h2/acr-h2-frame-ping payload t))))))
         ((fx= ftype 7)
          (let ((lsid (fxand (gc/rd-u32 payload 0) 2147483647))
                (ecode (gc/rd-u32 payload 4)))
            (gc-fail-streams (gcconn-with-goaway-in st t) (map-keys (gcconn-streams st)) lsid 14
              (cat "connection GOAWAY (HTTP/2 error " (str ecode) ")"))))
         ((fx= ftype 8)
-         (let ((inc (fxand (gc/rd-u32 payload 0) 2147483647)))
-           (cond
-             ((fx= inc 0) st)
-             ((fx= sid 0) (gc-drain (gcconn-with-conn-send-win st (fx+ (gcconn-conn-send-win st) inc))))
-             ((has (gcconn-streams st) sid)
-              (let ((s (get (gcconn-streams st) sid)))
-                (gc-drain (gc-put st sid (gcstream-with-send-win s (fx+ (gcstream-send-win s) inc))))))
-             (t st))))
+         (gc-on-window-update st sid (fxand (gc/rd-u32 payload 0) 2147483647)))
+        ((fx= ftype 9) (gc-fatal st 1 "unexpected CONTINUATION"))
         (t st))))
 
   ;; Expire active streams whose per-RPC deadline elapsed, sending RST_STREAM(CANCEL).
@@ -1119,7 +1236,7 @@
 
   ;; Frame reader actor for a streaming client connection.
   (def- gc-reader-loop ((tr h2/H2Transport) (buf str) (coord (pid GcMsg))) -> sym (!io !actors !try)
-    (match (h2/acr-h2-decode-frame buf 16384)
+    (match (gs-decode-frame-impl buf)
       ((h2/H2FrameOk frame rest)
        (if (not (gt/grpc-send coord (GcInFrame frame)))
          'coord-gone
@@ -1140,8 +1257,7 @@
       (recv-match
         ((GcInFrame frame)
          (if (gt/grpc-send reader (GcReadNext))
-           (let ((r (gc-on-frame st frame)))
-             (if (null r) (progn (gc-shutdown st "protocol error") nil) r))
+           (gc-on-frame st frame)
            (progn (gc-shutdown st "reader unavailable") nil)))
         ((GcInEnd _code detail)
          (let ((st1 (gc-shutdown st detail)))
@@ -1195,7 +1311,7 @@
                               ((reader (pid GcReadAck))
                                (spawn (lambda () (monitor me) (gt/tr-watch tr) (gc-reader-loop tr "" me)) nil))
                               (st (make-gcconn tr scheme auth (h2/acr-h2-hpack-new 4096) (h2/acr-h2-hpack-new 4096)
-                                    (map) 1 0 nil nil (gc-conn-win) 0 65535 65535 16384 100 nil mr ms nil)))
+                                    (map) 1 0 nil nil (gc-conn-win) 0 65535 65535 16384 100 nil nil 0 mr ms nil)))
                          (monitor reader)
                          (gc-loop st reader)))
                        nil)))

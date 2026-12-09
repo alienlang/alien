@@ -11,6 +11,8 @@
 ;;; 5. Group commits at exactly 64 MiB and 64 MiB + 1 byte both commit (one chunk, then two), a group commit past the cap
 ;;;    also commits through the append-file path, and an automatic checkpoint of a snapshot past the string cap is a
 ;;;    checkpoint error instead of a raise after the commit was acknowledged.
+;;; 6. pager_schema: a failed schema.aps rename (renameat EIO) must fail the open and unlink schema.aps.tmp, so no
+;;;    stale temporary file is left beside the table (like pager_vacuum's pager.db.vac cleanup).
 ;;; Permission-based cases print [SKIP] when permission bits are not enforced (root). The strace cases (renameat EIO,
 ;;; fdatasync EIO, openat EACCES on wal.2, each aimed at one path with -P) print [SKIP] when strace is missing, cannot
 ;;; trace, or this binary is not x86-64 (under qemu-user strace would trace the emulator).
@@ -20,6 +22,7 @@
 (import db.store :as st)
 (import db.wal :as wal)
 (import db.storage :as stor)
+(import db.pager_schema :as ps)
 (import sh :as sh)
 
 ;; One transaction body as the storage commit entrypoints take it.
@@ -261,9 +264,9 @@
               (r44-chk "unreadable: the fenced handle refuses writes" (not (r44-ok-p r2)))
               (r44-reopen-check dir (stor/DurableTier2Sync) "unreadable" 1 (list 1) (list 2))))))))
 
-;; HIGH-1: a checkpoint fenced after its MANIFEST rename (the directory fsync fails in a write-only directory) returns
-;; a fenced handle at epoch 2. A checkpoint on that handle must be refused like every other write; it rewrote MANIFEST
-;; to epoch 3, unlinked the epoch 2 files and opened a live WAL fd on the fenced handle.
+;; M3 + HIGH-1: with pre-rename directory fsync in ckpt-stage, a write-only directory (chmod 300) fails the checkpoint
+;; cleanly with DbErrIo BEFORE renaming MANIFEST (leaving MANIFEST and the handle intact at epoch 1). Post-rename
+;; fencing is covered by r44-rename-unreadable and r44-child-walopen-ckpt.
 (def- r44-fenced-ckpt ((root str)) -> bool (!io !fs !fs-ro !try !exec)
   (let ((dir (cat root "/fenced")))
     (match (stor/disk-db-create dir "0123456789abcdef" (stor/DurableTier2Sync) 1000 0)
@@ -273,24 +276,17 @@
               (_m (sh/chmod "300" dir))
               (ck (stor/disk-db-checkpoint (r44-out-db r1)))
               (_r (sh/chmod "700" dir))
-              (fh (match ck ((res/Ok h) h) ((res/Err _) (r44-out-db r1))))
-              (fenced (match ck ((res/Ok h) (and (stor/diskdb-fenced-p h) (fx= (stor/diskdb-epoch h) 2))) (_ nil)))
-              (ck2 (stor/disk-db-checkpoint fh))
-              (refused (match ck2 ((res/Err (dbt/DbErrUncertainWrite _)) t) (_ nil)))
-              (fin (match ck2 ((res/Ok h3) h3) ((res/Err _) fh)))
-              (w (r44-put fin (r44-one 2) nil))
-              (_c (stor/disk-db-close (r44-out-db w)))
-              (kept (and (r44-exists-p (cat dir "/ckpt.2.adbc")) (r44-exists-p (cat dir "/wal.2.adbw"))
-                         (not (r44-exists-p (cat dir "/ckpt.3.adbc"))))))
-         (and (r44-chk "fenced: a directory fsync failure after the rename fences the handle at epoch 2" fenced)
-              (r44-chk "fenced: a checkpoint on the fenced handle is refused" refused)
-              (r44-chk "fenced: MANIFEST stays at epoch 2 with its files" kept)
-              (r44-chk "fenced: the fenced handle refuses writes" (not (r44-ok-p w)))
-              (r44-reopen-check dir (stor/DurableTier2Sync) "fenced" 2 (list 1) (list 2))))))))
+              (pre-io (match ck ((res/Err (dbt/DbErrIo _)) t) (_ nil)))
+              (h (match ck ((res/Ok h2) h2) ((res/Err _) (r44-out-db r1))))
+              (w (r44-put h (r44-one 2) nil))
+              (_c (stor/disk-db-close (r44-out-db w))))
+         (and (r44-chk "fenced: pre-rename dir fsync failure in chmod 300 fails cleanly with DbErrIo" pre-io)
+              (r44-chk "fenced: handle remains usable at epoch 1 when pre-rename dir fsync fails"
+                       (and (r44-ok-p w) (fx= (stor/diskdb-epoch (r44-out-db w)) 1)))
+              (r44-reopen-check dir (stor/DurableTier2Sync) "fenced" 1 (list 1 2) nil)))))))
 
-;; HIGH-2: reopening a database with a torn WAL tail rolls it to epoch 2. When that rollover fails after its MANIFEST
-;; rename (directory fsync in a write-only directory) the open must fail and release the lock, instead of returning a
-;; fenced handle, and the next open finds epoch 2 with row 1 and no torn tail.
+;; M3 + HIGH-2: reopening a database with a torn WAL tail in a write-only directory (chmod 300) fails cleanly with
+;; DbErrIo during pre-rename dir fsync and releases the lock; the next open after chmod 700 rolls cleanly to epoch 2.
 (def- r44-torn-rollover ((root str)) -> bool (!io !fs !fs-ro !try !exec)
   (let ((dir (cat root "/torn")))
     (if (not (r44-make-torn dir (stor/DurableTier2Sync)))
@@ -298,9 +294,9 @@
       (let* ((_m (sh/chmod "300" dir))
              (o (stor/disk-db-open-mode dir 1000 0 (stor/DurableTier2Sync)))
              (_r (sh/chmod "700" dir))
-             (failed (match o ((res/Err (dbt/DbErrUncertainWrite _)) t) (_ nil)))
+             (failed (match o ((res/Err (dbt/DbErrIo _)) t) (_ nil)))
              (_o (match o ((res/Ok d) (stor/disk-db-close d)) (_ t))))
-        (and (r44-chk (cat "torn: a rollover failing after its rename fails the open: " (r44-open-kind o)) failed)
+        (and (r44-chk (cat "torn: pre-rename dir fsync failure fails open cleanly: " (r44-open-kind o)) failed)
              (r44-reopen-check dir (stor/DurableTier2Sync) "torn" 2 (list 1) nil))))))
 
 ;; True when permission bits do not stop this process (root): a rename inside a read-only directory or a directory fsync
@@ -415,7 +411,8 @@
               (nofd (stor/make-diskdb (stor/diskdb-dir d1) (stor/diskdb-mode d1) (stor/diskdb-epoch d1)
                                       (stor/diskdb-wal-bytes d1) (stor/diskdb-ckpt-thresh d1) (stor/diskdb-engine d1)
                                       (stor/diskdb-crc-tbl d1) -1 (stor/diskdb-lock-fd d1)
-                                      (stor/diskdb-wal-scratch d1) (stor/diskdb-wal-alloc-end d1)))
+                                      (stor/diskdb-wal-scratch d1) (stor/diskdb-wal-alloc-end d1)
+                                      (stor/diskdb-last-ckpt-err d1)))
               (blob (r44-blob 4000000))
               (b (xa-try (lambda () (stor/disk-db-exec-batch-checked nofd (r44-bodies 400 416 blob blob nil)))))
               (d2 (r44-try-db b nofd))
@@ -444,6 +441,8 @@
          (and (r44-chk "ckpt cap: the first commit auto-checkpoints to epoch 2"
                        (and (r44-ok-p r1) (fx= (stor/diskdb-epoch d1) 2)))
               (r44-chk (cat "ckpt cap: a 68 MB group commit is acknowledged: " (r44-kind b)) (equal (r44-kind b) "ok"))
+              (r44-chk "ckpt cap: failed auto-ckpt is recorded on the handle"
+                       (and (stor/disk-db-ckpt-failed-p d2) (fx> (len (stor/disk-db-last-ckpt-err d2)) 0)))
               (r44-chk "ckpt cap: the failed automatic checkpoint leaves epoch 2" (fx= (stor/diskdb-epoch d2) 2))
               (r44-chk (cat "ckpt cap: an explicit checkpoint is DbErrRange: " (str (vec-ref ck 1))) ck-range)
               (r44-reopen-check dir (stor/DurableTier2Sync) "ckpt cap" 2 (list 1 300 316) nil)))))))
@@ -515,6 +514,18 @@
          (re (r44-reopen-check dir (stor/DurableWalBuffered) "walopen roll" 2 (list 1) nil)))
     (if (and failed re) "R44_WALOPEN_ROLL_OK" (cat "FAIL walopen roll: " (r44-open-kind o)))))
 
+;; Strace child (renameat EIO on schema.aps): creating a new pager_schema table must fail with PS-ERR-IO and leave
+;; neither schema.aps nor the temporary schema.aps.tmp behind. Before the fix the temporary file was left in place.
+(def r44-child-schema-rename ((dir str)) -> str (!io !fs !fs-ro !try)
+  (let* (((s0 !i64-vec) (ps/pschema-open dir (list (ps/make-pcol "v" 'i64)) 64 0))
+         (err (i64-vec-ref s0 (ps/pschema-ix-err)))
+         (_c (ps/pschema-close s0))
+         (tmp-gone (null (sys-stat (cat dir "/schema.aps.tmp"))))
+         (aps-gone (null (sys-stat (cat dir "/schema.aps")))))
+    (if (and (fx= err (ps/PS-ERR-IO)) tmp-gone aps-gone)
+      "R44_SCHEMA_RENAME_OK"
+      (cat "FAIL schema rename: err=" (str err) " tmp-gone=" (str tmp-gone) " aps-gone=" (str aps-gone)))))
+
 ;; True when this test binary is an x86-64 ELF (e_machine 62).
 (def- r44-x86-64-p () -> bool (!io !fs-ro !try)
   (let ((r (xa-try (lambda () -> str (read-file (car (sys-argv)))))))
@@ -530,7 +541,7 @@
          (out (cat (nth 1 r) (nth 2 r))))
     (r44-chk (cat child ": " out) (and (fx= (car r) 0) (fx>= (string-find out tag 0) 0)))))
 
-;; Runs the four strace cases, or reports them skipped when strace cannot run them here.
+;; Runs the five strace cases, or reports them skipped when strace cannot run them here.
 (def- r44-strace-cases ((root str)) -> bool (!io !fs !fs-ro !try !exec)
   (let ((strace (sh/which "strace")))
     (if (or (null strace) (not (r44-x86-64-p))
@@ -547,8 +558,28 @@
              (c (r44-traced sp (cat root "/walopen-ckpt") "wal.2.adbw" "openat" "EACCES" 2
                             "r44-child-walopen-ckpt" "R44_WALOPEN_CKPT_OK"))
              (d (and (r44-chk "walopen roll: setup" torn-ok)
-                     (r44-traced sp roll "wal.2.adbw" "openat" "EACCES" 2 "r44-child-walopen-roll" "R44_WALOPEN_ROLL_OK"))))
-        (and a b c d)))))
+                     (r44-traced sp roll "wal.2.adbw" "openat" "EACCES" 2 "r44-child-walopen-roll" "R44_WALOPEN_ROLL_OK")))
+             (sdir (cat root "/schema-rename"))
+             (_m (sys-mkdir sdir))
+             (e (r44-traced sp sdir "schema.aps" "renameat" "EIO" 1 "r44-child-schema-rename" "R44_SCHEMA_RENAME_OK")))
+        (and a b c d e)))))
+
+;; M7 regression: a symlink planted at schema.aps.tmp must never truncate or overwrite its target when opening a
+;; pager_schema table (schema-write unlinks stale staging and opens with O_CREAT|O_EXCL|O_NOFOLLOW).
+(def- r44-schema-symlink ((root str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((sdir (cat root "/m7-symlink"))
+         (_m (sys-mkdir sdir))
+         (victim (cat root "/m7-victim.txt"))
+         (sentinel "DO-NOT-TRUNCATE-M7")
+         (_w (bytes-write-file sentinel victim 420))
+         (ln-r (sys-exec (list "ln" "-s" victim (cat sdir "/schema.aps.tmp")) ""))
+         ((s0 !i64-vec) (ps/pschema-open sdir (list (ps/make-pcol "v" 'i64)) 64 0))
+         (err (i64-vec-ref s0 (ps/pschema-ix-err)))
+         (_c (ps/pschema-close s0))
+         (after (read-file victim)))
+    (and (r44-chk "M7 symlink fixture created" (fx= (car ln-r) 0))
+         (r44-chk (cat "M7 schema open succeeds safely (err=" (str err) ")") (fx= err 0))
+         (r44-chk "M7 symlink target untouched and not truncated" (equal after sentinel)))))
 
 ;; Runs every case in a private scratch directory that is always removed, returning the pass tag or raising.
 (def main () -> str (!io !fs !fs-ro !try !exec)
@@ -559,6 +590,7 @@
                        (c (r44-batch-cap root))
                        (c2 (r44-batch-nofd root))
                        (d (r44-ckpt-cap root))
+                       (m7 (r44-schema-symlink root))
                        (e (r44-strace-cases root)))
-                  (and a b c c2 d e))))))
+                  (and a b c c2 d m7 e))))))
     (if ok "OPUS_R44_STORAGE_SEAL_OK" (error "opus_r44_storage_seal: FAILED (see the [FAIL] lines above)"))))

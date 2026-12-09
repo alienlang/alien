@@ -34,6 +34,7 @@
 #include <linux/futex.h>
 
 #include "../../ext/ml/rt_ffi_api.h"
+#include "../../ext/ml/rt_dlpack.h"
 
 /* -------------------------------------------------------------------------
  * Utilities & Timing
@@ -1435,9 +1436,124 @@ static int run_bench(const char *daemon_bin) {
     return g_fails == 0 ? 0 : 1;
 }
 
+/* -------------------------------------------------------------------------
+ * Mode 5: Mock-CUDA CUstream ABA Guard Regression (CPU-runnable via mock libcuda)
+ * ------------------------------------------------------------------------- */
+
+static int count_log_exact(const char *path, const char *needle) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) return 0;
+    int count = 0;
+    char line[256];
+    size_t nlen = strlen(needle);
+    while (fgets(line, sizeof(line), fp) != NULL) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) len--;
+        if (len == nlen && memcmp(line, needle, nlen) == 0) count++;
+    }
+    fclose(fp);
+    return count;
+}
+
+static int run_aba_mock(const char *log_path) {
+    printf("[ABA-MOCK] Verifying CUstream ABA cuStreamWaitEvent/cuEventSynchronize guards...\n");
+    setenv("ALIEN_ML_PLAN_CGRAPH", "1", 1);
+    RtFfiState *ctx = alien_ml_ffi_gpu_create("cuda", 0, 0);
+    chk(ctx != NULL && alien_ml_ffi_gpu_is_cuda(ctx) == 1, "aba mock cuda ctx");
+    if (!ctx || g_fails > 0) {
+        if (ctx) alien_ml_ffi_destroy(ctx);
+        return 1;
+    }
+
+    void *in_mem = NULL;
+    void *out_mem = NULL;
+    chk(posix_memalign(&in_mem, 256, 256) == 0 && in_mem != NULL, "aba aligned in_mem");
+    chk(posix_memalign(&out_mem, 256, 256) == 0 && out_mem != NULL, "aba aligned out_mem");
+    if (!in_mem || !out_mem) {
+        free(in_mem);
+        free(out_mem);
+        alien_ml_ffi_destroy(ctx);
+        return 1;
+    }
+    float *in_f = (float *)in_mem;
+    for (int i = 0; i < 64; ++i) in_f[i] = (float)(i + 1);
+    memset(out_mem, 0, 256);
+
+    uint64_t cur_stream = 0u;
+    chk(alien_ml_dlpack_get_stream(ctx, &cur_stream) == RT_FFI_OK && cur_stream != 0u, "aba get_stream");
+
+    RtDlPtrArg in_arg = { (uint64_t)(uintptr_t)in_mem, 64, RT_FFI_F32, 0u };
+    RtDlPtrArg out_arg = { (uint64_t)(uintptr_t)out_mem, 64, RT_FFI_F32, 0u };
+
+    /* 1. Async eager 2-op plan populates cu_pool (op0 intermediate freed to pool) and records dlpack_pool_ev on cur_stream. */
+    int64_t p_eager = (int64_t)ffi_cmd_u64(
+        ctx, "PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 1;NOPS 2;EW_BINARY add p:0 p:0;EW_BINARY add r:0 p:0");
+    chk(p_eager > 0, "aba eager plan created");
+    chk(alien_ml_dlpack_plan_run_ptrs(ctx, p_eager, cur_stream, 1, &in_arg, 1, &out_arg,
+                                      RT_DLPACK_RUN_ASYNC | RT_DLPACK_RUN_NO_CGRAPH) == RT_FFI_OK,
+        "aba eager run 1");
+
+    /* 1a. Same-stream async eager run must wait on dlpack_pool_ev via cuStreamWaitEvent (ABA guard). */
+    int w0 = count_log_exact(log_path, "cuStreamWaitEvent");
+    chk(alien_ml_dlpack_plan_run_ptrs(ctx, p_eager, cur_stream, 1, &in_arg, 1, &out_arg,
+                                      RT_DLPACK_RUN_ASYNC | RT_DLPACK_RUN_NO_CGRAPH) == RT_FFI_OK,
+        "aba eager run 2");
+    int w1 = count_log_exact(log_path, "cuStreamWaitEvent");
+    chk(w1 > w0, "dlp_exec_eager same-stream ABA guard calls cuStreamWaitEvent");
+
+    /* 1b. rt_cuda_alloc_dev same-stream pool reuse after alien_ml_dlpack_set_stream must also call cuStreamWaitEvent. */
+    chk(alien_ml_dlpack_set_stream(ctx, cur_stream) == RT_FFI_OK, "aba set_stream cur_stream");
+    int w2 = count_log_exact(log_path, "cuStreamWaitEvent");
+    uint64_t h_alloc = ffi_cmd_u64(ctx, "ALLOC f32 64");
+    chk(h_alloc > 0, "aba ALLOC f32 64");
+    int w3 = count_log_exact(log_path, "cuStreamWaitEvent");
+    chk(w3 > w2, "rt_cuda_alloc_dev same-stream ABA guard calls cuStreamWaitEvent");
+    if (h_alloc > 0) chk(alien_ml_ffi_free(ctx, h_alloc) == RT_FFI_OK, "aba free alloc");
+    chk(alien_ml_dlpack_set_stream(ctx, RT_DLPACK_STREAM_RESTORE) == RT_FFI_OK, "aba restore stream");
+
+    /* 2. Async CUDA Graph replay records pl->cg_async_ev; next same-stream replay & eager must wait on it. */
+    int64_t p_cg = (int64_t)ffi_cmd_u64(ctx, "PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 0;NOPS 1;EW_BINARY add p:0 p:0");
+    chk(p_cg > 0, "aba cg plan created");
+    /* Run 1 captures graph; Run 2 replays async and arms cg_async_ev on cur_stream. */
+    chk(alien_ml_dlpack_plan_run_ptrs(ctx, p_cg, cur_stream, 1, &in_arg, 1, &out_arg, RT_DLPACK_RUN_ASYNC) == RT_FFI_OK,
+        "aba cg capture run");
+    chk(alien_ml_dlpack_plan_run_ptrs(ctx, p_cg, cur_stream, 1, &in_arg, 1, &out_arg, RT_DLPACK_RUN_ASYNC) == RT_FFI_OK,
+        "aba cg async replay 1");
+    int w4 = count_log_exact(log_path, "cuStreamWaitEvent");
+    chk(alien_ml_dlpack_plan_run_ptrs(ctx, p_cg, cur_stream, 1, &in_arg, 1, &out_arg, RT_DLPACK_RUN_ASYNC) == RT_FFI_OK,
+        "aba cg async replay 2");
+    int w5 = count_log_exact(log_path, "cuStreamWaitEvent");
+    chk(w5 > w4, "dlp_cg_replay same-stream ABA guard calls cuStreamWaitEvent");
+
+    /* 2b. Eager run on same stream after async CG replay must also wait on pl->cg_async_ev. */
+    int w6 = count_log_exact(log_path, "cuStreamWaitEvent");
+    chk(alien_ml_dlpack_plan_run_ptrs(ctx, p_cg, cur_stream, 1, &in_arg, 1, &out_arg,
+                                      RT_DLPACK_RUN_ASYNC | RT_DLPACK_RUN_NO_CGRAPH) == RT_FFI_OK,
+        "aba eager after cg async");
+    int w7 = count_log_exact(log_path, "cuStreamWaitEvent");
+    chk(w7 > w6, "dlp_exec_eager after async CG replay same-stream ABA guard calls cuStreamWaitEvent");
+
+    /* 2c. PLAN_FREE joins pending async replay via cuEventSynchronize(pl->cg_async_ev) rather than stream ptr only. */
+    int ev0 = count_log_exact(log_path, "cuEventSynchronize");
+    char cmd[64];
+    snprintf(cmd, sizeof(cmd), "PLAN_FREE %" PRId64, p_cg);
+    chk(ffi_cmd_ok(ctx, cmd), "aba free cg plan");
+    int ev1 = count_log_exact(log_path, "cuEventSynchronize");
+    chk(ev1 > ev0, "rt_plan_async_join synchronizes cg_async_ev via cuEventSynchronize");
+
+    snprintf(cmd, sizeof(cmd), "PLAN_FREE %" PRId64, p_eager);
+    chk(ffi_cmd_ok(ctx, cmd), "aba free eager plan");
+    chk(alien_ml_ffi_destroy(ctx) == RT_FFI_OK, "aba destroy ctx");
+    free(in_mem);
+    free(out_mem);
+    printf("[ABA-MOCK] Complete: waits=(%d->%d, %d->%d, %d->%d, %d->%d) evsync=(%d->%d) fails=%d\n",
+           w0, w1, w2, w3, w4, w5, w6, w7, ev0, ev1, g_fails);
+    return g_fails == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s --hostile [--cpu] | --tsan | --parity <daemon> | --bench <daemon>\n", argv[0]);
+        fprintf(stderr, "Usage: %s --hostile [--cpu] | --tsan | --aba-mock <log> | --parity <daemon> | --bench <daemon>\n", argv[0]);
         return 2;
     }
     if (strcmp(argv[1], "--hostile") == 0) {
@@ -1446,6 +1562,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "--tsan") == 0) {
         return run_tsan_stress();
+    }
+    if (strcmp(argv[1], "--aba-mock") == 0 && argc >= 3) {
+        return run_aba_mock(argv[2]);
     }
     if (strcmp(argv[1], "--parity") == 0 && argc >= 3) {
         return run_parity(argv[2]);

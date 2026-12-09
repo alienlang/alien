@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 57 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 62 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -238,13 +238,36 @@ pub fn xa_air_m4b_tmpl_link_at(s: Val, i: Val, n: Val) -> Val {
     }
 }
 
-/// Parse one shard table into its #(text labels pieces link) sub-index, where link is the offset of its link line or -1,
-/// and add its records to the shared name maps. Returns (sub o1 o2); an empty shard (a stubbed or routine-free table)
-/// contributes no records.
-pub fn xa_air_m4b_tmpl_shard(lut: Val, text: Val, shard: Val, o1: Val, o2: Val) -> Val {
+/// Read the optional feature-precondition lines between link metadata and machine records (public: the MIR
+/// emitter in src/xa_comp_mod_mir.aln reads them too, so a per-module XAO build must link it).
+pub fn xa_air_m4b_tmpl_read_fpre(text: Val, i: Val, n: Val, p: Val) -> Val {
+    if ((i >= n) || (!(al_truthy(&(string_eq_at(text, i, "(fpre ")))))) {
+        cons(i, p)
+    } else {
+        let start = al_wrap((i + 6));
+        let e = string_find(text, " ", start);
+        let eol = string_find(text, "\n", start);
+        let name = if (e > start) {
+            (&text[start..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else {
+            ""
+        };
+        if ((name == "") ||
+            (!(eol == al_wrap((e + 10)))) ||
+            (!(al_truthy(&(string_eq_at(text, e, " avx2-fma)"))))) ||
+            al_truthy(&(xa_sb_get_val(name, p)))) {
+            xa_air_m4b_tmpl_corrupt()
+        } else {
+            xa_air_m4b_tmpl_read_fpre(text, al_wrap((eol + 1)), n, xa_sb_put(name, true, p))
+        }
+    }
+}
+
+/// Parse the shard sub-index and extend the shared record and feature-precondition name maps.
+pub fn xa_air_m4b_tmpl_shard(lut: Val, text: Val, shard: Val, o1: Val, o2: Val, fpre: Val) -> Val {
     let n = text.len();
     if (n == 0) {
-        vec![vec![text, vec![], vec![], -1], o1, o2]
+        vec![vec![text, vec![], vec![], -1], o1, o2, fpre]
     } else {
         let e1 = string_find(text, "\n", 0);
         let e2 = (if (e1 < 0) { -1 } else { string_find(text, "\n", al_wrap((e1 + 1))) });
@@ -254,33 +277,60 @@ pub fn xa_air_m4b_tmpl_shard(lut: Val, text: Val, shard: Val, o1: Val, o2: Val) 
             let lk = xa_air_m4b_tmpl_link_at(text, al_wrap((e2 + 1)), n);
             let r0 = (if (lk < 0) { al_wrap((e2 + 1)) } else { al_wrap((string_find(text, "\n", lk) + 1)) });
             let dict_2 = xa_air_list_to_vec(xa_air_m4b_tmpl_words(text, 0, e1, None));
-            let recs = xa_air_m4b_tmpl_records(lut, text, r0, n, dict_2, shard, o1, o2);
+            let features = xa_air_m4b_tmpl_read_fpre(text, r0, n, fpre);
+            let recs = xa_air_m4b_tmpl_records(lut, text, head(features), n, dict_2, shard, o1, o2);
             vec![
                 vec![text, dict_2, xa_air_m4b_tmpl_pieces(lut, text, al_wrap((e1 + 1)), e2, None), lk],
                 head(recs),
-                tail(recs)
+                tail(recs),
+                tail(features)
             ]
         }
     }
 }
 
 /// Parse the shard tables in order, numbering them exactly as the record starts encode them.
-pub fn xa_air_m4b_tmpl_index_loop(lut: Val, texts: Val, shard: Val, subs: Val, o1: Val, o2: Val) -> Val {
+pub fn xa_air_m4b_tmpl_index_loop(lut: Val, texts: Val, shard: Val, subs: Val, o1: Val, o2: Val, fpre: Val) -> Val {
     if texts.is_none() {
-        vec![xa_air_list_to_vec(reverse(subs)), None, None, o1, lut, o2]
+        vec![xa_air_list_to_vec(reverse(subs)), None, None, o1, lut, o2, fpre]
     } else if (shard >= xa_air_m4b_tmpl_max_shards()) {
         xa_air_m4b_tmpl_corrupt()
     } else {
-        let r = xa_air_m4b_tmpl_shard(lut, head(texts), shard, o1, o2);
-        xa_air_m4b_tmpl_index_loop(lut, tail(texts), al_wrap((shard + 1)), cons(head(r), subs), nth(1, r), nth(2, r))
+        let r = xa_air_m4b_tmpl_shard(lut, head(texts), shard, o1, o2, fpre);
+        xa_air_m4b_tmpl_index_loop(lut, tail(texts), al_wrap((shard + 1)), cons(head(r), subs), nth(1, r), nth(2, r), nth(3, r))
     }
 }
 
 /// Parse every shard's dictionary, pool and record starts once per air-m4b compile; the runtime workers share the
-/// result. Returns #(subs nil nil records lut o2-records); all-empty shards have no records, so every routine
-/// compiles live.
+/// result. Empty shards have no records, so their routines compile live.
 pub fn xa_air_m4b_tmpl_index(texts: Val) -> Val {
-    xa_air_m4b_tmpl_index_loop(xa_air_m4b_tmpl_lut(255, None), texts, 0, None, HashMap::new(), HashMap::new())
+    xa_air_m4b_tmpl_index_loop(xa_air_m4b_tmpl_lut(255, None), texts, 0, None, HashMap::new(), HashMap::new(), HashMap::new())
+}
+
+/// Expose shard feature metadata for whole-runtime equality checks.
+pub fn xa_air_m4b_tmpl_fpre_table(index: Val) -> Val {
+    al_at(index, 6)
+}
+
+/// Read only the generated feature metadata without decoding machine records or allocating the large label dictionaries.
+pub fn xa_air_m4b_tmpl_fpre_only(texts: Val, p: Val) -> Val {
+    if texts.is_none() {
+        p
+    } else {
+        let s = head(texts);
+        let n = s.len();
+        let e1 = (if (n > 0) { string_find(s, "\n", 0) } else { -1 });
+        let e2 = (if (e1 >= 0) { string_find(s, "\n", al_wrap((e1 + 1))) } else { -1 });
+        let lk = (if (e2 >= 0) { xa_air_m4b_tmpl_link_at(s, al_wrap((e2 + 1)), n) } else { -1 });
+        let r0 = (if (lk >= 0) { al_wrap((string_find(s, "\n", lk) + 1)) } else { al_wrap((e2 + 1)) });
+        let next = (if (e2 >= 0) { tail(xa_air_m4b_tmpl_read_fpre(s, r0, n, p)) } else { p });
+        xa_air_m4b_tmpl_fpre_only(tail(texts), next)
+    }
+}
+
+/// True when the shard records a computed AVX2/FMA precondition for this routine.
+pub fn xa_air_m4b_tmpl_fpre_p(index: Val, name: Val) -> Val {
+    xa_sb_has_p(name, xa_air_m4b_tmpl_fpre_table(index))
 }
 
 /// Return the packed start of the record to link for a routine into module `mod`: its -O2 variant when the module
@@ -561,14 +611,13 @@ fn xa_air_m4b_tmpl_have_jit_alts_p(alts: Val, recs: Val) -> Val {
     }
 }
 
-/// Return (routine-names aliases records), optionally binding the compact static alternatives.
-pub fn xa_air_m4b_tmpl_standalone_link_info(index: Val, compact_p: Val) -> Val {
+/// Return (routine-names aliases records), binding the given alias list `alts` when non-nil and present in shards.
+pub fn xa_air_m4b_tmpl_standalone_link_info_alts(index: Val, alts: Val) -> Val {
     let li = xa_air_m4b_tmpl_link_info(index, 0, None, HashMap::new());
     let recs = al_at(index, 3);
-    let alts = xa_air_rt_standalone_jit_alts();
     if li.is_none() {
         None
-    } else if (!al_truthy(&(compact_p))) {
+    } else if alts.is_none() {
         vec![head(li), tail(li), recs]
     } else if al_truthy(&(xa_air_m4b_tmpl_have_jit_alts_p(alts, recs))) {
         let link = xa_air_rt_standalone_jit_aliases(alts, recs, tail(li));
@@ -576,6 +625,11 @@ pub fn xa_air_m4b_tmpl_standalone_link_info(index: Val, compact_p: Val) -> Val {
     } else {
         None
     }
+}
+
+/// Return (routine-names aliases records), optionally binding the compact static alternatives.
+pub fn xa_air_m4b_tmpl_standalone_link_info(index: Val, compact_p: Val) -> Val {
+    xa_air_m4b_tmpl_standalone_link_info_alts(index, (if al_truthy(&(compact_p)) { xa_air_rt_standalone_jit_alts() } else { None }))
 }
 
 /// Emit original runtime entry labels for the alternatives reached by the standalone dependency walk.

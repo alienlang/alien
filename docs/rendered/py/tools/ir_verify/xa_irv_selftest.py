@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 85 fns, 0 structs | 23 effectful]
-# effects: spawn=1
+# [Alien pure view (python) | 92 fns, 0 structs | 26 effectful]
+# effects: sys-exec=1, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -37,6 +37,9 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_map_get_or(m, k, d):  # preserves nil values when key is present
+    if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
+    return m[k] if k in m else d
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Two dump forms in one file: the first verifies, the second (never checked before) violates Rule P1.
@@ -497,7 +500,47 @@ def xav_air_mir_pos_group_02() -> list[Any]:
         xav_amir_pos("air-mir-pos-r28-self-tailguard", "xfn_r28_pos_1", 0, True, [0, "xfn_r28_pos_1"], [18, 5], [1, 5, 4], [20, 0], [1, 4, 5], [19, 5], [15, 11, "xfn_r28_pos_1"], [4, 0, 8], [7, "rt_tail_guard"])
     ]
 
-# Positive MIR fixtures 03, entries 32-50 of xav-air-mir-positive-tests, in original suite order.
+# Builtin closure-name fixture covering strbuf, bytes scanners, fd reads/writes, FFI, and u8-vec word/copy/fill.
+# local
+def xav_air_pos_builtin_clo_fixture() -> tuple[Any, Any]:
+    return cons(
+        "air-pos-r28-builtin-clo-strbuf-fd",
+        [
+            sym("air-module"),
+            sym("m"),
+            [
+                sym("func"),
+                sym("f"),
+                None,
+                sym("->"),
+                [sym("val")],
+                [
+                    sym("block"),
+                    sym("entry"),
+                    None,
+                    [sym("="), [sym("a"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("strbuf-new")]]],
+                    [sym("="), [sym("b"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("bytes-find-non-ascii")]]],
+                    [sym("="), [sym("c"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("sys-fd-read-ptr")]]],
+                    [sym("="), [sym("d"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-copy-str")]]],
+                    [sym("="), [sym("e"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("ffi-memcpy")]]],
+                    [sym("="), [sym("f"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-copy-str-2d")]]],
+                    [sym("="), [sym("g"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-blit-2d")]]],
+                    [sym("="), [sym("h"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("bytes-find-html-special")]]],
+                    [sym("="), [sym("i"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-u16-at")]]],
+                    [sym("="), [sym("j"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-u32-at")]]],
+                    [sym("="), [sym("k"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-u56-at")]]],
+                    [sym("="), [sym("l"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-set-u16")]]],
+                    [sym("="), [sym("m"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-set-u32")]]],
+                    [sym("="), [sym("n"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-set-u56")]]],
+                    [sym("="), [sym("o"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-copy")]]],
+                    [sym("="), [sym("p"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-fill")]]],
+                    [sym("ret"), sym("a")]
+                ]
+            ]
+        ]
+    )
+
+# Positive MIR fixtures 03, entries 32-51 of xav-air-mir-positive-tests, in original suite order.
 # local
 def xav_air_mir_pos_group_03() -> list[Any]:
     return [
@@ -631,33 +674,10 @@ def xav_air_mir_pos_group_03() -> list[Any]:
         xav_amir_pos("air-mir-pos-r16-ror64-op183", "xfn_r16r_pos_1", 0, True, [0, "xfn_r16r_pos_1"], [1, 0, 7], [183, 0, 33], [1, 1, 6], [183, 1, 1], [183, 1, 63], [21]),
         xav_amir_pos("air-mir-pos-p1c-sib-tzcnt-rmw", "xfn_p1c_pos_1", 0, True, [0, "xfn_p1c_pos_1"], [187, 0, 7, 6], [188, 7, 6, 0, 8], [189, 1, 0], [190, 7, 6, 1, 16, 26], [190, 7, 6, 2, 0, 23], [1, 0, 1], [21]),
         xav_amir_pos("air-mir-pos-t18f1-sse-sib", "xfn_t18f1_pos_1", 0, True, [0, "xfn_t18f1_pos_1"], [196, 0, 7, 6, 11, 0], [196, 15, 12, 13, 0, 3], [197, 8, 13, 12, -8, 2], [197, 9, 7, 1, 0, 1], [1, 0, 7], [21]),
+        xav_amir_pos("air-mir-pos-sibvec", "xfn_sibvec_pos_1", 0, True, [0, "xfn_sibvec_pos_1"], [210, 0, 7, 6, 0, 0, 0], [210, 15, 12, 13, 8, 3, 1], [210, 8, 13, 12, -129, 0, 2], [210, 9, 7, 1, 4096, 3, 3], [211, 7, 6, 15, 0, 0, 0], [211, 7, 6, 8, 127, 3, 1], [211, 6, 7, 0, -128, 0, 2], [211, 6, 7, 9, 128, 3, 3], [1, 0, 7], [21]),
         xav_amir_pos("air-mir-pos-s2-io-fence-op186", "xfn_s2_pos_1", 0, True, [0, "xfn_s2_pos_1"], [1, 0, 7], [186, 0], [186, 1], [186, 2], [21]),
         xav_amir_pos("air-mir-pos-o2r37-quad-label-lrip-classes", "xfn_o2r37_pos_5", 0, True, [0, "xfn_o2r37_pos_5"], [18, 5], [1, 5, 4], [20, 0], [7, 30], [0, ".Ldat_o2r37_pos_5"], [47, "xstr_0"], [47, "xfn_o2r37_pos_5"], [47, "std_xclo:foo_xfn_1"], [0, 30], [1, 4, 5], [19, 5], [21]),
-        cons(
-            "air-pos-r28-builtin-clo-strbuf-fd",
-            [
-                sym("air-module"),
-                sym("m"),
-                [
-                    sym("func"),
-                    sym("f"),
-                    None,
-                    sym("->"),
-                    [sym("val")],
-                    [
-                        sym("block"),
-                        sym("entry"),
-                        None,
-                        [sym("="), [sym("a"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("strbuf-new")]]],
-                        [sym("="), [sym("b"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("bytes-find-non-ascii")]]],
-                        [sym("="), [sym("c"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("sys-fd-read-ptr")]]],
-                        [sym("="), [sym("d"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-copy-str")]]],
-                        [sym("="), [sym("e"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("ffi-memcpy")]]],
-                        [sym("ret"), sym("a")]
-                    ]
-                ]
-            ]
-        ),
+        xav_air_pos_builtin_clo_fixture(),
         xav_amir_pos("air-mir-pos-r61-leasib-scale3-fx", "xfn_n3r61_pos_1", 2, True, [0, "xfn_n3r61_pos_1"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [24, 0, 0], [24, 1, 1], [148, 3, 1, 0, 3, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
         xav_amir_pos("air-mir-pos-r61-shl3-fx", "xfn_n3r61_pos_2", 2, True, [0, "xfn_n3r61_pos_2"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [24, 0, 0], [34, 0, 3], [1, 3, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
         xav_amir_pos("air-mir-pos-r63-handler-clears-adr-rax", "xfn_n3r63_pos_1", 4, True, [0, "xfn_n3r63_pos_1"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [70, 1, 208], [10, 1, 0], [5, "e", 9], [14, 2, 1, 32], [70, 0, 0], [11, 0, 63392], [22, 2, 0], [5, "ae", "rt_err_catch_depth"], [7, 11], [0, 9], [70, 2, 0], [11, 2, 8704], [0, 11], [3, 2, 0, 1], [3, 2, 8, 5], [3, 2, 16, 4], [15, 0, 12], [3, 2, 24, 0], [71, 208, 2], [2, 0, 5, 8], [4, 7, 7], [9, "rt_b_cons"], [70, 11, 208], [2, 11, 11, 0], [71, 208, 11], [2, 3, 5, -16], [2, 14, 5, -24], [2, 15, 5, -32], [1, 4, 5], [19, 5], [21], [0, 12], [2, 3, 5, -16], [2, 14, 5, -24], [2, 15, 5, -32], [3, 5, -40, 0], [4, 7, 7], [4, 6, 7], [9, "rt_b_cons"], [2, 3, 5, -16], [2, 14, 5, -24], [2, 15, 5, -32], [1, 4, 5], [19, 5], [21])
@@ -681,12 +701,12 @@ def xav_air_mir_pos_group_04() -> list[Any]:
         xav_amir_pos("air-mir-pos-r67-tcb-clean-xmmst96", "xfn_n3r67_pos_3", 2, True, [0, "xfn_n3r67_pos_3"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [70, 2, 0], [4, 0, 1000], [79, 0, 0], [96, 2, 216, 0], [70, 1, 216], [35, 1, 3], [34, 1, 3], [1, 3, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
         xav_amir_pos("air-mir-pos-r67-tcb-other-slot-xmm95", "xfn_n3r67_pos_4", 2, True, [0, "xfn_n3r67_pos_4"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [70, 2, 0], [2, 0, 5, 8], [3, 2, 216, 0], [95, 0, 2, 32], [80, 1, 0], [35, 1, 3], [34, 1, 3], [1, 3, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
         xav_amir_pos("air-mir-pos-r69-nhr-r12r13-arith-and-call", "xfn_n3r69_pos_1", 0, True, [0, "xfn_n3r69_pos_1"], [18, 5], [1, 5, 4], [20, 1515870755], [12, 4, 32], [3, 5, -16, 12], [3, 5, -24, 13], [4, 12, 40], [34, 12, 3], [77, 12, 12, 8], [31, 12, -8], [4, 13, 16], [148, 0, 13, 12, 3, 0], [3, 5, -32, 12], [4, 7, 8], [4, 6, 16], [9, "rt_b_fxand"], [34, 12, 3], [2, 1, 5, -32], [34, 1, 3], [2, 12, 5, -16], [2, 13, 5, -24], [1, 4, 5], [19, 5], [21]),
-        xav_amir_pos("air-mir-pos-r69-nhr-r12-deliver-after-overwrite", "xfn_n3r69_pos_2", 0, True, [0, "xfn_n3r69_pos_2"], [18, 5], [1, 5, 4], [20, 1515870752], [12, 4, 24], [3, 5, -16, 12], [4, 12, 40], [35, 12, 3], [34, 12, 3], [1, 7, 12], [7, "rt_unwind_return"]),
-        xav_amir_pos("air-mir-pos-r69-nhr-r13-deliver-after-overwrite", "xfn_n3r69_pos_3", 0, True, [0, "xfn_n3r69_pos_3"], [18, 5], [1, 5, 4], [20, 1515870722], [12, 4, 24], [3, 5, -16, 13], [4, 13, 40], [35, 13, 3], [34, 13, 3], [1, 7, 13], [7, "rt_unwind_return"]),
-        xav_amir_pos("air-mir-pos-r69-nhr-r12-deliver-after-call", "xfn_n3r69_pos_4", 0, True, [0, "xfn_n3r69_pos_4"], [18, 5], [1, 5, 4], [20, 1515870752], [12, 4, 24], [3, 5, -16, 12], [4, 12, 40], [4, 7, 8], [4, 6, 16], [9, "rt_b_fxand"], [35, 12, 3], [34, 12, 3], [1, 7, 12], [7, "rt_unwind_return"]),
-        xav_amir_pos("air-mir-pos-r82-nhr-r12-generic-compares", "xfn_r82_pos_1", 0, True, [0, "xfn_r82_pos_1"], [18, 5], [1, 5, 4], [20, 1515870752], [12, 4, 24], [3, 5, -16, 12], [4, 12, 40], [4, 7, 8], [4, 6, 16], [9, "rt_b_ge"], [4, 7, 8], [4, 6, 16], [9, "rt_b_lt"], [4, 7, 8], [4, 6, 16], [9, "rt_b_le"], [4, 7, 8], [4, 6, 16], [9, "rt_b_gt"], [4, 7, 8], [4, 6, 16], [9, "rt_b_num_eq"], [35, 12, 3], [34, 12, 3], [1, 7, 12], [7, "rt_unwind_return"]),
+        xav_amir_pos("air-mir-pos-r69-nhr-r12-deliver-after-overwrite", "xfn_n3r69_pos_2", 0, True, [0, "xfn_n3r69_pos_2"], [18, 5], [1, 5, 4], [20, 1515870752], [12, 4, 24], [3, 5, -16, 12], [4, 12, 40], [35, 12, 3], [34, 12, 3], [1, 7, 12], [1, 0, 7], [2, 12, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r69-nhr-r13-deliver-after-overwrite", "xfn_n3r69_pos_3", 0, True, [0, "xfn_n3r69_pos_3"], [18, 5], [1, 5, 4], [20, 1515870722], [12, 4, 24], [3, 5, -16, 13], [4, 13, 40], [35, 13, 3], [34, 13, 3], [1, 7, 13], [1, 0, 7], [2, 13, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r69-nhr-r12-deliver-after-call", "xfn_n3r69_pos_4", 0, True, [0, "xfn_n3r69_pos_4"], [18, 5], [1, 5, 4], [20, 1515870752], [12, 4, 24], [3, 5, -16, 12], [4, 12, 40], [4, 7, 8], [4, 6, 16], [9, "rt_b_fxand"], [35, 12, 3], [34, 12, 3], [1, 7, 12], [1, 0, 7], [2, 12, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r82-nhr-r12-generic-compares", "xfn_r82_pos_1", 0, True, [0, "xfn_r82_pos_1"], [18, 5], [1, 5, 4], [20, 1515870752], [12, 4, 24], [3, 5, -16, 12], [4, 12, 40], [4, 7, 8], [4, 6, 16], [9, "rt_b_ge"], [4, 7, 8], [4, 6, 16], [9, "rt_b_lt"], [4, 7, 8], [4, 6, 16], [9, "rt_b_le"], [4, 7, 8], [4, 6, 16], [9, "rt_b_gt"], [4, 7, 8], [4, 6, 16], [9, "rt_b_num_eq"], [35, 12, 3], [34, 12, 3], [1, 7, 12], [1, 0, 7], [2, 12, 5, -16], [1, 4, 5], [19, 5], [21]),
         xav_amir_pos("air-mir-pos-r71-ctl-fixnum-xchg", "xfn_n3r71_pos_1", 2, True, [0, "xfn_n3r71_pos_1"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 1, 40], [4, 0, 48], [3, 5, -40, 0], [73, 5, -40, 1], [2, 1, 5, -40], [35, 1, 3], [34, 1, 3], [1, 3, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
-        xav_amir_pos("air-mir-pos-r71-nhr-r12-lea0-fx", "xfn_n3r71_pos_2", 0, True, [0, "xfn_n3r71_pos_2"], [18, 5], [1, 5, 4], [20, 1515870752], [12, 4, 24], [3, 5, -16, 12], [4, 12, 40], [14, 7, 12, 0], [7, "rt_unwind_return"]),
+        xav_amir_pos("air-mir-pos-r71-nhr-r12-lea0-fx", "xfn_n3r71_pos_2", 0, True, [0, "xfn_n3r71_pos_2"], [18, 5], [1, 5, 4], [20, 1515870752], [12, 4, 24], [3, 5, -16, 12], [4, 12, 40], [14, 7, 12, 0], [1, 0, 7], [2, 12, 5, -16], [1, 4, 5], [19, 5], [21]),
         xav_amir_pos("air-mir-pos-r73-a5-push-add-push-fx", "xfn_n3r73_pos_1", 2, True, [0, "xfn_n3r73_pos_1"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [2, 1, 5, 8], [18, 1], [11, 4, 8], [4, 2, 8], [18, 2], [19, 1], [35, 1, 3], [34, 1, 3], [1, 3, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
         xav_amir_pos("air-mir-pos-r73-r1c-rc-fx-across-gc", "xfn_n3r73_pos_2", 4, True, [0, "xfn_n3r73_pos_2"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 48], [4, 0, 8], [3, 5, -64, 0], [9, "rt_b_cons"], [2, 3, 5, -64], [9, "rt_b_cons"], [0, 9], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
         xav_amir_pos("air-mir-pos-r73-a6b-teardown-reframe-fresh", "xfn_n3r73_pos_3", 2, True, [0, "xfn_n3r73_pos_3"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [2, 3, 5, -16], [1, 4, 5], [19, 5], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 1, 8], [35, 1, 3], [34, 1, 3], [1, 3, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21])
@@ -753,6 +773,9 @@ def xav_air_mir_pos_group_08() -> list[Any]:
         xav_amir_pos("air-mir-pos-w7-fuel-copy-tick", "xfn_w7p_3", 0, True, [0, "xfn_w7p_3"], [70, 1, 328], [1, 2, 1], [12, 2, 3], [71, 328, 2], [5, "l", "rt_sandbox_fuel_err"], [21]),
         xav_amir_pos("air-mir-pos-w7-closure-tail-call", "xfn_w7p_4", 1, True, [0, "xfn_w7p_4"], [18, 5], [1, 5, 4], [20, 1], [20, 7], [14, 11, 7, -4], [13, 11, 7], [5, "ne", 2399], [2, 11, 7, 12], [10, 11, 1], [5, "ne", 2399], [1, 10, 7], [1, 7, 6], [1, 4, 5], [19, 5], [2, 11, 10, 4], [60, 11], [0, 2399], [3, 5, -16, 6], [4, 6, 1], [14, 2, 5, -16], [163, 11, 11], [71, 224, 11], [9, "rt_call_clo"], [142, 5, -16, 7], [70, 9, 224], [22, 9, 4], [5, "ne", 2400], [14, 9, 5, 16], [71, 224, 9], [0, 2400], [1, 4, 5], [19, 5], [21]),
         xav_amir_pos("air-mir-pos-w7-slot-guard-call", "xfn_w7p_5", 1, True, [0, "xfn_w7p_5"], [18, 5], [1, 5, 4], [20, 1], [12, 4, 8], [3, 5, -16, 7], [2, 11, 5, -16], [31, 11, 7], [10, 11, 4], [5, "ne", ".Lw7x"], [2, 11, 5, -16], [2, 11, 11, 12], [10, 11, 1], [5, "ne", ".Lw7x"], [2, 10, 5, -16], [2, 11, 10, 4], [59, 11], [0, ".Lw7x"], [142, 5, -16, 7], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r142-spill-and-guard", "xfn_r142p_1", 1, True, [0, "xfn_r142p_1"], [18, 5], [1, 5, 4], [20, 1], [12, 4, 8], [3, 5, -16, 7], [31, 7, 7], [10, 7, 4], [5, "ne", ".Lr142x"], [2, 10, 5, -16], [2, 11, 10, 4], [59, 11], [0, ".Lr142x"], [142, 5, -16, 7], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r142-prespill-reg-guard", "xfn_r142p_2", 1, True, [0, "xfn_r142p_2"], [18, 5], [1, 5, 4], [20, 1], [12, 4, 8], [3, 5, -16, 7], [10, 6, 0], [5, "e", ".Lr142x"], [14, 11, 7, -4], [13, 11, 7], [5, "ne", ".Lr142x"], [1, 7, 6], [2, 10, 5, -16], [2, 11, 10, 4], [59, 11], [0, ".Lr142x"], [142, 5, -16, 7], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r142-guard-then-spill", "xfn_r142p_3", 1, True, [0, "xfn_r142p_3"], [18, 5], [1, 5, 4], [20, 1], [12, 4, 8], [14, 11, 7, -4], [13, 11, 7], [5, "ne", ".Lr142x"], [3, 5, -16, 7], [1, 7, 6], [2, 10, 5, -16], [2, 11, 10, 4], [59, 11], [0, ".Lr142x"], [142, 5, -16, 7], [1, 4, 5], [19, 5], [21]),
         xav_amir_pos("air-mir-pos-w7-copy-before-guard", "xfn_w7p_6", 0, True, [0, "xfn_w7p_6"], [1, 1, 7], [14, 11, 7, -4], [13, 11, 7], [5, "ne", ".Lw7x"], [1, 10, 1], [2, 11, 10, 4], [60, 11], [0, ".Lw7x"], [21]),
         xav_amir_pos("air-mir-pos-w7-static-closure-call", "xfn_w7p_7", 0, True, [0, "xfn_w7p_7"], [15, 7, "xclo_w7p_7"], [11, 7, 4], [14, 11, 7, -4], [13, 11, 7], [5, "ne", ".Lw7x"], [1, 10, 7], [2, 11, 10, 4], [60, 11], [0, ".Lw7x"], [21]),
         xav_amir_pos("air-mir-pos-w7-dead-const-fastpath", "xfn_w7p_8", 0, True, [0, "xfn_w7p_8"], [4, 0, 40], [14, 11, 0, -4], [13, 11, 7], [5, "ne", ".Lw7x"], [4, 10, 40], [2, 11, 10, 4], [60, 11], [0, ".Lw7x"], [21]),
@@ -1491,7 +1514,7 @@ def xav_air_neg_expected_group_01() -> XaiStrPairList:
         ),
         cons(
             "air-mir-neg-hdr-mask-rbp-launder",
-            "xfn_aneg28@11: R1 violation: raw/uninit value live in GC-root slot"
+            "xfn_aneg28@10: frame-derived address escapes through a memory store"
         ),
         cons(
             "air-mir-neg-nongc-call-clobbers-r12b",
@@ -1588,7 +1611,7 @@ def xav_air_neg_expected_group_01() -> XaiStrPairList:
         cons("air-neg-catch-ptr-param", "block arg arity mismatch to 'hnd' (got 0, want 1)"),
         cons(
             "air-mir-neg-untag-rbp-launder",
-            "xfn_aneg55@12: R1 violation: raw/uninit value live in GC-root slot"
+            "xfn_aneg55@11: frame-derived address escapes through a memory store"
         ),
         cons(
             "air-mir-neg-untag-raw-launder",
@@ -1600,7 +1623,7 @@ def xav_air_neg_expected_group_01() -> XaiStrPairList:
         ),
         cons(
             "air-mir-neg-untag-rbp-copy",
-            "xfn_aneg58@13: R1 violation: raw/uninit value live in GC-root slot"
+            "xfn_aneg58@12: frame-derived address escapes through a memory store"
         ),
         cons(
             "air-mir-neg-untag-r13-copy",
@@ -1646,12 +1669,18 @@ def xav_air_neg_expected_group_01() -> XaiStrPairList:
         cons("air-mir-neg-cond-tail-dirty-rbx", "R3 violation: conditional tail jcc to xfn_actgt73"),
         cons("air-mir-neg-cond-tail-not-entry", "xfn_aneg74@2: jcc target"),
         cons("air-mir-neg-funcall-mv-unclamped-rdx", "R1 violation: raw/uninit value live in GC-root slot"),
-        cons("air-mir-neg-r203-rbp0-launder", "R1 violation: raw/uninit value live in GC-root slot"),
+        cons(
+            "air-mir-neg-r203-rbp0-launder",
+            "xfn_aneg76@12: frame-derived address escapes through a memory store"
+        ),
         cons("air-mir-neg-r203-tls16-launder", "R1 violation: raw/uninit value live in GC-root slot"),
         cons("air-mir-neg-r203-uninit-launder", "R1 violation: raw/uninit value live in GC-root slot"),
         cons("air-mir-neg-r203-hdr-word-launder", "R1 violation: raw/uninit value live in GC-root slot"),
         cons("air-mir-neg-r203-retaddr-gc-slot", "R1 violation: raw/uninit value live in GC-root slot"),
-        cons("air-mir-neg-r203-sib-frame-retaddr", "R1 violation: raw/uninit value live in GC-root slot"),
+        cons(
+            "air-mir-neg-r203-sib-frame-retaddr",
+            "xfn_aneg81@9: frame-derived address escapes through a memory store"
+        ),
         cons("air-mir-neg-r203-hdr-gc-slot", "R1 violation: raw/uninit value live in GC-root slot"),
         cons("air-mir-neg-r203-pop-uninit", "R1 violation: raw/uninit value live in GC-root slot"),
         cons("air-mir-neg-shape-bigint-opcode", "xfn_aneg84"),
@@ -1694,11 +1723,26 @@ def xav_air_neg_expected_group_01() -> XaiStrPairList:
             "air-mir-neg-r203-rsp-copy-across-frame",
             "R1 violation: raw/uninit value live in GC-root slot"
         ),
-        cons("air-mir-neg-r203-rbp-chain-saved-rbp", "R1 violation: raw/uninit value live in GC-root slot"),
-        cons("air-mir-neg-r203-rbp-cmov-copy", "R1 violation: raw/uninit value live in GC-root slot"),
-        cons("air-mir-neg-r203-rbp-add-rr", "R1 violation: raw/uninit value live in GC-root slot"),
-        cons("air-mir-neg-r203-rbp-and-raw", "R1 violation: raw/uninit value live in GC-root slot"),
-        cons("air-mir-neg-r203-rbp-lea-sib", "R1 violation: raw/uninit value live in GC-root slot"),
+        cons(
+            "air-mir-neg-r203-rbp-chain-saved-rbp",
+            "xfn_aneg105@10: frame-derived address escapes through a memory store"
+        ),
+        cons(
+            "air-mir-neg-r203-rbp-cmov-copy",
+            "xfn_aneg106@10: frame-derived address escapes through a memory store"
+        ),
+        cons(
+            "air-mir-neg-r203-rbp-add-rr",
+            "xfn_aneg107@10: frame-derived address escapes through a memory store"
+        ),
+        cons(
+            "air-mir-neg-r203-rbp-and-raw",
+            "xfn_aneg108@10: frame-derived address escapes through a memory store"
+        ),
+        cons(
+            "air-mir-neg-r203-rbp-lea-sib",
+            "xfn_aneg109@9: frame-derived address escapes through a memory store"
+        ),
         cons(
             "air-mir-neg-r203-unframed-rsp-unaligned",
             "R1 violation: raw/uninit value live in GC-root slot"
@@ -1755,7 +1799,7 @@ def xav_air_neg_expected_group_02() -> XaiStrPairList:
         ),
         cons(
             "air-mir-neg-unframed-saved-rbp-launder",
-            "xfn_aneg126@9: R1 violation: raw/uninit value live in GC-root slot"
+            "xfn_aneg126@8: frame-derived address escapes through a memory store"
         ),
         cons(
             "air-mir-neg-unframed-stack-launder",
@@ -1791,7 +1835,7 @@ def xav_air_neg_expected_group_02() -> XaiStrPairList:
         ),
         cons(
             "air-mir-neg-unframed-caller-arg-launder",
-            "xfn_aneg135@9: R1 violation: raw/uninit value live in GC-root slot"
+            "xfn_aneg135@8: frame-derived address escapes through a memory store"
         ),
         cons(
             "air-mir-neg-fx-guard-vk-other-reg",
@@ -2663,7 +2707,7 @@ def xav_air_neg_expected_group_04() -> XaiStrPairList:
         ),
         cons(
             "air-mir-neg-r34-h1-acr-actor-two-hop",
-            "xfn_r34_386@6: store through frame-derived address of unknown offset"
+            "xfn_r34_386@5: R4 violation: load through a frame address of unknown offset in no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r34-h1-unaligned-past-clean",
@@ -2879,7 +2923,7 @@ def xav_air_neg_expected_group_04() -> XaiStrPairList:
         ),
         cons(
             "air-mir-neg-r35-h2-sib-fp-idx-r1",
-            "xfn_r35_440@10: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+            "xfn_r35_440@9: frame-derived address escapes through a memory store"
         ),
         cons(
             "air-mir-neg-r35-h3-callr-unwind-rbp",
@@ -3821,7 +3865,7 @@ def xav_air_neg_expected_group_06() -> XaiStrPairList:
             "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
         ),
         cons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-        cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..209: 182"),
+        cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..242: 182"),
         cons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
         cons(
             "air-mir-neg-w10-nhr-wrong-slot",
@@ -3837,11 +3881,11 @@ def xav_air_neg_expected_group_06() -> XaiStrPairList:
         ),
         cons(
             "air-mir-neg-w10-nhr-alloc-call",
-            "xfn_w10_681@8: R4 violation: heap-register-clobbering call rt_alloc while r12/r13 borrowed"
+            "xfn_w10_681@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-w10-nhr-user-call",
-            "xfn_w10_682@8: R4 violation: heap-register-clobbering call xfn_w10_alloc while r12/r13 borrowed"
+            "xfn_w10_682@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-w10-nhr-trap-before-save",
@@ -3918,7 +3962,7 @@ def xav_air_neg_expected_group_07() -> XaiStrPairList:
             "air-mir-neg-w7-funcall-argv0-alu",
             "xfn_w7c_8@9: closure dispatcher rt_b_funcall called with a forged closure in argv[0]"
         ),
-        cons("air-mir-neg-w7-inline-fake-closure", "xfn_w7c_9@10: unverified jmp-r target r11"),
+        cons("air-mir-neg-w7-inline-fake-closure", "xfn_w7c_9@13: unverified jmp-r target r11"),
         cons("air-mir-neg-w7-param-offset-closure", "xfn_w7c_10@7: unverified jmp-r target r11"),
         cons(
             "air-mir-neg-w7-env-not-guarded",
@@ -4179,7 +4223,7 @@ def xav_air_neg_expected_group_08() -> XaiStrPairList:
         ),
         cons(
             "air-mir-neg-adr-xmm95-savedrbp-andrr",
-            "xfn_n3r63_698@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+            "xfn_n3r63_698@7: saved frame link escapes into an XMM register"
         ),
         cons(
             "air-mir-neg-adr-sib44-rspbase-retaddr",
@@ -4223,11 +4267,11 @@ def xav_air_neg_expected_group_08() -> XaiStrPairList:
         ),
         cons(
             "air-mir-neg-adr-xmm97-retaddr-andrr",
-            "xfn_n3r63_709@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+            "xfn_n3r63_709@7: saved frame link escapes into an XMM register"
         ),
         cons(
             "air-mir-neg-adr-xmm114-savedrbp-shl3",
-            "xfn_n3r63_710@11: R1 violation: raw unboxed value in callee-saved GC root reg"
+            "xfn_n3r63_710@7: saved frame link escapes into an XMM register"
         ),
         cons(
             "air-mir-neg-adr-sib44-retaddr-cmov-andrr",
@@ -4253,7 +4297,7 @@ def xav_air_neg_expected_group_09() -> XaiStrPairList:
         ),
         cons(
             "air-mir-neg-r65-cvt92-93-savedrbp-andri",
-            "xfn_n3r65_715@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+            "xfn_n3r65_715@8: frame-derived address escapes into an XMM register"
         ),
         cons(
             "air-mir-neg-r65-movq-magic-cvtt-retaddr",
@@ -4277,11 +4321,11 @@ def xav_air_neg_expected_group_09() -> XaiStrPairList:
         ),
         cons(
             "air-mir-neg-r65-ymm127-hdr-span-hi",
-            "xfn_n3r65_721@13: R1 violation: raw unboxed value in callee-saved GC root reg"
+            "xfn_n3r65_721@7: saved frame link escapes into an XMM register"
         ),
         cons(
             "air-mir-neg-r65-ymm106-hdr-span-lane3",
-            "xfn_n3r65_722@14: R1 violation: raw unboxed value in callee-saved GC root reg"
+            "xfn_n3r65_722@7: saved frame link escapes into an XMM register"
         ),
         cons(
             "air-mir-neg-r65-xmm81-adr-upper-lane",
@@ -4453,23 +4497,23 @@ def xav_air_neg_expected_group_09() -> XaiStrPairList:
         ),
         cons(
             "air-mir-neg-r69-nhr-r12-before-overwrite",
-            "xfn_n3r69_765@9: catch-return value rdi is a frame or thread-context pointer or a raw word"
+            "xfn_n3r69_765@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r69-nhr-r13-before-overwrite",
-            "xfn_n3r69_766@8: catch-return value rdi is a frame or thread-context pointer or a raw word"
+            "xfn_n3r69_766@3: R4 violation: no-heap-regs frame header push-i 1515870722 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r69-nhr-r12-one-arm-launder",
-            "xfn_n3r69_767@15: catch-return value rdi is a frame or thread-context pointer or a raw word"
+            "xfn_n3r69_767@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r69-nhr-r12-saved-slot-reload",
-            "xfn_n3r69_768@10: catch-return value rdi is a frame or thread-context pointer or a raw word"
+            "xfn_n3r69_768@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r69-nhr-r12-after-restore",
-            "xfn_n3r69_769@11: catch-return value rdi is a frame or thread-context pointer or a raw word"
+            "xfn_n3r69_769@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r69-adr-retaddr-fxguard",
@@ -4493,7 +4537,7 @@ def xav_air_neg_expected_group_09() -> XaiStrPairList:
         ),
         cons(
             "air-mir-neg-r71-rmw-xchg-savedrbp",
-            "xfn_n3r71_775@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+            "xfn_n3r71_775@10: frame-derived address escapes through a memory store"
         ),
         cons(
             "air-mir-neg-r71-rmw-xadd-old-adr",
@@ -4525,23 +4569,23 @@ def xav_air_neg_expected_group_09() -> XaiStrPairList:
         ),
         cons(
             "air-mir-neg-r71-nhr-xchg-hp",
-            "xfn_n3r71_783@12: catch-return value rdi is a frame or thread-context pointer or a raw word"
+            "xfn_n3r71_783@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r71-nhr-xadd-hp",
-            "xfn_n3r71_784@12: catch-return value rdi is a frame or thread-context pointer or a raw word"
+            "xfn_n3r71_784@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r71-nhr-cmpxchg-hpcopy",
-            "xfn_n3r71_785@13: catch-return value rdi is a frame or thread-context pointer or a raw word"
+            "xfn_n3r71_785@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r71-nhr-partial32hi-hp",
-            "xfn_n3r71_786@12: catch-return value rdi is a frame or thread-context pointer or a raw word"
+            "xfn_n3r71_786@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r71-nhr-xchg-unsaved-r13",
-            "xfn_n3r71_787@13: catch-return value rdi is a frame or thread-context pointer or a raw word"
+            "xfn_n3r71_787@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r71-unaligned-movmr-r12",
@@ -4553,11 +4597,11 @@ def xav_air_neg_expected_group_09() -> XaiStrPairList:
         ),
         cons(
             "air-mir-neg-r71-nhr-r12-lea0-ptr60-andri",
-            "xfn_n3r71_790@9: catch-return value rdi is a frame or thread-context pointer or a raw word"
+            "xfn_n3r71_790@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r71-nhr-r12-lea1-forge",
-            "xfn_n3r71_791@8: catch-return value rdi is a frame or thread-context pointer or a raw word"
+            "xfn_n3r71_791@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"
         ),
         cons(
             "air-mir-neg-r71-rc-k57-uninit-root",
@@ -5152,6 +5196,74 @@ def xav_air_neg_expected_group_16() -> XaiStrPairList:
         )
     ]
 
+# Expected rejection reasons of negative group 50 (the SIB vector moves 210 / 211).
+# local
+def xav_air_neg_expected_group_17() -> XaiStrPairList:
+    return [
+        cons(
+            "air-mir-neg-sibvec-rsp-index",
+            "xfn_sibvec_1021@2: forbidden rsp (reg 4) as SIB index in op 210"
+        ),
+        cons(
+            "air-mir-neg-sibvec-st-rsp-index",
+            "xfn_sibvec_1022@2: forbidden rsp (reg 4) as SIB index in op 211"
+        ),
+        cons("air-mir-neg-sibvec-kind", "xfn_sibvec_1023@2: invalid SIB vector move operand in op 210"),
+        cons("air-mir-neg-sibvec-scale", "xfn_sibvec_1024@2: invalid SIB vector move operand in op 211"),
+        cons("air-mir-neg-sibvec-arity", "xfn_sibvec_1025@2: invalid SIB vector move operand in op 210"),
+        cons(
+            "air-mir-neg-sibvec-float-kind",
+            "xfn_sibvec_1026@2: invalid SIB vector move operand in op 211"
+        ),
+        cons(
+            "air-mir-neg-sibvec-handler-xmm",
+            "xfn_sibvec_1027@25: frame, thread-context or code-label word escapes into an XMM register"
+        ),
+        cons(
+            "air-mir-neg-sibvec-frame-xmm",
+            "xfn_sibvec_1028@25: frame, thread-context or code-label word escapes into an XMM register"
+        ),
+        cons("air-mir-neg-sibvec-jtbl-xmm", "xfn_sibvec_1029@6: unscaled SIB load from a jump table"),
+        cons("air-mir-neg-sibvec-frame-base-store", "xfn_sibvec_1030@6: forbidden SIB store via rcx"),
+        cons(
+            "air-mir-neg-sibvec-frame-index-store",
+            "xfn_sibvec_1031@6: forbidden SIB store with frame-derived index"
+        ),
+        cons(
+            "air-mir-neg-sibvec-tc-store",
+            "xfn_sibvec_1032@6: forbidden SIB store into the thread context"
+        )
+    ]
+
+# Expected rejection reasons of negative group 51 (closure slot-guard spill/reload soundness).
+# local
+def xav_air_neg_expected_group_18() -> XaiStrPairList:
+    return [
+        cons("air-mir-neg-r142-spill-and-guard-forged", "xfn_r142_1@12: unverified call-r target r11"),
+        cons("air-mir-neg-r142-spill-and-guard-overwrite", "xfn_r142_2@13: unverified call-r target r11"),
+        cons("air-mir-neg-r142-prespill-alias-clobber", "xfn_r142_3@15: unverified call-r target r11"),
+        cons("air-mir-neg-r142-prespill-one-branch", "xfn_r142_4@15: unverified call-r target r11"),
+        cons("air-mir-neg-r142-prespill-after-call", "xfn_r142_5@13: unverified call-r target r11"),
+        cons("air-mir-neg-r142-prespill-reg-modified", "xfn_r142_6@12: unverified call-r target r11"),
+        cons("air-mir-neg-r142-guard-spill-unscanned-gc", "xfn_r142_7@13: unverified call-r target r11"),
+        cons(
+            "air-mir-neg-d4a-in8-raw-root",
+            "xfn_d4a_1@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+        ),
+        cons(
+            "air-mir-neg-d4a-rdmsr-raw-root",
+            "xfn_d4a_2@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+        ),
+        cons(
+            "air-mir-neg-d4a-rdrand-raw-root",
+            "xfn_d4a_3@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+        ),
+        cons(
+            "air-mir-neg-div32-raw-root",
+            "xfn_div32_1@10: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+        )
+    ]
+
 # Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 # case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
 def xav_air_neg_expected() -> XaiStrPairList:
@@ -5172,7 +5284,9 @@ def xav_air_neg_expected() -> XaiStrPairList:
             xav_air_neg_expected_group_13(),
             xav_air_neg_expected_group_14(),
             xav_air_neg_expected_group_15(),
-            xav_air_neg_expected_group_16()
+            xav_air_neg_expected_group_16(),
+            xav_air_neg_expected_group_17(),
+            xav_air_neg_expected_group_18()
         ],
         None
     )
@@ -5370,6 +5484,29 @@ def xav_st_shape_errors(rt_tbls: list[Any]) -> str | None:
     elif (okv is None):
         return errv
     else:
+        return xav_st_v2_dump_err(rt_tbls)
+
+# Dump-only mode still checks per-entry evidence, but must not ignore a linked-image extension.
+# local
+def xav_st_v2_dump_err(rt_tbls: list[Any]) -> str | None:
+    c = head(xav_sh_unit_cases())
+    ent = ["xfn_p", nth(1, c), 80, True, nth(2, c), None]
+    eve = ["xfn_p", nth(1, c), 80, True, nth(2, c), None, [sym("ev"), 1, sym("sec")]]
+    good = [sym("xa-air-mir-dump-v2"), "v2", None, None, [eve]]
+    bad = [sym("xa-air-mir-dump-v2"), "v2", None, None, [ent]]
+    img = append(good, [[sym("rt-air-v1")]])
+    ok1, m1, _a1, _f1, _i1 = xav_verify_air_form_rt(good, rt_tbls)
+    ok2, m2, _a2, _f2, _i2 = xav_verify_air_form_rt(bad, rt_tbls)
+    ok3, m3, _a3, _f3, _i3 = xav_verify_air_form_rt(img, rt_tbls)
+    if (ok1 is None):
+        return ("-v2 x86-64 MIR dump was rejected: " + m1)
+    elif (al_truthy(ok2) or
+        (not al_truthy(xav_str_contains_p(m2, "lacks its (ev 1 ...) evidence element")))):
+        return "-v2 x86-64 MIR dump entry without (ev ...) was not rejected"
+    elif (al_truthy(ok3) or
+        (not al_truthy(xav_str_contains_p(m3, "requires linked-image verification")))):
+        return "dump-only verifier ignored the rt-air-v1 extension"
+    else:
         return None
 
 # Number of positive MIR fixtures in xav-air-mir-positive-tests: raise it with every new positive. A fixture group
@@ -5377,7 +5514,7 @@ def xav_st_shape_errors(rt_tbls: list[Any]) -> str | None:
 # check of xav-st-suite-integrity-err) turns into a self-test failure.
 # local
 def xav_air_mir_pos_count() -> int:
-    return 121
+    return 125
 
 # First string of `xs` already in `seen` (a repeated fixture name), or nil.
 # local
@@ -5429,8 +5566,81 @@ def xav_st_suite_integrity_err(negs: list[Any], extras: list[Any], poss: list[An
     else:
         return ""
 
-# Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'sh`, `'enc`, or `'neg-air`: the fault
-# injections, then the positive MIR fixtures and module-shape checks) using shared runtime tables.
+# Compile and audit the shaken -O2 path without changing the legacy unshaken dump entry used by CT checks.
+# !caps: (!fs-ro !exec !try)
+def xav_verify_lisp_air_m4b_o2_rt(comp: str, path: str, td: str, tag: str, rt_tbls: list[Any]):
+    ap = xav_path_join(td, (tag + ".airdump"))
+    ok, msg = xav_run_cmd(
+    [comp, "--call", "xa-dump-air-m4b-mir-o2-to", "--aln-file-arg", path, "--arg", ap],
+    ("dump-air-m4b-o2 " + tag)
+)
+    if al_truthy(ok):
+        return xav_verify_air_file_rt(ap, rt_tbls)
+    else:
+        return (None, msg, 0, 0, 0)
+
+# Require the native compiler verifier to reject a malformed instruction record for the expected reason.
+# local
+# !caps: !exec
+def xav_st_native_typing_case(comp: str, inst, reason: str) -> bool:
+    blk = [
+        sym("air-blk"),
+        0,
+        "entry",
+        None,
+        [inst],
+        [sym("air-term"), "ret", [[sym("imm-nil")]], None, None],
+        None
+    ]
+    fn = [sym("air-fn"), "typing", None, ["val"], 0, None, [blk], None, None, None, None]
+    src = format_sexp([[sym("air-mod"), "typing", None, [fn], None], None])
+    ex = sys_exec([comp, "--call", "xa-air-verify-mod-opts", "--args", src], "")
+    out = nth(1, ex)
+    return (
+        (
+            al_bool((string_find(out, reason, 0) >= 0))
+            if al_truthy(string_eq_at(out, 0, "(nil "))
+            else None
+        )
+        if al_num_eq(head(ex), 0)
+        else None
+    )
+
+# Test compiler AIR typing directly, including unknown opcodes that the text parser may discard before verification.
+# local
+# !caps: !exec
+def xav_st_native_typing(comp: str) -> list[Any]:
+    ok = (
+        (
+            xav_st_native_typing_case(comp, [sym("air-inst"), None, "invalid.air", None, None, None, None], "No typing rule for AIR opcode invalid.air")
+            if al_truthy(xav_st_native_typing_case(comp, [
+                sym("air-inst"),
+                [["r", "val"]],
+                "h.struct.get",
+                [[sym("imm-i"), 1], [sym("imm-i"), 0]],
+                None,
+                None,
+                None
+            ], "Invalid operands or destinations for h.struct.get"))
+            else None
+        )
+        if al_truthy(xav_st_native_typing_case(comp, [
+            sym("air-inst"),
+            [["r", "val"]],
+            "l.tc.load",
+            [[sym("imm-type"), "i64"], [sym("imm-sym"), "sandbox"]],
+            None,
+            None,
+            None
+        ], "l.tc.load dst type mismatches imm-type"))
+        else None
+    )
+    return [
+        ok,
+        ("" if al_truthy(ok) else "native verifier accepted malformed AIR or gave the wrong diagnostic")
+    ]
+
+# Run one isolated verifier job using shared read-only runtime tables.
 # !caps: (!fs !exec !try)
 def xav_st_run_one_raw(job, comp: str, td: str, rt_tbls: list[Any], verbose):
     kind = al_at(job, 0)
@@ -5443,14 +5653,20 @@ def xav_st_run_one_raw(job, comp: str, td: str, rt_tbls: list[Any], verbose):
         else:
             ok, msg, af, mf, mi = xav_verify_lisp_air_rt(comp, path, td, tag, m4b_p, rt_tbls)
             return [ok, msg, af, mf, mi]
-    elif al_eq(kind, sym("air-o2")):
+    elif (al_eq(kind, sym("air-o2")) or al_eq(kind, sym("m4b-o2"))):
         path = al_at(job, 2)
         tag = al_at(job, 3)
         if (not al_truthy(xav_file_exists_p(path))):
             return [None, ("AIR -O2 self-test target missing: " + path), 0, 0, 0]
         else:
-            ok, msg, af, mf, mi = xav_verify_lisp_air_o2_rt(comp, path, td, tag, rt_tbls)
+            ok, msg, af, mf, mi = (
+    xav_verify_lisp_air_m4b_o2_rt(comp, path, td, tag, rt_tbls)
+    if al_eq(kind, sym("m4b-o2"))
+    else xav_verify_lisp_air_o2_rt(comp, path, td, tag, rt_tbls)
+)
             return [ok, msg, af, mf, mi]
+    elif al_eq(kind, sym("native-typing")):
+        return xav_st_native_typing(comp)
     elif al_eq(kind, sym("gcd")):
         cases = xav_gcd_unit_cases()
         ok, ncnt, logs, err = xav_run_gcd_units_rt_loop(cases, comp, 0, verbose, None)
@@ -5459,6 +5675,9 @@ def xav_st_run_one_raw(job, comp: str, td: str, rt_tbls: list[Any], verbose):
         cases = xav_sh_unit_cases()
         ok, ncnt, logs, err = xav_run_sh_units_rt_loop(cases, comp, rt_tbls, 0, verbose, None)
         return [ok, ncnt, xav_list_len(cases), logs, err]
+    elif al_eq(kind, sym("sip")):
+        msg = xav_sip_selftest(comp, td)
+        return [al_equal(msg, ""), msg]
     elif al_eq(kind, sym("enc")):
         ok, msg, skip_msg = xav_run_check_encoder_quiet(comp, td)
         return [ok, msg, skip_msg]
@@ -6212,9 +6431,7 @@ def xav_run_sh_units_rt_loop(cases, comp: str, rt_tbls: list[Any], cnt: int, ver
                 else logs_rev
             ))
 
-# Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/word-fx/tri/bits/tail-clo/
-# tailfall regressions), the AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units,
-# and the encoder cross-check in parallel LPT order.
+# Run compiler fixtures, rejection tests, encoder and ELF-binding checks with the heaviest jobs first.
 # !caps: (!io !fs !exec !actors !try)
 def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
     rt_tbls = xav_make_rt_tables()
@@ -6223,6 +6440,11 @@ def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
     tf_lp = xav_write_tailfall_reg(td)
     gql_lp = xav_write_gql_reg(comp, td)
     all_jobs = [
+        [sym("neg-air"), "neg:air"],
+        [sym("a64"), "a64"],
+        [sym("sip"), "sip"],
+        [sym("m4b-o2"), "m4b-o2", "bench/verify/verif_targets.aln", "verif_targets_m4b_o2"],
+        [sym("native-typing"), "native-typing"],
         [sym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", None],
         [sym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", True],
         [sym("air"), "air:reg_gql:air", gql_lp, "reg_gql_air", None],
@@ -6301,9 +6523,7 @@ def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
         [sym("air-o2"), "air:funcall_mv:o2", xav_air_funcall_mv_path(), "funcall_mv_air_o2"],
         [sym("air-o2"), "air:vecn_bce:o2", "tests/regress/t14_vecn_bce_dot_ok.aln", "vecn_bce_air_o2"],
         [sym("gcd"), "gcd"],
-        [sym("sh"), "sh"],
-        [sym("a64"), "a64"],
-        [sym("neg-air"), "neg:air"]
+        [sym("sh"), "sh"]
     ]
     rmap = xav_st_run_pool(all_jobs, comp, td, rt_tbls, verbose, jobs)
     ok_ap0, af0, mf0, mi0, err_ap0 = xav_collect_air_o2(xav_air_o2_self_test_targets(), rmap, 0, 0, 0, verbose)
@@ -6343,6 +6563,16 @@ def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
                                     return (None, ("AArch64 MIR verification failed: " + str(al_at(ra64, 4))))
                                 elif (head(cl) is None):
                                     return (None, ("CT leaf auditor unit failed: " + tail(cl)))
+                                elif (not al_truthy(al_at(al_map_get_or(rmap, "m4b-o2", [None, "missing worker result"]), 0))):
+                                    return (None, ("Shaken -O2 self-test: " + al_at(al_map_get_or(rmap, "m4b-o2", [None, "missing worker result"]), 1)))
+                                elif (not al_truthy(al_at(al_map_get_or(rmap, "native-typing", [None, "missing worker result"]), 0))):
+                                    return (None, ("Compiler AIR typing self-test: " + al_at(al_map_get_or(rmap, "native-typing", [None, "missing worker result"]), 1)))
+                                elif (not al_truthy(rmap.get("sip"))):
+                                    return (None, "ELF/MIR binding self-test: missing worker result")
+                                elif (not al_truthy(al_at(rmap.get("sip"), 0))):
+                                    return (None, ("ELF/MIR binding self-test: " + al_at(rmap.get("sip"), 1)))
+                                elif (not al_equal(xav_fpre_decoder_unit_tests(), "")):
+                                    return (None, ("fpre decoder hardening unit failed: " + xav_fpre_decoder_unit_tests()))
                                 else:
-                                    return xav_st_gcd_summary(rmap.get("gcd"), rmap.get("sh"), ("targets=5x2+6xO2 air_fns=" + str(af) + " mir_fns=" + str(mf) + " mir_insts=" + str(mi) + " neg_rejected=" + str(al_at(rn_air, 1)) + "/" + str(al_at(rn_air, 2)) + " a64_neg=" + str(al_at(ra64, 1)) + " " + str(al_at(ra64, 4)) + " ct_leaf_units=" + tail(cl)), al_at(renc, 1))
+                                    return xav_st_gcd_summary(rmap.get("gcd"), rmap.get("sh"), ("targets=5x2+6xO2 air_fns=" + str(af) + " mir_fns=" + str(mf) + " mir_insts=" + str(mi) + " neg_rejected=" + str(al_at(rn_air, 1)) + "/" + str(al_at(rn_air, 2)) + " a64_neg=" + str(al_at(ra64, 1)) + " " + str(al_at(ra64, 4)) + " ct_leaf_units=" + tail(cl)), (al_at(renc, 1) + " elf_mir_binding=OK"))
 

@@ -500,14 +500,21 @@
 (def xa-air-h2l-emit-inst (ins st)
   (xa-air-h2l-st-push-inst st ins))
 
-;; Record a raw block in lowering order, unpacking the shared header only once.
+;; Record a raw block in lowering order, unpacking the shared header only once; for cold B3 error-sink blocks
+;; carrying unboxed `f64` values in `f64map`, materializes `rt_f64_box` immediately before each audited sink use.
 (def xa-air-h2l-close-blk (term st)
   (let* ((hdr (vec-ref st 4))
-         (insts (reverse (xa-air-h2l-st-insts st)))
+         (insts0 (reverse (xa-air-h2l-st-insts st)))
+         (battrs (if (null hdr) nil (vec-ref hdr 2)))
+         (f64m (xa-air-h2l-st-f64map st))
+         (b3-p (and (not (null f64m)) (fx> (map-len f64m) 0)
+                    (xa-air-v-has-attr-p battrs "cold")
+                    (xa-air-h2l-b3-sink-term-p term)))
+         (rw (if b3-p (xa-air-h2l-b3-box-at-sink-l insts0 term f64m st) (list insts0 term st)))
          (fblk (if (null hdr)
-                 (list nil nil insts term nil)
-                 (list (vec-ref hdr 0) (vec-ref hdr 1) insts term (vec-ref hdr 2)))))
-    (xa-air-h2l-st-add-fblk st fblk)))
+                 (list nil nil (nth 0 rw) (nth 1 rw) nil)
+                 (list (vec-ref hdr 0) (vec-ref hdr 1) (nth 0 rw) (nth 1 rw) battrs))))
+    (xa-air-h2l-st-add-fblk (nth 2 rw) fblk)))
 
 ;; Emit an AIR-L instruction carrying the current source location and empty fact list.
 (def xa-air-h2l-emit (dsts op args attrs st)
@@ -692,6 +699,7 @@
          (cond
            ((or (equal rtn "rt_b_f64_add") (equal rtn "rt_b_f64_sub")
                 (equal rtn "rt_b_f64_mul") (equal rtn "rt_b_f64_div")
+                (equal rtn "rt_b_f64_fma") (equal rtn "rt_b_f32_fma")
                 (equal rtn "rt_b_f64_sqrt") (equal rtn "rt_b_f64"))
             "f64")
            ((or (equal rtn "rt_b_make_map") (equal rtn "rt_b_map_put")
@@ -751,6 +759,7 @@
                 (equal rtn "rt_b_bytes_find_byte") (xa-word-rt-fix-p rtn)
                 (equal rtn "rt_b_bytes_crc32c") (equal rtn "rt_b_i64_vec_count_distinct_sel")
                 (equal rtn "rt_b_bytes_find_byte_in") (equal rtn "rt_b_bytes_find_json_special")
+                (equal rtn "rt_b_bytes_find_html_special")
                 (equal rtn "rt_b_bytes_skip_json_ws") (equal rtn "rt_b_strbuf_len")
                 (xa-air-h2l-at-fix-p rtn args kind-map))
             "fix")
@@ -1533,3 +1542,375 @@
                   (svr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym rt-lbl) a-op b-op) st5))
                   (st6 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car svr)) src) (cdr svr))))
              (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st6))))))))
+
+;;; ============================================================================
+;;; W13-B (B3): Box-at-Sink for Audited Cold Error Sinks
+;;; ============================================================================
+
+;; True when terminator `tm` is a B3 cold-sink terminator (`trap`, `unreachable`, or audited `tailcall.rt`).
+(def xa-air-h2l-b3-sink-term-p (tm)
+  (let* ((top (str (xa-air-term-op tm)))
+         (targs (xa-air-term-args tm)))
+    (cond
+      ((or (equal top "trap") (equal top "unreachable")) t)
+      ((and (equal top "tailcall.rt") (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
+       (xa-air-dual-b3-sink-p (str (xa-air-v-op-arg1 (car targs)))))
+      (t nil))))
+
+;; Emit AIR-L `call.rt rt_f64_box` immediately before each audited B3 sink operand whose var is mapped in `f64map`.
+(def xa-air-h2l-b3-box-args-l (args f64map st pre acc)
+  (if (null args)
+    (list pre (reverse acc) st)
+    (let ((op (car args)))
+      (if (and (eq (xa-air-v-op-tag op) 'var) (has f64map (xa-air-v-op-arg1 op)))
+        (let* ((rawv (get f64map (xa-air-v-op-arg1 op)))
+               (fr (xa-air-h2l-fresh-val st))
+               (bnm (car fr))
+               (bins (xa-air-mk-inst (list (list bnm "val")) "call.rt"
+                       (list (list 'imm-sym "rt_f64_box") (list 'var rawv)) nil nil nil)))
+          (xa-air-h2l-b3-box-args-l (cdr args) f64map (cdr fr) (cons bins pre) (cons (list 'var bnm) acc)))
+        (xa-air-h2l-b3-box-args-l (cdr args) f64map st pre (cons op acc))))))
+
+;; Rewrite an AIR-L instruction list `insts` in a cold B3 sink block, placing `rt_f64_box` directly before audited sinks.
+(def xa-air-h2l-b3-rw-insts-l (insts f64map st acc)
+  (if (null insts)
+    (cons (reverse acc) st)
+    (let* ((ins (car insts))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins))
+           (is-sink (and (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+                         (xa-air-dual-b3-sink-p (str (xa-air-v-op-arg1 (car args)))))))
+      (if (not is-sink)
+        (xa-air-h2l-b3-rw-insts-l (cdr insts) f64map st (cons ins acc))
+        (let* ((br (xa-air-h2l-b3-box-args-l (cdr args) f64map st nil nil))
+               (nins (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins)
+                       (cons (car args) (nth 1 br)) (xa-air-inst-facts ins) (xa-air-inst-src ins)
+                       (xa-air-inst-attrs ins)))
+               (acc1 (if (null (nth 0 br)) acc (xa-append-fast (nth 0 br) acc))))
+          (xa-air-h2l-b3-rw-insts-l (cdr insts) f64map (nth 2 br) (cons nins acc1)))))))
+
+;; Materialize AIR-L `rt_f64_box` directly before audited B3 sink instructions/terminators in a cold block.
+(def xa-air-h2l-b3-box-at-sink-l (insts tm f64map st)
+  (let* ((ir (xa-air-h2l-b3-rw-insts-l insts f64map st nil))
+         (top (str (xa-air-term-op tm)))
+         (targs (xa-air-term-args tm))
+         (is-tsink (or (and (equal top "tailcall.rt") (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym)
+                            (xa-air-dual-b3-sink-p (str (xa-air-v-op-arg1 (car targs)))))
+                       (and (equal top "trap") (pairp targs) (pairp (cdr targs))))))
+    (if (not is-tsink)
+      (list (car ir) tm (cdr ir))
+      (let* ((br (xa-air-h2l-b3-box-args-l (cdr targs) f64map (cdr ir) nil nil))
+             (ntm (xa-air-mk-term (xa-air-term-op tm) (cons (car targs) (nth 1 br))
+                    (xa-air-term-src tm) (xa-air-term-attrs tm)))
+             (ninsts (if (null (nth 0 br)) (car ir) (xa-append-fast (car ir) (reverse (nth 0 br))))))
+        (list ninsts ntm (nth 2 br))))))
+
+;; True when block `blk` is a cold block ending in `trap`, `unreachable`, or a `tailcall.rt` to an audited B3 sink.
+(def xa-air-h2l-b3-sink-blk-p (blk)
+  (and (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold")
+       (xa-air-h2l-b3-sink-term-p (xa-air-blk-term blk))))
+
+;; Emit `h.f64.box` immediately before each audited B3 sink operand in `args` whose var is in `f64-set`.
+(def xa-air-h2l-b3-box-args (args f64-set uid pre acc)
+  (if (null args)
+    (list pre (reverse acc) uid)
+    (let ((op (car args)))
+      (if (and (eq (xa-air-v-op-tag op) 'var) (has f64-set (xa-air-v-op-arg1 op)))
+        (let* ((bnm (cat "__b3_box_" (str uid)))
+               (bins (xa-air-mk-inst (list (list bnm "val")) "h.f64.box" (list op) nil nil nil)))
+          (xa-air-h2l-b3-box-args (cdr args) f64-set (fx+ uid 1) (cons bins pre) (cons (list 'var bnm) acc)))
+        (xa-air-h2l-b3-box-args (cdr args) f64-set uid pre (cons op acc))))))
+
+;; Rewrite instructions of cold sink block `insts` to materialize `h.f64.box` directly before audited `call.rt` sinks.
+(def xa-air-h2l-b3-rw-insts (insts i n f64-set uid acc)
+  (if (fx>= i n)
+    (cons (xa-air-list-to-vec (reverse acc)) uid)
+    (let* ((ins (vec-ref insts i))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins))
+           (is-sink (and (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+                         (xa-air-dual-b3-sink-p (str (xa-air-v-op-arg1 (car args)))))))
+      (if (not is-sink)
+        (xa-air-h2l-b3-rw-insts insts (fx+ i 1) n f64-set uid (cons ins acc))
+        (let* ((br (xa-air-h2l-b3-box-args (cdr args) f64-set uid nil nil))
+               (nins (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins)
+                       (cons (car args) (nth 1 br)) (xa-air-inst-facts ins) (xa-air-inst-src ins)
+                       (xa-air-inst-attrs ins)))
+               (acc1 (if (null (nth 0 br)) acc (xa-append-fast (nth 0 br) acc))))
+          (xa-air-h2l-b3-rw-insts insts (fx+ i 1) n f64-set (nth 2 br) (cons nins acc1)))))))
+
+;; Materialize `h.f64.box` immediately before each audited B3 sink use in cold block `blk` (never lifted to block entry).
+(def xa-air-h2l-b3-box-at-sink (blk f64-set)
+  (if (not (xa-air-h2l-b3-sink-blk-p blk))
+    blk
+    (let* ((insts (xa-air-blk-insts blk))
+           (ir (xa-air-h2l-b3-rw-insts insts 0 (vec-len insts) f64-set 0 nil))
+           (tm (xa-air-blk-term blk))
+           (top (str (xa-air-term-op tm)))
+           (targs (xa-air-term-args tm))
+           (is-tsink (and (equal top "tailcall.rt") (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym)
+                          (xa-air-dual-b3-sink-p (str (xa-air-v-op-arg1 (car targs)))))))
+      (if (not is-tsink)
+        (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+          (car ir) tm (xa-air-blk-attrs blk))
+        (let* ((br (xa-air-h2l-b3-box-args (cdr targs) f64-set (cdr ir) nil nil))
+               (ntm (xa-air-mk-term (xa-air-term-op tm) (cons (car targs) (nth 1 br))
+                      (xa-air-term-src tm) (xa-air-term-attrs tm)))
+               (ninsts (if (null (nth 0 br))
+                         (car ir)
+                         (xa-air-list-to-vec
+                           (xa-append-fast (xa-air-w13b-vec-to-list (car ir) 0 (vec-len (car ir)) nil)
+                             (reverse (nth 0 br)))))))
+          (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+            ninsts ntm (xa-air-blk-attrs blk)))))))
+
+;;; ----------------------------------------------------------------------------
+;;; W13-C shape proof atoms, guard folding & module routing
+;;; ----------------------------------------------------------------------------
+
+;; True when `l.load` instruction `d` reads root `r` at an immediate offset.
+(def xa-air-wproof-load-of-p (fi d r)
+  (let ((as (xa-air-inst-args d)))
+    (and (equal (str (xa-air-inst-op d)) "l.load") (fx= (xa-list-len as) 3) (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i)
+         (equal (xa-air-h2l-vs-root (nth 1 as) (vec-ref fi 3)) r))))
+
+;; Atoms on root `r` that dominating guard success edges establish at the site before instruction `i` of block `b`:
+;; walking `b`'s dominator chain, every block entered only through the true edge of a guard whose witness origins
+;; reach the site kill-free.
+(def xa-air-wproof-guard-atoms (fi lvl r c b i steps acc)
+  (if (or (not (numberp c)) (fx< c 0) (fx<= steps 0))
+    acc
+    (let* ((ps (get (vec-ref fi 5) c))
+           (p (if (and (pairp ps) (null (cdr ps))) (car ps) -1))
+           (term (if (fx< p 0) nil (xa-air-blk-term (vec-ref (vec-ref fi 1) p))))
+           (targs (if (null term) nil (xa-air-term-args term)))
+           (tr (if (and (not (null term)) (equal (str (xa-air-term-op term)) "br"))
+                 (xa-air-wproof-edge-truth targs (xa-air-blk-name (vec-ref (vec-ref fi 1) c))) nil))
+           (as (if (eq tr 't) (xa-air-wproof-cond-atoms fi (nth 0 targs) r t) nil))
+           (ok (and (pairp as) (xa-air-wproof-ops-kf-p fi lvl (list (nth 0 targs)) b i)))
+           (d (get (vec-ref fi 7) c)))
+      (xa-air-wproof-guard-atoms fi lvl r (if (or (fx= c 0) (null d) (= d c)) -1 d) b i (fx- steps 1)
+        (if ok (xa-air-wproof-atoms-union acc as) acc)))))
+
+;; Facts `acc` plus, for each argument root of `roots` (position `j` on), its raw `shape` atom set: the W1 atoms of a
+;; constructor that reaches the site kill-free and the W2 guard atoms, kept when they name a struct symbol.
+(def xa-air-wproof-shape-raw (fi roots lvl b i j acc)
+  (if (null roots)
+    acc
+    (let* ((r (car roots))
+           (w1 (if (and (stringp r) (xa-air-wproof-ops-kf-p fi lvl (list (list 'var r)) b i)) (xa-air-wproof-obj-atoms fi r) nil))
+           (as (if (stringp r) (xa-air-wproof-guard-atoms fi lvl r b b i 64 w1) nil)))
+      (xa-air-wproof-shape-raw fi (cdr roots) lvl b i (fx+ j 1)
+        (if (stringp (xa-air-wproof-atom-tail as "w:")) (cons (cons j (cons "shape" (cons "*" as))) acc) acc)))))
+
+;; `shape` facts of `needs` (`(J . ("shape" S ATOM ...))`) whose atoms one `shape` fact of `have` at the same position
+;; contains, consed onto `acc`.
+(def xa-air-wproof-shape-up (needs have acc)
+  (cond
+    ((null needs) acc)
+    ((and (xa-air-wproof-shape-p (cdr (car needs))) (xa-air-wproof-has-atoms-p (car needs) have))
+     (xa-air-wproof-shape-up (cdr needs) have (cons (car needs) acc)))
+    (t (xa-air-wproof-shape-up (cdr needs) have acc))))
+
+;; True when a `shape` fact of `have` at the position of `nd` contains every atom of `nd`.
+(def xa-air-wproof-has-atoms-p (nd have)
+  (cond
+    ((null have) nil)
+    ((and (pairp (car have)) (equal (car (car have)) (car nd)) (xa-air-wproof-shape-p (cdr (car have)))
+          (xa-air-wproof-atoms-sub-p (cdr (cdr (cdr nd))) (cdr (cdr (cdr (car have))))))
+     t)
+    (t (xa-air-wproof-has-atoms-p nd (cdr have)))))
+
+;; True when AIR-H function `fn` loads a struct symbol constant (`h.const (sym __struct_...)`), the only functions
+;; whose guards can need a `shape` fact.
+(def xa-air-wproof-struct-fn-p (fn)
+  (xa-air-wproof-struct-blks-p (xa-air-fn-blocks fn) 0))
+
+;; Scan of blocks `b..` for xa-air-wproof-struct-fn-p.
+(def xa-air-wproof-struct-blks-p (blocks b)
+  (cond
+    ((fx>= b (vec-len blocks)) nil)
+    ((xa-air-wproof-struct-insts-p (xa-air-blk-insts (vec-ref blocks b)) 0) t)
+    (t (xa-air-wproof-struct-blks-p blocks (fx+ b 1)))))
+
+;; Scan of instructions `i..` for a struct symbol constant.
+(def xa-air-wproof-struct-insts-p (insts i)
+  (cond
+    ((fx>= i (vec-len insts)) nil)
+    ((let* ((x (vec-ref insts i)) (a (car (xa-air-inst-args x))))
+       (and (equal (str (xa-air-inst-op x)) "h.const") (eq (xa-air-v-op-tag a) 'imm-sym) (string-eq-at (str (xa-air-v-op-arg1 a)) 0 "__struct_")))
+     t)
+    (t (xa-air-wproof-struct-insts-p insts (fx+ i 1)))))
+
+;; Map from each function of `fns` whose struct guards test a parameter to its `shape` needs.
+(def xa-air-wproof-needs-map (fns acc)
+  (if (null fns)
+    acc
+    (let ((ns (if (xa-air-wproof-struct-fn-p (car fns)) (xa-air-wproof-shape-needs (car fns)) nil)))
+      (xa-air-wproof-needs-map (cdr fns) (if (null ns) acc (put acc (xa-air-fn-name (car fns)) ns))))))
+
+;; `shape` facts `(J . ("shape" S ATOM ...))` the struct guards of AIR-H function `fn` test on its parameters: per
+;; parameter, the atoms of every guard branch the entry reaches kill-free, when they include a struct symbol word.
+(def xa-air-wproof-shape-needs (fn)
+  (xa-air-wproof-needs-ps (xa-air-wproof-h-info fn) (xa-air-fn-params fn) 0 nil))
+
+;; Needs of the parameters `ps` (position `j` on).
+(def xa-air-wproof-needs-ps (fi ps j acc)
+  (if (null ps)
+    (reverse acc)
+    (let* ((as (xa-air-wproof-tested-atoms fi (xa-air-v-param-name (car ps)) 0 (vec-len (vec-ref fi 1)) nil))
+           (sy (xa-air-wproof-atom-sym as)))
+      (xa-air-wproof-needs-ps fi (cdr ps) (fx+ j 1) (if (null sy) acc (cons (cons j (cons "shape" (cons sy as))) acc))))))
+
+;; Struct symbol of the first `w:O:s:S` atom of `as` that names a `__struct_` symbol, else nil.
+(def xa-air-wproof-atom-sym (as)
+  (cond
+    ((null as) nil)
+    ((and (string-eq-at (car as) 0 "w:") (fx>= (string-find (car as) ":s:__struct_" 0) 0))
+     (sub (car as) (fx+ (string-find (car as) ":s:" 0) 3) (len (car as))))
+    (t (xa-air-wproof-atom-sym (cdr as)))))
+
+;; Atoms on root `r` of the `br` guards of blocks `c..nb-1` that the entry reaches kill-free.
+(def xa-air-wproof-tested-atoms (fi r c nb acc)
+  (if (fx>= c nb)
+    acc
+    (let* ((term (xa-air-blk-term (vec-ref (vec-ref fi 1) c)))
+           (targs (if (null term) nil (xa-air-term-args term)))
+           (as (if (and (not (null term)) (equal (str (xa-air-term-op term)) "br")) (xa-air-wproof-cond-atoms fi (nth 0 targs) r nil) nil)))
+      (xa-air-wproof-tested-atoms fi r (fx+ c 1) nb
+        (if (and (pairp as) (xa-air-wproof-kf-p fi (map) 0 -1 c -1)) (xa-air-wproof-atoms-union acc as) acc)))))
+
+;; Shared guard elision (C3), also called by hook B for `__air_lam_<name>_f64`: in an AIR-H `(wproof-body twin ...)`
+;; twin, every struct guard whose atoms a kill-free certified `shape` entry fact of the tested parameter contains is
+;; folded to its success edge; any other function and a scanned (certificate-free) definition come back unchanged.
+(def xa-air-l-worker-drop-guards (fn)
+  (let ((efs (if (and (pairp fn) (eq (car fn) 'air-fn)) (xa-air-wproof-shape-efs (xa-air-wproof-twin-facts fn) nil) nil)))
+    (if (null efs)
+      fn
+      (let* ((fi (xa-air-wproof-h-info fn))
+             (r (xa-air-wproof-fold-blks fi (xa-air-fn-params fn) efs 0 nil nil)))
+        (if (null (cdr r))
+          fn
+          (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn) (xa-air-fn-caps fn)
+            (xa-air-list-to-vec (car r)) (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn)))))))
+
+;; `shape` facts of the entry list `efs`.
+(def xa-air-wproof-shape-efs (efs acc)
+  (cond
+    ((null efs) (reverse acc))
+    ((and (pairp (car efs)) (xa-air-wproof-shape-p (cdr (car efs)))) (xa-air-wproof-shape-efs (cdr efs) (cons (car efs) acc)))
+    (t (xa-air-wproof-shape-efs (cdr efs) acc))))
+
+;; `(blocks . changed)` of blocks `b..` with the certified guard branches folded.
+(def xa-air-wproof-fold-blks (fi ps efs b acc ch)
+  (if (fx>= b (vec-len (vec-ref fi 1)))
+    (cons (reverse acc) ch)
+    (let* ((blk (vec-ref (vec-ref fi 1) b))
+           (term (xa-air-blk-term blk))
+           (targs (if (null term) nil (xa-air-term-args term)))
+           (fold (and (not (null term)) (equal (str (xa-air-term-op term)) "br") (fx= (xa-list-len targs) 3)
+                      (xa-air-wproof-fold-p fi ps efs (nth 0 targs)) (xa-air-wproof-kf-p fi (map) 0 -1 b -1))))
+      (xa-air-wproof-fold-blks fi ps efs (fx+ b 1)
+        (cons (if fold
+                (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                  (xa-air-wproof-drop-is (xa-air-blk-insts blk) (nth 0 targs) (vec-ref fi 1))
+                  (xa-air-mk-term "jump" (list (nth 1 targs)) (xa-air-term-src term) (xa-air-term-attrs term)) (xa-air-blk-attrs blk))
+                blk)
+          acc)
+        (or ch fold)))))
+
+;; Instructions `insts` without the `h.is` that defines the folded condition `c-op` when nothing else of `blocks` uses
+;; it (H2L lowers an `h.is` value to branches that the AIR-L cleanup would otherwise keep alive).
+(def xa-air-wproof-drop-is (insts c-op blocks)
+  (let* ((c (if (eq (xa-air-v-op-tag c-op) 'var) (xa-air-v-op-arg1 c-op) nil))
+         (k (if (null c) -1 (xa-air-wproof-dst-idx insts 0 c))))
+    (if (or (fx< k 0) (not (equal (str (xa-air-inst-op (vec-ref insts k))) "h.is"))
+            (fx> (xa-air-wproof-var-uses blocks 0 c 0) 1))
+      insts
+      (xa-air-list-to-vec (xa-air-wproof-vec-drop insts k 0 nil)))))
+
+;; Elements of `v` from `i` without index `k`, as a list.
+(def xa-air-wproof-vec-drop (v k i acc)
+  (cond
+    ((fx>= i (vec-len v)) (reverse acc))
+    ((fx= i k) (xa-air-wproof-vec-drop v k (fx+ i 1) acc))
+    (t (xa-air-wproof-vec-drop v k (fx+ i 1) (cons (vec-ref v i) acc)))))
+
+;; Number of operand occurrences of variable `c` in the instructions and terminators of blocks `b..` (from `n`).
+(def xa-air-wproof-var-uses (blocks b c n)
+  (if (fx>= b (vec-len blocks))
+    n
+    (let* ((blk (vec-ref blocks b))
+           (term (xa-air-blk-term blk))
+           (ts (if (null term) nil (xa-air-term-args term))))
+      (xa-air-wproof-var-uses blocks (fx+ b 1) c
+        (xa-air-wproof-tree-uses (list ts (xa-air-wproof-triples-insts (xa-air-blk-insts blk) 0 nil)) c 100000 n)))))
+
+;; Occurrences of the operand `(var c)` in the tree worklist `stk` (at most `k` nodes), added to `n`.
+(def xa-air-wproof-tree-uses (stk c k n)
+  (cond
+    ((or (null stk) (fx<= k 0)) n)
+    ((and (pairp (car stk)) (eq (car (car stk)) 'var) (pairp (cdr (car stk))) (equal (nth 1 (car stk)) c))
+     (xa-air-wproof-tree-uses (cdr stk) c (fx- k 1) (fx+ n 1)))
+    ((pairp (car stk)) (xa-air-wproof-tree-uses (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) c (fx- k 1) n))
+    (t (xa-air-wproof-tree-uses (cdr stk) c (fx- k 1) n))))
+
+;; True when condition `c-op` tests atoms of one entry parameter that its `shape` fact of `efs` contains.
+(def xa-air-wproof-fold-p (fi ps efs c-op)
+  (cond
+    ((null efs) nil)
+    ((let* ((j (car (car efs)))
+            (as (if (fx< j (xa-list-len ps)) (xa-air-wproof-cond-atoms fi c-op (xa-air-v-param-name (nth j ps)) nil) nil)))
+       (and (pairp as) (xa-air-wproof-atoms-sub-p as (cdr (cdr (cdr (car efs)))))))
+     t)
+    (t (xa-air-wproof-fold-p fi ps (cdr efs) c-op))))
+
+;;; ----------------------------------------------------------------------------
+;;; Routing and the shared guard-elision hook
+;;; ----------------------------------------------------------------------------
+
+;; True when the AST worklist `stk` holds both a length read (`len`, `vec-len`, `*-vec-len`) and a W1/W2 source
+;; (`=`, `*-vec-make`), the shape of every site the certifier can accept.
+(def xa-air-wproof-ast-scan (stk l w steps)
+  (cond
+    ((and l w) t)
+    ((or (null stk) (fx<= steps 0)) nil)
+    ((pairp (car stk)) (xa-air-wproof-ast-scan (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) l w (fx- steps 1)))
+    ((and (symbolp (car stk)) (not (null (car stk))))
+     (let ((s (symbol-to-string (car stk))))
+       (xa-air-wproof-ast-scan (cdr stk)
+         (or l (equal s "len") (equal s "vec-len") (xa-air-wproof-ends-p s "-vec-len"))
+         (or w (equal s "=") (xa-air-wproof-ends-p s "-vec-make"))
+         (fx- steps 1))))
+    (t (xa-air-wproof-ast-scan (cdr stk) l w (fx- steps 1)))))
+
+;; True when the AST worklist `stk` calls a struct constructor (a `make-*` symbol), the W1 source of a `shape` fact.
+(def xa-air-wproof-ast-mk-p (stk steps)
+  (cond
+    ((or (null stk) (fx<= steps 0)) nil)
+    ((pairp (car stk)) (xa-air-wproof-ast-mk-p (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) (fx- steps 1)))
+    ((and (symbolp (car stk)) (not (null (car stk))) (string-eq-at (symbol-to-string (car stk)) 0 "make-")) t)
+    (t (xa-air-wproof-ast-mk-p (cdr stk) (fx- steps 1)))))
+
+;; True when string `s` ends with `sfx`.
+(def xa-air-wproof-ends-p (s sfx)
+  (and (fx>= (len s) (len sfx)) (string-eq-at s (fx- (len s) (len sfx)) sfx)))
+
+;; True when some definition named in `names` has a body the scan accepts, or calls a struct constructor (`make-*`,
+;; a `shape` W1 source).
+(def xa-air-wproof-ast-defs-p (names funs)
+  (if (null names)
+    nil
+    (let ((h (xa-sb-get (car names) funs)))
+      (if (and (pairp h) (pairp (cdr h))
+               (or (xa-air-wproof-ast-scan (list (nth 3 (cdr h))) nil nil 200000) (xa-air-wproof-ast-mk-p (list (nth 3 (cdr h))) 200000)))
+        t
+        (xa-air-wproof-ast-defs-p (cdr names) funs)))))
+
+;; Sound over-approximation of "may carry W13-C proposals" that keeps certificate-blind chunk-local workers off: an
+;; `-O2` module (twins are `loop-opt` kernels only) with an inter-procedural `bcetbl`, or a definition that both reads
+;; a length and compares or constructs one. A false answer can only lose the optimization, never fold a guard.
+(def xa-air-wproof-module-proposals-p (cmod)
+  (and (xa-cmod-o2-p cmod)
+       (or (not (null (xa-lintbl-bce (xa-cmod-lintbl cmod))))
+           (xa-air-wproof-ast-defs-p (xa-cmod-xcmfunord cmod) (xa-cmod-xcmfuns cmod)))))

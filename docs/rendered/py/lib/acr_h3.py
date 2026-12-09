@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 148 fns, 14 structs | 55 effectful]
-# effects: spawn=8
+# [Alien pure view (python) | 161 fns, 16 structs | 59 effectful]
+# effects: spawn=9
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -46,7 +46,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_h3
 
-# export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, h3-scan-data-bytes, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-stop-deadline, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-client-with-authority, acr-h3-request, acr-h3-request-cap, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
+# export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-parse-response-with, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, h3-scan-data-bytes, h3-qpack-enc-check, h3-qpack-parse-probe, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-stop-deadline, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-client-with-authority, acr-h3-request, acr-h3-request-cap, acr-h3-request-cap-result, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
 
 import acr_net as net
 
@@ -54,7 +54,11 @@ import acr_supervisor as sup
 
 import acr_quic as q
 
+import acr_quic_wire as qw
+
 import acr_h3_qpack as qp
+
+import result as res
 
 # Encode v with an n-bit prefix; flags supplies the bits above the prefix in the first byte.
 def acr_h3__qpack_encode_int(flags: int, n: int, v: int) -> str:
@@ -834,11 +838,10 @@ def acr_h3__response_fields_ok(fs: list[tuple[str, str]]) -> bool:
         else None
     )
 
-# True when a trailer section decodes and is well formed: valid names, no pseudo-headers and no
+# True when a decoded trailer section is well formed: valid names, no pseudo-headers and no
 # connection-specific fields (RFC 9114 Section 4.1).
 # local
-def acr_h3__trailers_ok(blk: str) -> bool:
-    fs = acr_h3__qpack_decode_field_section(blk)
+def acr_h3__trailers_fields_ok(fs: list[tuple[str, str]] | None) -> bool:
     return (
         (acr_h3__fields_allowed(fs, None, None) if al_truthy(acr_h3__fields_valid(fs, None)) else None)
         if (not (fs is None))
@@ -853,46 +856,6 @@ def acr_h3__regular_fields(fs: list[tuple[str, str]], acc: list[tuple[str, str]]
     else:
         return acr_h3__regular_fields(tail(fs), (acc if al_truthy(acr_h3__pseudo_p(head(head(fs)))) else cons(head(fs), acc)))
 
-# Concatenate DATA payloads, skipping unknown frames; nil when HEADERS appear after DATA except one
-# valid trailer section, or when anything follows the trailers.
-# local
-def acr_h3__data_body(fs: list[AcrH3__H3Frame], acc: list[str], trailers: bool) -> str | None:
-    if (fs is None):
-        if (acc is None):
-            return ""
-        elif (tail(acc) is None):
-            return head(acc)
-        else:
-            return bytes_concat(reverse(acc))
-    else:
-        match head(fs):
-            case AcrH3__H3Data(d):
-                if al_truthy(trailers):
-                    return None
-                else:
-                    return acr_h3__data_body(tail(fs), cons(d, acc), None)
-            case AcrH3__H3Headers(b):
-                if (al_truthy(trailers) or (not al_truthy(acr_h3__trailers_ok(b)))):
-                    return None
-                else:
-                    return acr_h3__data_body(tail(fs), acc, True)
-            case AcrH3__H3Unknown(_, _):
-                return acr_h3__data_body(tail(fs), acc, trailers)
-            case _:
-                return None
-
-# Drop leading unknown frames.
-# local
-def acr_h3__skip_unknown(fs: list[AcrH3__H3Frame]) -> list[AcrH3__H3Frame]:
-    if (fs is None):
-        return fs
-    else:
-        match head(fs):
-            case AcrH3__H3Unknown(_, _):
-                return acr_h3__skip_unknown(tail(fs))
-            case _:
-                return fs
-
 # Split DATA bodies into frames of at most 16 KiB (zero-copy fast path for <= 16 KiB).
 # local
 def acr_h3__data_frames(body: str, off: int, acc: list[AcrH3__H3Frame]) -> list[AcrH3__H3Frame]:
@@ -905,42 +868,6 @@ def acr_h3__data_frames(body: str, off: int, acc: list[AcrH3__H3Frame]) -> list[
     else:
         e = (al_wrap((off + 16384)) if (al_wrap((off + 16384)) < al_len(body)) else al_len(body))
         return acr_h3__data_frames(body, e, cons(AcrH3__H3Data(al_sub(body, off, e)), acc))
-
-# Build an H3Request from already-decoded header fields and remaining frames, or nil when malformed.
-# local
-def acr_h3__build_request(fields: list[tuple[str, str]] | None, rest: list[AcrH3__H3Frame]) -> AcrH3__H3Request | None:
-    if (fields is None):
-        return None
-    else:
-        body = acr_h3__data_body(rest, None, None)
-        if ((body is None) or
-            (not al_truthy(acr_h3__request_fields_ok(fields))) or
-            (not al_truthy(acr_h3__length_ok(fields, al_len(body), True)))):
-            return None
-        else:
-            return acr_h3__make_h3request(
-                acr_h3__h3_header_get(fields, ":method"),
-                acr_h3__h3_header_get(fields, ":path"),
-                acr_h3__h3_header_get(fields, ":authority"),
-                acr_h3__regular_fields(fields, None),
-                body
-            )
-
-# Parse a complete request stream into an H3Request, or nil when malformed (H3_MESSAGE_ERROR).
-def acr_h3__h3_parse_request(wire: str) -> AcrH3__H3Request | None:
-    fs0 = acr_h3__h3_decode_frames(wire)
-    if (fs0 is None):
-        return None
-    else:
-        fs = acr_h3__skip_unknown(fs0)
-        if (fs is None):
-            return None
-        else:
-            match head(fs):
-                case AcrH3__H3Headers(blk):
-                    return acr_h3__build_request(acr_h3__qpack_decode_field_section(blk), tail(fs))
-                case _:
-                    return None
 
 # Parse a decimal string of 1..18 digits, or -1.
 # local
@@ -981,66 +908,177 @@ def acr_h3__parse_status(s: str) -> int:
         else:
             return al_wrap((al_wrap((a * 100)) + al_wrap((al_wrap((b * 10)) + c))))
 
-# Skip interim (1xx) response header blocks after validating them; 101 is not valid in HTTP/3 and
-# content-length or transfer-encoding on a 1xx response is malformed (RFC 9110 Sections 8.6, 15.2).
-# local
-def acr_h3__final_response(fs: list[AcrH3__H3Frame]) -> tuple[list[tuple[str, str]], list[AcrH3__H3Frame]] | None:
-    fs1 = acr_h3__skip_unknown(fs)
-    if (fs1 is None):
-        return None
-    else:
-        match head(fs1):
-            case AcrH3__H3Headers(blk):
-                fields = acr_h3__qpack_decode_field_section(blk)
-                if ((fields is None) or (not al_truthy(acr_h3__response_fields_ok(fields)))):
-                    return None
-                else:
-                    st = acr_h3__parse_status(acr_h3__h3_header_get(fields, ":status"))
-                    if ((st < 0) or al_num_eq(st, 101)):
-                        return None
-                    elif (st < 200):
-                        if ((acr_h3__count_field(fields, "content-length", 0) > 0) or
-                            (acr_h3__count_field(fields, "transfer-encoding", 0) > 0)):
-                            return None
-                        else:
-                            return acr_h3__final_response(tail(fs1))
-                    else:
-                        return cons(fields, tail(fs1))
-            case _:
-                return None
+# Preserve connection-level framing errors without allocating a frame list.
+@dataclass(frozen=True)
+class AcrH3__H3Parsed:
+    code: int
+    fields: list[tuple[str, str]]
+    status: int
+    body: str
 
-# True for a final response that never has content: any response to HEAD, 204 and 304 (RFC 9110
-# Section 6.4.1); its DATA must be empty and its content-length is not compared with the body.
+# Bound work on frames that make no progress on headers or body bytes.
 # local
-def acr_h3__no_content(status: int, head_2: bool) -> bool:
-    return (
-        head_2
-        if al_truthy(head_2)
-        else (al_bool(al_num_eq(status, 204)) or al_bool(al_num_eq(status, 304)))
-    )
+def acr_h3__ignorable_frame_limit() -> int:
+    return 8192
 
-# Parse a complete response stream (interim 1xx blocks skipped; HEAD, 204 and 304 responses must
-# carry no DATA bytes and skip the content-length body comparison) into an H3Response, or nil when
-# malformed.
-def acr_h3__h3_parse_response(wire: str, head_2: bool) -> AcrH3__H3Response | None:
-    fs = acr_h3__h3_decode_frames(wire)
-    if (fs is None):
-        return None
+# Maximum interim 1xx HEADERS frames accepted on one response stream (matches HTTP/1.1).
+# local
+def acr_h3__interim_limit() -> int:
+    return 8
+
+# Charge empty DATA and extensions only, after checking for forbidden frame types.
+# local
+def acr_h3__ignorable_frame(ft: int, n: int) -> bool:
+    if al_num_eq(ft, 0):
+        return al_bool(al_num_eq(n, 0))
     else:
-        fr = acr_h3__final_response(fs)
-        if (fr is None):
-            return None
+        return al_bool((not al_num_eq(ft, 1)))
+
+# Connection-level error for a prohibited type or truncated frame header/payload.
+# local
+def acr_h3__message_frame_error(ft: int, valid: bool, response: bool) -> int:
+    if al_num_eq(ft, 5):
+        if al_truthy(response):
+            return 264
         else:
-            fields = head(fr)
-            body = acr_h3__data_body(tail(fr), None, None)
-            status = acr_h3__parse_status(acr_h3__h3_header_get(fields, ":status"))
-            if ((body is None) or
-                (status < 0) or
-                (al_truthy(acr_h3__no_content(status, head_2)) and (al_len(body) > 0)) or
-                (not al_truthy(acr_h3__length_ok(fields, al_len(body), al_bool((not al_truthy(acr_h3__no_content(status, head_2)))))))):
-                return None
+            return 261
+    elif al_truthy(acr_h3__req_forbidden(ft)):
+        return 261
+    elif (not al_truthy(valid)):
+        return 262
+    else:
+        return 0
+
+# Verify initial headers. A valid interim response has status 1 until final headers arrive.
+# local
+def acr_h3__message_status(fs: list[tuple[str, str]], response: bool) -> int:
+    if (fs is None):
+        return -1
+    elif (not al_truthy(response)):
+        if al_truthy(acr_h3__request_fields_ok(fs)):
+            return 0
+        else:
+            return -1
+    elif (not al_truthy(acr_h3__response_fields_ok(fs))):
+        return -1
+    else:
+        st = acr_h3__parse_status(acr_h3__h3_header_get(fs, ":status"))
+        if ((st < 0) or al_num_eq(st, 101)):
+            return -1
+        elif (st >= 200):
+            return st
+        elif ((acr_h3__count_field(fs, "content-length", 0) > 0) or
+            (acr_h3__count_field(fs, "transfer-encoding", 0) > 0)):
+            return -1
+        else:
+            return 1
+
+# Static QPACK field-section decoder adapter returning (fields . timed-out).
+# local
+def acr_h3__decode_static(blk: str) -> tuple[list[tuple[str, str]] | None, bool]:
+    return cons(acr_h3__qpack_decode_field_section(blk), None)
+
+# Assemble DATA in an affine, growing buffer, with no per-frame slices or retained list cells.
+# Negative status (-1 malformed, -2 QPACK timeout) still checks frame envelopes but stops collecting payloads.
+# local
+# !caps: !e
+# !unique: body: !strbuf
+def acr_h3__message_loop(wire: str, off: int, left: int, interim: int, response: bool, decode: Callable[[str], tuple[list[tuple[str, str]] | None, bool]], fs: list[tuple[str, str]], st: int, body: Strbuf, trailers: bool) -> AcrH3__H3Parsed:
+    if al_num_eq(off, al_len(wire)):
+        return acr_h3__make_h3parsed(
+            (-1 if al_num_eq(st, -2) else 0),
+            fs,
+            st,
+            ("" if (st < 0) else strbuf_to_str(body))
+        )
+    else:
+        size = al_len(wire)
+        type_ok = qw.vlq_ok(wire, off, size)
+        ft = (qw.vlq_at(wire, off) if al_truthy(type_ok) else -1)
+        lo = (al_wrap((off + qw.vlq_size_at(wire, off))) if al_truthy(type_ok) else off)
+        len_ok = (qw.vlq_ok(wire, lo, size) if al_truthy(type_ok) else None)
+        p = (al_wrap((lo + qw.vlq_size_at(wire, lo))) if al_truthy(len_ok) else off)
+        n = (qw.vlq_at(wire, lo) if al_truthy(len_ok) else 0)
+        rem = (al_wrap((left - 1)) if al_truthy(acr_h3__ignorable_frame(ft, n)) else left)
+        err = acr_h3__message_frame_error(ft, (al_bool((n <= al_wrap((size - p)))) if al_truthy(len_ok) else None), response)
+        end = (al_wrap((p + n)) if al_num_eq(err, 0) else p)
+        if (err > 0):
+            return acr_h3__make_h3parsed(err, None, -1, "")
+        elif (rem < 0):
+            return acr_h3__make_h3parsed(0, None, -1, "")
+        elif (st < 0):
+            return acr_h3__message_loop(wire, end, rem, interim, response, decode, None, st, body, None)
+        elif al_num_eq(ft, 0):
+            if ((fs is None) or al_truthy(trailers)):
+                return acr_h3__message_loop(wire, end, rem, interim, response, decode, None, -1, body, None)
+            elif al_num_eq(n, 0):
+                return acr_h3__message_loop(wire, end, rem, interim, response, decode, fs, st, body, None)
             else:
-                return acr_h3__make_h3response(status, acr_h3__regular_fields(fields, None), body)
+                return acr_h3__message_loop(wire, end, rem, interim, response, decode, fs, st, strbuf_push_slice_bang(body, wire, p, end), None)
+        elif al_num_eq(ft, 1):
+            if (fs is None):
+                dec = decode(al_sub(wire, p, end))
+                fields = head(dec)
+                status = (-2 if al_truthy(tail(dec)) else acr_h3__message_status(fields, response))
+                if (al_num_eq(status, 1) and (interim >= acr_h3__interim_limit())):
+                    return acr_h3__make_h3parsed(0, None, -1, "")
+                else:
+                    return acr_h3__message_loop(wire, end, rem, (al_wrap((interim + 1)) if al_num_eq(status, 1) else interim), response, decode, (None if ((status < 0) or al_num_eq(status, 1)) else fields), status, body, None)
+            elif (not al_truthy(trailers)):
+                dec = decode(al_sub(wire, p, end))
+                if al_truthy(tail(dec)):
+                    return acr_h3__message_loop(wire, end, rem, interim, response, decode, None, -2, body, None)
+                elif al_truthy(acr_h3__trailers_fields_ok(head(dec))):
+                    return acr_h3__message_loop(wire, end, rem, interim, response, decode, fs, st, body, True)
+                else:
+                    return acr_h3__message_loop(wire, end, rem, interim, response, decode, None, -1, body, None)
+            else:
+                return acr_h3__message_loop(wire, end, rem, interim, response, decode, None, -1, body, None)
+        else:
+            return acr_h3__message_loop(wire, end, rem, interim, response, decode, fs, st, body, trailers)
+
+# Build a validated request, checking content-length against the assembled DATA.
+# local
+def acr_h3__parsed_request(p: AcrH3__H3Parsed) -> AcrH3__H3Request | None:
+    fs = acr_h3__h3parsed_fields(p)
+    body = acr_h3__h3parsed_body(p)
+    if ((fs is None) or (not al_truthy(acr_h3__length_ok(fs, al_len(body), True)))):
+        return None
+    else:
+        return acr_h3__make_h3request(
+            acr_h3__h3_header_get(fs, ":method"),
+            acr_h3__h3_header_get(fs, ":path"),
+            acr_h3__h3_header_get(fs, ":authority"),
+            acr_h3__regular_fields(fs, None),
+            body
+        )
+
+# Build a final response; HEAD, 204 and 304 forbid content independently of content-length.
+# local
+def acr_h3__parsed_response(p: AcrH3__H3Parsed, head_2: bool) -> AcrH3__H3Response | None:
+    fs = acr_h3__h3parsed_fields(p)
+    body = acr_h3__h3parsed_body(p)
+    st = acr_h3__h3parsed_status(p)
+    no_content = (head_2 if al_truthy(head_2) else (al_bool(al_num_eq(st, 204)) or al_bool(al_num_eq(st, 304))))
+    if ((fs is None) or
+        (al_truthy(no_content) and (al_len(body) > 0)) or
+        (not al_truthy(acr_h3__length_ok(fs, al_len(body), al_bool((not al_truthy(no_content))))))):
+        return None
+    else:
+        return acr_h3__make_h3response(st, acr_h3__regular_fields(fs, None), body)
+
+# Parse a complete request with static QPACK, or nil on malformed or excessive framing.
+def acr_h3__h3_parse_request(wire: str) -> AcrH3__H3Request | None:
+    return acr_h3__parsed_request(acr_h3__message_loop(wire, 0, acr_h3__ignorable_frame_limit(), 0, None, acr_h3__decode_static, None, 0, strbuf_new(0), None))
+
+# Parse a complete response with static QPACK, skipping valid interim responses.
+def acr_h3__h3_parse_response(wire: str, head_2: bool) -> AcrH3__H3Response | None:
+    return acr_h3__parsed_response(acr_h3__message_loop(wire, 0, acr_h3__ignorable_frame_limit(), 0, True, acr_h3__decode_static, None, 0, strbuf_new(0), None), head_2)
+
+# Parse a complete response with a caller-provided QPACK decoder for both headers and trailers.
+# !caps: !e
+def acr_h3__h3_parse_response_with(wire: str, head_2: bool, decode: Callable[[str], list[tuple[str, str]] | None]) -> AcrH3__H3Response | None:
+    return acr_h3__parsed_response(acr_h3__message_loop(wire, 0, acr_h3__ignorable_frame_limit(), 0, True, (lambda blk: cons(decode(blk), None)), None, 0, strbuf_new(0), None), head_2)
 
 # Drop pseudo-headers, content-length and connection-specific fields from application headers so
 # the library-generated message stays well formed.
@@ -1101,15 +1139,18 @@ def acr_h3__response_wire(r: AcrH3__H3Response, head_2: bool) -> str:
 # 7.1, 7.2): HTTP/2-only types (0x02, 0x06, 0x08, 0x09) and control-only frames (CANCEL_PUSH,
 # SETTINGS, GOAWAY, MAX_PUSH_ID) are H3_FRAME_UNEXPECTED (261), as is a client's PUSH_PROMISE; a
 # server's PUSH_PROMISE is H3_ID_ERROR (264) since push is never enabled, and a frame truncated by the
-# end of the stream is H3_FRAME_ERROR (262). Returns 0 when every frame is permitted.
+# end of the stream is H3_FRAME_ERROR (262). Budget exhaustion is stream-local, so returns 0.
 # local
-def acr_h3__request_frame_code(s: str, off: int, from_server: bool) -> int:
-    if (off >= al_len(s)):
+def acr_h3__request_frame_code(s: str, off: int, from_server: bool, left: int) -> int:
+    if al_num_eq(off, al_len(s)):
         return 0
     else:
         return acr_h3__with_vlq_pair(t1(l1), s, off, (
             lambda ft:
-                ((264 if al_truthy(from_server) else 261) if al_num_eq(ft, 5) else (261 if al_truthy(acr_h3__req_forbidden(ft)) else (262 if ((l1 is None) or (head(l1) > al_wrap((al_len(s) - tail(l1))))) else acr_h3__request_frame_code(s, al_wrap((tail(l1) + head(l1))), from_server))))
+                (
+                    lambda err:
+                        (err if ((err > 0) or (l1 is None)) else (acr_h3__request_frame_code(s, al_wrap((tail(l1) + head(l1))), from_server, left) if (not al_truthy(acr_h3__ignorable_frame(ft, head(l1)))) else (0 if al_num_eq(left, 0) else acr_h3__request_frame_code(s, al_wrap((tail(l1) + head(l1))), from_server, al_wrap((left - 1))))))
+                )(acr_h3__message_frame_error(ft, (al_bool((not (l1 is None))) and al_bool((head(l1) <= al_wrap((al_len(s) - tail(l1)))))), from_server))
         )((-1 if (t1 is None) else head(t1))))
 
 # Frame types never allowed on a request stream (RFC 9114 Section 7.2): reserved HTTP/2 types, SETTINGS,
@@ -1120,41 +1161,67 @@ def acr_h3__req_forbidden(ft: int) -> bool:
 
 # Test hook: the H3 connection error for a complete request (from-server nil) or response stream, or 0.
 def acr_h3__h3_request_frame_check(wire: str, from_server: bool) -> int:
-    return acr_h3__request_frame_code(wire, 0, from_server)
+    return acr_h3__request_frame_code(wire, 0, from_server, acr_h3__ignorable_frame_limit())
 
-# Incremental frame scan of a response stream: ft is the frame being consumed with rem payload bytes left
-# (-1 before the first frame, -2 once a frame header is malformed), data counts DATA payload bytes seen so
-# far and hb holds a frame header split across chunks.
+# Incremental response scan for the wire/body caps. Negative ft marks start (-1), a framing error (-2),
+# or an exhausted frame budget (-3). hb holds a split header; left counts ignorable frame slots; hdrs
+# counts HEADERS frames and phase tracks DATA/trailers (0 before DATA, 1 after DATA, 2 after trailers).
 @dataclass(frozen=True)
 class AcrH3__H3Scan:
     ft: int
     rem: int
     data: int
     hb: str
+    left: int
+    hdrs: int
+    phase: int
 
-# Advance sc over chunk s from offset i, so a response's DATA bytes are counted while it streams in.
+# Advance the response byte counter without per-frame allocations. Only a split header needs copying.
 # local
-def acr_h3__scan_chunk(sc: AcrH3__H3Scan, s: str, i: int) -> AcrH3__H3Scan:
-    ft = acr_h3__h3scan_ft(sc)
-    rem = acr_h3__h3scan_rem(sc)
-    n = acr_h3__h3scan_data(sc)
-    if ((i >= al_len(s)) or al_num_eq(ft, -2)):
-        return sc
+def acr_h3__scan_chunk_loop(s: str, i: int, ft: int, rem: int, n: int, hb: str, left: int, hdrs: int, phase: int) -> AcrH3__H3Scan:
+    if ((i >= al_len(s)) or (ft <= -2)):
+        return acr_h3__make_h3scan(ft, rem, n, hb, left, hdrs, phase)
     elif (rem > 0):
         k = (rem if (rem < al_wrap((al_len(s) - i))) else al_wrap((al_len(s) - i)))
-        return acr_h3__scan_chunk(acr_h3__make_h3scan(ft, al_wrap((rem - k)), (al_wrap((n + k)) if al_num_eq(ft, 0) else n), ""), s, al_wrap((i + k)))
+        return acr_h3__scan_chunk_loop(s, al_wrap((i + k)), ft, al_wrap((rem - k)), (al_wrap((n + k)) if al_num_eq(ft, 0) else n), "", left, hdrs, phase)
     else:
-        hb = acr_h3__h3scan_hb(sc)
-        b = (hb + al_sub(s, i, (al_wrap((i + 16)) if (al_wrap((i + 16)) < al_len(s)) else al_len(s))))
-        return acr_h3__with_vlq_pair(t1(l1), b, 0, (
-            lambda ty, tl:
-                (acr_h3__make_h3scan(-2, 0, n, "") if (al_truthy(acr_h3__req_forbidden(ty)) or ((l1 is None) and (al_wrap((al_len(b) - tl)) >= 8))) else (acr_h3__scan_chunk(acr_h3__make_h3scan(ty, head(l1), n, ""), s, al_wrap((i + al_wrap((tail(l1) - al_len(hb)))))) if (not (l1 is None)) else acr_h3__make_h3scan(ft, 0, n, (hb + al_sub(s, i, al_len(s))))))
-        )((-1 if (t1 is None) else head(t1)), (0 if (t1 is None) else tail(t1))))
+        carry = al_len(hb)
+        start = (i if al_num_eq(carry, 0) else 0)
+        end = (al_wrap((i + 16)) if (al_wrap((i + 16)) < al_len(s)) else al_len(s))
+        b = (s if al_num_eq(carry, 0) else (hb + al_sub(s, i, end)))
+        type_ok = qw.vlq_ok(b, start, al_len(b))
+        ty = (qw.vlq_at(b, start) if al_truthy(type_ok) else -1)
+        lo = (al_wrap((start + qw.vlq_size_at(b, start))) if al_truthy(type_ok) else start)
+        len_ok = (qw.vlq_ok(b, lo, al_len(b)) if al_truthy(type_ok) else None)
+        if (al_truthy(acr_h3__req_forbidden(ty)) or
+            ((not al_truthy(len_ok)) and (al_wrap((al_len(b) - lo)) >= 8))):
+            return acr_h3__make_h3scan(-2, 0, n, "", left, hdrs, phase)
+        elif al_truthy(len_ok):
+            next = al_wrap((lo + qw.vlq_size_at(b, lo)))
+            size = qw.vlq_at(b, lo)
+            slots = (al_wrap((left - 1)) if al_truthy(acr_h3__ignorable_frame(ty, size)) else left)
+            hdr_over = ((al_bool((hdrs >= al_wrap((acr_h3__interim_limit() + 2)))) if al_num_eq(phase, 0) else (None if al_num_eq(phase, 1) else True)) if al_num_eq(ty, 1) else (al_bool((hdrs > al_wrap((acr_h3__interim_limit() + 1)))) if (al_num_eq(ty, 0) and al_num_eq(phase, 0)) else None))
+            nhdrs = (al_wrap((hdrs + 1)) if al_num_eq(ty, 1) else hdrs)
+            nphase = (2 if (al_num_eq(ty, 1) and al_num_eq(phase, 1)) else (1 if (al_num_eq(ty, 0) and al_num_eq(phase, 0) and (hdrs > 0)) else phase))
+            if ((slots < 0) or al_truthy(hdr_over)):
+                return acr_h3__make_h3scan(-3, 0, n, "", 0, nhdrs, nphase)
+            else:
+                return acr_h3__scan_chunk_loop(s, (next if al_num_eq(carry, 0) else al_wrap((i + al_wrap((next - carry))))), ty, size, n, "", slots, nhdrs, nphase)
+        else:
+            return acr_h3__make_h3scan(ft, 0, n, (hb + al_sub(s, i, al_len(s))), left, hdrs, phase)
 
-# Test hook: DATA payload bytes the incremental scanner counts over chunks, or -1 for a malformed frame header.
+# Count DATA while receiving, so over-cap responses can be refused before FIN.
+# local
+def acr_h3__scan_chunk(sc: AcrH3__H3Scan, s: str, i: int) -> AcrH3__H3Scan:
+    return acr_h3__scan_chunk_loop(s, i, acr_h3__h3scan_ft(sc), acr_h3__h3scan_rem(sc), acr_h3__h3scan_data(sc), acr_h3__h3scan_hb(sc), acr_h3__h3scan_left(sc), acr_h3__h3scan_hdrs(sc), acr_h3__h3scan_phase(sc))
+
+# Test hook: DATA bytes counted across chunks, -1 for a bad header, or -2 for frame-budget exhaustion.
 def acr_h3__h3_scan_data_bytes(chunks: list[str]) -> int:
-    sc = acr_h3__scan_all(acr_h3__make_h3scan(-1, 0, 0, ""), chunks)
-    if al_num_eq(acr_h3__h3scan_ft(sc), -2):
+    sc = acr_h3__scan_all(acr_h3__make_h3scan(-1, 0, 0, "", acr_h3__ignorable_frame_limit(), 0, 0), chunks)
+    ft = acr_h3__h3scan_ft(sc)
+    if al_num_eq(ft, -3):
+        return -2
+    elif al_num_eq(ft, -2):
         return -1
     else:
         return acr_h3__h3scan_data(sc)
@@ -1167,36 +1234,34 @@ def acr_h3__scan_all(sc: AcrH3__H3Scan, cs: list[str]) -> AcrH3__H3Scan:
     else:
         return acr_h3__scan_all(acr_h3__scan_chunk(sc, head(cs), 0), tail(cs))
 
-# Read a response stream to FIN within deadline-ns, scanning chunks as they arrive. Returns (0 . frames) once
-# complete or at a malformed or forbidden frame header (the caller's frame check then closes the connection),
-# (1 . "") on timeout, DATA payload above cap or raw stream bytes above 64 MiB (cap + 128 KiB of header and
-# framing room when cap >= 0), and (2 . "") once the stream was reset or the connection failed.
+# Scan a response stream as chunks arrive. Pass FIN or bad framing to the final parser but report the
+# ignorable-frame budget, byte caps (64 MiB raw or cap + 128 KiB) and deadline separately.
 # local
 # !caps: (!io !actors)
-def acr_h3__read_response(c: q.Quicconn, sid: int, acc: list[str], total: int, sc: AcrH3__H3Scan, fin: bool, cap: int, deadline: int) -> tuple[int, str]:
+def acr_h3__read_response(c: q.Quicconn, sid: int, acc: list[str], total: int, sc: AcrH3__H3Scan, fin: bool, cap: int, deadline: int) -> tuple[str, str]:
     left = al_wrap((al_wrap((deadline - sys_time_ns())) // 1000000))
     raw = (al_wrap((cap + 131072)) if ((cap >= 0) and (cap < al_wrap((67108864 - 131072)))) else 67108864)
-    if ((not al_num_eq(acr_h3__h3scan_ft(sc), -2)) and
+    if al_num_eq(acr_h3__h3scan_ft(sc), -3):
+        return cons(sym("frame-budget"), "")
+    elif ((not al_num_eq(acr_h3__h3scan_ft(sc), -2)) and
         ((total > raw) or ((cap >= 0) and (acr_h3__h3scan_data(sc) > cap)))):
-        return cons(1, "")
+        return cons(sym("too-large"), "")
     elif (al_truthy(fin) or al_num_eq(acr_h3__h3scan_ft(sc), -2)):
-        return cons(0, (head(acc) if (tail(acc) is None) else bytes_concat(reverse(acc))))
+        return cons(sym("ok"), (head(acc) if (tail(acc) is None) else bytes_concat(reverse(acc))))
     elif (left <= 0):
-        return cons(1, "")
+        return cons(sym("timeout"), "")
     else:
         r = q.quic_stream_recv(c, sid, (left if (left < 5000) else 5000))
         if (r is None):
-            return cons(2, "")
+            return cons(sym("transport"), "")
         else:
             return acr_h3__read_response(c, sid, cons(head(r), acc), al_wrap((total + al_len(head(r)))), acr_h3__scan_chunk(sc, head(r), 0), tail(r), cap, deadline)
 
-# Give up on response stream sid without touching the shared connection: STOP_SENDING (plus RESET_STREAM while the
-# request is unsent) with H3_REQUEST_CANCELLED (RFC 9114 Section 4.1.1), then a helper drains for up to 10 s,
-# returning connection credit only, so the stream's state is collected.
+# Abort only this stream, then drain for up to 10 s to return connection credit and collect the stream state.
 # local
 # !caps: (!io !actors)
-def acr_h3__cancel_stream(c: q.Quicconn, sid: int) -> bool:
-    q.quic_stream_abort(c, sid, 268)
+def acr_h3__cancel_stream(c: q.Quicconn, sid: int, code: int) -> bool:
+    q.quic_stream_abort(c, sid, code)
     spawn((lambda : acr_h3__drain_until(c, sid, al_wrap((sys_time_ns() + 10000000000)))), None)
     return True
 
@@ -1210,7 +1275,7 @@ def acr_h3__setting_val(ps: list[tuple[int, int]], k: int, defval: int) -> int:
     else:
         return acr_h3__setting_val(tail(ps), k, defval)
 
-# Outcome of examining the start of a control stream buffer: code 0 means more data is needed, 1
+# Outcome of examining a frame at off in a control stream buffer: code 0 means more data is needed, 1
 # means one frame was consumed (next offset, GOAWAY id or -1, SETTINGS flag, peer QPACK cap & blocked),
 # and any code >= 256 is the H3 error to close the connection with.
 @dataclass(frozen=True)
@@ -1227,12 +1292,12 @@ class AcrH3__H3CtlStep:
 def acr_h3__ctl_buf_max() -> int:
     return 65536
 
-# H3 error for a complete control frame that failed to decode: malformed SETTINGS is
+# H3 error for a complete control frame at off that failed to decode: malformed SETTINGS is
 # H3_SETTINGS_ERROR, other malformed known frames H3_FRAME_ERROR and reserved HTTP/2 or
 # PUSH_PROMISE types H3_FRAME_UNEXPECTED, all preceded by the SETTINGS-first rule.
 # local
-def acr_h3__bad_ctl_code(buf: str, got: bool) -> int:
-    t1 = q.quic_vlq_decode(buf, 0)
+def acr_h3__bad_ctl_code(buf: str, off: int, got: bool) -> int:
+    t1 = q.quic_vlq_decode(buf, off)
     ft = (-1 if (t1 is None) else head(t1))
     if al_num_eq(ft, 4):
         if al_truthy(got):
@@ -1246,28 +1311,28 @@ def acr_h3__bad_ctl_code(buf: str, got: bool) -> int:
     else:
         return 261
 
-# Declared payload length of the frame at the start of buf, or -1 while its header is incomplete.
+# Declared payload length of the frame at off in buf, or -1 while its header is incomplete.
 # local
-def acr_h3__declared_len(buf: str) -> int:
-    return acr_h3__with_vlq_pair(t1(l1), buf, 0, (-1 if (l1 is None) else head(l1)))
+def acr_h3__declared_len(buf: str, off: int) -> int:
+    return acr_h3__with_vlq_pair(t1(l1), buf, off, (-1 if (l1 is None) else head(l1)))
 
-# Apply the control stream rules (RFC 9114 Sections 5.2, 6.2.1, 7.2) to the first frame in buf.
+# Apply the control stream rules (RFC 9114 Sections 5.2, 6.2.1, 7.2, 9) to the frame at off in buf.
 # local
-def acr_h3__control_next(buf: str, got: bool, client: bool, last: int) -> AcrH3__H3CtlStep:
-    st = acr_h3__frame_status(buf, 0)
+def acr_h3__control_next(buf: str, off: int, got: bool, client: bool, last: int) -> AcrH3__H3CtlStep:
+    st = acr_h3__frame_status(buf, off)
     if (st < 0):
         return acr_h3__make_h3ctlstep(262, 0, -1, None, 0, 0)
-    elif (acr_h3__declared_len(buf) > acr_h3__ctl_buf_max()):
+    elif (acr_h3__declared_len(buf, off) > acr_h3__ctl_buf_max()):
         return acr_h3__make_h3ctlstep(263, 0, -1, None, 0, 0)
     elif al_num_eq(st, 0):
-        if (al_len(buf) > al_wrap((acr_h3__ctl_buf_max() + 16))):
+        if (al_wrap((al_len(buf) - off)) > al_wrap((acr_h3__ctl_buf_max() + 16))):
             return acr_h3__make_h3ctlstep(263, 0, -1, None, 0, 0)
         else:
             return acr_h3__make_h3ctlstep(0, 0, -1, None, 0, 0)
     else:
-        r = acr_h3__frame_at(buf, 0)
+        r = acr_h3__frame_at(buf, off)
         if (r is None):
-            return acr_h3__make_h3ctlstep(acr_h3__bad_ctl_code(buf, got), 0, -1, None, 0, 0)
+            return acr_h3__make_h3ctlstep(acr_h3__bad_ctl_code(buf, off, got), 0, -1, None, 0, 0)
         else:
             nx = tail(r)
             match head(r):
@@ -1310,23 +1375,23 @@ def acr_h3__control_next(buf: str, got: bool, client: bool, last: int) -> AcrH3_
                 case _:
                     return acr_h3__make_h3ctlstep((261 if al_truthy(got) else 266), 0, -1, None, 0, 0)
 
-# Fold control-next over a whole buffer, returning the first H3 error code or 0.
+# Fold control-next over buf by offset (zero per-frame copies), returning the first H3 error code or 0.
 # local
-def acr_h3__ctl_check(buf: str, got: bool, client: bool, last: int) -> int:
-    s = acr_h3__control_next(buf, got, client, last)
+def acr_h3__ctl_check(buf: str, off: int, got: bool, client: bool, last: int) -> int:
+    s = acr_h3__control_next(buf, off, got, client, last)
     if al_num_eq(acr_h3__h3ctlstep_code(s), 1):
-        return acr_h3__ctl_check(al_sub(buf, acr_h3__h3ctlstep_next(s), al_len(buf)), (got if al_truthy(got) else acr_h3__h3ctlstep_settings(s)), client, (acr_h3__h3ctlstep_goaway(s) if (acr_h3__h3ctlstep_goaway(s) >= 0) else last))
+        return acr_h3__ctl_check(buf, acr_h3__h3ctlstep_next(s), (got if al_truthy(got) else acr_h3__h3ctlstep_settings(s)), client, (acr_h3__h3ctlstep_goaway(s) if (acr_h3__h3ctlstep_goaway(s) >= 0) else last))
     else:
         return acr_h3__h3ctlstep_code(s)
 
 # Test hook: run the control stream rules a server applies to a client's control stream bytes
 # (after the stream type); returns the H3 error code the connection would close with, or 0.
 def acr_h3__h3_control_check(buf: str) -> int:
-    return acr_h3__ctl_check(buf, None, None, -1)
+    return acr_h3__ctl_check(buf, 0, None, None, -1)
 
 # Test hook: the control stream rules a client applies to a server's control stream bytes.
 def acr_h3__h3_control_check_client(buf: str) -> int:
-    return acr_h3__ctl_check(buf, None, True, -1)
+    return acr_h3__ctl_check(buf, 0, None, True, -1)
 
 # H3 error for a new peer unidirectional stream of type ty given the critical types already seen:
 # push streams and duplicate control/QPACK streams are H3_STREAM_CREATION_ERROR (259), else 0.
@@ -1356,12 +1421,12 @@ def acr_h3__critical_closed(c: q.Quicconn) -> str:
     else:
         return sym("closed")
 
-# Read and act on a peer control stream: SETTINGS first, GOAWAY reported to owner; violations close
-# the connection with the H3 error from control-next, and the stream ending closes it with 260.
+# Read and act on a peer control stream: SETTINGS first, GOAWAY reported to owner; walks buf by offset
+# and slices at most once per receive. Violations close with the H3 error; stream EOF closes with 260.
 # local
 # !caps: (!io !actors)
-def acr_h3__control_loop(c: q.Quicconn, sid: int, buf: str, got_settings: bool, owner: Pid[AcrH3__H3Ctl], client: bool, last: int) -> str:
-    s = acr_h3__control_next(buf, got_settings, client, last)
+def acr_h3__control_loop(c: q.Quicconn, sid: int, buf: str, off: int, got_settings: bool, owner: Pid[AcrH3__H3Ctl], client: bool, last: int) -> str:
+    s = acr_h3__control_next(buf, off, got_settings, client, last)
     code = acr_h3__h3ctlstep_code(s)
     if (code >= 256):
         q.quic_close(c, code, "control stream error")
@@ -1371,15 +1436,16 @@ def acr_h3__control_loop(c: q.Quicconn, sid: int, buf: str, got_settings: bool, 
             send(owner, AcrH3__H3PeerSettings(acr_h3__h3ctlstep_qcap(s), acr_h3__h3ctlstep_qblk(s)))
         if (acr_h3__h3ctlstep_goaway(s) >= 0):
             send(owner, AcrH3__H3GoawaySeen(acr_h3__h3ctlstep_goaway(s)))
-        return acr_h3__control_loop(c, sid, al_sub(buf, acr_h3__h3ctlstep_next(s), al_len(buf)), (got_settings if al_truthy(got_settings) else acr_h3__h3ctlstep_settings(s)), owner, client, (acr_h3__h3ctlstep_goaway(s) if (acr_h3__h3ctlstep_goaway(s) >= 0) else last))
+        return acr_h3__control_loop(c, sid, buf, acr_h3__h3ctlstep_next(s), (got_settings if al_truthy(got_settings) else acr_h3__h3ctlstep_settings(s)), owner, client, (acr_h3__h3ctlstep_goaway(s) if (acr_h3__h3ctlstep_goaway(s) >= 0) else last))
     else:
+        rem = (buf if al_num_eq(off, 0) else ("" if (off >= al_len(buf)) else al_sub(buf, off, al_len(buf))))
         r = q.quic_stream_recv(c, sid, 30000)
         if (r is None):
             return acr_h3__critical_closed(c)
         elif al_truthy(tail(r)):
             return acr_h3__critical_closed(c)
         else:
-            return acr_h3__control_loop(c, sid, (buf + head(r)), got_settings, owner, client, last)
+            return acr_h3__control_loop(c, sid, (head(r) if al_num_eq(al_len(rem), 0) else (rem + head(r))), 0, got_settings, owner, client, last)
 
 # Discard the rest of an unknown unidirectional stream.
 # local
@@ -1444,7 +1510,7 @@ def acr_h3__uni_stream(c: q.Quicconn, sid: int, owner: Pid[AcrH3__H3Ctl], buf: s
             q.quic_close(c, code, "unidirectional stream not allowed")
             return sym("error")
         elif al_num_eq(head(ty), 0):
-            return acr_h3__control_loop(c, sid, rest, None, owner, client, -1)
+            return acr_h3__control_loop(c, sid, rest, 0, None, owner, client, -1)
         elif al_num_eq(head(ty), 2):
             return acr_h3__qpack_uni_loop(c, sid, owner, True, rest)
         else:
@@ -1459,6 +1525,16 @@ class AcrH3__H3QpackBlk:
     blk: str
     ric: int
 
+# Linear chunk-list accumulator for peer QPACK encoder stream bytes: buffers incomplete chunks in O(1)
+# per arrival and flattens only once enough bytes arrive to decode or validate the next instruction.
+@dataclass(frozen=True)
+class AcrH3__H3QpackEncState:
+    tbl: qp.Qpacktable
+    chunks: list[str]
+    bytes: int
+    need: int
+    err: int
+
 # Per-connection QPACK state owned by server-conn or client-ctl.
 @dataclass(frozen=True)
 class AcrH3__H3QpackCtx:
@@ -1469,7 +1545,9 @@ class AcrH3__H3QpackCtx:
     dec_acked: int
     enc_tbl: qp.Qpacktable
     dec_tbl: qp.Qpacktable
-    enc_buf: str
+    enc_chunks: list[str]
+    enc_bytes: int
+    enc_need: int
     dec_buf: str
     blocked: list[AcrH3__H3QpackBlk]
 
@@ -1484,7 +1562,9 @@ def acr_h3__h3_qpack_new(local_cap: int, local_blk: int, enc_sid: int, dec_sid: 
         0,
         qp.qpack_table_new(0, 0),
         qp.qpack_table_new(local_cap, local_blk),
-        "",
+        None,
+        0,
+        0,
         "",
         None
     )
@@ -1551,32 +1631,101 @@ def acr_h3__h3_qpack_unblock(c: q.Quicconn, dec_sid: int, dt: qp.Qpacktable, ws:
                 send(acr_h3__h3qpackblk_reply(w), AcrH3__H3DecReply(acr_h3__h3qpackblk_tag(w), None, 512))
                 return acr_h3__h3_qpack_unblock(c, dec_sid, dt, tail(ws), keep, dack)
 
-# Apply incoming peer QPACK encoder stream bytes (0x02), wake unblocked streams, and emit
-# Insert Count Increment for any newly received inserts not covered by a Section Acknowledgment.
+# Maximum bytes buffered for one incomplete QPACK encoder stream instruction (active cap + header overhead).
+# local
+def acr_h3__h3_qpack_enc_cap(dt: qp.Qpacktable) -> int:
+    return al_wrap((qp.qpacktable_cap(dt) + 32))
+
+# Store residual encoder stream bytes into an H3QpackEncState, computing the next byte target or error 513.
+# local
+def acr_h3__h3_qpack_enc_store(dt: qp.Qpacktable, rest: str) -> AcrH3__H3QpackEncState:
+    rlen = al_len(rest)
+    if al_num_eq(rlen, 0):
+        return acr_h3__make_h3qpackencstate(dt, None, 0, 0, 0)
+    else:
+        need = qp.qpack_enc_stream_need(dt, rest)
+        if ((need < 0) or (rlen > acr_h3__h3_qpack_enc_cap(dt))):
+            return acr_h3__make_h3qpackencstate(dt, None, 0, 0, 513)
+        else:
+            return acr_h3__make_h3qpackencstate(dt, [rest], rlen, need, 0)
+
+# Advance the encoder stream chunk accumulator by one incoming chunk without quadratic copying.
+# local
+def acr_h3__h3_qpack_enc_step(st: AcrH3__H3QpackEncState, chunk: str) -> AcrH3__H3QpackEncState:
+    clen = al_len(chunk)
+    if (acr_h3__h3qpackencstate_err(st) > 0):
+        return st
+    elif al_num_eq(clen, 0):
+        return st
+    else:
+        dt0 = acr_h3__h3qpackencstate_tbl(st)
+        prev = acr_h3__h3qpackencstate_chunks(st)
+        chunks1 = cons(chunk, prev)
+        nbytes = al_wrap((acr_h3__h3qpackencstate_bytes(st) + clen))
+        need = acr_h3__h3qpackencstate_need(st)
+        if ((need > 0) and (nbytes < need)):
+            if (nbytes > acr_h3__h3_qpack_enc_cap(dt0)):
+                return acr_h3__make_h3qpackencstate(dt0, None, 0, 0, 513)
+            else:
+                return acr_h3__make_h3qpackencstate(dt0, chunks1, nbytes, need, 0)
+        else:
+            buf = (chunk if (prev is None) else bytes_concat(reverse(chunks1)))
+            r = qp.qpack_apply_encoder_stream(dt0, buf)
+            if (qp.qpackstreamres_err(r) > 0):
+                return acr_h3__make_h3qpackencstate(dt0, None, 0, 0, qp.qpackstreamres_err(r))
+            else:
+                return acr_h3__h3_qpack_enc_store(qp.qpackstreamres_tbl(r), qp.qpackstreamres_rest(r))
+
+# Fold chunks through h3-qpack-enc-step, returning (err . (insert-count . chunks-consumed)).
+# local
+def acr_h3__h3_qpack_enc_check_loop(st: AcrH3__H3QpackEncState, chunks: list[str], n: int) -> tuple[int, tuple[int, int]]:
+    if (acr_h3__h3qpackencstate_err(st) > 0):
+        return cons(
+            acr_h3__h3qpackencstate_err(st),
+            cons(qp.qpacktable_insert_count(acr_h3__h3qpackencstate_tbl(st)), n)
+        )
+    elif (chunks is None):
+        return cons(0, cons(qp.qpacktable_insert_count(acr_h3__h3qpackencstate_tbl(st)), n))
+    else:
+        return acr_h3__h3_qpack_enc_check_loop(acr_h3__h3_qpack_enc_step(st, head(chunks)), tail(chunks), al_wrap((n + 1)))
+
+# Test hook: feed peer QPACK encoder stream chunks through the linear accumulator with decoder max-cap;
+# returns (err . (insert-count . chunks-consumed)) stopping immediately on error 513.
+def acr_h3__h3_qpack_enc_check(max_cap: int, chunks: list[str]) -> tuple[int, tuple[int, int]]:
+    return acr_h3__h3_qpack_enc_check_loop(acr_h3__make_h3qpackencstate(qp.qpack_table_new(max_cap, 16), None, 0, 0, 0), chunks, 0)
+
+# Apply incoming peer QPACK encoder stream bytes (0x02), buffering incomplete chunks linearly in a list,
+# waking unblocked streams, and emitting Insert Count Increment for inserts not covered by Section Ack.
 # local
 # !caps: (!io !actors)
 def acr_h3__h3_qpack_on_enc(c: q.Quicconn, qctx: AcrH3__H3QpackCtx, chunk: str) -> AcrH3__H3QpackCtx:
-    buf = (
-        chunk
-        if al_num_eq(al_len(acr_h3__h3qpackctx_enc_buf(qctx)), 0)
-        else (acr_h3__h3qpackctx_enc_buf(qctx) + chunk)
+    dt0 = acr_h3__h3qpackctx_dec_tbl(qctx)
+    st0 = acr_h3__make_h3qpackencstate(
+        dt0,
+        acr_h3__h3qpackctx_enc_chunks(qctx),
+        acr_h3__h3qpackctx_enc_bytes(qctx),
+        acr_h3__h3qpackctx_enc_need(qctx),
+        0
     )
-    r = qp.qpack_apply_encoder_stream(acr_h3__h3qpackctx_dec_tbl(qctx), buf)
-    if (qp.qpackstreamres_err(r) > 0):
-        q.quic_close(c, qp.qpackstreamres_err(r), "QPACK encoder stream error")
-        return qctx
+    st1 = acr_h3__h3_qpack_enc_step(st0, chunk)
+    if (acr_h3__h3qpackencstate_err(st1) > 0):
+        q.quic_close(c, acr_h3__h3qpackencstate_err(st1), "QPACK encoder stream error")
+        return acr_h3__h3qpackctx_with_enc_need(
+            acr_h3__h3qpackctx_with_enc_bytes(acr_h3__h3qpackctx_with_enc_chunks(qctx, None), 0),
+            0
+        )
     else:
-        dt2 = qp.qpackstreamres_tbl(r)
+        dt2 = acr_h3__h3qpackencstate_tbl(st1)
         ds = acr_h3__h3qpackctx_dec_sid(qctx)
         dack0 = acr_h3__h3qpackctx_dec_acked(qctx)
+        nic = qp.qpacktable_insert_count(dt2)
         ub = (
-            cons(None, dack0)
-            if (acr_h3__h3qpackctx_blocked(qctx) is None)
+            cons(acr_h3__h3qpackctx_blocked(qctx), dack0)
+            if ((acr_h3__h3qpackctx_blocked(qctx) is None) or al_num_eq(nic, qp.qpacktable_insert_count(dt0)))
             else acr_h3__h3_qpack_unblock(c, ds, dt2, acr_h3__h3qpackctx_blocked(qctx), None, dack0)
         )
         rem = head(ub)
         dack1 = tail(ub)
-        nic = qp.qpacktable_insert_count(dt2)
         dack2 = (
             (q.quic_stream_send(c, ds, qp.qpack_enc_ic_inc(al_wrap((nic - dack1))), None), nic)[-1]
             if ((nic > dack1) and (ds >= 0))
@@ -1584,9 +1733,15 @@ def acr_h3__h3_qpack_on_enc(c: q.Quicconn, qctx: AcrH3__H3QpackCtx, chunk: str) 
         )
         return acr_h3__h3qpackctx_with_dec_acked(
             acr_h3__h3qpackctx_with_blocked(
-                acr_h3__h3qpackctx_with_enc_buf(
-                    acr_h3__h3qpackctx_with_dec_tbl(qctx, dt2),
-                    qp.qpackstreamres_rest(r)
+                acr_h3__h3qpackctx_with_enc_need(
+                    acr_h3__h3qpackctx_with_enc_bytes(
+                        acr_h3__h3qpackctx_with_enc_chunks(
+                            acr_h3__h3qpackctx_with_dec_tbl(qctx, dt2),
+                            acr_h3__h3qpackencstate_chunks(st1)
+                        ),
+                        acr_h3__h3qpackencstate_bytes(st1)
+                    ),
+                    acr_h3__h3qpackencstate_need(st1)
                 ),
                 rem
             ),
@@ -1722,21 +1877,28 @@ def acr_h3__qpack_rpc_enc(owner: Pid[AcrH3__H3Ctl], sid: int, fields: list[tuple
     else:
         return blk
 
-# RPC helper: decode HEADERS block via owner's QPACK decoder table, canceling blocked slot on timeout.
+# RPC helper: decode HEADERS block via owner's QPACK decoder table, canceling blocked slot on timeout. Returns
+# (fields . timed-out); waits at most 5 s and uses ceiling ms up to dl (absolute sys-time-ns, 0 for none) so a
+# sub-millisecond remaining window never truncates to 0 and deadline aborts are always classified as 'timeout.
 # local
 # !caps: (!io !actors)
-def acr_h3__qpack_rpc_dec(owner: Pid[AcrH3__H3Ctl], sid: int, blk: str) -> list[tuple[str, str]] | None:
+def acr_h3__qpack_rpc_dec(owner: Pid[AcrH3__H3Ctl], sid: int, blk: str, dl: int) -> tuple[list[tuple[str, str]] | None, bool]:
     tag = sys_time_ns()
-    send(owner, AcrH3__H3QpackDecReq(self(), tag, sid, blk))
-    __xar_msg = recv_timeout(5000)  # recv-match
-    if __xar_msg is None:
-        send(owner, AcrH3__H3QpackCancel(sid))
-        return None
+    rem_ns = (5000000000 if (dl <= 0) else al_wrap((dl - tag)))
+    wait = (0 if (rem_ns <= 0) else (5000 if (rem_ns >= 5000000000) else al_wrap((al_wrap((rem_ns + 999999)) // 1000000))))
+    if (wait <= 0):
+        return cons(None, True)
     else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrH3__H3DecReply(tg, fs, _) if al_num_eq(tg, tag):
-                return fs
+        send(owner, AcrH3__H3QpackDecReq(self(), tag, sid, blk))
+        __xar_msg = recv_timeout(wait)  # recv-match
+        if __xar_msg is None:
+            send(owner, AcrH3__H3QpackCancel(sid))
+            return cons(None, True)
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrH3__H3DecReply(tg, fs, _) if al_num_eq(tg, tag):
+                    return cons(fs, None)
 
 # Largest request (frames as received) one stream may buffer before it is refused (16 MiB).
 # local
@@ -1828,60 +1990,72 @@ def acr_h3__drain_until(c: q.Quicconn, sid: int, deadline: int) -> str:
         else:
             return acr_h3__drain_until(c, sid, deadline)
 
-# Parse a request stream using dynamic QPACK via owner when qpack-on is set, else static-only.
+# Parse a stream with optional dynamic QPACK, using the same bounded frame walk in both modes. Dynamic decodes
+# (each interim response, the final response and its trailers) share the deadline dl (absolute sys-time-ns, 0 for none).
 # local
 # !caps: (!io !actors)
-def acr_h3__parse_request_opt(wire: str, sid: int, owner: Pid[AcrH3__H3Ctl], qpack_on: bool) -> AcrH3__H3Request | None:
-    if (not al_truthy(qpack_on)):
-        return acr_h3__h3_parse_request(wire)
+def acr_h3__parse_message_opt(wire: str, sid: int, owner: Pid[AcrH3__H3Ctl], response: bool, qpack_on: bool, dl: int) -> AcrH3__H3Parsed:
+    if al_truthy(qpack_on):
+        return acr_h3__message_loop(wire, 0, acr_h3__ignorable_frame_limit(), 0, response, (lambda blk: acr_h3__qpack_rpc_dec(owner, sid, blk, dl)), None, 0, strbuf_new(0), None)
     else:
-        fs0 = acr_h3__h3_decode_frames(wire)
-        if (fs0 is None):
-            return None
-        else:
-            fs = acr_h3__skip_unknown(fs0)
-            if (fs is None):
-                return None
-            else:
-                match head(fs):
-                    case AcrH3__H3Headers(blk):
-                        return acr_h3__build_request(acr_h3__qpack_rpc_dec(owner, sid, blk), tail(fs))
-                    case _:
-                        return None
+        return acr_h3__message_loop(wire, 0, acr_h3__ignorable_frame_limit(), 0, response, acr_h3__decode_static, None, 0, strbuf_new(0), None)
 
-# Parse a response stream using dynamic QPACK via owner when qpack-on is set, else static-only.
+# Stand-in QPACK owner for h3-qpack-parse-probe: answers each decode request with the static decoding after
+# delay-ms, and answers H3QpackStats with the number of decode requests it answered, then exits.
 # local
-# !caps: (!io !actors)
-def acr_h3__parse_response_opt(wire: str, sid: int, owner: Pid[AcrH3__H3Ctl], head_2: bool, qpack_on: bool) -> AcrH3__H3Response | None:
-    if (not al_truthy(qpack_on)):
-        return acr_h3__h3_parse_response(wire, head_2)
+# !caps: (!actors)
+def acr_h3__probe_owner_loop(delay_ms: int, n: int) -> bool:
+    __xar_msg = recv_timeout(30000)  # recv-match
+    if __xar_msg is None:
+        return True
     else:
-        fs0 = acr_h3__h3_decode_frames(wire)
-        if (fs0 is None):
-            return None
-        else:
-            fs = acr_h3__skip_unknown(fs0)
-            if (fs is None):
-                return None
-            else:
-                match head(fs):
-                    case AcrH3__H3Headers(blk):
-                        fields = acr_h3__qpack_rpc_dec(owner, sid, blk)
-                        if ((fields is None) or (not al_truthy(acr_h3__response_fields_ok(fields)))):
-                            return None
-                        else:
-                            status = acr_h3__parse_status(acr_h3__h3_header_get(fields, ":status"))
-                            body = acr_h3__data_body(tail(fs), None, None)
-                            if ((body is None) or
-                                (status < 0) or
-                                al_num_eq(status, 101) or
-                                (al_truthy(acr_h3__no_content(status, head_2)) and (al_len(body) > 0)) or
-                                (not al_truthy(acr_h3__length_ok(fields, al_len(body), al_bool((not al_truthy(acr_h3__no_content(status, head_2)))))))):
-                                return None
-                            else:
-                                return acr_h3__make_h3response(status, acr_h3__regular_fields(fields, None), body)
-                    case _:
-                        return None
+        __xar_m = __xar_msg[1]
+        match __xar_m:
+            case AcrH3__H3QpackDecReq(r, tag, _, blk):
+                __xar_msg_2 = recv_timeout(delay_ms)  # recv-match
+                if __xar_msg_2 is None:
+                    None
+                else:
+                    pass
+                send(r, AcrH3__H3DecReply(tag, acr_h3__qpack_decode_field_section(blk), 0))
+                return acr_h3__probe_owner_loop(delay_ms, al_wrap((n + 1)))
+            case AcrH3__H3QpackStats(r, tag):
+                send(r, AcrH3__H3Pair(tag, n, 0))
+                return True
+            case AcrH3__H3QpackCancel(_):
+                return acr_h3__probe_owner_loop(delay_ms, n)
+
+# Test hook: parse a response stream through the dynamic-QPACK decode path against a stand-in owner that answers
+# every field section after delay-ms, under a deadline dl-us microseconds from now (0 for none); returns
+# (Result H3Response sym . decodes answered), matching finish-response's 'timeout vs 'invalid-response classification.
+# !caps: (!io !actors)
+def acr_h3__h3_qpack_parse_probe(wire: str, delay_ms: int, dl_us: int) -> tuple[res.Result[AcrH3__H3Response, str], int]:
+    owner: Pid[AcrH3__H3Ctl] = spawn((lambda : acr_h3__probe_owner_loop(delay_ms, 0)), None)
+    dl = (0 if (dl_us <= 0) else al_wrap((sys_time_ns() + al_wrap((dl_us * 1000)))))
+    parsed = acr_h3__parse_message_opt(wire, 0, owner, True, True, dl)
+    code = acr_h3__h3parsed_code(parsed)
+    pr = acr_h3__parsed_response(parsed, None)
+    res_2 = (res.err(sym("invalid-response")) if (code > 0) else (res.ok(pr) if (not (pr is None)) else (res.err(sym("timeout")) if (code < 0) else res.err(sym("invalid-response")))))
+    tag = sys_time_ns()
+    send(owner, AcrH3__H3QpackStats(self(), tag))
+    return cons(
+        res_2,
+        (
+            lambda __xar_msg:
+                (
+                    -1
+                    if (__xar_msg is None)
+                    else (
+                        lambda __xar_m:
+                            (
+                                (lambda tg, n: n)(__xar_m.tag, __xar_m.a)
+                                if (isinstance(__xar_m, AcrH3__H3Pair) and (lambda tg, n: al_num_eq(tg, tag))(__xar_m.tag, __xar_m.a))
+                                else None
+                            )
+                    )(__xar_msg[1])
+                )
+        )(recv_timeout(30000))
+    )
 
 # Serve one HTTP/3 request stream: consume pre-delivered bytes (or read within the connection budget),
 # release any reservation, run the handler and write the response with FIN asynchronously.
@@ -1903,17 +2077,18 @@ def acr_h3__request_actor(c: q.Quicconn, sid: int, owner: Pid[AcrH3__H3Ctl], han
                     else al_wrap((acr_h3__body_quantum() * al_wrap((al_wrap((need + al_wrap((acr_h3__body_quantum() - 1)))) // acr_h3__body_quantum()))))
                 ))
     )(al_wrap((ilen - acr_h3__body_quantum()))) if (ilen > 0) else acr_h3__read_request(c, sid, owner, None, 0, 0, deadline)))
+    wire = acr_h3__h3body_wire(rd)
+    parsed = (
+        acr_h3__make_h3parsed(0, None, -1, "")
+        if (wire is None)
+        else acr_h3__parse_message_opt(wire, sid, owner, None, qpack_on, deadline)
+    )
+    code = acr_h3__h3parsed_code(parsed)
+    req = acr_h3__parsed_request(parsed)
     _rel = (
         send(owner, AcrH3__H3Charge(self(), 0, al_wrap((0 - acr_h3__h3body_held(rd)))))
         if (acr_h3__h3body_held(rd) > 0)
         else None
-    )
-    wire = acr_h3__h3body_wire(rd)
-    code = (0 if (wire is None) else acr_h3__request_frame_code(wire, 0, None))
-    req = (
-        None
-        if ((wire is None) or (code > 0))
-        else acr_h3__parse_request_opt(wire, sid, owner, qpack_on)
     )
     if (code > 0):
         q.quic_close(c, code, "frame not allowed on request stream")
@@ -2695,6 +2870,18 @@ def acr_h3__acr_h3_request(cl: AcrH3__H3Client, method: str, path: str, headers:
 # connection keeps serving concurrent and later requests. A timed-out request is cancelled the same way.
 # !caps: (!io !actors)
 def acr_h3__acr_h3_request_cap(cl: AcrH3__H3Client, method: str, path: str, headers: list[tuple[str, str]], body: str, tmo: int, max_bytes: int) -> AcrH3__H3Response | None:
+    __xar_m = acr_h3__acr_h3_request_cap_result(cl, method, path, headers, body, tmo, max_bytes)
+    if False:
+        return r
+    elif False:
+        return None
+    else:
+        return None
+
+# Capped request with a diagnostic result. 'frame-budget means too many empty DATA or extension frames;
+# 'too-large, 'timeout, 'transport and 'invalid-response distinguish other known failures.
+# !caps: (!io !actors)
+def acr_h3__acr_h3_request_cap_result(cl: AcrH3__H3Client, method: str, path: str, headers: list[tuple[str, str]], body: str, tmo: int, max_bytes: int) -> res.Result[AcrH3__H3Response, str]:
     c = acr_h3__h3client_conn(cl)
     qon = acr_h3__h3client_qpack(cl)
     base = [
@@ -2710,7 +2897,7 @@ def acr_h3__acr_h3_request_cap(cl: AcrH3__H3Client, method: str, path: str, head
         else append(base, acr_h3__user_headers(acr_h3__lower_headers(headers, None), None), tail_2)
     )
     deadline = al_wrap((sys_time_ns() + al_wrap((tmo * 1000000))))
-    sc0 = acr_h3__make_h3scan(-1, 0, 0, "")
+    sc0 = acr_h3__make_h3scan(-1, 0, 0, "", acr_h3__ignorable_frame_limit(), 0, 0)
     if (not al_truthy(qon)):
         wire = acr_h3__h3_encode_frames(cons(
             AcrH3__H3Headers(acr_h3__qpack_encode_field_section(fields)),
@@ -2718,49 +2905,53 @@ def acr_h3__acr_h3_request_cap(cl: AcrH3__H3Client, method: str, path: str, head
         ))
         r0 = q.quic_stream_rpc(c, wire, tmo)
         if (r0 is None):
-            return None
+            return res.err(sym("transport"))
         else:
             sid = head(r0)
             first = head(tail(r0))
-            return acr_h3__finish_response(cl, sid, acr_h3__read_response(c, sid, [first], al_len(first), acr_h3__scan_chunk(sc0, first, 0), tail(tail(r0)), max_bytes, deadline), al_equal(method, "HEAD"))
+            return acr_h3__finish_response(cl, sid, acr_h3__read_response(c, sid, [first], al_len(first), acr_h3__scan_chunk(sc0, first, 0), tail(tail(r0)), max_bytes, deadline), al_equal(method, "HEAD"), deadline)
     elif (acr_h3__acr_h3_goaway(cl) >= 0):
-        return None
+        return res.err(sym("transport"))
     else:
         sid = q.quic_open_stream(c, True)
         if (sid < 0):
-            return None
+            return res.err(sym("transport"))
         else:
             hblk = acr_h3__qpack_rpc_enc(acr_h3__h3client_ctl(cl), sid, fields)
             wire = acr_h3__h3_encode_frames(cons(AcrH3__H3Headers(hblk), acr_h3__data_frames(body, 0, None)))
             _s = q.quic_stream_send_async(c, sid, wire, True)
-            return acr_h3__finish_response(cl, sid, acr_h3__read_response(c, sid, [""], 0, sc0, None, max_bytes, deadline), al_equal(method, "HEAD"))
+            return acr_h3__finish_response(cl, sid, acr_h3__read_response(c, sid, [""], 0, sc0, None, max_bytes, deadline), al_equal(method, "HEAD"), deadline)
 
-# Validate and parse a client's response stream from read-response result rr (dynamic QPACK through the helper
-# when enabled). A forbidden or malformed frame closes the connection; any other failure QPACK-cancels the stream
-# and, when the stream was abandoned (status 1, not reset or failed), cancels it on the wire.
+# Parse the response or return a stream-local error. Only framing violations close the connection. Dynamic-QPACK
+# decodes share the request deadline, and a parse cut short by it reports 'timeout.
 # local
 # !caps: (!io !actors)
-def acr_h3__finish_response(cl: AcrH3__H3Client, sid: int, rr: tuple[int, str], head_2: bool) -> AcrH3__H3Response | None:
+def acr_h3__finish_response(cl: AcrH3__H3Client, sid: int, rr: tuple[str, str], head_2: bool, deadline: int) -> res.Result[AcrH3__H3Response, str]:
     c = acr_h3__h3client_conn(cl)
     qon = acr_h3__h3client_qpack(cl)
-    ok = al_bool(al_num_eq(rr[0], 0))
-    code = (acr_h3__request_frame_code(rr[1], 0, True) if al_truthy(ok) else 0)
-    pr = (
-        acr_h3__parse_response_opt(rr[1], sid, acr_h3__h3client_ctl(cl), head_2, qon)
-        if (al_truthy(ok) and al_num_eq(code, 0))
-        else None
+    tag = rr[0]
+    parsed = (
+        acr_h3__parse_message_opt(rr[1], sid, acr_h3__h3client_ctl(cl), True, qon, deadline)
+        if al_eq(tag, sym("ok"))
+        else acr_h3__make_h3parsed(0, None, -1, "")
     )
+    code = acr_h3__h3parsed_code(parsed)
+    pr = acr_h3__parsed_response(parsed, head_2)
     if (code > 0):
         q.quic_close(c, code, "frame not allowed on request stream")
-        return None
+        return res.err(sym("invalid-response"))
     elif (not (pr is None)):
-        return pr
+        return res.ok(pr)
     else:
         if al_truthy(qon):
             send(acr_h3__h3client_ctl(cl), AcrH3__H3QpackCancel(sid))
-        if al_num_eq(rr[0], 1):
-            acr_h3__cancel_stream(c, sid)
-        return None
+        if al_eq(tag, sym("frame-budget")):
+            acr_h3__cancel_stream(c, sid, 263)
+        elif (al_eq(tag, sym("too-large")) or al_eq(tag, sym("timeout"))):
+            acr_h3__cancel_stream(c, sid, 268)
+        else:
+            None
+        return res.err((tag if (not al_eq(tag, sym("ok"))) else (sym("timeout") if (code < 0) else sym("invalid-response"))))
 
 # Close the client: GOAWAY on the control stream, then CONNECTION_CLOSE with H3_NO_ERROR.
 # !caps: (!io !actors)

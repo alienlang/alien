@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 236 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 237 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -872,7 +872,8 @@ def xa_air_l_emit_t(st):
 # Emit an immediate `h.const` for 61-bit fixnums, or intern wider integers as `bigint` module data.
 def xa_air_l_emit_int(n, st):
     if al_truthy(xa_air_l_fixnum_fits(n)):
-        return xa_air_l_emit1("v", "val", "h.const", [[sym("imm-i"), n]], st)
+        r = xa_air_l_emit1("v", "val", "h.const", [[sym("imm-i"), n]], st)
+        return cons(head(r), xa_vlin_sv_put_ci(head(r), n, tail(r)))
     else:
         dr = xa_air_l_intern_data("bi_", "bigint", ("B:" + number_to_string(n)), n, st)
         return xa_air_l_emit1_facts("v", "val", "h.const", [[sym("imm-data"), head(dr)]], [["kind", "bigint"]], tail(dr))
@@ -999,7 +1000,8 @@ def xa_air_l_emit_pair_data_src(src, p0, st):
 def xa_air_l_emit_vec_data_src(src, v0, st):
     v = xa_air_l_materialize_vec_lits(v0)
     dr = xa_air_l_ident_data("vec_", "vec", src, v, st)
-    return xa_air_l_emit1_facts("v", "val", "h.const", [[sym("imm-data"), head(dr)]], [["kind", "vec"]], tail(dr))
+    r = xa_air_l_emit1_facts("v", "val", "h.const", [[sym("imm-data"), head(dr)]], [["kind", "vec"]], tail(dr))
+    return cons(head(r), xa_vlin_sv_put_vs(head(r), 104, al_len(v), tail(r)))
 
 # Emit a constant vector literal keyed by `v0`'s own object identity.
 def xa_air_l_emit_vec_data(v0, st):
@@ -2673,6 +2675,19 @@ def xa_air_l_ternary_h_op(hn):
     else:
         return None
 
+# Map explicit fused arithmetic and binary16 conversions to their pure boxed entry points.
+def xa_air_l_w13_fp_builtin(hn):
+    if al_equal(hn, "f64-fma"):
+        return [3, 3, "rt_b_f64_fma", None]
+    elif al_equal(hn, "f32-fma"):
+        return [3, 3, "rt_b_f32_fma", None]
+    elif al_equal(hn, "f16-bits->f32"):
+        return [1, 1, "rt_b_f16_bits_to_f32", None]
+    elif al_equal(hn, "f32->f16-bits"):
+        return [1, 1, "rt_b_f32_to_f16_bits", None]
+    else:
+        return None
+
 # Returns `(list min-args max-args rt-name cap-or-nil)` for builtins with first byte `< 109` (`_`..`l`), else nil.
 def xa_air_l_rt_builtin_lo(hn):
     if al_equal(hn, "len"):
@@ -2853,6 +2868,14 @@ def xa_air_l_rt_builtin_lo(hn):
         return [4, 4, "rt_b_crc32c_u8_vec", None]
     elif al_equal(hn, "crc32c-str"):
         return [4, 4, "rt_b_crc32c_str", None]
+    elif al_equal(hn, "crc32-ieee-u8-vec"):
+        return [4, 4, "rt_b_crc32_ieee_u8_vec", None]
+    elif al_equal(hn, "crc32-ieee-str"):
+        return [4, 4, "rt_b_crc32_ieee_str", None]
+    elif al_equal(hn, "adler32-update"):
+        return [4, 4, "rt_b_adler32_update", None]
+    elif al_equal(hn, "adler32-combine"):
+        return [3, 3, "rt_b_adler32_combine", None]
     elif al_equal(hn, "fd-fdatasync"):
         return [1, 1, "rt_b_fd_fdatasync", "fs-rw"]
     elif al_equal(hn, "fd-ftruncate"):
@@ -2938,7 +2961,7 @@ def xa_air_l_rt_builtin_lo(hn):
     elif al_equal(hn, "__xa_str_range_eq"):
         return [4, 4, "rt_str_range_eq", None]
     else:
-        return None
+        return xa_air_l_w13_fp_builtin(hn)
 
 # Returns `(list min-args max-args rt-name cap-or-nil)` for builtins with first byte in `109..114` (`m`..`r`), else nil.
 def xa_air_l_rt_builtin_mid(hn):
@@ -3025,6 +3048,8 @@ def xa_air_l_rt_builtin_hi(hn):
         return [0, 0, "rt_b_sys_wall_seconds", "io"]
     elif al_equal(hn, "sys-random-bytes"):
         return [1, 1, "rt_b_sys_random_bytes", "fs-ro"]
+    elif al_equal(hn, "secret-slot-random"):
+        return [1, 1, "rt_b_secret_slot_random", "fs-ro"]
     elif al_equal(hn, "sys-fd-read-ptr"):
         return [3, 3, "rt_b_sys_fd_read_ptr", "io+ffi"]
     elif al_equal(hn, "sys-fd-read-exact-ptr"):

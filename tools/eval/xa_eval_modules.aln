@@ -992,7 +992,7 @@
                         (xae-mod-tpl-root (car args) lex env)
                         (xae-mod-rw-qq (car args) 0 lex env)))))
              ((equal hn "module") (xae-raise "Module error: module must be at top level"))
-             ((equal hn "import") (xae-raise "Module error: import must be at top level"))
+             ((equal hn "import") (xae-raise "Module error: (import ...) is only allowed at top level or inside (module ...)"))
              ((and (or (equal hn "let") (equal hn "par-let") (equal hn "let*"))
                    (pairp args) (xae-mod-bnds-pair-list-p (car args)))
               (let* ((br (xae-mod-rw-let-bnds (car args) lex lex (equal hn "let*") env nil))

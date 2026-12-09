@@ -15,7 +15,7 @@
   3. Montgomery reduction, `reduce32`, `caddq`, `freeze`, and NTT butterflies. Exact congruence mod `8380417`,
      range bounds, and exact 61-bit arithmetic under the stated input bounds for Montgomery reduction,
      centered reduction, canonical freezing, and individual Cooley-Tukey / Gentleman-Sande butterflies
-     over the extracted `montgomery-reduce`. These are not full NTT correctness theorems.
+     over the extracted `montgomery-reduce`. The layered model below composes those scalar operations.
   4. FIPS 204 `Power2Round`. Exact decomposition `r = r1 * 2^13 + r0` with `-2^12 < r0 <= 2^12` for `0 <= r < q`.
   5. FIPS 204 `Decompose`. Exact multiply-shift quotient and decomposition for BOTH `gamma2 = (q-1)/88 = 95232`
      (ML-DSA-44) and `gamma2 = (q-1)/32 = 261888` (ML-DSA-65/87), including the wrap-around boundary
@@ -24,12 +24,17 @@
      round-trip theorem for both parameter sets.
   7. Infinity-norm step & combined 4-bound `reject-combine`. Exact branch-free mask semantics for `|x| >= b` and
      the four-condition signing rejection predicate.
+  8. Layered round trip. A coefficient model follows the portable `i64-vec-ntt` schedule for modes 0 and 1.
+     Its inputs and outputs are polynomials represented by coefficient functions. The proof covers the bounded
+     arithmetic for all 256 lanes. The builtin implementation, including vector mutation, offset and count
+     handling, SIMD paths, and machine-code timing, is outside its scope.
 -/
 
 import MlDsaNttExtracted
 
 namespace MlDsaNttExtractedProof
 
+open AlienPrelude
 open MlDsaNttExtracted
 
 abbrev Q : Int := 8380417
@@ -1551,8 +1556,403 @@ theorem reject_combine_aval (mz mr mt w omega : Int)
       aFxOr_fix _ _ (fxOr_range _ _) (fxOr_range _ _)]
   exact ret61_fix _ (fxOr_range _ _)
 
+/-! ## Layered NTT using the extracted arithmetic -/
+
+private abbrev Poly := Nat → Int
+private abbrev Bounded (f : Poly) : Prop := ∀ i < 256, -Q < f i ∧ f i < Q
+private abbrev Near (x : Int) : Prop := -Q < x ∧ x < Q
+private abbrev Cong (a b : Int) : Prop := a % Q = b % Q
+private abbrev R : Int := 4294967296
+private abbrev Rinv : Int := 8265825
+
+-- The signed i32 table in the portable runtime (index zero is unused).
+private def nttZetas : Array Int := #[
+  -4186625, 25847, -2608894, -518909, 237124, -777960, -876248, 466468,
+  1826347, 2353451, -359251, -2091905, 3119733, -2884855, 3111497, 2680103,
+  2725464, 1024112, -1079900, 3585928, -549488, -1119584, 2619752, -2108549,
+  -2118186, -3859737, -1399561, -3277672, 1757237, -19422, 4010497, 280005,
+  2706023, 95776, 3077325, 3530437, -1661693, -3592148, -2537516, 3915439,
+  -3861115, -3043716, 3574422, -2867647, 3539968, -300467, 2348700, -539299,
+  -1699267, -1643818, 3505694, -3821735, 3507263, -2140649, -1600420, 3699596,
+  811944, 531354, 954230, 3881043, 3900724, -2556880, 2071892, -2797779,
+  -3930395, -1528703, -3677745, -3041255, -1452451, 3475950, 2176455, -1585221,
+  -1257611, 1939314, -4083598, -1000202, -3190144, -3157330, -3632928, 126922,
+  3412210, -983419, 2147896, 2715295, -2967645, -3693493, -411027, -2477047,
+  -671102, -1228525, -22981, -1308169, -381987, 1349076, 1852771, -1430430,
+  -3343383, 264944, 508951, 3097992, 44288, -1100098, 904516, 3958618,
+  -3724342, -8578, 1653064, -3249728, 2389356, -210977, 759969, -1316856,
+  189548, -3553272, 3159746, -1851402, -2409325, -177440, 1315589, 1341330,
+  1285669, -1584928, -812732, -1439742, -3019102, -3881060, -3628969, 3839961,
+  2091667, 3407706, 2316500, 3817976, -3342478, 2244091, -2446433, -3562462,
+  266997, 2434439, -1235728, 3513181, -3520352, -3759364, -1197226, -3193378,
+  900702, 1859098, 909542, 819034, 495491, -1613174, -43260, -522500,
+  -655327, -3122442, 2031748, 3207046, -3556995, -525098, -768622, -3595838,
+  342297, 286988, -2437823, 4108315, 3437287, -3342277, 1735879, 203044,
+  2842341, 2691481, -2590150, 1265009, 4055324, 1247620, 2486353, 1595974,
+  -3767016, 1250494, 2635921, -3548272, -2994039, 1869119, 1903435, -1050970,
+  -1333058, 1237275, -3318210, -1430225, -451100, 1312455, 3306115, -1962642,
+  -1279661, 1917081, -2546312, -1374803, 1500165, 777191, 2235880, 3406031,
+  -542412, -2831860, -1671176, -1846953, -2584293, -3724270, 594136, -3776993,
+  -2013608, 2432395, 2454455, -164721, 1957272, 3369112, 185531, -1207385,
+  -3183426, 162844, 1616392, 3014001, 810149, 1652634, -3694233, -1799107,
+  -3038916, 3523897, 3866901, 269760, 2213111, -975884, 1717735, 472078,
+  -426683, 1723600, -1803090, 1910376, -1667432, -1104333, -260646, -3833893,
+  -2939036, -2235985, -420899, -2286327, 183443, -976891, 1612842, -3545687,
+  -554416, 3919660, -48306, -1362209, 3937738, 1400424, -846154, 1976782]
+
+private def zeta (k : Nat) : Int := nttZetas[k]?.getD 0
+
+private def forwardZeta (blocks block : Nat) : Int := zeta (blocks + block)
+private def inverseZeta (blocks block : Nat) : Int := -zeta (2 * blocks - 1 - block)
+
+private def stageLengths : List Nat := [1, 2, 4, 8, 16, 32, 64, 128]
+
+private def ctPair (a b z : Int) : Int × Int :=
+  let t := montgomery_reduce_typed (aFxMulInt z b)
+  (reduce32_typed (aFxAddInt a t), reduce32_typed (aFxSubInt a t))
+
+private def gsPair (a b z : Int) : Int × Int :=
+  (reduce32_typed (aFxAddInt a b), montgomery_reduce_typed (aFxMulInt z (aFxSubInt a b)))
+
+private def lane (bfly : Int → Int → Int → Int × Int) (twiddle : Nat → Nat → Int)
+    (len : Nat) (f : Poly) (i : Nat) : Int :=
+  let z := twiddle (128 / len) (i / (2 * len))
+  if i % (2 * len) < len then (bfly (f i) (f (i + len)) z).1
+  else (bfly (f (i - len)) (f i) z).2
+
+private def forward (bfly : Int → Int → Int → Int × Int) : List Nat → Poly → Poly
+  | [], f => f
+  | len :: rest, f => lane bfly forwardZeta len (forward bfly rest f)
+
+private def inverse (bfly : Int → Int → Int → Int × Int) : List Nat → Poly → Poly
+  | [], f => f
+  | len :: rest, f => inverse bfly rest (lane bfly inverseZeta len f)
+
+/-- Coefficient model of portable `i64-vec-ntt` mode 0. All eight Cooley-Tukey layers
+    compose the extracted fixnum arithmetic, with extracted reduce32 on both outputs. -/
+def layeredForward (f : Nat → Int) : Nat → Int := forward ctPair stageLengths f
+
+/-- Coefficient model of portable mode 1. Eight Gentleman-Sande layers use negated,
+    reverse-order twiddles and reduce32 on sums. The final Montgomery operand is 41978. -/
+def layeredInverse (f : Nat → Int) (i : Nat) : Int :=
+  montgomery_reduce_typed (aFxMulInt 41978 (inverse gsPair stageLengths f i))
+
+private def signedWord (x : Int) : Int := (x + 2147483648) % R - 2147483648
+
+private def montInt (x : Int) : Int :=
+  (x - signedWord (signedWord x * 58728449) * Q) / R
+
+private def centeredInt (x : Int) : Int := x - ((x + 4194304) / 8388608) * Q
+
+private def ctInt (a b z : Int) : Int × Int :=
+  let t := montInt (z * b)
+  (centeredInt (a + t), centeredInt (a - t))
+
+private def gsInt (a b z : Int) : Int × Int :=
+  (centeredInt (a + b), montInt (z * (a - b)))
+
+private theorem montInt_eq (x : Int) (hx : -17996808470921216 < x ∧ x < 17996808470921216) :
+    montgomery_reduce_typed x = montInt x := by
+  have he := (montgomery_reduce_typed_exact x hx).1
+  have hs (y : Int) : signed32_typed y = signedWord y := signed32_typed_spec y
+  simp only [hs] at he
+  unfold montInt
+  rw [← he, Int.mul_ediv_cancel _ (by decide)]
+
+private theorem centered_spec (x : Int) (hx : -(2 * Q) < x ∧ x < 2 * Q) :
+    reduce32_typed x = centeredInt x ∧ Near (reduce32_typed x) ∧ Cong (reduce32_typed x) x := by
+  have hb : -2143289344 ≤ x ∧ x ≤ 2143289344 := by unfold Q at *; omega
+  have hr := reduce32_typed_spec x hb
+  have he : reduce32_typed x = centeredInt x := by
+    unfold reduce32_typed centeredInt
+    rw [fxAdd_exact _ _ (by simp only [Q, FX_HALF] at *; omega) (by decide) (by simp only [Q, FX_HALF] at *; omega)]
+    rw [fxShr_exact _ _ (by simp only [Q, FX_HALF] at *; omega) (by decide)]
+    change aFxSubInt x (aFxMulInt ((x + 4194304) / 8388608) 8380417) = _
+    rw [fxMul_exact _ _ (by simp only [Q, FX_HALF] at *; omega) (by decide) (by simp only [Q, FX_HALF] at *; omega)]
+    exact fxSub_exact _ _ (by simp only [Q, FX_HALF] at *; omega) (by simp only [Q, FX_HALF] at *; omega)
+      (by simp only [Q, FX_HALF] at *; omega)
+  exact ⟨he, (by simp only [Near, Q]; omega), hr.1⟩
+
+private theorem cong_add {a b c d : Int} (h : Cong a b) (h' : Cong c d) : Cong (a + c) (b + d) := by
+  change (a + c) % Q = (b + d) % Q
+  rw [Int.add_emod a c, Int.add_emod b d, h, h']
+
+private theorem cong_sub {a b c d : Int} (h : Cong a b) (h' : Cong c d) : Cong (a - c) (b - d) := by
+  change (a - c) % Q = (b - d) % Q
+  rw [Int.sub_emod a c, Int.sub_emod b d, h, h']
+
+private theorem cong_mul {a b c d : Int} (h : Cong a b) (h' : Cong c d) : Cong (a * c) (b * d) := by
+  change (a * c) % Q = (b * d) % Q
+  rw [Int.mul_emod a c, Int.mul_emod b d, h, h']
+
+private theorem montCong (x : Int) (hx : -17996808470921216 < x ∧ x < 17996808470921216) :
+    Cong (montgomery_reduce_typed x) (Rinv * x) := by
+  have h := (montgomery_reduce_typed_exact x hx).2
+  have hh : Cong (R * Rinv) 1 := by decide
+  have ha : Cong (montgomery_reduce_typed x * (R * Rinv)) (montgomery_reduce_typed x * 1) :=
+    cong_mul rfl hh
+  rw [← Int.mul_assoc, Int.mul_one] at ha
+  have hb : Cong (montgomery_reduce_typed x * R * Rinv) (x * Rinv) := cong_mul h rfl
+  exact ha.symm.trans (hb.trans (by rw [Int.mul_comm x Rinv]))
+
+private theorem addNear_exact (a b : Int) (ha : Near a) (hb : Near b) :
+    aFxAddInt a b = a + b := by
+  exact fxAdd_exact _ _ (by simp only [Near, Q, FX_HALF] at *; omega) (by simp only [Near, Q, FX_HALF] at *; omega)
+    (by simp only [Near, Q, FX_HALF] at *; omega)
+
+private theorem subNear_exact (a b : Int) (ha : Near a) (hb : Near b) :
+    aFxSubInt a b = a - b := by
+  exact fxSub_exact _ _ (by simp only [Near, Q, FX_HALF] at *; omega) (by simp only [Near, Q, FX_HALF] at *; omega)
+    (by simp only [Near, Q, FX_HALF] at *; omega)
+
+private theorem montProduct (z x : Int) (hz : Near z) (hx : -(2 * Q) < x ∧ x < 2 * Q) :
+    let t := montgomery_reduce_typed (aFxMulInt z x)
+    t = montInt (z * x) ∧ Near t ∧ Cong t (Rinv * (z * x)) := by
+  have hp := mul_bound_symm z x Q (2 * Q) (by omega) (by omega) (by decide) (by decide)
+  have hm : aFxMulInt z x = z * x := by
+    exact fxMul_exact _ _ (by simp only [Near, Q, FX_HALF] at *; omega) (by simp only [Near, Q, FX_HALF] at *; omega)
+      (by simp only [Near, Q, FX_HALF] at *; omega)
+  have h : -17996808470921216 < z * x ∧ z * x < 17996808470921216 := by unfold Q at hp; omega
+  dsimp only
+  rw [hm]
+  exact ⟨montInt_eq _ h, montgomery_reduce_typed_range _ h, montCong _ h⟩
+
+private theorem ctPair_spec (a b z : Int) (ha : Near a) (hb : Near b) (hz : Near z) :
+    let p := ctPair a b z
+    p = ctInt a b z ∧ Near p.1 ∧ Near p.2 ∧
+    Cong p.1 (a + (Rinv * z) * b) ∧ Cong p.2 (a - (Rinv * z) * b) := by
+  let t := montgomery_reduce_typed (aFxMulInt z b)
+  have ht : t = montInt (z * b) ∧ Near t ∧ Cong t ((Rinv * z) * b) := by
+    rw [Int.mul_assoc]
+    exact montProduct z b hz (by omega)
+  have hs := centered_spec (a + t) (by have := ht.2.1; omega)
+  have hd := centered_spec (a - t) (by have := ht.2.1; omega)
+  have hAdd : aFxAddInt a (montgomery_reduce_typed (aFxMulInt z b)) = a + t := addNear_exact a t ha ht.2.1
+  have hSub : aFxSubInt a (montgomery_reduce_typed (aFxMulInt z b)) = a - t := subNear_exact a t ha ht.2.1
+  simp only [ctPair, hAdd, hSub]
+  exact ⟨by rw [hs.1, hd.1, ht.1]; rfl, hs.2.1, hd.2.1,
+    hs.2.2.trans (cong_add rfl ht.2.2), hd.2.2.trans (cong_sub rfl ht.2.2)⟩
+
+private theorem gsPair_spec (a b z : Int) (ha : Near a) (hb : Near b) (hz : Near z) :
+    let p := gsPair a b z
+    p = gsInt a b z ∧ Near p.1 ∧ Near p.2 ∧ Cong p.1 (a + b) ∧ Cong p.2 ((Rinv * z) * (a - b)) := by
+  have hs := centered_spec (a + b) (by omega)
+  have hd := montProduct z (a - b) hz (by omega)
+  simp only [gsPair, addNear_exact a b ha hb, subNear_exact a b ha hb]
+  exact ⟨by rw [hs.1, hd.1]; rfl, hs.2.1, hd.2.1, hs.2.2, by rw [Int.mul_assoc]; exact hd.2.2⟩
+
+private def twiddlePairs (blocks : Nat) : List (Int × Int) :=
+  let row := (nttZetas.toList.drop blocks).take blocks
+  row.zip row.reverse
+
+private def twiddleCheck (pair : Int × Int) : Bool :=
+  decide (Near pair.1 ∧ Near (-pair.2) ∧ Cong ((Rinv * -pair.2) * (Rinv * pair.1)) 1)
+
+-- Check adjacent slices of the table directly, avoiding a fresh array lookup for every cell
+-- of the kernel's finite certificate.
+set_option maxRecDepth 4096 in
+private theorem twiddle_checks :
+    (stageLengths.all fun len => (twiddlePairs (128 / len)).all twiddleCheck) = true := by decide
+
+set_option maxRecDepth 4096 in
+private theorem twiddlePair_mem (n i : Nat) (hn : n ≤ 128) (hi : i < n) :
+    (zeta (n + i), zeta (2 * n - 1 - i)) ∈ twiddlePairs n := by
+  let row := (nttZetas.toList.drop n).take n
+  have hs : nttZetas.size = 256 := by decide
+  have hr : row.length = n := by
+    simp only [row, List.length_take, List.length_drop, Array.length_toList, hs]
+    omega
+  have cell (j : Nat) (hj : j < n) : row[j]? = some (zeta (n + j)) := by
+    rw [show row[j]? = nttZetas[n + j]? by
+      simp only [row, List.getElem?_take_of_lt hj, List.getElem?_drop, Array.getElem?_toList]]
+    have hk : n + j < nttZetas.size := by omega
+    simp only [zeta, Array.getElem?_eq_getElem hk, Option.getD_some]
+  apply List.mem_iff_getElem?.mpr
+  refine ⟨i, List.getElem?_zip_eq_some.mpr ⟨cell i hi, ?_⟩⟩
+  have hrev : i < row.length := by rw [hr]; exact hi
+  rw [List.getElem?_reverse hrev, hr, cell _ (by omega)]
+  congr 2
+  omega
+
+set_option maxRecDepth 4096 in
+private theorem twiddles (len block : Nat) (h : len ∈ stageLengths) (hb : block < 128 / len) :
+    Near (forwardZeta (128 / len) block) ∧ Near (inverseZeta (128 / len) block) ∧
+    Cong ((Rinv * inverseZeta (128 / len) block) * (Rinv * forwardZeta (128 / len) block)) 1 := by
+  have hc := List.all_eq_true.mp twiddle_checks len h
+  have hm := twiddlePair_mem (128 / len) block (Nat.div_le_self ..) hb
+  exact of_decide_eq_true (List.all_eq_true.mp hc _ hm)
+
+
+private theorem geometry (len i : Nat) (hlen : len ∈ stageLengths) (hi : i < 256) :
+    let block := i / (2 * len)
+    let off := i % (2 * len)
+    block < 128 / len ∧
+    (off < len → i + len < 256 ∧ (i + len) / (2 * len) = block ∧ ¬ (i + len) % (2 * len) < len) ∧
+    (¬ off < len → i - len < 256 ∧ (i - len) / (2 * len) = block ∧
+      (i - len) % (2 * len) < len ∧ i - len + len = i) := by
+  simp only [stageLengths, List.mem_cons, List.not_mem_nil, or_false] at hlen
+  rcases hlen with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> dsimp only <;> omega
+
+private theorem lane_exact (bfly exactPair : Int → Int → Int → Int × Int)
+    (twiddle : Nat → Nat → Int) (len : Nat) (hlen : len ∈ stageLengths)
+    (hz : ∀ block < 128 / len, Near (twiddle (128 / len) block))
+    (hp : ∀ a b z, Near a → Near b → Near z →
+      bfly a b z = exactPair a b z ∧ Near (bfly a b z).1 ∧ Near (bfly a b z).2)
+    (f g : Poly) (hf : Bounded f) (he : ∀ i < 256, f i = g i) (i : Nat) (hi : i < 256) :
+    lane bfly twiddle len f i = lane exactPair twiddle len g i ∧ Near (lane bfly twiddle len f i) := by
+  have hg := geometry len i hlen hi
+  have ht := hz _ hg.1
+  by_cases hlo : i % (2 * len) < len
+  · have hj := (hg.2.1 hlo).1
+    have h := hp _ _ _ (hf i hi) (hf _ hj) ht
+    simp only [lane, hlo, ↓reduceIte]
+    exact ⟨by rw [h.1, he i hi, he _ hj], h.2.1⟩
+  · have hj := (hg.2.2 hlo).1
+    have h := hp _ _ _ (hf _ hj) (hf i hi) ht
+    simp only [lane, hlo, ↓reduceIte]
+    exact ⟨by rw [h.1, he _ hj, he i hi], h.2.2⟩
+
+private theorem forward_exact (steps : List Nat) (hs : ∀ l ∈ steps, l ∈ stageLengths)
+    (f : Poly) (hf : Bounded f) :
+    ∀ i < 256, forward ctPair steps f i = forward ctInt steps f i ∧ Near (forward ctPair steps f i) := by
+  induction steps with
+  | nil => exact fun i hi => ⟨rfl, hf i hi⟩
+  | cons len rest ih =>
+    have hlen := hs len (List.mem_cons_self ..)
+    have ht := ih (fun l hl => hs l (List.mem_cons_of_mem _ hl))
+    exact lane_exact ctPair ctInt forwardZeta len hlen (fun b hb => (twiddles len b hlen hb).1)
+      (fun a b z ha hb hz => let h := ctPair_spec a b z ha hb hz; ⟨h.1, h.2.1, h.2.2.1⟩)
+      _ _ (fun i hi => (ht i hi).2) (fun i hi => (ht i hi).1)
+
+private theorem inverse_exact (steps : List Nat) (hs : ∀ l ∈ steps, l ∈ stageLengths)
+    (f g : Poly) (hf : Bounded f) (he : ∀ i < 256, f i = g i) :
+    ∀ i < 256, inverse gsPair steps f i = inverse gsInt steps g i ∧ Near (inverse gsPair steps f i) := by
+  induction steps generalizing f g with
+  | nil => exact fun i hi => ⟨he i hi, hf i hi⟩
+  | cons len rest ih =>
+    have hlen := hs len (List.mem_cons_self ..)
+    have ht := lane_exact gsPair gsInt inverseZeta len hlen (fun b hb => (twiddles len b hlen hb).2.1)
+      (fun a b z ha hb hz => let h := gsPair_spec a b z ha hb hz; ⟨h.1, h.2.1, h.2.2.1⟩)
+      f g hf he
+    exact ih (fun l hl => hs l (List.mem_cons_of_mem _ hl)) _ _ (fun i hi => (ht i hi).2)
+      (fun i hi => (ht i hi).1)
+
+/-- Integer forward schedule with signed 32-bit Montgomery words. -/
+def integerForward (f : Nat → Int) : Nat → Int := forward ctInt stageLengths f
+
+/-- Integer inverse schedule with signed 32-bit Montgomery words and the final scale. -/
+def integerInverse (f : Nat → Int) (i : Nat) : Int :=
+  montInt (41978 * inverse gsInt stageLengths f i)
+
+/-- Every forward stage stays in `(-q, q)`. The result equals the integer schedule
+    with explicit signed 32-bit Montgomery words and no wrapping fixnum arithmetic. -/
+theorem layeredForward_exact (f : Nat → Int) (hf : ∀ i < 256, -Q < f i ∧ f i < Q) (i : Nat) (hi : i < 256) :
+    layeredForward f i = integerForward f i ∧ -Q < layeredForward f i ∧ layeredForward f i < Q :=
+  forward_exact stageLengths (fun _ h => h) f hf i hi
+
+/-- Every inverse stage and final scale stay in `(-q, q)` and agree with the integer
+    schedule. Truncation to a signed 32-bit Montgomery word is included in that schedule. -/
+theorem layeredInverse_exact (f : Nat → Int) (hf : ∀ i < 256, -Q < f i ∧ f i < Q) (i : Nat) (hi : i < 256) :
+    layeredInverse f i = integerInverse f i ∧
+    -Q < layeredInverse f i ∧ layeredInverse f i < Q := by
+  have h := inverse_exact stageLengths (fun _ h => h) f f hf (fun _ _ => rfl) i hi
+  have hm := montProduct 41978 (inverse gsPair stageLengths f i) (by decide) (by have := h.2; omega)
+  exact ⟨hm.1.trans (congrArg (fun x => montInt (41978 * x)) h.1), hm.2.1⟩
+
+private theorem pair_cancel (a b u v zf zi c : Int) (ha : Near a) (hb : Near b) (hu : Near u) (hv : Near v)
+    (hzf : Near zf) (hzi : Near zi) (hz : Cong ((Rinv * zi) * (Rinv * zf)) 1)
+    (huc : Cong u (c * (ctPair a b zf).1)) (hvc : Cong v (c * (ctPair a b zf).2)) :
+    Cong (gsPair u v zi).1 ((2 * c) * a) ∧ Cong (gsPair u v zi).2 ((2 * c) * b) := by
+  have hf := ctPair_spec a b zf ha hb hzf
+  have hg := gsPair_spec u v zi hu hv hzi
+  let t := (Rinv * zf) * b
+  have hU : Cong u (c * (a + t)) := huc.trans (cong_mul rfl hf.2.2.2.1)
+  have hV : Cong v (c * (a - t)) := hvc.trans (cong_mul rfl hf.2.2.2.2)
+  have hsum : c * (a + t) + c * (a - t) = (2 * c) * a := by
+    rw [← Int.mul_add, show (a + t) + (a - t) = 2 * a by omega]
+    ac_rfl
+  have hdiff : c * (a + t) - c * (a - t) = (2 * c) * t := by
+    rw [← Int.mul_sub, show (a + t) - (a - t) = 2 * t by omega]
+    ac_rfl
+  constructor
+  · have h := hg.2.2.2.1.trans (cong_add hU hV)
+    rwa [hsum] at h
+  · have h := hg.2.2.2.2.trans (cong_mul rfl (cong_sub hU hV))
+    have hrearrange : (Rinv * zi) * ((2 * c) * t) = ((Rinv * zi) * (Rinv * zf)) * ((2 * c) * b) := by
+      dsimp only [t]
+      ac_rfl
+    rw [hdiff, hrearrange] at h
+    exact h.trans (by simpa only [Int.one_mul] using cong_mul hz (rfl : Cong ((2 * c) * b) _))
+
+private theorem lane_cancel (len : Nat) (hlen : len ∈ stageLengths) (f g : Poly)
+    (hf : Bounded f) (hg : Bounded g) (c : Int)
+    (hc : ∀ j < 256, Cong (g j) (c * lane ctPair forwardZeta len f j)) (i : Nat) (hi : i < 256) :
+    Cong (lane gsPair inverseZeta len g i) ((2 * c) * f i) := by
+  have hgeom := geometry len i hlen hi
+  obtain ⟨hzf, hzi, hz⟩ := twiddles len _ hlen hgeom.1
+  by_cases hlo : i % (2 * len) < len
+  · obtain ⟨hj, hblock, hhi⟩ := hgeom.2.1 hlo
+    have hU := hc i hi
+    have hV := hc (i + len) hj
+    simp only [lane, hlo, hhi, ↓reduceIte, hblock, Nat.add_sub_cancel] at hU hV ⊢
+    exact (pair_cancel _ _ _ _ _ _ c (hf i hi) (hf _ hj) (hg i hi) (hg _ hj) hzf hzi hz hU hV).1
+  · obtain ⟨hj, hblock, hlow, hadd⟩ := hgeom.2.2 hlo
+    have hU := hc (i - len) hj
+    have hV := hc i hi
+    simp only [lane, hlo, hlow, ↓reduceIte, hblock, hadd] at hU hV ⊢
+    exact (pair_cancel _ _ _ _ _ _ c (hf _ hj) (hf i hi) (hg _ hj) (hg i hi) hzf hzi hz hU hV).2
+
+private theorem layers_cancel (steps : List Nat) (hs : ∀ l ∈ steps, l ∈ stageLengths)
+    (f : Poly) (hf : Bounded f) (g : Poly) (hg : Bounded g) (c : Int)
+    (hc : ∀ j < 256, Cong (g j) (c * forward ctPair steps f j)) (i : Nat) (hi : i < 256) :
+    Cong (inverse gsPair steps g i) ((2 ^ steps.length * c) * f i) := by
+  induction steps generalizing g c with
+  | nil => simpa only [inverse, forward, List.length_nil, Int.pow_zero, Int.one_mul] using hc i hi
+  | cons len rest ih =>
+    have hlen := hs len (List.mem_cons_self ..)
+    have hrest l hl := hs l (List.mem_cons_of_mem _ hl)
+    have hfb : Bounded (forward ctPair rest f) := fun j hj => (forward_exact rest hrest f hf j hj).2
+    let g' := lane gsPair inverseZeta len g
+    have hgb : Bounded g' := by
+      intro j hj
+      exact (lane_exact gsPair gsInt inverseZeta len hlen (fun b hb => (twiddles len b hlen hb).2.1)
+        (fun a b z ha hb hz => let h := gsPair_spec a b z ha hb hz; ⟨h.1, h.2.1, h.2.2.1⟩)
+        g g hg (fun _ _ => rfl) j hj).2
+    have he := ih hrest g' hgb (2 * c) (lane_cancel len hlen _ g hfb hg c hc)
+    simpa only [inverse, List.length_cons, Int.pow_succ, Int.mul_assoc, g'] using he
+
+/-- All eight forward and inverse layers cancel modulo 8380417 after accounting for the
+    final Montgomery factor. A further extracted Montgomery reduction returns the input residue. -/
+theorem layered_roundtrip (f : Nat → Int) (hf : ∀ i < 256, -Q < f i ∧ f i < Q) (i : Nat) (hi : i < 256) :
+    let g := layeredInverse (layeredForward f) i
+    g % Q = (4294967296 * f i) % Q ∧ montgomery_reduce_typed g % Q = f i % Q ∧ -Q < g ∧ g < Q := by
+  have hfb : Bounded (layeredForward f) := fun j hj => (layeredForward_exact f hf j hj).2
+  have h := layers_cancel stageLengths (fun _ h => h) f hf (layeredForward f) hfb 1
+    (fun j _ => by rw [Int.one_mul]; rfl) i hi
+  let x := inverse gsPair stageLengths (layeredForward f) i
+  have hx : Near x :=
+    (inverse_exact stageLengths (fun _ h => h) _ _ hfb (fun _ _ => rfl) i hi).2
+  have hscale : Cong x (256 * f i) := h
+  have hm := montProduct 41978 x (by decide) (by omega)
+  intro g
+  have hg : Near g := hm.2.1
+  have hc : Cong g (R * f i) := by
+    have he := hm.2.2.trans (cong_mul (rfl : Cong Rinv Rinv) (cong_mul (rfl : Cong 41978 41978) hscale))
+    have ha : Rinv * (41978 * (256 * f i)) = (Rinv * 41978 * 256) * f i := by ac_rfl
+    rw [ha] at he
+    exact he.trans (cong_mul (by decide : Cong (Rinv * 41978 * 256) R) rfl)
+  have hd : Cong (montgomery_reduce_typed g) (Rinv * g) := montCong g (by simp only [Near, Q] at hg; omega)
+  have he := hd.trans (cong_mul (rfl : Cong Rinv Rinv) hc)
+  rw [← Int.mul_assoc Rinv R] at he
+  have hfinal := he.trans (cong_mul (by decide : Cong (Rinv * R) 1) (rfl : Cong (f i) _))
+  rw [Int.one_mul] at hfinal
+  exact ⟨hc, hfinal, hg⟩
+
 end MlDsaNttExtractedProof
 
+#print axioms MlDsaNttExtractedProof.layered_roundtrip
+#print axioms MlDsaNttExtractedProof.layeredForward_exact
+#print axioms MlDsaNttExtractedProof.layeredInverse_exact
 #print axioms MlDsaNttExtractedProof.wrap_eq
 #print axioms MlDsaNttExtractedProof.fix_iff
 #print axioms MlDsaNttExtractedProof.in61_iff

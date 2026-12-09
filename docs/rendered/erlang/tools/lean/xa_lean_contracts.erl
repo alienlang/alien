@@ -180,11 +180,12 @@ xal_kind_avalfree_p(K, Smap, Dmap) ->
     end.
 
 %% Checks whether `eq`, `equal` or a numeric comparison is faithfully modelled by Lean's relation on a kind; `equal`
-%% on lists/structs/ADTs is excluded (unchecked elements and payloads can make it non-reflexive, V-01/V-05).
+%% on lists/structs/ADTs is excluded (unchecked elements and payloads can make it non-reflexive, V-01/V-05), except a
+%% newtype over an `i64`, `str` or `bool` base (`xal-t21a-nt-cmp-kind-p`).
 xal_comparison_kind_p(Op, Kind, Tenv) ->
     case Op of
         eq -> (Kind =:= bool);
-        equal -> case ((Kind =:= int) orelse
+        equal -> case case ((Kind =:= int) orelse
             (Kind =:= str) orelse
             (Kind =:= bool) orelse
             (Kind =:= i64vec) orelse
@@ -197,6 +198,10 @@ xal_comparison_kind_p(Op, Kind, Tenv) ->
                     false -> nil
                 end;
             false -> nil
+        end of
+            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+            _ ->
+                xal_t21a_nt_cmp_kind_p(equal, Kind, Tenv)
         end;
         _ -> (Kind =:= int)
     end.
@@ -1487,17 +1492,26 @@ xal_contract_prop(Expr, Vt, Tsigs, Tenv) ->
                                                                             false -> nil
                                                                         end
                                                                 end;
-                                                            false -> xal_int_operand_pair_ok_p(al_car(R0), al_car(R1), xal_fx_cmp_op_p(Hd))
+                                                            false ->
+                                                                case xal_int_operand_pair_ok_p(al_car(R0), al_car(R1), xal_fx_cmp_op_p(Hd)) of
+                                                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                                                    _ ->
+                                                                        case (al_car(R0) =:= al_car(R1)) of
+                                                                            true ->
+                                                                                xal_t21a_nt_cmp_kind_p(Hd, al_car(R0), Tenv);
+                                                                            false -> nil
+                                                                        end
+                                                                end
                                                         end)) of
                                                         true ->
                                                             IsFx = xal_fx_cmp_op_p(Hd),
                                                             S0 = case al_truthy(IsFx) of
                                                                 true -> ("(aFxWrap " ++ al_cdr(R0) ++ ")");
-                                                                false -> al_cdr(R0)
+                                                                false -> xal_t21a_nt_cmp_term(al_car(R0), al_cdr(R0), Tenv)
                                                             end,
                                                             S1 = case al_truthy(IsFx) of
                                                                 true -> ("(aFxWrap " ++ al_cdr(R1) ++ ")");
-                                                                false -> al_cdr(R1)
+                                                                false -> xal_t21a_nt_cmp_term(al_car(R1), al_cdr(R1), Tenv)
                                                             end,
                                                             (S0 ++ " " ++ Cop ++ " " ++ S1);
                                                         false -> nil

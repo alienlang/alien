@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 214 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 215 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6,6 +6,7 @@ const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === /
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
@@ -2603,6 +2604,23 @@ function xaAirRaCspInsts(minsts, i, n, blkStart, acc) {
         : cons(al_wrap((blkStart + al_wrap((2n * al_wrap((i + 1n)))))), acc)
     ));
   }
+}
+
+/**
+ * Whether `val` spills may take GC slots: only when the frame is counted anyway, exactly the frame finalizer's test
+ * minus its own GC-slot term. Cold safepoints are left out: a GC-capable one already sets the MIR has-safepoint flag,
+ * and a nogc one keeps the frame uncounted, so a GC-slot spill there would force a counted frame on an `r12`/`r13`
+ * unlocked no-heap-regs function.
+ */
+function xaAirRaAllowGcSpillP(mfn, catchP, sps) {
+  return (
+    (!(al_vec_ref(mfn, 4n) === null))
+      ? true
+      : al_or(
+        (al_truthy(catchP) ? al_bool((!(al_vec_ref(mfn, 5n) === null))) : null),
+        () => al_bool((!(sps === null)))
+      )
+  );
 }
 
 /**

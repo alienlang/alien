@@ -7,7 +7,9 @@
 ;;; stats accounting, clean h3-server-stop and released UDP sockets, plus the in-flight admission bound (503).
 
 (import result :as res)
+(import acr_quic :as q)
 (import acr_h3 :as h3)
+(import acr_h3_qpack :as qp)
 (import web.html :as html)
 (import web.types :as wt)
 (import web.router :as wr)
@@ -224,6 +226,205 @@
     (check "w4 alt-svc negative ma rejected" (equal (ok-str (h3s/h3-alt-svc-header 443 -1)) "ERR"))
     (check "w4 alt-svc port 0 rejected" (equal (ok-str (h3s/h3-alt-svc-header 0 60)) "ERR"))
     13))
+
+;; Static QPACK HEADERS for a POST request or its 200 response.
+(def- message-head ((response bool)) -> str
+  (h3/h3-encode-frame (h3/H3Headers (h3/qpack-encode-field-section
+    (if response (list (cons ":status" "200"))
+      (list (cons ":method" "POST") (cons ":scheme" "https") (cons ":path" "/")))))))
+
+;; Small nonempty DATA frames do not spend the ignorable-frame budget, even across buffer growth.
+(def- test-small-data () -> i64
+  (let* ((pair-wire (cat (h3/h3-encode-frame (h3/H3Data "abcd")) (h3/h3-encode-frame (h3/H3Data "WXYZ"))))
+         (data (bytes-concat (repeat-pieces pair-wire 4500 nil)))
+         (want (bytes-concat (repeat-pieces "abcdWXYZ" 4500 nil)))
+         (rq (h3/h3-parse-request (cat (message-head nil) data)))
+         (sh (message-head t)))
+    (check "H3 request assembles 9,000 small DATA frames in order" (and (not (null rq)) (equal (h3/h3request-body rq) want)))
+    (check "H3 response assembles 9,000 small DATA frames in order" (equal (body-of (h3/h3-parse-response (cat sh data) nil)) want))
+    (check "H3 incremental scan counts all 36,000 DATA bytes" (fx= (h3/h3-scan-data-bytes (list sh data)) 36000))
+    3))
+
+;; Empty DATA and extensions spend a single shared budget; exhausting it is not a connection error.
+(def- test-frame-budget () -> i64
+  (let* ((empty (h3/h3-encode-frame (h3/H3Data "")))
+         (ext (h3/h3-encode-frame (h3/H3Unknown 65 "x")))
+         (rh (message-head nil)) (sh (message-head t))
+         (data (h3/h3-encode-frame (h3/H3Data "payload")))
+         (ignored (bytes-concat (repeat-pieces (cat empty ext) 4096 nil)))
+         (big (cat ignored ext))
+         (rq (h3/h3-parse-request (cat rh ignored data)))
+         (rp (h3/h3-parse-response (cat sh ignored data) nil)))
+    (check "H3 request keeps DATA after 8,192 empty/ignorable frames" (and (not (null rq)) (equal (h3/h3request-body rq) "payload")))
+    (check "H3 response keeps DATA after 8,192 empty/ignorable frames" (equal (body-of rp) "payload"))
+    (check "H3 scanner keeps DATA after 8,192 empty/ignorable frames" (fx= (h3/h3-scan-data-bytes (list sh ignored data)) 7))
+    (check "H3 request refuses the 8,193rd ignorable frame" (null (h3/h3-parse-request (cat rh big))))
+    (check "H3 response refuses the 8,193rd ignorable frame" (null (h3/h3-parse-response (cat sh big data) nil)))
+    (check "H3 scanner reports frame-budget exhaustion even with a split frame header"
+      (fx= (h3/h3-scan-data-bytes (list sh ignored (sub ext 0 1) (sub ext 1 (len ext)))) -2))
+    (check "H3 frame-budget exhaustion does not close the connection" (fx= (h3/h3-request-frame-check (cat rh big) nil) 0))
+    (check "H3 DATA is still illegal before HEADERS, even if empty" (null (h3/h3-parse-request (cat empty rh))))
+    8))
+
+;; Unwrap an Ok H3Response body, or "".
+(def- probe-ok-body ((r (res/Result h3/H3Response sym))) -> str
+  (match r ((res/Ok resp) (h3/h3response-body resp)) ((res/Err _) "")))
+
+;; True when a probe result is Err with the exact expected error tag.
+(def- probe-err-eq ((r (res/Result h3/H3Response sym)) (want sym)) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (eq e want))))
+
+;; Dynamic-QPACK field sections share the request deadline: a peer that answers one interim response's field
+;; section after another (as unblocking inserts would) cannot hold the client past it, sub-millisecond remaining
+;; windows round up to 1 ms and report 'timeout (not 'invalid-response), and malformed headers stay 'invalid-response.
+(def- test-qpack-interim-deadline () -> i64 (!io !actors)
+  (let* ((interim (h3/h3-encode-frame (h3/H3Headers (h3/qpack-encode-field-section (list (cons ":status" "103"))))))
+         (trailers (h3/h3-encode-frame (h3/H3Headers (h3/qpack-encode-field-section (list (cons "x-trailer" "v"))))))
+         (wire (cat (bytes-concat (repeat-pieces interim 8 nil)) (message-head t) (h3/h3-encode-frame (h3/H3Data "ok")) trailers))
+         (bad-wire (h3/h3-encode-frame (h3/H3Headers (h3/qpack-encode-field-section (list (cons ":status" "bad"))))))
+         (all (h3/h3-qpack-parse-probe wire 0 0))
+         (t0 (sys-time-ns))
+         (slow (h3/h3-qpack-parse-probe wire 100 400000))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (subms (h3/h3-qpack-parse-probe wire 50 500))
+         (bad (h3/h3-qpack-parse-probe bad-wire 0 400000)))
+    (check "H3 dynamic-QPACK parse decodes 8 interim responses, the final one and trailers"
+      (and (equal (probe-ok-body (car all)) "ok") (fx= (cdr all) 10)))
+    (check "H3 dynamic-QPACK decodes stop at the request deadline with Err 'timeout"
+      (and (probe-err-eq (car slow) 'timeout) (fx> (cdr slow) 0) (fx< (cdr slow) 10) (fx< ms 2500)))
+    (check "H3 dynamic-QPACK sub-millisecond deadline rounds up to 1 ms and reports Err 'timeout"
+      (and (probe-err-eq (car subms) 'timeout) (fx= (cdr subms) 1)))
+    (check "H3 dynamic-QPACK malformed response within deadline still reports Err 'invalid-response"
+      (and (probe-err-eq (car bad) 'invalid-response) (fx= (cdr bad) 1)))
+    4))
+
+;; Build a bounded wire fixture from repeated frame pairs without repeated string concatenation.
+(def- repeat-pieces ((piece str) (n i64) (acc (list str))) -> (list str)
+  (if (fx= n 0) acc (repeat-pieces piece (fx- n 1) (cons piece acc))))
+
+;; Interim 1xx cap (8 ok, 9+ rejected in parser & scanner), linear control-stream walk, and dynamic QPACK trailers.
+(def- test-interim-ctl-dyn-trailers () -> i64
+  (let* ((i103 (h3/h3-encode-frame (h3/H3Headers (h3/qpack-encode-field-section (list (cons ":status" "103"))))))
+         (eight (bytes-concat (repeat-pieces i103 8 nil)))
+         (nine (cat eight i103))
+         (eleven (cat nine i103 i103))
+         (sh (message-head t))
+         (data (h3/h3-encode-frame (h3/H3Data "ok")))
+         (trl (h3/h3-encode-frame (h3/H3Headers (h3/qpack-encode-field-section (list (cons "x-trail" "yes"))))))
+         (settings (h3/h3-encode-frame (h3/H3Settings nil)))
+         (unk (h3/h3-encode-frame (h3/H3Unknown 33 "")))
+         (prio (h3/h3-encode-frame (h3/H3Unknown 984832 "u=3")))
+         (u2048 (bytes-concat (repeat-pieces unk 2048 nil)))
+         (p2048 (bytes-concat (repeat-pieces prio 2048 nil)))
+         (enc0 (need "qpack enc" (qp/qpack-table-new-encoder 4096 4096 16)))
+         (er1 (qp/qpack-encode-section-stream enc0 0 (list (cons ":status" "200")) t))
+         (er2 (qp/qpack-encode-section-stream (qp/qpackencres-tbl er1) 0 (list (cons "x-dyn-trailer" "val-ric")) t))
+         (er3 (qp/qpack-encode-section-stream (qp/qpackencres-tbl er2) 0 (list (cons ":status" "200") (cons "x-bad" "1")) t))
+         (enc-wire (cat (qp/qpack-enc-set-cap 4096) (qp/qpackencres-enc-insts er1)
+                        (qp/qpackencres-enc-insts er2) (qp/qpackencres-enc-insts er3)))
+         (dec-res (qp/qpack-apply-encoder-stream (qp/qpack-table-new 4096 16) enc-wire))
+         (dec1 (qp/qpackstreamres-tbl dec-res))
+         (dyn-dec (lambda ((blk str)) -> (? (list (pair str str)))
+                    (let ((r (qp/qpack-decode-section-dyn dec1 blk)))
+                      (if (fx= (qp/qpackdecres-status r) 0) (qp/qpackdecres-fields r) nil))))
+         (dyn-ok-wire (cat (h3/h3-encode-frame (h3/H3Headers (qp/qpackencres-block er1)))
+                           (h3/h3-encode-frame (h3/H3Data "dyn"))
+                           (h3/h3-encode-frame (h3/H3Headers (qp/qpackencres-block er2)))))
+         (dyn-bad-wire (cat (h3/h3-encode-frame (h3/H3Headers (qp/qpackencres-block er1)))
+                            (h3/h3-encode-frame (h3/H3Data "dyn"))
+                            (h3/h3-encode-frame (h3/H3Headers (qp/qpackencres-block er3))))))
+    ;; C2-M1: interim 1xx cap = 8 in parser and scanner
+    (check "H3 parser accepts 8 interim 1xx + final + DATA" (equal (body-of (h3/h3-parse-response (cat eight sh data) nil)) "ok"))
+    (check "H3 parser accepts 8 interim 1xx + final + DATA + trailers"
+      (equal (body-of (h3/h3-parse-response (cat eight sh data trl) nil)) "ok"))
+    (check "H3 parser accepts 8 interim 1xx + final + trailers (no DATA)"
+      (let ((r (h3/h3-parse-response (cat eight sh trl) nil))) (and (not (null r)) (fx= (h3/h3response-status r) 200))))
+    (check "H3 parser rejects 9th interim 1xx + final + DATA" (null (h3/h3-parse-response (cat nine sh data) nil)))
+    (check "H3 parser rejects 9th interim 1xx + final (no DATA)" (null (h3/h3-parse-response (cat nine sh) nil)))
+    (check "H3 scanner accepts 8 interim 1xx + final + DATA" (fx= (h3/h3-scan-data-bytes (list (cat eight sh data))) 2))
+    (check "H3 scanner accepts 8 interim 1xx + final + DATA + trailers"
+      (fx= (h3/h3-scan-data-bytes (list (cat eight sh data trl))) 2))
+    (check "H3 scanner accepts 8 interim 1xx + final + trailers (no DATA)"
+      (fx= (h3/h3-scan-data-bytes (list (cat eight sh trl))) 0))
+    (check "H3 scanner rejects 9 interim 1xx + final + DATA" (fx= (h3/h3-scan-data-bytes (list (cat nine sh data))) -2))
+    (check "H3 scanner rejects 11 interim 1xx flood before FIN" (fx= (h3/h3-scan-data-bytes (list eleven)) -2))
+    (check "H3 scanner rejects duplicate trailers after DATA" (fx= (h3/h3-scan-data-bytes (list (cat sh data trl trl))) -2))
+    ;; C2-L1 / C3-M1: control stream offset walk ignores > 1,025 unknown / RFC 9218 PRIORITY_UPDATE frames
+    (check "H3 control ignores 2,048 unknown frames in linear time"
+      (fx= (h3/h3-control-check (cat settings u2048)) 0))
+    (check "H3 control ignores 2,048 RFC 9218 PRIORITY_UPDATE frames"
+      (fx= (h3/h3-control-check (cat settings p2048)) 0))
+    (check "H3 control keeps GOAWAY after 4,096 unknown and PRIORITY_UPDATE frames"
+      (fx= (h3/h3-control-check (cat settings u2048 p2048 (h3/h3-encode-frame (h3/H3Goaway 4)))) 0))
+    (check "H3 control still rejects PRIORITY_UPDATE before SETTINGS with H3_MISSING_SETTINGS"
+      (fx= (h3/h3-control-check (cat prio settings)) 266))
+    ;; C2-L2: dynamic QPACK trailers (RIC > 0) decode via the active decoder
+    (check "QPACK dynamic trailer uses RIC > 0" (and (fx= (qp/qpackstreamres-err dec-res) 0) (fx> (qp/qpackencres-ric er2) 0)))
+    (check "Static-only parser rejects dynamic QPACK trailer" (null (h3/h3-parse-response dyn-ok-wire nil)))
+    (check "Dynamic QPACK parser accepts dynamic QPACK trailer"
+      (equal (body-of (h3/h3-parse-response-with dyn-ok-wire nil dyn-dec)) "dyn"))
+    (check "Dynamic QPACK parser still rejects pseudo-header in dynamic trailer"
+      (null (h3/h3-parse-response-with dyn-bad-wire nil dyn-dec)))
+    19))
+
+;; Split s[i..n) into single-byte string chunks for 1-byte trickle regressions.
+(def- split-1byte-loop ((s str) (i i64) (acc (list str))) -> (list str)
+  (if (fx< i 0) acc (split-1byte-loop s (fx- i 1) (cons (sub s i (fx+ i 1)) acc))))
+
+;; Split s into a list of 1-byte chunks.
+(def- split-1byte ((s str)) -> (list str)
+  (split-1byte-loop s (fx- (len s) 1) nil))
+
+;; Build a string of n ASCII 'a' bytes in O(n) time.
+(def- make-aaa ((n i64)) -> str (bytes-concat (repeat-pieces "a" n nil)))
+
+;; C3-M2 regression: verify active qpacktable-cap rejects oversized literals immediately on header bytes
+;; (including qpack-cap == 0) and 1-byte trickled encoder stream chunks accumulate linearly.
+(def- test-qpack-enc-cap-and-trickle () -> i64
+  (let* ((pfx64k (qp/qpack-encode-int 64 5 65536))
+         (cap0 (qp/qpack-table-new 0 0))
+         (r-cap0-4b (qp/qpack-apply-encoder-stream cap0 pfx64k))
+         (r-cap0-1b (qp/qpack-apply-encoder-stream cap0 (bytes-byte 95)))
+         (r-cap0-ref (qp/qpack-apply-encoder-stream cap0 (cat (bytes-byte 193) (qp/qpack-encode-int 0 7 65536))))
+         (chk-cap0 (h3/h3-qpack-enc-check 0 (split-1byte (cat pfx64k "abcdef"))))
+         ;; Active cap = 4096: Set Dynamic Table Capacity(4096) is 3 bytes.
+         (set4k (qp/qpack-enc-set-cap 4096))
+         (chk-over-lit (h3/h3-qpack-enc-check 4096 (split-1byte (cat set4k pfx64k "abcdef"))))
+         ;; Valid 100-byte name + oversized 4000-byte value declaration (100 + 4000 + 32 = 4132 > 4096).
+         (over-val-wire (cat set4k (qp/qpack-encode-str 64 5 (make-aaa 100) nil nil)
+                             (qp/qpack-encode-int 0 7 4000) "xyz"))
+         (chk-over-val (h3/h3-qpack-enc-check 4096 (split-1byte over-val-wire)))
+         ;; Insert With Name Reference: fixed table idx 1 = ":path" (len 5) + 4060B value (5 + 4060 + 32 = 4097 > 4096).
+         (over-ref-wire (cat set4k (qp/qpack-encode-int 192 6 1) (qp/qpack-encode-int 0 7 4060) "xyz"))
+         (chk-over-ref (h3/h3-qpack-enc-check 4096 (split-1byte over-ref-wire)))
+         ;; Valid max-size 4096-byte literal entry (5 + 4059 + 32 = 4096) trickled 1 byte at a time.
+         (ok-lit-4k (cat set4k (qp/qpack-enc-insert-literal "x-big" (make-aaa 4059) nil (qp/qpacktable-huff cap0))))
+         (chk-ok-lit (h3/h3-qpack-enc-check 4096 (split-1byte ok-lit-4k)))
+         ;; Valid max-size 4096-byte name-ref entry (":path" len 5 + 4059 + 32 = 4096) trickled 1 byte at a time.
+         (ok-ref-4k (cat set4k (qp/qpack-enc-insert-name-ref t 1 (make-aaa 4059) nil (qp/qpacktable-huff cap0))))
+         (chk-ok-ref (h3/h3-qpack-enc-check 4096 (split-1byte ok-ref-4k)))
+         ;; Valid 16 KiB entry trickled 1 byte at a time (16,390 single-byte chunks) completes linearly.
+         (ok-lit-16k (cat (qp/qpack-enc-set-cap 16384)
+                          (qp/qpack-enc-insert-literal "x-big" (make-aaa 16347) nil (qp/qpacktable-huff cap0))))
+         (chk-ok-16k (h3/h3-qpack-enc-check 16384 (split-1byte ok-lit-16k))))
+    (check "c3-m2: cap=0 rejects 64 KiB literal prefix immediately with 513" (fx= (qp/qpackstreamres-err r-cap0-4b) 513))
+    (check "c3-m2: cap=0 rejects single literal insert byte immediately with 513" (fx= (qp/qpackstreamres-err r-cap0-1b) 513))
+    (check "c3-m2: cap=0 rejects name-ref insert immediately with 513" (fx= (qp/qpackstreamres-err r-cap0-ref) 513))
+    (check "c3-m2: cap=0 1-byte trickle rejects on first byte with 513"
+      (and (fx= (car chk-cap0) 513) (fx= (cdr (cdr chk-cap0)) 1)))
+    (check "c3-m2: cap=4096 rejects 64 KiB literal on header bytes with 513"
+      (and (fx= (car chk-over-lit) 513) (fx<= (cdr (cdr chk-over-lit)) (fx+ (len set4k) (len pfx64k)))))
+    (check "c3-m2: cap=4096 rejects oversized literal value on header bytes with 513"
+      (and (fx= (car chk-over-val) 513) (fx< (cdr (cdr chk-over-val)) (len over-val-wire))))
+    (check "c3-m2: cap=4096 rejects oversized name-ref value on header bytes with 513"
+      (and (fx= (car chk-over-ref) 513) (fx< (cdr (cdr chk-over-ref)) (len over-ref-wire))))
+    (check "c3-m2: cap=4096 accepts 4096-byte literal trickled 1 byte at a time"
+      (and (fx= (car chk-ok-lit) 0) (fx= (car (cdr chk-ok-lit)) 1)))
+    (check "c3-m2: cap=4096 accepts 4096-byte name-ref trickled 1 byte at a time"
+      (and (fx= (car chk-ok-ref) 0) (fx= (car (cdr chk-ok-ref)) 1)))
+    (check "c3-m2: cap=16384 accepts 16 KiB literal trickled 1 byte at a time"
+      (and (fx= (car chk-ok-16k) 0) (fx= (car (cdr chk-ok-16k)) 1)))
+    10))
 
 ;; ---------------------------------------------------------------------------
 ;; Live HTTP/3 over UDP loopback
@@ -613,9 +814,40 @@
         (check "gate2 final panics 1" (fx= (h3s/h3stats-panics st2) 1))))
     6))
 
+;; Poll QUIC connection stats until peer-code == want or tries run out.
+(def- await-peer-code ((qc q/QuicConn) (want i64) (tries i64)) -> bool (!io !actors)
+  (let ((st (q/quic-stats qc)))
+    (cond
+      ((and (not (null st)) (fx= (q/quicstats-peer-code st) want)) t)
+      ((fx<= tries 0) nil)
+      (t (progn (recv-match ((:after 25) t)) (await-peer-code qc want (fx- tries 1)))))))
+
+;; C3-M2 live regression: default H3 server (qpack-cap == 0) immediately closes with 513 when a peer sends
+;; a 64 KiB Insert With Literal Name header prefix on QPACK encoder stream 0x02 (without sending the 64 KiB body).
+(def- run-qpack-enc-cap0-live () -> i64 (!io !actors !fs-ro !try)
+  (match (h3s/h3-server-start (h3s/h3-default-cfg)
+           (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok")))
+    ((res/Err e) (error (cat "h3_server_test FAIL: qpack-cap0 start: " e)))
+    ((res/Ok s)
+     (let* ((cl (need "qpack-cap0 connect" (h3s/h3-client-connect "127.0.0.1" (h3s/h3-server-port s) (h3s/h3-server-pub s) 10000)))
+            (qc (h3/h3client-conn cl))
+            (us (q/quic-open-stream qc nil))
+            (pfx64k (qp/qpack-encode-int 64 5 65536)))
+       (check "c3-m2 live: opened uni stream 0x02" (fx>= us 0))
+       (check "c3-m2 live: sent 0x02 + 64 KiB prefix" (q/quic-stream-send qc us (cat (bytes-byte 2) pfx64k) nil))
+       (check "c3-m2 live: server immediately closes with QPACK_ENCODER_STREAM_ERROR (513)"
+         (await-peer-code qc 513 80))
+       (h3s/h3-client-close cl)
+       (check "c3-m2 live: server stop" (h3s/h3-server-stop s))
+       1))))
+
 ;; Run every phase and print the PASS summary.
 (def xa-cli-main () -> i64 (!io !actors !fs-ro !try)
   (let* ((units (fx+ (test-alt-svc) (fx+ (test-early-data) (fx+ (test-fields) (fx+ (test-status-host-cfg) (fx+ (test-admit-finalize) (test-w4-framing)))))))
-         (reqs (fx+ (run-live) (fx+ (run-bound) (fx+ (run-pool-hygiene) (run-gate-timeout-leak))))))
-    (print (cat "PASS h3_server_test: units=" (str units) " live-requests=" (str reqs)))
+         (reqs (fx+ (run-live) (fx+ (run-bound) (fx+ (run-pool-hygiene) (fx+ (run-gate-timeout-leak) (run-qpack-enc-cap0-live)))))))
+    (print (cat "PASS h3_server_test: units="
+                (str (fx+ units (fx+ (test-small-data) (fx+ (test-frame-budget) (fx+ (test-interim-ctl-dyn-trailers)
+                                                                                     (fx+ (test-qpack-enc-cap-and-trickle)
+                                                                                          (test-qpack-interim-deadline)))))))
+                " live-requests=" (str reqs)))
     0))

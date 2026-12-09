@@ -1,4 +1,5 @@
-// [Alien pure view (rust) | 56 fns, 0 structs | 21 effectful]
+// [Alien pure view (rust) | 63 fns, 0 structs | 25 effectful]
+// effects: spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2445,244 +2446,226 @@ fn xal_st_finish_t11_intnum(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: Val
     }
 }
 
-/// Runs all offline and Lean-kernel self-test suites sequentially using the precompiled AlienPrelude .olean (when Lean is present).
-// !caps: (!io !fs !exec !actors !try)
-pub fn xal_run_self_test_serial(lean_bin: Val, tmp_dir: Val) -> Val {
-    let pre_ok = (if lean_bin.is_none() { true } else { xal_st_build_prelude(lean_bin, tmp_dir, 1, 1) });
-    let use_pre = (if (!lean_bin.is_none()) { pre_ok } else { None });
-    if (!al_truthy(&(pre_ok))) {
-        None
-    } else {
-        let k1 = xal_st_purity_reject();
-        let k2 = xal_st_finish_live(lean_bin, tmp_dir, xal_st_prep_live(lean_bin, tmp_dir, use_pre), None, use_pre);
-        let k3 = xal_st_finish_typed(lean_bin, tmp_dir, xal_st_prep_typed(lean_bin, tmp_dir, use_pre), None, use_pre);
-        let k4 = xal_st_finish_contracts(
-            lean_bin,
-            tmp_dir,
-            xal_st_prep_contracts(lean_bin, tmp_dir, use_pre),
-            None,
-            use_pre
-        );
-        let k5 = xal_st_finish_adt(lean_bin, tmp_dir, xal_st_prep_adt(lean_bin, tmp_dir, use_pre), None, use_pre);
-        let k6 = xal_st_finish_decreases(
-            lean_bin,
-            tmp_dir,
-            xal_st_prep_decreases(lean_bin, tmp_dir, use_pre),
-            None,
-            use_pre
-        );
-        let k7 = xal_st_finish_hardening(
-            lean_bin,
-            tmp_dir,
-            xal_st_prep_hardening(lean_bin, tmp_dir, use_pre),
-            None,
-            use_pre
-        );
-        let k8 = xal_st_finish_sprint234(
-            lean_bin,
-            tmp_dir,
-            xal_st_prep_sprint234(lean_bin, tmp_dir, use_pre),
-            None,
-            use_pre
-        );
-        let k9 = xal_st_finish_model_fidelity(
-            lean_bin,
-            tmp_dir,
-            xal_st_prep_model_fidelity(lean_bin, tmp_dir, use_pre),
-            None,
-            use_pre
-        );
-        let k10 = xal_st_reader_parity();
-        let k11 = xal_st_bare_ctor_reject();
-        let k12 = xal_st_finish_soundness2(
-            lean_bin,
-            tmp_dir,
-            xal_st_prep_soundness2(lean_bin, tmp_dir, use_pre),
-            None,
-            use_pre
-        );
-        let k13 = xal_st_finish_thread(
-            lean_bin,
-            tmp_dir,
-            xal_st_prep_thread(lean_bin, tmp_dir, use_pre),
-            None,
-            use_pre
-        );
-        let k14 = xal_st_r5_soundness();
-        let k15 = xal_st_finish_wave2(lean_bin, tmp_dir, xal_st_prep_wave2(lean_bin, tmp_dir, use_pre), None, use_pre);
-        let k16 = xal_st_finish_types_audit(lean_bin, tmp_dir, xal_st_prep_types_audit(lean_bin, tmp_dir, use_pre), None, use_pre);
-        let k17 = xal_st_finish_t7_types(lean_bin, tmp_dir, xal_st_prep_t7_types(lean_bin, tmp_dir, use_pre), None, use_pre);
-        let k18 = xal_st_finish_r6(lean_bin, tmp_dir, xal_st_prep_r6(lean_bin, tmp_dir, use_pre), None, use_pre);
-        let k19 = xal_st_finish_w8(lean_bin, tmp_dir, xal_st_prep_w8(lean_bin, tmp_dir, use_pre), None, use_pre);
-        let k20 = xal_st_finish_t9a_types(lean_bin, tmp_dir, xal_st_prep_t9a_types(lean_bin, tmp_dir, use_pre), None, use_pre);
-        let k21 = xal_st_finish_t9b_types(lean_bin, tmp_dir, xal_st_prep_t9b_types(lean_bin, tmp_dir, use_pre), None, use_pre);
-        let k22 = xal_st_finish_t9c_traits(lean_bin, tmp_dir, xal_st_prep_t9c_traits(lean_bin, tmp_dir, use_pre), None, use_pre);
-        let k23 = xal_st_kernel_trust_reject();
-        let k24 = xal_st_finish_dep_if_req(
-            lean_bin,
-            tmp_dir,
-            xal_st_prep_dep_if_req(lean_bin, tmp_dir, use_pre),
-            None,
-            use_pre
-        );
-        let k25 = xal_st_finish_scanner_live_bypasses(lean_bin, tmp_dir, xal_st_prep_scanner_live_bypasses(lean_bin, tmp_dir, use_pre), None, use_pre);
-        let k26 = xal_st_finish_t11_intnum(lean_bin, tmp_dir, xal_st_prep_t11_intnum(lean_bin, tmp_dir, use_pre), None, use_pre);
-        let k27 = xal_st_finish_t12(lean_bin, tmp_dir, xal_st_prep_t12(lean_bin, tmp_dir, use_pre), None, use_pre);
-        let k28 = xal_st_native_prim_reject();
-        let k29 = xal_st_finish_bytes(lean_bin, tmp_dir, xal_st_prep_bytes(lean_bin, tmp_dir, use_pre), None, use_pre);
-        let k30 = xal_st_finish_t14(lean_bin, tmp_dir, xal_st_prep_t14(lean_bin, tmp_dir, use_pre), None, use_pre);
-        let k31 = xal_st_finish_t15(lean_bin, tmp_dir, xal_st_prep_t15(lean_bin, tmp_dir, use_pre), None, use_pre);
-        let k32 = xal_st_finish_t18(lean_bin, tmp_dir, xal_st_prep_t18(lean_bin, tmp_dir, use_pre), None, use_pre);
-        let k33 = xal_st_finish_t18a(lean_bin, tmp_dir, xal_st_prep_t18a(lean_bin, tmp_dir, use_pre), None, use_pre);
-        let k34 = xal_st_finish_t18b(lean_bin, tmp_dir, xal_st_prep_t18b(lean_bin, tmp_dir, use_pre), None, use_pre);
-        let k35 = xal_st_finish_t21(lean_bin, tmp_dir, xal_st_prep_t21(lean_bin, tmp_dir, use_pre), None, use_pre);
-        let k36 = xal_st_finish_t21c(lean_bin, tmp_dir, xal_st_prep_t21c(lean_bin, tmp_dir, use_pre), None, use_pre);
-        let k37 = xal_st_finish_t21a(lean_bin, tmp_dir, xal_st_prep_t21a(lean_bin, tmp_dir, use_pre), None, use_pre);
-        if al_truthy(&(xal_st_callgraph_cycles())) {
-            if al_truthy(&(k1)) {
-                if al_truthy(&(k2)) {
-                    if al_truthy(&(k3)) {
-                        if al_truthy(&(k4)) {
-                            if al_truthy(&(k5)) {
-                                if al_truthy(&(k6)) {
-                                    if al_truthy(&(k7)) {
-                                        if al_truthy(&(k8)) {
-                                            if al_truthy(&(k9)) {
-                                                if al_truthy(&(k10)) {
-                                                    if al_truthy(&(k11)) {
-                                                        if al_truthy(&(k12)) {
-                                                            if al_truthy(&(k13)) {
-                                                                if al_truthy(&(k14)) {
-                                                                    if al_truthy(&(k15)) {
-                                                                        if al_truthy(&(k16)) {
-                                                                            if al_truthy(&(k17)) {
-                                                                                if al_truthy(&(k18)) {
-                                                                                    if al_truthy(&(k19)) {
-                                                                                        if al_truthy(&(k20)) {
-                                                                                            if al_truthy(&(k21)) {
-                                                                                                if al_truthy(&(k22)) {
-                                                                                                    if al_truthy(&(k23)) {
-                                                                                                        if al_truthy(&(k24)) {
-                                                                                                            if al_truthy(&(k25)) {
-                                                                                                                if al_truthy(&(k26)) {
-                                                                                                                    if al_truthy(&(k27)) {
-                                                                                                                        if al_truthy(&(k28)) {
-                                                                                                                            if al_truthy(&(k29)) {
-                                                                                                                                if al_truthy(&(k30)) {
-                                                                                                                                    if al_truthy(&(k31)) {
-                                                                                                                                        if al_truthy(&(k32)) {
-                                                                                                                                            if al_truthy(&(k33)) {
-                                                                                                                                                if al_truthy(&(k34)) {
-                                                                                                                                                    (if al_truthy(&(k35)) { (if al_truthy(&(k36)) { k37 } else { None }) } else { None })
-                                                                                                                                                } else {
-                                                                                                                                                    None
-                                                                                                                                                }
-                                                                                                                                            } else {
-                                                                                                                                                None
-                                                                                                                                            }
-                                                                                                                                        } else {
-                                                                                                                                            None
-                                                                                                                                        }
-                                                                                                                                    } else {
-                                                                                                                                        None
-                                                                                                                                    }
-                                                                                                                                } else {
-                                                                                                                                    None
-                                                                                                                                }
-                                                                                                                            } else {
-                                                                                                                                None
-                                                                                                                            }
-                                                                                                                        } else {
-                                                                                                                            None
-                                                                                                                        }
-                                                                                                                    } else {
-                                                                                                                        None
-                                                                                                                    }
-                                                                                                                } else {
-                                                                                                                    None
-                                                                                                                }
-                                                                                                            } else {
-                                                                                                                None
-                                                                                                            }
-                                                                                                        } else {
-                                                                                                            None
-                                                                                                        }
-                                                                                                    } else {
-                                                                                                        None
-                                                                                                    }
-                                                                                                } else {
-                                                                                                    None
-                                                                                                }
-                                                                                            } else {
-                                                                                                None
-                                                                                            }
-                                                                                        } else {
-                                                                                            None
-                                                                                        }
-                                                                                    } else {
-                                                                                        None
-                                                                                    }
-                                                                                } else {
-                                                                                    None
-                                                                                }
-                                                                            } else {
-                                                                                None
-                                                                            }
-                                                                        } else {
-                                                                            None
-                                                                        }
-                                                                    } else {
-                                                                        None
-                                                                    }
-                                                                } else {
-                                                                    None
-                                                                }
-                                                            } else {
-                                                                None
-                                                            }
-                                                        } else {
-                                                            None
-                                                        }
-                                                    } else {
-                                                        None
-                                                    }
-                                                } else {
-                                                    None
-                                                }
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
+/// Register extractors once for both serial and parallel self-test runs, with expensive suites near the front.
+// local
+fn xal_st_preparers() -> Vec<Vec<i64>> {
+    vec![
+        vec![9],
+        vec![8],
+        vec![3],
+        vec![12],
+        vec![16],
+        vec![19],
+        vec![20],
+        vec![21],
+        vec![22],
+        vec![26],
+        vec![27],
+        vec![30],
+        vec![31],
+        vec![32],
+        vec![33],
+        vec![34],
+        vec![35],
+        vec![36],
+        vec![37],
+        vec![15],
+        vec![4],
+        vec![7],
+        vec![17],
+        vec![6],
+        vec![2],
+        vec![5],
+        vec![13],
+        vec![18],
+        vec![24],
+        vec![25],
+        vec![29]
+    ]
+}
+
+/// Keep all artifacts of a suite in its own directory under the run's private root.
+// local
+// !caps: !fs
+fn xal_st_prepare_one(job: Val, lean_bin: Val, tmp_dir: String) -> Vec<Val> {
+    let id = head(job);
+    let dir = concat(tmp_dir, "/suite", id.to_string());
+    let pre = (!lean_bin.is_none());
+    sys_mkdir(dir);
+    match id {
+        2 => {
+            xal_st_prep_live(lean_bin, dir, pre)
+        }
+        3 => {
+            xal_st_prep_typed(lean_bin, dir, pre)
+        }
+        4 => {
+            xal_st_prep_contracts(lean_bin, dir, pre)
+        }
+        5 => {
+            xal_st_prep_adt(lean_bin, dir, pre)
+        }
+        6 => {
+            xal_st_prep_decreases(lean_bin, dir, pre)
+        }
+        7 => {
+            xal_st_prep_hardening(lean_bin, dir, pre)
+        }
+        8 => {
+            xal_st_prep_sprint234(lean_bin, dir, pre)
+        }
+        9 => {
+            xal_st_prep_model_fidelity(lean_bin, dir, pre)
+        }
+        12 => {
+            xal_st_prep_soundness2(lean_bin, dir, pre)
+        }
+        13 => {
+            xal_st_prep_thread(lean_bin, dir, pre)
+        }
+        15 => {
+            xal_st_prep_wave2(lean_bin, dir, pre)
+        }
+        16 => {
+            xal_st_prep_types_audit(lean_bin, dir, pre)
+        }
+        17 => {
+            xal_st_prep_t7_types(lean_bin, dir, pre)
+        }
+        18 => {
+            xal_st_prep_r6(lean_bin, dir, pre)
+        }
+        19 => {
+            xal_st_prep_w8(lean_bin, dir, pre)
+        }
+        20 => {
+            xal_st_prep_t9a_types(lean_bin, dir, pre)
+        }
+        21 => {
+            xal_st_prep_t9b_types(lean_bin, dir, pre)
+        }
+        22 => {
+            xal_st_prep_t9c_traits(lean_bin, dir, pre)
+        }
+        24 => {
+            xal_st_prep_dep_if_req(lean_bin, dir, pre)
+        }
+        25 => {
+            xal_st_prep_scanner_live_bypasses(lean_bin, dir, pre)
+        }
+        26 => {
+            xal_st_prep_t11_intnum(lean_bin, dir, pre)
+        }
+        27 => {
+            xal_st_prep_t12(lean_bin, dir, pre)
+        }
+        29 => {
+            xal_st_prep_bytes(lean_bin, dir, pre)
+        }
+        30 => {
+            xal_st_prep_t14(lean_bin, dir, pre)
+        }
+        31 => {
+            xal_st_prep_t15(lean_bin, dir, pre)
+        }
+        32 => {
+            xal_st_prep_t18(lean_bin, dir, pre)
+        }
+        33 => {
+            xal_st_prep_t18a(lean_bin, dir, pre)
+        }
+        34 => {
+            xal_st_prep_t18b(lean_bin, dir, pre)
+        }
+        35 => {
+            xal_st_prep_t21(lean_bin, dir, pre)
+        }
+        36 => {
+            xal_st_prep_t21c(lean_bin, dir, pre)
+        }
+        37 => {
+            xal_st_prep_t21a(lean_bin, dir, pre)
+        }
+        _ => {
+            panic!("{}", concat("unknown extraction suite ", id.to_string()));
         }
     }
 }
 
-/// Put the slowest positive suites first, leaving the remaining proof and negative batches in their original order.
+/// Reply using the monitored kernel pool's protocol so a failed extractor cannot hang the coordinator.
+// local
+// !caps: (!actors !fs !try)
+fn xal_st_prep_worker(parent: Val, lean_bin: Val, tmp_dir: Val) -> Val {
+    let job = recv();
+    if job.is_none() {
+        None
+    } else {
+        let r = xa_try(
+            (|| {
+                xal_st_prepare_one(job, lean_bin, tmp_dir)
+            })
+        );
+        let result = if al_eq(al_at(r, 0), sym("ok")) {
+            al_at(r, 1)
+        } else {
+            vec![-1, "", (al_at(r, 1)).to_string()]
+        };
+        send(parent, vec![self_(), head(job), result]);
+        xal_st_prep_worker(parent, lean_bin, tmp_dir)
+    }
+}
+
+/// Start a bounded extraction pool using the shared crash-aware coordinator.
+// local
+// !caps: (!actors !fs !try)
+fn xal_st_spawn_prep(parent: Val, lean_bin: Val, tmp_dir: Val, n: i64, acc: Val) -> Val {
+    if (n <= 0) {
+        acc
+    } else {
+        let pid = spawn(xal_st_prep_worker, vec![parent, lean_bin, tmp_dir]);
+        monitor(pid);
+        xal_st_spawn_prep(parent, lean_bin, tmp_dir, al_wrap((n - 1)), cons(pid, acc))
+    }
+}
+
+/// Share the same fixture registry with the no-Lean path, without starting unnecessary workers.
+// local
+// !caps: (!fs !try)
+fn xal_st_prepare_serial(jobs: Val, lean_bin: Val, tmp_dir: Val, acc: Val) -> Val {
+    if jobs.is_none() {
+        acc
+    } else {
+        xal_st_prepare_serial(tail(jobs), lean_bin, tmp_dir, map_put(acc, head(head(jobs)), xal_st_prepare_one(head(jobs), lean_bin, tmp_dir)))
+    }
+}
+
+/// Recover results in the registered order, rejecting missing/crashed workers before reading their outputs.
+// local
+fn xal_st_ordered_preps(jobs: Val, results: Val, acc: Val) -> Val {
+    if jobs.is_none() {
+        reverse(acc)
+    } else {
+        let id = head(head(jobs));
+        let r = results.get(id);
+        if vecp(r) {
+            xal_st_ordered_preps(tail(jobs), results, cons(r, acc))
+        } else {
+            panic!("{}", concat("extraction suite ", id.to_string(), ": ", r.to_string()));
+        }
+    }
+}
+
+/// Count explicit suite skips rather than inferring them from the presence of a Lean binary.
+// local
+fn xal_st_count_skips(preps: Val, n: i64) -> i64 {
+    if preps.is_none() {
+        n
+    } else {
+        xal_st_count_skips(tail(preps), (if al_eq(al_at(head(preps), 0), sym("skip")) { al_wrap((n + 1)) } else { n }))
+    }
+}
+
+/// Start slow kernel batches first, maintaining registration order within each priority.
 // local
 fn xal_st_prioritize_jobs(jobs: Vec<Vec<String>>, heavy: Vec<Vec<String>>, rest: Vec<Vec<String>>) -> Vec<Vec<String>> {
     if jobs.is_none() {
@@ -2690,7 +2673,12 @@ fn xal_st_prioritize_jobs(jobs: Vec<Vec<String>>, heavy: Vec<Vec<String>>, rest:
     } else {
         let job = head(jobs);
         let key = head(job);
-        if ((key == "fid_pos") || (key == "types_audit") || (key == "w8_audit") || (key == "t9b_parity")) {
+        if ((key == "T18Neg0") ||
+            (key == "T18Neg10") ||
+            (key == "fid_pos") ||
+            (key == "types_audit") ||
+            (key == "w8_audit") ||
+            (key == "t9b_parity")) {
             xal_st_prioritize_jobs(tail(jobs), cons(job, heavy), rest)
         } else {
             xal_st_prioritize_jobs(tail(jobs), heavy, cons(job, rest))
@@ -2698,83 +2686,73 @@ fn xal_st_prioritize_jobs(jobs: Vec<Vec<String>>, heavy: Vec<Vec<String>>, rest:
     }
 }
 
-/// Precompile the shared prelude, then verify independent prepared files with a bounded pool and report in suite order.
+/// Extract fixtures with a bounded monitored pool; run offline preparation serially for consistent skip accounting.
+// local
+// !caps: (!fs !actors !try)
+fn xal_st_prepare_all(specs: Val, lean_bin: Val, tmp_dir: Val, njobs: i64) -> Val {
+    if (njobs <= 1) {
+        xal_st_prepare_serial(specs, lean_bin, tmp_dir, HashMap::new())
+    } else {
+        let nw = xal_min2(8, xal_min2(njobs, xal_proper_list_len(specs)));
+        let pids = xal_st_spawn_prep(self_(), lean_bin, tmp_dir, nw, None);
+        let live = xal_st_init_live(pids, HashMap::new());
+        let (rem, pend, active) = xal_st_dispatch_init(pids, specs, 0, HashMap::new());
+        xal_st_pool_loop(rem, pend, nw, HashMap::new(), active, live)
+    }
+}
+
+/// Build the prelude, extract and check suites independently, then report in stable suite order.
 // !caps: (!io !fs !exec !actors !try)
-pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threads: Val) -> Val {
-    let pre_ok = xal_st_build_prelude(lean_bin, tmp_dir, njobs, threads);
+pub fn xal_run_self_test_suites(lean_bin: Val, tmp_dir: Val, njobs: i64, threads: i64) -> Val {
+    let pre_ok = if lean_bin.is_none() {
+        true
+    } else {
+        xal_st_build_prelude(lean_bin, tmp_dir, njobs, threads)
+    };
     if (!al_truthy(&(pre_ok))) {
-        None
+        cons(None, 0)
     } else {
         let k1 = xal_st_purity_reject();
-        let p2 = xal_st_prep_live(lean_bin, tmp_dir, true);
-        let p3 = xal_st_prep_typed(lean_bin, tmp_dir, true);
-        let p4 = xal_st_prep_contracts(lean_bin, tmp_dir, true);
-        let p5 = xal_st_prep_adt(lean_bin, tmp_dir, true);
-        let p6 = xal_st_prep_decreases(lean_bin, tmp_dir, true);
-        let p7 = xal_st_prep_hardening(lean_bin, tmp_dir, true);
-        let p8 = xal_st_prep_sprint234(lean_bin, tmp_dir, true);
-        let p9 = xal_st_prep_model_fidelity(lean_bin, tmp_dir, true);
-        let p12 = xal_st_prep_soundness2(lean_bin, tmp_dir, true);
-        let p13 = xal_st_prep_thread(lean_bin, tmp_dir, true);
-        let p15 = xal_st_prep_wave2(lean_bin, tmp_dir, true);
-        let p16 = xal_st_prep_types_audit(lean_bin, tmp_dir, true);
-        let p17 = xal_st_prep_t7_types(lean_bin, tmp_dir, true);
-        let p18 = xal_st_prep_r6(lean_bin, tmp_dir, true);
-        let p19 = xal_st_prep_w8(lean_bin, tmp_dir, true);
-        let p20 = xal_st_prep_t9a_types(lean_bin, tmp_dir, true);
-        let p21 = xal_st_prep_t9b_types(lean_bin, tmp_dir, true);
-        let p22 = xal_st_prep_t9c_traits(lean_bin, tmp_dir, true);
-        let p24 = xal_st_prep_dep_if_req(lean_bin, tmp_dir, true);
-        let p25 = xal_st_prep_scanner_live_bypasses(lean_bin, tmp_dir, true);
-        let p26 = xal_st_prep_t11_intnum(lean_bin, tmp_dir, true);
-        let p27 = xal_st_prep_t12(lean_bin, tmp_dir, true);
-        let p29 = xal_st_prep_bytes(lean_bin, tmp_dir, true);
-        let p30 = xal_st_prep_t14(lean_bin, tmp_dir, true);
-        let p31 = xal_st_prep_t15(lean_bin, tmp_dir, true);
-        let p32 = xal_st_prep_t18(lean_bin, tmp_dir, true);
-        let p33 = xal_st_prep_t18a(lean_bin, tmp_dir, true);
-        let p34 = xal_st_prep_t18b(lean_bin, tmp_dir, true);
-        let p35 = xal_st_prep_t21(lean_bin, tmp_dir, true);
-        let p36 = xal_st_prep_t21c(lean_bin, tmp_dir, true);
-        let p37 = xal_st_prep_t21a(lean_bin, tmp_dir, true);
-        let jobs = xal_st_collect_jobs(
-            vec![
-                p9,
-                p8,
-                p3,
-                p12,
-                p16,
-                p19,
-                p20,
-                p21,
-                p22,
-                p26,
-                p27,
-                p30,
-                p31,
-                p32,
-                p33,
-                p34,
-                p35,
-                p36,
-                p37,
-                p15,
-                p4,
-                p7,
-                p17,
-                p6,
-                p2,
-                p5,
-                p13,
-                p18,
-                p24,
-                p25,
-                p29
-            ],
+        let specs = xal_st_preparers();
+        let preps = xal_st_prepare_all(specs, lean_bin, tmp_dir, njobs);
+        let ordered = xal_st_ordered_preps(specs, preps, None);
+        let jobs = xal_st_prioritize_jobs(xal_st_collect_jobs(ordered, None), None, None);
+        let res_map = if (njobs <= 1) {
             None
-        );
-        let all_jobs = xal_st_prioritize_jobs(jobs, None, None);
-        let res_map = xal_st_run_lean_pool(lean_bin, tmp_dir, all_jobs, njobs, threads, true);
+        } else {
+            xal_st_run_lean_pool(lean_bin, tmp_dir, jobs, njobs, threads, true)
+        };
+        let p2 = preps.get(2);
+        let p3 = preps.get(3);
+        let p4 = preps.get(4);
+        let p5 = preps.get(5);
+        let p6 = preps.get(6);
+        let p7 = preps.get(7);
+        let p8 = preps.get(8);
+        let p9 = preps.get(9);
+        let p12 = preps.get(12);
+        let p13 = preps.get(13);
+        let p15 = preps.get(15);
+        let p16 = preps.get(16);
+        let p17 = preps.get(17);
+        let p18 = preps.get(18);
+        let p19 = preps.get(19);
+        let p20 = preps.get(20);
+        let p21 = preps.get(21);
+        let p22 = preps.get(22);
+        let p24 = preps.get(24);
+        let p25 = preps.get(25);
+        let p26 = preps.get(26);
+        let p27 = preps.get(27);
+        let p29 = preps.get(29);
+        let p30 = preps.get(30);
+        let p31 = preps.get(31);
+        let p32 = preps.get(32);
+        let p33 = preps.get(33);
+        let p34 = preps.get(34);
+        let p35 = preps.get(35);
+        let p36 = preps.get(36);
+        let p37 = preps.get(37);
         let k2 = xal_st_finish_live(lean_bin, tmp_dir, p2, res_map, true);
         let k3 = xal_st_finish_typed(lean_bin, tmp_dir, p3, res_map, true);
         let k4 = xal_st_finish_contracts(lean_bin, tmp_dir, p4, res_map, true);
@@ -2811,42 +2789,46 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threa
         let k35 = xal_st_finish_t21(lean_bin, tmp_dir, p35, res_map, true);
         let k36 = xal_st_finish_t21c(lean_bin, tmp_dir, p36, res_map, true);
         let k37 = xal_st_finish_t21a(lean_bin, tmp_dir, p37, res_map, true);
-        if al_truthy(&(xal_st_callgraph_cycles())) {
-            if al_truthy(&(k1)) {
-                if al_truthy(&(k2)) {
-                    if al_truthy(&(k3)) {
-                        if al_truthy(&(k4)) {
-                            if al_truthy(&(k5)) {
-                                if al_truthy(&(k6)) {
-                                    if al_truthy(&(k7)) {
-                                        if al_truthy(&(k8)) {
-                                            if al_truthy(&(k9)) {
-                                                if al_truthy(&(k10)) {
-                                                    if al_truthy(&(k11)) {
-                                                        if al_truthy(&(k12)) {
-                                                            if al_truthy(&(k13)) {
-                                                                if al_truthy(&(k14)) {
-                                                                    if al_truthy(&(k15)) {
-                                                                        if al_truthy(&(k16)) {
-                                                                            if al_truthy(&(k17)) {
-                                                                                if al_truthy(&(k18)) {
-                                                                                    if al_truthy(&(k19)) {
-                                                                                        if al_truthy(&(k20)) {
-                                                                                            if al_truthy(&(k21)) {
-                                                                                                if al_truthy(&(k22)) {
-                                                                                                    if al_truthy(&(k23)) {
-                                                                                                        if al_truthy(&(k24)) {
-                                                                                                            if al_truthy(&(k25)) {
-                                                                                                                if al_truthy(&(k26)) {
-                                                                                                                    if al_truthy(&(k27)) {
-                                                                                                                        if al_truthy(&(k28)) {
-                                                                                                                            if al_truthy(&(k29)) {
-                                                                                                                                if al_truthy(&(k30)) {
-                                                                                                                                    if al_truthy(&(k31)) {
-                                                                                                                                        if al_truthy(&(k32)) {
-                                                                                                                                            if al_truthy(&(k33)) {
-                                                                                                                                                if al_truthy(&(k34)) {
-                                                                                                                                                    (if al_truthy(&(k35)) { (if al_truthy(&(k36)) { k37 } else { None }) } else { None })
+        cons(
+            if al_truthy(&(xal_st_callgraph_cycles())) {
+                if al_truthy(&(k1)) {
+                    if al_truthy(&(k2)) {
+                        if al_truthy(&(k3)) {
+                            if al_truthy(&(k4)) {
+                                if al_truthy(&(k5)) {
+                                    if al_truthy(&(k6)) {
+                                        if al_truthy(&(k7)) {
+                                            if al_truthy(&(k8)) {
+                                                if al_truthy(&(k9)) {
+                                                    if al_truthy(&(k10)) {
+                                                        if al_truthy(&(k11)) {
+                                                            if al_truthy(&(k12)) {
+                                                                if al_truthy(&(k13)) {
+                                                                    if al_truthy(&(k14)) {
+                                                                        if al_truthy(&(k15)) {
+                                                                            if al_truthy(&(k16)) {
+                                                                                if al_truthy(&(k17)) {
+                                                                                    if al_truthy(&(k18)) {
+                                                                                        if al_truthy(&(k19)) {
+                                                                                            if al_truthy(&(k20)) {
+                                                                                                if al_truthy(&(k21)) {
+                                                                                                    if al_truthy(&(k22)) {
+                                                                                                        if al_truthy(&(k23)) {
+                                                                                                            if al_truthy(&(k24)) {
+                                                                                                                if al_truthy(&(k25)) {
+                                                                                                                    if al_truthy(&(k26)) {
+                                                                                                                        if al_truthy(&(k27)) {
+                                                                                                                            if al_truthy(&(k28)) {
+                                                                                                                                if al_truthy(&(k29)) {
+                                                                                                                                    if al_truthy(&(k30)) {
+                                                                                                                                        if al_truthy(&(k31)) {
+                                                                                                                                            if al_truthy(&(k32)) {
+                                                                                                                                                if al_truthy(&(k33)) {
+                                                                                                                                                    if al_truthy(&(k34)) {
+                                                                                                                                                        (if al_truthy(&(k35)) { (if al_truthy(&(k36)) { k37 } else { None }) } else { None })
+                                                                                                                                                    } else {
+                                                                                                                                                        None
+                                                                                                                                                    }
                                                                                                                                                 } else {
                                                                                                                                                     None
                                                                                                                                                 }
@@ -2948,10 +2930,9 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val, threa
                 }
             } else {
                 None
-            }
-        } else {
-            None
-        }
+            },
+            xal_st_count_skips(ordered, 0)
+        )
     }
 }
 

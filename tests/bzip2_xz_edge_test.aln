@@ -184,11 +184,60 @@
          (marked (cat (sub plain 0 13) marker)))
     (if (empty-alloc-loop plain marked 1024) "LZMA_EMPTY_ALLOC_OK" "invalid empty stream")))
 
+;; One LZMA2 chunk header that declares 2 MiB of output from five zero range bytes (property byte lc=3 lp=0 pb=2).
+(def- claim-chunk ((ctl i64)) -> str
+  (cat (bytes-byte ctl) (bytes-byte 255) (bytes-byte 255) (bytes-byte 0) (bytes-byte 4) (bytes-byte 93)
+       (b/repeat-byte 0 5)))
+
+;; Raw LZMA2 whose k chunk headers declare 2 MiB each: a dictionary reset first, then state and property resets.
+(def- claim-chunks ((k i64) (acc str)) -> str
+  (if (fx= k 0) (cat acc (bytes-byte 0)) (claim-chunks (fx- k 1) (cat acc (claim-chunk 223)))))
+
+;; An XZ stream whose one LZMA2 block (dictionary property 28, 64 MiB) declares 64 MiB in 32 chunk headers.
+(def- xz-dict-claim () -> str
+  (let* ((flags (cat (bytes-byte 0) (bytes-byte 0)))
+         (block (cat (bytes-byte 2) (bytes-byte 0) (bytes-byte 33) (bytes-byte 1) (bytes-byte 28) (b/repeat-byte 0 3))))
+    (cat (bytes-byte 253) "7zXZ" (bytes-byte 0) flags (bytes-u32 (w/crc32 flags)) block (bytes-u32 (w/crc32 block))
+         (claim-chunks 31 (claim-chunk 255)))))
+
+;; An LZMA-Alone header with a 64 MiB dictionary and the given 8-byte size field, then an invalid range payload.
+(def- alone-dict-claim ((size str)) -> str
+  (cat (bytes-byte 93) (bytes-u32 67108864) size (b/repeat-byte 0 5) (b/repeat-byte 255 8)))
+
+;; Every hostile dictionary claim must still fail; the loop repeats them so an eager window would be charged k times.
+(def- dict-claim-loop ((k i64)) -> bool
+  (or (fx= k 0)
+      (and (res/err-p (lz/lzma-decode (alone-dict-claim (cat (bytes-u32 4294967295) (bytes-u32 4294967295)))))
+           (res/err-p (lz/lzma-decode (alone-dict-claim (cat (bytes-u32 67108864) (bytes-u32 0)))))
+           (res/err-p (xz/xz-decode (xz-dict-claim)))
+           (res/err-p (lz/lzma2-decode (claim-chunks 31 (claim-chunk 255)) 28))
+           (dict-claim-loop (fx- k 1)))))
+
+;; Called with GC stats: history follows the decoded bytes, so tiny streams claiming a 64 MiB window stay small.
+(def lzma-dict-alloc () -> str
+  (if (dict-claim-loop 8) "LZMA_DICT_ALLOC_OK" "accepted an invalid dictionary claim"))
+
+;; 192 KiB of xorshift bytes, then a copy of the first 160 KiB, so matches reach back across every window doubling.
+(def- growth-source ((i i64) (x i64) (out !strbuf)) -> str
+  (cond ((fx= i 196608) (let ((s (strbuf-to-str out))) (cat s (sub s 0 163840))))
+        (t (growth-source (fx+ i 1) (rng x) (strbuf-push-byte! out (fxand x 255))))))
+
+;; Round trips through LZMA-Alone, raw LZMA2 and XZ with a 1 MiB dictionary while the history window grows.
+(def- window-growth () -> bool
+  (let ((src (growth-source 0 2463534242 (strbuf-new 196608))) (defaults (lim/default-limits)))
+    (and (match (lz/lzma-encode-opts src 16 defaults)
+           ((res/Ok w) (equal (lz/lzma-decode w) (res/Ok src))) ((res/Err _) nil))
+         (match (lz/lzma2-encode-opts src 16 defaults)
+           ((res/Ok w) (equal (lz/lzma2-decode w 16) (res/Ok src))) ((res/Err _) nil))
+         (match (xz/xz-encode-opts src 4 16 1048576 defaults)
+           ((res/Ok w) (equal (xz/xz-decode w) (res/Ok src))) ((res/Err _) nil)))))
+
 ;; Any raise terminates the pure test binary and fails the required marker check.
 (def main () -> str
   (cond ((not (lzma2-continuation)) "LZMA2 continuation regression")
         ((not (lzma-dictionary-64)) "LZMA 64 MiB dictionary regression")
         ((not (lzma-alone-empty)) "LZMA-Alone empty or properties regression")
+        ((not (window-growth)) "LZMA history window growth regression")
         ((not (chunk-edges)) "LZMA2 chunk edge failure")
         ((not (limit-edges)) "codec limit edge failure")
         ((not (bzip-edges)) "Bzip2 Huffman or CRC edge failure")

@@ -1,0 +1,254 @@
+{
+  "meta": {
+    "benchmark": "MSL-9: 4x A100-PCIe-80GB TP4 Real Full-Scale 400B Meta Llama-4 Maverick & 235B Qwen3-235B-A22B",
+    "gpu": "NVIDIA A100-PCIe-80GB",
+    "world": 4,
+    "interconnect": "PCIe/SHM oneshot/twoshot AllReduce",
+    "nccl_shm_disable": 0,
+    "pytorch_version": "2.8.0+cu128",
+    "triton_version": "3.4.0",
+    "nccl_version": "2.27.3",
+    "pytorch_w4a16_mode": "torch._weight_int4pack_mm (dense/shared/attn/lm) + Triton_3.4.0_W4A16_MoE (BK128/BK32_GEMV + zero-sync_grouped_tl.dot_TC in CUDAGraph_TP4_decode + zero-sync_grouped_tl.dot_TC/1-launch_bulk_W4_dequant_bmm_prefill_S512) + SDPA_enable_gqa + F.rms_norm + allow_tf32=False",
+    "models": {
+      "maverick_400b": "Meta Llama-4 Maverick 48L 400B (17B active, 128E top-1, iRoPE, compressed-tensors W4A16 g128)",
+      "qwen3_235b": "Qwen3-235B-A22B 94L 235B (22B active, 128E top-8, QK-Norm, symmetric GPTQ-INT4 g128)"
+    },
+    "protocol": {
+      "trials": 3,
+      "decode_ctx": 1024,
+      "decode_steps_per_trial": 20,
+      "prefill_seq": 512,
+      "allow_tf32": false
+    },
+    "script_sha256": {
+      "bench/ml/bench_msl_4gpu_real_400b_235b_oss.aln": "fa8e09c671d7c8a10383eebe8fc2fbd48344f0ee0df21bf42bb754bb023a30ce",
+      "bench/ml/bench_msl_4gpu_real_400b_235b_oss.py": "4f8a1195cbcd6f669e272f2f4f12426dfa95ac63d7e7c345962fadd5432b73a4",
+      "tests/ml/m15_msl_4gpu_real_400b_235b_oss_parity_test.aln": "52f1ecbb20377b780c1006cdb4d000fbaf45f742b36c4a6b3b0b6735dc98b5f4"
+    }
+  },
+  "parity": {
+    "maverick_400b": {
+      "prompt_text": "<|begin_of_text|>The capital of France is",
+      "alien_generated_text": " Paris. Paris is the most populous city in France, with an estimated population of 2,161,883 residents",
+      "pytorch_generated_text": " Paris. It is located in the north-central part of France, along the Seine River. Paris is often called the \"",
+      "alien_greedy_token": 13796,
+      "pytorch_greedy_token": 13796,
+      "greedy_token_match": true,
+      "generated_prefix_matches": 3,
+      "generated_len": 24,
+      "logit_head256_cosine": 0.999946,
+      "alien_model_vram_gib": 52.7782,
+      "pytorch_model_vram_gib": 51.3762,
+      "alien_load_s": 27.8434,
+      "pytorch_load_s": 33.4245
+    },
+    "qwen3_235b": {
+      "prompt_text": "The capital of France is",
+      "alien_generated_text": " Paris, which is also the country's largest city. Paris is known for its iconic landmarks such as the Eiffel",
+      "pytorch_generated_text": " Paris, which is also the country's largest city. Paris is known for its iconic landmarks such as the Eiffel",
+      "alien_greedy_token": 12095,
+      "pytorch_greedy_token": 12095,
+      "greedy_token_match": true,
+      "generated_prefix_matches": 24,
+      "generated_len": 24,
+      "logit_head256_cosine": 0.999765,
+      "alien_model_vram_gib": 30.4793,
+      "pytorch_model_vram_gib": 29.7394,
+      "alien_load_s": 19.5522,
+      "pytorch_load_s": 43.3742
+    }
+  },
+  "results": {
+    "maverick_400b_decode_b1": {
+      "alien_ml": {
+        "ms_per_step": 7.2752,
+        "tok_per_s": 137.4533,
+        "reps_ms": [
+          7.2827,
+          7.2752,
+          7.266
+        ],
+        "vram_peak_gib": 52.8288
+      },
+      "pytorch": {
+        "ms_per_step": 18.356,
+        "tok_per_s": 54.4782,
+        "reps_ms": [
+          18.3371,
+          18.381,
+          18.356
+        ],
+        "vram_peak_gib": 51.4405
+      },
+      "speedup_vs_pt": 2.52
+    },
+    "maverick_400b_decode_b8": {
+      "alien_ml": {
+        "ms_per_step": 14.0058,
+        "tok_per_s": 571.1939,
+        "reps_ms": [
+          14.0059,
+          14.0058,
+          14.0019
+        ],
+        "vram_peak_gib": 53.1801
+      },
+      "pytorch": {
+        "ms_per_step": 35.954,
+        "tok_per_s": 222.5063,
+        "reps_ms": [
+          35.962,
+          35.954,
+          35.8891
+        ],
+        "vram_peak_gib": 51.7911
+      },
+      "speedup_vs_pt": 2.57
+    },
+    "maverick_400b_decode_b32": {
+      "alien_ml": {
+        "ms_per_step": 33.1415,
+        "tok_per_s": 965.5568,
+        "reps_ms": [
+          33.1357,
+          33.1415,
+          33.1498
+        ],
+        "vram_peak_gib": 54.3842
+      },
+      "pytorch": {
+        "ms_per_step": 93.6835,
+        "tok_per_s": 341.5757,
+        "reps_ms": [
+          93.6496,
+          93.692,
+          93.6835
+        ],
+        "vram_peak_gib": 52.9592
+      },
+      "speedup_vs_pt": 2.83
+    },
+    "maverick_400b_prefill_s512": {
+      "alien_ml": {
+        "ms_per_step": 328.5752,
+        "tok_per_s": 1558.2429,
+        "reps_ms": [
+          328.5752,
+          328.5447,
+          328.6696
+        ],
+        "vram_peak_gib": 52.895
+      },
+      "pytorch": {
+        "ms_per_step": 525.9044,
+        "tok_per_s": 973.561,
+        "reps_ms": [
+          525.9044,
+          526.0099,
+          525.8921
+        ],
+        "vram_peak_gib": 51.4997
+      },
+      "speedup_vs_pt": 1.6
+    },
+    "qwen3_235b_decode_b1": {
+      "alien_ml": {
+        "ms_per_step": 11.9234,
+        "tok_per_s": 83.8688,
+        "reps_ms": [
+          11.9234,
+          11.9285,
+          11.9193
+        ],
+        "vram_peak_gib": 30.5469
+      },
+      "pytorch": {
+        "ms_per_step": 42.4163,
+        "tok_per_s": 23.5758,
+        "reps_ms": [
+          42.4474,
+          42.4117,
+          42.4163
+        ],
+        "vram_peak_gib": 29.8006
+      },
+      "speedup_vs_pt": 3.56
+    },
+    "qwen3_235b_decode_b8": {
+      "alien_ml": {
+        "ms_per_step": 24.2979,
+        "tok_per_s": 329.2461,
+        "reps_ms": [
+          24.2983,
+          24.2906,
+          24.2979
+        ],
+        "vram_peak_gib": 30.8939
+      },
+      "pytorch": {
+        "ms_per_step": 122.1174,
+        "tok_per_s": 65.5107,
+        "reps_ms": [
+          122.1174,
+          122.0256,
+          122.1701
+        ],
+        "vram_peak_gib": 30.1479
+      },
+      "speedup_vs_pt": 5.03
+    },
+    "qwen3_235b_decode_b32": {
+      "alien_ml": {
+        "ms_per_step": 50.7761,
+        "tok_per_s": 630.2181,
+        "reps_ms": [
+          50.74,
+          50.7761,
+          50.7941
+        ],
+        "vram_peak_gib": 32.0845
+      },
+      "pytorch": {
+        "ms_per_step": 155.4844,
+        "tok_per_s": 205.8085,
+        "reps_ms": [
+          155.6422,
+          155.379,
+          155.4844
+        ],
+        "vram_peak_gib": 31.2951
+      },
+      "speedup_vs_pt": 3.06
+    },
+    "qwen3_235b_prefill_s512": {
+      "alien_ml": {
+        "ms_per_step": 428.3509,
+        "tok_per_s": 1195.2818,
+        "reps_ms": [
+          427.8397,
+          432.4821,
+          428.3509
+        ],
+        "vram_peak_gib": 30.6166
+      },
+      "pytorch": {
+        "ms_per_step": 906.8577,
+        "tok_per_s": 564.5869,
+        "reps_ms": [
+          906.726,
+          906.8577,
+          907.1867
+        ],
+        "vram_peak_gib": 32.2085
+      },
+      "speedup_vs_pt": 2.12
+    }
+  },
+  "summary": {
+    "alien_ml_wins": 8,
+    "pytorch_wins": 0,
+    "total_cells": 8,
+    "geomean_speedup_vs_pt": 2.76,
+    "avg_speedup_vs_pt": 2.91
+  }
+}

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 167 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 179 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -448,7 +448,7 @@ def xa_be_a64_tco_fn_ok_p(xs, sv_m, has_cand):
                 cand = (
                     (
                         al_or(
-                            xa_be_a64_peep_rt_sv_p(tgt),
+                            xa_be_a64_tco_rt_ok_p(tgt),
                             lambda: (
                                 al_bool((not (sv_m is None))) and
                                 (al_bool((not al_eq(sv_m, True))) and al_bool((tgt in sv_m)))
@@ -577,7 +577,7 @@ def xa_be_a64_tco_rewrite(xs, sv_m, epi_m, acc):
                     (
                         (
                             al_or(
-                                xa_be_a64_peep_rt_sv_p(tgt),
+                                xa_be_a64_tco_rt_ok_p(tgt),
                                 lambda: (
                                     al_bool((not (sv_m is None))) and
                                     (al_bool((not al_eq(sv_m, True))) and al_bool((tgt in sv_m)))
@@ -597,6 +597,16 @@ def xa_be_a64_tco_rewrite(xs, sv_m, epi_m, acc):
                 return xa_be_a64_tco_rewrite(tail(ep), sv_m, epi_m, cons([sym("b"), nth(1, ins)], xa_rev_prepend(head(ep), acc)))
         else:
             return xa_be_a64_tco_rewrite(tail(xs), sv_m, epi_m, cons(ins, acc))
+
+# Runtime helpers the sibling TCO may tail-jump to: single-value allocators (`xa-be-a64-peep-rt-sv-p`) whose only
+# failure, out of memory, is a fatal exit. Every other helper can raise a catchable error (`vec-ref` out of bounds,
+# `car` of a non-pair, a non-fixnum `+`), whose backtrace would lose the frame of the function that tail-jumped, the one
+# whose operation failed; x86-64 keeps that call a call, so both targets print the same frames.
+def xa_be_a64_tco_rt_ok_p(lbl):
+    return (
+        stringp(lbl) and
+        (al_equal(lbl, "rt_alloc") or (al_equal(lbl, "rt_alloc_slow") or al_equal(lbl, "rt_b_cons")))
+    )
 
 # Sibling tail-call optimization for framed non-profiled functions without escaping `x29` or stack args:
 # turns `bl sv-callee; [str xzr,[x28,#224]]; <canonical epilogue>; ret` into `<canonical epilogue>; b sv-callee`.
@@ -732,8 +742,9 @@ def xa_be_a64_ccsw_setup_ok_p(xs, d16, d17, df):
             return xa_be_a64_ccsw_setup_ok_p(tail(xs), (d16 if al_truthy(d16) else xa_be_a64_peep_kills_gpr_p(ins, 16)), (d17 if al_truthy(d17) else xa_be_a64_peep_kills_gpr_p(ins, 17)), (df if al_truthy(df) else xa_be_a64_peep_flag_sink_p(op)))
 
 # Split a cold block starting right after `(lbl L_cold)` into a cold-block spec:
-# - `(list 'trap lbl setup callee rest-after)` for noreturn trap blocks, or
-# - `(list 'cold lbl setup callee post term-ins uses-fp-p rest-after)` for single cold-call blocks, or nil.
+# - `(list 'trap lbl setup callee rest-after bl-ins)` for noreturn trap blocks, or
+# - `(list 'cold lbl setup callee post term-ins uses-fp-p rest-after bl-ins)` for single cold-call blocks, or nil
+# (`bl-ins` the original call instruction, re-emitted as the same object; `callee` is it while parsing).
 def xa_be_a64_ccsw_parse_cold_blk(lbl, xs, seen_bl, setup_rev, callee, post_rev, uses_fp, k):
     if ((xs is None) or (k > 26)):
         return None
@@ -750,13 +761,13 @@ def xa_be_a64_ccsw_parse_cold_blk(lbl, xs, seen_bl, setup_rev, callee, post_rev,
                 pairp(r1) and
                 al_eq(head(head(r1)), sym("brk"))):
                 if al_truthy(xa_be_a64_ccsw_setup_ok_p(reverse(setup_rev), None, None, None)):
-                    return [sym("trap"), lbl, reverse(setup_rev), tgt, tail(r1)]
+                    return [sym("trap"), lbl, reverse(setup_rev), tgt, tail(r1), ins]
                 else:
                     return None
             elif al_truthy(xa_be_a64_ccsw_cold_callee_p(tgt)):
                 setup = reverse(setup_rev)
                 if al_truthy(xa_be_a64_ccsw_setup_ok_p(setup, None, None, None)):
-                    return xa_be_a64_ccsw_parse_cold_blk(lbl, r1, True, setup, tgt, None, uses_fp, al_wrap((k + 1)))
+                    return xa_be_a64_ccsw_parse_cold_blk(lbl, r1, True, setup, ins, None, uses_fp, al_wrap((k + 1)))
                 else:
                     return None
             else:
@@ -764,7 +775,7 @@ def xa_be_a64_ccsw_parse_cold_blk(lbl, xs, seen_bl, setup_rev, callee, post_rev,
         elif (al_truthy(seen_bl) and
             al_eq(op, sym("b")) and
             al_truthy(xa_be_a64_peep_local_lbl_p(nth(1, ins)))):
-            return [sym("cold"), lbl, setup_rev, callee, reverse(post_rev), ins, uses_fp, r1]
+            return [sym("cold"), lbl, setup_rev, nth(1, callee), reverse(post_rev), ins, uses_fp, r1, callee]
         elif (al_truthy(seen_bl) and
             al_equal(ins, [sym("mov-rr"), 31, 29]) and
             pairp(r1) and
@@ -773,7 +784,17 @@ def xa_be_a64_ccsw_parse_cold_blk(lbl, xs, seen_bl, setup_rev, callee, post_rev,
             (al_eq(head(nth(1, r1)), sym("ret")) or
                 (al_eq(head(nth(1, r1)), sym("b")) and
                     (not al_truthy(xa_be_a64_peep_local_lbl_p(nth(1, nth(1, r1)))))))):
-            return [sym("cold"), lbl, setup_rev, callee, reverse(post_rev), nth(1, r1), uses_fp, tail(tail(r1))]
+            return [
+                sym("cold"),
+                lbl,
+                setup_rev,
+                nth(1, callee),
+                reverse(post_rev),
+                nth(1, r1),
+                uses_fp,
+                tail(tail(r1)),
+                callee
+            ]
         elif al_truthy((lambda __xar_k: (True if al_equal(__xar_k, sym("bl")) or al_equal(__xar_k, sym("blr")) or al_equal(__xar_k, sym("br")) or al_equal(__xar_k, sym("b")) or al_equal(__xar_k, sym("b-far")) or al_equal(__xar_k, sym("bcond")) or al_equal(__xar_k, sym("bcond-far")) or al_equal(__xar_k, sym("cbz")) or al_equal(__xar_k, sym("cbz-far")) or al_equal(__xar_k, sym("cbnz")) or al_equal(__xar_k, sym("cbnz-far")) or al_equal(__xar_k, sym("tbz")) or al_equal(__xar_k, sym("tbz-far")) or al_equal(__xar_k, sym("tbnz")) or al_equal(__xar_k, sym("tbnz-far")) or al_equal(__xar_k, sym("ret")) or al_equal(__xar_k, sym("brk")) or al_equal(__xar_k, sym("svc")) or al_equal(__xar_k, sym("stp-pre")) or al_equal(__xar_k, sym("ldp-post")) else None))(op)):
             return None
         elif (not al_truthy(xa_be_a64_rcs_known_op_p(op))):
@@ -1161,13 +1182,22 @@ def xa_be_a64_ccsw_emit_bridge_a(cb, fr, cs_gc, cs_raw, remap_m, live_after, acc
     )
     __th_2 = xa_be_a64_ccsw_emit_saves(raw_saves, __th_1)
     __th_3 = xa_be_a64_ccsw_subst_list(setup, remap_m, __th_2)
-    __th_4 = cons([sym("bl"), callee], __th_3)
+    __th_4 = cons(xa_be_a64_ccsw_bl(cb, 8), __th_3)
     __th_5 = xa_be_a64_ccsw_emit_loads(gc_saves, __th_4)
     __th_6 = xa_be_a64_ccsw_emit_loads(raw_saves, __th_5)
     __th_7 = xa_be_a64_ccsw_subst_list(post, remap_m, __th_6)
     __th_8 = cons([sym("mov-rr"), 31, 29], __th_7)
     __th_9 = cons([sym("ldp-post"), 29, 30, 31, 2], __th_8)
     return cons(term, __th_9)
+
+# The call instruction of cold-block spec `cb`: its original object (element `k`) when kept, else a fresh
+# `bl callee` (the dump evidence binds calls by object identity).
+def xa_be_a64_ccsw_bl(cb, k):
+    o = (nth(k, cb) if (xa_list_len(cb) > k) else None)
+    if pairp(o):
+        return o
+    else:
+        return [sym("bl"), nth(3, cb)]
 
 # Emit all partitioned hot items and cold bridges onto reversed accumulator `acc`.
 def xa_be_a64_ccsw_emit_items(items, fr, pro, any_fp, cs_gc, cs_raw, remap_m, cold_live_m, acc):
@@ -1181,7 +1211,7 @@ def xa_be_a64_ccsw_emit_items(items, fr, pro, any_fp, cs_gc, cs_raw, remap_m, co
             a1 = cons(
                 [sym("brk"), 0],
                 cons(
-                    [sym("bl"), nth(3, it)],
+                    xa_be_a64_ccsw_bl(it, 5),
                     cons([sym("mov-rr"), 29, 31], cons([sym("stp-pre"), 29, 30, 31, -2], a0))
                 )
             )
@@ -1190,7 +1220,7 @@ def xa_be_a64_ccsw_emit_items(items, fr, pro, any_fp, cs_gc, cs_raw, remap_m, co
             if al_truthy(any_fp):
                 a0 = xa_rev_prepend(pro, cons([sym("lbl"), nth(1, it)], acc))
                 a1 = xa_rev_prepend(nth(2, it), a0)
-                a2 = cons([sym("bl"), nth(3, it)], a1)
+                a2 = cons(xa_be_a64_ccsw_bl(it, 8), a1)
                 a3 = xa_rev_prepend(nth(4, it), a2)
                 a4 = cons(nth(5, it), cons([sym("ldp-post"), 29, 30, 31, 2], cons([sym("mov-rr"), 31, 29], a3)))
                 return xa_be_a64_ccsw_emit_items(tail(items), fr, pro, any_fp, cs_gc, cs_raw, remap_m, cold_live_m, a4)
@@ -1497,7 +1527,7 @@ def xa_be_a64_find_shared_epi(ord, blks, rets, valtbl, hot_bid, first_cold, cold
             return xa_be_a64_find_shared_epi(tail(ord), blks, rets, valtbl, hot_bid, first_cold, cold_m)
 
 # Emit one function's prologue, entry parameter setup, lowered blocks, shared cold epilogue, and cold stubs.
-def xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, has_sw_p, cmod1):
+def xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, has_sw_p, cmod1, ev_p):
     fname = xa_air_fn_name(air_l_fn)
     fn_lbl = xa_be_a64_fn_lbl(fname, fn_lbl_map)
     fattrs = xa_air_fn_attrs(air_l_fn)
@@ -1535,18 +1565,23 @@ def xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_s
         head(jres),
         epi_info,
         cmod1,
-        no_tc_p
+        no_tc_p,
+        ev_p
     ]
     st0 = [None, None, tail(epi_r)]
     st1 = xa_be_a64_emit_prologue_opts(fn_lbl, entry_aliases, noguard_p, fr, st0)
     st2 = xa_be_a64_emit_entry_params(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, st1)
     st3 = xa_be_a64_lower_blks_loop(emit_ord, air_l_fn, ctx, st2)
-    ir_list = xa_rev_prepend(nth(0, st3), reverse(nth(1, st3)))
+    cold = reverse(nth(1, st3))
+    ir_list = xa_rev_prepend(
+        nth(0, st3),
+        (cons([sym("air-mark"), sym("cold")], cold) if al_truthy(ev_p) else cold)
+    )
     return cons(ir_list, nth(2, st3))
 
 # Emit one function's lowered AArch64 IR using default switch and bool-join settings.
 def xa_be_a64_emit_fn_body(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, emit_ord, cmod1):
-    return xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, None, emit_ord, True, cmod1)
+    return xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, None, emit_ord, True, cmod1, None)
 
 # Scan one AIR-L function's block terminators to check single-value return eligibility, returning `(cons ok-p tail-dep-lbls)`.
 def xa_be_a64_sv_scan_blks(blks, i, n, fn_lbl_map, deps):
@@ -2122,7 +2157,7 @@ def xa_be_a64_ipra_put_lbls(ir, mask, m):
 def xa_be_a64_ipra_ins_mask(ins, own, lbl_m):
     op = head(ins)
     __xar_case_k = op
-    if al_equal(__xar_case_k, sym("lbl")) or al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")) or al_equal(__xar_case_k, sym("align32")) or al_equal(__xar_case_k, sym("nop")) or al_equal(__xar_case_k, sym("ret")) or al_equal(__xar_case_k, sym("brk")) or al_equal(__xar_case_k, sym("dmb-ish")) or al_equal(__xar_case_k, sym("dmb-ishld")) or al_equal(__xar_case_k, sym("dmb-osh")) or al_equal(__xar_case_k, sym("dmb-oshld")) or al_equal(__xar_case_k, sym("dsb-ish")) or al_equal(__xar_case_k, sym("dsb-sy")) or al_equal(__xar_case_k, sym("isb")) or al_equal(__xar_case_k, sym("yield")) or al_equal(__xar_case_k, sym("clrex")) or al_equal(__xar_case_k, sym("cmp-r")) or al_equal(__xar_case_k, sym("cmp-sp")) or al_equal(__xar_case_k, sym("cmp-r-asr63")) or al_equal(__xar_case_k, sym("cmp-r-lsl")) or al_equal(__xar_case_k, sym("cmp-r-lsr")) or al_equal(__xar_case_k, sym("cmp-r-asr")) or al_equal(__xar_case_k, sym("cmp-i")) or al_equal(__xar_case_k, sym("cmp-i12")) or al_equal(__xar_case_k, sym("cmn-i")) or al_equal(__xar_case_k, sym("cmn-i12")) or al_equal(__xar_case_k, sym("ccmp-i")) or al_equal(__xar_case_k, sym("tst-r")) or al_equal(__xar_case_k, sym("tst-r-lsl")) or al_equal(__xar_case_k, sym("tst-r-lsr")) or al_equal(__xar_case_k, sym("tst-r-asr")) or al_equal(__xar_case_k, sym("tst-bm")) or al_equal(__xar_case_k, sym("tst-bm0")) or al_equal(__xar_case_k, sym("str-x")) or al_equal(__xar_case_k, sym("stur-x")) or al_equal(__xar_case_k, sym("str-w")) or al_equal(__xar_case_k, sym("stur-w")) or al_equal(__xar_case_k, sym("str-h")) or al_equal(__xar_case_k, sym("stur-h")) or al_equal(__xar_case_k, sym("str-b")) or al_equal(__xar_case_k, sym("stur-b")) or al_equal(__xar_case_k, sym("str-rx")) or al_equal(__xar_case_k, sym("str-rw")) or al_equal(__xar_case_k, sym("str-rh")) or al_equal(__xar_case_k, sym("str-rb")) or al_equal(__xar_case_k, sym("stlr-x")) or al_equal(__xar_case_k, sym("stlr-w")) or al_equal(__xar_case_k, sym("stlr-h")) or al_equal(__xar_case_k, sym("stlr-b")) or al_equal(__xar_case_k, sym("stp-off")):
+    if al_equal(__xar_case_k, sym("lbl")) or al_equal(__xar_case_k, sym("align8")) or al_equal(__xar_case_k, sym("align16")) or al_equal(__xar_case_k, sym("align32")) or al_equal(__xar_case_k, sym("nop")) or al_equal(__xar_case_k, sym("ret")) or al_equal(__xar_case_k, sym("brk")) or al_equal(__xar_case_k, sym("dmb-ish")) or al_equal(__xar_case_k, sym("dmb-ishld")) or al_equal(__xar_case_k, sym("dmb-osh")) or al_equal(__xar_case_k, sym("dmb-oshld")) or al_equal(__xar_case_k, sym("dsb-ish")) or al_equal(__xar_case_k, sym("dsb-ishst")) or al_equal(__xar_case_k, sym("dsb-sy")) or al_equal(__xar_case_k, sym("isb")) or al_equal(__xar_case_k, sym("wfi")) or al_equal(__xar_case_k, sym("yield")) or al_equal(__xar_case_k, sym("clrex")) or al_equal(__xar_case_k, sym("cmp-r")) or al_equal(__xar_case_k, sym("cmp-sp")) or al_equal(__xar_case_k, sym("cmp-r-asr63")) or al_equal(__xar_case_k, sym("cmp-r-lsl")) or al_equal(__xar_case_k, sym("cmp-r-lsr")) or al_equal(__xar_case_k, sym("cmp-r-asr")) or al_equal(__xar_case_k, sym("cmp-i")) or al_equal(__xar_case_k, sym("cmp-i12")) or al_equal(__xar_case_k, sym("cmn-i")) or al_equal(__xar_case_k, sym("cmn-i12")) or al_equal(__xar_case_k, sym("ccmp-i")) or al_equal(__xar_case_k, sym("tst-r")) or al_equal(__xar_case_k, sym("tst-r-lsl")) or al_equal(__xar_case_k, sym("tst-r-lsr")) or al_equal(__xar_case_k, sym("tst-r-asr")) or al_equal(__xar_case_k, sym("tst-bm")) or al_equal(__xar_case_k, sym("tst-bm0")) or al_equal(__xar_case_k, sym("str-x")) or al_equal(__xar_case_k, sym("stur-x")) or al_equal(__xar_case_k, sym("str-w")) or al_equal(__xar_case_k, sym("stur-w")) or al_equal(__xar_case_k, sym("str-h")) or al_equal(__xar_case_k, sym("stur-h")) or al_equal(__xar_case_k, sym("str-b")) or al_equal(__xar_case_k, sym("stur-b")) or al_equal(__xar_case_k, sym("str-rx")) or al_equal(__xar_case_k, sym("str-rw")) or al_equal(__xar_case_k, sym("str-rh")) or al_equal(__xar_case_k, sym("str-rb")) or al_equal(__xar_case_k, sym("stlr-x")) or al_equal(__xar_case_k, sym("stlr-w")) or al_equal(__xar_case_k, sym("stlr-h")) or al_equal(__xar_case_k, sym("stlr-b")) or al_equal(__xar_case_k, sym("stp-off")):
         return 0
     elif al_equal(__xar_case_k, sym("stp-pre")):
         if al_num_eq(nth(3, ins), 31):
@@ -2142,7 +2177,7 @@ def xa_be_a64_ipra_ins_mask(ins, own, lbl_m):
             return (xa_be_a64_ipra_rbit(nth(1, ins)) | xa_be_a64_ipra_rbit(nth(2, ins)))
         else:
             return -1
-    elif al_equal(__xar_case_k, sym("mov-rr")) or al_equal(__xar_case_k, sym("movz")) or al_equal(__xar_case_k, sym("movn")) or al_equal(__xar_case_k, sym("movk")) or al_equal(__xar_case_k, sym("neg-r")) or al_equal(__xar_case_k, sym("mvn-r")) or al_equal(__xar_case_k, sym("add-i")) or al_equal(__xar_case_k, sym("sub-i")) or al_equal(__xar_case_k, sym("add-i12")) or al_equal(__xar_case_k, sym("sub-i12")) or al_equal(__xar_case_k, sym("adds-i")) or al_equal(__xar_case_k, sym("subs-i")) or al_equal(__xar_case_k, sym("adds-i12")) or al_equal(__xar_case_k, sym("subs-i12")) or al_equal(__xar_case_k, sym("add-r")) or al_equal(__xar_case_k, sym("sub-r")) or al_equal(__xar_case_k, sym("adds-r")) or al_equal(__xar_case_k, sym("subs-r")) or al_equal(__xar_case_k, sym("add-ext")) or al_equal(__xar_case_k, sym("sub-ext")) or al_equal(__xar_case_k, sym("add-r-lsl")) or al_equal(__xar_case_k, sym("add-r-lsr")) or al_equal(__xar_case_k, sym("add-r-asr")) or al_equal(__xar_case_k, sym("sub-r-lsl")) or al_equal(__xar_case_k, sym("sub-r-lsr")) or al_equal(__xar_case_k, sym("sub-r-asr")) or al_equal(__xar_case_k, sym("and-r")) or al_equal(__xar_case_k, sym("bic-r")) or al_equal(__xar_case_k, sym("orr-r")) or al_equal(__xar_case_k, sym("eor-r")) or al_equal(__xar_case_k, sym("orn-r")) or al_equal(__xar_case_k, sym("and-r-lsl")) or al_equal(__xar_case_k, sym("and-r-lsr")) or al_equal(__xar_case_k, sym("and-r-asr")) or al_equal(__xar_case_k, sym("orr-r-lsl")) or al_equal(__xar_case_k, sym("orr-r-lsr")) or al_equal(__xar_case_k, sym("orr-r-asr")) or al_equal(__xar_case_k, sym("eor-r-lsl")) or al_equal(__xar_case_k, sym("eor-r-lsr")) or al_equal(__xar_case_k, sym("eor-r-asr")) or al_equal(__xar_case_k, sym("and-bm")) or al_equal(__xar_case_k, sym("and-bm0")) or al_equal(__xar_case_k, sym("orr-bm")) or al_equal(__xar_case_k, sym("orr-bm0")) or al_equal(__xar_case_k, sym("eor-bm")) or al_equal(__xar_case_k, sym("eor-bm0")) or al_equal(__xar_case_k, sym("mul")) or al_equal(__xar_case_k, sym("smulh")) or al_equal(__xar_case_k, sym("umulh")) or al_equal(__xar_case_k, sym("madd")) or al_equal(__xar_case_k, sym("msub")) or al_equal(__xar_case_k, sym("sdiv")) or al_equal(__xar_case_k, sym("udiv")) or al_equal(__xar_case_k, sym("lslv")) or al_equal(__xar_case_k, sym("lsrv")) or al_equal(__xar_case_k, sym("asrv")) or al_equal(__xar_case_k, sym("rorv")) or al_equal(__xar_case_k, sym("rorv32")) or al_equal(__xar_case_k, sym("ror-i32")) or al_equal(__xar_case_k, sym("ror-i64")) or al_equal(__xar_case_k, sym("ubfm")) or al_equal(__xar_case_k, sym("sbfm")) or al_equal(__xar_case_k, sym("rbit")) or al_equal(__xar_case_k, sym("clz")) or al_equal(__xar_case_k, sym("rev")) or al_equal(__xar_case_k, sym("rev32")) or al_equal(__xar_case_k, sym("cset")) or al_equal(__xar_case_k, sym("csel")) or al_equal(__xar_case_k, sym("csinc")) or al_equal(__xar_case_k, sym("csinv")) or al_equal(__xar_case_k, sym("csneg")) or al_equal(__xar_case_k, sym("adr-lbl")) or al_equal(__xar_case_k, sym("adr-lbl-add")) or al_equal(__xar_case_k, sym("adr-ldr-x")) or al_equal(__xar_case_k, sym("mrs-cntvct")) or al_equal(__xar_case_k, sym("ldr-x")) or al_equal(__xar_case_k, sym("ldur-x")) or al_equal(__xar_case_k, sym("ldr-w")) or al_equal(__xar_case_k, sym("ldur-w")) or al_equal(__xar_case_k, sym("ldrsw-x")) or al_equal(__xar_case_k, sym("ldursw-x")) or al_equal(__xar_case_k, sym("ldr-h")) or al_equal(__xar_case_k, sym("ldur-h")) or al_equal(__xar_case_k, sym("ldrsh-x")) or al_equal(__xar_case_k, sym("ldursh-x")) or al_equal(__xar_case_k, sym("ldr-b")) or al_equal(__xar_case_k, sym("ldur-b")) or al_equal(__xar_case_k, sym("ldrsb-x")) or al_equal(__xar_case_k, sym("ldursb-x")) or al_equal(__xar_case_k, sym("ldr-rx")) or al_equal(__xar_case_k, sym("ldr-rw")) or al_equal(__xar_case_k, sym("ldrsw-rx")) or al_equal(__xar_case_k, sym("ldr-rh")) or al_equal(__xar_case_k, sym("ldrsh-rx")) or al_equal(__xar_case_k, sym("ldr-rb")) or al_equal(__xar_case_k, sym("ldrsb-rx")) or al_equal(__xar_case_k, sym("ldar-x")) or al_equal(__xar_case_k, sym("ldar-w")) or al_equal(__xar_case_k, sym("ldar-h")) or al_equal(__xar_case_k, sym("ldar-b")) or al_equal(__xar_case_k, sym("ldaxr-x")) or al_equal(__xar_case_k, sym("ldaxr-w")) or al_equal(__xar_case_k, sym("ldaxr-h")) or al_equal(__xar_case_k, sym("ldaxr-b")) or al_equal(__xar_case_k, sym("stlxr-x")) or al_equal(__xar_case_k, sym("stlxr-w")) or al_equal(__xar_case_k, sym("stlxr-h")) or al_equal(__xar_case_k, sym("stlxr-b")) or al_equal(__xar_case_k, sym("casal-x")) or al_equal(__xar_case_k, sym("casal-w")) or al_equal(__xar_case_k, sym("casal-h")) or al_equal(__xar_case_k, sym("casal-b")):
+    elif al_equal(__xar_case_k, sym("mov-rr")) or al_equal(__xar_case_k, sym("movz")) or al_equal(__xar_case_k, sym("movn")) or al_equal(__xar_case_k, sym("movk")) or al_equal(__xar_case_k, sym("neg-r")) or al_equal(__xar_case_k, sym("mvn-r")) or al_equal(__xar_case_k, sym("add-i")) or al_equal(__xar_case_k, sym("sub-i")) or al_equal(__xar_case_k, sym("add-i12")) or al_equal(__xar_case_k, sym("sub-i12")) or al_equal(__xar_case_k, sym("adds-i")) or al_equal(__xar_case_k, sym("subs-i")) or al_equal(__xar_case_k, sym("adds-i12")) or al_equal(__xar_case_k, sym("subs-i12")) or al_equal(__xar_case_k, sym("add-r")) or al_equal(__xar_case_k, sym("sub-r")) or al_equal(__xar_case_k, sym("adds-r")) or al_equal(__xar_case_k, sym("subs-r")) or al_equal(__xar_case_k, sym("add-ext")) or al_equal(__xar_case_k, sym("sub-ext")) or al_equal(__xar_case_k, sym("add-r-lsl")) or al_equal(__xar_case_k, sym("add-r-lsr")) or al_equal(__xar_case_k, sym("add-r-asr")) or al_equal(__xar_case_k, sym("sub-r-lsl")) or al_equal(__xar_case_k, sym("sub-r-lsr")) or al_equal(__xar_case_k, sym("sub-r-asr")) or al_equal(__xar_case_k, sym("and-r")) or al_equal(__xar_case_k, sym("bic-r")) or al_equal(__xar_case_k, sym("orr-r")) or al_equal(__xar_case_k, sym("eor-r")) or al_equal(__xar_case_k, sym("orn-r")) or al_equal(__xar_case_k, sym("and-r-lsl")) or al_equal(__xar_case_k, sym("and-r-lsr")) or al_equal(__xar_case_k, sym("and-r-asr")) or al_equal(__xar_case_k, sym("orr-r-lsl")) or al_equal(__xar_case_k, sym("orr-r-lsr")) or al_equal(__xar_case_k, sym("orr-r-asr")) or al_equal(__xar_case_k, sym("eor-r-lsl")) or al_equal(__xar_case_k, sym("eor-r-lsr")) or al_equal(__xar_case_k, sym("eor-r-asr")) or al_equal(__xar_case_k, sym("and-bm")) or al_equal(__xar_case_k, sym("and-bm0")) or al_equal(__xar_case_k, sym("orr-bm")) or al_equal(__xar_case_k, sym("orr-bm0")) or al_equal(__xar_case_k, sym("eor-bm")) or al_equal(__xar_case_k, sym("eor-bm0")) or al_equal(__xar_case_k, sym("mul")) or al_equal(__xar_case_k, sym("smulh")) or al_equal(__xar_case_k, sym("umulh")) or al_equal(__xar_case_k, sym("madd")) or al_equal(__xar_case_k, sym("msub")) or al_equal(__xar_case_k, sym("sdiv")) or al_equal(__xar_case_k, sym("udiv")) or al_equal(__xar_case_k, sym("udiv32")) or al_equal(__xar_case_k, sym("lslv")) or al_equal(__xar_case_k, sym("lsrv")) or al_equal(__xar_case_k, sym("asrv")) or al_equal(__xar_case_k, sym("rorv")) or al_equal(__xar_case_k, sym("rorv32")) or al_equal(__xar_case_k, sym("ror-i32")) or al_equal(__xar_case_k, sym("ror-i64")) or al_equal(__xar_case_k, sym("ubfm")) or al_equal(__xar_case_k, sym("sbfm")) or al_equal(__xar_case_k, sym("rbit")) or al_equal(__xar_case_k, sym("clz")) or al_equal(__xar_case_k, sym("rev")) or al_equal(__xar_case_k, sym("rev32")) or al_equal(__xar_case_k, sym("cset")) or al_equal(__xar_case_k, sym("csel")) or al_equal(__xar_case_k, sym("csinc")) or al_equal(__xar_case_k, sym("csinv")) or al_equal(__xar_case_k, sym("csneg")) or al_equal(__xar_case_k, sym("adr-lbl")) or al_equal(__xar_case_k, sym("adr-lbl-add")) or al_equal(__xar_case_k, sym("adr-ldr-x")) or al_equal(__xar_case_k, sym("mrs-cntvct")) or al_equal(__xar_case_k, sym("ldr-x")) or al_equal(__xar_case_k, sym("ldur-x")) or al_equal(__xar_case_k, sym("ldr-w")) or al_equal(__xar_case_k, sym("ldur-w")) or al_equal(__xar_case_k, sym("ldrsw-x")) or al_equal(__xar_case_k, sym("ldursw-x")) or al_equal(__xar_case_k, sym("ldr-h")) or al_equal(__xar_case_k, sym("ldur-h")) or al_equal(__xar_case_k, sym("ldrsh-x")) or al_equal(__xar_case_k, sym("ldursh-x")) or al_equal(__xar_case_k, sym("ldr-b")) or al_equal(__xar_case_k, sym("ldur-b")) or al_equal(__xar_case_k, sym("ldrsb-x")) or al_equal(__xar_case_k, sym("ldursb-x")) or al_equal(__xar_case_k, sym("ldr-rx")) or al_equal(__xar_case_k, sym("ldr-rw")) or al_equal(__xar_case_k, sym("ldrsw-rx")) or al_equal(__xar_case_k, sym("ldr-rh")) or al_equal(__xar_case_k, sym("ldrsh-rx")) or al_equal(__xar_case_k, sym("ldr-rb")) or al_equal(__xar_case_k, sym("ldrsb-rx")) or al_equal(__xar_case_k, sym("ldar-x")) or al_equal(__xar_case_k, sym("ldar-w")) or al_equal(__xar_case_k, sym("ldar-h")) or al_equal(__xar_case_k, sym("ldar-b")) or al_equal(__xar_case_k, sym("ldaxr-x")) or al_equal(__xar_case_k, sym("ldaxr-w")) or al_equal(__xar_case_k, sym("ldaxr-h")) or al_equal(__xar_case_k, sym("ldaxr-b")) or al_equal(__xar_case_k, sym("stlxr-x")) or al_equal(__xar_case_k, sym("stlxr-w")) or al_equal(__xar_case_k, sym("stlxr-h")) or al_equal(__xar_case_k, sym("stlxr-b")) or al_equal(__xar_case_k, sym("casal-x")) or al_equal(__xar_case_k, sym("casal-w")) or al_equal(__xar_case_k, sym("casal-h")) or al_equal(__xar_case_k, sym("casal-b")):
         return xa_be_a64_ipra_rbit(nth(1, ins))
     elif al_equal(__xar_case_k, sym("adr-str-x")) or al_equal(__xar_case_k, sym("ldaddal-x")) or al_equal(__xar_case_k, sym("ldaddal-w")) or al_equal(__xar_case_k, sym("ldaddal-h")) or al_equal(__xar_case_k, sym("ldaddal-b")) or al_equal(__xar_case_k, sym("swpal-x")) or al_equal(__xar_case_k, sym("swpal-w")) or al_equal(__xar_case_k, sym("swpal-h")) or al_equal(__xar_case_k, sym("swpal-b")) or al_equal(__xar_case_k, sym("ldsetal-x")) or al_equal(__xar_case_k, sym("ldsetal-w")) or al_equal(__xar_case_k, sym("ldclral-x")) or al_equal(__xar_case_k, sym("ldclral-w")):
         return xa_be_a64_ipra_rbit(nth(2, ins))
@@ -2982,12 +3017,185 @@ def xa_be_a64_post_peep(ir, call_use_m, single_ret_p):
         else:
             return xa_be_a64_rot_apply(head(rc), tail(rc), None)
 
+# Recover the ordered vector inputs of one scalarized fused-subtract lane. None of the erased SSA names may escape.
+# local
+def xa_be_a64_fmls_lane(is_, i, k, ety, dst, off, uses):
+    ia = al_vec_ref(is_, i)
+    ib = al_vec_ref(is_, al_wrap((i + 1)))
+    ic = al_vec_ref(is_, al_wrap((i + 2)))
+    f = al_vec_ref(is_, al_wrap((i + 3)))
+    st = al_vec_ref(is_, al_wrap((i + 4)))
+    a = xa_be_a64_fmls_extract(ia, k, ety, uses)
+    b = xa_be_a64_fmls_extract(ib, k, ety, uses)
+    c = xa_be_a64_fmls_extract(ic, k, ety, uses)
+    sd = xa_be_a64_fmls_single_dst(f, ety, uses)
+    delta = al_wrap((k * (8 if al_equal(ety, "f64") else 4)))
+    if (al_truthy(a) and
+        al_truthy(b) and
+        al_truthy(c) and
+        al_truthy(sd) and
+        al_equal(xa_air_inst_op(f), "l.fmsub") and
+        al_equal(xa_air_inst_args(f), [tail(a), tail(b), tail(c)]) and
+        al_equal(xa_air_inst_op(st), "l.storex") and
+        (xa_air_inst_attrs(st) is None) and
+        al_equal(xa_air_inst_args(st), [[sym("imm-type"), ety], dst, off, [sym("imm-i"), 1], [sym("imm-i"), delta], sd])):
+        return [head(a), head(b), head(c)]
+    else:
+        return None
+
+# Match one scalar destination consumed exactly once, so deleting or retyping it cannot affect another use.
+# local
+def xa_be_a64_fmls_single_dst(ins, ety, uses):
+    ds = xa_air_inst_dsts(ins)
+    nm = xa_air_v_dst_name(head(ds))
+    if (pairp(ds) and
+        (tail(ds) is None) and
+        al_equal(xa_air_v_dst_type(head(ds)), ety) and
+        al_equal(uses.get(nm), 1)):
+        return [sym("var"), nm]
+    else:
+        return None
+
+# Match a lane extraction precisely; using bitcasts or a different lane number is not equivalent.
+# local
+def xa_be_a64_fmls_extract(ins, k, ety, uses):
+    if al_equal(xa_air_inst_op(ins), "v.extract"):
+        as_ = xa_air_inst_args(ins)
+        v = nth(1, as_)
+        d = xa_be_a64_fmls_single_dst(ins, ety, uses)
+        if (al_truthy(d) and
+            al_eq(xa_air_v_op_tag(v), sym("var")) and
+            al_equal(as_, [[sym("imm-type"), ety], v, [sym("imm-i"), k]])):
+            return cons(v, d)
+        else:
+            return None
+    else:
+        return None
+
+# Require the same ordered inputs, base and offset for all contiguous lane stores.
+# local
+def xa_be_a64_fmls_lanes_p(is_, i, k, n, ety, dst, off, uses, args):
+    return (
+        True
+        if al_num_eq(k, n)
+        else (
+            xa_be_a64_fmls_lanes_p(is_, al_wrap((i + 5)), al_wrap((k + 1)), n, ety, dst, off, uses, args)
+            if al_equal(xa_be_a64_fmls_lane(is_, i, k, ety, dst, off, uses), args)
+            else None
+        )
+    )
+
+# Keep the portable AIR scalarized. AArch64 can combine exactly 16 bytes into FMLS + STR Q on an Alien vector.
+# local
+def xa_be_a64_fmls_group(is_, i, vt, uses):
+    f = al_vec_ref(is_, al_wrap((i + 3)))
+    st = al_vec_ref(is_, al_wrap((i + 4)))
+    sa = xa_air_inst_args(st)
+    ety = xa_air_v_dst_type(head(xa_air_inst_dsts(f)))
+    n = (2 if al_equal(ety, "f64") else (4 if al_equal(ety, "f32") else 0))
+    ty = [sym("vec"), ety, n]
+    dst = nth(1, sa)
+    off = nth(2, sa)
+    as_ = (
+        xa_be_a64_fmls_lane(is_, i, 0, ety, dst, off, uses)
+        if ((n > 0) and
+            (al_wrap((i + al_wrap((n * 5)))) <= al_len(is_)) and
+            al_truthy(xa_air_v_type_is_p(xa_air_v_op_type(dst, vt), "val")) and
+            al_truthy(xa_air_v_type_is_p(xa_air_v_op_type(off, vt), "i64")))
+        else None
+    )
+    if (al_truthy(as_) and
+        al_truthy(xa_air_type_eq_p(xa_air_v_op_type(nth(0, as_), vt), ty)) and
+        al_truthy(xa_air_type_eq_p(xa_air_v_op_type(nth(1, as_), vt), ty)) and
+        al_truthy(xa_air_type_eq_p(xa_air_v_op_type(nth(2, as_), vt), ty)) and
+        al_truthy(xa_be_a64_fmls_lanes_p(is_, al_wrap((i + 5)), 1, n, ety, dst, off, uses, as_))):
+        nm = xa_air_v_dst_name(head(xa_air_inst_dsts(f)))
+        op = xa_air_mk_inst([[nm, ty]], "v.a64.fmls", as_, None, xa_air_inst_src(f), None)
+        ss = xa_air_mk_inst(
+            None,
+            "v.store",
+            [[sym("imm-type"), ty], dst, off, [sym("var"), nm]],
+            None,
+            None,
+            None
+        )
+        return [al_wrap((n * 5)), op, ss]
+    else:
+        return None
+
+# Cheap prefilter for the first lane; exact validation happens before the backend changes any instruction.
+# local
+def xa_be_a64_fmls_candidate_p(is_, i):
+    return (
+        al_bool((al_wrap((i + 10)) <= al_len(is_))) and
+        (
+            al_equal(xa_air_inst_op(al_vec_ref(is_, i)), "v.extract") and
+            al_equal(xa_air_inst_op(al_vec_ref(is_, al_wrap((i + 3)))), "l.fmsub")
+        )
+    )
+
+# Rebuild only changed blocks, and compute function-wide use counts lazily on the first candidate.
+# local
+def xa_be_a64_fmls_walk(bs, b, i, vt, uses, changed):
+    if al_num_eq(b, al_len(bs)):
+        if al_truthy(changed):
+            return bs
+        else:
+            return None
+    else:
+        blk = al_vec_ref(bs, b)
+        is_ = xa_air_blk_insts(blk)
+        if al_num_eq(i, al_len(is_)):
+            return xa_be_a64_fmls_walk(bs, al_wrap((b + 1)), 0, vt, uses, changed)
+        elif (not al_truthy(xa_be_a64_fmls_candidate_p(is_, i))):
+            return xa_be_a64_fmls_walk(bs, b, al_wrap((i + 1)), vt, uses, changed)
+        else:
+            um = (uses if al_truthy(uses) else xa_air_opt_count_uses_blks(bs, 0, al_len(bs), {}))
+            r = xa_be_a64_fmls_group(is_, i, vt, um)
+            if (r is None):
+                return xa_be_a64_fmls_walk(bs, b, al_wrap((i + 1)), vt, um, changed)
+            else:
+                out = xa_be_a64_fmls_replace(is_, i, r)
+                bb = xa_air_mk_blk(
+                    b,
+                    xa_air_blk_name(blk),
+                    xa_air_blk_params(blk),
+                    out,
+                    xa_air_blk_term(blk),
+                    xa_air_blk_attrs(blk)
+                )
+                return xa_be_a64_fmls_walk(vec_set(bs, b, bb), b, al_wrap((i + 2)), vt, um, True)
+
+# Replace the verified run and retain the surrounding instruction order.
+# local
+def xa_be_a64_fmls_replace(is_, i, r):
+    return xa_air_list_to_vec(
+        xa_rev_prepend(
+            xa_air_opt_vec_to_rev_list(is_, 0, i, None),
+            cons(
+                nth(1, r),
+                cons(nth(2, r), reverse(xa_air_opt_vec_to_rev_list(is_, al_wrap((i + head(r))), al_len(is_), None)))
+            )
+        )
+    )
+
+# Run the combine before allocation so all three packed inputs and any spilled result get correct live ranges.
+# local
+def xa_be_a64_fmls_combine(fn):
+    bs = xa_air_fn_blocks(fn)
+    out = xa_be_a64_fmls_walk(bs, 0, 0, xa_air_fn_valtbl(fn), None, None)
+    if al_truthy(out):
+        return xa_air_opt_rebuild_fn_bi(fn, out, xa_air_fn_blkidx(fn))
+    else:
+        return fn
+
 # MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers,
-# after the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
-def xa_be_a64_ra_remat_nhr_ipra(air_fn00, fast_ra_p, check_p, target, fn_lbl_map, nhr_m, ipra_m):
-    air_fn0 = xa_air_l_r1w_fn(air_fn00)
+# after every dual-width AVX2 select is sent to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn: AArch64 has no 256-bit
+# vectors) and the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
+def xa_be_a64_ra_remat_nhr_ipra(air_fn00, fast_ra_p, check_p, target, fn_lbl_map, nhr_m, ipra_m, csp_on):
+    air_fn0 = xa_be_a64_fmls_combine(xa_air_l_r1w_fn(xa_air_opt_lv_avx2_strip_fn(air_fn00)))
     air_fn = (air_fn0 if al_truthy(fast_ra_p) else xa_air_ra_remat_presplit(air_fn0, target))
-    mir0 = xa_be_a64_ipra_apply(xa_be_a64_build_mir_with_scan_nhr(air_fn, target, fn_lbl_map, nhr_m), air_fn, ipra_m)
+    mir0 = xa_be_a64_ipra_apply(xa_be_a64_build_mir_with_scan_nhr_csp(air_fn, target, fn_lbl_map, nhr_m, csp_on), air_fn, ipra_m)
     ra0 = (
         xa_air_ra_allocate_fast_opts(nth(0, mir0), target, check_p)
         if al_truthy(fast_ra_p)
@@ -2997,7 +3205,7 @@ def xa_be_a64_ra_remat_nhr_ipra(air_fn00, fast_ra_p, check_p, target, fn_lbl_map
     if (fn1 is None):
         return [air_fn, mir0, ra0]
     else:
-        mir1 = xa_be_a64_ipra_apply(xa_be_a64_build_mir_with_scan_nhr(fn1, target, fn_lbl_map, nhr_m), fn1, ipra_m)
+        mir1 = xa_be_a64_ipra_apply(xa_be_a64_build_mir_with_scan_nhr_csp(fn1, target, fn_lbl_map, nhr_m, csp_on), fn1, ipra_m)
         ra1 = xa_air_ra_allocate_opts(nth(0, mir1), target, check_p)
         if al_truthy(xa_air_ra_remat_better_p(ra0, ra1)):
             return [fn1, mir1, ra1]
@@ -3006,11 +3214,11 @@ def xa_be_a64_ra_remat_nhr_ipra(air_fn00, fast_ra_p, check_p, target, fn_lbl_map
 
 # `xa-be-a64-ra-remat` lowering direct calls to members of the NHR callee map `nhr-m` as non-safepoint calls.
 def xa_be_a64_ra_remat_nhr(air_fn0, fast_ra_p, check_p, target, fn_lbl_map, nhr_m):
-    return xa_be_a64_ra_remat_nhr_ipra(air_fn0, fast_ra_p, check_p, target, fn_lbl_map, nhr_m, None)
+    return xa_be_a64_ra_remat_nhr_ipra(air_fn0, fast_ra_p, check_p, target, fn_lbl_map, nhr_m, None, True)
 
 # MIR build plus allocation `(air-fn mir-res ra-res)` with optional AArch64 IPRA narrowed leaf call clobbers.
 def xa_be_a64_ra_remat_ipra(air_fn0, fast_ra_p, check_p, target, fn_lbl_map, ipra_m):
-    return xa_be_a64_ra_remat_nhr_ipra(air_fn0, fast_ra_p, check_p, target, fn_lbl_map, None, ipra_m)
+    return xa_be_a64_ra_remat_nhr_ipra(air_fn0, fast_ra_p, check_p, target, fn_lbl_map, None, ipra_m, True)
 
 # MIR build plus allocation `(air-fn mir-res ra-res)`: small constants live across a safepoint are first cloned at
 # their uses (xa-air-ra-remat-presplit); if the allocator still spills one, the function is re-lowered once with the
@@ -3052,11 +3260,46 @@ def xa_be_a64_remat_selftest():
 
 # `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` and optional module IPRA state `ipra`.
 def xa_be_a64_compile_fn_with_tgt_sv_nhr_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nhr, ipra):
-    if al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn0), "a64-aead-hw")):
+    fattrs = xa_air_fn_attrs(air_l_fn0)
+    if al_truthy(xa_air_v_has_attr_p(fattrs, "a64-aead-hw")):
         fname = xa_air_fn_name(air_l_fn0)
         return xa_air_ok([xa_a64_aead_leaf_ir(fname, xa_be_a64_fn_lbl(fname, fn_lbl_map)), cmod, [0, 0, 0, sym("fast")]])
+    elif al_truthy(xa_air_v_has_attr_p(fattrs, "a64-media-hw")):
+        fname = xa_air_fn_name(air_l_fn0)
+        return xa_air_ok([xa_a64_media_leaf_ir(fname, xa_be_a64_fn_lbl(fname, fn_lbl_map)), cmod, [0, 0, 0, sym("fast")]])
+    elif (al_truthy(xa_air_v_has_attr_p(fattrs, "hw-sha1")) and
+        al_truthy(xa_air_v_has_attr_p(fattrs, "noguard")) and
+        al_equal(xa_air_fn_name(air_l_fn0), "rt_sha1_blocks_shani")):
+        return xa_air_ok(
+            [
+                xa_a64_sha1_hw_ir(xa_be_a64_fn_lbl("rt_sha1_blocks_shani", fn_lbl_map)),
+                cmod,
+                [0, 0, 0, sym("fast")]
+            ]
+        )
     else:
-        return xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nhr, ipra)
+        return xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nhr, ipra, None)
+
+# Dump-evidence compile of one AIR-L function (checked, no IPRA): the payload of xa-be-a64-compile-fn-with-tgt-sv-nhr
+# extended with the entry's ` (ev 1 ...)` text bound to the compiled AIR-L function (xa-be-a64-csp-bind-ev) and that
+# function itself, which the dump prints as its AIR-L.
+def xa_be_a64_compile_fn_ev(air_l_fn0, fn_lbl_map, data_map, cmod, target, sv_m, nhr):
+    fattrs = xa_air_fn_attrs(air_l_fn0)
+    if al_truthy(xa_air_v_has_attr_p(fattrs, "a64-aead-hw")):
+        fname = xa_air_fn_name(air_l_fn0)
+        ir = xa_a64_aead_leaf_ir(fname, xa_be_a64_fn_lbl(fname, fn_lbl_map))
+        return xa_air_ok([ir, cmod, [0, 0, 0, sym("fast")], xa_be_a64_mir_dump_ev(air_l_fn0, ir), air_l_fn0])
+    elif al_truthy(xa_air_v_has_attr_p(fattrs, "a64-media-hw")):
+        fname = xa_air_fn_name(air_l_fn0)
+        ir = xa_a64_media_leaf_ir(fname, xa_be_a64_fn_lbl(fname, fn_lbl_map))
+        return xa_air_ok([ir, cmod, [0, 0, 0, sym("fast")], xa_be_a64_mir_dump_ev(air_l_fn0, ir), air_l_fn0])
+    elif (al_truthy(xa_air_v_has_attr_p(fattrs, "hw-sha1")) and
+        al_truthy(xa_air_v_has_attr_p(fattrs, "noguard")) and
+        al_equal(xa_air_fn_name(air_l_fn0), "rt_sha1_blocks_shani")):
+        ir = xa_a64_sha1_hw_ir(xa_be_a64_fn_lbl("rt_sha1_blocks_shani", fn_lbl_map))
+        return xa_air_ok([ir, cmod, [0, 0, 0, sym("fast")], xa_be_a64_mir_dump_ev(air_l_fn0, ir), air_l_fn0])
+    else:
+        return xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, None, True, target, sv_m, nhr, None, True)
 
 # `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` (nil, `'local`, or a module NHR map).
 def xa_be_a64_compile_fn_with_tgt_sv_nhr(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nhr):
@@ -3068,10 +3311,11 @@ def xa_be_a64_compile_fn_with_tgt_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fa
 
 # Compile one AIR-L function body to peephole-optimized AArch64 IR with resolved NHR call facts `nhr` and optional IPRA state.
 # local
-def xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nhr, ipra):
+def xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m, nhr, ipra, ev_p):
+    air_l_fn0b = (air_l_fn0 if al_truthy(fast_ra_p) else xa_be_a64_hoist_loop_consts(air_l_fn0))
     ipra_m = (None if (ipra is None) else ipra[1])
     ipra_lbl_m = (None if (ipra is None) else ipra[2])
-    rm = xa_be_a64_ra_remat_nhr_ipra(air_l_fn0, fast_ra_p, check_p, target, fn_lbl_map, xa_be_a64_nhr_resolve(nhr, air_l_fn0, cmod, fast_ra_p), ipra_m)
+    rm = xa_be_a64_ra_remat_nhr_ipra(air_l_fn0b, fast_ra_p, check_p, target, fn_lbl_map, xa_be_a64_nhr_resolve(nhr, air_l_fn0b, cmod, fast_ra_p), ipra_m, xa_be_a64_csp_mode_ok_p(cmod, fast_ra_p, fn_lbl_map))
     air_l_fn = nth(0, rm)
     mir_res = nth(1, rm)
     mfn = nth(0, mir_res)
@@ -3102,30 +3346,51 @@ def xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast
         emit_ord0 = xa_be_a64_partition_cold_order_ex(xa_air_ra_res_order(ra_res), blks, bjoin_m, None, None)
         emit_ord = head(xa_air_opt_loop_layout(emit_ord0, blks, bmap, None, None))
         fr0 = xa_be_a64_build_frame_with_scan(air_l_fn, mfn, ra_res, nth(2, mir_res), fscan, None)
-        em0 = xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr0, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, has_sw, cmod1)
+        em0r = xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr0, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, has_sw, cmod1, ev_p)
+        em0 = xa_be_a64_ev_strip_em(ev_p, em0r)
         need_retry = (xa_be_a64_ir_uses_neg_fp_p(head(em0)) if al_truthy(xa_be_a64_fr_frameless_p(fr0)) else None)
         fr = (
             xa_be_a64_build_frame_with_scan(air_l_fn, mfn, ra_res, nth(2, mir_res), fscan, True)
             if al_truthy(need_retry)
             else fr0
         )
-        em = (
-            xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, has_sw, cmod1)
+        emr = (
+            xa_be_a64_emit_fn_body_ex(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, fn_lbl_map, data_map, blk_lbl_map, bmap, use_cnt_m, bjoin_m, emit_ord, has_sw, cmod1, ev_p)
             if al_truthy(need_retry)
-            else em0
+            else em0r
         )
+        em = (xa_be_a64_ev_strip_em(ev_p, emr) if al_truthy(need_retry) else em0)
         safe_slot_min = (0 if al_truthy(has_fp) else (xa_be_a64_fr_tmp3(fr) if (xa_be_a64_fr_alloca_base(fr) < 0) else -1000000000))
-        ir_peep = xa_be_a64_peephole_core_sv(xa_be_a64_peep_pre(head(em)), safe_slot_min, has_sw, call_use_m, sv_m)
-        ir_tco = xa_be_a64_peep_sibling_tco(ir_peep, fr, has_fp, sv_m)
-        ir_rcs = xa_be_a64_remap_callee_saved(ir_tco, fr, clo_self_vids, has_fp, call_use_m)
-        ir_dss = xa_be_a64_dead_slot_stores(ir_rcs, fr, safe_slot_min, has_fp)
+        isr_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "isr")
+        ir_pre = (head(em) if al_truthy(isr_p) else xa_be_a64_peep_pre(head(em)))
+        ir_peep = (
+            ir_pre
+            if al_truthy(isr_p)
+            else xa_be_a64_peephole_core_sv(ir_pre, safe_slot_min, has_sw, call_use_m, sv_m)
+        )
+        ir_tco = (ir_peep if al_truthy(isr_p) else xa_be_a64_peep_sibling_tco(ir_peep, fr, has_fp, sv_m))
+        ir_rcs = (
+            ir_tco
+            if al_truthy(isr_p)
+            else xa_be_a64_remap_callee_saved(ir_tco, fr, clo_self_vids, has_fp, call_use_m)
+        )
+        ir_dss = (ir_rcs if al_truthy(isr_p) else xa_be_a64_dead_slot_stores(ir_rcs, fr, safe_slot_min, has_fp))
         ir_trim = xa_be_a64_trim_frame(ir_dss, fr)
-        ir_ccsw = xa_be_a64_cold_call_sw(ir_trim, fr, clo_self_vids, has_fp, call_use_m, tail(em))
-        sw_res = xa_be_a64_shrink_wrap(ir_ccsw, fr, noguard_p, has_fp, tail(em))
+        ir_ccsw = (
+            ir_trim
+            if al_truthy(isr_p)
+            else xa_be_a64_cold_call_sw(ir_trim, fr, clo_self_vids, has_fp, call_use_m, tail(em))
+        )
+        sw_res = (
+            cons(ir_ccsw, tail(em))
+            if al_truthy(isr_p)
+            else xa_be_a64_shrink_wrap(ir_ccsw, fr, noguard_p, has_fp, tail(em))
+        )
         ir_scm = xa_be_a64_peep_sink_cold_mov(head(sw_res))
         ir_thr = xa_be_a64_peep_thread_jmps_late(ir_scm)
         has_vol = xa_be_a64_fn_has_vol_p(blks, 0, nblks)
-        ir_pair = xa_be_a64_peep_pair_ldst_ex(xa_be_a64_peep_post(ir_thr), None, has_vol)
+        ir_post = xa_be_a64_peep_post(ir_thr)
+        ir_pair = xa_be_a64_peep_pair_ldst_ex(ir_post, None, has_vol)
         ir_relo = xa_be_a64_peep_final_reloads(ir_pair, safe_slot_min, None)
         no_tc_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn), "no-tc")
         single_ret_p = (
@@ -3137,11 +3402,15 @@ def xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast
             if al_truthy(no_tc_p)
             else None
         )
-        ir_pp = xa_be_a64_post_peep(ir_relo, call_use_m, single_ret_p)
+        ir_pp = (ir_relo if al_truthy(isr_p) else xa_be_a64_post_peep(ir_relo, call_use_m, single_ret_p))
         new_cmod = tail(sw_res)
         n_gc_slots = xa_be_a64_fr_n_tot(fr)
         tot_bytes = xa_be_a64_fr_tot_below(fr)
-        ir_list = xa_be_a64_compact_raw_frame(ir_pp, no_tc_p, noguard_p, xa_be_a64_fr_counted_p(fr), has_fp, ipra_lbl_m)
+        ir_list = (
+            ir_pp
+            if al_truthy(isr_p)
+            else xa_be_a64_compact_raw_frame(ir_pp, no_tc_p, noguard_p, xa_be_a64_fr_counted_p(fr), has_fp, ipra_lbl_m)
+        )
         min_guard = (0 if al_truthy(xa_be_a64_fr_frameless_p(fr)) else al_wrap((tot_bytes + 16)))
         chk = (
             xa_be_a64_check_ir_full(ir_list, xa_be_a64_fr_counted_p(fr), n_gc_slots, noguard_p, min_guard)
@@ -3151,7 +3420,54 @@ def xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast
         if (head(chk) is None):
             return xa_air_err(("Post-emission A64 IR check failed in " + (fname + (": " + xa_be_a64_join_errs(tail(chk))))))
         else:
-            return xa_air_ok([ir_list, new_cmod, [n_vregs, n_gc_slots, tot_bytes, xa_air_ra_res_mode(ra_res)]])
+            return xa_air_ok(
+                xa_be_a64_ev_payload(
+                    ev_p,
+                    ir_list,
+                    new_cmod,
+                    [n_vregs, n_gc_slots, tot_bytes, xa_air_ra_res_mode(ra_res)],
+                    [
+                        air_l_fn,
+                        mfn,
+                        ra_res,
+                        emit_ord,
+                        fn_lbl_map,
+                        head(emr),
+                        head(em),
+                        vmap,
+                        loc_map,
+                        blk_lbl_map,
+                        xa_be_a64_own_chain(
+                            ev_p,
+                            (
+                                tail(xa_be_a64_ev_split(head(emr), -1, -1, None, None, None, None))
+                                if al_truthy(ev_p)
+                                else None
+                            ),
+                            [
+                                head(em),
+                                ir_pre,
+                                ir_peep,
+                                ir_tco,
+                                ir_rcs,
+                                ir_dss,
+                                ir_trim,
+                                ir_ccsw,
+                                head(sw_res),
+                                ir_scm,
+                                ir_thr,
+                                ir_post,
+                                ir_pair,
+                                ir_relo,
+                                ir_pp,
+                                ir_list
+                            ]
+                        ),
+                        None,
+                        fr
+                    ]
+                )
+            )
 
 # Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target and optional `sv-m`.
 def xa_be_a64_compile_fn_with_tgt_sv(air_l_fn0, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target, sv_m):
@@ -3646,58 +3962,61 @@ def xa_be_a64_ast_sv_builtin_p(bn):
                                                                                                                                                                                                                                                                                 (
                                                                                                                                                                                                                                                                                     al_equal(bn, "bytes-find-byte") or
                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                        al_equal(bn, "str-range-to-sym") or
+                                                                                                                                                                                                                                                                                        al_equal(bn, "bytes-find-html-special") or
                                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                                            al_equal(bn, "str-range-to-str") or
+                                                                                                                                                                                                                                                                                            al_equal(bn, "str-range-to-sym") or
                                                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                                                al_equal(bn, "slice") or
+                                                                                                                                                                                                                                                                                                al_equal(bn, "str-range-to-str") or
                                                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                                                    al_equal(bn, "vec-ref") or
+                                                                                                                                                                                                                                                                                                    al_equal(bn, "slice") or
                                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                                        al_equal(bn, "vec-len") or
+                                                                                                                                                                                                                                                                                                        al_equal(bn, "vec-ref") or
                                                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                                                            al_equal(bn, "map") or
+                                                                                                                                                                                                                                                                                                            al_equal(bn, "vec-len") or
                                                                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                                                                al_equal(bn, "make-map") or
+                                                                                                                                                                                                                                                                                                                al_equal(bn, "map") or
                                                                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                                                                    al_equal(bn, "map-get") or
+                                                                                                                                                                                                                                                                                                                    al_equal(bn, "make-map") or
                                                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                                                        al_equal(bn, "map-put") or
+                                                                                                                                                                                                                                                                                                                        al_equal(bn, "map-get") or
                                                                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                                                                            al_equal(bn, "map-get-or") or
+                                                                                                                                                                                                                                                                                                                            al_equal(bn, "map-put") or
                                                                                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                                                                                al_equal(bn, "map-has") or
+                                                                                                                                                                                                                                                                                                                                al_equal(bn, "map-get-or") or
                                                                                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                                                                                    al_equal(bn, "map-del") or
+                                                                                                                                                                                                                                                                                                                                    al_equal(bn, "map-has") or
                                                                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                                                                        al_equal(bn, "map-keys") or
+                                                                                                                                                                                                                                                                                                                                        al_equal(bn, "map-del") or
                                                                                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                                                                                            al_equal(bn, "map-len") or
+                                                                                                                                                                                                                                                                                                                                            al_equal(bn, "map-keys") or
                                                                                                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                                                                                                al_equal(bn, "int") or
+                                                                                                                                                                                                                                                                                                                                                al_equal(bn, "map-len") or
                                                                                                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                                                                                                    al_equal(bn, "str") or
+                                                                                                                                                                                                                                                                                                                                                    al_equal(bn, "int") or
                                                                                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                                                                                        al_equal(bn, "sym") or
+                                                                                                                                                                                                                                                                                                                                                        al_equal(bn, "str") or
                                                                                                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                                                                                                            al_equal(bn, "format-sexp") or
+                                                                                                                                                                                                                                                                                                                                                            al_equal(bn, "sym") or
                                                                                                                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                                                                                                                al_equal(bn, "string-to-symbol") or
+                                                                                                                                                                                                                                                                                                                                                                al_equal(bn, "format-sexp") or
                                                                                                                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                                                                                                                    al_equal(bn, "symbol-to-string") or
+                                                                                                                                                                                                                                                                                                                                                                    al_equal(bn, "string-to-symbol") or
                                                                                                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                                                                                                        al_equal(bn, "string-to-number") or
+                                                                                                                                                                                                                                                                                                                                                                        al_equal(bn, "symbol-to-string") or
                                                                                                                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                                                                                                                            al_equal(bn, "number-to-string") or
+                                                                                                                                                                                                                                                                                                                                                                            al_equal(bn, "string-to-number") or
                                                                                                                                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                                                                                                                                al_equal(bn, "error") or
+                                                                                                                                                                                                                                                                                                                                                                                al_equal(bn, "number-to-string") or
                                                                                                                                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                                                                                                                                    al_equal(bn, "string-ref") or
+                                                                                                                                                                                                                                                                                                                                                                                    al_equal(bn, "error") or
                                                                                                                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                                                                                                                        al_equal(bn, "append") or
+                                                                                                                                                                                                                                                                                                                                                                                        al_equal(bn, "string-ref") or
                                                                                                                                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                                                                                                                                            al_equal(bn, "assoc") or
-                                                                                                                                                                                                                                                                                                                                                                                            (al_equal(bn, "nth") or (al_equal(bn, "elt") or al_equal(bn, "member")))
+                                                                                                                                                                                                                                                                                                                                                                                            al_equal(bn, "append") or
+                                                                                                                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                                                                                                                al_equal(bn, "assoc") or
+                                                                                                                                                                                                                                                                                                                                                                                                (al_equal(bn, "nth") or (al_equal(bn, "elt") or al_equal(bn, "member")))
+                                                                                                                                                                                                                                                                                                                                                                                            )
                                                                                                                                                                                                                                                                                                                                                                                         )
                                                                                                                                                                                                                                                                                                                                                                                     )
                                                                                                                                                                                                                                                                                                                                                                                 )

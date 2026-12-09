@@ -14,7 +14,21 @@
           sec-mixed-content-ok sec-redirect-ok
           sec-budget-check-add sec-pixel-budget-ok sec-bipc-stream-add
           sec-frame-step sec-clip-depth-step sec-embed-quota-split
-          sec-q4-clamp sec-q4-safe-add)
+          sec-q4-clamp sec-q4-safe-add
+          sec-bipc-hdr-ok sec-wasm-slice-bounds-ok sec-grid-span-clamp
+          sec-json-depth-ok sec-js-fail-budget-ok sec-alpha-channel-ok
+          sec-wasm-viewport-dim-clamp sec-strip-scroll-bounds-ok
+          sec-js-str-cap-ok sec-js-fuel-step sec-origin-lock-ok
+          sec-css-var-budget-step sec-hidpi-strip-r0 sec-jbc-scalar-dom-fuel-ok
+          sec-css-calc-clamp sec-amlv1-commit-state
+          sec-brotli-budget-ok sec-subresource-css-ok sec-subresource-img-ok
+          sec-img-dim-clamp sec-form-url-ok sec-tab-slot-ok
+          sec-zstd-budget-ok sec-aosn1-zone-ok sec-aosd1-tab-sub-ok
+          sec-audio-pcm-ok sec-pdf-page-budget-ok sec-storage-origin-ok
+          sec-wal-budget-ok sec-css-var-depth-ok
+          sec-timer-queue-ok sec-fetch-cap-ok
+          sec-media-scroll-ok sec-find-budget-ok
+          sec-webstorage-quota-ok sec-sync-replica-ok)
 
   ;; Canonical URL scheme identifiers used by verified policy checks.
   (def SCHEME-UNKNOWN () -> i64 0)
@@ -238,4 +252,655 @@
     (requires (and (<= -536870912 a) (<= a 536870911)
                    (<= -536870912 b) (<= b 536870911)))
     (ensures (and (<= -536870912 result) (<= result 536870911)))
-    (sec-q4-clamp (+ a b))))
+    (sec-q4-clamp (+ a b)))
+  ;; Wave 245 BIPC v1 header guard mirroring `bipc.aln/bipc-decode-frame` framing checks.
+  ;; Flags: 0=DATA, 1=END, 2=ABORT, 4=CREDIT_ACK. Control frames (2, 4) must be exactly 40 bytes.
+  (def sec-bipc-hdr-ok ((frame-len i64) (magic-ok i64) (version i64) (chunk-len i64) (flags i64)) -> i64
+    (requires (and (<= 0 frame-len) (<= frame-len 1000000000)
+                   (<= 0 magic-ok) (<= magic-ok 1)
+                   (<= 0 version) (<= version 255)
+                   (<= 0 chunk-len) (<= chunk-len 65535)
+                   (<= 0 flags) (<= flags 65535)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (= magic-ok 1) (= version 1)
+                           (<= 40 frame-len) (<= frame-len 4096)
+                           (= frame-len (+ 40 chunk-len)) (<= chunk-len 4056)
+                           (or (= flags 0) (= flags 1) (= flags 2) (= flags 4))))
+                  (or (= result 0) (not (or (= flags 2) (= flags 4))) (= frame-len 40))))
+    (cond
+      ((or (< frame-len 40) (> frame-len 4096)) 0)
+      ((not (= magic-ok 1)) 0)
+      ((not (= version 1)) 0)
+      ((not (= (+ 40 chunk-len) frame-len)) 0)
+      ((not (or (= flags 0) (= flags 1) (= flags 2) (= flags 4))) 0)
+      ((and (or (= flags 2) (= flags 4)) (not (= chunk-len 0))) 0)
+      (t 1)))
+
+  ;; Overflow-safe Wasm32 linear-memory slice guard mirroring `wasm_plugin.aln/slice-bounds-ok?`.
+  ;; Uses subtraction against mem-bytes so in-off + in-len and out-off + out-cap never wrap.
+  (def sec-wasm-slice-bounds-ok ((in-off i64) (in-len i64) (out-off i64) (out-cap i64) (mem-bytes i64)) -> i64
+    (requires (and (<= -1125899906842623 in-off) (<= in-off 1125899906842623)
+                   (<= -1125899906842623 in-len) (<= in-len 1125899906842623)
+                   (<= -1125899906842623 out-off) (<= out-off 1125899906842623)
+                   (<= -1125899906842623 out-cap) (<= out-cap 1125899906842623)
+                   (<= 0 mem-bytes) (<= mem-bytes 4294967296)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 0 in-off) (<= 0 in-len) (<= in-len 65536)
+                           (<= 0 out-off) (<= 0 out-cap) (<= out-cap 262144)
+                           (<= (+ in-off in-len) mem-bytes)
+                           (<= (+ out-off out-cap) mem-bytes)))))
+    (cond
+      ((or (< in-off 0) (< in-len 0) (> in-len 65536)) 0)
+      ((or (< out-off 0) (< out-cap 0) (> out-cap 262144)) 0)
+      ((or (> in-off mem-bytes) (> in-len (- mem-bytes in-off))) 0)
+      ((or (> out-off mem-bytes) (> out-cap (- mem-bytes out-off))) 0)
+      (t 1)))
+
+  ;; 2D CSS Grid column span clamp: any authored span lands in [1, cols]; in-range spans are kept.
+  (def sec-grid-span-clamp ((span i64) (cols i64)) -> i64
+    (requires (and (<= -1000000000 span) (<= span 1000000000)
+                   (<= 1 cols) (<= cols 1000)))
+    (ensures (and (<= 1 result) (<= result cols)
+                  (or (not (and (<= 1 span) (<= span cols))) (= result span))
+                  (or (<= 1 span) (= result 1))
+                  (or (<= span cols) (= result cols))))
+    (cond
+      ((< span 1) 1)
+      ((> span cols) cols)
+      (t span)))
+
+  ;; Bounded JSON.parse admission guard: nesting depth in [0, 16] and input size in [0, 65536] bytes.
+  (def sec-json-depth-ok ((depth i64) (size i64)) -> i64
+    (requires (and (<= -1000000000 depth) (<= depth 1000000000)
+                   (<= -1000000000 size) (<= size 1000000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0) (and (<= 0 depth) (<= depth 16) (<= 0 size) (<= size 65536)))
+                  (or (= result 1) (< depth 0) (> depth 16) (< size 0) (> size 65536))))
+    (if (and (<= 0 depth) (<= depth 16) (<= 0 size) (<= size 65536)) 1 0))
+
+  ;; Forgiving JS failure budget: execution may continue only while 0 <= fails < 64, so the
+  ;; decreasing measure (64 - fails) bounds every forgiving run-stmts loop.
+  (def sec-js-fail-budget-ok ((fails i64)) -> i64
+    (requires (and (<= -1000000000 fails) (<= fails 1000000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0) (and (<= 0 fails) (< fails 64) (<= (+ fails 1) 64)))
+                  (or (= result 1) (< fails 0) (>= fails 64))))
+    (if (and (<= 0 fails) (< fails 64)) 1 0))
+
+  ;; Rounded shift-blend one channel mirroring `paint_fx.aln/blend-px-fast!`: a <= 0 keeps dst,
+  ;; a >= 255 writes src, else (src * a + dst * (255 - a) + 128) / 256. The [0, 255] guard is a proven
+  ;; no-op (`alpha_blend_channel_bounds` in verify_sec_theorems.lean) kept for the linear Lean extractor.
+  (def sec-alpha-channel-ok ((src i64) (dst i64) (a i64)) -> i64
+    (requires (and (<= 0 src) (<= src 255)
+                   (<= 0 dst) (<= dst 255)
+                   (<= 0 a) (<= a 255)))
+    (ensures (and (<= 0 result) (<= result 255)
+                  (or (not (= a 0)) (= result dst))
+                  (or (not (= a 255)) (= result src))))
+    (cond
+      ((<= a 0) dst)
+      ((>= a 255) src)
+      (t
+       (let ((v (/ (+ (+ (* src a) (* dst (- 255 a))) 128) 256)))
+         (cond
+           ((< v 0) 0)
+           ((> v 255) 255)
+           (t v))))))
+
+  ;; Wasm32 viewport and DPR physical-pixel clamp: clamps CSS dimension into [lo, hi] and Q4 DPR
+  ;; into [16, 48], then scales and clamps the physical dimension into [1, 4096].
+  (def sec-wasm-viewport-dim-clamp ((dim i64) (lo i64) (hi i64) (dpr-q4 i64)) -> i64
+    (requires (and (<= 1 lo) (<= lo hi) (<= hi 4096)
+                   (<= -1000000000 dim) (<= dim 1000000000)
+                   (<= -1000000000 dpr-q4) (<= dpr-q4 1000000000)))
+    (ensures (and (<= 1 result) (<= result 4096)))
+    (let* ((d (cond ((< dim lo) lo) ((> dim hi) hi) (t dim)))
+           (q (cond ((< dpr-q4 16) 16) ((> dpr-q4 48) 48) (t dpr-q4)))
+           (px (/ (* d q) 16)))
+      (cond
+        ((< px 1) 1)
+        ((> px 4096) 4096)
+        (t px))))
+
+  ;; Strip-scroll blit bounds guard: verifies 0 <= dy < h and exposed strip [strip-y, strip-y + strip-h)
+  ;; lies strictly within [0, h] with exact strip height dy.
+  (def sec-strip-scroll-bounds-ok ((w i64) (h i64) (dy i64) (strip-y i64) (strip-h i64)) -> i64
+    (requires (and (<= 1 w) (<= w 4096)
+                   (<= 1 h) (<= h 4096)
+                   (<= -1000000 dy) (<= dy 1000000)
+                   (<= -1000000 strip-y) (<= strip-y 1000000)
+                   (<= -1000000 strip-h) (<= strip-h 1000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 0 dy) (< dy h)
+                           (<= 0 strip-y) (<= 0 strip-h)
+                           (= strip-h dy)
+                           (<= (+ strip-y strip-h) h)))))
+    (if (and (<= 0 dy) (< dy h)
+             (<= 0 strip-y) (<= 0 strip-h)
+             (= strip-h dy)
+             (<= (+ strip-y strip-h) h))
+      1
+      0))
+
+  ;; Overflow-safe JS string repeat/output cap guard (max-len <= 65536).
+  ;; Empty string or repeat(0) short-circuits in O(1); non-empty repeats check rep-cnt <= max-len / base-len.
+  (def sec-js-str-cap-ok ((base-len i64) (rep-cnt i64) (max-len i64)) -> i64
+    (requires (and (<= 0 base-len) (<= base-len 65536)
+                   (<= -1000000000 rep-cnt) (<= rep-cnt 1000000000)
+                   (<= 1 max-len) (<= max-len 65536)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (not (< rep-cnt 0)) (= result 0))
+                  (or (= result 0)
+                      (= base-len 0)
+                      (= rep-cnt 0)
+                      (and (<= 1 base-len) (<= 1 rep-cnt) (<= rep-cnt (/ max-len base-len))))))
+    (cond
+      ((< rep-cnt 0) 0)
+      ((or (= base-len 0) (= rep-cnt 0)) 1)
+      ((<= rep-cnt (/ max-len base-len)) 1)
+      (t 0)))
+
+  ;; Monotonic JS fuel step: deducts positive cost from remaining fuel or returns -1 on exhaustion.
+  (def sec-js-fuel-step ((fuel i64) (cost i64)) -> i64
+    (requires (and (<= 0 fuel) (<= fuel 100000000)
+                   (<= 1 cost) (<= cost 65536)))
+    (ensures (or (and (= result -1) (< fuel cost))
+                 (and (<= 0 result) (< result fuel) (= result (- fuel cost)))))
+    (if (< fuel cost) -1 (- fuel cost)))
+
+  ;; Exact-match origin lock and HTTP-downgrade allowlist guard.
+  ;; Permits HTTPS on exact host or verified wikipedia-rest transport, and HTTP only on exact allowlisted hosts.
+  (def sec-origin-lock-ok ((scheme i64) (host-exact i64) (via-wiki-rest i64) (allow-http-host i64)) -> i64
+    (requires (and (<= 0 scheme) (<= scheme 4)
+                   (<= 0 host-exact) (<= host-exact 1)
+                   (<= 0 via-wiki-rest) (<= via-wiki-rest 1)
+                   (<= 0 allow-http-host) (<= allow-http-host 1)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (not (= scheme 0)) (= result 0))
+                  (or (not (and (= scheme 2) (= allow-http-host 0))) (= result 0))
+                  (or (not (and (= scheme 2) (= host-exact 0))) (= result 0))))
+    (cond
+      ((and (= scheme 1) (or (= host-exact 1) (= via-wiki-rest 1))) 1)
+      ((and (= scheme 2) (= host-exact 1) (= allow-http-host 1)) 1)
+      (t 0)))
+
+  ;; CSS var() shared substitution budget step: strictly decreases remaining budget [0, 32]
+  ;; by 1 on each substitution, or returns -1 when exhausted (bounds k^8 expansion bombs to <= 32).
+  (def sec-css-var-budget-step ((rem i64)) -> i64
+    (requires (and (<= 0 rem) (<= rem 32)))
+    (ensures (or (and (= result -1) (= rem 0))
+                 (and (<= 0 result) (< result rem) (= result (- rem 1)))))
+    (if (<= rem 0) -1 (- rem 1)))
+
+  ;; u-aligned downward strip-scroll repaint start row: given 0 < dr < ph and unit u in [1, 48],
+  ;; computes r0 = ((ph - dr) / u) * u, keeping repaint range [r0, ph) strictly inside [0, ph].
+  (def sec-hidpi-strip-r0 ((ph i64) (dr i64) (u i64)) -> i64
+    (requires (and (<= 1 ph) (<= ph 4096)
+                   (<= 1 dr) (< dr ph)
+                   (<= 1 u) (<= u 48)))
+    (ensures (and (<= 0 result) (<= result (- ph dr)) (<= result ph)))
+    (let* ((e (- ph dr))
+           (r0 (* (/ e u) u)))
+      (cond
+        ((< r0 0) 0)
+        ((> r0 e) e)
+        (t r0))))
+
+  ;; JBC try-scalar-dom fuel equivalence guard: deducts 4*k + 7 ticks for k >= 0 loop iterations,
+  ;; requiring strictly positive remaining fuel (>= 1) to match generic VM HALT fuel > 0 check.
+  (def sec-jbc-scalar-dom-fuel-ok ((rem i64) (k i64)) -> i64
+    (requires (and (<= 0 rem) (<= rem 100000000)
+                   (<= 0 k) (<= k 1000000)))
+    (ensures (or (and (= result -1) (<= rem (+ (* 4 k) 7)))
+                 (and (<= 1 result) (= result (- rem (+ (* 4 k) 7))) (< result rem))))
+    (let ((used (+ (* 4 k) 7)))
+      (if (<= rem used) -1 (- rem used))))
+
+  ;; CSS calc(a +/- b) pixel clamp into [-1048576, 1048576] so Q4 scaling (* 16) never overflows.
+  (def sec-css-calc-clamp ((val i64)) -> i64
+    (requires (and (<= -1000000000 val) (<= val 1000000000)))
+    (ensures (and (<= -1048576 result) (<= result 1048576)
+                  (<= -16777216 (* result 16)) (<= (* result 16) 16777216)))
+    (cond
+      ((< val -1048576) -1048576)
+      ((> val 1048576) 1048576)
+      (t val)))
+
+  ;; AMLV1 transactional commit/rollback selector: any non-zero error status preserves state-before.
+  (def sec-amlv1-commit-state ((state-before i64) (state-after i64) (status i64)) -> i64
+    (requires (and (<= -1000000000 state-before) (<= state-before 1000000000)
+                   (<= -1000000000 state-after) (<= state-after 1000000000)
+                   (<= -1000 status) (<= status 1000)))
+    (ensures (and (or (= status 0) (= result state-before))
+                  (or (not (= status 0)) (= result state-after))))
+    (if (= status 0) state-after state-before))
+
+  ;; Brotli decompression bomb, ratio, and window-size guard (<= 4 MiB window, max(256 KiB, 20x) ratio).
+  (def sec-brotli-budget-ok ((raw-len i64) (out-len i64) (max-out i64) (win-bits i64)) -> i64
+    (requires (and (<= -100000000 raw-len) (<= raw-len 100000000)
+                   (<= -100000000 out-len) (<= out-len 100000000)
+                   (<= 0 max-out) (<= max-out 67108864)
+                   (<= -1000 win-bits) (<= win-bits 1000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 0 raw-len) (<= 0 out-len) (<= 0 win-bits)
+                           (<= out-len max-out)
+                           (<= win-bits 22)
+                           (or (<= out-len 262144) (<= out-len (* raw-len 20)))))))
+    (let ((cap (if (> (* raw-len 20) 262144) (* raw-len 20) 262144)))
+      (if (and (<= 0 raw-len) (<= 0 out-len) (<= 0 win-bits)
+               (<= out-len max-out)
+               (<= out-len cap)
+               (<= win-bits 22))
+        1
+        0)))
+
+  ;; External CSS subresource budget guard: max 8 stylesheets (< 8 before add) and <= 512 KiB total.
+  (def sec-subresource-css-ok ((count i64) (total-bytes i64) (add-bytes i64)) -> i64
+    (requires (and (<= -1000000 count) (<= count 1000000)
+                   (<= -100000000 total-bytes) (<= total-bytes 100000000)
+                   (<= -100000000 add-bytes) (<= add-bytes 100000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 0 count) (< count 8)
+                           (<= 0 total-bytes) (<= 0 add-bytes)
+                           (<= (+ total-bytes add-bytes) 524288)))
+                  (or (= result 1)
+                      (< count 0) (>= count 8)
+                      (< total-bytes 0) (< add-bytes 0)
+                      (> (+ total-bytes add-bytes) 524288))))
+    (if (and (<= 0 count) (< count 8)
+             (<= 0 total-bytes) (<= 0 add-bytes)
+             (<= total-bytes 524288)
+             (<= add-bytes (- 524288 total-bytes)))
+      1
+      0))
+
+  ;; External/decoded image subresource budget guard: max 24 images (< 24 before add) and <= 4M px (16 MiB RGBA).
+  (def sec-subresource-img-ok ((count i64) (total-px i64) (add-px i64)) -> i64
+    (requires (and (<= -1000000 count) (<= count 1000000)
+                   (<= -100000000 total-px) (<= total-px 100000000)
+                   (<= -100000000 add-px) (<= add-px 100000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 0 count) (< count 24)
+                           (<= 0 total-px) (<= 0 add-px)
+                           (<= (+ total-px add-px) 4194304)
+                           (<= (* (+ total-px add-px) 4) 16777216)))
+                  (or (= result 1)
+                      (< count 0) (>= count 24)
+                      (< total-px 0) (< add-px 0)
+                      (> (+ total-px add-px) 4194304))))
+    (if (and (<= 0 count) (< count 24)
+             (<= 0 total-px) (<= 0 add-px)
+             (<= total-px 4194304)
+             (<= add-px (- 4194304 total-px)))
+      1
+      0))
+
+  ;; Image dimension and decoded RGBA allocation guard: 1 <= w,h <= max-dim <= 4096 and w*h <= 4M px (<= 16 MiB RGBA).
+  (def sec-img-dim-clamp ((w i64) (h i64) (max-dim i64)) -> i64
+    (requires (and (<= -1000000000 w) (<= w 1000000000)
+                   (<= -1000000000 h) (<= h 1000000000)
+                   (<= -1000000000 max-dim) (<= max-dim 1000000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 1 w) (<= w max-dim)
+                           (<= 1 h) (<= h max-dim)
+                           (<= max-dim 4096)
+                           (<= (* w h) 4194304)
+                           (<= (* (* w h) 4) 16777216)))))
+    (cond
+      ((or (< max-dim 1) (> max-dim 4096)) 0)
+      ((or (< w 1) (> w max-dim) (< h 1) (> h max-dim)) 0)
+      ((<= (* w h) 4194304) 1)
+      (t 0)))
+
+  ;; Form submission URL scheme-lock and length guard: permits only HTTP(2)/HTTPS(1) and 1 <= len <= 4096.
+  ;; Blocks javascript:/file:/data:/aml: scheme escalation on form submission.
+  (def sec-form-url-ok ((scheme-code i64) (url-len i64)) -> i64
+    (requires (and (<= -1000 scheme-code) (<= scheme-code 1000)
+                   (<= -1000000000 url-len) (<= url-len 1000000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (or (= scheme-code 1) (= scheme-code 2))
+                           (<= 1 url-len) (<= url-len 4096)))
+                  (or (not (= scheme-code 0)) (= result 0))
+                  (or (not (= scheme-code 3)) (= result 0))
+                  (or (not (= scheme-code 4)) (= result 0))))
+    (if (and (or (= scheme-code 1) (= scheme-code 2))
+             (<= 1 url-len) (<= url-len 4096))
+      1
+      0))
+
+  ;; Multi-tab slot bounds guard: 1 <= tab-count <= 16 and 0 <= slot < tab-count.
+  (def sec-tab-slot-ok ((tab-count i64) (slot i64)) -> i64
+    (requires (and (<= -1000000 tab-count) (<= tab-count 1000000)
+                   (<= -1000000 slot) (<= slot 1000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 1 tab-count) (<= tab-count 16)
+                           (<= 0 slot) (< slot tab-count) (< slot 16)))
+                  (or (= result 1)
+                      (< tab-count 1) (> tab-count 16)
+                      (< slot 0) (>= slot tab-count))))
+    (if (and (<= 1 tab-count) (<= tab-count 16)
+             (<= 0 slot) (< slot tab-count))
+      1
+      0))
+
+  ;; Zstd decompression bomb, window (<= 8 MiB), sequence (<= 2M), and max(256 KiB, 20x) ratio guard.
+  (def sec-zstd-budget-ok ((raw-len i64) (out-len i64) (win-bytes i64) (seq-cnt i64)) -> i64
+    (requires (and (<= -100000000 raw-len) (<= raw-len 100000000)
+                   (<= -100000000 out-len) (<= out-len 100000000)
+                   (<= -100000000 win-bytes) (<= win-bytes 100000000)
+                   (<= -100000000 seq-cnt) (<= seq-cnt 100000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 0 raw-len) (<= 0 out-len) (<= out-len 67108864)
+                           (<= 0 win-bytes) (<= win-bytes 8388608)
+                           (<= 0 seq-cnt) (<= seq-cnt 2000000)
+                           (or (<= out-len 262144) (<= out-len (* raw-len 20)))))))
+    (let ((cap (if (> (* raw-len 20) 262144) (* raw-len 20) 262144)))
+      (if (and (<= 0 raw-len) (<= 0 out-len) (<= out-len 67108864)
+               (<= out-len cap)
+               (<= 0 win-bytes) (<= win-bytes 8388608)
+               (<= 0 seq-cnt) (<= seq-cnt 2000000))
+        1
+        0)))
+
+  ;; AOSN1 network zone SSRF and cloud-metadata confinement guard (0=public, 1=lan, 2=loopback, >=3=denied).
+  (def sec-aosn1-zone-ok ((zone i64) (allow-lan i64) (is-loopback i64) (is-meta i64)) -> i64
+    (requires (and (<= -1000 zone) (<= zone 1000)
+                   (<= 0 allow-lan) (<= allow-lan 1)
+                   (<= 0 is-loopback) (<= is-loopback 1)
+                   (<= 0 is-meta) (<= is-meta 1)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (not (= is-meta 1)) (= result 0))
+                  (or (= result 0)
+                      (and (= is-meta 0) (<= 0 zone) (<= zone 2)
+                           (or (= zone 0)
+                               (and (= zone 1) (= allow-lan 1))
+                               (and (= zone 2) (= is-loopback 1)))))))
+    (if (and (= is-meta 0) (<= 0 zone)
+             (or (= zone 0)
+                 (and (= zone 1) (= allow-lan 1))
+                 (and (= zone 2) (= is-loopback 1))))
+      1
+      0))
+
+  ;; AOSD1 tab sub-surface confinement guard: requires KIND-SUB(1), c_in_mask==0, holder in {3,4}, not quarantined.
+  (def sec-aosd1-tab-sub-ok ((kind i64) (in-mask i64) (holder i64) (quarantined i64)) -> i64
+    (requires (and (<= -1000 kind) (<= kind 1000)
+                   (<= -1000000 in-mask) (<= in-mask 1000000)
+                   (<= -1000 holder) (<= holder 1000)
+                   (<= 0 quarantined) (<= quarantined 1)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (= kind 1) (= in-mask 0)
+                           (or (= holder 3) (= holder 4))
+                           (= quarantined 0)))
+                  (or (= result 1)
+                      (not (= kind 1)) (not (= in-mask 0))
+                      (and (not (= holder 3)) (not (= holder 4)))
+                      (not (= quarantined 0)))))
+    (if (and (= kind 1) (= in-mask 0)
+             (or (= holder 3) (= holder 4))
+             (= quarantined 0))
+      1
+      0))
+
+  ;; Audio PCM decoder bounds guard: 8k..96k Hz, 1..2 channels, 0 <= frames <= max-frames <= 4,800,000.
+  (def sec-audio-pcm-ok ((rate i64) (channels i64) (frames i64) (max-frames i64)) -> i64
+    (requires (and (<= -1000000 rate) (<= rate 1000000)
+                   (<= -1000 channels) (<= channels 1000)
+                   (<= -100000000 frames) (<= frames 100000000)
+                   (<= -100000000 max-frames) (<= max-frames 100000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 8000 rate) (<= rate 96000)
+                           (<= 1 channels) (<= channels 2)
+                           (<= 0 max-frames) (<= max-frames 4800000)
+                           (<= 0 frames) (<= frames max-frames)
+                           (<= frames 4800000)))))
+    (if (and (<= 8000 rate) (<= rate 96000)
+             (<= 1 channels) (<= channels 2)
+             (<= 0 max-frames) (<= max-frames 4800000)
+             (<= 0 frames) (<= frames max-frames))
+      1
+      0))
+
+  ;; PDF page and byte budget guard: 1 <= pages <= max-pages <= 32 and 0 <= bytes <= max-bytes <= 4 MiB.
+  (def sec-pdf-page-budget-ok ((pages i64) (bytes i64) (max-pages i64) (max-bytes i64)) -> i64
+    (requires (and (<= -1000000 pages) (<= pages 1000000)
+                   (<= -100000000 bytes) (<= bytes 100000000)
+                   (<= -1000000 max-pages) (<= max-pages 1000000)
+                   (<= -100000000 max-bytes) (<= max-bytes 100000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 1 max-pages) (<= max-pages 32)
+                           (<= 1 pages) (<= pages max-pages) (<= pages 32)
+                           (<= 1 max-bytes) (<= max-bytes 4194304)
+                           (<= 0 bytes) (<= bytes max-bytes) (<= bytes 4194304)))))
+    (if (and (<= 1 max-pages) (<= max-pages 32)
+             (<= 1 pages) (<= pages max-pages)
+             (<= 1 max-bytes) (<= max-bytes 4194304)
+             (<= 0 bytes) (<= bytes max-bytes))
+      1
+      0))
+
+  ;; Origin-isolated localStorage write quota guard: same-origin==1, <64 keys, <=4 KiB value, <=64 KiB total.
+  (def sec-storage-origin-ok ((same-origin i64) (cur-keys i64) (cur-bytes i64) (add-bytes i64)) -> i64
+    (requires (and (<= 0 same-origin) (<= same-origin 1)
+                   (<= -1000000 cur-keys) (<= cur-keys 1000000)
+                   (<= -100000000 cur-bytes) (<= cur-bytes 100000000)
+                   (<= -100000000 add-bytes) (<= add-bytes 100000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (not (= same-origin 0)) (= result 0))
+                  (or (= result 0)
+                      (and (= same-origin 1)
+                           (<= 0 cur-keys) (< cur-keys 64)
+                           (<= 0 cur-bytes) (<= 0 add-bytes) (<= add-bytes 4096)
+                           (<= (+ cur-bytes add-bytes) 65536)))
+                  (or (= result 1)
+                      (not (= same-origin 1))
+                      (< cur-keys 0) (>= cur-keys 64)
+                      (< cur-bytes 0) (< add-bytes 0) (> add-bytes 4096)
+                      (> (+ cur-bytes add-bytes) 65536))))
+    (if (and (= same-origin 1)
+             (<= 0 cur-keys) (< cur-keys 64)
+             (<= 0 cur-bytes) (<= cur-bytes 65536)
+             (<= 0 add-bytes) (<= add-bytes 4096)
+             (<= add-bytes (- 65536 cur-bytes)))
+      1
+      0))
+
+  ;; ADML v1 WAL hard budget guard: 0 <= wal-bytes <= max-wal <= 2 MiB and 0 <= frame-cnt <= max-frames <= 4096.
+  (def sec-wal-budget-ok ((wal-bytes i64) (frame-cnt i64) (max-wal i64) (max-frames i64)) -> i64
+    (requires (and (<= -100000000 wal-bytes) (<= wal-bytes 100000000)
+                   (<= -1000000 frame-cnt) (<= frame-cnt 1000000)
+                   (<= -100000000 max-wal) (<= max-wal 100000000)
+                   (<= -1000000 max-frames) (<= max-frames 1000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 0 max-wal) (<= max-wal 2097152)
+                           (<= 0 wal-bytes) (<= wal-bytes max-wal) (<= wal-bytes 2097152)
+                           (<= 0 max-frames) (<= max-frames 4096)
+                           (<= 0 frame-cnt) (<= frame-cnt max-frames) (<= frame-cnt 4096)))
+                  (or (= result 1)
+                      (< wal-bytes 0) (> wal-bytes max-wal) (< max-wal 0) (> max-wal 2097152)
+                      (< frame-cnt 0) (> frame-cnt max-frames) (< max-frames 0) (> max-frames 4096))))
+    (if (and (<= 0 max-wal) (<= max-wal 2097152)
+             (<= 0 wal-bytes) (<= wal-bytes max-wal)
+             (<= 0 max-frames) (<= max-frames 4096)
+             (<= 0 frame-cnt) (<= frame-cnt max-frames))
+      1
+      0))
+
+  ;; CSS var() cycle and recursion termination guard: visited-hit == 0 and 0 <= depth <= max-depth <= 16.
+  (def sec-css-var-depth-ok ((depth i64) (max-depth i64) (visited-hit i64)) -> i64
+    (requires (and (<= -1000000 depth) (<= depth 1000000)
+                   (<= -1000000 max-depth) (<= max-depth 1000000)
+                   (<= 0 visited-hit) (<= visited-hit 1)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (not (= visited-hit 1)) (= result 0))
+                  (or (= result 0)
+                      (and (= visited-hit 0)
+                           (<= 0 max-depth) (<= max-depth 16)
+                           (<= 0 depth) (<= depth max-depth) (<= depth 16)))
+                  (or (= result 1)
+                      (not (= visited-hit 0))
+                      (< depth 0) (> depth max-depth) (< max-depth 0) (> max-depth 16))))
+    (if (and (= visited-hit 0)
+             (<= 0 max-depth) (<= max-depth 16)
+             (<= 0 depth) (<= depth max-depth))
+      1
+      0))
+
+  ;; Bounded JS setTimeout timer queue guard: 0 <= pending < max-pending <= 32, 0 <= delay-ms <= 60000, fuel-left > 0.
+  (def sec-timer-queue-ok ((pending i64) (max-pending i64) (delay-ms i64) (fuel-left i64)) -> i64
+    (requires (and (<= -1000000 pending) (<= pending 1000000)
+                   (<= -1000000 max-pending) (<= max-pending 1000000)
+                   (<= -100000000 delay-ms) (<= delay-ms 100000000)
+                   (<= -100000000 fuel-left) (<= fuel-left 100000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 1 max-pending) (<= max-pending 32)
+                           (<= 0 pending) (< pending max-pending) (< pending 32)
+                           (<= 0 delay-ms) (<= delay-ms 60000)
+                           (> fuel-left 0)))
+                  (or (= result 1)
+                      (< pending 0) (>= pending max-pending) (> max-pending 32)
+                      (< delay-ms 0) (> delay-ms 60000) (<= fuel-left 0))))
+    (if (and (<= 1 max-pending) (<= max-pending 32)
+             (<= 0 pending) (< pending max-pending)
+             (<= 0 delay-ms) (<= delay-ms 60000)
+             (> fuel-left 0))
+      1
+      0))
+
+  ;; Read-only sandboxed fetch() confinement guard: HTTPS(1), public IP zone(1), GET(1), and CORS-approved(1).
+  (def sec-fetch-cap-ok ((scheme i64) (zone i64) (method-is-get i64) (cors-ok i64)) -> i64
+    (requires (and (<= -1000 scheme) (<= scheme 1000)
+                   (<= -1000 zone) (<= zone 1000)
+                   (<= 0 method-is-get) (<= method-is-get 1)
+                   (<= 0 cors-ok) (<= cors-ok 1)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (= scheme 1) (= zone 1) (= method-is-get 1) (= cors-ok 1)))
+                  (or (= result 1)
+                      (not (= scheme 1)) (not (= zone 1))
+                      (not (= method-is-get 1)) (not (= cors-ok 1)))))
+    (if (and (= scheme 1) (= zone 1) (= method-is-get 1) (= cors-ok 1))
+      1
+      0))
+
+  ;; Viewport and inner overflow:scroll bounds guard: vw,vh in 1..8192 and 0 <= scroll <= max <= 65536.
+  (def sec-media-scroll-ok ((vw i64) (vh i64) (scroll-x i64) (scroll-y i64) (max-x i64) (max-y i64)) -> i64
+    (requires (and (<= -1000000 vw) (<= vw 1000000)
+                   (<= -1000000 vh) (<= vh 1000000)
+                   (<= -1000000 scroll-x) (<= scroll-x 1000000)
+                   (<= -1000000 scroll-y) (<= scroll-y 1000000)
+                   (<= -1000000 max-x) (<= max-x 1000000)
+                   (<= -1000000 max-y) (<= max-y 1000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 1 vw) (<= vw 8192)
+                           (<= 1 vh) (<= vh 8192)
+                           (<= 0 max-x) (<= max-x 65536)
+                           (<= 0 max-y) (<= max-y 65536)
+                           (<= 0 scroll-x) (<= scroll-x max-x) (<= scroll-x 65536)
+                           (<= 0 scroll-y) (<= scroll-y max-y) (<= scroll-y 65536)))
+                  (or (= result 1)
+                      (< vw 1) (> vw 8192) (< vh 1) (> vh 8192)
+                      (< max-x 0) (> max-x 65536) (< max-y 0) (> max-y 65536)
+                      (< scroll-x 0) (> scroll-x max-x)
+                      (< scroll-y 0) (> scroll-y max-y))))
+    (if (and (<= 1 vw) (<= vw 8192)
+             (<= 1 vh) (<= vh 8192)
+             (<= 0 max-x) (<= max-x 65536)
+             (<= 0 max-y) (<= max-y 65536)
+             (<= 0 scroll-x) (<= scroll-x max-x)
+             (<= 0 scroll-y) (<= scroll-y max-y))
+      1
+      0))
+
+  ;; Find-in-Page anti-DoS budget guard: query 1..256 B, matches 0..256, scanned boxes 0..8192.
+  (def sec-find-budget-ok ((qlen i64) (matches i64) (scanned i64)) -> i64
+    (requires (and (<= -1000000 qlen) (<= qlen 1000000)
+                   (<= -1000000 matches) (<= matches 1000000)
+                   (<= -1000000 scanned) (<= scanned 1000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 1 qlen) (<= qlen 256)
+                           (<= 0 matches) (<= matches 256)
+                           (<= 0 scanned) (<= scanned 8192)))
+                  (or (= result 1)
+                      (< qlen 1) (> qlen 256)
+                      (< matches 0) (> matches 256)
+                      (< scanned 0) (> scanned 8192))))
+    (if (and (<= 1 qlen) (<= qlen 256)
+             (<= 0 matches) (<= matches 256)
+             (<= 0 scanned) (<= scanned 8192))
+      1
+      0))
+
+  ;; WebStorage hard origin quota and private-mode non-persistence guard: <=128 keys, <=256 KiB total, <=256 B key, <=16 KiB val.
+  (def sec-webstorage-quota-ok ((keys i64) (bytes i64) (key-len i64) (val-len i64) (is-private i64)) -> i64
+    (requires (and (<= -1000000 keys) (<= keys 1000000)
+                   (<= -100000000 bytes) (<= bytes 100000000)
+                   (<= -1000000 key-len) (<= key-len 1000000)
+                   (<= -1000000 val-len) (<= val-len 1000000)
+                   (<= 0 is-private) (<= is-private 1)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (not (= is-private 1)) (= result 0))
+                  (or (= result 0)
+                      (and (= is-private 0)
+                           (<= 0 keys) (<= keys 128)
+                           (<= 0 bytes) (<= bytes 262144)
+                           (<= 0 key-len) (<= key-len 256)
+                           (<= 0 val-len) (<= val-len 16384)
+                           (<= (+ bytes (+ key-len val-len)) 262144)))
+                  (or (= result 1)
+                      (not (= is-private 0))
+                      (< keys 0) (> keys 128)
+                      (< bytes 0) (> bytes 262144)
+                      (< key-len 0) (> key-len 256)
+                      (< val-len 0) (> val-len 16384)
+                      (> (+ bytes (+ key-len val-len)) 262144))))
+    (if (and (= is-private 0)
+             (<= 0 keys) (<= keys 128)
+             (<= 0 bytes) (<= bytes 262144)
+             (<= 0 key-len) (<= key-len 256)
+             (<= 0 val-len) (<= val-len 16384)
+             (<= (+ key-len val-len) (- 262144 bytes)))
+      1
+      0))
+
+  ;; Bookmark Merkle replica sync guard: confirmed==1, peers <= 4, rows <= 4096, msg-bytes <= 256 KiB.
+  (def sec-sync-replica-ok ((peers i64) (rows i64) (msg-bytes i64) (is-confirmed i64)) -> i64
+    (requires (and (<= -1000000 peers) (<= peers 1000000)
+                   (<= -1000000 rows) (<= rows 1000000)
+                   (<= -100000000 msg-bytes) (<= msg-bytes 100000000)
+                   (<= 0 is-confirmed) (<= is-confirmed 1)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (not (= is-confirmed 0)) (= result 0))
+                  (or (= result 0)
+                      (and (= is-confirmed 1)
+                           (<= 0 peers) (<= peers 4)
+                           (<= 0 rows) (<= rows 4096)
+                           (<= 0 msg-bytes) (<= msg-bytes 262144)))
+                  (or (= result 1)
+                      (not (= is-confirmed 1))
+                      (< peers 0) (> peers 4)
+                      (< rows 0) (> rows 4096)
+                      (< msg-bytes 0) (> msg-bytes 262144))))
+    (if (and (= is-confirmed 1)
+             (<= 0 peers) (<= peers 4)
+             (<= 0 rows) (<= rows 4096)
+             (<= 0 msg-bytes) (<= msg-bytes 262144))
+      1
+      0)))

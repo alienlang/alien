@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 90 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 91 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -62,195 +62,6 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
   return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
-
-/** Lower single- or multi-value call return reception across FPR and GPR/TC lanes, skipping unused MV lanes. */
-export function xaBeA64EmitRecvResultsEx(dsts: unknown, locMap: unknown, vmap: unknown, fr: unknown, useCntM: unknown, st: unknown): unknown {
-  if ((dsts === null)) {
-    return st;
-  } else {
-    const sp = xaBeA64SplitRecvDstsEx(dsts, locMap, vmap, fr, useCntM, 0n, null, null, null, null);
-    const gprRa = nth(0n, sp);
-    const gprXl = nth(1n, sp);
-    const gprLive = nth(2n, sp);
-    const fpPairs = nth(3n, sp);
-    const fpMovs = xaBeA64ResolveParcopyFast(fpPairs);
-    const st1 = (
-      (pairp(fpMovs) && al_eq(head(fpMovs), sym("err")))
-        ? (() => { throw new Error(("A64 recv FP parcopy error: " + nth(1n, fpMovs))); })()
-        : xaBeA64EmitParcopyMovs(fpMovs, fr, st)
-    );
-    const ng = xaListLen(gprXl);
-    if ((ng === 0n)) {
-      return st1;
-    } else if ((ng === 1n)) {
-      if (al_truthy(head(gprLive))) {
-        return xaBeA64StoreGpr(head(gprXl), 0n, st1);
-      } else {
-        return st1;
-      }
-    } else {
-      return xaBeA64EmitMvGprRecvCore(gprRa, gprXl, gprLive, fr, null, st1);
-    }
-  }
-}
-
-/** Lower single- or multi-value call return reception across both FPR and GPR/TC return lanes. */
-export function xaBeA64EmitRecvResults(dsts: unknown, locMap: unknown, vmap: unknown, fr: unknown, st: unknown): unknown {
-  return xaBeA64EmitRecvResultsEx(dsts, locMap, vmap, fr, null, st);
-}
-
-/** Compute the base pointer to GC-staged argv slots (or 0 when `argc == 0`) into `reg`. */
-export function xaBeA64EmitArgvPtr(reg: unknown, argc: unknown, fr: unknown, st: unknown): unknown {
-  if ((argc === 0n)) {
-    return xaBeA64Emit([sym("movz"), reg, 0n, 0n], st);
-  } else {
-    return xaBeA64EmitAddOff(reg, 29n, xaBeA64StageArgvOff(fr, argc), 17n, st);
-  }
-}
-
-/** Check whether all closure-call arguments are GPR/val (eligible for the inline direct `blr` fast path). */
-export function xaBeA64ArgsAllGprP(args: unknown, valtbl: unknown): unknown {
-  if ((args === null)) {
-    return true;
-  } else {
-    const oty = xaAirVOpType(head(args), valtbl);
-    const rk = xaAirRaRepKind(xaAirRaNormRep(((oty === null) ? "val" : oty)));
-    if ((al_eq(rk, sym("fp")) || al_eq(rk, sym("simd")))) {
-      return null;
-    } else {
-      return xaBeA64ArgsAllGprP(tail(args), valtbl);
-    }
-  }
-}
-
-/**
- * Lower `call.clo` / `h.mv.call`: inline tag-4 + arity check with direct `blr` for <=8 GPR args,
- * falling back to GC-staged argv + `rt_call_clo` for variadic, mismatched, or multi-value calls.
- */
-export function xaBeA64EmitCallCloEx(dsts: unknown, args: unknown, locMap: unknown, vmap: unknown, fr: unknown, valtbl: unknown, dataMap: unknown, useCntM: unknown, st: unknown): unknown {
-  const opClo = head(args);
-  const cargs = tail(args);
-  const argc = xaListLen(cargs);
-  if (((argc <= 8n) && (xaListLen(dsts) <= 1n) && al_truthy(xaBeA64ArgsAllGprP(cargs, valtbl)))) {
-    const lslowR = xaBeA64NewLbl(".Lccslw_", st);
-    const lslow = head(lslowR);
-    const ldoneR = xaBeA64NewLbl(".Lccdn_", tail(lslowR));
-    const ldone = head(ldoneR);
-    const st0 = tail(ldoneR);
-    const st1a = (() => {
-      const __th_1 = st0;
-      const __th_2 = xaBeA64LoadOpGpr(opClo, 16n, locMap, vmap, fr, null, dataMap, __th_1);
-      const __th_3 = xaBeA64Emit([sym("and-bm"), 17n, 16n, 0n, 2n], __th_2);
-      const __th_4 = xaBeA64Emit([sym("cmp-i"), 17n, 4n], __th_3);
-      const __th_5 = xaBeA64Emit([sym("bcond"), "ne", lslow], __th_4);
-      return xaBeA64Emit([sym("ldur-x"), 17n, 16n, 12n], __th_5);
-    })();
-    const st1 = (
-      (argc === 0n)
-        ? xaBeA64Emit([sym("cbnz"), 17n, lslow], st1a)
-        : (() => {
-          const __th_1 = st1a;
-          const __th_2 = xaBeA64Emit([sym("cmp-i"), 17n, argc], __th_1);
-          return xaBeA64Emit([sym("bcond"), "ne", lslow], __th_2);
-        })()
-    );
-    const cloPair = (
-      al_eq(xaAirVOpTag(opClo), sym("var"))
-        ? [cons("x9", xaBeA64RaLoc(locMap, xaAirRaVmapGet(vmap, xaAirVOpArg1(opClo))))]
-        : null
-    );
-    const st2 = xaBeA64EmitFixedArgsSetup(cargs, cloPair, valtbl, locMap, vmap, fr, dataMap, st1);
-    const st3 = (
-      al_eq(xaAirVOpTag(opClo), sym("var"))
-        ? st2
-        : xaBeA64LoadOpGpr(opClo, 9n, locMap, vmap, fr, null, dataMap, st2)
-    );
-    const st4 = (() => {
-      const __th_1 = st3;
-      const __th_2 = xaBeA64Emit([sym("ldur-x"), 16n, 9n, 4n], __th_1);
-      const __th_3 = xaBeA64Emit([sym("blr"), 16n], __th_2);
-      return xaBeA64Emit([sym("lbl"), ldone], __th_3);
-    })();
-    const st5a = xaBeA64StageArgvLoop(
-      cargs,
-      0n,
-      argc,
-      fr,
-      locMap,
-      vmap,
-      dataMap,
-      [cons([sym("lbl"), lslow], nth(1n, st4)), nth(0n, st4), nth(2n, st4)]
-    );
-    const st5b = (() => {
-      const __th_1 = st5a;
-      const __th_2 = xaBeA64LoadOpGpr(opClo, 0n, locMap, vmap, fr, null, dataMap, __th_1);
-      const __th_3 = xaBeA64EmitImm64(1n, argc, __th_2);
-      const __th_4 = xaBeA64EmitArgvPtr(2n, argc, fr, __th_3);
-      const __th_5 = xaBeA64Emit([sym("bl"), "rt_call_clo"], __th_4);
-      const __th_6 = xaBeA64ScrubStageSlots(argc, fr, __th_5);
-      return xaBeA64Emit([sym("b"), ldone], __th_6);
-    })();
-    const st5 = [nth(1n, st5b), nth(0n, st5b), nth(2n, st5b)];
-    return xaBeA64EmitRecvResultsEx(dsts, locMap, vmap, fr, useCntM, st5);
-  } else {
-    const st0 = (
-      al_truthy(xaBeA64DstsNeedMvP(dsts, useCntM, null))
-        ? xaBeA64Emit([sym("str-x"), 31n, 28n, 224n], st)
-        : st
-    );
-    const st1 = xaBeA64StageArgvLoop(cargs, 0n, argc, fr, locMap, vmap, dataMap, st0);
-    const st2 = xaBeA64LoadOpGpr(opClo, 0n, locMap, vmap, fr, null, dataMap, st1);
-    const __th_1 = (() => {
-      const __th_1 = st2;
-      const __th_2 = xaBeA64EmitImm64(1n, argc, __th_1);
-      const __th_3 = xaBeA64EmitArgvPtr(2n, argc, fr, __th_2);
-      return xaBeA64Emit([sym("bl"), "rt_call_clo"], __th_3);
-    })();
-    const __th_2 = xaBeA64ScrubStageSlots(argc, fr, __th_1);
-    return xaBeA64EmitRecvResultsEx(dsts, locMap, vmap, fr, useCntM, __th_2);
-  }
-}
-
-/** Lower `call.clo` / `h.mv.call` using conservative full-MV reception when use counts are absent. */
-export function xaBeA64EmitCallClo(dsts: unknown, args: unknown, locMap: unknown, vmap: unknown, fr: unknown, valtbl: unknown, dataMap: unknown, st: unknown): unknown {
-  return xaBeA64EmitCallCloEx(dsts, args, locMap, vmap, fr, valtbl, dataMap, null, st);
-}
-
-/** Lower `call.rt` via GC-staged `(argc, argv)` for variadic runtime entries or fixed AAPCS64 register setup. */
-export function xaBeA64EmitCallRtEx(dsts: unknown, args: unknown, locMap: unknown, vmap: unknown, fr: unknown, valtbl: unknown, dataMap: unknown, useCntM: unknown, st: unknown): unknown {
-  const rtName = xaAirVCalleeName(args);
-  const cargs = tail(args);
-  const varP = xaBeA64RtVariadicP(rtName);
-  const st0 = (
-    al_truthy(xaBeA64DstsNeedMvP(dsts, useCntM, null))
-      ? xaBeA64Emit([sym("str-x"), 31n, 28n, 224n], st)
-      : st
-  );
-  if (al_truthy(varP)) {
-    const argc = xaListLen(cargs);
-    const st1 = xaBeA64StageArgvLoop(cargs, 0n, argc, fr, locMap, vmap, dataMap, st0);
-    const __th_1 = (() => {
-      const __th_1 = st1;
-      const __th_2 = xaBeA64EmitImm64(0n, argc, __th_1);
-      const __th_3 = xaBeA64EmitArgvPtr(1n, argc, fr, __th_2);
-      return xaBeA64Emit([sym("bl"), rtName], __th_3);
-    })();
-    const __th_2 = xaBeA64ScrubStageSlots(argc, fr, __th_1);
-    return xaBeA64EmitRecvResultsEx(dsts, locMap, vmap, fr, useCntM, __th_2);
-  } else {
-    const st1 = (() => {
-      const __th_1 = st0;
-      const __th_2 = xaBeA64EmitFixedArgsSetup(cargs, null, valtbl, locMap, vmap, fr, dataMap, __th_1);
-      return xaBeA64Emit([sym("bl"), rtName], __th_2);
-    })();
-    return xaBeA64EmitRecvResultsEx(dsts, locMap, vmap, fr, useCntM, st1);
-  }
-}
-
-/** Lower `call.rt` using conservative full-MV reception when use counts are absent. */
-export function xaBeA64EmitCallRt(dsts: unknown, args: unknown, locMap: unknown, vmap: unknown, fr: unknown, valtbl: unknown, dataMap: unknown, st: unknown): unknown {
-  return xaBeA64EmitCallRtEx(dsts, args, locMap, vmap, fr, valtbl, dataMap, null, st);
-}
 
 /** Materialize `sp + off` into GPR rd (using `add rd, sp, #0` for off 0 since `mov` from sp needs the add form). */
 export function xaBeA64EmitSpAddr(rd: unknown, off: unknown, st: unknown): unknown {
@@ -719,6 +530,38 @@ export function xaBeA64EmitFcvt(opc: unknown, ety: unknown, dst: unknown, op: un
   return xaBeA64StoreFpr(dst, rd, fr, xaBeA64Emit([opc, rd, rs], s0));
 }
 
+/** Widen the low 16 input bits with baseline FCVT, which preserves a NaN's sign and quieted payload. */
+// local
+function xaBeA64EmitF16Widen(dst: unknown, op: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
+  const dx = xaBeA64OpFprId(dst);
+  const rd = ((dx >= 0n) ? dx : 30n);
+  const sx = xaBeA64OpGprReg(op, locMap, vmap, fr);
+  const rs = ((sx >= 0n) ? sx : 16n);
+  const s0 = ((sx >= 0n) ? st : xaBeA64LoadOpGpr(op, rs, locMap, vmap, fr, null, dataMap, st));
+  const __th_1 = s0;
+  const __th_2 = xaBeA64Emit([sym("fmov-sx"), rd, rs], __th_1);
+  const __th_3 = xaBeA64Emit([sym("fcvt-sh"), rd, rd], __th_2);
+  return xaBeA64StoreFpr(dst, rd, fr, __th_3);
+}
+
+/** Narrow with one IEEE rounding, replacing every unordered input with the positive canonical half NaN. */
+// local
+function xaBeA64EmitF16Narrow(dst: unknown, op: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
+  const dx = xaBeA64OpGprId(dst);
+  const rd = ((dx >= 0n) ? dx : 16n);
+  const rc = ((rd === 17n) ? 16n : 17n);
+  const sx = xaBeA64OpFprReg(op, locMap, vmap, fr);
+  const rs = ((sx >= 0n) ? sx : 30n);
+  const s0 = ((sx >= 0n) ? st : xaBeA64LoadOpFprTyped(op, "f32", rs, locMap, vmap, fr, dataMap, st));
+  const __th_1 = s0;
+  const __th_2 = xaBeA64Emit([sym("fcmp-s"), rs, rs], __th_1);
+  const __th_3 = xaBeA64Emit([sym("fcvt-hs"), 30n, rs], __th_2);
+  const __th_4 = xaBeA64Emit([sym("v-umov-h"), rd, 30n, 0n], __th_3);
+  const __th_5 = xaBeA64Emit([sym("movz"), rc, 32256n, 0n], __th_4);
+  const __th_6 = xaBeA64Emit([sym("csel"), rd, rc, rd, "vs"], __th_5);
+  return xaBeA64StoreGpr(dst, rd, __th_6);
+}
+
 /** Emit `fcmp-d` (promoting f32 operands via `fcvt-ds`) into NZCV flags and return the normalized predicate. */
 export function xaBeA64EmitFcmpFlags(args: unknown, valtbl: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
   const hasPred = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym")));
@@ -849,7 +692,8 @@ export function xaBeA64MtOptsWithLse(mo: unknown, lseMode: unknown): unknown {
   if ((lseMode === null)) {
     return mo;
   } else {
-    return [
+    const strictC = (pairp(mo) ? xaNthSafe(7n, mo) : null);
+    const base = [
       (pairp(mo) ? xaNthSafe(0n, mo) : null),
       (pairp(mo) ? xaNthSafe(1n, mo) : null),
       (pairp(mo) ? xaNthSafe(2n, mo) : null),
@@ -858,6 +702,11 @@ export function xaBeA64MtOptsWithLse(mo: unknown, lseMode: unknown): unknown {
       (pairp(mo) ? xaNthSafe(5n, mo) : 0n),
       (al_eq(lseMode, sym("off")) ? sym("off") : sym("on"))
     ];
+    if ((strictC === null)) {
+      return base;
+    } else {
+      return xaAppendFast(base, [strictC]);
+    }
   }
 }
 
@@ -1793,6 +1642,50 @@ export function xaBeA64EmitVNeonUn(mn: unknown, arr: unknown, d0Xloc: unknown, o
   return xaBeA64VPut(d0Xloc, rd, fr, xaBeA64Emit([mn, arr, rd, head(pa)], tail(pa)));
 }
 
+/** Widen the products and reduce adjacent lanes without overflowing an i16 intermediate. */
+// local
+function xaBeA64VsdotPartials(byteP: unknown, r0: unknown, r1: unknown, ra: unknown, rb: unknown, st: unknown): unknown {
+  const s0 = xaBeA64Emit([(al_truthy(byteP) ? sym("v-smull-h8") : sym("v-smull-s4")), r0, ra, rb], st);
+  const s1 = xaBeA64Emit([(al_truthy(byteP) ? sym("v-smull2-h8") : sym("v-smull2-s4")), r1, ra, rb], s0);
+  const s2 = (
+    al_truthy(byteP)
+      ? (() => {
+        const __th_1 = s1;
+        const __th_2 = xaBeA64Emit([sym("v-saddlp-s4"), r0, r0], __th_1);
+        return xaBeA64Emit([sym("v-saddlp-s4"), r1, r1], __th_2);
+      })()
+      : s1
+  );
+  return xaBeA64Emit([sym("v-addp-s4"), r0, r0, r1], s2);
+}
+
+/** Lower signed byte or halfword dots on baseline NEON, preserving live vectors and permitting dst = acc. */
+// local
+function xaBeA64EmitVsdot(dst: unknown, args: unknown, valtbl: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
+  const acc = head(args);
+  const a = nth(1n, args);
+  const b = nth(2n, args);
+  const byteP = al_equal(nth(0n, xaBeA64VecInfo(xaAirVOpType(a, valtbl))), "i8");
+  const pa = xaBeA64VSrc(a, 30n, locMap, vmap, fr, dataMap, st);
+  const pb = xaBeA64VSrc(b, 31n, locMap, vmap, fr, dataMap, tail(pa));
+  const rd = xaBeA64VDstReg(dst, 30n);
+  const avoid = [rd, head(pa), head(pb), xaBeA64OpFprReg(acc, locMap, vmap, fr)];
+  const r0 = xaBeA64PickFprTemp(avoid);
+  const r1 = xaBeA64PickFprTemp(cons(r0, avoid));
+  const s0 = (() => {
+    const __th_1 = tail(pb);
+    const __th_2 = xaBeA64Emit([sym("sub-i"), 31n, 31n, 32n], __th_1);
+    return xaBeA64Emit([sym("stp-q-off"), r0, r1, 31n, 0n], __th_2);
+  })();
+  const s1 = xaBeA64VsdotPartials(byteP, r0, r1, head(pa), head(pb), s0);
+  const pc = xaBeA64VSrc(acc, 31n, locMap, vmap, fr, dataMap, s1);
+  const __th_1 = tail(pc);
+  const __th_2 = xaBeA64Emit([sym("v-add"), sym("s4"), rd, r0, head(pc)], __th_1);
+  const __th_3 = xaBeA64Emit([sym("ldp-q-off"), r0, r1, 31n, 0n], __th_2);
+  const __th_4 = xaBeA64Emit([sym("add-i"), 31n, 31n, 32n], __th_3);
+  return xaBeA64VPut(dst, rd, fr, __th_4);
+}
+
 /**
  * Lower `v.fma` (a*b + c: FMLA single-rounding for float lanes, MLA wrapping for integer lanes) accumulating into
  * c's value: in place when the result shares c's register, else in the result register when it aliases neither
@@ -1829,6 +1722,71 @@ export function xaBeA64EmitVNeonFma(mn: unknown, arr: unknown, d0Xloc: unknown, 
       : s3
   );
   return xaBeA64VPut(d0Xloc, acc, fr, s4);
+}
+
+/** Widen the selected half with baseline NEON, including exact subnormals and quieted NaN payloads. */
+// local
+function xaBeA64EmitVf16Widen(dst: unknown, args: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
+  const hiP = al_bool((xaAirVOpArg1(nth(1n, args)) === 1n));
+  const ps = xaBeA64VSrc(head(args), 30n, locMap, vmap, fr, dataMap, st);
+  const rd = xaBeA64VDstReg(dst, 30n);
+  return xaBeA64VPut(dst, rd, fr, xaBeA64Emit([(al_truthy(hiP) ? sym("v-fcvtl2-h") : sym("v-fcvtl-h")), rd, head(ps)], tail(ps)));
+}
+
+/**
+ * After IEEE half conversion, a lane is NaN iff its sign-cleared bits exceed +infinity.
+ * Classifying the packed result handles both halves with one mask and preserves signed zero and infinity.
+ */
+// local
+function xaBeA64Vf16NarrowNan(rc: unknown, st: unknown): unknown {
+  const __th_1 = st;
+  const __th_2 = xaBeA64Emit([sym("movz"), 16n, 32767n, 0n], __th_1);
+  const __th_3 = xaBeA64Emit([sym("v-dup-gpr"), sym("h8"), 31n, 16n], __th_2);
+  const __th_4 = xaBeA64Emit([sym("v-and"), sym("b16"), 31n, 30n, 31n], __th_3);
+  const __th_5 = xaBeA64Emit([sym("movz"), 16n, 31744n, 0n], __th_4);
+  const __th_6 = xaBeA64Emit([sym("v-dup-gpr"), sym("h8"), rc, 16n], __th_5);
+  const __th_7 = xaBeA64Emit([sym("v-cmgt"), sym("h8"), 31n, 31n, rc], __th_6);
+  const __th_8 = xaBeA64Emit([sym("movz"), 16n, 32256n, 0n], __th_7);
+  const __th_9 = xaBeA64Emit([sym("v-dup-gpr"), sym("h8"), rc, 16n], __th_8);
+  return xaBeA64Emit([sym("v-bsl"), sym("b16"), 31n, rc, 30n], __th_9);
+}
+
+/**
+ * Pack into v30 before touching the allocated destination (which may alias either input).
+ * For a spilled destination borrow and restore one full V register for the NaN mask constants.
+ */
+// local
+function xaBeA64EmitVf16Narrow(dst: unknown, args: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
+  const lo = xaBeA64VSrc(head(args), 30n, locMap, vmap, fr, dataMap, st);
+  const hi = xaBeA64VSrc(nth(1n, args), 31n, locMap, vmap, fr, dataMap, tail(lo));
+  const dx = xaBeA64OpFprId(dst);
+  const spillP = al_bool((dx < 0n));
+  const rc = (al_truthy(spillP) ? xaBeA64PickFprTemp([30n, 31n]) : dx);
+  const s0 = (() => {
+    const __th_1 = tail(hi);
+    const __th_2 = xaBeA64Emit([sym("v-fcvtn-h"), 30n, head(lo)], __th_1);
+    return xaBeA64Emit([sym("v-fcvtn2-h"), 30n, head(hi)], __th_2);
+  })();
+  const s1 = (
+    al_truthy(spillP)
+      ? (() => {
+        const __th_1 = s0;
+        const __th_2 = xaBeA64Emit([sym("sub-i"), 31n, 31n, 16n], __th_1);
+        return xaBeA64Emit([sym("str-q"), rc, 31n, 0n], __th_2);
+      })()
+      : s0
+  );
+  const s2 = xaBeA64Vf16NarrowNan(rc, s1);
+  const s3 = (
+    al_truthy(spillP)
+      ? (() => {
+        const __th_1 = s2;
+        const __th_2 = xaBeA64Emit([sym("ldr-q"), rc, 31n, 0n], __th_1);
+        return xaBeA64Emit([sym("add-i"), 31n, 31n, 16n], __th_2);
+      })()
+      : s2
+  );
+  return xaBeA64VPut(dst, 31n, fr, s3);
 }
 
 /** Lower `v.widen` of the low lanes: f32 -> f64 exactly with FCVTL, i32 -> i64 sign-extended with SXTL. */
@@ -2587,8 +2545,30 @@ export function xaBeA64LowerInst(ins: unknown, ipos: unknown, airFn: unknown, ct
   return xaBeA64LowerInstOp(ins, ipos, airFn, ctx, st, opstr, c0);
 }
 
-/** Dispatch one AIR-L instruction on its pre-decoded opcode string and leading byte without symbol interning. */
+/** Select the private pre-RA packed negative product, preserving the scalar operand and NaN order. */
+// local
+function xaBeA64LowerFmls(ins: unknown, ctx: unknown, st: unknown): unknown {
+  const d = head(xaAirInstDsts(ins));
+  const args = xaAirInstArgs(ins);
+  const lm = al_at(ctx, 2n);
+  const vm = al_at(ctx, 3n);
+  const fr = al_at(ctx, 4n);
+  const dst = xaBeA64VregLoc(xaAirVDstName(d), lm, vm, fr);
+  return xaBeA64EmitVNeonFma(sym("v-fmls"), xaBeA64VArrOf(xaAirVDstType(d)), dst, head(args), nth(1n, args), nth(2n, args), lm, vm, fr, al_at(ctx, 1n), st);
+}
+
+/** Dispatch private packed subtraction separately from portable AIR-L operations. */
 export function xaBeA64LowerInstOp(ins: unknown, ipos: unknown, airFn: unknown, ctx: unknown, st: unknown, opstr: unknown, c0: unknown): unknown {
+  if (al_equal(opstr, "v.a64.fmls")) {
+    return xaBeA64LowerFmls(ins, ctx, st);
+  } else {
+    return xaBeA64LowerInstPortable(ins, ipos, airFn, ctx, st, opstr, c0);
+  }
+}
+
+/** Dispatch one portable AIR-L instruction on its pre-decoded opcode and leading byte. */
+// local
+function xaBeA64LowerInstPortable(ins: unknown, ipos: unknown, airFn: unknown, ctx: unknown, st: unknown, opstr: unknown, c0: unknown): unknown {
   const args = xaAirInstArgs(ins);
   const dsts = xaAirInstDsts(ins);
   const fnLblMap = al_at(ctx, 0n);
@@ -2607,32 +2587,7 @@ export function xaBeA64LowerInstOp(ins: unknown, ipos: unknown, airFn: unknown, 
   if ((c0 === 108n)) {
     return xaBeA64LowerInstOpLow(ins, ipos, ctx, st, opstr, args, dsts, dataMap, locMap, vmap, fr, valtbl, d0, d0Ty, d0Xloc);
   } else if ((c0 === 99n)) {
-    if ((al_equal(opstr, "call") || al_equal(opstr, "call.u"))) {
-      const cname = xaAirVCalleeName(args);
-      const flbl = xaBeA64FnLbl(cname, fnLblMap);
-      const useCntM = al_at(ctx, 8n);
-      const st0 = (
-        al_truthy(xaBeA64DstsNeedMvP(dsts, useCntM, null))
-          ? xaBeA64Emit([sym("str-x"), 31n, 28n, 224n], st)
-          : st
-      );
-      const st1 = (() => {
-        const __th_1 = st0;
-        const __th_2 = xaBeA64EmitFixedArgsSetup(tail(args), null, valtbl, locMap, vmap, fr, dataMap, __th_1);
-        return xaBeA64Emit([sym("bl"), flbl], __th_2);
-      })();
-      return xaBeA64EmitRecvResultsEx(dsts, locMap, vmap, fr, useCntM, st1);
-    } else if (al_equal(opstr, "call.rt")) {
-      return xaBeA64EmitCallRtEx(dsts, args, locMap, vmap, fr, valtbl, dataMap, al_at(ctx, 8n), st);
-    } else if ((al_equal(opstr, "call.ext") || al_equal(opstr, "call.ext.raw"))) {
-      const cmodC = ((al_len(ctx) > 13n) ? al_at(ctx, 13n) : null);
-      const td = ((cmodC === null) ? null : xaCmodTargetDesc(cmodC));
-      return xaBeA64EmitCallExt(al_equal(opstr, "call.ext.raw"), dsts, args, locMap, vmap, fr, valtbl, dataMap, cmodC, td, st);
-    } else if (al_equal(opstr, "call.clo")) {
-      return xaBeA64EmitCallCloEx(dsts, args, locMap, vmap, fr, valtbl, dataMap, al_at(ctx, 8n), st);
-    } else {
-      throw new Error(("Unsupported AIR-L instruction in xa_be_a64: " + opstr));
-    }
+    return xaBeA64LowerInstOpC(ins, ctx, st, opstr, args, dsts, valtbl);
   } else if ((c0 === 104n)) {
     if (al_equal(opstr, "h.const")) {
       return xaBeA64StoreConstXloc(d0Xloc, head(args), true, dataMap, st);
@@ -2692,6 +2647,12 @@ export function xaBeA64LowerInstOp(ins: unknown, ipos: unknown, airFn: unknown, 
       }
     } else if (al_equal(opstr, "v.sqrt")) {
       return xaBeA64EmitVNeonUn(sym("v-fsqrt"), xaBeA64VArrOf(d0Ty), d0Xloc, head(args), locMap, vmap, fr, dataMap, st);
+    } else if (al_equal(opstr, "v.sdot")) {
+      return xaBeA64EmitVsdot(d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st);
+    } else if (al_equal(opstr, "v.f16.widen")) {
+      return xaBeA64EmitVf16Widen(d0Xloc, args, locMap, vmap, fr, dataMap, st);
+    } else if (al_equal(opstr, "v.f16.narrow")) {
+      return xaBeA64EmitVf16Narrow(d0Xloc, args, locMap, vmap, fr, dataMap, st);
     } else if (al_equal(opstr, "v.fma")) {
       const opA = nth(0n, args);
       const opB = nth(1n, args);
@@ -2833,7 +2794,19 @@ function xaBeA64LowerInstOpLow(ins: unknown, ipos: unknown, ctx: unknown, st: un
           st
         );
       } else if ((al_equal(opstr, "l.sdiv") || al_equal(opstr, "l.srem"))) {
-        return xaBeA64EmitDivrem(opstr, d0Ty, d0Xloc, nth(0n, args), nth(1n, args), locMap, vmap, fr, dataMap, st);
+        return xaBeA64EmitDivrem(
+          opstr,
+          d0Ty,
+          d0Xloc,
+          nth(0n, args),
+          nth(1n, args),
+          xaAirInstAttrs(ins),
+          locMap,
+          vmap,
+          fr,
+          dataMap,
+          st
+        );
       } else if (al_equal(opstr, "l.sext")) {
         const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
         const srcOp = (al_truthy(hasTy) ? nth(1n, args) : head(args));
@@ -3102,7 +3075,19 @@ function xaBeA64LowerInstOpG2(ins: unknown, ipos: unknown, ctx: unknown, st: unk
       } else if (al_equal(opstr, "l.uge")) {
         return xaBeA64EmitCmpB1("cs", d0Xloc, nth(0n, args), nth(1n, args), locMap, vmap, fr, dataMap, st);
       } else if ((al_equal(opstr, "l.udiv") || al_equal(opstr, "l.urem"))) {
-        return xaBeA64EmitDivrem(opstr, d0Ty, d0Xloc, nth(0n, args), nth(1n, args), locMap, vmap, fr, dataMap, st);
+        return xaBeA64EmitDivrem(
+          opstr,
+          d0Ty,
+          d0Xloc,
+          nth(0n, args),
+          nth(1n, args),
+          xaAirInstAttrs(ins),
+          locMap,
+          vmap,
+          fr,
+          dataMap,
+          st
+        );
       } else if (al_equal(opstr, "l.umulh")) {
         const opA = nth(0n, args);
         const opB = nth(1n, args);
@@ -3275,6 +3260,8 @@ function xaBeA64LowerInstOpG3(ins: unknown, st: unknown, opstr: unknown, args: u
     {
       if (al_equal(opstr, "l.i64.to.ptr")) {
         return xaBeA64MoveOpToXloc(d0Xloc, head(args), locMap, vmap, fr, null, dataMap, st);
+      } else if (al_equal(opstr, "l.isa")) {
+        return xaBeA64LowerIsa(ins, dsts, args, locMap, vmap, fr, dataMap, st);
       } else if (al_equal(opstr, "l.icache.flush")) {
         const ldcR = xaBeA64NewLbl(".La_icdc_", st);
         const ldc = head(ldcR);
@@ -3402,6 +3389,10 @@ function xaBeA64LowerInstOpG4(ins: unknown, st: unknown, opstr: unknown, args: u
         return xaBeA64EmitFma(d0Xloc, d0Ty, nth(0n, args), nth(1n, args), nth(2n, args), locMap, vmap, fr, dataMap, st);
       } else if (al_equal(opstr, "l.fmsub")) {
         return xaBeA64EmitFmaOp(true, d0Xloc, d0Ty, nth(0n, args), nth(1n, args), nth(2n, args), locMap, vmap, fr, dataMap, st);
+      } else if (al_equal(opstr, "l.f16.widen")) {
+        return xaBeA64EmitF16Widen(d0Xloc, head(args), locMap, vmap, fr, dataMap, st);
+      } else if (al_equal(opstr, "l.f16.narrow")) {
+        return xaBeA64EmitF16Narrow(d0Xloc, head(args), locMap, vmap, fr, dataMap, st);
       } else if (al_equal(opstr, "l.fcmp")) {
         return xaBeA64EmitFcmp(d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st);
       } else if ((al_equal(opstr, "l.fmin") || al_equal(opstr, "l.fmax"))) {

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 73 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 74 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1923,6 +1923,7 @@ fn xar_go_prelude_runtime(used: HashMap<Val, Val>) -> String {
         "alBigInt"("func alBigInt(s string) any { panic(\"Alien integer literal \" + s + \" exceeds the Go view's 64-bit range\") }\n"),
         "alNaN"("func alNaN() float64 { var z float64; return z / z }\n"),
         "alInf"("func alInf(sign float64) float64 { var z float64; return sign / z }\n"),
+        "alNegZero"("func alNegZero() float64 { var z float64; return -z }\n"),
         "alCatchReturn"(
             "func alCatchReturn(fn func() any) (res any) {\n",
             "\tdefer func() {\n",
@@ -1947,10 +1948,53 @@ fn xar_go_prelude_runtime(used: HashMap<Val, Val>) -> String {
 
 /// Emit selected Go helpers in declaration dependency order.
 pub fn xar_go_prelude_code(used: Val) -> Val {
-    concat(xar_go_prelude_values(used), xar_go_prelude_vector_access(used), xar_go_prelude_vector_ops(used), xar_go_prelude_runtime(used), xar_t15_go_prelude_narrow(used))
+    concat(xar_go_prelude_values(used), xar_go_prelude_vector_access(used), xar_go_prelude_vector_ops(used), xar_go_prelude_runtime(used), xar_go_fpx_prelude(used), xar_t15_go_prelude_narrow(used))
 }
 
-/// Scan rendered Go body text for referenced helpers and types, closing transitive dependencies before emitting the zero-import prelude.
+/// Emit native binary64 FMA, exact binary32 FMA via round-to-odd, and binary16 bit converters.
+// local
+fn xar_go_fpx_prelude(used: HashMap<Val, Val>) -> String {
+    xar_cge_m_prelude(
+        used,
+        "alF64Fma"("func alF64Fma(a, b, c float64) float64 { return alMath.FMA(a, b, c) }\n"),
+        "alF32Fma"(
+            "func alF32Fma(a, b, c float64) float64 {\n",
+            "\ta, b, c = float64(float32(a)), float64(float32(b)), float64(float32(c))\n",
+            "\tp := a * b // The binary32 product is exact in binary64.\n",
+            "\tif alMath.Abs(p) < alMath.Abs(c) { p, c = c, p }\n",
+            "\ts := p + c\n",
+            "\tif alMath.IsInf(s, 0) || alMath.IsNaN(s) { return s }\n",
+            "\terr := c - (s - p) // FastTwoSum residual.\n",
+            "\tif err != 0 && alMath.Float64bits(s)&1 == 0 { s = alMath.Nextafter(s, alMath.Copysign(alMath.Inf(1), err)) }\n",
+            "\treturn float64(float32(s)) // Round-to-odd above prevents double rounding.\n}\n"
+        ),
+        "alF16Widen"(
+            "func alF16Widen(h int64) float64 {\n",
+            "\tsign, exp, frac := (uint64(h)&0x8000)<<48, (uint64(h)>>10)&31, uint64(h)&1023\n",
+            "\tif exp == 0 { return alMath.Float64frombits(sign | alMath.Float64bits(float64(frac) * 0x1p-24)) }\n",
+            "\tif exp == 31 {\n",
+            "\t\texp = 2047\n",
+            "\t\tif frac != 0 { frac |= 512 } // Quiet, preserving sign and payload.\n",
+            "\t} else { exp += 1008 }\n",
+            "\treturn alMath.Float64frombits(sign | exp<<52 | frac<<42)\n}\n"
+        ),
+        "alF16Narrow"(
+            "func alF16Narrow(x float64) int64 {\n",
+            "\tbits := alMath.Float32bits(float32(x))\n",
+            "\tsign, exp, frac := (bits>>16)&0x8000, (bits>>23)&255, bits&0x7fffff\n",
+            "\tif exp == 255 && frac != 0 { return 0x7e00 }\n",
+            "\tif exp >= 143 { return int64(sign | 0x7c00) }\n",
+            "\tif exp < 102 { return int64(sign) }\n",
+            "\tvar base, shift, mant uint32 = 0, 126 - exp, frac | 0x800000\n",
+            "\tif exp >= 113 { base, shift, mant = (exp-112)<<10, 13, frac }\n",
+            "\t// Add half minus one, plus the retained bit for ties-to-even.\n",
+            "\trounded := (mant + ((1<<(shift-1))-1) + ((mant>>shift)&1)) >> shift\n",
+            "\treturn int64(sign | (base + rounded))\n}\n"
+        )
+    )
+}
+
+/// Scan rendered Go body text for referenced helpers and types before emitting the selective prelude.
 pub fn xar_go_render_prelude(body: Val) -> Val {
     let names = xar_helpers_used_loop(xar_go_helper_names(), body, None);
     let u0 = xar_list_to_set(names);
@@ -2102,7 +2146,17 @@ pub fn xar_render_go_program_full(forms0: Val, annotate: Val, cases: Val, docs: 
         let body = xar_go_render_top_loop(forms, stbl, annotate, env0, docs, "t:", 0, None);
         let prelude = xar_go_render_prelude(body);
         let numpre = xar_t11_num_prelude("go", stbl);
-        let out = xar_go_fix_utf8((if (body.len() == 0) { banner } else { concat(banner, prelude, numpre, body) }));
+        let out = xar_go_fix_utf8(
+            if (body.len() == 0) {
+                banner
+            } else {
+                concat(banner, if al_truthy(&(xar_str_contains_p(prelude, "alMath."))) {
+                    "import alMath \"math\"\n\n"
+                } else {
+                    ""
+                }, prelude, numpre, body)
+            }
+        );
         vec![out, al_at(stats, 0), al_at(stats, 1), al_at(stats, 2), xar_count_lines(out)]
     };
     (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3), al_at(r, 4))

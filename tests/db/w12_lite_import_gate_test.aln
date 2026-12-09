@@ -9,8 +9,6 @@
 ;;; Run with: ALIEN_MACRO_CACHE=... build/alien --strict-types -O2 --lib-dir lib \
 ;;;             --file tests/db/w12_lite_import_gate_test.aln --run main
 
-(import db.wasm_release :as release)
-
 ;; Trim trailing ASCII whitespace (\n, \r, space, tab) from s up to length n.
 (def- trim-end ((s str) (n i64)) -> str
   (if (fx<= n 0)
@@ -153,8 +151,8 @@
   (list "db.types" "db.btree" "db.cidx" "db.store" "db.dense"
         "db.dsl" "db.ssi" "db.wal" "db.storage" "db.pager"
         "db.pager_wb" "db.pager_gap" "db.pager_inline" "db.pager_mmap" "db.pager_schema" "db.wal_fast" "db.aql" "db.aql_opt"
-        "db.pitr" "db.embed_c" "db.embed_reactive"
-        "db.embed_wasm_accounts" "db.embed_lite_wasm" "db.embed_lite_c" "db.acr_alnr_srv"))
+        "db.pitr" "db.embed_c" "db.embed_reactive" "db.embed_reactive_core"
+        "db.embed_wasm_accounts" "db.embed_lite_core" "db.embed_lite_wasm" "db.embed_lite_c" "db.acr_alnr_srv"))
 
 ;; True when string list xs contains target.
 (def- list-contains-p ((xs (list str)) (target str)) -> bool
@@ -186,13 +184,6 @@
     acc
     (join-strs (cdr xs) sep (if (equal acc "") (car xs) (cat acc sep (car xs))))))
 
-;; Verify that debug stripping preserves an unrelated custom section and an empty type section.
-(def- release-strip-ok? () -> bool
-  (let* ((head (cat (bytes-u32 1836278016) (bytes-u32 1)))
-         (dbg (cat (bytes-byte 0) (bytes-byte 5) (bytes-byte 4) "name"))
-         (keep (cat (bytes-byte 0) (bytes-byte 2) (bytes-byte 1) "x" (bytes-byte 1) (bytes-byte 1) (bytes-byte 0))))
-    (equal (release/strip-debug-sections (cat head dbg keep)) (cat head keep))))
-
 ;; In-memory unit regressions ensuring the strict allowlist rejects transitive and external leaks.
 (def- test-gate-unit-regressions ((all-cores (list str))) -> i64 !io
   (let* ((g1 (put (put (map) "db.aql" (list "db.store"))
@@ -210,9 +201,7 @@
          (v4 (find-violations "db.embed_lite_c" (transitive-imports g4 "db.embed_lite_c") all-cores nil))
          (ok4 (list-contains-p v4 "acr_net"))
          (ok5 (equal (path->mod-name "lib/db/aql.aln") "db.aql"))
-         (ok6 (release-strip-ok?))
          (_ (print (cat (if ok5 "  [PASS] " "  [FAIL] ") "unit-regression: maps lib/db paths to db modules")))
-         (_ (print (cat (if ok6 "  [PASS] " "  [FAIL] ") "unit-regression: strips only known Wasm debug sections")))
          (_ (print (cat (if ok1 "  [PASS] " "  [FAIL] ")
                         "unit-regression: rejects 2-hop transitive db.vector_quant leak")))
          (_ (print (cat (if ok2 "  [PASS] " "  [FAIL] ")
@@ -221,7 +210,7 @@
                         "unit-regression: rejects external acr_raft leak (permits acr_net for acr_alnr_srv)")))
          (_ (print (cat (if ok4 "  [PASS] " "  [FAIL] ")
                         "unit-regression: rejects acr_net leak into non-server core module"))))
-    (+ (if ok1 0 1) (if ok2 0 1) (if ok3 0 1) (if ok4 0 1) (if ok5 0 1) (if ok6 0 1))))
+    (+ (if ok1 0 1) (if ok2 0 1) (if ok3 0 1) (if ok4 0 1) (if ok5 0 1))))
 
 ;; Check every core/lite module against the strict allowlist import-graph gate, returning violation count.
 (def- check-core-modules ((g (map str (list str))) (cores (list str)) (all-cores (list str)) (fails i64)) -> i64 !io
@@ -367,8 +356,14 @@
     "  if (got_sum != want_sum) { fprintf(stderr, \"FAIL sum %lld != %lld\\n\", (long long)got_sum, (long long)want_sum); return 1; }\n"
     "  if (got_wal != 65) { fprintf(stderr, \"FAIL wal %lld != 65\\n\", (long long)got_wal); return 1; }\n"
     "  if (got_react != want_react) { fprintf(stderr, \"FAIL react %lld != %lld\\n\", (long long)got_react, (long long)want_react); return 1; }\n"
-    "  if (alndb_lite_pk_batch(0, 10) != -1) { fprintf(stderr, \"FAIL bounds pk\\n\"); return 1; }\n"
-    "  if (alndb_lite_wal_roundtrip(0) != -1) { fprintf(stderr, \"FAIL bounds wal\\n\"); return 1; }\n"
+    "  if (alndb_lite_pk_batch(0, 10) != -1) { fprintf(stderr, \"FAIL bounds pk low\\n\"); return 1; }\n"
+    "  if (alndb_lite_pk_batch(10, 1000001) != -1) { fprintf(stderr, \"FAIL bounds pk cap\\n\"); return 1; }\n"
+    "  if (alndb_lite_idx_batch(10, 200001) != -1) { fprintf(stderr, \"FAIL bounds idx cap\\n\"); return 1; }\n"
+    "  if (alndb_lite_sum_ge(10, 50000, 10001) != -1) { fprintf(stderr, \"FAIL bounds sum cap\\n\"); return 1; }\n"
+    "  if (alndb_lite_wal_roundtrip(0) != -1) { fprintf(stderr, \"FAIL bounds wal low\\n\"); return 1; }\n"
+    "  if (alndb_lite_wal_roundtrip(100001) != -1) { fprintf(stderr, \"FAIL bounds wal cap\\n\"); return 1; }\n"
+    "  if (alndb_lite_reactive_delta(10, 100001, 50000) != -1) { fprintf(stderr, \"FAIL bounds react ticks cap\\n\"); return 1; }\n"
+    "  if (alndb_lite_reactive_delta(4097, 10, 50000) != -1) { fprintf(stderr, \"FAIL bounds react rows cap\\n\"); return 1; }\n"
     "  printf(\"EMBED_LITE_C_OK\\n\");\n"
     "  return 0;\n"
     "}\n"))
@@ -384,25 +379,25 @@
         ((ws-byte-p b) (parse-dec-loop s (fx+ i 1) n acc))
         (t acc)))))
 
-;; Compile and verify lib/db/embed_lite_wasm.aln on Node.js and Bun, returning 0 on success.
+;; Compile the release lib/db/embed_lite_wasm.aln (native --wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16)
+;; and verify it on Node.js and Bun, returning 0 on success.
 (def- test-embed-lite-wasm ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((wasm-path (cat tmp "/embed_lite_wasm.wasm"))
          (js-path (cat tmp "/verify_lite_wasm.js"))
          (b (sys-exec (list "build/alien" "--target" "wasm32" "--caps" "none" "--strict-types" "-O2"
-                            "--lib" "--lib-dir" "lib" "--file" "lib/db/embed_lite_wasm.aln"
-                            "--out-obj" wasm-path) "")))
+                            "--lib" "--lib-dir" "lib" "--wasm-strip" "--wasm-compact" "--wasm-no-eh"
+                            "--wasm-min-pages" "16" "--file" "lib/db/embed_lite_wasm.aln" "--out-obj" wasm-path) "")))
     (if (not (fx= (at b 0) 0))
       (progn (print (cat "  [FAIL] compile embed_lite_wasm.aln: " (at b 2))) 1)
-      (let* ((_ (write-file wasm-path (release/strip-debug-sections (read-file wasm-path))))
-             (_ (write-file js-path (wasm-lite-verify-js)))
+      (let* ((_ (write-file js-path (wasm-lite-verify-js)))
              (gz-r (sys-exec (list "sh" "-c" (cat "gzip -9 -n -c \"" wasm-path "\" | wc -c")) ""))
              (gz-s (rtrim (at gz-r 1)))
              (gz-bytes (parse-dec-loop gz-s 0 (len gz-s) 0))
              (node-bin (find-tool "node"))
              (bun-bin (find-tool "bun"))
-             (ok-sz (and (fx> gz-bytes 0) (fx< gz-bytes 92160)))
+             (ok-sz (and (fx> gz-bytes 0) (fx< gz-bytes 87000)))
              (_ (print (cat (if ok-sz "  [PASS] " "  [FAIL] ")
-                            "embed_lite_wasm.wasm.gz size = " (str gz-bytes) " B (< 90 KiB release budget)")))
+                            "embed_lite_wasm.wasm.gz size = " (str gz-bytes) " B (< 87,000 B release budget)")))
              (f0 (if ok-sz 0 1))
              (f1 (if (equal node-bin "")
                    (progn (print "  [SKIP] embed_lite_wasm Node.js E2E: node not found") f0)

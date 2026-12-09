@@ -1,0 +1,311 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m15_msl_4gpu_70b_reasoning_rl_oss_parity_test.aln -- MSL-6 Long-CoT Reasoning GRPO Parity
+;;;
+;;; Certifies 4-GPU TP4 Llama-3 70B long-CoT reasoning online GRPO (gen=256/512/1024):
+;;;   1. Pure-host f64 parity on rl70/rl70-grpo-advantages across reasoning group shapes (G=4, G=8)
+;;;   2. Pure-host long-CoT rollout packing & prompt-masking parity on rl70/rl70-pack-rollout-batch
+;;;   3. Live 4-GPU TP4 2-layer long-gen reasoning GRPO parity (gen=64, seq=80):
+;;;      - Bit-exact 4-rank TP4 CUDA-Graphed rollout consensus across all 4 ranks
+;;;      - 2 live GRPO steps with downloaded L2(delta_LoRA_B) > 1e-6 & finite loss
+;;;      - active_handles == 0 on all 4 ranks (zero GPU memory leaks)
+;;;   4. Fail-closed JSON schema, 3-trial medians, speedups, rollout metrics, and 3/3 script_sha256
+;;;
+;;; Prints [SKIP] and exits 0 on CPU-only hosts (< 1s via /dev/nvidiactl).
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.safetensors :as st)
+(import ml.llama3_qlora :as ql)
+(import ml.llama3_70b_qlora :as ql70)
+(import ml.llama3_70b_rl :as rl70)
+
+;; Unwraps (ok . v) or aborts with context.
+(def- must ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "FAIL [" label "]: " (str (cdr r))))))
+
+;; Asserts cond-v is true, raising label otherwise.
+(def- check! ((label str) (cond-v bool)) -> bool
+  (if cond-v t (error (cat "ASSERT FAIL: " label))))
+
+;; Absolute value of f64.
+(def- f64abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Asserts |actual - expected| <= tol.
+(def- check-abs! ((label str) (actual f64) (expected f64) (tol f64)) -> bool (!io)
+  (let ((err (f64abs (f64- actual expected))))
+    (if (f64> err tol)
+      (error (cat label ": err=" (str err) " > " (str tol)
+                  " (got=" (str actual) " exp=" (str expected) ")"))
+      t)))
+
+;; Reads CLI flag value or default.
+(def- opt-str ((args (list str)) (flag str) (dflt str)) -> str
+  (cond ((or (null args) (null (cdr args))) dflt)
+        ((equal (car args) flag) (car (cdr args)))
+        (t (opt-str (cdr args) flag dflt))))
+
+;; Reads integer CLI flag value or default.
+(def- opt-int ((args (list str)) (flag str) (dflt i64)) -> i64
+  (let ((v (s/parse-int-strict (opt-str args flag "")))) (if (null v) dflt v)))
+
+;; Median of 3 f64 values.
+(def- med3 ((a f64) (b f64) (c f64)) -> f64
+  (cond ((and (not (f64< b a)) (not (f64< c b))) b)
+        ((and (not (f64< c a)) (not (f64< b c))) c)
+        ((and (not (f64< a b)) (not (f64< c a))) a)
+        ((and (not (f64< c b)) (not (f64< a c))) c)
+        ((and (not (f64< a c)) (not (f64< b a))) a)
+        (t b)))
+
+;; Computes L2 norm of (a - b) across all elements of two f32-vecs.
+(def- l2-diff ((a f32-vec) (b f32-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) (f64sqrt acc)
+    (let ((d (f64- (f64 (at a i)) (f64 (at b i)))))
+      (l2-diff a b (fx+ i 1) n (f64+ acc (f64* d d))))))
+
+;; Builds deterministic ascending integer list [base .. base+n-1].
+(def- mk-seq ((i i64) (n i64) (base i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc)
+    (mk-seq (fx+ i 1) n base (cons (fx+ base i) acc))))
+
+;; Gate 1: Pure-host f64 parity on rl70/rl70-grpo-advantages for G=4 and G=8 reasoning groups.
+(def- gate-grpo-advantages! () -> bool !io
+  (let* ((rews4 (list 0.0 1.0 0.0 1.0))
+         (advs4 (rl70/rl70-grpo-advantages rews4 4))
+         (d4 (f64+ 0.5 0.000001))
+         (rews8 (list 1.0 0.0 1.0 0.0 1.0 1.0 0.0 0.0))
+         (advs8 (rl70/rl70-grpo-advantages rews8 8))
+         (r0 (rl70/rl70-grpo-advantages (list 1.0 1.0 1.0 1.0) 4)))
+    (check! "advs4 len == 4" (fx= (length advs4) 4))
+    (check-abs! "adv4[0]" (nth 0 advs4) (f64/ -0.5 d4) 0.00001)
+    (check-abs! "adv4[1]" (nth 1 advs4) (f64/ 0.5 d4) 0.00001)
+    (check! "advs8 len == 8" (fx= (length advs8) 8))
+    (check-abs! "adv8[0]" (nth 0 advs8) (f64/ 0.5 d4) 0.00001)
+    (check-abs! "adv8[1]" (nth 1 advs8) (f64/ -0.5 d4) 0.00001)
+    (check-abs! "zero-var -> 0" (nth 0 r0) 0.0 0.000001)
+    (print-err "  [PASS] rl70-grpo-advantages pure-host f64 parity (G=4 & G=8 reasoning groups)")
+    t))
+
+;; Gate 2: Pure-host parity on long-CoT rollout packing and prompt masking.
+(def- gate-pack-long-cot! () -> bool !io
+  (let* ((p0 (mk-seq 0 8 10 nil))
+         (c0 (mk-seq 0 16 100 nil))
+         (c1 (mk-seq 0 12 200 nil))
+         (pk (rl70/rl70-pack-rollout-batch (list p0) (list c0 c1) 2 24 1))
+         (toks (car pk)) (tgts (cdr pk)))
+    (check! "packed toks len == 48" (fx= (length toks) 48))
+    (check! "packed tgts len == 48" (fx= (length tgts) 48))
+    (check! "row0 prompt masked -100" (fx= (nth 0 tgts) -100))
+    (check! "row0 last prompt masked -100" (fx= (nth 6 tgts) -100))
+    (check! "row0 first CoT target == c0[0]" (fx= (nth 7 tgts) 100))
+    (check! "row1 short CoT pad masked -100" (fx= (nth 47 tgts) -100))
+    (print-err "  [PASS] rl70-pack-rollout-batch long-CoT prompt/pad masking parity")
+    t))
+
+;; Deterministic non-constant BF16 tensor helper for tiny 2-layer TP4 synth checkpoint.
+(def- rand-bf16! ((sess rt/RtSession) (n i64) (seed i64)) -> i64 (!io !net !try)
+  (let ((h (must "alloc rand" (cg/cg-alloc! sess "bf16" n))))
+    (must "randn" (rt/rt-rpc sess (cat "L3_RANDN " (str h) " " (str n) " " (str seed) " 0.0 0.02")))
+    h))
+
+;; Builds 2-layer synthetic Llama-3 safetensors checkpoint (D=512, H=8, Hkv=4, HD=64, FF=512, V=256).
+(def- write-synth-ckpt! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !try)
+  (sh/mkdir-p dir)
+  (write-file (cat dir "/config.json")
+    "{\"num_hidden_layers\":2,\"hidden_size\":512,\"num_attention_heads\":8,\"num_key_value_heads\":4,\"intermediate_size\":512,\"vocab_size\":256,\"rope_theta\":500000.0,\"rms_norm_eps\":1e-5}\n")
+  (must "ep push" (rt/rt-epoch-push sess))
+  (let* ((d 512) (kv 256) (ff 512) (v 256)
+         (emb (rand-bf16! sess (fx* v d) 301))
+         (fnm (must "fnm" (rt/rt-fill sess 'bf16 d 1.0)))
+         (lmh (rand-bf16! sess (fx* v d) 302))
+         (ts (build-synth-layers! sess 0 2 d kv ff
+               (list (list "lm_head.weight" (list v d) lmh)
+                     (list "model.norm.weight" (list d) fnm)
+                     (list "model.embed_tokens.weight" (list v d) emb)))))
+    (must "save synth" (st/st-save! sess (cat dir "/model.safetensors") ts)))
+  (must "ep pop" (rt/rt-epoch-pop sess nil))
+  t)
+
+;; Appends layer l..ln-1 weights to safetensors entry list.
+(def- build-synth-layers! ((sess rt/RtSession) (l i64) (ln i64) (d i64) (kv i64) (ff i64)
+                           (acc (list any))) -> (list any) (!io !net !try)
+  (if (fx>= l ln) acc
+    (let* ((p (cat "model.layers." (str l) "."))
+           (s (fx* (fx+ l 1) 2000))
+           (an (must "an" (rt/rt-fill sess 'bf16 d 1.0)))
+           (mn (must "mn" (rt/rt-fill sess 'bf16 d 1.0)))
+           (wq (rand-bf16! sess (fx* d d) (fx+ s 1)))
+           (wk (rand-bf16! sess (fx* kv d) (fx+ s 2)))
+           (wv (rand-bf16! sess (fx* kv d) (fx+ s 3)))
+           (wo (rand-bf16! sess (fx* d d) (fx+ s 4)))
+           (wg (rand-bf16! sess (fx* ff d) (fx+ s 5)))
+           (wu (rand-bf16! sess (fx* ff d) (fx+ s 6)))
+           (wd (rand-bf16! sess (fx* d ff) (fx+ s 7))))
+      (build-synth-layers! sess (fx+ l 1) ln d kv ff
+        (append (list (list (cat p "input_layernorm.weight") (list d) an)
+                      (list (cat p "post_attention_layernorm.weight") (list d) mn)
+                      (list (cat p "self_attn.q_proj.weight") (list d d) wq)
+                      (list (cat p "self_attn.k_proj.weight") (list kv d) wk)
+                      (list (cat p "self_attn.v_proj.weight") (list kv d) wv)
+                      (list (cat p "self_attn.o_proj.weight") (list d d) wo)
+                      (list (cat p "mlp.gate_proj.weight") (list ff d) wg)
+                      (list (cat p "mlp.up_proj.weight") (list ff d) wu)
+                      (list (cat p "mlp.down_proj.weight") (list d ff) wd))
+                acc)))))
+
+;; Returns first trainable Qlora70Proj LoRA-B handle of layer 0.
+(def- first-lora70-b ((m ql70/Qlora70Model)) -> i64
+  (ql70/qlora70proj-b (nth 0 (ql70/qlora70layer-projs (nth 0 (ql70/qlora70model-layers m))))))
+
+;; Live 4-GPU TP4 worker: long-CoT CUDA-Graphed rollout (gen=64, seq=80) + 2 GRPO steps + active_handles==0.
+(def- worker-gpu-parity! ((rtbin str) (dir str) (rank i64) (port i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must "start m15" (rt/rt-start-device rtbin "cuda" rank)))
+         (res (xa-try (lambda ()
+                        (let* ((mesh (must "mesh" (ql70/qlora70-init-mesh! sess rank 4 4 1 port "m15r6")))
+                               (qcfg (ql/make-qloraconfig 16 2.0 128 t 0.01 0.9 0.999 0.00000001 0.01 1.0 64))
+                               (model (must "load synth" (ql70/qlora70-load-dir! sess mesh dir qcfg 42)))
+                               (ro (must "ro new" (rl70/rl70-rollout-new! sess model 2 2 96)))
+                               (prompts (list (mk-seq 0 16 11 nil) (mk-seq 0 16 41 nil)))
+                               (gr (must "ro gen" (rl70/rl70-rollout-generate! sess ro prompts 64 0.8 0.95 0 19)))
+                               (comps (car gr))
+                               (_sv (write-file (cat dir "/toks_r" (str rank) ".txt") (str comps)))
+                               (eng (must "grpo eng" (rl70/rl70-engine-new! sess model 4 80)))
+                               (pk (rl70/rl70-pack-rollout-batch prompts comps 2 80 1))
+                               (advs (rl70/rl70-expand-seq-adv
+                                       (rl70/rl70-grpo-advantages (list 1.0 0.0 0.25 0.75) 2) 80))
+                               (hb (first-lora70-b model))
+                               (b0 (must "dl b0" (rt/rt-download-f32 sess hb)))
+                               (gs1 (must "grpo1" (rl70/rl70-grpo-step! sess eng (car pk) (cdr pk) advs 0.2 0.04 1 0.01)))
+                               (l1 (get gs1 "loss"))
+                               (b1 (must "dl b1" (rt/rt-download-f32 sess hb)))
+                               (d1 (l2-diff b0 b1 0 (len b0) 0.0))
+                               (gs2 (must "grpo2" (rl70/rl70-grpo-step! sess eng (car pk) (cdr pk) advs 0.2 0.04 1 0.01)))
+                               (l2 (get gs2 "loss"))
+                               (b2 (must "dl b2" (rt/rt-download-f32 sess hb)))
+                               (d2 (l2-diff b1 b2 0 (len b1) 0.0)))
+                          (check! "4 long-CoT completions generated" (fx= (length comps) 4))
+                          (check! "completion[0] len == 64" (fx= (length (nth 0 comps)) 64))
+                          (check! "GRPO loss1 finite" (num/f64-finite-p l1))
+                          (check! "GRPO loss2 finite" (num/f64-finite-p l2))
+                          (check! "GRPO step1 L2(delta_B) > 1e-6" (f64> d1 0.000001))
+                          (check! "GRPO step2 L2(delta_B) > 1e-6" (f64> d2 0.000001))
+                          (if (fx= rank 0)
+                            (print-err (cat "  [PASS] 4-GPU TP4 long-CoT rollout (gen=64, seq=80) + 2x GRPO (l1="
+                                            (str l1) " l2=" (str l2) " dB1=" (str d1) " dB2=" (str d2) ")"))
+                            nil)
+                          (rl70/rl70-engine-free! sess eng)
+                          (rl70/rl70-rollout-free! sess ro)
+                          (ql70/qlora70-model-free! sess model)
+                          (ql70/qlora70-destroy-mesh! sess mesh)
+                          (ql70/qlora70-check-clean! sess))))))
+    (rt/rt-stop sess)
+    (if (eq (at res 0) 'ok) 0 (progn (print-err (cat "m15r6 r" (str rank) " ERR: " (str (at res 1)))) 1))))
+
+;; Spawns 4 TP4 worker processes of self.
+(def- spawn-ranks! ((self str) (r i64) (extra (list str)) (acc (list any))) -> (list any) (!io !exec !try)
+  (if (fx>= r 4) (reverse acc)
+    (spawn-ranks! self (fx+ r 1) extra
+      (cons (proc-spawn (append (list self "--role" "worker") (append extra (list "--rank" (str r))))) acc))))
+
+;; Waits for all spawned worker processes.
+(def- wait-all! ((ps (list any)) (acc (list i64))) -> (list i64) (!io !exec !try)
+  (if (null ps) (reverse acc) (wait-all! (cdr ps) (cons (proc-wait (car ps)) acc))))
+
+;; True iff all exit codes are 0.
+(def- all-zero ((xs (list i64))) -> bool
+  (cond ((null xs) t) ((fx= (car xs) 0) (all-zero (cdr xs))) (t nil)))
+
+;; Verifies one script's SHA-256 (fail-closed).
+(def- verify-sha! ((sha-map any) (rel str)) -> bool (!io !fs-ro !exec !try)
+  (let ((expected (get-or sha-map rel nil)))
+    (check! (cat "script_sha256 present for " rel) (not (null expected)))
+    (let* ((res (sh/exec-cmd (list "sha256sum" rel) nil))
+           (actual (s/trim (car (s/split-char (at res 1) 32)))))
+      (check! (cat "script_sha256 match for " rel) (equal actual expected)))))
+
+;; Verifies one reasoning cell's reps_ms, medians, rollout share/tps, weight_sync, and speedup math.
+(def- verify-cell! ((res-map any) (key str)) -> bool
+  (let* ((cell (sj/jget-map res-map key (map)))
+         (am (sj/jget-map cell "alien_ml" (map)))
+         (pm (sj/jget-map cell "pytorch" (map)))
+         (ar (sj/jget-vec am "reps_ms" (vec)))
+         (pr (sj/jget-vec pm "reps_ms" (vec)))
+         (a-rep (sj/jget-f64 am "total_ms" -1.0))
+         (p-rep (sj/jget-f64 pm "total_ms" -1.0))
+         (a-ro (sj/jget-f64 am "rollout_ms" -1.0))
+         (p-ro (sj/jget-f64 pm "rollout_ms" -1.0))
+         (a-ws (sj/jget-f64 am "weight_sync_ms" -1.0))
+         (a-sh (sj/jget-f64 am "rollout_share_pct" -1.0))
+         (a-tps (sj/jget-f64 am "rollout_tok_per_s" -1.0))
+         (sp (sj/jget-f64 cell "speedup_vs_pt" -1.0)))
+    (check! (cat key " alien reps_ms len==3") (fx= (len ar) 3))
+    (check! (cat key " pt reps_ms len==3") (fx= (len pr) 3))
+    (check! (cat key " weight_sync_ms == 0") (f64< (f64abs a-ws) 0.0001))
+    (check! (cat key " rollout_ms > 0") (and (f64> a-ro 0.0) (f64> p-ro 0.0)))
+    (check! (cat key " rollout_share_pct in (0,100)") (and (f64> a-sh 0.0) (f64< a-sh 100.0)))
+    (check! (cat key " rollout_tok_per_s > 0") (f64> a-tps 0.0))
+    (let ((a-med (med3 (f64 (at ar 0)) (f64 (at ar 1)) (f64 (at ar 2))))
+          (p-med (med3 (f64 (at pr 0)) (f64 (at pr 1)) (f64 (at pr 2)))))
+      (check! (cat key " alien reported==median") (f64< (f64abs (f64- a-rep a-med)) 0.002))
+      (check! (cat key " pt reported==median") (f64< (f64abs (f64- p-rep p-med)) 0.002))
+      (check! (cat key " speedup_vs_pt matches") (f64< (f64abs (f64- sp (f64/ p-med a-med))) 0.02)))))
+
+;; Gate 4: Fail-closed verification of results_msl_4gpu_70b_reasoning_rl_oss.json.
+(def- gate-json! () -> bool (!io !fs-ro !exec !try)
+  (let ((path "bench/ml/results_msl_4gpu_70b_reasoning_rl_oss.json"))
+    (check! "results JSON must exist" (sh/file-p path))
+    (let* ((dec (must "json-decode" (sj/decode (sh/read-file-or path ""))))
+           (meta (sj/jget-map dec "meta" (map)))
+           (shas (sj/jget-map meta "script_sha256" (map)))
+           (results (sj/jget-map dec "results" (map))))
+      (verify-sha! shas "bench/ml/bench_msl_4gpu_70b_reasoning_rl_oss.aln")
+      (verify-sha! shas "bench/ml/bench_msl_4gpu_70b_reasoning_rl_oss.py")
+      (verify-sha! shas "tests/ml/m15_msl_4gpu_70b_reasoning_rl_oss_parity_test.aln")
+      (verify-cell! results "grpo_70b_reason_p2_g4_gen256")
+      (verify-cell! results "grpo_70b_reason_p2_g8_gen256")
+      (verify-cell! results "grpo_70b_reason_p2_g4_gen512")
+      (verify-cell! results "grpo_70b_reason_p1_g4_gen1024")
+      (print-err "  [PASS] Fail-closed JSON schema + 3-trial medians + 3/3 SHA-256 OK")
+      t)))
+
+;; Main entrypoint: CPU [SKIP] or full pure-host + 4-GPU TP4 long-CoT + fail-closed JSON parity.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((argv (sys-argv)) (self (car argv)) (args (cdr argv))
+         (role (opt-str args "--role" "coord"))
+         (rt-flag (opt-str args "--rt" ""))
+         (rt-env (sh/getenv "ALIEN_ML_RT_BIN"))
+         (rt-bin (cond ((fx> (len rt-flag) 0) rt-flag)
+                       ((and (stringp rt-env) (fx> (len rt-env) 0)) rt-env)
+                       (t ""))))
+    (cond
+      ((equal role "worker")
+       (worker-gpu-parity! rt-bin (opt-str args "--dir" "/tmp/m15_msl6_synth")
+                           (opt-int args "--rank" 0) (opt-int args "--port" 29761)))
+      ((not (sh/exists-p "/dev/nvidiactl"))
+       (progn (print "[SKIP] m15_msl_4gpu_70b_reasoning_rl_oss: no /dev/nvidiactl") 0))
+      (t
+       (let* ((rb (if (fx> (len rt-bin) 0) rt-bin (str (must "rt-build" (rt/rt-build-daemon "." nil)))))
+              (dir "/tmp/m15_msl6_synth")
+              (port (opt-int args "--port" 29761)))
+         (print-err "=== M15 MSL-6 4-GPU TP4 70B Long-CoT Reasoning GRPO Parity Test ===")
+         (gate-grpo-advantages!)
+         (gate-pack-long-cot!)
+         (let ((s0 (must "prep start" (rt/rt-start-device rb "cuda" 0))))
+           (write-synth-ckpt! s0 dir)
+           (rt/rt-stop s0))
+         (let* ((extra (list "--rt" rb "--dir" dir "--port" (str port)))
+                (rcs (wait-all! (spawn-ranks! self 0 extra nil) nil)))
+           (check! "all 4 TP4 workers exited 0" (all-zero rcs)))
+         (let ((t0 (read-file (cat dir "/toks_r0.txt"))))
+           (check! "rank 1 TP rollout consensus" (equal t0 (read-file (cat dir "/toks_r1.txt"))))
+           (check! "rank 2 TP rollout consensus" (equal t0 (read-file (cat dir "/toks_r2.txt"))))
+           (check! "rank 3 TP rollout consensus" (equal t0 (read-file (cat dir "/toks_r3.txt"))))
+           (print-err "  [PASS] Bit-exact 4-rank TP4 long-CoT CUDA-Graphed rollout consensus"))
+         (sh/rm-rf dir)
+         (gate-json!)
+         (print-err "M15_MSL_4GPU_70B_REASONING_RL_OSS_PARITY_PASSED")
+         0)))))

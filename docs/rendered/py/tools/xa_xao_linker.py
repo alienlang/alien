@@ -29,6 +29,11 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
+def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default
+    if not isinstance(v, list): raise TypeError("vec-get-or: expected vec")
+    if type(i) is not int: raise TypeError("index must be an integer")
+    k = i + len(v) if i < 0 else i
+    return v[k] if 0 <= k < len(v) else d
 def al_list_head_or(xs, d):  # head of list or default when empty
     if xs is None: return d
     if not isinstance(xs, (list, tuple)): raise TypeError("list-head-or: expected list")
@@ -36,7 +41,7 @@ def al_list_head_or(xs, d):  # head of list or default when empty
 
 # Return the single-line CLI usage string for alien-link.
 def xal_usage_line() -> str:
-    return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [--json] | --self-test | --help"
+    return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--json] | --self-test | --help"
 
 # Check whether the leading CLI argument requests help (--help or -h).
 def xal_help_arg_p(cli_args: XalStrlist) -> bool:
@@ -59,6 +64,9 @@ def xa_cli_main() -> int:
         elif al_eq(opts, sym("help")):
             print(xal_usage_line())
             return 0
+        elif (al_truthy(al_at(opts, 7)) and al_truthy(al_at(opts, 10))):
+            print("ERROR: --verify-ir cannot be combined with --self-test")
+            return 1
         elif al_truthy(al_at(opts, 7)):
             stats, serr = xal_run_self_test_all(al_at(opts, 2))
             if al_truthy(serr):
@@ -93,14 +101,25 @@ def xa_cli_main() -> int:
             workers = al_at(opts, 4)
             bss_sz = al_at(opts, 5)
             as_json = al_at(opts, 6)
-            tc_mode = al_at(opts, 9)
+            a64_lse = al_vec_get_or(opts, 14, "")
+            mode = xal_compiler_build_mode_ex(
+                al_at(opts, 9),
+                al_at(opts, 10),
+                al_vec_get_or(opts, 11, ""),
+                al_vec_get_or(opts, 12, None),
+                al_vec_get_or(opts, 13, ""),
+                a64_lse
+            )
             target = al_at(opts, 8)
-            if (al_equal(man, "") or al_equal(out_elf, "") or al_equal(comp, "")):
+            if ((not al_equal(a64_lse, "")) and (not al_equal(target, "aarch64-linux"))):
+                print(("ERROR: " + ("--no-a64-lse" if al_equal(a64_lse, "off") else "--a64-lse") + " is only supported on --target aarch64-linux"))
+                return 1
+            elif (al_equal(man, "") or al_equal(out_elf, "") or al_equal(comp, "")):
                 print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set")
                 return 1
             else:
                 cdir = (xal_path_join(xal_path_dirname(out_elf), ".xao_cache") if al_equal(cdir0, "") else cdir0)
-                st, berr = xal_build_manifest_target_tc(man, out_elf, comp, cdir, cons(workers, bss_sz), target, tc_mode)
+                st, berr = xal_build_manifest_target_tc(man, out_elf, comp, cdir, cons(workers, bss_sz), target, mode)
                 if al_truthy(berr):
                     print(("ERROR: " + berr))
                     return 1

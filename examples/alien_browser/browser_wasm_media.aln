@@ -1,0 +1,191 @@
+;;; examples/alien_browser/browser_wasm_media.aln -- Lazy on-demand Wasm32 media/PDF/FLAC/WAV/Zstd module
+;;; Loaded by the web/mobile shell only on first PDF, WAV/FLAC audio, or Zstd decode so the cold
+;;; primary browsing module (`browser_wasm_web.aln`) stays lean and zero-bloat.
+;;; Zero Wasm imports. Exports:
+;;;   - `alien_wasm_alloc`, `alien_wasm_free`, `alien_wasm_reset` (emitted by wasm32-web runtime)
+;;;   - `browser_media_load_pdf_json`: untrusted PDF -> WebPage metadata + extracted text/link count JSON
+;;;   - `browser_media_decode_audio_json`: untrusted WAV/FLAC -> strict V10 AudioLimits metadata JSON
+;;;   - `browser_media_decode_audio_pcm`: untrusted WAV/FLAC -> little-endian signed 16-bit PCM bytes
+;;;   - `browser_media_decode_zstd`: untrusted RFC 8878 Zstd body -> bounded decompressed bytes
+;;;   - `browser_media_decode_image_rgba`: untrusted PNG/JPEG/GIF/WebP/BMP/SVG -> `[w:u32][h:u32][rgba...]`
+;;;   - `browser_media_decode_data_uri_rgba`: untrusted `data:image/*` URI -> `[w:u32][h:u32][rgba...]`
+;;; Build: build/alien --target wasm32-web -O2 --wasm-strip --lib-dir lib \
+;;;          --file examples/alien_browser/browser_wasm_media.aln --out-obj alien_browser_media.wasm
+
+(import result :as res)
+(import json :as json)
+(import browser.limits :as lim)
+(import browser.paint :as pt)
+(import browser.web_engine :as we)
+(import browser.web_media :as wm)
+(import browser.web_v10 :as w10)
+(import browser.decode :as dec)
+
+;; Maximum input byte budget accepted by media FFI entrypoints (16 MiB).
+(def- max-media-bytes () -> i64 16777216)
+
+;; Write byte string into caller linear-memory buffer; returns len or (-1 - len) if resize needed.
+(def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((n (len s)))
+    (if (or (ffi-ptr-null? out-buf) (fx< out-cap n))
+      (fx- -1 n)
+      (progn (ffi-write-bytes out-buf out-cap s) n))))
+
+
+;; Escape HTML special characters in extracted PDF text lines for safe rendering in the web shell.
+(def- esc-html-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte s i)))
+      (cond
+        ((fx= b 38) (esc-html-go s (fx+ i 1) n (strbuf-push-str! sb "&amp;")))
+        ((fx= b 60) (esc-html-go s (fx+ i 1) n (strbuf-push-str! sb "&lt;")))
+        ((fx= b 62) (esc-html-go s (fx+ i 1) n (strbuf-push-str! sb "&gt;")))
+        ((fx= b 34) (esc-html-go s (fx+ i 1) n (strbuf-push-str! sb "&quot;")))
+        (t (esc-html-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+;; Render extracted PDF WebBox text lines into a clean, zero-script HTML document for the lean web shell.
+(def- pdf-boxes-html-go ((bs (vec we/WebBox)) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (or (fx>= i n) (fx>= i 1024))
+    (strbuf-to-str (strbuf-push-str! sb "</main></body></html>"))
+    (let* ((b (at bs i)) (txt (we/webbox-text b)) (px (we/webbox-font-px b)) (href (we/webbox-href b)))
+      (if (fx= (len txt) 0)
+        (pdf-boxes-html-go bs (fx+ i 1) n sb)
+        (let* ((esc (esc-html-go txt 0 (len txt) (strbuf-new (fx+ (len txt) 8))))
+               (tag (cond ((fx>= px 20) "h2") ((fx>= px 16) "h3") (t "p")))
+               (line (if (fx> (len href) 0)
+                       (cat "<p><a href=\"" (esc-html-go href 0 (len href) (strbuf-new (len href))) "\">" esc "</a></p>")
+                       (cat "<" tag ">" esc "</" tag ">"))))
+          (pdf-boxes-html-go bs (fx+ i 1) n (strbuf-push-str! sb line)))))))
+
+;; Build a clean zero-script HTML viewer page from a laid-out PDF WebPage.
+(def- pdf-page-to-html ((pg we/WebPage) (dk bool)) -> str
+  (let* ((bg (if dk "#0f172a" "#ffffff")) (fg (if dk "#e2e8f0" "#0f172a"))
+         (hdr (cat "<!doctype html><html><head><meta charset=\"utf-8\"><title>"
+                   (esc-html-go (we/webpage-title pg) 0 (len (we/webpage-title pg)) (strbuf-new 32))
+                   "</title><style>body{margin:0;padding:28px 36px;background:" bg ";color:" fg
+                   ";font-family:sans-serif;line-height:1.55;}main{max-width:780px;margin:0 auto;}"
+                   "h2,h3{margin:14px 0 6px;}p{margin:6px 0;}</style></head><body><main>"))
+         (bs (we/webpage-boxes pg)))
+    (pdf-boxes-html-go bs 0 (len bs) (strbuf-push-str! (strbuf-new 1024) hdr))))
+
+;; Count boxes with non-empty href in bs[i, n) for PDF status reporting.
+(def- count-link-boxes ((bs (vec we/WebBox)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (count-link-boxes bs (fx+ i 1) n (if (fx> (len (we/webbox-href (at bs i))) 0) (fx+ acc 1) acc))))
+
+;; Decode untrusted PDF bytes via w10/web-load-pdf-page-v10 under BrowserLimits and return JSON summary.
+(def browser-media-load-pdf-json ((url-ptr any) (url-len i64) (pdf-ptr any) (pdf-len i64) (w i64) (h i64)
+                                  (dark i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< url-len 1) (fx> url-len 8192) (ffi-ptr-null? url-ptr)
+         (fx< pdf-len 1) (fx> pdf-len (max-media-bytes)) (ffi-ptr-null? pdf-ptr)
+         (fx< w 1) (fx< h 1) (fx< out-cap 0)) -1)
+    (t
+     (with-arena
+       (let* ((url (ffi-read-str url-ptr url-len))
+              (raw (ffi-read-str pdf-ptr pdf-len))
+              (dk (not (fx= dark 0)))
+              (pg (w10/web-load-pdf-page-v10 url raw w h dk nil nil nil nil nil nil (lim/browser-default-limits)))
+              (bs (we/webpage-boxes pg))
+              (nlinks (count-link-boxes bs 0 (len bs) 0)))
+         (write-out (cat "{\"ok\":true,\"is_pdf\":true,\"title\":" (json/quote-str (we/webpage-title pg))
+                         ",\"url\":" (json/quote-str (we/webpage-url pg))
+                         ",\"content_h\":" (str (we/webpage-content-h pg))
+                         ",\"boxes\":" (str (len bs))
+                         ",\"links\":" (str nlinks)
+                         ",\"html\":" (json/quote-str (pdf-page-to-html pg dk)) "}")
+                    out-buf out-cap))))))
+
+;; Decode untrusted WAV or FLAC bytes under strict V10 AudioLimits and write metadata JSON into out-buf.
+(def browser-media-decode-audio-json ((raw-ptr any) (raw-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< raw-len 0) (fx> raw-len (max-media-bytes)) (fx< out-cap 0) (ffi-ptr-null? raw-ptr)) -1)
+    (t
+     (with-arena
+       (write-out (w10/web-decode-audio-wav-json (ffi-read-str raw-ptr raw-len)) out-buf out-cap)))))
+
+;; Decode untrusted WAV or FLAC bytes into contiguous little-endian signed 16-bit interleaved PCM bytes;
+;; returns byte length (>= 0), or -1 on decode error or output buffer overflow.
+(def browser-media-decode-audio-pcm ((raw-ptr any) (raw-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< raw-len 0) (fx> raw-len (max-media-bytes)) (fx< out-cap 0) (ffi-ptr-null? raw-ptr)) -1)
+    (t
+     (with-arena
+       (match (w10/web-decode-audio-wav-pcm (ffi-read-str raw-ptr raw-len))
+         ((res/Err _) -1)
+         ((res/Ok pcm)
+          (let ((n (len pcm)))
+            (if (or (ffi-ptr-null? out-buf) (fx< out-cap n))
+              -1
+              (progn (ffi-write-bytes out-buf out-cap pcm) n)))))))))
+
+;; Decode untrusted RFC 8878 Zstandard bytes under strict bomb/window/sequence budgets into out-buf;
+;; returns decompressed byte length (>= 0), (-1 - need) if out-cap is too small, or -1 on error.
+(def browser-media-decode-zstd ((raw-ptr any) (raw-len i64) (max-out i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< raw-len 0) (fx> raw-len (max-media-bytes)) (fx< max-out 0) (fx< out-cap 0) (ffi-ptr-null? raw-ptr)) -1)
+    (t
+     (with-arena
+       (match (dec/decode-zstd-body (ffi-read-str raw-ptr raw-len) max-out)
+         ((res/Err _) -1)
+         ((res/Ok out) (write-out out out-buf out-cap)))))))
+
+;; Pack a BitmapAsset into `[w:u32-le][h:u32-le][rgba...]` binary bytes for zero-JSON Wasm32 transfer.
+(def- pack-bitmap-rgba ((bm pt/BitmapAsset)) -> str
+  (let* ((bw (pt/bitmapasset-w bm))
+         (bh (pt/bitmapasset-h bm))
+         (rgba (pt/bitmapasset-rgba bm))
+         (need (fxshl (fx* bw bh) 2))
+         ((s0 !strbuf) (strbuf-new 8))
+         ((s1 !strbuf) (strbuf-push-byte! s0 (fxand bw 255)))
+         ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr bw 8) 255)))
+         ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr bw 16) 255)))
+         ((s4 !strbuf) (strbuf-push-byte! s3 (fxand (fxshr bw 24) 255)))
+         ((s5 !strbuf) (strbuf-push-byte! s4 (fxand bh 255)))
+         ((s6 !strbuf) (strbuf-push-byte! s5 (fxand (fxshr bh 8) 255)))
+         ((s7 !strbuf) (strbuf-push-byte! s6 (fxand (fxshr bh 16) 255)))
+         ((s8 !strbuf) (strbuf-push-byte! s7 (fxand (fxshr bh 24) 255))))
+    (cat (strbuf-to-str s8) (bytes-from-tvec rgba 0 need))))
+
+;; Decode untrusted PNG/JPEG/GIF/WebP/BMP/SVG bytes into `[w:u32][h:u32][rgba...]` written into out-ptr;
+;; returns total written byte length `8 + w*h*4`, (-1 - need) if out-cap is too small, or -1 on decode error.
+(def browser-media-decode-image-rgba ((in-ptr any) (in-len i64) (max-dim i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< in-len 1) (fx> in-len (max-media-bytes)) (fx< max-dim 1) (fx< out-cap 0) (ffi-ptr-null? in-ptr)) -1)
+    (t
+     (with-arena
+       (match (wm/web-decode-image-packed (ffi-read-str in-ptr in-len) max-dim (lim/browser-default-limits))
+         ((res/Err _) -1)
+         ((res/Ok packed) (write-out packed out-ptr out-cap)))))))
+
+;; Decode an untrusted `data:image/*` URI via `wm/web-decode-data-uri-image` into `[w:u32][h:u32][rgba...]`;
+;; returns total written byte length `8 + w*h*4`, (-1 - need) if out-cap is too small, or -1 on decode error.
+(def browser-media-decode-data-uri-rgba ((uri-ptr any) (uri-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< uri-len 10) (fx> uri-len 524288) (fx< out-cap 0) (ffi-ptr-null? uri-ptr)) -1)
+    (t
+     (with-arena
+       (match (wm/web-decode-data-uri-image (ffi-read-str uri-ptr uri-len) (lim/browser-default-limits))
+         ((res/Err _) -1)
+         ((res/Ok bm) (write-out (pack-bitmap-rgba bm) out-ptr out-cap)))))))
+
+(export-c "browser_media_load_pdf_json" browser-media-load-pdf-json
+  ((url-ptr c-ptr) (url-len i64) (pdf-ptr c-ptr) (pdf-len i64) (w i64) (h i64) (dark i64)
+   (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_media_decode_audio_json" browser-media-decode-audio-json
+  ((raw-ptr c-ptr) (raw-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_media_decode_audio_pcm" browser-media-decode-audio-pcm
+  ((raw-ptr c-ptr) (raw-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_media_decode_zstd" browser-media-decode-zstd
+  ((raw-ptr c-ptr) (raw-len i64) (max-out i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_media_decode_image_rgba" browser-media-decode-image-rgba
+  ((in-ptr c-ptr) (in-len i64) (max-dim i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_media_decode_data_uri_rgba" browser-media-decode-data-uri-rgba
+  ((uri-ptr c-ptr) (uri-len i64) (out-ptr c-ptr) (out-cap i64)) -> i64)

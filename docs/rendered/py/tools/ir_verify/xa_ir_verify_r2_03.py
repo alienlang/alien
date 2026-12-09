@@ -32,8 +32,6 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
@@ -89,7 +87,7 @@ def xav_cd_clr_ptr60(cd, mask):
 # (`fpm` key 39 bit 0) and r13(8192) when not saved (`fpm` key 39 bit 1). Saving r12/r13 seeds their bit into `cd.adr`
 # so they stay tracked as addresses until overwritten with a non-address, and monotone joins preserve one-arm paths.
 def xav_amir_fixed_adr_mask(fpm: XaiFpMap) -> int:
-    if al_num_eq(al_len(fpm), 0):
+    if al_truthy(xav_fpm_bare_p(fpm)):
         return 12336
     else:
         nhr = al_map_get_or(fpm, 39, 0)
@@ -100,7 +98,7 @@ def xav_amir_fixed_adr_mask(fpm: XaiFpMap) -> int:
 # local
 def xav_amir_adr_reg_p(r: int, amask: int, aux: int, fpm: XaiFpMap, cd: int) -> bool:
     b = xav_bitm(r)
-    if al_num_eq(al_len(fpm), 0):
+    if al_truthy(xav_fpm_bare_p(fpm)):
         return al_bool((not al_num_eq(((12336 | (amask | (((aux >> 32) & 65535) | xav_cd_adr(cd)))) & b), 0)))
     else:
         return (
@@ -130,7 +128,7 @@ def xav_amir_adr_any_p(mask: int, amask: int, aux: int, fpm: XaiFpMap, cd: int, 
     if al_num_eq(mask, 0):
         return None
     else:
-        empty_p = al_bool(al_num_eq(al_len(fpm), 0))
+        empty_p = xav_fpm_bare_p(fpm)
         fast_mask = ((12336 if al_truthy(empty_p) else xav_amir_fixed_adr_mask(fpm)) | (amask | (((aux >> 32) & 65535) | (xav_cd_adr(cd) | (0 if al_truthy(empty_p) else (al_map_get_or(fpm, 36, 0) | al_map_get_or(fpm, 37, 0)))))))
         if (not al_num_eq((mask & fast_mask), 0)):
             return True
@@ -270,7 +268,8 @@ def xav_amir_adr_cd_load(ins: list[Any], op: int, st: XaiAmirSt, cd: int, wmask:
             return (cd & (clr ^ -1))
     elif (be is None):
         w = (lambda __xar_k: (1 if al_equal(__xar_k, 38) else (2 if al_equal(__xar_k, 143) else (4 if al_equal(__xar_k, 135) else 8))))(op)
-        if ((al_len(fpm) > 0) and al_truthy(xav_amir_tcb_any_word_p(xav_i2(ins), xav_i3(ins), w, fpm))):
+        if ((not al_truthy(xav_fpm_bare_p(fpm))) and
+            al_truthy(xav_amir_tcb_any_word_p(xav_i2(ins), xav_i3(ins), w, fpm))):
             return ((cd & (clr ^ -1)) | al_wrap(((wmask & 65487) << 21)))
         elif al_num_eq((cd & clr), 0):
             return cd
@@ -366,7 +365,7 @@ def xav_amir_adr_cd_rmw(ins: list[Any], op: int, st: XaiAmirSt, cd: int, wmask: 
                     )
             )(al_wrap((al_wrap((be + off)) + 8)))
         )
-    ) if (not (be is None)) else (xav_amir_tcb_any_word_p(base, off, 8, fpm) if (al_truthy(xav_cd_k59_p(cd)) and (al_len(fpm) > 0)) else None))
+    ) if (not (be is None)) else (xav_amir_tcb_any_word_p(base, off, 8, fpm) if (al_truthy(xav_cd_k59_p(cd)) and (not al_truthy(xav_fpm_bare_p(fpm)))) else None))
     keep_rax = (xav_amir_adr_reg_p(0, amask, aux, fpm, cd) if al_num_eq(op, 74) else None)
     set_adr = (al_wrap((db << 21)) if (al_truthy(bad_ld) or al_truthy(keep_rax)) else 0)
     set_p60 = (
@@ -377,7 +376,7 @@ def xav_amir_adr_cd_rmw(ins: list[Any], op: int, st: XaiAmirSt, cd: int, wmask: 
     set_k59 = (
         36028797018963968
         if ((not al_truthy(xav_cd_k59_p(cd))) and
-            (al_len(fpm) > 0) and
+            (not al_truthy(xav_fpm_bare_p(fpm))) and
             al_truthy(xav_amir_tcb_any_word_p(base, off, 8, fpm)) and
             al_truthy(xav_amir_adr_taint_src_p(src, rsp, framed, amask, aux, nfx, fpm, cd)))
         else 0
@@ -517,7 +516,7 @@ def xav_amir_adr_cd_xmm_ld(ins: list[Any], op: int, st: XaiAmirSt, cd: int) -> i
     w = (lambda __xar_k: (4 if al_equal(__xar_k, 114) or al_equal(__xar_k, 126) else (8 if al_equal(__xar_k, 95) or al_equal(__xar_k, 111) else (16 if al_equal(__xar_k, 81) or al_equal(__xar_k, 97) or al_equal(__xar_k, 134) or al_equal(__xar_k, 171) else 32))))(op)
     if (al_truthy(xav_amir_adr_xmm_ld_be_p(be, xav_i3(ins), w, framed, rslots)) or
         (al_truthy(xav_cd_k59_p(cd)) and
-            (al_len(fpm) > 0) and
+            (not al_truthy(xav_fpm_bare_p(fpm))) and
             al_truthy(xav_amir_tcb_any_word_p(xav_i2(ins), xav_i3(ins), w, fpm)))):
         return (cd | 9007199254740992)
     else:
@@ -554,11 +553,11 @@ def xav_amir_adr_cd_fast(ins, prev_ins, op, mkind, base, st, cd0, fpm, amask, au
 def xav_amir_adr_cd_step(ins: list[Any], prev_ins, st: XaiAmirSt, cd: int, rw: int, code_lbls: XaiStrSet) -> int:
     op = head(ins)
     __xar_case_k = op
-    if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 20) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 46) or al_equal(__xar_case_k, 47) or al_equal(__xar_case_k, 48) or al_equal(__xar_case_k, 49) or al_equal(__xar_case_k, 50) or al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 59) or al_equal(__xar_case_k, 60) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 105) or al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 112) or al_equal(__xar_case_k, 113) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 123) or al_equal(__xar_case_k, 124) or al_equal(__xar_case_k, 125) or al_equal(__xar_case_k, 129) or al_equal(__xar_case_k, 130) or al_equal(__xar_case_k, 131) or al_equal(__xar_case_k, 133) or al_equal(__xar_case_k, 142) or al_equal(__xar_case_k, 150) or al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 155) or al_equal(__xar_case_k, 156) or al_equal(__xar_case_k, 157) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 161) or al_equal(__xar_case_k, 162) or al_equal(__xar_case_k, 164) or al_equal(__xar_case_k, 165) or al_equal(__xar_case_k, 166) or al_equal(__xar_case_k, 167) or al_equal(__xar_case_k, 168) or al_equal(__xar_case_k, 169) or al_equal(__xar_case_k, 170) or al_equal(__xar_case_k, 172) or al_equal(__xar_case_k, 173) or al_equal(__xar_case_k, 174) or al_equal(__xar_case_k, 175) or al_equal(__xar_case_k, 176) or al_equal(__xar_case_k, 178) or al_equal(__xar_case_k, 179) or al_equal(__xar_case_k, 180) or al_equal(__xar_case_k, 181) or al_equal(__xar_case_k, 184) or al_equal(__xar_case_k, 185) or al_equal(__xar_case_k, 186) or al_equal(__xar_case_k, 188) or al_equal(__xar_case_k, 190) or al_equal(__xar_case_k, 191):
+    if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 20) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 46) or al_equal(__xar_case_k, 47) or al_equal(__xar_case_k, 48) or al_equal(__xar_case_k, 49) or al_equal(__xar_case_k, 50) or al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 59) or al_equal(__xar_case_k, 60) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 82) or al_equal(__xar_case_k, 83) or al_equal(__xar_case_k, 85) or al_equal(__xar_case_k, 86) or al_equal(__xar_case_k, 87) or al_equal(__xar_case_k, 88) or al_equal(__xar_case_k, 89) or al_equal(__xar_case_k, 90) or al_equal(__xar_case_k, 91) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 99) or al_equal(__xar_case_k, 100) or al_equal(__xar_case_k, 101) or al_equal(__xar_case_k, 102) or al_equal(__xar_case_k, 105) or al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 112) or al_equal(__xar_case_k, 113) or al_equal(__xar_case_k, 116) or al_equal(__xar_case_k, 117) or al_equal(__xar_case_k, 118) or al_equal(__xar_case_k, 119) or al_equal(__xar_case_k, 123) or al_equal(__xar_case_k, 124) or al_equal(__xar_case_k, 125) or al_equal(__xar_case_k, 129) or al_equal(__xar_case_k, 130) or al_equal(__xar_case_k, 131) or al_equal(__xar_case_k, 133) or al_equal(__xar_case_k, 142) or al_equal(__xar_case_k, 150) or al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 153) or al_equal(__xar_case_k, 154) or al_equal(__xar_case_k, 155) or al_equal(__xar_case_k, 156) or al_equal(__xar_case_k, 157) or al_equal(__xar_case_k, 158) or al_equal(__xar_case_k, 159) or al_equal(__xar_case_k, 160) or al_equal(__xar_case_k, 161) or al_equal(__xar_case_k, 162) or al_equal(__xar_case_k, 164) or al_equal(__xar_case_k, 165) or al_equal(__xar_case_k, 166) or al_equal(__xar_case_k, 167) or al_equal(__xar_case_k, 168) or al_equal(__xar_case_k, 169) or al_equal(__xar_case_k, 170) or al_equal(__xar_case_k, 172) or al_equal(__xar_case_k, 173) or al_equal(__xar_case_k, 174) or al_equal(__xar_case_k, 175) or al_equal(__xar_case_k, 176) or al_equal(__xar_case_k, 178) or al_equal(__xar_case_k, 179) or al_equal(__xar_case_k, 180) or al_equal(__xar_case_k, 181) or al_equal(__xar_case_k, 184) or al_equal(__xar_case_k, 185) or al_equal(__xar_case_k, 186) or al_equal(__xar_case_k, 188) or al_equal(__xar_case_k, 190) or al_equal(__xar_case_k, 191) or al_equal(__xar_case_k, 239) or al_equal(__xar_case_k, 240) or al_equal(__xar_case_k, 241) or al_equal(__xar_case_k, 242):
         return cd
     elif al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 144):
         fpm = al_at(st, 10)
-        if (al_num_eq(al_len(fpm), 0) or al_truthy(xav_cd_k59_p(cd))):
+        if (al_truthy(xav_fpm_bare_p(fpm)) or al_truthy(xav_cd_k59_p(cd))):
             return cd
         elif (al_truthy(xav_amir_tcb_any_word_p(xav_i1(ins), xav_i2(ins), (lambda __xar_k: (1 if al_equal(__xar_k, 39) else (2 if al_equal(__xar_k, 144) else (4 if al_equal(__xar_k, 136) else 8))))(op), fpm)) and
             al_truthy(xav_amir_adr_taint_src_p(xav_i3(ins), al_at(st, 0), xav_flag_pm(al_at(st, 2), 1), al_at(st, 3), al_at(st, 8), al_at(st, 9), fpm, cd))):
@@ -707,7 +706,7 @@ def xav_amir_adr_cd_step(ins: list[Any], prev_ins, st: XaiAmirSt, cd: int, rw: i
         fpm = al_at(st, 10)
         if (al_truthy(xav_cd_k57_p(cd)) and
             (not al_truthy(xav_cd_k59_p(cd))) and
-            (al_len(fpm) > 0) and
+            (not al_truthy(xav_fpm_bare_p(fpm))) and
             al_truthy(xav_amir_tcb_any_word_p(xav_i1(ins), xav_i2(ins), 1, fpm))):
             return (cd | 36028797018963968)
         else:

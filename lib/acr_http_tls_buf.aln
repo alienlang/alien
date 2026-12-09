@@ -4,7 +4,7 @@
 ;;; Internal sub-module: import lib/acr_http.aln (which keeps the public API) rather than this file.
 
 (module acr_http_tls_buf
-  (export tls-read-chunk tls-tail tls-gather-delim)
+  (export tls-read-chunk tls-read-chunk-dl tls-tail tls-gather-delim)
   (import acr_tls :as tls)
 
   ;; Absolute monotonic deadline for a timeout in milliseconds (a negative timeout waits indefinitely).
@@ -20,27 +20,28 @@
       (let ((left (fx- deadline-ns (sys-time-ns))))
         (if (fx<= left 0) 0 (fx+ (fx/ left 1000000) 1)))))
 
-  ;; Reads decrypted TLS application data, skipping up to rem-empty zero-length application-data records
-  ;; inside one deadline. RFC 8446 5.1 permits an empty fragment: it carries no data and is NOT end of
-  ;; stream, so it must keep the reader going rather than close the request like an authenticated
-  ;; close_notify would.
-  (def- tls-read-chunk-loop ((conn tls/TLSConnection) (deadline-ns i64) (rem-empty i64))
-                            -> (? (pair tls/TLSConnection str)) !io
-    (let ((rd (tls/acr-tls-read conn (tls-chunk-ms-left deadline-ns))))
+  ;; Skip legal empty application records under one deadline. TLS reports every terminal failure as nil,
+  ;; so classify expiry by the clock and never read again from a state whose read returned nil.
+  (def- tls-read-chunk-loop ((conn tls/TLSConnection) (deadline-ns i64) (rem-empty i64) (poll bool))
+    -> (tuple sym tls/TLSConnection str) !io
+    (let* ((ms (tls-chunk-ms-left deadline-ns))
+           (rd (if (and (fx= ms 0) (not poll)) nil (tls/acr-tls-read conn ms))))
       (cond
-        ((null rd) nil)
-        ((eq (cdr rd) 'eof) (cons (car rd) ""))
-        ((not (stringp (cdr rd))) nil)
-        ((fx= (len (cdr rd)) 0)
-         (if (fx<= rem-empty 0)
-           nil
-           (tls-read-chunk-loop (car rd) deadline-ns (fx- rem-empty 1))))
-        (t (cons (car rd) (cdr rd))))))
+        ((null rd) (vec (if (fx= (tls-chunk-ms-left deadline-ns) 0) 'timeout 'err) conn ""))
+        ((eq (cdr rd) 'eof) (vec 'ok (car rd) ""))
+        ((not (stringp (cdr rd))) (vec 'err (car rd) ""))
+        ((fx> (len (cdr rd)) 0) (vec 'ok (car rd) (cdr rd)))
+        ((fx> rem-empty 0) (tls-read-chunk-loop (car rd) deadline-ns (fx- rem-empty 1) poll))
+        (t (let ((_ (tls/acr-tls-close (car rd)))) (vec 'err (car rd) ""))))))
 
-  ;; Reads one decrypted TLS application data chunk, returning (? (pair TLSConnection str)) where ""
-  ;; means authenticated close_notify EOF (never an empty record).
+  ;; Read one TLS chunk under an absolute deadline; negative deadlines are already expired, not infinite.
+  (def tls-read-chunk-dl ((conn tls/TLSConnection) (deadline-ns i64)) -> (tuple sym tls/TLSConnection str) !io
+    (if (fx< deadline-ns 0) (vec 'timeout conn "") (tls-read-chunk-loop conn deadline-ns 16 nil)))
+
+  ;; Legacy chunk result collapsing timeout and error to nil; zero timeout permits a nonblocking read.
   (def tls-read-chunk ((conn tls/TLSConnection) (timeout-ms i64)) -> (? (pair tls/TLSConnection str)) !io
-    (tls-read-chunk-loop conn (tls-chunk-deadline timeout-ms) 16))
+    (let ((r (tls-read-chunk-loop conn (tls-chunk-deadline timeout-ms) 16 (fx= timeout-ms 0))))
+      (if (eq (at r 0) 'ok) (cons (at r 1) (at r 2)) nil)))
 
   ;; The last n bytes of s (all of s when shorter): the only bytes where a delimiter split across records can start.
   (def tls-tail ((s str) (n i64)) -> str

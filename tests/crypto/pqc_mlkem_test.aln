@@ -567,6 +567,30 @@
       (ckb "ntt transfer leaf 0" (leaf-ok vs rs 0))
       (ckb "ntt transfer leaf 7" (leaf-ok vs rs 7)))))
 
+;; Regression: x4-xof after 0-byte prefix emits block 0 (not block 1), and byte-decode-12-checked handles non-mult-4 n.
+(def- t-audit-regress ((tl Tally)) -> Tally
+  (let* ((r0 (s3/shake-x4 "a" "b" "c" "d" 168 0))
+         (x0 (s3/xof-squeeze-blocks (s3/x4-xof r0 0 0 168) 1))
+         (w0 (s3/shake128 "a" 168))
+         (x2 (s3/xof-squeeze-blocks (s3/x4-xof r0 2 0 168) 1))
+         (w2 (s3/shake128 "c" 168))
+         (d2 (n/byte-decode-12-checked (cat (bytes-byte 1) (bytes-byte 0) (bytes-byte 2)) 0 2))
+         (d2-ok (match d2 ((res/Ok v) (and (fx= (i64-vec-ref v 0) 1) (fx= (i64-vec-ref v 1) 32))) ((res/Err _) nil)))
+         (d2-neg (match (n/byte-decode-12-checked "abc" -1 2) ((res/Ok _) nil) ((res/Err _) t)))
+         (d2-short (match (n/byte-decode-12-checked "ab" 0 2) ((res/Ok _) nil) ((res/Err _) t)))
+         ;; B-03 regression: Keccak high-bit suffix (0x80) at rem = rate - 1 needs an extra padding block.
+         (z7 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+         (k1-hi (bytes-keccak-sponge z7 8 128 8))
+         (k4-hi (sub (bytes-keccak-xof4x (cat z7 z7 z7 z7) 8 128 8) 0 8)))
+    (->> tl
+      (ck "x4-xof outlen=0 stream 0 matches shake128" (he w0) (he (s3/xof-out x0)))
+      (ck "x4-xof outlen=0 stream 2 matches shake128" (he w2) (he (s3/xof-out x2)))
+      (ck "keccak 1x high-bit suffix ds=0x80 at rate-1 boundary" "c12eeb8c5266267c" (he k1-hi))
+      (ck "keccak 4x high-bit suffix ds=0x80 at rate-1 boundary" "c12eeb8c5266267c" (he k4-hi))
+      (ckb "byte-decode-12-checked n=2 decodes safely" d2-ok)
+      (ckb "byte-decode-12-checked rejects negative off" d2-neg)
+      (ckb "byte-decode-12-checked rejects 2-byte input for n=2" d2-short))))
+
 ;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
@@ -578,6 +602,7 @@
               (t-sha3-stream)
               (t-ntt)
               (t-ntt-leaf)
+              (t-audit-regress)
               (t-reduce)
               (t-encode)
               (t-sample)

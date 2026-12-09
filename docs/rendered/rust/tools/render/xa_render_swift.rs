@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 70 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 73 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -97,10 +97,12 @@ fn xar_sk_sanitize_blk_loop(s: String, i: i64, n: i64, seg: i64, acc: Val) -> St
         let cc = al_at(s, i);
         if ((cc == 0) || (cc == 10) || (cc == 13)) {
             xar_sk_sanitize_blk_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons(" ", xar_cge_flush(s, seg, i, acc)))
-        } else if ((cc == 42) && (al_wrap((i + 1)) < n) && (al_at(s, al_wrap((i + 1))) == 47)) {
-            xar_sk_sanitize_blk_loop(s, al_wrap((i + 2)), n, al_wrap((i + 2)), cons("* /", xar_cge_flush(s, seg, i, acc)))
-        } else if ((cc == 47) && (al_wrap((i + 1)) < n) && (al_at(s, al_wrap((i + 1))) == 42)) {
-            xar_sk_sanitize_blk_loop(s, al_wrap((i + 2)), n, al_wrap((i + 2)), cons("/ *", xar_cge_flush(s, seg, i, acc)))
+        } else if ((al_wrap((i + 1)) < n) &&
+            al_truthy(&({
+                let d = al_at(s, al_wrap((i + 1)));
+                (((cc == 42) && (d == 47)) || ((cc == 47) && (d == 42)))
+            }))) {
+            xar_sk_sanitize_blk_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons(" ", xar_cge_flush(s, seg, al_wrap((i + 1)), acc)))
         } else if (cc >= 128) {
             let k = xar_utf8_seq_len(s, i, n);
             if (k > 0) {
@@ -119,21 +121,91 @@ pub fn xar_sk_sanitize_blk_cmt(s: String) -> String {
     xar_sk_sanitize_blk_loop(s, 0, s.len(), 0, None)
 }
 
-/// Insert `?` on a rendered Swift/Kotlin type before any trailing ` /* ... */` comment, avoiding `??`.
+/// Skip a Swift/Kotlin nested `/* ... */` block comment starting right after its opening `/*`.
+// local
+fn xar_sk_skip_blk_cmt(s: String, i: i64, n: i64, cdepth: i64) -> i64 {
+    if ((cdepth <= 0) || (i >= n)) {
+        i
+    } else if ((al_wrap((i + 2)) <= n) && al_truthy(&(string_eq_at(s, i, "/*")))) {
+        xar_sk_skip_blk_cmt(s, al_wrap((i + 2)), n, al_wrap((cdepth + 1)))
+    } else if ((al_wrap((i + 2)) <= n) && al_truthy(&(string_eq_at(s, i, "*/")))) {
+        xar_sk_skip_blk_cmt(s, al_wrap((i + 2)), n, al_wrap((cdepth - 1)))
+    } else {
+        xar_sk_skip_blk_cmt(s, al_wrap((i + 1)), n, cdepth)
+    }
+}
+
+/// Index of the first top-level ` /* ` trailing comment outside every `[...]`, `<...>`, and `(...)`
+/// of rendered Swift/Kotlin type `s` (ignoring `->` and nested `/* ... */`), or -1.
+// local
+fn xar_sk_top_cmt(s: String, i: i64, n: i64, depth: i64) -> i64 {
+    if (i >= n) {
+        -1
+    } else if ((depth == 0) && (al_wrap((i + 4)) <= n) && al_truthy(&(string_eq_at(s, i, " /* ")))) {
+        i
+    } else if ((al_wrap((i + 2)) <= n) && al_truthy(&(string_eq_at(s, i, "/*")))) {
+        xar_sk_top_cmt(s, xar_sk_skip_blk_cmt(s, al_wrap((i + 2)), n, 1), n, depth)
+    } else if ((al_wrap((i + 2)) <= n) && al_truthy(&(string_eq_at(s, i, "->")))) {
+        xar_sk_top_cmt(s, al_wrap((i + 2)), n, depth)
+    } else if al_truthy(&({
+        let c = al_at(s, i);
+        ((c == 91) || ((c == 60) || (c == 40)))
+    })) {
+        xar_sk_top_cmt(s, al_wrap((i + 1)), n, al_wrap((depth + 1)))
+    } else if al_truthy(&({
+        let c = al_at(s, i);
+        ((c == 93) || ((c == 62) || (c == 41)))
+    })) {
+        xar_sk_top_cmt(s, al_wrap((i + 1)), n, (if (depth > 0) { al_wrap((depth - 1)) } else { 0 }))
+    } else {
+        xar_sk_top_cmt(s, al_wrap((i + 1)), n, depth)
+    }
+}
+
+/// True when `->` appears at top level (outside `[...]`, `<...>`, `(...)`, and `/* ... */`) in Swift/Kotlin type `s`.
+// local
+fn xar_sk_top_arrow_p(s: String, i: i64, n: i64, depth: i64) -> bool {
+    if (i >= n) {
+        None
+    } else if ((al_wrap((i + 2)) <= n) && al_truthy(&(string_eq_at(s, i, "/*")))) {
+        xar_sk_top_arrow_p(s, xar_sk_skip_blk_cmt(s, al_wrap((i + 2)), n, 1), n, depth)
+    } else if ((al_wrap((i + 2)) <= n) && al_truthy(&(string_eq_at(s, i, "->")))) {
+        if (depth == 0) {
+            true
+        } else {
+            xar_sk_top_arrow_p(s, al_wrap((i + 2)), n, depth)
+        }
+    } else if al_truthy(&({
+        let c = al_at(s, i);
+        ((c == 91) || ((c == 60) || (c == 40)))
+    })) {
+        xar_sk_top_arrow_p(s, al_wrap((i + 1)), n, al_wrap((depth + 1)))
+    } else if al_truthy(&({
+        let c = al_at(s, i);
+        ((c == 93) || ((c == 62) || (c == 41)))
+    })) {
+        xar_sk_top_arrow_p(s, al_wrap((i + 1)), n, (if (depth > 0) { al_wrap((depth - 1)) } else { 0 }))
+    } else {
+        xar_sk_top_arrow_p(s, al_wrap((i + 1)), n, depth)
+    }
+}
+
+/// Insert `?` on a rendered Swift/Kotlin type before any top-level trailing ` /* ... */` comment, avoiding `??`.
 pub fn xar_sk_make_optional(inner: String) -> String {
-    let cp = string_find(inner, " /* ", 0);
+    let n = inner.len();
+    let cp = xar_sk_top_cmt(inner, 0, n, 0);
     let base = if (cp >= 0) {
         (&inner[0..cp] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
     } else {
         inner
     };
     let tail_2 = if (cp >= 0) {
-        (&inner[cp..inner.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        (&inner[cp..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
     } else {
         ""
     };
     let blen = base.len();
-    let opt = (if ((blen > 0) && (al_at(base, al_wrap((blen - 1))) == 63)) { base } else { (if al_truthy(&(xar_str_contains_p(base, "->"))) { concat("(", base, ")?") } else { concat(base, "?") }) });
+    let opt = (if al_truthy(&(xar_sk_top_arrow_p(base, 0, blen, 0))) { concat("(", base, ")?") } else { (if ((blen > 0) && (al_at(base, al_wrap((blen - 1))) == 63)) { base } else { concat(base, "?") }) });
     concat(opt, tail_2)
 }
 

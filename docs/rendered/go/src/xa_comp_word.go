@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 64 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 75 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -114,16 +114,64 @@ func xaWordBuiltinInfo(name any) any {
 		return []any{4, "rt_b_bytes_aes256_gcm_seal", "rt_clo_bytes_aes256_gcm_seal"}
 	} else if alEqual(name, "bytes-aes256-gcm-open") {
 		return []any{4, "rt_b_bytes_aes256_gcm_open", "rt_clo_bytes_aes256_gcm_open"}
+	} else if alEqual(name, "bytes-aes128-gcm-seal-iv") {
+		return []any{4, "rt_b_bytes_aes128_gcm_seal_iv", "rt_clo_bytes_aes128_gcm_seal_iv"}
+	} else if alEqual(name, "bytes-aes128-gcm-open-iv") {
+		return []any{4, "rt_b_bytes_aes128_gcm_open_iv", "rt_clo_bytes_aes128_gcm_open_iv"}
+	} else if alEqual(name, "bytes-aes256-gcm-seal-iv") {
+		return []any{4, "rt_b_bytes_aes256_gcm_seal_iv", "rt_clo_bytes_aes256_gcm_seal_iv"}
+	} else if alEqual(name, "bytes-aes256-gcm-open-iv") {
+		return []any{4, "rt_b_bytes_aes256_gcm_open_iv", "rt_clo_bytes_aes256_gcm_open_iv"}
 	} else if alEqual(name, "bytes-chacha20-poly1305-seal") {
 		return []any{4, "rt_b_bytes_chacha20_poly1305_seal", "rt_clo_bytes_chacha20_poly1305_seal"}
 	} else if alEqual(name, "bytes-chacha20-poly1305-open") {
 		return []any{4, "rt_b_bytes_chacha20_poly1305_open", "rt_clo_bytes_chacha20_poly1305_open"}
+	} else if alEqual(name, "bytes-aes256-gcm-siv-seal") {
+		return []any{4, "rt_b_bytes_aes256_gcm_siv_seal", "rt_clo_bytes_aes256_gcm_siv_seal"}
+	} else if alEqual(name, "bytes-aes256-gcm-siv-open") {
+		return []any{4, "rt_b_bytes_aes256_gcm_siv_open", "rt_clo_bytes_aes256_gcm_siv_open"}
+	} else if alEqual(name, "secret-slot-from-bytes") {
+		return []any{1, "rt_b_secret_slot_from_bytes", "rt_clo_secret_slot_from_bytes"}
+	} else if alEqual(name, "secret-slot-random") {
+		return []any{1, "rt_b_secret_slot_random", "rt_clo_secret_slot_random"}
+	} else if alEqual(name, "secret-slot-len") {
+		return []any{1, "rt_b_secret_slot_len", "rt_clo_secret_slot_len"}
+	} else if alEqual(name, "secret-slot-wipe!") {
+		return []any{1, "rt_b_secret_slot_wipe", "rt_clo_secret_slot_wipe"}
+	} else if alEqual(name, "secret-slot-aead-seal") {
+		return []any{5, "rt_b_secret_slot_aead_seal", "rt_clo_secret_slot_aead_seal"}
+	} else if alEqual(name, "secret-slot-aead-open") {
+		return []any{5, "rt_b_secret_slot_aead_open", "rt_clo_secret_slot_aead_open"}
+	} else if alEqual(name, "secret-slot-hmac-into") {
+		return []any{3, "rt_b_secret_slot_hmac_into", "rt_clo_secret_slot_hmac_into"}
+	} else if alEqual(name, "secret-slot-hkdf-expand") {
+		return []any{4, "rt_b_secret_slot_hkdf_expand", "rt_clo_secret_slot_hkdf_expand"}
+	} else if alEqual(name, "secret-slot-hkdf-iv12") {
+		return []any{3, "rt_b_secret_slot_hkdf_iv12", "rt_clo_secret_slot_hkdf_iv12"}
+	} else if alEqual(name, "secret-slot-aes128-ecb") {
+		return []any{2, "rt_b_secret_slot_aes128_ecb", "rt_clo_secret_slot_aes128_ecb"}
+	} else if alEqual(name, "secret-slot-ct-eq") {
+		return []any{2, "rt_b_secret_slot_ct_eq", "rt_clo_secret_slot_ct_eq"}
 	} else if alEqual(name, "bytes-keccak-f1600") {
 		return []any{1, "rt_b_bytes_keccak_f1600", "rt_clo_bytes_keccak_f1600"}
 	} else if alEqual(name, "bytes-sha512") {
 		return []any{1, "rt_b_bytes_sha512", "rt_clo_bytes_sha512"}
 	} else if alEqual(name, "bytes-sha384") {
 		return []any{1, "rt_b_bytes_sha384", "rt_clo_bytes_sha384"}
+	} else if alEqual(name, "bytes-sha1") {
+		return []any{1, "rt_b_bytes_sha1", "rt_clo_bytes_sha1"}
+	} else if alEqual(name, "bytes-hmac-sha1") {
+		return []any{2, "rt_b_bytes_hmac_sha1", "rt_clo_bytes_hmac_sha1"}
+	} else if alEqual(name, "bytes-hmac-sha256-init") {
+		return []any{1, "rt_b_bytes_hmac_sha256_init", "rt_clo_bytes_hmac_sha256_init"}
+	} else if alEqual(name, "bytes-hmac-sha256-mac") {
+		return []any{2, "rt_b_bytes_hmac_sha256_mac", "rt_clo_bytes_hmac_sha256_mac"}
+	} else if alEqual(name, "bytes-blake2b") {
+		return []any{3, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b"}
+	} else if alEqual(name, "bytes-blake2b-param") {
+		return []any{5, "rt_b_bytes_blake2b_param", "rt_clo_bytes_blake2b_param"}
+	} else if alEqual(name, "bytes-modexp-ct") {
+		return []any{3, "rt_b_bytes_modexp_ct", "rt_clo_bytes_modexp_ct"}
 	} else if alEqual(name, "bytes-keccak-absorb") {
 		return []any{3, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb"}
 	} else if alEqual(name, "bytes-keccak-sponge") {
@@ -136,12 +184,24 @@ func xaWordBuiltinInfo(name any) any {
 		return []any{1, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"}
 	} else if alEqual(name, "bits->f64") {
 		return []any{1, "rt_b_bits_to_f64", "rt_clo_bits_to_f64"}
+	} else if alEqual(name, "f16-bits->f32") {
+		return []any{1, "rt_b_f16_bits_to_f32", "rt_clo_f16_bits_to_f32"}
+	} else if alEqual(name, "f32->f16-bits") {
+		return []any{1, "rt_b_f32_to_f16_bits", "rt_clo_f32_to_f16_bits"}
 	} else if alEqual(name, "i64-popcnt") {
 		return []any{1, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"}
 	} else if alEqual(name, "i64-ctz") {
 		return []any{1, "rt_b_i64_ctz", "rt_clo_i64_ctz"}
 	} else if alEqual(name, "i64-clz") {
 		return []any{1, "rt_b_i64_clz", "rt_clo_i64_clz"}
+	} else if alEqual(name, "crc32-ieee-str") {
+		return []any{4, "rt_b_crc32_ieee_str", "rt_clo_crc32_ieee_str"}
+	} else if alEqual(name, "crc32-ieee-u8-vec") {
+		return []any{4, "rt_b_crc32_ieee_u8_vec", "rt_clo_crc32_ieee_u8_vec"}
+	} else if alEqual(name, "adler32-update") {
+		return []any{4, "rt_b_adler32_update", "rt_clo_adler32_update"}
+	} else if alEqual(name, "adler32-combine") {
+		return []any{3, "rt_b_adler32_combine", "rt_clo_adler32_combine"}
 	} else {
 		return nil
 	}
@@ -169,6 +229,9 @@ func xaWordPure2P(hn any) any {
 		"bytes-u16be-at",
 		"bytes-u32be-at",
 		"fxmulhi",
+		"u8-vec-u16-at",
+		"u8-vec-u32-at",
+		"u8-vec-u56-at",
 	)
 }
 
@@ -195,8 +258,14 @@ func xaWordAead4P(hn any) any {
 		"bytes-aes128-gcm-open",
 		"bytes-aes256-gcm-seal",
 		"bytes-aes256-gcm-open",
+		"bytes-aes128-gcm-seal-iv",
+		"bytes-aes128-gcm-open-iv",
+		"bytes-aes256-gcm-seal-iv",
+		"bytes-aes256-gcm-open-iv",
 		"bytes-chacha20-poly1305-seal",
 		"bytes-chacha20-poly1305-open",
+		"bytes-aes256-gcm-siv-seal",
+		"bytes-aes256-gcm-siv-open",
 	)
 }
 
@@ -224,6 +293,44 @@ func xaWordSha512P(hn any) any {
 	return xaStrIn(hn, "bytes-sha512", "bytes-sha384")
 }
 
+// The RFC 7693 BLAKE2b builtins `(bytes-blake2b data out-len key)` and `(bytes-blake2b-param data out-len key salt personal)`.
+func xaWordBlake2bP(hn any, argc any) any {
+	if alEqual(hn, "bytes-blake2b") {
+		return alEqual(argc, 3)
+	} else if alEqual(hn, "bytes-blake2b-param") {
+		return alEqual(argc, 5)
+	} else {
+		return nil
+	}
+}
+
+// The FIPS 180-4 SHA-1 and RFC 2104 HMAC-SHA1 builtins `(bytes-sha1 data)` and `(bytes-hmac-sha1 key msg)`.
+func xaWordSha1P(hn any, argc any) any {
+	if alEqual(hn, "bytes-sha1") {
+		return alEqual(argc, 1)
+	} else if alEqual(hn, "bytes-hmac-sha1") {
+		return alEqual(argc, 2)
+	} else {
+		return nil
+	}
+}
+
+// The keyed HMAC-SHA256 midstate builtins `(bytes-hmac-sha256-init key)` and `(bytes-hmac-sha256-mac state64 msg)`.
+func xaWordHmacKeyedP(hn any, argc any) any {
+	if alEqual(hn, "bytes-hmac-sha256-init") {
+		return alEqual(argc, 1)
+	} else if alEqual(hn, "bytes-hmac-sha256-mac") {
+		return alEqual(argc, 2)
+	} else {
+		return nil
+	}
+}
+
+// The constant-time Montgomery modular exponentiation builtin `(bytes-modexp-ct base exp mod)`.
+func xaWordModexpP(hn any, argc any) any {
+	return (alEqual(hn, "bytes-modexp-ct") && alEqual(argc, 3))
+}
+
 // Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
 // f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
 // XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
@@ -246,18 +353,55 @@ func xaWordRetType(hn any, argc any) any {
 			return 1
 		}
 	} else if (alEqual(argc, 4) &&
-		alTruthy(xaStrIn(hn, "bytes-aes128-gcm-seal", "bytes-aes256-gcm-seal", "bytes-chacha20-poly1305-seal"))) {
+		alTruthy(xaStrIn(
+			hn,
+			"bytes-aes128-gcm-seal",
+			"bytes-aes256-gcm-seal",
+			"bytes-aes128-gcm-seal-iv",
+			"bytes-aes256-gcm-seal-iv",
+			"bytes-chacha20-poly1305-seal",
+			"bytes-aes256-gcm-siv-seal",
+		))) {
+		return "str"
+	} else if (alEqual(argc, 1) &&
+		alTruthy(xaStrIn(hn, "secret-slot-from-bytes", "secret-slot-random", "secret-slot-len"))) {
+		return 1
+	} else if (alEqual(argc, 5) && alEqual(hn, "secret-slot-aead-seal")) {
+		return "str"
+	} else if (alEqual(argc, 3) && alEqual(hn, "secret-slot-hmac-into")) {
+		return 1
+	} else if (alEqual(argc, 4) && alEqual(hn, "secret-slot-hkdf-expand")) {
+		return 1
+	} else if (alEqual(argc, 3) && alEqual(hn, "secret-slot-hkdf-iv12")) {
+		return "str"
+	} else if (alEqual(argc, 2) && alEqual(hn, "secret-slot-aes128-ecb")) {
 		return "str"
 	} else if (alEqual(argc, 1) && alEqual(hn, "f64->bits")) {
 		return "int"
-	} else if (alEqual(argc, 1) && alEqual(hn, "bits->f64")) {
+	} else if (alEqual(argc, 1) && alTruthy(xaStrIn(hn, "bits->f64", "f16-bits->f32"))) {
+		return "f64"
+	} else if (alEqual(argc, 1) && alEqual(hn, "f32->f16-bits")) {
+		return 1
+	} else if (alEqual(argc, 3) && alTruthy(xaStrIn(hn, "f64-fma", "f32-fma"))) {
 		return "f64"
 	} else if alTruthy(xaWordKeccakP(hn, argc)) {
 		return "str"
 	} else if (alEqual(argc, 1) && alTruthy(xaWordSha512P(hn))) {
 		return "str"
-	} else if (alEqual(argc, 4) && alTruthy(xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul"))) {
+	} else if alTruthy(xaWordBlake2bP(hn, argc)) {
+		return "str"
+	} else if alTruthy(xaWordSha1P(hn, argc)) {
+		return "str"
+	} else if alTruthy(xaWordHmacKeyedP(hn, argc)) {
+		return "str"
+	} else if alTruthy(xaWordModexpP(hn, argc)) {
+		return "str"
+	} else if (alEqual(argc, 4) && alTruthy(xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))) {
 		return "i64-vec"
+	} else if ((alEqual(argc, 4) &&
+			alTruthy(xaStrIn(hn, "crc32-ieee-str", "crc32-ieee-u8-vec", "adler32-update"))) ||
+		(alEqual(argc, 3) && alEqual(hn, "adler32-combine"))) {
+		return 1
 	} else {
 		return 0
 	}
@@ -294,7 +438,38 @@ func xaWordArgType(hn any, argc any, idx any) any {
 		}
 	} else if (alEqual(argc, 4) && alTruthy(xaWordAead4P(hn))) {
 		return "str"
-	} else if (alEqual(argc, 1) && alEqual(hn, "bits->f64")) {
+	} else if (alEqual(argc, 1) && alEqual(hn, "secret-slot-from-bytes")) {
+		return "str"
+	} else if (alEqual(argc, 1) &&
+		alTruthy(xaStrIn(hn, "secret-slot-random", "secret-slot-len", "secret-slot-wipe!"))) {
+		return 1
+	} else if (alEqual(argc, 5) && alTruthy(xaStrIn(hn, "secret-slot-aead-seal", "secret-slot-aead-open"))) {
+		if (idx < 2) {
+			return 1
+		} else {
+			return "str"
+		}
+	} else if (alEqual(argc, 3) && alTruthy(xaStrIn(hn, "secret-slot-hmac-into", "secret-slot-hkdf-iv12"))) {
+		if (idx < 2) {
+			return 1
+		} else {
+			return "str"
+		}
+	} else if (alEqual(argc, 4) && alEqual(hn, "secret-slot-hkdf-expand")) {
+		if alEqual(idx, 2) {
+			return "str"
+		} else {
+			return 1
+		}
+	} else if (alEqual(argc, 2) && alEqual(hn, "secret-slot-aes128-ecb")) {
+		if alEqual(idx, 0) {
+			return 1
+		} else {
+			return "str"
+		}
+	} else if (alEqual(argc, 2) && alEqual(hn, "secret-slot-ct-eq")) {
+		return 1
+	} else if (alEqual(argc, 1) && alTruthy(xaStrIn(hn, "bits->f64", "f16-bits->f32"))) {
 		return "int"
 	} else if alTruthy(xaWordKeccakP(hn, argc)) {
 		if alEqual(idx, 0) {
@@ -303,6 +478,18 @@ func xaWordArgType(hn any, argc any, idx any) any {
 			return 1
 		}
 	} else if (alEqual(argc, 1) && alTruthy(xaWordSha512P(hn))) {
+		return "str"
+	} else if alTruthy(xaWordBlake2bP(hn, argc)) {
+		if alEqual(idx, 1) {
+			return 1
+		} else {
+			return "str"
+		}
+	} else if alTruthy(xaWordSha1P(hn, argc)) {
+		return "str"
+	} else if alTruthy(xaWordHmacKeyedP(hn, argc)) {
+		return "str"
+	} else if alTruthy(xaWordModexpP(hn, argc)) {
 		return "str"
 	} else if (alEqual(argc, 4) && alEqual(hn, "i64-vec-ntt")) {
 		if alEqual(idx, 0) {
@@ -316,6 +503,34 @@ func xaWordArgType(hn any, argc any, idx any) any {
 		} else {
 			return 1
 		}
+	} else if (alEqual(argc, 4) && alEqual(hn, "i64-vec-ecc")) {
+		if alEqual(idx, 0) {
+			return "i64-vec"
+		} else if alEqual(idx, 1) {
+			return "str"
+		} else {
+			return 1
+		}
+	} else if (alEqual(argc, 4) && alEqual(hn, "crc32-ieee-str")) {
+		if alEqual(idx, 1) {
+			return "str"
+		} else {
+			return 1
+		}
+	} else if (alEqual(argc, 4) && alEqual(hn, "crc32-ieee-u8-vec")) {
+		if alEqual(idx, 1) {
+			return "u8-vec"
+		} else {
+			return 1
+		}
+	} else if (alEqual(argc, 4) && alEqual(hn, "adler32-update")) {
+		if alEqual(idx, 1) {
+			return 0
+		} else {
+			return 1
+		}
+	} else if (alEqual(argc, 3) && alEqual(hn, "adler32-combine")) {
+		return 1
 	} else {
 		return 0
 	}
@@ -366,7 +581,13 @@ func xaWordRtKind(rtn any) any {
 		"rt_b_bytes_aes128_ecb_block",
 		"rt_b_bytes_aes128_gcm_seal",
 		"rt_b_bytes_aes256_gcm_seal",
+		"rt_b_bytes_aes128_gcm_seal_iv",
+		"rt_b_bytes_aes256_gcm_seal_iv",
 		"rt_b_bytes_chacha20_poly1305_seal",
+		"rt_b_bytes_aes256_gcm_siv_seal",
+		"rt_b_secret_slot_aead_seal",
+		"rt_b_secret_slot_aes128_ecb",
+		"rt_b_secret_slot_hkdf_iv12",
 		"rt_b_strbuf_to_str",
 		"rt_fbip_strbuf_to_str",
 		"rt_b_bytes_keccak_f1600",
@@ -374,13 +595,47 @@ func xaWordRtKind(rtn any) any {
 		"rt_b_bytes_keccak_sponge",
 		"rt_b_bytes_sha512",
 		"rt_b_bytes_sha384",
+		"rt_b_bytes_sha1",
+		"rt_b_bytes_hmac_sha1",
+		"rt_b_bytes_hmac_sha256_init",
+		"rt_b_bytes_hmac_sha256_mac",
+		"rt_b_bytes_blake2b",
+		"rt_b_bytes_blake2b_param",
+		"rt_b_bytes_modexp_ct",
 		"rt_b_bytes_keccak_f1600_4x",
 		"rt_b_bytes_keccak_xof4x",
 	)) {
 		return "string"
 	} else if (alTruthy(xaWordRtBitopP(rtn)) ||
-		alTruthy(xaStrIn(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low"))) {
+		alTruthy(xaStrIn(
+			rtn,
+			"rt_b_bytes_xxh32",
+			"rt_b_bytes_xxh64_low",
+			"rt_b_crc32_ieee_str",
+			"rt_b_crc32_ieee_u8_vec",
+			"rt_b_adler32_update",
+			"rt_b_adler32_combine",
+			"rt_b_secret_slot_from_bytes",
+			"rt_b_secret_slot_random",
+			"rt_b_secret_slot_len",
+			"rt_b_secret_slot_hmac_into",
+			"rt_b_secret_slot_hkdf_expand",
+		))) {
 		return "fix"
+	} else if alTruthy(xaStrIn(
+		rtn,
+		"rt_b_u8_vec_set_u16",
+		"rt_fbip_u8_vec_set_u16",
+		"rt_b_u8_vec_set_u32",
+		"rt_fbip_u8_vec_set_u32",
+		"rt_b_u8_vec_set_u56",
+		"rt_fbip_u8_vec_set_u56",
+		"rt_b_u8_vec_copy",
+		"rt_fbip_u8_vec_copy",
+		"rt_b_u8_vec_fill",
+		"rt_fbip_u8_vec_fill",
+	)) {
+		return "u8-vec"
 	} else if alTruthy(xaWordStrbufRtP(rtn)) {
 		return "strbuf"
 	} else {
@@ -410,10 +665,10 @@ func xaWordStrbufRtP(rtn any) any {
 }
 
 // AIR-H proven `kind` fact of a heap result that xa-air-opt-h-rt-proven-fact does not list itself (vec-make's
-// fresh boxed vector, a string builder), else nil.
+// fresh boxed vector, a string builder, or a u8-vec word/copy/fill update), else nil.
 func xaWordRtKindFact(rtn any) any {
 	k := xaWordRtKind(rtn)
-	if (alEqual(k, "vec") || alEqual(k, "strbuf")) {
+	if (alEqual(k, "vec") || alEqual(k, "strbuf") || alEqual(k, "u8-vec")) {
 		return []any{"kind", k}
 	} else {
 		return nil
@@ -430,6 +685,9 @@ func xaWordRtFixP(rtn any) any {
 		"rt_b_bytes_u16be_at",
 		"rt_b_bytes_u32be_at",
 		"rt_b_fxmulhi",
+		"rt_b_u8_vec_u16_at",
+		"rt_b_u8_vec_u32_at",
+		"rt_b_u8_vec_u56_at",
 	)
 }
 
@@ -459,6 +717,15 @@ func xaWordRtNogcP(rtn any) any {
 								"rt_aead_aes128_gcm_hw",
 								"rt_aead_aes256_gcm_hw",
 								"rt_aead_chacha20_avx2",
+								"rt_aead_chacha20_avx512",
+								"rt_aead_aes256_gcm_siv_hw",
+								"rt_media_hw_probe",
+								"rt_crc32_ieee_hw",
+								"rt_adler32_hw",
+								"rt_b_crc32_ieee_str",
+								"rt_b_crc32_ieee_u8_vec",
+								"rt_b_adler32_update",
+								"rt_b_adler32_combine",
 							)
 						},
 					)
@@ -484,7 +751,16 @@ func xaWordRtArity2P(rtn any) any {
 								xaWordRtF64P(rtn),
 								func() any {
 									return alOr(
-										xaStrIn(rtn, "rt_b_f64_vec_make", "rt_b_vec_make", "rt_b_bytes_aes128_ecb_block"),
+										xaStrIn(
+											rtn,
+											"rt_b_f64_vec_make",
+											"rt_b_vec_make",
+											"rt_b_bytes_aes128_ecb_block",
+											"rt_b_bytes_hmac_sha1",
+											"rt_b_bytes_hmac_sha256_mac",
+											"rt_b_secret_slot_aes128_ecb",
+											"rt_b_secret_slot_ct_eq",
+										),
 										func() any {
 											return (alEqual(rtn, "rt_keccak4x_hw") || alEqual(rtn, "rt_keccak1x_hw"))
 										},
@@ -525,12 +801,21 @@ func xaWordRtArity1P(rtn any) any {
 								"rt_aead_aes128_gcm_hw",
 								"rt_aead_aes256_gcm_hw",
 								"rt_aead_chacha20_avx2",
+								"rt_aead_chacha20_avx512",
+								"rt_aead_aes256_gcm_siv_hw",
 								"rt_b_bytes_keccak_f1600",
 								"rt_b_bytes_sha512",
 								"rt_b_bytes_sha384",
+								"rt_b_bytes_sha1",
+								"rt_b_bytes_hmac_sha256_init",
 								"rt_sha512_hw_probe",
 								"rt_b_bytes_keccak_f1600_4x",
 								"rt_pqc_hw_probe",
+								"rt_media_hw_probe",
+								"rt_b_secret_slot_from_bytes",
+								"rt_b_secret_slot_random",
+								"rt_b_secret_slot_len",
+								"rt_b_secret_slot_wipe",
 							)
 						},
 					)
@@ -540,7 +825,7 @@ func xaWordRtArity1P(rtn any) any {
 	)
 }
 
-// The `i64-vec-ntt` and `i64-vec-pqmul` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
+// The `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
 // forms, each returning an i64-vec or raising.
 func xaWordNttRtP(rtn any) any {
 	return xaStrIn(
@@ -549,16 +834,47 @@ func xaWordNttRtP(rtn any) any {
 		"rt_fbip_i64_vec_ntt",
 		"rt_b_i64_vec_pqmul",
 		"rt_fbip_i64_vec_pqmul",
+		"rt_b_i64_vec_ecc",
+		"rt_fbip_i64_vec_ecc",
 	)
 }
 
-// Runtime labels taking exactly three arguments for the backend ABI descriptors: the Keccak absorb builtin.
+// Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b, modexp,
+// SecretSlot HMAC/IV12, Adler-32 combine, the IEEE CRC-32 HW leaf, and u8-vec LE word stores.
 func xaWordRtArity3P(rtn any) any {
-	return alEqual(rtn, "rt_b_bytes_keccak_absorb")
+	return xaStrIn(
+		rtn,
+		"rt_b_bytes_keccak_absorb",
+		"rt_b_bytes_blake2b",
+		"rt_b_bytes_modexp_ct",
+		"rt_b_adler32_combine",
+		"rt_crc32_ieee_hw",
+		"rt_b_secret_slot_hmac_into",
+		"rt_b_secret_slot_hkdf_iv12",
+		"rt_b_u8_vec_set_u16",
+		"rt_fbip_u8_vec_set_u16",
+		"rt_b_u8_vec_set_u32",
+		"rt_fbip_u8_vec_set_u32",
+		"rt_b_u8_vec_set_u56",
+		"rt_fbip_u8_vec_set_u56",
+	)
+}
+
+// Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b, SecretSlot AEAD,
+// and u8-vec-copy.
+func xaWordRtArity5P(rtn any) any {
+	return xaStrIn(
+		rtn,
+		"rt_b_bytes_blake2b_param",
+		"rt_b_secret_slot_aead_seal",
+		"rt_b_secret_slot_aead_open",
+		"rt_b_u8_vec_copy",
+		"rt_fbip_u8_vec_copy",
+	)
 }
 
 // Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, AEAD seal/open, the
-// Keccak sponge, the NTT and the SHA-512 hardware compressor.
+// Keccak sponge, the NTT, the SHA-512 hardware compressor, IEEE CRC-32 / Adler-32 checksums, and u8-vec-fill.
 func xaWordRtArity4P(rtn any) any {
 	return xaStrIn(
 		rtn,
@@ -569,16 +885,32 @@ func xaWordRtArity4P(rtn any) any {
 		"rt_b_bytes_aes128_gcm_open",
 		"rt_b_bytes_aes256_gcm_seal",
 		"rt_b_bytes_aes256_gcm_open",
+		"rt_b_bytes_aes128_gcm_seal_iv",
+		"rt_b_bytes_aes128_gcm_open_iv",
+		"rt_b_bytes_aes256_gcm_seal_iv",
+		"rt_b_bytes_aes256_gcm_open_iv",
 		"rt_b_bytes_chacha20_poly1305_seal",
 		"rt_b_bytes_chacha20_poly1305_open",
+		"rt_b_bytes_aes256_gcm_siv_seal",
+		"rt_b_bytes_aes256_gcm_siv_open",
+		"rt_b_secret_slot_hkdf_expand",
 		"rt_b_bytes_keccak_sponge",
 		"rt_b_i64_vec_ntt",
 		"rt_fbip_i64_vec_ntt",
 		"rt_sha512_blocks_hw",
+		"rt_sha512_blocks_avx512",
 		"rt_b_bytes_keccak_xof4x",
 		"rt_ntt_avx2",
 		"rt_b_i64_vec_pqmul",
 		"rt_fbip_i64_vec_pqmul",
+		"rt_b_i64_vec_ecc",
+		"rt_fbip_i64_vec_ecc",
+		"rt_b_crc32_ieee_str",
+		"rt_b_crc32_ieee_u8_vec",
+		"rt_b_adler32_update",
+		"rt_adler32_hw",
+		"rt_b_u8_vec_fill",
+		"rt_fbip_u8_vec_fill",
 	)
 }
 
@@ -600,7 +932,31 @@ func xaWordAbiSelftest() any {
 		alTruthy(xaWordAbiArityOkP("rt_b_i64_popcnt", 1)) &&
 		alTruthy(xaWordAbiArityOkP("rt_b_i64_ctz", 1)) &&
 		alTruthy(xaWordAbiArityOkP("rt_b_i64_clz", 1)) &&
-		alTruthy(xaWordAbiArityOkP("rt_b_i64_bit_raw", 1))) {
+		alTruthy(xaWordAbiArityOkP("rt_b_i64_bit_raw", 1)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_bytes_blake2b", 3)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_bytes_blake2b_param", 5)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_bytes_sha1", 1)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_bytes_hmac_sha1", 2)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_bytes_hmac_sha256_init", 1)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_bytes_hmac_sha256_mac", 2)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_bytes_modexp_ct", 3)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_crc32_ieee_str", 4)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_crc32_ieee_u8_vec", 4)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_adler32_update", 4)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_adler32_combine", 3)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_u8_vec_u16_at", 2)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_u8_vec_u32_at", 2)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_u8_vec_u56_at", 2)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_u8_vec_set_u16", 3)) &&
+		alTruthy(xaWordAbiArityOkP("rt_fbip_u8_vec_set_u16", 3)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_u8_vec_set_u32", 3)) &&
+		alTruthy(xaWordAbiArityOkP("rt_fbip_u8_vec_set_u32", 3)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_u8_vec_set_u56", 3)) &&
+		alTruthy(xaWordAbiArityOkP("rt_fbip_u8_vec_set_u56", 3)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_u8_vec_copy", 5)) &&
+		alTruthy(xaWordAbiArityOkP("rt_fbip_u8_vec_copy", 5)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_u8_vec_fill", 4)) &&
+		alTruthy(xaWordAbiArityOkP("rt_fbip_u8_vec_fill", 4))) {
 		return true
 	} else {
 		panic("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)")
@@ -633,6 +989,32 @@ func xaWordPushfRtWidth(rtn any) any {
 	}
 }
 
+// Byte width of an inline u8-vec little-endian word load (`rt_b_u8_vec_u{16,32,56}_at`), or 0.
+func xaWordU8loadWidth(rtn any) any {
+	if alEqual(rtn, "rt_b_u8_vec_u16_at") {
+		return 2
+	} else if alEqual(rtn, "rt_b_u8_vec_u32_at") {
+		return 4
+	} else if alEqual(rtn, "rt_b_u8_vec_u56_at") {
+		return 7
+	} else {
+		return 0
+	}
+}
+
+// Byte width of an affine inline u8-vec little-endian word store (`rt_fbip_u8_vec_set_u{16,32,56}`), or 0.
+func xaWordU8setWidth(rtn any) any {
+	if alEqual(rtn, "rt_fbip_u8_vec_set_u16") {
+		return 2
+	} else if alEqual(rtn, "rt_fbip_u8_vec_set_u32") {
+		return 4
+	} else if alEqual(rtn, "rt_fbip_u8_vec_set_u56") {
+		return 7
+	} else {
+		return 0
+	}
+}
+
 // Load kind of a string word read routine for xa-air-h2l-emit-str-word, or nil for any other label. The 64-bit
 // loads (`i64s` signed, `u64` unsigned) return a BigInt for a word outside the fixnum range.
 func xaWordLoadRtKind(rtn any) any {
@@ -656,8 +1038,8 @@ func xaWordLoadRtKind(rtn any) any {
 }
 
 // Selects the word builtin `call.rt` sites lowered inline by xa-air-h2l-word-emit: a word load on a proven string,
-// an affine integer or float append (`rt_fbip_strbuf_push_uN`, `_f64`, `_f32`) and `fxmulhi`, each with two tagged
-// `val` arguments.
+// a u8-vec LE word load, an affine integer or float append (`rt_fbip_strbuf_push_uN`, `_f64`, `_f32`) and `fxmulhi`,
+// each with two tagged `val` arguments.
 func xaAirH2lWordP(cname any, args any, origArgs any, ak1 any, kmap any, valtbl any, dst any) any {
 	return alAnd(
 		(xaListLen(args) == 3),
@@ -671,6 +1053,8 @@ func xaAirH2lWordP(cname any, args any, origArgs any, ak1 any, kmap any, valtbl 
 							return func() any {
 								if (!(xaWordLoadRtKind(cname) == nil)) {
 									return xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "string")
+								} else if (xaWordU8loadWidth(cname) > 0) {
+									return ((!(dst == nil)) && alEq(xaAirVOpTag(nth(1, args)), alSym("var")))
 								} else if alEqual(cname, "rt_b_fxmulhi") {
 									return (!(dst == nil))
 								} else if (xaWordPushRtWidth(cname) > 0) {
@@ -728,9 +1112,14 @@ func xaAirH2lWordEmit(cname any, args any, origArgs any, ak1 any, ak2 any, kmap 
 		},
 	)
 	lk := xaWordLoadRtKind(cname)
+	u8w := xaWordU8loadWidth(cname)
 	if (!(lk == nil)) {
 		ck := xaAirH2lConstNonnegIdx(a2, nil, c2, 268435450)
 		return xaAirH2lEmitStrWord(a1, a2, nil, true, kf2, ck, lk, cname, dst, st)
+	} else if (u8w > 0) {
+		ck := xaAirH2lConstNonnegIdx(a2, nil, c2, 268435450)
+		kv := xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "u8-vec")
+		return xaAirH2lWordEmitU8load(a1, a2, kv, kf2, ck, u8w, cname, dst, st)
 	} else if alEqual(cname, "rt_b_fxmulhi") {
 		c1 := xaAirH2lConstFixnum(a1, valtbl, blocks)
 		return xaAirH2lWordEmitMulhi(
@@ -1889,5 +2278,529 @@ func xaAirH2lWordEmitBitop(cname any, xOp any, kf any, dst any, st any) any {
 		st4 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(cr)}, src), alTail(cr))
 		return xaAirH2lOpenBlk(jblk, []any{[]any{dst, "val", nil}}, nil, st4)
 	}
+}
+
+// Emit exact little-endian load of `width` (2, 4, or 7) bytes from u8-vec `v-op` at raw index `ui-op` or constant
+// `const-k`; width 7 composes i32 + i16 + i8 so byte `off + 7` is never read. Returns `(i64-var . state)`.
+func xaAirH2lWordU8loadRaw(vOp any, uiOp any, constK any, width any, st any) any {
+	hasCk := (!(constK == nil))
+	if (width == 2) {
+		lr := func() any {
+			if alTruthy(hasCk) {
+				return xaAirH2lEmitFresh(
+					"i16",
+					"l.load",
+					[]any{[]any{alSym("imm-type"), "i16"}, vOp, []any{alSym("imm-i"), (11 + constK)}},
+					st,
+				)
+			} else {
+				return xaAirH2lEmitFresh(
+					"i16",
+					"l.loadx",
+					[]any{
+						[]any{alSym("imm-type"), "i16"},
+						vOp,
+						uiOp,
+						[]any{alSym("imm-i"), 1},
+						[]any{alSym("imm-i"), 11},
+					},
+					st,
+				)
+			}
+		}()
+		return xaAirH2lEmitFresh(
+			"i64",
+			"l.zext",
+			[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("var"), alHead(lr)}},
+			alTail(lr),
+		)
+	} else if (width == 4) {
+		lr := func() any {
+			if alTruthy(hasCk) {
+				return xaAirH2lEmitFresh(
+					"i32",
+					"l.load",
+					[]any{[]any{alSym("imm-type"), "i32"}, vOp, []any{alSym("imm-i"), (11 + constK)}},
+					st,
+				)
+			} else {
+				return xaAirH2lEmitFresh(
+					"i32",
+					"l.loadx",
+					[]any{
+						[]any{alSym("imm-type"), "i32"},
+						vOp,
+						uiOp,
+						[]any{alSym("imm-i"), 1},
+						[]any{alSym("imm-i"), 11},
+					},
+					st,
+				)
+			}
+		}()
+		return xaAirH2lEmitFresh(
+			"i64",
+			"l.zext",
+			[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("var"), alHead(lr)}},
+			alTail(lr),
+		)
+	} else {
+		l0 := func() any {
+			if alTruthy(hasCk) {
+				return xaAirH2lEmitFresh(
+					"i32",
+					"l.load",
+					[]any{[]any{alSym("imm-type"), "i32"}, vOp, []any{alSym("imm-i"), (11 + constK)}},
+					st,
+				)
+			} else {
+				return xaAirH2lEmitFresh(
+					"i32",
+					"l.loadx",
+					[]any{
+						[]any{alSym("imm-type"), "i32"},
+						vOp,
+						uiOp,
+						[]any{alSym("imm-i"), 1},
+						[]any{alSym("imm-i"), 11},
+					},
+					st,
+				)
+			}
+		}()
+		z0 := xaAirH2lEmitFresh(
+			"i64",
+			"l.zext",
+			[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("var"), alHead(l0)}},
+			alTail(l0),
+		)
+		l1 := func() any {
+			if alTruthy(hasCk) {
+				return xaAirH2lEmitFresh(
+					"i16",
+					"l.load",
+					[]any{[]any{alSym("imm-type"), "i16"}, vOp, []any{alSym("imm-i"), (15 + constK)}},
+					alTail(z0),
+				)
+			} else {
+				return xaAirH2lEmitFresh(
+					"i16",
+					"l.loadx",
+					[]any{
+						[]any{alSym("imm-type"), "i16"},
+						vOp,
+						uiOp,
+						[]any{alSym("imm-i"), 1},
+						[]any{alSym("imm-i"), 15},
+					},
+					alTail(z0),
+				)
+			}
+		}()
+		z1 := xaAirH2lEmitFresh(
+			"i64",
+			"l.zext",
+			[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("var"), alHead(l1)}},
+			alTail(l1),
+		)
+		s1 := xaAirH2lEmitFresh(
+			"i64",
+			"l.shl",
+			[]any{[]any{alSym("var"), alHead(z1)}, []any{alSym("imm-i"), 32}},
+			alTail(z1),
+		)
+		o1 := xaAirH2lEmitFresh(
+			"i64",
+			"l.or",
+			[]any{[]any{alSym("var"), alHead(z0)}, []any{alSym("var"), alHead(s1)}},
+			alTail(s1),
+		)
+		l2 := func() any {
+			if alTruthy(hasCk) {
+				return xaAirH2lEmitFresh(
+					"i8",
+					"l.load",
+					[]any{[]any{alSym("imm-type"), "i8"}, vOp, []any{alSym("imm-i"), (17 + constK)}},
+					alTail(o1),
+				)
+			} else {
+				return xaAirH2lEmitFresh(
+					"i8",
+					"l.loadx",
+					[]any{
+						[]any{alSym("imm-type"), "i8"},
+						vOp,
+						uiOp,
+						[]any{alSym("imm-i"), 1},
+						[]any{alSym("imm-i"), 17},
+					},
+					alTail(o1),
+				)
+			}
+		}()
+		z2 := xaAirH2lEmitFresh(
+			"i64",
+			"l.zext",
+			[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("var"), alHead(l2)}},
+			alTail(l2),
+		)
+		s2 := xaAirH2lEmitFresh(
+			"i64",
+			"l.shl",
+			[]any{[]any{alSym("var"), alHead(z2)}, []any{alSym("imm-i"), 48}},
+			alTail(z2),
+		)
+		return xaAirH2lEmitFresh(
+			"i64",
+			"l.or",
+			[]any{[]any{alSym("var"), alHead(o1)}, []any{alSym("var"), alHead(s2)}},
+			alTail(s2),
+		)
+	}
+}
+
+// Checked inline u8-vec little-endian word read (`u8-vec-u{16,32,56}-at`) into fixnum `dst`: bad offsets hit the
+// shared `bounds` trap and wrong receivers delegate cold to `rtn`, keeping zero calls and zero joins on the hot path.
+func xaAirH2lWordEmitU8load(vOp any, idxOp any, knownV any, knownFix any, constK any, width any, rtn any, dst any, st any) any {
+	src := xaAirH2lStSrc(st)
+	hasCk := (!(constK == nil))
+	brg := func() any { if alTruthy(knownV) { return alCons(nil, st) }; return xaAirH2lFreshBlk(st) }()
+	brt := xaAirH2lEnsureTypeTrapBlk("bounds", src, alTail(brg))
+	tblk := alHead(brt)
+	st1 := func() any { if alTruthy(knownV) { return alTail(brt) }; return xaAirH2lEmitSubtagGuard(vOp, 248, alHead(brg), src, alTail(brt)) }()
+	st2 := func() any { if (alTruthy(hasCk) || alTruthy(knownFix)) { return st1 }; return xaAirH2lEmitFixGuard(idxOp, tblk, src, st1) }()
+	uir := xaAirH2lWordRawIdx(idxOp, nil, constK, st2)
+	lr := xaAirH2lEmitFresh(
+		"i64",
+		"l.load",
+		[]any{[]any{alSym("imm-type"), "i64"}, vOp, []any{alSym("imm-i"), 3}},
+		alTail(uir),
+	)
+	cr := func() any {
+		if alTruthy(hasCk) {
+			c1 := xaAirH2lEmitFresh(
+				"b1",
+				"l.ult",
+				[]any{[]any{alSym("imm-i"), (constK + (width - 1))}, []any{alSym("var"), alHead(lr)}},
+				alTail(lr),
+			)
+			brl := xaAirH2lFreshBlk(alTail(c1))
+			return alCons(alHead(brl), alCons(nil, xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(c1), alHead(brl), nil, tblk, nil, src), alTail(brl))))
+		} else {
+			return xaAirH2lWordBoundsTr(alHead(uir), alHead(lr), width, nil, tblk, src, alTail(lr))
+		}
+	}()
+	st5 := xaAirH2lFinishLocalTrapBlk("bounds", tblk, src, alTail(alTail(cr)))
+	st6 := func() any {
+		if alTruthy(knownV) {
+			return st5
+		} else {
+			return xaAirH2lCloseTrapCall(
+				rtn,
+				vOp,
+				idxOp,
+				src,
+				xaAirH2lOpenBlk(alHead(brg), nil, []any{"cold"}, st5),
+			)
+		}
+	}()
+	st7 := xaAirH2lOpenBlk(alHead(cr), nil, nil, st6)
+	zr := xaAirH2lWordU8loadRaw(vOp, alHead(uir), constK, width, st7)
+	shr := xaAirH2lEmitFresh(
+		"i64",
+		"l.shl",
+		[]any{[]any{alSym("var"), alHead(zr)}, []any{alSym("imm-i"), 3}},
+		alTail(zr),
+	)
+	return xaAirH2lEmitDst(
+		dst,
+		"val",
+		"l.fix.word",
+		[]any{[]any{alSym("var"), alHead(shr)}},
+		[]any{[]any{"tag0", true}},
+		alTail(shr),
+	)
+}
+
+// Emit exact little-endian store of the low `width` (2, 4, or 7) bytes of `raw-op` into u8-vec `v-op` at raw index
+// `ui-op` or constant `const-k`; width 7 uses exact 4+2+1 stores so byte `off + 7` is never touched.
+func xaAirH2lWordU8setStore(vOp any, uiOp any, constK any, rawOp any, width any, st any) any {
+	hasCk := (!(constK == nil))
+	if (width == 2) {
+		t16 := xaAirH2lEmitFresh("i16", "l.trunc", []any{[]any{alSym("imm-type"), "i16"}, rawOp}, st)
+		if alTruthy(hasCk) {
+			return xaAirH2lEmitFacts(
+				nil,
+				"l.store",
+				[]any{
+					[]any{alSym("imm-type"), "i16"},
+					vOp,
+					[]any{alSym("imm-i"), (11 + constK)},
+					[]any{alSym("var"), alHead(t16)},
+				},
+				nil,
+				nil,
+				alTail(t16),
+			)
+		} else {
+			return xaAirH2lEmitFacts(
+				nil,
+				"l.storex",
+				[]any{
+					[]any{alSym("imm-type"), "i16"},
+					vOp,
+					uiOp,
+					[]any{alSym("imm-i"), 1},
+					[]any{alSym("imm-i"), 11},
+					[]any{alSym("var"), alHead(t16)},
+				},
+				nil,
+				nil,
+				alTail(t16),
+			)
+		}
+	} else if (width == 4) {
+		t32 := xaAirH2lEmitFresh("i32", "l.trunc", []any{[]any{alSym("imm-type"), "i32"}, rawOp}, st)
+		if alTruthy(hasCk) {
+			return xaAirH2lEmitFacts(
+				nil,
+				"l.store",
+				[]any{
+					[]any{alSym("imm-type"), "i32"},
+					vOp,
+					[]any{alSym("imm-i"), (11 + constK)},
+					[]any{alSym("var"), alHead(t32)},
+				},
+				nil,
+				nil,
+				alTail(t32),
+			)
+		} else {
+			return xaAirH2lEmitFacts(
+				nil,
+				"l.storex",
+				[]any{
+					[]any{alSym("imm-type"), "i32"},
+					vOp,
+					uiOp,
+					[]any{alSym("imm-i"), 1},
+					[]any{alSym("imm-i"), 11},
+					[]any{alSym("var"), alHead(t32)},
+				},
+				nil,
+				nil,
+				alTail(t32),
+			)
+		}
+	} else {
+		t32 := xaAirH2lEmitFresh("i32", "l.trunc", []any{[]any{alSym("imm-type"), "i32"}, rawOp}, st)
+		s1 := func() any {
+			if alTruthy(hasCk) {
+				return xaAirH2lEmitFacts(
+					nil,
+					"l.store",
+					[]any{
+						[]any{alSym("imm-type"), "i32"},
+						vOp,
+						[]any{alSym("imm-i"), (11 + constK)},
+						[]any{alSym("var"), alHead(t32)},
+					},
+					nil,
+					nil,
+					alTail(t32),
+				)
+			} else {
+				return xaAirH2lEmitFacts(
+					nil,
+					"l.storex",
+					[]any{
+						[]any{alSym("imm-type"), "i32"},
+						vOp,
+						uiOp,
+						[]any{alSym("imm-i"), 1},
+						[]any{alSym("imm-i"), 11},
+						[]any{alSym("var"), alHead(t32)},
+					},
+					nil,
+					nil,
+					alTail(t32),
+				)
+			}
+		}()
+		r32 := xaAirH2lEmitFresh("i64", "l.shr", []any{rawOp, []any{alSym("imm-i"), 32}}, s1)
+		t16 := xaAirH2lEmitFresh(
+			"i16",
+			"l.trunc",
+			[]any{[]any{alSym("imm-type"), "i16"}, []any{alSym("var"), alHead(r32)}},
+			alTail(r32),
+		)
+		s2 := func() any {
+			if alTruthy(hasCk) {
+				return xaAirH2lEmitFacts(
+					nil,
+					"l.store",
+					[]any{
+						[]any{alSym("imm-type"), "i16"},
+						vOp,
+						[]any{alSym("imm-i"), (15 + constK)},
+						[]any{alSym("var"), alHead(t16)},
+					},
+					nil,
+					nil,
+					alTail(t16),
+				)
+			} else {
+				return xaAirH2lEmitFacts(
+					nil,
+					"l.storex",
+					[]any{
+						[]any{alSym("imm-type"), "i16"},
+						vOp,
+						uiOp,
+						[]any{alSym("imm-i"), 1},
+						[]any{alSym("imm-i"), 15},
+						[]any{alSym("var"), alHead(t16)},
+					},
+					nil,
+					nil,
+					alTail(t16),
+				)
+			}
+		}()
+		r48 := xaAirH2lEmitFresh("i64", "l.shr", []any{rawOp, []any{alSym("imm-i"), 48}}, s2)
+		t8 := xaAirH2lEmitFresh(
+			"i8",
+			"l.trunc",
+			[]any{[]any{alSym("imm-type"), "i8"}, []any{alSym("var"), alHead(r48)}},
+			alTail(r48),
+		)
+		if alTruthy(hasCk) {
+			return xaAirH2lEmitFacts(
+				nil,
+				"l.store",
+				[]any{
+					[]any{alSym("imm-type"), "i8"},
+					vOp,
+					[]any{alSym("imm-i"), (17 + constK)},
+					[]any{alSym("var"), alHead(t8)},
+				},
+				nil,
+				nil,
+				alTail(t8),
+			)
+		} else {
+			return xaAirH2lEmitFacts(
+				nil,
+				"l.storex",
+				[]any{
+					[]any{alSym("imm-type"), "i8"},
+					vOp,
+					uiOp,
+					[]any{alSym("imm-i"), 1},
+					[]any{alSym("imm-i"), 17},
+					[]any{alSym("var"), alHead(t8)},
+				},
+				nil,
+				nil,
+				alTail(t8),
+			)
+		}
+	}
+}
+
+// Inline affine FBIP u8-vec word store (`rt_fbip_u8_vec_set_u{16,32,56}`), structured for `xa-air-opt-pwf` writable-flag
+// threading: checks sandbox != 2, subtag 248 (when unproven), `rt_w1d_vec_writable`, overflow-safe bounds, and fixnum
+// value BEFORE any byte store; non-writable, sandboxed, or invalid calls delegate cold to the runtime entry.
+func xaAirH2lWordEmitU8set(width any, args any, knownV any, knownI any, knownX any, constK any, dst any, st any) any {
+	v := nth(1, args)
+	idx := nth(2, args)
+	x := nth(3, args)
+	hasCk := (!(constK == nil))
+	src := xaAirH2lStSrc(st)
+	slow := xaAirH2lFreshBlk(st)
+	fail := alHead(slow)
+	join := xaAirH2lFreshBlk(alTail(slow))
+	sbm := xaAirH2lEmitFresh(
+		"i64",
+		"l.tc.load",
+		[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("imm-sym"), "sandbox"}},
+		alTail(join),
+	)
+	s0 := xaAirH2lWordGuard(
+		"l.ne",
+		[]any{[]any{alSym("var"), alHead(sbm)}, []any{alSym("imm-i"), 2}},
+		fail,
+		src,
+		alTail(sbm),
+	)
+	s1 := func() any { if alTruthy(knownV) { return s0 }; return xaAirH2lEmitSubtagGuard(v, 248, fail, src, s0) }()
+	s3 := xaAirH2lWordOwnerGuard(v, fail, src, s1)
+	s4 := func() any { if (alTruthy(hasCk) || alTruthy(knownI)) { return s3 }; return xaAirH2lEmitFixGuard(idx, fail, src, s3) }()
+	lenr := xaAirH2lEmitFresh(
+		"i64",
+		"l.load",
+		[]any{[]any{alSym("imm-type"), "i64"}, v, []any{alSym("imm-i"), 3}},
+		s4,
+	)
+	br := func() any {
+		if alTruthy(hasCk) {
+			return alCons(nil, xaAirH2lWordGuard(
+				"l.ult",
+				[]any{[]any{alSym("imm-i"), (constK + (width - 1))}, []any{alSym("var"), alHead(lenr)}},
+				fail,
+				src,
+				alTail(lenr),
+			))
+		} else {
+			iw := xaAirH2lEmitFresh("i64", "l.val.bits", []any{idx}, alTail(lenr))
+			ui := xaAirH2lEmitFresh(
+				"i64",
+				"l.sar",
+				[]any{[]any{alSym("var"), alHead(iw)}, []any{alSym("imm-i"), 3}},
+				alTail(iw),
+			)
+			sb1 := xaAirH2lWordGuard(
+				"l.ult",
+				[]any{[]any{alSym("var"), alHead(ui)}, []any{alSym("var"), alHead(lenr)}},
+				fail,
+				src,
+				alTail(ui),
+			)
+			lst := xaAirH2lEmitFresh(
+				"i64",
+				"l.add",
+				[]any{[]any{alSym("var"), alHead(ui)}, []any{alSym("imm-i"), (width - 1)}},
+				sb1,
+			)
+			return alCons([]any{alSym("var"), alHead(ui)}, xaAirH2lWordGuard(
+				"l.ult",
+				[]any{[]any{alSym("var"), alHead(lst)}, []any{alSym("var"), alHead(lenr)}},
+				fail,
+				src,
+				alTail(lst),
+			))
+		}
+	}()
+	s6 := func() any { if alTruthy(knownX) { return alTail(br) }; return xaAirH2lEmitFixGuard(x, fail, src, alTail(br)) }()
+	xw := xaAirH2lEmitFresh("i64", "l.val.bits", []any{x}, s6)
+	raw := xaAirH2lEmitFresh(
+		"i64",
+		"l.sar",
+		[]any{[]any{alSym("var"), alHead(xw)}, []any{alSym("imm-i"), 3}},
+		alTail(xw),
+	)
+	s7 := xaAirH2lWordU8setStore(
+		v,
+		alHead(br),
+		constK,
+		[]any{alSym("var"), alHead(raw)},
+		width,
+		alTail(raw),
+	)
+	s8 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(alHead(join), []any{xaAirVOpArg1(v)}, src), s7)
+	s9 := xaAirH2lOpenBlk(fail, nil, []any{"cold"}, s8)
+	ret := xaAirH2lEmitFresh("val", "call.rt", args, s9)
+	s10 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(alHead(join), []any{alHead(ret)}, src), alTail(ret))
+	return xaAirH2lOpenBlk(alHead(join), []any{[]any{dst, "val", nil}}, nil, s10)
 }
 

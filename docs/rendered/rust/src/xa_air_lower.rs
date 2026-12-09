@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 236 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 237 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -960,7 +960,8 @@ pub fn xa_air_l_emit_t(st: Val) -> Val {
 /// Emit an immediate `h.const` for 61-bit fixnums, or intern wider integers as `bigint` module data.
 pub fn xa_air_l_emit_int(n: Val, st: Val) -> Val {
     if al_truthy(&(xa_air_l_fixnum_fits(n))) {
-        xa_air_l_emit1("v", "val", "h.const", vec![vec![sym("imm-i"), n]], st)
+        let r = xa_air_l_emit1("v", "val", "h.const", vec![vec![sym("imm-i"), n]], st);
+        cons(head(r), xa_vlin_sv_put_ci(head(r), n, tail(r)))
     } else {
         let dr = xa_air_l_intern_data("bi_", "bigint", concat("B:", number_to_string(n)), n, st);
         xa_air_l_emit1_facts("v", "val", "h.const", vec![vec![sym("imm-data"), head(dr)]], vec![vec!["kind", "bigint"]], tail(dr))
@@ -1115,7 +1116,8 @@ pub fn xa_air_l_emit_pair_data_src(src: Val, p0: Val, st: Val) -> Val {
 pub fn xa_air_l_emit_vec_data_src(src: Val, v0: Val, st: Val) -> Val {
     let v = xa_air_l_materialize_vec_lits(v0);
     let dr = xa_air_l_ident_data("vec_", "vec", src, v, st);
-    xa_air_l_emit1_facts("v", "val", "h.const", vec![vec![sym("imm-data"), head(dr)]], vec![vec!["kind", "vec"]], tail(dr))
+    let r = xa_air_l_emit1_facts("v", "val", "h.const", vec![vec![sym("imm-data"), head(dr)]], vec![vec!["kind", "vec"]], tail(dr));
+    cons(head(r), xa_vlin_sv_put_vs(head(r), 104, v.len(), tail(r)))
 }
 
 /// Emit a constant vector literal keyed by `v0`'s own object identity.
@@ -3048,6 +3050,21 @@ pub fn xa_air_l_ternary_h_op(hn: Val) -> Val {
     }
 }
 
+/// Map explicit fused arithmetic and binary16 conversions to their pure boxed entry points.
+pub fn xa_air_l_w13_fp_builtin(hn: Val) -> Val {
+    if (hn == "f64-fma") {
+        vec![3, 3, "rt_b_f64_fma", None]
+    } else if (hn == "f32-fma") {
+        vec![3, 3, "rt_b_f32_fma", None]
+    } else if (hn == "f16-bits->f32") {
+        vec![1, 1, "rt_b_f16_bits_to_f32", None]
+    } else if (hn == "f32->f16-bits") {
+        vec![1, 1, "rt_b_f32_to_f16_bits", None]
+    } else {
+        None
+    }
+}
+
 /// Returns `(list min-args max-args rt-name cap-or-nil)` for builtins with first byte `< 109` (`_`..`l`), else nil.
 pub fn xa_air_l_rt_builtin_lo(hn: Val) -> Val {
     if (hn == "len") {
@@ -3228,6 +3245,14 @@ pub fn xa_air_l_rt_builtin_lo(hn: Val) -> Val {
         vec![4, 4, "rt_b_crc32c_u8_vec", None]
     } else if (hn == "crc32c-str") {
         vec![4, 4, "rt_b_crc32c_str", None]
+    } else if (hn == "crc32-ieee-u8-vec") {
+        vec![4, 4, "rt_b_crc32_ieee_u8_vec", None]
+    } else if (hn == "crc32-ieee-str") {
+        vec![4, 4, "rt_b_crc32_ieee_str", None]
+    } else if (hn == "adler32-update") {
+        vec![4, 4, "rt_b_adler32_update", None]
+    } else if (hn == "adler32-combine") {
+        vec![3, 3, "rt_b_adler32_combine", None]
     } else if (hn == "fd-fdatasync") {
         vec![1, 1, "rt_b_fd_fdatasync", "fs-rw"]
     } else if (hn == "fd-ftruncate") {
@@ -3313,7 +3338,7 @@ pub fn xa_air_l_rt_builtin_lo(hn: Val) -> Val {
     } else if (hn == "__xa_str_range_eq") {
         vec![4, 4, "rt_str_range_eq", None]
     } else {
-        None
+        xa_air_l_w13_fp_builtin(hn)
     }
 }
 
@@ -3404,6 +3429,8 @@ pub fn xa_air_l_rt_builtin_hi(hn: Val) -> Val {
         vec![0, 0, "rt_b_sys_wall_seconds", "io"]
     } else if (hn == "sys-random-bytes") {
         vec![1, 1, "rt_b_sys_random_bytes", "fs-ro"]
+    } else if (hn == "secret-slot-random") {
+        vec![1, 1, "rt_b_secret_slot_random", "fs-ro"]
     } else if (hn == "sys-fd-read-ptr") {
         vec![3, 3, "rt_b_sys_fd_read_ptr", "io+ffi"]
     } else if (hn == "sys-fd-read-exact-ptr") {

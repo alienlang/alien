@@ -220,13 +220,54 @@
                 (equal (read-file (cat bad "/fast.adbw")) junk))
       "a header-sized corrupt log was replaced or opened")))
 
+;; Put rows i..n-1 into fast WAL to exercise multi-chunk batched checkpoint (> 682 rows -> multiple 32 KiB chunks).
+(def- put-fast-many ((log w/WalFastLog) (buf !u8-vec) (i i64) (n i64)) -> !u8-vec (!fs !fs-ro)
+  (if (fx>= i n) buf (put-fast-many log (w/wal-fast-put log buf i (fx* i 3) (fx* i 5) (fx* i 7)) (fx+ i 1) n)))
+
+;; Verify every row i..n-1 in fast WAL after batched checkpoint and reopen.
+(def- verify-fast-many ((log w/WalFastLog) (buf &u8-vec) (i i64) (n i64)) -> i64 (!fs-ro)
+  (if (fx>= i n) 0
+    (bind ((ok bool) (a i64) (b i64) (c i64)) (w/wal-fast-get log buf i)
+      (let ((_ (check (and ok (fx= a (fx* i 3)) (fx= b (fx* i 5)) (fx= c (fx* i 7)))
+                 (cat "P1 batched checkpoint row mismatch at pk " (str i)))))
+        (verify-fast-many log buf (fx+ i 1) n)))))
+
+;; M6 + P1 regression: interior bad frame past checkpoint truncates cleanly in FastBuffered/FastUnbuffered
+;; (while FastSync still fails closed), and 1500-row batched checkpoint (> 2 32 KiB chunks) recovers exact parity.
+(def- m6-p1-test ((dir str)) -> i64 (!fs !fs-ro !try)
+  (let* ((d (cat dir "/m6p1")) (_m (sys-mkdir d))
+         (l0 (must-open (w/wal-fast-create d 2048 (w/FastBuffered))))
+         ((b0 !u8-vec) (put-fast-many l0 (w/wal-fast-state l0) 0 1500))
+         (l1 (must-open (w/wal-fast-checkpoint l0 b0)))
+         ((b1 !u8-vec) (w/wal-fast-state l1))
+         (_v1 (verify-fast-many l1 b1 0 1500))
+         ;; Append 3 post-checkpoint frames (pks 1500, 1501, 1502) and flush.
+         ((b2 !u8-vec) (w/wal-fast-put l1 (w/wal-fast-put l1 (w/wal-fast-put l1 b1 1500 10 20 30) 1501 11 21 31) 1502 12 22 32))
+         (_c1 (check (fx= (w/wal-fast-close l1 b2) 0) "m6p1 close failed"))
+         ;; Corrupt frame 1501 (middle of the 3 post-checkpoint frames: offset 24 + 1500*48 + 48 + 10).
+         (path (cat d "/fast.adbw")) (raw (read-file path))
+         (fpos (fx+ 24 (fx* 1501 48)))
+         (corrupt (cat (sub raw 0 (fx+ fpos 10)) (bytes-byte (fxxor (byte raw (fx+ fpos 10)) 255))
+                       (sub raw (fx+ fpos 11) (len raw))))
+         (_w (bytes-write-file corrupt path 420))
+         ;; FastSync MUST fail closed on interior corruption!
+         (_sync-rej (check (not (w/wal-fast-open d 2048 (w/FastSync))) "M6: FastSync must fail closed on interior corruption"))
+         ;; FastBuffered MUST truncate cleanly at frame 1501, preserving checkpoint (0..1499) + frame 1500!
+         (l2 (must-open (w/wal-fast-open d 2048 (w/FastBuffered))))
+         (b3 (w/wal-fast-state l2))
+         (_v2 (verify-fast-many l2 b3 0 1500)))
+    (bind ((ok0 bool) (a0 i64) (_b0 i64) (_c0 i64)) (w/wal-fast-get l2 b3 1500)
+      (bind ((ok1 bool) (_a1 i64) (_b1 i64) (_c1 i64)) (w/wal-fast-get l2 b3 1501)
+        (let ((_chk (check (and ok0 (fx= a0 10) (not ok1)) "M6: FastBuffered did not truncate at first bad frame")))
+          (check (fx= (w/wal-fast-close l2 b3) 0) "m6p1 final close failed"))))))
+
 ;; Exercise the disk modes and failure cases in one private directory tree.
 (def- check-disk ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((_cf (create-fault-test dir))
          (_ (kill-test dir))
          (_s (replay-tail dir "partial torn record"))
          (_c (replay-tail dir "012345678901234567890123456789012345678901234567"))
-         (_ck (checkpoint-test dir)) (_v (victim-test dir)) (_buf (buffered-test dir)))
+         (_ck (checkpoint-test dir)) (_v (victim-test dir)) (_buf (buffered-test dir)) (_m6 (m6-p1-test dir)))
     (corrupt-checkpoint dir)))
 
 ;; Parse fixture data exactly as a supplied document or needle would be parsed.

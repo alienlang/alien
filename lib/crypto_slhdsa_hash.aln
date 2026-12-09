@@ -1,0 +1,464 @@
+;;; lib/crypto_slhdsa_hash.aln -- Pure zero-dependency FIPS 205 SLH-DSA parameters, ADRS, base_2b and hash primitives
+;;;
+;;; 100% pure (`--caps none --strict-types`), zero BigInts, overflow-free 61-bit fixnum arithmetic.
+;;; Implements all 12 standardized FIPS 205 parameter sets, 32-byte ADRS and 22-byte compressed ADRS^c codecs,
+;;; split-64 TreeIdx arithmetic, MSB-first fixnum-safe base_2b, MGF1-SHA-256/512, SHAKE/SHA2 tweakable hashes,
+;;; and 4-lane AVX2 SHAKE256 batching (`bytes-keccak-xof4x`) with nested binary `cat` on secret paths.
+
+(module crypto_slhdsa_hash
+  (export ParamSet SlhSha2_128s SlhSha2_128f SlhSha2_192s SlhSha2_192f SlhSha2_256s SlhSha2_256f
+          SlhShake_128s SlhShake_128f SlhShake_192s SlhShake_192f SlhShake_256s SlhShake_256f
+          PreHash PhSha256 PhSha384 PhSha512 PhSha3_256 PhSha3_384 PhSha3_512 PhShake128_256 PhShake256_512
+          SlhParams make-slhparams
+          slhparams-n slhparams-h slhparams-d slhparams-hp slhparams-a slhparams-k
+          slhparams-len1 slhparams-len2 slhparams-wots-len slhparams-m
+          slhparams-ka-bytes slhparams-tree-bytes slhparams-leaf-bytes
+          slhparams-pk-bytes slhparams-sk-bytes slhparams-sig-bytes
+          slhparams-is-shake slhparams-is-cat1 slhparams-name slhparams-oid
+          TreeIdx make-treeidx treeidx-hi treeidx-lo
+          QuadStr make-quadstr quadstr-q0 quadstr-q1 quadstr-q2 quadstr-q3
+          ADRS-WOTS-HASH ADRS-WOTS-PK ADRS-TREE ADRS-FORS-TREE ADRS-FORS-ROOTS ADRS-WOTS-PRF ADRS-FORS-PRF
+          slh-params slh-param-from-name slh-prehash-bits slh-prehash-ok slh-prehash-oid-der slh-prehash-digest
+          slh-make-pk-pad slh-zero-bytes
+          trunc-n x4-lane-n
+          tree-idx-step-leaf tree-idx-step-next
+          digest-split-md digest-split-tree digest-split-leaf
+          base-2b
+          adrs-encode adrs-encode-6 adrs-set-type-and-clear
+          slh-h-msg slh-prf slh-prf-msg slh-f slh-h slh-t-l
+          slh-shake-prf4 slh-shake-f4 slh-shake-h4
+          cat-list-bin)
+
+  (import crypto :as c)
+  (import crypto_sha3 :as sha3)
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Parameter sets, pre-hash algorithms, and static metadata (FIPS 205 Table 2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Nominal FIPS 205 parameter set tag (all 12 standardized sets).
+  (data ParamSet
+    (SlhSha2_128s)  (SlhSha2_128f)  (SlhSha2_192s)  (SlhSha2_192f)  (SlhSha2_256s)  (SlhSha2_256f)
+    (SlhShake_128s) (SlhShake_128f) (SlhShake_192s) (SlhShake_192f) (SlhShake_256s) (SlhShake_256f))
+
+  ;; Approved FIPS 205 Section 10.2.2 pre-hash algorithms.
+  (data PreHash
+    (PhSha256) (PhSha384) (PhSha512)
+    (PhSha3_256) (PhSha3_384) (PhSha3_512)
+    (PhShake128_256) (PhShake256_512))
+
+  ;; Static FIPS 205 Table 2 numeric parameters and wire sizes for one parameter set.
+  (struct SlhParams
+    (n i64) (h i64) (d i64) (hp i64) (a i64) (k i64)
+    (len1 i64) (len2 i64) (wots-len i64) (m i64)
+    (ka-bytes i64) (tree-bytes i64) (leaf-bytes i64)
+    (pk-bytes i64) (sk-bytes i64) (sig-bytes i64)
+    (is-shake bool) (is-cat1 bool) (name str) (oid str))
+
+  ;; Exact 64-bit unsigned hypertree index: value = hi * 2^32 + lo, with 0 <= hi, lo < 2^32.
+  (struct TreeIdx (hi i64) (lo i64))
+
+  ;; Four strings packed into a fixed-shape struct (reused for 4-lane SHAKE inputs/outputs and TreeHash slots).
+  (struct QuadStr (q0 str) (q1 str) (q2 str) (q3 str))
+
+  ;; FIPS 205 Section 4.2 ADRS type code for WOTS+ hash chain evaluations.
+  (def ADRS-WOTS-HASH () -> i64 0)
+  ;; FIPS 205 Section 4.2 ADRS type code for WOTS+ public key compression.
+  (def ADRS-WOTS-PK () -> i64 1)
+  ;; FIPS 205 Section 4.2 ADRS type code for XMSS Merkle tree internal hashes.
+  (def ADRS-TREE () -> i64 2)
+  ;; FIPS 205 Section 4.2 ADRS type code for FORS tree leaves and internal hashes.
+  (def ADRS-FORS-TREE () -> i64 3)
+  ;; FIPS 205 Section 4.2 ADRS type code for FORS tree roots compression.
+  (def ADRS-FORS-ROOTS () -> i64 4)
+  ;; FIPS 205 Section 4.2 ADRS type code for WOTS+ secret key generation.
+  (def ADRS-WOTS-PRF () -> i64 5)
+  ;; FIPS 205 Section 4.2 ADRS type code for FORS secret key generation.
+  (def ADRS-FORS-PRF () -> i64 6)
+
+  ;; Look up the static FIPS 205 Table 2 parameters for parameter set p.
+  (def slh-params ((p ParamSet)) -> SlhParams
+    (match p
+      ((SlhSha2_128s)  (make-slhparams 16 63  7 9 12 14 32 3 35 30 21 7 2 32  64  7856 nil t   "SLH-DSA-SHA2-128s"  "2.16.840.1.101.3.4.3.20"))
+      ((SlhSha2_128f)  (make-slhparams 16 66 22 3  6 33 32 3 35 34 25 8 1 32  64 17088 nil t   "SLH-DSA-SHA2-128f"  "2.16.840.1.101.3.4.3.21"))
+      ((SlhSha2_192s)  (make-slhparams 24 63  7 9 14 17 48 3 51 39 30 7 2 48  96 16224 nil nil "SLH-DSA-SHA2-192s"  "2.16.840.1.101.3.4.3.22"))
+      ((SlhSha2_192f)  (make-slhparams 24 66 22 3  8 33 48 3 51 42 33 8 1 48  96 35664 nil nil "SLH-DSA-SHA2-192f"  "2.16.840.1.101.3.4.3.23"))
+      ((SlhSha2_256s)  (make-slhparams 32 64  8 8 14 22 64 3 67 47 39 7 1 64 128 29792 nil nil "SLH-DSA-SHA2-256s"  "2.16.840.1.101.3.4.3.24"))
+      ((SlhSha2_256f)  (make-slhparams 32 68 17 4  9 35 64 3 67 49 40 8 1 64 128 49856 nil nil "SLH-DSA-SHA2-256f"  "2.16.840.1.101.3.4.3.25"))
+      ((SlhShake_128s) (make-slhparams 16 63  7 9 12 14 32 3 35 30 21 7 2 32  64  7856 t   t   "SLH-DSA-SHAKE-128s" "2.16.840.1.101.3.4.3.26"))
+      ((SlhShake_128f) (make-slhparams 16 66 22 3  6 33 32 3 35 34 25 8 1 32  64 17088 t   t   "SLH-DSA-SHAKE-128f" "2.16.840.1.101.3.4.3.27"))
+      ((SlhShake_192s) (make-slhparams 24 63  7 9 14 17 48 3 51 39 30 7 2 48  96 16224 t   nil "SLH-DSA-SHAKE-192s" "2.16.840.1.101.3.4.3.28"))
+      ((SlhShake_192f) (make-slhparams 24 66 22 3  8 33 48 3 51 42 33 8 1 48  96 35664 t   nil "SLH-DSA-SHAKE-192f" "2.16.840.1.101.3.4.3.29"))
+      ((SlhShake_256s) (make-slhparams 32 64  8 8 14 22 64 3 67 47 39 7 1 64 128 29792 t   nil "SLH-DSA-SHAKE-256s" "2.16.840.1.101.3.4.3.30"))
+      ((SlhShake_256f) (make-slhparams 32 68 17 4  9 35 64 3 67 49 40 8 1 64 128 49856 t   nil "SLH-DSA-SHAKE-256f" "2.16.840.1.101.3.4.3.31"))))
+
+  ;; Parse an exact FIPS 205 parameter set name ("SLH-DSA-SHA2-128s" .. "SLH-DSA-SHAKE-256f").
+  (def slh-param-from-name ((name str)) -> (res/Result ParamSet str)
+    (cond
+      ((equal name "SLH-DSA-SHA2-128s")  (res/Ok (SlhSha2_128s)))
+      ((equal name "SLH-DSA-SHA2-128f")  (res/Ok (SlhSha2_128f)))
+      ((equal name "SLH-DSA-SHA2-192s")  (res/Ok (SlhSha2_192s)))
+      ((equal name "SLH-DSA-SHA2-192f")  (res/Ok (SlhSha2_192f)))
+      ((equal name "SLH-DSA-SHA2-256s")  (res/Ok (SlhSha2_256s)))
+      ((equal name "SLH-DSA-SHA2-256f")  (res/Ok (SlhSha2_256f)))
+      ((equal name "SLH-DSA-SHAKE-128s") (res/Ok (SlhShake_128s)))
+      ((equal name "SLH-DSA-SHAKE-128f") (res/Ok (SlhShake_128f)))
+      ((equal name "SLH-DSA-SHAKE-192s") (res/Ok (SlhShake_192s)))
+      ((equal name "SLH-DSA-SHAKE-192f") (res/Ok (SlhShake_192f)))
+      ((equal name "SLH-DSA-SHAKE-256s") (res/Ok (SlhShake_256s)))
+      ((equal name "SLH-DSA-SHAKE-256f") (res/Ok (SlhShake_256f)))
+      (t (res/Err (cat "slhdsa: unknown parameter set: " name)))))
+
+  ;; Collision resistance strength in bits for approved FIPS 205 Section 10.2.2 pre-hash ph.
+  (def slh-prehash-bits ((ph PreHash)) -> i64
+    (match ph
+      ((PhSha256) 128)
+      ((PhSha384) 192)
+      ((PhSha512) 256)
+      ((PhSha3_256) 128)
+      ((PhSha3_384) 192)
+      ((PhSha3_512) 256)
+      ((PhShake128_256) 128)
+      ((PhShake256_512) 256)))
+
+  ;; True when pre-hash ph meets FIPS 205 Section 10.2.2 >= 8*n-bit strength for parameter set p.
+  (def slh-prehash-ok ((p ParamSet) (ph PreHash)) -> bool
+    (fx>= (slh-prehash-bits ph) (fxshl (slhparams-n (slh-params p)) 3)))
+
+  ;; Build an 11-byte DER OBJECT IDENTIFIER TLV for NIST CSOR hash arc 2.16.840.1.101.3.4.2.<tail>.
+  (def- make-nist-hash-oid ((tail i64)) -> str
+    (let* (((sb !strbuf) (strbuf-new 11))
+           ((sb !strbuf) (strbuf-push-byte! sb 6))
+           ((sb !strbuf) (strbuf-push-byte! sb 9))
+           ((sb !strbuf) (strbuf-push-byte! sb 96))
+           ((sb !strbuf) (strbuf-push-byte! sb 134))
+           ((sb !strbuf) (strbuf-push-byte! sb 72))
+           ((sb !strbuf) (strbuf-push-byte! sb 1))
+           ((sb !strbuf) (strbuf-push-byte! sb 101))
+           ((sb !strbuf) (strbuf-push-byte! sb 3))
+           ((sb !strbuf) (strbuf-push-byte! sb 4))
+           ((sb !strbuf) (strbuf-push-byte! sb 2))
+           ((sb !strbuf) (strbuf-push-byte! sb tail)))
+      (strbuf-to-str sb)))
+
+  ;; Complete DER-encoded OBJECT IDENTIFIER TLV for approved pre-hash ph.
+  (def slh-prehash-oid-der ((ph PreHash)) -> str
+    (match ph
+      ((PhSha256)       (make-nist-hash-oid 1))
+      ((PhSha384)       (make-nist-hash-oid 2))
+      ((PhSha512)       (make-nist-hash-oid 3))
+      ((PhSha3_256)     (make-nist-hash-oid 8))
+      ((PhSha3_384)     (make-nist-hash-oid 9))
+      ((PhSha3_512)     (make-nist-hash-oid 10))
+      ((PhShake128_256) (make-nist-hash-oid 11))
+      ((PhShake256_512) (make-nist-hash-oid 12))))
+
+  ;; Compute the raw pre-hash digest PH(msg) for approved pre-hash ph.
+  (def slh-prehash-digest ((ph PreHash) (msg str)) -> str
+    (match ph
+      ((PhSha256)       (sha256 msg))
+      ((PhSha384)       (bytes-sha384 msg))
+      ((PhSha512)       (bytes-sha512 msg))
+      ((PhSha3_256)     (sha3/sha3-256 msg))
+      ((PhSha3_384)     (sha3/sha3-384 msg))
+      ((PhSha3_512)     (sha3/sha3-512 msg))
+      ((PhShake128_256) (sha3/shake128 msg 32))
+      ((PhShake256_512) (sha3/shake256 msg 64))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. CT-safe fixed-length slices, zero padding, and binary concatenation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Push n zero bytes into sb using CT-summarized strbuf-push-byte!.
+  (def- push-zeros! ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0)
+      sb
+      (push-zeros! (strbuf-push-byte! sb 0) (fx- n 1))))
+
+  ;; Return an n-byte string of zero bytes built solely with CT-summarized strbuf ops.
+  (def slh-zero-bytes ((n i64)) -> str
+    (if (fx<= n 0) "" (strbuf-to-str (push-zeros! (strbuf-new n) n))))
+
+  ;; Build cached PK.seed block prefix: PK.seed for SHAKE, PK.seed || 0^(64 - n) for SHA2.
+  (def slh-make-pk-pad ((pr SlhParams) (pk-seed str)) -> str
+    (if (slhparams-is-shake pr)
+      pk-seed
+      (cat pk-seed (slh-zero-bytes (fx- 64 (slhparams-n pr))))))
+
+  ;; Truncate s to n bytes (n in {16, 24, 32}) via CT-summarized u32 copy (zero rt_b_substring calls).
+  (def trunc-n ((s str) (n i64)) -> str
+    (strbuf-to-str (copy-u32-loop! s 0 n (strbuf-new n))))
+
+  ;; Copy bytes r[off..end) (multiple of 4) into sb via CT-summarized u32 loads and stores.
+  (def- copy-u32-loop! ((r str) (off i64) (end i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= off end)
+      sb
+      (copy-u32-loop! r (fx+ off 4) end (strbuf-push-u32! sb (bytes-u32-at r off)))))
+
+  ;; Extract lane j (0..3) of width n (16, 24, or 32) from a bytes-keccak-xof4x output via CT-safe u32 copy.
+  (def x4-lane-n ((r str) (j i64) (n i64)) -> str
+    (let ((off (fx* j n)))
+      (strbuf-to-str (copy-u32-loop! r off (fx+ off n) (strbuf-new n)))))
+
+  ;; Concatenate a list of strings using pairwise binary cat (rt_str_append2) for O(N log k) CT-safe joins.
+  (def- merge-pairs ((xs (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null xs) (reverse acc))
+      ((null (cdr xs)) (reverse (cons (car xs) acc)))
+      (t (merge-pairs (cdr (cdr xs)) (cons (cat (car xs) (car (cdr xs))) acc)))))
+
+  ;; Reduce a non-empty list of strings by balanced binary cat (rt_str_append2) with zero variadic cat calls.
+  (def cat-list-bin ((xs (list str))) -> str
+    (cond
+      ((null xs) "")
+      ((null (cdr xs)) (car xs))
+      (t (cat-list-bin (merge-pairs xs nil)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Split-64 TreeIdx arithmetic, digest splitting, and MSB-first base_2b
+  ;; ---------------------------------------------------------------------------
+
+  ;; Extract the next layer's idx_leaf = idx_tree mod 2^hp (1 <= hp <= 31).
+  (def tree-idx-step-leaf ((ti TreeIdx) (hp i64)) -> i64
+    (fxand (treeidx-lo ti) (fx- (fxshl 1 hp) 1)))
+
+  ;; Shift split-64 TreeIdx right by hp bits (1 <= hp <= 31); pre-masks hi so all intermediates stay < 2^32.
+  (def tree-idx-step-next ((ti TreeIdx) (hp i64)) -> TreeIdx
+    (let* ((hi (treeidx-hi ti))
+           (lo (treeidx-lo ti))
+           (mask (fx- (fxshl 1 hp) 1))
+           (carry (fxshl (fxand hi mask) (fx- 32 hp)))
+           (next-lo (fxor (fxshr lo hp) carry))
+           (next-hi (fxshr hi hp)))
+      (make-treeidx next-hi next-lo)))
+
+  ;; Decode big-endian unsigned integer from bytes s[pos..end) (width <= 4 bytes, result < 2^32).
+  (def- read-be-u32-span ((s str) (pos i64) (end i64) (acc i64)) -> i64
+    (if (fx>= pos end)
+      acc
+      (read-be-u32-span s (fx+ pos 1) end (fxor (fxshl acc 8) (byte s pos)))))
+
+  ;; Slice the FORS message digest prefix md = digest[0 .. ka_bytes).
+  (def digest-split-md ((pr SlhParams) (digest str)) -> str
+    (sub digest 0 (slhparams-ka-bytes pr)))
+
+  ;; Extract and mask split-64 idx_tree from digest[ka_bytes .. ka_bytes + tree_bytes) mod 2^(h - h').
+  (def digest-split-tree ((pr SlhParams) (digest str)) -> TreeIdx
+    (let* ((start (slhparams-ka-bytes pr))
+           (tb (slhparams-tree-bytes pr))
+           (hi-len (fx- tb 4))
+           (raw-hi (read-be-u32-span digest start (fx+ start hi-len) 0))
+           (lo (read-be-u32-span digest (fx+ start hi-len) (fx+ start tb) 0))
+           (rem (fx- (fx- (slhparams-h pr) (slhparams-hp pr)) 32))
+           (hi (if (fx>= rem 32) raw-hi (fxand raw-hi (fx- (fxshl 1 rem) 1)))))
+      (make-treeidx hi lo)))
+
+  ;; Extract and mask idx_leaf from digest[ka_bytes + tree_bytes .. m) mod 2^h'.
+  (def digest-split-leaf ((pr SlhParams) (digest str)) -> i64
+    (let* ((start (fx+ (slhparams-ka-bytes pr) (slhparams-tree-bytes pr)))
+           (end (slhparams-m pr))
+           (raw (read-be-u32-span digest start end 0)))
+      (fxand raw (fx- (fxshl 1 (slhparams-hp pr)) 1))))
+
+  ;; Public decode state for base-2b-loop (keeps arity <= 6 so zero TC extra-arg spills occur).
+  (struct Base2bCfg (x str) (b i64) (mask i64) (out-len i64))
+
+  ;; Inner MSB-first base_2b loop: refills bytes until bits >= b (total < 2^22), then emits one b-bit digit (<= 6 params).
+  (def- base-2b-loop ((cfg Base2bCfg) (in i64) (total i64) (bits i64) (out i64) (dst !i64-vec)) -> i64-vec
+    (let ((out-len (base2bcfg-out-len cfg))
+          (b (base2bcfg-b cfg)))
+      (cond
+        ((fx>= out out-len) dst)
+        ((fx< bits b)
+         (base-2b-loop cfg (fx+ in 1) (fxor (fxshl total 8) (byte (base2bcfg-x cfg) in)) (fx+ bits 8) out dst))
+        (t
+         (let* ((bits2 (fx- bits b))
+                (digit (fxand (fxshr total bits2) (base2bcfg-mask cfg)))
+                (rem-tot (fxand total (fx- (fxshl 1 bits2) 1)))
+                ((dst2 !i64-vec) (put dst out digit)))
+           (base-2b-loop cfg in rem-tot bits2 (fx+ out 1) dst2))))))
+
+  ;; FIPS 205 Algorithm 4: extract out-len MSB-first b-bit digits (1 <= b <= 14) from byte string x.
+  (def base-2b ((x str) (b i64) (out-len i64)) -> i64-vec
+    (let* ((bb (fxand b 31))
+           (ol (fxand out-len 65535))
+           (cfg (make-base2bcfg x bb (fx- (fxshl 1 bb) 1) ol)))
+      (base-2b-loop cfg 0 0 0 0 (i64-vec-make ol 0))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. 32-byte ADRS (SHAKE) and 22-byte compressed ADRS^c (SHA2) codecs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Append a 32-bit unsigned integer x in big-endian byte order to sb.
+  (def- sb-push-be32! ((sb !strbuf) (x i64)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr x 24) 255)))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr x 16) 255)))
+           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr x 8) 255))))
+      (strbuf-push-byte! s3 (fxand x 255))))
+
+  ;; Encode 32-byte ADRS or 22-byte ADRS^c using packed hdr = (is-shake?1:0)|(layer<<1)|(typ<<9) (6 params, zero TC spill).
+  (def adrs-encode-6 ((hdr i64) (tree-hi i64) (tree-lo i64) (w0 i64) (w1 i64) (w2 i64)) -> str
+    (let ((is-shake (fx= (fxand hdr 1) 1))
+          (layer (fxand (fxshr hdr 1) 255))
+          (typ (fxand (fxshr hdr 9) 255)))
+      (if is-shake
+        (let* (((sb !strbuf) (strbuf-new 32))
+               ((sb !strbuf) (sb-push-be32! sb layer))
+               ((sb !strbuf) (sb-push-be32! sb 0))
+               ((sb !strbuf) (sb-push-be32! sb tree-hi))
+               ((sb !strbuf) (sb-push-be32! sb tree-lo))
+               ((sb !strbuf) (sb-push-be32! sb typ))
+               ((sb !strbuf) (sb-push-be32! sb w0))
+               ((sb !strbuf) (sb-push-be32! sb w1))
+               ((sb !strbuf) (sb-push-be32! sb w2)))
+          (strbuf-to-str sb))
+        (let* (((sb !strbuf) (strbuf-new 22))
+               ((sb !strbuf) (strbuf-push-byte! sb layer))
+               ((sb !strbuf) (sb-push-be32! sb tree-hi))
+               ((sb !strbuf) (sb-push-be32! sb tree-lo))
+               ((sb !strbuf) (strbuf-push-byte! sb typ))
+               ((sb !strbuf) (sb-push-be32! sb w0))
+               ((sb !strbuf) (sb-push-be32! sb w1))
+               ((sb !strbuf) (sb-push-be32! sb w2)))
+          (strbuf-to-str sb)))))
+
+  ;; Encode 32-byte ADRS (is-shake = t) or 22-byte ADRS^c (is-shake = nil) from explicit fields.
+  (def adrs-encode ((is-shake bool) (layer i64) (tree-hi i64) (tree-lo i64)
+                    (typ i64) (w0 i64) (w1 i64) (w2 i64)) -> str
+    (adrs-encode-6 (fxor (if is-shake 1 0) (fxor (fxshl (fxand layer 255) 1) (fxshl (fxand typ 255) 9)))
+                   tree-hi tree-lo w0 w1 w2))
+
+  ;; FIPS 205 setTypeAndClear on an encoded ADRS (32 B) or ADRS^c (22 B): updates type and zeroes trailing 12 bytes.
+  (def adrs-set-type-and-clear ((is-shake bool) (adrs str) (typ i64)) -> str
+    (if is-shake
+      (let* (((sb !strbuf) (strbuf-new 32))
+             ((sb !strbuf) (sb-push-be32! sb (bytes-u32be-at adrs 0)))
+             ((sb !strbuf) (sb-push-be32! sb (bytes-u32be-at adrs 4)))
+             ((sb !strbuf) (sb-push-be32! sb (bytes-u32be-at adrs 8)))
+             ((sb !strbuf) (sb-push-be32! sb (bytes-u32be-at adrs 12)))
+             ((sb !strbuf) (sb-push-be32! sb typ))
+             ((sb !strbuf) (sb-push-be32! sb 0))
+             ((sb !strbuf) (sb-push-be32! sb 0))
+             ((sb !strbuf) (sb-push-be32! sb 0)))
+        (strbuf-to-str sb))
+      (let* (((sb !strbuf) (strbuf-new 22))
+             ((sb !strbuf) (strbuf-push-byte! sb (byte adrs 0)))
+             ((sb !strbuf) (sb-push-be32! sb (bytes-u32be-at adrs 1)))
+             ((sb !strbuf) (sb-push-be32! sb (bytes-u32be-at adrs 5)))
+             ((sb !strbuf) (strbuf-push-byte! sb (fxand typ 255)))
+             ((sb !strbuf) (sb-push-be32! sb 0))
+             ((sb !strbuf) (sb-push-be32! sb 0))
+             ((sb !strbuf) (sb-push-be32! sb 0)))
+        (strbuf-to-str sb))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. FIPS 205 Section 11 hash instantiations (SHAKE, SHA2 Cat 1, SHA2 Cat 3/5)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build a 4-byte big-endian counter string for MGF1.
+  (def- be32-str ((x i64)) -> str
+    (strbuf-to-str (sb-push-be32! (strbuf-new 4) x)))
+
+  ;; MGF1-SHA-256(seed, out-len): FIPS 205 SHA2 Cat 1 uses out-len in {30, 34} (1 or 2 blocks).
+  (def- mgf1-sha256 ((seed str) (out-len i64)) -> str
+    (let ((b0 (sha256 (cat seed (be32-str 0)))))
+      (if (fx<= out-len 32)
+        (sub b0 0 out-len)
+        (sub (cat b0 (sha256 (cat seed (be32-str 1)))) 0 out-len))))
+
+  ;; MGF1-SHA-512(seed, out-len): FIPS 205 SHA2 Cat 3/5 uses out-len in {39, 42, 47, 49} <= 64 (1 block).
+  (def- mgf1-sha512 ((seed str) (out-len i64)) -> str
+    (sub (bytes-sha512 (cat seed (be32-str 0))) 0 out-len))
+
+  ;; FIPS 205 H_msg(R, PK.seed, PK.root, M') -> m-byte message digest.
+  (def slh-h-msg ((pr SlhParams) (r str) (pk-seed str) (pk-root str) (m-prime str)) -> str
+    (let ((m (slhparams-m pr))
+          (rp (cat r pk-seed)))
+      (cond
+        ((slhparams-is-shake pr)
+         (bytes-keccak-sponge (cat rp (cat pk-root m-prime)) 136 31 m))
+        ((slhparams-is-cat1 pr)
+         (mgf1-sha256 (cat rp (sha256 (cat rp (cat pk-root m-prime)))) m))
+        (t
+         (mgf1-sha512 (cat rp (bytes-sha512 (cat rp (cat pk-root m-prime)))) m)))))
+
+  ;; FIPS 205 PRF_msg(SK.prf, opt_rand, M') -> n-byte randomizer R (CT Kernel 1; nested binary cat + constant sub).
+  (def slh-prf-msg ((pr SlhParams) (sk-prf str) (opt-rand str) (m-prime str)) -> str
+    (let ((n (slhparams-n pr))
+          (om (cat opt-rand m-prime)))
+      (cond
+        ((slhparams-is-shake pr)
+         (bytes-keccak-sponge (cat sk-prf om) 136 31 n))
+        ((slhparams-is-cat1 pr)
+         (trunc-n (hmac-sha256 sk-prf om) n))
+        (t
+         (trunc-n (c/hmac-sha512 sk-prf om) n)))))
+
+  ;; FIPS 205 PRF(PK.seed, SK.seed, ADRS) -> n-byte secret value (nested binary cat + constant sub).
+  (def slh-prf ((pr SlhParams) (pk-pad str) (sk-seed str) (adrs str)) -> str
+    (let ((n (slhparams-n pr))
+          (inp (cat pk-pad (cat adrs sk-seed))))
+      (if (slhparams-is-shake pr)
+        (bytes-keccak-sponge inp 136 31 n)
+        (trunc-n (sha256 inp) n))))
+
+  ;; FIPS 205 F(PK.seed, ADRS, M1) -> n-byte hash (nested binary cat + constant sub).
+  (def slh-f ((pr SlhParams) (pk-pad str) (adrs str) (m1 str)) -> str
+    (let ((n (slhparams-n pr))
+          (inp (cat pk-pad (cat adrs m1))))
+      (if (slhparams-is-shake pr)
+        (bytes-keccak-sponge inp 136 31 n)
+        (trunc-n (sha256 inp) n))))
+
+  ;; FIPS 205 H(PK.seed, ADRS, left || right) -> n-byte internal Merkle hash.
+  (def slh-h ((pr SlhParams) (pk-pad str) (adrs str) (left str) (right str)) -> str
+    (let ((n (slhparams-n pr))
+          (body (cat adrs (cat left right))))
+      (cond
+        ((slhparams-is-shake pr)
+         (bytes-keccak-sponge (cat pk-pad body) 136 31 n))
+        ((slhparams-is-cat1 pr)
+         (trunc-n (sha256 (cat pk-pad body)) n))
+        (t
+         (trunc-n (bytes-sha512 (cat (cat pk-pad (slh-zero-bytes 64)) body)) n)))))
+
+  ;; FIPS 205 T_l(PK.seed, ADRS, M_l) -> n-byte multi-block hash (WOTS_PK / FORS_ROOTS).
+  (def slh-t-l ((pr SlhParams) (pk-pad str) (adrs str) (m-l str)) -> str
+    (let ((n (slhparams-n pr))
+          (body (cat adrs m-l)))
+      (cond
+        ((slhparams-is-shake pr)
+         (bytes-keccak-sponge (cat pk-pad body) 136 31 n))
+        ((slhparams-is-cat1 pr)
+         (trunc-n (sha256 (cat pk-pad body)) n))
+        (t
+         (trunc-n (bytes-sha512 (cat (cat pk-pad (slh-zero-bytes 64)) body)) n)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. 4-lane AVX2 SHAKE256 batch helpers (`bytes-keccak-xof4x`)
+  ;; ---------------------------------------------------------------------------
+
+  ;; 4-way SHAKE256 PRF(PK.seed, SK.seed, ADRS_0..3) using nested binary cat on secret sk-seed (<= 6 params).
+  (def slh-shake-prf4 ((n i64) (pk-seed str) (sk-seed str) (adrs QuadStr)) -> str
+    (let* ((m0 (cat pk-seed (cat (quadstr-q0 adrs) sk-seed)))
+           (m1 (cat pk-seed (cat (quadstr-q1 adrs) sk-seed)))
+           (m2 (cat pk-seed (cat (quadstr-q2 adrs) sk-seed)))
+           (m3 (cat pk-seed (cat (quadstr-q3 adrs) sk-seed))))
+      (bytes-keccak-xof4x (cat (cat m0 m1) (cat m2 m3)) 136 31 n)))
+
+  ;; 4-way SHAKE256 F(PK.seed, ADRS_0..3, M_0..3) using nested binary cat for CT compatibility (<= 6 params).
+  (def slh-shake-f4 ((n i64) (pk-seed str) (adrs QuadStr) (xs QuadStr)) -> str
+    (let* ((m0 (cat pk-seed (cat (quadstr-q0 adrs) (quadstr-q0 xs))))
+           (m1 (cat pk-seed (cat (quadstr-q1 adrs) (quadstr-q1 xs))))
+           (m2 (cat pk-seed (cat (quadstr-q2 adrs) (quadstr-q2 xs))))
+           (m3 (cat pk-seed (cat (quadstr-q3 adrs) (quadstr-q3 xs)))))
+      (bytes-keccak-xof4x (cat (cat m0 m1) (cat m2 m3)) 136 31 n)))
+
+  ;; 4-way SHAKE256 H(PK.seed, ADRS_0..3, L_0..3 || R_0..3) using nested binary cat (<= 6 params).
+  (def slh-shake-h4 ((n i64) (pk-seed str) (adrs QuadStr) (ls QuadStr) (rs QuadStr)) -> str
+    (let* ((m0 (cat pk-seed (cat (quadstr-q0 adrs) (cat (quadstr-q0 ls) (quadstr-q0 rs)))))
+           (m1 (cat pk-seed (cat (quadstr-q1 adrs) (cat (quadstr-q1 ls) (quadstr-q1 rs)))))
+           (m2 (cat pk-seed (cat (quadstr-q2 adrs) (cat (quadstr-q2 ls) (quadstr-q2 rs)))))
+           (m3 (cat pk-seed (cat (quadstr-q3 adrs) (cat (quadstr-q3 ls) (quadstr-q3 rs))))))
+      (bytes-keccak-xof4x (cat (cat m0 m1) (cat m2 m3)) 136 31 n))))

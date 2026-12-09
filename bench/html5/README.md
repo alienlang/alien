@@ -10,11 +10,9 @@ PATH="$PWD/build:$PATH" ./bench/html5/run.aln /tmp/html5-bench [cpu] [rounds]
 
 [`alien_arm.aln`](alien_arm.aln) generates a deterministic 2,082,022-byte HTML5 document from a fixed LCG seed: a head with meta, title, style and script raw text, navigation, sections of articles (titles, meta lines with links of varying schemes, paragraphs with inline formatting, tag lists, images, comments), data tables, forms, quotes, UTF-8 prose and markup that the sanitizer must remove (`<script>`, `<iframe>`, `on*` handlers, `javascript:` and `data:` URLs). It holds 39,791 start tags, 53,653 attributes, 28,612 character references and 1,763 comments, and parses into 94,496 nodes. It also writes 200 selectors (5 variants of 40 templates covering type, class, id and attribute selectors with every operator, `:not()`, the child-indexed and typed structural pseudo-classes with An+B, all four combinators and selector lists), which match 136,980 elements in total.
 
-| Workload | Timed operation |
-|---|---|
-| Parse | Full parse of the document into a DOM (tokenizer, tree construction, finalized node index) |
-| Query | 200 `querySelectorAll` calls on a parsed document, with selectors parsed before timing |
-| Sanitize | Parse the document as a body fragment, apply the allowlist, serialize the result (one pass in every arm; the library's default options add a verification pass that re-parses and re-sanitizes the output) |
+- **Parse:** Full parse of the document into a DOM (tokenizer, tree construction, finalized node index)
+- **Query:** 200 `querySelectorAll` calls on a parsed document, with selectors parsed before timing
+- **Sanitize:** Parse the document as a body fragment, apply the allowlist, serialize the result (one pass in every arm; the library's default options add a verification pass that re-parses and re-sanitizes the output)
 
 ## Arms and Verification
 
@@ -27,11 +25,24 @@ PATH="$PWD/build:$PATH" ./bench/html5/run.aln /tmp/html5-bench [cpu] [rounds]
 
 Seven interleaved rounds on one pinned CPU of a shared 192-vCPU AMD EPYC host under a load average of about 255 to 310, so single rounds are noisy. SHA-256 digests were identical across all five arms: parse `20701ec18413344b7465b67b7129e003bfa89d8dba2cd383f5f537de2ed371d2`, query `ae2290a71cc79887ff28419584b532cb6e5ab93601bfd740b491dd9ac4a207f1`, sanitize `6823c0f49bafe12b774e1a5ebba722dfbeb4e49689011480c59812228577e5f8`.
 
-| Workload | Alien `-O2` | C `-O3` (ASan/UBSan/LSan clean) | Go | Node.js (V8) | Python 3.12 |
-|---|---:|---:|---:|---:|---:|
-| Parse (2 MiB document) | **97.6** (71.5) | 5.0 (4.4) | 22.5 (20.3) | 117.3 (85.4) | 803.8 (726.5) |
-| 200 `querySelectorAll` queries | **309.2** (276.3) | 109.6 (82.9) | 314.1 (193.2) | 325.6 (250.6) | 6,011.1 (5,512.5) |
-| Sanitize + serialize | **135.2** (80.5) | 10.8 (9.8) | 30.4 (27.2) | 342.1 (277.8) | 1,026.4 (968.9) |
+- **Parse (2 MiB document):**
+  - **Alien `-O2`:** **97.6** (71.5)
+  - **C `-O3` (ASan/UBSan/LSan clean):** 5.0 (4.4)
+  - **Go:** 22.5 (20.3)
+  - **Node.js (V8):** 117.3 (85.4)
+  - **Python 3.12:** 803.8 (726.5)
+- **200 `querySelectorAll` queries:**
+  - **Alien `-O2`:** **309.2** (276.3)
+  - **C `-O3` (ASan/UBSan/LSan clean):** 109.6 (82.9)
+  - **Go:** 314.1 (193.2)
+  - **Node.js (V8):** 325.6 (250.6)
+  - **Python 3.12:** 6,011.1 (5,512.5)
+- **Sanitize + serialize:**
+  - **Alien `-O2`:** **135.2** (80.5)
+  - **C `-O3` (ASan/UBSan/LSan clean):** 10.8 (9.8)
+  - **Go:** 30.4 (27.2)
+  - **Node.js (V8):** 342.1 (277.8)
+  - **Python 3.12:** 1,026.4 (968.9)
 
 Milliseconds per operation, median (best) of 7 rounds. Alien runs the complete WHATWG algorithms yet beats Node.js (1.20x on parse, 1.05x on queries, 2.53x on sanitize) and Python 3 (8.2x, 19.4x and 7.6x), and matches Go on queries. The profile-limited ports in C (19.5x, 2.8x and 12.5x faster than Alien) and Go (4.4x on parse and 4.5x on sanitize) remain ahead.
 

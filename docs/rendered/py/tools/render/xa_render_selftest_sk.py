@@ -144,9 +144,9 @@ def xar_st_sk_touch_src() -> str:
 # Build the regression fixture covering H1-H3, M6-M8, and L1 across Swift and Kotlin.
 # local
 def xar_st_sk_regress_src() -> str:
-    return ("(struct Pt (x i64) (y i64))\n" + "(data (Res a) (Ok (v a)) (Err (v a)))\n" + "(module m\n" + "  (data Color (Red) (Blue))\n" + "  (extern-c c-add \"c_add\" ((a i64)) -> i64)\n" + "  (export-c \"al_add\" c-add ((a i64)) -> i64))\n" + "(def pair-guard ((p (pair i64 i64))) -> i64\n" + "  (match p ((cons a b) :when (> a b) a) (_ 0)))\n" + "(def pt-guard ((pt Pt)) -> i64\n" + "  (match pt ((Pt x y) :when (or (> x 0) (> y 0)) (+ x y)) (_ 0)))\n" + "(def unwrap-or ((x (Res i64))) -> i64\n" + "  (match x ((or (Ok v) (Err v)) v)))\n" + "(def unwrap-or-pos ((x (Res i64))) -> i64\n" + "  (match x ((or (Ok v) (Err v)) :when (> v 0) v) (_ 0)))\n" + "(def greet ((flag bool)) -> str\n" + "  (cat (if flag \"yes\" \"no\") \"!\"))\n" + "(def str-lens ((s str) (arr (vec i64))) -> i64\n" + "  (let ((s2 (cat s \"!\"))\n" + "        (t2 (sub s 0 1))\n" + "        (n2 (str (len arr))))\n" + "    (+ (len s) (len s2) (len t2) (len n2) (len (string-downcase s)))))\n" + "(def mut-demo ((n i64)) -> i64\n" + "  (let ((acc 0) (step 1))\n" + "    (let* ((i 0) (k 2))\n" + "      (while (< i n)\n" + "        (setq acc (+ acc step))\n" + "        (setq i (+ i 1)))\n" + "      (+ acc k))))\n" + "(def color-code ((c m/Color)) -> i64\n" + "  (match c (m/Red 1) (m/Blue 2)))\n" + "(def drop-rest ((_ i64) &rest (_ (list str))) -> i64 0)\n" + "(def packed-nums () -> (list i64)\n" + "  (vec 10000 20000 30000 40000 50000 60000 70000 80000 90000 100000 110000 120000 130000 140000))\n")
+    return ("(struct Pt (x i64) (y i64))\n" + "(data (Res a) (Ok (v a)) (Err (v a)))\n" + "(module m\n" + "  (data Color (Red) (Blue))\n" + "  (extern-c c-add \"c_add\" ((a i64)) -> i64)\n" + "  (export-c \"al_add\" c-add ((a i64)) -> i64))\n" + "(def pair-guard ((p (pair i64 i64))) -> i64\n" + "  (match p ((cons a b) :when (> a b) a) (_ 0)))\n" + "(def pt-guard ((pt Pt)) -> i64\n" + "  (match pt ((Pt x y) :when (or (> x 0) (> y 0)) (+ x y)) (_ 0)))\n" + "(def unwrap-or ((x (Res i64))) -> i64\n" + "  (match x ((or (Ok v) (Err v)) v)))\n" + "(def unwrap-or-pos ((x (Res i64))) -> i64\n" + "  (match x ((or (Ok v) (Err v)) :when (> v 0) v) (_ 0)))\n" + "(def greet ((flag bool)) -> str\n" + "  (cat (if flag \"yes\" \"no\") \"!\"))\n" + "(def str-lens ((s str) (arr (vec i64))) -> i64\n" + "  (let ((s2 (cat s \"!\"))\n" + "        (t2 (sub s 0 1))\n" + "        (n2 (str (len arr))))\n" + "    (+ (len s) (len s2) (len t2) (len n2) (len (string-downcase s)))))\n" + "(def mut-demo ((n i64)) -> i64\n" + "  (let ((acc 0) (step 1))\n" + "    (let* ((i 0) (k 2))\n" + "      (while (< i n)\n" + "        (setq acc (+ acc step))\n" + "        (setq i (+ i 1)))\n" + "      (+ acc k))))\n" + "(def color-code ((c m/Color)) -> i64\n" + "  (match c (m/Red 1) (m/Blue 2)))\n" + "(def drop-rest ((_ i64) &rest (_ (list str))) -> i64 0)\n" + "(def packed-nums () -> (list i64)\n" + "  (vec 10000 20000 30000 40000 50000 60000 70000 80000 90000 100000 110000 120000 130000 140000))\n" + "(def opt-vec-rec ((x (? (vec (record (:a i64)))))) -> (? (vec (record (:a i64)))) x)\n" + "(def opt-map-sym ((x (? (map (or 'a 'b) i64)))) -> (? (map (or 'a 'b) i64)) x)\n" + "(def opt-fn-rec ((x (? (fn ((record (:a i64))) i64)))) -> (? (fn ((record (:a i64))) i64)) x)\n" + "(def opt-vec-len ((x (? (vec (record (:a i64)) 3)))) -> (? (vec (record (:a i64)) 3)) x)\n" + "(def opt-vec-fn ((x (? (vec (fn (i64) i64))))) -> (? (vec (fn (i64) i64))) x)\n" + "(def opt-fn-ret-opt ((x (? (fn (i64) (? i64))))) -> (? (fn (i64) (? i64))) x)\n" + "(def opt-fn-ret-opt-fn ((x (? (fn (i64) (? (fn (i64) i64)))))) -> (? (fn (i64) (? (fn (i64) i64)))) x)\n" + "(def opt-vec-sym-glob ((x (? (vec (or '|opt/*/bin| '|/*/*/| '|/**/*/|))))) -> (? (vec (or '|opt/*/bin| '|/*/*/| '|/**/*/|))) x)\n")
 
-# Verify Swift H1/H2/M7/M8/L1 regressions against the rendered regression fixture.
+# Verify Swift H1/H2/M7/M8/L1 and nested optional regressions against the rendered regression fixture.
 # local
 def xar_st_swift_regress_ok(s: str) -> bool:
     return (
@@ -157,7 +157,13 @@ def xar_st_swift_regress_ok(s: str) -> bool:
                     al_bool((not al_truthy(xar_str_contains_p(s, "let v2")))) and
                     (
                         al_bool((not al_truthy(xar_str_contains_p(s, "fatalError(\"non-exhaustive\")")))) and
-                        al_bool((not al_truthy(xar_str_contains_p(s, "_ _:"))))
+                        (
+                            al_bool((not al_truthy(xar_str_contains_p(s, "_ _:")))) and
+                            (
+                                al_bool((not al_truthy(xar_str_contains_p(s, "[String? /* 'a | 'b */: Int64]")))) and
+                                al_bool((not al_truthy(xar_str_contains_p(s, "opt/ */bin"))))
+                            )
+                        )
                     )
                 )
             )
@@ -173,7 +179,15 @@ def xar_st_swift_regress_ok(s: str) -> bool:
                 "let k = 2",
                 "    // !caps: !ffi\n    // extern-c:",
                 "    // export-c:",
-                "func dropRest(_: Int64, _: String...) -> Int64"
+                "func dropRest(_: Int64, _: String...) -> Int64",
+                "func optVecRec(_ x: [[AnyHashable: Any] /* record {:a: Int64} */]?) -> [[AnyHashable: Any] /* record {:a: Int64} */]?",
+                "func optMapSym(_ x: [String /* 'a | 'b */: Int64]?) -> [String /* 'a | 'b */: Int64]?",
+                "func optFnRec(_ x: (([AnyHashable: Any] /* record {:a: Int64} */) -> Int64)?) -> (([AnyHashable: Any] /* record {:a: Int64} */) -> Int64)?",
+                "func optVecLen(_ x: [[AnyHashable: Any] /* record {:a: Int64} */]? /* len=3 */) -> [[AnyHashable: Any] /* record {:a: Int64} */]? /* len=3 */",
+                "func optVecFn(_ x: [(Int64) -> Int64]?) -> [(Int64) -> Int64]?",
+                "func optFnRetOpt(_ x: ((Int64) -> Int64?)?) -> ((Int64) -> Int64?)?",
+                "func optFnRetOptFn(_ x: ((Int64) -> ((Int64) -> Int64)?)?) -> ((Int64) -> ((Int64) -> Int64)?)?",
+                "func optVecSymGlob(_ x: [String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */]?) -> [String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */]?"
             ))
             else None
         )
@@ -181,7 +195,7 @@ def xar_st_swift_regress_ok(s: str) -> bool:
         else None
     )
 
-# Verify Kotlin H2/H3/M6/M7/M8 regressions against the rendered regression fixture.
+# Verify Kotlin H2/H3/M6/M7/M8 and nested optional regressions against the rendered regression fixture.
 # local
 def xar_st_kotlin_regress_ok(s: str) -> bool:
     return (
@@ -192,7 +206,13 @@ def xar_st_kotlin_regress_ok(s: str) -> bool:
                     al_bool((not al_truthy(xar_str_contains_p(s, "s.size")))) and
                     (
                         al_bool((not al_truthy(xar_str_contains_p(s, "s2.size")))) and
-                        al_bool((not al_truthy(xar_str_contains_p(s, "error(\"non-exhaustive\")"))))
+                        (
+                            al_bool((not al_truthy(xar_str_contains_p(s, "error(\"non-exhaustive\")")))) and
+                            (
+                                al_bool((not al_truthy(xar_str_contains_p(s, "Map<String? /* 'a | 'b */, Long>")))) and
+                                al_bool((not al_truthy(xar_str_contains_p(s, "opt/ */bin"))))
+                            )
+                        )
                     )
                 )
             )
@@ -215,7 +235,15 @@ def xar_st_kotlin_regress_ok(s: str) -> bool:
                 "val k = 2L",
                 "    // !caps: !ffi\n    // extern-c:",
                 "    // export-c:",
-                "listOf(\n        10000L, 20000L, 30000L, 40000L, 50000L, 60000L, 70000L, 80000L, 90000L,\n        100000L, 110000L, 120000L, 130000L, 140000L\n    )"
+                "listOf(\n        10000L, 20000L, 30000L, 40000L, 50000L, 60000L, 70000L, 80000L, 90000L,\n        100000L, 110000L, 120000L, 130000L, 140000L\n    )",
+                "fun optVecRec(x: List<Map<Any, Any?> /* record {:a: Long} */>?): List<Map<Any, Any?> /* record {:a: Long} */>?",
+                "fun optMapSym(x: Map<String /* 'a | 'b */, Long>?): Map<String /* 'a | 'b */, Long>?",
+                "fun optFnRec(x: ((Map<Any, Any?> /* record {:a: Long} */) -> Long)?): ((Map<Any, Any?> /* record {:a: Long} */) -> Long)?",
+                "fun optVecLen(x: List<Map<Any, Any?> /* record {:a: Long} */>? /* len=3 */): List<Map<Any, Any?> /* record {:a: Long} */>? /* len=3 */",
+                "fun optVecFn(x: List<(Long) -> Long>?): List<(Long) -> Long>?",
+                "fun optFnRetOpt(x: ((Long) -> Long?)?): ((Long) -> Long?)?",
+                "fun optFnRetOptFn(x: ((Long) -> ((Long) -> Long)?)?): ((Long) -> ((Long) -> Long)?)?",
+                "fun optVecSymGlob(x: List<String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */>?): List<String /* 'opt/ * /bin | '/ * / * / | '/ ** / * / */>?"
             ))
             else None
         )

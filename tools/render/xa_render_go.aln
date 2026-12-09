@@ -167,7 +167,8 @@
         "alAt" "alVecRef" "alVecGetOr" "alVecFromList" "alVecSum" "alLen" "alSub" "alInt" "alStr" "alCat"
         "alCons" "alHead" "alListHeadOr" "alTail" "alIsPair" "alIsVec" "alList"
         "alGet" "alMapGetOr" "alMapFold" "alPut" "alHas" "alDel" "alNarrow" "alSliceHeadOpt" "alApply" "alAssert"
-        "alBigInt" "alNaN" "alInf" "alCatchReturn" "alReturnVal"
+        "alBigInt" "alNaN" "alInf" "alNegZero" "alCatchReturn" "alReturnVal"
+        "alF64Fma" "alF32Fma" "alF16Widen" "alF16Narrow"
         "alFuture" "alForce" "alRecv" "alRecvTimeout"
         "alQuasiquote" "alUnquote" "alUnquoteSplice" "alValues"))
 
@@ -175,7 +176,7 @@
 (def xar-go-internal-names () -> xar-StrSet
   (xar-list-to-set
     (xar-append-fast
-      (list "AlSym" "AlPid" "AlPair"
+      (list "AlSym" "AlPid" "AlPair" "alMath"
             "any" "bool" "byte" "comparable" "complex64" "complex128" "error"
             "float32" "float64" "int" "int8" "int16" "int32" "int64" "rune"
             "string" "uint" "uint8" "uint16" "uint32" "uint64" "uintptr"
@@ -818,13 +819,14 @@
     (str q)))
 
 (xar-cge-m-twin
-  ;; Render an f64 literal for Go/C++20, mapping NaN and +/-Inf to the `alNaN`/`alInf` or `al_nan`/`al_inf` helpers.
+  ;; Render IEEE literals with runtime helpers when the host cannot preserve them as constants.
   (def xar-L-f64-lit (x)
     (let ((t0 (str x)))
       (cond
         ((not (f64= x x)) (xar-L-pick "alNaN()" "al_nan()"))
         ((equal t0 "inf") (xar-L-pick "alInf(1)" "al_inf(1.0)"))
         ((equal t0 "-inf") (xar-L-pick "alInf(-1)" "al_inf(-1.0)"))
+        ((equal t0 "-0.0") (xar-L-pick "alNegZero()" t0))
         (t t0)))))
 
 ;; Dispatch numeric literals to the Go integer or floating-point literal renderer.
@@ -1254,6 +1256,7 @@
        (xar-t21-render-go args env stbl))
       ((and (not (xar-go-special-head-p hn)) (not (null (get (xar-env-rmap env) hn))))
        (xar-go-render-user-call hn args env stbl))
+      ((xar-fpx-builtin-p hn) (xar-go-m-call (cat (xar-fpx-helper hn n "go") "(") ")" args env stbl))
       ((equal hn "quote")
        (if (pairp args) (xar-go-render-quote (car args)) "nil"))
       ((equal hn "quasiquote")

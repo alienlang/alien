@@ -1255,7 +1255,10 @@ pub fn xac_emit_air_allowed_key_p(k: String) -> bool {
                                                     (k == "no-shake") ||
                                                     (
                                                         (k == "o2") ||
-                                                        ((k == "o1-set") || ((k == "strict-types") || ((k == "json") || (k == "assemble"))))
+                                                        (
+                                                            (k == "o1-set") ||
+                                                            ((k == "strict-types") || ((k == "fp-contract") || ((k == "json") || (k == "assemble"))))
+                                                        )
                                                     )
                                                 )
                                             )
@@ -1346,11 +1349,13 @@ pub fn xac_do_emit_air(opts: XacOpts, self_dir: String, t0: i64) -> i64 {
                             xac_emit_air_args_str(opts),
                             "--raw"
                         ];
-                        let cmd = if al_truthy(&(opts.get("strict-types"))) {
+                        let cmd1 = if al_truthy(&(opts.get("strict-types"))) {
                             append(cmd0, vec!["--strict-types"])
                         } else {
                             cmd0
                         };
+                        let fpc = opts.get("fp-contract");
+                        let cmd = (if fpc.is_none() { cmd1 } else { append(cmd1, vec!["--", concat("--fp-contract=", fpc)]) });
                         let ex = sys_exec(cmd, "");
                         let rc = nth(0, ex);
                         let out = nth(1, ex);

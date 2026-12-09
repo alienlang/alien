@@ -38,7 +38,7 @@
           Q8Model q8model-cfg q8model-shard q8model-load-ms q8model-weight-bytes q8-load! q8-load-dir! q8-model-free!
           Q8Engine q8engine-max-batch q8engine-max-ctx q8engine-logits q8engine-kv-bytes q8engine-gid
           q8-engine-new! q8-engine-new-tc! q8engine-tc q8-engine-free! q8-decode-step! q8-prefill! q8-start! q8-generate!
-          q8-bench-preseed! q8-bench-preseed-ex! q8-bench-prefill!)
+          q8-bench-preseed! q8-bench-preseed-ex! q8-bench-prefill! q8-prefill-logits!)
 
   ;; ---------------------------------------------------------------------------
   ;; Helpers
@@ -165,43 +165,53 @@
     (load-ms f64)
     (weight-bytes i64))
 
-  ;; Allocates W4T storage for [n, k] and quantizes the given window tokens into it: (packed . scales).
-  (def- load-w4! ((sess rt/RtSession) (fid i64) (n i64) (k i64) (toks (list str))) -> (pair i64 i64) (!io !net !try)
+  ;; Allocates W4T storage for [n, k] and repacks/quantizes the given window tokens into it: (packed . scales).
+  (def- load-w4! ((sess rt/RtSession) (fid i64) (n i64) (k i64) (toks (list str)) (gptq bool)) -> (pair i64 i64)
+    (!io !net !try)
     (let ((p (l3/l3-alloc! sess "u32" (w4t/w4t-packed-numel n k)))
           (sc (l3/l3-alloc! sess "f32" (fx* n (fx/ k 128)))))
-      (l3/l3-call! sess (j (append (list "SAFETENSORS_LOAD_QUANT_W4" fid p sc 0 128) toks)))
+      (l3/l3-call! sess
+                   (j (append (if gptq (list "AWQ_LOAD_SYMGPTQ_W4" fid p sc)
+                                       (list "SAFETENSORS_LOAD_QUANT_W4" fid p sc 0 128))
+                              toks)))
       (cons p sc)))
 
-  ;; Loads one layer's replicated, sliced and expert-local tensors.
-  (def- load-layer! ((sess rt/RtSession) (fid i64) (c q3/Q3Config) (sh Q8Shard) (l i64)) -> Q8Layer (!io !net !try)
+  ;; Loads one layer's replicated, sliced and expert-local tensors (bf16/f16 or symmetric GPTQ-INT4).
+  (def- load-layer! ((sess rt/RtSession) (fid i64) (c q3/Q3Config) (sh Q8Shard) (l i64) (gptq bool)) -> Q8Layer
+    (!io !net !try)
     (let* ((d (q3/q3config-dim c)) (hd (q3/q3config-head-dim c))
            (nq (fx* (q8shard-hq sh) hd)) (nkv (fx* (q8shard-hkv sh) hd))
            (q0 (fx* (q8shard-rank sh) nq)) (k0 (fx* (q8shard-kvh0 sh) hd))
            (el (q8shard-el sh)) (mf (q8shard-il sh))
+           (suf (if gptq "" ".weight"))
            (an (ok! "attn norm" (st/st-load! sess fid (lname l "input_layernorm.weight") "bf16")))
            (fnm (ok! "ffn norm" (st/st-load! sess fid (lname l "post_attention_layernorm.weight") "bf16")))
            (qn (ok! "q norm" (st/st-load! sess fid (lname l "self_attn.q_norm.weight") "bf16")))
            (kn (ok! "k norm" (st/st-load! sess fid (lname l "self_attn.k_norm.weight") "bf16")))
            (qkv (load-w4! sess fid (fx+ nq (fx* 2 nkv)) d
-                          (list (window (lname l "self_attn.q_proj.weight") q0 nq 0 d)
-                                (window (lname l "self_attn.k_proj.weight") k0 nkv 0 d)
-                                (window (lname l "self_attn.v_proj.weight") k0 nkv 0 d))))
-           (o (load-w4! sess fid d nq (list (window (lname l "self_attn.o_proj.weight") 0 d q0 nq))))
+                          (list (window (lname l (cat "self_attn.q_proj" suf)) q0 nq 0 d)
+                                (window (lname l (cat "self_attn.k_proj" suf)) k0 nkv 0 d)
+                                (window (lname l (cat "self_attn.v_proj" suf)) k0 nkv 0 d))
+                          gptq))
+           (o (load-w4! sess fid d nq (list (window (lname l (cat "self_attn.o_proj" suf)) 0 d q0 nq)) gptq))
            (rtr (ok! "router" (st/st-load! sess fid (lname l "mlp.gate.weight") "bf16")))
            (gup (l3/l3-alloc! sess "u32" (fx* el (w4t/w4t-packed-numel (fx* 2 mf) d))))
            (gus (l3/l3-alloc! sess "f32" (fx* el (fx* (fx* 2 mf) (fx/ d 128)))))
            (dnp (l3/l3-alloc! sess "u32" (fx* el (w4t/w4t-packed-numel d mf))))
            (dns (l3/l3-alloc! sess "f32" (fx* el (fx* d (fx/ mf 128))))))
-      (l3/l3-call! sess (j (list "Q3_LOAD_MOE_LAYER_W4" fid l el mf d gup gus dnp dns (q8shard-e0 sh) (q8shard-i0 sh)
-                                 (q3/q3config-moe-ffn c))))
+      (if gptq
+        (l3/l3-call! sess (j (list "AWQ_LOAD_SYMGPTQ_MOE_W4" fid l el (q8shard-e0 sh) mf (q8shard-i0 sh)
+                                   (q3/q3config-moe-ffn c) d gup gus dnp dns)))
+        (l3/l3-call! sess (j (list "Q3_LOAD_MOE_LAYER_W4" fid l el mf d gup gus dnp dns (q8shard-e0 sh) (q8shard-i0 sh)
+                                   (q3/q3config-moe-ffn c)))))
       (make-q8layer an fnm qn kn (car qkv) (cdr qkv) (car o) (cdr o) rtr gup gus dnp dns)))
 
   ;; Loads layers l..n-1.
-  (def- load-layers ((sess rt/RtSession) (fid i64) (c q3/Q3Config) (sh Q8Shard) (l i64) (acc (list Q8Layer)))
-    -> (list Q8Layer) (!io !net !try)
+  (def- load-layers ((sess rt/RtSession) (fid i64) (c q3/Q3Config) (sh Q8Shard) (l i64) (gptq bool)
+                     (acc (list Q8Layer))) -> (list Q8Layer) (!io !net !try)
     (if (fx>= l (q3/q3config-n-layers c))
       (reverse acc)
-      (load-layers sess fid c sh (fx+ l 1) (cons (load-layer! sess fid c sh l) acc))))
+      (load-layers sess fid c sh (fx+ l 1) gptq (cons (load-layer! sess fid c sh l gptq) acc))))
 
   ;; Every device handle of the layers.
   (def- layer-handles ((ls (list Q8Layer)) (acc (list i64))) -> (list i64)
@@ -230,12 +240,18 @@
                        (let* ((t0 (sys-time-ns))
                               (_p (l3/l3-call! sess "Q3_PREPARE"))
                               (_e (l3/l3-call! sess "Q3_EP_PREPARE"))
+                              (gptq (eq (car (st/st-info! sess fid "model.layers.0.self_attn.q_proj.qweight")) 'ok))
+                              (_a (if gptq (l3/l3-call! sess "AWQ_PREPARE") ""))
                               (emb (ok! "embed" (st/st-load! sess fid "model.embed_tokens.weight" "bf16")))
-                              (layers (load-layers sess fid c sh 0 nil))
+                              (layers (load-layers sess fid c sh 0 gptq nil))
                               (fnorm (ok! "final norm" (st/st-load! sess fid "model.norm.weight" "bf16")))
-                              (lm-name (if (q3/q3config-tie-embed c) "model.embed_tokens.weight" "lm_head.weight"))
+                              (lm-q (and (not (q3/q3config-tie-embed c))
+                                         (eq (car (st/st-info! sess fid "lm_head.qweight")) 'ok)))
+                              (lm-name (cond ((q3/q3config-tie-embed c) "model.embed_tokens.weight")
+                                             (lm-q "lm_head")
+                                             (t "lm_head.weight")))
                               (lm (load-w4! sess fid (q3/q3config-vocab c) (q3/q3config-dim c)
-                                            (list (st/st-pct-encode lm-name))))
+                                            (list (st/st-pct-encode lm-name)) lm-q))
                               (_s (l3/l3-call! sess "SYNC"))
                               (hs (append (list emb fnorm (car lm) (cdr lm)) (layer-handles layers nil))))
                          (make-q8model c sh emb fnorm (car lm) (cdr lm) layers hs
@@ -630,6 +646,38 @@
                                  (q8engine-sem e) bp v d 0)))
       (ok! "argmax" (cs/cs-argmax! sess logits tok bp v))
       (download-i32! sess tok bp)))
+
+  ;; Prefills one non-empty prompt and returns a fresh f32 slot holding last-token logits [vocab]; caller frees it.
+  (def q8-prefill-logits! ((sess rt/RtSession) (e Q8Engine) (prompt (list i64))) -> i64 (!io !fs !fs-ro !net !try)
+    (let* ((m (q8engine-model e)) (c (q8model-cfg m)) (sl (length prompt)) (d (q3/q3config-dim c))
+           (v (q3/q3config-vocab c))
+           (_chk (if (or (fx< sl 1) (fx> sl (q8engine-max-ctx e)))
+                   (error "qwen3_tp8: invalid prefill prompt length") nil))
+           (al (pa/pa-bm-alloc (pa/pa-bm-new (q8engine-nblocks e)) (pa/pa-blocks-needed sl 16)))
+           (blocks (if (eq (car al) 'ok) (car (cdr al)) (error (cat "qwen3_tp8: " (str (cdr al))))))
+           (out (l3/l3-alloc! sess "f32" v))
+           (ep (rt/rt-epoch-push sess))
+           (_e (if (eq (car ep) 'ok)
+                 nil
+                 (progn (rt/rt-free sess out) (error (cat "qwen3_tp8: epoch push: " (str (cdr ep)))))))
+           (r (xa-try (lambda ()
+                        (let* ((ids (upload-i32! sess prompt))
+                               (slots (upload-i32! sess (prefill-slots (list blocks) sl nil)))
+                               (lidx (upload-i32! sess (list (fx- sl 1))))
+                               (bm (prefill-bufs sess m 1 sl slots)) (bufs (car bm))
+                               (xlast (l3/l3-alloc! sess "bf16" d)))
+                          (l3/l3-call! sess (j (list "XFORM_EMBED_FWD" (q8model-embed m) ids 0 (nth 0 bufs) sl d 1 1 0 v 0)))
+                          (l3/l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" (nth 0 bufs) 0
+                                                     (q8layer-an (car (q8model-layers m))) 0
+                                                     (nth 2 bufs) sl d (q3/q3config-eps c))))
+                          (prefill-layers! sess e (q8model-layers m) 0 (q8engine-kc e) (q8engine-vc e) bufs (cdr bm) 1 sl)
+                          (l3/l3-call! sess (j (list "XFORM_EMBED_FWD" (nth 2 bufs) lidx 0 xlast 1 d 1 1 0 sl 0)))
+                          (l3/l3-call! sess (j (list "L3_W4_GEMM" xlast (q8model-lm-p m) (q8model-lm-s m) 0 out
+                                                     (q8engine-ws e) (q8engine-sem e) 1 v d 0)))
+                          (l3/l3-call! sess "SYNC")
+                          out))))
+           (_p (rt/rt-epoch-pop sess nil)))
+      (if (eq (at r 0) 'ok) out (progn (rt/rt-free sess out) (error (str (at r 1)))))))
 
   ;; Prefills bp equal-length prompts into their paged-KV blocks; returns each prompt's first generated token.
   ;; Collective (eager all-reduces): every rank calls it with the same prompts.

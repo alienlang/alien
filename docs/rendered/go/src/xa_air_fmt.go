@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 116 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 168 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -134,6 +134,16 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
 
 // Parses an S-expression scalar or (v/vec elem lanes) vector type into canonical AIR representation.
 func xaAirParseType(form any) any {
@@ -169,7 +179,8 @@ func xaAirParseType(form any) any {
 	}
 }
 
-// Parses an S-expression refinement fact (fix, kind, tag, range, len-of, len-is, len-class, etc.) with domain validation.
+// Parses an S-expression refinement fact (fix, kind, tag, range, len-of, len-is, len-class, the W13-C claims
+// `len-lin` / `shape`, etc.) with domain validation; the internal `cert` wrapper is rejected.
 func xaAirParseFact(form any) any {
 	if symbolp(form) {
 		s := alStr(form)
@@ -226,6 +237,8 @@ func xaAirParseFact(form any) any {
 			} else {
 				return xaAirErr(alCat("air-parse: invalid ", alCat(hd, " in fact")))
 			}
+		} else if (alEqual(hd, "len-lin") || alEqual(hd, "shape") || alEqual(hd, "cert")) {
+			return xaAirWproofParseFact(hd, form)
 		} else {
 			return xaAirErr("air-parse: invalid fact form")
 		}
@@ -589,26 +602,105 @@ func xaAirParseOperand(form any) any {
 func xaAirClauseHeadP(x any) any {
 	if (pairp(x) && alTruthy(xaAirProperListP(x))) {
 		hd := xaAirIdentStr(alHead(x))
-		return (alEqual(hd, "facts") ||
-			alEqual(hd, "src") ||
-			alEqual(hd, "ord") ||
-			alEqual(hd, "reuse") ||
-			alEqual(hd, "cap") ||
-			alEqual(hd, "eff") ||
-			alEqual(hd, "attr"))
+		return alOr(
+			alEqual(hd, "facts"),
+			func() any {
+				return alOr(
+					alEqual(hd, "src"),
+					func() any {
+						return alOr(
+							alEqual(hd, "ord"),
+							func() any {
+								return alOr(
+									alEqual(hd, "reuse"),
+									func() any {
+										return alOr(
+											alEqual(hd, "cap"),
+											func() any {
+												return alOr(
+													alEqual(hd, "eff"),
+													func() any {
+														return alOr(alEqual(hd, "attr"), func() any { return xaAirReservedClauseP(hd) })
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
 	} else {
 		return nil
 	}
 }
 
+// Wave-13 internal trailing clauses: only the compiler creates them in memory, so parsed input must not carry them.
+func xaAirReservedClauseP(hd any) bool {
+	return (alEqual(hd, "wproof") ||
+		alEqual(hd, "wproof-body") ||
+		alEqual(hd, "wproof-calls") ||
+		alEqual(hd, "abi") ||
+		alEqual(hd, "fma3") ||
+		alEqual(hd, "f16c") ||
+		alEqual(hd, "fpre") ||
+		alEqual(hd, "nz") ||
+		alEqual(hd, "u32"))
+}
+
+// Wave-13 internal function attributes (`wproof-body`, `wproof-calls`, `fpre`, `h-final`, `mod-local`, `raw-mv`,
+// `raw-f64-v2`, `closed-world`), rejected in parsed input as atoms and as list heads since `xa-air-v-has-tag-p` matches both shapes.
+func xaAirReservedFnAttrP(x any) bool {
+	k := func() any {
+		if (pairp(x) && alTruthy(xaAirProperListP(x))) {
+			return xaAirIdentStr(alHead(x))
+		} else if (symbolp(x) || stringp(x)) {
+			return xaAirIdentStr(x)
+		} else {
+			return nil
+		}
+	}()
+	return (alEqual(k, "h-final") ||
+		alEqual(k, "wproof-body") ||
+		alEqual(k, "wproof-calls") ||
+		alEqual(k, "fpre") ||
+		alEqual(k, "mod-local") ||
+		alEqual(k, "raw-mv") ||
+		alEqual(k, "raw-f64-v2") ||
+		alEqual(k, "closed-world"))
+}
+
 // Rejects (attr k v) keys that have dedicated first-class clause syntax.
 func xaAirReservedAttrKeyP(k any) any {
-	return (alEqual(k, "ord") ||
-		alEqual(k, "reuse") ||
-		alEqual(k, "cap") ||
-		alEqual(k, "eff") ||
-		alEqual(k, "facts") ||
-		alEqual(k, "src"))
+	return alOr(
+		alEqual(k, "ord"),
+		func() any {
+			return alOr(
+				alEqual(k, "reuse"),
+				func() any {
+					return alOr(
+						alEqual(k, "cap"),
+						func() any {
+							return alOr(
+								alEqual(k, "eff"),
+								func() any {
+									return alOr(
+										alEqual(k, "facts"),
+										func() any {
+											return alOr(alEqual(k, "src"), func() any { return xaAirReservedClauseP(k) })
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Checks whether an attribute alist already contains a key to detect duplicate clauses.
@@ -642,7 +734,9 @@ func xaAirParseClausesLoop(xs any, facts any, src any, attrs any) any {
 		} else {
 			hd := xaAirIdentStr(alHead(cl))
 			n := xaListLen(cl)
-			if alEqual(hd, "facts") {
+			if alTruthy(xaAirReservedClauseP(hd)) {
+				return xaAirErr(xaCat3("air-parse: reserved (", hd, " ...) clause"))
+			} else if alEqual(hd, "facts") {
 				fr := xaAirParseFactsLoop(alTail(cl), nil)
 				if alTruthy(xaAirErrP(fr)) {
 					return fr
@@ -1805,7 +1899,15 @@ func xaAirParseFnAttrsLoop(xs any, effs any, caps any, attrs any) any {
 		return xaAirOk([]any{effs, caps, reverse(attrs)})
 	} else {
 		x := alHead(xs)
-		if (pairp(x) && alTruthy(xaAirProperListP(x)) && alEqual(xaAirIdentStr(alHead(x)), "effects")) {
+		if alTruthy(xaAirReservedFnAttrP(x)) {
+			return xaAirErr(
+				xaCat3(
+					"air-parse: reserved (",
+					xaAirIdentStr(func() any { if pairp(x) { return alHead(x) }; return x }()),
+					" ...) clause",
+				),
+			)
+		} else if (pairp(x) && alTruthy(xaAirProperListP(x)) && alEqual(xaAirIdentStr(alHead(x)), "effects")) {
 			er := xaAirParseEffsLoop(alTail(x), effs)
 			if alTruthy(xaAirErrP(er)) {
 				return er
@@ -2117,6 +2219,8 @@ func xaAirFmtFact(f any) string {
 			return alCat("(len-is ", alCat(alStr(nth(1, f)), ")"))
 		} else if alEqual(hd, "len-class") {
 			return alCat("(len-class ", alCat(xaAirSymRepr(nth(1, f)), ")"))
+		} else if (alEqual(hd, "len-lin") || alEqual(hd, "shape") || alEqual(hd, "cert")) {
+			return xaAirWproofFmtFact(f)
 		} else {
 			return xaStdFormatSexp(f)
 		}
@@ -2294,6 +2398,8 @@ func xaAirFmtAttr(kv any) any {
 			} else {
 				return "(reuse t)"
 			}
+		} else if alEqual(k, "wproof") {
+			return xaAirWproofFmtClause(v)
 		} else if alEqual(k, "cap") {
 			return xaCat3(
 				"(cap ",
@@ -2542,10 +2648,22 @@ func xaAirFmtFnExtraAttrs(xs any, acc any) any {
 		return reverse(acc)
 	} else {
 		x := alHead(xs)
-		return xaAirFmtFnExtraAttrs(
-			alTail(xs),
-			alCons(func() any { if stringp(x) { return xaAirSymRepr(x) }; return xaStdFormatSexp(x) }(), acc),
-		)
+		if alEqual(x, "mod-local") {
+			return xaAirFmtFnExtraAttrs(alTail(xs), acc)
+		} else {
+			return xaAirFmtFnExtraAttrs(
+				alTail(xs),
+				alCons(func() any {
+					if stringp(x) {
+						return xaAirSymRepr(x)
+					} else if (pairp(x) && alEqual(alHead(x), "wproof-body")) {
+						return xaAirWproofFmtBody(x)
+					} else {
+						return xaStdFormatSexp(x)
+					}
+				}(), acc),
+			)
+		}
 	}
 }
 
@@ -2617,5 +2735,762 @@ func xaAirPrintMod(mod any) any {
 	__th_3 := xaAirFmtModFuncs(funcs, __th_2)
 	__th_4 := alCons(")", __th_3)
 	return xaJoinRev(__th_4)
+}
+
+// Claim-fact errors of function `fn` (consed onto `acc`): C-F1 `len-lin` / `shape` only on entry and `body_0` loop
+// parameters with peers among the same parameters and never on an instruction; C-F2 no `cert` wrapper anywhere and
+// no claim in AIR-L (a function with no AIR-H operation beyond `h.const` / `h.refine`); C-F3 a `shape` names a
+// `__struct_` symbol; C-N1 no `nt:` string in an attribute, a fact or an `h.const` type.
+func xaAirWproofFactErrs(fn any, fname any, acc any) any {
+	blocks := xaAirFnBlocks(fn)
+	lP := (!(alTruthy(xaAirWproofHOpsP(blocks, 0))))
+	e0 := xaAirWproofPsErrs(xaAirFnParams(fn), xaAirFnParams(fn), true, lP, fname, acc)
+	e1 := func() any { if alTruthy(xaAirWproofNtP(xaAirFnAttrs(fn), 4096)) { return alCons(alCat("[AIR verify] ", alCat(fname, ": nt: string survives (C-N1)")), e0) }; return e0 }()
+	return xaAirWproofBlkErrs(blocks, 0, lP, fname, e1)
+}
+
+// True when a block of `blocks` from `b` holds an AIR-H operation other than `h.const` / `h.refine`.
+func xaAirWproofHOpsP(blocks any, b any) any {
+	if (b >= alLen(blocks)) {
+		return nil
+	} else if alTruthy(xaAirWproofHInstsP(xaAirBlkInsts(alVecRef(blocks, b)), 0)) {
+		return true
+	} else {
+		return xaAirWproofHOpsP(blocks, alWrap((b + 1)))
+	}
+}
+
+// Scan of instructions `i..` for xa-air-wproof-h-ops-p.
+func xaAirWproofHInstsP(insts any, i any) any {
+	if (i >= alLen(insts)) {
+		return nil
+	} else if alTruthy(func() any {
+		o := alStr(xaAirInstOp(alVecRef(insts, i)))
+		return alAnd(
+			stringEqAt(o, 0, "h."),
+			func() any {
+				return ((!(alEqual(o, "h.const"))) && (!(alEqual(o, "h.refine"))))
+			},
+		)
+	}()) {
+		return true
+	} else {
+		return xaAirWproofHInstsP(insts, alWrap((i + 1)))
+	}
+}
+
+// Errors of blocks `b..`: their parameters (claims allowed only on block 0 and `body_0` of AIR-H) and instructions.
+func xaAirWproofBlkErrs(blocks any, b any, lP any, fname any, acc any) any {
+	if (b >= alLen(blocks)) {
+		return acc
+	} else {
+		blk := alVecRef(blocks, b)
+		ps := xaAirBlkParams(blk)
+		e1 := xaAirWproofPsErrs(ps, ps, ((b == 0) || alEqual(xaAirBlkName(blk), "body_0")), lP, fname, acc)
+		return xaAirWproofBlkErrs(
+			blocks,
+			alWrap((b + 1)),
+			lP,
+			fname,
+			xaAirWproofInstErrs(xaAirBlkInsts(blk), 0, fname, e1),
+		)
+	}
+}
+
+// Errors of parameters `ps` (peer scope `all`, claims placed legally when `ok-place` and not AIR-L `l-p`).
+func xaAirWproofPsErrs(ps any, all any, okPlace any, lP any, fname any, acc any) any {
+	if (ps == nil) {
+		return acc
+	} else {
+		return xaAirWproofPsErrs(
+			alTail(ps),
+			all,
+			okPlace,
+			lP,
+			fname,
+			xaAirWproofFsErrs(xaAirVParamFacts(alHead(ps)), all, okPlace, lP, fname, acc),
+		)
+	}
+}
+
+// Errors of the fact list `fs` of one parameter.
+func xaAirWproofFsErrs(fs any, all any, okPlace any, lP any, fname any, acc any) any {
+	if (fs == nil) {
+		return acc
+	} else {
+		f := alHead(fs)
+		h := func() any { if pairp(f) { return alStr(alHead(f)) }; return "" }()
+		e := func() any {
+			if alTruthy(xaAirWproofNtP(f, 256)) {
+				return "nt: string survives (C-N1)"
+			} else if alEqual(h, "cert") {
+				return "internal (cert ...) fact (C-F2)"
+			} else if (!(alEqual(h, "len-lin") || alEqual(h, "shape"))) {
+				return nil
+			} else if alTruthy(lP) {
+				return "len-lin / shape claim survives into AIR-L (C-F2)"
+			} else if (!alTruthy(okPlace)) {
+				return "len-lin / shape claim off an entry or body_0 parameter (C-F1)"
+			} else if (alEqual(h, "shape") && (!(alTruthy(stringEqAt(alStr(nth(1, f)), 0, "__struct_"))))) {
+				return "shape names no struct symbol (C-F3)"
+			} else if (alEqual(h, "len-lin") && (!(alTruthy(xaAirWproofPeersInP(alTail(alTail(f)), all))))) {
+				return "len-lin peer is no parameter of the same list (C-F1)"
+			} else {
+				return nil
+			}
+		}()
+		return xaAirWproofFsErrs(
+			alTail(fs),
+			all,
+			okPlace,
+			lP,
+			fname,
+			func() any { if (e == nil) { return acc }; return alCons(alCat("[AIR verify] ", alCat(fname, alCat(": ", e))), acc) }(),
+		)
+	}
+}
+
+// True when every `(C P)` term of `ts` names a parameter of `ps`.
+func xaAirWproofPeersInP(ts any, ps any) any {
+	if (ts == nil) {
+		return true
+	} else if (pairp(alHead(ts)) && alTruthy(xaAirWproofParamNamedP(ps, alStr(nth(1, alHead(ts)))))) {
+		return xaAirWproofPeersInP(alTail(ts), ps)
+	} else {
+		return nil
+	}
+}
+
+// True when a parameter of `ps` is named `n`.
+func xaAirWproofParamNamedP(ps any, n any) any {
+	if (ps == nil) {
+		return nil
+	} else if alEqual(xaAirVParamName(alHead(ps)), n) {
+		return true
+	} else {
+		return xaAirWproofParamNamedP(alTail(ps), n)
+	}
+}
+
+// Errors of instructions `i..`: a claim or `cert` in instruction facts (C-F1 / C-F2) and `nt:` strings (C-N1).
+func xaAirWproofInstErrs(insts any, i any, fname any, acc any) any {
+	if (i >= alLen(insts)) {
+		return acc
+	} else {
+		x := alVecRef(insts, i)
+		e := func() any {
+			if alTruthy(xaAirWproofFactsClaimP(xaAirInstFacts(x))) {
+				return "claim or (cert ...) fact on an instruction (C-F1/C-F2)"
+			} else if (alTruthy(xaAirWproofNtP(xaAirInstFacts(x), 256)) ||
+				alTruthy(xaAirWproofNtP(xaAirInstAttrs(x), 256)) ||
+				(alEqual(alStr(xaAirInstOp(x)), "h.const") &&
+					alEq(xaAirVOpTag(alHead(xaAirInstArgs(x))), alSym("imm-type")) &&
+					alTruthy(xaAirWproofNtP(xaAirInstArgs(x), 64)))) {
+				return "nt: string survives (C-N1)"
+			} else {
+				return nil
+			}
+		}()
+		return xaAirWproofInstErrs(
+			insts,
+			alWrap((i + 1)),
+			fname,
+			func() any { if (e == nil) { return acc }; return alCons(alCat("[AIR verify] ", alCat(fname, alCat(": ", e))), acc) }(),
+		)
+	}
+}
+
+// True when the tree `x` (at most `k` nodes visited) holds a string or symbol starting with `nt:`.
+func xaAirWproofNtP(x any, k any) any {
+	return xaAirWproofNtLoop([]any{x}, k)
+}
+
+// Worklist loop of xa-air-wproof-nt-p.
+func xaAirWproofNtLoop(stk any, k any) any {
+	if ((stk == nil) || (k <= 0)) {
+		return nil
+	} else if pairp(alHead(stk)) {
+		return xaAirWproofNtLoop(
+			alCons(alHead(alHead(stk)), alCons(alTail(alHead(stk)), alTail(stk))),
+			alWrap((k - 1)),
+		)
+	} else if ((stringp(alHead(stk)) || (symbolp(alHead(stk)) && (!(alHead(stk) == nil)))) &&
+		alTruthy(stringEqAt(alStr(alHead(stk)), 0, "nt:"))) {
+		return true
+	} else {
+		return xaAirWproofNtLoop(alTail(stk), alWrap((k - 1)))
+	}
+}
+
+// Defensive peer drop (Section 7.1) at the start of the AIR-L pipeline: every `len-of` fact on a parameter that names
+// no value of `fn`, and every `len-lin` / `shape` / `cert` claim, is removed; `fn` itself when none is present.
+func xaAirWproofPeerDrop(fn any) any {
+	blocks := xaAirFnBlocks(fn)
+	if (!(vecp(blocks) &&
+		(alTruthy(xaAirWproofPdPsP(xaAirFnParams(fn), xaAirFnValtbl(fn))) ||
+			alTruthy(xaAirWproofPdBlksP(blocks, 0, xaAirFnValtbl(fn)))))) {
+		return fn
+	} else {
+		return xaAirMkFn(
+			xaAirFnName(fn),
+			xaAirWproofPdPs(xaAirFnParams(fn), xaAirFnValtbl(fn), nil),
+			xaAirFnRets(fn),
+			xaAirFnEffects(fn),
+			xaAirFnCaps(fn),
+			xaAirListToVec(xaAirWproofPdBlks(blocks, 0, xaAirFnValtbl(fn), nil)),
+			xaAirFnValtbl(fn),
+			xaAirFnValord(fn),
+			xaAirFnBlkidx(fn),
+			xaAirFnAttrs(fn),
+		)
+	}
+}
+
+// True for a parameter fact the peer drop removes.
+func xaAirWproofPdFactP(f any, vt any) any {
+	return alOr(
+		xaAirWproofClaimP(f),
+		func() any {
+			return (pairp(f) &&
+				alEqual(alStr(alHead(f)), "len-of") &&
+				pairp(alTail(f)) &&
+				(xaAirVValEntry(alStr(nth(1, f)), vt) == nil))
+		},
+	)
+}
+
+// True when a parameter of `ps` carries a fact the peer drop removes.
+func xaAirWproofPdPsP(ps any, vt any) any {
+	if (ps == nil) {
+		return nil
+	} else if alTruthy(xaAirWproofPdFsP(xaAirVParamFacts(alHead(ps)), vt)) {
+		return true
+	} else {
+		return xaAirWproofPdPsP(alTail(ps), vt)
+	}
+}
+
+// True when the fact list `fs` holds a fact the peer drop removes.
+func xaAirWproofPdFsP(fs any, vt any) any {
+	if (fs == nil) {
+		return nil
+	} else if alTruthy(xaAirWproofPdFactP(alHead(fs), vt)) {
+		return true
+	} else {
+		return xaAirWproofPdFsP(alTail(fs), vt)
+	}
+}
+
+// True when the function or a block of `blocks` (from `b`) carries a fact the peer drop removes.
+func xaAirWproofPdBlksP(blocks any, b any, vt any) any {
+	if (b >= alLen(blocks)) {
+		return nil
+	} else if alTruthy(xaAirWproofPdPsP(xaAirBlkParams(alVecRef(blocks, b)), vt)) {
+		return true
+	} else {
+		return xaAirWproofPdBlksP(blocks, alWrap((b + 1)), vt)
+	}
+}
+
+// Parameters `ps` with the dropped facts removed.
+func xaAirWproofPdPs(ps any, vt any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		p := alHead(ps)
+		fs := xaAirWproofPdFs(xaAirVParamFacts(p), vt, nil)
+		return xaAirWproofPdPs(
+			alTail(ps),
+			vt,
+			alCons(func() any { if (fs == nil) { return []any{nth(0, p), nth(1, p)} }; return []any{nth(0, p), nth(1, p), fs} }(), acc),
+		)
+	}
+}
+
+// Fact list `fs` without the dropped facts.
+func xaAirWproofPdFs(fs any, vt any, acc any) any {
+	if (fs == nil) {
+		return reverse(acc)
+	} else if alTruthy(xaAirWproofPdFactP(alHead(fs), vt)) {
+		return xaAirWproofPdFs(alTail(fs), vt, acc)
+	} else {
+		return xaAirWproofPdFs(alTail(fs), vt, alCons(alHead(fs), acc))
+	}
+}
+
+// Blocks `b..` with the dropped parameter facts removed.
+func xaAirWproofPdBlks(blocks any, b any, vt any, acc any) any {
+	if (b >= alLen(blocks)) {
+		return reverse(acc)
+	} else {
+		blk := alVecRef(blocks, b)
+		return xaAirWproofPdBlks(
+			blocks,
+			alWrap((b + 1)),
+			vt,
+			alCons(func() any {
+				if alTruthy(xaAirWproofPdPsP(xaAirBlkParams(blk), vt)) {
+					return xaAirMkBlk(
+						xaAirBlkId(blk),
+						xaAirBlkName(blk),
+						xaAirWproofPdPs(xaAirBlkParams(blk), vt, nil),
+						xaAirBlkInsts(blk),
+						xaAirBlkTerm(blk),
+						xaAirBlkAttrs(blk),
+					)
+				} else {
+					return blk
+				}
+			}(), acc),
+		)
+	}
+}
+
+// Parse a W13-C claim fact form `(len-lin K (C P) ...)` or `(shape NAME)` (head `hd`) into its validated fact; the
+// internal `(cert ...)` wrapper is never accepted from input.
+func xaAirWproofParseFact(hd any, form any) any {
+	if alEqual(hd, "cert") {
+		return xaAirErr("air-parse: reserved (cert ...) fact")
+	} else if alEqual(hd, "shape") {
+		f := []any{"shape", xaAirIdentStr(nth(1, form))}
+		if ((xaListLen(form) == 2) && alTruthy(xaAirFactValidP(f))) {
+			return xaAirOk(f)
+		} else {
+			return xaAirErr("air-parse: invalid shape in fact")
+		}
+	} else {
+		ts := xaAirWproofParseTerms(alTail(alTail(form)), nil)
+		f := func() any { if alEq(ts, alSym("bad")) { return nil }; return alCons("len-lin", alCons(nth(1, form), ts)) }()
+		if (pairp(f) && alTruthy(xaAirFactValidP(f))) {
+			return xaAirOk(f)
+		} else {
+			return xaAirErr("air-parse: invalid len-lin in fact")
+		}
+	}
+}
+
+// `(C "P")` terms of a parsed `len-lin` form, or 'bad.
+func xaAirWproofParseTerms(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if (pairp(alHead(xs)) &&
+		alTruthy(xaAirProperListP(alHead(xs))) &&
+		(xaListLen(alHead(xs)) == 2) &&
+		numberp(nth(0, alHead(xs)))) {
+		p := xaAirValIdentStr(nth(1, alHead(xs)))
+		if stringp(p) {
+			return xaAirWproofParseTerms(alTail(xs), alCons([]any{nth(0, alHead(xs)), p}, acc))
+		} else {
+			return alSym("bad")
+		}
+	} else {
+		return alSym("bad")
+	}
+}
+
+// Canonical text of a claim fact (`len-lin`, `shape`) or of the internal `cert` wrapper (dumps only).
+func xaAirWproofFmtFact(f any) any {
+	if alEqual(alHead(f), "cert") {
+		return alCat("(cert ", alCat(xaAirWproofFmtClaim(nth(1, f)), ")"))
+	} else {
+		return xaAirWproofFmtClaim(f)
+	}
+}
+
+// Canonical text of a `len-lin` or `shape` claim.
+func xaAirWproofFmtClaim(f any) any {
+	if (!pairp(f)) {
+		return xaStdFormatSexp(f)
+	} else if alEqual(alHead(f), "shape") {
+		return alCat("(shape ", alCat(xaAirSymRepr(alStr(nth(1, f))), ")"))
+	} else {
+		return alCat("(len-lin ", alCat(alStr(nth(1, f)), alCat(xaAirWproofFmtNamed(alTail(alTail(f)), nil), ")")))
+	}
+}
+
+// ` (C P)` texts of named `len-lin` terms.
+func xaAirWproofFmtNamed(ts any, acc any) any {
+	if (ts == nil) {
+		return xaJoinRev(acc)
+	} else {
+		return xaAirWproofFmtNamed(
+			alTail(ts),
+			alCons(alCat(" (", alCat(alStr(nth(0, alHead(ts))), alCat(" ", alCat(xaAirSymRepr(alStr(nth(1, alHead(ts)))), ")")))), acc),
+		)
+	}
+}
+
+// Text `(len-lin K (C J) ...)` of a canonical fact `(K . ((J . C) ...))`, peers named by parameter index, or
+// `(shape S)` of a `shape` fact.
+func xaAirWproofFmtCanon(cn any) any {
+	if alTruthy(xaAirWproofShapeP(cn)) {
+		return alCat("(shape ", alCat(xaAirSymRepr(alStr(nth(1, cn))), ")"))
+	} else {
+		return alCat("(len-lin ", alCat(alStr(alHead(cn)), alCat(xaAirWproofFmtIdx(alTail(cn), nil), ")")))
+	}
+}
+
+// ` (C J)` texts of canonical terms.
+func xaAirWproofFmtIdx(ts any, acc any) any {
+	if (ts == nil) {
+		return xaJoinRev(acc)
+	} else {
+		return xaAirWproofFmtIdx(
+			alTail(ts),
+			alCons(alCat(" (", alCat(alStr(alTail(alHead(ts))), alCat(" ", alCat(alStr(alHead(alHead(ts))), ")")))), acc),
+		)
+	}
+}
+
+// Text of a `wproof` clause `(ID ("ops" V ...) ("wit" (I KIND canon) ...))`: `(attr wproof (ID (ops V ...) (wit (I KIND
+// FACT) ...)))`, printed for dumps only. The compiler parser rejects the reserved `wproof` attribute key, and the
+// generic `(attr ...)` shape keeps the dump readable by `alien-ir-verify`, which treats it as an untrusted claim.
+func xaAirWproofFmtClause(v any) any {
+	if (!(pairp(v) && pairp(alTail(v)) && pairp(alTail(alTail(v))))) {
+		return "(attr wproof ?)"
+	} else {
+		return alCat("(attr wproof (", alCat(xaAirSymRepr(alStr(alHead(v))), alCat(" (ops", alCat(xaAirWproofFmtOps(alTail(nth(1, v)), nil), alCat(") (wit", alCat(xaAirWproofFmtWits(alTail(nth(2, v)), nil), ")))"))))))
+	}
+}
+
+// ` V` texts of clause operands (`_` for a non-variable operand).
+func xaAirWproofFmtOps(xs any, acc any) any {
+	if (xs == nil) {
+		return xaJoinRev(acc)
+	} else {
+		return xaAirWproofFmtOps(
+			alTail(xs),
+			alCons(alCat(" ", func() any { if stringp(alHead(xs)) { return xaAirSymRepr(alHead(xs)) }; return "_" }()), acc),
+		)
+	}
+}
+
+// ` (I KIND FACT)` texts of clause witnesses.
+func xaAirWproofFmtWits(ws any, acc any) any {
+	if (ws == nil) {
+		return xaJoinRev(acc)
+	} else {
+		w := alHead(ws)
+		return xaAirWproofFmtWits(
+			alTail(ws),
+			alCons(func() any { if (pairp(w) && pairp(alTail(w)) && pairp(alTail(alTail(w))) && pairp(nth(2, w))) { return alCat(" (", alCat(alStr(nth(0, w)), alCat(" ", alCat(alStr(nth(1, w)), alCat(" ", alCat(xaAirWproofFmtCanon(nth(2, w)), ")")))))) }; return " ?" }(), acc),
+		)
+	}
+}
+
+// Text of the internal function attribute `("wproof-body" ("twin" ("entry" (I . canon) ...)))` (or `checked`).
+func xaAirWproofFmtBody(x any) any {
+	b := func() any { if pairp(alTail(x)) { return nth(1, x) }; return nil }()
+	k := func() any { if pairp(b) { return alStr(alHead(b)) }; return "checked" }()
+	es := func() any { if (pairp(b) && pairp(alTail(b))) { return alTail(nth(1, b)) }; return nil }()
+	if alEqual(k, "twin") {
+		return alCat("(wproof-body twin (entry", alCat(xaAirWproofFmtEntry(es, nil), "))"))
+	} else {
+		return alCat("(wproof-body ", alCat(k, ")"))
+	}
+}
+
+// ` (I FACT)` texts of a twin's entry facts.
+func xaAirWproofFmtEntry(es any, acc any) any {
+	if (es == nil) {
+		return xaJoinRev(acc)
+	} else {
+		return xaAirWproofFmtEntry(
+			alTail(es),
+			alCons(alCat(" (", alCat(alStr(alHead(alHead(es))), alCat(" ", alCat(xaAirWproofFmtCanon(alTail(alHead(es))), ")")))), acc),
+		)
+	}
+}
+
+// AIR-L caller text of the self-test: `len(a) = len(b) + 1` guarded by the value-word `l.eq` H2L emits (compare word
+// `cmp`, success branch order `ord`), then `pre` instructions and the site `site` in block `ok`.
+func xaAirWproofStSrc(cmp any, ord any, pre any, site any) any {
+	return alCat("(air-module st (attrs target-independent)\n  (func c ((a val) (b val) (d val)) -> (val)\n    (block entry ((a val) (b val) (d val))\n", alCat("      (= (r0 val) (call.rt (sym rt_b_len) a))\n      (= (r1 val) (call.rt (sym rt_b_len) b))\n", alCat("      (= (v2 val) (h.const (i 1)))\n      (= (s val) (call.rt (sym rt_add2) r1 v2))\n", alCat("      (= (x0 i64) (l.val.bits r0))\n      (= (x1 i64) (l.val.bits ", alCat(cmp, alCat("))\n      (= (c0 b1) (l.eq x0 x1))\n      (br c0 ", alCat(ord, alCat("))\n    (block ok ()\n", alCat(pre, alCat(site, "\n    (block bad ()\n      (trap (sym type)))))\n"))))))))))
+}
+
+// First function of parsed AIR text `src`, or nil.
+func xaAirWproofStFn(src any) any {
+	pr := xaAirParseStr(src)
+	if (alHead(pr) == nil) {
+		return nil
+	} else {
+		return alHead(xaAirModFuncs(alTail(pr)))
+	}
+}
+
+// `fn` with the `wproof` clause `wits` attached to every worker call (instructions and terminators).
+func xaAirWproofStAttach(fn any, wits any) any {
+	blocks := xaAirFnBlocks(fn)
+	sm := xaAirWproofStSites(blocks, 0, wits, map[any]any{})
+	return xaAirWproofRetargetFn(fn, sm)
+}
+
+// Retarget map naming each worker call of blocks `b..` with itself as the target and the claimed `wits`.
+func xaAirWproofStSites(blocks any, b any, wits any, acc any) any {
+	if (b >= alLen(blocks)) {
+		return acc
+	} else {
+		blk := alVecRef(blocks, b)
+		term := xaAirBlkTerm(blk)
+		a1 := func() any {
+			if ((!(term == nil)) &&
+				alTruthy(xaAirWproofStCallP(alStr(xaAirTermOp(term)), xaAirTermArgs(term)))) {
+				return alPut(acc, xaAirWproofSiteKey(b, -1), []any{xaAirVCalleeName(xaAirTermArgs(term)), wits})
+			} else {
+				return acc
+			}
+		}()
+		return xaAirWproofStSites(
+			blocks,
+			alWrap((b + 1)),
+			wits,
+			xaAirWproofStIsites(xaAirBlkInsts(blk), 0, b, wits, a1),
+		)
+	}
+}
+
+// Instruction part of xa-air-wproof-st-sites.
+func xaAirWproofStIsites(insts any, i any, b any, wits any, acc any) any {
+	if (i >= alLen(insts)) {
+		return acc
+	} else {
+		x := alVecRef(insts, i)
+		return xaAirWproofStIsites(
+			insts,
+			alWrap((i + 1)),
+			b,
+			wits,
+			func() any { if alTruthy(xaAirWproofStCallP(alStr(xaAirInstOp(x)), xaAirInstArgs(x))) { return alPut(acc, xaAirWproofSiteKey(b, i), []any{xaAirVCalleeName(xaAirInstArgs(x)), wits}) }; return acc }(),
+		)
+	}
+}
+
+// True for a self-test call whose callee has a worker prefix (fixtures only; production uses worker sets).
+func xaAirWproofStCallP(op any, args any) any {
+	return alAnd(
+		(alEqual(op, "call") || alEqual(op, "tailcall")),
+		func() any {
+			return alAnd(pairp(args), func() any { return xaAirWproofWorkerSymP(xaAirVCalleeName(args)) })
+		},
+	)
+}
+
+// `fn` with every `wproof` clause dropped (its `wproof-calls` attribute kept): a pass that lost the clauses.
+func xaAirWproofStStrip(fn any) any {
+	blocks := xaAirFnBlocks(fn)
+	return xaAirMkFn(
+		xaAirFnName(fn),
+		xaAirFnParams(fn),
+		xaAirFnRets(fn),
+		xaAirFnEffects(fn),
+		xaAirFnCaps(fn),
+		xaAirListToVec(xaAirWproofStStripBlks(blocks, 0, nil)),
+		xaAirFnValtbl(fn),
+		xaAirFnValord(fn),
+		xaAirFnBlkidx(fn),
+		xaAirFnAttrs(fn),
+	)
+}
+
+// Blocks `b..` with clause-free terminators.
+func xaAirWproofStStripBlks(blocks any, b any, acc any) any {
+	if (b >= alLen(blocks)) {
+		return reverse(acc)
+	} else {
+		blk := alVecRef(blocks, b)
+		term := xaAirBlkTerm(blk)
+		return xaAirWproofStStripBlks(
+			blocks,
+			alWrap((b + 1)),
+			alCons(xaAirMkBlk(
+				xaAirBlkId(blk),
+				xaAirBlkName(blk),
+				xaAirBlkParams(blk),
+				xaAirBlkInsts(blk),
+				func() any {
+					if (term == nil) {
+						return term
+					} else {
+						return xaAirMkTerm(
+							xaAirTermOp(term),
+							xaAirTermArgs(term),
+							xaAirTermSrc(term),
+							xaAirWproofDropClause(xaAirTermAttrs(term), nil),
+						)
+					}
+				}(),
+				xaAirBlkAttrs(blk),
+			), acc),
+		)
+	}
+}
+
+// `fn` carrying the twin attribute with entry facts `efs` (in memory; no parser accepts it).
+func xaAirWproofStTwin(fn any, efs any) any {
+	return xaAirMkFn(
+		xaAirFnName(fn),
+		xaAirFnParams(fn),
+		xaAirFnRets(fn),
+		xaAirFnEffects(fn),
+		xaAirFnCaps(fn),
+		xaAirFnBlocks(fn),
+		xaAirFnValtbl(fn),
+		xaAirFnValord(fn),
+		xaAirFnBlkidx(fn),
+		alCons([]any{"wproof-body", []any{"twin", alCons("entry", efs)}}, xaAirFnAttrs(fn)),
+	)
+}
+
+// Callee of the terminator call of `fn`'s block named `bname`, else of its first call instruction, else nil.
+func xaAirWproofStCallee(fn any, bname any) any {
+	b := alGet(xaAirFnBlkidx(fn), bname)
+	blk := func() any { if (b == nil) { return nil }; return alVecRef(xaAirFnBlocks(fn), b) }()
+	if (blk == nil) {
+		return nil
+	} else {
+		return xaAirWproofStFirstCall(alCons([]any{xaAirTermOp(xaAirBlkTerm(blk)), xaAirTermArgs(xaAirBlkTerm(blk)), nil}, reverse(xaAirWproofTriplesInsts(xaAirBlkInsts(blk), 0, nil))))
+	}
+}
+
+// Callee of the first call triple of `ts`.
+func xaAirWproofStFirstCall(ts any) any {
+	if (ts == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		o := alStr(alHead(alHead(ts)))
+		return (alEqual(o, "call") || alEqual(o, "tailcall"))
+	}()) {
+		return xaAirVCalleeName(nth(1, alHead(ts)))
+	} else {
+		return xaAirWproofStFirstCall(alTail(ts))
+	}
+}
+
+// True when AIR-L function `fn` (with `wits` attached unless `bare`) keeps its site in block `ok` on the worker when
+// `keep`, or demotes it to `partner` otherwise, and the strict backstop agrees (no error exactly when kept).
+func xaAirWproofStCaseP(fn any, wits any, bare any, keep any, partner any) any {
+	if (fn == nil) {
+		return nil
+	} else {
+		f1 := func() any { if alTruthy(bare) { return fn }; return xaAirWproofStAttach(fn, wits) }()
+		l := xaAirWproofLCheck(f1)
+		errs := xaAirWproofVerifyMod([]any{f1, xaAirWproofStCalleeTwin()}, nil)
+		cn := xaAirWproofStCallee(l, "ok")
+		if alTruthy(keep) {
+			return alAnd(xaAirWproofWorkerSymP(cn), func() any { return (errs == nil) })
+		} else {
+			return (alEqual(cn, partner) && pairp(errs) && (xaAirWproofClauseOf(xaAirWproofStSiteAttrs(l)) == nil))
+		}
+	}
+}
+
+// The self-test callee twin `__air_u_f` (entry fact `len(a) = 1 + len(b)`), so the backstop knows it is a worker.
+func xaAirWproofStCalleeTwin() any {
+	return xaAirWproofStTwin(
+		xaAirWproofStFn("(air-module st (attrs target-independent)\n  (func __air_u_f ((a val) (b val) (d val)) -> (val)\n    (block entry ((a val) (b val) (d val))\n      (ret a))))\n"),
+		[]any{alCons(0, alCons(1, []any{alCons(1, 1)}))},
+	)
+}
+
+// Attributes of the site in block `ok` of `fn` (terminator first, else the first call instruction).
+func xaAirWproofStSiteAttrs(fn any) any {
+	b := alGet(xaAirFnBlkidx(fn), "ok")
+	term := func() any { if (b == nil) { return nil }; return xaAirBlkTerm(alVecRef(xaAirFnBlocks(fn), b)) }()
+	if (term == nil) {
+		return nil
+	} else {
+		return xaAirTermAttrs(term)
+	}
+}
+
+// Pillar C arithmetic bound pins: `x + (2^28 - 2)` and `(-200000000) + 3 * 100000000 + x` normalize, while a literal
+// `2^28` and an accumulator `c0 + sc*k = 2^28 - 1` do not.
+func xaAirWproofStBoundsP() any {
+	fn := xaAirWproofStFn(alCat("(air-module st (attrs target-independent)\n  (func h ((x val)) -> (val)\n    (block entry ((x val))\n", alCat("      (= (n val) (call.rt (sym rt_b_len) x))\n      (= (k1 val) (h.const (i 268435454)))\n", alCat("      (= (e1 val) (h.add n k1))\n      (= (m val) (h.const (i -200000000)))\n      (= (k3 val) (h.const (i 3)))\n", alCat("      (= (h8 val) (h.const (i 100000000)))\n      (= (p val) (h.mul k3 h8))\n      (= (q val) (h.add m p))\n", alCat("      (= (e2 val) (h.add q n))\n      (= (big val) (h.const (i 268435456)))\n      (= (e3 val) (h.add n big))\n", alCat("      (= (one val) (h.const (i 1)))\n      (= (w val) (h.add e1 one))\n", "      (ret n))))\n")))))))
+	if (fn == nil) {
+		return nil
+	} else {
+		fi := xaAirWproofHInfo(fn)
+		return (pairp(xaAirWproofHEval(fi, []any{alSym("var"), "e1"})) &&
+			pairp(xaAirWproofHEval(fi, []any{alSym("var"), "e2"})) &&
+			(xaAirWproofHEval(fi, []any{alSym("var"), "e3"}) == nil) &&
+			(xaAirWproofHEval(fi, []any{alSym("var"), "w"}) == nil) &&
+			alEqual(xaAirWproofLinCanon(
+				alCons(1, []any{alCons("q", 2), alCons("p", 1)}),
+				xaSbPut("q", 1, xaSbPut("p", 0, map[any]any{})),
+			), alCons(1, []any{alCons(0, 1), alCons(1, 2)})))
+	}
+}
+
+// Self-test entry: certify the parsed AIR-H module `src`, then lower its first relied-upon base body after an extra
+// function attribute changed its text; the gate must stop with `wproof: <fn> changed after certification`.
+func xaAirWproofStChanged(src any) any {
+	pr := xaAirParseStr(src)
+	fns := func() any { if (alHead(pr) == nil) { return nil }; return xaAirModFuncs(alTail(pr)) }()
+	dk := func() any { if (fns == nil) { return map[any]any{} }; return xaAirH2lBuildDataKinds(xaAirModData(alTail(pr)), map[any]any{}) }()
+	wcr := xaAirWproofCertifyFns(fns, dk)
+	tbl := xaAirWproofTbl(alTail(wcr))
+	fn := xaAirWproofStRelied(alHead(wcr), tbl)
+	if (fn == nil) {
+		return "no certified body"
+	} else {
+		m := xaAirMkFn(
+			xaAirFnName(fn),
+			xaAirFnParams(fn),
+			xaAirFnRets(fn),
+			xaAirFnEffects(fn),
+			xaAirFnCaps(fn),
+			xaAirFnBlocks(fn),
+			xaAirFnValtbl(fn),
+			xaAirFnValord(fn),
+			xaAirFnBlkidx(fn),
+			alCons("no-loop-vec", xaAirFnAttrs(fn)),
+		)
+		return xaAirPrintFn(xaAirH2lFnWithData(m, alTail(wcr)))
+	}
+}
+
+// First function of `fns` whose table entry pins its text (a base or twin something relies on), else nil.
+func xaAirWproofStRelied(fns any, tbl any) any {
+	if ((fns == nil) || (tbl == nil)) {
+		return nil
+	} else if alTruthy(func() any {
+		e := xaSbGetVal(xaAirFnName(alHead(fns)), tbl)
+		return ((!(e == nil)) && stringp(alVecRef(e, 1)))
+	}()) {
+		return alHead(fns)
+	} else {
+		return xaAirWproofStRelied(alTail(fns), tbl)
+	}
+}
+
+// Self-test entry over AIR-L text `src` (driven by tests/compiler/w13c_wproof_airl_test.aln): the first function,
+// marked a twin with entry facts `efs` when given, gets the `wproof` clause `wits` on every worker call; then
+// xa-air-wproof-l-check runs, and the backstop verifies the clause beside the second function marked a twin with
+// entry facts `cefs`. Returns `(callee-of-block-ok backstop-error-count)`, or `("parse-error" -1)`.
+func xaAirWproofStL(src any, wits any, efs any, cefs any) any {
+	pr := xaAirParseStr(src)
+	fs := func() any { if (alHead(pr) == nil) { return nil }; return xaAirModFuncs(alTail(pr)) }()
+	if (fs == nil) {
+		return []any{"parse-error", -1}
+	} else {
+		f0 := func() any { if (efs == nil) { return alHead(fs) }; return xaAirWproofStTwin(alHead(fs), efs) }()
+		f1 := xaAirWproofStAttach(f0, wits)
+		l := xaAirWproofLCheck(f1)
+		tw := func() any { if pairp(alTail(fs)) { return []any{xaAirWproofStTwin(nth(1, fs), cefs)} }; return nil }()
+		return []any{xaAirWproofStCallee(l, "ok"), xaListLen(xaAirWproofVerifyMod(alCons(f1, tw), nil))}
+	}
+}
+
+// Peer-drop pin (Section 7.1): a block parameter `len-of` fact naming a value the function lacks is removed by
+// xa-air-wproof-peer-drop while one naming a live value stays, and a function without such facts comes back `eq`.
+func xaAirWproofStPeerDropP() any {
+	fn := xaAirWproofStFn(alCat("(air-module st (attrs target-independent)\n  (func h ((a val)) -> (val)\n    (block entry ((a val))\n", "      (jump k a a))\n    (block k ((x val ((len-of zz))) (y val ((len-of a))))\n      (ret x))))\n"))
+	d := func() any { if (fn == nil) { return nil }; return xaAirWproofPeerDrop(fn) }()
+	ps := func() any { if (d == nil) { return nil }; return xaAirBlkParams(alVecRef(xaAirFnBlocks(d), 1)) }()
+	return (pairp(ps) &&
+		(xaAirVParamFacts(nth(0, ps)) == nil) &&
+		alEqual(xaAirVParamFacts(nth(1, ps)), []any{[]any{"len-of", "a"}}) &&
+		alEq(xaAirWproofPeerDrop(d), d))
 }
 

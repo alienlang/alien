@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 74 fns, 2 structs | 0 effectful]
+% [Alien pure view (erlang) | 69 fns, 2 structs | 0 effectful]
 -module(acr_tls_crypto).
 -export([bytes_ct_eq/2, ascii_lower_byte/1, bytes_xor/2, bytes_u16_be/1, bytes_u24_be/1, bytes_u32_be/1, word64_be/1, u16_be_at/2, u24_be_at/2, decimal_to_le32/1, le32_decimal/1, u32/1, zero_bytes/1, tls_cipher_key_len/1, tls_cipher_hash_len/1, tls_hash/2, tls_th/2, tls_hmac/3, tls_traffic_key/2, tls_traffic_iv/2, tls_key_cipher/1, hkdf_extract_h/3, hkdf_extract_impl/2, hkdf_expand_impl/3, hkdf_expand_label_h/5, hkdf_expand_label_impl/4, derive_secret_h/4, derive_secret_impl/3, zero_key/0, tls13_derive_hs_secrets/3, tls13_derive_app_secrets/3, tls13_finished_verify/2, word64_add/2, sha512_impl/1, sha384_impl/1, hmac_sha384_impl/2, ed_expand_secret/1, ed_hash_to_scalar/1, p256_decode_public/1, ecdsa_p256_verify_impl/3, p256_scalar_ok/1, ecdsa_p256_public_key_impl/1, ecdsa_p256_sign_impl/2, rsa_pss_sha256_verify_impl/4, rsa_pkcs1_sha256_verify_impl/4, der_wrap/2, der_seq/1, der_bitstring/1, ed25519_oid/0]).
 
@@ -41,19 +41,21 @@ ascii_lower_byte(C) ->
         false -> C
     end.
 
-%% XOR equal-length byte strings from end to front to produce a forward byte list.
+%% XOR equal-length byte strings into sb without secret-indexed table lookups.
 % local
-% -spec bytes_xor_loop(string(), string(), integer(), list(string())) -> string().
-bytes_xor_loop(A, B, I, Acc) ->
-    case (I < 0) of
-        true -> bytes_concat(Acc);
-        false -> bytes_xor_loop(A, B, al_wrap((I - 1)), al_cons(bytes_byte((al_at(A, I) bxor al_at(B, I))), Acc))
+% !unique: Sb: !strbuf
+% -spec bytes_xor_loop(string(), string(), integer(), integer(), strbuf()) -> string().
+bytes_xor_loop(A, B, I, N, Sb) ->
+    case (I >= N) of
+        true -> strbuf_to_str(Sb);
+        false -> bytes_xor_loop(A, B, al_wrap((I + 1)), N, strbuf_push_byte_bang(Sb, (al_at(A, I) bxor al_at(B, I))))
     end.
 
 %% XOR equal-length byte strings for the per-record nonce.
 % -spec bytes_xor(string(), string()) -> string().
 bytes_xor(A, B) ->
-    bytes_xor_loop(A, B, al_wrap((al_len(A) - 1)), nil).
+    N = al_len(A),
+    bytes_xor_loop(A, B, 0, N, strbuf_new(N)).
 
 %% Encode 16-bit big-endian.
 % -spec bytes_u16_be(integer()) -> string().
@@ -316,13 +318,14 @@ sha512_impl(Msg) ->
 sha384_impl(Msg) ->
     bytes_sha384(Msg).
 
-%% XOR every byte of s with the constant c.
+%% XOR every byte of s[0..n) with the constant c without secret-indexed table lookups.
 % local
-% -spec xor_const_bytes(string(), integer(), integer(), list(string())) -> string().
-xor_const_bytes(S, C, I, Acc) ->
-    case (I < 0) of
-        true -> bytes_concat(Acc);
-        false -> xor_const_bytes(S, C, al_wrap((I - 1)), al_cons(bytes_byte((al_at(S, I) bxor C)), Acc))
+% !unique: Sb: !strbuf
+% -spec xor_const_bytes(string(), integer(), integer(), integer(), strbuf()) -> string().
+xor_const_bytes(S, C, I, N, Sb) ->
+    case (I >= N) of
+        true -> strbuf_to_str(Sb);
+        false -> xor_const_bytes(S, C, al_wrap((I + 1)), N, strbuf_push_byte_bang(Sb, (al_at(S, I) bxor C)))
     end.
 
 %% RFC 2104 / RFC 4231 HMAC-SHA384 (128-byte block; longer keys are hashed first).
@@ -333,7 +336,7 @@ hmac_sha384_impl(Key, Msg) ->
         false -> Key
     end,
     Kb = (K ++ zero_bytes(al_wrap((128 - al_len(K))))),
-    sha384_impl((xor_const_bytes(Kb, 92, 127, nil) ++ sha384_impl((xor_const_bytes(Kb, 54, 127, nil) ++ Msg)))).
+    sha384_impl((xor_const_bytes(Kb, 92, 0, 128, strbuf_new(128)) ++ sha384_impl((xor_const_bytes(Kb, 54, 0, 128, strbuf_new(128)) ++ Msg)))).
 
 %% Expand Ed25519 secret: returns (cons scalar prefix).
 % -spec ed_expand_secret(string()) -> {string(), string()}.
@@ -350,88 +353,6 @@ ed_expand_secret(Seed) ->
 % -spec ed_hash_to_scalar(string()) -> string().
 ed_hash_to_scalar(H) ->
     ed_reduce64_ct(H).
-
-%% Multiply a nonnegative decimal string by 256 and add one byte using fixnum digits.
-% local
-% -spec decimal_mul_byte_loop(string(), integer(), integer(), string()) -> string().
-decimal_mul_byte_loop(S, I, Carry, Acc) ->
-    case (I < 0) of
-        true ->
-            case (Carry =:= 0) of
-                true -> Acc;
-                false -> (al_str(Carry) ++ Acc)
-            end;
-        false ->
-            V = al_wrap((al_wrap((al_wrap((al_at(S, I) - 48)) * 256)) + Carry)),
-            Digit = al_mod(V, 10),
-            decimal_mul_byte_loop(
-                S,
-                al_wrap((I - 1)),
-                al_wrap(al_div(V, 10)),
-                (bytes_byte(al_wrap((48 + Digit))) ++ Acc)
-            )
-    end.
-
-%% Decode bytes to a decimal string so arbitrary integers never cross a typed boundary.
-% local
-% -spec be_to_decimal_loop(string(), integer(), string()) -> string().
-be_to_decimal_loop(S, I, V) ->
-    case (I >= al_len(S)) of
-        true -> V;
-        false ->
-            be_to_decimal_loop(
-                S,
-                al_wrap((I + 1)),
-                decimal_mul_byte_loop(V, al_wrap((al_len(V) - 1)), al_at(S, I), "")
-            )
-    end.
-
-%% Emit fixed-width bytes while carrying the exact value as a decimal string.
-% local
-% -spec int_string_to_be_loop(string(), integer(), list(string())) -> string().
-int_string_to_be_loop(V, N, Acc) ->
-    case (N =:= 0) of
-        true -> bytes_concat(Acc);
-        false ->
-            Number = al_int(V),
-            int_string_to_be_loop(
-                al_str(al_div(Number, 256)),
-                al_wrap((N - 1)),
-                al_cons(bytes_byte(al_int(al_mod(Number, 256))), Acc)
-            )
-    end.
-
-%% Count significant bits while carrying the exact value as decimal text.
-% local
-% -spec int_bit_length(string(), integer()) -> integer().
-int_bit_length(V, N) ->
-    Number = al_int(V),
-    case (Number == 0) of
-        true -> N;
-        false -> int_bit_length(al_str(al_div(Number, 2)), al_wrap((N + 1)))
-    end.
-
-%% Binary modular exponentiation with exact state serialized across recursive calls.
-% local
-% -spec mod_pow_loop(string(), string(), string(), string()) -> string().
-mod_pow_loop(BaseStr, ExpStr, MStr, AccStr) ->
-    Base = al_int(BaseStr),
-    Exp = al_int(ExpStr),
-    M = al_int(MStr),
-    Acc = al_int(AccStr),
-    case (Exp == 0) of
-        true -> AccStr;
-        false ->
-            mod_pow_loop(
-                al_str(al_mod((Base * Base), M)),
-                al_str(al_div(Exp, 2)),
-                MStr,
-                al_str(case (al_mod(Exp, 2) == 1) of
-                    true -> al_mod((Acc * Base), M);
-                    false -> Acc
-                end)
-            )
-    end.
 
 make_p256point(X, Y, Z) -> #p256point{x = X, y = Y, z = Z}.
 p256point_p(X) -> is_record(X, p256point).
@@ -530,7 +451,7 @@ p256_mul_loop(KStr, P, Acc) ->
 % -spec p256_affine_x(p256point()) -> string().
 p256_affine_x(P) ->
     Pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951,
-    Zi = al_int(mod_pow_loop(al_str(al_mod(al_int(p256point_z(P)), Pp)), al_str((Pp - 2)), al_str(Pp), "1")),
+    Zi = x509_crypto:mod_pow(al_mod(al_int(p256point_z(P)), Pp), (Pp - 2), Pp),
     Zi2 = al_mod((Zi * Zi), Pp),
     al_str(al_mod((al_int(p256point_x(P)) * Zi2), Pp)).
 
@@ -541,8 +462,8 @@ p256_decode_public(Wire) ->
         true -> nil;
         false ->
             Pp = 115792089210356248762697446949407573530086143415290314195533631308867097853951,
-            X = al_int(be_to_decimal_loop(al_sub(Wire, 1, 33), 0, "0")),
-            Y = al_int(be_to_decimal_loop(al_sub(Wire, 33, 65), 0, "0")),
+            X = x509_crypto:bytes_to_uint(al_sub(Wire, 1, 33)),
+            Y = x509_crypto:bytes_to_uint(al_sub(Wire, 33, 65)),
             case ((X >= Pp) orelse
                 (Y >= Pp) orelse
                 (not (al_mod((Y * Y), Pp) == al_mod(((((X * X) * X) - (3 * X)) + 41058363725152142129326129780047268409114441015993725554835256314039467401291), Pp)))) of
@@ -569,7 +490,7 @@ der_positive_integer(S, Off, End) ->
                     (al_at(S, Start) =:= 0) andalso
                     ((al_at(S, al_wrap((Start + 1))) band 128) =:= 0))) of
                 true -> nil;
-                false -> al_cons(al_str(al_int(be_to_decimal_loop(al_sub(S, Start, Next), 0, "0"))), Next)
+                false -> al_cons(al_str(x509_crypto:bytes_to_uint(al_sub(S, Start, Next))), Next)
             end
     end.
 
@@ -609,8 +530,8 @@ ecdsa_p256_verify_impl(PublicKey, Msg, Signature) ->
             case ((R =< 0) orelse (R >= Pn) orelse (S =< 0) orelse (S >= Pn)) of
                 true -> nil;
                 false ->
-                    W = al_int(mod_pow_loop(al_str(al_mod(S, Pn)), al_str((Pn - 2)), al_str(Pn), "1")),
-                    Z = al_int(be_to_decimal_loop(sha256(Msg), 0, "0")),
+                    W = x509_crypto:mod_pow(al_mod(S, Pn), (Pn - 2), Pn),
+                    Z = x509_crypto:bytes_to_uint(sha256(Msg)),
                     U1 = al_mod((Z * W), Pn),
                     U2 = al_mod((R * W), Pn),
                     G = make_p256point(
@@ -692,24 +613,31 @@ pss_db_prefix_ok(Db, I, One) ->
         end
     end.
 
-%% Recover a fixed-width RSA encoded message after checking signature range.
+%% Recover a fixed-width RSA encoded message using binary BigInt arithmetic after checking lengths up front.
 % local
 % -spec rsa_recover(string(), integer(), string()) -> string() | nil.
 rsa_recover(Modulus, Exponent, Signature) ->
-    N = al_int(be_to_decimal_loop(Modulus, 0, "0")),
-    S = al_int(be_to_decimal_loop(Signature, 0, "0")),
     K = al_len(Modulus),
     case ((K < 256) orelse
         (K > 512) orelse
         (not (al_len(Signature) =:= K)) orelse
         (Exponent =< 1) orelse
         ((Exponent band 1) =:= 0) orelse
-        (S >= N) orelse
-        (N == 0) orelse
-        (al_mod(N, 2) == 0) orelse
-        (not ((al_at(Modulus, 0) band 128) =:= 128))) of
+        (not ((al_at(Modulus, 0) band 128) =:= 128)) orelse
+        ((al_at(Modulus, al_wrap((K - 1))) band 1) =:= 0)) of
         true -> nil;
-        false -> int_string_to_be_loop(mod_pow_loop(al_str(al_mod(S, N)), al_str(Exponent), al_str(N), "1"), K, nil)
+        false ->
+            N = x509_crypto:bytes_to_uint(Modulus),
+            S = x509_crypto:bytes_to_uint(Signature),
+            case ((S >= N) orelse (N == 0)) of
+                true -> nil;
+                false ->
+                    case x509_crypto:uint_to_bytes_be(x509_crypto:mod_pow(S, Exponent, N), K) of
+                        _ -> b;
+                        _ -> nil;
+                        _ -> nil
+                    end
+            end
     end.
 
 %% Verify RSA-PSS-SHA256 with MGF1-SHA256 and the TLS-required 32-byte salt.
@@ -720,7 +648,7 @@ rsa_pss_sha256_verify_impl(Modulus, Exponent, Msg, Signature) ->
         true -> nil;
         false ->
             EmLen = al_len(Em),
-            EmBits = al_wrap((int_bit_length(be_to_decimal_loop(Modulus, 0, "0"), 0) - 1)),
+            EmBits = al_wrap((al_wrap((EmLen * 8)) - 1)),
             Unused = al_wrap((al_wrap((EmLen * 8)) - EmBits)),
             DbLen = al_wrap((EmLen - 33)),
             case ((DbLen =< 32) orelse

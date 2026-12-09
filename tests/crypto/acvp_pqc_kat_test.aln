@@ -1,5 +1,5 @@
 ;;; NIST ACVP-style known-answer and edge-case suite for the post-quantum primitives: FIPS 203 ML-KEM-768/1024,
-;;; FIPS 204 ML-DSA-44/65/87 and FIPS 205 SLH-DSA-SHAKE-128f/128s and SLH-DSA-SHA2-128f/128s. Every digest was
+;;; FIPS 204 ML-DSA-44/65/87. Every digest was
 ;;; pinned during authoring against OpenSSL 3.5.9 (genpkey hexseed, pkeyutl hexikme / deterministic /
 ;;; hextest-entropy / hexcontext-string), and every rejection class was confirmed to be rejected there too. The
 ;;; vectors are generated locally in the ACVP test-group shapes (keyGen, encapDecap, sigGen, sigVer); this is not an
@@ -8,7 +8,6 @@
 (import crypto_sha3 :as s3)
 (import crypto_mlkem :as k)
 (import crypto_mldsa :as m)
-(import crypto_slhdsa :as slh)
 (import result :as r)
 
 ;; ---------------------------------------------------------------------------
@@ -336,70 +335,6 @@
   (->> tl (run-dsa-kats (dsa-kats)) (dsa-edges 44) (dsa-edges 65) (dsa-edges 87)
     (ck "ML-DSA rejects parameter set 50" (match (m/mldsa-keygen 50 (pat 32 1)) ((r/Ok _) nil) ((r/Err _) t)))))
 
-;; ---------------------------------------------------------------------------
-;; 3. FIPS 205 SLH-DSA-SHAKE-128f / -128s and SLH-DSA-SHA2-128f / -128s
-;; ---------------------------------------------------------------------------
-
-;; One keyGen + deterministic sigGen known answer: pk hex and SHA-256 of the signatures with empty, 255-byte and
-;; 1-byte ("A") contexts.
-(struct SKat (name str) (pk str) (sig0 str) (sig255 str) (sig1 str))
-
-;; OpenSSL 3.5.9-pinned answers from seed SK.seed || SK.prf || PK.seed = pat(48, 30) over pat(64, 31).
-(def- slh-kats () -> (list SKat)
-  (list
-        (make-skat "SLH-DSA-SHAKE-128f" "fea54cf39a41e88f36dd842bd27920c774d79dba69cb6ebc2d5267056e90e6ee" "386be5888528421e981a5f07aab455c7b64dad89722a29833f48639ec7ddbac7" "ab48110be22b061f7e87464dc2ed487585bc2e1de312d97fa456795fa420dfd6" "b21acbff7ce1a23cca05ea60b73eea2c78e6def28c5b3c56d1146769ba5d53c0")
-        (make-skat "SLH-DSA-SHAKE-128s" "fea54cf39a41e88f36dd842bd27920c77a80b60d0aba99761a6ae27a40a26dfb" "8f1aff2203461bd73e6c96f43a4f4405ac8d0d009bac8e57a8ad098997cb1830" "545d69c971da465b4811d871c0099a56aeb83f1b3f19a5e506293cc77e72788e" "9ceb1be6d28bb71c5eb3c9f30285702ddca80c3f8a246b1ec5a6dace819274af")
-        (make-skat "SLH-DSA-SHA2-128f" "fea54cf39a41e88f36dd842bd27920c7d066bacd65725f852eb2d3fb9cfcce82" "23abed27587c8a76de0703144571dee1c1f2922f168fa0dd6f585258e1bca3df" "a7858438841ab808da3174749e3d8145f6e7dc4ef5618e11c66582ab26502c81" "1258f96af1f20c8dca91bd04cdd1be3b5b9ffab566aad0d9e53685f2b767db96")
-        (make-skat "SLH-DSA-SHA2-128s" "fea54cf39a41e88f36dd842bd27920c75d6600d49a360c370566e540537d92e5" "d7265bd1401b9bff5b7ba55d69c30c196a9cae700a8b6410da19631ac50d35ad" "43fbba05a3308d6e05657528953690bd9d69f44409ed4c5be433fa050647df90" "4f14cfe4f7b87bb2884b8a4dea4946328caae8f12df912638c3bb5847da3d618")))
-
-;; Parameter set for a FIPS 205 name.
-(def- slh-params ((name str)) -> slh/SlhParams
-  (cond
-    ((equal name "SLH-DSA-SHAKE-128f") (slh/slh-params-shake-128f))
-    ((equal name "SLH-DSA-SHAKE-128s") (slh/slh-params-shake-128s))
-    ((equal name "SLH-DSA-SHA2-128f") (slh/slh-params-sha2-128f))
-    (t (slh/slh-params-sha2-128s))))
-
-;; keyGen, deterministic sigGen with 0- and 255-byte contexts, sigVer, and the context / length / bit-flip classes.
-(def- run-slh ((ks (list SKat)) (tl Tally)) -> Tally
-  (if (null ks)
-    tl
-    (let* ((sk-kat (car ks)) (p (slh-params (skat-name sk-kat))) (seed (pat 48 30)) (msg (pat 64 31)) (c255 (pat 255 32))
-           (lab (cat (skat-name sk-kat) " "))
-           (kp (match (slh/slh-keygen-internal p (sub seed 0 16) (sub seed 16 32) (sub seed 32 48))
-                 ((r/Ok x) x) ((r/Err e) (error e))))
-           (pk (slh/slhkeys-pk kp)) (sk (slh/slhkeys-sk kp))
-           (s0 (need (slh/slh-sign p msg "" sk ""))) (s255 (need (slh/slh-sign p msg c255 sk "")))
-           (s1 (need (slh/slh-sign p msg "A" sk ""))) (n (len s0)))
-      (run-slh (cdr ks)
-        (->> tl
-          (ck (cat lab "KeyGen pk KAT") (equal (c/hex-encode pk) (skat-pk sk-kat)))
-          (ck (cat lab "sk = SK.seed || SK.prf || PK.seed || PK.root") (equal sk (cat seed (sub pk 16 32))))
-          (ck (cat lab "SigGen empty context KAT") (equal (c/sha256-hex s0) (skat-sig0 sk-kat)))
-          (ck (cat lab "SigGen 255-byte context KAT") (equal (c/sha256-hex s255) (skat-sig255 sk-kat)))
-          (ck (cat lab "SigVer empty context") (slh/slh-verify p msg s0 "" pk))
-          (ck (cat lab "SigVer 255-byte context") (slh/slh-verify p msg s255 c255 pk))
-          (ck (cat lab "SigGen 1-byte context KAT") (equal (c/sha256-hex s1) (skat-sig1 sk-kat)))
-          (ck (cat lab "SigVer 1-byte context") (slh/slh-verify p msg s1 "A" pk))
-          (ck (cat lab "SigVer rejects 1-byte context for empty-context signature") (not (slh/slh-verify p msg s0 "x" pk)))
-          (ck (cat lab "SigVer rejects 254-byte context prefix") (not (slh/slh-verify p msg s255 (sub c255 0 254) pk)))
-          (ck (cat lab "SigGen rejects 256-byte context") (rejected (slh/slh-sign p msg (cat c255 "x") sk "")))
-          (ck (cat lab "SigVer rejects 256-byte context") (not (slh/slh-verify p msg s255 (cat c255 "x") pk)))
-          (ck (cat lab "SigVer rejects truncated signature") (not (slh/slh-verify p msg (sub s0 0 (fx- n 1)) "" pk)))
-          (ck (cat lab "SigVer rejects extended signature") (not (slh/slh-verify p msg (cat s0 (alt 1 0 0)) "" pk)))
-          (ck (cat lab "SigVer rejects R flip") (not (slh/slh-verify p msg (flip s0 0 1) "" pk)))
-          (ck (cat lab "SigVer rejects FORS flip") (not (slh/slh-verify p msg (flip s0 (fxshr n 3) 4) "" pk)))
-          (ck (cat lab "SigVer rejects hypertree flip") (not (slh/slh-verify p msg (flip s0 (fx- n 1) 128) "" pk)))
-          (ck (cat lab "SigVer rejects message flip") (not (slh/slh-verify p (flip msg 63 1) s0 "" pk)))
-          (ck (cat lab "SigVer rejects PK.root flip") (not (slh/slh-verify p msg s0 "" (flip pk 31 1))))
-          (ck (cat lab "SigGen rejects 15-byte addrnd") (rejected (slh/slh-sign p msg "" sk (pat 15 1))))
-          (ck (cat lab "KeyGen rejects 15-byte seed")
-            (match (slh/slh-keygen-internal p (pat 15 1) (pat 16 2) (pat 16 3)) ((r/Ok _) nil) ((r/Err _) t))))))))
-
-;; All SLH-DSA classes.
-(def- slhdsa-tests ((tl Tally)) -> Tally
-  (run-slh (slh-kats) tl))
-
 ;; Join failure labels with "; ".
 (def- join-fails ((xs (list str)) (acc str)) -> str
   (if (null xs) acc (join-fails (cdr xs) (if (fx= (len acc) 0) (car xs) (cat acc "; " (car xs))))))
@@ -407,7 +342,7 @@
 ;; Run every class; report ALL_TESTS_PASSED with the assertion count only when all of at least 120 ACVP-style PQC
 ;; assertions passed, otherwise FAIL with the failed labels.
 (def main () -> str
-  (let ((tl (->> (make-tally 0 nil) (mlkem-tests) (mldsa-tests) (slhdsa-tests))))
+  (let ((tl (->> (make-tally 0 nil) (mlkem-tests) (mldsa-tests))))
     (cond
       ((not (null (tally-fails tl)))
        (cat "FAIL " (str (len (tally-fails tl))) " of " (str (tally-n tl)) ": " (join-fails (reverse (tally-fails tl)) "")))

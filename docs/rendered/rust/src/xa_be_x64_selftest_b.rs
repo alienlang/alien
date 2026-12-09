@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 58 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 81 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -15,6 +15,9 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
+fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Emit nil-fill (tagged 7) for all M counted GC slots [rbp-16 .. rbp-8*(M+1)] in one non-allocating block.
@@ -286,11 +289,11 @@ pub fn xa_be_x64_tramp_unmarshal_ret(ret_ty: Val, outer_off: Val, c_sym: Val, ac
 
 /// Emit SysV gs: x86-64 C-ABI export trampoline IR by delegating to the unified FFI v2 trampoline.
 pub fn xa_be_x64_emit_export_c_tramp_lbl_opts(export_decl: Val, lib_pfx: Val, alien_fn_lbl: Val) -> Val {
-    xa_be_x64_emit_export_c_tramp_sysv_v2(xa_ffi_exp_c_sym(export_decl), if stringp(alien_fn_lbl) {
+    xa_be_x64_emit_export_c_tramp_sysv_v2_err(xa_ffi_exp_c_sym(export_decl), if stringp(alien_fn_lbl) {
         alien_fn_lbl
     } else {
         xa_ffi_exp_alien_fn(export_decl).to_string()
-    }, xa_ffi_exp_params(export_decl), xa_ffi_exp_ret(export_decl).to_string(), None)
+    }, xa_ffi_exp_params(export_decl), xa_ffi_exp_ret(export_decl).to_string(), None, xa_ffi_exp_on_error(export_decl))
 }
 
 /// Emit x86-64 C-ABI export trampoline IR for one export-c declaration targeting resolved AIR label alien-fn-lbl.
@@ -1100,15 +1103,30 @@ pub fn xa_be_x64_win64_restore_xmms(k: Val, acc: Val) -> Val {
     }
 }
 
-/// Emit Win64 C-ABI export-c / callback trampoline (saves nonvol GPRs + xmm6..15, preserves LastError, pins r15=tc).
-pub fn xa_be_x64_emit_export_c_tramp_win64(c_sym: Val, alien_fn: Val, params: Val, ret_ty: Val) -> Val {
+/// Emit the C-ABI error return sentinel into rax (plus xmm0=0 for f32/f64); on-err=0 keeps xor eax, eax byte-identical.
+pub fn xa_be_x64_tramp_err_ret_onto(ret_ty: Val, on_err: Val, acc: Val) -> Val {
+    let fp_ret_p = ((ret_ty == "f64") || (ret_ty == "f32"));
+    let r0 = if (on_err.is_none() || (on_err == 0)) {
+        cons(vec![163, 0, 0], acc)
+    } else {
+        cons(vec![4, 0, on_err], acc)
+    };
+    if al_truthy(&(fp_ret_p)) {
+        cons(vec![168, 0, 0], r0)
+    } else {
+        r0
+    }
+}
+
+/// Emit Win64 C-ABI export-c / callback trampoline with explicit `:on-error` sentinel (saves nonvol GPRs + xmm6..15,
+/// preserves LastError, pins r15=tc).
+pub fn xa_be_x64_emit_export_c_tramp_win64_err(c_sym: Val, alien_fn: Val, params: Val, ret_ty: Val, on_err: Val) -> Val {
     let nparams = xa_list_len(params);
     let m_slots = (if (nparams > 0) { nparams } else { 1 });
     let base_off = al_wrap((-16 - al_wrap((m_slots * 8))));
     let outer_off = al_wrap((base_off - 120));
     let raw_frame = al_wrap((al_wrap((m_slots * 8)) + 128));
     let frame_sz = (if ((raw_frame & 15) == 0) { raw_frame } else { al_wrap((raw_frame + 8)) });
-    let fp_ret_p = ((ret_ty == "f64") || (ret_ty == "f32"));
     let tc_offs = vec![208, 63392, 320, 504, 344, 352, 360, 376, 384, 392, 65496, 200, 216, 224, 70064];
     let l_fail = concat(".Ltramp_fail_", c_sym);
     let l_catch = concat(".Ltramp_catch_", c_sym);
@@ -1245,14 +1263,7 @@ pub fn xa_be_x64_emit_export_c_tramp_win64(c_sym: Val, alien_fn: Val, params: Va
         let __th_7 = cons(vec![71, 70040, 11], __th_6);
         cons(vec![2, 10, 5, outer_off], __th_7)
     };
-    let a18 = {
-        let z1 = cons(vec![163, 0, 0], a17);
-        if al_truthy(&(fp_ret_p)) {
-            cons(vec![168, 0, 0], z1)
-        } else {
-            z1
-        }
-    };
+    let a18 = xa_be_x64_tramp_err_ret_onto(ret_ty, on_err, a17);
     let a19 = xa_be_x64_win64_restore_xmms(6, cons(vec![1, 4, 10], a18));
     let a20 = {
         let __th_1 = a19;
@@ -1267,12 +1278,7 @@ pub fn xa_be_x64_emit_export_c_tramp_win64(c_sym: Val, alien_fn: Val, params: Va
         let __th_10 = cons(vec![19, 3], __th_9);
         cons(vec![21], __th_10)
     };
-    let a21 = {
-        let __th_1 = a20;
-        let __th_2 = cons(vec![0, l_fail], __th_1);
-        cons(vec![163, 0, 0], __th_2)
-    };
-    let a22 = (if al_truthy(&(fp_ret_p)) { cons(vec![168, 0, 0], a21) } else { a21 });
+    let a22 = xa_be_x64_tramp_err_ret_onto(ret_ty, on_err, cons(vec![0, l_fail], a20));
     let a23 = xa_be_x64_win64_restore_xmms(6, a22);
     let a24 = {
         let __th_1 = a23;
@@ -1288,6 +1294,11 @@ pub fn xa_be_x64_emit_export_c_tramp_win64(c_sym: Val, alien_fn: Val, params: Va
         cons(vec![21], __th_10)
     };
     reverse(a24)
+}
+
+/// Emit Win64 C-ABI export-c / callback trampoline with default zero error sentinel.
+pub fn xa_be_x64_emit_export_c_tramp_win64(c_sym: Val, alien_fn: Val, params: Val, ret_ty: Val) -> Val {
+    xa_be_x64_emit_export_c_tramp_win64_err(c_sym, alien_fn, params, ret_ty, 0)
 }
 
 /// Emit SysV FFI v2 TC entry setup (fast non-reentrant 4-slot path when gs: and (TC[70040]|TC[70072])==0,
@@ -1522,9 +1533,10 @@ pub fn xa_be_x64_tramp_sysv_catch_onto(c_sym: Val, tc_offs: Val, base_off: Val, 
     cons(vec![0, l_epi_er], __th_9)
 }
 
-/// Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64),
-/// saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot non-reentrant fast path on gs:.
-pub fn xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym: Val, alien_fn: Val, params: Val, ret_ty: Val, tc_r15_p: Val) -> Val {
+/// Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64)
+/// and explicit `:on-error` sentinel, saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot
+/// non-reentrant fast path on gs:.
+pub fn xa_be_x64_emit_export_c_tramp_sysv_v2_err(c_sym: Val, alien_fn: Val, params: Val, ret_ty: Val, tc_r15_p: Val, on_err: Val) -> Val {
     let nparams = xa_list_len(params);
     let arg_cnts = xa_be_x64_count_param_tys(params, 0, 0);
     let ngpr = head(arg_cnts);
@@ -1534,7 +1546,6 @@ pub fn xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym: Val, alien_fn: Val, params: 
     let outer_off = al_wrap((base_off - 120));
     let raw_frame = al_wrap((al_wrap((m_slots * 8)) + 128));
     let frame_sz = (if ((raw_frame & 15) == 0) { raw_frame } else { al_wrap((raw_frame + 8)) });
-    let fp_ret_p = ((ret_ty == "f64") || (ret_ty == "f32"));
     let tc_offs = vec![208, 63392, 320, 504, 344, 352, 360, 376, 384, 392, 65496, 200, 216, 224, 70064];
     let l_fail = concat(".Ltramp_fail_", c_sym);
     let l_pr_ok = concat(".Ltramp_prok_", c_sym);
@@ -1631,14 +1642,7 @@ pub fn xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym: Val, alien_fn: Val, params: 
     } else {
         xa_be_x64_tramp_emit_gs_restore(l_pr_er, l_dn_er, a17)
     };
-    let a19 = {
-        let z1 = cons(vec![163, 0, 0], a18);
-        if al_truthy(&(fp_ret_p)) {
-            cons(vec![168, 0, 0], z1)
-        } else {
-            z1
-        }
-    };
+    let a19 = xa_be_x64_tramp_err_ret_onto(ret_ty, on_err, a18);
     let a20 = {
         let __th_1 = a19;
         let __th_2 = cons(vec![1, 4, 10], __th_1);
@@ -1651,12 +1655,7 @@ pub fn xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym: Val, alien_fn: Val, params: 
         let __th_9 = cons(vec![19, 3], __th_8);
         cons(vec![21], __th_9)
     };
-    let a21 = {
-        let __th_1 = a20;
-        let __th_2 = cons(vec![0, l_fail], __th_1);
-        cons(vec![163, 0, 0], __th_2)
-    };
-    let a22 = (if al_truthy(&(fp_ret_p)) { cons(vec![168, 0, 0], a21) } else { a21 });
+    let a22 = xa_be_x64_tramp_err_ret_onto(ret_ty, on_err, cons(vec![0, l_fail], a20));
     let a23 = {
         let __th_1 = a22;
         let __th_2 = cons(vec![11, 4, 152], __th_1);
@@ -1669,6 +1668,11 @@ pub fn xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym: Val, alien_fn: Val, params: 
         cons(vec![21], __th_8)
     };
     reverse(a23)
+}
+
+/// Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with default zero error sentinel.
+pub fn xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym: Val, alien_fn: Val, params: Val, ret_ty: Val, tc_r15_p: Val) -> Val {
+    xa_be_x64_emit_export_c_tramp_sysv_v2_err(c_sym, alien_fn, params, ret_ty, tc_r15_p, 0)
 }
 
 /// Count GPR and FP parameters in an export-c parameter list, returning (cons ng nf).
@@ -1691,14 +1695,15 @@ pub fn xa_be_x64_emit_export_c_tramp_lbl_td(export_decl: Val, lib_pfx: Val, flbl
     let alien_fn = (if stringp(flbl) { flbl } else { xa_ffi_exp_alien_fn(export_decl).to_string() });
     let params = xa_ffi_exp_params(export_decl);
     let ret_ty = xa_ffi_exp_ret(export_decl).to_string();
+    let on_err = xa_ffi_exp_on_error(export_decl);
     let win64_p = (if (!td.is_none()) { xa_tgt_win64_abi_p(td) } else { None });
     let tc_r15_p = (if (!td.is_none()) { xa_tgt_tc_r15_p(td) } else { None });
     if al_truthy(&(win64_p)) {
-        xa_be_x64_emit_export_c_tramp_win64(c_sym, alien_fn, params, ret_ty)
+        xa_be_x64_emit_export_c_tramp_win64_err(c_sym, alien_fn, params, ret_ty, on_err)
     } else if al_truthy(&(tc_r15_p)) {
-        xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym, alien_fn, params, ret_ty, true)
+        xa_be_x64_emit_export_c_tramp_sysv_v2_err(c_sym, alien_fn, params, ret_ty, true, on_err)
     } else {
-        xa_be_x64_emit_export_c_tramp_sysv_v2(c_sym, alien_fn, params, ret_ty, None)
+        xa_be_x64_emit_export_c_tramp_sysv_v2_err(c_sym, alien_fn, params, ret_ty, None, on_err)
     }
 }
 
@@ -2361,5 +2366,448 @@ pub fn xa_be_x64_dss_nhr_selftest() -> Val {
     } else {
         panic!("{}", "x64 selftest: no-heap-regs header save slot dropped by dead-slot-store elimination");
     }
+}
+
+/// Golden SIB vector move encodings `(ins . hex)` (xa-enc-vsib-raw): rbp / r13 bases at disp 0 keep a disp8 0, rsp /
+/// r12 bases and r12 / r13 indexes, REX.R/X/B and VEX ~R/~X/~B, disp8 and disp32, both SSE and both VEX.256 kinds.
+// local
+fn xa_be_x64_st_vsib_golden() -> Val {
+    vec![
+        cons(vec![210, 0, 0, 1, 0, 0, 0], "660f100408"),
+        cons(vec![210, 15, 5, 1, 0, 0, 0], "66440f107c0d00"),
+        cons(vec![210, 0, 13, 0, 0, 0, 1], "f3410f6f440500"),
+        cons(vec![210, 8, 13, 12, -129, 3, 1], "f3470f6f84e57fffffff"),
+        cons(vec![211, 4, 0, 7, 127, 3, 0], "660f117cc47f"),
+        cons(vec![211, 12, 13, 15, 128, 0, 3], "c4017e7fbc2c80000000"),
+        cons(vec![210, 0, 0, 1, 0, 0, 2], "c4e17d100408")
+    ]
+}
+
+/// True when every golden case of `gs` passes the MIR checker and encodes to its bytes at its size-table length.
+// local
+fn xa_be_x64_st_vsib_golden_ok(gs: Val) -> Val {
+    if gs.is_none() {
+        true
+    } else if al_truthy(&({
+        let chs = xa_enc_inst_raw(head(head(gs)), 0, HashMap::new(), None);
+        (
+            (xa_chunks_to_hex_safe(reverse(chs)) == tail(head(gs))) &&
+            (
+                (xa_inst_size(head(head(gs)), 0) == xa_enc_chunks_len(chs, 0)) &&
+                (xa_be_x64_chk_one_inst(head(head(gs)), 0, None)).is_none()
+            )
+        )
+    })) {
+        xa_be_x64_st_vsib_golden_ok(tail(gs))
+    } else {
+        None
+    }
+}
+
+/// Size-table mismatches (from `bad`) over encodings n..16127 of the SIB vector move matrix: bases {rax, rbp, rsp, r8,
+/// r12, r13} x indexes {rax, rcx, rbp, r8, r12, r13} x xmm {0, 7, 8, 15} x scales {1, 8} x displacements {0, 8, 127,
+/// 128, -128, -129, 4096} x kinds 0..3 x load / store.
+// local
+fn xa_be_x64_st_vsib_matrix(n: Val, bad: Val) -> Val {
+    if (n >= 16128) {
+        bad
+    } else {
+        let q1 = al_wrap(al_div(n, 6));
+        let q2 = al_wrap(al_div(q1, 6));
+        let q3 = al_wrap(al_div(q2, 4));
+        let q4 = al_wrap(al_div(q3, 2));
+        let q5 = al_wrap(al_div(q4, 7));
+        let b = nth(al_mod(n, 6), vec![0, 5, 4, 8, 12, 13]);
+        let i = nth(al_mod(q1, 6), vec![0, 1, 5, 8, 12, 13]);
+        let x = nth(al_mod(q2, 4), vec![0, 7, 8, 15]);
+        let sc = al_wrap((3 * al_mod(q3, 2)));
+        let d = nth(al_mod(q4, 7), vec![0, 8, 127, 128, -128, -129, 4096]);
+        let k = al_mod(q5, 4);
+        let ins = if (al_wrap(al_div(q5, 4)) == 0) {
+            vec![210, x, b, i, d, sc, k]
+        } else {
+            vec![211, b, i, x, d, sc, k]
+        };
+        xa_be_x64_st_vsib_matrix(al_wrap((n + 1)), if (xa_inst_size(ins, 0) == xa_enc_chunks_len(xa_enc_inst_raw(ins, 0, HashMap::new(), None), 0)) {
+            bad
+        } else {
+            al_wrap((bad + 1))
+        })
+    }
+}
+
+/// Vector address selection (xa-be-x64-v-mem-addr) over vregs b (r13), i (r12), sp (rsp) and a spilled s: `(base idx
+/// disp sc)` with the scratch-r11 load it emits, or nil when the address needs the slow path.
+// local
+fn xa_be_x64_st_vsib_addr(ob: Val, oo: Val, ext: Val) -> Val {
+    let fr = vec![
+        sym("x64-frame"),
+        None,
+        None,
+        0,
+        0,
+        0,
+        0,
+        None,
+        None,
+        HashMap::new(),
+        -16,
+        -24,
+        -32,
+        -40,
+        48,
+        48,
+        HashMap::new(),
+        None,
+        HashMap::new(),
+        None,
+        0,
+        0,
+        HashMap::new(),
+        0,
+        0,
+        HashMap::new()
+    ];
+    let vm = map_put(map_put(map_put(map_put(HashMap::new(), "s", 3), "sp", 2), "i", 1), "b", 0);
+    let lm = map_put(map_put(map_put(map_put(HashMap::new(), 3, vec![sym("gc-slot"), 2]), 2, "rsp"), 1, "r12"), 0, "r13");
+    let ad = xa_be_x64_v_mem_addr(ob, oo, ext, lm, vm, fr, vec![None, None, xa_cmod_new()]);
+    if ad.is_none() {
+        None
+    } else {
+        vec![nth(0, ad), nth(1, ad), nth(2, ad), nth(3, ad), nth(0, nth(4, ad))]
+    }
+}
+
+/// AIR fixture for the vector offset fold (xa-be-x64-vsib-fold-fn): o and p fold into their vector uses, q keeps a
+/// non-vector use and r is returned, so both stay.
+// local
+fn xa_be_x64_st_vsib_fold_src() -> Val {
+    "(air-module vf\n     (func vf ((b val) (x i64) (y i64)) -> (i64)\n       (attrs (effects read write) (caps))\n       (block entry ((b val) (x i64) (y i64))\n         (= (o i64) (l.add x (i 24)))\n         (= (p i64) (l.sub x (i 8)))\n         (= (q i64) (l.add (i 16) y))\n         (= (r i64) (l.add y (i 8)))\n         (= (v (v f64 2)) (v.load (type (v f64 2)) b o))\n         (v.store (type (v f64 2)) b p v)\n         (= (w (v f64 2)) (v.load (type (v f64 2)) b q))\n         (= (z i64) (l.add r q))\n         (ret z))))"
+}
+
+/// Selftest of the SIB vector moves 210 / 211: golden encodings, the size table over the whole encoding matrix, MIR
+/// checker rejections (rsp index, kind, scale), address selection (swap, spill, displacement limits) and the fold.
+pub fn xa_be_x64_vsib_selftest() -> Val {
+    let pr = xa_air_parse_str(xa_be_x64_st_vsib_fold_src());
+    let fn0 = (if al_truthy(&(head(pr))) { head(xa_air_mod_funcs(tail(pr))) } else { None });
+    let fn1 = (if fn0.is_none() { None } else { xa_be_x64_vsib_fold_fn(fn0) });
+    let ins1 = (if fn1.is_none() { None } else { xa_air_blk_insts(xa_air_fn_blocks(fn1)[0]) });
+    let vt1 = (if fn1.is_none() { None } else { xa_air_fn_valtbl(fn1) });
+    if (al_truthy(&(xa_be_x64_st_vsib_golden_ok(xa_be_x64_st_vsib_golden()))) &&
+        (xa_be_x64_st_vsib_matrix(0, 0) == 0) &&
+        (!(xa_be_x64_chk_one_inst(vec![210, 0, 8, 4, 0, 0, 0], 0, None)).is_none()) &&
+        (!(xa_be_x64_chk_one_inst(vec![211, 8, 4, 0, 0, 0, 1], 0, None)).is_none()) &&
+        (!(xa_be_x64_chk_one_inst(vec![210, 0, 8, 1, 0, 0, 4], 0, None)).is_none()) &&
+        (!(xa_be_x64_chk_one_inst(vec![211, 8, 1, 0, 0, 4, 0], 0, None)).is_none()) &&
+        (xa_be_x64_st_vsib_addr(vec![sym("var"), "b"], vec![sym("var"), "i"], None) == vec![13, 12, 0, 0, None]) &&
+        (xa_be_x64_st_vsib_addr(vec![sym("var"), "b"], vec![sym("var"), "i"], vec![vec![sym("imm-i"), -129]]) == vec![13, 12, -129, 0, None]) &&
+        (xa_be_x64_st_vsib_addr(vec![sym("var"), "b"], vec![sym("var"), "sp"], None) == vec![4, 13, 0, 0, None]) &&
+        (xa_be_x64_st_vsib_addr(vec![sym("var"), "s"], vec![sym("var"), "i"], vec![vec![sym("imm-i"), 8]]) == vec![11, 12, 8, 0, vec![vec![2, 11, 5, -32]]]) &&
+        (xa_be_x64_st_vsib_addr(vec![sym("var"), "b"], vec![sym("imm-i"), 4096], None) == vec![13, -1, 4096, 0, None]) &&
+        (xa_be_x64_st_vsib_addr(vec![sym("var"), "b"], vec![sym("imm-i"), 4294967296], None)).is_none() &&
+        (xa_be_x64_st_vsib_addr(vec![sym("var"), "b"], vec![sym("var"), "i"], vec![vec![sym("imm-i"), 2147483648]])).is_none() &&
+        (xa_be_x64_st_vsib_addr(vec![sym("var"), "s"], vec![sym("var"), "s"], None)).is_none() &&
+        (!ins1.is_none()) &&
+        (ins1.len() == 6) &&
+        (tail(xa_air_inst_args(ins1[2])) == vec![vec![sym("var"), "b"], vec![sym("var"), "x"], vec![sym("imm-i"), 24]]) &&
+        (tail(xa_air_inst_args(ins1[3])) == vec![vec![sym("var"), "b"], vec![sym("var"), "x"], vec![sym("var"), "v"], vec![sym("imm-i"), -8]]) &&
+        (tail(xa_air_inst_args(ins1[4])) == vec![vec![sym("var"), "b"], vec![sym("var"), "q"]]) &&
+        (xa_air_v_val_entry("o", vt1)).is_none() &&
+        (nth(4, xa_air_v_val_entry("z", vt1)) == 5)) {
+        true
+    } else {
+        panic!("{}", "x64 selftest: SIB vector move (210 / 211) encoding, selection or offset fold regression");
+    }
+}
+
+/// AIR fixture of the 256-bit `f64` lowerings the dual-width loop vectorizer emits: loads, broadcasts of a parameter and
+/// of an immediate, `v.sub`, `v.div`, `v.sqrt`, `v.mul`, a store, `v.zeroupper`, and the `avx2-fma` CPU select.
+// local
+fn xa_be_x64_st_avx2_src() -> Val {
+    "(air-module avx2_ops (attrs privileged)\n     (func t_v4 ((p ptr) (k f64)) -> (i64)\n       (attrs (effects read write sync) noguard)\n       (block b0 ((p ptr) (k f64))\n         (= (h b1) (l.cpu.has (sym avx2-fma)))\n         (= (a (vec f64 4)) (v.load (type (vec f64 4)) p (i 0)))\n         (= (b (vec f64 4)) (v.load (type (vec f64 4)) p (i 32)))\n         (= (c (vec f64 4)) (v.broadcast (type (vec f64 4)) k))\n         (= (d (vec f64 4)) (v.broadcast (type (vec f64 4)) (f 0.5)))\n         (= (e (vec f64 4)) (v.sub a b))\n         (= (f (vec f64 4)) (v.div e c))\n         (= (g (vec f64 4)) (v.sqrt f))\n         (= (q (vec f64 4)) (v.mul g d))\n         (v.store (type (vec f64 4)) p (i 64) q)\n         (v.zeroupper)\n         (= (r i64) (l.zext (type i64) h))\n         (ret r))))"
+}
+
+/// True when some IR list of `irs` contains opcode `op`.
+// local
+fn xa_be_x64_st_irs_op_p(irs: Val, op: i64) -> Val {
+    if irs.is_none() {
+        None
+    } else if al_truthy(&(xa_be_x64_ir_has_op_p(head(irs), op))) {
+        true
+    } else {
+        xa_be_x64_st_irs_op_p(tail(irs), op)
+    }
+}
+
+/// True when IR list `ir` loads the cached `rt_has_avx2_fma` flag into a GPR (`(16 r "rt_has_avx2_fma")`).
+// local
+fn xa_be_x64_st_avx2_flag_p(ir: Val) -> Val {
+    if ir.is_none() {
+        None
+    } else if (pairp(head(ir)) && (head(head(ir)) == 16) && (nth(2, head(ir)) == "rt_has_avx2_fma")) {
+        true
+    } else {
+        xa_be_x64_st_avx2_flag_p(tail(ir))
+    }
+}
+
+/// Golden encodings `(ins . hex)` of the 256-bit `vsubpd` / `vdivpd` (VEX.256 66 0F 5C / 5E) and `vsqrtpd` (51) forms,
+/// low and high registers (VEX ~R / ~X / ~B), each equal to the GNU as encoding of the same instruction.
+// local
+fn xa_be_x64_st_avx2_golden() -> Val {
+    vec![
+        cons(vec![212, 0, 1, 2], "c4e1755cc2"),
+        cons(vec![212, 8, 9, 10], "c441355cc2"),
+        cons(vec![213, 15, 0, 15], "c4417d5eff"),
+        cons(vec![213, 3, 12, 4], "c4e11d5edc"),
+        cons(vec![214, 0, 1], "c4e17d51c1"),
+        cons(vec![214, 12, 9], "c4417d51e1"),
+        cons(vec![214, 2, 15], "c4c17d51d7")
+    ]
+}
+
+/// The loop self-test fixtures of xa-air-opt-lv-st-ms-src after the loop pass (dual-width `f64` rewrites), or nil.
+// local
+fn xa_be_x64_st_avx2_loop_mod() -> Val {
+    let pr = xa_air_parse_str(concat("(air-module lv_st (attrs privileged)\n", concat(xa_air_opt_lv_st_ms_src(), ")\n")));
+    if al_truthy(&(head(pr))) {
+        xa_air_opt_loop_mod(tail(pr))
+    } else {
+        None
+    }
+}
+
+/// Address forms (xa-be-x64-v-mem-form) of `(bg og b-var otag oimm d0)` cases and their expected forms: every form, a
+/// spilled base and offset (the dual-width compile crash), an rsp pair, a non-variable spilled base and displacements
+/// outside the signed 32-bit range.
+// local
+fn xa_be_x64_st_avx2_forms() -> Val {
+    vec![
+        cons(vec![0, -1, true, sym("imm-i"), 8, 0], sym("imm")),
+        cons(vec![-1, -1, true, sym("imm-i"), 8, 0], sym("imm-r11")),
+        cons(vec![-1, -1, None, sym("imm-i"), 8, 0], None),
+        cons(vec![0, 1, true, sym("var"), None, 0], sym("sib")),
+        cons(vec![0, 4, true, sym("var"), None, 0], sym("sib-swap")),
+        cons(vec![4, 4, true, sym("var"), None, 0], None),
+        cons(vec![-1, 1, true, sym("var"), None, 0], sym("b11")),
+        cons(vec![-1, 4, true, sym("var"), None, 0], sym("b11-swap")),
+        cons(vec![-1, 1, None, sym("var"), None, 0], None),
+        cons(vec![0, -1, true, sym("var"), None, 0], sym("o11")),
+        cons(vec![-1, -1, true, sym("var"), None, 0], None),
+        cons(vec![0, 1, true, sym("var"), None, 2147483648], None),
+        cons(vec![0, -1, true, sym("imm-i"), 2147483648, 0], None),
+        cons(vec![0, 1, true, sym("imm-f"), None, 0], None)
+    ]
+}
+
+/// True when every case of `cs` (xa-be-x64-st-avx2-forms) gets its expected address form.
+// local
+fn xa_be_x64_st_avx2_forms_ok(cs: Val) -> Val {
+    if cs.is_none() {
+        true
+    } else if al_truthy(&({
+        let a = head(head(cs));
+        al_eq(xa_be_x64_v_mem_form(nth(0, a), nth(1, a), nth(2, a), nth(3, a), nth(4, a), nth(5, a)), tail(head(cs)))
+    })) {
+        xa_be_x64_st_avx2_forms_ok(tail(cs))
+    } else {
+        None
+    }
+}
+
+/// AIR fixture for the synthetic-allocation checks of xa-be-x64-st-avx2-unlowered: a 256-bit load, `f64` broadcast, add
+/// and store, a 128-bit load and a 256-bit `i64` broadcast.
+// local
+fn xa_be_x64_st_avx2_alloc_src() -> Val {
+    "(air-module avx2_alloc (attrs privileged)\n     (func t_al ((p ptr) (q ptr) (o i64) (k f64)) -> ()\n       (attrs (effects read write) noguard)\n       (block b0 ((p ptr) (q ptr) (o i64) (k f64))\n         (= (a (vec f64 4)) (v.load (type (vec f64 4)) p o))\n         (= (b (vec f64 4)) (v.broadcast (type (vec f64 4)) k))\n         (= (c (vec f64 4)) (v.add a b))\n         (v.store (type (vec f64 4)) q o c)\n         (= (h (vec f64 2)) (v.load (type (vec f64 2)) p o))\n         (= (n (vec f64 4)) (v.min a c))\n         (= (m (vec i64 4)) (v.broadcast (type (vec i64 4)) o))\n         (= (g (vec i8 32)) (v.broadcast (type (vec i8 32)) o))\n         (= (e (vec f32 8)) (v.broadcast (type (vec f32 8)) (f 1.5)))\n         (ret))))"
+}
+
+/// Name -> vreg id map giving the names of `ns` the ids i, i + 1, ... in order.
+// local
+fn xa_be_x64_st_avx2_vmap(ns: Val, i: i64, m: Val) -> Val {
+    if ns.is_none() {
+        m
+    } else {
+        xa_be_x64_st_avx2_vmap(tail(ns), al_wrap((i + 1)), map_put(m, head(ns), i))
+    }
+}
+
+/// Location map (vreg id -> location) of the fixture's values p q o k a b c h n m g e (ids 0..11) from `locs`, nil
+/// entries left unallocated.
+// local
+fn xa_be_x64_st_avx2_locs(locs: Val, i: i64, m: Val) -> Val {
+    if locs.is_none() {
+        m
+    } else if head(locs).is_none() {
+        xa_be_x64_st_avx2_locs(tail(locs), al_wrap((i + 1)), m)
+    } else {
+        xa_be_x64_st_avx2_locs(tail(locs), al_wrap((i + 1)), map_put(m, i, head(locs)))
+    }
+}
+
+/// Which fixture instructions (indexes 0..8) xa-be-x64-wide-inst-bad-p reports under the locations `locs`, as a list
+/// of booleans.
+// local
+fn xa_be_x64_st_avx2_bad(insts: Val, valtbl: Val, vmap: Val, locs: Val) -> Val {
+    xa_be_x64_st_avx2_bad_go(insts, valtbl, vmap, xa_be_x64_st_avx2_locs(locs, 0, HashMap::new()), 8, None)
+}
+
+/// Reports of fixture instructions 0..k under the location map `lm`, consed onto `acc` in index order.
+// local
+fn xa_be_x64_st_avx2_bad_go(insts: Val, valtbl: Val, vmap: Val, lm: Val, k: i64, acc: Val) -> Val {
+    if (k < 0) {
+        acc
+    } else {
+        xa_be_x64_st_avx2_bad_go(insts, valtbl, vmap, lm, al_wrap((k - 1)), cons(xa_be_x64_wide_inst_bad_p(al_vec_ref(insts, k), valtbl, vmap, lm), acc))
+    }
+}
+
+/// Synthetic-allocation checks of the AVX2 dual-width fallback test (xa-be-x64-wide-inst-bad-p): with everything in
+/// registers only the 256-bit min (no dual-width arm emits one) and the `f32` splat of a literal are reported; a load
+/// whose base and offset both sit in stack slots is reported while one spilled address operand (loaded into r11) is
+/// not; an `i64` splat lowers from a register or a slot (through r11) but a `u8` splat only from a register; a spilled
+/// 256-bit result or operand and an unallocated stored value are reported; a 128-bit load never is. Returns the
+/// failure list.
+// local
+fn xa_be_x64_st_avx2_unlowered() -> Val {
+    let pr = xa_air_parse_str(xa_be_x64_st_avx2_alloc_src());
+    let fn_ = (if al_truthy(&(head(pr))) { head(xa_air_mod_funcs(tail(pr))) } else { None });
+    let insts = (if fn_.is_none() { None } else { xa_air_blk_insts(xa_air_fn_blocks(fn_)[0]) });
+    let vt = (if fn_.is_none() { None } else { xa_air_fn_valtbl(fn_) });
+    let vm = xa_be_x64_st_avx2_vmap(vec!["p", "q", "o", "k", "a", "b", "c", "h", "n", "m", "g", "e"], 0, HashMap::new());
+    let rs = vec!["rdi", "rsi", "rdx", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"];
+    let sl0 = vec![sym("raw-slot"), 0];
+    let sl1 = vec![sym("raw-slot"), 1];
+    let sl2 = vec![sym("raw-slot"), 2, sym("simd")];
+    if insts.is_none() {
+        vec![sym("avx2-alloc-parse")]
+    } else {
+        let __th_1 = None;
+        let __th_2 = cons(
+            if al_truthy(&(xa_be_x64_st_avx2_forms_ok(xa_be_x64_st_avx2_forms()))) {
+                None
+            } else {
+                vec![sym("avx2-mem-forms")]
+            },
+            __th_1
+        );
+        let __th_3 = cons(
+            if (xa_be_x64_st_avx2_bad(insts, vt, vm, rs) == vec![None, None, None, None, None, true, None, None, true]) {
+                None
+            } else {
+                vec![sym("avx2-alloc-regs")]
+            },
+            __th_2
+        );
+        let __th_4 = cons(
+            if (xa_be_x64_st_avx2_bad(insts, vt, vm, vec![sl0, "rsi", sl1, "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"]) == vec![true, None, None, None, None, true, None, true, true]) {
+                None
+            } else {
+                vec![sym("avx2-alloc-both-spilled")]
+            },
+            __th_3
+        );
+        let __th_5 = cons(
+            if (xa_be_x64_st_avx2_bad(insts, vt, vm, vec![sl0, "rsi", "rdx", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"]) == vec![None, None, None, None, None, true, None, None, true]) {
+                None
+            } else {
+                vec![sym("avx2-alloc-base-spilled")]
+            },
+            __th_4
+        );
+        cons(
+            if (xa_be_x64_st_avx2_bad(insts, vt, vm, vec!["rdi", "rsi", "rdx", "xmm0", sl2, "xmm2", None, "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"]) == vec![true, None, true, true, None, true, None, None, true]) {
+                None
+            } else {
+                vec![sym("avx2-alloc-vector-spilled")]
+            },
+            __th_5
+        )
+    }
+}
+
+/// AVX2 dual-width regression checks (part of xa-be-x64-simd-selftest): golden 212 / 213 / 214 encodings, the checked
+/// 256-bit lowering of every op the vectorizer emits (the `avx2-fma` select as one flag load), the fallback test on
+/// synthetic allocations (xa-be-x64-st-avx2-unlowered), and a vectorized dual-width loop module that keeps its 256-bit
+/// arm under the full allocator and, under the fast allocator (no spill-free proof), compiles with every select sent to
+/// its 128-bit arm. Returns the failure list (nil when all pass).
+pub fn xa_be_x64_avx2_dual_selftest() -> Val {
+    let pr = xa_air_parse_str(xa_be_x64_st_avx2_src());
+    let res = if al_truthy(&(head(pr))) {
+        xa_be_x64_compile_mod_full_opts(tail(pr), HashMap::new(), xa_cmod_new(), None, true, true, true)
+    } else {
+        xa_air_err("parse")
+    };
+    let ir = (if al_truthy(&(xa_air_err_p(res))) { None } else { nth(0, nth(0, tail(res))) });
+    let lm = xa_be_x64_st_avx2_loop_mod();
+    let full = if lm.is_none() {
+        xa_air_err("loop")
+    } else {
+        xa_be_x64_compile_mod_full_opts(lm, HashMap::new(), xa_cmod_new(), None, true, true, true)
+    };
+    let fast = if lm.is_none() {
+        xa_air_err("loop")
+    } else {
+        xa_be_x64_compile_mod_full_opts(lm, HashMap::new(), xa_cmod_new(), true, true, true, true)
+    };
+    let firs = (if al_truthy(&(xa_air_err_p(full))) { None } else { nth(0, tail(full)) });
+    let sirs = (if al_truthy(&(xa_air_err_p(fast))) { None } else { nth(0, tail(fast)) });
+    let __th_1 = xa_be_x64_st_avx2_unlowered();
+    let __th_2 = cons(
+        if al_truthy(&(xa_be_x64_st_vsib_golden_ok(xa_be_x64_st_avx2_golden()))) {
+            None
+        } else {
+            vec![sym("avx2-golden")]
+        },
+        __th_1
+    );
+    let __th_3 = cons(
+        (if al_truthy(&(xa_air_err_p(res))) { vec![sym("avx2-ops"), tail(res)] } else { None }),
+        __th_2
+    );
+    let __th_4 = cons(
+        if (al_truthy(&(xa_be_x64_ir_has_op_p(ir, 212))) &&
+                al_truthy(&(xa_be_x64_ir_has_op_p(ir, 213))) &&
+                al_truthy(&(xa_be_x64_ir_has_op_p(ir, 214))) &&
+                al_truthy(&(xa_be_x64_ir_has_op_p(ir, 165))) &&
+                al_truthy(&(xa_be_x64_ir_has_op_p(ir, 109))) &&
+                al_truthy(&(xa_be_x64_ir_has_op_p(ir, 105))) &&
+                al_truthy(&(xa_be_x64_st_avx2_flag_p(ir)))) {
+            None
+        } else {
+            vec![sym("avx2-lowering"), ir]
+        },
+        __th_3
+    );
+    let __th_5 = cons(
+        (if al_truthy(&(xa_air_err_p(full))) { vec![sym("avx2-loop-full"), tail(full)] } else { None }),
+        __th_4
+    );
+    let __th_6 = cons(
+        (if al_truthy(&(xa_air_err_p(fast))) { vec![sym("avx2-loop-fast"), tail(fast)] } else { None }),
+        __th_5
+    );
+    let __th_7 = cons(
+        if (al_truthy(&(xa_be_x64_st_irs_op_p(firs, 105))) &&
+                al_truthy(&(xa_be_x64_st_irs_op_p(firs, 108))) &&
+                al_truthy(&(xa_be_x64_st_irs_op_p(firs, 109)))) {
+            None
+        } else {
+            vec![sym("avx2-loop-ymm")]
+        },
+        __th_6
+    );
+    cons(
+        if (sirs.is_none() ||
+                al_truthy(&(xa_be_x64_st_irs_op_p(sirs, 105))) ||
+                al_truthy(&(xa_be_x64_st_irs_op_p(sirs, 108))) ||
+                al_truthy(&(xa_be_x64_st_irs_op_p(sirs, 109))) ||
+                al_truthy(&(xa_be_x64_st_irs_op_p(sirs, 212)))) {
+            vec![sym("avx2-loop-fast-strip")]
+        } else {
+            None
+        },
+        __th_7
+    )
 }
 

@@ -294,31 +294,58 @@
   ;; True for objects that may not appear as array elements or dictionary values.
   (def- bad-member? ((o Obj)) -> bool (match o ((POp _) t) ((PErr _) t) (_ nil)))
 
-  ;; Array elements until ']'.
-  (def- arr-loop ((s str) (i i64) (n i64) (depth i64) (lim Limits) (acc (list Obj))) -> (values Obj i64)
+  ;; Per-object container element cap derived from limits-max-objects (clamped to 4096..262144).
+  (def- elem-cap ((lim Limits)) -> i64
+    (let ((m (limits-max-objects lim)))
+      (cond ((fx< m 4096) 4096) ((fx> m 262144) 262144) (t m))))
+
+  ;; Packs parser offset q (< 2^30) and remaining element budget rem into one 61-bit fixnum.
+  (def- pack-qr ((q i64) (rem i64)) -> i64 (fxor (fxshl rem 30) q))
+
+  ;; Array elements until ']', spending one unit of budget rem per element across nested containers.
+  (def- arr-loop ((s str) (i i64) (n i64) (depth i64) (lim Limits) (rem i64) (acc (list Obj))) -> (values Obj i64)
     (let ((p (skip-ws s i n)))
       (cond
-        ((fx>= p n) (values (PErr "pdf: unterminated array") n))
-        ((fx= (byte s p) 93) (values (PArr (apply vec (reverse acc))) (fx+ p 1)))
-        (t (bind ((o Obj) (q i64)) (parse-value s p n depth lim)
+        ((fx>= p n) (values (PErr "pdf: unterminated array") (pack-qr n rem)))
+        ((fx= (byte s p) 93) (values (PArr (apply vec (reverse acc))) (pack-qr (fx+ p 1) rem)))
+        ((fx<= rem 0) (values (PErr "pdf: container exceeds element limit") (pack-qr p 0)))
+        (t (bind ((o Obj) (qr i64)) (parse-val s p n depth lim (fx- rem 1))
              (match o
-               ((PErr _) (values o q))
-               ((POp w) (values (PErr (cat "pdf: unexpected keyword in array: " (clip w))) q))
-               (_ (arr-loop s q n depth lim (cons o acc)))))))))
+               ((PErr _) (values o qr))
+               ((POp w) (values (PErr (cat "pdf: unexpected keyword in array: " (clip w))) qr))
+               (_ (arr-loop s (fxand qr 1073741823) n depth lim (fxshr qr 30) (cons o acc)))))))))
 
-  ;; Dictionary entries until '>>'; keys must be names.
-  (def- dict-loop ((s str) (i i64) (n i64) (depth i64) (lim Limits) (acc (list (pair str Obj)))) -> (values Obj i64)
+  ;; Dictionary entries until '>>'; keys must be names, spending one unit of budget rem per entry.
+  (def- dict-loop ((s str) (i i64) (n i64) (depth i64) (lim Limits) (rem i64) (acc (list (pair str Obj)))) -> (values Obj i64)
     (let ((p (skip-ws s i n)))
       (cond
-        ((fx>= p n) (values (PErr "pdf: unterminated dictionary") n))
-        ((and (fx= (byte s p) 62) (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 62)) (values (PDict (reverse acc)) (fx+ p 2)))
-        ((not (fx= (byte s p) 47)) (values (PErr "pdf: dictionary key is not a name") p))
+        ((fx>= p n) (values (PErr "pdf: unterminated dictionary") (pack-qr n rem)))
+        ((and (fx= (byte s p) 62) (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 62)) (values (PDict (reverse acc)) (pack-qr (fx+ p 2) rem)))
+        ((not (fx= (byte s p) 47)) (values (PErr "pdf: dictionary key is not a name") (pack-qr p rem)))
+        ((fx<= rem 0) (values (PErr "pdf: container exceeds element limit") (pack-qr p 0)))
         (t (bind ((k Obj) (q i64)) (parse-name-at s (fx+ p 1) n)
-             (bind ((v Obj) (q2 i64)) (parse-value s q n depth lim)
-               (if (bad-member? v) (values (if (err? v) v (PErr "pdf: invalid dictionary value")) q2)
-                 (dict-loop s q2 n depth lim (cons (cons (obj-name k) v) acc)))))))))
+             (bind ((v Obj) (qr i64)) (parse-val s q n depth lim (fx- rem 1))
+               (if (bad-member? v) (values (if (err? v) v (PErr "pdf: invalid dictionary value")) qr)
+                 (dict-loop s (fxand qr 1073741823) n depth lim (fxshr qr 30) (cons (cons (obj-name k) v) acc)))))))))
 
-  ;; Parses one object at i: nested containers are bounded by the depth limit. Returns PErr on malformed input.
+  ;; Parses one object at i within nesting depth and remaining container element budget rem (returns packed offset|rem).
+  (def- parse-val ((s str) (i i64) (n i64) (depth i64) (lim Limits) (rem i64)) -> (values Obj i64)
+    (let ((p (skip-ws s i n)))
+      (if (fx>= p n) (values (PErr "pdf: unexpected end of data") (pack-qr n rem))
+        (case (byte s p)
+          ((47) (bind ((o Obj) (q i64)) (parse-name-at s (fx+ p 1) n) (values o (pack-qr q rem))))
+          ((40) (bind ((o Obj) (q i64)) (parse-literal-at s (fx+ p 1) n) (values o (pack-qr q rem))))
+          ((60) (if (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 60))
+                  (if (fx>= depth (limits-max-depth lim)) (values (PErr "pdf: nesting too deep") (pack-qr p rem))
+                    (dict-loop s (fx+ p 2) n (fx+ depth 1) lim rem nil))
+                  (bind ((o Obj) (q i64)) (parse-hex-at s (fx+ p 1) n) (values o (pack-qr q rem)))))
+          ((91) (if (fx>= depth (limits-max-depth lim)) (values (PErr "pdf: nesting too deep") (pack-qr p rem))
+                  (arr-loop s (fx+ p 1) n (fx+ depth 1) lim rem nil)))
+          ((41 62 93 123 125) (values (PErr "pdf: unexpected delimiter") (pack-qr p rem)))
+          (else (bind ((o Obj) (q i64)) (parse-atom s p n) (values o (pack-qr q rem))))))))
+
+  ;; Parses one object at i: nested containers are bounded by depth and element caps. Returns PErr on malformed input.
+  ;; Scalars take the direct path; only containers pay for the packed element budget.
   (def parse-value ((s str) (i i64) (n i64) (depth i64) (lim Limits)) -> (values Obj i64)
     (let ((p (skip-ws s i n)))
       (if (fx>= p n) (values (PErr "pdf: unexpected end of data") n)
@@ -326,11 +353,9 @@
           ((47) (parse-name-at s (fx+ p 1) n))
           ((40) (parse-literal-at s (fx+ p 1) n))
           ((60) (if (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 60))
-                  (if (fx>= depth (limits-max-depth lim)) (values (PErr "pdf: nesting too deep") p)
-                    (dict-loop s (fx+ p 2) n (fx+ depth 1) lim nil))
+                  (bind ((o Obj) (qr i64)) (parse-val s p n depth lim (elem-cap lim)) (values o (fxand qr 1073741823)))
                   (parse-hex-at s (fx+ p 1) n)))
-          ((91) (if (fx>= depth (limits-max-depth lim)) (values (PErr "pdf: nesting too deep") p)
-                  (arr-loop s (fx+ p 1) n (fx+ depth 1) lim nil)))
+          ((91) (bind ((o Obj) (qr i64)) (parse-val s p n depth lim (elem-cap lim)) (values o (fxand qr 1073741823))))
           ((41 62 93 123 125) (values (PErr "pdf: unexpected delimiter") p))
           (else (parse-atom s p n))))))
 

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 71 fns, 6 structs | 0 effectful]
+# [Alien pure view (python) | 77 fns, 6 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -31,7 +31,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_h3_qpack
 
-# export: qpackentry, make-qpackentry, qpackentry-abs-idx, qpackentry-name, qpackentry-value, qpackentry-size, qpacksecref, make-qpacksecref, qpacksecref-ric, qpacksecref-min-ref, qpacktable, make-qpacktable, qpacktable-max-cap, qpacktable-peer-max-cap, qpacktable-cap, qpacktable-size, qpacktable-insert-count, qpacktable-dropped-count, qpacktable-known-received, qpacktable-max-blocked, qpacktable-entries, qpacktable-unacked, qpacktable-unacked-count, qpacktable-huff, qpackstreamres, qpackstreamres-tbl, qpackstreamres-rest, qpackstreamres-err, qpackencres, qpackencres-tbl, qpackencres-enc-insts, qpackencres-block, qpackencres-ric, qpackdecres, qpackdecres-status, qpackdecres-fields, qpackdecres-ric, qpackdecres-err, qpack-static-count, qpack-static-name, qpack-static-val, qpack-static-entry, qpack-static-find, qpack-encode-int, qpack-decode-int, qpack-encode-str, qpack-decode-str, qpack-entry-size, qpack-table-new, qpack-table-new-encoder, qpack-table-set-cap, qpack-table-insert, qpack-table-get-abs, qpack-table-find, qpack-table-blocked-count, qpack-encode-ric, qpack-decode-ric, qpack-enc-set-cap, qpack-enc-insert-name-ref, qpack-enc-insert-literal, qpack-enc-duplicate, qpack-enc-section-ack, qpack-enc-stream-cancel, qpack-enc-ic-inc, qpack-apply-encoder-stream, qpack-apply-decoder-stream, qpack-encode-field-section-static, qpack-decode-field-section-static, qpack-encode-section-dyn, qpack-encode-section-stream, qpack-decode-section-dyn
+# export: qpackentry, make-qpackentry, qpackentry-abs-idx, qpackentry-name, qpackentry-value, qpackentry-size, qpacksecref, make-qpacksecref, qpacksecref-ric, qpacksecref-min-ref, qpacktable, make-qpacktable, qpacktable-max-cap, qpacktable-peer-max-cap, qpacktable-cap, qpacktable-size, qpacktable-insert-count, qpacktable-dropped-count, qpacktable-known-received, qpacktable-max-blocked, qpacktable-entries, qpacktable-unacked, qpacktable-unacked-count, qpacktable-huff, qpackstreamres, qpackstreamres-tbl, qpackstreamres-rest, qpackstreamres-err, qpackencres, qpackencres-tbl, qpackencres-enc-insts, qpackencres-block, qpackencres-ric, qpackdecres, qpackdecres-status, qpackdecres-fields, qpackdecres-ric, qpackdecres-err, qpack-static-count, qpack-static-name, qpack-static-val, qpack-static-entry, qpack-static-find, qpack-encode-int, qpack-decode-int, qpack-encode-str, qpack-decode-str, qpack-entry-size, qpack-table-new, qpack-table-new-encoder, qpack-table-set-cap, qpack-table-insert, qpack-table-get-abs, qpack-table-find, qpack-table-blocked-count, qpack-encode-ric, qpack-decode-ric, qpack-enc-set-cap, qpack-enc-insert-name-ref, qpack-enc-insert-literal, qpack-enc-duplicate, qpack-enc-section-ack, qpack-enc-stream-cancel, qpack-enc-ic-inc, qpack-enc-stream-need, qpack-apply-encoder-stream, qpack-apply-decoder-stream, qpack-encode-field-section-static, qpack-decode-field-section-static, qpack-encode-section-dyn, qpack-encode-section-stream, qpack-decode-section-dyn
 
 import acr_huff as huff
 
@@ -792,100 +792,249 @@ def acr_h3_qpack__qpack_enc_stream_cancel(sid: int) -> str:
 def acr_h3_qpack__qpack_enc_ic_inc(inc: int) -> str:
     return acr_h3_qpack__qpack_encode_int(0, 6, inc)
 
-# True when a prefix integer starting at off is merely truncated (more stream bytes may complete it).
+# Walk continuation bytes to distinguish truncation from shift overflow or value > max-val.
 # local
-def acr_h3_qpack__int_truncated_p(s: str, off: int, n: int) -> bool:
-    lim = al_len(s)
-    if (off >= lim):
-        return True
-    else:
-        maxp = al_wrap((al_wrap((1 << (n & 63))) - 1))
-        if ((al_at(s, off) & maxp) < maxp):
-            return None
-        else:
-            return acr_h3_qpack__int_trunc_loop(s, al_wrap((off + 1)), 0)
-
-# Walk continuation bytes to distinguish truncation from shift/value overflow.
-# local
-def acr_h3_qpack__int_trunc_loop(s: str, off: int, shift: int) -> bool:
-    if (shift > 49):
+def acr_h3_qpack__int_trunc_loop(s: str, off: int, acc: int, shift: int, max_val: int) -> bool:
+    if ((shift > 49) or (acc > max_val)):
         return None
     elif (off >= al_len(s)):
         return True
     elif (al_at(s, off) < 128):
         return None
     else:
-        return acr_h3_qpack__int_trunc_loop(s, al_wrap((off + 1)), al_wrap((shift + 7)))
+        next_acc = al_wrap((acc + al_wrap(((al_at(s, off) & 127) << (shift & 63)))))
+        if ((next_acc < 0) or (next_acc > max_val)):
+            return None
+        else:
+            return acr_h3_qpack__int_trunc_loop(s, al_wrap((off + 1)), next_acc, al_wrap((shift + 7)), max_val)
 
-# True when a string literal starting at off is merely truncated (header or payload incomplete).
+# True when a prefix integer starting at off is truncated and can still decode <= max-val.
 # local
-def acr_h3_qpack__str_truncated_p(s: str, off: int, n: int) -> bool:
-    if (off >= al_len(s)):
+def acr_h3_qpack__int_truncated_bounded_p(s: str, off: int, n: int, max_val: int) -> bool:
+    lim = al_len(s)
+    if (max_val < 0):
+        return None
+    elif (off >= lim):
+        return True
+    else:
+        maxp = al_wrap((al_wrap((1 << (n & 63))) - 1))
+        if (((al_at(s, off) & maxp) < maxp) or (maxp > max_val)):
+            return None
+        else:
+            return acr_h3_qpack__int_trunc_loop(s, al_wrap((off + 1)), maxp, 0, max_val)
+
+# True when a prefix integer starting at off is merely truncated (more stream bytes may complete it).
+# local
+def acr_h3_qpack__int_truncated_p(s: str, off: int, n: int) -> bool:
+    return acr_h3_qpack__int_truncated_bounded_p(s, off, n, acr_h3_qpack__qint_max())
+
+# True when a string literal starting at off is truncated and its declared length fits in max-len.
+# local
+def acr_h3_qpack__str_truncated_p(s: str, off: int, n: int, max_len: int) -> bool:
+    if (max_len < 0):
+        return None
+    elif (off >= al_len(s)):
         return True
     else:
         r = acr_h3_qpack__qpack_decode_int(s, off, n)
         if (r is None):
-            return acr_h3_qpack__int_truncated_p(s, off, n)
+            return acr_h3_qpack__int_truncated_bounded_p(s, off, n, max_len)
         else:
             return (
                 al_bool((head(r) >= 0)) and
-                (
-                    al_bool((head(r) <= acr_h3_qpack__hard_max_table_cap())) and
-                    al_bool((head(r) > al_wrap((al_len(s) - tail(r)))))
-                )
+                (al_bool((head(r) <= max_len)) and al_bool((head(r) > al_wrap((al_len(s) - tail(r))))))
             )
+
+# Resolve a QPACK encoder name reference: fixed table when is-st, else relative dynamic index; nil if invalid.
+# local
+def acr_h3_qpack__enc_ref_name(tbl: AcrH3Qpack__QpackTable, is_st: bool, idx: int) -> str | None:
+    if al_truthy(is_st):
+        if ((idx < 0) or (idx >= 99)):
+            return None
+        else:
+            return acr_h3_qpack__qpack_static_name(idx)
+    else:
+        e = acr_h3_qpack__qpack_table_get_abs(tbl, al_wrap((al_wrap((acr_h3_qpack__qpacktable_insert_count(tbl) - 1)) - idx)))
+        if (e is None):
+            return None
+        else:
+            return acr_h3_qpack__qpackentry_name(e)
+
+# Minimum total buffer length needed for a string literal at off (plus tail following bytes),
+# 0 when all bytes are already present, or -1 if invalid/oversized for max-len.
+# local
+def acr_h3_qpack__str_need_bytes(s: str, off: int, n: int, max_len: int, tail_2: int) -> int:
+    slen = al_len(s)
+    if (max_len < 0):
+        return -1
+    elif (off >= slen):
+        return al_wrap((off + al_wrap((1 + tail_2))))
+    else:
+        r = acr_h3_qpack__qpack_decode_int(s, off, n)
+        if (r is None):
+            if al_truthy(acr_h3_qpack__int_truncated_bounded_p(s, off, n, max_len)):
+                return al_wrap((slen + 1))
+            else:
+                return -1
+        else:
+            dlen = head(r)
+            start = tail(r)
+            if ((dlen < 0) or (dlen > max_len)):
+                return -1
+            else:
+                need = al_wrap((al_wrap((start + dlen)) + tail_2))
+                if (need > slen):
+                    return need
+                else:
+                    return 0
+
+# Minimum total bytes required before the pending encoder stream instruction at offset 0 of buf
+# can complete: returns > len(buf) when more bytes are needed, 0 when ready to decode, or -1 on error 513.
+def acr_h3_qpack__qpack_enc_stream_need(tbl: AcrH3Qpack__QpackTable, buf: str) -> int:
+    slen = al_len(buf)
+    if al_num_eq(slen, 0):
+        return 0
+    else:
+        b = al_at(buf, 0)
+        cap = acr_h3_qpack__qpacktable_cap(tbl)
+        if al_num_eq((b & 128), 128):
+            if (cap < 32):
+                return -1
+            else:
+                is_st = al_bool(al_num_eq((b & 64), 64))
+                ri = acr_h3_qpack__qpack_decode_int(buf, 0, 6)
+                if (ri is None):
+                    if al_truthy(acr_h3_qpack__int_truncated_bounded_p(buf, 0, 6, (98 if al_truthy(is_st) else al_wrap((acr_h3_qpack__qpacktable_insert_count(tbl) - 1))))):
+                        return al_wrap((slen + 1))
+                    else:
+                        return -1
+                else:
+                    nm = acr_h3_qpack__enc_ref_name(tbl, is_st, head(ri))
+                    if (nm is None):
+                        return -1
+                    else:
+                        return acr_h3_qpack__str_need_bytes(buf, tail(ri), 7, al_wrap((al_wrap((cap - 32)) - al_len(nm))), 0)
+        elif al_num_eq((b & 192), 64):
+            name_max = al_wrap((cap - 32))
+            nn = acr_h3_qpack__str_need_bytes(buf, 0, 5, name_max, 1)
+            if (not al_num_eq(nn, 0)):
+                return nn
+            else:
+                rn = acr_h3_qpack__qpack_decode_str(buf, 0, 5, True, acr_h3_qpack__qpacktable_huff(tbl), name_max)
+                if (rn is None):
+                    return -1
+                else:
+                    return acr_h3_qpack__str_need_bytes(buf, tail(rn), 7, al_wrap((name_max - al_len(head(rn)))), 0)
+        elif al_num_eq((b & 224), 32):
+            rc = acr_h3_qpack__qpack_decode_int(buf, 0, 5)
+            if (rc is None):
+                if al_truthy(acr_h3_qpack__int_truncated_bounded_p(buf, 0, 5, acr_h3_qpack__qpacktable_max_cap(tbl))):
+                    return al_wrap((slen + 1))
+                else:
+                    return -1
+            elif ((head(rc) < 0) or (head(rc) > acr_h3_qpack__qpacktable_max_cap(tbl))):
+                return -1
+            else:
+                return 0
+        else:
+            rd = acr_h3_qpack__qpack_decode_int(buf, 0, 5)
+            if (rd is None):
+                if al_truthy(acr_h3_qpack__int_truncated_bounded_p(buf, 0, 5, al_wrap((acr_h3_qpack__qpacktable_insert_count(tbl) - 1)))):
+                    return al_wrap((slen + 1))
+                else:
+                    return -1
+            else:
+                return 0
+
+# Apply Insert With Name Reference (1Txxxxxx) at off; status 0=ok, 1=need-more, 2=error 513.
+# local
+def acr_h3_qpack__enc_inst_name_ref(tbl: AcrH3Qpack__QpackTable, s: str, off: int, is_st: bool) -> tuple[int, tuple[AcrH3Qpack__QpackTable, int]]:
+    cap = acr_h3_qpack__qpacktable_cap(tbl)
+    ht = acr_h3_qpack__qpacktable_huff(tbl)
+    if (cap < 32):
+        return cons(2, cons(tbl, off))
+    else:
+        ri = acr_h3_qpack__qpack_decode_int(s, off, 6)
+        if (ri is None):
+            return cons(
+                (
+                    1
+                    if al_truthy(acr_h3_qpack__int_truncated_bounded_p(s, off, 6, (98 if al_truthy(is_st) else al_wrap((acr_h3_qpack__qpacktable_insert_count(tbl) - 1)))))
+                    else 2
+                ),
+                cons(tbl, off)
+            )
+        else:
+            nm = acr_h3_qpack__enc_ref_name(tbl, is_st, head(ri))
+            if (nm is None):
+                return cons(2, cons(tbl, off))
+            else:
+                val_max = al_wrap((al_wrap((cap - 32)) - al_len(nm)))
+                if (val_max < 0):
+                    return cons(2, cons(tbl, off))
+                else:
+                    rv = acr_h3_qpack__qpack_decode_str(s, tail(ri), 7, True, ht, val_max)
+                    if (rv is None):
+                        return cons(
+                            (1 if al_truthy(acr_h3_qpack__str_truncated_p(s, tail(ri), 7, val_max)) else 2),
+                            cons(tbl, off)
+                        )
+                    else:
+                        t2 = acr_h3_qpack__qpack_table_insert(tbl, nm, head(rv))
+                        if (t2 is None):
+                            return cons(2, cons(tbl, off))
+                        else:
+                            return cons(0, cons(t2, tail(rv)))
+
+# Apply Insert With Literal Name (01Hxxxxx) at off; status 0=ok, 1=need-more, 2=error 513.
+# local
+def acr_h3_qpack__enc_inst_lit_name(tbl: AcrH3Qpack__QpackTable, s: str, off: int) -> tuple[int, tuple[AcrH3Qpack__QpackTable, int]]:
+    name_max = al_wrap((acr_h3_qpack__qpacktable_cap(tbl) - 32))
+    ht = acr_h3_qpack__qpacktable_huff(tbl)
+    if (name_max < 0):
+        return cons(2, cons(tbl, off))
+    else:
+        rn = acr_h3_qpack__qpack_decode_str(s, off, 5, True, ht, name_max)
+        if (rn is None):
+            return cons((1 if al_truthy(acr_h3_qpack__str_truncated_p(s, off, 5, name_max)) else 2), cons(tbl, off))
+        else:
+            val_max = al_wrap((name_max - al_len(head(rn))))
+            if (val_max < 0):
+                return cons(2, cons(tbl, off))
+            else:
+                rv = acr_h3_qpack__qpack_decode_str(s, tail(rn), 7, True, ht, val_max)
+                if (rv is None):
+                    return cons(
+                        (1 if al_truthy(acr_h3_qpack__str_truncated_p(s, tail(rn), 7, val_max)) else 2),
+                        cons(tbl, off)
+                    )
+                else:
+                    t2 = acr_h3_qpack__qpack_table_insert(tbl, head(rn), head(rv))
+                    if (t2 is None):
+                        return cons(2, cons(tbl, off))
+                    else:
+                        return cons(0, cons(t2, tail(rv)))
 
 # Apply one QPACK encoder stream instruction at off; returns (status . (tbl . next-off)) where
 # status 0 = consumed, 1 = need more bytes, 2 = QPACK_ENCODER_STREAM_ERROR (513).
 # local
 def acr_h3_qpack__enc_inst_step(tbl: AcrH3Qpack__QpackTable, s: str, off: int) -> tuple[int, tuple[AcrH3Qpack__QpackTable, int]]:
     b = al_at(s, off)
-    ht = acr_h3_qpack__qpacktable_huff(tbl)
-    cap = acr_h3_qpack__qpacktable_cap(tbl)
     if al_num_eq((b & 128), 128):
-        is_st = al_bool(al_num_eq((b & 64), 64))
-        ri = acr_h3_qpack__qpack_decode_int(s, off, 6)
-        if (ri is None):
-            return cons((1 if al_truthy(acr_h3_qpack__int_truncated_p(s, off, 6)) else 2), cons(tbl, off))
-        else:
-            rv = acr_h3_qpack__qpack_decode_str(s, tail(ri), 7, True, ht, cap)
-            if (rv is None):
-                return cons((1 if al_truthy(acr_h3_qpack__str_truncated_p(s, tail(ri), 7)) else 2), cons(tbl, off))
-            else:
-                nm = (
-                    (None if ((head(ri) < 0) or (head(ri) >= 99)) else acr_h3_qpack__qpack_static_name(head(ri)))
-                    if al_truthy(is_st)
-                    else (
-                        lambda e:
-                            (None if (e is None) else acr_h3_qpack__qpackentry_name(e))
-                    )(acr_h3_qpack__qpack_table_get_abs(tbl, al_wrap((al_wrap((acr_h3_qpack__qpacktable_insert_count(tbl) - 1)) - head(ri)))))
-                )
-                if (nm is None):
-                    return cons(2, cons(tbl, off))
-                else:
-                    t2 = acr_h3_qpack__qpack_table_insert(tbl, nm, head(rv))
-                    if (t2 is None):
-                        return cons(2, cons(tbl, off))
-                    else:
-                        return cons(0, cons(t2, tail(rv)))
+        return acr_h3_qpack__enc_inst_name_ref(tbl, s, off, al_bool(al_num_eq((b & 64), 64)))
     elif al_num_eq((b & 192), 64):
-        rn = acr_h3_qpack__qpack_decode_str(s, off, 5, True, ht, cap)
-        if (rn is None):
-            return cons((1 if al_truthy(acr_h3_qpack__str_truncated_p(s, off, 5)) else 2), cons(tbl, off))
-        else:
-            rv = acr_h3_qpack__qpack_decode_str(s, tail(rn), 7, True, ht, cap)
-            if (rv is None):
-                return cons((1 if al_truthy(acr_h3_qpack__str_truncated_p(s, tail(rn), 7)) else 2), cons(tbl, off))
-            else:
-                t2 = acr_h3_qpack__qpack_table_insert(tbl, head(rn), head(rv))
-                if (t2 is None):
-                    return cons(2, cons(tbl, off))
-                else:
-                    return cons(0, cons(t2, tail(rv)))
+        return acr_h3_qpack__enc_inst_lit_name(tbl, s, off)
     elif al_num_eq((b & 224), 32):
         rc = acr_h3_qpack__qpack_decode_int(s, off, 5)
         if (rc is None):
-            return cons((1 if al_truthy(acr_h3_qpack__int_truncated_p(s, off, 5)) else 2), cons(tbl, off))
+            return cons(
+                (
+                    1
+                    if al_truthy(acr_h3_qpack__int_truncated_bounded_p(s, off, 5, acr_h3_qpack__qpacktable_max_cap(tbl)))
+                    else 2
+                ),
+                cons(tbl, off)
+            )
         else:
             t2 = acr_h3_qpack__qpack_table_set_cap(tbl, head(rc))
             if (t2 is None):
@@ -895,7 +1044,14 @@ def acr_h3_qpack__enc_inst_step(tbl: AcrH3Qpack__QpackTable, s: str, off: int) -
     else:
         rd = acr_h3_qpack__qpack_decode_int(s, off, 5)
         if (rd is None):
-            return cons((1 if al_truthy(acr_h3_qpack__int_truncated_p(s, off, 5)) else 2), cons(tbl, off))
+            return cons(
+                (
+                    1
+                    if al_truthy(acr_h3_qpack__int_truncated_bounded_p(s, off, 5, al_wrap((acr_h3_qpack__qpacktable_insert_count(tbl) - 1))))
+                    else 2
+                ),
+                cons(tbl, off)
+            )
         else:
             e = acr_h3_qpack__qpack_table_get_abs(tbl, al_wrap((al_wrap((acr_h3_qpack__qpacktable_insert_count(tbl) - 1)) - head(rd))))
             if (e is None):

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 74 fns, 6 structs | 21 effectful]
+// [Alien pure view (js) | 83 fns, 6 structs | 21 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -227,13 +227,13 @@ function acr_raft_store__decU32(s, off) {
   return (al_wrap((al_at(s, off) << 24n)) | (al_wrap((al_at(s, al_wrap((off + 1n))) << 16n)) | (al_wrap((al_at(s, al_wrap((off + 2n))) << 8n)) | al_at(s, al_wrap((off + 3n))))));
 }
 
-/** Decode a non-negative 64-bit big-endian integer (or -1 sentinel) at off. */
+/** Decode an unsigned 60-bit big-endian integer at off, returning -1 if >= 2^60. */
 // local
 /** @param {string} s @param {bigint} off @returns {bigint} */
-function acr_raft_store__decI64(s, off) {
+function acr_raft_store__decU60(s, off) {
   const hi = acr_raft_store__decU32(s, off);
   const lo = acr_raft_store__decU32(s, al_wrap((off + 4n)));
-  if (((hi === 4294967295n) && (lo === 4294967295n))) {
+  if ((hi >= 268435456n)) {
     return -1n;
   } else {
     return (al_wrap((hi << 32n)) | lo);
@@ -283,7 +283,7 @@ function acr_raft_store__encVoters(vs) {
   return (acr_raft_store__encU32(al_len(vs)) + acr_raft_store__encI64List(vs, null));
 }
 
-/** Decode count i64 voter IDs starting at off. */
+/** Decode count non-negative 60-bit voter IDs starting at off. */
 // local
 /** @param {string} s @param {bigint} off @param {bigint} end @param {bigint} rem @param {readonly bigint[]} acc @returns {([readonly bigint[], bigint] | null)} */
 function acr_raft_store__decVotersLoop(s, off, end, rem, acc) {
@@ -292,7 +292,12 @@ function acr_raft_store__decVotersLoop(s, off, end, rem, acc) {
   } else if ((al_wrap((off + 8n)) > end)) {
     return null;
   } else {
-    return acr_raft_store__decVotersLoop(s, al_wrap((off + 8n)), end, al_wrap((rem - 1n)), cons(acr_raft_store__decI64(s, off), acc));
+    const vid = acr_raft_store__decU60(s, off);
+    if ((vid < 0n)) {
+      return null;
+    } else {
+      return acr_raft_store__decVotersLoop(s, al_wrap((off + 8n)), end, al_wrap((rem - 1n)), cons(vid, acc));
+    }
   }
 }
 
@@ -341,18 +346,18 @@ function acr_raft_store__tagFromStr(s) {
   }
 }
 
-/** Decode one WalEntry at off within [off, end). */
+/** Decode one WalEntry at off within [off, end), enforcing non-negative term and index >= 1. */
 // local
 /** @param {string} s @param {bigint} off @param {bigint} end @returns {([AcrRaftStore__WalEntry, bigint] | null)} */
 function acr_raft_store__decWalEntry(s, off, end) {
   if ((al_wrap((off + 18n)) > end)) {
     return null;
   } else {
-    const tm = acr_raft_store__decI64(s, off);
-    const idx = acr_raft_store__decI64(s, al_wrap((off + 8n)));
+    const tm = acr_raft_store__decU60(s, off);
+    const idx = acr_raft_store__decU60(s, al_wrap((off + 8n)));
     const tlen = acr_raft_store__decU16(s, al_wrap((off + 16n)));
     const tEnd = al_wrap((al_wrap((off + 18n)) + tlen));
-    if ((tEnd > end)) {
+    if (((tm < 0n) || (idx < 1n) || (tEnd > end))) {
       return null;
     } else {
       const kr = acr_raft_store__decStr(s, tEnd, end);
@@ -468,11 +473,11 @@ function acr_raft_store__decMetaBody(s, off, end) {
   if ((al_wrap((off + 17n)) > end)) {
     return null;
   } else {
-    const tm = acr_raft_store__decI64(s, off);
+    const tm = acr_raft_store__decU60(s, off);
     const hv = al_at(s, al_wrap((off + 8n)));
-    const vf = acr_raft_store__decI64(s, al_wrap((off + 9n)));
+    const vf = acr_raft_store__decU60(s, al_wrap((off + 9n)));
     const vr = acr_raft_store__decVoters(s, al_wrap((off + 17n)), end);
-    if (((vr === null) || (hv > 1n))) {
+    if (((vr === null) || (tm < 0n) || (hv > 1n) || ((hv === 1n) && (vf < 0n)))) {
       return null;
     } else {
       return [tm, ((hv === 1n) ? vf : null), head(vr), tail(vr)];
@@ -716,14 +721,39 @@ class AcrRaftStore__ReplayAcc {
   }
 }
 
-/** Drop entries with index > keep-idx from log map. */
+/** Drop entries with index > keep-idx from log map in O(|m|) time for sparse/gapped logs. */
+// local
+/** @param {readonly bigint[]} ks @param {ReadonlyMap<bigint, AcrRaftStore__WalEntry>} m @param {bigint} keep @returns {ReadonlyMap<bigint, AcrRaftStore__WalEntry>} */
+function acr_raft_store__dropAfterKeys(ks, m, keep) {
+  if ((ks === null)) {
+    return m;
+  } else {
+    const k = head(ks);
+    return acr_raft_store__dropAfterKeys(tail(ks), ((k > keep) ? mapDel(m, k) : m), keep);
+  }
+}
+
+/** Drop entries in [idx, hi] from log map directly when the span is small relative to |m|. */
 // local
 /** @param {ReadonlyMap<bigint, AcrRaftStore__WalEntry>} m @param {bigint} idx @param {bigint} hi @returns {ReadonlyMap<bigint, AcrRaftStore__WalEntry>} */
-function acr_raft_store__dropAfterLoop(m, idx, hi) {
+function acr_raft_store__dropAfterDense(m, idx, hi) {
   if ((idx > hi)) {
     return m;
   } else {
-    return acr_raft_store__dropAfterLoop((m.has(idx) ? mapDel(m, idx) : m), al_wrap((idx + 1n)), hi);
+    return acr_raft_store__dropAfterDense((m.has(idx) ? mapDel(m, idx) : m), al_wrap((idx + 1n)), hi);
+  }
+}
+
+/** Drop entries with index > keep from m in O(min(hi - keep, |m|)) time. */
+// local
+/** @param {ReadonlyMap<bigint, AcrRaftStore__WalEntry>} m @param {bigint} keep @param {bigint} hi @returns {ReadonlyMap<bigint, AcrRaftStore__WalEntry>} */
+function acr_raft_store__dropAfter(m, keep, hi) {
+  if ((hi <= keep)) {
+    return m;
+  } else if ((al_wrap((hi - keep)) <= al_len(m))) {
+    return acr_raft_store__dropAfterDense(m, al_wrap((keep + 1n)), hi);
+  } else {
+    return acr_raft_store__dropAfterKeys(mapKeys(m), m, keep);
   }
 }
 
@@ -779,12 +809,16 @@ function acr_raft_store__applyWalBody(acc, body) {
       if ((!(n === 9n))) {
         return null;
       } else {
-        const keep = acr_raft_store__decI64(body, 1n);
-        const m1 = acr_raft_store__dropAfterLoop(acr_raft_store__replayaccLog(acc), al_wrap((keep + 1n)), acr_raft_store__replayaccLastIdx(acc));
-        return acr_raft_store__replayaccWithLastIdx(
-          acr_raft_store__replayaccWithLog(acc, m1),
-          ((keep < acr_raft_store__replayaccLastIdx(acc)) ? keep : acr_raft_store__replayaccLastIdx(acc))
-        );
+        const keep = acr_raft_store__decU60(body, 1n);
+        if ((keep < 0n)) {
+          return null;
+        } else {
+          const m1 = acr_raft_store__dropAfter(acr_raft_store__replayaccLog(acc), keep, acr_raft_store__replayaccLastIdx(acc));
+          return acr_raft_store__replayaccWithLastIdx(
+            acr_raft_store__replayaccWithLog(acc, m1),
+            ((keep < acr_raft_store__replayaccLastIdx(acc)) ? keep : acr_raft_store__replayaccLastIdx(acc))
+          );
+        }
       }
     } else {
       return null;
@@ -873,7 +907,7 @@ function acr_raft_store__validWalBodyP(body) {
         return (al_bool((!(er === null))) && al_bool((tail(er) === n)));
       }
     } else if ((typ === 3n)) {
-      return al_bool((n === 9n));
+      return (al_bool((n === 9n)) && al_bool((acr_raft_store__decU60(body, 1n) >= 0n)));
     } else {
       return null;
     }
@@ -997,14 +1031,99 @@ function acr_raft_store__replayWalLoop(data, off, n, prevCrc, acc) {
   }
 }
 
-/** Collect chronological WalEntry list for indices in (snap-idx, last-idx]. */
+/** Collect map keys strictly greater than snap-idx. */
+// local
+/** @param {readonly bigint[]} ks @param {bigint} snapIdx @param {readonly bigint[]} acc @returns {readonly bigint[]} */
+function acr_raft_store__postSnapKeys(ks, snapIdx, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const k = head(ks);
+    return acr_raft_store__postSnapKeys(tail(ks), snapIdx, ((k > snapIdx) ? cons(k, acc) : acc));
+  }
+}
+
+/** Reverse-append xs onto tail. */
+// local
+/** @param {readonly bigint[]} xs @param {readonly bigint[]} tail_2 @returns {readonly bigint[]} */
+function acr_raft_store__revAppendI64s(xs, tail_2) {
+  if ((xs === null)) {
+    return tail_2;
+  } else {
+    return acr_raft_store__revAppendI64s(tail(xs), cons(head(xs), tail_2));
+  }
+}
+
+/** Split list xs into two halves (a . b) for O(n log n) merge sort. */
+// local
+/** @param {readonly bigint[]} xs @param {readonly bigint[]} a @param {readonly bigint[]} b @returns {[readonly bigint[], readonly bigint[]]} */
+function acr_raft_store__splitI64s(xs, a, b) {
+  if ((xs === null)) {
+    return cons(a, b);
+  } else {
+    return acr_raft_store__splitI64s(tail(xs), b, cons(head(xs), a));
+  }
+}
+
+/** Merge two ascending i64 lists tail-recursively. */
+// local
+/** @param {readonly bigint[]} a @param {readonly bigint[]} b @param {readonly bigint[]} acc @returns {readonly bigint[]} */
+function acr_raft_store__mergeI64s(a, b, acc) {
+  if ((a === null)) {
+    return acr_raft_store__revAppendI64s(acc, b);
+  } else if ((b === null)) {
+    return acr_raft_store__revAppendI64s(acc, a);
+  } else if ((head(a) <= head(b))) {
+    return acr_raft_store__mergeI64s(tail(a), b, cons(head(a), acc));
+  } else {
+    return acr_raft_store__mergeI64s(a, tail(b), cons(head(b), acc));
+  }
+}
+
+/** Sort an i64 list in ascending order in O(n log n). */
+// local
+/** @param {readonly bigint[]} xs @returns {readonly bigint[]} */
+function acr_raft_store__sortI64s(xs) {
+  if (((xs === null) || (tail(xs) === null))) {
+    return xs;
+  } else {
+    const sp = acr_raft_store__splitI64s(xs, null, null);
+    return acr_raft_store__mergeI64s(acr_raft_store__sortI64s(head(sp)), acr_raft_store__sortI64s(tail(sp)), null);
+  }
+}
+
+/** Gather WalEntry records for sorted ascending indices ks. */
+// local
+/** @param {ReadonlyMap<bigint, AcrRaftStore__WalEntry>} m @param {readonly bigint[]} ks @param {readonly AcrRaftStore__WalEntry[]} acc @returns {readonly AcrRaftStore__WalEntry[]} */
+function acr_raft_store__collectByKeys(m, ks, acc) {
+  if ((ks === null)) {
+    return reverse(acc);
+  } else {
+    return acr_raft_store__collectByKeys(m, tail(ks), cons((m.get(head(ks)) ?? null), acc));
+  }
+}
+
+/** Collect chronological WalEntry list for dense contiguous indices in [idx, hi] without sorting. */
 // local
 /** @param {ReadonlyMap<bigint, AcrRaftStore__WalEntry>} m @param {bigint} idx @param {bigint} hi @param {readonly AcrRaftStore__WalEntry[]} acc @returns {readonly AcrRaftStore__WalEntry[]} */
-function acr_raft_store__collectPostSnap(m, idx, hi, acc) {
+function acr_raft_store__collectPostSnapDense(m, idx, hi, acc) {
   if ((idx > hi)) {
     return reverse(acc);
   } else {
-    return acr_raft_store__collectPostSnap(m, al_wrap((idx + 1n)), hi, (m.has(idx) ? cons((m.get(idx) ?? null), acc) : acc));
+    return acr_raft_store__collectPostSnapDense(m, al_wrap((idx + 1n)), hi, (m.has(idx) ? cons((m.get(idx) ?? null), acc) : acc));
+  }
+}
+
+/** Collect chronological WalEntry list for indices > snap-idx: O(n) dense fast path, O(|m| log |m|) sparse fallback. */
+// local
+/** @param {ReadonlyMap<bigint, AcrRaftStore__WalEntry>} m @param {bigint} snapIdx @param {bigint} hi @returns {readonly AcrRaftStore__WalEntry[]} */
+function acr_raft_store__collectPostSnap(m, snapIdx, hi) {
+  if (((hi <= snapIdx) || (al_len(m) === 0n))) {
+    return null;
+  } else if ((al_wrap((hi - snapIdx)) <= al_wrap((2n * al_len(m))))) {
+    return acr_raft_store__collectPostSnapDense(m, al_wrap((snapIdx + 1n)), hi, null);
+  } else {
+    return acr_raft_store__collectByKeys(m, acr_raft_store__sortI64s(acr_raft_store__postSnapKeys(mapKeys(m), snapIdx, null)), null);
   }
 }
 
@@ -1019,10 +1138,10 @@ function acr_raft_store__decodeSnapFile(blob) {
     return err("corrupted snap.bin header or crc");
   } else {
     const end = al_wrap((n - 4n));
-    const sidx = acr_raft_store__decI64(blob, 4n);
-    const stm = acr_raft_store__decI64(blob, 12n);
+    const sidx = acr_raft_store__decU60(blob, 4n);
+    const stm = acr_raft_store__decU60(blob, 12n);
     const vr = acr_raft_store__decVoters(blob, 20n, end);
-    if (((vr === null) || (al_wrap((tail(vr) + 4n)) > end))) {
+    if (((sidx < 0n) || (stm < 0n) || (vr === null) || (al_wrap((tail(vr) + 4n)) > end))) {
       return err("corrupted snap.bin voters");
     } else {
       const kcnt = acr_raft_store__decU32(blob, tail(vr));
@@ -1207,7 +1326,7 @@ function acr_raft_store__recoverWalStage(dir, sp, mp) {
           return err(e);
         }
         if (false) {
-          const es = acr_raft_store__collectPostSnap(acr_raft_store__replayaccLog(acc1), al_wrap((al_at(sp, 0n) + 1n)), acr_raft_store__replayaccLastIdx(acc1), null);
+          const es = acr_raft_store__collectPostSnap(acr_raft_store__replayaccLog(acc1), al_at(sp, 0n), acr_raft_store__replayaccLastIdx(acc1));
           return ok(
             cons(
               acr_raft_store__makeRaftrecovered(

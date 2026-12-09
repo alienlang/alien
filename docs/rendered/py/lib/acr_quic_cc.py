@@ -457,11 +457,15 @@ def acr_quic_cc__peer_retire_below(xs: list[AcrQuicCc__QPeerCid], rhi: int, kept
             return acr_quic_cc__peer_retire_below(tail(xs), rhi, cons(e, kept), rseqs)
 
 # Record a validated peer NEW_CONNECTION_ID(seq, ret, cid, tok), enforcing retire_prior_to and 8-entry cap.
+# Sequence numbers already below the prior retire_prior_to watermark are ignored (no duplicate retires).
 # Returns (updated-cs . (active-dcid . retire-seqs-to-send)).
 def acr_quic_cc__cids_on_peer_new(cs: AcrQuicCc__QCids, cur_dcid: str, seq: int, ret: int, cid: str, tok: str) -> tuple[AcrQuicCc__QCids, tuple[str, list[int]]]:
-    rhi = w.imax(acr_quic_cc__qcids_retire_hi(cs), ret)
+    old_rhi = acr_quic_cc__qcids_retire_hi(cs)
+    rhi = w.imax(old_rhi, ret)
     aseq = acr_quic_cc__qcids_active_seq(cs)
-    if (seq < rhi):
+    if (seq < old_rhi):
+        return cons(cs, cons(cur_dcid, None))
+    elif (seq < rhi):
         return cons(cs, cons(cur_dcid, (None if al_num_eq(seq, aseq) else [seq])))
     else:
         pr = acr_quic_cc__peer_retire_below(acr_quic_cc__qcids_peer(cs), rhi, None, None)

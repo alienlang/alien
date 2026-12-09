@@ -30,6 +30,11 @@ extern int64_t boot_blk_request(void *, size_t, void *, size_t, uintptr_t, uint6
 extern int64_t boot_blk_read8k(void *, size_t, void *, size_t, uintptr_t, uint64_t);
 extern int64_t boot_blk_ack_isr(void *, size_t);
 extern uint64_t boot_blk_capacity(const void *, size_t);
+extern int64_t boot_in8(int64_t port);
+extern int64_t boot_out8(int64_t port, int64_t val);
+extern int64_t boot_out16(int64_t port, int64_t val);
+extern int64_t boot_out32(int64_t port, int64_t val);
+extern int64_t boot_rdtsc(void);
 extern int alienfs_crc_selftest(void);
 extern void enter_probe(void), isr_bad(void);
 extern void (*const boot_exception_vectors[32])(void);
@@ -86,17 +91,10 @@ static unsigned active_count;
 static volatile unsigned probe_slot, probe_vector;
 static volatile unsigned probe_running;
 
-static inline void out8(uint16_t port, uint8_t byte) {
-    __asm__ volatile("outb %0,%1" :: "a"(byte), "Nd"(port));
-}
-static inline void out16(uint16_t port, uint16_t word) {
-    __asm__ volatile("outw %0,%1" :: "a"(word), "Nd"(port));
-}
-static inline uint8_t in8(uint16_t port) {
-    uint8_t v;
-    __asm__ volatile("inb %1,%0" : "=a"(v) : "Nd"(port));
-    return v;
-}
+static inline void out8(uint16_t port, uint8_t byte) { (void)boot_out8((int64_t)port, (int64_t)byte); }
+static inline void out16(uint16_t port, uint16_t word) { (void)boot_out16((int64_t)port, (int64_t)word); }
+static inline void out32(uint16_t port, uint32_t word) { (void)boot_out32((int64_t)port, (int64_t)word); }
+static inline uint8_t in8(uint16_t port) { return (uint8_t)boot_in8((int64_t)port); }
 
 static void uart_init(void) {
     out8(COM1 + 1, 0);
@@ -114,7 +112,7 @@ static void uart_write_packed(const char *s, size_t n) {
     while (n >= 4u) {
         uint32_t word;
         __builtin_memcpy(&word, s, sizeof word);
-        __asm__ volatile("outl %0,%1" :: "a"(word), "Nd"((uint16_t)COM1));
+        out32((uint16_t)COM1, word);
         s += 4; n -= 4u;
     }
     if (n >= 2u) {
@@ -731,6 +729,7 @@ static void check_boot_info(void) {
 _Noreturn void kernel_main(void) {
     char line[256];
     uart_init();
+    (void)boot_rdtsc();
     if (!os_bootstrap_flags_ok()) panic("bootstrap entry flags");
     check_boot_info();
     /* Reset persistent kernel control pages, but not idle frames or the DMA payload. */

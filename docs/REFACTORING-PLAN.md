@@ -9,11 +9,27 @@
 
 Across 241 hand-written `.aln` source files (35,341 definitions; excluding generated `src/xa_compiler_all.aln`, `src/xa_air_rt_x64_tmpl_*.aln`, and `docs/rendered/**`):
 
-| Area | Files | Median File | Files > 3k / > 5k LOC | Max File | Median Fn | Fns > 150 / > 300 LOC |
-|---|---:|---:|---:|---|---:|---:|
-| `src/` *(excl. generated)* | 41 | 4,014 LOC | 24 / 18 | `src/xa_be_a64.aln` (28,553) | 7 LOC | 125 / 75 |
-| `tools/` *(incl. render, scripts)* | 30 | 3,437 LOC | 18 / 13 | `tools/xa_lean.aln` (22,623) | 7 LOC | 89 / 24 |
-| `lib/` *(incl. `ml/`, `db/`, `web/`)* | 163 | 721 LOC | 9 / 1 | `lib/sql.aln` (5,275) | 5 LOC | 18 / 5 |
+- **`src/` *(excl. generated)*:**
+  - **Files:** 41
+  - **Median File:** 4,014 LOC
+  - **Files > 3k / > 5k LOC:** 24 / 18
+  - **Max File:** `src/xa_be_a64.aln` (28,553)
+  - **Median Fn:** 7 LOC
+  - **Fns > 150 / > 300 LOC:** 125 / 75
+- **`tools/` *(incl. render, scripts)*:**
+  - **Files:** 30
+  - **Median File:** 3,437 LOC
+  - **Files > 3k / > 5k LOC:** 18 / 13
+  - **Max File:** `tools/xa_lean.aln` (22,623)
+  - **Median Fn:** 7 LOC
+  - **Fns > 150 / > 300 LOC:** 89 / 24
+- **`lib/` *(incl. `ml/`, `db/`, `web/`)*:**
+  - **Files:** 163
+  - **Median File:** 721 LOC
+  - **Files > 3k / > 5k LOC:** 9 / 1
+  - **Max File:** `lib/sql.aln` (5,275)
+  - **Median Fn:** 5 LOC
+  - **Fns > 150 / > 300 LOC:** 18 / 5
 
 98.8% of functions are already <= 100 LOC, but 66 files exceed target caps (`src/` > 3k: 24, `tools/` > 3k: 18, `lib/` > 2k: 24) and 232 functions exceed 150 LOC. Giant files drive merge conflicts across parallel swarms, bloat agent context windows, hide dead code, and degrade `docs/rendered/` readability.
 
@@ -88,7 +104,7 @@ Enforced by `AGENTS.md` and a fast (~50 ms) pure-Alien static check (`xat-phase0
   - **Native scripts (`tools/scripts/*.aln`)**: executed via `alien-run` (where `xar-find-mod-file` probes the script's directory first), so `tools/scripts/update-bench-docs.aln` splits cleanly via sibling `(import ...)` helper modules under `tools/scripts/` without `Makefile` concatenation changes (with `xrt-fmt-check-files` covering all `tools/scripts/*.aln`).
 
 ### 3.3 Libraries (`lib/**/*.aln`) -- Module Semantics & Tier-1 Cache Reality
-- Alien's current `(module outer (export foo))` requires every exported symbol (function, `struct`, `data` constructor, `trait`, or `defmacro`) to be defined in `outer` ([`xa-mod-verify-exports`](../src/xa_comp_mac_hygiene.aln#L409), [`xae-mod-verify-exports`](../tools/eval/xa_eval_builtins.aln#L1632)) and has no transparent `re-export`. Furthermore, Tier-1 macro caching (`tools/xa_cli.aln:6840-6900`) only caches a single private-macro module whose transitive imports are **macro-free** (importing a shard that contains macros drops callers to whole-program Tier-2).
+- Alien's current `(module outer (export foo))` requires every exported symbol (function, `struct`, `data` constructor, `trait`, or `defmacro`) to be defined in `outer` ([`xa-mod-verify-exports`](../src/xa_comp_mac_hygiene.aln#L409), [`xae-mod-verify-exports`](../tools/eval/xa_eval_builtins.aln#L1650)) and has no transparent `re-export`. Furthermore, Tier-1 macro caching (`tools/xa_cli.aln:6840-6900`) only caches a single private-macro module whose transitive imports are **macro-free** (importing a shard that contains macros drops callers to whole-program Tier-2).
 - Therefore Wave R3 is explicitly split into two honest phases:
   - **R3a (No compiler changes needed)**:
     1. Split fat functions (> 150 LOC) in place into focused private helpers.
@@ -100,34 +116,88 @@ Enforced by `AGENTS.md` and a fast (~50 ms) pure-Alien static check (`xat-phase0
 ### 3.4 Complete Inventory of Direct Source-Path Callers & Benchmark Corpus
 Every direct file-path reader/compiler in `tests/`, `tools/`, and `bench/` MUST be migrated in the **same commit** as the split that touches its target file (never silently downgraded to `[SKIP]`):
 
-| Consumer | Hardcoded Targets | Required Action & Wave |
-|---|---|---|
-| `tests/tooling_harness_check.aln` (`tr-build`, `tr-derived`) | Single-line `COMPILER_MODULES`, `RENDER_MODULES`, 13 `tools/$f.aln` | **R0**: parse/stub all `*_MODULES` variables generically from `Makefile`; verify clean parallel Make 3.81 plan. |
-| `tests/air_m6_features_test.aln:654` | Single-line `COMPILER_MODULES` | **R0**: keep single-line `Makefile` format & verify test green. |
-| `tools/xa_run_tests.aln:876,944,978,1132,1662` | `tools/xa_self_test.aln` (Stage-0 lists), `src/xa_acr_compile_a64.aln`, flat `tools/` & `lib/` lists | **R0**: dynamic shard discovery in `xrt-fmt-check-files` (incl. `tools/scripts/*.aln`) + per-tool dup check + derive last compiler module dynamically; **R2**: read Stage-0 lists from `tools/selftest/xa_test_core.aln` (or assembled). |
-| `tools/scripts/render-src.aln:755,793,1401` | Hardcoded `tools/render` in create/discover/prune | **R0**: shared `rs-tool-shard-dirs` list across all 3 functions (safe pruning). |
-| `tools/scripts/sync-doc-links.aln:1460` | `tools/xa_lean.aln`, `tools/xa_opt.aln`, `tools/render/` | **R0**: classify `tools/lean/` & `tools/opt/` as `'lean`, add `--move-map` cross-file link relocation. |
-| `bench/mini_alien.{aln,c,erl,go,js,py,rs}` & `bench/SPEC.md:49` | 18 `src/xa_*.aln` & `tools/xa_*.aln` files | **Pre-R2/R4 Gate**: coordinate with `alien perf` to freeze a versioned snapshot corpus (`bench/corpus/`) atomically across all 7 languages BEFORE splitting any of the 18 benchmarked files so published benchmark workloads remain comparable. |
-| `bench/verify/run_verify.aln:2384,2450-2499` & `alien_macro_proofs.lean` | `tools/xa_xao_linker.aln`, `src/xa_comp_mod.aln`, `src/xa_air_rt_w2_sb.aln` | **R2 / R4 / R5**: update `run_verify.aln` in the same commit to read the target shard(s) or assembled file; keep `make verify` green. |
-| `tools/xa_self_test.aln:5364,7927` | `../tools/xa_xao_linker.aln`, `../tools/xa_cli.aln` | **R2**: update to read the exact shard containing `pgdecide`/`pgsafe` (assert non-skip!). |
-| [`macos_host_test.aln`](../tests/multi_target/macos_host_test.aln) & `Makefile` | `tools/eval/` and the CLI, runner, and formatter prelude shards | **R1b / R2**: point the evaluator compile at `build/xa_eval_all.aln` and keep [`mh-eval-shards`](../tests/multi_target/macos_host_test.aln#L158) in `EVAL_MODULES` order for Make-free runs. Prelude checks read the shards that define `*-sh-portable-fns`. |
-| `tests/run_air_m4b_jit_selftest.aln:678` (`Makefile:602`), `tests/run_alien_s_num_selftest.aln:245,280` (`tools/xa_run_tests.aln:1763`), `tests/multi_target/elf_stream_and_acr_android_r16_test.aln:200,216,244,249` | `tools/xa_cli.aln` (both CLI object builds at lines 244 & 249), `src/xa_ir_asm.aln` (full assembler read at lines 200 & 216) | **R2 / R4**: add `build/xa_cli_all.aln` prereq to `air-m4b-jit-selftest` in `Makefile`, wire `tools/xa_run_tests.aln:1763` to ensure `build/xa_cli_all.aln` (plus Make-free in-process assembly fallback via `lib/testkit.aln` for direct script callers), migrate **both** CLI object builds (`:244` & `:249`) in `elf_stream_and_acr_android_r16_test.aln` to `build/xa_cli_all.aln`; in R4 keep `src/xa_ir_asm.aln` as shard 1 AND update `:200,216` to concatenate all `src/xa_ir_asm*.aln` shards. |
-| `tools/xa_self_test.aln:12607` (Phase 19) | `src/xa_comp_mac.aln` (`xa-builtin-info-a`, `xa-builtin-arity-range`) | **R4**: update Phase 19 in the same commit as the `xa_comp_mac` split to read all ordered `src/xa_comp_mac*.aln` shards (or assembled `src/xa_compiler_all.aln`) and verify Phase 19 passes. |
-| `tests/ml/m12_recsys_perf_c3_test`, `m8_bug_swarm_r2_test`, `t2_tool_perf`, `tests/run_pkg_test.aln` | `recsys_serve.aln`, `tensor.aln`, `sql.aln` | **R3a**: widen `!dyn` / render / grep checks to cover all internal sub-modules of split libraries. |
-| `tests/multi_target/win64_coff_test.aln:153-154` & `tests/run_air_m5b_selftest.aln:825` | `src/xa_air_rt_pal.aln` (`rt_pal_madvise`), `src/xa_air_rt_w2_sb.aln` (AArch64 seccomp constants) | **R5**: update both callers in the same commit to read the owning shard(s) or assembled source, and run `win64_coff_test.aln` explicitly in the R5 gate. |
+- **`tests/tooling_harness_check.aln` (`tr-build`, `tr-derived`):**
+  - **Hardcoded Targets:** Single-line `COMPILER_MODULES`, `RENDER_MODULES`, 13 `tools/$f.aln`
+  - **Required Action & Wave:** **R0**: parse/stub all `*_MODULES` variables generically from `Makefile`; verify clean parallel Make 3.81 plan.
+- **`tests/air_m6_features_test.aln:654`:**
+  - **Hardcoded Targets:** Single-line `COMPILER_MODULES`
+  - **Required Action & Wave:** **R0**: keep single-line `Makefile` format & verify test green.
+- **`tools/xa_run_tests.aln:876,944,978,1132,1662`:**
+  - **Hardcoded Targets:** `tools/xa_self_test.aln` (Stage-0 lists), `src/xa_acr_compile_a64.aln`, flat `tools/` & `lib/` lists
+  - **Required Action & Wave:** **R0**: dynamic shard discovery in `xrt-fmt-check-files` (incl. `tools/scripts/*.aln`) + per-tool dup check + derive last compiler module dynamically; **R2**: read Stage-0 lists from `tools/selftest/xa_test_core.aln` (or assembled).
+- **`tools/scripts/render-src.aln:755,793,1401`:**
+  - **Hardcoded Targets:** Hardcoded `tools/render` in create/discover/prune
+  - **Required Action & Wave:** **R0**: shared `rs-tool-shard-dirs` list across all 3 functions (safe pruning).
+- **`tools/scripts/sync-doc-links.aln:1460`:**
+  - **Hardcoded Targets:** `tools/xa_lean.aln`, `tools/xa_opt.aln`, `tools/render/`
+  - **Required Action & Wave:** **R0**: classify `tools/lean/` & `tools/opt/` as `'lean`, add `--move-map` cross-file link relocation.
+- **`bench/mini_alien.{aln,c,erl,go,js,py,rs}` & `bench/SPEC.md:49`:**
+  - **Hardcoded Targets:** 18 `src/xa_*.aln` & `tools/xa_*.aln` files
+  - **Required Action & Wave:** **Pre-R2/R4 Gate**: coordinate with `alien perf` to freeze a versioned snapshot corpus (`bench/corpus/`) atomically across all 7 languages BEFORE splitting any of the 18 benchmarked files so published benchmark workloads remain comparable.
+- **`bench/verify/run_verify.aln:2384,2450-2499` & `alien_macro_proofs.lean`:**
+  - **Hardcoded Targets:** `tools/xa_xao_linker.aln`, `src/xa_comp_mod.aln`, `src/xa_air_rt_w2_sb.aln`
+  - **Required Action & Wave:** **R2 / R4 / R5**: update `run_verify.aln` in the same commit to read the target shard(s) or assembled file; keep `make verify` green.
+- **`tools/xa_self_test.aln:5364,7927`:**
+  - **Hardcoded Targets:** `../tools/xa_xao_linker.aln`, `../tools/xa_cli.aln`
+  - **Required Action & Wave:** **R2**: update to read the exact shard containing `pgdecide`/`pgsafe` (assert non-skip!).
+- **[`macos_host_test.aln`](../tests/multi_target/macos_host_test.aln) & `Makefile`:**
+  - **Hardcoded Targets:** `tools/eval/` and the CLI, runner, and formatter prelude shards
+  - **Required Action & Wave:** **R1b / R2**: point the evaluator compile at `build/xa_eval_all.aln` and keep [`mh-eval-shards`](../tests/multi_target/macos_host_test.aln#L158) in `EVAL_MODULES` order for Make-free runs. Prelude checks read the shards that define `*-sh-portable-fns`.
+- **`tests/run_air_m4b_jit_selftest.aln:678` (`Makefile:602`), `tests/run_alien_s_num_selftest.aln:245,280` (`tools/xa_run_tests.aln:1763`), `tests/multi_target/elf_stream_and_acr_android_r16_test.aln:200,216,244,249`:**
+  - **Hardcoded Targets:** `tools/xa_cli.aln` (both CLI object builds at lines 244 & 249), `src/xa_ir_asm.aln` (full assembler read at lines 200 & 216)
+  - **Required Action & Wave:** **R2 / R4**: add `build/xa_cli_all.aln` prereq to `air-m4b-jit-selftest` in `Makefile`, wire `tools/xa_run_tests.aln:1763` to ensure `build/xa_cli_all.aln` (plus Make-free in-process assembly fallback via `lib/testkit.aln` for direct script callers), migrate **both** CLI object builds (`:244` & `:249`) in `elf_stream_and_acr_android_r16_test.aln` to `build/xa_cli_all.aln`; in R4 keep `src/xa_ir_asm.aln` as shard 1 AND update `:200,216` to concatenate all `src/xa_ir_asm*.aln` shards.
+- **`tools/xa_self_test.aln:12607` (Phase 19):**
+  - **Hardcoded Targets:** `src/xa_comp_mac.aln` (`xa-builtin-info-a`, `xa-builtin-arity-range`)
+  - **Required Action & Wave:** **R4**: update Phase 19 in the same commit as the `xa_comp_mac` split to read all ordered `src/xa_comp_mac*.aln` shards (or assembled `src/xa_compiler_all.aln`) and verify Phase 19 passes.
+- **`tests/ml/m12_recsys_perf_c3_test`, `m8_bug_swarm_r2_test`, `t2_tool_perf`, `tests/run_pkg_test.aln`:**
+  - **Hardcoded Targets:** `recsys_serve.aln`, `tensor.aln`, `sql.aln`
+  - **Required Action & Wave:** **R3a**: widen `!dyn` / render / grep checks to cover all internal sub-modules of split libraries.
+- **`tests/multi_target/win64_coff_test.aln:153-154` & `tests/run_air_m5b_selftest.aln:825`:**
+  - **Hardcoded Targets:** `src/xa_air_rt_pal.aln` (`rt_pal_madvise`), `src/xa_air_rt_w2_sb.aln` (AArch64 seccomp constants)
+  - **Required Action & Wave:** **R5**: update both callers in the same commit to read the owning shard(s) or assembled source, and run `win64_coff_test.aln` explicitly in the R5 gate.
 
 ## 4. Phased Execution Schedule (Pilot-First, Lowest to Highest Contention)
 
-| Wave | Scope | Files | Primary Active Peer Overlap | Exit Gate |
-|---|---|---|---|---|
-| **R0** | **Guardrails, Linter & Multi-Shard Infra** (0 file moves) | `AGENTS.md`, `docs/REFACTORING-PLAN.md`, `tools/size_ratchet.sexp`, `tools/xa_self_test.aln`, `tools/xa_run_tests.aln`, `tools/scripts/{render-src,sync-doc-links,split-file}.aln`, `tests/tooling_harness_check.aln` | Low (0 file moves; +100/+10 transition grace protects active PRs) | Phase 0 size-lint + modlist-sync + negative unit tests PASS; `tooling_harness_check` PASS |
-| **R1a** | **Single-Tool End-to-End Pilot** | `tools/xa_opt.aln` (12.7k -> contiguous slices `tools/opt/xa_opt_*.aln` + thin driver, with manifest-backed re-key of its existing >150 LOC fns) | Minimal (not in `mini_alien`, not in `run_verify`, not in `macos_host_test`) | Proves entire sharding pipeline: Make 3.81, `compile-native-tool` cache key, `alien-fmt`, `render-src`, `sync-doc-links --move-map`, `tooling_harness_check`, 0-byte ELF diff. While `alien types` finishes Wave-T11 on `tools/xa_opt.aln`, `tools/xa_air_eval.aln` (from R1b) may run as the R1a pilot instead, with the same exit gate |
-| **R1b** | **Remaining Low-Contention Tools** | `tools/xa_air_eval.aln` (10.8k -> `tools/air_eval/`, split `xaire-exec-inst` & `xaire-run-all-self-tests`), `tools/xa_fmt.aln` (9.0k -> `tools/fmt/`), `tools/xa_run.aln` (3.5k -> `tools/run/`), `tools/render/xa_render_*.aln` (6 shards > 3k), `tools/scripts/update-bench-docs.aln` (6.0k -> sibling `(import ...)` modules under `tools/scripts/`), plus `tools/xa_lean.aln` (22.6k -> `tools/lean/`) & `tools/xa_verify.aln` (18.2k -> `tools/verify/`) once `alien types` clears Wave-T11 | `alien types` (`xa_lean`, `xa_verify`), `Alien CI failures` | Every R1 tool/script shard <= 3,000 LOC; `macos_host_test`, `make test`, `make verify` green |
-| **R2** | **High-Traffic Tools + Direct-Caller Migrations** *(after `bench/corpus/` freeze with `alien perf`)* | `tools/xa_xao_linker.aln` (11.9k -> `tools/link/`), `tools/xa_eval_ext.aln` (20.5k -> `tools/eval/`), `tools/xa_self_test.aln` (15.2k -> `tools/selftest/`), `tools/xa_ir_verify.aln` (15.0k -> `tools/ir_verify/`, split 4.3k `xav-air-negative-tests`), `tools/xa_cli.aln` (9.5k -> `tools/alien_cli/`) | `alien bugs`, `alien perf`, `Alien CI failures`, `alien compiler` | All `tools/` shards <= 3,000 LOC; zero skipped source-extraction tests; `make verify`, `air-m4b-jit-selftest`, `run_alien_s_num_selftest`, `elf_stream_and_acr_android_r16_test` & `test-mt` green |
-| **R3a** | **`lib/` Fat Dispatchers & Macro-Free Helper Splits** | Fat fns in `gpu_verify`, `exec_rt`, `autograd`, `fuse_rt`, `tensor`; macro-free internal helper sub-modules for over-2k `lib/`, `lib/acr_*`, `lib/ml/` where clean without breaking nominal exports or Tier-1 cache | `alien bugs` (`lib/`), `alien acr` (`lib/acr_*`), `alien ml`/`recsys`/`gpu` (`lib/ml`) | 100% public import compat, Tier-1 `mod_*.aln` hits verified, `--no-macro-cache` parity, `run_pkg_test` + ACR + ML green |
-| **R3b** | **Remaining > 2k `lib/` Modules** | `sql.aln`, `acr_tls.aln`, etc. remaining > 2,000 LOC after R3a | `alien types`, `alien compiler` | Module-internal `(include ...)` / `(re-export ...)` RFC approved + implemented, remaining >2k `lib/` modules split <= 2,000 LOC, and their `tools/size_ratchet.sexp` file ceilings removed |
-| **R4** | **Compiler Frontend & AIR Core (`src/`)** | `xa_comp_mod` (16.0k), `xa_air_lower` (15.2k), `xa_comp_types` (12.7k), `xa_comp_mac` (12.4k), `xa_air_opt` (10.4k), `xa_air_ra` (9.1k), `xa_air` (8.8k), `xa_comp_o2` (8.7k), `xa_comp_traits` (5.8k), `xa_ir_asm` (5.2k, keep `xa_ir_asm.aln` as shard 1), `xa_comp_caps` (4.6k) | `alien types`, `alien perf`, `alien bugs` | Stage-2 == Stage-3, clean+warm `make compiler-fast`, Darwin Mach-O check, `make verify`, Phase 19 + `elf_stream_and_acr_android_r16_test`, all R4 shards <= 3,000 LOC |
-| **R5** | **Compiler Backends, Runtime & ACR (`src/`)** | `xa_be_a64` (28.6k), `xa_be_x64` (22.6k), `xa_be_wasm` (4.0k), `xa_air_rt` (8.1k), `xa_air_rt_w1_data` (13.0k -> Groups A-G + same-shard `def-` helpers + exported shard-aggregator `def`s), `xa_air_rt_w2_par` (8.0k), `xa_air_rt_w1_sys` (7.4k), `xa_air_rt_pal` (4.8k), `xa_air_rt_w2_sb` (3.6k), `xa_air_rt_w1_num` (3.3k), `xa_acr_reactor` (6.7k), `xa_acr_runtime` (5.5k), `xa_acr_dirty_io` (3.4k) | `alien perf`, `alien acr`, `alien bugs`, `alien touch` | Stage-2 == Stage-3, `make compiler-fast`, `make templates-check`, `make verify`, `win64_coff_test`, `run_air_m5b_selftest`, ACR 439/439; all `src/` & `tools/` file ceilings and transition grace removed (remaining `lib/` ceilings close with R3b) |
+- **R0:**
+  - **Scope:** **Guardrails, Linter & Multi-Shard Infra** (0 file moves)
+  - **Files:** `AGENTS.md`, `docs/REFACTORING-PLAN.md`, `tools/size_ratchet.sexp`, `tools/xa_self_test.aln`, `tools/xa_run_tests.aln`, `tools/scripts/{render-src,sync-doc-links,split-file}.aln`, `tests/tooling_harness_check.aln`
+  - **Primary Active Peer Overlap:** Low (0 file moves; +100/+10 transition grace protects active PRs)
+  - **Exit Gate:** Phase 0 size-lint + modlist-sync + negative unit tests PASS; `tooling_harness_check` PASS
+- **R1a:**
+  - **Scope:** **Single-Tool End-to-End Pilot**
+  - **Files:** `tools/xa_opt.aln` (12.7k -> contiguous slices `tools/opt/xa_opt_*.aln` + thin driver, with manifest-backed re-key of its existing >150 LOC fns)
+  - **Primary Active Peer Overlap:** Minimal (not in `mini_alien`, not in `run_verify`, not in `macos_host_test`)
+  - **Exit Gate:** Proves entire sharding pipeline: Make 3.81, `compile-native-tool` cache key, `alien-fmt`, `render-src`, `sync-doc-links --move-map`, `tooling_harness_check`, 0-byte ELF diff. While `alien types` finishes Wave-T11 on `tools/xa_opt.aln`, `tools/xa_air_eval.aln` (from R1b) may run as the R1a pilot instead, with the same exit gate
+- **R1b:**
+  - **Scope:** **Remaining Low-Contention Tools**
+  - **Files:** `tools/xa_air_eval.aln` (10.8k -> `tools/air_eval/`, split `xaire-exec-inst` & `xaire-run-all-self-tests`), `tools/xa_fmt.aln` (9.0k -> `tools/fmt/`), `tools/xa_run.aln` (3.5k -> `tools/run/`), `tools/render/xa_render_*.aln` (6 shards > 3k), `tools/scripts/update-bench-docs.aln` (6.0k -> sibling `(import ...)` modules under `tools/scripts/`), plus `tools/xa_lean.aln` (22.6k -> `tools/lean/`) & `tools/xa_verify.aln` (18.2k -> `tools/verify/`) once `alien types` clears Wave-T11
+  - **Primary Active Peer Overlap:** `alien types` (`xa_lean`, `xa_verify`), `Alien CI failures`
+  - **Exit Gate:** Every R1 tool/script shard <= 3,000 LOC; `macos_host_test`, `make test`, `make verify` green
+- **R2:**
+  - **Scope:** **High-Traffic Tools + Direct-Caller Migrations** *(after `bench/corpus/` freeze with `alien perf`)*
+  - **Files:** `tools/xa_xao_linker.aln` (11.9k -> `tools/link/`), `tools/xa_eval_ext.aln` (20.5k -> `tools/eval/`), `tools/xa_self_test.aln` (15.2k -> `tools/selftest/`), `tools/xa_ir_verify.aln` (15.0k -> `tools/ir_verify/`, split 4.3k `xav-air-negative-tests`), `tools/xa_cli.aln` (9.5k -> `tools/alien_cli/`)
+  - **Primary Active Peer Overlap:** `alien bugs`, `alien perf`, `Alien CI failures`, `alien compiler`
+  - **Exit Gate:** All `tools/` shards <= 3,000 LOC; zero skipped source-extraction tests; `make verify`, `air-m4b-jit-selftest`, `run_alien_s_num_selftest`, `elf_stream_and_acr_android_r16_test` & `test-mt` green
+- **R3a:**
+  - **Scope:** **`lib/` Fat Dispatchers & Macro-Free Helper Splits**
+  - **Files:** Fat fns in `gpu_verify`, `exec_rt`, `autograd`, `fuse_rt`, `tensor`; macro-free internal helper sub-modules for over-2k `lib/`, `lib/acr_*`, `lib/ml/` where clean without breaking nominal exports or Tier-1 cache
+  - **Primary Active Peer Overlap:** `alien bugs` (`lib/`), `alien acr` (`lib/acr_*`), `alien ml`/`recsys`/`gpu` (`lib/ml`)
+  - **Exit Gate:** 100% public import compat, Tier-1 `mod_*.aln` hits verified, `--no-macro-cache` parity, `run_pkg_test` + ACR + ML green
+- **R3b:**
+  - **Scope:** **Remaining > 2k `lib/` Modules**
+  - **Files:** `sql.aln`, `acr_tls.aln`, etc. remaining > 2,000 LOC after R3a
+  - **Primary Active Peer Overlap:** `alien types`, `alien compiler`
+  - **Exit Gate:** Module-internal `(include ...)` / `(re-export ...)` RFC approved + implemented, remaining >2k `lib/` modules split <= 2,000 LOC, and their `tools/size_ratchet.sexp` file ceilings removed
+- **R4:**
+  - **Scope:** **Compiler Frontend & AIR Core (`src/`)**
+  - **Files:** `xa_comp_mod` (16.0k), `xa_air_lower` (15.2k), `xa_comp_types` (12.7k), `xa_comp_mac` (12.4k), `xa_air_opt` (10.4k), `xa_air_ra` (9.1k), `xa_air` (8.8k), `xa_comp_o2` (8.7k), `xa_comp_traits` (5.8k), `xa_ir_asm` (5.2k, keep `xa_ir_asm.aln` as shard 1), `xa_comp_caps` (4.6k)
+  - **Primary Active Peer Overlap:** `alien types`, `alien perf`, `alien bugs`
+  - **Exit Gate:** Stage-2 == Stage-3, clean+warm `make compiler-fast`, Darwin Mach-O check, `make verify`, Phase 19 + `elf_stream_and_acr_android_r16_test`, all R4 shards <= 3,000 LOC
+- **R5:**
+  - **Scope:** **Compiler Backends, Runtime & ACR (`src/`)**
+  - **Files:** `xa_be_a64` (28.6k), `xa_be_x64` (22.6k), `xa_be_wasm` (4.0k), `xa_air_rt` (8.1k), `xa_air_rt_w1_data` (13.0k -> Groups A-G + same-shard `def-` helpers + exported shard-aggregator `def`s), `xa_air_rt_w2_par` (8.0k), `xa_air_rt_w1_sys` (7.4k), `xa_air_rt_pal` (4.8k), `xa_air_rt_w2_sb` (3.6k), `xa_air_rt_w1_num` (3.3k), `xa_acr_reactor` (6.7k), `xa_acr_runtime` (5.5k), `xa_acr_dirty_io` (3.4k)
+  - **Primary Active Peer Overlap:** `alien perf`, `alien acr`, `alien bugs`, `alien touch`
+  - **Exit Gate:** Stage-2 == Stage-3, `make compiler-fast`, `make templates-check`, `make verify`, `win64_coff_test`, `run_air_m5b_selftest`, ACR 439/439; all `src/` & `tools/` file ceilings and transition grace removed (remaining `lib/` ceilings close with R3b)
 
 ## 5. Peer Agent Coordination & Deterministic Rebase Protocol
 

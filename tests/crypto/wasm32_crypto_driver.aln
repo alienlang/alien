@@ -3,12 +3,10 @@
 (import result :as r)
 (import crypto :as c)
 (import crypto_sha3 :as h)
-(import crypto_scram :as scram)
 (import crypto_aes_ct :as aes)
 (import crypto_p256 :as p)
 (import crypto_mlkem :as kem)
 (import crypto_mldsa :as dsa)
-(import crypto_slhdsa :as slh)
 (import crypto_hpke :as hp)
 (import asn1 :as der)
 (import x509 :as x)
@@ -77,15 +75,6 @@
     (require (equal (h/x4-out four 0 200) (h/shake256 msg 200)) "SHAKE256 lane 0")
     (row "keccak" (list (h/sha3-256 msg) single four (bytes-keccak-f1600-4x states)))))
 
-;; SCRAM verifies both the password-derived client proof and the server's final message.
-(def- scram-row () -> (pair str str)
-  (let* ((proof (ok (scram/scram-client-proof "pencil" "salt" 64 "transcript")))
-         (final (ok (scram/scram-verify-and-sign "pencil" "salt" 64 "transcript" (car proof)))))
-    (require (ok (scram/scram-verify-server-final final (cdr proof))) "SCRAM final")
-    (let ((wrong (cat "v=" (if (= (byte final 2) 65) "B" "A") (sub final 3 (len final)))))
-      (require (rejected (scram/scram-verify-server-final wrong (cdr proof))) "SCRAM reject wrong signature"))
-    (row "scram" (list (car proof) final))))
-
 ;; Compare native accelerated AEAD with the portable and library paths, including rejected AAD.
 (def- aead-row ((key str) (msg str)) -> (pair str str)
   (let* ((k16 (sub key 0 16)) (nonce (sub key 16 28)) (aad "odd-length AAD!")
@@ -141,16 +130,6 @@
     (require (and (dsa/mldsa-verify 65 pk msg "context" sig)
                   (not (dsa/mldsa-verify 65 pk msg "wrong" sig))) "ML-DSA verify")
     (row "ml-dsa-65" (list pk sk sig))))
-
-;; Exercise the SHA2-128s keygen, signer and verifier without entropy imports.
-(def- slh-row ((seed str) (other str) (msg str)) -> (pair str str)
-  (let* ((r16 (sub other 0 16)) (keys (ok (slh/slh-sha2-128s-keygen (sub seed 0 16) r16 (sub seed 16 32))))
-         (pk (slh/slhkeys-pk keys)) (sk (slh/slhkeys-sk keys))
-         (sig (ok (slh/slh-sha2-128s-sign msg "context" sk r16))))
-    (require (and (= (len pk) 32) (= (len sk) 64) (= (len sig) 7856)) "SLH-DSA output sizes")
-    (require (and (slh/slh-sha2-128s-verify msg sig "context" pk)
-                  (not (slh/slh-sha2-128s-verify msg (tamper sig) "context" pk))) "SLH-DSA verify")
-    (row "slh-dsa-sha2-128s" (list pk sk sig))))
 
 ;; Run HPKE Base mode over either the classical or the X-Wing KEM.
 (def- hpke-row ((id i64) (seed str) (other str) (msg str)) -> (pair str str)
@@ -232,6 +211,34 @@
     (require (rejected (a/age-decrypt-x25519 (a/ageidentity-identity-str id) (sub ct 0 (- (len ct) 1)))) "age truncated payload")
     (row "age" (list ct))))
 
+;; Exercise arbitrary-length IV AES-128/256-GCM (NIST SP 800-38D Section 7.1), RFC 7693 BLAKE2b, and legacy SHA-1 / HMAC-SHA1.
+(def- aead-iv-row ((key str) (msg str)) -> (pair str str)
+  (let* ((k16 (sub key 0 16)) (iv8 (sub key 16 24)) (iv24 (cat (sub key 0 16) iv8)) (aad "odd-length AAD!")
+         (c1 (bytes-aes128-gcm-seal-iv k16 iv8 aad msg))
+         (c2 (bytes-aes256-gcm-seal-iv key iv24 aad msg)))
+    (require (and (equal msg (bytes-aes128-gcm-open-iv k16 iv8 aad c1))
+                  (equal msg (bytes-aes256-gcm-open-iv key iv24 aad c2))) "AEAD-IV open")
+    (require (and (null (bytes-aes128-gcm-open-iv k16 iv8 "bad" c1))
+                  (null (bytes-aes256-gcm-open-iv key iv24 aad (tamper c2)))) "AEAD-IV reject")
+    (row "aead-iv" (list c1 c2))))
+
+;; Verify RFC 7693 BLAKE2b (unkeyed, keyed, and full salt/personal parameter block).
+(def- blake2b-row ((key str) (msg str)) -> (pair str str)
+  (let* ((d1 (bytes-blake2b msg 64 ""))
+         (d2 (bytes-blake2b msg 32 key))
+         (d3 (bytes-blake2b-param msg 48 key (sub key 0 16) (sub key 16 32))))
+    (require (and (= (len d1) 64) (= (len d2) 32) (= (len d3) 48)
+                  (equal d2 (bytes-blake2b-param msg 32 key "" ""))) "BLAKE2b parity")
+    (row "blake2b" (list d1 d2 d3))))
+
+;; Verify FIPS 180-4 SHA-1 and RFC 2104 HMAC-SHA1 compatibility builtins across native and Wasm targets.
+(def- sha1-row ((key str) (msg str)) -> (pair str str)
+  (let* ((d1 (bytes-sha1 msg))
+         (h1 (bytes-hmac-sha1 key msg))
+         (h2 (bytes-hmac-sha1 (cat key key key) msg)))
+    (require (and (= (len d1) 20) (= (len h1) 20) (= (len h2) 20)) "SHA-1 lengths")
+    (row "sha1" (list d1 h1 h2))))
+
 ;; Run the ordered, target-independent transcript using public test keys only.
 (def- crypto-rows () -> (list (pair str str))
   (let ((seed (c/sha256 "first test key")) (other (c/sha256 "second test key")) (msg (bytes-up-to 129)))
@@ -244,8 +251,9 @@
                                    (ok (c/hkdf-sha256 "salt" seed "info" 73))
                                    (ok (c/hkdf-sha512 "salt" seed "info" 73))
                                    (ok (c/pbkdf2-hmac-sha256 seed "salt" 64 48))))
-              (scram-row) (aead-row seed msg) (curve25519-row seed other msg) (p256-row seed msg)
-              (kem-row seed other) (dsa-row seed msg) (slh-row seed other msg)
+              (aead-row seed msg) (aead-iv-row seed msg) (blake2b-row seed msg) (sha1-row seed msg)
+              (curve25519-row seed other msg) (p256-row seed msg)
+              (kem-row seed other) (dsa-row seed msg)
               (hpke-row 32 seed other msg) (hpke-row 25722 seed other msg)
               (cert-row seed) (jwt-row seed) (noise-row seed other) (age-row seed other msg))))))
 
@@ -268,13 +276,14 @@
     ("sha2" . "f09e1314818f09abdb04d7ebeda3773cdfde08c9fe693e8f1f1cf5668264e144")
     ("keccak" . "c28950ce16fd48f71d3ae1091b589188db844bfcfea5ae2ecde09f65d609f024")
     ("mac-kdf" . "dcb8cedace540efc1a5e5242930ec323282d97e2ef4c295258610e3635600a73")
-    ("scram" . "520bfb9242cf27b6bc4fe6b77cdd924cd6a0e051901257364b5b335b88001885")
     ("aead" . "030b2b079bcaed491e748ecc3723c1d3127e8592a88d2df864c0a40ef993b715")
+    ("aead-iv" . "1c53ee618e3457f1b17d094f9b3cdb4b4be927511a8562c88c653a253e53b605")
+    ("blake2b" . "e7374775ee00ffb5e659b996a041fe8ca86dc96bc2de928dd92429fe3f64e771")
+    ("sha1" . "1ffd8f1554b9f613ceae0e0dc76846363b06989ec18e6790256bb3eadf0155f6")
     ("curve25519" . "c7b7763fbc45a0fbc398c855fdcde413a8d9148e633b7812e017329c4683dbc8")
     ("p256" . "adfdb9c60a52aecca6a0878b73e2b403bbe062f3dbd3df08b8cb1e452767ace3")
     ("ml-kem-768" . "168ecda86185b87d761ac42df7ff5988642aceffc2603ddf07e9d4e9db3bb204")
     ("ml-dsa-65" . "6d610fb128e9dc0d56c3f215725a1d9b6f8610e0bed5e6d5f04d1f4a36895d9f")
-    ("slh-dsa-sha2-128s" . "53f2b0ecc18815cb116a33eba34b190faa2025172067e20545562a9e1e36647a")
     ("hpke-x25519" . "7df0d01ec7627afc44b89134e0adf76383b3cf8c85219ab0306bfeb2166937d6")
     ("hpke-xwing" . "c96c59e29930179c8e155721cd7cff4c2f766186edcb822ceb3f6939b8561a3d")
     ("der-x509" . "4f187d96c160c602fb854f1e5a064f13b944446d359cbd8f1a722fd38ee6badd")

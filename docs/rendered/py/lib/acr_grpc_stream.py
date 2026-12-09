@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 108 fns, 20 structs | 67 effectful]
+# [Alien pure view (python) | 118 fns, 21 structs | 70 effectful]
 # effects: spawn=4
 from __future__ import annotations
 from dataclasses import dataclass
@@ -45,7 +45,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_grpc_stream
 
-# export: grpctlslink, make-grpctlslink, grpctlslink-transport, grpctlslink-ctl, grpctlslink-cipher, grpctlslink-alpn, grpctlslink-peer-cert, grpcstreamresponse, make-grpcstreamresponse, grpcstreamresponse-status, grpcstreamresponse-message, grpcstreamresponse-messages, grpcstreamresponse-headers, grpcstreamresponse-trailers, grpcrecvitem, grpcrecvmsg, grpcrecveof, grpcrecverr, grpcfeedres, make-grpcfeedres, grpcfeedres-buf, grpcfeedres-msgs, grpcfeedres-err, grpc-feed-frames, grpc-msgs-bytes, msgqueue, make-msgqueue, msgqueue-front, msgqueue-back, msgqueue-count, msgqueue-bytes, mq-empty, mq-empty-p, mq-push-one, mq-push-list, mq-pop, mq-peek, mq-to-list, mq-pressure-bytes, mq-max-queued-msgs, grpc-tls-link, grpc-h2-tls-transport, grpc-h2-start-tls, grpc-h2-connect-tls, grpc-h2-tls-rekey, grpc-status-name-impl, grpc-code-impl, gs-decode-frame-impl, gs-write-loop-impl, tls-opts-ok-impl, gs-hs-ms-impl, grpcresponse, make-grpcresponse, grpcresponse-status, grpcresponse-message, grpcresponse-payload, grpcresponse-headers, grpcresponse-trailers, grpcclient, make-grpcclient, grpcclient-h2, grpcclient-transport, grpcclient-ctl, grpcclient-authority, grpcclient-cipher, grpcclient-alpn, grpcclient-peer-cert, grpc-connect-impl, grpc-connect-tls-impl, grpc-call-raw-impl, grpc-call-stream-impl, grpc-call-impl, grpc-rekey-impl, grpc-close-impl, grpcstreamconn, grpcstreamconn-transport, grpcstreamconn-ctl, grpcstreamconn-authority, grpcstreamconn-cipher, grpcstreamconn-alpn, grpcstreamconn-peer-cert, grpcclientstream, grpcclientstream-sid, grpc-stream-connect, grpc-stream-connect-opts, grpc-stream-connect-tls, grpc-stream-connect-tls-opts, grpc-open-bidi, grpc-open-client-stream, grpc-client-send, grpc-client-close-send, grpc-client-recv, grpc-client-recv-timeout, grpc-client-cancel, grpc-client-finish, grpc-stream-rekey, grpc-stream-close, gsmgrmsg, gsmgraccept, gsmgracceptordone, gsmgrstop, gspoolmsg, gshsdone, gsacceptack, gsacceptacked, gsmgrreply, gsmgrstopped, gs-tcp-accept-loop, gs-tls-accept-loop
+# export: grpctlslink, make-grpctlslink, grpctlslink-transport, grpctlslink-ctl, grpctlslink-cipher, grpctlslink-alpn, grpctlslink-peer-cert, grpcstreamresponse, make-grpcstreamresponse, grpcstreamresponse-status, grpcstreamresponse-message, grpcstreamresponse-messages, grpcstreamresponse-headers, grpcstreamresponse-trailers, grpcrecvitem, grpcrecvmsg, grpcrecveof, grpcrecverr, grpcfeedres, grpcfeedres-buf, grpcfeedres-msgs, grpcfeedres-err, grpcinput, grpc-input-empty, grpc-input-pending-p, grpc-feed-frames, grpc-msgs-bytes, msgqueue, make-msgqueue, msgqueue-front, msgqueue-back, msgqueue-count, msgqueue-bytes, mq-empty, mq-empty-p, mq-push-one, mq-push-list, mq-pop, mq-peek, mq-to-list, mq-pressure-bytes, mq-max-queued-msgs, grpc-max-conn-buf, grpc-in-buffered, grpc-buf-sub, grpc-tls-link, grpc-h2-tls-transport, grpc-h2-start-tls, grpc-h2-connect-tls, grpc-h2-tls-rekey, grpc-status-name-impl, grpc-code-impl, gs-decode-frame-impl, gs-write-loop-impl, tls-opts-ok-impl, gs-hs-ms-impl, grpcresponse, make-grpcresponse, grpcresponse-status, grpcresponse-message, grpcresponse-payload, grpcresponse-headers, grpcresponse-trailers, grpcclient, make-grpcclient, grpcclient-h2, grpcclient-transport, grpcclient-ctl, grpcclient-authority, grpcclient-cipher, grpcclient-alpn, grpcclient-peer-cert, grpc-connect-impl, grpc-connect-tls-impl, grpc-call-raw-impl, grpc-call-stream-impl, grpc-call-impl, grpc-rekey-impl, grpc-close-impl, grpcstreamconn, grpcstreamconn-transport, grpcstreamconn-ctl, grpcstreamconn-authority, grpcstreamconn-cipher, grpcstreamconn-alpn, grpcstreamconn-peer-cert, grpcclientstream, grpcclientstream-sid, grpc-stream-connect, grpc-stream-connect-opts, grpc-stream-connect-tls, grpc-stream-connect-tls-opts, grpc-open-bidi, grpc-open-client-stream, grpc-client-send, grpc-client-close-send, grpc-client-recv, grpc-client-recv-timeout, grpc-client-cancel, grpc-client-finish, grpc-stream-rekey, grpc-stream-close, gsmgrmsg, gsmgraccept, gsmgracceptordone, gsmgrstop, gspoolmsg, gshsdone, gsacceptack, gsacceptacked, gsmgrreply, gsmgrstopped, gs-tcp-accept-loop, gs-tls-accept-loop
 
 import acr_net as net
 
@@ -230,10 +230,20 @@ class AcrGrpcStream__GrpcRecvErr:
 
 AcrGrpcStream__GrpcRecvItem = AcrGrpcStream__GrpcRecvMsg | AcrGrpcStream__GrpcRecvEof | AcrGrpcStream__GrpcRecvErr
 
+# Unfinished gRPC message. The prefix is at most four bytes; payload fragments are compacted in batches.
+@dataclass(frozen=True)
+class AcrGrpcStream__GrpcInput:
+    prefix: str
+    size: int
+    buffered: int
+    blocks: list[str]
+    tail: list[str]
+    tail_bytes: int
+
 # Result of feeding one DATA chunk into an incremental 5-byte gRPC frame decoder.
 @dataclass(frozen=True)
 class AcrGrpcStream__GrpcFeedRes:
-    buf: str
+    buf: AcrGrpcStream__GrpcInput
     msgs: list[str]
     err: tuple[int, str] | None
 
@@ -338,49 +348,115 @@ def acr_grpc_stream__mq_pressure_bytes(q: AcrGrpcStream__MsgQueue) -> int:
 def acr_grpc_stream__mq_max_queued_msgs() -> int:
     return 4096
 
-# Extract complete uncompressed gRPC frames from buf starting at off, enforcing max-recv.
-# local
-def acr_grpc_stream__feed_loop(buf: str, off: int, n: int, max_recv: int, acc: list[str]) -> AcrGrpcStream__GrpcFeedRes:
-    if (al_wrap((n - off)) < 5):
-        return acr_grpc_stream__make_grpcfeedres(
-            (buf if al_num_eq(off, 0) else al_sub(buf, off, n)),
-            reverse(acc),
-            None
-        )
+# Per-connection buffered request-body byte cap across all open server streams (16 MiB, matching acr_h2).
+def acr_grpc_stream__grpc_max_conn_buf() -> int:
+    return 16777216
+
+# Total unread request bytes held in a streaming input buffer and its decoded message queue (including 64 B/msg overhead).
+def acr_grpc_stream__grpc_in_buffered(buf: AcrGrpcStream__GrpcInput, mq: AcrGrpcStream__MsgQueue) -> int:
+    return al_wrap((al_wrap((al_len(acr_grpc_stream__grpcinput_prefix(buf)) + acr_grpc_stream__grpcinput_buffered(buf))) + al_wrap((acr_grpc_stream__msgqueue_bytes(mq) + al_wrap((acr_grpc_stream__msgqueue_count(mq) * 64))))))
+
+# Subtract released bytes from a connection buffer counter, clamping at zero.
+def acr_grpc_stream__grpc_buf_sub(cur: int, delta: int) -> int:
+    n = al_wrap((cur - delta))
+    if (n > 0):
+        return n
     else:
-        comp = al_at(buf, off)
-        mlen = gc.rd_u32(buf, al_wrap((off + 1)))
-        if (not al_num_eq(comp, 0)):
+        return 0
+
+# Start at a message boundary with no retained bytes.
+def acr_grpc_stream__grpc_input_empty() -> AcrGrpcStream__GrpcInput:
+    return acr_grpc_stream__make_grpcinput("", -1, 0, None, None, 0)
+
+# True for an unfinished prefix or payload (including a parsed prefix with no payload yet).
+def acr_grpc_stream__grpc_input_pending_p(in_: AcrGrpcStream__GrpcInput) -> bool:
+    return (
+        al_bool((acr_grpc_stream__grpcinput_size(in_) >= 0)) or
+        al_bool((al_len(acr_grpc_stream__grpcinput_prefix(in_)) > 0))
+    )
+
+# Keep small fragments until 4 KiB is available, then compact once. Each stored block is at least
+# 4 KiB and each unmerged fragment is nonempty, bounding list overhead even on one-byte DATA.
+# local
+def acr_grpc_stream__input_push(in_: AcrGrpcStream__GrpcInput, piece: str) -> AcrGrpcStream__GrpcInput:
+    tail_2 = acr_grpc_stream__grpcinput_tail(in_)
+    blocks = acr_grpc_stream__grpcinput_blocks(in_)
+    pending = al_wrap((acr_grpc_stream__grpcinput_tail_bytes(in_) + al_len(piece)))
+    total = al_wrap((acr_grpc_stream__grpcinput_buffered(in_) + al_len(piece)))
+    size = acr_grpc_stream__grpcinput_size(in_)
+    if (pending < 4096):
+        return acr_grpc_stream__make_grpcinput("", size, total, blocks, cons(piece, tail_2), pending)
+    else:
+        block = (piece if (tail_2 is None) else bytes_concat(reverse(cons(piece, tail_2))))
+        return acr_grpc_stream__make_grpcinput("", size, total, cons(block, blocks), None, 0)
+
+# Flatten an entire payload once. Unfragmented messages need only the final slice.
+# local
+def acr_grpc_stream__input_finish(in_: AcrGrpcStream__GrpcInput, last: str) -> str:
+    blocks = acr_grpc_stream__grpcinput_blocks(in_)
+    tail_2 = acr_grpc_stream__grpcinput_tail(in_)
+    if ((blocks is None) and (tail_2 is None)):
+        return last
+    else:
+        return bytes_concat(append(reverse(blocks), reverse(cons(last, tail_2))))
+
+# Parse each five-byte prefix once and walk new DATA by offset, retaining only unfinished payload segments.
+# local
+def acr_grpc_stream__feed_loop(in_: AcrGrpcStream__GrpcInput, chunk: str, off: int, max_recv: int, acc: list[str]) -> AcrGrpcStream__GrpcFeedRes:
+    size = acr_grpc_stream__grpcinput_size(in_)
+    avail = al_wrap((al_len(chunk) - off))
+    if al_num_eq(avail, 0):
+        return acr_grpc_stream__make_grpcfeedres(in_, reverse(acc), None)
+    elif (size < 0):
+        prefix = acr_grpc_stream__grpcinput_prefix(in_)
+        need = al_wrap((5 - al_len(prefix)))
+        if (avail < need):
             return acr_grpc_stream__make_grpcfeedres(
-                "",
-                reverse(acc),
-                cons(13, "compressed message without grpc-encoding")
-            )
-        elif (mlen > max_recv):
-            return acr_grpc_stream__make_grpcfeedres(
-                "",
-                reverse(acc),
-                cons(8, "message exceeds max receive message size")
-            )
-        elif (al_wrap((n - al_wrap((off + 5)))) < mlen):
-            return acr_grpc_stream__make_grpcfeedres(
-                (buf if al_num_eq(off, 0) else al_sub(buf, off, n)),
+                acr_grpc_stream__make_grpcinput((prefix + al_sub(chunk, off, al_len(chunk))), -1, 0, None, None, 0),
                 reverse(acc),
                 None
             )
         else:
-            end = al_wrap((al_wrap((off + 5)) + mlen))
-            return acr_grpc_stream__feed_loop(buf, end, n, max_recv, cons(al_sub(buf, al_wrap((off + 5)), end), acc))
+            end = al_wrap((off + need))
+            buf = (chunk if al_num_eq(need, 5) else (prefix + al_sub(chunk, off, end)))
+            start = (off if al_num_eq(need, 5) else 0)
+            mlen = gc.rd_u32(buf, al_wrap((start + 1)))
+            if (not al_num_eq(al_at(buf, start), 0)):
+                return acr_grpc_stream__make_grpcfeedres(
+                    acr_grpc_stream__grpc_input_empty(),
+                    reverse(acc),
+                    cons(13, "compressed message without grpc-encoding")
+                )
+            elif (mlen > max_recv):
+                return acr_grpc_stream__make_grpcfeedres(
+                    acr_grpc_stream__grpc_input_empty(),
+                    reverse(acc),
+                    cons(8, "message exceeds max receive message size")
+                )
+            elif al_num_eq(mlen, 0):
+                return acr_grpc_stream__feed_loop(acr_grpc_stream__grpc_input_empty(), chunk, end, max_recv, cons("", acc))
+            else:
+                return acr_grpc_stream__feed_loop(acr_grpc_stream__make_grpcinput("", mlen, 0, None, None, 0), chunk, end, max_recv, acc)
+    else:
+        need = al_wrap((size - acr_grpc_stream__grpcinput_buffered(in_)))
+        if (avail < need):
+            return acr_grpc_stream__make_grpcfeedres(
+                acr_grpc_stream__input_push(in_, al_sub(chunk, off, al_len(chunk))),
+                reverse(acc),
+                None
+            )
+        else:
+            end = al_wrap((off + need))
+            return acr_grpc_stream__feed_loop(acr_grpc_stream__grpc_input_empty(), chunk, end, max_recv, cons(acr_grpc_stream__input_finish(in_, al_sub(chunk, off, end)), acc))
 
-# Append chunk to leftover buf, decode every complete frame, and flag truncated trailers on END_STREAM.
-def acr_grpc_stream__grpc_feed_frames(buf: str, chunk: str, max_recv: int, es: bool) -> AcrGrpcStream__GrpcFeedRes:
-    combined = (chunk if al_num_eq(al_len(buf), 0) else (buf if al_num_eq(al_len(chunk), 0) else (buf + chunk)))
-    r = acr_grpc_stream__feed_loop(combined, 0, al_len(combined), max_recv, None)
+# Decode all complete messages and reject an unfinished prefix or payload on END_STREAM.
+def acr_grpc_stream__grpc_feed_frames(buf: AcrGrpcStream__GrpcInput, chunk: str, max_recv: int, es: bool) -> AcrGrpcStream__GrpcFeedRes:
+    r = acr_grpc_stream__feed_loop(buf, chunk, 0, max_recv, None)
     if ((acr_grpc_stream__grpcfeedres_err(r) is None) and
         al_truthy(es) and
-        (al_len(acr_grpc_stream__grpcfeedres_buf(r)) > 0)):
+        al_truthy(acr_grpc_stream__grpc_input_pending_p(acr_grpc_stream__grpcfeedres_buf(r)))):
         return acr_grpc_stream__make_grpcfeedres(
-            "",
+            acr_grpc_stream__grpc_input_empty(),
             acr_grpc_stream__grpcfeedres_msgs(r),
             cons(13, "truncated grpc message frame")
         )
@@ -872,9 +948,10 @@ class AcrGrpcStream__GcStream:
     unacked: int
     headers_done: bool
     http_status: int
+    interim: int
     headers: dict[str, str]
     trailers: dict[str, str]
-    in_buf: str
+    in_buf: AcrGrpcStream__GrpcInput
     in_msgs: AcrGrpcStream__MsgQueue
     done: bool
     status: int
@@ -905,6 +982,8 @@ class AcrGrpcStream__GcConn:
     peer_max_frame: int
     peer_max_streams: int
     goaway_in: bool
+    got_settings: bool
+    ctl_recv: int
     max_recv: int
     max_send: int
     wbuf: list[str]
@@ -1208,9 +1287,10 @@ def acr_grpc_stream__gc_on_open(st: AcrGrpcStream__GcConn, path: str, md: dict[s
             0,
             None,
             0,
+            0,
             {},
             {},
-            "",
+            acr_grpc_stream__grpc_input_empty(),
             acr_grpc_stream__mq_empty(),
             None,
             0,
@@ -1420,13 +1500,33 @@ def acr_grpc_stream__gc_resolve_status(http_status: int, hdrs: dict[str, str], t
     else:
         return cons(code, msg)
 
+# Send GOAWAY with exact RFC 9113 error code, flush, close transport, fail unfinished streams,
+# and serve pending GcRecv/GcFinish/GcClose calls until all streams are collected.
+# local
+# !caps: (!io !actors !try)
+def acr_grpc_stream__gc_fatal(st: AcrGrpcStream__GcConn, code: int, detail: str) -> AcrGrpcStream__GcConn | None:
+    st1 = acr_grpc_stream__gc_push(st, h2.acr_h2_frame_goaway(0, code, detail))
+    acr_grpc_stream__gc_flush(st1)
+    acr_grpc_stream__gc_closed_loop(acr_grpc_stream__gc_shutdown(st1, detail))
+    return None
+
+# Enforce the RFC 9113 control-frame ACK budget for server PING and SETTINGS frames.
+# local
+# !caps: (!io !actors !try)
+def acr_grpc_stream__gc_ctl_reserve(st: AcrGrpcStream__GcConn) -> AcrGrpcStream__GcConn | None:
+    nrecv = al_wrap((acr_grpc_stream__gcconn_ctl_recv(st) + 1))
+    if (nrecv > h2.acr_h2_max_ctl_frames()):
+        return acr_grpc_stream__gc_fatal(st, 11, "control frame flood")
+    else:
+        return acr_grpc_stream__gcconn_with_ctl_recv(st, nrecv)
+
 # Process a complete decoded HEADERS/CONTINUATION block for client stream sid.
 # local
-# !caps: (!actors !try)
+# !caps: (!io !actors !try)
 def acr_grpc_stream__gc_finish_headers(st: AcrGrpcStream__GcConn, sid: int, block: str, es: bool) -> AcrGrpcStream__GcConn | None:
     __xar_m = gc.gs_hpack_decode(acr_grpc_stream__gcconn_dec(st), block, 0, 0, 0, 0, None)
     if False:
-        return None
+        return acr_grpc_stream__gc_fatal(st, 9, detail)
     elif False:
         st1 = acr_grpc_stream__gcconn_with_dec(st, dec1)
         ss = acr_grpc_stream__gcconn_streams(st1)
@@ -1439,7 +1539,12 @@ def acr_grpc_stream__gc_finish_headers(st: AcrGrpcStream__GcConn, sid: int, bloc
                 hst = head(pr)
                 hdrs = gc.md_decode(tail(pr))
                 if ((hst >= 100) and (hst < 200)):
-                    return st1
+                    if (al_truthy(es) or al_num_eq(hst, 101)):
+                        return acr_grpc_stream__gc_complete_stream(acr_grpc_stream__gc_push(st1, h2.acr_h2_frame_rst_stream(sid, 1)), sid, 13, "invalid informational response", {})
+                    elif (acr_grpc_stream__gcstream_interim(s) >= 8):
+                        return acr_grpc_stream__gc_complete_stream(acr_grpc_stream__gc_push(st1, h2.acr_h2_frame_rst_stream(sid, 11)), sid, 13, "too many interim responses", {})
+                    else:
+                        return acr_grpc_stream__gc_put(st1, sid, acr_grpc_stream__gcstream_with_interim(s, al_wrap((acr_grpc_stream__gcstream_interim(s) + 1))))
                 elif al_truthy(es):
                     st_msg = acr_grpc_stream__gc_resolve_status(hst, hdrs, {}, True)
                     s1 = acr_grpc_stream__gcstream_with_headers(
@@ -1458,12 +1563,14 @@ def acr_grpc_stream__gc_finish_headers(st: AcrGrpcStream__GcConn, sid: int, bloc
                         ),
                         hdrs
                     ))
+            elif (not al_truthy(es)):
+                return acr_grpc_stream__gc_complete_stream(acr_grpc_stream__gc_push(st1, h2.acr_h2_frame_rst_stream(sid, 1)), sid, 13, "trailers without END_STREAM", {})
             else:
                 pr = acr_grpc_stream__gc_parse_resp_hdrs(pairs, 0, {})
                 trl = gc.md_decode(tail(pr))
                 fr = (
                     cons(13, "truncated grpc response frame")
-                    if (al_len(acr_grpc_stream__gcstream_in_buf(s)) > 0)
+                    if al_truthy(acr_grpc_stream__grpc_input_pending_p(acr_grpc_stream__gcstream_in_buf(s)))
                     else None
                 )
                 st_msg = (
@@ -1492,7 +1599,7 @@ def acr_grpc_stream__gc_credit_conn(st: AcrGrpcStream__GcConn, n: int) -> AcrGrp
 
 # Handle an incoming DATA frame on client stream sid.
 # local
-# !caps: (!actors !try)
+# !caps: (!io !actors !try)
 def acr_grpc_stream__gc_on_data(st: AcrGrpcStream__GcConn, frame: h2.H2frame) -> AcrGrpcStream__GcConn | None:
     sid = h2.h2frame_stream_id(frame)
     flags = h2.h2frame_flags(frame)
@@ -1501,7 +1608,7 @@ def acr_grpc_stream__gc_on_data(st: AcrGrpcStream__GcConn, frame: h2.H2frame) ->
     es = al_bool((not al_num_eq((flags & 1), 0)))
     cwin = al_wrap((acr_grpc_stream__gcconn_conn_recv_win(st) - n))
     if (cwin < 0):
-        return None
+        return acr_grpc_stream__gc_fatal(st, 3, "connection receive window exceeded")
     else:
         st0 = acr_grpc_stream__gc_credit_conn(acr_grpc_stream__gcconn_with_conn_recv_win(st, cwin), n)
         ss = acr_grpc_stream__gcconn_streams(st0)
@@ -1510,7 +1617,9 @@ def acr_grpc_stream__gc_on_data(st: AcrGrpcStream__GcConn, frame: h2.H2frame) ->
         else:
             s = ss.get(sid)
             swin = al_wrap((acr_grpc_stream__gcstream_recv_win(s) - n))
-            if (swin < 0):
+            if (not al_truthy(acr_grpc_stream__gcstream_headers_done(s))):
+                return acr_grpc_stream__gc_complete_stream(acr_grpc_stream__gc_push(st0, h2.acr_h2_frame_rst_stream(sid, 1)), sid, 13, "DATA before response HEADERS", {})
+            elif (swin < 0):
                 return acr_grpc_stream__gc_complete_stream(acr_grpc_stream__gc_push(st0, h2.acr_h2_frame_rst_stream(sid, 3)), sid, 13, "stream flow control error", {})
             else:
                 data = gc.strip_data(flags, payload)
@@ -1546,21 +1655,25 @@ def acr_grpc_stream__gc_on_data(st: AcrGrpcStream__GcConn, frame: h2.H2frame) ->
                 else:
                     return st1
 
-# Adjust every active stream send window by delta when peer SETTINGS_INITIAL_WINDOW_SIZE changes.
+# Adjust every active stream send window by delta, reporting whether any exceeds 2^31 - 1 (RFC 9113 Section 6.9.2).
 # local
-def acr_grpc_stream__gc_adjust_wins(ss: dict[int, AcrGrpcStream__GcStream], ks: list[int], delta: int) -> dict[int, AcrGrpcStream__GcStream]:
+def acr_grpc_stream__gc_adjust_wins(ss: dict[int, AcrGrpcStream__GcStream], ks: list[int], delta: int, over: bool) -> tuple[dict[int, AcrGrpcStream__GcStream], bool]:
     if (ks is None):
-        return ss
+        return cons(ss, over)
     else:
         sid = head(ks)
         s = ss.get(sid)
-        return acr_grpc_stream__gc_adjust_wins(map_put(ss, sid, acr_grpc_stream__gcstream_with_send_win(s, al_wrap((acr_grpc_stream__gcstream_send_win(s) + delta)))), tail(ks), delta)
+        if al_truthy(acr_grpc_stream__gcstream_done(s)):
+            return acr_grpc_stream__gc_adjust_wins(ss, tail(ks), delta, over)
+        else:
+            nw = al_wrap((acr_grpc_stream__gcstream_send_win(s) + delta))
+            return acr_grpc_stream__gc_adjust_wins(map_put(ss, sid, acr_grpc_stream__gcstream_with_send_win(s, nw)), tail(ks), delta, (over if al_truthy(over) else al_bool((nw > 2147483647))))
 
-# Apply peer SETTINGS entries from off.
+# Apply and validate peer SETTINGS entries from off (RFC 9113 Section 6.5.2), returning (cons err-code st).
 # local
-def acr_grpc_stream__gc_settings_loop(st: AcrGrpcStream__GcConn, p: str, off: int) -> AcrGrpcStream__GcConn:
+def acr_grpc_stream__gc_settings_loop(st: AcrGrpcStream__GcConn, p: str, off: int) -> tuple[int, AcrGrpcStream__GcConn]:
     if (off >= al_len(p)):
-        return st
+        return cons(0, st)
     else:
         id = gc.rd_u16(p, off)
         v = gc.rd_u32(p, al_wrap((off + 2)))
@@ -1570,21 +1683,57 @@ def acr_grpc_stream__gc_settings_loop(st: AcrGrpcStream__GcConn, p: str, off: in
                 st,
                 h2.acr_h2_hpack_set_proto_max(acr_grpc_stream__gcconn_enc(st), v)
             ), p, next)
+        elif (al_num_eq(id, 2) and (not al_num_eq(v, 0))):
+            return cons(1, st)
         elif al_num_eq(id, 3):
             return acr_grpc_stream__gc_settings_loop(acr_grpc_stream__gcconn_with_peer_max_streams(st, v), p, next)
         elif al_num_eq(id, 4):
-            delta = al_wrap((v - acr_grpc_stream__gcconn_peer_init_win(st)))
-            return acr_grpc_stream__gc_settings_loop(acr_grpc_stream__gcconn_with_peer_init_win(
-                acr_grpc_stream__gcconn_with_streams(
-                    st,
-                    acr_grpc_stream__gc_adjust_wins(acr_grpc_stream__gcconn_streams(st), map_keys(acr_grpc_stream__gcconn_streams(st)), delta)
-                ),
-                v
-            ), p, next)
-        elif (al_num_eq(id, 5) and (v >= 16384) and (v <= 16777215)):
-            return acr_grpc_stream__gc_settings_loop(acr_grpc_stream__gcconn_with_peer_max_frame(st, v), p, next)
+            if (v > 2147483647):
+                return cons(3, st)
+            else:
+                delta = al_wrap((v - acr_grpc_stream__gcconn_peer_init_win(st)))
+                ss = acr_grpc_stream__gcconn_streams(st)
+                adj = acr_grpc_stream__gc_adjust_wins(ss, map_keys(ss), delta, None)
+                if al_truthy(tail(adj)):
+                    return cons(3, st)
+                else:
+                    return acr_grpc_stream__gc_settings_loop(acr_grpc_stream__gcconn_with_peer_init_win(acr_grpc_stream__gcconn_with_streams(st, head(adj)), v), p, next)
+        elif al_num_eq(id, 5):
+            if ((v < 16384) or (v > 16777215)):
+                return cons(1, st)
+            else:
+                return acr_grpc_stream__gc_settings_loop(acr_grpc_stream__gcconn_with_peer_max_frame(st, v), p, next)
         else:
             return acr_grpc_stream__gc_settings_loop(st, p, next)
+
+# Handle WINDOW_UPDATE enforcing RFC 9113 Section 6.9.1 zero-increment and 2^31 - 1 overflow rules.
+# local
+# !caps: (!io !actors !try)
+def acr_grpc_stream__gc_on_window_update(st: AcrGrpcStream__GcConn, sid: int, inc: int) -> AcrGrpcStream__GcConn | None:
+    if (al_num_eq(inc, 0) and al_num_eq(sid, 0)):
+        return acr_grpc_stream__gc_fatal(st, 1, "zero connection WINDOW_UPDATE")
+    elif al_num_eq(inc, 0):
+        if (sid in acr_grpc_stream__gcconn_streams(st)):
+            return acr_grpc_stream__gc_complete_stream(acr_grpc_stream__gc_push(st, h2.acr_h2_frame_rst_stream(sid, 1)), sid, 13, "zero stream WINDOW_UPDATE", {})
+        elif ((sid >= acr_grpc_stream__gcconn_next_sid(st)) or al_num_eq((sid & 1), 0)):
+            return acr_grpc_stream__gc_fatal(st, 1, "zero WINDOW_UPDATE on idle stream")
+        else:
+            return acr_grpc_stream__gc_push(st, h2.acr_h2_frame_rst_stream(sid, 1))
+    elif al_num_eq(sid, 0):
+        nw = al_wrap((acr_grpc_stream__gcconn_conn_send_win(st) + inc))
+        if (nw > 2147483647):
+            return acr_grpc_stream__gc_fatal(st, 3, "connection window overflow")
+        else:
+            return acr_grpc_stream__gc_drain(acr_grpc_stream__gcconn_with_conn_send_win(st, nw))
+    elif (sid in acr_grpc_stream__gcconn_streams(st)):
+        s = acr_grpc_stream__gcconn_streams(st).get(sid)
+        nw = al_wrap((acr_grpc_stream__gcstream_send_win(s) + inc))
+        if (nw > 2147483647):
+            return acr_grpc_stream__gc_complete_stream(acr_grpc_stream__gc_push(st, h2.acr_h2_frame_rst_stream(sid, 3)), sid, 13, "stream send window overflow", {})
+        else:
+            return acr_grpc_stream__gc_drain(acr_grpc_stream__gc_put(st, sid, acr_grpc_stream__gcstream_with_send_win(s, nw)))
+    else:
+        return st
 
 # Fail all streams above last-sid when GOAWAY arrives or all streams when connection closes.
 # local
@@ -1598,7 +1747,7 @@ def acr_grpc_stream__gc_fail_streams(st: AcrGrpcStream__GcConn, ks: list[int], l
 
 # Dispatch one incoming HTTP/2 frame on the streaming client connection.
 # local
-# !caps: (!actors !try)
+# !caps: (!io !actors !try)
 def acr_grpc_stream__gc_on_frame(st: AcrGrpcStream__GcConn, frame: h2.H2frame) -> AcrGrpcStream__GcConn | None:
     ftype = h2.h2frame_ftype(frame)
     flags = h2.h2frame_flags(frame)
@@ -1606,11 +1755,11 @@ def acr_grpc_stream__gc_on_frame(st: AcrGrpcStream__GcConn, frame: h2.H2frame) -
     payload = h2.h2frame_payload(frame)
     if (not al_num_eq(acr_grpc_stream__gcconn_cont_sid(st), 0)):
         if ((not al_num_eq(ftype, 9)) or (not al_num_eq(sid, acr_grpc_stream__gcconn_cont_sid(st)))):
-            return None
+            return acr_grpc_stream__gc_fatal(st, 1, "expected CONTINUATION")
         else:
             chunks = cons(payload, acr_grpc_stream__gcconn_cont_chunks(st))
             if ((al_len(chunks) > 64) or (gc.chunks_len(chunks, 0) > 262144)):
-                return None
+                return acr_grpc_stream__gc_fatal(st, 11, "header block too large")
             elif al_num_eq((flags & 4), 0):
                 return acr_grpc_stream__gcconn_with_cont_chunks(st, chunks)
             else:
@@ -1618,6 +1767,9 @@ def acr_grpc_stream__gc_on_frame(st: AcrGrpcStream__GcConn, frame: h2.H2frame) -
                     acr_grpc_stream__gcconn_with_cont_chunks(acr_grpc_stream__gcconn_with_cont_sid(st, 0), None),
                     None
                 ), sid, bytes_concat(reverse(chunks)), acr_grpc_stream__gcconn_cont_es(st))
+    elif ((not al_truthy(acr_grpc_stream__gcconn_got_settings(st))) and
+        (not (al_num_eq(ftype, 4) and al_num_eq((flags & 1), 0)))):
+        return acr_grpc_stream__gc_fatal(st, 1, "first server frame must be SETTINGS")
     elif al_num_eq(ftype, 0):
         return acr_grpc_stream__gc_on_data(st, frame)
     elif al_num_eq(ftype, 1):
@@ -1633,35 +1785,39 @@ def acr_grpc_stream__gc_on_frame(st: AcrGrpcStream__GcConn, frame: h2.H2frame) -
             )
     elif al_num_eq(ftype, 3):
         ecode = gc.rd_u32(payload, 0)
-        return acr_grpc_stream__gc_complete_stream(st, sid, (1 if al_num_eq(ecode, 8) else (14 if al_num_eq(ecode, 7) else 13)), ("stream reset (HTTP/2 error " + str(ecode) + ")"), {})
+        return acr_grpc_stream__gc_complete_stream(st, sid, (1 if al_num_eq(ecode, 8) else (14 if al_num_eq(ecode, 7) else (8 if al_num_eq(ecode, 11) else 13))), ("stream reset (HTTP/2 error " + str(ecode) + ")"), {})
     elif al_num_eq(ftype, 4):
         if (not al_num_eq((flags & 1), 0)):
             return st
         else:
-            return acr_grpc_stream__gc_drain(acr_grpc_stream__gc_push(acr_grpc_stream__gc_settings_loop(st, payload, 0), h2.acr_h2_frame_settings_ack()))
+            r = acr_grpc_stream__gc_settings_loop(st, payload, 0)
+            if (not al_num_eq(head(r), 0)):
+                return acr_grpc_stream__gc_fatal(st, head(r), "invalid SETTINGS")
+            else:
+                st1 = acr_grpc_stream__gc_ctl_reserve(acr_grpc_stream__gcconn_with_got_settings(tail(r), True))
+                if (st1 is None):
+                    return None
+                else:
+                    return acr_grpc_stream__gc_drain(acr_grpc_stream__gc_push(st1, h2.acr_h2_frame_settings_ack()))
+    elif al_num_eq(ftype, 5):
+        return acr_grpc_stream__gc_fatal(st, 1, "PUSH_PROMISE received with ENABLE_PUSH=0")
     elif al_num_eq(ftype, 6):
-        if al_num_eq((flags & 1), 0):
-            return acr_grpc_stream__gc_push(st, h2.acr_h2_frame_ping(payload, True))
-        else:
+        if (not al_num_eq((flags & 1), 0)):
             return st
+        else:
+            st1 = acr_grpc_stream__gc_ctl_reserve(st)
+            if (st1 is None):
+                return None
+            else:
+                return acr_grpc_stream__gc_push(st1, h2.acr_h2_frame_ping(payload, True))
     elif al_num_eq(ftype, 7):
         lsid = (gc.rd_u32(payload, 0) & 2147483647)
         ecode = gc.rd_u32(payload, 4)
         return acr_grpc_stream__gc_fail_streams(acr_grpc_stream__gcconn_with_goaway_in(st, True), map_keys(acr_grpc_stream__gcconn_streams(st)), lsid, 14, ("connection GOAWAY (HTTP/2 error " + str(ecode) + ")"))
     elif al_num_eq(ftype, 8):
-        inc = (gc.rd_u32(payload, 0) & 2147483647)
-        if al_num_eq(inc, 0):
-            return st
-        elif al_num_eq(sid, 0):
-            return acr_grpc_stream__gc_drain(acr_grpc_stream__gcconn_with_conn_send_win(
-                st,
-                al_wrap((acr_grpc_stream__gcconn_conn_send_win(st) + inc))
-            ))
-        elif (sid in acr_grpc_stream__gcconn_streams(st)):
-            s = acr_grpc_stream__gcconn_streams(st).get(sid)
-            return acr_grpc_stream__gc_drain(acr_grpc_stream__gc_put(st, sid, acr_grpc_stream__gcstream_with_send_win(s, al_wrap((acr_grpc_stream__gcstream_send_win(s) + inc)))))
-        else:
-            return st
+        return acr_grpc_stream__gc_on_window_update(st, sid, (gc.rd_u32(payload, 0) & 2147483647))
+    elif al_num_eq(ftype, 9):
+        return acr_grpc_stream__gc_fatal(st, 1, "unexpected CONTINUATION")
     else:
         return st
 
@@ -1751,7 +1907,7 @@ def acr_grpc_stream__gc_closed_loop(st: AcrGrpcStream__GcConn) -> str:
 # local
 # !caps: (!io !actors !try)
 def acr_grpc_stream__gc_reader_loop(tr: h2.H2transport, buf: str, coord: Pid[AcrGrpcStream__GcMsg]) -> str:
-    __xar_m = h2.acr_h2_decode_frame(buf, 16384)
+    __xar_m = acr_grpc_stream__gs_decode_frame_impl(buf)
     if False:
         if (not al_truthy(gt.grpc_send(coord, AcrGrpcStream__GcInFrame(frame)))):
             return sym("coord-gone")
@@ -1792,12 +1948,7 @@ def acr_grpc_stream__gc_handle_msg(st: AcrGrpcStream__GcConn, reader: Pid[AcrGrp
         match __xar_m:
             case AcrGrpcStream__GcInFrame(frame):
                 if al_truthy(gt.grpc_send(reader, AcrGrpcStream__GcReadNext())):
-                    r = acr_grpc_stream__gc_on_frame(st, frame)
-                    if (r is None):
-                        acr_grpc_stream__gc_shutdown(st, "protocol error")
-                        return None
-                    else:
-                        return r
+                    return acr_grpc_stream__gc_on_frame(st, frame)
                 else:
                     acr_grpc_stream__gc_shutdown(st, "reader unavailable")
                     return None
@@ -1886,6 +2037,8 @@ def acr_grpc_stream__gc_start_conn(tr: h2.H2transport, ctl: Pid[gt.Grpctlsctl] |
                                     16384,
                                     100,
                                     None,
+                                    None,
+                                    0,
                                     mr,
                                     ms,
                                     None

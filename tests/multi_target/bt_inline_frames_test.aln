@@ -8,7 +8,11 @@
 ;;;   2. A tailcall-only fast path is still spliced (its frame was already gone at the tail call), so `bt-tail` never
 ;;;      shows, exactly as without inlining.
 ;;;   3. x86-64 `-O2` may inline thin wrappers and erroring leaves (dropping their frames), but keeps the outermost
-;;;      frame and never prints a wrong function name.
+;;;      frame and never prints a wrong function name. `-O2` on AArch64 also clones tiny erroring leaves (`trap-ok`), so a
+;;;      wrapper of one may become call-free and inline too; these 4-argument wrappers stay out of line there.
+;;;   4. A runtime helper that raises from the tail of a function (`bt-cell-top`, which splices its tail-called helpers,
+;;;      ends in the `vec-ref` slow path) keeps that function's frame on every `-O1` lane: AArch64 must not turn the
+;;;      call into a sibling tail jump, which would drop the frame x86-64 prints.
 ;;; Usage: ./tests/multi_target/bt_inline_frames_test.aln
 
 (import sh :as sh)
@@ -22,7 +26,11 @@
     "(defun bt-middle (a b c d) (cons a (bt-inner a b c d)))\n"
     "(defun bt-outer (x) (car (bt-middle 0 x 0 0)))\n"
     "(defun bt-tail (x) (if (null x) 0 (bt-boom x)))\n"
-    "(defun bt-tail-outer (x) (+ 1 (bt-tail x)))\n"))
+    "(defun bt-tail-outer (x) (+ 1 (bt-tail x)))\n"
+    "(defun bt-cell (x0) (if (> x0 13) (vec-ref (vec 1 2) x0) (+ x0 5)))\n"
+    "(defun bt-cell-mid (x0) (bt-cell (- x0 7)))\n"
+    "(defun bt-cell-top (x0 x1) (bt-cell-mid (+ x1 2)))\n"
+    "(defun bt-cell-outer (a) (let ((q (bt-cell-top 24 a))) (+ q 1)))\n"))
 
 ;; True when `hay` contains every needle of `ns` in order, starting at byte `from`.
 (def- in-order-p ((hay str) (ns (list str)) (from i64)) -> bool
@@ -51,6 +59,12 @@
 (def- bt-cmd ((prefix (list str)) (bin str) (flags (list str)) (fname str)) -> (list str)
   (append prefix (cons bin (append flags (list "--call" fname "--int-arg" "41")))))
 
+;; Expected `bt-cell-outer` output: the raising tail runtime helper keeps `bt-cell-top`'s frame when `full`.
+(def- cell-chain ((full bool)) -> (list str)
+  (if full
+    (list "LispError: Index out of bounds" "  at bt-cell-top" "  at bt-cell-outer")
+    (list "LispError: Index out of bounds" "  at bt-cell-outer")))
+
 ;; Runtime flags of a lane as a label suffix (empty for the default heap).
 (def- flags-label ((flags (list str))) -> str
   (if (null flags) "" (cat " " (car flags) (flags-label (cdr flags)))))
@@ -71,8 +85,10 @@
                   (if full
                     (list "LispError: kaboom 42" "  at bt-boom" "  at bt-tail-outer")
                     (list "LispError: kaboom 42" "  at bt-tail-outer"))
-                  (list "  at bt-tail\n"))))
-        (and a b)))))
+                  (list "  at bt-tail\n")))
+             (c (bt-check (cat tag " raising tail runtime call keeps its frame") (bt-cmd prefix bin flags "bt-cell-outer")
+                  (cell-chain full) nil)))
+        (and a b c)))))
 
 ;; Run every lane (x86-64 -O1, -O1 with a 64 KiB heap, -O2, the JIT, AArch64 -O1/-O2); exit 0 only when all pass.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
@@ -88,10 +104,13 @@
            (jit (bt-check "x86_64-linux W^X JIT bt-outer frames"
                   (list "./build/alien-compiler" "--jit-aln" src "--call" "bt-outer" "--int-arg" "41")
                   (list "LispError: kaboom 42" "  at bt-boom" "  at bt-inner" "  at bt-middle" "  at bt-outer") nil))
+           (jitc (bt-check "x86_64-linux W^X JIT raising tail runtime call keeps its frame"
+                   (list "./build/alien-compiler" "--jit-aln" src "--call" "bt-cell-outer" "--int-arg" "41")
+                   (cell-chain t) nil))
            (qemu (sh/which "qemu-aarch64"))
            (a1 (if qemu (bt-lane src bin "-O1" "aarch64-linux" (list qemu) nil t)
                  (progn (print "[SKIP] AArch64 -O1 backtraces: qemu-aarch64 not found") t)))
            (a2 (if qemu (bt-lane src bin "-O2" "aarch64-linux" (list qemu) nil t)
                  (progn (print "[SKIP] AArch64 -O2 backtraces: qemu-aarch64 not found") t))))
       (sh/rm-rf tmp)
-      (if (and o1 gc o2 jit a1 a2) 0 1))))
+      (if (and o1 gc o2 jit jitc a1 a2) 0 1))))

@@ -39,6 +39,7 @@ set_option maxRecDepth 100000
 
 namespace AesCtExtractedProof
 
+open AlienPrelude
 open AesCtExtracted
 open ChaChaGhashAesProofs (xsum xsum_xor xsum_congr lin_ext xt xt_xor xt_lt gf8mul sb xtime_exact mixCol invMixCol
   m2 m3 m9 m11 m13 m14 m2_xor m3_xor m9_xor m11_xor m13_xor m14_xor invMix_mix mix_invMix tb_ite_pow)

@@ -132,8 +132,8 @@
   (let* ((ios (jget doc "live_device_ios_26"))
          (and15 (jget doc "live_device_android_15"))
          (eng (jget doc "engine_workloads_w1_to_w5"))
-         (m5 (jget (jget doc "direct_arm64_aot") "milestone_5_stubs_rodata"))
-         (m5u (jget m5 "apple_silicon_m1_5run_median_us"))
+         (m7 (jget (jget doc "direct_arm64_aot") "milestone_7_live_m1"))
+         (m7u (jget m7 "apple_silicon_m1_5run_median_us"))
          ;; Chart 1: Live Device Hot Reload Speed (ms, lower wins)
          (and-rel (jnum-x100 (jget and15 "alien_hot_reload_ms")))
          (and-nat (jnum-x10 (jget and15 "native_android_total_ms")))
@@ -166,24 +166,24 @@
                  (make-barrow "iOS 10K Scroll" (cat (fmt-dec1 is) " us") (clamp-pct is 10000) "indigo")
                  (make-barrow "Android Gesture" (cat (fmt-dec1 ag) " us") (clamp-pct ag 10000) "teal")
                  (make-barrow "Android Scroll" (cat (fmt-dec1 as) " us") (clamp-pct as 10000) "indigo"))))
-         ;; Chart 3: Direct Native ARM64 AOT Milestone 5 (6/6 clean sweep vs Clang -O2 on Apple M1!)
-         (w1-m5 (jnum-x100 (jget (jget m5u "w1_flex500") "arm64_m5")))
-         (w1-c11 (jnum-x100 (jget (jget m5u "w1_flex500") "c11_o2")))
-         (w1-vm (jnum-x100 (jget (jget m5u "w1_flex500") "vm")))
-         (w2-m5 (jnum-x100 (jget (jget m5u "w2_diff1k") "arm64_m5")))
-         (w2-c11 (jnum-x100 (jget (jget m5u "w2_diff1k") "c11_o2")))
-         (ap-m5 (jnum-x100 (jget (jget m5u "alienpic_3screen") "arm64_m5")))
-         (ap-c11 (jnum-x100 (jget (jget m5u "alienpic_3screen") "c11_o2")))
+         ;; Chart 3: Direct Native ARM64 AOT Milestone 7 (6/6 clean sweep vs Clang -O2 on Apple M1!)
+         (w1-m7 (jnum-x100 (jget (jget m7u "w1_flex500") "a64")))
+         (w1-c11 (jnum-x100 (jget (jget m7u "w1_flex500") "c11_o2")))
+         (w1-vm (jnum-x100 (jget (jget m7u "w1_flex500") "vm")))
+         (w2-m7 (jnum-x100 (jget (jget m7u "w2_diff1k") "a64")))
+         (w2-c11 (jnum-x100 (jget (jget m7u "w2_diff1k") "c11_o2")))
+         (ap-m7 (jnum-x100 (jget (jget m7u "alienpic_3screen") "a64")))
+         (ap-c11 (jnum-x100 (jget (jget m7u "alienpic_3screen") "c11_o2")))
          (c3 (make-chartspec "touch-3"
-               "Direct ARM64 AOT M5 on M1 (us)"
+               "Direct ARM64 AOT M7 on M1 (us)"
                "6/6 clean sweep vs Clang -O2 (zero clang)"
-               "Live Apple Silicon M1 5-run median execution latency of zero-clang ARM64 M5 vs Clang C11 -O2."
+               "Live Apple Silicon M1 5-run median execution latency of zero-clang ARM64 M7 vs Clang C11 -O2."
                (list
-                 (make-barrow "AlienPic ARM64 M5" (cat (fmt-dec2 ap-m5) " us (1.05x C11)") (clamp-pct ap-m5 ap-c11) "teal")
+                 (make-barrow "AlienPic ARM64 M7" (cat (fmt-dec2 ap-m7) " us (1.07x C11)") (clamp-pct ap-m7 ap-c11) "teal")
                  (make-barrow "AlienPic Clang -O2" (cat (fmt-dec2 ap-c11) " us") 1000 "slate")
-                 (make-barrow "W1 ARM64 M5" (cat (fmt-dec2 w1-m5) " us (beats C11)") (clamp-pct w1-m5 w1-vm) "teal")
+                 (make-barrow "W1 ARM64 M7" (cat (fmt-dec2 w1-m7) " us (beats C11)") (clamp-pct w1-m7 w1-vm) "teal")
                  (make-barrow "W1 Clang -O2" (cat (fmt-dec2 w1-c11) " us") (clamp-pct w1-c11 w1-vm) "slate")
-                 (make-barrow "W2 ARM64 M5" (cat (fmt-dec2 w2-m5) " us (beats C11)") (clamp-pct w2-m5 w1-vm) "teal")
+                 (make-barrow "W2 ARM64 M7" (cat (fmt-dec2 w2-m7) " us (beats C11)") (clamp-pct w2-m7 w1-vm) "teal")
                  (make-barrow "W2 Clang -O2" (cat (fmt-dec2 w2-c11) " us") (clamp-pct w2-c11 w1-vm) "slate"))))
          ;; Chart 4: W1-W5 Engine Latency (alien-aot-release #1 across 5/5 vs V8 JIT & pure-JS V8)
          (e1-a (jnum-x10 (jget (jget (jget eng "w1") "alien-aot-release") "p50_us")))

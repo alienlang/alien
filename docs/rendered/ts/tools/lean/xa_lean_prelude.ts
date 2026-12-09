@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 130 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3507,6 +3507,28 @@ export function xalEmitPrelude(modName: unknown): unknown {
       modName,
       "\n\n",
       xalEmitPreludeBody()
+    ]
+  );
+}
+
+/** Emits the standalone shared AlienPrelude.lean module compiled once and imported by extracted bridges. */
+export function xalEmitPreludeStandalone(): string {
+  return (xalEmitPrelude("AlienPrelude") + "\nend AlienPrelude\n");
+}
+
+/** Emits a proof-gate-compliant header importing AlienPrelude without `export` (valid under run_verify.aln). */
+export function xalEmitPreludeOpen(modName: unknown): string {
+  return bytesConcat(
+    [
+      "-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n",
+      "import AlienPrelude\n\n",
+      "namespace ",
+      modName,
+      "\n\n",
+      "set_option linter.unusedVariables false\n",
+      "set_option linter.unusedSectionVars false\n\n",
+      "open AlienPrelude\n",
+      "variable [AValModel]\n\n"
     ]
   );
 }

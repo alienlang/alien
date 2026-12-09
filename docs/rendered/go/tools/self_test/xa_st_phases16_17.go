@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 48 fns, 0 structs | 27 effectful]
+// [Alien pure view (go) | 49 fns, 0 structs | 27 effectful]
 // effects: sys-exec=6
 package alien
 
@@ -3555,7 +3555,42 @@ func xatP16eRejectCasesAt(optFlag any, optLbl any) any {
 	}
 }
 
-// Phase 17E: verify pure-concurrency parity, sandbox futures/fuel, module `par-let` hygiene, 180-defun parallel codegen, and 34 rejects.
+// Return 4 `--acr` rejection cases at a given `-O` level: the ACR runtime accepts read-only `par-let` borrows but still
+// rejects a branch returning (B1), updating or storing (B2) an outer `!T`, and a closure capturing it.
+func xatP16eAcrRejectCasesAt(optFlag any, optLbl any) any {
+	return []any{
+		[]any{
+			alCat("p16e_acr_rej_ret_", optLbl),
+			"(def f ((v !vec)) (par-let ((a v) (b (len v))) (+ (len a) b)))\n",
+			[]any{"--acr", optFlag},
+			[]any{"Borrow error: par-let branch 1 cannot return the borrowed variable v"},
+			alCat("Phase16E-acr-rej-parlet-ret-", optLbl),
+		},
+		[]any{
+			alCat("p16e_acr_rej_mutu_", optLbl),
+			"(def f ((v !vec)) (par-let ((a (vec-set v 0 9)) (b 1)) (+ (at a 0) b)))\n",
+			[]any{"--acr", optFlag},
+			[]any{"Borrow error: par-let branch 1 cannot consume or update the outer unique variable v"},
+			alCat("Phase16E-acr-rej-parlet-mutuniq-", optLbl),
+		},
+		[]any{
+			alCat("p16e_acr_rej_stou_", optLbl),
+			"(def f ((v !vec)) (par-let ((a (len (list v))) (b 1)) (+ a b)))\n",
+			[]any{"--acr", optFlag},
+			[]any{"cannot consume or update the outer unique variable"},
+			alCat("Phase16E-acr-rej-parlet-storeuniq-", optLbl),
+		},
+		[]any{
+			alCat("p16e_acr_rej_capu_", optLbl),
+			"(def f ((v !vec)) (par-let ((a (funcall (lambda () (at v 0)))) (b 1)) (+ a b)))\n",
+			[]any{"--acr", optFlag},
+			[]any{"Uniqueness error: cannot capture unique variable in closure: v"},
+			alCat("Phase16E-acr-rej-parlet-capuniq-", optLbl),
+		},
+	}
+}
+
+// Phase 17E: verify pure-concurrency parity, sandbox futures/fuel, module `par-let` hygiene, 180-defun parallel codegen, and 42 rejects.
 // !caps: (!io !fs !exec)
 func xatCheckP16e(cliBin any, comp any, td any) any {
 	expConc := alCat("((t t t t) (t t t t) (72 44 72 36 116 36 204) ", "(77 42 42 105 6765 t 255 (7 12)) ", "(42 t nil 42 42 (1 2 3) (1 2 3) 39060 27 42) ", "(20 420) (t t t 30 (2 3 4 5 6 7)) ", "(120000 160000 240000 280000 240000 200000 60000 t 320000 480000 280000 480000 t t t t 420000))")
@@ -3642,7 +3677,13 @@ func xatCheckP16e(cliBin any, comp any, td any) any {
 										cliBin,
 										comp,
 										td,
-										append(xatP16eRejectCasesAt("-O1", "o1"), xatP16eRejectCasesAt("-O2", "o2")),
+										append(
+											xatP16eRejectCasesAt("-O1", "o1"),
+											append(
+												xatP16eRejectCasesAt("-O2", "o2"),
+												append(xatP16eAcrRejectCasesAt("-O1", "o1"), xatP16eAcrRejectCasesAt("-O2", "o2")),
+											),
+										),
 									)
 								},
 							)

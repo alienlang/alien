@@ -199,9 +199,10 @@
               (thn-b (car brt))
               (bre (xa-air-l-fresh-blk "els_" (cdr brt)))
               (els-b (car bre))
-              (st1 (xa-air-opt-kb-sp-guard tst env thn-b (cdr bre))))
+              (st1 (xa-air-opt-kb-sp-guard tst env thn-b (cdr bre)))
+              (vg (xa-vlin-sv-if-guard tst env fn-sigs st1)))
          (xa-air-l-eval-cond tst env thn-b els-b t t
-           (cons (list 'if-after-test thn-b els-b thn els env in-tail want-mv) kstk)
+           (cons (list 'if-after-test thn-b els-b thn els env in-tail want-mv vg) kstk)
            st1))))
     ((equal hn "cond")
      (if (null args)
@@ -427,7 +428,10 @@
              (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
           ;; `!T` uniqueness: an update of a uniquely owned container writes in place (an `ffi-*` updater keeps its cap)
           ((and (or (eq tag 'prim-h) (eq tag 'prim-call-rt))
-                (or (fx= argc 3) (string-eq-at (xa-bi-name hn) 0 "strbuf-") (>= (xa-air-l-ro-upd-idx (xa-bi-name hn) argc) 0))
+                (or (fx= argc 3) (string-eq-at (xa-bi-name hn) 0 "strbuf-")
+                    (>= (xa-air-l-ro-upd-idx (xa-bi-name hn) argc) 0)
+                    (and (fx= argc 4) (equal (xa-bi-name hn) "u8-vec-fill"))
+                    (and (fx= argc 5) (equal (xa-bi-name hn) "u8-vec-copy-str-2d")))
                 (not (null (xa-air-l-fbip-upd-lbl hn args env st))))
            (xa-air-l-eval-args args env 'prim-call-rt
              (list (xa-air-l-fbip-upd-lbl hn args env st) (if (eq tag 'prim-call-rt) (nth 1 data) nil) in-tail want-mv)
@@ -556,27 +560,38 @@
 
 ;; Index of the packed vector an in-place SIMD builtin updates and returns (the trailing out f64-vec of the f32
 ;; gather-dot builtins, the leading f64-vec of the f64 beam builtins and beam step, the leading i32-vec of the
-;; diversity selection), else -1.
+;; diversity selection, the destination u8-vec of `u8-vec-blit-2d`), else -1.
 (def xa-air-l-ro-upd-idx (bn argc)
   (cond
     ((and (fx= argc 8) (equal bn "f32-vec-dot-batch")) 7)
+    ((and (fx= argc 8) (equal bn "u8-vec-blit-2d")) 0)
+    ((and (fx= argc 5) (equal bn "u8-vec-copy")) 0)
     ((and (fx= argc 7) (equal bn "f32-vec-dot-rows")) 6)
     ((and (fx= argc 6) (or (equal bn "u8-vec-hamming-rows") (equal bn "u8-vec-adc-rows"))) 5)
-    ((or (and (fx= argc 4) (equal bn "f64-beam-reset")) (and (fx= argc 7) (equal bn "f64-beam-merge"))
-         (and (fx= argc 2) (equal bn "f64-beam-pop")) (and (fx= argc 3) (equal bn "f64-beam-sort"))
-         (and (fx= argc 10) (equal bn "f32-vec-rng-select"))
-         (and (fx= argc 10) (equal bn "f32-beam-step"))
-         (and (fx= argc 10) (equal bn "f32-beam-search"))
-         (and (fx= argc 4) (or (equal bn "i64-vec-ntt") (equal bn "i64-vec-pqmul"))))
+    ((or (and (fx= argc 4) (equal bn "f64-beam-reset"))
+       (and (fx= argc 7) (equal bn "f64-beam-merge"))
+       (and (fx= argc 2) (equal bn "f64-beam-pop"))
+       (and (fx= argc 3) (equal bn "f64-beam-sort"))
+       (and (fx= argc 10) (equal bn "f32-vec-rng-select"))
+       (and (fx= argc 10) (equal bn "f32-beam-step"))
+       (and (fx= argc 10) (equal bn "f32-beam-search"))
+       (and (fx= argc 4)
+         (or (equal bn "i64-vec-ntt")
+           (equal bn "i64-vec-pqmul")
+           (equal bn "i64-vec-ecc"))))
      0)
     (t -1)))
 
 ;; Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
-;; `i64-vec-ntt` and `i64-vec-pqmul`, else f64-vec.
+;; `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
 (def xa-air-l-ro-upd-base (bn)
   (cond
     ((equal bn "f32-vec-rng-select") "i32-vec")
-    ((or (equal bn "i64-vec-ntt") (equal bn "i64-vec-pqmul")) "i64-vec")
+    ((or (equal bn "u8-vec-blit-2d") (equal bn "u8-vec-copy")) "u8-vec")
+    ((or (equal bn "i64-vec-ntt")
+       (equal bn "i64-vec-pqmul")
+       (equal bn "i64-vec-ecc"))
+     "i64-vec")
     (t "f64-vec")))
 
 ;; Argument index of the container an ownership-preserving update builtin returns, else -1.
@@ -587,9 +602,12 @@
     ((>= (xa-air-l-ro-upd-idx bn argc) 0) (xa-air-l-ro-upd-idx bn argc))
     ((and (fx= argc 3)
           (or (equal bn "put") (equal bn "vec-set") (equal bn "i64-vec-set") (equal bn "f64-vec-set")
-              (equal bn "f32-vec-set") (equal bn "i32-vec-set") (equal bn "u8-vec-set") (equal bn "u8-vec-copy-str")
-              (equal bn "map-put") (equal bn "ffi-read-f64-vec-into!")))
+              (equal bn "f32-vec-set") (equal bn "i32-vec-set") (equal bn "u8-vec-set")
+              (equal bn "u8-vec-set-u16") (equal bn "u8-vec-set-u32") (equal bn "u8-vec-set-u56")
+              (equal bn "u8-vec-copy-str") (equal bn "map-put") (equal bn "ffi-read-f64-vec-into!")))
      0)
+    ((and (fx= argc 4) (equal bn "u8-vec-fill")) 0)
+    ((and (fx= argc 5) (equal bn "u8-vec-copy-str-2d")) 0)
     (t -1)))
 
 ;; Container kind of a uniquely owned value an expression yields: an owning variable, a `__xa_uniq` initializer, a
@@ -620,8 +638,9 @@
 ;; Lambda lowering state `st-lam` given the enclosing function's uniqueness table, so a `!T`-returning call result
 ;; inside the closure body also updates in place (the closure's own ownership maps start empty).
 (def xa-air-l-st-inherit-uret (st st-lam)
-  (let ((ut (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 5)))
-    (if (null ut) st-lam (xa-air-l-st-set-fbip st-lam (list nil nil nil nil nil ut)))))
+  (let* ((ut (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 5))
+         (km (if (xa-vlin-sv-notc-p st) (xa-sb-put " ?notc" t (map)) nil)))
+    (if (and (null ut) (null km)) st-lam (xa-air-l-st-set-fbip st-lam (list nil nil km nil nil ut)))))
 
 ;; In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil. A uniquely owned builder's
 ;; `strbuf-to-str` gets the consuming `rt_fbip_strbuf_to_str`, which xa-air-sbf-fn keeps only where the builder is
@@ -656,6 +675,14 @@
          nil))
       ((equal bn "u8-vec-copy-str")
        (if (equal (xa-air-l-uniq-expr-base (car args) env st) "u8-vec") "rt_fbip_u8_vec_copy_str" nil))
+      ((equal bn "u8-vec-copy-str-2d")
+       (if (equal (xa-air-l-uniq-expr-base (car args) env st) "u8-vec") "rt_fbip_u8_vec_copy_str_2d" nil))
+      ((equal bn "u8-vec-fill")
+       (if (equal (xa-air-l-uniq-expr-base (car args) env st) "u8-vec") "rt_fbip_u8_vec_fill" nil))
+      ((or (equal bn "u8-vec-set-u16") (equal bn "u8-vec-set-u32") (equal bn "u8-vec-set-u56"))
+       (if (equal (xa-air-l-uniq-expr-base (car args) env st) "u8-vec")
+         (cat "rt_fbip_" (sub (nth 1 (xa-builtin-info bn)) 5 (len (nth 1 (xa-builtin-info bn)))))
+         nil))
       ;; Only a uniquely owned !f64-vec destination is overwritten in place; a shared one gets a fresh copy.
       ((equal bn "ffi-read-f64-vec-into!")
        (if (equal (xa-air-l-uniq-expr-base (car args) env st) "f64-vec") "rt_fbip_ffi_read_f64_vec_into" nil))
@@ -836,7 +863,7 @@
          ((not (null vh))
           (xa-air-l-return (list 'ok (xa-air-l-lookup-var vh st)) in-tail want-mv kstk st))
          ((not (null fh))
-          (let* ((fcaps (nth 2 fh))
+          (let* ((fcaps (if (xa-air-v-dyn-thunk-p nm) 0 (nth 2 fh)))
                  (attrs (xa-air-l-caps-attrs fcaps))
                  (st0 (xa-air-l-st-add-cap st fcaps))
                  (r (xa-air-l-emit1-attrs "clo" "val" "h.clo.new" (list (list 'imm-sym nm)) attrs st0)))
@@ -1361,13 +1388,15 @@
       (cond
         ((and ht hf)
          (let* ((st1 (xa-air-l-open-blk-mut thn-b nil nil st))
-                (ar (xa-air-l-apply-refine thn-b rinfo tenv st1)))
+                (ar0 (xa-air-l-apply-refine thn-b rinfo tenv st1))
+                (ar (xa-vlin-sv-apply-if-guard (xa-air-l-nth-or-nil fr 8) (car ar0) (cdr ar0))))
            (xa-air-l-eval thn (car ar) in-tail want-mv
              (cons (list 'if-after-then els-b els fenv rinfo in-tail want-mv) rem)
              (cdr ar))))
         (ht
          (let* ((st1 (xa-air-l-open-blk-mut thn-b nil nil st))
-                (ar (xa-air-l-apply-refine thn-b rinfo tenv st1)))
+                (ar0 (xa-air-l-apply-refine thn-b rinfo tenv st1))
+                (ar (xa-vlin-sv-apply-if-guard (xa-air-l-nth-or-nil fr 8) (car ar0) (cdr ar0))))
            (xa-air-l-eval thn (car ar) in-tail want-mv rem (cdr ar))))
         (hf
          (let* ((st1 (xa-air-l-open-blk-mut els-b nil nil st))
@@ -1895,7 +1924,6 @@
          (t
           (xa-air-l-cont (list 'err "air-lower: unknown continuation frame") rem st)))))))
 
-
 ;; Upgrade `(name type)` destination specs into `(name type nil)` block-parameter triples with empty fact lists.
 (def xa-air-l-params-add-nil-facts (dsts acc)
   (if (null dsts)
@@ -2183,19 +2211,23 @@
                   (final-caps (if is-main (xa-air-l-st-rcaps st2) caps))
                   (fn (xa-air-mk-fn fname eparams rets 0 final-caps
                         (xa-air-list-to-vec (nth 0 bi))
-                        (nth 1 bi) (nth 2 bi) (nth 3 bi) (xa-air-l-def-fn-attrs def-item retcnt))))
+                        (nth 1 bi) (nth 2 bi) (nth 3 bi)
+                        (xa-air-w13b-def-attrs fname (xa-air-l-st-fnsigs st) (xa-air-l-def-fn-attrs def-item retcnt)))))
              (cons (xa-air-ok fn) st2))))))))
 
 ;; Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt`
 ;; (plus `no-loop-vec` for a `'no-vec` mark, `acr-preempt` under preemptive ACR) when `-O2` marked field 14.
 (def xa-air-l-def-fn-attrs (def-item retcnt)
-  (let* ((lo (if (fx> (xa-list-len def-item) 14) (nth 14 def-item) nil))
+  (let* ((tag (if (fx> (xa-list-len def-item) 14) (nth 14 def-item) nil))
+         (fast (and (pairp tag) (eq (car tag) 'fp-contract-fast)))
+         (lo (if fast (cdr tag) tag))
          (a0 (cond
                ((eq lo 'no-vec) (list "loop-opt" "no-loop-vec"))
                ((eq lo 'acr-preempt) (list "loop-opt" "acr-preempt"))
                ((not (null lo)) (list "loop-opt"))
-               (t nil))))
-    (if (fx< retcnt 0) (cons "var-results" a0) a0)))
+               (t nil)))
+         (a (if fast (cons "fp-contract-fast" a0) a0)))
+    (if (fx< retcnt 0) (cons "var-results" a) a)))
 
 ;; Lower all top-level module definitions in order, appending any lifted lambda functions and finalized
 ;; module data entries.
@@ -2341,7 +2373,7 @@
 (def xa-air-l-s1-km-copy (v nv st)
   (let* ((km (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 2))
          (hit (if (null km) nil (xa-sb-get-val v km))))
-    (xa-air-l-sacc-copy v nv (if (null hit) st (xa-air-l-st-set-fbip-at st 2 (xa-sb-put nv hit km))))))
+    (xa-vlin-sv-copy-vs v nv (xa-air-l-sacc-copy v nv (if (null hit) st (xa-air-l-st-set-fbip-at st 2 (xa-sb-put nv hit km)))))))
 
 ;; Carry every ownership and known-struct fact of the unguarded parameters' incoming values onto the header's values:
 ;; the header receives exactly the values `body_0` receives (the same calls feed both), so the facts hold there too.

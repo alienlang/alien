@@ -1,0 +1,970 @@
+;;; ============================================================================
+;;; Section 10b (continued): V1 Policy Suite, No-Heap-Regs Frames & Stack Reads
+;;; ============================================================================
+;;; The no-heap-regs (NHR) and stack read cases of the V1 policy suite, run by xav-run-v1-policy-tests
+;;; (xa_irv_tests_policy.aln, whose fixture builders they use): r12/r13 dominance and save slots, path joins,
+;;; dead stack bytes, frame headers outside mir-nhr, and the stack read guard of every function.
+
+;; Negative security regressions attacking NHR r12/r13 dominance, fake mid-stream headers, trap/unwind calls while
+;; r12/r13 borrowed, offset-0 saves, indirect rsp-aliased slot overwrites, and symbol shadowing.
+(def- xav-pol-neg-s1-nhr-cases () -> list
+  (list
+    ;; S1-N23: unordered push r12; pop r12; mov r12, 42; ret
+    (list "s1-neg-nhr-unordered-write-after-pop" t
+      (xav-pol-dump "xfn_s1n23" 0
+        (list (list 0 "xfn_s1n23") (list 18 12) (list 19 12) (list 4 12 42) (list 21)))
+      "unauthorized write to nursery pointer r12")
+    ;; S1-N24: dead-block push/pop r12 + live read of unsaved r12 in mir-nhr function
+    (list "s1-neg-nhr-dead-block-live-read-r12" t
+      (xav-pol-dump "xfn_s1n24" 0
+        (list (list 0 "xfn_s1n24") (list 1 0 12) (list 21) (list 0 90) (list 18 12) (list 19 12) (list 21)))
+      "R4 violation: read of unsaved/uninitialized heap reg r12")
+    ;; S1-N25: reading caller's r12 after compact push r12 before initializing r12
+    (list "s1-neg-nhr-pre-init-read-r12" t
+      (xav-pol-dump "xfn_s1n25" 0
+        (list (list 0 "xfn_s1n25") (list 18 12) (list 1 0 12) (list 19 12) (list 21)))
+      "R4 violation: read of unsaved/uninitialized heap reg r12")
+    ;; S1-N25b: 8-bit setcc on saved r13 without movzx-rb leaves upper 56 bits of caller's raw r13 readable
+    (list "s1-neg-nhr-setcc-leak-upper-r13" t
+      (xav-pol-fns-dump
+        (list (list "xfn_s1n25b" 0 112 nil
+                (list (list 0 "xfn_s1n25b") (list 70 11 504) (list 22 4 11) (list 5 "be" "rt_sb_stack_err")
+                      (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                      (list 3 5 -16 12) (list 3 5 -24 13) (list 28 7 7)
+                      (list 140 "e" 13) (list 1 0 13)
+                      (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21)))))
+      "R4 violation: read of unsaved/uninitialized heap reg r13")
+    ;; S1-N25c: cross-block join before movzx-rb (141) cannot rely on setcc (140) on only one path
+    (list "s1-neg-nhr-setcc-cross-label-zext" t
+      (xav-pol-fns-dump
+        (list (list "xfn_s1n25c" 0 112 nil
+                (list (list 0 "xfn_s1n25c") (list 70 11 504) (list 22 4 11) (list 5 "be" "rt_sb_stack_err")
+                      (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                      (list 3 5 -16 12) (list 3 5 -24 13) (list 28 7 7)
+                      (list 5 "e" 90) (list 140 "e" 13) (list 0 90) (list 141 13) (list 1 0 13)
+                      (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21)))))
+      "R4 violation: read of unsaved/uninitialized heap reg r13")
+    ;; S1-N26: branch skips compact pop r12 restore before ret
+    (list "s1-neg-nhr-branch-skipped-restore" t
+      (xav-pol-dump "xfn_s1n26" 0
+        (list (list 0 "xfn_s1n26") (list 18 12) (list 4 12 1) (list 28 7 7) (list 5 "e" 80)
+              (list 19 12) (list 21) (list 0 80) (list 21)))
+      "R3 violation: ret with non-zero rsp=-8")
+    ;; S1-N27: push rax; pop r12 forgery paired with unrelated push/pop r12
+    (list "s1-neg-nhr-push-rax-pop-r12" t
+      (xav-pol-dump "xfn_s1n27" 0
+        (list (list 0 "xfn_s1n27") (list 18 0) (list 19 12) (list 18 12) (list 19 12) (list 21)))
+      "unauthorized write to nursery pointer r12")
+    ;; S1-N28: mid-stream fake framed NHR header (20 0x5A5A5A23) does not authorize r12 write
+    (list "s1-neg-nhr-midstream-fake-header" t
+      (xav-pol-dump "xfn_s1n28" 0
+        (list (list 0 "xfn_s1n28") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
+              (list 20 1515870755) (list 3 5 -16 12) (list 4 12 1)
+              (list 2 12 5 -16) (list 1 4 5) (list 19 5) (list 21)))
+      "unauthorized write to nursery pointer r12")
+    ;; S1-N29: framed offset-0 save mov [rbp+0], rbx overlaps protected saved rbp/retaddr
+    (list "s1-neg-soffs-framed-offset0-save" t
+      (xav-pol-dump "xfn_s1n29" 0
+        (list (list 0 "xfn_s1n29") (list 18 5) (list 1 5 4) (list 20 0) (list 3 5 0 3)
+              (list 1 4 5) (list 19 5) (list 21)))
+      "R3/R4 write overlaps protected frame header/retaddr")
+    ;; S1-N30: unframed offset-0 save mov [rsp+0], rbx at rsp=0 overlaps caller frame
+    (list "s1-neg-soffs-unframed-offset0-save" t
+      (xav-pol-dump "xfn_s1n30" 0
+        (list (list 0 "xfn_s1n30") (list 3 4 0 3) (list 21)))
+      "unframed write overlaps saved rbp/caller frame")
+    ;; S1-N31 (R1 Part2-H1 + R2-L1): compact caller whose sibling unwinds via rt_unwind_return is pruned from mir-nhr
+    (list "s1-neg-compact-r12-calls-unwind-sibling" t
+      (xav-pol-fns-dump
+        (list (list "xfn_s1n31" 0 80 t
+                (list (list 0 "xfn_s1n31") (list 18 12) (list 4 12 9) (list 9 "xfn_s1n31_uw") (list 19 12) (list 21)))
+              (list "xfn_s1n31_uw" 0 80 t
+                (list (list 0 "xfn_s1n31_uw") (list 4 7 7) (list 7 "rt_unwind_return")))))
+      "R4 violation: unframed push of heap register r12 outside no-heap-regs function")
+    ;; S1-N32 (R1 Part2-H1): framed 0x5A5A5A23 NHR caller (rsp=-40) calling a sibling that jumps to rt_b_error
+    (list "s1-neg-framed-nhr-calls-b-error-sibling" t
+      (xav-pol-fns-dump
+        (list (list "xfn_s1n32" 0 80 t
+                (list (list 0 "xfn_s1n32") (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                      (list 3 5 -16 12) (list 3 5 -24 13) (list 4 12 9) (list 9 "xfn_s1n32_err")
+                      (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_s1n32_err" 0 80 t
+                (list (list 0 "xfn_s1n32_err") (list 4 7 0) (list 4 6 0) (list 7 "rt_b_error")))))
+      "xfn_s1n32@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function")
+    ;; S1-N33 (R1 Part2-H1, Tier A): compact push r12 caller in Tier A (strict=nil) calling rt_prim_oob leaf
+    (list "s1-neg-compact-r12-tierA-calls-prim-oob" nil
+      (xav-pol-fns-dump
+        (list (list "xfn_s1n33" 0 80 t
+                (list (list 0 "xfn_s1n33") (list 18 12) (list 4 12 9) (list 9 "xfn_s1n33_oob") (list 19 12) (list 21)))
+              (list "xfn_s1n33_oob" 0 80 t
+                (list (list 0 "xfn_s1n33_oob") (list 12 4 8) (list 9 "rt_prim_oob") (list 11 4 8) (list 21)))))
+      "R4 violation: trap-reaching call xfn_s1n33_oob while r12/r13 compact-saved")
+    ;; S1-N34 (R1 Part2-H1 + R2-L1): direct rt_unwind_return disqualifies compact function from mir-nhr r12 push
+    (list "s1-neg-compact-r12-direct-unwind-return" t
+      (xav-pol-dump "xfn_s1n34" 0
+        (list (list 0 "xfn_s1n34") (list 18 12) (list 4 12 9) (list 4 7 7) (list 9 "rt_unwind_return") (list 19 12) (list 21)))
+      "R4 violation: unframed push of heap register r12 outside no-heap-regs function")
+    ;; S1-N35 (R1 Part2-H4): CFG merge of push r12 vs push rax inside mir-nhr (same rsp=-8, mismatched saved-root offsets)
+    (list "s1-neg-compact-merge-r12-vs-rax" t
+      (xav-pol-dump "xfn_s1n35" 0
+        (list (list 0 "xfn_s1n35") (list 28 7 7) (list 5 "e" 80) (list 18 12) (list 7 81)
+              (list 0 80) (list 18 0) (list 0 81) (list 19 0) (list 21) (list 0 90) (list 19 12) (list 21)))
+      "MIR saved-root slot offsets mismatch at merge")
+    ;; S1-N36: indirect store via `lea rax, [rsp]; mov [rax], rcx` overwriting compact r12 save slot
+    (list "s1-neg-compact-lea-rsp-overwrite-r12" t
+      (xav-pol-dump "xfn_s1n36" 0
+        (list (list 0 "xfn_s1n36") (list 18 12) (list 14 0 4 0) (list 3 0 0 1) (list 19 12) (list 21)))
+      "R3/R4 write overwrites saved callee-saved register slot")
+    ;; S1-N37: local function attempting to shadow runtime helper `rt_alloc`
+    (list "s1-neg-nhr-shadow-rt-symbol" t
+      (xav-pol-dump "rt_alloc" 0 (list (list 0 "rt_alloc") (list 4 0 1) (list 21)))
+      "forbidden rt_* label definition in user/std IR: rt_alloc")
+    ;; S1-N38: jump-table arm skipping compact pop r12 restore
+    (list "s1-neg-nhr-jtbl-skipped-restore" t
+      (xav-pol-jtbl-dump "xfn_s1n38" 0
+        (list (list 0 "xfn_s1n38") (list 18 12) (list 4 12 1) (list 31 7 1)
+              (list 15 11 "xjtbl_s1n38") (list 44 11 11 7) (list 60 11)
+              (list 0 "xjta_s1n38") (list 19 12) (list 21)
+              (list 0 "xjtd_s1n38") (list 21))
+        '(("xjtbl_s1n38" "xjta_s1n38" "xjtd_s1n38")))
+      "R3 violation: ret with non-zero rsp=-8")))
+
+;; S1 no-heap-regs read guard across CFG joins: an arm that skips the write or reloads the save slot reaches the
+;; join holding the caller's heap register, so the read after the join must stay rejected (key 39 merges by OR).
+(def- xav-pol-neg-s1-nhr-join-cases () -> list
+  (list
+    ;; S1-N25d: the arm that writes saved r13 is verified first; the other arm reaches the join with the caller's r13
+    ;; (key 39 dirty bits union at joins, so only the caller-bits flag set at the save keeps the read rejected)
+    (list "s1-neg-nhr-join-skips-write-r13" t
+      (xav-pol-fns-dump
+        (list (list "xfn_s1n25d" 0 112 nil
+                (list (list 0 "xfn_s1n25d") (list 70 11 504) (list 22 4 11) (list 5 "be" "rt_sb_stack_err")
+                      (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                      (list 3 5 -16 12) (list 3 5 -24 13) (list 28 7 7)
+                      (list 5 "e" 91) (list 7 92) (list 0 91) (list 4 13 2) (list 7 92) (list 0 92) (list 1 0 13)
+                      (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21)))))
+      "R4 violation: read of unsaved/uninitialized heap reg r13")
+    ;; S1-N25e: one arm reloads r13 from its save slot (the caller's value again) before the join that reads it
+    (list "s1-neg-nhr-join-restored-r13" t
+      (xav-pol-fns-dump
+        (list (list "xfn_s1n25e" 0 112 nil
+                (list (list 0 "xfn_s1n25e") (list 70 11 504) (list 22 4 11) (list 5 "be" "rt_sb_stack_err")
+                      (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                      (list 3 5 -16 12) (list 3 5 -24 13) (list 28 7 7) (list 4 13 2)
+                      (list 5 "e" 91) (list 2 13 5 -24) (list 7 92) (list 0 91) (list 7 92) (list 0 92) (list 1 0 13)
+                      (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21)))))
+      "R4 violation: read of unsaved/uninitialized heap reg r13")
+    ;; S1-N25f: S1-N25d on r12 in an unguarded framed NHR function
+    (list "s1-neg-nhr-join-skips-write-r12" t
+      (xav-pol-fns-dump
+        (list (list "xfn_s1n25f" 0 80 t
+                (list (list 0 "xfn_s1n25f") (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                      (list 3 5 -16 12) (list 3 5 -24 13) (list 28 7 7)
+                      (list 5 "e" 91) (list 7 92) (list 0 91) (list 4 12 2) (list 7 92) (list 0 92) (list 1 0 12)
+                      (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21)))))
+      "R4 violation: read of unsaved/uninitialized heap reg r12")
+    ;; S1-N25g: S1-N25e on r12 in an unguarded framed NHR function
+    (list "s1-neg-nhr-join-restored-r12" t
+      (xav-pol-fns-dump
+        (list (list "xfn_s1n25g" 0 80 t
+                (list (list 0 "xfn_s1n25g") (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                      (list 3 5 -16 12) (list 3 5 -24 13) (list 28 7 7) (list 4 12 2)
+                      (list 5 "e" 91) (list 2 12 5 -16) (list 7 92) (list 0 91) (list 7 92) (list 0 92) (list 1 0 12)
+                      (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21)))))
+      "R4 violation: read of unsaved/uninitialized heap reg r12")))
+
+;; Framed unguarded 0x5A5A5A23 no-heap-regs fixture: saves r12 at [rbp-16] and r13 at [rbp-24] (rsp=-40, `body`
+;; starts at index 7), runs `body`, then restores both registers and returns.
+(def- xav-pol-nhr-fr-dump ((fname str) (body list)) -> list
+  (xav-pol-dump fname 0
+    (append (list (list 0 fname) (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                  (list 3 5 -16 12) (list 3 5 -24 13))
+            (append body (list (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21))))))
+
+;; S1 no-heap-regs save-slot reads: a live r12/r13 save slot holds the caller's heap register, so every load that may
+;; read it other than the exact `(2 12|13 5 <slot>)` restore is refused, whatever its base, width or register file,
+;; and so is the two-function leak of the caller's r13 into a GC-root register.
+(def- xav-pol-neg-s1-nhr-slot-cases () -> list
+  (let ((slot "R4 violation: read of saved heap-register slot in no-heap-regs function"))
+    (list
+      ;; S1-N49: S1-N25e with the arm's reload `mov r13, [rsp+8]` (rsp=-40 aliases [rbp-24]) instead of the rbp form
+      (list "s1-neg-nhr-slot-rsp-alias-join-r13" t
+        (xav-pol-fns-dump
+          (list (list "xfn_s1n49" 0 112 nil
+                  (list (list 0 "xfn_s1n49") (list 70 11 504) (list 22 4 11) (list 5 "be" "rt_sb_stack_err")
+                        (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                        (list 3 5 -16 12) (list 3 5 -24 13) (list 28 7 7) (list 4 13 2)
+                        (list 5 "e" 91) (list 2 13 4 8) (list 7 92) (list 0 91) (list 7 92) (list 0 92) (list 1 0 13)
+                        (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21)))))
+        (cat "xfn_s1n49@13: " slot))
+      ;; S1-N50 / S1-N51: reloads through an rbp copy and through a lea-derived frame address
+      (list "s1-neg-nhr-slot-fp-copy-reload" t
+        (xav-pol-nhr-fr-dump "xfn_s1n50" (list (list 1 9 5) (list 2 13 9 -24) (list 1 0 13)))
+        (cat "xfn_s1n50@8: " slot))
+      (list "s1-neg-nhr-slot-lea-reload" t
+        (xav-pol-nhr-fr-dump "xfn_s1n51" (list (list 14 9 5 -24) (list 2 13 9 0) (list 1 0 13)))
+        (cat "xfn_s1n51@8: " slot))
+      ;; S1-N52 / S1-N53 / S1-N54: 32-bit, zero-extended byte and sign-extended word reloads into r13
+      (list "s1-neg-nhr-slot-partial-mov32" t
+        (xav-pol-nhr-fr-dump "xfn_s1n52" (list (list 135 13 5 -24) (list 1 0 13)))
+        (cat "xfn_s1n52@7: " slot))
+      (list "s1-neg-nhr-slot-partial-movzx8" t
+        (xav-pol-nhr-fr-dump "xfn_s1n53" (list (list 38 13 5 -24) (list 1 0 13)))
+        (cat "xfn_s1n53@7: " slot))
+      (list "s1-neg-nhr-slot-partial-movsx16" t
+        (xav-pol-nhr-fr-dump "xfn_s1n54" (list (list 143 13 5 -24) (list 1 0 13)))
+        (cat "xfn_s1n54@7: " slot))
+      ;; S1-N55 / S1-N56: a direct framed read into rax and an XMM round trip (movsd xmm0, [rbp-24]; movq r13, xmm0)
+      (list "s1-neg-nhr-slot-direct-read-rax" t
+        (xav-pol-nhr-fr-dump "xfn_s1n55" (list (list 2 0 5 -24)))
+        (cat "xfn_s1n55@7: " slot))
+      (list "s1-neg-nhr-slot-xmm-roundtrip" t
+        (xav-pol-nhr-fr-dump "xfn_s1n56" (list (list 95 0 5 -24) (list 80 13 0) (list 1 0 13)))
+        (cat "xfn_s1n56@7: " slot))
+      ;; S1-N57: reload through an rbp copy offset by an unknown register
+      (list "s1-neg-nhr-slot-unknown-offset-fp" t
+        (xav-pol-nhr-fr-dump "xfn_s1n57" (list (list 1 9 5) (list 23 9 7) (list 2 13 9 -24) (list 1 0 13)))
+        "xfn_s1n57@9: R4 violation: load through a frame address of unknown offset in no-heap-regs function")
+      ;; S1-N58 / S1-N59: framed SIB load [rbp + r9*8] (r9 = -3), compact push r12 then SIB load [rsp + r9*8] (r9 = 0)
+      (list "s1-neg-nhr-slot-framed-sib" t
+        (xav-pol-nhr-fr-dump "xfn_s1n58" (list (list 4 9 -3) (list 44 13 5 9) (list 1 0 13)))
+        "xfn_s1n58@8: R4 violation: SIB load through a frame register in no-heap-regs function")
+      (list "s1-neg-nhr-slot-compact-sib" t
+        (xav-pol-dump "xfn_s1n59" 0
+          (list (list 0 "xfn_s1n59") (list 18 12) (list 4 9 0) (list 44 0 4 9) (list 19 12) (list 21)))
+        "xfn_s1n59@3: R4 violation: SIB load through a frame register in no-heap-regs function")
+      ;; S1-N60: the callee returns its caller's r13 in rax and the GC-capable caller keeps it in the rbx GC root
+      (list "s1-neg-nhr-slot-two-fn-gc-root" t
+        (xav-pol-fns-dump
+          (list (list "xfn_s1n60" 2 80 t
+                  (list (list 0 "xfn_s1n60") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7)
+                        (list 12 4 64) (list 9 "xfn_s1n60_leak") (list 1 3 0) (list 4 7 7) (list 4 6 7)
+                        (list 9 "rt_b_cons") (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21)))
+                (list "xfn_s1n60_leak" 0 80 t
+                  (list (list 0 "xfn_s1n60_leak") (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                        (list 3 5 -16 12) (list 3 5 -24 13) (list 2 13 4 8) (list 1 0 13)
+                        (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21)))))
+        (cat "xfn_s1n60_leak@7: " slot)))))
+
+;; More S1 no-heap-regs save-slot and caller-frame reads: a slot reloaded into the other heap register, a slot read
+;; after its restore, wide and misaligned overlaps, the caller's rbp in a compact frame, a SIB frame index, and callees
+;; reading a borrowing caller's slots above their return address at known and unknown offsets or via their saved rbp.
+(def- xav-pol-neg-s1-nhr-slot2-cases () -> list
+  (let ((slot "R4 violation: read of saved heap-register slot in no-heap-regs function")
+        (caller "R4 violation: no-heap-regs function reads its caller's frame"))
+    (list
+      ;; S1-N61 / S1-N62: r12 reloaded from r13's slot, and the r12 slot read after the restore (it still holds hp)
+      (list "s1-neg-nhr-slot-cross-reg-reload" t
+        (xav-pol-nhr-fr-dump "xfn_s1n61" (list (list 2 12 5 -24) (list 1 0 12)))
+        (cat "xfn_s1n61@7: " slot))
+      (list "s1-neg-nhr-slot-read-after-restore" t
+        (xav-pol-nhr-fr-dump "xfn_s1n62" (list (list 4 12 1) (list 2 12 5 -16) (list 2 0 5 -16)))
+        (cat "xfn_s1n62@9: " slot))
+      ;; S1-N63 / S1-N64: a 32-byte ymm load covering both slots and a misaligned qword load straddling them
+      (list "s1-neg-nhr-slot-ymm-wide" t
+        (xav-pol-nhr-fr-dump "xfn_s1n63" (list (list 106 0 5 -24)))
+        (cat "xfn_s1n63@7: " slot))
+      (list "s1-neg-nhr-slot-misaligned" t
+        (xav-pol-nhr-fr-dump "xfn_s1n64" (list (list 2 0 5 -20)))
+        (cat "xfn_s1n64@7: " slot))
+      ;; S1-N65: compact push r12, then a load through the caller's rbp (an unknown offset that may alias the slot)
+      (list "s1-neg-nhr-slot-compact-caller-rbp" t
+        (xav-pol-dump "xfn_s1n65" 0 (list (list 0 "xfn_s1n65") (list 18 12) (list 2 0 5 -16) (list 19 12) (list 21)))
+        "xfn_s1n65@2: R4 violation: load through a frame address of unknown offset in no-heap-regs function")
+      ;; S1-N66: unscaled SIB load whose index is the frame address of the slot
+      (list "s1-neg-nhr-slot-sib-frame-index" t
+        (xav-pol-nhr-fr-dump "xfn_s1n66" (list (list 14 9 5 -24) (list 4 10 0) (list 187 0 10 9)))
+        "xfn_s1n66@9: R4 violation: SIB load through a frame register in no-heap-regs function")
+      ;; S1-N67 / S1-N68: a borrowing framed NHR caller calls a leaf reading its r12 slot at [rsp+24], and a framed
+      ;; NHR callee reading it at [rbp+32] (the callee's own save slots do not cover its caller's frame)
+      (list "s1-neg-nhr-callee-reads-caller-slot" t
+        (xav-pol-fns-dump
+          (list (list "xfn_s1n67" 0 80 t
+                  (list (list 0 "xfn_s1n67") (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                        (list 3 5 -16 12) (list 3 5 -24 13) (list 4 12 1) (list 4 13 2) (list 9 "xfn_s1n67_leaf")
+                        (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21)))
+                (list "xfn_s1n67_leaf" 0 80 t (list (list 0 "xfn_s1n67_leaf") (list 2 0 4 24) (list 21)))))
+        (cat "xfn_s1n67_leaf@1: " caller))
+      (list "s1-neg-nhr-framed-callee-reads-caller-slot" t
+        (xav-pol-fns-dump
+          (list (list "xfn_s1n68" 0 80 t
+                  (list (list 0 "xfn_s1n68") (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                        (list 3 5 -16 12) (list 3 5 -24 13) (list 4 12 1) (list 4 13 2) (list 9 "xfn_s1n68_g")
+                        (list 1 13 0) (list 1 0 13) (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5)
+                        (list 21)))
+                (list "xfn_s1n68_g" 0 80 t
+                  (list (list 0 "xfn_s1n68_g") (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                        (list 3 5 -16 12) (list 3 5 -24 13) (list 2 0 5 32)
+                        (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21)))))
+        (cat "xfn_s1n68_g@7: " caller))
+      ;; S1-N69: a leaf reading the first word above its return address (the boundary of the caller-frame rule)
+      (list "s1-neg-nhr-leaf-reads-first-caller-word" t
+        (xav-pol-dump "xfn_s1n69" 0 (list (list 0 "xfn_s1n69") (list 2 0 4 8) (list 21)))
+        (cat "xfn_s1n69@1: " caller))
+      ;; S1-N70 / S1-N71: S1-N67's leaf reaching the slot through an unknown offset (rsp copy plus rdi = 24) or a SIB
+      ;; address [rsp + r9*8] (r9 = 3): a callee without live slots of its own still may not reach its caller's frame
+      (list "s1-neg-nhr-callee-unknown-offset-caller-slot" t
+        (xav-pol-fns-dump
+          (list (list "xfn_s1n70" 0 80 t
+                  (list (list 0 "xfn_s1n70") (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                        (list 3 5 -16 12) (list 3 5 -24 13) (list 4 12 1) (list 4 13 2) (list 4 7 24)
+                        (list 9 "xfn_s1n70_leaf") (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21)))
+                (list "xfn_s1n70_leaf" 0 80 t
+                  (list (list 0 "xfn_s1n70_leaf") (list 1 9 4) (list 23 9 7) (list 2 0 9 0) (list 21)))))
+        "xfn_s1n70_leaf@3: R4 violation: load through a frame address of unknown offset in no-heap-regs function")
+      (list "s1-neg-nhr-callee-sib-caller-slot" t
+        (xav-pol-fns-dump
+          (list (list "xfn_s1n71" 0 80 t
+                  (list (list 0 "xfn_s1n71") (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                        (list 3 5 -16 12) (list 3 5 -24 13) (list 4 12 1) (list 4 13 2) (list 9 "xfn_s1n71_leaf")
+                        (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21)))
+                (list "xfn_s1n71_leaf" 0 80 t
+                  (list (list 0 "xfn_s1n71_leaf") (list 4 9 3) (list 44 0 4 9) (list 21)))))
+        "xfn_s1n71_leaf@2: R4 violation: SIB load through a frame register in no-heap-regs function")
+      ;; S1-N73 / S1-N74: a framed NHR callee loading its saved rbp (the borrowing caller's rbp, which no frame map
+      ;; follows) to reach the caller's slot, through rbp and through its rsp alias [rsp+8] (rsp=-16)
+      (list "s1-neg-nhr-callee-saved-rbp-caller-slot" t
+        (xav-pol-fns-dump
+          (list (list "xfn_s1n73" 0 80 t
+                  (list (list 0 "xfn_s1n73") (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                        (list 3 5 -16 12) (list 3 5 -24 13) (list 4 12 1) (list 4 13 2) (list 9 "xfn_s1n73_g")
+                        (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21)))
+                (list "xfn_s1n73_g" 0 80 t
+                  (list (list 0 "xfn_s1n73_g") (list 18 5) (list 1 5 4) (list 20 0) (list 2 9 5 0) (list 2 0 9 -16)
+                        (list 1 4 5) (list 19 5) (list 21)))))
+        "xfn_s1n73_g@4: R4 violation: no-heap-regs function reads its saved rbp")
+      (list "s1-neg-nhr-saved-rbp-rsp-alias" t
+        (xav-pol-dump "xfn_s1n74" 0
+          (list (list 0 "xfn_s1n74") (list 18 5) (list 1 5 4) (list 20 0) (list 2 9 4 8) (list 2 0 9 -16)
+                (list 1 4 5) (list 19 5) (list 21)))
+        "xfn_s1n74@4: R4 violation: no-heap-regs function reads its saved rbp")
+      ;; S1-N72: air-mir-neg-r34-h1-acr-actor-two-hop in a GC-capable function (outside mir-nhr the load through the
+      ;; ACR actor TC pointer is allowed, and its two-hop taint must still refuse the store through the loaded word)
+      (list "s1-neg-acr-actor-two-hop-gc-fn" t
+        (xav-pol-dump "xfn_s1n72" 0
+          (list (list 0 "xfn_s1n72") (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 122888) (list 2 2 1 32)
+                (list 3 2 208 7) (list 4 7 7) (list 4 6 7) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21)))
+        "xfn_s1n72@6: store through frame-derived address of unknown offset"))))
+
+;; Positive twins of S1-N49..S1-N74: with r12/r13 saved, a no-heap-regs function still spills and reloads its own
+;; frame word through rbp, rsp and an rbp copy (GPR and XMM), loads through argument pointers (qword, movsd, SIB) and
+;; borrows r12 again after its exact restore, and a leaf may still load its return address word or its own pushes.
+(def- xav-pol-pos-s1-nhr-slot-cases () -> list
+  (list
+    ;; S1-P8: own spill slot [rbp-32] == [rsp] written once and read back four ways while both slots are live
+    (list "s1-pos-nhr-own-spill-reload-while-saved" t
+      (xav-pol-nhr-fr-dump "xfn_s1p8"
+        (list (list 4 13 2) (list 3 5 -32 13) (list 2 0 5 -32) (list 2 1 4 0) (list 1 9 5) (list 2 2 9 -32)
+              (list 95 0 4 0))))
+    ;; S1-P9: loads through argument pointers while both slots are live
+    (list "s1-pos-nhr-arg-loads-while-saved" t
+      (xav-pol-nhr-fr-dump "xfn_s1p9" (list (list 2 0 7 8) (list 95 1 7 16) (list 44 2 7 6))))
+    ;; S1-P10: the exact restore of r12, then a fresh borrow that may be read
+    (list "s1-pos-nhr-reborrow-after-restore" t
+      (xav-pol-nhr-fr-dump "xfn_s1p10" (list (list 4 12 1) (list 2 12 5 -16) (list 4 12 3) (list 1 0 12))))
+    ;; S1-P11 (boundary twin of S1-N69): a leaf loading its own return address word, which the R2-03 return-address
+    ;; rules track, not the caller-frame guard
+    (list "s1-pos-nhr-leaf-reads-own-return-address" t
+      (xav-pol-dump "xfn_s1p11" 0 (list (list 0 "xfn_s1p11") (list 2 1 4 0) (list 4 1 0) (list 4 0 8) (list 21))))
+    ;; S1-P12 (twin of S1-N74 without a saved rbp): a compact leaf reading back the rbx it pushed at [entry-8]
+    (list "s1-pos-nhr-compact-reads-own-push-slot" t
+      (xav-pol-dump "xfn_s1p12" 0 (list (list 0 "xfn_s1p12") (list 18 3) (list 2 0 4 0) (list 19 3) (list 21))))))
+
+;; Framed unguarded 0x5A5A5A23 no-heap-regs fixture that saves and restores r12 at [rbp-16] and r13 at [rbp-24], then
+;; tears its frame down (`mov rsp, rbp` at index 9, rsp=-8) and runs `tail`.
+(def- xav-pol-nhr-td-dump ((fname str) (tail list)) -> list
+  (xav-pol-dump fname 0
+    (append (list (list 0 fname) (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 24)
+                  (list 3 5 -16 12) (list 3 5 -24 13) (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5))
+            tail)))
+
+;; Framed no-heap-regs fixture shaped like xa-be-x64-emit-v-extract-mem: xmm15 saved at [rsp], zeroed and staged at
+;; [rbp-48] (`mid` starts at index 9; the bytes [rbp-32, rbp-24) above the vector were never written), then `mid`, the
+;; xmm15 restore, `add rsp, 16` (which rewrites the flags) and the epilogue.
+(def- xav-pol-nhr-lane-dump ((fname str) (mid list)) -> list
+  (xav-pol-dump fname 0
+    (append (list (list 0 fname) (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 40) (list 12 4 16) (list 98 4 0 15)
+                  (list 168 15 15) (list 98 5 -48 15))
+            (append mid (list (list 97 15 4 0) (list 11 4 16) (list 1 0 11) (list 1 4 5) (list 19 5) (list 21))))))
+
+;; S1 no-heap-regs dead stack bytes (R170 HIGH-1): pop, add rsp and `mov rsp, rbp` free stack bytes that still hold a
+;; caller's r12, r13 or rbp, so a function may load only bytes it wrote since it last allocated them, whatever reads them
+;; (GPR, XMM, lock xadd / xchg / cmpxchg or pop) and on every path; here `push r13; pop r13; sub rsp, 8` re-exposes one.
+(def- xav-pol-neg-s1-nhr-dead-cases () -> list
+  (let ((u "R4 violation: read of stack bytes this frame has not written since allocating them"))
+    (list
+      ;; S1-N75 / S1-N76 / S1-N77: the dead slot read by mov, by pop, and (r12's) by movsd + movq
+      (list "s1-neg-nhr-dead-slot-mov" t
+        (xav-pol-dump "xfn_s1n75" 0 '((0 "xfn_s1n75") (18 13) (19 13) (12 4 8) (2 0 4 0) (11 4 8) (21)))
+        (cat "xfn_s1n75@4: " u))
+      (list "s1-neg-nhr-dead-slot-pop" t
+        (xav-pol-dump "xfn_s1n76" 0 '((0 "xfn_s1n76") (18 13) (19 13) (12 4 8) (19 0) (21)))
+        (cat "xfn_s1n76@4: " u))
+      (list "s1-neg-nhr-dead-slot-xmm" t
+        (xav-pol-dump "xfn_s1n77" 0 '((0 "xfn_s1n77") (18 12) (19 12) (12 4 8) (95 0 4 0) (80 0 0) (11 4 8) (21)))
+        (cat "xfn_s1n77@4: " u))
+      ;; S1-N78 / S1-N79 / S1-N80: the dead slot read into rax by lock xadd, xchg and cmpxchg
+      (list "s1-neg-nhr-dead-slot-xadd" t
+        (xav-pol-dump "xfn_s1n78" 0 '((0 "xfn_s1n78") (18 13) (19 13) (12 4 8) (4 0 0) (72 4 0 0) (11 4 8) (21)))
+        (cat "xfn_s1n78@5: " u))
+      (list "s1-neg-nhr-dead-slot-xchg" t
+        (xav-pol-dump "xfn_s1n79" 0 '((0 "xfn_s1n79") (18 13) (19 13) (12 4 8) (4 0 0) (73 4 0 0) (11 4 8) (21)))
+        (cat "xfn_s1n79@5: " u))
+      (list "s1-neg-nhr-dead-slot-cmpxchg" t
+        (xav-pol-dump "xfn_s1n80" 0 '((0 "xfn_s1n80") (18 13) (19 13) (12 4 8) (4 0 0) (74 4 0 0) (11 4 8) (21)))
+        (cat "xfn_s1n80@5: " u))
+      ;; S1-N81 / S1-N82: a byte store leaves the other seven bytes of the qword unwritten, and only one arm rewrites
+      ;; the slot before the join that reads it
+      (list "s1-neg-nhr-dead-slot-byte-store" t
+        (xav-pol-dump "xfn_s1n81" 0
+          '((0 "xfn_s1n81") (18 13) (19 13) (12 4 8) (4 0 0) (39 4 0 0) (2 0 4 0) (11 4 8) (21)))
+        (cat "xfn_s1n81@6: " u))
+      (list "s1-neg-nhr-dead-slot-one-arm" t
+        (xav-pol-dump "xfn_s1n82" 0
+          '((0 "xfn_s1n82") (18 13) (19 13) (12 4 8) (28 7 7) (5 "e" 91) (7 92) (0 91) (142 4 0 8) (0 92) (2 0 4 0)
+            (11 4 8) (21)))
+        (cat "xfn_s1n82@10: " u))
+      ;; S1-N98: each arm rewrites the slot the other leaves dead (the join unions both sets) and the join reads one
+      (list "s1-neg-nhr-dead-slot-crossed-arms" t
+        (xav-pol-dump "xfn_s1n98" 0
+          '((0 "xfn_s1n98") (12 4 16) (28 7 7) (5 "e" 91) (142 4 0 8) (7 92) (0 91) (142 4 8 8) (0 92) (2 0 4 8)
+            (11 4 16) (21)))
+        (cat "xfn_s1n98@9: " u))
+      ;; S1-N83: a GC-capable caller keeps the leaked r13 in the rbx GC root across rt_b_cons
+      (list "s1-neg-nhr-dead-slot-two-fn-gc-root" t
+        (xav-pol-fns-dump
+          '(("xfn_s1n83" 2 80 t ((0 "xfn_s1n83") (18 5) (1 5 4) (20 2) (18 3) (20 7) (12 4 64) (9 "xfn_s1n83_leak")
+                                 (1 3 0) (4 7 7) (4 6 7) (9 "rt_b_cons") (2 3 5 -16) (1 4 5) (19 5) (21)))
+            ("xfn_s1n83_leak" 0 80 t ((0 "xfn_s1n83_leak") (18 13) (19 13) (12 4 8) (2 0 4 0) (11 4 8) (21)))))
+        (cat "xfn_s1n83_leak@4: " u)))))
+
+;; More S1 dead stack bytes: a framed no-heap-regs frame torn down and re-allocated by sub rsp or by a fresh frame, the
+;; caller's rbp reloaded after `push rbp; pop rbp` (alone, by pop, and in a three-function GC-root chain), a dead
+;; callee's frame read below the caller's rsp, and near misses of the x64 lane idiom (xav-amir-us-shift-out-p).
+(def- xav-pol-neg-s1-nhr-dead2-cases () -> list
+  (let ((u "R4 violation: read of stack bytes this frame has not written since allocating them")
+        (rbp-leak '((18 5) (19 5) (12 4 8) (2 9 4 0) (2 0 9 -16) (11 4 8) (21))))
+    (list
+      ;; S1-N84 / S1-N85 / S1-N86: the torn-down r13 slot [rbp-24] read after sub rsp, 24, after pop rbp and sub rsp,
+      ;; 32, and through a fresh frame's [rbp-24]
+      (list "s1-neg-nhr-teardown-sub-rsp" t
+        (xav-pol-nhr-td-dump "xfn_s1n84" '((12 4 24) (2 0 4 0) (11 4 24) (19 5) (21)))
+        (cat "xfn_s1n84@11: " u))
+      (list "s1-neg-nhr-teardown-pop-rbp-sub-rsp" t
+        (xav-pol-nhr-td-dump "xfn_s1n85" '((19 5) (12 4 32) (2 0 4 0) (11 4 32) (21)))
+        (cat "xfn_s1n85@12: " u))
+      (list "s1-neg-nhr-teardown-reframe" t
+        (xav-pol-nhr-td-dump "xfn_s1n86" '((19 5) (18 5) (1 5 4) (20 0) (12 4 24) (2 0 5 -24) (1 4 5) (19 5) (21)))
+        (cat "xfn_s1n86@15: " u))
+      ;; S1-N87 / S1-N88: the caller's rbp reloaded by mov and by pop after `push rbp; pop rbp; sub rsp, 8`
+      (list "s1-neg-nhr-dead-saved-rbp" t (xav-pol-dump "xfn_s1n87" 0 (cons '(0 "xfn_s1n87") rbp-leak))
+        (cat "xfn_s1n87@4: " u))
+      (list "s1-neg-nhr-dead-saved-rbp-pop" t
+        (xav-pol-dump "xfn_s1n88" 0 '((0 "xfn_s1n88") (18 5) (19 5) (12 4 8) (19 9) (2 0 9 -16) (21)))
+        (cat "xfn_s1n88@4: " u))
+      ;; S1-N89: a GC-capable caller, a borrowing framed NHR middle and the leaf reading the middle's r12 slot through
+      ;; the reloaded rbp, whose result reaches the rbx GC root across rt_b_cons
+      (list "s1-neg-nhr-dead-saved-rbp-three-fn" t
+        (xav-pol-fns-dump
+          (list '("xfn_s1n89" 2 80 t ((0 "xfn_s1n89") (18 5) (1 5 4) (20 2) (18 3) (20 7) (12 4 64) (9 "xfn_s1n89_mid")
+                                      (1 3 0) (4 7 7) (4 6 7) (9 "rt_b_cons") (2 3 5 -16) (1 4 5) (19 5) (21)))
+                '("xfn_s1n89_mid" 0 80 t ((0 "xfn_s1n89_mid") (18 5) (1 5 4) (20 1515870755) (12 4 24) (3 5 -16 12)
+                                          (3 5 -24 13) (4 12 1) (4 13 2) (9 "xfn_s1n89_leaf") (1 13 0) (1 0 13)
+                                          (2 12 5 -16) (2 13 5 -24) (1 4 5) (19 5) (21)))
+                (list "xfn_s1n89_leaf" 0 80 t (cons '(0 "xfn_s1n89_leaf") rbp-leak))))
+        (cat "xfn_s1n89_leaf@4: " u))
+      ;; S1-N90 / S1-N91: after a call the caller reads its callee's dead r13 save slot below its rsp, by mov and by pop
+      (list "s1-neg-nhr-dead-callee-frame" t
+        (xav-pol-fns-dump
+          '(("xfn_s1n90" 0 80 t ((0 "xfn_s1n90") (12 4 8) (9 "xfn_s1n90_g") (12 4 16) (2 0 4 0) (11 4 24) (21)))
+            ("xfn_s1n90_g" 0 80 t ((0 "xfn_s1n90_g") (18 13) (19 13) (21)))))
+        (cat "xfn_s1n90@4: " u))
+      (list "s1-neg-nhr-dead-callee-frame-pop" t
+        (xav-pol-fns-dump
+          '(("xfn_s1n91" 0 80 t ((0 "xfn_s1n91") (12 4 8) (9 "xfn_s1n91_g") (12 4 16) (19 0) (11 4 16) (21)))
+            ("xfn_s1n91_g" 0 80 t ((0 "xfn_s1n91_g") (18 13) (19 13) (21)))))
+        (cat "xfn_s1n91@4: " u))
+      ;; S1-N92..S1-N97: the 8-byte load of the top i32 lane (4 unwritten bytes above the vector) without the shift,
+      ;; with a shift too short to discard them, with setc reading the CF the shl took from one, shifting another
+      ;; register, with unwritten LOW bytes, and with a label between the load and the shift
+      (list "s1-neg-nhr-lane-no-shift" t (xav-pol-nhr-lane-dump "xfn_s1n92" '((2 11 5 -36))) (cat "xfn_s1n92@9: " u))
+      (list "s1-neg-nhr-lane-short-shift" t
+        (xav-pol-nhr-lane-dump "xfn_s1n93" '((2 11 5 -36) (34 11 24) (36 11 24))) (cat "xfn_s1n93@9: " u))
+      (list "s1-neg-nhr-lane-setc-cf" t
+        (xav-pol-nhr-lane-dump "xfn_s1n94" '((2 11 5 -36) (34 11 32) (140 "b" 0))) (cat "xfn_s1n94@9: " u))
+      (list "s1-neg-nhr-lane-other-reg" t
+        (xav-pol-nhr-lane-dump "xfn_s1n95" '((2 11 5 -36) (34 9 32) (36 9 32))) (cat "xfn_s1n95@9: " u))
+      (list "s1-neg-nhr-lane-low-bytes" t
+        (xav-pol-nhr-lane-dump "xfn_s1n96" '((142 5 -24 0) (2 11 5 -28) (34 11 32) (36 11 32))) (cat "xfn_s1n96@10: " u))
+      (list "s1-neg-nhr-lane-label-between" t
+        (xav-pol-nhr-lane-dump "xfn_s1n97" '((2 11 5 -36) (0 99) (34 11 32) (36 11 32))) (cat "xfn_s1n97@9: " u))
+      ;; S1-N99 / S1-N100 / S1-N101: a right shift first moves the unwritten bytes down instead of discarding them, an
+      ;; XMM load has no shift-out (the shl names a GPR), and a label after the shl lets its CF and OF leave the run
+      (list "s1-neg-nhr-lane-sar-first" t
+        (xav-pol-nhr-lane-dump "xfn_s1n99" '((2 11 5 -36) (36 11 32) (36 11 32))) (cat "xfn_s1n99@9: " u))
+      (list "s1-neg-nhr-lane-xmm-load" t
+        (xav-pol-nhr-lane-dump "xfn_s1n100" '((95 11 5 -36) (34 11 32) (36 11 32))) (cat "xfn_s1n100@9: " u))
+      (list "s1-neg-nhr-lane-label-after-shl" t
+        (xav-pol-nhr-lane-dump "xfn_s1n101" '((2 11 5 -36) (34 11 32) (0 98) (36 11 32))) (cat "xfn_s1n101@9: " u))
+      ;; S1-N102 / S1-N103: jo after the sar (a multi-bit shift leaves OF undefined, so it rewrites no flag for good)
+      ;; and cmovo right after the shl
+      (list "s1-neg-nhr-lane-jo-after-sar" t
+        (xav-pol-nhr-lane-dump "xfn_s1n102" '((2 11 5 -36) (34 11 32) (36 11 32) (5 "o" 99) (0 99)))
+        (cat "xfn_s1n102@9: " u))
+      (list "s1-neg-nhr-lane-cmov-after-shl" t
+        (xav-pol-nhr-lane-dump "xfn_s1n103" '((2 11 5 -36) (34 11 32) (76 "o" 0 11) (36 11 32)))
+        (cat "xfn_s1n103@9: " u))
+      ;; S1-N104 / S1-N105: jo, and adc, between the shl and the cmp that would rewrite the flags
+      (list "s1-neg-nhr-lane-jcc-before-cmp" t
+        (xav-pol-nhr-lane-dump "xfn_s1n104" '((2 11 5 -36) (34 11 32) (5 "o" 99) (10 11 0) (0 99) (36 11 32)))
+        (cat "xfn_s1n104@9: " u))
+      (list "s1-neg-nhr-lane-adc-before-cmp" t
+        (xav-pol-nhr-lane-dump "xfn_s1n105" '((2 11 5 -36) (34 11 32) (29 0 0) (10 11 0) (36 11 32)))
+        (cat "xfn_s1n105@9: " u)))))
+
+;; Positive twins of S1-N75..S1-N97: a no-heap-regs function may read stack bytes it rewrote since allocating them (a
+;; qword imm, both arms of a join, two dwords, the byte it stored, a 16-byte XMM store) or its own push, and the x64
+;; v.extract-mem lane idiom may load past the staged vector when its shl discards every unwritten byte and the flags
+;; are rewritten before anything reads them.
+(def- xav-pol-pos-s1-nhr-dead-cases () -> list
+  (list
+    ;; S1-P13 / S1-P14: the re-exposed slot rewritten before the read, on one path and on both arms of a join
+    (list "s1-pos-nhr-dead-slot-rewritten" t
+      (xav-pol-dump "xfn_s1p13" 0 '((0 "xfn_s1p13") (18 13) (19 13) (12 4 8) (142 4 0 8) (2 0 4 0) (11 4 8) (21))))
+    (list "s1-pos-nhr-dead-slot-both-arms" t
+      (xav-pol-dump "xfn_s1p14" 0
+        '((0 "xfn_s1p14") (18 13) (19 13) (12 4 8) (28 7 7) (5 "e" 91) (142 4 0 8) (7 92) (0 91) (142 4 0 16) (0 92)
+          (2 0 4 0) (11 4 8) (21))))
+    ;; S1-P15 / S1-P16 / S1-P17: two dword stores cover the qword read, a byte read of the stored byte, the high qword of
+    ;; a 16-byte XMM store
+    (list "s1-pos-nhr-dead-slot-two-dwords" t
+      (xav-pol-dump "xfn_s1p15" 0
+        '((0 "xfn_s1p15") (18 13) (19 13) (12 4 8) (4 0 0) (136 4 0 0) (136 4 4 0) (2 0 4 0) (11 4 8) (21))))
+    (list "s1-pos-nhr-dead-slot-byte-roundtrip" t
+      (xav-pol-dump "xfn_s1p16" 0 '((0 "xfn_s1p16") (18 13) (19 13) (12 4 8) (4 0 0) (39 4 0 0) (38 0 4 0) (11 4 8) (21))))
+    (list "s1-pos-nhr-dead-slot-xmm-store" t
+      (xav-pol-dump "xfn_s1p17" 0 '((0 "xfn_s1p17") (18 13) (19 13) (12 4 16) (98 4 0 0) (2 0 4 8) (11 4 16) (21))))
+    ;; S1-P18: a torn-down frame re-allocated, written and read; S1-P19: values pushed over a popped slot and over bytes
+    ;; sub rsp allocated and add rsp freed, then popped
+    (list "s1-pos-nhr-teardown-rewritten" t
+      (xav-pol-nhr-td-dump "xfn_s1p18" '((12 4 8) (3 4 0 7) (2 0 4 0) (11 4 8) (19 5) (21))))
+    (list "s1-pos-nhr-dead-slot-push-pop" t
+      (xav-pol-dump "xfn_s1p19" 0 '((0 "xfn_s1p19") (18 13) (19 13) (18 7) (19 1) (12 4 8) (11 4 8) (18 7) (19 0) (21))))
+    ;; S1-P20 / S1-P21 / S1-P22: the top lane of i32 (shl/sar 32), i16 (48) and u8 (shl 56, shr 56) lanes
+    (list "s1-pos-nhr-lane-i32" t (xav-pol-nhr-lane-dump "xfn_s1p20" '((2 11 5 -36) (34 11 32) (36 11 32))))
+    (list "s1-pos-nhr-lane-i16" t (xav-pol-nhr-lane-dump "xfn_s1p21" '((2 11 5 -34) (34 11 48) (36 11 48))))
+    (list "s1-pos-nhr-lane-u8" t (xav-pol-nhr-lane-dump "xfn_s1p22" '((2 11 5 -33) (34 11 56) (35 11 56))))
+    ;; S1-P23: the i32 lane with a copy and a cmp (which rewrites the flags) between the shl and the sar
+    (list "s1-pos-nhr-lane-cmp-rewrites-flags" t
+      (xav-pol-nhr-lane-dump "xfn_s1p23" '((2 11 5 -36) (34 11 32) (1 9 11) (10 9 0) (36 11 32))))))
+
+;; Neon-Rev R189 scope seals: a framed `0x5A5A5A__` push-i binds r12/r13 to its frame only in a mir-nhr function (a
+;; header elsewhere, or an invalid sentinel, is refused, never a slot count), and EVERY function may load only stack
+;; bytes it wrote since allocating them, never through a SIB or unknown-offset frame address nor above its return
+;; address, so no caller harvests a mir-nhr callee's dead r12/r13 save and no callee reads its caller's dead bytes.
+(def- xav-pol-neg-s1-nhr-scope-cases () -> list
+  (let ((u "R4 violation: read of stack bytes this frame has not written since allocating them")
+        (h "R4 violation: no-heap-regs frame header push-i ")
+        (o " outside no-heap-regs function"))
+    (list
+      ;; S1-N106 (R189 CRIT-1 poc_f): a pre-prologue instruction no longer hides the header from mir-nhr, so the
+      ;; no-heap-regs read guards refuse the live r13 slot (then the saved rbp, the caller's frame and unsaved r13)
+      (list "s1-neg-nhr-hdr-pre-prologue" t
+        (xav-pol-dump "xfn_s1n106" 0
+          '((0 "xfn_s1n106") (4 0 0) (18 5) (1 5 4) (20 1515870722) (12 4 16) (3 5 -16 13) (2 0 5 -16) (2 1 5 0)
+            (2 2 5 16) (1 6 13) (1 4 5) (19 5) (21)))
+        "xfn_s1n106@7: R4 violation: read of saved heap-register slot in no-heap-regs function")
+      ;; S1-N119 / S1-N120 / S1-N121: poc_f behind a prefix the canonical prologue scan never skipped (push / pop, a
+      ;; balanced rsp move, a hot path's `ret`): the function is still no-heap-regs, so the same guards refuse it
+      (list "s1-neg-nhr-hdr-push-pop-prefix" t
+        (xav-pol-dump "xfn_s1n119" 0
+          '((0 "xfn_s1n119") (18 3) (19 3) (18 5) (1 5 4) (20 1515870722) (12 4 16) (3 5 -16 13) (2 0 5 -16) (2 1 5 0)
+            (2 2 5 16) (1 6 13) (1 4 5) (19 5) (21)))
+        "xfn_s1n119@8: R4 violation: read of saved heap-register slot in no-heap-regs function")
+      (list "s1-neg-nhr-hdr-rsp-prefix" t
+        (xav-pol-dump "xfn_s1n120" 0
+          '((0 "xfn_s1n120") (12 4 8) (11 4 8) (18 5) (1 5 4) (20 1515870722) (12 4 16) (3 5 -16 13) (2 0 5 -16)
+            (2 1 5 0) (2 2 5 16) (1 6 13) (1 4 5) (19 5) (21)))
+        "xfn_s1n120@8: R4 violation: read of saved heap-register slot in no-heap-regs function")
+      (list "s1-neg-nhr-hdr-cold-bridge" t
+        (xav-pol-dump "xfn_s1n121" 0
+          '((0 "xfn_s1n121") (28 7 7) (5 "ne" 92) (4 0 7) (21) (0 92) (18 5) (1 5 4) (20 1515870722) (12 4 16)
+            (3 5 -16 13) (2 0 5 -16) (2 1 5 0) (2 2 5 16) (1 6 13) (1 4 5) (19 5) (21)))
+        "xfn_s1n121@11: R4 violation: read of saved heap-register slot in no-heap-regs function")
+      ;; S1-N107 (poc_e2): a canonical header in a function that a GC frame and rt_b_cons keep out of mir-nhr
+      (list "s1-neg-nhr-hdr-gc-reframe" t
+        (xav-pol-dump "xfn_s1n107" 0
+          '((0 "xfn_s1n107") (18 5) (1 5 4) (20 1515870722) (12 4 16) (3 5 -16 13) (1 4 5) (19 5) (18 5) (1 5 4)
+            (20 1) (12 4 16) (2 0 5 -16) (13 0 7) (5 "ne" 1) (3 5 -16 0) (4 7 0) (4 6 0) (9 "rt_b_cons") (2 0 5 -16)
+            (1 4 5) (19 5) (21) (0 1) (4 0 0) (1 4 5) (19 5) (21)))
+        (cat "xfn_s1n107@3: " h "1515870722" o))
+      ;; S1-N108 / S1-N109: a header in a GC-capable function and a malformed 0x5A5A5A22 sentinel (q12 == q13) in a
+      ;; mir-nhr leaf, which rt_restore_heap_regs would still act on
+      (list "s1-neg-nhr-hdr-gc-function" t
+        (xav-pol-dump "xfn_s1n108" 1 '((0 "xfn_s1n108") (18 5) (1 5 4) (20 1515870755) (4 0 7) (1 4 5) (19 5) (21)))
+        (cat "xfn_s1n108@3: " h "1515870755" o))
+      (list "s1-neg-nhr-hdr-invalid-sentinel" t
+        (xav-pol-dump "xfn_s1n109" 0 '((0 "xfn_s1n109") (18 5) (1 5 4) (20 1515870754) (1 4 5) (19 5) (21)))
+        "xfn_s1n109@3: R4 violation: malformed no-heap-regs frame header push-i 1515870754")
+      ;; S1-N118: a prologue count of 65536 or more, whose frame the GC never scans, so a pointer kept in a slot across
+      ;; a GC call could come back stale
+      (list "s1-neg-prologue-count-gc-skips" t
+        (xav-pol-dump "xfn_s1n118" 1
+          '((0 "xfn_s1n118") (18 5) (1 5 4) (20 65536) (12 4 8) (4 7 0) (4 6 0) (9 "rt_b_cons") (3 5 -16 0) (4 7 0)
+            (4 6 0) (9 "rt_b_cons") (2 0 5 -16) (1 4 5) (19 5) (21)))
+        "xfn_s1n118@3: prologue push-i 65536 is no GC slot count (the GC scans only counts below 65536)")
+      ;; S1-N110 (R189 HIGH-1 poc_h4): a GC-capable caller allocates over a mir-nhr callee's dead frame, loads the r12
+      ;; it pushed there and stores through it before rt_b_cons
+      (list "s1-neg-dead-callee-r12-gc-caller" t
+        (xav-pol-fns-dump
+          '(("xfn_s1n110_g" 0 80 t ((0 "xfn_s1n110_g") (18 12) (19 12) (21)))
+            ("xfn_s1n110" 1 80 t ((0 "xfn_s1n110") (18 5) (1 5 4) (20 1) (12 4 16) (4 0 0) (3 5 -16 0) (9 "xfn_s1n110_g")
+                                  (12 4 16) (2 0 4 0) (4 1 3735928559) (3 0 0 1) (4 7 0) (4 6 0) (9 "rt_b_cons")
+                                  (1 4 5) (19 5) (21)))))
+        (cat "xfn_s1n110@9: " u))
+      ;; S1-N111 (poc_h3): the caller tears down and reframes, then roots the dead r13 in a GC slot across rt_b_cons
+      (list "s1-neg-dead-callee-r13-reframe-root" t
+        (xav-pol-fns-dump
+          '(("xfn_s1n111_g" 0 80 t ((0 "xfn_s1n111_g") (18 13) (19 13) (21)))
+            ("xfn_s1n111" 1 80 t ((0 "xfn_s1n111") (18 5) (1 5 4) (20 1) (12 4 16) (4 0 0) (3 5 -16 0) (9 "xfn_s1n111_g")
+                                  (1 4 5) (19 5) (18 5) (1 5 4) (20 5) (12 4 48) (2 0 5 -40) (13 0 7) (5 "ne" 1)
+                                  (4 1 0) (3 5 -16 0) (3 5 -24 1) (3 5 -32 1) (3 5 -40 1) (3 5 -48 1) (4 7 0) (4 6 0)
+                                  (9 "rt_b_cons") (2 0 5 -16) (1 4 5) (19 5) (21) (0 1) (4 0 0) (1 4 5) (19 5)
+                                  (21)))))
+        (cat "xfn_s1n111@14: " u))
+      ;; S1-N112 (poc_h5): an unframed caller that a dead push-i keeps out of mir-nhr
+      (list "s1-neg-dead-callee-r13-unframed" t
+        (xav-pol-fns-dump
+          '(("xfn_s1n112_g" 0 80 t ((0 "xfn_s1n112_g") (18 13) (19 13) (21)))
+            ("xfn_s1n112" 0 80 t ((0 "xfn_s1n112") (12 4 8) (9 "xfn_s1n112_g") (12 4 16) (2 0 4 0) (11 4 24) (21)
+                                  (20 1)))))
+        (cat "xfn_s1n112@4: " u))
+      ;; S1-N113 / S1-N114: the dead r13 read by a SIB load off rsp, and the dead r12 through a frame address of
+      ;; unknown offset (either may reach below rsp too)
+      (list "s1-neg-dead-callee-sib-rsp" t
+        (xav-pol-fns-dump
+          '(("xfn_s1n113_g" 0 80 t ((0 "xfn_s1n113_g") (18 13) (19 13) (21)))
+            ("xfn_s1n113" 0 80 t ((0 "xfn_s1n113") (12 4 8) (9 "xfn_s1n113_g") (12 4 16) (4 1 0) (187 0 4 1)
+                                  (4 0 0) (11 4 24) (21) (20 1)))))
+        "xfn_s1n113@5: R4 violation: SIB load through a frame register")
+      (list "s1-neg-dead-callee-unknown-offset" t
+        (xav-pol-fns-dump
+          '(("xfn_s1n114_g" 0 80 t ((0 "xfn_s1n114_g") (18 12) (19 12) (21)))
+            ("xfn_s1n114" 1 80 t ((0 "xfn_s1n114") (18 5) (1 5 4) (20 1) (12 4 16) (4 0 0) (3 5 -16 0) (9 "xfn_s1n114_g")
+                                  (12 4 16) (4 1 0) (14 9 4 0) (23 9 1) (2 0 9 0) (4 7 0) (4 6 0) (9 "rt_b_cons")
+                                  (1 4 5) (19 5) (21)))))
+        "xfn_s1n114@12: R4 violation: load through a frame address of unknown offset")
+      ;; S1-N115: the caller allocates over the dead frame and calls a GC-capable callee that loads it from its
+      ;; caller's frame above the return address
+      (list "s1-neg-dead-callee-read-by-next-callee" t
+        (xav-pol-fns-dump
+          '(("xfn_s1n115" 1 80 t ((0 "xfn_s1n115") (18 5) (1 5 4) (20 1) (12 4 8) (4 0 0) (3 5 -16 0) (9 "xfn_s1n115_g")
+                                  (12 4 16) (9 "xfn_s1n115_c") (11 4 16) (1 4 5) (19 5) (21)))
+            ("xfn_s1n115_g" 0 80 t ((0 "xfn_s1n115_g") (18 13) (19 13) (21)))
+            ("xfn_s1n115_c" 1 80 t ((0 "xfn_s1n115_c") (18 5) (1 5 4) (20 1) (12 4 8) (4 0 0) (3 5 -16 0) (2 0 5 16)
+                                    (4 0 0) (1 4 5) (19 5) (21)))))
+        "xfn_s1n115_c@7: R4 violation: load from the caller's frame above the return address")
+      ;; S1-N116 / S1-N117: a dead-code header prologue authorizes no r12 write on the live path, and an unframed
+      ;; function loads nothing through rbp (its caller's frame pointer)
+      (list "s1-neg-nhr-hdr-dead-code-no-authority" t
+        (xav-pol-dump "xfn_s1n116" 0
+          '((0 "xfn_s1n116") (18 5) (1 5 4) (20 0) (12 4 8) (4 12 1) (1 4 5) (19 5) (21) (0 90) (18 5) (1 5 4)
+            (20 1515870755) (21)))
+        "xfn_s1n116@5: unauthorized write to nursery pointer r12")
+      (list "s1-neg-unframed-load-through-rbp" t
+        (xav-pol-dump "xfn_s1n117" 0 '((0 "xfn_s1n117") (2 0 5 16) (4 0 0) (21) (20 1)))
+        "xfn_s1n117@1: R4 violation: load through a frame address of unknown offset"))))
+
+;; No-heap-regs frame (header 0x5A5A5A56: r12 slot [rbp-40], r13 slot [rbp-48]) staging a 16-byte vector at [rbp-64],
+;; running `mid`, then restoring both slots: the x64 v.extract-mem lane load `(2 11 5 -52)` reads lane 3 and the low
+;; dword of the live r13 slot.
+(def- xav-pol-nhr-lane-slot-dump ((fname str) (mid list)) -> list
+  (xav-pol-dump fname 0
+    (append (append (list (list 0 fname) (list 18 5) (list 1 5 4) (list 20 1515870806) (list 12 4 56)
+                          (list 3 5 -40 12) (list 3 5 -48 13) (list 98 5 -64 15))
+                    mid)
+            (list (list 2 12 5 -40) (list 2 13 5 -48) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))))
+
+;; Lane over-reads into a live r12/r13 save slot: admitted only when the next `shl` discards every slot byte and no
+;; flag reader sees the bit it shifts out (xav-amir-nhr-slot-lane-err), as for unwritten bytes.
+(def- xav-pol-neg-s1-nhr-lane-slot-cases () -> list
+  (let ((m "@8: R4 violation: read of saved heap-register slot in no-heap-regs function"))
+    (list
+      ;; S1-N122 / S1-N123 / S1-N124: no shift, a 16-bit shift that keeps slot bytes, a jb reading the shifted-out bit
+      (list "s1-neg-nhr-lane-slot-no-shift" t
+        (xav-pol-nhr-lane-slot-dump "xfn_s1n122" (list (list 2 11 5 -52) (list 4 11 0)))
+        (cat "xfn_s1n122" m))
+      (list "s1-neg-nhr-lane-slot-short-shift" t
+        (xav-pol-nhr-lane-slot-dump "xfn_s1n123"
+          (list (list 2 11 5 -52) (list 34 11 16) (list 36 11 16) (list 4 0 0) (list 23 0 11)))
+        (cat "xfn_s1n123" m))
+      (list "s1-neg-nhr-lane-slot-cf-read" t
+        (xav-pol-nhr-lane-slot-dump "xfn_s1n124"
+          (list (list 2 11 5 -52) (list 34 11 32) (list 5 "b" 99) (list 36 11 32) (list 4 0 0) (list 23 0 11)
+                (list 0 99)))
+        (cat "xfn_s1n124" m)))))
+
+;; Positive twins: a GC-capable function reads its return address word and its own spill, and a borrowing caller calls
+;; mir-nhr callees whose header prologue sits after a hoisted early exit or on a cold path (xav-amir-nhr-pro-hdr).
+(def- xav-pol-pos-s1-nhr-scope-cases () -> list
+  (list
+    ;; S1-P24 / S1-P25: the return address word [rbp+8] and a raw spill [rbp-24] the function wrote
+    (list "s1-pos-gc-reads-return-address" t
+      (xav-pol-dump "xfn_s1p24" 1
+        '((0 "xfn_s1p24") (18 5) (1 5 4) (20 1) (12 4 8) (4 0 0) (3 5 -16 0) (2 1 5 8) (4 1 0) (1 4 5) (19 5) (21))))
+    (list "s1-pos-gc-reads-own-spill" t
+      (xav-pol-dump "xfn_s1p25" 1
+        '((0 "xfn_s1p25") (18 5) (1 5 4) (20 1) (12 4 16) (4 0 0) (3 5 -16 0) (4 1 5) (3 5 -24 1) (2 2 5 -24) (1 4 5)
+          (19 5) (21))))
+    ;; S1-P26 / S1-P27: the callee's 0x5A5A5A20 prologue after a `test; je` exit, and on the path a hot `ret` skips
+    (list "s1-pos-nhr-hdr-after-early-exit" t
+      (xav-pol-fns-dump
+        '(("xfn_s1p26" 0 80 t ((0 "xfn_s1p26") (18 5) (1 5 4) (20 1515870752) (12 4 8) (3 5 -16 12) (4 12 5)
+                               (9 "xfn_s1p26_g") (2 12 5 -16) (1 4 5) (19 5) (21)))
+          ("xfn_s1p26_g" 0 80 t ((0 "xfn_s1p26_g") (28 7 7) (5 "e" 91) (18 5) (1 5 4) (20 1515870752) (12 4 8)
+                                 (3 5 -16 12) (4 12 1) (1 0 12) (2 12 5 -16) (1 4 5) (19 5) (21) (0 91) (4 0 7) (21))))))
+    ;; S1-P28: the -O2 lane extract of a 32-bit lane whose 8-byte load reaches the live r13 slot (p10 autovec corpus)
+    (list "s1-pos-nhr-lane-slot-shifted-out" t
+      (xav-pol-nhr-lane-slot-dump "xfn_s1p28"
+        (list (list 2 11 5 -52) (list 34 11 32) (list 36 11 32) (list 4 0 0) (list 23 0 11))))
+    (list "s1-pos-nhr-hdr-on-cold-path" t
+      (xav-pol-fns-dump
+        '(("xfn_s1p27" 0 80 t ((0 "xfn_s1p27") (18 5) (1 5 4) (20 1515870752) (12 4 8) (3 5 -16 12) (4 12 5)
+                               (9 "xfn_s1p27_g") (2 12 5 -16) (1 4 5) (19 5) (21)))
+          ("xfn_s1p27_g" 0 80 t ((0 "xfn_s1p27_g") (28 7 7) (5 "ne" 92) (4 0 7) (21) (0 92) (18 5) (1 5 4)
+                                 (20 1515870752) (12 4 8) (3 5 -16 12) (4 12 3) (1 0 12) (2 12 5 -16) (1 4 5) (19 5)
+                                 (21))))))))
+
+;; Every case of `cases` twice, its strict flag ignored: in Tier A, and as `<name>-strict` in Tier B (--strict-unpriv).
+(def- xav-pol-both-tiers ((cases list) (acc list)) -> list
+  (if (null cases)
+    (reverse acc)
+    (let ((c (car cases)))
+      (xav-pol-both-tiers (cdr cases)
+        (cons (list (cat (nth 0 c) "-strict") t (nth 2 c) (nth 3 c))
+              (cons (list (nth 0 c) nil (nth 2 c) (nth 3 c)) acc))))))
+
+;; Body of function `fname` whose balanced `sub rsp; ...; add rsp` prefix (the shape of nhr-pos-shrink-prefix-moves-rsp)
+;; plants a `0x5A5A5A23` header and forged r12/r13 words at [entry-16..entry-32), the frame's `[rbp-8]`, `[rbp-16]` and
+;; `[rbp-24]` once `push rbp; mov rbp, rsp` runs, followed by `tail`.
+(def- xav-pol-fphdr-plant-insts ((fname str) (tail list)) -> list
+  (append (list (list 0 fname) (list 12 4 32) (list 4 0 3735928559) (list 3 4 0 0) (list 3 4 8 0)
+                (list 4 0 1515870755) (list 3 4 16 0) (list 11 4 32) (list 18 5) (list 1 5 4))
+          tail))
+
+;; Neon-Rev R225 CRIT-1 seals: rt_restore_heap_regs reloads r12/r13 as the `[rbp-8]` word of every frame on the rbp
+;; chain names, so no trap may be reached while rbp names this frame but `[rbp-8]` holds a word earlier code left
+;; there: after `mov rbp, rsp` until the prologue push-i writes it (Way A plants the word before `push rbp`, Way B
+;; between `push rbp` and `mov rbp, rsp`) only a call of a trap, whose return address overwrites the word, may run,
+;; and after `mov rsp, rbp` frees it nothing may until `pop rbp` (xav-amir-fp-hdr-err).
+(def- xav-pol-neg-s1-nhr-fphdr-cases () -> list
+  (let ((v " R4 violation: call/trap ")
+        (bh " before the prologue push-i writes the frame header [rbp-8]")
+        (ah " after mov rsp, rbp freed the frame header [rbp-8] that rbp still names"))
+    (xav-pol-both-tiers
+      (list
+        ;; S1-N125 / S1-N126 / S1-N128 (Way A): jmp to a trap, jcc to a trap in a GC function that falls through to
+        ;; its push-i, and call of a local callee that traps (no return address of a trap call fills the word)
+        (list "s1-neg-fphdr-way-a-jmp-trap" nil
+          (xav-pol-dump "xfn_s1n125" 0 (xav-pol-fphdr-plant-insts "xfn_s1n125" '((7 "rt_err_type"))))
+          (cat "xfn_s1n125@10:" v "rt_err_type" bh))
+        (list "s1-neg-fphdr-way-a-jcc-trap-gc" nil
+          (xav-pol-dump "xfn_s1n126" 1
+            (xav-pol-fphdr-plant-insts "xfn_s1n126"
+              '((10 7 0) (5 "ne" "rt_err_type") (20 1) (12 4 8) (4 0 7) (3 5 -16 0) (1 4 5) (19 5) (21))))
+          (cat "xfn_s1n126@11:" v "rt_err_type" bh))
+        (list "s1-neg-fphdr-way-a-call-trapping-callee" nil
+          (xav-pol-fns-dump
+            (list (list "xfn_s1n128" 0 80 t
+                    (xav-pol-fphdr-plant-insts "xfn_s1n128" '((9 "xfn_s1n128_t") (20 0) (4 0 7) (1 4 5) (19 5) (21))))
+                  '("xfn_s1n128_t" 0 80 t ((0 "xfn_s1n128_t") (7 "rt_err_type")))))
+          (cat "xfn_s1n128@10:" v "xfn_s1n128_t" bh))
+        ;; S1-N129 / S1-N130 (Way B): the header and forged words pushed after `push rbp`, popped by `add rsp, 24`,
+        ;; then `mov rbp, rsp` and a jmp to a trap, or a jcc to one in a GC function that falls through to its push-i
+        (list "s1-neg-fphdr-way-b-jmp-trap" nil
+          (xav-pol-dump "xfn_s1n129" 0
+            '((0 "xfn_s1n129") (18 5) (20 1515870755) (4 0 3735928559) (18 0) (18 0) (11 4 24) (1 5 4)
+              (7 "rt_err_type")))
+          (cat "xfn_s1n129@8:" v "rt_err_type" bh))
+        (list "s1-neg-fphdr-way-b-jcc-trap-gc" nil
+          (xav-pol-dump "xfn_s1n130" 1
+            '((0 "xfn_s1n130") (18 5) (20 1515870755) (4 0 3735928559) (18 0) (18 0) (11 4 24) (1 5 4) (10 7 0)
+              (5 "ne" "rt_err_type") (20 1) (12 4 8) (4 0 7) (3 5 -16 0) (1 4 5) (19 5) (21)))
+          (cat "xfn_s1n130@9:" v "rt_err_type" bh))
+        ;; S1-N132 / S1-N133 / S1-N134: after `mov rsp, rbp` the words are pushed (or stored after `sub rsp`) where
+        ;; [rbp-8] still points, then a jmp, call (GC function) or jcc reaches a trap before `pop rbp`
+        (list "s1-neg-fphdr-epilogue-jmp-trap" nil
+          (xav-pol-dump "xfn_s1n132" 0
+            '((0 "xfn_s1n132") (18 5) (1 5 4) (20 0) (1 4 5) (20 1515870755) (4 0 3735928559) (18 0) (18 0)
+              (7 "rt_err_type")))
+          (cat "xfn_s1n132@9:" v "rt_err_type" ah))
+        (list "s1-neg-fphdr-epilogue-call-trap-gc" nil
+          (xav-pol-dump "xfn_s1n133" 1
+            '((0 "xfn_s1n133") (18 5) (1 5 4) (20 1) (12 4 8) (4 0 7) (3 5 -16 0) (1 4 5) (20 1515870755)
+              (4 0 3735928559) (18 0) (18 0) (9 "rt_err_type")))
+          (cat "xfn_s1n133@12:" v "rt_err_type" ah))
+        (list "s1-neg-fphdr-epilogue-sub-store-jcc" nil
+          (xav-pol-dump "xfn_s1n134" 0
+            '((0 "xfn_s1n134") (18 5) (1 5 4) (20 0) (1 4 5) (12 4 24) (4 0 1515870755) (3 4 16 0) (4 0 3735928559)
+              (3 4 8 0) (3 4 0 0) (10 7 0) (5 "ne" "rt_err_type") (11 4 24) (19 5) (4 0 7) (21)))
+          (cat "xfn_s1n134@12:" v "rt_err_type" ah))
+        ;; S1-N135 / S1-N136: a second `mov rbp, rsp` over the pushed words, and a join of a prologue path with an
+        ;; epilogue path (the freed-header flag joins by union), each before a trap
+        (list "s1-neg-fphdr-epilogue-reframe-trap" nil
+          (xav-pol-dump "xfn_s1n135" 0
+            '((0 "xfn_s1n135") (18 5) (1 5 4) (20 0) (1 4 5) (20 1515870755) (4 0 3735928559) (18 0) (18 0)
+              (11 4 24) (1 5 4) (7 "rt_err_type")))
+          (cat "xfn_s1n135@11:" v "rt_err_type" bh))
+        (list "s1-neg-fphdr-epilogue-join-trap" nil
+          (xav-pol-dump "xfn_s1n136" 0
+            '((0 "xfn_s1n136") (18 5) (13 7 7) (5 "ne" 96) (1 5 4) (20 0) (4 0 7) (1 4 5) (0 96) (13 6 7)
+              (5 "ne" "rt_err_type") (19 5) (4 0 7) (21)))
+          (cat "xfn_s1n136@10:" v "rt_err_type" ah)))
+      nil)))
+
+;; Neon-Rev R225 HIGH-1 seals: a flag-only cmp/test (op 10, 13, 22, 28) of r12 or r13 in a mir-nhr function steps
+;; through xav-amir-nhr-read-err instead of the xav-amir-exec-blk fast path (xav-amir-nhr-flag-read-p).
+(def- xav-pol-neg-s1-nhr-cmp-cases () -> list
+  (let ((r12 " R4 violation: read of unsaved/uninitialized heap reg r12")
+        (r13 " R4 violation: read of unsaved/uninitialized heap reg r13"))
+    (xav-pol-both-tiers
+      (list
+        ;; S1-N137 (R225 oracle): 64 rounds of `test r13, r10; je; or r9, r10` rebuild the caller's r13 in r9
+        ;; before the 0x5A5A5A02 frame; the fixnum-guarded copy is returned to a GC caller that roots it across
+        ;; rt_b_cons
+        (list "s1-neg-nhr-cmp-test-r13-oracle" nil
+          (xav-pol-fns-dump
+            '(("xfn_s1n137" 2 80 t ((0 "xfn_s1n137") (18 5) (1 5 4) (20 2) (12 4 24) (4 0 7) (3 5 -16 0) (3 5 -24 0)
+                                    (9 "xfn_s1n137_leak") (3 5 -16 0) (4 7 7) (4 6 7) (9 "rt_b_cons") (2 0 5 -16)
+                                    (1 4 5) (19 5) (21)))
+              ("xfn_s1n137_leak" 0 80 t ((0 "xfn_s1n137_leak") (4 9 0) (4 10 1) (0 9500) (28 13 10) (5 "e" 9501)
+                                         (25 9 10) (0 9501) (23 10 10) (5 "ne" 9500) (1 0 9) (13 0 7)
+                                         (5 "ne" "rt_err_type") (18 5) (1 5 4) (20 1515870722) (12 4 8) (3 5 -16 13)
+                                         (4 13 0) (2 13 5 -16) (1 4 5) (19 5) (21)))))
+          (cat "xfn_s1n137_leak@4:" r13))
+        ;; S1-N138 (R225 y05): `cmp rsi, r12` after the header, before the save, then setcc + movzx of the flags
+        (list "s1-neg-nhr-cmp-r12-before-save-setcc" nil
+          (xav-pol-dump "xfn_s1n138" 0
+            '((0 "xfn_s1n138") (18 5) (1 5 4) (20 1515870752) (12 4 8) (22 6 12) (140 "l" 0) (141 0) (3 5 -16 12)
+              (4 12 1) (2 12 5 -16) (1 4 5) (19 5) (21)))
+          (cat "xfn_s1n138@5:" r12))
+        ;; S1-N139 / S1-N140 / S1-N141: `cmp r12, 0` in the prefix, `test r13, 1` after the save before any write,
+        ;; and `cmp r13, rsi` in the prefix (the other operand forms)
+        (list "s1-neg-nhr-cmp-imm-r12-prefix" nil
+          (xav-pol-dump "xfn_s1n139" 0
+            '((0 "xfn_s1n139") (10 12 0) (5 "ge" 9400) (18 5) (1 5 4) (20 1515870752) (12 4 8) (3 5 -16 12) (4 12 1)
+              (2 12 5 -16) (1 4 5) (19 5) (21) (0 9400) (4 0 7) (21)))
+          (cat "xfn_s1n139@1:" r12))
+        (list "s1-neg-nhr-test-imm-r13-saved-unwritten" nil
+          (xav-pol-dump "xfn_s1n140" 0
+            '((0 "xfn_s1n140") (18 5) (1 5 4) (20 1515870722) (12 4 8) (3 5 -16 13) (13 13 1) (5 "e" 9401) (4 13 1)
+              (0 9401) (2 13 5 -16) (1 4 5) (19 5) (4 0 7) (21)))
+          (cat "xfn_s1n140@6:" r13))
+        (list "s1-neg-nhr-cmp-r13-rsi-prefix" nil
+          (xav-pol-dump "xfn_s1n141" 0
+            '((0 "xfn_s1n141") (22 13 6) (5 "ge" 9400) (18 5) (1 5 4) (20 1515870722) (12 4 8) (3 5 -16 13) (4 13 1)
+              (2 13 5 -16) (1 4 5) (19 5) (21) (0 9400) (4 0 7) (21)))
+          (cat "xfn_s1n141@1:" r13)))
+      (xav-pol-neg-l1-l2-cases))))
+
+;; Build an unprivileged AIR-bound x86-64 MIR dump with one function `fname` and instruction list `insts`.
+(def- xav-pol-air-bound-dump ((fname str) (insts list)) -> list
+  (list 'xa-air-mir-dump-v2 "l2-neg" nil
+    (list 'air-module 'm (list 'func (string-to-symbol fname) '((a val)) '-> '(val) '(attrs noguard)
+                               '(block b0 ((a val)) (ret a))))
+    (list (list fname 0 16 t insts nil '(ev 1)))))
+
+;; L1-Opus (x86-64 r12 nursery headroom) and L2-Opus (D4a privileged ops in unprivileged AIR-bound MIR in default mode).
+(def- xav-pol-neg-l1-l2-cases () -> list
+  (append
+    (xav-pol-both-tiers
+      (list
+        ;; L1-1: deleting the cmp r11, r13; ja lslow limit check before add r12, 16
+        (list "l1-neg-x64-r12-del-limit-check" nil
+          (xav-pol-dump "xfn_l1n1" 0
+            '((0 "xfn_l1n1") (18 5) (1 5 4) (20 0) (12 4 8) (1 0 12) (11 12 16) (4 0 7) (1 4 5) (19 5) (21)))
+          "xfn_l1n1@6: unauthorized write to nursery pointer r12")
+        ;; L1-2: over-bumping r12 beyond the proven cmp r11, r13 limit check (16 proven, 24 bumped)
+        (list "l1-neg-x64-r12-over-bump" nil
+          (xav-pol-dump "xfn_l1n2" 0
+            '((0 "xfn_l1n2") (18 5) (1 5 4) (20 0) (12 4 8) (14 11 12 16) (22 11 13) (5 "a" 9510)
+              (1 0 12) (11 12 24) (0 9510) (4 0 7) (1 4 5) (19 5) (21)))
+          "xfn_l1n2@9: unauthorized write to nursery pointer r12")
+        ;; L1-3: under-requesting rt_alloc on batch slow path (24 granted, 16 rewound -> only 8 left, 32 bumped after join)
+        (list "l1-neg-x64-r12-under-rt-alloc" nil
+          (xav-pol-dump "xfn_l1n3" 0
+            '((0 "xfn_l1n3") (18 5) (1 5 4) (20 0) (12 4 8) (14 11 12 48) (22 11 13) (5 "a" 9520)
+              (1 0 12) (11 12 16) (0 9521) (1 0 12) (11 12 32) (4 0 7) (1 4 5) (19 5) (21)
+              (0 9520) (4 7 24) (9 "rt_alloc") (14 12 0 16) (7 9521)))
+          "xfn_l1n3@12: unauthorized write to nursery pointer r12")
+        ;; L1-4: under-requesting rt_alloc even on the rewind lea r12, [rax + 24] itself (16 granted < 24)
+        (list "l1-neg-x64-r12-under-rt-alloc-rewind" nil
+          (xav-pol-dump "xfn_l1n4" 0
+            '((0 "xfn_l1n4") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 16) (9 "rt_alloc") (14 12 0 24)
+              (4 0 7) (1 4 5) (19 5) (21)))
+          "xfn_l1n4@7: unauthorized write to nursery pointer r12")
+        ;; L1-5: mov r12, r11 without cmp r11, r13; ja limit proof
+        (list "l1-neg-x64-r12-mov-unchecked" nil
+          (xav-pol-dump "xfn_l1n5" 0
+            '((0 "xfn_l1n5") (18 5) (1 5 4) (20 0) (12 4 8) (14 11 12 16) (1 0 12) (1 12 11)
+              (4 0 7) (1 4 5) (19 5) (21)))
+          "xfn_l1n5@7: unauthorized write to nursery pointer r12")
+        ;; L1-6 (Opus g2): large rt_alloc (> 32768 B) routes to old-gen and leaves r12 unchanged, so no grant for lea r12, [rax + 8]
+        (list "l1-neg-x64-r12-large-rt-alloc-g2" nil
+          (xav-pol-dump "xfn_l1n6" 0
+            '((0 "xfn_l1n6") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 1048576) (9 "rt_alloc") (14 12 0 8)
+              (4 0 7) (1 4 5) (19 5) (21)))
+          "xfn_l1n6@7: unauthorized write to nursery pointer r12")
+        ;; L1-7 (Opus g3): large rt_alloc (> 32768 B) followed by lea r12, [rax + 8] and add r12, 1048568
+        (list "l1-neg-x64-r12-large-rt-alloc-g3" nil
+          (xav-pol-dump "xfn_l1n7" 0
+            '((0 "xfn_l1n7") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 1048576) (9 "rt_alloc") (14 12 0 8)
+              (11 12 1048568) (4 0 7) (1 4 5) (19 5) (21)))
+          "xfn_l1n7@7: unauthorized write to nursery pointer r12"))
+      nil)
+    ;; L2-Opus: privileged D4a opcodes spliced into unprivileged AIR-bound MIR must fail in default (non-strict) mode
+    (list
+      (list "l2-neg-x64-unpriv-air-in" nil
+        (xav-pol-air-bound-dump "xfn_l2n1" '((0 "xfn_l2n1") (227) (4 0 7) (21)))
+        "xfn_l2n1@1: forbidden privileged ISA op in unprivileged AIR-bound MIR: 227")
+      (list "l2-neg-x64-unpriv-air-wrmsr" nil
+        (xav-pol-air-bound-dump "xfn_l2n2" '((0 "xfn_l2n2") (234) (4 0 7) (21)))
+        "xfn_l2n2@1: forbidden privileged ISA op in unprivileged AIR-bound MIR: 234")
+      (list "l2-neg-x64-unpriv-air-hlt-dead" nil
+        (xav-pol-air-bound-dump "xfn_l2n3" '((0 "xfn_l2n3") (4 0 7) (21) (237)))
+        "xfn_l2n3@3: forbidden privileged ISA op in unprivileged AIR-bound MIR: 237"))))
+
+;; Positive twins: a mir-nhr function compares its saved, fully written r12 in every cmp/test form, a GC function's
+;; nursery compares keep the fast path, a trap while rbp still names the caller's frame (after `push rbp`) or after the
+;; second prologue's push-i, a prologue path joining an epilogue path at `pop rbp`, and the compiler's trap frame
+;; `push rbp; mov rbp, rsp; call trap`, whose return address fills `[rbp-8]` (over a planted word too), still verify.
+(def- xav-pol-pos-s1-nhr-fphdr-cases () -> list
+  (list
+    (list "s1-pos-fphdr-leaf-trap-frame" t
+      (xav-pol-dump "xfn_s1p34" 0
+        '((0 "xfn_s1p34") (13 7 7) (5 "ne" 97) (1 0 7) (21) (0 97) (18 5) (1 5 4) (9 "rt_err_not_num") (75))))
+    (list "s1-pos-fphdr-trap-call-overwrites-planted-word" t
+      (xav-pol-dump "xfn_s1p35" 0 (xav-pol-fphdr-plant-insts "xfn_s1p35" '((9 "rt_err_type") (75)))))
+    (list "s1-pos-nhr-cmp-saved-written-r12" t
+      (xav-pol-dump "xfn_s1p29" 0
+        '((0 "xfn_s1p29") (18 5) (1 5 4) (20 1515870752) (12 4 8) (3 5 -16 12) (1 12 7) (22 12 6) (28 12 12)
+          (10 12 5) (13 12 1) (5 "e" 93) (4 0 7) (0 93) (2 12 5 -16) (4 0 7) (1 4 5) (19 5) (21))))
+    (list "s1-pos-gc-nursery-cmp-r12-r13" t
+      (xav-pol-dump "xfn_s1p30" 1
+        '((0 "xfn_s1p30") (18 5) (1 5 4) (20 1) (12 4 8) (4 0 7) (3 5 -16 0) (22 12 13) (28 13 13) (10 13 0)
+          (13 12 7) (4 0 7) (1 4 5) (19 5) (21))))
+    (list "s1-pos-fphdr-trap-after-push-rbp" t
+      (xav-pol-dump "xfn_s1p31" 0
+        '((0 "xfn_s1p31") (18 5) (13 7 7) (5 "ne" "rt_err_type") (1 5 4) (20 0) (4 0 7) (1 4 5) (19 5) (21))))
+    (list "s1-pos-fphdr-trap-after-reframe-push-i" t
+      (xav-pol-dump "xfn_s1p32" 0
+        '((0 "xfn_s1p32") (18 5) (1 5 4) (20 0) (1 4 5) (1 5 4) (20 0) (13 7 7) (5 "ne" "rt_err_type") (4 0 7)
+          (1 4 5) (19 5) (21))))
+    (list "s1-pos-fphdr-epilogue-join-pop-rbp" t
+      (xav-pol-dump "xfn_s1p33" 0
+        '((0 "xfn_s1p33") (18 5) (13 7 7) (5 "ne" 96) (1 5 4) (20 0) (4 0 7) (1 4 5) (0 96) (19 5) (4 0 7) (21))))
+    (list "l1-pos-x64-r12-batch-headroom" t
+      (xav-pol-dump "xfn_l1p1" 0
+        '((0 "xfn_l1p1") (18 5) (1 5 4) (20 0) (12 4 8) (14 11 12 48) (22 11 13) (5 "a" 9530)
+          (1 0 12) (11 12 16) (0 9531) (1 0 12) (11 12 32) (4 0 7) (1 4 5) (19 5) (21)
+          (0 9530) (4 7 48) (9 "rt_alloc") (14 12 0 16) (7 9531))))))

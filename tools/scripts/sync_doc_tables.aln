@@ -1,0 +1,485 @@
+;;; tools/scripts/sync_doc_tables.aln -- No-Table Policy and README-ICON-TABLE HTML/Markdown guards
+;;;
+;;; Enforces the repo-wide No-Table Policy (disallowing Markdown pipe tables and
+;;; HTML <table> tags outside fenced code blocks) and validates the narrow 2-column
+;;; <!-- README-ICON-TABLE:START/END --> block permitted in README.md.
+
+(module sync_doc_tables
+  (export sdh-html-type6-open-p sdh-line-is-md-table-sep-p sdh-line-is-pipe-table-row-p
+          sdh-itbl-open-p sdh-check-readme-table-line)
+  (import str :as s)
+
+  ;; Converts an ASCII uppercase letter byte to lowercase, leaving other bytes unchanged.
+  (def- sdh-lower-byte ((b i64)) -> i64
+    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+  ;; Tail-recursively lowercases ASCII bytes in txt[i..n) into a reversed chunk list.
+  (def- sdh-ascii-lower-loop ((txt str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (sdh-ascii-lower-loop txt (fx+ i 1) n (cons (bytes-byte (sdh-lower-byte (byte txt i))) acc))))
+
+  ;; Returns an ASCII-lowercased copy of txt.
+  (def- sdh-ascii-lower ((txt str)) -> str
+    (sdh-ascii-lower-loop txt 0 (len txt) nil))
+
+  ;; Tests whether hay[pos..pos+nlen) matches lowercase needle[0..nlen) ASCII case-insensitively.
+  (def- sdh-ci-match-at ((hay str) (pos i64) (needle str) (j i64) (nlen i64)) -> bool
+    (cond
+      ((fx>= j nlen) t)
+      ((fx= (sdh-lower-byte (byte hay (fx+ pos j))) (byte needle j))
+       (sdh-ci-match-at hay pos needle (fx+ j 1) nlen))
+      (t nil)))
+
+  ;; Advances past consecutive bytes equal to ch in txt[i..n).
+  (def- sdh-skip-byte-run ((txt str) (i i64) (n i64) (ch i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte txt i) ch) (sdh-skip-byte-run txt (fx+ i 1) n ch))
+      (t i)))
+
+  ;; Advances past ASCII spaces and tabs in txt[i..n).
+  (def- sdh-skip-htab ((txt str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte txt i)))
+        (if (or (fx= b 32) (fx= b 9))
+          (sdh-skip-htab txt (fx+ i 1) n)
+          i))))
+
+  ;; Detects a fenced code block delimiter (including indented fences inside list items) with 3+ backticks or tildes.
+  (def- sdh-fence-marker ((line str))
+    (let* ((n (len line))
+           (i (sdh-skip-htab line 0 n)))
+      (if (fx>= i n)
+        nil
+        (let ((c (byte line i)))
+          (if (or (fx= c 96) (fx= c 126))
+            (let* ((j (sdh-skip-byte-run line i n c))
+                   (run (fx- j i)))
+              (if (fx>= run 3) (vec c run (sub line j n)) nil))
+            nil)))))
+
+  ;; Finds the closing backtick run of exact length run-len starting at i, returning end offset or -1.
+  (def- sdh-find-closing-backticks ((line str) (i i64) (n i64) (run-len i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((hit (bytes-find-byte line i 96)))
+        (if (fx< hit 0)
+          -1
+          (let ((end (sdh-skip-byte-run line hit n 96)))
+            (if (fx= (fx- end hit) run-len)
+              end
+              (sdh-find-closing-backticks line end n run-len)))))))
+
+  ;; Tests whether line is a blank line (only spaces, tabs, or CR).
+  (def- sdh-blank-line-p ((line str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((b (byte line i))) (or (fx= b 32) (fx= b 9) (fx= b 13)))
+       (sdh-blank-line-p line (fx+ i 1) n))
+      (t nil)))
+
+  ;; Skips an HTML tag starting at '<' when followed by an ASCII letter or '/', honoring quoted attribute values; returns index after '>' or -1.
+  (def- sdh-skip-html-tag-loop ((line str) (i i64) (n i64) (q i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte line i)))
+        (cond
+          ((fx> q 0)
+           (if (fx= b q)
+             (sdh-skip-html-tag-loop line (fx+ i 1) n 0)
+             (sdh-skip-html-tag-loop line (fx+ i 1) n q)))
+          ((or (fx= b 34) (fx= b 39)) (sdh-skip-html-tag-loop line (fx+ i 1) n b))
+          ((or (fx= b 60) (fx= b 96)) -1)
+          ((fx= b 62) (fx+ i 1))
+          (t (sdh-skip-html-tag-loop line (fx+ i 1) n 0))))))
+
+  ;; Attempts to skip an HTML tag at line[i] (honoring quoted attributes), returning index after '>' or -1 when not an HTML tag.
+  (def- sdh-skip-html-tag ((line str) (i i64) (n i64)) -> i64
+    (if (fx< (fx+ i 1) n)
+      (let ((c1 (byte line (fx+ i 1))))
+        (cond
+          ((or (and (fx>= c1 65) (fx<= c1 90))
+               (and (fx>= c1 97) (fx<= c1 122)))
+           (sdh-skip-html-tag-loop line (fx+ i 2) n 0))
+          ((and (fx= c1 47)
+                (fx< (fx+ i 2) n)
+                (let ((c2 (byte line (fx+ i 2))))
+                  (or (and (fx>= c2 65) (fx<= c2 90))
+                      (and (fx>= c2 97) (fx<= c2 122)))))
+           (sdh-skip-html-tag-loop line (fx+ i 3) n 0))
+          (t -1)))
+      -1))
+
+  ;; Scans line[i..n) to check whether every byte is a Markdown table separator char (| - : space tab CR) with at least one | and -.
+  (def- sdh-md-table-sep-loop ((line str) (i i64) (n i64) (has-pipe bool) (has-dash bool)) -> bool
+    (if (fx>= i n)
+      (and has-pipe has-dash)
+      (let ((b (byte line i)))
+        (cond
+          ((fx= b 124) (sdh-md-table-sep-loop line (fx+ i 1) n t has-dash))
+          ((fx= b 45) (sdh-md-table-sep-loop line (fx+ i 1) n has-pipe t))
+          ((or (fx= b 58) (fx= b 32) (fx= b 9) (fx= b 13))
+           (sdh-md-table-sep-loop line (fx+ i 1) n has-pipe has-dash))
+          (t nil)))))
+
+  ;; Advances past leading spaces, tabs, and Markdown blockquote markers ('>') in line[i..n).
+  (def- sdh-skip-quote-prefix ((line str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte line i)))
+        (if (or (fx= b 32) (fx= b 9) (fx= b 62))
+          (sdh-skip-quote-prefix line (fx+ i 1) n)
+          i))))
+
+  ;; Returns t when byte b is HTML tag ASCII whitespace (space, tab, LF, FF, or CR).
+  (def- sdh-html-ws-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13)))
+
+  ;; Returns t when offset after ends an HTML tag name (EOL, '>', '/', or HTML ASCII whitespace incl. FF).
+  (def- sdh-html-tag-bound-p ((line str) (after i64) (n i64)) -> bool
+    (or (fx>= after n)
+        (let ((b (byte line after)))
+          (or (fx= b 62) (fx= b 47) (sdh-html-ws-p b)))))
+
+  ;; Tests whether line[pos..n) matches lowercase HTML tag prefix tag (case-insensitive) at a tag boundary.
+  (def- sdh-html-tag-at-p ((line str) (pos i64) (n i64) (tag str)) -> bool
+    (let ((tlen (len tag)))
+      (and (fx<= (fx+ pos tlen) n)
+           (sdh-ci-match-at line pos tag 0 tlen)
+           (sdh-html-tag-bound-p line (fx+ pos tlen) n))))
+
+  ;; Advances past an HTML tag name in line[i..n) until a tag-name boundary (HTML whitespace, '/', '>', or EOL).
+  (def- sdh-itbl-skip-tag-name ((line str) (i i64) (n i64)) -> i64
+    (if (sdh-html-tag-bound-p line i n)
+      i
+      (sdh-itbl-skip-tag-name line (fx+ i 1) n)))
+
+  ;; Returns t when lowercased tag name opens a CommonMark Type-6 raw HTML block.
+  (def- sdh-html-type6-tag-p ((tag str)) -> bool
+    (or (equal tag "div") (equal tag "p") (equal tag "blockquote")
+        (equal tag "details") (equal tag "summary") (equal tag "section")
+        (equal tag "article") (equal tag "header") (equal tag "footer")
+        (equal tag "main") (equal tag "nav") (equal tag "ul")
+        (equal tag "ol") (equal tag "li") (equal tag "dl")
+        (equal tag "dd") (equal tag "dt") (equal tag "figure")
+        (equal tag "figcaption") (equal tag "hr") (equal tag "center")
+        (equal tag "aside") (equal tag "form") (equal tag "address")
+        (equal tag "fieldset") (equal tag "legend") (equal tag "dialog")
+        (equal tag "menu") (equal tag "search") (equal tag "iframe")
+        (equal tag "h1") (equal tag "h2") (equal tag "h3")
+        (equal tag "h4") (equal tag "h5") (equal tag "h6")
+        (equal tag "table") (equal tag "thead") (equal tag "tbody")
+        (equal tag "tfoot") (equal tag "tr") (equal tag "td")
+        (equal tag "th") (equal tag "caption") (equal tag "colgroup")
+        (equal tag "col")))
+
+  ;; Returns t when line starts with 0..3 ASCII spaces followed by a CommonMark Type-6 opening/closing HTML block tag.
+  (def sdh-html-type6-open-p ((line str)) -> bool
+    (let* ((n (len line))
+           (i (sdh-skip-byte-run line 0 n 32)))
+      (if (or (fx> i 3) (fx>= i n) (not (fx= (byte line i) 60)))
+        nil
+        (let* ((tstart (if (and (fx< (fx+ i 1) n) (fx= (byte line (fx+ i 1)) 47))
+                         (fx+ i 2)
+                         (fx+ i 1)))
+               (tend (sdh-itbl-skip-tag-name line tstart n)))
+          (and (fx> tend tstart)
+               (fx<= (fx- tend tstart) 12)
+               (sdh-html-tag-bound-p line tend n)
+               (sdh-html-type6-tag-p (sdh-ascii-lower (sub line tstart tend))))))))
+
+  ;; Scans line[i..n) for an opening HTML <table> tag, skipping quoted non-table HTML tags and (outside Type-6 blocks) inline code spans.
+  (def- sdh-has-html-table-loop ((line str) (i i64) (n i64) (in-html-blk bool)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte line i)))
+        (cond
+          ((and (not in-html-blk)
+                (fx= b 92) (fx< (fx+ i 1) n)
+                (let ((nx (byte line (fx+ i 1)))) (or (fx= nx 92) (fx= nx 96))))
+           (sdh-has-html-table-loop line (fx+ i 2) n in-html-blk))
+          ((and (not in-html-blk) (fx= b 96))
+           (let* ((end-run (sdh-skip-byte-run line i n 96))
+                  (close-bt (sdh-find-closing-backticks line end-run n (fx- end-run i))))
+             (sdh-has-html-table-loop line (if (fx>= close-bt 0) close-bt end-run) n in-html-blk)))
+          ((fx= b 60)
+           (if (sdh-html-tag-at-p line i n "<table")
+             t
+             (let ((te (sdh-skip-html-tag line i n)))
+               (sdh-has-html-table-loop line (if (fx>= te 0) te (fx+ i 1)) n in-html-blk))))
+          (t (sdh-has-html-table-loop line (fx+ i 1) n in-html-blk))))))
+
+  ;; Returns t when line is a Markdown pipe-table delimiter row (including inside blockquotes).
+  (def- sdh-line-is-pipe-table-sep-p ((line str)) -> bool
+    (let ((n (len line)))
+      (and (fx>= (bytes-find-byte line 0 124) 0)
+           (sdh-md-table-sep-loop line (sdh-skip-quote-prefix line 0 n) n nil nil))))
+
+  ;; Returns t when line is a Markdown pipe-table delimiter row (incl. inside blockquotes) or an HTML <table> tag.
+  (def sdh-line-is-md-table-sep-p ((line str) (in-html-blk bool)) -> bool
+    (or (sdh-line-is-pipe-table-sep-p line)
+        (and (fx>= (bytes-find-byte line 0 60) 0)
+             (sdh-has-html-table-loop line 0 (len line) in-html-blk))))
+
+  ;; Returns t when line (after optional blockquote prefixes) starts with '|' and contains at least two '|' bytes (a pipe-table row).
+  (def sdh-line-is-pipe-table-row-p ((line str)) -> bool
+    (let* ((n (len line))
+           (i (sdh-skip-quote-prefix line 0 n)))
+      (and (fx< i n)
+           (fx= (byte line i) 124)
+           (fx>= (bytes-find-byte line (fx+ i 1) 124) 0))))
+
+  ;; Returns t when line starts a Markdown backtick or tilde code fence (excluding single-line backtick spans).
+  (def- sdh-is-fence-line-p ((line str)) -> bool
+    (let ((fm (sdh-fence-marker line)))
+      (and (not (null fm))
+           (not (and (fx= (at fm 0) 96)
+                     (fx>= (bytes-find-byte (at fm 2) 0 96) 0))))))
+
+  ;; Returns t when icon-tbl represents an open README-ICON-TABLE block.
+  (def sdh-itbl-open-p ((icon-tbl (? (vec any)))) -> bool
+    (and (not (null icon-tbl)) (at icon-tbl 0)))
+
+  ;; Returns t when line matches standalone marker with 0..3 leading ASCII spaces and optional trailing whitespace.
+  (def- sdh-itbl-marker-match-p ((line str) (marker str)) -> bool
+    (let* ((n (len line))
+           (mlen (len marker))
+           (i (sdh-skip-byte-run line 0 n 32)))
+      (and (fx<= i 3)
+           (fx<= (fx+ i mlen) n)
+           (string-eq-at line i marker)
+           (sdh-blank-line-p line (fx+ i mlen) n))))
+
+  ;; Returns t when byte b is an ASCII letter ('A'-'Z' or 'a'-'z').
+  (def- sdh-ascii-alpha-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))))
+
+  ;; Advances past an HTML attribute name token in line[i..n) until HTML whitespace, '=', '>', '/', quotes, or EOL.
+  (def- sdh-itbl-attr-end ((line str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte line i)))
+        (if (or (sdh-html-ws-p b) (fx= b 61) (fx= b 62) (fx= b 47) (fx= b 34) (fx= b 39))
+          i
+          (sdh-itbl-attr-end line (fx+ i 1) n)))))
+
+  ;; Advances past an unquoted HTML attribute value in line[i..n) until HTML whitespace, '>', or EOL.
+  (def- sdh-itbl-unquoted-val-end ((line str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte line i)))
+        (if (or (sdh-html-ws-p b) (fx= b 62))
+          i
+          (sdh-itbl-unquoted-val-end line (fx+ i 1) n)))))
+
+  ;; Classifies an HTML tag starting at '<' offset lt inside README-ICON-TABLE, returning #(next-pos tbl-depth in-tr td-cnt tbl-count tag-state errs-rev).
+  (def- sdh-itbl-step-open-tag ((doc-rel str) (ln i64) (vis-line str) (lt i64) (n i64)
+                                (tbl-depth i64) (in-tr bool) (td-cnt i64) (tbl-count i64)
+                                (errs-rev (list str))) -> (vec any)
+    (cond
+      ((sdh-html-tag-at-p vis-line lt n "<table")
+       (let* ((nd (fx+ tbl-depth 1))
+              (ntc (fx+ tbl-count 1))
+              (e2 (cond
+                    ((fx> tbl-depth 0)
+                     (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
+                                ": nested <table> inside README-ICON-TABLE")
+                           errs-rev))
+                    ((fx>= tbl-count 1)
+                     (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
+                                ": multiple <table> elements inside README-ICON-TABLE")
+                           errs-rev))
+                    (t errs-rev))))
+         (vec (fx+ lt 6) nd in-tr td-cnt ntc 1 e2)))
+      ((sdh-html-tag-at-p vis-line lt n "</table")
+       (if (fx<= tbl-depth 0)
+         (vec (fx+ lt 7) 0 nil 0 tbl-count 1
+              (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
+                         ": unmatched </table> inside README-ICON-TABLE")
+                    errs-rev))
+         (let ((nd (fx- tbl-depth 1)))
+           (vec (fx+ lt 7) nd (if (fx= nd 0) nil in-tr) (if (fx= nd 0) 0 td-cnt) tbl-count 1 errs-rev))))
+      ((sdh-html-tag-at-p vis-line lt n "<tr")
+       (if (fx<= tbl-depth 0)
+         (vec (fx+ lt 3) tbl-depth nil 0 tbl-count 1
+              (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
+                         ": <tr> outside <table> inside README-ICON-TABLE")
+                    errs-rev))
+         (vec (fx+ lt 3) tbl-depth t 0 tbl-count 1 errs-rev)))
+      ((sdh-html-tag-at-p vis-line lt n "</tr")
+       (if (or (not in-tr) (fx<= tbl-depth 0))
+         (vec (fx+ lt 4) tbl-depth nil 0 tbl-count 1
+              (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
+                         ": unmatched </tr> inside README-ICON-TABLE")
+                    errs-rev))
+         (vec (fx+ lt 4) tbl-depth nil 0 tbl-count 1 errs-rev)))
+      ((sdh-html-tag-at-p vis-line lt n "<td")
+       (if (or (not in-tr) (fx<= tbl-depth 0))
+         (vec (fx+ lt 3) tbl-depth in-tr td-cnt tbl-count 1
+              (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
+                         ": <td> outside open <tr> inside README-ICON-TABLE")
+                    errs-rev))
+         (let* ((nc (fx+ td-cnt 1))
+                (e2 (if (fx> nc 2)
+                      (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
+                                 ": row exceeds 2 <td> cells inside README-ICON-TABLE")
+                            errs-rev)
+                      errs-rev)))
+           (vec (fx+ lt 3) tbl-depth t nc tbl-count 1 e2))))
+      ((sdh-html-tag-at-p vis-line lt n "<th")
+       (vec (fx+ lt 3) tbl-depth in-tr td-cnt tbl-count 1
+            (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
+                       ": forbidden <th> tag inside README-ICON-TABLE")
+                  errs-rev)))
+      ((sdh-html-tag-at-p vis-line lt n "</th")
+       (vec (fx+ lt 4) tbl-depth in-tr td-cnt tbl-count 1
+            (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
+                       ": forbidden <th> tag inside README-ICON-TABLE")
+                  errs-rev)))
+      ((sdh-html-tag-at-p vis-line lt n "<thead")
+       (vec (fx+ lt 6) tbl-depth in-tr td-cnt tbl-count 1
+            (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
+                       ": forbidden <thead> tag inside README-ICON-TABLE")
+                  errs-rev)))
+      ((sdh-html-tag-at-p vis-line lt n "</thead")
+       (vec (fx+ lt 7) tbl-depth in-tr td-cnt tbl-count 1
+            (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
+                       ": forbidden <thead> tag inside README-ICON-TABLE")
+                  errs-rev)))
+      ((and (fx< (fx+ lt 1) n) (sdh-ascii-alpha-p (byte vis-line (fx+ lt 1))))
+       (vec (sdh-itbl-skip-tag-name vis-line (fx+ lt 1) n) tbl-depth in-tr td-cnt tbl-count 1 errs-rev))
+      ((and (fx< (fx+ lt 2) n) (fx= (byte vis-line (fx+ lt 1)) 47) (sdh-ascii-alpha-p (byte vis-line (fx+ lt 2))))
+       (vec (sdh-itbl-skip-tag-name vis-line (fx+ lt 2) n) tbl-depth in-tr td-cnt tbl-count 1 errs-rev))
+      (t
+       (vec (fx+ lt 1) tbl-depth in-tr td-cnt tbl-count 0 errs-rev))))
+
+  ;; Tokenizes HTML tags and attributes across vis-line inside README-ICON-TABLE, tracking open tags and quotes across lines.
+  (def- sdh-scan-itbl-tags-loop ((doc-rel str) (ln i64) (vis-line str) (pos i64) (n i64)
+                                 (start-ln i64) (tbl-depth i64) (in-tr bool) (td-cnt i64)
+                                 (tbl-count i64) (tag-state i64) (errs-rev (list str))) -> (vec any)
+    (cond
+      ((fx>= pos n)
+       (vec (vec t start-ln tbl-depth in-tr td-cnt tbl-count tag-state) errs-rev))
+      ((or (fx= tag-state 34) (fx= tag-state 39))
+       (let ((cl (bytes-find-byte vis-line pos tag-state)))
+         (if (fx< cl 0)
+           (vec (vec t start-ln tbl-depth in-tr td-cnt tbl-count tag-state) errs-rev)
+           (sdh-scan-itbl-tags-loop doc-rel ln vis-line (fx+ cl 1) n start-ln tbl-depth in-tr td-cnt tbl-count 1 errs-rev))))
+      ((fx= tag-state 2)
+       (let ((b (byte vis-line pos)))
+         (cond
+           ((sdh-html-ws-p b)
+            (sdh-scan-itbl-tags-loop doc-rel ln vis-line (fx+ pos 1) n start-ln tbl-depth in-tr td-cnt tbl-count 2 errs-rev))
+           ((or (fx= b 34) (fx= b 39))
+            (sdh-scan-itbl-tags-loop doc-rel ln vis-line (fx+ pos 1) n start-ln tbl-depth in-tr td-cnt tbl-count b errs-rev))
+           ((fx= b 62)
+            (sdh-scan-itbl-tags-loop doc-rel ln vis-line (fx+ pos 1) n start-ln tbl-depth in-tr td-cnt tbl-count 0 errs-rev))
+           (t
+            (let ((ve (sdh-itbl-unquoted-val-end vis-line pos n)))
+              (sdh-scan-itbl-tags-loop doc-rel ln vis-line ve n start-ln tbl-depth in-tr td-cnt tbl-count 1 errs-rev))))))
+      ((fx= tag-state 1)
+       (let ((b (byte vis-line pos)))
+         (cond
+           ((fx= b 62)
+            (sdh-scan-itbl-tags-loop doc-rel ln vis-line (fx+ pos 1) n start-ln tbl-depth in-tr td-cnt tbl-count 0 errs-rev))
+           ((or (fx= b 34) (fx= b 39))
+            (sdh-scan-itbl-tags-loop doc-rel ln vis-line (fx+ pos 1) n start-ln tbl-depth in-tr td-cnt tbl-count b errs-rev))
+           ((fx= b 61)
+            (sdh-scan-itbl-tags-loop doc-rel ln vis-line (fx+ pos 1) n start-ln tbl-depth in-tr td-cnt tbl-count 2 errs-rev))
+           ((or (sdh-html-ws-p b) (fx= b 47))
+            (sdh-scan-itbl-tags-loop doc-rel ln vis-line (fx+ pos 1) n start-ln tbl-depth in-tr td-cnt tbl-count 1 errs-rev))
+           (t
+            (let* ((ae (sdh-itbl-attr-end vis-line pos n))
+                   (alen (fx- ae pos))
+                   (e2 (cond
+                         ((and (fx= alen 7) (sdh-ci-match-at vis-line pos "colspan" 0 7))
+                          (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
+                                     ": forbidden 'colspan' attribute inside README-ICON-TABLE")
+                                errs-rev))
+                         ((and (fx= alen 7) (sdh-ci-match-at vis-line pos "rowspan" 0 7))
+                          (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
+                                     ": forbidden 'rowspan' attribute inside README-ICON-TABLE")
+                                errs-rev))
+                         (t errs-rev))))
+              (sdh-scan-itbl-tags-loop doc-rel ln vis-line ae n start-ln tbl-depth in-tr td-cnt tbl-count 1 e2))))))
+      (t
+       (let ((lt (bytes-find-byte vis-line pos 60)))
+         (if (fx< lt 0)
+           (vec (vec t start-ln tbl-depth in-tr td-cnt tbl-count 0) errs-rev)
+           (let ((st (sdh-itbl-step-open-tag doc-rel ln vis-line lt n tbl-depth in-tr td-cnt tbl-count errs-rev)))
+             (sdh-scan-itbl-tags-loop doc-rel ln vis-line (at st 0) n start-ln
+               (at st 1) (at st 2) (at st 3) (at st 4) (at st 5) (at st 6))))))))
+
+  ;; Validates closing state at README-ICON-TABLE:END and transitions icon-tbl to closed-and-seen #(nil).
+  (def- sdh-check-itbl-end ((doc-rel str) (ln i64) (icon-tbl (vec any)) (errs-rev (list str))) -> (vec any)
+    (let* ((e1 (if (fx> (at icon-tbl 2) 0)
+                 (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
+                            ": unclosed <table> before README-ICON-TABLE:END")
+                       errs-rev)
+                 errs-rev))
+           (e2 (if (fx= (at icon-tbl 5) 0)
+                 (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
+                            ": empty README-ICON-TABLE block (missing <table>)")
+                       e1)
+                 e1))
+           (e3 (if (not (fx= (at icon-tbl 6) 0))
+                 (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
+                            ": unclosed HTML tag before README-ICON-TABLE:END")
+                       e2)
+                 e2)))
+      (vec (vec nil) e3)))
+
+  ;; Enforces README.md table rules and a single narrow 2-column README-ICON-TABLE block, returning #(next-icon-tbl errs-rev).
+  (def sdh-check-readme-table-line ((doc-rel str) (ln i64) (line str) (vis-line str) (in-comm bool)
+                                     (in-html-blk bool) (icon-tbl (? (vec any))) (errs-rev (list str))) -> (vec any)
+    (let* ((is-start (and (not in-comm) (sdh-itbl-marker-match-p line "<!-- README-ICON-TABLE:START -->")))
+           (is-end (and (not in-comm) (sdh-itbl-marker-match-p line "<!-- README-ICON-TABLE:END -->"))))
+      (cond
+        (is-start
+         (cond
+           ((null icon-tbl)
+            (vec (vec t ln 0 nil 0 0 0) errs-rev))
+           ((at icon-tbl 0)
+            (vec icon-tbl
+                 (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
+                            ": nested/duplicate README-ICON-TABLE:START (previous START at line "
+                            (str (at icon-tbl 1)) ")")
+                       errs-rev)))
+           (t
+            (vec (vec t ln 0 nil 0 0 0)
+                 (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
+                            ": duplicate README-ICON-TABLE block (only one allowed in README.md)")
+                       errs-rev)))))
+        (is-end
+         (if (or (null icon-tbl) (not (at icon-tbl 0)))
+           (vec icon-tbl
+                (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
+                           ": stray README-ICON-TABLE:END without matching START")
+                      errs-rev))
+           (sdh-check-itbl-end doc-rel ln icon-tbl errs-rev)))
+        ((or (null icon-tbl) (not (at icon-tbl 0)))
+         (if (sdh-line-is-md-table-sep-p vis-line in-html-blk)
+           (vec icon-tbl
+                (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
+                           ": Markdown table separator in README.md (use nested bullets per AGENTS.md)")
+                      errs-rev))
+           (vec icon-tbl errs-rev)))
+        (t
+         (let* ((e1 (if (sdh-line-is-pipe-table-sep-p vis-line)
+                      (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
+                                 ": Markdown pipe table inside README-ICON-TABLE")
+                            errs-rev)
+                      errs-rev))
+                (e2 (if (sdh-is-fence-line-p vis-line)
+                      (cons (cat "[README-TABLE] " doc-rel ":" (str ln)
+                                 ": Markdown code fence not allowed inside README-ICON-TABLE")
+                            e1)
+                      e1)))
+           (sdh-scan-itbl-tags-loop doc-rel ln vis-line 0 (len vis-line)
+             (at icon-tbl 1) (at icon-tbl 2) (at icon-tbl 3) (at icon-tbl 4)
+             (at icon-tbl 5) (at icon-tbl 6) e2))))))
+
+)

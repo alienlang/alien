@@ -371,6 +371,17 @@ function xalT12RwType(ty: unknown, subject: unknown, amap: ReadonlyMap<unknown, 
     return [null, ("Type error: refinement type declares a binder but no predicate: " + formatSexp(ty))];
   } else if ((!(xalT12StructInvariant(ty, subject, srefs) === null))) {
     return [sym("ok"), ty, xalT12StructInvariant(ty, subject, srefs)];
+  } else if ((pairp(ty) &&
+    al_truthy(xalProperListP(ty)) &&
+    (xalProperListLen(ty) === 2n) &&
+    symbolp(head(ty)) &&
+    al_equal(stringDowncase(al_str(head(ty))), "?") &&
+    (!(xalT12StructInvariant(head(tail(ty)), subject, srefs) === null)))) {
+    return [
+      sym("ok"),
+      ty,
+      [sym("if"), [sym("null"), subject], true, xalT12StructInvariant(head(tail(ty)), subject, srefs)]
+    ];
   } else {
     const cr = xalT18RwContainer(ty, subject, amap, tmap);
     if (al_eq(al_at(cr, 0n), sym("none"))) {

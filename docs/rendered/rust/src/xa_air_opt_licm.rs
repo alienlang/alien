@@ -67,6 +67,7 @@ pub fn xa_air_opt_licm_pure_ops() -> Val {
         "l.fdiv",
         "l.fsqrt",
         "l.fma",
+        "l.fmsub",
         "l.fmin",
         "l.fmax",
         "l.cvt.i64.f64",

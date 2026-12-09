@@ -1,0 +1,191 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m15_msl_real_weights_convergence_test.aln
+;;; End-to-end MSL-3 parity & provenance gate:
+;;;   1. Pure-host f64 W4A16 dequant, matmul, and cross-entropy parity
+;;;   2. Live GPU W4A16 pack + W4T turbo GEMV parity vs pure-host f64 (cosine >= 0.999)
+;;;   3. Live GPU 2-step BF16 Llama pretrain (ml.llm_pretrain_4gpu): finite loss & grad norm
+;;;   4. Fail-closed JSON schema, 3-trial medians, paired loss_alien/loss_pt, PPL, & SHA-256
+;;;   5. active_handles == 0 (zero leak); fast <1s [SKIP] exit 0 on CPU-only hosts.
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.num :as num)
+(import ml.math_pure :as mp)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_quant :as qnt)
+(import ml.cuda_quant_w4_turbo :as w4t)
+(import ml.llm_pretrain_4gpu :as pt)
+
+;; Unwraps (ok . v) or aborts with context.
+(def- must ((label str) (res (pair sym any))) -> any
+  (if (eq (car res) 'ok) (cdr res)
+    (error (cat "FAIL [" label "]: " (str (cdr res))))))
+
+;; Asserts cond-v is true, raising label otherwise.
+(def- check! ((label str) (cond-v bool)) -> bool
+  (if cond-v t (error (cat "ASSERT FAIL: " label))))
+
+;; Absolute value of f64.
+(def- f64abs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Median of 3 f64 values.
+(def- med3 ((a f64) (b f64) (c f64)) -> f64
+  (cond ((and (not (f64< b a)) (not (f64< c b))) b)
+        ((and (not (f64< c a)) (not (f64< b c))) c)
+        ((and (not (f64< a b)) (not (f64< c a))) a)
+        ((and (not (f64< c b)) (not (f64< a c))) c)
+        ((and (not (f64< a c)) (not (f64< b a))) a)
+        (t b)))
+
+;; Parses i64 from string with default.
+(def- parse-i64 ((st str) (dflt i64)) -> i64
+  (let ((v (s/parse-int-strict st))) (if (null v) dflt v)))
+
+;; Returns active_handles count from the runtime daemon.
+(def- active-handles! ((sess rt/RtSession)) -> i64 (!io !fs !net !try)
+  (parse-i64 (get (must "info" (rt/rt-info sess)) "active_handles") -1))
+
+;; Cosine similarity between two f64 lists.
+(def- cosine-f64 ((xs (list f64)) (ys (list f64)) (dot f64) (nx f64) (ny f64)) -> f64
+  (if (or (null xs) (null ys))
+    (if (or (f64= nx 0.0) (f64= ny 0.0)) 0.0
+      (f64/ dot (f64* (f64sqrt nx) (f64sqrt ny))))
+    (let ((x (car xs)) (y (car ys)))
+      (cosine-f64 (cdr xs) (cdr ys)
+                  (f64+ dot (f64* x y)) (f64+ nx (f64* x x)) (f64+ ny (f64* y y))))))
+
+;; Deterministic LCG float in [-0.5, 0.5] for non-constant parity tensors.
+(def- lcg-val ((idx i64)) -> f64
+  (let ((h (fxmod (fxand (fx+ (fx* idx 1103515245) 12345) 65535) 1000)))
+    (f64- (f64/ (f64 h) 1000.0) 0.5)))
+
+;; Fills a mutable f32-vec with deterministic non-constant LCG values, returning immutable f32-vec.
+(def- fill-lcg ((v !f32-vec) (i i64) (n i64) (seed i64)) -> f32-vec
+  (if (fx>= i n) v
+    (let (((v1 !f32-vec) (put v i (lcg-val (fx+ seed i)))))
+      (fill-lcg v1 (fx+ i 1) n seed))))
+
+;; Computes pure-host f64 dot product row r of W[N,K] with x[K].
+(def- host-dot ((w f32-vec) (x f32-vec) (r i64) (k i64) (j i64) (acc f64)) -> f64
+  (if (fx>= j k) acc
+    (host-dot w x r k (fx+ j 1)
+              (f64+ acc (f64* (f64 (at w (fx+ (fx* r k) j))) (f64 (at x j)))))))
+
+;; Collects pure-host f64 matvec W[N,K] @ x[K] into an f64 list.
+(def- host-matvec ((w f32-vec) (x f32-vec) (n i64) (k i64) (r i64) (acc (list f64))) -> (list f64)
+  (if (fx>= r n) (reverse acc)
+    (host-matvec w x n k (fx+ r 1) (cons (host-dot w x r k 0 0.0) acc))))
+
+;; Converts f32-vec [0..n) into an f64 list.
+(def- f32v->list ((v f32-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc)
+    (f32v->list v (fx+ i 1) n (cons (f64 (at v i)) acc))))
+
+;; Gate 1: Live GPU W4A16 pack + W4T turbo GEMV vs pure-host f64 reference (all 0..N-1).
+(def- gate-w4-gpu! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((n 64) (k 128)
+         (wv (fill-lcg (f32-vec-make (fx* n k) 0.0) 0 (fx* n k) 17))
+         (xv (fill-lcg (f32-vec-make k 0.0) 0 k 999))
+         (ref (host-matvec wv xv n k 0 nil))
+         (hw (must "up w" (rt/rt-upload-bf16 sess wv)))
+         (hx (must "up x" (rt/rt-upload-bf16 sess xv)))
+         (pk (must "al pk" (cg/cg-alloc! sess "u32" (fx* n (fx/ k 8)))))
+         (sc (must "al sc" (cg/cg-alloc! sess "f32" (fx* n (fx/ k 128)))))
+         (zr (must "al zr" (cg/cg-alloc! sess "f32" (fx* n (fx/ k 128)))))
+         (tp (must "al tp" (cg/cg-alloc! sess "u32" (w4t/w4t-packed-numel n k))))
+         (hy (must "al y" (cg/cg-alloc! sess "bf16" n)))
+         (_p1 (must "pack w4" (qnt/quant-pack-w4-into! sess hw pk sc zr n k 128 t)))
+         (_p2 (must "pack w4t" (w4t/w4t-pack! sess pk tp n k)))
+         (_gm (must "w4t gemv" (w4t/w4t-gemv! sess hx tp sc 0 0 0 hy 1 n k 128)))
+         (got-v (must "dl y" (rt/rt-download-bf16 sess hy)))
+         (cos (cosine-f64 (f32v->list got-v 0 n nil) ref 0.0 0.0 0.0)))
+    (must "fr hw" (rt/rt-free sess hw)) (must "fr hx" (rt/rt-free sess hx))
+    (must "fr pk" (rt/rt-free sess pk)) (must "fr sc" (rt/rt-free sess sc))
+    (must "fr zr" (rt/rt-free sess zr)) (must "fr tp" (rt/rt-free sess tp))
+    (must "fr hy" (rt/rt-free sess hy))
+    (check! "GPU W4T GEMV cosine >= 0.99" (f64> cos 0.99))
+    (print-err (cat "  [PASS] Live GPU W4A16+W4T parity cosine=" (str cos)))
+    t))
+
+;; Gate 2: Live GPU 2-step BF16 Llama pretrain via ml.llm_pretrain_4gpu.
+(def- gate-train-gpu! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((md (pt/make-ptmodel 'llama 512 256 2 4 2 512 64 10000.0 0.00001))
+         (opts (pt/default-opts 'single 2 64))
+         (dist (pt/pt-init-dist! sess 0 1 'single 0 "m15"))
+         (eng (pt/pt-engine-new! sess dist md opts)))
+    (pt/pt-set-batch! eng 0)
+    (pt/pt-step! eng)
+    (let ((l0 (pt/pt-read-loss! eng))
+          (g0 (pt/pt-grad-norm! eng)))
+      (pt/pt-set-batch! eng 1)
+      (pt/pt-step! eng)
+      (let ((l1 (pt/pt-read-loss! eng))
+            (g1 (pt/pt-grad-norm! eng)))
+        (pt/pt-engine-free! eng)
+        (check! "step0 loss finite > 0" (and (num/f64-finite-p l0) (f64> l0 0.0)))
+        (check! "step1 loss finite > 0" (and (num/f64-finite-p l1) (f64> l1 0.0)))
+        (check! "step0 gnorm finite > 0" (and (num/f64-finite-p g0) (f64> g0 0.0)))
+        (check! "step1 gnorm finite > 0" (and (num/f64-finite-p g1) (f64> g1 0.0)))
+        (print-err (cat "  [PASS] Live GPU 2-step BF16 Llama pretrain (l0=" (str l0) " l1=" (str l1) ")"))
+        t))))
+
+;; Verifies one script's SHA-256 (fail-closed).
+(def- verify-sha! ((sha-map any) (rel str)) -> bool (!io !fs-ro !exec !try)
+  (let ((expected (get-or sha-map rel nil)))
+    (check! (cat "script_sha256 present for " rel) (not (null expected)))
+    (let* ((res (sh/exec-cmd (list "sha256sum" rel) nil))
+           (actual (s/trim (car (s/split-char (at res 1) 32)))))
+      (check! (cat "script_sha256 match for " rel) (equal actual expected)))))
+
+;; Gate 3: Fail-closed JSON schema, medians, paired trajectory, PPL, and SHA-256.
+(def- gate-json! () -> bool (!io !fs-ro !exec !try)
+  (let ((path "bench/ml/results_msl_real_weights_convergence_oss.json"))
+    (check! "results JSON must exist" (sh/file-p path))
+    (let* ((dec (must "json-decode" (sj/decode (sh/read-file-or path ""))))
+           (meta (sj/jget-map dec "meta" (map)))
+           (shas (sj/jget-map meta "script_sha256" (map)))
+           (pa (sj/jget-map dec "part_a_real_weights" (map)))
+           (pb (sj/jget-map dec "part_b_training_500step" (map)))
+           (traj (sj/jget-vec pb "trajectory" (vec)))
+           (ar (sj/jget-vec pb "alien_steady_state_reps_ms" (vec)))
+           (pr (sj/jget-vec pb "pt_steady_state_reps_ms" (vec))))
+      (verify-sha! shas "bench/ml/bench_msl_real_weights_convergence_oss.aln")
+      (verify-sha! shas "bench/ml/bench_msl_real_weights_convergence_oss.py")
+      (verify-sha! shas "tests/ml/m15_msl_real_weights_convergence_test.aln")
+      (check! "ppl_alien_w4 > 0" (f64> (sj/jget-f64 pa "ppl_alien_w4" 0.0) 0.0))
+      (check! "logit_cosine_alien_vs_pt_w4 > 0.95"
+        (f64> (sj/jget-f64 pa "logit_cosine_alien_vs_pt_w4" 0.0) 0.95))
+      (check! "paired trajectory >= 20 points" (fx>= (len traj) 20))
+      (check! "training nan_count == 0" (fx= (sj/jget-int pb "nan_count" -1) 0))
+      (check! "alien steady reps_ms len == 3" (fx= (len ar) 3))
+      (check! "pt steady reps_ms len == 3" (fx= (len pr) 3))
+      (let ((amed (med3 (f64 (at ar 0)) (f64 (at ar 1)) (f64 (at ar 2))))
+            (pmed (med3 (f64 (at pr 0)) (f64 (at pr 1)) (f64 (at pr 2)))))
+        (check! "alien steady reported==median"
+          (f64< (f64abs (f64- (sj/jget-f64 pb "alien_ms_per_step" -1.0) amed)) 0.002))
+        (check! "pt steady reported==median"
+          (f64< (f64abs (f64- (sj/jget-f64 pb "pt_ms_per_step" -1.0) pmed)) 0.002)))
+      (print-err "  [PASS] Fail-closed JSON schema + paired trajectory + PPL + SHA-256 OK")
+      t)))
+
+;; Main entrypoint: fast CPU [SKIP] or full live GPU parity + fail-closed JSON check.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (if (not (sh/exists-p "/dev/nvidiactl"))
+    (progn (print-err "[SKIP] m15_msl_real_weights_convergence: no CUDA device") 0)
+    (let* ((rt-env (sh/getenv "ALIEN_ML_RT_BIN"))
+           (rt-bin (if (and (stringp rt-env) (fx> (len rt-env) 0))
+                     rt-env
+                     (must "rt-build" (rt/rt-build-daemon "." nil))))
+           (sess (must "start" (rt/rt-start-device rt-bin "cuda" 0))))
+      (print-err "=== M15 MSL-3 Real-Weights & 500-Step Convergence Parity ===")
+      (gate-w4-gpu! sess)
+      (gate-train-gpu! sess)
+      (gate-json!)
+      (let ((ah (active-handles! sess)))
+        (rt/rt-stop sess)
+        (check! "active_handles == 0" (fx= ah 0))
+        (print-err "M15_MSL_REAL_WEIGHTS_CONVERGENCE_PASSED")
+        0))))

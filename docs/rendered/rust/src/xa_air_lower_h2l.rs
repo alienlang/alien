@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 126 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 160 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -858,16 +858,37 @@ pub fn xa_air_h2l_emit_inst(ins: Val, st: Val) -> Val {
     xa_air_h2l_st_push_inst(st, ins)
 }
 
-/// Record a raw block in lowering order, unpacking the shared header only once.
+/// Record a raw block in lowering order, unpacking the shared header only once; for cold B3 error-sink blocks
+/// carrying unboxed `f64` values in `f64map`, materializes `rt_f64_box` immediately before each audited sink use.
 pub fn xa_air_h2l_close_blk(term: Val, st: Val) -> Val {
     let hdr = st[4];
-    let insts = reverse(xa_air_h2l_st_insts(st));
-    let fblk = if hdr.is_none() {
-        vec![None, None, insts, term, None]
+    let insts0 = reverse(xa_air_h2l_st_insts(st));
+    let battrs = (if hdr.is_none() { None } else { hdr[2] });
+    let f64m = xa_air_h2l_st_f64map(st);
+    let b3_p = if (!f64m.is_none()) {
+        if (f64m.len() > 0) {
+            if al_truthy(&(xa_air_v_has_attr_p(battrs, "cold"))) {
+                xa_air_h2l_b3_sink_term_p(term)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     } else {
-        vec![hdr[0], hdr[1], insts, term, hdr[2]]
+        None
     };
-    xa_air_h2l_st_add_fblk(st, fblk)
+    let rw = if al_truthy(&(b3_p)) {
+        xa_air_h2l_b3_box_at_sink_l(insts0, term, f64m, st)
+    } else {
+        vec![insts0, term, st]
+    };
+    let fblk = if hdr.is_none() {
+        vec![None, None, nth(0, rw), nth(1, rw), None]
+    } else {
+        vec![hdr[0], hdr[1], nth(0, rw), nth(1, rw), battrs]
+    };
+    xa_air_h2l_st_add_fblk(nth(2, rw), fblk)
 }
 
 /// Emit an AIR-L instruction carrying the current source location and empty fact list.
@@ -1156,6 +1177,8 @@ pub fn xa_air_h2l_inst_kind(op: Val, args: Val, facts: Val, kind_map: Val, data_
             (rtn == "rt_b_f64_sub") ||
             (rtn == "rt_b_f64_mul") ||
             (rtn == "rt_b_f64_div") ||
+            (rtn == "rt_b_f64_fma") ||
+            (rtn == "rt_b_f32_fma") ||
             (rtn == "rt_b_f64_sqrt") ||
             (rtn == "rt_b_f64")) {
             "f64"
@@ -1255,6 +1278,7 @@ pub fn xa_air_h2l_inst_kind(op: Val, args: Val, facts: Val, kind_map: Val, data_
             (rtn == "rt_b_i64_vec_count_distinct_sel") ||
             (rtn == "rt_b_bytes_find_byte_in") ||
             (rtn == "rt_b_bytes_find_json_special") ||
+            (rtn == "rt_b_bytes_find_html_special") ||
             (rtn == "rt_b_bytes_skip_json_ws") ||
             (rtn == "rt_b_strbuf_len") ||
             al_truthy(&(xa_air_h2l_at_fix_p(rtn, args, kind_map)))) {
@@ -2290,6 +2314,674 @@ pub fn xa_air_h2l_emit_gen_divmod(is_div: Val, a_op: Val, b_op: Val, dst: Val, a
             let st6 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(svr)], src), tail(svr));
             xa_air_h2l_open_blk(jblk, vec![vec![dst, "val", None]], None, st6)
         }
+    }
+}
+
+/// True when terminator `tm` is a B3 cold-sink terminator (`trap`, `unreachable`, or audited `tailcall.rt`).
+pub fn xa_air_h2l_b3_sink_term_p(tm: Val) -> Val {
+    let top = xa_air_term_op(tm).to_string();
+    let targs = xa_air_term_args(tm);
+    if ((top == "trap") || (top == "unreachable")) {
+        true
+    } else if ((top == "tailcall.rt") && pairp(targs) && al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym"))) {
+        xa_air_dual_b3_sink_p(xa_air_v_op_arg1(head(targs)).to_string())
+    } else {
+        None
+    }
+}
+
+/// Emit AIR-L `call.rt rt_f64_box` immediately before each audited B3 sink operand whose var is mapped in `f64map`.
+pub fn xa_air_h2l_b3_box_args_l(args: Val, f64map: Val, st: Val, pre: Val, acc: Val) -> Val {
+    if args.is_none() {
+        vec![pre, reverse(acc), st]
+    } else {
+        let op = head(args);
+        if (al_eq(xa_air_v_op_tag(op), sym("var")) && f64map.contains_key(xa_air_v_op_arg1(op))) {
+            let rawv = f64map.get(xa_air_v_op_arg1(op));
+            let fr = xa_air_h2l_fresh_val(st);
+            let bnm = head(fr);
+            let bins = xa_air_mk_inst(
+                vec![vec![bnm, "val"]],
+                "call.rt",
+                vec![vec![sym("imm-sym"), "rt_f64_box"], vec![sym("var"), rawv]],
+                None,
+                None,
+                None
+            );
+            xa_air_h2l_b3_box_args_l(tail(args), f64map, tail(fr), cons(bins, pre), cons(vec![sym("var"), bnm], acc))
+        } else {
+            xa_air_h2l_b3_box_args_l(tail(args), f64map, st, pre, cons(op, acc))
+        }
+    }
+}
+
+/// Rewrite an AIR-L instruction list `insts` in a cold B3 sink block, placing `rt_f64_box` directly before audited sinks.
+pub fn xa_air_h2l_b3_rw_insts_l(insts: Val, f64map: Val, st: Val, acc: Val) -> Val {
+    if insts.is_none() {
+        cons(reverse(acc), st)
+    } else {
+        let ins = head(insts);
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        let is_sink = if (op == "call.rt") {
+            if pairp(args) {
+                if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) {
+                    xa_air_dual_b3_sink_p(xa_air_v_op_arg1(head(args)).to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if (!al_truthy(&(is_sink))) {
+            xa_air_h2l_b3_rw_insts_l(tail(insts), f64map, st, cons(ins, acc))
+        } else {
+            let br = xa_air_h2l_b3_box_args_l(tail(args), f64map, st, None, None);
+            let nins = xa_air_mk_inst(
+                xa_air_inst_dsts(ins),
+                xa_air_inst_op(ins),
+                cons(head(args), nth(1, br)),
+                xa_air_inst_facts(ins),
+                xa_air_inst_src(ins),
+                xa_air_inst_attrs(ins)
+            );
+            let acc1 = (if (nth(0, br)).is_none() { acc } else { xa_append_fast(nth(0, br), acc) });
+            xa_air_h2l_b3_rw_insts_l(tail(insts), f64map, nth(2, br), cons(nins, acc1))
+        }
+    }
+}
+
+/// Materialize AIR-L `rt_f64_box` directly before audited B3 sink instructions/terminators in a cold block.
+pub fn xa_air_h2l_b3_box_at_sink_l(insts: Val, tm: Val, f64map: Val, st: Val) -> Val {
+    let ir = xa_air_h2l_b3_rw_insts_l(insts, f64map, st, None);
+    let top = xa_air_term_op(tm).to_string();
+    let targs = xa_air_term_args(tm);
+    let is_tsink = al_or(
+        if (top == "tailcall.rt") {
+            if pairp(targs) {
+                if al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym")) {
+                    xa_air_dual_b3_sink_p(xa_air_v_op_arg1(head(targs)).to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        },
+        || ((top == "trap") && (pairp(targs) && pairp(tail(targs))))
+    );
+    if (!al_truthy(&(is_tsink))) {
+        vec![head(ir), tm, tail(ir)]
+    } else {
+        let br = xa_air_h2l_b3_box_args_l(tail(targs), f64map, tail(ir), None, None);
+        let ntm = xa_air_mk_term(
+            xa_air_term_op(tm),
+            cons(head(targs), nth(1, br)),
+            xa_air_term_src(tm),
+            xa_air_term_attrs(tm)
+        );
+        let ninsts = (if (nth(0, br)).is_none() { head(ir) } else { xa_append_fast(head(ir), reverse(nth(0, br))) });
+        vec![ninsts, ntm, nth(2, br)]
+    }
+}
+
+/// True when block `blk` is a cold block ending in `trap`, `unreachable`, or a `tailcall.rt` to an audited B3 sink.
+pub fn xa_air_h2l_b3_sink_blk_p(blk: Val) -> Val {
+    if al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "cold"))) {
+        xa_air_h2l_b3_sink_term_p(xa_air_blk_term(blk))
+    } else {
+        None
+    }
+}
+
+/// Emit `h.f64.box` immediately before each audited B3 sink operand in `args` whose var is in `f64-set`.
+pub fn xa_air_h2l_b3_box_args(args: Val, f64_set: Val, uid: Val, pre: Val, acc: Val) -> Val {
+    if args.is_none() {
+        vec![pre, reverse(acc), uid]
+    } else {
+        let op = head(args);
+        if (al_eq(xa_air_v_op_tag(op), sym("var")) && f64_set.contains_key(xa_air_v_op_arg1(op))) {
+            let bnm = concat("__b3_box_", uid.to_string());
+            let bins = xa_air_mk_inst(vec![vec![bnm, "val"]], "h.f64.box", vec![op], None, None, None);
+            xa_air_h2l_b3_box_args(tail(args), f64_set, al_wrap((uid + 1)), cons(bins, pre), cons(vec![sym("var"), bnm], acc))
+        } else {
+            xa_air_h2l_b3_box_args(tail(args), f64_set, uid, pre, cons(op, acc))
+        }
+    }
+}
+
+/// Rewrite instructions of cold sink block `insts` to materialize `h.f64.box` directly before audited `call.rt` sinks.
+pub fn xa_air_h2l_b3_rw_insts(insts: Val, i: Val, n: Val, f64_set: Val, uid: Val, acc: Val) -> Val {
+    if (i >= n) {
+        cons(xa_air_list_to_vec(reverse(acc)), uid)
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        let is_sink = if (op == "call.rt") {
+            if pairp(args) {
+                if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) {
+                    xa_air_dual_b3_sink_p(xa_air_v_op_arg1(head(args)).to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if (!al_truthy(&(is_sink))) {
+            xa_air_h2l_b3_rw_insts(insts, al_wrap((i + 1)), n, f64_set, uid, cons(ins, acc))
+        } else {
+            let br = xa_air_h2l_b3_box_args(tail(args), f64_set, uid, None, None);
+            let nins = xa_air_mk_inst(
+                xa_air_inst_dsts(ins),
+                xa_air_inst_op(ins),
+                cons(head(args), nth(1, br)),
+                xa_air_inst_facts(ins),
+                xa_air_inst_src(ins),
+                xa_air_inst_attrs(ins)
+            );
+            let acc1 = (if (nth(0, br)).is_none() { acc } else { xa_append_fast(nth(0, br), acc) });
+            xa_air_h2l_b3_rw_insts(insts, al_wrap((i + 1)), n, f64_set, nth(2, br), cons(nins, acc1))
+        }
+    }
+}
+
+/// Materialize `h.f64.box` immediately before each audited B3 sink use in cold block `blk` (never lifted to block entry).
+pub fn xa_air_h2l_b3_box_at_sink(blk: Val, f64_set: Val) -> Val {
+    if (!al_truthy(&(xa_air_h2l_b3_sink_blk_p(blk)))) {
+        blk
+    } else {
+        let insts = xa_air_blk_insts(blk);
+        let ir = xa_air_h2l_b3_rw_insts(insts, 0, insts.len(), f64_set, 0, None);
+        let tm = xa_air_blk_term(blk);
+        let top = xa_air_term_op(tm).to_string();
+        let targs = xa_air_term_args(tm);
+        let is_tsink = if (top == "tailcall.rt") {
+            if pairp(targs) {
+                if al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym")) {
+                    xa_air_dual_b3_sink_p(xa_air_v_op_arg1(head(targs)).to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if (!al_truthy(&(is_tsink))) {
+            xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                head(ir),
+                tm,
+                xa_air_blk_attrs(blk)
+            )
+        } else {
+            let br = xa_air_h2l_b3_box_args(tail(targs), f64_set, tail(ir), None, None);
+            let ntm = xa_air_mk_term(
+                xa_air_term_op(tm),
+                cons(head(targs), nth(1, br)),
+                xa_air_term_src(tm),
+                xa_air_term_attrs(tm)
+            );
+            let ninsts = if (nth(0, br)).is_none() {
+                head(ir)
+            } else {
+                xa_air_list_to_vec(xa_append_fast(xa_air_w13b_vec_to_list(head(ir), 0, head(ir).len(), None), reverse(nth(0, br))))
+            };
+            xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                ninsts,
+                ntm,
+                xa_air_blk_attrs(blk)
+            )
+        }
+    }
+}
+
+/// True when `l.load` instruction `d` reads root `r` at an immediate offset.
+pub fn xa_air_wproof_load_of_p(fi: Val, d: Val, r: Val) -> Val {
+    let as_ = xa_air_inst_args(d);
+    (
+        (xa_air_inst_op(d).to_string() == "l.load") &&
+        (
+            (xa_list_len(as_) == 3) &&
+            (
+                al_eq(xa_air_v_op_tag(nth(2, as_)), sym("imm-i")) &&
+                (xa_air_h2l_vs_root(nth(1, as_), fi[3]) == r)
+            )
+        )
+    )
+}
+
+/// Atoms on root `r` that dominating guard success edges establish at the site before instruction `i` of block `b`:
+/// walking `b`'s dominator chain, every block entered only through the true edge of a guard whose witness origins
+/// reach the site kill-free.
+pub fn xa_air_wproof_guard_atoms(fi: Val, lvl: Val, r: Val, c: Val, b: Val, i: Val, steps: Val, acc: Val) -> Val {
+    if ((!numberp(c)) || (c < 0) || (steps <= 0)) {
+        acc
+    } else {
+        let ps = fi[5].get(c);
+        let p = (if (pairp(ps) && tail(ps).is_none()) { head(ps) } else { -1 });
+        let term = (if (p < 0) { None } else { xa_air_blk_term(al_vec_ref(fi[1], p)) });
+        let targs = (if term.is_none() { None } else { xa_air_term_args(term) });
+        let tr = if ((!term.is_none()) && (xa_air_term_op(term).to_string() == "br")) {
+            xa_air_wproof_edge_truth(targs, xa_air_blk_name(al_vec_ref(fi[1], c)))
+        } else {
+            None
+        };
+        let as_ = (if al_eq(tr, true) { xa_air_wproof_cond_atoms(fi, nth(0, targs), r, true) } else { None });
+        let ok = (if pairp(as_) { xa_air_wproof_ops_kf_p(fi, lvl, vec![nth(0, targs)], b, i) } else { None });
+        let d = fi[7].get(c);
+        xa_air_wproof_guard_atoms(fi, lvl, r, (if ((c == 0) || d.is_none() || (d == c)) { -1 } else { d }), b, i, al_wrap((steps - 1)), (if al_truthy(&(ok)) { xa_air_wproof_atoms_union(acc, as_) } else { acc }))
+    }
+}
+
+/// Facts `acc` plus, for each argument root of `roots` (position `j` on), its raw `shape` atom set: the W1 atoms of a
+/// constructor that reaches the site kill-free and the W2 guard atoms, kept when they name a struct symbol.
+pub fn xa_air_wproof_shape_raw(fi: Val, roots: Val, lvl: Val, b: Val, i: Val, j: Val, acc: Val) -> Val {
+    if roots.is_none() {
+        acc
+    } else {
+        let r = head(roots);
+        let w1 = if (stringp(r) && al_truthy(&(xa_air_wproof_ops_kf_p(fi, lvl, vec![vec![sym("var"), r]], b, i)))) {
+            xa_air_wproof_obj_atoms(fi, r)
+        } else {
+            None
+        };
+        let as_ = (if stringp(r) { xa_air_wproof_guard_atoms(fi, lvl, r, b, b, i, 64, w1) } else { None });
+        xa_air_wproof_shape_raw(fi, tail(roots), lvl, b, i, al_wrap((j + 1)), if stringp(xa_air_wproof_atom_tail(as_, "w:")) {
+            cons(cons(j, cons("shape", cons("*", as_))), acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// `shape` facts of `needs` (`(J . ("shape" S ATOM ...))`) whose atoms one `shape` fact of `have` at the same position
+/// contains, consed onto `acc`.
+pub fn xa_air_wproof_shape_up(needs: Val, have: Val, acc: Val) -> Val {
+    if needs.is_none() {
+        acc
+    } else if (al_truthy(&(xa_air_wproof_shape_p(tail(head(needs))))) &&
+        al_truthy(&(xa_air_wproof_has_atoms_p(head(needs), have)))) {
+        xa_air_wproof_shape_up(tail(needs), have, cons(head(needs), acc))
+    } else {
+        xa_air_wproof_shape_up(tail(needs), have, acc)
+    }
+}
+
+/// True when a `shape` fact of `have` at the position of `nd` contains every atom of `nd`.
+pub fn xa_air_wproof_has_atoms_p(nd: Val, have: Val) -> Val {
+    if have.is_none() {
+        None
+    } else if (pairp(head(have)) &&
+        (head(head(have)) == head(nd)) &&
+        al_truthy(&(xa_air_wproof_shape_p(tail(head(have))))) &&
+        al_truthy(&(xa_air_wproof_atoms_sub_p(tail(tail(tail(nd))), tail(tail(tail(head(have)))))))) {
+        true
+    } else {
+        xa_air_wproof_has_atoms_p(nd, tail(have))
+    }
+}
+
+/// True when AIR-H function `fn` loads a struct symbol constant (`h.const (sym __struct_...)`), the only functions
+/// whose guards can need a `shape` fact.
+pub fn xa_air_wproof_struct_fn_p(fn_: Val) -> Val {
+    xa_air_wproof_struct_blks_p(xa_air_fn_blocks(fn_), 0)
+}
+
+/// Scan of blocks `b..` for xa-air-wproof-struct-fn-p.
+pub fn xa_air_wproof_struct_blks_p(blocks: Val, b: Val) -> Val {
+    if (b >= blocks.len()) {
+        None
+    } else if al_truthy(&(xa_air_wproof_struct_insts_p(xa_air_blk_insts(al_vec_ref(blocks, b)), 0))) {
+        true
+    } else {
+        xa_air_wproof_struct_blks_p(blocks, al_wrap((b + 1)))
+    }
+}
+
+/// Scan of instructions `i..` for a struct symbol constant.
+pub fn xa_air_wproof_struct_insts_p(insts: Val, i: Val) -> Val {
+    if (i >= insts.len()) {
+        None
+    } else if al_truthy(&({
+        let x = al_vec_ref(insts, i);
+        let a = head(xa_air_inst_args(x));
+        if (xa_air_inst_op(x).to_string() == "h.const") {
+            if al_eq(xa_air_v_op_tag(a), sym("imm-sym")) {
+                string_eq_at(xa_air_v_op_arg1(a).to_string(), 0, "__struct_")
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    })) {
+        true
+    } else {
+        xa_air_wproof_struct_insts_p(insts, al_wrap((i + 1)))
+    }
+}
+
+/// Map from each function of `fns` whose struct guards test a parameter to its `shape` needs.
+pub fn xa_air_wproof_needs_map(fns: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        acc
+    } else {
+        let ns = if al_truthy(&(xa_air_wproof_struct_fn_p(head(fns)))) {
+            xa_air_wproof_shape_needs(head(fns))
+        } else {
+            None
+        };
+        xa_air_wproof_needs_map(tail(fns), (if ns.is_none() { acc } else { map_put(acc, xa_air_fn_name(head(fns)), ns) }))
+    }
+}
+
+/// `shape` facts `(J . ("shape" S ATOM ...))` the struct guards of AIR-H function `fn` test on its parameters: per
+/// parameter, the atoms of every guard branch the entry reaches kill-free, when they include a struct symbol word.
+pub fn xa_air_wproof_shape_needs(fn_: Val) -> Val {
+    xa_air_wproof_needs_ps(xa_air_wproof_h_info(fn_), xa_air_fn_params(fn_), 0, None)
+}
+
+/// Needs of the parameters `ps` (position `j` on).
+pub fn xa_air_wproof_needs_ps(fi: Val, ps: Val, j: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        reverse(acc)
+    } else {
+        let as_ = xa_air_wproof_tested_atoms(fi, xa_air_v_param_name(head(ps)), 0, fi[1].len(), None);
+        let sy = xa_air_wproof_atom_sym(as_);
+        xa_air_wproof_needs_ps(fi, tail(ps), al_wrap((j + 1)), (if sy.is_none() { acc } else { cons(cons(j, cons("shape", cons(sy, as_))), acc) }))
+    }
+}
+
+/// Struct symbol of the first `w:O:s:S` atom of `as` that names a `__struct_` symbol, else nil.
+pub fn xa_air_wproof_atom_sym(as_: Val) -> Val {
+    if as_.is_none() {
+        None
+    } else if (al_truthy(&(string_eq_at(head(as_), 0, "w:"))) &&
+        (string_find(head(as_), ":s:__struct_", 0) >= 0)) {
+        (&head(as_)[al_wrap((string_find(head(as_), ":s:", 0) + 3))..head(as_).len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else {
+        xa_air_wproof_atom_sym(tail(as_))
+    }
+}
+
+/// Atoms on root `r` of the `br` guards of blocks `c..nb-1` that the entry reaches kill-free.
+pub fn xa_air_wproof_tested_atoms(fi: Val, r: Val, c: Val, nb: Val, acc: Val) -> Val {
+    if (c >= nb) {
+        acc
+    } else {
+        let term = xa_air_blk_term(al_vec_ref(fi[1], c));
+        let targs = (if term.is_none() { None } else { xa_air_term_args(term) });
+        let as_ = if ((!term.is_none()) && (xa_air_term_op(term).to_string() == "br")) {
+            xa_air_wproof_cond_atoms(fi, nth(0, targs), r, None)
+        } else {
+            None
+        };
+        xa_air_wproof_tested_atoms(fi, r, al_wrap((c + 1)), nb, if (pairp(as_) && al_truthy(&(xa_air_wproof_kf_p(fi, HashMap::new(), 0, -1, c, -1)))) {
+            xa_air_wproof_atoms_union(acc, as_)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Shared guard elision (C3), also called by hook B for `__air_lam_<name>_f64`: in an AIR-H `(wproof-body twin ...)`
+/// twin, every struct guard whose atoms a kill-free certified `shape` entry fact of the tested parameter contains is
+/// folded to its success edge; any other function and a scanned (certificate-free) definition come back unchanged.
+pub fn xa_air_l_worker_drop_guards(fn_: Val) -> Val {
+    let efs = if (pairp(fn_) && al_eq(head(fn_), sym("air-fn"))) {
+        xa_air_wproof_shape_efs(xa_air_wproof_twin_facts(fn_), None)
+    } else {
+        None
+    };
+    if efs.is_none() {
+        fn_
+    } else {
+        let fi = xa_air_wproof_h_info(fn_);
+        let r = xa_air_wproof_fold_blks(fi, xa_air_fn_params(fn_), efs, 0, None, None);
+        if tail(r).is_none() {
+            fn_
+        } else {
+            xa_air_mk_fn(
+                xa_air_fn_name(fn_),
+                xa_air_fn_params(fn_),
+                xa_air_fn_rets(fn_),
+                xa_air_fn_effects(fn_),
+                xa_air_fn_caps(fn_),
+                xa_air_list_to_vec(head(r)),
+                xa_air_fn_valtbl(fn_),
+                xa_air_fn_valord(fn_),
+                xa_air_fn_blkidx(fn_),
+                xa_air_fn_attrs(fn_)
+            )
+        }
+    }
+}
+
+/// `shape` facts of the entry list `efs`.
+pub fn xa_air_wproof_shape_efs(efs: Val, acc: Val) -> Val {
+    if efs.is_none() {
+        reverse(acc)
+    } else if (pairp(head(efs)) && al_truthy(&(xa_air_wproof_shape_p(tail(head(efs)))))) {
+        xa_air_wproof_shape_efs(tail(efs), cons(head(efs), acc))
+    } else {
+        xa_air_wproof_shape_efs(tail(efs), acc)
+    }
+}
+
+/// `(blocks . changed)` of blocks `b..` with the certified guard branches folded.
+pub fn xa_air_wproof_fold_blks(fi: Val, ps: Val, efs: Val, b: Val, acc: Val, ch: Val) -> Val {
+    if (b >= fi[1].len()) {
+        cons(reverse(acc), ch)
+    } else {
+        let blk = al_vec_ref(fi[1], b);
+        let term = xa_air_blk_term(blk);
+        let targs = (if term.is_none() { None } else { xa_air_term_args(term) });
+        let fold = if (!term.is_none()) {
+            if (xa_air_term_op(term).to_string() == "br") {
+                if (xa_list_len(targs) == 3) {
+                    if al_truthy(&(xa_air_wproof_fold_p(fi, ps, efs, nth(0, targs)))) {
+                        xa_air_wproof_kf_p(fi, HashMap::new(), 0, -1, b, -1)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        xa_air_wproof_fold_blks(fi, ps, efs, al_wrap((b + 1)), cons(
+            if al_truthy(&(fold)) {
+                xa_air_mk_blk(
+                    xa_air_blk_id(blk),
+                    xa_air_blk_name(blk),
+                    xa_air_blk_params(blk),
+                    xa_air_wproof_drop_is(xa_air_blk_insts(blk), nth(0, targs), fi[1]),
+                    xa_air_mk_term("jump", vec![nth(1, targs)], xa_air_term_src(term), xa_air_term_attrs(term)),
+                    xa_air_blk_attrs(blk)
+                )
+            } else {
+                blk
+            },
+            acc
+        ), (if al_truthy(&(ch)) { ch } else { fold }))
+    }
+}
+
+/// Instructions `insts` without the `h.is` that defines the folded condition `c-op` when nothing else of `blocks` uses
+/// it (H2L lowers an `h.is` value to branches that the AIR-L cleanup would otherwise keep alive).
+pub fn xa_air_wproof_drop_is(insts: Val, c_op: Val, blocks: Val) -> Val {
+    let c = (if al_eq(xa_air_v_op_tag(c_op), sym("var")) { xa_air_v_op_arg1(c_op) } else { None });
+    let k = (if c.is_none() { -1 } else { xa_air_wproof_dst_idx(insts, 0, c) });
+    if ((k < 0) ||
+        (!((xa_air_inst_op(al_vec_ref(insts, k))).to_string() == "h.is")) ||
+        (xa_air_wproof_var_uses(blocks, 0, c, 0) > 1)) {
+        insts
+    } else {
+        xa_air_list_to_vec(xa_air_wproof_vec_drop(insts, k, 0, None))
+    }
+}
+
+/// Elements of `v` from `i` without index `k`, as a list.
+pub fn xa_air_wproof_vec_drop(v: Val, k: Val, i: Val, acc: Val) -> Val {
+    if (i >= v.len()) {
+        reverse(acc)
+    } else if (i == k) {
+        xa_air_wproof_vec_drop(v, k, al_wrap((i + 1)), acc)
+    } else {
+        xa_air_wproof_vec_drop(v, k, al_wrap((i + 1)), cons(al_vec_ref(v, i), acc))
+    }
+}
+
+/// Number of operand occurrences of variable `c` in the instructions and terminators of blocks `b..` (from `n`).
+pub fn xa_air_wproof_var_uses(blocks: Val, b: Val, c: Val, n: Val) -> Val {
+    if (b >= blocks.len()) {
+        n
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let term = xa_air_blk_term(blk);
+        let ts = (if term.is_none() { None } else { xa_air_term_args(term) });
+        xa_air_wproof_var_uses(blocks, al_wrap((b + 1)), c, xa_air_wproof_tree_uses(vec![ts, xa_air_wproof_triples_insts(xa_air_blk_insts(blk), 0, None)], c, 100000, n))
+    }
+}
+
+/// Occurrences of the operand `(var c)` in the tree worklist `stk` (at most `k` nodes), added to `n`.
+pub fn xa_air_wproof_tree_uses(stk: Val, c: Val, k: Val, n: Val) -> Val {
+    if (stk.is_none() || (k <= 0)) {
+        n
+    } else if (pairp(head(stk)) &&
+        al_eq(head(head(stk)), sym("var")) &&
+        pairp(tail(head(stk))) &&
+        (nth(1, head(stk)) == c)) {
+        xa_air_wproof_tree_uses(tail(stk), c, al_wrap((k - 1)), al_wrap((n + 1)))
+    } else if pairp(head(stk)) {
+        xa_air_wproof_tree_uses(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), c, al_wrap((k - 1)), n)
+    } else {
+        xa_air_wproof_tree_uses(tail(stk), c, al_wrap((k - 1)), n)
+    }
+}
+
+/// True when condition `c-op` tests atoms of one entry parameter that its `shape` fact of `efs` contains.
+pub fn xa_air_wproof_fold_p(fi: Val, ps: Val, efs: Val, c_op: Val) -> Val {
+    if efs.is_none() {
+        None
+    } else if al_truthy(&({
+        let j = head(head(efs));
+        let as_ = if (j < xa_list_len(ps)) {
+            xa_air_wproof_cond_atoms(fi, c_op, xa_air_v_param_name(nth(j, ps)), None)
+        } else {
+            None
+        };
+        (if pairp(as_) { xa_air_wproof_atoms_sub_p(as_, tail(tail(tail(head(efs))))) } else { None })
+    })) {
+        true
+    } else {
+        xa_air_wproof_fold_p(fi, ps, tail(efs), c_op)
+    }
+}
+
+/// True when the AST worklist `stk` holds both a length read (`len`, `vec-len`, `*-vec-len`) and a W1/W2 source
+/// (`=`, `*-vec-make`), the shape of every site the certifier can accept.
+pub fn xa_air_wproof_ast_scan(stk: Val, l: Val, w: Val, steps: Val) -> Val {
+    if (al_truthy(&(l)) && al_truthy(&(w))) {
+        true
+    } else if (stk.is_none() || (steps <= 0)) {
+        None
+    } else if pairp(head(stk)) {
+        xa_air_wproof_ast_scan(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), l, w, al_wrap((steps - 1)))
+    } else if (symbolp(head(stk)) && (!head(stk).is_none())) {
+        let s = symbol_to_string(head(stk));
+        xa_air_wproof_ast_scan(tail(stk), if al_truthy(&(l)) {
+            l
+        } else {
+            if (s == "len") {
+                true
+            } else {
+                (if (s == "vec-len") { true } else { xa_air_wproof_ends_p(s, "-vec-len") })
+            }
+        }, if al_truthy(&(w)) {
+            w
+        } else {
+            (if (s == "=") { true } else { xa_air_wproof_ends_p(s, "-vec-make") })
+        }, al_wrap((steps - 1)))
+    } else {
+        xa_air_wproof_ast_scan(tail(stk), l, w, al_wrap((steps - 1)))
+    }
+}
+
+/// True when the AST worklist `stk` calls a struct constructor (a `make-*` symbol), the W1 source of a `shape` fact.
+pub fn xa_air_wproof_ast_mk_p(stk: Val, steps: Val) -> Val {
+    if (stk.is_none() || (steps <= 0)) {
+        None
+    } else if pairp(head(stk)) {
+        xa_air_wproof_ast_mk_p(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), al_wrap((steps - 1)))
+    } else if (symbolp(head(stk)) &&
+        (!head(stk).is_none()) &&
+        al_truthy(&(string_eq_at(symbol_to_string(head(stk)), 0, "make-")))) {
+        true
+    } else {
+        xa_air_wproof_ast_mk_p(tail(stk), al_wrap((steps - 1)))
+    }
+}
+
+/// True when string `s` ends with `sfx`.
+pub fn xa_air_wproof_ends_p(s: Val, sfx: Val) -> Val {
+    if (s.len() >= sfx.len()) {
+        string_eq_at(s, al_wrap((s.len() - sfx.len())), sfx)
+    } else {
+        None
+    }
+}
+
+/// True when some definition named in `names` has a body the scan accepts, or calls a struct constructor (`make-*`,
+/// a `shape` W1 source).
+pub fn xa_air_wproof_ast_defs_p(names: Val, funs: Val) -> Val {
+    if names.is_none() {
+        None
+    } else {
+        let h = xa_sb_get(head(names), funs);
+        if (pairp(h) &&
+            pairp(tail(h)) &&
+            (al_truthy(&(xa_air_wproof_ast_scan(vec![nth(3, tail(h))], None, None, 200000))) ||
+                al_truthy(&(xa_air_wproof_ast_mk_p(vec![nth(3, tail(h))], 200000))))) {
+            true
+        } else {
+            xa_air_wproof_ast_defs_p(tail(names), funs)
+        }
+    }
+}
+
+/// Sound over-approximation of "may carry W13-C proposals" that keeps certificate-blind chunk-local workers off: an
+/// `-O2` module (twins are `loop-opt` kernels only) with an inter-procedural `bcetbl`, or a definition that both reads
+/// a length and compares or constructs one. A false answer can only lose the optimization, never fold a guard.
+pub fn xa_air_wproof_module_proposals_p(cmod: Val) -> Val {
+    if al_truthy(&(xa_cmod_o2_p(cmod))) {
+        if (!xa_lintbl_bce(xa_cmod_lintbl(cmod)).is_none()) {
+            true
+        } else {
+            xa_air_wproof_ast_defs_p(xa_cmod_xcmfunord(cmod), xa_cmod_xcmfuns(cmod))
+        }
+    } else {
+        None
     }
 }
 

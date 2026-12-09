@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 32 fns, 3 structs | 21 effectful]
+// [Alien pure view (rust) | 34 fns, 3 structs | 21 effectful]
 // effects: spawn=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -43,17 +43,20 @@ pub mod acr_grpc_tls {
         (vecp(r) && al_eq(al_at(r, 0), sym("ok")))
     }
 
-    /// A single TLS application direction; each actor owns only its own record keys and sequence.
+    /// A single TLS application direction; each actor owns its non-moving SecretSlots (zero GC key copies) and sequence.
     pub struct GrpcTlsDir {
         pub secret: String,
         pub key: String,
         pub iv: String,
         pub seq_hi: i64,
         pub seq_lo: i64,
+        pub cipher: i64,
+        pub key_slot: i64,
+        pub sec_slot: i64,
     }
 
-    pub fn make_grpctlsdir(secret: String, key: String, iv: String, seq_hi: i64, seq_lo: i64) -> GrpcTlsDir {
-        GrpcTlsDir { secret, key, iv, seq_hi, seq_lo }
+    pub fn make_grpctlsdir(secret: String, key: String, iv: String, seq_hi: i64, seq_lo: i64, cipher: i64, key_slot: i64, sec_slot: i64) -> GrpcTlsDir {
+        GrpcTlsDir { secret, key, iv, seq_hi, seq_lo, cipher, key_slot, sec_slot }
     }
 
     /// Create an I/O deadline once, not once per record or TCP wait.
@@ -91,10 +94,26 @@ pub mod acr_grpc_tls {
         )
     }
 
+    /// Effective key-length tag of a direction for RFC 8446 5.5 record budgets.
+    // local
+    fn tls_dir_klen(d: GrpcTlsDir) -> i64 {
+        if (grpctlsdir_key_slot(d) > 0) {
+            tpq::tls_slot_klen_tag(grpctlsdir_cipher(d))
+        } else {
+            grpctlsdir_key(d).len()
+        }
+    }
+
+    /// Wipe a direction's SecretSlots deterministically on actor exit/teardown.
+    // local
+    fn tls_dir_wipe_bang(d: GrpcTlsDir) -> bool {
+        tpq::tls_slot_wipe_all_bang(grpctlsdir_key_slot(d), grpctlsdir_sec_slot(d), 0, 0)
+    }
+
     /// The next record of a sending direction must be a KeyUpdate (RFC 8446 5.5 budget of tls/acr-tls-record-limit).
     // local
     fn tls_dir_tx_full(d: GrpcTlsDir) -> bool {
-        tls_dir_count_ge(d, al_wrap((tls::acr_tls_record_limit(grpctlsdir_key(d).len(), None) - 1)))
+        tls_dir_count_ge(d, al_wrap((tls::acr_tls_record_limit(tls_dir_klen(d), None) - 1)))
     }
 
     /// Advance after exactly one successfully authenticated or transmitted record.
@@ -107,41 +126,50 @@ pub mod acr_grpc_tls {
         }
     }
 
-    /// KeyUpdate installs the next traffic secret (under the suite hash of the direction's key) and restarts this
-    /// direction at sequence zero.
+    /// KeyUpdate installs the next traffic secret directly SecretSlot -> SecretSlot (wiping old slots) and restarts at seq 0.
     pub fn tls_dir_rotate(d: GrpcTlsDir) -> GrpcTlsDir {
-        let nx = tpq::tls_next_traffic(grpctlsdir_secret(d), grpctlsdir_key(d));
-        make_grpctlsdir(al_at(nx, 0), al_at(nx, 1), al_at(nx, 2), 0, 0)
+        if (grpctlsdir_sec_slot(d) > 0) {
+            let nx = tpq::tls_slot_next_traffic(grpctlsdir_cipher(d), grpctlsdir_sec_slot(d), grpctlsdir_key_slot(d));
+            make_grpctlsdir("", "", al_at(nx, 2), 0, 0, grpctlsdir_cipher(d), al_at(nx, 1), al_at(nx, 0))
+        } else {
+            let nx = tpq::tls_next_traffic(grpctlsdir_secret(d), grpctlsdir_key(d));
+            make_grpctlsdir(al_at(nx, 0), al_at(nx, 1), al_at(nx, 2), 0, 0, grpctlsdir_cipher(d), 0, 0)
+        }
     }
 
-    /// XOR the TLS static IV and padded sequence number, both exactly twelve bytes.
+    /// XOR the TLS static IV and padded sequence number into sb without secret-indexed table lookups.
     // local
-    fn tls_nonce_xor(iv: String, seq: String, i: i64, acc: Vec<String>) -> String {
-        if (i < 0) {
-            bytes_concat(acc)
+    // !unique: sb: !strbuf
+    fn tls_nonce_xor(iv: String, seq: String, i: i64, sb: Strbuf) -> String {
+        if (i >= 12) {
+            strbuf_to_str(sb)
         } else {
-            tls_nonce_xor(iv, seq, al_wrap((i - 1)), cons(bytes_byte((al_at(iv, i) ^ al_at(seq, i))), acc))
+            tls_nonce_xor(iv, seq, al_wrap((i + 1)), strbuf_push_byte_bang(sb, (al_at(iv, i) ^ al_at(seq, i))))
         }
     }
 
     /// Derive the nonce from the current direction's record sequence.
     // local
     fn tls_dir_nonce(d: GrpcTlsDir) -> String {
-        tls_nonce_xor(grpctlsdir_iv(d), concat(gc::u32_be(0), gc::u32_be(grpctlsdir_seq_hi(d)), gc::u32_be(grpctlsdir_seq_lo(d))), 11, None)
+        tls_nonce_xor(grpctlsdir_iv(d), concat(gc::u32_be(0), gc::u32_be(grpctlsdir_seq_hi(d)), gc::u32_be(grpctlsdir_seq_lo(d))), 0, strbuf_new(12))
     }
 
-    /// Encrypt one TLSInnerPlaintext using the negotiated cipher's key and the exact outer header as AAD.
+    /// Encrypt one TLSInnerPlaintext using the negotiated cipher's SecretSlot (or legacy key) and outer header as AAD.
     // !caps: !io
     pub fn tls_record_write(fd: i64, d: GrpcTlsDir, typ: i64, body: String, until: i64) -> bool {
         if ((!al_truthy(&(tls_dir_live(d)))) ||
-            al_truthy(&(tls_dir_count_ge(d, tls::acr_tls_record_limit(grpctlsdir_key(d).len(), None))))) {
+            al_truthy(&(tls_dir_count_ge(d, tls::acr_tls_record_limit(tls_dir_klen(d), None))))) {
             None
         } else {
-            let key = grpctlsdir_key(d);
             let nonce = tls_dir_nonce(d);
             let header = concat(bytes_byte(23), gc::u16_be(771), gc::u16_be(al_wrap((body.len() + 17))));
             let inner = concat(body, bytes_byte(typ));
-            let wire = concat(header, tpq::tls_record_seal(key, nonce, header, inner));
+            let ct = if (grpctlsdir_key_slot(d) > 0) {
+                tpq::tls_slot_seal(grpctlsdir_cipher(d), grpctlsdir_key_slot(d), nonce, header, inner)
+            } else {
+                tpq::tls_record_seal(grpctlsdir_key(d), nonce, header, inner)
+            };
+            let wire = concat(header, ct);
             let left = tls_left(until);
             ((!(left == 0)) && (net::acr_tcp_write_opt(fd, wire, left) == wire.len()))
         }
@@ -216,7 +244,7 @@ pub mod acr_grpc_tls {
     // !caps: !io
     pub fn tls_record_read(fd: i64, d: GrpcTlsDir, raw: String, until: i64) -> Option<((i64, String), String)> {
         let buf = if (al_truthy(&(tls_dir_live(d))) &&
-                (!(al_truthy(&(tls_dir_count_ge(d, tls::acr_tls_record_limit(grpctlsdir_key(d).len(), true))))))) {
+                (!(al_truthy(&(tls_dir_count_ge(d, tls::acr_tls_record_limit(tls_dir_klen(d), true))))))) {
             tls_fill(fd, raw, 5, until)
         } else {
             None
@@ -231,9 +259,12 @@ pub mod acr_grpc_tls {
             } else {
                 let header = (&all[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
                 let wire = (&all[5..al_wrap((5 + n))] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                let key = grpctlsdir_key(d);
                 let nonce = tls_dir_nonce(d);
-                let inner = tpq::tls_record_open(key, nonce, header, wire);
+                let inner = if (grpctlsdir_key_slot(d) > 0) {
+                    tpq::tls_slot_open(grpctlsdir_cipher(d), grpctlsdir_key_slot(d), nonce, header, wire)
+                } else {
+                    tpq::tls_record_open(grpctlsdir_key(d), nonce, header, wire)
+                };
                 let rec = (if inner.is_none() { None } else { tls_inner(inner, al_wrap((inner.len() - 1))) });
                 if rec.is_none() {
                     None
@@ -430,11 +461,11 @@ pub mod acr_grpc_tls {
                 match __xar_m {
                     acr_grpc_tls::GrpcTlsCtl::GrpcTlsPeerUpdated => {
                         let next = tls_write_update(fd, d, None, until);
-                        if next.is_none() {
-                            None
-                        } else {
-                            tls_write_owed(fd, next, until)
+                        let res = (if next.is_none() { None } else { tls_write_owed(fd, next, until) });
+                        if ((!next.is_none()) && res.is_none()) {
+                            tls_dir_wipe_bang(next);
                         }
+                        res
                     }
                 }
             }
@@ -442,7 +473,7 @@ pub mod acr_grpc_tls {
     }
 
     /// Chunk a transport write into TLS records, sharing the same deadline throughout, and rotate with an unrequested
-    /// KeyUpdate before a key reaches its record budget.
+    /// KeyUpdate before a key reaches its record budget; wipe any rotated slots before returning nil on failure.
     // local
     // !caps: (!io !actors)
     fn tls_write_data(fd: i64, d: GrpcTlsDir, data: String, off: i64, until: i64) -> Option<GrpcTlsDir> {
@@ -454,13 +485,29 @@ pub mod acr_grpc_tls {
             let ready = if (owed.is_none() || (!al_truthy(&(tls_dir_tx_full(owed))))) {
                 owed
             } else {
-                tls_write_update(fd, owed, None, until)
+                {
+                    let r = tls_write_update(fd, owed, None, until);
+                    if r.is_none() {
+                        tls_dir_wipe_bang(owed);
+                        None
+                    } else {
+                        r
+                    }
+                }
             };
-            if ((!ready.is_none()) &&
-                al_truthy(&(tls_record_write(fd, ready, 23, (&data[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */), until)))) {
-                tls_write_data(fd, tls_dir_next(ready), data, end, until)
-            } else {
+            if ready.is_none() {
                 None
+            } else if (!(al_truthy(&(tls_record_write(fd, ready, 23, (&data[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */), until))))) {
+                tls_dir_wipe_bang(ready);
+                None
+            } else {
+                let res = tls_write_data(fd, tls_dir_next(ready), data, end, until);
+                if res.is_none() {
+                    tls_dir_wipe_bang(ready);
+                    None
+                } else {
+                    res
+                }
             }
         }
     }
@@ -474,6 +521,7 @@ pub mod acr_grpc_tls {
         let __xar_msg = recv(); // recv-match
         if false {
             let next = (if d.is_none() { None } else { tls_write_data(fd, d, data, 0, tls_until(ms)) });
+            let _w = (if ((!d.is_none()) && next.is_none()) { tls_dir_wipe_bang(d) } else { None });
             let done = (if (d.is_none() || (!next.is_none())) { closed } else { net::acr_tcp_close(fd) });
             if al_truthy(&(grpc_send(reply, h2::h2trwriteres(me, (if next.is_none() { None } else { data.len() }))))) {
                 tls_writer_loop(fd, next, done)
@@ -481,6 +529,7 @@ pub mod acr_grpc_tls {
                 if next.is_none() {
                     None;
                 } else {
+                    tls_dir_wipe_bang(next);
                     net::acr_tcp_close(fd);
                 }
                 sym("reply-failed")
@@ -499,6 +548,7 @@ pub mod acr_grpc_tls {
             } else {
                 {
                     tls_record_write(fd, d, 21, gc::u16_be(256), tls_until(500));
+                    tls_dir_wipe_bang(d);
                     net::acr_tcp_close(fd)
                 }
             };
@@ -521,6 +571,9 @@ pub mod acr_grpc_tls {
             tls_writer_loop(fd, None, closed)
         } else {
             let next = tls_write_update(fd, d, request, tls_until(1500));
+            if next.is_none() {
+                tls_dir_wipe_bang(d);
+            }
             tls_writer_loop(fd, next, (if next.is_none() { net::acr_tcp_close(fd) } else { None }))
         }
     }
@@ -596,7 +649,13 @@ pub mod acr_grpc_tls {
                 if up.is_none() {
                     None
                 } else {
-                    tls_read_data(fd, head(up), rest, client, writer, until, tail(up), al_wrap((budget - 1)))
+                    let r2 = tls_read_data(fd, head(up), rest, client, writer, until, tail(up), al_wrap((budget - 1)));
+                    if r2.is_none() {
+                        tls_dir_wipe_bang(head(up));
+                        None
+                    } else {
+                        r2
+                    }
                 }
             } else if (!(grpctlspost_have(p) == 0)) {
                 None
@@ -626,6 +685,7 @@ pub mod acr_grpc_tls {
                 tls_read_data(fd, d, raw, client, writer, tls_until(ms), make_grpctlspost(None, 0, 4), 32)
             };
             if (r.is_none() || ((al_at(r, 1)).len() == 0)) {
+                tls_dir_wipe_bang(d);
                 if r.is_none() {
                     net::acr_tcp_close(fd);
                 }
@@ -641,10 +701,12 @@ pub mod acr_grpc_tls {
                 )))) {
                     tls_reader_loop(fd, al_at(r, 0), (&data[take..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), al_at(r, 2), client, writer)
                 } else {
+                    tls_dir_wipe_bang(al_at(r, 0));
                     sym("reply-failed")
                 }
             }
         } else if false {
+            tls_dir_wipe_bang(d);
             grpc_send(reply, h2::h2trcloseres(me, true));
             sym("closed")
         } else if false {
@@ -672,6 +734,8 @@ pub mod acr_grpc_tls {
                 })
             );
             if (!(vecp(w) && al_eq(al_at(w, 0), sym("ok")))) {
+                tls_dir_wipe_bang(out);
+                tls_dir_wipe_bang(in_);
                 net::acr_tcp_close(fd);
                 None
             } else {
@@ -688,6 +752,8 @@ pub mod acr_grpc_tls {
                     })
                 );
                 if (!(vecp(r) && al_eq(al_at(r, 0), sym("ok")))) {
+                    tls_dir_wipe_bang(out);
+                    tls_dir_wipe_bang(in_);
                     net::acr_tcp_close(fd);
                     sup::exit_actor(w_cmd, sym("kill"));
                     None
@@ -713,8 +779,9 @@ pub mod acr_grpc_tls {
             } else {
                 let __xar_m = owned;
                 if false {
-                    let c = make_grpctlsdir(cs, ck, ci, al_at(cq, 1), al_at(cq, 2));
-                    let s = make_grpctlsdir(ss, sk, si, al_at(sq, 1), al_at(sq, 2));
+                    let sl = tls::acr_tls_dir_slots(owned);
+                    let c = make_grpctlsdir(cs, ck, ci, al_at(cq, 1), al_at(cq, 2), al_at(sl, 0), al_at(sl, 1), al_at(sl, 3));
+                    let s = make_grpctlsdir(ss, sk, si, al_at(sq, 1), al_at(sq, 2), al_at(sl, 0), al_at(sl, 2), al_at(sl, 4));
                     let raw = tls::acr_tls_read_ahead(owned);
                     let out = (if al_truthy(&(client)) { c } else { s });
                     let in_ = (if al_truthy(&(client)) { s } else { c });
@@ -724,6 +791,8 @@ pub mod acr_grpc_tls {
                         out
                     };
                     if ready.is_none() {
+                        tls_dir_wipe_bang(out);
+                        tls_dir_wipe_bang(in_);
                         net::acr_tcp_close(fd);
                         None
                     } else {

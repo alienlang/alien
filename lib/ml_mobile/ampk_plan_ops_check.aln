@@ -1,0 +1,1150 @@
+;;; lib/ml_mobile/ampk_plan_ops_check.aln -- pure Alien mirror of ext/ml_mobile/ampk_plan_ops.c.
+;;;
+;;; Pure (--caps none --strict-types). Mirrors every check of ext/ml_mobile/ampk_plan_ops.c in the same order
+;;; (Sections 6.1 to 6.3, Section 7.3 step 6, Appendix A.5, A.6 and A.9): Region 3 and 4 fit (predicate 6),
+;;; program allowlists, op signatures/immediates/flags/source kinds/tensor geometry, per-thread scratch bound,
+;;; per-operand footprints/bounds/representations/alignment/roles/aliasing (predicate 5), per-buffer op-ref
+;;; cap, latest-writer initialization in the 16-write window (predicate 3), STEP/AUDIO_ENCODE dataflow and
+;;; output-role completeness (predicates 2 and 7), pairwise live-interval non-overlap (predicate 4), canonical
+;;; views, and tight buffers and static region.
+
+(module ml_mobile.ampk_plan_ops_check
+  (import ml_mobile.ampk_defs :as ad)
+  (import ml_mobile.ampk_check :as ac)
+  (export per-thread-scratch check-plan-ops)
+
+  ;; Decoded operand slot specification.
+  (struct SlotSpec (vid i64) (acc i64) (src i64) (rep i64) (inpl i64) (r1 i64) (rN i64) (rb i64) (req-role i64))
+
+  ;; Decoded op specification: slots and derived per-thread scratch need.
+  (struct OpDesc (slots (list SlotSpec)) (scratch i64))
+
+  ;; One recorded write in a buffer's 16-write sliding window (predicate 3).
+  (struct WriteRec (off i64) (stride i64) (rb i64) (r1 i64) (rN i64) (rep i64))
+
+  ;; Per-buffer state tracked during validation of one program (and global_max_end / used_ever across programs).
+  (struct BufSt (first-op i64) (last-op i64) (refs i64) (stride i64) (max-row i64) (prog-end i64)
+                 (glob-end i64) (writes (list WriteRec)) (rep i64) (used bool) (role i64) (subrow bool))
+
+  ;; Span interval [lo, hi) with tag (buffer id during canonical-view check, or alignment during tight-region check).
+  (struct Span (lo i64) (hi i64) (align i64))
+
+  ;; Program dataflow state while walking ops of one program (vused holds bit 1 = used, bit 2 = written).
+  (struct ProgSt (bufs (pvec BufSt)) (vused (map i64 i64)) (kv-w (map i64 bool)) (attn-s (map i64 bool))
+                 (ckv-s (map i64 bool)) (logits-s bool) (rules-s bool))
+
+  ;; Maximum of two fixnums.
+  (def- max2 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Representation alignment unit in bytes (0 for unknown).
+  (def- rep-unit ((rep i64)) -> i64
+    (cond
+      ((or (fx= rep 1) (fx= rep 3)) 4)
+      ((fx= rep 2) 2)
+      ((fx= rep 4) 1)
+      ((fx= rep 5) 36)
+      ((fx= rep 6) 276)
+      (t 0)))
+
+  ;; Byte width of an A8 activation row of k elements.
+  (def- a8-bytes ((k i64) (rep i64)) -> i64
+    (if (fx= rep 5) (fx* (fx/ k 32) 36) (fx* (fx/ k 256) 276)))
+
+  ;; True when u32 bit pattern is a finite positive binary32 float.
+  (def- f32-pos-p ((bits i64)) -> bool (and (not (fx= bits 0)) (fx< bits 2139095040)))
+
+  ;; Per-model META cap on MATMUL K.
+  (def- meta-max-k ((p str)) -> i64
+    (let ((e (ad/meta32 p 44)) (f (ad/meta32 p 48)) (hd (fx* (ad/meta32 p 52) (ad/meta32 p 60))) (mel (ad/meta32 p 148)))
+      (max2 (max2 e (max2 f hd)) mel)))
+
+  ;; Per-model META cap on MATMUL N and elementwise widths.
+  (def- meta-max-n ((p str)) -> i64
+    (let ((e (ad/meta32 p 44)) (f2 (fx* 2 (ad/meta32 p 48))) (qkv (fx* 3 (fx* (ad/meta32 p 52) (ad/meta32 p 60))))
+          (out (ad/meta32 p 100)))
+      (max2 (max2 e f2) (max2 qkv out))))
+
+  ;; VAD convolution scratch across the four META channel/kernel pairs.
+  (def- vad-conv-scratch ((p str) (j i64) (acc i64)) -> i64
+    (if (fx>= j 4)
+      acc
+      (let ((ch (ad/meta32 p (fx+ 108 (fx* 4 j)))) (kw (ad/meta32 p (fx+ 124 (fx* 4 j)))))
+        (vad-conv-scratch p (fx+ j 1) (max2 acc (fx* 4 (fx* ch kw)))))))
+
+  ;; Per-thread Region 4 scratch budget computed from an accepted META prefix (Section 6.3).
+  (def per-thread-scratch ((p str)) -> i64
+    (let* ((kind (ad/meta32 p 0))
+           (n0 64)
+           (n1 (if (or (fx= kind 1) (fx= kind 2) (fx= kind 4))
+                 (let* ((qpk (fx/ (ad/meta32 p 52) (ad/meta32 p 56)))
+                        (attn (fx* qpk (fx+ 264 (fx* 4 (ad/meta32 p 60)))))
+                        (log-sc (fx* (fx/ (fx+ (ad/meta32 p 44) 31) 32) 36)))
+                   (max2 n0 (max2 attn log-sc)))
+                 n0))
+           (n2 (if (fx= kind 2)
+                 (let ((fft (max2 (ad/meta32 p 152) 400)) (cch (max2 (ad/meta32 p 44) (ad/meta32 p 148))))
+                   (max2 n1 (max2 (fx* 4 fft) (fx* 12 cch))))
+                 n1))
+           (n3 (if (fx= kind 3) (vad-conv-scratch p 0 (max2 n2 (fx* 4 (max2 (ad/meta32 p 104) 256)))) n2)))
+      (ad/align-up n3 64)))
+
+  ;; Predicate 6: Region 3 (KV) and Region 4 (scratch) overflow-checked fit.
+  (def- check-regions ((p str)) -> ac/Verdict
+    (let ((kind (ad/meta32 p 0)))
+      (cond
+        ((and (or (fx= kind 1) (fx= kind 2))
+              (let* ((hd (ad/meta32 p 60))
+                     (kv-row (if (fx= (ad/meta32 p 76) 8) (fx/ (fx* 34 hd) 32) (fx* 2 hd)))
+                     (a (ad/mul48 (fx* 2 (ad/meta32 p 36)) (ad/meta32 p 56)))
+                     (b (ad/mul48 (ad/meta32 p 68) kv-row)))
+                (fx< (ad/mul48 a b) 0)))
+         (ac/v-bad 130 3))
+        ((and (or (fx= kind 2) (fx= kind 4)) (fx< (ad/meta32 p 88) 1)) (ac/v-bad 130 3))
+        ((fx< (ad/mul48 (ad/meta32 p 172) (per-thread-scratch p)) 0) (ac/v-bad 130 4))
+        (t (ac/v-ok)))))
+
+  ;; Opcode bitmask allowed for a program kind (bit opcode for 1..34).
+  (def- prog-allowlist ((prog i64)) -> i64
+    (cond
+      ((fx= prog 1) (bits-mask (list 1 2 3 4 5 6 7 8 9 10 11 17 18 19 20 21 22 28)))
+      ((fx= prog 2) (bits-mask (list 3 5 6 7 11 16 17 20 23 24 25 27)))
+      ((fx= prog 3) (bits-mask (list 12 13 14 15 16 25 26 29)))
+      ((fx= prog 4) (bits-mask (list 3 5 6 7 11 17 20 30 31 32 33 34)))
+      (t 0)))
+
+  ;; Build a bitmask with 1 << b set for every b in xs.
+  (def- bits-mask ((xs (list i64))) -> i64
+    (if (null xs) 0 (fxor (fxshl 1 (car xs)) (bits-mask (cdr xs)))))
+
+  ;; Fixed representation of a role buffer (0 for non-view roles).
+  (def- role-rep ((role i64)) -> i64
+    (cond
+      ((or (fx= role 1) (fx= role 7)) 3)
+      ((or (fx= role 3) (fx= role 13)) 4)
+      ((or (fx= role 2) (fx= role 4) (fx= role 5) (fx= role 6) (fx= role 9) (fx= role 10)) 1)
+      (t 0)))
+
+  ;; Whether opcode may read role through a view.
+  (def- role-read-ok ((role i64) (op i64)) -> bool
+    (cond
+      ((fx= role 1) (fx= op 1))
+      ((fx= role 2) (or (fx= op 16) (fx= op 23) (fx= op 15)))
+      ((fx= role 3) (fx= op 30))
+      ((fx= role 9) (or (fx= op 15) (fx= op 29)))
+      (t nil)))
+
+  ;; Whether program kind may write role through a view.
+  (def- role-write-ok ((role i64) (prog i64)) -> bool
+    (or (and (fx= prog 4) (fx= role 5)) (and (fx= prog 3) (or (fx= role 6) (fx= role 10)))))
+
+  ;; True when op integer immediates from..5 are all zero.
+  (def- ints-zero-from ((pl str) (o i64) (k i64)) -> bool
+    (cond
+      ((fx>= k 6) t)
+      ((fx= (ad/u32 pl (fx+ o (fx+ 32 (fx* 4 k)))) 0) (ints-zero-from pl o (fx+ k 1)))
+      (t nil)))
+
+  ;; Byte offset of view vid in pl given view table base v0.
+  (def- voff ((v0 i64) (vid i64)) -> i64 (fx+ v0 (fx* 32 vid)))
+
+  ;; True when view at byte offset v targets a tensor.
+  (def- view-tensor-p ((pl str) (v i64)) -> bool
+    (not (fx= (fxand (ad/u32 pl v) 2147483648) 0)))
+
+  ;; (r1 . rN) of view at byte offset v.
+  (def- view-rows ((pl str) (v i64) (p-max i64)) -> (pair i64 i64)
+    (let ((mode (ad/u32 pl (fx+ v 4))))
+      (cond ((fx= mode 1) (cons 1 p-max)) ((fx= mode 2) (cons 1 1)) (t (let ((r (ad/u32 pl (fx+ v 24)))) (cons r r))))))
+
+  ;; Tensor view geometry: (list dt layout d0 vrows whole-flag) where whole-flag is 1 if whole tensor else 0.
+  (def- tensor-view-info ((pl str) (v i64) (ts str)) -> (list i64)
+    (let* ((id (fxand (ad/u32 pl v) 2147483647)) (e (fx+ 16 (fx* 64 id)))
+           (dt (ad/u16 ts (fx+ e 4))) (lay (ad/u16 ts (fx+ e 6))) (d0 (ad/u32 ts (fx+ e 16)))
+           (trows (fx* (ad/u32 ts (fx+ e 20)) (fx* (ad/u32 ts (fx+ e 24)) (ad/u32 ts (fx+ e 28)))))
+           (vr (ad/u32 pl (fx+ v 24)))
+           (whole (if (or (not (fx= lay 0)) (and (fx= (ad/u64-at pl (fx+ v 8)) 0) (fx= vr trows))) 1 0)))
+      (list dt lay d0 vr whole)))
+
+  ;; True when view vid is an F32 whole 1-row layout-0 tensor of width w.
+  (def- f32-vec-ten-p ((pl str) (v0 i64) (vid i64) (ts str) (w i64)) -> bool
+    (let ((v (voff v0 vid)))
+      (if (not (view-tensor-p pl v))
+        nil
+        (let ((ti (tensor-view-info pl v ts)))
+          (and (fx= (at ti 4) 1) (fx= (at ti 0) 0) (fx= (at ti 1) 0) (fx= (at ti 3) 1) (fx= (at ti 2) w))))))
+
+  ;; True when view vid is an F32 whole 2D layout-0 tensor of width d0-want and rows == or >= rows-want.
+  (def- f32-mat-ten-p ((pl str) (v0 i64) (vid i64) (ts str) (d0-want i64) (rows-want i64) (exact bool)) -> bool
+    (let ((v (voff v0 vid)))
+      (if (not (view-tensor-p pl v))
+        nil
+        (let ((ti (tensor-view-info pl v ts)))
+          (and (fx= (at ti 4) 1) (fx= (at ti 0) 0) (fx= (at ti 1) 0) (fx= (at ti 2) d0-want)
+               (if exact (fx= (at ti 3) rows-want) (fx>= (at ti 3) rows-want)))))))
+
+  ;; Read operand view id slot s of op record at byte offset o.
+  (def- op-v ((pl str) (o i64) (s i64)) -> i64 (ad/u32 pl (fx+ o (fx+ 8 (fx* 4 s)))))
+
+  ;; Read integer immediate k of op record at byte offset o.
+  (def- op-i ((pl str) (o i64) (k i64)) -> i64 (ad/u32 pl (fx+ o (fx+ 32 (fx* 4 k)))))
+
+  ;; Decode shared elementwise/norm/matmul opcodes 1..11; returns OpDesc or nil.
+  (def- decode-core ((pl str) (o i64) (v0 i64) (ts str) (p str) (prog i64)) -> (? OpDesc)
+    (let* ((op (ad/u16 pl o)) (fl (ad/u16 pl (fx+ o 2))) (n (byte pl (fx+ o 4)))
+           (i0 (op-i pl o 0)) (i1 (op-i pl o 1)) (f0 (ad/u32 pl (fx+ o 56))) (f1 (ad/u32 pl (fx+ o 60)))
+           (pm (if (fx= prog 1) (ad/meta32 p 72) 1)) (emb (ad/meta32 p 44)) (ffn (ad/meta32 p 48))
+           (heads (ad/meta32 p 52)) (kvh (ad/meta32 p 56)) (hd (ad/meta32 p 60))
+           (vocab (ad/meta32 p 64)) (eps (ad/meta32 p 176)))
+      (cond
+        ((fx= op 1)
+         (if (or (not (fx= fl 0)) (not (fx= n 3)) (not (ints-zero-from pl o 0)) (not (fx= f0 0)) (not (fx= f1 0)))
+           nil
+           (let ((tv (voff v0 (op-v pl o 0))))
+             (if (not (view-tensor-p pl tv))
+               nil
+               (let ((ti (tensor-view-info pl tv ts)))
+                 (if (or (not (fx= (at ti 4) 1)) (not (fx= (at ti 2) emb)) (not (fx= (at ti 3) vocab))
+                         (not (fx= (ad/u64-at pl (fx+ (voff v0 (op-v pl o 1)) 8)) 0)))
+                   nil
+                   (make-opdesc (list (make-slotspec (op-v pl o 0) 1 1 0 -1 vocab vocab 0 0)
+                                      (make-slotspec (op-v pl o 1) 1 0 3 -1 1 pm 4 1)
+                                      (make-slotspec (op-v pl o 2) 2 0 1 -1 1 pm (fx* 4 emb) 0)) 0)))))))
+        ((or (fx= op 2) (fx= op 3))
+         (let* ((bias (and (fx= op 3) (not (fx= (fxand fl 4) 0)))) (okf (if (fx= op 3) 7 3))
+                (orep (cond ((not (fx= (fxand fl 1) 0)) 5) ((not (fx= (fxand fl 2) 0)) 6) (t 1))))
+           (if (or (not (fx= (fxand fl (fx- -1 okf)) 0)) (fx= (fxand fl 3) 3) (not (fx= n (if bias 4 3)))
+                   (not (ints-zero-from pl o 1)) (not (fx= f0 eps)) (not (fx= f1 0))
+                   (fx< i0 1) (fx> i0 (meta-max-n p))
+                   (and (fx= orep 5) (not (fx= (fxmod i0 32) 0))) (and (fx= orep 6) (not (fx= (fxmod i0 256) 0)))
+                   (not (f32-vec-ten-p pl v0 (op-v pl o 1) ts i0))
+                   (and bias (not (f32-vec-ten-p pl v0 (op-v pl o 3) ts i0))))
+             nil
+             (let* ((rr (view-rows pl (voff v0 (op-v pl o 0)) pm)) (r1 (car rr)) (rN (cdr rr))
+                    (orb (if (fx= orep 1) (fx* 4 i0) (a8-bytes i0 orep)))
+                    (base (list (make-slotspec (op-v pl o 0) 1 0 1 -1 r1 rN (fx* 4 i0) 0)
+                                (make-slotspec (op-v pl o 1) 1 1 0 -1 1 1 0 0)
+                                (make-slotspec (op-v pl o 2) 2 0 orep (if (fx= orep 1) 0 -1) r1 rN orb 0))))
+               (make-opdesc (if bias (append base (list (make-slotspec (op-v pl o 3) 1 1 0 -1 1 1 0 0))) base) 0)))))
+        ((fx= op 4)
+         (if (or (not (fx= fl 0)) (not (fx= n 2)) (not (ints-zero-from pl o 1)) (not (fx= f0 eps)) (not (fx= f1 0))
+                 (and (not (fx= i0 heads)) (not (fx= i0 kvh))) (not (f32-vec-ten-p pl v0 (op-v pl o 1) ts hd)))
+           nil
+           (make-opdesc (list (make-slotspec (op-v pl o 0) 3 0 1 -1 1 pm (fx* 4 (fx* i0 hd)) 0)
+                              (make-slotspec (op-v pl o 1) 1 1 0 -1 1 1 0 0)) 0)))
+        ((fx= op 5)
+         (let ((orep (if (not (fx= (fxand fl 1) 0)) 5 6)))
+           (if (or (not (fx= (fxand fl -4) 0)) (fx= fl 0) (fx= fl 3) (not (fx= n 2)) (not (ints-zero-from pl o 1))
+                   (not (fx= f0 0)) (not (fx= f1 0)) (fx< i0 1) (fx> i0 (meta-max-k p))
+                   (not (fx= (fxmod i0 (if (fx= orep 5) 32 256)) 0)))
+             nil
+             (let ((rr (view-rows pl (voff v0 (op-v pl o 0)) pm)))
+               (make-opdesc (list (make-slotspec (op-v pl o 0) 1 0 1 -1 (car rr) (cdr rr) (fx* 4 i0) 0)
+                                  (make-slotspec (op-v pl o 1) 2 0 orep -1 (car rr) (cdr rr) (a8-bytes i0 orep) 0)) 0)))))
+        ((fx= op 6)
+         (let ((bias (not (fx= (fxand fl 4) 0))))
+           (if (or (not (fx= (fxand fl -5) 0)) (not (fx= n (if bias 4 3))) (not (ints-zero-from pl o 0))
+                   (not (fx= f0 0)) (not (fx= f1 0)) (not (view-tensor-p pl (voff v0 (op-v pl o 0)))))
+             nil
+             (let* ((ti (tensor-view-info pl (voff v0 (op-v pl o 0)) ts)) (dt (at ti 0)) (lay (at ti 1)) (k (at ti 2)) (nr (at ti 3)) (whole (fx= (at ti 4) 1)))
+               (if (or (fx< k 1) (fx> k (meta-max-k p)) (fx< nr 1) (fx> nr (meta-max-n p))
+                       (and (not whole) (not (and (fx= lay 0) (or (fx= dt 0) (fx= dt 1)))))
+                       (and bias (not (f32-vec-ten-p pl v0 (op-v pl o 3) ts nr))))
+                 nil
+                 (let* ((irep (cond ((or (fx= dt 0) (fx= dt 1)) 1) ((or (fx= dt 2) (fx= dt 8)) 5) (t 6)))
+                        (irb (if (fx= irep 1) (fx* 4 k) (a8-bytes k irep)))
+                        (rr (view-rows pl (voff v0 (op-v pl o 1)) pm))
+                        (tsrc (ad/meta32 p 88))
+                        (base (list (make-slotspec (op-v pl o 0) 1 2 0 -1 nr nr 0 0)
+                                    (make-slotspec (op-v pl o 1) 1 0 irep -1 (car rr) (cdr rr) irb 0)
+                                    (make-slotspec (op-v pl o 2) 2 0 1 -1 (car rr) (cdr rr) (fx* 4 nr) 0))))
+                   (if (and (not (fx= prog 1)) (or (not (fx= (car rr) (cdr rr))) (and (not (fx= (car rr) 1)) (not (fx= (car rr) tsrc)))))
+                     nil
+                     (make-opdesc (if bias (append base (list (make-slotspec (op-v pl o 3) 1 1 0 -1 1 1 0 0))) base) 0))))))))
+        ((or (fx= op 7) (fx= op 8))
+         (if (or (not (fx= fl 0)) (not (fx= n 3)) (not (ints-zero-from pl o 1)) (not (fx= f0 0)) (not (fx= f1 0))
+                 (fx< i0 1) (fx> i0 (meta-max-n p)))
+           nil
+           (let ((rr (view-rows pl (voff v0 (op-v pl o 0)) pm)))
+             (make-opdesc (list (make-slotspec (op-v pl o 0) 1 0 1 -1 (car rr) (cdr rr) (fx* 4 i0) 0)
+                                (make-slotspec (op-v pl o 1) 1 0 1 -1 (car rr) (cdr rr) (fx* 4 i0) 0)
+                                (make-slotspec (op-v pl o 2) 2 0 1 0 (car rr) (cdr rr) (fx* 4 i0) 0)) 0))))
+        ((or (fx= op 9) (fx= op 11))
+         (let ((gelu (fx= op 11)))
+           (if (or (not (fx= fl 0)) (not (fx= n 2)) (not (ints-zero-from pl o (if gelu 2 1))) (not (fx= f0 0)) (not (fx= f1 0))
+                   (fx< i0 1) (fx> i0 (meta-max-n p)) (and gelu (fx> i1 2)))
+             nil
+             (let ((rr (view-rows pl (voff v0 (op-v pl o 0)) pm)))
+               (make-opdesc (list (make-slotspec (op-v pl o 0) 1 0 1 -1 (car rr) (cdr rr) (fx* 4 i0) 0)
+                                  (make-slotspec (op-v pl o 1) 2 0 1 0 (car rr) (cdr rr) (fx* 4 i0) 0)) 0)))))
+        ((fx= op 10)
+         (let ((orep (cond ((not (fx= (fxand fl 1) 0)) 5) ((not (fx= (fxand fl 2) 0)) 6) (t 1))))
+           (if (or (not (fx= (fxand fl -4) 0)) (fx= fl 3) (not (fx= n 2)) (not (ints-zero-from pl o 1))
+                   (not (fx= f0 0)) (not (fx= f1 0)) (fx< i0 1) (fx> i0 ffn)
+                   (and (fx= orep 5) (not (fx= (fxmod i0 32) 0))) (and (fx= orep 6) (not (fx= (fxmod i0 256) 0))))
+             nil
+             (make-opdesc (list (make-slotspec (op-v pl o 0) 1 0 1 -1 1 pm (fx* 8 i0) 0)
+                                (make-slotspec (op-v pl o 1) 2 0 orep -1 1 pm (if (fx= orep 1) (fx* 4 i0) (a8-bytes i0 orep)) 0)) 0))))
+        (t nil))))
+
+  ;; Decode sequence/attention/logits opcodes 17..22 and 28; returns OpDesc or nil.
+  (def- decode-seq ((pl str) (o i64) (v0 i64) (ts str) (p str) (prog i64)) -> (? OpDesc)
+    (let* ((op (ad/u16 pl o)) (fl (ad/u16 pl (fx+ o 2))) (n (byte pl (fx+ o 4)))
+           (i0 (op-i pl o 0)) (i1 (op-i pl o 1)) (f0 (ad/u32 pl (fx+ o 56))) (f1 (ad/u32 pl (fx+ o 60)))
+           (pm (if (fx= prog 1) (ad/meta32 p 72) 1)) (emb (ad/meta32 p 44)) (heads (ad/meta32 p 52))
+           (kvh (ad/meta32 p 56)) (hd (ad/meta32 p 60)) (vocab (ad/meta32 p 64)) (tmax (ad/meta32 p 68)) (tsrc (ad/meta32 p 88)))
+      (cond
+        ((fx= op 17)
+         (let ((nr (if (fx= prog 1) tmax tsrc)) (r1 (if (fx= prog 1) 1 tsrc)) (rN (if (fx= prog 1) pm tsrc)))
+           (if (or (not (fx= fl 0)) (not (fx= n 3)) (not (ints-zero-from pl o 0)) (not (fx= f0 0)) (not (fx= f1 0))
+                   (not (f32-mat-ten-p pl v0 (op-v pl o 1) ts emb nr nil)))
+             nil
+             (make-opdesc (list (make-slotspec (op-v pl o 0) 1 0 1 -1 r1 rN (fx* 4 emb) 0)
+                                (make-slotspec (op-v pl o 1) 1 1 0 -1 nr nr 0 0)
+                                (make-slotspec (op-v pl o 2) 2 0 1 0 r1 rN (fx* 4 emb) 0)) 0))))
+        ((fx= op 18)
+         (if (or (not (fx= fl 0)) (not (fx= n 3)) (not (ints-zero-from pl o 2)) (not (fx= f0 0)) (not (fx= f1 0))
+                 (and (not (fx= i0 heads)) (not (fx= i0 kvh))) (not (fx= i1 (ad/meta32 p 80)))
+                 (not (f32-mat-ten-p pl v0 (op-v pl o 1) ts (fx/ hd 2) tmax nil))
+                 (not (f32-mat-ten-p pl v0 (op-v pl o 2) ts (fx/ hd 2) tmax nil)))
+           nil
+           (make-opdesc (list (make-slotspec (op-v pl o 0) 3 0 1 -1 1 pm (fx* 4 (fx* i0 hd)) 0)
+                              (make-slotspec (op-v pl o 1) 1 1 0 -1 tmax tmax 0 0)
+                              (make-slotspec (op-v pl o 2) 1 1 0 -1 tmax tmax 0 0)) 0)))
+        ((fx= op 19)
+         (let ((fused (not (fx= (fxand fl 8) 0))))
+           (if (or (not (fx= (fxand fl -9) 0)) (not (fx= n (if fused 4 2))) (not (ints-zero-from pl o 1))
+                   (not (fx= f0 0)) (not (fx= f1 0)) (fx>= i0 (ad/meta32 p 36))
+                   (and fused (or (not (f32-mat-ten-p pl v0 (op-v pl o 2) ts (fx/ hd 2) tmax nil))
+                                  (not (f32-mat-ten-p pl v0 (op-v pl o 3) ts (fx/ hd 2) tmax nil)))))
+             nil
+             (let ((base (list (make-slotspec (op-v pl o 0) 1 0 1 -1 1 pm (fx* 4 (fx* kvh hd)) 0)
+                               (make-slotspec (op-v pl o 1) 1 0 1 -1 1 pm (fx* 4 (fx* kvh hd)) 0))))
+               (make-opdesc (if fused (append base (list (make-slotspec (op-v pl o 2) 1 1 0 -1 tmax tmax 0 0)
+                                                         (make-slotspec (op-v pl o 3) 1 1 0 -1 tmax tmax 0 0))) base) 0)))))
+        ((fx= op 20)
+         (let ((sc (fx* (fx/ heads kvh) (fx+ 264 (fx* 4 hd)))))
+           (cond
+             ((or (not (fx= fl 0)) (not (ints-zero-from pl o 2)) (not (f32-pos-p f0)) (not (fx= f1 0))) nil)
+             ((fx= i1 0)
+              (if (or (not (fx= n 2)) (fx>= i0 (ad/meta32 p 36)))
+                nil
+                (make-opdesc (list (make-slotspec (op-v pl o 0) 1 0 1 -1 1 pm (fx* 4 (fx* heads hd)) 0)
+                                   (make-slotspec (op-v pl o 1) 2 0 1 0 1 pm (fx* 4 (fx* heads hd)) 0)) sc)))
+             ((fx= i1 1)
+              (if (or (not (fx= n 4)) (not (fx= i0 0)) (fx< tsrc 1))
+                nil
+                (make-opdesc (list (make-slotspec (op-v pl o 0) 1 0 1 -1 tsrc tsrc (fx* 4 (fx* heads hd)) 0)
+                                   (make-slotspec (op-v pl o 1) 1 0 1 -1 tsrc tsrc (fx* 4 (fx* kvh hd)) 0)
+                                   (make-slotspec (op-v pl o 2) 1 0 1 -1 tsrc tsrc (fx* 4 (fx* kvh hd)) 0)
+                                   (make-slotspec (op-v pl o 3) 2 0 1 -1 tsrc tsrc (fx* 4 (fx* heads hd)) 0)) sc)))
+             (t nil))))
+        ((fx= op 21)
+         (if (or (not (fx= fl 0)) (not (fx= n 2)) (not (ints-zero-from pl o 0)) (not (fx= f0 0)) (not (fx= f1 0))
+                 (not (view-tensor-p pl (voff v0 (op-v pl o 1)))))
+           nil
+           (let* ((ti (tensor-view-info pl (voff v0 (op-v pl o 1)) ts)) (dt (at ti 0)))
+             (if (or (not (fx= (at ti 4) 1)) (not (fx= (at ti 2) emb)) (not (fx= (at ti 3) vocab)))
+               nil
+               (let ((sc (cond ((or (fx= dt 2) (fx= dt 8)) (a8-bytes emb 5))
+                               ((or (fx= dt 12) (fx= dt 14)) (a8-bytes emb 6))
+                               (t 0))))
+                 (make-opdesc (list (make-slotspec (op-v pl o 0) 1 0 1 -1 1 pm (fx* 4 emb) 0)
+                                    (make-slotspec (op-v pl o 1) 1 1 0 -1 vocab vocab 0 0)) sc))))))
+        ((fx= op 22)
+         (if (and (fx= fl 0) (fx= n 0) (ints-zero-from pl o 0) (fx= f0 0) (fx= f1 0)) (make-opdesc nil 0) nil))
+        ((fx= op 28)
+         (if (or (not (fx= fl 0)) (not (fx= n 2)) (not (ints-zero-from pl o 1)) (not (f32-pos-p f0)) (not (fx= f1 0))
+                 (fx>= i0 (ad/meta32 p 36)) (fx< tsrc 1))
+           nil
+           (make-opdesc (list (make-slotspec (op-v pl o 0) 1 0 1 -1 1 pm (fx* 4 (fx* heads hd)) 0)
+                              (make-slotspec (op-v pl o 1) 2 0 1 0 1 pm (fx* 4 (fx* heads hd)) 0))
+                        (fx* (fx/ heads kvh) (fx+ 264 (fx* 4 hd))))))
+        (t nil))))
+
+  ;; Decode speech/VAD opcodes 12..16, 23..27, 29; returns OpDesc or nil.
+  (def- decode-speech ((pl str) (o i64) (v0 i64) (ts str) (p str)) -> (? OpDesc)
+    (let* ((op (ad/u16 pl o)) (fl (ad/u16 pl (fx+ o 2))) (n (byte pl (fx+ o 4)))
+           (i0 (op-i pl o 0)) (i1 (op-i pl o 1)) (i2 (op-i pl o 2)) (i3 (op-i pl o 3)) (i4 (op-i pl o 4)) (i5 (op-i pl o 5))
+           (f0 (ad/u32 pl (fx+ o 56))) (f1 (ad/u32 pl (fx+ o 60))))
+      (cond
+        ((or (fx= op 12) (fx= op 13))
+         (if (or (not (fx= fl 0)) (not (fx= n 2)) (not (ints-zero-from pl o 1)) (not (fx= f0 0)) (not (fx= f1 0))
+                 (fx< i0 1) (fx> i0 65536))
+           nil
+           (let ((rr (view-rows pl (voff v0 (op-v pl o 0)) 1)))
+             (make-opdesc (list (make-slotspec (op-v pl o 0) 1 0 1 -1 (car rr) (cdr rr) (fx* 4 i0) 0)
+                                (make-slotspec (op-v pl o 1) 2 0 1 0 (car rr) (cdr rr) (fx* 4 i0) 0)) 0))))
+        ((fx= op 14)
+         (if (or (not (fx= fl 0)) (not (fx= n 2)) (not (ints-zero-from pl o 1)) (not (fx= f0 0)) (not (fx= f1 0))
+                 (fx< i0 4) (fx> i0 262144) (not (fx= (fxmod i0 4) 0)))
+           nil
+           (let ((rr (view-rows pl (voff v0 (op-v pl o 0)) 1)))
+             (make-opdesc (list (make-slotspec (op-v pl o 0) 1 0 1 -1 (car rr) (cdr rr) i0 0)
+                                (make-slotspec (op-v pl o 1) 2 0 1 -1 (car rr) (cdr rr) i0 0)) 0))))
+        ((fx= op 15)
+         (if (or (not (fx= fl 0)) (not (fx= n 3)) (not (ints-zero-from pl o 2)) (not (fx= f0 0)) (not (fx= f1 0))
+                 (fx< i0 4) (fx< i1 4) (fx> i0 262144) (fx> i1 262144) (not (fx= (fxmod i0 4) 0)) (not (fx= (fxmod i1 4) 0)))
+           nil
+           (let ((rr (view-rows pl (voff v0 (op-v pl o 0)) 1)))
+             (make-opdesc (list (make-slotspec (op-v pl o 0) 1 0 1 -1 (car rr) (cdr rr) i0 0)
+                                (make-slotspec (op-v pl o 1) 1 0 1 -1 (car rr) (cdr rr) i1 0)
+                                (make-slotspec (op-v pl o 2) 2 0 1 -1 (car rr) (cdr rr) (fx+ i0 i1) 0)) 0))))
+        ((fx= op 16)
+         (if (or (not (fx= fl 0)) (not (fx= n 2)) (not (ints-zero-from pl o 3)) (not (fx= f0 0)) (not (fx= f1 0))
+                 (fx< i0 1) (fx> i0 480000) (fx>= i1 i0) (fx>= i2 i0))
+           nil
+           (let ((rr (view-rows pl (voff v0 (op-v pl o 0)) 1)))
+             (make-opdesc (list (make-slotspec (op-v pl o 0) 1 0 1 -1 (car rr) (cdr rr) (fx* 4 i0) 0)
+                                (make-slotspec (op-v pl o 1) 2 0 1 -1 (car rr) (cdr rr) (fx* 4 (fx+ i0 (fx+ i1 i2))) 0)) 0))))
+        ((fx= op 23)
+         (let ((fft (ad/meta32 p 152)))
+           (if (or (not (fx= fl 0)) (not (fx= n 3)) (not (ints-zero-from pl o 1)) (not (fx= f0 0)) (not (fx= f1 0))
+                   (fx< i0 1) (fx> i0 4096) (not (f32-mat-ten-p pl v0 (op-v pl o 1) ts 400 1 nil)))
+             nil
+             (let ((need-samples (fx+ (fx* (fx- i0 1) 160) 400)))
+               (make-opdesc (list (make-slotspec (op-v pl o 0) 1 0 1 -1 1 1 (fx* 4 need-samples) 0)
+                                  (make-slotspec (op-v pl o 1) 1 1 0 -1 1 1 0 0)
+                                  (make-slotspec (op-v pl o 2) 2 0 1 -1 i0 i0 (fx* 4 fft) 0)) 1600)))))
+        ((fx= op 24)
+         (let ((fft (ad/meta32 p 152)) (mel (ad/meta32 p 148)))
+           (if (or (not (fx= fl 0)) (not (fx= n 3)) (not (ints-zero-from pl o 1)) (not (fx= f0 0)) (not (fx= f1 0))
+                   (fx< i0 1) (fx> i0 4096) (not (f32-mat-ten-p pl v0 (op-v pl o 1) ts fft mel t)))
+             nil
+             (make-opdesc (list (make-slotspec (op-v pl o 0) 1 0 1 -1 i0 i0 (fx* 4 fft) 0)
+                                (make-slotspec (op-v pl o 1) 1 1 0 -1 mel mel 0 0)
+                                (make-slotspec (op-v pl o 2) 2 0 1 -1 i0 i0 (fx* 4 mel) 0)) 0))))
+        ((fx= op 25)
+         (let ((bias (not (fx= (fxand fl 4) 0))))
+           (if (or (not (fx= (fxand fl -5) 0)) (not (fx= n (if bias 4 3))) (not (fx= f0 0)) (not (fx= f1 0))
+                   (fx< i0 1) (fx< i1 1) (fx< i2 1) (fx< i3 1) (fx< i4 i2) (fx< i5 1)
+                   (fx> i0 1024) (fx> i1 1024) (fx> i2 1024) (fx> i4 4096)
+                   (not (fx= i5 (fx+ (fx/ (fx- i4 i2) i3) 1)))
+                   (not (f32-mat-ten-p pl v0 (op-v pl o 1) ts (fx* i0 i2) i1 t))
+                   (and bias (not (f32-vec-ten-p pl v0 (op-v pl o 3) ts i1))))
+             nil
+             (let ((base (list (make-slotspec (op-v pl o 0) 1 0 1 -1 i4 i4 (fx* 4 i0) 0)
+                               (make-slotspec (op-v pl o 1) 1 1 0 -1 i1 i1 0 0)
+                               (make-slotspec (op-v pl o 2) 2 0 1 -1 i5 i5 (fx* 4 i1) 0))))
+               (make-opdesc (if bias (append base (list (make-slotspec (op-v pl o 3) 1 1 0 -1 1 1 0 0))) base)
+                            (fx* 4 (fx* i0 i2)))))))
+        ((fx= op 26)
+         (if (or (not (fx= fl 0)) (not (fx= n 2)) (not (ints-zero-from pl o 1)) (not (fx= f0 0)) (not (fx= f1 0))
+                 (fx< i0 1) (fx> i0 1024))
+           nil
+           (let ((rr (view-rows pl (voff v0 (op-v pl o 0)) 1)))
+             (make-opdesc (list (make-slotspec (op-v pl o 0) 1 0 1 -1 (car rr) (cdr rr) (fx* 8 i0) 0)
+                                (make-slotspec (op-v pl o 1) 2 0 1 -1 (car rr) (cdr rr) (fx* 4 i0) 0)) 0))))
+        ((fx= op 27)
+         (let ((kvh (ad/meta32 p 56)) (hd (ad/meta32 p 60)) (tsrc (ad/meta32 p 88)))
+           (if (or (not (fx= fl 0)) (not (fx= n 2)) (not (ints-zero-from pl o 1)) (not (fx= f0 0)) (not (fx= f1 0))
+                   (fx>= i0 (ad/meta32 p 36)) (fx< tsrc 1))
+             nil
+             (make-opdesc (list (make-slotspec (op-v pl o 0) 1 0 1 -1 tsrc tsrc (fx* 4 (fx* kvh hd)) 0)
+                                (make-slotspec (op-v pl o 1) 1 0 1 -1 tsrc tsrc (fx* 4 (fx* kvh hd)) 0)) 0))))
+        ((fx= op 29)
+         (let ((hid (ad/meta32 p 140)))
+           (if (or (not (fx= fl 0)) (not (fx= n 5)) (not (ints-zero-from pl o 2)) (not (fx= f0 0)) (not (fx= f1 0))
+                   (fx< i0 1) (fx> i0 1024) (not (fx= i1 hid))
+                   (not (f32-mat-ten-p pl v0 (op-v pl o 2) ts (fx+ i0 hid) (fx* 4 hid) t)))
+             nil
+             (make-opdesc (list (make-slotspec (op-v pl o 0) 1 0 1 -1 1 1 (fx* 4 i0) 0)
+                                (make-slotspec (op-v pl o 1) 1 0 1 -1 1 1 (fx* 8 hid) 9)
+                                (make-slotspec (op-v pl o 2) 1 1 0 -1 (fx* 4 hid) (fx* 4 hid) 0 0)
+                                (make-slotspec (op-v pl o 3) 2 0 1 -1 1 1 (fx* 4 hid) 0)
+                                (make-slotspec (op-v pl o 4) 2 0 1 -1 1 1 (fx* 8 hid) 10)) 0))))
+        (t nil))))
+
+  ;; Decode vision opcodes 30..34; returns OpDesc or nil.
+  (def- decode-vision ((pl str) (o i64) (v0 i64) (ts str) (p str)) -> (? OpDesc)
+    (let* ((op (ad/u16 pl o)) (fl (ad/u16 pl (fx+ o 2))) (n (byte pl (fx+ o 4)))
+           (i0 (op-i pl o 0)) (f0 (ad/u32 pl (fx+ o 56))) (f1 (ad/u32 pl (fx+ o 60)))
+           (im (ad/meta32 p 96)) (ps (ad/meta32 p 156)) (emb (ad/meta32 p 44)) (tsrc (ad/meta32 p 88))
+           (heads (ad/meta32 p 52)) (hd (ad/meta32 p 60)) (out-d (ad/meta32 p 100)))
+      (cond
+        ((fx= op 30)
+         (let ((pix (fx* 3 (fx* im im))))
+           (if (or (not (fx= fl 0)) (not (fx= n 2)) (not (ints-zero-from pl o 0)) (not (fx= f0 0)) (not (fx= f1 0)))
+             nil
+             (make-opdesc (list (make-slotspec (op-v pl o 0) 1 0 4 -1 1 1 pix 3)
+                                (make-slotspec (op-v pl o 1) 2 0 1 -1 1 1 (fx* 4 pix) 0)) 0))))
+        ((fx= op 31)
+         (let* ((bias (not (fx= (fxand fl 4) 0))) (side (fx/ im ps)) (grid (fx* side side)))
+           (if (or (not (fx= (fxand fl -5) 0)) (not (fx= n (if bias 4 3))) (not (ints-zero-from pl o 1))
+                   (not (fx= f0 0)) (not (fx= f1 0)) (fx< im ps) (fx< i0 1) (fx> i0 grid)
+                   (and (not (fx= i0 tsrc)) (not (fx= (fx+ i0 1) tsrc)))
+                   (not (f32-mat-ten-p pl v0 (op-v pl o 1) ts (fx* 3 (fx* ps ps)) emb t))
+                   (and bias (not (f32-vec-ten-p pl v0 (op-v pl o 3) ts emb))))
+             nil
+             (let ((base (list (make-slotspec (op-v pl o 0) 1 0 1 -1 1 1 (fx* 4 (fx* 3 (fx* im im))) 0)
+                               (make-slotspec (op-v pl o 1) 1 1 0 -1 emb emb 0 0)
+                               (make-slotspec (op-v pl o 2) 2 0 1 -1 i0 i0 (fx* 4 emb) 0))))
+               (make-opdesc (if bias (append base (list (make-slotspec (op-v pl o 3) 1 1 0 -1 1 1 0 0))) base) 0)))))
+        ((fx= op 32)
+         (if (or (not (fx= fl 0)) (not (fx= n 3)) (not (ints-zero-from pl o 1)) (not (fx= f0 0)) (not (fx= f1 0))
+                 (fx< i0 1) (not (fx= (fx+ i0 1) tsrc)) (not (f32-vec-ten-p pl v0 (op-v pl o 1) ts emb)))
+           nil
+           (make-opdesc (list (make-slotspec (op-v pl o 0) 1 0 1 -1 i0 i0 (fx* 4 emb) 0)
+                              (make-slotspec (op-v pl o 1) 1 1 0 -1 1 1 0 0)
+                              (make-slotspec (op-v pl o 2) 2 0 1 -1 tsrc tsrc (fx* 4 emb) 0)) 0)))
+        ((fx= op 33)
+         (cond
+           ((or (not (fx= fl 0)) (not (ints-zero-from pl o 1)) (not (fx= f1 0))) nil)
+           ((fx<= i0 1)
+            (if (or (not (fx= n 2)) (not (fx= f0 0)))
+              nil
+              (make-opdesc (list (make-slotspec (op-v pl o 0) 1 0 1 -1 tsrc tsrc (fx* 4 emb) 0)
+                                 (make-slotspec (op-v pl o 1) 2 0 1 -1 1 1 (fx* 4 emb) 0)) 0)))
+           ((fx= i0 2)
+            (if (or (not (fx= n 4)) (not (f32-pos-p f0)) (not (f32-vec-ten-p pl v0 (op-v pl o 0) ts (fx* heads hd))))
+              nil
+              (make-opdesc (list (make-slotspec (op-v pl o 0) 1 1 0 -1 1 1 0 0)
+                                 (make-slotspec (op-v pl o 1) 1 0 1 -1 tsrc tsrc (fx* 4 (fx* heads hd)) 0)
+                                 (make-slotspec (op-v pl o 2) 1 0 1 -1 tsrc tsrc (fx* 4 (fx* heads hd)) 0)
+                                 (make-slotspec (op-v pl o 3) 2 0 1 -1 1 1 (fx* 4 (fx* heads hd)) 0))
+                           (fx+ 264 (fx* 4 hd)))))
+           (t nil)))
+        ((fx= op 34)
+         (if (or (not (fx= fl 0)) (not (fx= n 2)) (not (ints-zero-from pl o 1)) (not (fx= f0 0)) (not (fx= f1 0))
+                 (not (fx= i0 out-d)))
+           nil
+           (make-opdesc (list (make-slotspec (op-v pl o 0) 1 0 1 -1 1 1 (fx* 4 out-d) 0)
+                              (make-slotspec (op-v pl o 1) 2 0 1 0 1 1 (fx* 4 out-d) 0)) 0)))
+        (t nil))))
+
+  ;; Decode any opcode 1..34 into OpDesc or nil.
+  (def- decode-op ((pl str) (o i64) (v0 i64) (ts str) (p str) (prog i64)) -> (? OpDesc)
+    (let ((d0 (decode-core pl o v0 ts p prog)))
+      (if (not (null d0))
+        d0
+        (let ((d1 (decode-seq pl o v0 ts p prog)))
+          (if (not (null d1))
+            d1
+            (let ((d2 (decode-speech pl o v0 ts p)))
+              (if (not (null d2)) d2 (decode-vision pl o v0 ts p))))))))
+
+  ;; Overflow-checked end offset of a buffer view at rows >= 1; -1 on overflow.
+  (def- view-end-at ((off i64) (stride i64) (rb i64) (rows i64)) -> i64
+    (let ((sp (ad/mul48 (fx- rows 1) stride)))
+      (cond
+        ((or (fx< sp 0) (fx>= off (ad/value-limit))) -1)
+        (t (let ((e (fx+ off sp)))
+             (if (or (fx>= e (ad/value-limit)) (fx> rb (fx- (fx- (ad/value-limit) 1) e))) -1 (fx+ e rb)))))))
+
+  ;; Split an equal-stride view into 1 or 2 (list rlo rhi clo chi) rectangles on the stride grid.
+  (def- split-view-rects ((off i64) (st i64) (rb i64) (rows i64)) -> (list (list i64))
+    (let ((r0 (fx/ off st)) (c0 (fxmod off st)))
+      (if (fx<= (fx+ c0 rb) st)
+        (list (list r0 (fx+ r0 rows) c0 (fx+ c0 rb)))
+        (list (list r0 (fx+ r0 rows) c0 st)
+              (list (fx+ r0 1) (fx+ (fx+ r0 1) rows) 0 (fx- (fx+ c0 rb) st))))))
+
+  ;; Whether any rectangle in ra overlaps any rectangle in rb.
+  (def- rects-overlap-p ((ra (list (list i64))) (rb (list (list i64)))) -> bool
+    (cond
+      ((null ra) nil)
+      ((rect-overlaps-any (car ra) rb) t)
+      (t (rects-overlap-p (cdr ra) rb))))
+
+  ;; Whether one rectangle (r0 r1 c0 c1) overlaps any rectangle in bs.
+  (def- rect-overlaps-any ((a (list i64)) (bs (list (list i64)))) -> bool
+    (if (null bs)
+      nil
+      (let ((b (car bs)))
+        (if (and (fx< (at a 0) (at b 1)) (fx< (at b 0) (at a 1)) (fx< (at a 2) (at b 3)) (fx< (at b 2) (at a 3)))
+          t
+          (rect-overlaps-any a (cdr bs))))))
+
+  ;; Whether two buffer views share any byte at (rows-a, rows-b) (exact 2D stride grid when strides match).
+  (def- view-overlap-p ((oa i64) (sa i64) (rba i64) (ra i64) (ob i64) (sb i64) (rbb i64) (rb-rows i64)) -> bool
+    (if (and (fx= sa sb) (not (fx= sa 0)))
+      (rects-overlap-p (split-view-rects oa sa rba ra) (split-view-rects ob sb rbb rb-rows))
+      (let ((ea (view-end-at oa sa rba ra)) (eb (view-end-at ob sb rbb rb-rows)))
+        (and (fx< oa eb) (fx< ob ea)))))
+
+  ;; Whether two view records are identical.
+  (def- views-identical-p ((pl str) (va i64) (vb i64)) -> bool
+    (and (fx= (ad/u32 pl va) (ad/u32 pl vb)) (fx= (ad/u32 pl (fx+ va 4)) (ad/u32 pl (fx+ vb 4)))
+         (fx= (ad/u64-at pl (fx+ va 8)) (ad/u64-at pl (fx+ vb 8)))
+         (fx= (ad/u32 pl (fx+ va 16)) (ad/u32 pl (fx+ vb 16)))
+         (fx= (ad/u32 pl (fx+ va 20)) (ad/u32 pl (fx+ vb 20)))
+         (fx= (ad/u32 pl (fx+ va 24)) (ad/u32 pl (fx+ vb 24)))))
+
+  ;; Merge-sort spans by (lo, hi).
+  (def- sort-spans ((xs (list Span))) -> (list Span)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (split-spans xs nil nil)))
+        (merge-spans (sort-spans (car sp)) (sort-spans (cdr sp))))))
+
+  ;; Split span list into two halves.
+  (def- split-spans ((xs (list Span)) (a (list Span)) (b (list Span))) -> (pair (list Span) (list Span))
+    (if (null xs) (cons a b) (split-spans (cdr xs) b (cons (car xs) a))))
+
+  ;; Merge two sorted span lists.
+  (def- merge-spans ((a (list Span)) (b (list Span))) -> (list Span)
+    (cond
+      ((null a) b)
+      ((null b) a)
+      ((let ((x (car a)) (y (car b))) (or (fx< (span-lo x) (span-lo y)) (and (fx= (span-lo x) (span-lo y)) (fx<= (span-hi x) (span-hi y)))))
+       (cons (car a) (merge-spans (cdr a) b)))
+      (t (cons (car b) (merge-spans a (cdr b))))))
+
+  ;; Whether spans cover [0, target-end) with zero gaps.
+  (def- spans-cover-p ((xs (list Span)) (target-end i64)) -> bool
+    (if (fx= target-end 0) t (spans-cover-loop (sort-spans xs) 0 target-end)))
+
+  ;; Walk sorted spans checking contiguous reach to target-end.
+  (def- spans-cover-loop ((xs (list Span)) (reach i64) (target-end i64)) -> bool
+    (cond
+      ((fx>= reach target-end) t)
+      ((null xs) nil)
+      ((fx> (span-lo (car xs)) reach) nil)
+      (t (spans-cover-loop (cdr xs) (max2 reach (span-hi (car xs))) target-end))))
+
+  ;; Check source kinds of every slot in OpDesc.
+  (def- slots-src-ok ((pl str) (v0 i64) (ss (list SlotSpec))) -> bool
+    (if (null ss)
+      t
+      (let* ((s (car ss)) (is-t (view-tensor-p pl (voff v0 (slotspec-vid s)))))
+        (if (if (fx= (slotspec-src s) 0) is-t (not is-t)) nil (slots-src-ok pl v0 (cdr ss))))))
+
+  ;; Check per-operand footprints, buffer bounds, representation, alignment, role permissions and stride.
+  (def- check-operands-loop ((i i64) (op i64) (prog i64) (ss (list SlotSpec)) (pl str) (v0 i64) (mp str) (pm i64)
+                             (bufs (pvec BufSt)) (vused (map i64 i64)) (touched (list i64))) -> (pair ac/Verdict (pair (pvec BufSt) (pair (map i64 i64) (list i64))))
+    (if (null ss)
+      (cons (ac/v-ok) (cons bufs (cons vused touched)))
+      (let* ((sl (car ss))
+             (vid (slotspec-vid sl))
+             (prev-m (get-or vused vid 0))
+             (vu1 (put vused vid (fxor prev-m (if (not (fx= (slotspec-acc sl) 1)) 3 1)))))
+        (if (not (fx= (slotspec-src sl) 0))
+          (check-operands-loop i op prog (cdr ss) pl v0 mp pm bufs vu1 touched)
+          (let* ((v (voff v0 vid))
+                 (b (ad/u32 pl v))
+                 (mode (ad/u32 pl (fx+ v 4)))
+                 (off (ad/u64-at pl (fx+ v 8)))
+                 (st (ad/u32 pl (fx+ v 16)))
+                 (rb (ad/u32 pl (fx+ v 20)))
+                 (bsize (ad/u64-at mp (fx+ 16 (fx+ (fx* 32 b) 16))))
+                 (rr (view-rows pl v pm))
+                 (vr1 (car rr))
+                 (vrN (cdr rr))
+                 (endN (view-end-at off st rb vrN))
+                 (unit (rep-unit (slotspec-rep sl)))
+                 (bs (pvec-ref bufs b))
+                 (role (bufst-role bs))
+                 (acc (slotspec-acc sl)))
+            (cond
+              ((and (fx= prog 1) (or (not (fx= mode 1)) (fx> rb st) (fx> off (fx- st rb))))
+               (cons (ac/v-bad 131 i) (cons bufs (cons vu1 touched))))
+              ((or (not (fx= vr1 (slotspec-r1 sl))) (not (fx= vrN (slotspec-rN sl)))
+                   (if (fx= acc 1) (fx< rb (slotspec-rb sl)) (not (fx= rb (slotspec-rb sl))))
+                   (fx< endN 0) (fx> endN bsize))
+               (cons (ac/v-bad 122 i) (cons bufs (cons vu1 touched))))
+              ((or (fx= unit 0) (not (fx= (fxmod off unit) 0)) (not (fx= (fxmod st unit) 0)) (not (fx= (fxmod rb unit) 0)))
+               (cons (ac/v-bad 123 i) (cons bufs (cons vu1 touched))))
+              ((and (not (fx= (slotspec-req-role sl) 0)) (not (fx= role (slotspec-req-role sl))))
+               (cons (ac/v-bad 125 i) (cons bufs (cons vu1 touched))))
+              ((and (not (fx= role 0)) (not (fx= (slotspec-rep sl) (role-rep role))))
+               (cons (ac/v-bad 123 i) (cons bufs (cons vu1 touched))))
+              ((and (not (fx= role 0)) (or (and (not (fx= acc 1)) (not (role-write-ok role prog)))
+                                           (and (not (fx= acc 2)) (not (role-read-ok role op)))))
+               (cons (ac/v-bad 125 i) (cons bufs (cons vu1 touched))))
+              ((and (not (fx= (bufst-rep bs) 0)) (not (fx= (bufst-rep bs) (slotspec-rep sl))))
+               (cons (ac/v-bad 123 i) (cons bufs (cons vu1 touched))))
+              ((and (not (fx= (bufst-stride bs) 0)) (not (fx= (bufst-stride bs) st)))
+               (cons (ac/v-bad (if (fx= prog 1) 131 132) i) (cons bufs (cons vu1 touched))))
+              (t
+               (let* ((row-end
+                        (cond
+                          ((fx= prog 1) (fx+ off rb))
+                          ((fx= vrN 1) rb)
+                          (t (fx+ (fxmod off st) rb))))
+                      (sr (or (bufst-subrow bs) (and (not (fx= prog 1)) (fx> vrN 1) (fx< rb st))))
+                      (bs1 (make-bufst (bufst-first-op bs) (bufst-last-op bs) (bufst-refs bs) st
+                                       (max2 (bufst-max-row bs) row-end) (max2 (bufst-prog-end bs) endN)
+                                       (max2 (bufst-glob-end bs) endN) (bufst-writes bs) (slotspec-rep sl)
+                                       (bufst-used bs) role sr))
+                      (t1 (if (ad/member-p b touched) touched (cons b touched))))
+                 (check-operands-loop i op prog (cdr ss) pl v0 mp pm (pvec-set bufs b bs1) vu1 t1)))))))))
+
+  ;; Check intra-op aliasing across all pairs of slots (a, b) with a a write/RW buffer slot.
+  (def- check-alias ((op i64) (all (list SlotSpec)) (a i64) (pl str) (v0 i64)) -> bool
+    (if (fx>= a (len all))
+      t
+      (let ((sa (at all a)))
+        (cond
+          ((or (not (fx= (slotspec-src sa) 0)) (fx= (slotspec-acc sa) 1))
+           (check-alias op all (fx+ a 1) pl v0))
+          ((check-alias-b op all a sa 0 pl v0)
+           (check-alias op all (fx+ a 1) pl v0))
+          (t nil)))))
+
+  ;; Inner loop over slot index b for check-alias.
+  (def- check-alias-b ((op i64) (all (list SlotSpec)) (a i64) (sa SlotSpec) (b i64) (pl str) (v0 i64)) -> bool
+    (if (fx>= b (len all))
+      t
+      (let ((sb (at all b)))
+        (if (or (fx= b a) (not (fx= (slotspec-src sb) 0)))
+          (check-alias-b op all a sa (fx+ b 1) pl v0)
+          (let ((va (voff v0 (slotspec-vid sa))) (vb (voff v0 (slotspec-vid sb))))
+            (if (or (not (fx= (ad/u32 pl va) (ad/u32 pl vb)))
+                    (not (view-overlap-p (ad/u64-at pl (fx+ va 8)) (ad/u32 pl (fx+ va 16)) (ad/u32 pl (fx+ va 20)) (slotspec-rN sa)
+                                         (ad/u64-at pl (fx+ vb 8)) (ad/u32 pl (fx+ vb 16)) (ad/u32 pl (fx+ vb 20)) (slotspec-rN sb))))
+              (check-alias-b op all a sa (fx+ b 1) pl v0)
+              (let ((allowed (and (fx= (slotspec-acc sb) 1)
+                                  (or (fx= (slotspec-inpl sa) b) (and (or (fx= op 7) (fx= op 8)) (fx<= b 1))))))
+                (if (and allowed (views-identical-p pl va vb))
+                  (check-alias-b op all a sa (fx+ b 1) pl v0)
+                  nil))))))))
+
+  ;; Update ref counts (<= 256 per program) and liveness intervals for touched buffer ids.
+  (def- update-touched ((i i64) (ts (list i64)) (bufs (pvec BufSt))) -> (pair ac/Verdict (pvec BufSt))
+    (if (null ts)
+      (cons (ac/v-ok) bufs)
+      (let* ((b (car ts)) (bs (pvec-ref bufs b)) (rc (fx+ (bufst-refs bs) 1)))
+        (if (fx> rc 256)
+          (cons (ac/v-bad 127 b) bufs)
+          (let ((bs1 (make-bufst (if (fx< (bufst-first-op bs) 0) i (bufst-first-op bs)) i rc
+                                 (bufst-stride bs) (bufst-max-row bs) (bufst-prog-end bs) (bufst-glob-end bs)
+                                 (bufst-writes bs) (bufst-rep bs) t (bufst-role bs) (bufst-subrow bs))))
+            (update-touched i (cdr ts) (pvec-set bufs b bs1)))))))
+
+  ;; Keep at most the 16 most recent WriteRecs (newest first).
+  (def- take-n-writes ((ws (list WriteRec)) (n i64)) -> (list WriteRec)
+    (if (or (fx<= n 0) (null ws)) nil (cons (car ws) (take-n-writes (cdr ws) (fx- n 1)))))
+
+  ;; Predicate 3: verify a read/RW buffer slot is completely covered by its latest overlapping write in ws.
+  (def- init-covered-p ((ws (list WriteRec)) (roff i64) (rstr i64) (rrb i64) (sl SlotSpec)) -> bool
+    (if (null ws)
+      nil
+      (let ((w (car ws)))
+        (if (or (view-overlap-p (writerec-off w) (writerec-stride w) (writerec-rb w) (writerec-rN w) roff rstr rrb (slotspec-rN sl))
+                (view-overlap-p (writerec-off w) (writerec-stride w) (writerec-rb w) (writerec-r1 w) roff rstr rrb (slotspec-r1 sl)))
+          (let ((unit (rep-unit (slotspec-rep sl))))
+            (and (fx= (writerec-rep w) (slotspec-rep sl)) (fx= (writerec-stride w) rstr) (fx<= (writerec-off w) roff)
+                 (fx= (fxmod (fx- roff (writerec-off w)) unit) 0)
+                 (fx<= rrb (writerec-rb w)) (fx<= (fx- roff (writerec-off w)) (fx- (writerec-rb w) rrb))
+                 (fx>= (writerec-r1 w) (slotspec-r1 sl)) (fx>= (writerec-rN w) (slotspec-rN sl))))
+          (init-covered-p (cdr ws) roff rstr rrb sl)))))
+
+  ;; Check predicate 3 for every read/RW buffer slot of an op.
+  (def- check-reads-init ((ss (list SlotSpec)) (pl str) (v0 i64) (bufs (pvec BufSt))) -> bool
+    (if (null ss)
+      t
+      (let ((sl (car ss)))
+        (if (or (not (fx= (slotspec-src sl) 0)) (fx= (slotspec-acc sl) 2))
+          (check-reads-init (cdr ss) pl v0 bufs)
+          (let* ((v (voff v0 (slotspec-vid sl))) (b (ad/u32 pl v)) (bs (pvec-ref bufs b)))
+            (if (or (not (fx= (bufst-role bs) 0))
+                    (init-covered-p (bufst-writes bs) (ad/u64-at pl (fx+ v 8)) (ad/u32 pl (fx+ v 16)) (ad/u32 pl (fx+ v 20)) sl))
+              (check-reads-init (cdr ss) pl v0 bufs)
+              nil))))))
+
+  ;; Record all write/RW buffer slots of an op into each buffer's 16-write sliding window.
+  (def- record-writes ((ss (list SlotSpec)) (pl str) (v0 i64) (bufs (pvec BufSt))) -> (pvec BufSt)
+    (if (null ss)
+      bufs
+      (let ((sl (car ss)))
+        (if (or (not (fx= (slotspec-src sl) 0)) (fx= (slotspec-acc sl) 1))
+          (record-writes (cdr ss) pl v0 bufs)
+          (let* ((v (voff v0 (slotspec-vid sl))) (b (ad/u32 pl v)) (bs (pvec-ref bufs b)))
+            (if (not (fx= (bufst-role bs) 0))
+              (record-writes (cdr ss) pl v0 bufs)
+              (let* ((wr (make-writerec (ad/u64-at pl (fx+ v 8)) (ad/u32 pl (fx+ v 16)) (ad/u32 pl (fx+ v 20))
+                                        (slotspec-r1 sl) (slotspec-rN sl) (slotspec-rep sl)))
+                     (ws1 (take-n-writes (cons wr (bufst-writes bs)) 16))
+                     (bs1 (make-bufst (bufst-first-op bs) (bufst-last-op bs) (bufst-refs bs) (bufst-stride bs)
+                                      (bufst-max-row bs) (bufst-prog-end bs) (bufst-glob-end bs) ws1 (bufst-rep bs)
+                                      (bufst-used bs) (bufst-role bs) (bufst-subrow bs))))
+                (record-writes (cdr ss) pl v0 (pvec-set bufs b bs1)))))))))
+
+  ;; Validate one op i inside program prog; returns (verdict . updated ProgSt).
+  (def- check-one-op ((i i64) (prog i64) (pl str) (o0 i64) (v0 i64) (mp str) (ts str) (p str) (per-thread i64) (st ProgSt))
+    -> (pair ac/Verdict ProgSt)
+    (let* ((o (fx+ o0 (fx* 64 i))) (op (ad/u16 pl o)) (fl (ad/u16 pl (fx+ o 2))) (kind (ad/meta32 p 0))
+           (pm (if (fx= prog 1) (ad/meta32 p 72) 1)))
+      (cond
+        ((or (fx= (fxand (prog-allowlist prog) (fxshl 1 op)) 0)
+             (and (or (fx= op 28) (fx= op 27) (fx= op 22)) (not (fx= kind 2)))
+             (and (or (fx= op 18) (and (fx= op 19) (not (fx= (fxand fl 8) 0)))) (not (fx= kind 1)))
+             (and (fx= op 20) (let ((am (op-i pl o 1))) (or (and (fx= prog 1) (fx= am 1)) (and (not (fx= prog 1)) (fx= am 0))))))
+         (cons (ac/v-bad 120 i) st))
+        (t (let ((desc (decode-op pl o v0 ts p prog)))
+             (cond
+               ((or (null desc) (not (slots-src-ok pl v0 (opdesc-slots desc)))) (cons (ac/v-bad 121 i) st))
+               ((fx> (opdesc-scratch desc) per-thread) (cons (ac/v-bad 126 i) st))
+               (t (check-op-after-sig i op prog o desc pl v0 mp pm st))))))))
+
+  ;; Continue op validation after signature and scratch checks.
+  (def- check-op-after-sig ((i i64) (op i64) (prog i64) (o i64) (desc OpDesc) (pl str) (v0 i64) (mp str) (pm i64) (st ProgSt))
+    -> (pair ac/Verdict ProgSt)
+    (let* ((ss (opdesc-slots desc))
+           (r1 (check-operands-loop i op prog ss pl v0 mp pm (progst-bufs st) (progst-vused st) nil)))
+      (if (not (ac/v-ok-p (car r1)))
+        (cons (car r1) st)
+        (let* ((bufs1 (car (cdr r1))) (vu1 (car (cdr (cdr r1)))) (touched (cdr (cdr (cdr r1)))))
+          (if (not (check-alias op ss 0 pl v0))
+            (cons (ac/v-bad 124 i) st)
+            (let ((r2 (update-touched i (reverse touched) bufs1)))
+              (if (not (ac/v-ok-p (car r2)))
+                (cons (car r2) st)
+                (let ((bufs2 (cdr r2)))
+                  (if (not (check-reads-init ss pl v0 bufs2))
+                    (cons (ac/v-bad 128 i) st)
+                    (let ((bufs3 (record-writes ss pl v0 bufs2)))
+                      (check-op-dataflow i op prog o pl (make-progst bufs3 vu1 (progst-kv-w st) (progst-attn-s st)
+                                                                     (progst-ckv-s st) (progst-logits-s st) (progst-rules-s st)))))))))))))
+
+  ;; Predicate 7 dataflow order update for one op.
+  (def- check-op-dataflow ((i i64) (op i64) (prog i64) (o i64) (pl str) (st ProgSt)) -> (pair ac/Verdict ProgSt)
+    (cond
+      ((fx= prog 1)
+       (cond
+         ((and (progst-logits-s st) (not (fx= op 22))) (cons (ac/v-bad 131 i) st))
+         ((progst-rules-s st) (cons (ac/v-bad 131 i) st))
+         ((fx= op 19)
+          (let ((l (op-i pl o 0)))
+            (if (or (get-or (progst-kv-w st) l nil) (get-or (progst-attn-s st) l nil))
+              (cons (ac/v-bad 131 i) st)
+              (cons (ac/v-ok) (make-progst (progst-bufs st) (progst-vused st) (put (progst-kv-w st) l t)
+                                           (progst-attn-s st) (progst-ckv-s st) (progst-logits-s st) (progst-rules-s st))))))
+         ((fx= op 20)
+          (let ((l (op-i pl o 0)))
+            (if (or (not (get-or (progst-kv-w st) l nil)) (get-or (progst-attn-s st) l nil))
+              (cons (ac/v-bad 131 i) st)
+              (cons (ac/v-ok) (make-progst (progst-bufs st) (progst-vused st) (progst-kv-w st)
+                                           (put (progst-attn-s st) l t) (progst-ckv-s st) (progst-logits-s st) (progst-rules-s st))))))
+         ((fx= op 21)
+          (cons (ac/v-ok) (make-progst (progst-bufs st) (progst-vused st) (progst-kv-w st) (progst-attn-s st)
+                                       (progst-ckv-s st) t (progst-rules-s st))))
+         ((fx= op 22)
+          (if (not (progst-logits-s st))
+            (cons (ac/v-bad 131 i) st)
+            (cons (ac/v-ok) (make-progst (progst-bufs st) (progst-vused st) (progst-kv-w st) (progst-attn-s st)
+                                         (progst-ckv-s st) (progst-logits-s st) t))))
+         (t (cons (ac/v-ok) st))))
+      ((and (fx= prog 2) (fx= op 27))
+       (let ((l (op-i pl o 0)))
+         (if (get-or (progst-ckv-s st) l nil)
+           (cons (ac/v-bad 131 i) st)
+           (cons (ac/v-ok) (make-progst (progst-bufs st) (progst-vused st) (progst-kv-w st) (progst-attn-s st)
+                                        (put (progst-ckv-s st) l t) (progst-logits-s st) (progst-rules-s st))))))
+      (t (cons (ac/v-ok) st))))
+
+  ;; Walk ops i .. end - 1 of one program.
+  (def- walk-prog-ops ((i i64) (end i64) (prog i64) (pl str) (o0 i64) (v0 i64) (mp str) (ts str) (p str) (per i64) (st ProgSt))
+    -> (pair ac/Verdict ProgSt)
+    (if (fx>= i end)
+      (cons (ac/v-ok) st)
+      (let ((r (check-one-op i prog pl o0 v0 mp ts p per st)))
+        (if (ac/v-ok-p (car r)) (walk-prog-ops (fx+ i 1) end prog pl o0 v0 mp ts p per (cdr r)) r))))
+
+  ;; Check STEP layer completeness 0 .. layers - 1.
+  (def- check-step-layers ((l i64) (layers i64) (st ProgSt)) -> ac/Verdict
+    (cond
+      ((fx>= l layers) (ac/v-ok))
+      ((and (get-or (progst-kv-w st) l nil) (get-or (progst-attn-s st) l nil)) (check-step-layers (fx+ l 1) layers st))
+      (t (ac/v-bad 131 l))))
+
+  ;; Check AUDIO_ENCODE CROSS_KV layer completeness 0 .. layers - 1.
+  (def- check-ckv-layers ((l i64) (layers i64) (st ProgSt)) -> ac/Verdict
+    (cond
+      ((fx>= l layers) (ac/v-ok))
+      ((get-or (progst-ckv-s st) l nil) (check-ckv-layers (fx+ l 1) layers st))
+      (t (ac/v-bad 125 8))))
+
+  ;; Find buffer id bound to role, or -1.
+  (def- find-role-buf ((bufs (pvec BufSt)) (b i64) (nb i64) (role i64)) -> i64
+    (cond ((fx>= b nb) -1) ((fx= (bufst-role (pvec-ref bufs b)) role) b) (t (find-role-buf bufs (fx+ b 1) nb role))))
+
+  ;; Collect all (list r0 r1 c0 c1) rectangles of views targeting buffer b matching mask-bit in vused.
+  (def- collect-buf-rects ((vid i64) (nv i64) (b i64) (st i64) (mask-bit i64) (pl str) (v0 i64) (pm i64)
+                           (vused (map i64 i64)) (acc (list (list i64)))) -> (list (list i64))
+    (cond
+      ((fx>= vid nv) acc)
+      ((fx= (fxand (get-or vused vid 0) mask-bit) 0) (collect-buf-rects (fx+ vid 1) nv b st mask-bit pl v0 pm vused acc))
+      (t (let ((v (voff v0 vid)))
+           (if (or (view-tensor-p pl v) (not (fx= (ad/u32 pl v) b)))
+             (collect-buf-rects (fx+ vid 1) nv b st mask-bit pl v0 pm vused acc)
+             (let ((off (ad/u64-at pl (fx+ v 8))) (rb (ad/u32 pl (fx+ v 20))) (rr (view-rows pl v pm)))
+               (collect-buf-rects (fx+ vid 1) nv b st mask-bit pl v0 pm vused
+                                  (append (split-view-rects off st rb (cdr rr)) acc))))))))
+
+  ;; Step one sweep band at cur-row over rects: returns (next-row . active-col-spans).
+  (def- sweep-band ((rs (list (list i64))) (cur i64) (next i64) (cols (list Span))) -> (pair i64 (list Span))
+    (if (null rs)
+      (cons next cols)
+      (let* ((r (car rs)) (r0 (at r 0)) (r1 (at r 1))
+             (n1 (if (and (fx> r0 cur) (fx< r0 next)) r0 next))
+             (active (and (fx<= r0 cur) (fx> r1 cur)))
+             (n2 (if (and active (fx< r1 n1)) r1 n1))
+             (c1 (if active (cons (make-span (at r 2) (at r 3) 0) cols) cols)))
+        (sweep-band (cdr rs) cur n2 c1))))
+
+  ;; Sweep row bands from cur-row to end-row checking column coverage on each band.
+  (def- sweep-rows ((rs (list (list i64))) (cur i64) (full-rows i64) (end-row i64) (st i64) (tail i64)) -> bool
+    (if (fx>= cur end-row)
+      t
+      (let* ((lim (if (fx< cur full-rows) full-rows end-row))
+             (band (sweep-band rs cur lim nil))
+             (need (if (fx< cur full-rows) st tail)))
+        (if (spans-cover-p (cdr band) need)
+          (sweep-rows rs (car band) full-rows end-row st tail)
+          nil))))
+
+  ;; Exact 2D sweep-line coverage of [0, target-end) by equal-stride views of buffer b matching mask-bit.
+  (def- check-strided-cover ((b i64) (st i64) (target-end i64) (mask-bit i64) (nv i64) (pl str) (v0 i64) (pm i64)
+                             (vused (map i64 i64))) -> bool
+    (cond
+      ((fx= target-end 0) t)
+      ((fx= st 0) nil)
+      (t (let* ((full-rows (fx/ target-end st)) (tail (fxmod target-end st))
+                (end-row (fx+ full-rows (if (fx> tail 0) 1 0)))
+                (rs (collect-buf-rects 0 nv b st mask-bit pl v0 pm vused nil)))
+           (sweep-rows rs 0 full-rows end-row st tail)))))
+
+  ;; Collect flat written spans on target-buf from vused bit 2 (when target-buf has no subrow strided writes).
+  (def- role-view-spans ((vid i64) (nv i64) (tbuf i64) (pl str) (v0 i64) (pm i64) (vused (map i64 i64)) (acc (list Span))) -> (list Span)
+    (cond
+      ((fx>= vid nv) acc)
+      ((fx= (fxand (get-or vused vid 0) 2) 0) (role-view-spans (fx+ vid 1) nv tbuf pl v0 pm vused acc))
+      (t (let ((v (voff v0 vid)))
+           (if (or (view-tensor-p pl v) (not (fx= (ad/u32 pl v) tbuf)))
+             (role-view-spans (fx+ vid 1) nv tbuf pl v0 pm vused acc)
+             (let ((off (ad/u64-at pl (fx+ v 8))) (st (ad/u32 pl (fx+ v 16))) (rb (ad/u32 pl (fx+ v 20))) (rr (view-rows pl v pm)))
+               (role-view-spans (fx+ vid 1) nv tbuf pl v0 pm vused
+                                (cons (make-span off (view-end-at off st rb (cdr rr)) 0) acc))))))))
+
+  ;; Check complete write of a view-written output role in one program (exact 2D coverage for strided writes).
+  (def- check-role-written ((role i64) (nv i64) (pl str) (v0 i64) (mp str) (pm i64) (st ProgSt) (nb i64)) -> bool
+    (let ((tb (find-role-buf (progst-bufs st) 0 nb role)))
+      (if (fx< tb 0)
+        nil
+        (let ((bsize (ad/u64-at mp (fx+ 16 (fx+ (fx* 32 tb) 16)))) (bs (pvec-ref (progst-bufs st) tb)))
+          (if (bufst-subrow bs)
+            (check-strided-cover tb (bufst-stride bs) bsize 2 nv pl v0 pm (progst-vused st))
+            (spans-cover-p (role-view-spans 0 nv tb pl v0 pm (progst-vused st) nil) bsize))))))
+
+  ;; Predicate 4: pairwise non-overlap of buffers whose live intervals intersect in this program.
+  (def- check-live-overlap ((a i64) (nb i64) (first i64) (last i64) (mp str) (bufs (pvec BufSt))) -> ac/Verdict
+    (if (fx>= a nb)
+      (ac/v-ok)
+      (let* ((ba (pvec-ref bufs a)) (a-live (or (not (fx= (bufst-role ba) 0)) (fx>= (bufst-first-op ba) 0)))
+             (aoff (ad/u64-at mp (fx+ 16 (fx+ (fx* 32 a) 8)))) (asz (ad/u64-at mp (fx+ 16 (fx+ (fx* 32 a) 16)))))
+        (if (or (not a-live) (fx= asz 0))
+          (check-live-overlap (fx+ a 1) nb first last mp bufs)
+          (let* ((af (if (not (fx= (bufst-role ba) 0)) first (bufst-first-op ba)))
+                 (al (if (not (fx= (bufst-role ba) 0)) last (bufst-last-op ba)))
+                 (v (check-live-inner (fx+ a 1) nb first last af al aoff asz mp bufs)))
+            (if (ac/v-ok-p v) (check-live-overlap (fx+ a 1) nb first last mp bufs) v))))))
+
+  ;; Inner loop over buffer b > a for check-live-overlap.
+  (def- check-live-inner ((b i64) (nb i64) (first i64) (last i64) (af i64) (al i64) (aoff i64) (asz i64) (mp str) (bufs (pvec BufSt))) -> ac/Verdict
+    (if (fx>= b nb)
+      (ac/v-ok)
+      (let* ((bb (pvec-ref bufs b)) (b-live (or (not (fx= (bufst-role bb) 0)) (fx>= (bufst-first-op bb) 0))))
+        (if (not b-live)
+          (check-live-inner (fx+ b 1) nb first last af al aoff asz mp bufs)
+          (let* ((bf (if (not (fx= (bufst-role bb) 0)) first (bufst-first-op bb)))
+                 (bl (if (not (fx= (bufst-role bb) 0)) last (bufst-last-op bb)))
+                 (boff (ad/u64-at mp (fx+ 16 (fx+ (fx* 32 b) 8)))) (bsz (ad/u64-at mp (fx+ 16 (fx+ (fx* 32 b) 16)))))
+            (if (and (fx<= af bl) (fx<= bf al) (not (fx= bsz 0)) (fx< aoff (fx+ boff bsz)) (fx< boff (fx+ aoff asz)))
+              (ac/v-bad 129 b)
+              (check-live-inner (fx+ b 1) nb first last af al aoff asz mp bufs)))))))
+
+  ;; Merge-sort spans by (tag=span-align, lo, hi).
+  (def- sort-spans-tag ((xs (list Span))) -> (list Span)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (split-spans xs nil nil)))
+        (merge-spans-tag (sort-spans-tag (car sp)) (sort-spans-tag (cdr sp))))))
+
+  ;; Merge two tag-sorted span lists.
+  (def- merge-spans-tag ((a (list Span)) (b (list Span))) -> (list Span)
+    (cond
+      ((null a) b)
+      ((null b) a)
+      ((let ((x (car a)) (y (car b)))
+         (or (fx< (span-align x) (span-align y))
+             (and (fx= (span-align x) (span-align y))
+                  (or (fx< (span-lo x) (span-lo y)) (and (fx= (span-lo x) (span-lo y)) (fx<= (span-hi x) (span-hi y)))))))
+       (cons (car a) (merge-spans-tag (cdr a) b)))
+      (t (cons (car b) (merge-spans-tag a (cdr b))))))
+
+  ;; First pass: verify stride == max-row for every non-persistent buffer referenced in this program.
+  (def- check-buf-strides ((b i64) (nb i64) (bufs (pvec BufSt))) -> ac/Verdict
+    (if (fx>= b nb)
+      (ac/v-ok)
+      (let ((bs (pvec-ref bufs b)))
+        (if (and (fx= (bufst-role bs) 0) (fx>= (bufst-first-op bs) 0) (not (fx= (bufst-stride bs) 0))
+                 (not (fx= (bufst-prog-end bs) 0)) (not (fx= (bufst-stride bs) (bufst-max-row bs))))
+          (ac/v-bad 132 b)
+          (check-buf-strides (fx+ b 1) nb bufs)))))
+
+  ;; Single O(nv) pass collecting canonical spans (tag = buf id) for non-subrow used non-persistent buffer views.
+  (def- collect-canon-spans ((vid i64) (nv i64) (prog i64) (pl str) (v0 i64) (pm i64) (st ProgSt) (acc (list Span))) -> (list Span)
+    (cond
+      ((fx>= vid nv) acc)
+      ((fx= (fxand (get-or (progst-vused st) vid 0) 1) 0)
+       (collect-canon-spans (fx+ vid 1) nv prog pl v0 pm st acc))
+      (t (let ((v (voff v0 vid)))
+           (if (view-tensor-p pl v)
+             (collect-canon-spans (fx+ vid 1) nv prog pl v0 pm st acc)
+             (let* ((b (ad/u32 pl v)) (bs (pvec-ref (progst-bufs st) b)))
+               (if (or (not (fx= (bufst-role bs) 0)) (fx< (bufst-first-op bs) 0) (fx= (bufst-stride bs) 0)
+                       (fx= (bufst-prog-end bs) 0) (bufst-subrow bs))
+                 (collect-canon-spans (fx+ vid 1) nv prog pl v0 pm st acc)
+                 (let ((off (ad/u64-at pl (fx+ v 8))) (st0 (ad/u32 pl (fx+ v 16))) (rb (ad/u32 pl (fx+ v 20))) (rr (view-rows pl v pm)))
+                   (collect-canon-spans (fx+ vid 1) nv prog pl v0 pm st
+                                        (cons (make-span off (if (fx= prog 1) (fx+ off rb) (view-end-at off st0 rb (cdr rr))) b) acc))))))))))
+
+  ;; Drop spans with tag < b.
+  (def- drop-below-tag ((xs (list Span)) (b i64)) -> (list Span)
+    (if (and (pairp xs) (fx< (span-align (car xs)) b)) (drop-below-tag (cdr xs) b) xs))
+
+  ;; Check contiguous coverage for tag == b starting from reach, returning (ok . remaining spans).
+  (def- check-tag-cover ((xs (list Span)) (b i64) (reach i64) (target i64)) -> (pair bool (list Span))
+    (cond
+      ((or (null xs) (not (fx= (span-align (car xs)) b))) (cons (fx>= reach target) xs))
+      ((fx> (span-lo (car xs)) reach) (cons nil xs))
+      (t (check-tag-cover (cdr xs) b (max2 reach (span-hi (car xs))) target))))
+
+  ;; Walk non-subrow buffers b .. nb - 1 against tag-sorted canonical spans in one pass.
+  (def- verify-canon-bufs ((b i64) (nb i64) (prog i64) (bufs (pvec BufSt)) (xs (list Span))) -> ac/Verdict
+    (if (fx>= b nb)
+      (ac/v-ok)
+      (let ((bs (pvec-ref bufs b)))
+        (if (or (not (fx= (bufst-role bs) 0)) (fx< (bufst-first-op bs) 0) (fx= (bufst-stride bs) 0)
+                (fx= (bufst-prog-end bs) 0) (bufst-subrow bs))
+          (verify-canon-bufs (fx+ b 1) nb prog bufs xs)
+          (let* ((xs1 (drop-below-tag xs b))
+                 (target (if (fx= prog 1) (bufst-stride bs) (bufst-prog-end bs)))
+                 (r (check-tag-cover xs1 b 0 target)))
+            (if (car r) (verify-canon-bufs (fx+ b 1) nb prog bufs (cdr r)) (ac/v-bad 132 b)))))))
+
+  ;; Check exact 2D sweep-line coverage for non-STEP buffers with sub-row strided views.
+  (def- verify-subrow-bufs ((b i64) (nb i64) (nv i64) (pl str) (v0 i64) (pm i64) (st ProgSt)) -> ac/Verdict
+    (if (fx>= b nb)
+      (ac/v-ok)
+      (let ((bs (pvec-ref (progst-bufs st) b)))
+        (if (and (fx= (bufst-role bs) 0) (fx>= (bufst-first-op bs) 0) (bufst-subrow bs))
+          (if (check-strided-cover b (bufst-stride bs) (bufst-prog-end bs) 1 nv pl v0 pm (progst-vused st))
+            (verify-subrow-bufs (fx+ b 1) nb nv pl v0 pm st)
+            (ac/v-bad 132 b))
+          (verify-subrow-bufs (fx+ b 1) nb nv pl v0 pm st)))))
+
+  ;; One-pass O(nv log nv) canonical-views check for all non-persistent buffers in current program.
+  (def- check-canonical-prog ((nb i64) (nv i64) (prog i64) (pl str) (v0 i64) (pm i64) (st ProgSt)) -> ac/Verdict
+    (let ((sv (check-buf-strides 0 nb (progst-bufs st))))
+      (if (not (ac/v-ok-p sv))
+        sv
+        (let* ((spans (sort-spans-tag (collect-canon-spans 0 nv prog pl v0 pm st nil)))
+               (v1 (verify-canon-bufs 0 nb prog (progst-bufs st) spans)))
+          (if (ac/v-ok-p v1) (verify-subrow-bufs 0 nb nv pl v0 pm st) v1)))))
+
+  ;; Reset per-program fields of every buffer entry, keeping global_max_end, used_ever and role.
+  (def- reset-prog-bufs ((b i64) (nb i64) (bufs (pvec BufSt))) -> (pvec BufSt)
+    (if (fx>= b nb)
+      bufs
+      (let ((bs (pvec-ref bufs b)))
+        (reset-prog-bufs (fx+ b 1) nb
+                         (pvec-set bufs b (make-bufst -1 -1 0 0 0 0 (bufst-glob-end bs) nil 0 (bufst-used bs) (bufst-role bs) nil))))))
+
+  ;; Validate one program descriptor; returns (verdict . updated bufs).
+  (def- check-one-program ((prog i64) (first i64) (count i64) (pl str) (o0 i64) (v0 i64) (nv i64) (mp str) (ts str) (p str)
+                           (per i64) (bufs (pvec BufSt)) (nb i64)) -> (pair ac/Verdict (pvec BufSt))
+    (let* ((kind (ad/meta32 p 0)) (layers (ad/meta32 p 36)) (pm (if (fx= prog 1) (ad/meta32 p 72) 1))
+           (st0 (make-progst (reset-prog-bufs 0 nb bufs) (map) (map) (map) (map) nil nil))
+           (r (walk-prog-ops first (fx+ first count) prog pl o0 v0 mp ts p per st0)))
+      (if (not (ac/v-ok-p (car r)))
+        (cons (car r) bufs)
+        (let* ((st (cdr r))
+               (cv (cond
+                     ((fx= prog 1)
+                      (let ((lv (check-step-layers 0 layers st)))
+                        (cond
+                          ((not (ac/v-ok-p lv)) lv)
+                          ((not (progst-logits-s st)) (ac/v-bad 125 4))
+                          ((and (fx= kind 2) (not (progst-rules-s st))) (ac/v-bad 125 13))
+                          (t (ac/v-ok)))))
+                     ((fx= prog 2) (check-ckv-layers 0 layers st))
+                     ((fx= prog 4)
+                      (if (check-role-written 5 nv pl v0 mp pm st nb) (ac/v-ok) (ac/v-bad 125 5)))
+                     ((fx= prog 3)
+                      (cond
+                        ((not (check-role-written 6 nv pl v0 mp pm st nb)) (ac/v-bad 125 6))
+                        ((not (check-role-written 10 nv pl v0 mp pm st nb)) (ac/v-bad 125 10))
+                        (t (ac/v-ok))))
+                     (t (ac/v-ok)))))
+          (if (not (ac/v-ok-p cv))
+            (cons cv (progst-bufs st))
+            (let ((ov (check-live-overlap 0 nb first (fx- (fx+ first count) 1) mp (progst-bufs st))))
+              (if (not (ac/v-ok-p ov))
+                (cons ov (progst-bufs st))
+                (cons (check-canonical-prog nb nv prog pl v0 pm st) (progst-bufs st)))))))))
+
+  ;; Walk program descriptors pg .. np - 1.
+  (def- walk-programs ((pg i64) (np i64) (pl str) (o0 i64) (v0 i64) (nv i64) (mp str) (ts str) (p str) (per i64)
+                       (bufs (pvec BufSt)) (nb i64)) -> (pair ac/Verdict (pvec BufSt))
+    (if (fx>= pg np)
+      (cons (ac/v-ok) bufs)
+      (let* ((e (fx+ 16 (fx* 16 pg)))
+             (r (check-one-program (ad/u32 pl e) (ad/u32 pl (fx+ e 4)) (ad/u32 pl (fx+ e 8))
+                                   pl o0 v0 nv mp ts p per bufs nb)))
+        (if (ac/v-ok-p (car r)) (walk-programs (fx+ pg 1) np pl o0 v0 nv mp ts p per (cdr r) nb) r))))
+
+  ;; Build initial buffer-state vector of length nb with role bindings populated from MEMPLAN.
+  (def- init-bufs ((i i64) (nb i64) (acc (pvec BufSt))) -> (pvec BufSt)
+    (if (fx>= i nb) acc (init-bufs (fx+ i 1) nb (pvec-push acc (make-bufst -1 -1 0 0 0 0 0 nil 0 nil 0 nil)))))
+
+  ;; Populate role ids on buffer entries from role table j .. nr - 1.
+  (def- bind-roles ((j i64) (nr i64) (nb i64) (mp str) (bufs (pvec BufSt))) -> (pvec BufSt)
+    (if (fx>= j nr)
+      bufs
+      (let* ((r (fx+ 16 (fx+ (fx* 32 nb) (fx* 8 j)))) (role (ad/u16 mp r)) (b (ad/u32 mp (fx+ r 4)))
+             (bs (pvec-ref bufs b)))
+        (bind-roles (fx+ j 1) nr nb mp
+                    (pvec-set bufs b (make-bufst -1 -1 0 0 0 0 0 nil 0 nil role nil))))))
+
+  ;; Tight buffers and static region check (Section 7.3 step 6).
+  (def- check-tight-memplan ((b i64) (nb i64) (mp str) (bufs (pvec BufSt)) (max-end i64) (spans (list Span))) -> ac/Verdict
+    (if (fx>= b nb)
+      (let ((region (ad/u64-at mp 0)))
+        (cond
+          ((not (fx= region max-end)) (ac/v-bad 132 nb))
+          ((null spans) (ac/v-ok))
+          (t (check-region-gaps (sort-spans spans) 0 nb))))
+      (let* ((be (fx+ 16 (fx* 32 b))) (off (ad/u64-at mp (fx+ be 8))) (sz (ad/u64-at mp (fx+ be 16)))
+             (al (fxshl 1 (ad/u32 mp (fx+ be 24)))) (bs (pvec-ref bufs b)))
+        (if (and (fx= (bufst-role bs) 0)
+                 (or (not (bufst-used bs)) (not (fx= sz (ad/align-up (bufst-glob-end bs) al)))))
+          (ac/v-bad 132 b)
+          (check-tight-memplan (fx+ b 1) nb mp bufs (max2 max-end (ad/align-up (fx+ off sz) al))
+                               (if (fx> sz 0) (cons (make-span off (fx+ off sz) al) spans) spans))))))
+
+  ;; Check that every gap in sorted buffer spans is shorter than the max alignment of buffers starting at gap end.
+  (def- check-region-gaps ((xs (list Span)) (reach i64) (nb i64)) -> ac/Verdict
+    (if (null xs)
+      (ac/v-ok)
+      (let ((x (car xs)))
+        (if (and (fx> (span-lo x) reach) (fx>= (fx- (span-lo x) reach) (max-align-at xs (span-lo x) 0)))
+          (ac/v-bad 132 nb)
+          (check-region-gaps (cdr xs) (max2 reach (span-hi x)) nb)))))
+
+  ;; Largest alignment among spans in sorted list xs starting at lo.
+  (def- max-align-at ((xs (list Span)) (lo i64) (acc i64)) -> i64
+    (if (or (null xs) (not (fx= (span-lo (car xs)) lo)))
+      acc
+      (max-align-at (cdr xs) lo (max2 acc (span-align (car xs))))))
+
+  ;; Full op-signature, predicate 3 to 7 and Section 7.3 step 6 validation after predicates 1 and 2 pass.
+  (def check-plan-ops ((p str) (ts str) (pl str) (mp str)) -> ac/Verdict
+    (let ((rv (check-regions p)))
+      (if (not (ac/v-ok-p rv))
+        rv
+        (let* ((np (ad/u32 pl 0)) (nv (ad/u32 pl 8)) (nb (ad/u16 mp 8)) (nr (ad/u16 mp 10))
+               (v0 (fx+ 16 (fx* 16 np))) (o0 (fx+ v0 (fx* 32 nv))) (per (per-thread-scratch p))
+               (bufs0 (bind-roles 0 nr nb mp (init-bufs 0 nb (pvec-empty))))
+               (pr (walk-programs 0 np pl o0 v0 nv mp ts p per bufs0 nb)))
+          (if (not (ac/v-ok-p (car pr))) (car pr) (check-tight-memplan 0 nb mp (cdr pr) 0 nil)))))))

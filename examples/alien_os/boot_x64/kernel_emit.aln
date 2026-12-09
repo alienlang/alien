@@ -308,15 +308,28 @@
           (set! i (+ i 1))))
       (return 1))))
 
-;; Builds assembler aliases into the exact verified machine-code blob.
-(def xa-boot-asm-symbols (names labels base size acc)
+;; Builds assembler aliases into the exact verified machine-code blob under base symbol `sym`.
+(def xa-boot-asm-symbols-at (names sym labels base size acc)
   (if (null names) acc
     (let* ((name (car names))
            (addr (xa-lbl-get-val name labels)))
       (if (or (null addr) (< addr base) (>= addr (+ base size)))
         (error (cat "Missing or misplaced boot leaf: " name))
-        (xa-boot-asm-symbols (cdr names) labels base size
-          (cat acc ".globl " name "\n.set " name ", boot_leaves+" (str (- addr base)) "\n"))))))
+        (xa-boot-asm-symbols-at (cdr names) sym labels base size
+          (cat acc ".globl " name "\n.set " name ", " sym "+" (str (- addr base)) "\n"))))))
+
+;; Builds assembler aliases into the exact verified machine-code blob.
+(def xa-boot-asm-symbols (names labels base size acc)
+  (xa-boot-asm-symbols-at names "boot_leaves" labels base size acc))
+
+;; `name offset` lines (in-blob offsets, emission order) of every compiled function, so the build's MIR gate can
+;; bind each exported `.set` alias to the start of the verified function of the same name.
+(def xa-boot-leaf-map (funcs labels base acc)
+  (if (null funcs) acc
+    (let* ((name (xa-air-fn-name (car funcs)))
+           (addr (xa-lbl-get-val name labels)))
+      (if (or (null addr) (< addr base)) (error (cat "Missing or misplaced boot leaf in map: " name))
+        (xa-boot-leaf-map (cdr funcs) labels base (cat acc name " " (str (- addr base)) "\n"))))))
 
 ;; Collects all intra-module leaf names into a lookup set for x86-64 MIR dump namespace tagging.
 (def xa-boot-mir-defs (routines m)
@@ -395,6 +408,7 @@
     (if (not (or (equal base 4194480) (equal base 4194496))) (error "Unexpected x86-64 text base"))
     (if (not (null (xa-cmod-xcmdata cmod-out))) (error "Boot leaf needs a separate constant pool"))
     (xa-write-elf-raw raw (cons (nth 1 core) (car core)))
+    (write-file (cat raw ".map") (xa-boot-leaf-map (xa-air-mod-funcs lmod) tbl base ""))
     (write-file mir-x64
       (xa-cat3 "(xa-air-mir-dump \"x64-alien-s\" nil nil\n"
         (xa-boot-mir-x64-loop (xa-air-mod-funcs lmod) fn-irs (xa-boot-mir-defs routines (map)) (cons "(\n" nil))
@@ -406,6 +420,62 @@
              ".section " section ",\"ax\",@progbits\nboot_leaves:\n"
              ".incbin \"" name "\"," (str (- base 4194304)) "," (str size) "\n"
              ".section .note.GNU-stack,\"\",@progbits\n")))))
+
+;; Privileged D4a x86-64 ISA leaves replacing raw inline-asm port I/O, RDTSC, and MSR helpers in guest.c
+;; and user_domain.c.
+(def xa-boot-isa-src ()
+  '((def boot_in8 ((port i64)) -> i64
+      (return (x64-in8 port)))
+    (def boot_out8 ((port i64) (val i64)) -> i64
+      (x64-out8! port val)
+      (return 0))
+    (def boot_out16 ((port i64) (val i64)) -> i64
+      (x64-out16! port val)
+      (return 0))
+    (def boot_out32 ((port i64) (val i64)) -> i64
+      (x64-out32! port val)
+      (return 0))
+    (def boot_rdtsc () -> i64
+      (fence-acq)
+      (return (x64-rdtsc)))
+    (def boot_rdmsr ((msr i64)) -> i64
+      (return (x64-rdmsr msr)))
+    (def boot_wrmsr ((msr i64) (val i64)) -> i64
+      (x64-wrmsr! msr val)
+      (return 0))))
+
+;; Lowers, AIR-verifies (privileged), optimizes, and emits the 7 D4a x86-64 ISA leaves into a separate blob,
+;; assembler wrapper, leaf map, and x86-64 MIR dump. Returns "ok".
+(def xa-boot-emit-isa (raw wrapper mir-x64) !fs-rw
+  (let* ((routines (xa-air-rt-s-expand-mod (xa-boot-isa-src)))
+         (m (xa-os-s-lower-and-verify routines "x86-64"))
+         (opt (xa-air-opt-l-mod m))
+         (lmod (if (xa-air-err-p opt) (error (cdr opt)) (cdr opt)))
+         (labels (xa-os-s-build-labels routines (map)))
+         (comp (xa-boot-compile-x64-loop (xa-air-mod-funcs lmod) labels (xa-cmod-new) nil))
+         (fn-irs (nth 0 comp))
+         (cmod-out (nth 1 comp))
+         (ir (xa-os-s-flatten fn-irs nil))
+         (trap (list (list 0 "rt_prim_oob") (list 48 (cat (bytes-byte 15) (bytes-byte 11)))))
+         (core (xa-emit-elf-core (append '((0 "_start")) ir trap) nil 0))
+         (tbl (nth 4 core))
+         (base (xa-lbl-get-val "_start" tbl))
+         (size (nth 2 core))
+         (exports '("boot_in8" "boot_out8" "boot_out16" "boot_out32" "boot_rdtsc" "boot_rdmsr" "boot_wrmsr")))
+    (if (not (or (equal base 4194480) (equal base 4194496))) (error "Unexpected x86-64 ISA text base"))
+    (if (not (null (xa-cmod-xcmdata cmod-out))) (error "Boot ISA leaf needs a separate constant pool"))
+    (xa-write-elf-raw raw (cons (nth 1 core) (car core)))
+    (write-file (cat raw ".map") (xa-boot-leaf-map (xa-air-mod-funcs lmod) tbl base ""))
+    (write-file mir-x64
+      (xa-cat3 "(xa-air-mir-dump \"x64-alien-s\" nil nil\n"
+        (xa-boot-mir-x64-loop (xa-air-mod-funcs lmod) fn-irs (xa-boot-mir-defs routines (map)) (cons "(\n" nil))
+        ")\n"))
+    (write-file wrapper
+      (xa-boot-asm-symbols-at exports "boot_isa" tbl base size
+        (cat ".section .alien.isa,\"ax\",@progbits\n.balign 16\nboot_isa:\n"
+             ".incbin \"boot-isa.elf\"," (str (- base 4194304)) "," (str size) "\n"
+             ".section .note.GNU-stack,\"\",@progbits\n")))
+    "ok"))
 
 ;; Keep trusted Layer-0/MMIO leaves separate from position-independent user instructions.
 (def xa-boot-emit (raw wrapper mir-kx mir-ka user-raw user-wrapper mir-ux mir-ua) !fs-rw

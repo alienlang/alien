@@ -576,13 +576,17 @@ function acr_quic_cc__peerRetireBelow(xs, rhi, kept, rseqs) {
 
 /**
  * Record a validated peer NEW_CONNECTION_ID(seq, ret, cid, tok), enforcing retire_prior_to and 8-entry cap.
+ * Sequence numbers already below the prior retire_prior_to watermark are ignored (no duplicate retires).
  * Returns (updated-cs . (active-dcid . retire-seqs-to-send)).
  */
 /** @param {AcrQuicCc__QCids} cs @param {string} curDcid @param {bigint} seq @param {bigint} ret @param {string} cid @param {string} tok @returns {[AcrQuicCc__QCids, [string, readonly bigint[]]]} */
 function acr_quic_cc__cidsOnPeerNew(cs, curDcid, seq, ret, cid, tok) {
-  const rhi = w.imax(acr_quic_cc__qcidsRetireHi(cs), ret);
+  const oldRhi = acr_quic_cc__qcidsRetireHi(cs);
+  const rhi = w.imax(oldRhi, ret);
   const aseq = acr_quic_cc__qcidsActiveSeq(cs);
-  if ((seq < rhi)) {
+  if ((seq < oldRhi)) {
+    return cons(cs, cons(curDcid, null));
+  } else if ((seq < rhi)) {
     return cons(cs, cons(curDcid, ((seq === aseq) ? null : [seq])));
   } else {
     const pr = acr_quic_cc__peerRetireBelow(acr_quic_cc__qcidsPeer(cs), rhi, null, null);

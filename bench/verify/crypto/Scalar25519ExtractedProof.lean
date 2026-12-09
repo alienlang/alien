@@ -35,6 +35,7 @@ import Ed25519Proofs
 
 namespace Scalar25519ExtractedProof
 
+open AlienPrelude
 open Scalar25519Extracted
 open Ed25519Proofs (R L value unsignedL addLimbs borrow digits scalarLtL ed_scalar_lt_l_ct scalarStep)
 

@@ -714,7 +714,7 @@
     {
       "name": "valid_share_all_fields",
       "service": "native.share",
-      "body": "{\"title\":\"AlienPic\",\"text\":\"Europa\",\"url\":\"https://yariv.github.io/alien/alienpic/\"}",
+      "body": "{\"title\":\"AlienPic\",\"text\":\"Europa\",\"url\":\"https://alienlang.github.io/alien/alienpic/\"}",
       "expect_status": 0
     },
     {
@@ -762,7 +762,7 @@
   ],
   "https_url_vectors": [
     {
-      "url": "https://yariv.github.io/alien/alienpic/",
+      "url": "https://alienlang.github.io/alien/alienpic/",
       "accept": true
     },
     {

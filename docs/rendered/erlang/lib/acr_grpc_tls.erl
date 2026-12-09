@@ -1,10 +1,10 @@
-% [Alien pure view (erlang) | 32 fns, 3 structs | 21 effectful]
+% [Alien pure view (erlang) | 34 fns, 3 structs | 21 effectful]
 % effects: spawn=2
 -module(acr_grpc_tls).
 -export([grpc_send/2, tls_until/1, tls_left/1, tls_dir_live/1, tls_dir_next/1, tls_dir_rotate/1, tls_record_write/5, tls_write_update/4, tls_record_read/4, tls_ticket_ok/1, tr_watch/1, tr_read/2, tr_write_all/3, tr_close/1, tls_split/1]).
 
-%% A single TLS application direction; each actor owns only its own record keys and sequence.
--record(grpctlsdir, {secret, key, iv, seq_hi, seq_lo}).
+%% A single TLS application direction; each actor owns its non-moving SecretSlots (zero GC key copies) and sequence.
+-record(grpctlsdir, {secret, key, iv, seq_hi, seq_lo, cipher, key_slot, sec_slot}).
 
 %% A bounded in-progress post-handshake message, with fragments held newest first.
 -record(grpctlspost, {parts, have, need}).
@@ -23,7 +23,7 @@ grpc_send(To, Msg) ->
     true end),
     ((is_tuple(R) andalso element(1, R) =:= al_vec) andalso (al_at(R, 0) =:= ok)).
 
-make_grpctlsdir(Secret, Key, Iv, SeqHi, SeqLo) -> #grpctlsdir{secret = Secret, key = Key, iv = Iv, seq_hi = SeqHi, seq_lo = SeqLo}.
+make_grpctlsdir(Secret, Key, Iv, SeqHi, SeqLo, Cipher, KeySlot, SecSlot) -> #grpctlsdir{secret = Secret, key = Key, iv = Iv, seq_hi = SeqHi, seq_lo = SeqLo, cipher = Cipher, key_slot = KeySlot, sec_slot = SecSlot}.
 grpctlsdir_p(X) -> is_record(X, grpctlsdir).
 grpctlsdir_secret(#grpctlsdir{secret = Val}) -> Val.
 grpctlsdir_with_secret(Rec, Val) -> Rec#grpctlsdir{secret = Val}.
@@ -35,6 +35,12 @@ grpctlsdir_seq_hi(#grpctlsdir{seq_hi = Val}) -> Val.
 grpctlsdir_with_seq_hi(Rec, Val) -> Rec#grpctlsdir{seq_hi = Val}.
 grpctlsdir_seq_lo(#grpctlsdir{seq_lo = Val}) -> Val.
 grpctlsdir_with_seq_lo(Rec, Val) -> Rec#grpctlsdir{seq_lo = Val}.
+grpctlsdir_cipher(#grpctlsdir{cipher = Val}) -> Val.
+grpctlsdir_with_cipher(Rec, Val) -> Rec#grpctlsdir{cipher = Val}.
+grpctlsdir_key_slot(#grpctlsdir{key_slot = Val}) -> Val.
+grpctlsdir_with_key_slot(Rec, Val) -> Rec#grpctlsdir{key_slot = Val}.
+grpctlsdir_sec_slot(#grpctlsdir{sec_slot = Val}) -> Val.
+grpctlsdir_with_sec_slot(Rec, Val) -> Rec#grpctlsdir{sec_slot = Val}.
 
 %% Create an I/O deadline once, not once per record or TCP wait.
 % !caps: !io
@@ -67,11 +73,26 @@ tls_dir_count_ge(D, N) ->
     ((grpctlsdir_seq_hi(D) > Hi) orelse
         ((grpctlsdir_seq_hi(D) =:= Hi) andalso (grpctlsdir_seq_lo(D) >= (N band 4294967295)))).
 
+%% Effective key-length tag of a direction for RFC 8446 5.5 record budgets.
+% local
+% -spec tls_dir_klen(grpctlsdir()) -> integer().
+tls_dir_klen(D) ->
+    case (grpctlsdir_key_slot(D) > 0) of
+        true -> acr_tls_pqc:tls_slot_klen_tag(grpctlsdir_cipher(D));
+        false -> al_len(grpctlsdir_key(D))
+    end.
+
+%% Wipe a direction's SecretSlots deterministically on actor exit/teardown.
+% local
+% -spec tls_dir_wipe_bang(grpctlsdir()) -> boolean().
+tls_dir_wipe_bang(D) ->
+    acr_tls_pqc:tls_slot_wipe_all_bang(grpctlsdir_key_slot(D), grpctlsdir_sec_slot(D), 0, 0).
+
 %% The next record of a sending direction must be a KeyUpdate (RFC 8446 5.5 budget of tls/acr-tls-record-limit).
 % local
 % -spec tls_dir_tx_full(grpctlsdir()) -> boolean().
 tls_dir_tx_full(D) ->
-    tls_dir_count_ge(D, al_wrap((acr_tls:acr_tls_record_limit(al_len(grpctlsdir_key(D)), nil) - 1))).
+    tls_dir_count_ge(D, al_wrap((acr_tls:acr_tls_record_limit(tls_dir_klen(D), nil) - 1))).
 
 %% Advance after exactly one successfully authenticated or transmitted record.
 % -spec tls_dir_next(grpctlsdir()) -> grpctlsdir().
@@ -82,25 +103,35 @@ tls_dir_next(D) ->
         false -> grpctlsdir_with_seq_lo(D, Lo)
     end.
 
-%% KeyUpdate installs the next traffic secret (under the suite hash of the direction's key) and restarts this
-%% direction at sequence zero.
+%% KeyUpdate installs the next traffic secret directly SecretSlot -> SecretSlot (wiping old slots) and restarts at seq 0.
 % -spec tls_dir_rotate(grpctlsdir()) -> grpctlsdir().
 tls_dir_rotate(D) ->
-    Nx = acr_tls_pqc:tls_next_traffic(grpctlsdir_secret(D), grpctlsdir_key(D)),
-    make_grpctlsdir(al_at(Nx, 0), al_at(Nx, 1), al_at(Nx, 2), 0, 0).
+    case (grpctlsdir_sec_slot(D) > 0) of
+        true ->
+            Nx = acr_tls_pqc:tls_slot_next_traffic(
+                grpctlsdir_cipher(D),
+                grpctlsdir_sec_slot(D),
+                grpctlsdir_key_slot(D)
+            ),
+            make_grpctlsdir("", "", al_at(Nx, 2), 0, 0, grpctlsdir_cipher(D), al_at(Nx, 1), al_at(Nx, 0));
+        false ->
+            Nx_1 = acr_tls_pqc:tls_next_traffic(grpctlsdir_secret(D), grpctlsdir_key(D)),
+            make_grpctlsdir(al_at(Nx_1, 0), al_at(Nx_1, 1), al_at(Nx_1, 2), 0, 0, grpctlsdir_cipher(D), 0, 0)
+    end.
 
-%% XOR the TLS static IV and padded sequence number, both exactly twelve bytes.
+%% XOR the TLS static IV and padded sequence number into sb without secret-indexed table lookups.
 % local
-% -spec tls_nonce_xor(string(), string(), integer(), list(string())) -> string().
-tls_nonce_xor(Iv, Seq, I, Acc) ->
-    case (I < 0) of
-        true -> bytes_concat(Acc);
+% !unique: Sb: !strbuf
+% -spec tls_nonce_xor(string(), string(), integer(), strbuf()) -> string().
+tls_nonce_xor(Iv, Seq, I, Sb) ->
+    case (I >= 12) of
+        true -> strbuf_to_str(Sb);
         false ->
             tls_nonce_xor(
                 Iv,
                 Seq,
-                al_wrap((I - 1)),
-                al_cons(bytes_byte((al_at(Iv, I) bxor al_at(Seq, I))), Acc)
+                al_wrap((I + 1)),
+                strbuf_push_byte_bang(Sb, (al_at(Iv, I) bxor al_at(Seq, I)))
             )
     end.
 
@@ -111,23 +142,26 @@ tls_dir_nonce(D) ->
     tls_nonce_xor(
         grpctlsdir_iv(D),
         (acr_grpc_codec:u32_be(0) ++ acr_grpc_codec:u32_be(grpctlsdir_seq_hi(D)) ++ acr_grpc_codec:u32_be(grpctlsdir_seq_lo(D))),
-        11,
-        nil
+        0,
+        strbuf_new(12)
     ).
 
-%% Encrypt one TLSInnerPlaintext using the negotiated cipher's key and the exact outer header as AAD.
+%% Encrypt one TLSInnerPlaintext using the negotiated cipher's SecretSlot (or legacy key) and outer header as AAD.
 % !caps: !io
 % -spec tls_record_write(integer(), grpctlsdir(), integer(), string(), integer()) -> boolean().
 tls_record_write(Fd, D, Typ, Body, Until) ->
     case ((not al_truthy(tls_dir_live(D))) orelse
-        al_truthy(tls_dir_count_ge(D, acr_tls:acr_tls_record_limit(al_len(grpctlsdir_key(D)), nil)))) of
+        al_truthy(tls_dir_count_ge(D, acr_tls:acr_tls_record_limit(tls_dir_klen(D), nil)))) of
         true -> nil;
         false ->
-            Key = grpctlsdir_key(D),
             Nonce = tls_dir_nonce(D),
             Header = (bytes_byte(23) ++ acr_grpc_codec:u16_be(771) ++ acr_grpc_codec:u16_be(al_wrap((al_len(Body) + 17)))),
             Inner = (Body ++ bytes_byte(Typ)),
-            Wire = (Header ++ acr_tls_pqc:tls_record_seal(Key, Nonce, Header, Inner)),
+            Ct = case (grpctlsdir_key_slot(D) > 0) of
+                true -> acr_tls_pqc:tls_slot_seal(grpctlsdir_cipher(D), grpctlsdir_key_slot(D), Nonce, Header, Inner);
+                false -> acr_tls_pqc:tls_record_seal(grpctlsdir_key(D), Nonce, Header, Inner)
+            end,
+            Wire = (Header ++ Ct),
             Left = tls_left(Until),
             ((not (Left =:= 0)) andalso (acr_net:acr_tcp_write_opt(Fd, Wire, Left) =:= al_len(Wire)))
     end.
@@ -214,7 +248,7 @@ tls_inner(S, I) ->
 % -spec tls_record_read(integer(), grpctlsdir(), string(), integer()) -> {{integer(), string()}, string()} | nil.
 tls_record_read(Fd, D, Raw, Until) ->
     Buf = case (al_truthy(tls_dir_live(D)) andalso
-        (not al_truthy(tls_dir_count_ge(D, acr_tls:acr_tls_record_limit(al_len(grpctlsdir_key(D)), true))))) of
+        (not al_truthy(tls_dir_count_ge(D, acr_tls:acr_tls_record_limit(tls_dir_klen(D), true))))) of
         true -> tls_fill(Fd, Raw, 5, Until);
         false -> nil
     end,
@@ -233,9 +267,11 @@ tls_record_read(Fd, D, Raw, Until) ->
                 false ->
                     Header = al_sub(All, 0, 5),
                     Wire = al_sub(All, 5, al_wrap((5 + N))),
-                    Key = grpctlsdir_key(D),
                     Nonce = tls_dir_nonce(D),
-                    Inner = acr_tls_pqc:tls_record_open(Key, Nonce, Header, Wire),
+                    Inner = case (grpctlsdir_key_slot(D) > 0) of
+                        true -> acr_tls_pqc:tls_slot_open(grpctlsdir_cipher(D), grpctlsdir_key_slot(D), Nonce, Header, Wire);
+                        false -> acr_tls_pqc:tls_record_open(grpctlsdir_key(D), Nonce, Header, Wire)
+                    end,
                     Rec = case (Inner =:= nil orelse Inner =:= []) of
                         true -> nil;
                         false -> tls_inner(Inner, al_wrap((al_len(Inner) - 1)))
@@ -397,16 +433,21 @@ tr_close(Tr) ->
 tls_write_owed(Fd, D, Until) ->
     receive
         {grpctlspeerupdated} -> Next = tls_write_update(Fd, D, nil, Until),
-        case (Next =:= nil orelse Next =:= []) of
+        Res = case (Next =:= nil orelse Next =:= []) of
             true -> nil;
             false -> tls_write_owed(Fd, Next, Until)
-        end
+        end,
+        case ((not (Next =:= nil orelse Next =:= [])) andalso (Res =:= nil orelse Res =:= [])) of
+            true -> tls_dir_wipe_bang(Next);
+            false -> nil
+        end,
+        Res
     after 0 ->
         D
     end.
 
 %% Chunk a transport write into TLS records, sharing the same deadline throughout, and rotate with an unrequested
-%% KeyUpdate before a key reaches its record budget.
+%% KeyUpdate before a key reaches its record budget; wipe any rotated slots before returning nil on failure.
 % local
 % !caps: (!io !actors)
 % -spec tls_write_data(integer(), grpctlsdir(), string(), integer(), integer()) -> grpctlsdir() | nil.
@@ -418,12 +459,31 @@ tls_write_data(Fd, D, Data, Off, Until) ->
             Owed = tls_write_owed(Fd, D, Until),
             Ready = case ((Owed =:= nil orelse Owed =:= []) orelse (not al_truthy(tls_dir_tx_full(Owed)))) of
                 true -> Owed;
-                false -> tls_write_update(Fd, Owed, nil, Until)
+                false ->
+                    R = tls_write_update(Fd, Owed, nil, Until),
+                    case (R =:= nil orelse R =:= []) of
+                        true ->
+                            tls_dir_wipe_bang(Owed),
+                            nil;
+                        false -> R
+                    end
             end,
-            case ((not (Ready =:= nil orelse Ready =:= [])) andalso
-                al_truthy(tls_record_write(Fd, Ready, 23, al_sub(Data, Off, End), Until))) of
-                true -> tls_write_data(Fd, tls_dir_next(Ready), Data, End, Until);
-                false -> nil
+            case (Ready =:= nil orelse Ready =:= []) of
+                true -> nil;
+                false ->
+                    case (not al_truthy(tls_record_write(Fd, Ready, 23, al_sub(Data, Off, End), Until))) of
+                        true ->
+                            tls_dir_wipe_bang(Ready),
+                            nil;
+                        false ->
+                            Res = tls_write_data(Fd, tls_dir_next(Ready), Data, End, Until),
+                            case (Res =:= nil orelse Res =:= []) of
+                                true ->
+                                    tls_dir_wipe_bang(Ready),
+                                    nil;
+                                false -> Res
+                            end
+                    end
             end
     end.
 
@@ -438,6 +498,10 @@ tls_writer_loop(Fd, D, Closed) ->
         _ -> Next = case (D =:= nil orelse D =:= []) of
             true -> nil;
             false -> tls_write_data(Fd, D, data, 0, tls_until(ms))
+        end,
+        _W = case ((not (D =:= nil orelse D =:= [])) andalso (Next =:= nil orelse Next =:= [])) of
+            true -> tls_dir_wipe_bang(D);
+            false -> nil
         end,
         Done = case ((D =:= nil orelse D =:= []) orelse (not (Next =:= nil orelse Next =:= []))) of
             true -> Closed;
@@ -457,7 +521,9 @@ tls_writer_loop(Fd, D, Closed) ->
             false ->
                 case (Next =:= nil orelse Next =:= []) of
                     true -> nil;
-                    false -> acr_net:acr_tcp_close(Fd)
+                    false ->
+                        tls_dir_wipe_bang(Next),
+                        acr_net:acr_tcp_close(Fd)
                 end,
                 'reply-failed'
         end;
@@ -469,6 +535,7 @@ tls_writer_loop(Fd, D, Closed) ->
             true -> Closed;
             false ->
                 tls_record_write(Fd, D, 21, acr_grpc_codec:u16_be(256), tls_until(500)),
+                tls_dir_wipe_bang(D),
                 acr_net:acr_tcp_close(Fd)
         end,
         grpc_send(reply, acr_h2:h2trcloseres(Me, Done_1)),
@@ -488,6 +555,10 @@ tls_writer_update(Fd, D, Closed, Request) ->
         true -> tls_writer_loop(Fd, nil, Closed);
         false ->
             Next = tls_write_update(Fd, D, Request, tls_until(1500)),
+            case (Next =:= nil orelse Next =:= []) of
+                true -> tls_dir_wipe_bang(D);
+                false -> nil
+            end,
             tls_writer_loop(
                 Fd,
                 Next,
@@ -566,7 +637,14 @@ tls_read_data(Fd, D, Raw, Client, Writer, Until, P, Budget) ->
                 true -> Up = tls_post_read(Next, Body, 0, P, Client, Writer),
                 case (Up =:= nil orelse Up =:= []) of
                     true -> nil;
-                    false -> tls_read_data(Fd, al_car(Up), Rest, Client, Writer, Until, al_cdr(Up), al_wrap((Budget - 1)))
+                    false ->
+                        R2 = tls_read_data(Fd, al_car(Up), Rest, Client, Writer, Until, al_cdr(Up), al_wrap((Budget - 1))),
+                        case (R2 =:= nil orelse R2 =:= []) of
+                            true ->
+                                tls_dir_wipe_bang(al_car(Up)),
+                                nil;
+                            false -> R2
+                        end
                 end;
                 false -> case (not (grpctlspost_have(P) =:= 0)) of
                     true -> nil;
@@ -598,6 +676,7 @@ tls_reader_loop(Fd, D, Buf, Raw, Client, Writer) ->
         end,
         case ((R =:= nil orelse R =:= []) orelse (al_len(al_at(R, 1)) =:= 0)) of
             true ->
+                tls_dir_wipe_bang(D),
                 case (R =:= nil orelse R =:= []) of
                     true -> acr_net:acr_tcp_close(Fd);
                     false -> nil
@@ -622,10 +701,13 @@ tls_reader_loop(Fd, D, Buf, Raw, Client, Writer) ->
                 end,
                 case al_truthy(grpc_send(reply, acr_h2:h2trreadres(Me, al_sub(Data, 0, Take)))) of
                     true -> tls_reader_loop(Fd, al_at(R, 0), al_sub(Data, Take, N), al_at(R, 2), Client, Writer);
-                    false -> 'reply-failed'
+                    false ->
+                        tls_dir_wipe_bang(al_at(R, 0)),
+                        'reply-failed'
                 end
         end;
-        _ -> grpc_send(reply, acr_h2:h2trcloseres(Me, true)),
+        _ -> tls_dir_wipe_bang(D),
+        grpc_send(reply, acr_h2:h2trcloseres(Me, true)),
         closed;
         _ -> grpc_send(reply, acr_h2:h2trwriteres(Me, nil)),
         tls_reader_loop(Fd, D, Buf, Raw, Client, Writer);
@@ -642,6 +724,8 @@ tls_start_split(Fd, Out, In, Raw, Client) ->
         W = al_try(fun() -> spawn(fun() -> al_apply(fun() -> tls_writer_loop(Fd, Out, nil) end, nil) end) end),
         case (not ((is_tuple(W) andalso element(1, W) =:= al_vec) andalso (al_at(W, 0) =:= ok))) of
             true ->
+                tls_dir_wipe_bang(Out),
+                tls_dir_wipe_bang(In),
                 acr_net:acr_tcp_close(Fd),
                 nil;
             false ->
@@ -650,6 +734,8 @@ tls_start_split(Fd, Out, In, Raw, Client) ->
                 R = al_try(fun() -> spawn(fun() -> al_apply(fun() -> tls_reader_loop(Fd, In, "", Raw, Client, WCtl) end, nil) end) end),
                 case (not ((is_tuple(R) andalso element(1, R) =:= al_vec) andalso (al_at(R, 0) =:= ok))) of
                     true ->
+                        tls_dir_wipe_bang(Out),
+                        tls_dir_wipe_bang(In),
                         acr_net:acr_tcp_close(Fd),
                         acr_supervisor:exit_actor(WCmd, kill),
                         nil;
@@ -673,8 +759,9 @@ tls_split(Conn) ->
             true -> nil;
             false ->
                 case Owned of
-                    _ -> C = make_grpctlsdir(cs, ck, ci, al_at(cq, 1), al_at(cq, 2)),
-                    S = make_grpctlsdir(ss, sk, si, al_at(sq, 1), al_at(sq, 2)),
+                    _ -> Sl = acr_tls:acr_tls_dir_slots(Owned),
+                    C = make_grpctlsdir(cs, ck, ci, al_at(cq, 1), al_at(cq, 2), al_at(Sl, 0), al_at(Sl, 1), al_at(Sl, 3)),
+                    S = make_grpctlsdir(ss, sk, si, al_at(sq, 1), al_at(sq, 2), al_at(Sl, 0), al_at(Sl, 2), al_at(Sl, 4)),
                     Raw = acr_tls:acr_tls_read_ahead(Owned),
                     Out = case al_truthy(client) of
                         true -> C;
@@ -690,6 +777,8 @@ tls_split(Conn) ->
                     end,
                     case (Ready =:= nil orelse Ready =:= []) of
                         true ->
+                            tls_dir_wipe_bang(Out),
+                            tls_dir_wipe_bang(In),
                             acr_net:acr_tcp_close(fd),
                             nil;
                         false -> tls_start_split(fd, Ready, In, Raw, client)

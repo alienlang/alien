@@ -215,12 +215,6 @@
       ((has m2 (car ks1)) t)
       (t (keys-overlap-p (cdr ks1) m2))))
 
-  ;; Update one SsiTxn in mgr's transaction table.
-  (def- put-txn ((mgr SsiMgr) (tx SsiTxn)) -> SsiMgr
-    (make-ssimgr (ssimgr-snap mgr) (ssimgr-commit-seq mgr) (ssimgr-next-txn-id mgr)
-                 (put (ssimgr-txns mgr) (ssitxn-id tx) tx) (ssimgr-active-ids mgr)
-                 (ssimgr-aborted-count mgr) (ssimgr-committed-count mgr)))
-
   ;; Add directed rw-antidependency edge reader-id --rw--> writer-id in txns map.
   (def- add-rw-edge ((txns (map i64 SsiTxn)) (reader-id i64) (writer-id i64)) -> (map i64 SsiTxn)
     (if (fx= reader-id writer-id)

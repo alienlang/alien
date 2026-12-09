@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 93 fns, 0 structs | 16 effectful]
+// [Alien pure view (go) | 95 fns, 0 structs | 16 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -777,18 +777,30 @@ func xaModPrivUnion(ks any, src any, dst any) any {
 	}
 }
 
-// Write privacy and optional vector aliases only in the authenticated XME payload, never ordinary source text.
-func xaModPrivmetaSrc(privmap any, aliases any) any {
-	if ((privmap == nil) && (aliases == nil)) {
+// Write privacy, optional vector aliases, and optional module interface metas in the authenticated XME payload.
+func xaModPrivmetaSrcEx(privmap any, aliases any, modMetas any) any {
+	if ((privmap == nil) && (aliases == nil) && (modMetas == nil)) {
 		return nil
 	} else {
 		pm := []any{alSym("quote"), xaModPrivAlist(xaAvlKeysStk([]any{privmap}, nil), privmap, nil)}
-		if (aliases == nil) {
+		if (!(modMetas == nil)) {
+			return []any{
+				alSym("__xa_mod_priv_meta"),
+				pm,
+				[]any{alSym("quote"), aliases},
+				[]any{alSym("quote"), xaXaoModMetasToEntries(modMetas, nil)},
+			}
+		} else if (aliases == nil) {
 			return []any{alSym("__xa_mod_priv_meta"), pm}
 		} else {
 			return []any{alSym("__xa_mod_priv_meta"), pm, []any{alSym("quote"), aliases}}
 		}
 	}
+}
+
+// Write privacy and optional vector aliases only in the authenticated XME payload, never ordinary source text.
+func xaModPrivmetaSrc(privmap any, aliases any) any {
+	return xaModPrivmetaSrcEx(privmap, aliases, nil)
 }
 
 // `((name . owner) ...)` of a privacy map, in canonical key order.
@@ -815,31 +827,40 @@ func xaModHasPrivmetaP(forms any) any {
 	}
 }
 
-// Decode the authenticated XME records, returning `(forms . privmap)` with shared vector identity restored.
-func xaModXaoPrivmeta(forms any) any {
+// Decode authenticated XME records into `(list forms privmap mod-metas)` with shared vector identity restored.
+func xaModXaoXmeMeta(forms any) any {
 	if (xaModHasPrivmetaP(forms) == nil) {
-		return alCons(forms, nil)
+		return []any{forms, nil, nil}
 	} else {
-		return xaModXaoPrivmetaLoop(forms, nil, nil, nil)
+		return xaModXaoPrivmetaLoop(forms, nil, nil, nil, nil)
 	}
 }
 
+// Decode the authenticated XME records, returning `(forms . privmap)` with shared vector identity restored.
+func xaModXaoPrivmeta(forms any) any {
+	r := xaModXaoXmeMeta(forms)
+	return alCons(nth(0, r), nth(1, r))
+}
+
 // Separate metadata from code before restoring aliases; ordinary compiler entry points reject the record.
-func xaModXaoPrivmetaLoop(forms any, pm any, aliases any, acc any) any {
+func xaModXaoPrivmetaLoop(forms any, pm any, aliases any, mods any, acc any) any {
 	if (pairp(forms) == nil) {
-		return alCons(xaXmeRestoreAliases(reverse(acc), aliases), pm)
+		return []any{xaXmeRestoreAliases(reverse(acc), aliases), pm, mods}
 	} else {
 		f := alHead(forms)
 		if alEqual(xaMpmHead(f), "__xa_mod_priv_meta") {
 			a := xaListNthSafe(f, 2)
+			m := xaListNthSafe(f, 3)
+			nmods := func() any { if (pairp(m) && alEq(alHead(m), alSym("quote"))) { return xaAppendFast(mods, xaXaoReadPreMods(xaListNthSafe(m, 1), nil)) }; return mods }()
 			return xaModXaoPrivmetaLoop(
 				alTail(forms),
 				xaModPrivFromSrc(xaListNthSafe(f, 1), pm),
 				func() any { if (pairp(a) && alEq(alHead(a), alSym("quote"))) { return xaListNthSafe(a, 1) }; return aliases }(),
+				nmods,
 				acc,
 			)
 		} else {
-			return xaModXaoPrivmetaLoop(alTail(forms), pm, aliases, alCons(f, acc))
+			return xaModXaoPrivmetaLoop(alTail(forms), pm, aliases, mods, alCons(f, acc))
 		}
 	}
 }
@@ -1525,7 +1546,7 @@ func xaXaoExpandUnitXme(unitForms any, preludeItems any, unitIdxStr any) any {
 	res := xaXaoExpandUnitCore(unitForms, preludeItems, unitIdxStr)
 	forms := xaNormVecLits(nth(0, res))
 	hdr := alCat(";; xao-xme-meta: ", alCat(xaStdFormatSexp([]any{nth(1, res), nth(2, res)}), "\n"))
-	meta := xaModPrivmetaSrc(nth(3, res), xaXmeVecAliases(forms))
+	meta := xaModPrivmetaSrcEx(nth(3, res), xaXmeVecAliases(forms), nth(4, res))
 	out := func() any { if (meta == nil) { return forms }; return xaAppendFast(forms, []any{meta}) }()
 	body := func() any { if (out == nil) { return "" }; return xaFmtSrcProgLoop(out, nil, xaStdLparen(), xaStdRparen()) }()
 	return alCat(hdr, body)

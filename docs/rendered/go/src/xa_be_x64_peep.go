@@ -1011,7 +1011,7 @@ func xaBeX64PeepFlagSinkP(op any) any {
 func xaBeX64PeepFlagTranspP(op any) any {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 0, 1, 2, 3, 4, 14, 15, 16, 17, 18, 19, 20, 34, 35, 36, 38, 39, 40, 41, 42, 43, 44, 187, 45, 188, 51, 191, 56, 70, 71, 79, 80, 81, 92, 93, 94, 95, 96, 97, 98, 114, 115, 120, 135, 136, 141, 142, 143, 144, 145, 148, 150, 151, 152, 168, 180, 181, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209:
+	case 0, 1, 2, 3, 4, 14, 15, 16, 17, 18, 19, 20, 34, 35, 36, 38, 39, 40, 41, 42, 43, 44, 187, 45, 188, 51, 191, 56, 70, 71, 79, 80, 81, 92, 93, 94, 95, 96, 97, 98, 114, 115, 120, 135, 136, 141, 142, 143, 144, 145, 148, 150, 151, 152, 168, 180, 181, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226:
 		return true
 	default:
 		return nil
@@ -1319,6 +1319,7 @@ func xaBeX64PeepRtSvP(lbl any) any {
 														alEqual(lbl, "rt_b_cons") ||
 														alEqual(lbl, "rt_b_equal") ||
 														alEqual(lbl, "rt_b_bytes_skip_ws") ||
+														alEqual(lbl, "rt_b_bytes_find_html_special") ||
 														alEqual(lbl, "rt_b_bytes_scan_atom") ||
 														alEqual(lbl, "rt_b_bytes_find_byte") ||
 														alEqual(lbl, "rt_b_map_get") ||
@@ -2950,7 +2951,7 @@ func xaBeX64PeepRunExTailB(ins any, op any, r1 any, refM any, safeSlotMin any, h
 			edgeCm,
 			alCons(ins, acc),
 		)
-	case 79, 94, 95, 97, 114, 168, 196, 197:
+	case 79, 94, 95, 97, 114, 168, 196, 197, 210:
 		return xaBeX64PeepRunEx(
 			r1,
 			refM,
@@ -2965,7 +2966,7 @@ func xaBeX64PeepRunExTailB(ins any, op any, r1 any, refM any, safeSlotMin any, h
 			edgeCm,
 			alCons(ins, acc),
 		)
-	case 41, 43, 45, 188:
+	case 41, 43, 45, 188, 211:
 		km1 := func() any { if (constM == nil) { return nil }; return xaBeX64PeepAlDelConst(-1, constM, nil) }()
 		if ((alHead(alTail(ins)) == 5) || (nth(2, ins) == 5)) {
 			return xaBeX64PeepRunEx(
@@ -4967,7 +4968,7 @@ func xaBeX64ExtDefMask(ins any) any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 0, 3, 5, 6, 7, 8, 10, 13, 17, 18, 20, 21, 22, 28, 39, 41, 43, 45, 50, 51, 71, 75, 136, 142, 144, 186, 188, 190, 191:
+	case 0, 3, 5, 6, 7, 8, 10, 13, 17, 18, 20, 21, 22, 28, 39, 41, 43, 45, 50, 51, 71, 75, 136, 142, 144, 186, 188, 190, 191, 210, 211:
 		return 0
 	case 1, 2, 4, 11, 12, 14, 15, 16, 19, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 42, 44, 56, 57, 58, 61, 62, 67, 69, 70, 77, 78, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 141, 143, 148, 163, 183, 187, 189:
 		return alWrap(alShl(1, nth(1, ins)))
@@ -4975,7 +4976,7 @@ func xaBeX64ExtDefMask(ins any) any {
 		return alWrap(alShl(1, nth(2, ins)))
 	case 52:
 		return 4
-	case 63, 64, 65, 66:
+	case 63, 64, 65, 66, 238:
 		return 5
 	default:
 		return 65535
@@ -5565,6 +5566,7 @@ func xaBeX64SpMentionsRegP(ins any, r any) any {
 		(op == 64) ||
 		(op == 65) ||
 		(op == 66) ||
+		(op == 238) ||
 		(op == 67) ||
 		(op == 70) ||
 		(op == 137) ||

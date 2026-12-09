@@ -14,8 +14,7 @@ export class AlienWebHost {
   if (!(x.memory?.buffer instanceof ArrayBuffer)) throw new TypeError("missing memory");
   Object.assign(this, { x, mem: x.memory, win, doc, nav, now, mount: o.mount, profile: o.profile ?? 2, policy: o.policy ?? 63, tier: o.tier ?? 1,
    onFault: o.onFault, onCoreError: o.onCoreError, effects: o.effects || {}, state: "NEW", busy: false, hasTree: false,
-   queue: [], cancelQ: [], fifo: [], latch: new Set(), applied: [0, 0], envGen: 1, breaker: new AbortBreaker(now),
-   ledger: EMPTY_LEDGER, preReset: EMPTY_LEDGER,
+   queue: [], cancelQ: [], fifo: [], applied: [0, 0], envGen: 1, breaker: new AbortBreaker(now), ledger: EMPTY_LEDGER, preReset: EMPTY_LEDGER,
    registry: o.registry || installStandardServices(new AlienWebNativeRegistry(), { navigator: nav, document: doc }),
    measurer: o.measurer || new TextMeasurer({ ctx: doc.createElement("canvas").getContext("2d") }) });
   this.coal = new Coalescer((r) => { this.guard(() => this.turn(r, null)); this.drain(1); }, o.raf);
@@ -55,11 +54,11 @@ export class AlienWebHost {
   n.setAttribute("role", "alert"); n.textContent = "This app stopped. Reload to retry.";
   this.rec.main.replaceChildren(n); this.onFault?.(reason); throw HALT;
  }
- clear(trapped) {
+ clear(t) {
   const x = this.x; this.x = null;
-  Object.assign(this, { preReset: EMPTY_LEDGER, ledger: EMPTY_LEDGER, cancelQ: [], queue: [], fifo: [] });
-  this.coal.clear(); this.gestures.reset(1); this.stopEnv?.(); this.rec.teardown();
-  if (x && !trapped) try { x.am_wasm_destroy(); } catch {}
+  this.preReset = this.ledger = EMPTY_LEDGER; this.cancelQ = []; this.queue = []; this.fifo = [];
+  this.ac?.abort(); this.coal.clear(); this.gestures.reset(1); this.stopEnv?.(); this.rec.teardown();
+  if (x && !t) try { x.am_wasm_destroy(); } catch {}
  }
  destroy() { if (this.state !== "DESTROYED") { this.state = "DESTROYED"; this.clear(); } }
  epoch() { return this.applied[0]; }
@@ -79,9 +78,10 @@ export class AlienWebHost {
   const c = Math.cos(a) / s, sn = Math.sin(a) / s;
   return (dx, dy) => [Math.round(dx * c + dy * sn), Math.round(dy * c - dx * sn)];
  }
- emitContinuous(r) { if (this.state === "READY") this.coal.push(r); }
+ ready() { return this.state === "READY"; }
+ emitContinuous(r) { if (this.ready()) this.coal.push(r); }
  emitDirect(r, ev) {
-  if (this.state !== "READY") return;
+  if (!this.ready()) return;
   if (this.busy) return this.enqueue(r);
   const p = issuePermit(ev, this.nav);
   try { this.coal.flush(); this.drain(1); if (!this.busy && this.live(r)) this.guard(() => this.turn([r], p)); } finally { p?.revoke(); }
@@ -89,7 +89,7 @@ export class AlienWebHost {
  }
  enqueue(r) { this.queue.push(r); if (!this.sched) { this.sched = 1; queueMicrotask(() => { this.sched = 0; this.drain(); }); } }
  drain(c) {
-  while (this.state === "READY" && !this.busy && (this.cancelQ.length || (!c && this.queue.length))) {
+  while (this.ready() && !this.busy && (this.cancelQ.length || (!c && this.queue.length))) {
    const b = this.cancelQ.length ? this.cancelQ.splice(0) : this.queue.splice(0, 64);
    this.guard(() => this.turn(b, null)); for (const r of b) r.done?.();
   }
@@ -101,6 +101,7 @@ export class AlienWebHost {
   return n ? n.mount === r.snap[0] && n.bind === r.snap[1] && h && r.handler === h : r.handler === h && (h || r.kind === 6);
  }
  viewport() {
+  if (!this.ready()) return;
   const w = this.win, v = w.visualViewport, m = this.mount, r = m?.getBoundingClientRect?.(), mh = m?.clientHeight || 0;
   const kb = mh && v?.height && (v.scale || 1) <= 1.01 && r ? Math.max(0, r.top + mh - ((v.offsetTop || 0) + v.height)) : 0;
   const vp = this.rec.vp = { wQ4: Math.round((m?.clientWidth || v?.width || w.innerWidth || 0) * 16), hQ4: Math.round((mh ? Math.max(0, mh - kb) : v?.height || w.innerHeight || 0) * 16), safeTopQ4: 0, safeBotQ4: 0, kb };
@@ -110,13 +111,13 @@ export class AlienWebHost {
  modalChanged(a, b) { this.modal?.changed(a, b); }
  native(id, nat, m, code, a1, a2, s, ev) {
   const str = String(s ?? "");
-  if (nat.mount !== m || this.state !== "READY" || !(code === (code | 0)) || utf8Len(str) > 4096 || str.includes("\0")) return false;
+  if (nat.mount !== m || !this.ready() || !(code === (code | 0)) || utf8Len(str) > 4096 || str.includes("\0")) return false;
   const r = { kind: 18, target: id, handler: this.bound(id, 18), arg0: code, arg1: a1 >>> 0, arg2: a2 | 0, arg3: this.epoch(), str, nat, snap: [nat.mount, nat.bind] };
   ev ? this.emitDirect(r, ev) : this.enqueue(r); return true;
  }
  turn(recs, permit) {
   recs = recs.filter((r) => this.live(r));
-  if (!recs.length || this.state !== "READY") return 0;
+  if (!recs.length || !this.ready()) return 0;
   this.busy = true;
   try {
    const amev = encodeEvBatch(0, ...this.applied, recs);
@@ -171,13 +172,13 @@ export class AlienWebHost {
  }
  intake() {
   let rc = this.call("read_effects"), o = this.out();
-  const empty = () => rc === 0 && this.okOut(o) && !o.flags && !o.len;
+  const empty = () => !rc && this.okOut(o) && !o.flags && !o.len;
   if (empty()) return;
   if (rc || o.flags !== 4 || !this.okOut(o)) this.fault("ef");
   const key = `${this.instGen}:${o.meta0}:${this.call("committed_frame_seq")}`;
   if (!this.fifo.some((e) => e.key === key)) this.fifo.push({ key, bytes: this.span(o) });
   for (let i = 0; i < 3; i++) {
-   if (this.call("ack_effects") === 0) return;
+   if (!this.call("ack_effects")) return;
    rc = this.call("read_effects"); o = this.out();
    if (empty()) return;
    if (rc || !this.okOut(o)) break;
@@ -189,30 +190,30 @@ export class AlienWebHost {
   for (const e of fifo) {
    let a; try { a = decodeAmef(e.bytes); } catch { this.fault("amef"); }
    for (const f of a.effects) {
-    const done = (st, d = "") => this.complete(f.id, a.codeEpoch, st, d);
+    let o = 0;
+    const done = (st, d = "") => !o++ && this.complete(f.id, a.codeEpoch, st, d);
     f.kind === 6 ? dispatchNative(this.registry, f.payload, permit, this.nav).then((r) => done(r.status, r.detail)) : this.effects[f.kind]?.(f.payload, { id: f.id, codeEpoch: a.codeEpoch, complete: done, host: this });
    }
   }
  }
- complete(id, epoch, st, d) {
-  const k = `${this.instGen}:${epoch}:${id}`;
-  if (this.latch.has(k) || this.state !== "READY") return;
-  this.latch.add(k);
-  let str = String(d);
-  if (utf8Len(str) > 4096) { str = ""; st = AM.AM_ERR_PAYLOAD_TOO_LARGE; }
-  this.enqueue({ kind: 9, arg1: id, arg2: st, arg3: epoch, str });
+ complete(id, e, st, d) {
+  if (!this.ready() || e !== this.call("committed_code_epoch")) return;
+  let s = String(d);
+  if (utf8Len(s) > 4096) { s = ""; st = AM.AM_ERR_PAYLOAD_TOO_LARGE; }
+  this.enqueue({ kind: 9, arg1: id, arg2: st, arg3: e, str: s });
  }
 }
 const meta = (n) => globalThis.document?.querySelector?.(`meta[name="${n}"]`)?.content;
 export async function boot() {
- const doc = document, win = window, sw = navigator.serviceWorker, id = (s) => doc.getElementById(s);
+ const doc = document, win = window, sw = navigator.serviceWorker, id = (s) => doc.getElementById(s),
+  ab = (n) => fetch(meta(n)).then((r) => r.arrayBuffer());
  doc.documentElement.style.overscrollBehaviorY = doc.body.style.overscrollBehaviorY = "contain";
- const ab = (n) => fetch(meta(n)).then((r) => r.arrayBuffer());
  const [mod, bc] = await Promise.all([ab("alien-wasm").then((b) => WebAssembly.instantiate(b, {})), ab("alien-ambc")]);
  const host = new AlienWebHost({ wasm: mod.instance, mount: id("app"), history: win.history, tier: 2, assetUrl: (k) => meta("alien-assets") + k });
- for (const [e, f] of [["resize", () => host.viewport()], ["popstate", (ev) => host.modal.pop(ev)], ["pageshow", (ev) => ev.persisted && host.modal.resume()]]) win.addEventListener(e, f);
+ const o = { signal: (host.ac = new AbortController()).signal };
+ for (const [e, f] of [["resize", () => host.viewport()], ["popstate", (v) => host.modal.pop(v)], ["pageshow", (v) => v.persisted && host.modal.resume()]]) win.addEventListener(e, f, o);
  host.start(new Uint8Array(bc));
- if (id("aw-dev-cfg")) { if (/[?&]dev=1(&|$)/.test(location.search)) (await import("./am_web_dev_client.mjs")).connectDevClient({ host, win }); }
+ if (id("aw-dev-cfg")) { if (/[?&]dev=1(&|$)/.test(location.search)) (await import("./am_web_dev_client.mjs")).connectDevClient({ host, win, bc }); }
  else if (sw) {
   const reg = await sw.register("./sw.js", { scope: "./" });
   sw.ready.then((r) => r.active.postMessage({ type: "ALIEN_PIN_GEN", gen: meta("alien-gen") }));

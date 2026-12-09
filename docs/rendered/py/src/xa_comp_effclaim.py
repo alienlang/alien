@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 24 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 27 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -246,7 +246,7 @@ def xa_gtyp_vecref_neg_chk(hn, t0, idx, state, res):
 # the variants holding it, so `(at (Live pure-g) 1)` keeps its callback contract; otherwise the slot's base type.
 def xa_gtyp_nom_at_type(t0, idx, tm, st0, dyn1):
     nt = (
-        xa_gtyp_adt_held_slots(nth(2, tm), idx, st0, None)
+        xa_gtyp_adt_held_slots(nth(2, tm), idx, xa_gtyp_tm_own_tmap(tm), st0, None)
         if ((not (tm is None)) and
             al_truthy(nth(3, tm)) and
             al_truthy(xa_gtyp_nom_negclaim_p(t0, head(dyn1))))
@@ -257,29 +257,32 @@ def xa_gtyp_nom_at_type(t0, idx, tm, st0, dyn1):
         dyn1
     )
 
-# Declared types of slot `idx` over the variants `vars` of an ADT that hold it (nil when none does).
-def xa_gtyp_adt_held_slots(vars, idx, st0, acc):
+# Declared types of slot `idx` over the variants `vars` of an ADT that hold it (nil when none does), its own
+# parameters read through `tmap`.
+def xa_gtyp_adt_held_slots(vars, idx, tmap, st0, acc):
     if (vars is None):
         return reverse(acc)
     elif ((pairp(head(vars)) is None) or (xa_list_len(tail(head(vars))) < idx)):
-        return xa_gtyp_adt_held_slots(tail(vars), idx, st0, acc)
+        return xa_gtyp_adt_held_slots(tail(vars), idx, tmap, st0, acc)
     else:
-        return xa_gtyp_adt_held_slots(tail(vars), idx, st0, cons(xa_gtyp_raw_eval(nth((idx - 1), tail(head(vars))), None, st0, None), acc))
+        return xa_gtyp_adt_held_slots(tail(vars), idx, tmap, st0, cons(xa_gtyp_raw_eval(nth((idx - 1), tail(head(vars))), tmap, st0, None), acc))
 
-# At `(apply f a1 ... an xs)` with `f` of unknown or bare `fn` type, checks every argument and spread element as one
-# filling an `any` parameter (`xa-gtyp-chk-apply-claims`): nothing checks what such a callee does with a value owing a
-# negative effect obligation, so `(apply f (list pure-g))` is refused as `(id-untyped pure-g)` is.
+# At `(apply f a1 ... an xs)` or `(spawn f xs)` with `f` of unknown or bare `fn` type, or a `functionp`-refined type
+# parameter, checks every argument and spread element as one filling an `any` parameter (`xa-gtyp-chk-apply-claims`):
+# nothing checks what such a callee does with a value owing a negative effect obligation, so `(apply f (list
+# pure-g))` is refused as `(id-untyped pure-g)` is.
 def xa_gtyp_chk_apply_unk_callee(hn, arg_vals, args_orig, env, state, dyn):
-    if (al_equal(hn, "apply") and
+    if ((al_equal(hn, "apply") or (al_equal(hn, "spawn") and al_equal(xa_list_len(arg_vals), 2))) and
         pairp(arg_vals) and
         pairp(tail(arg_vals)) and
         al_truthy((
             lambda ft0:
-                (al_bool((ft0 is None)) or al_equal(ft0, "fn"))
+                (al_bool((ft0 is None)) or (al_equal(ft0, "fn") or al_equal(xa_gtyp_tp_ref_kind(ft0), "fn")))
         )(xa_gtyp_deref(head(arg_vals), head(dyn))))):
         lo = (head(reverse(args_orig)) if pairp(args_orig) else None)
         n = (xa_list_len(arg_vals) + (xa_list_len(lo) if (pairp(lo) and al_truthy(xa_proper_list_p(lo))) else 1))
         return xa_gtyp_chk_apply_claims(
+            hn,
             tail(arg_vals),
             (tail(args_orig) if pairp(args_orig) else None),
             xa_gtyp_any_params(n, None),
@@ -300,11 +303,43 @@ def xa_gtyp_any_params(n, acc):
 # Join of a gradual `any` with the other branch's type: the claiming side when that side owes an effect obligation (widening it away would drop it), else `any` as before.
 def xa_gtyp_join_any_claim(d1, d2, subst):
     if ((d1 is None) and al_truthy(xa_gtyp_eff_claim_neg_p(d2, subst))):
-        return d2
+        return xa_gtyp_join_any_keep(d2, subst)
     elif ((d2 is None) and al_truthy(xa_gtyp_eff_claim_neg_p(d1, subst))):
-        return d1
+        return xa_gtyp_join_any_keep(d1, subst)
     else:
         return None
+
+# The claiming side `d` a join with `any` keeps, once message 18 admits the unknown side flowing into it
+# (`xa-nt-gchk-refined-in`): the joined value may be the unknown one, so `(if c x use2)`, with `use2` taking and
+# returning a `Port`, must not read `x`'s result as a `Port`. A `d` that also makes a positive effect claim or holds
+# bottom (`xa-gtyp-eff-cast-bad-p`, a `(Router !pure)` field beside a `Port`-taking one) is refused: keeping it would
+# cast the unknown side into that claim, and widening it to `any` would drop the obligation.
+def xa_gtyp_join_any_keep(d, subst):
+    _r = xa_nt_gchk_refined_in(None, d, xa_sb_get_val(" ?st0", subst), subst)
+    if al_truthy(xa_gtyp_eff_cast_bad_p(d, subst)):
+        raise RuntimeError(("Type error: a value of type any cannot be joined with " + (xa_gtyp_fmt_eval(d, subst, None) + ", which owes an effect obligation and makes an effect claim (give the unknown side a precise type)")))
+    else:
+        return d
+
+# Result of a fold (`map-fold`, `pfold`) whose initial value or step result `d` meets an unknown other side: `d` when
+# it owes a negative effect obligation (the join with `any` keeps it, `xa-gtyp-join-any-claim`), `any` when it makes a
+# positive claim or holds bottom (the unknown side may be returned), else `d`.
+def xa_gtyp_fold_unk_join(d, subst):
+    if al_truthy(xa_gtyp_eff_claim_neg_p(d, subst)):
+        return xa_gtyp_join_any_claim(None, d, subst)
+    elif al_truthy(xa_gtyp_claim_bot_p([d], subst)):
+        return None
+    else:
+        return d
+
+# Refuses calling (`funcall`, `apply`, `spawn` or a direct call, named `hn`) the `functionp`-refined type parameter
+# `ft` once a generic re-check marks it as owing a negative effect obligation: its instance takes a refined newtype or
+# trusts a pure callback, while neither the arguments nor the result are typed here. Returns t otherwise.
+def xa_gtyp_tp_fn_neg_chk(hn, ft, state, subst):
+    if al_truthy(xa_gtyp_eff_claim_neg_p(ft, subst)):
+        raise RuntimeError(("Type error in " + (state[0] + (": " + (hn + (" cannot call functionp-refined type parameter of type " + (xa_gtyp_fmt_eval(ft, subst, None) + ", whose instance owes an effect obligation (give the parameter a precise function type)")))))))
+    else:
+        return True
 
 # Refines a surviving closed-union member under a numeric predicate outcome, matching scalar narrowing: a held
 # `fixnump` makes an `int` or `num` member `i64`, a held `integerp` / `numberp` makes a `num` member `int` and a held
@@ -360,11 +395,12 @@ def xa_gtyp_gen_pred_call_p(hn, argc, state):
         else None
     )
 
-# Checks call arguments passed to an all-`any` signature: every actual must owe no negative effect obligation (`xa-gtyp-eff-claim-neg-p`), matching `xa-gtyp-chk-arg-pairs` on expected `nil` slots; a generated struct or ADT predicate is exempt (`xa-gtyp-gen-pred-call-p`).
+# Checks call arguments passed to an all-`any` signature: every actual must owe no negative effect obligation (`xa-gtyp-eff-claim-neg-p`), matching `xa-gtyp-chk-arg-pairs` on expected `nil` slots, and no function taking a refined newtype may meet the `any` parameter (message 18, `xa-nt-gchk-refined-unk`); a generated struct or ADT predicate is exempt (`xa-gtyp-gen-pred-call-p`).
 def xa_gtyp_chk_any_args(hn, args, state, dyn):
     if al_truthy(xa_gtyp_gen_pred_call_p(hn, xa_list_len(args), state)):
         return dyn
     else:
+        _nt = xa_nt_gchk_refined_unk(args, state, dyn)
         return xa_gtyp_chk_any_args_loop(hn, args, state, dyn)
 
 # Worker of `xa-gtyp-chk-any-args` raising the direct call's type error on the first obligated actual.

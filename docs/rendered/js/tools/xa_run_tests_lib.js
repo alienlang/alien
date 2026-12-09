@@ -170,6 +170,13 @@ function xa_run_tests_lib__xrtFmtCheckBenchFiles() {
     "bench/physics3d/run.aln",
     "bench/gif_webp/run.aln",
     "bench/gif_webp/alien_arm.aln",
+    "bench/media/run.aln",
+    "bench/media/alien_arm.aln",
+    "bench/media/gen_fixtures.aln",
+    "bench/media/gen_divergences.aln",
+    "bench/media/classify.aln",
+    "bench/media/gen_charts.aln",
+    "bench/verify/media/check-media-extraction.aln",
     "bench/raft/run.aln",
     "bench/raft/driver.aln",
     "bench/ecc_qr/alien_arm.aln",
@@ -291,9 +298,9 @@ function xa_run_tests_lib__xrtFmtCheckBenchFiles() {
   ];
 }
 
-/** Test sources and existing check descriptors formatter manifest, part 1. */
+/** Test source formatter manifest, part 1 (plain repository-relative paths only). */
 // local
-/** @returns {readonly unknown[]} */
+/** @returns {readonly string[]} */
 function xa_run_tests_lib__xrtFmtCheckTestFilesA() {
   return [
     "tests/turbo_cycle_test.aln",
@@ -403,13 +410,29 @@ function xa_run_tests_lib__xrtFmtCheckTestFilesA() {
     "tests/compiler/p13_slp_divsqrt_test.aln",
     "tests/compiler/r16_f64vec_raw_entries_airl_test.aln",
     "tests/compiler/p13_simd_lane_emul_test.aln",
-    ["p12-typefacts", "tests/compiler/p12_typefacts_debug_compat_test.aln", "run", null],
-    ["p12-scalar-fp-los", "tests/compiler/p12_scalar_fp_los_test.aln", "run", null],
-    ["p12-compile-speed-inliner", "tests/compiler/p12_compile_speed_inliner_test.aln", "run", null],
+    "tests/compiler/x64_sib_vec_test.aln",
+    "tests/compiler/avx2_v4f64_test.aln",
+    "tests/compiler/avx2_wide_map_test.aln",
+    "tests/compiler/w13_x64_edge_table_test.aln",
+    "tests/compiler/w13a_a64_cold_call_test.aln",
+    "tests/compiler/p2_rt_shake_test.aln",
+    "tests/compiler/w13c_wproof_airl_test.aln",
+    "tests/compiler/w13c_abi_entry_test.aln",
+    "tests/compiler/w13b_layout_sites_test.aln",
+    "tests/multi_target/w13b_mv_f64_abi_test.aln",
+    "tests/multi_target/w13a_csp_targets_test.aln",
+    "tests/compiler/p12_typefacts_debug_compat_test.aln",
+    "tests/compiler/p12_scalar_fp_los_test.aln",
+    "tests/compiler/p12_compile_speed_inliner_test.aln",
+    "tests/compiler/u8_vec_blit_2d_test.aln",
+    "tests/compiler/bytes_find_html_special_test.aln",
     "tests/multi_target/p10_a64_codegen_w2_test.aln",
     "tests/multi_target/p10_mt_apple_android_ml_test.aln",
     "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln",
     "tests/multi_target/p12_wasm32_opt_w2_test.aln",
+    "tests/multi_target/wasm32_serial_par_r6_test.aln",
+    "tests/multi_target/r2_r3_crc32_adler32_test.aln",
+    "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln",
     "tests/tooling_harness_check.aln",
     "tests/t2_cli_flags.aln",
     "tests/act2_oom_check.aln",
@@ -419,6 +442,8 @@ function xa_run_tests_lib__xrtFmtCheckTestFilesA() {
     "tests/run_alien_s_num_selftest.aln",
     "tests/run_alien_s_s2_mmio_test.aln",
     "tests/alien_s_s2_mmio_test.aln",
+    "tests/run_alien_s_s2_atomics_test.aln",
+    "tests/alien_s_s2_atomics_selftest.aln",
     "tests/run_air_selftest.aln",
     "tests/run_air_m1_selftest.aln",
     "tests/run_air_m2_selftest.aln",
@@ -524,9 +549,9 @@ function xa_run_tests_lib__xrtFmtCheckTestFilesA() {
   ];
 }
 
-/** Test sources and existing check descriptors formatter manifest, part 2. */
+/** Test source formatter manifest, part 2 (plain repository-relative paths only). */
 // local
-/** @returns {readonly unknown[]} */
+/** @returns {readonly string[]} */
 function xa_run_tests_lib__xrtFmtCheckTestFilesB() {
   return [
     "tests/datetime_test.aln",
@@ -587,6 +612,9 @@ function xa_run_tests_lib__xrtFmtCheckTestFilesB() {
     "tests/git_test.aln",
     "tests/git_scale_test.aln",
     "tests/git_oracle_test.aln",
+    "tests/epi_pop_test.aln",
+    "tests/epi_pop_edge_test.aln",
+    "tests/epi_pop_review_test.aln",
     "tests/survival_test.aln",
     "tests/survival_edge_test.aln",
     "tests/survival_review_test.aln",
@@ -704,6 +732,14 @@ function xa_run_tests_lib__xrtFmtCheckTestFilesB() {
     "tests/gif_webp_test.aln",
     "tests/gif_webp_hostile_test.aln",
     "tests/gif_oracle_test.aln",
+    "tests/media/run_media_tests.aln",
+    "tests/media/golden_test.aln",
+    "tests/media/png_mutants_test.aln",
+    "tests/media/vp8l_mutants_test.aln",
+    "tests/media/routing_scale_test.aln",
+    "tests/media/w5_camera_test.aln",
+    "tests/media/w5_admission_test.aln",
+    "tests/media/wasm_parity_test.aln",
     "tests/raft_test.aln",
     "tests/raft_hostile_test.aln",
     "tests/rope_crdt_test.aln",
@@ -787,9 +823,9 @@ function xa_run_tests_lib__xrtFmtCheckTestFilesB() {
   ];
 }
 
-/** Test sources and existing check descriptors formatter manifest, part 3. */
+/** Test source formatter manifest, part 3 (plain repository-relative paths only). */
 // local
-/** @returns {readonly unknown[]} */
+/** @returns {readonly string[]} */
 function xa_run_tests_lib__xrtFmtCheckTestFilesC() {
   return [
     "tests/html5_test.aln",
@@ -816,12 +852,15 @@ function xa_run_tests_lib__xrtFmtCheckTestFilesC() {
     "tests/queue_rely_test.aln",
     "tests/queue_rely_edge_test.aln",
     "tests/textidx_test.aln",
-    "tests/textidx_edge_test.aln"
+    "tests/textidx_edge_test.aln",
+    "tests/act_harness_common.aln",
+    "tests/act_auth_check.aln",
+    "tests/act_tcp_check.aln"
   ];
 }
 
-/** Formatter manifest for test sources and existing check descriptors, in the runner's original order. */
-/** @returns {readonly unknown[]} */
+/** Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt. */
+/** @returns {readonly string[]} */
 function xa_run_tests_lib__xrtFmtCheckTestFiles() {
   return append(
     xa_run_tests_lib__xrtFmtCheckTestFilesA(),
@@ -888,7 +927,10 @@ function xa_run_tests_lib__xrtWave1LibJobsA() {
     xa_run_tests_lib__pkgJob("lib-sqlite-test", ["sqlite"]),
     xa_run_tests_lib__pkgJob("lib-git-test", ["git"]),
     xa_run_tests_lib__pkgJob("lib-flatbuffers-test", ["flatbuffers"]),
-    xa_run_tests_lib__pkgJob("lib-cheb-test", ["cheb"])
+    xa_run_tests_lib__pkgJob("lib-cheb-test", ["cheb"]),
+    xa_run_tests_lib__pkgJob("lib-nurbs-test", ["nurbs"]),
+    xa_run_tests_lib__pkgJob("lib-optics-ray-test", ["optics_ray"]),
+    xa_run_tests_lib__pkgJob("lib-vector-test", ["vector"])
   ];
 }
 
@@ -930,6 +972,7 @@ function xa_run_tests_lib__xrtWave1LibJobsB() {
     xa_run_tests_lib__pkgJob("lib-geodesy-test", ["geodesy"]),
     xa_run_tests_lib__pkgJob("lib-gopt-test", ["gopt"]),
     xa_run_tests_lib__pkgJob("lib-prox-opt-test", ["prox_opt"]),
+    xa_run_tests_lib__pkgJob("lib-epi-pop-test", ["epi_pop"]),
     xa_run_tests_lib__pkgJob("lib-survival-test", ["survival"]),
     xa_run_tests_lib__pkgJob("lib-econ-test", ["econ"]),
     xa_run_tests_lib__pkgJob("lib-milp-test", ["milp"]),
@@ -972,6 +1015,7 @@ function xa_run_tests_lib__xrtWave1LibJobsB() {
     xa_run_tests_lib__pkgJob("lib-binfmt-test", ["binfmt"]),
     xa_run_tests_lib__pkgJob("lib-bpe-test", ["bpe"]),
     xa_run_tests_lib__pkgJob("lib-audio-test", ["audio"]),
+    xa_run_tests_lib__pkgJob("lib-audio-rt-test", ["audio_rt"]),
     xa_run_tests_lib__pkgJob("lib-ot-test", ["ot"]),
     xa_run_tests_lib__pkgJob("lib-tsdb-test", ["tsdb"]),
     xa_run_tests_lib__pkgJob("lib-cp-test", ["cp"]),
@@ -986,6 +1030,7 @@ function xa_run_tests_lib__xrtWave1LibJobsB() {
     xa_run_tests_lib__pkgJob("lib-robo-test", ["robo"]),
     xa_run_tests_lib__pkgJob("lib-x509-test", ["x509"]),
     xa_run_tests_lib__pkgJob("lib-gif-test", ["gif"]),
+    xa_run_tests_lib__pkgJob("lib-media-test", ["media"]),
     xa_run_tests_lib__pkgJob("lib-automata-test", ["automata"]),
     xa_run_tests_lib__pkgJob("lib-bio-test", ["bio"]),
     xa_run_tests_lib__pkgJob("lib-raft-test", ["raft"]),

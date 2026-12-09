@@ -1,0 +1,605 @@
+;;; ADMQ / ADMR v1 message codec for AlienDB Mobile (docs/ALIEN-DB-MOBILE-DESIGN.md sections 5.4 and 5.5). Pure.
+;;; Every request (ADMQ) and response (ADMR) is one little-endian message:
+;;;   magic (4 bytes: "ADMQ" or "ADMR"), version:u32 (1), total-length:u32 (the whole message, CRC included),
+;;;   code:u32 (the operation of a request, the status of a response: 0 for success, else a typed error code),
+;;;   body (exactly one value), CRC32C:u32 over every byte before it.
+;;; A value is a tag byte and its payload: 0 null; 1 false; 2 true; 3 integer (8 bytes, two's complement, within
+;;; the signed 61-bit fixnum range); 4 f64 (8 bytes IEEE 754, finite); 5 string (length:u32, valid UTF-8 bytes);
+;;; 6 bytes (length:u32, bytes); 7 list (count:u32, then count values). Operation records are lists whose field
+;;; positions each operation defines.
+;;; Decoding is fail-closed and bounded: it checks the total length against the message size and the direction's
+;;; limit (16 MiB for requests, 4 MiB for responses) before reading anything else, then the magic, version, CRC
+;;; and code; every length is checked against the remaining bytes, and every list count against the bytes left after
+;;; one is reserved for each value still owed to enclosing lists (so the element slots of all pending lists never
+;;; exceed the message's bytes); a list holds at most 65,536 values, and the body nests at most 8 levels (the body is
+;;; level 1); trailing bytes after the body are rejected.
+;;; The heap a decode keeps is bounded by the caller's admitted budget in bytes, further capped by two cross-platform
+;;; codec ceilings: ADMP-MAX-HEAP-BYTES (24 MiB) on decoded heap charge and ADMP-MAX-TOTAL-BYTES (34 MiB) jointly on
+;;; `len(raw) + decoded heap charge` (still permitting a 16 MiB single-blob request per parent section 5.5).
+;;; These cross-platform ceilings do NOT guarantee persistent-instance OOM-freedom under wasm32's default 256 MiB
+;;; copying-GC ceiling: on wasm32, once simultaneous live old-gen (`raw + decoded + runtime baseline`) crosses
+;;; ~16 MiB, the copying GC doubles its semi-space to 64 MiB and subsequent major GCs can exceed 256 MiB across
+;;; repeated calls. Web callers targeting a persistent 256 MiB wasm32 instance therefore pass
+;;; `admq-wasm-budget(len(raw), caller-budget)`, which enforces `len(raw) + decoded <= ADMP-WASM-TOTAL-CAP` (12 MiB,
+;;; leaving 4 MiB of headroom for runtime baseline while assuming `caller-budget` already accounts for any other
+;;; live DB heap per parent section 6.11), and refuse wires where `admq-wasm-budget` is below `ADMP-VALUE-CHARGE`
+;;; before copying them into the Wasm heap via `ffi-read-str`.
+;;; Every value reserves ADMP-VALUE-CHARGE bytes (an upper bound on one value's retained object and slot on 64-bit
+;;; targets: a boxed f64 is 56 bytes, an empty string is 64 bytes) when its parent list is decoded (the body when
+;;; decoding starts), a list adds ADMP-SLOT-CHARGE plus ADMP-VALUE-CHARGE per element before its element vector is
+;;; allocated, and a string or byte string adds its length plus one, rounded up to 8 (its payload and terminator).
+;;; mv-heap-charge computes the same charge for a value tree (bounded by ADMP-MAX-DEPTH and min(cap,
+;;; ADMP-MAX-HEAP-BYTES); note that decode-msg also enforces ADMP-MAX-TOTAL-BYTES - len(raw)).
+;;; Decoding runs a zero-allocation wire pre-scan (scan-mv, checking UTF-8 in place and checking i61 range and f64
+;;; finiteness via raw u32 words without boxing) before materializing anything, so malformed or over-budget messages
+;;; allocate nothing at both -O1 and -O2; materialization then returns multiple values in registers, decodes i61
+;;; inline, and shares singleton null/boolean values, allocating zero per-element decode temporaries at both -O1 and
+;;; -O2. Nothing outside a message's own bytes is ever read, and no float is parsed or printed (section 11.2, L1).
+(module db_mobile.proto
+  (export ADMP-VERSION ADMP-HEADER-BYTES ADMP-MIN-BYTES ADMQ-MAX-BYTES ADMR-MAX-BYTES ADMP-MAX-DEPTH
+    ADMP-MAX-LIST-ITEMS ADMP-VALUE-CHARGE ADMP-SLOT-CHARGE ADMP-MAX-HEAP-BYTES ADMP-MAX-TOTAL-BYTES
+    ADMP-WASM-TOTAL-CAP admq-wasm-budget
+    OP-CREATE OP-OPEN-SELECT OP-OPEN-BEGIN OP-INSPECT OP-LOAD OP-OPEN-END OP-STATS OP-POLL
+    OP-WRITE OP-NEW-ID OP-GET OP-QUERY OP-SEARCH OP-VECTOR-SEARCH
+    OP-SUBSCRIBE OP-UNSUBSCRIBE OP-SUBSCRIPTION-RESULT
+    OP-SYNC-CREATE-GROUP OP-SYNC-JOIN OP-SYNC-PASS OP-SYNC-STEP OP-SYNC-ABORT
+    OP-PERSISTED OP-FLUSHED OP-PERSIST-FAILED OP-WRITTEN OP-MANIFEST-PUBLISHED OP-MANIFEST-FAILED OP-MAINTAIN
+    admq-op-valid-p admr-status-valid-p
+    Mv MvNull MvBool MvInt MvReal MvStr MvBytes MvList
+    ProtoErr ProtoTooLarge ProtoBadLength ProtoBadMagic ProtoBadVersion ProtoBadCrc ProtoBadCode ProtoTruncated
+    ProtoBadTag ProtoBadInt ProtoBadReal ProtoBadUtf8 ProtoListTooLong ProtoTooDeep ProtoOverBudget ProtoTrailing
+    ProtoUnencodable proto-err-msg proto-err-code
+    Msg msg-code msg-body
+    mv-encoded-size mv-heap-charge admq-encode admr-encode admq-decode admr-decode)
+
+  (import result :as res)
+  (import db.types :as dbt)
+
+  ;; Format version written by this codec and the only one it reads.
+  (def ADMP-VERSION () -> i64 1)
+
+  ;; Size of the fixed header (magic, version, total length, code).
+  (def ADMP-HEADER-BYTES () -> i64 16)
+
+  ;; Smallest valid message: the header, a one-byte body and the CRC.
+  (def ADMP-MIN-BYTES () -> i64 21)
+
+  ;; Request limit of section 5.5: an encoded ADMQ message is at most 16 MiB.
+  (def ADMQ-MAX-BYTES () -> i64 16777216)
+
+  ;; Response limit of section 5.5: an encoded ADMR message, envelope included, is at most 4 MiB.
+  (def ADMR-MAX-BYTES () -> i64 4194304)
+
+  ;; Deepest nesting a body may have (the body itself is level 1).
+  (def ADMP-MAX-DEPTH () -> i64 8)
+
+  ;; Most values one list may hold.
+  (def ADMP-MAX-LIST-ITEMS () -> i64 65536)
+
+  ;; Heap bytes charged for every decoded value (an upper bound on one value's object and its slot).
+  (def ADMP-VALUE-CHARGE () -> i64 64)
+
+  ;; Heap bytes charged for every list beyond its elements (the element vector's header).
+  (def ADMP-SLOT-CHARGE () -> i64 32)
+
+  ;; Cross-platform per-message decoded heap ceiling (24 MiB): still admits valid 16 MiB single-blob requests while
+  ;; rejecting high-density expansion bombs on all targets.
+  (def ADMP-MAX-HEAP-BYTES () -> i64 25165824)
+
+  ;; Cross-platform joint ceiling (34 MiB) on `len(raw) + decoded heap charge`, bounding combined wire and decoded
+  ;; allocations while still admitting a 16 MiB single blob (`34 - 16 = 18 MiB >= 16 MiB + 72 B`).
+  (def ADMP-MAX-TOTAL-BYTES () -> i64 35651584)
+
+  ;; Persistent-instance wasm32 combined ceiling (12 MiB on `len(raw) + decoded heap charge`): leaves ~4 MiB of
+  ;; headroom for the runtime baseline below the ~16 MiB copying-GC semi-space doubling cliff inside wasm32's default
+  ;; 256 MiB linear memory (caller-budget still accounts for any other live DB heap per parent section 6.11).
+  (def ADMP-WASM-TOTAL-CAP () -> i64 12582912)
+
+  ;; Compute the effective decode budget for a persistent 256 MiB wasm32 instance given wire length raw-len and the
+  ;; caller's remaining budget, enforcing `raw-len + budget <= ADMP-WASM-TOTAL-CAP` (always in [0, 12 MiB]; negative
+  ;; inputs return 0). Web hosts should refuse wires whose result is below ADMP-VALUE-CHARGE before `ffi-read-str`.
+  (def admq-wasm-budget ((raw-len i64) (caller-budget i64)) -> i64
+    (if (or (fx< raw-len 0) (fx< caller-budget 0))
+      0
+      (let* ((rem (fx- (ADMP-WASM-TOTAL-CAP) raw-len))
+             (cap (if (fx< rem 0) 0 rem)))
+        (if (fx< caller-budget cap) caller-budget cap))))
+
+  ;; Lifecycle operations (section 5.5).
+  (def OP-CREATE () -> i64 1)
+  ;; Select the current manifest slot from the two slots (section 6.10, S7).
+  (def OP-OPEN-SELECT () -> i64 2)
+  ;; Begin an open with the adapter's class, the open options and the migration steps.
+  (def OP-OPEN-BEGIN () -> i64 3)
+  ;; Inspect the directory listing and log headers (section 6.8).
+  (def OP-INSPECT () -> i64 4)
+  ;; Load the selected checkpoint and replay its logs (section 6.8).
+  (def OP-LOAD () -> i64 5)
+  ;; End an open: stabilize recovery and switch to a fresh log (section 6.8).
+  (def OP-OPEN-END () -> i64 6)
+  ;; Report engine counters.
+  (def OP-STATS () -> i64 7)
+  ;; Collect pending notifications and storage work.
+  (def OP-POLL () -> i64 8)
+  ;; Data operations.
+  (def OP-WRITE () -> i64 16)
+  ;; Allocate a new primary key.
+  (def OP-NEW-ID () -> i64 17)
+  ;; Read rows by primary key.
+  (def OP-GET () -> i64 18)
+  ;; Run an AQL query (section 6.2).
+  (def OP-QUERY () -> i64 19)
+  ;; Run an instant search (section 7).
+  (def OP-SEARCH () -> i64 20)
+  ;; Run a vector search (section 8).
+  (def OP-VECTOR-SEARCH () -> i64 21)
+  ;; Live queries (section 6.12).
+  (def OP-SUBSCRIBE () -> i64 32)
+  ;; End a live query.
+  (def OP-UNSUBSCRIBE () -> i64 33)
+  ;; Fetch a live query's current result.
+  (def OP-SUBSCRIPTION-RESULT () -> i64 34)
+  ;; Sync (section 9).
+  (def OP-SYNC-CREATE-GROUP () -> i64 48)
+  ;; Join a sync group.
+  (def OP-SYNC-JOIN () -> i64 49)
+  ;; Start or resume a requester pass.
+  (def OP-SYNC-PASS () -> i64 50)
+  ;; Answer a request, or consume a response.
+  (def OP-SYNC-STEP () -> i64 51)
+  ;; Discard a requester pass.
+  (def OP-SYNC-ABORT () -> i64 52)
+  ;; Persistence reports and work (sections 6.4, 6.6 and 6.11).
+  (def OP-PERSISTED () -> i64 64)
+  ;; A flush completed up to a reported boundary.
+  (def OP-FLUSHED () -> i64 65)
+  ;; An append or flush failed.
+  (def OP-PERSIST-FAILED () -> i64 66)
+  ;; Segment chunks were written.
+  (def OP-WRITTEN () -> i64 67)
+  ;; A manifest generation was published.
+  (def OP-MANIFEST-PUBLISHED () -> i64 68)
+  ;; A manifest generation failed to publish.
+  (def OP-MANIFEST-FAILED () -> i64 69)
+  ;; Run budgeted maintenance.
+  (def OP-MAINTAIN () -> i64 70)
+
+  ;; True iff op is an ADMQ v1 operation code.
+  (def admq-op-valid-p ((op i64)) -> bool
+    (or (and (fx>= op 1) (fx<= op 8)) (and (fx>= op 16) (fx<= op 21)) (and (fx>= op 32) (fx<= op 34))
+        (and (fx>= op 48) (fx<= op 52)) (and (fx>= op 64) (fx<= op 70))))
+
+  ;; True iff status is an ADMR v1 status: 0 (success) or a typed error code below 65,536.
+  (def admr-status-valid-p ((status i64)) -> bool
+    (and (fx>= status 0) (fx< status 65536)))
+
+  ;; A message value.
+  (data Mv (MvNull) (MvBool (b bool)) (MvInt (n i64)) (MvReal (r f64)) (MvStr (s str)) (MvBytes (b str))
+    (MvList (items (vec Mv))))
+
+  ;; Why a message was rejected (each with a constant text, section 11.2, L1).
+  (data ProtoErr (ProtoTooLarge) (ProtoBadLength) (ProtoBadMagic) (ProtoBadVersion) (ProtoBadCrc) (ProtoBadCode)
+    (ProtoTruncated) (ProtoBadTag) (ProtoBadInt) (ProtoBadReal) (ProtoBadUtf8) (ProtoListTooLong) (ProtoTooDeep)
+    (ProtoOverBudget) (ProtoTrailing) (ProtoUnencodable))
+
+  ;; Constant text of a rejection (no value is formatted).
+  (def proto-err-msg ((e ProtoErr)) -> str
+    (match e
+      ((ProtoTooLarge) "admp: message over the size limit")
+      ((ProtoBadLength) "admp: total length differs from the message size")
+      ((ProtoBadMagic) "admp: bad magic")
+      ((ProtoBadVersion) "admp: unsupported version")
+      ((ProtoBadCrc) "admp: CRC32C mismatch")
+      ((ProtoBadCode) "admp: unknown operation or status")
+      ((ProtoTruncated) "admp: value runs past the body")
+      ((ProtoBadTag) "admp: unknown value tag")
+      ((ProtoBadInt) "admp: integer outside the signed 61-bit range")
+      ((ProtoBadReal) "admp: non-finite f64")
+      ((ProtoBadUtf8) "admp: string is not valid UTF-8")
+      ((ProtoListTooLong) "admp: list longer than 65,536 values")
+      ((ProtoTooDeep) "admp: nesting deeper than 8 levels")
+      ((ProtoOverBudget) "admp: decoding would exceed the heap budget")
+      ((ProtoTrailing) "admp: trailing bytes after the body")
+      ((ProtoUnencodable) "admp: body cannot be encoded")))
+
+  ;; Stable integer code of a rejection (1 to 16), for a typed status or a counter; never reused for another kind.
+  (def proto-err-code ((e ProtoErr)) -> i64
+    (match e
+      ((ProtoTooLarge) 1)
+      ((ProtoBadLength) 2)
+      ((ProtoBadMagic) 3)
+      ((ProtoBadVersion) 4)
+      ((ProtoBadCrc) 5)
+      ((ProtoBadCode) 6)
+      ((ProtoTruncated) 7)
+      ((ProtoBadTag) 8)
+      ((ProtoBadInt) 9)
+      ((ProtoBadReal) 10)
+      ((ProtoBadUtf8) 11)
+      ((ProtoListTooLong) 12)
+      ((ProtoTooDeep) 13)
+      ((ProtoOverBudget) 14)
+      ((ProtoTrailing) 15)
+      ((ProtoUnencodable) 16)))
+
+  ;; A decoded message: its code (operation or status) and its body.
+  (struct Msg (code i64) (body Mv))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Encoding
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encoded size of the values xs[i..], added to acc, or the first negative code of mv-size.
+  (def- items-size ((xs (vec Mv)) (i i64) (depth i64) (acc i64) (room i64)) -> i64
+    (if (fx>= i (vec-len xs))
+      acc
+      (let ((n (mv-size (vec-ref xs i) depth (fx- room acc))))
+        (if (fx< n 0) n (items-size xs (fx+ i 1) depth (fx+ acc n) room)))))
+
+  ;; Encoded size of v at nesting level depth, or -1 if v is invalid (a non-finite float, invalid UTF-8, an
+  ;; integer outside the fixnum range), -2 if it needs more than room bytes, -3 if it nests deeper than the limit, or
+  ;; -4 if a list holds more than the list limit. The recursion depth is bounded by ADMP-MAX-DEPTH, and every value
+  ;; consumes room, so a tree that shares structure is never walked past room.
+  (def- mv-size ((v Mv) (depth i64) (room i64)) -> i64
+    (let ((n (cond
+               ((fx> depth (ADMP-MAX-DEPTH)) -3)
+               (t (match v
+                    ((MvNull) 1)
+                    ((MvBool _) 1)
+                    ((MvInt n) (if (dbt/db-i61-valid-p n) 9 -1))
+                    ((MvReal r) (if (dbt/db-f64-finite-p r) 9 -1))
+                    ((MvStr s) (cond ((fx> (fx+ 5 (len s)) room) -2) ((dbt/utf8-valid-p s) (fx+ 5 (len s))) (t -1)))
+                    ((MvBytes b) (if (fx> (fx+ 5 (len b)) room) -2 (fx+ 5 (len b))))
+                    ((MvList xs) (cond
+                                   ((fx> (vec-len xs) (ADMP-MAX-LIST-ITEMS)) -4)
+                                   ((fx> 5 room) -2)
+                                   (t (items-size xs 0 (fx+ depth 1) 5 room)))))))))
+      (if (fx> n room) -2 n)))
+
+  ;; Encoded size of v as a message body: -1 if it cannot be encoded, -2 if it does not fit a request, -3 if it
+  ;; nests deeper than 8 levels, -4 if a list holds more than 65,536 values.
+  (def mv-encoded-size ((v Mv)) -> i64
+    (mv-size v 1 (fx- (ADMQ-MAX-BYTES) 20)))
+
+  ;; Remaining heap budget after charging the extras of xs[i..] (their own reservations already deducted by their
+  ;; parent), or -1 as soon as the budget is exhausted or depth exceeds ADMP-MAX-DEPTH.
+  (def- items-rem ((xs (vec Mv)) (i i64) (rem i64) (depth i64)) -> i64
+    (if (or (fx< rem 0) (fx>= i (vec-len xs)))
+      rem
+      (items-rem xs (fx+ i 1) (extra-rem (vec-ref xs i) rem depth) depth)))
+
+  ;; Remaining heap budget after charging v beyond its own reservation, or -1 if budget is exhausted, depth exceeds
+  ;; ADMP-MAX-DEPTH, or a list exceeds ADMP-MAX-LIST-ITEMS. Counting down avoids signed overflow for any cap.
+  (def- extra-rem ((v Mv) (rem i64) (depth i64)) -> i64
+    (cond
+      ((or (fx< rem 0) (fx> depth (ADMP-MAX-DEPTH))) -1)
+      (t (match v
+           ((MvStr s) (let ((bc (blob-charge (len s)))) (if (fx> bc rem) -1 (fx- rem bc))))
+           ((MvBytes b) (let ((bc (blob-charge (len b)))) (if (fx> bc rem) -1 (fx- rem bc))))
+           ((MvList xs)
+            (let ((n (vec-len xs)))
+              (cond
+                ((fx> n (ADMP-MAX-LIST-ITEMS)) -1)
+                ((fx> (ADMP-SLOT-CHARGE) rem) -1)
+                (t (let ((r1 (fx- rem (ADMP-SLOT-CHARGE))))
+                     (if (fx> n (fx/ r1 (ADMP-VALUE-CHARGE)))
+                       -1
+                       (items-rem xs 0 (fx- r1 (fx* n (ADMP-VALUE-CHARGE))) (fx+ depth 1))))))))
+           (_ rem)))))
+
+  ;; The heap charge of a string or byte string's payload: its length plus one, rounded up to 8.
+  (def- blob-charge ((n i64)) -> i64
+    (fxand (fx+ n 8) -8))
+
+  ;; The heap budget a decode of v as a message body needs (as the decoder charges it), or a value strictly above cap
+  ;; (cap + 1, or -1 if cap is max i61) once the charge exceeds min(cap, ADMP-MAX-HEAP-BYTES), v nests deeper than
+  ;; ADMP-MAX-DEPTH, or a list exceeds ADMP-MAX-LIST-ITEMS. Both depth and work are bounded by ADMP-MAX-DEPTH and the
+  ;; 24 MiB ceiling (ADMP-MAX-HEAP-BYTES). Note: decode-msg also enforces the 34 MiB joint wire-plus-decoded ceiling
+  ;; (ADMP-MAX-TOTAL-BYTES - len raw), so a large wire message whose charge fits ADMP-MAX-HEAP-BYTES can still be
+  ;; rejected with ProtoOverBudget if `len(raw) + charge > ADMP-MAX-TOTAL-BYTES`.
+  (def mv-heap-charge ((v Mv) (cap i64)) -> i64
+    (let ((eff (if (fx> cap (ADMP-MAX-HEAP-BYTES)) (ADMP-MAX-HEAP-BYTES) cap)))
+      (cond
+        ((fx< cap 0) (ADMP-VALUE-CHARGE))
+        ((fx< eff (ADMP-VALUE-CHARGE)) (fx+ cap 1))
+        (t (let ((rem (extra-rem v (fx- eff (ADMP-VALUE-CHARGE)) 1)))
+             (cond
+               ((fx>= rem 0) (fx- eff rem))
+               ((fx< cap 1152921504606846975) (fx+ cap 1))
+               (t -1)))))))
+
+  ;; Append the values xs[i..] to sb.
+  (def- push-items! ((sb !strbuf) (xs (vec Mv)) (i i64)) -> !strbuf
+    (if (fx>= i (vec-len xs))
+      sb
+      (push-items! (push-mv! sb (vec-ref xs i)) xs (fx+ i 1))))
+
+  ;; Append the encoding of v (already validated by mv-size) to sb.
+  (def- push-mv! ((sb !strbuf) (v Mv)) -> !strbuf
+    (match v
+      ((MvNull) (strbuf-push-byte! sb 0))
+      ((MvBool b) (strbuf-push-byte! sb (if b 2 1)))
+      ((MvInt n) (strbuf-push-u64! (strbuf-push-byte! sb 3) n))
+      ((MvReal r) (strbuf-push-f64! (strbuf-push-byte! sb 4) r))
+      ((MvStr s) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 5) (len s)) s))
+      ((MvBytes b) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 6) (len b)) b))
+      ((MvList xs) (push-items! (strbuf-push-u32! (strbuf-push-byte! sb 7) (vec-len xs)) xs 0))))
+
+  ;; Encode one message with the given magic, code and body, within limit bytes: the header and body go into one
+  ;; builder of the exact size, whose snapshot gives the CRC, which is then appended in place. The snapshot is the
+  ;; one copy beyond the builder (there is no CRC over a builder in place); a 4 MiB response allocates about 8 MiB.
+  (def- encode-msg ((magic str) (code i64) (body Mv) (limit i64)) -> (res/Result str ProtoErr)
+    (let ((bsize (mv-size body 1 (fx- limit 20))))
+      (cond
+        ((fx>= bsize 0)
+         (let* ((total (fx+ bsize 20))
+                ((sb0 !strbuf) (strbuf-new total))
+                ((sb1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! sb0 magic)
+                                                                                       (ADMP-VERSION))
+                                                                     total)
+                                                 code))
+                ((sb2 !strbuf) (push-mv! sb1 body))
+                (crc (let ((unsealed (strbuf-to-str sb2))) (bytes-crc32c unsealed 0 (fx- total 4)))))
+           (res/Ok (strbuf-to-str (strbuf-push-u32! sb2 crc)))))
+        ((fx= bsize -2) (res/Err (ProtoTooLarge)))
+        ((fx= bsize -3) (res/Err (ProtoTooDeep)))
+        ((fx= bsize -4) (res/Err (ProtoListTooLong)))
+        (t (res/Err (ProtoUnencodable))))))
+
+  ;; Encode a request for operation op; fails on an unknown operation or an unencodable or oversized body.
+  (def admq-encode ((op i64) (body Mv)) -> (res/Result str ProtoErr)
+    (if (admq-op-valid-p op) (encode-msg "ADMQ" op body (ADMQ-MAX-BYTES)) (res/Err (ProtoBadCode))))
+
+  ;; Encode a response with status (0 for success); fails on an invalid status or an unencodable or oversized body.
+  (def admr-encode ((status i64) (body Mv)) -> (res/Result str ProtoErr)
+    (if (admr-status-valid-p status) (encode-msg "ADMR" status body (ADMR-MAX-BYTES)) (res/Err (ProtoBadCode))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Decoding
+  ;; ---------------------------------------------------------------------------
+
+  ;; Shared immutable scalar singletons allocated once per decode so null/bool elements need no per-element box.
+  (struct Consts (v-null Mv) (v-false Mv) (v-true Mv))
+
+  ;; Map a nonzero decode error code (7..14) back to its ProtoErr variant.
+  (def- err-of-code ((code i64)) -> ProtoErr
+    (cond
+      ((fx= code 7) (ProtoTruncated))
+      ((fx= code 8) (ProtoBadTag))
+      ((fx= code 9) (ProtoBadInt))
+      ((fx= code 10) (ProtoBadReal))
+      ((fx= code 11) (ProtoBadUtf8))
+      ((fx= code 12) (ProtoListTooLong))
+      ((fx= code 13) (ProtoTooDeep))
+      (t (ProtoOverBudget))))
+
+  ;; Decode count values of raw[..end) starting at off into items (filling slots i..), at nesting level depth, with
+  ;; left bytes of heap budget remaining (the values' reservations are already charged) and rsv bytes reserved for
+  ;; the values still to come in enclosing lists (each takes at least one byte). Value i is decoded with the bytes
+  ;; of its count - i - 1 later siblings reserved too, so no nested list can claim them. Returns multiple values
+  ;; (v next left err-code) in registers with zero per-element heap temporaries; err-code = 0 on success.
+  (def- dec-items ((raw str) (end i64) (off i64) (depth i64) (items (!vec Mv)) (i i64) (count i64) (left i64)
+                   (rsv i64) (cs Consts))
+      -> (values Mv i64 i64 i64)
+    (if (fx>= i count)
+      (values (MvList items) off left 0)
+      (bind (v next left1 err) (dec-mv raw end off depth left (fx+ rsv (fx- (fx- count i) 1)) cs)
+        (if (not (fx= err 0))
+          (values (consts-v-null cs) next left1 err)
+          (dec-items raw end next depth (vec-set items i v) (fx+ i 1) count left1 rsv cs)))))
+
+  ;; Decode a length-prefixed payload (string or bytes) at off, whose tag byte precedes it, charging its length
+  ;; before copying it; its length must leave the rsv bytes owed to later values of enclosing lists, so a payload that
+  ;; would take them is rejected before it is copied or validated.
+  (def- dec-blob ((raw str) (end i64) (off i64) (left i64) (rsv i64) (text? bool) (cs Consts))
+      -> (values Mv i64 i64 i64)
+    (if (fx> (fx+ off 4) (fx- end rsv))
+      (values (consts-v-null cs) off left 7)
+      (let* ((n (bytes-u32-at raw off))
+             (start (fx+ off 4)))
+        (cond
+          ((fx> n (fx- (fx- end start) rsv)) (values (consts-v-null cs) off left 7))
+          ((fx> (blob-charge n) left) (values (consts-v-null cs) off left 14))
+          (t (let ((s (sub raw start (fx+ start n)))
+                   (rest (fx- left (blob-charge n))))
+               (cond
+                 ((not text?) (values (MvBytes s) (fx+ start n) rest 0))
+                 ((dbt/utf8-valid-p s) (values (MvStr s) (fx+ start n) rest 0))
+                 (t (values (consts-v-null cs) off left 11)))))))))
+
+  ;; Strict RFC 3629 UTF-8 validation directly over slice raw[i..end) without allocating a substring.
+  (def- utf8-range-p ((raw str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((b0 (at raw i)))
+        (cond
+          ((fx< b0 128) (utf8-range-p raw (fx+ i 1) end))
+          ((and (fx>= b0 194) (fx<= b0 223))
+           (if (and (fx< (fx+ i 1) end) (fx= (fxand (at raw (fx+ i 1)) 192) 128))
+             (utf8-range-p raw (fx+ i 2) end)
+             nil))
+          ((and (fx>= b0 224) (fx<= b0 239))
+           (if (fx< (fx+ i 2) end)
+             (let ((b1 (at raw (fx+ i 1)))
+                   (b2 (at raw (fx+ i 2))))
+               (if (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128)
+                        (not (and (fx= b0 224) (fx< b1 160)))
+                        (not (and (fx= b0 237) (fx>= b1 160))))
+                 (utf8-range-p raw (fx+ i 3) end)
+                 nil))
+             nil))
+          ((and (fx>= b0 240) (fx<= b0 244))
+           (if (fx< (fx+ i 3) end)
+             (let ((b1 (at raw (fx+ i 1)))
+                   (b2 (at raw (fx+ i 2)))
+                   (b3 (at raw (fx+ i 3))))
+               (if (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128) (fx= (fxand b3 192) 128)
+                        (not (and (fx= b0 240) (fx< b1 144)))
+                        (not (and (fx= b0 244) (fx>= b1 144))))
+                 (utf8-range-p raw (fx+ i 4) end)
+                 nil))
+             nil))
+          (t nil)))))
+
+  ;; Zero-allocation pre-scan of count list items starting at off; returns (values next left err-code).
+  (def- scan-items ((raw str) (end i64) (off i64) (depth i64) (i i64) (count i64) (left i64) (rsv i64))
+      -> (values i64 i64 i64)
+    (if (fx>= i count)
+      (values off left 0)
+      (bind (next left1 err) (scan-mv raw end off depth left (fx+ rsv (fx- (fx- count i) 1)))
+        (if (not (fx= err 0))
+          (values next left1 err)
+          (scan-items raw end next depth (fx+ i 1) count left1 rsv)))))
+
+  ;; Zero-allocation pre-scan of a length-prefixed string or byte string at off (validates UTF-8 in place).
+  (def- scan-blob ((raw str) (end i64) (off i64) (left i64) (rsv i64) (text? bool)) -> (values i64 i64 i64)
+    (if (fx> (fx+ off 4) (fx- end rsv))
+      (values off left 7)
+      (let* ((n (bytes-u32-at raw off))
+             (start (fx+ off 4)))
+        (cond
+          ((fx> n (fx- (fx- end start) rsv)) (values off left 7))
+          ((fx> (blob-charge n) left) (values off left 14))
+          ((and text? (not (utf8-range-p raw start (fx+ start n)))) (values off left 11))
+          (t (values (fx+ start n) (fx- left (blob-charge n)) 0))))))
+
+  ;; Zero-allocation pre-scan of an 8-byte scalar (i61 or finite f64) at off; checks IEEE-754 finiteness directly on
+  ;; the high u32 exponent bits (0x7FF00000 = 2146435072) so no f64 is boxed at -O1 or -O2.
+  (def- scan-word ((raw str) (end i64) (off i64) (left i64) (rsv i64) (real? bool)) -> (values i64 i64 i64)
+    (cond
+      ((fx> (fx+ off 8) (fx- end rsv)) (values off left 7))
+      (real?
+       (if (not (fx= (fxand (bytes-u32-at raw (fx+ off 4)) 2146435072) 2146435072))
+         (values (fx+ off 8) left 0)
+         (values off left 10)))
+      (t (let ((top4 (fxand (bytes-u32-at raw (fx+ off 4)) 4026531840)))
+           (if (or (fx= top4 0) (fx= top4 4026531840))
+             (values (fx+ off 8) left 0)
+             (values off left 9))))))
+
+  ;; Zero-allocation pre-scan of a list header and its elements at off.
+  (def- scan-list ((raw str) (end i64) (off i64) (depth i64) (left i64) (rsv i64)) -> (values i64 i64 i64)
+    (if (fx> (fx+ off 4) (fx- end rsv))
+      (values off left 7)
+      (let* ((count (bytes-u32-at raw off))
+             (start (fx+ off 4))
+             (need (fx+ (ADMP-SLOT-CHARGE) (fx* count (ADMP-VALUE-CHARGE)))))
+        (cond
+          ((fx> count (ADMP-MAX-LIST-ITEMS)) (values off left 12))
+          ((fx> count (fx- (fx- end start) rsv)) (values off left 7))
+          ((fx> need left) (values off left 14))
+          ((fx= count 0) (values start (fx- left need) 0))
+          ((fx>= depth (ADMP-MAX-DEPTH)) (values off left 13))
+          (t (scan-items raw end start (fx+ depth 1) 0 count (fx- left need) rsv))))))
+
+  ;; Zero-allocation pre-scan of one value of raw[..end) at off; validates every tag, bound, reservation, depth,
+  ;; UTF-8 slice, finite f64, i61 range, and heap charge before any allocation occurs.
+  (def- scan-mv ((raw str) (end i64) (off i64) (depth i64) (left i64) (rsv i64)) -> (values i64 i64 i64)
+    (if (fx>= off (fx- end rsv))
+      (values off left 7)
+      (let ((tag (byte raw off))
+            (p (fx+ off 1)))
+        (cond
+          ((or (fx= tag 0) (fx= tag 1) (fx= tag 2)) (values p left 0))
+          ((fx= tag 3) (scan-word raw end p left rsv nil))
+          ((fx= tag 4) (scan-word raw end p left rsv t))
+          ((fx= tag 5) (scan-blob raw end p left rsv t))
+          ((fx= tag 6) (scan-blob raw end p left rsv nil))
+          ((fx= tag 7) (scan-list raw end p depth left rsv))
+          (t (values off left 8))))))
+
+  ;; Decode an 8-byte scalar (integer or f64) at off inline with zero temporary allocations at -O1 and -O2.
+  (def- dec-word ((raw str) (end i64) (off i64) (left i64) (rsv i64) (real? bool) (cs Consts))
+      -> (values Mv i64 i64 i64)
+    (cond
+      ((fx> (fx+ off 8) (fx- end rsv)) (values (consts-v-null cs) off left 7))
+      (real?
+       (if (not (fx= (fxand (bytes-u32-at raw (fx+ off 4)) 2146435072) 2146435072))
+         (values (MvReal (bytes-f64-at raw off)) (fx+ off 8) left 0)
+         (values (consts-v-null cs) off left 10)))
+      (t (let* ((lo (bytes-u32-at raw off))
+                (hi (bytes-u32-at raw (fx+ off 4)))
+                (top4 (fxand hi 4026531840)))
+           (cond
+             ((fx= top4 0) (values (MvInt (fxor lo (fxshl hi 32))) (fx+ off 8) left 0))
+             ((fx= top4 4026531840)
+              (let ((low60 (fxor lo (fxshl (fxand hi 268435455) 32))))
+                (values (MvInt (fx+ (dbt/DB-I61-MIN) low60)) (fx+ off 8) left 0)))
+             (t (values (consts-v-null cs) off left 9)))))))
+
+  ;; Decode a list header at off and its values. The count is checked against the list limit, the bytes left after
+  ;; the rsv bytes reserved for later values of enclosing lists (every value takes at least one), the depth limit and
+  ;; the heap budget (the vector's slot charge and every element's reservation) before the element vector is
+  ;; allocated, so the live element slots of all pending lists never exceed the message's own bytes.
+  (def- dec-list ((raw str) (end i64) (off i64) (depth i64) (left i64) (rsv i64) (cs Consts))
+      -> (values Mv i64 i64 i64)
+    (if (fx> (fx+ off 4) (fx- end rsv))
+      (values (consts-v-null cs) off left 7)
+      (let* ((count (bytes-u32-at raw off))
+             (start (fx+ off 4))
+             (need (fx+ (ADMP-SLOT-CHARGE) (fx* count (ADMP-VALUE-CHARGE)))))
+        (cond
+          ((fx> count (ADMP-MAX-LIST-ITEMS)) (values (consts-v-null cs) off left 12))
+          ((fx> count (fx- (fx- end start) rsv)) (values (consts-v-null cs) off left 7))
+          ((fx> need left) (values (consts-v-null cs) off left 14))
+          ((fx= count 0) (values (MvList (vec)) start (fx- left need) 0))
+          ((fx>= depth (ADMP-MAX-DEPTH)) (values (consts-v-null cs) off left 13))
+          (t (dec-items raw end start (fx+ depth 1) (vec-make count (consts-v-null cs)) 0 count (fx- left need) rsv
+                        cs))))))
+
+  ;; Decode one value of raw[..end) at off at nesting level depth, with left bytes of heap budget (its own
+  ;; reservation already charged) and rsv bytes reserved for later values of enclosing lists. The recursion depth
+  ;; is bounded by ADMP-MAX-DEPTH.
+  (def- dec-mv ((raw str) (end i64) (off i64) (depth i64) (left i64) (rsv i64) (cs Consts))
+      -> (values Mv i64 i64 i64)
+    (if (fx>= off (fx- end rsv))
+      (values (consts-v-null cs) off left 7)
+      (let ((tag (byte raw off))
+            (p (fx+ off 1)))
+        (cond
+          ((fx= tag 0) (values (consts-v-null cs) p left 0))
+          ((fx= tag 1) (values (consts-v-false cs) p left 0))
+          ((fx= tag 2) (values (consts-v-true cs) p left 0))
+          ((fx= tag 3) (dec-word raw end p left rsv nil cs))
+          ((fx= tag 4) (dec-word raw end p left rsv t cs))
+          ((fx= tag 5) (dec-blob raw end p left rsv t cs))
+          ((fx= tag 6) (dec-blob raw end p left rsv nil cs))
+          ((fx= tag 7) (dec-list raw end p depth left rsv cs))
+          (t (values (consts-v-null cs) off left 8))))))
+
+  ;; Decode one message with the given magic and size limit; request? selects the operation or status check.
+  (def- decode-msg ((raw str) (magic str) (limit i64) (request? bool) (budget i64)) -> (res/Result Msg ProtoErr)
+    (let ((n (len raw)))
+      (cond
+        ((fx> n limit) (res/Err (ProtoTooLarge)))
+        ((fx< n (ADMP-MIN-BYTES)) (res/Err (ProtoBadLength)))
+        ((not (fx= (bytes-u32-at raw 8) n)) (res/Err (ProtoBadLength)))
+        ((not (string-eq-at raw 0 magic)) (res/Err (ProtoBadMagic)))
+        ((not (fx= (bytes-u32-at raw 4) (ADMP-VERSION))) (res/Err (ProtoBadVersion)))
+        ((not (fx= (bytes-crc32c raw 0 (fx- n 4)) (bytes-u32-at raw (fx- n 4)))) (res/Err (ProtoBadCrc)))
+        (t (let* ((code (bytes-u32-at raw 12))
+                  (joint (fx- (ADMP-MAX-TOTAL-BYTES) n))
+                  (cap0 (if (fx> (ADMP-MAX-HEAP-BYTES) joint) joint (ADMP-MAX-HEAP-BYTES)))
+                  (eff (if (fx> budget cap0) cap0 budget)))
+             (cond
+               ((not (if request? (admq-op-valid-p code) (admr-status-valid-p code))) (res/Err (ProtoBadCode)))
+               ((fx< eff (ADMP-VALUE-CHARGE)) (res/Err (ProtoOverBudget)))
+               (t (let ((body-end (fx- n 4))
+                        (body-budget (fx- eff (ADMP-VALUE-CHARGE))))
+                    (bind (snext _sleft serr) (scan-mv raw body-end (ADMP-HEADER-BYTES) 1 body-budget 0)
+                      (cond
+                        ((not (fx= serr 0)) (res/Err (err-of-code serr)))
+                        ((not (fx= snext body-end)) (res/Err (ProtoTrailing)))
+                        (t (let ((cs (make-consts (MvNull) (MvBool nil) (MvBool t))))
+                             (bind (v _next _left derr) (dec-mv raw body-end (ADMP-HEADER-BYTES) 1 body-budget 0 cs)
+                               (if (not (fx= derr 0))
+                                 (res/Err (err-of-code derr))
+                                 (res/Ok (make-msg code v))))))))))))))))
+
+  ;; Decode a request; budget bounds, in bytes, the heap its body may materialize (the caller's admitted budget).
+  (def admq-decode ((raw str) (budget i64)) -> (res/Result Msg ProtoErr)
+    (decode-msg raw "ADMQ" (ADMQ-MAX-BYTES) t budget))
+
+  ;; Decode a response; budget bounds, in bytes, the heap its body may materialize.
+  (def admr-decode ((raw str) (budget i64)) -> (res/Result Msg ProtoErr)
+    (decode-msg raw "ADMR" (ADMR-MAX-BYTES) nil budget)))

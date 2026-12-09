@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 196 fns, 0 structs | 15 effectful]
+% [Alien pure view (erlang) | 203 fns, 0 structs | 16 effectful]
 -module(alien_mod).
--export([xa_json_esc_str/1, xa_trace_fresh_params/3, xa_trace_param_bnds/3, xa_trace_retcnt_defs/4, xa_trace_retcounts/1, xa_cli_val_flag_p/1, xa_cli_no_typecheck_loop/1, xa_cli_no_typecheck_direct_p/0, xa_cli_no_typecheck_p/0, xa_cli_strict_types_loop/1, xa_cli_strict_types_direct_p/0, xa_cli_strict_types_p/0, xa_cflags_with_tc/3, xa_cmod_no_typecheck_p/1, xa_cmod_strict_types_p/1, xa_mt_opts_mk/6, xa_cmod_mt_opts/1, xa_cmod_target_desc/1, xa_cmod_out_obj_p/1, xa_cmod_lib_mode_p/1, xa_cmod_lib_prefix/1, xa_cmod_minos/1, xa_cmod_sdk_ver/1, xa_cflags_with_mt/2, xa_cmod_acr_preempt_p/1, xa_cmod_with_acr_preempt/1, xa_trace_cache_retcounts/1, xa_trace_retcnt/4, xa_trace_result_names/3, xa_wrap_trace_body/5, xa_maybe_trace_fn/4, xa_obj_sym/3, xa_is_local_fn_p/2, xa_fn_lbl_of/3, xa_clo_lbl_of/3, xa_ctx_alloc_slot/1, xa_ctx_alloc_slots/2, xa_ctx_restore_slot/2, xa_cg_int_into/3, xa_cg_int_fix_into/3, xa_cg_int/2, xa_cg_str_into/3, xa_cg_str/2, xa_cg_sym_lit_into/3, xa_cg_sym_lit/2, xa_init_syms_buf/3, xa_init_bigs_buf/3, xa_init_qenv_lbl/3, xa_init_preintern_qelems/5, xa_init_preintern_qmap/5, xa_init_preintern_qvec/5, xa_init_preintern_qlist/5, xa_init_preintern_qval/5, xa_init_preintern_quotes/6, xa_init_emit_str_buf/4, xa_init_qval_atom_p/1, xa_init_emit_qmap_buf/4, xa_init_emit_qvec_loop_buf/5, xa_init_emit_qvec_buf/4, xa_init_emit_qvec_heap_buf/5, xa_init_emit_qvec_heap_loop_buf/6, xa_init_emit_qlist_cons_buf/5, xa_init_emit_qlist_buf/4, xa_init_emit_qval_dst/5, xa_init_emit_qval_buf/4, xa_init_par_quotes_loop/5, xa_init_par_quote_chunk/1, xa_init_split_wquos/6, xa_init_mk_qtasks/5, xa_init_merge_qchunks/7, xa_init_stream_seq_quotes/5, xa_init_stream_par_quotes/8, xa_init_build_qval/3, xa_init_build_qmap/3, xa_init_build_qvec_loop/4, xa_init_build_qvec/3, xa_init_build_qvec_heap/4, xa_init_build_qvec_heap_loop/5, xa_init_build_qvec0_in/2, xa_qpair_split/2, xa_init_qlist_cons_loop/4, xa_init_build_qlist_spine/3, xa_init_quotes_loop/3, xa_emit_init_topcode/4, xa_emit_data_globs/3, xa_emit_data_bigslots/3, xa_emit_data_quoslots/3, xa_emit_data_symslots/3, xa_emit_data_symstrs/3, xa_emit_data_bigstrs/3, xa_emit_data_strs/3, xa_emit_data_fnclos/3, xa_build_name_set/2, xa_filter_export_names/3, xa_export_names_for/1, xa_export_uniq_p/2, xa_host_export_filter/3, xa_host_export_names_for/1, xa_jit_export_uniq_loop/2, xa_check_jit_export_uniq/1, xa_emit_data_exports_body/3, xa_emit_exports_term_onto/1, xa_emit_exports_btbl_term_onto/1, xa_parse_uint_until/6, xa_skip_digits/3, xa_skip_chunk_pfx/3, xa_parse_lam_btbl_fid/2, xa_emit_data_lam_btbl_loop/3, xa_emit_data_prof_loop/3, xa_emit_data_prof_table/2, xa_air_pool_qwords/2, xa_air_pool_qwords_find/2, xa_air_pool_qwords_copy/3, xa_air_pool_raw_data_loop/4, xa_air_pool_raw_data_aliases/3, xa_air_pool_raw_data/1, xa_build_user_data_opts/3, xa_emit_data_btbl/2, xa_build_user_data/1, xa_build_user_data_pooled/1, xa_peephole_for_mod/2, xa_take_drop/3, xa_par_reset_code/1, xa_par_collect_str_defs/3, xa_par_stream_fn/3, xa_par_add_event_defs/3, xa_par_pack_cacc/4, xa_push_nops/2, xa_par_shift_defs/3, xa_par_unpack_pvec/7, xa_par_merge_intern_map/2, xa_par_push_vec/3, xa_par_preintern_case_key/2, xa_par_preintern_case_keys/2, xa_par_preintern_case_cls/3, xa_par_preintern_head/1, xa_par_preintern_node/3, xa_par_preintern_loop/2, xa_par_preintern_defuns/2, xa_par_merge_chunks_range/18, xa_par_merge_chunks_opts/17, xa_o2_precheck_applies_p/1, xa_air_run_deferred_chk/1, xa_o2_precheck_types_with/2, xa_compile_air_a64_to_jit/3, xa_compile_air_a64_to_jit_sandbox/4, xa_compile_air_x64_to_jit/3, xa_compile_air_x64_to_jit_sandbox/4, xa_jit_host_kind/2, xa_jit_aln_std_roots/2, xa_jit_aln_demand_shake/3, xa_jit_aln_ffi_p/1, xa_jit_aln_scan_insts/4, xa_jit_aln_scan_blks/4, xa_jit_aln_scan_fns/2, xa_jit_aln_qtag/1, xa_jit_aln_qspine/2, xa_jit_aln_qmap_entries/2, xa_jit_aln_qv_ok_p/1, xa_jit_aln_tvec_loop/3, xa_jit_aln_data_ok_p/1, xa_jit_aln_whole_p/2, xa_jit_aln_compile_x64/4, xa_jit_aln_par_min/0, xa_jit_compile/3, xa_jit_compile_demand/4, xa_sbx_push_kids/8, xa_sbx_head_is/2, xa_sbx_arith_head_p/1, xa_sbx_msg_shape/0, xa_sbx_msg_cost/0, xa_sbx_step/7, xa_sbx_depth_loop/5, xa_sbx_check_depth/1, xa_jit_compile_sandbox/4, xa_jit_ext_table/2, xa_jit_x64_emit/6, xa_jit_x64_from_cmod/3, xa_jit_x64_compile/3, xa_jit_aln_fe_mod/1, xa_jit_aln_prep_fast/3, xa_jit_aln_chk_prep/1, xa_jit_aln_canon/5, xa_jit_aln_diag/2, xa_jit_aln_diag_chunk/5, xa_jit_aln_need_union/3, xa_jit_aln_diag_whole_p/3, xa_jit_aln_diag_par/2, xa_jit_aln_chk_unique/1, xa_jit_aln_checked_compile/6, xa_jit_aln_mod_weight/4, xa_jit_aln_overlap_worth_p/2, xa_jit_aln_overlap/6]).
+-export([xa_json_esc_str/1, xa_trace_fresh_params/3, xa_trace_param_bnds/3, xa_trace_retcnt_defs/4, xa_trace_retcounts/1, xa_cli_val_flag_p/1, xa_cli_no_typecheck_loop/1, xa_cli_no_typecheck_direct_p/0, xa_cli_no_typecheck_p/0, xa_cli_strict_types_loop/1, xa_cli_strict_types_direct_p/0, xa_cli_strict_types_p/0, xa_cflags_with_tc/3, xa_cflags_tc_core/6, xa_cflags_keep11/2, xa_cmod_no_typecheck_p/1, xa_cmod_strict_types_p/1, xa_mt_opts_mk/6, xa_cmod_mt_opts/1, xa_cmod_target_desc/1, xa_cmod_out_obj_p/1, xa_cmod_lib_mode_p/1, xa_cmod_lib_prefix/1, xa_cmod_minos/1, xa_cmod_sdk_ver/1, xa_mt_opts_with_strict_c_abi/2, xa_mt_opts_mk_cli/7, xa_cmod_strict_c_abi_p/1, xa_cflags_with_mt/2, xa_cmod_acr_preempt_p/1, xa_cmod_with_acr_preempt/1, xa_trace_cache_retcounts/1, xa_trace_retcnt/4, xa_trace_result_names/3, xa_wrap_trace_body/5, xa_maybe_trace_fn/4, xa_obj_sym/3, xa_is_local_fn_p/2, xa_fn_lbl_of/3, xa_clo_lbl_of/3, xa_ctx_alloc_slot/1, xa_ctx_alloc_slots/2, xa_ctx_restore_slot/2, xa_cg_int_into/3, xa_cg_int_fix_into/3, xa_cg_int/2, xa_cg_str_into/3, xa_cg_str/2, xa_cg_sym_lit_into/3, xa_cg_sym_lit/2, xa_init_syms_buf/3, xa_init_bigs_buf/3, xa_init_qenv_lbl/3, xa_init_preintern_qelems/5, xa_init_preintern_qmap/5, xa_init_preintern_qvec/5, xa_init_preintern_qlist/5, xa_init_preintern_qval/5, xa_init_preintern_quotes/6, xa_init_emit_str_buf/4, xa_init_qval_atom_p/1, xa_init_emit_qmap_buf/4, xa_init_emit_qvec_loop_buf/5, xa_init_emit_qvec_buf/4, xa_init_emit_qvec_heap_buf/5, xa_init_emit_qvec_heap_loop_buf/6, xa_init_emit_qlist_cons_buf/5, xa_init_emit_qlist_buf/4, xa_init_emit_qval_dst/5, xa_init_emit_qval_buf/4, xa_init_par_quotes_loop/5, xa_init_par_quote_chunk/1, xa_init_split_wquos/6, xa_init_mk_qtasks/5, xa_init_merge_qchunks/7, xa_init_stream_seq_quotes/5, xa_init_stream_par_quotes/8, xa_init_build_qval/3, xa_init_build_qmap/3, xa_init_build_qvec_loop/4, xa_init_build_qvec/3, xa_init_build_qvec_heap/4, xa_init_build_qvec_heap_loop/5, xa_init_build_qvec0_in/2, xa_qpair_split/2, xa_init_qlist_cons_loop/4, xa_init_build_qlist_spine/3, xa_init_quotes_loop/3, xa_emit_init_topcode/4, xa_emit_data_globs/3, xa_emit_data_bigslots/3, xa_emit_data_quoslots/3, xa_emit_data_symslots/3, xa_emit_data_symstrs/3, xa_emit_data_bigstrs/3, xa_emit_data_strs/3, xa_emit_data_fnclos/3, xa_build_name_set/2, xa_filter_export_names/3, xa_export_names_for/1, xa_export_uniq_p/2, xa_host_export_filter/3, xa_host_export_names_for/1, xa_jit_export_uniq_loop/2, xa_check_jit_export_uniq/1, xa_emit_data_exports_body/3, xa_emit_exports_term_onto/1, xa_emit_exports_btbl_term_onto/1, xa_parse_uint_until/6, xa_skip_digits/3, xa_skip_chunk_pfx/3, xa_parse_lam_btbl_fid/2, xa_emit_data_lam_btbl_loop/3, xa_emit_data_prof_loop/3, xa_emit_data_prof_table/2, xa_air_pool_qwords/2, xa_air_pool_qwords_find/2, xa_air_pool_qwords_copy/3, xa_air_pool_raw_data_loop/4, xa_air_pool_raw_data_aliases/3, xa_air_pool_raw_data/1, xa_build_user_data_opts/3, xa_emit_data_btbl/2, xa_build_user_data/1, xa_build_user_data_pooled/1, xa_peephole_for_mod/2, xa_take_drop/3, xa_par_reset_code/1, xa_par_collect_str_defs/3, xa_par_stream_fn/3, xa_par_add_event_defs/3, xa_par_pack_cacc/4, xa_push_nops/2, xa_par_shift_defs/3, xa_par_unpack_pvec/7, xa_par_merge_intern_map/2, xa_par_push_vec/3, xa_par_preintern_case_key/2, xa_par_preintern_case_keys/2, xa_par_preintern_case_cls/3, xa_par_preintern_head/1, xa_par_preintern_node/3, xa_par_preintern_loop/2, xa_par_preintern_defuns/2, xa_par_merge_chunks_range/18, xa_par_merge_chunks_opts/17, xa_o2_precheck_applies_p/1, xa_air_run_deferred_chk/1, xa_o2_precheck_types_with/2, xa_compile_air_a64_to_jit/3, xa_compile_air_a64_to_jit_sandbox/4, xa_compile_air_x64_to_jit/3, xa_compile_air_x64_to_jit_sandbox/4, xa_jit_host_kind/2, xa_jit_aln_std_roots/2, xa_jit_aln_demand_shake/3, xa_jit_aln_ffi_p/1, xa_jit_aln_scan_insts/4, xa_jit_aln_scan_blks/4, xa_jit_aln_scan_fns/2, xa_jit_aln_qtag/1, xa_jit_aln_qspine/2, xa_jit_aln_qmap_entries/2, xa_jit_aln_qv_ok_p/1, xa_jit_aln_tvec_loop/3, xa_jit_aln_data_ok_p/1, xa_jit_aln_whole_p/2, xa_jit_aln_compile_x64/4, xa_jit_aln_par_min/0, xa_jit_compile/3, xa_jit_compile_demand/4, xa_sbx_push_kids/8, xa_sbx_head_is/2, xa_sbx_arith_head_p/1, xa_sbx_msg_shape/0, xa_sbx_msg_cost/0, xa_sbx_step/7, xa_sbx_depth_loop/5, xa_sbx_check_depth/1, xa_jit_compile_sandbox/4, xa_jit_ext_table/2, xa_jit_x64_emit/6, xa_jit_x64_from_cmod/3, xa_jit_x64_compile/3, xa_jit_aln_fe_mod/1, xa_jit_aln_prep_fast/3, xa_jit_aln_chk_prep/1, xa_jit_aln_canon/5, xa_jit_aln_diag/2, xa_jit_aln_diag_chunk/5, xa_jit_aln_need_union/3, xa_jit_aln_diag_whole_p/3, xa_jit_aln_diag_par/2, xa_jit_aln_chk_unique/1, xa_jit_aln_checked_compile/6, xa_jit_aln_mod_weight/4, xa_jit_aln_overlap_worth_p/2, xa_jit_aln_overlap/6]).
 -export_type([xa_comp_str_list/0, xa_comp_str_pair/0, xa_comp_u64_map/0, xa_comp_alist/2, xa_comp_str_alist/1, xa_comp_fx_alist/1, xa_comp_pred/1]).
 
 %% List of strings used across compiler-driver symbol, export, and path tables.
@@ -203,14 +203,33 @@ xa_cli_strict_types_p() ->
         false -> nil
     end.
 
-%% Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), and slot 10 (`acr-preempt`).
+%% Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), slot 10 (`acr-preempt`), and slot 11.
 xa_cflags_with_tc(Cflags, NoTc, StrictTc) ->
     Pend = xa_nth_safe(7, Cflags),
     Mt = xa_nth_safe(9, Cflags),
     Acr = xa_nth_safe(10, Cflags),
     case ((NoTc =:= nil orelse NoTc =:= []) andalso (StrictTc =:= nil orelse StrictTc =:= [])) of
         true -> Cflags;
-        false -> case (not (Acr =:= nil orelse Acr =:= [])) of
+        false -> xa_cflags_keep11(xa_cflags_tc_core(Cflags, NoTc, StrictTc, Pend, Mt, Acr), Cflags)
+    end.
+
+%% Slots 0..10 of `cflags` with `no-tc`/`strict-tc` applied (xa-cflags-with-tc re-attaches slot 11 afterwards).
+xa_cflags_tc_core(Cflags, NoTc, StrictTc, Pend, Mt, Acr) ->
+    case (not (Acr =:= nil orelse Acr =:= [])) of
+        true -> [
+            xa_nth_safe(0, Cflags),
+            xa_nth_safe(1, Cflags),
+            xa_nth_safe(2, Cflags),
+            xa_nth_safe(3, Cflags),
+            xa_nth_safe(4, Cflags),
+            xa_nth_safe(5, Cflags),
+            (not (NoTc =:= nil orelse NoTc =:= [])),
+            Pend,
+            (not (StrictTc =:= nil orelse StrictTc =:= [])),
+            Mt,
+            Acr
+        ];
+        false -> case (not (Mt =:= nil orelse Mt =:= [])) of
             true -> [
                 xa_nth_safe(0, Cflags),
                 xa_nth_safe(1, Cflags),
@@ -221,11 +240,33 @@ xa_cflags_with_tc(Cflags, NoTc, StrictTc) ->
                 (not (NoTc =:= nil orelse NoTc =:= [])),
                 Pend,
                 (not (StrictTc =:= nil orelse StrictTc =:= [])),
-                Mt,
-                Acr
+                Mt
             ];
-            false -> case (not (Mt =:= nil orelse Mt =:= [])) of
-                true -> [
+            false -> case (StrictTc =:= nil orelse StrictTc =:= []) of
+                true -> case (Pend =:= nil orelse Pend =:= []) of
+                    true ->
+                        [
+                            xa_nth_safe(0, Cflags),
+                            xa_nth_safe(1, Cflags),
+                            xa_nth_safe(2, Cflags),
+                            xa_nth_safe(3, Cflags),
+                            xa_nth_safe(4, Cflags),
+                            xa_nth_safe(5, Cflags),
+                            true
+                        ];
+                    false ->
+                        [
+                            xa_nth_safe(0, Cflags),
+                            xa_nth_safe(1, Cflags),
+                            xa_nth_safe(2, Cflags),
+                            xa_nth_safe(3, Cflags),
+                            xa_nth_safe(4, Cflags),
+                            xa_nth_safe(5, Cflags),
+                            true,
+                            Pend
+                        ]
+                end;
+                false -> [
                     xa_nth_safe(0, Cflags),
                     xa_nth_safe(1, Cflags),
                     xa_nth_safe(2, Cflags),
@@ -234,47 +275,19 @@ xa_cflags_with_tc(Cflags, NoTc, StrictTc) ->
                     xa_nth_safe(5, Cflags),
                     (not (NoTc =:= nil orelse NoTc =:= [])),
                     Pend,
-                    (not (StrictTc =:= nil orelse StrictTc =:= [])),
-                    Mt
-                ];
-                false -> case (StrictTc =:= nil orelse StrictTc =:= []) of
-                    true -> case (Pend =:= nil orelse Pend =:= []) of
-                        true ->
-                            [
-                                xa_nth_safe(0, Cflags),
-                                xa_nth_safe(1, Cflags),
-                                xa_nth_safe(2, Cflags),
-                                xa_nth_safe(3, Cflags),
-                                xa_nth_safe(4, Cflags),
-                                xa_nth_safe(5, Cflags),
-                                true
-                            ];
-                        false ->
-                            [
-                                xa_nth_safe(0, Cflags),
-                                xa_nth_safe(1, Cflags),
-                                xa_nth_safe(2, Cflags),
-                                xa_nth_safe(3, Cflags),
-                                xa_nth_safe(4, Cflags),
-                                xa_nth_safe(5, Cflags),
-                                true,
-                                Pend
-                            ]
-                    end;
-                    false -> [
-                        xa_nth_safe(0, Cflags),
-                        xa_nth_safe(1, Cflags),
-                        xa_nth_safe(2, Cflags),
-                        xa_nth_safe(3, Cflags),
-                        xa_nth_safe(4, Cflags),
-                        xa_nth_safe(5, Cflags),
-                        (not (NoTc =:= nil orelse NoTc =:= [])),
-                        Pend,
-                        true
-                    ]
-                end
+                    true
+                ]
             end
         end
+    end.
+
+%% `ncf` with slot 11 (the `fp-contract=fast` key) of the original `cf` re-attached, padding with nil; `ncf` itself when
+%% `cf` has no slot 11, so every rebuilder keeps the default flag list (and every object) byte-identical.
+xa_cflags_keep11(Ncf, Cf) ->
+    K = xa_nth_safe(11, Cf),
+    case (K =:= nil orelse K =:= []) of
+        true -> Ncf;
+        false -> xa_xao_cflags_put11(Ncf, 0, K, nil)
     end.
 
 %% Report whether static type checking is disabled on `mod` (`cflags` slot 6 = `no-tc`).
@@ -336,65 +349,125 @@ xa_cmod_sdk_ver(Mod) ->
         false -> 0
     end.
 
-%% Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8 and slot 10 (`acr-preempt`).
+%% Return `mt-opts` with slot 7 (`strict-c-abi`) set when `strict-p` is non-nil, preserving slots 0..6; else `mo` unchanged.
+xa_mt_opts_with_strict_c_abi(Mo, StrictP) ->
+    case (StrictP =:= nil orelse StrictP =:= []) of
+        true -> Mo;
+        false ->
+            [
+                case (is_list(Mo) andalso Mo =/= []) of
+                    true -> xa_nth_safe(0, Mo);
+                    false -> nil
+                end,
+                case (is_list(Mo) andalso Mo =/= []) of
+                    true -> xa_nth_safe(1, Mo);
+                    false -> nil
+                end,
+                case (is_list(Mo) andalso Mo =/= []) of
+                    true -> xa_nth_safe(2, Mo);
+                    false -> nil
+                end,
+                case (is_list(Mo) andalso Mo =/= []) of
+                    true -> xa_nth_safe(3, Mo);
+                    false -> ""
+                end,
+                case (is_list(Mo) andalso Mo =/= []) of
+                    true -> xa_nth_safe(4, Mo);
+                    false -> 0
+                end,
+                case (is_list(Mo) andalso Mo =/= []) of
+                    true -> xa_nth_safe(5, Mo);
+                    false -> 0
+                end,
+                case (is_list(Mo) andalso Mo =/= []) of
+                    true -> xa_nth_safe(6, Mo);
+                    false -> nil
+                end,
+                true
+            ]
+    end.
+
+%% Construct `mt-opts` with optional AArch64 LSE override and CLI `--strict-c-abi` flag attached.
+% !caps: (!io !try)
+xa_mt_opts_mk_cli(TgtDesc, OutObjP, LibModeP, LibPrefix, Minos, SdkVer, LseMode) ->
+    xa_mt_opts_with_strict_c_abi(
+        xa_be_a64_mt_opts_with_lse(
+            xa_mt_opts_mk(TgtDesc, OutObjP, LibModeP, LibPrefix, Minos, SdkVer),
+            LseMode
+        ),
+        xa_ffi_cli_strict_c_abi_p()
+    ).
+
+%% Return non-nil when `--strict-c-abi` is active on `mod` (`mt-opts` slot 7).
+xa_cmod_strict_c_abi_p(Mod) ->
+    Mo = xa_cmod_mt_opts(Mod),
+    ((is_list(Mo) andalso Mo =/= []) andalso (not al_null(xa_nth_safe(7, Mo)))).
+
+%% Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8, slot 10 (`acr-preempt`) and slot 11.
 xa_cflags_with_mt(Cflags, MtOpts) ->
     case (MtOpts =:= nil orelse MtOpts =:= []) of
         true -> Cflags;
         false ->
             Acr = xa_nth_safe(10, Cflags),
-            case (not (Acr =:= nil orelse Acr =:= [])) of
-                true ->
-                    [
-                        xa_nth_safe(0, Cflags),
-                        xa_nth_safe(1, Cflags),
-                        xa_nth_safe(2, Cflags),
-                        xa_nth_safe(3, Cflags),
-                        xa_nth_safe(4, Cflags),
-                        xa_nth_safe(5, Cflags),
-                        xa_nth_safe(6, Cflags),
-                        xa_nth_safe(7, Cflags),
-                        xa_nth_safe(8, Cflags),
-                        MtOpts,
-                        Acr
-                    ];
-                false ->
-                    [
-                        xa_nth_safe(0, Cflags),
-                        xa_nth_safe(1, Cflags),
-                        xa_nth_safe(2, Cflags),
-                        xa_nth_safe(3, Cflags),
-                        xa_nth_safe(4, Cflags),
-                        xa_nth_safe(5, Cflags),
-                        xa_nth_safe(6, Cflags),
-                        xa_nth_safe(7, Cflags),
-                        xa_nth_safe(8, Cflags),
-                        MtOpts
-                    ]
-            end
+            xa_cflags_keep11(
+                case (not (Acr =:= nil orelse Acr =:= [])) of
+                    true ->
+                        [
+                            xa_nth_safe(0, Cflags),
+                            xa_nth_safe(1, Cflags),
+                            xa_nth_safe(2, Cflags),
+                            xa_nth_safe(3, Cflags),
+                            xa_nth_safe(4, Cflags),
+                            xa_nth_safe(5, Cflags),
+                            xa_nth_safe(6, Cflags),
+                            xa_nth_safe(7, Cflags),
+                            xa_nth_safe(8, Cflags),
+                            MtOpts,
+                            Acr
+                        ];
+                    false ->
+                        [
+                            xa_nth_safe(0, Cflags),
+                            xa_nth_safe(1, Cflags),
+                            xa_nth_safe(2, Cflags),
+                            xa_nth_safe(3, Cflags),
+                            xa_nth_safe(4, Cflags),
+                            xa_nth_safe(5, Cflags),
+                            xa_nth_safe(6, Cflags),
+                            xa_nth_safe(7, Cflags),
+                            xa_nth_safe(8, Cflags),
+                            MtOpts
+                        ]
+                end,
+                Cflags
+            )
     end.
 
 %% Report whether ACR preemption is active on `mod` (`cflags` slot 10).
 xa_cmod_acr_preempt_p(Mod) ->
     (not al_null(xa_nth_safe(10, xa_cmod_cflags(Mod)))).
 
-%% Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9.
+%% Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9 and slot 11.
 xa_cmod_with_acr_preempt(Mod) ->
     Cf = xa_cmod_cflags(Mod),
     xa_cmod_set_cflags(
         Mod,
-        [
-            xa_nth_safe(0, Cf),
-            xa_nth_safe(1, Cf),
-            xa_nth_safe(2, Cf),
-            xa_nth_safe(3, Cf),
-            xa_nth_safe(4, Cf),
-            xa_nth_safe(5, Cf),
-            xa_nth_safe(6, Cf),
-            xa_nth_safe(7, Cf),
-            xa_nth_safe(8, Cf),
-            xa_nth_safe(9, Cf),
-            true
-        ]
+        xa_cflags_keep11(
+            [
+                xa_nth_safe(0, Cf),
+                xa_nth_safe(1, Cf),
+                xa_nth_safe(2, Cf),
+                xa_nth_safe(3, Cf),
+                xa_nth_safe(4, Cf),
+                xa_nth_safe(5, Cf),
+                xa_nth_safe(6, Cf),
+                xa_nth_safe(7, Cf),
+                xa_nth_safe(8, Cf),
+                xa_nth_safe(9, Cf),
+                true
+            ],
+            Cf
+        )
     ).
 
 %% Compute and cache per-function return-value counts in `cflags` once when `--trace` is active.
@@ -405,19 +478,22 @@ xa_trace_cache_retcounts(Mod) ->
             Cf = xa_cmod_cflags(Mod),
             xa_cmod_set_cflags(
                 Mod,
-                xa_cflags_with_tc(
-                    [
-                        al_nth(0, Cf),
-                        al_nth(1, Cf),
-                        al_nth(2, Cf),
-                        al_nth(3, Cf),
-                        xa_trace_retcounts(Mod),
-                        xa_nth_safe(5, Cf),
-                        nil,
-                        xa_nth_safe(7, Cf)
-                    ],
-                    xa_nth_safe(6, Cf),
-                    xa_nth_safe(8, Cf)
+                xa_cflags_keep11(
+                    xa_cflags_with_tc(
+                        [
+                            al_nth(0, Cf),
+                            al_nth(1, Cf),
+                            al_nth(2, Cf),
+                            al_nth(3, Cf),
+                            xa_trace_retcounts(Mod),
+                            xa_nth_safe(5, Cf),
+                            nil,
+                            xa_nth_safe(7, Cf)
+                        ],
+                        xa_nth_safe(6, Cf),
+                        xa_nth_safe(8, Cf)
+                    ),
+                    Cf
                 )
             )
     end.
@@ -1880,6 +1956,36 @@ xa_par_add_event_defs(Evts, Tbl, Acc) ->
             end
     end.
 
+%% Pack bytes `[lo, hi)` (`1 <= hi - lo <= 6`) of `s` little-endian into a fixnum code chunk (`len` in bits 56..63).
+% local
+xa_par_pack_str_word(S, Lo, Hi, Shift, Acc) ->
+    case (Lo >= Hi) of
+        true -> Acc;
+        false ->
+            xa_par_pack_str_word(
+                S,
+                al_wrap((Lo + 1)),
+                Hi,
+                al_wrap((Shift + 8)),
+                (Acc bor al_wrap((al_at(S, Lo) bsl (Shift band 63))))
+            )
+    end.
+
+%% Split a raw byte-string chunk in reverse code accumulator `cacc` into 1..6 byte packed fixnum chunks for `i64-vec`.
+% local
+xa_par_pack_str(S, Pos, Cacc, RevIdx, PkFwd, RelsFwd) ->
+    case (Pos =< 0) of
+        true -> xa_par_pack_cacc(Cacc, RevIdx, PkFwd, RelsFwd);
+        false ->
+            K = case (Pos >= 6) of
+                true -> 6;
+                false -> Pos
+            end,
+            Lo = al_wrap((Pos - K)),
+            W = xa_par_pack_str_word(S, Lo, Pos, 0, al_wrap((K bsl 56))),
+            xa_par_pack_str(S, Lo, Cacc, al_wrap((RevIdx + 1)), al_cons(W, PkFwd), RelsFwd)
+    end.
+
 %% Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer.
 xa_par_pack_cacc(Cacc, RevIdx, PkFwd, RelsFwd) ->
     case (Cacc =:= nil orelse Cacc =:= []) of
@@ -1887,14 +1993,16 @@ xa_par_pack_cacc(Cacc, RevIdx, PkFwd, RelsFwd) ->
         false ->
             El = al_car(Cacc),
             case (is_list(El) andalso El =/= []) of
-                true ->
-                    xa_par_pack_cacc(
-                        al_cdr(Cacc),
-                        al_wrap((RevIdx + 1)),
-                        al_cons(0, PkFwd),
-                        al_cons(al_cons(RevIdx, El), RelsFwd)
-                    );
-                false -> xa_par_pack_cacc(al_cdr(Cacc), al_wrap((RevIdx + 1)), al_cons(El, PkFwd), RelsFwd)
+                true -> xa_par_pack_cacc(
+                    al_cdr(Cacc),
+                    al_wrap((RevIdx + 1)),
+                    al_cons(0, PkFwd),
+                    al_cons(al_cons(RevIdx, El), RelsFwd)
+                );
+                false -> case is_list(El) of
+                    true -> xa_par_pack_str(El, al_len(El), al_cdr(Cacc), RevIdx, PkFwd, RelsFwd);
+                    false -> xa_par_pack_cacc(al_cdr(Cacc), al_wrap((RevIdx + 1)), al_cons(El, PkFwd), RelsFwd)
+                end
             end
     end.
 

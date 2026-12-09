@@ -8,7 +8,7 @@
   (import ml.num :as num)
   (import ml.bin_codec :as bc)
   (import ml.gpu_ir :as ir)
-  (export ptx-ident sanitize-kernel-name emit-ptx)
+  (export ptx-ident sanitize-kernel-name emit-ptx emit-ptx-launch-abi)
 
   ;; ---------------------------------------------------------------------------
   ;; Identifier sanitization and numeric literal formatting
@@ -890,11 +890,16 @@
 
   ;; Emits a global or shared store instruction of val-reg to addr-reg for GIR scalar type ty.
   (def- emit-store-inst ((st EmitState) (space str) (ty sym) (addr str) (val str)) -> EmitState
-    (if (eq ty 'bool)
-      (let* ((rt (alloc-reg st 'ru))
-             (s1 (emit-line (cdr rt) (cat "selp.u32 " (car rt) ", 1, 0, " val ";"))))
-        (emit-line s1 (cat "st." space ".u8 [" addr "], " (car rt) ";")))
-      (emit-line st (cat "st." space "." (gir-to-ptx-ty ty) " [" addr "], " val ";"))))
+    (cond
+      ((eq ty 'bool)
+       (let* ((rt (alloc-reg st 'ru))
+              (s1 (emit-line (cdr rt) (cat "selp.u32 " (car rt) ", 1, 0, " val ";"))))
+         (emit-line s1 (cat "st." space ".u8 [" addr "], " (car rt) ";"))))
+      ((eq ty 'u16)
+       (let* ((rh (alloc-reg st 'rhu))
+              (s1 (emit-line (cdr rh) (cat "cvt.u16.u32 " (car rh) ", " val ";"))))
+         (emit-line s1 (cat "st." space ".u16 [" addr "], " (car rh) ";"))))
+      (t (emit-line st (cat "st." space "." (gir-to-ptx-ty ty) " [" addr "], " val ";")))))
 
   ;; Emits PTX for global slice load with optional checked OOB handling.
   (def- emit-load-global ((st EmitState) (ty sym) (sname str) (idx-reg str)) -> (pair sym any)
@@ -1153,11 +1158,12 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Emits PTX for global slice store statement with optional checked OOB handling.
-  (def- emit-store-global ((st EmitState) (sname str) (ty sym) (idx-reg str) (val-reg str)) -> (pair sym any)
+  (def- emit-store-global ((st EmitState) (sname str) (idx-reg str) (val-reg str)) -> (pair sym any)
     (let ((sinfo (map-get-or (emitstate-slices st) sname nil)))
       (if (null sinfo)
         (cons 'err (cat "unknown slice in store-global: " sname))
-        (let* ((ptr-reg (nth 1 sinfo))
+        (let* ((ty (car sinfo))
+               (ptr-reg (nth 1 sinfo))
                (len-reg (nth 2 sinfo))
                (ruidx (alloc-reg st 'rdu))
                (s1 (emit-line (cdr ruidx) (cat "cvt.u64.s64 " (car ruidx) ", " idx-reg ";"))))
@@ -1361,7 +1367,7 @@
              (let ((rv (emit-expr (cdr (cdr ri)) (nth 4 s))))
                (if (eq (car rv) 'err)
                  rv
-                 (emit-store-global (cdr (cdr rv)) (nth 1 s) (nth 2 s)
+                 (emit-store-global (cdr (cdr rv)) (nth 1 s)
                                     (car (cdr ri)) (car (cdr rv))))))))
         ((eq tag 's-store-shared)
          (let ((ri (emit-expr st (nth 3 s))))
@@ -1476,7 +1482,7 @@
                              (cons (ir/girsmem-elem-ty s) (ir/girsmem-count s)))))))
 
   ;; Formats the PTX .param list lines for kernel parameters and optional _err_flag.
-  (def- fmt-param-decls ((ps (list ir/GirParam)) (checked bool) (acc (list str))) -> (list str)
+  (def- fmt-param-decls ((ps (list ir/GirParam)) (checked bool) (len-ty str) (acc (list str))) -> (list str)
     (if (null ps)
       (let ((all (if checked
                    (cons "    .param .u64 p__err_flag" acc)
@@ -1487,10 +1493,10 @@
              (kind (ir/girparam-kind p))
              (ty (ir/girparam-elem-ty p)))
         (if (or (eq kind 'slice-ro) (eq kind 'slice-mut))
-          (fmt-param-decls (cdr ps) checked
-                           (cons (cat "    .param .u64 p_" id "_len")
+          (fmt-param-decls (cdr ps) checked len-ty
+                           (cons (cat "    .param ." len-ty " p_" id "_len")
                                  (cons (cat "    .param .u64 p_" id "_ptr") acc)))
-          (fmt-param-decls (cdr ps) checked
+          (fmt-param-decls (cdr ps) checked len-ty
                            (cons (cat "    .param ." (gir-to-param-ty ty) " p_" id) acc))))))
 
   ;; Emits prologue parameter loads for all kernel params and optional _err_flag.
@@ -1610,10 +1616,10 @@
            (a11 (add-reg-decl a10 "u16" "rhu" (emitstate-n-rhu st))))
       (reverse a11)))
 
-  ;; Emits complete PTX source for GirKernel k targeting 'sm_80 (7.0) or 'sm_90 (7.8).
-  (def emit-ptx ((k ir/GirKernel) (target sym)) -> (pair sym any)
+  ;; Shares register and instruction lowering across the legacy and signed-numel launch ABIs.
+  (def- emit-ptx-with-abi ((k ir/GirKernel) (target sym) (launch-abi bool)) -> (pair sym any)
     (let ((hdr (cond
-                 ((eq target 'sm_80) ".version 7.0\n.target sm_80\n.address_size 64")
+                 ((eq target 'sm_80) (cat ".version " (if launch-abi "7.8" "7.0") "\n.target sm_80\n.address_size 64"))
                  ((eq target 'sm_90) ".version 7.8\n.target sm_90\n.address_size 64")
                  (t ""))))
       (if (equal hdr "")
@@ -1637,7 +1643,8 @@
                         rb
                         (let* ((st-end (emit-line (cdr rb) "ret;"))
                                (kname (sanitize-kernel-name (ir/girkernel-name k)))
-                               (p-lines (fmt-param-decls (ir/girkernel-params k) (ir/girkernel-checked k) nil))
+                               (p-lines (fmt-param-decls (ir/girkernel-params k) (ir/girkernel-checked k)
+                                                         (if launch-abi "s64" "u64") nil))
                                (p-str (if (null p-lines)
                                         ""
                                         (cat "\n" (string-join p-lines ",\n") "\n")))
@@ -1653,4 +1660,12 @@
                                                          (append reg-lines
                                                                  (append (list "")
                                                                          (append body-lines (list "}"))))))))
-                          (cons 'ok (string-join sections "\n")))))))))))))))
+                          (cons 'ok (string-join sections "\n"))))))))))))))
+
+  ;; Emits PTX using the legacy unsigned length declaration.
+  (def emit-ptx ((k ir/GirKernel) (target sym)) -> (pair sym any)
+    (emit-ptx-with-abi k target nil))
+
+  ;; Emits PTX 7.8 with pointer/signed-numel pairs for the native launcher.
+  (def emit-ptx-launch-abi ((k ir/GirKernel) (target sym)) -> (pair sym any)
+    (emit-ptx-with-abi k target t)))

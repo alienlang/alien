@@ -942,7 +942,12 @@
               (t152 (run-a64-tree-shake t151 acr-comp alien-cli qemu))
               (t153 (run-a64-w13e t152 acr-comp alien-cli qemu verbose))
               (t154 (run-a64-w13d t153 acr-comp alien-cli qemu verbose))
-              (final (run-a64-w13h t154 acr-comp alien-cli qemu verbose)))
+              (t155 (run-a64-w13h t154 acr-comp alien-cli qemu verbose))
+              (t156 (run-a64-w14a t155 acr-comp alien-cli qemu verbose))
+              (t157 (run-a64-t68 t156 acr-comp alien-cli qemu verbose))
+              (t158 (run-a64-t69 t157 acr-comp alien-cli qemu verbose))
+              (t159 (run-a64-t70 t158 acr-comp alien-cli qemu verbose))
+              (final (run-a64-w14b t159 acr-comp alien-cli qemu verbose)))
          (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at final 0))
                      " FAIL=" (str (at final 1)) " SKIP=" (str (at final 2)) " ==="))
          (if (fx= (at final 1) 0) 0 1))))))
@@ -966,6 +971,16 @@
                  " W=1")))
       (run-a64-lib-case-flags-env w1 acr-comp alien-cli qemu name "4" 240 verbose (list "--strict-types" "-O2") nil " W=4"))
     (record-skip tly "t_w13h_h3_browser_echo [aarch64]: build/alien CLI not found")))
+
+;; Wave 14B: the O(1) chunked QUIC send queue (frame carving, RESET_STREAM, flow credit, linear scaling) and multi-MiB
+;; live QUIC and HTTP/3 streams, strict at O2 on four workers and one.
+(def- run-a64-w14b ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+    (let* ((name "t_w14b_quic_tx_chunked")
+           (w4 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose (list "--strict-types" "-O2") nil
+                 " W=4")))
+      (run-a64-lib-case-flags-env w4 acr-comp alien-cli qemu name "1" 240 verbose (list "--strict-types" "-O2") nil " W=1"))
+    (record-skip tly "t_w14b_quic_tx_chunked [aarch64]: build/alien CLI not found")))
 
 ;; Wave 13A: keep-alive response reuse by identity, legacy and typed routers, varied heads and RFC 9112 rejections,
 ;; strict at both tiers, on one worker and four.
@@ -1001,6 +1016,51 @@
       (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "4" 120 verbose
         (list "-O2" "--gc-size" "65536") env " epoll W=4 GC64K"))
     (record-skip tly "t_w13d_linux_scale [aarch64]: build/alien CLI not found")))
+
+;; Run the live-nursery RSS and wake test with strict typing on both optimizer tiers.
+(def- run-a64-w14a ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+    (let* ((name "t_w14a_rss_scale")
+           (env (list (cons "ALIEN_ACR_NURSERY_MAX" nil) (cons "ALIEN_ACR_NURSERY_KB" "16")
+                      (cons "ALIEN_ACR_SLAB" "1") (cons "ALIEN_ACR_GUARD_PAGES" "0")))
+           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "1" 120 verbose
+                 (list "--strict-types") env " O1 W=1"))
+           (o2 (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "4" 120 verbose
+                 (list "--strict-types" "-O2") env " O2 W=4")))
+      (run-a64-lib-case-flags-env o2 acr-comp alien-cli qemu name "4" 120 verbose
+        (list "--strict-types" "-O2" "--gc-size" "65536") (cons (cons "ALIEN_ACR_TC_CACHE" "0") env)
+        " O2 W=4 GC64K detached"))
+    (record-skip tly "t_w14a_rss_scale [aarch64]: build/alien CLI not found")))
+
+;; Run keep-alive nursery retention and the lock-free pid-alive torture on AArch64: O1 at 4 workers, every recv park
+;; detaching its TC at 1 worker, and 8 workers.
+(def- run-a64-t68 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+    (let* ((name "t68_acr_keepalive_nursery_pid_alive")
+           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose nil nil " W=4"))
+           (c1 (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "1" 240 verbose (list "-O2")
+                 (list (cons "ALIEN_ACR_TC_CACHE" "0")) " W=1 tc-cache=0")))
+      (run-a64-lib-case-flags-env c1 acr-comp alien-cli qemu name "8" 240 verbose (list "-O2") nil " W=8"))
+    (record-skip tly "t68_acr_keepalive_nursery_pid_alive [aarch64]: build/alien CLI not found")))
+
+;; Run medium-strbuf nursery jump and GC scan-loop parity on AArch64: O1 W=4, O2 W=1 tc-cache=0, and O2 W=4 GC64K.
+(def- run-a64-t69 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+    (let* ((name "t69_acr_medium_strbuf_nursery")
+           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose nil nil " W=4"))
+           (c1 (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "1" 240 verbose (list "-O2")
+                 (list (cons "ALIEN_ACR_TC_CACHE" "0")) " W=1 tc-cache=0")))
+      (run-a64-lib-case-flags-env c1 acr-comp alien-cli qemu name "4" 240 verbose
+        (list "-O2" "--gc-size" "65536") nil " W=4 GC64K"))
+    (record-skip tly "t69_acr_medium_strbuf_nursery [aarch64]: build/alien CLI not found")))
+
+;; Run TCP hazard-pin close/ABA/kill stress and deferred timeout accuracy on AArch64 (W=4 and W=8).
+(def- run-a64-t70 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+    (let* ((name "t70_acr_tcp_pin_close_stress")
+           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose nil nil " W=4")))
+      (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "8" 240 verbose (list "-O2") nil " W=8"))
+    (record-skip tly "t70_acr_tcp_pin_close_stress [aarch64]: build/alien CLI not found")))
 
 ;; Exercise mapped peer formatting and signal delivery on AArch64 with a single worker.
 (def- run-a64-w65 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)

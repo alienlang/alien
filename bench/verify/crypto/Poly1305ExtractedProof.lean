@@ -33,6 +33,7 @@ set_option linter.unusedSimpArgs false
 
 namespace Poly1305ExtractedProof
 
+open AlienPrelude
 open Poly1305Extracted
 open Poly1305Proofs (fxWrap fxAdd fxSub fxMul fxShr fxAnd fxOr fxXor toU fromU Limbs5 FxLimbs5 toFx limbsVal
   B P1305 MASK26 ClampedR LoopInv BlockBound ReachableDomain StandaloneDomain AllLtB polyStep fxPolyStep

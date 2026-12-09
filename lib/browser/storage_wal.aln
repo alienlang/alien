@@ -1,0 +1,413 @@
+;;; lib/browser/storage_wal.aln -- Pure ADML v1 WAL persistence codec for AlienBrowser.
+;;; Reuses lib/db_mobile/log.aln (CRC32C-checksummed, salt-bound ADML v1 frames plus a final
+;;; ADML-OP-CHECKPOINT-MARKER commit-count trailer) with zero duplication and strict fail-closed budgets.
+;;; Note: CRC32C + fixed salt provides corruption and truncation detection (not cryptographic tamper auth).
+;;; 100% pure (--caps none --strict-types), zero !dyn.
+
+(module browser.storage_wal
+  (export BrowserWalState make-browserwalstate browserwalstate-p
+          browserwalstate-bookmarks browserwalstate-history
+          browserwalstate-kv browserwalstate-perms browserwalstate-last-lsn
+          browser-wal-empty browser-wal-encode browser-wal-decode
+          browser-wal-append-bookmark browser-wal-append-history
+          browser-wal-set-kv browser-wal-clear-origin-kv
+          browser-wal-to-json)
+
+  (import db_mobile.log :as log)
+  (import result :as res)
+  (import browser.limits :as lim)
+  (import browser.verify_sec :as vs)
+
+  ;; Hard fail-closed WAL budgets enforced before encoding or decoding.
+  (def- WAL-MAX-BYTES () -> i64 2097152)
+  (def- WAL-MAX-FRAMES () -> i64 4096)
+  (def- WAL-MAX-BOOKMARKS () -> i64 256)
+  (def- WAL-MAX-HISTORY () -> i64 512)
+  (def- WAL-MAX-KV () -> i64 1024)
+  (def- WAL-MAX-PERMS () -> i64 256)
+  (def- WAL-MAX-STR-BYTES () -> i64 4096)
+
+  ;; Record payload type tags stored inside ADML-OP-WRITE frames.
+  (def- REC-BOOKMARK () -> i64 1)
+  (def- REC-HISTORY () -> i64 2)
+  (def- REC-KV-SET () -> i64 3)
+  (def- REC-KV-CLEAR () -> i64 4)
+  (def- REC-PERM-SET () -> i64 5)
+
+  ;; Persistent browser state replayed from or encoded to an ADML v1 WAL.
+  (struct BrowserWalState
+    (bookmarks (list (pair str str)))
+    (history (list (pair str str)))
+    (kv (list (pair str (pair str str))))
+    (perms (list (pair str str)))
+    (last-lsn i64))
+
+  ;; Construct an empty browser WAL state with zero entries and LSN 0.
+  (def browser-wal-empty () -> BrowserWalState
+    (make-browserwalstate nil nil nil nil 0))
+
+  ;; Check whether a string fits within the 4096 B WAL string ceiling (and non-empty when req-nonempty).
+  (def- wal-str-ok? ((s str) (req-nonempty bool)) -> bool
+    (let ((n (len s)))
+      (and (if req-nonempty (fx> n 0) t)
+           (fx<= n (WAL-MAX-STR-BYTES)))))
+
+  ;; Drop any existing pair in ps whose car equals key, preserving order.
+  (def- drop-pair-key ((ps (list (pair str str))) (key str) (acc (list (pair str str)))) -> (list (pair str str))
+    (cond
+      ((null ps) (reverse acc))
+      ((equal (car (car ps)) key) (drop-pair-key (cdr ps) key acc))
+      (t (drop-pair-key (cdr ps) key (cons (car ps) acc)))))
+
+  ;; Append or update a bookmark (url . title) while enforcing the 256-entry and 4096 B caps.
+  (def browser-wal-append-bookmark ((st BrowserWalState) (url str) (title str)) -> (res/Result BrowserWalState str)
+    (cond
+      ((not (wal-str-ok? url t)) (res/Err "ERR_WAL_LIMIT: bookmark URL must be 1..4096 bytes"))
+      ((not (wal-str-ok? title nil)) (res/Err "ERR_WAL_LIMIT: bookmark title exceeds 4096 bytes"))
+      (t
+       (let ((cleaned (drop-pair-key (browserwalstate-bookmarks st) url nil)))
+         (if (fx>= (len cleaned) (WAL-MAX-BOOKMARKS))
+           (res/Err "ERR_WAL_LIMIT: bookmark count exceeds 256")
+           (res/Ok (make-browserwalstate
+                     (append cleaned (list (cons url title)))
+                     (browserwalstate-history st)
+                     (browserwalstate-kv st)
+                     (browserwalstate-perms st)
+                     (fx+ (browserwalstate-last-lsn st) 1))))))))
+
+  ;; Append a history entry (url . title) while enforcing the 512-entry and 4096 B caps.
+  (def browser-wal-append-history ((st BrowserWalState) (url str) (title str)) -> (res/Result BrowserWalState str)
+    (cond
+      ((not (wal-str-ok? url t)) (res/Err "ERR_WAL_LIMIT: history URL must be 1..4096 bytes"))
+      ((not (wal-str-ok? title nil)) (res/Err "ERR_WAL_LIMIT: history title exceeds 4096 bytes"))
+      ((fx>= (len (browserwalstate-history st)) (WAL-MAX-HISTORY))
+       (res/Err "ERR_WAL_LIMIT: history count exceeds 512"))
+      (t
+       (res/Ok (make-browserwalstate
+                 (browserwalstate-bookmarks st)
+                 (append (browserwalstate-history st) (list (cons url title)))
+                 (browserwalstate-kv st)
+                 (browserwalstate-perms st)
+                 (fx+ (browserwalstate-last-lsn st) 1))))))
+
+  ;; Drop an existing (origin . (key . val)) entry matching both origin and key, preserving order.
+  (def- drop-kv-entry ((kvs (list (pair str (pair str str)))) (origin str) (key str)
+                       (acc (list (pair str (pair str str))))) -> (list (pair str (pair str str)))
+    (cond
+      ((null kvs) (reverse acc))
+      ((and (equal (car (car kvs)) origin) (equal (car (cdr (car kvs))) key))
+       (drop-kv-entry (cdr kvs) origin key acc))
+      (t (drop-kv-entry (cdr kvs) origin key (cons (car kvs) acc)))))
+
+  ;; Set an origin-partitioned KV entry while enforcing the 1024-entry and 4096 B caps.
+  (def browser-wal-set-kv ((st BrowserWalState) (origin str) (key str) (val str)) -> (res/Result BrowserWalState str)
+    (cond
+      ((not (wal-str-ok? origin t)) (res/Err "ERR_WAL_LIMIT: KV origin must be 1..4096 bytes"))
+      ((not (wal-str-ok? key t)) (res/Err "ERR_WAL_LIMIT: KV key must be 1..4096 bytes"))
+      ((not (wal-str-ok? val nil)) (res/Err "ERR_WAL_LIMIT: KV value exceeds 4096 bytes"))
+      (t
+       (let ((cleaned (drop-kv-entry (browserwalstate-kv st) origin key nil)))
+         (if (fx>= (len cleaned) (WAL-MAX-KV))
+           (res/Err "ERR_WAL_LIMIT: KV entry count exceeds 1024")
+           (res/Ok (make-browserwalstate
+                     (browserwalstate-bookmarks st)
+                     (browserwalstate-history st)
+                     (append cleaned (list (cons origin (cons key val))))
+                     (browserwalstate-perms st)
+                     (fx+ (browserwalstate-last-lsn st) 1))))))))
+
+  ;; Filter out all KV entries belonging to a specific origin, preserving remaining order.
+  (def- drop-origin-kv ((kvs (list (pair str (pair str str)))) (origin str)
+                        (acc (list (pair str (pair str str))))) -> (list (pair str (pair str str)))
+    (cond
+      ((null kvs) (reverse acc))
+      ((equal (car (car kvs)) origin) (drop-origin-kv (cdr kvs) origin acc))
+      (t (drop-origin-kv (cdr kvs) origin (cons (car kvs) acc)))))
+
+  ;; Clear all KV entries for one origin without affecting any other origin partition.
+  (def browser-wal-clear-origin-kv ((st BrowserWalState) (origin str)) -> BrowserWalState
+    (make-browserwalstate
+      (browserwalstate-bookmarks st)
+      (browserwalstate-history st)
+      (drop-origin-kv (browserwalstate-kv st) origin nil)
+      (browserwalstate-perms st)
+      (fx+ (browserwalstate-last-lsn st) 1)))
+
+  ;; Set or update a site permission entry (origin . perm) while enforcing the 256-entry and 4096 B caps.
+  (def- set-perm ((st BrowserWalState) (origin str) (perm str)) -> (res/Result BrowserWalState str)
+    (cond
+      ((not (wal-str-ok? origin t)) (res/Err "ERR_WAL_LIMIT: perm origin must be 1..4096 bytes"))
+      ((not (wal-str-ok? perm nil)) (res/Err "ERR_WAL_LIMIT: perm value exceeds 4096 bytes"))
+      (t
+       (let ((cleaned (drop-pair-key (browserwalstate-perms st) origin nil)))
+         (if (fx>= (len cleaned) (WAL-MAX-PERMS))
+           (res/Err "ERR_WAL_LIMIT: permission count exceeds 256")
+           (res/Ok (make-browserwalstate
+                     (browserwalstate-bookmarks st)
+                     (browserwalstate-history st)
+                     (browserwalstate-kv st)
+                     (append cleaned (list (cons origin perm)))
+                     (fx+ (browserwalstate-last-lsn st) 1))))))))
+
+  ;; Encode a length-prefixed string as u32-le || bytes.
+  (def- enc-lstr ((s str)) -> str
+    (cat (bytes-u32 (len s)) s))
+
+  ;; Encode a 2-field WAL record payload (tag || lstr(a) || lstr(b)).
+  (def- enc-rec2 ((tag i64) (a str) (b str)) -> str
+    (cat (bytes-byte tag) (enc-lstr a) (enc-lstr b)))
+
+  ;; Encode a 3-field WAL record payload (tag || lstr(a) || lstr(b) || lstr(c)).
+  (def- enc-rec3 ((tag i64) (a str) (b str) (c str)) -> str
+    (cat (bytes-byte tag) (enc-lstr a) (enc-lstr b) (enc-lstr c)))
+
+  ;; Append one ADML frame with opcode `op` to frames list after checking the 2 MiB WAL byte budget.
+  (def- push-op-frame ((frs (list str)) (used i64) (salt str) (op i64) (lsn i64) (payload str))
+      -> (res/Result (pair (list str) i64) str)
+    (match (log/adml-frame-encode salt op lsn payload)
+      ((res/Err e) (res/Err (cat "ERR_WAL_ENCODE: " e)))
+      ((res/Ok fr)
+       (let ((flen (len fr)))
+         (if (not (lim/budget-allow-add? used flen (WAL-MAX-BYTES)))
+           (res/Err "ERR_WAL_LIMIT: encoded WAL exceeds 2 MiB ceiling")
+           (res/Ok (cons (cons fr frs) (fx+ used flen))))))))
+
+  ;; Append one ADML-OP-WRITE frame to frames list after checking the 2 MiB WAL byte budget.
+  (def- push-frame ((frs (list str)) (used i64) (salt str) (lsn i64) (payload str))
+      -> (res/Result (pair (list str) i64) str)
+    (push-op-frame frs used salt (log/ADML-OP-WRITE) lsn payload))
+
+  ;; Encode a list of (str . str) pairs as consecutive ADML-OP-WRITE frames.
+  (def- enc-pair-frames ((ps (list (pair str str))) (tag i64) (salt str) (lsn i64) (used i64) (frs (list str)))
+      -> (res/Result (tuple (list str) i64 i64) str)
+    (if (null ps)
+      (res/Ok (vec frs lsn used))
+      (let ((a (car (car ps))) (b (cdr (car ps))))
+        (if (or (not (wal-str-ok? a t)) (not (wal-str-ok? b nil)))
+          (res/Err "ERR_WAL_LIMIT: string entry out of bounds before encoding")
+          (match (push-frame frs used salt lsn (enc-rec2 tag a b))
+            ((res/Err e) (res/Err e))
+            ((res/Ok pr)
+             (enc-pair-frames (cdr ps) tag salt (fx+ lsn 1) (cdr pr) (car pr))))))))
+
+  ;; Encode a list of (origin . (key . val)) KV tuples as consecutive ADML-OP-WRITE frames.
+  (def- enc-kv-frames ((kvs (list (pair str (pair str str)))) (salt str) (lsn i64) (used i64) (frs (list str)))
+      -> (res/Result (tuple (list str) i64 i64) str)
+    (if (null kvs)
+      (res/Ok (vec frs lsn used))
+      (let ((o (car (car kvs))) (k (car (cdr (car kvs)))) (v (cdr (cdr (car kvs)))))
+        (if (or (not (wal-str-ok? o t)) (not (wal-str-ok? k t)) (not (wal-str-ok? v nil)))
+          (res/Err "ERR_WAL_LIMIT: KV string out of bounds before encoding")
+          (match (push-frame frs used salt lsn (enc-rec3 (REC-KV-SET) o k v))
+            ((res/Err e) (res/Err e))
+            ((res/Ok pr)
+             (enc-kv-frames (cdr kvs) salt (fx+ lsn 1) (cdr pr) (car pr))))))))
+
+  ;; Concatenate encoded chunks in order into a pre-sized string buffer.
+  (def- join-chunks! ((chunks (list str)) (sb !strbuf)) -> str
+    (if (null chunks)
+      (strbuf-to-str sb)
+      (join-chunks! (cdr chunks) (strbuf-push-str! sb (car chunks)))))
+
+  ;; Encode BrowserWalState into CRC32C-checksummed, salt-bound ADML v1 WAL bytes followed by a final
+  ;; ADML-OP-CHECKPOINT-MARKER commit-count trailer (corruption & truncation detection, not crypto tamper auth).
+  ;; Enforces all entry count, frame count (<= 4096 incl. trailer), string (<= 4096 B), and byte (<= 2 MiB) budgets.
+  (def browser-wal-encode ((st BrowserWalState) (salt str)) -> (res/Result str str)
+    (let* ((bms (browserwalstate-bookmarks st))
+           (hs (browserwalstate-history st))
+           (kvs (browserwalstate-kv st))
+           (ps (browserwalstate-perms st))
+           (nb (len bms))
+           (nh (len hs))
+           (nk (len kvs))
+           (np (len ps))
+           (tot (fx+ (fx+ nb nh) (fx+ nk np))))
+      (cond
+        ((not (fx= (len salt) 8)) (res/Err "ERR_WAL_SALT: salt must be exactly 8 bytes"))
+        ((fx> nb (WAL-MAX-BOOKMARKS)) (res/Err "ERR_WAL_LIMIT: bookmark count exceeds 256"))
+        ((fx> nh (WAL-MAX-HISTORY)) (res/Err "ERR_WAL_LIMIT: history count exceeds 512"))
+        ((fx> nk (WAL-MAX-KV)) (res/Err "ERR_WAL_LIMIT: KV count exceeds 1024"))
+        ((fx> np (WAL-MAX-PERMS)) (res/Err "ERR_WAL_LIMIT: permission count exceeds 256"))
+        ((fx> (fx+ tot 1) (WAL-MAX-FRAMES)) (res/Err "ERR_WAL_LIMIT: frame count exceeds 4096"))
+        (t
+         (match (log/adml-header-encode 1 salt 1)
+           ((res/Err e) (res/Err (cat "ERR_WAL_HEADER: " e)))
+           ((res/Ok hdr)
+            (match (enc-pair-frames bms (REC-BOOKMARK) salt 1 (len hdr) (list hdr))
+              ((res/Err e) (res/Err e))
+              ((res/Ok r1)
+               (match (enc-pair-frames hs (REC-HISTORY) salt (vec-ref r1 1) (vec-ref r1 2) (vec-ref r1 0))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok r2)
+                  (match (enc-kv-frames kvs salt (vec-ref r2 1) (vec-ref r2 2) (vec-ref r2 0))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok r3)
+                     (match (enc-pair-frames ps (REC-PERM-SET) salt (vec-ref r3 1) (vec-ref r3 2) (vec-ref r3 0))
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok r4)
+                        (match (push-op-frame (vec-ref r4 0) (vec-ref r4 2) salt (log/ADML-OP-CHECKPOINT-MARKER)
+                                              (vec-ref r4 1) (bytes-u32 tot))
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok pr)
+                           (res/Ok (join-chunks! (reverse (car pr)) (strbuf-new (cdr pr))))))))))))))))))))
+
+  ;; Decode one length-prefixed string at pos within payload, enforcing the 4096 B string cap.
+  (def- dec-lstr ((p str) (pos i64) (end i64)) -> (res/Result (pair str i64) str)
+    (if (fx> (fx+ pos 4) end)
+      (res/Err "ERR_WAL_CORRUPT: truncated string length")
+      (let ((n (bytes-u32-at p pos)) (p1 (fx+ pos 4)))
+        (if (or (fx< n 0) (fx> n (WAL-MAX-STR-BYTES)) (fx> (fx+ p1 n) end))
+          (res/Err "ERR_WAL_CORRUPT: string length out of bounds")
+          (res/Ok (cons (sub p p1 (fx+ p1 n)) (fx+ p1 n)))))))
+
+  ;; Decode and apply one ADML-OP-WRITE record payload to BrowserWalState, rejecting trailing bytes.
+  (def- apply-record ((st BrowserWalState) (p str)) -> (res/Result BrowserWalState str)
+    (let ((n (len p)))
+      (if (fx< n 1)
+        (res/Err "ERR_WAL_CORRUPT: empty record payload")
+        (let ((tag (byte p 0)))
+          (cond
+            ((or (fx= tag (REC-BOOKMARK)) (fx= tag (REC-HISTORY)) (fx= tag (REC-PERM-SET)))
+             (match (dec-lstr p 1 n)
+               ((res/Err e) (res/Err e))
+               ((res/Ok f1)
+                (match (dec-lstr p (cdr f1) n)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok f2)
+                   (cond
+                     ((not (fx= (cdr f2) n)) (res/Err "ERR_WAL_CORRUPT: trailing bytes in record"))
+                     ((fx= tag (REC-BOOKMARK)) (browser-wal-append-bookmark st (car f1) (car f2)))
+                     ((fx= tag (REC-HISTORY)) (browser-wal-append-history st (car f1) (car f2)))
+                     (t (set-perm st (car f1) (car f2)))))))))
+            ((fx= tag (REC-KV-SET))
+             (match (dec-lstr p 1 n)
+               ((res/Err e) (res/Err e))
+               ((res/Ok f1)
+                (match (dec-lstr p (cdr f1) n)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok f2)
+                   (match (dec-lstr p (cdr f2) n)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok f3)
+                      (if (not (fx= (cdr f3) n))
+                        (res/Err "ERR_WAL_CORRUPT: trailing bytes in KV record")
+                        (browser-wal-set-kv st (car f1) (car f2) (car f3))))))))))
+            ((fx= tag (REC-KV-CLEAR))
+             (match (dec-lstr p 1 n)
+               ((res/Err e) (res/Err e))
+               ((res/Ok f1)
+                (if (not (fx= (cdr f1) n))
+                  (res/Err "ERR_WAL_CORRUPT: trailing bytes in KV clear record")
+                  (res/Ok (browser-wal-clear-origin-kv st (car f1)))))))
+            (t (res/Err "ERR_WAL_CORRUPT: unknown WAL record tag")))))))
+
+  ;; Replay all validated ADML frames in order into BrowserWalState, requiring the final frame to be
+  ;; ADML-OP-CHECKPOINT-MARKER whose recorded u32 count equals the exact number of preceding data frames.
+  (def- replay-frames ((raw str) (frs (list log/Frame)) (st BrowserWalState) (data-cnt i64)) -> (res/Result BrowserWalState str)
+    (if (null frs)
+      (res/Err "ERR_WAL_TRUNCATED: missing ADML commit trailer frame")
+      (let ((fr (car frs)))
+        (cond
+          ((null (cdr frs))
+           (if (not (fx= (log/frame-opcode fr) (log/ADML-OP-CHECKPOINT-MARKER)))
+             (res/Err "ERR_WAL_TRUNCATED: missing ADML commit trailer frame")
+             (let ((p (log/adml-frame-payload raw fr)))
+               (cond
+                 ((not (fx= (len p) 4)) (res/Err "ERR_WAL_CORRUPT: malformed ADML commit trailer payload"))
+                 ((not (fx= (bytes-u32-at p 0) data-cnt))
+                  (res/Err "ERR_WAL_TRUNCATED: ADML commit trailer frame count mismatch"))
+                 (t (res/Ok st))))))
+          ((not (fx= (log/frame-opcode fr) (log/ADML-OP-WRITE)))
+           (res/Err "ERR_WAL_CORRUPT: unexpected ADML frame opcode"))
+          (t
+           (match (apply-record st (log/adml-frame-payload raw fr))
+             ((res/Err e) (res/Err e))
+             ((res/Ok st1) (replay-frames raw (cdr frs) st1 (fx+ data-cnt 1)))))))))
+
+  ;; Decode and CRC32C/salt-verify ADML v1 WAL bytes into BrowserWalState, failing closed on any
+  ;; truncation (including dropped trailing frames via commit-count trailer), bit-flip, salt mismatch,
+  ;; trailing garbage, or budget violation. CRC32C + fixed salt detects corruption/truncation (not crypto auth).
+  (def browser-wal-decode ((raw str) (salt str)) -> (res/Result BrowserWalState str)
+    (let ((n (len raw)))
+      (cond
+        ((not (fx= (len salt) 8)) (res/Err "ERR_WAL_SALT: salt must be exactly 8 bytes"))
+        ((fx< n (log/ADML-HEADER-BYTES)) (res/Err "ERR_WAL_TRUNCATED: WAL shorter than ADML header"))
+        ((or (fx> n (WAL-MAX-BYTES)) (fx> n (log/ADML-MAX-LOG-BYTES))
+             (not (fx= (vs/sec-wal-budget-ok n 0 (WAL-MAX-BYTES) (WAL-MAX-FRAMES)) 1)))
+         (res/Err "ERR_WAL_LIMIT: WAL payload exceeds 2 MiB ceiling"))
+        (t
+         (match (log/adml-scan raw 1 salt 1 0 0 -1 nil (WAL-MAX-FRAMES))
+           ((res/Err e) (res/Err (cat "ERR_WAL_ADML: " (log/log-err-msg e))))
+           ((res/Ok sc)
+            (cond
+              ((or (log/scan-tail-ended sc) (not (fx= (log/scan-end-offset sc) n)))
+               (res/Err "ERR_WAL_CORRUPT: truncated, bit-flipped, or trailing bytes in ADML WAL"))
+              (t
+               (let ((fcnt (len (log/scan-frames sc))))
+                 (cond
+                   ((fx< fcnt 1) (res/Err "ERR_WAL_TRUNCATED: missing ADML commit trailer frame"))
+                   ((or (fx> fcnt (WAL-MAX-FRAMES))
+                        (not (fx= (vs/sec-wal-budget-ok n fcnt (WAL-MAX-BYTES) (WAL-MAX-FRAMES)) 1)))
+                    (res/Err "ERR_WAL_LIMIT: WAL frame count exceeds Lean budget"))
+                   (t
+                    (match (replay-frames raw (log/scan-frames sc) (browser-wal-empty) 0)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok st) (res/Ok st))))))))))))))
+
+  ;; Push a single JSON-escaped string into sb.
+  (def- push-json-str-loop! ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      (strbuf-push-byte! sb 34)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34) (push-json-str-loop! s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+          ((fx= b 92) (push-json-str-loop! s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+          ((fx= b 10) (push-json-str-loop! s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+          ((fx= b 13) (push-json-str-loop! s (fx+ i 1) n (strbuf-push-str! sb "\\r")))
+          ((fx= b 9) (push-json-str-loop! s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
+          ((fx< b 32) (push-json-str-loop! s (fx+ i 1) n (strbuf-push-byte! sb 32)))
+          (t (push-json-str-loop! s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  ;; Emit a quoted JSON string literal into sb.
+  (def- push-json-str! ((sb !strbuf) (s str)) -> !strbuf
+    (push-json-str-loop! s 0 (len s) (strbuf-push-byte! sb 34)))
+
+  ;; Serialize a list of (str . str) pairs as a JSON array of [a,b] tuples.
+  (def- push-json-pairs! ((ps (list (pair str str))) (first? bool) (sb !strbuf)) -> !strbuf
+    (if (null ps)
+      (strbuf-push-byte! sb 93)
+      (let* (((s1 !strbuf) (if first? sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (strbuf-push-byte! s1 91))
+             ((s3 !strbuf) (push-json-str! s2 (car (car ps))))
+             ((s4 !strbuf) (strbuf-push-byte! s3 44))
+             ((s5 !strbuf) (push-json-str! s4 (cdr (car ps))))
+             ((s6 !strbuf) (strbuf-push-byte! s5 93)))
+        (push-json-pairs! (cdr ps) nil s6))))
+
+  ;; Serialize a list of (origin . (key . val)) KV entries as a JSON array of [origin,key,val] tuples.
+  (def- push-json-kv! ((kvs (list (pair str (pair str str)))) (first? bool) (sb !strbuf)) -> !strbuf
+    (if (null kvs)
+      (strbuf-push-byte! sb 93)
+      (let* (((s1 !strbuf) (if first? sb (strbuf-push-byte! sb 44)))
+             ((s2 !strbuf) (strbuf-push-byte! s1 91))
+             ((s3 !strbuf) (push-json-str! s2 (car (car kvs))))
+             ((s4 !strbuf) (strbuf-push-byte! s3 44))
+             ((s5 !strbuf) (push-json-str! s4 (car (cdr (car kvs)))))
+             ((s6 !strbuf) (strbuf-push-byte! s5 44))
+             ((s7 !strbuf) (push-json-str! s6 (cdr (cdr (car kvs)))))
+             ((s8 !strbuf) (strbuf-push-byte! s7 93)))
+        (push-json-kv! (cdr kvs) nil s8))))
+
+  ;; Render BrowserWalState as a compact deterministic JSON summary string.
+  (def browser-wal-to-json ((st BrowserWalState)) -> str
+    (let* (((s0 !strbuf) (strbuf-push-str! (strbuf-new 256) "{\"last_lsn\":"))
+           ((s1 !strbuf) (strbuf-push-str! s0 (str (browserwalstate-last-lsn st))))
+           ((s2 !strbuf) (strbuf-push-str! s1 ",\"bookmarks\":["))
+           ((s3 !strbuf) (push-json-pairs! (browserwalstate-bookmarks st) t s2))
+           ((s4 !strbuf) (strbuf-push-str! s3 ",\"history\":["))
+           ((s5 !strbuf) (push-json-pairs! (browserwalstate-history st) t s4))
+           ((s6 !strbuf) (strbuf-push-str! s5 ",\"kv\":["))
+           ((s7 !strbuf) (push-json-kv! (browserwalstate-kv st) t s6))
+           ((s8 !strbuf) (strbuf-push-str! s7 ",\"perms\":["))
+           ((s9 !strbuf) (push-json-pairs! (browserwalstate-perms st) t s8)))
+      (strbuf-to-str (strbuf-push-byte! s9 125)))))

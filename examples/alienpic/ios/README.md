@@ -23,17 +23,17 @@ cp examples/alienpic/ios/LocalSigning.xcconfig.example examples/alienpic/ios/Loc
 From the repository root:
 
 ```sh
-./examples/alienpic/ios/build_ios_bundle.sh
+./examples/alienpic/ios/build_ios_bundle.aln
 ```
 
-This compiles `examples/alienpic/alienpic.aln` into `alienpic.ambc` and packages `photo_0.jpg .. photo_239.jpg` (40 per world), `avatar_0.jpg .. avatar_11.jpg` (12 creator profile portraits), and the `1024x1024` AppIcon into `GeneratedResources/Assets.xcassets/`.
+This compiles `examples/alienpic/alienpic.aln` into `alienpic.ambc` and packages `photo_0.jpg .. photo_239.jpg` (40 per world), `avatar_0.jpg .. avatar_11.jpg` (12 creator profile portraits), and the `1024x1024` AppIcon into `GeneratedResources/Assets.xcassets/`. Pass `--direct-arm64` to also emit a zero-clang Direct ARM64 Mach-O object.
 
 ## 2. Build, Sign & Install Directly to Your iPhone
 
 ```sh
-./examples/alienpic/ios/install_iphone.sh
+./examples/alienpic/ios/install_iphone.aln
 # Optional: specify a device identifier or name from `xcrun devicectl list devices`
-# ./examples/alienpic/ios/install_iphone.sh --device "<DEVICE_NAME>"
+# ./examples/alienpic/ios/install_iphone.aln --device "<DEVICE_NAME>"
 ```
 
 Installs the signed Release app onto your connected/Wi-Fi iPhone via `xcrun devicectl device install app`. Install lifetime is governed by your active personal Apple Developer certificate and provisioning profile.
@@ -45,10 +45,10 @@ cp examples/alienpic/ios/ExportOptions.plist.example examples/alienpic/ios/Expor
 # Edit ExportOptions.plist with your personal teamID
 
 # Archive and export a signed .ipa locally:
-./examples/alienpic/ios/archive_and_export_ipa.sh
+./examples/alienpic/ios/archive_and_export_ipa.aln
 
 # Or archive and upload directly to App Store Connect / TestFlight:
-./examples/alienpic/ios/archive_and_export_ipa.sh --upload-testflight
+./examples/alienpic/ios/archive_and_export_ipa.aln --upload-testflight
 ```
 
 You can also open the resulting `.xcarchive` in **Xcode Organizer** or **Apple Transporter** to distribute to TestFlight.

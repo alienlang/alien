@@ -687,20 +687,32 @@ func xaNteCmodWith(mod any, ft any, st any) any {
 	return xaCmodSetTyptbl(mod1, []any{ft1, xaNteSt0(st)})
 }
 
-// Adds every symbol name occurring in a form tree (quoted data skipped) to set `acc`.
-func xaNteSyms(stk any, acc any) any {
-	if (stk == nil) {
-		return acc
-	} else if (symbolp(alHead(stk)) && (!(alHead(stk) == nil))) {
-		return xaNteSyms(alTail(stk), alPut(acc, stringDowncase(alStr(alHead(stk))), true))
-	} else if (pairp(alHead(stk)) == nil) {
-		return xaNteSyms(alTail(stk), acc)
-	} else if (symbolp(alHead(alHead(stk))) && alEqual(alStr(alHead(alHead(stk))), "quote")) {
-		return xaNteSyms(alTail(stk), acc)
-	} else if alTruthy(xaProperListP(alHead(stk))) {
-		return xaNteSyms(xaRevPrepend(alHead(stk), alTail(stk)), acc)
+// Adds every symbol name occurring in the forms of proper list `cur` (quoted data skipped) to set `acc`, keeping
+// the pending list tails on `stk` so a nested list costs one cons instead of one per element.
+func xaNteSyms(cur any, stk any, acc any) any {
+	if (!pairp(cur)) {
+		if (stk == nil) {
+			return acc
+		} else {
+			return xaNteSyms(alHead(stk), alTail(stk), acc)
+		}
 	} else {
-		return xaNteSyms(alTail(stk), acc)
+		e := alHead(cur)
+		if (symbolp(e) && (!(e == nil))) {
+			return xaNteSyms(alTail(cur), stk, alPut(acc, stringDowncase(alStr(e)), true))
+		} else if (pairp(e) == nil) {
+			return xaNteSyms(alTail(cur), stk, acc)
+		} else if (symbolp(alHead(e)) && alEqual(alStr(alHead(e)), "quote")) {
+			return xaNteSyms(alTail(cur), stk, acc)
+		} else if alTruthy(xaProperListP(e)) {
+			return xaNteSyms(
+				e,
+				func() any { if (alTail(cur) == nil) { return stk }; return alCons(alTail(cur), stk) }(),
+				acc,
+			)
+		} else {
+			return xaNteSyms(alTail(cur), stk, acc)
+		}
 	}
 }
 
@@ -714,7 +726,7 @@ func xaNteRefSyms(names any, funs any, hm any, acc any) any {
 			alTail(names),
 			funs,
 			hm,
-			func() any { if (alTruthy(xaSbHasP(alHead(names), hm)) || (pairp(frec) == nil)) { return acc }; return xaNteSyms([]any{nth(3, frec)}, acc) }(),
+			func() any { if (alTruthy(xaSbHasP(alHead(names), hm)) || (pairp(frec) == nil)) { return acc }; return xaNteSyms([]any{nth(3, frec)}, nil, acc) }(),
 		)
 	}
 }
@@ -722,7 +734,7 @@ func xaNteRefSyms(names any, funs any, hm any, acc any) any {
 // Function order without the erased helpers nothing references any more (exported helpers stay), so an erased
 // program carries no dead wrapper functions.
 func xaNteLiveOrd(names any, funs any, hm any, tops any, exps any) any {
-	refs := xaNteRefSyms(names, funs, hm, xaNteSyms([]any{tops}, map[any]any{}))
+	refs := xaNteRefSyms(names, funs, hm, xaNteSyms([]any{tops}, nil, map[any]any{}))
 	return xaNteLiveOrdLoop(names, hm, refs, exps, nil)
 }
 
@@ -810,22 +822,32 @@ func xaNteFtLeft(ks any, ft any) any {
 	}
 }
 
-// True when an expression tree still holds a cast.
-func xaNteCastLeftP(stk any) any {
-	if (stk == nil) {
-		return nil
-	} else if (pairp(alHead(stk)) == nil) {
-		return xaNteCastLeftP(alTail(stk))
-	} else if (symbolp(alHead(alHead(stk))) && alEqual(alStr(alHead(alHead(stk))), "quote")) {
-		return xaNteCastLeftP(alTail(stk))
-	} else if (symbolp(alHead(alHead(stk))) &&
-		(!(alHead(alHead(stk)) == nil)) &&
-		alTruthy(xaNtCastHeadP(alStr(alHead(alHead(stk)))))) {
-		return true
-	} else if alTruthy(xaProperListP(alHead(stk))) {
-		return xaNteCastLeftP(xaRevPrepend(alHead(stk), alTail(stk)))
+// True when a form of proper list `cur` still holds a cast (quoted data skipped); pending list tails wait on `stk`,
+// so the walk conses once per nested list and converts each head symbol to a string once.
+func xaNteCastLeftP(cur any, stk any) any {
+	if (!pairp(cur)) {
+		if (stk == nil) {
+			return nil
+		} else {
+			return xaNteCastLeftP(alHead(stk), alTail(stk))
+		}
+	} else if (pairp(alHead(cur)) == nil) {
+		return xaNteCastLeftP(alTail(cur), stk)
 	} else {
-		return xaNteCastLeftP(alTail(stk))
+		e := alHead(cur)
+		hs := func() any { if (symbolp(alHead(e)) && (!(alHead(e) == nil))) { return alStr(alHead(e)) }; return nil }()
+		if alEqual(hs, "quote") {
+			return xaNteCastLeftP(alTail(cur), stk)
+		} else if (alTruthy(hs) && alTruthy(xaNtCastHeadP(hs))) {
+			return true
+		} else if alTruthy(xaProperListP(e)) {
+			return xaNteCastLeftP(
+				e,
+				func() any { if (alTail(cur) == nil) { return stk }; return alCons(alTail(cur), stk) }(),
+			)
+		} else {
+			return xaNteCastLeftP(alTail(cur), stk)
+		}
 	}
 }
 
@@ -835,7 +857,7 @@ func xaNteFnCastLeft(names any, funs any) any {
 		return nil
 	} else if alTruthy(func() any {
 		frec := xaSbGetVal(alHead(names), funs)
-		return alAnd(pairp(frec), func() any { return xaNteCastLeftP([]any{nth(3, frec)}) })
+		return alAnd(pairp(frec), func() any { return xaNteCastLeftP([]any{nth(3, frec)}, nil) })
 	}()) {
 		return alHead(names)
 	} else {

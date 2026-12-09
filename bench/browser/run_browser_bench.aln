@@ -16,6 +16,7 @@
 (import browser.paint :as pt)
 (import browser.aml_patch :as patch)
 (import browser.os_browser :as ob)
+(import os_ref_life :as orl)
 (import browser.legacy_html :as lh)
 (import browser.js_vm :as js)
 (import browser.js_compile :as jc)
@@ -164,12 +165,21 @@
     (let (((b1 !u8-vec) (pt/compositor-paint-dirty-tiles-indexed! buf fr tgrid h0 h1 1280 720 236000767 nil (map) lims)))
       (bench-dirty-paint! b1 fr tgrid h0 h1 lims (- iters 1)))))
 
-;; Benchmark AlienOS 20-domain DRAIN_SLOT tab recycle loop.
+;; Drain pending AlienOS kernel effects on BrowserOsState so timed recycle loops never overflow the 64-slot queue.
+(def- drain-os-effects ((bs ob/BrowserOsState)) -> ob/BrowserOsState
+  (let* ((d (orl/ref-drain (ob/browserosstate-kst bs)))
+         (k1 (at d 0)))
+    (ob/make-browserosstate k1 (ob/browserosstate-policies bs) (ob/browserosstate-inflight bs)
+                            (ob/browserosstate-retired bs) (ob/browserosstate-next-nav-id bs)
+                            (ob/browserosstate-next-gesture-id bs) (ob/browserosstate-token-seed bs)
+                            (ob/browserosstate-clip-grants bs) (ob/browserosstate-storage-used bs))))
+
+;; Benchmark AlienOS 20-domain DRAIN_SLOT tab recycle loop (aborts on error so timed iterations are guaranteed valid).
 (def- bench-recycle ((bs ob/BrowserOsState) (iters i64)) -> i64
   (if (<= iters 0) 0
     (match (ob/os-browser-recycle-slot bs "tab-0")
-      ((res/Ok bs1) (bench-recycle bs1 (- iters 1)))
-      ((res/Err _) 0))))
+      ((res/Ok bs1) (bench-recycle (drain-os-effects bs1) (- iters 1)))
+      ((res/Err e) (error (cat "bench-recycle failed: " e))))))
 
 ;; Benchmark transactional AMLV1 reactive handler execution.
 (def- bench-amlv1 ((actn ast/AmlActn) (st vm/VmState) (lims lim/BrowserLimits) (iters i64)) -> i64
@@ -227,10 +237,10 @@
          (_ (bench-layout leg-doc env0 200))
          (t5b (sys-time-ns))
          ;; B3a Full 720p Paint (AML vs Legacy) + B3b Dirty-Tile Incremental Repaint (1/15 dirty tile!)
-         (cmds0 (pt/build-display-list box0))
-         (cmds1 (pt/build-display-list box1))
-         (lcmds0 (pt/build-display-list lbox0))
          (vp (lay/make-rectq4 0 0 (* 1280 16) (* 720 16)))
+         (cmds0 (pt/build-display-list-visible box0 (map) vp))
+         (cmds1 (pt/build-display-list-visible box1 (map) vp))
+         (lcmds0 (pt/build-display-list-visible lbox0 (map) vp))
          (fr0 (match (pt/compositor-validate-display-list "tab-0" 1 1 vp cmds0 (map) 0 lims) ((res/Ok f) f) ((res/Err e) (error e))))
          (fr1 (match (pt/compositor-validate-display-list "tab-0" 1 1 vp cmds1 (map) 0 lims) ((res/Ok f) f) ((res/Err e) (error e))))
          (lfr0 (match (pt/compositor-validate-display-list "tab-0" 1 1 vp lcmds0 (map) 0 lims) ((res/Ok f) f) ((res/Err e) (error e))))
@@ -299,7 +309,8 @@
          (jbc-ns (/ (- tj1 tj0) 5000))
          (jfast-us (/ (- tj2 tj1) 1000000))
          (js-us (/ (- t11 t10) 200000)))
-    (print (cat "=== AlienBrowser V7 Benchmark Results: AML vs Legacy (200-card / ~1,000-node corpus) ===\n"
+    (print (cat "=== AlienBrowser V12 Benchmark Results: AML vs Legacy (200-card / ~1,000-node corpus) ===\n"
+                "  Suite          : alien_browser_v12\n"
                 "  W1 Wire Size   : HTML+CSS=" (str (len html-src)) " B (gz " (str gz-html) " B)"
                 " | .aml=" (str (len aml-src)) " B (gz " (str gz-aml) " B)"
                 " | .amlb-v2=" (str (len amlb)) " B (gz " (str gz-amlb) " B; v1=" (str (len amlb-v1)) " B)\n"

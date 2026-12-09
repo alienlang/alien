@@ -682,7 +682,7 @@
     (xav-amir-neg "air-mir-neg-r34-h1-ffi-host-gs" "xfn_r34_385" 0 t
       (list 0 "xfn_r34_385")
       (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 70032) (list 3 1 208 7) (list 1 4 5) (list 19 5) (list 21))
-    ;; 386. the ACR actor gs:[122888] holds the actor's TC pointer at +32: a load through it is tainted too
+    ;; 386. a load through the ACR actor TC pointer gs:[122888] (refused in this no-heap-regs leaf; S1-N72 twin)
     (xav-amir-neg "air-mir-neg-r34-h1-acr-actor-two-hop" "xfn_r34_386" 0 t
       (list 0 "xfn_r34_386")
       (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 122888) (list 2 2 1 32) (list 3 2 208 7) (list 1 4 5) (list 19 5)
@@ -1055,7 +1055,7 @@
       (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 4 1 1094795585) (list 71 216 1)
       (list 70 2 0) (list 4 0 0) (list 72 2 216 0) (list 3 5 -16 0) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5)
       (list 21))
-    ;; 440. HIGH-2 sibling: op 44 SIB load with frame-derived index loads raw (2)
+    ;; 440. HIGH-2 sibling: op 44 SIB load with frame-derived index (a frame link: R1 twin link-adr-sib-fp-idx-reg)
     (xav-amir-neg "air-mir-neg-r35-h2-sib-fp-idx-r1" "xfn_r35_440" 1 t
       (list 0 "xfn_r35_440")
       (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 142 5 -16 7) (list 4 1 0) (list 1 2 5) (list 44 0 1 2)
@@ -2479,8 +2479,9 @@
       (list 4 7 1) (list 14 6 5 -16) (list 9 "rt_b_funcall") (list 1 4 5) (list 19 5) (list 21))
     ;; 702. a closure object built inline around a forged code word
     (xav-amir-neg "air-mir-neg-w7-inline-fake-closure" "xfn_w7c_9" 0 t
-      (list 0 "xfn_w7c_9") (list 15 11 "xfn_w7c_9") (list 14 0 12 4) (list 11 12 16) (list 3 0 4 11) (list 14 1 0 -4)
-      (list 13 1 7) (list 5 "ne" ".Lw7x") (list 2 11 0 4) (list 1 10 0) (list 60 11) (list 0 ".Lw7x") (list 21))
+      (list 0 "xfn_w7c_9") (list 15 11 "xfn_w7c_9") (list 14 0 12 4) (list 14 2 12 16) (list 22 2 13) (list 5 "a" ".Lw7x")
+      (list 11 12 16) (list 3 0 4 11) (list 14 1 0 -4) (list 13 1 7) (list 5 "ne" ".Lw7x") (list 2 11 0 4) (list 1 10 0)
+      (list 60 11) (list 0 ".Lw7x") (list 21))
     ;; 703. a parameter plus an offset passes the tag guard
     (xav-amir-neg "air-mir-neg-w7-param-offset-closure" "xfn_w7c_10" 0 t
       (list 0 "xfn_w7c_10") (list 23 7 6) (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lw7x") (list 1 10 7)
@@ -2975,4 +2976,4 @@
       (xav-air-negative-tests-r69-w10-ror) (xav-air-negative-tests-r71-rmw-partial)
       (xav-air-negative-tests-r73-low1-low2) (xav-air-negative-tests-r75-low2) (xav-air-neg-group-43)
       (xav-air-neg-group-44) (xav-air-neg-group-45) (xav-air-neg-group-46) (xav-air-neg-group-47)
-      (xav-air-negative-tests-r67-tc216) (xav-air-neg-group-48) (xav-air-neg-group-49)) nil))
+      (xav-air-negative-tests-r67-tc216) (xav-air-neg-group-48) (xav-air-neg-group-49) (xav-air-neg-group-50) (xav-air-neg-group-51)) nil))

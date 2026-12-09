@@ -220,6 +220,7 @@ export function xaBeA64TrimFrame(irList: unknown, fr: unknown): unknown {
   const oldTot = xaBeA64FrTotBelow(fr);
   if ((al_truthy(xaBeA64FrFramelessP(fr)) ||
     (xaBeA64FrAllocaBase(fr) < 0n) ||
+    (xaBeA64FrTier2OutBytes(fr) > 0n) ||
     (posProf === null) ||
     (oldTot > 4095n))) {
     return irList;
@@ -661,8 +662,10 @@ export function xaBeA64RcsKnownOpP(op: unknown): unknown {
     case sym("dmb-ishld"):
     case sym("dmb-ish"):
     case sym("dsb-ish"):
+    case sym("dsb-ishst"):
     case sym("dsb-sy"):
     case sym("isb"):
+    case sym("wfi"):
     case sym("yield"):
     case sym("clrex"):
     case sym("movz"):
@@ -724,6 +727,7 @@ export function xaBeA64RcsKnownOpP(op: unknown): unknown {
     case sym("umulh"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("madd"):
     case sym("msub"):
     case sym("lslv"):
@@ -883,6 +887,12 @@ export function xaBeA64RcsKnownOpP(op: unknown): unknown {
     case sym("fmov-xs"):
     case sym("fcvt-ds"):
     case sym("fcvt-sd"):
+    case sym("fcvt-sh"):
+    case sym("fcvt-hs"):
+    case sym("v-fcvtl-h"):
+    case sym("v-fcvtl2-h"):
+    case sym("v-fcvtn-h"):
+    case sym("v-fcvtn2-h"):
     case sym("cnt-8b"):
     case sym("addv-8b"):
     case sym("v-mov"):
@@ -909,6 +919,7 @@ export function xaBeA64RcsKnownOpP(op: unknown): unknown {
     case sym("v-fdiv"):
     case sym("v-fsqrt"):
     case sym("v-fmla"):
+    case sym("v-fmls"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-orr"):
@@ -916,6 +927,12 @@ export function xaBeA64RcsKnownOpP(op: unknown): unknown {
     case sym("v-eor"):
     case sym("v-bsl"):
     case sym("v-rev32"):
+    case sym("v-sha1c"):
+    case sym("v-sha1p"):
+    case sym("v-sha1m"):
+    case sym("v-sha1su0"):
+    case sym("v-sha1h"):
+    case sym("v-sha1su1"):
     case sym("v-sha256h"):
     case sym("v-sha256h2"):
     case sym("v-sha256su0"):
@@ -924,6 +941,12 @@ export function xaBeA64RcsKnownOpP(op: unknown): unknown {
     case sym("crc32ch"):
     case sym("crc32cw"):
     case sym("crc32cx"):
+    case sym("v-smull-h8"):
+    case sym("v-smull2-h8"):
+    case sym("v-smull-s4"):
+    case sym("v-smull2-s4"):
+    case sym("v-addp-s4"):
+    case sym("v-saddlp-s4"):
     case sym("v-ushr"):
     case sym("v-usra"):
     case sym("v-addv"):
@@ -1482,6 +1505,12 @@ export function xaBeA64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case sym("fmov-ss"):
     case sym("fcvt-ds"):
     case sym("fcvt-sd"):
+    case sym("fcvt-sh"):
+    case sym("fcvt-hs"):
+    case sym("v-fcvtl-h"):
+    case sym("v-fcvtl2-h"):
+    case sym("v-fcvtn-h"):
+    case sym("v-fcvtn2-h"):
     case sym("cnt-8b"):
     case sym("addv-8b"):
     case sym("v-mov"):
@@ -1508,6 +1537,7 @@ export function xaBeA64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case sym("v-fdiv"):
     case sym("v-fsqrt"):
     case sym("v-fmla"):
+    case sym("v-fmls"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-orr"):
@@ -1515,10 +1545,22 @@ export function xaBeA64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case sym("v-eor"):
     case sym("v-bsl"):
     case sym("v-rev32"):
+    case sym("v-sha1c"):
+    case sym("v-sha1p"):
+    case sym("v-sha1m"):
+    case sym("v-sha1su0"):
+    case sym("v-sha1h"):
+    case sym("v-sha1su1"):
     case sym("v-sha256h"):
     case sym("v-sha256h2"):
     case sym("v-sha256su0"):
     case sym("v-sha256su1"):
+    case sym("v-smull-h8"):
+    case sym("v-smull2-h8"):
+    case sym("v-smull-s4"):
+    case sym("v-smull2-s4"):
+    case sym("v-addp-s4"):
+    case sym("v-saddlp-s4"):
     case sym("v-ushr"):
     case sym("v-usra"):
     case sym("v-addv"):
@@ -1716,6 +1758,7 @@ export function xaBeA64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
     case sym("umulh"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("lslv"):
     case sym("lsrv"):
     case sym("asrv"):
@@ -1916,6 +1959,12 @@ export function xaBeA64RcsUsesFpSpLrP(ins: unknown): unknown {
     case sym("fmov-ss"):
     case sym("fcvt-ds"):
     case sym("fcvt-sd"):
+    case sym("fcvt-sh"):
+    case sym("fcvt-hs"):
+    case sym("v-fcvtl-h"):
+    case sym("v-fcvtl2-h"):
+    case sym("v-fcvtn-h"):
+    case sym("v-fcvtn2-h"):
     case sym("cnt-8b"):
     case sym("addv-8b"):
     case sym("v-mov"):
@@ -1942,6 +1991,7 @@ export function xaBeA64RcsUsesFpSpLrP(ins: unknown): unknown {
     case sym("v-fdiv"):
     case sym("v-fsqrt"):
     case sym("v-fmla"):
+    case sym("v-fmls"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-orr"):
@@ -1949,10 +1999,22 @@ export function xaBeA64RcsUsesFpSpLrP(ins: unknown): unknown {
     case sym("v-eor"):
     case sym("v-bsl"):
     case sym("v-rev32"):
+    case sym("v-sha1c"):
+    case sym("v-sha1p"):
+    case sym("v-sha1m"):
+    case sym("v-sha1su0"):
+    case sym("v-sha1h"):
+    case sym("v-sha1su1"):
     case sym("v-sha256h"):
     case sym("v-sha256h2"):
     case sym("v-sha256su0"):
     case sym("v-sha256su1"):
+    case sym("v-smull-h8"):
+    case sym("v-smull2-h8"):
+    case sym("v-smull-s4"):
+    case sym("v-smull2-s4"):
+    case sym("v-addp-s4"):
+    case sym("v-saddlp-s4"):
     case sym("v-ushr"):
     case sym("v-usra"):
     case sym("v-addv"):
@@ -2214,6 +2276,7 @@ export function xaBeA64RcsUsesFpSpLrP(ins: unknown): unknown {
     case sym("umulh"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("lslv"):
     case sym("lsrv"):
     case sym("asrv"):
@@ -2303,7 +2366,9 @@ export function xaBeA64RcsCanStripFrameP(xs: unknown, seenPro: unknown): unknown
     return seenPro;
   } else {
     const ins = head(xs);
-    if (al_equal(ins, [sym("cmp-sp"), 31n, 16n])) {
+    if (((!al_truthy(seenPro)) && al_truthy(xaBeA64Tier2InP(xs)))) {
+      return null;
+    } else if (al_equal(ins, [sym("cmp-sp"), 31n, 16n])) {
       return xaBeA64RcsCanStripFrameP(tail(xs), seenPro);
     } else if (((!al_truthy(seenPro)) &&
       al_equal(ins, [sym("stp-pre"), 29n, 30n, 31n, -2n]) &&

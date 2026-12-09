@@ -610,7 +610,7 @@ function xaTratNormProj(p, ctx, self, bud, path) {
   const tlow = xaTratOwner(alow, ctx);
   const trec = xaTrmpTrec(tlow, ctx);
   const _ar = xaTrmpChkArity(al_str(head(p)), xaTrmpTrecN(trec), xaListLen(tail(p)));
-  const key = ("normalize|" + (tlow + ("|" + (formatSexp(xaTrmpKeys(tail(p), null)) + ("|" + alow)))));
+  const key = ("normalize|" + xaTrK3(tlow, formatSexp(xaTrmpKeys(tail(p), null)), alow));
   const _b = ((bud <= 0n) ? xaTratBudgetErr(tlow, ctx) : true);
   const _c = (
     al_truthy(xaStrInListP(key, path))
@@ -633,12 +633,12 @@ function xaTratLookup(alow, tlow, tys, ctx, self) {
       : sym("fail")
   );
   const ident = (al_truthy(xaTrmpClosedTupleP(tys)) ? xaTrmpTupleIdent(tys) : null);
-  const ab = ((ident === null) ? null : xaAvlGet(("ab:" + (tlow + ("|" + ident))), ctx));
+  const ab = ((ident === null) ? null : xaAvlGet(("ab:" + xaTrK2(tlow, ident)), ctx));
   if ((al_eq(sh, sym("fail")) === null)) {
     return xaTratBoundIn(alow, nth(2n, self), sh);
   } else if ((!(ab === null))) {
     return xaTratMustBind(alow, tlow, tys, xaTratBoundIn(alow, tail(ab), null), ctx);
-  } else if ((al_truthy(ident) && al_truthy(xaSbHasP(("i:" + (tlow + ("|" + ident))), ctx)))) {
+  } else if ((al_truthy(ident) && al_truthy(xaSbHasP(("i:" + xaTrK2(tlow, ident)), ctx)))) {
     return xaTratMustBind(alow, tlow, tys, null, ctx);
   } else {
     return xaTratLookupPp(alow, tys, xaTrmpPpOf(tlow, ctx), ctx);

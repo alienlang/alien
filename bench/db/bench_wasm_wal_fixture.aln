@@ -6,6 +6,7 @@
 (import result :as r)
 
 (extern-c checkpoint-start "checkpoint_start" () -> void)
+(extern-c replay-checksum "replay_checksum" ((checksum i64)) -> void)
 
 ;; Generate the same immutable accounts row as the SQL fixture.
 (def- row ((id i64)) -> d/DbRow
@@ -49,14 +50,19 @@
       (if (null r) -1
         (checksum rows (fx+ i 1) end (fx+ sum (fx* (fx+ i 1) (acct/row-balance r))))))))
 
-;; Return the consumed byte offset and let the caller verify the query checksum.
-(def- replay-query ((src int) (n i64) (generation i64) (lsn i64) (count i64) (want i64)) -> i64 !ffi
+;; Return the consumed extent and report the actual query result for host verification.
+(def- replay-query ((src int) (n i64) (generation i64) (lsn i64) (count i64)) -> i64 !ffi
   (with-arena
     (let* ((state (recover src n generation)) (snap (at state 0)))
-      (if (and (fx= (at state 1) lsn) (fx= (st/db-snap-count snap 1) count)
-            (fx= (checksum (acct/account-rows snap) 0 count 0) want))
-        (at state 2)
+      (if (and (fx= (at state 1) lsn) (fx= (st/db-snap-count snap 1) count))
+        (let ((_ (replay-checksum (checksum (acct/account-rows snap) 0 count 0)))) (at state 2))
         -1))))
+
+;; Return the committed extent without doing any checksum work in the reload timer.
+(def- reload ((src int) (n i64) (generation i64) (lsn i64) (count i64)) -> i64 !ffi
+  (with-arena
+    (let* ((state (recover src n generation)) (snap (at state 0)))
+      (if (and (fx= (at state 1) lsn) (fx= (st/db-snap-count snap 1) count)) (at state 2) -1))))
 
 ;; Prepare the recovered root before timing checkpoint encoding and the host-buffer copy.
 (def- compact ((src int) (n i64) (dst int) (cap i64)) -> i64 !ffi
@@ -67,5 +73,6 @@
 
 (export-c "wal_base" base ((dst c-ptr) (cap i64)) -> i64)
 (export-c "wal_append" append-batch ((dst c-ptr) (cap i64) (lsn i64) (first i64) (count i64)) -> i64)
-(export-c "wal_replay_query" replay-query ((src c-ptr) (n i64) (generation i64) (lsn i64) (count i64) (want i64)) -> i64)
+(export-c "wal_replay_query" replay-query ((src c-ptr) (n i64) (generation i64) (lsn i64) (count i64)) -> i64)
+(export-c "wal_reload" reload ((src c-ptr) (n i64) (generation i64) (lsn i64) (count i64)) -> i64)
 (export-c "wal_compact" compact ((src c-ptr) (n i64) (dst c-ptr) (cap i64)) -> i64)

@@ -179,6 +179,7 @@ func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k
 func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 func alNaN() float64 { var z float64; return z / z }
 func alInf(sign float64) float64 { var z float64; return sign / z }
+func alNegZero() float64 { var z float64; return -z }
 func alCatchReturn(fn func() any) (res any) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -533,8 +534,13 @@ func xarGoHelperNames() XarStrlist {
 		"alBigInt",
 		"alNaN",
 		"alInf",
+		"alNegZero",
 		"alCatchReturn",
 		"alReturnVal",
+		"alF64Fma",
+		"alF32Fma",
+		"alF16Widen",
+		"alF16Narrow",
 		"alFuture",
 		"alForce",
 		"alRecv",
@@ -554,6 +560,7 @@ func xarGoInternalNames() XarStrset {
 				"AlSym",
 				"AlPid",
 				"AlPair",
+				"alMath",
 				"any",
 				"bool",
 				"byte",
@@ -1590,6 +1597,8 @@ func init() {
 					return xarLPick("alInf(1)", "al_inf(1.0)")
 				} else if alEqual(t0, "-inf") {
 					return xarLPick("alInf(-1)", "al_inf(-1.0)")
+				} else if alEqual(t0, "-0.0") {
+					return xarLPick("alNegZero()", t0)
 				} else {
 					return t0
 				}
@@ -2262,6 +2271,7 @@ func xarGoRenderBuiltinExpr(expr any, env any, stbl any) any {
 		(alEqual(hn, "__xar_t18b_dyn_call"))(xarT18bGoDynCall(args, env, stbl)),
 		(alEqual(hn, "__xar_t21_vecop"))(xarT21RenderGo(args, env, stbl)),
 		((!alTruthy(xarGoSpecialHeadP(hn))) && (!(alGet(xarEnvRmap(env), hn) == nil)))(xarGoRenderUserCall(hn, args, env, stbl)),
+		xarFpxBuiltinP(hn)(xarGoMCall(alCat(xarFpxHelper(hn, n, "go"), "("), ")", args, env, stbl)),
 		(alEqual(hn, "quote"))(func() any { if pairp(args) { return xarGoRenderQuote(alHead(args)) }; return "nil" }()),
 		(alEqual(hn, "quasiquote"))(func() any { if pairp(args) { return alCat("alQuasiquote(", xarGoRenderQq(alHead(args), env, stbl, 1), ")") }; return "nil" }()),
 		"alUnquote"(1, "unquote"),

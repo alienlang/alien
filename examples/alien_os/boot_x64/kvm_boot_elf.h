@@ -179,6 +179,10 @@ static int elf64_load_image(const char *path, uint64_t ram_size, ElfImage *img) 
             fprintf(stderr, "kvm_boot: ELF64 PT_INTERP/PT_DYNAMIC/PT_TLS not supported ('%s')\n", path);
             goto fail;
         }
+        if (ph->p_type == PT_GNU_STACK && (ph->p_flags & PF_X) != 0u) {
+            fprintf(stderr, "kvm_boot: ELF64 executable PT_GNU_STACK not supported ('%s')\n", path);
+            goto fail;
+        }
         if (ph->p_type != PT_LOAD) continue;
         if (ph->p_filesz > ph->p_memsz) {
             fprintf(stderr, "kvm_boot: ELF64 PT_LOAD filesz > memsz in '%s'\n", path);

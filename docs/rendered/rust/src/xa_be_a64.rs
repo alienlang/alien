@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 121 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 123 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1013,6 +1013,8 @@ pub fn xa_be_a64_inst_word(ins: Val, pc_vaddr: Val, lbls: Val) -> Val {
         xa_be_a64_dproc2_word(2596277248, a1, a2, a3)
     } else if __xar_case_k == sym("udiv") {
         xa_be_a64_dproc2_word(2596276224, a1, a2, a3)
+    } else if __xar_case_k == sym("udiv32") {
+        xa_be_a64_dproc2_word(448792576, a1, a2, a3)
     } else if __xar_case_k == sym("lslv") {
         xa_be_a64_dproc2_word(2596282368, a1, a2, a3)
     } else if __xar_case_k == sym("lsrv") {
@@ -1064,6 +1066,43 @@ pub fn xa_be_a64_inst_word(ins: Val, pc_vaddr: Val, lbls: Val) -> Val {
         xa_be_a64_ldst_unscaled_word(3095396352, a1, a2, a3)
     } else {
         xa_be_a64_inst_word_g2(pc_vaddr, lbls, op, a1, a2, a3, a4)
+    }
+}
+
+/// Encodes AArch64 system, exception, cache-maintenance, and sysreg instructions into 32-bit machine words.
+// local
+fn xa_be_a64_sys_word(op: Val, a1: Val, a2: Val) -> Val {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("svc") {
+        xa_be_a64_u32((3556769793 | al_wrap((xa_be_a64_chk_u(a1, 65535, "svc") << 5))))
+    } else if __xar_case_k == sym("hvc") {
+        xa_be_a64_u32((3556769794 | al_wrap((xa_be_a64_chk_u(a1, 65535, "hvc") << 5))))
+    } else if __xar_case_k == sym("smc") {
+        xa_be_a64_u32((3556769795 | al_wrap((xa_be_a64_chk_u(a1, 65535, "smc") << 5))))
+    } else if __xar_case_k == sym("brk") {
+        xa_be_a64_u32((3558866944 | al_wrap((xa_be_a64_chk_u(a1, 65535, "brk") << 5))))
+    } else if __xar_case_k == sym("dc-cvau") {
+        xa_be_a64_u32((3574299424 | xa_be_a64_chk_reg31(a1, "dc-cvau")))
+    } else if __xar_case_k == sym("dc-cvac") {
+        xa_be_a64_u32((3574299168 | xa_be_a64_chk_reg31(a1, "dc-cvac")))
+    } else if __xar_case_k == sym("dc-civac") {
+        xa_be_a64_u32((3574300192 | xa_be_a64_chk_reg31(a1, "dc-civac")))
+    } else if __xar_case_k == sym("dc-ivac") {
+        xa_be_a64_u32((3574101536 | xa_be_a64_chk_reg31(a1, "dc-ivac")))
+    } else if __xar_case_k == sym("ic-ivau") {
+        xa_be_a64_u32((3574297888 | xa_be_a64_chk_reg31(a1, "ic-ivau")))
+    } else if __xar_case_k == sym("mrs-ctr-el0") {
+        xa_be_a64_u32((3577413664 | xa_be_a64_chk_reg31(a1, "mrs-ctr-el0")))
+    } else if __xar_case_k == sym("msr-tpidr") {
+        xa_be_a64_u32((3575369792 | xa_be_a64_chk_reg31(a1, "msr")))
+    } else if __xar_case_k == sym("mrs-tpidr") {
+        xa_be_a64_u32((3577466944 | xa_be_a64_chk_reg31(a1, "mrs")))
+    } else if __xar_case_k == sym("mrs-cntvct") {
+        xa_be_a64_u32((3577471040 | xa_be_a64_chk_reg31(a1, "cntvct")))
+    } else if __xar_case_k == sym("mrs-sysreg") {
+        xa_be_a64_u32((3576692736 | (al_wrap((xa_be_a64_chk_u(a2, 32767, "mrs-sysreg") << 5)) | xa_be_a64_chk_reg31(a1, "mrs-sysreg"))))
+    } else {
+        xa_be_a64_u32((3574595584 | (al_wrap((xa_be_a64_chk_u(a2, 32767, "msr-sysreg") << 5)) | xa_be_a64_chk_reg31(a1, "msr-sysreg"))))
     }
 }
 
@@ -1218,10 +1257,14 @@ fn xa_be_a64_inst_word_g2(pc_vaddr: Val, lbls: Val, op: Val, a1: Val, a2: Val, a
         3573758911
     } else if __xar_case_k == sym("dsb-ish") {
         3573758879
+    } else if __xar_case_k == sym("dsb-ishst") {
+        3573758623
     } else if __xar_case_k == sym("dsb-sy") {
         3573759903
     } else if __xar_case_k == sym("isb") {
         3573759967
+    } else if __xar_case_k == sym("wfi") {
+        3573751935
     } else if __xar_case_k == sym("yield") {
         3573751871
     } else if __xar_case_k == sym("clrex") {
@@ -1246,24 +1289,10 @@ fn xa_be_a64_inst_word_g2(pc_vaddr: Val, lbls: Val, op: Val, a1: Val, a2: Val, a
         xa_be_a64_dproc2_word(3594452992, 0, a1, 0)
     } else if __xar_case_k == sym("ret") {
         3596551104
-    } else if __xar_case_k == sym("svc") {
-        xa_be_a64_u32((3556769793 | al_wrap((xa_be_a64_chk_u(a1, 65535, "svc") << 5))))
-    } else if __xar_case_k == sym("brk") {
-        xa_be_a64_u32((3558866944 | al_wrap((xa_be_a64_chk_u(a1, 65535, "brk") << 5))))
+    } else if __xar_case_k == sym("svc") || __xar_case_k == sym("hvc") || __xar_case_k == sym("smc") || __xar_case_k == sym("brk") || __xar_case_k == sym("dc-cvau") || __xar_case_k == sym("dc-cvac") || __xar_case_k == sym("dc-civac") || __xar_case_k == sym("dc-ivac") || __xar_case_k == sym("ic-ivau") || __xar_case_k == sym("mrs-ctr-el0") || __xar_case_k == sym("msr-tpidr") || __xar_case_k == sym("mrs-tpidr") || __xar_case_k == sym("mrs-cntvct") || __xar_case_k == sym("mrs-sysreg") || __xar_case_k == sym("msr-sysreg") {
+        xa_be_a64_sys_word(op, a1, a2)
     } else if __xar_case_k == sym("nop") {
         3573751839
-    } else if __xar_case_k == sym("dc-cvau") {
-        xa_be_a64_u32((3574299424 | xa_be_a64_chk_reg31(a1, "dc-cvau")))
-    } else if __xar_case_k == sym("ic-ivau") {
-        xa_be_a64_u32((3574297888 | xa_be_a64_chk_reg31(a1, "ic-ivau")))
-    } else if __xar_case_k == sym("mrs-ctr-el0") {
-        xa_be_a64_u32((3577413664 | xa_be_a64_chk_reg31(a1, "mrs-ctr-el0")))
-    } else if __xar_case_k == sym("msr-tpidr") {
-        xa_be_a64_u32((3575369792 | xa_be_a64_chk_reg31(a1, "msr")))
-    } else if __xar_case_k == sym("mrs-tpidr") {
-        xa_be_a64_u32((3577466944 | xa_be_a64_chk_reg31(a1, "mrs")))
-    } else if __xar_case_k == sym("mrs-cntvct") {
-        xa_be_a64_u32((3577471040 | xa_be_a64_chk_reg31(a1, "cntvct")))
     } else if __xar_case_k == sym("fadd-d") {
         xa_be_a64_dproc2_word(509618176, a1, a2, a3)
     } else if __xar_case_k == sym("fsub-d") {
@@ -1350,6 +1379,8 @@ fn xa_be_a64_inst_word_g3(op: Val, a1: Val, a2: Val, a3: Val, a4: Val) -> Val {
     let __xar_case_k = op;
     if __xar_case_k == sym("v-fmla") {
         xa_be_a64_dproc2_word((237030400 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
+    } else if __xar_case_k == sym("v-fmls") {
+        xa_be_a64_dproc2_word((245419008 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
     } else if __xar_case_k == sym("v-fcmeq") {
         xa_be_a64_dproc2_word((237036544 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
     } else if __xar_case_k == sym("v-cmgt") {
@@ -1508,6 +1539,18 @@ fn xa_be_a64_inst_word_g3(op: Val, a1: Val, a2: Val, a3: Val, a4: Val) -> Val {
         xa_be_a64_dproc2_word(2596297728, a1, a2, a3)
     } else if __xar_case_k == sym("v-rev32") {
         xa_be_a64_dproc2_word(1847592960, a1, a2, 0)
+    } else if __xar_case_k == sym("v-sha1c") {
+        xa_be_a64_dproc2_word(1577058304, a1, a2, a3)
+    } else if __xar_case_k == sym("v-sha1p") {
+        xa_be_a64_dproc2_word(1577062400, a1, a2, a3)
+    } else if __xar_case_k == sym("v-sha1m") {
+        xa_be_a64_dproc2_word(1577066496, a1, a2, a3)
+    } else if __xar_case_k == sym("v-sha1su0") {
+        xa_be_a64_dproc2_word(1577070592, a1, a2, a3)
+    } else if __xar_case_k == sym("v-sha1h") {
+        xa_be_a64_dproc2_word(1579681792, a1, a2, 0)
+    } else if __xar_case_k == sym("v-sha1su1") {
+        xa_be_a64_dproc2_word(1579685888, a1, a2, 0)
     } else if __xar_case_k == sym("v-sha256h") {
         xa_be_a64_dproc2_word(1577074688, a1, a2, a3)
     } else if __xar_case_k == sym("v-sha256h2") {
@@ -1542,6 +1585,14 @@ fn xa_be_a64_inst_word_g3(op: Val, a1: Val, a2: Val, a3: Val, a4: Val) -> Val {
         xa_be_a64_dproc2_word(3468722176, a1, a2, 0)
     } else if __xar_case_k == sym("v-rev64") {
         xa_be_a64_dproc2_word(1310722048, a1, a2, 0)
+    } else if __xar_case_k == sym("v-eor3") {
+        xa_be_a64_dproc3_word(3456106496, a1, a2, a3, a4)
+    } else if __xar_case_k == sym("v-bcax") {
+        xa_be_a64_dproc3_word(3458203648, a1, a2, a3, a4)
+    } else if __xar_case_k == sym("v-rax1") {
+        xa_be_a64_dproc2_word(3462433792, a1, a2, a3)
+    } else if __xar_case_k == sym("v-xar") {
+        xa_be_a64_dproc2_sh_word(3464495104, a1, a2, a3, a4)
     } else if __xar_case_k == sym("v-rev32-h") {
         xa_be_a64_dproc2_word(1851787264, a1, a2, 0)
     } else if __xar_case_k == sym("v-shl-s4") {
@@ -1558,6 +1609,55 @@ fn xa_be_a64_inst_word_g3(op: Val, a1: Val, a2: Val, a3: Val, a4: Val) -> Val {
         xa_be_a64_dproc2_word(3120562176, a1, a2, a3)
     } else if __xar_case_k == sym("adc") {
         xa_be_a64_dproc2_word(2583691264, a1, a2, a3)
+    } else {
+        xa_be_a64_inst_word_pq(op, a1, a2, a3, a4)
+    }
+}
+
+/// Extended integer NEON and binary16 conversion encodings.
+// local
+fn xa_be_a64_inst_word_pq(op: Val, a1: Val, a2: Val, a3: Val, a4: Val) -> Val {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("v-uzp1-s4") {
+        xa_be_a64_dproc2_word(1317017600, a1, a2, a3)
+    } else if __xar_case_k == sym("v-rev64-s4") {
+        xa_be_a64_dproc2_word(1319110656, a1, a2, 0)
+    } else if __xar_case_k == sym("v-addp-s4") {
+        xa_be_a64_dproc2_word(1319156736, a1, a2, a3)
+    } else if __xar_case_k == sym("v-umull-s2") {
+        xa_be_a64_dproc2_word(782286848, a1, a2, a3)
+    } else if __xar_case_k == sym("v-smull-s2") {
+        xa_be_a64_dproc2_word(245415936, a1, a2, a3)
+    } else if __xar_case_k == sym("v-smull-s4") {
+        xa_be_a64_dproc2_word(241221632, a1, a2, a3)
+    } else if __xar_case_k == sym("v-smull2-s4") {
+        xa_be_a64_dproc2_word(1314963456, a1, a2, a3)
+    } else if __xar_case_k == sym("v-smull-h8") {
+        xa_be_a64_dproc2_word(237027328, a1, a2, a3)
+    } else if __xar_case_k == sym("v-smull2-h8") {
+        xa_be_a64_dproc2_word(1310769152, a1, a2, a3)
+    } else if __xar_case_k == sym("v-saddlp-s4") {
+        xa_be_a64_dproc2_word(1314924544, a1, a2, 0)
+    } else if __xar_case_k == sym("fcvt-sh") {
+        xa_be_a64_dproc2_word(518144000, a1, a2, 0)
+    } else if __xar_case_k == sym("fcvt-hs") {
+        xa_be_a64_dproc2_word(505659392, a1, a2, 0)
+    } else if __xar_case_k == sym("v-fcvtl-h") {
+        xa_be_a64_dproc2_word(237074432, a1, a2, 0)
+    } else if __xar_case_k == sym("v-fcvtl2-h") {
+        xa_be_a64_dproc2_word(1310816256, a1, a2, 0)
+    } else if __xar_case_k == sym("v-fcvtn-h") {
+        xa_be_a64_dproc2_word(237070336, a1, a2, 0)
+    } else if __xar_case_k == sym("v-fcvtn2-h") {
+        xa_be_a64_dproc2_word(1310812160, a1, a2, 0)
+    } else if __xar_case_k == sym("v-shll-s2") {
+        xa_be_a64_dproc2_word(782317568, a1, a2, 0)
+    } else if __xar_case_k == sym("v-sshr") {
+        xa_be_a64_v_shr_word(251659264, a1, a2, a3, a4)
+    } else if __xar_case_k == sym("v-shl-d2") {
+        xa_be_a64_dproc2_word((1329615872 | al_wrap((xa_be_a64_chk_u(a3, 63, "shl imm") << 16))), a1, a2, 0)
+    } else if __xar_case_k == sym("v-shl-s2") {
+        xa_be_a64_dproc2_word((253776896 | al_wrap((xa_be_a64_chk_u(a3, 31, "shl imm") << 16))), a1, a2, 0)
     } else {
         panic!("{}", concat("Unknown AArch64 opcode: ", op.to_string()));
     }

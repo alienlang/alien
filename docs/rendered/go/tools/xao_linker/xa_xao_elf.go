@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 165 fns, 0 structs | 21 effectful]
+// [Alien pure view (go) | 166 fns, 0 structs | 21 effectful]
 // effects: spawn=2, pmap=2
 package alien
 
@@ -4609,6 +4609,12 @@ func xalCheckObjUniqRels(rbin string, pos int64, n int64, oi int64, objUchk XalI
 	}
 }
 
+// Full XIF1 `abi-entry` link check (worker alias owners and the shape of every relocation against one), owned by the
+// W13-C shard xa-xao-abi-entry-verify-links; returns the first diagnostic or nil.
+func xalVerifyAbiRels(iobjs []XalIdxobjpair, isA64 bool) any {
+	return xaXaoAbiEntryVerifyLinks(iobjs, isA64)
+}
+
 // Verify !unique contract consistency for every object's external relocations.
 func xalVerifyUniqLinksLoop(iobjs []XalIdxobjpair, allUexp XalOwnermaskmap) any {
 	if (iobjs == nil) {
@@ -4783,7 +4789,12 @@ func xalLinkXaoObjectsWithThreshStaged(objs XalVeclist, outElf string, bssSize i
 							return alOr(
 								xalVerifyUniqLinks(iobjs),
 								func() any {
-									return alOr(xalVerifyBorrowLinks(iobjs), func() any { return xalVerifyCapLinks(iobjs) })
+									return alOr(
+										xalVerifyAbiRels(iobjs, isA64),
+										func() any {
+											return alOr(xalVerifyBorrowLinks(iobjs), func() any { return xalVerifyCapLinks(iobjs) })
+										},
+									)
 								},
 							)
 						},

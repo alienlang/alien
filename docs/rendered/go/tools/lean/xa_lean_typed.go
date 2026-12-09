@@ -3568,11 +3568,22 @@ func xalEmitParLetTemps(pnames any, vstrs any, bstr any, idx any, tnames any) an
 	}
 }
 
-// Translates an expression into native Lean typed syntax and taints untrusted `bool` results into `'tbool`.
+// Translates an expression into native Lean typed syntax and taints untrusted `bool` results into `'tbool` (a newtype
+// `<n>-p` predicate is canonical t/nil and stays `'bool`).
 func xalTypedExpr(expr any, vt any, tsigs any, tenv any, propCtx any, expectedK any) any {
 	ek := xalStripUtd(expectedK)
+	r := xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, ek)
 	return xalOptCoerceRes(
-		xalTaintResult(expr, tsigs, xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, ek)),
+		func() any {
+			if (pairp(expr) &&
+				symbolp(alHead(expr)) &&
+				(!(alHas(vt, alHead(expr)))) &&
+				(!(xalT21aPredNt(alHead(expr), xalTenvSmap(tenv)) == nil))) {
+				return r
+			} else {
+				return xalTaintResult(expr, tsigs, r)
+			}
+		}(),
 		ek,
 	)
 }
@@ -4347,6 +4358,8 @@ func xalTypedExprCall(hd any, args any, len_2 any, vt any, tsigs any, tenv any, 
 		return xalTypedExprAdt(hd, args, len_2, vt, tsigs, tenv, expectedK, vmap, smap, dmap)
 	} else if ((!(sop == nil)) && alHas(sop, hd)) {
 		return xalTypedExprStruct(hd, args, len_2, vt, tsigs, tenv, expectedK, sop, smap, dmap)
+	} else if ((!(alHas(vt, hd))) && (!(xalT21aPredNt(hd, smap) == nil))) {
+		return xalT21aTypedPred(xalT21aPredNt(hd, smap), args, vt, tsigs, tenv)
 	} else if alHas(tsigs, hd) {
 		sig := alGet(tsigs, hd)
 		rk := alAt(sig, 0)
@@ -4504,10 +4517,11 @@ func xalTypedExprCore(expr any, vt any, tsigs any, tenv any, propCtx any, expect
 				r1 := xalTypedExpr(nth(1, args), vt, tsigs, tenv, nil, nil)
 				if ((!(r0 == nil)) &&
 					(!(r1 == nil)) &&
-					alTruthy(xalIntOperandPairOkP(alHead(r0), alHead(r1), xalFxCmpOpP(hd)))) {
+					(alTruthy(xalIntOperandPairOkP(alHead(r0), alHead(r1), xalFxCmpOpP(hd))) ||
+						(alEqual(alHead(r0), alHead(r1)) && alTruthy(xalT21aNtCmpKindP(hd, alHead(r0), tenv))))) {
 					isFx := xalFxCmpOpP(hd)
-					s0 := func() any { if alTruthy(isFx) { return alCat("(aFxWrap ", alTail(r0), ")") }; return alTail(r0) }()
-					s1 := func() any { if alTruthy(isFx) { return alCat("(aFxWrap ", alTail(r1), ")") }; return alTail(r1) }()
+					s0 := func() any { if alTruthy(isFx) { return alCat("(aFxWrap ", alTail(r0), ")") }; return xalT21aNtCmpTerm(alHead(r0), alTail(r0), tenv) }()
+					s1 := func() any { if alTruthy(isFx) { return alCat("(aFxWrap ", alTail(r1), ")") }; return xalT21aNtCmpTerm(alHead(r1), alTail(r1), tenv) }()
 					cmp := alCat(s0, " ", cop, " ", s1)
 					return alCons(alSym("bool"), func() any { if alTruthy(propCtx) { return cmp }; return alCat("(decide (", cmp, "))") }())
 				} else {
@@ -4525,7 +4539,7 @@ func xalTypedExprCore(expr any, vt any, tsigs any, tenv any, propCtx any, expect
 					(!(r1 == nil)) &&
 					(alTruthy(xalT12SymCmpOkP(alHead(r0), alHead(r1))) ||
 						(alEqual(alHead(r0), alHead(r1)) && alTruthy(xalComparisonKindP(hd, alHead(r0), tenv))))) {
-					cmp := alCat(alTail(r0), " = ", alTail(r1))
+					cmp := alCat(xalT21aNtCmpTerm(alHead(r0), alTail(r0), tenv), " = ", xalT21aNtCmpTerm(alHead(r1), alTail(r1), tenv))
 					return alCons(alSym("bool"), func() any { if alTruthy(propCtx) { return cmp }; return alCat("(decide (", cmp, "))") }())
 				} else {
 					return nil

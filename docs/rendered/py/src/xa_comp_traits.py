@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 253 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 259 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -328,11 +328,14 @@ def xa_tr_ty_ident(ty):
 # z-encoded name may not, so two types of different nesting could in principle share a component;
 # `xa-tr-chk-impl-name-uniq` and `xa-tr-enqueue` compare the canonical owner key and reject that fail-closed,
 # which keeps one generated helper from silently answering two targets. Records mangle in canonical field order,
-# and the empty closed record `(record)` reads `record`. nil for a non-type shape.
+# and the empty closed record `(record)` reads `record`. An argument no component spells gets one anyway
+# (`xa-tr-ty-arg-comp`), so `(list (fn (i64) i64))` reads `list_fn_z28i64z29_i64`. Every `(struct X)` reference is
+# read as `X` first, as `xa-tr-ty-key` reads it, so an alias-expanded `(fn ((struct Pt) i64) i64)` and the written
+# `(fn (Pt i64) i64)` share one component. nil for a non-type shape.
 def xa_tr_ty_comp(ty):
-    return xa_tr_ty_comp_1(xa_tr_rec_canon(ty))
+    return xa_tr_ty_comp_1(xa_tr_unstruct(xa_tr_rec_canon(ty), None))
 
-# Worker of `xa-tr-ty-comp` over an already canonical type expression.
+# Worker of `xa-tr-ty-comp` over an already canonical type expression with no `(struct X)` reference.
 def xa_tr_ty_comp_1(ty):
     nm = xa_tr_tyname(ty)
     if (not (nm is None)):
@@ -348,16 +351,31 @@ def xa_tr_ty_comp_1(ty):
     else:
         return None
 
-# Appends one `_<component>` per type argument of a constructor application, nil when any argument has none.
+# Appends one `_<component>` per type argument of a constructor application (`xa-tr-ty-arg-comp`).
 def xa_tr_ty_comp_args(xs, acc):
     if (xs is None):
         return acc
     elif ((pairp(xs) is None) or (acc is None)):
         return None
     else:
-        return xa_tr_ty_comp_args(tail(xs), xa_tr_ty_comp_join(acc, xa_tr_ty_comp_1(head(xs))))
+        return xa_tr_ty_comp_args(tail(xs), xa_tr_ty_comp_join(acc, xa_tr_ty_arg_comp(head(xs))))
 
-# Joins one more mangled component onto a constructor's, propagating the nil of an unmangleable argument.
+# Component of one constructor argument: its own (`xa-tr-ty-comp-1`), else the z-encoding of its printed form (`()`
+# for nil) for a shape no component spells, such as a `fn` type's parameter list `(i64)`, `()` or
+# `((list i64) str)`, a pure `()` effect set or a literal vector length. Printing is injective under the One Reader
+# rule and the encoding holds no `_`, so no two such arguments share a component; a printed form can still meet a type
+# name (`(i64)` and a struct named `|(i64)|`) or a `_` join, which the owner-key checks above and in
+# `xa-trdyn-thunk` reject.
+def xa_tr_ty_arg_comp(x):
+    c = xa_tr_ty_comp_1(x)
+    if (not (c is None)):
+        return c
+    elif (x is None):
+        return xa_tr_zenc("()")
+    else:
+        return xa_tr_zenc(format_sexp(x))
+
+# Joins one more mangled component onto a constructor's; a nil component (none since `xa-tr-ty-arg-comp`) propagates.
 def xa_tr_ty_comp_join(acc, c):
     if (c is None):
         return None
@@ -1594,7 +1612,7 @@ def xa_tr_reg_impl_methods(recs, tlow, tyident, tycomp, ctx):
         return ctx
     else:
         m = nth(0, head(recs))
-        owner = (tlow + ("|" + (tyident + ("|" + m))))
+        owner = xa_tr_k3(tlow, tyident, m)
         mangled = xa_tr_impl_name_c(tlow, tycomp, m)
         ctx1 = xa_tr_chk_impl_name_uniq(mangled, owner, ctx)
         return xa_tr_reg_impl_methods(tail(recs), tlow, tyident, tycomp, xa_avl_put(("im:" + owner), mangled, ctx1))
@@ -1642,7 +1660,7 @@ def xa_tr_lower_impl(f, ctx):
         else raise_err(("Impl error: invalid target type " + (tydisp + (" for trait " + (tdisp + "; a structured target is implemented by (impl ((a Trait) ...) (Trait (C a ...)) ...)")))))
     )
     tycomp = xa_tr_zenc(tylow)
-    ikey = ("i:" + (tlow + ("|" + tylow)))
+    ikey = ("i:" + xa_tr_k2(tlow, tylow))
     _dup = (
         raise_err(("Impl error: duplicate impl of trait " + (tdisp + (" for " + tydisp))))
         if al_truthy(xa_sb_has_p(ikey, ctx))
@@ -1774,7 +1792,7 @@ def xa_tr_lower_pimpl(f, ctx):
         else raise_err(("Impl error: target " + (tydisp + (" of trait " + (tdisp + " must apply its constructor to each declared type parameter exactly once")))))
     )
     _ca = xa_tr_chk_ctor(chead, xa_list_len(targs), tdisp, tydisp, ctx)
-    pkey = ("p:" + (tlow + ("|" + chead)))
+    pkey = ("p:" + xa_tr_k2(tlow, chead))
     _dup = (
         raise_err(("Impl error: overlapping impls of trait " + (tdisp + (" for " + (tydisp + " and for an earlier target of the same constructor")))))
         if al_truthy(xa_sb_has_p(pkey, ctx))
@@ -2067,9 +2085,9 @@ def xa_tr_has_any_impl_p(tlow, ty, ctx):
     ident = xa_tr_ty_ident(ty)
     head_2 = xa_tr_ty_head(ty)
     return al_or(
-        (xa_sb_has_p(("i:" + (tlow + ("|" + ident))), ctx) if al_truthy(ident) else None),
+        (xa_sb_has_p(("i:" + xa_tr_k2(tlow, ident)), ctx) if al_truthy(ident) else None),
         lambda: (
-            (xa_sb_has_p(("p:" + (tlow + ("|" + head_2))), ctx) if al_truthy(head_2) else None)
+            (xa_sb_has_p(("p:" + xa_tr_k2(tlow, head_2)), ctx) if al_truthy(head_2) else None)
             if pairp(ty)
             else None
         )
@@ -2102,8 +2120,8 @@ def xa_tr_super_ok_p(slow, rec, ctx):
 def xa_tr_psuper_ok_p(slow, ty, cps, ctx):
     ident = xa_tr_ty_ident(ty)
     head_2 = (xa_tr_ty_head(ty) if (pairp(ty) and al_truthy(xa_proper_list_p(ty))) else None)
-    hit = (None if (head_2 is None) else xa_avl_get(("p:" + (slow + ("|" + head_2))), ctx))
-    if (al_truthy(ident) and al_truthy(xa_sb_has_p(("i:" + (slow + ("|" + ident))), ctx))):
+    hit = (None if (head_2 is None) else xa_avl_get(("p:" + xa_tr_k2(slow, head_2)), ctx))
+    if (al_truthy(ident) and al_truthy(xa_sb_has_p(("i:" + xa_tr_k2(slow, ident)), ctx))):
         return True
     elif (hit is None):
         return None
@@ -2362,7 +2380,7 @@ def xa_tr_seed_impl(f, ctx):
         return xa_trmp_seed_note_old(
             f,
             tail(trhit),
-            xa_tr_reg_impl_methods(nth(2, tail(trhit)), nth(1, f), nth(2, f), xa_tr_zenc(nth(2, f)), xa_avl_put(("i:" + (nth(1, f) + ("|" + nth(2, f)))), nth(2, f), ctx))
+            xa_tr_reg_impl_methods(nth(2, tail(trhit)), nth(1, f), nth(2, f), xa_tr_zenc(nth(2, f)), xa_avl_put(("i:" + xa_tr_k2(nth(1, f), nth(2, f))), nth(2, f), ctx))
         )
 
 # Tests whether a metadata slot holds a non-empty string, the shape every name slot of a trait or impl record
@@ -3630,4 +3648,38 @@ def xa_tgx_link_sig_one(ls, seen, acc):
         return xa_tgx_link_sig_one(tail(ls), seen, acc)
     else:
         return xa_tgx_link_sig_one(tail(ls), xa_avl_put(nth(0, head(ls)), True, seen), cons([sym("xif-sig"), nth(0, head(ls)), nth(1, head(ls)), nth(5, head(ls))], acc))
+
+# Key part `<len>:<s>`, whose byte-length prefix delimits `s` whatever bytes it holds.
+def xa_tr_klen(s):
+    return (str(al_len(s)) + (":" + s))
+
+# Injective trait-table key of two components, `<len a>:<a>|<b>`. `|` is legal inside a symbol (`a|b` reads as one
+# name), so the old `<a>|<b>` spelling let trait `a|b` at type `c` and trait `a` at type `b|c` share one key (a false
+# duplicate impl, or one impl's method helper answering another impl's call); the length prefix rules that out.
+def xa_tr_k2(a, b):
+    return (xa_tr_klen(a) + ("|" + b))
+
+# Injective key of three components (`im:` method helpers, `normalize|` paths): `xa-tr-k2` nested on the last two.
+def xa_tr_k3(a, b, c):
+    return xa_tr_k2(a, xa_tr_k2(b, c))
+
+# Decimal value of the bytes of `k` in [i, e), or -1 when one of them is not a digit.
+def xa_tr_k_num(k, i, e, acc):
+    if (i >= e):
+        return acc
+    elif ((al_at(k, i) >= 48) and (al_at(k, i) <= 57)):
+        return xa_tr_k_num(k, (i + 1), e, ((acc * 10) + (al_at(k, i) - 48)))
+    else:
+        return -1
+
+# Components `(a . b)` of the `xa-tr-k2` key that starts at byte `off` of `k` (after its table tag), or nil when the
+# text there is not one.
+def xa_tr_k2_split(k, off):
+    c = string_find(k, ":", off)
+    n = (xa_tr_k_num(k, off, c, 0) if (c > off) else -1)
+    e = (c + (1 + n))
+    if ((n < 0) or (e >= al_len(k)) or (not al_equal(al_at(k, e), 124))):
+        return None
+    else:
+        return cons(al_sub(k, (c + 1), e), al_sub(k, (e + 1), al_len(k)))
 

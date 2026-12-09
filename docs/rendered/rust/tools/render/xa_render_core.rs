@@ -890,7 +890,7 @@ pub fn xar_compact_str_loop(s: Val, i: Val, n: Val, seg: Val, acc: Val, last_ws:
 }
 
 /// Strip line breaks (including U+2028/U+2029), NUL bytes, and ill-formed UTF-8 bytes, and break `*/`
-/// inside block comments so rendered comments stay syntactically safe across all targets.
+/// and `/*` inside block comments so rendered comments stay syntactically safe across all targets (including Rust nested comments).
 pub fn xar_sanitize_comment_loop(s: Val, i: Val, n: Val, seg: Val, is_block: Val, acc: Val) -> Val {
     if (i >= n) {
         if (acc.is_none() && (seg == 0)) {
@@ -910,11 +910,13 @@ pub fn xar_sanitize_comment_loop(s: Val, i: Val, n: Val, seg: Val, is_block: Val
             let acc2 = xar_core_m_flush(s, seg, i, acc);
             xar_sanitize_comment_loop(s, al_wrap((i + 3)), n, al_wrap((i + 3)), is_block, cons(" ", acc2))
         } else if (al_truthy(&(is_block)) &&
-            (cc == 42) &&
             (al_wrap((i + 1)) < n) &&
-            (al_at(s, al_wrap((i + 1))) == 47)) {
-            let acc2 = xar_core_m_flush(s, seg, i, acc);
-            xar_sanitize_comment_loop(s, al_wrap((i + 2)), n, al_wrap((i + 2)), is_block, cons("* /", acc2))
+            al_truthy(&({
+                let d = al_at(s, al_wrap((i + 1)));
+                (((cc == 42) && (d == 47)) || ((cc == 47) && (d == 42)))
+            }))) {
+            let acc2 = xar_core_m_flush(s, seg, al_wrap((i + 1)), acc);
+            xar_sanitize_comment_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), is_block, cons(" ", acc2))
         } else if (cc >= 128) {
             let k = xar_utf8_seq_len(s, i, n);
             if (k > 0) {

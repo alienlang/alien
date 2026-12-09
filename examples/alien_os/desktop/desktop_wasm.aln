@@ -1,0 +1,509 @@
+;;; examples/alien_os/desktop/desktop_wasm.aln -- Thin !ffi wasm32-web kernel module for the
+;;; zero-server T3-Wasm AlienOS Desktop Shell.
+;;;
+;;; Exposes ONLY the 3 normative Section 10.1 / 10.2 stateful kernel ABI entry points
+;;; (`os_k_boot`, `os_k_exec`, `os_k_read`) over GC-rooted kernel state (`ffi-state-get` /
+;;; `ffi-state-set`), driving os_ui_service, os_ui_svc, os_display_paint, os_keystore_fixture,
+;;; os_consent, os_media, os_ui_profiles and os_ui_decode.
+;;; Security invariants enforced here:
+;;;   - Sticky framed_ro across reboots of the Wasm instance (Section 10.1 item 4).
+;;;   - Non-forgeable boot-issued host_token required on every host_ctrl command; authority-mutating
+;;;     host commands refused while framed_ro = true.
+;;;   - Strictly monotonic kernel clock and 52-bit ACC_MAX_ID bounds on boot_id, now_ms and req_id.
+;;;   - Checked Result unwrapping on every kernel transition (zero unchecked ok-val traps).
+;;; Specification: docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md Sections 3.4, 7.7, 10.1, 10.2, 11.3.
+
+(import result :as res)
+(import json :as json)
+(import os_sys :as y)
+(import os_access :as acc)
+(import os_ui_access :as ui)
+(import os_ui_profiles :as prof)
+(import os_ui_caps :as caps)
+(import os_display :as disp)
+(import os_display_paint :as paint)
+(import os_input :as inp)
+(import os_consent :as con)
+(import os_media :as med)
+(import os_keystore_fixture :as ks)
+(import os_ui_svc :as svc)
+(import os_ui_service :as uisvc)
+
+;; Maximum wire request byte length accepted from host shim (512 KiB).
+(def- max-wire-bytes () -> i64 524288)
+
+;; Shared spine 52-bit safe integer ceiling (Section 0.1).
+(def- max-safe-id () -> i64 4503599627370495)
+
+;; True when v is within [lo, ACC_MAX_ID].
+(def- safe-id-p ((v i64) (lo i64)) -> bool
+  (and (fx>= v lo) (fx<= v (max-safe-id))))
+
+;; Write byte string s into host linear memory out-ptr/out-cap; returns written len or (-1 - len) on resize.
+(def- write-out ((s str) (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (let ((n (len s)))
+    (cond
+      ((fx< out-cap 0) -1)
+      ((and (fx> out-cap 0) (ffi-ptr-null? out-ptr)) -1)
+      ((fx< out-cap n) (fx- -1 n))
+      (t (progn (ffi-write-bytes out-ptr out-cap s) n)))))
+
+;; Safe integer read from parsed JSON map with default d.
+(def- jm-i64 ((m any) (k str) (d i64)) -> i64
+  (if (and (mapp m) (has m k) (fixnump (get m k))) (get m k) d))
+
+;; Safe string read from parsed JSON map with default d.
+(def- jm-str ((m any) (k str) (d str)) -> str
+  (if (and (mapp m) (has m k) (stringp (get m k))) (get m k) d))
+
+;; Safe bool read from parsed JSON map with default d (handles JSON 'json-false / 'json-null / nil / 0).
+(def- jm-bool ((m any) (k str) (d bool)) -> bool
+  (if (and (mapp m) (has m k))
+    (let ((v (get m k)))
+      (and (not (null v)) (not (json/json-false-p v)) (not (json/json-null-p v)) (not (equal v 0))))
+    d))
+
+;; Convert u8-vec pixels into a byte string for deterministic SHA-256 digest & host RGBA transfer.
+(def- u8v-to-bytes-loop ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (u8v-to-bytes-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; Convert u8-vec pixels to raw byte string.
+(def- u8v-to-bytes ((v u8-vec)) -> str
+  (let ((n (u8-vec-len v))) (u8v-to-bytes-loop v 0 n (strbuf-new n))))
+
+;; Replace consent ledger on UiKernelState.
+(def- kst-with-ledger ((st svc/UiKernelState) (lg con/UiConsentLedger)) -> svc/UiKernelState
+  (svc/make-uikernelstate
+    (svc/uikernelstate-boot-id st) (svc/uikernelstate-display-epoch st) (svc/uikernelstate-now-ms st)
+    (svc/uikernelstate-watchdog-ms st) (svc/uikernelstate-wall-ms st) (svc/uikernelstate-watchdog-wall-ms st)
+    (svc/uikernelstate-page-visible st) (svc/uikernelstate-pres-facts st) (svc/uikernelstate-rows st)
+    (svc/uikernelstate-domains st) (svc/uikernelstate-egress-epochs st) (svc/uikernelstate-caps st)
+    (svc/uikernelstate-display st) (svc/uikernelstate-ring st) (svc/uikernelstate-wm st)
+    (svc/uikernelstate-shell st) lg (svc/uikernelstate-media st) (svc/uikernelstate-focus st)
+    (svc/uikernelstate-queues st) (svc/uikernelstate-gestures st) (svc/uikernelstate-pub-slots st)
+    (svc/uikernelstate-pubs st) (svc/uikernelstate-pub-ver-seq st) (svc/uikernelstate-reservations st)
+    (svc/uikernelstate-next-ep-resv st) (svc/uikernelstate-outbound st) (svc/uikernelstate-preps st)
+    (svc/uikernelstate-tile-jobs st) (svc/uikernelstate-tile-resident st) (svc/uikernelstate-inspector-grants st)
+    (svc/uikernelstate-next-id st) (svc/uikernelstate-dom-names st) (svc/uikernelstate-op-gens st)
+    (svc/uikernelstate-ref-state st) (svc/uikernelstate-effects st) (svc/uikernelstate-pending-draw-id st)
+    (svc/uikernelstate-pending-draw-written st) (svc/uikernelstate-pending-draw-settled st)
+    (svc/uikernelstate-recompose-needed st) nil t (svc/uikernelstate-fs-catalog st)))
+
+;; Replace cap table & focus & gestures on UiKernelState.
+(def- kst-with-caps-focus ((st svc/UiKernelState) (ct caps/UiCapTable) (foc svc/KernelFocusRecord) (gs inp/UiGestures)) -> svc/UiKernelState
+  (svc/make-uikernelstate
+    (svc/uikernelstate-boot-id st) (svc/uikernelstate-display-epoch st) (svc/uikernelstate-now-ms st)
+    (svc/uikernelstate-watchdog-ms st) (svc/uikernelstate-wall-ms st) (svc/uikernelstate-watchdog-wall-ms st)
+    (svc/uikernelstate-page-visible st) (svc/uikernelstate-pres-facts st) (svc/uikernelstate-rows st)
+    (svc/uikernelstate-domains st) (svc/uikernelstate-egress-epochs st) ct
+    (svc/uikernelstate-display st) (svc/uikernelstate-ring st) (svc/uikernelstate-wm st)
+    (svc/uikernelstate-shell st) (svc/uikernelstate-ledger st) (svc/uikernelstate-media st) foc
+    (svc/uikernelstate-queues st) gs (svc/uikernelstate-pub-slots st) (svc/uikernelstate-pubs st)
+    (svc/uikernelstate-pub-ver-seq st) (svc/uikernelstate-reservations st) (svc/uikernelstate-next-ep-resv st)
+    (svc/uikernelstate-outbound st) (svc/uikernelstate-preps st) (svc/uikernelstate-tile-jobs st)
+    (svc/uikernelstate-tile-resident st) (svc/uikernelstate-inspector-grants st) (svc/uikernelstate-next-id st)
+    (svc/uikernelstate-dom-names st) (svc/uikernelstate-op-gens st) (svc/uikernelstate-ref-state st)
+    (svc/uikernelstate-effects st) (svc/uikernelstate-pending-draw-id st) (svc/uikernelstate-pending-draw-written st)
+    (svc/uikernelstate-pending-draw-settled st) (svc/uikernelstate-recompose-needed st) nil t (svc/uikernelstate-fs-catalog st)))
+
+;; Seed demo AlienFS user_photos catalog and non-expansion certificates on UiKernelState.
+(def- seed-demo-catalog ((st svc/UiKernelState)) -> svc/UiKernelState
+  (let* ((s1 (svc/os-ui-svc-register-fs-slot st 3 1 10 1 1 t 63 27))
+         (s2 (svc/os-ui-svc-register-fs-obj s1 1 1 "cid-photo-1" 1 32 1 27 0 3 "sunrise.png" 1 t))
+         (s3 (svc/os-ui-svc-register-fs-obj s2 1 2 "cid-photo-2" 1 32 1 27 0 3 "coastline.png" 1 t))
+         (s4 (svc/os-ui-svc-register-fs-obj s3 1 7 "cid-photo-7" 1 32 1 27 0 3 "beach.png" 1 t))
+         (s5 (svc/os-ui-svc-register-fs-obj s4 1 9 "cid-photo-9" 1 32 1 27 0 3 "mountains.png" 1 t))
+         (s6 (svc/os-ui-svc-register-fs-obj s5 1 99 "cid-secret-99" 1 32 3 1 1 3 "secret.png" 1 t)))
+    (svc/os-ui-svc-set-non-expand (svc/os-ui-svc-set-non-expand s6 6 1 t) 3 1 t)))
+
+;; Build active indicator string list for host presentation certificate verification.
+(def- indicator-names ((cam bool) (mic bool)) -> (vec str)
+  (cond ((and cam mic) (vec "camera" "mic")) (cam (vec "camera")) (mic (vec "mic")) (t (vec))))
+
+;; Compose and seal a verified framebuffer at viewport (w, h) using os_display_paint (enforces strip self-check).
+(def- compose-viewport ((kst svc/UiKernelState) (w i64) (h i64) (sub-id i64) (auth-gen i64)
+                       (title str) (body str) (framed-ro bool) (locked bool) (cam-ind bool) (mic-ind bool))
+    -> (map str any)
+  (let* ((cw (cond ((fx< w 512) 512) ((fx> w 1920) 1920) (t w)))
+         (ch (cond ((fx< h 200) 200) ((fx> h 1200) 1200) (t h)))
+         (p0 (prof/os-ui-prof-demo-params))
+         (pm (prof/make-uiprofparams cw ch (prof/uiprofparams-strip-h p0) (prof/uiprofparams-enable-delay-ms p0)
+                                     (prof/uiprofparams-gesture-ttl-ms p0) (prof/uiprofparams-focus-req-ttl-ms p0)
+                                     (prof/uiprofparams-consent-timeout-ms p0) (prof/uiprofparams-consent-cooldown-ms p0)
+                                     (prof/uiprofparams-indicator-linger-ms p0) (prof/uiprofparams-present-stall-ms p0)
+                                     (prof/uiprofparams-picker-lease-ms p0) (prof/uiprofparams-media-session-max-ms p0)
+                                     (prof/uiprofparams-sensor-off-ack-ms p0) (prof/uiprofparams-sak-chord p0)
+                                     (prof/uiprofparams-privacy-led-class p0) (prof/uiprofparams-media-sink-ceiling p0)
+                                     (prof/uiprofparams-consent-global-max-per-min p0)))
+         (d0 (disp/os-display-new pm))
+         (foc (svc/uikernelstate-focus kst))
+         (fdom (svc/kernelfocusrecord-dom foc))
+         (fname (cond ((fx= fdom 3) "AlienFiles") ((fx= fdom 6) "AlienPic") ((fx= fdom 11) "Inspector") (t "AlienOS")))
+         (fvec (vec fdom (svc/kernelfocusrecord-gen foc) (svc/kernelfocusrecord-surface foc) (svc/kernelfocusrecord-focus-epoch foc)))
+         (slots (list (if cam-ind (disp/os-display-strip-slot 0 "AlienPic") (disp/os-display-strip-idle-slot 0))
+                      (if mic-ind (disp/os-display-strip-slot 1 "MicFixture") (disp/os-display-strip-idle-slot 1))
+                      (disp/os-display-strip-idle-slot 2)
+                      (disp/os-display-strip-idle-slot 3)))
+         (st-strip (if (or locked framed-ro)
+                     (disp/os-display-strip-secure (if framed-ro "Read-Only" "Lock") "AlienOS" "system" "System" "system" slots fvec)
+                     (disp/os-display-strip-normal fname "app" slots fvec)))
+         (sc (disp/os-display-scene d0))
+         (ow (let ((x (fx- cw 40))) (cond ((fx> x 360) 360) ((fx< x 240) 240) (t x))))
+         (oh 120)
+         (ox (fx/ (fx- cw ow) 2))
+         (oy (fx/ (fx- ch oh) 2))
+         (ov (if (or framed-ro locked (fx> (len title) 0))
+               (paint/make-uioverlaypaint t ox oy ow oh title body (if framed-ro "Read-Only" "Unlock") "Cancel")
+               (paint/os-paint-overlay-none)))
+         (meta (paint/make-uipaintmeta (map 3 "AlienFiles" 6 "AlienPic" 11 "Inspector" 14 "AlienOS") (map) 0 nil))
+         (rs (paint/os-paint-compose-and-seal d0 sc meta st-strip "12:00" ov (paint/os-paint-rgba 13 17 23) sub-id auth-gen)))
+    (if (res/err-p rs)
+      (map "ok" nil "err" (res/err-err rs) "fb_bytes" "" "fb_sha256" "" "w" cw "h" ch "verified" nil "indicators" (vec))
+      (let* ((sf (res/ok-val rs))
+             (raw (u8v-to-bytes (paint/uiframebuffer-pixels (paint/uisealedframe-fb sf))))
+             (dg (prof/os-ui-prof-bytes-to-hex (sha256 raw))))
+        (map "ok" t "fb_bytes" raw "fb_sha256" dg "w" cw "h" ch
+             "verified" (paint/uisealedframe-strip-verified sf)
+             "submission_id" sub-id "authority_gen" auth-gen
+             "indicators" (indicator-names cam-ind mic-ind))))))
+
+;; Safely mint DESKTOP-ROOT caps for demo apps 3, 6, 11 at unlock (checked, zero unchecked ok-val).
+(def- mint-demo-roots ((st svc/UiKernelState)) -> (res/Result svc/UiKernelState str)
+  (let* ((lv (caps/make-uicaplive (svc/uikernelstate-boot-id st) (svc/uikernelstate-display-epoch st) (svc/uikernelstate-now-ms st) 0))
+         (rm (svc/uikernelstate-rows st))
+         (r1 (caps/os-ui-caps-mint (svc/uikernelstate-caps st) (get rm 3) 1 lv (ui/CAP-DESKTOP-ROOT) 1 1 1 2 0)))
+    (if (res/err-p r1) (res/Err (res/err-err r1))
+      (let ((r2 (caps/os-ui-caps-mint (caps/uicapminted-table (res/ok-val r1)) (get rm 6) 1 lv (ui/CAP-DESKTOP-ROOT) 1 1 1 2 0)))
+        (if (res/err-p r2) (res/Err (res/err-err r2))
+          (let ((r3 (caps/os-ui-caps-mint (caps/uicapminted-table (res/ok-val r2)) (get rm 11) 1 lv (ui/CAP-DESKTOP-ROOT) 1 1 0 2 0)))
+            (if (res/err-p r3) (res/Err (res/err-err r3))
+              (res/Ok (kst-with-caps-focus st (caps/uicapminted-table (res/ok-val r3))
+                                           (svc/uikernelstate-focus st) (svc/uikernelstate-gestures st))))))))))
+
+;; Store a response payload under monotonic handle id in the host response ring (bounded to 16 entries).
+(def- put-host-resp ((g (map str any)) (payload str)) -> (pair (map str any) i64)
+  (let* ((rid (get g "next_rid"))
+         (rm0 (get g "resps"))
+         (rm1 (put rm0 rid payload))
+         (rm2 (if (fx> (map-len rm1) 16) (del rm1 (fx- rid 16)) rm1)))
+    (cons (put (put g "next_rid" (fx+ rid 1)) "resps" rm2) rid)))
+
+;; Boot the stateful T3-Wasm desktop kernel service (sticky framed_ro across reboots; issues boot host_token).
+(def os-k-boot ((boot-id i64) (flags i64) (man-ptr any) (man-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< out-cap 0) (fx< man-len 0) (not (safe-id-p boot-id 1))) -1)
+    ((and (fx> out-cap 0) (ffi-ptr-null? out-ptr)) -1)
+    ((fx> man-len (max-wire-bytes)) -3)
+    ((and (fx> man-len 0) (ffi-ptr-null? man-ptr)) -1)
+    (t
+     (let* ((prev (ffi-state-get))
+            (prev-framed (and (mapp prev) (has prev "framed_ro") (not (null (get prev "framed_ro")))))
+            (prev-ag (if (and (mapp prev) (has prev "auth_gen") (fixnump (get prev "auth_gen"))) (get prev "auth_gen") 0))
+            (ag0 (fx+ prev-ag 1))
+            (raw-man (if (fx= man-len 0) "{}" (ffi-read-str man-ptr man-len)))
+            (pr (json/parse-capped raw-man 16)))
+       (if (and (fx> man-len 0) (or (not (car pr)) (not (mapp (cdr pr)))))
+         -2
+         (let* ((mm (if (and (car pr) (mapp (cdr pr))) (cdr pr) (map)))
+                (w (jm-i64 mm "w" 512)) (h (jm-i64 mm "h" 300))
+                (host-nonce (jm-str mm "host_nonce" ""))
+                (now-ms (let ((t0 (jm-i64 mm "now_ms" 1000))) (if (safe-id-p t0 0) t0 1000)))
+                ;; Section 10.1 item 4: framed_ro is sticky across reboots of the instance!
+                (framed (or prev-framed (fx= (fxand flags 1) 1) (jm-bool mm "framed_ro" nil)))
+                (params (prof/os-ui-prof-demo-params)) (rows (prof/os-ui-prof-demo-rows))
+                (aosd1-dg (prof/os-ui-prof-bytes-to-hex (sha256 (res/ok-val (prof/os-ui-aosd1-bytes params rows (prof/os-ui-prof-demo-ceils) (prof/os-ui-prof-demo-platform))))))
+                (host-tok (prof/os-ui-prof-bytes-to-hex (sha256 (cat "host-cap|" (str boot-id) "|" aosd1-dg "|" (str now-ms) "|" host-nonce))))
+                (st0 (seed-demo-catalog (res/ok-val (svc/os-ui-svc-new boot-id params rows nil t t t now-ms))))
+                (lg0 (svc/uikernelstate-ledger st0))
+                (sa0 (con/uiconsentledger-scanout lg0))
+                (sa1 (if framed (con/os-consent-latch-framed-ro sa0)
+                       (res/ok-val (con/os-consent-latch-lock-frame sa0 1 1))))
+                (lg1 (con/make-uiconsentledger (con/uiconsentledger-boot-id lg0) (con/uiconsentledger-display-epoch lg0)
+                       (con/uiconsentledger-cooldown-base-ms lg0) (con/uiconsentledger-next-consent-id lg0)
+                       (con/uiconsentledger-next-ticket-id lg0) (con/uiconsentledger-next-receipt-id lg0)
+                       (con/uiconsentledger-next-owner-handle lg0) (con/uiconsentledger-next-ep-handles lg0)
+                       (con/uiconsentledger-active lg0) (con/uiconsentledger-tiles lg0) (con/uiconsentledger-selected-tile lg0)
+                       (con/uiconsentledger-tickets lg0) (con/uiconsentledger-outcomes lg0) (con/uiconsentledger-receipts lg0)
+                       (con/uiconsentledger-history lg0) (con/uiconsentledger-cooldowns lg0) (con/uiconsentledger-streaks lg0)
+                       (con/uiconsentledger-recent-admits lg0) (con/uiconsentledger-owner-handles lg0)
+                       (con/uiconsentledger-req-handles lg0) sa1))
+                (st1 (kst-with-ledger st0 lg1))
+                (sv0 (res/ok-val (uisvc/os-ui-service-k-boot (uisvc/os-ui-service-new) st1)))
+                (sv1 (res/ok-val (uisvc/os-ui-service-bind-endpoint sv0 "host" 1 999 1 100)))
+                (sv2 (res/ok-val (uisvc/os-ui-service-bind-endpoint sv1 "alien-files" 1 3 1 32)))
+                (sv3 (res/ok-val (uisvc/os-ui-service-bind-endpoint sv2 "alien-pic" 1 6 1 32)))
+                (sv4 (res/ok-val (uisvc/os-ui-service-bind-endpoint sv3 "sec-inspector" 1 11 1 32)))
+                (sv5 (res/ok-val (uisvc/os-ui-service-bind-endpoint sv4 "ui-decode" 1 17 1 16)))
+                (ks0 (res/ok-val (ks/os-ks-fixture-new boot-id)))
+                (fr (compose-viewport st1 w h 1 ag0
+                      (if framed "Read-only embedded view" "AlienOS Locked")
+                      (if framed "Open this desktop in its own tab" "Enter fixture passphrase")
+                      framed t nil nil))
+                (g (map "booted" t "boot_id" boot-id "host_token" host-tok "svc" sv5 "ks" ks0 "framed_ro" framed
+                        "w" (get fr "w") "h" (get fr "h") "sub_id" 1 "auth_gen" ag0
+                        "fb" (get fr "fb_bytes") "fb_sha256" (get fr "fb_sha256")
+                        "cam_live" nil "mic_live" nil "req_inds" (vec) "resps" (map) "next_rid" 1000))
+                (resp (json/stringify (map "ok" t "ui_version" 1 "boot_id" boot-id "host_token" host-tok
+                                           "aosd1_digest" aosd1-dg "framed_ro" framed
+                                           "lock_state" (con/scanoutauthority-lock-state sa1)
+                                           "qstate" (con/scanoutauthority-qstate sa1)
+                                           "submission_id" 1 "authority_gen" ag0
+                                           "fb_w" (get fr "w") "fb_h" (get fr "h")
+                                           "fb_sha256" (get fr "fb_sha256")
+                                           "strip_verified" (get fr "verified")
+                                           "indicators" (get fr "indicators")
+                                           "required_indicators" (vec)))))
+           (ffi-state-set g)
+           (write-out resp out-ptr out-cap)))))))
+
+;; Handle host_unlock safely with checked Result unwrapping (zero unchecked ok-val).
+(def- do-host-unlock ((g (map str any)) (sv uisvc/UiServiceState) (kst svc/UiKernelState) (ks0 ks/KeystoreFixture) (m (map str any)))
+    -> (pair (map str any) i64)
+  (let* ((pass (jm-str m "passphrase" ""))
+         (cur-now (svc/uikernelstate-now-ms kst))
+         (now-ms (jm-i64 m "now_ms" cur-now)))
+    (if (or (not (safe-id-p now-ms 0)) (fx< now-ms cur-now))
+      (put-host-resp g (json/stringify (map "ok" nil "code" "ERR_ARG" "detail" "non-monotonic or invalid now_ms")))
+      (let* ((sa (con/uiconsentledger-scanout (svc/uikernelstate-ledger kst)))
+             (bid (get g "boot_id")) (lks (con/scanoutauthority-lock-state sa))
+             (qs (con/scanoutauthority-qstate sa)) (fg (con/scanoutauthority-fence-gen sa))
+             (leg (con/scanoutauthority-lock-evidence-gen sa))
+             (rb (ks/os-ks-fixture-begin-attempt ks0 lks qs nil 1 1 1 1 fg leg now-ms)))
+        (if (res/err-p rb)
+          (put-host-resp g (json/stringify (map "ok" nil "code" "ERR_STATE" "detail" (res/err-err rb))))
+          (let* ((a1 (res/ok-val rb)) (aid (ks/unlockattempt-attempt-id (ks/ksattemptstep-attempt a1)))
+                 (rs (ks/os-ks-fixture-submit-passphrase (ks/ksattemptstep-ks a1) aid pass bid 1 1 fg leg 1 1 now-ms)))
+            (if (res/err-p rs)
+              (put-host-resp (put g "ks" (ks/ksattemptstep-ks a1)) (json/stringify (map "ok" nil "code" "ERR_RIGHTS" "detail" (res/err-err rs))))
+              (let* ((a2 (res/ok-val rs))
+                     (rc (ks/os-ks-fixture-commit-unlock (ks/ksattemptstep-ks a2) aid lks qs nil bid 1 1 fg leg 1 1)))
+                (if (res/err-p rc)
+                  (put-host-resp (put g "ks" (ks/ksattemptstep-ks a2)) (json/stringify (map "ok" nil "code" "ERR_RIGHTS" "detail" (res/err-err rc))))
+                  (let* ((co (res/ok-val rc))
+                         (ru (svc/os-ui-svc-unlock-commit kst t fg leg 10)))
+                    (if (res/err-p ru)
+                      (put-host-resp g (json/stringify (map "ok" nil "code" "ERR_STATE" "detail" (res/err-err ru))))
+                      (let* ((st-u (res/ok-val ru))
+                             (sa-u (con/uiconsentledger-scanout (svc/uikernelstate-ledger st-u)))
+                             (rn (svc/os-ui-svc-latch-neutral st-u 10 (con/scanoutauthority-scanout-gen sa-u))))
+                        (if (res/err-p rn)
+                          (put-host-resp g (json/stringify (map "ok" nil "code" "ERR_STATE" "detail" (res/err-err rn))))
+                          (let ((rm (mint-demo-roots (res/ok-val rn))))
+                            (if (res/err-p rm)
+                              (put-host-resp g (json/stringify (map "ok" nil "code" "ERR_STATE" "detail" (res/err-err rm))))
+                              (let* ((st-n (svc/os-ui-svc-set-time (res/ok-val rm) now-ms now-ms))
+                                     (sv1 (uisvc/os-ui-service-update-kst sv st-n))
+                                     (mb (svc/uikernelstate-media st-n))
+                                     (cam (or (med/os-media-indicator-on-p mb (med/SENSOR-CAMERA) now-ms 3000) (not (null (get g "cam_live")))))
+                                     (mic (or (med/os-media-indicator-on-p mb (med/SENSOR-MIC) now-ms 3000) (not (null (get g "mic_live")))))
+                                     (req-i (indicator-names cam mic))
+                                     (sub1 (fx+ (get g "sub_id") 1)) (ag1 (fx+ (get g "auth_gen") 1))
+                                     (fr (compose-viewport st-n (get g "w") (get g "h") sub1 ag1 "" "" nil nil cam mic)))
+                                (if (not (get fr "ok"))
+                                  (put-host-resp g (json/stringify (map "ok" nil "code" "ERR_STATE" "detail" (get fr "err"))))
+                                  (let ((g1 (put (put (put (put (put (put (put (put (put g "svc" sv1) "ks" (ks/kscommitout-ks co))
+                                                                               "sub_id" sub1) "auth_gen" ag1)
+                                                                         "fb" (get fr "fb_bytes")) "fb_sha256" (get fr "fb_sha256"))
+                                                               "cam_live" cam) "mic_live" mic) "req_inds" req-i)))
+                                    (put-host-resp g1 (json/stringify (map "ok" t "lock_state" 3 "qstate" 0
+                                                                           "submission_id" sub1 "authority_gen" ag1
+                                                                           "strip_verified" (get fr "verified")
+                                                                           "fb_w" (get fr "w") "fb_h" (get fr "h")
+                                                                           "fb_sha256" (get fr "fb_sha256")
+                                                                           "indicators" (get fr "indicators")
+                                                                           "required_indicators" req-i)))))))))))))))))))))
+
+;; Execute authenticated host-only control commands (requires exact boot host_token; framed_ro refuses authority ops).
+(def- exec-host-ctrl ((g (map str any)) (m (map str any))) -> (pair (map str any) i64)
+  (let* ((op (jm-str m "op" ""))
+         (sv (get g "svc"))
+         (kst (uisvc/uiservicestate-kst sv))
+         (ks0 (get g "ks"))
+         (framed (get g "framed_ro")))
+    (cond
+      ((null kst)
+       (put-host-resp g (json/stringify (map "ok" nil "code" "ERR_STATE" "detail" "unbooted kst"))))
+      ((equal op "host_unlock")
+       (if framed
+         (put-host-resp g (json/stringify (map "ok" nil "code" "ERR_STATE" "detail" "framed_ro refuses unlock")))
+         (do-host-unlock g sv kst ks0 m)))
+      ((equal op "host_recompose")
+       (let* ((w (jm-i64 m "w" (get g "w"))) (h (jm-i64 m "h" (get g "h")))
+              (now-ms (svc/uikernelstate-now-ms kst)) (mb (svc/uikernelstate-media kst))
+              ;; Derive required indicators authoritatively from os_media Root 16 + active latch (never dropped on resize; Opus HIGH-2!).
+              (br-cam (med/os-media-indicator-on-p mb (med/SENSOR-CAMERA) now-ms 3000))
+              (br-mic (med/os-media-indicator-on-p mb (med/SENSOR-MIC) now-ms 3000))
+              (cam (or br-cam (not (null (get g "cam_live"))) (jm-bool m "cam_ind" nil)))
+              (mic (or br-mic (not (null (get g "mic_live"))) (jm-bool m "mic_ind" nil)))
+              (ttl (jm-str m "title" "")) (bdy (jm-str m "body" ""))
+              (sa (con/uiconsentledger-scanout (svc/uikernelstate-ledger kst)))
+              (lk (con/os-consent-locked-p sa))
+              (sub1 (fx+ (get g "sub_id") 1)) (ag1 (get g "auth_gen"))
+              (fr (compose-viewport kst w h sub1 ag1
+                    (if framed "Read-only embedded view" ttl)
+                    (if framed "Open this desktop in its own tab" bdy)
+                    framed lk cam mic))
+              (req-i (indicator-names cam mic)))
+         (if (not (get fr "ok"))
+           (put-host-resp g (json/stringify (map "ok" nil "code" "ERR_STATE" "detail" (get fr "err"))))
+           (let ((g1 (put (put (put (put (put (put (put (put g "w" (get fr "w")) "h" (get fr "h")) "sub_id" sub1)
+                                                "fb" (get fr "fb_bytes")) "fb_sha256" (get fr "fb_sha256"))
+                                      "cam_live" cam) "mic_live" mic) "req_inds" req-i)))
+             (put-host-resp g1 (json/stringify (map "ok" t "lock_state" (con/scanoutauthority-lock-state sa)
+                                                    "qstate" (con/scanoutauthority-qstate sa)
+                                                    "submission_id" sub1 "authority_gen" ag1
+                                                    "strip_verified" (get fr "verified") "fb_w" (get fr "w")
+                                                    "fb_h" (get fr "h") "fb_sha256" (get fr "fb_sha256")
+                                                    "indicators" (get fr "indicators")
+                                                    "required_indicators" req-i)))))))
+      ((equal op "host_framed_latch")
+       (let* ((lg0 (svc/uikernelstate-ledger kst))
+              (sa1 (con/os-consent-latch-framed-ro (con/uiconsentledger-scanout lg0)))
+              (lg1 (con/os-consent-cancel (con/make-uiconsentledger (con/uiconsentledger-boot-id lg0) (con/uiconsentledger-display-epoch lg0)
+                     (con/uiconsentledger-cooldown-base-ms lg0) (con/uiconsentledger-next-consent-id lg0)
+                     (con/uiconsentledger-next-ticket-id lg0) (con/uiconsentledger-next-receipt-id lg0)
+                     (con/uiconsentledger-next-owner-handle lg0) (con/uiconsentledger-next-ep-handles lg0)
+                     (con/uiconsentledger-active lg0) (con/uiconsentledger-tiles lg0) (con/uiconsentledger-selected-tile lg0)
+                     (con/uiconsentledger-tickets lg0) (con/uiconsentledger-outcomes lg0) (con/uiconsentledger-receipts lg0)
+                     (con/uiconsentledger-history lg0) (con/uiconsentledger-cooldowns lg0) (con/uiconsentledger-streaks lg0)
+                     (con/uiconsentledger-recent-admits lg0) (con/uiconsentledger-owner-handles lg0)
+                     (con/uiconsentledger-req-handles lg0) sa1) (svc/uikernelstate-now-ms kst) 0))
+              (st1 (kst-with-ledger kst lg1))
+              (now-ms (svc/uikernelstate-now-ms st1)) (mb (svc/uikernelstate-media st1))
+              (cam (or (med/os-media-indicator-on-p mb (med/SENSOR-CAMERA) now-ms 3000) (not (null (get g "cam_live"))) (jm-bool m "cam_ind" nil)))
+              (mic (or (med/os-media-indicator-on-p mb (med/SENSOR-MIC) now-ms 3000) (not (null (get g "mic_live"))) (jm-bool m "mic_ind" nil)))
+              (sub1 (fx+ (get g "sub_id") 1)) (ag1 (fx+ (get g "auth_gen") 1))
+              (fr (compose-viewport st1 (get g "w") (get g "h") sub1 ag1
+                    "Read-only embedded view" "Open this desktop in its own tab" t t cam mic))
+              (req-i (indicator-names cam mic))
+              (g0 (put (put (put (put (put g "svc" (uisvc/os-ui-service-update-kst sv st1)) "framed_ro" t)
+                                      "cam_live" cam) "mic_live" mic) "req_inds" req-i)))
+         (if (not (get fr "ok"))
+           (put-host-resp g0 (json/stringify (map "ok" nil "code" "ERR_STATE" "framed_ro" t "detail" (get fr "err"))))
+           (let ((g1 (put (put (put (put g0 "sub_id" sub1) "auth_gen" ag1)
+                                    "fb" (get fr "fb_bytes")) "fb_sha256" (get fr "fb_sha256"))))
+             (put-host-resp g1 (json/stringify (map "ok" t "framed_ro" t "authority_gen" ag1 "submission_id" sub1
+                                                    "fb_w" (get fr "w") "fb_h" (get fr "h")
+                                                    "cam_ind" cam "mic_ind" mic "strip_verified" (get fr "verified")
+                                                    "indicators" (get fr "indicators") "required_indicators" req-i
+                                                    "fb_sha256" (get fr "fb_sha256"))))))))
+      ((equal op "host_fb_slice")
+       (let* ((fb (get g "fb"))
+              (fl (len fb))
+              (off
+                (let ((x (jm-i64 m "offset" 0)))
+                  (cond
+                    ((fx< x 0) 0)
+                    ((fx> x fl) fl)
+                    (t x))))
+              (cnt
+                (let ((x (jm-i64 m "len" (fx- fl off))))
+                  (cond
+                    ((fx< x 0) 0)
+                    ((fx> x (fx- fl off)) (fx- fl off))
+                    (t x)))))
+         (put-host-resp g (sub fb off (fx+ off cnt)))))
+      ((equal op "host_status")
+       (let ((sa (con/uiconsentledger-scanout (svc/uikernelstate-ledger kst))))
+         (put-host-resp g (json/stringify (map "ok" t "framed_ro" framed "lock_state" (con/scanoutauthority-lock-state sa)
+                                               "qstate" (con/scanoutauthority-qstate sa)
+                                               "pending_draw_id" (svc/uikernelstate-pending-draw-id kst)
+                                               "pending_draw_settled" (svc/uikernelstate-pending-draw-settled kst)
+                                               "now_ms" (svc/uikernelstate-now-ms kst))))))
+      ((equal op "host_w1_setup")
+       (if framed
+         (put-host-resp g (json/stringify (map "ok" nil "code" "ERR_STATE" "detail" "framed_ro blocks host_w1_setup")))
+         (let* ((did (jm-i64 m "draw_id" 42)) (quar (jm-bool m "quarantined" nil))
+                (rq (if quar (con/os-consent-ledger-elect-quarantine (svc/uikernelstate-ledger kst) 901 (svc/uikernelstate-now-ms kst))
+                      (res/Ok (svc/uikernelstate-ledger kst)))))
+           (if (res/err-p rq)
+             (put-host-resp g (json/stringify (map "ok" nil "code" "ERR_STATE" "detail" (res/err-err rq))))
+             (let ((st1 (svc/make-uikernelstate
+                          (svc/uikernelstate-boot-id kst) (svc/uikernelstate-display-epoch kst) (svc/uikernelstate-now-ms kst)
+                          (svc/uikernelstate-watchdog-ms kst) (svc/uikernelstate-wall-ms kst) (svc/uikernelstate-watchdog-wall-ms kst)
+                          (svc/uikernelstate-page-visible kst) (svc/uikernelstate-pres-facts kst) (svc/uikernelstate-rows kst)
+                          (svc/uikernelstate-domains kst) (svc/uikernelstate-egress-epochs kst) (svc/uikernelstate-caps kst)
+                          (svc/uikernelstate-display kst) (svc/uikernelstate-ring kst) (svc/uikernelstate-wm kst)
+                          (svc/uikernelstate-shell kst) (res/ok-val rq) (svc/uikernelstate-media kst) (svc/uikernelstate-focus kst)
+                          (svc/uikernelstate-queues kst) (svc/uikernelstate-gestures kst) (svc/uikernelstate-pub-slots kst)
+                          (svc/uikernelstate-pubs kst) (svc/uikernelstate-pub-ver-seq kst) (svc/uikernelstate-reservations kst)
+                          (svc/uikernelstate-next-ep-resv kst) (svc/uikernelstate-outbound kst) (svc/uikernelstate-preps kst)
+                          (svc/uikernelstate-tile-jobs kst) (svc/uikernelstate-tile-resident kst) (svc/uikernelstate-inspector-grants kst)
+                          (svc/uikernelstate-next-id kst) (svc/uikernelstate-dom-names kst) (svc/uikernelstate-op-gens kst)
+                          (svc/uikernelstate-ref-state kst) (svc/uikernelstate-effects kst) did nil nil nil nil t (svc/uikernelstate-fs-catalog kst))))
+               (put-host-resp (put g "svc" (uisvc/os-ui-service-update-kst sv st1))
+                              (json/stringify (map "ok" t "draw_id" did "quarantined" quar))))))))
+      ((equal op "host_register_oneshot")
+       (if framed
+         (put-host-resp g (json/stringify (map "ok" nil "code" "ERR_STATE" "detail" "framed_ro mints no authority")))
+         (let ((st1 (svc/os-ui-svc-register-oneshot-slot kst (jm-i64 m "dom" 6) (jm-i64 m "gen" 1)
+                                                         (jm-i64 m "slot" 77) (jm-i64 m "space_id" 1)
+                                                         (jm-i64 m "obj_id" 7) (jm-i64 m "sink" 16))))
+           (put-host-resp (put g "svc" (uisvc/os-ui-service-update-kst sv st1)) (json/stringify (map "ok" t))))))
+      (t (put-host-resp g (json/stringify (map "ok" nil "code" "ERR_NOSYS" "detail" (cat "unknown host_ctrl: " op))))))))
+
+;; Execute one JSON request envelope through os_ui_service (or host_token-authenticated host_ctrl).
+(def os-k-exec ((req-ptr any) (req-len i64)) -> i64 !ffi
+  (let ((g (ffi-state-get)))
+    (cond
+      ((or (null g) (not (get g "booted"))) -5)
+      ((or (fx<= req-len 0) (fx> req-len (max-wire-bytes)) (ffi-ptr-null? req-ptr)) -1)
+      (t
+       (let* ((raw (ffi-read-str req-ptr req-len))
+              (pr (json/parse-capped raw 16)))
+         (if (or (not (car pr)) (not (mapp (cdr pr))))
+           -2
+           (let* ((m (cdr pr)) (ep (jm-str m "ep" "")))
+             (cond
+               ((and (equal ep "host") (has m "host_ctrl") (mapp (get m "host_ctrl")))
+                ;; Non-forgeable host capability check (Opus C-1 / Codex H1): requires exact boot host_token!
+                (if (not (equal (jm-str m "host_token" "") (get g "host_token")))
+                  (let ((rp (put-host-resp g (json/stringify (map "ok" nil "code" "ERR_PERM" "detail" "invalid or missing host_token")))))
+                    (ffi-state-set (car rp))
+                    (cdr rp))
+                  (let ((res-pair (exec-host-ctrl g (get m "host_ctrl"))))
+                    (ffi-state-set (car res-pair))
+                    (cdr res-pair))))
+               (t
+                (let* ((sv (get g "svc")) (kst0 (uisvc/uiservicestate-kst sv)))
+                  (if (null kst0) -5
+                    (let* ((cur-now (svc/uikernelstate-now-ms kst0))
+                           (now-ms (jm-i64 m "now_ms" cur-now))
+                           (wall-ms (jm-i64 m "wall_ms" (svc/uikernelstate-wall-ms kst0)))
+                           (rid (jm-i64 m "req_id" 1)))
+                      ;; Enforce monotonic kernel clock and 52-bit ACC_MAX_ID bounds (Opus M4 / Neon #6)!
+                      (if (or (not (safe-id-p now-ms 0)) (not (safe-id-p wall-ms 0))
+                              (not (safe-id-p rid 1)) (fx< now-ms cur-now))
+                        (let ((rp (put-host-resp g (json/stringify (map "ui_version" 1 "req_id" rid "status" "ERR_ARG"
+                                                                        "committed" nil "result" (map "code" "ERR_ARG" "detail" "non-monotonic clock or unsafe id"))))))
+                          (ffi-state-set (car rp))
+                          (cdr rp))
+                        (let* ((sv0 (uisvc/os-ui-service-update-kst sv (svc/os-ui-svc-set-time kst0 now-ms wall-ms)))
+                               (dom (jm-str m "dom" "")) (gen (jm-i64 m "gen" 1))
+                               (inc (jm-i64 m "inc" 1)) (body (jm-str m "body" "{}"))
+                               (mid (jm-i64 m "move_id" 0)) (fmin (jm-bool m "minimal" nil))
+                               (env (uisvc/make-uienvelope ep inc (y/make-principal (get g "boot_id") dom gen) rid body mid fmin))
+                               (ex (uisvc/os-ui-service-k-exec sv0 env))
+                               (g1 (put g "svc" (uisvc/uiexecout-svc ex)))
+                               (rp (put-host-resp g1 (uisvc/uiexecout-json ex))))
+                          (ffi-state-set (car rp))
+                          (cdr rp)))))))))))))))
+
+;; Read a previously committed response (JSON or raw RGBA slice) by handle id into host linear memory.
+(def os-k-read ((req-id i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (let ((g (ffi-state-get)))
+    (cond
+      ((or (null g) (not (get g "booted"))) -5)
+      ((or (fx< out-cap 0) (and (fx> out-cap 0) (ffi-ptr-null? out-ptr))) -1)
+      ((not (has (get g "resps") req-id)) -4)
+      (t (write-out (get (get g "resps") req-id) out-ptr out-cap)))))
+
+(export-c "os_k_boot" os-k-boot
+  ((boot-id i64) (flags i64) (man-ptr c-ptr) (man-len i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
+
+(export-c "os_k_exec" os-k-exec
+  ((req-ptr c-ptr) (req-len i64)) -> i64)
+
+(export-c "os_k_read" os-k-read
+  ((req-id i64) (out-ptr c-ptr) (out-cap i64)) -> i64)

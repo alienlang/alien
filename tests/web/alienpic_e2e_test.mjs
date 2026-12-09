@@ -93,7 +93,7 @@ function makeFakeEnv() {
   };
   const win = {
     document: doc, history, innerWidth: 390, innerHeight: 844, devicePixelRatio: 2,
-    location: { href: "https://yariv.github.io/alien/alienpic/", search: "" },
+    location: { href: "https://alienlang.github.io/alien/alienpic/", search: "" },
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
     getComputedStyle: () => ({ getPropertyValue: () => "0px" }),
     addEventListener() {}, removeEventListener() {},
@@ -137,6 +137,8 @@ async function main() {
   assert.doesNotMatch(indexHtml, /am_web_dev_client/);
   const vDir = path.join(DIST, "v", gen);
   assert.ok(!fs.existsSync(path.join(vDir, "am_web_dev_client.mjs")), "dev client omitted");
+  assert.ok(fs.existsSync(path.join(vDir, "alien_touch_web.mjs")), "consolidated core bundle emitted");
+  assert.ok(!fs.existsSync(path.join(vDir, "am_web_host.mjs")), "7 split modules consolidated");
   assert.ok(fs.existsSync(path.join(DIST, ".nojekyll")), ".nojekyll present");
 
   const swSrc = fs.readFileSync(path.join(DIST, "sw.js"), "utf8");
@@ -144,7 +146,8 @@ async function main() {
   assert.ok(mMatch, "RELEASE_MANIFEST JSON embedded in sw.js");
   const manifest = JSON.parse(mMatch[1]);
   assert.equal(manifest.gen, gen);
-  assert.ok(Object.keys(manifest.files).length >= 15, "all versioned core shell files hashed");
+  assert.ok(Object.keys(manifest.files).length >= 14, "all versioned core shell files hashed");
+  assert.ok(manifest.files[`./v/${gen}/alien_touch_web.mjs`], "bundled alien_touch_web.mjs hashed");
   for (const [rel, expectSha] of Object.entries(manifest.files)) {
     const p = path.join(DIST, rel.replace(/^\.\//, ""));
     const gotSha = crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
@@ -165,7 +168,7 @@ async function main() {
 
   // 2. Boot real built Direct-Wasm32-AOT core + app Wasm + AlienPicHost!
   const { createAlienPicHost, installDeviceShell, instantiateAlienPicAot, createOfflineStore } = await import(pathToFileURL(path.join(vDir, "alienpic_web.mjs")).href);
-  const { TextMeasurer } = await import(pathToFileURL(path.join(vDir, "am_web_measure.mjs")).href);
+  const { TextMeasurer } = await import(pathToFileURL(path.join(vDir, "alien_touch_web.mjs")).href);
   // Grapheme segmenter stand-in avoids small-ICU Node crashes while preserving ZWJ clusters.
   const fakeSeg = { segment: (s) => Array.from(s.matchAll(/\P{M}\p{M}*(?:\u200D\P{M}\p{M}*)*/gu), (m) => ({ segment: m[0] })) };
   assert.ok(!fs.existsSync(path.join(vDir, "alien_touch_vm.wasm")), "AOT bundle omits AMBC VM wasm");
@@ -367,7 +370,7 @@ async function main() {
   await new Promise((r) => setTimeout(r, 10));
   await flushAll();
   assert.equal(env.shared.length, 1, "navigator.share invoked under synchronous activation permit");
-  assert.equal(env.shared[0].url, "https://yariv.github.io/alien/alienpic/");
+  assert.equal(env.shared[0].url, "https://alienlang.github.io/alien/alienpic/");
   assert.ok(allTexts().some((t) => t.includes("Done!")), "AM_EV_EFFECT_RESULT updated toast");
 
   const copyBtn = findBtn(env.mount, "Copy Link");
@@ -376,7 +379,7 @@ async function main() {
   await new Promise((r) => setTimeout(r, 10));
   await flushAll();
   assert.equal(env.copied.length, 1, "navigator.clipboard.writeText invoked under synchronous permit");
-  assert.match(env.copied[0], /^https:\/\/yariv\.github\.io\/alien\/alienpic\/\?post=1$/);
+  assert.match(env.copied[0], /^https:\/\/alienlang\.github\.io\/alien\/alienpic\/\?post=1$/);
   console.log("[PASS] Synchronous activation permit -> native.share & native.clipboard -> AM_EV_EFFECT_RESULT");
 
   // Flow 13: Click creator Profile (@xen, hid 51) from Photo Page -> Full Profile Page!
@@ -546,11 +549,251 @@ async function main() {
   assert.equal(s2.state().cursor, 2, "monotonic cursor advanced to 2");
   assert.equal(s2.ack("op-gap", 5), false, "fail-closed cursor gap latches resync=true");
   assert.equal(s2.state().resync, true);
+  // Fail-closed: while resync is latched, replay() and ack() must preserve pending outbox ops!
+  assert.equal(s2.enqueue("op-after-gap", { k: "like", p: 2 }), true);
+  const resyncApplied = [];
+  assert.equal(s2.replay((x) => { resyncApplied.push(x.id); return true; }), 1, "replay fails closed while resync=true");
+  assert.deepEqual(resyncApplied, [], "replay must not invoke callback while resync=true");
+  assert.equal(s2.ack("op-after-gap", 3), false, "ack fails closed while resync=true");
+  assert.equal(s2.state().outbox.length, 1, "outbox preserved while resync=true");
+  // Recovery transition (MED-5): invalid/regressing resynced() stays latched; valid cursor clears resync & drains outbox
+  assert.equal(s2.resynced(1), false, "regressing cursor rejected by resynced()");
+  assert.equal(s2.resynced(NaN), false, "NaN cursor rejected by resynced()");
+  assert.equal(s2.state().resync, true, "resync remains latched after invalid resynced()");
+  assert.equal(s2.resynced(5), true, "valid non-regressing cursor clears resync");
+  assert.equal(s2.state().resync, false, "resync cleared after recovery");
+  assert.equal(s2.state().cursor, 5, "cursor updated to server resync cursor");
+  assert.equal(s2.replay(() => true), 0, "pending outbox drains after resynced()");
+  const s2Reload = createOfflineStore(fakeLS);
+  assert.equal(s2Reload.state().resync, false, "cleared resync persists across cold reload");
+  assert.equal(s2Reload.state().outbox.length, 0, "drained outbox persists across cold reload");
+  // Malformed ack sequence on healthy store rejects without latching resync or dropping op
+  const healthMap = new Map();
+  const sH = createOfflineStore({ getItem: (k) => healthMap.get(k) ?? null, setItem: (k, v) => healthMap.set(k, String(v)) });
+  sH.enqueue("h1", 1); sH.enqueue("h2", 2);
+  assert.equal(sH.ack("h1", undefined), false, "malformed undefined sq rejected");
+  assert.equal(sH.state().resync, false, "malformed sq does not latch resync");
+  assert.equal(sH.ack("h2", 1), true, "healthy store still accepts next valid ack");
+  assert.equal(sH.state().outbox.length, 1, "unacked h1 preserved while h2 drained");
+  // Hydration guard: cursor > 2^31-1 must not wrap negative via |0; corrupted cursor preserves outbox & latches resync
+  const bigStore = new Map([["alienpic:offline:v1", JSON.stringify({ v: 1, c: 2147483648, r: 0, q: [] })]]);
+  const sBig = createOfflineStore({ getItem: (k) => bigStore.get(k) ?? null, setItem: (k, v) => bigStore.set(k, String(v)) });
+  assert.equal(sBig.state().cursor, 2147483648, "safe integer cursor >= 2^31 does not wrap negative");
+  for (const badC of [2.5, "7", 2 ** 53, -1]) {
+    const badMap = new Map([["alienpic:offline:v1", JSON.stringify({ v: 1, c: badC, r: 0, q: [{ id: "keep-me", ev: 1 }] })]]);
+    const sBad = createOfflineStore({ getItem: (k) => badMap.get(k) ?? null, setItem: (k, v) => badMap.set(k, String(v)) });
+    assert.equal(sBad.state().cursor, 0, `corrupted cursor ${String(badC)} resets to 0`);
+    assert.equal(sBad.state().resync, true, `corrupted cursor ${String(badC)} latches resync`);
+    assert.equal(sBad.state().outbox.length, 1, `corrupted cursor ${String(badC)} preserves pending outbox`);
+  }
   console.log("[PASS] Offline-first AlienPic outbox persistence, idempotency, cold reload & fail-closed cursor");
 
-  assert.equal(faults.length, 0, "Zero host faults across all 18 flows");
+  // Flow 19: Live Layout Engine v2 LTR <-> RTL toggle & flex-wrap chip bar in Direct Wasm32 AOT!
+  const rtlBtn = findBtn(env.mount, "LTR");
+  assert.ok(rtlBtn, "Header renders LTR toggle button");
+  const eurBeforeX = parseFloat(findBtn(env.mount, "Europa").style.left || "0");
+  const [rtlId] = findNodeId(host, (_id, r) => r.el === rtlBtn);
+  host.enqueue({ kind: 2, target: rtlId, handler: 10, arg3: host.epoch() });
+  await flushAll();
+  const rtlBtnAfter = findBtn(env.mount, "RTL");
+  assert.ok(rtlBtnAfter, "Tapped LTR -> now displays RTL");
+  const eurAfterX = parseFloat(findBtn(env.mount, "Europa").style.left || "0");
+  assert.notEqual(eurAfterX, eurBeforeX, "RTL toggle mirrored chip bar horizontally via Layout v2 layout_flags");
+  const [rtlId2] = findNodeId(host, (_id, r) => r.el === rtlBtnAfter);
+  host.enqueue({ kind: 2, target: rtlId2, handler: 10, arg3: host.epoch() });
+  await flushAll();
+  assert.ok(findBtn(env.mount, "LTR"), "Toggled back to LTR cleanly");
+  console.log("[PASS] Live Layout v2 LTR <-> RTL mirroring & flex-wrap chip bar verified in Direct Wasm32 AOT");
+
+  // Flow 20: Live alienpic_db.wasm (real AlienDB db.store + ADML v1 WAL) hydration, write-through & cold restart!
+  const dbWasmBytes = fs.readFileSync(path.join(vDir, "alienpic_db.wasm"));
+  assert.ok(WebAssembly.validate(dbWasmBytes), "alienpic_db.wasm validates");
+  const { attachAlienPicDb } = await import(pathToFileURL(path.join(vDir, "db.mjs")).href);
+  const dbStoreMap = new Map();
+  const dbLS = {
+    getItem: (k) => (dbStoreMap.has(k) ? dbStoreMap.get(k) : null),
+    setItem: (k, v) => dbStoreMap.set(k, String(v)),
+  };
+  const dbSess1 = await attachAlienPicDb({ host, wasmBytes: dbWasmBytes, storage: dbLS });
+  await flushAll();
+  assert.equal(dbSess1.state().ok, true);
+  assert.equal(dbSess1.state().photos, 24, "AlienDB seeded 24 catalog photos");
+  assert.equal(dbSess1.photos(0, 5).length, 5, "AlienDB direct catalog query returns 5 photos");
+  // Trigger a live Like inside AlienPic UI -> writes through touch.bridge.db.v1 -> AlienDB + ADML v1 WAL!
+  const likeBtnDb = findNodeId(host, (_id, r) => r.node?.b?.[2] >= 100000 && r.node?.b?.[2] < 200000);
+  assert.ok(likeBtnDb, "Feed Like button present for AlienDB write-through");
+  const likedPid = likeBtnDb[1].node.b[2] - 100000;
+  host.enqueue({ kind: 2, target: likeBtnDb[0], handler: likeBtnDb[1].node.b[2], arg3: host.epoch() });
+  await flushAll();
+  await new Promise((r) => setTimeout(r, 15));
+  await flushAll();
+  assert.ok(dbSess1.state().tx >= 1, "Like committed to AlienDB + ADML v1 WAL (tx >= 1)");
+  assert.ok(allTexts().some((t) => t.includes("AlienDB") && t.includes("ADML v1")),
+    "alienpic.db_bridge status strip updated live with AlienDB + ADML v1 telemetry");
+  const walAfterLike = dbLS.getItem("alienpic:adml:v1");
+  assert.ok(walAfterLike && walAfterLike.length > 72, "ADML v1 WAL persisted to storage");
+  // Simulate torn tail + full cold restart of a second AlienPic host reading from AlienDB!
+  dbLS.setItem("alienpic:adml:v1", walAfterLike + "deadbeef01020304");
+  const env2 = makeFakeEnv();
+  const wasm2 = await instantiateAlienPicAot(coreBytes, appBytes);
+  const raf2 = [];
+  const host2 = createAlienPicHost({
+    wasm: wasm2, mount: env2.mount, win: env2.win, doc: env2.doc,
+    navigator: env2.nav, history: env2.history, assetBase: assetsRel,
+    measurer: new TextMeasurer({ ctx: { font: "", measureText: (s) => ({ width: s.length * 7.5 }) }, segmenter: fakeSeg }),
+    raf: (fn) => { raf2.push(fn); return raf2.length; },
+    timers: { setTimeout: () => 1, clearTimeout() {} },
+  });
+  assert.equal(host2.start(new Uint8Array(0)), 0, "Cold restart host2 booted");
+  const dbSess2 = await attachAlienPicDb({ host: host2, wasmBytes: dbWasmBytes, storage: dbLS });
+  while (raf2.length) raf2.shift()(16);
+  assert.equal(dbSess2.state().ok, true, "Torn-tail ADML v1 WAL recovered cleanly on cold restart");
+  assert.equal(dbSess2.state().tx, dbSess1.state().tx, "Recovered tx count matches pre-crash");
+  assert.equal(dbSess2.walHex(), walAfterLike, "Torn tail bytes cleanly truncated by adml-scan");
+  assert.deepEqual(dbSess2.state().likes, dbSess1.state().likes, "Recovered likes match pre-crash AlienDB snapshot");
+  assert.ok(walkEls(env2.mount).some((e) => (e.textContent || "").includes(`tx #${dbSess2.state().tx}`)),
+    `Host2 hydrated live AlienDB tx #${dbSess2.state().tx} on cold boot (likedPid=${likedPid})`);
+  host2.destroy();
+  console.log(`[PASS] Live AlienDB + ADML v1 WAL (tx=${dbSess2.state().tx}, ${dbSess2.state().wal_bytes} B) write-through & torn-tail cold restart verified`);
+
+  // Flow 21: Sticky World-Section Header Banner tracks active filter + photo count + DB tx live
+  assert.ok(allTexts().some((t) => t.includes("Mars") && t.includes("1667 photos") && t.includes("DB tx #")),
+    "Sticky world header shows live Mars + 1667 photos + DB tx count");
+  const allChip = findBtn(env.mount, "All");
+  assert.ok(allChip, "All world filter chip present");
+  const [allChipId] = findNodeId(host, (_id, r) => r.el === allChip);
+  host.enqueue({ kind: 2, target: allChipId, handler: 3, arg3: host.epoch() });
+  await flushAll();
+  assert.ok(allTexts().some((t) => t.includes("All Worlds") && t.includes("10000 photos") && t.includes("DB tx #")),
+    "Sticky world header switched live to All Worlds + 10000 photos + DB tx count");
+  console.log("[PASS] Sticky world-section header banner live-synced with filter & AlienDB tx");
+
+  // Flow 22: Feed Card Swipe-to-Like (AM_EV_SWIPE dir=2) & Swipe-to-Bookmark (dir=1) -> AlienDB write-through!
+  const cardSwipe = findNodeId(host, (_id, r) => r.node?.b?.[11] >= 500000 && r.node?.b?.[11] < 600000);
+  assert.ok(cardSwipe, "Feed card binds AM_EV_SWIPE (grp=5)");
+  const txBeforeSwipe = dbSess1.state().tx;
+  // Swipe left (dir=1, dx=-1200 q4, dy=0, elapsed=120 ms) -> Bookmark/Save card into AlienDB!
+  host.enqueue({ kind: 11, target: cardSwipe[0], handler: cardSwipe[1].node.b[11], arg0: -1200, arg1: 1, arg2: 0, arg3: host.epoch(), arg4: 120 });
+  await flushAll();
+  await new Promise((r) => setTimeout(r, 15));
+  await flushAll();
+  assert.ok(dbSess1.state().tx > txBeforeSwipe, "Swipe-left committed bookmark to AlienDB WAL");
+  assert.ok(allTexts().some((t) => /Swiped:\s*(Saved!|Unsaved)/.test(t)),
+    "Sticky status reflects Swiped: Saved!/Unsaved");
+  // Swipe right (dir=2, dx=+1200 q4, dy=0, elapsed=120 ms) -> Like card into AlienDB!
+  const txBeforeLikeSwipe = dbSess1.state().tx;
+  host.enqueue({ kind: 11, target: cardSwipe[0], handler: cardSwipe[1].node.b[11], arg0: 1200, arg1: 2, arg2: 0, arg3: host.epoch(), arg4: 120 });
+  await flushAll();
+  await new Promise((r) => setTimeout(r, 15));
+  await flushAll();
+  assert.ok(dbSess1.state().tx > txBeforeLikeSwipe, "Swipe-right committed like toggle to AlienDB WAL");
+  console.log("[PASS] Feed card AM_EV_SWIPE right (Like) & left (Bookmark) persisted live to AlienDB");
+
+  // Flow 23: Draggable Bottom-Sheet Comment Drawer (AM_PRES_SHEET) -> post comment -> AlienDB -> swipe-down dismiss!
+  const sheetTrigger = findNodeId(host, (_id, r) => r.node?.b?.[2] >= 600000 && r.node?.b?.[2] < 700000);
+  assert.ok(sheetTrigger, "Feed card comments pill binds AM_PRES_SHEET drawer (grp=6)");
+  host.enqueue({ kind: 2, target: sheetTrigger[0], handler: sheetTrigger[1].node.b[2], arg3: host.epoch() });
+  await flushAll();
+  assert.ok(findBtn(env.mount, "Done"), "AM_PRES_SHEET Bottom-Sheet Comment Drawer opened with Done button");
+  assert.ok(findBtn(env.mount, "Full Photo"), "Comment sheet exposes Full Photo jump button");
+  const sheetInput = findNodeId(host, (_id, r) => r.node?.kind === 6 && r.node?.b?.[4] === 28);
+  assert.ok(sheetInput, "Comment sheet mounts live TEXT_FIELD composer");
+  const txBeforeSheetPost = dbSess1.state().tx;
+  host.enqueue({ kind: 4, target: sheetInput[0], handler: 28, arg1: 2, arg3: host.epoch(), str: "Sheet comment via AlienDB!" });
+  await flushAll();
+  const sheetPostBtn = findBtn(env.mount, "Post");
+  const [sheetPostId] = findNodeId(host, (_id, r) => r.el === sheetPostBtn);
+  host.enqueue({ kind: 2, target: sheetPostId, handler: 29, arg3: host.epoch() });
+  await flushAll();
+  await new Promise((r) => setTimeout(r, 15));
+  await flushAll();
+  assert.ok(dbSess1.state().tx > txBeforeSheetPost, "Sheet comment committed to AlienDB + ADML v1 WAL");
+  assert.ok(allTexts().some((t) => t.includes("Sheet comment via AlienDB!")), "Posted sheet comment rendered live");
+  // Dismiss sheet via swipe-down (AM_EV_SWIPE dir=4, dx=0, dy=+1200 q4, elapsed=120 ms)!
+  const sheetRoot = findNodeId(host, (_id, r) => r.node?.b?.[11] === 20);
+  assert.ok(sheetRoot, "Comment sheet root binds swipe-down dismiss");
+  host.enqueue({ kind: 11, target: sheetRoot[0], handler: 20, arg0: 0, arg1: 4, arg2: 1200, arg3: host.epoch(), arg4: 120 });
+  await flushAll();
+  assert.ok(!findBtn(env.mount, "Full Photo"), "Swipe-down dismissed AM_PRES_SHEET cleanly");
+  console.log("[PASS] AM_PRES_SHEET Bottom-Sheet Comment Drawer + AlienDB post + swipe-down dismiss verified");
+
+  // Flow 24: Live fold-v1 BM25 search bar -> alienpic_db.wasm -> Top #pid jump -> Clear!
+  const searchInput = findNodeId(host, (_id, r) => r.node?.kind === 6 && r.node?.b?.[4] === 11);
+  assert.ok(searchInput, "Feed mounts live BM25 search TextField (hid=11)");
+  host.enqueue({ kind: 4, target: searchInput[0], handler: 11, arg1: 2, arg3: host.epoch(), str: "Sheet comment" });
+  await flushAll();
+  await new Promise((r) => setTimeout(r, 15));
+  await flushAll();
+  assert.ok(allTexts().some((t) => /BM25:\s*\d+\s*hits/.test(t)), "Sticky banner displays live BM25 hit count & top title");
+  const topJump = findBtn(env.mount, "Top #");
+  assert.ok(topJump, "BM25 search renders Top #<id> jump button");
+  const clearBtn = findBtn(env.mount, "Clear");
+  assert.ok(clearBtn, "BM25 search renders Clear button");
+  const [clearId] = findNodeId(host, (_id, r) => r.el === clearBtn);
+  host.enqueue({ kind: 2, target: clearId, handler: 12, arg3: host.epoch() });
+  await flushAll();
+  assert.ok(!findBtn(env.mount, "Clear"), "Clear resets live BM25 search cleanly");
+  console.log("[PASS] Live fold-v1 BM25 search bar -> alienpic_db.wasm -> Top #pid jump -> Clear verified");
+
+  // Flow 25: Live Pull-to-Refresh offline multi-device HLC LWW sync (db_mobile.registers) persisted to ADML v1!
+  const mergesBefore = dbSess1.state().sync_merges || 0;
+  const txBeforeSync = dbSess1.state().tx;
+  const refBtn2 = findBtn(env.mount, "Refresh");
+  assert.ok(refBtn2, "Refresh button ready for live HLC LWW multi-device sync");
+  const [refId2] = findNodeId(host, (_id, r) => r.el === refBtn2);
+  host.enqueue({ kind: 2, target: refId2, handler: 2, arg3: host.epoch() });
+  await flushAll();
+  await new Promise((r) => setTimeout(r, 15));
+  await flushAll();
+  assert.equal(dbSess1.state().sync_merges, mergesBefore + 1, "Refresh merged remote peer HLC LWW register");
+  assert.ok(dbSess1.state().tx > txBeforeSync, "ADML-OP-SYNC-MERGE frame appended to ADML v1 WAL");
+  assert.ok(allTexts().some((t) => /HLC\s+\d+/.test(t)), "Sticky header shows live HLC merge count");
+  // Verify cold restart preserves HLC sync merge count from ADML v1 WAL!
+  const reopenedSync = dbSess1.state().wal_hex ? (await import(pathToFileURL(path.join(vDir, "db.mjs")).href)).instantiateAlienPicDb(dbWasmBytes) : null;
+  const dbFresh = await reopenedSync;
+  const coldHlc = dbFresh.open(dbSess1.walHex());
+  assert.equal(coldHlc.sync_merges, mergesBefore + 1, "Cold ADML v1 restart preserves HLC sync merges");
+  console.log("[PASS] Live Pull-to-Refresh HLC LWW multi-device sync (db_mobile.registers) + cold ADML v1 persistence verified");
+
+  // Flow 26: BM25 Top #<id> jump opens the exact matched Photo Detail screen & returns cleanly!
+  const searchInput2 = findNodeId(host, (_id, r) => r.node?.kind === 6 && r.node?.b?.[4] === 11);
+  assert.ok(searchInput2, "BM25 search TextField present after Clear");
+  host.enqueue({ kind: 4, target: searchInput2[0], handler: 11, arg1: 4, arg3: host.epoch(), str: "Kepler" });
+  await flushAll();
+  await new Promise((r) => setTimeout(r, 15));
+  await flushAll();
+  const topJump2 = findBtn(env.mount, "Top #");
+  assert.ok(topJump2, "BM25 search for Kepler renders Top #<id> jump button");
+  const [topJumpId, topJumpRec] = findNodeId(host, (_id, r) => r.el === topJump2);
+  host.enqueue({ kind: 2, target: topJumpId, handler: topJumpRec.node.b[2], arg3: host.epoch() });
+  await flushAll();
+  assert.equal(host.rec.committed.stack.length, 1, "BM25 Top #<id> jump pushed Photo Detail screen");
+  host.enqueue({ kind: 7, target: 0, handler: 0, arg3: host.epoch() });
+  await flushAll();
+  assert.equal(host.rec.committed.stack.length, 0, "AM_EV_NAV_POP dismissed BM25 jumped detail screen");
+  console.log("[PASS] BM25 Top #<id> jump -> Photo Detail -> dismiss verified");
+
+  // Flow 27: Live HLC LWW monotonicity: stale remote timestamp must NOT clobber newer local like!
+  const beforeStale = dbSess1.state();
+  const staleRes = dbSess1.applyFlatJson(JSON.stringify({
+    store: "alienpic_main", mode: "aql", query: "sync_remote:like:0:0:1700000000001:2",
+  }));
+  assert.equal(staleRes.status, 0, "Stale HLC sync_remote handled cleanly");
+  assert.ok(dbSess1.state().likes.includes(0) === beforeStale.likes.includes(0), "Stale remote HLC did not clobber newer like state");
+  console.log("[PASS] Live alienpic_db.wasm HLC LWW monotonicity verified (stale remote rejected)");
+
+  // Flow 28: Multi-term BM25 ranking determinism & empty-query fail-safe!
+  const k1 = dbSess1.search("Kepler", 12);
+  const k2 = dbSess1.search("kepler", 12);
+  assert.ok(k1.ok && k1.count >= 4, "Case-folded BM25 finds all Kepler photos");
+  assert.deepEqual(k1.hits, k2.hits, "BM25 fold-v1 case-folding is 100% deterministic");
+  const emptyRes = dbSess1.search("", 12);
+  assert.equal(emptyRes.count, 0, "Empty BM25 query returns 0 hits safely");
+  console.log("[PASS] Deterministic fold-v1 BM25 case-folding & empty-query safety verified");
+
+  assert.equal(faults.length, 0, "Zero host faults across all 28 flows");
   host.destroy();
-  console.log("[PASS] ALL 18 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!");
+  console.log("[PASS] ALL 28 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!");
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });

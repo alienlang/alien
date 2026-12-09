@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 169 fns, 0 structs | 50 effectful]
+% [Alien pure view (erlang) | 174 fns, 0 structs | 52 effectful]
 % effects: sys-exec=7
 -module(alien_mod).
--export([xac_write_stdout/1, xac_print_err_raw/2, xac_write_stderr/1, xac_err/1, xac_norm_rc/1, xac_forward_io/2, xac_hex_nibble/1, xac_json_esc_char/1, xac_cont_at_p/5, xac_utf8_len/3, xac_json_esc_loop/5, xac_json_esc/1, xac_json_str/1, xac_bad_ctrl_byte_p/1, xac_has_bad_ctrl_loop/3, xac_has_bad_ctrl_p/1, xac_bad_path_ctrl_byte_p/1, xac_has_bad_path_ctrl_loop/3, xac_has_bad_path_ctrl_p/1, xac_lisp_esc_char/1, xac_lisp_esc_loop/5, xac_lisp_esc/1, xac_lisp_str/1, xac_sh_quote_loop/5, xac_sh_quote/1, xac_list_contains_p/2, xac_ws_byte_p/1, xac_trim_left/3, xac_trim_right/3, xac_trim/1, xac_starts_with_p/2, xac_match_at_loop/5, xac_str_find_loop/5, xac_str_find_from/3, xac_str_contains_p/2, xac_find_nl/3, xac_skip_ws_nl/3, xac_first_err_line/1, xac_classify_err/1, xac_fn_end_loop/3, xac_extract_err_fn/1, xac_emit_json_err_fn/5, xac_emit_json_err/4, xac_err_opts/5, xac_pick_err_msg/3, xac_find_line_with/4, xac_pick_lean_err_msg/3, xac_format_ms/1, xac_parse_uint_loop/4, xac_parse_uint/1, xac_last_slash/2, xac_dirname/1, xac_path_join/2, xac_starts_with_dash/1, xac_try_stat/1, xac_try_lstat/1, xac_regular_file_p/1, xac_executable_p/1, xac_file_size/1, xac_abs_path_p/1, xac_regular_exec_p/1, xac_probe_exec/1, xac_which/1, xac_sh_trust_fns/0, xac_strip_trailing_slashes_loop/2, xac_strip_trailing_slashes/1, xac_lstat_symlink_p/1, xac_lstat_regular_p/1, xac_split_path_segs_loop/5, xac_split_path_segs/1, xac_path_parent/1, xac_realpath_loop/5, xac_realpath_core/2, xac_realpath/1, xac_realpath_missing/1, xac_real_self_dir/1, xac_host_is_macos_p/0, xac_apple_os_symlink_target/1, xac_sh_portable_fns/0, xac_abs_join/2, xac_join_all_loop/3, xac_join_all/2, xac_find_tool/2, xac_which_first/1, xac_mktemp_dir/1, xac_rm_temp_dir/1, xac_explicit_path/1, xac_exec_ok_p/1, xac_resolve_tool/6, xac_resolve_compiler/2, xac_resolve_xao_linker/2, xac_resolve_opt_bin/2, xac_resolve_lean_bin/2, xac_resolve_verify_bin/2, xac_resolve_render_bin/2, xac_resolve_fmt_bin/2, xac_rev_append/2, xac_safe_unlink/1, xac_print_help/0, xac_default_opts/0, xac_take_str/4, xac_validate_args/1, xac_take_uint/4, xac_take_gc_size/3, xac_set_runtime/3, xac_take_runtime/2, xac_set_acr_workers/3, xac_take_acr_workers/2, xac_target_name/1, xac_a64_target_p/1, xac_any_a64_target_p/1, xac_darwin_target_p/1, xac_ios_target_p/1, xac_apple_target_p/1, xac_non_x64_target_p/1, xac_obj_mode_p/1, xac_effective_lib_p/1, xac_target_table/0, xac_normalize_target_loop/2, xac_normalize_target/1, xac_target_expected_msg/0, xac_take_target/2, xac_take_android_api/2, xac_android_api/1, xac_android_target_p/1, xac_windows_target_p/1, xac_wasm_target_p/1, xac_elf_exe_target_p/1, xac_obj_only_hint/1, xac_c_ident_head_p/1, xac_c_ident_body_p/1, xac_c_ident_loop/3, xac_c_ident_p/1, xac_take_lib_prefix/2, xac_split_dots_loop/5, xac_apple_ver_part_ok_p/2, xac_valid_apple_ver_p/1, xac_take_apple_ver/4, xac_take_link_arg/4, xac_valid_render_lang_p/1, xac_take_render/2, xac_normalize_git_diff_lang/1, xac_take_git_diff/2, xac_caps_flag_name_ok_p/1, xac_caps_parts_valid_loop/4, xac_caps_valid_p/1, xac_take_caps/2, xac_take_assemble/2, xac_parse_args_loop/2, xac_pos_uint_str/1, xac_push_opt_kv/3, xac_push_opt_flag/3, xac_append_run_flags/2]).
+-export([xac_write_stdout/1, xac_print_err_raw/2, xac_write_stderr/1, xac_err/1, xac_norm_rc/1, xac_forward_io/2, xac_hex_nibble/1, xac_json_esc_char/1, xac_cont_at_p/5, xac_utf8_len/3, xac_json_esc_loop/5, xac_json_esc/1, xac_json_str/1, xac_bad_ctrl_byte_p/1, xac_has_bad_ctrl_loop/3, xac_has_bad_ctrl_p/1, xac_bad_path_ctrl_byte_p/1, xac_has_bad_path_ctrl_loop/3, xac_has_bad_path_ctrl_p/1, xac_lisp_esc_char/1, xac_lisp_esc_loop/5, xac_lisp_esc/1, xac_lisp_str/1, xac_sh_quote_loop/5, xac_sh_quote/1, xac_list_contains_p/2, xac_ws_byte_p/1, xac_trim_left/3, xac_trim_right/3, xac_trim/1, xac_starts_with_p/2, xac_match_at_loop/5, xac_str_find_loop/5, xac_str_find_from/3, xac_str_contains_p/2, xac_find_nl/3, xac_skip_ws_nl/3, xac_first_err_line/1, xac_classify_err/1, xac_fn_end_loop/3, xac_extract_err_fn/1, xac_emit_json_err_fn/5, xac_emit_json_err/4, xac_err_opts/5, xac_pick_err_msg/3, xac_find_line_with/4, xac_pick_lean_err_msg/3, xac_format_ms/1, xac_parse_uint_loop/4, xac_parse_uint/1, xac_last_slash/2, xac_dirname/1, xac_path_join/2, xac_starts_with_dash/1, xac_try_stat/1, xac_try_lstat/1, xac_regular_file_p/1, xac_executable_p/1, xac_file_size/1, xac_abs_path_p/1, xac_regular_exec_p/1, xac_probe_exec/1, xac_which/1, xac_sh_trust_fns/0, xac_strip_trailing_slashes_loop/2, xac_strip_trailing_slashes/1, xac_lstat_symlink_p/1, xac_lstat_regular_p/1, xac_split_path_segs_loop/5, xac_split_path_segs/1, xac_path_parent/1, xac_realpath_loop/5, xac_realpath_core/2, xac_realpath/1, xac_realpath_missing/1, xac_real_self_dir/1, xac_host_is_macos_p/0, xac_apple_os_symlink_target/1, xac_sh_portable_fns/0, xac_abs_join/2, xac_join_all_loop/3, xac_join_all/2, xac_find_tool/2, xac_which_first/1, xac_mktemp_dir/1, xac_rm_temp_dir/1, xac_explicit_path/1, xac_exec_ok_p/1, xac_resolve_tool/6, xac_resolve_compiler/2, xac_resolve_xao_linker/2, xac_resolve_opt_bin/2, xac_resolve_lean_bin/2, xac_resolve_verify_bin/2, xac_resolve_render_bin/2, xac_resolve_fmt_bin/2, xac_rev_append/2, xac_safe_unlink/1, xac_print_help/0, xac_print_help_wasm/0, xac_print_help_run/0, xac_default_opts/0, xac_take_str/4, xac_validate_args/1, xac_take_uint/4, xac_take_gc_size/3, xac_set_fp_contract/3, xac_set_runtime/3, xac_take_runtime/2, xac_set_acr_workers/3, xac_take_acr_workers/2, xac_target_name/1, xac_a64_target_p/1, xac_any_a64_target_p/1, xac_darwin_target_p/1, xac_ios_target_p/1, xac_apple_target_p/1, xac_non_x64_target_p/1, xac_obj_mode_p/1, xac_effective_lib_p/1, xac_target_table/0, xac_normalize_target_loop/2, xac_normalize_target/1, xac_target_expected_msg/0, xac_take_target/2, xac_take_android_api/2, xac_android_api/1, xac_android_target_p/1, xac_windows_target_p/1, xac_wasm_target_p/1, xac_wasm_flags_p/1, xac_elf_exe_target_p/1, xac_obj_only_hint/1, xac_c_ident_head_p/1, xac_c_ident_body_p/1, xac_c_ident_loop/3, xac_c_ident_p/1, xac_take_lib_prefix/2, xac_split_dots_loop/5, xac_apple_ver_part_ok_p/2, xac_valid_apple_ver_p/1, xac_take_apple_ver/4, xac_take_link_arg/4, xac_valid_render_lang_p/1, xac_take_render/2, xac_normalize_git_diff_lang/1, xac_take_git_diff/2, xac_caps_flag_name_ok_p/1, xac_caps_parts_valid_loop/4, xac_caps_valid_p/1, xac_take_caps/2, xac_take_assemble/2, xac_take_wasm_pages/4, xac_parse_args_loop/2, xac_pos_uint_str/1, xac_push_opt_kv/3, xac_push_opt_flag/3, xac_append_run_flags/2]).
 -export_type([xac_strlist/0, xac_opts/0, xac_strset/0, xac_symset/0, xac_strintmap/0, xac_strmap/0, xac_modtypemap/0, xac_dupseenmap/0, xac_strpair/0, xac_result/1, xac_tagged/1]).
 
 %% List of string tokens, paths, or lines.
@@ -1761,6 +1761,8 @@ xac_print_help() ->
     print("                            COFF .obj (Windows) or a .wasm module (wasm32); zero external tools"),
     print("  --lib                     Library mode (valid with --out-obj/--link-*; required on iOS targets, implied there)"),
     print("  --lib-prefix <ident>      ASCII C identifier prefix for the 5 library lifecycle exports"),
+    print("  --strict-c-abi            Reject narrow 61-bit i64/fixnum Alien params for C i64/int64_t export-c/callback entries"),
+    xac_print_help_wasm(),
     print("  --emit-header <path>      Emit deterministic C99/C++ header for exported C-ABI symbols"),
     print("  --emit-modulemap <path>   Emit a Clang/Swift module.modulemap for the --emit-header header"),
     print("  --android-api <N>         Android API level 21..99 for NDK linking (default: 26)"),
@@ -1776,6 +1778,7 @@ xac_print_help() ->
     print("  --link-lib <name>         Repeatable library name (-l<name>) for --link-exe/--link-shared"),
     print("  --link-dir <dir>          Repeatable library search dir (-L<dir>) for --link-exe/--link-shared"),
     print("  --check-contracts         Enable runtime requires/ensures contract checks"),
+    print("  --verify-ir               Verify user AIR and post-RA MIR for native ELF, object, and XAO builds"),
     print("  --no-typecheck            Skip offline static type checking for fast scripting/JIT iteration"),
     print("                            (preserves runtime type/memory safety guards and capability checks)"),
     print("  --strict-types            Require explicit type annotations on all top-level defs and reject implicit any"),
@@ -1822,6 +1825,33 @@ xac_print_help() ->
     print("  --workers <N>             Parallel compile workers for --xao-cache"),
     print("  --compiler, --native-compiler <path>"),
     print("                            Native stage-2 compiler binary (auto-probes alien-compiler, xa_stage2)"),
+    xac_print_help_run(),
+    print("  --help, -h                Show this help message"),
+    0.
+
+%% Print the opt-in freestanding wasm32 flags of the Target & Output help section (all off by default).
+% !caps: !io
+% -spec xac_print_help_wasm() -> integer().
+xac_print_help_wasm() ->
+    print("  --wasm-no-eh              wasm32: emit no exception handling (no tag section, try or throw; errors trap)"),
+    print("                            a host exception thrown out of an extern-c import needs alien_wasm_reset()"),
+    print("                            from top level before the instance is reused"),
+    print("  --wasm-no-simd            wasm32: emit no v128 (runtime copies lowered to i64; loops stay scalar)"),
+    print("  --wasm-no-tail-call       wasm32: emit call + return instead of return_call / return_call_indirect"),
+    print("                            (self tail loops stay in constant stack; other tail-call chains use the host stack)"),
+    print("  --wasm-compact            wasm32: 192 KiB shadow stack, 4 KiB output buffer, 64 KiB FFI arena and nursery"),
+    print("  --wasm-strip              wasm32: omit the custom name section"),
+    print("  --wasm-min-pages <N>      wasm32: initial memory floor in 64 KiB pages, 1..65536 (default: min(128, max-pages))"),
+    print("  --wasm-max-pages <N>      wasm32: linear memory maximum in 64 KiB pages, 1..65536 (default: 4096)"),
+    print("  --wasm-import-memory      wasm32-web: import non-shared env.memory (min/max pages) and omit section 5"),
+    print("  --wasm-embedded           wasm32: --wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact --wasm-strip"),
+    print("                            --wasm-min-pages 1 (no exception-handling, SIMD or tail-call proposal needed)"),
+    0.
+
+%% Print the Execution help section (run-time flags forwarded to --run / --call / --jit-aln).
+% !caps: !io
+% -spec xac_print_help_run() -> integer().
+xac_print_help_run() ->
     print(""),
     print("Execution (--run / --call / --jit-aln):"),
     print("  --run, --call <fn>        Exported function to invoke on compiled binary or JIT"),
@@ -1833,7 +1863,6 @@ xac_print_help() ->
     print("  --bench <N>               Run benchmark loop N iterations"),
     print("  --gc-stats                Print GC statistics"),
     print("  --gc-size <bytes>         Override the GC nursery size (1..4294967296 bytes; clamped to 64 KiB..1 GiB)"),
-    print("  --help, -h                Show this help message"),
     0.
 
 %% Construct the initial (empty) CLI options map.
@@ -1899,6 +1928,14 @@ xac_take_gc_size(Flag, Rest, Opts) ->
                 true -> al_cons(nil, ("invalid " ++ Flag ++ " (expected a byte count from 1 to 4294967296): " ++ Raw));
                 false -> xac_parse_args_loop(al_cdr(Rest), al_put(Opts, "gc-size", Raw))
             end
+    end.
+
+%% Record the hidden `--fp-contract=fast|off` float-contraction mode (forwarded to the compiler, inert until W13-D).
+% -spec xac_set_fp_contract(string(), xac_strlist(), xac_opts()) -> xac_result(any()).
+xac_set_fp_contract(Val, Rest, Opts) ->
+    case ((Val =:= "fast") orelse (Val =:= "off")) of
+        true -> xac_parse_args_loop(Rest, al_put(Opts, "fp-contract", Val));
+        false -> al_cons(nil, ("invalid --fp-contract value: " ++ Val ++ " (expected fast or off)"))
     end.
 
 %% Validate and store a --runtime value ("stock" or "acr") into opts.
@@ -2096,6 +2133,41 @@ xac_windows_target_p(Opts) ->
 xac_wasm_target_p(Opts) ->
     ((maps:get("target", Opts, nil) =:= "wasm32-unknown-unknown") orelse
         (maps:get("target", Opts, nil) =:= "wasm32-wasi")).
+
+%% Check whether any opt-in wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
+%% -import-memory/-min-pages/-max-pages) is set.
+% -spec xac_wasm_flags_p(xac_opts()) -> boolean().
+xac_wasm_flags_p(Opts) ->
+    case maps:get("wasm-no-eh", Opts, nil) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case maps:get("wasm-no-simd", Opts, nil) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case maps:get("wasm-no-tail-call", Opts, nil) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case maps:get("wasm-compact", Opts, nil) of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case maps:get("wasm-strip", Opts, nil) of
+                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                        _ ->
+                                            case maps:get("wasm-embedded", Opts, nil) of
+                                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                _ ->
+                                                    case maps:get("wasm-import-memory", Opts, nil) of
+                                                        AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                                        _ ->
+                                                            ((not al_null(maps:get("wasm-min-pages", Opts, nil))) orelse
+                                                                (not al_null(maps:get("wasm-max-pages", Opts, nil))))
+                                                    end
+                                            end
+                                    end
+                            end
+                    end
+            end
+    end.
 
 %% Check whether the selected target can build a static --out-elf executable directly (Linux glibc-free ELF only).
 % -spec xac_elf_exe_target_p(xac_opts()) -> boolean().
@@ -2434,53 +2506,80 @@ xac_bool_flag_key(A) ->
                                                                                 true -> "check-only";
                                                                                 false -> case (A =:= "--check-contracts") of
                                                                                     true -> "check-contracts";
-                                                                                    false -> case (A =:= "--no-typecheck") of
-                                                                                        true -> "no-typecheck";
-                                                                                        false -> case (A =:= "--strict-types") of
-                                                                                            true -> "strict-types";
-                                                                                            false -> case (A =:= "--acr-coop") of
-                                                                                                true -> "acr-coop";
-                                                                                                false -> case (A =:= "--acr-rt-qos") of
-                                                                                                    true -> "acr-rt-qos";
-                                                                                                    false -> case (A =:= "--no-actor-fastpath") of
-                                                                                                        true -> "no-actor-fastpath";
-                                                                                                        false -> case (A =:= "--lib") of
-                                                                                                            true -> "lib";
-                                                                                                            false -> case (A =:= "--auto-xao") of
-                                                                                                                true -> "auto-xao";
-                                                                                                                false -> case (A =:= "--raw") of
-                                                                                                                    true -> "raw";
-                                                                                                                    false -> case (A =:= "--format-program") of
-                                                                                                                        true -> "format-program";
-                                                                                                                        false -> case (A =:= "--gc-stats") of
-                                                                                                                            true -> "gc-stats";
-                                                                                                                            false -> case (A =:= "--opt") of
-                                                                                                                                true -> "opt";
-                                                                                                                                false -> case (A =:= "--opt-stats") of
-                                                                                                                                    true -> "opt-stats";
-                                                                                                                                    false -> case (A =:= "--lean") of
-                                                                                                                                        true -> "lean";
-                                                                                                                                        false -> case (A =:= "--annotate") of
-                                                                                                                                            true -> "annotate";
-                                                                                                                                            false -> case (A =:= "--fmt") of
-                                                                                                                                                true -> "fmt";
-                                                                                                                                                false -> case (A =:= "--no-letstar") of
-                                                                                                                                                    true -> "no-letstar";
-                                                                                                                                                    false -> case (A =:= "--no-thread") of
-                                                                                                                                                        true -> "no-thread";
-                                                                                                                                                        false -> case (A =:= "--no-cond") of
-                                                                                                                                                            true -> "no-cond";
-                                                                                                                                                            false -> case (A =:= "--no-and") of
-                                                                                                                                                                true -> "no-and";
-                                                                                                                                                                false -> case (A =:= "--stats") of
-                                                                                                                                                                    true -> "stats";
-                                                                                                                                                                    false -> case ((A =:= "-O2") orelse (A =:= "--O2")) of
-                                                                                                                                                                        true -> "o2";
-                                                                                                                                                                        false -> case (A =:= "--profile") of
-                                                                                                                                                                            true -> "profile";
-                                                                                                                                                                            false -> case ((A =:= "-g") orelse (A =:= "--debug-info")) of
-                                                                                                                                                                                true -> "debug-info";
-                                                                                                                                                                                false -> nil
+                                                                                    false -> case (A =:= "--verify-ir") of
+                                                                                        true -> "verify-ir";
+                                                                                        false -> case (A =:= "--no-typecheck") of
+                                                                                            true -> "no-typecheck";
+                                                                                            false -> case (A =:= "--strict-types") of
+                                                                                                true -> "strict-types";
+                                                                                                false -> case (A =:= "--strict-c-abi") of
+                                                                                                    true -> "strict-c-abi";
+                                                                                                    false -> case (A =:= "--acr-coop") of
+                                                                                                        true -> "acr-coop";
+                                                                                                        false -> case (A =:= "--acr-rt-qos") of
+                                                                                                            true -> "acr-rt-qos";
+                                                                                                            false -> case (A =:= "--no-actor-fastpath") of
+                                                                                                                true -> "no-actor-fastpath";
+                                                                                                                false -> case (A =:= "--lib") of
+                                                                                                                    true -> "lib";
+                                                                                                                    false -> case (A =:= "--wasm-no-eh") of
+                                                                                                                        true -> "wasm-no-eh";
+                                                                                                                        false -> case (A =:= "--wasm-no-simd") of
+                                                                                                                            true -> "wasm-no-simd";
+                                                                                                                            false -> case (A =:= "--wasm-no-tail-call") of
+                                                                                                                                true -> "wasm-no-tail-call";
+                                                                                                                                false -> case (A =:= "--wasm-compact") of
+                                                                                                                                    true -> "wasm-compact";
+                                                                                                                                    false -> case (A =:= "--wasm-strip") of
+                                                                                                                                        true -> "wasm-strip";
+                                                                                                                                        false -> case (A =:= "--wasm-import-memory") of
+                                                                                                                                            true -> "wasm-import-memory";
+                                                                                                                                            false -> case (A =:= "--wasm-embedded") of
+                                                                                                                                                true -> "wasm-embedded";
+                                                                                                                                                false -> case (A =:= "--auto-xao") of
+                                                                                                                                                    true -> "auto-xao";
+                                                                                                                                                    false -> case (A =:= "--raw") of
+                                                                                                                                                        true -> "raw";
+                                                                                                                                                        false -> case (A =:= "--format-program") of
+                                                                                                                                                            true -> "format-program";
+                                                                                                                                                            false -> case (A =:= "--gc-stats") of
+                                                                                                                                                                true -> "gc-stats";
+                                                                                                                                                                false -> case (A =:= "--opt") of
+                                                                                                                                                                    true -> "opt";
+                                                                                                                                                                    false -> case (A =:= "--opt-stats") of
+                                                                                                                                                                        true -> "opt-stats";
+                                                                                                                                                                        false -> case (A =:= "--lean") of
+                                                                                                                                                                            true -> "lean";
+                                                                                                                                                                            false -> case (A =:= "--annotate") of
+                                                                                                                                                                                true -> "annotate";
+                                                                                                                                                                                false -> case (A =:= "--fmt") of
+                                                                                                                                                                                    true -> "fmt";
+                                                                                                                                                                                    false -> case (A =:= "--no-letstar") of
+                                                                                                                                                                                        true -> "no-letstar";
+                                                                                                                                                                                        false -> case (A =:= "--no-thread") of
+                                                                                                                                                                                            true -> "no-thread";
+                                                                                                                                                                                            false -> case (A =:= "--no-cond") of
+                                                                                                                                                                                                true -> "no-cond";
+                                                                                                                                                                                                false -> case (A =:= "--no-and") of
+                                                                                                                                                                                                    true -> "no-and";
+                                                                                                                                                                                                    false -> case (A =:= "--stats") of
+                                                                                                                                                                                                        true -> "stats";
+                                                                                                                                                                                                        false -> case ((A =:= "-O2") orelse (A =:= "--O2")) of
+                                                                                                                                                                                                            true -> "o2";
+                                                                                                                                                                                                            false -> case (A =:= "--profile") of
+                                                                                                                                                                                                                true -> "profile";
+                                                                                                                                                                                                                false -> case ((A =:= "-g") orelse (A =:= "--debug-info")) of
+                                                                                                                                                                                                                    true -> "debug-info";
+                                                                                                                                                                                                                    false -> nil
+                                                                                                                                                                                                                end
+                                                                                                                                                                                                            end
+                                                                                                                                                                                                        end
+                                                                                                                                                                                                    end
+                                                                                                                                                                                                end
+                                                                                                                                                                                            end
+                                                                                                                                                                                        end
+                                                                                                                                                                                    end
+                                                                                                                                                                                end
                                                                                                                                                                             end
                                                                                                                                                                         end
                                                                                                                                                                     end
@@ -2621,6 +2720,20 @@ xac_str_flag_key(A) ->
         end
     end.
 
+%% Consume and validate --wasm-min-pages / --wasm-max-pages as an integer in 1..65536.
+% -spec xac_take_wasm_pages(string(), xac_strlist(), xac_opts(), string()) -> xac_result(any()).
+xac_take_wasm_pages(Flag, Rest, Opts, Key) ->
+    case (Rest =:= nil orelse Rest =:= []) of
+        true -> al_cons(nil, ("missing value for " ++ Flag ++ " (expected integer 1..65536)"));
+        false ->
+            Raw = al_car(Rest),
+            N = xac_parse_uint(Raw),
+            case ((not (N =:= nil orelse N =:= [])) andalso (N >= 1) andalso (N =< 65536)) of
+                true -> xac_parse_args_loop(al_cdr(Rest), al_put(Opts, Key, al_str(N)));
+                false -> al_cons(nil, (Flag ++ " expects a page count from 1 to 65536, got: " ++ Raw))
+            end
+    end.
+
 %% Map unsigned-integer CLI flags to their options map key, or nil when not a simple uint flag.
 % local
 % -spec xac_uint_flag_key(string()) -> any().
@@ -2677,54 +2790,63 @@ xac_parse_args_loop(Args, Opts) ->
                                             true -> xac_take_runtime(Rest, Opts);
                                             false -> case al_truthy(xac_starts_with_p(A, "--runtime=")) of
                                                 true -> xac_set_runtime(al_sub(A, 10, al_len(A)), Rest, Opts);
-                                                false -> case (A =:= "--acr-workers") of
-                                                    true -> xac_take_acr_workers(Rest, Opts);
-                                                    false -> case al_truthy(xac_starts_with_p(A, "--acr-workers=")) of
-                                                        true -> xac_set_acr_workers(al_sub(A, 14, al_len(A)), Rest, Opts);
-                                                        false -> case (A =:= "--target") of
-                                                            true -> xac_take_target(Rest, Opts);
-                                                            false -> case (A =:= "--a64-lse") of
-                                                                true -> xac_parse_args_loop(Rest, al_put(Opts, "a64-lse", "on"));
-                                                                false -> case (A =:= "--no-a64-lse") of
-                                                                    true -> xac_parse_args_loop(Rest, al_put(Opts, "a64-lse", "off"));
-                                                                    false -> case (A =:= "--lib-prefix") of
-                                                                        true -> xac_take_lib_prefix(Rest, Opts);
-                                                                        false -> case (A =:= "--android-api") of
-                                                                            true -> xac_take_android_api(Rest, Opts);
-                                                                            false -> case (A =:= "--minos") of
-                                                                                true -> xac_take_apple_ver(A, Rest, Opts, "minos");
-                                                                                false -> case (A =:= "--sdk-version") of
-                                                                                    true -> xac_take_apple_ver(A, Rest, Opts, "sdk-version");
-                                                                                    false -> case (A =:= "--link-lib") of
-                                                                                        true -> xac_take_link_arg(A, Rest, Opts, "link-libs-rev");
-                                                                                        false -> case (A =:= "--link-dir") of
-                                                                                            true -> xac_take_link_arg(A, Rest, Opts, "link-dirs-rev");
-                                                                                            false -> case (A =:= "--debug-prefix-map") of
-                                                                                                true -> xac_take_link_arg(A, Rest, Opts, "debug-prefix-map-rev");
-                                                                                                false -> case (A =:= "--gc-size") of
-                                                                                                    true -> xac_take_gc_size(A, Rest, Opts);
-                                                                                                    false -> case ((A =:= "--lean-out") orelse (A =:= "--out") orelse (A =:= "--render-out")) of
-                                                                                                        true -> xac_take_str(A, Rest, al_put(Opts, "lean-out-flag", A), "lean-out");
-                                                                                                        false -> case (A =:= "--render") of
-                                                                                                            true -> xac_take_render(Rest, Opts);
-                                                                                                            false -> case ((A =:= "--fmt-in-place") orelse (A =:= "-i")) of
-                                                                                                                true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "fmt", true), "fmt-in-place", true));
-                                                                                                                false -> case (A =:= "--fmt-check") of
-                                                                                                                    true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "fmt", true), "fmt-check", true));
-                                                                                                                    false -> case (A =:= "--shake") of
-                                                                                                                        true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "shake", true), "no-shake", nil));
-                                                                                                                        false -> case (A =:= "--no-shake") of
-                                                                                                                            true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "shake", nil), "no-shake", true));
-                                                                                                                            false -> case ((A =:= "-O1") orelse (A =:= "--O1")) of
-                                                                                                                                true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "o2", nil), "o1-set", true));
-                                                                                                                                false -> case (A =:= "--profile-json") of
-                                                                                                                                    true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "profile", true), "profile-json", true));
-                                                                                                                                    false -> case (A =:= "--") of
-                                                                                                                                        true -> case (Rest =:= nil orelse Rest =:= []) of
-                                                                                                                                            true -> al_cons(true, Opts);
-                                                                                                                                            false -> al_cons(nil, ("arguments after -- are not supported (they would be silently ignored): " ++ al_car(Rest) ++ " (use --args for function arguments)"))
-                                                                                                                                        end;
-                                                                                                                                        false -> al_cons(nil, ("unknown argument: " ++ A))
+                                                false -> case al_truthy(xac_starts_with_p(A, "--fp-contract=")) of
+                                                    true -> xac_set_fp_contract(al_sub(A, 14, al_len(A)), Rest, Opts);
+                                                    false -> case (A =:= "--acr-workers") of
+                                                        true -> xac_take_acr_workers(Rest, Opts);
+                                                        false -> case al_truthy(xac_starts_with_p(A, "--acr-workers=")) of
+                                                            true -> xac_set_acr_workers(al_sub(A, 14, al_len(A)), Rest, Opts);
+                                                            false -> case (A =:= "--target") of
+                                                                true -> xac_take_target(Rest, Opts);
+                                                                false -> case (A =:= "--wasm-min-pages") of
+                                                                    true -> xac_take_wasm_pages(A, Rest, Opts, "wasm-min-pages");
+                                                                    false -> case (A =:= "--wasm-max-pages") of
+                                                                        true -> xac_take_wasm_pages(A, Rest, Opts, "wasm-max-pages");
+                                                                        false -> case (A =:= "--a64-lse") of
+                                                                            true -> xac_parse_args_loop(Rest, al_put(Opts, "a64-lse", "on"));
+                                                                            false -> case (A =:= "--no-a64-lse") of
+                                                                                true -> xac_parse_args_loop(Rest, al_put(Opts, "a64-lse", "off"));
+                                                                                false -> case (A =:= "--lib-prefix") of
+                                                                                    true -> xac_take_lib_prefix(Rest, Opts);
+                                                                                    false -> case (A =:= "--android-api") of
+                                                                                        true -> xac_take_android_api(Rest, Opts);
+                                                                                        false -> case (A =:= "--minos") of
+                                                                                            true -> xac_take_apple_ver(A, Rest, Opts, "minos");
+                                                                                            false -> case (A =:= "--sdk-version") of
+                                                                                                true -> xac_take_apple_ver(A, Rest, Opts, "sdk-version");
+                                                                                                false -> case (A =:= "--link-lib") of
+                                                                                                    true -> xac_take_link_arg(A, Rest, Opts, "link-libs-rev");
+                                                                                                    false -> case (A =:= "--link-dir") of
+                                                                                                        true -> xac_take_link_arg(A, Rest, Opts, "link-dirs-rev");
+                                                                                                        false -> case (A =:= "--debug-prefix-map") of
+                                                                                                            true -> xac_take_link_arg(A, Rest, Opts, "debug-prefix-map-rev");
+                                                                                                            false -> case (A =:= "--gc-size") of
+                                                                                                                true -> xac_take_gc_size(A, Rest, Opts);
+                                                                                                                false -> case ((A =:= "--lean-out") orelse (A =:= "--out") orelse (A =:= "--render-out")) of
+                                                                                                                    true -> xac_take_str(A, Rest, al_put(Opts, "lean-out-flag", A), "lean-out");
+                                                                                                                    false -> case (A =:= "--render") of
+                                                                                                                        true -> xac_take_render(Rest, Opts);
+                                                                                                                        false -> case ((A =:= "--fmt-in-place") orelse (A =:= "-i")) of
+                                                                                                                            true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "fmt", true), "fmt-in-place", true));
+                                                                                                                            false -> case (A =:= "--fmt-check") of
+                                                                                                                                true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "fmt", true), "fmt-check", true));
+                                                                                                                                false -> case (A =:= "--shake") of
+                                                                                                                                    true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "shake", true), "no-shake", nil));
+                                                                                                                                    false -> case (A =:= "--no-shake") of
+                                                                                                                                        true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "shake", nil), "no-shake", true));
+                                                                                                                                        false -> case ((A =:= "-O1") orelse (A =:= "--O1")) of
+                                                                                                                                            true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "o2", nil), "o1-set", true));
+                                                                                                                                            false -> case (A =:= "--profile-json") of
+                                                                                                                                                true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "profile", true), "profile-json", true));
+                                                                                                                                                false -> case (A =:= "--") of
+                                                                                                                                                    true -> case (Rest =:= nil orelse Rest =:= []) of
+                                                                                                                                                        true -> al_cons(true, Opts);
+                                                                                                                                                        false -> al_cons(nil, ("arguments after -- are not supported (they would be silently ignored): " ++ al_car(Rest) ++ " (use --args for function arguments)"))
+                                                                                                                                                    end;
+                                                                                                                                                    false -> al_cons(nil, ("unknown argument: " ++ A))
+                                                                                                                                                end
+                                                                                                                                            end
+                                                                                                                                        end
                                                                                                                                     end
                                                                                                                                 end
                                                                                                                             end

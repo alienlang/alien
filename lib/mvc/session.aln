@@ -4,7 +4,7 @@
     SessionCfg make-sessioncfg sessioncfg-cookie sessioncfg-csrf-key sessioncfg-origin sessioncfg-absolute-age
     mvc-nonce-encode session-cookie-name session-cookie-open session-cookie-seal session-read session-read-with-exp
     session-cache-private session-start session-rotate-id session-rotate-data session-refresh-csrf
-    session-csrf-token session-csrf-check session-csrf-check-origin-ok session-csrf-check-and-remask session-origin-ok-p)
+    session-csrf-token session-csrf-check session-csrf-check-origin-ok session-csrf-check-and-remask session-csrf-verify session-origin-ok-p)
   (import result :as res)
   (import crypto :as crypto)
   (import mvc.core :as core)
@@ -25,7 +25,7 @@
        (match (crypto/hkdf-sha256 "alienmvc-v1-salt" master (cat "alienmvc-v1-cookie-aead|" db-uuid "|" key-id) 32)
          ((res/Err e) (res/Err e))
          ((res/Ok cookie)
-          (match (crypto/hkdf-sha256 "alienmvc-v1-salt" master "alienmvc-v1-csrf-hmac" 32)
+          (match (crypto/hkdf-sha256 "alienmvc-v1-salt" master (cat "alienmvc-v1-csrf-hmac|" db-uuid "|" key-id) 32)
             ((res/Err e) (res/Err e))
             ((res/Ok csrf) (res/Ok (make-sessionkeys cookie csrf)))))))))
 
@@ -62,8 +62,26 @@
            (and (or (fx= c21 65) (fx= c21 81) (fx= c21 103) (fx= c21 119))
                 (b64u-chars-loop sid 0 21)))))
 
-  ;; Serialize SessionData directly into one pre-sized !strbuf (sid is already verified [A-Za-z0-9_-]).
-  (def- encode-payload ((s mvc/SessionData)) -> str
+  ;; True iff n fits the 1..18 digit decimal fields parse-dec-until accepts.
+  (def- dec18-p ((n i64)) -> bool
+    (and (fx>= n 0) (fx< n 1000000000000000000)))
+
+  ;; Compact flash-free payload "~<sid22>.<uid>.<ep>.<abs>." (~39 B instead of ~64 B of JSON), so the sealed frame
+  ;; fits one ChaCha20 block; nil when the session carries a flash or a field the strict decoder would reject.
+  (def- encode-compact ((s mvc/SessionData)) -> (? str)
+    (let ((sid (mvc/sessiondata-sid s)) (uid (mvc/sessiondata-uid s)) (ep (mvc/sessiondata-epoch s))
+          (ab (mvc/sessiondata-abs-exp s)))
+      (if (and (match (mvc/sessiondata-flash s) ((mvc/FlashNone) t) (_ nil))
+               (sid-valid-p sid) (dec18-p uid) (dec18-p ep) (dec18-p ab))
+        (let* (((sb0 !strbuf) (strbuf-push-str! (strbuf-push-byte! (strbuf-new 64) 126) sid))
+               ((sb1 !strbuf) (strbuf-push-i64! (strbuf-push-byte! sb0 46) uid))
+               ((sb2 !strbuf) (strbuf-push-i64! (strbuf-push-byte! sb1 46) ep))
+               ((sb3 !strbuf) (strbuf-push-i64! (strbuf-push-byte! sb2 46) ab)))
+          (strbuf-to-str (strbuf-push-byte! sb3 46)))
+        nil)))
+
+  ;; JSON session payload {"sid":...,"uid":N,"ep":N,"abs":N[,"fn"|"fa":...]}.
+  (def- encode-json-payload ((s mvc/SessionData)) -> str
     (let* ((sid (mvc/sessiondata-sid s))
            ((sb0 !strbuf) (strbuf-push-str! (strbuf-new 96) "{\"sid\":"))
            ((sb1 !strbuf) (if (sid-valid-p sid)
@@ -77,6 +95,11 @@
                             ((mvc/FlashNotice msg) (strbuf-push-str! (strbuf-push-str! sb4 ",\"fn\":") (json/quote-str msg)))
                             ((mvc/FlashAlert msg) (strbuf-push-str! (strbuf-push-str! sb4 ",\"fa\":") (json/quote-str msg))))))
       (strbuf-to-str (strbuf-push-byte! sb5 125))))
+
+  ;; Serialize SessionData directly into one pre-sized !strbuf (sid is already verified [A-Za-z0-9_-]).
+  ;; Flash-free sessions use the compact form; JSON remains for flash payloads and is always accepted on open.
+  (def- encode-payload ((s mvc/SessionData)) -> str
+    (let ((c (encode-compact s))) (if (null c) (encode-json-payload s) c)))
 
   (def- (decode-flash a) ((obj (map str a))) -> (res/Result mvc/Flash str)
     (let ((fn (get obj "fn")) (fa (get obj "fa")))
@@ -122,7 +145,25 @@
                     (let ((s (mvc/make-sessiondata (sub p 8 30) (car u) (car ep) (car ab) (mvc/FlashNone) nil)))
                       (if (data-valid-p s now) s nil)))))))))))
 
-  (def- decode-payload ((payload str) (now i64)) -> (res/Result mvc/SessionData str)
+  ;; Strict parser for the compact payload: exact layout, canonical 1..18 digit fields, nothing after the final dot.
+  (def- decode-compact ((p str) (now i64)) -> (? mvc/SessionData)
+    (let ((n (len p)))
+      (if (or (fx< n 30) (not (fx= (byte p 0) 126)) (not (fx= (byte p 23) 46)))
+        nil
+        (let ((u (parse-dec-until p 24 n 46 0 0)))
+          (if (null u)
+            nil
+            (let ((ep (parse-dec-until p (fx+ (cdr u) 1) n 46 0 0)))
+              (if (null ep)
+                nil
+                (let ((ab (parse-dec-until p (fx+ (cdr ep) 1) n 46 0 0)))
+                  (if (or (null ab) (not (fx= (fx+ (cdr ab) 1) n)))
+                    nil
+                    (let ((s (mvc/make-sessiondata (sub p 1 23) (car u) (car ep) (car ab) (mvc/FlashNone) nil)))
+                      (if (data-valid-p s now) s nil)))))))))))
+
+  ;; Decode the JSON payload: canonical fast path first, then the full strict JSON parser.
+  (def- decode-json-payload ((payload str) (now i64)) -> (res/Result mvc/SessionData str)
     (if (fx> (len payload) 2000) (res/Err "ErrSessionTooLarge")
       (let ((fast (decode-canonical-fast payload now)))
         (if (not (null fast))
@@ -135,6 +176,15 @@
                  (let ((s (mvc/make-sessiondata (json/get-str obj "sid" "") (payload-int obj "uid")
                             (payload-int obj "ep") (payload-int obj "abs") flash nil)))
                    (if (data-valid-p s now) (res/Ok s) (res/Err "session: expired or invalid payload")))))))))))
+
+  ;; Decode an opened payload: '~' selects the strict compact form, anything else the JSON forms.
+  (def- decode-payload ((payload str) (now i64)) -> (res/Result mvc/SessionData str)
+    (cond
+      ((fx> (len payload) 2000) (res/Err "ErrSessionTooLarge"))
+      ((and (fx> (len payload) 0) (fx= (byte payload 0) 126))
+       (let ((c (decode-compact payload now)))
+         (if (null c) (res/Err "session: expired or invalid payload") (res/Ok c))))
+      (t (decode-json-payload payload now))))
 
   (def session-cookie-open ((cfg mw/CookieCfg) (value str) (now i64)) -> (res/Result mvc/SessionData str)
     (match (mw/cookie-open cfg value now)
@@ -149,8 +199,7 @@
        (let* ((payload (encode-payload s))
               (abs-left (fx- (mvc/sessiondata-abs-exp s) now))
               (age (if (fx< abs-left (mw/cookiecfg-max-age cfg)) abs-left (mw/cookiecfg-max-age cfg)))
-              (bounded (mw/make-cookiecfg (mw/cookiecfg-name cfg) (mw/cookiecfg-key-id cfg) (mw/cookiecfg-keys cfg)
-                         (mw/cookiecfg-host cfg) (mw/cookiecfg-tls cfg) age (mw/cookiecfg-same-site cfg))))
+              (bounded (if (fx= age (mw/cookiecfg-max-age cfg)) cfg (mw/cookiecfg-with-max-age cfg age))))
          (if (fx> (len payload) 2000) (res/Err "ErrSessionTooLarge") (mw/cookie-seal bounded nonce payload now))))))
 
   ;; Scan one Cookie header for name=value pairs matching want, rejecting duplicates (cookie tossing).
@@ -159,8 +208,8 @@
       (res/Ok found)
       (let* ((semi (bytes-find-byte s pos 59))
              (end (if (fx< semi 0) n semi))
-             (eq0 (bytes-find-byte s pos 61)))
-        (if (and (fx>= eq0 pos) (fx< eq0 end) (equal (wt/trim-ows (sub s pos eq0)) want))
+             (eq0 (bytes-find-byte-in s pos end 61)))
+        (if (and (fx>= eq0 pos) (equal (wt/trim-ows (sub s pos eq0)) want))
           (if (not (null found))
             (res/Err "session: duplicate session cookie")
             (cookie-scan-unique s (fx+ end 1) n want (wt/trim-ows (sub s (fx+ eq0 1) end))))
@@ -284,9 +333,9 @@
           (if (not (null found)) (cons t found) (find-csrf-hdr (cdr hs) (cdr (car hs))))
           (find-csrf-hdr (cdr hs) found)))))
 
-  ;; Verify CSRF token (skipping origin check when origin-ok is true) and return a fresh masked token from the same HMAC.
-  (def session-csrf-check-and-remask ((cfg SessionCfg) (s mvc/SessionData) (req wt/WebReq) (form core/RawParams)
-                                      (entropy mvc/MvcEntropy) (origin-ok bool)) -> (res/Result str wt/WebErr)
+  ;; Check origin and token, retaining the verified HMAC for deferred response masking.
+  (def session-csrf-verify ((cfg SessionCfg) (s mvc/SessionData) (req wt/WebReq) (form core/RawParams)
+                             (origin-ok bool)) -> (res/Result mw/CsrfVerified wt/WebErr)
     (if (and (not origin-ok) (not (session-origin-ok-p req (sessioncfg-origin cfg))))
       (res/Err (wt/WebErrForbidden "CSRF origin check failed"))
       (let* ((pr (find-csrf-hdr (wt/webreq-headers req) nil))
@@ -304,12 +353,18 @@
                 (res/Err (wt/WebErrBadRequest "conflicting CSRF tokens")))
                (t
                 (let* ((token (or header hidden "")) (key (sessioncfg-csrf-key cfg)) (sid (mvc/sessiondata-sid s))
-                       (fresh (if (and (fx= (len token) 86) (csrf-key-and-sid-p key sid))
-                                (mw/csrf-verify-and-remask key sid token (mvc/mvcentropy-csrf-mask32 entropy))
-                                nil)))
-                  (if (not (null fresh))
-                    (res/Ok fresh)
+                       (verified (if (and (fx= (len token) 86) (csrf-key-and-sid-p key sid))
+                                   (mw/csrf-verify-mac key sid token) nil)))
+                  (if (not (null verified))
+                    (res/Ok verified)
                     (res/Err (wt/WebErrForbidden "CSRF token verification failed"))))))))))))
+
+  ;; Eager compatibility path for callers that explicitly request a replacement token.
+  (def session-csrf-check-and-remask ((cfg SessionCfg) (s mvc/SessionData) (req wt/WebReq) (form core/RawParams)
+                                      (entropy mvc/MvcEntropy) (origin-ok bool)) -> (res/Result str wt/WebErr)
+    (match (session-csrf-verify cfg s req form origin-ok)
+      ((res/Err e) (res/Err e))
+      ((res/Ok verified) (res/Ok (mw/csrf-remask verified (mvc/mvcentropy-csrf-mask32 entropy))))))
 
   ;; Verify CSRF token when caller already verified session-origin-ok-p on this exact request and cfg.
   (def session-csrf-check-origin-ok ((cfg SessionCfg) (s mvc/SessionData) (req wt/WebReq) (form core/RawParams))

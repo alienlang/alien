@@ -1189,30 +1189,60 @@
         (ret 0)))
     ))
 
-;; Emit deadline expiry, SQ staging of parked waiters and ring failure fallback.
-(def- xa-acr-reactor-uring-stage-routines ()
+;; Emit deferred relative-timeout arming and shard deadline expiry under the shard lock.
+(def- xa-acr-reactor-expire-routines ()
   '(
+    ;; Arm deferred local-shard relative-timeout waiters (w+144 != 0, not yet in the heap) using clock sample now.
+    ;; Caller holds sb's shard lock. Clears sb+80 bit 1 and returns the updated wake list (expiring on OOM/bad clock).
+    (routine "rt_acr_reactor_arm_rel_locked" ((sb i64) (now i64) (wake0 i64)) -> (i64)
+      (attrs noguard)
+      (store-rel i64 (i64->ptr sb) 80 (and (load i64 (i64->ptr sb) 80) -3))
+      (let ((whd i64 (+ sb 24))
+            (cur i64 (load i64 (i64->ptr (+ sb 24)) 0))
+            (wake i64 wake0))
+        (while (!= cur 0)
+          (let ((nxt i64 (load i64 (i64->ptr cur) 0))
+                (tns i64 (load i64 (i64->ptr cur) 144)))
+            (if (and (!= tns 0) (== (load i64 (i64->ptr cur) 88) 0))
+              (if (< now 4611686018427387904)
+                (progn
+                  (store i64 (i64->ptr cur) 32 (+ now tns))
+                  (store i64 (i64->ptr cur) 144 0)
+                  (if (< (call "rt_acr_reactor_heap_push" sb cur) 0)
+                    (progn
+                      (call-void "rt_acr_reactor_unlink_locked" whd cur)
+                      (store i64 (i64->ptr cur) 48 0)
+                      (store i64 (i64->ptr cur) 0 wake)
+                      (set! wake cur))))
+                (progn
+                  (store i64 (i64->ptr cur) 144 0)
+                  (call-void "rt_acr_reactor_unlink_locked" whd cur)
+                  (store i64 (i64->ptr cur) 48 0)
+                  (store i64 (i64->ptr cur) 0 wake)
+                  (set! wake cur))))
+            (set! cur nxt)))
+        (ret wake)))
+
     ;; Pop up to 256 due deadlines under the shard lock. Ring polls retain their waiter until
     ;; retirement; epoll waiters join the wake list immediately. Publish the remaining heap minimum.
     (routine "rt_acr_reactor_expire_locked" ((sb i64) (now i64) (wake0 i64)) -> (i64 i64)
       (attrs noguard)
       (let* ((hint i64 (if (== (load i64 (i64->ptr sb) 64) 0) 32 40))
              (whd i64 (+ sb 24))
-            (hp i64 (load i64 (i64->ptr sb) 96))
-            (wake i64 wake0)
-            (cnt i64 0))
+             (wake i64 (if (and (!= (load i64 (i64->ptr sb) 64) 0) (!= (and (load i64 (i64->ptr sb) 80) 2) 0))
+                         (call "rt_acr_reactor_arm_rel_locked" sb now wake0) wake0))
+             (hp i64 (load i64 (i64->ptr sb) 96))
+             (cnt i64 0))
         (while (> (load i64 (i64->ptr sb) 104) 0)
           (if (or (>= cnt 256) (> (load i64 (i64->ptr hp) 0) now)) (break))
           (let ((w i64 (load i64 (i64->ptr hp) 8)))
             (if (and (!= (load i64 (i64->ptr w) 144) 0) (< now 4611686018427387904))
               ;; Relative timeout parked on its own worker shard (rt_acr_reactor_wait_park): fix its deadline
-              ;; from this clock sample and requeue it. The heap had room for it, so the push cannot fail.
-              (progn
-                (store i64 (i64->ptr w) 32 (+ now (load i64 (i64->ptr w) 144)))
+              ;; from this clock sample and sift down in place without removing and re-pushing.
+              (let ((adl i64 (+ now (load i64 (i64->ptr w) 144))))
+                (store i64 (i64->ptr w) 32 adl)
                 (store i64 (i64->ptr w) 144 0)
-                (call-void "rt_acr_reactor_heap_remove" sb w)
-                (call "rt_acr_reactor_heap_push" sb w)
-                (set! hp (load i64 (i64->ptr sb) 96))
+                (call-void "rt_acr_reactor_heap_down" hp (load i64 (i64->ptr sb) 104) 0 adl w)
                 (set! cnt (+ cnt 1))
                 (continue)))
             (call-void "rt_acr_reactor_unlink_locked" whd w)
@@ -1231,6 +1261,11 @@
         (let ((next i64 (if (> (load i64 (i64->ptr sb) 104) 0) (load i64 (i64->ptr hp) 0) 0)))
           (store-rel i64 (i64->ptr (+ sb hint)) 0 next)
           (ret next wake))))
+    ))
+
+;; Emit SQ staging of parked waiters and ring failure fallback under the shard lock.
+(def- xa-acr-reactor-uring-stage-routines ()
+  '(
 
     ;; Stage FIFO work only when no older SQEs remain unconsumed, and return detached waiters to wake.
     (routine "rt_acr_uring_stage_locked" ((sb i64) (r i64) (tail0 i64) (arm i64) (wake0 i64)) -> (i64 i64 i64)
@@ -1475,6 +1510,7 @@
       (xa-acr-reactor-uring-harvest-routines)
       (xa-acr-reactor-uring-wait-routines)
       (xa-acr-reactor-uring-inline-routines)
+      (xa-acr-reactor-expire-routines)
       (xa-acr-reactor-uring-stage-routines)
       (xa-acr-reactor-uring-entry-routines))))
 

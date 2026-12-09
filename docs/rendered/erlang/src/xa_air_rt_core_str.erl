@@ -2993,6 +2993,11 @@ xa_air_rt_core_vec_io_part_5() ->
                                     'if',
                                     ['!=', [call, "rt_cli_env_prefix_eq1", ent, [data, "rt_d_env_profjson"], 19], 0],
                                     ['set!', flags, ['or', flags, 2]]
+                                ],
+                                [
+                                    'if',
+                                    ['!=', [call, "rt_cli_env_prefix_eq1", ent, [data, "rt_d_env_noavx2"], 14], 0],
+                                    ['set!', flags, ['or', flags, 4]]
                                 ]
                             ]
                         ],

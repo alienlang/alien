@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 71 fns, 6 structs | 0 effectful]
+// [Alien pure view (ts) | 77 fns, 6 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -63,7 +63,7 @@ import * as huff from "./acr_huff";
 import * as res from "./result";
 
 export namespace acr_h3_qpack {
-  // export: qpackentry, make-qpackentry, qpackentry-abs-idx, qpackentry-name, qpackentry-value, qpackentry-size, qpacksecref, make-qpacksecref, qpacksecref-ric, qpacksecref-min-ref, qpacktable, make-qpacktable, qpacktable-max-cap, qpacktable-peer-max-cap, qpacktable-cap, qpacktable-size, qpacktable-insert-count, qpacktable-dropped-count, qpacktable-known-received, qpacktable-max-blocked, qpacktable-entries, qpacktable-unacked, qpacktable-unacked-count, qpacktable-huff, qpackstreamres, qpackstreamres-tbl, qpackstreamres-rest, qpackstreamres-err, qpackencres, qpackencres-tbl, qpackencres-enc-insts, qpackencres-block, qpackencres-ric, qpackdecres, qpackdecres-status, qpackdecres-fields, qpackdecres-ric, qpackdecres-err, qpack-static-count, qpack-static-name, qpack-static-val, qpack-static-entry, qpack-static-find, qpack-encode-int, qpack-decode-int, qpack-encode-str, qpack-decode-str, qpack-entry-size, qpack-table-new, qpack-table-new-encoder, qpack-table-set-cap, qpack-table-insert, qpack-table-get-abs, qpack-table-find, qpack-table-blocked-count, qpack-encode-ric, qpack-decode-ric, qpack-enc-set-cap, qpack-enc-insert-name-ref, qpack-enc-insert-literal, qpack-enc-duplicate, qpack-enc-section-ack, qpack-enc-stream-cancel, qpack-enc-ic-inc, qpack-apply-encoder-stream, qpack-apply-decoder-stream, qpack-encode-field-section-static, qpack-decode-field-section-static, qpack-encode-section-dyn, qpack-encode-section-stream, qpack-decode-section-dyn
+  // export: qpackentry, make-qpackentry, qpackentry-abs-idx, qpackentry-name, qpackentry-value, qpackentry-size, qpacksecref, make-qpacksecref, qpacksecref-ric, qpacksecref-min-ref, qpacktable, make-qpacktable, qpacktable-max-cap, qpacktable-peer-max-cap, qpacktable-cap, qpacktable-size, qpacktable-insert-count, qpacktable-dropped-count, qpacktable-known-received, qpacktable-max-blocked, qpacktable-entries, qpacktable-unacked, qpacktable-unacked-count, qpacktable-huff, qpackstreamres, qpackstreamres-tbl, qpackstreamres-rest, qpackstreamres-err, qpackencres, qpackencres-tbl, qpackencres-enc-insts, qpackencres-block, qpackencres-ric, qpackdecres, qpackdecres-status, qpackdecres-fields, qpackdecres-ric, qpackdecres-err, qpack-static-count, qpack-static-name, qpack-static-val, qpack-static-entry, qpack-static-find, qpack-encode-int, qpack-decode-int, qpack-encode-str, qpack-decode-str, qpack-entry-size, qpack-table-new, qpack-table-new-encoder, qpack-table-set-cap, qpack-table-insert, qpack-table-get-abs, qpack-table-find, qpack-table-blocked-count, qpack-encode-ric, qpack-decode-ric, qpack-enc-set-cap, qpack-enc-insert-name-ref, qpack-enc-insert-literal, qpack-enc-duplicate, qpack-enc-section-ack, qpack-enc-stream-cancel, qpack-enc-ic-inc, qpack-enc-stream-need, qpack-apply-encoder-stream, qpack-apply-decoder-stream, qpack-encode-field-section-static, qpack-decode-field-section-static, qpack-encode-section-dyn, qpack-encode-section-stream, qpack-decode-section-dyn
 
   /** Largest prefix integer accepted (2^53 - 1) so arithmetic never overflows 61-bit fixnums. */
   // local
@@ -1265,50 +1265,269 @@ export namespace acr_h3_qpack {
     return qpackEncodeInt(0n, 6n, inc);
   }
 
-  /** True when a prefix integer starting at off is merely truncated (more stream bytes may complete it). */
+  /** Walk continuation bytes to distinguish truncation from shift overflow or value > max-val. */
   // local
-  function intTruncatedP(s: string, off: bigint, n: bigint): boolean {
-    const lim = al_len(s);
-    if ((off >= lim)) {
-      return true;
-    } else {
-      const maxp = al_wrap((al_wrap((1n << (n & 63n))) - 1n));
-      if (((al_at(s, off) & maxp) < maxp)) {
-        return null;
-      } else {
-        return intTruncLoop(s, al_wrap((off + 1n)), 0n);
-      }
-    }
-  }
-
-  /** Walk continuation bytes to distinguish truncation from shift/value overflow. */
-  // local
-  function intTruncLoop(s: string, off: bigint, shift: bigint): boolean {
-    if ((shift > 49n)) {
+  function intTruncLoop(s: string, off: bigint, acc: bigint, shift: bigint, maxVal: bigint): boolean {
+    if (((shift > 49n) || (acc > maxVal))) {
       return null;
     } else if ((off >= al_len(s))) {
       return true;
     } else if ((al_at(s, off) < 128n)) {
       return null;
     } else {
-      return intTruncLoop(s, al_wrap((off + 1n)), al_wrap((shift + 7n)));
+      const nextAcc = al_wrap((acc + al_wrap(((al_at(s, off) & 127n) << (shift & 63n)))));
+      if (((nextAcc < 0n) || (nextAcc > maxVal))) {
+        return null;
+      } else {
+        return intTruncLoop(s, al_wrap((off + 1n)), nextAcc, al_wrap((shift + 7n)), maxVal);
+      }
     }
   }
 
-  /** True when a string literal starting at off is merely truncated (header or payload incomplete). */
+  /** True when a prefix integer starting at off is truncated and can still decode <= max-val. */
   // local
-  function strTruncatedP(s: string, off: bigint, n: bigint): boolean {
-    if ((off >= al_len(s))) {
+  function intTruncatedBoundedP(s: string, off: bigint, n: bigint, maxVal: bigint): boolean {
+    const lim = al_len(s);
+    if ((maxVal < 0n)) {
+      return null;
+    } else if ((off >= lim)) {
+      return true;
+    } else {
+      const maxp = al_wrap((al_wrap((1n << (n & 63n))) - 1n));
+      if ((((al_at(s, off) & maxp) < maxp) || (maxp > maxVal))) {
+        return null;
+      } else {
+        return intTruncLoop(s, al_wrap((off + 1n)), maxp, 0n, maxVal);
+      }
+    }
+  }
+
+  /** True when a prefix integer starting at off is merely truncated (more stream bytes may complete it). */
+  // local
+  function intTruncatedP(s: string, off: bigint, n: bigint): boolean {
+    return intTruncatedBoundedP(s, off, n, qintMax());
+  }
+
+  /** True when a string literal starting at off is truncated and its declared length fits in max-len. */
+  // local
+  function strTruncatedP(s: string, off: bigint, n: bigint, maxLen: bigint): boolean {
+    if ((maxLen < 0n)) {
+      return null;
+    } else if ((off >= al_len(s))) {
       return true;
     } else {
       const r = qpackDecodeInt(s, off, n);
       if ((r === null)) {
-        return intTruncatedP(s, off, n);
+        return intTruncatedBoundedP(s, off, n, maxLen);
       } else {
         return (
           al_bool((head(r) >= 0n)) &&
-          (al_bool((head(r) <= hardMaxTableCap())) && al_bool((head(r) > al_wrap((al_len(s) - tail(r))))))
+          (al_bool((head(r) <= maxLen)) && al_bool((head(r) > al_wrap((al_len(s) - tail(r))))))
         );
+      }
+    }
+  }
+
+  /** Resolve a QPACK encoder name reference: fixed table when is-st, else relative dynamic index; nil if invalid. */
+  // local
+  function encRefName(tbl: QpackTable, isSt: boolean, idx: bigint): string | null {
+    if (al_truthy(isSt)) {
+      if (((idx < 0n) || (idx >= 99n))) {
+        return null;
+      } else {
+        return qpackStaticName(idx);
+      }
+    } else {
+      const e = qpackTableGetAbs(tbl, al_wrap((al_wrap((qpacktableInsertCount(tbl) - 1n)) - idx)));
+      if ((e === null)) {
+        return null;
+      } else {
+        return qpackentryName(e);
+      }
+    }
+  }
+
+  /**
+   * Minimum total buffer length needed for a string literal at off (plus tail following bytes),
+   * 0 when all bytes are already present, or -1 if invalid/oversized for max-len.
+   */
+  // local
+  function strNeedBytes(s: string, off: bigint, n: bigint, maxLen: bigint, tail_2: bigint): bigint {
+    const slen = al_len(s);
+    if ((maxLen < 0n)) {
+      return -1n;
+    } else if ((off >= slen)) {
+      return al_wrap((off + al_wrap((1n + tail_2))));
+    } else {
+      const r = qpackDecodeInt(s, off, n);
+      if ((r === null)) {
+        if (al_truthy(intTruncatedBoundedP(s, off, n, maxLen))) {
+          return al_wrap((slen + 1n));
+        } else {
+          return -1n;
+        }
+      } else {
+        const dlen = head(r);
+        const start = tail(r);
+        if (((dlen < 0n) || (dlen > maxLen))) {
+          return -1n;
+        } else {
+          const need = al_wrap((al_wrap((start + dlen)) + tail_2));
+          if ((need > slen)) {
+            return need;
+          } else {
+            return 0n;
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Minimum total bytes required before the pending encoder stream instruction at offset 0 of buf
+   * can complete: returns > len(buf) when more bytes are needed, 0 when ready to decode, or -1 on error 513.
+   */
+  export function qpackEncStreamNeed(tbl: QpackTable, buf: string): bigint {
+    const slen = al_len(buf);
+    if ((slen === 0n)) {
+      return 0n;
+    } else {
+      const b = al_at(buf, 0n);
+      const cap = qpacktableCap(tbl);
+      if (((b & 128n) === 128n)) {
+        if ((cap < 32n)) {
+          return -1n;
+        } else {
+          const isSt = al_bool(((b & 64n) === 64n));
+          const ri = qpackDecodeInt(buf, 0n, 6n);
+          if ((ri === null)) {
+            if (al_truthy(intTruncatedBoundedP(buf, 0n, 6n, (al_truthy(isSt) ? 98n : al_wrap((qpacktableInsertCount(tbl) - 1n)))))) {
+              return al_wrap((slen + 1n));
+            } else {
+              return -1n;
+            }
+          } else {
+            const nm = encRefName(tbl, isSt, head(ri));
+            if ((nm === null)) {
+              return -1n;
+            } else {
+              return strNeedBytes(buf, tail(ri), 7n, al_wrap((al_wrap((cap - 32n)) - al_len(nm))), 0n);
+            }
+          }
+        }
+      } else if (((b & 192n) === 64n)) {
+        const nameMax = al_wrap((cap - 32n));
+        const nn = strNeedBytes(buf, 0n, 5n, nameMax, 1n);
+        if ((!(nn === 0n))) {
+          return nn;
+        } else {
+          const rn = qpackDecodeStr(buf, 0n, 5n, true, qpacktableHuff(tbl), nameMax);
+          if ((rn === null)) {
+            return -1n;
+          } else {
+            return strNeedBytes(buf, tail(rn), 7n, al_wrap((nameMax - al_len(head(rn)))), 0n);
+          }
+        }
+      } else if (((b & 224n) === 32n)) {
+        const rc = qpackDecodeInt(buf, 0n, 5n);
+        if ((rc === null)) {
+          if (al_truthy(intTruncatedBoundedP(buf, 0n, 5n, qpacktableMaxCap(tbl)))) {
+            return al_wrap((slen + 1n));
+          } else {
+            return -1n;
+          }
+        } else if (((head(rc) < 0n) || (head(rc) > qpacktableMaxCap(tbl)))) {
+          return -1n;
+        } else {
+          return 0n;
+        }
+      } else {
+        const rd = qpackDecodeInt(buf, 0n, 5n);
+        if ((rd === null)) {
+          if (al_truthy(intTruncatedBoundedP(buf, 0n, 5n, al_wrap((qpacktableInsertCount(tbl) - 1n))))) {
+            return al_wrap((slen + 1n));
+          } else {
+            return -1n;
+          }
+        } else {
+          return 0n;
+        }
+      }
+    }
+  }
+
+  /** Apply Insert With Name Reference (1Txxxxxx) at off; status 0=ok, 1=need-more, 2=error 513. */
+  // local
+  function encInstNameRef(tbl: QpackTable, s: string, off: bigint, isSt: boolean): [bigint, [QpackTable, bigint]] {
+    const cap = qpacktableCap(tbl);
+    const ht = qpacktableHuff(tbl);
+    if ((cap < 32n)) {
+      return cons(2n, cons(tbl, off));
+    } else {
+      const ri = qpackDecodeInt(s, off, 6n);
+      if ((ri === null)) {
+        return cons(
+          (
+            al_truthy(intTruncatedBoundedP(s, off, 6n, (al_truthy(isSt) ? 98n : al_wrap((qpacktableInsertCount(tbl) - 1n)))))
+              ? 1n
+              : 2n
+          ),
+          cons(tbl, off)
+        );
+      } else {
+        const nm = encRefName(tbl, isSt, head(ri));
+        if ((nm === null)) {
+          return cons(2n, cons(tbl, off));
+        } else {
+          const valMax = al_wrap((al_wrap((cap - 32n)) - al_len(nm)));
+          if ((valMax < 0n)) {
+            return cons(2n, cons(tbl, off));
+          } else {
+            const rv = qpackDecodeStr(s, tail(ri), 7n, true, ht, valMax);
+            if ((rv === null)) {
+              return cons((al_truthy(strTruncatedP(s, tail(ri), 7n, valMax)) ? 1n : 2n), cons(tbl, off));
+            } else {
+              const t2 = qpackTableInsert(tbl, nm, head(rv));
+              if ((t2 === null)) {
+                return cons(2n, cons(tbl, off));
+              } else {
+                return cons(0n, cons(t2, tail(rv)));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /** Apply Insert With Literal Name (01Hxxxxx) at off; status 0=ok, 1=need-more, 2=error 513. */
+  // local
+  function encInstLitName(tbl: QpackTable, s: string, off: bigint): [bigint, [QpackTable, bigint]] {
+    const nameMax = al_wrap((qpacktableCap(tbl) - 32n));
+    const ht = qpacktableHuff(tbl);
+    if ((nameMax < 0n)) {
+      return cons(2n, cons(tbl, off));
+    } else {
+      const rn = qpackDecodeStr(s, off, 5n, true, ht, nameMax);
+      if ((rn === null)) {
+        return cons((al_truthy(strTruncatedP(s, off, 5n, nameMax)) ? 1n : 2n), cons(tbl, off));
+      } else {
+        const valMax = al_wrap((nameMax - al_len(head(rn))));
+        if ((valMax < 0n)) {
+          return cons(2n, cons(tbl, off));
+        } else {
+          const rv = qpackDecodeStr(s, tail(rn), 7n, true, ht, valMax);
+          if ((rv === null)) {
+            return cons((al_truthy(strTruncatedP(s, tail(rn), 7n, valMax)) ? 1n : 2n), cons(tbl, off));
+          } else {
+            const t2 = qpackTableInsert(tbl, head(rn), head(rv));
+            if ((t2 === null)) {
+              return cons(2n, cons(tbl, off));
+            } else {
+              return cons(0n, cons(t2, tail(rv)));
+            }
+          }
+        }
       }
     }
   }
@@ -1320,63 +1539,14 @@ export namespace acr_h3_qpack {
   // local
   function encInstStep(tbl: QpackTable, s: string, off: bigint): [bigint, [QpackTable, bigint]] {
     const b = al_at(s, off);
-    const ht = qpacktableHuff(tbl);
-    const cap = qpacktableCap(tbl);
     if (((b & 128n) === 128n)) {
-      const isSt = al_bool(((b & 64n) === 64n));
-      const ri = qpackDecodeInt(s, off, 6n);
-      if ((ri === null)) {
-        return cons((al_truthy(intTruncatedP(s, off, 6n)) ? 1n : 2n), cons(tbl, off));
-      } else {
-        const rv = qpackDecodeStr(s, tail(ri), 7n, true, ht, cap);
-        if ((rv === null)) {
-          return cons((al_truthy(strTruncatedP(s, tail(ri), 7n)) ? 1n : 2n), cons(tbl, off));
-        } else {
-          const nm = (
-            al_truthy(isSt)
-              ? (((head(ri) < 0n) || (head(ri) >= 99n)) ? null : qpackStaticName(head(ri)))
-              : (() => {
-                const e = qpackTableGetAbs(tbl, al_wrap((al_wrap((qpacktableInsertCount(tbl) - 1n)) - head(ri))));
-                if ((e === null)) {
-                  return null;
-                } else {
-                  return qpackentryName(e);
-                }
-              })()
-          );
-          if ((nm === null)) {
-            return cons(2n, cons(tbl, off));
-          } else {
-            const t2 = qpackTableInsert(tbl, nm, head(rv));
-            if ((t2 === null)) {
-              return cons(2n, cons(tbl, off));
-            } else {
-              return cons(0n, cons(t2, tail(rv)));
-            }
-          }
-        }
-      }
+      return encInstNameRef(tbl, s, off, al_bool(((b & 64n) === 64n)));
     } else if (((b & 192n) === 64n)) {
-      const rn = qpackDecodeStr(s, off, 5n, true, ht, cap);
-      if ((rn === null)) {
-        return cons((al_truthy(strTruncatedP(s, off, 5n)) ? 1n : 2n), cons(tbl, off));
-      } else {
-        const rv = qpackDecodeStr(s, tail(rn), 7n, true, ht, cap);
-        if ((rv === null)) {
-          return cons((al_truthy(strTruncatedP(s, tail(rn), 7n)) ? 1n : 2n), cons(tbl, off));
-        } else {
-          const t2 = qpackTableInsert(tbl, head(rn), head(rv));
-          if ((t2 === null)) {
-            return cons(2n, cons(tbl, off));
-          } else {
-            return cons(0n, cons(t2, tail(rv)));
-          }
-        }
-      }
+      return encInstLitName(tbl, s, off);
     } else if (((b & 224n) === 32n)) {
       const rc = qpackDecodeInt(s, off, 5n);
       if ((rc === null)) {
-        return cons((al_truthy(intTruncatedP(s, off, 5n)) ? 1n : 2n), cons(tbl, off));
+        return cons((al_truthy(intTruncatedBoundedP(s, off, 5n, qpacktableMaxCap(tbl))) ? 1n : 2n), cons(tbl, off));
       } else {
         const t2 = qpackTableSetCap(tbl, head(rc));
         if ((t2 === null)) {
@@ -1388,7 +1558,14 @@ export namespace acr_h3_qpack {
     } else {
       const rd = qpackDecodeInt(s, off, 5n);
       if ((rd === null)) {
-        return cons((al_truthy(intTruncatedP(s, off, 5n)) ? 1n : 2n), cons(tbl, off));
+        return cons(
+          (
+            al_truthy(intTruncatedBoundedP(s, off, 5n, al_wrap((qpacktableInsertCount(tbl) - 1n))))
+              ? 1n
+              : 2n
+          ),
+          cons(tbl, off)
+        );
       } else {
         const e = qpackTableGetAbs(tbl, al_wrap((al_wrap((qpacktableInsertCount(tbl) - 1n)) - head(rd))));
         if ((e === null)) {

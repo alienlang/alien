@@ -1,0 +1,139 @@
+;;; tests/ml/m21_tabular_layers_test.aln -- Unit, mathematical-parity, and
+;;; central-finite-difference autograd tests for ml.tabular_layers
+;;; (PLE quantile embeddings, NODE differentiable oblivious trees, Dense Bilinear FM).
+
+(import ml.num :as num)
+(import ml.math_pure :as mp)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.tabular_layers :as tab)
+
+(def abs-f64 ((x f64)) -> f64 (if (f64< x 0.0) (f64* -1.0 x) x))
+
+(def assert-true ((cond bool) (msg str)) -> i64
+  (if cond 0 (error (cat "FAIL: " msg))))
+
+(def assert-near ((got f64) (want f64) (tol f64) (msg str)) -> i64
+  (if (num/f64-le (abs-f64 (f64- got want)) tol)
+    0
+    (error (cat "FAIL: " msg " got=" (f64->str got) " want=" (f64->str want)))))
+
+(def mk-f64-loop ((rem (list f64)) (i i64) (acc !f64-vec)) -> f64-vec
+  (if (null rem) acc (mk-f64-loop (cdr rem) (fx+ i 1) (f64-vec-set acc i (car rem)))))
+
+(def mk-f64 ((xs (list f64))) -> f64-vec
+  (let* ((n (length xs)) ((v !f64-vec) (f64-vec-make n 0.0)))
+    (mk-f64-loop xs 0 v)))
+
+(def list-nth ((xs (list any)) (i i64)) -> f64
+  (if (fx<= i 0) (car xs) (list-nth (cdr xs) (fx- i 1))))
+
+(def t-ref ((t ten/Tensor) (i i64)) -> f64
+  (list-nth (ten/tensor-to-list t) i))
+
+;; Test 1: PLE skips binary column 0, fits exact 4 bins on continuous col 1 [0..10],
+;; and produces centered [-0.5, 0.5] monotonic piecewise-linear coordinates.
+(def test-ple () -> i64
+  (let* (;; 9 rows x 2 cols: col 0 is binary {0,1}, col 1 is 0,1,2,3,4,5,6,7,8
+         (x-tr (mk-f64 (list 0.0 0.0  1.0 1.0  0.0 2.0  1.0 3.0  0.0 4.0
+                             1.0 5.0  0.0 6.0  1.0 7.0  0.0 8.0)))
+         (spec (tab/ple-fit-quantiles x-tr 9 2 4 1e-6))
+         (_1 (assert-true (fx= (tab/plespec-in-dim spec) 2) "ple in-dim=2"))
+         (_2 (assert-true (fx= (tab/plespec-out-dim spec) 4) "ple skips binary col0, 4 bins on col1"))
+         ;; Evaluate at x_col1 = -1.0 (clamped low), 1.0 (half of bin 0 [0,2]), 5.0 (full bin0,1 + half bin2 [4,6]), 10.0 (clamped high)
+         (x-ev (ten/tensor-from-f32-list (list 4 2)
+                 (list 0.0 -1.0  1.0 1.0  0.0 5.0  1.0 10.0)))
+         (enc (tab/ple-encode-tensor x-ev
+                (tab/plespec-col-idx spec)
+                (tab/plespec-bin-lo spec)
+                (tab/plespec-bin-inv-w spec)))
+         (_3 (assert-true (equal (ten/tensor-shape enc) (list 4 4)) "ple output shape [4,4]"))
+         ;; Row 0 (-1.0): all bins = -0.5
+         (_4 (assert-near (t-ref enc 0) -0.5 1e-6 "low clamp b0"))
+         (_5 (assert-near (t-ref enc 3) -0.5 1e-6 "low clamp b3"))
+         ;; Row 1 (1.0): bin0 [0,2] -> 0.5 - 0.5 = 0.0; bin1..3 -> -0.5
+         (_6 (assert-near (t-ref enc 4) 0.0 1e-5 "x=1 bin0=0.0"))
+         (_7 (assert-near (t-ref enc 5) -0.5 1e-5 "x=1 bin1=-0.5"))
+         ;; Row 2 (5.0): bin0,1 -> +0.5; bin2 [4,6] -> 0.0; bin3 -> -0.5
+         (_8 (assert-near (t-ref enc 8) 0.5 1e-5 "x=5 bin0=+0.5"))
+         (_9 (assert-near (t-ref enc 9) 0.5 1e-5 "x=5 bin1=+0.5"))
+         (_10 (assert-near (t-ref enc 10) 0.0 1e-5 "x=5 bin2=0.0"))
+         (_11 (assert-near (t-ref enc 11) -0.5 1e-5 "x=5 bin3=-0.5"))
+         ;; Row 3 (10.0): all bins = +0.5
+         (_12 (assert-near (t-ref enc 12) 0.5 1e-6 "hi clamp b0"))
+         (_13 (assert-near (t-ref enc 15) 0.5 1e-6 "hi clamp b3")))
+    0))
+
+;; Test 2: Sparse squared-ReLU gate produces exact zeros and simplex sum = 1.0.
+(def test-sparse-gate () -> i64
+  (let* ((z (ten/tensor-from-f64-list (list 1 4) (list 3.0 2.5 0.0 -2.0)))
+         ;; max=3.0, gamma=1.0 -> cut=2.0 -> a=(1.0, 0.5, 0.0, 0.0) -> a2=(1.0, 0.25, 0, 0) -> (0.8, 0.2, 0, 0)
+         (g (tab/sparse-feature-gate z 1.0))
+         (_1 (assert-near (t-ref g 0) 0.8 1e-6 "sparse g[0]=0.8"))
+         (_2 (assert-near (t-ref g 1) 0.2 1e-6 "sparse g[1]=0.2"))
+         (_3 (assert-near (t-ref g 2) 0.0 1e-12 "sparse g[2]=0 exact"))
+         (_4 (assert-near (t-ref g 3) 0.0 1e-12 "sparse g[3]=0 exact")))
+    0))
+
+;; Test 3: Differentiable Oblivious Decision Trees (NODE) forward + exact finite-diff autograd.
+(def test-node-autograd () -> i64
+  (let* ((cfg (tab/node-cfg 4 3 3 2 'sparse 1.0))
+         (p0 (tab/init-oblivious-trees cfg 42))
+         (x (ten/tensor-from-f32-list (list 2 4)
+              (list 0.5 -0.3 1.2 -0.8  -0.4 0.9 -0.6 0.2)))
+         (out (tab/oblivious-trees-fwd cfg p0 x nil))
+         (_1 (assert-true (equal (ten/tensor-shape out) (list 2 2)) "node output shape [2,2]"))
+         ;; Verify tree dropout mask zeroes output when mask is all zeros (bias is 0)
+         (zmask (ten/tensor-zeros (list 2 3) 'f32))
+         (out-z (tab/oblivious-trees-fwd cfg p0 x zmask))
+         (_2 (assert-near (t-ref out-z 0) 0.0 1e-7 "zero tree-drop mask -> 0"))
+         ;; Verify autograd on leaf & bias & thresh & feat vs finite difference
+         (loss-fn (lambda (params)
+                    (let ((y (tab/oblivious-trees-fwd cfg params x nil)))
+                      (ops/t-sum (ops/t-mul y y) nil nil))))
+         (vg (ag/value-and-grad loss-fn p0))
+         (grads (cdr vg))
+         (g-bias (get grads "bias"))
+         (g-leaf (get grads "leaf"))
+         (g-thr (get grads "thresh"))
+         ;; Central finite diff on bias[0] and thresh[0] and leaf[0]
+         (eps 1e-3)
+         (b-p (put p0 "bias" (ten/tensor-from-f32-list (list 2) (list eps 0.0))))
+         (b-m (put p0 "bias" (ten/tensor-from-f32-list (list 2) (list (f64* -1.0 eps) 0.0))))
+         (fd-b0 (f64/ (f64- (t-ref (loss-fn b-p) 0) (t-ref (loss-fn b-m) 0)) (f64* 2.0 eps)))
+         (_3 (assert-near (t-ref g-bias 0) fd-b0 1e-3 "node autograd bias[0] matches FD"))
+         ;; Verify leaf and thresh gradients are non-zero and finite
+         (lf-nrm (t-ref (ops/t-sum (ops/t-mul g-leaf g-leaf) nil nil) 0))
+         (th-nrm (t-ref (ops/t-sum (ops/t-mul g-thr g-thr) nil nil) 0))
+         (_4 (assert-true (and (num/f64-finite-p lf-nrm) (f64> lf-nrm 1e-9)) "node leaf grad nonzero"))
+         (_5 (assert-true (and (num/f64-finite-p th-nrm) (f64> th-nrm 1e-9)) "node thresh grad nonzero")))
+    0))
+
+;; Test 4: Dense Bilinear FM exact parity vs explicit pairwise sum + autograd.
+(def test-dense-fm () -> i64
+  (let* ((cfg (tab/dense-fm-cfg 3 2 1 nil))
+         (v (ten/tensor-from-f64-list (list 3 2) (list 1.0 2.0  3.0 4.0  5.0 6.0)))
+         (proj (ten/tensor-from-f64-list (list 2 1) (list 1.0 1.0)))
+         (bias (ten/tensor-from-f64-list (list 1) (list 0.5)))
+         (p (put (put (put (make-map) "v" v) "proj" proj) "bias" bias))
+         (x (ten/tensor-from-f64-list (list 1 3) (list 2.0 -1.0 3.0)))
+         ;; Explicit sum_{i<j} <v_i, v_j> x_i x_j + bias:
+         ;; <v0,v1>=1*3+2*4=11, x0*x1=-2 -> -22
+         ;; <v0,v2>=1*5+2*6=17, x0*x2=6  -> +102
+         ;; <v1,v2>=3*5+4*6=39, x1*x2=-3 -> -117
+         ;; sum = -22 + 102 - 117 = -37; + 0.5 = -36.5
+         (out (tab/dense-bilin-fm-fwd cfg p x))
+         (_1 (assert-near (t-ref out 0) -36.5 1e-10 "dense FM exact pairwise formula"))
+         ;; Verify autograd w.r.t. bias = 1.0
+         (vg (ag/value-and-grad (lambda (pm) (ops/t-sum (tab/dense-bilin-fm-fwd cfg pm x) nil nil)) p))
+         (gb (get (cdr vg) "bias"))
+         (_2 (assert-near (t-ref gb 0) 1.0 1e-10 "dense FM bias grad = 1.0")))
+    0))
+
+(def main () -> str
+  (let* ((_1 (test-ple))
+         (_2 (test-sparse-gate))
+         (_3 (test-node-autograd))
+         (_4 (test-dense-fm)))
+    "M21_TABULAR_LAYERS_OK"))

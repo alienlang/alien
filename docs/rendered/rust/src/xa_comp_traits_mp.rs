@@ -993,14 +993,14 @@ pub fn xa_trmp_reg_impl(info: Val, trec: Val, ctx: Val) -> Val {
     if ivars.is_none() {
         let ident = xa_trmp_tuple_ident(targets);
         xa_avl_put(
-            concat("ab:", concat(tlow, concat("|", ident))),
+            concat("ab:", xa_tr_k2(tlow, ident)),
             nth(6, info),
             xa_tr_reg_impl_methods(
                 nth(2, trec),
                 tlow,
                 ident,
                 nth(7, info),
-                xa_avl_put(concat("i:", concat(tlow, concat("|", ident))), tydisp, ctx1)
+                xa_avl_put(concat("i:", xa_tr_k2(tlow, ident)), tydisp, ctx1)
             )
         )
     } else {
@@ -1018,7 +1018,7 @@ pub fn xa_trmp_reg_pimpl(info: Val, ctx: Val) -> Val {
     let p0 = head(pats);
     if (tail(pats).is_none() && al_eq(head(p0), sym("k")) && al_truthy(&(nth(7, info)))) {
         xa_avl_put(
-            concat("p:", concat(tlow, concat("|", nth(1, p0)))),
+            concat("p:", xa_tr_k2(tlow, nth(1, p0))),
             vec![nth(5, info), tail(tail(p0)), head(nth(3, info)), nth(4, info), nth(6, info)],
             ctx1
         )
@@ -1094,7 +1094,7 @@ pub fn xa_trmp_close_loop(work: Val, ctx: Val, seen: Val, acc: Val, n: Val) -> V
 
 /// Key of one constraint: its trait and the structural keys of its arguments.
 pub fn xa_trmp_con_key(c: Val) -> Val {
-    concat(head(c), concat("|", format_sexp(xa_trmp_keys(tail(c), None))))
+    xa_tr_k2(head(c), format_sexp(xa_trmp_keys(tail(c), None)))
 }
 
 /// The supertrait constraints one constraint's arguments induce through a trait's index maps.
@@ -1154,7 +1154,7 @@ pub fn xa_trmp_super_ok_p(slow: Val, req: Val, info: Val, ctx: Val) -> Val {
     if (nth(5, info)).is_none() {
         xa_trmp_has_impl_p(slow, req, ctx, 0)
     } else if (al_truthy(&(xa_trmp_closed_tuple_p(req))) &&
-        al_truthy(&(xa_sb_has_p(concat("i:", concat(slow, concat("|", xa_trmp_tuple_ident(req)))), ctx)))) {
+        al_truthy(&(xa_sb_has_p(concat("i:", xa_tr_k2(slow, xa_trmp_tuple_ident(req))), ctx)))) {
         true
     } else {
         let pm = xa_trmp_match_pimpl(req, xa_trmp_pp_of(slow, ctx));
@@ -2008,11 +2008,7 @@ pub fn xa_trmp_entailed_p1(tlow: Val, tys: Val, tps: Val, ctx: Val, d: Val) -> V
 /// constraints is entailed in turn at the type arguments it binds.
 pub fn xa_trmp_entail_unary(tlow: Val, ty: Val, tps: Val, ctx: Val, d: Val) -> Val {
     let head_2 = (if (pairp(ty) && al_truthy(&(xa_proper_list_p(ty)))) { xa_tr_ty_head(ty) } else { None });
-    let pr = if head_2.is_none() {
-        None
-    } else {
-        xa_avl_get(concat("p:", concat(tlow, concat("|", head_2))), ctx)
-    };
+    let pr = (if head_2.is_none() { None } else { xa_avl_get(concat("p:", xa_tr_k2(tlow, head_2)), ctx) });
     let pm = (if pr.is_none() { xa_trmp_match_pimpl(vec![ty], xa_trmp_pp_of(tlow, ctx)) } else { None });
     if (!pr.is_none()) {
         if (xa_list_len(nth(1, tail(pr))) == xa_list_len(tail(ty))) {
@@ -2200,11 +2196,7 @@ pub fn xa_trmp_stub_call(mrec: Val, ptys: Val, rty: Val, args: Val) -> Val {
 /// parameterized impl (element constraints and supertrait obligations checked per instance).
 pub fn xa_trmp_rw_conc(hn: Val, args: Val, tlow: Val, tdisp: Val, trec: Val, tuple_2: Val, rty: Val, ctx: Val, st: Val) -> Val {
     let ident = xa_trmp_tuple_ident(tuple_2);
-    let im = if ident.is_none() {
-        None
-    } else {
-        xa_avl_get(concat("im:", concat(tlow, concat("|", concat(ident, concat("|", hn))))), ctx)
-    };
+    let im = (if ident.is_none() { None } else { xa_avl_get(concat("im:", xa_tr_k3(tlow, ident, hn)), ctx) });
     let pm = (if al_truthy(&(im)) { None } else { xa_trmp_match_pimpl(tuple_2, xa_trmp_pp_of(tlow, ctx)) });
     if (!im.is_none()) {
         vec![cons(string_to_symbol(tail(im)), args), rty, st]
@@ -2258,7 +2250,7 @@ pub fn xa_trmp_has_impl_p(tlow: Val, tys: Val, ctx: Val, d: Val) -> Val {
         (if tail(tys).is_none() { xa_tr_has_impl_p(tlow, head(tys), ctx, d) } else { None })
     } else if (d > xa_tr_depth_cap()) {
         None
-    } else if al_truthy(&(xa_sb_has_p(concat("i:", concat(tlow, concat("|", xa_trmp_tuple_ident(tys)))), ctx))) {
+    } else if al_truthy(&(xa_sb_has_p(concat("i:", xa_tr_k2(tlow, xa_trmp_tuple_ident(tys))), ctx))) {
         true
     } else {
         let pm = xa_trmp_match_pimpl(tys, xa_trmp_pp_of(tlow, ctx));
@@ -3474,14 +3466,14 @@ pub fn xa_trmp_seed_impl2(f: Val, ctx: Val) -> Val {
     } else {
         let ident = xa_trmp_tuple_ident(tys);
         xa_avl_put(
-            concat("ab:", concat(tlow, concat("|", ident))),
+            concat("ab:", xa_tr_k2(tlow, ident)),
             binds,
             xa_tr_reg_impl_methods(
                 nth(2, trec),
                 tlow,
                 ident,
                 xa_trmp_tuple_comp(tys, None),
-                xa_avl_put(concat("i:", concat(tlow, concat("|", ident))), tydisp, ctx1)
+                xa_avl_put(concat("i:", xa_tr_k2(tlow, ident)), tydisp, ctx1)
             )
         )
     }
@@ -3562,7 +3554,7 @@ pub fn xa_trmp_chk_seeded_defaults(dl: Val, seen: Val, tdisp: Val, tlow: Val, ct
         true
     } else if (al_truthy(&(xa_sb_has_p(head(dl), seen))) ||
         al_truthy(&(xa_trxu_tdef_known_p(tlow, head(dl), ctx))) ||
-        al_truthy(&(xa_sb_has_p(concat("tdn:", concat(tlow, concat("|", xa_tr_base_name(head(dl))))), ctx)))) {
+        al_truthy(&(xa_sb_has_p(concat("tdn:", xa_tr_k2(tlow, xa_tr_base_name(head(dl)))), ctx)))) {
         xa_trmp_chk_seeded_defaults(tail(dl), seen, tdisp, tlow, ctx)
     } else {
         panic!("{}", concat("Impl error: default method ", concat(head(dl), concat(" of trait ", concat(tdisp, " is defined in another unit; define it in this impl")))));

@@ -29,7 +29,7 @@
           SseEvent make-sseevent sseevent-p sseevent-id sseevent-event sseevent-data
           sse-parse-events
           ws-url-allowed? sse-url-allowed?
-          pool-partition-key pool-partitions-disjoint?)
+          pool-partition-key site-pool-key pool-partitions-disjoint?)
 
   (import result :as res)
   (import browser.verify_sec :as vs)
@@ -91,16 +91,33 @@
   (def- trim-r ((s str) (i i64)) -> i64 (if (and (fx> i 0) (ws? (byte s (fx- i 1)))) (trim-r s (fx- i 1)) i))
   (def- trim-s ((s str)) -> str (let* ((n (len s)) (a (skip-ws s 0 n)) (b (trim-r s n))) (if (fx>= a b) "" (sub s a b))))
 
-  ;; Reject CR, LF, NUL, or control bytes (< 32 or 127) to prevent HTTP header/cookie smuggling.
-  (def- has-ctl-bytes? ((s str) (i i64) (n i64)) -> bool
+  ;; Slow exact check for one byte when SWAR ASCII printable fast path flags < 32 or >= 127.
+  (def- has-ctl-slow? ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       nil
       (let ((b (byte s i)))
-        (if (or (fx< b 32) (fx= b 127)) t (has-ctl-bytes? s (fx+ i 1) n)))))
+        (if (or (fx< b 32) (fx= b 127)) t (has-ctl-slow? s (fx+ i 1) n)))))
 
-  ;; Find byte `ch` in string `s` starting at `i`; returns -1 when absent.
+  ;; Reject CR, LF, NUL, or control bytes (< 32 or 127) using a 4-byte 1-branch printable-ASCII fast path.
+  (def- has-ctl-bytes? ((s str) (i i64) (n i64)) -> bool
+    (if (fx<= (fx+ i 4) n)
+      (let* ((b0 (byte s i))
+             (b1 (byte s (fx+ i 1)))
+             (b2 (byte s (fx+ i 2)))
+             (b3 (byte s (fx+ i 3)))
+             (m (fxor (fxor (fxor (fx- b0 32) (fx+ b0 1)) (fxor (fx- b1 32) (fx+ b1 1)))
+                      (fxor (fxor (fx- b2 32) (fx+ b2 1)) (fxor (fx- b3 32) (fx+ b3 1))))))
+        (cond
+          ((fx= (fxand m -128) 0) (has-ctl-bytes? s (fx+ i 4) n))
+          ((or (fx< b0 32) (fx= b0 127) (fx< b1 32) (fx= b1 127)
+               (fx< b2 32) (fx= b2 127) (fx< b3 32) (fx= b3 127))
+           t)
+          (t (has-ctl-bytes? s (fx+ i 4) n))))
+      (has-ctl-slow? s i n)))
+
+  ;; Find byte `ch` in string `s` starting at `i` via native scan; returns -1 when absent.
   (def- find-byte ((s str) (ch i64) (i i64) (n i64)) -> i64
-    (cond ((fx>= i n) -1) ((fx= (byte s i) ch) i) (t (find-byte s ch (fx+ i 1) n))))
+    (if (fx>= i n) -1 (bytes-find-byte s i ch)))
 
   ;; Case-insensitive substring probe (needle must be lowercase ASCII).
   (def- has-sub-ci-at? ((s str) (o i64) (pat str) (i i64) (pn i64)) -> bool
@@ -144,35 +161,151 @@
 
   ;; True when byte is a Cache-Control directive separator (comma or ASCII whitespace).
   (def- cc-sep? ((b i64)) -> bool
-    (or (fx= b 44) (ws? b)))
+    (or (fx= b 44) (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
 
-  ;; Find case-insensitive Cache-Control directive `pat` at a real token boundary (`need-eq` for `key=` forms).
-  (def- find-cc-dir ((s str) (pat str) (i i64) (n i64) (pn i64) (need-eq bool)) -> i64
+  ;; Skip leading comma/whitespace separators in Cache-Control.
+  (def- skip-cc-sep ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (cc-sep? (byte s i))) (skip-cc-sep s (fx+ i 1) n) i))
+
+  ;; Advance past a double-quoted HTTP header value starting after opening `"`, honoring `\` escapes; returns -1 if unterminated.
+  (def- skip-quoted ((s str) (i i64) (n i64)) -> i64
     (cond
-      ((fx> (fx+ i pn) n) -1)
-      ((and (or (fx= i 0) (cc-sep? (byte s (fx- i 1))))
-            (has-sub-ci-at? s i pat 0 pn)
-            (let ((end (fx+ i pn)))
-              (if need-eq
-                t
-                (or (fx= end n) (cc-sep? (byte s end)) (fx= (byte s end) 61)))))
-       i)
-      (t (find-cc-dir s pat (fx+ i 1) n pn need-eq))))
+      ((fx>= i n) -1)
+      ((fx= (byte s i) 92) (if (fx>= (fx+ i 1) n) -1 (skip-quoted s (fx+ i 2) n)))
+      ((fx= (byte s i) 34) (fx+ i 1))
+      (t (skip-quoted s (fx+ i 1) n))))
 
-  ;; True when Cache-Control header contains `no-store` or `private` directive disallowing shared storage.
+  ;; Skip the remainder of a Cache-Control directive until separator/EOF; enters quoted-string only after `=`, returns -1 on unterminated quote.
+  (def- skip-cc-tail ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte s i)))
+        (cond
+          ((cc-sep? b) i)
+          ((and (fx= b 61) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 34))
+           (let ((q (skip-quoted s (fx+ i 2) n)))
+             (if (fx< q 0) -1 (skip-cc-tail s q n))))
+          (t (skip-cc-tail s (fx+ i 1) n))))))
+
+  ;; Parse strict non-negative RFC 9111 delta-seconds starting at `i`, returning `(val, next-pos)` (`val = -1` on invalid).
+  (def- parse-cc-delta ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> (values i64 i64)
+    (if (fx>= i n)
+      (values (if seen acc -1) i)
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx>= b 48) (fx<= b 57))
+           (let ((nxt (fx+ (fx* acc 10) (fx- b 48))))
+             (parse-cc-delta s (fx+ i 1) n (if (fx> nxt 31536000) 31536000 nxt) t)))
+          ((and seen (cc-sep? b)) (values acc i))
+          (t (values -1 i))))))
+
+  ;; Single-pass token-jumping Cache-Control scanner returning `(max-age, no-store?, no-cache?)`.
+  ;; Starts quoted-strings only after `=`, fails closed (max-age=0, no-store=t) on unterminated quotes,
+  ;; rejects trailing garbage in `max-age=`, and takes the minimum across duplicate `max-age=` directives.
+  (def- scan-cc-all ((s str) (pos i64) (n i64) (best-ma i64) (has-ma bool) (bad-ma bool)
+                     (no-store bool) (no-cache bool)) -> (values i64 bool bool)
+    (let ((i (skip-cc-sep s pos n)))
+      (if (fx>= i n)
+        (values (if (or bad-ma (not has-ma)) 0 best-ma) no-store no-cache)
+        (let ((b0 (fxor (byte s i) 32)))
+          (cond
+            ((and (fx= b0 109) (fx<= (fx+ i 8) n) (has-sub-ci-at? s i "max-age=" 0 8))
+             (bind ((v i64) (nxt i64)) (parse-cc-delta s (fx+ i 8) n 0 nil)
+               (if (fx< v 0)
+                 (let ((t1 (skip-cc-tail s (fx+ i 7) n)))
+                   (if (fx< t1 0) (values 0 t no-cache) (scan-cc-all s t1 n 0 t t no-store no-cache)))
+                 (scan-cc-all s nxt n (if (or (not has-ma) (fx< v best-ma)) v best-ma) t bad-ma no-store no-cache))))
+            ((and (fx= b0 110) (fx<= (fx+ i 8) n)
+                  (let ((end (fx+ i 8)))
+                    (or (fx= end n) (cc-sep? (byte s end)) (fx= (byte s end) 61))))
+             (cond
+               ((has-sub-ci-at? s i "no-store" 0 8)
+                (let ((t1 (skip-cc-tail s (fx+ i 8) n)))
+                  (if (fx< t1 0) (values 0 t no-cache) (scan-cc-all s t1 n best-ma has-ma bad-ma t no-cache))))
+               ((has-sub-ci-at? s i "no-cache" 0 8)
+                (let ((t1 (skip-cc-tail s (fx+ i 8) n)))
+                  (if (fx< t1 0) (values 0 t t) (scan-cc-all s t1 n best-ma has-ma bad-ma no-store t))))
+               (t
+                (let ((t1 (skip-cc-tail s (fx+ i 1) n)))
+                  (if (fx< t1 0) (values 0 t no-cache) (scan-cc-all s t1 n best-ma has-ma bad-ma no-store no-cache))))))
+            ((and (fx= b0 112) (fx<= (fx+ i 7) n)
+                  (let ((end (fx+ i 7)))
+                    (or (fx= end n) (cc-sep? (byte s end)) (fx= (byte s end) 61)))
+                  (has-sub-ci-at? s i "private" 0 7))
+             (let ((t1 (skip-cc-tail s (fx+ i 7) n)))
+               (if (fx< t1 0) (values 0 t no-cache) (scan-cc-all s t1 n best-ma has-ma bad-ma t no-cache))))
+            (t
+             (let ((t1 (skip-cc-tail s (fx+ i 1) n)))
+               (if (fx< t1 0) (values 0 t no-cache) (scan-cc-all s t1 n best-ma has-ma bad-ma no-store no-cache)))))))))
+
+  ;; Single-pass token-jumping scanner for `no-store` / `private` (fails closed `t` on unterminated quote).
+  (def- scan-cc-no-store? ((s str) (pos i64) (n i64)) -> bool
+    (let ((i (skip-cc-sep s pos n)))
+      (if (fx>= i n)
+        nil
+        (let ((b0 (fxor (byte s i) 32)))
+          (cond
+            ((and (fx= b0 110) (fx<= (fx+ i 8) n)
+                  (let ((end (fx+ i 8)))
+                    (or (fx= end n) (cc-sep? (byte s end)) (fx= (byte s end) 61)))
+                  (has-sub-ci-at? s i "no-store" 0 8))
+             t)
+            ((and (fx= b0 112) (fx<= (fx+ i 7) n)
+                  (let ((end (fx+ i 7)))
+                    (or (fx= end n) (cc-sep? (byte s end)) (fx= (byte s end) 61)))
+                  (has-sub-ci-at? s i "private" 0 7))
+             t)
+            (t
+             (let ((t1 (skip-cc-tail s (fx+ i 1) n)))
+               (if (fx< t1 0) t (scan-cc-no-store? s t1 n)))))))))
+
+  ;; Single-pass token-jumping scanner for `no-cache` (honors quoted strings after `=`).
+  (def- scan-cc-no-cache? ((s str) (pos i64) (n i64)) -> bool
+    (let ((i (skip-cc-sep s pos n)))
+      (if (fx>= i n)
+        nil
+        (let ((b0 (fxor (byte s i) 32)))
+          (if (and (fx= b0 110) (fx<= (fx+ i 8) n)
+                   (let ((end (fx+ i 8)))
+                     (or (fx= end n) (cc-sep? (byte s end)) (fx= (byte s end) 61)))
+                   (has-sub-ci-at? s i "no-cache" 0 8))
+            t
+            (let ((t1 (skip-cc-tail s (fx+ i 1) n)))
+              (if (fx< t1 0) nil (scan-cc-no-cache? s t1 n))))))))
+
+  ;; Single-pass token-jumping scanner for minimum valid `max-age=` (returns 0 on absent, invalid, or unterminated quote).
+  (def- scan-cc-max-age ((s str) (pos i64) (n i64) (best i64) (found bool)) -> i64
+    (let ((i (skip-cc-sep s pos n)))
+      (cond
+        ((fx>= i n) (if found best 0))
+        ((and (fx= (fxor (byte s i) 32) 109) (fx<= (fx+ i 8) n) (has-sub-ci-at? s i "max-age=" 0 8))
+         (bind ((v i64) (nxt i64)) (parse-cc-delta s (fx+ i 8) n 0 nil)
+           (cond
+             ((fx<= v 0) 0)
+             ((fx>= nxt n) (if (or (not found) (fx< v best)) v best))
+             (t (scan-cc-max-age s nxt n (if (or (not found) (fx< v best)) v best) t)))))
+        (t
+         (let ((t1 (skip-cc-tail s (fx+ i 1) n)))
+           (if (fx< t1 0) 0 (scan-cc-max-age s t1 n best found)))))))
+
+  ;; True when Cache-Control header contains `no-store` or `private` directive (or malformed unterminated quoted-string).
   (def http-cache-has-no-store? ((cc str)) -> bool
-    (let ((n (len cc)))
-      (or (fx>= (find-cc-dir cc "no-store" 0 n 8 nil) 0)
-          (fx>= (find-cc-dir cc "private" 0 n 7 nil) 0))))
+    (scan-cc-no-store? cc 0 (len cc)))
 
   ;; True when Cache-Control header contains `no-cache` directive requiring origin revalidation before reuse.
   (def http-cache-has-no-cache? ((cc str)) -> bool
-    (fx>= (find-cc-dir cc "no-cache" 0 (len cc) 8 nil) 0))
+    (scan-cc-no-cache? cc 0 (len cc)))
 
-  ;; Parse `max-age=N` seconds from Cache-Control at a directive token boundary (returns 0 if absent or negative).
+  ;; Parse `max-age=N` seconds from Cache-Control at unquoted token boundaries (returns 0 if absent, invalid, or duplicate 0).
   (def http-cache-parse-max-age ((cc str)) -> i64
-    (let ((pos (find-cc-dir cc "max-age=" 0 (len cc) 8 t)))
-      (if (fx< pos 0) 0 (parse-uint cc (fx+ pos 8) (len cc) 0))))
+    (scan-cc-max-age cc 0 (len cc) 0 nil))
+
+  ;; Saturating addition `now-ms + delta-ms` clamped to signed 61-bit fixnum max (1152921504606846975).
+  (def- sat-add-ms ((now-ms i64) (delta-ms i64)) -> i64
+    (let ((imax 1152921504606846975))
+      (if (and (fx> delta-ms 0) (fx> now-ms (fx- imax delta-ms)))
+        imax
+        (fx+ now-ms delta-ms))))
 
   ;; Check whether any comma-separated Vary header token lies outside the cache key (`accept` / `accept-encoding`).
   (def- vary-tokens-bad? ((s str) (pos i64) (n i64)) -> bool
@@ -248,47 +381,53 @@
             (cache-evict (del es old-k) rem-ord (if (fx< nb 0) 0 nb) add-bytes max-e max-b))
           (cache-evict es rem-ord bytes add-bytes max-e max-b)))))
 
+  ;; Evict a single key `k` from `c` if present (used when a `no-store`/`private` response supersedes a cached entry).
+  (def- cache-evict-key ((c HttpCache) (k str)) -> HttpCache
+    (let ((es0 (httpcache-entries c)))
+      (if (not (has es0 k))
+        c
+        (let ((b0 (fx- (httpcache-bytes c) (len (cacheentry-body (get es0 k))))))
+          (make-httpcache (del es0 k) (remove-key-go (httpcache-order c) k nil)
+            (if (fx< b0 0) 0 b0) (httpcache-max-entries c) (httpcache-max-bytes c))))))
+
   ;; Insert a cacheable response strictly partitioned by `(top-origin, canonical-url, accept)`.
-  ;; Opaque top-origins are never cached; `no-cache` forces stale storage (ETag revalidation only); overwrites deduplicate `order`.
+  ;; Opaque top-origins are never cached; `no-store`/`private` evicts any existing entry; `no-cache` forces stale storage
+  ;; (ETag revalidation only); overwrites deduplicate `order`; expiry saturates to prevent 61-bit wraparound.
   (def http-cache-put ((c HttpCache) (top-origin u/Origin) (canonical-url str) (accept str)
                        (status i64) (content-type str) (etag str) (cache-ctrl str)
                        (body str) (now-ms i64)) -> HttpCache
-    (let* ((blen (len body))
-           (raw-age (http-cache-parse-max-age cache-ctrl))
-           (max-age (if (http-cache-has-no-cache? cache-ctrl) 0 raw-age)))
-      (if (or (u/origin-opaque top-origin)
-              (http-cache-has-no-store? cache-ctrl)
-              (and (fx<= max-age 0) (fx= (len etag) 0))
-              (fx> blen (httpcache-max-bytes c))
-              (has-ctl-bytes? etag 0 (len etag)))
-        c
-        (let* ((k (http-cache-key top-origin canonical-url accept))
-               (es0 (httpcache-entries c))
-               (existed? (has es0 k))
-               (b0 (if existed? (fx- (httpcache-bytes c) (len (cacheentry-body (get es0 k)))) (httpcache-bytes c)))
-               (es1 (if existed? (del es0 k) es0))
-               (ord0 (if existed? (remove-key-go (httpcache-order c) k nil) (httpcache-order c)))
-               (ev (cache-evict es1 ord0 (if (fx< b0 0) 0 b0) blen
-                     (httpcache-max-entries c) (httpcache-max-bytes c)))
-               (ce (make-cacheentry k (orig-key top-origin) canonical-url accept status
-                     content-type etag body (fx+ now-ms (fx* max-age 1000)) nil)))
-          (make-httpcache (put (at ev 0) k ce) (append (at ev 1) (list k)) (fx+ (at ev 2) blen)
-            (httpcache-max-entries c) (httpcache-max-bytes c))))))
+    (if (u/origin-opaque top-origin)
+      c
+      (bind ((raw-age i64) (no-store? bool) (no-cache? bool)) (scan-cc-all cache-ctrl 0 (len cache-ctrl) 0 nil nil nil nil)
+        (if no-store?
+          (if (null (httpcache-order c)) c (cache-evict-key c (http-cache-key top-origin canonical-url accept)))
+          (let ((max-age (if no-cache? 0 raw-age))
+                (blen (len body)))
+            (if (or (and (fx<= max-age 0) (fx= (len etag) 0))
+                    (fx> blen (httpcache-max-bytes c))
+                    (has-ctl-bytes? etag 0 (len etag)))
+              c
+              (let* ((k (http-cache-key top-origin canonical-url accept))
+                     (es0 (httpcache-entries c))
+                     (existed? (has es0 k))
+                     (b0 (if existed? (fx- (httpcache-bytes c) (len (cacheentry-body (get es0 k)))) (httpcache-bytes c)))
+                     (es1 (if existed? (del es0 k) es0))
+                     (ord0 (if existed? (remove-key-go (httpcache-order c) k nil) (httpcache-order c)))
+                     (ev (cache-evict es1 ord0 (if (fx< b0 0) 0 b0) blen
+                           (httpcache-max-entries c) (httpcache-max-bytes c)))
+                     (exp-ms (if (fx<= max-age 0)
+                               (if (fx< now-ms 0) now-ms 0)
+                               (sat-add-ms now-ms (fx* max-age 1000))))
+                     (ce (make-cacheentry k (orig-key top-origin) canonical-url accept status
+                           content-type etag body exp-ms nil)))
+                (make-httpcache (put (at ev 0) k ce) (append (at ev 1) (list k)) (fx+ (at ev 2) blen)
+                  (httpcache-max-entries c) (httpcache-max-bytes c)))))))))
 
   ;; --- Strict First-Party Partitioned Cookie Jar (ZERO Third-Party Cookies!) ---
 
   ;; Construct empty first-party CookieJar.
   (def cookie-jar-new () -> CookieJar
     (make-cookiejar (map) 0))
-
-  ;; Split `;`-separated cookie attributes.
-  (def- split-semi ((s str) (pos i64) (n i64) (acc (list str))) -> (list str)
-    (if (fx>= pos n)
-      (reverse acc)
-      (let ((p (find-byte s 59 pos n)))
-        (if (fx< p 0)
-          (reverse (cons (trim-s (sub s pos n)) acc))
-          (split-semi s (fx+ p 1) n (cons (trim-s (sub s pos p)) acc))))))
 
   ;; True when all bytes in `s[i..n)` are ASCII digits `'0'..'9'`.
   (def- all-digits? ((s str) (i i64) (n i64)) -> bool
@@ -297,34 +436,52 @@
       ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (all-digits? s (fx+ i 1) n))
       (t nil)))
 
-  ;; Parse RFC 6265 signed integer seconds for cookie `Max-Age=` (returns -2 when invalid/absent, 0 triggers immediate delete).
-  (def- parse-cookie-max-age ((s str)) -> i64
-    (let ((n (len s)))
-      (cond
-        ((fx= n 0) -2)
-        ((and (fx= (byte s 0) 45) (fx> n 1) (all-digits? s 1 n)) 0)
-        ((all-digits? s 0 n) (parse-uint s 0 n 0))
-        (t -2))))
+  ;; Parse RFC 6265 signed integer seconds for cookie `Max-Age=` directly from slice `s[a..b)` (-2 invalid, 0 delete).
+  (def- parse-cookie-max-age-slice ((s str) (a i64) (b i64)) -> i64
+    (cond
+      ((fx>= a b) -2)
+      ((and (fx= (byte s a) 45) (fx> (fx- b a) 1) (all-digits? s (fx+ a 1) b)) 0)
+      ((all-digits? s a b) (parse-uint s a b 0))
+      (t -2)))
 
-  ;; Parse Set-Cookie attribute flags (Secure, HttpOnly, Path=..., Domain=..., SameSite=..., Max-Age=...).
-  (def- parse-cookie-attrs ((ps (list str)) (path str) (dom str) (sec bool) (ho bool) (ss str) (ma i64))
-      -> (tuple str str bool bool str i64)
-    (if (null ps)
-      (vec path dom sec ho ss ma)
-      (let* ((a (car ps))
-             (al (bytes-ascii-downcase a)))
-        (cond
-          ((equal al "secure") (parse-cookie-attrs (cdr ps) path dom t ho ss ma))
-          ((equal al "httponly") (parse-cookie-attrs (cdr ps) path dom sec t ss ma))
-          ((and (fx>= (len al) 5) (equal (sub al 0 5) "path="))
-           (parse-cookie-attrs (cdr ps) (sub a 5 (len a)) dom sec ho ss ma))
-          ((and (fx>= (len al) 7) (equal (sub al 0 7) "domain="))
-           (parse-cookie-attrs (cdr ps) path (sub a 7 (len a)) sec ho ss ma))
-          ((and (fx>= (len al) 9) (equal (sub al 0 9) "samesite="))
-           (parse-cookie-attrs (cdr ps) path dom sec ho (sub al 9 (len al)) ma))
-          ((and (fx>= (len al) 8) (equal (sub al 0 8) "max-age="))
-           (parse-cookie-attrs (cdr ps) path dom sec ho ss (parse-cookie-max-age (trim-s (sub a 8 (len a))))))
-          (t (parse-cookie-attrs (cdr ps) path dom sec ho ss ma))))))
+  ;; Zero-split in-place Set-Cookie attribute scanner with RFC 6265 OWS trimming around `=`.
+  (def- scan-cookie-attrs ((s str) (pos i64) (n i64) (path str) (dom str) (sec bool) (ho bool) (ss str) (ma i64)
+                           (has-path bool) (has-dom bool))
+      -> (values str str bool bool str i64 bool bool)
+    (if (fx>= pos n)
+      (values path dom sec ho ss ma has-path has-dom)
+      (let* ((semi (bytes-find-byte s pos 59))
+             (seg-end (if (fx< semi 0) n semi))
+             (nxt (if (fx< semi 0) n (fx+ semi 1)))
+             (a (skip-ws s pos seg-end))
+             (b (trim-r s seg-end)))
+        (if (fx>= a b)
+          (scan-cookie-attrs s nxt n path dom sec ho ss ma has-path has-dom)
+          (let* ((eq0 (bytes-find-byte s a 61))
+                 (eqp (if (and (fx>= eq0 0) (fx< eq0 b)) eq0 -1))
+                 (c0 (fxor (byte s a) 32)))
+            (if (fx< eqp 0)
+              (let ((alen (fx- b a)))
+                (cond
+                  ((and (fx= alen 6) (fx= c0 115) (has-sub-ci-at? s a "secure" 1 6))
+                   (scan-cookie-attrs s nxt n path dom t ho ss ma has-path has-dom))
+                  ((and (fx= alen 8) (fx= c0 104) (has-sub-ci-at? s a "httponly" 1 8))
+                   (scan-cookie-attrs s nxt n path dom sec t ss ma has-path has-dom))
+                  (t (scan-cookie-attrs s nxt n path dom sec ho ss ma has-path has-dom))))
+              (let* ((ne (trim-r s eqp))
+                     (nlen (fx- ne a))
+                     (vs (skip-ws s (fx+ eqp 1) b)))
+                (cond
+                  ((and (fx= nlen 4) (fx= c0 112) (has-sub-ci-at? s a "path" 1 4))
+                   (scan-cookie-attrs s nxt n (if (fx>= vs b) "" (sub s vs b)) dom sec ho ss ma t has-dom))
+                  ((and (fx= nlen 6) (fx= c0 100) (has-sub-ci-at? s a "domain" 1 6))
+                   (scan-cookie-attrs s nxt n path (if (fx>= vs b) "" (sub s vs b)) sec ho ss ma has-path t))
+                  ((and (fx= nlen 8) (fx= c0 115) (has-sub-ci-at? s a "samesite" 1 8))
+                   (scan-cookie-attrs s nxt n path dom sec ho
+                     (if (fx>= vs b) "" (bytes-ascii-downcase (sub s vs b))) ma has-path has-dom))
+                  ((and (fx= nlen 7) (fx= c0 109) (has-sub-ci-at? s a "max-age" 1 7))
+                   (scan-cookie-attrs s nxt n path dom sec ho ss (parse-cookie-max-age-slice s vs b) has-path has-dom))
+                  (t (scan-cookie-attrs s nxt n path dom sec ho ss ma has-path has-dom))))))))))
 
   ;; Evict expired entries (`expires-ms > 0 && now-ms >= expires-ms`) before enforcing cookie quotas.
   (def- purge-expired-cookies ((ks (list str)) (es (map str CookieEntry)) (cnt i64) (now-ms i64)) -> CookieJar
@@ -356,54 +513,61 @@
            (has-ctl-bytes? set-cookie-hdr 0 (len set-cookie-hdr)))
        (res/Err "ERR_COOKIE_SYNTAX: invalid or oversized Set-Cookie header"))
       (t
-       (let* ((parts (split-semi set-cookie-hdr 0 (len set-cookie-hdr) nil))
-              (nv (if (null parts) "" (car parts)))
-              (eqp (find-byte nv 61 0 (len nv))))
-         (if (fx<= eqp 0)
+       (let* ((hlen (len set-cookie-hdr))
+              (semi0 (bytes-find-byte set-cookie-hdr 0 59))
+              (nv-lim (if (fx< semi0 0) hlen semi0))
+              (nv-s (skip-ws set-cookie-hdr 0 nv-lim))
+              (nv-e (trim-r set-cookie-hdr nv-lim))
+              (eq0 (if (fx< nv-s nv-e) (bytes-find-byte set-cookie-hdr nv-s 61) -1))
+              (eqp (if (and (fx>= eq0 0) (fx< eq0 nv-e)) eq0 -1)))
+         (if (fx<= eqp nv-s)
            (res/Err "ERR_COOKIE_SYNTAX: missing cookie name=value")
-           (let* ((cname (trim-s (sub nv 0 eqp)))
-                  (cval (trim-s (sub nv (fx+ eqp 1) (len nv))))
-                  (attrs (parse-cookie-attrs (cdr parts) "/" "" nil nil "strict" -2))
-                  (raw-cpath (at attrs 0)) (cdom (at attrs 1)) (csec (at attrs 2))
-                  (cho (at attrs 3)) (css (at attrs 4)) (cma (at attrs 5))
-                  (cpath (if (or (fx= (len raw-cpath) 0) (not (fx= (byte raw-cpath 0) 47))) "/" raw-cpath))
-                  (is-https (fx= (u/safeurl-scheme-id req-url) (vs/SCHEME-HTTPS)))
-                  (is-host-pfx (and (fx>= (len cname) 7) (equal (sub cname 0 7) "__Host-")))
-                  (is-sec-pfx (and (fx>= (len cname) 9) (equal (sub cname 0 9) "__Secure-")))
-                  (host (u/safeurl-host req-url)))
-             (cond
-               ((fx= (len cname) 0) (res/Err "ERR_COOKIE_SYNTAX: empty cookie name"))
-               ((and csec (not is-https)) (res/Err "ERR_COOKIE_SECURE: Secure cookie refused on non-HTTPS"))
-               ((and is-sec-pfx (or (not csec) (not is-https)))
-                (res/Err "ERR_COOKIE_PREFIX: __Secure- requires HTTPS and Secure"))
-               ((and is-host-pfx (or (not csec) (not is-https) (not (equal raw-cpath "/")) (fx> (len cdom) 0)))
-                (res/Err "ERR_COOKIE_PREFIX: __Host- requires HTTPS, Secure, Path=/, and no Domain"))
-               ((and (fx> (len cdom) 0) (not (equal (bytes-ascii-downcase cdom) host)))
-                (res/Err "ERR_COOKIE_DOMAIN: cross-host cookie domain rejected"))
-               (t
-                (let* ((jar0 (purge-expired-cookies (map-keys (cookiejar-entries jar))
-                               (cookiejar-entries jar) (cookiejar-count jar) now-ms))
-                       (tok (orig-key top-origin))
-                       (k (cat (str (len tok)) ":" tok "|" (str (len host)) ":" host "|"
-                               (str (len cpath)) ":" cpath "|" cname))
-                       (es (cookiejar-entries jar0))
-                       (existed? (has es k)))
-                  (if (fx= cma 0)
-                    ;; Max-Age <= 0 deletes cookie cleanly.
-                    (if existed?
-                      (res/Ok (make-cookiejar (del es k) (fx- (cookiejar-count jar0) 1)))
-                      (res/Ok jar0))
-                    (let ((orig-cnt (count-origin-cookies (map-keys es) es tok 0))
-                          (exp-ms (if (fx> cma 0) (fx+ now-ms (fx* cma 1000)) 0)))
-                      (cond
-                        ((and (not existed?) (fx>= orig-cnt 64))
-                         (res/Err "ERR_LIMIT: per-origin cookie quota (64) exceeded"))
-                        ((and (not existed?) (fx>= (cookiejar-count jar0) 512))
-                         (res/Err "ERR_LIMIT: total CookieJar capacity (512) exceeded"))
-                        (t
-                         (let ((ce (make-cookieentry tok host cpath cname cval csec cho css exp-ms)))
-                           (res/Ok (make-cookiejar (put es k ce)
-                                     (if existed? (cookiejar-count jar0) (fx+ (cookiejar-count jar0) 1))))))))))))))))))
+           (let* ((cname (sub set-cookie-hdr nv-s (trim-r set-cookie-hdr eqp)))
+                  (cval-s (skip-ws set-cookie-hdr (fx+ eqp 1) nv-e))
+                  (cval (if (fx>= cval-s nv-e) "" (sub set-cookie-hdr cval-s nv-e))))
+             (bind ((raw-cpath str) (cdom str) (csec bool) (cho bool) (css str) (cma i64)
+                    (has-path bool) (has-dom bool))
+               (if (fx< semi0 0)
+                 (values "/" "" nil nil "strict" -2 nil nil)
+                 (scan-cookie-attrs set-cookie-hdr (fx+ semi0 1) hlen "/" "" nil nil "strict" -2 nil nil))
+               (let* ((cpath (if (or (fx= (len raw-cpath) 0) (not (fx= (byte raw-cpath 0) 47))) "/" raw-cpath))
+                      (is-https (fx= (u/safeurl-scheme-id req-url) (vs/SCHEME-HTTPS)))
+                      (is-host-pfx (and (fx>= (len cname) 7) (equal (sub cname 0 7) "__Host-")))
+                      (is-sec-pfx (and (fx>= (len cname) 9) (equal (sub cname 0 9) "__Secure-")))
+                      (host (u/safeurl-host req-url)))
+                 (cond
+                   ((fx= (len cname) 0) (res/Err "ERR_COOKIE_SYNTAX: empty cookie name"))
+                   ((and csec (not is-https)) (res/Err "ERR_COOKIE_SECURE: Secure cookie refused on non-HTTPS"))
+                   ((and is-sec-pfx (or (not csec) (not is-https)))
+                    (res/Err "ERR_COOKIE_PREFIX: __Secure- requires HTTPS and Secure"))
+                   ((and is-host-pfx (or (not csec) (not is-https) (not has-path) (not (equal raw-cpath "/")) has-dom))
+                    (res/Err "ERR_COOKIE_PREFIX: __Host- requires HTTPS, Secure, Path=/, and no Domain"))
+                   ((and (fx> (len cdom) 0) (not (equal (bytes-ascii-downcase cdom) host)))
+                    (res/Err "ERR_COOKIE_DOMAIN: cross-host cookie domain rejected"))
+                   (t
+                    (let* ((jar0 (purge-expired-cookies (map-keys (cookiejar-entries jar))
+                                   (cookiejar-entries jar) (cookiejar-count jar) now-ms))
+                           (tok (orig-key top-origin))
+                           (k (cat (str (len tok)) ":" tok "|" (str (len host)) ":" host "|"
+                                   (str (len cpath)) ":" cpath "|" cname))
+                           (es (cookiejar-entries jar0))
+                           (existed? (has es k))
+                           (exp-ms (if (fx> cma 0) (sat-add-ms now-ms (fx* cma 1000)) 0)))
+                      (if (or (fx= cma 0) (and (fx> cma 0) (fx<= exp-ms 0)))
+                        ;; Max-Age <= 0 or pre-epoch expiry deletes cookie cleanly (never stores a finite cookie as immortal session).
+                        (if existed?
+                          (res/Ok (make-cookiejar (del es k) (fx- (cookiejar-count jar0) 1)))
+                          (res/Ok jar0))
+                        (let ((orig-cnt (count-origin-cookies (map-keys es) es tok 0)))
+                          (cond
+                            ((and (not existed?) (fx>= orig-cnt 64))
+                             (res/Err "ERR_LIMIT: per-origin cookie quota (64) exceeded"))
+                            ((and (not existed?) (fx>= (cookiejar-count jar0) 512))
+                             (res/Err "ERR_LIMIT: total CookieJar capacity (512) exceeded"))
+                            (t
+                             (let ((ce (make-cookieentry tok host cpath cname cval csec cho css exp-ms)))
+                               (res/Ok (make-cookiejar (put es k ce)
+                                         (if existed? (cookiejar-count jar0) (fx+ (cookiejar-count jar0) 1))))))))))))))))))))
 
   ;; Convenience wrapper using now-ms=0 (session cookies or explicit Max-Age relative to 0).
   (def cookie-jar-set-header ((jar CookieJar) (top-origin u/Origin) (req-url u/SafeUrl)
@@ -539,20 +703,39 @@
            (or (fx= tsid (vs/SCHEME-HTTPS)) (fx= tsid (vs/SCHEME-HTTP))))))
 
   ;; Pure site-partitioned connection pool key: `(top-origin, proto, host, port)`.
-  ;; Fails closed (returns nil) on opaque top origins, unsupported schemes, invalid ports, or NUL/CRLF bytes
-  ;; so cross-site tabs NEVER coalesce TCP/H2/QUIC sockets or share TLS session tickets!
+  ;; Fails closed (returns nil) on opaque top origins, unsupported schemes, invalid ports, or control bytes
+  ;; in origin or host so cross-site tabs NEVER coalesce TCP/H2/QUIC sockets or share TLS session tickets!
   (def pool-partition-key ((top-origin u/Origin) (proto str) (host str) (port i64)) -> (? str)
-    (let ((ok-proto (or (equal proto "http") (equal proto "https")
-                        (equal proto "h2c") (equal proto "h2") (equal proto "h3"))))
+    (let ((ok-proto (or (equal proto "h2") (equal proto "https")
+                        (equal proto "http") (equal proto "h2c") (equal proto "h3"))))
       (if (or (u/origin-opaque top-origin)
               (not ok-proto)
               (fx= (len host) 0)
               (fx<= port 0) (fx> port 65535)
-              (>= (bytes-find-byte host 0 0) 0)
-              (>= (bytes-find-byte host 0 13) 0)
-              (>= (bytes-find-byte host 0 10) 0))
+              (has-ctl-bytes? host 0 (len host)))
         nil
-        (cat (u/origin-to-str top-origin) "\x00" proto "\x00" host ":" (str port)))))
+        (let* ((sc (u/origin-scheme top-origin))
+               (oh (u/origin-host top-origin))
+               (is-https (equal sc "https"))
+               (is-http (and (not is-https) (equal sc "http"))))
+          (if (or (and (not is-https) (not is-http) (has-ctl-bytes? sc 0 (len sc)))
+                  (has-ctl-bytes? oh 0 (len oh)))
+            nil
+            (let* ((op (u/origin-port top-origin))
+                   (def-p
+                     (cond
+                       (is-https 443)
+                       (is-http 80)
+                       (t 0)))
+                   (nul (bytes-byte 0)))
+              (if (or (fx= op 0) (fx= op def-p))
+                (cat sc "://" oh nul proto nul host ":" (str port))
+                (cat sc "://" oh ":" (str op) nul proto nul host ":" (str port)))))))))
+
+  ;; SitePool partition key `(top-origin, host)` joined by a NUL byte, which no serialized origin or parsed host
+  ;; contains, so two partitions never share an HttpPool (a "\x00" literal is the text "x00", which hosts can hold).
+  (def site-pool-key ((top-origin u/Origin) (host str)) -> str
+    (cat (u/origin-to-str top-origin) (bytes-byte 0) host))
 
   ;; True iff two top-level origins MUST use strictly disjoint connection pools (always true if either is opaque!).
   (def pool-partitions-disjoint? ((top-a u/Origin) (top-b u/Origin)) -> bool

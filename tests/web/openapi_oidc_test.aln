@@ -631,7 +631,10 @@
     (and
       (chk "ts-interface" (has-p ts "export interface Pet {\n  /** Id */\n  id: number;\n  name: string;\n  tags?: Array<string>;\n  owner?: Owner;\n}"))
       (chk "ts-method" (has-p ts "async getPet(params: { \"id\": string; \"verbose\"?: boolean }): Promise<Pet> {"))
-      (chk "ts-path-encode" (has-p ts "\"/pets/\" + encodeURIComponent(String(params[\"id\"]))"))
+      (chk "ts-path-encode" (and (has-p ts "\"/pets/\" + this.encodePathParam(params[\"id\"])")
+                                 (has-p ts "if (s === \".\" || s === \"..\") {")
+                                 (has-p ts "throw new Error(\"Invalid path parameter segment\");")
+                                 (has-p ts "throw new Error(\"Invalid dot segment in request path\");")))
       (chk "ts-body" (has-p ts "async createPet(body: Pet): Promise<Pet> {"))
       (chk "ts-rpc-method" (has-p ts "async Accounts_get_account(body: Owner): Promise<Pet> {"))
       (chk "ts-bearer" (has-p ts "headers[\"authorization\"] = \"Bearer \" + this.opts.token;"))
@@ -659,7 +662,8 @@
       (chk "aln-struct" (has-p al "(struct Pet\n    (id i64)\n    (name str)\n    (tags (list str))\n    (owner (? Owner)))"))
       (chk "aln-exports-accessors" (has-p al "Pet make-pet pet-id pet-name pet-tags pet-owner"))
       (chk "aln-request-fn" (has-p al "(def get-pet-request ((c ApiClient) (p-id str) (p-verbose (? str))) -> ApiRequest"))
-      (chk "aln-path-enc" (has-p al "(cat (apiclient-base-url c) \"/pets/\" (api--enc p-id))"))
+      (chk "aln-path-enc" (and (has-p al "(cat (apiclient-base-url c) \"/pets/\" (api--path-seg p-id))")
+                               (has-p al "(if (or (equal s \".\") (equal s \"..\"))")))
       (chk "aln-rpc-fn" (has-p al "(def accounts-get-account-request ((c ApiClient) (p-body str)) -> ApiRequest"))
       (chk "aln-parse-fn" (has-p al "(def get-pet-parse ((body str)) -> (res/Result str str)"))
       (chk "aln-evil-no-code-line" (and (not (has-p eal "\n(def evil")) (not (has-p eal "\n  (def evil"))))
@@ -880,7 +884,7 @@
     (and
       (chk "rev-m4-validate-ok" (ok-p (oa/openapi-validate s4)))
       (chk "rev-m4-ts-type" (has-p ts "params: { \"id\": string; \"id_query\"?: number; \"id_header\"?: boolean; \"id_query_query\"?: string }"))
-      (chk "rev-m4-ts-path" (has-p ts "\"/items/\" + encodeURIComponent(String(params[\"id\"]))"))
+      (chk "rev-m4-ts-path" (has-p ts "\"/items/\" + this.encodePathParam(params[\"id\"])"))
       (chk "rev-m4-ts-query" (has-p ts "query.set(\"id\", String(params[\"id_query\"]));"))
       (chk "rev-m4-ts-header" (has-p ts "headers[\"id\"] = String(params[\"id_header\"]);"))
       (chk "rev-m4-ts-literal" (has-p ts "query.set(\"id_query\", String(params[\"id_query_query\"]));"))
@@ -889,7 +893,45 @@
       (chk "rev-m5-no-shadow" (and (not (has-p al "(def getpet-request ")) (not (has-p al "(def getpet-parse "))))
       (chk "rev-m5-renamed" (and (has-p al "(def getpet_2-request ((c ApiClient)) -> ApiRequest")
                                  (has-p al "getpet_2-request getpet_2-parse")))
-      (chk "rev-m5-second-unique" (has-p al "(def getpet_3-request ((c ApiClient)) -> ApiRequest")))))
+      (chk "rev-m5-second-unique" (has-p al "(def getpet_3-request ((c ApiClient)) -> ApiRequest"))
+      (test-review-openapi-aln-collisions))))
+
+;; A-L2: generated Alien client disambiguates intra-struct getter/with-setter collisions and cross-struct make-* collisions.
+(def- test-review-openapi-aln-collisions () -> bool
+  (let* ((s1 (mini-spec "https://api.example.com"
+               (list (oa/make-oaschema "Bag" "" (list (oa/make-oafield "with_x" (oa/OaString) nil t "")
+                                                      (oa/make-oafield "x_f" (oa/OaString) nil t "")))
+                     (oa/make-oaschema "BagRev" "" (list (oa/make-oafield "x_f" (oa/OaString) nil t "")
+                                                         (oa/make-oafield "with_x" (oa/OaString) nil t "")))
+                     (oa/make-oaschema "Make" "" (list (oa/make-oafield "x" (oa/OaString) nil t "")))
+                     (oa/make-oaschema "X" "" (list (oa/make-oafield "v" (oa/OaString) nil t ""))))
+               (list (get-route "/ok" "ok" nil))))
+         (a1 (oa/openapi-aln-client s1))
+         (s2 (mini-spec "https://api.example.com"
+               (list (oa/make-oaschema "Y" "" (list (oa/make-oafield "v" (oa/OaString) nil t "")))
+                     (oa/make-oaschema "Make" "" (list (oa/make-oafield "y" (oa/OaString) nil t ""))))
+               (list (get-route "/ok" "ok" nil))))
+         (a2 (oa/openapi-aln-client s2))
+         (s3 (mini-spec "https://api.example.com"
+               (list (oa/make-oaschema "Make" "" (list (oa/make-oafield "make" (oa/OaString) nil t ""))))
+               (list (get-route "/ok" "ok" nil))))
+         (a3 (oa/openapi-aln-client s3))
+         (s4 (mini-spec "https://api.example.com"
+               (list (oa/make-oaschema "Make" "" (list (oa/make-oafield "apiclient" (oa/OaString) nil t ""))))
+               (list (get-route "/ok" "ok" nil))))
+         (a4 (oa/openapi-aln-client s4)))
+    (and
+      (chk "a-l2-with-x-vs-x-f"
+        (and (has-p a1 "Bag make-bag bag-with-x-f bag-x-f_2")
+             (not (has-p a1 "bag-x-f "))
+             (has-p a1 "(with-x-f str)") (has-p a1 "(x-f_2 str)")))
+      (chk "a-l2-x-f-vs-with-x"
+        (and (has-p a1 "BagRev make-bagrev bagrev-x-f bagrev-with-x-f_2")
+             (has-p a1 "(x-f str)") (has-p a1 "(with-x-f_2 str)")))
+      (chk "a-l2-make-x-then-X" (and (has-p a1 "(struct Make") (has-p a1 "make-x") (has-p a1 "(struct X_2") (has-p a1 "make-x_2")))
+      (chk "a-l2-Y-then-make-y" (and (has-p a2 "(struct Y") (has-p a2 "make-y") (has-p a2 "(struct Make_2") (has-p a2 "make_2-y")))
+      (chk "a-l2-make-self-field" (and (has-p a3 "(struct Make_2") (has-p a3 "make-make_2") (has-p a3 "make_2-make")))
+      (chk "a-l2-make-apiclient-prelude" (and (has-p a4 "(struct Make_2") (has-p a4 "make_2-apiclient"))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 10. ID Token: live JWKS verification (real ES256 / EdDSA keys, OIDC Core 3.1.3.7 + 10.1)

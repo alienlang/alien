@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 116 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 117 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -301,7 +301,17 @@ export function xaBeA64EmitRet(bid: unknown, args: unknown, airFn: unknown, ctx:
   );
   const ng = xaListLen(gprItems);
   const noTcP = ((al_len(ctx) > 14n) ? al_at(ctx, 14n) : null);
-  const epiInfo = (((fpItems === null) && (ng <= 1n) && (al_len(ctx) > 12n)) ? al_at(ctx, 12n) : null);
+  const rawMvP = xaAirIntFnRawMvP(airFn);
+  const _rmvChk = (
+    (al_truthy(rawMvP) && ((ng > 8n) || (al_wrap((ng + xaListLen(fpItems))) > 8n)))
+      ? (() => { throw new Error(("A64 raw-mv ret overflow: ng=" + al_str(ng))); })()
+      : null
+  );
+  const epiInfo = (
+    ((!al_truthy(rawMvP)) && (fpItems === null) && (ng <= 1n) && (al_len(ctx) > 12n))
+      ? al_at(ctx, 12n)
+      : null
+  );
   if ((ng === 0n)) {
     const s0 = xaBeA64Emit([sym("movz"), 0n, 7n, 0n], stFp);
     if (((!(epiInfo === null)) && (!(bid === nth(0n, epiInfo))) && (nth(2n, epiInfo)).has(bid))) {
@@ -312,7 +322,7 @@ export function xaBeA64EmitRet(bid: unknown, args: unknown, airFn: unknown, ctx:
           ? xaBeA64Emit([sym("lbl"), nth(1n, epiInfo)], s0)
           : s0
       );
-      const s2 = (al_truthy(noTcP) ? s1 : xaBeA64Emit([sym("str-x"), 31n, 28n, 224n], s1));
+      const s2 = ((al_truthy(noTcP) || al_truthy(rawMvP)) ? s1 : xaBeA64Emit([sym("str-x"), 31n, 28n, 224n], s1));
       const __th_1 = s2;
       const __th_2 = xaBeA64EmitProfExit(fr, __th_1);
       const __th_3 = xaBeA64EmitEpilogue(fr, __th_2);
@@ -331,14 +341,18 @@ export function xaBeA64EmitRet(bid: unknown, args: unknown, airFn: unknown, ctx:
           ? xaBeA64Emit([sym("lbl"), nth(1n, epiInfo)], s0)
           : s0
       );
-      const s2 = (al_truthy(noTcP) ? s1 : xaBeA64Emit([sym("str-x"), 31n, 28n, 224n], s1));
+      const s2 = ((al_truthy(noTcP) || al_truthy(rawMvP)) ? s1 : xaBeA64Emit([sym("str-x"), 31n, 28n, 224n], s1));
       const __th_1 = s2;
       const __th_2 = xaBeA64EmitProfExit(fr, __th_1);
       const __th_3 = xaBeA64EmitEpilogue(fr, __th_2);
       return xaBeA64Emit([sym("ret")], __th_3);
     }
   } else {
-    const st1 = xaBeA64StoreMvExtraTyped(gprItems, 0n, locMap, vmap, fr, dataMap, stFp);
+    const st1 = (
+      al_truthy(rawMvP)
+        ? stFp
+        : xaBeA64StoreMvExtraTyped(gprItems, 0n, locMap, vmap, fr, dataMap, stFp)
+    );
     const tret = ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"];
     const mvPairs = xaBeA64TypedRegPairs(gprItems, tret, null, vmap, locMap, null, null);
     const regPairs = head(mvPairs);
@@ -351,16 +365,20 @@ export function xaBeA64EmitRet(bid: unknown, args: unknown, airFn: unknown, ctx:
     );
     const st3 = xaBeA64LoadImmTypedArgs(immItems, locMap, vmap, fr, dataMap, st2);
     const framelessP = xaBeA64FrFramelessP(fr);
-    const st4 = (() => {
-      const __th_1 = st3;
-      const __th_2 = xaBeA64EmitImm64(16n, ng, __th_1);
-      const __th_3 = xaBeA64Emit([sym("str-x"), 16n, 28n, 216n], __th_2);
-      const __th_4 = xaBeA64Emit(
-        (al_truthy(framelessP) ? [sym("mov-rr"), 16n, 29n] : [sym("ldr-x"), 16n, 29n, 0n]),
-        __th_3
-      );
-      return xaBeA64Emit([sym("str-x"), 16n, 28n, 224n], __th_4);
-    })();
+    const st4 = (
+      (al_truthy(noTcP) || al_truthy(rawMvP))
+        ? st3
+        : (() => {
+          const __th_1 = st3;
+          const __th_2 = xaBeA64EmitImm64(16n, ng, __th_1);
+          const __th_3 = xaBeA64Emit([sym("str-x"), 16n, 28n, 216n], __th_2);
+          const __th_4 = xaBeA64Emit(
+            (al_truthy(framelessP) ? [sym("mov-rr"), 16n, 29n] : [sym("ldr-x"), 16n, 29n, 0n]),
+            __th_3
+          );
+          return xaBeA64Emit([sym("str-x"), 16n, 28n, 224n], __th_4);
+        })()
+    );
     const __th_1 = st4;
     const __th_2 = xaBeA64EmitProfExit(fr, __th_1);
     const __th_3 = xaBeA64EmitEpilogue(fr, __th_2);
@@ -1856,7 +1874,7 @@ export function xaBeA64TrapLabel(kind: unknown): unknown {
 }
 
 /**
- * Lower all AIR block terminators (`jump`, `br` via `cbz`/`cbnz`, `switch`, `ret`, `tailcall/*`,
+ * Lower all AIR block terminators (`jump`, `br` via `cbz`/`cbnz`, `switch`, `ret`, `tailcall/ *`,
  * `h.catch-ret` with arena unwind, `trap`, and `unreachable`).
  */
 export function xaBeA64LowerTerm(bid: unknown, term: unknown, nextBid: unknown, airFn: unknown, ctx: unknown, st: unknown): unknown {
@@ -1891,11 +1909,16 @@ export function xaBeA64LowerTerm(bid: unknown, term: unknown, nextBid: unknown, 
       const cname = xaAirVCalleeName(args);
       const flbl = xaBeA64FnLbl(cname, fnLblMap);
       const tg = xaBeA64RetguardCode(xaAirTermAttrs(term));
+      const lay = xaAirIntCallLayout(term, xaAirRaTargetA64());
+      const st0 = (
+        (lay === null)
+          ? xaBeA64EmitFixedArgsSetup(tail(args), null, valtbl, locMap, vmap, fr, dataMap, st)
+          : xaBeA64EmitAbiArgsSetup(lay, tail(args), null, valtbl, locMap, vmap, fr, dataMap, true, st)
+      );
       const st1 = (() => {
-        const __th_1 = st;
-        const __th_2 = xaBeA64EmitFixedArgsSetup(tail(args), null, valtbl, locMap, vmap, fr, dataMap, __th_1);
-        const __th_3 = xaBeA64EmitProfExit(fr, __th_2);
-        return xaBeA64EmitEpilogue(fr, __th_3);
+        const __th_1 = st0;
+        const __th_2 = xaBeA64EmitProfExit(fr, __th_1);
+        return xaBeA64EmitEpilogue(fr, __th_2);
       })();
       if ((tg === null)) {
         return xaBeA64Emit([sym("b"), flbl], st1);
@@ -2038,9 +2061,7 @@ function xaBeA64LowerTermG2(st: unknown, opstr: unknown, args: unknown, dataMap:
       const __th_2 = xaBeA64StageArgvLoop(targs, 0n, argc, fr, locMap, vmap, dataMap, __th_1);
       const __th_3 = xaBeA64EmitImm64(0n, argc, __th_2);
       const __th_4 = xaBeA64EmitArgvPtr(1n, argc, fr, __th_3);
-      const __th_5 = xaBeA64Emit([sym("bl"), "rt_b_error"], __th_4);
-      const __th_6 = xaBeA64ScrubStageSlots(argc, fr, __th_5);
-      return xaBeA64EmitMvFwdEpilogue(fr, __th_6);
+      return xaBeA64EmitTrapCall("rt_b_error", fr, __th_4);
     } else if ((al_equal(kind, "i64") && pairp(tail(args)))) {
       const __th_1 = st;
       const __th_2 = xaBeA64LoadOpGpr(nth(1n, args), 0n, locMap, vmap, fr, null, dataMap, __th_1);
@@ -2917,7 +2938,8 @@ export function xaBeA64EmitFusedMulAddsub(m: unknown, ctx: unknown, st: unknown)
  * (`xa-be-a64-try-rotate`), then the 2-instruction isel fusions of `xa-be-a64-lower-blk-insts-fuse`.
  */
 // local
-function xaBeA64LowerBlkInstsOp(insts: unknown, i: unknown, n: unknown, bstart: unknown, airFn: unknown, ctx: unknown, st: unknown, ins: unknown, op0: unknown, c0: unknown): unknown {
+function xaBeA64LowerBlkInstsOp(insts: unknown, i: unknown, n: unknown, bstart: unknown, airFn: unknown, ctx: unknown, st0: unknown, ins: unknown, op0: unknown, c0: unknown): unknown {
+  const st = xaBeA64EvMark(ctx, i, st0);
   const rot = (
     ((c0 === 108n) && (al_len(op0) > 2n) && (al_at(op0, 2n) === 115n))
       ? xaBeA64TryRotate(insts, i, n, airFn, ctx, st)
@@ -3186,7 +3208,7 @@ export function xaBeA64LowerBlksLoop(ord: unknown, airFn: unknown, ctx: unknown,
     const ivinfo = xaAirRaResIvinfo(al_at(ctx, 5n));
     const bsh = (xaAirRaIvinfoBlkSpans(ivinfo).get(bid) ?? null);
     const bstart = ((bsh === null) ? 0n : head(bsh));
-    const st0 = xaBeA64Emit([sym("lbl"), blbl], st);
+    const st0 = xaBeA64Emit([sym("lbl"), blbl], xaBeA64EvMark(ctx, al_wrap((-1n - bid)), st));
     const jmap = ((al_len(ctx) > 11n) ? al_at(ctx, 11n) : null);
     const jlbl = ((jmap === null) ? null : (jmap.get(bid) ?? null));
     const st0a = ((jlbl === null) ? st0 : xaBeA64Emit([sym("lbl"), jlbl], st0));
@@ -3219,7 +3241,7 @@ export function xaBeA64LowerBlksLoop(ord: unknown, airFn: unknown, ctx: unknown,
         : null
     );
     const emitN = (pairp(bfus) ? al_wrap((ni - 2n)) : (al_eq(bfus, sym("fuse")) ? al_wrap((ni - 1n)) : ni));
-    const st2 = xaBeA64LowerBlkInsts(insts, 0n, emitN, bstart, airFn, ctx, st1);
+    const st2 = xaBeA64EvMark(ctx, ni, xaBeA64LowerBlkInsts(insts, 0n, emitN, bstart, airFn, ctx, st1));
     const st3 = (pairp(bfus) ? (() => {
       const fk = head(bfus);
       const fm = tail(bfus);
@@ -3232,6 +3254,20 @@ export function xaBeA64LowerBlksLoop(ord: unknown, airFn: unknown, ctx: unknown,
       }
     })() : (al_eq(bfus, sym("fuse")) ? xaBeA64LowerFusedBr(bid, xaAirVInstAt(insts, al_wrap((ni - 1n))), term, nextBid, airFn, ctx, st2) : xaBeA64LowerTerm(bid, term, nextBid, airFn, ctx, st2)));
     return xaBeA64LowerBlksLoop(tail(ord), airFn, ctx, st3);
+  }
+}
+
+/**
+ * `st` with the evidence marker `(air-mark k)` on both code streams when `ctx` records AIR emission ranges for the
+ * dump evidence (slot 15): `k >= 0` opens instruction `k` of the current block (the terminator is `k = ninsts`),
+ * `k < 0` opens block `-1 - k`. xa-be-a64-ev-strip removes every marker before the post-emission passes.
+ */
+export function xaBeA64EvMark(ctx: unknown, k: unknown, st: unknown): unknown {
+  if (((al_len(ctx) > 15n) && (!(al_at(ctx, 15n) === null)))) {
+    const m = [sym("air-mark"), k];
+    return cons(cons(m, head(st)), cons(cons(m, head(tail(st))), tail(tail(st))));
+  } else {
+    return st;
   }
 }
 
@@ -3455,6 +3491,8 @@ export function xaBeA64ChkOneInst(ins: unknown, idx: unknown, errs: unknown): un
       case sym("fmov-xs"):
       case sym("fcvt-ds"):
       case sym("fcvt-sd"):
+      case sym("fcvt-sh"):
+      case sym("fcvt-hs"):
       case sym("cnt-8b"):
       case sym("addv-8b"):
       case sym("ldar-x"):
@@ -3513,6 +3551,7 @@ export function xaBeA64ChkOneInst(ins: unknown, idx: unknown, errs: unknown): un
       case sym("umulh"):
       case sym("sdiv"):
       case sym("udiv"):
+      case sym("udiv32"):
       case sym("lslv"):
       case sym("lsrv"):
       case sym("asrv"):
@@ -3530,6 +3569,10 @@ export function xaBeA64ChkOneInst(ins: unknown, idx: unknown, errs: unknown): un
       case sym("crc32ch"):
       case sym("crc32cw"):
       case sym("crc32cx"):
+      case sym("v-sha1c"):
+      case sym("v-sha1p"):
+      case sym("v-sha1m"):
+      case sym("v-sha1su0"):
       case sym("v-sha256h"):
       case sym("v-sha256h2"):
       case sym("v-sha256su1"):
@@ -3975,6 +4018,9 @@ function xaBeA64ChkOneInstG2(ins: unknown, idx: unknown, errs: unknown, op: unkn
     case sym("mrs-tpidr"):
     case sym("mrs-cntvct"):
     case sym("dc-cvau"):
+    case sym("dc-cvac"):
+    case sym("dc-civac"):
+    case sym("dc-ivac"):
     case sym("ic-ivau"):
     case sym("mrs-ctr-el0"):
     {
@@ -3982,6 +4028,18 @@ function xaBeA64ChkOneInstG2(ins: unknown, idx: unknown, errs: unknown, op: unkn
         return errs;
       } else {
         return cons(("invalid single-reg operand at #" + al_str(idx)), errs);
+      }
+    }
+    case sym("mrs-sysreg"):
+    case sym("msr-sysreg"):
+    {
+      if ((al_truthy(xaBeA64ChkReg31P(nth(1n, ins))) &&
+        al_truthy(xaBeA64ChkFxP(nth(2n, ins))) &&
+        (nth(2n, ins) >= 0n) &&
+        (nth(2n, ins) <= 32767n))) {
+        return errs;
+      } else {
+        return cons(("invalid sysreg operand at #" + al_str(idx)), errs);
       }
     }
     case sym("ret"):
@@ -3994,14 +4052,18 @@ function xaBeA64ChkOneInstG2(ins: unknown, idx: unknown, errs: unknown, op: unkn
     case sym("dmb-ishld"):
     case sym("dmb-ish"):
     case sym("dsb-ish"):
+    case sym("dsb-ishst"):
     case sym("dsb-sy"):
     case sym("isb"):
+    case sym("wfi"):
     case sym("yield"):
     case sym("clrex"):
     {
       return errs;
     }
     case sym("svc"):
+    case sym("hvc"):
+    case sym("smc"):
     case sym("brk"):
     {
       if ((al_truthy(xaBeA64ChkFxP(nth(1n, ins))) && (nth(1n, ins) >= 0n) && (nth(1n, ins) <= 65535n))) {
@@ -4023,6 +4085,7 @@ function xaBeA64ChkOneInstG2(ins: unknown, idx: unknown, errs: unknown, op: unkn
     case sym("v-fmul"):
     case sym("v-fdiv"):
     case sym("v-fmla"):
+    case sym("v-fmls"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-orr"):
@@ -4039,14 +4102,35 @@ function xaBeA64ChkOneInstG2(ins: unknown, idx: unknown, errs: unknown, op: unkn
         return cons(("invalid NEON 3-reg operand at #" + al_str(idx)), errs);
       }
     }
+    case sym("v-smull-h8"):
+    case sym("v-smull2-h8"):
+    case sym("v-smull-s4"):
+    case sym("v-smull2-s4"):
+    case sym("v-addp-s4"):
+    {
+      if ((al_truthy(xaBeA64ChkReg31P(nth(1n, ins))) &&
+        al_truthy(xaBeA64ChkReg31P(nth(2n, ins))) &&
+        al_truthy(xaBeA64ChkReg31P(nth(3n, ins))))) {
+        return errs;
+      } else {
+        return cons(("invalid signed-dot 3-reg operand at #" + al_str(idx)), errs);
+      }
+    }
     case sym("v-mov"):
     case sym("v-fcvtl"):
     case sym("v-fcvtl2"):
+    case sym("v-fcvtl-h"):
+    case sym("v-fcvtl2-h"):
+    case sym("v-fcvtn-h"):
+    case sym("v-fcvtn2-h"):
     case sym("v-sxtl"):
     case sym("v-addp-d"):
     case sym("v-faddp-d"):
     case sym("v-rev32"):
+    case sym("v-sha1h"):
+    case sym("v-sha1su1"):
     case sym("v-sha256su0"):
+    case sym("v-saddlp-s4"):
     {
       if ((al_truthy(xaBeA64ChkReg31P(nth(1n, ins))) && al_truthy(xaBeA64ChkReg31P(nth(2n, ins))))) {
         return errs;
@@ -4166,6 +4250,10 @@ function xaBeA64ChkOneInstG2(ins: unknown, idx: unknown, errs: unknown, op: unkn
  */
 export function xaBeA64ChkVArrP(op: unknown, arr: unknown): unknown {
   switch (op) {
+    case sym("v-fmls"):
+    {
+      return (al_eq(arr, sym("s4")) || al_eq(arr, sym("d2")));
+    }
     case sym("v-fadd"):
     case sym("v-fsub"):
     case sym("v-fmul"):

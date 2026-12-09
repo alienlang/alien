@@ -268,6 +268,59 @@ ncclResult_t ncclBroadcast(const void *sendbuff, void *recvbuff, size_t count,
     return ncclSuccess;
 }
 
+ncclResult_t ncclGroupStart(void) {
+    mock_log("ncclGroupStart");
+    return ncclSuccess;
+}
+
+ncclResult_t ncclGroupEnd(void) {
+    mock_log("ncclGroupEnd");
+    return ncclSuccess;
+}
+
+ncclResult_t ncclSend(const void *sendbuff, size_t count, ncclDataType_t datatype,
+                      int peer, ncclComm_t comm, cudaStream_t stream) {
+    (void)stream;
+    MockComm *mc = (MockComm *)comm;
+    if (!mc || peer < 0 || peer >= mc->nranks) return ncclInvalidArgument;
+    size_t es = mock_dtype_size(datatype);
+    size_t nbytes = 0;
+    if (es == 0 || __builtin_mul_overflow(count, es, &nbytes)) return ncclInvalidArgument;
+    unsigned int first_byte = (sendbuff && nbytes > 0) ? (unsigned int)((const uint8_t *)sendbuff)[0] : 0u;
+    char buf[128];
+    snprintf(buf, sizeof(buf), "ncclSend count=%zu datatype=%d peer=%d first=%02x",
+             count, datatype, peer, first_byte);
+    mock_log(buf);
+    return ncclSuccess;
+}
+
+ncclResult_t ncclRecv(void *recvbuff, size_t count, ncclDataType_t datatype,
+                      int peer, ncclComm_t comm, cudaStream_t stream) {
+    (void)stream;
+    MockComm *mc = (MockComm *)comm;
+    if (!mc || peer < 0 || peer >= mc->nranks) return ncclInvalidArgument;
+    size_t es = mock_dtype_size(datatype);
+    size_t nbytes = 0;
+    if (es == 0 || __builtin_mul_overflow(count, es, &nbytes)) return ncclInvalidArgument;
+    if (recvbuff && nbytes > 0) memset(recvbuff, (int)(0xA0u + (unsigned int)(peer & 0x1f)), nbytes);
+    char buf[128];
+    snprintf(buf, sizeof(buf), "ncclRecv count=%zu datatype=%d peer=%d", count, datatype, peer);
+    mock_log(buf);
+    return ncclSuccess;
+}
+
+ncclResult_t ncclCommGetAsyncError(ncclComm_t comm, ncclResult_t *asyncError) {
+    (void)comm;
+    if (asyncError) *asyncError = ncclSuccess;
+    return ncclSuccess;
+}
+
+ncclResult_t ncclCommAbort(ncclComm_t comm) {
+    mock_log("ncclCommAbort");
+    free(comm);
+    return ncclSuccess;
+}
+
 ncclResult_t ncclCommDestroy(ncclComm_t comm) {
     mock_log("ncclCommDestroy");
     free(comm);

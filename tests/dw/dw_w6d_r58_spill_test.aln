@@ -4,6 +4,7 @@
 ;;; the 64 MiB string cap instead of returning DwErr). Default capabilities (dw.exec_spill also writes files);
 ;;; main returns its marker.
 (import result :as res)
+(import sh :as sh)
 (import dw.schema :as s)
 (import dw.format :as fmt)
 (import dw.exec_spill :as sp)
@@ -48,6 +49,33 @@
            ((res/Err (s/DwErrValueTooLarge _)) t)
            (_ nil)))))
 
+;; Write `n-chunks` identical skewed ALNSP1 frames (all key=42, val=1.0) into `fpath`.
+(def- write-skewed-stream ((tbl i64-vec) (fpath str) (n-chunks i64)) -> bool (!fs !try)
+  (match (sp/dw-spill-encode-kv tbl (i64-vec-make 100 42) (f64-vec-make 100 1.0))
+    ((res/Err _) nil)
+    ((res/Ok raw)
+     (let* ((frame (cat (bytes-u32 (len raw)) raw))
+            (all (bytes-concat (list frame frame frame frame))))
+       (and (fx= n-chunks 4)
+            (res/ok-p (res/from-try (xa-try (lambda () -> bool (bytes-write-file all fpath 420))))))))))
+
+;; Verify streaming spill enforces per-partition byte cap on skewed keys (returning DwErrValueTooLarge)
+;; and succeeds cleanly when the cap accommodates the partition.
+(def- stream-spill-skew-cap () -> bool (!io !fs !fs-ro !exec !try)
+  (let ((tbl (fmt/dw-crc32c-make-table)))
+    (sh/with-temp-dir "dw-spill-skew"
+      (lambda ((dir str)) -> bool
+        (let ((in-path (cat dir "/skew_in.alnsp1")))
+          (and (write-skewed-stream tbl in-path 4)
+               (match (sp/dw-spill-stream-hash-agg-file-capped in-path dir 4 2048)
+                 ((res/Err (s/DwErrValueTooLarge _)) t)
+                 (_ nil))
+               (match (sp/dw-spill-stream-hash-agg-file-capped in-path dir 4 16384)
+                 ((res/Ok pr) (and (fx= (car pr) 1) (f64= (cdr pr) 400.0)))
+                 (_ nil))))))))
+
 ;; Runs the group.
-(def main () -> str
-  (if (spill-counts) "DW_W6D_R58_SPILL_OK ALL_TESTS_PASSED" "FAIL dw w6d r58 spill-counts"))
+(def main () -> str (!io !fs !fs-ro !exec !try)
+  (if (and (spill-counts) (stream-spill-skew-cap))
+    "DW_W6D_R58_SPILL_OK ALL_TESTS_PASSED"
+    "FAIL dw w6d r58 spill-counts"))

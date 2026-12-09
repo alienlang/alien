@@ -1018,14 +1018,14 @@ export function xaTrmpRegImpl(info: unknown, trec: unknown, ctx: unknown): unkno
   if ((ivars === null)) {
     const ident = xaTrmpTupleIdent(targets);
     return xaAvlPut(
-      ("ab:" + (tlow + ("|" + ident))),
+      ("ab:" + xaTrK2(tlow, ident)),
       nth(6n, info),
       xaTrRegImplMethods(
         nth(2n, trec),
         tlow,
         ident,
         nth(7n, info),
-        xaAvlPut(("i:" + (tlow + ("|" + ident))), tydisp, ctx1)
+        xaAvlPut(("i:" + xaTrK2(tlow, ident)), tydisp, ctx1)
       )
     );
   } else {
@@ -1043,7 +1043,7 @@ export function xaTrmpRegPimpl(info: unknown, ctx: unknown): unknown {
   const p0 = head(pats);
   if (((tail(pats) === null) && al_eq(head(p0), sym("k")) && al_truthy(nth(7n, info)))) {
     return xaAvlPut(
-      ("p:" + (tlow + ("|" + nth(1n, p0)))),
+      ("p:" + xaTrK2(tlow, nth(1n, p0))),
       [nth(5n, info), tail(tail(p0)), head(nth(3n, info)), nth(4n, info), nth(6n, info)],
       ctx1
     );
@@ -1125,7 +1125,7 @@ export function xaTrmpCloseLoop(work: unknown, ctx: unknown, seen: unknown, acc:
 
 /** Key of one constraint: its trait and the structural keys of its arguments. */
 export function xaTrmpConKey(c: unknown): unknown {
-  return (head(c) + ("|" + formatSexp(xaTrmpKeys(tail(c), null))));
+  return xaTrK2(head(c), formatSexp(xaTrmpKeys(tail(c), null)));
 }
 
 /** The supertrait constraints one constraint's arguments induce through a trait's index maps. */
@@ -1189,7 +1189,7 @@ export function xaTrmpSuperOkP(slow: unknown, req: unknown, info: unknown, ctx: 
   if ((nth(5n, info) === null)) {
     return xaTrmpHasImplP(slow, req, ctx, 0n);
   } else if ((al_truthy(xaTrmpClosedTupleP(req)) &&
-    al_truthy(xaSbHasP(("i:" + (slow + ("|" + xaTrmpTupleIdent(req)))), ctx)))) {
+    al_truthy(xaSbHasP(("i:" + xaTrK2(slow, xaTrmpTupleIdent(req))), ctx)))) {
     return true;
   } else {
     const pm = xaTrmpMatchPimpl(req, xaTrmpPpOf(slow, ctx));
@@ -2053,7 +2053,7 @@ export function xaTrmpEntailedP1(tlow: unknown, tys: unknown, tps: unknown, ctx:
  */
 export function xaTrmpEntailUnary(tlow: unknown, ty: unknown, tps: unknown, ctx: unknown, d: unknown): unknown {
   const head_2 = ((pairp(ty) && al_truthy(xaProperListP(ty))) ? xaTrTyHead(ty) : null);
-  const pr = ((head_2 === null) ? null : xaAvlGet(("p:" + (tlow + ("|" + head_2))), ctx));
+  const pr = ((head_2 === null) ? null : xaAvlGet(("p:" + xaTrK2(tlow, head_2)), ctx));
   const pm = ((pr === null) ? xaTrmpMatchPimpl([ty], xaTrmpPpOf(tlow, ctx)) : null);
   if ((!(pr === null))) {
     return (
@@ -2247,7 +2247,7 @@ export function xaTrmpStubCall(mrec: unknown, ptys: unknown, rty: unknown, args:
  */
 export function xaTrmpRwConc(hn: unknown, args: unknown, tlow: unknown, tdisp: unknown, trec: unknown, tuple_2: unknown, rty: unknown, ctx: unknown, st: unknown): unknown {
   const ident = xaTrmpTupleIdent(tuple_2);
-  const im = ((ident === null) ? null : xaAvlGet(("im:" + (tlow + ("|" + (ident + ("|" + hn))))), ctx));
+  const im = ((ident === null) ? null : xaAvlGet(("im:" + xaTrK3(tlow, ident, hn)), ctx));
   const pm = (al_truthy(im) ? null : xaTrmpMatchPimpl(tuple_2, xaTrmpPpOf(tlow, ctx)));
   if ((!(im === null))) {
     return [cons(stringToSymbol(tail(im)), args), rty, st];
@@ -2295,7 +2295,7 @@ export function xaTrmpHasImplP(tlow: unknown, tys: unknown, ctx: unknown, d: unk
     return ((tail(tys) === null) ? xaTrHasImplP(tlow, head(tys), ctx, d) : null);
   } else if ((d > xaTrDepthCap())) {
     return null;
-  } else if (al_truthy(xaSbHasP(("i:" + (tlow + ("|" + xaTrmpTupleIdent(tys)))), ctx))) {
+  } else if (al_truthy(xaSbHasP(("i:" + xaTrK2(tlow, xaTrmpTupleIdent(tys))), ctx))) {
     return true;
   } else {
     const pm = xaTrmpMatchPimpl(tys, xaTrmpPpOf(tlow, ctx));
@@ -3495,14 +3495,14 @@ export function xaTrmpSeedImpl2(f: unknown, ctx: unknown): unknown {
   } else {
     const ident = xaTrmpTupleIdent(tys);
     return xaAvlPut(
-      ("ab:" + (tlow + ("|" + ident))),
+      ("ab:" + xaTrK2(tlow, ident)),
       binds,
       xaTrRegImplMethods(
         nth(2n, trec),
         tlow,
         ident,
         xaTrmpTupleComp(tys, null),
-        xaAvlPut(("i:" + (tlow + ("|" + ident))), tydisp, ctx1)
+        xaAvlPut(("i:" + xaTrK2(tlow, ident)), tydisp, ctx1)
       )
     );
   }
@@ -3591,7 +3591,7 @@ export function xaTrmpChkSeededDefaults(dl: unknown, seen: unknown, tdisp: unkno
     return true;
   } else if ((al_truthy(xaSbHasP(head(dl), seen)) ||
     al_truthy(xaTrxuTdefKnownP(tlow, head(dl), ctx)) ||
-    al_truthy(xaSbHasP(("tdn:" + (tlow + ("|" + xaTrBaseName(head(dl))))), ctx)))) {
+    al_truthy(xaSbHasP(("tdn:" + xaTrK2(tlow, xaTrBaseName(head(dl)))), ctx)))) {
     return xaTrmpChkSeededDefaults(tail(dl), seen, tdisp, tlow, ctx);
   } else {
     throw new Error(("Impl error: default method " + (head(dl) + (" of trait " + (tdisp + " is defined in another unit; define it in this impl")))));

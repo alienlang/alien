@@ -1,0 +1,355 @@
+;;; lib/ml/cuda_fuse_vec.aln -- Quad-vectorized fused elementwise kernels (CR12-W3)
+;;;
+;;; 100% pure (--caps none). cuda_fuse_lower.aln asks this module whether a fused elementwise group can run as
+;;; a "quad" kernel: every thread owns 1 or 4 groups of 4 adjacent elements; a contiguous (or 4-aligned
+;;; unit-stride) 16-bit leaf is read as one u64 word per quad and a 16-bit output written as one packed u64
+;;; word per quad (the DSL's widest global access), f32 leaves and outputs of mixed groups use scalar accesses
+;;; on the same layout (all-f32 groups keep the scalar kernel). All loads of a thread are issued before its
+;;; first store and any branch (the buffers may alias, so the PTX assembler could not hoist them). Broadcast
+;;; ('bc: scalar or last-dim stride 0) leaves load once per quad; other strided leaves load per lane ('ln).
+;;; Member arithmetic reuses bf16_fuse's per-op builders (SiLU / sigmoid select their exp2 operand instead
+;;; of branching, with the same rounding steps), so results are bit-identical to the paired-u32 and scalar
+;;; kernels. Quads require f32 / bf16 / f16 buffers, numel % 4 == 0 and a last dim % 4 == 0; device
+;;; allocations are 256-byte multiples, so a u64 word holding any in-bounds element is in bounds.
+;;; A100 40GB [65536, 384] bf16 kernel time into a reused output: silu(a + b) * c 147.7 -> 146.8 us,
+;;; silu(x + bias) + res 204.4 -> 117.7 us; in PLAN_RUN (fresh outputs) x + bias 99.3 -> 77.5 us.
+
+(module ml.cuda_fuse_vec
+  (import ml.tensor :as ten)
+  (import ml.bf16_fuse :as bf)
+  (export vec-quads vec-block vec-classify vec-class-code vec-nthreads vec-kernel-ast vec-member-expr)
+
+  ;; Quads (4-element groups) per thread. One quad already moves a 64-bit word per 16-bit operand and the A100
+  ;; [65536, 384] bf16 streams are bandwidth-bound at 1, 2 or 4 quads alike, while more quads per thread make the
+  ;; bounds-checked build of large groups spill; small groups that index a broadcast or strided leaf take 4 so the
+  ;; per-thread coordinate div / mod is amortized over 16 lanes (silu(x + bias) + res: 122 -> 119 us).
+  (def vec-quads ((n-leaves i64) (n-members i64) (n-stored i64) (coords bool)) -> i64
+    (if (and coords (fx<= n-leaves 3) (fx<= n-members 6) (fx= n-stored 0)) 4 1))
+
+  ;; Threads per block of a quad kernel.
+  (def vec-block () -> i64 256)
+
+  ;; True for the dtypes a quad kernel may read or write.
+  (def- vdt-p ((dt any)) -> bool
+    (or (eq dt 'f32) (bf/bf16-half-dt-p dt)))
+
+  ;; True when every dtype in dts is quad-capable.
+  (def- all-vdt-p ((dts (list any))) -> bool
+    (or (null dts) (and (vdt-p (car dts)) (all-vdt-p (cdr dts)))))
+
+  ;; Last element of a non-empty list.
+  (def- last-of ((xs (list any))) -> any
+    (if (null (cdr xs)) (car xs) (last-of (cdr xs))))
+
+  ;; True when some dtype in dts is bf16 / f16.
+  (def- any-half-p ((dts (list any))) -> bool
+    (and (not (null dts)) (or (bf/bf16-half-dt-p (car dts)) (any-half-p (cdr dts)))))
+
+  ;; Stored-output dtypes of (member-index . tensor) pairs.
+  (def- stored-dts ((sms (list any))) -> (list any)
+    (if (null sms) nil (cons (ten/tensor-dtype (cdr (car sms))) (stored-dts (cdr sms)))))
+
+  ;; True when the 'p strides other than a unit last stride are multiples of 4; vals = 'p strides then offset.
+  (def- strided-aligned-p ((codes (list sym)) (vals (list i64))) -> bool
+    (cond
+      ((null codes) (fx= (fxmod (car vals) 4) 0))
+      ((eq (car codes) 'z) (strided-aligned-p (cdr codes) vals))
+      ((null (cdr codes)) (and (fx= (car vals) 1) (fx= (fxmod (cadr vals) 4) 0)))
+      (t (and (fx= (fxmod (car vals) 4) 0) (strided-aligned-p (cdr codes) (cdr vals))))))
+
+  ;; Access class of one leaf: 'vq (one aligned 4-element vector per quad), 'bc (one value per quad) or
+  ;; 'ln (four independent strided loads).
+  (def- leaf-class ((m any) (vals (list i64))) -> sym
+    (cond
+      ((eq (car m) 'contig) 'vq)
+      ((eq (car m) 'scalar) 'bc)
+      ((eq (last-of (car (cdr m))) 'z) 'bc)
+      ((strided-aligned-p (car (cdr m)) vals) 'vq)
+      (t 'ln)))
+
+  ;; Classes of every leaf in order.
+  (def- leaf-classes ((modes (list any)) (vals (list any)) (acc (list sym))) -> (list sym)
+    (if (null modes) (reverse acc) (leaf-classes (cdr modes) (cdr vals) (cons (leaf-class (car modes) (car vals)) acc))))
+
+  ;; (quads-per-thread . per-leaf classes) when the group can run as a quad kernel (every dtype f32 / bf16 / f16 with
+  ;; at least one 16-bit buffer, numel and the innermost dim multiples of 4), else nil. All-f32 groups keep the
+  ;; one-element-per-thread kernel, whose scalar loads coalesce better (A100 DLRM bias + ReLU 15.8 vs 19.1 us).
+  (def vec-classify ((out-dt sym) (stored (list any)) (leaf-dts (list sym)) (leaf-modes (list any))
+                     (leaf-vals (list any)) (dims (list i64)) (numel i64) (n-members i64) (coords bool)) -> any
+    (let ((sdts (stored-dts stored)))
+      (if (and (fx>= numel 4) (fx= (fxmod numel 4) 0) (not (null dims)) (fx= (fxmod (last-of dims) 4) 0)
+               (vdt-p out-dt) (all-vdt-p sdts) (all-vdt-p leaf-dts)
+               (or (bf/bf16-any-half-out-p out-dt stored) (any-half-p leaf-dts)))
+        (cons (vec-quads (length leaf-dts) n-members (length stored) coords) (leaf-classes leaf-modes leaf-vals nil))
+        nil)))
+
+  ;; Signature code of a class (mixed into the fused kernel name).
+  (def vec-class-code ((c sym)) -> i64
+    (cond ((eq c 'vq) 1) ((eq c 'bc) 2) (t 3)))
+
+  ;; Threads launched for numel elements: whole blocks of nq quads per thread.
+  (def vec-nthreads ((numel i64) (nq i64)) -> i64
+    (let* ((quads (fx/ numel 4)) (per (fx* nq (vec-block))))
+      (fx* (fx/ (fx+ quads (fx- per 1)) per) (vec-block))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; AST helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; <pfx><n><sfx> symbol.
+  (def- kv ((pfx str) (n any) (sfx str)) -> sym
+    (sym (cat pfx (str n) sfx)))
+
+  ;; Lane suffix "_<j>_<i>" of quad j, lane i.
+  (def- lsfx ((j i64) (i i64)) -> str
+    (cat "_" (str j) "_" (str i)))
+
+  ;; Widens a u32 holding a 16-bit value in its low half to f32.
+  (def- widen ((dt sym) (bits any)) -> any
+    (if (eq dt 'bf16) (list 'bf16-u32-to-f32 bits) (list 'f16-u32-to-f32 bits)))
+
+  ;; Low 16 bits of u64 word w after shifting out lane i (constant).
+  (def- lane-bits ((w sym) (i i64)) -> any
+    (if (fx= i 0) (list 'cast 'u32 w) (list 'cast 'u32 (list 'shr w (list 'cast 'u64 (fx* 16 i))))))
+
+  ;; Loads element e (i64) of a 16-bit buffer viewed as u64 words and widens it to f32.
+  (def- half-elem ((dt sym) (l sym) (e any)) -> any
+    (widen dt (list 'cast 'u32 (list 'shr (list 'at l (list 'shr e 2))
+                                       (list 'cast 'u64 (list 'shl (list 'bit-and e 3) 4))))))
+
+  ;; Rounds an f32 expression to a u32 holding the 16-bit dt value.
+  (def- narrow ((dt sym) (e any)) -> any
+    (if (eq dt 'bf16) (list 'f32-to-bf16-u32 e) (list 'f32-to-f16-u32 e)))
+
+  ;; Packs four f32 expressions into one u64 word of four dt values (lane 0 lowest).
+  (def- pack4 ((dt sym) (a any) (b any) (c any) (d any)) -> any
+    (list 'bit-or
+          (list 'cast 'u64 (list 'bit-or (narrow dt a) (list 'shl (narrow dt b) '(cast u32 16))))
+          (list 'shl (list 'cast 'u64 (list 'bit-or (narrow dt c) (list 'shl (narrow dt d) '(cast u32 16))))
+                '(cast u64 32))))
+
+  ;; Slice storage type of a quad-kernel buffer: u64 words for 16-bit dtypes.
+  (def- store-ty ((dt sym)) -> sym
+    (if (bf/bf16-half-dt-p dt) 'u64 dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parameters (same order and launch tokens as cuda_fuse_lower's scalar kernel)
+  ;; ---------------------------------------------------------------------------
+
+  ;; (l<j> (slice ty global)) leaf params.
+  (def- leaf-params ((dts (list sym)) (j i64) (acc (list any))) -> (list any)
+    (if (null dts) (reverse acc)
+      (leaf-params (cdr dts) (fx+ j 1) (cons (list (kv "l" j "") (list 'slice (store-ty (car dts)) 'global)) acc))))
+
+  ;; (out<k> (slice ty global mut)) stored-output params.
+  (def- stored-params ((sms (list any)) (k i64) (acc (list any))) -> (list any)
+    (if (null sms) (reverse acc)
+      (stored-params (cdr sms) (fx+ k 1)
+                     (cons (list (kv "out" k "") (list 'slice (store-ty (ten/tensor-dtype (cdr (car sms)))) 'global 'mut)) acc))))
+
+  ;; (d<k> ity) params for coordinate dims kmin..rank-1 (dim 0 never needs its extent).
+  (def- dim-params ((rank i64) (kmin i64) (k i64) (ity sym) (acc (list any))) -> (list any)
+    (if (fx>= k rank) (reverse acc)
+      (dim-params rank kmin (fx+ k 1) ity (if (and (fx>= k kmin) (fx> k 0)) (cons (list (kv "d" k "") ity) acc) acc))))
+
+  ;; s<j>_<k> params for the 'p stride codes of leaf j.
+  (def- stride-params ((codes (list sym)) (j i64) (k i64) (ity sym) (acc (list any))) -> (list any)
+    (if (null codes) acc
+      (stride-params (cdr codes) j (fx+ k 1) ity
+                     (if (eq (car codes) 'p) (cons (list (sym (cat "s" (str j) "_" (str k))) ity) acc) acc))))
+
+  ;; Stride and offset params of strided / scalar leaves.
+  (def- val-params ((modes (list any)) (j i64) (ity sym) (acc (list any))) -> (list any)
+    (if (null modes) (reverse acc)
+      (let ((m (car modes)))
+        (val-params (cdr modes) (fx+ j 1) ity
+                    (cond
+                      ((eq (car m) 'scalar) (cons (list (kv "o" j "") ity) acc))
+                      ((eq (car m) 'strided) (cons (list (kv "o" j "") ity) (stride-params (car (cdr m)) j 0 ity acc)))
+                      (t acc))))))
+
+  ;; (k<q> wide-dt) constant params.
+  (def- const-params ((cs (list any)) (q i64) (acc (list any))) -> (list any)
+    (if (null cs) (reverse acc)
+      (const-params (cdr cs) (fx+ q 1) (cons (list (kv "k" q "") (bf/bf16-wide-dt (car (car cs)))) acc))))
+
+  ;; Complete parameter list.
+  (def- params ((out-dt sym) (stored (list any)) (leaf-dts (list sym)) (modes (list any))
+                (rank i64) (kmin i64) (ity sym) (consts (list any))) -> (list any)
+    (append (leaf-params leaf-dts 0 nil)
+            (cons (list 'out (list 'slice (store-ty out-dt) 'global 'mut))
+                  (append (stored-params stored 1 nil)
+                          (cons '(n i64)
+                                (append (if (fx>= kmin rank) nil (dim-params rank kmin 0 ity nil))
+                                        (append (val-params modes 0 ity nil) (const-params consts 0 nil))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Per-quad coordinates, leaf loads and members
+  ;; ---------------------------------------------------------------------------
+
+  ;; c<k>_<j> = q % d<k>, q' = q / d<k> from dim k down to kmin (c0 = q at dim 0).
+  (def- coord-chain ((k i64) (kmin i64) (ity sym) (q sym) (sfx str) (acc (list any))) -> (list any)
+    (let ((ck (kv "c" k sfx)) (dk (kv "d" k "")) (qn (kv "q" k sfx)))
+      (cond
+        ((fx= k 0) (reverse (cons (list ck ity q) acc)))
+        ((fx= k kmin) (reverse (cons (list ck ity (list '% q dk)) acc)))
+        (t (coord-chain (fx- k 1) kmin ity qn sfx (cons (list qn ity (list '/ q dk)) (cons (list ck ity (list '% q dk)) acc)))))))
+
+  ;; Coordinate bindings of quad j's first element e<j> (only when some leaf is strided).
+  (def- coord-binds ((rank i64) (kmin i64) (ity sym) (j i64)) -> (list any)
+    (if (fx>= kmin rank) nil
+      (let* ((sfx (cat "_" (str j))) (qt (kv "qt" j "")) (e (kv "e" j "")))
+        (cons (list qt ity (if (eq ity 'i32) (list 'cast 'i32 e) e)) (coord-chain (fx- rank 1) kmin ity qt sfx nil)))))
+
+  ;; o<j> + sum_k c<k>_<q> * s<j>_<k> over 'p codes.
+  (def- strided-index ((codes (list sym)) (j i64) (k i64) (sfx str) (acc any)) -> any
+    (if (null codes) acc
+      (strided-index (cdr codes) j (fx+ k 1) sfx
+                     (if (eq (car codes) 'p) (list '+ acc (list '* (kv "c" k sfx) (sym (cat "s" (str j) "_" (str k))))) acc))))
+
+  ;; i64 element index of lane 0 of quad q for leaf j (mode m).
+  (def- base-index ((m any) (j i64) (q i64) (ity sym)) -> any
+    (let ((e (cond
+               ((eq (car m) 'contig) (kv "e" q ""))
+               ((eq (car m) 'scalar) (kv "o" j ""))
+               (t (strided-index (car (cdr m)) j 0 (cat "_" (str q)) (kv "o" j ""))))))
+      (if (and (eq ity 'i32) (not (eq (car m) 'contig))) (list 'cast 'i64 e) e)))
+
+  ;; Symbol of the last-dim stride param of strided leaf j (rank dims).
+  (def- last-stride ((j i64) (rank i64)) -> sym
+    (sym (cat "s" (str j) "_" (str (fx- rank 1)))))
+
+  ;; Binds a<j>_<q>_<i> for lanes 0..3 of quad q of one leaf (prepending to acc in reverse order).
+  (def- leaf-quad ((dt sym) (m any) (cls sym) (j i64) (q i64) (rank i64) (ity sym) (acc (list any))) -> (list any)
+    (let* ((l (kv "l" j "")) (b (kv "b" j (cat "_" (str q)))) (w (kv "w" j (cat "_" (str q))))
+           (half (bf/bf16-half-dt-p dt)) (rty (bf/bf16-wide-dt dt))
+           (a0 (kv "a" j (lsfx q 0))) (a1 (kv "a" j (lsfx q 1))) (a2 (kv "a" j (lsfx q 2))) (a3 (kv "a" j (lsfx q 3)))
+           (acc0 (cons (list b 'i64 (base-index m j q ity)) acc)))
+      (cond
+        ((and half (eq cls 'vq))
+         (append (list (list a3 'f32 (widen dt (lane-bits w 3))) (list a2 'f32 (widen dt (lane-bits w 2)))
+                       (list a1 'f32 (widen dt (lane-bits w 1))) (list a0 'f32 (widen dt (lane-bits w 0)))
+                       (list w 'u64 (list 'at l (list 'shr b 2))))
+                 acc0))
+        ((eq cls 'bc)
+         (append (list (list a3 rty a0) (list a2 rty a0) (list a1 rty a0)
+                       (list a0 rty (if half (half-elem dt l b) (list 'at l b))))
+                 acc0))
+        (t (lane-loads dt l b (if (eq cls 'vq) nil (last-stride j rank)) ity j q 0 acc0)))))
+
+  ;; Prepends lane loads a<j>_<q>_<i> = buf[b + i * stride] (stride nil = 1) for lanes i..3.
+  (def- lane-loads ((dt sym) (l sym) (b sym) (st any) (ity sym) (j i64) (q i64) (i i64) (acc (list any))) -> (list any)
+    (if (fx>= i 4) acc
+      (let* ((off (cond ((fx= i 0) nil) ((null st) i) ((eq ity 'i32) (list '* i (list 'cast 'i64 st))) (t (list '* i st))))
+             (e (if (null off) b (list '+ b off))))
+        (lane-loads dt l b st ity j q (fx+ i 1)
+                    (cons (list (kv "a" j (lsfx q i)) (bf/bf16-wide-dt dt)
+                                (if (bf/bf16-half-dt-p dt) (half-elem dt l e) (list 'at l e)))
+                          acc)))))
+
+  ;; Leaf bindings of quad q for every leaf.
+  (def- leaf-binds ((dts (list sym)) (modes (list any)) (cls (list sym)) (j i64) (q i64) (rank i64) (ity sym)
+                    (acc (list any))) -> (list any)
+    (if (null dts) acc
+      (leaf-binds (cdr dts) (cdr modes) (cdr cls) (fx+ j 1) q rank ity
+                  (leaf-quad (car dts) (car modes) (car cls) j q rank ity acc))))
+
+  ;; Branch-free f32 sigmoid (silu when x-mul) of variable a, bit-identical to cuda_ops' two-branch form: both
+  ;; branches evaluate exp2-approx(s * log2 e) with s = -a (a >= 0) or a (otherwise, NaN included), then the same
+  ;; quotient, so selecting the operands instead of the code path keeps every rounding step. Only the selects
+  ;; remain conditional, which the assembler predicates instead of diverging around exp2 and div.rn per lane.
+  (def- sigmoid-sel ((a sym) (x-mul bool)) -> any
+    (let* ((ge (list '>= a 0.0))
+           (q (list 'let (list (list 'sg_e 'f32 (list 'exp2-approx (list '* (list 'if ge (list 'neg a) a) 1.4426950408889634))))
+                    (list '/ (list 'if ge 1.0 'sg_e) '(+ 1.0 sg_e)))))
+      (if x-mul (list '* a q) q)))
+
+  ;; Member expression for lane sfx: branch-free f32 silu / sigmoid, otherwise bf16_fuse's exact builder.
+  (def vec-member-expr ((m any) (sfx str)) -> any
+    (let* ((op (car m)) (dt (car (cdr m))) (c (car (car (cdr (cdr (cdr m)))))))
+      (if (and (or (eq op 'silu) (eq op 'sigmoid)) (eq (bf/bf16-wide-dt dt) 'f32) (not (eq (car c) 'k)))
+        (let ((e (sigmoid-sel (kv (if (eq (car c) 'm) "v" "a") (cdr c) sfx) (eq op 'silu))))
+          (if (bf/bf16-half-dt-p dt) (widen dt (narrow dt e)) e))
+        (bf/bf16-member-expr-lane m sfx))))
+
+  ;; Member bindings v<m>_<q>_<i> of one lane (prepending to acc in reverse order).
+  (def- member-binds ((ms (list any)) (mi i64) (sfx str) (acc (list any))) -> (list any)
+    (if (null ms) acc
+      (member-binds (cdr ms) (fx+ mi 1) sfx
+                    (cons (list (kv "v" mi sfx) (bf/bf16-wide-dt (car (cdr (car ms)))) (vec-member-expr (car ms) sfx)) acc))))
+
+  ;; Store statements of one output buffer for quad q from member mi.
+  (def- out-puts ((o sym) (dt sym) (mi i64) (q i64)) -> (list any)
+    (let ((v0 (kv "v" mi (lsfx q 0))) (v1 (kv "v" mi (lsfx q 1))) (v2 (kv "v" mi (lsfx q 2))) (v3 (kv "v" mi (lsfx q 3)))
+          (e (kv "e" q "")))
+      (if (bf/bf16-half-dt-p dt)
+        (list (list 'put! o (kv "qd" q "") (pack4 dt v0 v1 v2 v3)))
+        (list (list 'put! o e v0) (list 'put! o (list '+ e 1) v1) (list 'put! o (list '+ e 2) v2) (list 'put! o (list '+ e 3) v3)))))
+
+  ;; Stores of the primary and every stored output for quad q.
+  (def- quad-puts ((out-dt sym) (last-i i64) (stored (list any)) (q i64)) -> (list any)
+    (append (out-puts 'out out-dt last-i q) (stored-puts stored 1 q nil)))
+
+  ;; Stores of stored extra outputs for quad q.
+  (def- stored-puts ((sms (list any)) (k i64) (q i64) (acc (list any))) -> (list any)
+    (if (null sms) acc
+      (stored-puts (cdr sms) (fx+ k 1) q
+                   (append acc (out-puts (kv "out" k "") (ten/tensor-dtype (cdr (car sms))) (car (car sms)) q)))))
+
+  ;; Coordinate and leaf-load bindings of quads [q, q1) (reversed accumulator). Every load of the thread
+  ;; precedes all member arithmetic: activations branch, and loads are never hoisted across a branch.
+  (def- load-binds ((g any) (q i64) (q1 i64) (acc (list any))) -> (list any)
+    (if (fx>= q q1) acc
+      (let* ((rank (at g 0)) (kmin (at g 1)) (ity (at g 2))
+             (a1 (append (reverse (coord-binds rank kmin ity q)) acc)))
+        (load-binds g (fx+ q 1) q1 (leaf-binds (at g 3) (at g 4) (at g 5) 0 q rank ity a1)))))
+
+  ;; Member bindings of the four lanes of quads [q, q1) (reversed accumulator).
+  (def- lane-binds ((ms (list any)) (q i64) (q1 i64) (acc (list any))) -> (list any)
+    (if (fx>= q q1) acc
+      (lane-binds ms (fx+ q 1) q1
+                  (member-binds ms 0 (lsfx q 3) (member-binds ms 0 (lsfx q 2) (member-binds ms 0 (lsfx q 1)
+                                                                                 (member-binds ms 0 (lsfx q 0) acc)))))))
+
+  ;; All bindings of quads [q, q1) in dependency order (reversed accumulator).
+  (def- quad-binds ((g any) (q i64) (q1 i64) (acc (list any))) -> (list any)
+    (lane-binds (at g 6) q q1 (load-binds g q q1 acc)))
+
+  ;; Index bindings qd<q> (quad index) and e<q> (element index) of every quad of this thread.
+  (def- index-binds ((q i64) (nq i64) (acc (list any))) -> (list any)
+    (if (fx>= q nq) (reverse acc)
+      (index-binds (fx+ q 1) nq
+                   (cons (list (kv "e" q "") 'i64 (list 'shl (kv "qd" q "") 2))
+                         (cons (list (kv "qd" q "") 'i64 (list '+ 'qbase (fx* q (vec-block)))) acc)))))
+
+  ;; Guarded per-quad tail: quad q runs when in range, then the next quad (indices increase with q).
+  (def- tail-stmt ((g any) (q i64) (nq i64)) -> any
+    (let* ((binds (reverse (quad-binds g q (fx+ q 1) nil)))
+           (puts (quad-puts (at g 7) (at g 8) (at g 9) q))
+           (body (append puts (if (fx>= (fx+ q 1) nq) nil (list (tail-stmt g (fx+ q 1) nq))))))
+      (list 'if (list '< (kv "qd" q "") 'nquads) (cons 'let* (cons binds body)))))
+
+  ;; Complete quad (def-kernel ...) AST: all loads of every full thread precede its stores.
+  (def vec-kernel-ast ((name str) (nq i64) (out-dt sym) (ity sym) (rank i64) (kmin i64) (leaf-dts (list sym))
+                       (leaf-modes (list any)) (classes (list sym)) (stored (list any)) (consts (list any))
+                       (members (list any))) -> any
+    (let* (
+           (g (list rank kmin ity leaf-dts leaf-modes classes members out-dt (fx- (length members) 1) stored))
+           (full-binds (reverse (quad-binds g 0 nq nil)))
+           (full-puts (concat-puts out-dt (fx- (length members) 1) stored 0 nq nil)))
+      (list 'def-kernel (sym name)
+            (params out-dt stored leaf-dts leaf-modes rank kmin ity consts)
+            (list ':block (list (vec-block) 1 1))
+            (cons 'let*
+                  (cons (append (list '(nquads i64 (shr n 2))
+                                      (list 'qbase 'i64 (list '+ (list '* '(cast i64 (bid-x)) (fx* nq (vec-block)))
+                                                              '(cast i64 (tid-x)))))
+                                (index-binds 0 nq nil))
+                        (list (list 'if (list '< (kv "qd" (fx- nq 1) "") 'nquads)
+                                    (cons 'let* (cons full-binds full-puts))
+                                    (tail-stmt g 0 nq))))))))
+
+  ;; Stores of quads [q, nq) in order.
+  (def- concat-puts ((out-dt sym) (last-i i64) (stored (list any)) (q i64) (nq i64) (acc (list any))) -> (list any)
+    (if (fx>= q nq) acc
+      (concat-puts out-dt last-i stored (fx+ q 1) nq (append acc (quad-puts out-dt last-i stored q))))))

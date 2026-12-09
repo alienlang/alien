@@ -1,12 +1,12 @@
-;;; tests/db/graph_test.aln -- End-to-end AlienGraph pure graph + 2-tier ACR Leader/Follower cluster tests
-;;; Run with: build/alien --acr --lib-dir lib --file tests/db/graph_test.aln --run main
+;;; tests/db/graph_test.aln -- End-to-end AlienGraph pure graph, inverse edges, 2-hop traversal and SQL render tests
+;;; Run with: build/alien --lib-dir lib --file tests/db/graph_test.aln --run main
 
 (import result :as res)
 (import testkit :as tk)
+(import db.types :as dbt)
 (import db.sql_render :as sr)
 (import db.graph :as gr)
 (import db.graph_sql :as gsql)
-(import db.graph_acr :as gacr)
 
 ;; Test assertion helper printing failure label on mismatch.
 (def- chk ((name str) (ok bool)) -> bool !io
@@ -43,7 +43,8 @@
          (hop2 (gr/graph-2hop-neighbors s10 1 'peer 10 10))
          ;; SQL renderer for AlienGraph DDL & edge_range
          (ddl-pg (gsql/graph-render-ddl (sr/DialectPostgres)))
-         (q-pg (gsql/graph-render-edge-range-sql (sr/DialectPostgres) 1 'peer 0 20)))
+         (q-pg (gsql/graph-render-edge-range-sql (sr/DialectPostgres) 1 'peer 0 20))
+         (q-neg (gsql/graph-render-edge-range-sql (sr/DialectSqlite) 1 'peer -5 -1)))
     (and (chk "graph-obj-get" (let ((o (gr/graph-obj-get s9 1))) (and (not (null o)) (equal (gr/graphobj-data o) "gateway"))))
          (chk "graph-count-no-double-on-overwrite" (= c1 2))
          (chk "graph-inverse-count" (and (= c2 2) (= c100 1)))
@@ -54,141 +55,13 @@
          (chk "graph-2hop-neighbors" (= hop2 1))
          (chk "graph-render-ddl-pg" (>= (string-find ddl-pg "idx_graph_range" 0) 0))
          (chk "graph-render-range-sql" (and (>= (string-find (sr/renderedsql-sql q-pg) "ORDER BY time DESC" 0) 0)
-                                            (= (len (sr/renderedsql-params q-pg)) 4))))))
+                                            (= (len (sr/renderedsql-params q-pg)) 4)))
+         (chk "graph-render-range-sql-clamps-neg"
+              (and (equal (nth 2 (sr/renderedsql-params q-neg)) (dbt/DbInt 0))
+                   (equal (nth 3 (sr/renderedsql-params q-neg)) (dbt/DbInt 0))
+                   (null (gr/graph-edge-range s9 1 'peer -5 -1)))))))
 
-;; Poll until cross-shard async inverse edge becomes visible on target shard (bounded wait).
-(def- wait-inv-count ((cl gacr/GraphCluster) (id i64) (atype sym) (expect i64) (tries i64)) -> bool !actors
-  (let ((c (gacr/graph-cluster-edge-count cl 1 id atype)))
-    (cond
-      ((= c expect) t)
-      ((fx<= tries 0) nil)
-      (t
-       (let ((_ (recv-match ((:after 10) nil))))
-         (wait-inv-count cl id atype expect (fx- tries 1)))))))
-
-;; 2. Test 2-tier ACR GraphCluster (4 leader shards + 2 follower read caches, push invalidation & cross-shard inverse).
-(def- test-graph-acr-cluster () -> bool (!io !actors)
-  (let* ((cl (gacr/graph-cluster-start 4 2 1024))
-         (_reg (gacr/graph-cluster-register-inverse cl 'peer 'peer))
-         ;; Write object id=1 via follower 0 -> RYW hit on follower 0!
-         (ok-add (gacr/graph-cluster-obj-add cl 0 1 'service "gateway-v1"))
-         (g0a (gacr/graph-cluster-obj-get cl 0 1))
-         (g0b (gacr/graph-cluster-obj-get cl 0 1))
-         ;; Read on follower 1 -> 1 miss (fetches from leader), then 1 hit!
-         (g1a (gacr/graph-cluster-obj-get cl 1 1))
-         (g1b (gacr/graph-cluster-obj-get cl 1 1))
-         (st0 (gacr/graph-cluster-follower-stats cl 0))
-         (st1 (gacr/graph-cluster-follower-stats cl 1))
-         ;; Cross-shard bidirectional edge (id1=1 on shard 1, id2=2 on shard 2)!
-         (_e1 (gacr/graph-cluster-edge-add cl 0 1 'peer 2 5000 "cross-shard"))
-         (c-fwd (gacr/graph-cluster-edge-count cl 0 1 'peer))
-         ;; Async inverse edge on shard 2 must arrive & reflect count == 1!
-         (ok-inv (wait-inv-count cl 2 'peer 1 50))
-         ;; Range query via follower 0
-         (rng (gacr/graph-cluster-edge-range cl 0 1 'peer 0 10))
-         (_st (gacr/graph-cluster-stop cl)))
-    (and (chk "graph-acr-obj-add" ok-add)
-         (chk "graph-acr-ryw-hits" (and (not (null g0a)) (not (null g0b)) (>= (car st0) 2)))
-         (chk "graph-acr-follower1-miss-then-hit" (and (not (null g1a)) (not (null g1b)) (= (car st1) 1) (= (cdr st1) 1)))
-         (chk "graph-acr-fwd-count" (= c-fwd 1))
-         (chk "graph-acr-cross-shard-async-inverse" ok-inv)
-         (chk "graph-acr-range" (and (= (len rng) 1) (= (gr/graphedge-id2 (car rng)) 2))))))
-
-;; 3. Test follower refill-version fencing (stale refill ver < inv-ver rejected) and GraphFFlushAll.
-(def- test-graph-refill-fence-and-flush () -> bool (!io !actors)
-  (let* ((cl (gacr/graph-cluster-start 4 2 256))
-         (_a (gacr/graph-cluster-obj-add cl 0 10 'service "v1"))
-         (_u (gacr/graph-cluster-obj-update cl 0 10 "v2"))
-         ;; Follower 1 receives invalidation at ver=5, then a stale refill at ver=2 carrying "stale-v1".
-         (_iv (gacr/graph-cluster-inject-inv-obj cl 1 10 5))
-         (_sr (gacr/graph-cluster-inject-refill-obj cl 1 10 (gr/make-graphobj 10 'service 2 "stale-v1") 2))
-         ;; Reading id=10 on follower 1 MUST miss stale cache and fetch authoritative "v2" from leader!
-         (st-before (gacr/graph-cluster-follower-stats cl 1))
-         (g1 (gacr/graph-cluster-obj-get cl 1 10))
-         (st-after (gacr/graph-cluster-follower-stats cl 1))
-         ;; Same refill fence for edge count cache: invalidate at ver=10, inject stale count=99 at ver=4.
-         (_ic (gacr/graph-cluster-inject-inv-edge cl 1 10 'peer 10))
-         (_sc (gacr/graph-cluster-inject-refill-count cl 1 10 'peer 99 4))
-         (c-real (gacr/graph-cluster-edge-count cl 1 10 'peer))
-         ;; Now populate follower 0 cache, verify hit, then flush all followers and verify miss!
-         (g0a (gacr/graph-cluster-obj-get cl 0 10))
-         (g0b (gacr/graph-cluster-obj-get cl 0 10))
-         (st0-pre (gacr/graph-cluster-follower-stats cl 0))
-         (fl-ok (gacr/graph-cluster-flush-all cl))
-         (g0c (gacr/graph-cluster-obj-get cl 0 10))
-         (st0-post (gacr/graph-cluster-follower-stats cl 0))
-         (_st (gacr/graph-cluster-stop cl)))
-    (and (chk "refill-fence-rejects-stale-obj"
-              (and (not (null g1)) (equal (gr/graphobj-data g1) "v2")
-                   (= (cdr st-after) (fx+ (cdr st-before) 1))))
-         (chk "refill-fence-rejects-stale-cnt" (= c-real 0))
-         (chk "flush-all-clears-cache"
-              (and fl-ok (not (null g0a)) (not (null g0b)) (not (null g0c))
-                   (= (cdr st0-post) (fx+ (cdr st0-pre) 1)))))))
-
-;; 4. Test canonical write-owner routing for cross-shard PEER <-> PEER and anti-entropy repair.
-(def- test-graph-canonical-and-anti-entropy () -> bool (!io !actors)
-  (let* ((cl (gacr/graph-cluster-start 4 2 256))
-         (_reg (gacr/graph-cluster-register-inverse cl 'peer 'peer))
-         ;; Simulate dropped async inverse messages across shards!
-         (_dr1 (gacr/graph-cluster-set-drop-inv cl t))
-         ;; Write (2, peer, 1) -> canonical owner is shard(min(1,2)) = shard 1!
-         ;; Because drop-inv is true, shard 1 has (1->2) but shard 2 dropped (2->1).
-         (ok1 (gacr/graph-cluster-edge-add cl 1 2 'peer 1 1000 "from-2"))
-         (c1-pre (gacr/graph-cluster-edge-count cl 0 1 'peer))
-         (c2-pre (gacr/graph-cluster-edge-count cl 1 2 'peer))
-         ;; Run deterministic anti-entropy sync -> must repair dropped (2->1) symmetrically!
-         (synced1 (gacr/graph-cluster-anti-entropy-sync cl))
-         (_fl1 (gacr/graph-cluster-flush-all cl))
-         (c1-post (gacr/graph-cluster-edge-count cl 0 1 'peer))
-         (c2-post (gacr/graph-cluster-edge-count cl 1 2 'peer))
-         ;; Now delete from the non-canonical side (2, peer, 1) while drop-inv is still true!
-         (ok2 (gacr/graph-cluster-edge-del cl 1 2 'peer 1))
-         ;; Canonical owner shard 1 has tombstone (count 0), shard 2 still stale (count 1).
-         (_fl2 (gacr/graph-cluster-flush-all cl))
-         (c1-del-pre (gacr/graph-cluster-edge-count cl 0 1 'peer))
-         (c2-del-pre (gacr/graph-cluster-edge-count cl 1 2 'peer))
-         ;; Anti-entropy sync propagates the tombstone (ver=2, tombstone=t) symmetrically!
-         (synced2 (gacr/graph-cluster-anti-entropy-sync cl))
-         (_fl3 (gacr/graph-cluster-flush-all cl))
-         (c1-del-post (gacr/graph-cluster-edge-count cl 0 1 'peer))
-         (c2-del-post (gacr/graph-cluster-edge-count cl 1 2 'peer))
-         ;; Re-enable normal async delivery and add (3, peer, 1) + (1, peer, 3) from both sides.
-         (_dr2 (gacr/graph-cluster-set-drop-inv cl nil))
-         (_a1 (gacr/graph-cluster-edge-add cl 0 3 'peer 1 2000 "side-3"))
-         (_a2 (gacr/graph-cluster-edge-add cl 1 1 'peer 3 3000 "side-1"))
-         (_sync3 (gacr/graph-cluster-anti-entropy-sync cl))
-         (_fl4 (gacr/graph-cluster-flush-all cl))
-         (r1 (gacr/graph-cluster-edge-range cl 0 1 'peer 0 10))
-         (r3 (gacr/graph-cluster-edge-range cl 1 3 'peer 0 10))
-         (_st (gacr/graph-cluster-stop cl)))
-    (and (chk "canon-add-routed-to-min" (and ok1 (= c1-pre 1) (= c2-pre 0)))
-         (chk "anti-entropy-repairs-add" (and (>= synced1 1) (= c1-post 1) (= c2-post 1)))
-         (chk "canon-del-routed-to-min" (and ok2 (= c1-del-pre 0) (= c2-del-pre 1)))
-         (chk "anti-entropy-repairs-tombstone" (and (>= synced2 1) (= c1-del-post 0) (= c2-del-post 0)))
-         (chk "cross-shard-self-inv-converges"
-              (and (= (len r1) 1) (= (len r3) 1)
-                   (= (gr/graphedge-time (car r1)) 3000)
-                   (= (gr/graphedge-time (car r3)) 3000))))))
-
-;; Regression test for late-reply mailbox isolation (R64): stale GraphCountReply in caller mailbox must never corrupt next call.
-(def- test-graph-stale-reply-isolation () -> bool (!io !actors)
-  (let* ((cl (gacr/graph-cluster-start 2 2 64))
-         (_a (gacr/graph-cluster-edge-add cl 0 10 'link 20 1000 "x"))
-         ;; Inject stale late replies matching both legacy ref 14 and ref 1 directly into caller's own mailbox.
-         (_s1 (send (self) (gacr/GraphCountReply 14 777 99)))
-         (_s2 (send (self) (gacr/GraphCountReply 1 777 99)))
-         (cnt (gacr/graph-cluster-edge-count cl 0 10 'link))
-         (_st (gacr/graph-cluster-stop cl)))
-    (chk "r64-graph-stale-count-isolated" (= cnt 1))))
-
-;; Run both pure AlienGraph and distributed 2-tier ACR AlienGraph test suites; any failure exits nonzero via tk/finish!.
-(def main () -> i64 (!io !actors)
-  (let* ((t1 (test-graph-pure))
-         (t2 (test-graph-acr-cluster))
-         (t3 (test-graph-refill-fence-and-flush))
-         (t4 (test-graph-canonical-and-anti-entropy))
-         (t5 (test-graph-stale-reply-isolation)))
-    (tk/finish! (and t1 t2 t3 t4 t5) "[PASS] AlienDB AlienGraph pure graph + 2-tier ACR leader/follower cache ALL PASSED"
-                "AlienDB AlienGraph suite had failures"))
-)
+;; Run the pure AlienGraph test suite; any failure exits nonzero via tk/finish!.
+(def main () -> i64 !io
+  (tk/finish! (test-graph-pure) "[PASS] AlienDB AlienGraph pure graph + SQL render ALL PASSED"
+              "AlienDB AlienGraph suite had failures"))

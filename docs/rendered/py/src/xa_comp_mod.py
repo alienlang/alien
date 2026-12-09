@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 196 fns, 0 structs | 15 effectful]
+# [Alien pure view (python) | 203 fns, 0 structs | 16 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -216,14 +216,19 @@ def xa_cli_strict_types_p():
     else:
         return None
 
-# Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), and slot 10 (`acr-preempt`).
+# Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), slot 10 (`acr-preempt`), and slot 11.
 def xa_cflags_with_tc(cflags, no_tc, strict_tc):
     pend = xa_nth_safe(7, cflags)
     mt = xa_nth_safe(9, cflags)
     acr = xa_nth_safe(10, cflags)
     if ((no_tc is None) and (strict_tc is None)):
         return cflags
-    elif (not (acr is None)):
+    else:
+        return xa_cflags_keep11(xa_cflags_tc_core(cflags, no_tc, strict_tc, pend, mt, acr), cflags)
+
+# Slots 0..10 of `cflags` with `no-tc`/`strict-tc` applied (xa-cflags-with-tc re-attaches slot 11 afterwards).
+def xa_cflags_tc_core(cflags, no_tc, strict_tc, pend, mt, acr):
+    if (not (acr is None)):
         return [
             xa_nth_safe(0, cflags),
             xa_nth_safe(1, cflags),
@@ -285,6 +290,15 @@ def xa_cflags_with_tc(cflags, no_tc, strict_tc):
             True
         ]
 
+# `ncf` with slot 11 (the `fp-contract=fast` key) of the original `cf` re-attached, padding with nil; `ncf` itself when
+# `cf` has no slot 11, so every rebuilder keeps the default flag list (and every object) byte-identical.
+def xa_cflags_keep11(ncf, cf):
+    k = xa_nth_safe(11, cf)
+    if (k is None):
+        return ncf
+    else:
+        return xa_xao_cflags_put11(ncf, 0, k, None)
+
 # Report whether static type checking is disabled on `mod` (`cflags` slot 6 = `no-tc`).
 def xa_cmod_no_typecheck_p(mod):
     return al_bool((not (xa_nth_safe(6, xa_cmod_cflags(mod)) is None)))
@@ -344,14 +358,43 @@ def xa_cmod_sdk_ver(mod):
     else:
         return 0
 
-# Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8 and slot 10 (`acr-preempt`).
+# Return `mt-opts` with slot 7 (`strict-c-abi`) set when `strict-p` is non-nil, preserving slots 0..6; else `mo` unchanged.
+def xa_mt_opts_with_strict_c_abi(mo, strict_p):
+    if (strict_p is None):
+        return mo
+    else:
+        return [
+            (xa_nth_safe(0, mo) if pairp(mo) else None),
+            (xa_nth_safe(1, mo) if pairp(mo) else None),
+            (xa_nth_safe(2, mo) if pairp(mo) else None),
+            (xa_nth_safe(3, mo) if pairp(mo) else ""),
+            (xa_nth_safe(4, mo) if pairp(mo) else 0),
+            (xa_nth_safe(5, mo) if pairp(mo) else 0),
+            (xa_nth_safe(6, mo) if pairp(mo) else None),
+            True
+        ]
+
+# Construct `mt-opts` with optional AArch64 LSE override and CLI `--strict-c-abi` flag attached.
+# !caps: (!io !try)
+def xa_mt_opts_mk_cli(tgt_desc, out_obj_p, lib_mode_p, lib_prefix, minos, sdk_ver, lse_mode):
+    return xa_mt_opts_with_strict_c_abi(xa_be_a64_mt_opts_with_lse(
+        xa_mt_opts_mk(tgt_desc, out_obj_p, lib_mode_p, lib_prefix, minos, sdk_ver),
+        lse_mode
+    ), xa_ffi_cli_strict_c_abi_p())
+
+# Return non-nil when `--strict-c-abi` is active on `mod` (`mt-opts` slot 7).
+def xa_cmod_strict_c_abi_p(mod):
+    mo = xa_cmod_mt_opts(mod)
+    return (pairp(mo) and al_bool((not (xa_nth_safe(7, mo) is None))))
+
+# Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8, slot 10 (`acr-preempt`) and slot 11.
 def xa_cflags_with_mt(cflags, mt_opts):
     if (mt_opts is None):
         return cflags
     else:
         acr = xa_nth_safe(10, cflags)
-        if (not (acr is None)):
-            return [
+        return xa_cflags_keep11((
+            [
                 xa_nth_safe(0, cflags),
                 xa_nth_safe(1, cflags),
                 xa_nth_safe(2, cflags),
@@ -364,8 +407,8 @@ def xa_cflags_with_mt(cflags, mt_opts):
                 mt_opts,
                 acr
             ]
-        else:
-            return [
+            if (not (acr is None))
+            else [
                 xa_nth_safe(0, cflags),
                 xa_nth_safe(1, cflags),
                 xa_nth_safe(2, cflags),
@@ -377,17 +420,18 @@ def xa_cflags_with_mt(cflags, mt_opts):
                 xa_nth_safe(8, cflags),
                 mt_opts
             ]
+        ), cflags)
 
 # Report whether ACR preemption is active on `mod` (`cflags` slot 10).
 def xa_cmod_acr_preempt_p(mod):
     return al_bool((not (xa_nth_safe(10, xa_cmod_cflags(mod)) is None)))
 
-# Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9.
+# Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9 and slot 11.
 def xa_cmod_with_acr_preempt(mod):
     cf = xa_cmod_cflags(mod)
     return xa_cmod_set_cflags(
         mod,
-        [
+        xa_cflags_keep11([
             xa_nth_safe(0, cf),
             xa_nth_safe(1, cf),
             xa_nth_safe(2, cf),
@@ -399,7 +443,7 @@ def xa_cmod_with_acr_preempt(mod):
             xa_nth_safe(8, cf),
             xa_nth_safe(9, cf),
             True
-        ]
+        ], cf)
     )
 
 # Compute and cache per-function return-value counts in `cflags` once when `--trace` is active.
@@ -410,7 +454,7 @@ def xa_trace_cache_retcounts(mod):
         cf = xa_cmod_cflags(mod)
         return xa_cmod_set_cflags(
             mod,
-            xa_cflags_with_tc([
+            xa_cflags_keep11(xa_cflags_with_tc([
                 nth(0, cf),
                 nth(1, cf),
                 nth(2, cf),
@@ -419,7 +463,7 @@ def xa_trace_cache_retcounts(mod):
                 xa_nth_safe(5, cf),
                 None,
                 xa_nth_safe(7, cf)
-            ], xa_nth_safe(6, cf), xa_nth_safe(8, cf))
+            ], xa_nth_safe(6, cf), xa_nth_safe(8, cf)), cf)
         )
 
 # Query the number of return value lanes a traced function can produce (1 for scalar, or inferred MV capacity).
@@ -1665,6 +1709,25 @@ def xa_par_add_event_defs(evts, tbl, acc):
         else:
             return xa_par_add_event_defs(tail(evts), tbl, acc)
 
+# Pack bytes `[lo, hi)` (`1 <= hi - lo <= 6`) of `s` little-endian into a fixnum code chunk (`len` in bits 56..63).
+# local
+def xa_par_pack_str_word(s, lo, hi, shift, acc):
+    if (lo >= hi):
+        return acc
+    else:
+        return xa_par_pack_str_word(s, al_wrap((lo + 1)), hi, al_wrap((shift + 8)), (acc | al_wrap((al_at(s, lo) << (shift & 63)))))
+
+# Split a raw byte-string chunk in reverse code accumulator `cacc` into 1..6 byte packed fixnum chunks for `i64-vec`.
+# local
+def xa_par_pack_str(s, pos, cacc, rev_idx, pk_fwd, rels_fwd):
+    if (pos <= 0):
+        return xa_par_pack_cacc(cacc, rev_idx, pk_fwd, rels_fwd)
+    else:
+        k = (6 if (pos >= 6) else pos)
+        lo = al_wrap((pos - k))
+        w = xa_par_pack_str_word(s, lo, pos, 0, al_wrap((k << 56)))
+        return xa_par_pack_str(s, lo, cacc, al_wrap((rev_idx + 1)), cons(w, pk_fwd), rels_fwd)
+
 # Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer.
 def xa_par_pack_cacc(cacc, rev_idx, pk_fwd, rels_fwd):
     if (cacc is None):
@@ -1673,6 +1736,8 @@ def xa_par_pack_cacc(cacc, rev_idx, pk_fwd, rels_fwd):
         el = head(cacc)
         if pairp(el):
             return xa_par_pack_cacc(tail(cacc), al_wrap((rev_idx + 1)), cons(0, pk_fwd), cons(cons(rev_idx, el), rels_fwd))
+        elif stringp(el):
+            return xa_par_pack_str(el, al_len(el), tail(cacc), rev_idx, pk_fwd, rels_fwd)
         else:
             return xa_par_pack_cacc(tail(cacc), al_wrap((rev_idx + 1)), cons(el, pk_fwd), rels_fwd)
 

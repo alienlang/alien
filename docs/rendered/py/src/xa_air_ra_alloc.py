@@ -1373,9 +1373,9 @@ def xa_air_ra_vid_rep(vregs, vid):
         return None
 
 # Maps entry-block parameter vregs to their incoming registers: GPR-class params take the target's integer
-# argument registers in order, FP/SIMD params the first 8 FP registers (the backends' entry ABI split).
-# A parameter whose representation is unknown stops the mapping (no guesses past it).
-def xa_air_ra_param_prefs(params, vregs, target, gidx, fidx, m):
+# argument registers in order, FP/SIMD params the FP registers the function's layout `lay` assigns (the backends'
+# entry ABI split). A parameter whose representation is unknown stops the mapping (no guesses past it).
+def xa_air_ra_param_prefs(params, vregs, target, lay, gidx, fidx, m):
     if (params is None):
         return m
     else:
@@ -1387,8 +1387,8 @@ def xa_air_ra_param_prefs(params, vregs, target, gidx, fidx, m):
             rk = xa_air_ra_rep_kind(rep)
             fp_p = (al_eq(rk, sym("fp")) or al_eq(rk, sym("simd")))
             args = xa_air_ra_tgt_args(target)
-            reg = ((nth(fidx, xa_air_ra_tgt_fp(target)) if (fidx < 8) else None) if al_truthy(fp_p) else (nth(gidx, args) if (gidx < xa_list_len(args)) else None))
-            return xa_air_ra_param_prefs(tail(params), vregs, target, (gidx if al_truthy(fp_p) else al_wrap((gidx + 1))), (al_wrap((fidx + 1)) if al_truthy(fp_p) else fidx), (m if (reg is None) else map_put(m, vid, reg)))
+            reg = ((nth(fidx, xa_air_ra_tgt_fp(target)) if al_truthy(xa_air_int_fp_arg_reg_p(lay, fidx)) else None) if al_truthy(fp_p) else (nth(gidx, args) if (gidx < xa_list_len(args)) else None))
+            return xa_air_ra_param_prefs(tail(params), vregs, target, lay, (gidx if al_truthy(fp_p) else al_wrap((gidx + 1))), (al_wrap((fidx + 1)) if al_truthy(fp_p) else fidx), (m if (reg is None) else map_put(m, vid, reg)))
 
 # Stores a soft register preference in slot 10 of the intervals in pref-m, copying only the list prefix
 # up to the last annotated interval (left counts the preferences still to place).
@@ -1407,7 +1407,11 @@ def xa_air_ra_add_prefs(ivs, pref_m, left, acc):
 def xa_air_ra_prefer_entry_params(ivs, mfn, target):
     blks = mfn[3]
     params = (blks[0][3] if (al_len(blks) > 0) else None)
-    pref_m = (None if (params is None) else xa_air_ra_param_prefs(params, mfn[2], target, 0, 0, {}))
+    pref_m = (
+        None
+        if (params is None)
+        else xa_air_ra_param_prefs(params, mfn[2], target, xa_air_int_fn_layout(mfn, target), 0, 0, {})
+    )
     if ((pref_m is None) or al_num_eq(al_len(pref_m), 0)):
         return ivs
     else:
@@ -2600,36 +2604,36 @@ def xa_air_ra_ranges_keep_across(ps, rs, acc):
 # Assigns one position's save slots: `val` entries take GC save slots gc-base.., other scalars raw save slots
 # raw-base..; returns `(pairs kv kr)` with pairs `((loc save-loc rk) ...)`. A SIMD entry fails closed (SIMD values
 # never stay in registers across a cold safepoint).
-def xa_air_ra_save_assign(ents, gc_base, raw_base, kv, kr, acc):
+def xa_air_ra_save_assign(ents, counted_p, gc_base, raw_base, kv, kr, acc):
     if (ents is None):
         return [reverse(acc), kv, kr]
     else:
         ent = head(ents)
         loc = nth(1, ent)
         rk = nth(2, ent)
-        if al_eq(rk, sym("val")):
-            return xa_air_ra_save_assign(tail(ents), gc_base, raw_base, al_wrap((kv + 1)), kr, cons([loc, [sym("gc-slot"), al_wrap((gc_base + kv))], rk], acc))
+        if (al_eq(rk, sym("val")) and al_truthy(counted_p)):
+            return xa_air_ra_save_assign(tail(ents), counted_p, gc_base, raw_base, al_wrap((kv + 1)), kr, cons([loc, [sym("gc-slot"), al_wrap((gc_base + kv))], rk], acc))
         elif al_eq(rk, sym("simd")):
             raise RuntimeError(("air-ra: SIMD register live across a cold safepoint: " + loc))
         else:
-            return xa_air_ra_save_assign(tail(ents), gc_base, raw_base, kv, al_wrap((kr + 1)), cons([loc, [sym("raw-slot"), al_wrap((raw_base + kr))], rk], acc))
+            return xa_air_ra_save_assign(tail(ents), counted_p, gc_base, raw_base, kv, al_wrap((kr + 1)), cons([loc, [sym("raw-slot"), al_wrap((raw_base + kr))], rk], acc))
 
 # Builds the save plan over ascending cold-safepoint positions: `(plan k-gc k-raw)` with plan
 # `((pos (loc save-loc rk) ...) ...)` and the save slot counts (maximum over positions; slots are shared).
-def xa_air_ra_save_plan_loop(poss, grp, gc_base, raw_base, kg, kr, acc):
+def xa_air_ra_save_plan_loop(poss, grp, counted_p, gc_base, raw_base, kg, kr, acc):
     if (poss is None):
         return [reverse(acc), kg, kr]
     else:
         ents = grp.get(head(poss))
         if (ents is None):
-            return xa_air_ra_save_plan_loop(tail(poss), grp, gc_base, raw_base, kg, kr, acc)
+            return xa_air_ra_save_plan_loop(tail(poss), grp, counted_p, gc_base, raw_base, kg, kr, acc)
         else:
-            r = xa_air_ra_save_assign(reverse(ents), gc_base, raw_base, 0, 0, None)
-            return xa_air_ra_save_plan_loop(tail(poss), grp, gc_base, raw_base, xa_air_ra_max2(kg, nth(1, r)), xa_air_ra_max2(kr, nth(2, r)), cons(cons(head(poss), nth(0, r)), acc))
+            r = xa_air_ra_save_assign(reverse(ents), counted_p, gc_base, raw_base, 0, 0, None)
+            return xa_air_ra_save_plan_loop(tail(poss), grp, counted_p, gc_base, raw_base, xa_air_ra_max2(kg, nth(1, r)), xa_air_ra_max2(kr, nth(2, r)), cons(cons(head(poss), nth(0, r)), acc))
 
 # Save plan of a finished allocation (`(plan k-gc k-raw)`, all empty without cold safepoints); `gc-base` is the
 # first free final GC slot index (after saved roots and GC spill slots), `raw-base` the first free raw slot.
-def xa_air_ra_build_save_plan(csps, ivs, loc_map, target, gc_base, raw_base):
+def xa_air_ra_build_save_plan(csps, ivs, loc_map, target, counted_p, gc_base, raw_base):
     if (csps is None):
         return [None, 0, 0]
     else:
@@ -2637,7 +2641,7 @@ def xa_air_ra_build_save_plan(csps, ivs, loc_map, target, gc_base, raw_base):
         if al_num_eq(al_len(grp), 0):
             return [None, 0, 0]
         else:
-            return xa_air_ra_save_plan_loop(csps, grp, gc_base, raw_base, 0, 0, None)
+            return xa_air_ra_save_plan_loop(csps, grp, counted_p, gc_base, raw_base, 0, 0, None)
 
 # Callee-saved registers of `regs` (canonical order kept) set in the linear scan's used-register mask.
 def xa_air_ra_filter_mask_used(regs, idx_m, mask, acc):
@@ -2672,11 +2676,7 @@ def xa_air_ra_finalize_frame_and_res_live(mode, mfn, target, order, ivinfo, ivs,
         else (
             True
             if (not (xa_air_ra_ivinfo_safepoints(ivinfo) is None))
-            else (
-                True
-                if (not (xa_air_ra_ivinfo_csps(ivinfo) is None))
-                else (has_catch if al_truthy(has_catch) else al_bool((gc_next > 0)))
-            )
+            else (has_catch if al_truthy(has_catch) else al_bool((gc_next > 0)))
         )
     )
     used_m = (
@@ -2691,7 +2691,7 @@ def xa_air_ra_finalize_frame_and_res_live(mode, mfn, target, order, ivinfo, ivs,
     k_roots = xa_list_len(saved_root_names)
     counted_p = al_bool((not (has_sp is None)))
     k_shift = (k_roots if al_truthy(counted_p) else 0)
-    splan = xa_air_ra_build_save_plan(xa_air_ra_ivinfo_csps(ivinfo), ivs, loc_map, target, al_wrap((k_shift + gc_next)), raw_next)
+    splan = xa_air_ra_build_save_plan(xa_air_ra_ivinfo_csps(ivinfo), ivs, loc_map, target, counted_p, al_wrap((k_shift + gc_next)), raw_next)
     _splan_ok = (
         raise_err("air-ra: cold-safepoint GC save slots need a counted frame")
         if ((not al_truthy(counted_p)) and (nth(1, splan) > 0))
@@ -3111,13 +3111,7 @@ def xa_air_ra_allocate_opts(mfn, target, need_moves_p):
         ivs = xa_air_ra_prefer_entry_params(xa_air_ra_ivinfo_ivs(ivinfo), mfn, target)
         sorted_ivs = xa_air_ra_sort(ivs, sym("iv-start"))
         clob_map = xa_air_ra_clob_map_with_soft(xa_air_ra_ivinfo_clob_map(ivinfo), xa_air_ra_ivinfo_soft(ivinfo))
-        allow_gc_p = (
-            al_bool((not (mfn[4] is None))) or
-            (
-                al_bool((not (xa_air_ra_ivinfo_safepoints(ivinfo) is None))) or
-                al_bool((not (xa_air_ra_ivinfo_csps(ivinfo) is None)))
-            )
-        )
+        allow_gc_p = xa_air_ra_allow_gc_spill_p(mfn, None, xa_air_ra_ivinfo_safepoints(ivinfo))
         allow_raw_root_p = (
             al_bool((not al_truthy(allow_gc_p))) and
             al_bool((not al_truthy(xa_air_ra_mfn_may_stage_p(mfn))))
@@ -3138,16 +3132,7 @@ def xa_air_ra_allocate_opts(mfn, target, need_moves_p):
             ivs = xa_air_ra_prefer_entry_params(xa_air_ra_ivinfo_ivs(ivinfo), mfn, target)
             sorted_ivs = xa_air_ra_sort(ivs, sym("iv-start"))
             clob_map = xa_air_ra_clob_map_with_soft(xa_air_ra_ivinfo_clob_map(ivinfo), xa_air_ra_ivinfo_soft(ivinfo))
-            allow_gc_p = (
-                al_bool((not (mfn[4] is None))) or
-                (
-                    al_bool((not (mfn[5] is None))) or
-                    (
-                        al_bool((not (xa_air_ra_ivinfo_safepoints(ivinfo) is None))) or
-                        al_bool((not (xa_air_ra_ivinfo_csps(ivinfo) is None)))
-                    )
-                )
-            )
+            allow_gc_p = xa_air_ra_allow_gc_spill_p(mfn, True, xa_air_ra_ivinfo_safepoints(ivinfo))
             allow_raw_root_p = (
                 al_bool((not al_truthy(allow_gc_p))) and
                 al_bool((not al_truthy(xa_air_ra_mfn_may_stage_p(mfn))))

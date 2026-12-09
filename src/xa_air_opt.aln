@@ -2500,7 +2500,7 @@
       (t nil))))
 
 ;; Signed interval `(lo . hi)` (nil = unbounded) for an `i64` operand under `srng`, else nil.
-(def- xa-air-opt-l-dp-op-srng (opnd srng)
+(def xa-air-opt-l-dp-op-srng (opnd srng)
   (let ((tg (xa-air-v-op-tag opnd)))
     (cond
       ((eq tg 'imm-i)
@@ -2510,7 +2510,7 @@
       (t nil))))
 
 ;; Intersects `[nlo, nhi]` into `srng[vn]` (ignoring contradictory intervals where `lo > hi`).
-(def- xa-air-opt-l-dp-srng-tighten (srng vn nlo nhi)
+(def xa-air-opt-l-dp-srng-tighten (srng vn nlo nhi)
   (if (and (null nlo) (null nhi))
     srng
     (let* ((old (get srng vn))
@@ -2523,24 +2523,36 @@
         (put srng vn (cons lo hi))))))
 
 ;; Wrapping-safe signed interval shift by constant `delta` (`var + delta` on 64-bit signed i64).
+;; Pre-checks operand bounds before adding so intermediate sums never exceed signed 64-bit range.
 (def- xa-air-opt-l-dp-srng-shift (old delta)
-  (if (null old)
+  (if (or (null old) (not (xa-air-opt-kb-word-p delta)))
     nil
-    (let ((olo (car old)) (ohi (cdr old)))
+    (let ((olo (car old))
+          (ohi (cdr old)))
       (cond
+        ((or (and (not (null olo)) (not (xa-air-opt-kb-word-p olo)))
+             (and (not (null ohi)) (not (xa-air-opt-kb-word-p ohi)))
+             (and (not (null olo)) (not (null ohi)) (> olo ohi)))
+         nil)
         ((= delta 0) old)
         ((< delta 0)
-         (if (and (not (null olo)) (>= (+ olo delta) -9223372036854775808))
-           (cons (+ olo delta) (if (null ohi) (+ 9223372036854775807 delta) (+ ohi delta)))
+         (if (and (not (null olo)) (>= olo (- -9223372036854775808 delta)))
+           (let ((lo (+ olo delta))
+                 (hi (if (null ohi) (+ 9223372036854775807 delta) (+ ohi delta))))
+             (if (<= lo hi) (cons lo hi) nil))
            nil))
         (t
-         (if (and (not (null ohi)) (<= (+ ohi delta) 9223372036854775807))
-           (cons (if (null olo) (+ -9223372036854775808 delta) (+ olo delta)) (+ ohi delta))
+         (if (and (not (null ohi)) (<= ohi (- 9223372036854775807 delta)))
+           (let ((lo (if (null olo) (+ -9223372036854775808 delta) (+ olo delta)))
+                 (hi (+ ohi delta)))
+             (if (<= lo hi) (cons lo hi) nil))
            nil))))))
 
-;; Updates `srng` for one `i64`-producing instruction (`l.add`/`l.sub`/`l.and`/`l.zext`/`l.shl`/`l.shr`).
-(def- xa-air-opt-l-dp-srng-inst (d0 op args valtbl srng)
+;; Updates `srng` for one `i64`-producing instruction (`l.add`/`l.sub`/`l.and`/`l.zext`/`l.shl`/`l.shr`/`l.ctz`/`l.clz`/`l.popcnt`).
+(def xa-air-opt-l-dp-srng-inst (d0 op args valtbl srng)
   (cond
+    ((or (equal op "l.ctz") (equal op "l.clz") (equal op "l.popcnt"))
+     (put srng d0 (cons 0 64)))
     ((not (and (pairp args) (pairp (cdr args)))) srng)
     ((or (equal op "l.add") (equal op "l.sub"))
      (let* ((a (car args)) (b (nth 1 args)) (sub-p (equal op "l.sub"))
@@ -2558,6 +2570,9 @@
             (if (null r) srng (put srng d0 r))))
          ((and (not sub-p) (eq tb 'var) (eq ta 'imm-i) (xa-air-opt-kb-word-p (xa-air-v-op-arg1 a)))
           (let ((r (xa-air-opt-l-dp-srng-shift (get srng (xa-air-v-op-arg1 b)) (xa-air-v-op-arg1 a))))
+            (if (null r) srng (put srng d0 r))))
+         ((and (eq ta 'var) (eq tb 'var))
+          (let ((r (xa-air-opt-l-dp-srng-binop sub-p (get srng (xa-air-v-op-arg1 a)) (get srng (xa-air-v-op-arg1 b)))))
             (if (null r) srng (put srng d0 r))))
          (t srng))))
     ((equal op "l.and")
@@ -2594,7 +2609,7 @@
     (t srng)))
 
 ;; Evaluates an `i64` comparison `op` on intervals `ra`/`rb`; returns `'true`, `'false`, or nil.
-(def- xa-air-opt-l-dp-eval-srng-cmp (op a b srng)
+(def xa-air-opt-l-dp-eval-srng-cmp (op a b srng)
   (let* ((ra (xa-air-opt-l-dp-op-srng a srng))
          (rb (xa-air-opt-l-dp-op-srng b srng)))
     (if (and (null ra) (null rb))
@@ -2641,7 +2656,7 @@
         ((equal op "l.eq") "l.ne") ((equal op "l.ne") "l.eq") (t "")))
 
 ;; Refines `srng` from an `i64` comparison `(op a b)` holding with polarity `pol`.
-(def- xa-air-opt-l-dp-srng-edge (cinfo pol valtbl srng)
+(def xa-air-opt-l-dp-srng-edge (cinfo pol valtbl srng)
   (let* ((op0 (car cinfo))
          (op (if pol op0 (xa-air-opt-l-dp-neg-cmp op0)))
          (a (nth 1 cinfo)) (b (nth 2 cinfo)))
@@ -2709,7 +2724,7 @@
     (t nil)))
 
 ;; True when `from-b -> tid` is the unique non-backedge entry into natural loop header `tid`.
-(def- xa-air-opt-l-dp-loop-entry-p (from-b tid preds-m idom)
+(def xa-air-opt-l-dp-loop-entry-p (from-b tid preds-m idom)
   (let ((ps (get preds-m tid)))
     (and (pairp ps) (not (xa-air-v-dom-p tid from-b idom))
          (xa-air-opt-l-dp-all-entry-or-be-p ps from-b tid idom))))
@@ -2739,7 +2754,7 @@
            (srng1 (if (and one (equal dty "i64")) (xa-air-opt-l-dp-srng-inst d0 op args valtbl srng) srng))
            (keep-acc (cond (chg (cons ins acc)) (sub-chg (cons ins (xa-air-opt-gvn-prefix insts 0 i nil))) (t nil))))
       (cond
-        ((and one (equal op "l.ptr.from.i64") (equal dty "ptr") (null facts) (null attrs)
+        ((and one (equal op "l.i64.to.ptr") (equal dty "ptr") (null facts) (null attrs)
               (pairp args) (eq (xa-air-v-op-tag (car args)) 'var))
          (let* ((pk (cat "pfi:" (xa-air-v-op-arg1 (car args))))
                 (hit (get ptr-m0 pk)))
@@ -2780,7 +2795,7 @@
            (xa-air-opt-l-dp-insts insts (fx+ i 1) n
              (vec lsubst ubnd zext32 add1 ptr-m0 add-m0 (put cmp-m d0 (cons 'const truth)) srng)
              gsubst valtbl no-tc-p (cons nins (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil))) t)))
-        ((and one (equal dty "b1") (xa-air-opt-l-cmp-op-p op) (pairp args) (pairp (cdr args))
+        ((and one (equal dty "b1") (null attrs) (xa-air-opt-l-cmp-op-p op) (pairp args) (pairp (cdr args))
               (xa-air-opt-l-dp-i64-op-p (car args) valtbl) (xa-air-opt-l-dp-i64-op-p (nth 1 args) valtbl)
               (not (null (xa-air-opt-l-dp-eval-srng-cmp op (car args) (nth 1 args) srng))))
          (let* ((truth (eq (xa-air-opt-l-dp-eval-srng-cmp op (car args) (nth 1 args) srng) 'true))
@@ -2788,7 +2803,7 @@
            (xa-air-opt-l-dp-insts insts (fx+ i 1) n
              (vec lsubst ubnd zext32 add1 ptr-m0 add-m0 (put cmp-m d0 (cons 'const truth)) srng)
              gsubst valtbl no-tc-p (cons nins (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil))) t)))
-        ((and one (or (equal op "l.ge") (equal op "l.lt")) (pairp args) (pairp (cdr args))
+        ((and one (or (equal op "l.ge") (equal op "l.lt")) (null attrs) (pairp args) (pairp (cdr args))
               (eq (xa-air-v-op-tag (nth 1 args)) 'var) (has add1 (xa-air-v-op-arg1 (nth 1 args))))
          (let* ((yv (get add1 (xa-air-v-op-arg1 (nth 1 args))))
                 (nop (if (equal op "l.ge") "l.gt" "l.le"))
@@ -2796,7 +2811,8 @@
            (xa-air-opt-l-dp-insts insts (fx+ i 1) n
              (vec lsubst ubnd zext32 add1 ptr-m0 add-m0 (put cmp-m d0 (list nop (car args) (list 'var yv))) srng)
              gsubst valtbl no-tc-p (cons nins (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil))) t)))
-        ((and one (equal dty "b1") (xa-air-opt-l-cmp-op-p op) (pairp args) (pairp (cdr args)))
+        ((and one (equal dty "b1") (null attrs) (xa-air-opt-l-cmp-op-p op) (pairp args) (pairp (cdr args))
+              (xa-air-opt-l-dp-i64-op-p (car args) valtbl) (xa-air-opt-l-dp-i64-op-p (nth 1 args) valtbl))
          (xa-air-opt-l-dp-insts insts (fx+ i 1) n
            (vec lsubst ubnd zext32 add1 ptr-m0 add-m0 (put cmp-m d0 (list op (car args) (nth 1 args))) srng)
            gsubst valtbl no-tc-p keep-acc sub-chg))
@@ -2813,19 +2829,28 @@
            (nargs (xa-air-opt-subst-ops oargs sm nil)))
       (if (equal nargs oargs) bref (list 'blk-ref (xa-air-v-op-arg1 bref) nargs)))))
 
-;; Records edge-refined state for target `tname` when `tname` has 1 pred, or is a natural loop header whose sole
-;; non-backedge pred is `from-b` (stripping mutable CSE maps for multi-pred targets).
-(def xa-air-opt-l-dp-push-edge (from-b tname cfg st in-m)
+;; Records edge-refined state for target `bref` when its target has 1 pred (binding param intervals from edge args),
+;; or is a natural loop header whose sole non-backedge pred is `from-b` (seeding proven inductive IV intervals).
+(def xa-air-opt-l-dp-push-edge (from-b bref cfg st in-m)
   (let* ((blocks (at cfg 0)) (blkidx (at cfg 1)) (pred-cnt (at cfg 2))
          (preds-m (at cfg 3)) (idom (at cfg 4)) (has-hnd (at cfg 7))
+         (tname (xa-air-v-op-arg1 bref))
          (tid (get blkidx tname))
          (pc (if (null tid) nil (get pred-cnt tid))))
     (cond
-      ((and (not (null pc)) (fx= pc 1)) (put in-m tid st))
+      ((and (not (null pc)) (fx= pc 1))
+       (let* ((ps (xa-air-blk-params (vec-ref blocks tid)))
+              (ea (xa-air-v-op-arg2 bref))
+              (st1 (if (and (pairp ps) (pairp ea))
+                     (vec-set st 7 (xa-air-opt-l-dp-bind-params ps ea (at st 7) (at st 7)))
+                     st)))
+         (put in-m tid st1)))
       ((and (not has-hnd) (not (null tid)) (fx> tid 0)
             (not (xa-air-opt-tags-has-p (xa-air-blk-attrs (vec-ref blocks tid)) "handler"))
             (xa-air-opt-l-dp-loop-entry-p from-b tid preds-m idom))
-       (put in-m tid (xa-air-opt-l-dp-pure-st st (at cfg 9))))
+       (let* ((pst (xa-air-opt-l-dp-pure-st st (at cfg 9)))
+              (lsrng (xa-air-opt-l-dp-loop-srng from-b tid cfg (at pst 7) (at pst 6))))
+         (put in-m tid (vec-set pst 7 lsrng))))
       (t in-m))))
 
 ;; Applies branch predicate facts to `term` (folding constant branches, substituting equalities into edge args,
@@ -2841,7 +2866,7 @@
            (tchg0 (not (eq term term0))))
       (cond
         ((and (equal op "jump") (pairp args) (eq (xa-air-v-op-tag (car args)) 'blk-ref))
-         (list term (xa-air-opt-l-dp-push-edge from-b (xa-air-v-op-arg1 (car args)) cfg st in-m) tchg0))
+         (list term (xa-air-opt-l-dp-push-edge from-b (car args) cfg st in-m) tchg0))
         ((and (equal op "br") (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args)))
               (eq (xa-air-v-op-tag (car args)) 'var)
               (eq (xa-air-v-op-tag (nth 1 args)) 'blk-ref)
@@ -2854,9 +2879,11 @@
              ((and (pairp cinfo) (eq (car cinfo) 'const))
               (let* ((picked (if (cdr cinfo) tref fref))
                      (nt (xa-air-mk-term "jump" (list picked) (xa-air-term-src term) (xa-air-term-attrs term))))
-                (list nt (xa-air-opt-l-dp-push-edge from-b (xa-air-v-op-arg1 picked) cfg st in-m) t)))
+                (list nt (xa-air-opt-l-dp-push-edge from-b picked cfg st in-m) t)))
              ((equal tn fn)
-              (list term (xa-air-opt-l-dp-push-edge from-b tn cfg st in-m) tchg0))
+              ;; Same-target `br c (B x) (B y)`: never bind params from `tref` alone unless both edges pass identical args.
+              (let ((sref (if (equal (xa-air-v-op-arg2 tref) (xa-air-v-op-arg2 fref)) tref (list 'blk-ref tn nil))))
+                (list term (xa-air-opt-l-dp-push-edge from-b sref cfg st in-m) tchg0)))
              ((and (pairp cinfo) (or (equal (car cinfo) "l.eq") (equal (car cinfo) "l.ne")))
               (let* ((eq-on-true (equal (car cinfo) "l.eq"))
                      (ep (xa-air-opt-l-dp-eq-pair (nth 1 cinfo) (nth 2 cinfo) valtbl rpo-pos))
@@ -2870,8 +2897,8 @@
                      (nfref (if (and (not eq-on-true) (not (null ep))) (xa-air-opt-l-dp-subst-bref fref (car ep) (cdr ep)) fref))
                      (nt (if (and (eq ntref tref) (eq nfref fref)) term
                            (xa-air-mk-term "br" (list (car args) ntref nfref) (xa-air-term-src term) (xa-air-term-attrs term))))
-                     (in1 (xa-air-opt-l-dp-push-edge from-b tn cfg st-t in-m))
-                     (in2 (xa-air-opt-l-dp-push-edge from-b fn cfg st-f in1)))
+                     (in1 (xa-air-opt-l-dp-push-edge from-b ntref cfg st-t in-m))
+                     (in2 (xa-air-opt-l-dp-push-edge from-b nfref cfg st-f in1)))
                 (list nt in2 (or tchg0 (not (eq nt term))))))
              ((pairp cinfo)
               (let* ((sr-t (xa-air-opt-l-dp-srng-edge cinfo t valtbl srng))
@@ -2887,12 +2914,12 @@
                              (at st 1)))
                      (st-t (vec (at st 0) ub-t (at st 2) (at st 3) (at st 4) (at st 5) (at st 6) sr-t))
                      (st-f (vec-set st 7 sr-f))
-                     (in1 (xa-air-opt-l-dp-push-edge from-b tn cfg st-t in-m))
-                     (in2 (xa-air-opt-l-dp-push-edge from-b fn cfg st-f in1)))
+                     (in1 (xa-air-opt-l-dp-push-edge from-b tref cfg st-t in-m))
+                     (in2 (xa-air-opt-l-dp-push-edge from-b fref cfg st-f in1)))
                 (list term in2 tchg0)))
              (t
-              (let* ((in1 (xa-air-opt-l-dp-push-edge from-b tn cfg st in-m))
-                     (in2 (xa-air-opt-l-dp-push-edge from-b fn cfg st in1)))
+              (let* ((in1 (xa-air-opt-l-dp-push-edge from-b tref cfg st in-m))
+                     (in2 (xa-air-opt-l-dp-push-edge from-b fref cfg st in1)))
                 (list term in2 tchg0))))))
         (t (list term in-m tchg0))))))
 

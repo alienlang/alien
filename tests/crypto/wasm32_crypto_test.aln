@@ -57,7 +57,7 @@
        "  const names = functionNames(section);\n"
        "  const expected = +status === 74 ? 'crypto_field25519/x25519-base-raw' : 'rt_b_sha256';\n"
        "  assert(names.includes(expected), `missing ${expected}`);\n"
-       "  for (const prefix of ['crypto_mlkem', 'crypto_mldsa', 'crypto_slhdsa',\n"
+       "  for (const prefix of ['crypto_mlkem', 'crypto_mldsa',\n"
        "                        'crypto_hpke/', 'x509', 'acr_tls', 'rt_b_i64_vec_ntt', 'rt_b_i64_vec_pqmul'])\n"
        "    assert(!names.some(name => name.includes(prefix)), `unexpected retained symbol: ${prefix}`);\n"
        "}\n"
@@ -130,7 +130,7 @@
 ;; Validate the transcript and report process-inclusive SHA-256 throughput separately.
 (def- run ((label str) (prefix (list str)) (driver str) (bench str)) -> i64 (!io !exec)
   (run-case label prefix driver 72)
-  (print (cat "[PASS] " label ": matched 13 SHA-256 digests and 17 transcript pins"))
+  (print (cat "[PASS] " label ": matched 13 SHA-256 digests and 20 transcript pins"))
   (let* ((elapsed (run-case (cat label ": SHA-256 throughput") prefix bench 73))
          (ms (if (< elapsed 1) 1 elapsed)))
     (print (cat "[TIME] " label ": 64.125 MiB in " (str ms) " ms (" (str (/ 64125 ms)) " MiB/s, including startup)")))

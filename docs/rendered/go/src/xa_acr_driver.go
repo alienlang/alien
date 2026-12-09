@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 127 fns, 0 structs | 28 effectful]
+// [Alien pure view (go) | 129 fns, 0 structs | 30 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1213,13 +1213,10 @@ func xaAcrReactorAsmLeaves(roots any, m any) any {
 	}
 }
 
-// Include the legacy epoll stub, reachable from the dirty-I/O dispatcher with the reactor enabled.
+// Add the optional reactor syscall labels to the assembly leaf map.
 // local
 func xaAcrOptionalAsmLeaves(m any) any {
-	return xaAcrReactorAsmLeaves(
-		xaAcrReactorAsmRoots(true),
-		xaSbPut("rt_acr_sys_epoll_wait", "rt_acr_sys_epoll_wait", m),
-	)
+	return xaAcrReactorAsmLeaves(xaAcrReactorAsmRoots(true), m)
 }
 
 // Omit unreferenced syscall stub bodies. The x86-64 sigreturn failure label is local to its stub.
@@ -2546,7 +2543,6 @@ func xaAcrStFillForms(i any, n any, acc any) any {
 // !caps: (!jit !io !try)
 func xaAcrStFrontRun(forms any, o2P any, fastP any) any {
 	cmod0 := xaAirPrepCmodOpts(forms, "all", true, nil, true, o2P, nil, nil, true)
-	_bchk := xaBorpAcrReject(cmod0)
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
 	lm := xaAirBuildFnLblMap(cmod0, topFn)
 	if alTruthy(fastP) {
@@ -4457,6 +4453,177 @@ func xaAcrStInlinePollCases() any {
 	)
 }
 
+// Run the prefixed x86-64 verifier on IR with jump-table map jm and unit prefix pfx, asserting an acr-cfg reject.
+// local
+// !caps: !try
+func xaAcrStExpectCfgPfxMsg(label any, ir any, jm any, pfx any, needle any) any {
+	r := xaTry(
+		func() any {
+			return xaAcrVerifyPostRaCfgNormPfx(label, ir, jm, nil, pfx)
+		},
+	)
+	if (alEq(alAt(r, 0), alSym("err")) &&
+		alTruthy(xaAcrPStartsWithP(alAt(r, 1), "acr-cfg:")) &&
+		(stringFind(alAt(r, 1), needle, 0) >= 0)) {
+		return true
+	} else {
+		panic(alCat("acr-pass-selftest FAILED (expected acr-cfg reject containing \"", needle, "\" for ", label, "): ", formatSexp(r)))
+	}
+}
+
+// Verify exact unit-prefix anchoring in xa-acr-extract-jtbls-pfx and xa-acr-verify-post-ra-cfg-norm-pfx: accept the
+// unit's own prefixed switch tables and reject unprefixed, foreign-unit, collision-prefix and unclaimed targets, and
+// treat whole-program-style unprefixed xjta_/xjtd_ labels inside an XAO unit as entry roots.
+// local
+// !caps: !try
+func xaAcrStJtblPfxCases() any {
+	pfx := "o16070c67_"
+	data := []any{
+		[]any{47, "o16070c67_xjta_b_1"},
+		[]any{0, "o16070c67_xjtbl_1"},
+		[]any{47, "xjta_b_2"},
+		[]any{0, "xjtbl_2"},
+		[]any{47, "o99999999_xjta_b_3"},
+		[]any{0, "o99999999_xjtbl_3"},
+		[]any{47, "o16070c67_3_xjta_b_4"},
+		[]any{0, "o16070c67_3_xjtbl_4"},
+	}
+	ext := xaAcrExtractJtblsPfx(data, nil, nil, map[any]any{}, alCat(pfx, "xjtbl_"))
+	okIr := []any{
+		[]any{0, "xfn:m/sw"},
+		[]any{9, "rt_acr_poll"},
+		[]any{15, 11, "o16070c67_xjtbl_7"},
+		[]any{44, 11, 11, 0},
+		[]any{60, 11},
+		[]any{0, "o16070c67_xjta_b_1"},
+		[]any{7, "o16070c67_xfn:m/b"},
+		[]any{0, "o16070c67_xjta_b_2"},
+		[]any{21},
+	}
+	okJm := xaSbPut("o16070c67_xjtbl_7", []any{"o16070c67_xjta_b_1", "o16070c67_xjta_b_2"}, map[any]any{})
+	t03Ir := []any{
+		[]any{0, "xfn:m/sw"},
+		[]any{9, "rt_acr_poll"},
+		[]any{15, 11, "xjtbl_7"},
+		[]any{44, 11, 11, 0},
+		[]any{60, 11},
+		[]any{0, "o16070c67_xjta_b_1"},
+		[]any{7, "o16070c67_xfn:m/b"},
+	}
+	t03Jm := xaSbPut("xjtbl_7", []any{"o16070c67_xjta_b_1"}, map[any]any{})
+	t04Ir := []any{
+		[]any{0, "xfn:m/sw"},
+		[]any{9, "rt_acr_poll"},
+		[]any{15, 11, "o99999999_xjtbl_7"},
+		[]any{44, 11, 11, 0},
+		[]any{60, 11},
+		[]any{0, "o16070c67_xjta_b_1"},
+		[]any{7, "o16070c67_xfn:m/b"},
+	}
+	t04Jm := xaSbPut("o99999999_xjtbl_7", []any{"o16070c67_xjta_b_1"}, map[any]any{})
+	t06Ir := []any{
+		[]any{0, "xfn:m/sw"},
+		[]any{9, "rt_acr_poll"},
+		[]any{15, 11, "o16070c67_xjtbl_7"},
+		[]any{44, 11, 11, 0},
+		[]any{60, 11},
+		[]any{0, "o16070c67_xjta_b_1"},
+		[]any{21},
+		[]any{0, "o16070c67_xjta_b_2"},
+		[]any{7, "o16070c67_xfn:m/b"},
+	}
+	t06Jm := xaSbPut("o16070c67_xjtbl_7", []any{"o16070c67_xjta_b_1"}, map[any]any{})
+	t23Ir := []any{
+		[]any{0, "xfn:m/sw"},
+		[]any{9, "rt_acr_poll"},
+		[]any{15, 11, "o16070c67_3_xjtbl_7"},
+		[]any{44, 11, 11, 0},
+		[]any{60, 11},
+		[]any{0, "o16070c67_3_xjta_b_1"},
+		[]any{7, "o16070c67_xfn:m/b"},
+		[]any{0, "o16070c67_3_xjta_b_2"},
+		[]any{21},
+	}
+	t23Jm := xaSbPut(
+		"o16070c67_3_xjtbl_7",
+		[]any{"o16070c67_3_xjta_b_1", "o16070c67_3_xjta_b_2"},
+		map[any]any{},
+	)
+	t24Ir := []any{
+		[]any{0, "xfn:m/sw"},
+		[]any{9, "rt_acr_poll"},
+		[]any{15, 11, "o16070c67_xjtbl_7"},
+		[]any{44, 11, 11, 0},
+		[]any{60, 11},
+		[]any{0, "o16070c67_xjta_b_1"},
+		[]any{21},
+		[]any{0, "o16070c67_xjtd_b_9"},
+		[]any{7, "o16070c67_xfn:m/b"},
+	}
+	t31Ir := []any{
+		[]any{0, "xfn:m/sw"},
+		[]any{9, "rt_acr_poll"},
+		[]any{15, 11, "o16070c67_xjtbl_7"},
+		[]any{44, 11, 11, 0},
+		[]any{60, 11},
+		[]any{0, "o16070c67_xjta_b_1"},
+		[]any{21},
+		[]any{0, "xjta_b_5"},
+		[]any{7, "o16070c67_xfn:m/b"},
+	}
+	t31dIr := []any{
+		[]any{0, "xfn:m/sw"},
+		[]any{9, "rt_acr_poll"},
+		[]any{15, 11, "o16070c67_xjtbl_7"},
+		[]any{44, 11, 11, 0},
+		[]any{60, 11},
+		[]any{0, "o16070c67_xjta_b_1"},
+		[]any{21},
+		[]any{0, "xjtd_b_9"},
+		[]any{7, "o16070c67_xfn:m/b"},
+	}
+	xaAcrStAssert(
+		alEqual(xaSbGetVal("o16070c67_xjtbl_1", ext), []any{"o16070c67_xjta_b_1"}),
+		"extract-jtbls-pfx dropped own prefixed table",
+	)
+	xaAcrStAssert(
+		(!(alTruthy(xaSbHasP("xjtbl_2", ext)))),
+		"extract-jtbls-pfx accepted unprefixed table",
+	)
+	xaAcrStAssert(
+		(!(alTruthy(xaSbHasP("o99999999_xjtbl_3", ext)))),
+		"extract-jtbls-pfx accepted foreign-unit table",
+	)
+	xaAcrStAssert(
+		(!(alTruthy(xaSbHasP("o16070c67_3_xjtbl_4", ext)))),
+		"extract-jtbls-pfx accepted collision-prefix table",
+	)
+	xaAcrStAssert(
+		alEq(alHead(xaAcrVerifyPostRaCfgNormPfx("pfx_ok", okIr, okJm, nil, pfx)), true),
+		"prefixed jump-table verifier rejected valid XAO switch arm tail-call",
+	)
+	xaAcrStExpectCfgPfxMsg("pfx_wp_reject", okIr, okJm, "", "unpolled external tail-jump")
+	xaAcrStExpectCfgPfxMsg("pfx_unprefixed_tbl", t03Ir, t03Jm, pfx, "unclaimed jump-table target")
+	xaAcrStExpectCfgPfxMsg("pfx_foreign_tbl", t04Ir, t04Jm, pfx, "unclaimed jump-table target")
+	xaAcrStExpectCfgPfxMsg("pfx_orphan_arm", t06Ir, t06Jm, pfx, "unclaimed jump-table target")
+	xaAcrStExpectCfgPfxMsg("pfx_collide_unit", t23Ir, t23Jm, pfx, "unpolled external tail-jump")
+	xaAcrStExpectCfgPfxMsg(
+		"pfx_unclaimed_default",
+		t24Ir,
+		t06Jm,
+		pfx,
+		"unclaimed jump-table target",
+	)
+	xaAcrStExpectCfgPfxMsg("pfx_unprefixed_arm", t31Ir, t06Jm, pfx, "unpolled external tail-jump")
+	return xaAcrStExpectCfgPfxMsg(
+		"pfx_unprefixed_default",
+		t31dIr,
+		t06Jm,
+		pfx,
+		"unpolled external tail-jump",
+	)
+}
+
 // Check audit, actor rewrites, polls and post-RA CFG safety in pipeline order.
 // !caps: (!jit !io !try)
 func xaAcrSelftestPass() any {
@@ -4467,6 +4634,7 @@ func xaAcrSelftestPass() any {
 	xaAcrStCfgCases()
 	xaAcrStJtblMoveCases()
 	xaAcrStJtRestoreCases()
+	xaAcrStJtblPfxCases()
 	xaAcrStInlinePollCases()
 	xaAcrStFrontFastPath()
 	return alCat("acr-pass-selftest ok: funcs=", alStr(alHead(cv)), " rewrites=", alStr(nth(1, stats)), " polls=", alStr(nth(2, stats)), " max_nonpoll=", alStr(alTail(cv)))

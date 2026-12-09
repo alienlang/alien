@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 168 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 172 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2929,6 +2929,44 @@ export function xaeSmapAddAllTparams(smap: XaeSymMap, tps: XaeStrList): XaeSymMa
   }
 }
 
+/**
+ * The implicit type-parameter scope of a definition without a generic header: every generic struct and ADT parameter
+ * (`__all_tparams`). A name the program also declares as a nullary type (struct, ADT, newtype or alias) keeps its
+ * declared meaning outside its own header in type-name positions, as in the compiler (`xa-all-tparams-type-p`), so it
+ * stays in scope only as a vector length or record row variable, under its `xae-lr-key`.
+ */
+export function xaeImplicitTpset(smap: XaeSymMap): XaeStrSet {
+  const all = al_map_get_or(smap, sym("__all_tparams"), new Map());
+  return xaeImplicitTpsetLoop(mapKeys(all), smap, all);
+}
+
+/** Moves each name of `ks` that `smap` declares as a nullary type from `acc` to its `xae-lr-key`. */
+export function xaeImplicitTpsetLoop(ks: unknown, smap: XaeSymMap, acc: XaeStrSet): XaeStrSet {
+  if ((ks === null)) {
+    return acc;
+  } else if (al_equal((smap.get(stringToSymbol(("__typ_decl:" + head(ks)))) ?? null), 0n)) {
+    return xaeImplicitTpsetLoop(tail(ks), smap, mapPut(mapDel(acc, head(ks)), xaeLrKey(head(ks)), true));
+  } else {
+    return xaeImplicitTpsetLoop(tail(ks), smap, acc);
+  }
+}
+
+/**
+ * `tpset` key of an implicit parameter that a declared nullary type shadows in type-name positions
+ * (`xae-implicit-tpset`); no type name can spell it, and only the length and row variable checks read it.
+ */
+export function xaeLrKey(nm: string): string {
+  return (" lr:" + nm);
+}
+
+/**
+ * True when `nm` is in scope under `tpset` as a vector length or record row variable: a header or implicit
+ * parameter, including one a declared nullary type shadows in type-name positions.
+ */
+export function xaeLrTpP(tpset: unknown, nm: string): boolean {
+  return (al_bool(tpset.has(nm)) || al_bool(tpset.has(xaeLrKey(nm))));
+}
+
 /** Builds a lookup set map from a list of keys to erase generic type parameters during normalization. */
 export function xaeTparamSet<K>(tps: readonly K[], acc: ReadonlyMap<K, boolean>): ReadonlyMap<K, boolean> {
   if ((tps === null)) {
@@ -3795,6 +3833,9 @@ function xaeT15InferCallRawTy(h: string, args: unknown, env: unknown, ctx: unkno
       return (smap.get(stringToSymbol(("__t15_ctor:" + h))) ?? null);
     } else if ((!((smap.get(stringToSymbol(("__t15_gctor:" + h))) ?? null) === null))) {
       return xaeT18bInferT15Gctor((smap.get(stringToSymbol(("__t15_gctor:" + h))) ?? null), args, env, ctx);
+    } else if ((pairp(al_map_get_or(smap, sym("__nt_names"), null)) &&
+      (!(xaeT21nHelperTy(h, args, env, ctx) === null)))) {
+      return xaeT21nHelperTy(h, args, env, ctx);
     } else if (((al_len(h) > 5n) &&
       al_equal(al_sub(h, 0n, 5n), "make-") &&
       (!((smap.get(stringToSymbol(("__stype:" + al_sub(h, 5n, al_len(h))))) ?? null) === null)) &&

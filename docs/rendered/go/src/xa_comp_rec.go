@@ -414,7 +414,7 @@ func xaRecTparamP(low any, tpctx any) any {
 			return alOr(
 				((!(nth(2, tpctx) == nil)) && (!(xaSbHasP(low, nth(2, tpctx)) == nil))),
 				func() any {
-					return alAnd(nth(3, tpctx), func() any { return xaAllTparamsHasP(low, nth(0, tpctx), nth(1, tpctx)) })
+					return alAnd(nth(3, tpctx), func() any { return xaAllTparamsTypeP(low, nth(0, tpctx), nth(1, tpctx)) })
 				},
 			)
 		},
@@ -1907,7 +1907,12 @@ func xaRecCwBiFrame(bn any, args any, argc any) any {
 	} else if (alEqual(bn, "map") && (!(alEq(xaRecCwLitKeys(args, nil), alSym("bad"))))) {
 		return []any{alSym("rlit"), xaRecCwLitKeys(args, nil)}
 	} else {
-		return []any{alSym("bi"), bn, argc}
+		vf := xaVlinSvCwFrame(bn, args, argc)
+		if (vf == nil) {
+			return []any{alSym("bi"), bn, argc}
+		} else {
+			return vf
+		}
 	}
 }
 
@@ -2010,7 +2015,9 @@ func xaRecCwGetKind(k any, bn any, ks any, ctx any) any {
 // Run one closed-world record frame (`rput`, `rget`, `rlit`) over kind stack `vs`, returning `(new-stack . ctx)` (the
 // context's field-table memo slot 9 is filled for the record a `put`/`get` reads).
 func xaRecCwStep(fr any, vs any, ctx any) any {
-	if alEq(alHead(fr), alSym("rlit")) {
+	if alEq(alHead(fr), alSym("vop")) {
+		return xaVlinSvCwStep(fr, vs, ctx)
+	} else if alEq(alHead(fr), alSym("rlit")) {
 		pr := xaAirLCwTake(vs, alWrap((2 * xaListLen(nth(1, fr)))), nil)
 		return alCons(alCons(xaRecCwLitKind(nth(1, fr), alHead(pr), nil), alTail(pr)), ctx)
 	} else {

@@ -538,7 +538,8 @@ func xaGtypAbsorbDeepLoop(stk any, subst any, n any) any {
 }
 
 // Name of the user nominal a resolved term refers to: the `"struct:<name>"` string a struct or ADT evaluates to
-// (`"data:"` / `"adt:"` too) or the head of a `("g" name args)` application; else nil.
+// (`"data:"` / `"adt:"` too), the nominal code `"nt:<name>:<rk>"` of a newtype, or the head of a `("g" name args)`
+// application; else nil.
 func xaGtypClaimNomName(t0 any) any {
 	if stringp(t0) {
 		n := alLen(t0)
@@ -548,6 +549,8 @@ func xaGtypClaimNomName(t0 any) any {
 			return alSub(t0, 5, n)
 		} else if ((n > 4) && alTruthy(stringEqAt(t0, 0, "adt:"))) {
 			return alSub(t0, 4, n)
+		} else if alTruthy(xaNtCodeP(t0)) {
+			return xaNtCodeName(t0)
 		} else {
 			return nil
 		}
@@ -912,14 +915,17 @@ func xaGtypWithClaimNoms(keys any, st0 any) any {
 // (`xa-gtyp-eff-claim-p`), or owe one in the negative reading (`xa-gtyp-eff-claim-neg-p`, as a field
 // `(fn ((fn (i64) i64 !pure)) i64)` does), with its own type parameters rigid and its effect parameters standing
 // for `!dyn` (its type arguments cover those), directly or through a field of another qualifying nominal; iterated
-// to a joint fixpoint over the finite set of declarations.
+// to a joint fixpoint over the finite set of declarations. A refined newtype claims positively from the start
+// (`xa-nt-refined-claims`): its predicate is erased like an effect, so no unknown value may be cast into it, and
+// every nominal, generic instantiation or function type holding one inherits the claim through the same guards.
 func xaGtypClaimNoms(keys any, st0 any) any {
 	decls := xaGtypClaimDecls(keys, st0, nil)
 	tvtbl := xaSbGetVal(" ?tvar", st0)
+	rtbl := func() any { if alTruthy(xaSbHasP(" ?nt", st0)) { return xaNtRefinedClaims(keys, st0, nil) }; return nil }()
 	if (decls == nil) {
-		return alCons(nil, nil)
+		return alCons(rtbl, nil)
 	} else {
-		return xaGtypClaimFix(decls, nil, nil, tvtbl)
+		return xaGtypClaimFix(decls, rtbl, nil, tvtbl)
 	}
 }
 
@@ -1346,12 +1352,14 @@ func xaGtypEffTpChkCall(hn any, tps any, tmap any, state any, dyn any) any {
 }
 
 // Re-checks generic `hn` (`xa-gtyp-eff-tp-recheck`) with its type parameters `bound` marked claiming (`neg` nil) or
-// as owing a negative obligation (`neg` t), unless all of them are already active for `hn` in that reading. Returns
+// as owing a negative obligation (`neg` t), unless all of them are already active for `hn` in that reading; a length
+// or row variable instantiated under `xa-gtyp-lr-key` is marked by its own name, the one its body reads. Returns
 // `dyn`, its work clock advanced in a sandbox.
-func xaGtypEffTpRecheckIf(hn any, frec any, ghit any, bound any, neg any, state any, dyn any) any {
-	if (bound == nil) {
+func xaGtypEffTpRecheckIf(hn any, frec any, ghit any, bound0 any, neg any, state any, dyn any) any {
+	if (bound0 == nil) {
 		return dyn
 	} else {
+		bound := xaGtypLrPlainList(bound0, nil)
 		prev := xaSbGetVal(
 			alCat(func() any { if alTruthy(neg) { return " ?effntp-active:" }; return " ?efftp-active:" }(), hn),
 			alVecRef(state, 3),
@@ -2056,7 +2064,7 @@ func xaGtypUnifyUvT2(t1 any, t2 any, rem any, subst any, n any) any {
 			rem,
 			xaAvlPut(
 				xaGtypUvKey(nth(1, t2)),
-				xaGtrecBindWiden(xaSymWidenElem(xaGtypStripVecTp(t1)), subst),
+				xaGtrecBindWiden(xaSymWidenDeep(xaGtypStripVecTp(t1)), subst),
 				subst,
 			),
 			n,
@@ -3453,7 +3461,9 @@ func xaGtypUnifyOne(t1 any, t2 any, dyn any) any {
 // Directionally checks that actual type `ta` satisfies expected type `tk`: scalar/safe-struct refined rigid parameters
 // upcast to `rk`, polymorphic container refinements (`pair`/`vec`/`map`/`pvec`/`future`) unify through an opaque
 // rigid-element structural view (preventing `any` erasure and concrete element forging), and `"fn"` matches only bare
-// `"fn"`, never unifying in reverse or letting a concrete value forge `a`.
+// `"fn"`, never unifying in reverse or letting a concrete value forge `a`. A container or callable refinement whose
+// instance owes a negative effect obligation (a generic re-check marks it) meets neither: a bare `fn`, a bare container
+// or one of `any` elements would drop the obligation.
 func xaGtypCompatOne(ta any, tk any, dyn any) any {
 	subst := alHead(dyn)
 	da := xaGtypDeref(ta, subst)
@@ -3471,6 +3481,8 @@ func xaGtypCompatOne(ta any, tk any, dyn any) any {
 			return ur
 		} else if alTruthy(xaGtypTpScalarRefP(rk)) {
 			return xaGtypUnifyOne(rk, dk, dyn)
+		} else if alTruthy(xaGtypEffClaimNegP(da, subst)) {
+			return alCons(nil, dyn)
 		} else if alEqual(rk, "fn") {
 			if alEqual(dk0, "fn") {
 				return alCons(true, dyn)

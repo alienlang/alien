@@ -1,6 +1,6 @@
 # AlienPic Full-Stack Wasm Playground (Zero-Server Web IDE)
 
-**Live Demo:** [https://yariv.github.io/alien/playground/](https://yariv.github.io/alien/playground/) · **Architecture & Security Specs:** [`docs/ALIEN-OS-PLAYGROUND-DESIGN.md`](../../../docs/ALIEN-OS-PLAYGROUND-DESIGN.md) · [`docs/ALIENPIC-PLAYGROUND-DESIGN.md`](../../../docs/ALIENPIC-PLAYGROUND-DESIGN.md)
+**Live Demo:** [https://alienlang.github.io/alien/playground/](https://alienlang.github.io/alien/playground/) · **Architecture & Security Specs:** [`docs/ALIEN-OS-PLAYGROUND-DESIGN.md`](../../../docs/ALIEN-OS-PLAYGROUND-DESIGN.md) · [`docs/ALIENPIC-PLAYGROUND-DESIGN.md`](../../../docs/ALIENPIC-PLAYGROUND-DESIGN.md)
 
 A 100% client-side, static-hostable developer workbench running the **entire Alien stack as a 10-domain application suite on top of AlienOS** in WebAssembly with **zero backend server**, styled with the official **Alien Cosmic Dark** and **Crisp Light** brand themes:
 

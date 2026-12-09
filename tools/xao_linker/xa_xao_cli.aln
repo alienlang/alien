@@ -3,17 +3,18 @@
 ;;; 11. CLI Argument Parsing & Exported Entry Point (xa-cli-main)
 ;;; ============================================================================
 
-;;; Options vec (10 slots):
-;;; 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode
-;; Construct the default 10-slot CLI options vector expected by xal-parse-cli.
+;;; Options vec (15 slots):
+;;; 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
+;;; 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop") 14:a64-lse ("", "on" or "off")
+;; Construct the default CLI options vector expected by xal-parse-cli.
 (def- xal-default-cli-opts () -> vec
-  (vec "" "" "" "" 4 180224 nil nil "x86_64-linux" ""))
+  (vec "" "" "" "" 4 180224 nil nil "x86_64-linux" "" nil "" nil "" ""))
 
-;; Parse alien-link CLI flags into the 10-slot options vector, validating target, worker count (0..64), BSS size, and typecheck mode.
+;; Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, and typecheck mode.
 (def xal-parse-cli ((args xal-StrList) (opts vec))
   (cond
-    ((fx< (len opts) 10)
-     (values nil "Internal error: xal-parse-cli requires a 10-slot options vector"))
+    ((fx< (len opts) 11)
+     (values nil "Internal error: xal-parse-cli requires an 11-slot options vector"))
     ((null args)
      (values opts nil))
     (t
@@ -26,6 +27,34 @@
           (xal-parse-cli rem (put opts 7 t)))
          ((equal flag "--json")
           (xal-parse-cli rem (put opts 6 t)))
+         ((equal flag "--verify-ir")
+          (xal-parse-cli rem (put opts 10 t)))
+         ((or (equal flag "-O2") (equal flag "--O2"))
+          (cond
+            ((fx< (len opts) 14)
+             (values nil "Internal error: -O2 requires a 14-slot options vector"))
+            ((equal (at opts 13) "acr-coop")
+             (values nil "CLI error: --acr-coop cannot be combined with -O2"))
+            (t (xal-parse-cli rem (put opts 12 t)))))
+         ((equal flag "--acr")
+          (if (fx< (len opts) 14)
+            (values nil "Internal error: --acr requires a 14-slot options vector")
+            (xal-parse-cli rem (if (equal (at opts 13) "acr-coop") opts (put opts 13 "acr")))))
+         ((equal flag "--acr-coop")
+          (cond
+            ((fx< (len opts) 14)
+             (values nil "Internal error: --acr-coop requires a 14-slot options vector"))
+            ((at opts 12)
+             (values nil "CLI error: --acr-coop cannot be combined with -O2"))
+            (t (xal-parse-cli rem (put opts 13 "acr-coop")))))
+         ((or (equal flag "--fp-contract=fast") (equal flag "--fp-contract=off"))
+          (if (fx< (len opts) 12)
+            (values nil "Internal error: --fp-contract requires a 12-slot options vector")
+            (xal-parse-cli rem (put opts 11 (sub flag 14 (len flag))))))
+         ((or (equal flag "--a64-lse") (equal flag "--no-a64-lse"))
+          (if (fx< (len opts) 15)
+            (values nil "Internal error: --a64-lse requires a 15-slot options vector")
+            (xal-parse-cli rem (put opts 14 (if (equal flag "--a64-lse") "on" "off")))))
          ((equal flag "--strict-types")
           (if (equal (at opts 9) "notc")
             (values nil "CLI error: --strict-types cannot be combined with --no-typecheck")
@@ -1444,7 +1473,28 @@
          (def u1-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))"
         "(def fwd (q) (g q 20 30))"
         "(def main () (list (g 10 20) (u1-sum 10 1 2 3) (fwd 10) (apply g 10 (list 1 2)) (g 10)))")
-      "((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))" nil)))
+      "((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))" nil)
+    ;; Module-private defmacro alongside cross-unit sibling import must not fail Phase-1 isolated interface extraction.
+    (xal-st-xif-build comp "private defmacro with cross-unit module import"
+      (list "(module m1 (export f) (def f () -> i64 42))"
+        "(module m2 (export g) (import m1 :as m1) (defmacro id (x) x) (def g () -> i64 (id (m1/f))))"
+        "(import m2 :as m2) (def main () -> i64 (m2/g))")
+      "42" nil)
+    (xal-st-xif-build comp "private defmacro with unqualified cross-unit import"
+      (list "(module m1 (export f) (def f () -> i64 40))"
+        "(module m2 (export g) (import m1) (defmacro add2 (x) `(+ ,x 2)) (def g () -> i64 (add2 (f))))"
+        "(import m2 :as m2) (def main () -> i64 (m2/g))")
+      "42" nil)
+    (xal-st-xif-build comp "private defmacro calling imported sibling pure helper"
+      (list "(module mh (export mk) (def- bump ((n i64)) -> i64 (+ n 2)) (def mk ((n i64)) -> i64 (bump n)))"
+        "(module m2 (export g) (import mh :as h) (def- w ((n i64)) -> i64 (h/mk n)) (defmacro gen () (w 40)) (def g () -> i64 (gen)))"
+        "(import m2 :as m2) (def main () -> i64 (m2/g))")
+      "42" nil)
+    (xal-st-xif-build comp "chained private-macro helper called by needed sibling private macro"
+      (list "(module ma (export mk) (defmacro twice (x) `(* 2 ,x)) (def mk ((n i64)) -> i64 (twice n)))"
+        "(module mb (export g em) (import ma :as a) (defmacro gen () (a/mk 21)) (defmacro em () 0) (def g () -> i64 (gen)))"
+        "(import mb :as b) (def main () -> i64 (+ (b/em) (b/g)))")
+      "42" nil)))
 
 ;; Wave-T9C across real units: a unit declaring `(trait ...)` and `(impl ...)` publishes `__xa_trait_meta` and
 ;; `__xa_impl_meta` in its XIF1 interface, so a sibling that declares neither resolves trait-method calls and
@@ -1660,6 +1710,38 @@
           "(def main () -> (list i64) !io (list (run-io bump-io 41) (funcall apply1 bump-io 41) (apply apply1 bump-io (list 41)) (funcall run-io bump-io 41)))")
         "(42 42 42 42)" nil tgts qemu))))
 
+;; Exercise real linker argv and require a fresh compile or cache hit in exactly the requested verification mode.
+(def- xal-st-verify-ir-modes ((argv xal-StrList) (modes (list bool)) (misses (list i64))) -> (? str) !exec
+  (if (null modes)
+    nil
+    (let* ((verified (car modes))
+           (r (sys-exec (if verified (append argv (list "--verify-ir")) argv) ""))
+           (want (cat "\"user_misses\": " (str (car misses)) ",")))
+      (if (and (fx= (car r) 0) (fx>= (string-find (cadr r) want 0) 0))
+        (xal-st-verify-ir-modes argv (cdr modes) (cdr misses))
+        (cat "XAO --verify-ir cache mode=" (str verified) ": expected " want "\n" (cadr r) (nth 2 r))))))
+
+;; Check cold and warm cache isolation, including a first-class function from another unit, on both ISAs.
+(def- xal-st-verify-ir ((comp str)) -> (? str) (!io !fs !exec !try)
+  (bind (td err) (xal-mktemp-dir "xa_verify_ir")
+    (if err
+      err
+      (let* ((man (xal-path-join td "test.manifest"))
+             (paths (xal-st-xif-write-units td
+                      (list (cat "(def bump ((x i64)) -> i64 (+ x 1)) (def through (f) f)"
+                                 "(def read-len ((v (&vec i64))) -> i64 !io (print (len v)) (len v))")
+                            (cat "(def main () (let ((f (through bump))) (funcall f 41)))"
+                                 "(def borrow-demo () -> i64 !io (let (((v (!vec i64)) (vec 1 2 3))) (read-len v)))")) 0 nil))
+             (_w (bytes-write-file (bytes-concat paths) man 384))
+             (argv (list (car (sys-argv)) "--manifest" man "--compiler" comp "--json"
+                         "--out-elf" (xal-path-join td "out.elf") "--cache-dir" (xal-path-join td "cache")))
+             (modes (list nil t t nil))
+             (misses (list 2 2 0 0))
+             (problem (or (xal-st-verify-ir-modes argv modes misses)
+                          (xal-st-verify-ir-modes (append argv (list "--target" "aarch64-linux")) modes misses))))
+        (xal-rm-temp-dir td)
+        problem))))
+
 ;; Run reader parity, XAO1 escaping, cache/alias security, AArch64, and end-to-end ELF64 linker self-tests.
 (def xal-run-self-test-all ((comp str)) (!io !fs !exec !actors !try)
   (let ((rerr
@@ -1675,10 +1757,10 @@
                     ((and (not (equal comp "")) (null (xal-stat-quiet comp))) (cat "Compiler not found: " comp))
                     ((or (not (equal comp "")) (xal-stat-quiet "build/alien-compiler"))
                      (let* ((c (if (equal comp "") "build/alien-compiler" comp))
-                            (err (or (xal-st-xif-resolution c) (xal-st-xif-t9c-cross-unit c))))
+                            (err (or (xal-st-verify-ir c) (xal-st-xif-resolution c) (xal-st-xif-t9c-cross-unit c))))
                        (if err
                          err
-                         (let* ((_p (print "[PASS] XIF field resolution, Wave-2 aliases, reserved names, untyped cross-unit values and Wave-T9C cross-unit traits/impl coherence (x86-64 AIR)"))
+                         (let* ((_p (print "[PASS] Verified XAO cache isolation (both targets); XIF field resolution, aliases, names, cross-unit values and traits (x86-64 AIR)"))
                                 (qemu (xal-st-find-qemu))
                                 (aerr (xal-st-xif-adt-bases c qemu)))
                            (if aerr

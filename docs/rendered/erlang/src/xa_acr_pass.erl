@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 131 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 133 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xa_acr_p_starts_with_p/2, xa_acr_p_actor_stock_clo_p/1, xa_acr_pg_min_fns/0, xa_acr_pg_ntasks/0, xa_acr_pg_weigh_fns/3, xa_acr_pg_group_loop/5, xa_acr_pg_cap/2, xa_acr_pg_fn_groups/2, xa_acr_pg_p/1, xa_acr_verify_mod_par/2, xa_acr_audit_and_rewrite_mod/4, xa_acr_front/4, xa_acr_inline_dec_bytes_gs/0, xa_acr_inline_dec_bytes_r15/0, xa_acr_inline_poll_x64/3, xa_acr_inline_poll_a64/2, xa_acr_extract_jtbls/4, xa_acr_cfg_all_paths/8, xa_acr_verify_post_ra_cfg_norm/4, xa_acr_verify_post_ra_cfg_opts/3, xa_acr_verify_post_ra_cfg/2]).
+-export([xa_acr_p_starts_with_p/2, xa_acr_p_actor_stock_clo_p/1, xa_acr_pg_min_fns/0, xa_acr_pg_ntasks/0, xa_acr_pg_weigh_fns/3, xa_acr_pg_group_loop/5, xa_acr_pg_cap/2, xa_acr_pg_fn_groups/2, xa_acr_pg_p/1, xa_acr_verify_mod_par/2, xa_acr_audit_and_rewrite_mod/4, xa_acr_fr_fast/5, xa_acr_fr_seq/6, xa_acr_front/4, xa_acr_inline_dec_bytes_gs/0, xa_acr_inline_dec_bytes_r15/0, xa_acr_inline_poll_x64/3, xa_acr_inline_poll_a64/2, xa_acr_extract_jtbls_pfx/5, xa_acr_extract_jtbls/4, xa_acr_cfg_all_paths/8, xa_acr_verify_post_ra_cfg_norm_pfx/5, xa_acr_verify_post_ra_cfg_norm/4, xa_acr_verify_post_ra_cfg_opts/3, xa_acr_verify_post_ra_cfg/2]).
 
 %% Compare internal label prefixes without allocating slices for every audit or branch.
 xa_acr_p_starts_with_p(S, Pfx) ->
@@ -1901,7 +1901,7 @@ xa_acr_verify_mod_par(Mod, AllowPrivP) ->
             DmRes = xa_air_v_build_data_map_opts(xa_air_mod_data(Mod), #{}, ModPrivP, Ep),
             DataMap = al_car(DmRes),
             FmRes = xa_air_v_build_fn_map(Funcs, #{}, al_cdr(DmRes)),
-            FnMap = al_car(FmRes),
+            FnMap = xa_air_v_attach_eff_caps(Funcs, al_car(FmRes), ModPrivP),
             E1b = xa_air_v_check_all_entry_aliases(Funcs, FnMap, #{}, al_cdr(FmRes)),
             Tasks = xa_acr_mk_verify_tasks(
                 xa_acr_pg_fn_groups(Funcs, xa_acr_pg_ntasks()),
@@ -1920,10 +1920,6 @@ xa_acr_verify_mod_par(Mod, AllowPrivP) ->
 %% insert entry and loop-header rt_acr_poll calls, fix effects, and verify via stock AIR verifier.
 %% Large modules audit/rewrite and verify in ordered parallel groups (same result and first error).
 xa_acr_audit_and_rewrite_mod(Lmod, Cmod0b, BcloRefs0, PreemptP) ->
-    _Bchk = case (Cmod0b =:= nil orelse Cmod0b =:= []) of
-        true -> true;
-        false -> xa_borp_acr_reject(Cmod0b)
-    end,
     _D0 = xa_acr_p_audit_sexp_stk([xa_air_mod_data(Lmod)], "lmod-data"),
     _D1 = case (Cmod0b =:= nil orelse Cmod0b =:= []) of
         true -> true;
@@ -2136,7 +2132,6 @@ xa_acr_fr_fold(Rm, I, N, AccRev, NFns, NRw, NPolls, JitP, Seen, Bacc) ->
 
 %% Fused parallel front half for a parallel-size stage 1 (see the section comment); raises on any error, which
 %% xa-acr-front answers by replaying the canonical front half.
-% local
 xa_acr_fr_fast(Cmod0, TopFn, FnLblMap0, PreemptP, JitMsg) ->
     Sr = xa_air_l_scan_cmod(Cmod0, TopFn, nil),
     case al_truthy(xa_air_err_p(Sr)) of
@@ -2206,7 +2201,6 @@ xa_acr_fr_fast(Cmod0, TopFn, FnLblMap0, PreemptP, JitMsg) ->
 %% Canonical front half from a prepared module: the stock stage-1 body after frontend preparation (parallel
 %% 8-chunk or sequential lowering exactly as xa-air-m4b-stage1-user), the JIT-host rejection with jit-msg, and
 %% xa-acr-audit-and-rewrite-mod. Returns (top-fn fn-lbl-map cmod0b data-map lmod1 bclo-refs1 stats).
-% local
 xa_acr_fr_seq(Cmod0, TopFn, FnLblMap0, ParP, PreemptP, JitMsg) ->
     ResPr = case al_truthy(ParP) of
         true ->
@@ -2289,7 +2283,6 @@ xa_acr_fr_seq(Cmod0, TopFn, FnLblMap0, ParP, PreemptP, JitMsg) ->
 % !caps: (!jit !io !try)
 xa_acr_front(Forms, O2P, PreemptP, JitMsg) ->
     Cmod00 = xa_air_prep_cmod_opts(Forms, "all", true, nil, true, O2P, nil, nil, true),
-    _Bchk = xa_borp_acr_reject(Cmod00),
     Cmod0 = case al_truthy(PreemptP) of
         true -> xa_cmod_with_acr_preempt(Cmod00);
         false -> Cmod00
@@ -2298,7 +2291,10 @@ xa_acr_front(Forms, O2P, PreemptP, JitMsg) ->
     NF0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(Cmod0)) + xa_list_len(xa_cmod_xcmtops(Cmod0)))),
     FnLblMap0 = xa_air_build_fn_lbl_map(Cmod0, TopFn),
     Sb = xa_cmod_sandbox_p(Cmod0),
-    ParP = ((Sb =:= nil orelse Sb =:= []) andalso al_null(xa_cmod_caps(Cmod0)) andalso (NF0 >= 160)),
+    ParP = ((Sb =:= nil orelse Sb =:= []) andalso
+        al_null(xa_cmod_caps(Cmod0)) andalso
+        (NF0 >= 160) andalso
+        al_null(xa_air_wproof_module_proposals_p(Cmod0))),
     case (not al_truthy(ParP)) of
         true -> xa_acr_fr_seq(Cmod0, TopFn, FnLblMap0, nil, PreemptP, JitMsg);
         false ->
@@ -2340,11 +2336,11 @@ xa_acr_cfg_known_trap_p(Lbl) ->
 %% Update jump-table register tracking state across one non-terminating instruction using a strict
 %% whitelist matching xa-be-x64-emit-switch-jtbl so no clobber can spoof a jump-table dispatch.
 % local
-xa_acr_cfg_step_jtbl(Op, Ins, Jst) ->
+xa_acr_cfg_step_jtbl(Op, Ins, Jst, Tpfx) ->
     case (Op =:= 15) of
         true -> R = al_nth(1, Ins),
         Lbl = al_nth(2, Ins),
-        case (is_list(Lbl) andalso al_truthy(xa_acr_p_starts_with_p(Lbl, "xjtbl_"))) of
+        case (is_list(Lbl) andalso al_truthy(xa_acr_p_starts_with_p(Lbl, Tpfx))) of
             true -> [lea, R, Lbl];
             false -> nil
         end;
@@ -2551,7 +2547,7 @@ xa_acr_cfg_mk_raw(Bid, Icnt, PollP, Tkind, Targ, FallP, LblsRev) ->
 %% Partition normalized x86-64 IR into machine basic blocks, splitting immediately after every
 %% (call "rt_acr_poll") or verified inline decrement+jcc+cold-stub poll so every poll-free path is exact.
 % local
-xa_acr_cfg_split(Xs, Bid, Icnt, Jst, LblsRev, LblMap, RawAcc, ColdMap, DecB) ->
+xa_acr_cfg_split(Xs, Bid, Icnt, Jst, LblsRev, LblMap, RawAcc, ColdMap, DecB, Tpfx) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true ->
             case ((Icnt > 0) orelse (not (LblsRev =:= nil orelse LblsRev =:= []))) of
@@ -2581,7 +2577,8 @@ xa_acr_cfg_split(Xs, Bid, Icnt, Jst, LblsRev, LblMap, RawAcc, ColdMap, DecB) ->
                     xa_sb_put(InRes, Nbid, LblMap),
                     al_cons(Blk, RawAcc),
                     ColdMap,
-                    DecB
+                    DecB,
+                    Tpfx
                 );
                 false -> case (Op =:= 0) of
                     true -> Lbl = al_nth(1, Ins),
@@ -2598,7 +2595,8 @@ xa_acr_cfg_split(Xs, Bid, Icnt, Jst, LblsRev, LblMap, RawAcc, ColdMap, DecB) ->
                                 xa_sb_put(Lbl, Nbid_1, LblMap),
                                 al_cons(Blk_1, RawAcc),
                                 ColdMap,
-                                DecB
+                                DecB,
+                                Tpfx
                             );
                         false ->
                             xa_acr_cfg_split(
@@ -2610,11 +2608,12 @@ xa_acr_cfg_split(Xs, Bid, Icnt, Jst, LblsRev, LblMap, RawAcc, ColdMap, DecB) ->
                                 xa_sb_put(Lbl, Bid, LblMap),
                                 RawAcc,
                                 ColdMap,
-                                DecB
+                                DecB,
+                                Tpfx
                             )
                     end;
                     false -> case ((Op =:= 50) orelse (Op =:= 51) orelse (Op =:= 191)) of
-                        true -> xa_acr_cfg_split(Rest, Bid, Icnt, Jst, LblsRev, LblMap, RawAcc, ColdMap, DecB);
+                        true -> xa_acr_cfg_split(Rest, Bid, Icnt, Jst, LblsRev, LblMap, RawAcc, ColdMap, DecB, Tpfx);
                         false -> case (Op =:= 9) of
                             true -> Tgt = al_nth(1, Ins),
                             Nic = al_wrap((Icnt + 1)),
@@ -2629,7 +2628,8 @@ xa_acr_cfg_split(Xs, Bid, Icnt, Jst, LblsRev, LblMap, RawAcc, ColdMap, DecB) ->
                                     LblMap,
                                     al_cons(Blk_2, RawAcc),
                                     ColdMap,
-                                    DecB
+                                    DecB,
+                                    Tpfx
                                 );
                                 false -> case al_truthy(xa_acr_cfg_known_trap_p(Tgt)) of
                                     true -> HasUd2 = ((is_list(Rest) andalso Rest =/= []) andalso
@@ -2653,9 +2653,10 @@ xa_acr_cfg_split(Xs, Bid, Icnt, Jst, LblsRev, LblMap, RawAcc, ColdMap, DecB) ->
                                         LblMap,
                                         al_cons(Blk_3, RawAcc),
                                         ColdMap,
-                                        DecB
+                                        DecB,
+                                        Tpfx
                                     );
-                                    false -> xa_acr_cfg_split(Rest, Bid, Nic, nil, LblsRev, LblMap, RawAcc, ColdMap, DecB)
+                                    false -> xa_acr_cfg_split(Rest, Bid, Nic, nil, LblsRev, LblMap, RawAcc, ColdMap, DecB, Tpfx)
                                 end
                             end;
                             false -> case ((Op =:= 5) orelse (Op =:= 6)) of
@@ -2669,7 +2670,8 @@ xa_acr_cfg_split(Xs, Bid, Icnt, Jst, LblsRev, LblMap, RawAcc, ColdMap, DecB) ->
                                     LblMap,
                                     al_cons(Blk_4, RawAcc),
                                     ColdMap,
-                                    DecB
+                                    DecB,
+                                    Tpfx
                                 );
                                 false -> case ((Op =:= 7) orelse (Op =:= 8)) of
                                     true -> Blk_5 = xa_acr_cfg_mk_raw(Bid, al_wrap((Icnt + 1)), nil, jmp, al_nth(1, Ins), nil, LblsRev),
@@ -2682,7 +2684,8 @@ xa_acr_cfg_split(Xs, Bid, Icnt, Jst, LblsRev, LblMap, RawAcc, ColdMap, DecB) ->
                                         LblMap,
                                         al_cons(Blk_5, RawAcc),
                                         ColdMap,
-                                        DecB
+                                        DecB,
+                                        Tpfx
                                     );
                                     false -> case (Op =:= 21) of
                                         true -> Blk_6 = xa_acr_cfg_mk_raw(Bid, al_wrap((Icnt + 1)), nil, ret, nil, nil, LblsRev),
@@ -2695,7 +2698,8 @@ xa_acr_cfg_split(Xs, Bid, Icnt, Jst, LblsRev, LblMap, RawAcc, ColdMap, DecB) ->
                                             LblMap,
                                             al_cons(Blk_6, RawAcc),
                                             ColdMap,
-                                            DecB
+                                            DecB,
+                                            Tpfx
                                         );
                                         false -> case (Op =:= 60) of
                                             true -> R = al_nth(1, Ins),
@@ -2726,18 +2730,20 @@ xa_acr_cfg_split(Xs, Bid, Icnt, Jst, LblsRev, LblMap, RawAcc, ColdMap, DecB) ->
                                                 LblMap,
                                                 al_cons(Blk_7, RawAcc),
                                                 ColdMap,
-                                                DecB
+                                                DecB,
+                                                Tpfx
                                             );
                                             false -> xa_acr_cfg_split(
                                                 Rest,
                                                 Bid,
                                                 al_wrap((Icnt + 1)),
-                                                xa_acr_cfg_step_jtbl(Op, Ins, Jst),
+                                                xa_acr_cfg_step_jtbl(Op, Ins, Jst, Tpfx),
                                                 LblsRev,
                                                 LblMap,
                                                 RawAcc,
                                                 ColdMap,
-                                                DecB
+                                                DecB,
+                                                Tpfx
                                             )
                                         end
                                     end
@@ -2761,36 +2767,36 @@ xa_acr_cfg_lbls_has_pfx_p(Lbls, Pfx) ->
     end.
 
 %% Collect local block IDs for one switch jump table starting immediately after its jmp-r block:
-%% contiguous xjta_* trampoline blocks up through the switch's xjtd_* default block.
+%% contiguous <objpfx>xjta_* trampoline blocks up through the switch's <objpfx>xjtd_* default block.
 % local
-xa_acr_cfg_scan_local_jtbl(RawVec, I, Nb, Acc) ->
+xa_acr_cfg_scan_local_jtbl(RawVec, I, Nb, Apfx, Dpfx, Acc) ->
     case (I >= Nb) of
         true -> lists:reverse(Acc);
         false ->
             Lbls = al_nth(6, al_at(RawVec, I)),
-            case al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, "xjta_")) of
-                true -> xa_acr_cfg_scan_local_jtbl(RawVec, al_wrap((I + 1)), Nb, al_cons(I, Acc));
-                false -> case al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, "xjtd_")) of
+            case al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, Apfx)) of
+                true -> xa_acr_cfg_scan_local_jtbl(RawVec, al_wrap((I + 1)), Nb, Apfx, Dpfx, al_cons(I, Acc));
+                false -> case al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, Dpfx)) of
                     true -> lists:reverse(al_cons(I, Acc));
                     false -> case al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, ".Lswdr_")) of
-                        true -> xa_acr_cfg_scan_local_jtbl(RawVec, al_wrap((I + 1)), Nb, Acc);
+                        true -> xa_acr_cfg_scan_local_jtbl(RawVec, al_wrap((I + 1)), Nb, Apfx, Dpfx, Acc);
                         false -> lists:reverse(Acc)
                     end
                 end
             end
     end.
 
-%% Fallback: collect all block IDs in the function carrying any xjta_* or xjtd_* label.
+%% Fallback: collect all block IDs in the function carrying any <objpfx>xjta_* or <objpfx>xjtd_* label.
 % local
-xa_acr_cfg_all_jtbl_targets(RawVec, I, Nb, Acc) ->
+xa_acr_cfg_all_jtbl_targets(RawVec, I, Nb, Apfx, Dpfx, Acc) ->
     case (I >= Nb) of
         true -> lists:reverse(Acc);
         false ->
             Lbls = al_nth(6, al_at(RawVec, I)),
-            case (al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, "xjta_")) orelse
-                al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, "xjtd_"))) of
-                true -> xa_acr_cfg_all_jtbl_targets(RawVec, al_wrap((I + 1)), Nb, al_cons(I, Acc));
-                false -> xa_acr_cfg_all_jtbl_targets(RawVec, al_wrap((I + 1)), Nb, Acc)
+            case (al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, Apfx)) orelse
+                al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, Dpfx))) of
+                true -> xa_acr_cfg_all_jtbl_targets(RawVec, al_wrap((I + 1)), Nb, Apfx, Dpfx, al_cons(I, Acc));
+                false -> xa_acr_cfg_all_jtbl_targets(RawVec, al_wrap((I + 1)), Nb, Apfx, Dpfx, Acc)
             end
     end.
 
@@ -2802,9 +2808,9 @@ xa_acr_cfg_add_succ(Dst, Succs) ->
         false -> al_cons(Dst, Succs)
     end.
 
-%% Walk newly prepended cmod .data entries (from cur down to stop-tail) and map each xjtbl_* label
+%% Walk newly prepended cmod .data entries (from cur down to stop-tail) and map each <tpfx>* label
 %% to its list of target label strings for exact post-RA x86-64 jump-table CFG verification.
-xa_acr_extract_jtbls(Cur, StopTail, Tgts, Acc) ->
+xa_acr_extract_jtbls_pfx(Cur, StopTail, Tgts, Acc, Tpfx) ->
     case ((Cur =:= nil orelse Cur =:= []) orelse (Cur =:= StopTail)) of
         true -> Acc;
         false ->
@@ -2814,16 +2820,20 @@ xa_acr_extract_jtbls(Cur, StopTail, Tgts, Acc) ->
                 false -> -1
             end,
             case ((Op =:= 47) andalso al_pairp(al_cdr(It)) andalso is_list(al_nth(1, It))) of
-                true -> xa_acr_extract_jtbls(al_cdr(Cur), StopTail, al_cons(al_nth(1, It), Tgts), Acc);
+                true -> xa_acr_extract_jtbls_pfx(al_cdr(Cur), StopTail, al_cons(al_nth(1, It), Tgts), Acc, Tpfx);
                 false -> case ((Op =:= 0) andalso
                     al_pairp(al_cdr(It)) andalso
                     is_list(al_nth(1, It)) andalso
-                    al_truthy(xa_acr_p_starts_with_p(al_nth(1, It), "xjtbl_"))) of
-                    true -> xa_acr_extract_jtbls(al_cdr(Cur), StopTail, nil, xa_sb_put(al_nth(1, It), Tgts, Acc));
-                    false -> xa_acr_extract_jtbls(al_cdr(Cur), StopTail, nil, Acc)
+                    al_truthy(xa_acr_p_starts_with_p(al_nth(1, It), Tpfx))) of
+                    true -> xa_acr_extract_jtbls_pfx(al_cdr(Cur), StopTail, nil, xa_sb_put(al_nth(1, It), Tgts, Acc), Tpfx);
+                    false -> xa_acr_extract_jtbls_pfx(al_cdr(Cur), StopTail, nil, Acc, Tpfx)
                 end
             end
     end.
+
+%% Whole-program wrapper for `xa-acr-extract-jtbls-pfx` matching unprefixed `xjtbl_*` labels.
+xa_acr_extract_jtbls(Cur, StopTail, Tgts, Acc) ->
+    xa_acr_extract_jtbls_pfx(Cur, StopTail, Tgts, Acc, "xjtbl_").
 
 %% Resolve a table's target labels to unique blocks, including repeated default slots and aliases.
 % local
@@ -2850,7 +2860,7 @@ xa_acr_cfg_resolve_jtbl_tgts(Tgts, LblMap, FnName, Tlbl, Seen, Acc) ->
 
 %% Resolve raw machine blocks into (list icnt-vec succs-vec ext-vec) representing the poll-free CFG.
 % local
-xa_acr_cfg_resolve(RawVec, I, Nb, LblMap, JtblMap, FnName, IcAcc, ScAcc, ExAcc) ->
+xa_acr_cfg_resolve(RawVec, I, Nb, LblMap, JtblMap, FnName, Apfx, Dpfx, IcAcc, ScAcc, ExAcc) ->
     case (I >= Nb) of
         true ->
             [
@@ -2894,10 +2904,10 @@ xa_acr_cfg_resolve(RawVec, I, Nb, LblMap, JtblMap, FnName, IcAcc, ScAcc, ExAcc) 
                             end;
                             false -> case (not (JtblMap =:= nil orelse JtblMap =:= [])) of
                                 true -> error(xa_cat4("acr-cfg: jump table ", al_str(Targ), " missing from .data metadata in ", FnName));
-                                false -> Loc = xa_acr_cfg_scan_local_jtbl(RawVec, NextBid, Nb, nil),
+                                false -> Loc = xa_acr_cfg_scan_local_jtbl(RawVec, NextBid, Nb, Apfx, Dpfx, nil),
                                 Tgts_1 = case (not (Loc =:= nil orelse Loc =:= [])) of
                                     true -> Loc;
-                                    false -> xa_acr_cfg_all_jtbl_targets(RawVec, 0, Nb, nil)
+                                    false -> xa_acr_cfg_all_jtbl_targets(RawVec, 0, Nb, Apfx, Dpfx, nil)
                                 end,
                                 case (Tgts_1 =:= nil orelse Tgts_1 =:= []) of
                                     true -> error(("acr-cfg: switch jump table has no local xjta_/xjtd_ targets in " ++ FnName));
@@ -2919,6 +2929,8 @@ xa_acr_cfg_resolve(RawVec, I, Nb, LblMap, JtblMap, FnName, IcAcc, ScAcc, ExAcc) 
                 LblMap,
                 JtblMap,
                 FnName,
+                Apfx,
+                Dpfx,
                 al_cons(Icnt, IcAcc),
                 al_cons(al_car(Res), ScAcc),
                 al_cons(al_cdr(Res), ExAcc)
@@ -2959,17 +2971,17 @@ xa_acr_cfg_local_lbl_p(Lbl) ->
             xa_acr_p_starts_with_p(Lbl, ".L")
     end.
 
-%% True iff a block's labels include a global entry label other than an xjta_/xjtd_ jump-table target, which
-%% is entered only through a jtbl edge (enforced by xa-acr-cfg-check-jtbl-covered).
+%% True iff a block's labels include a global entry label other than an <objpfx>xjta_/<objpfx>xjtd_ jump-table target,
+%% which is entered only through a jtbl edge (enforced by xa-acr-cfg-check-jtbl-covered).
 % local
-xa_acr_cfg_lbls_global_p(Lbls) ->
+xa_acr_cfg_lbls_global_p(Lbls, Apfx, Dpfx) ->
     case (Lbls =:= nil orelse Lbls =:= []) of
         true -> nil;
         false -> case ((not al_truthy(xa_acr_cfg_local_lbl_p(al_car(Lbls)))) andalso
-            (not al_truthy(xa_acr_p_starts_with_p(al_car(Lbls), "xjta_"))) andalso
-            (not al_truthy(xa_acr_p_starts_with_p(al_car(Lbls), "xjtd_")))) of
+            (not al_truthy(xa_acr_p_starts_with_p(al_car(Lbls), Apfx))) andalso
+            (not al_truthy(xa_acr_p_starts_with_p(al_car(Lbls), Dpfx)))) of
             true -> true;
-            false -> xa_acr_cfg_lbls_global_p(al_cdr(Lbls))
+            false -> xa_acr_cfg_lbls_global_p(al_cdr(Lbls), Apfx, Dpfx)
         end
     end.
 
@@ -3027,31 +3039,31 @@ xa_acr_cfg_lbls_in_refs_p(Lbls, Refs) ->
 %% landing pad that runtime unwind enters directly. An unreferenced local label (dead code left behind by -O2
 %% jump threading) never executes, so its block is not a root.
 % local
-xa_acr_cfg_collect_roots(RawVec, I, Nb, Refs, Acc) ->
+xa_acr_cfg_collect_roots(RawVec, I, Nb, Refs, Apfx, Dpfx, Acc) ->
     case (I >= Nb) of
         true -> lists:reverse(Acc);
         false ->
             Lbls = al_nth(6, al_at(RawVec, I)),
             case ((I =:= 0) orelse
-                al_truthy(xa_acr_cfg_lbls_global_p(Lbls)) orelse
+                al_truthy(xa_acr_cfg_lbls_global_p(Lbls, Apfx, Dpfx)) orelse
                 al_truthy(xa_acr_cfg_lbls_in_refs_p(Lbls, Refs))) of
-                true -> xa_acr_cfg_collect_roots(RawVec, al_wrap((I + 1)), Nb, Refs, al_cons(I, Acc));
-                false -> xa_acr_cfg_collect_roots(RawVec, al_wrap((I + 1)), Nb, Refs, Acc)
+                true -> xa_acr_cfg_collect_roots(RawVec, al_wrap((I + 1)), Nb, Refs, Apfx, Dpfx, al_cons(I, Acc));
+                false -> xa_acr_cfg_collect_roots(RawVec, al_wrap((I + 1)), Nb, Refs, Apfx, Dpfx, Acc)
             end
     end.
 
-%% Fail closed if any xjta_/xjtd_ jump-table target block was not claimed by at least one jtbl edge.
+%% Fail closed if any <objpfx>xjta_/<objpfx>xjtd_ jump-table target block was not claimed by at least one jtbl edge.
 % local
-xa_acr_cfg_check_jtbl_covered(RawVec, I, Nb, HasIn, FnName) ->
+xa_acr_cfg_check_jtbl_covered(RawVec, I, Nb, HasIn, FnName, Apfx, Dpfx) ->
     case (I >= Nb) of
         true -> true;
         false ->
             Lbls = al_nth(6, al_at(RawVec, I)),
-            case ((al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, "xjta_")) orelse
-                    al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, "xjtd_"))) andalso
+            case ((al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, Apfx)) orelse
+                    al_truthy(xa_acr_cfg_lbls_has_pfx_p(Lbls, Dpfx))) andalso
                 (not al_truthy(xa_sb_has_p(I, HasIn)))) of
                 true -> error(xa_cat4("acr-cfg: unclaimed jump-table target in ", FnName, " at block ", al_str(I)));
-                false -> xa_acr_cfg_check_jtbl_covered(RawVec, al_wrap((I + 1)), Nb, HasIn, FnName)
+                false -> xa_acr_cfg_check_jtbl_covered(RawVec, al_wrap((I + 1)), Nb, HasIn, FnName, Apfx, Dpfx)
             end
     end.
 
@@ -3167,21 +3179,23 @@ xa_acr_cfg_all_paths(B, Nb, State, Mx, IcntV, SuccsV, FnName, Prefix) ->
         end
     end.
 
-%% Verify post-RA numeric IR from the peepholer, which has already normalized every opcode.
-%% r15-p selects the sole accepted inline decrement encoding (nil = GS-mode ELF, truthy = tc-r15 Android obj).
-%% An exact .data jump-table map, when supplied, still controls all indirect-switch edges.
-xa_acr_verify_post_ra_cfg_norm(FnName, Insts, JtblMap, R15P) ->
+%% Verify post-RA numeric IR from the peepholer with an explicit unit label prefix (`""` for whole-program builds,
+%% `objid` for XAO units) so `<objpfx>xjtbl_*` / `<objpfx>xjta_*` / `<objpfx>xjtd_*` switch tables verify fail-closed.
+xa_acr_verify_post_ra_cfg_norm_pfx(FnName, Insts, JtblMap, R15P, Pfx) ->
     Insts_1 = Insts,
     case (Insts_1 =:= nil orelse Insts_1 =:= []) of
         true -> error(("acr-cfg: empty IR for " ++ FnName));
         false ->
+            Tpfx = (Pfx ++ "xjtbl_"),
+            Apfx = (Pfx ++ "xjta_"),
+            Dpfx = (Pfx ++ "xjtd_"),
             AddrRefs = xa_acr_cfg_addr_refs(Insts_1, #{}),
             ColdMap = xa_acr_cfg_scan_cold_stubs(Insts_1, AddrRefs, #{}),
             DecB = case al_truthy(R15P) of
                 true -> xa_acr_inline_dec_bytes_r15();
                 false -> xa_acr_inline_dec_bytes_gs()
             end,
-            Sr = xa_acr_cfg_split(Insts_1, 0, 0, nil, nil, #{}, nil, ColdMap, DecB),
+            Sr = xa_acr_cfg_split(Insts_1, 0, 0, nil, nil, #{}, nil, ColdMap, DecB, Tpfx),
             RawBlks = al_car(Sr),
             LblMap = al_cdr(Sr),
             RawVec = xa_air_list_to_vec(RawBlks),
@@ -3189,13 +3203,13 @@ xa_acr_verify_post_ra_cfg_norm(FnName, Insts, JtblMap, R15P) ->
             case (Nb =< 0) of
                 true -> error(("acr-cfg: no machine blocks for " ++ FnName));
                 false ->
-                    Rr = xa_acr_cfg_resolve(RawVec, 0, Nb, LblMap, JtblMap, FnName, nil, nil, nil),
+                    Rr = xa_acr_cfg_resolve(RawVec, 0, Nb, LblMap, JtblMap, FnName, Apfx, Dpfx, nil, nil, nil),
                     IcntV = al_nth(0, Rr),
                     SuccsV = al_nth(1, Rr),
                     ExtV = al_nth(2, Rr),
                     HasIn = xa_acr_cfg_collect_indeg(RawVec, SuccsV, 0, Nb, #{}),
-                    _Jcov = xa_acr_cfg_check_jtbl_covered(RawVec, 0, Nb, HasIn, FnName),
-                    Roots = xa_acr_cfg_collect_roots(RawVec, 0, Nb, AddrRefs, nil),
+                    _Jcov = xa_acr_cfg_check_jtbl_covered(RawVec, 0, Nb, HasIn, FnName, Apfx, Dpfx),
+                    Roots = xa_acr_cfg_collect_roots(RawVec, 0, Nb, AddrRefs, Apfx, Dpfx, nil),
                     _E = xa_acr_cfg_check_entry_tail(Roots, #{}, SuccsV, ExtV, FnName),
                     Mx = xa_acr_cfg_all_paths(0, Nb, nil, 0, IcntV, SuccsV, FnName, "acr-cfg: poll-free cycle detected in "),
                     case (Mx > 100000) of
@@ -3204,6 +3218,12 @@ xa_acr_verify_post_ra_cfg_norm(FnName, Insts, JtblMap, R15P) ->
                     end
             end
     end.
+
+%% Verify post-RA numeric IR from the peepholer, which has already normalized every opcode.
+%% r15-p selects the sole accepted inline decrement encoding (nil = GS-mode ELF, truthy = tc-r15 Android obj).
+%% An exact .data jump-table map, when supplied, still controls all indirect-switch edges.
+xa_acr_verify_post_ra_cfg_norm(FnName, Insts, JtblMap, R15P) ->
+    xa_acr_verify_post_ra_cfg_norm_pfx(FnName, Insts, JtblMap, R15P, "").
 
 %% Normalize symbolic and mixed-opcode fixtures before using the numeric verifier (defaults to GS mode).
 xa_acr_verify_post_ra_cfg_opts(FnName, IrList, JtblMap) ->

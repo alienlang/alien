@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 207 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 208 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -365,11 +365,11 @@ func xaAirOptHBothFixAttrsP(attrs any) any {
 	return alAnd(pairp(attrs), func() any { return xaAirOptHBothFixAttrsLoop(attrs, 0) })
 }
 
-// Returns the logical complement predicate key for proven-fixnum AIR-H comparisons (`lt <-> ge`, `le <-> gt`), else nil.
+// Returns the logical complement predicate key for AIR-H fixnum and AIR-L integer comparisons, else nil.
 func xaAirOptGvnNegKey(key any) any {
-	if ((!stringp(key)) || (alLen(key) < 11) || (!(alAt(key, 0) == 104)) || (!(alAt(key, 2) == 102))) {
+	if ((!stringp(key)) || (alLen(key) < 5)) {
 		return nil
-	} else {
+	} else if ((alAt(key, 0) == 104) && (alLen(key) >= 11) && (alAt(key, 2) == 102)) {
 		p := alSub(key, 0, 11)
 		if alEqual(p, "h.fxcmp.lt:") {
 			return alCat("h.fxcmp.ge:", alSub(key, 11, alLen(key)))
@@ -382,6 +382,10 @@ func xaAirOptGvnNegKey(key any) any {
 		} else {
 			return nil
 		}
+	} else if ((alAt(key, 0) == 108) && (alAt(key, 1) == 46)) {
+		return xaAirOptGvnNegLKey(key)
+	} else {
+		return nil
 	}
 }
 
@@ -441,11 +445,14 @@ func xaAirOptGvnOpP(op any, hi any) any {
 							} else if (c2 == 105) {
 								return alEqual(op, "l.i64.to.ptr")
 							} else if (c2 == 108) {
-								return (alEqual(op, "l.load.imm") || alEqual(op, "l.load"))
+								return (alEqual(op, "l.load.imm") ||
+									alEqual(op, "l.load") ||
+									alEqual(op, "l.lt") ||
+									alEqual(op, "l.le"))
 							} else if (c2 == 110) {
 								return alEqual(op, "l.ne")
 							} else if (c2 == 117) {
-								return alEqual(op, "l.ult")
+								return (alEqual(op, "l.ult") || alEqual(op, "l.ule") || alEqual(op, "l.ugt") || alEqual(op, "l.uge"))
 							} else if (c2 == 118) {
 								return alEqual(op, "l.val.bits")
 							} else {
@@ -575,14 +582,12 @@ func xaAirOptGvnFxcmpKey(op any, a any, b any) any {
 	}
 }
 
-// Keys equality-to-immediate and unsigned bounds tests, preserving the direction of l.ult.
+// Keys AIR-L integer comparison tests, canonicalizing only symmetric equality/inequality (`l.eq`/`l.ne`).
 func xaAirOptGvnTestKey(op any, a any, b any) any {
 	if (alEq(xaAirVOpTag(a), alSym("var")) && alEq(xaAirVOpTag(b), alSym("imm-i"))) {
 		return alCat(op, ":i", alStr(xaAirVOpArg1(b)), ":", xaAirVOpArg1(a))
-	} else if ((!(alEqual(op, "l.ult"))) &&
-		alEq(xaAirVOpTag(b), alSym("var")) &&
-		alEq(xaAirVOpTag(a), alSym("imm-i"))) {
-		return alCat(op, ":i", alStr(xaAirVOpArg1(a)), ":", xaAirVOpArg1(b))
+	} else if (alEq(xaAirVOpTag(b), alSym("var")) && alEq(xaAirVOpTag(a), alSym("imm-i"))) {
+		return alCat(op, func() any { if (alEqual(op, "l.eq") || alEqual(op, "l.ne")) { return ":i" }; return ":ri" }(), alStr(xaAirVOpArg1(a)), ":", xaAirVOpArg1(b))
 	} else if (alEq(xaAirVOpTag(a), alSym("var")) && alEq(xaAirVOpTag(b), alSym("var"))) {
 		an := xaAirVOpArg1(a)
 		return alCat(op, ":v", alStr(alLen(an)), ":", an, xaAirVOpArg1(b))
@@ -644,14 +649,8 @@ func xaAirOptGvnKey(op any, args any, attrs any, hi any, valtbl any) any {
 		} else {
 			return xaAirOptGvnArithKey(args, "#l.and|")
 		}
-	} else if ((!alTruthy(hi)) && (alEqual(op, "l.eq") || alEqual(op, "l.ne") || alEqual(op, "l.ult"))) {
+	} else if ((!alTruthy(hi)) && (attrs == nil) && alTruthy(xaAirOptLCmpOpP(op))) {
 		return xaAirOptGvnTestKey(op, a, b)
-	} else if ((!alTruthy(hi)) &&
-		(alEqual(op, "l.gt") || alEqual(op, "l.ge")) &&
-		alEq(atag, alSym("var")) &&
-		alEq(btag, alSym("imm-i")) &&
-		alEqual(xaAirVOpArg1(b), 0)) {
-		return alCat(op, ":i0:", xaAirVOpArg1(a))
 	} else if ((!alTruthy(hi)) &&
 		(alEqual(op, "l.load.imm") || alEqual(op, "l.load")) &&
 		alEq(atag, alSym("imm-type")) &&
@@ -1149,15 +1148,11 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any
 						},
 					)
 				} else {
-					return (alEqual(op, "l.eq") ||
-						alEqual(op, "l.ne") ||
-						alEqual(op, "l.ult") ||
-						alEqual(op, "l.gt") ||
-						alEqual(op, "l.ge"))
+					return xaAirOptLCmpOpP(op)
 				}
 			}()
 			known := func() any { if (alTruthy(pred) && alTruthy(avNonempty)) { return nth(3, alGet(avM, alCat("?", key))) }; return nil }()
-			if (!(known == nil)) {
+			if ((!(known == nil)) && (alTruthy(hi) || alTruthy(xaAirVTypeIsP(xaAirVDstType(dst), "b1")))) {
 				src := func() any { if pairp(ie) { return alHead(ie) }; return nil }()
 				truth := alEq(known, alSym("true"))
 				prefix := func() any { if alTruthy(chg) { return acc }; return xaAirOptGvnPrefix(insts, 0, i, nil) }()
@@ -5357,9 +5352,10 @@ func xaAirOptLKindGuardFold(fn any) any {
 // box sinking (xa-air-opt-licm-sink-fn), branchless f64 min/max fusion (xa-air-opt-l-fminmax-fn), natural-loop
 // invariant code motion (xa-air-opt-licm-fn), on `loop-opt` functions the counted-loop pass (xa-air-opt-loop-fn) and
 // straight-line bounds-check window coalescing (xa-air-opt-bw-fn), and, last, writable-flag threading between chained
-// in-place FBIP updates (xa-air-opt-pwf-fn, final CFG).
+// in-place FBIP updates (xa-air-opt-pwf-fn, final CFG); W13-C first drops stale peer facts (xa-air-wproof-peer-drop)
+// and last revalidates (or demotes) `wproof` sites on the result.
 func xaAirOptLFn(fn0 any) any {
-	f0 := xaAirOptLFminmaxFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLFnCore(fn0))))
+	f0 := xaAirOptLFminmaxFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLFnCore(xaAirWproofPeerDrop(fn0)))))
 	f1 := xaAirOptLicmFn(f0)
 	caps1 := xaAirFnCaps(f1)
 	f2 := func() any {
@@ -5372,14 +5368,14 @@ func xaAirOptLFn(fn0 any) any {
 			return f1
 		}
 	}()
-	return xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(f2))))
+	return xaAirWproofLCheck(xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLUnrollScanFn(f2)))))))
 }
 
 // The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and
 // strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
 // reduction folds the branches they decide.
 func xaAirOptLFnCore(fn0 any) any {
-	fn := xaAirOptLDomPropFn(xaAirOptKbFn(xaAirOptKbF64Fn(xaAirOptLKindGuardFold(fn0))))
+	fn := xaAirOptLDomPropFn(xaAirOptKdFn(xaAirOptKbFn(xaAirOptKbF64Fn(xaAirOptLKindGuardFold(fn0)))))
 	blocks0 := xaAirFnBlocks(fn)
 	valtbl0 := xaAirFnValtbl(fn)
 	blkidx0 := xaAirFnBlkidx(fn)
@@ -5515,7 +5511,8 @@ func xaAirOptLMod(lmod any) any {
 	if (!(pairp(lmod) && alEq(alHead(lmod), alSym("air-mod")))) {
 		return xaAirErr("xa-air-opt-l-mod: expected air-mod record")
 	} else {
-		fns1 := xaAirOptLFnsLoop(xaAirModFuncs(lmod), nil)
+		fns0 := xaAirOptKdModPass(xaAirModFuncs(lmod), xaAirModData(lmod))
+		fns1 := xaAirOptLFnsLoop(fns0, nil)
 		privP := xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged")
 		fns := xaAirLFixEffectsOpts(fns1, privP)
 		return xaAirOk(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns, xaAirModAttrs(lmod)))
@@ -5531,7 +5528,15 @@ func xaAirOptLIdxConstDisp(idxOp any, scOp any, dispOp any, ci64M any) any {
 	} else {
 		k := alTail(kc)
 		sc := xaAirVOpArg1(scOp)
-		d := func() any { if (dispOp == nil) { return 0 }; return func() any { if alEq(xaAirVOpTag(dispOp), alSym("imm-i")) { return xaAirVOpArg1(dispOp) }; return nil }() }()
+		d := func() any {
+			if (dispOp == nil) {
+				return 0
+			} else if alEq(xaAirVOpTag(dispOp), alSym("imm-i")) {
+				return xaAirVOpArg1(dispOp)
+			} else {
+				return nil
+			}
+		}()
 		if ((d == nil) ||
 			(!numberp(k)) ||
 			(!numberp(sc)) ||
@@ -5642,5 +5647,36 @@ func xaAirOptLSrVoidInst(insts any, i any, n any, valtbl any, blocks any, tag0M 
 		xaAirOptLSrAcc(insts, i, ins1, acc, chg, schg1),
 		alOr(chg, func() any { return schg1 }),
 	)
+}
+
+// Returns the logical complement key for an AIR-L integer comparison predicate key (`l.eq:`..`l.ugt:`), else nil.
+// local
+func xaAirOptGvnNegLKey(key any) any {
+	n := alLen(key)
+	p5 := alSub(key, 0, 5)
+	p6 := func() any { if (n >= 6) { return alSub(key, 0, 6) }; return "" }()
+	if alEqual(p5, "l.eq:") {
+		return alCat("l.ne:", alSub(key, 5, n))
+	} else if alEqual(p5, "l.ne:") {
+		return alCat("l.eq:", alSub(key, 5, n))
+	} else if alEqual(p5, "l.lt:") {
+		return alCat("l.ge:", alSub(key, 5, n))
+	} else if alEqual(p5, "l.ge:") {
+		return alCat("l.lt:", alSub(key, 5, n))
+	} else if alEqual(p5, "l.le:") {
+		return alCat("l.gt:", alSub(key, 5, n))
+	} else if alEqual(p5, "l.gt:") {
+		return alCat("l.le:", alSub(key, 5, n))
+	} else if alEqual(p6, "l.ult:") {
+		return alCat("l.uge:", alSub(key, 6, n))
+	} else if alEqual(p6, "l.uge:") {
+		return alCat("l.ult:", alSub(key, 6, n))
+	} else if alEqual(p6, "l.ule:") {
+		return alCat("l.ugt:", alSub(key, 6, n))
+	} else if alEqual(p6, "l.ugt:") {
+		return alCat("l.ule:", alSub(key, 6, n))
+	} else {
+		return nil
+	}
 }
 

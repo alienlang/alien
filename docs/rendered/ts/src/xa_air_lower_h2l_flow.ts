@@ -658,6 +658,8 @@ export function xaAirH2lIsF64BoxCandP(op: unknown, args: unknown, origArgs: unkn
         return true;
       } else if ((!(ca === null))) {
         return null;
+      } else if (al_truthy(xaAirH2lFmaInlineP(cname, args, origArgs, kmap))) {
+        return true;
       } else if (((!(xaAirH2lF64BinLop(cname) === null)) &&
         (xaListLen(args) === 3n) &&
         al_equal(xaAirVOpType(nth(1n, args), valtbl), "val") &&
@@ -812,12 +814,11 @@ export function xaAirH2lScanF64UsesInsts(insts: unknown, i: unknown, n: unknown,
     const dsts = xaAirInstDsts(ins);
     const origArgs = xaAirInstArgs(ins);
     const args = xaAirH2lSubstOps(origArgs, subst);
-    const ckind = (
-      (al_equal(op, "h.check") &&
-        al_truthy(xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0n, args)), nth(1n, args), kmap)))
-        ? sym("skip")
-        : xaAirH2lIsF64ConsumerOpP(op, args, dsts, xaAirInstAttrs(ins), valtbl)
-    );
+    const ckind = ((al_equal(op, "h.check") &&
+      al_truthy(xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0n, args)), nth(1n, args), kmap))) ? sym("skip") : ((al_equal(op, "call.rt") &&
+      pairp(dsts) &&
+      (xaAirVGetAttr(xaAirInstAttrs(ins), "cap") === null) &&
+      al_truthy(xaAirH2lFmaInlineP(xaAirVCalleeName(args), args, origArgs, kmap))) ? sym("fma") : xaAirH2lIsF64ConsumerOpP(op, args, dsts, xaAirInstAttrs(ins), valtbl)));
     const nmb = (al_eq(ckind, sym("skip")) ? mustBox : (al_eq(ckind, sym("unbox")) ? xaAirH2lMarkF64Arg(nth(0n, args), nth(0n, origArgs), b, null, null, null, defBlk, kmap, pbox, mustBox) : (al_eq(ckind, sym("sqrt")) ? xaAirH2lMarkF64Arg(nth(1n, args), nth(1n, origArgs), b, null, null, null, defBlk, kmap, pbox, mustBox) : (al_eq(ckind, sym("f64-to-str")) ? xaAirH2lMarkF64Arg(nth(1n, args), nth(1n, origArgs), b, null, null, null, defBlk, kmap, pbox, mustBox) : (al_eq(ckind, sym("f64-set")) ? (() => {
       const mb1 = xaAirH2lMarkVarsStk([nth(1n, origArgs), nth(2n, origArgs)], subst, mustBox);
       return xaAirH2lMarkF64Arg(nth(3n, args), nth(3n, origArgs), b, null, null, null, defBlk, kmap, pbox, mb1);
@@ -827,10 +828,10 @@ export function xaAirH2lScanF64UsesInsts(insts: unknown, i: unknown, n: unknown,
     })() : ((al_eq(ckind, sym("f64-sc1")) || al_eq(ckind, sym("f64-sc2"))) ? (() => {
       const si = xaAirH2lF64vScIdx(ckind);
       return xaAirH2lMarkF64Arg(nth(si, args), nth(si, origArgs), b, null, null, null, defBlk, kmap, pbox, xaAirH2lMarkVarsStk(xaAirH2lF64vScRest(ckind, origArgs), subst, mustBox));
-    })() : (al_eq(ckind, sym("bin")) ? (() => {
+    })() : (al_eq(ckind, sym("fma")) ? xaAirH2lMarkFmaArgs(tail(args), tail(origArgs), b, defBlk, kmap, pbox, mustBox) : (al_eq(ckind, sym("bin")) ? (() => {
       const mb1 = xaAirH2lMarkF64Arg(nth(1n, args), nth(1n, origArgs), b, nth(2n, args), nth(2n, origArgs), true, defBlk, kmap, pbox, mustBox);
       return xaAirH2lMarkF64Arg(nth(2n, args), nth(2n, origArgs), b, nth(1n, args), nth(1n, origArgs), true, defBlk, kmap, pbox, mb1);
-    })() : xaAirH2lMarkVarsStk(origArgs, subst, mustBox)))))))));
+    })() : xaAirH2lMarkVarsStk(origArgs, subst, mustBox))))))))));
     return xaAirH2lScanF64UsesInsts(insts, al_wrap((i + 1n)), n, b, valtbl, subst, defBlk, kmap, pbox, nmb);
   }
 }
@@ -3388,7 +3389,14 @@ export function xaAirH2lBceInbP(r: unknown, i: unknown, ml: unknown): unknown {
  * in bounds in the `inb` slot of `acc`. Returns `(ml . acc)`.
  */
 export function xaAirH2lBceInst(op: unknown, ins: unknown, subst: unknown, valtbl: unknown, blocks: unknown, ml: unknown, acc: unknown): unknown {
-  const ml1 = xaAirH2lBceAddFact(op, ins, subst, valtbl, blocks, ml);
+  const ml1 = xaAirWproofLinAddOff(
+    op,
+    ins,
+    subst,
+    valtbl,
+    blocks,
+    xaAirH2lBceAddFact(op, ins, subst, valtbl, blocks, ml)
+  );
   const vr = xaAirH2lBceVarRead(op, ins, subst, valtbl, blocks);
   if (((!(vr === null)) && al_truthy(xaAirH2lBceInbP(head(vr), tail(vr), ml1)))) {
     return cons(ml1, vecSet(acc, 1n, xaSbPut(head(head(xaAirInstDsts(ins))), true, al_vec_ref(acc, 1n))));
@@ -3546,8 +3554,7 @@ export function xaAirH2lBceOblFail(obl: unknown, subst: unknown, valtbl: unknown
 }
 
 /** True when `n` is an exact integer within the H2L linear arithmetic budget. */
-// local
-function xaAirLinOkP(n: unknown): unknown {
+export function xaAirLinOkP(n: unknown): unknown {
   return (
     numberp(n) &&
     (al_bool((!f64p(n))) && (al_bool((n >= -268435454n)) && al_bool((n <= 268435454n))))
@@ -3555,8 +3562,7 @@ function xaAirLinOkP(n: unknown): unknown {
 }
 
 /** Add `sc * len(root)` into term alist `ts` (removing zero entries); returns `'bad` on overflow or > 16 terms. */
-// local
-function xaAirLinAddTerm(root: unknown, sc: unknown, ts: unknown, acc: unknown): unknown {
+export function xaAirLinAddTerm(root: unknown, sc: unknown, ts: unknown, acc: unknown): unknown {
   if ((sc === 0n)) {
     return xaRevPrepend(acc, ts);
   } else if ((ts === null)) {
@@ -3608,8 +3614,7 @@ function xaAirLinArithOp(ins: unknown): unknown {
 }
 
 /** Tail-recursively resolve worklist `stk` of `(scale operand depth)` into `(c0 . terms)` over exact promoting arithmetic. */
-// local
-function xaAirLinEvalStk(stk: unknown, c0: unknown, ts: unknown, steps: unknown, subst: unknown, valtbl: unknown, blocks: unknown, lenof: unknown): unknown {
+export function xaAirLinEvalStk(stk: unknown, c0: unknown, ts: unknown, steps: unknown, subst: unknown, valtbl: unknown, blocks: unknown, lenof: unknown): unknown {
   if ((stk === null)) {
     return cons(c0, ts);
   } else {
@@ -3676,8 +3681,7 @@ function xaAirLinEvalStk(stk: unknown, c0: unknown, ts: unknown, steps: unknown,
 }
 
 /** Subtract every `(r . c)` of `bts` from `ts`; returns `'bad` on overflow or > 16 terms. */
-// local
-function xaAirLinSubTs(bts: unknown, ts: unknown): unknown {
+export function xaAirLinSubTs(bts: unknown, ts: unknown): unknown {
   if (((bts === null) || al_eq(ts, sym("bad")))) {
     return ts;
   } else {
@@ -3691,8 +3695,7 @@ function xaAirLinSubTs(bts: unknown, ts: unknown): unknown {
 }
 
 /** Compute `ea - eb - cshift` as `(c0 . terms)`, or nil on budget overflow. */
-// local
-function xaAirLinSub(ea: unknown, eb: unknown, cshift: unknown): unknown {
+export function xaAirLinSub(ea: unknown, eb: unknown, cshift: unknown): unknown {
   const c0 = ((head(ea) - head(eb)) - cshift);
   const ts = (al_truthy(xaAirLinOkP(c0)) ? xaAirLinSubTs(tail(eb), tail(ea)) : sym("bad"));
   if (al_eq(ts, sym("bad"))) {
@@ -3743,7 +3746,7 @@ function xaAirLinRecNeg(p: unknown, cp: unknown, c: unknown, neg: unknown, ml: u
     const ml1 = (
       ((dq >= cp) && (!(al_equal(p, q))))
         ? (() => {
-          const ml0 = xaAirLinPutGe(p, q, ml);
+          const ml0 = xaAirWproofLinPutOff(p, q, ((cp === 1n) ? c : 0n), xaAirLinPutGe(p, q, ml));
           const mq = xaAirH2lBceMinlen(q, ml0);
           const mp = ((mq === null) ? null : (mq + al_wrap(al_div(c, cp))));
           if (((!(mp === null)) && al_truthy(xaAirLinOkP(mp)))) {
@@ -3759,8 +3762,7 @@ function xaAirLinRecNeg(p: unknown, cp: unknown, c: unknown, neg: unknown, ml: u
 }
 
 /** Record bounds from exact inequality `c0 + sum(ci * len(ri)) >= 0`: single positive term and non-negative offset only. */
-// local
-function xaAirLinRecordGe(diff: unknown, ml: unknown): unknown {
+export function xaAirLinRecordGe(diff: unknown, ml: unknown): unknown {
   if ((diff === null)) {
     return ml;
   } else {
@@ -3959,7 +3961,7 @@ function xaAirLinInductParam(preds: unknown, j: unknown, pn: unknown, bname: unk
  * Seed the relational facts that block parameters `ps` import from the `-O2` inter-procedural analysis
  * (`xa-o2-bce-*`, attached by `xa-air-l-bce-apply`): `(range LO HI)` with `LO >= 0` gives `Z|p`, `(len-is K)` the exact
  * length `K` (any kind, as a polymorphic `len` would return it), and parameters sharing one `(len-class ID)` merge into
- * one equal-length class. `cls` accumulates `(ID . first-param)`.
+ * one equal-length class; a certified `(cert FACT)` (xa-air-wproof-gate) seeds its relation. `cls` accumulates `(ID . first-param)`.
  */
 export function xaAirH2lBceParamFacts(ps: unknown, cls: unknown, ml: unknown): unknown {
   if ((ps === null)) {
@@ -3984,6 +3986,8 @@ export function xaAirH2lBceParamFactList(fs: unknown, pn: unknown, cls: unknown,
       return xaAirH2lBceParamFactList(tail(fs), pn, cls, xaAirH2lBceAddGe0(pn, ml));
     } else if ((al_equal(hd, "len-is") && (n === 2n) && numberp(nth(1n, f)) && (nth(1n, f) >= 0n))) {
       return xaAirH2lBceParamFactList(tail(fs), pn, cls, xaAirH2lVsSetExact(pn, "gen", nth(1n, f), xaAirH2lVsRaise(pn, nth(1n, f), ml)));
+    } else if ((al_equal(hd, "cert") && (n === 2n))) {
+      return xaAirH2lBceParamFactList(tail(fs), pn, cls, xaAirWproofSeedCert(pn, nth(1n, f), ml));
     } else if ((al_equal(hd, "len-class") && (n === 2n))) {
       const id = al_str(nth(1n, f));
       const hit = xaSbGetVal(id, cls);
@@ -4553,7 +4557,7 @@ export function xaAirH2lVsLeave(b: unknown, st: unknown): unknown {
  * (xa-air-sbf-fn), seed kinds/substs, compute f64 box elision, lower all blocks, and rebuild indices.
  */
 export function xaAirH2lFnWithData(fn0: unknown, dataMap: unknown): unknown {
-  const fn = xaAirSbfFn(fn0);
+  const fn = xaAirSbfFn(xaAirWproofGate(fn0, dataMap));
   const fparams = xaAirFnParams(fn);
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
@@ -4610,19 +4614,21 @@ export function xaAirH2lFnWithData(fn0: unknown, dataMap: unknown): unknown {
   const st1 = xaAirH2lBlksLoop(blocks, 0n, nb, valtbl, fp, seed, st0);
   const tt = xaAirH2lStTraptype(st1);
   const st2 = (pairp(tt) ? xaAirH2lEmitSharedTrapBlks(tt, st1) : st1);
-  const rawBlks = reverse(xaAirH2lStFblks(st2));
+  const rawBlks = xaAirWproofStripRaw(reverse(xaAirH2lStFblks(st2)));
   const bi = xaAirLBuildBlksLoop(rawBlks, 0n, null, null, null, new Map(), null, 0n, new Map());
-  return xaAirMkFn(
-    xaAirFnName(fn),
-    fparams,
-    xaAirFnRets(fn),
-    xaAirFnEffects(fn),
-    xaAirFnCaps(fn),
-    xaAirListToVec(nth(0n, bi)),
-    nth(1n, bi),
-    nth(2n, bi),
-    nth(3n, bi),
-    xaAirFnAttrs(fn)
+  return xaAirH2lContractFn(
+    xaAirMkFn(
+      xaAirFnName(fn),
+      xaAirWproofStripPs(fparams),
+      xaAirFnRets(fn),
+      xaAirFnEffects(fn),
+      xaAirFnCaps(fn),
+      xaAirListToVec(nth(0n, bi)),
+      nth(1n, bi),
+      nth(2n, bi),
+      nth(3n, bi),
+      xaAirFnAttrs(fn)
+    )
   );
 }
 
@@ -4645,8 +4651,8 @@ export function xaAirH2lFnsLoop(fns: unknown, dataMap: unknown, acc: unknown): u
  * lowered functions.
  */
 export function xaAirH2lMod(hmod: unknown): unknown {
-  const dataMap = xaAirH2lBuildDataKinds(xaAirModData(hmod), new Map());
-  const fns1 = xaAirH2lFnsLoop(xaAirModFuncs(hmod), dataMap, null);
+  const wcr = xaAirWproofCertifyFns(xaAirModFuncs(hmod), xaAirH2lBuildDataKinds(xaAirModData(hmod), new Map()));
+  const fns1 = xaAirH2lFnsLoop(head(wcr), tail(wcr), null);
   const privP = xaAirVHasAttrP(xaAirModAttrs(hmod), "privileged");
   const fns = xaAirLFixEffectsOpts(fns1, privP);
   return xaAirOk(xaAirMkMod(xaAirModName(hmod), xaAirModData(hmod), fns, xaAirModAttrs(hmod)));

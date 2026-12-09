@@ -221,13 +221,17 @@ static inline bool am_profile_prop_str_admitted(uint32_t profile, uint16_t prop_
     return false;
 }
 
-static inline bool am_profile_event_admitted(uint32_t profile, uint32_t ev_kind) {
+#if defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
+bool am_profile_event_admitted(uint32_t profile, uint32_t ev_kind);
+#else
+AM_OUT_LINK bool am_profile_event_admitted(uint32_t profile, uint32_t ev_kind) {
     bool legacy = (ev_kind >= AM_EV_VIEWPORT && ev_kind <= AM_EV_EFFECT_RESULT);
     if (profile == AM_PROFILE_LEGACY_V1) return legacy;
     if (profile == AM_PROFILE_WAVE3_V1)  return legacy || (ev_kind >= AM_EV_SWIPE && ev_kind <= AM_EV_DEEP_LINK);
     if (profile == AM_PROFILE_UI_V1)     return legacy || (ev_kind >= AM_EV_SWIPE && ev_kind <= AM_EV_NATIVE_EVENT);
     return false;
 }
+#endif
 
 static inline bool am_profile_event_bindable(uint32_t profile, uint32_t view_kind, uint32_t ev_kind) {
     if (!am_profile_view_admitted(profile, view_kind)) return false;
@@ -401,90 +405,76 @@ static inline bool am_prop_is_str(uint16_t prop_id) {
 }
 
 static inline int32_t am_prop_i32_default(uint16_t prop_id) {
-    switch (prop_id) {
-        case AM_PROP_BG_RGBA:          return 0;
-        case AM_PROP_FG_RGBA:          return (int32_t)0x000000FFU;
-        case AM_PROP_FONT_SIZE_Q4:     return 224; /* 14 pt */
-        case AM_PROP_FONT_WEIGHT:      return 400;
-        case AM_PROP_RADIUS_Q4:        return 0;
-        case AM_PROP_BORDER_W_Q4:      return 0;
-        case AM_PROP_BORDER_RGBA:      return 0;
-        case AM_PROP_OPACITY_Q8:       return 255;
-        case AM_PROP_Z_INDEX:          return 0;
-        case AM_PROP_CHECKED:          return 0;
-        case AM_PROP_ENABLED:          return 1;
-        case AM_PROP_CLIP:             return 0;
-        case AM_PROP_TEXT_REV:         return 0;
-        case AM_PROP_MAX_LINES:        return 0;
-        case AM_PROP_TEXT_ALIGN:       return 0;
-        case AM_PROP_FIELD_ID:         return 0;
-        case AM_PROP_SCROLL_CONTENT_H: return 0;
-        case AM_PROP_IMAGE_FIT:        return 0;
-        case AM_PROP_IMAGE_ASPECT_Q4:  return 0;
-        case AM_PROP_REFRESHING:       return 0;
-        case AM_PROP_NAV_TRANSITION:   return 0;
-        case AM_PROP_A11Y_TRAITS:      return 0;
-        case AM_PROP_SCALE_Q8:         return 256; /* 1.0x */
-        case AM_PROP_TRANSLATE_X_Q4:   return 0;
-        case AM_PROP_TRANSLATE_Y_Q4:   return 0;
-        case AM_PROP_ROTATE_Q4:        return 0;
-        case AM_PROP_ANIM_DURATION_MS: return 0;
-        case AM_PROP_ANIM_CURVE:       return 0;
-        case AM_PROP_SHEET_DETENT:     return 0;
-        default:                       return 0;
-    }
+    static const int32_t k_def[30] = {
+        0,                  /* 0: unused */
+        0,                  /* 1: BG_RGBA */
+        (int32_t)0x000000FFU, /* 2: FG_RGBA */
+        224,                /* 3: FONT_SIZE_Q4 (14 pt) */
+        400,                /* 4: FONT_WEIGHT */
+        0,                  /* 5: RADIUS_Q4 */
+        0,                  /* 6: BORDER_W_Q4 */
+        0,                  /* 7: BORDER_RGBA */
+        255,                /* 8: OPACITY_Q8 */
+        0,                  /* 9: Z_INDEX */
+        0,                  /* 10: CHECKED */
+        1,                  /* 11: ENABLED */
+        0,                  /* 12: CLIP */
+        0,                  /* 13: TEXT_REV */
+        0,                  /* 14: MAX_LINES */
+        0,                  /* 15: TEXT_ALIGN */
+        0,                  /* 16: FIELD_ID */
+        0,                  /* 17: SCROLL_CONTENT_H */
+        0,                  /* 18: IMAGE_FIT */
+        0,                  /* 19: IMAGE_ASPECT_Q4 */
+        0,                  /* 20: REFRESHING */
+        0,                  /* 21: NAV_TRANSITION */
+        0,                  /* 22: A11Y_TRAITS */
+        256,                /* 23: SCALE_Q8 (1.0x) */
+        0,                  /* 24: TRANSLATE_X_Q4 */
+        0,                  /* 25: TRANSLATE_Y_Q4 */
+        0,                  /* 26: ROTATE_Q4 */
+        0,                  /* 27: ANIM_DURATION_MS */
+        0,                  /* 28: ANIM_CURVE */
+        0                   /* 29: SHEET_DETENT */
+    };
+    return (prop_id < 30U) ? k_def[prop_id] : 0;
 }
 
 static inline bool am_prop_i32_valid(uint16_t prop_id, int32_t val) {
-    switch (prop_id) {
-        case AM_PROP_BG_RGBA:
-        case AM_PROP_FG_RGBA:
-        case AM_PROP_BORDER_RGBA:
-        case AM_PROP_TEXT_REV:
-        case AM_PROP_FIELD_ID:
-        case AM_PROP_Z_INDEX:
-            return true;
-        case AM_PROP_FONT_SIZE_Q4:
-            return val >= 16 && val <= 4096;
-        case AM_PROP_FONT_WEIGHT:
-            return val >= 100 && val <= 900;
-        case AM_PROP_RADIUS_Q4:
-        case AM_PROP_BORDER_W_Q4:
-            return val >= 0 && val <= AM_Q4_COORD_MAX;
-        case AM_PROP_OPACITY_Q8:
-            return val >= 0 && val <= 255;
-        case AM_PROP_CHECKED:
-        case AM_PROP_ENABLED:
-        case AM_PROP_CLIP:
-        case AM_PROP_REFRESHING:
-            return val == 0 || val == 1;
-        case AM_PROP_MAX_LINES:
-            return val >= 0 && val <= 65535;
-        case AM_PROP_TEXT_ALIGN:
-        case AM_PROP_IMAGE_FIT:
-        case AM_PROP_NAV_TRANSITION:
-        case AM_PROP_SHEET_DETENT:
-            return val >= 0 && val <= 2;
-        case AM_PROP_SCROLL_CONTENT_H:
-            return val >= 0 && val <= AM_Q4_COORD_MAX;
-        case AM_PROP_IMAGE_ASPECT_Q4:
-            return val >= 0 && val <= 256;
-        case AM_PROP_A11Y_TRAITS:
-            return (val & ~0x07) == 0;
-        case AM_PROP_SCALE_Q8:
-            return val >= 16 && val <= 4096;
-        case AM_PROP_TRANSLATE_X_Q4:
-        case AM_PROP_TRANSLATE_Y_Q4:
-            return val >= AM_Q4_COORD_MIN && val <= AM_Q4_COORD_MAX;
-        case AM_PROP_ROTATE_Q4:
-            return val >= -5760 && val <= 5760;
-        case AM_PROP_ANIM_DURATION_MS:
-            return val >= 0 && val <= 10000;
-        case AM_PROP_ANIM_CURVE:
-            return val >= 0 && val <= 3;
-        default:
-            return false;
-    }
+    static const int32_t k_rng[30][2] = {
+        { 1, -1 },                                  /* 0: unused -> always false */
+        { INT32_MIN, INT32_MAX },                   /* 1: BG_RGBA */
+        { INT32_MIN, INT32_MAX },                   /* 2: FG_RGBA */
+        { 16, 4096 },                               /* 3: FONT_SIZE_Q4 */
+        { 100, 900 },                               /* 4: FONT_WEIGHT */
+        { 0, AM_Q4_COORD_MAX },                     /* 5: RADIUS_Q4 */
+        { 0, AM_Q4_COORD_MAX },                     /* 6: BORDER_W_Q4 */
+        { INT32_MIN, INT32_MAX },                   /* 7: BORDER_RGBA */
+        { 0, 255 },                                 /* 8: OPACITY_Q8 */
+        { INT32_MIN, INT32_MAX },                   /* 9: Z_INDEX */
+        { 0, 1 },                                   /* 10: CHECKED */
+        { 0, 1 },                                   /* 11: ENABLED */
+        { 0, 1 },                                   /* 12: CLIP */
+        { INT32_MIN, INT32_MAX },                   /* 13: TEXT_REV */
+        { 0, 65535 },                               /* 14: MAX_LINES */
+        { 0, 2 },                                   /* 15: TEXT_ALIGN */
+        { INT32_MIN, INT32_MAX },                   /* 16: FIELD_ID */
+        { 0, AM_Q4_COORD_MAX },                     /* 17: SCROLL_CONTENT_H */
+        { 0, 2 },                                   /* 18: IMAGE_FIT */
+        { 0, 256 },                                 /* 19: IMAGE_ASPECT_Q4 */
+        { 0, 1 },                                   /* 20: REFRESHING */
+        { 0, 2 },                                   /* 21: NAV_TRANSITION */
+        { 0, 7 },                                   /* 22: A11Y_TRAITS ((val & ~7) == 0) */
+        { 16, 4096 },                               /* 23: SCALE_Q8 */
+        { AM_Q4_COORD_MIN, AM_Q4_COORD_MAX },       /* 24: TRANSLATE_X_Q4 */
+        { AM_Q4_COORD_MIN, AM_Q4_COORD_MAX },       /* 25: TRANSLATE_Y_Q4 */
+        { -5760, 5760 },                            /* 26: ROTATE_Q4 */
+        { 0, 10000 },                               /* 27: ANIM_DURATION_MS */
+        { 0, 3 },                                   /* 28: ANIM_CURVE */
+        { 0, 2 }                                    /* 29: SHEET_DETENT */
+    };
+    if (prop_id == 0U || prop_id >= 30U) return false;
+    return val >= k_rng[prop_id][0] && val <= k_rng[prop_id][1];
 }
 
 /* ========================================================================= */

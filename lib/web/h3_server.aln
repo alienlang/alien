@@ -427,12 +427,12 @@
                       (fast-h3-hdrs (wt/webresp-headers resp))
                       nil)))
          (if (not (null fast))
-           (h3/make-h3response st fast d)
+           (h3/make-h3response st fast (if (fx= st 200) d (if (or (fx= st 204) (fx= st 304)) "" d)))
            (finalize-validated resp alt-svc head))))
       (_ (finalize-validated resp alt-svc head))))
 
-  ;; Validated slow path of h3-finalize-resp-for: sanitized fields, nosniff, optional Alt-Svc and, on HEAD, the
-  ;; GET content-length (never on a 204 or 304) with an empty body.
+  ;; Validated slow path of h3-finalize-resp-for: sanitized fields, nosniff, optional Alt-Svc, empty body on
+  ;; HEAD/204/304, and on HEAD the GET content-length (never on a 204 or 304).
   (def- finalize-validated ((resp wt/WebResp) (alt-svc str) (head bool)) -> h3/H3Response
     (match (wt/validate-resp-headers resp)
       ((res/Err _) (err-resp 500))
@@ -440,12 +440,13 @@
        (let* ((strip (not (equal alt-svc "")))
               (fs (cons (cons "x-content-type-options" "nosniff") (resp-fields (wt/webresp-headers resp) strip nil)))
               (st (wt/webresp-status resp))
-              (hl (if (and head (not (fx= st 204)) (not (fx= st 304))) (head-body-len (wt/webresp-body resp)) -1))
+              (bodyless (wt/resp-status-bodyless-p st))
+              (hl (if (and head (not bodyless)) (head-body-len (wt/webresp-body resp)) -1))
               (fs1 (if strip (append fs (list (cons "alt-svc" alt-svc))) fs)))
          (if (not (resp-values-ok fs)) (err-resp 500)
            (h3/make-h3response st
              (if (fx>= hl 0) (append fs1 (list (cons "content-length" (str hl)))) fs1)
-             (if head "" (resp-bytes (wt/webresp-body resp)))))))))
+             (if (or head bodyless) "" (resp-bytes (wt/webresp-body resp)))))))))
 
   ;; Copy req with captured route params.
   (def- with-params ((r wt/WebReq) (ps (vec (pair str str)))) -> wt/WebReq

@@ -1,0 +1,1995 @@
+;;; lib/os_net_host_loop.aln -- Effectful host-backend broker loop for AlienNet.
+;;;
+;;; Effectful (!io !fs-ro !try), imports ONLY os_sys, os_net_abi, os_access, os_net_profiles,
+;;; os_net_url, os_net_core_state, os_net_core, os_net_core_ifc, os_net_core_pipe, os_net_dns,
+;;; os_net_http1, os_net_flow, os_net_tls_host, os_net_entropy_host, os_fs_wire, os_fs_store,
+;;; os_fs_core, and result (ZERO os_net_l2l3, os_net_core_t1, os_net_mock, os_net_wasm, os_net_flow_exec).
+;;;
+;;; Implements the hosted T2 broker loop of docs/ALIEN-OS-NETWORKING-DESIGN.md Sections 2.3, 2.4,
+;;; 2.5, 4.1, 4.3, 4.4, 4.5, 4.7, 5.3, 6.2, and 6.4:
+;;;   - os-net-host-loop-boot: validates AOSN1 (BACKEND-HOST), AOSCA1 CA bundle, Section 2.5 prereqs.
+;;;   - os-net-host-loop-step-no-flow: pre-amendment entry point (S1..S9, net-flow-export -> ERR_NOSYS).
+;;;   - os-net-host-loop-flow-step: flow-capable entry point taking the FsExportCmd executor function
+;;;     as a direct higher-order parameter (never stored in a struct), acquiring AlienFS joint guards
+;;;     for FsPreflight/FsOpen/FsChunkCheck/FsLatch and releasing outside locks for FsOwnerLookup/FsRead/FsClose.
+;;;   - os-net-host-loop-quarantine-latch: permanent cross-subsystem quarantine latch (Section 2.5, 4.7).
+
+(module os_net_host_loop
+  (export
+    ;; Constants (Sections 4.3, 5.3, 6.2, 6.4)
+    HOST-LOOP-DEFAULT-TIMEOUT-MS HOST-LOOP-DOH-CONNECT-MS HOST-LOOP-DOH-READ-MS
+    HOST-LOOP-MAX-REDIRECT-HOPS HOST-LOOP-MAX-CHUNK-BYTES
+    ;; State, step & result structs (NO functions or effects stored in any struct)
+    HostRxStream make-hostrxstream hostrxstream-p
+    hostrxstream-handle hostrxstream-handle-gen hostrxstream-op-id hostrxstream-conn-id
+    hostrxstream-is-tls hostrxstream-h-tls hostrxstream-h-tcp hostrxstream-parser
+    hostrxstream-deadline-ms hostrxstream-rem-bytes hostrxstream-pending-bytes
+    hostrxstream-completed
+    HostLoopState make-hostloopstate hostloopstate-p
+    hostloopstate-pipe hostloopstate-keys hostloopstate-fs
+    hostloopstate-ca-ders hostloopstate-ca-pem
+    hostloopstate-tls-conns hostloopstate-tcp-conns hostloopstate-flow-ctxs
+    hostloopstate-rx-streams
+    HostLoopStep HostStepRequest HostStepOpen HostStepFlowExport
+    HostStepPoll HostStepSend HostStepRecv HostStepClose HostStepQuarantineLatch
+    HostLoopResult make-hostloopresult hostloopresult-p
+    hostloopresult-state hostloopresult-outcome hostloopresult-head
+    hostloopresult-bytes hostloopresult-flow-ctx
+    ;; State updaters & provenance sync
+    os-net-host-loop-with-pipe os-net-host-loop-with-fs os-net-host-loop-with-keys
+    os-net-host-loop-with-now os-net-host-loop-sync-fs-prov
+    ;; Boot & joint quarantine latch (Sections 2.5, 4.7, 6.2)
+    os-net-host-loop-boot os-net-host-loop-quarantine-latch
+    ;; Pre-amendment entry point (Sections 2.3, 2.4, 4.3, 4.4, 5.3, 6.2, 6.4)
+    HostResolveOut make-hostresolveout hostresolveout-p
+    hostresolveout-ok hostresolveout-code hostresolveout-state
+    hostresolveout-route hostresolveout-ticket hostresolveout-used-resolver
+    os-net-host-loop-resolve os-net-host-loop-step-no-flow
+    ;; Flow-capable entry point & joint-guard FsExportCmd runner (Sections 2.3, 4.1, 4.4, 4.7)
+    os-net-host-loop-exec-fs-cmd os-net-host-loop-exec-fs-cmd-meta
+    os-net-host-loop-flow-latch os-net-host-loop-flow-latch-meta
+    os-net-host-loop-flow-step os-net-host-loop-flow-step-meta)
+
+  (import os_sys :as sys)
+  (import os_net_abi :as abi)
+  (import os_access :as acc-fs)
+  (import os_net_profiles :as prof)
+  (import os_net_url :as url)
+  (import os_net_core_state :as cs)
+  (import os_net_core :as core)
+  (import os_net_core_ifc :as ifc)
+  (import os_net_core_pipe :as pipe)
+  (import os_net_dns :as ndns)
+  (import os_net_http1 :as h1)
+  (import os_net_flow :as flow)
+  (import os_net_tls_host :as th)
+  (import os_net_entropy_host :as ent)
+  (import os_fs_wire :as fsw)
+  (import os_fs_store :as fss)
+  (import os_fs_core :as fsc)
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants & Data Structures (Sections 2.3, 4.3, 4.4, 6.2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Default hosted connect/read timeout in milliseconds (10 s).
+  (def HOST-LOOP-DEFAULT-TIMEOUT-MS () -> i64 10000)
+
+  ;; DoH connect and handshake timeout in milliseconds (5 s, Section 5.3).
+  (def HOST-LOOP-DOH-CONNECT-MS () -> i64 5000)
+
+  ;; DoH response read phase deadline in milliseconds (5 s, Section 5.3).
+  (def HOST-LOOP-DOH-READ-MS () -> i64 5000)
+
+  ;; Maximum broker-followed redirect hops (Section 6.4).
+  (def HOST-LOOP-MAX-REDIRECT-HOPS () -> i64 5)
+
+  ;; Maximum TX/RX reservation unit size in bytes (64 KiB, Section 4.1).
+  (def HOST-LOOP-MAX-CHUNK-BYTES () -> i64 65536)
+
+  ;; Active resumable credit-gated HTTP/1.1 RX stream state (data only; Sections 4.6, 6.4).
+  (struct HostRxStream
+    (handle i64)
+    (handle-gen i64)
+    (op-id i64)
+    (conn-id i64)
+    (is-tls bool)
+    (h-tls (? th/TlsConnHandle))
+    (h-tcp (? th/TcpConnHandle))
+    (parser h1/Http1RespParser)
+    (deadline-ms i64)
+    (rem-bytes i64)
+    (pending-bytes str)
+    (completed bool))
+
+  ;; Authoritative hosted broker loop state (data only; no functions or effects stored).
+  (struct HostLoopState
+    (pipe pipe/NetPipeState)
+    (keys flow/FlowKeyTable)
+    (fs fss/FsStore)
+    (ca-ders (list str))
+    (ca-pem str)
+    (tls-conns (map i64 th/TlsConnHandle))
+    (tcp-conns (map i64 th/TcpConnHandle))
+    (flow-ctxs (map i64 flow/FlowCtx))
+    (rx-streams (map i64 HostRxStream)))
+
+  ;; Typed step requests accepted by the host broker loop entry points (Sections 4.3, 4.4, 4.9).
+  (data HostLoopStep
+    (HostStepRequest (caller cs/NetCaller) (slot-id i64) (url str) (method str)
+                     (headers (list (pair str str))) (body str)
+                     (redirect-limit i64) (timeout-ms i64))
+    (HostStepOpen (caller cs/NetCaller) (slot-id i64) (url str) (timeout-ms i64))
+    (HostStepFlowExport (caller cs/NetCaller) (slot-id i64) (picker-slot i64)
+                        (picker-epoch i64) (url str) (retry-of str) (timeout-ms i64))
+    (HostStepPoll (caller cs/NetCaller) (handle i64) (handle-gen i64))
+    (HostStepSend (caller cs/NetCaller) (handle i64) (handle-gen i64) (data str) (timeout-ms i64))
+    (HostStepRecv (caller cs/NetCaller) (handle i64) (handle-gen i64) (max-bytes i64))
+    (HostStepClose (caller cs/NetCaller) (handle i64) (handle-gen i64))
+    (HostStepQuarantineLatch (reason str)))
+
+  ;; Uniform return bundle of every host broker loop step.
+  (struct HostLoopResult
+    (state HostLoopState)
+    (outcome abi/NetOutcome)
+    (head (? abi/NetResponseHead))
+    (bytes str)
+    (flow-ctx (? flow/FlowCtx)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. State Updaters & AlienFS Provenance Synchronization (Sections 4.1, 4.5)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Replace NetPipeState inside HostLoopState.
+  (def os-net-host-loop-with-pipe ((hst HostLoopState) (p pipe/NetPipeState)) -> HostLoopState
+    (make-hostloopstate p (hostloopstate-keys hst) (hostloopstate-fs hst)
+                        (hostloopstate-ca-ders hst) (hostloopstate-ca-pem hst)
+                        (hostloopstate-tls-conns hst) (hostloopstate-tcp-conns hst)
+                        (hostloopstate-flow-ctxs hst) (hostloopstate-rx-streams hst)))
+
+  ;; Replace FsStore inside HostLoopState.
+  (def os-net-host-loop-with-fs ((hst HostLoopState) (fs-st fss/FsStore)) -> HostLoopState
+    (make-hostloopstate (hostloopstate-pipe hst) (hostloopstate-keys hst) fs-st
+                        (hostloopstate-ca-ders hst) (hostloopstate-ca-pem hst)
+                        (hostloopstate-tls-conns hst) (hostloopstate-tcp-conns hst)
+                        (hostloopstate-flow-ctxs hst) (hostloopstate-rx-streams hst)))
+
+  ;; Replace FlowKeyTable inside HostLoopState.
+  (def os-net-host-loop-with-keys ((hst HostLoopState) (kt flow/FlowKeyTable)) -> HostLoopState
+    (make-hostloopstate (hostloopstate-pipe hst) kt (hostloopstate-fs hst)
+                        (hostloopstate-ca-ders hst) (hostloopstate-ca-pem hst)
+                        (hostloopstate-tls-conns hst) (hostloopstate-tcp-conns hst)
+                        (hostloopstate-flow-ctxs hst) (hostloopstate-rx-streams hst)))
+
+  ;; Advance monotonic boot-relative now_ms on the host broker state.
+  (def os-net-host-loop-with-now ((hst HostLoopState) (now-ms i64)) -> HostLoopState
+    (os-net-host-loop-with-pipe hst (pipe/net-pipe-with-now (hostloopstate-pipe hst) now-ms)))
+
+  ;; Update active TLS/TCP handle maps and FlowCtx map inside HostLoopState.
+  (def- with-handles ((hst HostLoopState) (tls-m (map i64 th/TlsConnHandle))
+                      (tcp-m (map i64 th/TcpConnHandle)) (fmap (map i64 flow/FlowCtx))) -> HostLoopState
+    (make-hostloopstate (hostloopstate-pipe hst) (hostloopstate-keys hst) (hostloopstate-fs hst)
+                        (hostloopstate-ca-ders hst) (hostloopstate-ca-pem hst)
+                        tls-m tcp-m fmap (hostloopstate-rx-streams hst)))
+
+  ;; Replace active resumable RX streams map inside HostLoopState.
+  (def- with-rx-streams ((hst HostLoopState) (rxm (map i64 HostRxStream))) -> HostLoopState
+    (make-hostloopstate (hostloopstate-pipe hst) (hostloopstate-keys hst) (hostloopstate-fs hst)
+                        (hostloopstate-ca-ders hst) (hostloopstate-ca-pem hst)
+                        (hostloopstate-tls-conns hst) (hostloopstate-tcp-conns hst)
+                        (hostloopstate-flow-ctxs hst) rxm))
+
+  ;; Construct a HostLoopResult with empty head, empty bytes, and no FlowCtx.
+  (def- loop-res ((hst HostLoopState) (out abi/NetOutcome)) -> HostLoopResult
+    (make-hostloopresult hst out nil "" nil))
+
+  ;; Return the maximum of two i64 values for monotone provenance joins.
+  (def- max-i64 ((a i64) (b i64)) -> i64
+    (if (fx>= a b) a b))
+
+  ;; Monotonically join AlienFS DomainState provenance into the broker's NetPrincipal for dom-id (Section 1, 2.3, 4.5).
+  ;; Skips when domain generations differ so old provenance never taints a respawned generation.
+  (def- sync-dom-prov-in ((hst HostLoopState) (dom-id i64)) -> HostLoopState
+    (let* ((p0 (hostloopstate-pipe hst))
+           (st0 (pipe/netpipestate-broker p0))
+           (pmap (cs/netbrokerstate-principals st0))
+           (fs-dom (fss/os-fs-get-domain (hostloopstate-fs hst) dom-id)))
+      (if (or (not (has pmap dom-id)) (null fs-dom))
+        hst
+        (let ((np (get pmap dom-id)))
+          (if (not (fx= (acc-fs/domainstate-gen fs-dom) (cs/netprincipal-domain-gen np)))
+            hst
+            (let* ((hwm (max-i64 (acc-fs/domainstate-hwm-cls fs-dom) (cs/netprincipal-hwm-cls np)))
+                   (fhwm (max-i64 (acc-fs/domainstate-foreign-hwm fs-dom) (cs/netprincipal-foreign-hwm np)))
+                   (sinks (fxand (acc-fs/domainstate-sinks-ceil fs-dom) (cs/netprincipal-sinks-ceil np)))
+                   (freeze (or (cs/netprincipal-ramfs-frozen np) (fx>= hwm 2) (not (fx= sinks 63))))
+                   (np2 (cs/make-netprincipal
+                          (cs/netprincipal-boot-id np) (cs/netprincipal-dom-id np)
+                          (cs/netprincipal-domain-gen np) (cs/netprincipal-live np)
+                          (cs/netprincipal-untrusted np) (cs/netprincipal-net-recv-ok np)
+                          (cs/netprincipal-has-dma np) (cs/netprincipal-has-shared-alias np)
+                          hwm fhwm sinks freeze (or (cs/netprincipal-freeze-gates-set np) freeze)))
+                   (st1 (cs/net-broker-with-principals st0 (put pmap dom-id np2)
+                                                       (cs/netbrokerstate-next-gen st0))))
+              (os-net-host-loop-with-pipe hst (pipe/net-pipe-with-broker p0 st1))))))))
+
+  ;; Join AlienFS DomainState provenance into every registered broker principal at boot.
+  (def- sync-all-doms-in ((hst HostLoopState) (dom-ids (list i64))) -> HostLoopState
+    (if (null dom-ids)
+      hst
+      (sync-all-doms-in (sync-dom-prov-in hst (car dom-ids)) (cdr dom-ids))))
+
+  ;; Monotonically synchronize one domain's AlienFS DomainState and broker NetPrincipal (Sections 1, 2.3, 4.5).
+  ;; Skips when domain generations differ; writes back ONLY the same-gen monotone join.
+  (def os-net-host-loop-sync-fs-prov ((hst HostLoopState) (dom-id i64)) -> HostLoopState
+    (let* ((hst-in (sync-dom-prov-in hst dom-id))
+           (st (pipe/netpipestate-broker (hostloopstate-pipe hst-in)))
+           (fs-st (hostloopstate-fs hst-in))
+           (pmap (cs/netbrokerstate-principals st))
+           (fs-dom (fss/os-fs-get-domain fs-st dom-id)))
+      (if (or (not (has pmap dom-id)) (null fs-dom))
+        hst-in
+        (let ((np (get pmap dom-id)))
+          (if (not (fx= (acc-fs/domainstate-gen fs-dom) (cs/netprincipal-domain-gen np)))
+            hst-in
+            (let* ((hwm (max-i64 (acc-fs/domainstate-hwm-cls fs-dom) (cs/netprincipal-hwm-cls np)))
+                   (fhwm (max-i64 (acc-fs/domainstate-foreign-hwm fs-dom) (cs/netprincipal-foreign-hwm np)))
+                   (sinks (fxand (acc-fs/domainstate-sinks-ceil fs-dom) (cs/netprincipal-sinks-ceil np)))
+                   (d2 (acc-fs/make-domainstate
+                         (acc-fs/domainstate-dom-id fs-dom) (acc-fs/domainstate-name fs-dom)
+                         (acc-fs/domainstate-gen fs-dom) (acc-fs/domainstate-untrusted fs-dom)
+                         hwm fhwm sinks (acc-fs/domainstate-slot-count fs-dom)))
+                   (fs2 (fss/os-fs-set-domain fs-st d2)))
+              (os-net-host-loop-with-fs hst-in fs2)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Boot & Cross-Subsystem Quarantine Latch (Sections 2.5, 4.7, 6.2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validate CA DER bundle against policy's AOSCA1 digest (fail closed on missing/mismatched bundle).
+  (def- prepare-boot-ca ((pol prof/NetPolicy) (ca-ders (list str))) -> (res/Result str str)
+    (let ((ca-dig (prof/netpolicy-ca-bundle-digest pol)))
+      (if (equal ca-dig (prof/os-net-zero-digest32))
+        (if (null ca-ders)
+          (res/Ok "")
+          (res/Err "ERR_RIGHTS: unexpected CA bundle for zero AOSCA1 digest"))
+        (th/os-net-tls-prepare-ca-pem ca-ders ca-dig))))
+
+  ;; Boot HostLoopState: validate AOSN1 (BACKEND-HOST), validate AOSCA1 CA bundle, check Section 2.5
+  ;; prerequisites, and initialize NetBrokerState + NetPipeState + FlowKeyTable (Sections 2.5, 6.2).
+  (def os-net-host-loop-boot ((boot-id i64) (now-ms i64) (pol prof/NetPolicy)
+                              (ca-ders (list str)) (fs-st fss/FsStore)
+                              (dma-doms (list i64)) (alias-doms (list i64))
+                              (prereqs cs/NetBootPrereqs)) -> (res/Result HostLoopState str)
+    (match (prof/os-net-policy-validate pol)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+        (cond
+          ((not (fx= (prof/netpolicy-backend pol) (prof/BACKEND-HOST)))
+           (res/Err "ERR_ARG: os-net-host-loop-boot requires BACKEND-HOST policy"))
+          ((not (sys/os-err-known-p (abi/net-err-reset)))
+           (res/Err "ERR_STATE: os_sys missing AlienNet error codes"))
+          (t
+           (match (prepare-boot-ca pol ca-ders)
+             ((res/Err e) (res/Err e))
+             ((res/Ok ca-pem)
+              (match (cs/net-broker-boot boot-id now-ms pol dma-doms alias-doms prereqs)
+                ((res/Err e) (res/Err e))
+                ((res/Ok broker)
+                 (let* ((p (pipe/net-pipe-new broker nil))
+                        (hst0 (make-hostloopstate p (flow/flow-key-table-new) fs-st
+                                                  ca-ders ca-pem (map) (map) (map) (map))))
+                   (res/Ok (sync-all-doms-in hst0 (map-keys (cs/netbrokerstate-principals broker))))))))))))))
+
+  ;; Close and scrub every active TLS handle in the map outside every lock (Section 6.2).
+  (def- close-all-tls-loop ((ks (list i64)) (m (map i64 th/TlsConnHandle))) -> bool !io
+    (if (null ks)
+      t
+      (let ((_c (th/os-net-tls-close (get m (car ks)))))
+        (close-all-tls-loop (cdr ks) m))))
+
+  ;; Close every active TCP handle in the map outside every lock (Section 6.2).
+  (def- close-all-tcp-loop ((ks (list i64)) (m (map i64 th/TcpConnHandle))) -> bool !io
+    (if (null ks)
+      t
+      (let ((_c (th/os-net-tcp-close (get m (car ks)))))
+        (close-all-tcp-loop (cdr ks) m))))
+
+  ;; Close and scrub any open transport handle held by one HostRxStream outside every lock.
+  (def- close-rx-stream-handles ((rs HostRxStream)) -> bool !io
+    (let* ((ht (hostrxstream-h-tls rs))
+           (hp (hostrxstream-h-tcp rs))
+           (_c1 (if (null ht) nil (th/os-net-tls-close ht)))
+           (_c2 (if (null hp) nil (th/os-net-tcp-close hp))))
+      t))
+
+  ;; Close and scrub every active HostRxStream socket in the map outside every lock (Section 6.2).
+  (def- close-all-rx-streams-loop ((ks (list i64)) (m (map i64 HostRxStream))) -> bool !io
+    (if (null ks)
+      t
+      (let ((_c (close-rx-stream-handles (get m (car ks)))))
+        (close-all-rx-streams-loop (cdr ks) m))))
+
+  ;; Latch network quarantine and AlienFS quarantine via permanent os-fs-quarantine-latch hook (Section 2.5, 4.7).
+  (def os-net-host-loop-quarantine-latch ((hst HostLoopState) (reason str)) -> HostLoopState !io
+    (let* ((p0 (hostloopstate-pipe hst))
+           (st0 (pipe/netpipestate-broker p0))
+           (lr (core/net-quarantine-latch-cross st0 reason))
+           (st1 (core/net-quarantine-finalize (cs/netquarlatchresult-state lr) lr))
+           (p1 (pipe/net-dns-cache-drop-all (pipe/net-pipe-with-broker p0 st1)))
+           (fs1 (fss/os-fs-quarantine-latch (hostloopstate-fs hst)))
+           (_ctls (close-all-tls-loop (map-keys (hostloopstate-tls-conns hst))
+                                      (hostloopstate-tls-conns hst)))
+           (_ctcp (close-all-tcp-loop (map-keys (hostloopstate-tcp-conns hst))
+                                      (hostloopstate-tcp-conns hst)))
+           (_crx (close-all-rx-streams-loop (map-keys (hostloopstate-rx-streams hst))
+                                            (hostloopstate-rx-streams hst))))
+      (make-hostloopstate p1 (hostloopstate-keys hst) fs1
+                          (hostloopstate-ca-ders hst) (hostloopstate-ca-pem hst)
+                          (map) (map) (hostloopstate-flow-ctxs hst) (map))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Policy Lookups, DoH Resolution (S1..S3) & HTTP/1.1 Wire I/O (Sections 4.3, 5.3, 6.2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Result of S1..S3 resolution on the host loop (Sections 4.3, 5.3, 5.4).
+  (struct HostResolveOut
+    (ok bool)
+    (code str)
+    (state HostLoopState)
+    (route (? pipe/RouteChoice))
+    (ticket (? pipe/DnsSourceTicket))
+    (used-resolver bool))
+
+  ;; Find a NetResolverSpec by resolver-id in the certified AOSN1 policy.
+  (def- find-resolver-spec ((rs (list prof/NetResolverSpec)) (rid i64)) -> (? prof/NetResolverSpec)
+    (cond
+      ((null rs) nil)
+      ((fx= (prof/netresolverspec-resolver-id (car rs)) rid) (car rs))
+      (t (find-resolver-spec (cdr rs) rid))))
+
+  ;; Find the list of 32-byte key pins for pin-set-id in the certified AOSN1 policy.
+  (def- find-pinset-pins ((ps (list prof/NetPinSet)) (pid i64)) -> (list str)
+    (cond
+      ((or (null ps) (fx<= pid 0)) nil)
+      ((fx= (prof/netpinset-pin-set-id (car ps)) pid) (prof/netpinset-pins (car ps)))
+      (t (find-pinset-pins (cdr ps) pid))))
+
+  ;; Format 4 raw IPv4 address bytes as canonical dotted-quad string.
+  (def- ipv4-bytes-to-dotted ((bs str)) -> str
+    (if (not (fx= (len bs) 4))
+      ""
+      (cat (str (byte bs 0)) "." (str (byte bs 1)) "."
+           (str (byte bs 2)) "." (str (byte bs 3)))))
+
+  ;; Normalize a 4-byte raw IPv4 address (from RouteChoice) or dotted IPv4 string to a dotted literal.
+  (def- peer-addr-to-literal ((addr str)) -> str
+    (if (fx= (len addr) 4) (ipv4-bytes-to-dotted addr) addr))
+
+  ;; Parse one decimal IPv4 octet starting at pos, returning (pair value next-pos) or (pair -1 -1).
+  (def- parse-v4-octet-loop ((s str) (pos i64) (n i64) (val i64) (digits i64)) -> (pair i64 i64)
+    (if (fx>= pos n)
+      (if (and (fx>= digits 1) (fx<= val 255)) (cons val pos) (cons -1 -1))
+      (let ((b (byte s pos)))
+        (cond
+          ((and (fx>= b 48) (fx<= b 57))
+           (if (or (fx>= digits 3) (and (fx= digits 1) (fx= val 0)))
+             (cons -1 -1)
+             (parse-v4-octet-loop s (fx+ pos 1) n (fx+ (fx* val 10) (fx- b 48)) (fx+ digits 1))))
+          ((fx= b 46)
+           (if (and (fx>= digits 1) (fx<= val 255)) (cons val (fx+ pos 1)) (cons -1 -1)))
+          (t (cons -1 -1))))))
+
+  ;; Parse a canonical dotted IPv4 literal into 4 raw bytes for os_net_core_pipe S3, or "" if invalid.
+  (def- ipv4-dotted-to-bytes ((s str)) -> str
+    (let* ((n (len s))
+           (o0 (parse-v4-octet-loop s 0 n 0 0))
+           (o1 (if (fx< (car o0) 0) (cons -1 -1) (parse-v4-octet-loop s (cdr o0) n 0 0)))
+           (o2 (if (fx< (car o1) 0) (cons -1 -1) (parse-v4-octet-loop s (cdr o1) n 0 0)))
+           (o3 (if (fx< (car o2) 0) (cons -1 -1) (parse-v4-octet-loop s (cdr o2) n 0 0))))
+      (if (or (fx< (car o3) 0) (not (fx= (cdr o3) n)))
+        ""
+        (prof/os-net-ipv4-bytes (car o0) (car o1) (car o2) (car o3)))))
+
+  ;; Extract 4-byte raw IPv4 strings from validated DnsAddrV4 entries for S3 and DNS cache.
+  (def- dns-addrs-to-raw ((xs (list ndns/DnsAddrV4)) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (let ((bs (ndns/dnsaddrv4-bytes (car xs))))
+        (dns-addrs-to-raw (cdr xs) (if (fx= (len bs) 4) (cons bs acc) acc)))))
+
+  ;; Extract 4-byte raw IPv4 strings from certified NetAddr entries.
+  (def- netaddrs-to-ipv4-raw ((xs (list prof/NetAddr)) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (let ((a (car xs)))
+        (if (and (fx= (prof/netaddr-family a) 4) (fx= (len (prof/netaddr-bytes a)) 4))
+          (netaddrs-to-ipv4-raw (cdr xs) (cons (prof/netaddr-bytes a) acc))
+          (netaddrs-to-ipv4-raw (cdr xs) acc)))))
+
+  ;; Extract dotted IPv4 literals from certified NetAddr entries (for DoH bootstrap dial).
+  (def- netaddrs-to-ipv4-literals ((xs (list prof/NetAddr)) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (let ((a (car xs)))
+        (if (fx= (prof/netaddr-family a) 4)
+          (let ((lit (ipv4-bytes-to-dotted (prof/netaddr-bytes a))))
+            (netaddrs-to-ipv4-literals (cdr xs) (if (fx> (len lit) 0) (cons lit acc) acc)))
+          (netaddrs-to-ipv4-literals (cdr xs) acc)))))
+
+  ;; Look up certified host-map 4-byte raw IPv4 addresses for host.
+  (def- find-hostmap-raw ((hm (list prof/NetHostMapEntry)) (host str)) -> (list str)
+    (cond
+      ((null hm) nil)
+      ((equal (prof/nethostmapentry-host (car hm)) host)
+       (netaddrs-to-ipv4-raw (prof/nethostmapentry-addrs (car hm)) nil))
+      (t (find-hostmap-raw (cdr hm) host))))
+
+  ;; Case-insensitive ASCII header lookup returning the first matching value or "".
+  (def- find-header-val ((hs (list (pair str str))) (want-lower str)) -> str
+    (if (null hs)
+      ""
+      (let ((k (car (car hs))))
+        (if (equal (string-downcase k) want-lower)
+          (cdr (car hs))
+          (find-header-val (cdr hs) want-lower)))))
+
+  ;; Read an HTTP/1.1 response incrementally over a single-owner TlsConnHandle bounded by an absolute
+  ;; phase deadline and byte budget, scrubbing on exit (Sections 5.3, 6.2, 6.4).
+  (def- tls-read-http-loop ((h th/TlsConnHandle) (parser h1/Http1RespParser)
+                            (deadline-ms i64) (rem-bytes i64)) -> (pair th/TlsConnHandle h1/Http1RespStep) !io
+    (let ((rem-ms (fx- deadline-ms (th/os-net-tls-now-ms))))
+      (cond
+        ((fx<= rem-ms 0)
+         (cons (th/os-net-tls-close h) (h1/Http1Error (abi/net-err-timeout) (abi/NetErrIndeterminate))))
+        ((fx<= rem-bytes 0)
+         (cons (th/os-net-tls-close h) (h1/Http1Error (abi/net-err-proto) (abi/NetErrIndeterminate))))
+        (t
+         (match (th/os-net-tls-read-once h (if (fx< rem-ms 1) 1 rem-ms))
+           ((th/TlsReadData h2 chunk)
+            (let ((next-rem (fx- rem-bytes (len chunk))))
+              (match (h1/os-net-http1-resp-feed parser chunk)
+                ((h1/Http1NeedMore p2)
+                 (if (fx<= next-rem 0)
+                   (cons (th/os-net-tls-close h2) (h1/Http1Error (abi/net-err-proto) (abi/NetErrIndeterminate)))
+                   (tls-read-http-loop h2 p2 deadline-ms next-rem)))
+                (done (cons (th/os-net-tls-close h2) done)))))
+           ((th/TlsReadEof h2)
+            (cons (th/os-net-tls-close h2) (h1/os-net-http1-resp-eof parser t)))
+           ((th/TlsReadErr h2 code)
+            (cons (th/os-net-tls-close h2)
+                  (h1/Http1Error code (abi/NetErrIndeterminate)))))))))
+
+  ;; Perform one RFC 8484 DoH exchange over a fresh TLS 1.3 connection with pre-drawn 32 B seed (Section 5.3).
+  (def- doh-perform-exchange ((hst HostLoopState) (res-id i64) (url-str str) (qname str))
+      -> (res/Result (pair HostLoopState (pair (list str) pipe/DnsSourceTicket))
+                     (pair HostLoopState str)) (!io !fs-ro !try)
+    (let* ((p0 (hostloopstate-pipe hst))
+           (st0 (pipe/netpipestate-broker p0))
+           (rrec (get (cs/netbrokerstate-resolves st0) res-id))
+           (pol (cs/netbrokerstate-policy st0))
+           (rspec (find-resolver-spec (prof/netpolicy-resolvers pol) (cs/resolverecord-resolver-id rrec)))
+           (r-lits (if (null rspec) nil (netaddrs-to-ipv4-literals (prof/netresolverspec-addrs rspec) nil))))
+      (cond
+        ((or (null rspec) (null r-lits))
+         (let ((st1 (core/net-resolve-retire st0 res-id)))
+           (res/Err (cons (os-net-host-loop-with-pipe hst (pipe/net-pipe-with-broker p0 st1)) "ERR_ENOENT"))))
+        (t
+         ;; Draw 32 B single-use 'ephemeral-seed OUTSIDE every network lock (K5, Section 6.2).
+         (match (ent/os-net-entropy-host-tls-seed)
+           ((res/Err e)
+            (let ((st1 (core/net-resolve-retire st0 res-id)))
+              (res/Err (cons (os-net-host-loop-with-pipe hst (pipe/net-pipe-with-broker p0 st1)) e))))
+           ((res/Ok seed)
+            (match (ndns/os-net-dns-build-doh-query qname)
+              ((res/Err e)
+               (let ((st1 (core/net-resolve-retire st0 res-id)))
+                 (res/Err (cons (os-net-host-loop-with-pipe hst (pipe/net-pipe-with-broker p0 st1)) e))))
+              ((res/Ok qwire)
+               (let ((c1 (pipe/net-hdns-claim p0 res-id (pipe/DNS-PHASE-DOH-CONNECT) nil url-str nil)))
+                 (if (not (pipe/piperesult-ok c1))
+                   (let* ((p1 (pipe/piperesult-pipe c1))
+                          (st1 (core/net-resolve-retire (pipe/netpipestate-broker p1) res-id)))
+                     (res/Err (cons (os-net-host-loop-with-pipe hst (pipe/net-pipe-with-broker p1 st1))
+                                    (pipe/piperesult-code c1))))
+                   (doh-exchange-connected
+                     (os-net-host-loop-with-pipe hst (pipe/piperesult-pipe c1))
+                     res-id url-str qname rspec (car r-lits) qwire seed)))))))))))
+
+  ;; Continue a claimed DoH exchange through TLS connect, POST write, response read, K11 validate, and cache.
+  (def- doh-exchange-connected ((hst HostLoopState) (res-id i64) (url-str str) (qname str)
+                                (rspec prof/NetResolverSpec) (boot-ip str) (qwire str) (seed str))
+      -> (res/Result (pair HostLoopState (pair (list str) pipe/DnsSourceTicket))
+                     (pair HostLoopState str)) (!io !fs-ro !try)
+    (let* ((p0 (hostloopstate-pipe hst))
+           (st0 (pipe/netpipestate-broker p0))
+           (pol (cs/netbrokerstate-policy st0))
+           (pins (find-pinset-pins (prof/netpolicy-pinsets pol) (prof/netresolverspec-pin-set-id rspec)))
+           (rport (prof/netresolverspec-port rspec))
+           (rhost (prof/netresolverspec-host rspec))
+           (rpath (prof/netresolverspec-path rspec)))
+      (match (th/os-net-tls-connect boot-ip rport rhost (prof/netresolverspec-tls-mode rspec)
+                                    (prof/netresolverspec-kex-policy rspec) (hostloopstate-ca-pem hst)
+                                    pins "http/1.1" (HOST-LOOP-DOH-CONNECT-MS) seed)
+        ((res/Err e)
+         (let ((st1 (core/net-resolve-retire st0 res-id)))
+           (res/Err (cons (os-net-host-loop-with-pipe hst (pipe/net-pipe-with-broker p0 st1)) e))))
+        ((res/Ok h-tls)
+         (let ((c2 (pipe/net-hdns-claim p0 res-id (pipe/DNS-PHASE-DOH-WRITE) nil url-str nil)))
+           (if (not (pipe/piperesult-ok c2))
+             (let* ((_cl (th/os-net-tls-close h-tls))
+                    (p1 (pipe/piperesult-pipe c2))
+                    (st1 (core/net-resolve-retire (pipe/netpipestate-broker p1) res-id)))
+               (res/Err (cons (os-net-host-loop-with-pipe hst (pipe/net-pipe-with-broker p1 st1))
+                              (pipe/piperesult-code c2))))
+             (let* ((p1 (pipe/piperesult-pipe c2))
+                    (doh-url (cat "https://" rhost ":" (str rport) rpath))
+                    (hdrs (list (cons "Content-Type" (ndns/os-net-dns-doh-content-type))
+                                (cons "Accept" (ndns/os-net-dns-doh-content-type)))))
+               (match (url/os-net-url-parse doh-url)
+                 ((res/Err _)
+                  (let* ((_cl (th/os-net-tls-close h-tls))
+                         (st1 (core/net-resolve-retire (pipe/netpipestate-broker p1) res-id)))
+                    (res/Err (cons (os-net-host-loop-with-pipe hst (pipe/net-pipe-with-broker p1 st1))
+                                   (abi/net-err-proto)))))
+                 ((res/Ok pu-doh)
+                  (match (h1/os-net-http1-build-request "POST" pu-doh hdrs qwire 4096)
+                    ((res/Err e)
+                     (let* ((_cl (th/os-net-tls-close h-tls))
+                            (st1 (core/net-resolve-retire (pipe/netpipestate-broker p1) res-id)))
+                       (res/Err (cons (os-net-host-loop-with-pipe hst (pipe/net-pipe-with-broker p1 st1)) e))))
+                    ((res/Ok built)
+                     (match (th/os-net-tls-write-unit h-tls (h1/http1builtrequest-raw built))
+                       ((th/TlsWriteErr _h2 e)
+                        (let ((st1 (core/net-resolve-retire (pipe/netpipestate-broker p1) res-id)))
+                          (res/Err (cons (os-net-host-loop-with-pipe hst (pipe/net-pipe-with-broker p1 st1)) e))))
+                       ((th/TlsWriteOk h2 _wn)
+                        (doh-read-and-validate (os-net-host-loop-with-pipe hst p1)
+                                               h2 res-id url-str qname))))))))))))))
+
+  ;; Claim DoH read phase, parse HTTP 200 application/dns-message response, validate K11, and cache (Section 5.3).
+  (def- doh-read-and-validate ((hst HostLoopState) (h-tls th/TlsConnHandle)
+                                (res-id i64) (url-str str) (qname str))
+      -> (res/Result (pair HostLoopState (pair (list str) pipe/DnsSourceTicket))
+                     (pair HostLoopState str)) !io
+    (let* ((p0 (hostloopstate-pipe hst))
+           (c3 (pipe/net-hdns-claim p0 res-id (pipe/DNS-PHASE-DOH-READ) nil url-str nil)))
+      (if (not (pipe/piperesult-ok c3))
+        (let* ((_cl (th/os-net-tls-close h-tls))
+               (p1 (pipe/piperesult-pipe c3))
+               (st1 (core/net-resolve-retire (pipe/netpipestate-broker p1) res-id)))
+          (res/Err (cons (os-net-host-loop-with-pipe hst (pipe/net-pipe-with-broker p1 st1))
+                         (pipe/piperesult-code c3))))
+        (let* ((p1 (pipe/piperesult-pipe c3))
+               (st1 (pipe/netpipestate-broker p1))
+               (rrec (get (cs/netbrokerstate-resolves st1) res-id))
+               (parser (h1/os-net-http1-resp-new nil nil t (ndns/os-net-dns-doh-max-bytes)
+                                                 (h1/os-net-http1-redirect-ctx-none)))
+               (deadline (fx+ (th/os-net-tls-now-ms) (HOST-LOOP-DOH-READ-MS)))
+               (rd (tls-read-http-loop h-tls parser deadline
+                                       (fx+ (ndns/os-net-dns-doh-max-bytes) 65536)))
+               (step (cdr rd))
+               (st-ret (core/net-resolve-retire st1 res-id))
+               (p-ret (pipe/net-pipe-with-broker p1 st-ret)))
+          (match step
+            ((h1/Http1Complete hd body _rxf _cand _dr _tr)
+             (let ((ctype (find-header-val (abi/netresponsehead-headers hd) "content-type")))
+               (if (or (not (fx= (abi/netresponsehead-status hd) 200))
+                       (not (equal ctype (ndns/os-net-dns-doh-content-type)))
+                       (fx> (len body) (ndns/os-net-dns-doh-max-bytes)))
+                 (res/Err (cons (os-net-host-loop-with-pipe hst p-ret) (abi/net-err-proto)))
+                 (match (ndns/os-net-dns-validate-doh body qname)
+                   ((res/Err e) (res/Err (cons (os-net-host-loop-with-pipe hst p-ret) e)))
+                   ((res/Ok dv)
+                    (let* ((raw-addrs (dns-addrs-to-raw (ndns/dnsvalidated-addrs dv) nil))
+                           (tkt (pipe/make-dnssourceticket
+                                  (cs/resolverecord-resolver-id rrec) (cs/resolverecord-res-gen rrec)
+                                  (cs/resolverecord-ifc-id rrec) (cs/resolverecord-ifc-epoch rrec)))
+                           (cttl (ndns/dnsvalidated-cache-ttl dv))
+                           (p-cached (if (fx> cttl 0)
+                                       (pipe/net-dns-cache-put
+                                         p-ret (cs/resolverecord-owner-dom rrec) (cs/resolverecord-owner-gen rrec)
+                                         (cs/resolverecord-resolver-id rrec)
+                                         (cs/resolverecord-ifc-id rrec) (cs/resolverecord-ifc-epoch rrec)
+                                         qname 1 raw-addrs cttl tkt)
+                                       p-ret)))
+                      (res/Ok (cons (os-net-host-loop-with-pipe hst p-cached) (cons raw-addrs tkt)))))))))
+            ((h1/Http1Error code _nr)
+             (res/Err (cons (os-net-host-loop-with-pipe hst p-ret) code)))
+            (_ (res/Err (cons (os-net-host-loop-with-pipe hst p-ret) (abi/net-err-proto)))))))))
+
+  ;; Run S1..S3 (name gate, optional DoH exchange, S3 speculative classify + gated commit) for op-id.
+  (def os-net-host-loop-resolve ((hst HostLoopState) (op-id i64) (url-str str))
+      -> HostResolveOut (!io !fs-ro !try)
+    (let* ((st-pre (pipe/netpipestate-broker (hostloopstate-pipe hst)))
+           (ops-pre (cs/netbrokerstate-ops st-pre))
+           (hst-sync (if (has ops-pre op-id)
+                       (sync-dom-prov-in hst (cs/oprecord-owner-dom (get ops-pre op-id)))
+                       hst))
+           (p0 (hostloopstate-pipe hst-sync))
+           (s1 (pipe/net-s1-name-gate p0 op-id url-str)))
+      (if (not (pipe/piperesult-ok s1))
+        (make-hostresolveout nil (pipe/piperesult-code s1)
+                             (os-net-host-loop-with-pipe hst-sync (pipe/piperesult-pipe s1)) nil nil nil)
+        (let* ((p1 (pipe/piperesult-pipe s1))
+               (hst1 (os-net-host-loop-with-pipe hst-sync p1))
+               (code (pipe/piperesult-code s1))
+               (st1 (pipe/netpipestate-broker p1))
+               (pol (cs/netbrokerstate-policy st1)))
+          (match (url/os-net-url-parse url-str)
+            ((res/Err _) (make-hostresolveout nil "ERR_ARG" hst1 nil nil nil))
+            ((res/Ok pu)
+             (let ((host (url/parsedurl-host pu)))
+               (cond
+                 ((equal code "ip_literal")
+                  (let ((rb (ipv4-dotted-to-bytes host)))
+                    (if (fx= (len rb) 4)
+                      (resolve-finish-s3 hst1 op-id (list rb) nil nil 0 nil)
+                      (make-hostresolveout nil "ERR_NOSYS" hst1 nil nil nil))))
+                 ((equal code "host_map")
+                  (resolve-finish-s3 hst1 op-id (find-hostmap-raw (prof/netpolicy-hostmap pol) host)
+                                     nil nil 0 nil))
+                 ((equal code "cache_hit")
+                  (let* ((op (get (cs/netbrokerstate-ops st1) op-id))
+                         (slot (get (cs/netbrokerstate-slots st1) (cs/oprecord-slot-id op)))
+                         (ck (pipe/net-dns-cache-get p1 (cs/netcaprecord-resolver-id slot) 0 1
+                                                     (cs/oprecord-owner-dom op) (cs/oprecord-owner-gen op)
+                                                     host 1))
+                         (hst2 (os-net-host-loop-with-pipe hst1 (car ck)))
+                         (ce (cdr ck)))
+                    (if (null ce)
+                      (make-hostresolveout nil "ERR_STALE" hst2 nil nil t)
+                      (resolve-finish-s3 hst2 op-id (pipe/dnscacheentry-addrs ce)
+                                         (pipe/dnscacheentry-ticket ce) t
+                                         (pipe/dnscacheentry-expires-ms ce) t))))
+                 ((equal code "resolve_created")
+                  (match (doh-perform-exchange hst1 (pipe/piperesult-res-id s1) url-str host)
+                    ((res/Err ef) (make-hostresolveout nil (cdr ef) (car ef) nil nil t))
+                    ((res/Ok okv)
+                     (let ((hst2 (car okv)) (lits (car (cdr okv))) (tkt (cdr (cdr okv))))
+                       (resolve-finish-s3 hst2 op-id lits tkt nil 0 t)))))
+                 (t (make-hostresolveout nil "ERR_STATE" hst1 nil nil nil))))))))))
+
+  ;; Run S3 speculative classification/route selection and S3 gated commit (Section 4.3).
+  (def- resolve-finish-s3 ((hst HostLoopState) (op-id i64) (addrs (list str))
+                          (ticket (? pipe/DnsSourceTicket)) (from-cache bool)
+                          (cache-exp i64) (used-res bool)) -> HostResolveOut
+    (let* ((p0 (hostloopstate-pipe hst))
+           (spec (pipe/net-s3-speculative p0 op-id addrs ticket from-cache cache-exp))
+           (gc (pipe/net-s3-gated-commit p0 op-id spec))
+           (hst1 (os-net-host-loop-with-pipe hst (pipe/piperesult-pipe gc))))
+      (if (not (pipe/piperesult-ok gc))
+        (make-hostresolveout nil (pipe/piperesult-code gc) hst1 nil nil used-res)
+        (make-hostresolveout t "s3_ok" hst1 (pipe/s3specresult-route spec) ticket used-res))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. S4..S9 Request, Open & K13 Redirect Orchestration (Sections 4.3, 6.2, 6.4)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Publish a sanitized terminal error on (handle, handle-gen) and sync AlienFS domain provenance.
+  (def- publish-term-err ((hst HostLoopState) (dom-id i64) (handle i64) (handle-gen i64)
+                         (res-kind abi/NetResult) (code str)) -> HostLoopResult
+    (let* ((p0 (hostloopstate-pipe hst))
+           (st0 (pipe/netpipestate-broker p0))
+           (cr (core/net-publish-sanitized-terminal st0 handle handle-gen res-kind code ""
+                                                    (core/net-quarantined-p st0)))
+           (hst1 (os-net-host-loop-sync-fs-prov
+                   (os-net-host-loop-with-pipe hst (pipe/net-pipe-with-broker p0 (cs/netcallresult-state cr)))
+                   dom-id)))
+      (loop-res hst1 (cs/netcallresult-outcome cr))))
+
+  ;; Handle a pre-M1 failure on hop >= 0: on hop > 0 use retained 3xx head fallback (Section 6.4).
+  (def- handle-pre-m1-fail ((hst HostLoopState) (dom-id i64) (op-id i64)
+                            (handle i64) (handle-gen i64) (hop i64) (code str)) -> HostLoopResult
+    (if (fx> hop 0)
+      (let* ((fb (h1/os-net-http1-redirect-fail-pre-m1 (hostloopstate-pipe hst) op-id handle handle-gen code))
+             (hst1 (os-net-host-loop-sync-fs-prov
+                     (os-net-host-loop-with-pipe hst (pipe/piperesult-pipe fb)) dom-id)))
+        (loop-res hst1 (pipe/piperesult-outcome fb)))
+      (publish-term-err hst dom-id handle handle-gen (abi/NetErrClean) code)))
+
+  ;; Failure bundle returned by write-tx-unit carrying the live or already-closed handles for exact-once close.
+  (struct TxUnitErr
+    (pipe pipe/NetPipeState)
+    (code str)
+    (h-tls (? th/TlsConnHandle))
+    (h-tcp (? th/TcpConnHandle)))
+
+  ;; Elect NetErrIndeterminate iff M2 (first H-TX claim) has been reached on conn-id or its op, else NetErrReset.
+  (def- tx-err-net-result ((p pipe/NetPipeState) (conn-id i64)) -> abi/NetResult
+    (let* ((st (pipe/netpipestate-broker p))
+           (conns (cs/netbrokerstate-conns st))
+           (c (if (has conns conn-id) (get conns conn-id) nil))
+           (ops (cs/netbrokerstate-ops st))
+           (op (if (and (not (null c)) (has ops (cs/connrecord-op-id c)))
+                 (get ops (cs/connrecord-op-id c))
+                 nil)))
+      (if (or (and (not (null c)) (fx>= (cs/connrecord-milestone c) 2))
+              (and (not (null op)) (fx>= (cs/oprecord-milestone op) 2)))
+        (abi/NetErrIndeterminate)
+        (abi/NetErrReset))))
+
+  ;; Close/scrub any non-closed transport handle returned in TxUnitErr exactly once.
+  (def- close-tx-err-handles ((ef TxUnitErr)) -> bool !io
+    (let* ((ht (txuniterr-h-tls ef))
+           (hp (txuniterr-h-tcp ef))
+           (_c1 (if (null ht) nil (th/os-net-tls-close ht)))
+           (_c2 (if (null hp) nil (th/os-net-tcp-close hp))))
+      t))
+
+  ;; Reserve, claim (H-TX), write one unit over TLS 1.3 or PLAIN TCP, and retire the spent TxTicket (Section 4.6).
+  ;; Returns the live or closed handle on both Ok and Err so callers close/scrub exactly once.
+  (def- write-tx-unit ((p0 pipe/NetPipeState) (conn-id i64) (is-framing bool) (unit str)
+                       (is-tls bool) (h-tls (? th/TlsConnHandle)) (h-tcp (? th/TcpConnHandle))
+                       (timeout-ms i64))
+    -> (res/Result (pair pipe/NetPipeState (pair (? th/TlsConnHandle) (? th/TcpConnHandle)))
+                   TxUnitErr)
+    !io
+    (let ((rsv (pipe/net-s8-tx-reserve p0 conn-id is-framing unit)))
+      (if (not (pipe/piperesult-ok rsv))
+        (res/Err (make-txuniterr (pipe/piperesult-pipe rsv) (pipe/piperesult-code rsv) h-tls h-tcp))
+        (let* ((tid (pipe/piperesult-ticket-id rsv))
+               (clm (pipe/net-s8-htx-claim (pipe/piperesult-pipe rsv) conn-id tid)))
+          (if (not (pipe/piperesult-ok clm))
+            (res/Err (make-txuniterr (pipe/piperesult-pipe clm) (pipe/piperesult-code clm) h-tls h-tcp))
+            (let ((p2 (pipe/piperesult-pipe clm)))
+              (cond
+                (is-tls
+                 (if (null h-tls)
+                   (res/Err (make-txuniterr p2 "ERR_STATE" nil h-tcp))
+                   (match (th/os-net-tls-write-unit h-tls unit)
+                     ((th/TlsWriteOk h2 _wn)
+                      (res/Ok (cons (pipe/net-s8-tx-retire p2 conn-id tid) (cons h2 nil))))
+                     ((th/TlsWriteErr h2 e) (res/Err (make-txuniterr p2 e h2 nil))))))
+                ((null h-tcp) (res/Err (make-txuniterr p2 "ERR_STATE" h-tls nil)))
+                (t
+                 (match (th/os-net-tcp-write h-tcp unit timeout-ms)
+                   ((th/TcpWriteOk h2 _wn)
+                    (res/Ok (cons (pipe/net-s8-tx-retire p2 conn-id tid) (cons nil h2))))
+                   ((th/TcpWriteErr h2 e) (res/Err (make-txuniterr p2 e nil h2))))))))))))
+
+  ;; Stream request body bytes in <= 65,536 B reservation units through S8 + H-TX (Section 4.3).
+  (def- write-body-chunks-loop ((p0 pipe/NetPipeState) (conn-id i64) (body str) (pos i64) (n i64)
+                                (is-tls bool) (h-tls (? th/TlsConnHandle)) (h-tcp (? th/TcpConnHandle))
+                                (timeout-ms i64))
+      -> (res/Result (pair pipe/NetPipeState (pair (? th/TlsConnHandle) (? th/TcpConnHandle)))
+                     TxUnitErr) !io
+    (if (fx>= pos n)
+      (res/Ok (cons p0 (cons h-tls h-tcp)))
+      (let* ((end (let ((e (fx+ pos (HOST-LOOP-MAX-CHUNK-BYTES)))) (if (fx< e n) e n)))
+             (chunk (sub body pos end)))
+        (match (write-tx-unit p0 conn-id nil chunk is-tls h-tls h-tcp timeout-ms)
+          ((res/Err ef) (res/Err ef))
+          ((res/Ok okv)
+           (write-body-chunks-loop (car okv) conn-id body end n is-tls
+                                   (car (cdr okv)) (cdr (cdr okv)) timeout-ms))))))
+
+  ;; Result of publishing pending RX bytes up to available handle buffer credit (Section 4.6).
+  (struct RxPubStep
+    (ok bool)
+    (err-code str)
+    (st cs/NetBrokerState)
+    (rem-pending str)
+    (sync-acc (list str)))
+
+  ;; Join a reversed list of string parts into a single contiguous string.
+  (def- join-parts-rev ((parts-rev (list str))) -> str
+    (if (null parts-rev) "" (bytes-concat (reverse parts-rev))))
+
+  ;; Clone an Http1RespParser with body-parts cleared after draining incremental body bytes.
+  (def- parser-clear-body-parts ((p h1/Http1RespParser)) -> h1/Http1RespParser
+    (h1/make-http1respparser
+      (h1/http1respparser-is-head-req p) (h1/http1respparser-is-flow p)
+      (h1/http1respparser-is-tls p) (h1/http1respparser-max-resp-bytes p)
+      (h1/http1respparser-rctx p) (h1/http1respparser-phase p)
+      (h1/http1respparser-info-count p) (h1/http1respparser-rx-framing p)
+      (h1/http1respparser-head-buf p) (h1/http1respparser-head p)
+      (h1/http1respparser-is-candidate p) (h1/http1respparser-fixed-rem p)
+      (h1/http1respparser-body-bytes p) nil
+      (h1/http1respparser-chunk-dec p) (h1/http1respparser-line-buf p)
+      (h1/http1respparser-chunk-rem p) (h1/http1respparser-chunk-crlf-rem p)
+      (h1/http1respparser-ext-total p) (h1/http1respparser-http-ext-rem p)
+      (h1/http1respparser-chunk-count p) (h1/http1respparser-trailer-bytes p)
+      (h1/http1respparser-trailer-count p)))
+
+  ;; Store final head and rx-framing count on a completed Http1RespParser with body-parts cleared.
+  (def- parser-with-complete-meta ((p h1/Http1RespParser) (hd abi/NetResponseHead)
+                                   (rxf i64)) -> h1/Http1RespParser
+    (h1/make-http1respparser
+      (h1/http1respparser-is-head-req p) (h1/http1respparser-is-flow p)
+      (h1/http1respparser-is-tls p) (h1/http1respparser-max-resp-bytes p)
+      (h1/http1respparser-rctx p) (h1/http1respparser-phase p)
+      (h1/http1respparser-info-count p) rxf "" hd nil 0
+      (h1/http1respparser-body-bytes p) nil nil "" 0 0 0 0 0 0 0))
+
+  ;; Drain accumulated decoded body parts from an incremental Http1RespParser.
+  (def- drain-parser-body ((p h1/Http1RespParser)) -> (pair h1/Http1RespParser str)
+    (let ((parts (h1/http1respparser-body-parts p)))
+      (if (null parts)
+        (cons p "")
+        (cons (parser-clear-body-parts p) (join-parts-rev parts)))))
+
+  ;; True iff handle and its owner domain have at least one 64 KiB RX buffer credit unit available (Section 4.6).
+  (def- has-rx-credit-p ((st cs/NetBrokerState) (handle i64)) -> bool
+    (if (not (has (cs/netbrokerstate-handles st) handle))
+      nil
+      (let* ((h (get (cs/netbrokerstate-handles st) handle))
+             (dc (cs/net-get-dom-counters st (cs/nethandleentry-owner-dom h)
+                                          (cs/nethandleentry-owner-gen h))))
+        (and (fx< (cs/nethandleentry-rx-buf-credits h) (cs/NET-MAX-BUF-UNITS-PER-HANDLE))
+             (fx<= (fx+ (cs/netdomcounters-buf-credit-bytes dc) (cs/NET-BUF-UNIT-SIZE))
+                   (cs/NET-MAX-BUF-POOL-PER-DOM))))))
+
+  ;; Update transport handles and remaining wire byte budget on a HostRxStream.
+  (def- rs-with-io ((rs HostRxStream) (ht (? th/TlsConnHandle)) (hp (? th/TcpConnHandle))
+                    (rem-b i64)) -> HostRxStream
+    (make-hostrxstream
+      (hostrxstream-handle rs) (hostrxstream-handle-gen rs)
+      (hostrxstream-op-id rs) (hostrxstream-conn-id rs)
+      (hostrxstream-is-tls rs) ht hp (hostrxstream-parser rs)
+      (hostrxstream-deadline-ms rs) rem-b
+      (hostrxstream-pending-bytes rs) (hostrxstream-completed rs)))
+
+  ;; Update parser, pending-bytes, and completed flag on a HostRxStream.
+  (def- rs-with-state ((rs HostRxStream) (parser h1/Http1RespParser)
+                       (pending str) (completed bool)) -> HostRxStream
+    (make-hostrxstream
+      (hostrxstream-handle rs) (hostrxstream-handle-gen rs)
+      (hostrxstream-op-id rs) (hostrxstream-conn-id rs)
+      (hostrxstream-is-tls rs) (hostrxstream-h-tls rs) (hostrxstream-h-tcp rs)
+      parser (hostrxstream-deadline-ms rs) (hostrxstream-rem-bytes rs)
+      pending completed))
+
+  ;; Publish pending RX bytes in <= 64 KiB chunks while per-handle buffer credit is available (Section 4.6).
+  ;; Before completion, only full 64 KiB units are published so credit is not fragmented across tiny reads.
+  (def- publish-pending-chunks-loop ((st cs/NetBrokerState) (handle i64) (handle-gen i64)
+                                     (pending str) (completed bool)
+                                     (track-sync bool) (sync-acc (list str))) -> RxPubStep
+    (let ((plen (len pending))
+          (max-u (HOST-LOOP-MAX-CHUNK-BYTES)))
+      (if (or (fx= plen 0)
+              (and (not completed) (fx< plen max-u))
+              (not (has-rx-credit-p st handle)))
+        (make-rxpubstep t "" st pending sync-acc)
+        (let* ((take (if (fx< plen max-u) plen max-u))
+               (chunk (sub pending 0 take))
+               (rest (if (fx= take plen) "" (sub pending take plen)))
+               (cr (core/net-publish-rx-chunk st handle handle-gen chunk))
+               (out (cs/netcallresult-outcome cr)))
+          (if (not (cs/net-outcome-ok-p out))
+            (make-rxpubstep nil (abi/netoutcome-code out) (cs/netcallresult-state cr) rest sync-acc)
+            (publish-pending-chunks-loop
+              (cs/netcallresult-state cr) handle handle-gen rest completed track-sync
+              (if track-sync (cons chunk sync-acc) sync-acc)))))))
+
+  ;; Perform one bounded socket read on HostRxStream and advance its incremental HTTP/1.1 parser.
+  ;; Closes and scrubs transport handles on EOF, error, deadline expiry, byte-budget overflow, or completion.
+  (def- read-one-http-step ((rs HostRxStream)) -> (pair HostRxStream h1/Http1RespStep) !io
+    (let ((rem-ms (fx- (hostrxstream-deadline-ms rs) (th/os-net-tls-now-ms)))
+          (rem-b (hostrxstream-rem-bytes rs))
+          (parser (hostrxstream-parser rs)))
+      (cond
+        ((fx<= rem-ms 0)
+         (let ((_cl (close-rx-stream-handles rs)))
+           (cons (rs-with-io rs nil nil rem-b)
+                 (h1/Http1Error (abi/net-err-timeout) (abi/NetErrIndeterminate)))))
+        ((fx<= rem-b 0)
+         (let ((_cl (close-rx-stream-handles rs)))
+           (cons (rs-with-io rs nil nil rem-b)
+                 (h1/Http1Error (abi/net-err-proto) (abi/NetErrIndeterminate)))))
+        ((hostrxstream-is-tls rs)
+         (let ((ht (hostrxstream-h-tls rs)))
+           (if (null ht)
+             (cons rs (h1/Http1Error "ERR_STATE" (abi/NetErrIndeterminate)))
+             (match (th/os-net-tls-read-once ht (if (fx< rem-ms 1) 1 rem-ms))
+               ((th/TlsReadData h2 chunk)
+                (let* ((next-rem (fx- rem-b (len chunk)))
+                       (step (h1/os-net-http1-resp-feed parser chunk)))
+                  (if (h1/http1needmore-p step)
+                    (if (fx<= next-rem 0)
+                      (let ((_cl (th/os-net-tls-close h2)))
+                        (cons (rs-with-io rs nil nil next-rem)
+                              (h1/Http1Error (abi/net-err-proto) (abi/NetErrIndeterminate))))
+                      (cons (rs-with-io rs h2 nil next-rem) step))
+                    (let ((_cl (th/os-net-tls-close h2)))
+                      (cons (rs-with-io rs nil nil next-rem) step)))))
+               ((th/TlsReadEof h2)
+                (let ((_cl (th/os-net-tls-close h2)))
+                  (cons (rs-with-io rs nil nil rem-b) (h1/os-net-http1-resp-eof parser t))))
+               ((th/TlsReadErr h2 code)
+                (let ((_cl (th/os-net-tls-close h2)))
+                  (cons (rs-with-io rs nil nil rem-b)
+                        (h1/Http1Error code (abi/NetErrIndeterminate)))))))))
+        (t
+         (let ((hp (hostrxstream-h-tcp rs)))
+           (if (null hp)
+             (cons rs (h1/Http1Error "ERR_STATE" (abi/NetErrIndeterminate)))
+             (let ((cap (if (fx< rem-b (HOST-LOOP-MAX-CHUNK-BYTES)) rem-b (HOST-LOOP-MAX-CHUNK-BYTES))))
+               (match (th/os-net-tcp-read hp cap (if (fx< rem-ms 1) 1 rem-ms))
+                 ((th/TcpReadData h2 chunk)
+                  (let* ((next-rem (fx- rem-b (len chunk)))
+                         (step (h1/os-net-http1-resp-feed parser chunk)))
+                    (if (h1/http1needmore-p step)
+                      (if (fx<= next-rem 0)
+                        (let ((_cl (th/os-net-tcp-close h2)))
+                          (cons (rs-with-io rs nil nil next-rem)
+                                (h1/Http1Error (abi/net-err-proto) (abi/NetErrIndeterminate))))
+                        (cons (rs-with-io rs nil h2 next-rem) step))
+                      (let ((_cl (th/os-net-tcp-close h2)))
+                        (cons (rs-with-io rs nil nil next-rem) step)))))
+                 ((th/TcpReadEof h2)
+                  (let ((_cl (th/os-net-tcp-close h2)))
+                    (cons (rs-with-io rs nil nil rem-b) (h1/os-net-http1-resp-eof parser nil))))
+                 ((th/TcpReadErr h2 code)
+                  (let ((_cl (th/os-net-tcp-close h2)))
+                    (cons (rs-with-io rs nil nil rem-b)
+                          (h1/Http1Error code (abi/NetErrIndeterminate)))))))))))))
+
+  ;; Finalize a completed HostRxStream: close socket, drop rx-streams entry, charge RX framing, elect M3, retire.
+  (def- finish-rx-complete ((hst HostLoopState) (dom-id i64) (rs HostRxStream)
+                            (sync-bytes str)) -> HostLoopResult !io
+    (let* ((_cl (close-rx-stream-handles rs))
+           (hid (hostrxstream-handle rs))
+           (hgen (hostrxstream-handle-gen rs))
+           (cid (hostrxstream-conn-id rs))
+           (rxm0 (hostloopstate-rx-streams hst))
+           (hst0 (with-rx-streams hst (if (has rxm0 hid) (del rxm0 hid) rxm0)))
+           (p0 (hostloopstate-pipe hst0))
+           (parser (hostrxstream-parser rs))
+           (rxf (h1/http1respparser-rx-framing parser))
+           (hd (h1/http1respparser-head parser))
+           (fc (pipe/net-s9-rx-framing-charge p0 cid rxf)))
+      (if (not (pipe/piperesult-ok fc))
+        (publish-term-err (retire-conn-in-host (os-net-host-loop-with-pipe hst0 (pipe/piperesult-pipe fc)) cid)
+                          dom-id hid hgen (abi/NetErrIndeterminate) (pipe/piperesult-code fc))
+        (let* ((m3 (pipe/net-s9-complete-m3 (pipe/piperesult-pipe fc) hid hgen cid hd))
+               (hst-r (retire-conn-in-host
+                        (os-net-host-loop-with-pipe hst0 (pipe/piperesult-pipe m3)) cid))
+               (hst-s (os-net-host-loop-sync-fs-prov hst-r dom-id)))
+          (make-hostloopresult hst-s (pipe/piperesult-outcome m3) hd sync-bytes nil)))))
+
+  ;; Abort an active HostRxStream on error: close socket, drop rx-streams entry, retire conn, publish terminal.
+  (def- fail-rx-stream ((hst HostLoopState) (dom-id i64) (rs HostRxStream)
+                        (nres abi/NetResult) (code str)) -> HostLoopResult !io
+    (let* ((_cl (close-rx-stream-handles rs))
+           (hid (hostrxstream-handle rs))
+           (rxm0 (hostloopstate-rx-streams hst))
+           (hst0 (with-rx-streams hst (if (has rxm0 hid) (del rxm0 hid) rxm0))))
+      (publish-term-err (retire-conn-in-host hst0 (hostrxstream-conn-id rs))
+                        dom-id hid (hostrxstream-handle-gen rs) nres code)))
+
+  ;; Credit-gated RX stream pump (Section 4.6): publishes pending bytes and reads further from the transport
+  ;; ONLY while per-handle buffer credit is available; saves HostRxStream and returns NetPending when full.
+  (def- pump-rx-stream ((hst HostLoopState) (dom-id i64) (rs HostRxStream)
+                        (track-sync bool) (sync-acc (list str))) -> HostLoopResult !io
+    (let* ((p0 (hostloopstate-pipe hst))
+           (hid (hostrxstream-handle rs))
+           (hgen (hostrxstream-handle-gen rs))
+           (pub (publish-pending-chunks-loop
+                  (pipe/netpipestate-broker p0) hid hgen
+                  (hostrxstream-pending-bytes rs) (hostrxstream-completed rs)
+                  track-sync sync-acc))
+           (hst1 (os-net-host-loop-with-pipe hst (pipe/net-pipe-with-broker p0 (rxpubstep-st pub)))))
+      (if (not (rxpubstep-ok pub))
+        (fail-rx-stream hst1 dom-id rs (abi/NetErrIndeterminate) (rxpubstep-err-code pub))
+        (let* ((rem-p (rxpubstep-rem-pending pub))
+               (acc2 (rxpubstep-sync-acc pub))
+               (rs1 (rs-with-state rs (hostrxstream-parser rs) rem-p (hostrxstream-completed rs))))
+          (cond
+            ((and (hostrxstream-completed rs1) (fx= (len rem-p) 0))
+             (finish-rx-complete hst1 dom-id rs1 (if track-sync (join-parts-rev acc2) "")))
+            ((not (has-rx-credit-p (pipe/netpipestate-broker (hostloopstate-pipe hst1)) hid))
+             (let* ((hst2 (os-net-host-loop-sync-fs-prov
+                            (with-rx-streams hst1 (put (hostloopstate-rx-streams hst1) hid rs1))
+                            dom-id))
+                    (q (core/net-quarantined-p (pipe/netpipestate-broker (hostloopstate-pipe hst2))))
+                    (hd (h1/http1respparser-head (hostrxstream-parser rs1))))
+               (make-hostloopresult hst2 (cs/net-outcome-pending "rx_pending" hid hgen q) hd "" nil)))
+            (t
+             (let* ((rd (read-one-http-step rs1))
+                    (rs-rd (car rd))
+                    (step (cdr rd)))
+               (match step
+                 ((h1/Http1NeedMore p2)
+                  (let* ((dr (drain-parser-body p2))
+                         (pend2 (if (fx= (len rem-p) 0) (cdr dr) (cat rem-p (cdr dr))))
+                         (rs2 (rs-with-state rs-rd (car dr) pend2 nil)))
+                    (pump-rx-stream hst1 dom-id rs2 track-sync acc2)))
+                 ((h1/Http1Complete hd body rxf _cand _dr _tr)
+                  (let* ((pend2 (if (fx= (len rem-p) 0) body (cat rem-p body)))
+                         (p-done (parser-with-complete-meta (hostrxstream-parser rs-rd) hd rxf))
+                         (rs2 (rs-with-state rs-rd p-done pend2 t)))
+                    (pump-rx-stream hst1 dom-id rs2 track-sync acc2)))
+                 ((h1/Http1Error code nres)
+                  (fail-rx-stream hst1 dom-id rs-rd nres code))
+                 (_ (fail-rx-stream hst1 dom-id rs-rd (abi/NetErrIndeterminate) (abi/net-err-proto)))))))))))
+
+  ;; Read HTTP/1.1 wire bytes until a non-candidate final response head is parsed or the response completes.
+  (def- read-http-until-head-or-done ((rs HostRxStream)) -> (pair HostRxStream h1/Http1RespStep) !io
+    (let* ((rd (read-one-http-step rs))
+           (rs1 (car rd))
+           (step (cdr rd)))
+      (match step
+        ((h1/Http1NeedMore p2)
+         (let ((rs2 (rs-with-state rs1 p2 "" nil)))
+           (if (and (not (null (h1/http1respparser-head p2)))
+                    (not (h1/http1respparser-is-candidate p2)))
+             (cons rs2 step)
+             (read-http-until-head-or-done rs2))))
+        (_ rd))))
+
+  ;; Retire conn-id in broker state and wrap back into HostLoopState.
+  (def- retire-conn-in-host ((hst HostLoopState) (conn-id i64)) -> HostLoopState
+    (let* ((p0 (hostloopstate-pipe hst))
+           (st1 (core/net-conn-retire (pipe/netpipestate-broker p0) conn-id)))
+      (os-net-host-loop-with-pipe hst (pipe/net-pipe-with-broker p0 st1))))
+
+  ;; Execute S8 TX and S9 RX/redirect for a READY host connection using pre-built wire request (Sections 4.3, 6.4).
+  (def- host-run-hop-io ((hst HostLoopState) (dom-id i64) (op-id i64) (handle i64) (handle-gen i64)
+                         (conn-id i64) (hop i64) (method str) (built h1/Http1BuiltRequest)
+                         (body str) (is-tls bool)
+                         (h-tls (? th/TlsConnHandle)) (h-tcp (? th/TcpConnHandle))
+                         (timeout-ms i64)) -> HostLoopResult (!io !fs-ro !try)
+    (let* ((hst-s (sync-dom-prov-in hst dom-id))
+           (p0 (hostloopstate-pipe hst-s))
+           (st0 (pipe/netpipestate-broker p0))
+           (c (get (cs/netbrokerstate-conns st0) conn-id))
+           (slot (get (cs/netbrokerstate-slots st0) (cs/connrecord-slot-id c)))
+           (max-resp (cs/connrecord-max-resp-bytes c))
+           (raw (h1/http1builtrequest-raw built))
+           (hlen (h1/http1builtrequest-head-bytes built))
+           (head-wire (sub raw 0 hlen)))
+      (match (write-tx-unit p0 conn-id t head-wire is-tls h-tls h-tcp timeout-ms)
+        ((res/Err ef)
+         (let* ((_cl (close-tx-err-handles ef))
+                (nres (tx-err-net-result (txuniterr-pipe ef) conn-id))
+                (hst-r (retire-conn-in-host (os-net-host-loop-with-pipe hst-s (txuniterr-pipe ef)) conn-id)))
+           (publish-term-err hst-r dom-id handle handle-gen nres (txuniterr-code ef))))
+        ((res/Ok ok-hd)
+         (match (write-body-chunks-loop (car ok-hd) conn-id body 0 (len body) is-tls
+                                        (car (cdr ok-hd)) (cdr (cdr ok-hd)) timeout-ms)
+           ((res/Err ef)
+            (let* ((_cl (close-tx-err-handles ef))
+                   (nres (tx-err-net-result (txuniterr-pipe ef) conn-id))
+                   (hst-r (retire-conn-in-host (os-net-host-loop-with-pipe hst-s (txuniterr-pipe ef)) conn-id)))
+              (publish-term-err hst-r dom-id handle handle-gen nres (txuniterr-code ef))))
+           ((res/Ok ok-b)
+            (host-run-hop-rx (os-net-host-loop-with-pipe hst-s (car ok-b)) dom-id op-id handle handle-gen
+                             conn-id hop (equal method "HEAD") is-tls max-resp
+                             (fx= (fxand (cs/netcaprecord-flags slot) 1) 1)
+                             (car (cdr ok-b)) (cdr (cdr ok-b)) timeout-ms)))))))
+
+  ;; Execute S9 response parsing, K13 redirect evaluation, and resumable credit-gated RX (Sections 4.3, 4.6, 6.4).
+  (def- host-run-hop-rx ((hst HostLoopState) (dom-id i64) (op-id i64) (handle i64) (handle-gen i64)
+                         (conn-id i64) (hop i64) (is-head-req bool) (is-tls bool)
+                         (max-resp i64) (is-oneshot bool) (h-tls (? th/TlsConnHandle))
+                         (h-tcp (? th/TcpConnHandle)) (timeout-ms i64)) -> HostLoopResult (!io !fs-ro !try)
+    (let* ((p0 (hostloopstate-pipe hst))
+           (rmap (pipe/netpipestate-redirects p0))
+           (rctx (if (has rmap op-id)
+                   (h1/os-net-http1-redirect-ctx-from-state (get rmap op-id) (if is-tls 1 8) is-oneshot)
+                   (h1/os-net-http1-redirect-ctx-none)))
+           (parser (h1/os-net-http1-resp-new is-head-req nil is-tls max-resp rctx))
+           (deadline (fx+ (th/os-net-tls-now-ms) timeout-ms))
+           (max-wire (fx+ max-resp 262144))
+           (rs0 (make-hostrxstream handle handle-gen op-id conn-id is-tls h-tls h-tcp
+                                   parser deadline max-wire "" nil))
+           (rd (read-http-until-head-or-done rs0))
+           (rs1 (car rd))
+           (step (cdr rd)))
+      (match step
+        ((h1/Http1Error code nres)
+         (fail-rx-stream hst dom-id rs1 nres code))
+        ((h1/Http1HeadOnlyRedirect hd rxf code)
+         (let* ((p1 (pipe/piperesult-pipe (pipe/net-s9-rx-framing-charge p0 conn-id rxf)))
+                (st1 (pipe/netpipestate-broker p1))
+                (out0 (cs/net-outcome-ok code 3 (abi/netresponsehead-status hd) 0 0 "" handle handle-gen nil))
+                (cr (core/net-publish-live st1 handle handle-gen (cs/PUB-CLASS-PEER) t out0 hd t t))
+                (hst-r (retire-conn-in-host
+                         (os-net-host-loop-with-pipe hst (pipe/net-pipe-with-broker p1 (cs/netcallresult-state cr)))
+                         conn-id))
+                (hst-s (os-net-host-loop-sync-fs-prov hst-r dom-id)))
+           (make-hostloopresult hst-s (cs/netcallresult-outcome cr) hd "" nil)))
+        ((h1/Http1NeedMore p2)
+         (let* ((dr (drain-parser-body p2))
+                (rs2 (rs-with-state rs1 (car dr) (cdr dr) nil)))
+           (pump-rx-stream hst dom-id rs2 t nil)))
+        ((h1/Http1Complete hd body rxf is-cand drain-bytes _tr)
+         (if is-cand
+           (let ((fc (pipe/net-s9-rx-framing-charge p0 conn-id rxf)))
+             (if (not (pipe/piperesult-ok fc))
+               (publish-term-err (retire-conn-in-host (os-net-host-loop-with-pipe hst (pipe/piperesult-pipe fc)) conn-id)
+                                 dom-id handle handle-gen (abi/NetErrIndeterminate) (pipe/piperesult-code fc))
+               (let* ((p1 (pipe/piperesult-pipe fc))
+                      (rd-ev (h1/os-net-http1-drive-redirect p1 op-id handle handle-gen conn-id hd drain-bytes))
+                      (hst1 (os-net-host-loop-sync-fs-prov
+                              (os-net-host-loop-with-pipe hst (pipe/piperesult-pipe rd-ev)) dom-id))
+                      (rcode (pipe/piperesult-code rd-ev)))
+                 (if (and (pipe/piperesult-ok rd-ev)
+                          (or (equal rcode "follow_same_origin") (equal rcode "follow_cross_origin")))
+                   (let ((rs-n (get (pipe/netpipestate-redirects (hostloopstate-pipe hst1)) op-id)))
+                     (host-run-request-hop hst1 dom-id op-id handle handle-gen (fx+ hop 1)
+                                           (pipe/redirectstate-cur-url rs-n)
+                                           (pipe/redirectstate-cur-method rs-n)
+                                           (pipe/redirectstate-cur-headers rs-n)
+                                           (pipe/redirectstate-cur-body rs-n) timeout-ms))
+                   (make-hostloopresult hst1 (pipe/piperesult-outcome rd-ev) hd "" nil)))))
+           (let* ((p-done (parser-with-complete-meta (hostrxstream-parser rs1) hd rxf))
+                  (rs2 (rs-with-state rs1 p-done body t)))
+             (pump-rx-stream hst dom-id rs2 t nil)))))))
+
+  ;; Build the HTTP/1.1 wire request for hop 0 or a K13 redirect hop before S4 commit (Section 6.4).
+  (def- build-hop-wire-request ((p pipe/NetPipeState) (op-id i64) (hop i64) (method str)
+                                (pu url/ParsedUrl) (hdrs (list (pair str str)))
+                                (body str)) -> (res/Result h1/Http1BuiltRequest str)
+    (let* ((st (pipe/netpipestate-broker p))
+           (ops (cs/netbrokerstate-ops st))
+           (op (if (has ops op-id) (get ops op-id) nil))
+           (slots (cs/netbrokerstate-slots st))
+           (slot (if (and (not (null op)) (has slots (cs/oprecord-slot-id op)))
+                   (get slots (cs/oprecord-slot-id op))
+                   nil))
+           (max-req (if (null slot) 0 (cs/netcaprecord-max-req-bytes slot)))
+           (rmap (pipe/netpipestate-redirects p)))
+      (if (and (fx> hop 0) (has rmap op-id))
+        (h1/os-net-http1-build-hop-request (get rmap op-id) max-req)
+        (h1/os-net-http1-build-request method pu hdrs body max-req))))
+
+  ;; Execute one full S1..S9 hop for an admitted net-request handle (Sections 4.3, 6.2, 6.4).
+  (def- host-run-request-hop ((hst HostLoopState) (dom-id i64) (op-id i64) (handle i64) (handle-gen i64)
+                               (hop i64) (url-str str) (method str) (hdrs (list (pair str str)))
+                               (body str) (timeout-ms i64)) -> HostLoopResult (!io !fs-ro !try)
+    (if (fx> hop (HOST-LOOP-MAX-REDIRECT-HOPS))
+      (handle-pre-m1-fail hst dom-id op-id handle handle-gen hop "redirect_limit")
+      (match (url/os-net-url-parse url-str)
+        ((res/Err _) (handle-pre-m1-fail hst dom-id op-id handle handle-gen hop "ERR_ARG"))
+        ((res/Ok pu)
+         (let ((rres (os-net-host-loop-resolve hst op-id url-str)))
+           (if (not (hostresolveout-ok rres))
+             (handle-pre-m1-fail (hostresolveout-state rres) dom-id op-id handle handle-gen
+                                 hop (hostresolveout-code rres))
+             (let* ((hst1 (sync-dom-prov-in (hostresolveout-state rres) dom-id))
+                    (rt (hostresolveout-route rres))
+                    (tkt (hostresolveout-ticket rres))
+                    (is-tls (fx< (url/parsedurl-scheme-bit pu) 8)))
+               (if (null rt)
+                 (handle-pre-m1-fail hst1 dom-id op-id handle handle-gen hop "ERR_STATE")
+                 ;; Build wire request BEFORE S4 commit so framing errors stay pre-M1 (Section 6.4 K13).
+                 (match (build-hop-wire-request (hostloopstate-pipe hst1) op-id hop method pu hdrs body)
+                   ((res/Err e) (handle-pre-m1-fail hst1 dom-id op-id handle handle-gen hop e))
+                   ((res/Ok built)
+                    ;; Draw 32 B single-use 'ephemeral-seed OUTSIDE every lock before S4 commit (K5, 6.2).
+                    (match (if is-tls (ent/os-net-entropy-host-tls-seed) (res/Ok ""))
+                      ((res/Err e) (handle-pre-m1-fail hst1 dom-id op-id handle handle-gen hop e))
+                      ((res/Ok seed)
+                       (let ((s4 (pipe/net-s4-commit (hostloopstate-pipe hst1) op-id rt tkt pu handle handle-gen nil)))
+                         (if (not (pipe/piperesult-ok s4))
+                           (handle-pre-m1-fail (os-net-host-loop-with-pipe hst1 (pipe/piperesult-pipe s4))
+                                               dom-id op-id handle handle-gen hop (pipe/piperesult-code s4))
+                           (let* ((cid (pipe/piperesult-conn-id s4))
+                                  (s5 (pipe/net-s5-hdial-claim (pipe/piperesult-pipe s4) cid)))
+                             (if (not (pipe/piperesult-ok s5))
+                               (publish-term-err
+                                 (retire-conn-in-host (os-net-host-loop-with-pipe hst1 (pipe/piperesult-pipe s5)) cid)
+                                 dom-id handle handle-gen (abi/NetErrReset) (pipe/piperesult-code s5))
+                               (host-dial-and-s6 (os-net-host-loop-with-pipe hst1 (pipe/piperesult-pipe s5))
+                                                 dom-id op-id handle handle-gen cid hop method pu built body
+                                                 rt is-tls seed timeout-ms)))))))))))))))))
+
+  ;; Dial classified literal (K4) over TLS 1.3 or TCP, run S6 session gate (K10, K15), then S8..S9.
+  (def- host-dial-and-s6 ((hst HostLoopState) (dom-id i64) (op-id i64) (handle i64) (handle-gen i64)
+                          (conn-id i64) (hop i64) (method str) (pu url/ParsedUrl)
+                          (built h1/Http1BuiltRequest) (body str) (rt pipe/RouteChoice)
+                          (is-tls bool) (seed str) (timeout-ms i64)) -> HostLoopResult (!io !fs-ro !try)
+    (let* ((p0 (hostloopstate-pipe hst))
+           (st0 (pipe/netpipestate-broker p0))
+           (c (get (cs/netbrokerstate-conns st0) conn-id))
+           (slot (get (cs/netbrokerstate-slots st0) (cs/connrecord-slot-id c)))
+           (pol (cs/netbrokerstate-policy st0))
+           (peer-ip (peer-addr-to-literal (pipe/routechoice-peer-addr rt)))
+           (port (url/parsedurl-port pu)))
+      (if is-tls
+        (let ((pins (find-pinset-pins (prof/netpolicy-pinsets pol) (cs/netcaprecord-pin-set-id slot))))
+          (match (th/os-net-tls-connect peer-ip port (url/parsedurl-host pu)
+                                        (cs/netcaprecord-tls-mode slot) (cs/netcaprecord-kex-policy slot)
+                                        (hostloopstate-ca-pem hst) pins "http/1.1" timeout-ms seed)
+            ((res/Err e)
+             (publish-term-err (retire-conn-in-host hst conn-id) dom-id handle handle-gen (abi/NetErrReset) e))
+            ((res/Ok h-tls)
+             (let* ((f (th/tlsconnhandle-facts h-tls))
+                    (s6 (pipe/net-s6-session-ready p0 conn-id handle handle-gen
+                                                   (th/tlssessionfacts-tls-ver f)
+                                                   (th/tlssessionfacts-chain-ok f)
+                                                   (th/tlssessionfacts-san-ok f)
+                                                   (th/tlssessionfacts-pin-ok f)
+                                                   (th/tlssessionfacts-kex-hybrid f)
+                                                   (th/tlssessionfacts-alpn-ok f)
+                                                   (th/tlssessionfacts-resumed f)
+                                                   (th/tlssessionfacts-key-ok f))))
+               (if (not (pipe/piperesult-ok s6))
+                 (let* ((_cl (th/os-net-tls-close h-tls))
+                        (hst-r (retire-conn-in-host (os-net-host-loop-with-pipe hst (pipe/piperesult-pipe s6)) conn-id)))
+                   (publish-term-err hst-r dom-id handle handle-gen (abi/NetErrReset) (pipe/piperesult-code s6)))
+                 (host-run-hop-io (os-net-host-loop-with-pipe hst (pipe/piperesult-pipe s6))
+                                  dom-id op-id handle handle-gen conn-id hop method built body
+                                  t h-tls nil timeout-ms))))))
+        (match (th/os-net-tcp-connect peer-ip port timeout-ms)
+          ((res/Err e)
+           (publish-term-err (retire-conn-in-host hst conn-id) dom-id handle handle-gen (abi/NetErrReset) e))
+          ((res/Ok h-tcp)
+           (let ((s6 (pipe/net-s6-session-ready p0 conn-id handle handle-gen 0 0 0 0 0 0 0 1)))
+             (if (not (pipe/piperesult-ok s6))
+               (let* ((_cl (th/os-net-tcp-close h-tcp))
+                      (hst-r (retire-conn-in-host (os-net-host-loop-with-pipe hst (pipe/piperesult-pipe s6)) conn-id)))
+                 (publish-term-err hst-r dom-id handle handle-gen (abi/NetErrReset) (pipe/piperesult-code s6)))
+               (host-run-hop-io (os-net-host-loop-with-pipe hst (pipe/piperesult-pipe s6))
+                                dom-id op-id handle handle-gen conn-id hop method built body
+                                nil nil h-tcp timeout-ms))))))))
+
+  ;; Run S0 admission + S1..S9 + K13 redirects for HostStepRequest (Sections 4.3, 6.4).
+  (def- host-run-request ((hst HostLoopState) (caller cs/NetCaller) (slot-id i64) (url-str str)
+                          (method str) (hdrs (list (pair str str))) (body str)
+                          (redirect-limit i64) (timeout-ms i64)) -> HostLoopResult (!io !fs-ro !try)
+    (let* ((hst-s (sync-dom-prov-in hst (cs/netcaller-dom-id caller)))
+           (p0 (hostloopstate-pipe hst-s))
+           (cr (core/net-request (pipe/netpipestate-broker p0) caller slot-id url-str method hdrs body redirect-limit))
+           (out (cs/netcallresult-outcome cr))
+           (p1 (pipe/net-pipe-with-broker p0 (cs/netcallresult-state cr)))
+           (hst1 (os-net-host-loop-with-pipe hst-s p1)))
+      (match (abi/netoutcome-res out)
+        ((abi/NetPending)
+         (let* ((hid (abi/netoutcome-handle out))
+                (hgen (abi/netoutcome-handle-gen out))
+                (he (get (cs/netbrokerstate-handles (pipe/netpipestate-broker p1)) hid))
+                (oid (cs/nethandleentry-op-id he))
+                (p2 (pipe/net-redirect-init p1 oid url-str method hdrs body redirect-limit))
+                (eff-to (if (fx> timeout-ms 0) timeout-ms (HOST-LOOP-DEFAULT-TIMEOUT-MS))))
+           (host-run-request-hop (os-net-host-loop-with-pipe hst1 p2)
+                                 (cs/netcaller-dom-id caller) oid hid hgen 0 url-str method hdrs body eff-to)))
+        (_ (loop-res hst1 out)))))
+
+  ;; Run S0..S6 for HostStepOpen (hosted TCP/TLS stream open; Sections 4.3, 6.2).
+  (def- host-run-open ((hst HostLoopState) (caller cs/NetCaller) (slot-id i64)
+                       (url-str str) (timeout-ms i64)) -> HostLoopResult (!io !fs-ro !try)
+    (let* ((hst-s (sync-dom-prov-in hst (cs/netcaller-dom-id caller)))
+           (p0 (hostloopstate-pipe hst-s))
+           (cr (core/net-open (pipe/netpipestate-broker p0) caller slot-id url-str))
+           (out (cs/netcallresult-outcome cr))
+           (p1 (pipe/net-pipe-with-broker p0 (cs/netcallresult-state cr)))
+           (hst1 (os-net-host-loop-with-pipe hst-s p1)))
+      (match (abi/netoutcome-res out)
+        ((abi/NetPending)
+         (let* ((hid (abi/netoutcome-handle out))
+                (hgen (abi/netoutcome-handle-gen out))
+                (he (get (cs/netbrokerstate-handles (pipe/netpipestate-broker p1)) hid))
+                (oid (cs/nethandleentry-op-id he))
+                (dom-id (cs/netcaller-dom-id caller))
+                (eff-to (if (fx> timeout-ms 0) timeout-ms (HOST-LOOP-DEFAULT-TIMEOUT-MS)))
+                (rres (os-net-host-loop-resolve hst1 oid url-str)))
+           (if (not (hostresolveout-ok rres))
+             (publish-term-err (hostresolveout-state rres) dom-id hid hgen (abi/NetErrClean) (hostresolveout-code rres))
+             (match (url/os-net-url-parse url-str)
+               ((res/Err _) (publish-term-err (hostresolveout-state rres) dom-id hid hgen (abi/NetErrClean) "ERR_ARG"))
+               ((res/Ok pu)
+                (let* ((hst2 (sync-dom-prov-in (hostresolveout-state rres) dom-id))
+                       (rt (hostresolveout-route rres))
+                       (tkt (hostresolveout-ticket rres)))
+                  (if (null rt)
+                    (publish-term-err hst2 dom-id hid hgen (abi/NetErrClean) "ERR_STATE")
+                    (let ((s4 (pipe/net-s4-commit (hostloopstate-pipe hst2) oid rt tkt pu hid hgen nil)))
+                      (if (not (pipe/piperesult-ok s4))
+                        (publish-term-err (os-net-host-loop-with-pipe hst2 (pipe/piperesult-pipe s4))
+                                          dom-id hid hgen (abi/NetErrClean) (pipe/piperesult-code s4))
+                        (let* ((cid (pipe/piperesult-conn-id s4))
+                               (s5 (pipe/net-s5-hdial-claim (pipe/piperesult-pipe s4) cid)))
+                          (if (not (pipe/piperesult-ok s5))
+                            (publish-term-err
+                              (retire-conn-in-host (os-net-host-loop-with-pipe hst2 (pipe/piperesult-pipe s5)) cid)
+                              dom-id hid hgen (abi/NetErrReset) (pipe/piperesult-code s5))
+                            (match (th/os-net-tcp-connect
+                                     (peer-addr-to-literal (pipe/routechoice-peer-addr rt))
+                                     (url/parsedurl-port pu) eff-to)
+                              ((res/Err e)
+                               (publish-term-err
+                                 (retire-conn-in-host (os-net-host-loop-with-pipe hst2 (pipe/piperesult-pipe s5)) cid)
+                                 dom-id hid hgen (abi/NetErrReset) e))
+                              ((res/Ok h-tcp)
+                               (let* ((s6 (pipe/net-s6-session-ready (pipe/piperesult-pipe s5) cid hid hgen 0 0 0 0 0 0 0 1))
+                                      (hst3 (os-net-host-loop-sync-fs-prov
+                                              (os-net-host-loop-with-pipe hst2 (pipe/piperesult-pipe s6)) dom-id)))
+                                 (if (not (pipe/piperesult-ok s6))
+                                   (let ((_cl (th/os-net-tcp-close h-tcp)))
+                                     (publish-term-err (retire-conn-in-host hst3 cid) dom-id hid hgen
+                                                       (abi/NetErrReset) (pipe/piperesult-code s6)))
+                                   (let* ((hst4 (with-handles hst3 (hostloopstate-tls-conns hst3)
+                                                              (put (hostloopstate-tcp-conns hst3) cid h-tcp)
+                                                              (hostloopstate-flow-ctxs hst3)))
+                                          (q4 (core/net-quarantined-p (pipe/netpipestate-broker (hostloopstate-pipe hst4)))))
+                                     (loop-res hst4 (cs/net-outcome-ok "s6_ready" 1 0 0 0 "" hid hgen q4))))))))))))))))))
+        (_ (loop-res hst1 out)))))
+
+  ;; True iff conn-id exists, is READY, and passes broker net-source-live-p (not revoked, expired, or quarantined).
+  (def- stream-conn-live-p ((st cs/NetBrokerState) (cid i64)) -> bool
+    (if (or (fx<= cid 0) (not (has (cs/netbrokerstate-conns st) cid)))
+      nil
+      (let* ((c (get (cs/netbrokerstate-conns st) cid))
+             (iid (cs/connrecord-ifc-id c)))
+        (and (fx= (cs/connrecord-state c) (cs/CONN-STATE-READY))
+             (core/net-source-live-p st (cs/connrecord-op-id c) (cs/connrecord-slot-id c)
+                                     (cs/connrecord-slot-epoch c) cid (cs/connrecord-conn-gen c)
+                                     (if (fx> iid 0) iid -1) (cs/connrecord-ifc-epoch c)
+                                     (cs/CONN-STATE-READY))))))
+
+  ;; Look up conn-id for an owned STREAM handle, or 0 if not owned / not a stream.
+  (def- lookup-owned-stream-cid ((st cs/NetBrokerState) (caller cs/NetCaller)
+                                 (handle i64) (handle-gen i64)) -> i64
+    (let ((h (cs/net-lookup-owned-handle st caller handle handle-gen)))
+      (if (or (null h) (not (fx= (cs/nethandleentry-kind h) (cs/OP-KIND-STREAM))))
+        0
+        (let* ((ops (cs/netbrokerstate-ops st))
+               (oid (cs/nethandleentry-op-id h)))
+          (if (has ops oid) (cs/oprecord-conn-id (get ops oid)) 0)))))
+
+  ;; Close and remove tcp-conns[cid] outside locks and retire cid in broker state.
+  (def- close-tcp-stream-conn ((hst HostLoopState) (cid i64)) -> HostLoopState !io
+    (if (fx<= cid 0)
+      hst
+      (let* ((tcp-m0 (hostloopstate-tcp-conns hst))
+             (_cl (if (has tcp-m0 cid) (th/os-net-tcp-close (get tcp-m0 cid)) nil))
+             (tcp-m1 (if (has tcp-m0 cid) (del tcp-m0 cid) tcp-m0))
+             (hst1 (with-handles hst (hostloopstate-tls-conns hst) tcp-m1 (hostloopstate-flow-ctxs hst)))
+             (p1 (hostloopstate-pipe hst1))
+             (st1 (pipe/netpipestate-broker p1)))
+        (if (has (cs/netbrokerstate-conns st1) cid)
+          (retire-conn-in-host hst1 cid)
+          hst1))))
+
+  ;; Execute HostStepSend on an opened TCP stream handle: sync provenance, net-send, H-TX claim, TCP write,
+  ;; retire TxTicket, sync AlienFS provenance; close and remove tcp-conns[cid] on error, revoke, or expiry.
+  (def- host-run-send ((hst HostLoopState) (caller cs/NetCaller) (handle i64)
+                       (handle-gen i64) (data str) (timeout-ms i64)) -> HostLoopResult !io
+    (let* ((dom-id (cs/netcaller-dom-id caller))
+           (hst-s (sync-dom-prov-in hst dom-id))
+           (p0 (hostloopstate-pipe hst-s))
+           (st0 (pipe/netpipestate-broker p0))
+           (cid0 (lookup-owned-stream-cid st0 caller handle handle-gen))
+           (eff-to (if (fx> timeout-ms 0) timeout-ms (HOST-LOOP-DEFAULT-TIMEOUT-MS)))
+           (sr (pipe/net-send p0 caller handle handle-gen data)))
+      (if (not (pipe/piperesult-ok sr))
+        (let* ((hst1 (os-net-host-loop-with-pipe hst-s (pipe/piperesult-pipe sr)))
+               (st1 (pipe/netpipestate-broker (hostloopstate-pipe hst1)))
+               (hst2 (if (and (fx> cid0 0) (not (stream-conn-live-p st1 cid0)))
+                       (close-tcp-stream-conn hst1 cid0)
+                       hst1)))
+          (loop-res (os-net-host-loop-sync-fs-prov hst2 dom-id) (pipe/piperesult-outcome sr)))
+        (let* ((cid (pipe/piperesult-conn-id sr))
+               (tid (pipe/piperesult-ticket-id sr))
+               (p1 (pipe/piperesult-pipe sr))
+               (hst1 (os-net-host-loop-with-pipe hst-s p1))
+               (tcp-m (hostloopstate-tcp-conns hst1)))
+          (if (not (has tcp-m cid))
+            (publish-term-err (retire-conn-in-host hst1 cid) dom-id handle handle-gen
+                              (abi/NetErrIndeterminate) "ERR_STATE")
+            (let ((clm (pipe/net-s8-htx-claim p1 cid tid)))
+              (if (not (pipe/piperesult-ok clm))
+                (let* ((hst2 (os-net-host-loop-with-pipe hst1 (pipe/piperesult-pipe clm)))
+                       (hst3 (close-tcp-stream-conn hst2 cid)))
+                  (publish-term-err hst3 dom-id handle handle-gen
+                                    (tx-err-net-result (pipe/piperesult-pipe clm) cid)
+                                    (pipe/piperesult-code clm)))
+                (let ((p2 (pipe/piperesult-pipe clm)))
+                  (match (th/os-net-tcp-write (get tcp-m cid) data eff-to)
+                    ((th/TcpWriteOk h2 _wn)
+                     (let* ((p3 (pipe/net-s8-tx-retire p2 cid tid))
+                            (hst2 (with-handles (os-net-host-loop-with-pipe hst1 p3)
+                                                (hostloopstate-tls-conns hst1)
+                                                (put tcp-m cid h2)
+                                                (hostloopstate-flow-ctxs hst1)))
+                            (hst3 (os-net-host-loop-sync-fs-prov hst2 dom-id)))
+                       (loop-res hst3 (pipe/piperesult-outcome sr))))
+                    ((th/TcpWriteErr h2 e)
+                     (let* ((_cl (th/os-net-tcp-close h2))
+                            (hst2 (with-handles (os-net-host-loop-with-pipe hst1 p2)
+                                                (hostloopstate-tls-conns hst1)
+                                                (del tcp-m cid)
+                                                (hostloopstate-flow-ctxs hst1)))
+                            (hst3 (retire-conn-in-host hst2 cid)))
+                       (publish-term-err hst3 dom-id handle handle-gen
+                                         (tx-err-net-result p2 cid) e))))))))))))
+
+  ;; Socket-backed read for an opened TCP stream handle when no unread chunks are queued (Section 4.2, 4.6).
+  (def- host-run-recv-tcp ((hst HostLoopState) (caller cs/NetCaller) (handle i64)
+                           (handle-gen i64) (max-bytes i64) (cid i64)) -> HostLoopResult !io
+    (let* ((dom-id (cs/netcaller-dom-id caller))
+           (p0 (hostloopstate-pipe hst))
+           (st0 (pipe/netpipestate-broker p0)))
+      (if (not (stream-conn-live-p st0 cid))
+        (let* ((c (if (has (cs/netbrokerstate-conns st0) cid) (get (cs/netbrokerstate-conns st0) cid) nil))
+               (oid (if (null c) 0 (cs/connrecord-op-id c)))
+               (sid (if (null c) 0 (cs/connrecord-slot-id c)))
+               (iid (if (null c) -1 (let ((i (cs/connrecord-ifc-id c))) (if (fx> i 0) i -1))))
+               (iep (if (null c) 0 (cs/connrecord-ifc-epoch c)))
+               (code (if (null c) "ERR_STALE" (core/net-source-invalidation-reason st0 oid sid iid iep)))
+               (nres (tx-err-net-result p0 cid))
+               (hst1 (close-tcp-stream-conn hst cid)))
+          (publish-term-err hst1 dom-id handle handle-gen nres code))
+        (let* ((tcp-m (hostloopstate-tcp-conns hst))
+               (cap (if (fx< max-bytes (HOST-LOOP-MAX-CHUNK-BYTES)) max-bytes (HOST-LOOP-MAX-CHUNK-BYTES))))
+          (match (th/os-net-tcp-read (get tcp-m cid) cap (HOST-LOOP-DEFAULT-TIMEOUT-MS))
+            ((th/TcpReadData h2 chunk)
+             (let* ((hst1 (with-handles hst (hostloopstate-tls-conns hst)
+                                        (put tcp-m cid h2) (hostloopstate-flow-ctxs hst)))
+                    (pub (core/net-publish-rx-chunk st0 handle handle-gen chunk))
+                    (out-p (cs/netcallresult-outcome pub))
+                    (hst2 (os-net-host-loop-with-pipe hst1 (pipe/net-pipe-with-broker p0 (cs/netcallresult-state pub)))))
+               (if (not (cs/net-outcome-ok-p out-p))
+                 (let ((hst3 (os-net-host-loop-sync-fs-prov (close-tcp-stream-conn hst2 cid) dom-id)))
+                   (loop-res hst3 out-p))
+                 (let* ((cr2 (core/net-recv (pipe/netpipestate-broker (hostloopstate-pipe hst2))
+                                            caller handle handle-gen max-bytes))
+                        (hst3 (os-net-host-loop-sync-fs-prov
+                                (os-net-host-loop-with-pipe
+                                  hst2 (pipe/net-pipe-with-broker (hostloopstate-pipe hst2) (cs/netcallresult-state cr2)))
+                                dom-id)))
+                   (make-hostloopresult hst3 (cs/netcallresult-outcome cr2) nil (cs/netcallresult-bytes cr2) nil)))))
+            ((th/TcpReadEof h2)
+             (let* ((_cl (th/os-net-tcp-close h2))
+                    (hst1 (with-handles hst (hostloopstate-tls-conns hst)
+                                        (del tcp-m cid) (hostloopstate-flow-ctxs hst)))
+                    (pub (core/net-publish-read-end st0 handle handle-gen))
+                    (hst2 (retire-conn-in-host
+                            (os-net-host-loop-with-pipe
+                              hst1 (pipe/net-pipe-with-broker p0 (cs/netcallresult-state pub)))
+                            cid))
+                    (cr2 (core/net-recv (pipe/netpipestate-broker (hostloopstate-pipe hst2))
+                                        caller handle handle-gen max-bytes))
+                    (hst3 (os-net-host-loop-sync-fs-prov
+                            (os-net-host-loop-with-pipe
+                              hst2 (pipe/net-pipe-with-broker (hostloopstate-pipe hst2) (cs/netcallresult-state cr2)))
+                            dom-id)))
+               (make-hostloopresult hst3 (cs/netcallresult-outcome cr2) nil (cs/netcallresult-bytes cr2) nil)))
+            ((th/TcpReadErr h2 code)
+             (let* ((_cl (th/os-net-tcp-close h2))
+                    (hst1 (with-handles hst (hostloopstate-tls-conns hst)
+                                        (del tcp-m cid) (hostloopstate-flow-ctxs hst)))
+                    (hst2 (retire-conn-in-host hst1 cid)))
+               (publish-term-err hst2 dom-id handle handle-gen (tx-err-net-result p0 cid) code))))))))
+
+  ;; Execute HostStepRecv: drain buffered RX chunks (freeing credit), resume credit-gated HTTP HostRxStream
+  ;; if active, or perform socket-backed TCP stream read (Sections 4.2, 4.6).
+  (def- host-run-recv ((hst HostLoopState) (caller cs/NetCaller) (handle i64)
+                       (handle-gen i64) (max-bytes i64)) -> HostLoopResult !io
+    (let* ((dom-id (cs/netcaller-dom-id caller))
+           (hst-s (sync-dom-prov-in hst dom-id))
+           (p0 (hostloopstate-pipe hst-s))
+           (cr0 (core/net-recv (pipe/netpipestate-broker p0) caller handle handle-gen max-bytes))
+           (out0 (cs/netcallresult-outcome cr0))
+           (bytes0 (cs/netcallresult-bytes cr0))
+           (hst1 (os-net-host-loop-with-pipe hst-s (pipe/net-pipe-with-broker p0 (cs/netcallresult-state cr0))))
+           (is-pending (match (abi/netoutcome-res out0) ((abi/NetPending) t) (_ nil)))
+           (rxm (hostloopstate-rx-streams hst1)))
+      (cond
+        ((and (has rxm handle) (or (cs/net-outcome-ok-p out0) is-pending))
+         (let* ((pumped (pump-rx-stream hst1 dom-id (get rxm handle) nil nil))
+                (hst2 (hostloopresult-state pumped)))
+           (if (fx> (len bytes0) 0)
+             (make-hostloopresult (os-net-host-loop-sync-fs-prov hst2 dom-id) out0 nil bytes0 nil)
+             (let* ((p2 (hostloopstate-pipe hst2))
+                    (cr2 (core/net-recv (pipe/netpipestate-broker p2) caller handle handle-gen max-bytes))
+                    (hst3 (os-net-host-loop-sync-fs-prov
+                            (os-net-host-loop-with-pipe hst2 (pipe/net-pipe-with-broker p2 (cs/netcallresult-state cr2)))
+                            dom-id)))
+               (make-hostloopresult hst3 (cs/netcallresult-outcome cr2) nil (cs/netcallresult-bytes cr2) nil)))))
+        ((and (fx= (len bytes0) 0) is-pending)
+         (let* ((st1 (pipe/netpipestate-broker (hostloopstate-pipe hst1)))
+                (cid (lookup-owned-stream-cid st1 caller handle handle-gen)))
+           (if (and (fx> cid 0) (has (hostloopstate-tcp-conns hst1) cid))
+             (host-run-recv-tcp hst1 caller handle handle-gen max-bytes cid)
+             (make-hostloopresult hst1 out0 nil bytes0 nil))))
+        (t
+         (let* ((st1 (pipe/netpipestate-broker (hostloopstate-pipe hst1)))
+                (cid (lookup-owned-stream-cid st1 caller handle handle-gen))
+                (hst2 (if (and (fx> cid 0) (has (hostloopstate-tcp-conns hst1) cid)
+                               (not (stream-conn-live-p st1 cid)))
+                        (close-tcp-stream-conn hst1 cid)
+                        hst1)))
+           (make-hostloopresult hst2 out0 nil bytes0 nil))))))
+
+  ;; Execute HostStepClose: close handle in broker, close/scrub any active TLS/TCP/HostRxStream sockets, retire conn.
+  (def- host-run-close ((hst HostLoopState) (caller cs/NetCaller)
+                        (handle i64) (handle-gen i64)) -> HostLoopResult !io
+    (let* ((p0 (hostloopstate-pipe hst))
+           (st0 (pipe/netpipestate-broker p0))
+           (hmap (cs/netbrokerstate-handles st0))
+           (he (if (has hmap handle) (get hmap handle) nil))
+           (ops (cs/netbrokerstate-ops st0))
+           (op (if (and (not (null he)) (has ops (cs/nethandleentry-op-id he)))
+                 (get ops (cs/nethandleentry-op-id he))
+                 nil))
+           (cid (if (null op) 0 (cs/oprecord-conn-id op)))
+           (cr (core/net-close st0 caller handle handle-gen))
+           (out (cs/netcallresult-outcome cr))
+           (st1 (cs/netcallresult-state cr))
+           (tls-m0 (hostloopstate-tls-conns hst))
+           (tcp-m0 (hostloopstate-tcp-conns hst))
+           (rx-m0 (hostloopstate-rx-streams hst))
+           (closed-ok (and (not (null he)) (not (has (cs/netbrokerstate-handles st1) handle))))
+           (_ctls (if (and closed-ok (fx> cid 0) (has tls-m0 cid)) (th/os-net-tls-close (get tls-m0 cid)) nil))
+           (_ctcp (if (and closed-ok (fx> cid 0) (has tcp-m0 cid)) (th/os-net-tcp-close (get tcp-m0 cid)) nil))
+           (_crx (if (and closed-ok (has rx-m0 handle)) (close-rx-stream-handles (get rx-m0 handle)) nil))
+           (tls-m1 (if (and closed-ok (fx> cid 0) (has tls-m0 cid)) (del tls-m0 cid) tls-m0))
+           (tcp-m1 (if (and closed-ok (fx> cid 0) (has tcp-m0 cid)) (del tcp-m0 cid) tcp-m0))
+           (rx-m1 (if (and closed-ok (has rx-m0 handle)) (del rx-m0 handle) rx-m0))
+           (st2 (if (and closed-ok (fx> cid 0) (has (cs/netbrokerstate-conns st1) cid))
+                  (core/net-conn-retire st1 cid)
+                  st1))
+           (hst1 (with-rx-streams
+                   (with-handles (os-net-host-loop-with-pipe hst (pipe/net-pipe-with-broker p0 st2))
+                                 tls-m1 tcp-m1 (hostloopstate-flow-ctxs hst))
+                   rx-m1))
+           (hst2 (os-net-host-loop-sync-fs-prov hst1 (cs/netcaller-dom-id caller))))
+      (loop-res hst2 out)))
+
+  ;; Pre-amendment host broker loop entry point (Sections 2.3, 2.4, 4.3, 4.4):
+  ;; runs S1..S9 for requests/streams/poll/send/recv/close/quarantine and refuses net-flow-export with
+  ;; NetErrClean("ERR_NOSYS") immediately at F0 with zero AlienFS mutation.
+  (def os-net-host-loop-step-no-flow ((hst HostLoopState) (step HostLoopStep))
+      -> HostLoopResult (!io !fs-ro !try)
+    (match step
+      ((HostStepRequest caller slot-id url-str method hdrs body rlim timeout-ms)
+       (host-run-request hst caller slot-id url-str method hdrs body rlim timeout-ms))
+      ((HostStepOpen caller slot-id url-str timeout-ms)
+       (host-run-open hst caller slot-id url-str timeout-ms))
+      ((HostStepFlowExport caller slot-id picker-slot picker-epoch url-str retry-of _timeout-ms)
+       (let* ((p0 (hostloopstate-pipe hst))
+              (fr (flow/flow-f0-begin (pipe/netpipestate-broker p0) (hostloopstate-keys hst)
+                                      caller nil slot-id picker-slot picker-epoch url-str retry-of))
+              (out (let ((o (flow/flowstepresult-outcome fr)))
+                     (if (null o) (cs/net-outcome-clean "ERR_NOSYS" nil) o))))
+         (loop-res hst out)))
+      ((HostStepPoll caller handle handle-gen)
+       (let* ((p0 (hostloopstate-pipe hst))
+              (cr (core/net-poll (pipe/netpipestate-broker p0) caller handle handle-gen)))
+         (make-hostloopresult hst (cs/netcallresult-outcome cr) (cs/netcallresult-head cr) "" nil)))
+      ((HostStepSend caller handle handle-gen data timeout-ms)
+       (host-run-send hst caller handle handle-gen data timeout-ms))
+      ((HostStepRecv caller handle handle-gen max-bytes)
+       (host-run-recv hst caller handle handle-gen max-bytes))
+      ((HostStepClose caller handle handle-gen)
+       (host-run-close hst caller handle handle-gen))
+      ((HostStepQuarantineLatch reason)
+       (let ((hst1 (os-net-host-loop-quarantine-latch hst reason)))
+         (loop-res hst1 (cs/net-outcome-ok "quarantined" 0 0 0 0 "" 0 0 t))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Flow-Capable Entry Point & Joint-Guard FsExportCmd Runner (Sections 2.3, 4.1, 4.4, 4.7)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff cmd must execute synchronously inside AlienFS joint guards (Sections 2.3, 4.1, 4.4).
+  (def- fs-cmd-needs-joint-guards-p ((cmd abi/FsExportCmd)) -> bool
+    (match cmd
+      ((abi/FsPreflight _ _ _ _ _) t)
+      ((abi/FsOpen _ _ _ _ _ _) t)
+      ((abi/FsChunkCheck _ _ _) t)
+      ((abi/FsLatch _ _) t)
+      (_ nil)))
+
+  ;; Map a failed AlienFS joint-guard acquisition to the fail-closed FsExportResult for cmd.
+  (def- fs-cmd-guard-fail-result ((cmd abi/FsExportCmd)) -> abi/FsExportResult
+    (match cmd
+      ((abi/FsPreflight _ _ _ _ _) (abi/FsPreflightDenied))
+      ((abi/FsOpen _ _ _ _ _ _) (abi/FsOpenFailed "flow_refused"))
+      ((abi/FsChunkCheck _ _ _) (abi/FsChunkDenied "ERR_STATE"))
+      ((abi/FsLatch _ _) (abi/FsLatched t))
+      (_ (abi/FsFailed "ERR_STATE"))))
+
+  ;; Unwrap an optional NetOutcome, falling back to a clean error outcome with code.
+  (def- or-clean-out ((o (? abi/NetOutcome)) (code str)) -> abi/NetOutcome
+    (if (null o) (cs/net-outcome-clean code nil) o))
+
+  ;; Set fallback-quarantine on FsStore without disturbing any held SpaceCommitBarrier or DomainProvLock.
+  (def- fs-with-fallback-quarantine ((st fss/FsStore)) -> fss/FsStore
+    (fss/make-fsstore
+      (fss/fsstore-tier st) (fss/fsstore-boot-id st) (fss/fsstore-sb st) (fss/fsstore-backend st) (fss/fsstore-media st)
+      (fss/fsstore-ro-token st) (fss/fsstore-ro-epoch st) (fss/fsstore-promoted-rw st) (fss/fsstore-spaces st)
+      (fss/fsstore-blobs st) (fss/fsstore-blob-locs st) (fss/fsstore-cap-table st) (fss/fsstore-domains st)
+      (fss/fsstore-streams st) (fss/fsstore-hot-segments st) (fss/fsstore-pending-cids st) (fss/fsstore-pinned-views st)
+      (fss/fsstore-next-space-id st) (fss/fsstore-next-slot-id st) (fss/fsstore-next-stream-id st) (fss/fsstore-next-seq st)
+      (fss/fsstore-next-snap-id st) (fss/fsstore-lru-clock st) (fss/fsstore-enc-mode st) (fss/fsstore-quarantine-pending st)
+      (fss/fsstore-quarantined st) (fss/fsstore-repair-pending st) (fss/fsstore-nor-dirty-tail st)
+      (fss/fsstore-aosk-mirror-degraded st) (fss/fsstore-staged-slot-pending st) (fss/fsstore-pending-aosb-mirror st)
+      t (fss/fsstore-emerg-q-pending st) (fss/fsstore-guards st) (fss/fsstore-locked-recs st) (fss/fsstore-locked-slices st)
+      (fss/fsstore-locked-blob-cids st) (fss/fsstore-wiped-spaces st) (fss/fsstore-broker-resvs st)
+      (fss/fsstore-next-resv-id st) (fss/fsstore-held-spaces st) (fss/fsstore-held-doms st)
+      (fss/fsstore-active-handoffs st) (fss/fsstore-next-handoff-id st) (fss/fsstore-extent-cids st)))
+
+  ;; Override a NetOutcome to NetErrIndeterminate("fs_close_failed") when FsClose did not return FsClosed.
+  (def- net-outcome-close-failed ((out abi/NetOutcome)) -> abi/NetOutcome
+    (abi/make-netoutcome (abi/NetErrIndeterminate) "fs_close_failed" (abi/netoutcome-milestone out)
+                         (abi/netoutcome-status out) (abi/netoutcome-payload-claimed out)
+                         (abi/netoutcome-payload-delivered out) (abi/netoutcome-idem-key out)
+                         (abi/netoutcome-handle out) (abi/netoutcome-handle-gen out) (abi/netoutcome-quarantined out)))
+
+  ;; Execute one typed FsExportCmd through meta-threading exec-fn (never stored in a struct),
+  ;; threading both the single authoritative FsStore and opaque executor metadata inside AlienFS
+  ;; joint guards for FsPreflight/FsOpen/FsChunkCheck/FsLatch, and outside locks otherwise.
+  (def os-net-host-loop-exec-fs-cmd-meta
+      ((hst HostLoopState) (meta any) (space-id i64) (dom-id i64) (resv-id i64)
+       (cmd abi/FsExportCmd)
+       (exec-fn (fn (fss/FsStore any abi/FsExportCmd) (list any) !io)))
+      -> (list any) !io
+    (if (not (fs-cmd-needs-joint-guards-p cmd))
+      (let ((r (exec-fn (hostloopstate-fs hst) meta cmd)))
+        (list (os-net-host-loop-with-fs hst (car r)) (car (cdr r)) (car (cdr (cdr r)))))
+      (let ((is-latch (match cmd ((abi/FsLatch _ _) t) (_ nil))))
+        (match (fss/os-fs-broker-acquire-gates-id (hostloopstate-fs hst) space-id dom-id resv-id)
+          ((res/Err _e)
+           (if is-latch
+             (let* ((fs0 (hostloopstate-fs hst))
+                    (won (not (fss/os-fs-store-quarantined-p fs0)))
+                    (fs1 (if won (fs-with-fallback-quarantine fs0) fs0)))
+               (list (os-net-host-loop-with-fs hst fs1) meta (abi/FsLatched won)))
+             (list hst meta (fs-cmd-guard-fail-result cmd))))
+          ((res/Ok pair-gt)
+           (let* ((fs1 (car pair-gt)) (htok (cdr pair-gt))
+                  (r (exec-fn fs1 meta cmd))
+                  (fs-exec (car r)) (meta1 (car (cdr r))) (fres (car (cdr (cdr r))))
+                  (fs2 (fsw/fsoutcome-store (fss/os-fs-broker-release-gates-id fs-exec htok)))
+                  (fs3 (if (and is-latch (not (fss/os-fs-store-quarantined-p fs2)))
+                         (fss/os-fs-quarantine-latch fs2) fs2)))
+             (list (os-net-host-loop-with-fs hst fs3) meta1 fres)))))))
+
+  ;; Backwards-compatible wrapper around os-net-host-loop-exec-fs-cmd-meta for stateless exec-fn.
+  (def os-net-host-loop-exec-fs-cmd ((hst HostLoopState) (space-id i64) (dom-id i64) (resv-id i64)
+                                     (cmd abi/FsExportCmd)
+                                     (exec-fn (fn (fss/FsStore abi/FsExportCmd) (pair fss/FsStore abi/FsExportResult) !io)))
+      -> (pair HostLoopState abi/FsExportResult) !io
+    (let ((r (os-net-host-loop-exec-fs-cmd-meta
+               hst nil space-id dom-id resv-id cmd
+               (lambda ((fs fss/FsStore) (_m any) (c abi/FsExportCmd)) -> (list any)
+                 (let ((er (exec-fn fs c))) (list (car er) nil (cdr er)))))))
+      (cons (car r) (car (cdr (cdr r))))))
+
+  ;; Execute joint quarantine latch for a FLOW operation, threading executor metadata (Sections 2.5, 4.4, 4.7).
+  (def os-net-host-loop-flow-latch-meta
+      ((hst HostLoopState) (meta any) (ctx flow/FlowCtx) (reason str)
+       (exec-fn (fn (fss/FsStore any abi/FsExportCmd) (list any) !io)))
+      -> (pair HostLoopState any) !io
+    (let* ((p0 (hostloopstate-pipe hst))
+           (pair-b (flow/flow-quarantine-latch-begin (pipe/netpipestate-broker p0)
+                                                     (hostloopstate-keys hst) ctx reason))
+           (fr (car pair-b)) (lr (cdr pair-b))
+           (hst1 (os-net-host-loop-with-pipe hst (pipe/net-pipe-with-broker p0 (flow/flowstepresult-broker fr))))
+           (cmd (let ((c (flow/flowstepresult-cmd fr)))
+                  (if (null c) (abi/FsLatch (flow/flowctx-op-id ctx) (flow/flowctx-op-gen ctx)) c)))
+           (gloc (let ((g (flow/flowctx-guard-locator ctx))) (if (fx> g 0) g 1)))
+           (dom-id (cs/netcaller-dom-id (flow/flowctx-caller ctx)))
+           (ex (os-net-host-loop-exec-fs-cmd-meta hst1 meta gloc dom-id (flow/flowctx-op-id ctx) cmd exec-fn))
+           (hst2 (car ex)) (meta2 (car (cdr ex))) (fres (car (cdr (cdr ex))))
+           (p2 (hostloopstate-pipe hst2))
+           (fin (flow/flow-quarantine-latch-result (pipe/netpipestate-broker p2) lr fres))
+           (p3 (pipe/net-dns-cache-drop-all (pipe/net-pipe-with-broker p2 (car fin))))
+           (_ctls (close-all-tls-loop (map-keys (hostloopstate-tls-conns hst2)) (hostloopstate-tls-conns hst2)))
+           (_ctcp (close-all-tcp-loop (map-keys (hostloopstate-tcp-conns hst2)) (hostloopstate-tcp-conns hst2)))
+           (_crx (close-all-rx-streams-loop (map-keys (hostloopstate-rx-streams hst2)) (hostloopstate-rx-streams hst2))))
+      (cons (make-hostloopstate p3 (hostloopstate-keys hst2) (hostloopstate-fs hst2)
+                                (hostloopstate-ca-ders hst2) (hostloopstate-ca-pem hst2)
+                                (map) (map) (hostloopstate-flow-ctxs hst2) (map))
+            meta2)))
+
+  ;; Backwards-compatible wrapper around os-net-host-loop-flow-latch-meta for stateless exec-fn.
+  (def os-net-host-loop-flow-latch ((hst HostLoopState) (ctx flow/FlowCtx) (reason str)
+                                    (exec-fn (fn (fss/FsStore abi/FsExportCmd) (pair fss/FsStore abi/FsExportResult) !io)))
+      -> HostLoopState !io
+    (car (os-net-host-loop-flow-latch-meta
+           hst nil ctx reason
+           (lambda ((fs fss/FsStore) (_m any) (c abi/FsExportCmd)) -> (list any)
+             (let ((er (exec-fn fs c))) (list (car er) nil (cdr er)))))))
+
+  ;; Unwrap an optional FlowCtx, falling back to fallback when nil.
+  (def- unwrap-flow-ctx ((c (? flow/FlowCtx)) (fallback flow/FlowCtx)) -> flow/FlowCtx
+    (if (null c) fallback c))
+
+  ;; Apply a pure FlowStepResult's broker and key table updates to HostLoopState and sync provenance.
+  (def- apply-flow-step ((hst HostLoopState) (fr flow/FlowStepResult) (dom-id i64)) -> HostLoopState
+    (let* ((p1 (pipe/net-pipe-with-broker (hostloopstate-pipe hst) (flow/flowstepresult-broker fr)))
+           (hst1 (os-net-host-loop-with-keys (os-net-host-loop-with-pipe hst p1)
+                                             (flow/flowstepresult-keys fr))))
+      (os-net-host-loop-sync-fs-prov hst1 dom-id)))
+
+  ;; Retire a flow's transport, emit optional FsClose outside locks, and return (HostLoopResult . meta).
+  ;; If FsClose did not return FsClosed, overrides outcome to NetErrIndeterminate("fs_close_failed").
+  (def- flow-finish-and-retire ((hst HostLoopState) (meta any) (ctx flow/FlowCtx) (dom-id i64)
+                                (out abi/NetOutcome) (close-cmd (? abi/FsExportCmd))
+                                (exec-fn (fn (fss/FsStore any abi/FsExportCmd) (list any) !io)))
+      -> (pair HostLoopResult any) !io
+    (let* ((cl (if (null close-cmd)
+                 (list hst meta (abi/FsClosed))
+                 (os-net-host-loop-exec-fs-cmd-meta hst meta 0 dom-id 0 close-cmd exec-fn)))
+           (hst1 (car cl)) (meta1 (car (cdr cl)))
+           (cl-bad (and (not (null close-cmd)) (match (car (cdr (cdr cl))) ((abi/FsClosed) nil) (_ t))))
+           (out1 (if cl-bad (net-outcome-close-failed out) out))
+           (p1 (hostloopstate-pipe hst1))
+           (ret (flow/flow-retire-transport (pipe/netpipestate-broker p1) (hostloopstate-keys hst1) ctx))
+           (hst2 (apply-flow-step hst1 ret dom-id)))
+      (cons (make-hostloopresult hst2 out1 nil "" (flow/flowstepresult-ctx ret)) meta1)))
+
+  ;; Run F5a (FsRead outside locks) and F5b (FsChunkCheck inside joint guards + TLS write) until EOF.
+  (def- flow-stream-body-loop ((hst HostLoopState) (meta any) (ctx flow/FlowCtx) (h-tls th/TlsConnHandle)
+                               (dom-id i64) (timeout-ms i64)
+                               (exec-fn (fn (fss/FsStore any abi/FsExportCmd) (list any) !io)))
+      -> (pair HostLoopResult any) !io
+    (let* ((p0 (hostloopstate-pipe hst))
+           (req (flow/flow-f5a-request-read (pipe/netpipestate-broker p0) (hostloopstate-keys hst)
+                                            ctx (flow/FLOW-MAX-CHUNK-BYTES)))
+           (hst1 (apply-flow-step hst req dom-id))
+           (ctx1 (flow/flowstepresult-ctx req)) (cmd1 (flow/flowstepresult-cmd req)))
+      (if (or (null ctx1) (null cmd1))
+        (let ((_cl (th/os-net-tls-close h-tls)))
+          (flow-finish-and-retire hst1 meta (unwrap-flow-ctx ctx1 ctx) dom-id
+                                  (or-clean-out (flow/flowstepresult-outcome req) "ERR_STATE") nil exec-fn))
+        (let* ((ex-rd (os-net-host-loop-exec-fs-cmd-meta hst1 meta 0 dom-id 0 cmd1 exec-fn))
+               (hst2 (car ex-rd)) (meta2 (car (cdr ex-rd))) (p2 (hostloopstate-pipe hst2))
+               (rr (flow/flow-f5a-read-result (pipe/netpipestate-broker p2) (hostloopstate-keys hst2)
+                                              ctx1 (car (cdr (cdr ex-rd)))))
+               (hst3 (apply-flow-step hst2 rr dom-id))
+               (ctx2 (flow/flowstepresult-ctx rr)) (cmd2 (flow/flowstepresult-cmd rr))
+               (out2 (flow/flowstepresult-outcome rr)))
+          (cond
+            ((not (null out2))
+             (let ((_cl (th/os-net-tls-close h-tls)))
+               (flow-finish-and-retire hst3 meta2 (unwrap-flow-ctx ctx2 ctx1) dom-id out2 cmd2 exec-fn)))
+            ((and (not (null ctx2)) (fx= (flow/flowctx-phase ctx2) (flow/FLOW-PHASE-F6)))
+             (let* ((cl (if (null cmd2)
+                          (list hst3 meta2 (abi/FsClosed))
+                          (os-net-host-loop-exec-fs-cmd-meta hst3 meta2 0 dom-id 0 cmd2 exec-fn)))
+                    (cl-bad (and (not (null cmd2)) (match (car (cdr (cdr cl))) ((abi/FsClosed) nil) (_ t)))))
+               (if cl-bad
+                 (let* ((_cl (th/os-net-tls-close h-tls)) (hst-c (car cl)) (p-c (hostloopstate-pipe hst-c))
+                        (ab (flow/flow-abort (pipe/netpipestate-broker p-c) (hostloopstate-keys hst-c) ctx2 "fs_close_failed")))
+                   (flow-finish-and-retire (apply-flow-step hst-c ab dom-id) (car (cdr cl)) ctx2 dom-id
+                                           (net-outcome-close-failed (or-clean-out (flow/flowstepresult-outcome ab) "fs_close_failed"))
+                                           nil exec-fn))
+                 (flow-run-f6 (car cl) (car (cdr cl)) ctx2 h-tls dom-id timeout-ms exec-fn))))
+            ((or (null ctx2) (null cmd2))
+             (let ((_cl (th/os-net-tls-close h-tls)))
+               (flow-finish-and-retire hst3 meta2 (unwrap-flow-ctx ctx2 ctx1) dom-id
+                                       (cs/net-outcome-clean "ERR_STATE" nil) nil exec-fn)))
+            (t
+             (let* ((gloc (flow/flowctx-guard-locator ctx2))
+                    (ex-ck (os-net-host-loop-exec-fs-cmd-meta hst3 meta2 gloc dom-id (flow/flowctx-op-id ctx2) cmd2 exec-fn))
+                    (hst4 (car ex-ck)) (meta4 (car (cdr ex-ck))) (p4 (hostloopstate-pipe hst4))
+                    (clm (flow/flow-f5b-claim-chunk (pipe/netpipestate-broker p4) (hostloopstate-keys hst4)
+                                                    ctx2 (car (cdr (cdr ex-ck)))))
+                    (hst5 (apply-flow-step hst4 clm dom-id))
+                    (ctx3 (flow/flowstepresult-ctx clm)) (out3 (flow/flowstepresult-outcome clm)))
+               (if (or (not (null out3)) (null ctx3))
+                 (let ((_cl (th/os-net-tls-close h-tls)))
+                   (flow-finish-and-retire hst5 meta4 (unwrap-flow-ctx ctx3 ctx2) dom-id
+                                           (or-clean-out out3 "ERR_STATE") (flow/flowstepresult-cmd clm) exec-fn))
+                 (match (th/os-net-tls-write-unit h-tls (flow/flowctx-staged-chunk ctx3))
+                   ((th/TlsWriteErr _h2 _e)
+                    (let* ((p5 (hostloopstate-pipe hst5))
+                           (wd (flow/flow-f5b-write-done (pipe/netpipestate-broker p5) (hostloopstate-keys hst5) ctx3 nil))
+                           (hst6 (apply-flow-step hst5 wd dom-id)))
+                      (flow-finish-and-retire hst6 meta4 (unwrap-flow-ctx (flow/flowstepresult-ctx wd) ctx3) dom-id
+                                              (or-clean-out (flow/flowstepresult-outcome wd) "ERR_NET_RESET")
+                                              (flow/flowstepresult-cmd wd) exec-fn)))
+                   ((th/TlsWriteOk h2 _wn)
+                    (let* ((p5 (hostloopstate-pipe hst5))
+                           (wd (flow/flow-f5b-write-done (pipe/netpipestate-broker p5) (hostloopstate-keys hst5) ctx3 t))
+                           (hst6 (apply-flow-step hst5 wd dom-id))
+                           (ctx4 (flow/flowstepresult-ctx wd)))
+                      (if (null ctx4)
+                        (let ((_cl (th/os-net-tls-close h2)))
+                          (flow-finish-and-retire hst6 meta4 ctx3 dom-id (cs/net-outcome-clean "ERR_STATE" nil) nil exec-fn))
+                        (flow-stream-body-loop hst6 meta4 ctx4 h2 dom-id timeout-ms exec-fn)))))))))))))
+
+  ;; Run F6: read complete final response head over TLS, elect status under FLOW label, and retire (Section 4.4).
+  (def- flow-run-f6 ((hst HostLoopState) (meta any) (ctx flow/FlowCtx) (h-tls th/TlsConnHandle)
+                      (dom-id i64) (timeout-ms i64)
+                      (exec-fn (fn (fss/FsStore any abi/FsExportCmd) (list any) !io)))
+      -> (pair HostLoopResult any) !io
+    (let* ((parser (h1/os-net-http1-resp-new nil t t (flow/FLOW-HTTP-MAX-BODY-BYTES)
+                                             (h1/os-net-http1-redirect-ctx-none)))
+           (deadline (fx+ (th/os-net-tls-now-ms) timeout-ms))
+           (rd (tls-read-http-loop h-tls parser deadline 65536))
+           (step (cdr rd)) (p0 (hostloopstate-pipe hst)))
+      (match step
+        ((h1/Http1Complete hd _body _rxf _cand _dr _tr)
+         (let* ((te (find-header-val (abi/netresponsehead-headers hd) "transfer-encoding"))
+                (f6 (flow/flow-f6-response-head (pipe/netpipestate-broker p0) (hostloopstate-keys hst)
+                                                ctx (abi/netresponsehead-status hd)
+                                                (abi/netresponsehead-content-length hd) (fx> (len te) 0) t))
+                (hst1 (apply-flow-step hst f6 dom-id)))
+           (flow-finish-and-retire hst1 meta (unwrap-flow-ctx (flow/flowstepresult-ctx f6) ctx) dom-id
+                                   (or-clean-out (flow/flowstepresult-outcome f6) "ERR_STATE") nil exec-fn)))
+        ((h1/Http1Error code _nr)
+         (let* ((ab (flow/flow-abort (pipe/netpipestate-broker p0) (hostloopstate-keys hst) ctx code))
+                (hst1 (apply-flow-step hst ab dom-id)))
+           (flow-finish-and-retire hst1 meta ctx dom-id (or-clean-out (flow/flowstepresult-outcome ab) code)
+                                   (flow/flowstepresult-cmd ab) exec-fn)))
+        (_
+         (let* ((ab (flow/flow-abort (pipe/netpipestate-broker p0) (hostloopstate-keys hst) ctx (abi/net-err-proto)))
+                (hst1 (apply-flow-step hst ab dom-id)))
+           (flow-finish-and-retire hst1 meta ctx dom-id (or-clean-out (flow/flowstepresult-outcome ab) (abi/net-err-proto))
+                                   (flow/flowstepresult-cmd ab) exec-fn))))))
+
+  ;; Run F3 (TLS dial + private S6 session gate via os-net-session-ok / K15) and F4, then F5/F6.
+  (def- flow-run-f3-to-f6 ((hst HostLoopState) (meta any) (ctx flow/FlowCtx) (dom-id i64) (timeout-ms i64)
+                           (exec-fn (fn (fss/FsStore any abi/FsExportCmd) (list any) !io)))
+      -> (pair HostLoopResult any) (!io !fs-ro !try)
+    (let* ((p0 (hostloopstate-pipe hst)) (st0 (pipe/netpipestate-broker p0))
+           (slot (get (cs/netbrokerstate-slots st0) (flow/flowctx-slot-id ctx)))
+           (pol (cs/netbrokerstate-policy st0))
+           (pins (find-pinset-pins (prof/netpolicy-pinsets pol) (cs/netcaprecord-pin-set-id slot)))
+           (pu (flow/flowctx-parsed-url ctx)) (host (if (null pu) "" (url/parsedurl-host pu))))
+      (match (th/os-net-tls-connect (flow/flowctx-peer-literal ctx) (flow/flowctx-peer-port ctx)
+                                    host (cs/netcaprecord-tls-mode slot) (cs/netcaprecord-kex-policy slot)
+                                    (hostloopstate-ca-pem hst) pins "http/1.1" timeout-ms
+                                    (flow/flowctx-tls-seed ctx))
+        ((res/Err e)
+         (let* ((f3 (flow/flow-f3-connected st0 (hostloopstate-keys hst) ctx nil e))
+                (hst1 (apply-flow-step hst f3 dom-id)))
+           (flow-finish-and-retire hst1 meta (unwrap-flow-ctx (flow/flowstepresult-ctx f3) ctx) dom-id
+                                   (or-clean-out (flow/flowstepresult-outcome f3) e)
+                                   (flow/flowstepresult-cmd f3) exec-fn)))
+        ((res/Ok h-tls)
+         ;; Evaluate proven S6 session gate (os-net-session-ok + K15 key-ok) before flow-f3-connected (Section 4.4 F3).
+         (let* ((f (th/tlsconnhandle-facts h-tls))
+                (s6 (pipe/net-s6-session-ready p0 (flow/flowctx-conn-id ctx)
+                                               (flow/flowctx-handle ctx) (flow/flowctx-handle-gen ctx)
+                                               (th/tlssessionfacts-tls-ver f) (th/tlssessionfacts-chain-ok f)
+                                               (th/tlssessionfacts-san-ok f) (th/tlssessionfacts-pin-ok f)
+                                               (th/tlssessionfacts-kex-hybrid f) (th/tlssessionfacts-alpn-ok f)
+                                               (th/tlssessionfacts-resumed f) (th/tlssessionfacts-key-ok f))))
+           (if (not (pipe/piperesult-ok s6))
+             (let* ((_cl (th/os-net-tls-close h-tls))
+                    (f3 (flow/flow-f3-connected st0 (hostloopstate-keys hst) ctx nil (pipe/piperesult-code s6)))
+                    (hst1 (apply-flow-step hst f3 dom-id)))
+               (flow-finish-and-retire hst1 meta (unwrap-flow-ctx (flow/flowstepresult-ctx f3) ctx) dom-id
+                                       (or-clean-out (flow/flowstepresult-outcome f3) (pipe/piperesult-code s6))
+                                       (flow/flowstepresult-cmd f3) exec-fn))
+             (let* ((f3 (flow/flow-f3-connected st0 (hostloopstate-keys hst) ctx t ""))
+                    (hst1 (apply-flow-step hst f3 dom-id)) (ctx1 (flow/flowstepresult-ctx f3)))
+               (if (or (null ctx1) (not (null (flow/flowstepresult-outcome f3))))
+                 (let ((_cl (th/os-net-tls-close h-tls)))
+                   (flow-finish-and-retire hst1 meta (unwrap-flow-ctx ctx1 ctx) dom-id
+                                           (or-clean-out (flow/flowstepresult-outcome f3) "ERR_STATE")
+                                           (flow/flowstepresult-cmd f3) exec-fn))
+                 (let* ((p1 (hostloopstate-pipe hst1))
+                        (f4a (flow/flow-f4-admit-head (pipe/netpipestate-broker p1) (hostloopstate-keys hst1) ctx1))
+                        (hst2 (apply-flow-step hst1 f4a dom-id))
+                        (ctx2 (flow/flowstepresult-ctx f4a)) (cmd4 (flow/flowstepresult-cmd f4a)))
+                   (if (or (null ctx2) (null cmd4))
+                     (let ((_cl (th/os-net-tls-close h-tls)))
+                       (flow-finish-and-retire hst2 meta (unwrap-flow-ctx ctx2 ctx1) dom-id
+                                               (or-clean-out (flow/flowstepresult-outcome f4a) "ERR_STATE")
+                                               (flow/flowstepresult-cmd f4a) exec-fn))
+                     (let* ((ex4 (os-net-host-loop-exec-fs-cmd-meta
+                                   hst2 meta (flow/flowctx-guard-locator ctx2) dom-id (flow/flowctx-op-id ctx2) cmd4 exec-fn))
+                            (hst3 (car ex4)) (meta3 (car (cdr ex4))) (p3 (hostloopstate-pipe hst3))
+                            (f4b (flow/flow-f4-claim-head (pipe/netpipestate-broker p3) (hostloopstate-keys hst3)
+                                                          ctx2 (car (cdr (cdr ex4)))))
+                            (hst4 (apply-flow-step hst3 f4b dom-id))
+                            (ctx3 (flow/flowstepresult-ctx f4b)) (out4 (flow/flowstepresult-outcome f4b)))
+                       (if (or (not (null out4)) (null ctx3))
+                         (let ((_cl (th/os-net-tls-close h-tls)))
+                           (flow-finish-and-retire hst4 meta3 (unwrap-flow-ctx ctx3 ctx2) dom-id
+                                                   (or-clean-out out4 "ERR_STATE") (flow/flowstepresult-cmd f4b) exec-fn))
+                         (match (th/os-net-tls-write-unit h-tls (flow/flowctx-head-bytes ctx3))
+                           ((th/TlsWriteErr _h2 e)
+                            (let* ((p4 (hostloopstate-pipe hst4))
+                                   (ab (flow/flow-abort (pipe/netpipestate-broker p4) (hostloopstate-keys hst4) ctx3 e))
+                                   (hst5 (apply-flow-step hst4 ab dom-id)))
+                              (flow-finish-and-retire hst5 meta3 ctx3 dom-id (or-clean-out (flow/flowstepresult-outcome ab) e)
+                                                      (flow/flowstepresult-cmd ab) exec-fn)))
+                           ((th/TlsWriteOk h2 _wn)
+                            (flow-stream-body-loop hst4 meta3 ctx3 h2 dom-id timeout-ms exec-fn)))))))))))))))
+
+  ;; Run F1b (joint FsPreflight) and F2 (joint FsOpen), then F3..F6 for an admitted FLOW (Section 4.4).
+  (def- flow-run-f1b-to-f6 ((hst HostLoopState) (meta any) (ctx flow/FlowCtx) (dom-id i64)
+                            (tkt (? pipe/DnsSourceTicket)) (timeout-ms i64)
+                            (exec-fn (fn (fss/FsStore any abi/FsExportCmd) (list any) !io)))
+      -> (pair HostLoopResult any) (!io !fs-ro !try)
+    (let* ((hst-s (sync-dom-prov-in hst dom-id)) (p0 (hostloopstate-pipe hst-s))
+           (f1b (flow/flow-f1b-begin (pipe/netpipestate-broker p0) (hostloopstate-keys hst-s) ctx))
+           (hst1 (apply-flow-step hst-s f1b dom-id))
+           (ctx1 (flow/flowstepresult-ctx f1b)) (cmd1 (flow/flowstepresult-cmd f1b)))
+      (if (or (null ctx1) (null cmd1))
+        (cons (loop-res hst1 (or-clean-out (flow/flowstepresult-outcome f1b) "ERR_STATE")) meta)
+        (let* ((ex1 (os-net-host-loop-exec-fs-cmd-meta
+                      hst1 meta (flow/flowctx-guard-locator ctx1) dom-id (flow/flowctx-op-id ctx1) cmd1 exec-fn))
+               (hst2 (car ex1)) (meta2 (car (cdr ex1))) (p2 (hostloopstate-pipe hst2))
+               (f1br (flow/flow-f1b-result (pipe/netpipestate-broker p2) (hostloopstate-keys hst2)
+                                           ctx1 (car (cdr (cdr ex1)))))
+               (hst3 (apply-flow-step hst2 f1br dom-id))
+               (ctx2 (flow/flowstepresult-ctx f1br)) (out1 (flow/flowstepresult-outcome f1br)))
+          (if (or (not (null out1)) (null ctx2))
+            (cons (loop-res hst3 (or-clean-out out1 "ERR_STATE")) meta2)
+            (let* ((p3 (hostloopstate-pipe hst3))
+                   (tkt-ok (if (null tkt) t (pipe/net-source-ticket-valid-p (pipe/netpipestate-broker p3) tkt)))
+                   (f2b (flow/flow-f2-begin (pipe/netpipestate-broker p3) (hostloopstate-keys hst3) ctx2 t tkt-ok))
+                   (hst4 (apply-flow-step hst3 f2b dom-id))
+                   (ctx3 (flow/flowstepresult-ctx f2b)) (cmd2 (flow/flowstepresult-cmd f2b)))
+              (if (or (null ctx3) (null cmd2))
+                (cons (loop-res hst4 (or-clean-out (flow/flowstepresult-outcome f2b) "ERR_STATE")) meta2)
+                (let* ((ex2 (os-net-host-loop-exec-fs-cmd-meta
+                              hst4 meta2 (flow/flowctx-guard-locator ctx3) dom-id (flow/flowctx-op-id ctx3) cmd2 exec-fn))
+                       (hst5 (car ex2)) (meta5 (car (cdr ex2))) (p5 (hostloopstate-pipe hst5))
+                       (f2r (flow/flow-f2-result (pipe/netpipestate-broker p5) (hostloopstate-keys hst5)
+                                                 ctx3 (car (cdr (cdr ex2)))))
+                       (hst6 (apply-flow-step hst5 f2r dom-id))
+                       (ctx4 (flow/flowstepresult-ctx f2r)) (out2 (flow/flowstepresult-outcome f2r)))
+                  (if (or (not (null out2)) (null ctx4))
+                    (cons (loop-res hst6 (or-clean-out out2 "ERR_STATE")) meta5)
+                    (flow-run-f3-to-f6 hst6 meta5 ctx4 dom-id timeout-ms exec-fn))))))))))
+
+  ;; Execute F0 (FsOwnerLookup outside locks), F1a (resolve + entropy outside locks), then F1b..F6.
+  (def- host-run-flow-export ((hst HostLoopState) (meta any) (caller cs/NetCaller) (slot-id i64)
+                              (picker-slot i64) (picker-epoch i64) (raw-url str) (retry-of str)
+                              (timeout-ms i64)
+                              (exec-fn (fn (fss/FsStore any abi/FsExportCmd) (list any) !io)))
+      -> (pair HostLoopResult any) (!io !fs-ro !try)
+    (let* ((dom-id (cs/netcaller-dom-id caller))
+           (hst-s (sync-dom-prov-in hst dom-id))
+           (eff-to (if (fx> timeout-ms 0) timeout-ms (HOST-LOOP-DEFAULT-TIMEOUT-MS)))
+           (p0 (hostloopstate-pipe hst-s))
+           (f0a (flow/flow-f0-begin (pipe/netpipestate-broker p0) (hostloopstate-keys hst-s)
+                                    caller t slot-id picker-slot picker-epoch raw-url retry-of))
+           (hst1 (apply-flow-step hst-s f0a dom-id))
+           (ctx0 (flow/flowstepresult-ctx f0a)) (cmd0 (flow/flowstepresult-cmd f0a)))
+      (if (or (null ctx0) (null cmd0))
+        (cons (loop-res hst1 (or-clean-out (flow/flowstepresult-outcome f0a) "ERR_STATE")) meta)
+        (let* ((ex0 (os-net-host-loop-exec-fs-cmd-meta hst1 meta 0 dom-id 0 cmd0 exec-fn))
+               (hst2 (car ex0)) (meta2 (car (cdr ex0))) (p2 (hostloopstate-pipe hst2))
+               (f0b (flow/flow-f0-owner-result (pipe/netpipestate-broker p2) (hostloopstate-keys hst2)
+                                               ctx0 (car (cdr (cdr ex0)))))
+               (hst3 (apply-flow-step hst2 f0b dom-id)) (ctx1 (flow/flowstepresult-ctx f0b)))
+          (if (null ctx1)
+            (cons (loop-res hst3 (or-clean-out (flow/flowstepresult-outcome f0b) "ERR_RIGHTS")) meta2)
+            (let* ((rres (os-net-host-loop-resolve hst3 (flow/flowctx-op-id ctx1) raw-url)))
+              (if (not (hostresolveout-ok rres))
+                (cons (publish-term-err (hostresolveout-state rres) dom-id (flow/flowctx-handle ctx1)
+                                        (flow/flowctx-handle-gen ctx1) (abi/NetErrClean) (hostresolveout-code rres))
+                      meta2)
+                (let* ((hst4 (hostresolveout-state rres)) (rt (hostresolveout-route rres)))
+                  (if (null rt)
+                    (cons (publish-term-err hst4 dom-id (flow/flowctx-handle ctx1)
+                                            (flow/flowctx-handle-gen ctx1) (abi/NetErrClean) "ERR_STATE")
+                          meta2)
+                    ;; Draw 16 B nonce (new intent) and 32 B TLS seed OUTSIDE every lock (K5, 4.4, 6.2).
+                    (let* ((nonce-opt (if (fx= (len retry-of) 0)
+                                        (match (ent/os-net-entropy-host-nonce) ((res/Ok n) n) ((res/Err _) nil))
+                                        ""))
+                           (seed-opt (match (ent/os-net-entropy-host-tls-seed) ((res/Ok s) s) ((res/Err _) nil)))
+                           (p4 (hostloopstate-pipe hst4))
+                           (f1a (flow/flow-f1a-preflight (pipe/netpipestate-broker p4) (hostloopstate-keys hst4)
+                                                         ctx1 nonce-opt seed-opt (hostresolveout-used-resolver rres)
+                                                         (pipe/routechoice-ifc-id rt) (pipe/routechoice-ifc-epoch rt)
+                                                         (peer-addr-to-literal (pipe/routechoice-peer-addr rt))
+                                                         (pipe/routechoice-eff-zone rt)))
+                           (hst5 (apply-flow-step hst4 f1a dom-id)) (ctx2 (flow/flowstepresult-ctx f1a)))
+                      (if (or (null ctx2) (not (null (flow/flowstepresult-outcome f1a))))
+                        (cons (loop-res hst5 (or-clean-out (flow/flowstepresult-outcome f1a) "ERR_STATE")) meta2)
+                        (flow-run-f1b-to-f6 hst5 meta2 ctx2 dom-id (hostresolveout-ticket rres) eff-to exec-fn))))))))))))
+
+  ;; Flow-capable host broker loop entry point threading opaque executor metadata (Sections 2.3, 4.1, 4.4).
+  (def os-net-host-loop-flow-step-meta
+      ((hst HostLoopState) (meta any) (step HostLoopStep)
+       (exec-fn (fn (fss/FsStore any abi/FsExportCmd) (list any) !io)))
+      -> (pair HostLoopResult any) (!io !fs-ro !try)
+    (match step
+      ((HostStepFlowExport caller slot-id picker-slot picker-epoch url-str retry-of timeout-ms)
+       (host-run-flow-export hst meta caller slot-id picker-slot picker-epoch url-str retry-of timeout-ms exec-fn))
+      (_ (cons (os-net-host-loop-step-no-flow hst step) meta))))
+
+  ;; Backwards-compatible wrapper around os-net-host-loop-flow-step-meta for stateless exec-fn.
+  (def os-net-host-loop-flow-step ((hst HostLoopState) (step HostLoopStep)
+                                   (exec-fn (fn (fss/FsStore abi/FsExportCmd) (pair fss/FsStore abi/FsExportResult) !io)))
+      -> HostLoopResult (!io !fs-ro !try)
+    (car (os-net-host-loop-flow-step-meta
+           hst nil step
+           (lambda ((fs fss/FsStore) (_m any) (c abi/FsExportCmd)) -> (list any)
+             (let ((er (exec-fn fs c))) (list (car er) nil (cdr er))))))))

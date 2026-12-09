@@ -378,23 +378,19 @@ func xarCppSanitizeCommentLoop(s any, i any, n any, seg any, isBlock any, acc an
 				isBlock,
 				alCons("? ", xarCgeFlush(s, seg, i, acc)),
 			)
-		} else if (alTruthy(isBlock) && (cc == 42) && (alWrap((i + 1)) < n) && (alAt(s, alWrap((i + 1))) == 47)) {
+		} else if (alTruthy(isBlock) &&
+			(alWrap((i + 1)) < n) &&
+			alTruthy(func() any {
+				d := alAt(s, alWrap((i + 1)))
+				return (((cc == 42) && (d == 47)) || ((cc == 47) && (d == 42)))
+			}())) {
 			return xarCppSanitizeCommentLoop(
 				s,
-				alWrap((i + 2)),
+				alWrap((i + 1)),
 				n,
-				alWrap((i + 2)),
+				alWrap((i + 1)),
 				isBlock,
-				alCons("* /", xarCgeFlush(s, seg, i, acc)),
-			)
-		} else if (alTruthy(isBlock) && (cc == 47) && (alWrap((i + 1)) < n) && (alAt(s, alWrap((i + 1))) == 42)) {
-			return xarCppSanitizeCommentLoop(
-				s,
-				alWrap((i + 2)),
-				n,
-				alWrap((i + 2)),
-				isBlock,
-				alCons("/ *", xarCgeFlush(s, seg, i, acc)),
+				alCons(" ", xarCgeFlush(s, seg, alWrap((i + 1)), acc)),
 			)
 		} else if ((cc == 226) &&
 			(alWrap((i + 2)) < n) &&
@@ -652,6 +648,10 @@ func xarCppHelperNames() XarStrlist {
 		"al_mod",
 		"al_shl",
 		"al_shr",
+		"al_f64_fma",
+		"al_f32_fma",
+		"al_f16_widen",
+		"al_f16_narrow",
 		"al_fx_add",
 		"al_fx_sub",
 		"al_fx_mul",
@@ -3909,6 +3909,7 @@ func xarCppRenderBuiltinExpr(expr any, env any, stbl any) any {
 		(alEqual(hn, "__xar_t18b_dyn_call"))(xarT18bCppDynCall(args, env, stbl)),
 		(alEqual(hn, "__xar_t21_vecop"))(xarT21RenderCpp(args, env, stbl)),
 		((!alTruthy(xarCppSpecialHeadP(hn))) && (!(alGet(xarEnvRmap(env), hn) == nil)))(xarCppRenderUserCall(hn, args, env, stbl)),
+		xarFpxBuiltinP(hn)(xarCppMCall(alCat(xarFpxHelper(hn, n, "cpp"), "("), ")", args, env, stbl)),
 		(alEqual(hn, "quote"))(func() any { if pairp(args) { return xarCppRenderQuote(alHead(args)) }; return "nullptr" }()),
 		(alEqual(hn, "quasiquote"))(func() any { if pairp(args) { return alCat("al_quasiquote(", xarCppRenderQq(alHead(args), env, stbl, 1), ")") }; return "nullptr" }()),
 		"al_unquote"(1, "unquote"),

@@ -235,7 +235,7 @@ xa_rec_tparam_p(Low, Tpctx) ->
                 _ ->
                     case al_truthy(al_nth(3, Tpctx)) of
                         true ->
-                            xa_all_tparams_has_p(Low, al_nth(0, Tpctx), al_nth(1, Tpctx));
+                            xa_all_tparams_type_p(Low, al_nth(0, Tpctx), al_nth(1, Tpctx));
                         false -> nil
                     end
             end;
@@ -1663,7 +1663,11 @@ xa_rec_cw_bi_frame(Bn, Args, Argc) ->
                 true -> [rlit, nil];
                 false -> case ((Bn =:= "map") andalso (not (xa_rec_cw_lit_keys(Args, nil) =:= bad))) of
                     true -> [rlit, xa_rec_cw_lit_keys(Args, nil)];
-                    false -> [bi, Bn, Argc]
+                    false -> Vf = xa_vlin_sv_cw_frame(Bn, Args, Argc),
+                    case (Vf =:= nil orelse Vf =:= []) of
+                        true -> [bi, Bn, Argc];
+                        false -> Vf
+                    end
                 end
             end
         end
@@ -1767,28 +1771,31 @@ xa_rec_cw_get_kind(K, Bn, Ks, Ctx) ->
 %% Run one closed-world record frame (`rput`, `rget`, `rlit`) over kind stack `vs`, returning `(new-stack . ctx)` (the
 %% context's field-table memo slot 9 is filled for the record a `put`/`get` reads).
 xa_rec_cw_step(Fr, Vs, Ctx) ->
-    case (al_car(Fr) =:= rlit) of
-        true -> Pr = xa_air_l_cw_take(Vs, al_wrap((2 * xa_list_len(al_nth(1, Fr)))), nil),
-        al_cons(al_cons(xa_rec_cw_lit_kind(al_nth(1, Fr), al_car(Pr), nil), al_cdr(Pr)), Ctx);
-        false -> PutP = (al_car(Fr) =:= rput),
-        Pr_1 = xa_air_l_cw_take(
-            Vs,
-            case al_truthy(PutP) of
-                true -> 3;
-                false -> 2
+    case (al_car(Fr) =:= vop) of
+        true -> xa_vlin_sv_cw_step(Fr, Vs, Ctx);
+        false -> case (al_car(Fr) =:= rlit) of
+            true -> Pr = xa_air_l_cw_take(Vs, al_wrap((2 * xa_list_len(al_nth(1, Fr)))), nil),
+            al_cons(al_cons(xa_rec_cw_lit_kind(al_nth(1, Fr), al_car(Pr), nil), al_cdr(Pr)), Ctx);
+            false -> PutP = (al_car(Fr) =:= rput),
+            Pr_1 = xa_air_l_cw_take(
+                Vs,
+                case al_truthy(PutP) of
+                    true -> 3;
+                    false -> 2
+                end,
+                nil
+            ),
+            Ks = xa_air_l_cw_k1_all(al_car(Pr_1), nil),
+            K0 = al_car(Ks),
+            Ctx1 = case ((is_list(K0) andalso K0 =/= []) andalso (al_car(K0) =:= m)) of
+                true -> xa_rec_cw_memo_fill(al_nth(1, K0), Ctx);
+                false -> Ctx
             end,
-            nil
-        ),
-        Ks = xa_air_l_cw_k1_all(al_car(Pr_1), nil),
-        K0 = al_car(Ks),
-        Ctx1 = case ((is_list(K0) andalso K0 =/= []) andalso (al_car(K0) =:= m)) of
-            true -> xa_rec_cw_memo_fill(al_nth(1, K0), Ctx);
-            false -> Ctx
-        end,
-        al_cons(al_cons(case al_truthy(PutP) of
+            al_cons(al_cons(case al_truthy(PutP) of
     true -> xa_rec_cw_put_kind(al_nth(1, Fr), al_nth(2, Fr), Ks, Ctx1);
     false -> xa_rec_cw_get_kind(al_nth(1, Fr), al_nth(2, Fr), Ks, Ctx1)
 end, al_cdr(Pr_1)), Ctx1)
+        end
     end.
 
 %% Closed-world field table of `canon` from the context memo (slot 9), parsing it when absent.

@@ -24,7 +24,7 @@
 ;;;   `block` + `br_table` dispatcher over a $pc local (handles irreducible graphs, block-parameter edge copies
 ;;;   and self-TCO in O(1) wasm stack); fallthrough to the next block needs no branch.
 ;;; - Calls: direct `call` with exact wasm parameters for known functions, `return_call` for tail calls whose
-;;;   result types match; closures use the uniform signature (env i64, argv i32, argc i32) -> i64 through
+;;;   result types match (`call` + `return` under --wasm-no-tail-call); closures use the uniform signature (env i64, argv i32, argc i32) -> i64 through
 ;;;   per-function arity-checking thunks in table 0; extra results travel in globals $mv1..$mv7 with $mvn.
 ;;; - OS facilities: `l.sys` maps to wasm-specific runtime routines (mmap/munmap over memory.grow with a
 ;;;   free list, write/read/exit/clock via WASI preview1 or an in-memory capture buffer).
@@ -39,31 +39,31 @@
 ;; Thread-context base address (TC slots of docs/AIR.md Appendix B, 128 KiB).
 (def xa-be-wasm-tc-base () 4096)
 
-;; Lowest address of the shadow root stack (1 MiB, grows down from xa-be-wasm-shadow-hi).
+;; Lowest address of the shadow root stack (1 MiB, 192 KiB under --wasm-compact; grows down from xa-be-wasm-shadow-hi).
 (def xa-be-wasm-shadow-lo () 135168)
 
-;; One-past-highest shadow stack address (initial $ssp).
-(def xa-be-wasm-shadow-hi () 1183744)
+;; One-past-highest shadow stack address (initial $ssp): 1 MiB stack, 192 KiB under --wasm-compact.
+(def xa-be-wasm-shadow-hi (mc) (if (xa-be-wasm-o mc "compact") 331776 1183744))
 
-;; Output capture buffer used by wasm32-unknown-unknown writes (1 MiB).
-(def xa-be-wasm-outbuf () 1183744)
+;; Output capture buffer used by wasm32-unknown-unknown writes, right above the shadow stack.
+(def xa-be-wasm-outbuf (mc) (xa-be-wasm-shadow-hi mc))
 
-;; Output capture buffer capacity in bytes.
-(def xa-be-wasm-outbuf-cap () 1048576)
+;; Output capture buffer capacity in bytes (1 MiB, 4 KiB under --wasm-compact).
+(def xa-be-wasm-outbuf-cap (mc) (if (xa-be-wasm-o mc "compact") 4096 1048576))
 
-;; NUL-terminated last-error buffer returned by `alien_last_error` (4 KiB).
-(def xa-be-wasm-lasterr () 2232320)
+;; NUL-terminated last-error buffer returned by `alien_last_error` (4 KiB, right after the output buffer).
+(def xa-be-wasm-lasterr (mc) (+ (xa-be-wasm-outbuf mc) (xa-be-wasm-outbuf-cap mc)))
 
 ;; Scratch cells for capture length, exit code, WASI ciovec, errno scratch and the clock result.
-(def xa-be-wasm-scratch () 2236416)
+(def xa-be-wasm-scratch (mc) (+ (xa-be-wasm-lasterr mc) 4096))
 
 ;; Base address of the static data image (runtime + user data).
-(def xa-be-wasm-data-base () 2240512)
+(def xa-be-wasm-data-base (mc) (+ (xa-be-wasm-scratch mc) 4096))
 
-;; Initial extent of the non-moving host FFI exchange arena, placed right after static data.
-(def xa-be-wasm-ffi-size () 4194304)
+;; Initial extent of the non-moving host FFI exchange arena after static data (4 MiB, 64 KiB under --wasm-compact).
+(def xa-be-wasm-ffi-size (mc) (if (xa-be-wasm-o mc "compact") 65536 4194304))
 
-;; Maximum linear memory pages (256 MiB ceiling).
+;; Default maximum linear memory pages (256 MiB; override via --wasm-max-pages up to 65536 = 4 GiB).
 (def xa-be-wasm-max-pages () 4096)
 
 ;; Global index of the heap pointer ($hp).
@@ -129,6 +129,9 @@
 
 ;; Absolute address of the c-str scratch arena top offset (TC[70080]).
 (def xa-be-wasm-tc-cstr-top () (fx+ (xa-be-wasm-tc-base) 70080))
+
+;; Absolute address of the saved with-arena snapshot stack head (TC[70088], wasm32 fresh-arena tasks).
+(def xa-be-wasm-tc-arena-save () (fx+ (xa-be-wasm-tc-base) 70088))
 
 ;; Bytes of a host import record on the shadow stack: {prev record, $fp, arena depth, FFI cleanup head, c-str scratch
 ;; top, $act} at offsets 0..40.
@@ -217,9 +220,9 @@
          ("mem" (list (cons 'xa-obj-wasm-mem a)))
          ("call" (list (cons 'xa-obj-wasm-call a)))
          ("call-fn" (list (list 'xa-obj-wasm-call (list 'xa-be-wasm-fidx (car a) (car (cdr a))))))
-         ("rcall" (list (cons 'xa-obj-wasm-return-call a)))
+         ("rcall" (list (cons 'xa-be-wasm-rcall a)))
          ("icall" (list (cons 'xa-obj-wasm-call-indirect a)))
-         ("ricall" (list (cons 'xa-obj-wasm-return-call-indirect a)))
+         ("ricall" (list (cons 'xa-be-wasm-ricall a)))
          ("if" (list (cons 'xa-obj-wasm-if a)))
          ("else" (list '(xa-obj-wasm-else)))
          ("end" (list '(xa-obj-wasm-end)))
@@ -326,7 +329,8 @@
 ;; Wasm emulation of the Linux syscalls the portable runtime issues, plus fail-closed reporting helpers.
 (def xa-be-wasm-rt-sys-routines ()
   '(
-    ;; Anonymous mmap over linear memory: 4 KiB granular first-fit free list, else memory.grow past the break.
+    ;; Anonymous mmap over linear memory: first fit (lowest address) on the address-ordered 4 KiB free list, else bump
+    ;; the break. munmap can lower the break, so reused pages below the old memory size are re-zeroed (zl <= 0: none).
     (routine "rt_wasm_sys_mmap" ((addr i64) (len i64) (prot i64) (flags i64) (fd i64) (off i64)) -> (i64)
       (attrs noguard)
       (if (!= fd -1) (ret -19))
@@ -334,62 +338,78 @@
       (if (u> len 1073741824) (ret -12))
       (let* ((sz i64 (and (+ len 4095) -4096))
              (prev i64 (sym-addr "rt_wasm_mm_free"))
-             (cur i64 (load i64 (i64->ptr prev) 0)))
-        (while (!= cur 0)
+             (cur i64 (load i64 (i64->ptr prev) 0))
+             (bc i64 (sym-addr "rt_wasm_mm_brk"))
+             (top i64 (shl (call "rt_wasm_memory_size") 16))
+             (zl i64 sz))
+        (while (and (!= cur 0) (u< (load i64 (i64->ptr cur) 8) sz))
+          (set! prev cur)
+          (set! cur (load i64 (i64->ptr cur) 0)))
+        (if (== cur 0)
+          (let* ((brk i64 (load i64 (i64->ptr bc) 0))
+                 (need i64 (+ brk sz)))
+            (if (and (u> need top) (< (call "rt_wasm_memory_grow" (shr (- (+ need 65535) top) 16)) 0)) (ret -12))
+            (store i64 (i64->ptr bc) 0 need)
+            (set! zl (select (u< need top) sz (- top brk)))
+            (set! cur brk))
           (let ((csz i64 (load i64 (i64->ptr cur) 8))
                 (nxt i64 (load i64 (i64->ptr cur) 0)))
-            (if (u>= csz sz)
-              (progn
-                (if (u> csz sz)
-                  (let ((rem i64 (+ cur sz)))
-                    (store i64 (i64->ptr rem) 0 nxt)
-                    (store i64 (i64->ptr rem) 8 (- csz sz))
-                    (store i64 (i64->ptr prev) 0 rem))
-                  (store i64 (i64->ptr prev) 0 nxt))
-                (memset (i64->ptr cur) 0 sz)
-                (ret cur)))
-            (set! prev cur)
-            (set! cur nxt)))
-        (let* ((brk i64 (load i64 (i64->ptr (sym-addr "rt_wasm_mm_brk")) 0))
-               (top i64 (shl (call "rt_wasm_memory_size") 16))
-               (need i64 (+ brk sz)))
-          (if (u> need top)
-            (let ((pages i64 (shr (- (+ need 65535) top) 16)))
-              (if (< (call "rt_wasm_memory_grow" pages) 0) (ret -12))))
-          (store i64 (i64->ptr (sym-addr "rt_wasm_mm_brk")) 0 need)
-          (ret brk))))
-
-    ;; munmap returns the 4 KiB-aligned range to the mmap free list (contents are re-zeroed on reuse).
+            (if (u> csz sz)
+              (let ((rem i64 (+ cur sz)))
+                (store i64 (i64->ptr rem) 0 nxt) (store i64 (i64->ptr rem) 8 (- csz sz)) (set! nxt rem)))
+            (store i64 (i64->ptr prev) 0 nxt)))
+        (memset (i64->ptr cur) 0 zl)
+        (ret cur)))
+    ;; munmap returns the 4 KiB-aligned range to the address-ordered free list through rt_wasm_fl_put. A range outside
+    ;; [rt_wasm_mmap_base, break) is -EINVAL; one overlapping a free block (a repeated release) is ignored.
     (routine "rt_wasm_sys_munmap" ((addr i64) (len i64)) -> (i64)
       (attrs noguard)
-      (if (or (<= len 0) (!= (and addr 4095) 0)) (ret -22))
-      (let ((sz i64 (and (+ len 4095) -4096))
-            (head i64 (sym-addr "rt_wasm_mm_free")))
-        (store i64 (i64->ptr addr) 0 (load i64 (i64->ptr head) 0))
-        (store i64 (i64->ptr addr) 8 sz)
-        (store i64 (i64->ptr head) 0 addr)
-        (ret 0)))
-
+      (let ((bc i64 (sym-addr "rt_wasm_mm_brk"))
+            (end i64 (+ addr (and (+ len 4095) -4096))))
+        (if (or (<= len 0) (!= (and addr 4095) 0) (< addr (sym-addr "rt_wasm_mmap_base"))
+                (u> end (load i64 (i64->ptr bc) 0)))
+          (ret -22))
+        (tailcall "rt_wasm_fl_put" (sym-addr "rt_wasm_mm_free") addr end bc)))
+    ;; Free-list core of munmap and alien_wasm_free: link [h, end) into the address-ordered list at head, merging an
+    ;; adjacent free block on either side, so free memory never fragments; with a break cell bc, a merged block that
+    ;; ends at the break goes back to it. A range overlapping a free block is ignored. Always returns 0.
+    (routine "rt_wasm_fl_put" ((head i64) (h i64) (end i64) (bc i64)) -> (i64)
+      (attrs noguard)
+      (let* ((pp i64 head)
+             (p i64 head)
+             (c i64 (load i64 (i64->ptr head) 0))
+             (a i64 h))
+        ;; Neighbors p < h <= c (x - 1 <u y - 1 is x != 0 and x <u y for y != 0).
+        (while (u< (- c 1) (- h 1))
+          (set! pp p)
+          (set! p c)
+          (set! c (load i64 (i64->ptr c) 0)))
+        (let ((pe i64 (select (== p head) 0 (+ p (load i64 (i64->ptr p) 8)))))
+          (if (or (u> pe h) (u< (- c 1) (- end 1))) (ret 0))
+          (if (== c end) (progn (set! end (+ c (load i64 (i64->ptr c) 8))) (set! c (load i64 (i64->ptr c) 0))))
+          ;; An absorbed header is cleared, so a repeated alien_wasm_free of that block fails its tag check.
+          (if (== pe h) (progn (store i64 (i64->ptr h) 8 0) (set! a p) (set! p pp)))
+          (if (and (!= bc 0) (== end (load i64 (i64->ptr bc) 0)))
+            (store i64 (i64->ptr bc) 0 a)
+            (progn (store i64 (i64->ptr a) 0 c) (store i64 (i64->ptr a) 8 (- end a)) (set! c a)))
+          (store i64 (i64->ptr p) 0 c)
+          (ret 0))))
     (routine "rt_wasm_sys_write" ((fd i64) (buf i64) (n i64)) -> (i64)
       (attrs noguard)
       (if (< n 0) (ret -22))
       (tailcall "rt_wasm_host_write" fd buf n))
-
     (routine "rt_wasm_sys_read" ((fd i64) (buf i64) (n i64)) -> (i64)
       (attrs noguard)
       (if (< n 0) (ret -22))
       (tailcall "rt_wasm_host_read" fd buf n))
-
     (routine "rt_wasm_sys_exit_group" ((code i64)) -> (i64)
       (attrs noguard)
       (call-void "rt_wasm_host_exit" code)
       (ret 0))
-
     (routine "rt_wasm_sys_exit" ((code i64)) -> (i64)
       (attrs noguard)
       (call-void "rt_wasm_host_exit" code)
       (ret 0))
-
     ;; clock_gettime(clk, ts): fills struct timespec {sec, nsec} from the host clock (ns).
     (routine "rt_wasm_sys_clock_gettime" ((clk i64) (ts i64)) -> (i64)
       (attrs noguard)
@@ -398,7 +418,6 @@
         (store i64 (i64->ptr ts) 0 (udiv ns 1000000000))
         (store i64 (i64->ptr ts) 8 (urem ns 1000000000))
         (ret 0)))
-
     ;; Return-guard check used by guarded tail calls (kind codes match rt_tail_guard_chk on native targets).
     (routine "rt_wasm_retguard" ((v val) (code i64)) -> (val)
       (attrs noguard)
@@ -1040,7 +1059,7 @@
 ;;; 8. Wasm helper routines (Alien-S) and hand-written wasm stubs
 ;;; ============================================================================
 
-;; Arithmetic/memory helpers the lowering calls (byte swap, high multiply, software FMA, alloc fill + barrier).
+;; Arithmetic and memory helpers the lowering calls (byte swap, high multiply, alloc fill + barrier).
 (def xa-be-wasm-rt-helper-routines ()
   '(
     (routine "rt_wasm_bswap64" ((x i64)) -> (i64)
@@ -1068,26 +1087,6 @@
         (if (< a 0) (set! h (- h b)))
         (if (< b 0) (set! h (- h a)))
         (ret h)))
-
-    ;; Fused multiply-add via Dekker TwoProduct + TwoSum (exact product error, single final rounding of the
-    ;; compensated sum); non-finite or overflowing intermediates fall back to a*b+c.
-    (routine "rt_wasm_fma" ((a f64) (b f64) (c f64)) -> (f64)
-      (attrs noguard)
-      (let* ((p f64 (fmul a b))
-             (sa f64 (fmul a (f 134217729.0)))
-             (ah f64 (fsub sa (fsub sa a)))
-             (al f64 (fsub a ah))
-             (sb f64 (fmul b (f 134217729.0)))
-             (bh f64 (fsub sb (fsub sb b)))
-             (bl f64 (fsub b bh))
-             (e f64 (fadd (fadd (fadd (fsub (fmul ah bh) p) (fmul ah bl)) (fmul al bh)) (fmul al bl)))
-             (s f64 (fadd p c))
-             (bb f64 (fsub s p))
-             (err f64 (fadd (fsub p (fsub s bb)) (fsub c bb)))
-             (r f64 (fadd s (fadd e err))))
-        (if (f== (fsub r r) (f 0.0))
-          (if (f== (fsub e e) (f 0.0)) (ret r)))
-        (ret (fadd (fmul a b) c))))
 
     ;; Fill [p+8, p+align8(n)) with v; for heap-pointer fills outside the nursery (or inside an arena) record barriers.
     (routine "rt_wasm_alloc_fill" ((p i64) (n i64) (v i64) (wbs i64) (valp i64)) -> ()
@@ -1208,7 +1207,8 @@
       (list "rt_wasm_stack_trap" nil nil nil nil)
       (list "rt_wasm_reset_state" nil nil nil nil)
       (list "rt_wasm_restore_state" (list "i64" "i64" "i64" "i64" "i64" "i64") nil (list 126 126 126 126 126 126) nil)
-      (list "rt_wasm_host_return" nil nil nil nil))))
+      (list "rt_wasm_host_return" nil nil nil nil)
+      (list "rt_wasm_sync_memlim" nil nil nil nil))))
 
 ;; Append bytes [lsrc, lsrc+ln) into a capped linear-memory buffer whose i32 length lives at len-addr, optionally NUL-terminating.
 (def xa-be-wasm-buf-append (buf cap len-addr lsrc ln lt nul-term-p acc)
@@ -1226,8 +1226,8 @@
       (xa-obj-wasm-mem 54 2 0 base))))
 
 ;; Append bytes copying [src, src+n) (i64 locals) to the last-error buffer (capped at 4095, NUL-terminated).
-(def xa-be-wasm-lasterr-append (lsrc ln lt acc)
-  (xa-be-wasm-buf-append (xa-be-wasm-lasterr) 4095 (+ (xa-be-wasm-scratch) 24) lsrc ln lt t acc))
+(def xa-be-wasm-lasterr-append (lsrc ln lt mc acc)
+  (xa-be-wasm-buf-append (xa-be-wasm-lasterr mc) 4095 (+ (xa-be-wasm-scratch mc) 24) lsrc ln lt t acc))
 
 ;; Load the table index only after checking the untagged closure address.
 (def xa-be-wasm-load-clo-index (clo fx mc acc)
@@ -1286,7 +1286,7 @@
 ;; Build the wasm body (reversed) of a handwritten runtime intrinsic; returns (locals body-rev).
 (def xa-be-wasm-stub-body (nm mc)
   (let ((wasi (get mc "wasi"))
-        (scr (xa-be-wasm-scratch)))
+        (scr (xa-be-wasm-scratch mc)))
     (xa-be-wasm-str-case nm
       ("rt_gc_entry" (list nil (xa-obj-wasm-call (xa-be-wasm-fidx "rt_gc_run" mc) nil)))
       ("rt_call_clo"
@@ -1295,7 +1295,7 @@
            (lget 0) (i64 7) (op 131) (i64 4) (op 82) (trap-if "rt_err_notfn" mc)
            (lget 0) (lget 2) (op 167) (lget 1) (op 167)
            (xa-be-wasm-load-clo-index 0 (put (map) "ta" 3) mc)
-           (ricall (xa-be-wasm-clo-type)))))
+           (ricall (xa-be-wasm-clo-type) mc))))
       ("rt_call_clo_vec" (xa-be-wasm-call-vector-body mc))
       (("rt_sha256_blocks_shani" "rt_sb_longjmp" "rt_jit_invoke_tramp" "rt_lib_run_init_on_tc")
        (list nil (xa-obj-wasm-unreachable nil)))
@@ -1314,14 +1314,14 @@
            (lget 1) (op 172))))
       ("rt_wasm_host_write"
        (let ((pre (xa-be-wasm-asm nil
-                    (lget 0) (i64 2) (op 81) (if 64) (xa-be-wasm-lasterr-append 1 2 3) (end))))
+                    (lget 0) (i64 2) (op 81) (if 64) (xa-be-wasm-lasterr-append 1 2 3 mc) (end))))
          (if wasi
            (xa-be-wasm-wasi-fd-io scr "wasi_fd_write" mc pre)
            (list (list 127)
              (xa-be-wasm-asm pre
                (lget 0) (i64 1) (op 81) (lget 0) (i64 2) (op 81) (op 114) (op 69)
                (if 64) (i64 -9) (ret) (end)
-               (xa-be-wasm-buf-append (xa-be-wasm-outbuf) (xa-be-wasm-outbuf-cap) scr 1 2 3 nil)
+               (xa-be-wasm-buf-append (xa-be-wasm-outbuf mc) (xa-be-wasm-outbuf-cap mc) scr 1 2 3 nil)
                (lget 2))))))
       ("rt_wasm_host_read"
        (if wasi
@@ -1330,7 +1330,7 @@
       ("rt_wasm_host_exit"
        (if (and wasi (not (get mc "lib-p")))
          (list nil (xa-be-wasm-asm nil (lget 0) (op 167) (call-fn "wasi_proc_exit" mc) (unreach)))
-         (list nil (xa-be-wasm-asm nil (i32 (+ scr 8)) (lget 0) (mem 55 3 0) (throw (xa-be-wasm-exit-tag))))))
+         (list nil (xa-be-wasm-asm nil (i32 (+ scr 8)) (lget 0) (mem 55 3 0) (xa-be-wasm-exit-throw mc)))))
       ("rt_wasm_clock_ns"
        (if wasi
          (list nil
@@ -1355,6 +1355,12 @@
       ("rt_wasm_reset_state" (list (list 127) (xa-be-wasm-reset-state-body mc)))
       ("rt_wasm_restore_state" (list nil (xa-be-wasm-restore-state-body mc)))
       ("rt_wasm_host_return" (list (list 127) (xa-be-wasm-host-return-body mc)))
+      ("rt_wasm_sync_memlim"
+       (list (list 126)
+         (xa-be-wasm-asm nil
+           (msize) (op 173) (i64 16) (op 134) (i64 4096) (op 125) (ltee 0)
+           (gget (xa-be-wasm-g-memlim)) (op 82)
+           (if 64) (lget 0) (gset (xa-be-wasm-g-memlim)) (xa-be-wasm-sync-lims (list 1 2 4 8 16)) (end))))
       (else (xa-be-wasm-compact-stub-body nm mc)))))
 
 ;; Body of an outlined bounds-checked address check `(addr: i64) -> i32` for width nb (1/2/4/8/16).
@@ -1416,7 +1422,7 @@
 (def xa-be-wasm-compact-stub-body (nm mc)
   (xa-be-wasm-str-case nm
     ("__wasm_ld64" (xa-be-wasm-ld64-k-body 0 mc))
-    ("__wasm_ld64_o" (list nil (xa-be-wasm-asm nil (lget 0) (lget 1) (op 124) (rcall (xa-be-wasm-fidx "__wasm_ld64" mc)))))
+    ("__wasm_ld64_o" (list nil (xa-be-wasm-asm nil (lget 0) (lget 1) (op 124) (rcall (xa-be-wasm-fidx "__wasm_ld64" mc) mc))))
     ("__wasm_ld64_m5" (xa-be-wasm-ld64-k-body -5 mc))
     ("__wasm_ld64_3" (xa-be-wasm-ld64-k-body 3 mc))
     ("__wasm_ld64_6" (xa-be-wasm-ld64-k-body 6 mc))
@@ -1442,7 +1448,7 @@
      (list nil
        (xa-be-wasm-asm nil (lget 0) (lget 1) (op 124) (call-fn "__wasm_chk1" mc) (lget 2) (mem 60 0 0))))
     ("__wasm_st64" (xa-be-wasm-st64-k-body 0 mc))
-    ("__wasm_st64_o" (list nil (xa-be-wasm-asm nil (lget 0) (lget 1) (op 124) (lget 2) (rcall (xa-be-wasm-fidx "__wasm_st64" mc)))))
+    ("__wasm_st64_o" (list nil (xa-be-wasm-asm nil (lget 0) (lget 1) (op 124) (lget 2) (rcall (xa-be-wasm-fidx "__wasm_st64" mc) mc))))
     ("__wasm_st64_8" (xa-be-wasm-st64-k-body 8 mc))
     ("__wasm_st64_16" (xa-be-wasm-st64-k-body 16 mc))
     ("__wasm_st64_24" (xa-be-wasm-st64-k-body 24 mc))
@@ -1501,16 +1507,20 @@
     (xa-obj-wasm-call (xa-be-wasm-fidx "rt_wasm_host_exit" mc))
     (xa-obj-wasm-unreachable)))
 
-;; Unwind the with-arena depth to the i64 pushed by the reversed fragment tgt, calling rt_arena_unwind_to_depth only
-;; when it differs from TC[65496].
+;; Unwind any saved wasm32 fresh-arena snapshots below $ssp (TC[70088]), then unwind with-arena depth to tgt.
 (def xa-be-wasm-unwind-arena-to (tgt mc acc)
-  (->> acc
-    (xa-obj-wasm-i32-const (xa-be-wasm-tc-arena-depth)) (xa-obj-wasm-mem 41 3 0)
-    (xa-be-wasm-acc-append tgt) (xa-obj-wasm-op 82)
-    (xa-obj-wasm-if 64)
-    (xa-be-wasm-acc-append tgt) (xa-obj-wasm-i64-const 1)
-    (xa-obj-wasm-call (xa-be-wasm-fidx "rt_arena_unwind_to_depth" mc))
-    (xa-obj-wasm-end)))
+  (let* ((uw (xa-be-wasm-fn-info "rt_w2p_wasm_arena_unwind" mc))
+         (a0 (if (null uw) acc
+               (xa-be-wasm-asm acc
+                 (i32 (xa-be-wasm-tc-arena-save)) (mem 41 3 0) (i64 0) (op 82) (if 64)
+                 (gget (xa-be-wasm-g-ssp)) (call (nth 0 uw)) (end)))))
+    (->> a0
+      (xa-obj-wasm-i32-const (xa-be-wasm-tc-arena-depth)) (xa-obj-wasm-mem 41 3 0)
+      (xa-be-wasm-acc-append tgt) (xa-obj-wasm-op 82)
+      (xa-obj-wasm-if 64)
+      (xa-be-wasm-acc-append tgt) (xa-obj-wasm-i64-const 1)
+      (xa-obj-wasm-call (xa-be-wasm-fidx "rt_arena_unwind_to_depth" mc))
+      (xa-obj-wasm-end))))
 
 ;; Release FFI cleanup buffers down to the list head pushed by the reversed fragment tgt, calling rt_ffi_cleanup_unwind
 ;; only when it differs from TC[70064].
@@ -1558,6 +1568,7 @@
 ;; routines run (a collection they trigger walks that chain), and the record stays reserved until its fields are read.
 (def xa-be-wasm-host-return-body (mc)
   (xa-be-wasm-asm nil
+    (call-fn "rt_wasm_sync_memlim" mc)
     (xa-be-wasm-restore-imp-rec mc)
     (lget 0) (mem 41 3 40) (op 167) (gset (xa-be-wasm-g-act))
     (lget 0) (mem 41 3 0) (gset (xa-be-wasm-g-imp-rec))
@@ -1570,7 +1581,7 @@
   (let ((zero (xa-obj-wasm-i64-const 0 nil)))
     (xa-be-wasm-asm nil
       (gget (xa-be-wasm-g-imp-rec)) (op 80) (if 64)
-      (i64 (xa-be-wasm-shadow-hi)) (gset (xa-be-wasm-g-ssp))
+      (i64 (xa-be-wasm-shadow-hi mc)) (gset (xa-be-wasm-g-ssp))
       (i64 0) (gset (xa-be-wasm-g-fp))
       (xa-be-wasm-unwind-arena-to zero mc)
       (xa-be-wasm-unwind-ffi-to zero mc)
@@ -1605,7 +1616,7 @@
                    (lget 0) (gset (xa-be-wasm-g-clo))))
              (a1 (xa-be-wasm-thunk-args ptys 0 a0)))
         (if (and (not (nth 4 info)) (not (null rvt)) (fx= rvt 126))
-          (xa-obj-wasm-return-call (nth 0 info) a1)
+          (xa-be-wasm-rcall (nth 0 info) mc a1)
           (xa-be-wasm-thunk-ret rvt (xa-be-wasm-call-legacy info (xa-obj-wasm-call (nth 0 info) a1))))))))
 
 ;; Load thunk arguments argv[i] converted to the callee's parameter valtypes.
@@ -1622,8 +1633,9 @@
     ((null rvt) (->> acc (xa-obj-wasm-i32-const 1) (xa-obj-wasm-global-set (xa-be-wasm-g-mvn)) (xa-obj-wasm-i64-const 7)))
     (t (xa-be-wasm-conv rvt 126 acc))))
 
-;;; The exchange starts at 4 MiB and grows from the linear-memory tail shared with mmap. The 256 MiB
-;;; instance limit includes runtime/heap, static data, and headers. Hosts must refresh views after growth.
+;;; The exchange starts at 4 MiB and grows from the linear-memory tail shared with mmap. The configured
+;;; instance limit (default 256 MiB, up to 4 GiB) includes runtime/heap, static data, and headers.
+;;; Hosts must refresh views after growth and normalize exported i32 pointers with `>>> 0`.
 ;; Allocate contiguous, non-moving FFI blocks and return 0 if no range can satisfy a request.
 (def xa-be-wasm-rt-ffi-routines ()
   '(
@@ -1658,7 +1670,7 @@
                 (progn (set! h last) (set! link last-link))))))
         (let* ((need i64 (and (+ h sz 65535) -65536))
                (top i64 (shl (call "rt_wasm_memory_size") 16)))
-          ;; The memory section enforces the 4096-page maximum. Failure changes no allocator state.
+          ;; The memory section or import enforces the configured max-pages limit. Failure changes no allocator state.
           (if (u> need top)
             (if (< (call "rt_wasm_memory_grow" (shr (- need top) 16)) 0) (ret 0)))
           (if (!= brk end)
@@ -1687,7 +1699,7 @@
             (set! cur nxt)))
         (ret (call "rt_wasm_ffi_grow" sz prev prev-link))))
 
-    ;; Return a matching live block to the address-ordered free list and merge either neighbor.
+    ;; Return a matching live block to the address-ordered free list (rt_wasm_fl_put merges either neighbor).
     (routine "rt_wasm_ffi_free" ((p i64) (n i64)) -> ()
       (attrs noguard)
       (let ((base i64 (sym-addr "rt_wasm_ffi_base")))
@@ -1696,11 +1708,7 @@
         (let* ((h i64 (- p 16))
                (sz i64 (+ (and (+ n 15) -16) 16))
                (end i64 (+ h sz))
-               (extent i64 (load i64 (i64->ptr (sym-addr "rt_wasm_ffi_extent")) 0))
-               (head i64 (sym-addr "rt_wasm_ffi_free_head"))
-               (prev i64 head)
-               (cur i64 (load i64 (i64->ptr head) 0))
-               (left-sz i64 0))
+               (extent i64 (load i64 (i64->ptr (sym-addr "rt_wasm_ffi_extent")) 0)))
           ;; Extents are newest/highest first. Never read a candidate header outside its extent,
           ;; including managed mmap ranges between extents and the extent headers themselves.
           (while (and (!= extent 0) (u< h (+ extent 16)))
@@ -1708,29 +1716,8 @@
           (if (== extent 0) (ret))
           (if (u> end (load i64 (i64->ptr extent) 8)) (ret))
           (if (!= (load i64 (i64->ptr h) 8) (or sz 1)) (ret))
-          (while (and (!= cur 0) (u< cur h))
-            (set! prev cur)
-            (set! cur (load i64 (i64->ptr cur) 0)))
-          (if (and (!= cur 0) (u> end cur)) (ret))
-          (if (!= prev head)
-            (progn
-              (set! left-sz (load i64 (i64->ptr prev) 8))
-              (if (u> (+ prev left-sz) h) (ret))))
-          (if (== end cur)
-            (progn
-              (set! sz (+ sz (load i64 (i64->ptr cur) 8)))
-              (set! cur (load i64 (i64->ptr cur) 0))))
-          (if (and (!= prev head) (== (+ prev left-sz) h))
-            (progn
-              ;; Clear the absorbed header so repeated frees of the old block are ignored.
-              (store i64 (i64->ptr h) 8 0)
-              (store i64 (i64->ptr prev) 8 (+ left-sz sz))
-              (store i64 (i64->ptr prev) 0 cur))
-            (progn
-              (store i64 (i64->ptr h) 8 sz)
-              (store i64 (i64->ptr h) 0 cur)
-              (store i64 (i64->ptr prev) 0 h)))
-          (ret))))
+          (let ((r i64 (call "rt_wasm_fl_put" (sym-addr "rt_wasm_ffi_free_head") h end 0)))
+            (ret)))))
    ))
 
 ;;; ============================================================================
@@ -1919,9 +1906,9 @@
          (a (xa-be-wasm-asm nil
               (gget (xa-be-wasm-g-inited)) (i32 2) (op 70) (if 64) (ret) (end)
               ;; A reentrant or previously failed initialization must never enter user code.
-              (gget (xa-be-wasm-g-inited)) (if 64) (throw (xa-be-wasm-exit-tag)) (end)
+              (gget (xa-be-wasm-g-inited)) (if 64) (xa-be-wasm-exit-throw mc) (end)
               (i32 1) (gset (xa-be-wasm-g-inited))
-              (try 64)
+              (xa-be-wasm-init-try mc)
               (i32 tc) (i64 tc) (mem 55 3 0)
               (i32 (+ tc 504)) (i64 266240) (mem 55 3 0)
               (xa-be-wasm-addr32 "rt_wasm_mm_brk" 0) (xa-be-wasm-addr64 "rt_wasm_mmap_base" 0) (mem 55 3 0)
@@ -1929,20 +1916,29 @@
               (xa-be-wasm-addr32 "rt_wasm_ffi_extent" 0) (xa-be-wasm-addr64 "rt_wasm_ffi_base" 0) (mem 55 3 0)
               (xa-be-wasm-addr32 "rt_wasm_ffi_base" 0) (xa-be-wasm-addr64 "rt_wasm_ffi_limit" 0) (mem 55 3 8)
               (xa-be-wasm-addr32 "rt_wasm_ffi_free_head" 0) (xa-be-wasm-addr64 "rt_wasm_ffi_base" 16) (mem 55 3 0)
-              (xa-be-wasm-addr32 "rt_wasm_ffi_base" 16) (i64 (- (xa-be-wasm-ffi-size) 16)) (mem 55 3 8)
-              (i64 (xa-be-wasm-shadow-hi)) (gset (xa-be-wasm-g-ssp))
+              (xa-be-wasm-addr32 "rt_wasm_ffi_base" 16) (i64 (- (xa-be-wasm-ffi-size mc) 16)) (mem 55 3 8)
+              (i64 (xa-be-wasm-shadow-hi mc)) (gset (xa-be-wasm-g-ssp))
               (i64 0) (gset (xa-be-wasm-g-fp))
               (i64 0) (i64 0) (i64 (xa-be-wasm-mg mc "nursery"))
               (call-fn "rt_init_main_tc" mc)
               (call-fn "xa_init_program" mc)
               (i32 2) (gset (xa-be-wasm-g-inited))
-              (catch-all) (i32 -1) (gset (xa-be-wasm-g-inited)) (rethrow 0) (end))))
+              (xa-be-wasm-init-catch mc))))
     (list "__wasm_rt_init" nil nil nil a)))
 
-;; Enter wasm from the host: when the in-wasm flag is still set, an uncatchable trap killed the previous activation, so
-;; rt_wasm_reset_state recovers its shadow stack, arenas and FFI buffers first; then mark wasm code as running.
+;; Open the try of the runtime initializer (nothing under --wasm-no-eh, where a failed init traps with $inited at 1).
+(def xa-be-wasm-init-try (mc acc) (if (xa-be-wasm-o mc "no-eh") acc (xa-obj-wasm-try 64 acc)))
+
+;; Close the initializer try: a host exception marks initialization failed (-1) and propagates.
+(def xa-be-wasm-init-catch (mc acc)
+  (if (xa-be-wasm-o mc "no-eh") acc (xa-be-wasm-asm acc (catch-all) (i32 -1) (gset (xa-be-wasm-g-inited)) (rethrow 0) (end))))
+
+;; Enter wasm from the host: refresh the linear-memory bounds-check globals after any host memory.grow(); when the
+;; in-wasm flag is still set, an uncatchable trap killed the previous activation, so rt_wasm_reset_state recovers its
+;; shadow stack, arenas and FFI buffers first; then mark wasm code as running.
 (def xa-be-wasm-enter (mc acc)
   (xa-be-wasm-asm acc
+    (call-fn "rt_wasm_sync_memlim" mc)
     (gget (xa-be-wasm-g-act)) (if 64) (call-fn "rt_wasm_reset_state" mc) (end)
     (i32 1) (gset (xa-be-wasm-g-act))))
 
@@ -1975,7 +1971,7 @@
 ;; export-c wrapper it follows the activation protocol, so exports called later start from clean state even after
 ;; the program exited through the exit tag, a host exception (catch_all) or an uncatchable trap.
 (def xa-be-wasm-gen-main (entry mc)
-  (let* ((scr (xa-be-wasm-scratch))
+  (let* ((scr (xa-be-wasm-scratch mc))
          (wasi (get mc "wasi"))
          (sv (if wasi 2 1))
          (einfo (if (null entry) nil (xa-be-wasm-fn-info entry mc)))
@@ -2029,15 +2025,18 @@
        (error "unsupported on wasm32: export-c returning c-str (moving-heap pointers never cross wasm exports)"))
       (else (error (cat "unsupported on wasm32: export-c result type " s))))))
 
-;; Zero/sentinel value of an FFI result valtype for error returns.
-(def xa-be-wasm-ffi-zero (ty acc)
-  (let ((vt (xa-be-wasm-ffi-vt ty)) (s (str ty)))
+;; Error sentinel value of an FFI result valtype for export-c error returns.
+(def xa-be-wasm-ffi-err-val (ty on-err acc)
+  (let ((vt (xa-be-wasm-ffi-vt ty)) (s (str ty)) (v (if (null on-err) 0 on-err)))
     (cond
       ((equal s "void") acc)
-      ((fx= vt 126) (xa-obj-wasm-i64-const 0 acc))
+      ((fx= vt 126) (xa-obj-wasm-i64-const v acc))
       ((fx= vt 124) (xa-obj-wasm-f64-const-bits 0 acc))
       ((fx= vt 125) (xa-obj-wasm-f32-const-bits 0 acc))
-      (t (xa-obj-wasm-i32-const 0 acc)))))
+      (t (xa-obj-wasm-i32-const v acc)))))
+
+;; Zero/sentinel value of an FFI result valtype for error returns.
+(def xa-be-wasm-ffi-zero (ty acc) (xa-be-wasm-ffi-err-val ty 0 acc))
 
 ;; Convert each export parameter into a val stored in frame slot i.
 (def xa-be-wasm-exp-params (ps i fx mc acc)
@@ -2071,34 +2070,48 @@
                    (xa-be-wasm-conv (xa-be-wasm-info-rvt info) 126 (xa-be-wasm-call-legacy info a)))))
          (body (xa-be-wasm-asm nil
                  (call-fn "__wasm_rt_init" mc)
-                 (i32 (+ (xa-be-wasm-scratch) 24)) (i32 0) (mem 54 2 0)
-                 (i32 (xa-be-wasm-lasterr)) (i32 0) (mem 58 0 0)
+                 (i32 (+ (xa-be-wasm-scratch mc) 24)) (i32 0) (mem 54 2 0)
+                 (i32 (xa-be-wasm-lasterr mc)) (i32 0) (mem 58 0 0)
                  (xa-be-wasm-pro fx mc)
                  (xa-be-wasm-exp-params ps 0 fx mc)
                  (xa-be-wasm-acc-append call)
                  (xa-be-wasm-ffi-out ret mc)))
-         (a0 (xa-be-wasm-helper-guard sv bt body (xa-be-wasm-ffi-zero ret nil) mc)))
+         (a0 (xa-be-wasm-helper-guard sv bt body (xa-be-wasm-ffi-err-val ret (xa-ffi-exp-on-error d) nil) mc)))
     (list csym pvts (if (null rvt) nil (list rvt)) (xa-append-fast (xa-be-wasm-gen-locals) (xa-be-wasm-state-locals)) a0)))
 
 ;; Wasm valtypes of FFI parameters.
 (def xa-be-wasm-ffi-pvts (ps acc)
   (if (null ps) (reverse acc) (xa-be-wasm-ffi-pvts (cdr ps) (cons (xa-be-wasm-ffi-vt (cdr (car ps))) acc))))
 
+;; Opt-in embedded option k of the module context: the --wasm-* map the CLI stores in target descriptor slot 8
+;; ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages", "max-pages", "import-memory"); nil when unset.
+(def xa-be-wasm-o (mc k) (let ((o (get mc "wo"))) (if (null o) nil (get o k))))
+
 ;; Wrap a host helper body under the activation protocol of export-c wrappers: recover a trapped previous activation,
 ;; save the state into the six locals from sv, run the reversed fragment body (leaving a bt-typed value) inside try,
-;; yield the reversed fragment dflt on the exit tag, and restore the state on every exit.
+;; yield the reversed fragment dflt on the exit tag, and restore the state on every exit. Under --wasm-no-eh the body
+;; runs without try: an Alien error traps and the next host entry recovers through the in-wasm flag, but a host
+;; exception thrown out of an extern-c import leaves its import record, so the host must call alien_wasm_reset() at
+;; top level before reusing the instance (without catch_all that state looks like a legitimate reentrant call).
 (def xa-be-wasm-helper-guard (sv bt body dflt mc)
-  (xa-be-wasm-asm nil
-    (xa-be-wasm-enter mc) (xa-be-wasm-save-state sv)
-    (try bt) (xa-be-wasm-acc-append body)
-    (catch (xa-be-wasm-exit-tag)) (xa-be-wasm-acc-append dflt)
-    (catch-all) (xa-be-wasm-restore-state sv mc) (xa-be-wasm-leave) (rethrow 0) (end)
-    (xa-be-wasm-restore-state sv mc) (xa-be-wasm-leave)))
+  (if (xa-be-wasm-o mc "no-eh")
+    (xa-be-wasm-asm nil (xa-be-wasm-enter mc) (xa-be-wasm-save-state sv) (xa-be-wasm-acc-append body)
+      (xa-be-wasm-restore-state sv mc) (xa-be-wasm-leave))
+    (xa-be-wasm-asm nil
+      (xa-be-wasm-enter mc) (xa-be-wasm-save-state sv)
+      (try bt) (xa-be-wasm-acc-append body)
+      (catch (xa-be-wasm-exit-tag)) (xa-be-wasm-acc-append dflt)
+      (catch-all) (xa-be-wasm-restore-state sv mc) (xa-be-wasm-leave) (rethrow 0) (end)
+      (xa-be-wasm-restore-state sv mc) (xa-be-wasm-leave))))
+
+;; Leave through the exit tag, or trap with `unreachable` under --wasm-no-eh (which emits no exception handling).
+(def xa-be-wasm-exit-throw (mc acc)
+  (if (xa-be-wasm-o mc "no-eh") (xa-obj-wasm-unreachable acc) (xa-obj-wasm-throw (xa-be-wasm-exit-tag) acc)))
 
 ;; Generate the host helper exports (allocator, prefixed lifecycle, last error, output capture, exit code, and the
 ;; alien_wasm_reset recovery call). The helpers that run wasm code follow the export-c activation protocol.
 (def xa-be-wasm-gen-helpers (mc lib-pfx)
-  (let ((scr (xa-be-wasm-scratch))
+  (let ((scr (xa-be-wasm-scratch mc))
         (init (xa-be-wasm-fidx "__wasm_rt_init" mc))
         (pfx (if (stringp lib-pfx) lib-pfx "")))
     (list
@@ -2118,13 +2131,13 @@
       (list (cat pfx "alien_abi_version") nil (list 127) nil (xa-obj-wasm-i32-const 1 nil))
       (list (cat pfx "alien_last_error") nil (list 127) nil
         (xa-be-wasm-asm nil
-          (i32 (xa-be-wasm-lasterr)) (mem 45 0 0)
-          (if 127) (i32 (xa-be-wasm-lasterr)) (else) (i32 0) (end)))
+          (i32 (xa-be-wasm-lasterr mc)) (mem 45 0 0)
+          (if 127) (i32 (xa-be-wasm-lasterr mc)) (else) (i32 0) (end)))
       (list "alien_wasm_gc_stress" (list 127) nil nil
         (xa-obj-wasm-global-set (xa-be-wasm-g-gc-stress) (xa-obj-wasm-local-get 0 nil)))
       (list "alien_wasm_gc_stress_count" nil (list 126) nil
         (xa-obj-wasm-global-get (xa-be-wasm-g-gc-stress-count) nil))
-      (list "alien_out_ptr" nil (list 127) nil (xa-obj-wasm-i32-const (xa-be-wasm-outbuf) nil))
+      (list "alien_out_ptr" nil (list 127) nil (xa-obj-wasm-i32-const (xa-be-wasm-outbuf mc) nil))
       (list "alien_out_len" nil (list 127) nil (xa-obj-wasm-mem 40 2 0 (xa-obj-wasm-i32-const scr nil)))
       (list "alien_out_reset" nil nil nil (xa-be-wasm-asm nil (i32 scr) (i32 0) (mem 54 2 0)))
       (list "alien_exit_code" nil (list 127) nil (xa-obj-wasm-mem 40 2 0 (xa-obj-wasm-i32-const (+ scr 8) nil)))
@@ -2303,18 +2316,6 @@
                   (xa-be-wasm-mput "ntypes" (fx+ k 1))
                   (xa-be-wasm-mput "typelist" (cons (list pv rv) (get mc "typelist")))))))))
 
-;; Turn compiled records (name pv rv locals body-rev) into post-processed funcs (typeidx locals body-rev targets lmap) with
-;; resolved data addresses, type indices and trap branches (xa-obj-wasm-pp-body), ready for xa-obj-wasm-pp-shake.
-(def xa-be-wasm-finish-funcs (recs amap mc acc names)
-  (if (null recs)
-    (list (reverse acc) mc (reverse names))
-    (let* ((r (car recs))
-           (tr (xa-be-wasm-type-idx (nth 1 r) (nth 2 r) mc))
-           (pp (xa-obj-wasm-pp-body (xa-be-wasm-resolve-body (nth 4 r) amap nil) (xa-obj-wasm-len (nth 1 r)) (nth 3 r)
-                 (nth 2 r) (xa-be-wasm-fidx "rt_wasm_oob_trap" mc))))
-      (xa-be-wasm-finish-funcs (cdr recs) amap (cdr tr)
-        (cons (list (car tr) (nth 2 pp) (nth 0 pp) (nth 1 pp) (nth 3 pp)) acc) (cons (nth 0 r) names)))))
-
 ;; Build an inverse map `new-idx -> debug-name` for all surviving functions in `remap`.
 (def xa-be-wasm-name-by-new (names i remap m)
   (cond
@@ -2401,20 +2402,6 @@
 ;; Generate export-c wrapper records.
 (def xa-be-wasm-gen-exports (exps mc acc)
   (if (null exps) (reverse acc) (xa-be-wasm-gen-exports (cdr exps) mc (cons (xa-be-wasm-gen-export (car exps) mc) acc))))
-
-;; Collect every data label named by `(a64 lbl _)` / `(a32 lbl _)` placeholders in reversed body `rev`.
-(def xa-be-wasm-collect-body-refs (rev m)
-  (if (null rev)
-    m
-    (let ((x (car rev)))
-      (xa-be-wasm-collect-body-refs (cdr rev)
-        (if (and (pairp x) (or (eq (car x) 'a64) (eq (car x) 'a32)))
-          (put m (nth 1 x) t)
-          m)))))
-
-;; Collect all data labels referenced across compiled records `(name pv rv locals body-rev)`.
-(def xa-be-wasm-collect-recs-refs (recs m)
-  (if (null recs) m (xa-be-wasm-collect-recs-refs (cdr recs) (xa-be-wasm-collect-body-refs (nth 4 (car recs)) m))))
 
 ;; Filter function names to those whose static closure or export-name label is referenced in `ref-lbls`.
 (def xa-be-wasm-used-fnclos (names mod ref-lbls acc)
@@ -2516,32 +2503,10 @@
           (list "wasi_snapshot_preview1" "proc_exit" (list 127) nil))
     nil))
 
-;; Assemble and lay out static linear-memory data (runtime + fixpoint-filtered user + own data), returning
-;; `(list segs amap ffi-base ffi-limit mmap-base mc4)`.
-(def xa-be-wasm-layout-data (pre-recs bclo-refs mc3)
-  (let* ((rtdata (xa-norm-insts (xa-be-wasm-rt-data bclo-refs)))
-         (owndata (xa-be-wasm-own-data))
-         (ref-lbls (xa-be-wasm-collect-data-refs owndata
-                     (xa-be-wasm-collect-data-refs rtdata (xa-be-wasm-collect-recs-refs pre-recs (map)))))
-         (udata (xa-be-wasm-user-data-for (get mc3 "cmod") ref-lbls))
-         (data-all (xa-append-fast rtdata (xa-append-fast udata owndata)))
-         (base (xa-be-wasm-data-base))
-         (p1 (xa-be-wasm-data-pass1 data-all base (map)))
-         (ffi-base (xa-be-wasm-align (car p1) 65536))
-         (ffi-limit (+ ffi-base (xa-be-wasm-ffi-size)))
-         (mmap-base ffi-limit)
-         (amap (->> (cdr p1)
-                 (xa-be-wasm-mput "rt_wasm_scratch_cells" (xa-be-wasm-scratch))
-                 (xa-be-wasm-mput "rt_wasm_mmap_base" mmap-base)
-                 (xa-be-wasm-mput "rt_wasm_ffi_base" ffi-base)
-                 (xa-be-wasm-mput "rt_wasm_ffi_limit" ffi-limit)))
-         (p2 (xa-be-wasm-data-pass2 data-all base amap mc3 nil))
-         (segs (xa-be-wasm-segments (reverse (car p2)) base)))
-    (list segs amap ffi-base ffi-limit mmap-base (cdr p2))))
-
-;; Compile a verified AIR-L module (plus the shaken portable runtime) to a binary .wasm module byte list.
+;; Verify user AIR before emitting Wasm. Lowering marks modules with validated extern-c imports privileged for FFI.
 (def xa-be-wasm-compile-mod (cmod lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes)
-  (let* ((check (xa-air-verify-mod-opts lmod t))
+  (let* ((ffi-priv-p (and (pairp exts) (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "privileged")))
+         (check (xa-air-verify-mod-opts lmod ffi-priv-p))
          (_ (if (car check) t (error (xa-air-drv-join-errs (nth 1 check) ""))))
          (td tgt-desc)
          (wasi (xa-tgt-wasi-p td))
@@ -2549,17 +2514,17 @@
          (bclo-tbl (xa-air-rt-bclo-table))
          (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod))
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
-         ;; Wasm has its own single-instance lifecycle, so do not root native pthread/TLS wrappers.
+         ;; Wasm has its own single-instance lifecycle, so do not root native pthread/TLS wrappers or unused FFI/init helpers.
+         ;; Include quote/bigint init helpers unconditionally here (xa-be-wasm-data-const can intern pair/map/bigint quotes
+         ;; after runtime lowering); Phase 2 shaking drops them completely whenever xa_init_program does not call them.
          (extra-roots (xa-append-fast (xa-obj-rt-extra-roots nil has-ffi bclo-flbls)
-                        (list "rt_init_main_tc" "rt_intern_buf" "rt_cstr_to_num" "rt_b_cons" "rt_b_vec"
-                              "rt_b_map_from_pairs" "rt_err_arity_clo" "rt_err_notfn" "rt_err_not_vec" "rt_fatal_str"
+                        (list "rt_init_main_tc" "rt_intern_buf" "rt_cstr_to_num"
+                              "rt_b_cons" "rt_b_map_from_pairs" "rt_b_vec"
+                              "rt_err_arity_clo" "rt_err_notfn" "rt_err_not_vec" "rt_fatal_str"
                               "rt_alloc_clo" "rt_rem_slot" "rt_arena_enter" "rt_arena_exit" "rt_arena_exit_mv"
                               "rt_arena_unwind_to_depth" "rt_ffi_cleanup_unwind"
                               "rt_div_zero" "rt_err_type" "rt_b_error" "rt_sb_stack_err" "rt_gc_run"
-                              "rt_w1s_io_err" "rt_w1s_chk_cap" "rt_u64_to_val"
-                              "rt_ffi_i64_to_val" "rt_ffi_u64_to_val" "rt_ffi_val_to_i64" "rt_ffi_val_to_u64"
-                              "rt_ffi_val_to_i32" "rt_ffi_val_to_u32" "rt_ffi_box_f64" "rt_ffi_val_to_f64"
-                              "rt_ffi_val_to_f32" "rt_ffi_val_to_bool" "rt_ffi_bool_to_val" "rt_ffi_cstr_to_val")))
+                              "rt_w1s_io_err" "rt_w1s_chk_cap" "rt_u64_to_val")))
          (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts td lmod extra-roots nil))
          (rt-mod (car rt-pr))
          (rt-lbl-map (cdr rt-pr))
@@ -2585,7 +2550,7 @@
                                (format-sexp (cons nil nil)) 1))
                 (xa-be-wasm-mput "ntypes" 2)
                 (xa-be-wasm-mput "typelist" (list (list nil nil) (list (list 126 127 127) (list 126))))
-                (xa-be-wasm-mput "flm-any" fn-lbl-map)
+                (xa-be-wasm-mput "flm-any" fn-lbl-map) (xa-be-wasm-mput "wo" (nth 8 td))
                 (xa-be-wasm-mput "nursery" (if (numberp nursery-bytes) nursery-bytes 4194304))))
          (mc0b (if wasi
                  (car (xa-be-wasm-reg-named (list (list "wasi_fd_write" nil nil) (list "wasi_fd_read" nil nil)
@@ -2638,24 +2603,26 @@
                          (xa-append-fast (reverse (car co))
                            (xa-append-fast (list (car gi) rti)
                              (xa-append-fast gens helpers)))))))
-         (dl (xa-be-wasm-layout-data pre-recs bclo-refs1 mc3))
+         (gen-names (xa-be-wasm-rec-names (xa-append-fast gens helpers) nil))
+         (exports0 (cons (list "memory" 2 0)
+                         (xa-be-wasm-exports-for gen-names (fx+ gen-base 2) nil)))
+         (exp-fidxs (xa-be-wasm-export-fidxs exports0 nil))
+         (dl (xa-be-wasm-layout-data-shaken pre-recs nimp exp-fidxs bclo-refs1 mc3))
          (segs (nth 0 dl)) (amap (nth 1 dl)) (ffi-base (nth 2 dl)) (ffi-limit (nth 3 dl))
-         (mmap-base (nth 4 dl)) (mc4 (nth 5 dl))
+         (mmap-base (nth 4 dl)) (mc4 (nth 5 dl)) (live-seen (nth 6 dl))
          (thunks (xa-be-wasm-thunk-recs (get mc4 "thunk-ord") mc4 nil))
          (all-recs (xa-append-fast pre-recs thunks))
-         (fin (xa-be-wasm-finish-funcs all-recs amap mc4 nil nil))
+         (fin (xa-be-wasm-finish-funcs-live all-recs nimp thunk-base live-seen amap mc4 nil nil))
          (mc5 (nth 1 fin))
          (imp-r (xa-be-wasm-import-types imports mc5 nil))
          (mc6 (cdr imp-r))
          (image-pages (/ mmap-base 65536))
-         (init-pages (if (fx> image-pages 128) image-pages 128))
+         (mplan (xa-be-wasm-mem-plan image-pages wasi imports mc6))
+         (init-pages (nth 0 mplan)) (max-pages (nth 1 mplan)) (imp-mem (nth 2 mplan))
          (nthunk (get mc6 "nthunk"))
-         (gen-names (xa-be-wasm-rec-names (xa-append-fast gens helpers) nil))
-         (exports0 (cons (list "memory" 2 0)
-                         (xa-be-wasm-exports-for gen-names (fx+ gen-base 2) nil)))
          (tslots (xa-be-wasm-iota-from thunk-base nthunk nil))
          ;; drop functions that no export or closure table slot reaches, renumbering calls, exports and slots
-         (shk (xa-obj-wasm-pp-shake (nth 0 fin) nimp (xa-append-fast tslots (xa-be-wasm-export-fidxs exports0 nil))))
+         (shk (xa-obj-wasm-pp-shake (nth 0 fin) nimp (xa-append-fast tslots exp-fidxs)))
          (remap (cdr shk))
          (exports (xa-be-wasm-remap-exports exports0 remap nil))
          (types (xa-obj-wasm-pp-types (reverse (get mc6 "typelist")) (car imp-r) (car shk)))
@@ -2663,18 +2630,18 @@
                      (cons 'imports (nth 1 types))
                      (cons 'funcs (nth 2 types))
                      (cons 'table (list (fx+ nthunk 1) (fx+ nthunk 1)))
-                     (cons 'memory (list init-pages (xa-be-wasm-max-pages)))
-                     (cons 'tags (list (xa-be-wasm-void-type) (xa-be-wasm-void-type)))
-                     (cons 'globals (xa-be-wasm-globals (- (* init-pages 65536) 4096) ffi-base ffi-limit))
+                     (cons 'memory (if imp-mem nil (list init-pages max-pages)))
+                     (cons 'mem-import (if imp-mem (list "env" "memory" init-pages max-pages) nil))
+                     (cons 'tags (if (xa-be-wasm-o mc6 "no-eh") nil (list (xa-be-wasm-void-type) (xa-be-wasm-void-type))))
+                     (cons 'globals (xa-be-wasm-globals (- (* init-pages 65536) 4096) ffi-base ffi-limit mc6))
                      (cons 'exports exports)
                      (cons 'start nil)
                      (cons 'elems (if (fx= nthunk 0) nil (list (list 1 (xa-be-wasm-remap-idxs tslots remap nil)))))
                      (cons 'datas segs)
-                     (cons 'names (xa-be-wasm-keep-names (xa-append-fast (xa-be-wasm-import-names imports nil) (nth 2 fin))
-                                    0 remap nil)))))
-    (if (fx>= init-pages (xa-be-wasm-max-pages))
-      (error "xa-be-wasm: static image exceeds the 256 MiB wasm32 memory ceiling")
-      (xa-obj-wasm-emit spec))))
+                     (cons 'names (if (xa-be-wasm-o mc6 "strip") nil
+                                    (xa-be-wasm-keep-names (xa-append-fast (xa-be-wasm-import-names imports nil) (nth 2 fin))
+                                      0 remap nil))))))
+    (xa-obj-wasm-emit spec)))
 
 ;; Encoder import entries with interned type indices.
 (def xa-be-wasm-import-types (imps mc acc)
@@ -2762,7 +2729,7 @@
                                  (xa-be-wasm-opt-fixture-fn (nth 2 fs) 2 1 nil)))
               (cons 'memory (list 1 1))
               (cons 'datas segments)
-              (cons 'globals (xa-be-wasm-globals 61440 0 0))
+              (cons 'globals (xa-be-wasm-globals 61440 0 0 (map)))
               (cons 'exports (list (list "forward" 0 0) (list "dispatch" 0 1) (list "entry_loop" 0 2) (list "memory" 2 0))))))))
 
 ;; Write the optimizer fixture from the test driver, which validates and runs it in a Wasm engine.
@@ -2916,7 +2883,7 @@
   (let* ((fx (xa-be-wasm-mk-fx fn nil nil nil mc))
          (r (xa-be-wasm-emit-body fn fx mc))
          (pp (xa-obj-wasm-pp-body (reverse (car r)) np (reverse (get fx "ltypes")) (list 126) 0)))
-    (list ty (nth 2 pp) (xa-obj-wasm-pp-fix (nth 0 pp) (xa-obj-wasm-pp-imp-map 0 3 (map)) (nth 3 pp) nil))))
+    (list ty (nth 2 pp) (xa-obj-wasm-pp-fix (nth 0 pp) (xa-obj-wasm-pp-imp-map 0 4 (map)) (nth 3 pp) nil))))
 
 ;; Append the copies and signed-overflow probe with matching export indices after the SIMD op matrix.
 (def xa-be-wasm-simd-copy-encode (fs cases i mc bodies exports)
@@ -2927,26 +2894,26 @@
       (cons (xa-be-wasm-simd-fn (car fs) 4 1 mc) bodies)
       (cons (list (str (car (car cases))) 0 i) exports))))
 
-;; Lower the verified SIMD128 fixture into a module importing host.trap (the memory-fault trap function 0) and
-;; host.fma (rt_wasm_fma, function 1).
+;; Lower the SIMD128 opcode fixture with host.trap and separate f64/f32 signatures of host.fma.
+;; These host stubs exercise lane assembly, not the precision of the production soft helpers.
 (def xa-be-wasm-simd-fixture-bytes ()
   (let* ((parsed (xa-air-parse-mod (xa-be-wasm-simd-fixture)))
          (m (if (xa-air-err-p parsed) (error (cdr parsed)) (cdr parsed)))
          (check (xa-air-verify-mod-opts m t))
          (fs (if (car check) (xa-air-mod-funcs m) (error (xa-air-drv-join-errs (nth 1 check) ""))))
-         (infos (put (put (put (map) "rt_wasm_fma" (list 1)) "rt_wasm_oob_trap" (list 0)) "__wasm_chk16_off" (list 2)))
+         (infos (put (put (put (put (map) "rt_fma_soft_f64" '(1)) "rt_fma_soft_f32" '(2))
+                     "rt_wasm_oob_trap" '(0)) "__wasm_chk16_off" '(3)))
          (mc (put (put (map) "nogc" (map)) "fns" infos))
          (chk (nth 1 (xa-be-wasm-stub-body "__wasm_chk16_off" mc)))
-         (copies (xa-be-wasm-simd-copy-encode (cdr fs) (xa-be-wasm-simd-copy-cases) 4 mc
+         (copies (xa-be-wasm-simd-copy-encode (cdr fs) (xa-be-wasm-simd-copy-cases) 5 mc
                    (list (xa-be-wasm-simd-fn (car fs) 0 0 mc) (list 3 nil (reverse chk)))
-                   (list (list "simd_run" 0 3) (list "memory" 2 0)))))
+                   (list (list "simd_run" 0 4) (list "memory" 2 0)))))
     (xa-obj-wasm-emit
-      (list (cons 'types (list (list nil (list 126)) (list (list 124 124 124) (list 124)) (list nil nil)
-                              (list (list 126 126) (list 127)) (list (list 126) (list 126))))
-            (cons 'imports (list (list "host" "trap" 2) (list "host" "fma" 1)))
+      (list (cons 'types '((nil (126)) ((124 124 124) (124)) (nil nil) ((126 126) (127)) ((126) (126)) ((125 125 125) (125))))
+            (cons 'imports '(("host" "trap" 2) ("host" "fma" 1) ("host" "fma" 5)))
             (cons 'funcs (car copies))
             (cons 'memory (list 1 1))
-            (cons 'globals (xa-be-wasm-globals 61440 0 0))
+            (cons 'globals (xa-be-wasm-globals 61440 0 0 (map)))
             (cons 'exports (cdr copies))))))
 
 ;; Write the SIMD128 fixture from the test driver (`--call xa-be-wasm-simd-selftest-cli -- OUT.wasm`).
@@ -2955,23 +2922,17 @@
     (xa-obj-write-file (car av) (xa-be-wasm-simd-fixture-bytes))
     0))
 
+;; Mutable i64 global declaration with constant initial value v.
+(def xa-be-wasm-g64 (v) (list 126 t (reverse (xa-obj-wasm-i64-const v nil))))
+
+;; Mutable i32 global declaration with constant initial value v.
+(def xa-be-wasm-g32 (v) (list 127 t (reverse (xa-obj-wasm-i32-const v nil))))
+
 ;; Global declarations (indices match xa-be-wasm-g-*).
-(def xa-be-wasm-globals (memlim ffi-base ffi-limit)
-  (let ((z64 (reverse (xa-obj-wasm-i64-const 0 nil)))
-        (z32 (reverse (xa-obj-wasm-i32-const 0 nil))))
-    (list (list 126 t z64) (list 126 t z64) (list 126 t z64)
-          (list 126 t (reverse (xa-obj-wasm-i64-const (xa-be-wasm-shadow-hi) nil)))
-          (list 126 t z64) (list 127 t z32)
-          (list 126 t z64) (list 126 t z64) (list 126 t z64) (list 126 t z64) (list 126 t z64) (list 126 t z64)
-          (list 126 t z64)
-          (list 126 t (reverse (xa-obj-wasm-i64-const memlim nil)))
-          (list 127 t z32)
-          (list 126 t (reverse (xa-obj-wasm-i64-const ffi-base nil)))
-          (list 126 t (reverse (xa-obj-wasm-i64-const ffi-limit nil)))
-          (list 127 t z32) (list 126 t z64)
-          (list 127 t z32) (list 126 t z64)
-          (list 126 t (reverse (xa-obj-wasm-i64-const (- memlim 1) nil)))
-          (list 126 t (reverse (xa-obj-wasm-i64-const (- memlim 2) nil)))
-          (list 126 t (reverse (xa-obj-wasm-i64-const (- memlim 4) nil)))
-          (list 126 t (reverse (xa-obj-wasm-i64-const (- memlim 8) nil)))
-          (list 126 t (reverse (xa-obj-wasm-i64-const (- memlim 16) nil))))))
+(def xa-be-wasm-globals (memlim ffi-base ffi-limit mc)
+  (list (xa-be-wasm-g64 0) (xa-be-wasm-g64 0) (xa-be-wasm-g64 0) (xa-be-wasm-g64 (xa-be-wasm-shadow-hi mc))
+        (xa-be-wasm-g64 0) (xa-be-wasm-g32 0) (xa-be-wasm-g64 0) (xa-be-wasm-g64 0) (xa-be-wasm-g64 0) (xa-be-wasm-g64 0)
+        (xa-be-wasm-g64 0) (xa-be-wasm-g64 0) (xa-be-wasm-g64 0) (xa-be-wasm-g64 memlim) (xa-be-wasm-g32 0)
+        (xa-be-wasm-g64 ffi-base) (xa-be-wasm-g64 ffi-limit) (xa-be-wasm-g32 0) (xa-be-wasm-g64 0) (xa-be-wasm-g32 0)
+        (xa-be-wasm-g64 0) (xa-be-wasm-g64 (- memlim 1)) (xa-be-wasm-g64 (- memlim 2)) (xa-be-wasm-g64 (- memlim 4))
+        (xa-be-wasm-g64 (- memlim 8)) (xa-be-wasm-g64 (- memlim 16))))

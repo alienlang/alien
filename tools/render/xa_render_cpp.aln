@@ -118,10 +118,9 @@
          (xar-cpp-sanitize-comment-loop s (fx+ i 1) n (fx+ i 1) is-block (cons " " (xar-cge-flush s seg i acc))))
         ((and (fx= cc 63) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 63))
          (xar-cpp-sanitize-comment-loop s (fx+ i 1) n (fx+ i 1) is-block (cons "? " (xar-cge-flush s seg i acc))))
-        ((and is-block (fx= cc 42) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 47))
-         (xar-cpp-sanitize-comment-loop s (fx+ i 2) n (fx+ i 2) is-block (cons "* /" (xar-cge-flush s seg i acc))))
-        ((and is-block (fx= cc 47) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 42))
-         (xar-cpp-sanitize-comment-loop s (fx+ i 2) n (fx+ i 2) is-block (cons "/ *" (xar-cge-flush s seg i acc))))
+        ((and is-block (fx< (fx+ i 1) n)
+              (let ((d (at s (fx+ i 1)))) (or (and (fx= cc 42) (fx= d 47)) (and (fx= cc 47) (fx= d 42)))))
+         (xar-cpp-sanitize-comment-loop s (fx+ i 1) n (fx+ i 1) is-block (cons " " (xar-cge-flush s seg (fx+ i 1) acc))))
         ((and (fx= cc 226)
               (fx< (fx+ i 2) n)
               (fx= (at s (fx+ i 1)) 128)
@@ -206,6 +205,7 @@
 (def xar-cpp-helper-names () -> xar-StrList
   (list "sexp" "al_sym" "al_list" "al_is_null" "al_list_empty" "al_truthy" "al_and" "al_or" "al_if" "al_first_val" "al_unbox"
         "al_div" "al_mod" "al_shl" "al_shr"
+        "al_f64_fma" "al_f32_fma" "al_f16_widen" "al_f16_narrow"
         "al_fx_add" "al_fx_sub" "al_fx_mul" "al_fx_div" "al_fx_neg" "al_neg"
         "al_eq" "al_equal" "al_cons" "al_head" "al_tail" "al_list_head_or"
         "al_is_pair" "al_is_vec" "al_is_sym" "al_is_str" "al_is_int" "al_is_f64"
@@ -2228,6 +2228,7 @@
        (xar-t21-render-cpp args env stbl))
       ((and (not (xar-cpp-special-head-p hn)) (not (null (get (xar-env-rmap env) hn))))
        (xar-cpp-render-user-call hn args env stbl))
+      ((xar-fpx-builtin-p hn) (xar-cpp-m-call (cat (xar-fpx-helper hn n "cpp") "(") ")" args env stbl))
       ((equal hn "quote")
        (if (pairp args) (xar-cpp-render-quote (car args)) "nullptr"))
       ((equal hn "quasiquote")

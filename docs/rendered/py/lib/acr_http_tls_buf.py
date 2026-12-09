@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 7 fns, 0 structs | 5 effectful]
+# [Alien pure view (python) | 8 fns, 0 structs | 6 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -8,11 +8,15 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
@@ -22,7 +26,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_http_tls_buf
 
-# export: tls-read-chunk, tls-tail, tls-gather-delim
+# export: tls-read-chunk, tls-read-chunk-dl, tls-tail, tls-gather-delim
 
 import acr_tls as tls
 
@@ -48,35 +52,51 @@ def acr_http_tls_buf__tls_chunk_ms_left(deadline_ns: int) -> int:
         else:
             return al_wrap((al_wrap((left // 1000000)) + 1))
 
-# Reads decrypted TLS application data, skipping up to rem-empty zero-length application-data records
-# inside one deadline. RFC 8446 5.1 permits an empty fragment: it carries no data and is NOT end of
-# stream, so it must keep the reader going rather than close the request like an authenticated
-# close_notify would.
+# Skip legal empty application records under one deadline. TLS reports every terminal failure as nil,
+# so classify expiry by the clock and never read again from a state whose read returned nil.
 # local
 # !caps: !io
-def acr_http_tls_buf__tls_read_chunk_loop(conn: tls.Tlsconnection, deadline_ns: int, rem_empty: int) -> P:
-    rd = tls.acr_tls_read(conn, acr_http_tls_buf__tls_chunk_ms_left(deadline_ns))
+def acr_http_tls_buf__tls_read_chunk_loop(conn: tls.Tlsconnection, deadline_ns: int, rem_empty: int, poll: bool) -> tuple[str, tls.Tlsconnection, str]:
+    ms = acr_http_tls_buf__tls_chunk_ms_left(deadline_ns)
+    rd = (None if (al_num_eq(ms, 0) and (not al_truthy(poll))) else tls.acr_tls_read(conn, ms))
     if (rd is None):
-        result = None
+        return [
+            (
+                sym("timeout")
+                if al_num_eq(acr_http_tls_buf__tls_chunk_ms_left(deadline_ns), 0)
+                else sym("err")
+            ),
+            conn,
+            ""
+        ]
     elif al_eq(tail(rd), sym("eof")):
-        result = cons(head(rd), "")
+        return [sym("ok"), head(rd), ""]
     elif (not stringp(tail(rd))):
-        result = None
-    elif al_num_eq(al_len(tail(rd)), 0):
-        if (rem_empty <= 0):
-            result = None
-        else:
-            result = acr_http_tls_buf__tls_read_chunk_loop(head(rd), deadline_ns, al_wrap((rem_empty - 1)))
+        return [sym("err"), head(rd), ""]
+    elif (al_len(tail(rd)) > 0):
+        return [sym("ok"), head(rd), tail(rd)]
+    elif (rem_empty > 0):
+        return acr_http_tls_buf__tls_read_chunk_loop(head(rd), deadline_ns, al_wrap((rem_empty - 1)), poll)
     else:
-        result = cons(head(rd), tail(rd))
-    assert al_truthy(pair(tls.tlsconnection, str)), "ensures"
-    return result
+        _ = tls.acr_tls_close(head(rd))
+        return [sym("err"), head(rd), ""]
 
-# Reads one decrypted TLS application data chunk, returning (? (pair TLSConnection str)) where ""
-# means authenticated close_notify EOF (never an empty record).
+# Read one TLS chunk under an absolute deadline; negative deadlines are already expired, not infinite.
+# !caps: !io
+def acr_http_tls_buf__tls_read_chunk_dl(conn: tls.Tlsconnection, deadline_ns: int) -> tuple[str, tls.Tlsconnection, str]:
+    if (deadline_ns < 0):
+        return [sym("timeout"), conn, ""]
+    else:
+        return acr_http_tls_buf__tls_read_chunk_loop(conn, deadline_ns, 16, None)
+
+# Legacy chunk result collapsing timeout and error to nil; zero timeout permits a nonblocking read.
 # !caps: !io
 def acr_http_tls_buf__tls_read_chunk(conn: tls.Tlsconnection, timeout_ms: int) -> P:
-    result = acr_http_tls_buf__tls_read_chunk_loop(conn, acr_http_tls_buf__tls_chunk_deadline(timeout_ms), 16)
+    r = acr_http_tls_buf__tls_read_chunk_loop(conn, acr_http_tls_buf__tls_chunk_deadline(timeout_ms), 16, al_bool(al_num_eq(timeout_ms, 0)))
+    if al_eq(al_at(r, 0), sym("ok")):
+        result = cons(al_at(r, 1), al_at(r, 2))
+    else:
+        result = None
     assert al_truthy(pair(tls.tlsconnection, str)), "ensures"
     return result
 

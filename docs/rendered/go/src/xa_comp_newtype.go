@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 138 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 178 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -143,6 +143,7 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 
 // Raises a newtype declaration diagnostic with the exact `Macro expansion error:` prefix the old macro produced.
 func xaNtErr(msg any) any {
@@ -218,7 +219,7 @@ func xaNtImportAliases(forms any, acc any) any {
 func xaNtAnyTopP(forms any) any {
 	if (pairp(forms) == nil) {
 		return nil
-	} else if alTruthy(xaNtHeadAnyP(xaNtHeadName(alHead(forms)))) {
+	} else if alTruthy(xaNtHeadAnyP(xaNtHeadCand(alHead(forms)))) {
 		return true
 	} else {
 		return xaNtAnyTopP(alTail(forms))
@@ -229,9 +230,9 @@ func xaNtAnyTopP(forms any) any {
 func xaNtAnyP(forms any) any {
 	if (pairp(forms) == nil) {
 		return nil
-	} else if alTruthy(xaNtHeadAnyP(xaNtHeadName(alHead(forms)))) {
+	} else if alTruthy(xaNtHeadAnyP(xaNtHeadCand(alHead(forms)))) {
 		return true
-	} else if (alEqual(xaNtHeadName(alHead(forms)), "module") &&
+	} else if (alEqual(xaNtHeadCand(alHead(forms)), "module") &&
 		pairp(alTail(alHead(forms))) &&
 		alTruthy(xaNtAnyTopP(alTail(alTail(alHead(forms)))))) {
 		return true
@@ -243,7 +244,7 @@ func xaNtAnyP(forms any) any {
 // Desugars every newtype declaration at top level and in module bodies; returns `forms` itself when none occurs.
 // A declaration nested anywhere else raises message 9.
 func xaNtDesugarForms(forms any) any {
-	_n := xaNtChkNested(xaNtNestedRoots(forms, nil))
+	_n := xaNtChkNested(xaNtNestedRoots(forms, nil), nil)
 	if (xaNtAnyP(forms) == nil) {
 		return forms
 	} else {
@@ -255,11 +256,11 @@ func xaNtDesugarForms(forms any) any {
 func xaNtNestedRoots(forms any, acc any) any {
 	if (pairp(forms) == nil) {
 		return acc
-	} else if (alEqual(xaNtHeadName(alHead(forms)), "module") &&
+	} else if (alEqual(xaNtHeadCand(alHead(forms)), "module") &&
 		pairp(alTail(alHead(forms))) &&
 		alTruthy(xaProperListP(alHead(forms)))) {
 		return xaNtNestedRoots(xaRevPrepend(alTail(alTail(alHead(forms))), alTail(forms)), acc)
-	} else if alTruthy(xaNtHeadAnyP(xaNtHeadName(alHead(forms)))) {
+	} else if alTruthy(xaNtHeadAnyP(xaNtHeadCand(alHead(forms)))) {
 		return xaNtNestedRoots(alTail(forms), acc)
 	} else if (pairp(alHead(forms)) && alTruthy(xaProperListP(alHead(forms)))) {
 		return xaNtNestedRoots(alTail(forms), xaRevPrepend(alTail(alHead(forms)), acc))
@@ -279,26 +280,48 @@ func xaNtCaseBodies(cls any, stk any) any {
 	}
 }
 
-// Explicit-stack walk raising message 9 on a `newtype`-headed form below declaration position (quoted data skipped).
-func xaNtChkNested(stk any) any {
-	if (stk == nil) {
-		return true
-	} else if (pairp(alHead(stk)) == nil) {
-		return xaNtChkNested(alTail(stk))
-	} else if alTruthy(xaStrIn(xaNtHeadName(alHead(stk)), "quote", "quasiquote")) {
-		return xaNtChkNested(alTail(stk))
-	} else if (alEqual(xaNtHeadName(alHead(stk)), "case") &&
-		pairp(alTail(alHead(stk))) &&
-		alTruthy(xaProperListP(alHead(stk)))) {
-		return xaNtChkNested(alCons(nth(1, alHead(stk)), xaNtCaseBodies(alTail(alTail(alHead(stk))), alTail(stk))))
-	} else if (alTruthy(xaNtHeadAnyP(xaNtHeadName(alHead(stk)))) &&
-		pairp(alTail(alHead(stk))) &&
-		pairp(alTail(alTail(alHead(stk))))) {
-		return xaNtNestedErr()
-	} else if alTruthy(xaProperListP(alHead(stk))) {
-		return xaNtChkNested(xaRevPrepend(alHead(stk), alTail(stk)))
+// Downcased head name of a symbol-headed form when its byte length could spell a head the declaration walks test
+// (`case`, `quote`, `module`, `newtype`, `quasiquote` or `<alias>/newtype`), else nil, so most forms skip the downcase.
+func xaNtHeadCand(f any) any {
+	if (pairp(f) && symbolp(alHead(f)) && (!(alHead(f) == nil))) {
+		s := alStr(alHead(f))
+		n := alLen(s)
+		if (((n >= 4) && (n <= 7)) || alEqual(n, 10) || ((n > 8) && alEqual(alAt(s, (n - 8)), 47))) {
+			return stringDowncase(s)
+		} else {
+			return nil
+		}
 	} else {
-		return xaNtChkNested(alTail(stk))
+		return nil
+	}
+}
+
+// Raises message 9 on a `newtype`-headed form below declaration position (quoted data skipped), walking proper-list
+// tails `cur` with a stack of pending tails so a nested list costs one cons instead of one per element.
+func xaNtChkNested(cur any, stk any) any {
+	if (!pairp(cur)) {
+		if (stk == nil) {
+			return true
+		} else {
+			return xaNtChkNested(alHead(stk), alTail(stk))
+		}
+	} else if (!pairp(alHead(cur))) {
+		return xaNtChkNested(alTail(cur), stk)
+	} else {
+		e := alHead(cur)
+		hn := xaNtHeadCand(e)
+		stk2 := func() any { if (alTail(cur) == nil) { return stk }; return alCons(alTail(cur), stk) }()
+		if alTruthy(xaStrIn(hn, "quote", "quasiquote")) {
+			return xaNtChkNested(alTail(cur), stk)
+		} else if (alEqual(hn, "case") && pairp(alTail(e)) && alTruthy(xaProperListP(e))) {
+			return xaNtChkNested(alCons(nth(1, e), xaNtCaseBodies(alTail(alTail(e)), nil)), stk2)
+		} else if (alTruthy(xaNtHeadAnyP(hn)) && pairp(alTail(e)) && pairp(alTail(alTail(e)))) {
+			return xaNtNestedErr()
+		} else if alTruthy(xaProperListP(e)) {
+			return xaNtChkNested(e, stk2)
+		} else {
+			return xaNtChkNested(alTail(cur), stk)
+		}
 	}
 }
 
@@ -953,19 +976,153 @@ func xaNtSeedTypmeta(ms any, st any) any {
 	}
 }
 
-// Scan pre-pass seeding of stypes from the expanded forms' newtype records (fast no-op without one).
+// Scan pre-pass seeding of stypes from the expanded forms' newtype records (fast no-op without a record or an imported
+// newtype). A definition sharing its name with a generated helper of a local or imported newtype is rejected first,
+// and the imported names stay in ` ?nt_names`, so erasure rewrites their helper calls in a unit with local newtypes too.
 func xaNtScanSeed(forms any, mod any) any {
 	ms := xaNtMetaForms(forms, nil)
-	if (ms == nil) {
+	tt := xaCmodTyptbl(mod)
+	st := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
+	imp := xaNtImportedNames(st, ms)
+	if ((ms == nil) && (imp == nil)) {
+		return mod
+	} else if (ms == nil) {
+		_hr := xaNtChkHelperRedefs(forms, st, nil, nil, xaNtHelperSeed(imp, st, nil), nil, nil)
 		return mod
 	} else {
-		tt := xaCmodTyptbl(mod)
 		ft := func() any { if (tt == nil) { return nil }; return alHead(tt) }()
-		st := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
 		st1 := xaNtCollectBases(ms, st)
-		st2 := xaSbPut(" ?nt_names", xaNtNames(ms, nil), xaNtSeedTypmeta(ms, st1))
+		_hr := xaNtChkHelperRedefs(forms, st1, nil, nil, xaNtHelperSeed(imp, st1, nil), nil, nil)
+		st2 := xaSbPut(" ?nt_names", xaAppendFast(xaNtNames(ms, nil), imp), xaNtSeedTypmeta(ms, st1))
 		return xaCmodSetTyptbl(mod, []any{ft, st2})
 	}
+}
+
+// Newtype names stypes `st` already records (the sibling and imported newtypes the interface pass of a separately
+// compiled unit seeds) that no record of `ms` declares again, so a re-scan never reserves a local newtype's own helpers.
+func xaNtImportedNames(st any, ms any) any {
+	ns := func() any { if (st == nil) { return nil }; return xaSbGetVal(" ?nt_names", st) }()
+	if (pairp(ns) == nil) {
+		return nil
+	} else {
+		return xaNtDropNames(ns, xaNtNames(ms, nil), nil)
+	}
+}
+
+// Names of `ns` that are not members of `local`, in order.
+func xaNtDropNames(ns any, local any, acc any) any {
+	if (pairp(ns) == nil) {
+		return reverse(acc)
+	} else if alTruthy(member(alHead(ns), local)) {
+		return xaNtDropNames(alTail(ns), local, acc)
+	} else {
+		return xaNtDropNames(alTail(ns), local, alCons(alHead(ns), acc))
+	}
+}
+
+// Helper map `name -> newtype` of the imported newtypes `ns`: their helpers are as reserved in the unit as local ones.
+func xaNtHelperSeed(ns any, st any, hm any) any {
+	if (ns == nil) {
+		return hm
+	} else {
+		return xaNtHelperSeed(alTail(ns), st, xaNtHelperPut(xaNtHelperNames(alHead(ns), st), alHead(ns), hm))
+	}
+}
+
+// Adds helper names `hs` of newtype `n` to helper map `hm`.
+func xaNtHelperPut(hs any, n any, hm any) any {
+	if (hs == nil) {
+		return hm
+	} else {
+		return xaNtHelperPut(alTail(hs), n, xaSbPut(alHead(hs), n, hm))
+	}
+}
+
+// Generated helper names of newtype `n` in emission order: `make-<n>`, `<n>-p` (not for an affine newtype),
+// `<n>-<field>` and `<n>-with-<field>`, the names `xa-nt-expand-decl` defines and `xa-nte-add-helpers` erases.
+func xaNtHelperNames(n any, st any) any {
+	m := xaSbGetVal(alCat(" ?ntmeta:", n), st)
+	rep := xaNtRep(n, st)
+	fld := nth(4, m)
+	mp := xaSplitModPrefix(n)
+	tl := []any{alCat(n, alCat("-", fld)), alCat(n, alCat("-with-", fld))}
+	mk := alCat(alHead(mp), alCat("make-", alTail(mp)))
+	if (pairp(rep) && alTruthy(nth(2, rep))) {
+		return alCons(mk, tl)
+	} else {
+		return alCons(mk, alCons(alCat(n, "-p"), tl))
+	}
+}
+
+// Lowercased name of an expanded top-level `defun` / `defun-local` (module wrapper removed), or nil.
+func xaNtDefunName(f any) any {
+	if (pairp(f) &&
+		symbolp(alHead(f)) &&
+		alTruthy(xaStrIn(alStr(alHead(f)), "defun", "defun-local")) &&
+		pairp(alTail(f))) {
+		h := xaDefHdrName(nth(1, f))
+		if (symbolp(h) && (!(h == nil))) {
+			return stringDowncase(alStr(h))
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// Rejects a unit in which a generated newtype helper shares its name with any other definition (a user `def`, or a
+// struct, ADT or other newtype helper): the checkers would type its calls with that definition while erasure rewrites
+// them to the helper's guard identity. The helpers of a local record directly follow it (`pend`: the names still
+// expected, of newtype `own`); `hm` maps each generated name to its newtype (seeded with the imported newtypes') and
+// `defs` lists every other name, newest first, so the first clashing definition in source order is the one reported
+// (as `alien-eval` reports it). The embedded stdlib block (`instd`) is skipped: a helper may shadow a stdlib name.
+func xaNtChkHelperRedefs(forms any, st any, pend any, own any, hm any, defs any, instd any) any {
+	if (pairp(forms) == nil) {
+		if (hm == nil) {
+			return true
+		} else {
+			return xaNtChkHelperHits(reverse(defs), hm)
+		}
+	} else {
+		f := xaNtUnwrapTop(alHead(forms))
+		dn := func() any { if alTruthy(instd) { return nil }; return xaNtDefunName(f) }()
+		if (pairp(f) && alEqual(alHead(f), alSym("__xa_std_begin"))) {
+			return xaNtChkHelperRedefs(alTail(forms), st, nil, nil, hm, defs, true)
+		} else if (pairp(f) && alEqual(alHead(f), alSym("__xa_std_end"))) {
+			return xaNtChkHelperRedefs(alTail(forms), st, nil, nil, hm, defs, nil)
+		} else if alTruthy(instd) {
+			return xaNtChkHelperRedefs(alTail(forms), st, nil, nil, hm, defs, true)
+		} else if alTruthy(xaNtMetaFormP(f)) {
+			return xaNtChkHelperRedefs(alTail(forms), st, xaNtHelperNames(nth(1, f), st), nth(1, f), hm, defs, nil)
+		} else if (stringp(dn) && pairp(pend) && alEqual(dn, alHead(pend))) {
+			if alTruthy(xaSbHasP(dn, hm)) {
+				return xaNtHelperClash(dn, own)
+			} else {
+				return xaNtChkHelperRedefs(alTail(forms), st, alTail(pend), own, xaSbPut(dn, own, hm), defs, nil)
+			}
+		} else if stringp(dn) {
+			return xaNtChkHelperRedefs(alTail(forms), st, nil, nil, hm, alCons(dn, defs), nil)
+		} else {
+			return xaNtChkHelperRedefs(alTail(forms), st, nil, nil, hm, defs, nil)
+		}
+	}
+}
+
+// Final step of `xa-nt-chk-helper-redefs`: the first name of `ds` (source order) that is a generated helper raises.
+func xaNtChkHelperHits(ds any, hm any) any {
+	if (ds == nil) {
+		return true
+	} else if alTruthy(xaSbHasP(alHead(ds), hm)) {
+		return xaNtHelperClash(alHead(ds), xaSbGetVal(alHead(ds), hm))
+	} else {
+		return xaNtChkHelperHits(alTail(ds), hm)
+	}
+}
+
+// Raises the helper collision diagnostic for generated name `h` of newtype `n`.
+func xaNtHelperClash(h any, n any) any {
+	return xaNtErr(alCat("helper ", alCat(h, alCat(" of newtype ", alCat(n, alCat(" collides with another definition of ", alCat(h, " in this unit")))))))
 }
 
 // Number of generated helper defuns following a newtype record (three for an affine newtype, which has no `-p`).
@@ -1190,12 +1347,31 @@ func xaNtCastType(args any) any {
 	}
 }
 
-// Nominal (or base) code a cast evaluates to, normalized through stypes `st`.
-func xaNtCastCode(args any, st any) any {
-	return xaNormTypeIn(xaNtCastType(args), st, true, nil, true)
+// Nominal (or base) code a cast evaluates to, normalized through stypes `st` in the scope of the enclosing generated
+// helper `fn`: its own header parameters erase to `any` even where a declared nullary type shares one's name.
+func xaNtCastCode(args any, st any, fn any) any {
+	tps := xaNtFnPlainTps(fn, st)
+	return xaNormTypeIn(
+		xaNtCastType(args),
+		st,
+		true,
+		func() any { if (tps == nil) { return nil }; return xaStrListToAvl(tps, nil) }(),
+		true,
+	)
 }
 
-// Canonical disjointness class of a mono code: `"*"` overlaps every class.
+// Plain (non-effect) explicit header parameters of function `fn` (` ?gfntp:<fn>`), or nil.
+func xaNtFnPlainTps(fn any, st any) any {
+	if ((st == nil) || (stringp(fn) == nil)) {
+		return nil
+	} else {
+		return xaNtPlainTps(xaSbGetVal(alCat(" ?gfntp:", fn), st), nil)
+	}
+}
+
+// Canonical disjointness class of a mono code: `"*"` overlaps every class (a nullable `"opt:..."` code included, as it
+// holds `nil` and its base); the generic checker's `"tuple"` is a `vec`, and a singleton symbol keeps its own class,
+// which `sym` contains (`xa-nt-cls-overlap-p`).
 func xaNtCodeClsOf(c any) any {
 	if alEqual(c, 1) {
 		return "i"
@@ -1203,13 +1379,13 @@ func xaNtCodeClsOf(c any) any {
 		return "*"
 	} else if alEqual(c, "f64") {
 		return "f"
-	} else if alTruthy(xaStrIn(c, "int", "num", "number")) {
+	} else if (alTruthy(xaStrIn(c, "int", "num", "number")) || alTruthy(xaTypIsOptP(c))) {
 		return "*"
 	} else if alTruthy(xaStrIn(c, "sym", "bool")) {
 		return "sym"
 	} else if alTruthy(xaStrIn(c, "list", "pair")) {
 		return "pair"
-	} else if (alTruthy(xaStrIn(c, "vec", "pvec")) ||
+	} else if (alTruthy(xaStrIn(c, "vec", "pvec", "tuple")) ||
 		alTruthy(xaTypIsStructP(c)) ||
 		alTruthy(stringEqAt(c, 0, "tup:")) ||
 		alTruthy(stringEqAt(c, 0, "vecn:"))) {
@@ -1271,7 +1447,7 @@ func xaNtOverlap(ms any, self any, cls any, st any) any {
 		}
 	} else {
 		mc := xaNtMemberCls(alHead(ms), st)
-		if (alEqual(mc, "*") || alEqual(cls, "*") || alEqual(mc, cls)) {
+		if alTruthy(xaNtClsOverlapP(mc, cls)) {
 			return alHead(ms)
 		} else {
 			return xaNtOverlap(alTail(ms), self, cls, st)
@@ -1279,10 +1455,37 @@ func xaNtOverlap(ms any, self any, cls any, st any) any {
 	}
 }
 
-// Message 11 check for `(<n>-p e)` given the argument's static code; returns t when admissible.
+// True when disjointness classes `a` and `b` overlap: equal, either `"*"`, or `sym` beside a singleton symbol.
+func xaNtClsOverlapP(a any, b any) any {
+	return alOr(
+		alEqual(a, "*"),
+		func() any {
+			return alOr(
+				alEqual(b, "*"),
+				func() any {
+					return alOr(
+						alEqual(a, b),
+						func() any {
+							return alOr(
+								alAnd(alEqual(a, "sym"), func() any { return xaSymLitP(b) }),
+								func() any {
+									return alAnd(alEqual(b, "sym"), func() any { return xaSymLitP(a) })
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Message 11 check for `(<n>-p e)` given the argument's static code; returns t when admissible. A predicate that is
+// `t` (`xa-mty-nt-test-all-p`: a record, tuple, length-indexed vector, `bool`, nullable, union or parametric base)
+// tells nothing apart, so it overlaps every class and is admitted only against the newtype itself, like `(: x N)`.
 func xaNtChkPredCall(n any, targ any, st any) any {
 	self := xaNtCode(n, st)
-	cls := xaNtMemberCls(self, st)
+	cls := func() any { if alTruthy(xaMtyNtTestAllP(xaNteNameCode(n, st))) { return "*" }; return xaNtMemberCls(self, st) }()
 	bad := func() any { if alEqual(targ, 0) { return 0 }; return xaNtOverlap(xaNtMembers(targ), self, cls, st) }()
 	if (bad == nil) {
 		return true
@@ -1559,34 +1762,421 @@ func xaNtRefinedNameP(n any, st any, seen any) any {
 	}
 }
 
-// Refined newtype a generic expected term requires (through `(? T)` and unions), or nil.
-func xaNtGrefinedName(d any, dyn any, st any) any {
-	if (alTruthy(xaNtCodeP(d)) && alTruthy(xaNtRefinedNameP(xaNtCodeName(d), st, nil))) {
-		return xaNtCodeName(d)
-	} else if (pairp(d) &&
-		alEqual(alHead(d), "g") &&
-		stringp(nth(1, d)) &&
-		alTruthy(xaNtRefinedNameP(nth(1, d), st, nil))) {
-		return nth(1, d)
-	} else if (pairp(d) && alEqual(alHead(d), "?") && pairp(alTail(d))) {
-		return xaNtGrefinedName(xaGtypDeref(nth(1, d), alHead(dyn)), dyn, st)
+// Positive effect-claim table seed (`name -> t`, or `acc` when none) of the refined newtypes among the
+// `" ?ntmeta:<n>"` records of `keys` in `st0` whose own record carries a predicate (`xa-gtyp-claim-noms`); a newtype
+// declared over a refined one claims through its base in that table's fixpoint.
+func xaNtRefinedClaims(keys any, st0 any, acc any) any {
+	if (keys == nil) {
+		return acc
+	} else {
+		k := alHead(keys)
+		m := func() any { if (stringp(k) && (alLen(k) > 9) && alTruthy(stringEqAt(k, 0, " ?ntmeta:"))) { return alGet(st0, k) }; return nil }()
+		return xaNtRefinedClaims(
+			alTail(keys),
+			st0,
+			func() any { if (pairp(m) && (!(nth(5, m) == nil))) { return xaAvlPut(alSub(k, 9, alLen(k)), true, acc) }; return acc }(),
+		)
+	}
+}
+
+// Variance of argument `idx` of a `("g"/"m" name args)` term for the refined-flow walks: the immutable builtin
+// containers and records are covariant (`'cov`), a `pid` protocol is invariant (`'inv`), and a user generic (struct,
+// ADT or newtype) reads its field-use variance from `" ?tvar"` (`'cov`, `'contra`, `'inv`, or `'none` for a phantom
+// parameter); a position the table does not cover is invariant.
+func xaNtGrefVar(name any, idx any, st any) any {
+	if (alTruthy(xaGtrecNameP(name)) ||
+		alTruthy(xaStrIn(name, "list", "vec", "pvec", "pair", "tuple", "map", "future"))) {
+		return alSym("cov")
+	} else if alEqual(name, "pid") {
+		return alSym("inv")
+	} else {
+		tv := xaSbGetVal(" ?tvar", st)
+		vs := func() any { if (tv == nil) { return nil }; return xaSbGetVal(name, tv) }()
+		v := xaNthSafe(idx, vs)
+		if alEq(v, alSym("cov")) {
+			return alSym("cov")
+		} else if alEq(v, alSym("contra")) {
+			return alSym("contra")
+		} else if alEq(v, alSym("none")) {
+			return alSym("none")
+		} else {
+			return alSym("inv")
+		}
+	}
+}
+
+// Pushes the arguments `args` of a `("g"/"m" name args)` term onto a polarity worklist of `(term . positive-p)` items
+// read in polarity `pos`, by each position's variance: an invariant one both ways, a contravariant one flipped, a
+// phantom one not at all.
+func xaNtGrefPushG(name any, args any, idx any, pos any, st any, rem any) any {
+	if (pairp(args) == nil) {
+		return rem
+	} else {
+		v := xaNtGrefVar(name, idx, st)
+		a := alHead(args)
+		return xaNtGrefPushG(
+			name,
+			alTail(args),
+			(idx + 1),
+			pos,
+			st,
+			func() any {
+				if alEq(v, alSym("cov")) {
+					return alCons(alCons(a, pos), rem)
+				} else if alEq(v, alSym("contra")) {
+					return alCons(alCons(a, (!alTruthy(pos))), rem)
+				} else if alEq(v, alSym("none")) {
+					return rem
+				} else {
+					return alCons(alCons(a, true), alCons(alCons(a, nil), rem))
+				}
+			}(),
+		)
+	}
+}
+
+// Pushes every term of the list `xs` onto a polarity worklist as an item of polarity `pos`.
+func xaNtGrefPushPol(xs any, pos any, rem any) any {
+	if (pairp(xs) == nil) {
+		return rem
+	} else {
+		return xaNtGrefPushPol(alTail(xs), pos, alCons(alCons(alHead(xs), pos), rem))
+	}
+}
+
+// Refined newtype met at a positive item of the worklist `stk` of `(term . positive-p)` items, or nil. A positive
+// position is one its holder reads a value from (the term itself, `(? T)`, union and `values` members, container
+// elements and record fields, a function result); a function parameter flips the polarity, since the holder supplies
+// that value, and a generic argument follows its variance (`xa-nt-gref-push-g`). Seeded positive, the walk finds where
+// an unknown value would be read as a refined one; seeded negative, where a function inside the term expects one.
+func xaNtGrefPol(stk any, subst any, st any, n any) any {
+	if ((stk == nil) || (n > xaGtypSizeLim())) {
+		return nil
+	} else {
+		d := xaGtypDeref(alHead(alHead(stk)), subst)
+		pos := alTail(alHead(stk))
+		rem := alTail(stk)
+		if (alTruthy(pos) &&
+			alTruthy(xaNtCodeP(d)) &&
+			alTruthy(xaNtRefinedNameP(xaNtCodeName(d), st, nil))) {
+			return xaNtCodeName(d)
+		} else if (pairp(d) == nil) {
+			return xaNtGrefPol(rem, subst, st, (n + 1))
+		} else if (alTruthy(pos) &&
+			alTruthy(xaStrIn(alHead(d), "g", "m")) &&
+			stringp(nth(1, d)) &&
+			alTruthy(xaNtRefinedNameP(nth(1, d), st, nil))) {
+			return nth(1, d)
+		} else if alTruthy(xaStrIn(alHead(d), "g", "m")) {
+			return xaNtGrefPol(xaNtGrefPushG(nth(1, d), xaNthSafe(2, d), 0, pos, st, rem), subst, st, (n + 1))
+		} else if alEqual(alHead(d), "fn") {
+			return xaNtGrefPol(
+				alCons(alCons(xaNthSafe(2, d), pos), xaNtGrefPushPol(xaNthSafe(1, d), (!alTruthy(pos)), rem)),
+				subst,
+				st,
+				(n + 1),
+			)
+		} else if alTruthy(xaStrIn(alHead(d), "or", "values")) {
+			return xaNtGrefPol(xaNtGrefPushPol(xaNthSafe(1, d), pos, rem), subst, st, (n + 1))
+		} else if alEqual(alHead(d), "h") {
+			return xaNtGrefPol(xaNtGrefPushPol(xaNthSafe(2, d), pos, rem), subst, st, (n + 1))
+		} else if alTruthy(xaStrIn(alHead(d), "?", "u")) {
+			return xaNtGrefPol(xaNtGrefPushPol(alTail(d), pos, rem), subst, st, (n + 1))
+		} else if alEqual(alHead(d), "vn") {
+			return xaNtGrefPol(alCons(alCons(xaNthSafe(2, d), pos), rem), subst, st, (n + 1))
+		} else {
+			return xaNtGrefPol(rem, subst, st, (n + 1))
+		}
+	}
+}
+
+// Refined newtype read at a positive position of term `t0` (an unknown value flowing into `t0` would be read there as a
+// refined one), or nil.
+func xaNtGrefPos(t0 any, subst any, st any) any {
+	return xaNtGrefPol([]any{alCons(t0, true)}, subst, st, 0)
+}
+
+// Refined newtype a function held inside term `t0` expects as an argument (once `t0` is widened to `any`, a bare
+// container or a bare `fn`, any value could be passed there), or nil.
+func xaNtGrefNeg(t0 any, subst any, st any) any {
+	return xaNtGrefPol([]any{alCons(t0, nil)}, subst, st, 0)
+}
+
+// True for a bare container or `fn` name, a type that stands for every instance of its shape (its positions unknown).
+func xaNtGrefBareNameP(d any) any {
+	return alAnd(
+		stringp(d),
+		func() any {
+			return xaStrIn(d, "vec", "list", "pvec", "pair", "tuple", "map", "fn", "future")
+		},
+	)
+}
+
+// True when bare container or `fn` name `da` (an actual standing for every instance, its positions unknown) meets an
+// expected instance `dk` of a shape it may hold: `vec` or `tuple` against `(vec T)`, `(tuple ...)`, `(vec T N)` or a
+// vector literal, a bare `pair` or `list` against `(list T)` or `(pair A B)`, `map` against `(map K V)` or a record,
+// `fn` against a function type.
+func xaNtGrefBareP(da any, dk any) any {
+	if (alTruthy(xaStrIn(alHead(dk), "g", "m")) && alTruthy(xaStrIn(da, "pair", "list"))) {
+		return xaStrIn(nth(1, dk), "pair", "list")
+	} else if (alTruthy(xaStrIn(alHead(dk), "g", "m")) && alTruthy(xaStrIn(da, "vec", "tuple"))) {
+		return xaStrIn(nth(1, dk), "vec", "tuple")
+	} else if (alTruthy(xaStrIn(alHead(dk), "g", "m")) && alEqual(da, "map")) {
+		return alOr(alEqual(nth(1, dk), "map"), func() any { return xaGtrecNameP(nth(1, dk)) })
+	} else if alTruthy(xaStrIn(alHead(dk), "g", "m")) {
+		return alEqual(da, nth(1, dk))
+	} else if alEqual(alHead(dk), "fn") {
+		return alEqual(da, "fn")
+	} else if alEqual(alHead(dk), "vn") {
+		return xaStrIn(da, "vec", "tuple")
+	} else if alEqual(alHead(dk), "h") {
+		return alEqual(da, nth(1, dk))
 	} else {
 		return nil
 	}
 }
 
-// Message 18 in the generic checker: an actual term of static type `any` (unknown) where a refined newtype is
-// expected; returns t when admissible.
+// Refined newtype the flow of actual `da` into expected `dk` exposes at their top, or nil: an unknown actual (`any`,
+// or a bare name standing for every instance of `dk`'s shape) where `dk` reads a refined value, or a known actual
+// widened to `any` or a bare name while a function it holds expects a refined argument.
+func xaNtGrefLeaf(da any, dk any, subst any, st any) any {
+	if (da == nil) {
+		if (dk == nil) {
+			return nil
+		} else {
+			return xaNtGrefPos(dk, subst, st)
+		}
+	} else if (dk == nil) {
+		if pairp(da) {
+			return xaNtGrefNeg(da, subst, st)
+		} else {
+			return nil
+		}
+	} else if (pairp(da) && alTruthy(xaNtGrefBareNameP(dk))) {
+		return xaNtGrefNeg(da, subst, st)
+	} else if (stringp(da) && pairp(dk) && alTruthy(xaNtGrefBareP(da, dk))) {
+		return xaNtGrefPos(dk, subst, st)
+	} else {
+		return nil
+	}
+}
+
+// Refined newtype the flow of actual term `ta` into expected term `tk` lets an unknown value reach, or nil, checked at
+// the top and at every position the two terms share (`xa-nt-gref-step`), so no unknown value reaches a refined newtype
+// through a container element, record field, union member, option or function result, nor through the parameter of a
+// function once the function is widened. Worklist of `(actual . expected)` pairs.
+func xaNtGrefHole(stk any, subst any, st any, n any) any {
+	if ((stk == nil) || (n > xaGtypSizeLim())) {
+		return nil
+	} else {
+		da := xaGtypDeref(alHead(alHead(stk)), subst)
+		dk := xaGtypDeref(alTail(alHead(stk)), subst)
+		hit := xaNtGrefLeaf(da, dk, subst, st)
+		if (hit == nil) {
+			return xaNtGrefHole(xaNtGrefStep(da, dk, subst, st, alTail(stk)), subst, st, (n + 1))
+		} else {
+			return hit
+		}
+	}
+}
+
+// Worklist step of `xa-nt-gref-hole` for known terms `da` (actual) and `dk` (expected): pushes the `(actual . expected)`
+// pairs of the positions they share in the direction values flow. A function parameter and a contravariant generic
+// argument flow from the expected side into the actual one, so their pairs are swapped; an actual union meets the
+// expected type with every member, and an expected union every member with the actual (the value may be read as any).
+func xaNtGrefStep(da any, dk any, subst any, st any, rem any) any {
+	if (pairp(dk) == nil) {
+		return rem
+	} else if alEqual(alHead(dk), "?") {
+		return alCons(alCons(func() any { if (pairp(da) && alEqual(alHead(da), "?")) { return nth(1, da) }; return da }(), nth(1, dk)), rem)
+	} else if (pairp(da) && alEqual(alHead(da), "or")) {
+		return xaNtGrefEach(nth(1, da), dk, rem)
+	} else if alEqual(alHead(dk), "or") {
+		return xaNtGrefToEach(da, nth(1, dk), rem)
+	} else if (pairp(da) == nil) {
+		return rem
+	} else if alEqual(alHead(da), "?") {
+		return alCons(alCons(nth(1, da), dk), rem)
+	} else if (alTruthy(xaGtrecTermP(da)) && alTruthy(xaGtrecTermP(dk))) {
+		return xaNtGrefRecPairs(da, dk, subst, rem)
+	} else if (alTruthy(xaStrIn(alHead(da), "g", "m")) &&
+		alTruthy(xaStrIn(alHead(dk), "g", "m")) &&
+		alEqual(nth(1, da), nth(1, dk))) {
+		return xaNtGrefZipG(nth(1, dk), xaNthSafe(2, da), xaNthSafe(2, dk), 0, st, rem)
+	} else if (alEqual(alHead(da), "fn") && alEqual(alHead(dk), "fn")) {
+		return alCons(alCons(xaNthSafe(2, da), xaNthSafe(2, dk)), xaNtGrefZip(xaNthSafe(1, dk), xaNthSafe(1, da), rem))
+	} else if (alEqual(alHead(da), "values") && alEqual(alHead(dk), "values")) {
+		return xaNtGrefZip(nth(1, da), nth(1, dk), rem)
+	} else {
+		return xaNtGrefElems(da, dk, subst, rem)
+	}
+}
+
+// Pushes the argument pairs of two applications of one generic `name` in their flow direction: a covariant argument
+// `(a . k)`, a contravariant one `(k . a)`, an invariant one both ways, a phantom one neither.
+func xaNtGrefZipG(name any, as any, ks any, idx any, st any, rem any) any {
+	if ((pairp(as) == nil) || (pairp(ks) == nil)) {
+		return rem
+	} else {
+		v := xaNtGrefVar(name, idx, st)
+		return xaNtGrefZipG(
+			name,
+			alTail(as),
+			alTail(ks),
+			(idx + 1),
+			st,
+			func() any {
+				if alEq(v, alSym("cov")) {
+					return alCons(alCons(alHead(as), alHead(ks)), rem)
+				} else if alEq(v, alSym("contra")) {
+					return alCons(alCons(alHead(ks), alHead(as)), rem)
+				} else if alEq(v, alSym("none")) {
+					return rem
+				} else {
+					return alCons(alCons(alHead(as), alHead(ks)), alCons(alCons(alHead(ks), alHead(as)), rem))
+				}
+			}(),
+		)
+	}
+}
+
+// Field pairs of two record terms by key, over their flattened views: a shared key pairs its two field types, and a
+// key only the expected record has meets `any` when the actual record is open (its other fields are unknown).
+func xaNtGrefRecPairs(da any, dk any, subst any, rem any) any {
+	fa := xaGtrecFlat(da, subst)
+	fk := xaGtrecFlat(dk, subst)
+	c := xaGtrecCmp(xaGtrecFFields(fa), xaGtrecFFields(fk), true, nil, nil, nil)
+	return xaGtrecPushPairs(
+		nth(1, c),
+		func() any { if (alTruthy(nth(1, fa)) && (nth(2, fa) == nil)) { return xaNtGrefUnknownFields(nth(3, c), rem) }; return rem }(),
+	)
+}
+
+// Pushes `(any . T)` for the type `T` of every record field of `fs`.
+func xaNtGrefUnknownFields(fs any, rem any) any {
+	if (fs == nil) {
+		return rem
+	} else {
+		return xaNtGrefUnknownFields(alTail(fs), alCons(alCons(nil, nth(2, alHead(fs))), rem))
+	}
+}
+
+// Element view of a sequence term: `("hom" T)` for one element type (`(vec T)`, `(list T)`, `(pvec T)`, a
+// length-indexed `("vn" kind T n)`), `("pos" T1 ...)` per position (a tuple, a literal `("h" ctor (T1 ...))`), else nil.
+func xaNtGrefSeq(d any) any {
+	if alEqual(alHead(d), "vn") {
+		return []any{"hom", xaNthSafe(2, d)}
+	} else if (alEqual(alHead(d), "h") && pairp(xaNthSafe(2, d))) {
+		return alCons("pos", nth(2, d))
+	} else if (alTruthy(xaStrIn(alHead(d), "g", "m")) &&
+		alTruthy(xaStrIn(nth(1, d), "vec", "list", "pvec")) &&
+		pairp(xaNthSafe(2, d))) {
+		return []any{"hom", alHead(nth(2, d))}
+	} else if (alTruthy(xaStrIn(alHead(d), "g", "m")) &&
+		alEqual(nth(1, d), "tuple") &&
+		pairp(xaNthSafe(2, d))) {
+		return alCons("pos", nth(2, d))
+	} else {
+		return nil
+	}
+}
+
+// Element pairs of two known terms of different shapes the checker lets meet: a pair's head and tail against a list,
+// a list against a pair, sequence elements against sequence elements (`xa-nt-gref-seq`: one element type feeds every
+// slot, slots of equal count pair by position, any other slot meets the one element type), and record fields against
+// the value type of a map, either way round.
+func xaNtGrefElems(da any, dk any, subst any, rem any) any {
+	if (alTruthy(xaNtGrefAppP(da, "pair")) && alTruthy(xaNtGrefAppP(dk, "list"))) {
+		return alCons(alCons(alHead(nth(2, da)), alHead(nth(2, dk))), alCons(alCons(xaNthSafe(1, nth(2, da)), dk), rem))
+	} else if (alTruthy(xaNtGrefAppP(da, "list")) && alTruthy(xaNtGrefAppP(dk, "pair"))) {
+		return alCons(alCons(alHead(nth(2, da)), alHead(nth(2, dk))), alCons(alCons(da, xaNthSafe(1, nth(2, dk))), rem))
+	} else if (alTruthy(xaGtrecTermP(da)) && alTruthy(xaNtGrefAppP(dk, "map"))) {
+		return xaNtGrefEach(
+			xaGtrecFieldTypes(xaGtrecFFields(xaGtrecFlat(da, subst)), nil),
+			xaNthSafe(1, nth(2, dk)),
+			rem,
+		)
+	} else if (alTruthy(xaNtGrefAppP(da, "map")) && alTruthy(xaGtrecTermP(dk))) {
+		return xaNtGrefToEach(
+			xaNthSafe(1, nth(2, da)),
+			xaGtrecFieldTypes(xaGtrecFFields(xaGtrecFlat(dk, subst)), nil),
+			rem,
+		)
+	} else {
+		return xaNtGrefSeqPairs(xaNtGrefSeq(da), xaNtGrefSeq(dk), rem)
+	}
+}
+
+// True for a `("g"/"m" name (args ...))` application of builtin container `name` with at least one argument.
+func xaNtGrefAppP(d any, name any) any {
+	return alAnd(
+		xaStrIn(alHead(d), "g", "m"),
+		func() any {
+			return (alEqual(nth(1, d), name) && pairp(xaNthSafe(2, d)))
+		},
+	)
+}
+
+// Pairs the element views `sa` (actual) and `sk` (expected) of `xa-nt-gref-elems`.
+func xaNtGrefSeqPairs(sa any, sk any, rem any) any {
+	if ((sa == nil) || (sk == nil)) {
+		return rem
+	} else if alEqual(alHead(sk), "hom") {
+		return xaNtGrefEach(alTail(sa), nth(1, sk), rem)
+	} else if alEqual(alHead(sa), "hom") {
+		return xaNtGrefToEach(nth(1, sa), alTail(sk), rem)
+	} else if alEqual(xaListLen(alTail(sa)), xaListLen(alTail(sk))) {
+		return xaNtGrefZip(alTail(sa), alTail(sk), rem)
+	} else {
+		return rem
+	}
+}
+
+// Pushes `(a . k)` for every actual term `a` of `as` against expected term `k` onto `rem`.
+func xaNtGrefEach(as any, k any, rem any) any {
+	if (pairp(as) == nil) {
+		return rem
+	} else {
+		return xaNtGrefEach(alTail(as), k, alCons(alCons(alHead(as), k), rem))
+	}
+}
+
+// Pushes `(a . k)` for actual term `a` against every expected term `k` of `ks` onto `rem`.
+func xaNtGrefToEach(a any, ks any, rem any) any {
+	if (pairp(ks) == nil) {
+		return rem
+	} else {
+		return xaNtGrefToEach(a, alTail(ks), alCons(alCons(a, alHead(ks)), rem))
+	}
+}
+
+// Pushes the pairs of two term lists, position by position, onto `rem`.
+func xaNtGrefZip(as any, ks any, rem any) any {
+	if ((pairp(as) == nil) || (pairp(ks) == nil)) {
+		return rem
+	} else {
+		return xaNtGrefZip(alTail(as), alTail(ks), alCons(alCons(alHead(as), alHead(ks)), rem))
+	}
+}
+
+// Message 18 in the generic checker: an actual term `ta` flowing into expected term `tk` lets a value of static type
+// `any` reach a refined newtype (`xa-nt-gref-hole`: directly, at a position the terms share, or through the parameter
+// of a function widened to `any`, a bare `fn` or an `any` parameter); returns t when admissible.
 func xaNtGchkRefined(ta any, tk any, state any, dyn any) any {
-	st := alVecRef(state, 3)
-	if ((st == nil) || (xaSbHasP(" ?nt", st) == nil) || (!(xaGtypDeref(ta, alHead(dyn)) == nil))) {
+	return xaNtGchkRefinedIn(ta, tk, alVecRef(state, 3), alHead(dyn))
+}
+
+// `xa-nt-gchk-refined` over symbol table `st` and substitution `subst` (the typed-match analysis holds no state).
+func xaNtGchkRefinedIn(ta any, tk any, st any, subst any) any {
+	if ((st == nil) || (xaSbHasP(" ?nt", st) == nil)) {
 		return true
 	} else {
-		n := xaNtGrefinedName(xaGtypDeref(tk, alHead(dyn)), dyn, st)
+		n := xaNtGrefHole([]any{alCons(ta, tk)}, subst, st, 0)
 		if (n == nil) {
 			return true
 		} else {
-			panic(alCat("Type error: a value of type any cannot flow into refined newtype ", alCat(n, alCat("; construct it with make-", n))))
+			mp := xaSplitModPrefix(n)
+			panic(alCat("Type error: a value of type any cannot flow into refined newtype ", alCat(n, alCat("; construct it with ", alCat(alHead(mp), alCat("make-", alTail(mp)))))))
 		}
 	}
 }
@@ -1598,6 +2188,16 @@ func xaNtGchkRefinedArgs(args any, exps any, state any, dyn any) any {
 	} else {
 		_r := xaNtGchkRefined(alHead(args), alHead(exps), state, dyn)
 		return xaNtGchkRefinedArgs(alTail(args), alTail(exps), state, dyn)
+	}
+}
+
+// `xa-nt-gchk-refined` of every actual term of `args` against an `any` parameter (a call to an all-`any` signature).
+func xaNtGchkRefinedUnk(args any, state any, dyn any) any {
+	if (pairp(args) == nil) {
+		return true
+	} else {
+		_r := xaNtGchkRefined(alHead(args), nil, state, dyn)
+		return xaNtGchkRefinedUnk(alTail(args), state, dyn)
 	}
 }
 
@@ -1710,7 +2310,7 @@ func xaNtGchkCall(hn any, argc any, arg_vals any, state any, dyn any) any {
 			xaNtGeqCode(alHead(arg_vals), dyn, st),
 			xaNtGeqCode(nth(1, arg_vals), dyn, st),
 		)
-	} else if (alEqual(argc, 2) && alEqual(hn, "apply")) {
+	} else if (alEqual(argc, 2) && (alEqual(hn, "apply") || alEqual(hn, "spawn"))) {
 		return xaNtGchkApply(alHead(arg_vals), nth(1, arg_vals), state, dyn)
 	} else if ((argc > 0) && alTruthy(xaNtCollOpP(hn)) && (xaSbHasP(alCat(" ?gfn:", hn), st) == nil)) {
 		return xaNtChkCollCall(hn, xaNtGcode(alHead(arg_vals), dyn, st), st)
@@ -1726,16 +2326,35 @@ func xaNtGchkCall(hn any, argc any, arg_vals any, state any, dyn any) any {
 	}
 }
 
-// Message 18 for `(apply f xs)`: an argument list whose element type is unknown cannot feed a refined newtype
-// parameter of `f`.
+// Message 18 for `(apply f xs)` and `(spawn f xs)`: an argument list element of unknown type cannot feed a refined
+// newtype parameter of `f`. A heterogeneous list type records its distinct element types, not their positions, so
+// each of them is checked against every parameter; one with no recorded elements holds unknown ones.
 func xaNtGchkApply(ft any, lt any, state any, dyn any) any {
 	df := xaGtypDeref(ft, alHead(dyn))
 	dl := xaGtypDeref(lt, alHead(dyn))
-	el := func() any { if (pairp(dl) && alEqual(alHead(dl), "g") && pairp(alTail(alTail(dl))) && pairp(nth(2, dl))) { return alHead(nth(2, dl)) }; return nil }()
+	els := func() any {
+		if (pairp(dl) && alEqual(alHead(dl), "g") && pairp(alTail(alTail(dl))) && pairp(nth(2, dl))) {
+			return []any{alHead(nth(2, dl))}
+		} else if (pairp(dl) && alEqual(alHead(dl), "h") && pairp(xaNthSafe(2, dl))) {
+			return nth(2, dl)
+		} else {
+			return []any{nil}
+		}
+	}()
 	if (pairp(df) && alEqual(alHead(df), "fn") && pairp(alTail(df))) {
-		return xaNtGchkRefinedAll(el, nth(1, df), state, dyn)
+		return xaNtGchkRefinedEls(els, nth(1, df), state, dyn)
 	} else {
 		return true
+	}
+}
+
+// `xa-nt-gchk-refined-all` of every possible element type of `els` against the parameter types `exps`.
+func xaNtGchkRefinedEls(els any, exps any, state any, dyn any) any {
+	if (pairp(els) == nil) {
+		return true
+	} else {
+		_r := xaNtGchkRefinedAll(alHead(els), exps, state, dyn)
+		return xaNtGchkRefinedEls(alTail(els), exps, state, dyn)
 	}
 }
 
@@ -1781,9 +2400,17 @@ func xaNtStripStructPfx(s any, acc any) any {
 	}
 }
 
-// Generic term of a cast's quoted raw type.
+// Generic term of a cast's quoted raw type, in the scope of the enclosing generated helper: its own header
+// parameters read as their rigid skolems even where a declared nullary type shares one's name.
 func xaNtGcastTerm(args any, state any) any {
-	return xaGtypRawEval(xaNtCastType(args), nil, alVecRef(state, 3), nil)
+	st0 := alVecRef(state, 3)
+	tps := xaNtFnPlainTps(alVecRef(state, 0), st0)
+	return xaGtypRawEval(
+		xaNtCastType(args),
+		func() any { if (tps == nil) { return nil }; return xaGtypSkolemTmap(tps, nil) }(),
+		st0,
+		nil,
+	)
 }
 
 // True for the internal unique wrapper `(__xa_ntu RawNominal BaseBang)`.
@@ -1824,14 +2451,44 @@ func xaNtRwRef(n any, raw any, pfx any, stbl any) any {
 	aff := alAnd(pairp(rep), func() any { return nth(2, rep) })
 	if (alEqual(pfx, "!") && (aff == nil)) {
 		panic(alCat("Type error: !", alCat(n, alCat(" is not a unique type: newtype ", alCat(n, alCat(" erases to ", alCat(formatSexp(alHead(rep)), ", which has no unique form")))))))
-	} else if (alEqual(pfx, "&") && (aff == nil)) {
-		panic(alCat("Type error: &", alCat(n, alCat(" is not a borrow type: newtype ", alCat(n, alCat(" erases to ", alCat(formatSexp(alHead(rep)), ", which has no borrowed form")))))))
+	} else if alEqual(pfx, "&") {
+		amp := func() any { if pairp(rep) { return xaNtAmpBase(alHead(rep)) }; return nil }()
+		if (amp == nil) {
+			panic(alCat("Type error: &", alCat(n, alCat(" is not a borrow type: newtype ", alCat(n, alCat(" erases to ", alCat(formatSexp(alHead(rep)), ", which has no borrowed form")))))))
+		} else {
+			return []any{alSym("__xa_ntb"), raw, amp}
+		}
 	} else if (aff == nil) {
 		return raw
-	} else if alEqual(pfx, "&") {
-		return []any{alSym("__xa_ntb"), raw, xaNtAmpOf(alHead(rep))}
 	} else {
 		return []any{alSym("__xa_ntu"), raw, alHead(rep)}
+	}
+}
+
+// The `!` spelling of a plain container base (`f64-vec` -> `!f64-vec`, `(vec str)` -> `(!vec str)`), or nil for a
+// base that is not a symbol or a proper application headed by one.
+func xaNtBangOf(b any) any {
+	if (symbolp(b) && (!(b == nil))) {
+		return alSym(alCat("!", alStr(b)))
+	} else if (pairp(b) && alTruthy(xaProperListP(b)) && symbolp(alHead(b)) && (!(alHead(b) == nil))) {
+		return alCons(alSym(alCat("!", alStr(alHead(b)))), alTail(b))
+	} else {
+		return nil
+	}
+}
+
+// The `&` base of a borrowable erased base: the `&` spelling of an affine `!B`, or of a plain `B` whose `!B` is a
+// well-formed unique type (`vec`, `map`, `record`, `strbuf`, a packed vector); nil for a scalar or other base.
+func xaNtAmpBase(raw any) any {
+	if alTruthy(xaNtAffineRawP(raw)) {
+		return xaNtAmpOf(raw)
+	} else {
+		bang := xaNtBangOf(raw)
+		if ((!(bang == nil)) && alTruthy(xaBorValidBangP(bang))) {
+			return xaNtAmpOf(bang)
+		} else {
+			return nil
+		}
 	}
 }
 
@@ -2068,7 +2725,8 @@ func xaNtRwForms(forms any, stbl any) any {
 	}
 }
 
-// Newtype name when `hn` is the field accessor of an affine newtype in stypes `st`, else nil.
+// Newtype name when `hn` is the field accessor of a borrowable newtype (an affine base, or a plain base with a
+// borrowed form) in stypes `st`, else nil.
 func xaNtAffineAccName(hn any, ns any, st any) any {
 	if (ns == nil) {
 		return nil
@@ -2080,9 +2738,14 @@ func xaNtAffineAccName(hn any, ns any, st any) any {
 			pairp(rep),
 			func() any {
 				return alAnd(
-					nth(2, rep),
+					pairp(m),
 					func() any {
-						return (pairp(m) && alEqual(hn, alCat(n, alCat("-", nth(4, m)))))
+						return alAnd(
+							alEqual(hn, alCat(n, alCat("-", nth(4, m)))),
+							func() any {
+								return alOr(nth(2, rep), func() any { return (!(xaNtAmpBase(alHead(rep)) == nil)) })
+							},
+						)
 					},
 				)
 			},
@@ -2094,17 +2757,31 @@ func xaNtAffineAccName(hn any, ns any, st any) any {
 	}
 }
 
-// True when `a` is an affine newtype field accessor applied to one variable: in a borrow position (a read-only
-// builtin operand) it projects that variable in borrow mode instead of consuming it.
-func xaNtProjCallP(a any, st any) any {
+// True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand.
+func xaNtProjStepP(a any, st any) any {
 	return (pairp(a) &&
 		symbolp(alHead(a)) &&
 		(!(alHead(a) == nil)) &&
 		pairp(alTail(a)) &&
 		(alTail(alTail(a)) == nil) &&
-		symbolp(nth(1, a)) &&
-		(!(nth(1, a) == nil)) &&
 		(!(xaNtAffineAccName(alStr(alHead(a)), xaSbGetVal(" ?nt_names", st), st) == nil)))
+}
+
+// Variable projected by a chain of borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`), or nil.
+func xaNtProjRoot(a any, st any) any {
+	if (xaNtProjStepP(a, st) == nil) {
+		return nil
+	} else if (symbolp(nth(1, a)) && (!(nth(1, a) == nil))) {
+		return nth(1, a)
+	} else {
+		return xaNtProjRoot(nth(1, a), st)
+	}
+}
+
+// True when `a` is a chain of borrowable newtype field accessors over one variable: in a borrow position (a
+// read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
+func xaNtProjCallP(a any, st any) any {
+	return (!(xaNtProjRoot(a, st) == nil))
 }
 
 // Read-only builtin operands with borrow-projecting accessor calls replaced by the variable they project.
@@ -2114,7 +2791,7 @@ func xaNtUnprojArgs(args any, st any, acc any) any {
 	} else if (pairp(args) == nil) {
 		return xaRevPrepend(acc, args)
 	} else if alTruthy(xaNtProjCallP(alHead(args), st)) {
-		return xaNtUnprojArgs(alTail(args), st, alCons(nth(1, alHead(args)), acc))
+		return xaNtUnprojArgs(alTail(args), st, alCons(xaNtProjRoot(alHead(args), st), acc))
 	} else {
 		return xaNtUnprojArgs(alTail(args), st, alCons(alHead(args), acc))
 	}

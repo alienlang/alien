@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 7 fns, 0 structs | 7 effectful]
+% [Alien pure view (erlang) | 8 fns, 0 structs | 8 effectful]
 -module(alien_mod).
--export([xae_test_t18b/0, xae_test_t18b_eff_traits/0, xae_test_t18b_eff_errors/0, xae_test_t18b_dyn_rt/0, xae_test_t18b_dyn_diamond/0, xae_test_t18b_dyn_errors/0, xae_test_t18b_dyn_opacity/0]).
+-export([xae_test_t18b/0, xae_test_t18b_eff_traits/0, xae_test_t18b_eff_errors/0, xae_test_t18b_dyn_rt/0, xae_test_t18b_dyn_diamond/0, xae_test_t18b_dyn_errors/0, xae_test_t18b_pack_dyn_recv/0, xae_test_t18b_dyn_opacity/0]).
 
 %% Suite 20: Wave-T18 Pillar B reference-evaluator tests, split into focused groups below the function cap.
 % !caps: (!io !fs !net !exec !actors !jit !try)
@@ -15,7 +15,11 @@ xae_test_t18b() ->
                                 true ->
                                     case al_truthy(xae_test_t18b_dyn_errors()) of
                                         true ->
-                                            xae_test_t18b_dyn_opacity();
+                                            case al_truthy(xae_test_t18b_pack_dyn_recv()) of
+                                                true ->
+                                                    xae_test_t18b_dyn_opacity();
+                                                false -> nil
+                                            end;
                                         false -> nil
                                     end;
                                 false -> nil
@@ -298,95 +302,104 @@ xae_test_t18b_dyn_errors() ->
                                     )) of
                                         true ->
                                             case al_truthy(xae_assert_err_msg(
-                                                "t18b-dyn-unbound-assoc",
-                                                "(trait (Seq s) (:type Elem) (seq-head ((xs s)) -> (? Elem)))\n       (def f ((d (dyn Seq))) -> i64 0)",
-                                                "Type error: (dyn seq) must bind associated type elem used by method seq-head; write (dyn (seq (= (elem) T)))",
+                                                "t18b-dyn-o4-effect-super",
+                                                "(trait (Src s !e) (rd ((x s)) -> i64 !e))\n       (trait (Mid s) :super (Src s) (m1 ((x s)) -> i64))\n       (trait (Top s) :super (Mid s) (m2 ((x s)) -> i64))\n       (def f ((d (dyn Top))) -> i64 0)",
+                                                "Trait error: trait top is not object safe: supertrait src is not object safe",
                                                 xae_make_env()
                                             )) of
                                                 true ->
                                                     case al_truthy(xae_assert_err_msg(
-                                                        "t18b-dyn-ban-bang-dyn-eff",
-                                                        "(trait (Source s !e) (rk ((x s)) -> i64 !e))\n       (def f ((d (dyn (Source !dyn)))) -> i64 0)",
-                                                        "Type error: !dyn is not an effect argument of (dyn source)",
+                                                        "t18b-dyn-o4-transitive-super",
+                                                        "(trait (Bad s) (mk ((x s)) -> s))\n       (trait (Mid s) :super (Bad s) (m1 ((x s)) -> i64))\n       (trait (Top s) :super (Mid s) (m2 ((x s)) -> i64))\n       (def f ((d (dyn Top))) -> i64 0)",
+                                                        "Trait error: trait top is not object safe: supertrait bad is not object safe",
                                                         xae_make_env()
                                                     )) of
                                                         true ->
                                                             case al_truthy(xae_assert_err_msg(
-                                                                "t18b-pack-dyn-unannotated-operand",
-                                                                "(trait (Source s) (rk ((x s)) -> i64))\n       (def f (x) (pack-dyn Source x))\n       42",
-                                                                "Type error: pack-dyn needs a statically known receiver type for trait source; annotate the operand",
+                                                                "t18b-dyn-unbound-assoc",
+                                                                "(trait (Seq s) (:type Elem) (seq-head ((xs s)) -> (? Elem)))\n       (def f ((d (dyn Seq))) -> i64 0)",
+                                                                "Type error: (dyn seq) must bind associated type elem used by method seq-head; write (dyn (seq (= (elem) T)))",
                                                                 xae_make_env()
                                                             )) of
                                                                 true ->
                                                                     case al_truthy(xae_assert_err_msg(
-                                                                        "t18b-pack-dyn-covariant-mismatch-dead-def",
-                                                                        "(trait (Source s !e) (rk ((x s)) -> i64 !e))\n       (struct Disk (v i64))\n       (impl (Source Disk !fs) (def rk ((x Disk)) -> i64 !fs (Disk-v x)))\n       (def dead () -> (dyn (Source !pure)) (pack-dyn (Source !pure) (make-Disk 1)))\n       42",
-                                                                        "Type error: pack-dyn: impl source for disk has effects !fs incompatible with (dyn (source !pure)) (covariant effect parameter !e)",
+                                                                        "t18b-dyn-ban-bang-dyn-eff",
+                                                                        "(trait (Source s !e) (rk ((x s)) -> i64 !e))\n       (def f ((d (dyn (Source !dyn)))) -> i64 0)",
+                                                                        "Type error: !dyn is not an effect argument of (dyn source)",
                                                                         xae_make_env()
                                                                     )) of
                                                                         true ->
                                                                             case al_truthy(xae_assert_err_msg(
-                                                                                "t18b-pack-dyn-invariant-mismatch",
-                                                                                "(trait (Iter s !e) (each ((x s) (f (fn (i64) i64 !e))) -> i64 !e))\n       (struct Mem (v i64))\n       (impl (Iter Mem) (def each ((x Mem) (f (fn (i64) i64))) -> i64 (funcall f (Mem-v x))))\n       (def dead () -> (dyn (Iter !fs)) (pack-dyn (Iter !fs) (make-Mem 1)))\n       42",
-                                                                                "Type error: pack-dyn: impl iter for mem has effects !pure incompatible with (dyn (iter !fs)) (invariant effect parameter !e)",
+                                                                                "t18b-pack-dyn-covariant-mismatch-dead-def",
+                                                                                "(trait (Source s !e) (rk ((x s)) -> i64 !e))\n       (struct Disk (v i64))\n       (impl (Source Disk !fs) (def rk ((x Disk)) -> i64 !fs (Disk-v x)))\n       (def dead () -> (dyn (Source !pure)) (pack-dyn (Source !pure) (make-Disk 1)))\n       42",
+                                                                                "Type error: pack-dyn: impl source for disk has effects !fs incompatible with (dyn (source !pure)) (covariant effect parameter !e)",
                                                                                 xae_make_env()
                                                                             )) of
                                                                                 true ->
                                                                                     case al_truthy(xae_assert_err_msg(
-                                                                                        "t18b-pack-dyn-cached-eff-mismatch",
-                                                                                        "(trait (Source s !e) (rk ((x s)) -> i64 !e))\n       (struct Disk (v i64))\n       (struct (Cached s) (inner s))\n       (impl (Source Disk !fs) (def rk ((x Disk)) -> i64 !fs (Disk-v x)))\n       (impl (s !e :where (Source s !e)) (Source (Cached s) !e)\n         (def rk ((x (Cached s))) -> i64 !e (rk (Cached-inner x))))\n       (def dead () -> (dyn (Source !pure)) (pack-dyn (Source !pure) (make-Cached (make-Disk 1))))\n       42",
-                                                                                        "Type error: pack-dyn: impl source for (cached disk) has effects !fs incompatible with (dyn (source !pure)) (covariant effect parameter !e)",
+                                                                                        "t18b-pack-dyn-invariant-mismatch",
+                                                                                        "(trait (Iter s !e) (each ((x s) (f (fn (i64) i64 !e))) -> i64 !e))\n       (struct Mem (v i64))\n       (impl (Iter Mem) (def each ((x Mem) (f (fn (i64) i64))) -> i64 (funcall f (Mem-v x))))\n       (def dead () -> (dyn (Iter !fs)) (pack-dyn (Iter !fs) (make-Mem 1)))\n       42",
+                                                                                        "Type error: pack-dyn: impl iter for mem has effects !pure incompatible with (dyn (iter !fs)) (invariant effect parameter !e)",
                                                                                         xae_make_env()
                                                                                     )) of
                                                                                         true ->
                                                                                             case al_truthy(xae_assert_err_msg(
-                                                                                                "t18b-pack-dyn-assoc-mismatch",
-                                                                                                "(trait (Seq s) (:type Elem) (seq-head ((xs s)) -> (? Elem)))\n       (struct IntSeq (v i64))\n       (impl (Seq IntSeq) (:type Elem i64) (def seq-head ((xs IntSeq)) -> (? i64) (IntSeq-v xs)))\n       (def dead () -> (dyn (Seq (= (Elem) str))) (pack-dyn (Seq (= (Elem) str)) (make-IntSeq 1)))\n       42",
-                                                                                                "Type error: pack-dyn: impl seq for intseq binds elem to i64, but (dyn (seq (= (elem) str))) requires str",
+                                                                                                "t18b-pack-dyn-cached-eff-mismatch",
+                                                                                                "(trait (Source s !e) (rk ((x s)) -> i64 !e))\n       (struct Disk (v i64))\n       (struct (Cached s) (inner s))\n       (impl (Source Disk !fs) (def rk ((x Disk)) -> i64 !fs (Disk-v x)))\n       (impl (s !e :where (Source s !e)) (Source (Cached s) !e)\n         (def rk ((x (Cached s))) -> i64 !e (rk (Cached-inner x))))\n       (def dead () -> (dyn (Source !pure)) (pack-dyn (Source !pure) (make-Cached (make-Disk 1))))\n       42",
+                                                                                                "Type error: pack-dyn: impl source for (cached disk) has effects !fs incompatible with (dyn (source !pure)) (covariant effect parameter !e)",
                                                                                                 xae_make_env()
                                                                                             )) of
                                                                                                 true ->
                                                                                                     case al_truthy(xae_assert_err_msg(
-                                                                                                        "t18b-where-eff-caps-no-leak-rej",
-                                                                                                        "(trait (Store s !e) (store-get ((x s) (k str)) -> (? str) !e))\n       (struct Mem (m (map str str)))\n       (impl (Store Mem) (def store-get ((x Mem) (k str)) -> (? str) (get (Mem-m x) k)))\n       (def leak () -> i64 !io (progn (print \"LEAK\") 0))\n       (def (lookup a !e :where (Store a !e)) ((st a) (k str) g) -> str (!fs-ro !e)\n         (progn (funcall g) (let ((v (store-get st k))) (if v v \"\"))))\n       (def main () -> str (!io !fs-ro) (lookup (make-Mem (map \"k\" \"v\")) \"k\" leak))\n       (main)",
-                                                                                                        "print requires !io, which the running function does not declare",
+                                                                                                        "t18b-pack-dyn-assoc-mismatch",
+                                                                                                        "(trait (Seq s) (:type Elem) (seq-head ((xs s)) -> (? Elem)))\n       (struct IntSeq (v i64))\n       (impl (Seq IntSeq) (:type Elem i64) (def seq-head ((xs IntSeq)) -> (? i64) (IntSeq-v xs)))\n       (def dead () -> (dyn (Seq (= (Elem) str))) (pack-dyn (Seq (= (Elem) str)) (make-IntSeq 1)))\n       42",
+                                                                                                        "Type error: pack-dyn: impl seq for intseq binds elem to i64, but (dyn (seq (= (elem) str))) requires str",
                                                                                                         xae_make_env()
                                                                                                     )) of
                                                                                                         true ->
                                                                                                             case al_truthy(xae_assert_err_msg(
-                                                                                                                "t18b-dyn-forge-literal-rej",
-                                                                                                                "(trait (Source s) (rk ((x s)) -> i64))\n       (def dead () (vec '|__struct_ dyn:source| 1 2))\n       42",
-                                                                                                                "Type error: dyn values are built only by pack-dyn",
+                                                                                                                "t18b-where-eff-caps-no-leak-rej",
+                                                                                                                "(trait (Store s !e) (store-get ((x s) (k str)) -> (? str) !e))\n       (struct Mem (m (map str str)))\n       (impl (Store Mem) (def store-get ((x Mem) (k str)) -> (? str) (get (Mem-m x) k)))\n       (def leak () -> i64 !io (progn (print \"LEAK\") 0))\n       (def (lookup a !e :where (Store a !e)) ((st a) (k str) g) -> str (!fs-ro !e)\n         (progn (funcall g) (let ((v (store-get st k))) (if v v \"\"))))\n       (def main () -> str (!io !fs-ro) (lookup (make-Mem (map \"k\" \"v\")) \"k\" leak))\n       (main)",
+                                                                                                                "print requires !io, which the running function does not declare",
                                                                                                                 xae_make_env()
                                                                                                             )) of
                                                                                                                 true ->
                                                                                                                     case al_truthy(xae_assert_err_msg(
-                                                                                                                        "t18b-dyn-dual-contra-rej",
-                                                                                                                        "(trait (Dual s !e1 !e2) (rdual ((x s) (cb (fn (i64) i64 !e2))) -> i64 !e1))\n       (struct D1 (k i64))\n       (impl (Dual D1 !io !fs) (def rdual ((x D1) (cb (fn (i64) i64 !fs))) -> i64 !io (+ (D1-k x) (funcall cb 1))))\n       (def dead () -> (dyn (Dual !io (!fs !net))) (pack-dyn (Dual !io (!fs !net)) (make-D1 1)))\n       42",
-                                                                                                                        "Type error: pack-dyn: impl dual for d1 has effects !fs incompatible with (dyn (dual !io (!fs !net))) (contravariant effect parameter !e2)",
+                                                                                                                        "t18b-dyn-forge-literal-rej",
+                                                                                                                        "(trait (Source s) (rk ((x s)) -> i64))\n       (def dead () (vec '|__struct_ dyn:source| 1 2))\n       42",
+                                                                                                                        "Type error: dyn values are built only by pack-dyn",
                                                                                                                         xae_make_env()
                                                                                                                     )) of
                                                                                                                         true ->
                                                                                                                             case al_truthy(xae_assert_err_msg(
-                                                                                                                                "t18b-dyn-unsafe-in-struct",
-                                                                                                                                "(trait (Bad s) (mk ((x s)) -> s))\n       (struct Holder (d (dyn Bad)))\n       42",
-                                                                                                                                "Trait error: trait bad is not object safe: method mk mentions Self outside its receiver",
+                                                                                                                                "t18b-dyn-dual-contra-rej",
+                                                                                                                                "(trait (Dual s !e1 !e2) (rdual ((x s) (cb (fn (i64) i64 !e2))) -> i64 !e1))\n       (struct D1 (k i64))\n       (impl (Dual D1 !io !fs) (def rdual ((x D1) (cb (fn (i64) i64 !fs))) -> i64 !io (+ (D1-k x) (funcall cb 1))))\n       (def dead () -> (dyn (Dual !io (!fs !net))) (pack-dyn (Dual !io (!fs !net)) (make-D1 1)))\n       42",
+                                                                                                                                "Type error: pack-dyn: impl dual for d1 has effects !fs incompatible with (dyn (dual !io (!fs !net))) (contravariant effect parameter !e2)",
                                                                                                                                 xae_make_env()
                                                                                                                             )) of
                                                                                                                                 true ->
                                                                                                                                     case al_truthy(xae_assert_err_msg(
-                                                                                                                                        "t18b-dyn-generic-pack-eff-rej",
-                                                                                                                                        "(trait (Source s !e) (rk ((x s)) -> i64 !e))\n       (def (bad a :where (Source a !fs)) ((x a)) -> (dyn (Source !pure)) (pack-dyn (Source !pure) x))\n       42",
-                                                                                                                                        "Type error: pack-dyn: impl source for a has effects !fs incompatible with (dyn (source !pure)) (covariant effect parameter !e)",
+                                                                                                                                        "t18b-dyn-unsafe-in-struct",
+                                                                                                                                        "(trait (Bad s) (mk ((x s)) -> s))\n       (struct Holder (d (dyn Bad)))\n       42",
+                                                                                                                                        "Trait error: trait bad is not object safe: method mk mentions Self outside its receiver",
                                                                                                                                         xae_make_env()
                                                                                                                                     )) of
                                                                                                                                         true ->
-                                                                                                                                            xae_assert_err_msg(
-                                                                                                                                                "t18b-dyn-reserved-struct-name",
-                                                                                                                                                "(struct dyn (x i64))",
-                                                                                                                                                "Struct error: invalid type name dyn",
+                                                                                                                                            case al_truthy(xae_assert_err_msg(
+                                                                                                                                                "t18b-dyn-generic-pack-eff-rej",
+                                                                                                                                                "(trait (Source s !e) (rk ((x s)) -> i64 !e))\n       (def (bad a :where (Source a !fs)) ((x a)) -> (dyn (Source !pure)) (pack-dyn (Source !pure) x))\n       42",
+                                                                                                                                                "Type error: pack-dyn: impl source for a has effects !fs incompatible with (dyn (source !pure)) (covariant effect parameter !e)",
                                                                                                                                                 xae_make_env()
-                                                                                                                                            );
+                                                                                                                                            )) of
+                                                                                                                                                true ->
+                                                                                                                                                    xae_assert_err_msg(
+                                                                                                                                                        "t18b-dyn-reserved-struct-name",
+                                                                                                                                                        "(struct dyn (x i64))",
+                                                                                                                                                        "Struct error: invalid type name dyn",
+                                                                                                                                                        xae_make_env()
+                                                                                                                                                    );
+                                                                                                                                                false -> nil
+                                                                                                                                            end;
                                                                                                                                         false -> nil
                                                                                                                                     end;
                                                                                                                                 false -> nil
@@ -415,6 +428,44 @@ xae_test_t18b_dyn_errors() ->
                                     end;
                                 false -> nil
                             end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Suite 20 part 5b: pack-dyn receiver inference: the operand shapes the compiler's `xa-tr-builtin-ty` and
+%% `xa-tr-quote-ty` type, and the ones both engines refuse.
+% !caps: (!io !fs !net !exec !actors !jit !try)
+xae_test_t18b_pack_dyn_recv() ->
+    case al_truthy(xae_assert_err_msg(
+        "t18b-pack-dyn-unannotated-operand",
+        "(trait (Source s) (rk ((x s)) -> i64))\n       (def f (x) (pack-dyn Source x))\n       42",
+        "Type error: pack-dyn needs a statically known receiver type for trait source; annotate the operand",
+        xae_make_env()
+    )) of
+        true ->
+            case al_truthy(xae_assert_run(
+                "t18b-pack-dyn-builtin-operand-receivers",
+                "(trait (Get a) (get-v ((x a)) -> str))\n       (impl (Get i64) (def get-v ((x i64)) -> str (cat \"i\" (str x))))\n       (impl (Get bool) (def get-v ((x bool)) -> str (if x \"T\" \"F\")))\n       (impl (Get str) (def get-v ((x str)) -> str (cat \"s\" x)))\n       (impl (Get f64) (def get-v ((x f64)) -> str \"f\"))\n       (impl ((a Get)) (Get (list a)) (def get-v ((x (list a))) -> str (cat \"L\" (str (len x)))))\n       (def use ((d (dyn Get))) -> str (get-v d))\n       (defmacro pk1 (e) `(pack-dyn Get (+ ,e 1)))\n       (def f ((n i64) (g f64)) -> (list str)\n         (list (use (pk1 n)) (use (pack-dyn Get (< n 2))) (use (pack-dyn Get (format-sexp n)))\n               (use (pack-dyn Get (- g 1.0))) (use (pack-dyn Get 2.5)) (use (pack-dyn Get (list n n)))\n               (use (pack-dyn Get '7)) (use (pack-dyn Get (fx/ n 2))) (use (pack-dyn Get 't))))\n       (f 5 3.0)",
+                ["i6", "F", "s5", "f", "f", "L2", "i7", "i2", "T"],
+                xae_make_env()
+            )) of
+                true ->
+                    case al_truthy(xae_assert_err_msg(
+                        "t18b-pack-dyn-mixed-arith-operand",
+                        "(trait (Get a) (get-v ((x a)) -> i64))\n       (impl (Get i64) (def get-v ((x i64)) -> i64 x))\n       (def f ((n i64) (g f64)) (pack-dyn Get (+ n g)))\n       42",
+                        "Type error: pack-dyn needs a statically known receiver type for trait get; annotate the operand",
+                        xae_make_env()
+                    )) of
+                        true ->
+                            xae_assert_err_msg(
+                                "t18b-pack-dyn-quoted-t-is-bool",
+                                "(trait (Get a) (get-v ((x a)) -> str))\n       (impl (Get sym) (def get-v ((x sym)) -> str \"SYM\"))\n       (def f () (pack-dyn Get 't))\n       42",
+                                "Type error: type bool does not implement trait get",
+                                xae_make_env()
+                            );
                         false -> nil
                     end;
                 false -> nil

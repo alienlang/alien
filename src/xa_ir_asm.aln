@@ -73,6 +73,11 @@
 ;; Abort compilation with an explicit diagnostic when an unknown x86-64 IR mnemonic is encountered.
 (def xa-op-id-bad ((op str)) -> i64 (error (cat "Unknown IR opcode: " op)))
 
+;; Fail closed on an x86-64 MIR opcode that no sizer, encoder or GAS printer arm names (an unassigned id from 227 up, a
+;; negative id): their catch-all arms used to size it as 3 bytes, encode it as the 0xF7 unary `idiv` and print `imul`.
+(def xa-x64-mir-unknown-err (op)
+  (error (cat "Unknown x86-64 MIR opcode: " (str op))))
+
 ;; Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
 (def xa-op-id-a ((op str)) -> i64
   (cond
@@ -104,6 +109,7 @@
     ((equal op "cvttsd2si-rx") 93)
     ((equal op "cvtss2sd-xx") 116)
     ((equal op "cvtsd2ss-xx") 117)
+    ((equal op "cmpps-xxi") 223)
     (t (xa-op-id-bad op))))
 
 ;; Map the primary 'm'-prefixed x86-64 IR mov/movzx mnemonics to dense integer opcode IDs.
@@ -193,6 +199,12 @@
     ((equal op "pshufb-xx") 156)
     ((equal op "palignr-xxi") 157)
     ((equal op "pxor-xx") 168)
+    ((equal op "pmaddwd-xx") 217)
+    ((equal op "punpcklbw-xx") 218)
+    ((equal op "punpckhbw-xx") 219)
+    ((equal op "psraw-xi") 220)
+    ((equal op "packssdw-xx") 222)
+    ((equal op "pandn-xx") 224)
     (t (xa-op-id-bad op))))
 
 ;; Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc/SHA-NI) to opcode IDs.
@@ -217,6 +229,11 @@
     ((equal op "sha256rnds2-xx") 158)
     ((equal op "sha256msg1-xx") 159)
     ((equal op "sha256msg2-xx") 160)
+    ((equal op "sha1rnds4-xxi") 239)
+    ((equal op "sha1nexte-xx") 240)
+    ((equal op "sha1msg1-xx") 241)
+    ((equal op "sha1msg2-xx") 242)
+    ((equal op "shufps-xxi") 221)
     (t (xa-op-id-bad op))))
 
 ;; Map primary AVX/AVX2/FMA 'v'-prefixed f64 and vzeroupper IR mnemonics to opcode IDs.
@@ -232,6 +249,13 @@
     ((equal op "vbroadcastsd-ym") 111)
     ((equal op "vextractf128-xyi") 112)
     ((equal op "vpxor-yyy") 113)
+    ((equal op "vsubpd-yyy") 212)
+    ((equal op "vdivpd-yyy") 213)
+    ((equal op "vsqrtpd-yy") 214)
+    ((equal op "vfnmadd231sd-xxx") 215)
+    ((equal op "vfnmadd231ss-xxx") 216)
+    ((equal op "vcvtph2ps-xx") 225)
+    ((equal op "vcvtps2ph-xxi") 226)
     (t (xa-op-id-v2 op))))
 
 ;; Map secondary AVX/AVX2/FMA 'v'-prefixed f32 and packed-integer IR mnemonics to opcode IDs.
@@ -283,16 +307,21 @@
        (100
          (cond
            ((equal op "div-r") 65)
+           ((equal op "div-r32") 238)
            ((equal op "divsd-xx") 89)
            ((equal op "divpd-xx") 208)
            (t (xa-op-id-bad op))))
        (102 (if (equal op "fence") 186 (xa-op-id-bad op)))
+       (104 (if (equal op "hlt") 237 (xa-op-id-bad op)))
        (105
          (cond
            ((equal op "imul-rr") 37)
            ((equal op "imul-r") 64)
            ((equal op "idiv-r") 66)
            ((equal op "imul-rri") 77)
+           ((equal op "in-al-dx") 227)
+           ((equal op "in-ax-dx") 228)
+           ((equal op "in-eax-dx") 229)
            (t (xa-op-id-bad op))))
        (106
          (cond
@@ -322,6 +351,9 @@
          (cond
            ((equal op "or-rr") 25)
            ((equal op "or-ri") 32)
+           ((equal op "out-dx-al") 230)
+           ((equal op "out-dx-ax") 231)
+           ((equal op "out-dx-eax") 232)
            (t (xa-op-id-bad op))))
        (112 (xa-op-id-p op))
        (113
@@ -338,6 +370,9 @@
            ((equal op "ror-ri32") 137)
            ((equal op "ror-ri64") 183)
            ((equal op "rdgsbase") 177)
+           ((equal op "rdmsr") 233)
+           ((equal op "rdrand-r") 235)
+           ((equal op "rdseed-r") 236)
            (t (xa-op-id-bad op))))
        (115 (xa-op-id-s op))
        (116
@@ -352,7 +387,11 @@
            ((equal op "unpckhpd-xx") 102)
            (t (xa-op-id-bad op))))
        (118 (xa-op-id-v op))
-       (119 (if (equal op "wrgsbase") 178 (xa-op-id-bad op)))
+       (119
+         (cond
+           ((equal op "wrgsbase") 178)
+           ((equal op "wrmsr") 234)
+           (t (xa-op-id-bad op))))
        (120
          (cond
            ((equal op "xor-rr") 27)
@@ -1411,7 +1450,7 @@
         105 106 107 108 109 110 111 112 113 114 115 116 117 118 119
         121 122 123 124 125 126 127 128 129 130 131 133 134 161 162
         164 165 166 167 168 169 170 171 172 173 174 175 176 178 179 180 181 184 185 192 193 194 195 196 197
-        198 199 200 201 202 203 204 205 206 208 209)
+        198 199 200 201 202 203 204 205 206 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226)
        nil)
       ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 187
         56 57 58 61 62 67 69 70 77 78 189 80 84 93 120 132 135 137 183 138 207 139 141 143 148 163 177)
@@ -1441,7 +1480,7 @@
         ((xa-peep-eflags-safe-next-p ins) t)
         (t
          (case op
-           ((1 2 3 4 14 15 16 17 18 19 34 35 36 38 39 40 41 42 43 44 187 45 188 196 197 56 70 71 135 136 142 150)
+           ((1 2 3 4 14 15 16 17 18 19 34 35 36 38 39 40 41 42 43 44 187 45 188 196 197 210 211 56 70 71 135 136 142 150)
             (xa-peep-eflags-dead-p (cdr xs) (fx- depth 1)))
            (else nil)))))))
 
@@ -1906,28 +1945,31 @@
        (list (nth 1 ins) (nth 2 ins) (case op (39 1) (144 2) ((136 115) 4) (96 8) ((98 151) 16) (else 32)) 2))
       ((72 73 74) (list (nth 1 ins) (nth 2 ins) 8 3))
       (14 (list (nth 2 ins) (nth 3 ins) 0 4))
-      ((40 42 44 187 196 197 120 148) (list (nth 2 ins) nil nil 5))
-      ((41 43 45 188 190) (list (nth 1 ins) nil nil 5))
+      ((40 42 44 187 196 197 210 120 148) (list (nth 2 ins) nil nil 5))
+      ((41 43 45 188 190 211) (list (nth 1 ins) nil nil 5))
       (else nil))))
 
 ;; Register operand positions (excluding memory bases) of a known IR opcode, or 'unk for an opcode the pass does not model.
 (def xa-gcd-regpos (op)
   (case op
-    ((0 5 6 7 8 9 20 21 46 47 48 49 50 51 191 52 53 54 55 68 75 103 104 105 142 150 186) nil)
+    ((0 5 6 7 8 9 20 21 46 47 48 49 50 51 191 52 53 54 55 68 75 103 104 105 142 150 186
+      227 228 229 230 231 232 233 234 237) nil)
     ((1 22 23 24 25 26 27 28 29 30 37 56 69 77 78 189 139 163) '(1 2))
-    ((4 10 11 12 13 31 32 33 34 35 36 15 16 18 19 57 58 59 60 61 62 63 64 65 66 67 70 80 84 93 132 137 183 138 207 141 177 178)
+    ((4 10 11 12 13 31 32 33 34 35 36 15 16 18 19 57 58 59 60 61 62 63 64 65 66 238 67 70 80 84 93 132 137 183 138 207 141 177 178 235 236)
      '(1))
     ((2 14 38 135 143) '(1))
     ((3 39 136 144 72 73 74) '(3))
     ((17 71 79 92 140) '(2))
     ((40 42 44 187 120 148) '(1 3))
-    ((196 197) '(3))
+    ((196 197 210) '(3))
+    (211 '(2))
     ((41 43 45 188 190) '(2 3))
     ((76 145) '(2 3))
     ((81 82 83 85 86 87 88 89 90 91 94 95 96 97 98 99 100 101 102 106 107 108 109 110 111 112 113 114 115 116 117 118
       119 121 122 123 124 125 126 127 128 129 130 131 133 134 151 152 153 154 155 156 157 158 159 160 161 162
       164 165 166 167 168 169 170 171 172 173 174 175 176 179 180 181 184 185 192 193 194 195
-      198 199 200 201 202 203 204 205 206 208 209)
+      198 199 200 201 202 203 204 205 206 208 209 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226
+      239 240 241 242)
      nil)
     (else 'unk)))
 
@@ -2131,7 +2173,7 @@
     (let* ((ins (car xs))
            (op (car ins)))
       (case op
-        ((10 11 12 13 31 32 33 34 35 36 4 61 62 63 64 65 66 57 58 67 18 20 70 137 183 138 207)
+        ((10 11 12 13 31 32 33 34 35 36 4 61 62 63 64 65 66 238 57 58 67 18 20 70 137 183 138 207)
          (if (or (eq (car (cdr ins)) 5) (not (null (vec-ref st 5))))
            (xa-gcd-fwd-gen xs i gen kill evs st)
            (xa-gcd-fwd (cdr xs) (fx+ i 1) gen kill evs st)))
@@ -2528,7 +2570,9 @@
     (67 (xa-cat3 "  sar " (xa-reg-name (nth 1 ins)) ", cl\n"))
     (68 "  rdtsc\n")
     (69 (xa-cat5 "  popcnt " (xa-reg-name (nth 1 ins)) ", " (xa-reg-name (nth 2 ins)) "\n"))
-    (else (xa-gas-alu-line (cat "  " (xa-gas-alu-op op)) (xa-reg-name (nth 1 ins)) (xa-reg-name (nth 2 ins))))))
+    ((22 23 24 25 26 27 28 29 30 37)
+     (xa-gas-alu-line (cat "  " (xa-gas-alu-op op)) (xa-reg-name (nth 1 ins)) (xa-reg-name (nth 2 ins))))
+    (else (xa-x64-mir-unknown-err op))))
 
 ;; Renders GAS lines for mid opcodes (shifts, calls, 32-bit ops and SSE2 scalar ops).
 (def- xa-gas-inst-mid (op ins)
@@ -2573,7 +2617,7 @@
     (107 (xa-gas-mr "  vmovupd ymmword ptr " (nth 1 ins) (nth 2 ins) (xa-ymm-name (nth 3 ins))))
     (108 (xa-gas-yyy "  vaddpd " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
     (109 (xa-gas-yyy "  vmulpd " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
-    (110 (xa-gas-yyy "  vfmadd231pd " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
+    (110 (xa-gas-packed-fma "  vfmadd231pd " ins))
     (111 (xa-gas-ym "  vbroadcastsd " "qword ptr " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
     (112 (xa-cat5 "  vextractf128 " (xa-xmm-name (nth 1 ins)) ", " (xa-ymm-name (nth 2 ins)) (xa-cat3 ", " (str (nth 3 ins)) "\n")))
     (113 (xa-gas-yyy "  vpxor " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
@@ -2583,7 +2627,7 @@
     (117 (xa-gas-xx "  cvtsd2ss " (nth 1 ins) (nth 2 ins)))
     (118 (xa-gas-xx "  addss " (nth 1 ins) (nth 2 ins)))
     (119 (xa-gas-xx "  mulss " (nth 1 ins) (nth 2 ins)))
-    (else (xa-gas-alu-line (cat "  " (xa-gas-alu-op op)) (xa-reg-name (nth 1 ins)) (xa-reg-name (nth 2 ins))))))
+    (else (xa-x64-mir-unknown-err op))))
 
 ;; Renders GAS lines for high opcodes (AVX, packed, SHA-NI, GS-base and setcc ops).
 (def- xa-gas-inst-high (op ins)
@@ -2596,6 +2640,19 @@
     (188 (xa-gas-xr-disp "  mov qword ptr " (nth 1 ins) (nth 2 ins) 1 (xa-idx-disp ins) (xa-reg-name (nth 3 ins))))
     (196 (xa-gas-xidx "  movsd " "qword ptr " ins))
     (197 (xa-gas-xidx "  movss " "dword ptr " ins))
+    ((210 211) (xa-gas-vsib ins))
+    ((215 216 217 218 219 220 221 222 223 224 225 226) (xa-gas-fpx op ins))
+    (227 "  in al, dx\n")
+    (228 "  in ax, dx\n")
+    (229 "  in eax, dx\n")
+    (230 "  out dx, al\n")
+    (231 "  out dx, ax\n")
+    (232 "  out dx, eax\n")
+    (233 "  rdmsr\n")
+    (234 "  wrmsr\n")
+    (235 (xa-cat3 "  rdrand " (xa-reg-name (nth 1 ins)) "\n"))
+    (236 (xa-cat3 "  rdseed " (xa-reg-name (nth 1 ins)) "\n"))
+    (237 "  hlt\n")
     (191 (if (pairp (cdr ins)) (cat "  .skip " (str (nth 1 ins)) ", 0x90\n") "  .p2align 5\n"))
     (189 (xa-cat5 "  tzcnt " (xa-reg-name (nth 1 ins)) ", " (xa-reg-name (nth 2 ins)) "\n"))
     (190 (xa-gas-xr-disp (cat "  " (xa-gas-alu-op (nth 5 ins)) " qword ptr ") (nth 1 ins) (nth 2 ins) 1 (nth 4 ins)
@@ -2609,7 +2666,7 @@
     (122 (xa-gas-mr "  vmovups ymmword ptr " (nth 1 ins) (nth 2 ins) (xa-ymm-name (nth 3 ins))))
     (123 (xa-gas-yyy "  vaddps " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
     (124 (xa-gas-yyy "  vmulps " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
-    (125 (xa-gas-yyy "  vfmadd231ps " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
+    (125 (xa-gas-packed-fma "  vfmadd231ps " ins))
     (126 (xa-gas-ym "  vbroadcastss " "dword ptr " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
     (127 (xa-gas-ym "  vmovdqu " "ymmword ptr " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
     (128 (xa-gas-mr "  vmovdqu ymmword ptr " (nth 1 ins) (nth 2 ins) (xa-ymm-name (nth 3 ins))))
@@ -2637,6 +2694,10 @@
     (158 (xa-cat5 "  sha256rnds2 " (xa-xmm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) ", xmm0\n"))
     (159 (xa-gas-xx "  sha256msg1 " (nth 1 ins) (nth 2 ins)))
     (160 (xa-gas-xx "  sha256msg2 " (nth 1 ins) (nth 2 ins)))
+    (239 (xa-cat5 "  sha1rnds4 " (xa-xmm-name (nth 1 ins)) ", " (xa-xmm-name (nth 2 ins)) (xa-cat3 ", " (str (nth 3 ins)) "\n")))
+    (240 (xa-gas-xx "  sha1nexte " (nth 1 ins) (nth 2 ins)))
+    (241 (xa-gas-xx "  sha1msg1 " (nth 1 ins) (nth 2 ins)))
+    (242 (xa-gas-xx "  sha1msg2 " (nth 1 ins) (nth 2 ins)))
     (161 (xa-gas-xxx "  vfmadd231sd " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
     (162 (xa-gas-xxx "  vfmadd231ss " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
     (163 (xa-cat5 "  xor " (xa-reg32-name (nth 1 ins)) ", " (xa-reg32-name (nth 2 ins)) "\n"))
@@ -2674,9 +2735,14 @@
     (206 (xa-gas-xx "  punpckldq " (nth 1 ins) (nth 2 ins)))
     (208 (xa-gas-xx "  divpd " (nth 1 ins) (nth 2 ins)))
     (209 (xa-gas-xx "  sqrtpd " (nth 1 ins) (nth 2 ins)))
+    (212 (xa-gas-yyy "  vsubpd " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
+    (213 (xa-gas-yyy "  vdivpd " (nth 1 ins) (nth 2 ins) (nth 3 ins)))
+    (214 (xa-cat5 "  vsqrtpd " (xa-ymm-name (nth 1 ins)) ", " (xa-ymm-name (nth 2 ins)) "\n"))
+    (238 (xa-cat3 "  div " (xa-reg32-name (nth 1 ins)) "\n"))
     (186 (case (nth 1 ins) (0 "  lfence\n") (1 "  sfence\n") (2 "  mfence\n")
            (else (error (cat "xa-gas-inst: invalid fence kind: " (str (nth 1 ins)))))))
-    (else (xa-gas-alu-line (cat "  " (xa-gas-alu-op op)) (xa-reg-name (nth 1 ins)) (xa-reg-name (nth 2 ins))))))
+    (182 (error "xa-gas-inst: op 182 is the Win64 page-probe pseudo-op, valid only in a Win64 object"))
+    (else (xa-x64-mir-unknown-err op))))
 
 ;; Render one normalized x86-64 IR instruction as an Intel-syntax GAS assembly line.
 (def xa-gas-inst (ins)
@@ -2712,6 +2778,19 @@
 (def xa-gas-xidx (pfx ptr ins)
   (let ((m (xa-gas-idxmem-disp (nth 2 ins) (nth 3 ins) (fxshl 1 (nth 5 ins)) (nth 4 ins))))
     (xa-cat5 pfx (xa-xmm-name (nth 1 ins)) (cat ", " ptr) m "\n")))
+
+;; Render a SIB vector move, load `(210 x base idx disp sc kind)` or store `(211 base idx x disp sc kind)`, as
+;; movupd / movdqu (xmmword, kinds 0 / 1) or vmovupd / vmovdqu (ymmword, kinds 2 / 3).
+(def xa-gas-vsib (ins)
+  (let* ((st-p (fx= (car ins) 211))
+         (k (nth 6 ins))
+         (r (if st-p (nth 3 ins) (nth 1 ins)))
+         (rn (if (fx>= k 2) (xa-ymm-name r) (xa-xmm-name r)))
+         (m (cat (if (fx>= k 2) "ymmword ptr " "xmmword ptr ")
+                 (xa-gas-idxmem-disp (if st-p (nth 1 ins) (nth 2 ins)) (if st-p (nth 2 ins) (nth 3 ins))
+                   (fxshl 1 (nth 5 ins)) (nth 4 ins))))
+         (mn (case k (0 "  movupd ") (1 "  movdqu ") (2 "  vmovupd ") (else "  vmovdqu "))))
+    (if st-p (xa-cat5 mn m ", " rn "\n") (xa-cat5 mn rn ", " m "\n"))))
 
 ;; Render an indexed SIB register-to-memory store with optional displacement in GAS.
 (def xa-gas-xr-disp (pfx base idx sc disp rname)
@@ -2751,6 +2830,26 @@
 ;; Render a scalar three-operand VEX instruction with XMM operands in Intel syntax.
 (def xa-gas-xxx (pfx dst src1 src2)
   (xa-cat5 pfx (xa-xmm-name dst) ", " (xa-xmm-name src1) (xa-cat3 ", " (xa-xmm-name src2) "\n")))
+
+;; Packed FMA defaults to YMM for legacy runtime kernels; an explicit zero selects XMM.
+(def- xa-gas-packed-fma (pfx ins)
+  (let ((d (nth 1 ins)) (a (nth 2 ins)) (b (nth 3 ins)))
+    (if (equal (nth 4 ins) 0) (xa-gas-xxx pfx d a b) (xa-gas-yyy pfx d a b))))
+
+;; Render the SIMD forms used by signed dot, scalar negated FMA and F16C conversion.
+(def xa-gas-fpx (op ins)
+  (let* ((d (nth 1 ins)) (s (nth 2 ins)) (u (nth 3 ins))
+         (pfx (nth (fx- op 215) '("  vfnmadd231sd " "  vfnmadd231ss " "  pmaddwd " "  punpcklbw "
+                                  "  punpckhbw " "  psraw " "  shufps " "  packssdw " "  cmpps "
+                                  "  pandn " "  vcvtph2ps " "  vcvtps2ph "))))
+    (case op
+      ((215 216) (xa-gas-xxx pfx d s u))
+      (220 (xa-cat5 pfx (xa-xmm-name d) ", " (str s) "\n"))
+      ((221 223 226)
+       (if (and (fx= op 226) (not (equal u 0)))
+         (error "vcvtps2ph requires the RNE immediate 0")
+         (cat pfx (xa-xmm-name d) ", " (xa-xmm-name s) ", " (str u) "\n")))
+      (else (xa-gas-xx pfx d s)))))
 
 ;; Format a generic two-operand Intel-syntax GAS ALU instruction line.
 (def xa-gas-alu-line ((pfx str) (lhs str) (rhs str)) -> str

@@ -3965,10 +3965,13 @@ static RtSymMode rt_sym_gemm_mode(void) {
     return RT_SYM_MODE_OFF;
 }
 
-/* ALIEN_ML_LT_NO_STALL_CACHE=1 enables the bucketed cuBLASLt algorithm reuse. */
-static bool rt_sym_gemm_no_stall_cache(void) {
+/* ALIEN_ML_LT_NO_STALL_CACHE=1 enables the bucketed cuBLASLt algorithm reuse (cached per RtState). */
+static bool rt_sym_gemm_no_stall_cache(RtState *st) {
+    if (st && st->lt_no_stall_cache_state != 0) return st->lt_no_stall_cache_state == 2u;
     const char *e = getenv("ALIEN_ML_LT_NO_STALL_CACHE");
-    return e && strcmp(e, "1") == 0;
+    bool on = (e && strcmp(e, "1") == 0);
+    if (st) st->lt_no_stall_cache_state = on ? 2u : 1u;
+    return on;
 }
 
 static uint64_t rt_sym_now_ns(void) {

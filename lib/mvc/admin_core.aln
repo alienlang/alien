@@ -1,0 +1,731 @@
+;;; lib/mvc/admin_core.aln -- AlienMVC pure admin console core: registry, projection, write planning and cursors
+;;; 100% pure (--caps none --strict-types, wasm32). Validates the defadmin registry against defschema metadata
+;;; (secret, pk and tenant columns never editable, mutations only on sequence-pk tables, search only on ordered
+;;; indexes of :global tables), projects rows to non-secret allowlisted cells, filters submitted fields strictly to
+;;; the :edit allowlist, renders fixed public error texts and names-only diff summaries, plans the conditional write
+;;; in the fixed 403, 404, 405, 428, 400, 412, no-op, batch order, and computes tenant-first keyset reads.
+
+(module mvc.admin_core
+  (export
+    TenantScope TenantOnly TenantGlobal TenantNone
+    AdminTableSpec make-admintablespec admintablespec-p admintablespec-name admintablespec-table-id
+    admintablespec-list-cols admintablespec-search-cols admintablespec-edit-cols admintablespec-tenant-col
+    admintablespec-global admintablespec-pk-auto admintablespec-fields admintablespec-secrets admintablespec-uniques
+    AdminTable admintable-p admintable-spec admintable-schema admintable-ver-idx admintable-tenant-idx
+    admintable-tenant-index admintable-list-proj admintable-show-proj admintable-edit-proj admintable-search
+    admintable-mutable admintable-name admintable-table-id
+    AdminRegistry adminregistry-p adminregistry-role adminregistry-audit-tid adminregistry-tables
+    adminregistry-ep-tid adminregistry-ep-epoch-idx adminregistry-ep-role-idx
+    AdminAuditEntry make-adminauditentry adminauditentry-p adminauditentry-id adminauditentry-actor-uid
+    adminauditentry-scope-kind adminauditentry-tenant-id adminauditentry-action adminauditentry-table-id
+    adminauditentry-target-pk adminauditentry-at-unix adminauditentry-summary
+    AdminPin make-adminpin adminpin-p adminpin-table-id adminpin-pk adminpin-expected-ver adminpin-owner-col-idx
+    adminpin-owner-val
+    AdminOp AdmAssert AdmPut AdmDel
+    AdminWritePlan adminwriteplan-p adminwriteplan-pre adminwriteplan-pins adminwriteplan-ops adminwriteplan-new-tag
+    adminwriteplan-summary adminwriteplan-audit
+    AdminActor make-adminactor adminactor-uid adminactor-role adminactor-epoch adminactor-verified
+    AdminStepUp StepUpNone StepUpRefused StepUpPins
+    AdminEdit AdminEditRow AdminEditErrors AdminEditBad
+    AdminMutReq make-adminmutreq adminmutreq-kind adminmutreq-pk adminmutreq-row adminmutreq-body
+    AdminPlanOut AdminStop AdminInvalid AdminNoop AdminWrite AdminCheck AdminCheckStop AdminCheckGo
+    AdminRead ReadPkAfter ReadIdxFirst ReadIdxAfter
+    AdminPage adminpage-rows adminpage-count adminpage-bytes adminpage-last-pk adminpage-scan-pk adminpage-cut adminpage-done
+    ADMIN-PAGE-MAX ADMIN-PAGE-DEFAULT ADMIN-PAGE-MAX-BYTES ADMIN-SUBPAGE-ROWS ADMIN-CELL-MAX-BYTES
+    ADMIN-UNIQUE-PREFIX admin-status-text
+    admin-registry-validate admin-schema-mismatch admin-table-find admin-epoch-cols
+    admin-gate admin-scope-ok-p admin-scope-valid-p admin-cell-text admin-project-row admin-project-full admin-framework-field-p
+    admin-filter-params admin-error-text admin-errors-fixed admin-changed-cols admin-summary admin-row-tag
+    admin-row-ver admin-row-tenant admin-in-scope-p admin-if-match admin-plan-check admin-plan-finish admin-plan-write admin-repo-err-status
+    admin-plan-add-pre
+    admin-page-limit admin-parse-cursor admin-list-read admin-search-read admin-audit-read admin-read-limit
+    admin-page-empty admin-page-step admin-page-more-p admin-page-next
+    admin-audit-schema admin-audit-index-name admin-audit-row admin-audit-decode admin-audit-cells mvc__admin-edit)
+
+  (import result :as res)
+  (import mvc.core :as core)
+  (import mvc.changeset :as chg)
+  (import db.types :as dbt)
+  (import web.http_cond :as hc)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Types and limits
+  ;; ---------------------------------------------------------------------------
+
+  ;; Operator scope of one request: one tenant (id >= 1), every tenant, or none (403). No sentinel values.
+  (data TenantScope (TenantOnly (id i64)) (TenantGlobal) (TenantNone))
+
+  ;; Static defadmin declaration of one table plus its defschema metadata (tenant-col "" on :global tables).
+  (struct AdminTableSpec
+    (name str) (table-id i64) (list-cols (list str)) (search-cols (list str)) (edit-cols (list str))
+    (tenant-col str) (global bool) (pk-auto bool)
+    (fields (list core/ApiFieldMeta)) (secrets (list str)) (uniques (list str)))
+
+  ;; A validated table: resolved column indices, the allowlisted projections and the search indexes.
+  (struct AdminTable
+    (spec AdminTableSpec) (schema dbt/TableSchema) (ver-idx i64) (tenant-idx i64) (tenant-index str)
+    (list-proj (list (pair str i64))) (show-proj (list (pair str i64))) (edit-proj (list (pair str i64)))
+    (search (list (pair str str))) (mutable bool))
+
+  ;; Validated registry: required role, audit table, tables and the framework user-epoch table columns.
+  (struct AdminRegistry (role sym) (audit-tid i64) (tables (list AdminTable)) (ep-tid i64) (ep-epoch-idx i64)
+    (ep-role-idx i64))
+
+  ;; One append-only audit record; summary holds changed column names only (or "delete"), never values.
+  (struct AdminAuditEntry (id i64) (actor-uid i64) (scope-kind str) (tenant-id i64) (action str) (table-id i64)
+    (target-pk i64) (at-unix i64) (summary str))
+
+  ;; Repository precondition in pure form (mapped one-to-one onto mvc.model RowPrecondition by mvc.admin).
+  (struct AdminPin (table-id i64) (pk i64) (expected-ver i64) (owner-col-idx i64) (owner-val dbt/DbVal))
+
+  ;; Planned write op in batch order: Writer expiry assertions, the change, then the audit append.
+  (data AdminOp
+    (AdmAssert (table-id i64) (pk i64) (col-idx i64))
+    (AdmPut (table-id i64) (row dbt/DbRow) (alloc i64))
+    (AdmDel (table-id i64) (pk i64)))
+
+  ;; The atomic batch: operator and step-up preconditions (pre), the target row pins and the ordered ops.
+  (struct AdminWritePlan (pre (list AdminPin)) (pins (list AdminPin)) (ops (list AdminOp)) (new-tag str)
+    (summary str) (audit AdminAuditEntry))
+
+  ;; The verified requester (uid 0 when anonymous); verified means an epoch-checked session.
+  (struct AdminActor (uid i64) (role sym) (epoch i64) (verified bool))
+
+  ;; Step-up outcome: not configured, refused (403), or the evidence pins and Writer expiry assertions.
+  (data AdminStepUp (StepUpNone) (StepUpRefused) (StepUpPins (pre (list AdminPin)) (asserts (list AdminOp))))
+
+  ;; Outcome of the typed :edit-only changeset: the candidate row, its validation errors, or a decode failure.
+  (data AdminEdit (AdminEditRow (row dbt/DbRow)) (AdminEditErrors (errs (list core/FieldErr))) (AdminEditBad (why str)))
+
+  ;; One mutation request: kind 'update or 'delete, target pk, the authoritative row read, If-Match lines, body.
+  (struct AdminMutReq (kind sym) (pk i64) (row (? dbt/DbRow)) (if-hdr (list str)) (body core/RawParams) (now-unix i64))
+
+  ;; Pre-validation planner outcome: a fixed status, or the authoritative row and the :edit-filtered fields.
+  (data AdminCheck (AdminCheckStop (status i64) (text str)) (AdminCheckGo (row dbt/DbRow) (fields core/RawParams)))
+
+  ;; Planner outcome: a fixed status, fixed validation texts (422), an unaudited no-op, or the write batch.
+  (data AdminPlanOut
+    (AdminStop (status i64) (text str))
+    (AdminInvalid (errors (list (pair str str))))
+    (AdminNoop (tag str))
+    (AdminWrite (plan AdminWritePlan)))
+
+  ;; Bounded keyset read in pure form (mapped onto SubPkScanAsc, SubIndexRangeAsc, SubIndexRangeAfter).
+  (data AdminRead
+    (ReadPkAfter (table-id i64) (after i64) (limit i64))
+    (ReadIdxFirst (table-id i64) (idx str) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64))
+    (ReadIdxAfter (table-id i64) (idx str) (lo dbt/DbVal) (hi dbt/DbVal) (after-val dbt/DbVal) (after i64) (limit i64)))
+
+  ;; Page under construction: projected rows (reversed), count, projected bytes, last returned pk, last read pk (the
+  ;; next sub-page starts after it), whether a sub-page was cut by the limit or byte cap, and range exhaustion.
+  (struct AdminPage (rows (list (list (pair str str)))) (count i64) (bytes i64) (last-pk i64) (scan-pk i64) (cut bool)
+    (done bool))
+
+  ;; Largest page size.
+  (def ADMIN-PAGE-MAX () -> i64 100)
+  ;; Default page size.
+  (def ADMIN-PAGE-DEFAULT () -> i64 50)
+  ;; Projected output cap of one page (512 KiB).
+  (def ADMIN-PAGE-MAX-BYTES () -> i64 524288)
+  ;; Rows per repository read, so one read materializes at most 4 x DB-MAX-ROW-BYTES.
+  (def ADMIN-SUBPAGE-ROWS () -> i64 4)
+  ;; Bytes kept of one projected cell (cut at a UTF-8 boundary).
+  (def ADMIN-CELL-MAX-BYTES () -> i64 256)
+  ;; Message prefix of a repository unique-index violation (pinned against repo_fast by the admin suite).
+  (def ADMIN-UNIQUE-PREFIX () -> str "unique constraint violated")
+
+  ;; Fixed public body of every admin status (no row, column or validator text ever reaches it).
+  (def admin-status-text ((status i64)) -> str
+    (case status
+      (400 "bad request") (403 "forbidden") (404 "not found") (405 "method not allowed") (409 "conflict")
+      (412 "precondition failed") (422 "validation failed") (428 "precondition required") (503 "unavailable")
+      (else "internal error")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Registry validation (boot, fail closed)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff x is in xs.
+  (def- str-in-p ((xs (list str)) (x str)) -> bool
+    (cond ((null xs) nil) ((equal (car xs) x) t) (t (str-in-p (cdr xs) x))))
+
+  ;; First repeated string of xs, or "".
+  (def- first-dup ((xs (list str))) -> str
+    (cond ((null xs) "") ((str-in-p (cdr xs) (car xs)) (car xs)) (t (first-dup (cdr xs)))))
+
+  ;; Index of column name in cols from i (-1 when absent).
+  (def- col-idx ((cols (list dbt/ColDef)) (name str) (i i64)) -> i64
+    (cond ((null cols) -1) ((equal (dbt/coldef-name (car cols)) name) i) (t (col-idx (cdr cols) name (fx+ i 1)))))
+
+  ;; Type of column name in cols (nil when absent).
+  (def- col-type ((cols (list dbt/ColDef)) (name str)) -> (? sym)
+    (cond ((null cols) nil) ((equal (dbt/coldef-name (car cols)) name) (dbt/coldef-type (car cols)))
+          (t (col-type (cdr cols) name))))
+
+  ;; API field meta named name, or nil (secret columns have none).
+  (def- field-find ((fs (list core/ApiFieldMeta)) (name str)) -> (? core/ApiFieldMeta)
+    (cond ((null fs) nil) ((equal (core/apifieldmeta-name (car fs)) name) (car fs)) (t (field-find (cdr fs) name))))
+
+  ;; Name of the ordered index on col in ixs, or "".
+  (def- ordered-index ((ixs (list dbt/IndexDef)) (col str)) -> str
+    (cond ((null ixs) "")
+          ((and (equal (dbt/indexdef-col (car ixs)) col) (dbt/indexdef-ordered (car ixs))) (dbt/indexdef-name (car ixs)))
+          (t (ordered-index (cdr ixs) col))))
+
+  ;; True iff s is a lowercase [a-z][a-z0-9-]* route segment of 1..64 bytes.
+  (def- slug-p ((s str) (i i64)) -> bool
+    (cond ((fx>= i (len s)) (and (fx> i 0) (fx<= i 64)))
+          ((let ((b (byte s i))) (or (and (fx>= b 97) (fx<= b 122)) (and (fx> i 0) (or (and (fx>= b 48) (fx<= b 57)) (fx= b 45)))))
+           (slug-p s (fx+ i 1)))
+          (t nil)))
+
+  ;; "" when column c may appear in clause what (edit is t for :edit), else the fail-closed diagnostic.
+  (def- col-error ((sp AdminTableSpec) (sc dbt/TableSchema) (c str) (what str) (edit bool)) -> str
+    (let ((f (field-find (admintablespec-fields sp) c)) (pre (cat "admin: " (admintablespec-name sp) " " what " ")))
+      (cond
+        ((str-in-p (admintablespec-secrets sp) c) (cat pre c " is a :secret column"))
+        ((null f) (cat pre c " is not an API field"))
+        ((fx< (col-idx (dbt/tableschema-cols sc) c 0) 0) (cat pre c " is not a schema column"))
+        ((or (equal c (dbt/tableschema-pk-col sc)) (equal c "row-ver") (core/apifieldmeta-pk f)) (cat pre c " is the primary key or row-ver"))
+        ((equal c (admintablespec-tenant-col sp)) (cat pre c " is the :tenant-col"))
+        ((and edit (not (core/apifieldmeta-permit-update f))) (cat pre c " is not update-permitted"))
+        ((and edit (not (admintablespec-global sp)) (str-in-p (admintablespec-uniques sp) c))
+         (cat pre c " has a unique index on a tenant table"))
+        (t ""))))
+
+  ;; First col-error over cs, or "".
+  (def- cols-error ((sp AdminTableSpec) (sc dbt/TableSchema) (cs (list str)) (what str) (edit bool)) -> str
+    (if (null cs) ""
+      (let ((e (col-error sp sc (car cs) what edit)))
+        (if (equal e "") (cols-error sp sc (cdr cs) what edit) e))))
+
+  ;; First search column without an ordered index, as a diagnostic, or "".
+  (def- search-error ((sp AdminTableSpec) (sc dbt/TableSchema) (cs (list str))) -> str
+    (cond ((null cs) "")
+          ((equal (ordered-index (dbt/tableschema-indexes sc) (car cs)) "")
+           (cat "admin: " (admintablespec-name sp) " :search " (car cs) " has no ordered index"))
+          (t (search-error sp sc (cdr cs)))))
+
+  ;; Structural diagnostic of sp against its schema (identity, clause shape, tenant column), or "".
+  (def- spec-error ((sp AdminTableSpec) (sc dbt/TableSchema) (audit-tid i64)) -> str
+    (let* ((n (admintablespec-name sp)) (tc (admintablespec-tenant-col sp)) (cols (dbt/tableschema-cols sc))
+           (dup (let ((d1 (first-dup (admintablespec-list-cols sp))) (d2 (first-dup (admintablespec-search-cols sp))))
+                  (cond ((not (equal d1 "")) d1) ((not (equal d2 "")) d2) (t (first-dup (admintablespec-edit-cols sp)))))))
+      (cond
+        ((not (slug-p n 0)) (cat "admin: invalid table name " n))
+        ((not (fx= (dbt/tableschema-id sc) (admintablespec-table-id sp))) (cat "admin: " n " schema id mismatch"))
+        ((fx< (admintablespec-table-id sp) 10) (cat "admin: " n " uses a system table id"))
+        ((fx= (admintablespec-table-id sp) audit-tid) (cat "admin: " n " uses the audit table id"))
+        ((eq (admintablespec-global sp) (not (equal tc ""))) (cat "admin: " n " needs exactly one of :tenant-col and :global"))
+        ((not (equal dup "")) (cat "admin: " n " repeats column " dup))
+        ((and (not (null (admintablespec-edit-cols sp))) (not (admintablespec-pk-auto sp)))
+         (cat "admin: " n " is caller-keyed (read-only in v1) and cannot declare :edit"))
+        ((and (not (null (admintablespec-search-cols sp))) (not (admintablespec-global sp)))
+         (cat "admin: " n " :search needs a :global table"))
+        ((not (fx= (col-idx cols (dbt/tableschema-pk-col sc) 0) 0)) (cat "admin: " n " pk is not column 0"))
+        ((or (fx< (col-idx cols "row-ver" 0) 0) (not (eq (col-type cols "row-ver") 'i64))) (cat "admin: " n " has no i64 row-ver column"))
+        ((and (not (equal tc "")) (or (equal tc (dbt/tableschema-pk-col sc)) (equal tc "row-ver")))
+         (cat "admin: " n " :tenant-col cannot be the pk or row-ver"))
+        ((and (not (equal tc "")) (or (str-in-p (admintablespec-secrets sp) tc) (not (eq (col-type cols tc) 'i64))
+                                      (equal (ordered-index (dbt/tableschema-indexes sc) tc) "")))
+         (cat "admin: " n " :tenant-col needs a non-secret i64 column with an ordered index"))
+        (t ""))))
+
+  ;; (name . index) pairs of cs in schema order of appearance (skipping duplicates of acc).
+  (def- proj-of ((cols (list dbt/ColDef)) (cs (list str)) (acc (list (pair str i64)))) -> (list (pair str i64))
+    (cond ((null cs) (reverse acc))
+          ((has-name-p acc (car cs)) (proj-of cols (cdr cs) acc))
+          (t (proj-of cols (cdr cs) (cons (cons (car cs) (col-idx cols (car cs) 0)) acc)))))
+
+  ;; True iff a projection already lists name.
+  (def- has-name-p ((ps (list (pair str i64))) (name str)) -> bool
+    (cond ((null ps) nil) ((equal (car (car ps)) name) t) (t (has-name-p (cdr ps) name))))
+
+  ;; (column . ordered index name) of every search column.
+  (def- search-of ((sc dbt/TableSchema) (cs (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null cs) (reverse acc) (search-of sc (cdr cs) (cons (cons (car cs) (ordered-index (dbt/tableschema-indexes sc) (car cs))) acc))))
+
+  ;; Validate one spec against its static or live schema and resolve its projections.
+  (def- validate-table ((sp AdminTableSpec) (sc dbt/TableSchema) (audit-tid i64)) -> (res/Result AdminTable str)
+    (let* ((pk (dbt/tableschema-pk-col sc)) (cols (dbt/tableschema-cols sc))
+           (e1 (spec-error sp sc audit-tid))
+           (e2 (if (equal e1 "") (cols-error sp sc (admintablespec-list-cols sp) ":list" nil) e1))
+           (e3 (if (equal e2 "") (cols-error sp sc (admintablespec-search-cols sp) ":search" nil) e2))
+           (e4 (if (equal e3 "") (cols-error sp sc (admintablespec-edit-cols sp) ":edit" t) e3))
+           (e5 (if (equal e4 "") (search-error sp sc (admintablespec-search-cols sp)) e4)))
+      (if (not (equal e5 "")) (res/Err e5)
+        (let* ((tc (admintablespec-tenant-col sp)) (base (list pk))
+               (lst (append base (admintablespec-list-cols sp)))
+               (shw (append lst (append (admintablespec-search-cols sp) (admintablespec-edit-cols sp)))))
+          (res/Ok (make-admintable sp sc (col-idx cols "row-ver" 0) (if (equal tc "") -1 (col-idx cols tc 0))
+                    (if (equal tc "") "" (ordered-index (dbt/tableschema-indexes sc) tc))
+                    (proj-of cols lst nil) (proj-of cols shw nil) (proj-of cols (admintablespec-edit-cols sp) nil)
+                    (search-of sc (admintablespec-search-cols sp) nil) (not (null (admintablespec-edit-cols sp)))))))))
+
+  ;; Validate every (spec, schema) pair in order.
+  (def- validate-tables ((sps (list AdminTableSpec)) (scs (list dbt/TableSchema)) (audit-tid i64) (acc (list AdminTable)))
+      -> (res/Result (list AdminTable) str)
+    (cond
+      ((and (null sps) (null scs)) (res/Ok (reverse acc)))
+      ((or (null sps) (null scs)) (res/Err "admin: table and schema counts differ"))
+      (t (match (validate-table (car sps) (car scs) audit-tid)
+           ((res/Err e) (res/Err e))
+           ((res/Ok tb) (validate-tables (cdr sps) (cdr scs) audit-tid (cons tb acc)))))))
+
+  ;; Names and table ids of the specs, as strings, for duplicate detection.
+  (def- spec-keys ((sps (list AdminTableSpec)) (names (list str)) (ids (list str))) -> (pair (list str) (list str))
+    (if (null sps) (cons names ids)
+      (spec-keys (cdr sps) (cons (admintablespec-name (car sps)) names) (cons (str (admintablespec-table-id (car sps))) ids))))
+
+  ;; (epoch-idx . role-idx) of the framework user-epoch schema, or nil when either column is missing or mistyped.
+  (def admin-epoch-cols ((ep dbt/TableSchema)) -> (? (pair i64 i64))
+    (let* ((cols (dbt/tableschema-cols ep)) (ei (col-idx cols "epoch" 0)) (ri (col-idx cols "role" 0)))
+      (if (and (fx> ei 0) (fx> ri 0) (eq (col-type cols "epoch") 'i64) (eq (col-type cols "role") 'str)) (cons ei ri) nil)))
+
+  ;; Boot-time registry validation: Err unless every table passes the §5.9 rules, names and ids are distinct, the
+  ;; audit id is a non-system id not used by any table, and the user-epoch table carries epoch and role columns.
+  (def admin-registry-validate ((role sym) (audit-tid i64) (specs (list AdminTableSpec)) (schemas (list dbt/TableSchema))
+                                (ep dbt/TableSchema)) -> (res/Result AdminRegistry str)
+    (let* ((keys (spec-keys specs nil nil)) (dn (first-dup (car keys))) (di (first-dup (cdr keys))) (ec (admin-epoch-cols ep)))
+      (cond
+        ((null specs) (res/Err "admin: no :table declared"))
+        ((fx< audit-tid 10) (res/Err "admin: :audit-table-id must be >= 10"))
+        ((not (equal dn "")) (res/Err (cat "admin: duplicate table " dn)))
+        ((not (equal di "")) (res/Err (cat "admin: duplicate table id " di)))
+        ((null ec) (res/Err "admin: user-epoch table lacks epoch and role columns"))
+        (t (match (validate-tables specs schemas audit-tid nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok ts) (res/Ok (make-adminregistry role audit-tid ts (dbt/tableschema-id ep) (car ec) (cdr ec)))))))))
+
+  ;; True iff every index of want exists in got with the same column and ordering.
+  (def- indexes-present-p ((want (list dbt/IndexDef)) (got (list dbt/IndexDef))) -> bool
+    (or (null want)
+        (and (has-index-p got (car want)) (indexes-present-p (cdr want) got))))
+
+  ;; True iff ixs holds an index equal to x.
+  (def- has-index-p ((ixs (list dbt/IndexDef)) (x dbt/IndexDef)) -> bool
+    (and (not (null ixs))
+         (or (and (equal (dbt/indexdef-name (car ixs)) (dbt/indexdef-name x)) (equal (dbt/indexdef-col (car ixs)) (dbt/indexdef-col x))
+                  (eq (dbt/indexdef-ordered (car ixs)) (dbt/indexdef-ordered x)))
+             (has-index-p (cdr ixs) x))))
+
+  ;; True iff both column lists have the same names and types in order.
+  (def- same-cols-p ((a (list dbt/ColDef)) (b (list dbt/ColDef))) -> bool
+    (cond ((and (null a) (null b)) t) ((or (null a) (null b)) nil)
+          ((and (equal (dbt/coldef-name (car a)) (dbt/coldef-name (car b))) (eq (dbt/coldef-type (car a)) (dbt/coldef-type (car b))))
+           (same-cols-p (cdr a) (cdr b)))
+          (t nil)))
+
+  ;; "" when the live schema got (from repo-table-info) matches the static schema want, else a diagnostic.
+  (def admin-schema-mismatch ((want dbt/TableSchema) (got (? dbt/TableSchema))) -> str
+    (let ((n (dbt/tableschema-name want)))
+      (cond
+        ((null got) (cat "admin: table " n " is not installed"))
+        ((not (fx= (dbt/tableschema-id got) (dbt/tableschema-id want))) (cat "admin: table " n " id mismatch"))
+        ((not (same-cols-p (dbt/tableschema-cols want) (dbt/tableschema-cols got))) (cat "admin: table " n " columns differ"))
+        ((not (indexes-present-p (dbt/tableschema-indexes want) (dbt/tableschema-indexes got))) (cat "admin: table " n " lacks an index"))
+        (t ""))))
+
+  ;; The registered table whose route name is name, or nil.
+  (def admin-table-find ((reg AdminRegistry) (name str)) -> (? AdminTable)
+    (find-table (adminregistry-tables reg) name))
+
+  ;; First table of ts named name.
+  (def- find-table ((ts (list AdminTable)) (name str)) -> (? AdminTable)
+    (cond ((null ts) nil) ((equal (admintable-name (car ts)) name) (car ts)) (t (find-table (cdr ts) name))))
+
+  ;; Route name of a validated table.
+  (def admintable-name ((t0 AdminTable)) -> str (admintablespec-name (admintable-spec t0)))
+
+  ;; Table id of a validated table.
+  (def admintable-table-id ((t0 AdminTable)) -> i64 (admintablespec-table-id (admintable-spec t0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Gate, projection, input filtering, fixed errors and summaries
+  ;; ---------------------------------------------------------------------------
+
+  ;; Step 1: an epoch-checked session of a user whose live role is the registry role.
+  (def admin-gate ((reg AdminRegistry) (a AdminActor)) -> bool
+    (and (fx> (adminactor-uid a) 0) (adminactor-verified a) (eq (adminactor-role a) (adminregistry-role reg))))
+
+  ;; Step 2 without a table: TenantOnly needs id >= 1 and TenantNone is refused.
+  (def admin-scope-valid-p ((s TenantScope)) -> bool
+    (match s ((TenantOnly id) (fx>= id 1)) ((TenantGlobal) t) ((TenantNone) nil)))
+
+  ;; Step 2 for a table: a valid scope, and TenantGlobal for a :global table.
+  (def admin-scope-ok-p ((t0 AdminTable) (s TenantScope)) -> bool
+    (match s
+      ((TenantOnly id) (and (fx>= id 1) (not (admintablespec-global (admintable-spec t0)))))
+      ((TenantGlobal) t)
+      ((TenantNone) nil)))
+
+  ;; Largest k <= n such that s[k] does not continue a UTF-8 sequence.
+  (def- utf8-cut ((s str) (k i64)) -> i64
+    (if (or (fx<= k 0) (fx>= k (len s)) (not (fx= (fxand (byte s k) 192) 128))) k (utf8-cut s (fx- k 1))))
+
+  ;; Display text of one projected cell: integers in decimal, text cut to 256 bytes at a UTF-8 boundary.
+  (def admin-cell-text ((v dbt/DbVal)) -> str
+    (match v
+      ((dbt/DbInt n) (str n))
+      ((dbt/DbText s) (if (fx<= (len s) (ADMIN-CELL-MAX-BYTES)) s (sub s 0 (utf8-cut s (ADMIN-CELL-MAX-BYTES)))))
+      ((dbt/DbBool b) (if b "true" "false"))
+      (_ "")))
+
+  ;; (name . text) of exactly the allowlisted indices of proj; no other cell of row is read.
+  (def admin-project-row ((proj (list (pair str i64))) (row dbt/DbRow)) -> (list (pair str str))
+    (project-loop proj (dbt/dbrow-vals row) nil nil))
+
+  ;; Projection loop over the allowlist (full keeps text cells uncut, for the edit form's :edit values).
+  (def- project-loop ((proj (list (pair str i64))) (vs (vec dbt/DbVal)) (full bool) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null proj) (reverse acc)
+      (let* ((i (cdr (car proj))) (v (if (and (fx>= i 0) (fx< i (len vs))) (at vs i) (dbt/DbNull))))
+        (project-loop (cdr proj) vs full
+          (cons (cons (car (car proj)) (match v ((dbt/DbText s) (if full s (admin-cell-text v))) (_ (admin-cell-text v)))) acc)))))
+
+  ;; admin-project-row without the 256-byte cut (the edit form must round-trip the full :edit values).
+  (def admin-project-full ((proj (list (pair str i64))) (row dbt/DbRow)) -> (list (pair str str))
+    (project-loop proj (dbt/dbrow-vals row) t nil))
+
+  ;; True for the framework fields exempt from the unknown-field rule (_csrf, _method, _if_match).
+  (def admin-framework-field-p ((k str)) -> bool
+    (or (equal k "_csrf") (equal k "_method") (equal k "_if_match")))
+
+  ;; Strictly filter submitted fields to the :edit allowlist (allow-edit nil for deletes): framework fields are
+  ;; dropped, any other key or a repeated :edit key is Err (400 with a fixed body).
+  (def admin-filter-params ((t0 AdminTable) (raw core/RawParams) (allow-edit bool)) -> (res/Result core/RawParams str)
+    (filter-loop (admintablespec-edit-cols (admintable-spec t0)) raw (core/rawparams-keys raw) allow-edit (core/rawparams-empty)))
+
+  ;; Allowlist loop over the submitted keys.
+  (def- filter-loop ((edit (list str)) (raw core/RawParams) (ks (list str)) (allow bool) (acc core/RawParams))
+      -> (res/Result core/RawParams str)
+    (if (null ks) (res/Ok acc)
+      (let* ((k (car ks)) (vs (core/rawparams-get-list raw k)))
+        (cond
+          ((admin-framework-field-p k) (filter-loop edit raw (cdr ks) allow acc))
+          ((and allow (str-in-p edit k) (not (null vs)) (null (cdr vs)))
+           (filter-loop edit raw (cdr ks) allow (core/rawparams-add acc k (car vs))))
+          (t (res/Err "unknown field"))))))
+
+  ;; Fixed public text of a validation error kind on an :edit field (validator messages are never used).
+  (def admin-error-text ((field str) (code str)) -> str
+    (cat field " "
+      (cond ((equal code "required") "is required")
+            ((or (equal code "length") (equal code "utf8-length")) "has an invalid length")
+            ((equal code "range") "is out of range")
+            ((equal code "inclusion") "is not an allowed value")
+            ((equal code "format") "has an invalid format")
+            ((equal code "type") "has an invalid type")
+            (t "is invalid"))))
+
+  ;; (field . fixed text) for every error on an :edit field, in order; errors on any other field are dropped.
+  (def admin-errors-fixed ((t0 AdminTable) (errs (list core/FieldErr))) -> (list (pair str str))
+    (errors-loop (admintablespec-edit-cols (admintable-spec t0)) errs nil))
+
+  ;; Fixed-text loop.
+  (def- errors-loop ((edit (list str)) (errs (list core/FieldErr)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null errs) (reverse acc)
+      (let ((f (core/fielderr-field (car errs))))
+        (errors-loop edit (cdr errs)
+          (if (str-in-p edit f) (cons (cons f (admin-error-text f (core/fielderr-code (car errs)))) acc) acc)))))
+
+  ;; Typed :edit-only step of a defadmin expansion: decode the authoritative old row, permit the filtered fields,
+  ;; run <n>-changeset-update-only over exactly cols and encode the candidate (secret cells are carried unchanged).
+  (def (mvc__admin-edit a) ((old (res/Result a str)) (p (res/Result core/PermittedParams core/ParamErr))
+                           (cs-fn (fn (a core/PermittedParams (list str)) (core/Changeset a) !pure))
+                           (enc (fn (a) dbt/DbRow !pure)) (cols (list str))) -> AdminEdit
+    (match old
+      ((res/Err _) (AdminEditBad "decode"))
+      ((res/Ok m)
+       (match p
+         ((res/Err _) (AdminEditBad "params"))
+         ((res/Ok pp)
+          (let ((cs (funcall cs-fn m pp cols)))
+            (if (chg/cs-valid-p cs) (AdminEditRow (funcall enc (chg/cs-data cs))) (AdminEditErrors (chg/cs-errors cs)))))))))
+
+  ;; Sorted names of the :edit columns whose cells differ between old and new (values never leave this function).
+  (def admin-changed-cols ((t0 AdminTable) (old dbt/DbRow) (new dbt/DbRow)) -> (list str)
+    (changed-loop (admintable-edit-proj t0) (dbt/dbrow-vals old) (dbt/dbrow-vals new) (map)))
+
+  ;; Changed-column loop collecting names in a map (map-keys gives the canonical order).
+  (def- changed-loop ((proj (list (pair str i64))) (a (vec dbt/DbVal)) (b (vec dbt/DbVal)) (acc (map str bool))) -> (list str)
+    (if (null proj) (map-keys acc)
+      (let ((i (cdr (car proj))))
+        (changed-loop (cdr proj) a b
+          (if (and (fx< i (len a)) (fx< i (len b)) (dbt/dbval-eq (at a i) (at b i))) acc (put acc (car (car proj)) t))))))
+
+  ;; Redacted audit summary: the comma-joined column names.
+  (def admin-summary ((names (list str))) -> str (string-join names ","))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Validators, scope membership and the conditional write planner
+  ;; ---------------------------------------------------------------------------
+
+  ;; row-ver of row (-1 when malformed).
+  (def admin-row-ver ((t0 AdminTable) (row dbt/DbRow)) -> i64
+    (let ((vs (dbt/dbrow-vals row)) (i (admintable-ver-idx t0)))
+      (if (and (fx>= i 0) (fx< i (len vs))) (match (at vs i) ((dbt/DbInt n) n) (_ -1)) -1)))
+
+  ;; Tenant cell of row on a :tenant-col table (nil on :global tables or when malformed).
+  (def admin-row-tenant ((t0 AdminTable) (row dbt/DbRow)) -> (? i64)
+    (let ((vs (dbt/dbrow-vals row)) (i (admintable-tenant-idx t0)))
+      (if (and (fx>= i 0) (fx< i (len vs))) (match (at vs i) ((dbt/DbInt n) n) (_ nil)) nil)))
+
+  ;; Strong validator opaque "<tid>-<pk>-<row-ver>" (sequence-pk tables only; never derived from cells).
+  (def admin-row-tag ((t0 AdminTable) (row dbt/DbRow)) -> str
+    (cat (str (admintable-table-id t0)) "-" (str (dbt/dbrow-pk row)) "-" (str (admin-row-ver t0 row))))
+
+  ;; True iff row belongs to scope s: every row under TenantGlobal, the scope's tenant under TenantOnly.
+  (def admin-in-scope-p ((t0 AdminTable) (s TenantScope) (row dbt/DbRow)) -> bool
+    (match s
+      ((TenantGlobal) (or (fx< (admintable-tenant-idx t0) 0) (not (null (admin-row-tenant t0 row)))))
+      ((TenantOnly id) (let ((rt (admin-row-tenant t0 row))) (and (not (null rt)) (fx= rt id))))
+      ((TenantNone) nil)))
+
+  ;; The single strong tag of a parsed If-Match source, or the status (400 for *, several, weak or malformed).
+  (def- one-strong ((lines (list str))) -> (res/Result str i64)
+    (match (hc/if-list-parse lines)
+      ((hc/IfTags tags) (if (or (not (null (cdr tags))) (hc/etagtag-weak (car tags))) (res/Err 400) (res/Ok (hc/etagtag-opaque (car tags)))))
+      ((hc/IfAbsent) (res/Err 428))
+      (_ (res/Err 400))))
+
+  ;; Effective validator from the If-Match header lines and the _if_match form values: both absent 428, both
+  ;; present and different 400, otherwise exactly one strong tag (If-Match: *, lists, weak or malformed tags 400).
+  (def admin-if-match ((hdr (list str)) (form (list str))) -> (res/Result str i64)
+    (cond
+      ((and (null hdr) (null form)) (res/Err 428))
+      ((and (not (null form)) (not (null (cdr form)))) (res/Err 400))
+      ((null hdr) (one-strong form))
+      ((null form) (one-strong hdr))
+      (t (match (one-strong hdr)
+           ((res/Err s) (res/Err s))
+           ((res/Ok a) (match (one-strong form) ((res/Err s) (res/Err s)) ((res/Ok b) (if (equal a b) (res/Ok a) (res/Err 400)))))))))
+
+  ;; Fixed stop outcome for status.
+  (def- stop ((status i64)) -> AdminPlanOut (AdminStop status (admin-status-text status)))
+
+  ;; Operator fence in pre: the user-epoch row at the verified epoch and at the verified role.
+  (def- operator-pins ((reg AdminRegistry) (a AdminActor)) -> (list AdminPin)
+    (list (make-adminpin (adminregistry-ep-tid reg) (adminactor-uid a) -1 (adminregistry-ep-epoch-idx reg) (dbt/DbInt (adminactor-epoch a)))
+          (make-adminpin (adminregistry-ep-tid reg) (adminactor-uid a) -1 (adminregistry-ep-role-idx reg) (dbt/DbText (str (adminactor-role a))))))
+
+  ;; Target pin: observed row-ver plus, on a :tenant-col table, the row's tenant cell (DbInt).
+  (def- target-pin ((t0 AdminTable) (row dbt/DbRow)) -> AdminPin
+    (let ((rt (admin-row-tenant t0 row)) (ver (admin-row-ver t0 row)) (tid (admintable-table-id t0)))
+      (if (or (fx< (admintable-tenant-idx t0) 0) (null rt))
+        (make-adminpin tid (dbt/dbrow-pk row) ver -1 (dbt/DbNull))
+        (make-adminpin tid (dbt/dbrow-pk row) ver (admintable-tenant-idx t0) (dbt/DbInt rt)))))
+
+  ;; Audit scope kind and tenant id of s ("tenant" id, or "global" 0).
+  (def- scope-audit ((s TenantScope)) -> (pair str i64)
+    (match s ((TenantOnly id) (cons "tenant" id)) (_ (cons "global" 0))))
+
+  ;; The atomic batch: pre = operator fence ++ step-up pins, pins = target, ops = assertions FIRST, change, audit.
+  (def- plan-batch ((reg AdminRegistry) (t0 AdminTable) (a AdminActor) (s TenantScope) (su AdminStepUp) (row dbt/DbRow)
+                    (change AdminOp) (action str) (summary str) (now i64) (new-tag str)) -> AdminWritePlan
+    (let* ((sk (scope-audit s))
+           (entry (make-adminauditentry 0 (adminactor-uid a) (car sk) (cdr sk) action (admintable-table-id t0) (dbt/dbrow-pk row) now summary))
+           (aud (AdmPut (adminregistry-audit-tid reg) (admin-audit-row entry) (adminregistry-audit-tid reg)))
+           (spre (match su ((StepUpPins p _) p) (_ nil))) (sops (match su ((StepUpPins _ o) o) (_ nil))))
+      (make-adminwriteplan (append (operator-pins reg a) spre) (list (target-pin t0 row)) (append sops (list change aud))
+        new-tag summary entry)))
+
+  ;; Add request authority to a plan's non-target preconditions, which fail as 403, not 412.
+  (def admin-plan-add-pre ((p AdminWritePlan) (pin AdminPin)) -> AdminWritePlan
+    (make-adminwriteplan (cons pin (adminwriteplan-pre p)) (adminwriteplan-pins p) (adminwriteplan-ops p)
+      (adminwriteplan-new-tag p) (adminwriteplan-summary p) (adminwriteplan-audit p)))
+
+  ;; Copy the :edit cells of cand into old and stamp row-ver; nil when cand has a different shape.
+  (def- merge-edit ((t0 AdminTable) (old dbt/DbRow) (cand dbt/DbRow) (ver i64)) -> (? dbt/DbRow)
+    (let ((a (dbt/dbrow-vals old)) (b (dbt/dbrow-vals cand)))
+      (if (or (not (fx= (len a) (len b))) (not (fx= (dbt/dbrow-pk old) (dbt/dbrow-pk cand)))) nil
+        (dbt/make-dbrow (dbt/dbrow-pk old) (put (merge-loop (admintable-edit-proj t0) a b) (admintable-ver-idx t0) (dbt/DbInt ver))))))
+
+  ;; Replace the listed indices of a with those of b.
+  (def- merge-loop ((proj (list (pair str i64))) (a (vec dbt/DbVal)) (b (vec dbt/DbVal))) -> (vec dbt/DbVal)
+    (if (null proj) a (let ((i (cdr (car proj)))) (merge-loop (cdr proj) (put a i (at b i)) b))))
+
+  ;; Steps after the version check: delete batch, or the :edit-only validation outcome ed, no-op detection and the
+  ;; update batch (ed is ignored for a delete).
+  (def admin-plan-finish ((reg AdminRegistry) (t0 AdminTable) (a AdminActor) (s TenantScope) (su AdminStepUp) (req AdminMutReq)
+                          (row dbt/DbRow) (ed AdminEdit)) -> AdminPlanOut
+    (let* ((ver (admin-row-ver t0 row)) (nv (fx+ ver 1)) (tid (admintable-table-id t0)) (pk (dbt/dbrow-pk row))
+           (tag (cat (str tid) "-" (str pk) "-" (str nv))))
+      (if (eq (adminmutreq-kind req) 'delete)
+        (AdminWrite (plan-batch reg t0 a s su row (AdmDel tid pk) "delete" "delete" (adminmutreq-now-unix req) ""))
+        (match ed
+          ((AdminEditBad _) (stop 400))
+          ((AdminEditErrors es) (AdminInvalid (admin-errors-fixed t0 es)))
+          ((AdminEditRow cand)
+           (let ((new (merge-edit t0 row cand nv)))
+             (if (null new) (stop 500)
+               (let ((changed (admin-changed-cols t0 row new)))
+                 (if (null changed) (AdminNoop (admin-row-tag t0 row))
+                   (AdminWrite (plan-batch reg t0 a s su row (AdmPut tid new 0) "update" (admin-summary changed)
+                                 (adminmutreq-now-unix req) tag)))))))))))
+
+  ;; Checks of the conditional write before validation, in the fixed order 403 (gate, scope, step-up), 404 (absent
+  ;; or out of scope, before any precondition), 405 (caller-keyed), 428/400 (If-Match), 400 (field allowlist), 412
+  ;; (stale tag, so before the no-op check) and 503 (row-ver exhausted): the stop, or the row and filtered fields.
+  (def admin-plan-check ((reg AdminRegistry) (t0 AdminTable) (a AdminActor) (s TenantScope) (su AdminStepUp) (req AdminMutReq))
+      -> AdminCheck
+    (let ((row (adminmutreq-row req)))
+      (cond
+        ((or (not (admin-gate reg a)) (not (admin-scope-ok-p t0 s))) (check-stop 403))
+        ((match su ((StepUpRefused) t) (_ nil)) (check-stop 403))
+        ((or (null row) (not (fx= (dbt/dbrow-pk row) (adminmutreq-pk req))) (not (admin-in-scope-p t0 s row))) (check-stop 404))
+        ((not (admintable-mutable t0)) (check-stop 405))
+        (t (match (admin-if-match (adminmutreq-if-hdr req) (core/rawparams-get-list (adminmutreq-body req) "_if_match"))
+             ((res/Err st) (check-stop st))
+             ((res/Ok tag)
+              (match (admin-filter-params t0 (adminmutreq-body req) (eq (adminmutreq-kind req) 'update))
+                ((res/Err _) (AdminCheckStop 400 "unknown field"))
+                ((res/Ok fields)
+                 (let ((ver (admin-row-ver t0 row)))
+                   (cond
+                     ((not (equal tag (admin-row-tag t0 row))) (check-stop 412))
+                     ((or (fx< ver 1) (fx>= ver (dbt/DB-I61-MAX))) (check-stop 503))
+                     (t (AdminCheckGo row fields))))))))))))
+
+  ;; Fixed check stop for status.
+  (def- check-stop ((status i64)) -> AdminCheck (AdminCheckStop status (admin-status-text status)))
+
+  ;; The whole planner: admin-plan-check, then (for an update) the typed edit over the filtered fields and the
+  ;; :edit columns, then admin-plan-finish (unaudited no-op, 422 fixed texts, or the atomic batch).
+  (def admin-plan-write ((reg AdminRegistry) (t0 AdminTable) (a AdminActor) (s TenantScope) (su AdminStepUp) (req AdminMutReq)
+                         (edit (fn (dbt/DbRow core/RawParams (list str)) AdminEdit !pure))) -> AdminPlanOut
+    (match (admin-plan-check reg t0 a s su req)
+      ((AdminCheckStop st txt) (AdminStop st txt))
+      ((AdminCheckGo row fields)
+       (admin-plan-finish reg t0 a s su req row
+         (if (eq (adminmutreq-kind req) 'delete) (AdminEditBad "delete")
+           (funcall edit row fields (admintablespec-edit-cols (admintable-spec t0))))))))
+
+  ;; Exact status of a failed pinned write: pins 412; unique-index conflict 409; every other conflict (including
+  ;; "expired pk=") and a missing pre row 403; timeout and fencing 503 (outcome unknown); anything else 500.
+  (def admin-repo-err-status ((e core/RepoErr)) -> i64
+    (let ((pfx (ADMIN-UNIQUE-PREFIX)))
+      (match e
+        ((core/RepoErrPrecondFailed _) 412)
+        ((core/RepoErrConflict m) (if (and (fx>= (len m) (len pfx)) (string-eq-at m 0 pfx)) 409 403))
+        ((core/RepoErrNotFound _) 403)
+        ((core/RepoErrTimeout _) 503)
+        ((core/RepoErrFenced _) 503)
+        (_ 500))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Pagination: limits, cursors, keyset reads and bounded projected pages
+  ;; ---------------------------------------------------------------------------
+
+  ;; Page size from ?limit: absent gives the default; 1..100 otherwise; anything else nil (400).
+  (def admin-page-limit ((q (? str))) -> (? i64)
+    (if (null q) (ADMIN-PAGE-DEFAULT)
+      (let ((n (core/parse-i64-strict q))) (if (and (not (null n)) (fx>= n 1) (fx<= n (ADMIN-PAGE-MAX))) n nil))))
+
+  ;; Keyset cursor from ?after: absent 0; a non-negative strict integer otherwise; anything else nil (400).
+  (def admin-parse-cursor ((q (? str))) -> (? i64)
+    (if (null q) 0 (let ((n (core/parse-i64-strict q))) (if (and (not (null n)) (fx>= n 0)) n nil))))
+
+  ;; First page of an index range over [lo, hi], then keyset pages strictly after (after-val, after).
+  (def- idx-read ((tid i64) (idx str) (lo dbt/DbVal) (hi dbt/DbVal) (av dbt/DbVal) (after i64) (n i64)) -> AdminRead
+    (if (fx= after 0) (ReadIdxFirst tid idx lo hi n) (ReadIdxAfter tid idx lo hi av after n)))
+
+  ;; List read: TenantOnly on a :tenant-col table walks the tenant index over [id, id] (only in-scope rows are read);
+  ;; TenantGlobal and :global tables scan by pk.
+  (def admin-list-read ((t0 AdminTable) (s TenantScope) (after i64) (n i64)) -> AdminRead
+    (match s
+      ((TenantOnly id)
+       (if (fx< (admintable-tenant-idx t0) 0) (ReadPkAfter (admintable-table-id t0) after n)
+         (idx-read (admintable-table-id t0) (admintable-tenant-index t0) (dbt/DbInt id) (dbt/DbInt id) (dbt/DbInt id) after n)))
+      (_ (ReadPkAfter (admintable-table-id t0) after n))))
+
+  ;; Search read of value v on the ordered index idx over [v, v] with the (v, pk) continuation.
+  (def admin-search-read ((t0 AdminTable) (idx str) (v dbt/DbVal) (after i64) (n i64)) -> AdminRead
+    (idx-read (admintable-table-id t0) idx v v v after n))
+
+  ;; Audit read: TenantOnly walks the audit tenant-id index over [id, id] (scope before limit); TenantGlobal by pk.
+  (def admin-audit-read ((reg AdminRegistry) (s TenantScope) (after i64) (n i64)) -> AdminRead
+    (let ((tid (adminregistry-audit-tid reg)))
+      (match s
+        ((TenantOnly id) (idx-read tid (admin-audit-index-name) (dbt/DbInt id) (dbt/DbInt id) (dbt/DbInt id) after n))
+        (_ (ReadPkAfter tid after n)))))
+
+  ;; Limit carried by a read.
+  (def admin-read-limit ((r AdminRead)) -> i64
+    (match r ((ReadPkAfter _ _ n) n) ((ReadIdxFirst _ _ _ _ n) n) ((ReadIdxAfter _ _ _ _ _ _ n) n)))
+
+  ;; Empty page starting after the cursor pk.
+  (def admin-page-empty ((after i64)) -> AdminPage (make-adminpage nil 0 0 after after nil nil))
+
+  ;; Projected byte weight of one row's cells.
+  (def- cells-bytes ((cs (list (pair str str))) (acc i64)) -> i64
+    (if (null cs) acc (cells-bytes (cdr cs) (fx+ acc (fx+ 8 (fx+ (len (car (car cs))) (len (cdr (car cs)))))))))
+
+  ;; Add one read sub-page to p: prows holds (pk . cells) per row read in order, cells nil for a row dropped by the
+  ;; defense-in-depth scope check, and asked is the requested row count; the page stops at limit rows or max-bytes.
+  (def admin-page-step ((p AdminPage) (prows (list (pair i64 (? (list (pair str str)))))) (asked i64) (limit i64) (max-bytes i64))
+      -> AdminPage
+    (page-loop p prows (fx< (len prows) asked) limit max-bytes))
+
+  ;; Sub-page loop; short marks a read that returned fewer rows than asked (the range is exhausted).
+  (def- page-loop ((p AdminPage) (prows (list (pair i64 (? (list (pair str str)))))) (short bool) (limit i64) (max-bytes i64)) -> AdminPage
+    (cond
+      ((null prows) (if short (adminpage-with-done p t) p))
+      ((fx>= (adminpage-count p) limit) (adminpage-with-cut p t))
+      (t (let* ((pk (car (car prows))) (cs (cdr (car prows))))
+           (if (null cs) (page-loop (adminpage-with-scan-pk p pk) (cdr prows) short limit max-bytes)
+             (let ((nb (fx+ (adminpage-bytes p) (cells-bytes cs 0))))
+               (if (and (fx> nb max-bytes) (fx> (adminpage-count p) 0)) (adminpage-with-cut p t)
+                 (page-loop (make-adminpage (cons cs (adminpage-rows p)) (fx+ (adminpage-count p) 1) nb pk pk nil nil)
+                   (cdr prows) short limit max-bytes))))))))
+
+  ;; True iff the page should issue another read.
+  (def admin-page-more-p ((p AdminPage) (limit i64)) -> bool
+    (and (not (adminpage-cut p)) (not (adminpage-done p)) (fx< (adminpage-count p) limit)))
+
+  ;; Next cursor: the last returned pk when the page was cut or the range may continue, else nil.
+  (def admin-page-next ((p AdminPage)) -> (? i64)
+    (if (and (fx> (adminpage-count p) 0) (or (adminpage-cut p) (not (adminpage-done p)))) (adminpage-last-pk p) nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Append-only audit table
+  ;; ---------------------------------------------------------------------------
+
+  ;; Name of the audit table's ordered tenant-id index ((tenant-id, id) order).
+  (def admin-audit-index-name () -> str "aw_admin_audit_tenant")
+
+  ;; Schema of the audit table tid (sequence pk, ordered tenant-id index, row-ver last).
+  (def admin-audit-schema ((tid i64)) -> dbt/TableSchema
+    (let ((c (lambda ((n str) (ty sym)) -> dbt/ColDef (dbt/make-coldef n ty nil ""))))
+      (dbt/make-tableschema tid "aw_admin_audit" 1 "id"
+        (list (funcall c "id" 'i64) (funcall c "actor-uid" 'i64) (funcall c "scope-kind" 'str) (funcall c "tenant-id" 'i64)
+              (funcall c "action" 'str) (funcall c "table-id" 'i64) (funcall c "target-pk" 'i64) (funcall c "at-unix" 'i64)
+              (funcall c "summary" 'str) (funcall c "row-ver" 'i64))
+        (list (dbt/make-indexdef (admin-audit-index-name) "tenant-id" t)) 'raft)))
+
+  ;; Audit row of e (pk 0: the Writer allocates it from the audit table's sequence).
+  (def admin-audit-row ((e AdminAuditEntry)) -> dbt/DbRow
+    (dbt/make-dbrow 0
+      (vec (dbt/DbInt 0) (dbt/DbInt (adminauditentry-actor-uid e)) (dbt/DbText (adminauditentry-scope-kind e))
+           (dbt/DbInt (adminauditentry-tenant-id e)) (dbt/DbText (adminauditentry-action e)) (dbt/DbInt (adminauditentry-table-id e))
+           (dbt/DbInt (adminauditentry-target-pk e)) (dbt/DbInt (adminauditentry-at-unix e)) (dbt/DbText (adminauditentry-summary e))
+           (dbt/DbInt 1))))
+
+  ;; Integer cell i of vs (0 when absent or mistyped).
+  (def- vi ((vs (vec dbt/DbVal)) (i i64)) -> i64 (if (fx< i (len vs)) (match (at vs i) ((dbt/DbInt n) n) (_ 0)) 0))
+
+  ;; Text cell i of vs ("" when absent or mistyped).
+  (def- vt ((vs (vec dbt/DbVal)) (i i64)) -> str (if (fx< i (len vs)) (match (at vs i) ((dbt/DbText s) s) (_ "")) ""))
+
+  ;; Decoded audit row (nil when it does not have the audit table's shape).
+  (def admin-audit-decode ((r dbt/DbRow)) -> (? AdminAuditEntry)
+    (let ((vs (dbt/dbrow-vals r)))
+      (if (not (fx= (len vs) 10)) nil
+        (make-adminauditentry (dbt/dbrow-pk r) (vi vs 1) (vt vs 2) (vi vs 3) (vt vs 4) (vi vs 5) (vi vs 6) (vi vs 7) (vt vs 8)))))
+
+  ;; Display cells of one audit entry.
+  (def admin-audit-cells ((e AdminAuditEntry)) -> (list (pair str str))
+    (list (cons "id" (str (adminauditentry-id e))) (cons "actor-uid" (str (adminauditentry-actor-uid e)))
+          (cons "scope-kind" (adminauditentry-scope-kind e)) (cons "tenant-id" (str (adminauditentry-tenant-id e)))
+          (cons "action" (adminauditentry-action e)) (cons "table-id" (str (adminauditentry-table-id e)))
+          (cons "target-pk" (str (adminauditentry-target-pk e))) (cons "at-unix" (str (adminauditentry-at-unix e)))
+          (cons "summary" (adminauditentry-summary e)))))

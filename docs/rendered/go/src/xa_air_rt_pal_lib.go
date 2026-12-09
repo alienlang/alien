@@ -672,6 +672,15 @@ func xaAirRtPalLibMessagesAndActors() any {
 				},
 			},
 		},
+		[]any{
+			alSym("routine"),
+			"rt_lib_actor_detach_nopar",
+			[]any{[]any{alSym("act"), alSym("i64")}},
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard"), alSym("no-tc")},
+			[]any{alSym("ret")},
+		},
 	}
 }
 

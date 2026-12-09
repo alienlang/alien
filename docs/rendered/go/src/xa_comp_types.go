@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 165 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 184 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -333,10 +333,15 @@ func xaTypF64TestVars(stk any, env any, funs any, mset any, acc any) any {
 // or `'dead` when no value of `tp` can satisfy the predicate (making the branch unreachable). `fixnump` and
 // `integerp` accept every exact-integer, `num` or gradual type, nullable or not, keeping `i64` (also from `opt:i64`).
 // A compound `(or ...)` / `(opt ...)` descriptor is refined, never killed: `(or int str)` under `integerp`
-// narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
+// narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`. A newtype is read through
+// its erased base (`xa-typ-pred-refine-nt`).
 func xaTypPredRefineOne(tp any, tgt any) any {
 	if (alTruthy(xaSymLitP(tgt)) || (pairp(tgt) && alEq(alHead(tgt), alSym("sym-not")))) {
 		return xaSymMonoRefine(tp, tgt)
+	} else if alTruthy(xaNtCodeP(tp)) {
+		return xaTypPredRefineNt(tp, tgt)
+	} else if (alTruthy(xaTypIsOptP(tp)) && alTruthy(xaNtCodeP(xaTypOptInner(tp)))) {
+		return xaTypPredRefineNt(xaTypOptInner(tp), tgt)
 	} else if alEqual(tgt, "f64") {
 		if (alEqual(tp, 1) ||
 			(stringp(tp) &&
@@ -366,6 +371,30 @@ func xaTypPredRefineOne(tp any, tgt any) any {
 			return 1
 		} else if alTruthy(xaStrIn(tp, "int", "num", "opt:int", "opt:num", "any", "__err__")) {
 			return 1
+		} else {
+			return alSym("dead")
+		}
+	}
+}
+
+// Refined mono descriptor of a newtype local (nominal code `c`, a nullable one without its `opt:`) once a scalar
+// predicate proving `tgt` holds: the newtype is erased to its base, so `(fixnump uid)` holds for every `UserId`. It
+// stays itself (never the bare scalar, which would drop its identity) when its representation class
+// (`xa-nt-code-cls`: `f` for `f64`, `i` for `i64`, `o` for any other base) may pass the test, and the path is dead
+// only when the class cannot.
+func xaTypPredRefineNt(c any, tgt any) any {
+	cls := xaNtCodeCls(c)
+	if alEqual(cls, "o") {
+		return c
+	} else if alEqual(tgt, "f64") {
+		if alEqual(cls, "f") {
+			return c
+		} else {
+			return alSym("dead")
+		}
+	} else {
+		if alEqual(cls, "i") {
+			return c
 		} else {
 			return alSym("dead")
 		}
@@ -1127,7 +1156,7 @@ func xaTypEvalCall(hn0 any, args any, env any, kstk any, state any) any {
 	} else if alEqual(hn0, "__xa_future") {
 		return xaTypCont("future", kstk, state)
 	} else if alTruthy(xaNtCastHeadP(hn0)) {
-		return xaTypCont(xaNtCastCode(args, nth(2, state)), kstk, state)
+		return xaTypCont(xaNtCastCode(args, nth(2, state), alHead(state)), kstk, state)
 	} else if (!(xaSbHasP(hn0, env) == nil)) {
 		return xaTypCont(0, kstk, state)
 	} else if alTruthy(xaSbHasP(hn0, nth(5, state))) {
@@ -1831,8 +1860,11 @@ func xaTypBuiltinVec3Arg(hn any, argc any, idx any) any {
 		return 1
 	} else if (alEqual(argc, 1) && alTruthy(xaStrIn(hn, "u8-vec-len", "u8-vec-sum"))) {
 		return "u8-vec"
-	} else if ((alEqual(argc, 2) && alEqual(hn, "u8-vec-ref")) ||
-		(alEqual(argc, 3) && alTruthy(xaStrIn(hn, "u8-vec-set", "u8-vec-find")))) {
+	} else if ((alEqual(argc, 2) &&
+			alTruthy(xaStrIn(hn, "u8-vec-ref", "u8-vec-u16-at", "u8-vec-u32-at", "u8-vec-u56-at"))) ||
+		(alEqual(argc, 3) &&
+			alTruthy(xaStrIn(hn, "u8-vec-set", "u8-vec-set-u16", "u8-vec-set-u32", "u8-vec-set-u56", "u8-vec-find"))) ||
+		(alEqual(argc, 4) && alEqual(hn, "u8-vec-fill"))) {
 		if alEqual(idx, 0) {
 			return "u8-vec"
 		} else {
@@ -1847,6 +1879,26 @@ func xaTypBuiltinVec3Arg(hn any, argc any, idx any) any {
 			return 1
 		} else {
 			return "str"
+		}
+	} else if (alEqual(argc, 5) && alEqual(hn, "u8-vec-copy-str-2d")) {
+		if alEqual(idx, 0) {
+			return "u8-vec"
+		} else if alEqual(idx, 4) {
+			return "str"
+		} else {
+			return 1
+		}
+	} else if (alEqual(argc, 5) && alEqual(hn, "u8-vec-copy")) {
+		if (alEqual(idx, 0) || alEqual(idx, 2)) {
+			return "u8-vec"
+		} else {
+			return 1
+		}
+	} else if (alEqual(argc, 8) && alEqual(hn, "u8-vec-blit-2d")) {
+		if (alEqual(idx, 0) || alEqual(idx, 3)) {
+			return "u8-vec"
+		} else {
+			return 1
 		}
 	} else {
 		return nil
@@ -2001,7 +2053,8 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 					}
 				}
 			} else if ((alEqual(argc, 4) && alEqual(hn, "bytes-find-byte-in")) ||
-				(alEqual(argc, 3) && alTruthy(xaStrIn(hn, "bytes-find-json-special", "bytes-skip-json-ws")))) {
+				(alEqual(argc, 3) && alTruthy(xaStrIn(hn, "bytes-find-json-special", "bytes-skip-json-ws"))) ||
+				(alEqual(argc, 2) && alEqual(hn, "bytes-find-html-special"))) {
 				if alEqual(idx, 0) {
 					return "str"
 				} else {
@@ -2082,7 +2135,7 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 			if (alEqual(argc, 2) && alEqual(idx, 1) && alEqual(hn, "at")) {
 				return 1
 			} else {
-				return 0
+				return xaWordArgType(hn, argc, idx)
 			}
 		default:
 			return 0
@@ -3333,7 +3386,9 @@ func xaGtypSymType(low any, st0 any) any {
 }
 
 // Explicit-stack evaluator instantiating a raw surface type expression into a generic-unifier term (`"tp"`,
-// `"uv"`, `"g"`, `"?"`, `"values"`, `"fn"`, or base string).
+// `"uv"`, `"g"`, `"?"`, `"values"`, `"fn"`, or base string). A bare name resolves to its `tmap` binding, else
+// to a declared nullary type, else to an implicit module-wide type parameter, else to a builtin or struct name; in
+// a type argument slot its generic type uses as a vector length or row, a shadowed implicit parameter stays itself.
 func xaGtypRawEval(rawt any, tmap any, st0 any, kstk any) any {
 	if ((rawt == nil) || alEqual(rawt, 0)) {
 		return xaGtypRawCont(nil, tmap, st0, kstk)
@@ -3376,8 +3431,12 @@ func xaGtypRawEval(rawt any, tmap any, st0 any, kstk any) any {
 			return xaGtypRawCont(alTail(thit), tmap, st0, kstk)
 		} else {
 			alltp := xaSbGetVal(" ?all_tparams", st0)
-			if alTruthy(xaSbHasP(low, alltp)) {
+			if (xaSbHasP(low, alltp) == nil) {
+				return xaGtypRawCont(xaGtypNormBase(xaGtypSymType(low, st0)), tmap, st0, kstk)
+			} else if (xaTparamShadowedP(low, st0, true) == nil) {
 				return xaGtypRawCont([]any{"tp", low}, tmap, st0, kstk)
+			} else if alTruthy(xaGtypLrSlotP(kstk, st0)) {
+				return xaGtypRawCont(xaGtypLrTerm(low, tmap), tmap, st0, kstk)
 			} else {
 				return xaGtypRawCont(xaGtypNormBase(xaGtypSymType(low, st0)), tmap, st0, kstk)
 			}
@@ -3530,6 +3589,18 @@ func xaGtypSkolemTmap(tps any, acc any) any {
 	}
 }
 
+// Rigid map of the plain (non-effect) parameters of type metadata `tm` (` ?typmeta:<n>`) for reading the raw field
+// types of an instance whose arguments are unknown: each stays the declaration's own parameter even where a declared
+// nullary type shares its name. Nil for a non-generic declaration.
+func xaGtypTmOwnTmap(tm any) any {
+	tps := func() any { if ((tm == nil) || (pairp(nth(1, tm)) == nil)) { return nil }; return xaNtPlainTps(nth(1, tm), nil) }()
+	if (tps == nil) {
+		return nil
+	} else {
+		return xaGtypSkolemTmap(tps, nil)
+	}
+}
+
 // Instantiates a list of raw surface type expressions under a type-parameter substitution map `tmap`.
 func xaGtypRawList(xs any, tmap any, st0 any, acc any) any {
 	if (xs == nil) {
@@ -3549,24 +3620,322 @@ func xaGtypBindTmap(tps any, targs any, tmap any) any {
 }
 
 // Allocates fresh unification variables `("uv" id)` for every generic type parameter referenced in a signature.
-func xaGtypFreshTmapLoop(stk any, alltp any, tmap any, gid any) any {
+// With the module's `st0` (an implicit module-wide parameter set), a name a declared nullary type shadows stays
+// that type in a type-name position (`xa-tparam-shadowed-p`), but a vector length or record row variable spelled
+// with it is still the implicit parameter and gets its variable under `xa-gtyp-lr-key`; `stk` is then the signature
+// `(rawps rawret)`. A nil `st0` marks `alltp` as the signature's own header scope.
+func xaGtypFreshTmapLoop(stk any, alltp any, tmap any, gid any, st0 any) any {
+	return xaGtypFreshTmapWalk(stk, alltp, tmap, gid, st0, stk, nil)
+}
+
+// Worker of `xa-gtyp-fresh-tmap-loop`: `shd` collects the shadowed names met in `sig`, which then binds those it uses
+// as lengths or rows (`xa-gtyp-fresh-lr-loop`).
+func xaGtypFreshTmapWalk(stk any, alltp any, tmap any, gid any, st0 any, sig any, shd any) any {
 	if ((alltp == nil) || (stk == nil)) {
-		return alCons(tmap, gid)
+		if (shd == nil) {
+			return alCons(tmap, gid)
+		} else {
+			return xaGtypFreshLrLoop(xaGtypLrRoots(sig), shd, tmap, gid, st0)
+		}
 	} else {
 		x := alHead(stk)
 		rem := alTail(stk)
 		if symbolp(x) {
 			low := stringDowncase(alStr(x))
-			if ((!(xaSbHasP(low, alltp) == nil)) && (xaSbHasP(low, tmap) == nil)) {
-				return xaGtypFreshTmapLoop(rem, alltp, xaAvlPut(low, []any{"uv", gid}, tmap), (gid + 1))
+			if ((xaSbHasP(low, alltp) == nil) || (!(xaSbHasP(low, tmap) == nil))) {
+				return xaGtypFreshTmapWalk(rem, alltp, tmap, gid, st0, sig, shd)
+			} else if ((st0 == nil) || (xaTparamShadowedP(low, st0, true) == nil)) {
+				return xaGtypFreshTmapWalk(rem, alltp, xaAvlPut(low, []any{"uv", gid}, tmap), (gid + 1), st0, sig, shd)
 			} else {
-				return xaGtypFreshTmapLoop(rem, alltp, tmap, gid)
+				return xaGtypFreshTmapWalk(rem, alltp, tmap, gid, st0, sig, xaAvlPut(low, true, shd))
 			}
 		} else if pairp(x) {
-			return xaGtypFreshTmapLoop(alCons(alHead(x), alCons(alTail(x), rem)), alltp, tmap, gid)
+			return xaGtypFreshTmapWalk(alCons(alHead(x), alCons(alTail(x), rem)), alltp, tmap, gid, st0, sig, shd)
 		} else {
-			return xaGtypFreshTmapLoop(rem, alltp, tmap, gid)
+			return xaGtypFreshTmapWalk(rem, alltp, tmap, gid, st0, sig, shd)
 		}
+	}
+}
+
+// `tmap` key of an implicit parameter used as a vector length or record row variable while a declared nullary type
+// of the same name shadows it in type-name positions, so the two meanings of one spelling never share an entry.
+func xaGtypLrKey(nm any) any {
+	return alCat(" ?lr:", nm)
+}
+
+// Name a `tmap` key spells: the parameter inside an `xa-gtyp-lr-key`, else the key itself.
+func xaGtypLrPlain(k any) any {
+	if (stringp(k) && (alLen(k) > 5) && alTruthy(stringEqAt(k, 0, " ?lr:"))) {
+		return alSub(k, 5, alLen(k))
+	} else {
+		return k
+	}
+}
+
+// Binding `(t . term)` of length or row variable `nm` in `tmap`: its own entry (a header parameter, or an implicit
+// one no declared type shadows), else its `xa-gtyp-lr-key` entry, else nil.
+func xaGtypLrGet(nm any, tmap any) any {
+	hit := xaAvlGet(nm, tmap)
+	if ((!(hit == nil)) || (tmap == nil) || (stringp(nm) == nil)) {
+		return hit
+	} else {
+		return xaAvlGet(xaGtypLrKey(nm), tmap)
+	}
+}
+
+// `xa-gtyp-lr-plain` of every key in `ks`, in order.
+func xaGtypLrPlainList(ks any, acc any) any {
+	if (ks == nil) {
+		return reverse(acc)
+	} else {
+		return xaGtypLrPlainList(alTail(ks), alCons(xaGtypLrPlain(alHead(ks)), acc))
+	}
+}
+
+// Role-scan worklist (`xa-vecn-roles-push`) of a signature `(rawps rawret)`: each parameter type, then the result.
+func xaGtypLrRoots(sig any) any {
+	return xaVecnRolesPushArgs(
+		alHead(sig),
+		func() any { if pairp(alTail(sig)) { return []any{alCons(nth(1, sig), nil)} }; return nil }(),
+	)
+}
+
+// Gives each name of `shd` that the role-scan worklist `stk` meets as a vector length or a record row variable a
+// fresh variable under its `xa-gtyp-lr-key`. Returns `(tmap . gid)`.
+func xaGtypFreshLrLoop(stk any, shd any, tmap any, gid any, st0 any) any {
+	if (stk == nil) {
+		return alCons(tmap, gid)
+	} else {
+		it := alHead(stk)
+		typ := alHead(it)
+		rem := alTail(stk)
+		if ((!(alTail(it) == nil)) && symbolp(typ) && (!(typ == nil))) {
+			low := stringDowncase(alStr(typ))
+			k := xaGtypLrKey(low)
+			if ((!(xaSbHasP(low, shd) == nil)) && (xaSbHasP(k, tmap) == nil)) {
+				return xaGtypFreshLrLoop(rem, shd, xaAvlPut(k, []any{"uv", gid}, tmap), (gid + 1), st0)
+			} else {
+				return xaGtypFreshLrLoop(rem, shd, tmap, gid, st0)
+			}
+		} else if (pairp(typ) && alTruthy(xaProperListP(typ))) {
+			return xaGtypFreshLrLoop(xaGtypLrPush(typ, rem, st0), shd, tmap, gid, st0)
+		} else {
+			return xaGtypFreshLrLoop(rem, shd, tmap, gid, st0)
+		}
+	}
+}
+
+// `xa-vecn-roles-push` of `typ`, except that each argument of a generic declared type application is pushed in the
+// role its parameter has inside that declaration (`xa-gtyp-tparam-role`).
+func xaGtypLrPush(typ any, rem any, st0 any) any {
+	if (xaGtypGenAppTm(typ, st0) == nil) {
+		return xaVecnRolesPush(typ, rem)
+	} else {
+		return xaGtypLrPushTargs(stringDowncase(alStr(alHead(typ))), alTail(typ), 0, st0, rem)
+	}
+}
+
+// Type metadata (` ?typmeta:<name>`) of `typ` when it applies a declared generic struct, ADT or newtype, else nil
+// (a length-indexed vector, a record, a builtin container, or a non-generic head).
+func xaGtypGenAppTm(typ any, st0 any) any {
+	h := alHead(typ)
+	hs := func() any { if (symbolp(h) && (!(h == nil))) { return stringDowncase(alStr(h)) }; return nil }()
+	tm := func() any { if (hs == nil) { return nil }; return xaSbGetVal(alCat(" ?typmeta:", hs), st0) }()
+	if ((tm == nil) ||
+		(!(nth(0, tm) > 0)) ||
+		(!(xaVecnParse(typ) == nil)) ||
+		alTruthy(xaRecTypeP(typ))) {
+		return nil
+	} else {
+		return tm
+	}
+}
+
+// Pushes the type arguments `args` of generic type `hs`, from parameter index `idx` on, each in its parameter's role.
+func xaGtypLrPushTargs(hs any, args any, idx any, st0 any, rem any) any {
+	if (pairp(args) == nil) {
+		return rem
+	} else {
+		return xaGtypLrPushTargs(
+			hs,
+			alTail(args),
+			(idx + 1),
+			st0,
+			alCons(alCons(alHead(args), xaGtypTparamRole(hs, idx, st0)), rem),
+		)
+	}
+}
+
+// Role of the `idx`-th parameter of declared generic type `hs` inside its own definition: t when it only names vector
+// lengths, `row` when it only names record row variables, else nil (a value type, or no such parameter). Passing it
+// as an argument of a declared generic type counts as that type's own parameter's uses, followed transitively
+// (`xa-gtyp-trole-loop`), so nested and self- or mutually recursive length- or row-indexed types keep the role.
+func xaGtypTparamRole(hs any, idx any, st0 any) any {
+	tm := xaSbGetVal(alCat(" ?typmeta:", hs), st0)
+	p := func() any { if ((tm == nil) || (!(nth(0, tm) > 0))) { return nil }; return xaNthSafe(idx, nth(1, tm)) }()
+	if (stringp(p) == nil) {
+		return nil
+	} else {
+		return xaGtypTroleLoop(
+			[]any{alCons(p, xaGtypTmRoleItems(tm))},
+			xaAvlPut(xaGtypTroleKey(hs, idx), true, nil),
+			st0,
+			nil,
+			nil,
+			nil,
+		)
+	}
+}
+
+// Role-scan items (`xa-vecn-roles-push`) of the raw field types of type metadata `tm`, every variant's for an ADT.
+func xaGtypTmRoleItems(tm any) any {
+	return xaVecnRolesPushArgs(
+		func() any { if alTruthy(nth(3, tm)) { return xaDataVarsRawTypes(nth(2, tm), nil) }; return nth(2, tm) }(),
+		nil,
+	)
+}
+
+// Visited-set key of the `idx`-th parameter of declared generic type `hs` in `xa-gtyp-trole-loop`.
+func xaGtypTroleKey(hs any, idx any) any {
+	return alCat(hs, alCat(" ", alStr(idx)))
+}
+
+// Explicit-stack worker of `xa-gtyp-tparam-role`. Each frame `(p . items)` scans role-scan items `(typ . role)` of one
+// declaration for uses of its parameter `p`, accumulating length (`ln`), row (`rw`) and value (`vl`) uses; `vis` holds
+// the `(type, index)` parameters already opened, so a recursive type ends. A value use settles the role at nil.
+func xaGtypTroleLoop(frs any, vis any, st0 any, ln any, rw any, vl any) any {
+	if ((frs == nil) || alTruthy(vl)) {
+		if alTruthy(vl) {
+			return nil
+		} else if alTruthy(ln) {
+			return true
+		} else if alTruthy(rw) {
+			return alSym("row")
+		} else {
+			return nil
+		}
+	} else if (alTail(alHead(frs)) == nil) {
+		return xaGtypTroleLoop(alTail(frs), vis, st0, ln, rw, vl)
+	} else {
+		p := alHead(alHead(frs))
+		it := alHead(alTail(alHead(frs)))
+		typ := alHead(it)
+		role := alTail(it)
+		frs1 := alCons(alCons(p, alTail(alTail(alHead(frs)))), alTail(frs))
+		if (alEq(role, alSym("row")) && symbolp(typ)) {
+			return xaGtypTroleLoop(
+				frs1,
+				vis,
+				st0,
+				ln,
+				alOr(rw, func() any { return alEqual(stringDowncase(alStr(typ)), p) }),
+				vl,
+			)
+		} else if (alTruthy(role) && symbolp(typ)) {
+			return xaGtypTroleLoop(
+				frs1,
+				vis,
+				st0,
+				alOr(ln, func() any { return alEqual(xaVecnLenSymName(typ), p) }),
+				rw,
+				vl,
+			)
+		} else if symbolp(typ) {
+			return xaGtypTroleLoop(frs1, vis, st0, ln, rw, alEqual(stringDowncase(alStr(typ)), p))
+		} else if (pairp(typ) && alTruthy(xaProperListP(typ))) {
+			tm := xaGtypGenAppTm(typ, st0)
+			if (tm == nil) {
+				return xaGtypTroleLoop(
+					alCons(alCons(p, xaVecnRolesPush(typ, alTail(alHead(frs1)))), alTail(frs1)),
+					vis,
+					st0,
+					ln,
+					rw,
+					vl,
+				)
+			} else {
+				return xaGtypTroleTargs(
+					stringDowncase(alStr(alHead(typ))),
+					tm,
+					alTail(typ),
+					0,
+					frs1,
+					vis,
+					st0,
+					ln,
+					rw,
+					vl,
+				)
+			}
+		} else {
+			return xaGtypTroleLoop(frs1, vis, st0, ln, rw, vl)
+		}
+	}
+}
+
+// Scans the arguments `args` of a declared generic application `hs` (metadata `tm`) from parameter index `idx` on, for
+// the parameter `p` of the top frame of `frs`. An argument spelling exactly `p` opens a frame below the top one for
+// `hs`'s own parameter at that index, once per `vis` entry; every other argument is pushed in value position.
+func xaGtypTroleTargs(hs any, tm any, args any, idx any, frs any, vis any, st0 any, ln any, rw any, vl any) any {
+	if (pairp(args) == nil) {
+		return xaGtypTroleLoop(frs, vis, st0, ln, rw, vl)
+	} else {
+		a := alHead(args)
+		top := alHead(frs)
+		q := xaNthSafe(idx, nth(1, tm))
+		k := xaGtypTroleKey(hs, idx)
+		if ((a == nil) ||
+			(symbolp(a) == nil) ||
+			(stringp(q) == nil) ||
+			(alEqual(stringDowncase(alStr(a)), alHead(top)) == nil)) {
+			return xaGtypTroleTargs(
+				hs,
+				tm,
+				alTail(args),
+				(idx + 1),
+				alCons(alCons(alHead(top), alCons(alCons(a, nil), alTail(top))), alTail(frs)),
+				vis,
+				st0,
+				ln,
+				rw,
+				vl,
+			)
+		} else if (!(xaSbHasP(k, vis) == nil)) {
+			return xaGtypTroleTargs(hs, tm, alTail(args), (idx + 1), frs, vis, st0, ln, rw, vl)
+		} else {
+			return xaGtypTroleTargs(
+				hs,
+				tm,
+				alTail(args),
+				(idx + 1),
+				alCons(top, alCons(alCons(q, xaGtypTmRoleItems(tm)), alTail(frs))),
+				xaAvlPut(k, true, vis),
+				st0,
+				ln,
+				rw,
+				vl,
+			)
+		}
+	}
+}
+
+// True when the innermost frame of `xa-gtyp-raw-eval`'s stack `kstk` is a type argument slot that its declared
+// generic type uses as a vector length or record row variable (`xa-gtyp-tparam-role`).
+func xaGtypLrSlotP(kstk any, st0 any) any {
+	fr := func() any { if pairp(kstk) { return alHead(kstk) }; return nil }()
+	return (pairp(fr) &&
+		alEqual(alHead(fr), 0) &&
+		stringp(nth(1, fr)) &&
+		(!(xaGtypTparamRole(nth(1, fr), xaListLen(nth(2, fr)), st0) == nil)))
+}
+
+// Term of implicit length or row variable `low` in `tmap` (`xa-gtyp-lr-get`), else its rigid `("tp" low)`.
+func xaGtypLrTerm(low any, tmap any) any {
+	h := xaGtypLrGet(low, tmap)
+	if (h == nil) {
+		return []any{"tp", low}
+	} else {
+		return alTail(h)
 	}
 }
 
@@ -3587,7 +3956,7 @@ func xaGtypVariantBottom(params any, used any, tmap any) any {
 func xaGtypVariantTmap(params any, fields any, tmap any) any {
 	return xaGtypVariantBottom(
 		params,
-		alHead(xaGtypFreshTmapLoop([]any{fields}, xaStrListToAvl(params, nil), nil, 0)),
+		alHead(xaGtypFreshTmapLoop([]any{fields}, xaStrListToAvl(params, nil), nil, 0, nil)),
 		tmap,
 	)
 }

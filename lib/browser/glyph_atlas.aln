@@ -16,14 +16,18 @@
           GlyphAtlas make-glyphatlas glyphatlas-p
           glyphatlas-entries glyphatlas-count glyphatlas-bytes
           glyph-atlas-new glyph-atlas-lookup glyph-atlas-warm-ascii
-          glyph-atlas-warm-text glyph-atlas-warm-sizes
+          glyph-atlas-warm-text glyph-atlas-warm-sizes glyph-atlas-warm-metrics glyph-atlas-ensure-text
+          glyph-atlas-covers-text?
           glyph-atlas-draw-text! glyph-atlas-measure-q4
           ThemePalette make-themepalette themepalette-p
           themepalette-bg themepalette-surface themepalette-fg themepalette-muted
           themepalette-accent themepalette-border themepalette-selection themepalette-focus
           theme-dark theme-light)
 
+  (import result :as res)
   (import raster :as r)
+  (import raster_scan :as sc)
+  (import raster_path :as rp)
   (import ttf :as ttf)
   (import browser.limits :as lim)
 
@@ -39,10 +43,12 @@
     (alpha u8-vec))
 
   ;; Bounded TrueType glyph coverage atlas enforcing BrowserLimits entry and byte budgets.
+  ;; Includes per-size 95-entry ASCII (32..126) direct-index tables for O(1) zero-map text blitting.
   (struct GlyphAtlas
     (entries (map i64 AtlasGlyph))
     (count i64)
-    (bytes i64))
+    (bytes i64)
+    (ascii-tables (map i64 (vec (? AtlasGlyph)))))
 
   ;; Semantic color palette for prefers-color-scheme (dark / light) and interactive widgets.
   (struct ThemePalette
@@ -63,34 +69,39 @@
   (def theme-light () -> ThemePalette
     (make-themepalette 4294967295 4143381759 522394367 1466071295 164716543 3487344639 164716368 164716543))
 
-  ;; Build exact 15-bit packed 3x5 bitmap mask for one ASCII codepoint.
-  (def- glyph3x5-val ((ch0 i64)) -> i64
-    (let ((ch (if (and (fx>= ch0 97) (fx<= ch0 122)) (fx- ch0 32) ch0)))
-      (cond
-        ((fx= ch 65) 11117) ((fx= ch 66) 27502) ((fx= ch 67) 14627) ((fx= ch 68) 27501)
-        ((fx= ch 69) 31183) ((fx= ch 70) 31180) ((fx= ch 71) 14699) ((fx= ch 72) 23533)
-        ((fx= ch 73) 29847) ((fx= ch 74) 4694)  ((fx= ch 75) 23469) ((fx= ch 76) 18727)
-        ((fx= ch 77) 24557) ((fx= ch 78) 23549) ((fx= ch 79) 11114) ((fx= ch 80) 27500)
-        ((fx= ch 81) 11131) ((fx= ch 82) 27509) ((fx= ch 83) 14478) ((fx= ch 84) 29842)
-        ((fx= ch 85) 23407) ((fx= ch 86) 23402) ((fx= ch 87) 23421) ((fx= ch 88) 23213)
-        ((fx= ch 89) 23186) ((fx= ch 90) 29351)
-        ((fx= ch 48) 11114) ((fx= ch 49) 11415) ((fx= ch 50) 25255) ((fx= ch 51) 25230)
-        ((fx= ch 52) 23497) ((fx= ch 53) 31118) ((fx= ch 54) 14831) ((fx= ch 55) 29257)
-        ((fx= ch 56) 31599) ((fx= ch 57) 11150)
-        ((fx= ch 45) 448)   ((fx= ch 46) 2)     ((fx= ch 58) 1040)  ((fx= ch 47) 5956)
-        ((fx= ch 33) 9362)  ((fx= ch 40) 5410)  ((fx= ch 41) 17492) ((fx= ch 61) 3640)
-        ((fx= ch 43) 1488)  ((fx= ch 44) 18)    ((fx= ch 35) 11245) ((fx= ch 63) 25154)
-        ((fx= ch 95) 7)     ((fx= ch 32) 0)     (t 11114))))
-
-  ;; Fill 128-entry ASCII lookup table for O(1) branch-free glyph lookup.
-  (def- fill-lut-loop! ((v !i64-vec) (i i64)) -> i64-vec
+  ;; Fill 128-entry ASCII lookup table from a compile-time packed 512-byte table.
+  (def- fill-lut-from-bytes! ((v !i64-vec) (tbl str) (i i64)) -> i64-vec
     (if (fx>= i 128)
       v
-      (fill-lut-loop! (i64-vec-set v i (glyph3x5-val i)) (fx+ i 1))))
+      (fill-lut-from-bytes! (i64-vec-set v i (bytes-u32-at tbl (fxshl i 2))) tbl (fx+ i 1))))
 
-  ;; Build a 128-entry ASCII 3x5 glyph lookup table (allocate once per frame).
+  ;; Compile-time macro generating the 512-byte RO 128-entry 3x5 ASCII glyph mask table.
+  (defmacro glyph3x5-ro-bytes ()
+    (let* ((gval (lambda (ch0)
+                   (let ((ch (if (and (>= ch0 97) (<= ch0 122)) (- ch0 32) ch0)))
+                     (cond
+                       ((= ch 65) 11117) ((= ch 66) 27502) ((= ch 67) 14627) ((= ch 68) 27501)
+                       ((= ch 69) 31183) ((= ch 70) 31180) ((= ch 71) 14699) ((= ch 72) 23533)
+                       ((= ch 73) 29847) ((= ch 74) 4694)  ((= ch 75) 23469) ((= ch 76) 18727)
+                       ((= ch 77) 24557) ((= ch 78) 23549) ((= ch 79) 11114) ((= ch 80) 27500)
+                       ((= ch 81) 11131) ((= ch 82) 27509) ((= ch 83) 14478) ((= ch 84) 29842)
+                       ((= ch 85) 23407) ((= ch 86) 23402) ((= ch 87) 23421) ((= ch 88) 23213)
+                       ((= ch 89) 23186) ((= ch 90) 29351)
+                       ((= ch 48) 11114) ((= ch 49) 11415) ((= ch 50) 25255) ((= ch 51) 25230)
+                       ((= ch 52) 23497) ((= ch 53) 31118) ((= ch 54) 14831) ((= ch 55) 29257)
+                       ((= ch 56) 31599) ((= ch 57) 11150)
+                       ((= ch 45) 448)   ((= ch 46) 2)     ((= ch 58) 1040)  ((= ch 47) 5956)
+                       ((= ch 33) 9362)  ((= ch 40) 5410)  ((= ch 41) 17492) ((= ch 61) 3640)
+                       ((= ch 43) 1488)  ((= ch 44) 18)    ((= ch 35) 11245) ((= ch 63) 25154)
+                       ((= ch 95) 7)     ((= ch 32) 0)     (t 11114)))))
+           (loop (lambda (self i acc)
+                   (if (= i 128) (bytes-concat (reverse acc))
+                     (self self (+ i 1) (cons (bytes-u32 (gval i)) acc))))))
+      (loop loop 0 nil)))
+
+  ;; Build a 128-entry ASCII 3x5 glyph lookup table from compile-time RO bytes.
   (def make-glyph3x5-lut () -> i64-vec
-    (fill-lut-loop! (i64-vec-make 128 0) 0))
+    (fill-lut-from-bytes! (i64-vec-make 128 0) (glyph3x5-ro-bytes) 0))
 
   ;; Build a solid RGBA pixel run string of length `npx` pixels for fast memcpy glyph blits.
   (def- make-px-run ((npx i64) (rr i64) (gg i64) (bb i64) (aa i64) (sb !strbuf)) -> str
@@ -124,29 +135,29 @@
            (cat f b b) (cat f b f) (cat f f b) (cat f f f))))
 
   ;; Unrolled 5-row sc=2 interior text loop over known solid background using pre-baked 24-byte pattern lookup.
-  (def- draw-str-pat8-sc2-loop! ((buf !u8-vec) (base i64) (stride i64) (s2 i64) (lut i64-vec)
+  (def- draw-str-pat8-sc2-loop! ((buf !u8-vec) (base i64) (stride i64) (s2 i64) (ro str)
                                  (pat8 (vec str)) (txt str) (i i64) (n i64)) -> !u8-vec
     (if (fx>= i n)
       buf
       (let* ((ch (byte txt i))
-             (mask (if (fx< ch 128) (i64-vec-ref lut ch) 11114)))
+             (mask (if (fx< ch 128) (bytes-u32-at ro (fxshl ch 2)) 11114)))
         (if (fx= mask 0)
-          (draw-str-pat8-sc2-loop! buf (fx+ base 32) stride s2 lut pat8 txt (fx+ i 1) n)
+          (draw-str-pat8-sc2-loop! buf (fx+ base 32) stride s2 ro pat8 txt (fx+ i 1) n)
           (let* ((p0 (fxand (fxshr mask 12) 7))
                  (p1 (fxand (fxshr mask 9) 7))
                  (p2 (fxand (fxshr mask 6) 7))
                  (p3 (fxand (fxshr mask 3) 7))
                  (p4 (fxand mask 7))
-                 ((b0 !u8-vec) (if (fx= p0 0) buf (let ((s (at pat8 p0))) (u8-vec-copy-str (u8-vec-copy-str buf base s) (fx+ base stride) s))))
+                 ((b0 !u8-vec) (if (fx= p0 0) buf (let ((s (at pat8 p0))) (u8-vec-copy-str-2d buf base stride 2 s))))
                  (y1 (fx+ base s2))
-                 ((b1 !u8-vec) (if (fx= p1 0) b0 (let ((s (at pat8 p1))) (u8-vec-copy-str (u8-vec-copy-str b0 y1 s) (fx+ y1 stride) s))))
+                 ((b1 !u8-vec) (if (fx= p1 0) b0 (let ((s (at pat8 p1))) (u8-vec-copy-str-2d b0 y1 stride 2 s))))
                  (y2 (fx+ y1 s2))
-                 ((b2 !u8-vec) (if (fx= p2 0) b1 (let ((s (at pat8 p2))) (u8-vec-copy-str (u8-vec-copy-str b1 y2 s) (fx+ y2 stride) s))))
+                 ((b2 !u8-vec) (if (fx= p2 0) b1 (let ((s (at pat8 p2))) (u8-vec-copy-str-2d b1 y2 stride 2 s))))
                  (y3 (fx+ y2 s2))
-                 ((b3 !u8-vec) (if (fx= p3 0) b2 (let ((s (at pat8 p3))) (u8-vec-copy-str (u8-vec-copy-str b2 y3 s) (fx+ y3 stride) s))))
+                 ((b3 !u8-vec) (if (fx= p3 0) b2 (let ((s (at pat8 p3))) (u8-vec-copy-str-2d b2 y3 stride 2 s))))
                  (y4 (fx+ y3 s2))
-                 ((b4 !u8-vec) (if (fx= p4 0) b3 (let ((s (at pat8 p4))) (u8-vec-copy-str (u8-vec-copy-str b3 y4 s) (fx+ y4 stride) s)))))
-            (draw-str-pat8-sc2-loop! b4 (fx+ base 32) stride s2 lut pat8 txt (fx+ i 1) n))))))
+                 ((b4 !u8-vec) (if (fx= p4 0) b3 (let ((s (at pat8 p4))) (u8-vec-copy-str-2d b3 y4 stride 2 s)))))
+            (draw-str-pat8-sc2-loop! b4 (fx+ base 32) stride s2 ro pat8 txt (fx+ i 1) n))))))
 
   ;; Fast sc=2 opaque text blitter for substring range `[i0 .. i1)` when all chars lie inside clip & known opaque bg.
   (def draw-text-pat8-sc2-range! ((buf !u8-vec) (w i64) (lut i64-vec) (pat8 (vec str))
@@ -155,7 +166,7 @@
       buf
       (let* ((stride (fxshl w 2))
              (base (fxshl (fx+ (fx* y w) x) 2)))
-        (draw-str-pat8-sc2-loop! buf base stride (fxshl stride 1) lut pat8 txt i0 i1))))
+        (draw-str-pat8-sc2-loop! buf base stride (fxshl stride 1) (glyph3x5-ro-bytes) pat8 txt i0 i1))))
 
   ;; Fast sc=2 opaque text blitter when entire run lies strictly inside clip AND known opaque background rect.
   (def draw-text-pat8-sc2! ((buf !u8-vec) (w i64) (lut i64-vec) (pat8 (vec str))
@@ -180,6 +191,7 @@
              (cell (if (fx= idx 0) "" (cat (cat sa bg-gap) sc))))
         (fill-pat64-loop p8 b0 bg-gap (fx+ idx 1) (cons cell acc)))))
 
+  ;; Build the 72-entry sc=2 character-pair pattern table for opaque `fg` text on a known solid opaque `bg`.
   (def make-text-pat64-sc2 ((fg-rgba i64) (bg-rgba i64)) -> (vec str)
     (let* ((p8 (make-text-pat8-sc2 fg-rgba bg-rgba))
            (b (make-px-run 2 (fxand (fxshr bg-rgba 24) 255) (fxand (fxshr bg-rgba 16) 255)
@@ -187,37 +199,37 @@
            (b0 (cat (cat b b) b)))
       (fill-pat64-loop p8 b0 b 0 nil)))
 
-  ;; 2-character-per-step unrolled 5-row sc=2 interior text blitter using L1-resident 72-entry pair table `pat64`.
-  ;; Processes two glyphs `[i, i+1]` per iteration (56 B/row = 14 px), with zero-alloc single-char tail (`64..71`).
-  (def- draw-str-pat64-sc2-loop! ((buf !u8-vec) (base i64) (stride i64) (s2 i64) (lut i64-vec)
+  ;; 2-character-per-step unrolled 5-row sc=2 interior text blitter using L1-resident 72-entry pair table `pat64`
+  ;; and compile-time RO 3x5 glyph table (zero per-frame LUT allocation!).
+  (def- draw-str-pat64-sc2-loop! ((buf !u8-vec) (base i64) (stride i64) (s2 i64) (ro str)
                                   (pat64 (vec str)) (txt str) (i i64) (n i64)) -> !u8-vec
     (cond
       ((fx>= i n) buf)
       ((fx< (fx+ i 1) n)
        (let* ((c0 (byte txt i))
               (c1 (byte txt (fx+ i 1)))
-              (m0 (if (fx< c0 128) (i64-vec-ref lut c0) 11114))
-              (m1 (if (fx< c1 128) (i64-vec-ref lut c1) 11114)))
+              (m0 (if (fx< c0 128) (bytes-u32-at ro (fxshl c0 2)) 11114))
+              (m1 (if (fx< c1 128) (bytes-u32-at ro (fxshl c1 2)) 11114)))
          (if (fx= (fxor m0 m1) 0)
-           (draw-str-pat64-sc2-loop! buf (fx+ base 64) stride s2 lut pat64 txt (fx+ i 2) n)
+           (draw-str-pat64-sc2-loop! buf (fx+ base 64) stride s2 ro pat64 txt (fx+ i 2) n)
            (let* ((k0 (fxor (fxshl (fxand (fxshr m0 12) 7) 3) (fxand (fxshr m1 12) 7)))
                   (k1 (fxor (fxshl (fxand (fxshr m0 9) 7) 3) (fxand (fxshr m1 9) 7)))
                   (k2 (fxor (fxshl (fxand (fxshr m0 6) 7) 3) (fxand (fxshr m1 6) 7)))
                   (k3 (fxor (fxshl (fxand (fxshr m0 3) 7) 3) (fxand (fxshr m1 3) 7)))
                   (k4 (fxor (fxshl (fxand m0 7) 3) (fxand m1 7)))
-                  ((b0 !u8-vec) (if (fx= k0 0) buf (let ((s (at pat64 k0))) (u8-vec-copy-str (u8-vec-copy-str buf base s) (fx+ base stride) s))))
+                  ((b0 !u8-vec) (if (fx= k0 0) buf (let ((s (at pat64 k0))) (u8-vec-copy-str-2d buf base stride 2 s))))
                   (y1 (fx+ base s2))
-                  ((b1 !u8-vec) (if (fx= k1 0) b0 (let ((s (at pat64 k1))) (u8-vec-copy-str (u8-vec-copy-str b0 y1 s) (fx+ y1 stride) s))))
+                  ((b1 !u8-vec) (if (fx= k1 0) b0 (let ((s (at pat64 k1))) (u8-vec-copy-str-2d b0 y1 stride 2 s))))
                   (y2 (fx+ y1 s2))
-                  ((b2 !u8-vec) (if (fx= k2 0) b1 (let ((s (at pat64 k2))) (u8-vec-copy-str (u8-vec-copy-str b1 y2 s) (fx+ y2 stride) s))))
+                  ((b2 !u8-vec) (if (fx= k2 0) b1 (let ((s (at pat64 k2))) (u8-vec-copy-str-2d b1 y2 stride 2 s))))
                   (y3 (fx+ y2 s2))
-                  ((b3 !u8-vec) (if (fx= k3 0) b2 (let ((s (at pat64 k3))) (u8-vec-copy-str (u8-vec-copy-str b2 y3 s) (fx+ y3 stride) s))))
+                  ((b3 !u8-vec) (if (fx= k3 0) b2 (let ((s (at pat64 k3))) (u8-vec-copy-str-2d b2 y3 stride 2 s))))
                   (y4 (fx+ y3 s2))
-                  ((b4 !u8-vec) (if (fx= k4 0) b3 (let ((s (at pat64 k4))) (u8-vec-copy-str (u8-vec-copy-str b3 y4 s) (fx+ y4 stride) s)))))
-             (draw-str-pat64-sc2-loop! b4 (fx+ base 64) stride s2 lut pat64 txt (fx+ i 2) n)))))
+                  ((b4 !u8-vec) (if (fx= k4 0) b3 (let ((s (at pat64 k4))) (u8-vec-copy-str-2d b3 y4 stride 2 s)))))
+             (draw-str-pat64-sc2-loop! b4 (fx+ base 64) stride s2 ro pat64 txt (fx+ i 2) n)))))
       (t
        (let* ((c0 (byte txt i))
-              (m0 (if (fx< c0 128) (i64-vec-ref lut c0) 11114)))
+              (m0 (if (fx< c0 128) (bytes-u32-at ro (fxshl c0 2)) 11114)))
          (if (fx= m0 0)
            buf
            (let* ((p0 (fxand (fxshr m0 12) 7))
@@ -225,15 +237,15 @@
                   (p2 (fxand (fxshr m0 6) 7))
                   (p3 (fxand (fxshr m0 3) 7))
                   (p4 (fxand m0 7))
-                  ((b0 !u8-vec) (if (fx= p0 0) buf (let ((s (at pat64 (fx+ 64 p0)))) (u8-vec-copy-str (u8-vec-copy-str buf base s) (fx+ base stride) s))))
+                  ((b0 !u8-vec) (if (fx= p0 0) buf (let ((s (at pat64 (fx+ 64 p0)))) (u8-vec-copy-str-2d buf base stride 2 s))))
                   (y1 (fx+ base s2))
-                  ((b1 !u8-vec) (if (fx= p1 0) b0 (let ((s (at pat64 (fx+ 64 p1)))) (u8-vec-copy-str (u8-vec-copy-str b0 y1 s) (fx+ y1 stride) s))))
+                  ((b1 !u8-vec) (if (fx= p1 0) b0 (let ((s (at pat64 (fx+ 64 p1)))) (u8-vec-copy-str-2d b0 y1 stride 2 s))))
                   (y2 (fx+ y1 s2))
-                  ((b2 !u8-vec) (if (fx= p2 0) b1 (let ((s (at pat64 (fx+ 64 p2)))) (u8-vec-copy-str (u8-vec-copy-str b1 y2 s) (fx+ y2 stride) s))))
+                  ((b2 !u8-vec) (if (fx= p2 0) b1 (let ((s (at pat64 (fx+ 64 p2)))) (u8-vec-copy-str-2d b1 y2 stride 2 s))))
                   (y3 (fx+ y2 s2))
-                  ((b3 !u8-vec) (if (fx= p3 0) b2 (let ((s (at pat64 (fx+ 64 p3)))) (u8-vec-copy-str (u8-vec-copy-str b2 y3 s) (fx+ y3 stride) s))))
+                  ((b3 !u8-vec) (if (fx= p3 0) b2 (let ((s (at pat64 (fx+ 64 p3)))) (u8-vec-copy-str-2d b2 y3 stride 2 s))))
                   (y4 (fx+ y3 s2)))
-             (if (fx= p4 0) b3 (let ((s (at pat64 (fx+ 64 p4)))) (u8-vec-copy-str (u8-vec-copy-str b3 y4 s) (fx+ y4 stride) s)))))))))
+             (if (fx= p4 0) b3 (let ((s (at pat64 (fx+ 64 p4)))) (u8-vec-copy-str-2d b3 y4 stride 2 s)))))))))
 
   ;; Fast 2-char-paired sc=2 opaque text blitter for `[i0 .. i1)` strictly inside clip & known solid opaque bg.
   (def draw-text-pat64-sc2-range! ((buf !u8-vec) (w i64) (lut i64-vec) (pat64 (vec str))
@@ -242,8 +254,9 @@
       buf
       (let* ((stride (fxshl w 2))
              (base (fxshl (fx+ (fx* y w) x) 2)))
-        (draw-str-pat64-sc2-loop! buf base stride (fxshl stride 1) lut pat64 txt i0 i1))))
+        (draw-str-pat64-sc2-loop! buf base stride (fxshl stride 1) (glyph3x5-ro-bytes) pat64 txt i0 i1))))
 
+  ;; Fast 2-char-paired sc=2 opaque text blitter for the whole string (see `draw-text-pat64-sc2-range!`).
   (def draw-text-pat64-sc2! ((buf !u8-vec) (w i64) (lut i64-vec) (pat64 (vec str))
                              (txt str) (x i64) (y i64)) -> !u8-vec
     (draw-text-pat64-sc2-range! buf w lut pat64 txt 0 (len txt) x y))
@@ -261,11 +274,20 @@
       ((fx= pat 1) (u8-vec-copy-str buf (fx+ base (fxshl scb 1)) sp1))
       (t buf)))
 
-  ;; Blit one 3-bit glyph row (`pat` in 0..7) at byte offset `base` across `sc` vertical scanlines (unrolled for sc=1,2,4).
+  ;; Blit one 3-bit glyph row (`pat` in 0..7) at byte offset `base` across `sc` vertical scanlines (unrolled for sc=1,2,4,5).
   (def- blit-3bit-lines! ((buf !u8-vec) (base i64) (stride i64) (sc i64) (scb i64) (pat i64)
                           (sp1 str) (sp2 str) (sp3 str)) -> !u8-vec
     (cond
       ((or (fx<= sc 0) (fx= pat 0)) buf)
+      ((fx= sc 5)
+       (let* (((b1 !u8-vec) (blit-3bit-row1! buf base scb pat sp1 sp2 sp3))
+              (o1 (fx+ base stride))
+              ((b2 !u8-vec) (blit-3bit-row1! b1 o1 scb pat sp1 sp2 sp3))
+              (o2 (fx+ o1 stride))
+              ((b3 !u8-vec) (blit-3bit-row1! b2 o2 scb pat sp1 sp2 sp3))
+              (o3 (fx+ o2 stride))
+              ((b4 !u8-vec) (blit-3bit-row1! b3 o3 scb pat sp1 sp2 sp3)))
+         (blit-3bit-row1! b4 (fx+ o3 stride) scb pat sp1 sp2 sp3)))
       ((fx= sc 4)
        (let* (((b1 !u8-vec) (blit-3bit-row1! buf base scb pat sp1 sp2 sp3))
               (o1 (fx+ base stride))
@@ -273,6 +295,11 @@
               (o2 (fx+ o1 stride))
               ((b3 !u8-vec) (blit-3bit-row1! b2 o2 scb pat sp1 sp2 sp3)))
          (blit-3bit-row1! b3 (fx+ o2 stride) scb pat sp1 sp2 sp3)))
+      ((fx= sc 3)
+       (let* (((b1 !u8-vec) (blit-3bit-row1! buf base scb pat sp1 sp2 sp3))
+              (o1 (fx+ base stride))
+              ((b2 !u8-vec) (blit-3bit-row1! b1 o1 scb pat sp1 sp2 sp3)))
+         (blit-3bit-row1! b2 (fx+ o1 stride) scb pat sp1 sp2 sp3)))
       ((fx= sc 2)
        (let (((b1 !u8-vec) (blit-3bit-row1! buf base scb pat sp1 sp2 sp3)))
          (blit-3bit-row1! b1 (fx+ base stride) scb pat sp1 sp2 sp3)))
@@ -305,44 +332,44 @@
              ((b1 !u8-vec)
                (cond
                  ((fx= pat 0) buf)
-                 ((fx= pat 7) (u8-vec-copy-str (u8-vec-copy-str buf base sp3) (fx+ base stride) sp3))
+                 ((fx= pat 7) (u8-vec-copy-str-2d buf base stride 2 sp3))
                  ((fx= pat 5)
                   (let* (((a1 !u8-vec) (u8-vec-copy-str (u8-vec-copy-str buf base sp1) (fx+ base scb2) sp1))
                          (b2 (fx+ base stride)))
                     (u8-vec-copy-str (u8-vec-copy-str a1 b2 sp1) (fx+ b2 scb2) sp1)))
-                 ((fx= pat 6) (u8-vec-copy-str (u8-vec-copy-str buf base sp2) (fx+ base stride) sp2))
-                 ((fx= pat 3) (u8-vec-copy-str (u8-vec-copy-str buf (fx+ base scb) sp2) (fx+ (fx+ base stride) scb) sp2))
-                 ((fx= pat 4) (u8-vec-copy-str (u8-vec-copy-str buf base sp1) (fx+ base stride) sp1))
-                 ((fx= pat 2) (u8-vec-copy-str (u8-vec-copy-str buf (fx+ base scb) sp1) (fx+ (fx+ base stride) scb) sp1))
-                 (t (u8-vec-copy-str (u8-vec-copy-str buf (fx+ base scb2) sp1) (fx+ (fx+ base stride) scb2) sp1)))))
+                 ((fx= pat 6) (u8-vec-copy-str-2d buf base stride 2 sp2))
+                 ((fx= pat 3) (u8-vec-copy-str-2d buf (fx+ base scb) stride 2 sp2))
+                 ((fx= pat 4) (u8-vec-copy-str-2d buf base stride 2 sp1))
+                 ((fx= pat 2) (u8-vec-copy-str-2d buf (fx+ base scb) stride 2 sp1))
+                 (t (u8-vec-copy-str-2d buf (fx+ base scb2) stride 2 sp1)))))
         (blit-glyph-sc2! b1 (fx+ base row-step) stride row-step scb scb2 mask (fx- r 1) sp1 sp2 sp3))))
 
   ;; Fast interior string loop specialized for sc=2 (most body/heading UI text): zero helper stack frames!
   (def- draw-str-interior-sc2! ((buf !u8-vec) (base i64) (stride i64) (row-step i64) (advb i64)
-                                (lut i64-vec) (txt str) (i i64) (n i64) (sp1 str) (sp2 str) (sp3 str)) -> !u8-vec
+                                (ro str) (txt str) (i i64) (n i64) (sp1 str) (sp2 str) (sp3 str)) -> !u8-vec
     (if (fx>= i n)
       buf
       (let* ((ch (byte txt i))
-             (mask (if (fx< ch 128) (i64-vec-ref lut ch) 11114))
+             (mask (if (fx< ch 128) (bytes-u32-at ro (fxshl ch 2)) 11114))
              ((b1 !u8-vec) (if (fx= mask 0)
                              buf
                              (blit-glyph-sc2! buf base stride row-step 8 16 mask 4 sp1 sp2 sp3))))
-        (draw-str-interior-sc2! b1 (fx+ base advb) stride row-step advb lut txt (fx+ i 1) n sp1 sp2 sp3))))
+        (draw-str-interior-sc2! b1 (fx+ base advb) stride row-step advb ro txt (fx+ i 1) n sp1 sp2 sp3))))
 
   ;; Fast interior string loop when entire text run lies strictly inside clip & framebuffer (opaque aa=255).
   (def- draw-str-interior! ((buf !u8-vec) (base i64) (stride i64) (row-step i64) (sc i64) (scb i64) (advb i64)
-                            (lut i64-vec) (txt str) (i i64) (n i64) (sp1 str) (sp2 str) (sp3 str)) -> !u8-vec
+                            (ro str) (txt str) (i i64) (n i64) (sp1 str) (sp2 str) (sp3 str)) -> !u8-vec
     (cond
       ((fx= sc 2)
-       (draw-str-interior-sc2! buf base stride row-step advb lut txt i n sp1 sp2 sp3))
+       (draw-str-interior-sc2! buf base stride row-step advb ro txt i n sp1 sp2 sp3))
       ((fx>= i n) buf)
       (t
        (let* ((ch (byte txt i))
-              (mask (if (fx< ch 128) (i64-vec-ref lut ch) 11114))
+              (mask (if (fx< ch 128) (bytes-u32-at ro (fxshl ch 2)) 11114))
               ((b1 !u8-vec) (if (fx= mask 0)
                               buf
                               (blit-glyph-interior! buf base stride row-step sc scb mask sp1 sp2 sp3))))
-         (draw-str-interior! b1 (fx+ base advb) stride row-step sc scb advb lut txt (fx+ i 1) n sp1 sp2 sp3)))))
+         (draw-str-interior! b1 (fx+ base advb) stride row-step sc scb advb ro txt (fx+ i 1) n sp1 sp2 sp3)))))
 
   ;; Clipped fallback pixel blender for edge-straddling or translucent 3x5 glyphs.
   (def- blend-px-clipped! ((buf !u8-vec) (w i64) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)
@@ -386,12 +413,12 @@
   ;; Mixed clip/interior loop when string straddles horizontal or vertical clip edges.
   (def- draw-str-mixed! ((buf !u8-vec) (w i64) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)
                          (stride i64) (row-step i64) (sc i64) (scb i64) (gw i64) (gh i64) (adv i64)
-                         (lut i64-vec) (txt str) (i i64) (n i64) (x i64) (y i64)
+                         (ro str) (txt str) (i i64) (n i64) (x i64) (y i64)
                          (rr i64) (gg i64) (bb i64) (aa i64) (sp1 str) (sp2 str) (sp3 str)) -> !u8-vec
     (if (or (fx>= i n) (fx>= x cx1))
       buf
       (let* ((ch (byte txt i))
-             (mask (if (fx< ch 128) (i64-vec-ref lut ch) 11114))
+             (mask (if (fx< ch 128) (bytes-u32-at ro (fxshl ch 2)) 11114))
              ((b1 !u8-vec)
                (cond
                  ((or (fx= mask 0) (fx<= (fx+ x gw) cx0)) buf)
@@ -400,7 +427,7 @@
                     (blit-glyph-sc2! buf (fxshl (fx+ (fx* y w) x) 2) stride row-step 8 16 mask 4 sp1 sp2 sp3)
                     (blit-glyph-interior! buf (fxshl (fx+ (fx* y w) x) 2) stride row-step sc scb mask sp1 sp2 sp3)))
                  (t (draw-glyph-clipped! buf w cx0 cy0 cx1 cy1 mask x y sc 0 0 rr gg bb aa)))))
-        (draw-str-mixed! b1 w cx0 cy0 cx1 cy1 stride row-step sc scb gw gh adv lut txt (fx+ i 1) n
+        (draw-str-mixed! b1 w cx0 cy0 cx1 cy1 stride row-step sc scb gw gh adv ro txt (fx+ i 1) n
           (fx+ x adv) y rr gg bb aa sp1 sp2 sp3))))
 
   ;; Ultra-fast clipped 3x5 bitmap string renderer reusing pre-built `(sp1 sp2 sp3)` spans (ZERO per-string allocations!).
@@ -417,17 +444,19 @@
            (gh (fx* sc 5))
            (adv (fx* sc 4))
            (tot-w (fx* n adv)))
-      (if (or (fx<= n 0) (fx<= sc 0) (fx> sc 64) (fx= aa 0) (fx>= cx0 cx1) (fx>= cy0 cy1)
+      (if (or (fx<= w 0) (fx<= h 0) (fx> w 16384) (fx> h 16384) (fx< (u8-vec-len buf) (fxshl (fx* w h) 2))
+              (fx<= n 0) (fx<= sc 0) (fx> sc 64) (fx= aa 0) (fx>= cx0 cx1) (fx>= cy0 cy1)
               (fx>= x cx1) (fx<= (fx+ x tot-w) cx0) (fx>= y cy1) (fx<= (fx+ y gh) cy0))
         buf
         (let* ((stride (fxshl w 2))
                (row-step (fx* stride sc))
-               (scb (fxshl sc 2)))
+               (scb (fxshl sc 2))
+               (ro (glyph3x5-ro-bytes)))
           (if (and (fx= aa 255) (fx>= x cx0) (fx<= (fx+ x tot-w) cx1) (fx>= y cy0) (fx<= (fx+ y gh) cy1))
             (draw-str-interior! buf (fxshl (fx+ (fx* y w) x) 2) stride row-step sc scb (fxshl adv 2)
-              lut txt 0 n sp1 sp2 sp3)
+              ro txt 0 n sp1 sp2 sp3)
             (draw-str-mixed! buf w cx0 cy0 cx1 cy1 stride row-step sc scb gw gh adv
-              lut txt 0 n x y (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255)
+              ro txt 0 n x y (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255)
               (fxand (fxshr rgba 8) 255) aa sp1 sp2 sp3))))))
 
   ;; Ultra-fast clipped 3x5 bitmap string renderer using 128-entry LUT and prebuilt memcpy spans (guards sc in [1, 64]).
@@ -443,17 +472,80 @@
 
   ;; Construct an empty TrueType GlyphAtlas.
   (def glyph-atlas-new () -> GlyphAtlas
-    (make-glyphatlas (map) 0 0))
+    (make-glyphatlas (map) 0 0 (map)))
 
   ;; Pack cache key from (glyph-id, px-size).
   (def- atlas-key ((gid i64) (px i64)) -> i64
     (fxor (fxshl gid 16) (fxand px 65535)))
 
-  ;; Extract 1-byte alpha coverage plane from a white-on-transparent RGBA glyph scratch buffer.
-  (def- extract-alpha-loop! ((src u8-vec) (dst !u8-vec) (i i64) (n i64)) -> u8-vec
-    (if (fx>= i n)
-      dst
-      (extract-alpha-loop! src (u8-vec-set dst i (at src (fx+ (fxshl i 2) 3))) (fx+ i 1) n)))
+  ;; Alpha byte (0..255) of a packed little-endian RGBA pixel word.
+  (def- px-alpha ((v i64)) -> i64 (fxand (fxshr v 24) 255))
+
+  ;; Tight coverage bounds of a white-on-transparent packed RGBA glyph cell as `x0 | y0<<8 | x1<<16 | y1<<24`
+  ;; (inclusive, all < 256 since glyph cells are clamped to 128x192), or -1 when every pixel is transparent. Only the
+  ;; rows `[y, ry1)` and columns `[rx0, rx1)` are scanned (`i` indexes `(x, y)`): the caller passes the outline's
+  ;; edge box widened by a pixel, outside of which the scan converter never writes coverage.
+  (def- rect-bounds-loop ((src i32-vec) (gw i64) (rx0 i64) (rx1 i64) (ry1 i64) (i i64) (x i64) (y i64)
+                          (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> i64
+    (cond
+      ((fx>= y ry1) (if (fx< x1 0) -1 (fxor (fxor x0 (fxshl y0 8)) (fxor (fxshl x1 16) (fxshl y1 24)))))
+      ((fx>= x rx1) (rect-bounds-loop src gw rx0 rx1 ry1 (fx+ i (fx- (fx+ gw rx0) rx1)) rx0 (fx+ y 1) x0 y0 x1 y1))
+      ((fx= (px-alpha (at src i)) 0) (rect-bounds-loop src gw rx0 rx1 ry1 (fx+ i 1) (fx+ x 1) y x0 y0 x1 y1))
+      (t (rect-bounds-loop src gw rx0 rx1 ry1 (fx+ i 1) (fx+ x 1) y (if (fx< x x0) x x0) (if (fx< y y0) y y0)
+           (if (fx> x x1) x x1) y))))
+
+  ;; Extract the cropped `cw`-wide alpha plane of a `gw`-wide packed RGBA glyph cell row by row, `si` indexing the
+  ;; source pixel of output byte `di` (column `x` of the crop).
+  (def- extract-crop-loop! ((src i32-vec) (dst !u8-vec) (gw i64) (cw i64) (si i64) (x i64) (di i64) (n i64)) -> u8-vec
+    (cond
+      ((fx>= di n) dst)
+      ((fx>= x cw) (extract-crop-loop! src dst gw cw (fx+ si (fx- gw cw)) 0 di n))
+      (t (extract-crop-loop! src (u8-vec-set dst di (px-alpha (at src si))) gw cw (fx+ si 1) (fx+ x 1) (fx+ di 1) n))))
+
+  ;; `v` clamped into `[lo, hi]`.
+  (def- clamp-i ((v i64) (lo i64) (hi i64)) -> i64
+    (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
+
+  ;; Fully transparent AtlasGlyph (space, empty outline or outline error): a 0x0 mask that only advances the pen.
+  (def- blank-glyph ((gid i64) (px i64) (asc i64) (adv-q4 i64)) -> AtlasGlyph
+    (make-atlasglyph gid px 0 0 2 asc adv-q4 (u8-vec-make 0 0)))
+
+  ;; Compact AtlasGlyph from a rasterized `gw`-wide packed RGBA cell with coverage bounds `bb` (`rect-bounds-loop`):
+  ;; the alpha mask is cropped to the tight box and the bearings shift so blits stay pixel-identical.
+  (def- crop-glyph ((cell i32-vec) (bb i64) (gid i64) (px i64) (gw i64) (asc i64) (adv-q4 i64)) -> AtlasGlyph
+    (if (fx< bb 0)
+      (blank-glyph gid px asc adv-q4)
+      (let* ((x0 (fxand bb 255)) (y0 (fxand (fxshr bb 8) 255))
+             (cw (fx+ (fx- (fxand (fxshr bb 16) 255) x0) 1))
+             (ch (fx+ (fx- (fxand (fxshr bb 24) 255) y0) 1))
+             (n (fx* cw ch)))
+        (make-atlasglyph gid px cw ch (fx- 2 x0) (fx- asc y0) adv-q4
+          (extract-crop-loop! cell (u8-vec-make n 0) gw cw (fx+ (fx* y0 gw) x0) 0 0 n)))))
+
+  ;; Fill flattened outline `ed` white-on-transparent into a packed `gw x gh` RGBA cell (same coverage as
+  ;; `ttf-draw-text-buf`, minus its RGBA<->packed scratch conversions) and crop it, scanning only the edge box.
+  (def- fill-crop-glyph ((ed rp/Edges) (gid i64) (px i64) (gw i64) (gh i64) (asc i64) (adv-q4 i64)) -> AtlasGlyph
+    (let* ((cell (sc/px32-fill-edges (i32-vec-make (fx* gw gh) 0) gw gh (r/clip-rect 0 0 gw gh) ed 'nonzero
+                   (r/paint-solid (r/rgba 255 255 255 255))))
+           (rx0 (clamp-i (fx- (f64->int (rp/edges-min-x ed)) 1) 0 gw))
+           (ry0 (clamp-i (fx- (f64->int (rp/edges-min-y ed)) 1) 0 gh))
+           (rx1 (clamp-i (fx+ (f64->int (rp/edges-max-x ed)) 2) rx0 gw))
+           (ry1 (clamp-i (fx+ (f64->int (rp/edges-max-y ed)) 2) ry0 gh)))
+      (crop-glyph cell (rect-bounds-loop cell gw rx0 rx1 ry1 (fx+ (fx* ry0 gw) rx0) rx0 ry0 gw gh -1 -1)
+        gid px gw asc adv-q4)))
+
+  ;; Rasterize glyph `gid` with its pen at x = 2 and its baseline at y = `asc` of a `gw x gh` cell into a compact
+  ;; cropped AtlasGlyph. Outline errors and empty outlines (space) give a blank glyph.
+  (def- raster-compact-glyph ((font ttf/TtfFont) (gid i64) (gw i64) (gh i64) (asc i64) (px i64) (adv-q4 i64)) -> AtlasGlyph
+    (match (ttf/ttf-glyph-path font gid 2.0 (f64 asc) (f64 px))
+      ((res/Err _) (blank-glyph gid px asc adv-q4))
+      ((res/Ok p)
+       (match (r/path-flatten-edges p 0.15 (r/raster-default-limits))
+         ((res/Err _) (blank-glyph gid px asc adv-q4))
+         ((res/Ok ed)
+          (if (fx<= (rp/edges-count ed) 0)
+            (blank-glyph gid px asc adv-q4)
+            (fill-crop-glyph ed gid px gw gh asc adv-q4)))))))
 
   ;; Decode one UTF-8 codepoint at byte offset `i` in `s` (`n = (len s)`). Returns `(cons codepoint next-i)`.
   ;; Malformed, overlong, or surrogate sequences return U+FFFD (65533) and advance by 1 byte (fail-safe).
@@ -508,7 +600,8 @@
               ((s4 !strbuf) (strbuf-push-byte! s3 (fxor 128 (fxand cp 63)))))
          (strbuf-to-str s4)))))
 
-  ;; Rasterize and cache one Unicode codepoint into the bounded TrueType GlyphAtlas.
+  ;; Rasterize and cache one Unicode codepoint into the bounded TrueType GlyphAtlas. Outline decoding, edge lists and
+  ;; the coverage cell live in a per-glyph scoped arena, so only the compact cropped AtlasGlyph survives.
   (def- rasterize-cp-glyph ((at0 GlyphAtlas) (font ttf/TtfFont) (cp i64) (px i64)
                             (lims lim/BrowserLimits)) -> GlyphAtlas
     (let* ((gid (ttf/ttf-glyph-id font cp))
@@ -543,20 +636,170 @@
                (nbytes (fx* gw gh)))
           (if (fx> (fx+ (glyphatlas-bytes at0) nbytes) (lim/browserlimits-max-glyph-cache-bytes lims))
             at0
-            (let* (((tmp !u8-vec) (u8-vec-make (fxshl nbytes 2) 0))
-                   ((drawn !u8-vec) (ttf/ttf-draw-text-buf tmp gw gh (r/clip-rect 0 0 gw gh)
-                                      (r/raster-default-limits) font (cp-to-utf8-str cp)
-                                      2.0 (f64 asc) (f64 px) (r/paint-solid (r/rgba 255 255 255 255))))
-                   (alpha (extract-alpha-loop! drawn (u8-vec-make nbytes 0) 0 nbytes))
-                   (entry (make-atlasglyph gid px gw gh 2 asc adv-q4 alpha)))
+            (let ((entry (with-arena (raster-compact-glyph font gid gw gh asc px adv-q4))))
               (make-glyphatlas (put (glyphatlas-entries at0) key entry)
-                (fx+ (glyphatlas-count at0) 1) (fx+ (glyphatlas-bytes at0) nbytes))))))))
+                (fx+ (glyphatlas-count at0) 1)
+                (fx+ (glyphatlas-bytes at0) (fx* (atlasglyph-w entry) (atlasglyph-h entry)))
+                (glyphatlas-ascii-tables at0))))))))
+
+  ;; Cache layout-only metrics (advance + kerning identity, zero coverage bytes) at `px` for each planned glyph
+  ;; `plan[i, n)` (packed `gid << 16 | advance units`), attaching the ASCII table once the 95 printable ASCII
+  ;; entries are in. Entries share the empty mask `none`, so a metrics atlas must only feed measurement, never blits.
+  (def- metrics-plan-loop ((at0 GlyphAtlas) (font ttf/TtfFont) (plan i64-vec) (i i64) (n i64) (px i64) (upem i64)
+                           (none u8-vec) (lims lim/BrowserLimits)) -> GlyphAtlas
+    (cond
+      ((fx= i 95) (metrics-plan-loop (atlas-with-plan-table at0 plan px) font plan 96 n px upem none lims))
+      ((fx> i n) at0)
+      (t
+       (let* ((e (at plan (if (fx> i 95) (fx- i 1) i)))
+              (gid (fxshr e 16))
+              (key (atlas-key gid px)))
+         (metrics-plan-loop
+           (if (or (has (glyphatlas-entries at0) key)
+                   (fx>= (glyphatlas-count at0) (lim/browserlimits-max-glyph-cache-entries lims)))
+             at0
+             (make-glyphatlas
+               (put (glyphatlas-entries at0) key
+                    (make-atlasglyph gid px 0 0 2 0 (fx/ (fx+ (fx* (fxand e 65535) (fxshl px 4)) (fxshr upem 1)) upem) none))
+               (fx+ (glyphatlas-count at0) 1) (glyphatlas-bytes at0) (glyphatlas-ascii-tables at0)))
+           font plan (fx+ i 1) n px upem none lims)))))
+
+  ;; Attach the 95-entry ASCII direct lookup vector at `px`, resolving glyph ids from the metrics plan.
+  (def- atlas-with-plan-table ((at0 GlyphAtlas) (plan i64-vec) (px i64)) -> GlyphAtlas
+    (make-glyphatlas (glyphatlas-entries at0) (glyphatlas-count at0) (glyphatlas-bytes at0)
+      (put (glyphatlas-ascii-tables at0) px (plan-ascii-vec at0 plan px 94 nil))))
+
+  ;; ASCII direct lookup vector for plan entries `[0, j]` at `px`, built back to front onto `acc`.
+  (def- plan-ascii-vec ((at0 GlyphAtlas) (plan i64-vec) (px i64) (j i64) (acc (list (? AtlasGlyph)))) -> (vec (? AtlasGlyph))
+    (if (fx< j 0)
+      (apply vec acc)
+      (plan-ascii-vec at0 plan px (fx- j 1) (cons (glyph-atlas-lookup at0 (fxshr (at plan j) 16) px) acc))))
+
+  ;; Packed `gid << 16 | advance units` for `cp` (both fit 16 bits in a TrueType font).
+  (def- plan-entry ((font ttf/TtfFont) (cp i64)) -> i64
+    (let ((gid (ttf/ttf-glyph-id font cp)))
+      (fxor (fxshl (fxand gid 65535) 16) (fxand (ttf/glyphmetrics-advance-width (ttf/ttf-glyph-metrics font gid)) 65535))))
+
+  ;; Store `xs` into `v` from index `i`.
+  (def- fill-plan! ((v !i64-vec) (xs (list i64)) (i i64)) -> i64-vec
+    (if (null xs) v (fill-plan! (i64-vec-set v i (car xs)) (cdr xs) (fx+ i 1))))
+
+  ;; Printable ASCII plan entries for `ch..126` prepended (in order) to `acc`.
+  (def- ascii-plan ((font ttf/TtfFont) (ch i64) (acc (list i64))) -> (list i64)
+    (if (fx< ch 32) acc (ascii-plan font (fx- ch 1) (cons (plan-entry font ch) acc))))
+
+  ;; Metrics atlas loop over the remaining sizes, reusing one glyph-id/advance plan for every size.
+  (def- warm-metrics-loop ((at0 GlyphAtlas) (font ttf/TtfFont) (sizes (list i64)) (plan i64-vec) (upem i64)
+                           (none u8-vec) (lims lim/BrowserLimits)) -> GlyphAtlas
+    (if (null sizes)
+      at0
+      (let ((px (car sizes)))
+        (warm-metrics-loop
+          (if (or (fx< px 6) (fx> px 96)) at0 (metrics-plan-loop at0 font plan 0 (len plan) px upem none lims))
+          font (cdr sizes) plan upem none lims))))
+
+  ;; Layout-only metrics atlas over a list of pixel sizes: measures exactly like a rasterized atlas warmed with
+  ;; `glyph-atlas-warm-sizes` (same advances, kerning and cache-hit decisions) at a fraction of the cost and memory.
+  ;; Glyph ids and advances are resolved once per font (not once per size) and all entries share one empty mask.
+  (def glyph-atlas-warm-metrics ((at0 GlyphAtlas) (font ttf/TtfFont) (sizes (list i64)) (extra-txt str)
+                                 (lims lim/BrowserLimits)) -> GlyphAtlas
+    (let* ((upem0 (ttf/ttf-units-per-em font))
+           (lst (ascii-plan font 126 nil))
+           (xs (reverse (metrics-plan-list font extra-txt 0 (len extra-txt) nil)))
+           (plan (fill-plan! (i64-vec-make (fx+ (len lst) (len xs)) 0) (append lst xs) 0)))
+      (warm-metrics-loop at0 font sizes plan (if (fx> upem0 0) upem0 1000) (u8-vec-make 0 0)
+        (lim/browser-clamp-limits lims))))
+
+  ;; Plan entries of every codepoint of `extra[i, n)`, prepended in reverse to `acc`.
+  (def- metrics-plan-list ((font ttf/TtfFont) (extra str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      acc
+      (let ((p (utf8-next-cp extra i n)))
+        (metrics-plan-list font extra (cdr p) n (cons (plan-entry font (car p)) acc)))))
+
+  ;; True when every printable codepoint of `txt[i, n)` has an entry at `px`: ASCII through the size's direct table
+  ;; `avec` (none yet: uncovered), anything else through the entry map. ASCII controls are skipped (they are never
+  ;; drawn from the atlas).
+  (def- covers-loop? ((at0 GlyphAtlas) (avec (? (vec (? AtlasGlyph)))) (font ttf/TtfFont) (px i64) (txt str) (i i64)
+                      (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte txt i)))
+        (cond
+          ((or (fx< b 32) (fx= b 127)) (covers-loop? at0 avec font px txt (fx+ i 1) n))
+          ((fx< b 127) (and (not (null avec)) (not (null (at avec (fx- b 32))))
+                            (covers-loop? at0 avec font px txt (fx+ i 1) n)))
+          (t (let ((p (utf8-next-cp txt i n)))
+               (and (has (glyphatlas-entries at0) (atlas-key (ttf/ttf-glyph-id font (car p)) px))
+                    (covers-loop? at0 avec font px txt (cdr p) n))))))))
+
+  ;; True when `glyph-atlas-ensure-text` would have nothing to add for `txt` at `px` (every printable codepoint is
+  ;; cached, ASCII ones in the size's direct table), so callers can skip warming without allocating.
+  (def glyph-atlas-covers-text? ((at0 GlyphAtlas) (font ttf/TtfFont) (px i64) (txt str)) -> bool
+    (or (fx< px 6) (fx> px 96) (fx<= (len txt) 0)
+        (covers-loop? at0 (get-or (glyphatlas-ascii-tables at0) px nil) font px txt 0 (len txt))))
+
+  ;; `at0` with the direct ASCII table slot of printable `ch` at `px` pointing at its cached glyph (the size's table
+  ;; is created on first use). Unchanged when the slot is already set or the glyph could not be cached (full atlas).
+  (def- sync-ascii-slot ((at0 GlyphAtlas) (font ttf/TtfFont) (ch i64) (px i64)) -> GlyphAtlas
+    (let* ((tabs (glyphatlas-ascii-tables at0))
+           (tab (get-or tabs px nil)))
+      (if (and (not (null tab)) (not (null (at tab (fx- ch 32)))))
+        at0
+        (let ((ag (glyph-atlas-lookup at0 (ttf/ttf-glyph-id font ch) px)))
+          (if (null ag)
+            at0
+            (make-glyphatlas (glyphatlas-entries at0) (glyphatlas-count at0) (glyphatlas-bytes at0)
+              (put tabs px (put (if (null tab) (vec-make 95 nil) tab) (fx- ch 32) ag))))))))
+
+  ;; Rasterize every printable codepoint of `txt[i, n)` at `px` that is not cached yet (ASCII controls skipped),
+  ;; keeping the size's direct ASCII table in step.
+  (def- warm-printable-loop ((at0 GlyphAtlas) (font ttf/TtfFont) (txt str) (i i64) (n i64) (px i64)
+                             (lims lim/BrowserLimits)) -> GlyphAtlas
+    (if (fx>= i n)
+      at0
+      (let ((b (byte txt i)))
+        (cond
+          ((or (fx< b 32) (fx= b 127)) (warm-printable-loop at0 font txt (fx+ i 1) n px lims))
+          ((fx< b 127)
+           (let ((tab (get-or (glyphatlas-ascii-tables at0) px nil)))
+             (warm-printable-loop
+               (if (and (not (null tab)) (not (null (at tab (fx- b 32)))))
+                 at0
+                 (sync-ascii-slot (rasterize-cp-glyph at0 font b px lims) font b px))
+               font txt (fx+ i 1) n px lims)))
+          (t (let ((p (utf8-next-cp txt i n)))
+               (warm-printable-loop (rasterize-cp-glyph at0 font (car p) px lims) font txt (cdr p) n px lims)))))))
+
+  ;; Lazily warm exactly the glyphs drawing `txt` at `px` needs (per glyph, not per size, so a page rasterizes only
+  ;; the characters it shows; ASCII ones also enter the size's O(1) direct table). Returns `at0` unchanged (zero
+  ;; allocation) when everything is already cached; glyphs a full atlas cannot take are drawn uncached.
+  (def glyph-atlas-ensure-text ((at0 GlyphAtlas) (font ttf/TtfFont) (px i64) (txt str)
+                                (lims lim/BrowserLimits)) -> GlyphAtlas
+    (if (or (fx< px 6) (fx> px 96) (fx<= (len txt) 0) (glyph-atlas-covers-text? at0 font px txt))
+      at0
+      (warm-printable-loop at0 font txt 0 (len txt) px (lim/browser-clamp-limits lims))))
+
+  ;; Build a 95-entry direct-index ASCII (32..126) glyph vector for O(1) zero-map lookup at size px.
+  (def- build-ascii-vec-loop ((at0 GlyphAtlas) (font ttf/TtfFont) (ch i64) (px i64)
+                              (acc (list (? AtlasGlyph)))) -> (vec (? AtlasGlyph))
+    (if (fx> ch 126)
+      (apply vec (reverse acc))
+      (let* ((gid (ttf/ttf-glyph-id font ch))
+             (ag (glyph-atlas-lookup at0 gid px)))
+        (build-ascii-vec-loop at0 font (fx+ ch 1) px (cons ag acc)))))
+
+  ;; Attach a pre-built 95-entry ASCII direct lookup vector for size px to the atlas.
+  (def- atlas-with-ascii-table ((at0 GlyphAtlas) (font ttf/TtfFont) (px i64)) -> GlyphAtlas
+    (let ((avec (build-ascii-vec-loop at0 font 32 px nil)))
+      (make-glyphatlas (glyphatlas-entries at0) (glyphatlas-count at0) (glyphatlas-bytes at0)
+        (put (glyphatlas-ascii-tables at0) px avec))))
 
   ;; Pre-warm printable ASCII (32..126) glyphs at `px` into the bounded TrueType GlyphAtlas.
   (def- warm-ascii-loop ((at0 GlyphAtlas) (font ttf/TtfFont) (ch i64) (px i64)
                          (lims lim/BrowserLimits)) -> GlyphAtlas
     (if (fx> ch 126)
-      at0
+      (atlas-with-ascii-table at0 font px)
       (warm-ascii-loop (rasterize-cp-glyph at0 font ch px lims) font (fx+ ch 1) px lims)))
 
   ;; Pre-warm printable ASCII glyphs (32..126) at pixel size `px` under clamped BrowserLimits.
@@ -605,7 +848,7 @@
       (let ((k (atlas-key gid px)))
         (if (has (glyphatlas-entries at0) k) (get (glyphatlas-entries at0) k) nil))))
 
-  ;; Alpha-blend one row of a cached 1-byte coverage glyph onto `!u8-vec`.
+  ;; Alpha-blend one row of a cached 1-byte coverage glyph onto `!u8-vec` using fast rounded shift-blend.
   (def- blit-atlas-row! ((buf !u8-vec) (w i64) (cx0 i64) (cx1 i64) (dy i64) (gx i64)
                          (alpha u8-vec) (gw i64) (sy i64) (sx i64)
                          (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec
@@ -616,40 +859,72 @@
              ((b1 !u8-vec)
                (if (or (fx= cov 0) (fx< dx cx0) (fx>= dx cx1))
                  buf
-                 (let* ((eff (if (fx= aa 255) cov (fxshr (fx* cov aa) 8)))
+                 (let* ((eff (if (fx= aa 255) cov (fxshr (fx+ (fx* cov aa) 128) 8)))
                         (off (fxshl (fx+ (fx* dy w) dx) 2)))
                    (if (fx= eff 255)
                      (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf off rr) (fx+ off 1) gg)
                        (fx+ off 2) bb) (fx+ off 3) 255)
                      (let* ((inv (fx- 255 eff))
-                            (nr (fxshr (fx+ (fx* rr eff) (fx* (at buf off) inv)) 8))
-                            (ng (fxshr (fx+ (fx* gg eff) (fx* (at buf (fx+ off 1)) inv)) 8))
-                            (nb (fxshr (fx+ (fx* bb eff) (fx* (at buf (fx+ off 2)) inv)) 8)))
+                            (nr (fxshr (fx+ (fx+ (fx* rr eff) (fx* (at buf off) inv)) 128) 8))
+                            (ng (fxshr (fx+ (fx+ (fx* gg eff) (fx* (at buf (fx+ off 1)) inv)) 128) 8))
+                            (nb (fxshr (fx+ (fx+ (fx* bb eff) (fx* (at buf (fx+ off 2)) inv)) 128) 8)))
                        (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf off nr) (fx+ off 1) ng)
                          (fx+ off 2) nb) (fx+ off 3) 255)))))))
         (blit-atlas-row! b1 w cx0 cx1 dy gx alpha gw sy (fx+ sx 1) rr gg bb aa))))
 
-  ;; Interior fast row blender when `[gx .. gx + gw)` lies strictly inside `[cx0 .. cx1)` (zero per-pixel x bounds checks).
+  ;; Specialized interior fast row blender for opaque text (aa == 255): zero aa checks, incremental offsets, fast shift-blend.
+  (def- blit-atlas-row-interior-opaque! ((buf !u8-vec) (off i64) (alpha u8-vec) (ai i64) (rem i64)
+                                         (rr i64) (gg i64) (bb i64)) -> !u8-vec
+    (if (fx<= rem 0)
+      buf
+      (let* ((cov (at alpha ai))
+             ((b1 !u8-vec)
+               (cond
+                 ((fx= cov 0) buf)
+                 ((fx= cov 255)
+                  (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf off rr) (fx+ off 1) gg)
+                    (fx+ off 2) bb) (fx+ off 3) 255))
+                 (t
+                  (let* ((inv (fx- 255 cov))
+                         (nr (fxshr (fx+ (fx+ (fx* rr cov) (fx* (at buf off) inv)) 128) 8))
+                         (ng (fxshr (fx+ (fx+ (fx* gg cov) (fx* (at buf (fx+ off 1)) inv)) 128) 8))
+                         (nb (fxshr (fx+ (fx+ (fx* bb cov) (fx* (at buf (fx+ off 2)) inv)) 128) 8)))
+                    (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf off nr) (fx+ off 1) ng)
+                      (fx+ off 2) nb) (fx+ off 3) 255))))))
+        (blit-atlas-row-interior-opaque! b1 (fx+ off 4) alpha (fx+ ai 1) (fx- rem 1) rr gg bb))))
+
+  ;; Interior fast row blender when `[gx .. gx + gw)` lies strictly inside `[cx0 .. cx1)` (fast shift-blend).
   (def- blit-atlas-row-interior! ((buf !u8-vec) (row-off i64) (alpha u8-vec) (a-off i64) (sx i64) (gw i64)
                                   (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec
-    (if (fx>= sx gw)
-      buf
-      (let* ((cov (at alpha (fx+ a-off sx)))
-             ((b1 !u8-vec)
-               (if (fx= cov 0)
-                 buf
-                 (let* ((eff (if (fx= aa 255) cov (fxshr (fx* cov aa) 8)))
-                        (off (fx+ row-off (fxshl sx 2))))
-                   (if (fx= eff 255)
-                     (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf off rr) (fx+ off 1) gg)
-                       (fx+ off 2) bb) (fx+ off 3) 255)
-                     (let* ((inv (fx- 255 eff))
-                            (nr (fxshr (fx+ (fx* rr eff) (fx* (at buf off) inv)) 8))
-                            (ng (fxshr (fx+ (fx* gg eff) (fx* (at buf (fx+ off 1)) inv)) 8))
-                            (nb (fxshr (fx+ (fx* bb eff) (fx* (at buf (fx+ off 2)) inv)) 8)))
-                       (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf off nr) (fx+ off 1) ng)
-                         (fx+ off 2) nb) (fx+ off 3) 255)))))))
-        (blit-atlas-row-interior! b1 row-off alpha a-off (fx+ sx 1) gw rr gg bb aa))))
+    (cond
+      ((fx= aa 255)
+       (blit-atlas-row-interior-opaque! buf (fx+ row-off (fxshl sx 2)) alpha (fx+ a-off sx) (fx- gw sx) rr gg bb))
+      ((fx>= sx gw) buf)
+      (t
+       (let* ((cov (at alpha (fx+ a-off sx)))
+              ((b1 !u8-vec)
+                (if (fx= cov 0)
+                  buf
+                  (let* ((eff (fxshr (fx+ (fx* cov aa) 128) 8))
+                         (off (fx+ row-off (fxshl sx 2))))
+                    (if (fx= eff 255)
+                      (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf off rr) (fx+ off 1) gg)
+                        (fx+ off 2) bb) (fx+ off 3) 255)
+                      (let* ((inv (fx- 255 eff))
+                             (nr (fxshr (fx+ (fx+ (fx* rr eff) (fx* (at buf off) inv)) 128) 8))
+                             (ng (fxshr (fx+ (fx+ (fx* gg eff) (fx* (at buf (fx+ off 1)) inv)) 128) 8))
+                             (nb (fxshr (fx+ (fx+ (fx* bb eff) (fx* (at buf (fx+ off 2)) inv)) 128) 8)))
+                        (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf off nr) (fx+ off 1) ng)
+                          (fx+ off 2) nb) (fx+ off 3) 255)))))))
+         (blit-atlas-row-interior! b1 row-off alpha a-off (fx+ sx 1) gw rr gg bb aa)))))
+
+  ;; Compute exact Q4 advance width for an uncached glyph via TrueType hMetrics (fallback px/2 if upem <= 0).
+  (def- glyph-advance-fallback-q4 ((font ttf/TtfFont) (gid i64) (px i64) (upem i64)) -> i64
+    (if (fx<= upem 0)
+      (fxshl (fxshr px 1) 4)
+      (let* ((gm (ttf/ttf-glyph-metrics font gid))
+             (adv-u (ttf/glyphmetrics-advance-width gm)))
+        (fx/ (fx+ (fx* adv-u (fxshl px 4)) (fxshr upem 1)) upem))))
 
   ;; Alpha-blend all visible rows of a cached AtlasGlyph onto `!u8-vec` (dispatches to interior fast path when unclipped in X).
   (def- blit-atlas-glyph! ((buf !u8-vec) (w i64) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)
@@ -668,32 +943,52 @@
                  (t (blit-atlas-row! buf w cx0 cx1 dy gx (atlasglyph-alpha ag) gw sy 0 rr gg bb aa)))))
         (blit-atlas-glyph! b1 w cx0 cy0 cx1 cy1 gx gy ag (fx+ sy 1) rr gg bb aa))))
 
-  ;; Draw UTF-8 text along baseline `(x-q4, y-q4)` using cached TrueType atlas entries with Format-0 kerning.
-  (def- atlas-draw-loop! ((buf !u8-vec) (w i64) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)
-                          (at0 GlyphAtlas) (font ttf/TtfFont) (px i64) (upem i64) (txt str) (i i64) (n i64)
-                          (pen-q4 i64) (base-y i64) (prev-gid i64)
+  ;; Draw UTF-8 text along baseline `(x-q4, y-q4)` using O(1) ASCII table + TrueType atlas + on-the-fly fallback.
+  (def- atlas-draw-loop! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)
+                          (at0 GlyphAtlas) (avec (vec (? AtlasGlyph))) (has-avec bool) (font ttf/TtfFont) (px i64) (upem i64)
+                          (txt str) (i i64) (n i64) (pen-q4 i64) (base-y i64) (prev-gid i64)
                           (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec
     (if (or (fx>= i n) (fx>= (fxshr pen-q4 4) cx1))
       buf
-      (let* ((cp-next (utf8-next-cp txt i n))
-             (ch (car cp-next))
-             (ni (cdr cp-next))
-             (gid (ttf/ttf-glyph-id font ch))
-             (kern-u (if (fx>= prev-gid 0) (ttf/ttf-kern-advance font prev-gid gid) 0))
-             (kern-q4 (if (and (not (fx= kern-u 0)) (fx> upem 0))
-                        (fx/ (fx* (fx* kern-u px) 16) upem) 0))
-             (p1 (fx+ pen-q4 kern-q4))
-             (ag (glyph-atlas-lookup at0 gid px)))
-        (if (null ag)
-          (atlas-draw-loop! buf w cx0 cy0 cx1 cy1 at0 font px upem txt ni n
-            (fx+ p1 (fxshl (fxshr px 1) 4)) base-y gid rr gg bb aa)
-          (let* ((gx (fx- (fxshr p1 4) (atlasglyph-off-x ag)))
-                 (gy (fx- base-y (atlasglyph-off-y ag)))
-                 ((b1 !u8-vec) (blit-atlas-glyph! buf w cx0 cy0 cx1 cy1 gx gy ag 0 rr gg bb aa)))
-            (atlas-draw-loop! b1 w cx0 cy0 cx1 cy1 at0 font px upem txt ni n
-              (fx+ p1 (atlasglyph-adv-q4 ag)) base-y gid rr gg bb aa))))))
+      (let* ((b0 (byte txt i))
+             (ag-fast (if (and has-avec (fx>= b0 32) (fx<= b0 126)) (at avec (fx- b0 32)) nil)))
+        (if (not (null ag-fast))
+          (let* ((gid (atlasglyph-gid ag-fast))
+                 (kern-u (if (fx>= prev-gid 0) (ttf/ttf-kern-advance font prev-gid gid) 0))
+                 (kern-q4 (if (and (not (fx= kern-u 0)) (fx> upem 0))
+                            (fx/ (fx* (fx* kern-u px) 16) upem) 0))
+                 (p1 (fx+ pen-q4 kern-q4))
+                 (gx (fx- (fxshr p1 4) (atlasglyph-off-x ag-fast)))
+                 (gy (fx- base-y (atlasglyph-off-y ag-fast)))
+                 ((b1 !u8-vec) (blit-atlas-glyph! buf w cx0 cy0 cx1 cy1 gx gy ag-fast 0 rr gg bb aa)))
+            (atlas-draw-loop! b1 w h clip cx0 cy0 cx1 cy1 at0 avec has-avec font px upem txt (fx+ i 1) n
+              (fx+ p1 (atlasglyph-adv-q4 ag-fast)) base-y gid rr gg bb aa))
+          (let* ((cp-next (if (fx< b0 128) (cons b0 (fx+ i 1)) (utf8-next-cp txt i n)))
+                 (ch (car cp-next))
+                 (ni (cdr cp-next))
+                 (gid (ttf/ttf-glyph-id font ch))
+                 (kern-u (if (fx>= prev-gid 0) (ttf/ttf-kern-advance font prev-gid gid) 0))
+                 (kern-q4 (if (and (not (fx= kern-u 0)) (fx> upem 0))
+                            (fx/ (fx* (fx* kern-u px) 16) upem) 0))
+                 (p1 (fx+ pen-q4 kern-q4))
+                 (ag (glyph-atlas-lookup at0 gid px)))
+            (if (null ag)
+              (let* ((adv-q4 (glyph-advance-fallback-q4 font gid px upem))
+                     ((b1 !u8-vec) (if (fx= ch 32)
+                                     buf
+                                     (ttf/ttf-draw-text-buf buf w h clip (r/raster-default-limits)
+                                       font (cp-to-utf8-str ch) (f64/ (f64 p1) 16.0) (f64 base-y) (f64 px)
+                                       (r/paint-solid (r/rgba rr gg bb aa))))))
+                (atlas-draw-loop! b1 w h clip cx0 cy0 cx1 cy1 at0 avec has-avec font px upem txt ni n
+                  (fx+ p1 adv-q4) base-y gid rr gg bb aa))
+              (let* ((gx (fx- (fxshr p1 4) (atlasglyph-off-x ag)))
+                     (gy (fx- base-y (atlasglyph-off-y ag)))
+                     ((b1 !u8-vec) (blit-atlas-glyph! buf w cx0 cy0 cx1 cy1 gx gy ag 0 rr gg bb aa)))
+                (atlas-draw-loop! b1 w h clip cx0 cy0 cx1 cy1 at0 avec has-avec font px upem txt ni n
+                  (fx+ p1 (atlasglyph-adv-q4 ag)) base-y gid rr gg bb aa))))))))
 
-  ;; Render text with TrueType kerning using pre-cached anti-aliased GlyphAtlas coverage masks.
+  ;; Render text with TrueType kerning using pre-cached anti-aliased GlyphAtlas coverage masks
+  ;; with O(1) ASCII table lookup and on-the-fly TrueType fallback for uncached px sizes or codepoints.
   (def glyph-atlas-draw-text! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect)
                                (at0 GlyphAtlas) (font ttf/TtfFont) (px i64)
                                (txt str) (x-q4 i64) (y-q4 i64) (rgba i64)) -> !u8-vec
@@ -702,30 +997,44 @@
            (cy0 (let ((t0 (r/cliprect-y0 clip))) (if (fx< t0 0) 0 t0)))
            (cx1 (let ((t1 (r/cliprect-x1 clip))) (if (fx> t1 w) w t1)))
            (cy1 (let ((t1 (r/cliprect-y1 clip))) (if (fx> t1 h) h t1))))
-      (if (or (fx< px 6) (fx> px 96) (fx<= (len txt) 0) (fx= aa 0) (fx>= cx0 cx1) (fx>= cy0 cy1))
+      (if (or (fx<= w 0) (fx<= h 0) (fx> w 16384) (fx> h 16384) (fx< (u8-vec-len buf) (fxshl (fx* w h) 2))
+              (fx< px 6) (fx> px 96) (fx<= (len txt) 0) (fx= aa 0) (fx>= cx0 cx1) (fx>= cy0 cy1))
         buf
-        (atlas-draw-loop! buf w cx0 cy0 cx1 cy1 at0 font px (ttf/ttf-units-per-em font)
-          txt 0 (len txt) x-q4 (fxshr y-q4 4) -1
-          (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255) (fxand (fxshr rgba 8) 255) aa))))
+        (let* ((avec (get-or (glyphatlas-ascii-tables at0) px (vec)))
+               (has-avec (fx= (len avec) 95)))
+          (atlas-draw-loop! buf w h clip cx0 cy0 cx1 cy1 at0 avec has-avec font px (ttf/ttf-units-per-em font)
+            txt 0 (len txt) x-q4 (fxshr y-q4 4) -1
+            (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255) (fxand (fxshr rgba 8) 255) aa)))))
 
-  ;; Measure exact kerning-aware horizontal width in Q4 fixed-point using cached TrueType atlas metrics (UTF-8 aware).
-  (def- atlas-measure-loop ((at0 GlyphAtlas) (font ttf/TtfFont) (px i64) (upem i64)
+  ;; Measure exact kerning-aware horizontal width in Q4 fixed-point using O(1) ASCII table + TrueType fallback.
+  (def- atlas-measure-loop ((at0 GlyphAtlas) (avec (vec (? AtlasGlyph))) (has-avec bool) (font ttf/TtfFont) (px i64) (upem i64)
                             (txt str) (i i64) (n i64) (prev-gid i64) (acc i64)) -> i64
     (if (fx>= i n)
       acc
-      (let* ((cp-next (utf8-next-cp txt i n))
-             (ch (car cp-next))
-             (ni (cdr cp-next))
-             (gid (ttf/ttf-glyph-id font ch))
-             (kern-u (if (fx>= prev-gid 0) (ttf/ttf-kern-advance font prev-gid gid) 0))
-             (kern-q4 (if (and (not (fx= kern-u 0)) (fx> upem 0))
-                        (fx/ (fx* (fx* kern-u px) 16) upem) 0))
-             (ag (glyph-atlas-lookup at0 gid px))
-             (adv (if (null ag) (fxshl (fxshr px 1) 4) (atlasglyph-adv-q4 ag))))
-        (atlas-measure-loop at0 font px upem txt ni n gid (fx+ (fx+ acc kern-q4) adv)))))
+      (let* ((b0 (byte txt i))
+             (ag-fast (if (and has-avec (fx>= b0 32) (fx<= b0 126)) (at avec (fx- b0 32)) nil)))
+        (if (not (null ag-fast))
+          (let* ((gid (atlasglyph-gid ag-fast))
+                 (kern-u (if (fx>= prev-gid 0) (ttf/ttf-kern-advance font prev-gid gid) 0))
+                 (kern-q4 (if (and (not (fx= kern-u 0)) (fx> upem 0))
+                            (fx/ (fx* (fx* kern-u px) 16) upem) 0)))
+            (atlas-measure-loop at0 avec has-avec font px upem txt (fx+ i 1) n gid
+              (fx+ (fx+ acc kern-q4) (atlasglyph-adv-q4 ag-fast))))
+          (let* ((cp-next (if (fx< b0 128) (cons b0 (fx+ i 1)) (utf8-next-cp txt i n)))
+                 (ch (car cp-next))
+                 (ni (cdr cp-next))
+                 (gid (ttf/ttf-glyph-id font ch))
+                 (kern-u (if (fx>= prev-gid 0) (ttf/ttf-kern-advance font prev-gid gid) 0))
+                 (kern-q4 (if (and (not (fx= kern-u 0)) (fx> upem 0))
+                            (fx/ (fx* (fx* kern-u px) 16) upem) 0))
+                 (ag (glyph-atlas-lookup at0 gid px))
+                 (adv (if (null ag) (glyph-advance-fallback-q4 font gid px upem) (atlasglyph-adv-q4 ag))))
+            (atlas-measure-loop at0 avec has-avec font px upem txt ni n gid (fx+ (fx+ acc kern-q4) adv)))))))
 
   ;; Measure kerning-aware text width in Q4 pixels via GlyphAtlas (returns 0 for out-of-range px).
   (def glyph-atlas-measure-q4 ((at0 GlyphAtlas) (font ttf/TtfFont) (px i64) (txt str)) -> i64
     (if (or (fx< px 6) (fx> px 96))
       0
-      (atlas-measure-loop at0 font px (ttf/ttf-units-per-em font) txt 0 (len txt) -1 0))))
+      (let* ((avec (get-or (glyphatlas-ascii-tables at0) px (vec)))
+             (has-avec (fx= (len avec) 95)))
+        (atlas-measure-loop at0 avec has-avec font px (ttf/ttf-units-per-em font) txt 0 (len txt) -1 0)))))

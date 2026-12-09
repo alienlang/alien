@@ -4,18 +4,36 @@ Status: **SHIPPED**. Every pillar of this design and the Wave-T18 follow-ups are
 has ported the codebase to them (Section 13 records each porting outcome). The design text is v3, closing every
 Round-1 and Round-2 review finding (Section 16 maps each one).
 
-| Item | Commit on `main` | Scope |
-|---|---|---|
-| T18A | `e38088135`, T9C follow-up `dac8797f8` | Pillar A: record and type patterns, typed exhaustive `match`, `if-some` / `when-some` / `if-match` / `when-match` |
-| T18B | `0b7ba1365` | Pillar B: effect-polymorphic traits and object-safe `(dyn Trait)` existentials built with `pack-dyn` |
-| T18C | `9c5b29928` | Pillar C: read-only `(&T)` borrows with `XAO8`, branch-merge FBIP, heterogeneous-list negative-claim closure |
-| T18D | `6046ba522` | container-element refinements, inline `lambda` / `defun` refinements, cross-unit XIF1 predicates |
-| T18E | `031d5590b` | cross-unit parameterized impls and trait defaults, `alien-eval` T12 / T15 parity |
-| T18F1 | `2efdda55b` | x86-64 SSE SIB `movsd` / `movss`, plain-vector loop proofs, untyped `def-` record-kind inference |
-| T18F2 | `9a1899d2a` | unordered `map-fold`, single-pass HAMT `equal`, `--acr` macro-cache fix |
-| T19 Track 1 | `e8bc9f371` | record patterns, `:opt` defaults and `if-some` / `when-some` in the ACR, ML-serving and example sources |
-| T19 Track 2 | `6f128fd07` | read-only borrows and branch-merge FBIP joins across `lib/` |
-| T19 Track 3 | this revision | effect-trait and `dyn` showcases in `examples/`, the remaining Section 13 outcomes |
+- **T18A:**
+  - **Commit on `main`:** `e38088135`, T9C follow-up `dac8797f8`
+  - **Scope:** Pillar A: record and type patterns, typed exhaustive `match`, `if-some` / `when-some` / `if-match` / `when-match`
+- **T18B:**
+  - **Commit on `main`:** `0b7ba1365`
+  - **Scope:** Pillar B: effect-polymorphic traits and object-safe `(dyn Trait)` existentials built with `pack-dyn`
+- **T18C:**
+  - **Commit on `main`:** `9c5b29928`
+  - **Scope:** Pillar C: read-only `(&T)` borrows with `XAO8`, branch-merge FBIP, heterogeneous-list negative-claim closure
+- **T18D:**
+  - **Commit on `main`:** `6046ba522`
+  - **Scope:** container-element refinements, inline `lambda` / `defun` refinements, cross-unit XIF1 predicates
+- **T18E:**
+  - **Commit on `main`:** `031d5590b`
+  - **Scope:** cross-unit parameterized impls and trait defaults, `alien-eval` T12 / T15 parity
+- **T18F1:**
+  - **Commit on `main`:** `2efdda55b`
+  - **Scope:** x86-64 SSE SIB `movsd` / `movss`, plain-vector loop proofs, untyped `def-` record-kind inference
+- **T18F2:**
+  - **Commit on `main`:** `9a1899d2a`
+  - **Scope:** unordered `map-fold`, single-pass HAMT `equal`, `--acr` macro-cache fix
+- **T19 Track 1:**
+  - **Commit on `main`:** `e8bc9f371`
+  - **Scope:** record patterns, `:opt` defaults and `if-some` / `when-some` in the ACR, ML-serving and example sources
+- **T19 Track 2:**
+  - **Commit on `main`:** `6f128fd07`
+  - **Scope:** read-only borrows and branch-merge FBIP joins across `lib/`
+- **T19 Track 3:**
+  - **Commit on `main`:** this revision
+  - **Scope:** effect-trait and `dyn` showcases in `examples/`, the remaining Section 13 outcomes
 
 Implementation notes: the five new compiler modules landed as `src/xa_comp_mpat.aln` (planned as `xa_comp_mac_pat`),
 `src/xa_comp_mty.aln` (`xa_comp_match_ty`), `src/xa_comp_tref.aln` (`xa_comp_traits_eff`), `src/xa_comp_trdyn.aln`
@@ -69,34 +87,84 @@ function; line numbers are given only where they help a reviewer find a site and
 
 ## 0. Decision Summary
 
-| # | Question | Decision |
-|---|---|---|
-| A1 | Record pattern | `(record fpat ... [&open])` in any pattern position. `fpat` is `(:k p)` (key present, value matches `p`), `(:k)` (pun for `(:k k)`; `:t` / `:nil` cannot be punned), `(:k :opt p)` (present: `p` matches the value; absent: `p` matches `nil`) or `(:k :opt x dflt)` (`x` a binder or `_`; absent: `x` gets `dflt`). Two phases per arm: every structural test of every record in the arm runs before any default, and each default runs at most once, only when its key is absent. Closed by default. |
-| A2 | Type pattern | `(: p T)`: the runtime test of `T` (built from the raw type by `xa-mpat-type-test`, strict for `bool` everywhere) followed by `p` against the narrowed value. `:` cannot name a struct today; the wave also rejects `:` and `record` as ADT variant names. The two new heads are decided before struct and variant lookup; the existing heads keep today's order (they beat struct names, while a same-named variant still wins inside an ADT match). |
-| A3 | `nil` arms in ADT matches | Allowed in a typed match (A4), so `(? Sh)` is matched without an `if (null v)` wrapper. |
-| A4 | Which matches change | Only **typed matches**: a `match` with at least one top-level `(: ...)` or `(record ...)` arm, a `nil` arm beside variant arms, or variant arms of two data types. A typed match falls through to `(__xa_b_error "Match failure")` and gets type-directed exhaustiveness and unreachable-arm checks from the generic checker. Every other `match` expands byte-for-byte as today. |
-| A5 | Overlapping runtime tags | Atoms `(member, class)` over disjoint value classes (`FIX` = the 61-bit `i64` guard range, `BIG`, `F64`, `STR`, `SYM:<s>`, `SYM`, `T`, `NIL`, `PAIR`, `S:*`, `D:*`, `PVEC`, `DYN:*`, `VEC`, `R:*`, `MAP`, packed kinds, `ANY`, ...), with an explicit **predicate inclusion** table: `vecp` passes `VEC`, every struct, ADT, `pvec` and `dyn`; `mapp` passes `MAP` and every record; `symbolp` passes `SYM`, every singleton and `T`; a record predicate passes every record it is not provably disjoint from. |
-| A6 | Soundness of a class test | A type pattern is **admissible** when every residual atom whose values may pass its predicate is a subtype of `T`, or `T` is **exact** (recursively: scalars, strict `bool`, monomorphic claim-free structs and ADTs, records whose fields are all exact, unions of exact types). Inexact types (parameterized nominals, `(vec E)`, refined aliases, row-variable records, every claim-carrying type, `dyn`) are never admissible against `ANY`. `(: v (vec i64))` against `(or Pt (vec i64))` is rejected unless a `Pt` arm comes first. |
-| A7 | Narrowing binders | Pattern binders carry their narrowed type through new specs of the existing 4-slot `__xa_uniq` marker (`__xa_mexh`, `__xa_mty`, `__xa_mfld`, `__xa_nn`), typed by the generic checker and by Pass B's local inferencer, dispatched before `xa-gtyp-mfld-spec` so they never collide with ADT field markers. Variant arms of a typed match read fields from a gensym narrowed to their data type. The user's own scrutinee variable is not narrowed. |
-| A8 | Optional binders | `lib/macros.aln` `if-let` / `when-let` (opt-in, truthiness tests) are untouched. New compiler builtins `if-some` / `when-some` (non-`nil` test, Clojure's spelling) and `if-match` / `when-match` (one pattern) narrow statically. None of the four names occurs in any `.aln` file today. |
-| B1 | Trait effect parameters | `(trait (Store s !e) ...)`: effect parameters are partitioned out of the header with the `def` header classifier. Method effect clauses may name only declared effect parameters, capabilities or `!pure`; an undeclared `!e` is now an error (today it is silently accepted when no impl uses it). |
-| B2 | Concrete impl binding | `(impl (Store Mem) ...)` binds every effect parameter to `!pure`; `(impl (Store FileStore !io) ...)` and `(impl (Store Db (!io !fs)) ...)` bind positionally after the type targets. Each impl method's effect clause must equal the trait method's clause after substitution, compared in normal form (flattened, `!pure` dropped beside capabilities, de-duplicated, sorted): `(!e !io)` under `!e := !pure` is `!io`. |
-| B3 | Parameterized impl preserving `!e` | `(impl (s !e :where (Store s !e)) (Store (Cached s) !e) ...)`: `xa-tr-pimpl-tps` parses effect parameters and the `:where` tail, `xa-tr-pimpl-hps` / `xa-trmp-lower-impl` carry the constraints onto the lowered templates, `xa-trmp-meta2-impl` strips effect arguments before computing patterns. Constraint shorthand `(s Store)` on an effect-parameterized trait is rejected. |
-| B4 | Coherence | Effect arguments never take part in overlap: one impl per target tuple, so the effect set is a function `Eff(Trait, Types)`. |
-| B5 | Constraints | `:where (Store a E)` with concrete `E` is satisfied **by variance**: `Eff` a subset of `E` (covariant), `E` a subset of `Eff` (contravariant), equal (invariant). A header effect variable named in a trait constraint is **determined**: Pass B substitutes `Eff(impl)` for it in each specialization (union over several constraints on one variable), so mono keys stay type-only and every specialization has a concrete effect clause. |
-| B6 | `dyn` type | `(dyn Trait)`, `(dyn (Trait E ...))`, `(dyn (Seq (= (Elem) i64)))`. `dyn` becomes a reserved builtin type name (no `struct`, `data` or `type` of that name exists anywhere). `(dyn Trait)` on an effect-parameterized trait means every effect argument `!pure`; `!dyn` is never a valid effect argument. |
-| B7 | Object safety | One type parameter (`Self`); every method dispatches on `Self` in its first parameter; `Self` occurs nowhere else in any method signature (no binary `Self`, no returned `Self`); every associated type used in a method is bound in the `dyn` type; supertraits are object safe and included. Methods have no type parameters of their own today, so "no generic methods" holds by construction. |
-| B8 | Representation | An **inline vtable**: a plain vector `#(tag self th1 ... thN)` of N + 2 slots, slot 0 the tag of an unnameable metadata-only struct (`" dyn:<trait>"`, no constructor, predicate or accessor `defun`, never published), slot 1 the receiver, slots 2 .. N+1 the method thunks (top-level functions, hence static closures: no closure allocation) in depth-first pre-order over the supertraits with first-visit de-duplication. One allocation per pack; zero new runtime tags, header kinds, runtime routines or template shards. |
-| B9 | Coercion | Explicit only: `(pack-dyn (Source !io) expr)`, checked by effect variance and associated-type equality. Packing never needs `!dyn`; it sets the module's ` ?xe ` flag (`EFF_ESCAPE 1`) whenever a packed thunk has a non-empty effect mask and leaves it clear for all-pure packs (Section 4.5); each `dyn` call is an effect-tracked call charged the method's effects. `as-dyn` is taken (`tests/acr/t12_links_supervisor.aln` defines it). No implicit coercion and no cast from `any` into a `dyn` type. |
-| B10 | Subtyping | Through the existing effect-parameter variance fixpoint: `(dyn (Source !pure))` flows into `(dyn (Source !io))` exactly when `!e` occurs only positively in the trait's method types. |
-| B11 | Opacity | No accessor, `at`, `vec-ref`, `put`, destructuring or non-`dyn` type pattern, `equal`, `eq` or map-key use on a `dyn` value; the only operations are trait method calls, passing, storing and returning. |
-| B12 | Proof tools | `alien-verify` and `alien-lean` verify `!pure` trait instances and fail closed on impure instances and on any `dyn` call (`funcall` is outside the Lean model). |
-| C1 | Borrow types | `(&vec T)`, `(&map K V)`, `(&record ...)`, `&strbuf`, `&i64-vec`, `&f64-vec`, `&f32-vec`, `&i32-vec`, `&u8-vec`, `(&f64-vec N)`, only as parameter types of `def` / `def-` at top level or in modules (impl members take their signatures from traits, which ban `&`). A static qualifier erased before lowering: zero runtime cost, zero new tags. |
-| C2 | Borrow rules | Callee: a borrowed parameter may be read, re-lent to another `&` parameter or given to a read-only builtin; it may not be returned (directly, through `return-val`, `values`, `and` / `or`), stored, captured (checked before the borrow read is accepted), assigned or assigned from, updated, bound to a `!` binder or passed to a non-`&` parameter. Caller: a `!T` variable passed to a `&` parameter stays owned and live; a sibling argument may not consume, update or pass it to a `!` slot. A shared `T` also passes to `(&T)`. Borrow slots never count as unique (`stringp` tests). |
-| C3 | Cross-unit borrows | XIF1 stubs already carry raw types, so importers learn `&` through `xa-parse-param-uniques`. XAO text adds `UNIQ_BORROW` / `UNIQ_BORROW_CHECKED` lines; binary objects move to **`XAO8`** (22 sections, 100-byte header, object slots 25 and 26); `xal-scan-sigs` records ` ?xb` masks; `xal-verify-borrow-links` checks every caller's checked mask; `&` slots at index 60 or above are never published. Missing information is sound (the slot consumes). |
-| C4 | Branch-merge FBIP | Root cause at `5b491e922`: `xa-air-l-uniq-expr-base` has no arm for `if` / `cond` / `case` / `let` / `progn`, so a join falls back to the copying `rt_b_*` routine. Allocating sibling arguments play no part. Fix: land `18db3f48c` (`xa-air-l-uniq-walk`), then add `mv-let`, typed-match fallthrough, `map`-literal freshness parity and `-O2` linear-inference join awareness (with the join's other subexpressions linearity-checked and `has-reuse` only for an arm that updates). |
-| C5 | Heterogeneous list claims | Root cause: `xa-gtyp-het-closed-p` treats function types as open, so `(list 1 pure-g)` types as the element-less `("h" "list")`, which owes nothing. Fix: such a literal records its obligation-owing element types in slot 3, which `xa-gtyp-eff-claim-pol-p` pushes with the current polarity, every `"h"` rebuilder preserves (Section 7.2 table), and `xa-gtyp-het-closed-p` treats as open; every element read (`car`, `cdr`, `nth`, `append`, higher-order builtins, `apply`) of it is then rejected with the existing message unless the value is given a precise type. |
-| M | Modules | Five new Stage-0 modules (`xa_comp_mac_pat`, `xa_comp_traits_eff`, `xa_comp_traits_dyn`, `xa_comp_match_ty`, `xa_comp_borrow`), each planned at or under 1,700 LOC, every function under 150 LOC, zero `tools/size_ratchet.sexp` entries. `COMPILER_MODULES` grows from 171 to 176 (156 core + 20 ACR). |
+- **A1:**
+  - **Question:** Record pattern
+  - **Decision:** `(record fpat ... [&open])` in any pattern position. `fpat` is `(:k p)` (key present, value matches `p`), `(:k)` (pun for `(:k k)`; `:t` / `:nil` cannot be punned), `(:k :opt p)` (present: `p` matches the value; absent: `p` matches `nil`) or `(:k :opt x dflt)` (`x` a binder or `_`; absent: `x` gets `dflt`). Two phases per arm: every structural test of every record in the arm runs before any default, and each default runs at most once, only when its key is absent. Closed by default.
+- **A2:**
+  - **Question:** Type pattern
+  - **Decision:** `(: p T)`: the runtime test of `T` (built from the raw type by `xa-mpat-type-test`, strict for `bool` everywhere) followed by `p` against the narrowed value. `:` cannot name a struct today; the wave also rejects `:` and `record` as ADT variant names. The two new heads are decided before struct and variant lookup; the existing heads keep today's order (they beat struct names, while a same-named variant still wins inside an ADT match).
+- **A3:**
+  - **Question:** `nil` arms in ADT matches
+  - **Decision:** Allowed in a typed match (A4), so `(? Sh)` is matched without an `if (null v)` wrapper.
+- **A4:**
+  - **Question:** Which matches change
+  - **Decision:** Only **typed matches**: a `match` with at least one top-level `(: ...)` or `(record ...)` arm, a `nil` arm beside variant arms, or variant arms of two data types. A typed match falls through to `(__xa_b_error "Match failure")` and gets type-directed exhaustiveness and unreachable-arm checks from the generic checker. Every other `match` expands byte-for-byte as today.
+- **A5:**
+  - **Question:** Overlapping runtime tags
+  - **Decision:** Atoms `(member, class)` over disjoint value classes (`FIX` = the 61-bit `i64` guard range, `BIG`, `F64`, `STR`, `SYM:<s>`, `SYM`, `T`, `NIL`, `PAIR`, `S:*`, `D:*`, `PVEC`, `DYN:*`, `VEC`, `R:*`, `MAP`, packed kinds, `ANY`, ...), with an explicit **predicate inclusion** table: `vecp` passes `VEC`, every struct, ADT, `pvec` and `dyn`; `mapp` passes `MAP` and every record; `symbolp` passes `SYM`, every singleton and `T`; a record predicate passes every record it is not provably disjoint from.
+- **A6:**
+  - **Question:** Soundness of a class test
+  - **Decision:** A type pattern is **admissible** when every residual atom whose values may pass its predicate is a subtype of `T`, or `T` is **exact** (recursively: scalars, strict `bool`, monomorphic claim-free structs and ADTs, records whose fields are all exact, unions of exact types). Inexact types (parameterized nominals, `(vec E)`, refined aliases, row-variable records, every claim-carrying type, `dyn`) are never admissible against `ANY`. `(: v (vec i64))` against `(or Pt (vec i64))` is rejected unless a `Pt` arm comes first.
+- **A7:**
+  - **Question:** Narrowing binders
+  - **Decision:** Pattern binders carry their narrowed type through new specs of the existing 4-slot `__xa_uniq` marker (`__xa_mexh`, `__xa_mty`, `__xa_mfld`, `__xa_nn`), typed by the generic checker and by Pass B's local inferencer, dispatched before `xa-gtyp-mfld-spec` so they never collide with ADT field markers. Variant arms of a typed match read fields from a gensym narrowed to their data type. The user's own scrutinee variable is not narrowed.
+- **A8:**
+  - **Question:** Optional binders
+  - **Decision:** `lib/macros.aln` `if-let` / `when-let` (opt-in, truthiness tests) are untouched. New compiler builtins `if-some` / `when-some` (non-`nil` test, Clojure's spelling) and `if-match` / `when-match` (one pattern) narrow statically. None of the four names occurs in any `.aln` file today.
+- **B1:**
+  - **Question:** Trait effect parameters
+  - **Decision:** `(trait (Store s !e) ...)`: effect parameters are partitioned out of the header with the `def` header classifier. Method effect clauses may name only declared effect parameters, capabilities or `!pure`; an undeclared `!e` is now an error (today it is silently accepted when no impl uses it).
+- **B2:**
+  - **Question:** Concrete impl binding
+  - **Decision:** `(impl (Store Mem) ...)` binds every effect parameter to `!pure`; `(impl (Store FileStore !io) ...)` and `(impl (Store Db (!io !fs)) ...)` bind positionally after the type targets. Each impl method's effect clause must equal the trait method's clause after substitution, compared in normal form (flattened, `!pure` dropped beside capabilities, de-duplicated, sorted): `(!e !io)` under `!e := !pure` is `!io`.
+- **B3:**
+  - **Question:** Parameterized impl preserving `!e`
+  - **Decision:** `(impl (s !e :where (Store s !e)) (Store (Cached s) !e) ...)`: `xa-tr-pimpl-tps` parses effect parameters and the `:where` tail, `xa-tr-pimpl-hps` / `xa-trmp-lower-impl` carry the constraints onto the lowered templates, `xa-trmp-meta2-impl` strips effect arguments before computing patterns. Constraint shorthand `(s Store)` on an effect-parameterized trait is rejected.
+- **B4:**
+  - **Question:** Coherence
+  - **Decision:** Effect arguments never take part in overlap: one impl per target tuple, so the effect set is a function `Eff(Trait, Types)`.
+- **B5:**
+  - **Question:** Constraints
+  - **Decision:** `:where (Store a E)` with concrete `E` is satisfied **by variance**: `Eff` a subset of `E` (covariant), `E` a subset of `Eff` (contravariant), equal (invariant). A header effect variable named in a trait constraint is **determined**: Pass B substitutes `Eff(impl)` for it in each specialization (union over several constraints on one variable), so mono keys stay type-only and every specialization has a concrete effect clause.
+- **B6:**
+  - **Question:** `dyn` type
+  - **Decision:** `(dyn Trait)`, `(dyn (Trait E ...))`, `(dyn (Seq (= (Elem) i64)))`. `dyn` becomes a reserved builtin type name (no `struct`, `data` or `type` of that name exists anywhere). `(dyn Trait)` on an effect-parameterized trait means every effect argument `!pure`; `!dyn` is never a valid effect argument.
+- **B7:**
+  - **Question:** Object safety
+  - **Decision:** One type parameter (`Self`); every method dispatches on `Self` in its first parameter; `Self` occurs nowhere else in any method signature (no binary `Self`, no returned `Self`); every associated type used in a method is bound in the `dyn` type; supertraits are object safe and included. Methods have no type parameters of their own today, so "no generic methods" holds by construction.
+- **B8:**
+  - **Question:** Representation
+  - **Decision:** An **inline vtable**: a plain vector `#(tag self th1 ... thN)` of N + 2 slots, slot 0 the tag of an unnameable metadata-only struct (`" dyn:<trait>"`, no constructor, predicate or accessor `defun`, never published), slot 1 the receiver, slots 2 .. N+1 the method thunks (top-level functions, hence static closures: no closure allocation) in depth-first pre-order over the supertraits with first-visit de-duplication. One allocation per pack; zero new runtime tags, header kinds, runtime routines or template shards.
+- **B9:**
+  - **Question:** Coercion
+  - **Decision:** Explicit only: `(pack-dyn (Source !io) expr)`, checked by effect variance and associated-type equality. Packing never needs `!dyn`; it sets the module's ` ?xe ` flag (`EFF_ESCAPE 1`) whenever a packed thunk has a non-empty effect mask and leaves it clear for all-pure packs (Section 4.5); each `dyn` call is an effect-tracked call charged the method's effects. `as-dyn` is taken (`tests/acr/t12_links_supervisor.aln` defines it). No implicit coercion and no cast from `any` into a `dyn` type.
+- **B10:**
+  - **Question:** Subtyping
+  - **Decision:** Through the existing effect-parameter variance fixpoint: `(dyn (Source !pure))` flows into `(dyn (Source !io))` exactly when `!e` occurs only positively in the trait's method types.
+- **B11:**
+  - **Question:** Opacity
+  - **Decision:** No accessor, `at`, `vec-ref`, `put`, destructuring or non-`dyn` type pattern, `equal`, `eq` or map-key use on a `dyn` value; the only operations are trait method calls, passing, storing and returning.
+- **B12:**
+  - **Question:** Proof tools
+  - **Decision:** `alien-verify` and `alien-lean` verify `!pure` trait instances and fail closed on impure instances and on any `dyn` call (`funcall` is outside the Lean model).
+- **C1:**
+  - **Question:** Borrow types
+  - **Decision:** `(&vec T)`, `(&map K V)`, `(&record ...)`, `&strbuf`, `&i64-vec`, `&f64-vec`, `&f32-vec`, `&i32-vec`, `&u8-vec`, `(&f64-vec N)`, only as parameter types of `def` / `def-` at top level or in modules (impl members take their signatures from traits, which ban `&`). A static qualifier erased before lowering: zero runtime cost, zero new tags.
+- **C2:**
+  - **Question:** Borrow rules
+  - **Decision:** Callee: a borrowed parameter may be read, re-lent to another `&` parameter or given to a read-only builtin; it may not be returned (directly, through `return-val`, `values`, `and` / `or`), stored, captured (checked before the borrow read is accepted), assigned or assigned from, updated, bound to a `!` binder or passed to a non-`&` parameter. Caller: a `!T` variable passed to a `&` parameter stays owned and live; a sibling argument may not consume, update or pass it to a `!` slot. A shared `T` also passes to `(&T)`. Borrow slots never count as unique (`stringp` tests).
+- **C3:**
+  - **Question:** Cross-unit borrows
+  - **Decision:** XIF1 stubs already carry raw types, so importers learn `&` through `xa-parse-param-uniques`. XAO text adds `UNIQ_BORROW` / `UNIQ_BORROW_CHECKED` lines; binary objects move to **`XAO8`** (22 sections, 100-byte header, object slots 25 and 26); `xal-scan-sigs` records ` ?xb` masks; `xal-verify-borrow-links` checks every caller's checked mask; `&` slots at index 60 or above are never published. Missing information is sound (the slot consumes).
+- **C4:**
+  - **Question:** Branch-merge FBIP
+  - **Decision:** Root cause at `5b491e922`: `xa-air-l-uniq-expr-base` has no arm for `if` / `cond` / `case` / `let` / `progn`, so a join falls back to the copying `rt_b_*` routine. Allocating sibling arguments play no part. Fix: land `18db3f48c` (`xa-air-l-uniq-walk`), then add `mv-let`, typed-match fallthrough, `map`-literal freshness parity and `-O2` linear-inference join awareness (with the join's other subexpressions linearity-checked and `has-reuse` only for an arm that updates).
+- **C5:**
+  - **Question:** Heterogeneous list claims
+  - **Decision:** Root cause: `xa-gtyp-het-closed-p` treats function types as open, so `(list 1 pure-g)` types as the element-less `("h" "list")`, which owes nothing. Fix: such a literal records its obligation-owing element types in slot 3, which `xa-gtyp-eff-claim-pol-p` pushes with the current polarity, every `"h"` rebuilder preserves (Section 7.2 table), and `xa-gtyp-het-closed-p` treats as open; every element read (`car`, `cdr`, `nth`, `append`, higher-order builtins, `apply`) of it is then rejected with the existing message unless the value is given a precise type.
+- **M:**
+  - **Question:** Modules
+  - **Decision:** Five new Stage-0 modules (`xa_comp_mac_pat`, `xa_comp_traits_eff`, `xa_comp_traits_dyn`, `xa_comp_match_ty`, `xa_comp_borrow`), each planned at or under 1,700 LOC, every function under 150 LOC, zero `tools/size_ratchet.sexp` entries. `COMPILER_MODULES` grows from 171 to 176 (156 core + 20 ACR).
 
 ## 1. Ground Truth: What Exists Today
 
@@ -364,14 +432,24 @@ compile-time error naming the missing atom.
 
 ### 2.2 Name Reservation and Collision Analysis
 
-| Spelling | Today | Wave-T18 |
-|---|---|---|
-| pattern head `record` | `match: unknown pattern head: record` unless an ADT variant named `record` exists (structs cannot take the name: `record` is in `xa-builtin-type-name-p`) | Builtin record pattern. `xa-mac-data-build-vmeta-in` adds `record` to its reserved set (`Data error: reserved variant name record`). Zero variants of that name exist in the repository. |
-| pattern head `:` | unknown head; a variant named `:` compiles; a struct cannot (`invalid type name :`) | Builtin type pattern; `:` joins the reserved variant names. |
-| `(x i64)` | struct or variant `x` with binder `i64` | Unchanged. The type pattern is `(: x i64)`, never `(x i64)`. |
-| `is`, `the`, `as` | legal struct and variant names; `(def is ...)` exists in `lib/sql_parse.aln` | Not used by this wave. |
-| `if-some`, `when-some`, `if-match`, `when-match`, `pack-dyn` | unused (Section 1.3; `pack-dyn` occurs nowhere) | Compiler builtins. Added to `xa-umac-reserved-p`, `xao-macro-reserved-p`, `s0_is_reserved_macro_name` and the five `->>` bad-head mirrors. |
-| `if-let`, `when-let` | opt-in `lib/macros.aln` macros | Unchanged. |
+- **pattern head `record`:**
+  - **Today:** `match: unknown pattern head: record` unless an ADT variant named `record` exists (structs cannot take the name: `record` is in `xa-builtin-type-name-p`)
+  - **Wave-T18:** Builtin record pattern. `xa-mac-data-build-vmeta-in` adds `record` to its reserved set (`Data error: reserved variant name record`). Zero variants of that name exist in the repository.
+- **pattern head `:`:**
+  - **Today:** unknown head; a variant named `:` compiles; a struct cannot (`invalid type name :`)
+  - **Wave-T18:** Builtin type pattern; `:` joins the reserved variant names.
+- **`(x i64)`:**
+  - **Today:** struct or variant `x` with binder `i64`
+  - **Wave-T18:** Unchanged. The type pattern is `(: x i64)`, never `(x i64)`.
+- **`is`, `the`, `as`:**
+  - **Today:** legal struct and variant names; `(def is ...)` exists in `lib/sql_parse.aln`
+  - **Wave-T18:** Not used by this wave.
+- **`if-some`, `when-some`, `if-match`, `when-match`, `pack-dyn`:**
+  - **Today:** unused (Section 1.3; `pack-dyn` occurs nowhere)
+  - **Wave-T18:** Compiler builtins. Added to `xa-umac-reserved-p`, `xao-macro-reserved-p`, `s0_is_reserved_macro_name` and the five `->>` bad-head mirrors.
+- **`if-let`, `when-let`:**
+  - **Today:** opt-in `lib/macros.aln` macros
+  - **Wave-T18:** Unchanged.
 
 Precedence: inside a pattern, `record` and `:` are decided before struct and variant lookup (nothing can be named
 after them any more). The existing builtin heads keep today's order exactly: `quote`, `__xa_vec_lit`, `list`,
@@ -388,38 +466,60 @@ respect that partition: `vecp` is true of every struct, ADT, `pvec` and `dyn` va
 `symbolp` of `t`. The analysis therefore never asks "which class is this atom", only "can a value of this atom pass
 this predicate".
 
-| Class | Values | Member types that occupy it |
-|---|---|---|
-| `FIX` | integers in `[-2^60, 2^60-1]` (the `i64` guard range of `xa-inline-type-guard-base`) | `i64`, `int`, `num`, `fixnum` |
-| `BIG` | other integers | `int`, `num` |
-| `F64` | floats | `f64`, `num` |
-| `STR`, `STRBUF`, `SLICE`, `PID`, `FUTURE`, `FN`, packed kinds | one per runtime kind | the matching type |
-| `SYM:<s>` / `SYM` | one symbol other than `t` / other symbols | `'s` / `sym` (keywords are symbols) |
-| `T` | `t` | `bool`, `sym` |
-| `NIL` | `nil` (also the empty list) | `bool`, `(list X)`, `(? X)`, the literal `nil` |
-| `PAIR` | non-empty lists | `(list X)`, `(pair A B)` |
-| `S:<name>`, `D:<name>` (per variant for the matrix), `PVEC`, `DYN:<t>` | tagged plain vectors | that struct, ADT, `pvec`, `dyn` type |
-| `VEC` | other plain vectors | `vec`, `(vec T)`, `(tuple ...)` |
-| `R:<canon>` | one record member | that record type |
-| `MAP` | other maps | `map`, `(map K V)` |
-| `ANY` | anything | `any`, an unannotated value |
+- **`FIX`:**
+  - **Values:** integers in `[-2^60, 2^60-1]` (the `i64` guard range of `xa-inline-type-guard-base`)
+  - **Member types that occupy it:** `i64`, `int`, `num`, `fixnum`
+- **`BIG`:**
+  - **Values:** other integers
+  - **Member types that occupy it:** `int`, `num`
+- **`F64`:**
+  - **Values:** floats
+  - **Member types that occupy it:** `f64`, `num`
+- **`STR`, `STRBUF`, `SLICE`, `PID`, `FUTURE`, `FN`, packed kinds:**
+  - **Values:** one per runtime kind
+  - **Member types that occupy it:** the matching type
+- **`SYM:<s>` / `SYM`:**
+  - **Values:** one symbol other than `t` / other symbols
+  - **Member types that occupy it:** `'s` / `sym` (keywords are symbols)
+- **`T`:**
+  - **Values:** `t`
+  - **Member types that occupy it:** `bool`, `sym`
+- **`NIL`:**
+  - **Values:** `nil` (also the empty list)
+  - **Member types that occupy it:** `bool`, `(list X)`, `(? X)`, the literal `nil`
+- **`PAIR`:**
+  - **Values:** non-empty lists
+  - **Member types that occupy it:** `(list X)`, `(pair A B)`
+- **`S:<name>`, `D:<name>` (per variant for the matrix), `PVEC`, `DYN:<t>`:**
+  - **Values:** tagged plain vectors
+  - **Member types that occupy it:** that struct, ADT, `pvec`, `dyn` type
+- **`VEC`:**
+  - **Values:** other plain vectors
+  - **Member types that occupy it:** `vec`, `(vec T)`, `(tuple ...)`
+- **`R:<canon>`:**
+  - **Values:** one record member
+  - **Member types that occupy it:** that record type
+- **`MAP`:**
+  - **Values:** other maps
+  - **Member types that occupy it:** `map`, `(map K V)`
+- **`ANY`:**
+  - **Values:** anything
+  - **Member types that occupy it:** `any`, an unannotated value
 
 **Predicate inclusion.** The table below says which atoms a value can come from when an emitted predicate passes.
 It is the only source of overlap in the analysis.
 
-| Predicate emitted for | Atoms whose values may pass it |
-|---|---|
-| `vec`, `(vec T)`, `(tuple ...)` (`__xa_b_vecp`) | `VEC`, every `S:*`, `D:*`, `PVEC`, `DYN:*` |
-| struct `S` / ADT `D` / variant (header tag test) | `S:S` / `D:D`, plus `VEC` atoms whose element type admits a symbol (a plain vector whose slot 0 is the tag symbol is, by the language's nominal convention, that struct: `xa-typ-vec-struct-spec` types `(vec '__struct_S ...)` as `S`), plus `ANY` |
-| `dyn` type (header tag test) | `DYN:<t>`, plus `ANY` and symbol-admitting `VEC` atoms (forgeries, which Section 4.4 rejects statically) |
-| `map`, `(map K V)` (`__xa_b_mapp`) | `MAP`, every `R:*` |
-| record `R` (Section 2.5.3 test) | `MAP`, every `R:*` not provably disjoint from `R` (disjoint: a closed side lacks a key the other requires, or a shared key has disjoint field types, such as two different singleton symbols), `ANY` |
-| `sym` (`__xa_b_symbolp`) | `SYM`, every `SYM:*`, `T` |
-| `bool` (strict test, below) | `T`, `NIL` |
-| `int` / `i64` / `num` / `f64` | `FIX`, `BIG` / `FIX` / `FIX`, `BIG`, `F64` / `F64` |
-| `list`, `(list E)` | `NIL`, `PAIR` |
-| every other leaf | its own class |
-| any predicate | `ANY` |
+- **`vec`, `(vec T)`, `(tuple ...)` (`__xa_b_vecp`):** `VEC`, every `S:*`, `D:*`, `PVEC`, `DYN:*`
+- **struct `S` / ADT `D` / variant (header tag test):** `S:S` / `D:D`, plus `VEC` atoms whose element type admits a symbol (a plain vector whose slot 0 is the tag symbol is, by the language's nominal convention, that struct: `xa-typ-vec-struct-spec` types `(vec '__struct_S ...)` as `S`), plus `ANY`
+- **`dyn` type (header tag test):** `DYN:<t>`, plus `ANY` and symbol-admitting `VEC` atoms (forgeries, which Section 4.4 rejects statically)
+- **`map`, `(map K V)` (`__xa_b_mapp`):** `MAP`, every `R:*`
+- **record `R` (Section 2.5.3 test):** `MAP`, every `R:*` not provably disjoint from `R` (disjoint: a closed side lacks a key the other requires, or a shared key has disjoint field types, such as two different singleton symbols), `ANY`
+- **`sym` (`__xa_b_symbolp`):** `SYM`, every `SYM:*`, `T`
+- **`bool` (strict test, below):** `T`, `NIL`
+- **`int` / `i64` / `num` / `f64`:** `FIX`, `BIG` / `FIX` / `FIX`, `BIG`, `F64` / `F64`
+- **`list`, `(list E)`:** `NIL`, `PAIR`
+- **every other leaf:** its own class
+- **any predicate:** `ANY`
 
 **Exactness (recursive).** A type `T` is exact when passing its emitted test implies membership in `T` to the same
 degree a parameter guard of `T` guarantees it today:
@@ -526,13 +626,21 @@ them runs and a typed match that falls through raises `Match failure` at run tim
 Patterns expand in `xa-mac-expand-top-loop` (pipeline step 7), before Pass B and before any type checking, with
 only the `stbl` that `xa-expand-macros-pre-b` builds. Its schema, as this wave uses it:
 
-| Key | Value | Producer |
-|---|---|---|
-| `<struct>` (lowercase) | `(... tag . nf)` | `xa-mac-collect-structs` (existing) |
-| `__struct_raw:<struct>` | `f64` / `i64` / nil | existing |
-| `__data_var:<variant>`, `__data_type:<data>` | variant and type records | existing (`xa-mac-data-put-vars`) |
-| `" dyn:<t>"` (a struct entry) | `(... tag . nslots)` | Pass A (new): for every trait named by a `dyn` type or `pack-dyn` anywhere in the unit, including inside the targets of type aliases seeded from sibling XIF1 metadata, it checks object safety (Section 4.2), emits one internal `(__xa_struct_meta " dyn:<t>" ...)` record and no constructor or predicate `defun`, so `xa-mac-collect-structs` registers the tag and slot count like any struct |
-| `" ?dyn:<t>"` | `(slot-order effect-params variance)` | Pass A (new), from the trait table, including traits seeded from XIF1 metadata |
+- **`<struct>` (lowercase):**
+  - **Value:** `(... tag . nf)`
+  - **Producer:** `xa-mac-collect-structs` (existing)
+- **`__struct_raw:<struct>`:**
+  - **Value:** `f64` / `i64` / nil
+  - **Producer:** existing
+- **`__data_var:<variant>`, `__data_type:<data>`:**
+  - **Value:** variant and type records
+  - **Producer:** existing (`xa-mac-data-put-vars`)
+- **`" dyn:<t>"` (a struct entry):**
+  - **Value:** `(... tag . nslots)`
+  - **Producer:** Pass A (new): for every trait named by a `dyn` type or `pack-dyn` anywhere in the unit, including inside the targets of type aliases seeded from sibling XIF1 metadata, it checks object safety (Section 4.2), emits one internal `(__xa_struct_meta " dyn:<t>" ...)` record and no constructor or predicate `defun`, so `xa-mac-collect-structs` registers the tag and slot count like any struct
+- **`" ?dyn:<t>"`:**
+  - **Value:** `(slot-order effect-params variance)`
+  - **Producer:** Pass A (new), from the trait table, including traits seeded from XIF1 metadata
 
 Record types need no `stbl` entry: their raw types are in the pattern after alias expansion (step 6). With these
 entries, `match`, `struct` fields and typed `let` binders at step 7 can mention `(dyn Store)` before Pass B runs.
@@ -548,13 +656,21 @@ it; `18db3f48c`'s ownership walk enters it). Every new spec is headed by a reser
 and `xa-gtyp-mfld-spec` returns nil for a spec whose head starts with `__xa_` (no user accessor can have that name),
 so no marker is ever misread as an ADT field read.
 
-| Spec | Wraps | Checker action |
-|---|---|---|
-| `(__xa_mexh <g> ((<pat> <guarded-p> <synthetic-p>) ...))` | the arm chain of a typed match | Rules 2, 3, 5 to 8 over the static type of `<g>`; then types the chain (`xa-mty-eval-mexh`). |
-| `(__xa_mty <T> (<prior-pat> ...))` | a value read under `(: p T)`, or a variant arm's narrowed gensym | Rule 4 binder type (empty prior list for nested patterns). |
-| `(__xa_mfld <g> <k> <mode> (<prior-pat> ...))` | a record field value | Rule 4 field type over every record, `MAP` and `ANY` member the arm can match; `<mode>` is `req`, `opt` or `dflt`. |
-| `(__xa_nn)` | an `if-some` binder whose chain proved it non-`nil` | the non-`nil` part of the value's type |
-| `(__xa_dynpack <spec> <C>)`, `(__xa_dynm <t> <i> <E>)`, `(__xa_dynself <C>)` | Section 4.5 | Section 4.5; intercepted before the wrapped `__xa_b_vec` / `__xa_b_vec-ref` is evaluated, so the opacity rule never fires on compiler-generated reads. |
+- **`(__xa_mexh <g> ((<pat> <guarded-p> <synthetic-p>) ...))`:**
+  - **Wraps:** the arm chain of a typed match
+  - **Checker action:** Rules 2, 3, 5 to 8 over the static type of `<g>`; then types the chain (`xa-mty-eval-mexh`).
+- **`(__xa_mty <T> (<prior-pat> ...))`:**
+  - **Wraps:** a value read under `(: p T)`, or a variant arm's narrowed gensym
+  - **Checker action:** Rule 4 binder type (empty prior list for nested patterns).
+- **`(__xa_mfld <g> <k> <mode> (<prior-pat> ...))`:**
+  - **Wraps:** a record field value
+  - **Checker action:** Rule 4 field type over every record, `MAP` and `ANY` member the arm can match; `<mode>` is `req`, `opt` or `dflt`.
+- **`(__xa_nn)`:**
+  - **Wraps:** an `if-some` binder whose chain proved it non-`nil`
+  - **Checker action:** the non-`nil` part of the value's type
+- **`(__xa_dynpack <spec> <C>)`, `(__xa_dynm <t> <i> <E>)`, `(__xa_dynself <C>)`:**
+  - **Wraps:** Section 4.5
+  - **Checker action:** Section 4.5; intercepted before the wrapped `__xa_b_vec` / `__xa_b_vec-ref` is evaluated, so the opacity rule never fires on compiler-generated reads.
 
 Pass B's local inferencer reads the same markers: `xa-tr-rw-uniq`, `xa-tr-call-ty`, `xa-tr-rw-bnds` and
 `xa-tr-pat-env` type `__xa_mty` as its `T`, `__xa_mfld` as the rule 4 join when the scrutinee's type is known
@@ -671,19 +787,39 @@ One rule governs every walker that sees source patterns before `xa-mac-expand-to
 expression in the scope enclosing the `match`; the `T` of `(: p T)` is a type position; record keys are literal
 keywords; pattern binders (including puns) bind in the arm's guard and body only.** Each walker gets an arm:
 
-| Walker | File | Arm |
-|---|---|---|
-| `xa-mod-push-clause-bodies` (privacy and module flattening) | `src/xa_comp_mac_module.aln` | qualifies defaults as expressions and `T` as a type; leaves keys alone |
-| `xa-ta-rw-expr-clauses` (type alias expansion) | `src/xa_comp_mac_module.aln` | expands aliases inside `(: p T)` and walks defaults |
-| `xa-mod-uses-clauses`, `xa-mod-uses-pat-names` | `src/xa_comp_modscope.aln` | defaults count as uses, `T` as a type use, record binders and puns as pattern names |
-| `__xam_ev_match_cl`, `xa-umac-pat-lex-avl`, `__xam_mr_clr`, `xa-umac-scan-match-cls` (user macros) | `src/xa_comp_mod_macro.aln` | pattern binders and puns are lexical binders; defaults are expanded as expressions; types are left alone |
-| `xa-ref-desugar` | `src/xa_comp_refine.aln` | never rewrites a `(: p T)` type or a record pattern |
-| `xaf-disc-alpha-match-cls`, `xaf-disc-push-match-cls`, `xaf-disc-extract-match-cls` | `tools/fmt/xa_fmt_discover.aln` | the new binders |
-| `xae-smv-pt-chk`, `xae-smv-pat-syms` | `tools/eval/xa_eval_match.aln` | the new heads and binders |
-| `xao-collect-match-subpat-vars`, `xao-push-match-clauses-sh` | `tools/opt/xa_opt_pure.aln` | in `(: p T)` only `p` binds (today every symbol of a compound pattern's arguments would count, so `T` would be listed); record sub-patterns and puns bind; defaults are expressions |
-| `xao-pat-walk`, `xao-taint-push-match-clauses` | `tools/opt/xa_opt_laws_verify.aln` | same rule (the taint walk treats defaults as expressions and pattern binders as fresh names) |
-| `xao-opt-pattern-clause` | `tools/opt/xa_opt_rewrite.aln` | rewrites defaults as expressions, never the pattern or its types |
-| `alien-opt` binder tracking | `tools/opt/xa_opt_pure.aln` | `if-some`, `when-some`, `if-match`, `when-match` are binding forms, scoped as Section 2.5.6 |
+- **`xa-mod-push-clause-bodies` (privacy and module flattening):**
+  - **File:** `src/xa_comp_mac_module.aln`
+  - **Arm:** qualifies defaults as expressions and `T` as a type; leaves keys alone
+- **`xa-ta-rw-expr-clauses` (type alias expansion):**
+  - **File:** `src/xa_comp_mac_module.aln`
+  - **Arm:** expands aliases inside `(: p T)` and walks defaults
+- **`xa-mod-uses-clauses`, `xa-mod-uses-pat-names`:**
+  - **File:** `src/xa_comp_modscope.aln`
+  - **Arm:** defaults count as uses, `T` as a type use, record binders and puns as pattern names
+- **`__xam_ev_match_cl`, `xa-umac-pat-lex-avl`, `__xam_mr_clr`, `xa-umac-scan-match-cls` (user macros):**
+  - **File:** `src/xa_comp_mod_macro.aln`
+  - **Arm:** pattern binders and puns are lexical binders; defaults are expanded as expressions; types are left alone
+- **`xa-ref-desugar`:**
+  - **File:** `src/xa_comp_refine.aln`
+  - **Arm:** never rewrites a `(: p T)` type or a record pattern
+- **`xaf-disc-alpha-match-cls`, `xaf-disc-push-match-cls`, `xaf-disc-extract-match-cls`:**
+  - **File:** `tools/fmt/xa_fmt_discover.aln`
+  - **Arm:** the new binders
+- **`xae-smv-pt-chk`, `xae-smv-pat-syms`:**
+  - **File:** `tools/eval/xa_eval_match.aln`
+  - **Arm:** the new heads and binders
+- **`xao-collect-match-subpat-vars`, `xao-push-match-clauses-sh`:**
+  - **File:** `tools/opt/xa_opt_pure.aln`
+  - **Arm:** in `(: p T)` only `p` binds (today every symbol of a compound pattern's arguments would count, so `T` would be listed); record sub-patterns and puns bind; defaults are expressions
+- **`xao-pat-walk`, `xao-taint-push-match-clauses`:**
+  - **File:** `tools/opt/xa_opt_laws_verify.aln`
+  - **Arm:** same rule (the taint walk treats defaults as expressions and pattern binders as fresh names)
+- **`xao-opt-pattern-clause`:**
+  - **File:** `tools/opt/xa_opt_rewrite.aln`
+  - **Arm:** rewrites defaults as expressions, never the pattern or its types
+- **`alien-opt` binder tracking:**
+  - **File:** `tools/opt/xa_opt_pure.aln`
+  - **Arm:** `if-some`, `when-some`, `if-match`, `when-match` are binding forms, scoped as Section 2.5.6
 
 ### 2.6 Diagnostics (exact text)
 
@@ -891,13 +1027,11 @@ Checked in Pass A, once per trait named by a `dyn` type or `pack-dyn` anywhere i
 `src/xa_comp_traits_dyn.aln`; Section 2.5.0 explains why Pass A rather than Pass B). Each failure is
 `Trait error: trait <t> is not object safe: <reason>`, with these reasons:
 
-| Rule | Reason text |
-|---|---|
-| O1: exactly one type parameter | `it has <n> type parameters (dyn needs exactly one)` |
-| O2: every method dispatches on `Self` in its first parameter (`xa-tr-disp-idx` is 0) | `method <m> does not take Self as its first parameter` |
-| O3: `Self` occurs nowhere else in any method signature, at any depth (no binary `Self`, no returned `Self`, no `(list s)` argument) | `method <m> mentions Self outside its receiver` |
-| O4: every supertrait is object safe; its methods are included | `supertrait <s> is not object safe` |
-| O5: methods have no type parameters of their own (true by construction: the method record has no such slot) | n/a |
+- **O1: exactly one type parameter:** `it has <n> type parameters (dyn needs exactly one)`
+- **O2: every method dispatches on `Self` in its first parameter (`xa-tr-disp-idx` is 0):** `method <m> does not take Self as its first parameter`
+- **O3: `Self` occurs nowhere else in any method signature, at any depth (no binary `Self`, no returned `Self`, no `(list s)` argument):** `method <m> mentions Self outside its receiver`
+- **O4: every supertrait is object safe; its methods are included:** `supertrait <s> is not object safe`
+- **O5: methods have no type parameters of their own (true by construction: the method record has no such slot):** n/a
 
 An associated type used by a method signature must be bound in the `dyn` type:
 `Type error: (dyn <t>) must bind associated type <A> used by method <m>; write (dyn (<t> (= (<A>) T)))`.
@@ -908,20 +1042,42 @@ carries the contracts). Unique (`!`) and borrow (`&`) annotations are already ba
 
 ### 4.3 Representation
 
-| Option | Per pack | Per call | Static story | Verdict |
-|---|---|---|---|---|
-| (a) closure record: one receiver-capturing closure per method | N closures + 1 vector | field read + `funcall` | an existing effect-parameterized struct of `fn` fields (Section 1.5) | Rejected: N + 1 allocations per pack. |
-| (b) shared vtable `#(tag vt self)` | 1 vector, plus a shared `vt` | 2 reads + `funcall` | needs a module-level value holding closures | Rejected: Alien has no top-level value definitions (`defvar` is `strictly pure; defvar is not supported`), so `vt` would be rebuilt per pack. |
-| (c) **inline vtable `#(tag self th1 ... thN)`** | 1 vector of N + 2 slots | 1 read + `funcall` | thunks are top-level functions, whose references are static closure objects (`xa-clo-lbl-of`, `xa-be-x64-clo-lbl`: `xclo_*` / `xclo:*`), so no closure is allocated | **Chosen** (Decision B8). |
-| (d) pair `(self . vt)` | 1 pair | 2 reads | a pair is a list: `pairp`, `cons` patterns and list printing would see it | Rejected. |
-| (e) a new tag or header kind | 1 object | 1 read | all 8 tags are in use; every GC, backend, JIT, ir-verify and air-eval kind table changes | Rejected (non-goal: zero new runtime tags). |
+- **(a) closure record: one receiver-capturing closure per method:**
+  - **Per pack:** N closures + 1 vector
+  - **Per call:** field read + `funcall`
+  - **Static story:** an existing effect-parameterized struct of `fn` fields (Section 1.5)
+  - **Verdict:** Rejected: N + 1 allocations per pack.
+- **(b) shared vtable `#(tag vt self)`:**
+  - **Per pack:** 1 vector, plus a shared `vt`
+  - **Per call:** 2 reads + `funcall`
+  - **Static story:** needs a module-level value holding closures
+  - **Verdict:** Rejected: Alien has no top-level value definitions (`defvar` is `strictly pure; defvar is not supported`), so `vt` would be rebuilt per pack.
+- (c) **inline vtable `#(tag self th1 ... thN)`**:
+  - **Per pack:** 1 vector of N + 2 slots
+  - **Per call:** 1 read + `funcall`
+  - **Static story:** thunks are top-level functions, whose references are static closure objects (`xa-clo-lbl-of`, `xa-be-x64-clo-lbl`: `xclo_*` / `xclo:*`), so no closure is allocated
+  - **Verdict:** **Chosen** (Decision B8).
+- **(d) pair `(self . vt)`:**
+  - **Per pack:** 1 pair
+  - **Per call:** 2 reads
+  - **Static story:** a pair is a list: `pairp`, `cons` patterns and list printing would see it
+  - **Verdict:** Rejected.
+- **(e) a new tag or header kind:**
+  - **Per pack:** 1 object
+  - **Per call:** 1 read
+  - **Static story:** all 8 tags are in use; every GC, backend, JIT, ir-verify and air-eval kind table changes
+  - **Verdict:** Rejected (non-goal: zero new runtime tags).
 
 Layout and invariants of (c):
 
 - Slot 0 is the struct tag symbol `__struct_ dyn:<t>` (the trait's lowercase, module-qualified name after a space).
-  The space makes the type unnameable: `xa-chk-user-type-name` already delegates to `xa-rec-chk-decl-name`, which
-  rejects space-led type names for structs, data and aliases, and `xa-typ-vec-struct-spec` refuses a
-  `(vec '__struct_ dyn:... ...)` literal in user code (`Type error: dyn values are built only by pack-dyn`).
+  A spec that binds associated types appends `|<bindings>`. A trait name that this spelling could not split back
+  (empty, `|`-led, or holding `|(`, since a symbol may contain any byte) is written length-prefixed as `|<len>:<t>`,
+  so the nominal is injective in the trait and its bindings (`xa-trdyn-nom-name`); `alien-eval` writes the same tag
+  for an unbound spec. The space makes the type unnameable: `xa-chk-user-type-name` already delegates to
+  `xa-rec-chk-decl-name`, which rejects space-led type names for structs, data and aliases, and
+  `xa-typ-vec-struct-spec` refuses a `(vec '__struct_ dyn:... ...)` literal in user code (`Type error: dyn values are
+  built only by pack-dyn`).
 - The struct exists only as metadata: Pass A emits one internal `(__xa_struct_meta " dyn:<t>" ...)` record per unit
   and **no** `make-` constructor, `-p` predicate or accessor `defun`, so no user-visible or linkable symbol is
   generated; `xa-xif-pick` never selects it for XIF1, so two XAO units that both use `(dyn t)` never publish
@@ -977,15 +1133,27 @@ Layout and invariants of (c):
 
 ### 4.5 Lowering
 
-Per `(trait t, impl type C)` packed in a unit, Pass B emits one private thunk per method `m` (z-encoded names under
-the reserved `__xat_` prefix). Its effect clause is the method's own, `sigma_C(effs(m))` in normal form, not the
-impl's whole effect set:
+Per dyn nominal and impl type `C` packed in a unit, Pass B emits one private thunk per slot method `m` (z-encoded
+names under the reserved `__xat_` prefix). Its effect clause is the method's own, `sigma_C(effs(m))` in normal form,
+not the impl's whole effect set:
 
 ```lisp
 (def- __xat_dyn_<t>_<c>_<m> ((d (dyn (<t> <Eff>))) (x2 A2) ...) -> R <sigma_C(effs(m))>
   (<impl-helper-of-m-for-C> (__xa_uniq nil (__xa_b_vec-ref d 1) nil '(__xa_dynself <C>)) x2 ...))
 ```
 
+- The thunk's first parameter has the packed nominal's type, so the thunk is keyed by that nominal too. The name
+  above is the one for the plain nominal of `m`'s own trait `t`; any other nominal (a subtrait's `(dyn S)` reaching
+  a supertrait method, or a spec that binds associated types) prefixes its z-encoded name,
+  `__xat_dyn__<nominal>_<t>_<c>_<m>`. Without it, packing one receiver into `(dyn S)` and `(dyn t)`, or into
+  `(dyn t)` and `(dyn (t (= (A) i64)))`, shared one thunk whose entry check refused the second nominal's values
+  (`Runtime type error`). A z-encoded component is never empty and never holds `_`, so the two forms cannot meet.
+- Two receivers can still share a type component `<c>`: the `_` joins let `(pair list (list bool))` and
+  `(pair (list list) bool)` both read `pair_list_list_bool`, and a printed-form argument such as the parameter list of
+  `(fn (bool) list)` reads like a struct named `|(bool)|`. The thunk table therefore maps each thunk name to the
+  canonical key of the receiver it was built for, and a second receiver with another key fails closed with
+  `Impl error: pack-dyn receivers <C1> and <C2> both generate <thunk>`, as `xa-tr-enqueue` does for direct calls,
+  instead of calling the first receiver's impl on the second one's value.
 - `pack-dyn` lowers to `(__xa_uniq nil (__xa_b_vec '|__struct_ dyn:<t>| e __xat_dyn_<t>_<c>_<m1> ...) nil
   '(__xa_dynpack <spec> <C>))`, carrying the receiver type `C` that Pass B inferred. `xa-trdyn-eval-pack` gives the
   checker the `(dyn spec)` result type without the struct-literal path: it evaluates the receiver `e` (slot 2 of the
@@ -1198,15 +1366,27 @@ affected because `(vec ...)` keeps per-slot types (`("h" "vec" ...)`).
 - **Every `"h"` rebuilder preserves slot 3.** The complete list at the base commit, each of which today rebuilds
   `("h" "list" ...)` from slots 0 to 2 only:
 
-  | Function | File | Rebuild |
-  |---|---|---|
-  | `xa-gtyp-strip-vec-tp-ev`, `xa-gtyp-strip-vec-tp-cont`, `xa-gtyp-strip-vec-tp` | `src/xa_comp_types_unify.aln` | element-less and element-typed rebuilds during type-parameter stripping |
-  | `xa-gtyp-resolve-cont` | `src/xa_comp_types.aln` | substitution lookup |
-  | `xa-gtyp-bot-fill-ev`, `xa-gtyp-bot-fill-cont` | `src/xa_comp_types_unify.aln` | bottom filling |
-  | `xa-gtyp-eval-append` | `src/xa_comp_types_join.aln` | `append` result (union of the operands' `obl`) |
-  | `xa-gtyp-quote-flat-list`, `xa-gtyp-quote-join-elem`, `xa-gtyp-quote-cont` | `src/xa_comp_types_join.aln` | quoted list literals (empty `obl`, but the slot is carried when present) |
-  | `xa-gtyp-het-list-join` | `src/xa_comp_types.aln` | branch joins (union of both sides) |
-  | the `reverse`, `cons`, `cdr` arms of `xa-gtyp-eval-bi-poly-cxr` / `xa-gtyp-eval-bi-poly-seq` | `src/xa_comp_types_bipoly.aln` | list builders |
+  - **`xa-gtyp-strip-vec-tp-ev`, `xa-gtyp-strip-vec-tp-cont`, `xa-gtyp-strip-vec-tp`:**
+    - **File:** `src/xa_comp_types_unify.aln`
+    - **Rebuild:** element-less and element-typed rebuilds during type-parameter stripping
+  - **`xa-gtyp-resolve-cont`:**
+    - **File:** `src/xa_comp_types.aln`
+    - **Rebuild:** substitution lookup
+  - **`xa-gtyp-bot-fill-ev`, `xa-gtyp-bot-fill-cont`:**
+    - **File:** `src/xa_comp_types_unify.aln`
+    - **Rebuild:** bottom filling
+  - **`xa-gtyp-eval-append`:**
+    - **File:** `src/xa_comp_types_join.aln`
+    - **Rebuild:** `append` result (union of the operands' `obl`)
+  - **`xa-gtyp-quote-flat-list`, `xa-gtyp-quote-join-elem`, `xa-gtyp-quote-cont`:**
+    - **File:** `src/xa_comp_types_join.aln`
+    - **Rebuild:** quoted list literals (empty `obl`, but the slot is carried when present)
+  - **`xa-gtyp-het-list-join`:**
+    - **File:** `src/xa_comp_types.aln`
+    - **Rebuild:** branch joins (union of both sides)
+  - **the `reverse`, `cons`, `cdr` arms of `xa-gtyp-eval-bi-poly-cxr` / `xa-gtyp-eval-bi-poly-seq`:**
+    - **File:** `src/xa_comp_types_bipoly.aln`
+    - **Rebuild:** list builders
 
   A self-test (`t18c_hetlist_rebuilders`) enumerates every `(list "h" ...)` construction in `src/xa_comp_types*.aln`
   by a source scan and fails if one is not in this table, so a new rebuilder cannot silently reopen the hole.
@@ -1359,36 +1539,157 @@ logic goes into one new Wave-T18 shard per tool
 
 ### 10.1 Per-Tool Contract
 
-| Tool | Pillar A (patterns, typed match, binding forms) | Pillar B (effect traits, `dyn`) | Pillar C (borrows, FBIP, het lists) |
-|---|---|---|---|
-| `alien` (compiler and CLI) | Section 2. | Sections 3 and 4. | Sections 5, 6 and 7. |
-| `alien-eval` | Native semantics in `xae-match-pat` (record and type patterns, `nil` arms in ADT matches, `Match failure` fallthrough of typed matches) and the four binding forms; the static audit (`xae-smv-match`, `xae-smv-pt-chk`) repeats the Section 2.6 expander messages and, where it types the scrutinee, the Section 2.4 rules. | Header and impl parsing accept effect parameters and arguments (`xae-parse-trait-hdr` delegates); runtime dispatch is unchanged (effects are erased); `pack-dyn` builds the Section 4.3 vector with interpreter closures as thunks, so printed output matches the compiler; the static audit repeats object safety and the `pack-dyn` messages. | `&` annotations are validated like `!` (`xae-check-bang-type` sibling) and not enforced at run time (`alien-eval` enforces no affine rules for `!` either); C2 is a compiler-only performance change; C3 messages come from the compiler's checker, which `alien-eval` does not run, so its regress cases list no `eval` mode. |
-| `alien-verify` | Models record and type patterns natively in `xan-vc-match-pat` (key presence and value guards as facts, class tests as kind facts, defaults evaluated only when absent and after every structural test of the arm) and repeats typed exhaustiveness in `xan-check-match-exhaust`. `(: n i64)` is modelled as the explicit range `[-2^60, 2^60-1]`, never as "is an integer", so `(: n i64)` followed by `(: b int)` cannot pass a BigInt through the first arm. Class tests for `fn`, `slice`, `pid` and `future` fail closed (`Unmodelled type pattern <T>`), as in `alien-lean`. Binding forms desugar to `let` / `if`. The shared `T9C_MODULES` trait-body audit (`xat9-audit`) types the markers and the new type forms (Section 11.4). | Effect-parameterized traits monomorphize as in Wave-T15; an instance whose effect parameters all bind to `!pure` verifies; a requested target reaching an impure instance fails closed (Section 3.3 text); any `dyn` type or `pack-dyn` in a requested target fails closed: `Unmodelled dyn value: (dyn <t>) in <ctx>`. A target that reaches zero checked instances reports `ok:false` (Wave-T15 rule). | `&` erases to the base type (sibling of `xan-type-is-unique-p`); C2 and C3 need no model change. |
-| `alien-lean` | Untyped path: `xal-aval-pat-conds` / `xal-aval-pat-binds` gain record (`aMapHasB` / `aMapGet` from the Wave-T15 prelude) and class-test arms; `(: n i64)` tests the existing prelude predicate `aIsFix61 : AVal -> AVal` (emitted by `xal-emit-prelude-fix61` in `tools/lean/xa_lean_prelude.aln`: `aTrue` for an integer in `[-2^60, 2^60-1]`, else `AVal.nil`; no new declaration), distinct from `int`; a default is evaluated in arm order at the point its arm's structural tests have passed, and a trapping default yields its `AVal.err` (the match does not fall through to a later arm, as in Alien); class tests for `fn`, `slice`, `pid` and `future` fail closed (`Unmodelled type pattern <T>`). Typed path: Lean `match` arms for type patterns over the extracted inductive where one exists, else the untyped if-chain; exhaustiveness via `xal-match-exhaust-step`. Live Lean 4.36.0, `0 sorry`, `0 sorryAx`. | Pure instances extract and verify; impure instances fail closed (Section 3.3 text) instead of being skipped silently when a root reaches them; `dyn` fails closed: `Unmodelled dyn type (dyn <t>) in defun <f>` (`funcall` is outside the model). Negative fixture: a forged pure instance that calls an `!io` helper must fail the extraction. | `&` stripped like `!` (`xal-unbang-type-str`). |
-| `alien-opt` | The Section 2.5.7 walkers (`xao-collect-match-subpat-vars`, `xao-push-match-clauses-sh`, `xao-pat-walk`): in `(: p T)` only `p` binds, record sub-patterns and puns bind, defaults are expressions; `if-some`, `when-some`, `if-match` and `when-match` are binding forms in its scope tracking; `xao-macro-reserved-p` and `xao-thread-bad-head-p` gain the four forms and `pack-dyn`. No new law. | Trait and impl forms already pass through verbatim; `xao-fn-hdr-valid-p` accepts effect arguments in `:where`; `pack-dyn` is an opaque form whose operand is traversed. | `&` types accepted wherever `!` types are (`xao-sym-bang-p` sibling). |
-| `alien-render` (10 targets) | Section 10.2. | Section 10.2; effect parameters are erased in every view (today `!e` renders as a `BangE` type parameter, which this wave removes). | Section 10.2. |
-| `alien-fmt` | `(record ...)` patterns on one line when they fit, else one field per line; `(: p T)` stays on one line; binder discovery (`xaf-disc-push-match-cls`, `xaf-disc-alpha-match-cls`, `xaf-disc-extract-match-cls`) learns the new binders; `xaf-thread-bad-head-p` gains the four forms. Idempotent, `--check` clean. | Effect arguments stay on the header line. | `xaf-bind-params-map` tags `&` binders like `'uniq` (no `->>` folding through them). |
-| `alien-link` | No change. | Section 9: `t18` marker, `meta2` slots, `dyn` signature grammar, scanner version bump. | Section 9: borrow masks and the mismatch check. |
-| `alien-air-eval` | No change (the expansion is ordinary AIR). | No change: `dyn` calls are `funcall` of static closures. | Executes the new `rt_fbip_*` label choices; parity test on the Section 6.3 shapes. |
-| `alien-fuzz` | Family `t18a`: random closed and open records, record and type patterns over random unions, typed matches with and without defaults, differential across `-O1`, `-O2`, GC64K, AArch64 and `alien-eval`. | Family `t18b`: random effect-parameterized traits, impls and `dyn` packs with pure and `!io` instances. | Family `t18c`: random `!T` owners lent to `&` helpers and updated through random joins, comparing values against `alien-eval` and the copying build. |
-| `alien-ir-verify` | No change. | No change (no new opcode, routine or code-label class: thunks are ordinary entries). | No change; the `tests/compiler` label test runs it over the new shapes. |
-| `alien-test` / `alien-runner` / `xa_run_tests.aln` / self-test | Module lists (Section 11.2), regress cases (Section 12), Phase 0 `xat-phase0-t18-selfcheck` (Section 11.5). | Same. | Same. |
-| `alien-run` | Compiler only. | Compiler only. | Compiler only. |
-| CLI verifier (`tools/alien_cli/xa_cli_verify.aln`) | No change. | `xac-impl-constrained-p` skips effect arguments in impl headers. | No change. |
-| `alien-mvc` (`tools/mvc/alien_mvc.aln`) | No change (compiles through the compiler). | No change. | No change. |
+- **`alien` (compiler and CLI):**
+  - **Pillar A (patterns, typed match, binding forms):** Section 2.
+  - **Pillar B (effect traits, `dyn`):** Sections 3 and 4.
+  - **Pillar C (borrows, FBIP, het lists):** Sections 5, 6 and 7.
+- **`alien-eval`:**
+  - **Pillar A (patterns, typed match, binding forms):** Native semantics in `xae-match-pat` (record and type patterns, `nil` arms in ADT matches, `Match failure` fallthrough of typed matches) and the four binding forms; the static audit (`xae-smv-match`, `xae-smv-pt-chk`) repeats the Section 2.6 expander messages and, where it types the scrutinee, the Section 2.4 rules.
+  - **Pillar B (effect traits, `dyn`):** Header and impl parsing accept effect parameters and arguments (`xae-parse-trait-hdr` delegates); runtime dispatch is unchanged (effects are erased); `pack-dyn` builds the Section 4.3 vector with interpreter closures as thunks, so printed output matches the compiler; the static audit repeats object safety and the `pack-dyn` messages.
+  - **Pillar C (borrows, FBIP, het lists):** `&` annotations are validated like `!` (`xae-check-bang-type` sibling) and not enforced at run time (`alien-eval` enforces no affine rules for `!` either); C2 is a compiler-only performance change; C3 messages come from the compiler's checker, which `alien-eval` does not run, so its regress cases list no `eval` mode.
+- **`alien-verify`:**
+  - **Pillar A (patterns, typed match, binding forms):** Models record and type patterns natively in `xan-vc-match-pat` (key presence and value guards as facts, class tests as kind facts, defaults evaluated only when absent and after every structural test of the arm) and repeats typed exhaustiveness in `xan-check-match-exhaust`. `(: n i64)` is modelled as the explicit range `[-2^60, 2^60-1]`, never as "is an integer", so `(: n i64)` followed by `(: b int)` cannot pass a BigInt through the first arm. Class tests for `fn`, `slice`, `pid` and `future` fail closed (`Unmodelled type pattern <T>`), as in `alien-lean`. Binding forms desugar to `let` / `if`. The shared `T9C_MODULES` trait-body audit (`xat9-audit`) types the markers and the new type forms (Section 11.4).
+  - **Pillar B (effect traits, `dyn`):** Effect-parameterized traits monomorphize as in Wave-T15; an instance whose effect parameters all bind to `!pure` verifies; a requested target reaching an impure instance fails closed (Section 3.3 text); any `dyn` type or `pack-dyn` in a requested target fails closed: `Unmodelled dyn value: (dyn <t>) in <ctx>`. A target that reaches zero checked instances reports `ok:false` (Wave-T15 rule).
+  - **Pillar C (borrows, FBIP, het lists):** `&` erases to the base type (sibling of `xan-type-is-unique-p`); C2 and C3 need no model change.
+- **`alien-lean`:**
+  - **Pillar A (patterns, typed match, binding forms):** Untyped path: `xal-aval-pat-conds` / `xal-aval-pat-binds` gain record (`aMapHasB` / `aMapGet` from the Wave-T15 prelude) and class-test arms; `(: n i64)` tests the existing prelude predicate `aIsFix61 : AVal -> AVal` (emitted by `xal-emit-prelude-fix61` in `tools/lean/xa_lean_prelude.aln`: `aTrue` for an integer in `[-2^60, 2^60-1]`, else `AVal.nil`; no new declaration), distinct from `int`; a default is evaluated in arm order at the point its arm's structural tests have passed, and a trapping default yields its `AVal.err` (the match does not fall through to a later arm, as in Alien); class tests for `fn`, `slice`, `pid` and `future` fail closed (`Unmodelled type pattern <T>`). Typed path: Lean `match` arms for type patterns over the extracted inductive where one exists, else the untyped if-chain; exhaustiveness via `xal-match-exhaust-step`. Live Lean 4.36.0, `0 sorry`, `0 sorryAx`.
+  - **Pillar B (effect traits, `dyn`):** Pure instances extract and verify; impure instances fail closed (Section 3.3 text) instead of being skipped silently when a root reaches them; `dyn` fails closed: `Unmodelled dyn type (dyn <t>) in defun <f>` (`funcall` is outside the model). Negative fixture: a forged pure instance that calls an `!io` helper must fail the extraction.
+  - **Pillar C (borrows, FBIP, het lists):** `&` stripped like `!` (`xal-unbang-type-str`).
+- **`alien-opt`:**
+  - **Pillar A (patterns, typed match, binding forms):** The Section 2.5.7 walkers (`xao-collect-match-subpat-vars`, `xao-push-match-clauses-sh`, `xao-pat-walk`): in `(: p T)` only `p` binds, record sub-patterns and puns bind, defaults are expressions; `if-some`, `when-some`, `if-match` and `when-match` are binding forms in its scope tracking; `xao-macro-reserved-p` and `xao-thread-bad-head-p` gain the four forms and `pack-dyn`. No new law.
+  - **Pillar B (effect traits, `dyn`):** Trait and impl forms already pass through verbatim; `xao-fn-hdr-valid-p` accepts effect arguments in `:where`; `pack-dyn` is an opaque form whose operand is traversed.
+  - **Pillar C (borrows, FBIP, het lists):** `&` types accepted wherever `!` types are (`xao-sym-bang-p` sibling).
+- **`alien-render` (10 targets):**
+  - **Pillar A (patterns, typed match, binding forms):** Section 10.2.
+  - **Pillar B (effect traits, `dyn`):** Section 10.2; effect parameters are erased in every view (today `!e` renders as a `BangE` type parameter, which this wave removes).
+  - **Pillar C (borrows, FBIP, het lists):** Section 10.2.
+- **`alien-fmt`:**
+  - **Pillar A (patterns, typed match, binding forms):** `(record ...)` patterns on one line when they fit, else one field per line; `(: p T)` stays on one line; binder discovery (`xaf-disc-push-match-cls`, `xaf-disc-alpha-match-cls`, `xaf-disc-extract-match-cls`) learns the new binders; `xaf-thread-bad-head-p` gains the four forms. Idempotent, `--check` clean.
+  - **Pillar B (effect traits, `dyn`):** Effect arguments stay on the header line.
+  - **Pillar C (borrows, FBIP, het lists):** `xaf-bind-params-map` tags `&` binders like `'uniq` (no `->>` folding through them).
+- **`alien-link`:**
+  - **Pillar A (patterns, typed match, binding forms):** No change.
+  - **Pillar B (effect traits, `dyn`):** Section 9: `t18` marker, `meta2` slots, `dyn` signature grammar, scanner version bump.
+  - **Pillar C (borrows, FBIP, het lists):** Section 9: borrow masks and the mismatch check.
+- **`alien-air-eval`:**
+  - **Pillar A (patterns, typed match, binding forms):** No change (the expansion is ordinary AIR).
+  - **Pillar B (effect traits, `dyn`):** No change: `dyn` calls are `funcall` of static closures.
+  - **Pillar C (borrows, FBIP, het lists):** Executes the new `rt_fbip_*` label choices; parity test on the Section 6.3 shapes.
+- **`alien-fuzz`:**
+  - **Pillar A (patterns, typed match, binding forms):** Family `t18a`: random closed and open records, record and type patterns over random unions, typed matches with and without defaults, differential across `-O1`, `-O2`, GC64K, AArch64 and `alien-eval`.
+  - **Pillar B (effect traits, `dyn`):** Family `t18b`: random effect-parameterized traits, impls and `dyn` packs with pure and `!io` instances.
+  - **Pillar C (borrows, FBIP, het lists):** Family `t18c`: random `!T` owners lent to `&` helpers and updated through random joins, comparing values against `alien-eval` and the copying build.
+- **`alien-ir-verify`:**
+  - **Pillar A (patterns, typed match, binding forms):** No change.
+  - **Pillar B (effect traits, `dyn`):** No change (no new opcode, routine or code-label class: thunks are ordinary entries).
+  - **Pillar C (borrows, FBIP, het lists):** No change; the `tests/compiler` label test runs it over the new shapes.
+- **`alien-test` / `alien-runner` / `xa_run_tests.aln` / self-test:**
+  - **Pillar A (patterns, typed match, binding forms):** Module lists (Section 11.2), regress cases (Section 12), Phase 0 `xat-phase0-t18-selfcheck` (Section 11.5).
+  - **Pillar B (effect traits, `dyn`):** Same.
+  - **Pillar C (borrows, FBIP, het lists):** Same.
+- **`alien-run`:**
+  - **Pillar A (patterns, typed match, binding forms):** Compiler only.
+  - **Pillar B (effect traits, `dyn`):** Compiler only.
+  - **Pillar C (borrows, FBIP, het lists):** Compiler only.
+- **CLI verifier (`tools/alien_cli/xa_cli_verify.aln`):**
+  - **Pillar A (patterns, typed match, binding forms):** No change.
+  - **Pillar B (effect traits, `dyn`):** `xac-impl-constrained-p` skips effect arguments in impl headers.
+  - **Pillar C (borrows, FBIP, het lists):** No change.
+- **`alien-mvc` (`tools/mvc/alien_mvc.aln`):**
+  - **Pillar A (patterns, typed match, binding forms):** No change (compiles through the compiler).
+  - **Pillar B (effect traits, `dyn`):** No change.
+  - **Pillar C (borrows, FBIP, het lists):** No change.
 
 ### 10.2 Render Mapping
 
-| Alien | Python | JS | TypeScript | Rust | Go | Erlang | C++20 | Swift | Kotlin | compact |
-|---|---|---|---|---|---|---|---|---|---|---|
-| `(record (:k p) (:t :opt q 5))` arm | `isinstance(v, dict)` and key tests, `v.get(":t", 5)` only when absent | `v instanceof Map` and `has` tests | same as JS plus the Wave-T15 typed accessors | `if let Some(p) = v.get(&k)` on the universal value map | `p, ok := v[k]` chain | map pattern `#{':k' := P}` with `maps:get(':t', V, 5)` | `find` chain over `AlMap` | `if let p = v[k]` chain | `v[k]?.let` chain | verbatim |
-| `(: n i64)` | `type(v) is int and -(1 << 60) <= v < (1 << 60)` (`type`, not `isinstance`, so `bool` is excluded) | `typeof v === "bigint" && v >= -(1n << 60n) && v < (1n << 60n)` | same as JS | the universal value enum's integer variant plus the same range test | type switch `case int64` plus the range test | `is_integer(V) andalso V >= -(1 bsl 60) andalso V < (1 bsl 60)` | `std::holds_alternative<int64_t>` plus the range test | `if case let n as Int64 = v` plus the range test | `is Long` plus the range test | verbatim |
-| typed-match fallthrough | `raise AlienError("Match failure")` | `throw` | `throw` | `panic!("Match failure")` | `panic` | `error(match_failure)` | `throw` | `fatalError` | `throw` | verbatim |
-| `(if-some (x e) a b)` | `x = e` then `if x is not None` | `!== null` | `!== null` (narrowed) | `if let Some(x) = e` | `if x := e; x != nil` | `case E of nil -> B; X -> A end` | `if (auto x = e)` | `if let x = e` | `e?.let { x -> a } ?: b` | verbatim |
-| `(trait (Store s !e) ...)` | `class Store(Protocol)` (effects in a comment) | frozen impl objects | `interface Store` | `pub trait Store` | `type Store interface` | callbacks | primary template | `protocol Store` | `interface Store` | verbatim |
-| `(dyn (Source !io))` | `Source` (Protocol value) | an object with the method closures | `Source` | `Box<dyn Source>` | `Source` interface value | `{dyn, Mod, Recv}` tuple dispatched through `Mod` | `std::shared_ptr<SourceDyn>` type-erased wrapper | `any Source` | `Source` | verbatim |
-| `(pack-dyn (Source !io) e)` | `e` (structural Protocol) | `{readKey: (k) => SourceMem.readKey(e, k), ...}` | same, typed `Source` | `Box::new(e) as Box<dyn Source>` | `Source(e)` | `{dyn, source_mem, E}` | `make_source_dyn(e)` helper emitted per impl | `e as any Source` | `e as Source` | verbatim |
-| `(&vec i64)` parameter | `Sequence[int]` | as `vec` | `ReadonlyArray<bigint>` | `&Vec<i64>` (callers pass `&v`) | `[]int64` | list | `const std::vector<int64_t>&` | `[Int64]` | `List<Long>` | verbatim |
+- **`(record (:k p) (:t :opt q 5))` arm:**
+  - **Python:** `isinstance(v, dict)` and key tests, `v.get(":t", 5)` only when absent
+  - **JS:** `v instanceof Map` and `has` tests
+  - **TypeScript:** same as JS plus the Wave-T15 typed accessors
+  - **Rust:** `if let Some(p) = v.get(&k)` on the universal value map
+  - **Go:** `p, ok := v[k]` chain
+  - **Erlang:** map pattern `#{':k' := P}` with `maps:get(':t', V, 5)`
+  - **C++20:** `find` chain over `AlMap`
+  - **Swift:** `if let p = v[k]` chain
+  - **Kotlin:** `v[k]?.let` chain
+  - **compact:** verbatim
+- **`(: n i64)`:**
+  - **Python:** `type(v) is int and -(1 << 60) <= v < (1 << 60)` (`type`, not `isinstance`, so `bool` is excluded)
+  - **JS:** `typeof v === "bigint" && v >= -(1n << 60n) && v < (1n << 60n)`
+  - **TypeScript:** same as JS
+  - **Rust:** the universal value enum's integer variant plus the same range test
+  - **Go:** type switch `case int64` plus the range test
+  - **Erlang:** `is_integer(V) andalso V >= -(1 bsl 60) andalso V < (1 bsl 60)`
+  - **C++20:** `std::holds_alternative<int64_t>` plus the range test
+  - **Swift:** `if case let n as Int64 = v` plus the range test
+  - **Kotlin:** `is Long` plus the range test
+  - **compact:** verbatim
+- **typed-match fallthrough:**
+  - **Python:** `raise AlienError("Match failure")`
+  - **JS:** `throw`
+  - **TypeScript:** `throw`
+  - **Rust:** `panic!("Match failure")`
+  - **Go:** `panic`
+  - **Erlang:** `error(match_failure)`
+  - **C++20:** `throw`
+  - **Swift:** `fatalError`
+  - **Kotlin:** `throw`
+  - **compact:** verbatim
+- **`(if-some (x e) a b)`:**
+  - **Python:** `x = e` then `if x is not None`
+  - **JS:** `!== null`
+  - **TypeScript:** `!== null` (narrowed)
+  - **Rust:** `if let Some(x) = e`
+  - **Go:** `if x := e; x != nil`
+  - **Erlang:** `case E of nil -> B; X -> A end`
+  - **C++20:** `if (auto x = e)`
+  - **Swift:** `if let x = e`
+  - **Kotlin:** `e?.let { x -> a } ?: b`
+  - **compact:** verbatim
+- **`(trait (Store s !e) ...)`:**
+  - **Python:** `class Store(Protocol)` (effects in a comment)
+  - **JS:** frozen impl objects
+  - **TypeScript:** `interface Store`
+  - **Rust:** `pub trait Store`
+  - **Go:** `type Store interface`
+  - **Erlang:** callbacks
+  - **C++20:** primary template
+  - **Swift:** `protocol Store`
+  - **Kotlin:** `interface Store`
+  - **compact:** verbatim
+- **`(dyn (Source !io))`:**
+  - **Python:** `Source` (Protocol value)
+  - **JS:** an object with the method closures
+  - **TypeScript:** `Source`
+  - **Rust:** `Box<dyn Source>`
+  - **Go:** `Source` interface value
+  - **Erlang:** `{dyn, Mod, Recv}` tuple dispatched through `Mod`
+  - **C++20:** `std::shared_ptr<SourceDyn>` type-erased wrapper
+  - **Swift:** `any Source`
+  - **Kotlin:** `Source`
+  - **compact:** verbatim
+- **`(pack-dyn (Source !io) e)`:**
+  - **Python:** `e` (structural Protocol)
+  - **JS:** `{readKey: (k) => SourceMem.readKey(e, k), ...}`
+  - **TypeScript:** same, typed `Source`
+  - **Rust:** `Box::new(e) as Box<dyn Source>`
+  - **Go:** `Source(e)`
+  - **Erlang:** `{dyn, source_mem, E}`
+  - **C++20:** `make_source_dyn(e)` helper emitted per impl
+  - **Swift:** `e as any Source`
+  - **Kotlin:** `e as Source`
+  - **compact:** verbatim
+- **`(&vec i64)` parameter:**
+  - **Python:** `Sequence[int]`
+  - **JS:** as `vec`
+  - **TypeScript:** `ReadonlyArray<bigint>`
+  - **Rust:** `&Vec<i64>` (callers pass `&v`)
+  - **Go:** `[]int64`
+  - **Erlang:** list
+  - **C++20:** `const std::vector<int64_t>&`
+  - **Swift:** `[Int64]`
+  - **Kotlin:** `List<Long>`
+  - **compact:** verbatim
 
 A view that cannot express a construct (a closed union scrutinee in a target without sum types, for instance)
 lowers it to the universal value type the view already uses for unions; where even that is impossible,
@@ -1430,13 +1731,31 @@ prefix, no sibling collisions: none of the five prefixes has a single definition
 and a 1 to 2 line `;;` docblock on every definition, stay under 3,000 LOC (planned at most 1,700) with every
 function under 150 LOC (target 80), and add zero ratchet entries.
 
-| Module | Prefix | Responsibility | Planned functions (non-exhaustive) | Budget |
-|---|---|---|---|---|
-| `src/xa_comp_mac_pat.aln` | `xa-mpat-` | Record and type pattern parsing and validation (puns, `t` / `nil`, defaults only on binders, no defaults inside `or`), arm-wide record flattening and the two-phase one-probe test-and-bind compilation, the raw-type, `stbl`-aware test builder, typed-match detection and sequential shape with narrowed variant gensyms, per-data-type variant validation, the marker emitters, `if-some` / `when-some` / `if-match` / `when-match` expansion. | `xa-mpat-rec-p`, `xa-mpat-parse-rec`, `xa-mpat-chk-field`, `xa-mpat-flatten-recs`, `xa-mpat-rec-phase1`, `xa-mpat-rec-phase2`, `xa-mpat-rec-exact`, `xa-mpat-rec-arm`, `xa-mpat-type-p`, `xa-mpat-type-test`, `xa-mpat-type-test-rec`, `xa-mpat-bool-test`, `xa-mpat-typed-match-p`, `xa-mpat-typed-chain`, `xa-mpat-variant-gensym`, `xa-mpat-adt-validate-typed`, `xa-mpat-mk-mexh`, `xa-mpat-mk-mty`, `xa-mpat-mk-mfld`, `xa-mpat-if-some`, `xa-mpat-if-some-list`, `xa-mpat-if-match`, `xa-mpat-forms-use-p` | 1,500 |
-| `src/xa_comp_match_ty.aln` | `xa-mty-` | Checker half: class table, atoms of a type, the predicate inclusion table, recursive exactness, admissibility over residuals, the `dyn` opacity rule, coverage including the ADT matrix bridge, exhaustiveness, reachability (synthetic arms exempt), residual and binder types, record pattern rules against record members and unions, marker typing. | `xa-mty-classes-of`, `xa-mty-atoms`, `xa-mty-may-pass-p`, `xa-mty-exact-p`, `xa-mty-admissible`, `xa-mty-chk-opaque`, `xa-mty-arm-covers`, `xa-mty-rec-covers`, `xa-mty-adt-rows`, `xa-mty-residual`, `xa-mty-chk-exhaust`, `xa-mty-chk-reach`, `xa-mty-binder-type`, `xa-mty-field-type`, `xa-mty-rec-narrow`, `xa-mty-eval-mexh`, `xa-mty-eval-mty`, `xa-mty-eval-mfld`, `xa-mty-eval-nn`, `xa-mty-fmt-atom` | 1,700 |
-| `src/xa_comp_traits_eff.aln` | `xa-tref-` | Trait effect parameters and method effect validation, effect normal form, variance, impl effect arguments and substitution, parameterized-impl effect parameters, `:where` tails and determination, shorthand rejection, variance-directed constraint checks, specialization and marker substitution, stub effects, `meta2` effect slots and seeding (including all-`!pure` Wave-T11 records). | `xa-tref-split-hdr`, `xa-tref-chk-method-effs`, `xa-tref-chk-used`, `xa-tref-impl-effargs`, `xa-tref-sigma`, `xa-tref-subst-type`, `xa-tref-chk-impl-method`, `xa-tref-pimpl-eparams`, `xa-tref-chk-determined`, `xa-tref-chk-shorthand`, `xa-tref-eff-of`, `xa-tref-chk-subset`, `xa-tref-spec-subst`, `xa-tref-stub-effs`, `xa-tref-variance`, `xa-tref-meta2-trait-slot`, `xa-tref-meta2-impl-slot`, `xa-tref-norm`, `xa-tref-strip-effargs`, `xa-tref-seed` | 1,300 |
-| `src/xa_comp_traits_dyn.aln` | `xa-trdyn-` | `dyn` spec parsing and canonical form, object safety (Pass A), metadata-only struct records and `stbl` seeds, depth-first pre-order slot order, `pack-dyn` typing (variance, associated types) and lowering, per-method thunk generation, method call rewriting, opacity check, marker typing, the caps arms for `__xa_dynpack` and `__xa_dynm`. | `xa-trdyn-spec-parse`, `xa-trdyn-canon`, `xa-trdyn-chk-safe`, `xa-trdyn-slot-order`, `xa-trdyn-struct-decl`, `xa-trdyn-tag`, `xa-trdyn-pack`, `xa-trdyn-chk-pack-effs`, `xa-trdyn-thunk`, `xa-trdyn-thunks`, `xa-trdyn-rw-call`, `xa-trdyn-opaque-chk`, `xa-trdyn-eval-dynm`, `xa-trdyn-eval-pack`, `xa-trdyn-caps-callee`, `xa-trdyn-caps-escape-ok-p`, `xa-trdyn-forms-use-p` | 1,600 |
-| `src/xa_comp_borrow.aln` | `xa-bor-` | `&` type parsing, validation and reservation, uniqueness-table encoding (`(bor . base)` slots, `stringp` unique tests), the `ubor` value kind and its callee rules (capture first, every escape form) and caller rules, borrow-set integration, XAO borrow masks. | `xa-bor-type-p`, `xa-bor-base`, `xa-bor-chk-pos`, `xa-bor-slot-p`, `xa-bor-param-slots`, `xa-bor-bind-params`, `xa-bor-read`, `xa-bor-escape-err`, `xa-bor-call-arg`, `xa-bor-join`, `xa-bor-chk-ret`, `xa-bor-chk-setq`, `xa-bor-mask`, `xa-bor-fmt-xao` | 1,000 |
+- **`src/xa_comp_mac_pat.aln`:**
+  - **Prefix:** `xa-mpat-`
+  - **Responsibility:** Record and type pattern parsing and validation (puns, `t` / `nil`, defaults only on binders, no defaults inside `or`), arm-wide record flattening and the two-phase one-probe test-and-bind compilation, the raw-type, `stbl`-aware test builder, typed-match detection and sequential shape with narrowed variant gensyms, per-data-type variant validation, the marker emitters, `if-some` / `when-some` / `if-match` / `when-match` expansion.
+  - **Planned functions (non-exhaustive):** `xa-mpat-rec-p`, `xa-mpat-parse-rec`, `xa-mpat-chk-field`, `xa-mpat-flatten-recs`, `xa-mpat-rec-phase1`, `xa-mpat-rec-phase2`, `xa-mpat-rec-exact`, `xa-mpat-rec-arm`, `xa-mpat-type-p`, `xa-mpat-type-test`, `xa-mpat-type-test-rec`, `xa-mpat-bool-test`, `xa-mpat-typed-match-p`, `xa-mpat-typed-chain`, `xa-mpat-variant-gensym`, `xa-mpat-adt-validate-typed`, `xa-mpat-mk-mexh`, `xa-mpat-mk-mty`, `xa-mpat-mk-mfld`, `xa-mpat-if-some`, `xa-mpat-if-some-list`, `xa-mpat-if-match`, `xa-mpat-forms-use-p`
+  - **Budget:** 1,500
+- **`src/xa_comp_match_ty.aln`:**
+  - **Prefix:** `xa-mty-`
+  - **Responsibility:** Checker half: class table, atoms of a type, the predicate inclusion table, recursive exactness, admissibility over residuals, the `dyn` opacity rule, coverage including the ADT matrix bridge, exhaustiveness, reachability (synthetic arms exempt), residual and binder types, record pattern rules against record members and unions, marker typing.
+  - **Planned functions (non-exhaustive):** `xa-mty-classes-of`, `xa-mty-atoms`, `xa-mty-may-pass-p`, `xa-mty-exact-p`, `xa-mty-admissible`, `xa-mty-chk-opaque`, `xa-mty-arm-covers`, `xa-mty-rec-covers`, `xa-mty-adt-rows`, `xa-mty-residual`, `xa-mty-chk-exhaust`, `xa-mty-chk-reach`, `xa-mty-binder-type`, `xa-mty-field-type`, `xa-mty-rec-narrow`, `xa-mty-eval-mexh`, `xa-mty-eval-mty`, `xa-mty-eval-mfld`, `xa-mty-eval-nn`, `xa-mty-fmt-atom`
+  - **Budget:** 1,700
+- **`src/xa_comp_traits_eff.aln`:**
+  - **Prefix:** `xa-tref-`
+  - **Responsibility:** Trait effect parameters and method effect validation, effect normal form, variance, impl effect arguments and substitution, parameterized-impl effect parameters, `:where` tails and determination, shorthand rejection, variance-directed constraint checks, specialization and marker substitution, stub effects, `meta2` effect slots and seeding (including all-`!pure` Wave-T11 records).
+  - **Planned functions (non-exhaustive):** `xa-tref-split-hdr`, `xa-tref-chk-method-effs`, `xa-tref-chk-used`, `xa-tref-impl-effargs`, `xa-tref-sigma`, `xa-tref-subst-type`, `xa-tref-chk-impl-method`, `xa-tref-pimpl-eparams`, `xa-tref-chk-determined`, `xa-tref-chk-shorthand`, `xa-tref-eff-of`, `xa-tref-chk-subset`, `xa-tref-spec-subst`, `xa-tref-stub-effs`, `xa-tref-variance`, `xa-tref-meta2-trait-slot`, `xa-tref-meta2-impl-slot`, `xa-tref-norm`, `xa-tref-strip-effargs`, `xa-tref-seed`
+  - **Budget:** 1,300
+- **`src/xa_comp_traits_dyn.aln`:**
+  - **Prefix:** `xa-trdyn-`
+  - **Responsibility:** `dyn` spec parsing and canonical form, object safety (Pass A), metadata-only struct records and `stbl` seeds, depth-first pre-order slot order, `pack-dyn` typing (variance, associated types) and lowering, per-method thunk generation, method call rewriting, opacity check, marker typing, the caps arms for `__xa_dynpack` and `__xa_dynm`.
+  - **Planned functions (non-exhaustive):** `xa-trdyn-spec-parse`, `xa-trdyn-canon`, `xa-trdyn-chk-safe`, `xa-trdyn-slot-order`, `xa-trdyn-struct-decl`, `xa-trdyn-tag`, `xa-trdyn-pack`, `xa-trdyn-chk-pack-effs`, `xa-trdyn-thunk`, `xa-trdyn-thunks`, `xa-trdyn-rw-call`, `xa-trdyn-opaque-chk`, `xa-trdyn-eval-dynm`, `xa-trdyn-eval-pack`, `xa-trdyn-caps-callee`, `xa-trdyn-caps-escape-ok-p`, `xa-trdyn-forms-use-p`
+  - **Budget:** 1,600
+- **`src/xa_comp_borrow.aln`:**
+  - **Prefix:** `xa-bor-`
+  - **Responsibility:** `&` type parsing, validation and reservation, uniqueness-table encoding (`(bor . base)` slots, `stringp` unique tests), the `ubor` value kind and its callee rules (capture first, every escape form) and caller rules, borrow-set integration, XAO borrow masks.
+  - **Planned functions (non-exhaustive):** `xa-bor-type-p`, `xa-bor-base`, `xa-bor-chk-pos`, `xa-bor-slot-p`, `xa-bor-param-slots`, `xa-bor-bind-params`, `xa-bor-read`, `xa-bor-escape-err`, `xa-bor-call-arg`, `xa-bor-join`, `xa-bor-chk-ret`, `xa-bor-chk-setq`, `xa-bor-mask`, `xa-bor-fmt-xao`
+  - **Budget:** 1,000
 
 ### 11.2 `COMPILER_MODULES` Insertion (All Six Lists, Identical Order)
 
@@ -1447,14 +1766,24 @@ function under 150 LOC (target 80), and add zero ratchet entries.
 ... comp_rec comp_rec_ty comp_match_ty comp_mod ...
 ```
 
-| # | List | File |
-|---|---|---|
-| 1 | `COMPILER_MODULES := $(addprefix src/xa_,...)` (single line) | `Makefile` |
-| 2 | `xat-compiler-modules` | `tools/self_test/xa_st_core.aln` |
-| 3 | `xac-compiler-modules` | `tools/xa_cli.aln` |
-| 4 | `xrt-compiler-modules` | `tools/xa_run_tests.aln` |
-| 5 | module list | `tests/run_air_m5b_selftest.aln` |
-| 6 | module list | `tests/run_alien_s_num_selftest.aln` |
+- **1:**
+  - **List:** `COMPILER_MODULES := $(addprefix src/xa_,...)` (single line)
+  - **File:** `Makefile`
+- **2:**
+  - **List:** `xat-compiler-modules`
+  - **File:** `tools/self_test/xa_st_core.aln`
+- **3:**
+  - **List:** `xac-compiler-modules`
+  - **File:** `tools/xa_cli.aln`
+- **4:**
+  - **List:** `xrt-compiler-modules`
+  - **File:** `tools/xa_run_tests.aln`
+- **5:**
+  - **List:** module list
+  - **File:** `tests/run_air_m5b_selftest.aln`
+- **6:**
+  - **List:** module list
+  - **File:** `tests/run_alien_s_num_selftest.aln`
 
 Phase 0 (`xat-phase0-modlist-sync`) checks exact ordered parity. Result: 176 entries (156 core + 20 ACR). Then
 `make -B assemble`, `make templates-check` (expected clean: no runtime routine changes outside `18db3f48c`),
@@ -1465,57 +1794,185 @@ Stage-2 == Stage-3.
 LOC and headroom to the 3,000 cap on the base commit named in the status line; "after" adds the planned delta. Sites
 are named by function. No function listed as near the cap (Section 1.8) grows by more than a one-line delegating arm.
 
-| File (LOC, headroom) | Functions edited | Est. delta | After |
-|---|---|---|---|
-| `src/xa_comp_mac_match.aln` (2,265, 735) | `xa-mac-pt-eval` / `xa-mac-pt-compound-sym` (`record`, `:` heads), `xa-mac-pb-loop` / `xa-mac-pb-compound-sym`, `xa-mac-expand-match` (typed dispatch), `xa-mac-adt-validate-scls` (delegate when typed), `xa-mac-adt-fld-proj` callers (narrowed gensym), `xa-mac-thread-bad-head-p` | +45 | 2,310 |
-| `src/xa_comp_mac_expand.aln` (2,144, 856) | `xa-mac-rw-eval` / `xa-mac-rw-cont` frames for the four binding forms, `xa-chk-binder-uniq-loop` (`&` on lambda/bind), `xa-lam-ret-has-uniq-p` | +30 | 2,174 |
-| `src/xa_comp_mac_struct.aln` (1,425, 1,575) | `xa-mac-data-build-vmeta-in` (reserve `record`, `:`), `xa-chk-user-type-name` (`&` prefix), metadata-only struct support for `" dyn:<t>"` | +15 | 1,440 |
-| `src/xa_comp_mac.aln` (2,504, 496) | `xa-builtin-type-name-p` (+`dyn`), `xa-norm-type-in`, `xa-norm-type-validate-app` (`&` and `dyn` heads), `xa-is-type-expr-loop` (111 LOC, one arm) | +30 | 2,534 |
-| `src/xa_comp_mac_module.aln` (2,438, 562) | `xa-expand-macros-pre-b` (Section 2.5.0 seeds), `xa-mod-push-clause-bodies`, `xa-ta-rw-expr-clauses` (Section 2.5.7), `xa-mod-rw-cimpl-form`, `xa-mod-rw-pimpl-form`, `xa-mod-rw-hdr-tcon`, qualification of `dyn` / `pack-dyn` specs | +40 | 2,478 |
-| `src/xa_comp_mod_macro.aln` (2,249, 751) | `xa-umac-reserved-p`, `__xam_ev_match_cl`, `xa-umac-pat-lex-avl`, `__xam_mr_clr`, `xa-umac-scan-match-cls` (Section 2.5.7) | +25 | 2,274 |
-| `src/xa_comp_traits.aln` (2,539, 461) | `xa-tr-add-trait-1`, `xa-tr-parse-method` (effect-token classification, undeclared variables), `xa-tr-norm-effs` / `xa-tr-eff-same-p` (normal form), `xa-tr-lower-method` (substitution), `xa-tr-lower-impl` (strip effect arguments), `xa-tr-pimpl-tps`, `xa-tr-pimpl-hps` (`:where` on templates), `xa-tr-needs-p`, `xa-tr-pass-a` (object safety and `dyn` metadata) | +60 | 2,599 |
-| `src/xa_comp_traits_mono.aln` (2,651, 349) | `xa-tr-rw-method` (`dyn` and `pack-dyn` arms), `xa-tr-rw-uniq` / `xa-tr-call-ty` / `xa-tr-rw-bnds` / `xa-tr-pat-env` (marker types), `xa-tr-make-spec` (determined effects, marker substitution), `xa-tr-make-chk`, `xa-tr-stub-caps`, `xa-tr-hdr-cparams` (shorthand); `xa-fe-scan-form-b` (122) untouched | +55 | 2,706 |
-| `src/xa_comp_traits_mp.aln` (2,112, 888) | `xa-trmp-chk-tparams`, `xa-trmp-add-trait`, `xa-trmp-trait-form-p`, `xa-trmp-overlap-p`, `xa-trmp-lower-impl`, `xa-trmp-meta2-trait`, `xa-trmp-meta2-impl` (strip effect arguments before `pats` / `comp`), `xa-trmp-iface-ivars`, `xa-trmp-seed-trait2`, `xa-trmp-seed-impl2`, `xa-trmp-super-entry` | +60 | 2,172 |
-| `src/xa_comp_traits_at.aln` (1,039, 1,961) | `xa-trmp-valid-meta-p` (`t18`), `xa-trmp-valid-trait2-p` (9th element), `xa-trmp-valid-impl2-p` (7th element) | +25 | 1,064 |
-| `src/xa_comp_traits_prepass.aln` (2,281, 719) | `xa-parse-param-uniques` (`(bor . base)` slots), `xa-raw-type-has-param-loop`, `xa-validate-fn-type-effs` (`dyn` effect arguments) | +20 | 2,301 |
-| `src/xa_comp_types.aln` (2,595, 405) | `xa-gtyp-raw-eval` (`&`, `dyn`), `xa-gtyp-mk-het-list`, `xa-gtyp-het-closed-p`, `xa-gtyp-het-list-join`, `xa-gtyp-resolve-cont` (slot 3), `xa-typ-vec-struct-spec` (dyn tag refusal) | +35 | 2,630 |
-| `src/xa_comp_types_apply.aln` (1,282, 1,718) | `xa-gtyp-eval-uniq` (dispatch of `__xa_`-headed specs first), `xa-gtyp-mfld-spec` (nil for `__xa_` heads), `xa-gtyp-eval-ho-bi-core` (108, one arm) | +20 | 1,302 |
-| `src/xa_comp_types_bipoly.aln` (2,563, 437) | `xa-gtyp-eval-bi-poly` (opacity arm for `equal` / `eq`), `xa-gtyp-eval-bi-poly-cxr` (127, one arm) / `xa-gtyp-eval-bi-poly-seq` (slot 3) | +10 | 2,573 |
-| `src/xa_comp_types_join.aln` (2,481, 519) | `xa-gtyp-eval-vecref` (142, one arm), `xa-gtyp-eval-vecset` (134, one arm), `xa-gtyp-eval-append`, `xa-gtyp-quote-flat-list`, `xa-gtyp-quote-join-elem`, `xa-gtyp-quote-cont` (slot 3) | +12 | 2,493 |
-| `src/xa_comp_types_unify.aln` (2,422, 578) | `xa-gtyp-eff-claim-pol-p` (`"h"` slot 3 with `pos`), `xa-gtyp-strip-vec-tp-ev` / `-cont` / `xa-gtyp-strip-vec-tp`, `xa-gtyp-bot-fill-ev` / `-cont` (slot 3), `xa-gtyp-effvar-tbl` (synthesized `dyn` declaration) | +22 | 2,444 |
-| `src/xa_comp_types_chk.aln` (2,140, 860) | `xa-strip-let-ann-mod` (new marker specs), strict-types exemption for the metadata-only struct | +10 | 2,150 |
-| `src/xa_comp_effclaim.aln` (236, 2,764) | `xa-gtyp-erase-neg-p`, `xa-gtyp-any-neg-p`, `xa-gtyp-chk-apply-unk-callee`, new `xa-gtyp-het-obl-*` helpers | +60 | 296 |
-| `src/xa_comp_rec.aln` (1,137, 1,863) | `xa-rec-type-p` (`&record`) | +3 | 1,140 |
-| `src/xa_comp_caps.aln` (2,543, 457) | `xa-fncap-eff-tracked-p` (`__xa_dynm` arm), `xa-fncap-check-escfns` (`__xa_dynpack` arm), `xa-fncap-rawt-calls-eff-p` (`dyn` with explicit effects); `xa-fncap-scan-loop` (129) and `xa-fncap-param-ind-loop` (121) untouched | +16 | 2,559 |
-| `src/xa_comp_caps_check.aln` (2,308, 692) | `xa-uq-eval-call`, `xa-uq-sym-readable-ent`, `xa-uq-eval-form`, `xa-uq-join-vals`, `xa-uq-check-funs-fast`, `xa-uq-scan-funs-uses-p` (thin arms into `xa-bor-*`), `xa-uq-any-nonnull-p` (`stringp`), `xa-fncap-mark-targs-clo-ok` (`__xa_dynpack` arm), `xa-uq-eval-fn-args` (a `chk-borrows` frame over the call's `&` arguments, so `(f v (vec-set v 0 9))` with `f` borrowing its first parameter is rejected) | +30 | 2,338 |
-| `src/xa_comp_refine.aln` (1,133, 1,867) | `xa-ref-param-head-p`, `xa-ref-vecset-seal` (dyn opacity), `xa-ref-desugar` (leaves pattern types alone) | +8 | 1,141 |
-| `src/xa_comp_mod_iface.aln` (1,932, 1,068) | marker emission, `xa-xif-sig-line`, `xa-xif-raw-has-param-p`, `xa-xif-hdr-tpset`, `xa-xif-pick` (never selects a `" dyn:"` struct record) | +25 | 1,957 |
-| `src/xa_comp_mod_xao.aln` (1,685, 1,315) | `xa-xao-chk-ifitems`, `xa-xao-pu-mask` (`stringp`), `xa-xao-fmt-uniq-exports` (borrow lines), `xa-xao-seed-externs`, `xa-xao6-collect-uexp`, `xa-xao7-format` (`XAO8`, two sections) | +45 | 1,730 |
-| `src/xa_comp_modscope.aln` (868, 2,132) | `xa-mod-trait-forms`, `xa-mod-uses-clauses`, `xa-mod-uses-pat-names` | +15 | 883 |
-| `src/xa_comp_o2_noalloc.aln` (2,570, 430) | `xa-o2-param-mlin-p`, `xa-o2-param-rlin-p` | +4 | 2,574 |
-| `src/xa_comp_o2_fbip.aln` (1,824, 1,176) | `xa-o2-mlin-self-arg-k`, `xa-o2-rlin-self-pass-p`, `xa-o2-mlin-init-flags`, new join helpers | +45 | 1,869 |
-| `src/xa_air_lower_plan.aln` (2,763, 237; +115 from `18db3f48c`) | `xa-air-l-uniq-form-step` (`mv-let` arm) plus one helper | +15 | 2,893 with `18db3f48c` |
-| `src/xa_air_lower_expr.aln` (2,928, 72; -17 from `18db3f48c`) | `xa-air-l-uniq-fresh-base` (`map` literal arity) | +2 | 2,913 with `18db3f48c` |
-| `src/xa_air_lower_mod.aln` (2,994, 6), `src/xa_air_lower.aln` (2,804, 196), `src/xa_air_opt_airh.aln` (3,000, 0) | none: `dyn` guards come from the metadata-only struct through `xa-air-l-cmod-struct-guard-expr` | 0 | unchanged |
-| `tools/bootstrap/stage0_vm.c` | Section 10.3 | +120 (C, not under the `.aln` caps) | n/a |
-| `Makefile` | `COMPILER_MODULES`, `FUZZ_MODULES`, the new shards of Section 11.4, the `stage0-smoke` target | +20 | n/a |
-| Six module lists (Section 11.2) | entries | +5 each | `tools/xa_run_tests.aln` 2,844 |
+- **`src/xa_comp_mac_match.aln` (2,265, 735):**
+  - **Functions edited:** `xa-mac-pt-eval` / `xa-mac-pt-compound-sym` (`record`, `:` heads), `xa-mac-pb-loop` / `xa-mac-pb-compound-sym`, `xa-mac-expand-match` (typed dispatch), `xa-mac-adt-validate-scls` (delegate when typed), `xa-mac-adt-fld-proj` callers (narrowed gensym), `xa-mac-thread-bad-head-p`
+  - **Est. delta:** +45
+  - **After:** 2,310
+- **`src/xa_comp_mac_expand.aln` (2,144, 856):**
+  - **Functions edited:** `xa-mac-rw-eval` / `xa-mac-rw-cont` frames for the four binding forms, `xa-chk-binder-uniq-loop` (`&` on lambda/bind), `xa-lam-ret-has-uniq-p`
+  - **Est. delta:** +30
+  - **After:** 2,174
+- **`src/xa_comp_mac_struct.aln` (1,425, 1,575):**
+  - **Functions edited:** `xa-mac-data-build-vmeta-in` (reserve `record`, `:`), `xa-chk-user-type-name` (`&` prefix), metadata-only struct support for `" dyn:<t>"`
+  - **Est. delta:** +15
+  - **After:** 1,440
+- **`src/xa_comp_mac.aln` (2,504, 496):**
+  - **Functions edited:** `xa-builtin-type-name-p` (+`dyn`), `xa-norm-type-in`, `xa-norm-type-validate-app` (`&` and `dyn` heads), `xa-is-type-expr-loop` (111 LOC, one arm)
+  - **Est. delta:** +30
+  - **After:** 2,534
+- **`src/xa_comp_mac_module.aln` (2,438, 562):**
+  - **Functions edited:** `xa-expand-macros-pre-b` (Section 2.5.0 seeds), `xa-mod-push-clause-bodies`, `xa-ta-rw-expr-clauses` (Section 2.5.7), `xa-mod-rw-cimpl-form`, `xa-mod-rw-pimpl-form`, `xa-mod-rw-hdr-tcon`, qualification of `dyn` / `pack-dyn` specs
+  - **Est. delta:** +40
+  - **After:** 2,478
+- **`src/xa_comp_mod_macro.aln` (2,249, 751):**
+  - **Functions edited:** `xa-umac-reserved-p`, `__xam_ev_match_cl`, `xa-umac-pat-lex-avl`, `__xam_mr_clr`, `xa-umac-scan-match-cls` (Section 2.5.7)
+  - **Est. delta:** +25
+  - **After:** 2,274
+- **`src/xa_comp_traits.aln` (2,539, 461):**
+  - **Functions edited:** `xa-tr-add-trait-1`, `xa-tr-parse-method` (effect-token classification, undeclared variables), `xa-tr-norm-effs` / `xa-tr-eff-same-p` (normal form), `xa-tr-lower-method` (substitution), `xa-tr-lower-impl` (strip effect arguments), `xa-tr-pimpl-tps`, `xa-tr-pimpl-hps` (`:where` on templates), `xa-tr-needs-p`, `xa-tr-pass-a` (object safety and `dyn` metadata)
+  - **Est. delta:** +60
+  - **After:** 2,599
+- **`src/xa_comp_traits_mono.aln` (2,651, 349):**
+  - **Functions edited:** `xa-tr-rw-method` (`dyn` and `pack-dyn` arms), `xa-tr-rw-uniq` / `xa-tr-call-ty` / `xa-tr-rw-bnds` / `xa-tr-pat-env` (marker types), `xa-tr-make-spec` (determined effects, marker substitution), `xa-tr-make-chk`, `xa-tr-stub-caps`, `xa-tr-hdr-cparams` (shorthand); `xa-fe-scan-form-b` (122) untouched
+  - **Est. delta:** +55
+  - **After:** 2,706
+- **`src/xa_comp_traits_mp.aln` (2,112, 888):**
+  - **Functions edited:** `xa-trmp-chk-tparams`, `xa-trmp-add-trait`, `xa-trmp-trait-form-p`, `xa-trmp-overlap-p`, `xa-trmp-lower-impl`, `xa-trmp-meta2-trait`, `xa-trmp-meta2-impl` (strip effect arguments before `pats` / `comp`), `xa-trmp-iface-ivars`, `xa-trmp-seed-trait2`, `xa-trmp-seed-impl2`, `xa-trmp-super-entry`
+  - **Est. delta:** +60
+  - **After:** 2,172
+- **`src/xa_comp_traits_at.aln` (1,039, 1,961):**
+  - **Functions edited:** `xa-trmp-valid-meta-p` (`t18`), `xa-trmp-valid-trait2-p` (9th element), `xa-trmp-valid-impl2-p` (7th element)
+  - **Est. delta:** +25
+  - **After:** 1,064
+- **`src/xa_comp_traits_prepass.aln` (2,281, 719):**
+  - **Functions edited:** `xa-parse-param-uniques` (`(bor . base)` slots), `xa-raw-type-has-param-loop`, `xa-validate-fn-type-effs` (`dyn` effect arguments)
+  - **Est. delta:** +20
+  - **After:** 2,301
+- **`src/xa_comp_types.aln` (2,595, 405):**
+  - **Functions edited:** `xa-gtyp-raw-eval` (`&`, `dyn`), `xa-gtyp-mk-het-list`, `xa-gtyp-het-closed-p`, `xa-gtyp-het-list-join`, `xa-gtyp-resolve-cont` (slot 3), `xa-typ-vec-struct-spec` (dyn tag refusal)
+  - **Est. delta:** +35
+  - **After:** 2,630
+- **`src/xa_comp_types_apply.aln` (1,282, 1,718):**
+  - **Functions edited:** `xa-gtyp-eval-uniq` (dispatch of `__xa_`-headed specs first), `xa-gtyp-mfld-spec` (nil for `__xa_` heads), `xa-gtyp-eval-ho-bi-core` (108, one arm)
+  - **Est. delta:** +20
+  - **After:** 1,302
+- **`src/xa_comp_types_bipoly.aln` (2,563, 437):**
+  - **Functions edited:** `xa-gtyp-eval-bi-poly` (opacity arm for `equal` / `eq`), `xa-gtyp-eval-bi-poly-cxr` (127, one arm) / `xa-gtyp-eval-bi-poly-seq` (slot 3)
+  - **Est. delta:** +10
+  - **After:** 2,573
+- **`src/xa_comp_types_join.aln` (2,481, 519):**
+  - **Functions edited:** `xa-gtyp-eval-vecref` (142, one arm), `xa-gtyp-eval-vecset` (134, one arm), `xa-gtyp-eval-append`, `xa-gtyp-quote-flat-list`, `xa-gtyp-quote-join-elem`, `xa-gtyp-quote-cont` (slot 3)
+  - **Est. delta:** +12
+  - **After:** 2,493
+- **`src/xa_comp_types_unify.aln` (2,422, 578):**
+  - **Functions edited:** `xa-gtyp-eff-claim-pol-p` (`"h"` slot 3 with `pos`), `xa-gtyp-strip-vec-tp-ev` / `-cont` / `xa-gtyp-strip-vec-tp`, `xa-gtyp-bot-fill-ev` / `-cont` (slot 3), `xa-gtyp-effvar-tbl` (synthesized `dyn` declaration)
+  - **Est. delta:** +22
+  - **After:** 2,444
+- **`src/xa_comp_types_chk.aln` (2,140, 860):**
+  - **Functions edited:** `xa-strip-let-ann-mod` (new marker specs), strict-types exemption for the metadata-only struct
+  - **Est. delta:** +10
+  - **After:** 2,150
+- **`src/xa_comp_effclaim.aln` (236, 2,764):**
+  - **Functions edited:** `xa-gtyp-erase-neg-p`, `xa-gtyp-any-neg-p`, `xa-gtyp-chk-apply-unk-callee`, new `xa-gtyp-het-obl-*` helpers
+  - **Est. delta:** +60
+  - **After:** 296
+- **`src/xa_comp_rec.aln` (1,137, 1,863):**
+  - **Functions edited:** `xa-rec-type-p` (`&record`)
+  - **Est. delta:** +3
+  - **After:** 1,140
+- **`src/xa_comp_caps.aln` (2,543, 457):**
+  - **Functions edited:** `xa-fncap-eff-tracked-p` (`__xa_dynm` arm), `xa-fncap-check-escfns` (`__xa_dynpack` arm), `xa-fncap-rawt-calls-eff-p` (`dyn` with explicit effects); `xa-fncap-scan-loop` (129) and `xa-fncap-param-ind-loop` (121) untouched
+  - **Est. delta:** +16
+  - **After:** 2,559
+- **`src/xa_comp_caps_check.aln` (2,308, 692):**
+  - **Functions edited:** `xa-uq-eval-call`, `xa-uq-sym-readable-ent`, `xa-uq-eval-form`, `xa-uq-join-vals`, `xa-uq-check-funs-fast`, `xa-uq-scan-funs-uses-p` (thin arms into `xa-bor-*`), `xa-uq-any-nonnull-p` (`stringp`), `xa-fncap-mark-targs-clo-ok` (`__xa_dynpack` arm), `xa-uq-eval-fn-args` (a `chk-borrows` frame over the call's `&` arguments, so `(f v (vec-set v 0 9))` with `f` borrowing its first parameter is rejected)
+  - **Est. delta:** +30
+  - **After:** 2,338
+- **`src/xa_comp_refine.aln` (1,133, 1,867):**
+  - **Functions edited:** `xa-ref-param-head-p`, `xa-ref-vecset-seal` (dyn opacity), `xa-ref-desugar` (leaves pattern types alone)
+  - **Est. delta:** +8
+  - **After:** 1,141
+- **`src/xa_comp_mod_iface.aln` (1,932, 1,068):**
+  - **Functions edited:** marker emission, `xa-xif-sig-line`, `xa-xif-raw-has-param-p`, `xa-xif-hdr-tpset`, `xa-xif-pick` (never selects a `" dyn:"` struct record)
+  - **Est. delta:** +25
+  - **After:** 1,957
+- **`src/xa_comp_mod_xao.aln` (1,685, 1,315):**
+  - **Functions edited:** `xa-xao-chk-ifitems`, `xa-xao-pu-mask` (`stringp`), `xa-xao-fmt-uniq-exports` (borrow lines), `xa-xao-seed-externs`, `xa-xao6-collect-uexp`, `xa-xao7-format` (`XAO8`, two sections)
+  - **Est. delta:** +45
+  - **After:** 1,730
+- **`src/xa_comp_modscope.aln` (868, 2,132):**
+  - **Functions edited:** `xa-mod-trait-forms`, `xa-mod-uses-clauses`, `xa-mod-uses-pat-names`
+  - **Est. delta:** +15
+  - **After:** 883
+- **`src/xa_comp_o2_noalloc.aln` (2,570, 430):**
+  - **Functions edited:** `xa-o2-param-mlin-p`, `xa-o2-param-rlin-p`
+  - **Est. delta:** +4
+  - **After:** 2,574
+- **`src/xa_comp_o2_fbip.aln` (1,824, 1,176):**
+  - **Functions edited:** `xa-o2-mlin-self-arg-k`, `xa-o2-rlin-self-pass-p`, `xa-o2-mlin-init-flags`, new join helpers
+  - **Est. delta:** +45
+  - **After:** 1,869
+- **`src/xa_air_lower_plan.aln` (2,763, 237; +115 from `18db3f48c`):**
+  - **Functions edited:** `xa-air-l-uniq-form-step` (`mv-let` arm) plus one helper
+  - **Est. delta:** +15
+  - **After:** 2,893 with `18db3f48c`
+- **`src/xa_air_lower_expr.aln` (2,928, 72; -17 from `18db3f48c`):**
+  - **Functions edited:** `xa-air-l-uniq-fresh-base` (`map` literal arity)
+  - **Est. delta:** +2
+  - **After:** 2,913 with `18db3f48c`
+- **`src/xa_air_lower_mod.aln` (2,994, 6), `src/xa_air_lower.aln` (2,804, 196), `src/xa_air_opt_airh.aln` (3,000, 0):**
+  - **Functions edited:** none: `dyn` guards come from the metadata-only struct through `xa-air-l-cmod-struct-guard-expr`
+  - **Est. delta:** 0
+  - **After:** unchanged
+- **`tools/bootstrap/stage0_vm.c`:**
+  - **Functions edited:** Section 10.3
+  - **Est. delta:** +120 (C, not under the `.aln` caps)
+  - **After:** n/a
+- **`Makefile`:**
+  - **Functions edited:** `COMPILER_MODULES`, `FUZZ_MODULES`, the new shards of Section 11.4, the `stage0-smoke` target
+  - **Est. delta:** +20
+  - **After:** n/a
+- **Six module lists (Section 11.2):**
+  - **Functions edited:** entries
+  - **Est. delta:** +5 each
+  - **After:** `tools/xa_run_tests.aln` 2,844
 
 ### 11.4 Tool Shards, Build Lists and Edited Tool Files
 
-| Tool | New shard(s) | Build list insertion | Edited files (LOC, delegation arms only) |
-|---|---|---|---|
-| `alien-eval` | `tools/eval/xa_eval_t18.aln`, `tools/eval/xa_eval_t18_tests.aln` | `EVAL_MODULES`: after `xa_eval_t15.aln`; tests after `xa_eval_t15_tests.aln` | `xa_eval_match.aln` (2,465: `xae-smv-pt-chk`, `xae-smv-pat-syms`), `xa_eval_control.aln` (1,522: `xae-match-pat`), `xa_eval_hot.aln` (1,165), `xa_eval_traits.aln` (2,681) |
-| `alien-verify` | `tools/verify/xa_verify_t18.aln`, `tools/verify/xa_verify_t18_selftest.aln` | `VERIFY_MODULES`: after `t15.aln`; selftest after `t15_selftest.aln` | `xa_verify_vc.aln` (2,533), `xa_verify_audit.aln` (2,706), `xa_verify_traits.aln` (2,588) |
-| `alien-lean` | `tools/lean/xa_lean_t18.aln`, `tools/lean/xa_lean_selftest_t18.aln` | `LEAN_MODULES`: after `t15.aln`; selftest after `selftest_t15.aln` | `xa_lean_values.aln` (2,515), `xa_lean_typed.aln` (2,728), `xa_lean_contracts.aln` (2,541), `xa_lean_pipeline.aln` (2,746), `xa_lean_frontend.aln` (2,489) |
-| `alien-verify` and `alien-lean` (shared) | none | `T9C_MODULES` unchanged | `tools/t9c/xa_t9c_types.aln` (1,782) and `tools/t9c/xa_t9c_audit.aln` (1,626, `xat9-audit`): arms so the shared trait-body audit types `dyn`, `&`, effect-argument constraints and the pattern markers |
-| `alien-opt` | `tools/opt/xa_opt_t18.aln`, `tools/opt/xa_opt_selftest_t18.aln` | `OPT_MODULES`: after `selftest_t15.aln` | `xa_opt_pure.aln` (2,505: `xao-collect-match-subpat-vars`, `xao-push-match-clauses-sh`, binding forms), `xa_opt_laws_verify.aln` (2,369: `xao-pat-walk`), `xa_opt_core.aln` (1,199: reserved names) |
-| `alien-render` | `tools/render/xa_render_t18.aln`, `tools/render/xa_render_selftest_t18.aln` | `RENDER_MODULES`: after `t15.aln`; selftest after `selftest_t15.aln` | `xa_render_compact.aln` (1,689: `xar-mnorm-match-form`), one arm in each target's match emitter (`py_js_ts_rust_expr` 2,897, `go` 1,891, `go_forms` 1,646, `erl` 2,201, `cpp_forms` 2,326, `swift_forms` 1,277, `kotlin_forms` 1,283), `xa_render_core.aln` (1,607: effect-token erasure, `xar-strip-bang` for `&`), `xa_render_core_traits.aln` (1,438) |
-| `alien-fmt` | `tools/fmt/xa_fmt_t18.aln` | `FMT_MODULES`: after `t15.aln` | `xa_fmt_discover.aln` (1,955), `xa_fmt_core.aln` (2,005) |
-| `alien-link` | `tools/link/xa_xao_t18.aln` (`t18` records, `xal-t18-impl-eff-p`, `xal-verify-borrow-links`) | `XAO_LINKER_MODULES`: after `tools/link/xa_xao_t15.aln` | `tools/link/xa_xao_t15.aln` (356: `xal-t15-trait2-members`, `xal-t15-trait2-p`, `xal-t15-impl2-p` lengths), `xa_xao_interfaces.aln` (2,798: `xal-xif-valid-meta-p`, `xal-xif-hdr-tparam-p`, `xal-xif-rec-head-p`, `xal-xif-valid-stub-ar-p`, `xal-compile-one-xao-nt`, `xal-merge-all-sigs-loop`, `xal-collect-externs-bin`, `xal-ext-sig-val` arms), `xa_xao_elf.aln` (2,634: `xal-scan-sigs`, `xal-sig-scanner-ver`), `xa_xao_objects.aln` (2,104: `XAO8`, slots 25 and 26), `xa_xao_build.aln` (1,914: `xal-check-dup-syms`), `xa_xao_cli.aln` (1,703: self-tests), `xa_xao_self_test.aln` (1,488) |
-| `alien-fuzz` | `tools/fuzz/xa_fuzz_t18.aln` (`tools/xa_fuzz.aln` is 2,789 LOC) | new `FUZZ_MODULES := tools/fuzz/xa_fuzz_t18.aln tools/xa_fuzz.aln`, with `build/alien-fuzz` switched to it | `tools/xa_fuzz.aln` (registry arm, +5) |
-| CLI verifier | none | n/a | `tools/alien_cli/xa_cli_verify.aln` (2,294): `xac-impl-constrained-p` |
-| Self-test | none | n/a | `tools/self_test/xa_st_phase0.aln` (1,533): `xat-phase0-t18-selfcheck`; `tools/self_test/xa_st_core.aln` (1,990): module list |
+- **`alien-eval`:**
+  - **New shard(s):** `tools/eval/xa_eval_t18.aln`, `tools/eval/xa_eval_t18_tests.aln`
+  - **Build list insertion:** `EVAL_MODULES`: after `xa_eval_t15.aln`; tests after `xa_eval_t15_tests.aln`
+  - **Edited files (LOC, delegation arms only):** `xa_eval_match.aln` (2,465: `xae-smv-pt-chk`, `xae-smv-pat-syms`), `xa_eval_control.aln` (1,522: `xae-match-pat`), `xa_eval_hot.aln` (1,165), `xa_eval_traits.aln` (2,681)
+- **`alien-verify`:**
+  - **New shard(s):** `tools/verify/xa_verify_t18.aln`, `tools/verify/xa_verify_t18_selftest.aln`
+  - **Build list insertion:** `VERIFY_MODULES`: after `t15.aln`; selftest after `t15_selftest.aln`
+  - **Edited files (LOC, delegation arms only):** `xa_verify_vc.aln` (2,533), `xa_verify_audit.aln` (2,706), `xa_verify_traits.aln` (2,588)
+- **`alien-lean`:**
+  - **New shard(s):** `tools/lean/xa_lean_t18.aln`, `tools/lean/xa_lean_selftest_t18.aln`
+  - **Build list insertion:** `LEAN_MODULES`: after `t15.aln`; selftest after `selftest_t15.aln`
+  - **Edited files (LOC, delegation arms only):** `xa_lean_values.aln` (2,515), `xa_lean_typed.aln` (2,728), `xa_lean_contracts.aln` (2,541), `xa_lean_pipeline.aln` (2,746), `xa_lean_frontend.aln` (2,489)
+- **`alien-verify` and `alien-lean` (shared):**
+  - **New shard(s):** none
+  - **Build list insertion:** `T9C_MODULES` unchanged
+  - **Edited files (LOC, delegation arms only):** `tools/t9c/xa_t9c_types.aln` (1,782) and `tools/t9c/xa_t9c_audit.aln` (1,626, `xat9-audit`): arms so the shared trait-body audit types `dyn`, `&`, effect-argument constraints and the pattern markers
+- **`alien-opt`:**
+  - **New shard(s):** `tools/opt/xa_opt_t18.aln`, `tools/opt/xa_opt_selftest_t18.aln`
+  - **Build list insertion:** `OPT_MODULES`: after `selftest_t15.aln`
+  - **Edited files (LOC, delegation arms only):** `xa_opt_pure.aln` (2,505: `xao-collect-match-subpat-vars`, `xao-push-match-clauses-sh`, binding forms), `xa_opt_laws_verify.aln` (2,369: `xao-pat-walk`), `xa_opt_core.aln` (1,199: reserved names)
+- **`alien-render`:**
+  - **New shard(s):** `tools/render/xa_render_t18.aln`, `tools/render/xa_render_selftest_t18.aln`
+  - **Build list insertion:** `RENDER_MODULES`: after `t15.aln`; selftest after `selftest_t15.aln`
+  - **Edited files (LOC, delegation arms only):** `xa_render_compact.aln` (1,689: `xar-mnorm-match-form`), one arm in each target's match emitter (`py_js_ts_rust_expr` 2,897, `go` 1,891, `go_forms` 1,646, `erl` 2,201, `cpp_forms` 2,326, `swift_forms` 1,277, `kotlin_forms` 1,283), `xa_render_core.aln` (1,607: effect-token erasure, `xar-strip-bang` for `&`), `xa_render_core_traits.aln` (1,438)
+- **`alien-fmt`:**
+  - **New shard(s):** `tools/fmt/xa_fmt_t18.aln`
+  - **Build list insertion:** `FMT_MODULES`: after `t15.aln`
+  - **Edited files (LOC, delegation arms only):** `xa_fmt_discover.aln` (1,955), `xa_fmt_core.aln` (2,005)
+- **`alien-link`:**
+  - **New shard(s):** `tools/link/xa_xao_t18.aln` (`t18` records, `xal-t18-impl-eff-p`, `xal-verify-borrow-links`)
+  - **Build list insertion:** `XAO_LINKER_MODULES`: after `tools/link/xa_xao_t15.aln`
+  - **Edited files (LOC, delegation arms only):** `tools/link/xa_xao_t15.aln` (356: `xal-t15-trait2-members`, `xal-t15-trait2-p`, `xal-t15-impl2-p` lengths), `xa_xao_interfaces.aln` (2,798: `xal-xif-valid-meta-p`, `xal-xif-hdr-tparam-p`, `xal-xif-rec-head-p`, `xal-xif-valid-stub-ar-p`, `xal-compile-one-xao-nt`, `xal-merge-all-sigs-loop`, `xal-collect-externs-bin`, `xal-ext-sig-val` arms), `xa_xao_elf.aln` (2,634: `xal-scan-sigs`, `xal-sig-scanner-ver`), `xa_xao_objects.aln` (2,104: `XAO8`, slots 25 and 26), `xa_xao_build.aln` (1,914: `xal-check-dup-syms`), `xa_xao_cli.aln` (1,703: self-tests), `xa_xao_self_test.aln` (1,488)
+- **`alien-fuzz`:**
+  - **New shard(s):** `tools/fuzz/xa_fuzz_t18.aln` (`tools/xa_fuzz.aln` is 2,789 LOC)
+  - **Build list insertion:** new `FUZZ_MODULES := tools/fuzz/xa_fuzz_t18.aln tools/xa_fuzz.aln`, with `build/alien-fuzz` switched to it
+  - **Edited files (LOC, delegation arms only):** `tools/xa_fuzz.aln` (registry arm, +5)
+- **CLI verifier:**
+  - **New shard(s):** none
+  - **Build list insertion:** n/a
+  - **Edited files (LOC, delegation arms only):** `tools/alien_cli/xa_cli_verify.aln` (2,294): `xac-impl-constrained-p`
+- **Self-test:**
+  - **New shard(s):** none
+  - **Build list insertion:** n/a
+  - **Edited files (LOC, delegation arms only):** `tools/self_test/xa_st_phase0.aln` (1,533): `xat-phase0-t18-selfcheck`; `tools/self_test/xa_st_core.aln` (1,990): module list
 
 ### 11.5 Stage-0 Source Guard
 
@@ -1528,24 +1985,70 @@ therefore never needs Stage-0 evaluation support for any Wave-T18 form.
 
 ### 11.6 Swarm Workstreams (Disjoint Ownership)
 
-| WS | Owner scope | Depends on | Gates |
-|---|---|---|---|
-| R0 | reservations (`record`, `:`, `dyn`, `&` names, the four forms in every mirror), empty new modules in the six lists, `xat-phase0-t18-selfcheck` | none | Phase 0, fixed point, `make check` unchanged |
-| A1 | `xa_comp_mac_pat.aln`, `xa_comp_mac_match.aln`, `xa_comp_mac_expand.aln` arms | R0 | expansion byte-identity harness over the existing regress corpus, `t18a_*` value cases |
-| A2 | `xa_comp_match_ty.aln`, checker arms in `xa_comp_types_apply.aln` | A1 marker format frozen | `t18a_*` rejection cases |
-| B1 | `xa_comp_traits_eff.aln`, `xa_comp_traits.aln`, `xa_comp_traits_mp.aln`, `xa_comp_traits_at.aln`, `xa-tr-make-spec` / `xa-tr-make-chk` / `xa-tr-stub-caps` | R0 | `t18b_eff_*`, fixed point |
-| B2 | `xa_comp_traits_dyn.aln`, `xa-tr-rw-method` arm, `xa_comp_caps.aln` arm, opacity arms, `xa_comp_mac_struct.aln` synthesized-struct flag | B1 | `t18b_dyn_*`, `-O1`/`-O2`/GC64K/AArch64 |
-| B3 | interfaces: `xa_comp_mod_iface.aln`, `xa_comp_mod_xao.aln`, `xa_comp_modscope.aln`, `xa_comp_mac_module.aln`, `tools/link/*`, linker arms | B1, B2, C1 | two- and three-unit XAO cases |
-| C1 | `xa_comp_borrow.aln`, `xa_comp_caps_check.aln` arms, `xa_comp_mac.aln` / `xa_comp_types.aln` erasure arms, `xa_comp_o2_noalloc.aln` | R0 | `t18c_borrow_*` |
-| C2 | `xa_air_lower_plan.aln`, `xa_air_lower_expr.aln`, `xa_comp_o2_fbip.aln` (after `18db3f48c` lands) | `18db3f48c` merged | `t18c_fbip_*`, `tests/compiler` label test, `alien-ir-verify`, Before/After benchmarks |
-| C3 | `xa_comp_effclaim.aln`, `xa_comp_types.aln` het-list functions, `xa_comp_types_unify.aln` `"h"` arm | R0 | `t18c_hetlist_*`, compat sweep |
-| T-eval | `tools/eval/*` | A1, B1, B2 frozen | eval modes of every case |
-| T-verify | `tools/verify/*` | same | verify self-tests, every fail-closed path |
-| T-lean | `tools/lean/*`, `bench/verify/*` negative fixtures | same | live Lean 4.36.0, `0 sorry`, `0 sorryAx`, negative fixtures fail as intended |
-| T-render-fmt | `tools/render/*`, `tools/fmt/*` | same | render self-test (10 targets, no new `[SKIP]`), `alien-fmt --check` |
-| T-opt-fuzz-cli | `tools/opt/*`, `tools/fuzz/*`, `tools/xa_fuzz.aln`, `tools/alien_cli/xa_cli_verify.aln` | A1, B1 | opt self-test, fuzz smoke |
-| S0 | `tools/bootstrap/stage0_vm.c`, `tests/stage0_t18_parse.aln` | B1 | cold `make bootstrap` |
-| D | `docs/*.md`, `README.md`, `AGENTS.md` | all | `sync-doc-links.aln --check`, zero em dashes |
+- **R0:**
+  - **Owner scope:** reservations (`record`, `:`, `dyn`, `&` names, the four forms in every mirror), empty new modules in the six lists, `xat-phase0-t18-selfcheck`
+  - **Depends on:** none
+  - **Gates:** Phase 0, fixed point, `make check` unchanged
+- **A1:**
+  - **Owner scope:** `xa_comp_mac_pat.aln`, `xa_comp_mac_match.aln`, `xa_comp_mac_expand.aln` arms
+  - **Depends on:** R0
+  - **Gates:** expansion byte-identity harness over the existing regress corpus, `t18a_*` value cases
+- **A2:**
+  - **Owner scope:** `xa_comp_match_ty.aln`, checker arms in `xa_comp_types_apply.aln`
+  - **Depends on:** A1 marker format frozen
+  - **Gates:** `t18a_*` rejection cases
+- **B1:**
+  - **Owner scope:** `xa_comp_traits_eff.aln`, `xa_comp_traits.aln`, `xa_comp_traits_mp.aln`, `xa_comp_traits_at.aln`, `xa-tr-make-spec` / `xa-tr-make-chk` / `xa-tr-stub-caps`
+  - **Depends on:** R0
+  - **Gates:** `t18b_eff_*`, fixed point
+- **B2:**
+  - **Owner scope:** `xa_comp_traits_dyn.aln`, `xa-tr-rw-method` arm, `xa_comp_caps.aln` arm, opacity arms, `xa_comp_mac_struct.aln` synthesized-struct flag
+  - **Depends on:** B1
+  - **Gates:** `t18b_dyn_*`, `-O1`/`-O2`/GC64K/AArch64
+- **B3:**
+  - **Owner scope:** interfaces: `xa_comp_mod_iface.aln`, `xa_comp_mod_xao.aln`, `xa_comp_modscope.aln`, `xa_comp_mac_module.aln`, `tools/link/*`, linker arms
+  - **Depends on:** B1, B2, C1
+  - **Gates:** two- and three-unit XAO cases
+- **C1:**
+  - **Owner scope:** `xa_comp_borrow.aln`, `xa_comp_caps_check.aln` arms, `xa_comp_mac.aln` / `xa_comp_types.aln` erasure arms, `xa_comp_o2_noalloc.aln`
+  - **Depends on:** R0
+  - **Gates:** `t18c_borrow_*`
+- **C2:**
+  - **Owner scope:** `xa_air_lower_plan.aln`, `xa_air_lower_expr.aln`, `xa_comp_o2_fbip.aln` (after `18db3f48c` lands)
+  - **Depends on:** `18db3f48c` merged
+  - **Gates:** `t18c_fbip_*`, `tests/compiler` label test, `alien-ir-verify`, Before/After benchmarks
+- **C3:**
+  - **Owner scope:** `xa_comp_effclaim.aln`, `xa_comp_types.aln` het-list functions, `xa_comp_types_unify.aln` `"h"` arm
+  - **Depends on:** R0
+  - **Gates:** `t18c_hetlist_*`, compat sweep
+- **T-eval:**
+  - **Owner scope:** `tools/eval/*`
+  - **Depends on:** A1, B1, B2 frozen
+  - **Gates:** eval modes of every case
+- **T-verify:**
+  - **Owner scope:** `tools/verify/*`
+  - **Depends on:** same
+  - **Gates:** verify self-tests, every fail-closed path
+- **T-lean:**
+  - **Owner scope:** `tools/lean/*`, `bench/verify/*` negative fixtures
+  - **Depends on:** same
+  - **Gates:** live Lean 4.36.0, `0 sorry`, `0 sorryAx`, negative fixtures fail as intended
+- **T-render-fmt:**
+  - **Owner scope:** `tools/render/*`, `tools/fmt/*`
+  - **Depends on:** same
+  - **Gates:** render self-test (10 targets, no new `[SKIP]`), `alien-fmt --check`
+- **T-opt-fuzz-cli:**
+  - **Owner scope:** `tools/opt/*`, `tools/fuzz/*`, `tools/xa_fuzz.aln`, `tools/alien_cli/xa_cli_verify.aln`
+  - **Depends on:** A1, B1
+  - **Gates:** opt self-test, fuzz smoke
+- **S0:**
+  - **Owner scope:** `tools/bootstrap/stage0_vm.c`, `tests/stage0_t18_parse.aln`
+  - **Depends on:** B1
+  - **Gates:** cold `make bootstrap`
+- **D:**
+  - **Owner scope:** `docs/*.md`, `README.md`, `AGENTS.md`
+  - **Depends on:** all
+  - **Gates:** `sync-doc-links.aln --check`, zero em dashes
 
 Each worker builds in a session-unique scratch directory, commits after each passing gate, pushes its topic branch
 with an explicit `refs/heads/<topic>:refs/heads/<topic>` refspec (never `main`), and goes through cross-model
@@ -1559,59 +2062,159 @@ Naming: `t18a_*` patterns and binding forms, `t18b_*` traits and `dyn`, `t18c_*`
 lists. Value cases list `modes=o1,o2,gc64k,eval,notc` (AArch64 runs automatically, `[SKIP]` without
 `qemu-aarch64`); rejection cases list `o1,o2,gc64k`, plus `eval` when the message is an expander message.
 
-| Case | Kind | Checks |
-|---|---|---|
-| `t18a_rec_route_ok`, `t18a_rec_area_ok`, `t18a_rec_describe_ok` | value | the Section 2.1 examples |
-| `t18a_rec_pun_nested_ok`, `t18a_rec_open_extra_ok`, `t18a_rec_closed_extra_nomatch_ok` | value | puns, nesting, `&open`, closed exactness |
-| `t18a_rec_default_lazy_ok`, `t18a_rec_default_once_guard_ok`, `t18a_rec_default_scope_ok` | value | a default with an observable side effect runs only when absent and at most once per arm attempt, also with a failing guard; defaults see the enclosing scope, not pattern binders |
-| `t18a_rec_present_nil_ok` | value | `(:k p)` on a `(? T)` field present with `nil` matches; on an absent key it does not |
-| `t18a_rec_probe_count_ok` | value (harness) | `--emit-air` of a required non-nullable field shows one map probe per field |
-| `t18a_rec_unknown_key_rej`, `t18a_rec_missing_req_rej`, `t18a_rec_opt_on_req_rej`, `t18a_rec_default_type_rej`, `t18a_rec_dup_key_rej`, `t18a_rec_nonkw_rej`, `t18a_rec_open_pos_rej` | reject | Section 2.4 rule 5 and Section 2.6 messages |
-| `t18a_type_union_ok`, `t18a_type_num_clip_ok`, `t18a_type_residual_ok` | value | binder types and residuals (`(: n num)` binds `i64`) |
-| `t18a_type_inexact_rej`, `t18a_type_inexact_after_ok`, `t18a_type_any_exact_ok`, `t18a_type_any_inexact_rej`, `t18a_type_tparam_rej` | reject / value | admissibility, including residual-based admissibility after an earlier arm |
-| `t18a_exh_missing_rej`, `t18a_exh_big_rej`, `t18a_exh_nil_rej`, `t18a_exh_record_disc_ok`, `t18a_exh_adt_union_ok`, `t18a_exh_adt_union_rej`, `t18a_exh_any_runtime_notc` | value / reject | exhaustiveness on unions, `int` vs `i64`, `(? T)`, discriminants, ADT in unions; `Match failure` at run time for an `any` scrutinee |
-| `t18a_unreach_rej`, `t18a_unreach_guard_ok` | reject / value | reachability; a guarded arm covers nothing |
-| `t18a_adt_nil_arm_ok`, `t18a_adt_two_types_ok` | value | `nil` arms and two data types in one typed match |
-| `t18a_variant_record_rej`, `t18a_variant_colon_rej` | reject | reserved variant names |
-| `t18a_untyped_identical` | value (harness) | the expansion of every existing regress case is byte-identical to the base |
-| `t18a_if_some_ok`, `t18a_if_some_list_ok`, `t18a_if_some_typed_ok`, `t18a_if_match_ok`, `t18a_when_forms_ok`, `t18a_if_some_shape_rej`, `t18a_iflet_lib_unchanged_ok` | value / reject | binding forms; `lib/macros.aln` `if-let` behavior unchanged |
-| `t18b_eff_store_ok`, `t18b_eff_cached_ok`, `t18b_eff_spec_split_ok` | value | the Section 3.1 example; `lookup__xat_mem` pure, `lookup__xat_disk` `!fs` (`--emit-air` harness check) |
-| `t18b_eff_pure_caller_rej`, `t18b_eff_undeclared_rej`, `t18b_eff_unused_rej`, `t18b_eff_concrete_var_rej`, `t18b_eff_undetermined_rej`, `t18b_eff_shorthand_rej`, `t18b_eff_subset_rej`, `t18b_eff_overlap_rej`, `t18b_eff_method_mismatch_rej` | reject | Section 3.2 messages |
-| `t18b_eff_caps_none_ok`, `t18b_eff_caps_none_rej` | value / reject | `--caps none` with only pure instances; with an `!io` instance declared |
-| `t18b_eff_callback_neg_rej` | reject | an `!io` callback through a determined `!e` bound to `!pure` |
-| `t18b_dyn_total_ok`, `t18b_dyn_list_ok`, `t18b_dyn_super_ok`, `t18b_dyn_assoc_ok`, `t18b_dyn_default_method_ok`, `t18b_dyn_generic_pack_ok` | value | `dyn` calls, collections, supertraits, bound associated types, default methods, packing inside a template |
-| `t18b_dyn_unsafe_rej` (one per rule O1 to O4), `t18b_dyn_assoc_unbound_rej`, `t18b_dyn_dyn_effect_rej` | reject | object safety |
-| `t18b_dyn_pack_effect_rej`, `t18b_dyn_implicit_rej`, `t18b_dyn_any_cast_rej`, `t18b_dyn_opaque_at_rej`, `t18b_dyn_opaque_equal_rej`, `t18b_dyn_forge_literal_rej`, `t18b_dyn_forged_notc` | reject / value | coercion, opacity, static forging; a forged value under `--no-typecheck` is a `Runtime type error` at the typed boundary |
-| `t18b_dyn_variance_ok`, `t18b_dyn_variance_rej` | value / reject | covariant `!e` widens; a callback method makes it invariant |
-| `t18b_dyn_tail_loop` | value | 1,000,000 `dyn` calls in a self tail loop, O(1) stack, one allocation per pack |
-| `t18c_borrow_sum_ok`, `t18c_borrow_shared_ok`, `t18c_borrow_relend_ok`, `t18c_borrow_two_slots_ok`, `t18c_borrow_loop_ok`, `t18c_borrow_fbip_after_ok` | value | lending a `!vec` / `!strbuf` / `!map` / `!record` / packed vector and updating it in place afterwards; shared arguments; re-lending; two `&` slots; lending inside a loop; `rt_fbip_*` after the call (harness) |
-| `t18c_borrow_ret_rej`, `t18c_borrow_store_rej`, `t18c_borrow_capture_rej`, `t18c_borrow_plain_pass_rej`, `t18c_borrow_update_rej`, `t18c_borrow_setq_rej`, `t18c_borrow_alias_ret_rej`, `t18c_borrow_sibling_consume_rej`, `t18c_borrow_bang_slot_rej`, `t18c_borrow_slice_rej` | reject | Section 5.2 rules |
-| `t18c_borrow_pos_rej`, `t18c_borrow_lambda_rej`, `t18c_borrow_trait_rej`, `t18c_borrow_typename_rej` | reject | Section 5.1 positions and reservation |
-| `t18c_borrow_ro_alias_audit` | value | one case per borrow-read builtin: the result is unchanged after an in-place update of the owner (Section 5.2 rule 6) |
-| `t18c_fbip_mvlet_ok`, `t18c_fbip_typed_match_ok`, `t18c_fbip_map_literal_ok`, `t18c_fbip_o2_join_ok` | value | Section 6.3 shapes with `rt_fbip_*` labels at `-O1` and `-O2` (harness) and identical values to the copying build |
-| `t18c_fbip_strbuf_join_cost` | value | the Section 6.1 loop at 200k iterations stays within 2x of the no-join loop (it is about 350x slower today) |
-| `t18c_hetlist_car_cdr_rej`, `t18c_hetlist_nth_rej`, `t18c_hetlist_cadr_rej`, `t18c_hetlist_map_rej`, `t18c_hetlist_apply_rej`, `t18c_hetlist_reverse_rej`, `t18c_hetlist_cons_rej`, `t18c_hetlist_match_rej` | reject | Section 7.2 read sites |
-| `t18c_hetlist_typed_ok`, `t18c_hetlist_plain_fn_ok`, `t18c_hetlist_closed_ok` | value | the typed escape hatch; a function owing nothing; closed element types unchanged |
-| `t18a_type_vec_vs_struct_rej`, `t18a_type_map_vs_record_rej`, `t18a_type_struct_first_ok` | reject / value | predicate inclusion: `(: v (vec i64))` against `(or Pt (vec i64))` and `(: m (map str i64))` against `(or Cfg (map str i64))` without an earlier struct / record arm; accepted with it |
-| `t18a_type_bool_union_ok`, `t18a_type_bool_field_ok`, `t18a_type_bool_strict_notc` | value | the strict `bool` test inside `(or bool str)`, `(? bool)` and a `(record (:b bool))` field; a non-boolean symbol fails it under `--no-typecheck` |
-| `t18a_type_exact_any_ok`, `t18a_type_inexact_nominal_any_rej`, `t18a_type_claim_any_rej`, `t18a_type_row_record_any_rej`, `t18a_type_refined_any_rej` | value / reject | recursive exactness against `any`: exact struct and record accepted; parameterized nominal, claim-carrying `fn` type, row-variable record and refined alias rejected |
-| `t18a_rec_opt_subpattern_ok`, `t18a_rec_opt_subpattern_absent_ok`, `t18a_rec_default_refutable_rej`, `t18a_rec_default_in_or_rej`, `t18a_rec_pun_t_rej`, `t18a_rec_default_t_rej` | value / reject | `(:k :opt p)` tests `p` over the value or over `nil`; defaults need a binder; no defaults in `or`; `t` / `nil` are never binders |
-| `t18a_rec_multi_record_order_ok` | value | an arm with two record patterns whose second structural test fails runs neither default (an observable default) |
-| `t18a_rec_pattern_map_member_rej`, `t18a_rec_pattern_map_member_ok` | reject / value | a record pattern over `(or (record (:cb (fn () i64))) (map sym (fn () i64 !io)))` binds `cb` to the join, so a pure function calling it is rejected (`requires !io`); a `(map sym i64)` member gives `i64` / `(? i64)` binders |
-| `t18a_rec_shadowed_plus_ok` | value | a user binding of `+` and `fx+` in scope does not change the closed-record count test |
-| `t18a_if_match_irrefutable_ok`, `t18a_if_some_typed_chain_ok`, `t18a_if_some_typed_chain_rej` | value / reject | no reachability error on the synthetic `if-match` arm; typed binders checked at every placement |
-| `t18a_adt_option_fields_ok`, `t18a_adt_union_fields_ok` | value | variant field binders keep their declared types under `(? Sh)` and `(or Sh i64)` scrutinees |
-| `t18a_generic_typed_match_ok`, `t18a_passb_marker_ok` | value | a typed match inside a constrained generic sees instantiated types in each specialization; Pass B dispatches a trait call on a pattern binder |
-| `t18a_walker_module_ok`, `t18a_walker_alias_ok`, `t18a_walker_macro_ok`, `t18a_walker_opt_ok` | value | Section 2.5.7: module-qualified names in defaults and pattern types, an alias as a pattern type, a user macro whose expansion contains a record pattern, `alien-opt` binder tracking |
-| `t18b_eff_norm_ok`, `t18b_eff_pimpl_where_ok`, `t18b_eff_contra_where_ok`, `t18b_eff_contra_where_rej`, `t18b_eff_t11_seed_pure_ok` | value / reject | effect normal form (`(!e !io)` under `!pure`); `:where` on a parameterized impl; contravariant constraint checks; a Wave-T11 impl record seeded as `!pure` |
-| `t18b_dyn_pack_effectful_nodyn_ok`, `t18b_dyn_pack_pure_noescape_ok`, `t18b_dyn_untyped_funcall_dyn_rej` | value / reject | packing an `!fs` impl needs no `!dyn` and **sets** `EFF_ESCAPE` (XAO harness check); packing only pure instances leaves it clear; an untyped `funcall` in the packing module still needs `!dyn` |
-| `t18b_dyn_any_funcall_rej` | reject (1 unit and 2 units) | an `!fs` `dyn` value passed to an unannotated parameter of a pure function that `funcall`s `(vec-ref x 2)`: rejected in one unit (`requires !dyn`) and across two units (`cannot link pure dynamic closure call with escaping effectful closure`) |
-| `t18b_dyn_pack_invariant_rej`, `t18b_dyn_pack_contra_ok`, `t18b_dyn_assoc_mismatch_rej` | reject / value | variance-directed packing; associated-type equality at the pack |
-| `t18b_dyn_diamond_order_ok`, `t18b_dyn_thunk_effects_ok`, `t18b_dyn_vec_pattern_rej` | value / reject | depth-first pre-order slot order with de-duplication; each thunk carries only its own method's effects (a pure method of an `!fs` instance gets a pure thunk, visible in `--emit-air`); vector and non-`dyn` type patterns on `dyn` values are rejected |
-| `t18c_borrow_and_or_rej`, `t18c_borrow_return_val_rej`, `t18c_borrow_values_rej`, `t18c_borrow_setq_rhs_rej`, `t18c_borrow_bang_binder_rej`, `t18c_borrow_lambda_read_rej` | reject | Section 5.2 rule 3 escape forms and rule 2 capture-first |
-| `t18c_borrow_public_def_ok`, `t18c_borrow_firstclass_ok`, `t18c_borrow_record_ok` | value | a public `def` with a `&` parameter is host-callable and first-class (`stringp` slot tests); `(&record ...)` |
-| `t18c_fbip_o2_join_noreuse_ok`, `t18c_fbip_o2_join_mentions_ok` | value | `-O2` joins: no reuse claimed when no arm updates; a join whose test mentions the parameter keeps the copying routine, same values |
-| `t18c_hetlist_let_bound_rej`, `t18c_hetlist_append_rej`, `t18c_hetlist_nested_rej`, `t18c_hetlist_rebuilders` | reject / self-test | the obligation survives a `let`, `append` and nesting; every `"h"` rebuilder is in the Section 7.2 table |
+- **`t18a_rec_route_ok`, `t18a_rec_area_ok`, `t18a_rec_describe_ok`:**
+  - **Kind:** value
+  - **Checks:** the Section 2.1 examples
+- **`t18a_rec_pun_nested_ok`, `t18a_rec_open_extra_ok`, `t18a_rec_closed_extra_nomatch_ok`:**
+  - **Kind:** value
+  - **Checks:** puns, nesting, `&open`, closed exactness
+- **`t18a_rec_default_lazy_ok`, `t18a_rec_default_once_guard_ok`, `t18a_rec_default_scope_ok`:**
+  - **Kind:** value
+  - **Checks:** a default with an observable side effect runs only when absent and at most once per arm attempt, also with a failing guard; defaults see the enclosing scope, not pattern binders
+- **`t18a_rec_present_nil_ok`:**
+  - **Kind:** value
+  - **Checks:** `(:k p)` on a `(? T)` field present with `nil` matches; on an absent key it does not
+- **`t18a_rec_probe_count_ok`:**
+  - **Kind:** value (harness)
+  - **Checks:** `--emit-air` of a required non-nullable field shows one map probe per field
+- **`t18a_rec_unknown_key_rej`, `t18a_rec_missing_req_rej`, `t18a_rec_opt_on_req_rej`, `t18a_rec_default_type_rej`, `t18a_rec_dup_key_rej`, `t18a_rec_nonkw_rej`, `t18a_rec_open_pos_rej`:**
+  - **Kind:** reject
+  - **Checks:** Section 2.4 rule 5 and Section 2.6 messages
+- **`t18a_type_union_ok`, `t18a_type_num_clip_ok`, `t18a_type_residual_ok`:**
+  - **Kind:** value
+  - **Checks:** binder types and residuals (`(: n num)` binds `i64`)
+- **`t18a_type_inexact_rej`, `t18a_type_inexact_after_ok`, `t18a_type_any_exact_ok`, `t18a_type_any_inexact_rej`, `t18a_type_tparam_rej`:**
+  - **Kind:** reject / value
+  - **Checks:** admissibility, including residual-based admissibility after an earlier arm
+- **`t18a_exh_missing_rej`, `t18a_exh_big_rej`, `t18a_exh_nil_rej`, `t18a_exh_record_disc_ok`, `t18a_exh_adt_union_ok`, `t18a_exh_adt_union_rej`, `t18a_exh_any_runtime_notc`:**
+  - **Kind:** value / reject
+  - **Checks:** exhaustiveness on unions, `int` vs `i64`, `(? T)`, discriminants, ADT in unions; `Match failure` at run time for an `any` scrutinee
+- **`t18a_unreach_rej`, `t18a_unreach_guard_ok`:**
+  - **Kind:** reject / value
+  - **Checks:** reachability; a guarded arm covers nothing
+- **`t18a_adt_nil_arm_ok`, `t18a_adt_two_types_ok`:**
+  - **Kind:** value
+  - **Checks:** `nil` arms and two data types in one typed match
+- **`t18a_variant_record_rej`, `t18a_variant_colon_rej`:**
+  - **Kind:** reject
+  - **Checks:** reserved variant names
+- **`t18a_untyped_identical`:**
+  - **Kind:** value (harness)
+  - **Checks:** the expansion of every existing regress case is byte-identical to the base
+- **`t18a_if_some_ok`, `t18a_if_some_list_ok`, `t18a_if_some_typed_ok`, `t18a_if_match_ok`, `t18a_when_forms_ok`, `t18a_if_some_shape_rej`, `t18a_iflet_lib_unchanged_ok`:**
+  - **Kind:** value / reject
+  - **Checks:** binding forms; `lib/macros.aln` `if-let` behavior unchanged
+- **`t18b_eff_store_ok`, `t18b_eff_cached_ok`, `t18b_eff_spec_split_ok`:**
+  - **Kind:** value
+  - **Checks:** the Section 3.1 example; `lookup__xat_mem` pure, `lookup__xat_disk` `!fs` (`--emit-air` harness check)
+- **`t18b_eff_pure_caller_rej`, `t18b_eff_undeclared_rej`, `t18b_eff_unused_rej`, `t18b_eff_concrete_var_rej`, `t18b_eff_undetermined_rej`, `t18b_eff_shorthand_rej`, `t18b_eff_subset_rej`, `t18b_eff_overlap_rej`, `t18b_eff_method_mismatch_rej`:**
+  - **Kind:** reject
+  - **Checks:** Section 3.2 messages
+- **`t18b_eff_caps_none_ok`, `t18b_eff_caps_none_rej`:**
+  - **Kind:** value / reject
+  - **Checks:** `--caps none` with only pure instances; with an `!io` instance declared
+- **`t18b_eff_callback_neg_rej`:**
+  - **Kind:** reject
+  - **Checks:** an `!io` callback through a determined `!e` bound to `!pure`
+- **`t18b_dyn_total_ok`, `t18b_dyn_list_ok`, `t18b_dyn_super_ok`, `t18b_dyn_assoc_ok`, `t18b_dyn_default_method_ok`, `t18b_dyn_generic_pack_ok`:**
+  - **Kind:** value
+  - **Checks:** `dyn` calls, collections, supertraits, bound associated types, default methods, packing inside a template
+- **`t18b_dyn_unsafe_rej` (one per rule O1 to O4), `t18b_dyn_assoc_unbound_rej`, `t18b_dyn_dyn_effect_rej`:**
+  - **Kind:** reject
+  - **Checks:** object safety
+- **`t18b_dyn_pack_effect_rej`, `t18b_dyn_implicit_rej`, `t18b_dyn_any_cast_rej`, `t18b_dyn_opaque_at_rej`, `t18b_dyn_opaque_equal_rej`, `t18b_dyn_forge_literal_rej`, `t18b_dyn_forged_notc`:**
+  - **Kind:** reject / value
+  - **Checks:** coercion, opacity, static forging; a forged value under `--no-typecheck` is a `Runtime type error` at the typed boundary
+- **`t18b_dyn_variance_ok`, `t18b_dyn_variance_rej`:**
+  - **Kind:** value / reject
+  - **Checks:** covariant `!e` widens; a callback method makes it invariant
+- **`t18b_dyn_tail_loop`:**
+  - **Kind:** value
+  - **Checks:** 1,000,000 `dyn` calls in a self tail loop, O(1) stack, one allocation per pack
+- **`t18c_borrow_sum_ok`, `t18c_borrow_shared_ok`, `t18c_borrow_relend_ok`, `t18c_borrow_two_slots_ok`, `t18c_borrow_loop_ok`, `t18c_borrow_fbip_after_ok`:**
+  - **Kind:** value
+  - **Checks:** lending a `!vec` / `!strbuf` / `!map` / `!record` / packed vector and updating it in place afterwards; shared arguments; re-lending; two `&` slots; lending inside a loop; `rt_fbip_*` after the call (harness)
+- **`t18c_borrow_ret_rej`, `t18c_borrow_store_rej`, `t18c_borrow_capture_rej`, `t18c_borrow_plain_pass_rej`, `t18c_borrow_update_rej`, `t18c_borrow_setq_rej`, `t18c_borrow_alias_ret_rej`, `t18c_borrow_sibling_consume_rej`, `t18c_borrow_bang_slot_rej`, `t18c_borrow_slice_rej`:**
+  - **Kind:** reject
+  - **Checks:** Section 5.2 rules
+- **`t18c_borrow_pos_rej`, `t18c_borrow_lambda_rej`, `t18c_borrow_trait_rej`, `t18c_borrow_typename_rej`:**
+  - **Kind:** reject
+  - **Checks:** Section 5.1 positions and reservation
+- **`t18c_borrow_ro_alias_audit`:**
+  - **Kind:** value
+  - **Checks:** one case per borrow-read builtin: the result is unchanged after an in-place update of the owner (Section 5.2 rule 6)
+- **`t18c_fbip_mvlet_ok`, `t18c_fbip_typed_match_ok`, `t18c_fbip_map_literal_ok`, `t18c_fbip_o2_join_ok`:**
+  - **Kind:** value
+  - **Checks:** Section 6.3 shapes with `rt_fbip_*` labels at `-O1` and `-O2` (harness) and identical values to the copying build
+- **`t18c_fbip_strbuf_join_cost`:**
+  - **Kind:** value
+  - **Checks:** the Section 6.1 loop at 200k iterations stays within 2x of the no-join loop (it is about 350x slower today)
+- **`t18c_hetlist_car_cdr_rej`, `t18c_hetlist_nth_rej`, `t18c_hetlist_cadr_rej`, `t18c_hetlist_map_rej`, `t18c_hetlist_apply_rej`, `t18c_hetlist_reverse_rej`, `t18c_hetlist_cons_rej`, `t18c_hetlist_match_rej`:**
+  - **Kind:** reject
+  - **Checks:** Section 7.2 read sites
+- **`t18c_hetlist_typed_ok`, `t18c_hetlist_plain_fn_ok`, `t18c_hetlist_closed_ok`:**
+  - **Kind:** value
+  - **Checks:** the typed escape hatch; a function owing nothing; closed element types unchanged
+- **`t18a_type_vec_vs_struct_rej`, `t18a_type_map_vs_record_rej`, `t18a_type_struct_first_ok`:**
+  - **Kind:** reject / value
+  - **Checks:** predicate inclusion: `(: v (vec i64))` against `(or Pt (vec i64))` and `(: m (map str i64))` against `(or Cfg (map str i64))` without an earlier struct / record arm; accepted with it
+- **`t18a_type_bool_union_ok`, `t18a_type_bool_field_ok`, `t18a_type_bool_strict_notc`:**
+  - **Kind:** value
+  - **Checks:** the strict `bool` test inside `(or bool str)`, `(? bool)` and a `(record (:b bool))` field; a non-boolean symbol fails it under `--no-typecheck`
+- **`t18a_type_exact_any_ok`, `t18a_type_inexact_nominal_any_rej`, `t18a_type_claim_any_rej`, `t18a_type_row_record_any_rej`, `t18a_type_refined_any_rej`:**
+  - **Kind:** value / reject
+  - **Checks:** recursive exactness against `any`: exact struct and record accepted; parameterized nominal, claim-carrying `fn` type, row-variable record and refined alias rejected
+- **`t18a_rec_opt_subpattern_ok`, `t18a_rec_opt_subpattern_absent_ok`, `t18a_rec_default_refutable_rej`, `t18a_rec_default_in_or_rej`, `t18a_rec_pun_t_rej`, `t18a_rec_default_t_rej`:**
+  - **Kind:** value / reject
+  - **Checks:** `(:k :opt p)` tests `p` over the value or over `nil`; defaults need a binder; no defaults in `or`; `t` / `nil` are never binders
+- **`t18a_rec_multi_record_order_ok`:**
+  - **Kind:** value
+  - **Checks:** an arm with two record patterns whose second structural test fails runs neither default (an observable default)
+- **`t18a_rec_pattern_map_member_rej`, `t18a_rec_pattern_map_member_ok`:**
+  - **Kind:** reject / value
+  - **Checks:** a record pattern over `(or (record (:cb (fn () i64))) (map sym (fn () i64 !io)))` binds `cb` to the join, so a pure function calling it is rejected (`requires !io`); a `(map sym i64)` member gives `i64` / `(? i64)` binders
+- **`t18a_rec_shadowed_plus_ok`:**
+  - **Kind:** value
+  - **Checks:** a user binding of `+` and `fx+` in scope does not change the closed-record count test
+- **`t18a_if_match_irrefutable_ok`, `t18a_if_some_typed_chain_ok`, `t18a_if_some_typed_chain_rej`:**
+  - **Kind:** value / reject
+  - **Checks:** no reachability error on the synthetic `if-match` arm; typed binders checked at every placement
+- **`t18a_adt_option_fields_ok`, `t18a_adt_union_fields_ok`:**
+  - **Kind:** value
+  - **Checks:** variant field binders keep their declared types under `(? Sh)` and `(or Sh i64)` scrutinees
+- **`t18a_generic_typed_match_ok`, `t18a_passb_marker_ok`:**
+  - **Kind:** value
+  - **Checks:** a typed match inside a constrained generic sees instantiated types in each specialization; Pass B dispatches a trait call on a pattern binder
+- **`t18a_walker_module_ok`, `t18a_walker_alias_ok`, `t18a_walker_macro_ok`, `t18a_walker_opt_ok`:**
+  - **Kind:** value
+  - **Checks:** Section 2.5.7: module-qualified names in defaults and pattern types, an alias as a pattern type, a user macro whose expansion contains a record pattern, `alien-opt` binder tracking
+- **`t18b_eff_norm_ok`, `t18b_eff_pimpl_where_ok`, `t18b_eff_contra_where_ok`, `t18b_eff_contra_where_rej`, `t18b_eff_t11_seed_pure_ok`:**
+  - **Kind:** value / reject
+  - **Checks:** effect normal form (`(!e !io)` under `!pure`); `:where` on a parameterized impl; contravariant constraint checks; a Wave-T11 impl record seeded as `!pure`
+- **`t18b_dyn_pack_effectful_nodyn_ok`, `t18b_dyn_pack_pure_noescape_ok`, `t18b_dyn_untyped_funcall_dyn_rej`:**
+  - **Kind:** value / reject
+  - **Checks:** packing an `!fs` impl needs no `!dyn` and **sets** `EFF_ESCAPE` (XAO harness check); packing only pure instances leaves it clear; an untyped `funcall` in the packing module still needs `!dyn`
+- **`t18b_dyn_any_funcall_rej`:**
+  - **Kind:** reject (1 unit and 2 units)
+  - **Checks:** an `!fs` `dyn` value passed to an unannotated parameter of a pure function that `funcall`s `(vec-ref x 2)`: rejected in one unit (`requires !dyn`) and across two units (`cannot link pure dynamic closure call with escaping effectful closure`)
+- **`t18b_dyn_pack_invariant_rej`, `t18b_dyn_pack_contra_ok`, `t18b_dyn_assoc_mismatch_rej`:**
+  - **Kind:** reject / value
+  - **Checks:** variance-directed packing; associated-type equality at the pack
+- **`t18b_dyn_diamond_order_ok`, `t18b_dyn_thunk_effects_ok`, `t18b_dyn_vec_pattern_rej`:**
+  - **Kind:** value / reject
+  - **Checks:** depth-first pre-order slot order with de-duplication; each thunk carries only its own method's effects (a pure method of an `!fs` instance gets a pure thunk, visible in `--emit-air`); vector and non-`dyn` type patterns on `dyn` values are rejected
+- **`t18c_borrow_and_or_rej`, `t18c_borrow_return_val_rej`, `t18c_borrow_values_rej`, `t18c_borrow_setq_rhs_rej`, `t18c_borrow_bang_binder_rej`, `t18c_borrow_lambda_read_rej`:**
+  - **Kind:** reject
+  - **Checks:** Section 5.2 rule 3 escape forms and rule 2 capture-first
+- **`t18c_borrow_public_def_ok`, `t18c_borrow_firstclass_ok`, `t18c_borrow_record_ok`:**
+  - **Kind:** value
+  - **Checks:** a public `def` with a `&` parameter is host-callable and first-class (`stringp` slot tests); `(&record ...)`
+- **`t18c_fbip_o2_join_noreuse_ok`, `t18c_fbip_o2_join_mentions_ok`:**
+  - **Kind:** value
+  - **Checks:** `-O2` joins: no reuse claimed when no arm updates; a join whose test mentions the parameter keeps the copying routine, same values
+- **`t18c_hetlist_let_bound_rej`, `t18c_hetlist_append_rej`, `t18c_hetlist_nested_rej`, `t18c_hetlist_rebuilders`:**
+  - **Kind:** reject / self-test
+  - **Checks:** the obligation survives a `let`, `append` and nesting; every `"h"` rebuilder is in the Section 7.2 table
 
 ### 12.2 Tool Self-Tests and Gates
 
@@ -1661,15 +2264,27 @@ lists. Value cases list `modes=o1,o2,gc64k,eval,notc` (AArch64 runs automaticall
 Per the type-change follow-through rule, Wave-T19 ports the codebase in small verified diffs, then runs a
 compile-time and runtime performance round.
 
-| Target | Today | Port |
-|---|---|---|
-| `lib/acr_http.aln` (records since Wave-T16, `(record (:method str) ...)` at its request types) | route matching reads `(get req ':method)` / `(get req ':path)` field by field (15 lines of `get` / `get-or` on `req` / `opts`) | record patterns with literal `:method` sub-patterns; typed exhaustive dispatch over the request record union |
-| `lib/acr_h2.aln`, `lib/acr_observer.aln`, `lib/mvc/app.aln`, `lib/mvc/router.aln`, `lib/ml/serve_gpu.aln` | `(get req ':k)` / `(get-or opts ':k d)` chains (8, 5, 13, 6 and 4 lines) | record patterns with `:opt` defaults |
-| `lib/prop.aln` | `PropCand` is a hand-written closure record (`(test (fn () Verdict))`, `(show (fn () str))`, `(kids ...)`) | a `(trait (Candidate c) ...)` and `(dyn Candidate)`, one allocation per candidate instead of one per field closure |
-| `lib/graph.aln` `(trait (Seq c) ...)`, `lib/str.aln` `(trait (Ord a) ...)` / `(Convert a b)`, `lib/ml/num_cast.aln` `(trait (Cast a b) ...)` | pure traits only | effect parameters where an impl wraps an effectful source (file-backed sequences), `dyn` where heterogeneous collections are needed |
-| `lib/graphql_print.aln` (232 lines mentioning `!strbuf`), `lib/browser/aml_bin_enc.aln` (150), `lib/dns.aln` (148), `lib/web/html.aln` (91) | read-only helpers take and return `!strbuf` or force a `let*` re-binding to keep in-place pushes | `&strbuf` parameters for the read-only helpers; separator pushes written through `if` joins (Section 6) |
-| `lib/db/pager.aln` (267 lines mentioning unique vector types), `lib/crypto_mlkem_ntt.aln` (160), `lib/pathfind_road.aln` (143), `lib/html5_dom.aln` (139), `lib/html5_body.aln` (123), `lib/graph.aln` (109) | readers either consume the `!vec` (forcing a copy or a `values` thread) or duplicate logic for shared and unique inputs | `(&vec T)` / `&i64-vec` reader helpers shared by both |
-| `examples/traits_demo.aln`, `examples/macros_demo.aln` | Wave-T9C / T11 / T15 showcases; `if-let` via `(import macros)` | an effect-trait and `dyn` section; a typed-match and `if-some` section, wired into `make examples` |
+- **`lib/acr_http.aln` (records since Wave-T16, `(record (:method str) ...)` at its request types):**
+  - **Today:** route matching reads `(get req ':method)` / `(get req ':path)` field by field (15 lines of `get` / `get-or` on `req` / `opts`)
+  - **Port:** record patterns with literal `:method` sub-patterns; typed exhaustive dispatch over the request record union
+- **`lib/acr_h2.aln`, `lib/acr_observer.aln`, `lib/mvc/app.aln`, `lib/mvc/router.aln`, `lib/ml/serve_gpu.aln`:**
+  - **Today:** `(get req ':k)` / `(get-or opts ':k d)` chains (8, 5, 13, 6 and 4 lines)
+  - **Port:** record patterns with `:opt` defaults
+- **`lib/prop.aln`:**
+  - **Today:** `PropCand` is a hand-written closure record (`(test (fn () Verdict))`, `(show (fn () str))`, `(kids ...)`)
+  - **Port:** a `(trait (Candidate c) ...)` and `(dyn Candidate)`, one allocation per candidate instead of one per field closure
+- **`lib/graph.aln` `(trait (Seq c) ...)`, `lib/str.aln` `(trait (Ord a) ...)` / `(Convert a b)`, `lib/ml/num_cast.aln` `(trait (Cast a b) ...)`:**
+  - **Today:** pure traits only
+  - **Port:** effect parameters where an impl wraps an effectful source (file-backed sequences), `dyn` where heterogeneous collections are needed
+- **`lib/graphql_print.aln` (232 lines mentioning `!strbuf`), `lib/browser/aml_bin_enc.aln` (150), `lib/dns.aln` (148), `lib/web/html.aln` (91):**
+  - **Today:** read-only helpers take and return `!strbuf` or force a `let*` re-binding to keep in-place pushes
+  - **Port:** `&strbuf` parameters for the read-only helpers; separator pushes written through `if` joins (Section 6)
+- **`lib/db/pager.aln` (267 lines mentioning unique vector types), `lib/crypto_mlkem_ntt.aln` (160), `lib/pathfind_road.aln` (143), `lib/html5_dom.aln` (139), `lib/html5_body.aln` (123), `lib/graph.aln` (109):**
+  - **Today:** readers either consume the `!vec` (forcing a copy or a `values` thread) or duplicate logic for shared and unique inputs
+  - **Port:** `(&vec T)` / `&i64-vec` reader helpers shared by both
+- **`examples/traits_demo.aln`, `examples/macros_demo.aln`:**
+  - **Today:** Wave-T9C / T11 / T15 showcases; `if-let` via `(import macros)`
+  - **Port:** an effect-trait and `dyn` section; a typed-match and `if-some` section, wired into `make examples`
 
 ### 13.1 Porting Status
 
@@ -1721,17 +2336,15 @@ compile-time and runtime performance round.
 
 ## 14. Documentation Updates
 
-| Document | Change |
-|---|---|
-| `docs/language-guide.md` | New sections "Record and Type Patterns", "Exhaustive Typed `match`", "`if-some`, `when-some`, `if-match`, `when-match`", "Effect-Polymorphic Traits", "`dyn` Existentials", "Read-Only Borrows `(&T)`"; the trait rules list (the `trait values are not first class` bullet, line 952 at the base commit) and the type table updated; the `if-join` FBIP bullet of `18db3f48c` extended with the Section 6.3 shapes. |
-| `docs/api-reference.md` | The four binding forms, `pack-dyn`, the `lib/macros.aln` note that `if-let` is unchanged. |
-| `docs/verification-and-security.md` | Pure and impure instance rules, `dyn` fail-closed rules, borrow erasure, the closed heterogeneous-list claim case; the "no first-class trait objects" sentence (around line 420) updated. |
-| `docs/internals.md` | Module count (176 = 156 core + 20 ACR), the five new modules, the marker specs, the `dyn` layout, the borrow value kind, the removed Known Issue "Negative effect claims inside heterogeneous list literals". |
-| `docs/cli-and-tooling.md` | `alien-render` mappings, `alien-fmt` layout rules, the `UNIQ_BORROW` / `UNIQ_BORROW_CHECKED` XAO lines, the `XAO8` binary format, the `make stage0-smoke` target. |
-| `docs/AIR.md` | Note that `dyn` values are plain vectors and thunks ordinary entries (no new kind). |
-| `AGENTS.md` | The 15-tool list is already current; only the module count changes (row below). |
-| `docs/WAVE-T15-DESIGN.md` | Status note: first-class trait objects (a Wave-T15 non-goal) are specified here. |
-| `README.md`, `AGENTS.md` | Module count in "Stage-0 Compliance" and the layout line. |
+- **`docs/language-guide.md`:** New sections "Record and Type Patterns", "Exhaustive Typed `match`", "`if-some`, `when-some`, `if-match`, `when-match`", "Effect-Polymorphic Traits", "`dyn` Existentials", "Read-Only Borrows `(&T)`"; the trait rules list (the `trait values are not first class` bullet, line 952 at the base commit) and the type table updated; the `if-join` FBIP bullet of `18db3f48c` extended with the Section 6.3 shapes.
+- **`docs/api-reference.md`:** The four binding forms, `pack-dyn`, the `lib/macros.aln` note that `if-let` is unchanged.
+- **`docs/verification-and-security.md`:** Pure and impure instance rules, `dyn` fail-closed rules, borrow erasure, the closed heterogeneous-list claim case; the "no first-class trait objects" sentence (around line 420) updated.
+- **`docs/internals.md`:** Module count (176 = 156 core + 20 ACR), the five new modules, the marker specs, the `dyn` layout, the borrow value kind, the removed Known Issue "Negative effect claims inside heterogeneous list literals".
+- **`docs/cli-and-tooling.md`:** `alien-render` mappings, `alien-fmt` layout rules, the `UNIQ_BORROW` / `UNIQ_BORROW_CHECKED` XAO lines, the `XAO8` binary format, the `make stage0-smoke` target.
+- **`docs/AIR.md`:** Note that `dyn` values are plain vectors and thunks ordinary entries (no new kind).
+- **`AGENTS.md`:** The 15-tool list is already current; only the module count changes (row below).
+- **`docs/WAVE-T15-DESIGN.md`:** Status note: first-class trait objects (a Wave-T15 non-goal) are specified here.
+- **`README.md`, `AGENTS.md`:** Module count in "Stage-0 Compliance" and the layout line.
 
 Every doc change runs `./tools/scripts/sync-doc-links.aln --check` (zero errors, zero drift) and an em dash scan.
 
@@ -1746,17 +2359,15 @@ dispatch (a closed-world bounded witness over the pack sites of a verified targe
 
 **Risks and mitigations:**
 
-| Risk | Mitigation |
-|---|---|
-| The checker cannot rewrite the module, so pattern typing depends on markers surviving every pass between the expander and the strip | The markers reuse the 4-slot `__xa_uniq` shape that ADT field reads already carry through the same passes; a harness check asserts the strip leaves none behind and that `--no-typecheck` output is unchanged by them. |
-| Inexact type tests could narrow unsoundly | Admissibility (Section 2.4 rule 2) over residual atoms; `any` admits exact tests only; fuzz family `t18a` cross-checks binder types against `alien-eval`. |
-| Effect substitution in specializations diverges from the check copy | The check copy keeps `!e` symbolic and the caps checker validates both; `t18b_eff_spec_split_ok` pins the specializations. |
-| `dyn` forging through untyped code | Unnameable tag, metadata-only struct (no constructor), static refusal of the literal, boundary guards, closure-only slots (memory safe); effect claims are static, as for every effect-parameterized struct. |
-| Predicate overlap (`vecp` passes structs, `mapp` passes records) | Admissibility reads the predicate inclusion table, never class disjointness, and exactness is recursive (Section 2.3); the `t18a_type_*_vs_*` cases pin both. |
-| Borrow reads that alias storage | The read set is the audited `!T` set; `t18c_borrow_ro_alias_audit` checks every entry; anything else is an escape. |
-| C2 depends on an unmerged branch | Stated prerequisite (Section 6.2); C2 is the only workstream that waits for it. |
-| C3 rejects existing heterogeneous-list reads | Only lists with an obligation-owing element change; the compat sweep gates it. |
-| Headroom in `xa_comp_traits_mono.aln` (349) and `xa_comp_types.aln` (405) | Thin arms only; logic lives in the new modules (Section 11.3 totals stay at least 300 lines under the cap). |
+- **The checker cannot rewrite the module, so pattern typing depends on markers surviving every pass between the expander and the strip:** The markers reuse the 4-slot `__xa_uniq` shape that ADT field reads already carry through the same passes; a harness check asserts the strip leaves none behind and that `--no-typecheck` output is unchanged by them.
+- **Inexact type tests could narrow unsoundly:** Admissibility (Section 2.4 rule 2) over residual atoms; `any` admits exact tests only; fuzz family `t18a` cross-checks binder types against `alien-eval`.
+- **Effect substitution in specializations diverges from the check copy:** The check copy keeps `!e` symbolic and the caps checker validates both; `t18b_eff_spec_split_ok` pins the specializations.
+- **`dyn` forging through untyped code:** Unnameable tag, metadata-only struct (no constructor), static refusal of the literal, boundary guards, closure-only slots (memory safe); effect claims are static, as for every effect-parameterized struct.
+- **Predicate overlap (`vecp` passes structs, `mapp` passes records):** Admissibility reads the predicate inclusion table, never class disjointness, and exactness is recursive (Section 2.3); the `t18a_type_*_vs_*` cases pin both.
+- **Borrow reads that alias storage:** The read set is the audited `!T` set; `t18c_borrow_ro_alias_audit` checks every entry; anything else is an escape.
+- **C2 depends on an unmerged branch:** Stated prerequisite (Section 6.2); C2 is the only workstream that waits for it.
+- **C3 rejects existing heterogeneous-list reads:** Only lists with an obligation-owing element change; the compat sweep gates it.
+- **Headroom in `xa_comp_traits_mono.aln` (349) and `xa_comp_types.aln` (405):** Thin arms only; logic lives in the new modules (Section 11.3 totals stay at least 300 lines under the cap).
 
 **Rejected alternatives:**
 
@@ -1779,59 +2390,202 @@ numbering). Every finding is settled; the rightmost column names where.
 
 ### 16.1 Round 1
 
-| # | Finding (reviewer ids) | Fix | Section |
-|---|---|---|---|
-| 1a | Runtime-class inclusion: `vecp` passes structs, ADTs, `pvec`, `dyn`; `mapp` passes records; `symbolp` passes `t`; open and optional records overlap (R1 C1, R2 H2/H3, R3 M3) | Predicate inclusion table; admissibility over every residual atom whose values may pass the predicate | 2.3, 2.4 rule 2 |
-| 1b | Recursive exactness; inexact types never admissible against `any` (R2 H4/H5) | Five-clause recursive definition; claim-carrying, parameterized, refined, row-variable and `dyn` types inexact | 2.3 |
-| 1c | `bool` in unions, options and record fields; no silent `nil` guard (R2 H3, R3 M3) | `xa-mpat-type-test` over raw types with the Pre-B `stbl`, strict `bool` everywhere, compile error instead of `nil` | 2.3, 2.5.3 |
-| 1d | Negative regressions | `t18a_type_vec_vs_struct_rej`, `t18a_type_map_vs_record_rej`, `t18b_dyn_vec_pattern_rej` and the exactness and `bool` cases | 12.1 |
-| 2a | `:opt` sub-patterns not tested; refutable `:opt` + default ordering (R1 C2, R2 M1) | `(:k :opt p)` tests `p` over the value or `nil`; defaulted fields take a binder or `_` only; two phases per arm | 2.1, 2.5.2 |
-| 2b | Multi-record arms, flattening, at-most-once probes and defaults (R1 C2, R3 L2) | Arm-wide flattening; all structural tests of all records before any default; no defaults inside `or` | 2.1, 2.5.2 |
-| 2c | Plain `+` in generated code (R2 M2) | `__xa_b_fx+` / `__xa_b_fx=` | 2.5.2 |
-| 2d | `route` example binds `t`; `t` / `nil` as binders (R2 L8) | Example uses `tmo`; puns and defaulted binders `t` / `nil` rejected | 2.1, 2.6 |
-| 3a | Pre-B `stbl` schema; `dyn` usable at step 7 (R1 C3, R3 H2) | Section 2.5.0 schema; Pass A emits metadata-only `dyn` struct records and `" ?dyn:<t>"` seeds; object safety moves to Pass A | 2.5.0, 4.2, 8 |
-| 3b | Default is an expression, pattern type is a type position, in every pre-expansion walker (R2 H6, R3 M6) | One stated rule and a walker table covering module flattening, alias expansion, `modscope`, the user-macro expander, `xa-ref-desugar`, `alien-fmt`, `alien-eval`, `alien-opt` (including the four binding forms) | 2.5.7, 10.1 |
-| 4a | `if-match` synthetic `_` arm trips reachability (R1 M4) | Arms carry a `synthetic-p` flag; synthetic arms are exempt | 2.4 rule 8, 2.5.1, 2.5.6 |
-| 4b | Typed binders in multi-binding `if-some` (R2 M3) | A typed binder appears, and is checked, at every placement | 2.5.6 |
-| 4c | Pass B inferencer ignores the markers; template substitution into marker types (R2 M4) | `xa-tr-rw-uniq`, `xa-tr-call-ty`, `xa-tr-rw-bnds`, `xa-tr-pat-env` read them; specialization substitutes quoted marker types | 2.5.1, 3.2 rule 13 |
-| 4d | Variant fields under `(? Sh)` / `(or Sh ...)` fall back to `any` (R2 M5) | Variant arms read fields from a gensym narrowed by `__xa_mty` | 2.4 rule 4, 2.5.4 |
-| 5a | B8 contradicts Section 4.3 (R1 H1, R2 H1, R3 M5) | B8 now states the inline vtable `#(tag self th1 ... thN)` | 0, 4.3 |
-| 5b | Diamond supertrait slot order (R1 H2.3, R3 L4) | Depth-first pre-order with first-visit de-duplication, with a worked diamond | 4.3 |
-| 6a | `:where` on parameterized impls across lowering and metadata (R1 C4, R3 M2) | `xa-tr-pimpl-tps`, `xa-tr-pimpl-hps`, `xa-trmp-lower-impl`, `xa-trmp-meta2-impl` (effect arguments stripped before `pats` / `comp`), `xa-trmp-iface-ivars`, Wave-T11 records seeded all-`!pure` | 3.2 rules 7, 9, 11; 9.1 |
-| 6b | Compound effect-clause normalization (R1 H3) | Normal form (substitute, flatten, drop `!pure`, de-duplicate, sort) before `xa-tr-eff-same-p` | 3.2 rule 6 |
-| 6c | `meta2` arities and linker validators (R1 M3, R3 M2) | `__xa_impl_meta2` new 7th element (index 6), `__xa_trait_meta2` 9th element; `xal-t15-trait2-members` / `-trait2-p` accept 8 or 9, `xal-t15-impl2-p` 6 or 7; `xal-xif-valid-meta-p` accepts `"t18"`; `xal-xif-hdr-tparam-p` accepts list effect arguments; `xal-xif-rec-head-p` accepts `&record` | 9.1 |
-| 7a | `pack-dyn` thunk references trip `!dyn` / `EFF_ESCAPE` (R3 H1, R2 H7) | `__xa_dynpack` arms in `xa-fncap-check-escfns` and `xa-fncap-mark-targs-clo-ok`; the pack pays no effect and needs no `!dyn`; `__xa_dynm` calls charge the method's effects and never count as pure indirect calls; regressions with an untyped `funcall` in the same module (Round 2 refines the `EFF_ESCAPE` rule, item R3 H1 in Section 16.2) | 4.5, 12.1 |
-| 7b | Variance-directed `pack-dyn` and constraint checks (R2 H8, R1 H2) | Covariant subset, contravariant superset, invariant equality, for packs and for rule 12 constraints; `t18b_dyn_pack_invariant_rej` | 3.2 rules 5, 12; 4.4 |
-| 7c | Associated-type equality at the pack (R2 M6) | Checked per bound associated type; `t18b_dyn_assoc_mismatch_rej` | 4.4, 12.1 |
-| 7d | Synthesized struct generates public `make-` / `-p` and collides across units (R1 H2, R3 L4) | Metadata-only `(__xa_struct_meta " dyn:<t>" ...)`, no `defun`s, never picked by `xa-xif-pick` | 4.3, 9.1 |
-| 7e | Thunk effect clause; `__xa_dynself` intercept; `xa-gtyp-mfld-spec` collision; `pack-dyn` reservation; Stage-0 effect arguments (R2 M7/L2, R3 L4) | Thunk clause `sigma_C(effs(m))`; `__xa_`-headed specs dispatched first and refused by `xa-gtyp-mfld-spec`; `pack-dyn` in every mirror; `s0_eval_impl_decl` skips effect arguments without counting them in `ntargets` / `ntys` | 2.2, 2.5.1, 4.5, 10.3 |
-| 8a | `(bor . base)` leaks into `UNIQ_EXPORT`, host-call and first-class rejection (R1 C5, R3 H3) | `xa-xao-pu-mask` and `xa-uq-any-nonnull-p` test `stringp` | 5.2 |
-| 8b | Binary XAO format and object slots (R3 H3, R2 L5) | `XAO8`: 22 sections, 100-byte header, new object slots 25 and 26, slots 18 to 24 untouched; `XAO7` still decodes | 9.2 |
-| 8c | `xal-scan-sigs` extern masks, scanner version, unconditional checked-map iteration, COMDAT borrow masks (R3 M1, R2 L6) | ` ?xb` masks and a `bor-bin` summary slot, `"xsg8-scan-v8"`, `xal-verify-borrow-links` iterates every caller's map, `xal-check-dup-syms` compares borrow masks | 9.2 |
-| 8d | `&` at parameter index 60 or above (R2 L7) | Checked in-unit, never published, consumed by cross-unit callers (sound) | 9.2 |
-| 8e | Link test (d) contradiction; `xa-bor-mask` naming (R2 L10, R3 M1) | Test (d) rewritten as an object-only extern; one name, `xa-bor-mask` | 9.2, 12.2 |
-| 8f | Callee escape completeness: capture before `'shared`, `and` / `or`, `return-val` / `values`, `__xa_setq` both sides, `ro-arg` accepting `ubor`, `&record`, impl bodies, `!` binder (R1 M1, R2 L5) | Rules 1 to 4 of Section 5.2 and the grammar notes | 5.1, 5.2 |
-| 9 | `-O2` join awareness details; 6.3 #3 example (R1 M2, R2 L1) | Join subexpressions returned in the check list, `has-reuse` only for an updating arm, `&` filtered in `xa-o2-mlin-init-flags`; example is a join of two literals | 5.3, 6.3 |
-| 10 | Heterogeneous-list slot 3 lost by rebuilders; `pos`; nested lists (R1 C6, R2 H9) | Complete rebuilder table with a source-scan self-test; slot 3 pushed with `pos`; `xa-gtyp-het-closed-p` treats obligated lists as open; `src/xa_comp_types_join.aln` in 11.3; `let`-bound, `append` and nested regressions | 7.2, 11.3, 12.1 |
-| 11 | Lean and `alien-verify` precision (R3 M4, R2 L10) | `aIsFix61` and the explicit `[-2^60, 2^60-1]` range; defaults evaluated in arm order with error propagation in Lean; Lean fails closed on `fn`, `slice`, `pid`, `future` tests; fixtures | 10.1, 12.2 |
-| 12a | 15 native tools (R2 L3) | Section 10 covers the MVC CLI (no change) | 10 |
-| 12b | `(: n i64)` rendering (R2 L4) | Range-checked renderings for every target | 10.2 |
-| 12c | Stage-0 test unwired; Phase 0 token list (R1 M5, R3 L1) | `make stage0-smoke` wired into `make check`; exact borrow tokens | 10.3, 11.5 |
-| 12d | Section 11.3 base, language-guide line, A2 vs 2.2 on `cons`, `xa-chk-user-type-name` delegation (R2 L9, R3 L3) | 11.3 uses the status-line base; the bullet is at line 952 on that base (unchanged since `5b491e922`); A2 and 2.2 agree on existing-head order; 4.3 and 5.1 note the existing delegation | 0, 2.2, 4.3, 5.1, 11.3, 14 |
+- **1a:**
+  - **Finding (reviewer ids):** Runtime-class inclusion: `vecp` passes structs, ADTs, `pvec`, `dyn`; `mapp` passes records; `symbolp` passes `t`; open and optional records overlap (R1 C1, R2 H2/H3, R3 M3)
+  - **Fix:** Predicate inclusion table; admissibility over every residual atom whose values may pass the predicate
+  - **Section:** 2.3, 2.4 rule 2
+- **1b:**
+  - **Finding (reviewer ids):** Recursive exactness; inexact types never admissible against `any` (R2 H4/H5)
+  - **Fix:** Five-clause recursive definition; claim-carrying, parameterized, refined, row-variable and `dyn` types inexact
+  - **Section:** 2.3
+- **1c:**
+  - **Finding (reviewer ids):** `bool` in unions, options and record fields; no silent `nil` guard (R2 H3, R3 M3)
+  - **Fix:** `xa-mpat-type-test` over raw types with the Pre-B `stbl`, strict `bool` everywhere, compile error instead of `nil`
+  - **Section:** 2.3, 2.5.3
+- **1d:**
+  - **Finding (reviewer ids):** Negative regressions
+  - **Fix:** `t18a_type_vec_vs_struct_rej`, `t18a_type_map_vs_record_rej`, `t18b_dyn_vec_pattern_rej` and the exactness and `bool` cases
+  - **Section:** 12.1
+- **2a:**
+  - **Finding (reviewer ids):** `:opt` sub-patterns not tested; refutable `:opt` + default ordering (R1 C2, R2 M1)
+  - **Fix:** `(:k :opt p)` tests `p` over the value or `nil`; defaulted fields take a binder or `_` only; two phases per arm
+  - **Section:** 2.1, 2.5.2
+- **2b:**
+  - **Finding (reviewer ids):** Multi-record arms, flattening, at-most-once probes and defaults (R1 C2, R3 L2)
+  - **Fix:** Arm-wide flattening; all structural tests of all records before any default; no defaults inside `or`
+  - **Section:** 2.1, 2.5.2
+- **2c:**
+  - **Finding (reviewer ids):** Plain `+` in generated code (R2 M2)
+  - **Fix:** `__xa_b_fx+` / `__xa_b_fx=`
+  - **Section:** 2.5.2
+- **2d:**
+  - **Finding (reviewer ids):** `route` example binds `t`; `t` / `nil` as binders (R2 L8)
+  - **Fix:** Example uses `tmo`; puns and defaulted binders `t` / `nil` rejected
+  - **Section:** 2.1, 2.6
+- **3a:**
+  - **Finding (reviewer ids):** Pre-B `stbl` schema; `dyn` usable at step 7 (R1 C3, R3 H2)
+  - **Fix:** Section 2.5.0 schema; Pass A emits metadata-only `dyn` struct records and `" ?dyn:<t>"` seeds; object safety moves to Pass A
+  - **Section:** 2.5.0, 4.2, 8
+- **3b:**
+  - **Finding (reviewer ids):** Default is an expression, pattern type is a type position, in every pre-expansion walker (R2 H6, R3 M6)
+  - **Fix:** One stated rule and a walker table covering module flattening, alias expansion, `modscope`, the user-macro expander, `xa-ref-desugar`, `alien-fmt`, `alien-eval`, `alien-opt` (including the four binding forms)
+  - **Section:** 2.5.7, 10.1
+- **4a:**
+  - **Finding (reviewer ids):** `if-match` synthetic `_` arm trips reachability (R1 M4)
+  - **Fix:** Arms carry a `synthetic-p` flag; synthetic arms are exempt
+  - **Section:** 2.4 rule 8, 2.5.1, 2.5.6
+- **4b:**
+  - **Finding (reviewer ids):** Typed binders in multi-binding `if-some` (R2 M3)
+  - **Fix:** A typed binder appears, and is checked, at every placement
+  - **Section:** 2.5.6
+- **4c:**
+  - **Finding (reviewer ids):** Pass B inferencer ignores the markers; template substitution into marker types (R2 M4)
+  - **Fix:** `xa-tr-rw-uniq`, `xa-tr-call-ty`, `xa-tr-rw-bnds`, `xa-tr-pat-env` read them; specialization substitutes quoted marker types
+  - **Section:** 2.5.1, 3.2 rule 13
+- **4d:**
+  - **Finding (reviewer ids):** Variant fields under `(? Sh)` / `(or Sh ...)` fall back to `any` (R2 M5)
+  - **Fix:** Variant arms read fields from a gensym narrowed by `__xa_mty`
+  - **Section:** 2.4 rule 4, 2.5.4
+- **5a:**
+  - **Finding (reviewer ids):** B8 contradicts Section 4.3 (R1 H1, R2 H1, R3 M5)
+  - **Fix:** B8 now states the inline vtable `#(tag self th1 ... thN)`
+  - **Section:** 0, 4.3
+- **5b:**
+  - **Finding (reviewer ids):** Diamond supertrait slot order (R1 H2.3, R3 L4)
+  - **Fix:** Depth-first pre-order with first-visit de-duplication, with a worked diamond
+  - **Section:** 4.3
+- **6a:**
+  - **Finding (reviewer ids):** `:where` on parameterized impls across lowering and metadata (R1 C4, R3 M2)
+  - **Fix:** `xa-tr-pimpl-tps`, `xa-tr-pimpl-hps`, `xa-trmp-lower-impl`, `xa-trmp-meta2-impl` (effect arguments stripped before `pats` / `comp`), `xa-trmp-iface-ivars`, Wave-T11 records seeded all-`!pure`
+  - **Section:** 3.2 rules 7, 9, 11; 9.1
+- **6b:**
+  - **Finding (reviewer ids):** Compound effect-clause normalization (R1 H3)
+  - **Fix:** Normal form (substitute, flatten, drop `!pure`, de-duplicate, sort) before `xa-tr-eff-same-p`
+  - **Section:** 3.2 rule 6
+- **6c:**
+  - **Finding (reviewer ids):** `meta2` arities and linker validators (R1 M3, R3 M2)
+  - **Fix:** `__xa_impl_meta2` new 7th element (index 6), `__xa_trait_meta2` 9th element; `xal-t15-trait2-members` / `-trait2-p` accept 8 or 9, `xal-t15-impl2-p` 6 or 7; `xal-xif-valid-meta-p` accepts `"t18"`; `xal-xif-hdr-tparam-p` accepts list effect arguments; `xal-xif-rec-head-p` accepts `&record`
+  - **Section:** 9.1
+- **7a:**
+  - **Finding (reviewer ids):** `pack-dyn` thunk references trip `!dyn` / `EFF_ESCAPE` (R3 H1, R2 H7)
+  - **Fix:** `__xa_dynpack` arms in `xa-fncap-check-escfns` and `xa-fncap-mark-targs-clo-ok`; the pack pays no effect and needs no `!dyn`; `__xa_dynm` calls charge the method's effects and never count as pure indirect calls; regressions with an untyped `funcall` in the same module (Round 2 refines the `EFF_ESCAPE` rule, item R3 H1 in Section 16.2)
+  - **Section:** 4.5, 12.1
+- **7b:**
+  - **Finding (reviewer ids):** Variance-directed `pack-dyn` and constraint checks (R2 H8, R1 H2)
+  - **Fix:** Covariant subset, contravariant superset, invariant equality, for packs and for rule 12 constraints; `t18b_dyn_pack_invariant_rej`
+  - **Section:** 3.2 rules 5, 12; 4.4
+- **7c:**
+  - **Finding (reviewer ids):** Associated-type equality at the pack (R2 M6)
+  - **Fix:** Checked per bound associated type; `t18b_dyn_assoc_mismatch_rej`
+  - **Section:** 4.4, 12.1
+- **7d:**
+  - **Finding (reviewer ids):** Synthesized struct generates public `make-` / `-p` and collides across units (R1 H2, R3 L4)
+  - **Fix:** Metadata-only `(__xa_struct_meta " dyn:<t>" ...)`, no `defun`s, never picked by `xa-xif-pick`
+  - **Section:** 4.3, 9.1
+- **7e:**
+  - **Finding (reviewer ids):** Thunk effect clause; `__xa_dynself` intercept; `xa-gtyp-mfld-spec` collision; `pack-dyn` reservation; Stage-0 effect arguments (R2 M7/L2, R3 L4)
+  - **Fix:** Thunk clause `sigma_C(effs(m))`; `__xa_`-headed specs dispatched first and refused by `xa-gtyp-mfld-spec`; `pack-dyn` in every mirror; `s0_eval_impl_decl` skips effect arguments without counting them in `ntargets` / `ntys`
+  - **Section:** 2.2, 2.5.1, 4.5, 10.3
+- **8a:**
+  - **Finding (reviewer ids):** `(bor . base)` leaks into `UNIQ_EXPORT`, host-call and first-class rejection (R1 C5, R3 H3)
+  - **Fix:** `xa-xao-pu-mask` and `xa-uq-any-nonnull-p` test `stringp`
+  - **Section:** 5.2
+- **8b:**
+  - **Finding (reviewer ids):** Binary XAO format and object slots (R3 H3, R2 L5)
+  - **Fix:** `XAO8`: 22 sections, 100-byte header, new object slots 25 and 26, slots 18 to 24 untouched; `XAO7` still decodes
+  - **Section:** 9.2
+- **8c:**
+  - **Finding (reviewer ids):** `xal-scan-sigs` extern masks, scanner version, unconditional checked-map iteration, COMDAT borrow masks (R3 M1, R2 L6)
+  - **Fix:** ` ?xb` masks and a `bor-bin` summary slot, `"xsg8-scan-v8"`, `xal-verify-borrow-links` iterates every caller's map, `xal-check-dup-syms` compares borrow masks
+  - **Section:** 9.2
+- **8d:**
+  - **Finding (reviewer ids):** `&` at parameter index 60 or above (R2 L7)
+  - **Fix:** Checked in-unit, never published, consumed by cross-unit callers (sound)
+  - **Section:** 9.2
+- **8e:**
+  - **Finding (reviewer ids):** Link test (d) contradiction; `xa-bor-mask` naming (R2 L10, R3 M1)
+  - **Fix:** Test (d) rewritten as an object-only extern; one name, `xa-bor-mask`
+  - **Section:** 9.2, 12.2
+- **8f:**
+  - **Finding (reviewer ids):** Callee escape completeness: capture before `'shared`, `and` / `or`, `return-val` / `values`, `__xa_setq` both sides, `ro-arg` accepting `ubor`, `&record`, impl bodies, `!` binder (R1 M1, R2 L5)
+  - **Fix:** Rules 1 to 4 of Section 5.2 and the grammar notes
+  - **Section:** 5.1, 5.2
+- **9:**
+  - **Finding (reviewer ids):** `-O2` join awareness details; 6.3 #3 example (R1 M2, R2 L1)
+  - **Fix:** Join subexpressions returned in the check list, `has-reuse` only for an updating arm, `&` filtered in `xa-o2-mlin-init-flags`; example is a join of two literals
+  - **Section:** 5.3, 6.3
+- **10:**
+  - **Finding (reviewer ids):** Heterogeneous-list slot 3 lost by rebuilders; `pos`; nested lists (R1 C6, R2 H9)
+  - **Fix:** Complete rebuilder table with a source-scan self-test; slot 3 pushed with `pos`; `xa-gtyp-het-closed-p` treats obligated lists as open; `src/xa_comp_types_join.aln` in 11.3; `let`-bound, `append` and nested regressions
+  - **Section:** 7.2, 11.3, 12.1
+- **11:**
+  - **Finding (reviewer ids):** Lean and `alien-verify` precision (R3 M4, R2 L10)
+  - **Fix:** `aIsFix61` and the explicit `[-2^60, 2^60-1]` range; defaults evaluated in arm order with error propagation in Lean; Lean fails closed on `fn`, `slice`, `pid`, `future` tests; fixtures
+  - **Section:** 10.1, 12.2
+- **12a:**
+  - **Finding (reviewer ids):** 15 native tools (R2 L3)
+  - **Fix:** Section 10 covers the MVC CLI (no change)
+  - **Section:** 10
+- **12b:**
+  - **Finding (reviewer ids):** `(: n i64)` rendering (R2 L4)
+  - **Fix:** Range-checked renderings for every target
+  - **Section:** 10.2
+- **12c:**
+  - **Finding (reviewer ids):** Stage-0 test unwired; Phase 0 token list (R1 M5, R3 L1)
+  - **Fix:** `make stage0-smoke` wired into `make check`; exact borrow tokens
+  - **Section:** 10.3, 11.5
+- **12d:**
+  - **Finding (reviewer ids):** Section 11.3 base, language-guide line, A2 vs 2.2 on `cons`, `xa-chk-user-type-name` delegation (R2 L9, R3 L3)
+  - **Fix:** 11.3 uses the status-line base; the bullet is at line 952 on that base (unchanged since `5b491e922`); A2 and 2.2 agree on existing-head order; 4.3 and 5.1 note the existing delegation
+  - **Section:** 0, 2.2, 4.3, 5.1, 11.3, 14
 
 ### 16.2 Round 2
 
-| # | Finding | Fix | Section |
-|---|---|---|---|
-| R1 H1 | `__xa_impl_meta2` slot 4 must stay type variables; effect parameters and constraints need their own encoding and validator | Slot 4 unchanged; slot 6 is `(:eff ("!e" ...) (E1 ... Ek) ((<trait> <arg> ... <E> ...) ...))`, validated by `xa-trmp-valid-impl2-p` and `xal-t15-impl2-p` / `xal-t18-impl-eff-p`, including the determination rule | 3.2 rule 9, 9.1 |
-| R3 H1 | Packing effectful thunks must still set `EFF_ESCAPE` | ` ?xe ` / `EFF_ESCAPE 1` set whenever a packed thunk has a non-empty effect mask, clear for all-pure packs; no `!dyn` at the pack; `t18b_dyn_pack_effectful_nodyn_ok` asserts the flag; `t18b_dyn_any_funcall_rej` in one and two units | 4.5, 12.1 |
-| R2 N1 | Record patterns over scrutinees with `(map K V)` or `any` members | `MAP` and `ANY` atoms are matchable by record patterns and contribute `V`, `(? V)` or `any` to field binders, joined with claims kept; `__xa_mfld` and Pass B follow; `t18a_rec_pattern_map_member_rej` | 2.4 rules 4 to 6, 2.5.1 |
-| R1 M1 | `__xa_dynpack` must type-check the receiver | Marker carries `C`; `xa-trdyn-eval-pack` evaluates the receiver with `xa-gtyp-eval` against `C`, bypassing only the struct-literal path and the thunk slots; `xa-trdyn-eval-dynm` / `-dynself` check `d` directly, bypassing only the opacity check | 2.5.1, 4.5 |
-| R1 M2 | Reviewer codenames and session ids in a public document | Neutral labels R1, R2, R3 throughout | 16 |
-| R3 L1 | Extern borrow channel from linker to compiler | `bmap` through `xal-merge-all-sigs-loop`, `xal-collect-externs-bin`, `xal-ext-sig-val` (`(arity umask cmask . bmask)`), read by `xa-xao-seed-externs` into ` ?xb` | 9.2, 11.4 |
-| R2 L5 | `XAO7` / `XAO8` compatibility | `XAO8` only when a borrow section is non-empty; byte-identical `XAO7` otherwise | 9.2 |
-| R2 L2 | Sibling borrow check for user calls | `chk-borrows` frame in `xa-uq-eval-fn-args` | 5.2 rule 7, 11.3 |
-| R2 L1 | `aIsFix61` already exists | Reused (`xal-emit-prelude-fix61`, `AVal -> AVal`); no new prelude declaration | 10.1, 11.4 |
-| R2 L4, R2 L6 | Nested-record short-circuiting; `(: v vec)` through `any` | Phase 1 is one left-to-right `and` chain; opacity through `any` stated, covered by the `EFF_ESCAPE` rule | 2.4 rule 3, 2.5.2 |
-| R3 L4, R3 L5, R3 L6 | Imported alias targets naming `dyn`; `xa-xif-pick` filter; `alien-verify` class-test fail-closed set | Pass A scans seeded alias targets; `xa-xif-pick` listed in 11.3; `alien-verify` fails closed on `fn`, `slice`, `pid`, `future` tests | 2.5.0, 10.1, 11.3 |
-| other | Section 8 step 2; `xao-taint-push-match-clauses`, `xao-opt-pattern-clause` | Step 2 updated; both added to the walker table | 2.5.7, 8 |
+- **R1 H1:**
+  - **Finding:** `__xa_impl_meta2` slot 4 must stay type variables; effect parameters and constraints need their own encoding and validator
+  - **Fix:** Slot 4 unchanged; slot 6 is `(:eff ("!e" ...) (E1 ... Ek) ((<trait> <arg> ... <E> ...) ...))`, validated by `xa-trmp-valid-impl2-p` and `xal-t15-impl2-p` / `xal-t18-impl-eff-p`, including the determination rule
+  - **Section:** 3.2 rule 9, 9.1
+- **R3 H1:**
+  - **Finding:** Packing effectful thunks must still set `EFF_ESCAPE`
+  - **Fix:** ` ?xe ` / `EFF_ESCAPE 1` set whenever a packed thunk has a non-empty effect mask, clear for all-pure packs; no `!dyn` at the pack; `t18b_dyn_pack_effectful_nodyn_ok` asserts the flag; `t18b_dyn_any_funcall_rej` in one and two units
+  - **Section:** 4.5, 12.1
+- **R2 N1:**
+  - **Finding:** Record patterns over scrutinees with `(map K V)` or `any` members
+  - **Fix:** `MAP` and `ANY` atoms are matchable by record patterns and contribute `V`, `(? V)` or `any` to field binders, joined with claims kept; `__xa_mfld` and Pass B follow; `t18a_rec_pattern_map_member_rej`
+  - **Section:** 2.4 rules 4 to 6, 2.5.1
+- **R1 M1:**
+  - **Finding:** `__xa_dynpack` must type-check the receiver
+  - **Fix:** Marker carries `C`; `xa-trdyn-eval-pack` evaluates the receiver with `xa-gtyp-eval` against `C`, bypassing only the struct-literal path and the thunk slots; `xa-trdyn-eval-dynm` / `-dynself` check `d` directly, bypassing only the opacity check
+  - **Section:** 2.5.1, 4.5
+- **R1 M2:**
+  - **Finding:** Reviewer codenames and session ids in a public document
+  - **Fix:** Neutral labels R1, R2, R3 throughout
+  - **Section:** 16
+- **R3 L1:**
+  - **Finding:** Extern borrow channel from linker to compiler
+  - **Fix:** `bmap` through `xal-merge-all-sigs-loop`, `xal-collect-externs-bin`, `xal-ext-sig-val` (`(arity umask cmask . bmask)`), read by `xa-xao-seed-externs` into ` ?xb`
+  - **Section:** 9.2, 11.4
+- **R2 L5:**
+  - **Finding:** `XAO7` / `XAO8` compatibility
+  - **Fix:** `XAO8` only when a borrow section is non-empty; byte-identical `XAO7` otherwise
+  - **Section:** 9.2
+- **R2 L2:**
+  - **Finding:** Sibling borrow check for user calls
+  - **Fix:** `chk-borrows` frame in `xa-uq-eval-fn-args`
+  - **Section:** 5.2 rule 7, 11.3
+- **R2 L1:**
+  - **Finding:** `aIsFix61` already exists
+  - **Fix:** Reused (`xal-emit-prelude-fix61`, `AVal -> AVal`); no new prelude declaration
+  - **Section:** 10.1, 11.4
+- **R2 L4, R2 L6:**
+  - **Finding:** Nested-record short-circuiting; `(: v vec)` through `any`
+  - **Fix:** Phase 1 is one left-to-right `and` chain; opacity through `any` stated, covered by the `EFF_ESCAPE` rule
+  - **Section:** 2.4 rule 3, 2.5.2
+- **R3 L4, R3 L5, R3 L6:**
+  - **Finding:** Imported alias targets naming `dyn`; `xa-xif-pick` filter; `alien-verify` class-test fail-closed set
+  - **Fix:** Pass A scans seeded alias targets; `xa-xif-pick` listed in 11.3; `alien-verify` fails closed on `fn`, `slice`, `pid`, `future` tests
+  - **Section:** 2.5.0, 10.1, 11.3
+- **other:**
+  - **Finding:** Section 8 step 2; `xao-taint-push-match-clauses`, `xao-opt-pattern-clause`
+  - **Fix:** Step 2 updated; both added to the walker table
+  - **Section:** 2.5.7, 8

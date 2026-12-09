@@ -1,0 +1,318 @@
+;;; Pure tests for lib/db_mobile/admit.aln (admission control, single-ledger storage reserve, log rotation,
+;;; active vs abandoned checkpoint in-flight tracking, heap budget, rebuild-migration fit checks, staging/publish/flush
+;;; transitions, and normal-mode loss window). Pure (--caps none --strict-types).
+;;; Prints 0 when every group passes, else 1-based failing group index.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.admit :as ad)
+
+;; Fail-closed assertion helper.
+(def- chk ((_name str) (ok bool)) -> bool ok)
+
+;; Extract AdmitErr code (0 when Ok).
+(def- (err-code a) ((r (res/Result a ad/AdmitErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (ad/admit-err-code e))))
+
+;; Unwrap StorageLedger Ok or fall back.
+(def- ok-sl ((r (res/Result ad/StorageLedger ad/AdmitErr)) (dflt ad/StorageLedger)) -> ad/StorageLedger
+  (match r ((res/Ok s) s) ((res/Err _) dflt)))
+
+;; Unwrap StageState Ok or fall back.
+(def- ok-st ((r (res/Result ad/StageState ad/AdmitErr)) (dflt ad/StageState)) -> ad/StageState
+  (match r ((res/Ok s) s) ((res/Err _) dflt)))
+
+;; Unwrap NormalDecision Ok or fall back.
+(def- ok-nd ((r (res/Result ad/NormalDecision ad/AdmitErr)) (dflt ad/NormalDecision)) -> ad/NormalDecision
+  (match r ((res/Ok d) d) ((res/Err _) dflt)))
+
+;; Group 1: independent error code table pinning all 5 AdmitErr codes and constant messages.
+(def- g-errors () -> bool
+  (and (chk "code 1" (and (fx= (ad/admit-err-code (ad/AdmitPersistBacklog)) 1)
+                          (equal (ad/admit-err-msg (ad/AdmitPersistBacklog)) "adma: persist-backlog")))
+       (chk "code 2" (and (fx= (ad/admit-err-code (ad/AdmitMaintenanceRequired)) 2)
+                          (equal (ad/admit-err-msg (ad/AdmitMaintenanceRequired)) "adma: maintenance-required")))
+       (chk "code 3" (and (fx= (ad/admit-err-code (ad/AdmitStorageFull)) 3)
+                          (equal (ad/admit-err-msg (ad/AdmitStorageFull)) "adma: storage-full")))
+       (chk "code 4" (and (fx= (ad/admit-err-code (ad/AdmitCapacityExceeded)) 4)
+                          (equal (ad/admit-err-msg (ad/AdmitCapacityExceeded)) "adma: capacity-exceeded")))
+       (chk "code 5" (and (fx= (ad/admit-err-code (ad/AdmitBadInput)) 5)
+                          (fx> (len (ad/admit-err-msg (ad/AdmitBadInput))) 5)))))
+
+;; Group 2: storage reserve, staged deduction, zero double-count, deficit accounting, ordered reclamation sequences,
+;; replaceable-seg & partial-byte isolation, and exact avail1/avail2 boundaries.
+(def- g-storage-ledger () -> bool
+  (let* ((sl0 (ad/storage-ledger-empty 1000000))
+         (rot (ad/ADMIT-ROTATION-OVERHEAD))
+         ;; (a) Shrinking delete above durable frontier + staged-unappended deduction & release:
+         (sl-del (ok-sl (ad/ledger-stage-frame sl0 50000 200000) sl0))
+         (sl-app (ok-sl (ad/ledger-frame-appended sl-del 50000) sl0))
+         (sl-grow (ok-sl (ad/ledger-stage-frame sl-app 10000 1200000) sl0))
+         (sl-dur (ok-sl (ad/ledger-advance-durable-frontier sl-del 200000) sl0))
+         ;; (b) Dispatched checkpoint chunk moves from reserve to ckpt-in-flight with zero double-count:
+         (sl-ck0 (ok-sl (ad/admit-start-ckpt sl0 2000000 500000 10) sl0))
+         (sl-ck1 (ok-sl (ad/ledger-dispatch-ckpt-step sl-ck0 200000) sl0))
+         (slack0 (match (ad/admit-frame-storage sl-ck0 2000000 10000 1000000) ((res/Ok x) x) ((res/Err _) -1)))
+         (slack1 (match (ad/admit-frame-storage sl-ck1 2000000 10000 1000000) ((res/Ok x) x) ((res/Err _) -1)))
+         (sl-ck2 (ok-sl (ad/ledger-ckpt-step-done sl-ck1 200000) sl0))
+         (slack2 (match (ad/admit-frame-storage sl-ck2 1800000 10000 1000000) ((res/Ok x) x) ((res/Err _) -1)))
+         ;; (c) Deficits on inactive ledgers:
+         ;;   - obs (200k) < deficit (300k) with huge logs -> storage-full:
+         (sl-def-lt (ad/make-storageledger 500000 0 0 0 nil 0 0 100000 36 4 1 200000 nil 5000000 0))
+         ;;   - obs (350k) > deficit (300k) -> avail1 = 50k < max-rec (100k) -> storage-full (deficit subtracted!):
+         (sl-def-sub (ad/make-storageledger 500000 0 0 0 nil 0 0 100000 36 4 1 350000 nil 5000000 0))
+         ;; (d) Known obsolete bytes alone vs has-more-obsolete:
+         (sl-obs (ad/make-storageledger 0 0 0 0 nil 0 0 1000000 36 1 1 200000 nil 0 0))
+         (sl-more (ad/make-storageledger 0 0 0 0 nil 0 0 1000000 36 1 1 0 t 0 0))
+         (sl-none (ad/make-storageledger 0 0 0 0 nil 0 0 1000000 36 1 1 0 nil 0 0))
+         ;; (e) Inactive fresh checkpoint: net-negative (-> storage-full) & exact avail1 == max-rec boundary:
+         (sl-netneg (ad/make-storageledger 0 0 0 0 nil 0 0 1000000 36 8 1 0 nil 500000 0))
+         (sl-seq (ad/make-storageledger 0 0 0 0 nil 0 0 1100000 36 8 1 200000 nil 2500000 0))
+         ;; (f) Active checkpoint continuable at exact avail1 == ckpt-unwritten (500k), requiring replaceable-seg-bytes
+         ;;     (logs 400k < shortfall 679,632; logs+repl 700k >= 679,632; fresh ckpt 600k > avail 500k):
+         (sl-act-ok (ad/make-storageledger 0 0 0 0 t 500000 0 600000 36 4 2 0 nil 400000 300000))
+         ;; (g) Active checkpoint uncontinuable, requiring ckpt-written-partial (unwritten 500k < shortfall 779,632;
+         ;;     unwritten 500k + partial 300k = 800k >= 779,632):
+         (sl-act-ab (ad/make-storageledger 0 0 0 0 t 500000 300000 600000 36 4 2 0 nil 0 0))
+         ;; (h) Deficit + active checkpoint abandonment (staged 1M, free 100k -> deficit 900k; obs=0; partial 2M):
+         (sl-def-ab (ad/make-storageledger 1000000 0 0 0 t 600000 2000000 400000 36 4 1 0 nil 0 0))
+         (sl-def-ab1 (ok-sl (ad/ledger-abandon-ckpt sl-def-ab) sl0))
+         (sl-def-ab2 (ok-sl (ad/ledger-delete-obsolete sl-def-ab1 2000000 nil) sl0))
+         ;; (i) Abandon -> delete partial -> fresh checkpoint (avail 100k, partial 1M -> avail2=1.1M == max-rec 1.1M):
+         (sl-ab-ck (ad/make-storageledger 0 0 0 0 t 1000000 1000000 1100000 36 8 1 0 nil 4000000 0))
+         (sl-ab-no (ad/make-storageledger 0 0 0 0 t 1000000 999999 1100000 36 8 1 0 nil 4000000 0))
+         ;; (j) Continuable active checkpoint with insufficient obs0 + gross-drop MUST NOT fall through to abandon:
+         (sl-cont-no (ad/make-storageledger 0 0 0 0 t 500000 0 600000 36 4 2 0 nil 0 0))
+         ;; (k) Active attempt with deficit where avail1 = avail + obs0 - deficit < ckpt-unwritten <= avail + obs0:
+         (sl-act-def (ad/make-storageledger 300000 0 0 0 t 500000 0 600000 36 4 2 550000 nil 2000000 0))
+         ;; (l) Abandoned in-flight bytes: deducted in committed-bytes AND credited in obs0:
+         (sl-abif (ad/make-storageledger 0 0 0 200000 nil 0 0 100000 36 4 1 0 nil 0 0))
+         ;; (m) Active ckpt-in-flight credited in obs-ab upon abandonment (unwritten 500k + ckpt-if 300k >= 779,632):
+         (sl-ckif-ab (ad/make-storageledger 0 0 300000 0 t 500000 0 600000 36 4 2 0 nil 0 0)))
+    (and (chk "staged-unappended deducts from available-space and ledger-frame-appended releases it"
+              (let ((exact (fx+ 50000 (fx+ 10000 (fx+ 1000000 rot)))))
+                (and (fx= (ad/storageledger-staged-unappended sl-del) 50000)
+                     (fx= (ad/storageledger-active-log-bytes sl-del) 50036)
+                     (fx= (ad/storageledger-staged-unappended sl-app) 0)
+                     (fx= (err-code (ad/admit-frame-storage sl-del exact 10000 1000000)) 0)
+                     (fx= (err-code (ad/admit-frame-storage sl-del (fx- exact 1) 10000 1000000)) 3)
+                     (fx= (err-code (ad/admit-frame-storage sl-app (fx- exact 50000) 10000 1000000)) 0)
+                     (fx= (ad/storageledger-max-recoverable-ckpt sl-grow) 1200000))))
+         (chk "shrinking delete above frontier keeps full durable reserve until frontier advances"
+              (and (fx= (ad/storage-reserve sl-del 200000) (fx+ 1000000 rot))
+                   (fx= (ad/storage-reserve sl-dur 200000) (fx+ 200000 rot))))
+         (chk "dispatched checkpoint chunk moves from reserve to ckpt-in-flight with zero double-count"
+              (and (fx>= slack0 0) (fx= slack0 slack1) (fx= slack1 slack2)
+                   (fx= (ad/storageledger-ckpt-in-flight sl-ck1) 200000)
+                   (fx= (ad/storageledger-ckpt-written-partial sl-ck2) 200000)))
+         (chk "inactive deficit: obs < deficit and avail1 = avail + obs - deficit < max-rec both yield storage-full"
+              (and (fx= (ad/storage-deficit sl-def-lt 200000) 300000)
+                   (fx= (err-code (ad/admit-frame-storage sl-def-lt 200000 10000 100000)) 3)
+                   (fx= (err-code (ad/admit-frame-storage sl-def-sub 200000 10000 100000)) 3)))
+         (chk "known obsolete bytes alone close shortfall at exact threshold"
+              (let ((need (fx+ 10000 (fx+ 1000000 rot))))
+                (and (fx= (err-code (ad/admit-frame-storage sl-obs (fx- need 200000) 10000 1000000)) 2)
+                     (fx= (err-code (ad/admit-frame-storage sl-obs (fx- need 200001) 10000 1000000)) 3))))
+         (chk "obsolete files beyond inspect batch yield maintenance-required instead of storage-full"
+              (and (fx= (err-code (ad/admit-frame-storage sl-more 500000 10000 1000000)) 2)
+                   (fx= (err-code (ad/admit-frame-storage sl-none 500000 10000 1000000)) 3)))
+         (chk "inactive fresh ckpt: net-negative -> 3; exact avail1 == max-rec -> 2; avail1 < max-rec -> 3"
+              (and (fx= (err-code (ad/admit-frame-storage sl-netneg 1050000 10000 1000000)) 3)
+                   (fx= (err-code (ad/admit-frame-storage sl-seq 900000 10000 1100000)) 2)
+                   (fx= (err-code (ad/admit-frame-storage sl-seq 899999 10000 1100000)) 3)))
+         (chk "active ckpt continuation at exact avail1 == ckpt-unwritten requiring replaceable-seg-bytes"
+              (and (fx= (err-code (ad/admit-frame-storage sl-act-ok 500000 10000 600000)) 2)
+                   (fx= (err-code (ad/admit-frame-storage sl-act-ok 499999 10000 600000)) 3)))
+         (chk "active ckpt abandonment requiring ckpt-written-partial"
+              (and (fx= (err-code (ad/admit-frame-storage sl-act-ab 400000 10000 600000)) 2)
+                   (fx= (err-code (ad/admit-frame-storage sl-act-ab 379631 10000 600000)) 3)))
+         (chk "deficit + active ckpt abandonment yields maintenance-required and succeeds after abandon + delete"
+              (and (fx= (err-code (ad/admit-frame-storage sl-def-ab 100000 10000 400000)) 2)
+                   (fx= (err-code (ad/admit-frame-storage sl-def-ab2 2100000 10000 400000)) 0)))
+         (chk "abandon -> delete partial -> fresh ckpt succeeds at exact avail2 == max-rec and fails 1 byte short"
+              (and (fx= (err-code (ad/admit-frame-storage sl-ab-ck 100000 10000 1100000)) 2)
+                   (fx= (err-code (ad/admit-frame-storage sl-ab-no 100000 10000 1100000)) 3)))
+         (chk "continuable active ckpt with insufficient drop does not fall through to abandon; deficit subtracts"
+              (and (fx= (err-code (ad/admit-frame-storage sl-cont-no 680000 10000 600000)) 3)
+                   (fx= (err-code (ad/admit-frame-storage sl-act-def 200000 10000 600000)) 3)))
+         (chk "abandoned-in-flight deducted in committed-bytes & credited in obs0; ckpt-in-flight credited in obs-ab"
+              (and (fx= (err-code (ad/admit-frame-storage sl-abif 379632 10000 100000)) 0)
+                   (fx= (err-code (ad/admit-frame-storage sl-abif 379631 10000 100000)) 2)
+                   (fx= (err-code (ad/admit-start-ckpt sl-abif 299999 100000 1)) 3)
+                   (fx= (err-code (ad/admit-frame-storage sl-ckif-ab 700000 10000 600000)) 2))))))
+
+;; Group 3: log rotation with staged frames, operating caps, active vs abandoned in-flight tracking, and ckpt cycle.
+(def- g-ckpt-rotate () -> bool
+  (let* ((sl0 (ad/storage-ledger-empty 500000))
+         ;; Rotation with 1 MiB staged behind fence from 11 -> 12 logs keeps staged bytes in active-log-bytes:
+         (sl-11 (ad/make-storageledger 0 0 0 0 nil 0 0 500000 8388608 11 1 0 nil 0 0))
+         (sl-11s (ok-sl (ad/ledger-stage-frame sl-11 1048576 500000) sl0))
+         (sl-rot (ok-sl (ad/ledger-rotate sl-11s 36 8388608) sl0))
+         (sl-rot-app (ok-sl (ad/ledger-frame-appended sl-rot 1048576) sl0))
+         (sl-12 (ad/make-storageledger 0 0 0 0 nil 0 0 500000 16777215 12 1 0 nil 0 0))
+         (sl-13 (ad/make-storageledger 0 0 0 0 nil 0 0 500000 36 13 1 0 nil 0 0))
+         (s1 (ok-sl (ad/admit-start-ckpt sl0 600000 500000 448) sl0))
+         (s2 (ok-sl (ad/ledger-dispatch-ckpt-step s1 300000) sl0))
+         (s3 (ok-sl (ad/ledger-ckpt-step-done s2 300000) sl0))
+         (s4 (ok-sl (ad/ledger-dispatch-ckpt-step s3 200000) sl0))
+         (s5 (ok-sl (ad/ledger-ckpt-step-done s4 200000) sl0))
+         (s6 (ok-sl (ad/ledger-complete-ckpt s5 12 448 400000 100000 250000) sl0))
+         (s7 (ok-sl (ad/ledger-delete-obsolete s6 400000 nil) sl0))
+         ;; Abandon while 200k is in-flight & 300k partial -> start NEW ckpt -> settle OLD 200k into obsolete:
+         (ab0 (ok-sl (ad/ledger-abandon-ckpt s4) sl0))
+         (ab-new (ok-sl (ad/admit-start-ckpt ab0 1000000 100000 2) sl0))
+         (ab-lat (ok-sl (ad/ledger-abandoned-step-done ab-new 200000) sl0)))
+    (and (chk "ledger-rotate preserves staged-unappended in new active-log-bytes and enforces 16 MiB cap"
+              (and (ad/needs-rotation-p sl-11) (not (ad/needs-rotation-p sl0)) (not (ad/needs-rotation-p sl-12))
+                   (fx= (ad/storageledger-active-log-bytes sl-rot) 1048612)
+                   (fx= (ad/storageledger-listed-logs sl-rot) 12)
+                   (fx= (ad/storageledger-reclaimable-log-bytes sl-rot) 8388608)
+                   ;; After 1 MiB appends + 15 MiB - 36 B more, exact 16 MiB fits and +1 B refuses:
+                   (let ((near16 (ad/make-storageledger 0 0 0 0 nil 0 0 500000 15728640 12 1 0 nil 0 0)))
+                     (and (fx= (ad/storageledger-active-log-bytes sl-rot-app) 1048612)
+                          (fx= (err-code (ad/admit-frame-storage near16 50000000 1048576 500000)) 0)
+                          (fx= (err-code (ad/admit-frame-storage near16 50000000 1048577 500000)) 2)))
+                   (fx= (err-code (ad/ledger-rotate sl-12 36 0)) 2)))
+         (chk "13-log open-time ledger refuses ordinary writes; 16 MiB exact cap; >3.5 MiB bad input"
+              (and (fx= (err-code (ad/admit-frame-storage sl-13 10000000 100 500000)) 2)
+                   (fx= (err-code (ad/admit-frame-storage sl-12 10000000 1 500000)) 0)
+                   (fx= (err-code (ad/admit-frame-storage sl-12 10000000 2 500000)) 2)
+                   (fx= (err-code (ad/admit-frame-storage sl0 100000000 3670017 500000)) 5)))
+         (chk "start-ckpt checks seg limit <= 448, exact avail, and not already active"
+              (and (fx= (err-code (ad/admit-start-ckpt sl0 500000 500000 448)) 0)
+                   (fx= (err-code (ad/admit-start-ckpt sl0 499999 500000 448)) 3)
+                   (fx= (err-code (ad/admit-start-ckpt sl0 999999 500000 449)) 5)
+                   (fx= (err-code (ad/admit-start-ckpt s1 999999 100 1)) 5)))
+         (chk "continue-ckpt exact return value and boundary"
+              (and (match (ad/admit-continue-ckpt s1 600000) ((res/Ok rem) (fx= rem 100000)) ((res/Err _) nil))
+                   (fx= (err-code (ad/admit-continue-ckpt s1 500000)) 0)
+                   (fx= (err-code (ad/admit-continue-ckpt s1 499999)) 3)))
+         (chk "complete-ckpt rejects in-flight > 0, unwritten > 0, >12 logs, >448 segs; preserves replaceable-segs"
+              (and (fx= (err-code (ad/ledger-complete-ckpt s4 1 1 0 0 0)) 5)
+                   (fx= (err-code (ad/ledger-complete-ckpt s3 1 1 0 0 0)) 5)
+                   (fx= (err-code (ad/ledger-complete-ckpt s5 13 1 0 0 0)) 5)
+                   (fx= (err-code (ad/ledger-complete-ckpt s5 1 449 0 0 0)) 5)
+                   (not (ad/storageledger-ckpt-active s6))
+                   (fx= (ad/storageledger-known-obsolete-bytes s6) 400000)
+                   (fx= (ad/storageledger-reclaimable-log-bytes s6) 100000)
+                   (fx= (ad/storageledger-replaceable-seg-bytes s6) 250000)
+                   (fx= (ad/storageledger-known-obsolete-bytes s7) 0)))
+         (chk "late abandoned step after restart goes to known-obsolete-bytes, not new ckpt partial; step bounds"
+              (and (not (ad/storageledger-ckpt-active ab0))
+                   (fx= (ad/storageledger-known-obsolete-bytes ab0) 300000)
+                   (fx= (ad/storageledger-abandoned-in-flight ab0) 200000)
+                   (ad/storageledger-ckpt-active ab-lat)
+                   (fx= (ad/storageledger-abandoned-in-flight ab-lat) 0)
+                   (fx= (ad/storageledger-ckpt-written-partial ab-lat) 0)
+                   (fx= (ad/storageledger-known-obsolete-bytes ab-lat) 500000)
+                   (fx= (err-code (ad/ledger-ckpt-step-done s2 300001)) 5)
+                   (fx= (err-code (ad/ledger-abandoned-step-done ab0 200001)) 5)))
+         (chk "invalid ledger & overflow fail closed"
+              (and (fx= (err-code (ad/admit-frame-storage
+                                    (ad/make-storageledger 0 0 10 0 nil 0 0 100 36 1 1 0 nil 0 0) 999999 10 100)) 5)
+                   (fx= (err-code (ad/admit-frame-storage sl0 (dbt/DB-U60-MAX) 1000 (dbt/DB-U60-MAX))) 3))))))
+
+;; Group 4: heap admission, rebuild-migration pre-commit check, and open mandatory peak.
+(def- g-heap-rebuild () -> bool
+  (let* ((hl (ad/make-heapledger 10000000 2000000 5000000 500000 400000 100000 0 0))
+         (hl-bad (ad/make-heapledger 1000 2000 0 0 0 0 0 0))
+         (sl (ad/storage-ledger-empty 1000000)))
+    (and (chk "heap-used exact & bad headroom rejected"
+              (and (fx= (ad/heap-used hl) 6000000) (fx= (ad/heap-used hl-bad) -1)))
+         (chk "heap exact boundary & freeable > used rejected"
+              (and (fx= (err-code (ad/heap-admit-delta hl 2000000 0)) 0)
+                   (fx= (err-code (ad/heap-admit-delta hl 2000001 0)) 4)
+                   (fx= (err-code (ad/heap-admit-delta hl 2500000 500000)) 2)
+                   (fx= (err-code (ad/heap-admit-delta hl 2500001 500000)) 4)
+                   (fx= (err-code (ad/heap-admit-delta hl 9000000 6000001)) 5)))
+         (chk "rebuild-migration checks both heap peak and storage peak before migrate commits"
+              (and (fx= (err-code (ad/admit-rebuild-migration hl sl 2000000 2000000 8192 1200000)) 0)
+                   (fx= (err-code (ad/admit-rebuild-migration hl sl 2000000 2000001 8192 1200000)) 4)
+                   (fx= (err-code (ad/admit-rebuild-migration hl sl 1200000 1000000 8192 1200000)) 3)))
+         (chk "open mandatory peak boundary"
+              (let ((need (fx+ 65536 (fx+ 1000000 (ad/ADMIT-ROTATION-OVERHEAD)))))
+                (and (fx= (err-code (ad/admit-open-mandatory-peak sl need 65536 1000000)) 0)
+                     (fx= (err-code (ad/admit-open-mandatory-peak sl (fx- need 1) 65536 1000000)) 3))))
+         (chk "overflowing heap delta fails closed"
+              (fx= (err-code (ad/heap-admit-delta hl (dbt/DB-U60-MAX) 0)) 4)))))
+
+;; Group 5: staging queue, normal-mode loss window (exact < 1 MiB & < 256 txns, partial vs covering flush barrier,
+;; strict stage-published/stage-flushed bounds), row count, and search delta.
+(def- g-stage-normal-misc () -> bool
+  (let* ((st0 (ad/make-stagestate 0 0 0 0 nil))
+         (nd0 (ad/make-normaldecision nil st0))
+         (st-big (ok-st (ad/admit-stage-txn st0 3670016) st0))
+         ;; Normal mode exact fast edge (255 txns, 1,048,575 B) vs refusal edges (256 txns OR 1,048,576 B):
+         (d-fast (ok-nd (ad/admit-normal-frame (ad/make-stagestate 1 1000 255 1048575 nil) 262144) nd0))
+         (st-fast (ad/normaldecision-next-state d-fast))
+         (d-at-b (ok-nd (ad/admit-normal-frame (ad/make-stagestate 1 1000 10 1048576 nil) 100) nd0))
+         (d-at-t (ok-nd (ad/admit-normal-frame (ad/make-stagestate 1 1000 256 1000 nil) 100) nd0))
+         ;; Barrier set -> sticky -> non-covering flush keeps barrier -> covering drain clears barrier:
+         (d-bar (ok-nd (ad/admit-normal-frame st0 262145) nd0))
+         (d-stk (ok-nd (ad/admit-normal-frame (ad/normaldecision-next-state d-bar) 100) nd0))
+         (st-pub1 (ok-st (ad/stage-published (ad/normaldecision-next-state d-stk) 1 262145) st0))
+         (st-part (ok-st (ad/stage-flushed st-pub1 1 262145 nil) st0))
+         (d-still (ok-nd (ad/admit-normal-frame st-part 100) nd0))
+         (st-pub2 (ok-st (ad/stage-published (ad/normaldecision-next-state d-still) 2 200) st0))
+         (st-clr (ok-st (ad/stage-flushed st-pub2 2 200 t) st0))
+         (d-res (ok-nd (ad/admit-normal-frame st-clr 100) nd0)))
+    (and (chk "single 3.5 MiB txn admitted; exact 4 MiB ok; 4 MiB + 1 B -> persist-backlog"
+              (and (fx= (ad/stagestate-staged-txns st-big) 1)
+                   (fx= (err-code (ad/admit-stage-txn st-big 524288)) 0)
+                   (fx= (err-code (ad/admit-stage-txn st-big 524289)) 1)))
+         (chk "64 staged txns allowed; 65th gets persist-backlog; >3.5 MiB frame gets AdmitBadInput"
+              (and (fx= (err-code (ad/admit-stage-txn (ad/make-stagestate 63 6300 0 0 nil) 100)) 0)
+                   (fx= (err-code (ad/admit-stage-txn (ad/make-stagestate 64 6400 0 0 nil) 100)) 1)
+                   (fx= (err-code (ad/admit-stage-txn st0 3670017)) 5)))
+         (chk "normal mode exact fast edge vs >= 1 MiB or >= 256 prior txns forcing flush-before-publish"
+              (and (not (ad/normaldecision-flush-before-publish d-fast))
+                   (fx= (ad/stagestate-unflushed-txns st-fast) 256)
+                   (fx= (ad/stagestate-unflushed-bytes st-fast) 1310719)
+                   (ad/normaldecision-flush-before-publish d-at-b)
+                   (ad/normaldecision-flush-before-publish d-at-t)
+                   (fx= (err-code (ad/admit-normal-frame (ad/make-stagestate 64 6400 64 6400 nil) 100)) 1)))
+         (chk "barrier sticky across non-covering flush, refuses premature clear (ut > 0), clears on drain"
+              (and (ad/normaldecision-flush-before-publish d-bar)
+                   (ad/normaldecision-flush-before-publish d-stk)
+                   (ad/stagestate-flush-barrier-pending st-part)
+                   (ad/normaldecision-flush-before-publish d-still)
+                   (fx= (err-code (ad/stage-flushed st-pub1 1 262145 t)) 5)
+                   (not (ad/stagestate-flush-barrier-pending st-clr))
+                   (not (ad/normaldecision-flush-before-publish d-res))))
+         (chk "stage-published & stage-flushed independent count/byte bounds and invariants enforced"
+              (let ((st-mix (ad/make-stagestate 2 200 4 1000 nil))
+                    (st-eq (ad/make-stagestate 1 100 2 200 nil)))
+                (and (fx= (err-code (ad/stage-published st-pub1 0 10)) 5)
+                     (fx= (err-code (ad/stage-published st-pub1 2 100)) 5)
+                     (fx= (err-code (ad/stage-published st-pub1 1 50)) 5)
+                     (fx= (err-code (ad/stage-published st-mix 1 201)) 5)
+                     (fx= (err-code (ad/stage-flushed st-pub1 0 10 nil)) 5)
+                     (fx= (err-code (ad/stage-flushed st-pub1 2 262245 nil)) 5)
+                     (fx= (err-code (ad/stage-flushed st-pub1 3 262245 nil)) 5)
+                     (fx= (err-code (ad/stage-flushed st-mix 3 100 nil)) 5)
+                     (fx= (err-code (ad/stage-flushed st-mix 1 801 nil)) 5)
+                     (fx= (err-code (ad/stage-flushed st-pub2 2 100 nil)) 5)
+                     (fx= (err-code (ad/stage-flushed st-eq 1 50 nil)) 5)
+                     (fx= (err-code (ad/admit-normal-frame (ad/make-stagestate 1 100 1 150 nil) 100)) 5)
+                     (fx= (err-code (ad/admit-normal-frame (ad/make-stagestate 10 1500000 0 0 nil) 100)) 5)
+                     (fx= (err-code (ad/admit-normal-frame (ad/make-stagestate 0 100 0 100 nil) 100)) 5))))
+         (chk "table row limit 2^31 - 1"
+              (and (fx= (err-code (ad/admit-table-rows 2147483640 7)) 0)
+                   (fx= (err-code (ad/admit-table-rows 2147483640 8)) 4)
+                   (fx= (err-code (ad/admit-table-rows (dbt/DB-U60-MAX) 1)) 4)))
+         (chk "search delta: fits -> ok; cur+add -> maintenance-required; add alone -> capacity-exceeded"
+              (and (fx= (err-code (ad/admit-search-delta 4096 4194304 10000 3670016 10000 3670016)) 0)
+                   (fx= (err-code (ad/admit-search-delta 4096 4194304 10001 3670016 10000 3670016)) 2)
+                   (fx= (err-code (ad/admit-search-delta 4096 4194304 10000 3670017 10000 3670016)) 2)
+                   (fx= (err-code (ad/admit-search-delta 0 0 14097 100 10000 3670016)) 4)
+                   (fx= (err-code (ad/admit-search-delta 0 0 10 7864321 10000 3670016)) 4))))))
+
+;; Return 0 when all groups pass, else the 1-based index of the first failing group.
+(def main () -> i64
+  (cond
+    ((not (g-errors)) 1)
+    ((not (g-storage-ledger)) 2)
+    ((not (g-ckpt-rotate)) 3)
+    ((not (g-heap-rebuild)) 4)
+    ((not (g-stage-normal-misc)) 5)
+    (t 0)))

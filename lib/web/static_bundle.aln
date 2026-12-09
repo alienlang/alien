@@ -7,12 +7,12 @@
 (module web.static_bundle
   (export
     StaticBundle staticbundle-assets staticbundle-contents staticbundle-csp-cfg
-    staticbundle-sw-scope staticbundle-default-index staticbundle-encoded
+    staticbundle-sw-scope staticbundle-default-index staticbundle-encoded staticbundle-manifest-variants
     ByteRange RangeValid RangeUnsatisfiable RangeIgnore
     static-bundle-empty static-bundle-new static-bundle-with-csp static-bundle-with-sw-scope static-bundle-with-default-index
     static-bundle-mime-for-path static-bundle-cache-control-for-path
     static-bundle-add-asset static-bundle-add-manifest-asset static-bundle-add-encoded static-bundle-add-encoded-tagged
-    static-bundle-drop-encoded
+    static-bundle-add-manifest-variant static-bundle-weak-variant-tag static-bundle-drop-encoded
     static-parse-byte-range static-negotiate-encoding
     static-bundle-handle-req static-bundle-serve static-bundle-handler)
 
@@ -29,7 +29,8 @@
     (sw-scope str)
     (default-index str)
     (encoded (map str (map str str)))
-    (variant-tags (map str (map str str))))
+    (variant-tags (map str (map str str)))
+    (manifest-variants (map str (pair str (map str str)))))
 
   ;; RFC 9110 single byte-range parse outcome for Range header handling.
   (data ByteRange
@@ -39,7 +40,7 @@
 
   ;; Construct an empty StaticBundle defaulting to Profile A Wasm CSP (allow-wasm-eval = t) and "/index.html".
   (def static-bundle-empty () -> StaticBundle
-    (make-staticbundle (map) (map) (mw/wasm-csp-cfg 0) "" "/index.html" (map) (map)))
+    (make-staticbundle (map) (map) (mw/wasm-csp-cfg 0) "" "/index.html" (map) (map) (map)))
 
   ;; Alias for static-bundle-empty constructing an empty StaticBundle.
   (def static-bundle-new () -> StaticBundle
@@ -48,19 +49,22 @@
   ;; Return a copy of bundle using an explicit CspCfg (e.g. wasm-csp-cfg with a loopback dev WS port).
   (def static-bundle-with-csp ((b StaticBundle) (cfg mw/CspCfg)) -> StaticBundle
     (make-staticbundle (staticbundle-assets b) (staticbundle-contents b) cfg
-      (staticbundle-sw-scope b) (staticbundle-default-index b) (staticbundle-encoded b) (staticbundle-variant-tags b)))
+      (staticbundle-sw-scope b) (staticbundle-default-index b) (staticbundle-encoded b)
+      (staticbundle-variant-tags b) (staticbundle-manifest-variants b)))
 
   ;; Return a copy of bundle configuring the Service-Worker-Allowed scope header emitted on sw.js responses.
   (def static-bundle-with-sw-scope ((b StaticBundle) (scope str)) -> (res/Result StaticBundle str)
     (if (and (fx> (len scope) 0) (not (wt/valid-header-val-p scope)))
       (res/Err "static-bundle: invalid Service-Worker-Allowed scope header value")
       (res/Ok (make-staticbundle (staticbundle-assets b) (staticbundle-contents b)
-                (staticbundle-csp-cfg b) scope (staticbundle-default-index b) (staticbundle-encoded b) (staticbundle-variant-tags b)))))
+                (staticbundle-csp-cfg b) scope (staticbundle-default-index b) (staticbundle-encoded b)
+                (staticbundle-variant-tags b) (staticbundle-manifest-variants b)))))
 
   ;; Return a copy of bundle configuring the default index asset path mapped from "/".
   (def static-bundle-with-default-index ((b StaticBundle) (idx str)) -> StaticBundle
     (make-staticbundle (staticbundle-assets b) (staticbundle-contents b)
-      (staticbundle-csp-cfg b) (staticbundle-sw-scope b) idx (staticbundle-encoded b) (staticbundle-variant-tags b)))
+      (staticbundle-csp-cfg b) (staticbundle-sw-scope b) idx (staticbundle-encoded b)
+      (staticbundle-variant-tags b) (staticbundle-manifest-variants b)))
 
   ;; True iff path ends with lowercase ASCII suffix suf.
   (def- ends-with-ci-p ((path str) (suf str)) -> bool
@@ -135,6 +139,18 @@
           (t
            (wt/verified-asset-create root-dir url-path ct size etag (and allow-html is-html)))))))
 
+  ;; Remove any internal manifest-variant asset map entries for url-path before re-registering its base asset.
+  (def- drop-manifest-keys ((assets (map str wt/VerifiedAsset)) (ks (list str)) (m (map str str)))
+    -> (map str wt/VerifiedAsset)
+    (if (null ks) assets
+      (let ((ikey (get m (car ks))))
+        (drop-manifest-keys (if (null ikey) assets (del assets ikey)) (cdr ks) m))))
+
+  ;; Drop prior manifest-variant internal keys belonging to url-path from assets map.
+  (def- purge-manifest-assets ((b StaticBundle) (url-path str)) -> (map str wt/VerifiedAsset)
+    (let ((mv (get (staticbundle-manifest-variants b) url-path)))
+      (if (null mv) (staticbundle-assets b) (drop-manifest-keys (staticbundle-assets b) (map-keys (cdr mv)) (cdr mv)))))
+
   ;; Register an in-memory VerifiedAsset into bundle via verified-asset-create (rejecting traversal and raw SVG).
   (def static-bundle-add-asset ((b StaticBundle) (root-dir str) (url-path str)
                                 (body str) (etag str) (allow-html bool)) -> (res/Result StaticBundle str)
@@ -142,13 +158,14 @@
       ((res/Err e) (res/Err e))
       ((res/Ok va)
        (res/Ok (make-staticbundle
-                 (put (staticbundle-assets b) url-path va)
+                 (put (purge-manifest-assets b url-path) url-path va)
                  (put (staticbundle-contents b) url-path body)
                  (staticbundle-csp-cfg b)
                  (staticbundle-sw-scope b)
                  (staticbundle-default-index b)
                  (del (staticbundle-encoded b) url-path)
-                 (del (staticbundle-variant-tags b) url-path))))))
+                 (del (staticbundle-variant-tags b) url-path)
+                 (del (staticbundle-manifest-variants b) url-path))))))
 
   ;; Register a disk-backed RespAssetId VerifiedAsset into bundle without storing body bytes in memory.
   (def static-bundle-add-manifest-asset ((b StaticBundle) (root-dir str) (url-path str)
@@ -157,13 +174,14 @@
       ((res/Err e) (res/Err e))
       ((res/Ok va)
        (res/Ok (make-staticbundle
-                 (put (staticbundle-assets b) url-path va)
+                 (put (purge-manifest-assets b url-path) url-path va)
                  (del (staticbundle-contents b) url-path)
                  (staticbundle-csp-cfg b)
                  (staticbundle-sw-scope b)
                  (staticbundle-default-index b)
                  (del (staticbundle-encoded b) url-path)
-                 (del (staticbundle-variant-tags b) url-path))))))
+                 (del (staticbundle-variant-tags b) url-path)
+                 (del (staticbundle-manifest-variants b) url-path))))))
 
   ;; Restrict registration to codings with a supported pre-compressed representation.
   (def- variant-codings () -> (list hc/Coding)
@@ -185,6 +203,49 @@
          (or (and (not (equal (car keys) enc)) (same-tag-p want (get-or tags (car keys) (weak-variant-tag base (car keys)))))
              (sibling-tag-p (cdr keys) enc base tags want))))
 
+  ;; Derive the weak coding-specific validator for an encoded variant (never authorizes If-Range).
+  (def static-bundle-weak-variant-tag ((etag str) (enc str)) -> str
+    (weak-variant-tag etag enc))
+
+  ;; Construct the internal asset-map key for a disk-backed manifest variant (contains NUL bytes, unreachable by URLs).
+  (def- manifest-variant-key ((url-path str) (identity-digest str) (enc str)) -> str
+    (cat url-path (bytes-byte 0) identity-digest (bytes-byte 0) enc))
+
+  ;; Register a verified disk-backed gzip manifest variant under an unreachable internal RespAssetId key (§6.5).
+  (def static-bundle-add-manifest-variant ((b StaticBundle) (url-path str) (identity-digest str)
+                                           (variant wt/VerifiedAsset)) -> (res/Result StaticBundle str)
+    (let* ((base (get (staticbundle-assets b) url-path))
+           (v-etag (wt/verifiedasset-etag variant))
+           (v-tag (hc/etag-parse v-etag)))
+      (cond
+        ((null base) (res/Err "static-bundle: register the base manifest asset first"))
+        ((not (null (get (staticbundle-contents b) url-path)))
+         (res/Err "static-bundle: manifest variant requires a disk-backed base asset"))
+        ((or (fx= (len identity-digest) 0) (fx>= (bytes-find-byte identity-digest 0 0) 0))
+         (res/Err "static-bundle: invalid identity digest"))
+        ((not (equal (wt/verifiedasset-content-type variant) (wt/verifiedasset-content-type base)))
+         (res/Err "static-bundle: manifest variant content-type mismatch"))
+        ((not (eq (wt/verifiedasset-allow-html variant) (wt/verifiedasset-allow-html base)))
+         (res/Err "static-bundle: manifest variant allow-html mismatch"))
+        ((or (null v-tag) (not (hc/etagtag-weak v-tag)))
+         (res/Err "static-bundle: manifest variant requires a weak ETag"))
+        ((same-tag-p v-tag (wt/verifiedasset-etag base))
+         (res/Err "static-bundle: manifest variant ETag collides with base asset"))
+        (t
+         (let* ((enc "gzip")
+                (ikey (manifest-variant-key url-path identity-digest enc))
+                (old-mv (get (staticbundle-manifest-variants b) url-path))
+                (clean-assets (if (and (not (null old-mv)) (not (equal (car old-mv) identity-digest)))
+                                (purge-manifest-assets b url-path)
+                                (staticbundle-assets b)))
+                (prev-map (if (and (not (null old-mv)) (equal (car old-mv) identity-digest)) (cdr old-mv) (map)))
+                (tags (get-or (staticbundle-variant-tags b) url-path (map))))
+           (res/Ok (make-staticbundle (put clean-assets ikey variant) (staticbundle-contents b)
+                     (staticbundle-csp-cfg b) (staticbundle-sw-scope b) (staticbundle-default-index b)
+                     (staticbundle-encoded b) (put (staticbundle-variant-tags b) url-path (put tags enc v-etag))
+                     (put (staticbundle-manifest-variants b) url-path
+                          (cons identity-digest (put prev-map enc ikey))))))))))
+
   ;; Register one encoded payload with an optional caller-trusted strong tag.
   (def- add-variant ((b StaticBundle) (path str) (encoding str) (body str) (etag (? str))) -> (res/Result StaticBundle str)
     (let* ((enc (wt/ascii-lower (wt/trim-ows encoding))) (asset (get (staticbundle-assets b) path))
@@ -201,7 +262,8 @@
                 (res/Err "static-bundle: variant ETag collides with another representation"))
                (t (res/Ok (make-staticbundle (staticbundle-assets b) (staticbundle-contents b) (staticbundle-csp-cfg b)
                             (staticbundle-sw-scope b) (staticbundle-default-index b) (put (staticbundle-encoded b) path (put bodies enc body))
-                            (put (staticbundle-variant-tags b) path (if (null etag) (del tags enc) (put tags enc etag))))))))))))
+                            (put (staticbundle-variant-tags b) path (if (null etag) (del tags enc) (put tags enc etag)))
+                            (staticbundle-manifest-variants b))))))))))
 
   ;; Legacy encodings use weak validators, which cannot authorize If-Range.
   (def static-bundle-add-encoded ((b StaticBundle) (url-path str) (encoding str) (body str)) -> (res/Result StaticBundle str)
@@ -225,7 +287,8 @@
       (make-staticbundle (staticbundle-assets b) (staticbundle-contents b) (staticbundle-csp-cfg b)
         (staticbundle-sw-scope b) (staticbundle-default-index b)
         (drop-variant-entry (staticbundle-encoded b) path enc)
-        (drop-variant-entry (staticbundle-variant-tags b) path enc))))
+        (drop-variant-entry (staticbundle-variant-tags b) path enc)
+        (staticbundle-manifest-variants b))))
 
   ;; Attach mandatory nosniff, ETag, Cache-Control, Profile A CSP (no per-request nonce because static HTML is served verbatim), framing, and optional SW scope headers.
   (def- apply-bundle-headers ((resp wt/WebResp) (b StaticBundle) (path str) (etag str)) -> wt/WebResp
@@ -342,9 +405,29 @@
   (def- selected-meta ((b StaticBundle) (path str) (etag str) (vary bool)) -> wt/WebResp
     (apply-encoding-headers (apply-bundle-headers (wt/resp-empty 200) b path etag) vary nil))
 
+  ;; Build a RespAssetId response for a disk-backed asset or manifest variant, preserving all apply-bundle-headers.
+  (def- serve-manifest ((b StaticBundle) (path str) (va wt/VerifiedAsset) (etag str)
+                        (has-variants bool) (enc (? str)) (mv (? (pair str (map str str))))) -> wt/WebResp
+    (let* ((ikey (if (or (null enc) (null mv)) nil (get (cdr mv) enc)))
+           (valid-ikey (and (not (null ikey)) (not (null mv)) (not (null enc))
+                            (equal ikey (manifest-variant-key path (car mv) enc))
+                            (has (staticbundle-assets b) ikey)))
+           (use-key (if valid-ikey ikey path))
+           (use-enc (if valid-ikey enc nil))
+           (meta (apply-encoding-headers (apply-bundle-headers (wt/resp-empty 200) b path etag) has-variants use-enc))
+           (with-ct (wt/resp-with-header meta "content-type" (wt/verifiedasset-content-type va))))
+      (wt/make-webresp 200 (wt/webresp-headers with-ct) nil (wt/RespAssetId use-key) nil)))
+
   ;; Evaluate selected validators before applying a byte range or reading a disk-backed body.
   (def- serve-selected ((b StaticBundle) (req wt/WebReq) (path str) (va wt/VerifiedAsset)) -> wt/WebResp
-    (let* ((variants (get-or (staticbundle-encoded b) path (map))) (has-variants (fx> (len variants) 0))
+    (let* ((in-mem (get-or (staticbundle-encoded b) path (map)))
+           (mv (get (staticbundle-manifest-variants b) path))
+           (variants
+             (cond
+               ((fx> (len in-mem) 0) in-mem)
+               ((null mv) (map))
+               (t (cdr mv))))
+           (has-variants (fx> (len variants) 0))
            (enc (if has-variants (negotiate (wt/req-headers-all req "accept-encoding") variants) nil))
            (etag (variant-etag b path (wt/verifiedasset-etag va) enc)))
       (match (hc/cond-eval (wt/webreq-method req)
@@ -352,12 +435,15 @@
                (hc/if-list-parse (wt/req-headers-all req "if-none-match")) (hc/CondPresent (hc/etag-parse etag)))
         ((hc/CondNotModified) (hc/resp-not-modified (selected-meta b path etag has-variants)))
         ((hc/CondPreconditionFailed) (hc/resp-precondition-failed (selected-meta b path etag has-variants)))
-        (_ (let ((body (if (null enc) (get (staticbundle-contents b) path) (get variants enc))))
-             (if (null body)
-               (wt/make-webresp 200 (cons (cons "content-type" (wt/verifiedasset-content-type va))
-                                     (wt/webresp-headers (selected-meta b path etag has-variants)))
-                 nil (wt/RespAssetId path) nil)
-               (serve-in-memory b req path va body etag has-variants enc)))))))
+        (_
+          (let ((body
+                  (cond
+                    ((null enc) (get (staticbundle-contents b) path))
+                    ((fx> (len in-mem) 0) (get in-mem enc))
+                    (t nil))))
+            (if (null body)
+              (serve-manifest b path va etag has-variants enc mv)
+              (serve-in-memory b req path va body etag has-variants enc)))))))
 
   ;; Alias for static-bundle-handle-req serving a GET or HEAD request from a StaticBundle.
   (def static-bundle-serve ((b StaticBundle) (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp

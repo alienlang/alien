@@ -374,101 +374,397 @@
                ((g) `(fx+ (fx* 2 ,n) (fx* 3 ,nn))) ((w) `(fx+ (fx+ (fx* 2 ,n) (fx* 3 ,nn)) ,np))
                ((al) `(fx+ (fx+ (fx* 2 ,n) (fx* 3 ,nn)) (fx+ ,np ,pp)))))))
 
-  ;; Two rows of A (a0, a0 + inner) against four rows of B (b0 + j*inner): eight inner products of `left` unit-stride
-  ;; lanes, each ascending from 0.0 as control_num sums, stored as two output rows of four (row stride `cols`).
-  ;; Bumped lane pointers keep this short loop free of versioning prologues.
-  (def- dot24 ((w !f64-vec) (a0 i64) (b0 i64) (inner i64) (left i64) (out i64) (cols i64)
+  ;; One k-step of a 2x4 tile from hoisted row bases a0, a1, b0..b3 at constant offset d (enables #621 window BCE).
+  (defmacro k1-24 (w a0 a1 b0 b1 b2 b3 d s0 s1 s2 s3 u0 u1 u2 u3 body)
+    (let ((ia0 (if (fx= d 0) a0 `(fx+ ,a0 ,d))) (ia1 (if (fx= d 0) a1 `(fx+ ,a1 ,d)))
+          (ib0 (if (fx= d 0) b0 `(fx+ ,b0 ,d))) (ib1 (if (fx= d 0) b1 `(fx+ ,b1 ,d)))
+          (ib2 (if (fx= d 0) b2 `(fx+ ,b2 ,d))) (ib3 (if (fx= d 0) b3 `(fx+ ,b3 ,d))))
+      `(let* ((x# (f64-vec-ref ,w ,ia0)) (y# (f64-vec-ref ,w ,ia1))
+              (c0# (f64-vec-ref ,w ,ib0)) (c1# (f64-vec-ref ,w ,ib1))
+              (c2# (f64-vec-ref ,w ,ib2)) (c3# (f64-vec-ref ,w ,ib3))
+              (,s0 (f64+ ,s0 (f64* x# c0#))) (,s1 (f64+ ,s1 (f64* x# c1#)))
+              (,s2 (f64+ ,s2 (f64* x# c2#))) (,s3 (f64+ ,s3 (f64* x# c3#)))
+              (,u0 (f64+ ,u0 (f64* y# c0#))) (,u1 (f64+ ,u1 (f64* y# c1#)))
+              (,u2 (f64+ ,u2 (f64* y# c2#))) (,u3 (f64+ ,u3 (f64* y# c3#))))
+         ,body)))
+
+  ;; One k-step of a 1x4 tile from hoisted row bases a0, b0..b3 at constant offset d (#621 window BCE).
+  (defmacro k1-14 (w a0 b0 b1 b2 b3 d s0 s1 s2 s3 body)
+    (let ((ia0 (if (fx= d 0) a0 `(fx+ ,a0 ,d)))
+          (ib0 (if (fx= d 0) b0 `(fx+ ,b0 ,d))) (ib1 (if (fx= d 0) b1 `(fx+ ,b1 ,d)))
+          (ib2 (if (fx= d 0) b2 `(fx+ ,b2 ,d))) (ib3 (if (fx= d 0) b3 `(fx+ ,b3 ,d))))
+      `(let* ((x# (f64-vec-ref ,w ,ia0))
+              (,s0 (f64+ ,s0 (f64* x# (f64-vec-ref ,w ,ib0))))
+              (,s1 (f64+ ,s1 (f64* x# (f64-vec-ref ,w ,ib1))))
+              (,s2 (f64+ ,s2 (f64* x# (f64-vec-ref ,w ,ib2))))
+              (,s3 (f64+ ,s3 (f64* x# (f64-vec-ref ,w ,ib3)))))
+         ,body)))
+
+  ;; One k-step of a 2x2 tile from hoisted row bases a0, a1, b0, b1 at constant offset d (#621 window BCE).
+  (defmacro k1-22 (w a0 a1 b0 b1 d s0 s1 u0 u1 body)
+    (let ((ia0 (if (fx= d 0) a0 `(fx+ ,a0 ,d))) (ia1 (if (fx= d 0) a1 `(fx+ ,a1 ,d)))
+          (ib0 (if (fx= d 0) b0 `(fx+ ,b0 ,d))) (ib1 (if (fx= d 0) b1 `(fx+ ,b1 ,d))))
+      `(let* ((x# (f64-vec-ref ,w ,ia0)) (y# (f64-vec-ref ,w ,ia1))
+              (c0# (f64-vec-ref ,w ,ib0)) (c1# (f64-vec-ref ,w ,ib1))
+              (,s0 (f64+ ,s0 (f64* x# c0#))) (,s1 (f64+ ,s1 (f64* x# c1#)))
+              (,u0 (f64+ ,u0 (f64* y# c0#))) (,u1 (f64+ ,u1 (f64* y# c1#))))
+         ,body)))
+
+  ;; One k-step of a 1x2 tile from hoisted row bases a0, b0, b1 at constant offset d (#621 window BCE).
+  (defmacro k1-12 (w a0 b0 b1 d s0 s1 body)
+    (let ((ia0 (if (fx= d 0) a0 `(fx+ ,a0 ,d)))
+          (ib0 (if (fx= d 0) b0 `(fx+ ,b0 ,d))) (ib1 (if (fx= d 0) b1 `(fx+ ,b1 ,d))))
+      `(let* ((x# (f64-vec-ref ,w ,ia0))
+              (,s0 (f64+ ,s0 (f64* x# (f64-vec-ref ,w ,ib0))))
+              (,s1 (f64+ ,s1 (f64* x# (f64-vec-ref ,w ,ib1)))))
+         ,body)))
+
+  ;; Two rows of A against four rows of B: 4x/2x/1x k-unrolled inner products with hoisted row bases (#621 window BCE).
+  (def- dot24 ((w !f64-vec) (a0 i64) (a1 i64) (b0 i64) (b1 i64) (b2 i64) (b3 i64) (left i64) (out i64) (cols i64)
                (s0 f64) (s1 f64) (s2 f64) (s3 f64) (u0 f64) (u1 f64) (u2 f64) (u3 f64)) -> !f64-vec
-    (if (fx= left 0)
-      (let* (((w1 !f64-vec) (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1))
-             ((w2 !f64-vec) (f64-vec-set (f64-vec-set w1 (fx+ out 2) s2) (fx+ out 3) s3)) (o2 (fx+ out cols))
-             ((w3 !f64-vec) (f64-vec-set (f64-vec-set w2 o2 u0) (fx+ o2 1) u1)))
-        (f64-vec-set (f64-vec-set w3 (fx+ o2 2) u2) (fx+ o2 3) u3))
-      (let* ((x (f64-vec-ref w a0)) (y (f64-vec-ref w (fx+ a0 inner))) (b1 (fx+ b0 inner)) (b2 (fx+ b1 inner))
-             (c0 (f64-vec-ref w b0)) (c1 (f64-vec-ref w b1)) (c2 (f64-vec-ref w b2)) (c3 (f64-vec-ref w (fx+ b2 inner))))
-        (dot24 w (fx+ a0 1) (fx+ b0 1) inner (fx- left 1) out cols
-               (f64+ s0 (f64* x c0)) (f64+ s1 (f64* x c1)) (f64+ s2 (f64* x c2)) (f64+ s3 (f64* x c3))
-               (f64+ u0 (f64* y c0)) (f64+ u1 (f64* y c1)) (f64+ u2 (f64* y c2)) (f64+ u3 (f64* y c3))))))
+    (cond
+      ((fx>= left 4)
+       (k1-24 w a0 a1 b0 b1 b2 b3 0 s0 s1 s2 s3 u0 u1 u2 u3
+         (k1-24 w a0 a1 b0 b1 b2 b3 1 s0 s1 s2 s3 u0 u1 u2 u3
+           (k1-24 w a0 a1 b0 b1 b2 b3 2 s0 s1 s2 s3 u0 u1 u2 u3
+             (k1-24 w a0 a1 b0 b1 b2 b3 3 s0 s1 s2 s3 u0 u1 u2 u3
+               (dot24 w (fx+ a0 4) (fx+ a1 4) (fx+ b0 4) (fx+ b1 4) (fx+ b2 4) (fx+ b3 4)
+                 (fx- left 4) out cols s0 s1 s2 s3 u0 u1 u2 u3))))))
+      ((fx>= left 2)
+       (k1-24 w a0 a1 b0 b1 b2 b3 0 s0 s1 s2 s3 u0 u1 u2 u3
+         (k1-24 w a0 a1 b0 b1 b2 b3 1 s0 s1 s2 s3 u0 u1 u2 u3
+           (dot24 w (fx+ a0 2) (fx+ a1 2) (fx+ b0 2) (fx+ b1 2) (fx+ b2 2) (fx+ b3 2)
+             (fx- left 2) out cols s0 s1 s2 s3 u0 u1 u2 u3))))
+      ((fx> left 0)
+       (k1-24 w a0 a1 b0 b1 b2 b3 0 s0 s1 s2 s3 u0 u1 u2 u3
+         (dot24 w (fx+ a0 1) (fx+ a1 1) (fx+ b0 1) (fx+ b1 1) (fx+ b2 1) (fx+ b3 1)
+           (fx- left 1) out cols s0 s1 s2 s3 u0 u1 u2 u3)))
+      (t
+       (let* (((w1 !f64-vec) (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1))
+              ((w2 !f64-vec) (f64-vec-set (f64-vec-set w1 (fx+ out 2) s2) (fx+ out 3) s3)) (o2 (fx+ out cols))
+              ((w3 !f64-vec) (f64-vec-set (f64-vec-set w2 o2 u0) (fx+ o2 1) u1)))
+         (f64-vec-set (f64-vec-set w3 (fx+ o2 2) u2) (fx+ o2 3) u3)))))
 
-  ;; One row of A against four rows of B (row stride `inner`): four inner products in the same order, at out..out+3.
-  (def- dot14 ((w !f64-vec) (a0 i64) (b0 i64) (inner i64) (left i64) (out i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec
-    (if (fx= left 0)
-      (let (((w1 !f64-vec) (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)))
-        (f64-vec-set (f64-vec-set w1 (fx+ out 2) s2) (fx+ out 3) s3))
-      (let* ((x (f64-vec-ref w a0)) (b1 (fx+ b0 inner)) (b2 (fx+ b1 inner))
-             (t0 (f64+ s0 (f64* x (f64-vec-ref w b0)))) (t1 (f64+ s1 (f64* x (f64-vec-ref w b1))))
-             (t2 (f64+ s2 (f64* x (f64-vec-ref w b2)))) (t3 (f64+ s3 (f64* x (f64-vec-ref w (fx+ b2 inner))))))
-        (dot14 w (fx+ a0 1) (fx+ b0 1) inner (fx- left 1) out t0 t1 t2 t3))))
+  ;; One row of A against four rows of B: 4x/2x/1x k-unrolled inner products with hoisted row bases (#621 window BCE).
+  (def- dot14 ((w !f64-vec) (a0 i64) (b0 i64) (b1 i64) (b2 i64) (b3 i64) (left i64) (out i64)
+               (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec
+    (cond
+      ((fx>= left 4)
+       (k1-14 w a0 b0 b1 b2 b3 0 s0 s1 s2 s3
+         (k1-14 w a0 b0 b1 b2 b3 1 s0 s1 s2 s3
+           (k1-14 w a0 b0 b1 b2 b3 2 s0 s1 s2 s3
+             (k1-14 w a0 b0 b1 b2 b3 3 s0 s1 s2 s3
+               (dot14 w (fx+ a0 4) (fx+ b0 4) (fx+ b1 4) (fx+ b2 4) (fx+ b3 4) (fx- left 4) out s0 s1 s2 s3))))))
+      ((fx>= left 2)
+       (k1-14 w a0 b0 b1 b2 b3 0 s0 s1 s2 s3
+         (k1-14 w a0 b0 b1 b2 b3 1 s0 s1 s2 s3
+           (dot14 w (fx+ a0 2) (fx+ b0 2) (fx+ b1 2) (fx+ b2 2) (fx+ b3 2) (fx- left 2) out s0 s1 s2 s3))))
+      ((fx> left 0)
+       (k1-14 w a0 b0 b1 b2 b3 0 s0 s1 s2 s3
+         (dot14 w (fx+ a0 1) (fx+ b0 1) (fx+ b1 1) (fx+ b2 1) (fx+ b3 1) (fx- left 1) out s0 s1 s2 s3)))
+      (t
+       (let (((w1 !f64-vec) (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)))
+         (f64-vec-set (f64-vec-set w1 (fx+ out 2) s2) (fx+ out 3) s3)))))
 
-  ;; Two rows of A against two rows of B: four inner products in the same order, stored as two output rows of two.
-  (def- dot22 ((w !f64-vec) (a0 i64) (b0 i64) (inner i64) (left i64) (out i64) (cols i64)
+  ;; Two rows of A against two rows of B: 4x/2x/1x k-unrolled inner products with hoisted row bases (#621 window BCE).
+  (def- dot22 ((w !f64-vec) (a0 i64) (a1 i64) (b0 i64) (b1 i64) (left i64) (out i64) (cols i64)
                (s0 f64) (s1 f64) (u0 f64) (u1 f64)) -> !f64-vec
-    (if (fx= left 0)
-      (let (((w1 !f64-vec) (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)) (o2 (fx+ out cols)))
-        (f64-vec-set (f64-vec-set w1 o2 u0) (fx+ o2 1) u1))
-      (let* ((x (f64-vec-ref w a0)) (y (f64-vec-ref w (fx+ a0 inner))) (c0 (f64-vec-ref w b0))
-             (c1 (f64-vec-ref w (fx+ b0 inner))))
-        (dot22 w (fx+ a0 1) (fx+ b0 1) inner (fx- left 1) out cols
-               (f64+ s0 (f64* x c0)) (f64+ s1 (f64* x c1)) (f64+ u0 (f64* y c0)) (f64+ u1 (f64* y c1))))))
+    (cond
+      ((fx>= left 4)
+       (k1-22 w a0 a1 b0 b1 0 s0 s1 u0 u1
+         (k1-22 w a0 a1 b0 b1 1 s0 s1 u0 u1
+           (k1-22 w a0 a1 b0 b1 2 s0 s1 u0 u1
+             (k1-22 w a0 a1 b0 b1 3 s0 s1 u0 u1
+               (dot22 w (fx+ a0 4) (fx+ a1 4) (fx+ b0 4) (fx+ b1 4) (fx- left 4) out cols s0 s1 u0 u1))))))
+      ((fx>= left 2)
+       (k1-22 w a0 a1 b0 b1 0 s0 s1 u0 u1
+         (k1-22 w a0 a1 b0 b1 1 s0 s1 u0 u1
+           (dot22 w (fx+ a0 2) (fx+ a1 2) (fx+ b0 2) (fx+ b1 2) (fx- left 2) out cols s0 s1 u0 u1))))
+      ((fx> left 0)
+       (k1-22 w a0 a1 b0 b1 0 s0 s1 u0 u1
+         (dot22 w (fx+ a0 1) (fx+ a1 1) (fx+ b0 1) (fx+ b1 1) (fx- left 1) out cols s0 s1 u0 u1)))
+      (t
+       (let (((w1 !f64-vec) (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)) (o2 (fx+ out cols)))
+         (f64-vec-set (f64-vec-set w1 o2 u0) (fx+ o2 1) u1)))))
 
-  ;; One row of A against two rows of B: two inner products in the same order, stored at out and out+1.
-  (def- dot12 ((w !f64-vec) (a0 i64) (b0 i64) (inner i64) (left i64) (out i64) (s0 f64) (s1 f64)) -> !f64-vec
-    (if (fx= left 0) (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
-      (let* ((x (f64-vec-ref w a0)) (t0 (f64+ s0 (f64* x (f64-vec-ref w b0))))
-             (t1 (f64+ s1 (f64* x (f64-vec-ref w (fx+ b0 inner))))))
-        (dot12 w (fx+ a0 1) (fx+ b0 1) inner (fx- left 1) out t0 t1))))
+  ;; One row of A against two rows of B: 4x/2x/1x k-unrolled inner products with hoisted row bases (#621 window BCE).
+  (def- dot12 ((w !f64-vec) (a0 i64) (b0 i64) (b1 i64) (left i64) (out i64) (s0 f64) (s1 f64)) -> !f64-vec
+    (cond
+      ((fx>= left 4)
+       (k1-12 w a0 b0 b1 0 s0 s1
+         (k1-12 w a0 b0 b1 1 s0 s1
+           (k1-12 w a0 b0 b1 2 s0 s1
+             (k1-12 w a0 b0 b1 3 s0 s1
+               (dot12 w (fx+ a0 4) (fx+ b0 4) (fx+ b1 4) (fx- left 4) out s0 s1))))))
+      ((fx>= left 2)
+       (k1-12 w a0 b0 b1 0 s0 s1
+         (k1-12 w a0 b0 b1 1 s0 s1
+           (dot12 w (fx+ a0 2) (fx+ b0 2) (fx+ b1 2) (fx- left 2) out s0 s1))))
+      ((fx> left 0)
+       (k1-12 w a0 b0 b1 0 s0 s1
+         (dot12 w (fx+ a0 1) (fx+ b0 1) (fx+ b1 1) (fx- left 1) out s0 s1)))
+      (t (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1))))
 
-  ;; One inner product of `left` unit-stride lanes, ascending from 0.0, stored at out.
+  ;; One inner product of `left` unit-stride lanes, 4x unrolled ascending from 0.0, stored at out.
   (def- dot11 ((w !f64-vec) (a0 i64) (b0 i64) (left i64) (out i64) (s f64)) -> !f64-vec
-    (if (fx= left 0) (f64-vec-set w out s)
-      (let ((t0 (f64+ s (f64* (f64-vec-ref w a0) (f64-vec-ref w b0))))) (dot11 w (fx+ a0 1) (fx+ b0 1) (fx- left 1) out t0))))
+    (cond
+      ((fx>= left 4)
+       (let* ((s1 (f64+ s (f64* (f64-vec-ref w a0) (f64-vec-ref w b0))))
+              (s2 (f64+ s1 (f64* (f64-vec-ref w (fx+ a0 1)) (f64-vec-ref w (fx+ b0 1)))))
+              (s3 (f64+ s2 (f64* (f64-vec-ref w (fx+ a0 2)) (f64-vec-ref w (fx+ b0 2)))))
+              (s4 (f64+ s3 (f64* (f64-vec-ref w (fx+ a0 3)) (f64-vec-ref w (fx+ b0 3))))))
+         (dot11 w (fx+ a0 4) (fx+ b0 4) (fx- left 4) out s4)))
+      ((fx> left 0)
+       (let ((s1 (f64+ s (f64* (f64-vec-ref w a0) (f64-vec-ref w b0)))))
+         (dot11 w (fx+ a0 1) (fx+ b0 1) (fx- left 1) out s1)))
+      (t (f64-vec-set w out s))))
 
-  ;; Product C = A B^T into the row-major rows x cols block at c, with A (rows x inner) and B (cols x inner) stored
-  ;; row-major, so every inner product reads two unit-stride rows; a vector is a one-row matrix. Outputs go in tiles
-  ;; of two rows by four columns, then two and one columns and a single row at the edges.
-  (def- mmt ((w !f64-vec) (a i64) (b i64) (c i64) (rows i64) (inner i64) (cols i64) (r i64) (j i64)) -> !f64-vec
+  ;; One k-step of a 2x4 tile using constant row stride s so only a0 and b0 stay live in GPRs (zero stack spills).
+  (defmacro k1-24s (w a0 b0 s d s0 s1 s2 s3 u0 u1 u2 u3 body)
+    (let ((o0 d) (o1 (fx+ s d)) (o2 (fx+ (fx* 2 s) d)) (o3 (fx+ (fx* 3 s) d)))
+      `(let* ((x# (f64-vec-ref ,w ,(if (fx= o0 0) a0 `(fx+ ,a0 ,o0))))
+              (y# (f64-vec-ref ,w (fx+ ,a0 ,o1)))
+              (c0# (f64-vec-ref ,w ,(if (fx= o0 0) b0 `(fx+ ,b0 ,o0))))
+              (c1# (f64-vec-ref ,w (fx+ ,b0 ,o1)))
+              (c2# (f64-vec-ref ,w (fx+ ,b0 ,o2)))
+              (c3# (f64-vec-ref ,w (fx+ ,b0 ,o3)))
+              (,s0 (f64+ ,s0 (f64* x# c0#))) (,s1 (f64+ ,s1 (f64* x# c1#)))
+              (,s2 (f64+ ,s2 (f64* x# c2#))) (,s3 (f64+ ,s3 (f64* x# c3#)))
+              (,u0 (f64+ ,u0 (f64* y# c0#))) (,u1 (f64+ ,u1 (f64* y# c1#)))
+              (,u2 (f64+ ,u2 (f64* y# c2#))) (,u3 (f64+ ,u3 (f64* y# c3#))))
+         ,body)))
+
+  ;; Recursive macro expanding k = d..n-1 of k1-24s (zero source bloat).
+  (defmacro unroll-24s (w a0 b0 s d n s0 s1 s2 s3 u0 u1 u2 u3 body)
+    (if (fx>= d n) body
+      `(k1-24s ,w ,a0 ,b0 ,s ,d ,s0 ,s1 ,s2 ,s3 ,u0 ,u1 ,u2 ,u3
+         (unroll-24s ,w ,a0 ,b0 ,s ,(fx+ d 1) ,n ,s0 ,s1 ,s2 ,s3 ,u0 ,u1 ,u2 ,u3 ,body))))
+
+  ;; One k-step of a 2x2 tile using constant row stride s (only a0 and b0 live in GPRs).
+  (defmacro k1-22s (w a0 b0 s d s0 s1 u0 u1 body)
+    (let ((o0 d) (o1 (fx+ s d)))
+      `(let* ((x# (f64-vec-ref ,w ,(if (fx= o0 0) a0 `(fx+ ,a0 ,o0))))
+              (y# (f64-vec-ref ,w (fx+ ,a0 ,o1)))
+              (c0# (f64-vec-ref ,w ,(if (fx= o0 0) b0 `(fx+ ,b0 ,o0))))
+              (c1# (f64-vec-ref ,w (fx+ ,b0 ,o1)))
+              (,s0 (f64+ ,s0 (f64* x# c0#))) (,s1 (f64+ ,s1 (f64* x# c1#)))
+              (,u0 (f64+ ,u0 (f64* y# c0#))) (,u1 (f64+ ,u1 (f64* y# c1#))))
+         ,body)))
+
+  ;; Recursive macro expanding k = d..n-1 of k1-22s.
+  (defmacro unroll-22s (w a0 b0 s d n s0 s1 u0 u1 body)
+    (if (fx>= d n) body
+      `(k1-22s ,w ,a0 ,b0 ,s ,d ,s0 ,s1 ,u0 ,u1
+         (unroll-22s ,w ,a0 ,b0 ,s ,(fx+ d 1) ,n ,s0 ,s1 ,u0 ,u1 ,body))))
+
+  ;; Recursive macro expanding k = d..n-1 of 1x4 tile with constant stride s.
+  (defmacro unroll-14s (w a0 b0 s d n s0 s1 s2 s3 body)
+    (if (fx>= d n) body
+      (let ((o0 d) (o1 (fx+ s d)) (o2 (fx+ (fx* 2 s) d)) (o3 (fx+ (fx* 3 s) d)))
+        `(let* ((x# (f64-vec-ref ,w ,(if (fx= o0 0) a0 `(fx+ ,a0 ,o0))))
+                (,s0 (f64+ ,s0 (f64* x# (f64-vec-ref ,w ,(if (fx= o0 0) b0 `(fx+ ,b0 ,o0))))))
+                (,s1 (f64+ ,s1 (f64* x# (f64-vec-ref ,w (fx+ ,b0 ,o1)))))
+                (,s2 (f64+ ,s2 (f64* x# (f64-vec-ref ,w (fx+ ,b0 ,o2)))))
+                (,s3 (f64+ ,s3 (f64* x# (f64-vec-ref ,w (fx+ ,b0 ,o3))))))
+           (unroll-14s ,w ,a0 ,b0 ,s ,(fx+ d 1) ,n ,s0 ,s1 ,s2 ,s3 ,body)))))
+
+  ;; Single-call 2x4 tiled C = A B^T for inner == 8 (zero per-tile calls, zero GPR spills, single writability check).
+  (def- mmt-k8 ((w !f64-vec) (a i64) (b i64) (c i64) (rows i64) (cols i64) (r i64) (j i64)) -> !f64-vec
+    (cond
+      ((fx>= r rows) w)
+      ((fx>= j cols) (mmt-k8 w a b c rows cols (fx+ r 2) 0))
+      (t (let ((a0 (fx+ a (fx* r 8))) (b0 (fx+ b (fx* j 8))) (out (fx+ c (fx+ (fx* r cols) j)))
+               (s0 0.0) (s1 0.0) (s2 0.0) (s3 0.0) (u0 0.0) (u1 0.0) (u2 0.0) (u3 0.0))
+           (unroll-24s w a0 b0 8 0 8 s0 s1 s2 s3 u0 u1 u2 u3
+             (let* (((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
+                                     (fx+ out 2) s2) (fx+ out 3) s3))
+                    (o2 (fx+ out cols)))
+               (mmt-k8 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w1 o2 u0) (fx+ o2 1) u1)
+                         (fx+ o2 2) u2) (fx+ o2 3) u3) a b c rows cols r (fx+ j 4))))))))
+
+  ;; Single-call 2x4 + 2x2 tiled C = A B^T for inner == 4 (handles cols == 4, 6, 8 with single writability check).
+  (def- mmt-k4 ((w !f64-vec) (a i64) (b i64) (c i64) (rows i64) (cols i64) (r i64) (j i64)) -> !f64-vec
+    (cond
+      ((fx>= r rows) w)
+      ((fx>= j cols) (mmt-k4 w a b c rows cols (fx+ r 2) 0))
+      ((fx<= (fx+ j 4) cols)
+       (let ((a0 (fx+ a (fx* r 4))) (b0 (fx+ b (fx* j 4))) (out (fx+ c (fx+ (fx* r cols) j)))
+             (s0 0.0) (s1 0.0) (s2 0.0) (s3 0.0) (u0 0.0) (u1 0.0) (u2 0.0) (u3 0.0))
+         (unroll-24s w a0 b0 4 0 4 s0 s1 s2 s3 u0 u1 u2 u3
+           (let* (((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
+                                   (fx+ out 2) s2) (fx+ out 3) s3))
+                  (o2 (fx+ out cols)))
+             (mmt-k4 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w1 o2 u0) (fx+ o2 1) u1)
+                       (fx+ o2 2) u2) (fx+ o2 3) u3) a b c rows cols r (fx+ j 4))))))
+      (t (let ((a0 (fx+ a (fx* r 4))) (b0 (fx+ b (fx* j 4))) (out (fx+ c (fx+ (fx* r cols) j)))
+               (s0 0.0) (s1 0.0) (u0 0.0) (u1 0.0))
+           (unroll-22s w a0 b0 4 0 4 s0 s1 u0 u1
+             (let (((w1 !f64-vec) (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)) (o2 (fx+ out cols)))
+               (mmt-k4 (f64-vec-set (f64-vec-set w1 o2 u0) (fx+ o2 1) u1) a b c rows cols r (fx+ j 2))))))))
+
+  ;; Recursive macro expanding k = d..n-1 of 1x2 tile with constant stride s.
+  (defmacro unroll-12s (w a0 b0 s d n s0 s1 body)
+    (if (fx>= d n) body
+      (let ((o0 d) (o1 (fx+ s d)))
+        `(let* ((x# (f64-vec-ref ,w ,(if (fx= o0 0) a0 `(fx+ ,a0 ,o0))))
+                (,s0 (f64+ ,s0 (f64* x# (f64-vec-ref ,w ,(if (fx= o0 0) b0 `(fx+ ,b0 ,o0))))))
+                (,s1 (f64+ ,s1 (f64* x# (f64-vec-ref ,w (fx+ ,b0 ,o1))))))
+           (unroll-12s ,w ,a0 ,b0 ,s ,(fx+ d 1) ,n ,s0 ,s1 ,body)))))
+
+  ;; Single-row 1x4 C = a * B^T for inner == 8 (eliminates mmt-gen/dot14 calls on vector-matrix products).
+  (def- mmt-1k8 ((w !f64-vec) (a i64) (b i64) (c i64) (cols i64) (j i64)) -> !f64-vec
+    (if (fx>= j cols) w
+      (let ((b0 (fx+ b (fx* j 8))) (out (fx+ c j)) (s0 0.0) (s1 0.0) (s2 0.0) (s3 0.0))
+        (unroll-14s w a b0 8 0 8 s0 s1 s2 s3
+          (mmt-1k8 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
+                     (fx+ out 2) s2) (fx+ out 3) s3) a b c cols (fx+ j 4))))))
+
+  ;; Single-row 1x4 + 1x2 C = a * B^T for inner == 4 (handles cols == 4, 6, 8).
+  (def- mmt-1k4 ((w !f64-vec) (a i64) (b i64) (c i64) (cols i64) (j i64)) -> !f64-vec
+    (cond
+      ((fx>= j cols) w)
+      ((fx<= (fx+ j 4) cols)
+       (let ((b0 (fx+ b (fx* j 4))) (out (fx+ c j)) (s0 0.0) (s1 0.0) (s2 0.0) (s3 0.0))
+         (unroll-14s w a b0 4 0 4 s0 s1 s2 s3
+           (mmt-1k4 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
+                      (fx+ out 2) s2) (fx+ out 3) s3) a b c cols (fx+ j 4)))))
+      (t (let ((b0 (fx+ b (fx* j 4))) (out (fx+ c j)) (s0 0.0) (s1 0.0))
+           (unroll-12s w a b0 4 0 4 s0 s1
+             (mmt-1k4 (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1) a b c cols (fx+ j 2)))))))
+
+  ;; Single-row 1x4 + 1x2 C = a * B^T for inner == 6 (handles cols == 4 and 6 in EM).
+  (def- mmt-1k6 ((w !f64-vec) (a i64) (b i64) (c i64) (cols i64) (j i64)) -> !f64-vec
+    (cond
+      ((fx>= j cols) w)
+      ((fx<= (fx+ j 4) cols)
+       (let ((b0 (fx+ b (fx* j 6))) (out (fx+ c j)) (s0 0.0) (s1 0.0) (s2 0.0) (s3 0.0))
+         (unroll-14s w a b0 6 0 6 s0 s1 s2 s3
+           (mmt-1k6 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
+                      (fx+ out 2) s2) (fx+ out 3) s3) a b c cols (fx+ j 4)))))
+      (t (let ((b0 (fx+ b (fx* j 6))) (out (fx+ c j)) (s0 0.0) (s1 0.0))
+           (unroll-12s w a b0 6 0 6 s0 s1
+             (mmt-1k6 (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1) a b c cols (fx+ j 2)))))))
+
+  ;; Single-call 2x4 + 2x2 tiled C = A B^T for inner == 6 (6x6 and 6x4 in EM, zero GPR spills).
+  (def- mmt-k6 ((w !f64-vec) (a i64) (b i64) (c i64) (rows i64) (cols i64) (r i64) (j i64)) -> !f64-vec
+    (cond
+      ((fx>= r rows) w)
+      ((fx>= j cols) (mmt-k6 w a b c rows cols (fx+ r 2) 0))
+      ((fx<= (fx+ j 4) cols)
+       (let ((a0 (fx+ a (fx* r 6))) (b0 (fx+ b (fx* j 6))) (out (fx+ c (fx+ (fx* r cols) j)))
+             (s0 0.0) (s1 0.0) (s2 0.0) (s3 0.0) (u0 0.0) (u1 0.0) (u2 0.0) (u3 0.0))
+         (unroll-24s w a0 b0 6 0 6 s0 s1 s2 s3 u0 u1 u2 u3
+           (let* (((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
+                                   (fx+ out 2) s2) (fx+ out 3) s3))
+                  (o2 (fx+ out cols)))
+             (mmt-k6 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w1 o2 u0) (fx+ o2 1) u1)
+                       (fx+ o2 2) u2) (fx+ o2 3) u3) a b c rows cols r (fx+ j 4))))))
+      (t (let ((a0 (fx+ a (fx* r 6))) (b0 (fx+ b (fx* j 6))) (out (fx+ c (fx+ (fx* r cols) j)))
+               (s0 0.0) (s1 0.0) (u0 0.0) (u1 0.0))
+           (unroll-22s w a0 b0 6 0 6 s0 s1 u0 u1
+             (let (((w1 !f64-vec) (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)) (o2 (fx+ out cols)))
+               (mmt-k6 (f64-vec-set (f64-vec-set w1 o2 u0) (fx+ o2 1) u1) a b c rows cols r (fx+ j 2))))))))
+
+  ;; General tiled loop for C = A B^T when dimensions do not match a single-call fast kernel.
+  (def- mmt-gen ((w !f64-vec) (a i64) (b i64) (c i64) (rows i64) (inner i64) (cols i64) (r i64) (j i64)) -> !f64-vec
     (let ((pair (fx< (fx+ r 1) rows)))
       (cond
         ((fx>= r rows) w)
-        ((fx>= j cols) (mmt w a b c rows inner cols (fx+ r (if pair 2 1)) 0))
+        ((fx>= j cols) (mmt-gen w a b c rows inner cols (fx+ r (if pair 2 1)) 0))
         (t (let* ((ia (fx+ a (fx* r inner))) (ib (fx+ b (fx* j inner))) (out (fx+ c (fx+ (fx* r cols) j))))
              (cond
                ((and pair (fx<= (fx+ j 4) cols))
-                (mmt (dot24 w ia ib inner inner out cols 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) a b c rows inner cols r (fx+ j 4)))
-               ((fx<= (fx+ j 4) cols) (mmt (dot14 w ia ib inner inner out 0.0 0.0 0.0 0.0) a b c rows inner cols r (fx+ j 4)))
+                (let* ((b1 (fx+ ib inner)) (b2 (fx+ b1 inner)))
+                  (mmt-gen (dot24 w ia (fx+ ia inner) ib b1 b2 (fx+ b2 inner) inner out cols 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
+                    a b c rows inner cols r (fx+ j 4))))
+               ((fx<= (fx+ j 4) cols)
+                (let* ((b1 (fx+ ib inner)) (b2 (fx+ b1 inner)))
+                  (mmt-gen (dot14 w ia ib b1 b2 (fx+ b2 inner) inner out 0.0 0.0 0.0 0.0)
+                    a b c rows inner cols r (fx+ j 4))))
                ((and pair (fx<= (fx+ j 2) cols))
-                (mmt (dot22 w ia ib inner inner out cols 0.0 0.0 0.0 0.0) a b c rows inner cols r (fx+ j 2)))
-               ((fx<= (fx+ j 2) cols) (mmt (dot12 w ia ib inner inner out 0.0 0.0) a b c rows inner cols r (fx+ j 2)))
-               (pair (mmt (dot11 (dot11 w ia ib inner out 0.0) (fx+ ia inner) ib inner (fx+ out cols) 0.0)
-                          a b c rows inner cols r (fx+ j 1)))
-               (t (mmt (dot11 w ia ib inner out 0.0) a b c rows inner cols r (fx+ j 1)))))))))
+                (mmt-gen (dot22 w ia (fx+ ia inner) ib (fx+ ib inner) inner out cols 0.0 0.0 0.0 0.0)
+                  a b c rows inner cols r (fx+ j 2)))
+               ((fx<= (fx+ j 2) cols)
+                (mmt-gen (dot12 w ia ib (fx+ ib inner) inner out 0.0 0.0) a b c rows inner cols r (fx+ j 2)))
+               (pair (mmt-gen (dot11 (dot11 w ia ib inner out 0.0) (fx+ ia inner) ib inner (fx+ out cols) 0.0)
+                       a b c rows inner cols r (fx+ j 1)))
+               (t (mmt-gen (dot11 w ia ib inner out 0.0) a b c rows inner cols r (fx+ j 1)))))))))
 
-  ;; Lanes out[i] = x[i] + y[i] for i < n, in the operand order of f64-vec-add.
+  ;; Product C = A B^T into the row-major rows x cols block at c, dispatching single-call 2x4/1x4 kernels for inner
+  ;; 8, 4, and 6, falling back to mmt-gen for arbitrary shapes.
+  (def- mmt ((w !f64-vec) (a i64) (b i64) (c i64) (rows i64) (inner i64) (cols i64) (r i64) (j i64)) -> !f64-vec
+    (cond
+      ((and (fx= r 0) (fx= j 0))
+       (cond
+         ((and (fx= inner 8) (fx= (fxand cols 3) 0))
+          (cond ((fx= (fxand rows 1) 0) (mmt-k8 w a b c rows cols 0 0))
+                ((fx= rows 1) (mmt-1k8 w a b c cols 0))
+                (t (mmt-gen w a b c rows inner cols 0 0))))
+         ((and (fx= inner 4) (fx= (fxand cols 1) 0))
+          (cond ((fx= (fxand rows 1) 0) (mmt-k4 w a b c rows cols 0 0))
+                ((fx= rows 1) (mmt-1k4 w a b c cols 0))
+                (t (mmt-gen w a b c rows inner cols 0 0))))
+         ((and (fx= inner 6) (fx= (fxand cols 1) 0))
+          (cond ((fx= (fxand rows 1) 0) (mmt-k6 w a b c rows cols 0 0))
+                ((fx= rows 1) (mmt-1k6 w a b c cols 0))
+                (t (mmt-gen w a b c rows inner cols 0 0))))
+         (t (mmt-gen w a b c rows inner cols 0 0))))
+      (t (mmt-gen w a b c rows inner cols r j))))
+
+  ;; Lanes out[i] = x[i] + y[i] for i < n, single-latch #505-BCE loop (zero bounds checks for n >= 8, single writability check).
   (def- vadd ((w !f64-vec) (x i64) (y i64) (out i64) (i i64) (n i64)) -> !f64-vec
-    (if (fx= i n) w
+    (if (fx>= i n) w
       (let ((z (f64+ (f64-vec-ref w (fx+ x i)) (f64-vec-ref w (fx+ y i)))))
         (vadd (f64-vec-set w (fx+ out i) z) x y out (fx+ i 1) n))))
 
-  ;; out = sym(x + y) for n x n blocks in one pass, lane for lane as f64-vec-add then mat-symmetrize: the diagonal is
-  ;; the plain sum, and a pair of sums is kept when equal, otherwise both lanes take 0.5 lower + 0.5 upper.
-  (def- vaddsym ((w !f64-vec) (x i64) (y i64) (out i64) (n i64) (i i64) (j i64)) -> !f64-vec
+  ;; Symmetrizes an already-summed n x n block in place: skips writes when lo == up and nonzero (100% bit-exact including
+  ;; -0.0/+0.0), zero I-cache bloat, stepped row/col offsets (zero imul).
+  (def- vsym-gen ((w !f64-vec) (o i64) (n i64) (i i64) (ri i64) (j i64) (rj i64)) -> !f64-vec
     (cond
-      ((fx= i n) w)
-      ((fx= j i)
-       (let ((k (fx+ (fx* i n) i)))
-         (vaddsym (f64-vec-set w (fx+ out k) (f64+ (f64-vec-ref w (fx+ x k)) (f64-vec-ref w (fx+ y k)))) x y out n (fx+ i 1) 0)))
-      (t (let* ((k1 (fx+ (fx* i n) j)) (k2 (fx+ (fx* j n) i))
-                (lo (f64+ (f64-vec-ref w (fx+ x k1)) (f64-vec-ref w (fx+ y k1))))
-                (up (f64+ (f64-vec-ref w (fx+ x k2)) (f64-vec-ref w (fx+ y k2))))
-                (z (if (f64= lo up) lo (f64+ (f64* 0.5 lo) (f64* 0.5 up)))))
-           (vaddsym (f64-vec-set (f64-vec-set w (fx+ out k1) z) (fx+ out k2) z) x y out n i (fx+ j 1))))))
+      ((fx>= i n) w)
+      ((fx>= j i) (vsym-gen w o n (fx+ i 1) (fx+ ri n) 0 0))
+      (t (let* ((k1 (fx+ o (fx+ ri j))) (k2 (fx+ o (fx+ rj i)))
+                (lo (f64-vec-ref w k1)) (up (f64-vec-ref w k2)))
+           (if (and (f64= lo up) (not (f64= lo 0.0)))
+             (vsym-gen w o n i ri (fx+ j 1) (fx+ rj n))
+             (let ((z (if (f64= lo up) lo (f64+ (f64* 0.5 lo) (f64* 0.5 up)))))
+               (vsym-gen (f64-vec-set (f64-vec-set w k1 z) k2 z) o n i ri (fx+ j 1) (fx+ rj n))))))))
+
+  ;; Branchless #505-BCE symmetrization pass out[i] = 0.5*out[i] + 0.5*tmp[i] where tmp = out^T; bit-exact whenever
+  ;; every lane of out is either +0.0 or has |z| >= 1e-300 (no -0.0, subnormals, or NaNs).
+  (def- vavg-half ((w !f64-vec) (out i64) (tmp i64) (i i64) (nn i64)) -> !f64-vec
+    (if (fx>= i nn) w
+      (let ((z (f64+ (f64* 0.5 (f64-vec-ref w (fx+ out i))) (f64* 0.5 (f64-vec-ref w (fx+ tmp i))))))
+        (vavg-half (f64-vec-set w (fx+ out i) z) out tmp (fx+ i 1) nn))))
+
+  ;; Fused out[i] = x[i] + y[i] over [0, nn) checking whether every lane is normal or +0.0, then tail-calling either
+  ;; branchless transpose + #505-BCE vavg-half or exact vsym-gen fallback.
+  (def- vadd-sym-run ((w !f64-vec) (x i64) (y i64) (out i64) (tmp i64) (n i64) (i i64) (nn i64) (bad i64)) -> !f64-vec
+    (if (fx>= i nn)
+      (if (fx= bad 0)
+        (let (((w1 !f64-vec) (cond ((fx= n 8) (ws-trans-8 w out tmp 0))
+                                   ((fx= n 6) (ws-trans-6 w out tmp 0))
+                                   ((fx= n 4) (ws-trans-4 w out tmp))
+                                   (t (ws-trans w out tmp n n 0 0)))))
+          (vavg-half w1 out tmp 0 nn))
+        (vsym-gen w out n 1 n 0 0))
+      (let* ((z (f64+ (f64-vec-ref w (fx+ x i)) (f64-vec-ref w (fx+ y i))))
+             (b1
+               (cond
+                 ((f64> (f64* z z) 1.0e-300) bad)
+                 ((and (f64= z 0.0) (f64> (f64/ 1.0 z) 0.0)) bad)
+                 (t 1))))
+        (vadd-sym-run (f64-vec-set w (fx+ out i) z) x y out tmp n (fx+ i 1) nn b1))))
+
+  ;; Entry wrapper for out = sym(x + y) using scratch block tmp (disjoint from out, n*n lanes) for branchless #505-BCE.
+  (def- vaddsym ((w !f64-vec) (x i64) (y i64) (out i64) (tmp i64) (n i64)) -> !f64-vec
+    (vadd-sym-run w x y out tmp n 0 (fx* n n) 0))
 
   ;; Load an external packed vector into a workspace block.
   (def- vload ((w !f64-vec) (src f64-vec) (to i64) (i i64)) -> !f64-vec
-    (if (fx= i (f64-vec-len src)) w (vload (f64-vec-set w (fx+ to i) (f64-vec-ref src i)) src to (fx+ i 1))))
+    (if (fx>= i (f64-vec-len src)) w (vload (f64-vec-set w (fx+ to i) (f64-vec-ref src i)) src to (fx+ i 1))))
 
-  ;; Sum of x - x over lanes [i, n) of a workspace span, four per step: exactly 0.0 when every lane is finite (each
-  ;; term is +0.0) and NaN otherwise, so it cannot overflow.
+  ;; Sum of x - x over lanes [i, n) of a workspace span, four per step (4-way FP ILP, zero NaN overflow).
   (def- fin-sum ((w &f64-vec) (o i64) (i i64) (n i64) (acc f64)) -> f64
     (cond
       ((fx<= (fx+ i 4) n)
@@ -485,16 +781,10 @@
   (def- ws-dotu ((w &f64-vec) (x i64) (y i64) (k i64) (n i64) (acc f64)) -> f64
     (if (fx>= k n) acc (ws-dotu w x y (fx+ k 1) n (f64+ acc (f64* (f64-vec-ref w (fx+ x k)) (f64-vec-ref w (fx+ y k)))))))
 
-  ;; Copy a workspace span to the tape, four lanes per step.
+  ;; Copy a workspace span to the tape in a single-latch loop so #641 SLP emits 128-bit vector copies.
   (def- tape-span ((w &f64-vec) (from i64) (n i64) (to i64) (i i64) (out !f64-vec)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* ((a (f64-vec-ref w (fx+ from i))) (b (f64-vec-ref w (fx+ from (fx+ i 1))))
-              (c (f64-vec-ref w (fx+ from (fx+ i 2)))) (d (f64-vec-ref w (fx+ from (fx+ i 3))))
-              ((o1 !f64-vec) (f64-vec-set (f64-vec-set out (fx+ to i) a) (fx+ to (fx+ i 1)) b)))
-         (tape-span w from n to (fx+ i 4) (f64-vec-set (f64-vec-set o1 (fx+ to (fx+ i 2)) c) (fx+ to (fx+ i 3)) d))))
-      ((fx< i n) (tape-span w from n to (fx+ i 1) (f64-vec-set out (fx+ to i) (f64-vec-ref w (fx+ from i)))))
-      (t out)))
+    (if (fx>= i n) out
+      (tape-span w from n to (fx+ i 1) (f64-vec-set out (fx+ to i) (f64-vec-ref w (fx+ from i))))))
 
   ;; Copy a workspace span out as a fresh packed vector.
   (def- span-out ((w &f64-vec) (from i64) (i i64) (v !f64-vec)) -> f64-vec
@@ -526,16 +816,62 @@
              (z (f64* (f64-vec-ref w (fx+ hr j)) (f64* 1.0e-7 (f64sqrt (if (f64> v 0.0) v 0.0))))))
         (ws-floor w hr c n (fx+ j 1) (f64+ sum (f64* z z))))))
 
-  ;; Checks each innovation diagonal against its channel floor (reliable-diags? and channel-floor); `hf` and `prev`
-  ;; are -1 when the noiseless map or the previous prior is absent.
-  (def- ws-diags? ((w &f64-vec) (hs i64) (rs i64) (pc i64) (hf i64) (prev i64) (n i64) (p i64) (bs i64) (i i64)) -> bool
+  ;; Precomputes scaled std-dev 1e-7 * sqrt(max(0, P[j,j])) once for n == 8 and checks all p channels with zero
+  ;; redundant sqrt calls (4x fewer sqrtsd instructions than per-channel ws-floor, 100% bit-exact).
+  (def- ws-diags-n8-loop ((w &f64-vec) (hs i64) (rs i64) (hf i64) (prev i64) (p i64) (s i64) (i i64)
+                          (d0 f64) (d1 f64) (d2 f64) (d3 f64) (d4 f64) (d5 f64) (d6 f64) (d7 f64)) -> bool
     (or (fx= i p)
-      (let* ((k (fx* i (fx+ p 1))) (noise (f64-vec-ref w (fx+ rs k)))
-             (base (ws-floor w (fx+ hs (fx* i n)) pc n 0 (f64* 1.0e-14 noise)))
+      (let* ((k (fx* i (fx+ p 1))) (noise (f64-vec-ref w (fx+ rs k))) (hr (fx+ hs (fx* i 8)))
+             (z0 (f64* (f64-vec-ref w hr) d0)) (z1 (f64* (f64-vec-ref w (fx+ hr 1)) d1))
+             (z2 (f64* (f64-vec-ref w (fx+ hr 2)) d2)) (z3 (f64* (f64-vec-ref w (fx+ hr 3)) d3))
+             (z4 (f64* (f64-vec-ref w (fx+ hr 4)) d4)) (z5 (f64* (f64-vec-ref w (fx+ hr 5)) d5))
+             (z6 (f64* (f64-vec-ref w (fx+ hr 6)) d6)) (z7 (f64* (f64-vec-ref w (fx+ hr 7)) d7))
+             (b0 (f64+ (f64* 1.0e-14 noise) (f64* z0 z0)))
+             (b1 (f64+ (f64+ (f64+ b0 (f64* z1 z1)) (f64* z2 z2)) (f64* z3 z3)))
+             (base (f64+ (f64+ (f64+ (f64+ b1 (f64* z4 z4)) (f64* z5 z5)) (f64* z6 z6)) (f64* z7 z7)))
              (floor (if (and (f64= noise 0.0) (fx>= hf 0) (fx>= prev 0))
-                      (fmax base (ws-floor w (fx+ hf (fx* i n)) prev n 0 0.0)) base)))
-        (and (ffin? floor) (f64> (f64-vec-ref w (fx+ (blk s bs) k)) floor)
-          (ws-diags? w hs rs pc hf prev n p bs (fx+ i 1))))))
+                      (fmax base (ws-floor w (fx+ hf (fx* i 8)) prev 8 0 0.0)) base)))
+        (and (ffin? floor) (f64> (f64-vec-ref w (fx+ s k)) floor)
+          (ws-diags-n8-loop w hs rs hf prev p s (fx+ i 1) d0 d1 d2 d3 d4 d5 d6 d7)))))
+
+  ;; Scaled diagonal standard deviation helper for ws-diags? (1e-7 * sqrt(max(0, v))).
+  (def- diag-sd ((w &f64-vec) (o i64)) -> f64
+    (let ((v (f64-vec-ref w o))) (f64* 1.0e-7 (f64sqrt (if (f64> v 0.0) v 0.0)))))
+
+  ;; Precomputes scaled std-dev 1e-7 * sqrt(max(0, P[j,j])) once for n == 6 (EM) with zero redundant sqrt calls.
+  (def- ws-diags-n6-loop ((w &f64-vec) (hs i64) (rs i64) (hf i64) (prev i64) (p i64) (s i64) (i i64)
+                          (d0 f64) (d1 f64) (d2 f64) (d3 f64) (d4 f64) (d5 f64)) -> bool
+    (or (fx= i p)
+      (let* ((k (fx* i (fx+ p 1))) (noise (f64-vec-ref w (fx+ rs k))) (hr (fx+ hs (fx* i 6)))
+             (z0 (f64* (f64-vec-ref w hr) d0)) (z1 (f64* (f64-vec-ref w (fx+ hr 1)) d1))
+             (z2 (f64* (f64-vec-ref w (fx+ hr 2)) d2)) (z3 (f64* (f64-vec-ref w (fx+ hr 3)) d3))
+             (z4 (f64* (f64-vec-ref w (fx+ hr 4)) d4)) (z5 (f64* (f64-vec-ref w (fx+ hr 5)) d5))
+             (b0 (f64+ (f64+ (f64+ (f64* 1.0e-14 noise) (f64* z0 z0)) (f64* z1 z1)) (f64* z2 z2)))
+             (base (f64+ (f64+ (f64+ b0 (f64* z3 z3)) (f64* z4 z4)) (f64* z5 z5)))
+             (floor (if (and (f64= noise 0.0) (fx>= hf 0) (fx>= prev 0))
+                      (fmax base (ws-floor w (fx+ hf (fx* i 6)) prev 6 0 0.0)) base)))
+        (and (ffin? floor) (f64> (f64-vec-ref w (fx+ s k)) floor)
+          (ws-diags-n6-loop w hs rs hf prev p s (fx+ i 1) d0 d1 d2 d3 d4 d5)))))
+
+  ;; Checks each innovation diagonal against its channel floor (reliable-diags? and channel-floor); hoists the
+  ;; diagonal sqrt calls once per frame for n == 8 and n == 6.
+  (def- ws-diags? ((w &f64-vec) (hs i64) (rs i64) (pc i64) (hf i64) (prev i64) (n i64) (p i64) (bs i64) (i i64)) -> bool
+    (cond
+      ((and (fx= n 8) (fx= i 0))
+       (ws-diags-n8-loop w hs rs hf prev p (blk s bs) 0
+         (diag-sd w pc) (diag-sd w (fx+ pc 9)) (diag-sd w (fx+ pc 18)) (diag-sd w (fx+ pc 27))
+         (diag-sd w (fx+ pc 36)) (diag-sd w (fx+ pc 45)) (diag-sd w (fx+ pc 54)) (diag-sd w (fx+ pc 63))))
+      ((and (fx= n 6) (fx= i 0))
+       (ws-diags-n6-loop w hs rs hf prev p (blk s bs) 0
+         (diag-sd w pc) (diag-sd w (fx+ pc 7)) (diag-sd w (fx+ pc 14))
+         (diag-sd w (fx+ pc 21)) (diag-sd w (fx+ pc 28)) (diag-sd w (fx+ pc 35))))
+      ((fx= i p) t)
+      (t (let* ((k (fx* i (fx+ p 1))) (noise (f64-vec-ref w (fx+ rs k)))
+                (base (ws-floor w (fx+ hs (fx* i n)) pc n 0 (f64* 1.0e-14 noise)))
+                (floor (if (and (f64= noise 0.0) (fx>= hf 0) (fx>= prev 0))
+                         (fmax base (ws-floor w (fx+ hf (fx* i n)) prev n 0 0.0)) base)))
+           (and (ffin? floor) (f64> (f64-vec-ref w (fx+ (blk s bs) k)) floor)
+             (ws-diags? w hs rs pc hf prev n p bs (fx+ i 1)))))))
 
   ;; Correlation of the symmetric innovation block: each unordered pair is computed once from its lower lane, the
   ;; value correlation's full double loop stores last.
@@ -573,36 +909,215 @@
              (let ((z (f64/ (f64- (f64-vec-ref w (fx+ a (fx+ (fx* i p) j))) acc) (f64-vec-ref w (fx+ lc (fx+ (fx* j p) j))))))
                (if (ffin? z) (ws-chol (f64-vec-set w (fx+ ib j) z) a lc st p tol i (fx+ j 1)) (f64-vec-set w st 0.0))))))))
 
-  ;; Factor the innovation like innovation-root: correlation, chol-factor's symmetric and norm checks (the block is
-  ;; exactly symmetric), then the factorization; the status lane is 0.0 on any rejection.
-  (def- ws-factor ((w !f64-vec) (p i64) (bs i64)) -> !f64-vec
-    (let* (((w1 !f64-vec) (ws-corr w (blk s bs) (blk cr bs) p 0 0)) (st (blk tmp bs)))
-      (if (not (span-finite? w1 (blk cr bs) 0 (fx* p p))) (f64-vec-set w1 st 0.0)
-        (let ((nm (ws-norm w1 (blk cr bs) p 0 0.0)))
-          (if (and (ffin? nm) (f64> nm 0.0)) (ws-chol w1 (blk cr bs) (blk lc bs) st p (f64* 1.0e-14 nm) 0 0)
-            (f64-vec-set w1 st 0.0))))))
+  ;; Correlation entry off-diagonal helper bit-exact with ws-corr using precomputed diagonal sqrts (si, sj > 0).
+  (def- corr-off ((x f64) (si f64) (sj f64)) -> f64
+    (if (f64= x 0.0) 0.0 (f64/ (f64/ x (fmax si sj)) (fmin si sj))))
 
-  ;; Scale the correlation factor back to innovation units (unscale-root) and keep its transpose for substitution.
+  ;; Fused register-resident correlation + norm + Cholesky + rescale for p == 4: computes sqrt(S[i,i]) once (4 sqrtsd
+  ;; instead of 36), writes the rescaled lower factor directly into l (skipping cr, lc, lt), bit-exact with ws-factor + ws-unscale.
+  (def- ws-factor-p4 ((w !f64-vec) (s i64) (l i64) (st i64)) -> !f64-vec
+    (let* ((d0 (f64-vec-ref w s)) (d1 (f64-vec-ref w (fx+ s 5)))
+           (d2 (f64-vec-ref w (fx+ s 10))) (d3 (f64-vec-ref w (fx+ s 15)))
+           (s0 (f64sqrt d0)) (s1 (f64sqrt d1)) (s2 (f64sqrt d2)) (s3 (f64sqrt d3))
+           (c00 (if (f64= d0 0.0) 0.0 1.0)) (c11 (if (f64= d1 0.0) 0.0 1.0))
+           (c22 (if (f64= d2 0.0) 0.0 1.0)) (c33 (if (f64= d3 0.0) 0.0 1.0))
+           (c10 (corr-off (f64-vec-ref w (fx+ s 4)) s1 s0))
+           (c20 (corr-off (f64-vec-ref w (fx+ s 8)) s2 s0))
+           (c21 (corr-off (f64-vec-ref w (fx+ s 9)) s2 s1))
+           (c30 (corr-off (f64-vec-ref w (fx+ s 12)) s3 s0))
+           (c31 (corr-off (f64-vec-ref w (fx+ s 13)) s3 s1))
+           (c32 (corr-off (f64-vec-ref w (fx+ s 14)) s3 s2)))
+      (if (not (and (ffin? c10) (ffin? c20) (ffin? c21) (ffin? c30) (ffin? c31) (ffin? c32)
+                    (ffin? s0) (ffin? s1) (ffin? s2) (ffin? s3)))
+        (f64-vec-set w st 0.0)
+        (let* ((r0 (f64+ (f64+ (f64+ (f64+ 0.0 (fabs c00)) (fabs c10)) (fabs c20)) (fabs c30)))
+               (r1 (f64+ (f64+ (f64+ (f64+ 0.0 (fabs c10)) (fabs c11)) (fabs c21)) (fabs c31)))
+               (r2 (f64+ (f64+ (f64+ (f64+ 0.0 (fabs c20)) (fabs c21)) (fabs c22)) (fabs c32)))
+               (r3 (f64+ (f64+ (f64+ (f64+ 0.0 (fabs c30)) (fabs c31)) (fabs c32)) (fabs c33)))
+               (m01 (if (f64> r0 0.0) r0 0.0)) (m1 (if (f64> r1 m01) r1 m01))
+               (m2 (if (f64> r2 m1) r2 m1)) (nm (if (f64> r3 m2) r3 m2)))
+          (if (not (and (ffin? nm) (f64> nm 0.0)))
+            (f64-vec-set w st 0.0)
+            (let* ((tol (f64* 1.0e-14 nm)) (g0 (f64- c00 0.0)))
+              (if (not (and (ffin? g0) (f64> g0 tol))) (f64-vec-set w st 0.0)
+                (let* ((q00 (f64sqrt g0)) (q10 (f64/ (f64- c10 0.0) q00))
+                       (g1 (f64- c11 (f64+ 0.0 (f64* q10 q10)))))
+                  (if (not (and (ffin? q10) (ffin? g1) (f64> g1 tol))) (f64-vec-set w st 0.0)
+                    (let* ((q11 (f64sqrt g1))
+                           (q20 (f64/ (f64- c20 0.0) q00))
+                           (q21 (f64/ (f64- c21 (f64+ 0.0 (f64* q20 q10))) q11))
+                           (g2 (f64- c22 (f64+ (f64+ 0.0 (f64* q20 q20)) (f64* q21 q21)))))
+                      (if (not (and (ffin? q20) (ffin? q21) (ffin? g2) (f64> g2 tol))) (f64-vec-set w st 0.0)
+                        (let* ((q22 (f64sqrt g2))
+                               (q30 (f64/ (f64- c30 0.0) q00))
+                               (q31 (f64/ (f64- c31 (f64+ 0.0 (f64* q30 q10))) q11))
+                               (q32 (f64/ (f64- c32 (f64+ (f64+ 0.0 (f64* q30 q20)) (f64* q31 q21))) q22))
+                               (g3 (f64- c33 (f64+ (f64+ (f64+ 0.0 (f64* q30 q30)) (f64* q31 q31)) (f64* q32 q32)))))
+                          (if (not (and (ffin? q30) (ffin? q31) (ffin? q32) (ffin? g3) (f64> g3 tol)))
+                            (f64-vec-set w st 0.0)
+                            (let* ((q33 (f64sqrt g3))
+                                   ((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set w l (f64* s0 q00))
+                                                    (fx+ l 4) (f64* s1 q10)) (fx+ l 5) (f64* s1 q11)))
+                                   ((w2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set w1 (fx+ l 8) (f64* s2 q20))
+                                                    (fx+ l 9) (f64* s2 q21)) (fx+ l 10) (f64* s2 q22)))
+                                   ((w3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w2
+                                                    (fx+ l 12) (f64* s3 q30)) (fx+ l 13) (f64* s3 q31))
+                                                    (fx+ l 14) (f64* s3 q32)) (fx+ l 15) (f64* s3 q33))))
+                              (f64-vec-set w3 st 1.0)))))))))))))))
+
+  ;; Factor the innovation like innovation-root: dispatches p == 4 to fused register-resident ws-factor-p4 (which
+  ;; already rescales into l), otherwise runs general ws-corr + ws-norm + ws-chol.
+  (def- ws-factor ((w !f64-vec) (p i64) (bs i64)) -> !f64-vec
+    (if (fx= p 4)
+      (ws-factor-p4 w (blk s bs) (blk l bs) (blk tmp bs))
+      (let* (((w1 !f64-vec) (ws-corr w (blk s bs) (blk cr bs) p 0 0)) (st (blk tmp bs)))
+        (if (not (span-finite? w1 (blk cr bs) 0 (fx* p p))) (f64-vec-set w1 st 0.0)
+          (let ((nm (ws-norm w1 (blk cr bs) p 0 0.0)))
+            (if (and (ffin? nm) (f64> nm 0.0)) (ws-chol w1 (blk cr bs) (blk lc bs) st p (f64* 1.0e-14 nm) 0 0)
+              (f64-vec-set w1 st 0.0)))))))
+
+  ;; Scale the correlation factor back to innovation units (unscale-root), hoisting sqrt(S[i,i]) once per row,
+  ;; and keep its transpose for general p != 4 substitution.
+  (def- ws-unscale-row ((w !f64-vec) (l i64) (lt i64) (lc i64) (p i64) (i i64) (sig f64) (j i64)) -> !f64-vec
+    (if (fx> j i) w
+      (let ((z (f64* sig (f64-vec-ref w (fx+ lc (fx+ (fx* i p) j))))))
+        (ws-unscale-row (f64-vec-set (f64-vec-set w (fx+ l (fx+ (fx* i p) j)) z) (fx+ lt (fx+ (fx* j p) i)) z)
+          l lt lc p i sig (fx+ j 1)))))
+
+  ;; Rescales rows i..p-1 of the correlation Cholesky factor into blocks l and lt.
   (def- ws-unscale ((w !f64-vec) (p i64) (bs i64) (i i64) (j i64)) -> !f64-vec
-    (cond
-      ((fx= i p) w)
-      ((fx> j i) (ws-unscale w p bs (fx+ i 1) 0))
-      (t (let ((z (f64* (f64sqrt (f64-vec-ref w (fx+ (blk s bs) (fx* i (fx+ p 1)))))
-                        (f64-vec-ref w (fx+ (blk lc bs) (fx+ (fx* i p) j))))))
-           (ws-unscale (f64-vec-set (f64-vec-set w (fx+ (blk l bs) (fx+ (fx* i p) j)) z) (fx+ (blk lt bs) (fx+ (fx* j p) i)) z)
-             p bs i (fx+ j 1))))))
+    (if (fx>= i p) w
+      (let ((sig (f64sqrt (f64-vec-ref w (fx+ (blk s bs) (fx* i (fx+ p 1)))))))
+        (ws-unscale (ws-unscale-row w (blk l bs) (blk lt bs) (blk lc bs) p i sig j) p bs (fx+ i 1) 0))))
+
+  ;; Straight-line 4x4 (L L^T) X = B solver for 4 columns in parallel (4x division ILP, single L load & writability check).
+  (def- solve-p4-4 ((w !f64-vec) (l i64) (b0 i64) (bcs i64) (bis i64) (x0 i64)) -> !f64-vec
+    (let* ((l00 (f64-vec-ref w l)) (l10 (f64-vec-ref w (fx+ l 4))) (l11 (f64-vec-ref w (fx+ l 5)))
+           (l20 (f64-vec-ref w (fx+ l 8))) (l21 (f64-vec-ref w (fx+ l 9))) (l22 (f64-vec-ref w (fx+ l 10)))
+           (l30 (f64-vec-ref w (fx+ l 12))) (l31 (f64-vec-ref w (fx+ l 13))) (l32 (f64-vec-ref w (fx+ l 14)))
+           (l33 (f64-vec-ref w (fx+ l 15)))
+           (b1 (fx+ b0 bcs)) (b2 (fx+ b1 bcs)) (b3 (fx+ b2 bcs)) (b2s (fx* 2 bis)) (b3s (fx* 3 bis))
+           (y0a (f64/ (f64-vec-ref w b0) l00)) (y0b (f64/ (f64-vec-ref w b1) l00))
+           (y0c (f64/ (f64-vec-ref w b2) l00)) (y0d (f64/ (f64-vec-ref w b3) l00))
+           (y1a (f64/ (f64- (f64-vec-ref w (fx+ b0 bis)) (f64+ 0.0 (f64* l10 y0a))) l11))
+           (y1b (f64/ (f64- (f64-vec-ref w (fx+ b1 bis)) (f64+ 0.0 (f64* l10 y0b))) l11))
+           (y1c (f64/ (f64- (f64-vec-ref w (fx+ b2 bis)) (f64+ 0.0 (f64* l10 y0c))) l11))
+           (y1d (f64/ (f64- (f64-vec-ref w (fx+ b3 bis)) (f64+ 0.0 (f64* l10 y0d))) l11))
+           (y2a (f64/ (f64- (f64-vec-ref w (fx+ b0 b2s)) (f64+ (f64+ 0.0 (f64* l20 y0a)) (f64* l21 y1a))) l22))
+           (y2b (f64/ (f64- (f64-vec-ref w (fx+ b1 b2s)) (f64+ (f64+ 0.0 (f64* l20 y0b)) (f64* l21 y1b))) l22))
+           (y2c (f64/ (f64- (f64-vec-ref w (fx+ b2 b2s)) (f64+ (f64+ 0.0 (f64* l20 y0c)) (f64* l21 y1c))) l22))
+           (y2d (f64/ (f64- (f64-vec-ref w (fx+ b3 b2s)) (f64+ (f64+ 0.0 (f64* l20 y0d)) (f64* l21 y1d))) l22))
+           (y3a (f64/ (f64- (f64-vec-ref w (fx+ b0 b3s)) (f64+ (f64+ (f64+ 0.0 (f64* l30 y0a)) (f64* l31 y1a)) (f64* l32 y2a))) l33))
+           (y3b (f64/ (f64- (f64-vec-ref w (fx+ b1 b3s)) (f64+ (f64+ (f64+ 0.0 (f64* l30 y0b)) (f64* l31 y1b)) (f64* l32 y2b))) l33))
+           (y3c (f64/ (f64- (f64-vec-ref w (fx+ b2 b3s)) (f64+ (f64+ (f64+ 0.0 (f64* l30 y0c)) (f64* l31 y1c)) (f64* l32 y2c))) l33))
+           (y3d (f64/ (f64- (f64-vec-ref w (fx+ b3 b3s)) (f64+ (f64+ (f64+ 0.0 (f64* l30 y0d)) (f64* l31 y1d)) (f64* l32 y2d))) l33))
+           (z3a (f64/ y3a l33)) (z3b (f64/ y3b l33)) (z3c (f64/ y3c l33)) (z3d (f64/ y3d l33))
+           (z2a (f64/ (f64- y2a (f64+ 0.0 (f64* l32 z3a))) l22)) (z2b (f64/ (f64- y2b (f64+ 0.0 (f64* l32 z3b))) l22))
+           (z2c (f64/ (f64- y2c (f64+ 0.0 (f64* l32 z3c))) l22)) (z2d (f64/ (f64- y2d (f64+ 0.0 (f64* l32 z3d))) l22))
+           (z1a (f64/ (f64- y1a (f64+ (f64+ 0.0 (f64* l21 z2a)) (f64* l31 z3a))) l11))
+           (z1b (f64/ (f64- y1b (f64+ (f64+ 0.0 (f64* l21 z2b)) (f64* l31 z3b))) l11))
+           (z1c (f64/ (f64- y1c (f64+ (f64+ 0.0 (f64* l21 z2c)) (f64* l31 z3c))) l11))
+           (z1d (f64/ (f64- y1d (f64+ (f64+ 0.0 (f64* l21 z2d)) (f64* l31 z3d))) l11))
+           (z0a (f64/ (f64- y0a (f64+ (f64+ (f64+ 0.0 (f64* l10 z1a)) (f64* l20 z2a)) (f64* l30 z3a))) l00))
+           (z0b (f64/ (f64- y0b (f64+ (f64+ (f64+ 0.0 (f64* l10 z1b)) (f64* l20 z2b)) (f64* l30 z3b))) l00))
+           (z0c (f64/ (f64- y0c (f64+ (f64+ (f64+ 0.0 (f64* l10 z1c)) (f64* l20 z2c)) (f64* l30 z3c))) l00))
+           (z0d (f64/ (f64- y0d (f64+ (f64+ (f64+ 0.0 (f64* l10 z1d)) (f64* l20 z2d)) (f64* l30 z3d))) l00))
+           ((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w x0 z0a) (fx+ x0 1) z1a) (fx+ x0 2) z2a) (fx+ x0 3) z3a))
+           ((w2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w1 (fx+ x0 4) z0b) (fx+ x0 5) z1b) (fx+ x0 6) z2b) (fx+ x0 7) z3b))
+           ((w3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w2 (fx+ x0 8) z0c) (fx+ x0 9) z1c) (fx+ x0 10) z2c) (fx+ x0 11) z3c)))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w3 (fx+ x0 12) z0d) (fx+ x0 13) z1d) (fx+ x0 14) z2d) (fx+ x0 15) z3d)))
+
+  ;; Direct 4x4 precision W = (L L^T)^-1 written into wk in column order (exploits upper zeros of L^-1 and skips ws-trans-4,
+  ;; 100% bit-exact with solve(L, I) then transpose since l00..l33 > 0).
+  (def- ws-inv-p4 ((w !f64-vec) (l i64) (wk i64)) -> !f64-vec
+    (let* ((l00 (f64-vec-ref w l)) (l10 (f64-vec-ref w (fx+ l 4))) (l11 (f64-vec-ref w (fx+ l 5)))
+           (l20 (f64-vec-ref w (fx+ l 8))) (l21 (f64-vec-ref w (fx+ l 9))) (l22 (f64-vec-ref w (fx+ l 10)))
+           (l30 (f64-vec-ref w (fx+ l 12))) (l31 (f64-vec-ref w (fx+ l 13))) (l32 (f64-vec-ref w (fx+ l 14)))
+           (l33 (f64-vec-ref w (fx+ l 15)))
+           (y00 (f64/ 1.0 l00)) (y11 (f64/ 1.0 l11)) (y22 (f64/ 1.0 l22)) (y33 (f64/ 1.0 l33))
+           (y10 (f64/ (f64- 0.0 (f64+ 0.0 (f64* l10 y00))) l11))
+           (y20 (f64/ (f64- 0.0 (f64+ (f64+ 0.0 (f64* l20 y00)) (f64* l21 y10))) l22))
+           (y21 (f64/ (f64- 0.0 (f64+ (f64+ 0.0 (f64* l20 0.0)) (f64* l21 y11))) l22))
+           (y30 (f64/ (f64- 0.0 (f64+ (f64+ (f64+ 0.0 (f64* l30 y00)) (f64* l31 y10)) (f64* l32 y20))) l33))
+           (y31 (f64/ (f64- 0.0 (f64+ (f64+ (f64+ 0.0 (f64* l30 0.0)) (f64* l31 y11)) (f64* l32 y21))) l33))
+           (y32 (f64/ (f64- 0.0 (f64+ (f64+ (f64+ 0.0 (f64* l30 0.0)) (f64* l31 0.0)) (f64* l32 y22))) l33))
+           (z3a (f64/ y30 l33)) (z3b (f64/ y31 l33)) (z3c (f64/ y32 l33)) (z3d (f64/ y33 l33))
+           (z2a (f64/ (f64- y20 (f64+ 0.0 (f64* l32 z3a))) l22)) (z2b (f64/ (f64- y21 (f64+ 0.0 (f64* l32 z3b))) l22))
+           (z2c (f64/ (f64- y22 (f64+ 0.0 (f64* l32 z3c))) l22)) (z2d (f64/ (f64- 0.0 (f64+ 0.0 (f64* l32 z3d))) l22))
+           (z1a (f64/ (f64- y10 (f64+ (f64+ 0.0 (f64* l21 z2a)) (f64* l31 z3a))) l11))
+           (z1b (f64/ (f64- y11 (f64+ (f64+ 0.0 (f64* l21 z2b)) (f64* l31 z3b))) l11))
+           (z1c (f64/ (f64- 0.0 (f64+ (f64+ 0.0 (f64* l21 z2c)) (f64* l31 z3c))) l11))
+           (z1d (f64/ (f64- 0.0 (f64+ (f64+ 0.0 (f64* l21 z2d)) (f64* l31 z3d))) l11))
+           (z0a (f64/ (f64- y00 (f64+ (f64+ (f64+ 0.0 (f64* l10 z1a)) (f64* l20 z2a)) (f64* l30 z3a))) l00))
+           (z0b (f64/ (f64- 0.0 (f64+ (f64+ (f64+ 0.0 (f64* l10 z1b)) (f64* l20 z2b)) (f64* l30 z3b))) l00))
+           (z0c (f64/ (f64- 0.0 (f64+ (f64+ (f64+ 0.0 (f64* l10 z1c)) (f64* l20 z2c)) (f64* l30 z3c))) l00))
+           (z0d (f64/ (f64- 0.0 (f64+ (f64+ (f64+ 0.0 (f64* l10 z1d)) (f64* l20 z2d)) (f64* l30 z3d))) l00))
+           ((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w wk z0a) (fx+ wk 1) z0b) (fx+ wk 2) z0c) (fx+ wk 3) z0d))
+           ((w2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w1 (fx+ wk 4) z1a) (fx+ wk 5) z1b) (fx+ wk 6) z1c) (fx+ wk 7) z1d))
+           ((w3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w2 (fx+ wk 8) z2a) (fx+ wk 9) z2b) (fx+ wk 10) z2c) (fx+ wk 11) z2d)))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w3 (fx+ wk 12) z3a) (fx+ wk 13) z3b) (fx+ wk 14) z3c) (fx+ wk 15) z3d)))
+
+  ;; Straight-line 4x4 (L L^T) X = B solver for 2 columns in parallel.
+  (def- solve-p4-2 ((w !f64-vec) (l i64) (b0 i64) (b1 i64) (bis i64) (x0 i64) (x1 i64)) -> !f64-vec
+    (let* ((l00 (f64-vec-ref w l)) (l10 (f64-vec-ref w (fx+ l 4))) (l11 (f64-vec-ref w (fx+ l 5)))
+           (l20 (f64-vec-ref w (fx+ l 8))) (l21 (f64-vec-ref w (fx+ l 9))) (l22 (f64-vec-ref w (fx+ l 10)))
+           (l30 (f64-vec-ref w (fx+ l 12))) (l31 (f64-vec-ref w (fx+ l 13))) (l32 (f64-vec-ref w (fx+ l 14)))
+           (l33 (f64-vec-ref w (fx+ l 15)))
+           (b2s (fx* 2 bis)) (b3s (fx* 3 bis))
+           (y0a (f64/ (f64-vec-ref w b0) l00)) (y0b (f64/ (f64-vec-ref w b1) l00))
+           (y1a (f64/ (f64- (f64-vec-ref w (fx+ b0 bis)) (f64+ 0.0 (f64* l10 y0a))) l11))
+           (y1b (f64/ (f64- (f64-vec-ref w (fx+ b1 bis)) (f64+ 0.0 (f64* l10 y0b))) l11))
+           (y2a (f64/ (f64- (f64-vec-ref w (fx+ b0 b2s)) (f64+ (f64+ 0.0 (f64* l20 y0a)) (f64* l21 y1a))) l22))
+           (y2b (f64/ (f64- (f64-vec-ref w (fx+ b1 b2s)) (f64+ (f64+ 0.0 (f64* l20 y0b)) (f64* l21 y1b))) l22))
+           (y3a (f64/ (f64- (f64-vec-ref w (fx+ b0 b3s)) (f64+ (f64+ (f64+ 0.0 (f64* l30 y0a)) (f64* l31 y1a)) (f64* l32 y2a))) l33))
+           (y3b (f64/ (f64- (f64-vec-ref w (fx+ b1 b3s)) (f64+ (f64+ (f64+ 0.0 (f64* l30 y0b)) (f64* l31 y1b)) (f64* l32 y2b))) l33))
+           (z3a (f64/ y3a l33)) (z3b (f64/ y3b l33))
+           (z2a (f64/ (f64- y2a (f64+ 0.0 (f64* l32 z3a))) l22)) (z2b (f64/ (f64- y2b (f64+ 0.0 (f64* l32 z3b))) l22))
+           (z1a (f64/ (f64- y1a (f64+ (f64+ 0.0 (f64* l21 z2a)) (f64* l31 z3a))) l11))
+           (z1b (f64/ (f64- y1b (f64+ (f64+ 0.0 (f64* l21 z2b)) (f64* l31 z3b))) l11))
+           (z0a (f64/ (f64- y0a (f64+ (f64+ (f64+ 0.0 (f64* l10 z1a)) (f64* l20 z2a)) (f64* l30 z3a))) l00))
+           (z0b (f64/ (f64- y0b (f64+ (f64+ (f64+ 0.0 (f64* l10 z1b)) (f64* l20 z2b)) (f64* l30 z3b))) l00))
+           ((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w x0 z0a) (fx+ x0 1) z1a) (fx+ x0 2) z2a) (fx+ x0 3) z3a)))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w1 x1 z0b) (fx+ x1 1) z1b) (fx+ x1 2) z2b) (fx+ x1 3) z3b)))
+
+  ;; Straight-line 4x4 (L L^T) x = b solver for 1 column.
+  (def- solve-p4-1 ((w !f64-vec) (l i64) (b0 i64) (bis i64) (x0 i64)) -> !f64-vec
+    (let* ((l00 (f64-vec-ref w l)) (l10 (f64-vec-ref w (fx+ l 4))) (l11 (f64-vec-ref w (fx+ l 5)))
+           (l20 (f64-vec-ref w (fx+ l 8))) (l21 (f64-vec-ref w (fx+ l 9))) (l22 (f64-vec-ref w (fx+ l 10)))
+           (l30 (f64-vec-ref w (fx+ l 12))) (l31 (f64-vec-ref w (fx+ l 13))) (l32 (f64-vec-ref w (fx+ l 14)))
+           (l33 (f64-vec-ref w (fx+ l 15)))
+           (y0 (f64/ (f64-vec-ref w b0) l00))
+           (y1 (f64/ (f64- (f64-vec-ref w (fx+ b0 bis)) (f64+ 0.0 (f64* l10 y0))) l11))
+           (y2 (f64/ (f64- (f64-vec-ref w (fx+ b0 (fx* 2 bis))) (f64+ (f64+ 0.0 (f64* l20 y0)) (f64* l21 y1))) l22))
+           (y3 (f64/ (f64- (f64-vec-ref w (fx+ b0 (fx* 3 bis))) (f64+ (f64+ (f64+ 0.0 (f64* l30 y0)) (f64* l31 y1)) (f64* l32 y2))) l33))
+           (z3 (f64/ y3 l33))
+           (z2 (f64/ (f64- y2 (f64+ 0.0 (f64* l32 z3))) l22))
+           (z1 (f64/ (f64- y1 (f64+ (f64+ 0.0 (f64* l21 z2)) (f64* l31 z3))) l11))
+           (z0 (f64/ (f64- y0 (f64+ (f64+ (f64+ 0.0 (f64* l10 z1)) (f64* l20 z2)) (f64* l30 z3))) l00)))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w x0 z0) (fx+ x0 1) z1) (fx+ x0 2) z2) (fx+ x0 3) z3)))
+
+  ;; Solves k right-hand columns of a 4x4 Cholesky factor L, four then two then one at a time (bit-exact).
+  (def- ws-solve-p4 ((w !f64-vec) (l i64) (b i64) (bcs i64) (bis i64) (x i64) (k i64) (c i64)) -> !f64-vec
+    (let ((left (fx- k c)))
+      (cond
+        ((fx<= left 0) w)
+        ((fx>= left 4)
+         (ws-solve-p4 (solve-p4-4 w l (fx+ b (fx* c bcs)) bcs bis (fx+ x (fx* c 4))) l b bcs bis x k (fx+ c 4)))
+        ((fx>= left 2)
+         (let ((bc (fx+ b (fx* c bcs))) (xc (fx+ x (fx* c 4))))
+           (ws-solve-p4 (solve-p4-2 w l bc (fx+ bc bcs) bis xc (fx+ xc 4)) l b bcs bis x k (fx+ c 2))))
+        (t (solve-p4-1 w l (fx+ b (fx* c bcs)) bis (fx+ x (fx* c 4)))))))
 
   ;; Substitution for four right-hand columns at once, in chol-fwd-mat then chol-bwd-mat order per column: column q
-  ;; reads row i of its right-hand side at b + q*bcs + i*bis and its solution is the contiguous row x + q*p. Each row
-  ;; step takes four partial sums from dot14 over the solved prefix (forward) or suffix (backward, transposed root);
-  ;; an empty range contributes the 0.0 the sequential sums start from.
+  ;; reads row i of its right-hand side at b + q*bcs + i*bis and its solution is the contiguous row x + q*p.
   (def- solve4 ((w !f64-vec) (bs i64) (b i64) (bcs i64) (bis i64) (x i64) (p i64) (i i64) (back bool)) -> !f64-vec
     (cond
       ((and (not back) (fx= i p)) (solve4 w bs b bcs bis x p (fx- p 1) t))
       ((fx< i 0) w)
       (t (let* ((sc (fx+ (blk tmp bs) 4)) (row (fx+ (if back (blk lt bs) (blk l bs)) (fx* i p)))
                 (k0 (if back (fx+ i 1) 0)) (xb (fx+ x k0)) (len (if back (fx- p k0) i)) (none (fx= len 0))
-                ((w1 !f64-vec) (if none w (dot14 w (fx+ row k0) xb p len sc 0.0 0.0 0.0 0.0)))
+                (xb1 (fx+ xb p)) (xb2 (fx+ xb1 p))
+                ((w1 !f64-vec) (if none w (dot14 w (fx+ row k0) xb xb1 xb2 (fx+ xb2 p) len sc 0.0 0.0 0.0 0.0)))
                 (piv (f64-vec-ref w1 (fx+ (blk l bs) (fx* i (fx+ p 1))))) (src (if back (fx+ x i) (fx+ b (fx* i bis))))
                 (step (if back p bcs))
                 (z0 (f64/ (f64- (f64-vec-ref w1 src) (if none 0.0 (f64-vec-ref w1 sc))) piv))
@@ -619,8 +1134,8 @@
       ((and (not back) (fx= i p)) (solve2 w bs b bcs bis x p (fx- p 1) t))
       ((fx< i 0) w)
       (t (let* ((sc (fx+ (blk tmp bs) 4)) (row (fx+ (if back (blk lt bs) (blk l bs)) (fx* i p)))
-                (k0 (if back (fx+ i 1) 0)) (len (if back (fx- p k0) i)) (none (fx= len 0))
-                ((w1 !f64-vec) (if none w (dot12 w (fx+ row k0) (fx+ x k0) p len sc 0.0 0.0)))
+                (k0 (if back (fx+ i 1) 0)) (xb (fx+ x k0)) (len (if back (fx- p k0) i)) (none (fx= len 0))
+                ((w1 !f64-vec) (if none w (dot12 w (fx+ row k0) xb (fx+ xb p) len sc 0.0 0.0)))
                 (piv (f64-vec-ref w1 (fx+ (blk l bs) (fx* i (fx+ p 1))))) (src (if back (fx+ x i) (fx+ b (fx* i bis))))
                 (z0 (f64/ (f64- (f64-vec-ref w1 src) (if none 0.0 (f64-vec-ref w1 sc))) piv))
                 (z1 (f64/ (f64- (f64-vec-ref w1 (fx+ src (if back p bcs))) (if none 0.0 (f64-vec-ref w1 (fx+ sc 1)))) piv)))
@@ -637,47 +1152,107 @@
                          (f64-vec-ref w (fx+ (blk l bs) (fx* i (fx+ p 1)))))))
            (solve1 (f64-vec-set w (fx+ x i) z) bs b bis x p (if back (fx- i 1) (fx+ i 1)) back)))))
 
-  ;; Solve (L L^T) X = B for k right-hand columns (chol-solve-mat), four, then two, then one at a time: column c of
-  ;; B starts at b + c*bcs with row stride bis, and its solution is the contiguous row x + c*p, so X is stored
-  ;; transposed. Three trailing columns of a wider system go as a group shifted back to end at column k; columns are
-  ;; independent, so solving an overlap again rewrites the same values.
+  ;; Solve (L L^T) X = B for k right-hand columns (chol-solve-mat); dispatches p == 4 to register-resident ws-solve-p4.
   (def- ws-solve ((w !f64-vec) (bs i64) (b i64) (bcs i64) (bis i64) (x i64) (p i64) (k i64) (c i64)) -> !f64-vec
-    (let ((left (fx- k c)))
-      (cond
-        ((fx<= left 0) w)
-        ((or (fx>= left 4) (and (fx= left 3) (fx>= k 4)))
-         (let ((g (if (fx>= left 4) c (fx- k 4))))
-           (ws-solve (solve4 w bs (fx+ b (fx* g bcs)) bcs bis (fx+ x (fx* g p)) p 0 nil) bs b bcs bis x p k (fx+ g 4))))
-        ((fx>= left 2)
-         (ws-solve (solve2 w bs (fx+ b (fx* c bcs)) bcs bis (fx+ x (fx* c p)) p 0 nil) bs b bcs bis x p k (fx+ c 2)))
-        (t (ws-solve (solve1 w bs (fx+ b (fx* c bcs)) bis (fx+ x (fx* c p)) p 0 nil) bs b bcs bis x p k (fx+ c 1))))))
+    (if (and (fx= p 4) (fx= c 0))
+      (ws-solve-p4 w (blk l bs) b bcs bis x k 0)
+      (let ((left (fx- k c)))
+        (cond
+          ((fx<= left 0) w)
+          ((or (fx>= left 4) (and (fx= left 3) (fx>= k 4)))
+           (let ((g (if (fx>= left 4) c (fx- k 4))))
+             (ws-solve (solve4 w bs (fx+ b (fx* g bcs)) bcs bis (fx+ x (fx* g p)) p 0 nil) bs b bcs bis x p k (fx+ g 4))))
+          ((fx>= left 2)
+           (ws-solve (solve2 w bs (fx+ b (fx* c bcs)) bcs bis (fx+ x (fx* c p)) p 0 nil) bs b bcs bis x p k (fx+ c 2)))
+          (t (ws-solve (solve1 w bs (fx+ b (fx* c bcs)) bis (fx+ x (fx* c p)) p 0 nil) bs b bcs bis x p k (fx+ c 1)))))))
 
-  ;; Transpose the rows x cols block at a into the cols x rows block at c (mat-trans).
+  ;; Straight-line 4x4 transpose from block a into block c (zero loop overhead).
+  (def- ws-trans-4 ((w !f64-vec) (a i64) (c i64)) -> !f64-vec
+    (let* ((a0 (f64-vec-ref w a)) (a1 (f64-vec-ref w (fx+ a 1))) (a2 (f64-vec-ref w (fx+ a 2))) (a3 (f64-vec-ref w (fx+ a 3)))
+           (a4 (f64-vec-ref w (fx+ a 4))) (a5 (f64-vec-ref w (fx+ a 5))) (a6 (f64-vec-ref w (fx+ a 6))) (a7 (f64-vec-ref w (fx+ a 7)))
+           (a8 (f64-vec-ref w (fx+ a 8))) (a9 (f64-vec-ref w (fx+ a 9))) (a10 (f64-vec-ref w (fx+ a 10))) (a11 (f64-vec-ref w (fx+ a 11)))
+           (a12 (f64-vec-ref w (fx+ a 12))) (a13 (f64-vec-ref w (fx+ a 13))) (a14 (f64-vec-ref w (fx+ a 14))) (a15 (f64-vec-ref w (fx+ a 15)))
+           ((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w c a0) (fx+ c 1) a4) (fx+ c 2) a8) (fx+ c 3) a12))
+           ((w2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w1 (fx+ c 4) a1) (fx+ c 5) a5) (fx+ c 6) a9) (fx+ c 7) a13))
+           ((w3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w2 (fx+ c 8) a2) (fx+ c 9) a6) (fx+ c 10) a10) (fx+ c 11) a14)))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w3 (fx+ c 12) a3) (fx+ c 13) a7) (fx+ c 14) a11) (fx+ c 15) a15)))
+
+  ;; Transpose the rows x cols block at a into the cols x rows block at c (mat-trans), specializing 4x4.
   (def- ws-trans ((w !f64-vec) (a i64) (c i64) (rows i64) (cols i64) (r i64) (j i64)) -> !f64-vec
     (cond
+      ((and (fx= rows 4) (fx= cols 4) (fx= r 0) (fx= j 0)) (ws-trans-4 w a c))
       ((fx= r rows) w)
       ((fx= j cols) (ws-trans w a c rows cols (fx+ r 1) 0))
       (t (let ((x (f64-vec-ref w (fx+ a (fx+ (fx* r cols) j)))))
            (ws-trans (f64-vec-set w (fx+ c (fx+ (fx* j rows) r)) x) a c rows cols r (fx+ j 1))))))
 
-  ;; I - M for the n x n block at m in place, lane by lane exactly as mat-sub of mat-eye, also storing the transpose
-  ;; at t.
+  ;; Negates every lane of an n*n block in place via single-latch #505-BCE loop (zero branches, single writability check).
+  (def- ws-neg-span ((w !f64-vec) (m i64) (i i64) (nn i64)) -> !f64-vec
+    (if (fx>= i nn) w
+      (let ((z (f64- 0.0 (f64-vec-ref w (fx+ m i)))))
+        (ws-neg-span (f64-vec-set w (fx+ m i) z) m (fx+ i 1) nn))))
+
+  ;; Stores 1.0 - M[i,i] at t0[i,i] before negation so ws-ident preserves exact IEEE-754 1.0 - x on the diagonal.
+  (def- ws-save-diag ((w !f64-vec) (m i64) (t0 i64) (step i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) w
+      (let* ((d (fx* i step)) (z (f64- 1.0 (f64-vec-ref w (fx+ m d)))))
+        (ws-save-diag (f64-vec-set w (fx+ t0 d) z) m t0 step (fx+ i 1) n))))
+
+  ;; Restores the saved diagonal entries from t0[i,i] into m[i,i].
+  (def- ws-copy-diag ((w !f64-vec) (m i64) (t0 i64) (step i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) w
+      (let* ((d (fx* i step)) (z (f64-vec-ref w (fx+ t0 d))))
+        (ws-copy-diag (f64-vec-set w (fx+ m d) z) m t0 step (fx+ i 1) n))))
+
+  ;; Branchless 8x8 transpose of block m into block t0 (single-latch row loop over r = 0..7, #505 BCE).
+  (def- ws-trans-8 ((w !f64-vec) (m i64) (t0 i64) (r i64)) -> !f64-vec
+    (if (fx>= r 8) w
+      (let* ((mr (fx+ m (fx* r 8))) (tr (fx+ t0 r))
+             (a0 (f64-vec-ref w mr)) (a1 (f64-vec-ref w (fx+ mr 1)))
+             (a2 (f64-vec-ref w (fx+ mr 2))) (a3 (f64-vec-ref w (fx+ mr 3)))
+             (a4 (f64-vec-ref w (fx+ mr 4))) (a5 (f64-vec-ref w (fx+ mr 5)))
+             (a6 (f64-vec-ref w (fx+ mr 6))) (a7 (f64-vec-ref w (fx+ mr 7)))
+             ((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w tr a0)
+                              (fx+ tr 8) a1) (fx+ tr 16) a2) (fx+ tr 24) a3)))
+        (ws-trans-8 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w1 (fx+ tr 32) a4)
+                      (fx+ tr 40) a5) (fx+ tr 48) a6) (fx+ tr 56) a7) m t0 (fx+ r 1)))))
+
+  ;; Unrolled 6x6 row transpose (for EM, zero inner-loop imul, single writability check).
+  (def- ws-trans-6 ((w !f64-vec) (m i64) (t0 i64) (r i64)) -> !f64-vec
+    (if (fx>= r 6) w
+      (let* ((mr (fx+ m (fx* r 6))) (tr (fx+ t0 r))
+             (a0 (f64-vec-ref w mr)) (a1 (f64-vec-ref w (fx+ mr 1))) (a2 (f64-vec-ref w (fx+ mr 2)))
+             (a3 (f64-vec-ref w (fx+ mr 3))) (a4 (f64-vec-ref w (fx+ mr 4))) (a5 (f64-vec-ref w (fx+ mr 5)))
+             ((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set w tr a0) (fx+ tr 6) a1) (fx+ tr 12) a2)))
+        (ws-trans-6 (f64-vec-set (f64-vec-set (f64-vec-set w1 (fx+ tr 18) a3) (fx+ tr 24) a4) (fx+ tr 30) a5)
+          m t0 (fx+ r 1)))))
+
+  ;; I - M in place and its transpose at t0 without per-element (if (fx= i j)) branches breaking writability caching.
   (def- ws-ident ((w !f64-vec) (m i64) (t0 i64) (n i64) (i i64) (j i64)) -> !f64-vec
-    (cond
-      ((fx= i n) w)
-      ((fx= j n) (ws-ident w m t0 n (fx+ i 1) 0))
-      (t (let* ((k (fx+ (fx* i n) j)) (z (f64- (if (fx= i j) 1.0 0.0) (f64-vec-ref w (fx+ m k)))))
-           (ws-ident (f64-vec-set (f64-vec-set w (fx+ m k) z) (fx+ t0 (fx+ (fx* j n) i)) z) m t0 n i (fx+ j 1))))))
+    (let* ((step (fx+ n 1))
+           ((w1 !f64-vec) (ws-save-diag w m t0 step 0 n))
+           ((w2 !f64-vec) (ws-neg-span w1 m 0 (fx* n n)))
+           ((w3 !f64-vec) (ws-copy-diag w2 m t0 step 0 n)))
+      (cond ((fx= n 8) (ws-trans-8 w3 m t0 0))
+            ((fx= n 6) (ws-trans-6 w3 m t0 0))
+            (t (ws-trans w3 m t0 n n 0 0)))))
 
   ;; Zero the diagonal precision of every unobserved channel in place (observed-precision).
   (def- ws-observed ((w !f64-vec) (mask u8-vec) (off i64) (wb i64) (p i64) (i i64)) -> !f64-vec
     (if (fx= i p) w
       (ws-observed (if (seen? mask (fx+ off i)) w (f64-vec-set w (fx+ wb (fx* i (fx+ p 1))) 0.0)) mask off wb p (fx+ i 1))))
 
-  ;; Twice the log of the root's diagonal product, summed in index order from 0.0 (logdet).
+  ;; Twice the log of the root's diagonal product, summed in index order from 0.0 (logdet), unrolled for p == 4.
   (def- ws-logdet ((w &f64-vec) (l i64) (p i64) (i i64) (sum f64)) -> f64
-    (if (fx= i p) (f64* 2.0 sum)
-      (ws-logdet w l p (fx+ i 1) (f64+ sum (d/ctrl-fast-log (f64-vec-ref w (fx+ l (fx* i (fx+ p 1)))))))))
+    (cond
+      ((and (fx= p 4) (fx= i 0))
+       (f64* 2.0 (f64+ (f64+ (f64+ (f64+ sum (d/ctrl-fast-log (f64-vec-ref w l)))
+                                   (d/ctrl-fast-log (f64-vec-ref w (fx+ l 5))))
+                             (d/ctrl-fast-log (f64-vec-ref w (fx+ l 10))))
+                       (d/ctrl-fast-log (f64-vec-ref w (fx+ l 15))))))
+      ((fx= i p) (f64* 2.0 sum))
+      (t
+       (ws-logdet w l p (fx+ i 1) (f64+ sum (d/ctrl-fast-log (f64-vec-ref w (fx+ l (fx* i (fx+ p 1))))))))))
 
   ;; Place the p x p identity in the eye block (the right-hand side of the precision solve).
   (def- ws-eye ((w !f64-vec) (e i64) (p i64) (i i64)) -> !f64-vec
@@ -690,7 +1265,7 @@
                        (ac i64) (pc i64)) -> !f64-vec
     (let* (((w1 !f64-vec) (ws-residual (mmt w ac hs (blk v bs) 1 n p 0 0) y mask off (blk v bs) 0 p))
            ((w2 !f64-vec) (mmt (mmt w1 hs pc (blk hp bs) p n n 0 0) (blk hp bs) hs (blk s bs) p n p 0 0)))
-      (vaddsym w2 (blk s bs) rs (blk s bs) p 0 0)))
+      (vaddsym w2 (blk s bs) rs (blk s bs) (blk cr bs) p)))
 
   ;; Observation update on the factored innovation (update). Solutions are stored transposed, so the gain rows solve
   ;; the columns of H P (equal to (P H^T)^T for the symmetric prior); then alpha, precision, score, information with
@@ -699,9 +1274,10 @@
   (def- ws-update ((w !f64-vec) (mask u8-vec) (off i64) (count i64) (n i64) (p i64) (bs i64) (hs i64) (rs i64)
                    (hst i64) (ac i64) (pc i64)) -> !f64-vec
     (let* ((tq (fx+ (blk tmp bs) 1)) (gk (seg g n p bs)) (wk (seg w n p bs)) (ak (seg al n p bs)) (bk (seg b n p bs))
-           ((w1 !f64-vec) (ws-solve (ws-unscale w p bs 0 0) bs (blk hp bs) 1 n gk p n 0))
-           ((w2 !f64-vec) (ws-solve (solve1 w1 bs (blk v bs) 1 ak p 0 nil) bs (blk eye bs) 1 p (blk pt bs) p p 0))
-           ((w3 !f64-vec) (ws-trans w2 (blk pt bs) wk p p 0 0))
+           ((w1 !f64-vec) (ws-solve (if (fx= p 4) w (ws-unscale w p bs 0 0)) bs (blk hp bs) 1 n gk p n 0))
+           ((w2 !f64-vec) (ws-solve w1 bs (blk v bs) 0 1 ak p 1 0))
+           ((w3 !f64-vec) (if (fx= p 4) (ws-inv-p4 w2 (blk l bs) wk)
+                            (ws-trans (ws-solve w2 bs (blk eye bs) 1 p (blk pt bs) p p 0) (blk pt bs) wk p p 0 0)))
            ((w4 !f64-vec) (if (fx= count p) w3 (ws-observed w3 mask off wk p 0)))
            ((w5 !f64-vec) (ws-solve (mmt w4 ak hst (seg gv n p bs) 1 p n 0 0) bs hs 1 n (blk yt bs) p n 0))
            ((w6 !f64-vec) (ws-ident (mmt (mmt w5 hst (blk yt bs) (seg u n p bs) n p n 0 0) gk hst (blk id bs) n p n 0 0)
@@ -710,7 +1286,7 @@
            ((w8 !f64-vec) (vadd (mmt w7 (blk v bs) gk bk 1 p n 0 0) ac bk bk 0 n))
            ((w9 !f64-vec) (mmt (mmt w8 (blk id bs) pc (blk x1 bs) n n n 0 0) (blk x1 bs) (blk id bs) (blk a1m bs) n n n 0 0))
            ((w10 !f64-vec) (mmt (mmt w9 gk rs (blk x2 bs) n p p 0 0) (blk x2 bs) gk (blk b1 bs) n p n 0 0))
-           ((w11 !f64-vec) (mmt (vaddsym w10 (blk a1m bs) (blk b1 bs) (seg cv n p bs) n 0 0)
+           ((w11 !f64-vec) (mmt (vaddsym w10 (blk a1m bs) (blk b1 bs) (seg cv n p bs) (blk a1m bs) n)
                              (blk v bs) ak tq 1 p 1 0 0))
            (ll (f64* -0.5 (f64+ (f64* (f64 count) 1.8378770664093453)
                              (f64+ (ws-logdet w11 (blk l bs) p 0 0.0) (f64-vec-ref w11 tq))))))
@@ -721,7 +1297,7 @@
   (def- ws-predict ((w !f64-vec) (n i64) (bs i64) (bb i64) (cb i64) (an i64) (pn i64)) -> !f64-vec
     (let (((w1 !f64-vec) (mmt (mmt (mmt w bb (blk f bs) an 1 n n 0 0) (blk f bs) cb (blk fc bs) n n n 0 0)
                            (blk fc bs) (blk f bs) pn n n n 0 0)))
-      (vaddsym w1 pn (blk q bs) pn n 0 0)))
+      (vaddsym w1 pn (blk q bs) pn (blk fc bs) n)))
 
   ;; Tape row of a frame: prior a and P, then the row block (filtered a and P, L, score, information, gain, precision,
   ;; weighted residual) in one span. A frame without observations writes a, P, a, P and F, leaving the last five

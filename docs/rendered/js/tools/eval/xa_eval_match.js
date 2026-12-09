@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 218 fns, 0 structs | 23 effectful]
+// [Alien pure view (js) | 224 fns, 0 structs | 23 effectful]
 // effects: sys-exec=1, io=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -884,15 +884,16 @@ function xaeSmvDomains(raws, tps, targs) {
 
 /**
  * Mirrors xa-mac-mat-resolve: (data-record . type-args) for a column type naming a declared ADT; a type parameter
- * (any generic struct/data tparam or the definition's own), a builtin, a struct, an alias-wrapped `(struct Name)` or an
- * unknown (0) type is an open domain (nil).
+ * (the definition's own, or a generic struct/data tparam no declared nullary type of the same name shadows), a builtin,
+ * a struct, an alias-wrapped `(struct Name)` or an unknown (0) type is an open domain (nil).
  */
 function xaeSmvResolve(rt, tbl, fntps) {
   if ((rt === null)) {
     return null;
   } else if (symbolp(rt)) {
     const s = stringDowncase(al_str(rt));
-    if (((tbl.get(" tp") ?? null).has(s) || fntps.has(s))) {
+    if ((((tbl.get(" tp") ?? null).has(s) && (!(al_equal((tbl.get(("n:" + s)) ?? null), 0n)))) ||
+      fntps.has(s))) {
       return null;
     } else {
       const d = (tbl.get(("d:" + s)) ?? null);
@@ -2562,6 +2563,7 @@ function xaeEvalProgram(forms0, genv) {
       ? xaeModChkGenCollisions(stripped, new Map())
       : true
   );
+  const _tpd = xaeChkTopPrognDecls(stripped, xaeTopDefNames(stripped, new Map()));
   const expandedPre = (
     (al_truthy(hasm) || (al_len(privmap) > 0n))
       ? xaeModEnforcePrivsLoop(stripped, privmap, true, authcounts2, null)
@@ -2572,11 +2574,16 @@ function xaeEvalProgram(forms0, genv) {
   const smap1 = xaeT15PrescanAssocs(expanded, xaePrescanTypeDeclsLoop(expanded, xaeGenvStructs(genv)));
   const _smv = xaeSmvProgram(expanded, smap1);
   const _tchk = xaeValidateTopTypes(expanded, smap1);
+  const _t21h = xaeT21aChkHelperRedefs(expanded, smap1);
   const _t12 = xaeT12StaticProgram(expanded, smap1, privmap);
   const expandedT15 = xaeT15StaticAndRewrite(expanded, smap1);
   const smap1d = xaeXatPrescanDefs(expandedT15, smap1);
-  const g1 = xaeGenvWithStructs(genv, smap1d);
-  const evalForms = (al_truthy(xaeGenvCtr(genv)) ? xaeT12eWrProgram(expandedT15, smap1) : expandedT15);
+  const ntr = xaeT21nRewrite(expandedT15, smap1);
+  const g1 = xaeGenvWithStructs(
+    genv,
+    ((al_at(ntr, 1n) === null) ? smap1d : mapPut(smap1d, sym("__t21n_dflt"), al_at(ntr, 1n)))
+  );
+  const evalForms = (al_truthy(xaeGenvCtr(genv)) ? xaeT12eWrProgram(al_at(ntr, 0n), smap1) : al_at(ntr, 0n));
   const g2 = (
     al_eq(al_at(genv, 17n), sym("check-maps"))
       ? mapPut(g1, 17n, (
@@ -2753,14 +2760,18 @@ function xaeBForce(args, genv) {
 
 xaeDefB(xaeBFuturep, "futurep", xaeFuturep, any);
 
-/** Maps a callable across vector elements under the task barrier, returning a new immutable vector. */
+/**
+ * Maps a callable across vector elements under the task barrier, returning a new immutable vector. Each element call
+ * is non-tail (`xae-apply-task-nt`, like `pmap`): a typed callee's `-> T` checks its own element result, never the
+ * enclosing definition's pending typed tail return (that is the result vector).
+ */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 function xaePmapVecLoop(fn, v, i, n, genv, acc) {
   if ((i >= n)) {
     return [vec(...reverse(acc)), genv];
   } else {
-    const [val, ng] = xaeApplyTask(fn, [al_at(v, i)], genv);
-    return xaePmapVecLoop(fn, v, al_wrap((i + 1n)), n, ng, cons(xaeSingle(val), acc));
+    const [val, ng] = xaeApplyTaskNt(fn, [al_at(v, i)], genv);
+    return xaePmapVecLoop(fn, v, al_wrap((i + 1n)), n, ng, cons(val, acc));
   }
 }
 
@@ -2779,12 +2790,15 @@ function xaeBPmapVec(args, genv) {
   }
 }
 
-/** Evaluates one pfold element by applying fn then combine under the task barrier. */
+/**
+ * Evaluates one pfold element by applying fn then combine under the task barrier, both non-tail so a typed callee's
+ * `-> T` checks its own result rather than joining the caller's pending typed tail return.
+ */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 function xaePfoldStep(fn, combine, el, acc, genv) {
-  const [mapped, ng1] = xaeApplyTask(fn, [el], genv);
-  const [nacc, ng2] = xaeApplyTask(combine, [acc, xaeSingle(mapped)], ng1);
-  return [xaeSingle(nacc), ng2];
+  const [mapped, ng1] = xaeApplyTaskNt(fn, [el], genv);
+  const [nacc, ng2] = xaeApplyTaskNt(combine, [acc, mapped], ng1);
+  return [nacc, ng2];
 }
 
 /** Folds a proper list left-to-right with xae-pfold-step under the task barrier. */
@@ -2864,8 +2878,8 @@ function xaePfoldChunks(fn, combine, init, coll, kind, n, k, j, lo, total, genv)
     if ((j === 0n)) {
       return xaePfoldChunks(fn, combine, init, coll, kind, n, k, (j + 1n), hi, r, g1);
     } else {
-      const [nt, g2] = xaeApplyTask(combine, [total, xaeSingle(r)], g1);
-      return xaePfoldChunks(fn, combine, init, coll, kind, n, k, (j + 1n), hi, xaeSingle(nt), g2);
+      const [nt, g2] = xaeApplyTaskNt(combine, [total, xaeSingle(r)], g1);
+      return xaePfoldChunks(fn, combine, init, coll, kind, n, k, (j + 1n), hi, nt, g2);
     }
   }
 }
@@ -2952,6 +2966,35 @@ function xaeBBytesFindByte(args, genv) {
     return bytesFindByte(s, i, b);
   } else {
     return xaeRaise("Index out of bounds");
+  }
+}
+
+/**
+ * Native checks in native order (a string, then a fixnum start; a negative start scans from 0), then the reference
+ * scan below rather than the native kernel, so alien-eval parity independently checks the SIMD paths.
+ */
+function xaeBBytesFindHtmlSpecial(args, genv) {
+  xaeArity2(args, "bytes-find-html-special");
+  const s = xaeExpectStr(head(args), "bytes-find-html-special");
+  const i = head(tail(args));
+  if ((numberp(i) && al_truthy(xaeFix61p(i)))) {
+    return xaeHtmlSpecialAt(s, ((i < 0n) ? 0n : i), al_len(s));
+  } else {
+    return xaeRaise("Index out of bounds");
+  }
+}
+
+/** Reference HTML special scan: the first index >= i of `"` (34), `&` (38), `'` (39), `<` (60) or `>` (62), else -1. */
+function xaeHtmlSpecialAt(s, i, n) {
+  if ((i >= n)) {
+    return -1n;
+  } else {
+    const b = al_at(s, i);
+    if (((b === 34n) || (b === 38n) || (b === 39n) || (b === 60n) || (b === 62n))) {
+      return i;
+    } else {
+      return xaeHtmlSpecialAt(s, al_wrap((i + 1n)), n);
+    }
   }
 }
 
@@ -3495,6 +3538,87 @@ function xaeBU8VecCopyStr(args, genv) {
     return xaeRaise("Index out of bounds");
   } else {
     return u8VecCopyStr(v, i, s);
+  }
+}
+
+/** Enforces an exact argument count for the wide byte-buffer builtins, returning args. */
+/** @param {bigint} n */
+function xaeArityExact(args, n, name) {
+  const got = xaeProperListLenLoop(args, 0n);
+  if ((got === n)) {
+    return args;
+  } else {
+    return xaeRaiseArity("function", n, got);
+  }
+}
+
+/**
+ * True when a 2D rectangle (rows rows of w bytes, row r at off + r * st) fits a len-byte vector, by the compiled
+ * runtime's rule: off <= len always, and with rows > 0 and w > 0 also w <= len - off and, compared by division so
+ * no product can overflow, (rows - 1) * st <= len - off - w. All arguments are non-negative fixnums.
+ */
+/** @param {bigint} vlen @param {bigint} off @param {bigint} st @param {bigint} w @param {bigint} rows @returns {boolean} */
+function xaeSpan2dOk(vlen, off, st, w, rows) {
+  if ((off > vlen)) {
+    return null;
+  } else if (((rows === 0n) || (w === 0n))) {
+    return true;
+  } else if ((w > (vlen - off))) {
+    return null;
+  } else if (((rows === 1n) || (st === 0n))) {
+    return true;
+  } else {
+    return al_bool(((rows - 1n) <= al_wrap(al_div(((vlen - off) - w), st))));
+  }
+}
+
+/**
+ * Copy a string into rows of a u8-vec with the compiled checks and error order (u8-vec, string, fixnum offset,
+ * stride and row count, all non-negative, rectangle inside the vector), then the native copy.
+ */
+function xaeBU8VecCopyStr2d(args, genv) {
+  xaeArityExact(args, 5n, "u8-vec-copy-str-2d");
+  const v = xaeExpectU8vec(head(args), "u8-vec-copy-str-2d");
+  const s = xaeExpectStr(nth(4n, args), "u8-vec-copy-str-2d");
+  const off = xaeExpectCidx(nth(1n, args), "u8-vec-copy-str-2d");
+  const st = xaeExpectCidx(nth(2n, args), "u8-vec-copy-str-2d");
+  const rows = xaeExpectCidx(nth(3n, args), "u8-vec-copy-str-2d");
+  if (((off < 0n) ||
+    (st < 0n) ||
+    (rows < 0n) ||
+    (!(al_truthy(xaeSpan2dOk(al_len(v), off, st, al_len(s), rows)))))) {
+    return xaeRaise("Index out of bounds");
+  } else {
+    return u8VecCopyStr2d(v, off, st, rows, s);
+  }
+}
+
+/**
+ * Blit a rectangle between u8-vecs with the compiled checks and error order (destination then source u8-vec, six
+ * non-negative fixnum counts, both rectangles inside their vectors), then the native blit, which reads the source as
+ * it was before the call even when it is the destination itself.
+ */
+function xaeBU8VecBlit2d(args, genv) {
+  xaeArityExact(args, 8n, "u8-vec-blit-2d");
+  const d = xaeExpectU8vec(head(args), "u8-vec-blit-2d");
+  const s = xaeExpectU8vec(nth(3n, args), "u8-vec-blit-2d");
+  const doff = xaeExpectCidx(nth(1n, args), "u8-vec-blit-2d");
+  const dst = xaeExpectCidx(nth(2n, args), "u8-vec-blit-2d");
+  const soff = xaeExpectCidx(nth(4n, args), "u8-vec-blit-2d");
+  const sst = xaeExpectCidx(nth(5n, args), "u8-vec-blit-2d");
+  const w = xaeExpectCidx(nth(6n, args), "u8-vec-blit-2d");
+  const rows = xaeExpectCidx(nth(7n, args), "u8-vec-blit-2d");
+  if (((doff < 0n) ||
+    (dst < 0n) ||
+    (soff < 0n) ||
+    (sst < 0n) ||
+    (w < 0n) ||
+    (rows < 0n) ||
+    (!(al_truthy(xaeSpan2dOk(al_len(d), doff, dst, w, rows)))) ||
+    (!(al_truthy(xaeSpan2dOk(al_len(s), soff, sst, w, rows)))))) {
+    return xaeRaise("Index out of bounds");
+  } else {
+    return u8VecBlit2d(d, doff, dst, s, soff, sst, w, rows);
   }
 }
 

@@ -16,7 +16,7 @@
  *   Q3_EP_LOCALIZE ids out dtmp|0 T K e0 El D
  *
  * RT_Q3EP_PTX is generated from the CUDA C reference source below (nvcc 12.8 -std=c++17 -arch=sm_80 -ptx -O3,
- * ".version" pinned to 7.0; tools/scripts/verify_ptx_repro.py reproduces it; 0 stack, 0 spills on sm_80 / sm_90).
+ * ".version" pinned to 7.0; tools/scripts/verify-ptx-repro.aln reproduces it; 0 stack, 0 spills on sm_80 / sm_90).
  * ------------------------------------------------------------------------- */
 
 #if 0

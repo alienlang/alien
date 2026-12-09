@@ -4,7 +4,8 @@
    Dependency-free Lean 4 (core Init only, no imports, no Lake, no Mathlib). 0 sorry, 0 axiom,
    0 admit, 0 native_decide, 0 partial, 0 unsafe.
 
-   Sources modeled (`origin/main` after Wave 12A/12B/12C, `ac3869c3b`):
+   Sources modeled (`origin/main` after Wave 12A/12B/12C, `ac3869c3b`). Bare `:line` citations
+   refer to this snapshot; fully qualified body citations refer to the current source:
    - `src/xa_acr_dirty_io.aln`: job layout (:249-273), `acr_dio_retry_owner` word (:81-83),
      `rt_acr_io_read_file` (:314, detach/free pattern), `rt_acr_dio_fd_job` (:1079),
      `rt_acr_io_fd_flock` (:1100), `rt_acr_io_fd_fsync_dir` (:1126).
@@ -103,7 +104,7 @@ theorem upd_other {α β : Type} [DecidableEq α] (f : α → β) {a x : α} (b 
 namespace OffHeapJobLifecycle
 
 /-- Actor phase around one dirty job: user code before submission, the `job+120 != 1` caller loop of
-    `rt_acr_dio_submit_and_wait` (`src/xa_acr_dirty_io_pool.aln:2477`), parked in `ST_WAITING_IO`
+    `rt_acr_dio_submit_and_wait` (`src/xa_acr_dirty_io_pool.aln:2417`), parked in `ST_WAITING_IO`
     (`rt_acr_park_wait_io` state 5), returned from the wrapper, or (mutation only) torn down. -/
 inductive APh where
   | user
@@ -727,7 +728,7 @@ inductive FOut where
 /-- The only case that may park: a green actor (`TC+122888 != 0`) with fixnum `LOCK_SH` or `LOCK_EX`. -/
 def Offloadable (act : Nat) (opw : Int) : Prop := act ≠ 0 ∧ (opw = fix LOCK_SH ∨ opw = fix LOCK_EX)
 
-/-- `rt_acr_io_fd_flock` (`src/xa_acr_dirty_io.aln:1100-1109`) over stock `rt_b_fd_flock` on tagged
+/-- `rt_acr_io_fd_flock` (`src/xa_acr_dirty_io.aln:1048-1057`) over stock `rt_b_fd_flock` on tagged
     words: bypass unless offloadable, probe with `opw | 32` (`op | LOCK_NB`, `nb_word_is_or`), return the
     probe unless it is `-EWOULDBLOCK`, else submit OP 23 with the untagged fd and op. -/
 def ioFdFlock (stock : Int → Int → Int) (act : Nat) (fdv opw : Int) : FOut :=
@@ -743,7 +744,7 @@ inductive Entry where
   | park (fd op : Int) (dev ino : Nat)
   deriving DecidableEq, Repr
 
-/-- `rt_acr_dio_flock_identity` (`src/xa_acr_dirty_io_pool.aln:1930`): `fstat` failure is `-EBADF`;
+/-- `rt_acr_dio_flock_identity` (`src/xa_acr_dirty_io_pool.aln:1870`): `fstat` failure is `-EBADF`;
     capture mode records `(st_dev, st_ino)` in `job+40/+48`; compare mode returns `-EBADF` on any change. -/
 def identity (fstat : Option (Nat × Nat)) (capture : Bool) (dev ino : Nat) : Int × Nat × Nat :=
   match fstat with
@@ -752,7 +753,7 @@ def identity (fstat : Option (Nat × Nat)) (capture : Bool) (dev ino : Nat) : In
     if capture then (0, d, i)
     else if d ≠ dev ∨ i ≠ ino then (EBADF, dev, ino) else (0, dev, ino)
 
-/-- `rt_acr_io_fd_flock` followed by the capture in `rt_acr_dio_fd_job` (`src/xa_acr_dirty_io.aln:1086`),
+/-- `rt_acr_io_fd_flock` followed by the capture in `rt_acr_dio_fd_job` (`src/xa_acr_dirty_io.aln:1034`),
     which runs after the probe returned `-EWOULDBLOCK`. -/
 def flockEntry (stock : Int → Int → Int) (act : Nat) (fdv opw : Int) (fstat : Option (Nat × Nat)) : Entry :=
   match ioFdFlock stock act fdv opw with
@@ -778,7 +779,7 @@ structure Call where
   op : Int
   deriving DecidableEq, Repr
 
-/-- `rt_acr_dio_flock_wait` (`src/xa_acr_dirty_io_pool.aln:1949-1958`): while `rc = -EINTR`, return
+/-- `rt_acr_dio_flock_wait` (`src/xa_acr_dirty_io_pool.aln:1889-1898`): while `rc = -EINTR`, return
     `-ECANCELED` on a kill or (in `--acr --lib` builds) a stop, `-EBADF` on an identity change, else
     issue `flock`. `check = false` is the mutation without the identity check. An empty environment means
     the loop is still running. The re-check and the `flock` of one iteration see the same open file. -/

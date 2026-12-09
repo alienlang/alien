@@ -286,14 +286,16 @@
   (def ann-row-norm2-f64 ((data f32-vec) (off i64) (dim i64)) -> f64
     (row-norm2-fast data off (fx+ off dim) 0.0))
 
-  ;; Computes exact f64 squared norms for all n rows, returning (norms2 . (max-n2 . all-nonzero?)).
+  ;; Computes exact f64 squared norms for all n rows in one pass, returning (norms2, max-n2, all-nonzero?, all-finite?).
   (def- compute-all-norms ((data f32-vec) (i i64) (n i64) (dim i64) (mx f64) (all-nz bool)
-                           (out !f64-vec)) -> (tuple f64-vec f64 bool)
+                           (out !f64-vec)) -> (tuple f64-vec f64 bool bool)
     (if (fx>= i n)
-      (vec out mx all-nz)
+      (vec out mx all-nz t)
       (let ((sq (ann-row-norm2-f64 data (fx* i dim) dim)))
-        (compute-all-norms data (fx+ i 1) n dim (if (f64> sq mx) sq mx)
-          (and all-nz (f64> sq 0.0)) (f64-vec-set out i sq)))))
+        (if (not (ann-finite? sq))
+          (vec out 0.0 nil nil)
+          (compute-all-norms data (fx+ i 1) n dim (if (f64> sq mx) sq mx)
+            (and all-nz (f64> sq 0.0)) (f64-vec-set out i sq))))))
 
   ;; Accumulates row data[roff..roff+dim) scaled by w into f64-vec acc[0..dim).
   (def- accum-row-f64! ((data f32-vec) (roff i64) (w f64) (j i64) (dim i64) (acc !f64-vec)) -> !f64-vec
@@ -348,13 +350,38 @@
              (v (shifted-norm2-f64 data (fx* i dim) w center 0 dim 0.0)))
         (all-max-shifted-n2 data norms2 center (fx+ i 1) n dim unit? (if (f64> v mx) v mx)))))
 
+  ;; 4x-unrolled #505-BCE scaled copy of data[src+j..src+dim4) into slab[dst+j..dst+dim4).
+  (def- copy-row-scaled4! ((data f32-vec) (src i64) (slab !f32-vec) (dst i64) (j i64) (dim4 i64)
+                           (scale f64)) -> !f32-vec
+    (if (fx>= j dim4)
+      slab
+      (let* ((s0 (fx+ src j))
+             (d0 (fx+ dst j))
+             (v0 (f64* (f32-vec-ref data s0) scale))
+             (v1 (f64* (f32-vec-ref data (fx+ s0 1)) scale))
+             (v2 (f64* (f32-vec-ref data (fx+ s0 2)) scale))
+             (v3 (f64* (f32-vec-ref data (fx+ s0 3)) scale))
+             ((sl1 !f32-vec) (f32-vec-set slab d0 v0))
+             ((sl2 !f32-vec) (f32-vec-set sl1 (fx+ d0 1) v1))
+             ((sl3 !f32-vec) (f32-vec-set sl2 (fx+ d0 2) v2)))
+        (copy-row-scaled4! data src (f32-vec-set sl3 (fx+ d0 3) v3) dst (fx+ j 4) dim4 scale))))
+
+  ;; Scalar tail for copy-row-scaled! over remaining 0..3 lanes.
+  (def- copy-row-scaled1! ((data f32-vec) (src i64) (slab !f32-vec) (dst i64) (j i64) (dim i64)
+                           (scale f64)) -> !f32-vec
+    (if (fx>= j dim)
+      slab
+      (copy-row-scaled1! data src
+        (f32-vec-set slab (fx+ dst j) (f64* (f32-vec-ref data (fx+ src j)) scale))
+        dst (fx+ j 1) dim scale)))
+
   ;; Copies row data[src..src+dim) scaled by scale into slab[dst..dst+dim), storing norm-lane at dst+dim.
   (def- copy-row-scaled! ((data f32-vec) (src i64) (slab !f32-vec) (dst i64) (j i64) (dim i64)
                           (scale f64) (norm-lane f64)) -> !f32-vec
-    (if (fx>= j dim)
-      (f32-vec-set slab (fx+ dst dim) norm-lane)
-      (let ((v (f64* (f32-vec-ref data (fx+ src j)) scale)))
-        (copy-row-scaled! data src (f32-vec-set slab (fx+ dst j) v) dst (fx+ j 1) dim scale norm-lane))))
+    (let* ((dim4 (fx+ j (fxand (fx- dim j) -4)))
+           ((sl1 !f32-vec) (copy-row-scaled4! data src slab dst j dim4 scale))
+           ((sl2 !f32-vec) (copy-row-scaled1! data src sl1 dst dim4 dim scale)))
+      (f32-vec-set sl2 (fx+ dst dim) norm-lane)))
 
   ;; Copies centered-and-scaled row (w * data[src+j] - center[j]) * scale into slab[dst..] and norm-lane at dst+dim.
   (def- copy-row-centered! ((data f32-vec) (src i64) (w f64) (center f64-vec) (scale f64)
@@ -391,86 +418,121 @@
         (build-scaled-slab! mc data raw-norms scale (fx+ i 1) n dim stride slab1
           (f64-vec-set tnorms i tsq)))))
 
+  ;; Scans any trailing lanes [i..end) beyond n*dim for non-finite f32 entries (0 iterations on exact-length slabs).
+  (def- ann-tail-finite? ((v f32-vec) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((ann-finite? (f32-vec-ref v i)) (ann-tail-finite? v (fx+ i 1) end))
+      (t nil)))
+
   ;; Prepares an augmented SIMD slab with automatic centering + exact power-of-two scaling for L2/Cosine/Dot.
   (def- ann-build-slab-xform ((mc i64) (data f32-vec) (n i64) (dim i64)) -> (res/Result SlabPrep str)
-    (if (not (ann-vec-finite? data))
-      (res/Err "ann: non-finite vector entry")
-      (let* ((stride (ann-row-stride dim))
-             (nc (compute-all-norms data 0 n dim 0.0 t (f64-vec-make n 0.0)))
-             (raw-norms (at nc 0))
-             (max-n2 (at nc 1))
-             (all-nz (at nc 2))
-             (ns (imin n 64))
-             (empty-c (f64-vec-make 0 0.0)))
-        (cond
-          ((fx= mc 0)
-           (let* ((mu (sample-mean-loop data raw-norms n dim ns 0 nil (f64-vec-make dim 0.0)))
-                  (mu-n2 (f64-vec-dot mu mu))
-                  (var-est (sample-max-var data raw-norms mu n dim ns 0 nil 0.0)))
-             (if (f64> mu-n2 (f64* 4.0 var-est))
-               (let* ((max-cn2 (all-max-shifted-n2 data raw-norms mu 0 n dim nil 0.0))
-                      (sc (ann-pow2-scale max-cn2))
-                      (s2 (f64* sc sc)))
-                 (if (or (not (ann-finite? s2)) (not (f64> s2 0.0)) (f64> (f64* max-cn2 s2) 1.0e34))
-                   (res/Err "ann: centered vector magnitude exceeds f32 range")
-                   (let ((pr (build-centered-slab! data raw-norms mu sc nil 0 n dim stride
-                               (f32-vec-make (fx* n stride) 0.0) (f64-vec-make n 0.0))))
-                     (res/Ok (make-slabprep (car pr) (cdr pr) mu sc 0)))))
-               (let* ((sc (ann-pow2-scale max-n2))
-                      (s2 (f64* sc sc)))
-                 (if (or (not (ann-finite? s2)) (not (f64> s2 0.0)) (f64> (f64* max-n2 s2) 1.0e34))
-                   (res/Err "ann: vector magnitude exceeds f32 range")
-                   (let ((pr (build-scaled-slab! 0 data raw-norms sc 0 n dim stride
-                               (f32-vec-make (fx* n stride) 0.0) (f64-vec-make n 0.0))))
-                     (res/Ok (make-slabprep (car pr) (cdr pr) empty-c sc 0))))))))
-          ((fx= mc 1)
-           (let* ((mu-u (if all-nz (sample-mean-loop data raw-norms n dim ns 0 t (f64-vec-make dim 0.0)) empty-c))
-                  (mu-un2 (if all-nz (f64-vec-dot mu-u mu-u) 0.0)))
-             (if (and all-nz (f64> mu-un2 0.81))
-               (let* ((max-un2 (all-max-shifted-n2 data raw-norms mu-u 0 n dim t 0.0))
-                      (sc (ann-pow2-scale max-un2))
-                      (pr (build-centered-slab! data raw-norms mu-u sc t 0 n dim stride
-                            (f32-vec-make (fx* n stride) 0.0) (f64-vec-make n 0.0))))
-                 (res/Ok (make-slabprep (car pr) (cdr pr) mu-u sc 0)))
-               (let ((pr (build-scaled-slab! 1 data raw-norms 1.0 0 n dim stride
-                           (f32-vec-make (fx* n stride) 0.0) (f64-vec-make n 0.0))))
-                 (res/Ok (make-slabprep (car pr) (cdr pr) empty-c 1.0 1))))))
-          (t
-           (let* ((sc (ann-pow2-scale max-n2))
-                  (s2 (f64* sc sc)))
-             (if (or (not (ann-finite? s2)) (not (f64> s2 0.0)) (f64> (f64* max-n2 s2) 1.0e34))
-               (res/Err "ann: vector magnitude exceeds f32 range")
-               (let ((pr (build-scaled-slab! 2 data raw-norms sc 0 n dim stride
-                           (f32-vec-make (fx* n stride) 0.0) (f64-vec-make n 0.0))))
-                 (res/Ok (make-slabprep (car pr) (cdr pr) empty-c sc 2))))))))))
+    (let* ((stride (ann-row-stride dim))
+           (nc (compute-all-norms data 0 n dim 0.0 t (f64-vec-make n 0.0))))
+      (if (or (not (at nc 3)) (not (ann-tail-finite? data (fx* n dim) (f32-vec-len data))))
+        (res/Err "ann: non-finite vector entry")
+        (let* ((raw-norms (at nc 0))
+               (max-n2 (at nc 1))
+               (all-nz (at nc 2))
+               (ns (imin n 64))
+               (empty-c (f64-vec-make 0 0.0)))
+          (cond
+            ((fx= mc 0)
+             (let* ((mu (sample-mean-loop data raw-norms n dim ns 0 nil (f64-vec-make dim 0.0)))
+                    (mu-n2 (f64-vec-dot mu mu))
+                    (var-est (sample-max-var data raw-norms mu n dim ns 0 nil 0.0)))
+               (if (f64> mu-n2 (f64* 4.0 var-est))
+                 (let* ((max-cn2 (all-max-shifted-n2 data raw-norms mu 0 n dim nil 0.0))
+                        (sc (ann-pow2-scale max-cn2))
+                        (s2 (f64* sc sc)))
+                   (if (or (not (ann-finite? s2)) (not (f64> s2 0.0)) (f64> (f64* max-cn2 s2) 1.0e34))
+                     (res/Err "ann: centered vector magnitude exceeds f32 range")
+                     (let ((pr (build-centered-slab! data raw-norms mu sc nil 0 n dim stride
+                                 (f32-vec-make (fx* n stride) 0.0) (f64-vec-make n 0.0))))
+                       (res/Ok (make-slabprep (car pr) (cdr pr) mu sc 0)))))
+                 (let* ((sc (ann-pow2-scale max-n2))
+                        (s2 (f64* sc sc)))
+                   (if (or (not (ann-finite? s2)) (not (f64> s2 0.0)) (f64> (f64* max-n2 s2) 1.0e34))
+                     (res/Err "ann: vector magnitude exceeds f32 range")
+                     (let ((pr (build-scaled-slab! 0 data raw-norms sc 0 n dim stride
+                                 (f32-vec-make (fx* n stride) 0.0) (f64-vec-make n 0.0))))
+                       (res/Ok (make-slabprep (car pr) (cdr pr) empty-c sc 0))))))))
+            ((fx= mc 1)
+             (let* ((mu-u (if all-nz (sample-mean-loop data raw-norms n dim ns 0 t (f64-vec-make dim 0.0)) empty-c))
+                    (mu-un2 (if all-nz (f64-vec-dot mu-u mu-u) 0.0)))
+               (if (and all-nz (f64> mu-un2 0.81))
+                 (let* ((max-un2 (all-max-shifted-n2 data raw-norms mu-u 0 n dim t 0.0))
+                        (sc (ann-pow2-scale max-un2))
+                        (pr (build-centered-slab! data raw-norms mu-u sc t 0 n dim stride
+                              (f32-vec-make (fx* n stride) 0.0) (f64-vec-make n 0.0))))
+                   (res/Ok (make-slabprep (car pr) (cdr pr) mu-u sc 0)))
+                 (let ((pr (build-scaled-slab! 1 data raw-norms 1.0 0 n dim stride
+                             (f32-vec-make (fx* n stride) 0.0) (f64-vec-make n 0.0))))
+                   (res/Ok (make-slabprep (car pr) (cdr pr) empty-c 1.0 1))))))
+            (t
+             (let* ((sc (ann-pow2-scale max-n2))
+                    (s2 (f64* sc sc)))
+               (if (or (not (ann-finite? s2)) (not (f64> s2 0.0)) (f64> (f64* max-n2 s2) 1.0e34))
+                 (res/Err "ann: vector magnitude exceeds f32 range")
+                 (let ((pr (build-scaled-slab! 2 data raw-norms sc 0 n dim stride
+                             (f32-vec-make (fx* n stride) 0.0) (f64-vec-make n 0.0))))
+                   (res/Ok (make-slabprep (car pr) (cdr pr) empty-c sc 2)))))))))))
 
   ;; Builds an uncentered augmented SIMD slab (stride = (dim+8)&-8) and exact f64 norms2 from flat f32-vec data.
   (def ann-build-slab ((mc i64) (data f32-vec) (n i64) (dim i64)) -> (res/Result (pair f32-vec f64-vec) str)
-    (if (not (ann-vec-finite? data))
-      (res/Err "ann: non-finite vector entry")
-      (let* ((stride (ann-row-stride dim))
-             (nc (compute-all-norms data 0 n dim 0.0 t (f64-vec-make n 0.0)))
-             (raw-norms (at nc 0))
-             (max-n2 (at nc 1)))
-        (if (and (not (fx= mc 1)) (f64> max-n2 1.0e34))
-          (res/Err "ann: vector magnitude exceeds f32 norm range")
-          (res/Ok (build-scaled-slab! mc data raw-norms 1.0 0 n dim stride
-                    (f32-vec-make (fx* n stride) 0.0) (f64-vec-make n 0.0)))))))
+    (let* ((stride (ann-row-stride dim))
+           (nc (compute-all-norms data 0 n dim 0.0 t (f64-vec-make n 0.0))))
+      (if (or (not (at nc 3)) (not (ann-tail-finite? data (fx* n dim) (f32-vec-len data))))
+        (res/Err "ann: non-finite vector entry")
+        (let ((raw-norms (at nc 0))
+              (max-n2 (at nc 1)))
+          (if (and (not (fx= mc 1)) (f64> max-n2 1.0e34))
+            (res/Err "ann: vector magnitude exceeds f32 norm range")
+            (res/Ok (build-scaled-slab! mc data raw-norms 1.0 0 n dim stride
+                      (f32-vec-make (fx* n stride) 0.0) (f64-vec-make n 0.0))))))))
 
-  ;; Writes augmented query form for src[soff..soff+dim) into dst[0..stride) in place.
+  ;; 4x-unrolled #505-BCE scaled query-form writer for lanes [j..dim4).
+  (def- qform-scale4! ((src f32-vec) (soff i64) (scale f64) (j i64) (dim4 i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= j dim4)
+      dst
+      (let* ((s0 (fx+ soff j))
+             (v0 (f64* scale (f32-vec-ref src s0)))
+             (v1 (f64* scale (f32-vec-ref src (fx+ s0 1))))
+             (v2 (f64* scale (f32-vec-ref src (fx+ s0 2))))
+             (v3 (f64* scale (f32-vec-ref src (fx+ s0 3))))
+             ((d1 !f32-vec) (f32-vec-set dst j v0))
+             ((d2 !f32-vec) (f32-vec-set d1 (fx+ j 1) v1))
+             ((d3 !f32-vec) (f32-vec-set d2 (fx+ j 2) v2)))
+        (qform-scale4! src soff scale (fx+ j 4) dim4 (f32-vec-set d3 (fx+ j 3) v3)))))
+
+  ;; Scalar tail for ann-qform-into! scaling lanes [j..dim).
+  (def- qform-scale1! ((src f32-vec) (soff i64) (scale f64) (j i64) (dim i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= j dim)
+      dst
+      (qform-scale1! src soff scale (fx+ j 1) dim
+        (f32-vec-set dst j (f64* scale (f32-vec-ref src (fx+ soff j)))))))
+
+  ;; Zero-pads trailing alignment lanes [j..stride) of an augmented query form.
+  (def- qform-zero-pad! ((j i64) (stride i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= j stride)
+      dst
+      (qform-zero-pad! (fx+ j 1) stride (f32-vec-set dst j 0.0))))
+
+  ;; Writes augmented query form for src[soff..soff+dim) into dst[j..stride) in place, preserving stride bounds and untouched lanes < j.
   (def ann-qform-into! ((mc i64) (src f32-vec) (soff i64) (dim i64) (stride i64)
                         (scale f64) (j i64) (dst !f32-vec)) -> !f32-vec
     (cond
       ((fx>= j stride) dst)
       ((fx< j dim)
-       (ann-qform-into! mc src soff dim stride scale (fx+ j 1)
-         (f32-vec-set dst j (f64* scale (f32-vec-ref src (fx+ soff j))))))
+       (let* ((lim (imin dim stride))
+              (end4 (fx+ j (fxand (fx- lim j) -4)))
+              ((d1 !f32-vec) (qform-scale4! src soff scale j end4 dst))
+              ((d2 !f32-vec) (qform-scale1! src soff scale end4 lim d1))
+              ((d3 !f32-vec) (if (fx< dim stride) (f32-vec-set d2 dim (if (fx= mc 0) 1.0 0.0)) d2)))
+         (qform-zero-pad! (fx+ dim 1) stride d3)))
       ((fx= j dim)
-       (ann-qform-into! mc src soff dim stride scale (fx+ j 1)
-         (f32-vec-set dst j (if (fx= mc 0) 1.0 0.0))))
-      (t
-       (ann-qform-into! mc src soff dim stride scale (fx+ j 1)
-         (f32-vec-set dst j 0.0)))))
+       (qform-zero-pad! (fx+ dim 1) stride (f32-vec-set dst dim (if (fx= mc 0) 1.0 0.0))))
+      (t (qform-zero-pad! j stride dst))))
 
   ;; Writes centered-and-scaled augmented query form -2 * (w * src[soff+j] - center[j]) * scale into dst[0..stride).
   (def- qform-centered-into! ((src f32-vec) (soff i64) (w f64) (center f64-vec) (scale f64)
@@ -493,8 +555,8 @@
                    (t -1.0))))
       (ann-qform-into! mc q qoff dim stride scale 0 (f32-vec-make stride 0.0))))
 
-  ;; Builds the transformed augmented query form matching SearchCtx's (mc, slab-mc, center, scale).
-  (def- search-qform ((sc SearchCtx) (q f32-vec) (qoff i64) (qn2 f64)) -> f32-vec
+  ;; Writes the transformed augmented query form matching SearchCtx's (mc, slab-mc, center, scale) into affine qbuf.
+  (def- search-qform-into! ((sc SearchCtx) (q f32-vec) (qoff i64) (qn2 f64) (qbuf !f32-vec)) -> !f32-vec
     (let ((mc (searchctx-mc sc))
           (smc (searchctx-slab-mc sc))
           (d (searchctx-dim sc))
@@ -503,19 +565,23 @@
           (scale (searchctx-scale sc)))
       (cond
         ((and (fx= mc 0) (fx> (f64-vec-len ctr) 0))
-         (qform-centered-into! q qoff 1.0 ctr scale d stride 0 (f32-vec-make stride 0.0)))
+         (qform-centered-into! q qoff 1.0 ctr scale d stride 0 qbuf))
         ((fx= mc 0)
-         (ann-qform-into! 0 q qoff d stride (f64* -2.0 scale) 0 (f32-vec-make stride 0.0)))
+         (ann-qform-into! 0 q qoff d stride (f64* -2.0 scale) 0 qbuf))
         ((and (fx= mc 1) (fx= smc 0))
          (if (f64> qn2 0.0)
-           (qform-centered-into! q qoff (f64/ 1.0 (f64sqrt qn2)) ctr scale d stride 0 (f32-vec-make stride 0.0))
-           (f32-vec-make stride 0.0)))
+           (qform-centered-into! q qoff (f64/ 1.0 (f64sqrt qn2)) ctr scale d stride 0 qbuf)
+           (qform-zero-pad! 0 stride qbuf)))
         ((fx= mc 1)
          (let ((scq (if (f64> qn2 0.0) (f64/ -1.0 (f64sqrt qn2)) 0.0)))
-           (ann-qform-into! 1 q qoff d stride scq 0 (f32-vec-make stride 0.0))))
+           (ann-qform-into! 1 q qoff d stride scq 0 qbuf)))
         (t
          (let ((qs (ann-pow2-scale qn2)))
-           (ann-qform-into! 2 q qoff d stride (f64- 0.0 qs) 0 (f32-vec-make stride 0.0)))))))
+           (ann-qform-into! 2 q qoff d stride (f64- 0.0 qs) 0 qbuf))))))
+
+  ;; Builds the transformed augmented query form matching SearchCtx's (mc, slab-mc, center, scale).
+  (def- search-qform ((sc SearchCtx) (q f32-vec) (qoff i64) (qn2 f64)) -> f32-vec
+    (search-qform-into! sc q qoff qn2 (f32-vec-make (searchctx-stride sc) 0.0)))
 
   ;; Builds an augmented query form from already-prepared slab row u (cosine rows are already unit-normalized).
   (def- slab-row-qform ((smc i64) (slab f32-vec) (u i64) (dim i64) (stride i64)) -> f32-vec
@@ -530,19 +596,59 @@
       (build-qforms smc slab (fx+ i 1) n dim stride
         (cons (slab-row-qform smc slab i dim stride) acc))))
 
+  ;; 4x-unrolled #505-BCE exact f64 squared L2 loop preserving exact left-to-right summation order.
+  (def- exact-l2-loop4 ((a f32-vec) (ao i64) (b f32-vec) (bo i64) (j i64) (end4 i64) (acc f64)) -> f64
+    (if (fx>= j end4)
+      acc
+      (let* ((a0 (fx+ ao j))
+             (b0 (fx+ bo j))
+             (d0 (f64- (f32-vec-ref a a0) (f32-vec-ref b b0)))
+             (d1 (f64- (f32-vec-ref a (fx+ a0 1)) (f32-vec-ref b (fx+ b0 1))))
+             (d2 (f64- (f32-vec-ref a (fx+ a0 2)) (f32-vec-ref b (fx+ b0 2))))
+             (d3 (f64- (f32-vec-ref a (fx+ a0 3)) (f32-vec-ref b (fx+ b0 3))))
+             (s1 (f64+ (f64+ (f64+ (f64+ acc (f64* d0 d0)) (f64* d1 d1)) (f64* d2 d2)) (f64* d3 d3))))
+        (exact-l2-loop4 a ao b bo (fx+ j 4) end4 s1))))
+
+  ;; Scalar tail for exact-l2-loop4 over remaining 0..3 lanes.
+  (def- exact-l2-loop1 ((a f32-vec) (ao i64) (b f32-vec) (bo i64) (j i64) (dim i64) (acc f64)) -> f64
+    (if (fx>= j dim)
+      acc
+      (let ((d (f64- (f32-vec-ref a (fx+ ao j)) (f32-vec-ref b (fx+ bo j)))))
+        (exact-l2-loop1 a ao b bo (fx+ j 1) dim (f64+ acc (f64* d d))))))
+
   ;; Exact f64 squared L2 distance between a[ao..ao+dim) and b[bo..bo+dim) avoiding cancellation.
   (def ann-exact-l2-at ((a f32-vec) (ao i64) (b f32-vec) (bo i64) (j i64) (dim i64) (acc f64)) -> f64
     (if (fx>= j dim)
       acc
-      (let ((d (f64- (f32-vec-ref a (fx+ ao j)) (f32-vec-ref b (fx+ bo j)))))
-        (ann-exact-l2-at a ao b bo (fx+ j 1) dim (f64+ acc (f64* d d))))))
+      (let ((end4 (fx+ j (fxand (fx- dim j) -4))))
+        (exact-l2-loop1 a ao b bo end4 dim (exact-l2-loop4 a ao b bo j end4 acc)))))
+
+  ;; 4x-unrolled #505-BCE exact f64 dot loop preserving exact left-to-right summation order.
+  (def- exact-dot-loop4 ((a f32-vec) (ao i64) (b f32-vec) (bo i64) (j i64) (end4 i64) (acc f64)) -> f64
+    (if (fx>= j end4)
+      acc
+      (let* ((a0 (fx+ ao j))
+             (b0 (fx+ bo j))
+             (p0 (f64* (f32-vec-ref a a0) (f32-vec-ref b b0)))
+             (p1 (f64* (f32-vec-ref a (fx+ a0 1)) (f32-vec-ref b (fx+ b0 1))))
+             (p2 (f64* (f32-vec-ref a (fx+ a0 2)) (f32-vec-ref b (fx+ b0 2))))
+             (p3 (f64* (f32-vec-ref a (fx+ a0 3)) (f32-vec-ref b (fx+ b0 3))))
+             (s1 (f64+ (f64+ (f64+ (f64+ acc p0) p1) p2) p3)))
+        (exact-dot-loop4 a ao b bo (fx+ j 4) end4 s1))))
+
+  ;; Scalar tail for exact-dot-loop4 over remaining 0..3 lanes.
+  (def- exact-dot-loop1 ((a f32-vec) (ao i64) (b f32-vec) (bo i64) (j i64) (dim i64) (acc f64)) -> f64
+    (if (fx>= j dim)
+      acc
+      (exact-dot-loop1 a ao b bo (fx+ j 1) dim
+        (f64+ acc (f64* (f32-vec-ref a (fx+ ao j)) (f32-vec-ref b (fx+ bo j)))))))
 
   ;; Exact f64 inner product between a[ao..ao+dim) and b[bo..bo+dim).
   (def ann-exact-dot-at ((a f32-vec) (ao i64) (b f32-vec) (bo i64) (j i64) (dim i64) (acc f64)) -> f64
     (if (fx>= j dim)
       acc
-      (ann-exact-dot-at a ao b bo (fx+ j 1) dim
-        (f64+ acc (f64* (f32-vec-ref a (fx+ ao j)) (f32-vec-ref b (fx+ bo j)))))))
+      (let ((end4 (fx+ j (fxand (fx- dim j) -4))))
+        (exact-dot-loop1 a ao b bo end4 dim (exact-dot-loop4 a ao b bo j end4 acc)))))
 
   ;; Exact f64 squared L2 between transformed query (w * q[qoff+j] - center[j]) * scale and slab row [soff..).
   (def- exact-l2-centered ((q f32-vec) (qoff i64) (w f64) (center f64-vec) (scale f64)
@@ -787,7 +893,7 @@
       (f64-beam-reset (f64-vec-set s (fx- sl 1) g) 520 ef ccap)))
 
   ;; Scores neighbor block g[off..off+cnt) against query form q and keeps the closest single neighbor in beam tb.
-  (def- hop-best ((s !f64-vec) (q f32-vec) (slab f32-vec) (stride i64) (g i32-vec)
+  (def- hop-best ((s !f64-vec) (q &f32-vec) (slab f32-vec) (stride i64) (g i32-vec)
                   (off i64) (cnt i64) (tb i64) (eu u8-vec)) -> !f64-vec
     (let* (((s0 !f64-vec) (f64-beam-reset s tb 1 0)))
       (if (fx<= cnt 0)
@@ -1201,7 +1307,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Greedy upper-layer descent from max-layer down to layer 1, with defensive level and degree caps.
-  (def- hq-greedy ((s !f64-vec) (sc SearchCtx) (qf f32-vec) (cur i64) (ckey f64)
+  (def- hq-greedy ((s !f64-vec) (sc SearchCtx) (qf &f32-vec) (cur i64) (ckey f64)
                    (layer i64) (hops i64) (tb i64) (eu u8-vec)) -> !f64-vec
     (cond
       ((fx<= layer 0) (f64-vec-set s 517 (f64 cur)))
@@ -1235,12 +1341,11 @@
                  (d (search-exact-dist sc q qoff qn2 id)))
             (extract-hits s sc q qoff qn2 (fx+ j 1) k (cons (make-annhit id d) acc)))))))
 
-  ;; Runs greedy descent + layer-0 beam search for one query into affine scratch s, returning sorted beam s.
-  (def- search-one-beam ((s !f64-vec) (sc SearchCtx) (q f32-vec) (qoff i64) (qn2 f64)
+  ;; Runs greedy descent + layer-0 beam search for one query into affine scratch s using prefilled query form qf.
+  (def- search-one-beam ((s !f64-vec) (sc SearchCtx) (qf &f32-vec)
                          (k i64) (ef i64) (ccap i64) (tb i64) (sl i64)
                          (eu u8-vec) (tmp i32-vec)) -> !f64-vec
     (let* ((stride (searchctx-stride sc))
-           (qf (search-qform sc q qoff qn2))
            (ep (searchctx-ep sc))
            (epk (f32-vec-dot-at qf 0 (searchctx-slab sc) (fx* ep stride) stride))
            ((sg !f64-vec) (hq-greedy s sc qf ep epk (searchctx-max-layer sc) 0 tb eu))
@@ -1255,8 +1360,9 @@
   ;; Executes one single query and returns its canonically sorted AnnHit vector.
   (def- search-one-hits ((sc SearchCtx) (q f32-vec) (qn2 f64) (k i64) (ef i64)
                          (ccap i64) (tb i64) (sl i64)) -> (vec AnnHit)
-    (let ((s (search-one-beam (make-scratch (searchctx-n sc) sl) sc q 0 qn2 k ef ccap tb sl
-               (u8-vec-make 0 0) (i32-vec-make 1 0))))
+    (let* ((qf (search-qform sc q 0 qn2))
+           (s (search-one-beam (make-scratch (searchctx-n sc) sl) sc qf k ef ccap tb sl
+                (u8-vec-make 0 0) (i32-vec-make 1 0))))
       (extract-hits s sc q 0 qn2 0 k nil)))
 
   ;; Builds SearchCtx using empty skip mask when live-count == n (enables fastest pool walk).
@@ -1376,32 +1482,32 @@
                         (res/Err "hnsw: query scratch exceeds AnnLimits max-lanes")
                         (res/Ok (search-one-hits sc query qn2 ki efi ccap (car lay) (cdr lay)))))))))))))))
 
-  ;; Extracts query i's top-k hits while preserving affine ownership of scratch s, then advances to i+1.
-  (def- extract-and-next ((s !f64-vec) (sc SearchCtx) (queries f32-vec) (qnorms f64-vec)
+  ;; Extracts query i's top-k hits while preserving affine ownership of scratch s and qbuf, then advances to i+1.
+  (def- extract-and-next ((s !f64-vec) (qbuf !f32-vec) (sc SearchCtx) (queries f32-vec) (qnorms f64-vec)
                          (i i64) (hi i64) (d i64) (k i64) (ef i64) (ccap i64) (tb i64) (sl i64)
                          (eu u8-vec) (tmp i32-vec) (j i64) (hacc (list AnnHit))
                          (acc (list (vec AnnHit)))) -> (list (vec AnnHit))
     (if (fx>= j k)
-      (search-chunk-loop s sc queries qnorms (fx+ i 1) hi d k ef ccap tb sl eu tmp
+      (search-chunk-loop s qbuf sc queries qnorms (fx+ i 1) hi d k ef ccap tb sl eu tmp
         (cons (ann-sort-hits hacc) acc))
       (let ((key (f64-vec-ref s (fx+ 524 (fx* 2 j)))))
         (if (not (f64< key 1.0e299))
-          (search-chunk-loop s sc queries qnorms (fx+ i 1) hi d k ef ccap tb sl eu tmp
+          (search-chunk-loop s qbuf sc queries qnorms (fx+ i 1) hi d k ef ccap tb sl eu tmp
             (cons (ann-sort-hits hacc) acc))
           (let* ((id (f64->int (f64-vec-ref s (fx+ 525 (fx* 2 j)))))
                  (dist (search-exact-dist sc queries (fx* i d) (f64-vec-ref qnorms i) id)))
-            (extract-and-next s sc queries qnorms i hi d k ef ccap tb sl eu tmp
+            (extract-and-next s qbuf sc queries qnorms i hi d k ef ccap tb sl eu tmp
               (fx+ j 1) (cons (make-annhit id dist) hacc) acc))))))
 
-  ;; Runs queries[i..hi) sequentially reusing one affine !f64-vec scratch (O(1) generation clear per query).
-  (def- search-chunk-loop ((s !f64-vec) (sc SearchCtx) (queries f32-vec) (qnorms f64-vec)
+  ;; Runs queries[i..hi) sequentially reusing one affine !f64-vec scratch and one affine !f32-vec qbuf.
+  (def- search-chunk-loop ((s !f64-vec) (qbuf !f32-vec) (sc SearchCtx) (queries f32-vec) (qnorms f64-vec)
                           (i i64) (hi i64) (d i64) (k i64) (ef i64) (ccap i64) (tb i64) (sl i64)
                           (eu u8-vec) (tmp i32-vec) (acc (list (vec AnnHit)))) -> (list (vec AnnHit))
     (if (fx>= i hi)
       (reverse acc)
-      (let* (((s1 !f64-vec) (search-one-beam s sc queries (fx* i d) (f64-vec-ref qnorms i)
-                              k ef ccap tb sl eu tmp)))
-        (extract-and-next s1 sc queries qnorms i hi d k ef ccap tb sl eu tmp 0 nil acc))))
+      (let* (((qb1 !f32-vec) (search-qform-into! sc queries (fx* i d) (f64-vec-ref qnorms i) qbuf))
+             ((s1 !f64-vec) (search-one-beam s sc qb1 k ef ccap tb sl eu tmp)))
+        (extract-and-next s1 qb1 sc queries qnorms i hi d k ef ccap tb sl eu tmp 0 nil acc))))
 
   ;; Flattens chunk result lists into one contiguous (vec (vec AnnHit)).
   (def- flatten-hit-chunks ((parts (vec (list (vec AnnHit)))) (i i64) (n i64)
@@ -1451,14 +1557,16 @@
                         ((fx> (scratch-lanes n (cdr lay)) (ann-fix (annlimits-max-lanes lim)))
                          (res/Err "hnsw: query scratch exceeds AnnLimits max-lanes"))
                         ((or (fx<= nt 1) (fx<= nq 1))
-                         (res/Ok (apply vec (search-chunk-loop (make-scratch n (cdr lay)) sc queries qnorms
+                         (res/Ok (apply vec (search-chunk-loop (make-scratch n (cdr lay))
+                                              (f32-vec-make (searchctx-stride sc) 0.0) sc queries qnorms
                                               0 nq d ki efi ccap (car lay) (cdr lay)
                                               (u8-vec-make 0 0) (i32-vec-make 1 0) nil))))
                         (t
                          (let* ((ranges (ann-chunk-ranges nq nt))
                                 (parts (pmap-vec
                                          (lambda ((rg (pair i64 i64))) -> (list (vec AnnHit))
-                                           (search-chunk-loop (make-scratch n (cdr lay)) sc queries qnorms
+                                           (search-chunk-loop (make-scratch n (cdr lay))
+                                             (f32-vec-make (searchctx-stride sc) 0.0) sc queries qnorms
                                              (car rg) (cdr rg) d ki efi ccap (car lay) (cdr lay)
                                              (u8-vec-make 0 0) (i32-vec-make 1 0) nil))
                                          ranges)))

@@ -1,7 +1,7 @@
 ;;; tests/db/w14_chaos_c10_test.aln -- AlienDB Wave 14 Cycle 10 Property, Differential & Chaos Swarm
 ;;; Runs 3,500 genuine 1-to-1 randomized trials across 5 swarms (--acr --strict-types -O2):
 ;;;   Swarm 1 (700 trials): pager_vacuum + pager_inline batch codec + real strace EIO/ENOSPC/KILL sweep.
-;;;   Swarm 2 (700 trials): wasm_release strip + load-ordered-lanes + embed_wasm_wal + real wasm32 on Node.
+;;;   Swarm 2 (700 trials): native --wasm-strip + load-ordered-lanes + embed_wasm_wal + real wasm32 on Node.
 ;;;   Swarm 3 (700 trials): dw_dist_htap (4- & 8-shard) + backup_enc Suite 1 & Suite 2 (AES-256-GCM-SIV).
 ;;;   Swarm 4 (700 trials): live 4-shard TCP & mTLS distributed AQL joins (BJOIN/CJOIN/agg) & SIDX.
 ;;;   Swarm 5 (700 trials): live 4x3 replicated reactive change streams + leaderless-window failover.
@@ -15,7 +15,6 @@
 (import db.pager_schema :as ps)
 (import db.pager_vacuum :as pv)
 (import db.pager_inline :as il)
-(import db.wasm_release :as wr)
 (import db.embed_wasm_accounts :as acc)
 (import db.embed_wasm_wal :as wwal)
 (import db.dw_dist_htap :as dht)
@@ -382,44 +381,59 @@
         (s1-strace-loop strace-bin exe (cat d3 "/base") d3 specs m3 0 t3)))))
 
 ;; ---------------------------------------------------------------------------
-;; Swarm 2 (700 trials): wasm_release + load-ordered-lanes + wasm_wal + Node
+;; Swarm 2 (700 trials): native --wasm-strip + load-ordered-lanes + wasm_wal + Node
 ;; ---------------------------------------------------------------------------
 
-;; Encode a small non-negative integer (< 16384) as ULEB128.
-(def- s2-uleb ((v i64)) -> str
-  (if (fx< v 128) (bytes-byte v) (cat (bytes-byte (fxor (fxand v 127) 128)) (bytes-byte (fxshr v 7)))))
+;; Decode a ULEB128 u32 at pos, returning (value . next) or nil when truncated or longer than 5 bytes.
+(def- s2-uleb-at ((raw str) (pos i64) (shift i64) (acc i64)) -> (? (pair i64 i64))
+  (cond
+    ((or (fx>= pos (len raw)) (fx> shift 28)) nil)
+    ((fx< (byte raw pos) 128) (cons (fxor acc (fxshl (byte raw pos) shift)) (fx+ pos 1)))
+    (t (s2-uleb-at raw (fx+ pos 1) (fx+ shift 7) (fxor acc (fxshl (fxand (byte raw pos) 127) shift))))))
 
-;; Build one Wasm section (id, payload).
-(def- s2-wasm-sec ((id i64) (pay str)) -> str
-  (cat (bytes-byte id) (s2-uleb (len pay)) pay))
+;; Split a Wasm module body (from pos) into its whole sections in order, or nil when malformed.
+(def- s2-sections ((raw str) (pos i64) (acc (list str))) -> (? (list str))
+  (if (fx= pos (len raw)) (reverse acc)
+    (let ((sz (s2-uleb-at raw (fx+ pos 1) 0 0)))
+      (if (or (null sz) (fx> (fx+ (cdr sz) (car sz)) (len raw))) nil
+        (s2-sections raw (fx+ (cdr sz) (car sz)) (cons (sub raw pos (fx+ (cdr sz) (car sz))) acc))))))
 
-;; Build one Wasm custom section (id=0, name, body).
-(def- s2-wasm-custom ((name str) (body str)) -> str
-  (let ((pay (cat (s2-uleb (len name)) name body)))
-    (s2-wasm-sec 0 pay)))
+;; Custom-section name of one whole section, or "" for a non-custom or malformed section.
+(def- s2-custom-name ((sec str)) -> str
+  (let* ((sz (if (fx= (byte sec 0) 0) (s2-uleb-at sec 1 0 0) nil))
+         (nm (if sz (s2-uleb-at sec (cdr sz) 0 0) nil)))
+    (if (or (null nm) (fx> (fx+ (cdr nm) (car nm)) (len sec))) "" (sub sec (cdr nm) (fx+ (cdr nm) (car nm))))))
 
-;; Run n randomized wasm_release/strip-debug-sections trials (1 trial each).
-(def- s2-strip-loop ((i i64) (n i64) (rng i64) (tal Tally)) -> Tally (!io !try)
+;; True for the debug custom sections a release strip must drop.
+(def- s2-debug-sec? ((sec str)) -> bool
+  (let ((n (s2-custom-name sec)))
+    (or (equal n "name") (equal n "producers") (equal n "sourceMappingURL"))))
+
+;; Sections of xs without the debug custom sections, preserving order.
+(def- s2-drop-debug ((xs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((s2-debug-sec? (car xs)) (s2-drop-debug (cdr xs) acc))
+    (t (s2-drop-debug (cdr xs) (cons (car xs) acc)))))
+
+;; True when the list holds no debug custom section.
+(def- s2-no-debug? ((xs (list str))) -> bool
+  (cond ((null xs) t) ((s2-debug-sec? (car xs)) nil) (t (s2-no-debug? (cdr xs)))))
+
+;; Run n randomized trials checking that the native --wasm-strip build equals the plain build minus debug sections.
+;; Every 10th trial compares whole section lists; the others compare one random surviving section byte-for-byte.
+(def- s2-strip-loop ((plain str) (stripped str) (i i64) (n i64) (rng i64) (tal Tally)) -> Tally !io
   (if (fx>= i n) tal
-    (let* ((r1 (rng-next rng)) (hdr (cat (bytes-u32 1836278016) (bytes-u32 1)))
-           (s-type (s2-wasm-sec 1 (cat "t" (str (rng-mod r1 99)))))
-           (s-code (s2-wasm-sec 10 (cat "code-" (str r1))))
-           (s-keep (s2-wasm-custom "aliendb" (cat "k" (str (rng-mod r1 50)))))
-           (s-dbg1 (s2-wasm-custom "name" (cat "fn_" (str r1))))
-           (s-dbg2 (s2-wasm-custom "producers" "alien-0.1"))
-           (s-dbg3 (s2-wasm-custom "sourceMappingURL" "a.map"))
+    (let* ((r1 (rng-next rng))
+           (ps (s2-sections plain 8 nil)) (ss (s2-sections stripped 8 nil))
+           (want (if ps (s2-drop-debug ps nil) nil))
            (ok (cond
+                 ((or (null ps) (null ss) (not (equal (sub plain 0 8) (sub stripped 0 8)))) nil)
                  ((fx= (fxmod i 10) 0)
-                  (eq (at (xa-try (lambda () (wr/strip-debug-sections (cat "BAD!" (bytes-u32 1))))) 0) 'err))
-                 ((fx= (fxmod i 10) 1)
-                  (eq (at (xa-try (lambda () (wr/strip-debug-sections (cat hdr (bytes-byte 10) (bytes-byte 99) "xy")))) 0) 'err))
-                 (t
-                  (let* ((raw (cat hdr s-type s-dbg1 s-keep s-dbg2 s-code s-dbg3))
-                         (want (cat hdr s-type s-keep s-code))
-                         (got (wr/strip-debug-sections raw))
-                         (got2 (wr/strip-debug-sections got)))
-                    (and (equal got want) (equal got2 got) (fx<= (len got) (len raw))))))))
-      (s2-strip-loop (fx+ i 1) n r1 (tally-add tal ok "s2-wasm-strip")))))
+                  (and (equal ss want) (s2-no-debug? ss) (not (s2-no-debug? ps)) (fx< (len stripped) (len plain))))
+                 (t (let ((k (rng-mod r1 (len want))))
+                      (and (fx= (len ss) (len want)) (equal (nth k ss) (nth k want)) (not (s2-debug-sec? (nth k ss)))))))))
+      (s2-strip-loop plain stripped (fx+ i 1) n r1 (tally-add tal ok "s2-wasm-strip")))))
 
 ;; Build strictly ascending 3-lane vector (pk, bal, code) and reference DbSnap via db-snap-put.
 (def- s2-build-lanes ((i i64) (n i64) (prev i64) (rng i64) (lanes !i64-vec) (ref st/DbSnap))
@@ -580,30 +594,38 @@
       (s2-parse-node-out out (if (fx>= nl 0) (fx+ nl 1) (len out)) (fx+ idx 1) n
         (tally-add tal ok (cat "s2-wasm32-" (str idx)))))))
 
-;; Compile wasm32 --lib driver, strip debug sections with wasm_release, and run 200 trials in Node.
-(def- s2-run-wasm32 ((base str) (tal Tally)) -> Tally (!fs !fs-ro !io !exec)
+;; Compile the wasm32 --lib driver as a plain build and a native --wasm-strip release build.
+(def- s2-build-wasm32 ((base str)) -> (pair str str) (!fs !fs-ro !exec)
+  (let* ((dir (cat base "/s2_wasm")) (_m (sys-exec (list "mkdir" "-p" dir) ""))
+         (aln (cat dir "/driver.aln")) (wasm (cat dir "/driver.wasm")) (stripped (cat dir "/driver_rel.wasm"))
+         (_w1 (write-file aln (s2-wasm-driver-src)))
+         (cmp (sys-exec (list "build/alien" "--target" "wasm32" "--lib" "-O2" "--lib-dir" "lib"
+                              "--wasm-compact" "--wasm-no-eh" "--wasm-min-pages" "16"
+                              "--file" aln "--out-obj" wasm) ""))
+         (_okc (if (fx= (at cmp 0) 0) t (error (cat "s2 wasm32 compile failed: " (at cmp 2)))))
+         (rel (sys-exec (list "build/alien" "--target" "wasm32" "--lib" "-O2" "--lib-dir" "lib"
+                              "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--wasm-min-pages" "16"
+                              "--file" aln "--out-obj" stripped) ""))
+         (_okr (if (fx= (at rel 0) 0) t (error (cat "s2 wasm32 --wasm-strip compile failed: " (at rel 2))))))
+    (cons wasm stripped)))
+
+;; Run the natively stripped driver's 200 wasm32 trials in Node.
+(def- s2-run-wasm32 ((base str) (stripped str) (tal Tally)) -> Tally (!fs !fs-ro !io !exec)
   (let ((node-bin (find-tool "/usr/local/bin/node" "node")))
     (if (fx= (len node-bin) 0)
       (progn (print "[SKIP] s2-wasm32: node not found") tal)
-      (let* ((dir (cat base "/s2_wasm")) (_m (sys-exec (list "mkdir" "-p" dir) ""))
-             (aln (cat dir "/driver.aln")) (wasm (cat dir "/driver.wasm"))
-             (stripped (cat dir "/driver_rel.wasm")) (cjs (cat dir "/run.cjs"))
-             (_w1 (write-file aln (s2-wasm-driver-src))) (_w2 (write-file cjs (s2-node-runner-src)))
-             (cmp (sys-exec (list "build/alien" "--target" "wasm32" "--lib" "-O2" "--lib-dir" "lib"
-                                  "--file" aln "--out-obj" wasm) ""))
-             (_okc (if (fx= (at cmp 0) 0) t (error (cat "s2 wasm32 compile failed: " (at cmp 2)))))
-             (raw-wasm (read-file wasm))
-             (_w3 (write-file stripped (wr/strip-debug-sections raw-wasm)))
+      (let* ((cjs (cat base "/s2_wasm/run.cjs")) (_w2 (write-file cjs (s2-node-runner-src)))
              (run (sys-exec (list node-bin cjs stripped) ""))
              (_okr (if (fx= (at run 0) 0) t (error (cat "s2 node wasm32 failed: " (at run 2))))))
         (s2-parse-node-out (at run 1) 0 0 200 tal)))))
 
-;; Execute Swarm 2 (700 trials): 200 wasm_release + 150 lanes/colseg + 150 native WAL + 200 wasm32 Node.
+;; Execute Swarm 2 (700 trials): 200 --wasm-strip + 150 lanes/colseg + 150 native WAL + 200 wasm32 Node.
 (def- run-swarm2 ((base str)) -> Tally (!fs !fs-ro !io !try !exec)
-  (->> (s2-strip-loop 0 200 24001 (make-tally 0 0))
-    (s2-lanes-loop 0 150 24101)
-    (s2-wal-loop (s2-wal-tmpl) 0 150 24201)
-    (s2-run-wasm32 base)))
+  (let ((bins (s2-build-wasm32 base)))
+    (->> (s2-strip-loop (read-file (car bins)) (read-file (cdr bins)) 0 200 24001 (make-tally 0 0))
+      (s2-lanes-loop 0 150 24101)
+      (s2-wal-loop (s2-wal-tmpl) 0 150 24201)
+      (s2-run-wasm32 base (cdr bins)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Swarm 3 (700 trials): dw_dist_htap (350) + backup_enc Suite 1 & 2 (350)
@@ -1046,7 +1068,7 @@
   (let* ((a0 (net/acr-monotonic-ns)) (s1 (run-swarm1 exe base))
          (_1 (print (cat "[SWARM 1] pager_vacuum + inline codec + strace: " (str (tally-pass s1)) "/700 PASS (" (str (elapsed-ms a0)) " ms)")))
          (a1 (net/acr-monotonic-ns)) (s2 (run-swarm2 base))
-         (_2 (print (cat "[SWARM 2] wasm_release + lanes + wal + wasm32: " (str (tally-pass s2)) "/700 PASS (" (str (elapsed-ms a1)) " ms)")))
+         (_2 (print (cat "[SWARM 2] --wasm-strip + lanes + wal + wasm32: " (str (tally-pass s2)) "/700 PASS (" (str (elapsed-ms a1)) " ms)")))
          (a2 (net/acr-monotonic-ns)) (s3 (run-swarm3))
          (_3 (print (cat "[SWARM 3] dw_dist_htap + backup_enc S1/S2: " (str (tally-pass s3)) "/700 PASS (" (str (elapsed-ms a2)) " ms)")))
          (a3 (net/acr-monotonic-ns)) (s4 (run-swarm4 exe base))

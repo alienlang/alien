@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 58 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 81 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6,6 +6,7 @@ const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === /
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
@@ -26,8 +27,31 @@ function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DC
   }
   return Uint8Array.from(out);
 }
+function al_idx(i) { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
 function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
+}
+function al_mod(a, b) { // integer floored modulo: result has the sign of b
+  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
+  if (b === 0n) throw new Error("division by zero");
+  const m = a % b;
+  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -308,7 +332,7 @@ function xaBeX64TrampUnmarshalRet(retTy, outerOff, cSym, acc) {
 
 /** Emit SysV gs: x86-64 C-ABI export trampoline IR by delegating to the unified FFI v2 trampoline. */
 function xaBeX64EmitExportCTrampLblOpts(exportDecl, libPfx, alienFnLbl) {
-  return xaBeX64EmitExportCTrampSysvV2(xaFfiExpCSym(exportDecl), (stringp(alienFnLbl) ? alienFnLbl : al_str(xaFfiExpAlienFn(exportDecl))), xaFfiExpParams(exportDecl), al_str(xaFfiExpRet(exportDecl)), null);
+  return xaBeX64EmitExportCTrampSysvV2Err(xaFfiExpCSym(exportDecl), (stringp(alienFnLbl) ? alienFnLbl : al_str(xaFfiExpAlienFn(exportDecl))), xaFfiExpParams(exportDecl), al_str(xaFfiExpRet(exportDecl)), null, xaFfiExpOnError(exportDecl));
 }
 
 /** Emit x86-64 C-ABI export trampoline IR for one export-c declaration targeting resolved AIR label alien-fn-lbl. */
@@ -1124,15 +1148,32 @@ function xaBeX64Win64RestoreXmms(k, acc) {
   }
 }
 
-/** Emit Win64 C-ABI export-c / callback trampoline (saves nonvol GPRs + xmm6..15, preserves LastError, pins r15=tc). */
-function xaBeX64EmitExportCTrampWin64(cSym, alienFn, params, retTy) {
+/** Emit the C-ABI error return sentinel into rax (plus xmm0=0 for f32/f64); on-err=0 keeps xor eax, eax byte-identical. */
+function xaBeX64TrampErrRetOnto(retTy, onErr, acc) {
+  const fpRetP = (al_equal(retTy, "f64") || al_equal(retTy, "f32"));
+  const r0 = (
+    ((onErr === null) || al_equal(onErr, 0n))
+      ? cons([163n, 0n, 0n], acc)
+      : cons([4n, 0n, onErr], acc)
+  );
+  if (al_truthy(fpRetP)) {
+    return cons([168n, 0n, 0n], r0);
+  } else {
+    return r0;
+  }
+}
+
+/**
+ * Emit Win64 C-ABI export-c / callback trampoline with explicit `:on-error` sentinel (saves nonvol GPRs + xmm6..15,
+ * preserves LastError, pins r15=tc).
+ */
+function xaBeX64EmitExportCTrampWin64Err(cSym, alienFn, params, retTy, onErr) {
   const nparams = xaListLen(params);
   const mSlots = ((nparams > 0n) ? nparams : 1n);
   const baseOff = al_wrap((-16n - al_wrap((mSlots * 8n))));
   const outerOff = al_wrap((baseOff - 120n));
   const rawFrame = al_wrap((al_wrap((mSlots * 8n)) + 128n));
   const frameSz = (((rawFrame & 15n) === 0n) ? rawFrame : al_wrap((rawFrame + 8n)));
-  const fpRetP = (al_equal(retTy, "f64") || al_equal(retTy, "f32"));
   const tcOffs = [208n, 63392n, 320n, 504n, 344n, 352n, 360n, 376n, 384n, 392n, 65496n, 200n, 216n, 224n, 70064n];
   const lFail = (".Ltramp_fail_" + cSym);
   const lCatch = (".Ltramp_catch_" + cSym);
@@ -1269,14 +1310,7 @@ function xaBeX64EmitExportCTrampWin64(cSym, alienFn, params, retTy) {
     const __th_7 = cons([71n, 70040n, 11n], __th_6);
     return cons([2n, 10n, 5n, outerOff], __th_7);
   })();
-  const a18 = (() => {
-    const z1 = cons([163n, 0n, 0n], a17);
-    if (al_truthy(fpRetP)) {
-      return cons([168n, 0n, 0n], z1);
-    } else {
-      return z1;
-    }
-  })();
+  const a18 = xaBeX64TrampErrRetOnto(retTy, onErr, a17);
   const a19 = xaBeX64Win64RestoreXmms(6n, cons([1n, 4n, 10n], a18));
   const a20 = (() => {
     const __th_1 = a19;
@@ -1291,12 +1325,7 @@ function xaBeX64EmitExportCTrampWin64(cSym, alienFn, params, retTy) {
     const __th_10 = cons([19n, 3n], __th_9);
     return cons([21n], __th_10);
   })();
-  const a21 = (() => {
-    const __th_1 = a20;
-    const __th_2 = cons([0n, lFail], __th_1);
-    return cons([163n, 0n, 0n], __th_2);
-  })();
-  const a22 = (al_truthy(fpRetP) ? cons([168n, 0n, 0n], a21) : a21);
+  const a22 = xaBeX64TrampErrRetOnto(retTy, onErr, cons([0n, lFail], a20));
   const a23 = xaBeX64Win64RestoreXmms(6n, a22);
   const a24 = (() => {
     const __th_1 = a23;
@@ -1312,6 +1341,11 @@ function xaBeX64EmitExportCTrampWin64(cSym, alienFn, params, retTy) {
     return cons([21n], __th_10);
   })();
   return reverse(a24);
+}
+
+/** Emit Win64 C-ABI export-c / callback trampoline with default zero error sentinel. */
+function xaBeX64EmitExportCTrampWin64(cSym, alienFn, params, retTy) {
+  return xaBeX64EmitExportCTrampWin64Err(cSym, alienFn, params, retTy, 0n);
 }
 
 /**
@@ -1553,10 +1587,11 @@ function xaBeX64TrampSysvCatchOnto(cSym, tcOffs, baseOff, outerOff, tcR15P, acc)
 }
 
 /**
- * Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64),
- * saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot non-reentrant fast path on gs:.
+ * Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64)
+ * and explicit `:on-error` sentinel, saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot
+ * non-reentrant fast path on gs:.
  */
-function xaBeX64EmitExportCTrampSysvV2(cSym, alienFn, params, retTy, tcR15P) {
+function xaBeX64EmitExportCTrampSysvV2Err(cSym, alienFn, params, retTy, tcR15P, onErr) {
   const nparams = xaListLen(params);
   const argCnts = xaBeX64CountParamTys(params, 0n, 0n);
   const ngpr = head(argCnts);
@@ -1566,7 +1601,6 @@ function xaBeX64EmitExportCTrampSysvV2(cSym, alienFn, params, retTy, tcR15P) {
   const outerOff = al_wrap((baseOff - 120n));
   const rawFrame = al_wrap((al_wrap((mSlots * 8n)) + 128n));
   const frameSz = (((rawFrame & 15n) === 0n) ? rawFrame : al_wrap((rawFrame + 8n)));
-  const fpRetP = (al_equal(retTy, "f64") || al_equal(retTy, "f32"));
   const tcOffs = [208n, 63392n, 320n, 504n, 344n, 352n, 360n, 376n, 384n, 392n, 65496n, 200n, 216n, 224n, 70064n];
   const lFail = (".Ltramp_fail_" + cSym);
   const lPrOk = (".Ltramp_prok_" + cSym);
@@ -1655,14 +1689,7 @@ function xaBeX64EmitExportCTrampSysvV2(cSym, alienFn, params, retTy, tcR15P) {
   })();
   const a17 = xaBeX64TrampSysvCatchOnto(cSym, tcOffs, baseOff, outerOff, tcR15P, a14);
   const a18 = (al_truthy(tcR15P) ? a17 : xaBeX64TrampEmitGsRestore(lPrEr, lDnEr, a17));
-  const a19 = (() => {
-    const z1 = cons([163n, 0n, 0n], a18);
-    if (al_truthy(fpRetP)) {
-      return cons([168n, 0n, 0n], z1);
-    } else {
-      return z1;
-    }
-  })();
+  const a19 = xaBeX64TrampErrRetOnto(retTy, onErr, a18);
   const a20 = (() => {
     const __th_1 = a19;
     const __th_2 = cons([1n, 4n, 10n], __th_1);
@@ -1675,12 +1702,7 @@ function xaBeX64EmitExportCTrampSysvV2(cSym, alienFn, params, retTy, tcR15P) {
     const __th_9 = cons([19n, 3n], __th_8);
     return cons([21n], __th_9);
   })();
-  const a21 = (() => {
-    const __th_1 = a20;
-    const __th_2 = cons([0n, lFail], __th_1);
-    return cons([163n, 0n, 0n], __th_2);
-  })();
-  const a22 = (al_truthy(fpRetP) ? cons([168n, 0n, 0n], a21) : a21);
+  const a22 = xaBeX64TrampErrRetOnto(retTy, onErr, cons([0n, lFail], a20));
   const a23 = (() => {
     const __th_1 = a22;
     const __th_2 = cons([11n, 4n, 152n], __th_1);
@@ -1693,6 +1715,11 @@ function xaBeX64EmitExportCTrampSysvV2(cSym, alienFn, params, retTy, tcR15P) {
     return cons([21n], __th_8);
   })();
   return reverse(a23);
+}
+
+/** Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with default zero error sentinel. */
+function xaBeX64EmitExportCTrampSysvV2(cSym, alienFn, params, retTy, tcR15P) {
+  return xaBeX64EmitExportCTrampSysvV2Err(cSym, alienFn, params, retTy, tcR15P, 0n);
 }
 
 /** Count GPR and FP parameters in an export-c parameter list, returning (cons ng nf). */
@@ -1715,14 +1742,15 @@ function xaBeX64EmitExportCTrampLblTd(exportDecl, libPfx, flbl, td) {
   const alienFn = (stringp(flbl) ? flbl : al_str(xaFfiExpAlienFn(exportDecl)));
   const params = xaFfiExpParams(exportDecl);
   const retTy = al_str(xaFfiExpRet(exportDecl));
+  const onErr = xaFfiExpOnError(exportDecl);
   const win64P = ((!(td === null)) ? xaTgtWin64AbiP(td) : null);
   const tcR15P = ((!(td === null)) ? xaTgtTcR15P(td) : null);
   if (al_truthy(win64P)) {
-    return xaBeX64EmitExportCTrampWin64(cSym, alienFn, params, retTy);
+    return xaBeX64EmitExportCTrampWin64Err(cSym, alienFn, params, retTy, onErr);
   } else if (al_truthy(tcR15P)) {
-    return xaBeX64EmitExportCTrampSysvV2(cSym, alienFn, params, retTy, true);
+    return xaBeX64EmitExportCTrampSysvV2Err(cSym, alienFn, params, retTy, true, onErr);
   } else {
-    return xaBeX64EmitExportCTrampSysvV2(cSym, alienFn, params, retTy, null);
+    return xaBeX64EmitExportCTrampSysvV2Err(cSym, alienFn, params, retTy, null, onErr);
   }
 }
 
@@ -2392,5 +2420,457 @@ function xaBeX64DssNhrSelftest() {
   } else {
     throw new Error("x64 selftest: no-heap-regs header save slot dropped by dead-slot-store elimination");
   }
+}
+
+/**
+ * Golden SIB vector move encodings `(ins . hex)` (xa-enc-vsib-raw): rbp / r13 bases at disp 0 keep a disp8 0, rsp /
+ * r12 bases and r12 / r13 indexes, REX.R/X/B and VEX ~R/~X/~B, disp8 and disp32, both SSE and both VEX.256 kinds.
+ */
+// local
+function xaBeX64StVsibGolden() {
+  return [
+    cons([210n, 0n, 0n, 1n, 0n, 0n, 0n], "660f100408"),
+    cons([210n, 15n, 5n, 1n, 0n, 0n, 0n], "66440f107c0d00"),
+    cons([210n, 0n, 13n, 0n, 0n, 0n, 1n], "f3410f6f440500"),
+    cons([210n, 8n, 13n, 12n, -129n, 3n, 1n], "f3470f6f84e57fffffff"),
+    cons([211n, 4n, 0n, 7n, 127n, 3n, 0n], "660f117cc47f"),
+    cons([211n, 12n, 13n, 15n, 128n, 0n, 3n], "c4017e7fbc2c80000000"),
+    cons([210n, 0n, 0n, 1n, 0n, 0n, 2n], "c4e17d100408")
+  ];
+}
+
+/** True when every golden case of `gs` passes the MIR checker and encodes to its bytes at its size-table length. */
+// local
+function xaBeX64StVsibGoldenOk(gs) {
+  if ((gs === null)) {
+    return true;
+  } else if (al_truthy((() => {
+    const chs = xaEncInstRaw(head(head(gs)), 0n, new Map(), null);
+    return (
+      al_equal(xaChunksToHexSafe(reverse(chs)), tail(head(gs))) &&
+      (
+        al_bool((xaInstSize(head(head(gs)), 0n) === xaEncChunksLen(chs, 0n))) &&
+        al_bool((xaBeX64ChkOneInst(head(head(gs)), 0n, null) === null))
+      )
+    );
+  })())) {
+    return xaBeX64StVsibGoldenOk(tail(gs));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Size-table mismatches (from `bad`) over encodings n..16127 of the SIB vector move matrix: bases {rax, rbp, rsp, r8,
+ * r12, r13} x indexes {rax, rcx, rbp, r8, r12, r13} x xmm {0, 7, 8, 15} x scales {1, 8} x displacements {0, 8, 127,
+ * 128, -128, -129, 4096} x kinds 0..3 x load / store.
+ */
+// local
+function xaBeX64StVsibMatrix(n, bad) {
+  if ((n >= 16128n)) {
+    return bad;
+  } else {
+    const q1 = al_wrap(al_div(n, 6n));
+    const q2 = al_wrap(al_div(q1, 6n));
+    const q3 = al_wrap(al_div(q2, 4n));
+    const q4 = al_wrap(al_div(q3, 2n));
+    const q5 = al_wrap(al_div(q4, 7n));
+    const b = nth(al_mod(n, 6n), [0n, 5n, 4n, 8n, 12n, 13n]);
+    const i = nth(al_mod(q1, 6n), [0n, 1n, 5n, 8n, 12n, 13n]);
+    const x = nth(al_mod(q2, 4n), [0n, 7n, 8n, 15n]);
+    const sc = al_wrap((3n * al_mod(q3, 2n)));
+    const d = nth(al_mod(q4, 7n), [0n, 8n, 127n, 128n, -128n, -129n, 4096n]);
+    const k = al_mod(q5, 4n);
+    const ins = ((al_wrap(al_div(q5, 4n)) === 0n) ? [210n, x, b, i, d, sc, k] : [211n, b, i, x, d, sc, k]);
+    return xaBeX64StVsibMatrix(al_wrap((n + 1n)), (
+      (xaInstSize(ins, 0n) === xaEncChunksLen(xaEncInstRaw(ins, 0n, new Map(), null), 0n))
+        ? bad
+        : al_wrap((bad + 1n))
+    ));
+  }
+}
+
+/**
+ * Vector address selection (xa-be-x64-v-mem-addr) over vregs b (r13), i (r12), sp (rsp) and a spilled s: `(base idx
+ * disp sc)` with the scratch-r11 load it emits, or nil when the address needs the slow path.
+ */
+// local
+function xaBeX64StVsibAddr(ob, oo, ext) {
+  const fr = [
+    sym("x64-frame"),
+    null,
+    null,
+    0n,
+    0n,
+    0n,
+    0n,
+    null,
+    null,
+    new Map(),
+    -16n,
+    -24n,
+    -32n,
+    -40n,
+    48n,
+    48n,
+    new Map(),
+    null,
+    new Map(),
+    null,
+    0n,
+    0n,
+    new Map(),
+    0n,
+    0n,
+    new Map()
+  ];
+  const vm = mapPut(mapPut(mapPut(mapPut(new Map(), "s", 3n), "sp", 2n), "i", 1n), "b", 0n);
+  const lm = mapPut(mapPut(mapPut(mapPut(new Map(), 3n, [sym("gc-slot"), 2n]), 2n, "rsp"), 1n, "r12"), 0n, "r13");
+  const ad = xaBeX64VMemAddr(ob, oo, ext, lm, vm, fr, [null, null, xaCmodNew()]);
+  if ((ad === null)) {
+    return null;
+  } else {
+    return [nth(0n, ad), nth(1n, ad), nth(2n, ad), nth(3n, ad), nth(0n, nth(4n, ad))];
+  }
+}
+
+/**
+ * AIR fixture for the vector offset fold (xa-be-x64-vsib-fold-fn): o and p fold into their vector uses, q keeps a
+ * non-vector use and r is returned, so both stay.
+ */
+// local
+function xaBeX64StVsibFoldSrc() {
+  return "(air-module vf\n     (func vf ((b val) (x i64) (y i64)) -> (i64)\n       (attrs (effects read write) (caps))\n       (block entry ((b val) (x i64) (y i64))\n         (= (o i64) (l.add x (i 24)))\n         (= (p i64) (l.sub x (i 8)))\n         (= (q i64) (l.add (i 16) y))\n         (= (r i64) (l.add y (i 8)))\n         (= (v (v f64 2)) (v.load (type (v f64 2)) b o))\n         (v.store (type (v f64 2)) b p v)\n         (= (w (v f64 2)) (v.load (type (v f64 2)) b q))\n         (= (z i64) (l.add r q))\n         (ret z))))";
+}
+
+/**
+ * Selftest of the SIB vector moves 210 / 211: golden encodings, the size table over the whole encoding matrix, MIR
+ * checker rejections (rsp index, kind, scale), address selection (swap, spill, displacement limits) and the fold.
+ */
+function xaBeX64VsibSelftest() {
+  const pr = xaAirParseStr(xaBeX64StVsibFoldSrc());
+  const fn0 = (al_truthy(head(pr)) ? head(xaAirModFuncs(tail(pr))) : null);
+  const fn1 = ((fn0 === null) ? null : xaBeX64VsibFoldFn(fn0));
+  const ins1 = ((fn1 === null) ? null : xaAirBlkInsts(al_vec_ref(xaAirFnBlocks(fn1), 0n)));
+  const vt1 = ((fn1 === null) ? null : xaAirFnValtbl(fn1));
+  if ((al_truthy(xaBeX64StVsibGoldenOk(xaBeX64StVsibGolden())) &&
+    (xaBeX64StVsibMatrix(0n, 0n) === 0n) &&
+    (!(xaBeX64ChkOneInst([210n, 0n, 8n, 4n, 0n, 0n, 0n], 0n, null) === null)) &&
+    (!(xaBeX64ChkOneInst([211n, 8n, 4n, 0n, 0n, 0n, 1n], 0n, null) === null)) &&
+    (!(xaBeX64ChkOneInst([210n, 0n, 8n, 1n, 0n, 0n, 4n], 0n, null) === null)) &&
+    (!(xaBeX64ChkOneInst([211n, 8n, 1n, 0n, 0n, 4n, 0n], 0n, null) === null)) &&
+    al_equal(xaBeX64StVsibAddr([sym("var"), "b"], [sym("var"), "i"], null), [13n, 12n, 0n, 0n, null]) &&
+    al_equal(xaBeX64StVsibAddr([sym("var"), "b"], [sym("var"), "i"], [[sym("imm-i"), -129n]]), [13n, 12n, -129n, 0n, null]) &&
+    al_equal(xaBeX64StVsibAddr([sym("var"), "b"], [sym("var"), "sp"], null), [4n, 13n, 0n, 0n, null]) &&
+    al_equal(xaBeX64StVsibAddr([sym("var"), "s"], [sym("var"), "i"], [[sym("imm-i"), 8n]]), [11n, 12n, 8n, 0n, [[2n, 11n, 5n, -32n]]]) &&
+    al_equal(xaBeX64StVsibAddr([sym("var"), "b"], [sym("imm-i"), 4096n], null), [13n, -1n, 4096n, 0n, null]) &&
+    (xaBeX64StVsibAddr([sym("var"), "b"], [sym("imm-i"), 4294967296n], null) === null) &&
+    (xaBeX64StVsibAddr([sym("var"), "b"], [sym("var"), "i"], [[sym("imm-i"), 2147483648n]]) === null) &&
+    (xaBeX64StVsibAddr([sym("var"), "s"], [sym("var"), "s"], null) === null) &&
+    (!(ins1 === null)) &&
+    (al_len(ins1) === 6n) &&
+    al_equal(tail(xaAirInstArgs(al_vec_ref(ins1, 2n))), [[sym("var"), "b"], [sym("var"), "x"], [sym("imm-i"), 24n]]) &&
+    al_equal(tail(xaAirInstArgs(al_vec_ref(ins1, 3n))), [[sym("var"), "b"], [sym("var"), "x"], [sym("var"), "v"], [sym("imm-i"), -8n]]) &&
+    al_equal(tail(xaAirInstArgs(al_vec_ref(ins1, 4n))), [[sym("var"), "b"], [sym("var"), "q"]]) &&
+    (xaAirVValEntry("o", vt1) === null) &&
+    al_equal(nth(4n, xaAirVValEntry("z", vt1)), 5n))) {
+    return true;
+  } else {
+    throw new Error("x64 selftest: SIB vector move (210 / 211) encoding, selection or offset fold regression");
+  }
+}
+
+/**
+ * AIR fixture of the 256-bit `f64` lowerings the dual-width loop vectorizer emits: loads, broadcasts of a parameter and
+ * of an immediate, `v.sub`, `v.div`, `v.sqrt`, `v.mul`, a store, `v.zeroupper`, and the `avx2-fma` CPU select.
+ */
+// local
+function xaBeX64StAvx2Src() {
+  return "(air-module avx2_ops (attrs privileged)\n     (func t_v4 ((p ptr) (k f64)) -> (i64)\n       (attrs (effects read write sync) noguard)\n       (block b0 ((p ptr) (k f64))\n         (= (h b1) (l.cpu.has (sym avx2-fma)))\n         (= (a (vec f64 4)) (v.load (type (vec f64 4)) p (i 0)))\n         (= (b (vec f64 4)) (v.load (type (vec f64 4)) p (i 32)))\n         (= (c (vec f64 4)) (v.broadcast (type (vec f64 4)) k))\n         (= (d (vec f64 4)) (v.broadcast (type (vec f64 4)) (f 0.5)))\n         (= (e (vec f64 4)) (v.sub a b))\n         (= (f (vec f64 4)) (v.div e c))\n         (= (g (vec f64 4)) (v.sqrt f))\n         (= (q (vec f64 4)) (v.mul g d))\n         (v.store (type (vec f64 4)) p (i 64) q)\n         (v.zeroupper)\n         (= (r i64) (l.zext (type i64) h))\n         (ret r))))";
+}
+
+/** True when some IR list of `irs` contains opcode `op`. */
+// local
+/** @param {bigint} op */
+function xaBeX64StIrsOpP(irs, op) {
+  if ((irs === null)) {
+    return null;
+  } else if (al_truthy(xaBeX64IrHasOpP(head(irs), op))) {
+    return true;
+  } else {
+    return xaBeX64StIrsOpP(tail(irs), op);
+  }
+}
+
+/** True when IR list `ir` loads the cached `rt_has_avx2_fma` flag into a GPR (`(16 r "rt_has_avx2_fma")`). */
+// local
+function xaBeX64StAvx2FlagP(ir) {
+  if ((ir === null)) {
+    return null;
+  } else if ((pairp(head(ir)) && (head(head(ir)) === 16n) && al_equal(nth(2n, head(ir)), "rt_has_avx2_fma"))) {
+    return true;
+  } else {
+    return xaBeX64StAvx2FlagP(tail(ir));
+  }
+}
+
+/**
+ * Golden encodings `(ins . hex)` of the 256-bit `vsubpd` / `vdivpd` (VEX.256 66 0F 5C / 5E) and `vsqrtpd` (51) forms,
+ * low and high registers (VEX ~R / ~X / ~B), each equal to the GNU as encoding of the same instruction.
+ */
+// local
+function xaBeX64StAvx2Golden() {
+  return [
+    cons([212n, 0n, 1n, 2n], "c4e1755cc2"),
+    cons([212n, 8n, 9n, 10n], "c441355cc2"),
+    cons([213n, 15n, 0n, 15n], "c4417d5eff"),
+    cons([213n, 3n, 12n, 4n], "c4e11d5edc"),
+    cons([214n, 0n, 1n], "c4e17d51c1"),
+    cons([214n, 12n, 9n], "c4417d51e1"),
+    cons([214n, 2n, 15n], "c4c17d51d7")
+  ];
+}
+
+/** The loop self-test fixtures of xa-air-opt-lv-st-ms-src after the loop pass (dual-width `f64` rewrites), or nil. */
+// local
+function xaBeX64StAvx2LoopMod() {
+  const pr = xaAirParseStr(("(air-module lv_st (attrs privileged)\n" + (xaAirOptLvStMsSrc() + ")\n")));
+  if (al_truthy(head(pr))) {
+    return xaAirOptLoopMod(tail(pr));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Address forms (xa-be-x64-v-mem-form) of `(bg og b-var otag oimm d0)` cases and their expected forms: every form, a
+ * spilled base and offset (the dual-width compile crash), an rsp pair, a non-variable spilled base and displacements
+ * outside the signed 32-bit range.
+ */
+// local
+function xaBeX64StAvx2Forms() {
+  return [
+    cons([0n, -1n, true, sym("imm-i"), 8n, 0n], sym("imm")),
+    cons([-1n, -1n, true, sym("imm-i"), 8n, 0n], sym("imm-r11")),
+    cons([-1n, -1n, null, sym("imm-i"), 8n, 0n], null),
+    cons([0n, 1n, true, sym("var"), null, 0n], sym("sib")),
+    cons([0n, 4n, true, sym("var"), null, 0n], sym("sib-swap")),
+    cons([4n, 4n, true, sym("var"), null, 0n], null),
+    cons([-1n, 1n, true, sym("var"), null, 0n], sym("b11")),
+    cons([-1n, 4n, true, sym("var"), null, 0n], sym("b11-swap")),
+    cons([-1n, 1n, null, sym("var"), null, 0n], null),
+    cons([0n, -1n, true, sym("var"), null, 0n], sym("o11")),
+    cons([-1n, -1n, true, sym("var"), null, 0n], null),
+    cons([0n, 1n, true, sym("var"), null, 2147483648n], null),
+    cons([0n, -1n, true, sym("imm-i"), 2147483648n, 0n], null),
+    cons([0n, 1n, true, sym("imm-f"), null, 0n], null)
+  ];
+}
+
+/** True when every case of `cs` (xa-be-x64-st-avx2-forms) gets its expected address form. */
+// local
+function xaBeX64StAvx2FormsOk(cs) {
+  if ((cs === null)) {
+    return true;
+  } else if (al_truthy((() => {
+    const a = head(head(cs));
+    return al_eq(xaBeX64VMemForm(nth(0n, a), nth(1n, a), nth(2n, a), nth(3n, a), nth(4n, a), nth(5n, a)), tail(head(cs)));
+  })())) {
+    return xaBeX64StAvx2FormsOk(tail(cs));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * AIR fixture for the synthetic-allocation checks of xa-be-x64-st-avx2-unlowered: a 256-bit load, `f64` broadcast, add
+ * and store, a 128-bit load and a 256-bit `i64` broadcast.
+ */
+// local
+function xaBeX64StAvx2AllocSrc() {
+  return "(air-module avx2_alloc (attrs privileged)\n     (func t_al ((p ptr) (q ptr) (o i64) (k f64)) -> ()\n       (attrs (effects read write) noguard)\n       (block b0 ((p ptr) (q ptr) (o i64) (k f64))\n         (= (a (vec f64 4)) (v.load (type (vec f64 4)) p o))\n         (= (b (vec f64 4)) (v.broadcast (type (vec f64 4)) k))\n         (= (c (vec f64 4)) (v.add a b))\n         (v.store (type (vec f64 4)) q o c)\n         (= (h (vec f64 2)) (v.load (type (vec f64 2)) p o))\n         (= (n (vec f64 4)) (v.min a c))\n         (= (m (vec i64 4)) (v.broadcast (type (vec i64 4)) o))\n         (= (g (vec i8 32)) (v.broadcast (type (vec i8 32)) o))\n         (= (e (vec f32 8)) (v.broadcast (type (vec f32 8)) (f 1.5)))\n         (ret))))";
+}
+
+/** Name -> vreg id map giving the names of `ns` the ids i, i + 1, ... in order. */
+// local
+/** @param {bigint} i */
+function xaBeX64StAvx2Vmap(ns, i, m) {
+  if ((ns === null)) {
+    return m;
+  } else {
+    return xaBeX64StAvx2Vmap(tail(ns), al_wrap((i + 1n)), mapPut(m, head(ns), i));
+  }
+}
+
+/**
+ * Location map (vreg id -> location) of the fixture's values p q o k a b c h n m g e (ids 0..11) from `locs`, nil
+ * entries left unallocated.
+ */
+// local
+/** @param {bigint} i */
+function xaBeX64StAvx2Locs(locs, i, m) {
+  if ((locs === null)) {
+    return m;
+  } else if ((head(locs) === null)) {
+    return xaBeX64StAvx2Locs(tail(locs), al_wrap((i + 1n)), m);
+  } else {
+    return xaBeX64StAvx2Locs(tail(locs), al_wrap((i + 1n)), mapPut(m, i, head(locs)));
+  }
+}
+
+/**
+ * Which fixture instructions (indexes 0..8) xa-be-x64-wide-inst-bad-p reports under the locations `locs`, as a list
+ * of booleans.
+ */
+// local
+function xaBeX64StAvx2Bad(insts, valtbl, vmap, locs) {
+  return xaBeX64StAvx2BadGo(insts, valtbl, vmap, xaBeX64StAvx2Locs(locs, 0n, new Map()), 8n, null);
+}
+
+/** Reports of fixture instructions 0..k under the location map `lm`, consed onto `acc` in index order. */
+// local
+/** @param {bigint} k */
+function xaBeX64StAvx2BadGo(insts, valtbl, vmap, lm, k, acc) {
+  if ((k < 0n)) {
+    return acc;
+  } else {
+    return xaBeX64StAvx2BadGo(insts, valtbl, vmap, lm, al_wrap((k - 1n)), cons(xaBeX64WideInstBadP(al_vec_ref(insts, k), valtbl, vmap, lm), acc));
+  }
+}
+
+/**
+ * Synthetic-allocation checks of the AVX2 dual-width fallback test (xa-be-x64-wide-inst-bad-p): with everything in
+ * registers only the 256-bit min (no dual-width arm emits one) and the `f32` splat of a literal are reported; a load
+ * whose base and offset both sit in stack slots is reported while one spilled address operand (loaded into r11) is
+ * not; an `i64` splat lowers from a register or a slot (through r11) but a `u8` splat only from a register; a spilled
+ * 256-bit result or operand and an unallocated stored value are reported; a 128-bit load never is. Returns the
+ * failure list.
+ */
+// local
+function xaBeX64StAvx2Unlowered() {
+  const pr = xaAirParseStr(xaBeX64StAvx2AllocSrc());
+  const fn = (al_truthy(head(pr)) ? head(xaAirModFuncs(tail(pr))) : null);
+  const insts = ((fn === null) ? null : xaAirBlkInsts(al_vec_ref(xaAirFnBlocks(fn), 0n)));
+  const vt = ((fn === null) ? null : xaAirFnValtbl(fn));
+  const vm = xaBeX64StAvx2Vmap(["p", "q", "o", "k", "a", "b", "c", "h", "n", "m", "g", "e"], 0n, new Map());
+  const rs = ["rdi", "rsi", "rdx", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"];
+  const sl0 = [sym("raw-slot"), 0n];
+  const sl1 = [sym("raw-slot"), 1n];
+  const sl2 = [sym("raw-slot"), 2n, sym("simd")];
+  if ((insts === null)) {
+    return [sym("avx2-alloc-parse")];
+  } else {
+    const __th_1 = null;
+    const __th_2 = cons(
+      (al_truthy(xaBeX64StAvx2FormsOk(xaBeX64StAvx2Forms())) ? null : [sym("avx2-mem-forms")]),
+      __th_1
+    );
+    const __th_3 = cons(
+      (
+        al_equal(xaBeX64StAvx2Bad(insts, vt, vm, rs), [null, null, null, null, null, true, null, null, true])
+          ? null
+          : [sym("avx2-alloc-regs")]
+      ),
+      __th_2
+    );
+    const __th_4 = cons(
+      (
+        al_equal(xaBeX64StAvx2Bad(insts, vt, vm, [sl0, "rsi", sl1, "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"]), [true, null, null, null, null, true, null, true, true])
+          ? null
+          : [sym("avx2-alloc-both-spilled")]
+      ),
+      __th_3
+    );
+    const __th_5 = cons(
+      (
+        al_equal(xaBeX64StAvx2Bad(insts, vt, vm, [sl0, "rsi", "rdx", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"]), [null, null, null, null, null, true, null, null, true])
+          ? null
+          : [sym("avx2-alloc-base-spilled")]
+      ),
+      __th_4
+    );
+    return cons(
+      (
+        al_equal(xaBeX64StAvx2Bad(insts, vt, vm, ["rdi", "rsi", "rdx", "xmm0", sl2, "xmm2", null, "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"]), [true, null, true, true, null, true, null, null, true])
+          ? null
+          : [sym("avx2-alloc-vector-spilled")]
+      ),
+      __th_5
+    );
+  }
+}
+
+/**
+ * AVX2 dual-width regression checks (part of xa-be-x64-simd-selftest): golden 212 / 213 / 214 encodings, the checked
+ * 256-bit lowering of every op the vectorizer emits (the `avx2-fma` select as one flag load), the fallback test on
+ * synthetic allocations (xa-be-x64-st-avx2-unlowered), and a vectorized dual-width loop module that keeps its 256-bit
+ * arm under the full allocator and, under the fast allocator (no spill-free proof), compiles with every select sent to
+ * its 128-bit arm. Returns the failure list (nil when all pass).
+ */
+function xaBeX64Avx2DualSelftest() {
+  const pr = xaAirParseStr(xaBeX64StAvx2Src());
+  const res = (
+    al_truthy(head(pr))
+      ? xaBeX64CompileModFullOpts(tail(pr), new Map(), xaCmodNew(), null, true, true, true)
+      : xaAirErr("parse")
+  );
+  const ir = (al_truthy(xaAirErrP(res)) ? null : nth(0n, nth(0n, tail(res))));
+  const lm = xaBeX64StAvx2LoopMod();
+  const full = (
+    (lm === null)
+      ? xaAirErr("loop")
+      : xaBeX64CompileModFullOpts(lm, new Map(), xaCmodNew(), null, true, true, true)
+  );
+  const fast = (
+    (lm === null)
+      ? xaAirErr("loop")
+      : xaBeX64CompileModFullOpts(lm, new Map(), xaCmodNew(), true, true, true, true)
+  );
+  const firs = (al_truthy(xaAirErrP(full)) ? null : nth(0n, tail(full)));
+  const sirs = (al_truthy(xaAirErrP(fast)) ? null : nth(0n, tail(fast)));
+  const __th_1 = xaBeX64StAvx2Unlowered();
+  const __th_2 = cons(
+    (al_truthy(xaBeX64StVsibGoldenOk(xaBeX64StAvx2Golden())) ? null : [sym("avx2-golden")]),
+    __th_1
+  );
+  const __th_3 = cons((al_truthy(xaAirErrP(res)) ? [sym("avx2-ops"), tail(res)] : null), __th_2);
+  const __th_4 = cons(
+    (
+      (al_truthy(xaBeX64IrHasOpP(ir, 212n)) &&
+        al_truthy(xaBeX64IrHasOpP(ir, 213n)) &&
+        al_truthy(xaBeX64IrHasOpP(ir, 214n)) &&
+        al_truthy(xaBeX64IrHasOpP(ir, 165n)) &&
+        al_truthy(xaBeX64IrHasOpP(ir, 109n)) &&
+        al_truthy(xaBeX64IrHasOpP(ir, 105n)) &&
+        al_truthy(xaBeX64StAvx2FlagP(ir)))
+        ? null
+        : [sym("avx2-lowering"), ir]
+    ),
+    __th_3
+  );
+  const __th_5 = cons((al_truthy(xaAirErrP(full)) ? [sym("avx2-loop-full"), tail(full)] : null), __th_4);
+  const __th_6 = cons((al_truthy(xaAirErrP(fast)) ? [sym("avx2-loop-fast"), tail(fast)] : null), __th_5);
+  const __th_7 = cons(
+    (
+      (al_truthy(xaBeX64StIrsOpP(firs, 105n)) &&
+        al_truthy(xaBeX64StIrsOpP(firs, 108n)) &&
+        al_truthy(xaBeX64StIrsOpP(firs, 109n)))
+        ? null
+        : [sym("avx2-loop-ymm")]
+    ),
+    __th_6
+  );
+  return cons(
+    (
+      ((sirs === null) ||
+        al_truthy(xaBeX64StIrsOpP(sirs, 105n)) ||
+        al_truthy(xaBeX64StIrsOpP(sirs, 108n)) ||
+        al_truthy(xaBeX64StIrsOpP(sirs, 109n)) ||
+        al_truthy(xaBeX64StIrsOpP(sirs, 212n)))
+        ? [sym("avx2-loop-fast-strip")]
+        : null
+    ),
+    __th_7
+  );
 }
 

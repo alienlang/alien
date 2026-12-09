@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 112 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 124 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_v_check_facts_list/6, xa_air_v_check_fn_params/4, xa_air_v_check_fn_rets/4, xa_air_v_fact_set_eq_loop/2, xa_air_v_facts_eq_p/2, xa_air_v_check_entry_params_loop/6, xa_air_v_check_valtbl_entries/5, xa_air_v_check_edge_args/11, xa_air_v_all_val_params_p/1, xa_air_v_check_blkref/10, xa_air_v_check_op_list/10, xa_air_v_unique_alloc_op_p/1, xa_air_v_unique_alloc_rt_p/1, xa_air_v_fbip_rt_p/1, xa_air_v_reuse_attr_p/1, xa_air_v_unique_alloc_inst_p/3, xa_air_v_unique_def_ok_p/2, xa_air_v_check_unique_const_valtbl_blks/5, xa_air_v_check_unique_const_valtbl/4, xa_air_v_mem_op_p/1, xa_air_v_mem_operands/1, xa_air_v_offset_window/3, xa_air_v_check_const_offset/8, xa_air_v_tc_slot_name/1, xa_air_v_check_tc_idx/10, xa_air_v_ptr_mem_load_op_p/1, xa_air_v_ptr_mem_store_op_p/1, xa_air_v_last_arg/1, xa_air_v_any_ptr_dst_p/1, xa_air_v_check_ptr_mem/9, xa_air_v_check_tc_op/9, xa_air_v_atomic_ord_bad_p/2, xa_air_v_atomic_off_op/2, xa_air_v_atomic_needs_ord_p/1, xa_air_v_val_tag_num/3, xa_air_v_explicit_ord/3, xa_air_v_io_fence_ord/2, xa_air_v_ord_attr_count/1, xa_air_v_check_atomic/10, xa_air_v_check_all_args_type/8, xa_air_v_check_all_args_raw_int/7, xa_air_v_check_all_args_int_or_ptr/7, xa_air_v_check_call_sig_args/10, xa_air_v_check_call_sig_rets/9, xa_air_v_check_type_lists_match/9, xa_air_v_check_all_args_i64_or_ptr/7, xa_air_v_known_sys_p/1, xa_air_v_op_immutable_p/3, xa_air_v_typing_mem_op_p/1, xa_air_v_check_inst_typing_mem/9, xa_air_v_typing_conv_op_p/1, xa_air_v_check_inst_typing_conv/9, xa_air_v_typing_cmp_op_p/1, xa_air_v_check_inst_typing_cmp/9, xa_air_v_typing_h_op_p/1, xa_air_v_check_inst_typing_h/9, xa_air_v_typing_vec_a_op_p/1, xa_air_v_check_inst_typing_vec_a/9, xa_air_v_typing_vec_b_op_p/1, xa_air_v_check_inst_typing_vec_b/9, xa_air_v_typing_misc_op_p/1, xa_air_v_check_inst_typing_misc/9, xa_air_v_typing_sys_op_p/1, xa_air_v_check_inst_typing_sys/9, xa_air_v_check_inst_typing/9, xa_air_v_check_ext_args/9, xa_air_v_check_ext_call/8, xa_air_v_check_inst_types_call_ext_hook/8, xa_air_v_check_ret_types/9, xa_air_v_check_trap_term/5, xa_air_v_check_switch_arms/6, xa_air_v_params_feat_mask/3, xa_air_v_reg_check_blk_params/8, xa_air_v_reg_check_dsts/10, xa_air_v_check_unique_const_dsts/6, xa_air_v_check_unique_nonalloc_dsts/7, xa_air_v_check_insts_struct/16, xa_air_v_all_val_types_p/1, xa_air_v_ret_guard_kind_valid_p/1, xa_air_v_rt_returns_val_p/2, xa_air_v_check_tailcall_rg/8, xa_air_v_check_tailcall_rets/8, xa_air_v_check_tailcall_direct/11, xa_air_v_rt_tagged_val_name_p/1, xa_air_v_tailcall_val_ret_msg/2, xa_air_v_check_tailcall_term/10, xa_air_v_check_term_struct/10, xa_air_v_check_blks_struct/13, xa_air_v_caps_to_mask/6, xa_air_v_check_req_cap_list/7, xa_air_v_check_cap_allowed/7, xa_air_v_check_attr_caps/8, xa_air_v_check_op_caps_eff/11, xa_air_v_caps_eff_insts/10, xa_air_v_caps_eff_blks/9, xa_air_v_has_back_edge_succs/3, xa_air_v_has_back_edge_p/3, xa_air_v_check_caps_and_effects/8, xa_air_v_verify_fn_opts/5, xa_air_verify_fn/3, xa_air_v_build_data_map_opts/4, xa_air_v_build_data_map/3, xa_air_v_build_fn_map/3, xa_air_v_reserved_entry_lbl_p/1, xa_air_v_check_entry_names_loop/5, xa_air_v_check_fn_entry_aliases/5, xa_air_v_check_all_entry_aliases/4, xa_air_v_verify_funcs_loop/6, xa_air_verify_mod_opts/2, xa_air_verify_mod/1, xa_air_verify_str/1, xa_air_verify_str_priv/1]).
+-export([xa_air_v_check_facts_list/6, xa_air_v_check_fn_params/4, xa_air_v_check_fn_rets/4, xa_air_v_fact_set_eq_loop/2, xa_air_v_facts_eq_p/2, xa_air_v_check_entry_params_loop/6, xa_air_v_check_valtbl_entries/5, xa_air_v_check_edge_args/11, xa_air_v_all_val_params_p/1, xa_air_v_check_blkref/10, xa_air_v_check_op_list/10, xa_air_v_unique_alloc_op_p/1, xa_air_v_unique_alloc_rt_p/1, xa_air_v_fbip_rt_p/1, xa_air_v_reuse_attr_p/1, xa_air_v_unique_alloc_inst_p/3, xa_air_v_unique_def_ok_p/2, xa_air_v_check_unique_const_valtbl_blks/5, xa_air_v_check_unique_const_valtbl/4, xa_air_v_mem_op_p/1, xa_air_v_mem_operands/1, xa_air_v_offset_window/3, xa_air_v_check_const_offset/8, xa_air_v_tc_slot_name/1, xa_air_v_check_tc_idx/10, xa_air_v_ptr_mem_load_op_p/1, xa_air_v_ptr_mem_store_op_p/1, xa_air_v_last_arg/1, xa_air_v_any_ptr_dst_p/1, xa_air_v_check_ptr_mem/9, xa_air_v_check_tc_op/9, xa_air_v_atomic_ord_bad_p/2, xa_air_v_atomic_off_op/2, xa_air_v_atomic_needs_ord_p/1, xa_air_v_val_tag_num/3, xa_air_v_explicit_ord/3, xa_air_v_io_fence_ord/2, xa_air_v_ord_attr_count/1, xa_air_v_check_atomic/10, xa_air_v_check_all_args_type/8, xa_air_v_check_all_args_raw_int/7, xa_air_v_check_all_args_int_or_ptr/7, xa_air_v_check_call_sig_args/10, xa_air_v_check_call_sig_rets/9, xa_air_v_check_type_lists_match/9, xa_air_v_check_all_args_i64_or_ptr/7, xa_air_v_known_sys_p/1, xa_air_v_op_immutable_p/3, xa_air_v_typing_mem_op_p/1, xa_air_v_check_inst_typing_mem/9, xa_air_v_typing_conv_op_p/1, xa_air_v_check_inst_typing_conv/9, xa_air_v_typing_cmp_op_p/1, xa_air_v_check_inst_typing_cmp/9, xa_air_v_typing_h_op_p/1, xa_air_v_check_inst_typing_h/9, xa_air_v_typing_vec_a_op_p/1, xa_air_v_check_inst_typing_vec_a/9, xa_air_v_typing_vec_b_op_p/1, xa_air_v_check_inst_typing_vec_b/9, xa_air_v_typing_misc_op_p/1, xa_air_v_check_inst_typing_misc/9, xa_air_v_typing_sys_op_p/1, xa_air_v_check_inst_typing_sys/9, xa_air_v_uniform_dsts_p/2, xa_air_v_operands_typed_p/4, xa_air_v_boxed_clo_target_p/2, xa_air_v_struct_field_type/1, xa_air_v_struct_typing_p/5, xa_air_v_extra_typing_p/6, xa_air_v_extra_typing_op_p/1, xa_air_v_check_inst_typing/9, xa_air_v_check_ext_args/9, xa_air_v_check_ext_call/8, xa_air_v_check_inst_types_call_ext_hook/8, xa_air_v_check_ret_types/9, xa_air_v_check_trap_term/5, xa_air_v_check_switch_arms/6, xa_air_v_params_feat_mask/3, xa_air_v_reg_check_blk_params/8, xa_air_v_reg_check_dsts/10, xa_air_v_check_unique_const_dsts/6, xa_air_v_check_unique_nonalloc_dsts/7, xa_air_v_check_insts_struct/16, xa_air_v_all_val_types_p/1, xa_air_v_ret_guard_kind_valid_p/1, xa_air_v_rt_returns_val_p/2, xa_air_v_check_tailcall_rg/8, xa_air_v_check_tailcall_rets/8, xa_air_v_check_tailcall_direct/11, xa_air_v_rt_tagged_val_name_p/1, xa_air_v_tailcall_val_ret_msg/2, xa_air_v_check_tailcall_term/10, xa_air_v_check_term_struct/10, xa_air_v_check_blks_struct/13, xa_air_v_caps_to_mask/6, xa_air_v_check_req_cap_list/7, xa_air_v_check_cap_allowed/7, xa_air_v_check_attr_caps/8, xa_air_v_eff_add/5, xa_air_v_eff_insts/5, xa_air_v_eff_blks/5, xa_air_v_check_op_caps_eff/11, xa_air_v_caps_eff_insts/10, xa_air_v_caps_eff_blks/9, xa_air_v_has_back_edge_succs/3, xa_air_v_has_back_edge_p/3, xa_air_v_check_caps_and_effects/8, xa_air_v_verify_fn_opts/5, xa_air_verify_fn/3, xa_air_v_build_data_map_opts/4, xa_air_v_build_data_map/3, xa_air_v_build_fn_map/3, xa_air_v_reserved_entry_lbl_p/1, xa_air_v_check_entry_names_loop/5, xa_air_v_check_fn_entry_aliases/5, xa_air_v_check_all_entry_aliases/4, xa_air_v_verify_funcs_loop/6, xa_air_verify_mod_opts/2, xa_air_verify_mod_ext_opts/3, xa_air_verify_mod/1, xa_air_verify_str/1, xa_air_verify_str_priv/1]).
 
 %% Validates every refinement fact in a list against xa-air-fact-valid-p, recording verifier errors.
 xa_air_v_check_facts_list(Facts, FnName, BlkName, Src, Ctx, Errs) ->
@@ -1100,7 +1100,8 @@ xa_air_v_check_tc_op(Opstr, Args, Dsts, Valtbl, PrivP, FnName, BlkName, Src, Err
                             E2 = case (is_list(Dsts) andalso Dsts =/= []) of
                                 true ->
                                     Dty = xa_air_v_dst_type(al_car(Dsts)),
-                                    Ea = case ((Mty =:= nil orelse Mty =:= []) orelse al_truthy(xa_air_type_eq_p(Dty, Mty))) of
+                                    Ea = case ((not al_truthy(xa_air_v_type_is_p(Dty, "ptr"))) andalso
+                                        ((Mty =:= nil orelse Mty =:= []) orelse al_truthy(xa_air_type_eq_p(Dty, Mty)))) of
                                         true -> E1;
                                         false -> xa_air_v_push_err(E1, FnName, BlkName, Src, "l.tc.load dst type mismatches imm-type")
                                     end,
@@ -1132,8 +1133,9 @@ xa_air_v_check_tc_op(Opstr, Args, Dsts, Valtbl, PrivP, FnName, BlkName, Src, Err
                             case (Nrem =:= 2) of
                                 true -> ValOp = al_nth(1, Rem),
                                 Vty = xa_air_v_op_type(ValOp, Valtbl),
-                                E1_1 = case ((Mty =:= nil orelse Mty =:= []) orelse
-                                    ((not (Vty =:= nil orelse Vty =:= [])) andalso al_truthy(xa_air_type_eq_p(Vty, Mty)))) of
+                                E1_1 = case ((not (Vty =:= nil orelse Vty =:= [])) andalso
+                                    (not al_truthy(xa_air_v_type_is_p(Vty, "ptr"))) andalso
+                                    ((Mty =:= nil orelse Mty =:= []) orelse al_truthy(xa_air_type_eq_p(Vty, Mty)))) of
                                     true -> E0;
                                     false -> xa_air_v_push_err(E0, FnName, BlkName, Src, "l.tc.store value type mismatches imm-type")
                                 end,
@@ -1154,8 +1156,9 @@ xa_air_v_check_tc_op(Opstr, Args, Dsts, Valtbl, PrivP, FnName, BlkName, Src, Err
                                     ValOp_1 = al_nth(2, Rem),
                                     Vty_1 = xa_air_v_op_type(ValOp_1, Valtbl),
                                     E1_2 = xa_air_v_check_tc_idx(IdxOp, Opstr, Sname, Qwords, PrivP, Valtbl, FnName, BlkName, Src, E0),
-                                    E2_1 = case ((Mty =:= nil orelse Mty =:= []) orelse
-                                        ((not (Vty_1 =:= nil orelse Vty_1 =:= [])) andalso al_truthy(xa_air_type_eq_p(Vty_1, Mty)))) of
+                                    E2_1 = case ((not (Vty_1 =:= nil orelse Vty_1 =:= [])) andalso
+                                        (not al_truthy(xa_air_v_type_is_p(Vty_1, "ptr"))) andalso
+                                        ((Mty =:= nil orelse Mty =:= []) orelse al_truthy(xa_air_type_eq_p(Vty_1, Mty)))) of
                                         true -> E1_2;
                                         false -> xa_air_v_push_err(E1_2, FnName, BlkName, Src, "l.tc.store value type mismatches imm-type")
                                     end,
@@ -3000,9 +3003,16 @@ xa_air_v_check_inst_typing_vec_a(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, Fn
                     true -> E1_3 = case ((Ndsts =:= 1) andalso
                         al_truthy(xa_air_v_vec_type_p(D0ty)) andalso
                         (al_str(al_nth(1, D0ty)) =:= "f64") andalso
-                        (al_nth(2, D0ty) =:= 2)) of
+                        ((al_nth(2, D0ty) =:= 2) orelse (al_nth(2, D0ty) =:= 4))) of
                         true -> Errs;
-                        false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, (Opstr ++ " must produce one (vec f64 2) dst"))
+                        false ->
+                            xa_air_v_push_err(
+                                Errs,
+                                FnName,
+                                BlkName,
+                                Src,
+                                (Opstr ++ " must produce one (vec f64 2) or (vec f64 4) dst")
+                            )
                     end,
                     xa_air_v_check_all_args_type(Args, D0ty, Valtbl, FnName, BlkName, Src, Opstr, E1_3);
                     false -> case (Opstr =:= "v.broadcast") of
@@ -3293,7 +3303,8 @@ xa_air_v_typing_misc_op_p(Opstr) ->
         (Opstr =:= "l.hl.set") orelse
         (Opstr =:= "l.sym.addr") orelse
         (Opstr =:= "l.alloca") orelse
-        (Opstr =:= "l.icache.flush")).
+        (Opstr =:= "l.icache.flush") orelse
+        (Opstr =:= "l.isa")).
 
 %% Closure, pointer, header-pointer, symbol, alloca, and cache-flush ops.
 xa_air_v_check_inst_typing_misc(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, BlkName, Errs) ->
@@ -3448,7 +3459,10 @@ xa_air_v_check_inst_typing_misc(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnN
                                                 true -> E2_1;
                                                 false -> xa_air_v_push_err(E2_1, FnName, BlkName, Src, "l.icache.flush arg1 must have type i64")
                                             end;
-                                            false -> Errs
+                                            false -> case (Opstr =:= "l.isa") of
+                                                true -> xa_air_v_check_isa_inst(Inst, Valtbl, FnName, BlkName, Errs);
+                                                false -> Errs
+                                            end
                                         end
                                     end
                                 end
@@ -3650,7 +3664,342 @@ xa_air_v_check_inst_typing_sys(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnNa
         end
     end.
 
-%% Dispatches operand, result, and call-signature checks, preserving diagnostics for unhandled opcodes.
+%% Check that a uniform-result operation defines only values of the requested type.
+xa_air_v_uniform_dsts_p(Dsts, Ty) ->
+    case (Dsts =:= nil orelse Dsts =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_air_v_type_is_p(xa_air_v_dst_type(al_car(Dsts)), Ty)) of
+            true -> xa_air_v_uniform_dsts_p(al_cdr(Dsts), Ty);
+            false -> nil
+        end
+    end.
+
+%% Validate operands before they cross a boxed ABI, including the kind of static-data references.
+xa_air_v_operands_typed_p(Args, Ty, Valtbl, DataMap) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> true;
+        false -> case al_truthy(case (Ty =:= "val") of
+            true -> xa_air_v_op_is_val_p(al_car(Args), Valtbl, DataMap);
+            false -> xa_air_v_type_is_p(xa_air_v_op_type(al_car(Args), Valtbl), Ty)
+        end) of
+            true -> xa_air_v_operands_typed_p(al_cdr(Args), Ty, Valtbl, DataMap);
+            false -> nil
+        end
+    end.
+
+%% Match the 45 canonical __acr_b_* builtin closure symbols emitted by xa-acr-pass.
+% local
+xa_air_v_acr_clo_target_p(Name) ->
+    case al_truthy(string_eq_at(Name, 0, "__acr_b_")) of
+        true ->
+            begin
+                S = al_sub(Name, 8, al_len(Name)),
+                ((S =:= "self") orelse
+                    (S =:= "spawn") orelse
+                    (S =:= "send") orelse
+                    (S =:= "recv") orelse
+                    (S =:= "recv_timeout") orelse
+                    (S =:= "recv_mbox_raw") orelse
+                    (S =:= "monitor") orelse
+                    (S =:= "read_file") orelse
+                    (S =:= "write_file") orelse
+                    (S =:= "append_file") orelse
+                    (S =:= "bytes_write_file") orelse
+                    (S =:= "fd_flock") orelse
+                    (S =:= "fd_fdatasync") orelse
+                    (S =:= "fd_fsync_dir") orelse
+                    (S =:= "sys_stat") orelse
+                    (S =:= "sys_mkdir") orelse
+                    (S =:= "sys_rename") orelse
+                    (S =:= "sys_unlink") orelse
+                    (S =:= "read_line") orelse
+                    (S =:= "sys_exec") orelse
+                    (S =:= "proc_spawn") orelse
+                    (S =:= "proc_write") orelse
+                    (S =:= "proc_read_line") orelse
+                    (S =:= "proc_wait") orelse
+                    (S =:= "sys_lstat") orelse
+                    (S =:= "sys_readlink") orelse
+                    (S =:= "sys_getcwd") orelse
+                    (S =:= "sys_readdir") orelse
+                    (S =:= "unix_listen") orelse
+                    (S =:= "unix_connect") orelse
+                    (S =:= "unix_accept") orelse
+                    (S =:= "unix_read_line") orelse
+                    (S =:= "unix_read_line_bounded") orelse
+                    (S =:= "unix_write") orelse
+                    (S =:= "unix_write_bounded") orelse
+                    (S =:= "unix_close") orelse
+                    (S =:= "future") orelse
+                    (S =:= "force") orelse
+                    (S =:= "pmap") orelse
+                    (S =:= "pmap_vec") orelse
+                    (S =:= "pfold") orelse
+                    (S =:= "par_run") orelse
+                    (S =:= "node_listen") orelse
+                    (S =:= "node_connect") orelse
+                    (S =:= "shm_ring_call"))
+            end;
+        false -> nil
+    end.
+
+%% Require a known local target, or a capture-free registered builtin, ACR builtin, or XAO sibling.
+xa_air_v_boxed_clo_target_p(Args, FnMap) ->
+    Name = xa_air_v_op_arg1(al_car(Args)),
+    case (not is_list(Name)) of
+        true -> nil;
+        false ->
+            Alias = string_eq_at(Name, 0, "__xa_b_"),
+            Fn = xa_air_v_clo_local(Name, FnMap),
+            case (Fn =:= nil orelse Fn =:= []) of
+                true ->
+                    case al_null(al_cdr(Args)) of
+                        true ->
+                            case xa_air_v_acr_clo_target_p(Name) of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    case (not al_null(xa_air_v_clo_ext(Name, FnMap))) of
+                                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                        _ ->
+                                            begin
+                                                Bi = xa_builtin_info(
+                                                    case al_truthy(Alias) of
+                                                        true -> al_sub(Name, 7, al_len(Name));
+                                                        false -> Name
+                                                    end
+                                                ),
+                                                ((is_list(Bi) andalso Bi =/= []) andalso (not al_null(al_nth(2, Bi))))
+                                            end
+                                    end
+                            end;
+                        false -> nil
+                    end;
+                false -> true
+            end
+    end.
+
+%% Resolve an explicit struct layout to the ABI type of its fields.
+xa_air_v_struct_field_type(Op) ->
+    case (xa_air_v_op_tag(Op) =:= 'imm-kind') of
+        true ->
+            K = xa_air_v_op_arg1(Op),
+            case (K =:= "raw-i64-struct") of
+                true -> "i64";
+                false -> case (K =:= "raw-f64-struct") of
+                    true -> "f64";
+                    false -> case ((K =:= "struct") orelse (K =:= "vec")) of
+                        true -> "val";
+                        false -> nil
+                    end
+                end
+            end;
+        false -> nil
+    end.
+
+%% Match construction and field access to the tagged or raw struct layout.
+xa_air_v_struct_typing_p(Op, Args, Dsts, Valtbl, DataMap) ->
+    NewP = (Op =:= "h.struct.new"),
+    KindP = case al_truthy(NewP) of
+        true -> (xa_air_v_op_tag(al_car(Args)) =:= 'imm-kind');
+        false -> (xa_list_len(Args) =:= 3)
+    end,
+    Field = case al_truthy(KindP) of
+        true -> xa_air_v_struct_field_type(al_car(Args));
+        false -> "val"
+    end,
+    Rem = case al_truthy(KindP) of
+        true -> al_cdr(Args);
+        false -> Args
+    end,
+    case (not (Field =:= nil orelse Field =:= [])) of
+        true ->
+            case (is_list(Dsts) andalso Dsts =/= []) of
+                true ->
+                    case al_null(al_cdr(Dsts)) of
+                        true ->
+                            case al_truthy(xa_air_v_uniform_dsts_p(
+                                Dsts,
+                                case al_truthy(NewP) of
+                                    true -> "val";
+                                    false -> Field
+                                end
+                            )) of
+                                true ->
+                                    case al_truthy(NewP) of
+                                        true -> xa_air_v_operands_typed_p(Rem, Field, Valtbl, DataMap);
+                                        false ->
+                                            case (is_list(Rem) andalso Rem =/= []) of
+                                                true ->
+                                                    case al_pairp(al_cdr(Rem)) of
+                                                        true ->
+                                                            case al_null(al_cdr(al_cdr(Rem))) of
+                                                                true ->
+                                                                    case al_truthy(xa_air_v_op_is_val_p(al_car(Rem), Valtbl, DataMap)) of
+                                                                        true ->
+                                                                            begin
+                                                                                Idx = xa_air_v_op_type(al_nth(1, Rem), Valtbl),
+                                                                                case xa_air_v_type_is_p(Idx, "val") of
+                                                                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                                                    _ ->
+                                                                                        xa_air_v_type_is_p(Idx, "i64")
+                                                                                end
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Match boxed closure ABI, structured control results, and machine intrinsic types.
+%% Generic instruction validation also checks opcode arity and operand shape.
+xa_air_v_extra_typing_p(Op, Args, Dsts, Valtbl, DataMap, FnMap) ->
+    case ((Op =:= "call.clo") orelse (Op =:= "h.mv.call")) of
+        true -> case (is_list(Args) andalso Args =/= []) of
+            true ->
+                case al_truthy(xa_air_v_uniform_dsts_p(Dsts, "val")) of
+                    true ->
+                        xa_air_v_operands_typed_p(Args, "val", Valtbl, DataMap);
+                    false -> nil
+                end;
+            false -> nil
+        end;
+        false -> case (Op =:= "h.clo.new") of
+            true -> case (is_list(Args) andalso Args =/= []) of
+                true ->
+                    case (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym') of
+                        true ->
+                            case (is_list(Dsts) andalso Dsts =/= []) of
+                                true ->
+                                    case al_null(al_cdr(Dsts)) of
+                                        true ->
+                                            case al_truthy(xa_air_v_uniform_dsts_p(Dsts, "val")) of
+                                                true ->
+                                                    case al_truthy(xa_air_v_operands_typed_p(al_cdr(Args), "val", Valtbl, DataMap)) of
+                                                        true ->
+                                                            xa_air_v_boxed_clo_target_p(Args, FnMap);
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+            false -> case ((Op =:= "h.struct.new") orelse (Op =:= "h.struct.get")) of
+                true -> xa_air_v_struct_typing_p(Op, Args, Dsts, Valtbl, DataMap);
+                false -> case (Op =:= "h.case") of
+                    true -> case (is_list(Args) andalso Args =/= []) of
+                        true ->
+                            case al_truthy(xa_air_v_op_is_val_p(al_car(Args), Valtbl, DataMap)) of
+                                true ->
+                                    xa_air_v_uniform_dsts_p(Dsts, "val");
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                    false -> case (Op =:= "h.catch.enter") of
+                        true -> ((Dsts =:= nil orelse Dsts =:= []) andalso
+                            (is_list(Args) andalso Args =/= []) andalso
+                            al_null(al_cdr(Args)) andalso
+                            (xa_air_v_op_tag(al_car(Args)) =:= 'blk-ref'));
+                        false -> case (Op =:= "h.catch.exit") of
+                            true -> case (Dsts =:= nil orelse Dsts =:= []) of
+                                true ->
+                                    xa_air_v_operands_typed_p(Args, "val", Valtbl, DataMap);
+                                false -> nil
+                            end;
+                            false -> case (Op =:= "h.fuel") of
+                                true -> case (Dsts =:= nil orelse Dsts =:= []) of
+                                    true ->
+                                        case (Args =:= nil orelse Args =:= []) of
+                                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                            _ ->
+                                                xa_air_v_type_is_p(xa_air_v_op_type(al_car(Args), Valtbl), "i64")
+                                        end;
+                                    false -> nil
+                                end;
+                                false -> case ((Op =:= "h.arena.enter") orelse (Op =:= "l.spin-hint")) of
+                                    true -> ((Dsts =:= nil orelse Dsts =:= []) andalso (Args =:= nil orelse Args =:= []));
+                                    false -> case (Op =:= "l.cycles") of
+                                        true -> case (Args =:= nil orelse Args =:= []) of
+                                            true ->
+                                                case (is_list(Dsts) andalso Dsts =/= []) of
+                                                    true ->
+                                                        case al_null(al_cdr(Dsts)) of true -> xa_air_v_uniform_dsts_p(Dsts, "i64"); false -> nil end;
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end;
+                                        false -> case (Op =:= "l.cpu.has") of
+                                            true -> case (is_list(Args) andalso Args =/= []) of
+                                                true ->
+                                                    case (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym') of
+                                                        true ->
+                                                            case (is_list(Dsts) andalso Dsts =/= []) of
+                                                                true ->
+                                                                    case al_null(al_cdr(Dsts)) of
+                                                                        true ->
+                                                                            begin
+                                                                                Ty = xa_air_v_dst_type(al_car(Dsts)),
+                                                                                case xa_air_v_type_is_p(Ty, "b1") of
+                                                                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                                                                    _ ->
+                                                                                        xa_air_v_raw_int_type_p(Ty)
+                                                                                end
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                            false -> nil
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Identify the boxed control and machine operations checked by the extra typing rules.
+xa_air_v_extra_typing_op_p(Op) ->
+    ((Op =:= "call.clo") orelse
+        (Op =:= "h.mv.call") orelse
+        (Op =:= "h.clo.new") orelse
+        (Op =:= "h.struct.new") orelse
+        (Op =:= "h.struct.get") orelse
+        (Op =:= "h.case") orelse
+        (Op =:= "h.catch.enter") orelse
+        (Op =:= "h.catch.exit") orelse
+        (Op =:= "h.fuel") orelse
+        (Op =:= "h.arena.enter") orelse
+        (Op =:= "l.spin-hint") orelse
+        (Op =:= "l.cycles") orelse
+        (Op =:= "l.cpu.has")).
+
+%% Dispatch operand, result and call-signature checks, rejecting operations without a typing rule.
 xa_air_v_check_inst_typing(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, BlkName, Errs) ->
     Opstr = al_str(xa_air_inst_op(Inst)),
     case (Opstr =:= "l.fence") of
@@ -3672,9 +4021,55 @@ xa_air_v_check_inst_typing(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, 
                                 true -> xa_air_v_check_inst_typing_vec_b(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, BlkName, Errs);
                                 false -> case al_truthy(xa_air_v_typing_misc_op_p(Opstr)) of
                                     true -> xa_air_v_check_inst_typing_misc(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, BlkName, Errs);
-                                    false -> case al_truthy(xa_air_v_typing_sys_op_p(Opstr)) of
-                                        true -> xa_air_v_check_inst_typing_sys(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, BlkName, Errs);
-                                        false -> Errs
+                                    false -> case al_truthy(xa_air_v_typing_w13_op_p(Opstr)) of
+                                        true -> xa_air_v_check_inst_typing_w13(Inst, Valtbl, FnName, BlkName, Errs);
+                                        false -> case ((Opstr =:= "l.tc.load") orelse (Opstr =:= "l.tc.store")) of
+                                            true -> xa_air_v_check_tc_op(
+                                                Opstr,
+                                                xa_air_inst_args(Inst),
+                                                xa_air_inst_dsts(Inst),
+                                                Valtbl,
+                                                PrivP,
+                                                FnName,
+                                                BlkName,
+                                                xa_air_inst_src(Inst),
+                                                Errs
+                                            );
+                                            false -> case al_truthy(xa_air_v_extra_typing_op_p(Opstr)) of
+                                                true -> case al_truthy(xa_air_v_extra_typing_p(
+                                                    Opstr,
+                                                    xa_air_inst_args(Inst),
+                                                    xa_air_inst_dsts(Inst),
+                                                    Valtbl,
+                                                    DataMap,
+                                                    FnMap
+                                                )) of
+                                                    true ->
+                                                        case al_truthy(xa_air_v_any_call_op_p(Opstr)) of
+                                                            true -> xa_air_v_check_inst_typing_sys(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, BlkName, Errs);
+                                                            false -> Errs
+                                                        end;
+                                                    false ->
+                                                        xa_air_v_push_err(
+                                                            Errs,
+                                                            FnName,
+                                                            BlkName,
+                                                            xa_air_inst_src(Inst),
+                                                            ("Invalid operands or destinations for " ++ Opstr)
+                                                        )
+                                                end;
+                                                false -> case al_truthy(xa_air_v_typing_sys_op_p(Opstr)) of
+                                                    true -> xa_air_v_check_inst_typing_sys(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, BlkName, Errs);
+                                                    false -> xa_air_v_push_err(
+                                                        Errs,
+                                                        FnName,
+                                                        BlkName,
+                                                        xa_air_inst_src(Inst),
+                                                        ("No typing rule for AIR opcode " ++ Opstr)
+                                                    )
+                                                end
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -4310,11 +4705,10 @@ xa_air_v_check_insts_struct(Insts, I, N, B, SeenNonRefine, Blocks, Blkidx, Valtb
                     end;
                 false -> E6
             end,
-            _Th2 = xa_air_v_check_tc_op(Opstr, Args, Dsts, Valtbl, PrivP, FnName, BlkName, Src, _Th1),
-            _Th3 = xa_air_v_check_ptr_mem(Opstr, Args, Dsts, Valtbl, PrivP, FnName, BlkName, Src, _Th2),
-            _Th4 = xa_air_v_check_const_offset(Opstr, Args, Valtbl, Blocks, FnName, BlkName, Src, _Th3),
-            _Th5 = xa_air_v_check_atomic(Opstr, Flags, Args, Attrs, Valtbl, Blocks, FnName, BlkName, Src, _Th4),
-            _Th6 = xa_air_v_check_inst_typing(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, BlkName, _Th5),
+            _Th2 = xa_air_v_check_ptr_mem(Opstr, Args, Dsts, Valtbl, PrivP, FnName, BlkName, Src, _Th1),
+            _Th3 = xa_air_v_check_const_offset(Opstr, Args, Valtbl, Blocks, FnName, BlkName, Src, _Th2),
+            _Th4 = xa_air_v_check_atomic(Opstr, Flags, Args, Attrs, Valtbl, Blocks, FnName, BlkName, Src, _Th3),
+            _Th5 = xa_air_v_check_inst_typing(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, FnName, BlkName, _Th4),
             xa_air_v_check_insts_struct(
                 Insts,
                 al_wrap((I + 1)),
@@ -4331,7 +4725,7 @@ xa_air_v_check_insts_struct(Insts, I, N, B, SeenNonRefine, Blocks, Blkidx, Valtb
                 FnName,
                 BlkName,
                 PrivP,
-                _Th6
+                _Th5
             )
     end.
 
@@ -4974,6 +5368,80 @@ xa_air_v_check_attr_caps(Attrs, Allowed, FnName, BlkName, Src, Opstr, Errs, HasC
             end
     end.
 
+%% `(own . deps)` plus one op's charges (what xa-air-v-check-op-caps-eff requires of it, a module callee or closure
+%% target counted as a dependency instead of by its caps, its declared caps forgiven on the closure's caps attrs, and
+%% no (dyn Trait) thunk charged), or 'unk once a direct call leaves the module.
+xa_air_v_eff_add(Acc, Op, Args, Attrs, FnMap) ->
+    case (Acc =:= unk) of
+        true -> Acc;
+        false ->
+            Opstr = al_str(Op),
+            Cn = xa_air_v_callee_name(Args),
+            Dep = xa_air_v_eff_dep(Opstr, Args, FnMap),
+            Pa = xa_air_v_get_attr(Attrs, "pure"),
+            Am = xa_air_v_cap_minus(xa_air_v_attrs_req_mask(Attrs, 0), xa_air_v_clo_decl_mask(Opstr, Args, FnMap)),
+            Ext = case ((Opstr =:= "h.clo.new") andalso (not al_truthy(xa_air_v_dyn_thunk_p(Cn)))) of
+                true -> xa_air_v_clo_ext(Cn, FnMap);
+                false -> nil
+            end,
+            case ((Dep =:= nil orelse Dep =:= []) andalso
+                al_truthy(xa_air_v_call_op_p(Opstr)) andalso
+                is_list(Cn)) of
+                true -> unk;
+                false ->
+                    al_cons(((al_car(Acc) bor xa_air_v_req_mask(xa_air_v_op_extra_cap(xa_air_op_info(Op)), 0)) bor ((Am bor xa_air_v_req_mask(
+    case (Ext =:= nil orelse Ext =:= []) of
+        true -> nil;
+        false -> al_nth(2, Ext)
+    end,
+    0
+)) bor case (((Opstr =:= "call.clo") orelse (Opstr =:= "tailcall.clo") orelse (Opstr =:= "h.mv.call")) andalso
+    ((Pa =:= nil orelse Pa =:= []) orelse al_null(al_cdr(Pa)))) of
+    true -> 256;
+    false -> 0
+end)), case (Dep =:= nil orelse Dep =:= []) of
+    true -> al_cdr(Acc);
+    false -> al_cons(Dep, al_cdr(Acc))
+end)
+            end
+    end.
+
+%% `(own . deps)` charges of insts[i..n) onto `acc` (xa-air-v-eff-add).
+xa_air_v_eff_insts(Insts, I, N, FnMap, Acc) ->
+    case ((Acc =:= unk) orelse (I >= N)) of
+        true -> Acc;
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            xa_air_v_eff_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                FnMap,
+                xa_air_v_eff_add(Acc, xa_air_inst_op(Ins), xa_air_inst_args(Ins), xa_air_inst_attrs(Ins), FnMap)
+            )
+    end.
+
+%% `(own . deps)` charges of the instructions and terminators of blocks[b..) onto `acc`, or 'unk.
+xa_air_v_eff_blks(Blocks, B, Nb, FnMap, Acc) ->
+    case ((Acc =:= unk) orelse (B >= Nb)) of
+        true -> Acc;
+        false ->
+            Blk = xa_air_v_blk_at(Blocks, B),
+            Insts = xa_air_blk_insts(Blk),
+            A1 = xa_air_v_eff_insts(Insts, 0, xa_air_v_ninsts(Insts), FnMap, Acc),
+            Tm = xa_air_blk_term(Blk),
+            xa_air_v_eff_blks(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                FnMap,
+                case (Tm =:= nil orelse Tm =:= []) of
+                    true -> A1;
+                    false -> xa_air_v_eff_add(A1, xa_air_term_op(Tm), xa_air_term_args(Tm), xa_air_term_attrs(Tm), FnMap)
+                end
+            )
+    end.
+
 %% Checks privilege/capability constraints for one op or terminator and accumulates its effect bitmask.
 xa_air_v_check_op_caps_eff(Op, Args, Attrs, Src, PrivP, FnCaps, FnMap, FnName, BlkName, UsedEff, Errs) ->
     Opstr = al_str(Op),
@@ -5009,7 +5477,16 @@ xa_air_v_check_op_caps_eff(Op, Args, Attrs, Src, PrivP, FnCaps, FnMap, FnName, B
         true -> E0;
         false ->
             Ea = xa_air_v_check_cap_allowed(ExtraCap, FnCaps, FnName, BlkName, Src, Opstr, E0),
-            Cr = xa_air_v_check_attr_caps(Attrs, FnCaps, FnName, BlkName, Src, Opstr, Ea, nil),
+            Cr = xa_air_v_check_attr_caps(
+                Attrs,
+                xa_air_v_attr_allowed(Opstr, Args, FnCaps, FnMap),
+                FnName,
+                BlkName,
+                Src,
+                Opstr,
+                Ea,
+                nil
+            ),
             HasCap = al_car(Cr),
             Eb = al_cdr(Cr),
             Ec = case ((Opstr =:= "l.sys") andalso (HasCap =:= nil orelse HasCap =:= [])) of
@@ -5031,22 +5508,23 @@ xa_air_v_check_op_caps_eff(Op, Args, Attrs, Src, PrivP, FnCaps, FnMap, FnName, B
                 end;
                 false -> case (Opstr =:= "h.clo.new") of
                     true -> Cname = xa_air_v_callee_name(Args),
-                    Ch = case (Cname =:= nil orelse Cname =:= []) of
-                        true -> nil;
-                        false -> xa_sb_has_p(Cname, FnMap)
-                    end,
-                    case (Ch =:= nil orelse Ch =:= []) of
-                        true -> Ec;
-                        false ->
+                    Local = xa_air_v_clo_local(Cname, FnMap),
+                    Ext = xa_air_v_clo_ext(Cname, FnMap),
+                    case ((al_truthy(Local) orelse al_truthy(Ext)) andalso (not al_truthy(xa_air_v_dyn_thunk_p(Cname)))) of
+                        true ->
                             xa_air_v_check_cap_allowed(
-                                xa_air_fn_caps(xa_sb_get_val(Cname, FnMap)),
+                                case al_truthy(Local) of
+                                    true -> xa_air_v_fn_eff_caps(Cname, Local, FnMap);
+                                    false -> al_nth(2, Ext)
+                                end,
                                 FnCaps,
                                 FnName,
                                 BlkName,
                                 Src,
                                 xa_cat3(Opstr, " ", Cname),
                                 Ec
-                            )
+                            );
+                        false -> Ec
                     end;
                     false -> Ec
                 end
@@ -5087,7 +5565,7 @@ end bor RgTrap),
                     true -> E1;
                     false ->
                         xa_air_v_check_cap_allowed(
-                            xa_air_fn_caps(Callee),
+                            xa_air_v_fn_eff_caps(Cname_1, Callee, FnMap),
                             FnCaps,
                             FnName,
                             BlkName,
@@ -5303,7 +5781,20 @@ xa_air_v_verify_fn_opts(Fn, ModAttrs, FnMap, DataMap, AllowPrivP) ->
         true -> xa_air_v_push_err(E0a, FnName, nil, nil, "Function attr entry requires privileged module");
         false -> E0a
     end,
-    E1a = xa_air_v_check_fn_rets(Frets, 0, FnName, E0b),
+    E0c = case ((PrivP =:= nil orelse PrivP =:= []) andalso
+        (al_truthy(xa_air_v_has_attr_p(Fattrs, "hw-sha1")) orelse
+            al_truthy(xa_air_v_has_attr_p(Fattrs, "a64-aead-hw")))) of
+        true ->
+            xa_air_v_push_err(
+                E0b,
+                FnName,
+                nil,
+                nil,
+                "Function attr hw-sha1/a64-aead-hw requires privileged module"
+            );
+        false -> E0b
+    end,
+    E1a = xa_air_v_check_fn_rets(Frets, 0, FnName, E0c),
     Rmvc = xa_air_v_count_mv_types(Frets, 0, 0),
     E1b = case (al_truthy(xa_air_v_has_attr_p(Fattrs, "var-results")) andalso
         (not (Frets =:= ["val", "val", "val", "val", "val", "val", "val", "val"]))) of
@@ -5583,6 +6074,11 @@ xa_air_v_verify_funcs_loop(Funcs, ModAttrs, FnMap, DataMap, AllowPrivP, AccErrs)
 
 %% Verifies an AIR module's attributes, static data, entry aliases, and functions with optional privilege allowance.
 xa_air_verify_mod_opts(Mod, AllowPrivP) ->
+    xa_air_verify_mod_ext_opts(Mod, AllowPrivP, nil).
+
+%% Verify a module with optional compiler-validated sibling closure signatures; AIR names are string keys. The W13-C
+%% backstop (xa-air-wproof-verify-mod) rejects unproven worker calls and leaked claim facts.
+xa_air_verify_mod_ext_opts(Mod, AllowPrivP, ExtSigs) ->
     Funcs = xa_air_mod_funcs(Mod),
     ModAttrs = xa_air_mod_attrs(Mod),
     DataList = xa_air_mod_data(Mod),
@@ -5600,11 +6096,23 @@ xa_air_verify_mod_opts(Mod, AllowPrivP) ->
     DataMap = al_car(DmRes),
     E0 = al_cdr(DmRes),
     FmRes = xa_air_v_build_fn_map(Funcs, #{}, E0),
-    FnMap = al_car(FmRes),
+    FnMap0 = case al_truthy(ExtSigs) of
+        true -> al_put(al_car(FmRes), 'xa-verify-extern-sigs', ExtSigs);
+        false -> al_car(FmRes)
+    end,
+    FnMap = xa_air_v_attach_eff_caps(Funcs, FnMap0, ModPrivP),
     E1 = al_cdr(FmRes),
     E1b = xa_air_v_check_all_entry_aliases(Funcs, FnMap, #{}, E1),
-    E2 = xa_air_v_verify_funcs_loop(Funcs, ModAttrs, FnMap, DataMap, AllowPrivP, E1b),
-    Errs = lists:reverse(E2),
+    E2 = xa_air_wproof_verify_mod(
+        Funcs,
+        xa_air_v_verify_funcs_loop(Funcs, ModAttrs, FnMap, DataMap, AllowPrivP, E1b)
+    ),
+    AbiErr = xa_air_w13b_verify_abi_mod(Mod),
+    E3 = case (AbiErr =:= nil orelse AbiErr =:= []) of
+        true -> E2;
+        false -> al_cons(("[AIR verify] " ++ (al_str(xa_air_mod_name(Mod)) ++ (": " ++ AbiErr))), E2)
+    end,
+    Errs = lists:reverse(E3),
     [(Errs =:= nil orelse Errs =:= []), Errs].
 
 %% Public entry point verifying an unprivileged air-mod record.
@@ -5642,6 +6150,13 @@ al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);

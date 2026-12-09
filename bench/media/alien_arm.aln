@@ -1,0 +1,511 @@
+;;; bench/media/alien_arm.aln -- Alien arm of the mobile media benchmark (design Sections 9 and 10.2 W1).
+;;; Build: build/alien -O2 --lib-dir lib --file bench/media/alien_arm.aln --bin <bin>
+;;; Run:   <bin> --call main --args '("<mode>" "<file>" "<reps>" "<a>" "<b>" "<c>" "<d>")' (unused arguments "0")
+;;;   dec-png  <file.png> <reps> <out|0>                  whole decode (png-decode-image), the scored boundary
+;;;   enc-png  <raw> <reps> <w> <h> <ch> <out|0>          png-encode (zlib level 6, adaptive filters)
+;;;   dec-webp <file.webp> <reps> <out|0>                 webp-lossless-decode
+;;;   enc-webp <raw RGBA> <reps> <w> <h> <out|0>          webp-lossless-encode
+;;;   png-stages <file.png> <reps>                        phase timing of the exported stage functions
+;;;   oracle-png | oracle-webp <list-file> <out-file>     the oracle job's Alien side: one outcome line per input
+;;;   telemetry <file> <png|webp> <decode|control>        Section 7.2 telemetry: decode (or only load) and report VmHWM
+;;; Every timed mode runs one untimed warm-up (which writes <out>) and prints "ns=<sample,...> bytes=<n>".
+;;; png-stages derives the ordered IDAT spans and the PngSpec with its own chunk walk (the decoder stays pure),
+;;; times zlib-inflate-png-slices and the pixel reconstruction as standalone microbenchmarks, checks that their
+;;; composition reproduces the whole decode byte for byte, and reports the remainder as unassigned time.
+
+(import result :as res)
+(import image :as img)
+(import image_codec :as c)
+(import png :as png)
+(import png_zlib :as pz)
+(import png_filter :as pf)
+(import webp_lossless :as webp)
+(import deflate :as z)
+(import media_frame :as mf)
+(import media_row :as mrow)
+(import media_yuv :as myuv)
+(import media_lut :as mlut)
+(import media_resize :as mres)
+(import media_pipeline :as mp)
+(import media_par :as mpar)
+
+;; Unwraps a Result or aborts the benchmark.
+(def- (ok a) ((r (res/Result a str))) -> a
+  (match r ((res/Ok x) x) ((res/Err e) (error e))))
+
+;; Parses a nonnegative decimal argument.
+(def- num ((x str)) -> i64
+  (num-loop x 0 0))
+
+;; Parses the decimal digits of x from index i into acc.
+(def- num-loop ((x str) (i i64) (acc i64)) -> i64
+  (cond
+    ((fx>= i (len x)) (if (fx= (len x) 0) (error "empty number") acc))
+    ((and (fx>= (byte x i) 48) (fx<= (byte x i) 57)) (num-loop x (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte x i) 48))))
+    (t (error (cat "bad number: " x)))))
+
+;; "ns=a,b,... bytes=n" for samples in timing order.
+(def- report ((samples (list i64)) (bytes i64)) -> str
+  (cat "ns=" (join-samples (reverse samples) "") " bytes=" (str bytes)))
+
+;; Joins nanosecond samples with commas.
+(def- join-samples ((xs (list i64)) (acc str)) -> str
+  (cond
+    ((null xs) acc)
+    ((fx= (len acc) 0) (join-samples (cdr xs) (str (car xs))))
+    (t (join-samples (cdr xs) (cat acc "," (str (car xs)))))))
+
+;; The untimed warm-up decode's (bytes . geometry), with its raster written to out (unless "0") first: only these scalars
+;; survive, so the warm-up raster is unreachable during the timed repetitions, as the C arms free theirs.
+(def- warm-up ((out str) (r (res/Result img/Image str))) -> (pair i64 str) (!fs !try)
+  (let ((im (ok r)))
+    (progn (if (not (equal out "0")) (write-file out (c/u8-string (img/image-bytes im))) nil)
+           (cons (img/image-total-bytes im) (meta-of im)))))
+
+;; WxHxCHANNELSxDEPTH of a decoded image, for the parity check.
+(def- meta-of ((im img/Image)) -> str
+  (cat (str (img/image-width im)) "x" (str (img/image-height im)) "x" (str (img/image-channels im)) "x" (str (img/image-depth im))))
+
+;; Times reps calls of a PNG decode, keeping a data dependency on the output.
+(def- t-dec-png ((raw str) (reps i64) (acc (list i64)) (sink i64)) -> (list i64) !io
+  (if (fx= reps 0)
+    (if (fx< sink 0) nil acc)
+    (let* ((t0 (sys-time-ns)) (im (ok (png/png-decode-image raw))) (t1 (sys-time-ns)))
+      (t-dec-png raw (fx- reps 1) (cons (fx- t1 t0) acc) (fx+ sink (img/image-byte-at im 0))))))
+
+;; Times reps PNG encodes from the resident packed raster: the timer covers the input adapter (the Image built over a
+;; fresh u8-vec copy of the raster, like the libpng arm's row-pointer table) and the encode.
+(def- t-enc-png ((raw str) (w i64) (h i64) (ch i64) (reps i64) (acc (list i64)) (sz i64)) -> (pair (list i64) i64) !io
+  (if (fx= reps 0)
+    (cons acc sz)
+    (let* ((t0 (sys-time-ns)) (o (ok (png/png-encode (adapt raw w h ch)))) (t1 (sys-time-ns)))
+      (t-enc-png raw w h ch (fx- reps 1) (cons (fx- t1 t0) acc) (len o)))))
+
+;; Times reps WebP decodes of raw, accumulating samples and a result sink.
+(def- t-dec-webp ((raw str) (reps i64) (acc (list i64)) (sink i64)) -> (list i64) !io
+  (if (fx= reps 0)
+    (if (fx< sink 0) nil acc)
+    (let* ((t0 (sys-time-ns)) (im (ok (webp/webp-lossless-decode raw))) (t1 (sys-time-ns)))
+      (t-dec-webp raw (fx- reps 1) (cons (fx- t1 t0) acc) (fx+ sink (img/image-byte-at im 0))))))
+
+;; Times reps VP8L encodes from the resident RGBA raster, the input adapter included (like WebPPictureImportRGBA).
+(def- t-enc-webp ((raw str) (w i64) (h i64) (reps i64) (acc (list i64)) (sz i64)) -> (pair (list i64) i64) !io
+  (if (fx= reps 0)
+    (cons acc sz)
+    (let* ((t0 (sys-time-ns)) (o (ok (webp/webp-lossless-encode (adapt raw w h 4)))) (t1 (sys-time-ns)))
+      (t-enc-webp raw w h (fx- reps 1) (cons (fx- t1 t0) acc) (len o)))))
+
+;; The encoder input adapter: an 8-bit Image over a fresh u8-vec copy of a packed interleaved raster.
+(def- adapt ((raw str) (w i64) (h i64) (ch i64)) -> img/Image
+  (ok (img/image-make w h ch 8 (u8-vec-copy-str (u8-vec-make (len raw) 0) 0 raw))))
+
+;; Reads a packed raster file and checks its size against the geometry (outside every timer).
+(def- raw-file ((path str) (w i64) (h i64) (ch i64)) -> str !fs-ro
+  (let ((raw (read-file path)))
+    (if (fx= (len raw) (fx* w (fx* h ch))) raw (error (cat "raw input has the wrong size: " path)))))
+
+;; ---------------------------------------------------------------------------------------- phase timing
+;; Header facts the harness chunk walk collects for the scored fixtures (no tRNS, at most one PLTE).
+(struct Walk
+  (w i64) (h i64) (bd i64) (ct i64) (il i64) (plte str) (spans (list (pair i64 i64))) (tot i64))
+
+;; Reads a big-endian u32.
+(def- be32 ((s str) (i i64)) -> i64
+  (fxor (fxshl (byte s i) 24) (fxor (fxshl (byte s (fx+ i 1)) 16) (fxor (fxshl (byte s (fx+ i 2)) 8) (byte s (fx+ i 3))))))
+
+;; Walks the chunks from pos, collecting IHDR fields, PLTE, and the IDAT payload spans in file order.
+(def- walk ((d str) (pos i64) (wk Walk)) -> Walk
+  (if (fx> (fx+ pos 12) (len d))
+    (make-walk (walk-w wk) (walk-h wk) (walk-bd wk) (walk-ct wk) (walk-il wk) (walk-plte wk) (reverse (walk-spans wk))
+               (walk-tot wk))
+    (let* ((n (be32 d pos)) (body (fx+ pos 8)) (next (fx+ body (fx+ n 4))))
+      (cond
+        ((string-eq-at d (fx+ pos 4) "IHDR")
+         (walk d next (make-walk (be32 d body) (be32 d (fx+ body 4)) (byte d (fx+ body 8)) (byte d (fx+ body 9))
+                                 (byte d (fx+ body 12)) (walk-plte wk) (walk-spans wk) (walk-tot wk))))
+        ((string-eq-at d (fx+ pos 4) "PLTE")
+         (walk d next (make-walk (walk-w wk) (walk-h wk) (walk-bd wk) (walk-ct wk) (walk-il wk) (sub d body (fx+ body n))
+                                 (walk-spans wk) (walk-tot wk))))
+        ((string-eq-at d (fx+ pos 4) "IDAT")
+         (walk d next (make-walk (walk-w wk) (walk-h wk) (walk-bd wk) (walk-ct wk) (walk-il wk) (walk-plte wk)
+                                 (cons (cons body (fx+ body n)) (walk-spans wk)) (fx+ (walk-tot wk) n))))
+        ((string-eq-at d (fx+ pos 4) "tRNS") (error "png-stages covers only the scored fixtures, which have no tRNS"))
+        (t (walk d next wk))))))
+
+;; The PngSpec png.aln would build for a walk without tRNS.
+(def- spec-of ((wk Walk)) -> pf/PngSpec
+  (let* ((ct (walk-ct wk))
+         (och (cond ((fx= ct 0) 1) ((fx= ct 4) 2) ((fx= ct 6) 4) (t 3)))
+         (ocs (cond ((fx= ct 0) 'gray) ((fx= ct 4) 'gray-alpha) ((fx= ct 6) 'rgba) (t 'rgb)))
+         (pl (walk-plte wk)))
+    (pf/make-pngspec (walk-w wk) (walk-h wk) (walk-bd wk) ct (walk-il wk) och (if (fx= (walk-bd wk) 16) 16 8) ocs
+                     (u8-vec-copy-str (u8-vec-make (len pl) 0) 0 pl) (fx/ (len pl) 3) nil (u8-vec-make 0 0) -1 -1 -1)))
+
+;; Inflates the walk's IDAT spans with the exported stage function.
+(def- inflate-stage ((d str) (wk Walk) (expected i64)) -> pz/PngInflated
+  (ok (pz/zlib-inflate-png-slices d (walk-spans wk) (walk-tot wk) expected)))
+
+;; Reconstructs pixel storage from an inflated stream with the exported stage functions.
+(def- reconstruct-stage ((sp pf/PngSpec) (inf pz/PngInflated)) -> (tuple u8-vec (vec u8-vec) i64)
+  (match inf
+    ((pz/PngInfStr raw) (ok (pf/png-decode-pixels-str sp raw)))
+    ((pz/PngInfChunks _ chunks) (ok (pf/png-decode-pixels sp chunks)))))
+
+;; Times reps inflations of the IDAT stream walked by wk, checking the expected byte count.
+(def- t-inflate ((d str) (wk Walk) (expected i64) (reps i64) (acc (list i64))) -> (list i64) !io
+  (if (fx= reps 0)
+    acc
+    (let* ((t0 (sys-time-ns)) (inf (inflate-stage d wk expected)) (t1 (sys-time-ns)))
+      (t-inflate d wk expected (fx- reps 1) (cons (fx- t1 t0) (match inf ((pz/PngInfStr _) acc) ((pz/PngInfChunks _ _) acc)))))))
+
+;; Times reps filter reconstructions of an inflated stream.
+(def- t-reconstruct ((sp pf/PngSpec) (inf pz/PngInflated) (reps i64) (acc (list i64))) -> (list i64) !io
+  (if (fx= reps 0)
+    acc
+    (let* ((t0 (sys-time-ns)) (sto (reconstruct-stage sp inf)) (t1 (sys-time-ns)))
+      (t-reconstruct sp inf (fx- reps 1) (cons (fx- t1 t0) (if (fx< (vec-ref sto 2) 0) nil acc))))))
+
+;; Median of a nonempty sample list.
+(def- median ((xs (list i64))) -> i64
+  (let* ((v (sort-i64 xs)) (n (length v)))
+    (if (fx= (fxand n 1) 1) (nth (fxshr n 1) v) (fxshr (fx+ (nth (fx- (fxshr n 1) 1) v) (nth (fxshr n 1) v)) 1))))
+
+;; Insertion sort (sample lists are short).
+(def- sort-i64 ((xs (list i64))) -> (list i64)
+  (if (null xs) nil (insert-i64 (car xs) (sort-i64 (cdr xs)))))
+
+;; Inserts x into the sorted list ys.
+(def- insert-i64 ((x i64) (ys (list i64))) -> (list i64)
+  (cond ((null ys) (list x)) ((fx<= x (car ys)) (cons x ys)) (t (cons (car ys) (insert-i64 x (cdr ys))))))
+
+;; Times reps whole-file CRC-32 passes (diagnostic only).
+(def- t-crc ((d str) (reps i64) (acc (list i64))) -> (list i64) !io
+  (if (fx= reps 0)
+    acc
+    (let* ((t0 (sys-time-ns)) (c0 (pz/crc32-range 0 d 0 (len d))) (t1 (sys-time-ns)))
+      (t-crc d (fx- reps 1) (cons (fx- t1 t0) (if (fx< c0 0) nil acc))))))
+
+;; True when the stage composition reproduces the whole decode byte for byte. It runs before any timing, and its
+;; decoded and inflated data are unreachable once it returns.
+(def- composition-ok ((d str) (wk Walk) (sp pf/PngSpec) (expected i64)) -> bool
+  (let* ((whole (ok (png/png-decode-image d))) (sto (reconstruct-stage sp (inflate-stage d wk expected))))
+    (and (fx= (vec-ref sto 2) 0) (equal (c/u8-string (vec-ref sto 0)) (c/u8-string (img/image-bytes whole))))))
+
+;; Phase samples of one PNG: the composition check first, then the whole decode and the standalone inflate with no stage
+;; output retained, then the reconstruction from one inflated stream prepared for it alone, then the whole-file CRC.
+(def- stages ((file str) (reps i64)) -> str (!io !fs-ro)
+  (let* ((d (read-file file))
+         (wk (walk d 8 (make-walk 0 0 0 0 0 "" nil 0)))
+         (sp (spec-of wk))
+         (expected (pf/png-expected-bytes (walk-w wk) (walk-h wk) (walk-ct wk) (walk-bd wk) (walk-il wk)))
+         (same (composition-ok d wk sp expected))
+         (tt (t-dec-png d reps nil 0))
+         (ti (t-inflate d wk expected reps nil))
+         (tr (t-reconstruct sp (inflate-stage d wk expected) reps nil))
+         (tc (t-crc d reps nil)))
+    (if (not same)
+      (error "stage composition differs from the whole decode")
+      (cat "total=" (join-samples (reverse tt) "") " inflate=" (join-samples (reverse ti) "") " reconstruct="
+           (join-samples (reverse tr) "") " crc=" (join-samples (reverse tc) "") " composition=identical"))))
+
+;; ---------------------------------------------------------------------------------------- oracle side
+;; Lowercase hex of a digest.
+(def- hex ((d str) (i i64) (acc str)) -> str
+  (if (fx>= i (len d))
+    acc
+    (hex d (fx+ i 1) (cat acc (sub "0123456789abcdef" (fxshr (byte d i) 4) (fx+ (fxshr (byte d i) 4) 1))
+                          (sub "0123456789abcdef" (fxand (byte d i) 15) (fx+ (fxand (byte d i) 15) 1))))))
+
+;; An error message as one space-free field.
+(def- field ((m str)) -> str
+  (if (fx= (len m) 0) "-" (field-loop m 0 "")))
+
+;; Copies m from index i into acc with every space, control byte, and "=" replaced by "_" (one record field).
+(def- field-loop ((m str) (i i64) (acc str)) -> str
+  (cond
+    ((fx>= i (len m)) acc)
+    ((or (fx<= (byte m i) 32) (fx= (byte m i) 61)) (field-loop m (fx+ i 1) (cat acc "_")))
+    (t (field-loop m (fx+ i 1) (cat acc (sub m i (fx+ i 1)))))))
+
+;; One outcome line: path, accept or reject, geometry and colorspace, the SHA-256 of the decoded bytes, the error
+;; message, and (PNG only) the SHA-256 of the decode of the tRNS-masked variant, or "-" when no key needs masking.
+(def- oracle-line ((path str) (r (res/Result img/Image str)) (masked str)) -> str
+  (match r
+    ((res/Ok im) (cat "path=" path " alien=acc sha=" (hex (sha256 (c/u8-string (img/image-bytes im))) 0 "") " meta="
+                      (str (img/image-width im)) "x" (str (img/image-height im)) "x" (str (img/image-channels im)) "x"
+                      (str (img/image-depth im)) "x" (symbol-to-string (img/image-colorspace im)) " error=- sha_variant=" masked))
+    ((res/Err e) (cat "path=" path " alien=rej sha=- meta=- error=" (field e) " sha_variant=" masked))))
+
+;; The gray or truecolor tRNS chunk offset and length of a PNG, or (-1 0). Only whole chunks count: the walk stops at
+;; the first chunk whose declared payload and CRC do not fit in the file, so a truncated tRNS is never read.
+(def- trns-at ((d str) (pos i64)) -> (pair i64 i64)
+  (cond
+    ((fx> (fx+ pos 12) (len d)) (cons -1 0))
+    ((fx> (fx+ pos (fx+ 12 (be32 d pos))) (len d)) (cons -1 0))
+    ((string-eq-at d (fx+ pos 4) "tRNS") (cons pos (be32 d pos)))
+    (t (trns-at d (fx+ pos (fx+ 12 (be32 d pos)))))))
+
+;; The PNG with every gray or truecolor tRNS key sample masked to the bit depth (chunk CRC fixed), or "" when no
+;; sample exceeds 2^bd - 1; the oracle compares Alien's decode of it with libpng's decode of the original.
+(def- masked-variant ((d str)) -> str
+  (if (fx< (len d) 29)
+    ""
+    (let* ((bd (byte d 24)) (ct (byte d 25)) (tr (trns-at d 8)) (p (car tr)) (n (cdr tr)) (mask (fx- (fxshl 1 bd) 1)))
+      (if (or (fx< p 0) (fx>= bd 16) (not (or (and (fx= ct 0) (fx= n 2)) (and (fx= ct 2) (fx= n 6))))
+              (not (key-exceeds d (fx+ p 8) n mask 0)))
+        ""
+        (let* ((payload (mask-key d (fx+ p 8) n mask 0 ""))
+               (crc (z/crc32-update (z/crc32 "tRNS") payload)))
+          (cat (sub d 0 (fx+ p 8)) payload (u32be-str crc) (sub d (fx+ p (fx+ 12 n)) (len d))))))))
+
+;; True when a tRNS key sample of d exceeds the bit-depth mask.
+(def- key-exceeds ((d str) (p i64) (n i64) (mask i64) (i i64)) -> bool
+  (cond ((fx>= i n) nil)
+        ((fx> (fxor (fxshl (byte d (fx+ p i)) 8) (byte d (fx+ p (fx+ i 1)))) mask) t)
+        (t (key-exceeds d p n mask (fx+ i 2)))))
+
+;; Copies the tRNS payload of d with every key sample masked to the bit depth.
+(def- mask-key ((d str) (p i64) (n i64) (mask i64) (i i64) (acc str)) -> str
+  (if (fx>= i n)
+    acc
+    (let ((v (fxand (fxor (fxshl (byte d (fx+ p i)) 8) (byte d (fx+ p (fx+ i 1)))) mask)))
+      (mask-key d p n mask (fx+ i 2) (cat acc (byte1 (fxshr v 8)) (byte1 v))))))
+
+;; One byte as a one-character string.
+(def- byte1 ((b i64)) -> str
+  (let (((sb !strbuf) (strbuf-new 1))) (strbuf-to-str (strbuf-push-byte! sb (fxand b 255)))))
+
+;; A 32-bit big-endian encoding of v.
+(def- u32be-str ((v i64)) -> str
+  (cat (byte1 (fxshr v 24)) (byte1 (fxshr v 16)) (byte1 (fxshr v 8)) (byte1 v)))
+
+;; For a WebP file whose VP8L chunk (found by walking the RIFF chunks, so a VP8X chunk may precede it) has an odd size
+;; and its pad byte present: the SHA-256 of Alien's decode of the same file with that chunk's size raised by one to
+;; cover the pad byte, "rej" when that decode fails; "-" otherwise. It shows whether Alien's truncation comes only from
+;; stopping at the declared chunk end.
+(def- pad-sha ((d str)) -> str
+  (let ((p (if (and (fx>= (len d) 12) (string-eq-at d 0 "RIFF") (string-eq-at d 8 "WEBP")) (vp8l-chunk d 12) -1)))
+    (if (fx< p 0)
+      "-"
+      (let ((cs (le32-at d (fx+ p 4))))
+        (if (or (fx= (fxand cs 1) 0) (fx< (len d) (fx+ p (fx+ 9 cs))))
+          "-"
+          (match (webp/webp-lossless-decode (cat (sub d 0 (fx+ p 4)) (u32le-str (fx+ cs 1)) (sub d (fx+ p 8) (len d))))
+            ((res/Ok im) (hex (sha256 (c/u8-string (img/image-bytes im))) 0 ""))
+            ((res/Err _) "rej")))))))
+
+;; The offset of the first VP8L chunk header at or after p, or -1.
+(def- vp8l-chunk ((d str) (p i64)) -> i64
+  (cond ((fx> (fx+ p 8) (len d)) -1)
+        ((string-eq-at d p "VP8L") p)
+        (t (let ((sz (le32-at d (fx+ p 4)))) (vp8l-chunk d (fx+ p (fx+ 8 (fx+ sz (fxand sz 1)))))))))
+
+;; A little-endian u32 at i.
+(def- le32-at ((d str) (i i64)) -> i64
+  (fxor (byte d i) (fxor (fxshl (byte d (fx+ i 1)) 8) (fxor (fxshl (byte d (fx+ i 2)) 16) (fxshl (byte d (fx+ i 3)) 24)))))
+
+;; A 32-bit little-endian encoding of v.
+(def- u32le-str ((v i64)) -> str
+  (cat (byte1 (fxand v 255)) (byte1 (fxand (fxshr v 8) 255)) (byte1 (fxand (fxshr v 16) 255)) (byte1 (fxand (fxshr v 24) 255))))
+
+;; The SHA-256 of Alien's decode of the PNG with every gray or truecolor tRNS key sample masked to the bit depth, "rej"
+;; when that decode fails, or "-" when no key sample exceeds 2^bd - 1.
+(def- masked-sha ((d str)) -> str
+  (let ((m (masked-variant d)))
+    (if (fx= (len m) 0)
+      "-"
+      (match (png/png-decode-image m)
+        ((res/Ok im) (hex (sha256 (c/u8-string (img/image-bytes im))) 0 ""))
+        ((res/Err _) "rej")))))
+
+;; Decodes every listed path with the decoder kind names, appending outcome lines.
+(def- oracle-loop ((paths (list str)) (kind str) (acc (list str))) -> (list str) !fs-ro
+  (if (null paths)
+    (reverse acc)
+    (let ((raw (read-file (car paths))))
+      (oracle-loop (cdr paths) kind
+                   (cons (oracle-line (car paths) (if (equal kind "png") (png/png-decode-image raw) (webp/webp-lossless-decode raw))
+                                      (if (equal kind "png") (masked-sha raw) (pad-sha raw)))
+                         acc)))))
+
+;; Splits s on newlines, dropping empty lines.
+(def- lines ((s str) (pos i64) (acc (list str))) -> (list str)
+  (let ((nl (bytes-find-byte s pos 10)))
+    (if (fx< nl 0)
+      (reverse (if (fx< pos (len s)) (cons (sub s pos (len s)) acc) acc))
+      (lines s (fx+ nl 1) (if (fx> nl pos) (cons (sub s pos nl) acc) acc)))))
+
+;; Joins lines with newlines.
+(def- join-lines ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc (join-lines (cdr xs) (cat acc (car xs) "\n"))))
+
+;; ---------------------------------------------------------------------------------------- telemetry
+;; The VmHWM of this process in KiB from /proc/self/status, or -1 where it does not exist.
+(def- vmhwm-kb () -> i64 !fs-ro
+  (let* ((st (read-file "/proc/self/status")) (i (string-find st "VmHWM:" 0)))
+    (if (fx< i 0) -1 (vm-num st (fx+ i 6) 0 nil))))
+
+;; Parses the first decimal number of a /proc status value.
+(def- vm-num ((s str) (i i64) (acc i64) (seen bool)) -> i64
+  (cond
+    ((fx>= i (len s)) (if seen acc -1))
+    ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (vm-num s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)) t))
+    (seen acc)
+    (t (vm-num s (fx+ i 1) acc seen))))
+
+;; One telemetry record: decode (or only load) the file, then report the outcome and VmHWM.
+(def- telemetry ((file str) (kind str) (which str)) -> str (!io !fs-ro)
+  (let* ((raw (read-file file))
+         (o (cond ((equal which "control") (if (fx>= (len raw) 0) "load" "load"))
+                  ((equal kind "png") (match (png/png-decode-image raw) ((res/Ok _) "acc") ((res/Err _) "rej")))
+                  (t (match (webp/webp-lossless-decode raw) ((res/Ok _) "acc") ((res/Err _) "rej"))))))
+    (cat "telemetry outcome=" o " vmhwm_kb=" (str (vmhwm-kb)))))
+
+;; ---------------------------------------------------------------------------------------- Wave 5 camera stages
+;; Wraps one u8-vec in a 1-element (vec u8-vec).
+(def- cam-u8v1 ((v u8-vec)) -> (vec u8-vec) (vec v))
+
+;; Loads a 1920x1080 NV21 file (3,110,400 bytes) into a validated media_frame Frame.
+(def- load-nv21-1080p ((path str) (fl mf/FrameLimits)) -> mf/Frame !fs-ro
+  (let* ((raw (read-file path))
+         (buf (u8-vec-copy-str (u8-vec-make (len raw) 0) 0 raw))
+         (py (mf/plane-make 0 0 1920 1 1920 1080 1))
+         (pvu (mf/plane-make 0 2073600 1920 2 960 540 2)))
+    (ok (mf/frame-make 1920 1080 'nv21 (cam-u8v1 buf) (vec py pvu) fl))))
+
+;; Loads a 1920x1080 RGBA8 file (8,294,400 bytes) into a validated media_frame Frame.
+(def- load-rgba-1080p ((path str) (fl mf/FrameLimits)) -> mf/Frame !fs-ro
+  (let* ((raw (read-file path))
+         (buf (u8-vec-copy-str (u8-vec-make (len raw) 0) 0 raw)))
+    (ok (mf/frame-make-packed 1920 1080 'rgba8 buf fl))))
+
+;; SHA-256 hex digest of a u8-vec.
+(def- sha-u8 ((v u8-vec)) -> str
+  (hex (sha256 (c/u8-string v)) 0 ""))
+
+;; SHA-256 hex digest of an i32-vec (little-endian 4 bytes per element, deterministic LUT digest).
+(def- sha-i32-go ((v i32-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (hex (sha256 (strbuf-to-str sb)) 0 "")
+    (sha-i32-go v (fx+ i 1) n (strbuf-push-u32! sb (i32-vec-ref v i)))))
+
+;; Times reps calls of reused-destination yuv-to-rgba-into-planned.
+(def- t-cam-nv21-reused ((plan myuv/YuvIntoPlan) (dst !u8-vec) (reps i64) (acc (list i64)) (sink i64)) -> (list i64) !io
+  (if (fx= reps 0)
+    (if (fx< sink 0) nil acc)
+    (let* ((t0 (sys-time-ns))
+           ((d1 !u8-vec) (myuv/yuv-to-rgba-into-planned plan dst))
+           (t1 (sys-time-ns))
+           (b0 (u8-vec-ref d1 0)))
+      (t-cam-nv21-reused plan d1 (fx- reps 1) (cons (fx- t1 t0) acc) (fx+ sink b0)))))
+
+;; Times reps calls of fresh-allocation yuv-to-rgba.
+(def- t-cam-nv21-fresh ((fr mf/Frame) (fl mf/FrameLimits) (pl mf/PipelineLimits)
+                        (reps i64) (acc (list i64)) (sink i64)) -> (list i64) !io
+  (if (fx= reps 0)
+    (if (fx< sink 0) nil acc)
+    (let* ((t0 (sys-time-ns))
+           (o (ok (myuv/yuv-to-rgba fr (myuv/YuvLibyuvBt601) fl pl)))
+           (t1 (sys-time-ns)))
+      (t-cam-nv21-fresh fr fl pl (fx- reps 1) (cons (fx- t1 t0) acc) (fx+ sink (u8-vec-ref (mf/frame-buffer o 0) 0))))))
+
+;; Times reps calls of media_resize.
+(def- t-cam-resize ((fr mf/Frame) (dw i64) (dh i64) (rm mres/ResizeMode) (fl mf/FrameLimits) (pl mf/PipelineLimits)
+                    (reps i64) (acc (list i64)) (sink i64)) -> (list i64) !io
+  (if (fx= reps 0)
+    (if (fx< sink 0) nil acc)
+    (let* ((t0 (sys-time-ns))
+           (o (ok (mres/resize-frame fr dw dh rm fl pl)))
+           (t1 (sys-time-ns)))
+      (t-cam-resize fr dw dh rm fl pl (fx- reps 1) (cons (fx- t1 t0) acc) (fx+ sink (u8-vec-ref (mf/frame-buffer o 0) 0))))))
+
+;; Times reps calls of media_row/rgba-to-gray-frame.
+(def- t-cam-gray ((fr mf/Frame) (fl mf/FrameLimits) (pl mf/PipelineLimits)
+                  (reps i64) (acc (list i64)) (sink i64)) -> (list i64) !io
+  (if (fx= reps 0)
+    (if (fx< sink 0) nil acc)
+    (let* ((t0 (sys-time-ns))
+           (o (ok (mrow/rgba-to-gray-frame fr fl pl)))
+           (t1 (sys-time-ns)))
+      (t-cam-gray fr fl pl (fx- reps 1) (cons (fx- t1 t0) acc) (fx+ sink (u8-vec-ref (mf/frame-buffer o 0) 0))))))
+
+;; Times reps calls of the W5 static G5 pipeline (serial 1-core or stock-parallel 4-core).
+(def- t-cam-g5 ((fr mf/Frame) (sp mp/PipeSpec) (par? bool) (fl mf/FrameLimits) (pl mf/PipelineLimits)
+                (reps i64) (acc (list i64)) (sink i64)) -> (list i64) !io
+  (if (fx= reps 0)
+    (if (fx< sink 0) nil acc)
+    (let* ((t0 (sys-time-ns))
+           (o (ok (if par? (mpar/par-run fr sp fl pl) (mp/pipeline-run fr sp fl pl))))
+           (t1 (sys-time-ns)))
+      (t-cam-g5 fr sp par? fl pl (fx- reps 1) (cons (fx- t1 t0) acc) (fx+ sink (u8-vec-ref (mf/frame-buffer o 0) 0))))))
+
+;; Dispatches Wave 5 camera stage and W5 static G5 benchmarks.
+(def- run-camera ((file str) (reps i64) (stage str) (variant str)) -> str (!io !fs-ro)
+  (let ((fl (mf/frame-default-limits))
+        (pl (mf/pipeline-default-limits)))
+    (cond
+      ((equal stage "nv21-rgba")
+       (let ((fr (load-nv21-1080p file fl)))
+         (if (equal variant "reused")
+           (let* ((plan (ok (myuv/yuv-to-rgba-plan fr (myuv/YuvLibyuvBt601) 8294400 0 7680 pl)))
+                  ((d0 !u8-vec) (myuv/yuv-to-rgba-into-planned plan (u8-vec-make 8294400 0)))
+                  (sha (sha-u8 d0))
+                  (ts (t-cam-nv21-reused plan (u8-vec-make 8294400 0) reps nil 0)))
+             (cat (report ts 8294400) " sha256=" sha))
+           (let* ((w0 (ok (myuv/yuv-to-rgba fr (myuv/YuvLibyuvBt601) fl pl)))
+                  (sha (sha-u8 (mf/frame-buffer w0 0)))
+                  (ts (t-cam-nv21-fresh fr fl pl reps nil 0)))
+             (cat (report ts 8294400) " sha256=" sha)))))
+      ((equal stage "bilinear-720p")
+       (let* ((fr (load-rgba-1080p file fl))
+              (w0 (ok (mres/resize-frame fr 1280 720 (mres/ResizeBilinear) fl pl)))
+              (sha (sha-u8 (mf/frame-buffer w0 0))))
+         (cat (report (t-cam-resize fr 1280 720 (mres/ResizeBilinear) fl pl reps nil 0) 3686400) " sha256=" sha)))
+      ((equal stage "box-480x270")
+       (let* ((fr (load-rgba-1080p file fl))
+              (w0 (ok (mres/resize-frame fr 480 270 (mres/ResizeArea) fl pl)))
+              (sha (sha-u8 (mf/frame-buffer w0 0))))
+         (cat (report (t-cam-resize fr 480 270 (mres/ResizeArea) fl pl reps nil 0) 518400) " sha256=" sha)))
+      ((equal stage "rgba-gray")
+       (let* ((fr (load-rgba-1080p file fl))
+              (w0 (ok (mrow/rgba-to-gray-frame fr fl pl)))
+              (sha (sha-u8 (mf/frame-buffer w0 0))))
+         (cat (report (t-cam-gray fr fl pl reps nil 0) 2073600) " sha256=" sha)))
+      ((equal stage "w5-static-1080p-grade-to-720p")
+       (let* ((fr (load-nv21-1080p file fl))
+              (sp (mp/pipe-spec-g5-static))
+              (par? (equal variant "4core"))
+              (lut-sha (let ((e (mlut/lut-entries (mlut/lut-g5-reference-33))))
+                         (sha-i32-go e 0 (i32-vec-len e) (strbuf-new (fxshl (i32-vec-len e) 2)))))
+              (w0 (ok (if par? (mpar/par-run fr sp fl pl) (mp/pipeline-run fr sp fl pl))))
+              (out-sha (sha-u8 (mf/frame-buffer w0 0))))
+         (cat (report (t-cam-g5 fr sp par? fl pl reps nil 0) 3686400)
+              " lut_sha256=" lut-sha " out_sha256=" out-sha)))
+      (t (error (cat "unknown camera stage " stage))))))
+
+;; ---------------------------------------------------------------------------------------- entry point
+(def main ((mode str) (file str) (reps-s str) (a str) (b str) (cc str) (dd str)) -> str (!io !fs)
+  (let ((reps (num reps-s)))
+    (cond
+      ((equal mode "dec-png")
+       (let* ((raw (read-file file)) (info (warm-up a (png/png-decode-image raw))))
+         (cat (report (t-dec-png raw reps nil 0) (car info)) " meta=" (cdr info))))
+      ((equal mode "enc-png")
+       (let* ((raw (raw-file file (num a) (num b) (num cc))) (o (ok (png/png-encode (adapt raw (num a) (num b) (num cc))))))
+         (if (not (equal dd "0")) (write-file dd o) nil)
+         (let ((r (t-enc-png raw (num a) (num b) (num cc) reps nil 0))) (report (car r) (cdr r)))))
+      ((equal mode "dec-webp")
+       (let* ((raw (read-file file)) (info (warm-up a (webp/webp-lossless-decode raw))))
+         (cat (report (t-dec-webp raw reps nil 0) (car info)) " meta=" (cdr info))))
+      ((equal mode "enc-webp")
+       (let* ((raw (raw-file file (num a) (num b) 4)) (o (ok (webp/webp-lossless-encode (adapt raw (num a) (num b) 4)))))
+         (if (not (equal cc "0")) (write-file cc o) nil)
+         (let ((r (t-enc-webp raw (num a) (num b) reps nil 0))) (report (car r) (cdr r)))))
+      ((equal mode "camera") (run-camera file reps a b))
+      ((equal mode "png-stages") (stages file reps))
+      ((equal mode "telemetry") (telemetry file a b))
+      ((or (equal mode "oracle-png") (equal mode "oracle-webp"))
+       (let ((out (oracle-loop (lines (read-file file) 0 nil) (if (equal mode "oracle-png") "png" "webp") nil)))
+         (write-file a (join-lines out ""))
+         (cat "oracle " (str (length out)) " inputs")))
+      (t (error (cat "unknown mode " mode))))))

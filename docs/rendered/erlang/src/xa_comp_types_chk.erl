@@ -144,7 +144,7 @@ xa_gtyp_eval(Expr, Env, Kstk, State, Dyn) ->
                                                     Dyn
                                                 )
                                         end;
-                                        AlCase_3 when AlCase_3 =:= 'catch-return'; AlCase_3 =:= 'return-val' -> xa_gtyp_eval_discard_args(Args, Env, Kstk, State, Dyn);
+                                        AlCase_3 when AlCase_3 =:= 'catch-return'; AlCase_3 =:= 'return-val' -> xa_gtyp_eval_escape(al_str(Hd), Args, Env, Kstk, State, Dyn);
                                         _ -> xa_gtyp_eval_else_arm(Hd, Args, Expr, Env, Kstk, State, Dyn)
                                     end
                             end
@@ -245,7 +245,7 @@ xa_gtyp_eval_else_arm(Hd, Args, Expr, Env, Kstk, State, Dyn) ->
                         end,
                         case (is_list(Lps) andalso Lps =/= []) of
                             true -> error(("Type error in " ++ (al_at(State, 0) ++ (": xa-try expects a 0-argument thunk, got " ++ (al_str(xa_list_len(Lps)) ++ "-arg lambda")))));
-                            false -> xa_gtyp_eval(al_car(Args), Env, al_cons(al_vec([12, "vec", Env]), Kstk), State, Dyn)
+                            false -> xa_gtyp_eval(al_car(Args), Env, al_cons(al_vec([12, "vec", Env, "xa-try"]), Kstk), State, Dyn)
                         end;
                         false -> case (Args =:= nil orelse Args =:= []) of
                             true -> xa_gtyp_apply_call(Hn, nil, nil, Env, Kstk, State, Dyn);
@@ -328,7 +328,9 @@ xa_gtyp_cont(Val, Env, Kstk, State, Dyn) ->
         end
     ).
 
-%% Continuation dispatcher of `xa-gtyp-cont` once the sub-expression result has been charged to the work clock.
+%% Continuation dispatcher of `xa-gtyp-cont` once the sub-expression result has been charged to the work clock. A
+%% kind-12 frame `(vec 12 type env hn)` takes a value that escapes into `any` (an `xa-try` thunk, the value a
+%% `catch-return` or `return-val` hands over), checks it as an `any` argument of `hn` and continues with `type`.
 xa_gtyp_cont_at(Val, Env, Kstk, State, Dyn) ->
     case (Kstk =:= nil orelse Kstk =:= []) of
         true -> al_cons(Val, Dyn);
@@ -484,7 +486,13 @@ xa_gtyp_cont_at(Val, Env, Kstk, State, Dyn) ->
                         end
                 end;
                 11 -> xa_gtyp_cont_at_11(Val, Fr, Rem, State, Dyn);
-                12 -> xa_gtyp_cont(al_at(Fr, 1), al_at(Fr, 2), Rem, State, Dyn);
+                12 -> xa_gtyp_cont(
+                    al_at(Fr, 1),
+                    al_at(Fr, 2),
+                    Rem,
+                    State,
+                    xa_gtyp_chk_any_args(al_at(Fr, 3), [Val], State, Dyn)
+                );
                 13 -> Ndone = al_cons(xa_gtyp_primary_type(Val, al_car(Dyn)), al_at(Fr, 1)),
                 Todo_2 = al_at(Fr, 2),
                 Oenv_5 = al_at(Fr, 3),
@@ -744,6 +752,7 @@ xa_gtyp_cont_at_11(Val, Fr, Rem, State, Dyn) ->
         false -> case (Cval =:= "__err__") of
             true -> xa_gtyp_cont(Declt, Oenv, Rem, State, Dyn);
             false -> _Bc = xa_gtrec_chk_binder_cast(Cval, Declt, al_car(Dyn), "let binder"),
+            _Nt = xa_nt_gchk_refined(Cval, Declt, State, Dyn),
             Ur0 = xa_gtyp_compat_one(Cval, Declt, Dyn),
             Ur = case al_truthy(al_car(Ur0)) of
                 true -> Ur0;
@@ -786,10 +795,7 @@ xa_gtyp_chk_ret(Expr, Env, Exp, State, Dyn) ->
     Er = xa_gtyp_eval(Expr, Env, nil, State, Dyn),
     Tr = al_car(Er),
     Dyn1 = al_cdr(Er),
-    _Nt = case (Exp =:= nil orelse Exp =:= []) of
-        true -> true;
-        false -> xa_nt_gchk_refined(Tr, Exp, State, Dyn1)
-    end,
+    _Nt = xa_nt_gchk_refined(Tr, Exp, State, Dyn1),
     case ((Exp =:= nil orelse Exp =:= []) andalso al_null(xa_gtyp_eff_claim_neg_p(Tr, al_car(Dyn1)))) of
         true -> Dyn1;
         false ->
@@ -871,7 +877,8 @@ xa_gtyp_chk_let_bnds(Bnds, Isstar, Oenv, Cenv, State, Dyn) ->
     end.
 
 %% Checks the value of a reachable test-only `cond` clause, which is its truthy test (`t` for a catch-all keyword): the
-%% test's generic type `tt` without a `(? T)` wrapper must fit `exp`; a `nil`-typed test never takes the clause.
+%% test's generic type `tt` without a `(? T)` wrapper must fit `exp` (message 18 included, so an `any` test never
+%% returns as a refined newtype); a `nil`-typed test never takes the clause.
 xa_gtyp_chk_test_only(Tt, Exp, State, Dyn) ->
     Dt = xa_gtyp_deref(xa_gtyp_primary_type(Tt, al_car(Dyn)), al_car(Dyn)),
     case ((Exp =:= nil orelse Exp =:= []) orelse (Dt =:= "nil") orelse (Dt =:= "__err__")) of
@@ -880,6 +887,10 @@ xa_gtyp_chk_test_only(Tt, Exp, State, Dyn) ->
             Vt = case ((is_list(Dt) andalso Dt =/= []) andalso (al_car(Dt) =:= "?") andalso al_pairp(al_cdr(Dt))) of
                 true -> xa_gtyp_deref(al_nth(1, Dt), al_car(Dyn));
                 false -> Dt
+            end,
+            _Nt = case (Vt =:= "nil") of
+                true -> true;
+                false -> xa_nt_gchk_refined(Vt, Exp, State, Dyn)
             end,
             Ur = case (Vt =:= "nil") of
                 true -> al_cons(true, Dyn);
@@ -2220,7 +2231,7 @@ xa_gtyp_build_mono(Ks, Gidx, Tpidx, Efidx, Alltp, St0, Acc) ->
                         al_put(Acc, Fn, al_vec([xa_list_len(Rawps), Rawps, nil, nil, nil, true]))
                     );
                     false -> case ((not (Alltp =:= nil orelse Alltp =:= [])) andalso
-                        (not al_null(al_car(xa_gtyp_fresh_tmap_loop([Rawps, Rawret], Alltp, nil, 0))))) of
+                        (not al_null(al_car(xa_gtyp_fresh_tmap_loop([Rawps, Rawret], Alltp, nil, 0, St0))))) of
                         true -> xa_gtyp_build_mono(al_cdr(Ks), Gidx, Tpidx, Efidx, Alltp, St0, Acc);
                         false -> Iptypes = xa_gtyp_raw_list(Rawps, nil, St0, nil),
                         Hasret = (not (Rawret =:= nil orelse Rawret =:= [])),

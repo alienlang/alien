@@ -161,7 +161,7 @@ function xclA64Dpi(w) {
   const k = xclAb(w, 23n, 3n);
   const s = al_bool((xclAb(w, 29n, 1n) === 1n));
   if ((k < 2n)) {
-    return xclPub(4n, xclAz(rd), -1n, "adr");
+    return xclIns(4n, 12n, xclAz(rd), null, [-2n, -1n, 0n, 0n, 0n, 1n], -1n, "adr");
   } else if ((k === 2n)) {
     const imm = al_wrap((xclAb(w, 10n, 12n) << (((xclAb(w, 22n, 1n) === 1n) ? 12n : 0n) & 63n)));
     const sub = al_bool((xclAb(w, 30n, 1n) === 1n));
@@ -205,6 +205,15 @@ function xclA64Dpi(w) {
     }
   } else if ((k === 3n)) {
     return xclBad(4n, "add/sub immediate with tags");
+  } else if (((k === 6n) &&
+    (xclAb(w, 29n, 3n) === 6n) &&
+    (xclAb(w, 16n, 7n) === 64n) &&
+    (xclAb(w, 10n, 6n) <= 30n))) {
+    return vecSet(
+      xclIns(4n, 16n, xclAz(rd), xclAz(rn), null, -1n, "ubfx lo"),
+      9n,
+      al_wrap((al_wrap((2n << (xclAb(w, 10n, 6n) & 63n))) - 1n))
+    );
   } else if ((k === 6n)) {
     return xclA4(xclAz(rd), xavAppendFast(xclAz(rn), ((xclAb(w, 29n, 2n) === 1n) ? xclAz(rd) : null)), "bitfield");
   } else {
@@ -235,7 +244,13 @@ function xclA64Dpr(w) {
       }
     } else if ((opc === 3n)) {
       return xclA4(cons(80n, xclAz(rd)), xavAppendFast(xclAz(rn), xclAz(rm)), "ands");
-    } else if (((opc === 1n) && (nb === 0n) && (!(rn === rm)) && (!(rn === 31n)) && (!(rm === 31n)))) {
+    } else if (((opc === 1n) &&
+      (nb === 0n) &&
+      al_truthy(sh0) &&
+      (xclAb(w, 31n, 1n) === 1n) &&
+      (!(rn === rm)) &&
+      (!(rn === 31n)) &&
+      (!(rm === 31n)))) {
       return xclVd(xclA4(xclAz(rd), [rn, rm], "orr"));
     } else {
       return xclA4(xclAz(rd), xavAppendFast(xclAz(rn), xclAz(rm)), "logic");
@@ -276,8 +291,8 @@ function xclA64Dpr(w) {
     } else {
       return xclA4(ds, cons(rn, xclAz(rm)), "addsub-ext");
     }
-  } else if (((w & 534773760n) === 436207616n)) {
-    return xclA4((al_truthy(s) ? cons(80n, xclAz(rd)) : xclAz(rd)), cons(80n, xavAppendFast(xclAz(rn), xclAz(rm))), "adc");
+  } else if (((w & 534838272n) === 436207616n)) {
+    return xclA4((al_truthy(s) ? cons(80n, xclAz(rd)) : xclAz(rd)), cons(80n, xavAppendFast(xclAz(rn), xclAz(rm))), (al_truthy(s) ? "adcs/sbcs" : "adc/sbc"));
   } else if (((w & 534773760n) === 440401920n)) {
     return xclA4([80n], cons(80n, xavAppendFast(xclAz(rn), ((xclAb(w, 11n, 1n) === 0n) ? xclAz(rm) : null))), "ccmp");
   } else if (((w & 534773760n) === 444596224n)) {
@@ -288,8 +303,8 @@ function xclA64Dpr(w) {
 }
 
 /**
- * Data processing (register), remaining groups: 2-source (divides forbidden), 1-source (clz/cls are bit scans),
- * 3-source multiplies.
+ * Data processing (register), remaining groups: 2-source (divides forbidden), 1-source (clz/cls are bit scans;
+ * pointer authentication fails closed), 3-source multiplies.
  */
 /** @param {bigint} w @param {bigint} rd @param {bigint} rn @param {bigint} rm */
 function xclA64Dpr2(w, rd, rn, rm) {
@@ -297,20 +312,30 @@ function xclA64Dpr2(w, rd, rn, rm) {
     const o = xclAb(w, 10n, 6n);
     if (((o === 2n) || (o === 3n))) {
       return xclBad(4n, ((o === 2n) ? "udiv (variable-latency divide)" : "sdiv (variable-latency divide)"));
-    } else if ((((o >= 8n) && (o <= 11n)) || ((o >= 16n) && (o <= 23n)))) {
-      return xclA4(xclAz(rd), xavAppendFast(xclAz(rn), xclAz(rm)), "shiftv/crc32");
+    } else if (((o >= 8n) && (o <= 11n))) {
+      if ((rm === 31n)) {
+        return xclA4(xclAz(rd), xclAz(rn), "shiftv");
+      } else {
+        return vecSet(xclIns(4n, 17n, xclAz(rd), xavAppendFast(xclAz(rn), [rm]), null, -1n, "shiftv"), 9n, rm);
+      }
+    } else if (((o >= 16n) && (o <= 23n))) {
+      return xclA4(xclAz(rd), xavAppendFast(xclAz(rn), xclAz(rm)), "crc32");
     } else {
       return xclBad(4n, "unmodeled 2-source");
     }
   } else if (((w & 1608515584n) === 1522532352n)) {
     const o = xclAb(w, 10n, 6n);
-    if ((o <= 3n)) {
+    if (((!(xclAb(w, 16n, 5n) === 0n)) || (xclAb(w, 29n, 1n) === 1n))) {
+      return xclBad(4n, "unmodeled 1-source (pointer authentication)");
+    } else if ((o <= 3n)) {
       return xclA4(xclAz(rd), xclAz(rn), "rbit/rev");
     } else if ((o <= 5n)) {
       return xclIns(4n, 13n, xclAz(rd), xclAz(rn), null, -1n, "clz/cls");
     } else {
       return xclBad(4n, "unmodeled 1-source");
     }
+  } else if (((w & 4292934656n) === 2613083136n)) {
+    return xclA4(xclAz(rd), xavAppendFast(xclAz(rn), xclAz(rm)), "umulh");
   } else if (((w & 520093696n) === 452984832n)) {
     return xclA4(xclAz(rd), xavAppendFast(xclAz(rn), xavAppendFast(xclAz(rm), xclAz(xclAb(w, 10n, 5n)))), "mul");
   } else {
@@ -456,11 +481,15 @@ function xclA64Simd(w) {
   const rm = xclAvk(xclAb(w, 16n, 5n));
   if ((((w & 4294904832n) === 1311246336n) && (xclAb(w, 12n, 5n) >= 4n) && (xclAb(w, 12n, 5n) <= 7n))) {
     return xclA4([rd], ((xclAb(w, 12n, 5n) < 6n) ? [rd, rn] : [rn]), "aes");
-  } else if (((w & 4280323072n) === 1577058304n)) {
-    return xclA4([rd], [rd, rn, rm], "sha256 3-reg");
-  } else if (((w & 4294839296n) === 1579681792n)) {
-    return xclA4([rd], [rd, rn], "sha256su0");
-  } else if (((w & 4292915200n) === 3462430720n)) {
+  } else if ((((w & 4292905984n) === 1577058304n) && (xclAb(w, 12n, 3n) <= 6n))) {
+    return xclA4([rd], [rd, rn, rm], "sha 3-reg");
+  } else if (((w & 4294966272n) === 1579681792n)) {
+    return xclA4([rd], [rn], "sha1h");
+  } else if ((((w & 4294966272n) === 1579685888n) || ((w & 4294966272n) === 1579689984n))) {
+    return xclA4([rd], [rd, rn], "sha1su1/sha256su0");
+  } else if (((w & 4292934656n) === 3462433792n)) {
+    return xclA4([rd], [rn, rm], "rax1");
+  } else if ((((w & 4292931584n) === 3462430720n) && (xclAb(w, 10n, 2n) <= 2n))) {
     return xclA4([rd], [rd, rn, rm], "sha512 3-reg");
   } else if (((w & 4294963200n) === 3468722176n)) {
     return xclA4([rd], [rd, rn], "sha512su0");
@@ -486,7 +515,9 @@ function xclA64Simd(w) {
   } else if (((w & 2671643648n) === 236980224n)) {
     const o = xclAb(w, 12n, 5n);
     return xclA4([rd], (
-      ((o === 3n) || (al_truthy(member(o, [18n, 20n, 22n])) && (xclAb(w, 30n, 1n) === 1n)))
+      ((o === 3n) ||
+        (o === 6n) ||
+        (al_truthy(member(o, [18n, 20n, 22n])) && (xclAb(w, 30n, 1n) === 1n)))
         ? [rd, rn]
         : [rn]
     ), "simd 2-misc");
@@ -531,7 +562,7 @@ function xclA64Simd(w) {
 
 /**
  * Advanced SIMD three-same: eor v, v (same register) is a zero idiom, orr v, v a move; bsl/bit/bif, mla/mls,
- * saba/uaba and fmla also read the destination.
+ * saba/uaba, fmla/fmls, fmlal/fmlsl (opcode 29, U = 0) and fmlal2/fmlsl2 also read the destination.
  */
 /** @param {bigint} w @param {bigint} rd @param {bigint} rn @param {bigint} rm */
 function xclA643same(w, rd, rn, rm) {
@@ -544,7 +575,11 @@ function xclA643same(w, rd, rn, rm) {
     return xclPub(4n, [rd], 0n, "eor zero");
   } else if (((o === 3n) && (u === 0n) && (sz === 2n) && (rn === rm))) {
     return xclIns(4n, 1n, [rd], [rn], null, -1n, "mov");
-  } else if ((((o === 3n) && (u === 1n) && (sz > 0n)) || (o === 15n) || (o === 18n) || (o === 25n))) {
+  } else if ((((o === 3n) && (u === 1n) && (sz > 0n)) ||
+    (o === 15n) ||
+    (o === 18n) ||
+    (o === 25n) ||
+    ((o === 29n) && (u === 0n)))) {
     return xclA4([rd], [rd, rn, rm], "simd 3-same acc");
   } else {
     return xclA4([rd], [rn, rm], "simd 3-same");
@@ -657,12 +692,64 @@ function xclUnitCases() {
     ],
     [
       "x86-64",
-      "488b7708 488b5710 31c9 4531c9 0fb6040e 440fb6040a 4431c0 4409c8 750d 4883c101 4883f910 72e5 31c0 c3 b801000000 c3",
+      "488b7708 488b5710 31c9 4531c9 0fb6040e 440fb6040a 4431c0 4c09c8 750d 4883c101 4883f910 72e5 31c0 c3 b801000000 c3",
       null,
       "verdict branch inside a loop",
       "rt_aead_aes128_gcm_hw"
     ],
     ["x86-64", "488b7708 488b06 488b4e08 4809c8 7400 c3", true, "", "rt_aead_aes128_gcm_hw"],
+    ["x86-64", "488b442408 4885c0 7400 c3", null, "stack load above the entry stack pointer"],
+    ["x86-64", "488b4424c0 4885c0 7400 c3", null, "conditional branch on secret data"],
+    [
+      "aarch64",
+      "ff4300d1 e10340f9 610000b4 ff430091 c0035fd6 ff430091 c0035fd6",
+      null,
+      "conditional branch on secret data"
+    ],
+    [
+      "x86-64",
+      "488b7708 488b06 488b4e08 08c8 7a00 c3",
+      null,
+      "conditional branch on secret data",
+      "rt_aead_aes128_gcm_hw"
+    ],
+    [
+      "x86-64",
+      "488b7708 488b06 488b4e08 09c8 7800 c3",
+      null,
+      "conditional branch on secret data",
+      "rt_aead_aes128_gcm_hw"
+    ],
+    [
+      "x86-64",
+      "4883ec10 4885ff 740a 48c7042400000000 eb02 eb00 488b0424 4885c0 7400 4883c410 c3",
+      null,
+      "conditional branch on secret data"
+    ],
+    [
+      "x86-64",
+      "4883ec10 4885ff 7408 48c7042400000000 488b0424 4885c0 7400 4883c410 c3",
+      null,
+      "conditional branch on secret data"
+    ],
+    [
+      "x86-64",
+      "4883ec10 4885ff 7416 48c7042400000000 488b0424 4885c0 7400 4883c410 c3 48c7042401000000 ebe8",
+      true,
+      ""
+    ],
+    [
+      "aarch64",
+      "ff4300d1 610000b4 ff0300f9 02000014 01000014 e20340f9 220000b4 ff430091 c0035fd6",
+      null,
+      "conditional branch on secret data"
+    ],
+    [
+      "x86-64",
+      "4883ec10 4885ff 740d f30f6f07 f30f7f0424 660fefc0 eb00 4883c410 c3",
+      null,
+      "stack cells hold secret"
+    ],
     [
       "aarch64",
       "010440f9 020840f9 030080d2 24686338 45686338 8400054a 840007aa a40000b5 63040091 7f4000f1 23ffff54 c0035fd6 c0035fd6",
@@ -677,8 +764,71 @@ function xclUnitCases() {
       "",
       "rt_aead_aes128_gcm_hw"
     ],
+    [
+      "aarch64",
+      "010440f9 240040f9 250440f9 8400052a 240000b4 c0035fd6",
+      null,
+      "conditional branch on secret data",
+      "rt_aead_aes128_gcm_hw"
+    ],
+    [
+      "aarch64",
+      "010440f9 240040f9 250440f9 84fc45aa 240000b4 c0035fd6",
+      null,
+      "conditional branch on secret data",
+      "rt_aead_aes128_gcm_hw"
+    ],
+    [
+      "aarch64",
+      "010440f9 240040f9 250440f9 840005aa 24000034 c0035fd6",
+      null,
+      "conditional branch on secret data",
+      "rt_aead_aes128_gcm_hw"
+    ],
+    [
+      "aarch64",
+      "010440f9 240040f9 250440f9 840005aa 24000036 c0035fd6",
+      null,
+      "conditional branch on secret data",
+      "rt_aead_aes128_gcm_hw"
+    ],
+    [
+      "aarch64",
+      "010440f9 240040f9 250440f9 400000b4 840005aa 240000b4 c0035fd6",
+      null,
+      "conditional branch on secret data",
+      "rt_aead_aes128_gcm_hw"
+    ],
     ["aarch64", "0000c03d 2028a14e c0035fd6", null, "secret left in v0"],
     ["aarch64", "0000c03d 2040a14e c0035fd6", null, "secret left in v0"],
+    ["aarch64", "0000c03d 038c65ce 00e4006f c0035fd6", null, "secret left in v3"],
+    ["aarch64", "0000c03d 038c65ce 00e4006f 03e4006f c0035fd6", true, ""],
+    ["aarch64", "0000c03d 808c65ce c0035fd6", true, ""],
+    ["aarch64", "ff831ff8 c0035fd6", null, "outside the allocated frame"],
+    ["aarch64", "e10340f9 c0035fd6", null, "outside the allocated frame"],
+    ["aarch64", "ff4308d1 212040d3 e06ba13c 00e4006f ff430891 c0035fd6", true, ""],
+    [
+      "aarch64",
+      "010040f9 212040d3 410000b4 c0035fd6 c0035fd6",
+      null,
+      "conditional branch on secret data"
+    ],
+    ["aarch64", "0b0040f9 610140b9 c0035fd6", null, "secret left in x1", "rt_aead_aes128_ecb_hw"],
+    ["aarch64", "0b0040f9 610140b9 010080d2 c0035fd6", true, "", "rt_aead_aes128_ecb_hw"],
+    [
+      "aarch64",
+      "ef0300aa ee1d40f9 c60140f9 c70540f9 080106ca 290107ca 080109aa 280000b4 c0035fd6",
+      true,
+      "",
+      "rt_aead_chacha20_avx2"
+    ],
+    [
+      "aarch64",
+      "ef0300aa ee1d40f9 c60140f9 c70540f9 080106ca 1f2003d5 080109aa 280000b4 c0035fd6",
+      null,
+      "conditional branch on secret data",
+      "rt_aead_chacha20_avx2"
+    ],
     [
       "aarch64",
       "ff8300d1 0000c03d e003803d e10b8039 00e4006f e003803d ff830091 410000b4 c0035fd6 c0035fd6",
@@ -759,7 +909,32 @@ function xclUnitCases() {
       "ff8300d1 e1030091 e17f01a9 e20f40f9 0000c03d e003803d 00e4006f 4000803d ff830091 c0035fd6",
       null,
       "missing zeroization"
-    ]
+    ],
+    ["aarch64", "200040f9 4000c1da 400000b4 c0035fd6 c0035fd6", null, "pointer authentication"],
+    ["aarch64", "200040f9 4010c1da 400000b4 c0035fd6 c0035fd6", null, "pointer authentication"],
+    ["aarch64", "0000c03d 01e4006f 2068204e 01e4006f c0035fd6", null, "secret left in v0"],
+    ["aarch64", "0000c03d 01e4006f 2068204e 00e4006f 01e4006f c0035fd6", true, ""],
+    [
+      "aarch64",
+      "0000c03d 01e4006f 02e4006f 20ec220e 01e4006f 02e4006f c0035fd6",
+      null,
+      "secret left in v0"
+    ],
+    [
+      "aarch64",
+      "0000c03d 01e4006f 02e4006f 20eca20e 01e4006f 02e4006f c0035fd6",
+      null,
+      "secret left in v0"
+    ],
+    ["x86-64", "488b07 31c9 660f8500000000 c3", null, "operand-size prefixed"],
+    ["x86-64", "66eb00 c3", null, "operand-size prefixed"],
+    ["x86-64", "66c3", null, "operand-size prefixed"],
+    ["x86-64", "f3c3", true, ""],
+    ["x86-64", "31c9 480f8500000000 c3", true, ""],
+    ["x86-64", "488b0f 48d3e0 c3", null, "secret variable shift count"],
+    ["x86-64", "b903000000 488b07 48d3e0 c3", true, ""],
+    ["aarch64", "020040f9 2020c29a c0035fd6", null, "secret variable shift count"],
+    ["aarch64", "010040f9 620080d2 2020c29a c0035fd6", true, ""]
   ];
 }
 

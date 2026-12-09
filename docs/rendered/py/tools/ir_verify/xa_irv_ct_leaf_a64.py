@@ -113,7 +113,7 @@ def xcl_a64_dpi(w: int):
     k = xcl_ab(w, 23, 3)
     s = al_bool(al_num_eq(xcl_ab(w, 29, 1), 1))
     if (k < 2):
-        return xcl_pub(4, xcl_az(rd), -1, "adr")
+        return xcl_ins(4, 12, xcl_az(rd), None, [-2, -1, 0, 0, 0, 1], -1, "adr")
     elif al_num_eq(k, 2):
         imm = al_wrap((xcl_ab(w, 10, 12) << ((12 if al_num_eq(xcl_ab(w, 22, 1), 1) else 0) & 63)))
         sub = al_bool(al_num_eq(xcl_ab(w, 30, 1), 1))
@@ -158,6 +158,15 @@ def xcl_a64_dpi(w: int):
             return xcl_bad(4, "unallocated move wide")
     elif al_num_eq(k, 3):
         return xcl_bad(4, "add/sub immediate with tags")
+    elif (al_num_eq(k, 6) and
+        al_num_eq(xcl_ab(w, 29, 3), 6) and
+        al_num_eq(xcl_ab(w, 16, 7), 64) and
+        (xcl_ab(w, 10, 6) <= 30)):
+        return vec_set(
+            xcl_ins(4, 16, xcl_az(rd), xcl_az(rn), None, -1, "ubfx lo"),
+            9,
+            al_wrap((al_wrap((2 << (xcl_ab(w, 10, 6) & 63))) - 1))
+        )
     elif al_num_eq(k, 6):
         return xcl_a4(xcl_az(rd), xav_append_fast(xcl_az(rn), (xcl_az(rd) if al_num_eq(xcl_ab(w, 29, 2), 1) else None)), "bitfield")
     else:
@@ -190,6 +199,8 @@ def xcl_a64_dpr(w: int):
             return xcl_a4(cons(80, xcl_az(rd)), xav_append_fast(xcl_az(rn), xcl_az(rm)), "ands")
         elif (al_num_eq(opc, 1) and
             al_num_eq(nb, 0) and
+            al_truthy(sh0) and
+            al_num_eq(xcl_ab(w, 31, 1), 1) and
             (not al_num_eq(rn, rm)) and
             (not al_num_eq(rn, 31)) and
             (not al_num_eq(rm, 31))):
@@ -234,8 +245,8 @@ def xcl_a64_dpr(w: int):
             return xcl_ins(4, 15, ds, [rn, rm], None, -1, "add")
         else:
             return xcl_a4(ds, cons(rn, xcl_az(rm)), "addsub-ext")
-    elif al_num_eq((w & 534773760), 436207616):
-        return xcl_a4((cons(80, xcl_az(rd)) if al_truthy(s) else xcl_az(rd)), cons(80, xav_append_fast(xcl_az(rn), xcl_az(rm))), "adc")
+    elif al_num_eq((w & 534838272), 436207616):
+        return xcl_a4((cons(80, xcl_az(rd)) if al_truthy(s) else xcl_az(rd)), cons(80, xav_append_fast(xcl_az(rn), xcl_az(rm))), ("adcs/sbcs" if al_truthy(s) else "adc/sbc"))
     elif al_num_eq((w & 534773760), 440401920):
         return xcl_a4([80], cons(80, xav_append_fast(xcl_az(rn), (xcl_az(rm) if al_num_eq(xcl_ab(w, 11, 1), 0) else None))), "ccmp")
     elif al_num_eq((w & 534773760), 444596224):
@@ -243,8 +254,8 @@ def xcl_a64_dpr(w: int):
     else:
         return xcl_a64_dpr2(w, rd, rn, rm)
 
-# Data processing (register), remaining groups: 2-source (divides forbidden), 1-source (clz/cls are bit scans),
-# 3-source multiplies.
+# Data processing (register), remaining groups: 2-source (divides forbidden), 1-source (clz/cls are bit scans;
+# pointer authentication fails closed), 3-source multiplies.
 def xcl_a64_dpr2(w: int, rd: int, rn: int, rm: int):
     if al_num_eq((w & 1608515584), 448790528):
         o = xcl_ab(w, 10, 6)
@@ -253,18 +264,27 @@ def xcl_a64_dpr2(w: int, rd: int, rn: int, rm: int):
                 4,
                 ("udiv (variable-latency divide)" if al_num_eq(o, 2) else "sdiv (variable-latency divide)")
             )
-        elif (((o >= 8) and (o <= 11)) or ((o >= 16) and (o <= 23))):
-            return xcl_a4(xcl_az(rd), xav_append_fast(xcl_az(rn), xcl_az(rm)), "shiftv/crc32")
+        elif ((o >= 8) and (o <= 11)):
+            if al_num_eq(rm, 31):
+                return xcl_a4(xcl_az(rd), xcl_az(rn), "shiftv")
+            else:
+                return vec_set(xcl_ins(4, 17, xcl_az(rd), xav_append_fast(xcl_az(rn), [rm]), None, -1, "shiftv"), 9, rm)
+        elif ((o >= 16) and (o <= 23)):
+            return xcl_a4(xcl_az(rd), xav_append_fast(xcl_az(rn), xcl_az(rm)), "crc32")
         else:
             return xcl_bad(4, "unmodeled 2-source")
     elif al_num_eq((w & 1608515584), 1522532352):
         o = xcl_ab(w, 10, 6)
-        if (o <= 3):
+        if ((not al_num_eq(xcl_ab(w, 16, 5), 0)) or al_num_eq(xcl_ab(w, 29, 1), 1)):
+            return xcl_bad(4, "unmodeled 1-source (pointer authentication)")
+        elif (o <= 3):
             return xcl_a4(xcl_az(rd), xcl_az(rn), "rbit/rev")
         elif (o <= 5):
             return xcl_ins(4, 13, xcl_az(rd), xcl_az(rn), None, -1, "clz/cls")
         else:
             return xcl_bad(4, "unmodeled 1-source")
+    elif al_num_eq((w & 4292934656), 2613083136):
+        return xcl_a4(xcl_az(rd), xav_append_fast(xcl_az(rn), xcl_az(rm)), "umulh")
     elif al_num_eq((w & 520093696), 452984832):
         return xcl_a4(xcl_az(rd), xav_append_fast(xcl_az(rn), xav_append_fast(xcl_az(rm), xcl_az(xcl_ab(w, 10, 5)))), "mul")
     else:
@@ -392,11 +412,15 @@ def xcl_a64_simd(w: int):
         (xcl_ab(w, 12, 5) >= 4) and
         (xcl_ab(w, 12, 5) <= 7)):
         return xcl_a4([rd], ([rd, rn] if (xcl_ab(w, 12, 5) < 6) else [rn]), "aes")
-    elif al_num_eq((w & 4280323072), 1577058304):
-        return xcl_a4([rd], [rd, rn, rm], "sha256 3-reg")
-    elif al_num_eq((w & 4294839296), 1579681792):
-        return xcl_a4([rd], [rd, rn], "sha256su0")
-    elif al_num_eq((w & 4292915200), 3462430720):
+    elif (al_num_eq((w & 4292905984), 1577058304) and (xcl_ab(w, 12, 3) <= 6)):
+        return xcl_a4([rd], [rd, rn, rm], "sha 3-reg")
+    elif al_num_eq((w & 4294966272), 1579681792):
+        return xcl_a4([rd], [rn], "sha1h")
+    elif (al_num_eq((w & 4294966272), 1579685888) or al_num_eq((w & 4294966272), 1579689984)):
+        return xcl_a4([rd], [rd, rn], "sha1su1/sha256su0")
+    elif al_num_eq((w & 4292934656), 3462433792):
+        return xcl_a4([rd], [rn, rm], "rax1")
+    elif (al_num_eq((w & 4292931584), 3462430720) and (xcl_ab(w, 10, 2) <= 2)):
         return xcl_a4([rd], [rd, rn, rm], "sha512 3-reg")
     elif al_num_eq((w & 4294963200), 3468722176):
         return xcl_a4([rd], [rd, rn], "sha512su0")
@@ -423,7 +447,9 @@ def xcl_a64_simd(w: int):
         o = xcl_ab(w, 12, 5)
         return xcl_a4([rd], (
             [rd, rn]
-            if (al_num_eq(o, 3) or (al_truthy(member(o, [18, 20, 22])) and al_num_eq(xcl_ab(w, 30, 1), 1)))
+            if (al_num_eq(o, 3) or
+                al_num_eq(o, 6) or
+                (al_truthy(member(o, [18, 20, 22])) and al_num_eq(xcl_ab(w, 30, 1), 1)))
             else [rn]
         ), "simd 2-misc")
     elif al_num_eq((w & 2671643648), 238028800):
@@ -462,7 +488,7 @@ def xcl_a64_simd(w: int):
         return xcl_bad(4, ("unmodeled SIMD/FP word 0x" + xcl_hex(w)))
 
 # Advanced SIMD three-same: eor v, v (same register) is a zero idiom, orr v, v a move; bsl/bit/bif, mla/mls,
-# saba/uaba and fmla also read the destination.
+# saba/uaba, fmla/fmls, fmlal/fmlsl (opcode 29, U = 0) and fmlal2/fmlsl2 also read the destination.
 def xcl_a64_3same(w: int, rd: int, rn: int, rm: int):
     o = xcl_ab(w, 11, 5)
     u = xcl_ab(w, 29, 1)
@@ -476,7 +502,8 @@ def xcl_a64_3same(w: int, rd: int, rn: int, rm: int):
     elif ((al_num_eq(o, 3) and al_num_eq(u, 1) and (sz > 0)) or
         al_num_eq(o, 15) or
         al_num_eq(o, 18) or
-        al_num_eq(o, 25)):
+        al_num_eq(o, 25) or
+        (al_num_eq(o, 29) and al_num_eq(u, 0))):
         return xcl_a4([rd], [rd, rn, rm], "simd 3-same acc")
     else:
         return xcl_a4([rd], [rn, rm], "simd 3-same")
@@ -581,12 +608,64 @@ def xcl_unit_cases():
         ],
         [
             "x86-64",
-            "488b7708 488b5710 31c9 4531c9 0fb6040e 440fb6040a 4431c0 4409c8 750d 4883c101 4883f910 72e5 31c0 c3 b801000000 c3",
+            "488b7708 488b5710 31c9 4531c9 0fb6040e 440fb6040a 4431c0 4c09c8 750d 4883c101 4883f910 72e5 31c0 c3 b801000000 c3",
             None,
             "verdict branch inside a loop",
             "rt_aead_aes128_gcm_hw"
         ],
         ["x86-64", "488b7708 488b06 488b4e08 4809c8 7400 c3", True, "", "rt_aead_aes128_gcm_hw"],
+        ["x86-64", "488b442408 4885c0 7400 c3", None, "stack load above the entry stack pointer"],
+        ["x86-64", "488b4424c0 4885c0 7400 c3", None, "conditional branch on secret data"],
+        [
+            "aarch64",
+            "ff4300d1 e10340f9 610000b4 ff430091 c0035fd6 ff430091 c0035fd6",
+            None,
+            "conditional branch on secret data"
+        ],
+        [
+            "x86-64",
+            "488b7708 488b06 488b4e08 08c8 7a00 c3",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
+        [
+            "x86-64",
+            "488b7708 488b06 488b4e08 09c8 7800 c3",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
+        [
+            "x86-64",
+            "4883ec10 4885ff 740a 48c7042400000000 eb02 eb00 488b0424 4885c0 7400 4883c410 c3",
+            None,
+            "conditional branch on secret data"
+        ],
+        [
+            "x86-64",
+            "4883ec10 4885ff 7408 48c7042400000000 488b0424 4885c0 7400 4883c410 c3",
+            None,
+            "conditional branch on secret data"
+        ],
+        [
+            "x86-64",
+            "4883ec10 4885ff 7416 48c7042400000000 488b0424 4885c0 7400 4883c410 c3 48c7042401000000 ebe8",
+            True,
+            ""
+        ],
+        [
+            "aarch64",
+            "ff4300d1 610000b4 ff0300f9 02000014 01000014 e20340f9 220000b4 ff430091 c0035fd6",
+            None,
+            "conditional branch on secret data"
+        ],
+        [
+            "x86-64",
+            "4883ec10 4885ff 740d f30f6f07 f30f7f0424 660fefc0 eb00 4883c410 c3",
+            None,
+            "stack cells hold secret"
+        ],
         [
             "aarch64",
             "010440f9 020840f9 030080d2 24686338 45686338 8400054a 840007aa a40000b5 63040091 7f4000f1 23ffff54 c0035fd6 c0035fd6",
@@ -601,8 +680,71 @@ def xcl_unit_cases():
             "",
             "rt_aead_aes128_gcm_hw"
         ],
+        [
+            "aarch64",
+            "010440f9 240040f9 250440f9 8400052a 240000b4 c0035fd6",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
+        [
+            "aarch64",
+            "010440f9 240040f9 250440f9 84fc45aa 240000b4 c0035fd6",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
+        [
+            "aarch64",
+            "010440f9 240040f9 250440f9 840005aa 24000034 c0035fd6",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
+        [
+            "aarch64",
+            "010440f9 240040f9 250440f9 840005aa 24000036 c0035fd6",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
+        [
+            "aarch64",
+            "010440f9 240040f9 250440f9 400000b4 840005aa 240000b4 c0035fd6",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
         ["aarch64", "0000c03d 2028a14e c0035fd6", None, "secret left in v0"],
         ["aarch64", "0000c03d 2040a14e c0035fd6", None, "secret left in v0"],
+        ["aarch64", "0000c03d 038c65ce 00e4006f c0035fd6", None, "secret left in v3"],
+        ["aarch64", "0000c03d 038c65ce 00e4006f 03e4006f c0035fd6", True, ""],
+        ["aarch64", "0000c03d 808c65ce c0035fd6", True, ""],
+        ["aarch64", "ff831ff8 c0035fd6", None, "outside the allocated frame"],
+        ["aarch64", "e10340f9 c0035fd6", None, "outside the allocated frame"],
+        ["aarch64", "ff4308d1 212040d3 e06ba13c 00e4006f ff430891 c0035fd6", True, ""],
+        [
+            "aarch64",
+            "010040f9 212040d3 410000b4 c0035fd6 c0035fd6",
+            None,
+            "conditional branch on secret data"
+        ],
+        ["aarch64", "0b0040f9 610140b9 c0035fd6", None, "secret left in x1", "rt_aead_aes128_ecb_hw"],
+        ["aarch64", "0b0040f9 610140b9 010080d2 c0035fd6", True, "", "rt_aead_aes128_ecb_hw"],
+        [
+            "aarch64",
+            "ef0300aa ee1d40f9 c60140f9 c70540f9 080106ca 290107ca 080109aa 280000b4 c0035fd6",
+            True,
+            "",
+            "rt_aead_chacha20_avx2"
+        ],
+        [
+            "aarch64",
+            "ef0300aa ee1d40f9 c60140f9 c70540f9 080106ca 1f2003d5 080109aa 280000b4 c0035fd6",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_chacha20_avx2"
+        ],
         [
             "aarch64",
             "ff8300d1 0000c03d e003803d e10b8039 00e4006f e003803d ff830091 410000b4 c0035fd6 c0035fd6",
@@ -683,7 +825,32 @@ def xcl_unit_cases():
             "ff8300d1 e1030091 e17f01a9 e20f40f9 0000c03d e003803d 00e4006f 4000803d ff830091 c0035fd6",
             None,
             "missing zeroization"
-        ]
+        ],
+        ["aarch64", "200040f9 4000c1da 400000b4 c0035fd6 c0035fd6", None, "pointer authentication"],
+        ["aarch64", "200040f9 4010c1da 400000b4 c0035fd6 c0035fd6", None, "pointer authentication"],
+        ["aarch64", "0000c03d 01e4006f 2068204e 01e4006f c0035fd6", None, "secret left in v0"],
+        ["aarch64", "0000c03d 01e4006f 2068204e 00e4006f 01e4006f c0035fd6", True, ""],
+        [
+            "aarch64",
+            "0000c03d 01e4006f 02e4006f 20ec220e 01e4006f 02e4006f c0035fd6",
+            None,
+            "secret left in v0"
+        ],
+        [
+            "aarch64",
+            "0000c03d 01e4006f 02e4006f 20eca20e 01e4006f 02e4006f c0035fd6",
+            None,
+            "secret left in v0"
+        ],
+        ["x86-64", "488b07 31c9 660f8500000000 c3", None, "operand-size prefixed"],
+        ["x86-64", "66eb00 c3", None, "operand-size prefixed"],
+        ["x86-64", "66c3", None, "operand-size prefixed"],
+        ["x86-64", "f3c3", True, ""],
+        ["x86-64", "31c9 480f8500000000 c3", True, ""],
+        ["x86-64", "488b0f 48d3e0 c3", None, "secret variable shift count"],
+        ["x86-64", "b903000000 488b07 48d3e0 c3", True, ""],
+        ["aarch64", "020040f9 2020c29a c0035fd6", None, "secret variable shift count"],
+        ["aarch64", "010040f9 620080d2 2020c29a c0035fd6", True, ""]
     ]
 
 # True when some message of errs contains needle.

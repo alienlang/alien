@@ -103,7 +103,13 @@ fn xa_gtyp_eval_bi_poly_actor(hn: Val, argc: Val, arg_vals: Val, state: Val, dyn
         if (t0.is_none() || (t0 == "__err__") || (t0 == "future")) {
             cons(None, dyn_)
         } else if (xa_gtyp_tp_ref_kind(t0) == "future") {
-            cons((if al_truthy(&(state[10])) { xa_gtyp_tp_elem(t0, "#v") } else { None }), dyn_)
+            xa_gtyp_vecref_neg_chk(
+                hn,
+                t0,
+                None,
+                state,
+                cons((if al_truthy(&(state[10])) { xa_gtyp_tp_elem(t0, "#v") } else { None }), dyn_)
+            )
         } else if (pairp(t0) && (head(t0) == "g") && (nth(1, t0) == "future") && (xa_list_len(nth(2, t0)) == 1)) {
             cons(xa_gtyp_resolve_eval(head(nth(2, t0)), head(dyn_), None), dyn_)
         } else if (pairp(t0) && (head(t0) == "uv")) {
@@ -507,7 +513,13 @@ fn xa_gtyp_eval_bi_poly_caar(hn: Val, argc: Val, arg_vals: Val, state: Val, dyn_
         if (xa_gtyp_tp_ref_kind(t1) == "nil") {
             cons("nil", dyn_)
         } else {
-            cons((if al_truthy(&(state[10])) { xa_gtyp_mk_opt(xa_gtyp_tp_elem(t1, "#0")) } else { None }), dyn_)
+            xa_gtyp_vecref_neg_chk(
+                hn,
+                t1,
+                None,
+                state,
+                cons((if al_truthy(&(state[10])) { xa_gtyp_mk_opt(xa_gtyp_tp_elem(t1, "#0")) } else { None }), dyn_)
+            )
         }
     } else if ((hn == "member") &&
         (argc == 2) &&
@@ -519,13 +531,19 @@ fn xa_gtyp_eval_bi_poly_caar(hn: Val, argc: Val, arg_vals: Val, state: Val, dyn_
         if (xa_gtyp_tp_ref_kind(t1) == "nil") {
             cons("nil", dyn_)
         } else {
-            cons(
-                if al_truthy(&(state[10])) {
-                    xa_gtyp_mk_opt(xa_gtyp_tp_derived(t1, "#m", "pair"))
-                } else {
-                    None
-                },
-                dyn_
+            xa_gtyp_vecref_neg_chk(
+                hn,
+                t1,
+                None,
+                state,
+                cons(
+                    if al_truthy(&(state[10])) {
+                        xa_gtyp_mk_opt(xa_gtyp_tp_derived(t1, "#m", "pair"))
+                    } else {
+                        None
+                    },
+                    dyn_
+                )
             )
         }
     } else {
@@ -679,7 +697,13 @@ fn xa_gtyp_eval_bi_poly_map(hn: Val, argc: Val, args_orig: Val, arg_vals: Val, s
     } else if (((hn == "map-get") || (hn == "get")) && (argc == 2)) {
         let tm = xa_gtyp_deref(nth(0, arg_vals), head(dyn_));
         if (xa_gtyp_tp_ref_kind(tm) == "map") {
-            cons((if al_truthy(&(state[10])) { xa_gtyp_tp_elem(tm, "#v") } else { None }), dyn_)
+            xa_gtyp_vecref_neg_chk(
+                hn,
+                tm,
+                None,
+                state,
+                cons((if al_truthy(&(state[10])) { xa_gtyp_tp_elem(tm, "#v") } else { None }), dyn_)
+            )
         } else if (pairp(tm) && (head(tm) == "m") && (nth(1, tm) == "map") && (xa_list_len(nth(2, tm)) == 2)) {
             let mk0 = xa_gtyp_deref(nth(0, nth(2, tm)), head(dyn_));
             let ek = (if (mk0 == "__het__") { None } else { mk0 });
@@ -739,6 +763,7 @@ fn xa_gtyp_eval_bi_poly_map(hn: Val, argc: Val, args_orig: Val, arg_vals: Val, s
         let dyn2 = xa_gtyp_chk_arg_pairs(hn, arg_vals, vec![mexp], state, dyn1);
         let rk = xa_gtyp_resolve_eval(uk, head(dyn2), None);
         if ((xa_gtyp_own_uv_or_nil(rk, gid)).is_none() || (rk == "__het__")) {
+            let _n = xa_gtyp_vecref_neg_chk(hn, xa_gtyp_deref(head(arg_vals), head(dyn_)), None, state, cons(None, dyn2));
             cons("list", dyn2)
         } else {
             cons(vec!["g", "list", vec![rk]], dyn2)
@@ -918,7 +943,7 @@ pub fn xa_gtyp_fresh_uvs_cont(val: Val, tmap: Val, uvmap: Val, kstk: Val, gid: V
 /// Refreshes skolem `"tp"` parameters and `"uv"` variables in an inferred generic/function/nullable/values/union type at each call site.
 pub fn xa_gtyp_fresh_uvs_eval(tp: Val, tmap: Val, uvmap: Val, kstk: Val, gid: Val) -> Val {
     if (pairp(tp) && (head(tp) == "tp") && (!tmap.is_none())) {
-        let th = (if stringp(nth(1, tp)) { xa_avl_get(nth(1, tp), tmap) } else { None });
+        let th = (if stringp(nth(1, tp)) { xa_gtyp_lr_get(nth(1, tp), tmap) } else { None });
         xa_gtyp_fresh_uvs_cont((if th.is_none() { tp } else { tail(th) }), tmap, uvmap, kstk, gid)
     } else if (pairp(tp) && (head(tp) == "uv")) {
         let uk = (nth(1, tp)).to_string();
@@ -2844,6 +2869,7 @@ pub fn xa_gtyp_bind_mvlet_slots(vars: Val, ts: Val, env: Val, state: Val, dyn_: 
                 xa_gtyp_bind_mvlet_slots(tail(vars), rts, xa_gtyp_env_put(nm, declt, env), state, dyn_)
             } else {
                 let _bc = xa_gtrec_chk_binder_cast(st, declt, head(dyn_), "bind binder");
+                let _nt = xa_nt_gchk_refined(st, declt, state, dyn_);
                 let ur = xa_gtyp_unify_one(st, declt, dyn_);
                 if al_truthy(&(head(ur))) {
                     let dyn1 = tail(ur);
@@ -2881,6 +2907,7 @@ pub fn xa_gtyp_bind_mvlet_any(vars: Val, prod: Val, env: Val, state: Val, dyn_: 
             } else {
                 xa_gtrec_chk_binder_cast(None, declt, head(dyn_), "bind binder")
             };
+            let _nt = (if (prod == "__err__") { true } else { xa_nt_gchk_refined(None, declt, state, dyn_) });
             let _c = if ((!(prod == "__err__")) && al_truthy(&(xa_gtyp_eff_cast_bad_p(declt, head(dyn_))))) {
                 panic!("{}", concat("Type error in ", concat(state[0], concat(": bind/mv-let binder ", concat(nm, concat(" expected ", concat(xa_gtyp_fmt_eval(declt, head(dyn_), None), ", got any")))))))
             } else {
@@ -2950,7 +2977,7 @@ pub fn xa_gtyp_fn_ref_type(nm: Val, state: Val, dyn_: Val) -> Val {
         let fneff = xa_sb_get_val(concat(" ?gfneff:", nm), st0);
         let fr0 = xa_gtyp_fresh_from_list(fntps, None, tail(dyn_));
         let alltp = xa_sb_get_val(" ?all_tparams", st0);
-        let fr = xa_gtyp_fresh_tmap_loop(vec![rawps, rawret], alltp, head(fr0), tail(fr0));
+        let fr = xa_gtyp_fresh_tmap_loop(vec![rawps, rawret], alltp, head(fr0), tail(fr0), st0);
         let tmap1 = head(fr);
         let gid1 = tail(fr);
         let subst1 = xa_vlu_note_tmap_names(
@@ -3076,7 +3103,8 @@ pub fn xa_gtyp_scope_evars(state: Val) -> Val {
 /// Checks a higher-order call (`funcall`, local fn variable, or direct expression call) against a callee type: exact
 /// arity for every `("fn" ...)` term, argument types (fitting list/vector literals as direct calls do via
 /// `xa-gtyp-lit-args`), effect bounds, and bidirectional checking of literal lambda arguments. An unknown or bare `fn`
-/// callee checks nothing, so an argument owing a negative effect obligation is refused (`xa-gtyp-chk-any-args`).
+/// callee checks nothing, so an argument owing a negative effect obligation is refused (`xa-gtyp-chk-any-args`), and a
+/// `functionp`-refined type parameter whose instance owes one is not called at all (`xa-gtyp-tp-fn-neg-chk`).
 pub fn xa_gtyp_call_fn_type(callee: Val, ftype: Val, arg_vals: Val, args_orig: Val, env: Val, state: Val, dyn_: Val) -> Val {
     let ft = xa_gtyp_deref(ftype, head(dyn_));
     if (ft.is_none() || (ft == "fn") || (ft == "__err__")) {
@@ -3095,6 +3123,7 @@ pub fn xa_gtyp_call_fn_type(callee: Val, ftype: Val, arg_vals: Val, args_orig: V
         if (al_truthy(&(state[10])) && pairp(arg_vals)) {
             panic!("{}", concat("Type error in ", concat(state[0], concat(": cannot call functionp-refined type parameter ", concat(callee, concat(" of type ", concat(xa_gtyp_fmt_eval(ft, head(dyn_), None), " with arguments under --strict-types")))))));
         } else {
+            let _ng = xa_gtyp_tp_fn_neg_chk(callee, ft, state, head(dyn_));
             let _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn_);
             cons(
                 (if al_truthy(&(state[10])) { xa_gtyp_tp_elem(ft, "#r") } else { None }),
@@ -3483,24 +3512,25 @@ pub fn xa_gtyp_chk_pure_ho_idxs(hn: Val, pidxs: Val, arg_vals: Val, state: Val, 
     }
 }
 
-/// Checks the arguments `avs` (source forms `aos`) of `(apply f a1 ... an xs)` against `f`'s parameter types `ps` as a
-/// direct call would (`xa-gtyp-chk-apply-each-claim`): `apply` hands them over unchecked and its result is typed from
-/// `ps` themselves, so a positional argument meets the parameter it fills, and every element the spread list `xs`
-/// may hold meets each parameter it may fill (`xa-gtyp-chk-apply-rest-claims`). Returns the updated `dyn`.
-pub fn xa_gtyp_chk_apply_claims(avs: Val, aos: Val, ps: Val, env: Val, state: Val, dyn_: Val) -> Val {
+/// Checks the arguments `avs` (source forms `aos`) of `(apply f a1 ... an xs)`, or of `(spawn f xs)`, against `f`'s
+/// parameter types `ps` as a direct call would (`xa-gtyp-chk-apply-each-claim`): builtin `hn` hands them over
+/// unchecked (`apply` types its result from `ps` themselves), so a positional argument meets the parameter it fills, and
+/// every element the spread list `xs` may hold meets each parameter it may fill (`xa-gtyp-chk-apply-rest-claims`).
+/// Returns the updated `dyn`.
+pub fn xa_gtyp_chk_apply_claims(hn: Val, avs: Val, aos: Val, ps: Val, env: Val, state: Val, dyn_: Val) -> Val {
     if (avs.is_none() || ps.is_none()) {
         dyn_
     } else if tail(avs).is_none() {
-        xa_gtyp_chk_apply_rest_claims(xa_gtyp_deref(head(avs), head(dyn_)), (if pairp(aos) { head(aos) } else { None }), ps, env, state, dyn_)
+        xa_gtyp_chk_apply_rest_claims(hn, xa_gtyp_deref(head(avs), head(dyn_)), (if pairp(aos) { head(aos) } else { None }), ps, env, state, dyn_)
     } else {
-        xa_gtyp_chk_apply_claims(tail(avs), (if pairp(aos) { tail(aos) } else { None }), tail(ps), env, state, xa_gtyp_chk_claim_arg(head(avs), head(ps), state, dyn_))
+        xa_gtyp_chk_apply_claims(hn, tail(avs), (if pairp(aos) { tail(aos) } else { None }), tail(ps), env, state, xa_gtyp_chk_claim_arg(hn, head(avs), head(ps), state, dyn_))
     }
 }
 
-/// Checks one `apply` argument type `ta` (nil when unknown) against the parameter type `tk` it fills
+/// Checks one argument type `ta` (nil when unknown) that builtin `hn` passes to the parameter type `tk` it fills
 /// (`xa-gtyp-chk-apply-each-claim`).
-pub fn xa_gtyp_chk_claim_arg(ta: Val, tk: Val, state: Val, dyn_: Val) -> Val {
-    xa_gtyp_chk_apply_each_claim(vec![ta], tk, state, dyn_)
+pub fn xa_gtyp_chk_claim_arg(hn: Val, ta: Val, tk: Val, state: Val, dyn_: Val) -> Val {
+    xa_gtyp_chk_apply_each_claim(hn, vec![ta], tk, state, dyn_)
 }
 
 /// `xa-gtyp-chk-apply-claims` for the spread list of type `lt` and source form `lo` against the parameters `ps` it
@@ -3508,83 +3538,88 @@ pub fn xa_gtyp_chk_claim_arg(ta: Val, tk: Val, state: Val, dyn_: Val) -> Val {
 /// `(pair A B)` fills one with `A` and the rest from `B`, a `(list E)` fills each with `E`, a heterogeneous list of
 /// recorded element types may put any of them anywhere, an element-less one owing obligations (slot 3) may put any of
 /// them or an unknown value anywhere, a union or `(? L)` may be any of its lists, and any other list holds elements of
-/// unknown type.
-pub fn xa_gtyp_chk_apply_rest_claims(lt: Val, lo: Val, ps: Val, env: Val, state: Val, dyn_: Val) -> Val {
+/// unknown type (a refined type parameter owing an obligation is refused there, `xa-gtyp-vecref-neg-chk`).
+pub fn xa_gtyp_chk_apply_rest_claims(hn: Val, lt: Val, lo: Val, ps: Val, env: Val, state: Val, dyn_: Val) -> Val {
     if (ps.is_none() || (lt == "nil") || (xa_gtyp_tp_ref_kind(lt) == "nil")) {
         dyn_
     } else if al_truthy(&(xa_gtyp_or_p(lt))) {
-        xa_gtyp_chk_apply_rest_or(nth(1, lt), ps, env, state, dyn_)
+        xa_gtyp_chk_apply_rest_or(hn, nth(1, lt), ps, env, state, dyn_)
     } else if (pairp(lt) && (head(lt) == "?")) {
-        xa_gtyp_chk_apply_rest_claims(xa_gtyp_deref(nth(1, lt), head(dyn_)), None, ps, env, state, dyn_)
+        xa_gtyp_chk_apply_rest_claims(hn, xa_gtyp_deref(nth(1, lt), head(dyn_)), None, ps, env, state, dyn_)
     } else if (pairp(lo) &&
         symbolp(head(lo)) &&
         (xa_bi_name(head(lo).to_string()) == "list") &&
         al_truthy(&(xa_gtyp_builtin_head_p(head(lo).to_string(), env, state))) &&
         al_truthy(&(xa_proper_list_p(lo)))) {
-        xa_gtyp_chk_apply_lit_claims(tail(lo), ps, env, state, dyn_)
+        xa_gtyp_chk_apply_lit_claims(hn, tail(lo), ps, env, state, dyn_)
     } else if (pairp(lt) && (head(lt) == "tp")) {
-        xa_gtyp_chk_apply_same_claims(vec![(if al_truthy(&(state[10])) { xa_gtyp_tp_elem(lt, "#e") } else { None })], ps, state, dyn_)
+        let _n = if al_truthy(&(state[10])) {
+            true
+        } else {
+            xa_gtyp_vecref_neg_chk(hn, lt, None, state, cons(None, dyn_))
+        };
+        xa_gtyp_chk_apply_same_claims(hn, vec![(if al_truthy(&(state[10])) { xa_gtyp_tp_elem(lt, "#e") } else { None })], ps, state, dyn_)
     } else if (pairp(lt) && (head(lt) == "g") && (nth(1, lt) == "pair") && (xa_list_len(nth(2, lt)) == 2)) {
-        let dyn1 = xa_gtyp_chk_claim_arg(nth(0, nth(2, lt)), head(ps), state, dyn_);
-        xa_gtyp_chk_apply_rest_claims(xa_gtyp_deref(nth(1, nth(2, lt)), head(dyn1)), None, tail(ps), env, state, dyn1)
+        let dyn1 = xa_gtyp_chk_claim_arg(hn, nth(0, nth(2, lt)), head(ps), state, dyn_);
+        xa_gtyp_chk_apply_rest_claims(hn, xa_gtyp_deref(nth(1, nth(2, lt)), head(dyn1)), None, tail(ps), env, state, dyn1)
     } else if (pairp(lt) && (head(lt) == "g") && (nth(1, lt) == "list") && (xa_list_len(nth(2, lt)) == 1)) {
-        xa_gtyp_chk_apply_same_claims(vec![head(nth(2, lt))], ps, state, dyn_)
+        xa_gtyp_chk_apply_same_claims(hn, vec![head(nth(2, lt))], ps, state, dyn_)
     } else if (pairp(lt) && (head(lt) == "h") && (nth(1, lt) == "list") && pairp(xa_nth_safe(2, lt))) {
-        xa_gtyp_chk_apply_same_claims(nth(2, lt), ps, state, dyn_)
+        xa_gtyp_chk_apply_same_claims(hn, nth(2, lt), ps, state, dyn_)
     } else if (pairp(lt) && (head(lt) == "h") && pairp(xa_gtyp_het_obl(lt))) {
-        xa_gtyp_chk_apply_same_claims(cons(None, xa_gtyp_het_obl(lt)), ps, state, dyn_)
+        xa_gtyp_chk_apply_same_claims(hn, cons(None, xa_gtyp_het_obl(lt)), ps, state, dyn_)
     } else {
-        xa_gtyp_chk_apply_same_claims(vec![None], ps, state, dyn_)
+        xa_gtyp_chk_apply_same_claims(hn, vec![None], ps, state, dyn_)
     }
 }
 
-/// `xa-gtyp-chk-apply-rest-claims` for each member type of a spread list union `ms`, any of which `apply` may spread.
-pub fn xa_gtyp_chk_apply_rest_or(ms: Val, ps: Val, env: Val, state: Val, dyn_: Val) -> Val {
+/// `xa-gtyp-chk-apply-rest-claims` for each member type of a spread list union `ms`, any of which `hn` may spread.
+pub fn xa_gtyp_chk_apply_rest_or(hn: Val, ms: Val, ps: Val, env: Val, state: Val, dyn_: Val) -> Val {
     if ms.is_none() {
         dyn_
     } else {
-        xa_gtyp_chk_apply_rest_or(tail(ms), ps, env, state, xa_gtyp_chk_apply_rest_claims(xa_gtyp_deref(head(ms), head(dyn_)), None, ps, env, state, dyn_))
+        xa_gtyp_chk_apply_rest_or(hn, tail(ms), ps, env, state, xa_gtyp_chk_apply_rest_claims(hn, xa_gtyp_deref(head(ms), head(dyn_)), None, ps, env, state, dyn_))
     }
 }
 
 /// Types each element form of a literal spread list in `env` and checks it against the parameter it fills.
-pub fn xa_gtyp_chk_apply_lit_claims(es: Val, ps: Val, env: Val, state: Val, dyn_: Val) -> Val {
+pub fn xa_gtyp_chk_apply_lit_claims(hn: Val, es: Val, ps: Val, env: Val, state: Val, dyn_: Val) -> Val {
     if (es.is_none() || ps.is_none()) {
         dyn_
     } else {
         let er = xa_gtyp_eval(head(es), env, None, state, dyn_);
-        xa_gtyp_chk_apply_lit_claims(tail(es), tail(ps), env, state, xa_gtyp_chk_claim_arg(head(er), head(ps), state, tail(er)))
+        xa_gtyp_chk_apply_lit_claims(hn, tail(es), tail(ps), env, state, xa_gtyp_chk_claim_arg(hn, head(er), head(ps), state, tail(er)))
     }
 }
 
 /// Checks every possible spread-list element type in `ets` (nil when unknown) against every parameter in `ps`.
-pub fn xa_gtyp_chk_apply_same_claims(ets: Val, ps: Val, state: Val, dyn_: Val) -> Val {
+pub fn xa_gtyp_chk_apply_same_claims(hn: Val, ets: Val, ps: Val, state: Val, dyn_: Val) -> Val {
     if ps.is_none() {
         dyn_
     } else {
-        xa_gtyp_chk_apply_same_claims(ets, tail(ps), state, xa_gtyp_chk_apply_each_claim(ets, head(ps), state, dyn_))
+        xa_gtyp_chk_apply_same_claims(hn, ets, tail(ps), state, xa_gtyp_chk_apply_each_claim(hn, ets, head(ps), state, dyn_))
     }
 }
 
-/// Checks the possible types `ets` (nil when unknown) of the value `apply` passes to a parameter of type `tk`, as a
-/// direct call checks its argument. A parameter making a definite effect claim (`xa-gtyp-eff-claim-p`), or under
+/// Checks the possible types `ets` (nil when unknown) of the value builtin `hn` passes to a parameter of type `tk`, as
+/// a direct call checks its argument. A parameter making a definite effect claim (`xa-gtyp-eff-claim-p`), or under
 /// `--strict-types` carrying a typed `(pid M)` protocol (`xa-gtyp-type-has-typed-pid-p`, including through generic
 /// struct/ADT fields) or a `fn` type (`xa-gtyp-type-has-fn-p`), is unified with each of them and raises the direct
 /// call's type error on a mismatch, and so is every one of them that owes a negative effect obligation
 /// (`xa-gtyp-eff-claim-neg-p`). Any other value is unified with the parameter in turn (`xa-gtyp-apply-soft-loop`),
 /// so its open variables, such as the `A` of `(def (id A) ((x A)) -> A x)`, are bound to the types they receive:
 /// `(apply id (list r))` then types as `r` does, never as an open variable a later use could claim as `(Router !pure)`.
-pub fn xa_gtyp_chk_apply_each_claim(ets: Val, tk: Val, state: Val, dyn_: Val) -> Val {
-    let _bs = xa_gtyp_chk_apply_sinks(ets, tk, state, dyn_);
+pub fn xa_gtyp_chk_apply_each_claim(hn: Val, ets: Val, tk: Val, state: Val, dyn_: Val) -> Val {
+    let _bs = xa_gtyp_chk_apply_sinks(hn, ets, tk, state, dyn_);
     let sp = state[10];
     if (al_truthy(&(xa_gtyp_eff_claim_p(vec![tk], head(dyn_), 0))) ||
         (al_truthy(&(sp)) &&
             (al_truthy(&(xa_gtyp_type_has_typed_pid_p(tk, head(dyn_)))) ||
                 al_truthy(&(xa_gtyp_type_has_fn_p(tk, head(dyn_))))))) {
-        xa_gtyp_chk_apply_hard_loop(ets, tk, state, dyn_)
+        xa_gtyp_chk_apply_hard_loop(hn, ets, tk, state, dyn_)
     } else {
         let neg = xa_gtyp_apply_neg_ets(ets, head(dyn_), true, None);
-        let dyn1 = (if neg.is_none() { dyn_ } else { xa_gtyp_chk_apply_hard_loop(neg, tk, state, dyn_) });
+        let dyn1 = (if neg.is_none() { dyn_ } else { xa_gtyp_chk_apply_hard_loop(hn, neg, tk, state, dyn_) });
         let rest = (if neg.is_none() { ets } else { xa_gtyp_apply_neg_ets(ets, head(dyn_), None, None) });
         xa_gtyp_apply_soft_loop(rest, tk, dyn1, dyn1, sp)
     }
@@ -3603,19 +3638,19 @@ pub fn xa_gtyp_apply_neg_ets(ets: Val, subst: Val, want: Val, acc: Val) -> Val {
     }
 }
 
-/// Rejects an `apply` value of `ets` that would fill a bottom slot of the parameter type `tk`
+/// Rejects a value of `ets` that builtin `hn` would pass into a bottom slot of the parameter type `tk`
 /// (`xa-gtyp-chk-bot-sinks`); returns nil when none does.
-pub fn xa_gtyp_chk_apply_sinks(ets: Val, tk: Val, state: Val, dyn_: Val) -> Val {
+pub fn xa_gtyp_chk_apply_sinks(hn: Val, ets: Val, tk: Val, state: Val, dyn_: Val) -> Val {
     if ets.is_none() {
         None
     } else {
-        let _bs = xa_gtyp_chk_bot_sinks("apply", vec![head(ets)], vec![tk], state, dyn_);
-        xa_gtyp_chk_apply_sinks(tail(ets), tk, state, dyn_)
+        let _bs = xa_gtyp_chk_bot_sinks(hn, vec![head(ets)], vec![tk], state, dyn_);
+        xa_gtyp_chk_apply_sinks(hn, tail(ets), tk, state, dyn_)
     }
 }
 
 /// Worker of `xa-gtyp-chk-apply-each-claim` for a claiming, strict typed-pid, or strict function parameter type `tk`.
-pub fn xa_gtyp_chk_apply_hard_loop(ets: Val, tk: Val, state: Val, dyn_: Val) -> Val {
+pub fn xa_gtyp_chk_apply_hard_loop(hn: Val, ets: Val, tk: Val, state: Val, dyn_: Val) -> Val {
     if ets.is_none() {
         dyn_
     } else {
@@ -3624,9 +3659,9 @@ pub fn xa_gtyp_chk_apply_hard_loop(ets: Val, tk: Val, state: Val, dyn_: Val) -> 
             al_truthy(&(state[10])) &&
             (al_truthy(&(xa_gtyp_type_has_typed_pid_p(tk, head(dyn_)))) ||
                 al_truthy(&(xa_gtyp_type_has_fn_p(tk, head(dyn_)))))) {
-            panic!("{}", concat("Type error in ", concat(state[0], concat(": argument to apply expected ", concat(xa_gtyp_fmt_eval(tk, head(dyn_), None), ", got any")))));
+            panic!("{}", concat("Type error in ", concat(state[0], concat(": argument to ", concat(hn, concat(" expected ", concat(xa_gtyp_fmt_eval(tk, head(dyn_), None), ", got any")))))));
         } else {
-            xa_gtyp_chk_apply_hard_loop(tail(ets), tk, state, xa_gtyp_chk_arg_pairs("apply", vec![ta], vec![tk], state, dyn_))
+            xa_gtyp_chk_apply_hard_loop(hn, tail(ets), tk, state, xa_gtyp_chk_arg_pairs(hn, vec![ta], vec![tk], state, dyn_))
         }
     }
 }

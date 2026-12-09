@@ -6,30 +6,30 @@
   <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#1f2328">Actor Churn (us/actor)</text>
   <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">10,000 spawn+reply+exit · Lower is better</text>
   <text x="16.0" y="72.0" font-size="14.5" font-weight="700" fill="#1f2328">Alien ACR</text>
-  <text x="370.0" y="72.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">0.44 us</text>
+  <text x="370.0" y="72.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">0.46 us</text>
   <rect x="16.0" y="79.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="79.0" width="6.2" height="11.0" rx="4" fill="#0f766e"/>
+  <rect x="16.0" y="79.0" width="6.7" height="11.0" rx="4" fill="#0f766e"/>
   <text x="16.0" y="110.0" font-size="14.5" font-weight="600" fill="#57606a">Go</text>
-  <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">0.99 us</text>
+  <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">1.00 us</text>
   <rect x="16.0" y="117.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="117.0" width="13.9" height="11.0" rx="4" fill="#0284c7"/>
+  <rect x="16.0" y="117.0" width="14.6" height="11.0" rx="4" fill="#0284c7"/>
   <text x="16.0" y="148.0" font-size="14.5" font-weight="600" fill="#57606a">Erlang</text>
-  <text x="370.0" y="148.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">3.70 us</text>
+  <text x="370.0" y="148.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">3.44 us</text>
   <rect x="16.0" y="155.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="155.0" width="52.1" height="11.0" rx="4" fill="#be185d"/>
+  <rect x="16.0" y="155.0" width="50.2" height="11.0" rx="4" fill="#be185d"/>
   <text x="16.0" y="186.0" font-size="14.5" font-weight="600" fill="#57606a">Node.js</text>
-  <text x="370.0" y="186.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">0.57 us</text>
+  <text x="370.0" y="186.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">0.54 us</text>
   <rect x="16.0" y="193.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="193.0" width="8.0" height="11.0" rx="4" fill="#16a34a"/>
+  <rect x="16.0" y="193.0" width="7.9" height="11.0" rx="4" fill="#16a34a"/>
   <text x="16.0" y="224.0" font-size="14.5" font-weight="600" fill="#57606a">C</text>
-  <text x="370.0" y="224.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">21.07 us</text>
+  <text x="370.0" y="224.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">22.84 us</text>
   <rect x="16.0" y="231.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="231.0" width="296.5" height="11.0" rx="4" fill="#475569"/>
+  <rect x="16.0" y="231.0" width="333.4" height="11.0" rx="4" fill="#475569"/>
   <text x="16.0" y="262.0" font-size="14.5" font-weight="600" fill="#57606a">Rust</text>
-  <text x="370.0" y="262.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">25.16 us</text>
+  <text x="370.0" y="262.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">24.25 us</text>
   <rect x="16.0" y="269.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
   <rect x="16.0" y="269.0" width="354.0" height="11.0" rx="4" fill="#b45309"/>
   <rect x="16.0" y="369.0" width="354.0" height="48.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
-  <text x="193.0" y="388.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">56% faster: Go · 23% Node.js</text>
-  <text x="193.0" y="406.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">88% Erlang · 98% C/Rust</text>
+  <text x="193.0" y="388.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">53% faster: Go · 15% Node.js</text>
+  <text x="193.0" y="406.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">87% Erlang · 98% C/Rust</text>
 </svg>

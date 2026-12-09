@@ -113,15 +113,34 @@
         (match (kd/pcloud-kdtree-radius tree 0.0 0.0 0.0 (bits->f64 1) l)
           ((r/Err _) nil) ((r/Ok a) (and (fx= (len a) 2) (f64= (v a 1) 3.0))))))))))
 
+;; Shifts the z-lane of every packed point by dz without altering x or y.
+(def- shift-z ((p f64-vec) (dz f64) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i (len p)) out
+    (let ((x (if (fx= (fxmod i 3) 2) (f64+ (v p i) dz) (v p i))))
+      (shift-z p dz (fx+ i 1) (f64-vec-set out i x)))))
+
+;; Subnormal squared max-distance and residuals must still reject outliers and preserve nonzero RMS.
+(def- tiny-icp? ((l kd/PcloudLimits)) -> bool
+  (let* ((q (surface 1.0e-162 0.0 nil 0 (f64-vec-make 243 0.0)))
+         (ns (surface 1.0e-162 0.0 t 0 (f64-vec-make 243 0.0)))
+         (p-far (shift-z q 1.0e-162 0 (f64-vec-make 243 0.0)))
+         (p-def (f64-vec-set (shift-z q 1.0e-163 0 (f64-vec-make 243 0.0)) 2 (f64+ (v q 2) 1.1e-162))))
+    (and (r/err-p (icp/pcloud-icp-point p-far q (icp/pcloud-identity) 5 1.0e-165 'none 1.0 1.0e-9 l))
+         (r/err-p (icp/pcloud-icp-plane p-far q ns (icp/pcloud-identity) 5 1.0e-165 'none 1.0 1.0e-9 l))
+         (match (icp/pcloud-icp-point p-def q (icp/pcloud-identity) 1 0.0 'none 1.0 0.0 l)
+           ((r/Ok x) (f64> (at x 2) 5.0e-164)) ((r/Err _) nil))
+         (match (icp/pcloud-icp-plane p-def q ns (icp/pcloud-identity) 1 0.0 'none 1.0 0.0 l)
+           ((r/Ok x) (f64> (at x 2) 5.0e-164)) ((r/Err _) nil)))))
+
 ;; Public so the same fixtures can report independent failures against the unfixed library.
 (def mask () -> i64
   (let ((l (kd/pcloud-default-limits)))
     (fxxor (fxxor (fxxor (fxxor (if (registration? 1.0 1000.0 l) 1 0) (if (registration? 1.0 1.0e6 l) 2 0))
                     (fxxor (if (and (registration? 1.0e-8 0.0 l) (registration? 1.0e-16 0.0 l)) 4 0) (if (horn? l) 8 0)))
                (fxxor (fxxor (if (pca? l) 16 0) (if (plane? l) 32 0)) (fxxor (if (rhs?) 64 0) (if (sphere? l) 128 0))))
-          (fxxor (if (knn? l) 256 0) (if (radius? l) 512 0)))))
+          (fxxor (fxxor (if (knn? l) 256 0) (if (radius? l) 512 0)) (if (tiny-icp? l) 1024 0)))))
 
 ;; Pins the complete scale-regression bitmask across compiler and heap modes.
 (def main () -> str
   (let ((x (mask)))
-    (if (fx= x 1023) "PCLOUD_SCALING_OK mask=1023 ALL_TESTS_PASSED" (error (cat "pcloud scaling regression mask=" (str x))))))
+    (if (fx= x 2047) "PCLOUD_SCALING_OK mask=2047 ALL_TESTS_PASSED" (error (cat "pcloud scaling regression mask=" (str x))))))

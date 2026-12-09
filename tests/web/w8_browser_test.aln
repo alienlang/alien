@@ -1,0 +1,72 @@
+;;; tests/web/w8_browser_test.aln -- AlienLive real-browser checks (Wave 8 W8.1)
+;;; With a supported headless browser on PATH (chromium, chromium-browser, google-chrome, google-chrome-stable,
+;;; headless_shell), loads a generated page through --dump-dom that drives the same inert template parse site as
+;;; alien_live.js and records: table and select fragments kept in template context, no resource fetch while parsing,
+;;; the implied p closure through a phrasing element restructuring the DOM for every p-closing tag the live grammar
+;;; allows (why the server refuses it), and a clobbering name that cannot redirect the captured getters. Without one
+;;; it prints "[SKIP] w8_browser_test: headless browser not found" and passes, never claiming the checks ran.
+;;; Run with:
+;;;   build/alien --strict-types -O2 --lib-dir lib --file tests/web/w8_browser_test.aln --run main
+
+(import sh :as sh)
+(import mvc.live_core :as lc)
+
+;; Fail loudly with a descriptive message if ok is nil.
+(def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))
+
+;; True iff needle occurs in s.
+(def- has-p ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
+
+;; The first supported headless browser on PATH, or nil.
+(def- find-browser ((names (list str))) -> (? str) (!fs-ro !exec)
+  (if (null names) nil (let ((p (sh/which (car names)))) (if (null p) (find-browser (cdr names)) p))))
+
+;; p-closing tags of the live grammar (what the server refuses below an open p).
+(def- p-tags () -> (list str)
+  (list "article" "aside" "blockquote" "div" "dl" "fieldset" "figcaption" "figure" "footer" "header" "main" "nav" "ol"
+        "p" "section" "ul" "h1" "h2" "h3" "h4" "h5" "h6" "pre" "form" "table" "hr"))
+
+;; JavaScript array literal of the tags (with their live-grammar membership asserted first).
+(def- js-tags ((ts (list str)) (acc str)) -> str
+  (if (null ts) (cat acc "]")
+    (progn (chk (cat "tag in P and G: " (car ts)) (and (lc/live-tag-ok-p (sym (car ts))) (lc/live-p-closing-p (sym (car ts)))))
+           (js-tags (cdr ts) (cat acc (if (equal acc "[") "" ",") "'" (car ts) "'")))))
+
+;; The generated page: each probe writes "name=value" lines into a pre element that --dump-dom serializes.
+(def- page () -> str
+  (cat "<!doctype html><html><body><pre id=\"out\"></pre><script>"
+       "var o=[],T=s=>{var t=document.implementation.createHTMLDocument('').createElement('template');t.innerHTML=s;return t.content};"
+       "o.push('tr='+T('<tr><td>x</td></tr>').firstChild.localName);"
+       "o.push('opt='+T('<option>a</option>').firstChild.localName);"
+       "var n=0,ob=new PerformanceObserver(l=>{n+=l.getEntries().length});ob.observe({type:'resource',buffered:true});"
+       "T('<img src=\"/never-fetched.png\">');"
+       "var bad=0;" (js-tags (p-tags) "[") ".forEach(g=>{var d=new DOMParser().parseFromString('<!doctype html><p><span><'+g+'>x</'+g+'></span></p>','text/html'),p=d.body.firstChild;"
+       "if(!(p&&p.localName=='p'&&p.firstChild&&p.firstChild.localName=='span'&&p.firstChild.firstChild&&p.firstChild.firstChild.localName==g))bad++});"
+       "o.push('restructured='+bad);"
+       "var c=T('<form><input name=\"firstChild\"></form>').firstChild,fc=Object.getOwnPropertyDescriptor(Node.prototype,'firstChild').get;"
+       "o.push('clobber='+(fc.call(c).localName));"
+       "setTimeout(()=>{o.push('fetches='+n);document.getElementById('out').textContent=o.join(' ')},300);"
+       "</script></body></html>"))
+
+;; Real-browser checks over the page dumped by browser b.
+(def- run-checks ((b str)) -> bool (!io !fs-ro !exec !fs !try)
+  (sh/with-temp-dir "w8-browser"
+    (lambda ((dir str)) -> bool
+      (let* ((f (sh/path-join dir "page.html"))
+             (_w (chk "write page" (sh/write-atomic f (page) nil)))
+             (r (sh/exec-timeout 60 nil (list b "--headless" "--disable-gpu" "--no-sandbox" "--virtual-time-budget=2000" "--dump-dom" (cat "file://" f)) ""))
+             (dom (at r 1)))
+        (chk "browser ran" (fx= (at r 0) 0))
+        (chk "template context keeps tr" (has-p dom "tr=tr"))
+        (chk "template context keeps option" (has-p dom "opt=option"))
+        (chk "every p-closing tag restructures <p><span><tag>" (has-p dom (cat "restructured=" (str (len (p-tags))))))
+        (chk "a clobbering name cannot redirect the captured getter" (has-p dom "clobber=input"))
+        (chk "no resource fetched while parsing" (has-p dom "fetches=0"))
+        t))))
+
+;; 42 after the real-browser checks, or after printing the SKIP line when no headless browser is on PATH.
+(def main () -> i64 (!io !fs-ro !exec !fs !try)
+  (let ((b (find-browser (list "chromium" "chromium-browser" "google-chrome" "google-chrome-stable" "headless_shell"))))
+    (if (null b) (print "[SKIP] w8_browser_test: headless browser not found") (run-checks b))
+    (print "PASS w8_browser_test")
+    42))

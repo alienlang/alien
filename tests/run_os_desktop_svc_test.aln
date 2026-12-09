@@ -1,0 +1,734 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_desktop_svc_test.aln -- AlienOS Desktop osh-3 integration and red-team test suite.
+;;;
+;;; Covers Section 11.2 groups CONSENT, PICKER, MEDIA, SYS, INSPECT, DISP (publication seqlocks,
+;;; reservations, committed custody scrub, object tiles), LOCK (lock fence, quarantine/recovery,
+;;; framed_ro, scheduling-gap prelude) and MOD (permanent confinement of dom=11 and dom=17, v1
+;;; forbidden ops, allowlist, transitive parser-free TCB import closure & T3-HW keystore exclusion).
+;;; Run: ./build/alien-run --lib-dir lib tests/run_os_desktop_svc_test.aln
+
+(import result :as res)
+(import str :as s)
+(import sh :as sh)
+(import png_enc :as png)
+(import audio_pcm :as pcm)
+(import os_sys :as y)
+(import os_access :as acc)
+(import os_ui_access :as ui)
+(import os_ui_profiles :as prof)
+(import os_ui_caps :as caps)
+(import os_display :as disp)
+(import os_input :as inp)
+(import os_keystore_fixture :as ks)
+(import os_ui_decode :as dec)
+(import os_consent :as con)
+(import os_media :as med)
+(import os_ui_svc :as svc)
+(import os_ui_service :as uisvc)
+(import os_ui_sys :as uis)
+(import os_inspector :as insp)
+
+;; Check assertion cond; print failure and propagate bool accumulator.
+(def- chk ((cond bool) (msg str) (ok bool)) -> bool !io
+  (if cond ok (progn (print (cat "[FAIL] " msg)) nil)))
+
+;; Extract registry error code from Result, or "OK" on Ok.
+(def- rcode ((r any)) -> str
+  (if (res/ok-p r) "OK" (y/os-err-code (res/err-err r))))
+
+;; Build a single-byte string from integer byte value b in 0..255.
+(def- byte1 ((b i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b)))
+
+;; Build a big-endian 4-byte string for PNG IHDR dimension forgery tests.
+(def- be32-str ((v i64)) -> str
+  (strbuf-to-str
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte!
+          (strbuf-push-byte! (strbuf-new 4) (fxand (fxshr v 24) 255))
+          (fxand (fxshr v 16) 255))
+        (fxand (fxshr v 8) 255))
+      (fxand v 255))))
+
+;; Build a synthetic solid RGBA8 u8-vec for PNG still and decode tests.
+(def- make-rgba ((w i64) (h i64) (r i64) (g i64) (b i64)) -> u8-vec
+  (fill-rgba (u8-vec-make (fx* (fx* w h) 4) 0) 0 (fx* w h) r g b))
+
+;; Fill pixels of an RGBA8 buffer.
+(def- fill-rgba ((buf !u8-vec) (i i64) (n i64) (r i64) (g i64) (b i64)) -> u8-vec
+  (if (fx>= i n) buf
+    (let* ((off (fx* i 4))
+           ((b1 !u8-vec) (u8-vec-set buf off r))
+           ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) g))
+           ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) b))
+           ((b4 !u8-vec) (u8-vec-set b3 (fx+ off 3) 255)))
+      (fill-rgba b4 (fx+ i 1) n r g b))))
+
+;; Build a valid 48 kHz 16-bit PCM block with constant amplitude val.
+(def- make-pcm-block ((ch i64) (frames i64) (val i64)) -> pcm/Pcm
+  (let* (((v0 !i64-vec) (i64-vec-make (fx* ch frames) val))
+         (rp (pcm/pcm-int (med/UI-PCM-RATE) ch 16 v0)))
+    (res/ok-val rp)))
+
+;; Build an unlocked UiKernelState with initial lock frame latched + DESKTOP-ROOT caps minted for 3, 5, 6, 11.
+(def- unlocked-kst ((is-hw bool) (now-ms i64)) -> svc/UiKernelState
+  (let* ((st0 (res/ok-val (svc/os-ui-svc-new 7 (prof/os-ui-prof-demo-params) (prof/os-ui-prof-demo-rows)
+                                             is-hw t t t now-ms)))
+         ;; Latch initial lock frame before first unlock (Opus M-C)!
+         (sa0 (con/uiconsentledger-scanout (svc/uikernelstate-ledger st0)))
+         (sa-lk (res/ok-val (con/os-consent-latch-lock-frame sa0 1 1)))
+         (lg0 (svc/uikernelstate-ledger st0))
+         (lg-lk (con/make-uiconsentledger
+                  (con/uiconsentledger-boot-id lg0) (con/uiconsentledger-display-epoch lg0)
+                  (con/uiconsentledger-cooldown-base-ms lg0) (con/uiconsentledger-next-consent-id lg0)
+                  (con/uiconsentledger-next-ticket-id lg0) (con/uiconsentledger-next-receipt-id lg0)
+                  (con/uiconsentledger-next-owner-handle lg0) (con/uiconsentledger-next-ep-handles lg0)
+                  (con/uiconsentledger-active lg0) (con/uiconsentledger-tiles lg0)
+                  (con/uiconsentledger-selected-tile lg0) (con/uiconsentledger-tickets lg0)
+                  (con/uiconsentledger-outcomes lg0) (con/uiconsentledger-receipts lg0)
+                  (con/uiconsentledger-history lg0) (con/uiconsentledger-cooldowns lg0)
+                  (con/uiconsentledger-streaks lg0) (con/uiconsentledger-recent-admits lg0)
+                  (con/uiconsentledger-owner-handles lg0) (con/uiconsentledger-req-handles lg0) sa-lk))
+         (st-lk (svc/make-uikernelstate
+                  (svc/uikernelstate-boot-id st0) (svc/uikernelstate-display-epoch st0) now-ms now-ms now-ms now-ms t
+                  (svc/uikernelstate-pres-facts st0) (svc/uikernelstate-rows st0) (svc/uikernelstate-domains st0)
+                  (svc/uikernelstate-egress-epochs st0) (svc/uikernelstate-caps st0) (svc/uikernelstate-display st0)
+                  (svc/uikernelstate-ring st0) (svc/uikernelstate-wm st0) (svc/uikernelstate-shell st0) lg-lk
+                  (svc/uikernelstate-media st0) (svc/uikernelstate-focus st0) (svc/uikernelstate-queues st0)
+                  (svc/uikernelstate-gestures st0) (svc/uikernelstate-pub-slots st0) (svc/uikernelstate-pubs st0)
+                  (svc/uikernelstate-pub-ver-seq st0) (svc/uikernelstate-reservations st0)
+                  (svc/uikernelstate-next-ep-resv st0) (svc/uikernelstate-outbound st0) (svc/uikernelstate-preps st0)
+                  (svc/uikernelstate-tile-jobs st0) (svc/uikernelstate-tile-resident st0)
+                  (svc/uikernelstate-inspector-grants st0) (svc/uikernelstate-next-id st0)
+                  (svc/uikernelstate-dom-names st0) (svc/uikernelstate-op-gens st0) (svc/uikernelstate-ref-state st0)
+                  (svc/uikernelstate-effects st0) 42 nil nil nil is-hw t (map)))
+         (st-u (res/ok-val (svc/os-ui-svc-unlock-commit st-lk t 1 1 10)))
+         (sa-u (con/uiconsentledger-scanout (svc/uikernelstate-ledger st-u)))
+         (st-n (res/ok-val (svc/os-ui-svc-latch-neutral st-u 10 (con/scanoutauthority-scanout-gen sa-u))))
+         (lv (caps/make-uicaplive 7 1 now-ms 0))
+         (rm (svc/uikernelstate-rows st-n))
+         (c0 (svc/uikernelstate-caps st-n))
+         (c1 (caps/uicapminted-table (res/ok-val (caps/os-ui-caps-mint c0 (get rm 3) 1 lv (ui/CAP-DESKTOP-ROOT) 1 1 1 2 0))))
+         (c2 (caps/uicapminted-table (res/ok-val (caps/os-ui-caps-mint c1 (get rm 5) 1 lv (ui/CAP-DESKTOP-ROOT) 1 1 1 2 0))))
+         (c3 (caps/uicapminted-table (res/ok-val (caps/os-ui-caps-mint c2 (get rm 6) 1 lv (ui/CAP-DESKTOP-ROOT) 1 1 1 2 0))))
+         (c4 (caps/uicapminted-table (res/ok-val (caps/os-ui-caps-mint c3 (get rm 11) 1 lv (ui/CAP-DESKTOP-ROOT) 1 1 0 2 0)))))
+    (svc/make-uikernelstate
+      (svc/uikernelstate-boot-id st-n) (svc/uikernelstate-display-epoch st-n) now-ms now-ms now-ms now-ms t
+      (svc/make-uipresfacts 1 now-ms nil t) rm (svc/uikernelstate-domains st-n)
+      (svc/uikernelstate-egress-epochs st-n) c4 (svc/uikernelstate-display st-n) (svc/uikernelstate-ring st-n)
+      (svc/uikernelstate-wm st-n) (svc/uikernelstate-shell st-n) (svc/uikernelstate-ledger st-n)
+      (svc/uikernelstate-media st-n) (svc/uikernelstate-focus st-n) (svc/uikernelstate-queues st-n)
+      (svc/uikernelstate-gestures st-n) (svc/uikernelstate-pub-slots st-n) (svc/uikernelstate-pubs st-n)
+      (svc/uikernelstate-pub-ver-seq st-n) (svc/uikernelstate-reservations st-n) (svc/uikernelstate-next-ep-resv st-n)
+      (svc/uikernelstate-outbound st-n) (svc/uikernelstate-preps st-n) (svc/uikernelstate-tile-jobs st-n)
+      (svc/uikernelstate-tile-resident st-n) (svc/uikernelstate-inspector-grants st-n) (svc/uikernelstate-next-id st-n)
+      (svc/uikernelstate-dom-names st-n) (svc/uikernelstate-op-gens st-n) (svc/uikernelstate-ref-state st-n)
+      (svc/uikernelstate-effects st-n) 42 nil nil nil is-hw t (map))))
+
+;; Group 1 (SYS): Fixture keystore attempt records, boot/display-instance checks, backoff, bootstrap detach & lock barrier.
+(def- test-keystore-fixture () -> bool !io
+  (let* ((ks0 (res/ok-val (ks/os-ks-fixture-new 7)))
+         (b1 (res/ok-val (ks/os-ks-fixture-begin-attempt ks0 0 0 nil 1 1 0 0 1 1 1000)))
+         (ks1 (ks/ksattemptstep-ks b1))
+         (a1 (ks/unlockattempt-attempt-id (ks/ksattemptstep-attempt b1)))
+         (r-dup (ks/os-ks-fixture-begin-attempt ks1 0 0 nil 1 1 0 0 1 1 1001))
+         ;; Wrong display_instance (2 != 1) or wrong boot_id (8 != 7) rejected as ERR_STALE!
+         (r-di (ks/os-ks-fixture-submit-passphrase ks1 a1 (ks/KS-FIXTURE-DEFAULT-PASSPHRASE) 7 2 1 1 1 0 0 1005))
+         (r-bi (ks/os-ks-fixture-submit-passphrase ks1 a1 (ks/KS-FIXTURE-DEFAULT-PASSPHRASE) 8 1 1 1 1 0 0 1005))
+         (s-bad (res/ok-val (ks/os-ks-fixture-submit-passphrase ks1 a1 "wrong-pass" 7 1 1 1 1 0 0 1005)))
+         (ks2 (ks/ksattemptstep-ks s-bad))
+         (r-back (ks/os-ks-fixture-begin-attempt ks2 0 0 nil 1 1 0 0 1 1 1200))
+         (b2 (res/ok-val (ks/os-ks-fixture-begin-attempt ks2 0 0 nil 1 1 42 1 1 1 2000)))
+         (s2 (res/ok-val (ks/os-ks-fixture-submit-passphrase (ks/ksattemptstep-ks b2)
+                                                             (ks/unlockattempt-attempt-id (ks/ksattemptstep-attempt b2))
+                                                             (ks/KS-FIXTURE-DEFAULT-PASSPHRASE) 7 1 1 1 1 42 1 2010)))
+         (ks-det (ks/os-ks-fixture-on-bootstrap-detach (ks/ksattemptstep-ks s2) 42 1))
+         (r-det-c (ks/os-ks-fixture-commit-unlock ks-det (ks/unlockattempt-attempt-id (ks/ksattemptstep-attempt s2))
+                                                  0 0 nil 7 1 1 1 1 42 1))
+         (b3 (res/ok-val (ks/os-ks-fixture-begin-attempt ks-det 0 0 nil 1 1 42 2 1 1 2100)))
+         (a3 (ks/unlockattempt-attempt-id (ks/ksattemptstep-attempt b3)))
+         (s3 (res/ok-val (ks/os-ks-fixture-submit-passphrase (ks/ksattemptstep-ks b3) a3
+                                                             (ks/KS-FIXTURE-DEFAULT-PASSPHRASE) 7 1 1 1 1 42 2 2110)))
+         (ks-dr (ks/os-ks-fixture-on-display-restart (ks/ksattemptstep-ks s3) 2))
+         (r-dr-c (ks/os-ks-fixture-commit-unlock ks-dr a3 0 0 nil 7 1 2 1 1 42 2))
+         (r-cdi (ks/os-ks-fixture-commit-unlock (ks/ksattemptstep-ks s3) a3 0 0 nil 7 9 1 1 1 42 2))
+         (c3 (res/ok-val (ks/os-ks-fixture-commit-unlock (ks/ksattemptstep-ks s3) a3 0 0 nil 7 1 1 1 1 42 2)))
+         (ks-unl (ks/kscommitout-ks c3))
+         (ba (res/ok-val (ks/os-ks-fixture-lock-barrier ks-unl 2)))
+         (ks-lk (ks/ksbarrierack-ks ba))
+         (r-old-fg (ks/os-ks-fixture-lock-barrier ks-lk 1))
+         (ok t)
+         (ok (chk (and (equal (rcode r-dup) "ERR_STATE") (equal (rcode r-di) "ERR_STALE")
+                       (equal (rcode r-bi) "ERR_STALE") (equal (rcode r-cdi) "ERR_STALE")
+                       (fx= (ks/unlockattempt-state (ks/ksattemptstep-attempt s-bad)) (ks/KS-ATTEMPT-DENIED))
+                       (equal (rcode r-back) "ERR_LIMIT") (equal (rcode r-det-c) "ERR_STATE")
+                       (equal (rcode r-dr-c) "ERR_STATE") (ks/keystorefixture-keys-installed ks-unl)
+                       (fx= (ks/kscommitout-authorized-dev c3) 42) (fx= (ks/kscommitout-authorized-attach-ep c3) 2)
+                       (not (ks/keystorefixture-keys-installed ks-lk)) (fx= (ks/ksbarrierack-lock-epoch ba) 2)
+                       (equal (rcode r-old-fg) "ERR_STALE"))
+                  "SYS/keystore: single attempt, boot/display-instance checks, backoff, detach/restart void & barrier" ok)))
+    ok))
+
+;; Group 2 (PICKER/decode): dom=17 PNG header limit, SVG refusal, real decode+downscale, opaque-alpha & reply check.
+(def- test-ui-decode () -> bool !io
+  (let* ((rgba (make-rgba 32 16 120 200 80))
+         (raw-png (res/ok-val (png/png-encode-raw 32 16 4 8 'rgba rgba (vec) 0 1 'none)))
+         (job (dec/make-uidecodejob 1 3 10 0 1 "desc-sha" 16 16))
+         (rep (res/ok-val (dec/os-ui-decode-tile job raw-png)))
+         (stale-job (dec/make-uidecodejob 1 3 10 0 2 "desc-sha" 16 16))
+         (r-stale (dec/os-ui-decode-verify-reply stale-job rep))
+         ;; Forged non-opaque pixel in decoder reply rejected by compositor verifier (Codex #27)!
+         (bad-px (u8-vec-make (fx* (fx* 16 8) 4) 0))
+         (bad-rep (dec/make-uidecodereply 1 3 10 0 1 "desc-sha" 16 8 64 bad-px))
+         (r-nonop (dec/os-ui-decode-verify-reply job bad-rep))
+         (r-svg (dec/os-ui-decode-sniff-dims "<svg xmlns='http://www.w3.org/2000/svg'></svg>"))
+         (huge-hdr (cat (sub raw-png 0 16) (be32-str 8000) (be32-str 8000) (sub raw-png 24 (len raw-png))))
+         (r-huge (dec/os-ui-decode-sniff-dims huge-hdr))
+         (ok t)
+         (ok (chk (and (res/ok-p (dec/os-ui-decode-verify-reply job rep))
+                       (fx= (dec/uidecodereply-w rep) 16) (fx= (dec/uidecodereply-h rep) 8)
+                       (fx= (u8-vec-ref (dec/uidecodereply-rgba rep) 3) 255)
+                       (equal (rcode r-stale) "ERR_STALE") (equal (rcode r-nonop) "ERR_CORRUPT")
+                       (equal (rcode r-svg) "ERR_CORRUPT") (equal (rcode r-huge) "ERR_LIMIT"))
+                  "PICKER/decode: dom=17 header pixel limit, SVG refusal, non-opaque alpha rejection & job binding" ok)))
+    ok))
+
+;; Group 3 (CONSENT): 2-stage admission, dense per-endpoint handles, direct vs FLOW disclosures, cooldown, poll precedence.
+(def- test-consent-ledger () -> bool !io
+  (let* ((lg0 (res/ok-val (con/os-consent-ledger-new 7 1)))
+         (r-lk (con/os-consent-admit-app lg0 6 1 3 0 t 10 1 (con/CONSENT-PHOTO-PICK) 3 3 t 16 1 0 0
+                                         1 1 t t t t t t 1000 120000 6))
+         ;; Opus M-C REGRESSION: unlock refused BEFORE initial lock frame latches!
+         (r-unl-pre (con/os-consent-commit-unlock-handoff (con/uiconsentledger-scanout lg0) 1))
+         (sa-lk0 (res/ok-val (con/os-consent-latch-lock-frame (con/uiconsentledger-scanout lg0) 1 1)))
+         (sa1 (res/ok-val (con/os-consent-commit-unlock-handoff sa-lk0 1)))
+         (sa2 (res/ok-val (con/os-consent-latch-neutral-frame sa1 1 (con/scanoutauthority-scanout-gen sa1))))
+         (lg1 (con/os-consent-on-unlock-flush lg0 sa2 1000))
+         (r-ep (con/os-consent-admit-app lg1 6 1 3 0 t 10 1 (con/CONSENT-PHOTO-PICK) 3 3 t 16 1 0 0
+                                         1 2 t t t t t t 1000 120000 6))
+         (r-disc (con/os-consent-admit-app lg1 6 1 3 0 t 10 1 (con/CONSENT-PHOTO-PICK) 3 3 t 16 1 0 0
+                                           1 1 nil t t t t t 1000 120000 6))
+         (r-tq (con/os-consent-admit-app lg1 6 1 3 0 t 10 1 (con/CONSENT-CAMERA) 3 16 t 0 0 30000 4
+                                         1 1 t t nil t t t 1000 120000 6))
+         ;; Codex #5 REGRESSION: mixed direct + FLOW disclosure renders BOTH destination sets!
+         (d-bl (res/ok-val (con/os-consent-format-disclosure "AlienPic" (con/CONSENT-PHOTO-PICK) nil nil nil nil nil nil t)))
+         (d-ze (res/ok-val (con/os-consent-format-disclosure "AlienPic" (con/CONSENT-PHOTO-PICK) nil nil nil nil t nil t)))
+         (d-emp (res/ok-val (con/os-consent-format-disclosure "AlienPic" (con/CONSENT-PHOTO-PICK) nil nil nil nil t nil nil)))
+         (d-mix (res/ok-val (con/os-consent-format-disclosure "CamApp" (con/CONSENT-CAMERA)
+                                                              (list "https://dir.example:443") (list "https://flow.example:443")
+                                                              t t t nil nil)))
+         (d-long (con/os-consent-format-disclosure "AlienPic" (con/CONSENT-PHOTO-PICK) nil
+                                                   (list (s/repeat "a" 280)) nil nil t nil nil))
+         (ad1 (res/ok-val (con/os-consent-admit-app lg1 6 1 3 0 t 10 1 (con/CONSENT-PHOTO-PICK) 3 3 t 16 1 0 0
+                                                    1 1 t t t t t t 1000 120000 6)))
+         (lg2 (con/uiadmitout-ledger ad1)) (rh1 (con/uiadmitout-req-handle ad1))
+         (ad-busy (res/ok-val (con/os-consent-admit-app lg2 6 1 3 0 t 10 1 (con/CONSENT-CAMERA) 3 16 t 0 0 30000 2
+                                                        1 1 t t t t t t 1001 120000 6)))
+         (lg-unav (res/ok-val (con/os-consent-mark-unavailable lg2)))
+         (lg-p (res/ok-val (con/os-consent-present lg-unav 2000000 1 1 1 2 "ov-unav" t)))
+         (lg-c (con/os-consent-cancel lg-p 2000 3000))
+         (r-cd (con/os-consent-admit-app lg-c 6 2 3 0 t 10 1 (con/CONSENT-PHOTO-PICK) 3 3 t 16 1 0 0
+                                         1 1 t t t t t t 4999 120000 6))
+         (lg-locked (con/os-consent-ledger-enter-locking lg-c 2100))
+         (p-for-lk (con/os-consent-poll lg-locked 5 1 rh1 2100))
+         (p-own-lk (con/os-consent-poll lg-locked 6 1 rh1 2100))
+         (p-own-ok (con/os-consent-poll lg-c 6 1 rh1 2500))
+         (p-own-exp (con/os-consent-poll lg-c 6 1 rh1 62001))
+         (ok t)
+         (ok (chk (and (equal (rcode r-lk) "ERR_STATE") (equal (rcode r-unl-pre) "ERR_STATE")
+                       (equal (rcode r-ep) "ERR_STATE") (equal (rcode r-disc) "ERR_LIMIT") (equal (rcode r-tq) "ERR_STATE")
+                       (fx= rh1 1)
+                       (s/contains (car (con/uidisclosure-lines d-bl)) "any HTTPS site")
+                       (s/contains (car (con/uidisclosure-lines d-ze)) "any public HTTPS site")
+                       (s/contains (car (con/uidisclosure-lines d-emp)) "cannot send it off this device")
+                       (s/contains (apply cat (con/uidisclosure-lines d-mix)) "dir.example")
+                       (s/contains (apply cat (con/uidisclosure-lines d-mix)) "flow.example")
+                       (fx<= (len (con/uidisclosure-lines d-mix)) 6)
+                       (equal (rcode d-long) "ERR_LIMIT")
+                       (con/uiadmitout-admitted ad1) (not (con/uiadmitout-admitted ad-busy))
+                       (equal (rcode r-cd) "ERR_LIMIT") (equal (rcode p-for-lk) "ERR_PERM")
+                       (equal (rcode p-own-lk) "ERR_STATE") (res/ok-p p-own-ok)
+                       (fx= (con/uioutcomeentry-outcome (res/ok-val p-own-ok)) (con/OUTCOME-NOT-GRANTED))
+                       (equal (rcode p-own-exp) "ERR_STATE"))
+                  "CONSENT: 2-stage admission, dense handles, direct/FLOW disclosures, cooldown & poll precedence" ok)))
+    ok))
+
+;; Group 4 (PICKER): Full Section 7.4 flow + Opus H1 privacy regression (cancelled post-selection returns obj_id=0!),
+;; Opus M2 atomic lock-cancels-ticket, Opus M3 re-arm after selection, Opus M5 ticket reclaim & bound owner handle.
+(def- test-picker-end-to-end () -> bool !io
+  (let* ((lg0 (res/ok-val (con/os-consent-ledger-new 7 1)))
+         (sa0-lk (res/ok-val (con/os-consent-latch-lock-frame (con/uiconsentledger-scanout lg0) 1 1)))
+         (sa1 (res/ok-val (con/os-consent-commit-unlock-handoff sa0-lk 1)))
+         (sa2 (res/ok-val (con/os-consent-latch-neutral-frame sa1 1 (con/scanoutauthority-scanout-gen sa1))))
+         (lg1 (con/os-consent-on-unlock-flush lg0 sa2 1000))
+         (ad (res/ok-val (con/os-consent-admit-app lg1 6 1 3 0 t 10 1 (con/CONSENT-PHOTO-PICK) 3 3 t 16 1 0 0
+                                                   1 1 t t t t t t 1000 120000 6)))
+         (lg2a (con/uiadmitout-ledger ad)) (rh (con/uiadmitout-req-handle ad)) (oh (con/uiadmitout-owner-handle ad))
+         (lbl1 (cat "beach" (byte1 1) ".png")) (lbl2 (cat "beach" (byte1 2) ".png"))
+         ;; Unbound owner handle (before bind-owner-handle) refused ERR_PERM (Codex #13)!
+         (r-unb (con/os-consent-picker-export-tile lg2a oh 3 1 1 0 27 0 50 1 1 7 "cid7" 1 32 1 27 0 6 lbl1 1 t 1100000))
+         (lg2 (res/ok-val (con/os-consent-bind-owner-handle lg2a oh 3 1)))
+         ;; Wrong owner gen (2 != 1) refused ERR_PERM; owner lacking sink 16 refused ERR_RIGHTS.
+         (r-for (con/os-consent-picker-export-tile lg2 oh 3 2 1 0 27 0 50 1 1 7 "cid7" 1 32 1 27 0 6 lbl1 1 t 1100000))
+         (r-a14 (con/os-consent-picker-export-tile lg2 oh 3 1 1 0 11 0 50 1 1 7 "cid7" 1 32 1 27 0 6 lbl1 1 t 1100000))
+         (lg3 (res/ok-val (con/os-consent-picker-export-tile lg2 oh 3 1 1 0 27 0 50 1 1 7 "cid7" 1 32 1 27 0 6 lbl1 1 t 1100000)))
+         (lg4 (res/ok-val (con/os-consent-picker-export-tile lg3 oh 3 1 1 0 27 1 50 1 1 8 "cid8" 1 32 1 1 0 6 "secret.png" 1 t 1100000)))
+         (lg5 (res/ok-val (con/os-consent-present lg4 1200000 1 1 1 1 "ov1" t)))
+         (r-sel-ph (con/os-consent-picker-select-tile lg5 1 1700000 400000 "AlienPic" "disc"))
+         (r-sel-early (con/os-consent-picker-select-tile lg5 0 1499999 400000 "AlienPic" "disc"))
+         (lg6 (res/ok-val (con/os-consent-picker-select-tile lg5 0 1600000 400000 "AlienPic" "disc")))
+         ;; Opus H1 / Codex #12 REGRESSION: Cancel AFTER selecting photo 7 -> poll MUST return obj_id=0, space_id=0!
+         (lg-canc-sel (con/os-consent-cancel lg6 1650 3000))
+         (pol-canc (res/ok-val (con/os-consent-poll lg-canc-sel 6 1 rh 1660)))
+         ;; Opus M3 REGRESSION: Immediate CONFIRM on lg6 without fresh PRESENT fails (ARM-REARM-PENDING)!
+         (q0 (inp/os-input-quiet-new)) (e0 (inp/os-input-entry-new 0 1 1))
+         (kev (inp/make-uievent (inp/EV-KEY-DOWN) 2200000 0 0 0 0 13 0 ""))
+         (r-no-rearm (con/os-consent-confirm lg6 400000 1 2 t t kev 5 5000 q0 e0 nil t 1 2 "ov2" (vec) t 2200))
+         ;; Fresh PRESENT arms overlay with content-digest "ov2" -> CONFIRM succeeds!
+         (lg7 (res/ok-val (con/os-consent-present lg6 1700000 2 2 1 2 "ov2" t)))
+         (lg8 (res/ok-val (con/os-consent-confirm lg7 400000 1 2 t t kev 5 5000 q0 e0 nil t 1 2 "ov2" (vec) t 2200)))
+         (comp (res/ok-val (con/os-consent-complete lg8 oh 3 1 (con/DECISION-ALLOW) t 1 t 1 t 2300 3000 0)))
+         (lg9 (con/uicompleteout-ledger comp)) (tid (con/uicompleteout-ticket-id comp))
+         ;; Opus M2 REGRESSION: LOCKING while ARMED cancels ticket so it can never publish even after unlock!
+         (lg9-lk (con/os-consent-ledger-enter-locking lg9 2350))
+         (d-exact (con/os-consent-descriptor-digest 1 7 "cid7" 1 32 1 27 0 6 lbl1 1))
+         (r-tp-after-lk (con/os-consent-ticket-publish lg9-lk tid 77 50 1 d-exact 0 t 1 t 1 1 t 2400))
+         ;; Relabel / meta_rev mismatch fail ticket-publish; exact raw descriptor publishes!
+         (d-relabel (con/os-consent-descriptor-digest 1 7 "cid7" 1 32 1 27 0 6 lbl2 1))
+         (d-mrev (con/os-consent-descriptor-digest 1 7 "cid7" 1 32 1 27 0 6 lbl1 2))
+         (r-tp-rl (con/os-consent-ticket-publish lg9 tid 77 50 1 d-relabel 0 t 1 t 1 1 t 2400))
+         (r-tp-mr (con/os-consent-ticket-publish lg9 tid 77 50 1 d-mrev 0 t 1 t 1 1 t 2400))
+         (lg10 (res/ok-val (con/os-consent-ticket-publish lg9 tid 77 50 1 d-exact 0 t 1 t 1 1 t 2400)))
+         ;; Opus M-B / Neon #6 REGRESSION: reclaim-tickets NEVER deletes active MINTING ticket (resolve still GRANTED)!
+         (lg10-r (con/os-consent-reclaim-tickets lg10 90000))
+         (lg11 (con/os-consent-cancel lg10-r 2450 3000))
+         (pol (res/ok-val (con/os-consent-poll lg11 6 1 rh 2500)))
+         ;; Opus M-B REGRESSION: reap-expired cancels CONFIRMED record past confirm_ms + 5000!
+         (lg-ot (con/os-consent-reap-expired lg8 7201))
+         (lg12 (con/os-consent-reclaim-tickets lg11 70000))
+         (r-late (con/os-consent-complete lg11 oh 3 1 (con/DECISION-ALLOW) t 1 t 1 t 2600 3000 0))
+         (ok t)
+         (ok (chk (and (equal (rcode r-unb) "ERR_PERM") (equal (rcode r-for) "ERR_PERM")
+                       (equal (rcode r-a14) "ERR_RIGHTS") (equal (rcode r-sel-ph) "ERR_STATE")
+                       (equal (rcode r-sel-early) "ERR_STATE")
+                       (fx= (con/uioutcomeentry-outcome pol-canc) (con/OUTCOME-NOT-GRANTED))
+                       (fx= (con/uioutcomeentry-obj-id pol-canc) 0) (fx= (con/uioutcomeentry-space-id pol-canc) 0)
+                       (equal (rcode r-no-rearm) "ERR_STATE") (equal (rcode r-tp-after-lk) "ERR_STATE")
+                       (equal (con/os-consent-sanitize-label lbl1) "beach?.png")
+                       (equal (rcode r-tp-rl) "ERR_STATE") (equal (rcode r-tp-mr) "ERR_STATE")
+                       (fx= (con/uioutcomeentry-outcome pol) (con/OUTCOME-GRANTED))
+                       (fx= (con/uioutcomeentry-minted-slot pol) 77) (fx= (con/uioutcomeentry-obj-id pol) 7)
+                       (null (con/uiconsentledger-active lg-ot))
+                       (fx= (map-len (con/uiconsentledger-tickets lg12)) 0)
+                       (equal (rcode r-late) "ERR_STATE"))
+                  "PICKER: H1 zero-leak, M2 lock-ticket, M3 re-arm, M-B owner-timeout & active-ticket protection" ok)))
+    ok))
+
+;; Group 5 (MEDIA): 72-byte HAL AOSCP1 wire + changed-seqlock, lock/fence checks, committed lane-gap & scrub,
+;; duplicate-still rejection, atomic hwm-recv(1,0,27), 4096-frame speaker streaming & flush serialization.
+(def- test-media-camera-mic-speaker () -> bool !io
+  (let* ((mb0 (res/ok-val (med/os-media-broker-new 7 1 (med/LED-SOFTWARE) t t 10 20 t 30 t)))
+         (op1 (res/ok-val (med/os-media-session-open mb0 (med/SENSOR-CAMERA) 6 1 11 10 1 1 27 300000 60000 2 1 1000)))
+         (mb1 (med/uimediasessionstep-broker op1)) (sid (med/uimediasessionstep-sess-id op1))
+         (p0 (get (med/uimediabroker-permits mb1) (med/SENSOR-CAMERA)))
+         ;; Codex #15 REGRESSION: exact 72-byte HAL B.4 AOSCP1 prefix ("AOCP" || u32(1) || u64(seq) || 7 x u64)!
+         (wire (med/os-media-permit-encode-aoscp1 p0))
+         (p-test (med/make-capturepermit 7 (med/SENSOR-CAMERA) sid 1 1 1 2000 1 t 1 1 4))
+         (rd-ok (med/os-media-permit-read-valid-p p-test 4 4 0 7 (med/SENSOR-CAMERA) sid 1 1 1 1500))
+         (rd-chg (med/os-media-permit-read-valid-p p-test 4 6 0 7 (med/SENSOR-CAMERA) sid 1 1 1 1500))
+         (rd-odd (med/os-media-permit-read-valid-p p-test 3 3 0 7 (med/SENSOR-CAMERA) sid 1 1 1 1500))
+         ;; Opus H4 REGRESSION: enable-and-renew blocked while locked or wrong fence_gen!
+         (en-lk (med/os-media-enable-and-renew mb1 sid t t 1 1 1 1 1000 1 1 t t t t nil t nil 1 1000 1050))
+         (en-ok (med/os-media-enable-and-renew mb1 sid t t 1 1 1 1 1000 1 1 t t t t nil nil nil 1 1000 1050))
+         (mb2 (med/uimediaopout-broker en-ok))
+         ;; Opus H5 REGRESSION: renewal after permit expiry (1250) commits PAUSE (revoking permit)!
+         (en-lap (med/os-media-enable-and-renew mb2 sid t t 1 1 1 2 1260 1 1 t t t t nil nil nil 1 1000 1260))
+         (mb3 (res/ok-val (med/os-media-place-preview mb2 sid 10 1 500)))
+         ;; POWER-ON blocked while locked; succeeds unlocked with LED readback=t.
+         (r-po-lk (med/os-media-power-on-request mb3 sid t t nil nil 1 1060))
+         (po (res/ok-val (med/os-media-power-on-request mb3 sid t nil nil nil 1 1060)))
+         (mb4 (med/uimediasessionstep-broker po)) (cid (med/uimediasessionstep-cmd-id po))
+         ;; Wrong producer incarnation (99 != 10) rejected; valid ON ack enables delivery.
+         (ack-badp (med/os-media-on-power-ack mb4 (med/SENSOR-CAMERA) 99 sid cid 1 1 (med/SENSOR-ON) 1 1070))
+         (ack-ok (med/os-media-on-power-ack mb4 (med/SENSOR-CAMERA) 10 sid cid 1 1 (med/SENSOR-ON) 1 1070))
+         (mb5 (med/uimediaopout-broker ack-ok))
+         ;; Codex #9 REGRESSION: exact duplicate retry (lane_seq=1) re-acks cleanly without gap;
+         ;; real gap (lane_seq=3) is sticky even when lane_seq=2 arrives later, until power-state resync clears it!
+         (ack-dup (med/os-media-on-power-ack mb5 (med/SENSOR-CAMERA) 10 sid cid 1 1 (med/SENSOR-ON) 1 1072))
+         (ack-gap (med/os-media-on-power-ack mb5 (med/SENSOR-CAMERA) 10 sid cid 1 1 (med/SENSOR-ON) 3 1075))
+         (mb-gap (med/uimediaopout-broker ack-gap))
+         (hw-gap (get (med/uimediabroker-sensors mb-gap) (med/SENSOR-CAMERA)))
+         (ack-sticky (med/os-media-on-power-ack mb-gap (med/SENSOR-CAMERA) 10 sid cid 1 1 (med/SENSOR-ON) 2 1076))
+         (r-rs-reg (med/os-media-on-power-state-resync mb-gap (med/SENSOR-CAMERA) 10 (med/sensorhwstate-resync-gen hw-gap) 0 0 1 (med/SENSOR-OFF) 1080))
+         (r-rs-ok (med/os-media-on-power-state-resync mb-gap (med/SENSOR-CAMERA) 10 (med/sensorhwstate-resync-gen hw-gap) 3 0 2 (med/SENSOR-OFF) 1080))
+         ;; Shutter + Neon #2 REGRESSION: duplicate still ingestion for same item_id MUST FAIL;
+         ;; Neon #5 REGRESSION: power-off-observed clears abandoned still-reservations!
+         (sh1 (res/ok-val (med/os-media-shutter-trigger mb5 sid t t)))
+         (mb6 (med/uimediasessionstep-broker sh1)) (item1 (med/uimediasessionstep-cmd-id sh1))
+         (pl-clr (res/ok-val (med/os-media-on-power-off-observed mb6 (med/SENSOR-CAMERA) sid 1 (med/POWER-LOST-EXPIRED) 1090)))
+         (resv-after-pl (med/mediasession-still-reservations (get (med/uimediabroker-sessions (med/uipowerlostnotice-broker pl-clr)) sid)))
+         (id1 (med/make-sampleidentity 7 1 1 sid 1 1 1 item1 1100 10))
+         (mb7 (res/ok-val (med/os-media-ingest-still mb6 id1 16 16 (make-rgba 16 16 10 20 30) 1100)))
+         (r-dup-st (med/os-media-ingest-still mb7 id1 16 16 (make-rgba 16 16 10 20 30) 1101))
+         ;; Opus H5 / Neon #3 REGRESSION: Root 14 failure (egress_epoch=2) SCRUBS head sample from queue!
+         (dom6 (acc/make-domainstate 6 "alien-pic" 1 nil 0 0 63 0))
+         (mb8 (med/os-media-mark-dma-frozen mb7 6 1))
+         (d-egmis (med/os-media-deliver mb8 sid dom6 t t 3 1 1 2 t 1 1000 t t t nil nil t 1000 1120))
+         (q-after-scrub (get (med/uimediabroker-queues (med/uimediadeliverout-broker d-egmis)) sid))
+         ;; Valid delivery merges provenance to (hwm=1, fhwm=0, sinks=27).
+         (d-ok (med/os-media-deliver mb8 sid dom6 t t 3 1 1 1 t 1 1000 t t t nil nil t 1000 1120))
+         (dom6-a (med/uimediadeliverout-dom-state d-ok))
+         ;; Codex #23 REGRESSION: 2000-frame speaker block streams across 3 x 960-frame periods without truncation,
+         ;; and flush-in-progress blocks mix-period!
+         (spk1 (res/ok-val (med/os-media-speaker-enqueue mb0 3 (make-pcm-block 1 2000 777) t nil nil nil 1000)))
+         (mx1 (res/ok-val (med/os-media-speaker-mix-period spk1 1 30 t nil nil nil)))
+         (spk2 (res/ok-val (med/os-media-speaker-period-retired (med/uispeakermixout-broker mx1) 30 (med/uispeakermixout-period-id mx1))))
+         (mx2 (res/ok-val (med/os-media-speaker-mix-period spk2 1 30 t nil nil nil)))
+         (spk3 (res/ok-val (med/os-media-speaker-period-retired (med/uispeakermixout-broker mx2) 30 (med/uispeakermixout-period-id mx2))))
+         (mx3 (res/ok-val (med/os-media-speaker-mix-period spk3 1 30 t nil nil nil)))
+         (fl (med/os-media-speaker-flush-begin spk3))
+         (r-mix-fl (med/os-media-speaker-mix-period (med/uimediasessionstep-broker fl)
+                                                    (med/uispeakerstate-gen (med/uimediabroker-speaker (med/uimediasessionstep-broker fl)))
+                                                    30 t nil nil nil))
+         (spk-to (med/os-media-speaker-flush-timeout (med/uimediasessionstep-broker fl)))
+         ;; Monotonic speaker quarantine: a later FLUSHED ack must never clear quarantine.
+         (fl-q (med/os-media-speaker-flush-begin spk-to))
+         (mb-fq (med/uimediasessionstep-broker fl-q))
+         (spk-q-ack (res/ok-val (med/os-media-speaker-flush-ack mb-fq 30
+                                  (med/uispeakerstate-flush-gen (med/uimediabroker-speaker mb-fq))
+                                  (med/uimediasessionstep-cmd-id fl-q) (med/SPEAKER-FLUSH-FLUSHED))))
+         (r-enq-q (med/os-media-speaker-enqueue spk-q-ack 3 (make-pcm-block 1 960 111) t nil nil nil 2000))
+         (ok t)
+         (ok (chk (and (fx= (len wire) 72) (s/starts-with wire "AOCP") (fx= (byte wire 4) 1)
+                       rd-ok (not rd-chg) (not rd-odd)
+                       (not (med/uimediaopout-ok en-lk)) (med/uimediaopout-ok en-ok)
+                       (not (med/uimediaopout-ok en-lap))
+                       (fx= (med/capturepermit-expires-ms (get (med/uimediabroker-permits (med/uimediaopout-broker en-lap)) (med/SENSOR-CAMERA))) 0)
+                       (equal (rcode r-po-lk) "ERR_STATE") (not (med/uimediaopout-ok ack-badp)) (med/uimediaopout-ok ack-ok)
+                       (med/uimediaopout-ok ack-dup) (not (med/uimediaopout-ok ack-gap)) (med/sensorhwstate-lane-gap hw-gap)
+                       (not (med/uimediaopout-ok ack-sticky)) (equal (rcode r-rs-reg) "ERR_STALE") (res/ok-p r-rs-ok)
+                       (fx= (vec-len resv-after-pl) 0) (equal (rcode r-dup-st) "ERR_RIGHTS")
+                       (not (med/uimediadeliverout-delivered d-egmis)) (null q-after-scrub)
+                       (med/uimediadeliverout-delivered d-ok)
+                       (fx= (acc/domainstate-hwm-cls dom6-a) 1) (fx= (acc/domainstate-sinks-ceil dom6-a) 27)
+                       (fx= (pcm/pcm-sample (med/uispeakermixout-pcm mx3) 79 0) 777)
+                       (fx= (pcm/pcm-sample (med/uispeakermixout-pcm mx3) 80 0) 0)
+                       (equal (rcode r-mix-fl) "ERR_STATE")
+                       (med/uispeakerstate-quarantined (med/uimediabroker-speaker spk-to))
+                       (med/uispeakerstate-quarantined (med/uimediabroker-speaker spk-q-ack))
+                       (equal (rcode r-enq-q) "ERR_STATE"))
+                  "MEDIA: 72B AOSCP1, seqlock, H4 lock/fence, H5 lane-gap/lapse/scrub, Neon #2 dup-still, 2000f speaker" ok)))
+    ok))
+
+;; Group 6 (SYS/LOCK): TAKEOVER-NONE does not complete LOCKING, UNLOCKING-DISPLAY preserves handoff across election,
+;; republish-takeover enables recovery after lock during quarantine, Root 18 consumer-dom & request-id checks.
+(def- test-sys-lock-quarantine-receipts () -> bool !io
+  (let* ((sa0-lk (res/ok-val (con/os-consent-latch-lock-frame (con/os-consent-scanout-new) 1 1)))
+         (sa-uh (res/ok-val (con/os-consent-commit-unlock-handoff sa0-lk 55)))
+         ;; Opus M8 REGRESSION: elect-quarantine during UNLOCKING-DISPLAY preserves handoff_token=55!
+         (sa-qe (res/ok-val (con/os-consent-elect-quarantine sa-uh 99)))
+         (sa-q2 (res/ok-val (con/os-consent-finish-quarantine sa-qe 99 1 (con/TAKEOVER-LATCH) 1 2 3 4 10)))
+         (sa-rec (res/ok-val (con/os-consent-begin-recovery sa-q2 700 5000)))
+         ;; Recovery with handoff=0 rejected; handoff=55 completes UNLOCKING-DISPLAY -> UNLOCKED!
+         (r-h0 (con/os-consent-complete-recovery sa-rec 700 0 (con/scanoutauthority-scanout-gen sa-rec) 5500))
+         (sa-u1 (res/ok-val (con/os-consent-complete-recovery sa-rec 700 55 (con/scanoutauthority-scanout-gen sa-rec) 5500)))
+         ;; Codex #4 & #10 REGRESSION: lock frame latched before election is CLEARED on elect-quarantine;
+         ;; TAKEOVER-NONE cannot satisfy LOCKING; republish-takeover requires exact expected-scanout-gen!
+         (sa-lkq (con/os-consent-enter-locking sa-u1))
+         (sa-lk-pre (res/ok-val (con/os-consent-latch-lock-frame sa-lkq (con/scanoutauthority-fence-gen sa-lkq) (con/scanoutauthority-scanout-gen sa-lkq))))
+         (sa-lqe (res/ok-val (con/os-consent-elect-quarantine sa-lk-pre 101)))
+         (sa-lqf (res/ok-val (con/os-consent-finish-quarantine sa-lqe 101 0 (con/TAKEOVER-NONE) 0 0 0 0 0)))
+         (sa-lkb (res/ok-val (con/os-consent-ack-keystore-barrier sa-lqf (con/scanoutauthority-fence-gen sa-lqf))))
+         (r-rep-sg (con/os-consent-republish-takeover sa-lkb 101 999 1 (con/TAKEOVER-LATCH) 1 2 3 4 12))
+         (sa-rep (res/ok-val (con/os-consent-republish-takeover sa-lkb 101 (con/scanoutauthority-scanout-gen sa-lkb) 1 (con/TAKEOVER-LATCH) 1 2 3 4 12)))
+         ;; System confirmation Root 18: binds consumer-dom, presented-content-digest & expected-request-id!
+         (lg0 (res/ok-val (con/os-consent-ledger-new 7 1)))
+         (lg1 (con/os-consent-on-unlock-flush lg0 sa-u1 1000))
+         (ad (res/ok-val (con/os-consent-admit-sys lg1 (con/CONSENT-SYSTEM-ACTION) 14 77 "sha-hid-42"
+                                                   (con/SYSTGT-HID) 42 1 0 "" 14 1 1 t 1000 120000)))
+         (lg2 (res/ok-val (con/os-consent-present (con/uiadmitout-ledger ad) 1000000 1 1 1 1 "ov-hid" t)))
+         (q0 (inp/os-input-quiet-new)) (e0 (inp/os-input-entry-new 0 1 1))
+         (kev (inp/make-uievent (inp/EV-KEY-DOWN) 1500000 0 0 0 0 13 0 ""))
+         ;; Mismatched confirm content digest rejected!
+         (r-bad-cd (con/os-consent-confirm lg2 400000 1 1 t t kev 5 5000 q0 e0 t t 1 2 "wrong-cd" (vec) t 1500))
+         (lg3 (res/ok-val (con/os-consent-confirm lg2 400000 1 1 t t kev 5 5000 q0 e0 t t 1 2 "ov-hid" (vec) t 1500)))
+         ;; Wrong consumer-dom (2 != 14) closes without receipt (Opus M9 / Neon #9)!
+         (dec-bad (res/ok-val (con/os-consent-decide lg3 t "sha-hid-42" t 2 1 t 1600)))
+         (dec-ok (res/ok-val (con/os-consent-decide lg3 t "sha-hid-42" t 14 1 t 1600)))
+         (rcpt (con/uidecideout-receipt dec-ok)) (rid (if (null rcpt) 0 (con/uireceipt-receipt-id rcpt)))
+         (lg4 (con/uidecideout-ledger dec-ok))
+         ;; Wrong expected-request-id (78 != 77) rejected at burn (Codex #14)!
+         (r-bad-rid (con/os-consent-receipt-burn lg4 rid 78 14 1 "sha-hid-42" (con/SYSTGT-HID) 42 1 0 "" 1700))
+         (lg5 (res/ok-val (con/os-consent-receipt-burn lg4 rid 77 14 1 "sha-hid-42" (con/SYSTGT-HID) 42 1 0 "" 1700)))
+         (r-burn2 (con/os-consent-receipt-burn lg5 rid 77 14 1 "sha-hid-42" (con/SYSTGT-HID) 42 1 0 "" 1701))
+         (ok t)
+         (ok (chk (and (equal (rcode r-h0) "ERR_STALE")
+                       (fx= (con/scanoutauthority-lock-state sa-u1) (inp/SESSION-UNLOCKED))
+                       (fx= (con/scanoutauthority-lock-state sa-lkb) (inp/SESSION-LOCKING))
+                       (equal (rcode r-rep-sg) "ERR_STALE")
+                       (fx= (con/scanoutauthority-lock-state sa-rep) (inp/SESSION-LOCKED))
+                       (res/ok-p (con/os-consent-begin-recovery sa-rep 701 6000))
+                       (equal (rcode r-bad-cd) "ERR_STALE") (null (con/uidecideout-receipt dec-bad))
+                       (not (null rcpt)) (equal (rcode r-bad-rid) "ERR_STALE")
+                       (equal (rcode r-burn2) "ERR_ONESHOT"))
+                  "SYS/LOCK: M8 handoff/republish, Codex #4 TAKEOVER-NONE, M9 consumer-dom & request-id burn" ok)))
+    ok))
+
+;; Group 7 (DISP fences, zero-stub driver & v1 service ABI): Real ui_surface_create/commit/destroy via OsDriver,
+;; non-resetting pub-version, committed custody scrub, supervised tab Root 17, host SAK & visibility,
+;; scheduling-gap prelude on clean fail, and ui_result_read preserving consent-poll fence!
+(def- test-disp-fences-seqlock-service () -> bool !io
+  (let* ((st0 (unlocked-kst nil 1000))
+         (drv (svc/os-ui-driver))
+         (p5 (y/make-principal 7 "alien-browser" 1))
+         (p6 (y/make-principal 7 "alien-pic" 1))
+         (phost (y/make-principal 7 "host" 1))
+         ;; Real ui_surface_create through OsDriver mints real SURFACE & INPUT caps and SurfacePublication!
+         (r-cr (uis/svc-ui-surface-create drv st0 p5 1 (ui/KIND-WINDOW) 400 300 0))
+         (st1 (vec-ref r-cr 0)) (sh5 (get (vec-ref r-cr 2) "surface_handle")) (ih5 (get (vec-ref r-cr 2) "input_handle"))
+         ;; Real ui_configure_ack + compact ui_commit through OsDriver!
+         (r-ack (uis/svc-ui-configure-ack drv st1 p5 sh5 1))
+         (st2 (vec-ref r-ack 0))
+         (r-cm (uis/svc-ui-commit drv st2 p5 sh5 1 (uis/UI-FMT-COMPACT) "{\"v\":1,\"seq\":1,\"w\":400,\"h\":300,\"bg\":0,\"mh\":0,\"c\":[]}"))
+         (st3 (vec-ref r-cm 0))
+         ;; Real ui_input_recv requires valid INPUT cap (foreign handle 999 fails ERR_PERM) and returns events list!
+         (r-ir-bad (uis/svc-ui-input-recv drv st3 p5 999 0 4))
+         (r-ir-ok (uis/svc-ui-input-recv drv st3 p5 ih5 0 4))
+         ;; Non-resetting pub-version & pixel size check (Codex #11): 3-byte pixel payload rejected ERR_SIZE!
+         (sid5 (caps/uicaprecord-target-id (res/ok-val (caps/os-ui-caps-resolve (svc/uikernelstate-caps st3) 5 1 sh5))))
+         (pub5 (get (svc/uikernelstate-pubs st3) sid5))
+         (r-tiny-px (svc/os-ui-svc-pub-commit st3 sid5 1 (svc/surfacepublication-pub-version pub5) 2 1 2 400 300 1600 "px1" (vec) 5 1 0))
+         (st-dst (svc/os-ui-svc-pub-destroy st3 sid5))
+         (st-re (svc/os-ui-svc-pub-init st-dst sid5 2 1))
+         (pv-re (svc/surfacepublication-pub-version (get (svc/uikernelstate-pubs st-re) sid5)))
+         ;; Neon #7 / Opus M4 REGRESSION: failed custody scrubs reservation immediately, freeing surface credit!
+         (rv1 (res/ok-val (svc/os-ui-svc-buf-reserve st3 5 1 sh5 (svc/RESV-FRAME) 2 16)))
+         (st-r1 (car rv1)) (robj (cdr rv1))
+         (cust-bad (svc/os-ui-svc-buf-accept-custody st-r1 5 1 (svc/uireservation-handle robj) (svc/uireservation-move-id robj) "short"))
+         (rv-after-scrub (svc/os-ui-svc-buf-reserve (svc/uicustodyout-state cust-bad) 5 1 sh5 (svc/RESV-FRAME) 2 16))
+         ;; Neon #10 / Codex #10 REGRESSION: derive-prepare refuses non-tab/unsupervised target; accepts supervised untrusted tab!
+         (st-tab (svc/os-ui-svc-set-domain st3 (acc/make-domainstate 64 "tab-0" 1 t 0 0 63 0) 1))
+         (r-unsup (svc/os-ui-svc-derive-prepare st-tab 5 1 6 1 sh5 sid5 (vec 0 0 100 100) 1 0 0 nil 2 2 2))
+         (pr-tab (res/ok-val (svc/os-ui-svc-derive-prepare st-tab 5 1 64 1 sh5 sid5 (vec 0 0 100 100) 1 0 0 t 2 2 2)))
+         (st-tp (car pr-tab)) (pid (cdr pr-tab))
+         ;; Respawning tab to gen=2 blocks stale derivation commit!
+         (st-tp-g2 (svc/os-ui-svc-set-domain st-tp (acc/make-domainstate 64 "tab-0" 2 t 0 0 63 0) 1))
+         (r-d-gen (svc/os-ui-svc-derive-commit st-tp-g2 pid 2 2 2 0))
+         ;; Host pre-filter: unknown present variant -> ERR_ARG; ui_host_sak enters LOCKING + emits vec effects + bumps focus!
+         (h-badv (y/os-trap drv st3 phost "ui_host_present" (vec "bogus" 42)))
+         (h-vis (y/os-trap drv st3 phost "ui_host_visibility" (vec nil)))
+         (h-sak (y/os-trap drv st3 phost "ui_host_sak" (vec 1 1)))
+         (dr-sak (y/os-drain drv (vec-ref h-sak 0)))
+         ;; Opus H-A / Neon #3 / Codex #1 REGRESSION:
+         ;; (a) 4 healthy ticks 300ms apart across >1000ms total NEVER trigger a gap!
+         (t-ok1 (car (svc/os-ui-svc-check-watchdog-gap st3 1300 1300 1000)))
+         (t-ok2 (car (svc/os-ui-svc-check-watchdog-gap t-ok1 1600 1600 1000)))
+         (t-ok3 (car (svc/os-ui-svc-check-watchdog-gap t-ok2 1900 1900 1000)))
+         (gp-ok4 (svc/os-ui-svc-check-watchdog-gap t-ok3 2200 2200 1000))
+         ;; (b) Wall-only jump (monotonic paused at 2200, wall jumps to 4000) MUST trigger a gap!
+         (st-wjump (svc/os-ui-svc-set-time (car gp-ok4) 2200 4000))
+         ;; (c) First os-trap after wall-jump failing ERR_PRINCIPAL MUST NOT roll back the gap (Codex #1)!
+         (tr-gap-fail (y/os-trap drv st-wjump (y/make-principal 99 "alien-pic" 1) "clock_now" (vec)))
+         ;; os_ui_service v1 ABI: principal<->endpoint mismatch -> ERR_PRINCIPAL, ui_result_read preserves fence!
+         (lg0 (svc/uikernelstate-ledger st3))
+         (ad (res/ok-val (con/os-consent-admit-app lg0 6 1 3 0 t 10 1 (con/CONSENT-PHOTO-PICK) 3 3 t 16 1 0 0
+                                                   1 1 t t t t t t 1000 120000 6)))
+         (lg-closed (con/os-consent-cancel (con/uiadmitout-ledger ad) 1050 3000))
+         (st-cp (svc/make-uikernelstate
+                  (svc/uikernelstate-boot-id st3) 1 1100 1100 1100 1100 t (svc/uikernelstate-pres-facts st3)
+                  (svc/uikernelstate-rows st3) (svc/uikernelstate-domains st3) (svc/uikernelstate-egress-epochs st3)
+                  (svc/uikernelstate-caps st3) (svc/uikernelstate-display st3) (svc/uikernelstate-ring st3)
+                  (svc/uikernelstate-wm st3) (svc/uikernelstate-shell st3) lg-closed (svc/uikernelstate-media st3)
+                  (svc/uikernelstate-focus st3) (svc/uikernelstate-queues st3) (svc/uikernelstate-gestures st3)
+                  (svc/uikernelstate-pub-slots st3) (svc/uikernelstate-pubs st3) (svc/uikernelstate-pub-ver-seq st3)
+                  (svc/uikernelstate-reservations st3) (svc/uikernelstate-next-ep-resv st3) (svc/uikernelstate-outbound st3)
+                  (svc/uikernelstate-preps st3) (svc/uikernelstate-tile-jobs st3) (svc/uikernelstate-tile-resident st3)
+                  (svc/uikernelstate-inspector-grants st3) (svc/uikernelstate-next-id st3)
+                  (svc/uikernelstate-dom-names st3) (svc/uikernelstate-op-gens st3) (svc/uikernelstate-ref-state st3)
+                  (svc/uikernelstate-effects st3) 42 nil nil nil nil t (map)))
+         (sv0 (res/ok-val (uisvc/os-ui-service-k-boot (uisvc/os-ui-service-new) st-cp)))
+         (sv1 (res/ok-val (uisvc/os-ui-service-bind-endpoint sv0 "ep-pic" 1 6 1 8)))
+         (ex-badp (uisvc/os-ui-service-k-exec sv1 (uisvc/make-uienvelope "ep-pic" 1 p5 1 "{\"op\":\"clock_now\",\"args\":[]}" 0 nil)))
+         (ex-cp (uisvc/os-ui-service-k-exec sv1 (uisvc/make-uienvelope "ep-pic" 1 p6 1 "{\"op\":\"ui_consent_poll\",\"args\":[1]}" 0 t)))
+         (ex-rr (uisvc/os-ui-service-k-exec (uisvc/uiexecout-svc ex-cp)
+                                            (uisvc/make-uienvelope "ep-pic" 1 p6 2 "{\"op\":\"ui_result_read\",\"args\":[1]}" 0 nil)))
+         (st-cp-lk (svc/make-uikernelstate
+                     (svc/uikernelstate-boot-id st-cp) 1 1100 1100 1100 1100 t (svc/uikernelstate-pres-facts st-cp)
+                     (svc/uikernelstate-rows st-cp) (svc/uikernelstate-domains st-cp) (svc/uikernelstate-egress-epochs st-cp)
+                     (svc/uikernelstate-caps st-cp) (svc/uikernelstate-display st-cp) (svc/uikernelstate-ring st-cp)
+                     (svc/uikernelstate-wm st-cp) (svc/uikernelstate-shell st-cp) (con/os-consent-ledger-enter-locking lg-closed 1100)
+                     (svc/uikernelstate-media st-cp) (svc/uikernelstate-focus st-cp) (svc/uikernelstate-queues st-cp)
+                     (svc/uikernelstate-gestures st-cp) (svc/uikernelstate-pub-slots st-cp) (svc/uikernelstate-pubs st-cp)
+                     (svc/uikernelstate-pub-ver-seq st-cp) (svc/uikernelstate-reservations st-cp)
+                     (svc/uikernelstate-next-ep-resv st-cp) (svc/uikernelstate-outbound st-cp)
+                     (svc/uikernelstate-preps st-cp) (svc/uikernelstate-tile-jobs st-cp)
+                     (svc/uikernelstate-tile-resident st-cp) (svc/uikernelstate-inspector-grants st-cp)
+                     (svc/uikernelstate-next-id st-cp) (svc/uikernelstate-dom-names st-cp)
+                     (svc/uikernelstate-op-gens st-cp) (svc/uikernelstate-ref-state st-cp)
+                     (svc/uikernelstate-effects st-cp) 42 nil nil nil nil t (map)))
+         (sv-lk (uisvc/os-ui-service-update-kst (uisvc/uiexecout-svc ex-rr) st-cp-lk))
+         (kr-rr-lk (uisvc/os-ui-service-k-read sv-lk "ep-pic" 1 p6 2))
+         ;; Opus H-B / Neon #2 REGRESSION: ui_media_recv via OsDriver rejects missing indicator & accepts live indicator!
+         (r-cr6 (uis/svc-ui-surface-create drv st3 p6 1 (ui/KIND-WINDOW) 400 300 0))
+         (st-w6 (vec-ref r-cr6 0)) (sh6 (get (vec-ref r-cr6 2) "surface_handle"))
+         (sid6 (caps/uicaprecord-target-id (res/ok-val (caps/os-ui-caps-resolve (svc/uikernelstate-caps st-w6) 6 1 sh6))))
+         (op-m (res/ok-val (med/os-media-session-open (svc/uikernelstate-media st-w6) (med/SENSOR-CAMERA) 6 1 99 sid6 1 1 27 300000 60000 1 1 1000)))
+         (msid (med/uimediasessionstep-sess-id op-m))
+         (mb-m1 (med/uimediaopout-broker (med/os-media-enable-and-renew (med/uimediasessionstep-broker op-m) msid t t 1 1 1 5 1000 1 1 t t t t nil nil nil 1 1000 1050)))
+         (mb-m2 (res/ok-val (med/os-media-place-preview mb-m1 msid sid6 1 500)))
+         (po-m (res/ok-val (med/os-media-power-on-request mb-m2 msid t nil nil nil 1 1060)))
+         (mb-m3 (med/uimediaopout-broker (med/os-media-on-power-ack (med/uimediasessionstep-broker po-m) (med/SENSOR-CAMERA) 1 msid (med/uimediasessionstep-cmd-id po-m) 1 1 (med/SENSOR-ON) 1 1070)))
+         (sh-m (res/ok-val (med/os-media-shutter-trigger mb-m3 msid t t)))
+         (mb-m4 (med/os-media-mark-dma-frozen (res/ok-val (med/os-media-ingest-still (med/uimediasessionstep-broker sh-m) (med/make-sampleidentity 7 1 1 msid 1 1 1 (med/uimediasessionstep-cmd-id sh-m) 1080 1) 8 8 (make-rgba 8 8 1 2 3) 1080)) 6 1))
+         (cm6 (res/ok-val (caps/os-ui-caps-mint (svc/uikernelstate-caps st-w6) (get (svc/uikernelstate-rows st-w6) 6) 1 (caps/make-uicaplive 7 1 1080 0) (ui/CAP-CAMERA) msid 1 3 27 300000)))
+         (st-m-noind (svc/make-uikernelstate
+                       7 1 1080 1080 1080 1080 t (svc/make-uipresfacts 5 1000 nil t)
+                       (svc/uikernelstate-rows st-w6) (svc/uikernelstate-domains st-w6) (svc/uikernelstate-egress-epochs st-w6)
+                       (caps/uicapminted-table cm6) (svc/uikernelstate-display st-w6) (svc/uikernelstate-ring st-w6)
+                       (svc/uikernelstate-wm st-w6) (svc/uikernelstate-shell st-w6) (svc/uikernelstate-ledger st-w6)
+                       mb-m4 (svc/uikernelstate-focus st-w6) (svc/uikernelstate-queues st-w6) (svc/uikernelstate-gestures st-w6)
+                       (svc/uikernelstate-pub-slots st-w6) (svc/uikernelstate-pubs st-w6) (svc/uikernelstate-pub-ver-seq st-w6)
+                       (svc/uikernelstate-reservations st-w6) (svc/uikernelstate-next-ep-resv st-w6) (svc/uikernelstate-outbound st-w6)
+                       (svc/uikernelstate-preps st-w6) (svc/uikernelstate-tile-jobs st-w6) (svc/uikernelstate-tile-resident st-w6)
+                       (svc/uikernelstate-inspector-grants st-w6) (svc/uikernelstate-next-id st-w6)
+                       (svc/uikernelstate-dom-names st-w6) (svc/uikernelstate-op-gens st-w6) (svc/uikernelstate-ref-state st-w6)
+                       (svc/uikernelstate-effects st-w6) 42 nil nil nil nil t (map)))
+         (mr-noind (uis/svc-ui-media-recv drv st-m-noind p6 (caps/uicapminted-handle cm6)))
+         (st-m-ind (svc/os-ui-svc-record-presentation st-m-noind 5 1000 (list (med/SENSOR-CAMERA)) t))
+         (mr-ok (uis/svc-ui-media-recv drv st-m-ind p6 (caps/uicapminted-handle cm6)))
+         (ok t)
+         (ok (chk (and (vec-ref r-cr 1) (fx> sh5 0) (fx> ih5 0) (vec-ref r-ack 1) (vec-ref r-cm 1)
+                       (equal (get (vec-ref r-ir-bad 2) "code") "ERR_PERM") (has (vec-ref r-ir-ok 2) "events")
+                       (equal (rcode r-tiny-px) "ERR_SIZE") (fx> pv-re 2)
+                       (not (svc/uicustodyout-ok cust-bad)) (res/ok-p rv-after-scrub)
+                       (equal (rcode r-unsup) "ERR_RIGHTS") (equal (rcode r-d-gen) "ERR_STALE")
+                       (equal (get (vec-ref h-badv 2) "code") "ERR_ARG")
+                       (not (svc/uikernelstate-page-visible (vec-ref h-vis 0)))
+                       (fx= (get (vec-ref h-sak 2) "lock_state") (inp/SESSION-LOCKING))
+                       (fx> (svc/kernelfocusrecord-focus-epoch (svc/uikernelstate-focus (vec-ref h-sak 0))) 1)
+                       (vecp (vec-ref dr-sak 1)) (fx>= (vec-len (vec-ref dr-sak 1)) 1)
+                       (not (cdr gp-ok4)) (vec-ref tr-gap-fail 1) (get (vec-ref tr-gap-fail 2) "gap_committed")
+                       (svc/uikernelstate-recompose-needed (vec-ref tr-gap-fail 0))
+                       (uisvc/uiexecout-clean-err ex-badp) (s/contains (uisvc/uiexecout-json ex-badp) "ERR_PRINCIPAL")
+                       (s/contains (uisvc/uiexecout-json ex-rr) "outcome")
+                       (res/ok-p kr-rr-lk) (s/contains (res/ok-val kr-rr-lk) "ERR_STATE")
+                       (equal (get (vec-ref mr-noind 2) "code") "ERR_RIGHTS")
+                       (vec-ref mr-ok 1) (get (vec-ref mr-ok 2) "delivered") (fx> (get (vec-ref mr-ok 2) "move_id") 0))
+                  "DISP/SVC: H-A watchdog/wall/os-trap gap, H-B live ui_media_recv, Codex #2 os-drain vec & fences" ok)))
+    ok))
+
+;; Group 8 (INSPECT & MOD): Inspector fetch via real root cap, redaction, raster render with grant notch,
+;; dom=11/17 permanent confinement, dom=17 ui_decode_reply & v1 forbidden ops.
+(def- test-inspector-and-mod-confinement () -> bool !io
+  (let* ((st0 (svc/os-ui-svc-register-grant (unlocked-kst nil 1000) 6 1 7 77 61000))
+         (drv (svc/os-ui-driver))
+         (p11 (y/make-principal 7 "sec-inspector" 1))
+         (p6 (y/make-principal 7 "alien-pic" 1))
+         (p17 (y/make-principal 7 "ui-decode" 1))
+         (fv (res/ok-val (insp/os-inspector-fetch-view drv st0 p11 1)))
+         (view (cdr fv))
+         (rgba (res/ok-val (insp/os-inspector-render-rgba view 320 200)))
+         (red-bad (insp/os-inspector-parse-grants (list (map "ref_id" 1 "cid" "leaked"))))
+         ;; Foreign root handle (99) rejected by real cap check in ui_inspect!
+         (r11-badroot (uis/svc-ui-inspect drv st0 p11 99 1 0))
+         (r11-cr (uis/svc-ui-surface-create drv st0 p11 1 0 400 300 0))
+         (r11-geo (uis/svc-ui-surface-geometry drv st0 p11 1 500 400))
+         (r11-med (uis/svc-ui-media-recv drv st0 p11 1))
+         (r6-ins (uis/svc-ui-inspect drv st0 p6 1 1 0))
+         (r6-sys (uis/svc-ui-sys-confirm-request drv st0 p6 8 1))
+         (r6-chk (y/os-trap drv st0 p6 "checkpoint" (vec)))
+         (r6-ipc (y/os-trap drv st0 p6 "ipc_send_move" (vec)))
+         ;; dom=17 accepts ONLY verified ui_decode_reply matching active job; empty reply rejected ERR_ARG!
+         (r17-emp (y/os-trap drv st0 p17 "ui_decode_reply" (vec)))
+         (r17-cr (uis/svc-ui-surface-create drv st0 p17 1 0 400 300 0))
+         (r6-rep (y/os-trap drv st0 p6 "ui_decode_reply" (vec 1 8 8 256)))
+         ;; os_init (dom=2) 2-arg ui_sys_confirm_request through os_ui_sys wrapper works (Codex #6)!
+         (p2 (y/make-principal 7 "init" 1))
+         (r2-sys (uis/svc-ui-sys-confirm-request drv st0 p2 8 99))
+         (ok t)
+         (ok (chk (and (uis/os-ui-driver-has-desktop-p drv) (fx= (y/osdriver-profile drv) 255)
+                       (fx>= (len (insp/inspview-domains view)) 7) (fx= (len (insp/inspview-grants view)) 1)
+                       (fx= (u8-vec-len rgba) (fx* (fx* 320 200) 4)) (equal (rcode red-bad) "ERR_CORRUPT")
+                       (equal (get (vec-ref r11-badroot 2) "code") "ERR_PERM")
+                       (equal (get (vec-ref r11-cr 2) "code") "ERR_RIGHTS")
+                       (equal (get (vec-ref r11-geo 2) "code") "ERR_RIGHTS")
+                       (equal (get (vec-ref r11-med 2) "code") "ERR_RIGHTS")
+                       (equal (get (vec-ref r6-ins 2) "code") "ERR_RIGHTS")
+                       (equal (get (vec-ref r6-sys 2) "code") "ERR_RIGHTS")
+                       (equal (get (vec-ref r6-chk 2) "code") "ERR_RIGHTS")
+                       (equal (get (vec-ref r6-ipc 2) "code") "ERR_RIGHTS")
+                       (equal (get (vec-ref r17-emp 2) "code") "ERR_ARG")
+                       (equal (get (vec-ref r17-cr 2) "code") "ERR_RIGHTS")
+                       (equal (get (vec-ref r6-rep 2) "code") "ERR_RIGHTS")
+                       (vec-ref r2-sys 1) (fx> (get (vec-ref r2-sys 2) "consent_id") 0))
+                  "INSPECT/MOD: real root cap check, redaction, dom=11/17 confinement, ui_decode_reply & init 2-arg sys" ok)))
+    ok))
+
+;; Extract imported module names from a source file's `(import <mod> ...)` lines.
+(def- extract-imports ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) acc
+    (let ((tline (s/trim (car lines))))
+      (if (s/starts-with tline "(import ")
+        (let* ((rest (sub tline 8 (len tline)))
+               (sp (string-find rest " " 0))
+               (cp (string-find rest ")" 0))
+               (end (cond ((and (fx>= sp 0) (or (fx< cp 0) (fx< sp cp))) sp) ((fx>= cp 0) cp) (t (len rest))))
+               (mname (sub rest 0 end)))
+          (extract-imports (cdr lines) (cons mname acc)))
+        (extract-imports (cdr lines) acc)))))
+
+;; Convert Alien module name (dots -> slashes) to lib/ file path.
+(def- mod-to-path ((m str)) -> str
+  (cat "lib/" (s/replace-all m "." "/") ".aln"))
+
+;; Recursively compute transitive import closure, optionally stopping at Section 2.1 validator-only modules.
+(def- closure-bfs ((work (list str)) (seen (map str bool)) (stop-at (list str))) -> (map str bool) (!io !fs-ro)
+  (if (null work) seen
+    (let ((m (car work)))
+      (if (has seen m) (closure-bfs (cdr work) seen stop-at)
+        (let* ((p (mod-to-path m))
+               (seen1 (put seen m t))
+               (skip (not (null (member m stop-at))))
+               (imps (if (and (not skip) (sh/file-p p)) (extract-imports (s/split-lines (read-file p)) nil) nil)))
+          (closure-bfs (append imps (cdr work)) seen1 stop-at))))))
+
+;; Group 9 (MOD): Transitive import-closure audit ensuring TCB never transitively reaches decoders
+;; or os_keystore_fixture, never reaches png/ttf outside Section 2.1 validator-only modules, and
+;; app-side os_inspector never reaches desktop TCB modules (Codex #26).
+(def- test-tcb-import-audit () -> bool (!io !fs-ro)
+  (let* ((tcb-roots '("os_ui_access" "os_ui_profiles" "os_ui_caps" "os_ui_font" "os_display"
+                      "os_display_paint" "os_input" "os_wm" "os_shell" "os_consent" "os_media"
+                      "os_ui_svc" "os_ui_service"))
+         (tcb-full (closure-bfs tcb-roots (map) nil))
+         (tcb-noval (closure-bfs tcb-roots (map) '("mvc.display" "browser.paint")))
+         (forb-all '("os_ui_decode" "browser.decode" "os_keystore_fixture" "jpeg" "gif" "webp_lossless" "bmp" "svg"))
+         (forb-noval '("os_ui_decode" "browser.decode" "os_keystore_fixture" "png" "jpeg" "gif" "webp_lossless" "bmp" "ttf" "svg"))
+         (tcb-clean (and (none-in-map forb-all tcb-full) (none-in-map forb-noval tcb-noval)))
+         (insp-cl (closure-bfs '("os_inspector") (map) nil))
+         (insp-clean (none-in-map '("os_ui_svc" "os_ui_service" "os_consent" "os_media" "os_display") insp-cl))
+         (ok t)
+         (ok (chk (and tcb-clean insp-clean)
+                  "MOD: transitive TCB closure decoder/keystore-free; os_inspector TCB-free" ok)))
+    ok))
+
+;; True iff none of ks is present in map m.
+(def- none-in-map ((ks (list str)) (m (map str bool))) -> bool
+  (cond ((null ks) t) ((has m (car ks)) nil) (t (none-in-map (cdr ks) m))))
+
+;; Entry point: runs all 9 osh-3 verification groups.
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (let* ((ok t)
+         (ok (and (test-keystore-fixture) ok))
+         (ok (and (test-ui-decode) ok))
+         (ok (and (test-consent-ledger) ok))
+         (ok (and (test-picker-end-to-end) ok))
+         (ok (and (test-media-camera-mic-speaker) ok))
+         (ok (and (test-sys-lock-quarantine-receipts) ok))
+         (ok (and (test-disp-fences-seqlock-service) ok))
+         (ok (and (test-inspector-and-mod-confinement) ok))
+         (ok (and (test-tcb-import-audit) ok)))
+    (if ok
+      (progn (print "[PASS] run_os_desktop_svc_test: all 9 CONSENT, PICKER, MEDIA, SYS, LOCK, DISP-fences, INSPECT and MOD groups OK")
+             0)
+      1)))

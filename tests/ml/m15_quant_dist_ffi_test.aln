@@ -1,0 +1,232 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m15_quant_dist_ffi_test.aln -- End-to-end C + Alien FFI tests for
+;;; ext/ml/rt_quant_matmul.h, ext/ml/rt_ffi_quant.h, ext/ml/rt_ffi_dist.h,
+;;; lib/ml/runtime_ffi.aln (rtf-quant-matmul), and lib/ml/cuda_dist_ffi.aln.
+;;;
+;;; Run from the repository root:
+;;;   ALIEN_BIN=build/alien build/alien-run --lib-dir lib tests/ml/m15_quant_dist_ffi_test.aln
+
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+;; Reports a failed check and aborts.
+(def- check! ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "m15_quant_dist_ffi_test: " label))))
+
+;; Prints each line of txt with prefix pfx.
+(def- relay-lines ((pfx str) (lines (list str))) -> bool !io
+  (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
+
+;; Relays non-empty output lines with prefix pfx.
+(def- relay ((pfx str) (txt str)) -> bool !io
+  (if (fx= (len txt) 0) t (relay-lines pfx (s/split-lines (s/rstrip-nl txt)))))
+
+;; Strict C11 warning and FP flags matching libalien_ml_rt.so builds.
+(def- c-flags () -> (list str)
+  (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
+
+;; Standard link libraries for libalien_ml_rt.so and C test binaries.
+(def- c-libs () -> (list str)
+  (list "-pthread" "-ldl" "-lm"))
+
+;; Prepends dir to LD_LIBRARY_PATH.
+(def- prepend-ld ((dir str)) -> str !exec
+  (let ((cur (sh/getenv "LD_LIBRARY_PATH")))
+    (if (and (stringp cur) (fx> (len cur) 0)) (cat dir ":" cur) dir)))
+
+;; Runs one command, prints [PASS]/[FAIL], relays output on failure or show-out.
+(def- run-step! ((label str) (argv (list str)) (env (list (pair str str))) (show-out bool)) -> bool (!io !exec)
+  (let* ((res (sh/exec-env env argv ""))
+         (ok (fx= (at res 0) 0)))
+    (print (cat (if ok "[PASS] " "[FAIL] ") label))
+    (if (or show-out (not ok))
+      (progn
+        (relay "  " (at res 1))
+        (relay "  [err] " (at res 2)))
+      nil)
+    ok))
+
+;; Builds libalien_ml_rt.so, mock_libcuda.so, mock_libnccl.so, and test_rt_quant_dist.
+(def- build-c-artifacts! ((cc str) (tmp str)) -> (pair bool (list str)) (!io !fs !exec !try)
+  (let* ((lib-dir (sh/path-join tmp "lib"))
+         (_mk (sh/exec-cmd (list "mkdir" "-p" lib-dir) ""))
+         (so-path (sh/path-join lib-dir "libalien_ml_rt.so"))
+         (mock-cu (sh/path-join tmp "mock_libcuda.so"))
+         (mock-nc (sh/path-join tmp "mock_libnccl.so"))
+         (test-bin (sh/path-join tmp "test_rt_quant_dist"))
+         (ok1 (run-step! "build libalien_ml_rt.so"
+                         (append (list cc "-O2")
+                                 (append (c-flags)
+                                         (append (list "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
+                                                       "ext/ml/alien_ml_rt_lib.c" "-o" so-path)
+                                                 (c-libs))))
+                         nil nil))
+         (ok2 (run-step! "build mock_libcuda.so"
+                         (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                               "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c" "-o" mock-cu "-ldl" "-lm")
+                         nil nil))
+         (ok3 (run-step! "build mock_libnccl.so"
+                         (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                               "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libnccl.c" "-o" mock-nc "-lm")
+                         nil nil))
+         (ok4 (run-step! "build test_rt_quant_dist"
+                         (append (list cc "-O2")
+                                 (append (c-flags)
+                                         (append (list "-Iext/ml" "ext/ml/test_rt_quant_dist.c"
+                                                       "-L" lib-dir "-lalien_ml_rt"
+                                                       (cat "-Wl,-rpath," lib-dir) "-o" test-bin)
+                                                 (c-libs))))
+                         nil nil)))
+    (cons (and ok1 ok2 ok3 ok4) (list lib-dir mock-cu mock-nc test-bin))))
+
+;; Alien source for the --link-exe driver testing rtf-quant-matmul and ml.cuda_dist_ffi.
+(def- alien-driver-source () -> str
+  (string-join
+    (list
+      "(import ml.runtime_ffi :as rtf)"
+      "(import ml.cuda_dist_ffi :as df)"
+      "(import ml.quant_ptq :as qp)"
+      "(import ml.dmp_shard :as dmp)"
+      "(def- must-ok ((lbl str) (r (pair sym any))) -> any"
+      "  (if (eq (car r) 'ok) (cdr r) (error (cat lbl \": \" (str (cdr r))))))"
+      "(def- must-err ((lbl str) (r (pair sym any))) -> bool"
+      "  (if (eq (car r) 'err) t (error (cat lbl \": expected err\"))))"
+      "(def- assert! ((lbl str) (ok bool)) -> bool"
+      "  (if ok t (error (cat \"assert failed: \" lbl))))"
+      "(def- i8-bytes-loop ((sb !strbuf) (u8s u8-vec) (i i64) (n i64)) -> !strbuf"
+      "  (if (fx>= i n) sb (i8-bytes-loop (strbuf-push-byte! sb (u8-vec-ref u8s i)) u8s (fx+ i 1) n)))"
+      "(def- i8-bytes ((qs i64-vec)) -> str"
+      "  (let* ((u8s (must-ok \"pack\" (qp/pack-i8-to-u8-vec qs))) (n (u8-vec-len u8s)))"
+      "    (strbuf-to-str (i8-bytes-loop (strbuf-new n) u8s 0 n))))"
+      "(def- fill-bytes-loop ((sb !strbuf) (i i64) (n i64)) -> !strbuf"
+      "  (if (fx>= i n) sb (fill-bytes-loop (strbuf-push-byte! sb (fxmod (fx+ (fx* i 13) 7) 251)) (fx+ i 1) n)))"
+      "(def- zero-bytes-loop ((sb !strbuf) (i i64) (n i64)) -> !strbuf"
+      "  (if (fx>= i n) sb (zero-bytes-loop (strbuf-push-byte! sb 0) (fx+ i 1) n)))"
+      "(def- mk-f64v-loop ((xs (list f64)) (i i64) (out !f64-vec)) -> !f64-vec"
+      "  (if (null xs) out (mk-f64v-loop (cdr xs) (fx+ i 1) (f64-vec-set out i (car xs)))))"
+      "(def- mk-f64v ((xs (list f64))) -> f64-vec"
+      "  (let (((out !f64-vec) (f64-vec-make (len xs) 0.0)))"
+      "    (mk-f64v-loop xs 0 out)))"
+      "(def- test-quant-ffi! () -> bool (!io !ffi)"
+      "  (let* ((sess (must-ok \"rtf-open\" (rtf/rtf-start \"cpu\" 2)))"
+      "         (w (mk-f64v (list 1.0 -0.5 0.25 0.75 -0.5 1.0 0.5 -0.25)))"
+      "         (a (mk-f64v (list 2.0 1.0 -1.0 0.5 -1.0 0.5 2.0 1.0)))"
+      "         (bias (mk-f64v (list 0.25 -0.5)))"
+      "         (qw (must-ok \"quant-w\" (qp/quantize-weight-absmax w 2 4)))"
+      "         (qa (must-ok \"quant-a\" (qp/quantize-act-dynamic a 2 4)))"
+      "         (ref-w8a16 (must-ok \"ref16\" (qp/matmul-w8a16-ref a qw bias 2)))"
+      "         (ref-w8a8 (must-ok \"ref8\" (qp/matmul-w8a8-ref qa qw bias)))"
+      "         (ha (must-ok \"up-a\" (rtf/rtf-upload-f32-from-f64 sess a)))"
+      "         (haq (must-ok \"up-aq\" (rtf/rtf-upload-bytes sess 'u8 8 (i8-bytes (qp/quantact-qdata qa)))))"
+      "         (has (must-ok \"up-as\" (rtf/rtf-upload-f32-from-f64 sess (qp/quantact-scales qa))))"
+      "         (hw (must-ok \"up-w\" (rtf/rtf-upload-bytes sess 'u8 8 (i8-bytes (qp/quantweightpc-qdata qw)))))"
+      "         (hws (must-ok \"up-ws\" (rtf/rtf-upload-f32-from-f64 sess (qp/quantweightpc-scales qw))))"
+      "         (hb (must-ok \"up-b\" (rtf/rtf-upload-f32-from-f64 sess bias)))"
+      "         (ho16 (must-ok \"qm-16\" (rtf/rtf-quant-matmul sess 'w8a16 ha hw hws 0 hb 2 2 4 'f32)))"
+      "         (ho8 (must-ok \"qm-8\" (rtf/rtf-quant-matmul sess 'w8a8 haq hw hws has hb 2 2 4 'f32)))"
+      "         (ho8d (must-ok \"qm-8d\" (rtf/rtf-quant-matmul sess 'w8a8_dyn ha hw hws 0 hb 2 2 4 'f32)))"
+      "         (o16 (must-ok \"dl-16\" (rtf/rtf-download-f32-as-f64 sess ho16)))"
+      "         (o8 (must-ok \"dl-8\" (rtf/rtf-download-f32-as-f64 sess ho8)))"
+      "         (o8d (must-ok \"dl-8d\" (rtf/rtf-download-f32-as-f64 sess ho8d)))"
+      "         (m16 (must-ok \"m16\" (qp/eval-quant-metrics ref-w8a16 o16)))"
+      "         (m8 (must-ok \"m8\" (qp/eval-quant-metrics ref-w8a8 o8)))"
+      "         (m8d (must-ok \"m8d\" (qp/eval-quant-metrics ref-w8a8 o8d))))"
+      "    (assert! \"w8a16 parity\" (f64< (qp/quantmetrics-max-abs-err m16) 1.0e-5))"
+      "    (assert! \"w8a8 parity\" (f64< (qp/quantmetrics-max-abs-err m8) 1.0e-5))"
+      "    (assert! \"w8a8_dyn parity\" (f64< (qp/quantmetrics-max-abs-err m8d) 1.0e-5))"
+      "    (must-err \"bad mode\" (rtf/rtf-quant-matmul sess 'bogus ha hw hws 0 0 2 2 4 'f32))"
+      "    (must-ok \"stop\" (rtf/rtf-stop sess))"
+      "    t))"
+      "(def- test-dist-ffi! () -> bool (!io !ffi)"
+      "  (let* ((ctx (must-ok \"df-open\" (df/dist-ffi-open \"cpu\" -1 2)))"
+      "         (tabs (vec (dmp/emb-table-spec \"t0\" 128 8 4 2.0 4 nil 4)))"
+      "         (cfg (dmp/dmp-plan-cfg-default 1 0 4))"
+      "         (plan (must-ok \"plan\" (dmp/plan-dmp-sharding tabs cfg)))"
+      "         (_ver (must-ok \"verify\" (dmp/verify-dmp-plan tabs cfg plan)))"
+      "         (sp-pair (must-ok \"splits\" (dmp/dmp-rank-fwd-splits plan 0)))"
+      "         (send-sp (car sp-pair))"
+      "         (recv-sp (cdr sp-pair))"
+      "         (n (i64-vec-ref send-sp 0))"
+      "         (src (strbuf-to-str (fill-bytes-loop (strbuf-new n) 0 n)))"
+      "         (dst (strbuf-to-str (zero-bytes-loop (strbuf-new n) 0 n))))"
+      "    (let* ((hin (must-ok \"up-in\" (df/dist-ffi-upload-bytes ctx 'u8 src n)))"
+      "           (hout (must-ok \"up-out\" (df/dist-ffi-upload-bytes ctx 'u8 dst n))))"
+      "      (must-ok \"a2av\" (df/dist-nccl-alltoallv! ctx (df/dist-pg-local) hin hout send-sp recv-sp 0 (df/dist-alltoall-flag-async)))"
+      "      (must-ok \"wait\" (df/dist-nccl-comm-wait! ctx (df/dist-pg-local) 0))"
+      "      (must-ok \"sync\" (df/dist-nccl-comm-sync! ctx (df/dist-pg-local)))"
+      "      (let ((got (must-ok \"dl-out\" (df/dist-ffi-download-bytes ctx hout n))))"
+      "        (assert! \"alltoallv exact bytes\" (equal got src)))"
+      "      (must-ok \"a2a\" (df/dist-nccl-alltoall! ctx (df/dist-pg-local) hin hout 1 (df/dist-alltoall-flag-none)))"
+      "      (must-err \"alias\" (df/dist-nccl-alltoall! ctx (df/dist-pg-local) hin hin 0 0))"
+      "      (must-err \"pg-id overflow\" (df/dist-nccl-alltoallv! ctx 2147483648 hin hout send-sp recv-sp 0 0))"
+      "      (must-err \"ev-slot oob\" (df/dist-nccl-alltoall! ctx (df/dist-pg-local) hin hout 8 0))"
+      "      ;; R6-M5: NUL backend (\"cpu\\0x\"), invalid wrap handles, and forged sid=0 context rejected cleanly"
+      "      (let* ((sb (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 5) 99) 112) 117) 0) 120))"
+      "             (nul-str (strbuf-to-str sb))"
+      "             (nul-res (df/dist-ffi-open nul-str -1 1)))"
+      "        (assert! \"nul-str len 5\" (fx= (len nul-str) 5))"
+      "        (assert! \"nul backend err\" (and (eq (car nul-res) 'err) (fx>= (string-find (str (cdr nul-res)) \"NUL\" 0) 0))))"
+      "      (must-err \"wrap 0\" (df/dist-ffi-wrap 0))"
+      "      (must-err \"wrap -1\" (df/dist-ffi-wrap -1))"
+      "      (let ((wr (df/dist-ffi-upload-bytes ctx 'f64 \"\" 288230376151711744)))"
+      "        (assert! \"upload numel wraparound rejected by the length check\""
+      "                 (and (eq (car wr) 'err) (fx>= (string-find (str (cdr wr)) \"byte length mismatch\" 0) 0))))"
+      "      (assert! \"forged sid=0 not live\" (not (df/dist-ffi-live-p (df/make-distffictx 1 0 nil))))"
+      "      (must-ok \"free-in\" (df/dist-ffi-free ctx hin))"
+      "      (must-ok \"free-out\" (df/dist-ffi-free ctx hout))"
+      "      (must-ok \"close\" (df/dist-ffi-close ctx))"
+      "      t)))"
+      "(def main () -> i64 (!io !ffi)"
+      "  (test-quant-ffi!)"
+      "  (test-dist-ffi!)"
+      "  (print \"[PASS] Alien rtf-quant-matmul + ml.cuda_dist_ffi end-to-end driver\")"
+      "  0)")
+    "\n"))
+
+;; Compiles and executes the Alien --link-exe driver testing rtf-quant-matmul and ml.cuda_dist_ffi.
+(def- run-alien-driver! ((alien-bin str) (lib-dir str) (tmp str)) -> bool (!io !fs !exec !try)
+  (let* ((src (sh/path-join tmp "m15_quant_dist_ffi_driver.aln"))
+         (bin (sh/path-join tmp "m15_quant_dist_ffi_driver"))
+         (_w (write-file src (alien-driver-source)))
+         (ok1 (run-step! "compile Alien --link-exe driver (rtf-quant-matmul + ml.cuda_dist_ffi)"
+                         (list alien-bin "--lib-dir" "lib" "--file" src
+                               "--link-exe" bin "--link-lib" "alien_ml_rt" "--link-dir" lib-dir)
+                         nil nil))
+         (ok2 (and ok1
+                   (run-step! "run Alien rtf-quant-matmul + ml.cuda_dist_ffi end-to-end driver"
+                              (list bin)
+                              (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir)))
+                              t))))
+    ok2))
+
+;; Runs C + mock CUDA/NCCL + Alien FFI suites in an isolated temp directory.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+         (env-alien (sh/getenv "ALIEN_BIN"))
+         (alien-bin (if (and (stringp env-alien) (fx> (len env-alien) 0)) env-alien "build/alien")))
+    (cond
+      ((null cc)
+       (tk/skip-suite! "m15_quant_dist_ffi_test" "no C compiler found")
+       0)
+      (t
+       (sh/with-temp-dir
+         "m15_quant_dist_ffi"
+         (lambda (tmp)
+           (let* ((built (build-c-artifacts! cc tmp))
+                  (ok-build (car built))
+                  (paths (cdr built))
+                  (lib-dir (at paths 0))
+                  (mock-cu (at paths 1))
+                  (mock-nc (at paths 2))
+                  (test-bin (at paths 3))
+                  (nccl-log (sh/path-join tmp "mock_nccl.log"))
+                  (ok-c (and ok-build
+                             (run-step! "run test_rt_quant_dist (CPU + Mock CUDA/NCCL)"
+                                        (list test-bin mock-cu mock-nc nccl-log)
+                                        (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir)))
+                                        t)))
+                  (ok-aln (and ok-c (run-alien-driver! alien-bin lib-dir tmp))))
+             (check! "m15_quant_dist_ffi_test failed" ok-aln)
+             (print "M15_QUANT_DIST_FFI_OK")
+             0)))))))

@@ -553,7 +553,9 @@
     ((equal name "append-file") (list 2 "rt_b_append_file" "rt_clo_append_file"))
     ((equal name "assoc") (list 2 "rt_b_assoc" "rt_clo_assoc"))
     ((equal name "apply") (list -1 "rt_b_apply" "rt_clo_apply"))
-    (t nil)))
+    ((equal name "adler32-update") (list 4 "rt_b_adler32_update" "rt_clo_adler32_update"))
+    ((equal name "adler32-combine") (list 3 "rt_b_adler32_combine" "rt_clo_adler32_combine"))
+    (t (xa-word-builtin-info name))))
 
 ;; Builtin table partition (`b*`): byte/bytes primitives mapped to `(arity direct-rt-label closure-rt-label)`.
 (def xa-builtin-info-b (name)
@@ -580,6 +582,8 @@
      (list 3 "rt_b_bytes_find_byte" "rt_clo_bytes_find_byte"))
     ((equal name "bytes-find-non-ascii")
      (list 2 "rt_b_bytes_find_non_ascii" "rt_clo_bytes_find_non_ascii"))
+    ((equal name "bytes-find-html-special")
+     (list 2 "rt_b_bytes_find_html_special" "rt_clo_bytes_find_html_special"))
     ((equal name "bytes-find-byte-in")
      (list 4 "rt_b_bytes_find_byte_in" "rt_clo_bytes_find_byte_in"))
     ((equal name "bytes-find-json-special")
@@ -621,7 +625,9 @@
     ((equal name "cli-args") (list 0 "rt_b_cli_args" "rt_clo_cli_args"))
     ((equal name "crc32c-u8-vec") (list 4 "rt_b_crc32c_u8_vec" "rt_clo_crc32c_u8_vec"))
     ((equal name "crc32c-str") (list 4 "rt_b_crc32c_str" "rt_clo_crc32c_str"))
-    (t nil)))
+    ((equal name "crc32-ieee-u8-vec") (list 4 "rt_b_crc32_ieee_u8_vec" "rt_clo_crc32_ieee_u8_vec"))
+    ((equal name "crc32-ieee-str") (list 4 "rt_b_crc32_ieee_str" "rt_clo_crc32_ieee_str"))
+    (t (xa-word-builtin-info name))))
 
 ;; Builtin table partition (`e*`): equality, element access, and error mapped to runtime labels.
 (def xa-builtin-info-e (name)
@@ -672,6 +678,7 @@
     ((equal name "f64*") (list 2 "rt_b_f64_mul" "rt_clo_f64_mul"))
     ((equal name "f64/") (list 2 "rt_b_f64_div" "rt_clo_f64_div"))
     ((equal name "f64sqrt") (list 1 "rt_b_f64_sqrt" "rt_clo_f64_sqrt"))
+    ((equal name "f64-fma") (list 3 "rt_b_f64_fma" "rt_clo_f64_fma"))
     ((equal name "f64<") (list 2 "rt_b_f64_lt" "rt_clo_f64_lt"))
     ((equal name "f64>") (list 2 "rt_b_f64_gt" "rt_clo_f64_gt"))
     ((equal name "f64=") (list 2 "rt_b_f64_eq" "rt_clo_f64_eq"))
@@ -691,9 +698,10 @@
     ((equal name "f64-beam-sort") (list 3 "rt_b_f64_beam_sort" "rt_clo_f64_beam_sort"))
     (t (xa-word-builtin-info name))))
 
-;; Builtin table partition (`f32*`): unboxed f32-vec constructors, element ops, and reductions.
+;; Builtin table partition (`f32*`): binary32 arithmetic and unboxed vector operations.
 (def xa-builtin-info-f32 (name)
   (cond
+    ((equal name "f32-fma") (list 3 "rt_b_f32_fma" "rt_clo_f32_fma"))
     ((equal name "f32-vec-make") (list 2 "rt_b_f32_vec_make" "rt_clo_f32_vec_make"))
     ((equal name "f32-vec-from-list") (list 1 "rt_b_f32_vec_from_list" "rt_clo_f32_vec_from_list"))
     ((equal name "f32-vecp") (list 1 "rt_b_f32_vecp" "rt_clo_f32_vecp"))
@@ -710,7 +718,7 @@
     ((equal name "f32-beam-step") (list 10 "rt_b_f32_beam_step" "rt_clo_f32_beam_step"))
     ((equal name "f32-beam-search") (list 10 "rt_b_f32_beam_search" "rt_clo_f32_beam_search"))
     ((equal name "f32-vec-rng-select") (list 10 "rt_b_f32_vec_rng_select" "rt_clo_f32_vec_rng_select"))
-    (t nil)))
+    (t (xa-word-builtin-info name))))
 
 ;; Builtin table partition (`ffi-*`): foreign memory and null-pointer primitives.
 (def xa-builtin-info-ffi (name)
@@ -776,6 +784,7 @@
       (120 (xa-builtin-info-fx name))
       (54 (xa-builtin-info-f64 name))
       (51 (xa-builtin-info-f32 name))
+      (49 (xa-word-builtin-info name))
       (117
         (cond
           ((equal name "functionp")
@@ -990,7 +999,7 @@
         (cond
           ((equal name "self") (list 0 "rt_b_self" "rt_clo_self"))
           ((equal name "send") (list 2 "rt_b_send" "rt_clo_send"))
-          (t nil)))
+          (t (xa-word-builtin-info name))))
       (else nil))))
 
 ;; Builtin table partition (`v*`): boxed polymorphic vector primitives and family-polymorphic vector ops.
@@ -1064,12 +1073,14 @@
     ((equal name "i64-vec-hash-sum") (list 4 "rt_b_i64_vec_hash_sum" "rt_clo_i64_vec_hash_sum"))
     ((equal name "i64-vec-ntt") (list 4 "rt_b_i64_vec_ntt" "rt_clo_i64_vec_ntt"))
     ((equal name "i64-vec-pqmul") (list 4 "rt_b_i64_vec_pqmul" "rt_clo_i64_vec_pqmul"))
+    ((equal name "i64-vec-ecc") (list 4 "rt_b_i64_vec_ecc" "rt_clo_i64_vec_ecc"))
     ((equal name "i64-popcnt") (list 1 "rt_b_i64_popcnt" "rt_clo_i64_popcnt"))
     ((equal name "i64-ctz") (list 1 "rt_b_i64_ctz" "rt_clo_i64_ctz"))
     ((equal name "i64-clz") (list 1 "rt_b_i64_clz" "rt_clo_i64_clz"))
     (t (xa-builtin-info-i32 name))))
 
-;; Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, find, and sum.
+;; Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, byte and 2D rectangle
+;; copies, find, sum, and the compact-code row scans.
 (def xa-builtin-info-u8 (name)
   (cond
     ((equal name "u8-vec-make")
@@ -1081,6 +1092,16 @@
     ((equal name "u8-vec-ref") (list 2 "rt_b_u8_vec_ref" "rt_clo_u8_vec_ref"))
     ((equal name "u8-vec-set") (list 3 "rt_b_u8_vec_set" "rt_clo_u8_vec_set"))
     ((equal name "u8-vec-copy-str") (list 3 "rt_b_u8_vec_copy_str" "rt_clo_u8_vec_copy_str"))
+    ((equal name "u8-vec-copy-str-2d") (list 5 "rt_b_u8_vec_copy_str_2d" "rt_clo_u8_vec_copy_str_2d"))
+    ((equal name "u8-vec-blit-2d") (list 8 "rt_b_u8_vec_blit_2d" "rt_clo_u8_vec_blit_2d"))
+    ((equal name "u8-vec-u16-at") (list 2 "rt_b_u8_vec_u16_at" "rt_clo_u8_vec_u16_at"))
+    ((equal name "u8-vec-u32-at") (list 2 "rt_b_u8_vec_u32_at" "rt_clo_u8_vec_u32_at"))
+    ((equal name "u8-vec-u56-at") (list 2 "rt_b_u8_vec_u56_at" "rt_clo_u8_vec_u56_at"))
+    ((equal name "u8-vec-set-u16") (list 3 "rt_b_u8_vec_set_u16" "rt_clo_u8_vec_set_u16"))
+    ((equal name "u8-vec-set-u32") (list 3 "rt_b_u8_vec_set_u32" "rt_clo_u8_vec_set_u32"))
+    ((equal name "u8-vec-set-u56") (list 3 "rt_b_u8_vec_set_u56" "rt_clo_u8_vec_set_u56"))
+    ((equal name "u8-vec-copy") (list 5 "rt_b_u8_vec_copy" "rt_clo_u8_vec_copy"))
+    ((equal name "u8-vec-fill") (list 4 "rt_b_u8_vec_fill" "rt_clo_u8_vec_fill"))
     ((equal name "u8-vec-find")
      (list 3 "rt_b_u8_vec_find" "rt_clo_u8_vec_find"))
     ((equal name "u8-vec-sum") (list 1 "rt_b_u8_vec_sum" "rt_clo_u8_vec_sum"))
@@ -1698,6 +1719,18 @@
      (let ((hit (xa-avl-get "__all_tparams" stbl)))
        (if (null hit) nil (not (null (xa-sb-has-p low (cdr hit)))))))))
 
+;; Tests whether a lowercase name is a struct, ADT or newtype the unit declares with no type parameters, so a bare
+;; mention of it in a type position is that declared type.
+(def xa-tparam-shadowed-p (low stbl isstypes)
+  (let ((td (xa-lookup-tdecl-info low stbl isstypes)))
+    (and (not (null td)) (equal (nth 1 td) 0))))
+
+;; `xa-all-tparams-has-p` for a type-name position: a generic declaration's header parameter is implicitly in scope
+;; outside its own header, but never over a declared nullary type of the same name (`(struct Foo ...)` next to
+;; `(struct (Box foo) ...)` keeps `Foo` meaning the struct); callers consult the enclosing header's own scope first.
+(def xa-all-tparams-type-p (low stbl isstypes)
+  (and (xa-all-tparams-has-p low stbl isstypes) (null (xa-tparam-shadowed-p low stbl isstypes))))
+
 ;; Pushes type arguments onto an explicit validation worklist tagged with `intarg` context.
 (def xa-push-targs-tag (xs tag stk)
   (if (null xs)
@@ -1771,7 +1804,7 @@
                 (xa-is-type-expr-loop rem stbl isstypes tpset allow_alltp strict)))
              ((and (not (null tpset)) (not (null (xa-sb-has-p s tpset))))
               (xa-is-type-expr-loop rem stbl isstypes tpset allow_alltp strict))
-             ((and allow_alltp (xa-all-tparams-has-p s stbl isstypes))
+             ((and allow_alltp (xa-all-tparams-type-p s stbl isstypes))
               (xa-is-type-expr-loop rem stbl isstypes tpset allow_alltp strict))
              (t
               (let ((td (xa-lookup-tdecl-info s stbl isstypes)))
@@ -1908,7 +1941,7 @@
                  (error (cat "Type error: invalid type argument " s)))
                 (t (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending))))
              ((or (and (not (null tpset)) (not (null (xa-sb-has-p s tpset))))
-                (and allow_alltp (xa-all-tparams-has-p s stbl isstypes)))
+                (and allow_alltp (xa-all-tparams-type-p s stbl isstypes)))
               (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending))
              (t
               (let ((td (xa-lookup-tdecl-info s stbl isstypes)))
@@ -2132,6 +2165,11 @@
   (let ((_d (xa-sym-chk-union-dups ms)))
     (xa-norm-or-members ms stbl isstypes tpset allow_alltp (cons nil nil))))
 
+;; Tests whether a raw type is a bare symbol naming one of the enclosing header's own type parameters, which a
+;; same-named newtype must not capture inside that header's scope.
+(def xa-norm-own-tparam-p (typ tpset)
+  (and (symbolp typ) (not (null typ)) (not (null tpset)) (not (null (xa-sb-has-p (string-downcase (str typ)) tpset)))))
+
 ;; Normalizes a type annotation to internal representation (`0`=any, `1`=i64, or canonical string), erasing type vars.
 (def xa-norm-type-in (typ stbl isstypes tpset allow_alltp)
   (let ((resolved (or (null stbl) (xa-norm-type-validate-loop (list (cons typ nil)) stbl isstypes tpset allow_alltp))))
@@ -2140,7 +2178,7 @@
       ((or (equal typ 0) (equal typ 1)) typ)
       ((xa-nt-marker-p typ) (xa-norm-type-in (nth 1 typ) stbl isstypes tpset allow_alltp))
       ((or (xa-nt-ntu-p typ) (xa-nt-ntb-p typ)) (xa-norm-type-in (nth 1 typ) stbl isstypes tpset allow_alltp))
-      ((not (null (xa-nt-code-of-raw typ stbl))) (xa-nt-norm-code typ stbl))
+      ((and (not (null (xa-nt-code-of-raw typ stbl))) (null (xa-norm-own-tparam-p typ tpset))) (xa-nt-norm-code typ stbl))
       ((xa-bor-type-p typ) (xa-norm-type-in (xa-bor-erase typ) stbl isstypes tpset allow_alltp))
       ((not (null (xa-vecn-parse typ)))
        (let ((pr (xa-vecn-parse typ)))
@@ -2160,7 +2198,7 @@
        (let ((s (string-downcase (str typ))))
          (cond
            ((or (and (not (null tpset)) (not (null (xa-sb-has-p s tpset))))
-              (and allow_alltp (xa-all-tparams-has-p s stbl isstypes)))
+              (and allow_alltp (xa-all-tparams-type-p s stbl isstypes)))
             0)
            ;; A declared `Num` struct, ADT or alias shadows the `num` primitive, exactly as it shadows it
            ;; everywhere else a signature names it, so the declaration is consulted before the spelling.
@@ -2423,16 +2461,16 @@
        1 0))
     ((equal argc 2)
      (if (or (xa-word-pure2-p hname) (xa-str-in hname "fx-" "fx+" "fx*" "fx/" "fxmod" "fxand" "fxor" "fxxor"
-           "fxshl" "fxshr" "char-code-at" "byte" "bytes-skip-ws" "bytes-scan-atom"
+           "fxshl" "fxshr" "char-code-at" "byte" "bytes-skip-ws" "bytes-scan-atom" "bytes-find-html-special"
            "slice-ref" "i32-vec-ref" "u8-vec-ref" "i64-vec-count-distinct-sel" "ffi-ptr-add" "ffi-read-i64" "ffi-read-i64-fx" "ffi-read-i32" "ffi-read-u32" "ffi-read-u32-be" "ffi-read-u8"
            "ffi-zeroize!"))
        1 0))
     ((equal argc 3)
      (if (xa-str-in hname "string-find" "bytes-find-byte" "bytes-crc32c" "u8-vec-find" "ffi-write-bytes"
-                   "bytes-find-json-special" "bytes-skip-json-ws" "ffi-find-json-special" "ffi-skip-json-ws"
+                   "adler32-combine" "bytes-find-json-special" "bytes-skip-json-ws" "ffi-find-json-special" "ffi-skip-json-ws"
                    "sys-fd-read-ptr" "sys-fd-read-exact-ptr" "sys-fd-write-ptr"
                    "ffi-memcpy" "ffi-memset" "ffi-write-f64-vec" "ffi-write-i64-vec") 1 0))
-    ((equal argc 4) (if (xa-str-in hname "bytes-find-byte-in" "sys-fd-write-bytes" "crc32c-u8-vec" "crc32c-str" "ffi-write-leb128" "ffi-write-zigzag" "ffi-write-i64-dec") 1 0))
+    ((equal argc 4) (if (xa-str-in hname "bytes-find-byte-in" "sys-fd-write-bytes" "crc32c-u8-vec" "crc32c-str" "crc32-ieee-u8-vec" "crc32-ieee-str" "adler32-update" "ffi-write-leb128" "ffi-write-zigzag" "ffi-write-i64-dec") 1 0))
     ((and (equal argc 5) (xa-str-in hname "ffi-copy-at" "ffi-parse-i64-to" "ffi-parse-f64-to" "ffi-read-leb128-to" "ffi-read-zigzag-to" "ffi-read-zigzag-array" "ffi-write-zigzag-from" "ffi-write-zigzag-array")) 1)
     ((and (equal argc 6) (equal hname "ffi-scan-copy-json-str")) 1)
     (t 0)))
@@ -2510,7 +2548,7 @@
                    (and (equal argc 1) (equal hname "i64-vec-from-list"))
                    (and (equal argc 2) (equal hname "ffi-read-i64-vec"))
                    (and (equal argc 3) (xa-str-in hname "i64-vec-set" "fd-mmap-read-i64-vec" "bytes-to-i64-vec"))
-                   (and (equal argc 4) (xa-str-in hname "i32-vec-hist" "i64-vec-ntt" "i64-vec-pqmul")))
+                   (and (equal argc 4) (xa-str-in hname "i32-vec-hist" "i64-vec-ntt" "i64-vec-pqmul" "i64-vec-ecc")))
                "i64-vec")
               ((or (and (equal argc 1) (equal hname "i32-vec-from-list"))
                    (and (equal argc 2) (xa-str-in hname "i32-vec-make" "i32-vec-add"))
@@ -2522,8 +2560,10 @@
                "i32-vec")
               ((or (and (equal argc 1) (equal hname "u8-vec-from-list"))
                    (and (equal argc 2) (xa-str-in hname "u8-vec-make" "ffi-read-bytes" "sys-fd-read-bytes"))
-                   (and (equal argc 3) (xa-str-in hname "u8-vec-set" "fd-mmap-read-u8"))
-                   (and (equal argc 5) (equal hname "i32-vec-mask-range"))
+                   (and (equal argc 3) (xa-str-in hname "u8-vec-set" "u8-vec-set-u16" "u8-vec-set-u32" "u8-vec-set-u56" "fd-mmap-read-u8"))
+                   (and (equal argc 4) (equal hname "u8-vec-fill"))
+                   (and (equal argc 5) (xa-str-in hname "i32-vec-mask-range" "u8-vec-copy-str-2d" "u8-vec-copy"))
+                   (and (equal argc 8) (equal hname "u8-vec-blit-2d"))
                    (and (equal argc 6) (equal hname "f64-vec-mask-filter")))
                "u8-vec")
               ((and (equal argc 2) (equal hname "ffi-read-cstr")) "opt:str")

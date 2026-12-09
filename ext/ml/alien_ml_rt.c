@@ -111,13 +111,15 @@ static int rt_vk_try_gemm(RtState *st, const RtSlot *a, const RtSlot *b, int64_t
 
 /* Stream-ordered 64-bit fill. CUDA caps gridDim.x at 2^31 - 1, and rt_cuda_grid_1d_capped computes
  * ceil(work / 256) without overflow and clamps to 131072 (<= INT32_MAX); alien_fill_u64 grid-strides
- * in 64-bit with vectorized 16B stores, so a capped grid still writes all numel elements. */
+ * in 64-bit with vectorized 16B stores when 16B-aligned (work = max(numel >> 1, 1)) and a scalar u64
+ * tail loop when misaligned (work = numel), so a capped grid still writes all numel elements. */
 static bool rt_cuda_fill_u64_async(RtState *st, CUdeviceptr dst, uint64_t val, uint64_t numel,
                                    char *errcode, char *errbuf, size_t errsz) {
     if (!rt_cuda_ensure_recsys_mod(st, errcode, errbuf, errsz)) return false;
     if (numel == 0) return true;
     void *params[3] = { &dst, &val, &numel };
-    uint64_t work = (numel >> 1) > 0 ? (numel >> 1) : 1ULL;
+    bool aligned16 = (dst & (CUdeviceptr)15) == 0;
+    uint64_t work = aligned16 ? ((numel >> 1) > 0 ? (numel >> 1) : 1ULL) : numel;
     unsigned int gx = rt_cuda_grid_1d_capped(work, 256u);
     CUresult r = st->cu.cuLaunchKernel(st->cu.fn_fill_u64, gx, 1u, 1u, 256u, 1u, 1u, 0, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
@@ -358,17 +360,28 @@ static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_in
     /* CR1-W3 begin */
     bool from_arena = false;
     /* CR1-W3 end */
+    bool from_ext_out = false;
 
     if (st->is_cuda) {
-        if (!rt_cuda_alloc_dev(st, alloc_bytes, &dev_ptr, &alloc_bytes)) {
-            snprintf(errbuf, errsz, "cuda device allocation failed");
-            return -1;
+        bool odd_half = (dt == DT_BF16 || dt == DT_F16) && ((numel & 1) != 0);
+        if (st->dlpack_out_target_armed && nbytes > 0 && !odd_half &&
+            dt == st->dlpack_out_target_dtype && nbytes == st->dlpack_out_target_bytes) {
+            dev_ptr = st->dlpack_out_target_ptr;
+            alloc_bytes = 0;
+            st->dlpack_out_target_armed = false;
+            from_ext_out = true;
+        } else {
+            st->dlpack_out_target_armed = false;
+            if (!rt_cuda_alloc_dev(st, alloc_bytes, &dev_ptr, &alloc_bytes)) {
+                snprintf(errbuf, errsz, "cuda device allocation failed");
+                return -1;
+            }
         }
         /* Zero the trailing 2-byte pad of odd-numel bf16/f16 slots so that
          * downstream fused kernels reading packed u32 words never touch
          * uninitialized bytes in the last word.  alloc_bytes is always
          * rounded to >= 256 by rt_cuda_align_alloc, so nbytes + 2 fits. */
-        if ((dt == DT_BF16 || dt == DT_F16) && (numel & 1) && nbytes > 0) {
+        if (!from_ext_out && odd_half && nbytes > 0) {
             CUresult mr = st->cu.cuMemsetD8Async(
                 dev_ptr + (CUdeviceptr)nbytes, 0, 2, st->cu.stream);
             if (mr != CUDA_SUCCESS) {
@@ -427,7 +440,7 @@ static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_in
     s->last_use_epoch = st->is_cuda ? (st->comp_epoch ? st->comp_epoch : 1u) : 0u;
     s->is_metal = metal_h != 0;
     s->metal_handle = metal_h;
-    s->is_external = false;
+    s->is_external = from_ext_out;
     s->ext_free_fn = NULL;
     s->ext_free_ctx = NULL;
     st->active_handles++;
@@ -974,6 +987,7 @@ static void rt_etbe_shutdown(RtState *st);
 static void rt_async_ckpt_shutdown(RtState *st);
 static void rt_ep8t_shutdown(RtState *st);
 static void rt_nccl_opt_shutdown(RtState *st);
+static void rt_jba_shutdown(RtState *st);
 
 static void rt_cleanup_all_ex(RtState *st, int srv_fd, int cli_fd, bool release_globals) {
     if (release_globals) pq_cleanup();
@@ -985,6 +999,13 @@ static void rt_cleanup_all_ex(RtState *st, int srv_fd, int cli_fd, bool release_
      * otherwise wait out the comm timeout or release a block a hung NCCL kernel still uses. */
     rt_cuda_streams_sync_comm(st);
     if (st->cu.is_capturing) (void)rt_cgraph_abort_capture(st);
+    if (st->is_cuda && st->cu.loaded) {
+        rt_cgraph_shutdown_all_prepare(st);
+        if (st->cu.stream) (void)rt_cuda_sync(st);
+        /* Destroy live CUDA Graphs before releasing plans, slots, scratch, or unloading PTX
+         * modules (rt_moe_shutdown, rt_cuda_mxfp4_shutdown, etc.) in both daemon and FFI paths. */
+        rt_cgraph_shutdown_all(st);
+    }
     rt_llama3_close_all(st);
     if (!st->cu.loaded && rt_serving_daemon_paths()) rt_safetensors_teardown(st);
     ht_shutdown(st);
@@ -1057,6 +1078,7 @@ static void rt_cleanup_all_ex(RtState *st, int srv_fd, int cli_fd, bool release_
     rt_nccl_opt_shutdown(st);
     if (release_globals) rt_os_cleanup_all(st);
     rt_cuda_mxfp4_shutdown(st);
+    rt_jba_shutdown(st);
     rt_cuda_shutdown(st);
     rt_mtl_shutdown(st);
     rt_close_vulkan(st);
@@ -1232,6 +1254,7 @@ static void send_ok_u64(int fd, uint64_t req_id, uint64_t val) {
 #include "rt_cuda_cluster_migrate.h"
 #include "rt_cuda_serve_ext.h"
 #include "rt_cuda_w8a8.h"
+#include "rt_quant_matmul.h"
 #include "rt_cuda_sparse24.h"
 #include "rt_cuda_qwen3_moe.h"
 #include "rt_cuda_awq_gptq.h"
@@ -1246,6 +1269,7 @@ static void send_ok_u64(int fd, uint64_t req_id, uint64_t val) {
 #include "rt_cuda_ann.h"
 #include "rt_cuda_vision_vit.h"
 #include "rt_cuda_hstu_prefix.h"
+#include "rt_ffi_jagged.h"
 #include "rt_cuda_jagged_attn.h"
 #include "rt_cuda_llama4.h"
 #include "rt_cuda_kimi_fp8.h"
@@ -1935,6 +1959,38 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         return rt_gemm2_bmm_op(st, sa, sb, B, M, N, K, ta != 0, tb != 0,
                                out_h, errcode, errbuf, errsz);
     }
+    if (strcmp(verb, "BMM_EX") == 0) {
+        int64_t dims[6];
+        RtDtype out_dt;
+        AlienArg alpha_arg;
+        if (!rt_bmm_ex_parse(toks, ntoks, dims, &out_dt, &alpha_arg)) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "expected BMM_EX A B batch M N K [ta tb] out_dtype [alpha]");
+            return false;
+        }
+        uint64_t ha = 0, hb = 0;
+        if (!resolve_ref(st, toks[1], in_batch, reg_h, cur_op, &ha, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &hb, errcode, errbuf, errsz)) return false;
+        int64_t B = dims[0], M = dims[1], N = dims[2], K = dims[3], ta = dims[4], tb = dims[5];
+        if ((ta != 0 && ta != 1) || (tb != 0 && tb != 1) || !isfinite(alpha_arg.val.f32)) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "BMM_EX requires 0/1 transpose flags and finite alpha");
+            return false;
+        }
+        RtSlot *sa = rt_lookup_handle(st, ha);
+        RtSlot *sb = rt_lookup_handle(st, hb);
+        if (!sa || !sb) {
+            strcpy(errcode, "ERR_STALE_HANDLE");
+            snprintf(errbuf, errsz, "stale handle");
+            return false;
+        }
+        if (st->is_cuda || sa->is_cuda || sb->is_cuda) {
+            return rt_cuda_op_bmm_ex(st, sa, sb, B, M, N, K, ta != 0, tb != 0, out_dt, alpha_arg.val.f32,
+                                     NULL, out_h, errcode, errbuf, errsz);
+        }
+        return rt_op_bmm_ex(st, sa, sb, B, M, N, K, ta != 0, tb != 0, out_dt, alpha_arg.val.f32,
+                            out_h, errcode, errbuf, errsz);
+    }
     if (strcmp(verb, "REDUCE_AXIS") == 0) {
         if (ntoks != 6) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "REDUCE_AXIS expects 5 args"); return false; }
         uint64_t h = 0;
@@ -2018,6 +2074,48 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         }
         return rt_dispatch_qgemm(st, toks[1], rt_lookup_handle(st, ha), rt_lookup_handle(st, hqw),
                                  rt_lookup_handle(st, hsc), m, n, k, out_h, errcode, errbuf, errsz);
+    }
+    if (strcmp(verb, "QUANT_MATMUL") == 0) {
+        if (ntoks != 11) {
+            strcpy(errcode, "BAD_ARGS");
+            snprintf(errbuf, errsz, "QUANT_MATMUL expects 10 args: mode A W w_scale a_scale|none bias|none M N K out_dtype");
+            return false;
+        }
+        uint32_t qmode = 0;
+        RtDtype odt = DT_F32;
+        uint64_t ha = 0, hw = 0, hws = 0, has = 0, hbias = 0;
+        if (!rt_qm_parse_mode(toks[1], &qmode) || !rt_parse_dtype(toks[10], &odt)) {
+            strcpy(errcode, "BAD_ARGS");
+            snprintf(errbuf, errsz, "bad QUANT_MATMUL mode or out_dtype");
+            return false;
+        }
+        if (!resolve_ref(st, toks[2], in_batch, reg_h, cur_op, &ha, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[3], in_batch, reg_h, cur_op, &hw, errcode, errbuf, errsz)) return false;
+        if (!resolve_ref(st, toks[4], in_batch, reg_h, cur_op, &hws, errcode, errbuf, errsz)) return false;
+        if (strcmp(toks[5], "none") != 0 && strcmp(toks[5], "0") != 0) {
+            if (!resolve_ref(st, toks[5], in_batch, reg_h, cur_op, &has, errcode, errbuf, errsz)) return false;
+        }
+        if (strcmp(toks[6], "none") != 0 && strcmp(toks[6], "0") != 0) {
+            if (!resolve_ref(st, toks[6], in_batch, reg_h, cur_op, &hbias, errcode, errbuf, errsz)) return false;
+        }
+        int64_t m = 0, n = 0, k = 0;
+        if (!rt_parse_i64(toks[7], &m) || !rt_parse_i64(toks[8], &n) || !rt_parse_i64(toks[9], &k)) {
+            strcpy(errcode, "BAD_ARGS");
+            snprintf(errbuf, errsz, "bad QUANT_MATMUL dims");
+            return false;
+        }
+        RtSlot *sa = rt_lookup_handle(st, ha);
+        RtSlot *sw = rt_lookup_handle(st, hw);
+        RtSlot *sws = rt_lookup_handle(st, hws);
+        RtSlot *sas = has ? rt_lookup_handle(st, has) : NULL;
+        RtSlot *sbias = hbias ? rt_lookup_handle(st, hbias) : NULL;
+        if (!sa || !sw || !sws || (has && !sas) || (hbias && !sbias)) {
+            strcpy(errcode, "ERR_STALE_HANDLE");
+            snprintf(errbuf, errsz, "stale handle in QUANT_MATMUL");
+            return false;
+        }
+        return rt_op_quant_matmul(st, qmode, sa, sw, sws, sas, sbias, m, n, k, odt,
+                                  out_h, errcode, errbuf, errsz);
     }
     /* GGML block formats (rt_qdecode.h): QD_PACK_W / QD_PACK_S <fmt> <raw> <n> <k> <heads>. */
     if (strcmp(verb, "QD_PACK_W") == 0 || strcmp(verb, "QD_PACK_S") == 0) {
@@ -2717,7 +2815,7 @@ static bool is_compute_verb(const char *v) {
             return strcmp(v, "ALLOC") == 0 || strcmp(v, "ARANGE") == 0 ||
                    strcmp(v, "ARGSORT") == 0;
         case 'B':
-            return strcmp(v, "BMM") == 0 || strcmp(v, "BUCKETIZE") == 0;
+            return strcmp(v, "BMM") == 0 || strcmp(v, "BMM_EX") == 0 || strcmp(v, "BUCKETIZE") == 0;
         case 'C':
             return strcmp(v, "COPY_STRIDED") == 0 || strcmp(v, "CAST") == 0 ||
                    strcmp(v, "CONCAT2") == 0 ||
@@ -2750,7 +2848,8 @@ static bool is_compute_verb(const char *v) {
         case 'P':
             return strcmp(v, "PAGED_ATTN") == 0 || strcmp(v, "PADDED_TO_JAGGED") == 0;
         case 'Q':
-            return strcmp(v, "QGEMM") == 0 || strcmp(v, "QUANT_PACK_W") == 0 ||
+            return strcmp(v, "QGEMM") == 0 || strcmp(v, "QUANT_MATMUL") == 0 ||
+                   strcmp(v, "QUANT_PACK_W") == 0 ||
                    strcmp(v, "QUANT_PACK_S") == 0 || strcmp(v, "QD_PACK_W") == 0 ||
                    strcmp(v, "QD_PACK_S") == 0 || strcmp(v, "QGATHER") == 0 ||
                    strcmp(v, "QD_QUANTIZE") == 0 || fp_verb(v);
@@ -3198,7 +3297,7 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
     bool did_commit_sync = false;
 
     bool use_cuda_events = false;
-    if (st->is_cuda && st->cu.loaded && !st->cu.is_capturing && st->cu.has_batch_events && st->cu.cuEventRecord) {
+    if (st->is_cuda && st->cu.loaded && !rt_cuda_any_capturing(st) && st->cu.has_batch_events && st->cu.cuEventRecord) {
         if (st->cu.cuEventRecord(st->cu.ev_start, st->cu.stream) == CUDA_SUCCESS) {
             use_cuda_events = true;
         }
@@ -3231,13 +3330,18 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
                 snprintf(errbuf, sizeof(errbuf), "KERNEL_LAUNCH too few args");
             } else {
                 int64_t kid = 0, gx = 0, gy = 0, gz = 0, bx = 0, by = 0, bz = 0, chk = 0, nargs = 0;
+                uint32_t dyn_smem = 0u;
+                bool smem_ok = true;
                 if (!rt_parse_i64(op_toks[i][1], &kid) || !rt_parse_i64(op_toks[i][2], &gx) ||
                     !rt_parse_i64(op_toks[i][3], &gy) || !rt_parse_i64(op_toks[i][4], &gz) ||
                     !rt_parse_i64(op_toks[i][5], &bx) || !rt_parse_i64(op_toks[i][6], &by) ||
                     !rt_parse_i64(op_toks[i][7], &bz) || !rt_parse_i64(op_toks[i][8], &chk) ||
                     !rt_parse_i64(op_toks[i][9], &nargs) ||
                     kid <= 0 || kid >= RT_MAX_KERNELS || (chk != 0 && chk != 1) || nargs < 0 || nargs > 48 ||
-                    op_ntoks[i] != 10 + (int)nargs ||
+                    (op_ntoks[i] != 10 + (int)nargs &&
+                     !(op_ntoks[i] == 11 + (int)nargs &&
+                       (smem_ok = rt_parse_smem_opt(op_toks[i][10 + (int)nargs], &dyn_smem)))) ||
+                    !smem_ok ||
                     gx < 1 || gx > (int64_t)UINT32_MAX || gy < 1 || gy > (int64_t)UINT32_MAX ||
                     gz < 1 || gz > (int64_t)UINT32_MAX || bx < 1 || bx > (int64_t)UINT32_MAX ||
                     by < 1 || by > (int64_t)UINT32_MAX || bz < 1 || bz > (int64_t)UINT32_MAX) {
@@ -3271,7 +3375,7 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
                         RtSlot *kptrs[48];
                         rt_kernel_slot_ptrs(st, (int)nargs, kslots, kptrs);
                         step_ok = rt_kernel_launch(st, (int)kid, (uint32_t)gx, (uint32_t)gy, (uint32_t)gz,
-                                                   (uint32_t)bx, (uint32_t)by, (uint32_t)bz, chk != 0,
+                                                   (uint32_t)bx, (uint32_t)by, (uint32_t)bz, dyn_smem, chk != 0,
                                                    false, false, (int)nargs, kargs, kptrs, &eflag, &submitted,
                                                    errcode, errbuf, sizeof(errbuf));
                         if (submitted && writes_ext) mutated_external = true;
@@ -3380,13 +3484,13 @@ static void handle_batch_run_buf(RtState *st, int fd, uint64_t req_id,
     goto cleanup;
 
 batch_failed:
-    if (st->is_cuda && !did_commit_sync && !st->poisoned && !st->cu.is_capturing) (void)rt_cuda_sync(st);
+    if (st->is_cuda && !did_commit_sync && !st->poisoned && !rt_cuda_any_capturing(st)) (void)rt_cuda_sync(st);
     for (uint64_t j = 0; j < k; ++j) {
         if (reg_h[j]) rt_free_slot_idx(st, rt_handle_slot(reg_h[j]));
     }
     /* Mid-capture, kernel writes to external handles were only recorded, never executed, and
      * send_err aborts the capture: that is not a mutation that requires poisoning. */
-    if ((mutated_external && !st->cu.is_capturing) || st->poisoned) {
+    if ((mutated_external && !rt_cuda_any_capturing(st)) || st->poisoned) {
         st->poisoned = true;
         send_err(fd, req_id, failed_at, "ERR_SESSION_POISONED",
                  errbuf[0] ? errbuf : "post-mutation batch failure");
@@ -3674,6 +3778,7 @@ static void rt_cgraph_prepare_all(RtState *st) {
     rt_cuda_w4_turbo_prepare_capture(st);
     rt_cuda_mxfp4_prepare_capture(st);
     rt_cuda_w8a8_prepare_capture(st);
+    if (!st->cu.is_mock) rt_quant_matmul_prepare_capture(st);
     rt_cuda_sp24_prepare_capture(st);
     rt_cuda_qs_prepare_capture(st);
     rt_cuda_rq_prepare_capture(st);
@@ -3785,6 +3890,7 @@ static int rt_try_ext_dispatch(RtState *st, const char *verb, char **toks, int n
     if (dr == 0) dr = rt_cuda_qs_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_rq_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_grammar_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_jba_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_jagged_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_whisper_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_tts_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
@@ -3903,7 +4009,113 @@ static void handle_ext_multi(RtState *st, int fd, uint64_t req_id, char *t0, cha
     send_ok(fd, req_id, reply);
 }
 
+/* CR11-W5 begin */
+/* Appends the cu_pool cap / reclaim and zero-copy CUDA Graph patch counters (space-led) to buf. */
+static void rt_info_append_cg_pool(const RtState *st, char *payload, size_t sz) {
+    size_t used = strlen(payload);
+    if (used >= sz) return;
+    snprintf(payload + used, sz - used,
+             " cu_pool_bytes=%zu cu_pool_cap_bytes=%zu cu_pool_entries=%d cu_pool_trims=%" PRIu64
+             " cu_pool_trimmed_bytes=%" PRIu64 " cu_pool_evictions=%" PRIu64 " cu_pool_oom_flushes=%" PRIu64
+             " cg_patch_hits=%" PRIu64 " cg_patch_fallbacks=%" PRIu64 " cg_d2d_bytes_saved=%" PRIu64
+             " cg_patch_node_sets=%" PRIu64 " cg_patch_plans=%" PRIu64 " cg_patch_rejects=%" PRIu64,
+             st->cu_pool_bytes, st->cu_pool_cap_bytes, st->cu_pool_len, st->cu_pool_trims,
+             st->cu_pool_trimmed_bytes, st->cu_pool_evictions, st->cu_pool_oom_flushes,
+             st->cg_patch_hits, st->cg_patch_fallbacks, st->cg_d2d_bytes_saved,
+             st->cg_patch_node_sets, st->cg_patch_plans, st->cg_patch_rejects);
+}
+
+/* Formats the CU_POOL_STATS / CU_POOL_TRIM / CU_POOL_CAP reply (freed: bytes this verb released). */
+static void rt_cu_pool_reply(const RtState *st, int fd, uint64_t req_id, size_t freed) {
+    RtCtxPoolStats ps;
+    rt_ctx_pool_stats(st, &ps);
+    char payload[384];
+    snprintf(payload, sizeof(payload),
+             "freed_bytes=%zu cu_pool_bytes=%" PRIu64 " cu_pool_cap_bytes=%" PRIu64 " cu_pool_entries=%" PRIu64
+             " cu_pool_trims=%" PRIu64 " cu_pool_trimmed_bytes=%" PRIu64 " cu_pool_evictions=%" PRIu64
+             " cu_pool_oom_flushes=%" PRIu64,
+             freed, ps.pool_bytes, ps.cap_bytes, ps.entries, ps.trims, ps.trimmed_bytes, ps.evictions, ps.oom_flushes);
+    send_ok(fd, req_id, payload);
+}
+
+/* PLAN_CG_PATCH <plan_id> <0|1>: switches zero-copy pointer patching for one plan; a live graph is
+ * dropped (joining any async replay first) so the next PLAN_RUN recaptures with the new setting. */
+static void rt_handle_plan_cg_patch(RtState *st, int fd, uint64_t req_id, char **toks, int ntoks) {
+    int plan_id = 0;
+    RtCompiledPlan *pl = NULL;
+    if (ntoks != 5 || (strcmp(toks[4], "0") != 0 && strcmp(toks[4], "1") != 0)) {
+        send_err(fd, req_id, 0, "ERR_PARSE", "PLAN_CG_PATCH expects plan_id 0|1");
+        return;
+    }
+    if (!rt_parse_int(toks[3], &plan_id) || !(pl = rt_plan_lookup(st, plan_id))) {
+        send_err(fd, req_id, 0, "ERR_INVALID_ARG", "unknown plan_id");
+        return;
+    }
+    if (st->is_cuda && st->cu.is_capturing) {
+        send_err(fd, req_id, 0, "ERR_CAPTURE", "PLAN_CG_PATCH is not allowed during CUDA Graph capture");
+        return;
+    }
+    bool on = toks[4][0] == '1';
+    if (on != pl->cg_patch_enable && (pl->cg_exec || pl->cg_captured) && !rt_plan_cg_destroy(st, pl)) {
+        send_err(fd, req_id, 0, "ERR_SESSION_POISONED", "session poisoned; plan CUDA Graph storage quarantined");
+        return;
+    }
+    const char *ren = getenv("ALIEN_ML_PLAN_CG_PATCH_RELEASE");
+    pl->cg_patch_enable = on;
+    pl->cg_patch_release = !(ren && strcmp(ren, "0") == 0);
+    send_ok(fd, req_id, pl->cgraph_enable ? "cgraph=1" : "cgraph=0");
+}
+
+/* CU_POOL_TRIM [target_mb] / CU_POOL_CAP <mb> / CU_POOL_STATS: bounded, reclaimable cu_pool. */
+static void rt_handle_cu_pool(RtState *st, int fd, uint64_t req_id, const char *verb, char **toks, int ntoks) {
+    uint64_t mb = 0;
+    bool stats = strcmp(verb, "CU_POOL_STATS") == 0, cap = strcmp(verb, "CU_POOL_CAP") == 0;
+    if ((stats && ntoks != 3) || (cap && (ntoks != 4 || !rt_cu_pool_parse_mb(toks[3], &mb))) ||
+        (!stats && !cap && (ntoks > 4 || (ntoks == 4 && !rt_cu_pool_parse_mb(toks[3], &mb))))) {
+        send_err(fd, req_id, 0, "ERR_PARSE",
+                 stats ? "CU_POOL_STATS takes no arguments"
+                       : cap ? "CU_POOL_CAP expects a MiB count (0 = unbounded)"
+                             : "CU_POOL_TRIM expects an optional target MiB count");
+        return;
+    }
+    if (!stats && st->is_cuda && st->cu.is_capturing) {
+        send_err(fd, req_id, 0, "ERR_CAPTURE", "cu_pool trims are not allowed during CUDA Graph capture");
+        return;
+    }
+    size_t freed = 0, before = st->cu_pool_bytes;
+    bool joined = true;
+    if (cap) {
+        joined = rt_ctx_set_pool_cap_mb(st, mb);
+        freed = before > st->cu_pool_bytes ? before - st->cu_pool_bytes : 0;
+    } else if (!stats) {
+        freed = rt_ctx_trim_pool(st, (size_t)(mb << 20), &joined);
+    }
+    if (st->poisoned || !joined) {
+        send_err(fd, req_id, 0, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_TIMEOUT",
+                 "stream join before the pool trim failed; nothing was freed");
+        return;
+    }
+    rt_cu_pool_reply(st, fd, req_id, freed);
+}
+
+/* Dispatches the CR11-W5 verbs; false for any other verb. */
+static bool rt_handle_cg_pool_verbs(RtState *st, int fd, uint64_t req_id, const char *verb, char **toks, int ntoks) {
+    if (strcmp(verb, "PLAN_CG_PATCH") == 0) {
+        rt_handle_plan_cg_patch(st, fd, req_id, toks, ntoks);
+        return true;
+    }
+    if (strcmp(verb, "CU_POOL_TRIM") == 0 || strcmp(verb, "CU_POOL_CAP") == 0 || strcmp(verb, "CU_POOL_STATS") == 0) {
+        rt_handle_cu_pool(st, fd, req_id, verb, toks, ntoks);
+        return true;
+    }
+    return false;
+}
+/* CR11-W5 end */
+
 static bool handle_line(RtState *st, int fd, char *line) {
+    /* CR11-W5: blocks that re-entered cu_pool without a free (a released CUDA Graph's pinned pool)
+     * are brought back under the idle-byte cap before the next verb. */
+    if (st->cu_pool_cap_bytes && st->cu_pool_bytes > st->cu_pool_cap_bytes) rt_cu_pool_enforce_cap(st);
     char *t0 = NULL, *t1 = NULL, *t2 = NULL, *rest = NULL;
     if (!rt_parse_header3(line, &t0, &t1, &t2, &rest) || t0[0] != 'V' || t0[1] != '1' || t0[2] != '\0') {
         send_err(fd, 0, 0, "ERR_PARSE", "expected V1 <req_id> <VERB>");
@@ -4263,7 +4475,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
     }
 
     if (strcmp(verb, "INFO") == 0) {
-        char payload[PATH_MAX * 2 + 3072];
+        char payload[PATH_MAX * 2 + 4096];
         const RtLlama3Model *model = st->llama3_model;
         size_t vram_free = 0, vram_total = 0;
         if (st->is_cuda && st->cu.cuMemGetInfo_v2 && !st->cu.is_capturing) {
@@ -4273,13 +4485,17 @@ static bool handle_line(RtState *st, int fd, char *line) {
         for (int g = 1; g < RT_MAX_CGRAPHS; ++g) live_graphs += st->cgraphs[g].in_use ? 1 : 0;
         int dyn_tables = rt_dyn_emb_active_count();
         size_t dyn_bytes = rt_dyn_emb_active_bytes();
+        /* CR11-W5: pool / patch counters go before the two trailing path fields clients parse last. */
+        char cg_pool[768];
+        cg_pool[0] = '\0';
+        rt_info_append_cg_pool(st, cg_pool, sizeof(cg_pool));
         snprintf(payload, sizeof(payload),
                  "backend=%s device_id=%d device_name=%s sm_arch=%s cublas=%d cublas_gemm_ex=%d "
                  "active_handles=%d active_dyn_tables=%d active_blobs=%d epoch_depth=%d "
                  "active_bytes=%zu dyn_emb_bytes=%zu peak_bytes=%zu "
                  "pool_bytes=%zu cuda_allocs=%" PRIu64 " cuda_reuses=%" PRIu64 " "
                  "cuda_launches=%" PRIu64 " cuda_syncs=%" PRIu64 " "
-                 "cublas_calls=%" PRIu64 " last_batch_ms=%.6f fp8_qgemm=%s "
+                 "cublas_calls=%" PRIu64 " lt_tune_scratch_allocs=%" PRIu64 " last_batch_ms=%.6f fp8_qgemm=%s "
                  "vram_free=%zu vram_total=%zu capturing=%d live_graphs=%d deterministic=%d cublas_workspaces=%d "
                  "dist_colls=%" PRIu64 " dist_coll_ns=%" PRIu64 " dist_fx_inline=%" PRIu64 " dist_fx_hdr=%" PRIu64
                  " dist_fx_trusted=%" PRIu64 " dist_fx_audit_notes=%" PRIu64 " dist_fx_lane_audits=%" PRIu64
@@ -4299,7 +4515,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  /* CR1-W3 end */
                  "host_pool_bytes=%zu cpu_fused=%d "
                  /* CR1-W2 begin */
-                 "cpu_threads=%d pool_threads=%d tbe_scratch_bytes=%zu qgemm_scratch_bytes=%zu session_dir=%s cache_dir=%s",
+                 "cpu_threads=%d pool_threads=%d tbe_scratch_bytes=%zu qgemm_scratch_bytes=%zu%s session_dir=%s cache_dir=%s",
                  /* CR1-W2 end */
                  rt_mtl_backend_name(st),
                  st->is_cuda ? st->device_id : 0,
@@ -4313,7 +4529,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  st->active_bytes + dyn_bytes, dyn_bytes, st->peak_bytes,
                  st->cu_pool_bytes, st->cuda_allocs, st->cuda_reuses,
                  st->cuda_launches, st->cuda_syncs,
-                 st->cublas_calls, st->last_batch_ms,
+                 st->cublas_calls, st->lt_tune_scratch_allocs, st->last_batch_ms,
                  st->cu.fn_fp8_lt_pack ? "native" : st->cu.fn_fp8_qgemm ? "portable" : "none",
                  vram_free, vram_total, st->cu.is_capturing ? 1 : 0, live_graphs,
                  st->deterministic ? 1 : 0, st->cublas.n_ws,
@@ -4340,7 +4556,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  st->is_cuda ? 0 : 1, /* cpu_fused */
                  /* CR1-W2 begin */
                  rt_pool_default_threads(&st->pool), st->pool.initialized ? st->pool.nthreads : 0,
-                 rt_tbe_scratch_bytes(st), rt_qgemm_scratch_bytes(st), st->session_dir, st->cache_dir);
+                 rt_tbe_scratch_bytes(st), rt_qgemm_scratch_bytes(st), cg_pool, st->session_dir, st->cache_dir);
                  /* CR1-W2 end */
 #ifdef ALIEN_ML_WITH_VULKAN
         rt_vk_append_info(st, payload, sizeof(payload));
@@ -4816,8 +5032,18 @@ static bool handle_line(RtState *st, int fd, char *line) {
          * byte in it stays unambiguous. A by-name cache (exec_rt) must match the whole
          * signature, so a same-named checked, custom, or differently shaped kernel can never
          * stand in for the kernel it expects. */
-#define RT_KLIST_ENTRY_MAX 640
-        static char klist_buf[RT_MAX_KERNELS * RT_KLIST_ENTRY_MAX + 16];
+        enum { RT_KLIST_ENTRY_MAX = 640 };
+        size_t count = 0;
+        for (int i = 1; i < RT_MAX_KERNELS; ++i) {
+            const RtKernel *k = &st->kernels[i];
+            if (k->in_use && k->is_ptx && k->name[0] != '\0') count++;
+        }
+        size_t cap = count * RT_KLIST_ENTRY_MAX + 1;
+        char *klist_buf = malloc(cap);
+        if (!klist_buf) {
+            send_err(fd, req_id, 0, "ERR_OOM", "KERNEL_LIST reply buffer");
+            return true;
+        }
         size_t pos = 0;
         klist_buf[0] = '\0';
         for (int i = 1; i < RT_MAX_KERNELS; ++i) {
@@ -4831,20 +5057,20 @@ static bool handle_line(RtState *st, int fd, char *line) {
                 if (aw < 0) break;
                 ap += aw;
             }
-            int w = snprintf(klist_buf + pos, sizeof(klist_buf) - pos,
+            int w = snprintf(klist_buf + pos, cap - pos,
                              "%s%s=%d @%d:%d:%" PRIu32 ":%" PRIu32 ":%" PRIu32 ":%" PRIu32 ":%s:%s:%s",
                              pos == 0 ? "" : " ", k->name, i, i, k->ptx_nparams,
                              k->bx, k->by, k->bz, k->smem_bytes, al, k->code_sha, k->name);
-            if (w < 0 || pos + (size_t)w >= sizeof(klist_buf)) {
+            if (w < 0 || (size_t)w >= cap - pos) {
                 /* Never send a truncated (and possibly misnumbered) entry. */
-                klist_buf[pos] = '\0';
+                free(klist_buf);
                 send_err(fd, req_id, 0, "ERR_INTERNAL", "KERNEL_LIST overflow");
                 return true;
             }
             pos += (size_t)w;
         }
-#undef RT_KLIST_ENTRY_MAX
         send_ok(fd, req_id, klist_buf);
+        free(klist_buf);
         return true;
     }
     if (strcmp(verb, "KERNEL_LOAD") == 0) {
@@ -4927,11 +5153,16 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         int64_t kid = 0, gx = 0, gy = 0, gz = 0, bx = 0, by = 0, bz = 0, chk = 0, nargs = 0;
+        uint32_t dyn_smem = 0u;
+        bool smem_ok = true;
         if (!rt_parse_i64(toks[3], &kid) || !rt_parse_i64(toks[4], &gx) || !rt_parse_i64(toks[5], &gy) ||
             !rt_parse_i64(toks[6], &gz) || !rt_parse_i64(toks[7], &bx) || !rt_parse_i64(toks[8], &by) ||
             !rt_parse_i64(toks[9], &bz) || !rt_parse_i64(toks[10], &chk) || !rt_parse_i64(toks[11], &nargs) ||
             kid <= 0 || kid >= RT_MAX_KERNELS || (chk != 0 && chk != 1) ||
-            nargs < 0 || nargs > RT_MAX_KERNEL_ARGS || ntoks != 12 + (int)nargs ||
+            nargs < 0 || nargs > RT_MAX_KERNEL_ARGS ||
+            (ntoks != 12 + (int)nargs &&
+             !(ntoks == 13 + (int)nargs && (smem_ok = rt_parse_smem_opt(toks[12 + (int)nargs], &dyn_smem)))) ||
+            !smem_ok ||
             gx < 1 || gx > (int64_t)UINT32_MAX || gy < 1 || gy > (int64_t)UINT32_MAX ||
             gz < 1 || gz > (int64_t)UINT32_MAX || bx < 1 || bx > (int64_t)UINT32_MAX ||
             by < 1 || by > (int64_t)UINT32_MAX || bz < 1 || bz > (int64_t)UINT32_MAX) {
@@ -4955,7 +5186,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
         RtSlot *kptrs[RT_MAX_KERNEL_ARGS];
         rt_kernel_slot_ptrs(st, (int)nargs, kslots, kptrs);
         if (!rt_kernel_launch(st, (int)kid, (uint32_t)gx, (uint32_t)gy, (uint32_t)gz,
-                              (uint32_t)bx, (uint32_t)by, (uint32_t)bz, chk != 0,
+                              (uint32_t)bx, (uint32_t)by, (uint32_t)bz, dyn_smem, chk != 0,
                               !st->cu.is_capturing, false, (int)nargs, kargs, kptrs, &eflag, NULL, errcode, errbuf, sizeof(errbuf))) {
             send_err(fd, req_id, 0, st->poisoned ? "ERR_SESSION_POISONED" : (errcode[0] ? errcode : "ERR_INTERNAL"), errbuf);
             return true;
@@ -5030,6 +5261,8 @@ static bool handle_line(RtState *st, int fd, char *line) {
         send_ok(fd, req_id, NULL);
         return true;
     }
+    /* CR11-W5: PLAN_CG_PATCH, CU_POOL_TRIM, CU_POOL_CAP, CU_POOL_STATS. */
+    if (rt_handle_cg_pool_verbs(st, fd, req_id, verb, toks, ntoks)) return true;
     if (strcmp(verb, "PLAN_INFO") == 0) {
         int plan_id = 0;
         RtCompiledPlan *pl = NULL;
@@ -5038,7 +5271,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         /* CR1-W3 begin */
-        char payload[512]; /* CR3-W1: room for the zero-copy replay counters */
+        char payload[1024]; /* CR3-W1 / CR11-W5: room for the zero-copy replay and patch counters */
         /* CR1-W3 end */
         rt_plan_info_payload(pl, payload, sizeof(payload));
         send_ok(fd, req_id, payload);
@@ -5646,6 +5879,7 @@ int main(int argc, char **argv) {
     st->handle_seed &= RT_HANDLE_GEN_MASK;
     const char *env_det = getenv("ALIEN_ML_DETERMINISTIC");
     st->deterministic = env_det && strcmp(env_det, "1") == 0;
+    rt_cu_pool_cap_from_env(st); /* CR11-W5 */
 
     char errbuf[256] = {0};
     if (metal && !rt_mtl_init(st, device_id, errbuf, sizeof(errbuf))) return rt_mtl_fail_no_metal(st, errbuf);

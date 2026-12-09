@@ -14,9 +14,11 @@
 ;;;                            order
 ;;; Every result equals the single-node reference (dist-aql-oracle-*) over the union of the shards' rows: a join
 ;;; emits probe ++ build for every match in build order (NULL / NaN keys never match, LEFT pads with NULLs exactly
-;;; like db.aql aql-hash-join), ordered by probe pk. Pages are cursor-paginated per shard, so no reply exceeds the
-;;; frame limit; a build relation whose request would not fit one frame fails closed (nil), as does a malformed or
-;;; refused request.
+;;; like db.aql aql-hash-join), ordered by probe pk. Pages are cursor-paginated per shard and bounded by rows and
+;;; bytes, so no reply exceeds the frame limit however wide the joined rows or skewed the build keys (one probe row's
+;;; matches may span several pages); a build relation whose request would not fit one frame fails closed (nil), as
+;;; does a malformed or refused request, and so does a join emitting a non-finite REAL (joined rows travel in the
+;;; canonical db.types row codec, which rejects NaN and infinities). An empty pk range is answered without a round.
 (module db.acr_dist_aql_join
   (export
     dist-aql-broadcast-join dist-aql-copart-join dist-aql-copart-agg dist-aql-sec-idx-eq dist-aql-sec-idx-range
@@ -36,39 +38,51 @@
   ;; Largest request body (frame limit minus headroom for the bounds, the predicate and the frame header).
   (def- body-cap () -> i64 (fx- (rpc/alnr-frame-limit) 65536))
 
+  ;; True when no key can lie in [lo, hi] (keys are non-negative): such a query is answered without a round.
+  (def- empty-range-p ((lo i64) (hi i64)) -> bool (fx< hi (if (fx< lo 0) 0 lo)))
+
   ;; SELECT kv.*, b.* FROM kv [LEFT] JOIN build b ON kv[pcol] = b[bcol] WHERE kv.id BETWEEN lo AND hi AND p
   ;; ORDER BY kv.id LIMIT limit (limit < 0: all): the build relation (rows of width values) is broadcast to every
   ;; primary, joined against the shard's own rows in parallel and merged in pk order (build order within one probe
-  ;; row). nil when the build side is too large for one request, the shape is invalid or a shard failed.
+  ;; row; one probe row's matches may span several pages). nil when the build side is too large for one request, the
+  ;; shape is invalid or a shard failed.
   (def dist-aql-broadcast-join ((s daq/DaqSess) (lo i64) (hi i64) (p aq/AqlPred) (pcol i64) (build (list (vec dbt/DbVal))) (bcol i64)
                                 (width i64) (left bool) (limit i64)) -> (pair daq/DaqSess (? (list (vec dbt/DbVal)))) !actors
     (let ((bs (pq/daq-enc-build build width)) (n (len build)))
-      (if (or (fx< width 1) (fx> width 64) (fx< pcol 0) (fx< bcol 0) (fx>= bcol width) (fx> n (pq/daq-max-build)) (fx> (len bs) (body-cap)))
-        (cons s nil)
-        (daq/dist-aql-paged s lo limit
-          (lambda ((c i64) (k i64)) -> (pair i64 str) (cons (pq/daq-op-bjoin) (pq/daq-bjoin-body c hi k left pcol bcol width n bs p)))))))
+      (cond ((or (fx< width 1) (fx> width 64) (fx< pcol 0) (fx< bcol 0) (fx>= bcol width) (fx> n (pq/daq-max-build)) (fx> (len bs) (body-cap)))
+             (cons s nil))
+            ((empty-range-p lo hi) (cons s nil))
+            (t (daq/dist-aql-paged s lo limit
+                 (lambda ((c i64) (k i64) (sk i64)) -> (pair i64 str) (cons (pq/daq-op-bjoin) (pq/daq-bjoin-body c hi k sk left pcol bcol width n bs p))))))))
 
   ;; SELECT kv.id, kv.val, kv.ver, doc.body FROM kv JOIN doc ON kv.id = doc.id WHERE kv.id BETWEEN lo AND hi AND p
   ;; (p over the joined row) ORDER BY kv.id LIMIT limit: every pair is joined inside its shard (co-partitioned on the
   ;; route key) and only joined rows travel; nil when a shard failed.
   (def dist-aql-copart-join ((s daq/DaqSess) (lo i64) (hi i64) (p aq/AqlPred) (limit i64)) -> (pair daq/DaqSess (? (list (vec dbt/DbVal)))) !actors
-    (daq/dist-aql-paged s lo limit (lambda ((c i64) (k i64)) -> (pair i64 str) (cons (pq/daq-op-cjoin) (pq/daq-cjoin-body c hi k nil p)))))
+    (if (empty-range-p lo hi) (cons s nil)
+      (daq/dist-aql-paged s lo limit (lambda ((c i64) (k i64) (_h i64)) -> (pair i64 str) (cons (pq/daq-op-cjoin) (pq/daq-cjoin-body c hi k nil p))))))
 
   ;; COUNT(*), SUM(kv.val) and SUM(length(doc.body)) of the same co-partitioned join, pushed down as one partial per
   ;; shard and summed at the coordinator (61-bit overflow fails closed); nil when a shard failed.
   (def dist-aql-copart-agg ((s daq/DaqSess) (lo i64) (hi i64) (p aq/AqlPred)) -> (pair daq/DaqSess (? (tuple i64 i64 i64))) !actors
-    (if (fx> lo hi) (cons s (vec 0 0 0))
+    (if (empty-range-p lo hi) (cons s (vec 0 0 0))
       (let ((r (daq/dist-aql-broadcast s (list (cons (pq/daq-op-cjoin) (pq/daq-cjoin-body (if (fx< lo 0) 0 lo) hi 1 t p))))))
         (cons (car r) (if (null (cdr r)) nil (sum-parts (cdr r) 0 0 0))))))
 
-  ;; Sum of the CJOIN aggregate replies; nil when one is malformed or a sum overflows.
+  ;; Sum of the CJOIN aggregate replies; nil when one is malformed or any 61-bit accumulation overflows.
   (def- sum-parts ((rss (list (list str))) (n i64) (sm i64) (nb i64)) -> (? (tuple i64 i64 i64))
     (if (null rss) (vec n sm nb)
       (let ((x (pq/daq-dec-cjoin-agg (car (car rss)))))
-        (if (null x) nil
-          (match (dbt/db-i64-add sm (at x 1))
-            ((res/Ok z) (sum-parts (cdr rss) (fx+ n (at x 0)) z (fx+ nb (at x 2))))
-            ((res/Err _) nil))))))
+        (if (or (null x) (fx< (at x 0) 0) (fx< (at x 2) 0)) nil
+          (match (dbt/db-i64-add n (at x 0))
+            ((res/Err _) nil)
+            ((res/Ok n2)
+             (match (dbt/db-i64-add sm (at x 1))
+               ((res/Err _) nil)
+               ((res/Ok sm2)
+                (match (dbt/db-i64-add nb (at x 2))
+                  ((res/Err _) nil)
+                  ((res/Ok nb2) (sum-parts (cdr rss) n2 sm2 nb2)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Secondary-Index Scatter-Gather
@@ -77,7 +91,8 @@
   ;; SELECT * FROM kv WHERE val BETWEEN vlo AND vhi AND id BETWEEN lo AND hi ORDER BY id LIMIT limit: each shard
   ;; locates its matches through its sorted (val, pk) index and pages them out in pk order; nil when a shard failed.
   (def dist-aql-sec-idx-range ((s daq/DaqSess) (vlo i64) (vhi i64) (lo i64) (hi i64) (limit i64)) -> (pair daq/DaqSess (? (list (vec dbt/DbVal)))) !actors
-    (daq/dist-aql-paged s lo limit (lambda ((c i64) (k i64)) -> (pair i64 str) (cons (pq/daq-op-sidx) (pq/daq-sidx-body c hi k vlo vhi)))))
+    (if (empty-range-p lo hi) (cons s nil)
+      (daq/dist-aql-paged s lo limit (lambda ((c i64) (k i64) (_h i64)) -> (pair i64 str) (cons (pq/daq-op-sidx) (pq/daq-sidx-body c hi k vlo vhi))))))
 
   ;; SELECT * FROM kv WHERE val = v AND id BETWEEN lo AND hi ORDER BY id LIMIT limit (the range lookup with vlo = vhi).
   (def dist-aql-sec-idx-eq ((s daq/DaqSess) (v i64) (lo i64) (hi i64) (limit i64)) -> (pair daq/DaqSess (? (list (vec dbt/DbVal)))) !actors

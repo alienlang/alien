@@ -1436,8 +1436,14 @@ fn xa_air_l_finish_args_simple(tag: Val, data: Val, vnames: Val, kstk: Val, st: 
         let want_mv = nth(1, data);
         xa_air_l_return(vec![sym("mv"), vnames], in_tail, want_mv, kstk, st)
     } else if al_eq(tag, sym("prim-h")) {
-        let r = xa_air_l_emit1("v", "val", nth(0, data), xa_air_l_map_vars(vnames, None), st);
-        xa_air_l_return(vec![sym("ok"), head(r)], nth(1, data), nth(2, data), kstk, tail(r))
+        let op = nth(0, data);
+        let r = xa_air_l_emit1("v", "val", op, xa_air_l_map_vars(vnames, None), st);
+        let st1 = if (op == "h.vec.new") {
+            xa_vlin_sv_put_vs(head(r), 104, xa_list_len(vnames), tail(r))
+        } else {
+            tail(r)
+        };
+        xa_air_l_return(vec![sym("ok"), head(r)], nth(1, data), nth(2, data), kstk, st1)
     } else if al_eq(tag, sym("prim-pair2")) {
         let r1 = xa_air_l_emit1("v", "val", nth(0, data), vec![vec![sym("var"), head(vnames)]], st);
         let r2 = xa_air_l_emit1("v", "val", nth(1, data), vec![vec![sym("var"), head(r1)]], tail(r1));
@@ -1746,8 +1752,14 @@ fn xa_air_l_finish_args_call_rt(data: Val, vnames: Val, kstk: Val, st: Val) -> V
         let r = xa_air_l_emit_ffi_scalar(rt_name, vnames, st1);
         xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
     } else {
-        let r = xa_air_l_emit1_attrs("r", "val", "call.rt", call_args, attrs, st1);
-        xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
+        let svr = xa_vlin_sv_try_call_rt(rt_name, vnames, st1);
+        if (!svr.is_none()) {
+            xa_air_l_return(vec![sym("ok"), head(svr)], in_tail, want_mv, kstk, tail(svr))
+        } else {
+            let r = xa_air_l_emit1_attrs("r", "val", "call.rt", call_args, attrs, st1);
+            let st2 = xa_vlin_sv_note_rt_res(rt_name, vnames, head(r), tail(r));
+            xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, st2)
+        }
     }
 }
 
@@ -1784,7 +1796,10 @@ fn xa_air_l_finish_args_call_fn(data: Val, vnames: Val, kstk: Val, st: Val) -> V
     let callee_rty = (if rcc.is_none() { "val" } else { tail(rcc) });
     let rty_ok = (callee_rty == xa_air_l_rcc_cur_rty(st0));
     let tg = xa_air_l_tail_retguard_kind(st0);
-    let bm = xa_bor_utbl_bmask(fname, xa_air_l_nth_or_nil(xa_air_l_st_fbip(st0), 5));
+    let bm = xa_bor_utbl_bmask(
+        xa_air_l_dual_root(fname, xa_air_l_st_fnsigs(st0)),
+        xa_air_l_nth_or_nil(xa_air_l_st_fbip(st0), 5)
+    );
     let battrs = (if (bm > 0) { vec![vec!["bmask", bm]] } else { None });
     if (xa_list_len(vnames) > 1030) {
         xa_air_l_cont(vec![sym("err"), "Too many call arguments (max 1030)"], kstk, st0)
@@ -1872,7 +1887,7 @@ fn xa_air_l_finish_args_call_fn(data: Val, vnames: Val, kstk: Val, st: Val) -> V
     } else if (retcnt == 1) {
         let rg0 = (if (pairp(callee_rg) && tail(callee_rg).is_none()) { head(callee_rg) } else { None });
         let r = xa_air_l_emit_call1_attrs(fname, vargs, rg0, battrs, st0);
-        xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, xa_air_l_sacc_note(head(r), rg0, tail(r)))
+        xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, xa_vlin_sv_note_retguard(head(r), rg0, xa_air_l_sacc_note(head(r), rg0, tail(r))))
     } else {
         let r = xa_air_l_emit_mv(
             "r",
@@ -3328,7 +3343,7 @@ pub fn xa_air_l_known_struct_map(kst: Val, env: Val, acc: Val) -> Val {
         let it = head(kst);
         let vh = xa_sb_get_val(nth(0, it), env);
         let tag = nth(1, it);
-        xa_air_l_known_struct_map(tail(kst), env, (if (!stringp(vh)) { acc } else { (if al_eq(tag, sym("st")) { xa_sb_put(xa_air_l_sacc_key(vh), nth(2, it), acc) } else { (if (numberp(tag) || al_eq(tag, sym("opt"))) { xa_sb_put(vh, cons(tag, nth(2, it)), acc) } else { acc }) }) }))
+        xa_air_l_known_struct_map(tail(kst), env, (if al_eq(tag, sym("notc")) { xa_sb_put(" ?notc", true, acc) } else { (if (!stringp(vh)) { acc } else { (if al_eq(tag, sym("st")) { xa_sb_put(xa_air_l_sacc_key(vh), nth(2, it), acc) } else { (if al_eq(tag, sym("vs")) { xa_sb_put(xa_vlin_sv_vs_key(vh), nth(2, it), acc) } else { (if (numberp(tag) || al_eq(tag, sym("opt"))) { xa_sb_put(vh, cons(tag, nth(2, it)), acc) } else { acc }) }) }) }) }))
     }
 }
 

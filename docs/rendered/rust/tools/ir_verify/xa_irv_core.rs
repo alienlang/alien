@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 103 fns, 0 structs | 13 effectful]
+// [Alien pure view (rust) | 112 fns, 0 structs | 13 effectful]
 // effects: sys-exec=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1378,9 +1378,9 @@ pub fn xav_build_mask_map_loop<K, V>(xs: Vec<K>, mask: V, m: HashMap<K, V>) -> H
     }), m, xs)
 }
 
-/// Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers and the 0/1
+/// Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers, the 0/1
 /// in-place probes the inline FBIP fast paths call (`rt_w1d_in_nursery`, `rt_w1d_strbuf_writable`,
-/// `rt_w1d_vec_writable`; x86-64 normally expands the first and last inline, but a real call stays raw).
+/// `rt_w1d_vec_writable`), and the raw-pointer vector scratch helpers (which return their `rdi` frame buffer in `rax`).
 pub fn xav_rt_i64_unbox_p(tgt: Val) -> Val {
     (
         (tgt == "rt_val_to_i64") ||
@@ -1388,7 +1388,10 @@ pub fn xav_rt_i64_unbox_p(tgt: Val) -> Val {
             (tgt == "rt_val_to_raw_i64") ||
             (
                 (tgt == "rt_w1d_in_nursery") ||
-                ((tgt == "rt_w1d_strbuf_writable") || (tgt == "rt_w1d_vec_writable"))
+                (
+                    (tgt == "rt_w1d_strbuf_writable") ||
+                    ((tgt == "rt_w1d_vec_writable") || (xav_amir_vec_scratch_size(tgt) > 0))
+                )
             )
         )
     )
@@ -1477,13 +1480,21 @@ pub fn xav_rt_strict_noalloc_set() -> XaiStrSet {
         "rt_b_bytes_byte",
         "rt_b_bytes_find_non_ascii",
         "rt_b_bytes_find_byte_in",
+        "rt_b_crc32_ieee_str",
+        "rt_b_crc32_ieee_u8_vec",
+        "rt_b_adler32_update",
+        "rt_b_adler32_combine",
         "rt_b_bytes_find_json_special",
         "rt_b_bytes_skip_json_ws",
+        "rt_b_bytes_find_html_special",
         "rt_w1d_strbuf_writable",
         "rt_w1d_in_nursery",
         "rt_w1d_vec_writable",
         "rt_b_i32_vec_ref",
         "rt_b_u8_vec_ref",
+        "rt_b_u8_vec_u16_at",
+        "rt_b_u8_vec_u32_at",
+        "rt_b_u8_vec_u56_at",
         "rt_b_u8_vec_find",
         "rt_b_u8_vec_sum",
         "rt_b_nth",
@@ -1514,6 +1525,7 @@ pub fn xav_rt_strict_noalloc_set() -> XaiStrSet {
         "rt_ryu_ent_mv",
         "rt_slice_chk",
         "rt_sha256_blocks_shani",
+        "rt_sha1_blocks_shani",
         "rt_ffi_find_json_special",
         "rt_ffi_skip_json_ws",
         "rt_ffi_span_eq",
@@ -1717,6 +1729,9 @@ pub fn xav_rt_xmm_preserve_set() -> XaiStrSet {
         "rt_b_u8_vec_make",
         "rt_b_u8_vec_from_list",
         "rt_b_u8_vec_ref",
+        "rt_b_u8_vec_u16_at",
+        "rt_b_u8_vec_u32_at",
+        "rt_b_u8_vec_u56_at",
         "rt_b_u8_vec_set",
         "rt_fbip_u8_vec_set",
         "rt_b_u8_vec_sum",
@@ -1948,6 +1963,8 @@ pub fn xav_call_clobber_masks(lbl: Val, rt_tbls: Vec<Val>, fn_mv_min: XaiStrIntM
         (4038, 1, 0, 0)
     } else if xmm_part.contains_key(lbl) {
         (4038, 1, xmm_part.get(lbl), 0)
+    } else if (xav_amir_vec_scratch_size(lbl) > 0) {
+        (4038, 65537, 65535, 0)
     } else {
         (4038, 1, 65535, 0)
     }
@@ -1966,6 +1983,64 @@ pub fn xav_i32_ok_p(x: Val) -> bool {
 /// Check that a 64-bit immediate is an exact integer (never an f64) within signed/unsigned 64-bit bounds.
 pub fn xav_i64_ok_p(x: Val) -> bool {
     (numberp(x) && ((!f64p(x)) && ((x >= -9223372036854775808) && (x <= 18446744073709551615i128))))
+}
+
+/// Check exact arity and register/immediate classes for the W13-D numeric MIR forms.
+pub fn xav_check_fpx_inst(ins: Val, fn_name: String, idx: i64, op: i64, alen: i64) -> Option<String> {
+    let s = xav_i2(ins);
+    let u = xav_i3(ins);
+    let ok = if al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) {
+        {
+            match op {
+                215 | 216 => {
+                    if (alen == 4) {
+                        (if al_truthy(&(xav_reg_ok_p(s))) { xav_reg_ok_p(u) } else { None })
+                    } else {
+                        None
+                    }
+                }
+                220 => {
+                    if (alen == 3) {
+                        (if al_truthy(&(fixnump(s))) { ((s >= 0) && (s <= 255)) } else { None })
+                    } else {
+                        None
+                    }
+                }
+                221 | 223 => {
+                    if (alen == 4) {
+                        if al_truthy(&(xav_reg_ok_p(s))) {
+                            (if al_truthy(&(fixnump(u))) { ((u >= 0) && (u <= 255)) } else { None })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                226 => {
+                    if (alen == 4) {
+                        if al_truthy(&(xav_reg_ok_p(s))) {
+                            (if al_truthy(&(fixnump(u))) { (u == 0) } else { None })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => {
+                    (if (alen == 3) { xav_reg_ok_p(s) } else { None })
+                }
+            }
+        }
+    } else {
+        None
+    };
+    if al_truthy(&(ok)) {
+        None
+    } else {
+        concat(fn_name, "@", idx.to_string(), ": invalid numeric SIMD operand in op ", op.to_string())
+    }
 }
 
 /// Check that a branch, call, or RIP-relative label operand is a non-empty string or numeric ID.
@@ -2126,7 +2201,7 @@ fn xav_check_inst_operands(ins: Val, fn_name: String, idx: i64, op: Val, alen: i
                 concat(fn_name, "@", idx.to_string(), ": invalid mov-ripr operand")
             }
         }
-        18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 138 | 207 => {
+        18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 138 | 207 | 235 | 236 | 238 => {
             if ((alen == 2) && al_truthy(&(xav_reg_ok_p(xav_i1(ins))))) {
                 None
             } else {
@@ -2140,7 +2215,7 @@ fn xav_check_inst_operands(ins: Val, fn_name: String, idx: i64, op: Val, alen: i
                 concat(fn_name, "@", idx.to_string(), ": invalid push-i imm32")
             }
         }
-        21 | 50 | 51 | 52 | 53 | 54 | 55 | 68 | 75 | 103 | 104 | 105 => {
+        21 | 50 | 51 | 52 | 53 | 54 | 55 | 68 | 75 | 103 | 104 | 105 | 227 | 228 | 229 | 230 | 231 | 232 | 233 | 234 | 237 => {
             if (alen == 1) {
                 None
             } else {
@@ -2271,7 +2346,7 @@ fn xav_check_inst_operands_b(ins: Val, fn_name: String, idx: i64, op: Val, alen:
             }
         }
         108 | 109 | 110 | 113 | 123 | 124 | 125 | 129 | 130 | 131 => {
-            if ((alen == 4) &&
+            if (((alen == 4) || ((alen == 5) && ((op == 110) || (op == 125)) && (nth(4, ins) == 0))) &&
                 al_truthy(&(xav_reg_ok_p(nth(1, ins)))) &&
                 al_truthy(&(xav_reg_ok_p(nth(2, ins)))) &&
                 al_truthy(&(xav_reg_ok_p(nth(3, ins))))) {
@@ -2359,14 +2434,22 @@ fn xav_inst_needs_ubnd_p(ins: Vec<Val>, op: i64) -> bool {
     } else if (((op == 5) || (op == 6)) && pairp(tail(ins)) && pairp(tail(tail(ins)))) {
         let tgt = xav_i2(ins);
         if stringp(tgt) {
-            (if (tgt == "rt_call_clo") { true } else { xav_rt_variadic_name_p(tgt) })
+            if (tgt == "rt_call_clo") {
+                true
+            } else {
+                (if (tgt == "rt_f16_widen_v") { true } else { xav_rt_variadic_name_p(tgt) })
+            }
         } else {
             None
         }
     } else if (((op == 7) || (op == 8) || (op == 9)) && pairp(tail(ins))) {
         let tgt = xav_i1(ins);
         if stringp(tgt) {
-            (if (tgt == "rt_call_clo") { true } else { xav_rt_variadic_name_p(tgt) })
+            if (tgt == "rt_call_clo") {
+                true
+            } else {
+                (if (tgt == "rt_f16_widen_v") { true } else { xav_rt_variadic_name_p(tgt) })
+            }
         } else {
             None
         }
@@ -2376,11 +2459,12 @@ fn xav_inst_needs_ubnd_p(ins: Vec<Val>, op: i64) -> bool {
 }
 
 /// True when MIR instruction `ins` (opcode `op`) can read `cd.ptr60` or distinguish `'nfx` from `'nfx-nil`
-/// (`and-rr`, non-tag `and-ri`, lock RMW, GPR->XMM, XMM/YMM loads, `mov-ripr`, writable-TC `mov-gsr`, or `'tcb` base load `gs:[0]`).
+/// (`cmp-ri`, whose `r != 7` edge clears a nil-only `nfx` (xav-nonnil-guard-edge), `and-rr`, non-tag `and-ri`, lock RMW,
+/// GPR->XMM, XMM/YMM loads, `mov-ripr`, writable-TC `mov-gsr`, or `'tcb` base load `gs:[0]`).
 // local
 fn xav_inst_needs_ptr60_p(ins: Vec<Val>, op: i64) -> bool {
     match op {
-        17 | 26 | 72 | 73 | 74 | 79 | 81 | 92 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 | 171 => {
+        10 | 17 | 26 | 72 | 73 | 74 | 79 | 81 | 92 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 | 171 => {
             true
         }
         31 => {
@@ -2634,6 +2718,357 @@ pub fn xav_block_succs(b: i64, nb: i64, bmap: XaiBlkVec, imap: XaiInstVec, llist
         } else {
             (fall, None, None)
         }
+    }
+}
+
+/// Rows `(KEY PRED (add EDGE ...) (remove EDGE ...))`: KEY an AIR-L op or terminator, or `(fn KIND)` for a
+/// function-level emission owned by no occurrence; PRED names the backend predicate under which the row applies.
+pub fn xav_x64_lower_edges() -> Vec<Val> {
+    vec![
+        vec![
+            "l.sdiv",
+            sym("always"),
+            vec![sym("add"), vec![sym("call"), "rt_div_zero"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "l.udiv",
+            sym("always"),
+            vec![sym("add"), vec![sym("call"), "rt_div_zero"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "l.srem",
+            sym("always"),
+            vec![sym("add"), vec![sym("call"), "rt_div_zero"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "l.urem",
+            sym("always"),
+            vec![sym("add"), vec![sym("call"), "rt_div_zero"]],
+            vec![sym("remove")]
+        ],
+        vec!["l.alloc", sym("always"), vec![sym("add"), vec![sym("call"), "rt_alloc"]], vec![sym("remove")]],
+        vec![
+            "l.alloc.fill",
+            sym("always"),
+            vec![sym("add"), vec![sym("call"), "rt_alloc"], vec![sym("call"), "rt_rem_slot"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "l.store.wb",
+            sym("always"),
+            vec![sym("add"), vec![sym("call"), "rt_rem_slot"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "h.clo.new",
+            sym("always"),
+            vec![sym("add"), vec![sym("call"), "rt_alloc_clo"], vec![sym("call"), "rt_rem_slot"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "call.clo",
+            sym("always"),
+            vec![sym("add"), vec![sym("call"), "rt_call_clo"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "h.mv.call",
+            sym("always"),
+            vec![sym("add"), vec![sym("call"), "rt_call_clo"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "h.arena.enter",
+            sym("always"),
+            vec![sym("add"), vec![sym("call"), "rt_arena_enter"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "h.arena.exit",
+            sym("one-value"),
+            vec![sym("add"), vec![sym("call"), "rt_arena_exit"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "h.arena.exit",
+            sym("multi-value"),
+            vec![sym("add"), vec![sym("call"), "rt_arena_exit_mv"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "h.catch.enter",
+            sym("always"),
+            vec![sym("add"), vec![sym("call"), "rt_err_catch_depth"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "call.rt",
+            sym("rt-in-nursery-1x1"),
+            vec![sym("add")],
+            vec![sym("remove"), vec![sym("call"), "rt_w1d_in_nursery"]]
+        ],
+        vec![
+            "call.rt",
+            sym("rt-vec-writable-1x1"),
+            vec![sym("add")],
+            vec![sym("remove"), vec![sym("call"), "rt_w1d_vec_writable"]]
+        ],
+        vec![
+            "br",
+            sym("fused-writable-probe"),
+            vec![sym("add")],
+            vec![
+                sym("remove"),
+                vec![sym("call"), "rt_w1d_in_nursery"],
+                vec![sym("call"), "rt_w1d_vec_writable"]
+            ]
+        ],
+        vec![
+            "tailcall.clo",
+            sym("unguarded"),
+            vec![sym("add"), vec![sym("call"), "rt_call_clo"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "tailcall.clo",
+            sym("guarded"),
+            vec![
+                sym("add"),
+                vec![sym("call"), "rt_call_clo"],
+                vec![sym("tail"), "rt_tail_guard"],
+                vec![sym("call"), "rt_tail_guard_chk"]
+            ],
+            vec![sym("remove")]
+        ],
+        vec![
+            "tailcall",
+            sym("self-unguarded"),
+            vec![sym("add")],
+            vec![sym("remove"), vec![sym("tail"), "F"]]
+        ],
+        vec![
+            "tailcall",
+            sym("guarded"),
+            vec![sym("add"), vec![sym("addr"), "F"], vec![sym("tail"), "rt_tail_guard"]],
+            vec![sym("remove"), vec![sym("tail"), "F"]]
+        ],
+        vec![
+            "tailcall.u",
+            sym("self-unguarded"),
+            vec![sym("add")],
+            vec![sym("remove"), vec![sym("tail"), "F"]]
+        ],
+        vec![
+            "tailcall.u",
+            sym("guarded"),
+            vec![sym("add"), vec![sym("addr"), "F"], vec![sym("tail"), "rt_tail_guard"]],
+            vec![sym("remove"), vec![sym("tail"), "F"]]
+        ],
+        vec![
+            "tailcall.rt",
+            sym("self-unguarded"),
+            vec![sym("add")],
+            vec![sym("remove"), vec![sym("tail"), "F"]]
+        ],
+        vec![
+            "tailcall.rt",
+            sym("guarded"),
+            vec![sym("add"), vec![sym("addr"), "F"], vec![sym("tail"), "rt_tail_guard"]],
+            vec![sym("remove"), vec![sym("tail"), "F"]]
+        ],
+        vec![
+            "tailcall.rt",
+            sym("variadic"),
+            vec![sym("add"), vec![sym("call"), "F"], vec![sym("call"), "rt_tail_guard_chk"]],
+            vec![sym("remove"), vec![sym("tail"), "F"]]
+        ],
+        vec!["trap", sym("type"), vec![sym("add"), vec![sym("call"), "rt_err_type"]], vec![sym("remove")]],
+        vec!["trap", sym("pair"), vec![sym("add"), vec![sym("call"), "rt_err_pair"]], vec![sym("remove")]],
+        vec!["trap", sym("int"), vec![sym("add"), vec![sym("call"), "rt_err_not_num"]], vec![sym("remove")]],
+        vec!["trap", sym("i64"), vec![sym("add"), vec![sym("call"), "rt_err_i64_val"]], vec![sym("remove")]],
+        vec!["trap", sym("bounds"), vec![sym("add"), vec![sym("call"), "rt_prim_oob"]], vec![sym("remove")]],
+        vec!["trap", sym("arity"), vec![sym("add"), vec![sym("call"), "rt_err_arity"]], vec![sym("remove")]],
+        vec![
+            "trap",
+            sym("overflow"),
+            vec![sym("add"), vec![sym("call"), "rt_err_i64raw_ovf"]],
+            vec![sym("remove")]
+        ],
+        vec!["trap", sym("cap"), vec![sym("add"), vec![sym("call"), "rt_sb_cap_err"]], vec![sym("remove")]],
+        vec![
+            "trap",
+            sym("stack"),
+            vec![sym("add"), vec![sym("call"), "rt_sb_stack_err"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "trap",
+            sym("fuel"),
+            vec![sym("add"), vec![sym("call"), "rt_sandbox_fuel_err"]],
+            vec![sym("remove")]
+        ],
+        vec!["trap", sym("oom"), vec![sym("add"), vec![sym("call"), "rt_gc_oom"]], vec![sym("remove")]],
+        vec!["trap", sym("user"), vec![sym("add"), vec![sym("call"), "rt_b_error"]], vec![sym("remove")]],
+        vec![
+            "unreachable",
+            sym("always"),
+            vec![sym("add"), vec![sym("call"), "rt_err_type"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "h.catch-ret",
+            sym("values-0-1"),
+            vec![sym("add"), vec![sym("tail"), "rt_unwind_return"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "h.catch-ret",
+            sym("values-n"),
+            vec![sym("add"), vec![sym("cjmp"), "rt_unwind_return"], vec![sym("call"), "rt_arena_unwind_to"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            vec![sym("fn"), sym("prologue")],
+            sym("stack-guard"),
+            vec![sym("add"), vec![sym("cjmp"), "rt_sb_stack_err"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            vec![sym("fn"), sym("prologue")],
+            sym("frame-above-i32"),
+            vec![sym("add"), vec![sym("tail"), "rt_sb_stack_err"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            vec![sym("fn"), sym("prologue")],
+            sym("sandbox-fuel"),
+            vec![sym("add"), vec![sym("cjmp"), "rt_sandbox_fuel_err"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            vec![sym("fn"), sym("loop-header")],
+            sym("sandbox-fuel-frameless"),
+            vec![sym("add"), vec![sym("cjmp"), "rt_sandbox_fuel_err"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            vec![sym("fn"), sym("loop-header")],
+            sym("sandbox-fuel-framed"),
+            vec![sym("add"), vec![sym("call"), "rt_sandbox_fuel_err"]],
+            vec![sym("remove")]
+        ]
+    ]
+}
+
+/// Runtime names the x86-64 selectors only compare and never emit as an edge: the syscall name table, the `nogc` /
+/// `nhr` whitelists, the noreturn-label predicate, the stack-guard matcher, name-prefix tests and the JIT-only init.
+pub fn xav_x64_lower_edge_non_edges() -> Vec<Val> {
+    vec![
+        "rt_sigaction",
+        "rt_err_",
+        "rt_arena_",
+        "rt_fatal_str",
+        "rt_prim_oob_val",
+        "rt_map_get_str_range",
+        "rt_ffi_memset",
+        "rt_equal_bool",
+        "rt_b_recv_stash_put",
+        "rt_b_map_has_sym_raw",
+        "rt_b_map_has_raw",
+        "rt_b_map_has",
+        "rt_b_map_get_sym_raw",
+        "rt_b_map_get_raw",
+        "rt_b_map_get",
+        "rt_b_fx_sub",
+        "rt_b_fx_mul",
+        "rt_b_fx_mod",
+        "rt_b_fx_div",
+        "rt_b_fx_add",
+        "rt_b_equal",
+        "rt_w1d_strbuf_writable",
+        "rt_w2s_jit_init_freeze",
+        "rt_sha1_blocks_shani"
+    ]
+}
+
+/// RW data words the lowering reads RIP-relative (CPU feature flags): data references, never code-item edges.
+pub fn xav_x64_lower_edge_data_syms() -> Vec<Val> {
+    vec!["rt_has_fsgsbase", "rt_has_avx2_fma", "rt_has_f16c"]
+}
+
+/// True for a well-formed edge `(KIND CALLEE)` of the lowering edge table.
+// local
+fn xav_x64_edge_ok_p(e: Val) -> bool {
+    (
+        pairp(e) &&
+        (
+            (xav_list_len(e) == 2) &&
+            (
+                stringp(nth(1, e)) &&
+                (
+                    al_eq(head(e), sym("call")) ||
+                    (al_eq(head(e), sym("tail")) || (al_eq(head(e), sym("cjmp")) || al_eq(head(e), sym("addr"))))
+                )
+            )
+        )
+    )
+}
+
+/// True when every element of `es` is a well-formed edge.
+// local
+fn xav_x64_edges_ok_p(es: Val) -> bool {
+    if es.is_none() {
+        true
+    } else if al_truthy(&(xav_x64_edge_ok_p(head(es)))) {
+        xav_x64_edges_ok_p(tail(es))
+    } else {
+        None
+    }
+}
+
+/// First malformed row of the lowering edge table as a diagnostic, or "" when every row is well formed.
+pub fn xav_x64_lower_edges_err(rows: Vec<Val>) -> String {
+    if rows.is_none() {
+        ""
+    } else {
+        let r = head(rows);
+        if (pairp(r) &&
+            (xav_list_len(r) == 4) &&
+            (stringp(nth(0, r)) || pairp(nth(0, r))) &&
+            symbolp(nth(1, r)) &&
+            pairp(nth(2, r)) &&
+            al_eq(head(nth(2, r)), sym("add")) &&
+            al_truthy(&(xav_x64_edges_ok_p(tail(nth(2, r))))) &&
+            pairp(nth(3, r)) &&
+            al_eq(head(nth(3, r)), sym("remove")) &&
+            al_truthy(&(xav_x64_edges_ok_p(tail(nth(3, r))))) &&
+            (pairp(tail(nth(2, r))) || pairp(tail(nth(3, r))))) {
+            xav_x64_lower_edges_err(tail(rows))
+        } else {
+            concat("malformed x86-64 lowering edge row: ", r.to_string())
+        }
+    }
+}
+
+/// Callee names of every edge in `es` onto `acc`.
+// local
+fn xav_x64_edge_names(es: Val, acc: Val) -> Val {
+    if es.is_none() {
+        acc
+    } else {
+        xav_x64_edge_names(tail(es), cons(nth(1, head(es)), acc))
+    }
+}
+
+/// Every runtime name the table accounts for (row add / remove callees, non-edges, data symbols), for the static scan.
+pub fn xav_x64_lower_edge_names(rows: Vec<Val>, acc: Val) -> Vec<Val> {
+    if rows.is_none() {
+        append(acc, xav_x64_lower_edge_non_edges(), xav_x64_lower_edge_data_syms())
+    } else {
+        xav_x64_lower_edge_names(tail(rows), xav_x64_edge_names(tail(nth(2, head(rows))), xav_x64_edge_names(tail(nth(3, head(rows))), acc)))
     }
 }
 

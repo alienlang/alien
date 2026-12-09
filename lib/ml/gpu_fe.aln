@@ -165,7 +165,7 @@
                ((and (fx= plen 3) (ir/scalar-ty-p (nth 1 ptype)) (eq (nth 2 ptype) 'global))
                 (ok (ir/make-girparam (str pname) 'slice-ro (nth 1 ptype))))
                ((and (fx= plen 4)
-                     (ir/scalar-ty-p (nth 1 ptype))
+                     (or (ir/scalar-ty-p (nth 1 ptype)) (eq (nth 1 ptype) 'u16))
                      (eq (nth 2 ptype) 'global)
                      (eq (nth 3 ptype) 'mut))
                 (ok (ir/make-girparam (str pname) 'slice-mut (nth 1 ptype))))
@@ -945,11 +945,17 @@
               (let* ((i-pre (nth 0 (cdr ri)))
                      (i-e (nth 1 (cdr ri)))
                      (nid1 (nth 2 (cdr ri))))
-                (if (not (eq (ir/expr-ty i-e) 'i64))
-                  (err (cat "global slice index must be i64, got " (str (ir/expr-ty i-e))))
-                  (ok (list i-pre
-                            (ir/e-load-global (ir/girparam-elem-ty p) (ir/girparam-name p) i-e)
-                            nid1))))))))))
+                (cond
+                  ((eq (ir/girparam-elem-ty p) 'u16) (err "packed u16 slices support stores only"))
+                  ((not (eq (ir/expr-ty i-e) 'i64))
+                   (err (cat "global slice index must be i64, got " (str (ir/expr-ty i-e)))))
+                  (t (ok (list i-pre
+                               (ir/e-load-global (ir/girparam-elem-ty p) (ir/girparam-name p) i-e)
+                               nid1)))))))))))
+
+  ;; Element type a global-slice store writes: packed u16 slices store 32-bit words.
+  (def- girparam-store-ty ((p any)) -> sym
+    (let ((ty (ir/girparam-elem-ty p))) (if (eq ty 'u16) 'u32 ty)))
 
   ;; Lowers (shared-at smem idx) shared memory load expression.
   (def- lower-expr-shared-at ((ctx any) (env any) (nid i64) (form any) (args any)) -> (pair sym any)
@@ -1423,7 +1429,7 @@
                               (ok (list (fast-append pre (list (ir/s-set uname vty ve))) nid1)))))))))))))
           ((eq hd 'put!)
            (lower-store-stmt ctx env nid args "put!" lookup-mut-global-slice
-             ir/girparam-name ir/girparam-elem-ty i64 ir/s-store-global
+             ir/girparam-name girparam-store-ty i64 ir/s-store-global
              "put! requires 3 arguments: (put! slice idx val)"
              "put! global slice index must be i64, got "))
           ((eq hd 'shared-put!)

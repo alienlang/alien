@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 12 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 20 fns, 0 structs | 0 effectful]
 package acr_tls_pqc
 
 // Alien semantics helpers used below
@@ -54,6 +54,7 @@ func alEqual(a, b any) bool { // structural equality
 }
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -118,7 +119,7 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 
 // module acr_tls_pqc
 
-// export: tls-record-seal, tls-record-open, tls-next-traffic, tls-mldsa-level, tls-mldsa-scheme-kind, tls-mldsa-sign, tls-mldsa-verify, tls-pqc-self-check
+// export: tls-record-seal, tls-record-open, tls-next-traffic, tls-mldsa-level, tls-mldsa-scheme-kind, tls-mldsa-sign, tls-mldsa-verify, tls-pqc-self-check, tls-slot-alg, tls-slot-klen-tag, tls-slot-from-key, tls-slot-seal, tls-slot-open, tls-slot-next-traffic, tls-slot-wipe-all!
 
 // import acr_tls_crypto
 
@@ -170,6 +171,88 @@ func tlsNextTraffic(secret string, key string) []any {
 	hl := tlsCipherHashLen(cipher)
 	next := hkdfExpandLabelH(hl, secret, "traffic upd", "", hl)
 	return []any{next, tlsTrafficKey(cipher, next), tlsTrafficIv(cipher, next)}
+}
+
+// SecretSlot AEAD alg ID for a TLS 1.3 cipher suite: 4865->1 (AES-128-GCM), 4866->2 (AES-256-GCM), 4867->3 (ChaCha20).
+func tlsSlotAlg(cipher int64) int64 {
+	if (cipher == 4865) {
+		return 1
+	} else if (cipher == 4866) {
+		return 2
+	} else {
+		return 3
+	}
+}
+
+// Tagged key length matching tls-record-limit: 16 (AES-128-GCM), 33 (AES-256-GCM), 32 (ChaCha20-Poly1305).
+func tlsSlotKlenTag(cipher int64) int64 {
+	if (cipher == 4865) {
+		return 16
+	} else if (cipher == 4866) {
+		return 33
+	} else {
+		return 32
+	}
+}
+
+// Build an RFC 8446 Section 7.1 HkdfLabel info string for secret-slot-hkdf-expand / -iv12.
+// local
+func tlsHkdfLabelInfo(outLen int64, label string) string {
+	full := alCat("tls13 ", label)
+	return alCat(bytesByte((alShr(outLen, 8) & 255)), bytesByte((outLen & 255)), bytesByte(alLen(full)), full, bytesByte(0))
+}
+
+// Move a TLS traffic key (16 B, 32 B, or 33 B tagged AES-256) into a non-moving SecretSlot (0 if empty).
+func tlsSlotFromKey(k string) int64 {
+	n := alLen(k)
+	if (n == 0) {
+		return 0
+	} else if (n == 33) {
+		return secretSlotFromBytes(alSub(k, 0, 32))
+	} else {
+		return secretSlotFromBytes(k)
+	}
+}
+
+// Seal a TLS record reading the key directly from non-moving SecretSlot (zero GC-heap key copy).
+func tlsSlotSeal(cipher int64, slot int64, nonce string, aad string, plaintext string) string {
+	if ((slot <= 0) || (!(alLen(nonce) == 12)) || (alLen(plaintext) > 68719476704)) {
+		panic("TLS slot AEAD: invalid slot or nonce")
+	} else {
+		return secretSlotAeadSeal(tlsSlotAlg(cipher), slot, nonce, aad, plaintext)
+	}
+}
+
+// Open a TLS record reading the key directly from non-moving SecretSlot; nil on auth failure.
+func tlsSlotOpen(cipher int64, slot int64, nonce string, aad string, ct string) *string {
+	if ((slot <= 0) || (alLen(ct) < 16) || (!(alLen(nonce) == 12))) {
+		return nil
+	} else {
+		return secretSlotAeadOpen(tlsSlotAlg(cipher), slot, nonce, aad, ct)
+	}
+}
+
+// RFC 8446 Section 7.2 KeyUpdate directly SecretSlot -> SecretSlot: derives next traffic secret, key, and 12-B IV
+// without materializing any secret or key on the GC heap, then deterministically wipes old sec-slot and key-slot.
+func tlsSlotNextTraffic(cipher int64, secSlot int64, keySlot int64) []any {
+	halg := func() any { if (cipher == 4866) { return 2 }; return 1 }()
+	hl := func() any { if (cipher == 4866) { return 48 }; return 32 }()
+	kl := func() any { if (cipher == 4865) { return 16 }; return 32 }()
+	nsec := secretSlotHkdfExpand(halg, secSlot, tlsHkdfLabelInfo(hl, "traffic upd"), hl)
+	nkey := secretSlotHkdfExpand(halg, nsec, tlsHkdfLabelInfo(kl, "key"), kl)
+	niv := secretSlotHkdfIv12(halg, nsec, tlsHkdfLabelInfo(12, "iv"))
+	_w1 := func() any { if (keySlot > 0) { return secretSlotWipeBang(keySlot) }; return nil }()
+	_w2 := func() any { if (secSlot > 0) { return secretSlotWipeBang(secSlot) }; return nil }()
+	return []any{nsec, nkey, niv}
+}
+
+// Deterministically wipe up to four SecretSlots (0 entries are no-ops).
+func tlsSlotWipeAllBang(s1 int64, s2 int64, s3 int64, s4 int64) bool {
+	_1 := func() any { if (s1 > 0) { return secretSlotWipeBang(s1) }; return nil }()
+	_2 := func() any { if (s2 > 0) { return secretSlotWipeBang(s2) }; return nil }()
+	_3 := func() any { if (s3 > 0) { return secretSlotWipeBang(s3) }; return nil }()
+	_4 := func() any { if (s4 > 0) { return secretSlotWipeBang(s4) }; return nil }()
+	return true
 }
 
 // FIPS 204 parameter set of an ML-DSA key kind ('mldsa44, 'mldsa65, 'mldsa87), else 0.

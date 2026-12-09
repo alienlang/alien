@@ -2,9 +2,10 @@
 ;;; ---- Section 9 (continued): per-instruction AIR MIR step (CFG, stack balance, R1-R4) and its stages ----
 
 ;; Inline fast-path macro for `xav-amir-step-fpm-fast`: avoids a 10-arg call (4 `gs:[512..]` extra-args) on ~85% of
-;; instructions where `fpm` is empty, `nhr-cs3 == 0`, and `ins` cannot introduce a frame/TC/code-label entry.
+;; instructions where `fpm` is empty but for key 40 (xav-fpm-bare-p), `nhr-cs3 == 0`, and `ins` cannot introduce a
+;; frame/TC/code-label entry.
 (defmacro xav-amir-step-fpm-inline (ins prev-ins op rsp framed fpm l2b rmask wmask code-lbls nhr-cs3)
-  `(if (and (fx= (map-len ,fpm) 0) (fx= ,nhr-cs3 0)
+  `(if (and (xav-fpm-bare-p ,fpm) (fx= ,nhr-cs3 0)
             (not (or (fx= ,op 15) (fx= ,op 16) (fx= ,op 53) (fx= ,op 70) (fx= ,op 76) (fx= ,op 148)
                      (and (fx= ,op 1) (let ((_s (xav-i2 ,ins))) (or (fx= _s 4) (fx= _s 5))))
                      (and (fx= ,op 14) (let ((_b (xav-i2 ,ins))) (or (fx= _b 4) (fx= _b 5))))
@@ -21,7 +22,7 @@
 (def xav-amir-mk-stf ((ins list) prev-ins (st xai-amir-st) (sw i64) (l2b xai-str-int-map) (code-lbls xai-str-set)
                       (rsp i64) (nslots i64) (flags i64) (amask i64) (r12b i64) (vk i64) (rslots xai-rslots-map) soffs
                       (aux i64) (nfx i64) (fpm xai-fp-map) (ubnds xai-int-int-map) (um i64) (cd i64)) -> xai-amir-st
-  (let ((m (if (fx= (map-len fpm) 0) 0 (fxor (get-or fpm 36 0) (get-or fpm 37 0)))))
+  (let ((m (if (xav-fpm-bare-p fpm) 0 (fxor (get-or fpm 36 0) (get-or fpm 37 0)))))
     (if (and (fx= m 0) (fx= (fxand sw 12884901888) 0))
       (if (and (fx= (fxand sw 17179869184) 0) (fx= aux (at st 8)) (fx= vk (at st 5)) (fx= rsp (at st 0))
                (fx= flags (at st 2)) (eq fpm (at st 10)) (eq rslots (at st 6)) (fx= cd (at st 13))
@@ -57,11 +58,11 @@
     (at nst 4) (at nst 5) (at nst 6) (at nst 7) (at nst 8) (at nst 9) (at nst 10) (at nst 11) (at nst 12) (at nst 13)))
 
 ;; Compute updated `fpm` across one instruction, bypassing all 5 provenance/label helpers in O(1) when `fpm` is empty
-;; and `ins` cannot introduce a frame, TC, code-label, or no-heap-regs entry.
+;; but for key 40 and `ins` cannot introduce a frame, TC, code-label, or no-heap-regs entry.
 (def- xav-amir-step-fpm-fast ((ins list) prev-ins (rsp i64) (framed bool) (fpm xai-fp-map) (l2b xai-str-int-map)
                               (rmask i64) (wmask i64) (code-lbls xai-str-set) (nhr-cs3 i64)) -> xai-fp-map
   (let ((op (car ins)))
-    (if (and (fx= (map-len fpm) 0) (fx= nhr-cs3 0)
+    (if (and (xav-fpm-bare-p fpm) (fx= nhr-cs3 0)
              (not (or (fx= op 15) (fx= op 16) (fx= op 53) (fx= op 70) (fx= op 76) (fx= op 148)
                       (and (fx= op 1) (let ((s (xav-i2 ins))) (or (fx= s 4) (fx= s 5))))
                       (and (fx= op 14) (let ((b (xav-i2 ins))) (or (fx= b 4) (fx= b 5))))
@@ -77,13 +78,51 @@
           ((and (fx> (map-len fpm0) 0) (has fpm0 39)) (del fpm0 39))
           (t fpm0))))))
 
-;; True when a register of an SSE SIB load (196 / 197; base `b`, index `i`) carries a frame, thread-context or local
+;; True when a register of an XMM SIB load (196 / 197 / 210; base `b`, index `i`) carries a frame, thread-context or local
 ;; code label mark: the load, at an offset no pass can bound, could move a protected word into an XMM register, which
 ;; no mark follows (op 95's XMM escape checks, for an unknown offset).
 (def xav-amir-xidx-taint-p ((fpm xai-fp-map) (rsp i64) (framed bool) (b i64) (i i64)) -> bool
   (or (not (null (xav-fp-base-ea b rsp framed fpm))) (not (null (xav-fp-base-ea i rsp framed fpm)))
       (not (null (xav-fpm-tc-prov fpm b))) (not (null (xav-fpm-tc-prov fpm i)))
       (xav-amir-llbl-reg-p fpm b) (xav-amir-llbl-reg-p fpm i)))
+
+;; Return incoming Tier-2 stack-argument byte count for `fn-name` from `rt-tbls` slot 15 (0 when absent).
+(def- xav-amir-fn-t2-in-b ((rt-tbls list) (fn-name str)) -> i64
+  (let ((m (xav-rt-tbl rt-tbls 15 nil)))
+    (if (and (not (null m)) (has m fn-name)) (get m fn-name) 0)))
+
+;; True when load `ins` (GPR, XMM or SIB; `mkind`, `base`, `disp`, `width` from xav-amir-mem-info) may read a saved
+;; frame link, a stack address that no frame map follows: the own saved rbp `[entry-8, entry)` while rbp is saved, any
+;; word of the caller's frame above the return address outside the verified `[8, 8 + t2-in-b)` Tier-2 incoming
+;; stack-argument window (it holds the caller's saved rbp, and a runtime caller's frame may hold any stack address), or
+;; either through a frame address of unknown offset or a SIB frame base or index.
+(def- xav-amir-link-load-p ((ins list) (mkind i64) (base i64) (disp i64) (width i64) (rsp i64) (framed bool)
+                            (rbp-saved bool) (fpm xai-fp-map) (t2-in-b i64)) -> bool
+  (cond
+    ((fx= mkind 6)
+     (or (not (null (xav-fp-base-ea base rsp framed fpm))) (not (null (xav-fp-base-ea (xav-i3 ins) rsp framed fpm)))))
+    ((not (or (fx= mkind 1) (fx= mkind 2))) nil)
+    (t
+     (let ((be (xav-fp-base-ea base rsp framed fpm)))
+       (cond
+         ((null be) nil)
+         ((not (numberp be)) t)
+         (t
+          (let* ((lo (fx+ be disp))
+                 (hi (fx+ lo width)))
+            (or (and (fx> hi 8) (or (fx< lo 8) (fx> hi (fx+ 8 t2-in-b))))
+                (and rbp-saved (fx< lo 0) (fx> hi -8))))))))))
+
+;; Frame map after `ins` (`f`, from xav-amir-step-fpm-inline) with the frame-link taint: a GPR load or GPR SIB load that
+;; may read a saved frame link (xav-amir-link-load-p) makes its destination a frame address of unknown offset, so the
+;; loaded word can be neither written through, stored, pushed, passed, returned nor moved into an XMM register.
+(def- xav-amir-link-taint-fpm ((f xai-fp-map) (ins list) (op i64) (mkind i64) (base i64) (disp i64) (width i64)
+                               (rsp i64) (framed bool) (rbp-saved bool) (fpm xai-fp-map) (t2-in-b i64)) -> xai-fp-map
+  (if (and (or (fx= mkind 1) (and (fx= mkind 6) (not (or (fx= op 196) (fx= op 197) (fx= op 210)))))
+           (not (fx= (xav-i1 ins) 4)) (not (fx= (xav-i1 ins) 5))
+           (xav-amir-link-load-p ins mkind base disp width rsp framed rbp-saved fpm t2-in-b))
+    (put f (xav-i1 ins) 'raw)
+    f))
 
 ;; Step one AIR MIR instruction, enforcing CFG, stack balance and R1-R4 invariants: (values ok post-state err), the
 ;; post-state complete (local code label demotion, and the unsigned bounds and closure CFI words when `need` bits 0
@@ -152,7 +191,7 @@
                   (or (xav-amir-llbl-reg-p fpm base)
                       (xav-tc-handler-load-p (xav-fpm-tc-prov fpm base) disp width)))
              (values nil st (cat fn-name "@" (str idx) ": local code label escapes into an XMM register")))
-            ((and (or (fx= op 196) (fx= op 197)) (xav-amir-xidx-taint-p fpm rsp framed (xav-i2 ins) (xav-i3 ins)))
+            ((and (or (fx= op 196) (fx= op 197) (fx= op 210)) (xav-amir-xidx-taint-p fpm rsp framed (xav-i2 ins) (xav-i3 ins)))
              (values nil st (cat fn-name "@" (str idx) ": frame, thread-context or code-label word escapes into an XMM register")))
             ((and is-sib-wr (not (null be)))
              (values nil st (cat fn-name "@" (str idx) ": forbidden SIB store via " (xav-reg-name base))))
@@ -170,6 +209,10 @@
             ((and is-bd (not framed) (or (fx= mkind 1) (fx= mkind 2)) fb (not (null soffs))
                   (xav-amir-soffs-r1213-overlap-p soffs fea (fx+ fea width)))
              (values nil st (cat fn-name "@" (str idx) ": R4 violation: unframed read of saved heap-register slot")))
+            ((and (or (fx= mkind 1) (fx= mkind 2) (fx= mkind 6))
+                  (not (equal (xav-amir-nhr-stack-read-err ins mkind base disp width be rsp framed rbp-saved soffs fpm rt-tbls fn-name) "")))
+             (values nil st (cat fn-name "@" (str idx) ": "
+                                 (xav-amir-nhr-stack-read-err ins mkind base disp width be rsp framed rbp-saved soffs fpm rt-tbls fn-name))))
             ((and is-wr (eq be 'raw))
              (values nil st (cat fn-name "@" (str idx) ": store through frame-derived address of unknown offset")))
             ((and is-bd framed fb (fx< fea rsp))
@@ -181,6 +224,8 @@
              (values nil st (cat fn-name "@" (str idx) ": R3/R4 write overwrites saved callee-saved register slot")))
             ((and is-bd framed has-pushi is-flt fb (fx> nhi 0) (fx< rbp-off -8) (fx> rbp-end gc-hi))
              (values nil st (cat fn-name "@" (str idx) ": R2 violation: unboxed float/SIMD write overlaps GC-root slots")))
+            ((and (fx= mkind 2) (xav-amir-link-load-p ins mkind base disp width rsp framed rbp-saved fpm (xav-amir-fn-t2-in-b rt-tbls fn-name)))
+             (values nil st (cat fn-name "@" (str idx) ": saved frame link escapes into an XMM register")))
             (t (xav-amir-step-regs ins prev-ins prev-vk prev-aux prev-nfx st fn-name idx meta-ngc is-jtbl-last l2b rt-tbls code-lbls
                  rmask wmask (fxor mkind (fxor (fxshl base 4) (fxor (fxshl width 10) (if is-uncounted-cs-save 65536 0))))
                  disp be sw))))))))
@@ -193,7 +238,7 @@
          (framed (xav-flag-pm (at st 2) 1))
          (vk (at st 5))
          (fpm (at st 10))
-         (fpm-ne (fx> (map-len fpm) 0))
+         (fpm-ne (not (xav-fpm-bare-p fpm)))
          (is-bd (and (fx>= mkind 1) (fx<= mkind 5)))
          (is-wr (or (fx= mkind 3) (fx= mkind 4) (fx= mkind 5)))
          (is-sib-wr (fx= mkind 7))
@@ -233,7 +278,20 @@
 ;; Path-sensitive read guard for `r12`/`r13` inside `mir-nhr` functions: reading `r12` or `r13` is allowed ONLY
 ;; in its own save instruction (framed `[rbp-k]` store or compact `push`) or after it has been both saved and
 ;; written (`dirty == 1`), blocking dead-block push/pop and unsaved/pre-init `r12`/`r13` observation.
-(def- xav-amir-nhr-read-err ((ins list) (st xai-amir-st) (fn-name str) (idx i64) meta-ngc (rt-tbls list)
+(def- xav-amir-nhr-read-ok-p ((ins list) prev-ins (op i64) (r i64) (framed bool) (rbp-saved bool) (meta-ngc i64)
+                              (flags i64) (fpm xai-fp-map) soffs (is-uncounted-cs-save bool)) -> bool
+  (or (and is-uncounted-cs-save (fx= (xav-i3 ins) r))
+      (and (fx= op 18) (fx= (xav-i1 ins) r)
+           (xav-amir-compact-push-cs-p r framed rbp-saved meta-ngc flags fpm soffs t))
+      (and (fx= op 140) (fx= (xav-i2 ins) r) (xav-amir-nhr-saved-p fpm r))
+      (and (xav-amir-setcc-zext-p ins prev-ins) (fx= (xav-i1 ins) r) (xav-amir-nhr-saved-p fpm r))
+      (and (xav-amir-nhr-saved-p fpm r) (xav-amir-nhr-reg-dirty-p fpm r) (not (xav-amir-nhr-reg-partial-p fpm r)))))
+
+;; Path-sensitive read guard for `r12`/`r13` inside `mir-nhr` functions: reading `r12` or `r13` is allowed ONLY
+;; in its own save instruction, a saved `setcc` (`op 140`, writes bits 0..7 from flags) or its immediately following
+;; same-block `movzx-rb` (`op 141`), or after it has been both saved and fully 64-bit written on EVERY path since the
+;; save or the last reload from its slot (`dirty == 1, partial == 0`; the caller-bits flag unions at joins).
+(def- xav-amir-nhr-read-err ((ins list) prev-ins (st xai-amir-st) (fn-name str) (idx i64) meta-ngc (rt-tbls list)
                              (rmask i64) (is-uncounted-cs-save bool)) -> str
   (if (fx= (fxand rmask 12288) 0)
     ""
@@ -247,19 +305,164 @@
                (fpm (at st 10))
                (soffs (at st 7))
                (bad12 (and (not (fx= (fxand rmask 4096) 0))
-                           (not (and is-uncounted-cs-save (fx= (xav-i3 ins) 12)))
-                           (not (and (fx= op 18) (fx= (xav-i1 ins) 12)
-                                     (xav-amir-compact-push-cs-p 12 framed rbp-saved meta-ngc flags fpm soffs t)))
-                           (not (and (xav-amir-nhr-saved-p fpm 12) (xav-amir-nhr-reg-dirty-p fpm 12)))))
+                           (not (xav-amir-nhr-read-ok-p ins prev-ins op 12 framed rbp-saved meta-ngc flags fpm soffs is-uncounted-cs-save))))
                (bad13 (and (not (fx= (fxand rmask 8192) 0))
-                           (not (and is-uncounted-cs-save (fx= (xav-i3 ins) 13)))
-                           (not (and (fx= op 18) (fx= (xav-i1 ins) 13)
-                                     (xav-amir-compact-push-cs-p 13 framed rbp-saved meta-ngc flags fpm soffs t)))
-                           (not (and (xav-amir-nhr-saved-p fpm 13) (xav-amir-nhr-reg-dirty-p fpm 13))))))
+                           (not (xav-amir-nhr-read-ok-p ins prev-ins op 13 framed rbp-saved meta-ngc flags fpm soffs is-uncounted-cs-save)))))
           (cond
             (bad12 (cat fn-name "@" (str idx) ": R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function"))
             (bad13 (cat fn-name "@" (str idx) ": R4 violation: read of unsaved/uninitialized heap reg r13 in no-heap-regs function"))
             (t "")))))))
+
+;; R4 stack-read guard of a no-heap-regs (mir-nhr) function: its live r12/r13 save slots hold the caller's heap
+;; registers and the frame above its return address may hold a borrowing caller's slots, so a load of any width (GPR
+;; or XMM) that may read either is refused: at a known frame offset (through rbp, rsp or a frame copy) that touches
+;; the caller's frame outside the verified Tier-2 incoming stack-argument window `[8, 8 + t2-in-b)` (the arguments
+;; the caller stored, xav-amir-fn-t2-in-b), its saved rbp (the caller's frame address, which no frame map follows) or
+;; a live slot, through a frame address of unknown offset, or at a SIB address with a frame base or index. Only the
+;; exact restore `(2 12|13 5 <own slot>)` may load a slot (it sets the caller-bits flag, xav-amir-nhr-step-cs). "" or
+;; why.
+(def- xav-amir-nhr-stack-read-err ((ins list) (mkind i64) (base i64) (disp i64) (width i64) be (rsp i64) (framed bool)
+                                   (rbp-saved bool) soffs (fpm xai-fp-map) (rt-tbls list) (fn-name str)) -> str
+  (let ((sib (fx= mkind 6)))
+    (cond
+      ((or (if sib
+             (and (null (xav-fp-base-ea base rsp framed fpm)) (null (xav-fp-base-ea (xav-i3 ins) rsp framed fpm)))
+             (null be))
+           (let ((mnhr (xav-rt-tbl rt-tbls 5 nil))) (or (null mnhr) (not (has mnhr fn-name)))))
+       "")
+      (sib "R4 violation: SIB load through a frame register in no-heap-regs function")
+      ((not (numberp be)) "R4 violation: load through a frame address of unknown offset in no-heap-regs function")
+      (t
+       (let* ((fea (fx+ be disp))
+              (lo (if framed (fx+ fea 8) fea)))
+         (cond
+           ((and (fx> (fx+ fea width) 8)
+                 (or (fx< fea 8) (fx> (fx+ fea width) (fx+ 8 (xav-amir-fn-t2-in-b rt-tbls fn-name)))))
+            "R4 violation: no-heap-regs function reads its caller's frame")
+           ((and (xav-amir-soffs-r1213-overlap-p soffs lo (fx+ lo width))
+                 (not (and (fx= (car ins) 2) (fx= base 5)
+                           (let ((d (xav-i1 ins)))
+                             (or (and (fx= d 12) (fx= disp (at soffs 1)))
+                                 (and (fx= d 13) (fx= disp (at soffs 2)))))))
+                 (not (xav-amir-nhr-lane-load-p ins soffs lo)))
+            "R4 violation: read of saved heap-register slot in no-heap-regs function")
+           ((and rbp-saved (fx< fea 0) (fx> (fx+ fea width) -8))
+            "R4 violation: no-heap-regs function reads its saved rbp")
+           (t "")))))))
+
+;; True when GPR qword load `ins` at slot-relative `lo` reaches a live r12/r13 save slot (`soffs`) only past its first
+;; byte, the shape of the x64 v.extract-mem lane over-read: xav-amir-stack-read-err then admits it only when the next
+;; `shl` discards every slot byte (xav-amir-nhr-slot-lane-err).
+(def- xav-amir-nhr-lane-load-p ((ins list) soffs (lo i64)) -> bool
+  (and (fx= (car ins) 2) (not (xav-amir-soffs-r1213-overlap-p soffs lo (fx+ lo 1)))))
+
+;; "" or why GPR qword load `ins` (entry-relative `a`, index `idx` of `imap`) of no-heap-regs function `fn-name` may
+;; keep a byte of a live r12/r13 save slot (state `st`, xav-amir-nhr-lane-load-p): the slot bytes must all be shifted
+;; out at once by the lane idiom of xav-amir-us-shift-out-p, as the unwritten bytes of the same over-read are.
+(def- xav-amir-nhr-slot-lane-err ((ins list) (st xai-amir-st) (a i64) (imap xai-inst-vec) (idx i64) (rt-tbls list)
+                                  (fn-name str)) -> str
+  (let* ((soffs (at st 7))
+         (k (if (xav-flag-pm (at st 2) 1) 8 0))
+         (mnhr (xav-rt-tbl rt-tbls 5 nil)))
+    (if (or (null soffs) (null mnhr) (not (has mnhr fn-name)) (not (xav-amir-nhr-lane-load-p ins soffs (fx+ a k)))
+            (not (xav-amir-soffs-r1213-overlap-p soffs (fx+ a k) (fx+ a (fx+ k 8)))))
+      ""
+      (let* ((o12 (at soffs 1)) (o13 (at soffs 2))
+             (r12 (if (fx= o12 0) nil (cons (fx- o12 k) (fx+ (fx- o12 k) 8))))
+             (r13 (if (fx= o13 0) nil (cons (fx- o13 k) (fx+ (fx- o13 k) 8))))
+             (u (cond ((null r12) (list r13)) ((null r13) (list r12))
+                      ((fx< (car r12) (car r13)) (list r12 r13)) (t (list r13 r12)))))
+        (if (xav-amir-us-shift-out-p u a (xav-i1 ins) imap idx)
+          ""
+          "R4 violation: read of saved heap-register slot in no-heap-regs function")))))
+
+;; R4 stack read guard of every function, run on `ins` (state `st` before it) once all its other checks passed
+;; (xav-amir-exec-blk): "" or why it may load a stack byte that holds no value this frame stored there, such as a
+;; caller's r12, r13 or rbp left in a popped save slot, a torn-down frame or a dead callee's frame. Refused: a GPR SIB
+;; load through a frame register and a load through a frame address of unknown offset (either may reach below rsp), a
+;; load reaching the caller's frame above the return address outside the function's verified Tier-2 incoming
+;; stack-argument window `[8, 8 + t2-in-b)` (xav-amir-fn-t2-in-b of `rt-tbls`, which the caller's outgoing stores fill),
+;; and a GPR or XMM load, `pop` or lock xadd / xchg / cmpxchg of a byte that `sub rsp` allocated and this frame has not
+;; written since (fpm key 40). The one exemption is the lane idiom of xav-amir-us-shift-out-p, whose unwritten bytes
+;; never reach anything but bits shifted out at once.
+(def- xav-amir-stack-read-err ((ins list) (op i64) (st xai-amir-st) (imap xai-inst-vec) (idx i64) (rt-tbls list)
+                               (fn-name str)) -> str
+  (bind (mkind base disp width) (xav-amir-mem-info ins)
+    (let* ((rsp (at st 0))
+           (framed (xav-flag-pm (at st 2) 1))
+           (fpm (at st 10))
+           (be (if (or (fx= mkind 1) (fx= mkind 2) (fx= op 72) (fx= op 73) (fx= op 74))
+                 (xav-fp-base-ea base rsp framed fpm)
+                 nil))
+           (a (cond ((fx= op 19) rsp) ((numberp be) (fx+ be disp)) (t nil)))
+           (w (if (fx= op 19) 8 width))
+           (u (if (null a) nil (xav-fpm-us fpm))))
+      (cond
+        ((and (fx= mkind 6) (or (not (null (xav-fp-base-ea base rsp framed fpm)))
+                                (not (null (xav-fp-base-ea (xav-i3 ins) rsp framed fpm)))))
+         "R4 violation: SIB load through a frame register")
+        ((eq be 'raw) "R4 violation: load through a frame address of unknown offset")
+        ((null a) "")
+        ((not (equal (xav-amir-nhr-slot-lane-err ins st a imap idx rt-tbls fn-name) ""))
+         (xav-amir-nhr-slot-lane-err ins st a imap idx rt-tbls fn-name))
+        ((and (fx> (fx+ a w) 8)
+              (or (fx< a 8) (fx> (fx+ a w) (fx+ 8 (xav-amir-fn-t2-in-b rt-tbls fn-name)))))
+         "R4 violation: load from the caller's frame above the return address")
+        ((fx> (fx+ a w) 8) "")
+        ((or (null u) (not (xav-us-hit-p u a (fx+ a w)))) "")
+        ((and (fx= op 2) (xav-amir-us-shift-out-p u a (xav-i1 ins) imap idx)) "")
+        (t "R4 violation: read of stack bytes this frame has not written since allocating them")))))
+
+;; True when the qword load into GPR `d` at entry_rsp-relative `a` finds unwritten bytes (set `u`) only in the bits the
+;; next instruction, `shl d, s`, shifts out, and xav-amir-flags-dead-p holds after it: the x64 v.extract-mem
+;; integer-lane idiom, whose 8-byte load of a high lane runs past the staged 16-byte vector.
+(def- xav-amir-us-shift-out-p (u (a i64) (d i64) (imap xai-inst-vec) (idx i64)) -> bool
+  (and (fx< (fx+ idx 1) (len imap))
+       (let ((i1 (at imap (fx+ idx 1))))
+         (and (fx= (car i1) 34) (equal (xav-i1 i1) d) (fixnump (xav-i2 i1)) (fx<= (xav-i2 i1) 63)
+              (fx>= (xav-i2 i1) (fx- 64 (fx* 8 (xav-us-first-hit u a (fx+ a 8)))))
+              (xav-amir-flags-dead-p imap (fx+ idx 2) 16)))))
+
+;; True when an instruction from index `i` on (at most `n` of them) rewrites every flag (cmp, test, add, sub, and, or or
+;; xor) before one reads a flag (jcc, adc, sbb, cmov, setcc) or control may leave the straight-line run (a label, jump,
+;; call, ret or syscall), so neither the CF a shift took from an unwritten byte nor the OF and AF a multi-bit shift
+;; leaves undefined reaches any observer.
+(def- xav-amir-flags-dead-p ((imap xai-inst-vec) (i i64) (n i64)) -> bool
+  (if (or (fx>= i (len imap)) (fx<= n 0))
+    nil
+    (let ((op (car (at imap i))))
+      (cond
+        ((or (and (fx>= op 10) (fx<= op 13)) (and (fx>= op 22) (fx<= op 28)) (and (fx>= op 31) (fx<= op 33))) t)
+        ((or (fx= op 0) (and (fx>= op 5) (fx<= op 9)) (fx= op 21) (fx= op 29) (fx= op 30) (fx= op 53) (fx= op 59)
+             (fx= op 60) (fx= op 76) (fx= op 140))
+         nil)
+        (t (xav-amir-flags-dead-p imap (fx+ i 1) (fx- n 1)))))))
+
+;; fpm key 40 of any function after `ins` (xav-fpm-us; `fpm` and `rsp` before it, `fpm1` its other keys): `sub rsp`
+;; adds the bytes it allocates, a push or a store at a known frame offset (any width, partial and vector stores
+;; included) removes the bytes it writes, and `pop`, `add rsp` and `mov rsp, rbp` drop the bytes they free, so a byte is
+;; readable only once this frame has written it since it was last allocated (xav-amir-stack-read-err).
+(def- xav-amir-us-step ((ins list) (op i64) (mkind i64) (base i64) (disp i64) (width i64) (rsp i64) (framed bool)
+                        (fpm xai-fp-map) (fpm1 xai-fp-map)) -> xai-fp-map
+  (let ((u0 (xav-fpm-us fpm)))
+    (if (and (null u0) (not (fx= op 12)))
+      fpm1
+      (let* ((k (if (and (or (fx= op 11) (fx= op 12)) (fx= (xav-i1 ins) 4) (fixnump (xav-i2 ins)) (fx> (xav-i2 ins) 0))
+                  (xav-i2 ins)
+                  0))
+             (u1 (cond
+                   ((and (fx= op 12) (fx> k 0)) (xav-us-add u0 (fx- rsp k) rsp nil))
+                   ((null u0) nil)
+                   ((or (fx= op 18) (fx= op 20)) (xav-us-cut u0 (fx- rsp 8) rsp))
+                   ((fx= op 19) (xav-us-drop-below u0 (fx+ rsp 8)))
+                   ((and (fx= op 11) (fx> k 0)) (xav-us-drop-below u0 (fx+ rsp k)))
+                   ((and (fx= op 1) (fx= (xav-i1 ins) 4) (fx= (xav-i2 ins) 5)) (xav-us-drop-below u0 -8))
+                   ((or (fx= mkind 3) (fx= mkind 4) (fx= mkind 5))
+                    (let ((be (xav-fp-base-ea base rsp framed fpm)))
+                      (if (numberp be) (xav-us-cut u0 (fx+ be disp) (fx+ (fx+ be disp) width)) u0)))
+                   (t u0)))
+             (uf (xav-fpm-us fpm1)))
+        (if (or (eq u1 uf) (equal u1 uf)) fpm1 (xav-fpm-us-put fpm1 u1))))))
 
 ;; Second check stage of xav-amir-step-inst: escape, TC-write, code-label and rip-label store/load, root-word and
 ;; r13/r12/rbp write checks, in their original order; `mi-bits`/`disp`/`be` carry stage 1's facts with zero heap alloc.
@@ -277,13 +480,13 @@
          (base (fxand (fxshr mi-bits 4) 15))
          (width (fxand (fxshr mi-bits 10) 63))
          (is-uncounted-cs-save (not (fx= (fxand mi-bits 65536) 0)))
-         (rerr (if (and (fx= (map-len fpm) 0)
+         (rerr (if (and (xav-fpm-bare-p fpm)
                         (not (or (fx= mkind 3) (fx= mkind 4) (fx= mkind 5) (fx= mkind 7)
                                  (fx= op 17) (fx= op 18) (fx= op 53) (fx= op 54) (fx= op 55)
                                  (fx= op 71) (fx= op 79) (fx= op 92) (fx= op 150))))
                  ""
                  (xav-amir-step-regs-err ins prev-ins st l2b mkind base disp width be)))
-         (nhr-rerr (if (equal rerr "") (xav-amir-nhr-read-err ins st fn-name idx meta-ngc rt-tbls rmask is-uncounted-cs-save) "")))
+         (nhr-rerr (if (equal rerr "") (xav-amir-nhr-read-err ins prev-ins st fn-name idx meta-ngc rt-tbls rmask is-uncounted-cs-save) "")))
     (cond
       ((not (equal rerr ""))
        (values nil st (cat fn-name "@" (str idx) ": " rerr)))
@@ -302,12 +505,7 @@
       ((and (not (fx= (fxand wmask 4096) 0))
             (not (xav-amir-nhr-saved-p fpm 12))
             (or (let ((mnhr (xav-rt-tbl rt-tbls 5 nil))) (and (not (null mnhr)) (has mnhr fn-name)))
-                (not (or (and (fx= op 11) (fx= (xav-i1 ins) 12) (> (xav-i2 ins) 0) (fx= (fxand (xav-i2 ins) 7) 0))
-                         (and (fx= op 14) (fx= (xav-i1 ins) 12)
-                              (not (fx= (fxand amask (xav-bitm (xav-i2 ins))) 0))
-                              (> (xav-i3 ins) 0) (fx= (fxand (xav-i3 ins) 7) 0))
-                         (and (fx= op 1) (fx= (xav-i1 ins) 12)
-                              (not (fx= (fxand r12b (xav-bitm (xav-i2 ins))) 0)))))))
+                (not (xav-amir-hp-r12-ok-p ins fpm r12b))))
        (values nil st (cat fn-name "@" (str idx) ": unauthorized write to nursery pointer r12")))
       ((not (equal nhr-rerr ""))
        (values nil st nhr-rerr))
@@ -340,22 +538,30 @@
        (let ((o (xav-amir-soffs-get soffs r))) (and (not (fx= o 0)) (fx= o rsp)))))
 
 ;; Advance `fpm[39]` (no-heap-regs saved/dirty bits for `r12`/`r13`) across framed NHR saves/restores and compact
-;; unframed `push/pop r12/r13`.
+;; unframed `push/pop r12/r13`. A save or a reload from the save slot also sets the register's caller-bits flag (16 for
+;; `r12`, 32 for `r13`, xav-amir-nhr-reg-partial-p): the register then holds the caller's heap register until a full
+;; write clears the flag, and joins union the flags, so a path that never overwrote it keeps every read rejected.
 (def- xav-amir-nhr-step-cs ((nhr-cs0 i64) (op i64) (ins list) (is-uncounted-cs-save bool) (is-cp-push bool)
                             (is-cp-pop bool) (rm-dst i64) (rm-off i64) soffs (w12 bool) (w13 bool)) -> i64
   (let* ((sreg (cond (is-uncounted-cs-save (xav-i3 ins)) (is-cp-push (xav-i1 ins)) (t -1)))
-         (c1 (cond ((fx= sreg 12) (fxor nhr-cs0 1)) ((fx= sreg 13) (fxor nhr-cs0 2)) (t nhr-cs0)))
+         (c1 (cond ((fx= sreg 12) (fxor nhr-cs0 17)) ((fx= sreg 13) (fxor nhr-cs0 34)) (t nhr-cs0)))
          (r12-pop (and is-cp-pop (fx= (xav-i1 ins) 12)))
          (r13-pop (and is-cp-pop (fx= (xav-i1 ins) 13)))
          (r12-rm (and (fx= rm-dst 12) (let ((o (at soffs 1))) (and (not (fx= o 0)) (fx= rm-off o)))))
          (r13-rm (and (fx= rm-dst 13) (let ((o (at soffs 2))) (and (not (fx= o 0)) (fx= rm-off o)))))
-         (c2 (cond (r12-pop (fxand c1 (fxxor 5 -1)))
-                   (r12-rm (fxand c1 (fxxor 4 -1)))
-                   ((and w12 (not (fx= (fxand c1 1) 0))) (fxor c1 4))
+         (c2 (cond (r12-pop (fxand c1 (fxxor 21 -1)))
+                   (r12-rm (fxor (fxand c1 (fxxor 20 -1)) 16))
+                   ((and w12 (not (fx= (fxand c1 1) 0)))
+                    (if (and (fx= op 140) (or (fx= (fxand c1 4) 0) (not (fx= (fxand c1 16) 0))))
+                      (fxor c1 20)
+                      (fxand (fxor c1 4) (fxxor 16 -1))))
                    (t c1))))
-    (cond (r13-pop (fxand c2 (fxxor 10 -1)))
-          (r13-rm (fxand c2 (fxxor 8 -1)))
-          ((and w13 (not (fx= (fxand c2 2) 0))) (fxor c2 8))
+    (cond (r13-pop (fxand c2 (fxxor 42 -1)))
+          (r13-rm (fxor (fxand c2 (fxxor 40 -1)) 32))
+          ((and w13 (not (fx= (fxand c2 2) 0)))
+           (if (and (fx= op 140) (or (fx= (fxand c2 8) 0) (not (fx= (fxand c2 32) 0))))
+             (fxor c2 40)
+             (fxand (fxor c2 8) (fxxor 32 -1))))
           (t c2))))
 
 ;; Third stage of xav-amir-step-inst: rejects writes to unsaved callee-saved registers, then computes the dirty bits,
@@ -413,7 +619,7 @@
              (f3 (cond (is-rest-15 (xav-flag-clr f2 256))
                        ((not (fx= (fxand wmask 32768) 0)) (xav-flag-set f2 256))
                        (t f2)))
-             (tcb-mv (and is-bd is-wr (fx> (map-len fpm) 0) (xav-amir-tcb-mv-write-p fpm base disp width)))
+             (tcb-mv (and is-bd is-wr (not (xav-fpm-bare-p fpm)) (xav-amir-tcb-mv-write-p fpm base disp width)))
              (f3b (if (or (not (fx= (fxand wmask 512) 0))
                           (fx= op 53)
                           (and (or (fx= op 71) (fx= op 150))
@@ -471,7 +677,11 @@
                        (t b0)))))
              (aux0 (if (fx= wmask 0) aux (xav-amir-step-aux ins prev-ins prev-aux st wmask)))
              (aux1 (if (and (fx= op 2) framed (not (eq rslots 0))) (xav-amir-fx-slot-load aux0 ins rsp framed rslots fpm) aux0))
-             (fpm1 (xav-amir-step-fpm-inline ins prev-ins op rsp framed fpm l2b rmask wmask code-lbls nhr-cs3))
+             (fpm1 (xav-amir-link-taint-fpm
+                     (xav-amir-step-fpm-inline ins prev-ins op rsp framed fpm l2b rmask wmask code-lbls nhr-cs3)
+                     ins op mkind base disp width rsp framed rbp-saved fpm (xav-amir-fn-t2-in-b rt-tbls fn-name)))
+             (fpm1u (xav-amir-us-step ins op mkind base disp width rsp framed fpm fpm1))
+             (fpm1h (xav-amir-hp-step ins op wmask r12-borrowed-p fpm fpm1u))
              (nhr-seed (if (fx= nhr-cs0 nhr-cs3)
                          0
                          (fxor (if (and (fx= (fxand nhr-cs0 1) 0) (not (fx= (fxand nhr-cs3 1) 0))) 4096 0)
@@ -484,18 +694,47 @@
              (cd1 (xav-amir-adr-cd-fast ins prev-ins op mkind base st cd0b fpm amask aux rmask wmask code-lbls)))
         (cond
           ((or (fx= op 18) (fx= op 20) (fx= op 19))
-           (xav-amir-step-push-pop ins prev-ins st fn-name idx meta-ngc l2b code-lbls sw f4 soffs1 am1 b1 aux1 fpm1 cd1 in-mir-nhr))
+           (xav-amir-step-push-pop ins prev-ins st fn-name idx meta-ngc l2b code-lbls sw f4 soffs1 am1 b1 aux1 fpm1h cd1 in-mir-nhr))
           ((or (and (fx= op 1) (fx= (xav-i1 ins) 5) (fx= (xav-i2 ins) 4))
                (and (fx= op 1) (fx= (xav-i1 ins) 4) (fx= (xav-i2 ins) 5))
                (and (fx= op 12) (fx= (xav-i1 ins) 4))
                (and (fx= op 11) (fx= (xav-i1 ins) 4)))
-           (xav-amir-step-rsp ins prev-ins st fn-name idx l2b code-lbls sw f4 soffs1 am1 b1 aux1 fpm1 cd1))
+           (xav-amir-step-rsp ins prev-ins st fn-name idx l2b code-lbls sw f4 soffs1 am1 b1 aux1 fpm1h cd1))
           ((or (fx= op 9) (fx= op 59))
            (xav-amir-step-call ins prev-ins st fn-name idx meta-ngc rt-tbls l2b code-lbls sw f4 soffs1 am1 b1 aux1))
           (t
            (xav-amir-step-ctl ins prev-ins prev-vk prev-aux prev-nfx st fn-name idx l2b code-lbls rt-tbls
              (fxor wmask (fxor (if is-jtbl-last 65536 0) (if mv-cmov-p 131072 0)))
-             f4 soffs1 am1 b1 aux1 fpm1 cd1 sw)))))))
+             f4 soffs1 am1 b1 aux1 fpm1h cd1 sw)))))))
+
+;; Prologue push-i `imm` of a framed function (rsp -8, no push-i yet). A valid `0x5A5A5A__` header starts an uncounted
+;; no-heap-regs frame (fpm key 38) only in a mir-nhr function (`in-mir-nhr`, meta-ngc 0); any other `0x5A5A5A__`
+;; sentinel (rt_restore_heap_regs reloads r12/r13 from what it names) and any count of 65536 or more (which the GC
+;; skips) is refused, never taken as a slot count; else `imm >= 0` is the GC slot count.
+(def- xav-amir-step-pushi-pro ((ins list) prev-ins (st xai-amir-st) (fn-name str) (idx i64) meta-ngc
+                               (l2b xai-str-int-map) (code-lbls xai-str-set) (sw i64) (f4 i64) soffs1 (am1 i64)
+                               (b1 i64) (aux1 i64) (fpm1 xai-fp-map) (cd1 i64) (in-mir-nhr bool))
+  (let* ((imm (xav-i1 ins))
+         (nrsp (fx- (at st 0) 8))
+         (hm (xav-amir-nhr-hdr-meta imm))
+         (pfl (xav-hi-set (xav-flag-set (xav-flag-set f4 2) 512) (if (fx> hm 0) 0 imm))))
+    (cond
+      ((and (fx> hm 0) in-mir-nhr (fx= meta-ngc 0))
+       (values t (xav-amir-mk-stf ins prev-ins st sw l2b code-lbls nrsp 0 pfl am1 b1 (at st 5) (at st 6) soffs1 aux1
+                   (at st 9) (put fpm1 38 hm) (at st 11) (at st 12) cd1) nil))
+      ((fx= (fxshr imm 8) 5921370)
+       (values nil st (cat fn-name "@" (str idx) ": R4 violation: " (if (fx> hm 0) "" "malformed ")
+                           "no-heap-regs frame header push-i " (str imm)
+                           (if (fx> hm 0) " outside no-heap-regs function" ""))))
+      ((< imm 0)
+       (values nil st (cat fn-name "@" (str idx) ": negative prologue nslots " (str imm))))
+      ((>= imm 65536)
+       (values nil st (cat fn-name "@" (str idx) ": prologue push-i " (str imm)
+                           " is no GC slot count (the GC scans only counts below 65536)")))
+      (t
+       (values t (xav-amir-mk-stf ins prev-ins st sw l2b code-lbls
+                   nrsp imm (if (and (fx> meta-ngc 0) (< imm meta-ngc)) (xav-flag-set pfl 1024) pfl)
+                   am1 b1 (at st 5) (at st 6) soffs1 aux1 (at st 9) fpm1 (at st 11) (at st 12) cd1) nil)))))
 
 ;; Transfer for push r (18), push-i (20) and pop r (19): frame-slot, saved-register and prologue checks plus the
 ;; pushed or popped slot's value kind.
@@ -573,19 +812,8 @@
               (poff (fx+ nrsp 8)))
          (cond
            ((and framed (not has-pushi) (fx= rsp -8))
-            (let ((nhr-meta (if (fx= meta-ngc 0) (xav-amir-nhr-hdr-meta imm) 0)))
-              (cond
-                ((fx> nhr-meta 0)
-                 (let ((pfl (xav-hi-set (xav-flag-set (xav-flag-set f4 2) 512) 0)))
-                   (values t (xav-amir-mk-stf ins prev-ins st sw l2b code-lbls
-                               nrsp 0 pfl am1 b1 vk rslots soffs1 aux1 nfx (put fpm1 38 nhr-meta) ubnds um cd1) nil)))
-                ((< imm 0)
-                 (values nil st (cat fn-name "@" (str idx) ": negative prologue nslots " (str imm))))
-                (t
-                 (let ((pfl (xav-hi-set (xav-flag-set (xav-flag-set f4 2) 512) imm)))
-                   (values t (xav-amir-mk-stf ins prev-ins st sw l2b code-lbls
-                               nrsp imm (if (and (fx> meta-ngc 0) (< imm meta-ngc)) (xav-flag-set pfl 1024) pfl)
-                               am1 b1 vk rslots soffs1 aux1 nfx fpm1 ubnds um cd1) nil))))))
+            (xav-amir-step-pushi-pro ins prev-ins st fn-name idx meta-ngc l2b code-lbls sw f4 soffs1 am1 b1 aux1 fpm1 cd1
+              in-mir-nhr))
            ((or (and framed has-pushi (or (fx> poff -16) (xav-amir-soffs-overlap-p soffs1 poff (fx+ poff 8))))
                 (and (not framed) (not (null soffs1)) (xav-amir-soffs-overlap-p soffs1 nrsp (fx+ nrsp 8))))
             (values nil st (cat fn-name "@" (str idx) ": R3/R4 violation: push-i overwrites protected frame slot")))
@@ -623,7 +851,7 @@
            (t
             (let* ((poff (fx+ rsp 8))
                    (rtag (if (and framed (fx<= poff -16)) (xav-rs-get rslots poff) nil))
-                   (nfl (cond ((fx= r 5) (xav-flag-clr f4 2623))
+                   (nfl (cond ((fx= r 5) (xav-flag-clr f4 35391))
                               ((and is-cp-pop (not (fx= (xav-amir-cs-saved-bit r) 0)))
                                (xav-flag-clr (xav-flag-clr f4 (xav-amir-cs-saved-bit r)) 512))
                               (t (xav-flag-clr f4 512))))
@@ -666,16 +894,17 @@
          (gc-lo (fx* -8 (fx+ nslots 1)))
          (nhi (if (fx> (xav-hi flags) nslots) (xav-hi flags) nslots)))
     (cond
-      ;; mov rbp, rsp (1 5 4)
+      ;; mov rbp, rsp (1 5 4): rbp names this frame again, so flag 32768 (freed header) gives way to framed
       ((and (fx= op 1) (fx= (xav-i1 ins) 5) (fx= (xav-i2 ins) 4))
        (values t (xav-amir-mk-stf ins prev-ins st sw l2b code-lbls
-                   rsp nslots (xav-flag-set f4 1) am1 b1 vk rslots soffs1 aux1 nfx fpm1 ubnds um cd1) nil))
-      ;; mov rsp, rbp (1 4 5)
+                   rsp nslots (xav-flag-clr (xav-flag-set f4 1) 32768) am1 b1 vk rslots soffs1 aux1 nfx fpm1 ubnds um
+                   cd1) nil))
+      ;; mov rsp, rbp (1 4 5): frees [rbp-8] while rbp still names this frame until `pop rbp` (flag 32768)
       ((and (fx= op 1) (fx= (xav-i1 ins) 4) (fx= (xav-i2 ins) 5))
        (if (not (and framed rbp-saved))
          (values nil st (cat fn-name "@" (str idx) ": illegal mov rsp, rbp"))
          (values t (xav-amir-mk-stf ins prev-ins st sw l2b code-lbls
-                     -8 nslots (xav-flag-clr f4 2619) am1 b1 vk 0 nil aux1 nfx
+                     -8 nslots (xav-flag-set (xav-flag-clr f4 2619) 32768) am1 b1 vk 0 nil aux1 nfx
                      (xav-amir-nhr-teardown-fpm fpm1) ubnds um cd1) nil)))
       ;; sub rsp, k (12 4 k)
       ((and (fx= op 12) (fx= (xav-i1 ins) 4))
@@ -751,11 +980,12 @@
              (naux (xav-amir-pack-aux 0 naux-fx 0))
              (nnfx0 (fxand nfx keep))
              (nnfx (if writes-rax (xav-nfx-put nnfx0 0 (xav-rt-nonfx-ret-p tgt)) nnfx0))
-             (nfpm (if (fx= (map-len fpm) 0)
-                     fpm
-                     (xav-amir-llbl-clr
-                       (xav-fpm-catch-changed (xav-fpm-del-mask fpm wcall))
-                       (if (equal tgt "rt_tail_guard_chk") 0 gclr))))
+             (nfpm0 (if (xav-fpm-bare-p fpm)
+                      fpm
+                      (xav-amir-llbl-clr
+                        (xav-fpm-catch-changed (xav-fpm-del-mask fpm wcall))
+                        (if (equal tgt "rt_tail_guard_chk") 0 gclr))))
+             (nfpm (xav-amir-hp-step-call tgt fpm nfpm0))
              (ncd (xav-amir-call-dead-cd (at st 13) tgt gset gclr))
              (nfl-call (let ((fc (xav-flag-clr f4 31232)))
                          (if (and is-user-call (not ipra-call-p)) (xav-flag-set fc 16384) fc))))
@@ -773,6 +1003,24 @@
               (let ((fkeep (fxand (fxor (at st 14) gset) (if writes-rax 4038 4039))))
                 (xav-amir-st-cfi nst (fxor (at nst 14) fkeep) (at nst 15) (at nst 16)))
               nst)))))))
+
+;; "" or why call or trap transfer `op` to `tgt` (state `st` before it) may reach rt_restore_heap_regs, which reloads r12
+;; and r13 as the `[rbp-8]` word of every frame on the rbp chain names, while rbp names this frame but `[rbp-8]` is not
+;; its verified prologue word, so a word earlier code left there (a forged `0x5A5A5A__`) would hijack r12/r13. After
+;; `mov rbp, rsp` (rsp -8) until the prologue push-i, only a `call` of a trap may run: its own return address fills
+;; `[rbp-8]` (the compiler's trap frame `push rbp; mov rbp, rsp; call trap`). After `mov rsp, rbp` frees the word,
+;; nothing may until `pop rbp` (flag 32768).
+(def- xav-amir-fp-hdr-err ((st xai-amir-st) (op i64) tgt (fn-name str) (idx i64)) -> str
+  (let ((fl (at st 2)))
+    (cond
+      ((and (xav-flag-pm fl 1) (not (xav-flag-pm fl 2))
+            (not (and (fx= op 9) (fx= (at st 0) -8) (xav-trap-label-p tgt))))
+       (cat fn-name "@" (str idx) ": R4 violation: call/trap " (if (null tgt) "<indirect>" (str tgt))
+            " before the prologue push-i writes the frame header [rbp-8]"))
+      ((xav-flag-pm fl 32768)
+       (cat fn-name "@" (str idx) ": R4 violation: call/trap " (if (null tgt) "<indirect>" (str tgt))
+            " after mov rsp, rbp freed the frame header [rbp-8] that rbp still names"))
+      (t ""))))
 
 ;; Check whether a call or trap transfer to `tgt` is permitted while `r12`/`r13` is borrowed (`fpm[38]` or
 ;; `fpm[39] != 0`): framed `0x5A5A5A__` callers allow `rt_restore_heap_regs`-backed noreturn traps and `mir-nhr`
@@ -847,6 +1095,8 @@
                            (if (null tgt) "<indirect>" tgt) " before declared r12/r13 save")))
       ((not (equal nhr-cerr ""))
        (values nil st nhr-cerr))
+      ((and (not is-gc-call) (not (equal (xav-amir-fp-hdr-err st op tgt fn-name idx) "")))
+       (values nil st (xav-amir-fp-hdr-err st op tgt fn-name idx)))
       ((and is-trap (not (equal perr ""))) (values nil st perr))
       (is-trap (values t (xav-amir-st-fin ins prev-ins st sw l2b code-lbls st) nil))
       ((and is-gc-call (not (and framed has-pushi)))
@@ -904,7 +1154,8 @@
       (and (fx> (map-len fpm1) 0) (not (fx= (get-or fpm1 39 0) 0)))))
 
 ;; Shared trap-jump check for `jcc` (`op 5/6`) and `jmp` (`op 7/8`): verifies `rt_unwind_return` delivery,
-;; declared `r12`/`r13` saves, and `xav-amir-nhr-call-err` in a single evaluation. Returns `""` on pass or why.
+;; declared `r12`/`r13` saves, the frame header word (xav-amir-fp-hdr-err) and `xav-amir-nhr-call-err` in a single
+;; evaluation. Returns `""` on pass or why.
 (def- xav-amir-trap-jmp-err ((op i64) tgt (st xai-amir-st) (framed bool) (fpm xai-fp-map)
                              (rt-tbls list) (fn-name str) (idx i64)) -> str
   (cond
@@ -912,6 +1163,8 @@
      (cat fn-name "@" (str idx) ": " (xav-amir-deliver-err st 1)))
     ((and (xav-trap-label-p tgt) (xav-amir-nhr-unsaved-decl-p fpm))
      (cat fn-name "@" (str idx) ": R4 violation: trap jump " (str tgt) " before declared r12/r13 save"))
+    ((and (xav-trap-label-p tgt) (not (equal (xav-amir-fp-hdr-err st op tgt fn-name idx) "")))
+     (xav-amir-fp-hdr-err st op tgt fn-name idx))
     ((xav-trap-label-p tgt)
      (xav-amir-nhr-call-err op tgt framed fpm t nil rt-tbls fn-name idx))
     (t "")))
@@ -1074,7 +1327,7 @@
                      (fxor (fxand (at st 3) 65535)
                            (fxor (fxand (fxshr (at st 8) 32) 65535)
                                  (fxor (xav-cd-adr (at st 13))
-                                       (if (fx= (map-len fpm) 0)
+                                       (if (xav-fpm-bare-p fpm)
                                          0
                                          (fxor (get-or fpm 36 0) (get-or fpm 37 0)))))))))
     (xav-fx-vk-mask-loop (fxand mask (fxxor deny 65535)) fpm 0)))
@@ -1082,7 +1335,7 @@
 ;; Clear the bits of `mask` whose register has a frame-pointer or thread-context provenance entry in `fpm`.
 (def xav-fx-vk-mask-loop ((mask i64) (fpm xai-fp-map) (r i64)) -> i64
   (cond
-    ((or (fx>= r 16) (fx= (map-len fpm) 0)) mask)
+    ((or (fx>= r 16) (xav-fpm-bare-p fpm)) mask)
     ((and (not (fx= (fxand mask (xav-bitm r)) 0))
           (or (has fpm r) (has fpm (fx+ r 16))))
      (xav-fx-vk-mask-loop (fxxor mask (xav-bitm r)) fpm (fx+ r 1)))
@@ -1245,6 +1498,15 @@
     (xav-amir-skip-lbls imap (fx+ idx 1) end)
     idx))
 
+;; True when flag-only `cmp`/`test` `ins` (op 10, 13, 22 or 28) reads r12 or r13 in a mir-nhr function. It must then
+;; step through xav-amir-nhr-read-err: a chain of such compares and branches rebuilds all 64 bits of a caller's unsaved
+;; heap register in an untainted register.
+(def- xav-amir-nhr-flag-read-p ((ins list) (op i64) (rt-tbls list) (fn-name str)) -> bool
+  (and (let ((a (xav-i1 ins)))
+         (or (equal a 12) (equal a 13)
+             (and (or (fx= op 22) (fx= op 28)) (let ((b (xav-i2 ins))) (or (equal b 12) (equal b 13))))))
+       (let ((mnhr (xav-rt-tbl rt-tbls 5 nil))) (and (not (null mnhr)) (has mnhr fn-name)))))
+
 ;; Abstractly execute all MIR instructions in basic block `[idx, end)`, also emitting the catch edges of its throw points
 ;; into the handler of the innermost catch record this function installed (xav-amir-throw-edge).
 ;; `next-tail-k` is the MV count (`2..8`) of the block's sole fallthrough `xav-amir-catch-ret-tail-p` successor (or `0`
@@ -1329,9 +1591,12 @@
             (cur-vk (at st 5))
             (cur-aux (at st 8))
             (cur-nfx (at st 9)))
-       ;; Fast path: labels, nop/align, flag-only cmp/test, and local jcc/jmp outside GC prologue leave `st`, `lrip`, and `catch-edges` unchanged.
+       ;; Fast path: labels, nop/align, flag-only cmp/test, and local jcc/jmp outside GC prologue leave `st`, `lrip`,
+       ;; and `catch-edges` unchanged; a cmp/test of r12 or r13 in a mir-nhr function steps (xav-amir-nhr-flag-read-p).
        (if (and (not (xav-flag-pm (at st 2) 512))
-                (or (fx= op 0) (fx= op 10) (fx= op 13) (fx= op 22) (fx= op 28) (fx= op 75) (fx= op 191)
+                (or (fx= op 0) (fx= op 75) (fx= op 191)
+                    (and (or (fx= op 10) (fx= op 13) (fx= op 22) (fx= op 28))
+                         (not (xav-amir-nhr-flag-read-p ins op rt-tbls fn-name)))
                     (and (or (fx= op 5) (fx= op 6)) (has l2b (xav-lbl-key (xav-i2 ins))))
                     (and (or (fx= op 7) (fx= op 8)) (has l2b (xav-lbl-key (xav-i1 ins))))))
          (xav-amir-exec-blk (fx+ idx 1) end imap st fn-name meta-ngc is-jtbl jinfo next-tail-k l2b rt-tbls code-lbls catch-edges ins
@@ -1347,12 +1612,12 @@
              (bind (ok nst err)
                (xav-amir-step-inst ins pins prev-vk prev-aux prev-nfx st fn-name idx meta-ngc (and is-last is-jtbl) l2b
                  rt-tbls code-lbls need)
-               (if (or (null ok) (and cfi-p (not (equal (xav-amir-cfi-sink-err ins st (and is-last is-jtbl)) ""))))
+               (if (or (null ok) (not (equal (xav-amir-post-step-err ins op st imap fn-name idx cfi-p (and is-last is-jtbl) need rt-tbls) "")))
                  (values nil st catch-edges
-                   (if (null ok) err (cat fn-name "@" (str idx) ": " (xav-amir-cfi-sink-err ins st (and is-last is-jtbl)))))
+                   (if (null ok) err (xav-amir-post-step-err ins op st imap fn-name idx cfi-p (and is-last is-jtbl) need rt-tbls)))
                  (progn
                    (bind (tok ce1 terr)
-                     (if (fx= (map-len (at st 10)) 0)
+                     (if (xav-fpm-bare-p (at st 10))
                        (values t catch-edges "")
                        (xav-amir-throw-edge ins st nst nil l2b fn-name idx catch-edges))
                      (if (null tok)
@@ -1372,6 +1637,18 @@
                              (nlrip (if (and (null lrip) (not (fx= op 15))) nil (xav-amir-lrip-step ins lrip (at st 0)))))
                          (xav-amir-exec-blk (fx+ idx 1) end imap nst fn-name meta-ngc is-jtbl jinfo next-tail-k l2b rt-tbls code-lbls ce2 ins
                            cur-vk cur-aux cur-nfx nlrip need jspan-map))))))))))))))
+
+;; Check of `ins` at `idx` (state `st` before it) once xav-amir-step-inst accepted it: the closure CFI sink check when
+;; `cfi-p` (`jtl`: the jump-table dispatch of the block), then, unless `need` bit 3 asks for the run without it
+;; (xav-amir-wl-run), the stack read guard xav-amir-stack-read-err (`rt-tbls` for the Tier-2 window). "" or why.
+(def- xav-amir-post-step-err ((ins list) (op i64) (st xai-amir-st) (imap xai-inst-vec) (fn-name str) (idx i64)
+                              (cfi-p bool) (jtl bool) (need i64) (rt-tbls list)) -> str
+  (let ((ce (if cfi-p (xav-amir-cfi-sink-err ins st jtl) "")))
+    (cond
+      ((not (equal ce "")) (cat fn-name "@" (str idx) ": " ce))
+      ((not (fx= (fxand need 8) 0)) "")
+      (t (let ((se (xav-amir-stack-read-err ins op st imap idx rt-tbls fn-name)))
+           (if (equal se "") "" (cat fn-name "@" (str idx) ": " se)))))))
 
 ;; True when register r still holds a same-block `lea-rip` of a jump table (an `xjtbl_` label).
 (def- xav-amir-jtbl-lrip-p ((lrip list) (r i64)) -> bool
@@ -1397,7 +1674,7 @@
              (xav-amir-jtbl-bounds-err ins st tlbl (get jspan-map tlbl) fn-name idx)
              (cat fn-name "@" (str idx) ": jump-table load " tlbl " missing jump-table metadata")))
          "")))
-    ((and (or (fx= op 187) (fx= op 196) (fx= op 197)) (not (null lrip))
+    ((and (or (fx= op 187) (fx= op 196) (fx= op 197) (fx= op 210)) (not (null lrip))
           (or (xav-amir-jtbl-lrip-p lrip (xav-i2 ins)) (xav-amir-jtbl-lrip-p lrip (xav-i3 ins))))
      (cat fn-name "@" (str idx) ": unscaled SIB load from a jump table"))
     ((and (or (fx= op 7) (fx= op 8) (fx= op 9)) (equal (xav-i1 ins) "rt_tail_guard")
@@ -1602,6 +1879,30 @@
                   st)))
       (xav-amir-make-edges-fx (cdr succs) st fall-blk fx-blk fx-mask fx-slot z-blk z-mask catch-fall-p mv-fall-p (cons (cons sb est) acc)))))
 
+;; Clear a nil-only `nfx` bit (`cd.np60` set, `nfx(r)` set, `cd.ptr60(r)` clear) on edge `nn-blk` where `r != 7` is proven.
+;; Sound because every non-nil non-fixnum producer sets `cd.ptr60` under `np60`, except on registers of address
+;; provenance (an `adr` register stepped by `add/sub/or/xor r, 0` or `lea d, [b+0]` drops ptr60 but keeps nfx, and a
+;; copy into rsp/rbp leaves cd unchanged); those are raw anyway, and the R2-03 deny filter (xav-fx-vk-mask) keeps the
+;; refinement off them so the argument holds locally rather than through that invariant.
+(def- xav-amir-clear-nonnil-edges ((edges xai-edge-list) (nn-blk i64) (r i64) (acc xai-edge-list)) -> xai-edge-list
+  (if (null edges)
+    (reverse acc)
+    (let* ((e (car edges))
+           (sb (car e))
+           (st (cdr e))
+           (cd (at st 13))
+           (nfx (at st 9)))
+      (if (and (fx= sb nn-blk) (xav-cd-np60-p cd) (xav-nfx-p nfx r)
+               (fx= (fxand (xav-cd-ptr60 cd) (xav-bitm r)) 0)
+               (not (fx= (xav-fx-vk-mask (xav-bitm r) st) 0)))
+        (let ((st1 (xav-amir-st-cfi-of
+                     (xav-amir-mk-st (at st 0) (at st 1) (at st 2) (at st 3) (at st 4)
+                       (at st 5) (at st 6) (at st 7) (at st 8) (xav-nfx-clr nfx r)
+                       (at st 10) (at st 11) (at st 12) cd)
+                     st)))
+          (xav-amir-clear-nonnil-edges (cdr edges) nn-blk r (cons (cons sb st1) acc)))
+        (xav-amir-clear-nonnil-edges (cdr edges) nn-blk r (cons e acc))))))
+
 ;; Target block of the zero edge of a catch-chain emptiness test ending block `[s, e)` (`cmp r, 0` or `test r, r`,
 ;; then `je`/`jne` between two local blocks) when `r` holds exactly gs:[208] ('ctop) in `st`, else -1.
 (def xav-amir-cempty-blk ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64) (st xai-amir-st)) -> i64
@@ -1713,25 +2014,28 @@
             (values nil (cat fn-name ": jump-table dispatch " (str disp-tlbl) " failed bounds-site match"))
             (bind (fx-blk fx-mask z-blk z-mask)
               (let ((pre (if (fx= (map-len eq-m) 0) nil (get eq-m b))))
-                (bind (gb gm) (xav-fx-guard-edge imap s e l2b nb1 (if (pairp pre) (car pre) nil))
+                (bind (gb gm) (xav-fx-guard-edge imap s e l2b nb1 (if (pairp pre) (nth 0 pre) nil))
                   (if (fx>= gb 0)
                     (values gb gm -1 0)
-                    (bind (ib im) (xav-impl-guard-edge imap s e l2b nb1 (if (pairp pre) (cdr pre) nil))
-                      (bind (zb zm) (xav-zero-guard-edge imap s e l2b nb1 (if (pairp pre) (car pre) nil))
+                    (bind (ib im) (xav-impl-guard-edge imap s e l2b nb1 (if (pairp pre) (nth 1 pre) nil))
+                      (bind (zb zm) (xav-zero-guard-edge imap s e l2b nb1 (if (pairp pre) (nth 0 pre) nil))
                         (if (fx>= ib 0)
                           (values ib im zb zm)
                           (values zb zm -1 0)))))))
               (bind (ub-blk ub-reg ub-lim ub-copy)
                 (if need-ubnd (xav-ubnd-branch-edge imap s e l2b nb1) (values -1 -1 0 -1))
-                (values t (vec s e succs is-jtbl disp-tlbl jinfo next-tail-k
-                            fx-blk fx-mask z-blk z-mask
-                            (if (fx< fx-blk 0) nil (xav-fx-guard-slot imap s e))
-                            ub-blk ub-reg ub-lim
-                            (xav-amir-fallthrough-catch-ptr-p imap s e)
-                            (xav-amir-fallthrough-mv-marker-p imap s e l2b nb1)
-                            (xav-amir-clo-guard-info imap s e l2b nb1
-                              (let ((pre (if (fx= (map-len eq-m) 0) nil (get eq-m b)))) (if (pairp pre) (car pre) nil)))
-                            ub-copy))))))))))
+                (bind (nn-blk nn-reg) (xav-nonnil-guard-edge imap s e l2b nb1)
+                  (values t (vec s e succs is-jtbl disp-tlbl jinfo next-tail-k
+                              fx-blk fx-mask z-blk z-mask
+                              (if (fx< fx-blk 0) nil (xav-fx-guard-slot imap s e))
+                              ub-blk ub-reg ub-lim
+                              (xav-amir-fallthrough-catch-ptr-p imap s e)
+                              (xav-amir-fallthrough-mv-marker-p imap s e l2b nb1)
+                              (let ((pre (if (fx= (map-len eq-m) 0) nil (get eq-m b))))
+                                (xav-amir-clo-guard-info imap s e l2b nb1
+                                  (if (pairp pre) (nth 0 pre) nil)
+                                  (if (pairp pre) (nth 2 pre) (map))))
+                              ub-copy nn-blk nn-reg)))))))))))
 
 ;; Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants,
 ;; fixnum edges, jump-table bounds, catch-ret unwinds, and catch edges with per-block static fact caching.
@@ -1766,16 +2070,20 @@
                (if (null ok-b)
                  (values nil err-b)
                  (let* ((nb1 (fx+ b 1))
-                        (fx-edges (xav-amir-make-edges-fx succs out-st nb1 (at desc 7) (at desc 8) (at desc 11)
-                                    (at desc 9) (at desc 10) (at desc 15) (at desc 16) nil))
+                        (fx-edges0 (xav-amir-make-edges-fx succs out-st nb1 (at desc 7) (at desc 8) (at desc 11)
+                                     (at desc 9) (at desc 10) (at desc 15) (at desc 16) nil))
+                        (fx-edges (if (fx< (at desc 19) 0) fx-edges0
+                                    (xav-amir-clear-nonnil-edges fx-edges0 (at desc 19) (at desc 20) nil)))
                         (ub-blk (at desc 12))
                         (ub-edges1 (if (fx< ub-blk 0) fx-edges
                                      (xav-ubnd-mark-edges fx-edges ub-blk (at desc 13) (at desc 14) nil)))
                         (ub-edges0 (if (or (fx< ub-blk 0) (fx< (at desc 18) 0)) ub-edges1
                                      (xav-ubnd-mark-edges ub-edges1 ub-blk (at desc 18) (at desc 14) nil)))
-                        (ub-edges (if (null (at desc 17)) ub-edges0 (xav-amir-mark-clo-edges ub-edges0 (at desc 17) nil)))
+                        (ub-edges2 (if (null (at desc 17)) ub-edges0 (xav-amir-mark-clo-edges ub-edges0 (at desc 17) nil)))
+                        (ub-edges (bind (hp-blk hp-reg hp-d) (xav-amir-hp-prove-edge imap s e l2b nb1 (at out-st 10))
+                                    (if (fx< hp-blk 0) ub-edges2 (xav-amir-mark-hp-edges ub-edges2 hp-blk hp-reg hp-d nil))))
                         (all-edges
-                          (if (fx= (map-len (at out-st 10)) 0)
+                          (if (xav-fpm-bare-p (at out-st 10))
                             (if (null cedges) ub-edges (xav-append-fast ub-edges cedges))
                             (let* ((ce-blk (xav-amir-cempty-blk imap s e l2b nb1 out-st))
                                    (cn-blk (xav-amir-cnonempty-blk-from imap e l2b nb1 ce-blk))
@@ -1829,7 +2137,7 @@
 
 ;; Analysis 1 checks of one MIR function entry `(fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])`: its own entry
 ;; label first, the entry stack guard, and every instruction's structure, operand and label bounds. nil or the error.
-(def- xav-amir-fn-bounds-err (fent ll (fn-entries xai-str-set) (code-lbls xai-str-set) (strict-p bool))
+(def- xav-amir-fn-bounds-err (fent ll (fn-entries xai-str-set) (code-lbls xai-str-set) (strict-p bool) (allow-fpx bool))
   (let ((flen (if (pairp fent) (xav-list-len fent) -1)))
     (if (not (or (fx= flen 5) (fx= flen 6)))
       "malformed AIR MIR function entry"
@@ -1846,7 +2154,26 @@
            (cat fn-name ": AIR MIR function must start with (0 fn-lbl)"))
           ((and (null (nth 3 fent)) (not (xav-amir-has-guard-p insts req-frame)))
            (cat fn-name ": missing entry stack guard (gs:[504])"))
-          (t (xav-amir-check-bounds-loop insts 0 fn-name (if (null ll) (map) ll) fn-entries code-lbls strict-p)))))))
+          (t (xav-amir-check-bounds-loop insts 0 fn-name (if (null ll) (map) ll) fn-entries code-lbls strict-p allow-fpx)))))))
+
+;; Worklist verification of one function body from its entry state `in0` (xav-amir-wl-loop; `has-jt` with the jump-table
+;; maps): (values ok msg). A rejected body runs once more with `need` bit 3, which turns the stack read guard
+;; (xav-amir-stack-read-err) off, and that run's error is the one reported when it has one: the guard only rejects
+;; bodies every other rule accepts, so it never changes another rule's diagnostic (rt-tbls slot 16 runs only that
+;; second pass, xav-amir-mir-fail-msg). The block-visit budget grows with
+;; the block count `nb` (64 visits per block over a base of 40000), as the unwritten-byte sets (fpm key 40) of a large
+;; frame can widen a block's entry state many times (a 22,255-instruction -O2 function needs 53,049 visits).
+(def- xav-amir-wl-run ((nb i64) (bmap xai-blk-vec) (imap xai-inst-vec) (llist list) (l2b xai-str-int-map)
+                       (in0 xai-state-map) (fn-name str) meta-ngc (rt-tbls list) (code-lbls xai-str-set) (has-jt bool)
+                       (jtbl-map xai-jtbl-map) (jspan-map xai-str-int-map) (eq-m map) (need i64))
+  (let ((fuel (fx+ 40000 (fx* 64 nb))))
+    (bind (ok msg) (xav-amir-wl-loop (list 0) nb bmap imap llist l2b in0 fn-name meta-ngc rt-tbls code-lbls has-jt
+                     jtbl-map jspan-map (map) fuel eq-m (if (xav-rt-tbl rt-tbls 16 nil) (fxor need 8) need) (map))
+      (if ok
+        (values t msg)
+        (bind (ok2 msg2) (xav-amir-wl-loop (list 0) nb bmap imap llist l2b in0 fn-name meta-ngc rt-tbls code-lbls has-jt
+                           jtbl-map jspan-map (map) fuel eq-m (fxor need 8) (map))
+          (values nil (if ok2 msg msg2)))))))
 
 ;; Verify one AIR-lowered x86-64 MIR function entry `(fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])` that already
 ;; passed the module-wide Analysis 1 pre-pass (xav-amir-fn-bounds-err in xav-amir-compute-interproc). A function
@@ -1892,12 +2219,12 @@
                  (if (not (null cerr))
                    (values nil cerr n)
                    (bind (ok msg)
-                     (xav-amir-wl-loop (list 0) nb bmap imap llist l2b in0 fn-name meta-ngc rt-tbls code-lbls t jtbl-map jspan-map (map) 40000
-                       (xav-amir-copy-eq n nb bmap imap llist l2b fn-name t jtbl-map) need (map))
+                     (xav-amir-wl-run nb bmap imap llist l2b in0 fn-name meta-ngc rt-tbls code-lbls t jtbl-map jspan-map
+                       (xav-amir-copy-eq n nb bmap imap llist l2b fn-name t jtbl-map) need)
                      (if ok (values t "OK" n) (values nil msg n)))))))
             (bind (ok msg)
-              (xav-amir-wl-loop (list 0) nb bmap imap llist l2b in0 fn-name meta-ngc rt-tbls code-lbls nil (map) (map) (map) 40000
-                (xav-amir-copy-eq n nb bmap imap llist l2b fn-name nil (map)) need (map))
+              (xav-amir-wl-run nb bmap imap llist l2b in0 fn-name meta-ngc rt-tbls code-lbls nil (map) (map)
+                (xav-amir-copy-eq n nb bmap imap llist l2b fn-name nil (map)) need)
               (if ok (values t "OK" n) (values nil msg n))))
           (cond
             ((or (not vok) (null root-v)) (values vok vmsg vn))
@@ -1957,7 +2284,7 @@
 
 ;; Analysis 0 (shape) fused with the label pre-passes in ONE traversal of the instruction stream `insts` of function
 ;; `fname` (each pass over the parsed dump is memory-bound, so one walk replaces four): every IR instruction must be a
-;; proper list headed by a fixnum opcode in 0..209, checked before any later pass reads an operand, so a malformed dump
+;; proper list headed by a fixnum opcode in 0..242, checked before any later pass reads an operand, so a malformed dump
 ;; (empty instruction, non-numeric or BigInt opcode, vector, dotted stream) is rejected with a diagnostic instead of
 ;; crashing. Each label `(0 lbl)` joins the dump's code labels `code-lbls`, the label owners `owners` (a string or
 ;; numeric label some function already defines, in its stream or as a metadata jump table, is `dup-err`, the first
@@ -1972,8 +2299,8 @@
      (let* ((ins (car insts))
             (alen (if (pairp ins) (xav-list-len ins) -1)))
        (cond
-         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 209)))
-          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..209): "
+         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 242)))
+          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..242): "
                        (str ins))
                   code-lbls owners dup-err ll))
          ((or (not (eq (car ins) 0)) (fx< alen 2))
@@ -2037,9 +2364,10 @@
                   (values (if (null ie) je ie) cl1 dup1 nil)
                   (xav-amir-pre-fns (cdr fents) cl1 own1 dup1 (cons ll lls)))))))))))
 
-;; Structural pre-check of an (xa-air-mir-dump mode air-h air-l mir-fns) form before any pass reads it, fused with the
-;; MIR label pre-passes (xav-amir-pre-fns): (values shape-err code-lbls dup-err llmaps), shape-err nil or the diagnostic
-;; for a wrong element count or a malformed MIR function entry / instruction stream, dup-err nil or the first label
+;; Structural pre-check of an (xa-air-mir-dump[-v2] mode air-h air-l mir-fns [rt-air]) form before any pass reads it,
+;; fused with the MIR label pre-passes (xav-amir-pre-fns): (values shape-err code-lbls dup-err llmaps), shape-err nil or
+;; the diagnostic for a wrong element count (5, or 6 for `-v2`), a `-v2` entry without its evidence element, or a
+;; malformed MIR function entry / instruction stream, dup-err nil or the first label
 ;; defined twice (xav-amir-dup-jtbl-fns records every metadata jump table first; a dotted function list, which
 ;; xav-verify-air-form-rt rejects before any duplicate is reported, skips it). Every label of a dump must name
 ;; exactly one place: the direct ELF assembler keeps one label table for the whole program and lets a later definition
@@ -2047,16 +2375,19 @@
 ;; words to code this verifier only checked elsewhere or never.
 (def xav-amir-dump-pre (form)
   (cond
-    ((not (fx= (xav-list-len form) 5))
-     (values "malformed xa-air-mir-dump (expected 5 elements)" (map) nil nil))
+    ((not (xav-mir-dump-len-ok-p (xav-mir-dump-root-of form "x64") form))
+     (values "malformed xa-air-mir-dump (expected 5 elements, or 6 for -v2)" (map) nil nil))
     ((and (null (nth 2 form)) (null (nth 3 form)) (null (nth 4 form)))
      (values "empty xa-air-mir-dump (no AIR or MIR input)" (map) nil nil))
+    ((not (null (xav-mir-dump-form-ev-err form "x64")))
+     (values (cat "[" (str (nth 1 form)) " MIR] " (str (xav-mir-dump-form-ev-err form "x64"))) (map) nil nil))
     (t
-     (bind (owners0 jerr) (if (fx< (xav-list-len (nth 4 form)) 0) (values (map) nil) (xav-amir-dup-jtbl-fns (nth 4 form) (map)))
-       (bind (e code-lbls dup-err llmaps) (xav-amir-pre-fns (nth 4 form) (map) owners0 jerr nil)
+     (bind (owners0 jerr) (if (fx< (xav-list-len (nth 4 form)) 0) (values (map) nil)
+                            (xav-amir-dup-jtbl-fns (xav-mir-dump-strip-ev-fns (nth 4 form)) (map)))
+       (bind (e code-lbls dup-err llmaps) (xav-amir-pre-fns (xav-mir-dump-strip-ev-fns (nth 4 form)) (map) owners0 jerr nil)
          (values (if (null e) nil (cat "[" (str (nth 1 form)) " MIR] " e)) code-lbls dup-err llmaps))))))
 
-;; Verify either an (air-module ...) OR a full (xa-air-mir-dump ...) using pre-built runtime tables.
+;; Verify either an (air-module ...) OR a full (xa-air-mir-dump[-v2] ...) using pre-built runtime tables.
 (def xav-verify-air-form-rt (form (rt-tbls list))
   (cond
     ((not (pairp form))
@@ -2064,14 +2395,16 @@
     ((equal (xav-air-id (car form)) "air-module")
      (bind (ok msg nf) (xav-air-verify-mod form)
        (values ok msg nf 0 0)))
-    ((equal (xav-air-id (car form)) "xa-air-mir-dump")
+    ((and (pairp (xav-mir-dump-root-of form "x64")) (fx= (xav-list-len form) 6))
+     (values nil "rt-air-v1 requires linked-image verification with --image" 0 0 0))
+    ((pairp (xav-mir-dump-root-of form "x64"))
      (bind (serr code-lbls dup-err llmaps) (xav-amir-dump-pre form)
        (if (not (null serr))
          (values nil serr 0 0 0)
          (let ((mode (nth 1 form))
                (hmod (nth 2 form))
                (lmod (nth 3 form))
-               (mir-fns (nth 4 form)))
+               (mir-fns (xav-mir-dump-strip-ev-fns (nth 4 form))))
            (bind (ok-h msg-h nf-h)
              (if (null hmod) (values t "OK" 0) (xav-air-verify-mod-opts hmod (null mir-fns)))
              (if (null ok-h)
@@ -2085,12 +2418,20 @@
                     (values nil (cat "[" (str mode) " MIR] malformed mir-fns list (dotted tail)") (fx+ nf-h nf-l) 0 0))
                    (t
                     (let* ((fn-entries (xav-amir-collect-entries mir-fns (map)))
-                           (strict-p (xav-rt-strict-unpriv-p rt-tbls)))
+                           (strict-p (xav-rt-strict-unpriv-p rt-tbls))
+                           (allow-fpx (xav-rt-image-fpx-p rt-tbls))
+                           (d4a-err (if (and (not strict-p) (or (not (null hmod)) (not (null lmod))))
+                                      (xav-amir-check-unpriv-d4a-fns mir-fns) nil)))
+                      (if (not (null d4a-err))
+                        (values nil (cat "[" (str mode) " MIR] " d4a-err) (fx+ nf-h nf-l) 0 0)
                       (bind (b-err fn-amasks fn-mvmin icache env-callers env-roots env-ext)
                         (if (or (null mir-fns) (not (null dup-err)))
                           (values nil (map) (map) (map) (map) (map) (map))
-                          (xav-amir-compute-interproc mir-fns llmaps (list fn-entries code-lbls strict-p)))
-                       (let* ((mir-nhr (if (and (not (null mir-fns)) (null dup-err) (null b-err))
+                          (xav-amir-compute-interproc mir-fns llmaps (list fn-entries code-lbls strict-p allow-fpx)))
+                       (let* ((fn-mvmin1 (if (and (not (null mir-fns)) (null dup-err) (null b-err))
+                                           (xav-t2-seed-raw-mv-mvmin (nth 4 form) lmod fn-mvmin icache)
+                                           fn-mvmin))
+                              (mir-nhr (if (and (not (null mir-fns)) (null dup-err) (null b-err))
                                          (xav-amir-compute-nhr-set mir-fns (nth 0 rt-tbls) icache)
                                          (map)))
                               (mir-ipra (if (and (not (null mir-fns)) (null dup-err) (null b-err))
@@ -2098,22 +2439,40 @@
                                           (map)))
                               (dump-no-tc (if (and (not (null mir-fns)) (null dup-err) (null b-err))
                                             (xav-amir-dump-no-tc-p mir-fns)
-                                            nil)))
+                                            nil))
+                              (tbls (list (nth 0 rt-tbls) (nth 1 rt-tbls) (nth 2 rt-tbls) (nth 3 rt-tbls) (nth 4 rt-tbls)
+                                          mir-nhr strict-p fn-amasks fn-mvmin1 icache env-callers env-roots env-ext mir-ipra
+                                          dump-no-tc (xav-t2-in-bytes-map (nth 4 form) lmod (map)))))
                         (bind (ok-m msg-m m-fns m-insts)
                           (cond
                             ((null mir-fns) (values t "OK" 0 0))
                             ((not (null dup-err)) (values nil dup-err 0 0))
                             ((not (null b-err)) (values nil b-err 0 0))
-                            (t (xav-amir-verify-fns-loop mir-fns fn-entries
-                                 (list (nth 0 rt-tbls) (nth 1 rt-tbls) (nth 2 rt-tbls) (nth 3 rt-tbls) (nth 4 rt-tbls)
-                                       mir-nhr strict-p fn-amasks fn-mvmin icache env-callers env-roots env-ext mir-ipra
-                                       dump-no-tc)
-                                 code-lbls 0 0)))
+                            (t (xav-amir-verify-fns-loop mir-fns fn-entries tbls code-lbls 0 0)))
                           (if (null ok-m)
-                            (values nil (cat "[" (str mode) " MIR] " msg-m) (fx+ nf-h nf-l) m-fns m-insts)
-                            (values t "OK" (fx+ nf-h nf-l) m-fns m-insts)))))))))))))))
+                            (values nil (if (or (not (null dup-err)) (not (null b-err)))
+                                          (cat "[" (str mode) " MIR] " msg-m)
+                                          (xav-amir-mir-fail-msg mir-fns fn-entries tbls code-lbls form lmod (str mode) msg-m))
+                                    (fx+ nf-h nf-l) m-fns m-insts)
+                            (let ((v2-p (equal (nth 1 (xav-mir-dump-root-of form "x64")) 2)))
+                              (bind (ok-t2 msg-t2) (xav-x64-tier2-verify-mod (nth 4 form) lmod v2-p)
+                                (if (null ok-t2)
+                                  (values nil (cat "[" (str mode) " MIR-T2] " msg-t2) (fx+ nf-h nf-l) m-fns m-insts)
+                                  (values t "OK" (fx+ nf-h nf-l) m-fns m-insts)))))))))))))))))))
     (t
      (values nil (cat "unknown AIR dump head: " (str (car form))) 0 0 0))))
+
+;; The error to report when the x86-64 MIR functions `mir-fns` of dump `form` failed verification with `tbls` and `msg`
+;; (`mode` tags it): the Tier-2 evidence error (xav-x64-tier2-verify-mod over `lmod`) when the functions verify with the
+;; stack read guard off (rt-tbls slot 16) and that evidence fails, as the guard only rejects what every other rule
+;; accepts and so must not hide a Tier-2 diagnostic; else `msg` itself as an MIR error.
+(def- xav-amir-mir-fail-msg (mir-fns fn-entries (tbls list) code-lbls form lmod (mode str) (msg str)) -> str
+  (bind (ok-g _mg _gf _gi) (xav-amir-verify-fns-loop mir-fns fn-entries (append tbls (list t)) code-lbls 0 0)
+    (if (not ok-g)
+      (cat "[" mode " MIR] " msg)
+      (bind (ok-t2 msg-t2) (xav-x64-tier2-verify-mod (nth 4 form) lmod
+                             (equal (nth 1 (xav-mir-dump-root-of form "x64")) 2))
+        (if ok-t2 (cat "[" mode " MIR] " msg) (cat "[" mode " MIR-T2] " msg-t2))))))
 
 ;; Verify the parsed forms of one dump file: exactly one dump form, since a trailing form would never be verified.
 (def xav-verify-air-forms-rt ((forms list) (rt-tbls list) (what str)) -> (values bool str i64 i64 i64)

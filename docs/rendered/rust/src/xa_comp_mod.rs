@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 196 fns, 0 structs | 15 effectful]
+// [Alien pure view (rust) | 203 fns, 0 structs | 16 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -230,14 +230,21 @@ pub fn xa_cli_strict_types_p() -> Val {
     }
 }
 
-/// Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), and slot 10 (`acr-preempt`).
+/// Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), slot 10 (`acr-preempt`), and slot 11.
 pub fn xa_cflags_with_tc(cflags: Val, no_tc: Val, strict_tc: Val) -> Val {
     let pend = xa_nth_safe(7, cflags);
     let mt = xa_nth_safe(9, cflags);
     let acr = xa_nth_safe(10, cflags);
     if (no_tc.is_none() && strict_tc.is_none()) {
         cflags
-    } else if (!acr.is_none()) {
+    } else {
+        xa_cflags_keep11(xa_cflags_tc_core(cflags, no_tc, strict_tc, pend, mt, acr), cflags)
+    }
+}
+
+/// Slots 0..10 of `cflags` with `no-tc`/`strict-tc` applied (xa-cflags-with-tc re-attaches slot 11 afterwards).
+pub fn xa_cflags_tc_core(cflags: Val, no_tc: Val, strict_tc: Val, pend: Val, mt: Val, acr: Val) -> Val {
+    if (!acr.is_none()) {
         vec![
             xa_nth_safe(0, cflags),
             xa_nth_safe(1, cflags),
@@ -299,6 +306,17 @@ pub fn xa_cflags_with_tc(cflags: Val, no_tc: Val, strict_tc: Val) -> Val {
             pend,
             true
         ]
+    }
+}
+
+/// `ncf` with slot 11 (the `fp-contract=fast` key) of the original `cf` re-attached, padding with nil; `ncf` itself when
+/// `cf` has no slot 11, so every rebuilder keeps the default flag list (and every object) byte-identical.
+pub fn xa_cflags_keep11(ncf: Val, cf: Val) -> Val {
+    let k = xa_nth_safe(11, cf);
+    if k.is_none() {
+        ncf
+    } else {
+        xa_xao_cflags_put11(ncf, 0, k, None)
     }
 }
 
@@ -375,13 +393,46 @@ pub fn xa_cmod_sdk_ver(mod_: Val) -> Val {
     }
 }
 
-/// Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8 and slot 10 (`acr-preempt`).
+/// Return `mt-opts` with slot 7 (`strict-c-abi`) set when `strict-p` is non-nil, preserving slots 0..6; else `mo` unchanged.
+pub fn xa_mt_opts_with_strict_c_abi(mo: Val, strict_p: Val) -> Val {
+    if strict_p.is_none() {
+        mo
+    } else {
+        vec![
+            (if pairp(mo) { xa_nth_safe(0, mo) } else { None }),
+            (if pairp(mo) { xa_nth_safe(1, mo) } else { None }),
+            (if pairp(mo) { xa_nth_safe(2, mo) } else { None }),
+            (if pairp(mo) { xa_nth_safe(3, mo) } else { "" }),
+            (if pairp(mo) { xa_nth_safe(4, mo) } else { 0 }),
+            (if pairp(mo) { xa_nth_safe(5, mo) } else { 0 }),
+            (if pairp(mo) { xa_nth_safe(6, mo) } else { None }),
+            true
+        ]
+    }
+}
+
+/// Construct `mt-opts` with optional AArch64 LSE override and CLI `--strict-c-abi` flag attached.
+// !caps: (!io !try)
+pub fn xa_mt_opts_mk_cli(tgt_desc: Val, out_obj_p: Val, lib_mode_p: Val, lib_prefix: Val, minos: Val, sdk_ver: Val, lse_mode: Val) -> Val {
+    xa_mt_opts_with_strict_c_abi(xa_be_a64_mt_opts_with_lse(
+        xa_mt_opts_mk(tgt_desc, out_obj_p, lib_mode_p, lib_prefix, minos, sdk_ver),
+        lse_mode
+    ), xa_ffi_cli_strict_c_abi_p())
+}
+
+/// Return non-nil when `--strict-c-abi` is active on `mod` (`mt-opts` slot 7).
+pub fn xa_cmod_strict_c_abi_p(mod_: Val) -> Val {
+    let mo = xa_cmod_mt_opts(mod_);
+    (pairp(mo) && (!(xa_nth_safe(7, mo)).is_none()))
+}
+
+/// Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8, slot 10 (`acr-preempt`) and slot 11.
 pub fn xa_cflags_with_mt(cflags: Val, mt_opts: Val) -> Val {
     if mt_opts.is_none() {
         cflags
     } else {
         let acr = xa_nth_safe(10, cflags);
-        if (!acr.is_none()) {
+        xa_cflags_keep11(if (!acr.is_none()) {
             vec![
                 xa_nth_safe(0, cflags),
                 xa_nth_safe(1, cflags),
@@ -408,7 +459,7 @@ pub fn xa_cflags_with_mt(cflags: Val, mt_opts: Val) -> Val {
                 xa_nth_safe(8, cflags),
                 mt_opts
             ]
-        }
+        }, cflags)
     }
 }
 
@@ -417,12 +468,12 @@ pub fn xa_cmod_acr_preempt_p(mod_: Val) -> Val {
     (!(xa_nth_safe(10, xa_cmod_cflags(mod_))).is_none())
 }
 
-/// Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9.
+/// Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9 and slot 11.
 pub fn xa_cmod_with_acr_preempt(mod_: Val) -> Val {
     let cf = xa_cmod_cflags(mod_);
     xa_cmod_set_cflags(
         mod_,
-        vec![
+        xa_cflags_keep11(vec![
             xa_nth_safe(0, cf),
             xa_nth_safe(1, cf),
             xa_nth_safe(2, cf),
@@ -434,7 +485,7 @@ pub fn xa_cmod_with_acr_preempt(mod_: Val) -> Val {
             xa_nth_safe(8, cf),
             xa_nth_safe(9, cf),
             true
-        ]
+        ], cf)
     )
 }
 
@@ -446,7 +497,7 @@ pub fn xa_trace_cache_retcounts(mod_: Val) -> Val {
         let cf = xa_cmod_cflags(mod_);
         xa_cmod_set_cflags(
             mod_,
-            xa_cflags_with_tc(vec![
+            xa_cflags_keep11(xa_cflags_with_tc(vec![
                 nth(0, cf),
                 nth(1, cf),
                 nth(2, cf),
@@ -455,7 +506,7 @@ pub fn xa_trace_cache_retcounts(mod_: Val) -> Val {
                 xa_nth_safe(5, cf),
                 None,
                 xa_nth_safe(7, cf)
-            ], xa_nth_safe(6, cf), xa_nth_safe(8, cf))
+            ], xa_nth_safe(6, cf), xa_nth_safe(8, cf)), cf)
         )
     }
 }
@@ -1937,6 +1988,29 @@ pub fn xa_par_add_event_defs(evts: Val, tbl: Val, acc: Val) -> Val {
     }
 }
 
+/// Pack bytes `[lo, hi)` (`1 <= hi - lo <= 6`) of `s` little-endian into a fixnum code chunk (`len` in bits 56..63).
+// local
+fn xa_par_pack_str_word(s: Val, lo: Val, hi: Val, shift: Val, acc: Val) -> Val {
+    if (lo >= hi) {
+        acc
+    } else {
+        xa_par_pack_str_word(s, al_wrap((lo + 1)), hi, al_wrap((shift + 8)), (acc | al_wrap((al_at(s, lo) << (shift & 63)))))
+    }
+}
+
+/// Split a raw byte-string chunk in reverse code accumulator `cacc` into 1..6 byte packed fixnum chunks for `i64-vec`.
+// local
+fn xa_par_pack_str(s: Val, pos: Val, cacc: Val, rev_idx: Val, pk_fwd: Val, rels_fwd: Val) -> Val {
+    if (pos <= 0) {
+        xa_par_pack_cacc(cacc, rev_idx, pk_fwd, rels_fwd)
+    } else {
+        let k = (if (pos >= 6) { 6 } else { pos });
+        let lo = al_wrap((pos - k));
+        let w = xa_par_pack_str_word(s, lo, pos, 0, al_wrap((k << 56)));
+        xa_par_pack_str(s, lo, cacc, al_wrap((rev_idx + 1)), cons(w, pk_fwd), rels_fwd)
+    }
+}
+
 /// Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer.
 pub fn xa_par_pack_cacc(cacc: Val, rev_idx: Val, pk_fwd: Val, rels_fwd: Val) -> Val {
     if cacc.is_none() {
@@ -1945,6 +2019,8 @@ pub fn xa_par_pack_cacc(cacc: Val, rev_idx: Val, pk_fwd: Val, rels_fwd: Val) -> 
         let el = head(cacc);
         if pairp(el) {
             xa_par_pack_cacc(tail(cacc), al_wrap((rev_idx + 1)), cons(0, pk_fwd), cons(cons(rev_idx, el), rels_fwd))
+        } else if stringp(el) {
+            xa_par_pack_str(el, el.len(), tail(cacc), rev_idx, pk_fwd, rels_fwd)
         } else {
             xa_par_pack_cacc(tail(cacc), al_wrap((rev_idx + 1)), cons(el, pk_fwd), rels_fwd)
         }

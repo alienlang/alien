@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; examples/alien_os/build_os_wasm.aln -- Build zero-server AlienOS WebAssembly demo bundle
-;;; Compiles `examples/alien_os/os_wasm.aln` via `build/alien --target wasm32-web -O2` and emits
+;;; Compiles `examples/alien_os/os_wasm.aln` via `build/alien --target wasm32-web -O2 --lib --wasm-strip --wasm-compact --wasm-min-pages 16` and emits
 ;;; both a multi-file static site (`index.html`, `alien_os.wasm`, `os_demo.{mjs,css}`) and a
 ;;; portable single-file HTML (`alien_os_standalone.html`) with inlined base64 Wasm.
 ;;; Fails closed: the repo's own `build/alien` is required, the module must parse as Wasm 1.0 with zero
@@ -126,10 +126,13 @@
         (t (missing-exports (cdr want) have acc))))
 
 ;; Compile `os_wasm.aln` into a private temp dir and return the module bytes; the temp dir is always removed.
+;; `--lib --wasm-strip --wasm-compact --wasm-min-pages 16` drops the custom `name` section and oversized
+;; runtime buffers, lowering initial linear memory from 128 pages (8 MiB) down to 16 pages (1 MiB).
 (def- compile-wasm ((root str) (alien-bin str)) -> str (!fs-ro !fs !exec !try)
   (let ((tmp (sh/mktemp-dir "alien-os-wasm-build")))
     (need (not (null tmp)) "mktemp-dir failed")
-    (let* ((r (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O2" "--lib-dir" (cat root "/lib")
+    (let* ((r (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "--no-macro-cache" "-O2" "--lib" "--wasm-strip"
+                                 "--wasm-compact" "--wasm-min-pages" "16" "--lib-dir" (cat root "/lib")
                                  "--file" (cat root "/examples/alien_os/os_wasm.aln") "--out-obj" (cat tmp "/alien_os.wasm"))
                            ""))
            (bytes (if (fx= (at r 0) 0) (read-file (cat tmp "/alien_os.wasm")) "")))

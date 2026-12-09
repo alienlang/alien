@@ -330,27 +330,33 @@ func xalKindAvalfreeP(k any, smap any, dmap any) any {
 }
 
 // Checks whether `eq`, `equal` or a numeric comparison is faithfully modelled by Lean's relation on a kind; `equal`
-// on lists/structs/ADTs is excluded (unchecked elements and payloads can make it non-reflexive, V-01/V-05).
+// on lists/structs/ADTs is excluded (unchecked elements and payloads can make it non-reflexive, V-01/V-05), except a
+// newtype over an `i64`, `str` or `bool` base (`xal-t21a-nt-cmp-kind-p`).
 func xalComparisonKindP(op any, kind any, tenv any) any {
 	__xar_case_k := op
 	switch __xar_case_k {
 	case alSym("eq"):
 		return alEq(kind, alSym("bool"))
 	case alSym("equal"):
-		return alAnd(
-			(alEq(kind, alSym("int")) ||
-				alEq(kind, alSym("str")) ||
-				alEq(kind, alSym("bool")) ||
-				alEq(kind, alSym("i64vec")) ||
-				alEq(kind, alSym("i32vec")) ||
-				alEq(kind, alSym("u8vec"))),
+		return alOr(
+			alAnd(
+				(alEq(kind, alSym("int")) ||
+					alEq(kind, alSym("str")) ||
+					alEq(kind, alSym("bool")) ||
+					alEq(kind, alSym("i64vec")) ||
+					alEq(kind, alSym("i32vec")) ||
+					alEq(kind, alSym("u8vec"))),
+				func() any {
+					return alAnd(
+						xalKindDecidableEqP(kind, xalTenvSmap(tenv), xalTenvDmap(tenv)),
+						func() any {
+							return xalKindAvalfreeP(kind, xalTenvSmap(tenv), xalTenvDmap(tenv))
+						},
+					)
+				},
+			),
 			func() any {
-				return alAnd(
-					xalKindDecidableEqP(kind, xalTenvSmap(tenv), xalTenvDmap(tenv)),
-					func() any {
-						return xalKindAvalfreeP(kind, xalTenvSmap(tenv), xalTenvDmap(tenv))
-					},
-				)
+				return xalT21aNtCmpKindP(alSym("equal"), kind, tenv)
 			},
 		)
 	default:
@@ -1591,12 +1597,22 @@ func xalContractProp(expr any, vt any, tsigs any, tenv any) any {
 								},
 							)
 						} else {
-							return xalIntOperandPairOkP(alHead(r0), alHead(r1), xalFxCmpOpP(hd))
+							return alOr(
+								xalIntOperandPairOkP(alHead(r0), alHead(r1), xalFxCmpOpP(hd)),
+								func() any {
+									return alAnd(
+										alEqual(alHead(r0), alHead(r1)),
+										func() any {
+											return xalT21aNtCmpKindP(hd, alHead(r0), tenv)
+										},
+									)
+								},
+							)
 						}
 					}())) {
 					isFx := xalFxCmpOpP(hd)
-					s0 := func() any { if alTruthy(isFx) { return alCat("(aFxWrap ", alTail(r0), ")") }; return alTail(r0) }()
-					s1 := func() any { if alTruthy(isFx) { return alCat("(aFxWrap ", alTail(r1), ")") }; return alTail(r1) }()
+					s0 := func() any { if alTruthy(isFx) { return alCat("(aFxWrap ", alTail(r0), ")") }; return xalT21aNtCmpTerm(alHead(r0), alTail(r0), tenv) }()
+					s1 := func() any { if alTruthy(isFx) { return alCat("(aFxWrap ", alTail(r1), ")") }; return xalT21aNtCmpTerm(alHead(r1), alTail(r1), tenv) }()
 					return alCat(s0, " ", cop, " ", s1)
 				} else {
 					return nil

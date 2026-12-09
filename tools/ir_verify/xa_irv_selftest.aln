@@ -277,7 +277,31 @@
       (list 0 "xfn_r28_pos_1") (list 18 5) (list 1 5 4) (list 20 0) (list 1 4 5) (list 19 5)
       (list 15 11 "xfn_r28_pos_1") (list 4 0 8) (list 7 "rt_tail_guard"))))
 
-;; Positive MIR fixtures 03, entries 32-50 of xav-air-mir-positive-tests, in original suite order.
+;; Builtin closure-name fixture covering strbuf, bytes scanners, fd reads/writes, FFI, and u8-vec word/copy/fill.
+(def- xav-air-pos-builtin-clo-fixture () -> pair
+  (cons "air-pos-r28-builtin-clo-strbuf-fd"
+    '(air-module m
+       (func f () -> (val)
+         (block entry ()
+           (= (a val) (h.clo.new (sym strbuf-new)))
+           (= (b val) (h.clo.new (sym bytes-find-non-ascii)))
+           (= (c val) (h.clo.new (sym sys-fd-read-ptr)))
+           (= (d val) (h.clo.new (sym u8-vec-copy-str)))
+           (= (e val) (h.clo.new (sym ffi-memcpy)))
+           (= (f val) (h.clo.new (sym u8-vec-copy-str-2d)))
+           (= (g val) (h.clo.new (sym u8-vec-blit-2d)))
+           (= (h val) (h.clo.new (sym bytes-find-html-special)))
+           (= (i val) (h.clo.new (sym u8-vec-u16-at)))
+           (= (j val) (h.clo.new (sym u8-vec-u32-at)))
+           (= (k val) (h.clo.new (sym u8-vec-u56-at)))
+           (= (l val) (h.clo.new (sym u8-vec-set-u16)))
+           (= (m val) (h.clo.new (sym u8-vec-set-u32)))
+           (= (n val) (h.clo.new (sym u8-vec-set-u56)))
+           (= (o val) (h.clo.new (sym u8-vec-copy)))
+           (= (p val) (h.clo.new (sym u8-vec-fill)))
+           (ret a))))))
+
+;; Positive MIR fixtures 03, entries 32-51 of xav-air-mir-positive-tests, in original suite order.
 (def- xav-air-mir-pos-group-03 () -> list
   (list
     ;; a handler that overwrites r11 before storing it
@@ -376,6 +400,12 @@
     (xav-amir-pos "air-mir-pos-t18f1-sse-sib" "xfn_t18f1_pos_1" 0 t
       (list 0 "xfn_t18f1_pos_1") (list 196 0 7 6 11 0) (list 196 15 12 13 0 3) (list 197 8 13 12 -8 2)
       (list 197 9 7 1 0 1) (list 1 0 7) (list 21))
+    ;; SIB vector moves 210 / 211 of every kind (movupd, movdqu, vmovupd, vmovdqu) with r12 / r13 bases and indexes,
+    ;; xmm8..15 and scales 1 / 8 pass every MIR pass on a raw buffer (negatives 1021..1026)
+    (xav-amir-pos "air-mir-pos-sibvec" "xfn_sibvec_pos_1" 0 t
+      (list 0 "xfn_sibvec_pos_1") (list 210 0 7 6 0 0 0) (list 210 15 12 13 8 3 1) (list 210 8 13 12 -129 0 2)
+      (list 210 9 7 1 4096 3 3) (list 211 7 6 15 0 0 0) (list 211 7 6 8 127 3 1) (list 211 6 7 0 -128 0 2)
+      (list 211 6 7 9 128 3 3) (list 1 0 7) (list 21))
     ;; S2 MMIO hardware I/O fences (op 186: 0=lfence, 1=sfence, 2=mfence) pass MIR shape/bounds/dataflow
     (xav-amir-pos "air-mir-pos-s2-io-fence-op186" "xfn_s2_pos_1" 0 t
       (list 0 "xfn_s2_pos_1") (list 1 0 7) (list 186 0) (list 186 1) (list 186 2) (list 21))
@@ -385,18 +415,8 @@
       (list 0 "xfn_o2r37_pos_5") (list 18 5) (list 1 5 4) (list 20 0) (list 7 30) (list 0 ".Ldat_o2r37_pos_5")
       (list 47 "xstr_0") (list 47 "xfn_o2r37_pos_5") (list 47 "std_xclo:foo_xfn_1") (list 0 30) (list 1 4 5)
       (list 19 5) (list 21))
-    ;; Builtin closures origin/main added after the closure-name list was first written (strbuf, bytes scanners, fd
-    ;; reads/writes, FFI buffers): tools/xa_air_eval.aln makes (h.clo.new (sym strbuf-new)).
-    (cons "air-pos-r28-builtin-clo-strbuf-fd"
-      '(air-module m
-         (func f () -> (val)
-           (block entry ()
-             (= (a val) (h.clo.new (sym strbuf-new)))
-             (= (b val) (h.clo.new (sym bytes-find-non-ascii)))
-             (= (c val) (h.clo.new (sym sys-fd-read-ptr)))
-             (= (d val) (h.clo.new (sym u8-vec-copy-str)))
-             (= (e val) (h.clo.new (sym ffi-memcpy)))
-             (ret a)))))
+    ;; Builtin closures origin/main added after the closure-name list was first written (strbuf, bytes, fd, u8-vec R1).
+    (xav-air-pos-builtin-clo-fixture)
     ;; R61 MED-1 positive controls: non-address proven fixnum index through lea-sib scale 3 and shl 3 stays valid.
     (xav-amir-pos "air-mir-pos-r61-leasib-scale3-fx" "xfn_n3r61_pos_1" 2 t
       (list 0 "xfn_n3r61_pos_1") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
@@ -484,7 +504,8 @@
       (list 70 2 0) (list 2 0 5 8) (list 3 2 216 0) (list 95 0 2 32) (list 80 1 0) (list 35 1 3) (list 34 1 3)
       (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
     ;; R69 MED-1 Wave-10 nhr positive controls: borrowed r12/r13 act as ordinary GPRs after overwrite (across shl/imul/and/lea-sib,
-    ;; spills, nhr-safe RT calls, and catch-return delivery) while preserving hp/hl safety before overwrite or after restore.
+    ;; spills, nhr-safe RT calls, and the returned value) while preserving hp/hl safety before overwrite or after restore.
+    ;; No such frame unwinds: rt_unwind_return restores no heap register, so a catch-return keeps it out of mir-nhr.
     (xav-amir-pos "air-mir-pos-r69-nhr-r12r13-arith-and-call" "xfn_n3r69_pos_1" 0 t
       (list 0 "xfn_n3r69_pos_1") (list 18 5) (list 1 5 4) (list 20 1515870755) (list 12 4 32)
       (list 3 5 -16 12) (list 3 5 -24 13) (list 4 12 40) (list 34 12 3) (list 77 12 12 8) (list 31 12 -8)
@@ -492,14 +513,16 @@
       (list 34 12 3) (list 2 1 5 -32) (list 34 1 3) (list 2 12 5 -16) (list 2 13 5 -24) (list 1 4 5) (list 19 5) (list 21))
     (xav-amir-pos "air-mir-pos-r69-nhr-r12-deliver-after-overwrite" "xfn_n3r69_pos_2" 0 t
       (list 0 "xfn_n3r69_pos_2") (list 18 5) (list 1 5 4) (list 20 1515870752) (list 12 4 24)
-      (list 3 5 -16 12) (list 4 12 40) (list 35 12 3) (list 34 12 3) (list 1 7 12) (list 7 "rt_unwind_return"))
+      (list 3 5 -16 12) (list 4 12 40) (list 35 12 3) (list 34 12 3) (list 1 7 12) (list 1 0 7) (list 2 12 5 -16)
+      (list 1 4 5) (list 19 5) (list 21))
     (xav-amir-pos "air-mir-pos-r69-nhr-r13-deliver-after-overwrite" "xfn_n3r69_pos_3" 0 t
       (list 0 "xfn_n3r69_pos_3") (list 18 5) (list 1 5 4) (list 20 1515870722) (list 12 4 24)
-      (list 3 5 -16 13) (list 4 13 40) (list 35 13 3) (list 34 13 3) (list 1 7 13) (list 7 "rt_unwind_return"))
+      (list 3 5 -16 13) (list 4 13 40) (list 35 13 3) (list 34 13 3) (list 1 7 13) (list 1 0 7) (list 2 13 5 -16)
+      (list 1 4 5) (list 19 5) (list 21))
     (xav-amir-pos "air-mir-pos-r69-nhr-r12-deliver-after-call" "xfn_n3r69_pos_4" 0 t
       (list 0 "xfn_n3r69_pos_4") (list 18 5) (list 1 5 4) (list 20 1515870752) (list 12 4 24)
       (list 3 5 -16 12) (list 4 12 40) (list 4 7 8) (list 4 6 16) (list 9 "rt_b_fxand")
-      (list 35 12 3) (list 34 12 3) (list 1 7 12) (list 7 "rt_unwind_return"))
+      (list 35 12 3) (list 34 12 3) (list 1 7 12) (list 1 0 7) (list 2 12 5 -16) (list 1 4 5) (list 19 5) (list 21))
     ;; Opus-2 R82: the generic numeric compares are no-heap-regs safe (fixnum fast path, else rt_cmp / rt_cmp_i), as the
     ;; x86-64 backend's nogc table assumes when it lends r12 to a caller that calls them (opus1_r10_w1d_simd_sweep).
     (xav-amir-pos "air-mir-pos-r82-nhr-r12-generic-compares" "xfn_r82_pos_1" 0 t
@@ -507,7 +530,7 @@
       (list 3 5 -16 12) (list 4 12 40) (list 4 7 8) (list 4 6 16) (list 9 "rt_b_ge") (list 4 7 8) (list 4 6 16)
       (list 9 "rt_b_lt") (list 4 7 8) (list 4 6 16) (list 9 "rt_b_le") (list 4 7 8) (list 4 6 16) (list 9 "rt_b_gt")
       (list 4 7 8) (list 4 6 16) (list 9 "rt_b_num_eq") (list 35 12 3) (list 34 12 3) (list 1 7 12)
-      (list 7 "rt_unwind_return"))
+      (list 1 0 7) (list 2 12 5 -16) (list 1 4 5) (list 19 5) (list 21))
     ;; R71 positive controls: fixnum lock xchg into frame slot and borrowed-r12 `lea rdi, [r12+0]` of a fixnum stay valid.
     (xav-amir-pos "air-mir-pos-r71-ctl-fixnum-xchg" "xfn_n3r71_pos_1" 2 t
       (list 0 "xfn_n3r71_pos_1") (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
@@ -515,7 +538,7 @@
       (list 1 3 1) (list 9 "rt_b_cons") (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))
     (xav-amir-pos "air-mir-pos-r71-nhr-r12-lea0-fx" "xfn_n3r71_pos_2" 0 t
       (list 0 "xfn_n3r71_pos_2") (list 18 5) (list 1 5 4) (list 20 1515870752) (list 12 4 24)
-      (list 3 5 -16 12) (list 4 12 40) (list 14 7 12 0) (list 7 "rt_unwind_return"))
+      (list 3 5 -16 12) (list 4 12 40) (list 14 7 12 0) (list 1 0 7) (list 2 12 5 -16) (list 1 4 5) (list 19 5) (list 21))
     ;; R73 LOW-1/LOW-2 benign controls: overwriting a reused `'adr` push slot with a fixnum (A5), keeping a fixnum
     ;; spill below the running-count window across a GC call (R1c), and fresh framing after teardown (A6b).
     (xav-amir-pos "air-mir-pos-r73-a5-push-add-push-fx" "xfn_n3r73_pos_1" 2 t
@@ -584,6 +607,21 @@
       (list 31 11 7) (list 10 11 4) (list 5 "ne" ".Lw7x") (list 2 11 5 -16) (list 2 11 11 12) (list 10 11 1)
       (list 5 "ne" ".Lw7x") (list 2 10 5 -16) (list 2 11 10 4) (list 59 11) (list 0 ".Lw7x") (list 142 5 -16 7)
       (list 1 4 5) (list 19 5) (list 21))
+    ;; spill-then-destructive and/cmp tag guard on a frame slot, reloaded as the closure of a call-r
+    (xav-amir-pos "air-mir-pos-r142-spill-and-guard" "xfn_r142p_1" 1 t
+      (list 0 "xfn_r142p_1") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 3 5 -16 7) (list 31 7 7)
+      (list 10 7 4) (list 5 "ne" ".Lr142x") (list 2 10 5 -16) (list 2 11 10 4) (list 59 11) (list 0 ".Lr142x")
+      (list 142 5 -16 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; pre-spill into [rbp-16], branch, register tag-4 guard on rdi, overwrite rdi, reload [rbp-16] into call-r
+    (xav-amir-pos "air-mir-pos-r142-prespill-reg-guard" "xfn_r142p_2" 1 t
+      (list 0 "xfn_r142p_2") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 3 5 -16 7) (list 10 6 0)
+      (list 5 "e" ".Lr142x") (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lr142x") (list 1 7 6)
+      (list 2 10 5 -16) (list 2 11 10 4) (list 59 11) (list 0 ".Lr142x") (list 142 5 -16 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; register tag-4 guard on rdi, spill to [rbp-16], overwrite rdi, reload [rbp-16] into call-r
+    (xav-amir-pos "air-mir-pos-r142-guard-then-spill" "xfn_r142p_3" 1 t
+      (list 0 "xfn_r142p_3") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 14 11 7 -4) (list 13 11 7)
+      (list 5 "ne" ".Lr142x") (list 3 5 -16 7) (list 1 7 6) (list 2 10 5 -16) (list 2 11 10 4) (list 59 11)
+      (list 0 ".Lr142x") (list 142 5 -16 7) (list 1 4 5) (list 19 5) (list 21))
     ;; a copy of the closure taken before its guard is a guarded closure too
     (xav-amir-pos "air-mir-pos-w7-copy-before-guard" "xfn_w7p_6" 0 t
       (list 0 "xfn_w7p_6") (list 1 1 7) (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lw7x") (list 1 10 1)
@@ -886,7 +924,7 @@
     (cons "air-mir-neg-jtbl-clobber-spoof" "xfn_aneg25@10: R3 violation: indirect tail jmp-r with rsp=-88")
     (cons "air-mir-neg-fx-guard-self-fallthrough" "xfn_aneg26@16: R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-r1-atomic-gc-slot" "xfn_aneg27@9: R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-hdr-mask-rbp-launder" "xfn_aneg28@11: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-hdr-mask-rbp-launder" "xfn_aneg28@10: frame-derived address escapes through a memory store")
     (cons "air-mir-neg-nongc-call-clobbers-r12b" "xfn_aneg29@9: unauthorized write to nursery pointer r12")
     (cons "air-mir-neg-nongc-call-clobbers-amask" "xfn_aneg30@11: R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-call-clobbered-rcx-gc-slot" "xfn_aneg31@9: R1 violation: raw/uninit value live in GC-root slot")
@@ -914,10 +952,10 @@
     (cons "air-mir-neg-gcd-partial-gpr-below-window" "xfn_aneg53@14: GC slot count 5 covers a raw/uninit slot")
     (cons "air-neg-catch-nonhandler" "h.catch.enter target 'hnd' must carry (attrs handler)")
     (cons "air-neg-catch-ptr-param" "block arg arity mismatch to 'hnd' (got 0, want 1)")
-    (cons "air-mir-neg-untag-rbp-launder" "xfn_aneg55@12: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-untag-rbp-launder" "xfn_aneg55@11: frame-derived address escapes through a memory store")
     (cons "air-mir-neg-untag-raw-launder" "xfn_aneg56@13: R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-untag-fx-launder" "xfn_aneg57@13: R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-untag-rbp-copy" "xfn_aneg58@13: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-untag-rbp-copy" "xfn_aneg58@12: frame-derived address escapes through a memory store")
     (cons "air-mir-neg-untag-r13-copy" "xfn_aneg59@13: R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-n22-rbp-write-fallthrough" "xfn_aneg60@10: unauthorized write to frame pointer rbp")
     (cons "air-mir-neg-n22-rbp-write-no-catch-prov" "xfn_aneg61@13: catch chain gs:[208] set to a value that is not a catch record")
@@ -935,12 +973,12 @@
     (cons "air-mir-neg-cond-tail-dirty-rbx" "R3 violation: conditional tail jcc to xfn_actgt73")
     (cons "air-mir-neg-cond-tail-not-entry" "xfn_aneg74@2: jcc target")
     (cons "air-mir-neg-funcall-mv-unclamped-rdx" "R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-r203-rbp0-launder" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-rbp0-launder" "xfn_aneg76@12: frame-derived address escapes through a memory store")
     (cons "air-mir-neg-r203-tls16-launder" "R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-r203-uninit-launder" "R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-r203-hdr-word-launder" "R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-r203-retaddr-gc-slot" "R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-r203-sib-frame-retaddr" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-sib-frame-retaddr" "xfn_aneg81@9: frame-derived address escapes through a memory store")
     (cons "air-mir-neg-r203-hdr-gc-slot" "R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-r203-pop-uninit" "R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-shape-bigint-opcode" "xfn_aneg84")
@@ -965,11 +1003,11 @@
     (cons "air-mir-neg-r203-unframed-rsp-copy" "R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-r203-rbp-copy-launder" "R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-r203-rsp-copy-across-frame" "R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-r203-rbp-chain-saved-rbp" "R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-r203-rbp-cmov-copy" "R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-r203-rbp-add-rr" "R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-r203-rbp-and-raw" "R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-r203-rbp-lea-sib" "R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-r203-rbp-chain-saved-rbp" "xfn_aneg105@10: frame-derived address escapes through a memory store")
+    (cons "air-mir-neg-r203-rbp-cmov-copy" "xfn_aneg106@10: frame-derived address escapes through a memory store")
+    (cons "air-mir-neg-r203-rbp-add-rr" "xfn_aneg107@10: frame-derived address escapes through a memory store")
+    (cons "air-mir-neg-r203-rbp-and-raw" "xfn_aneg108@10: frame-derived address escapes through a memory store")
+    (cons "air-mir-neg-r203-rbp-lea-sib" "xfn_aneg109@9: frame-derived address escapes through a memory store")
     (cons "air-mir-neg-r203-unframed-rsp-unaligned" "R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-deep-movsd-reload" "xfn_aneg112@13: R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-deep-partial-reload" "xfn_aneg113@13: R1 violation: raw/uninit value live in GC-root slot")
@@ -986,7 +1024,7 @@
   (list
     (cons "air-mir-neg-uninit-gc-load-launder" "xfn_aneg121@11: R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-uninit-gc-xchg-launder" "xfn_aneg122@12: R1 violation: raw/uninit value live in GC-root slot")
-    (cons "air-mir-neg-unframed-saved-rbp-launder" "xfn_aneg126@9: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-unframed-saved-rbp-launder" "xfn_aneg126@8: frame-derived address escapes through a memory store")
     (cons "air-mir-neg-unframed-stack-launder" "xfn_aneg127@13: R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-unframed-push-pop-raw" "xfn_aneg128@11: R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-gcd-pop-uninit" "xfn_aneg129@8: read of a GC slot never written or left unscanned")
@@ -995,7 +1033,7 @@
     (cons "air-mir-neg-cpuid-launder" "xfn_aneg132@10: R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-rdtsc-launder" "xfn_aneg133@9: R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-pop-rbp-launder" "xfn_aneg134@12: frame-derived address escapes through a memory store")
-    (cons "air-mir-neg-unframed-caller-arg-launder" "xfn_aneg135@9: R1 violation: raw/uninit value live in GC-root slot")
+    (cons "air-mir-neg-unframed-caller-arg-launder" "xfn_aneg135@8: frame-derived address escapes through a memory store")
     (cons "air-mir-neg-fx-guard-vk-other-reg" "xfn_aneg123@13: R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-lea-rip-base-overwritten" "xfn_aneg124@11: R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-copy-eq-one-pred" "xfn_aneg125@20: R1 violation: raw/uninit value live in GC-root slot")
@@ -1269,7 +1307,8 @@
     (cons "air-mir-neg-r34-h1-acr-dirty-io-job" "xfn_r34_383@5: store through frame-derived address of unknown offset")
     (cons "air-mir-neg-r34-h1-jit-root-range" "xfn_r34_384@5: store through frame-derived address of unknown offset")
     (cons "air-mir-neg-r34-h1-ffi-host-gs" "xfn_r34_385@5: store through frame-derived address of unknown offset")
-    (cons "air-mir-neg-r34-h1-acr-actor-two-hop" "xfn_r34_386@6: store through frame-derived address of unknown offset")
+    (cons "air-mir-neg-r34-h1-acr-actor-two-hop"
+      "xfn_r34_386@5: R4 violation: load through a frame address of unknown offset in no-heap-regs function")
     (cons "air-mir-neg-r34-h1-unaligned-past-clean" "xfn_r34_387@5: store through frame-derived address of unknown offset")
     (cons "air-mir-neg-r34-h2-tail-rbp" "xfn_r34_388@26: catch-return value rdi is a frame or thread-context pointer or a raw word")
     (cons "air-mir-neg-r34-h2-tail-tcb" "xfn_r34_389@26: catch-return value rdi is a frame or thread-context pointer or a raw word")
@@ -1323,7 +1362,7 @@
     (cons "air-mir-neg-r35-h2-tcb-328-untag" "xfn_r35_437@15: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     (cons "air-mir-neg-r35-h2-ctop24-handler-r1" "xfn_r35_438@8: local code label escapes register file outside h.catch.enter handler slot")
     (cons "air-mir-neg-r35-h2-tcb-328-xadd" "xfn_r35_439@12: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
-    (cons "air-mir-neg-r35-h2-sib-fp-idx-r1" "xfn_r35_440@10: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+    (cons "air-mir-neg-r35-h2-sib-fp-idx-r1" "xfn_r35_440@9: frame-derived address escapes through a memory store")
     (cons "air-mir-neg-r35-h3-callr-unwind-rbp" "xfn_r35_441@25: forbidden lea-rip of trap/unwind/non-local label: rt_unwind_return")
     (cons "air-mir-neg-r35-h3-callr-unwind-tcb" "xfn_r35_442@25: forbidden lea-rip of trap/unwind/non-local label: rt_unwind_return")
     (cons "air-mir-neg-r35-h3-callr-unwind-raw" "xfn_r35_443@29: forbidden lea-rip of trap/unwind/non-local label: rt_unwind_return")
@@ -1567,13 +1606,13 @@
     (cons "air-mir-neg-r16-strbuf-writable-raw-root" "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     (cons "air-mir-neg-r16-in-nursery-raw-root" "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     (cons "air-mir-neg-r16-ror64-count-64" "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183")
-    (cons "air-mir-neg-r16-win64-probe-op182" "xfn_r16r_676@2: MIR opcode out of range 0..209: 182")
+    (cons "air-mir-neg-r16-win64-probe-op182" "xfn_r16r_676@2: MIR opcode out of range 0..242: 182")
     (cons "air-mir-neg-w10-nhr-unsaved-r12" "xfn_w10_677@5: unauthorized write to nursery pointer r12")
     (cons "air-mir-neg-w10-nhr-wrong-slot" "xfn_w10_678@5: R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function")
     (cons "air-mir-neg-w10-nhr-dirty-r12-ret" "xfn_w10_679@9: R3 violation: ret with unrestored callee-saved reg")
     (cons "air-mir-neg-w10-nhr-dirty-r13-ret" "xfn_w10_680@9: R3 violation: ret with unrestored callee-saved reg")
-    (cons "air-mir-neg-w10-nhr-alloc-call" "xfn_w10_681@8: R4 violation: heap-register-clobbering call rt_alloc while r12/r13 borrowed")
-    (cons "air-mir-neg-w10-nhr-user-call" "xfn_w10_682@8: R4 violation: heap-register-clobbering call xfn_w10_alloc while r12/r13 borrowed")
+    (cons "air-mir-neg-w10-nhr-alloc-call" "xfn_w10_681@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function")
+    (cons "air-mir-neg-w10-nhr-user-call" "xfn_w10_682@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function")
     (cons "air-mir-neg-w10-nhr-trap-before-save" "xfn_w10_683@5: R4 violation: call/trap rt_err_type before declared r12/r13 save")
     (cons "air-mir-neg-s2-fence-kind-3" "xfn_s2_684@2: fence kind out of 0..2 in op 186")
     (cons "air-mir-neg-s2-fence-kind-float" "xfn_s2_685@2: fence kind out of 0..2 in op 186")
@@ -1605,7 +1644,7 @@
     (cons "air-mir-neg-w7-allocclo-const" "xfn_w7c_6@9: rt_alloc_clo code pointer rdi is not the address of a user function entry")
     (cons "air-mir-neg-w7-entry-heap-launder" "xfn_w7c_7@5: unverified jmp-r target r11")
     (cons "air-mir-neg-w7-funcall-argv0-alu" "xfn_w7c_8@9: closure dispatcher rt_b_funcall called with a forged closure in argv[0]")
-    (cons "air-mir-neg-w7-inline-fake-closure" "xfn_w7c_9@10: unverified jmp-r target r11")
+    (cons "air-mir-neg-w7-inline-fake-closure" "xfn_w7c_9@13: unverified jmp-r target r11")
     (cons "air-mir-neg-w7-param-offset-closure" "xfn_w7c_10@7: unverified jmp-r target r11")
     (cons "air-mir-neg-w7-env-not-guarded" "xfn_w7c_11@6: jmp-r through r11 with a closure environment r10 that is not a guarded closure")
     (cons "air-mir-neg-w7-arity-word-target" "xfn_w7c_12@6: unverified jmp-r target r11")
@@ -1688,7 +1727,7 @@
     (cons "air-mir-neg-adr-sib44-retaddr-leasib3" "xfn_n3r63_695@12: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-adr-sib44-retaddr-imul8" "xfn_n3r63_696@11: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-adr-xmm95-retaddr-shr-shl" "xfn_n3r63_697@12: R1 violation: raw unboxed value in callee-saved GC root reg")
-    (cons "air-mir-neg-adr-xmm95-savedrbp-andrr" "xfn_n3r63_698@12: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-xmm95-savedrbp-andrr" "xfn_n3r63_698@7: saved frame link escapes into an XMM register")
     (cons "air-mir-neg-adr-sib44-rspbase-retaddr" "xfn_n3r63_699@12: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-adr-r12spill-sib44-shr-shl" "xfn_n3r63_700@13: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-adr-sib120-retaddr-shl3" "xfn_n3r63_701@11: R1 violation: raw unboxed value in callee-saved GC root reg")
@@ -1699,8 +1738,8 @@
     (cons "air-mir-neg-adr-sib40-retaddr-2byte-or" "xfn_n3r63_706@14: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-adr-sib42-retaddr-2dword-or" "xfn_n3r63_707@15: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-adr-sib44-gcslot-andrr" "xfn_n3r63_708@12: R1 violation: raw unboxed value in callee-saved GC root reg")
-    (cons "air-mir-neg-adr-xmm97-retaddr-andrr" "xfn_n3r63_709@12: R1 violation: raw unboxed value in callee-saved GC root reg")
-    (cons "air-mir-neg-adr-xmm114-savedrbp-shl3" "xfn_n3r63_710@11: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-adr-xmm97-retaddr-andrr" "xfn_n3r63_709@7: saved frame link escapes into an XMM register")
+    (cons "air-mir-neg-adr-xmm114-savedrbp-shl3" "xfn_n3r63_710@7: saved frame link escapes into an XMM register")
     (cons "air-mir-neg-adr-sib44-retaddr-cmov-andrr" "xfn_n3r63_711@15: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-r63-deliver-adr-k38" "xfn_n3r63_712@5: catch-return value rdi is a frame or thread-context pointer or a raw word")))
 
@@ -1709,14 +1748,14 @@
   (list
     (cons "air-mir-neg-r65-cvt92-93-retaddr" "xfn_n3r65_713@13: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-r65-cvt92-93-r12" "xfn_n3r65_714@12: R1 violation: raw unboxed value in callee-saved GC root reg")
-    (cons "air-mir-neg-r65-cvt92-93-savedrbp-andri" "xfn_n3r65_715@12: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-r65-cvt92-93-savedrbp-andri" "xfn_n3r65_715@8: frame-derived address escapes into an XMM register")
     (cons "air-mir-neg-r65-movq-magic-cvtt-retaddr" "xfn_n3r65_716@17: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-r65-pmovmskb84-retaddr" "xfn_n3r65_717@12: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-r65-vpmovmskb132-retaddr" "xfn_n3r65_718@12: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-r65-xmmst96-scratch-reload" "xfn_n3r65_719@14: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-r65-xmmst151-scratch-reload" "xfn_n3r65_720@14: R1 violation: raw unboxed value in callee-saved GC root reg")
-    (cons "air-mir-neg-r65-ymm127-hdr-span-hi" "xfn_n3r65_721@13: R1 violation: raw unboxed value in callee-saved GC root reg")
-    (cons "air-mir-neg-r65-ymm106-hdr-span-lane3" "xfn_n3r65_722@14: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-r65-ymm127-hdr-span-hi" "xfn_n3r65_721@7: saved frame link escapes into an XMM register")
+    (cons "air-mir-neg-r65-ymm106-hdr-span-lane3" "xfn_n3r65_722@7: saved frame link escapes into an XMM register")
     (cons "air-mir-neg-r65-xmm81-adr-upper-lane" "xfn_n3r65_723@15: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-r65-cvt92-93-freshptr-andri" "xfn_n3r65_724@12: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-r65-xmmst115-ss-reload" "xfn_n3r65_725@14: R1 violation: raw unboxed value in callee-saved GC root reg")
@@ -1759,17 +1798,17 @@
     (cons "air-mir-neg-r67-xmm-st98-tcb-mvcnt-reload" "xfn_n3r67_762@15: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-r67-xmm-st151-tcb-mvcnt-reload" "xfn_n3r67_763@15: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-r69-adr-ror183-shl3-rbp" "xfn_n3r69_764@11: R1 violation: raw unboxed value in callee-saved GC root reg")
-    (cons "air-mir-neg-r69-nhr-r12-before-overwrite" "xfn_n3r69_765@9: catch-return value rdi is a frame or thread-context pointer or a raw word")
-    (cons "air-mir-neg-r69-nhr-r13-before-overwrite" "xfn_n3r69_766@8: catch-return value rdi is a frame or thread-context pointer or a raw word")
-    (cons "air-mir-neg-r69-nhr-r12-one-arm-launder" "xfn_n3r69_767@15: catch-return value rdi is a frame or thread-context pointer or a raw word")
-    (cons "air-mir-neg-r69-nhr-r12-saved-slot-reload" "xfn_n3r69_768@10: catch-return value rdi is a frame or thread-context pointer or a raw word")
-    (cons "air-mir-neg-r69-nhr-r12-after-restore" "xfn_n3r69_769@11: catch-return value rdi is a frame or thread-context pointer or a raw word")
+    (cons "air-mir-neg-r69-nhr-r12-before-overwrite" "xfn_n3r69_765@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function")
+    (cons "air-mir-neg-r69-nhr-r13-before-overwrite" "xfn_n3r69_766@3: R4 violation: no-heap-regs frame header push-i 1515870722 outside no-heap-regs function")
+    (cons "air-mir-neg-r69-nhr-r12-one-arm-launder" "xfn_n3r69_767@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function")
+    (cons "air-mir-neg-r69-nhr-r12-saved-slot-reload" "xfn_n3r69_768@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function")
+    (cons "air-mir-neg-r69-nhr-r12-after-restore" "xfn_n3r69_769@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function")
     (cons "air-mir-neg-r69-adr-retaddr-fxguard" "xfn_n3r69_770@11: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-r71-rmw-xchg-retaddr" "xfn_n3r71_771@15: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-r71-rmw-xadd-retaddr" "xfn_n3r71_772@15: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-r71-rmw-cmpxchg-retaddr" "xfn_n3r71_773@15: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-r71-rmw-xchg-r12copy" "xfn_n3r71_774@15: R1 violation: raw unboxed value in callee-saved GC root reg")
-    (cons "air-mir-neg-r71-rmw-xchg-savedrbp" "xfn_n3r71_775@15: R1 violation: raw unboxed value in callee-saved GC root reg")
+    (cons "air-mir-neg-r71-rmw-xchg-savedrbp" "xfn_n3r71_775@10: frame-derived address escapes through a memory store")
     (cons "air-mir-neg-r71-rmw-xadd-old-adr" "xfn_n3r71_776@15: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-r71-rmw-cmpxchg-old-adr" "xfn_n3r71_777@15: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-r71-partial8-over-adr" "xfn_n3r71_778@15: R1 violation: raw unboxed value in callee-saved GC root reg")
@@ -1777,15 +1816,15 @@
     (cons "air-mir-neg-r71-partial32hi-over-adr" "xfn_n3r71_780@15: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-r71-partial32hi-over-adr-r12" "xfn_n3r71_781@15: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-r71-xmm-movss-over-adr" "xfn_n3r71_782@16: R1 violation: raw unboxed value in callee-saved GC root reg")
-    (cons "air-mir-neg-r71-nhr-xchg-hp" "xfn_n3r71_783@12: catch-return value rdi is a frame or thread-context pointer or a raw word")
-    (cons "air-mir-neg-r71-nhr-xadd-hp" "xfn_n3r71_784@12: catch-return value rdi is a frame or thread-context pointer or a raw word")
-    (cons "air-mir-neg-r71-nhr-cmpxchg-hpcopy" "xfn_n3r71_785@13: catch-return value rdi is a frame or thread-context pointer or a raw word")
-    (cons "air-mir-neg-r71-nhr-partial32hi-hp" "xfn_n3r71_786@12: catch-return value rdi is a frame or thread-context pointer or a raw word")
-    (cons "air-mir-neg-r71-nhr-xchg-unsaved-r13" "xfn_n3r71_787@13: catch-return value rdi is a frame or thread-context pointer or a raw word")
+    (cons "air-mir-neg-r71-nhr-xchg-hp" "xfn_n3r71_783@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function")
+    (cons "air-mir-neg-r71-nhr-xadd-hp" "xfn_n3r71_784@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function")
+    (cons "air-mir-neg-r71-nhr-cmpxchg-hpcopy" "xfn_n3r71_785@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function")
+    (cons "air-mir-neg-r71-nhr-partial32hi-hp" "xfn_n3r71_786@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function")
+    (cons "air-mir-neg-r71-nhr-xchg-unsaved-r13" "xfn_n3r71_787@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function")
     (cons "air-mir-neg-r71-unaligned-movmr-r12" "xfn_n3r71_788@12: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-r71-partial32-store-r12" "xfn_n3r71_789@12: R1 violation: raw unboxed value in callee-saved GC root reg")
-    (cons "air-mir-neg-r71-nhr-r12-lea0-ptr60-andri" "xfn_n3r71_790@9: catch-return value rdi is a frame or thread-context pointer or a raw word")
-    (cons "air-mir-neg-r71-nhr-r12-lea1-forge" "xfn_n3r71_791@8: catch-return value rdi is a frame or thread-context pointer or a raw word")
+    (cons "air-mir-neg-r71-nhr-r12-lea0-ptr60-andri" "xfn_n3r71_790@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function")
+    (cons "air-mir-neg-r71-nhr-r12-lea1-forge" "xfn_n3r71_791@3: R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function")
     (cons "air-mir-neg-r71-rc-k57-uninit-root" "xfn_n3r71_792@12: R1 violation: raw unboxed value in callee-saved GC root reg")
     (cons "air-mir-neg-r71-frameless-key56-right-merge" "xfn_n3r71_793@11: catch-return value rdi is a frame or thread-context pointer or a raw word")
     (cons "air-mir-neg-r73-a1-push-add-sub-reload" "xfn_n3r73_794@16: R1 violation: raw unboxed value in callee-saved GC root reg")
@@ -2024,6 +2063,39 @@
     (cons "air-mir-neg-r86-setcc-zero-other-reg" "xfn_r86n6@12: R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-r86-setcc-zero-no-movzx" "xfn_r86n7@11: R1 violation: raw/uninit value live in GC-root slot")))
 
+;; Expected rejection reasons of negative group 50 (the SIB vector moves 210 / 211).
+(def- xav-air-neg-expected-group-17 () -> xai-str-pair-list
+  (list
+    (cons "air-mir-neg-sibvec-rsp-index" "xfn_sibvec_1021@2: forbidden rsp (reg 4) as SIB index in op 210")
+    (cons "air-mir-neg-sibvec-st-rsp-index" "xfn_sibvec_1022@2: forbidden rsp (reg 4) as SIB index in op 211")
+    (cons "air-mir-neg-sibvec-kind" "xfn_sibvec_1023@2: invalid SIB vector move operand in op 210")
+    (cons "air-mir-neg-sibvec-scale" "xfn_sibvec_1024@2: invalid SIB vector move operand in op 211")
+    (cons "air-mir-neg-sibvec-arity" "xfn_sibvec_1025@2: invalid SIB vector move operand in op 210")
+    (cons "air-mir-neg-sibvec-float-kind" "xfn_sibvec_1026@2: invalid SIB vector move operand in op 211")
+    (cons "air-mir-neg-sibvec-handler-xmm"
+      "xfn_sibvec_1027@25: frame, thread-context or code-label word escapes into an XMM register")
+    (cons "air-mir-neg-sibvec-frame-xmm"
+      "xfn_sibvec_1028@25: frame, thread-context or code-label word escapes into an XMM register")
+    (cons "air-mir-neg-sibvec-jtbl-xmm" "xfn_sibvec_1029@6: unscaled SIB load from a jump table")
+    (cons "air-mir-neg-sibvec-frame-base-store" "xfn_sibvec_1030@6: forbidden SIB store via rcx")
+    (cons "air-mir-neg-sibvec-frame-index-store" "xfn_sibvec_1031@6: forbidden SIB store with frame-derived index")
+    (cons "air-mir-neg-sibvec-tc-store" "xfn_sibvec_1032@6: forbidden SIB store into the thread context")))
+
+;; Expected rejection reasons of negative group 51 (closure slot-guard spill/reload soundness).
+(def- xav-air-neg-expected-group-18 () -> xai-str-pair-list
+  (list
+    (cons "air-mir-neg-r142-spill-and-guard-forged" "xfn_r142_1@12: unverified call-r target r11")
+    (cons "air-mir-neg-r142-spill-and-guard-overwrite" "xfn_r142_2@13: unverified call-r target r11")
+    (cons "air-mir-neg-r142-prespill-alias-clobber" "xfn_r142_3@15: unverified call-r target r11")
+    (cons "air-mir-neg-r142-prespill-one-branch" "xfn_r142_4@15: unverified call-r target r11")
+    (cons "air-mir-neg-r142-prespill-after-call" "xfn_r142_5@13: unverified call-r target r11")
+    (cons "air-mir-neg-r142-prespill-reg-modified" "xfn_r142_6@12: unverified call-r target r11")
+    (cons "air-mir-neg-r142-guard-spill-unscanned-gc" "xfn_r142_7@13: unverified call-r target r11")
+    (cons "air-mir-neg-d4a-in8-raw-root" "xfn_d4a_1@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+    (cons "air-mir-neg-d4a-rdmsr-raw-root" "xfn_d4a_2@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+    (cons "air-mir-neg-d4a-rdrand-raw-root" "xfn_d4a_3@9: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+    (cons "air-mir-neg-div32-raw-root" "xfn_div32_1@10: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")))
+
 ;; Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 ;; case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
 (def xav-air-neg-expected () -> xai-str-pair-list
@@ -2033,7 +2105,7 @@
       (xav-air-neg-expected-group-07) (xav-air-neg-expected-group-08) (xav-air-neg-expected-group-09)
       (xav-air-neg-expected-group-10) (xav-air-neg-expected-group-11) (xav-air-neg-expected-group-12)
       (xav-air-neg-expected-group-13) (xav-air-neg-expected-group-14) (xav-air-neg-expected-group-15)
-      (xav-air-neg-expected-group-16)) nil))
+      (xav-air-neg-expected-group-16) (xav-air-neg-expected-group-17) (xav-air-neg-expected-group-18)) nil))
 
 ;; Look up the value paired with string key K in a (str . str) alist, or nil.
 (def xav-alist-str-get ((xs xai-str-pair-list) (k str))
@@ -2188,12 +2260,31 @@
           ((or ok1 (not (equal err1 "duplicate AIR function name: same"))) "duplicate AIR function was not rejected")
           ((or ok2 (not (equal err2 "empty xa-air-mir-dump (no AIR or MIR input)"))) "empty AIR/MIR dump was not rejected")
           ((null okv) errv)
-          (t nil))))))
+          (t (xav-st-v2-dump-err rt-tbls)))))))
+
+;; Dump-only mode still checks per-entry evidence, but must not ignore a linked-image extension.
+(def- xav-st-v2-dump-err ((rt-tbls list)) -> (? str)
+  (let* ((c (car (xav-sh-unit-cases)))
+         (ent (list "xfn_p" (nth 1 c) 80 t (nth 2 c) nil))
+         (eve (list "xfn_p" (nth 1 c) 80 t (nth 2 c) nil (list 'ev 1 'sec)))
+         (good (list 'xa-air-mir-dump-v2 "v2" nil nil (list eve)))
+         (bad (list 'xa-air-mir-dump-v2 "v2" nil nil (list ent)))
+         (img (append good '((rt-air-v1)))))
+    (bind (ok1 m1 _a1 _f1 _i1) (xav-verify-air-form-rt good rt-tbls)
+      (bind (ok2 m2 _a2 _f2 _i2) (xav-verify-air-form-rt bad rt-tbls)
+        (bind (ok3 m3 _a3 _f3 _i3) (xav-verify-air-form-rt img rt-tbls)
+          (cond
+            ((null ok1) (cat "-v2 x86-64 MIR dump was rejected: " m1))
+            ((or ok2 (not (xav-str-contains-p m2 "lacks its (ev 1 ...) evidence element")))
+             "-v2 x86-64 MIR dump entry without (ev ...) was not rejected")
+            ((or ok3 (not (xav-str-contains-p m3 "requires linked-image verification")))
+             "dump-only verifier ignored the rt-air-v1 extension")
+            (t nil)))))))
 
 ;; Number of positive MIR fixtures in xav-air-mir-positive-tests: raise it with every new positive. A fixture group
 ;; defined twice under one name silently runs only its later definition, which this count (and the expected-reason
 ;; check of xav-st-suite-integrity-err) turns into a self-test failure.
-(def- xav-air-mir-pos-count () -> i64 121)
+(def- xav-air-mir-pos-count () -> i64 125)
 
 ;; First string of `xs` already in `seen` (a repeated fixture name), or nil.
 (def- xav-st-first-dup ((xs list) (seen xai-str-set)) -> (? str)
@@ -2228,8 +2319,35 @@
             (str (xav-air-mir-pos-count)) " (a shadowed or dropped fixture group?)"))
       (t ""))))
 
-;; Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'sh`, `'enc`, or `'neg-air`: the fault
-;; injections, then the positive MIR fixtures and module-shape checks) using shared runtime tables.
+;; Compile and audit the shaken -O2 path without changing the legacy unshaken dump entry used by CT checks.
+(def xav-verify-lisp-air-m4b-o2-rt ((comp str) (path str) (td str) (tag str) (rt-tbls list)) (!fs-ro !exec !try)
+  (let ((ap (xav-path-join td (cat tag ".airdump"))))
+    (bind (ok msg) (xav-run-cmd (list comp "--call" "xa-dump-air-m4b-mir-o2-to" "--aln-file-arg" path "--arg" ap)
+                     (cat "dump-air-m4b-o2 " tag))
+      (if ok (xav-verify-air-file-rt ap rt-tbls) (values nil msg 0 0 0)))))
+
+;; Require the native compiler verifier to reject a malformed instruction record for the expected reason.
+(def- xav-st-native-typing-case ((comp str) inst (reason str)) -> bool !exec
+  (let* ((blk (list 'air-blk 0 "entry" nil (list inst) '(air-term "ret" ((imm-nil)) nil nil) nil))
+         (fn (list 'air-fn "typing" nil '("val") 0 nil (list blk) nil nil nil nil))
+         (src (format-sexp (list (list 'air-mod "typing" nil (list fn) nil) nil)))
+         (ex (sys-exec (list comp "--call" "xa-air-verify-mod-opts" "--args" src) ""))
+         (out (nth 1 ex)))
+    (and (fx= (car ex) 0) (string-eq-at out 0 "(nil ") (fx>= (string-find out reason 0) 0))))
+
+;; Test compiler AIR typing directly, including unknown opcodes that the text parser may discard before verification.
+(def- xav-st-native-typing ((comp str)) -> vec !exec
+  (let ((ok (and (xav-st-native-typing-case comp
+                   '(air-inst (("r" "val")) "l.tc.load" ((imm-type "i64") (imm-sym "sandbox")) nil nil nil)
+                   "l.tc.load dst type mismatches imm-type")
+                 (xav-st-native-typing-case comp
+                   '(air-inst (("r" "val")) "h.struct.get" ((imm-i 1) (imm-i 0)) nil nil nil)
+                   "Invalid operands or destinations for h.struct.get")
+                 (xav-st-native-typing-case comp '(air-inst nil "invalid.air" nil nil nil nil)
+                   "No typing rule for AIR opcode invalid.air"))))
+    (vec ok (if ok "" "native verifier accepted malformed AIR or gave the wrong diagnostic"))))
+
+;; Run one isolated verifier job using shared read-only runtime tables.
 (def xav-st-run-one-raw (job (comp str) (td str) (rt-tbls list) verbose) (!fs !exec !try)
   (let ((kind (at job 0)))
     (cond
@@ -2241,13 +2359,17 @@
            (vec nil (cat "AIR self-test target missing: " path) 0 0 0)
            (bind (ok msg af mf mi) (xav-verify-lisp-air-rt comp path td tag m4b-p rt-tbls)
              (vec ok msg af mf mi)))))
-      ((eq kind 'air-o2)
+      ((or (eq kind 'air-o2) (eq kind 'm4b-o2))
        (let ((path (at job 2))
              (tag (at job 3)))
          (if (not (xav-file-exists-p path))
            (vec nil (cat "AIR -O2 self-test target missing: " path) 0 0 0)
-           (bind (ok msg af mf mi) (xav-verify-lisp-air-o2-rt comp path td tag rt-tbls)
+           (bind (ok msg af mf mi)
+             (if (eq kind 'm4b-o2)
+               (xav-verify-lisp-air-m4b-o2-rt comp path td tag rt-tbls)
+               (xav-verify-lisp-air-o2-rt comp path td tag rt-tbls))
              (vec ok msg af mf mi)))))
+      ((eq kind 'native-typing) (xav-st-native-typing comp))
       ((eq kind 'gcd)
        (let ((cases (xav-gcd-unit-cases)))
          (bind (ok ncnt logs err) (xav-run-gcd-units-rt-loop cases comp 0 verbose nil)
@@ -2256,6 +2378,9 @@
        (let ((cases (xav-sh-unit-cases)))
          (bind (ok ncnt logs err) (xav-run-sh-units-rt-loop cases comp rt-tbls 0 verbose nil)
            (vec ok ncnt (xav-list-len cases) logs err))))
+      ((eq kind 'sip)
+       (let ((msg (xav-sip-selftest comp td)))
+         (vec (equal msg "") msg)))
       ((eq kind 'enc)
        (bind (ok msg skip-msg) (xav-run-check-encoder-quiet comp td)
          (vec ok msg skip-msg)))
@@ -2723,9 +2848,7 @@
         (xav-run-sh-units-rt-loop (cdr cases) comp rt-tbls (fx+ cnt 1) verbose
           (if verbose (cons (cat "  [OK] " (nth 0 (car cases)) " -> output verifies") logs-rev) logs-rev))))))
 
-;; Self-test driver: run the AIR/MIR positive targets (5x2 + 5x `-O2` + the N-22/R3/mul-fx/word-fx/tri/bits/tail-clo/
-;; tailfall regressions), the AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units,
-;; and the encoder cross-check in parallel LPT order.
+;; Run compiler fixtures, rejection tests, encoder and ELF-binding checks with the heaviest jobs first.
 (def xav-run-self-test ((comp str) (td str) verbose (jobs i64)) (!io !fs !exec !actors !try)
   (let* ((rt-tbls (xav-make-rt-tables))
          (n22-lp (xav-write-n22-reg td))
@@ -2733,6 +2856,11 @@
          (tf-lp (xav-write-tailfall-reg td))
          (gql-lp (xav-write-gql-reg comp td))
          (all-jobs (list
+                     (vec 'neg-air "neg:air")
+                     (vec 'a64 "a64")
+                     (vec 'sip "sip")
+                     (vec 'm4b-o2 "m4b-o2" "bench/verify/verif_targets.aln" "verif_targets_m4b_o2")
+                     (vec 'native-typing "native-typing")
                      (vec 'air "air:mini_alien:air" "bench/mini_alien.aln" "mini_alien_air" nil)
                      (vec 'air "air:mini_alien:m4b" "bench/mini_alien.aln" "mini_alien_m4b" t)
                      (vec 'air "air:reg_gql:air" gql-lp "reg_gql_air" nil)
@@ -2796,9 +2924,7 @@
                      (vec 'air-o2 "air:funcall_mv:o2" (xav-air-funcall-mv-path) "funcall_mv_air_o2")
                      (vec 'air-o2 "air:vecn_bce:o2" "tests/regress/t14_vecn_bce_dot_ok.aln" "vecn_bce_air_o2")
                      (vec 'gcd "gcd")
-                     (vec 'sh "sh")
-                     (vec 'a64 "a64")
-                     (vec 'neg-air "neg:air")))
+                     (vec 'sh "sh")))
          (rmap (xav-st-run-pool all-jobs comp td rt-tbls verbose jobs)))
     (bind (ok-ap0 af0 mf0 mi0 err-ap0) (xav-collect-air-o2 (xav-air-o2-self-test-targets) rmap 0 0 0 verbose)
       (if (null ok-ap0)
@@ -2829,10 +2955,19 @@
                                    (cond
                                      ((null (at ra64 0)) (values nil (cat "AArch64 MIR verification failed: " (str (at ra64 4)))))
                                      ((null (car cl)) (values nil (cat "CT leaf auditor unit failed: " (cdr cl))))
+                                     ((not (at (get-or rmap "m4b-o2" (vec nil "missing worker result")) 0))
+                                      (values nil (cat "Shaken -O2 self-test: " (at (get-or rmap "m4b-o2" (vec nil "missing worker result")) 1))))
+                                     ((not (at (get-or rmap "native-typing" (vec nil "missing worker result")) 0))
+                                      (values nil (cat "Compiler AIR typing self-test: " (at (get-or rmap "native-typing" (vec nil "missing worker result")) 1))))
+                                     ((not (get rmap "sip")) (values nil "ELF/MIR binding self-test: missing worker result"))
+                                     ((not (at (get rmap "sip") 0))
+                                      (values nil (cat "ELF/MIR binding self-test: " (at (get rmap "sip") 1))))
+                                     ((not (equal (xav-fpre-decoder-unit-tests) ""))
+                                      (values nil (cat "fpre decoder hardening unit failed: " (xav-fpre-decoder-unit-tests))))
                                      (t (xav-st-gcd-summary (get rmap "gcd") (get rmap "sh")
                                           (cat "targets=5x2+6xO2 air_fns=" (str af)
                                                " mir_fns=" (str mf)
                                                " mir_insts=" (str mi)
                                                " neg_rejected=" (str (at rn-air 1)) "/" (str (at rn-air 2))
                                                " a64_neg=" (str (at ra64 1)) " " (str (at ra64 4)) " ct_leaf_units=" (cdr cl))
-                                          (at renc 1))))))))))))))))))))))
+                                          (cat (at renc 1) " elf_mir_binding=OK"))))))))))))))))))))))

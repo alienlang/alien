@@ -1,0 +1,344 @@
+;;; tests/media/vp8l_mutants_test.aln -- Presubmit fuzz tier for lossless WebP (design Section 7.3): 2,000 seeded,
+;;; structure-aware mutants of the golden VP8L corpus (tests/data/media/). The mutators flip bits in the bitstream
+;;; and in its header and transform section, edit the RIFF and VP8L sizes and the 14-bit dimensions, and truncate,
+;;; insert, or append bytes with the container sizes fixed up, so mutants pass the container check and reach the
+;;; bitstream decoder. Every mutant must yield a typed outcome without a trap: an error value, or an RGBA8 image
+;;; whose geometry is within the default limits. The runner applies the per-process timeout and memory cap.
+;;; Run: build/alien --strict-types --caps io,fs --lib-dir lib --file tests/media/vp8l_mutants_test.aln --run main
+
+(import result :as res)
+(import image :as img)
+(import image_codec :as c)
+(import webp_lossless :as webp)
+
+;; The golden vector directory.
+(def- golden-dir () -> str "tests/data/media/")
+;; The presubmit mutant count.
+(def- mutant-count () -> i64 2000)
+;; The base seed of the mutant stream.
+(def- base-seed () -> i64 20261209)
+
+;; One step of a 32-bit linear congruential generator.
+(def- lcg ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295))
+
+;; A value in [0, n) drawn from the high bits of state s (n > 0).
+(def- pick ((s i64) (n i64)) -> i64
+  (fxmod (fxshr s 8) n))
+
+;; A one-byte string.
+(def- byte-str ((b i64)) -> str
+  (let (((sb !strbuf) (strbuf-new 1)))
+    (strbuf-to-str (strbuf-push-byte! sb (fxand b 255)))))
+
+;; A 4-byte little-endian string.
+(def- le32 ((v i64)) -> str
+  (cat (byte-str v) (byte-str (fxshr v 8)) (byte-str (fxshr v 16)) (byte-str (fxshr v 24))))
+
+;; Replaces byte i of s with b (i inside s).
+(def- set-byte ((s str) (i i64) (b i64)) -> str
+  (cat (sub s 0 i) (byte-str b) (sub s (fx+ i 1) (len s))))
+
+;; Replaces the 4 bytes at i (i + 4 <= len s) with the little-endian value v.
+(def- set-le32 ((s str) (i i64) (v i64)) -> str
+  (cat (sub s 0 i) (le32 v) (sub s (fx+ i 4) (len s))))
+
+;; Rewrites the VP8L chunk size to the payload length and the RIFF size to the file length, adding the RIFF pad
+;; byte after an odd-length payload.
+(def- fix-sizes ((s str)) -> str
+  (if (fx< (len s) 20)
+    s
+    (let* ((plen (fx- (len s) 20))
+           (padded (if (fx= (fxand plen 1) 1) (cat s (byte-str 0)) s)))
+      (set-le32 (set-le32 padded 4 (fx- (len padded) 8)) 16 plen))))
+
+;; Flips n random bits of s at offsets in [lo, hi).
+(def- flip-bits ((s str) (n i64) (lo i64) (hi i64) (st i64)) -> str
+  (if (or (fx<= n 0) (fx>= lo hi))
+    s
+    (let* ((s1 (lcg st)) (s2 (lcg s1)) (i (fx+ lo (pick s1 (fx- hi lo)))))
+      (flip-bits (set-byte s i (fxxor (byte s i) (fxshl 1 (pick s2 8)))) (fx- n 1) lo hi s2))))
+
+;; Random bytes of length n.
+(def- random-bytes ((n i64) (st i64) (acc str)) -> str
+  (if (fx<= n 0) acc (random-bytes (fx- n 1) (lcg st) (cat acc (byte-str (pick st 256))))))
+
+;; Applies mutator k (0..10) to s using random state st. Offset 20 is the VP8L signature byte, 21..24 hold the
+;; 14-bit width and height, the alpha hint, and the version, and the transform section follows.
+(def- mutate ((s str) (k i64) (st i64)) -> str
+  (let* ((n (len s))
+         (s1 (lcg st))
+         (s2 (lcg s1))
+         (s3 (lcg s2)))
+    (cond
+      ((fx< n 26) s)
+      ((fx= k 0) (flip-bits s (fx+ 1 (pick s1 4)) 21 n s2))
+      ((fx= k 1) (flip-bits s (fx+ 1 (pick s1 3)) 21 (if (fx< n 45) n 45) s2))
+      ((fx= k 2) (set-le32 s 4 (pick s1 4294967295)))
+      ((fx= k 3) (set-le32 s 16 (pick s1 (fx+ n 64))))
+      ((fx= k 4) (let ((v (fxor (pick s1 16384) (fxor (fxshl (pick s2 16384) 14) (fxshl (fxand (byte s 24) 240) 24)))))
+                   (set-le32 s 21 v)))
+      ((fx= k 5) (fix-sizes (sub s 0 (fx+ 21 (pick s1 (fx- n 21))))))
+      ((fx= k 6) (let ((at (fx+ 21 (pick s1 (fx- n 21)))))
+                   (fix-sizes (cat (sub s 0 at) (random-bytes (fx+ 1 (pick s2 8)) s3 "") (sub s at n)))))
+      ((fx= k 7) (set-byte s (fx+ 21 (pick s1 (fx- n 21))) (pick s2 256)))
+      ((fx= k 8) (fix-sizes (cat s (random-bytes (fx+ 1 (pick s1 16)) s2 ""))))
+      ((fx= k 9) (if (fx= (pick s1 2) 0)
+                   (set-byte s 20 (pick s2 256))
+                   (set-byte s 24 (fxor (fxand (byte s 24) 31) (fxshl (fx+ 1 (pick s2 7)) 5)))))
+      (t (cache-header s s1)))))
+
+;; Mutator 10, a random header edit: the first bitstream byte declares no transforms and a color cache of 11 bits, 1
+;; bit, or 12 to 15 bits. It reframes whatever follows, so it is not counted as table coverage; the deterministic
+;; table-limit cases below edit the fields of a vector whose layout is known.
+(def- cache-header ((s str) (st i64)) -> str
+  (let* ((mode (pick st 4)) (bits (cond ((fx= mode 0) 11) ((fx= mode 1) 11) ((fx= mode 2) 1) (t (fx+ 12 (pick (lcg st) 4))))))
+    (set-byte s 25 (fxor (fxand (byte s 25) 192) (fxor 2 (fxshl bits 2))))))
+
+;; The deterministic table-limit cases, run in every tier on the table-limit vector (vp8l_cache11_len15.webp: no
+;; transforms, an 11-bit color cache, so the green alphabet has its largest size of 2,328 symbols, and a complete green
+;; code of lengths 1 to 15): the four modes edit the fields at the bit offsets its manifest row records. 0 keeps the
+;; valid boundary vector; 1 sets the cache size to 12 bits (one past the limit); 2 shortens one 15-bit code to 14 bits
+;; (an oversubscribed code); 3 removes one 15-bit code (an incomplete code).
+(def- table-limit ((s str) (lab (list i64)) (mode i64)) -> str
+  (cond ((fx= mode 1) (set-bits s (nth 0 lab) 12 4 0))
+        ((fx= mode 2) (set-code s (nth 1 lab) 14))
+        ((fx= mode 3) (set-code s (nth 1 lab) 0))
+        (t s)))
+
+;; s with n bits from bit offset at replaced by value v, least significant first, starting with bit j of v.
+(def- set-bits ((s str) (at i64) (v i64) (n i64) (j i64)) -> str
+  (if (fx>= j n)
+    s
+    (let* ((p (fx+ at j)) (k (fxshr p 3)) (m (fxshl 1 (fxand p 7)))
+           (b (if (fx= (fxand (fxshr v j) 1) 1) (fxor (byte s k) m) (fxand (byte s k) (fxxor m 255)))))
+      (set-bits (set-byte s k b) at v n (fx+ j 1)))))
+
+;; s with the 4-bit code-length field at bit offset at set to len, written most significant bit first (a Huffman code
+;; of the code-length code whose 16 literal lengths all have 4-bit codes).
+(def- set-code ((s str) (at i64) (len i64)) -> str
+  (set-bits (set-bits (set-bits (set-bits s at (fxshr len 3) 1 0) (fx+ at 1) (fxshr len 2) 1 0) (fx+ at 2) (fxshr len 1) 1 0) (fx+ at 3) len 1 0))
+
+;; The number of mutators.
+(def- mutators () -> i64 11)
+
+;; The mutator of mutant i (every seed meets every mutator: the mutator cycles fastest).
+(def- mutator-of ((i i64)) -> i64
+  (fxmod i (mutators)))
+
+;; The seed file of mutant i.
+(def- seed-of ((cv (vec str)) (i i64)) -> str
+  (vec-ref cv (fxmod (fx/ i (mutators)) (vec-len cv))))
+
+;; "" when a table-limit mutant has its designed outcome (mode 0 decodes; 1 is a color-cache rejection; 2 and 3 are
+;; Huffman-table rejections), else the reason.
+(def- limit-outcome ((mode i64) (r (res/Result img/Image str))) -> str
+  (match r
+    ((res/Ok _) (if (fx= mode 0) "" "a table-limit edit decoded"))
+    ((res/Err e) (cond ((fx= mode 0) (cat "the valid table-limit vector was rejected: " e))
+                       ((and (fx= mode 1) (contains-at e "color cache" 0)) "")
+                       ((and (fx>= mode 2) (contains-at e "Huffman" 0)) "")
+                       (t (cat "table-limit mode " (str mode) " was rejected outside the table builder: " e))))))
+
+;; True when x occurs in s at or after index i.
+(def- contains-at ((s str) (x str) (i i64)) -> bool
+  (cond ((fx> (fx+ i (len x)) (len s)) nil) ((string-eq-at s i x) t) (t (contains-at s x (fx+ i 1)))))
+
+;; "" when the decode outcome is typed and in bounds, else a reason.
+(def- outcome-ok ((r (res/Result img/Image str))) -> str
+  (match r
+    ((res/Err e) (if (fx> (len e) 0) "" "empty error message"))
+    ((res/Ok im)
+     (let ((w (img/image-width im)) (h (img/image-height im)))
+       (cond
+         ((not (and (fx>= w 1) (fx<= w 16384) (fx>= h 1) (fx<= h 16384))) "dimensions outside the VP8L and default limits")
+         ((fx> (fx* w h) 8388608) "pixel count outside the codec default limits")
+         ((fx> (img/image-total-bytes im) 33554432) "raster bytes outside the codec default limits")
+         ((not (and (fx= (img/image-channels im) 4) (fx= (img/image-depth im) 8))) "not RGBA8")
+         ((not (fx= (img/image-total-bytes im) (fx* 4 (fx* w h)))) "byte count does not match geometry")
+         (t ""))))))
+
+;; Golden WebP file names from the manifest, in manifest order.
+(def- corpus-names ((lines (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null lines) (reverse acc))
+    ((and (fx> (len (car lines)) 5) (string-eq-at (car lines) 0 "webp ") (fx< (label-int (car lines) "cache_at=") 0))
+     (let ((sp (bytes-find-byte (car lines) 5 32)))
+       (corpus-names (cdr lines) (cons (sub (car lines) 5 (if (fx< sp 0) (len (car lines)) sp)) acc))))
+    (t (corpus-names (cdr lines) acc))))
+
+;; Splits s on newlines.
+(def- lines-of ((s str) (pos i64) (acc (list str))) -> (list str)
+  (let ((nl (bytes-find-byte s pos 10)))
+    (if (fx< nl 0)
+      (reverse (if (fx< pos (len s)) (cons (sub s pos (len s)) acc) acc))
+      (lines-of s (fx+ nl 1) (cons (sub s pos nl) acc)))))
+
+;; Lowercase hex of the bytes of d, appended to acc.
+(def- hex-of ((d str) (i i64) (acc str)) -> str
+  (if (fx>= i (len d))
+    acc
+    (hex-of d (fx+ i 1) (cat acc (sub "0123456789abcdef" (fxshr (byte d i) 4) (fx+ (fxshr (byte d i) 4) 1))
+                             (sub "0123456789abcdef" (fxand (byte d i) 15) (fx+ (fxand (byte d i) 15) 1))))))
+
+;; One transcript line: the mutant index and its exact typed outcome (geometry, colorspace, and the SHA-256 of the
+;; decoded bytes, or the error message), so runs on different targets and modes can be compared input by input.
+(def- outcome-line ((i i64) (r (res/Result img/Image str))) -> str
+  (match r
+    ((res/Ok im) (cat (str i) " ok " (str (img/image-width im)) " " (str (img/image-height im)) " " (str (img/image-channels im))
+                      " " (str (img/image-depth im)) " " (symbol-to-string (img/image-colorspace im)) " "
+                      (hex-of (sha256 (c/u8-string (img/image-bytes im))) 0 "")))
+    ((res/Err e) (cat (str i) " err " e))))
+
+;; Runs mutants i..n-1 over corpus vector cv, returning (ok err failure-reason set outcomes) and the transcript lines
+;; reversed. For each presubmit mutant (index below mutant-count) it keeps "<16-hex input digest> <acc|rej>" taken from
+;; the exact bytes it decodes; set is the digest of their sorted digests and outcomes the digest of the sorted pairs,
+;; the two facts the results validator freezes.
+(def- run-mutants ((cv (vec str)) (i i64) (n i64) (st i64) (ok i64) (err i64) (lines (list str)) (seen (list str))) -> (pair (list str) (list str))
+  (if (fx>= i n)
+    (cons (list (str ok) (str err) "" (set-digest seen) (outcome-digest seen)) lines)
+    (let* ((s1 (lcg st))
+           (k (mutator-of i))
+           (m (mutate (seed-of cv i) k s1))
+           (r (webp/webp-lossless-decode m))
+           (why (outcome-ok r))
+           (ln (outcome-line i r))
+           (tag (lambda ((o str)) (if (fx< i (mutant-count)) (cons (cat (sub (hex-of (sha256 m) 0 "") 0 16) " " o) seen) seen))))
+      (if (fx> (len why) 0)
+        (cons (list (str ok) (str err) (cat "mutant " (str i) " (seed " (str (base-seed)) ", mutator " (str k) "): " why) "" "") lines)
+        (match r
+          ((res/Ok _) (run-mutants cv (fx+ i 1) n (lcg s1) (fx+ ok 1) err (cons ln lines) (tag "acc")))
+          ((res/Err _) (run-mutants cv (fx+ i 1) n (lcg s1) ok (fx+ err 1) (cons ln lines) (tag "rej"))))))))
+
+;; The SHA-256 (hex) of the newline-joined sorted 16-hex digests of the tagged pairs.
+(def- set-digest ((pairs (list str))) -> str
+  (hex-of (sha256 (join-sorted (merge-sort (digest-parts pairs nil)) "")) 0 ""))
+
+;; The SHA-256 (hex) of the newline-joined sorted "<digest> <acc|rej>" pairs.
+(def- outcome-digest ((pairs (list str))) -> str
+  (hex-of (sha256 (join-sorted (merge-sort pairs) "")) 0 ""))
+
+;; The 16-hex digest of each pair.
+(def- digest-parts ((pairs (list str)) (acc (list str))) -> (list str)
+  (if (null pairs) acc (digest-parts (cdr pairs) (cons (sub (car pairs) 0 16) acc))))
+
+;; Runs the four table-limit modes on every labeled vector (names with their labels): (parsed rejected total failure)
+;; and the transcript lines (prefixed "limit") consed onto lines.
+(def- limit-cases ((vs (list (list str))) (labs (list (list i64))) (mode i64) (acc (list i64)) (lines (list str)))
+  -> (pair (list str) (list str)) (!io !fs-ro)
+  (cond
+    ((null vs) (cons (list (str (nth 0 acc)) (str (nth 1 acc)) (str (nth 2 acc)) "") lines))
+    ((fx> mode 3) (limit-cases (cdr vs) (cdr labs) 0 acc lines))
+    (t (let* ((src (read-file (cat (golden-dir) (nth 0 (car vs))))) (r (webp/webp-lossless-decode (table-limit src (car labs) mode)))
+              (why (limit-outcome mode r)) (ln (cat "limit " (nth 0 (car vs)) "." (str mode) " " (outcome-line 0 r))))
+         (if (fx> (len why) 0)
+           (cons (list "0" "0" "0" (cat (nth 0 (car vs)) " mode " (str mode) ": " why)) lines)
+           (limit-cases vs labs (fx+ mode 1)
+                        (list (if (fx= mode 0) (fx+ (nth 0 acc) 1) (nth 0 acc)) (if (fx> mode 0) (fx+ (nth 1 acc) 1) (nth 1 acc))
+                              (fx+ (nth 2 acc) 1))
+                        (cons ln lines)))))))
+
+;; The rows with table-limit labels: ((name) ...) and their ((cache_at len15_at) ...).
+(def- limit-rows ((lines (list str)) (vs (list (list str))) (labs (list (list i64)))) -> (pair (list (list str)) (list (list i64)))
+  (cond
+    ((null lines) (cons (reverse vs) (reverse labs)))
+    ((and (fx> (len (car lines)) 5) (string-eq-at (car lines) 0 "webp ") (fx>= (label-int (car lines) "cache_at=") 0))
+     (let ((sp (bytes-find-byte (car lines) 5 32)))
+       (limit-rows (cdr lines) (cons (list (sub (car lines) 5 sp)) vs)
+                   (cons (list (label-int (car lines) "cache_at=") (label-int (car lines) "len15_at=")) labs))))
+    (t (limit-rows (cdr lines) vs labs))))
+
+;; The decimal value of the key= label of a manifest row, or -1.
+(def- label-int ((row str) (key str)) -> i64
+  (let ((at (find-from row key 0)))
+    (if (fx< at 0) -1 (digits-of row (fx+ at (len key)) 0 nil))))
+
+;; The index of x in s at or after i, or -1.
+(def- find-from ((s str) (x str) (i i64)) -> i64
+  (cond ((fx> (fx+ i (len x)) (len s)) -1) ((string-eq-at s i x) i) (t (find-from s x (fx+ i 1)))))
+
+;; The decimal number starting at i (-1 when none).
+(def- digits-of ((s str) (i i64) (acc i64) (seen bool)) -> i64
+  (cond
+    ((and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+     (digits-of s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)) t))
+    (seen acc)
+    (t -1)))
+
+;; SHA-256 (hex) of the transcript lines in mutant order.
+(def- transcript ((rev-lines (list str))) -> str
+  (hex-of (sha256 (join-rev rev-lines "")) 0 ""))
+
+;; Joins reversed lines back into mutant order, one per line.
+(def- join-rev ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc (join-rev (cdr xs) (cat (car xs) "\n" acc))))
+
+;; Reads every corpus file.
+(def- read-all ((names (list str)) (acc (list str))) -> (list str) (!io !fs-ro)
+  (if (null names) (reverse acc) (read-all (cdr names) (cons (read-file (cat (golden-dir) (car names))) acc))))
+
+;; Runs n mutants and reports the exact terminal record the runner parses.
+(def- run-tier ((n i64)) -> str (!io !fs-ro)
+  (let* ((names (corpus-names (lines-of (read-file (cat (golden-dir) "golden.manifest")) 0 nil) nil))
+         (cv (apply vec (read-all names nil)))
+         (lrows (limit-rows (lines-of (read-file (cat (golden-dir) "golden.manifest")) 0 nil) nil nil))
+         (lc (limit-cases (car lrows) (cdr lrows) 0 (list 0 0 0) nil))
+         (lr (car lc))
+         (pr (run-mutants cv 0 n (base-seed) 0 0 (cdr lc) nil))
+         (r (car pr)))
+    (cond
+      ((fx< (length names) 10) (cat "FAIL: corpus has only " (str (length names)) " files"))
+      ((fx> (len (nth 2 r)) 0) (cat "FAIL: " (nth 2 r)))
+      ((or (equal (nth 0 r) "0") (equal (nth 1 r) "0")) (cat "FAIL: degenerate outcomes ok=" (nth 0 r) " err=" (nth 1 r)))
+      ((fx> (len (nth 3 lr)) 0) (cat "FAIL: table-limit case " (nth 3 lr)))
+      ((or (equal (nth 0 lr) "0") (equal (nth 1 lr) "0")) "FAIL: no table-limit vector in the golden set")
+      (t (cat "MEDIA_VP8L_MUTANTS_OK n=" (str n) " seed=" (str (base-seed)) " ok=" (nth 0 r) " err=" (nth 1 r) " huffman="
+              (nth 0 lr) "," (nth 1 lr) "," (nth 2 lr) " transcript=" (transcript (cdr pr)) " set=" (nth 3 r)
+              " outcomes=" (nth 4 r))))))
+
+;; Newline-joined strings in order (the results validator hashes the same text for its frozen mutant-set digest).
+(def- join-sorted ((xs (list str)) (acc str)) -> str
+  (cond ((null xs) acc) ((fx= (len acc) 0) (join-sorted (cdr xs) (car xs))) (t (join-sorted (cdr xs) (cat acc "\n" (car xs))))))
+
+;; Bytewise ascending merge sort of strings.
+(def- merge-sort ((xs (list str))) -> (list str)
+  (if (or (null xs) (null (cdr xs)))
+    xs
+    (let ((h (halves xs nil nil))) (merge-strs (merge-sort (car h)) (merge-sort (cdr h)) nil))))
+
+;; Splits xs into two lists of near-equal length.
+(def- halves ((xs (list str)) (a (list str)) (b (list str))) -> (pair (list str) (list str))
+  (if (null xs) (cons a b) (halves (cdr xs) b (cons (car xs) a))))
+
+;; Merges two sorted lists.
+(def- merge-strs ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
+  (cond ((null a) (append (reverse acc) b)) ((null b) (append (reverse acc) a))
+        ((str-le (car a) (car b) 0) (merge-strs (cdr a) b (cons (car a) acc)))
+        (t (merge-strs a (cdr b) (cons (car b) acc)))))
+
+;; True when a sorts at or before b bytewise from index i.
+(def- str-le ((a str) (b str) (i i64)) -> bool
+  (cond ((fx>= i (len a)) t) ((fx>= i (len b)) nil) ((fx< (byte a i) (byte b i)) t) ((fx> (byte a i) (byte b i)) nil) (t (str-le a b (fx+ i 1)))))
+
+;; Presubmit tier: 2,000 seeded mutants.
+(def main () -> str (!io !fs-ro)
+  (run-tier (mutant-count)))
+
+;; Full tier (Section 7.3): 100,000 seeded mutants.
+(def main-full () -> str (!io !fs-ro)
+  (run-tier 100000))
+
+;; Writes mutants i..n-1 to dir as <i>.webp (the exact inputs main checks), returning n; the bench oracle job
+;; decodes these files with the pinned C arms.
+(def- dump-mutants ((cv (vec str)) (dir str) (i i64) (n i64) (st i64)) -> i64 !fs
+  (if (fx>= i n)
+    n
+    (let ((s1 (lcg st)))
+      (write-file (cat dir "/" (str i) ".webp") (mutate (seed-of cv i) (mutator-of i) s1))
+      (dump-mutants cv dir (fx+ i 1) n (lcg s1)))))
+
+;; Bench entry: dump every presubmit mutant into dir.
+(def dump ((dir str)) -> str (!io !fs)
+  (let* ((names (corpus-names (lines-of (read-file (cat (golden-dir) "golden.manifest")) 0 nil) nil))
+         (cv (apply vec (read-all names nil))))
+    (cat "dumped " (str (dump-mutants cv dir 0 (mutant-count) (base-seed))) " mutants, seed " (str (base-seed)))))

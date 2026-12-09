@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 32 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 33 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -96,6 +96,64 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
   return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+function al_soft_fma(a: number, b: number, c: number, p: number, minExp: number): number {
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return a * b + c;
+  if (!Number.isFinite(c)) return c;
+  const view = new DataView(new ArrayBuffer(8));
+  function unpack(x: number): [bigint, number, boolean] {
+    view.setFloat64(0, x);
+    const bits = view.getBigUint64(0), e = Number((bits >> 52n) & 2047n);
+    const negative = (bits >> 63n) !== 0n;
+    const m = (bits & ((1n << 52n) - 1n)) | (e === 0 ? 0n : 1n << 52n);
+    return [negative ? -m : m, Math.max(1, e) - 1075, negative];
+  }
+  const [am, ae, an] = unpack(a), [bm, be, bn] = unpack(b), [cm, ce, cn] = unpack(c);
+  const pe = ae + be, base = Math.min(pe, ce);
+  const sum = ((am * bm) << BigInt(pe - base)) + (cm << BigInt(ce - base));
+  if (sum === 0n) return an !== bn && cn ? -0 : 0;
+  const mag = sum < 0n ? -sum : sum;
+  const shift = Math.max(0, mag.toString(2).length - p, minExp - base);
+  let q = mag >> BigInt(shift);
+  if (shift > 0) {
+    const half = 1n << BigInt(shift - 1), rem = mag - (q << BigInt(shift));
+    if (rem > half || (rem === half && (q & 1n) !== 0n)) q += 1n;
+  }
+  const e = base + shift;
+  // Construct the scale exactly (including subnormal powers of two).
+  view.setBigUint64(0, e < -1022 ? 1n << BigInt(e + 1074) : BigInt(Math.min(e, 1024) + 1023) << 52n);
+  const rounded = Number(q) * view.getFloat64(0);
+  return sum < 0n ? -rounded : rounded;
+}
+function al_f64_fma(a: number, b: number, c: number): number {
+  return al_soft_fma(a, b, c, 53, -1074);
+}
+function al_f32_fma(a: number, b: number, c: number): number {
+  return Math.fround(al_soft_fma(Math.fround(a), Math.fround(b), Math.fround(c), 24, -149));
+}
+function al_f16_widen(h: bigint): number {
+  const sign = (h & 0x8000n) << 48n, exp = (h >> 10n) & 31n;
+  let frac = h & 1023n;
+  if (exp === 0n) return (sign !== 0n ? -1 : 1) * (Number(frac) / 16777216);
+  if (exp === 31n && frac !== 0n) frac |= 512n; // Quiet, preserving sign and payload where exposed by the engine.
+  const view = new DataView(new ArrayBuffer(8));
+  view.setBigUint64(0, sign | ((exp === 31n ? 2047n : exp + 1008n) << 52n) | (frac << 42n));
+  return view.getFloat64(0);
+}
+function al_f16_narrow(x: number): bigint {
+  const view = new DataView(new ArrayBuffer(4));
+  view.setFloat32(0, x);
+  const bits = view.getUint32(0);
+  const sign = (bits >>> 16) & 0x8000, exp = (bits >>> 23) & 255, frac = bits & 0x7fffff;
+  if (exp === 255 && frac !== 0) return 0x7e00n;
+  if (exp >= 143) return BigInt(sign | 0x7c00);
+  if (exp < 102) return BigInt(sign);
+  const shift = exp >= 113 ? 13 : 126 - exp;
+  const mant = exp >= 113 ? frac : frac | 0x800000;
+  const base = exp >= 113 ? (exp - 112) << 10 : 0;
+  // Add half minus one, plus the retained bit for ties-to-even.
+  const rounded = (mant + ((1 << (shift - 1)) - 1) + ((mant >>> shift) & 1)) >>> shift;
+  return BigInt(sign | (base + rounded));
+}
 
 /** Declare foundational C++20 value types selected by the dependency set. */
 // local
@@ -1272,6 +1330,42 @@ export function xarCppScanAltypesLoop(body: unknown, pos: unknown, n: unknown, t
   }
 }
 
+/** Emit typed IEEE floating-point helpers, using the float overload for the binary32 FMA. */
+// local
+function xarCppFpxPrelude(used: ReadonlyMap<unknown, unknown>): string {
+  return xarCgeMPrelude(
+    used,
+    "al_f64_fma"("inline double al_f64_fma(double a, double b, double c) { return std::fma(a, b, c); }\n"),
+    "al_f32_fma"(
+      "inline double al_f32_fma(double a, double b, double c) {\n",
+      "  return std::fma(static_cast<float>(a), static_cast<float>(b), static_cast<float>(c));\n}\n"
+    ),
+    "al_f16_widen"(
+      "inline double al_f16_widen(int64_t h) {\n",
+      "  uint64_t sign = (static_cast<uint64_t>(h) & 0x8000) << 48;\n",
+      "  uint64_t frac = h & 1023;\n",
+      "  unsigned exp = (h >> 10) & 31;\n",
+      "  if (exp == 0) return (sign ? -1.0 : 1.0) * (static_cast<double>(frac) * 0x1p-24);\n",
+      "  if (exp == 31 && frac != 0) frac |= 512; // Quiet, preserving sign and payload.\n",
+      "  return std::bit_cast<double>(sign | (uint64_t(exp == 31 ? 2047 : exp + 1008) << 52) | (frac << 42));\n}\n"
+    ),
+    "al_f16_narrow"(
+      "inline int64_t al_f16_narrow(double x) {\n",
+      "  uint32_t bits = std::bit_cast<uint32_t>(static_cast<float>(x));\n",
+      "  uint32_t sign = (bits >> 16) & 0x8000, exp = (bits >> 23) & 255, frac = bits & 0x7fffff;\n",
+      "  if (exp == 255 && frac != 0) return 0x7e00;\n",
+      "  if (exp >= 143) return sign | 0x7c00;\n",
+      "  if (exp < 102) return sign;\n",
+      "  unsigned shift = exp >= 113 ? 13 : 126 - exp;\n",
+      "  uint32_t mant = exp >= 113 ? frac : frac | 0x800000;\n",
+      "  uint32_t base = exp >= 113 ? (exp - 112) << 10 : 0;\n",
+      "  // Add half minus one, plus the retained bit for ties-to-even.\n",
+      "  uint32_t rounded = (mant + ((1u << (shift - 1)) - 1) + ((mant >> shift) & 1)) >> shift;\n",
+      "  return sign | (base + rounded);\n}\n"
+    )
+  );
+}
+
 /** Compute transitive helper/type dependencies via single-pass linear scanning and emit the selective C++20 runtime prelude. */
 export function xarCppRenderPrelude(body: unknown): unknown {
   const n = al_len(body);
@@ -1546,7 +1640,7 @@ export function xarCppRenderPrelude(body: unknown): unknown {
   if (((al_len(mapKeys(u8)) === 0n) && (al_len(t21) === 0n))) {
     return "";
   } else {
-    return ("// Alien C++20 lightweight runtime declarations\n" + xarCppPreludeCode(u8) + t21 + "\n");
+    return ("// Alien C++20 lightweight runtime declarations\n" + xarCppPreludeCode(u8) + xarCppFpxPrelude(u8) + t21 + "\n");
   }
 }
 
@@ -1558,15 +1652,19 @@ export function xarCppHasInEither(prelude: unknown, body: unknown, needle: unkno
 /** Emit minimal standard C++20 `#include` headers, probing the small prelude before scanning `body`. */
 export function xarCppRenderIncludes(prelude: unknown, body: unknown): unknown {
   const needAny = xarStrContainsP(prelude, "std::any");
+  const needBit = xarStrContainsP(prelude, "std::bit_cast");
   const needCmath = al_or(
-    xarStrContainsP(prelude, "std::isnan"),
+    xarStrContainsP(prelude, "std::fma"),
     () => al_or(
-      xarStrContainsP(prelude, "std::sqrt"),
+      xarStrContainsP(prelude, "std::isnan"),
       () => al_or(
-        xarStrContainsP(prelude, "std::floor"),
+        xarStrContainsP(prelude, "std::sqrt"),
         () => al_or(
-          xarStrContainsP(prelude, "std::ceil"),
-          () => al_or(xarStrContainsP(prelude, "std::round"), () => xarStrContainsP(prelude, "std::fabs"))
+          xarStrContainsP(prelude, "std::floor"),
+          () => al_or(
+            xarStrContainsP(prelude, "std::ceil"),
+            () => al_or(xarStrContainsP(prelude, "std::round"), () => xarStrContainsP(prelude, "std::fabs"))
+          )
         )
       )
     )
@@ -1611,7 +1709,7 @@ export function xarCppRenderIncludes(prelude: unknown, body: unknown): unknown {
     xarCppHasInEither(prelude, body, "std::convertible_to"),
     () => xarCppHasInEither(prelude, body, "std::same_as")
   );
-  return ((al_truthy(needAny) ? "#include <any>\n" : "") + (al_truthy(needCmath) ? "#include <cmath>\n" : "") + (al_truthy(needConcepts) ? "#include <concepts>\n" : "") + (al_truthy(needCstddef) ? "#include <cstddef>\n" : "") + "#include <cstdint>\n" + "#include <functional>\n" + (al_truthy(needLimits) ? "#include <limits>\n" : "") + "#include <memory>\n" + "#include <optional>\n" + (al_truthy(needStdexcept) ? "#include <stdexcept>\n" : "") + "#include <string>\n" + (al_truthy(needSv) ? "#include <string_view>\n" : "") + (al_truthy(needTuple) ? "#include <tuple>\n" : "") + (al_truthy(needTt) ? "#include <type_traits>\n" : "") + "#include <unordered_map>\n" + "#include <utility>\n" + "#include <variant>\n" + "#include <vector>\n\n");
+  return ((al_truthy(needAny) ? "#include <any>\n" : "") + (al_truthy(needBit) ? "#include <bit>\n" : "") + (al_truthy(needCmath) ? "#include <cmath>\n" : "") + (al_truthy(needConcepts) ? "#include <concepts>\n" : "") + (al_truthy(needCstddef) ? "#include <cstddef>\n" : "") + "#include <cstdint>\n" + "#include <functional>\n" + (al_truthy(needLimits) ? "#include <limits>\n" : "") + "#include <memory>\n" + "#include <optional>\n" + (al_truthy(needStdexcept) ? "#include <stdexcept>\n" : "") + "#include <string>\n" + (al_truthy(needSv) ? "#include <string_view>\n" : "") + (al_truthy(needTuple) ? "#include <tuple>\n" : "") + (al_truthy(needTt) ? "#include <type_traits>\n" : "") + "#include <unordered_map>\n" + "#include <utility>\n" + "#include <variant>\n" + "#include <vector>\n\n");
 }
 
 /** Emit the C++20 view summary header comment and optional file-level effect summary. */

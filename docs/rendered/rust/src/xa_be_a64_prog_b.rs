@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 127 fns, 0 structs | 8 effectful]
+// [Alien pure view (rust) | 145 fns, 0 structs | 8 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -23,15 +23,20 @@ pub fn xa_be_a64_trampoline_ir() -> Val {
     xa_be_a64_trampoline_ir_opts(None)
 }
 
-/// Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher.
-pub fn xa_be_a64_trampoline_ir_opts(cli_main_p: Val) -> Val {
+/// Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher and optional HW leaves.
+pub fn xa_be_a64_trampoline_ir_shaken(cli_main_p: Val, shani_p: Val, crc32c_p: Val) -> Val {
     xa_append_fast(
         xa_be_a64_tramp_start_ir_opts(cli_main_p),
         xa_append_fast(
             xa_be_a64_tramp_core_ir(),
-            xa_append_fast(xa_be_a64_tramp_try_ir(), xa_be_a64_tramp_sb_ir())
+            xa_append_fast(xa_be_a64_tramp_try_ir(), xa_be_a64_tramp_sb_ir_opts(shani_p, crc32c_p))
         )
     )
+}
+
+/// Share the low-level runtime trampolines while selecting the appropriate ELF startup dispatcher.
+pub fn xa_be_a64_trampoline_ir_opts(cli_main_p: Val) -> Val {
+    xa_be_a64_trampoline_ir_shaken(cli_main_p, true, true)
 }
 
 /// Pure AArch64 initializer helpers (syms, bigs, quotes) without x86 codegen
@@ -786,7 +791,6 @@ fn xa_be_a64_extra_roots_opts(cmod0c: Val, bclo_flbls: Val, uses_jit_p: Val, cli
         "rt_fatal_str",
         "rt_b_vec",
         "rt_rem_slot",
-        "rt_w2p_alloc_vec_nil",
         "rt_arena_unwind_to",
         "rt_arena_unwind_to_depth",
         "rt_sigaction_ign_pipe",
@@ -831,11 +835,7 @@ fn xa_be_a64_extra_roots_opts(cmod0c: Val, bclo_flbls: Val, uses_jit_p: Val, cli
     };
     let r0 = xa_rev_prepend(bclo_flbls, jit_roots);
     let r1 = (if xa_cmod_xcmbigord(cmod0c).is_none() { r0 } else { cons("rt_cstr_to_num", r0) });
-    let r2 = if xa_cmod_xcmquos(cmod0c).is_none() {
-        r1
-    } else {
-        cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_cstr_to_num", r1)))
-    };
+    let r2 = xa_air_rt_scan_quos_roots(xa_cmod_xcmquos(cmod0c), None, r1);
     r2
 }
 
@@ -866,7 +866,131 @@ pub fn xa_be_a64_unused_jit_cli_stubs(rt_mod: Val) -> Val {
     } else {
         s1
     };
-    xa_be_a64_standalone_jit_stubs(xa_air_rt_standalone_jit_alts(), fns, s2)
+    let alts = xa_append_fast(xa_air_rt_standalone_jit_alts(), xa_air_rt_zero_stub_alts());
+    xa_be_a64_standalone_jit_stubs(alts, fns, s2)
+}
+
+/// Collect all string relocation target labels from one AArch64 chunk relocation list `rels` into `m`.
+// local
+fn xa_be_a64_collect_rels_lbls(rels: Val, m: Val) -> Val {
+    if rels.is_none() {
+        m
+    } else {
+        let lbl = nth(2, head(rels));
+        xa_be_a64_collect_rels_lbls(tail(rels), (if stringp(lbl) { xa_sb_put(lbl, true, m) } else { m }))
+    }
+}
+
+/// Collect all string relocation target labels across packed AArch64 code chunks `chunks` into `m`.
+// local
+fn xa_be_a64_collect_chunks_rel_lbls(chunks: Val, m: Val) -> Val {
+    if chunks.is_none() {
+        m
+    } else {
+        xa_be_a64_collect_chunks_rel_lbls(tail(chunks), xa_be_a64_collect_rels_lbls(nth(2, head(chunks)), m))
+    }
+}
+
+/// Collect all string target labels referenced by `(addr lbl)` entries in AArch64 user data `udata` into `m`.
+// local
+fn xa_be_a64_collect_udata_lbls(udata: Val, m: Val) -> Val {
+    if udata.is_none() {
+        m
+    } else {
+        let it = head(udata);
+        if (pairp(it) && al_eq(head(it), sym("addr")) && stringp(nth(1, it))) {
+            xa_be_a64_collect_udata_lbls(tail(udata), xa_sb_put(nth(1, it), true, m))
+        } else {
+            xa_be_a64_collect_udata_lbls(tail(udata), m)
+        }
+    }
+}
+
+/// True when AArch64 runtime `.data` label `nm` must be retained for `live-lbls`.
+// local
+fn xa_be_a64_rt_data_keep_lbl_p(nm: Val, live_lbls: Val) -> Val {
+    al_or(
+        xa_sb_has_p(nm, live_lbls),
+        || al_or(
+            xa_rt_bss_buffer_p(nm),
+            || (
+                (nm == "rt_jit_symtab") ||
+                (
+                    (nm.len() >= 7) &&
+                    ((&nm[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_clo_")
+                )
+            )
+        )
+    )
+}
+
+/// Merge an incoming AArch64 alignment directive `it` onto `pend-align`, keeping `'align16` over `'align8`.
+// local
+fn xa_be_a64_merge_align(pend_align: Val, it: Val) -> Val {
+    if ((!pend_align.is_none()) && al_eq(head(pend_align), sym("align16"))) {
+        pend_align
+    } else {
+        it
+    }
+}
+
+/// Shake canonical AArch64 runtime `.data` directives `xs` against referenced label map `live-lbls`, always preserving
+/// the GC root range (`a64_static_roots_start`/`rt_static_roots_start..rt_static_roots_end`), the 416-byte `--gc-size`
+/// anchor block (`rt_cli_argc..rt_peer_lock`), `rt_clo_*` closures, and `rt_jit_symtab`.
+// local
+fn xa_be_a64_shake_rt_data_loop(xs: Val, live_lbls: Val, pin: Val, keep: Val, pend_align: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let it = head(xs);
+        let op = (if pairp(it) { head(it) } else { None });
+        if (al_eq(op, sym("align8")) || al_eq(op, sym("align16"))) {
+            if (!pin.is_none()) {
+                xa_be_a64_shake_rt_data_loop(tail(xs), live_lbls, pin, keep, None, cons(it, acc))
+            } else {
+                xa_be_a64_shake_rt_data_loop(tail(xs), live_lbls, None, keep, xa_be_a64_merge_align(pend_align, it), acc)
+            }
+        } else if al_eq(op, sym("lbl")) {
+            let nm = nth(1, it);
+            let acc_a = (if pend_align.is_none() { acc } else { cons(pend_align, acc) });
+            if al_eq(pin, sym("roots")) {
+                if (nm == "rt_static_roots_end") {
+                    xa_be_a64_shake_rt_data_loop(tail(xs), live_lbls, None, None, None, cons(it, acc_a))
+                } else {
+                    xa_be_a64_shake_rt_data_loop(tail(xs), live_lbls, sym("roots"), true, None, cons(it, acc_a))
+                }
+            } else if al_eq(pin, sym("semi")) {
+                if (nm == "rt_peer_lock") {
+                    xa_be_a64_shake_rt_data_loop(tail(xs), live_lbls, None, true, None, cons(it, acc_a))
+                } else {
+                    xa_be_a64_shake_rt_data_loop(tail(xs), live_lbls, sym("semi"), true, None, cons(it, acc_a))
+                }
+            } else if ((nm == "a64_static_roots_start") || (nm == "rt_static_roots_start")) {
+                xa_be_a64_shake_rt_data_loop(tail(xs), live_lbls, sym("roots"), true, None, cons(it, acc_a))
+            } else if (nm == "rt_cli_argc") {
+                xa_be_a64_shake_rt_data_loop(tail(xs), live_lbls, sym("semi"), true, None, cons(it, acc_a))
+            } else if al_truthy(&(xa_be_a64_rt_data_keep_lbl_p(nm, live_lbls))) {
+                xa_be_a64_shake_rt_data_loop(tail(xs), live_lbls, None, true, None, cons(it, acc_a))
+            } else {
+                xa_be_a64_shake_rt_data_loop(tail(xs), live_lbls, None, None, None, acc)
+            }
+        } else if al_truthy(&(keep)) {
+            xa_be_a64_shake_rt_data_loop(tail(xs), live_lbls, pin, true, pend_align, cons(it, acc))
+        } else {
+            xa_be_a64_shake_rt_data_loop(tail(xs), live_lbls, pin, None, pend_align, acc)
+        }
+    }
+}
+
+/// Assemble AArch64 static runtime `.data` shaken directly by referenced label map `live-lbls` (full layout for JIT hosts).
+// local
+fn xa_be_a64_rt_data_shaken(bclo_refs: Val, jit_syms: Val, live_lbls: Val) -> Val {
+    let base = xa_be_a64_rt_data_for_opts(bclo_refs, jit_syms);
+    if ((!jit_syms.is_none()) || live_lbls.is_none()) {
+        base
+    } else {
+        xa_be_a64_shake_rt_data_loop(base, live_lbls, None, None, None, None)
+    }
 }
 
 /// Route the original ABI entries to any standalone alternatives retained by the runtime walk.
@@ -933,7 +1057,19 @@ pub fn xa_be_a64_finish_elf_from_user_opts(u_chunks: Val, top_chunks: Val, cmod0
         xa_be_a64_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf))
     };
     let jit_stubs = (if al_truthy(&(uses_jit_p)) { None } else { xa_be_a64_unused_jit_cli_stubs(rt_mod) });
-    let pfx_ir = xa_append_fast(xa_be_a64_trampoline_ir_opts(xa_air_m4b_main_export_p(cmod0c)), jit_stubs);
+    let cli_main_p = (if (!al_truthy(&(uses_jit_p))) { xa_air_m4b_main_export_p(cmod0c) } else { None });
+    let rt_refs = if al_truthy(&(uses_jit_p)) {
+        None
+    } else {
+        xa_be_a64_collect_chunks_rel_lbls(rt_chunks, xa_be_a64_collect_chunks_rel_lbls(u_chunks, HashMap::new()))
+    };
+    let shani_p = if al_truthy(&(uses_jit_p)) {
+        uses_jit_p
+    } else {
+        xa_sb_has_p("rt_sha256_blocks_shani", rt_refs)
+    };
+    let crc32c_p = (if al_truthy(&(uses_jit_p)) { uses_jit_p } else { xa_sb_has_p("rt_crc32c_hw", rt_refs) });
+    let pfx_ir = xa_append_fast(xa_be_a64_trampoline_ir_shaken(cli_main_p, shani_p, crc32c_p), jit_stubs);
     let pfx_chunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(pfx_ir, 0, xa_be_a64_stream_new(0, None)));
     let init_chunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(init_ir, 0, xa_be_a64_stream_new(0, None)));
     let jit_syms = if al_truthy(&(uses_jit_p)) {
@@ -952,7 +1088,12 @@ pub fn xa_be_a64_finish_elf_from_user_opts(u_chunks: Val, top_chunks: Val, cmod0
     };
     let code_chunks = cons(pfx_chunk, xa_append_fast(rt_chunks, xa_append_fast(u_chunks, cons(init_chunk, top_chunks))));
     let udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data_pooled(modf), None);
-    let rt_data = xa_be_a64_rt_data_for_opts(bclo_refs_f, jit_syms);
+    let live_lbls = if al_truthy(&(uses_jit_p)) {
+        None
+    } else {
+        xa_be_a64_collect_udata_lbls(udata, xa_be_a64_collect_chunks_rel_lbls(cons(pfx_chunk, cons(init_chunk, top_chunks)), rt_refs))
+    };
+    let rt_data = xa_be_a64_rt_data_shaken(bclo_refs_f, jit_syms, live_lbls);
     let jit_note_p = if al_truthy(&(uses_jit_p)) {
         xa_str_in_list_p("xa-jit-compile", xa_export_names_for(modf))
     } else {
@@ -1004,12 +1145,13 @@ pub fn xa_be_a64_merge_top_fused(top_res: Val, mpl: Val, new_id: Val) -> Val {
 /// Select the full raw runtime for JIT. Otherwise trim routines and data, preserving the diagnostics
 /// of unbacked JIT calls and adding a worker entry only if its launching routine is reachable.
 // local
-fn xa_be_a64_elf_rt_plan(uses_jit_p: Val, refs: Val, roots: Val, bclo_refs: Val) -> Val {
+fn xa_be_a64_elf_rt_plan(uses_jit_p: Val, refs: Val, roots: Val, bclo_refs: Val, daemon_p: Val) -> Val {
     if al_truthy(&(uses_jit_p)) {
         xa_air_rt_full_raw_and_lbl_map_for("aarch64")
     } else {
         let extra_roots = xa_air_m4b_unbacked_jit_roots(refs, bclo_refs, roots, true);
-        let raw = xa_air_rt_shaken_raw_from_refs_opts("aarch64", refs, extra_roots, sym("compact"), None);
+        let link_mode = cons(sym("compact"), xa_air_rt_compact_elf_alts(refs, extra_roots, daemon_p));
+        let raw = xa_air_rt_shaken_raw_from_refs_opts("aarch64", refs, extra_roots, link_mode, None);
         let names = xa_air_rt_rform_names_map(nth(1, raw), HashMap::new());
         let live = if (al_truthy(&(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", names))) &&
                 (!(al_truthy(&(xa_sb_has_p("rt_sandbox_worker_main", names)))))) {
@@ -1017,7 +1159,7 @@ fn xa_be_a64_elf_rt_plan(uses_jit_p: Val, refs: Val, roots: Val, bclo_refs: Val)
                 "aarch64",
                 refs,
                 cons("rt_sandbox_worker_main", extra_roots),
-                sym("compact"),
+                link_mode,
                 None
             )
         } else {
@@ -1068,12 +1210,16 @@ pub fn xa_be_a64_cmod_with_tgt(cmod: Val) -> Val {
 /// Worker of `xa-be-a64-build-elf-from-cmod` on a module that names its target.
 // !caps: (!jit !io !try)
 pub fn xa_be_a64_build_elf_from_cmod_tgt(cmod0: Val, prof: Val) -> Val {
+    let verify_ir = xa_cli_verify_ir_p();
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);
     let n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))));
     let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
     let sb = xa_cmod_sandbox_p(cmod0);
     let bclo_tbl = xa_air_rt_bclo_table();
-    if (sb.is_none() && (n_f0 >= 64)) {
+    if (verify_ir.is_none() &&
+        sb.is_none() &&
+        (n_f0 >= 64) &&
+        xa_air_wproof_module_proposals_p(cmod0).is_none()) {
         let sr = xa_air_l_scan_cmod(cmod0, top_fn, None);
         if al_truthy(&(xa_air_err_p(sr))) {
             panic!("{}", tail(sr));
@@ -1158,7 +1304,7 @@ pub fn xa_be_a64_build_elf_from_cmod_tgt(cmod0: Val, prof: Val) -> Val {
             let uses_jit_p = nth(4, mpl);
             let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);
             let extra_roots = xa_be_a64_extra_roots_opts(cmod0c, bclo_flbls, uses_jit_p, xa_air_m4b_main_export_p(cmod0c));
-            let rt_pr = xa_be_a64_elf_rt_plan(uses_jit_p, u_refs, extra_roots, bclo_refs0);
+            let rt_pr = xa_be_a64_elf_rt_plan(uses_jit_p, u_refs, extra_roots, bclo_refs0, xa_air_m4b_daemon_export_p(cmod0c));
             xa_be_a64_finish_elf_from_user_opts(u_chunks, top_chunks, cmod0c, uses_jit_p, bclo_refs0, rt_pr, top_fn, fn_lbl_mapp)
         }
     } else {
@@ -1168,6 +1314,7 @@ pub fn xa_be_a64_build_elf_from_cmod_tgt(cmod0: Val, prof: Val) -> Val {
         let data_map = xa_be_a64_build_data_map_loop(mod_data, HashMap::new());
         let no_inl = ((!prof.is_none()) || (!xa_cmod_trace_fn(cmod0).is_none()));
         let lmod = xa_air_opt_compile_hmod_opts(None, hmod, no_inl);
+        let _verify = (if al_truthy(&(verify_ir)) { xa_air_m4b_verify_user(lmod) } else { true });
         let lfuncs0 = xa_air_mod_funcs(lmod);
         let fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs0, fn_lbl_map0, 0);
         let lam_dacc = xa_air_emit_lam_clos_loop(
@@ -1186,14 +1333,30 @@ pub fn xa_be_a64_build_elf_from_cmod_tgt(cmod0: Val, prof: Val) -> Val {
         };
         let f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0p), None, None);
         let u_nhr = xa_be_a64_user_nhr_fns(head(f_sp), cmod0p);
-        let u_res = xa_be_a64_compile_mod_packed_par_nhr(head(f_sp), fn_lbl_map, data_map, cmod0p, None, None, u_nhr);
+        let u_res = xa_be_a64_compile_mod_packed_par_nhr(
+            head(f_sp),
+            fn_lbl_map,
+            data_map,
+            cmod0p,
+            None,
+            verify_ir,
+            u_nhr
+        );
         let u_pl = (if al_truthy(&(xa_air_err_p(u_res))) { panic!("{}", tail(u_res)) } else { tail(u_res) });
         let u_chunks = nth(0, u_pl);
         let cmod0c1 = nth(1, u_pl);
         let t_res = if tail(f_sp).is_none() {
             xa_air_ok(vec![None, cmod0c1])
         } else {
-            xa_be_a64_compile_mod_packed_par_nhr(tail(f_sp), fn_lbl_map, data_map, cmod0c1, None, None, u_nhr)
+            xa_be_a64_compile_mod_packed_par_nhr(
+                tail(f_sp),
+                fn_lbl_map,
+                data_map,
+                cmod0c1,
+                None,
+                verify_ir,
+                u_nhr
+            )
         };
         let t_pl = (if al_truthy(&(xa_air_err_p(t_res))) { panic!("{}", tail(t_res)) } else { tail(t_res) });
         let top_chunks = nth(0, t_pl);
@@ -1206,7 +1369,7 @@ pub fn xa_be_a64_build_elf_from_cmod_tgt(cmod0: Val, prof: Val) -> Val {
         );
         let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);
         let extra_roots = xa_be_a64_extra_roots_opts(cmod0c, bclo_flbls, uses_jit_p, xa_air_m4b_main_export_p(cmod0c));
-        let rt_pr = xa_be_a64_elf_rt_plan(uses_jit_p, refs, extra_roots, bclo_refs0);
+        let rt_pr = xa_be_a64_elf_rt_plan(uses_jit_p, refs, extra_roots, bclo_refs0, xa_air_m4b_daemon_export_p(cmod0c));
         xa_be_a64_finish_elf_from_user_opts(u_chunks, top_chunks, cmod0c, uses_jit_p, bclo_refs0, rt_pr, top_fn, fn_lbl_map)
     }
 }
@@ -1467,7 +1630,9 @@ pub fn xa_be_a64_compile_jit(forms: Val, symalist: Val, jitvbase: Val) -> Val {
     } else {
         mod0a
     };
-    let mod1 = xa_rstl_lower_cmod(xa_scan_top_loop_pre(mforms, mod0));
+    let mod1r = xa_scan_top_loop_pre(mforms, mod0);
+    let _ffi = xa_ffi_validate_mod(mod1r);
+    let mod1 = xa_rstl_lower_cmod(mod1r);
     let mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), None)), None);
     let mod1f = xa_infer_fixparams(mod1s);
     let mod1ty = xa_infer_types_mod(mod1f);
@@ -2035,15 +2200,22 @@ pub fn xa_be_a64_tramp_marshal_ret(ret_ty: Val, ret_off: Val, acc: Val) -> Val {
     }
 }
 
-/// Emit zero/0.0 error sentinel in C ABI return register (`x0` or `d0`).
-pub fn xa_be_a64_tramp_zero_ret(ret_ty: Val, acc: Val) -> Val {
+/// Emit the C-ABI error return sentinel in `x0` (or `d0` for `f32`/`f64`); `on-err=0` keeps `movz x0, #0` byte-identical.
+pub fn xa_be_a64_tramp_err_ret(ret_ty: Val, on_err: Val, acc: Val) -> Val {
     if (ret_ty == "void") {
         acc
     } else if ((ret_ty == "f64") || (ret_ty == "f32")) {
         cons(vec![sym("fmov-dx"), 0, 31], acc)
-    } else {
+    } else if (on_err.is_none() || (on_err == 0)) {
         cons(vec![sym("movz"), 0, 0, 0], acc)
+    } else {
+        xa_be_a64_emit_imm64_onto(0, on_err, acc)
     }
+}
+
+/// Emit zero/0.0 error sentinel in C ABI return register (`x0` or `d0`).
+pub fn xa_be_a64_tramp_zero_ret(ret_ty: Val, acc: Val) -> Val {
+    xa_be_a64_tramp_err_ret(ret_ty, 0, acc)
 }
 
 /// Standalone TC acquisition onto acc: x0 = rt_sa_main_tc only when sp lies inside the registered main-thread stack
@@ -2098,8 +2270,8 @@ pub fn xa_be_a64_tramp_clear_err_onto(lib_p: Val, lse_p: Val, done: Val, retry: 
 }
 
 /// Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params,
-/// with explicit `lse-p` controlling ARMv8.1-A LSE vs ARMv8.0 LL/SC in `rt_lib_err_active` decrement.
-pub fn xa_be_a64_emit_c_tramp_core_lse(c_sym: Val, alien_fn: Val, params: Val, ret_ty: Val, lib_p: Val, tgt_desc: Val, lse_p: Val) -> Val {
+/// with explicit `lse-p` and `:on-error` sentinel `on-err` (ARMv8.1-A LSE vs ARMv8.0 LL/SC in `rt_lib_err_active`).
+pub fn xa_be_a64_emit_c_tramp_core_lse_err(c_sym: Val, alien_fn: Val, params: Val, ret_ty: Val, lib_p: Val, tgt_desc: Val, lse_p: Val, on_err: Val) -> Val {
     let m = xa_list_len(params);
     let cls_list = xa_be_a64_classify_args(params, tgt_desc, 0);
     let gc_bytes = xa_be_a64_align_up(al_wrap((al_wrap((m + 3)) * 8)), 16);
@@ -2240,13 +2412,13 @@ pub fn xa_be_a64_emit_c_tramp_core_lse(c_sym: Val, alien_fn: Val, params: Val, r
         let __th_21 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, 70040, 17, __th_20);
         let __th_22 = cons(vec![sym("sub-i"), 16, 16, 1], __th_21);
         let __th_23 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, 70040, 17, __th_22);
-        let __th_24 = xa_be_a64_tramp_zero_ret(ret_ty, __th_23);
+        let __th_24 = xa_be_a64_tramp_err_ret(ret_ty, on_err, __th_23);
         cons(vec![sym("b"), epi_lbl], __th_24)
     };
     let a15 = {
         let __th_1 = a14;
         let __th_2 = cons(vec![sym("lbl"), fail_lbl], __th_1);
-        let __th_3 = xa_be_a64_tramp_zero_ret(ret_ty, __th_2);
+        let __th_3 = xa_be_a64_tramp_err_ret(ret_ty, on_err, __th_2);
         let __th_4 = cons(vec![sym("lbl"), epi_lbl], __th_3);
         let __th_5 = xa_be_a64_tramp_load_regs(sym("d"), c_fprs, __th_4);
         let __th_6 = xa_be_a64_tramp_load_regs(sym("x"), c_gprs, __th_5);
@@ -2254,6 +2426,11 @@ pub fn xa_be_a64_emit_c_tramp_core_lse(c_sym: Val, alien_fn: Val, params: Val, r
         cons(vec![sym("ret")], __th_7)
     };
     reverse(a15)
+}
+
+/// Emit an AArch64 C-ABI entry trampoline with explicit `lse-p` and default zero error sentinel.
+pub fn xa_be_a64_emit_c_tramp_core_lse(c_sym: Val, alien_fn: Val, params: Val, ret_ty: Val, lib_p: Val, tgt_desc: Val, lse_p: Val) -> Val {
+    xa_be_a64_emit_c_tramp_core_lse_err(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc, lse_p, 0)
 }
 
 /// Qualify register-only FFI signatures. Checked/narrow/unsigned returns still
@@ -3095,7 +3272,8 @@ pub fn xa_be_a64_emit_export_c_tramp_lbl_opts_lse(export_decl: Val, lib_pfx: Val
     };
     let params = xa_ffi_exp_params(export_decl);
     let ret_ty = xa_ffi_exp_ret(export_decl);
-    xa_be_a64_emit_c_tramp_core_lse(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc, lse_p)
+    let on_err = xa_ffi_exp_on_error(export_decl);
+    xa_be_a64_emit_c_tramp_core_lse_err(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc, lse_p, on_err)
 }
 
 /// Emit an AArch64 C-ABI export trampoline with explicit lib-p mode and resolved AIR function label.
@@ -3419,5 +3597,241 @@ pub fn xa_be_a64_emit_linux_c_main(entry_fn_lbl: Val, nursery_bytes: Val) -> Val
         cons(vec![sym("ret")], __th_11)
     };
     reverse(a3)
+}
+
+/// Load a 128-bit constant `{lo, hi}` into vector register `vd` using scratch `x9`, `x10`, `v23`.
+// local
+fn xa_a64md_load_q(acc: Val, vd: Val, lo: Val, hi: Val) -> Val {
+    let __th_1 = xa_be_a64_emit_imm64_onto(9, lo, acc);
+    let __th_2 = xa_be_a64_emit_imm64_onto(10, hi, __th_1);
+    let __th_3 = cons(vec![sym("fmov-dx"), vd, 9], __th_2);
+    let __th_4 = cons(vec![sym("fmov-dx"), 23, 10], __th_3);
+    cons(vec![sym("v-zip1-d"), vd, vd, 23], __th_4)
+}
+
+/// Store little-endian 32-bit words `ws` onto `[sp + off]` using scratch `x12`.
+// local
+fn xa_a64md_stack_u32s(acc: Val, ws: Val, off: Val) -> Val {
+    if ws.is_none() {
+        acc
+    } else {
+        xa_a64md_stack_u32s(cons(vec![sym("str-w"), 12, 31, off], xa_be_a64_emit_imm64_onto(12, head(ws), acc)), tail(ws), (off + 4))
+    }
+}
+
+/// Emit `rt_media_hw_probe(x0=envp) -> x0`: checks `ALIEN_NO_HW_MEDIA=1` and Linux `AT_HWCAP` bits 1 (ASIMD -> 5)
+/// and 4 (PMULL -> 7); returns 1 when envp is null or disabled.
+// local
+fn xa_a64md_probe_ir(lbl: Val) -> Val {
+    let a0 = xa_a64md_stack_u32s(cons(vec![sym("sub-i"), 31, 31, 32], vec![vec![sym("lbl"), lbl]]), vec![1162431553, 1330536270, 1599555679, 1229210957, 3226945], 0);
+    reverse(
+        {
+            let __th_1 = a0;
+            let __th_2 = cons(vec![sym("mov-rr"), 9, 0], __th_1);
+            let __th_3 = cons(vec![sym("movz"), 0, 1, 0], __th_2);
+            let __th_4 = cons(vec![sym("cbz"), 9, ".La_md_ret"], __th_3);
+            let __th_5 = cons(vec![sym("lbl"), ".La_md_env"], __th_4);
+            let __th_6 = cons(vec![sym("ldr-x"), 10, 9, 0], __th_5);
+            let __th_7 = cons(vec![sym("add-i"), 9, 9, 8], __th_6);
+            let __th_8 = cons(vec![sym("cbz"), 10, ".La_md_aux"], __th_7);
+            let __th_9 = cons(vec![sym("movz"), 11, 0, 0], __th_8);
+            let __th_10 = cons(vec![sym("lbl"), ".La_md_cmp"], __th_9);
+            let __th_11 = cons(vec![sym("ldr-b"), 12, 10, 0], __th_10);
+            let __th_12 = cons(vec![sym("ldr-rb"), 13, 31, 11, 0], __th_11);
+            let __th_13 = cons(vec![sym("cmp-r"), 12, 13], __th_12);
+            let __th_14 = cons(vec![sym("bcond"), "ne", ".La_md_env"], __th_13);
+            let __th_15 = cons(vec![sym("cbz"), 13, ".La_md_ret"], __th_14);
+            let __th_16 = cons(vec![sym("add-i"), 10, 10, 1], __th_15);
+            let __th_17 = cons(vec![sym("add-i"), 11, 11, 1], __th_16);
+            let __th_18 = cons(vec![sym("cmp-i"), 11, 20], __th_17);
+            let __th_19 = cons(vec![sym("bcond"), "lo", ".La_md_cmp"], __th_18);
+            let __th_20 = cons(vec![sym("b"), ".La_md_ret"], __th_19);
+            let __th_21 = cons(vec![sym("lbl"), ".La_md_aux"], __th_20);
+            let __th_22 = cons(vec![sym("ldr-x"), 10, 9, 0], __th_21);
+            let __th_23 = cons(vec![sym("ldr-x"), 11, 9, 8], __th_22);
+            let __th_24 = cons(vec![sym("add-i"), 9, 9, 16], __th_23);
+            let __th_25 = cons(vec![sym("cbz"), 10, ".La_md_ret"], __th_24);
+            let __th_26 = cons(vec![sym("cmp-i"), 10, 16], __th_25);
+            let __th_27 = cons(vec![sym("bcond"), "ne", ".La_md_aux"], __th_26);
+            let __th_28 = cons(vec![sym("tbz"), 11, 1, ".La_md_ret"], __th_27);
+            let __th_29 = cons(vec![sym("movz"), 0, 5, 0], __th_28);
+            let __th_30 = cons(vec![sym("tbz"), 11, 4, ".La_md_ret"], __th_29);
+            let __th_31 = cons(vec![sym("movz"), 0, 7, 0], __th_30);
+            let __th_32 = cons(vec![sym("lbl"), ".La_md_ret"], __th_31);
+            let __th_33 = cons(vec![sym("add-i"), 31, 31, 32], __th_32);
+            let __th_34 = cons(vec![sym("str-x"), 31, 28, 224], __th_33);
+            cons(vec![sym("ret")], __th_34)
+        }
+    )
+}
+
+/// Fold one 128-bit PMULL accumulator `v` by key `kv` (`{k_lo, k_hi}`) and XOR with `[x1 + off]`.
+// local
+fn xa_a64md_crc_fold_mem(acc: Val, v: Val, kv: Val, off: Val) -> Val {
+    let __th_1 = acc;
+    let __th_2 = cons(vec![sym("v-pmull"), 4, v, kv], __th_1);
+    let __th_3 = cons(vec![sym("v-pmull2"), 6, v, kv], __th_2);
+    let __th_4 = cons(vec![sym("ldr-q"), 7, 1, off], __th_3);
+    let __th_5 = cons(vec![sym("v-eor"), v, 4, 6], __th_4);
+    cons(vec![sym("v-eor"), v, v, 7], __th_5)
+}
+
+/// Fold 128-bit accumulator `src` into `dst` using key `kv` (`{rk3, rk4}`).
+// local
+fn xa_a64md_crc_fold_reg(acc: Val, src: Val, dst: Val, kv: Val) -> Val {
+    let __th_1 = acc;
+    let __th_2 = cons(vec![sym("v-pmull"), 4, src, kv], __th_1);
+    let __th_3 = cons(vec![sym("v-pmull2"), 7, src, kv], __th_2);
+    let __th_4 = cons(vec![sym("v-eor"), dst, dst, 4], __th_3);
+    cons(vec![sym("v-eor"), dst, dst, 7], __th_4)
+}
+
+/// Emit `rt_crc32_ieee_hw(x0=seed_u32, x1=ptr, x2=len16) -> x0=crc_u32` (len16 >= 64, multiple of 16).
+/// 4-way 64-byte PMULL/PMULL2 folding + 16-byte fold + Barrett reduction for IEEE 0xEDB88320 (caller-saved only).
+// local
+fn xa_a64md_crc32_ieee_ir(lbl: Val) -> Val {
+    let a0 = {
+        let __th_1 = vec![vec![sym("lbl"), lbl]];
+        let __th_2 = cons(vec![sym("ldr-q"), 0, 1, 0], __th_1);
+        let __th_3 = cons(vec![sym("ldr-q"), 1, 1, 16], __th_2);
+        let __th_4 = cons(vec![sym("ldr-q"), 2, 1, 32], __th_3);
+        let __th_5 = cons(vec![sym("ldr-q"), 3, 1, 48], __th_4);
+        let __th_6 = cons(vec![sym("mvn-r"), 0, 0], __th_5);
+        let __th_7 = cons(vec![sym("ubfm"), 0, 0, 0, 31], __th_6);
+        let __th_8 = cons(vec![sym("fmov-dx"), 4, 0], __th_7);
+        let __th_9 = cons(vec![sym("v-eor"), 0, 0, 4], __th_8);
+        let __th_10 = cons(vec![sym("add-i"), 1, 1, 64], __th_9);
+        let __th_11 = cons(vec![sym("sub-i"), 2, 2, 64], __th_10);
+        let __th_12 = cons(vec![sym("cmp-i"), 2, 64], __th_11);
+        cons(vec![sym("bcond"), "lo", ".La_crc_f4"], __th_12)
+    };
+    let a1 = cons(vec![sym("lbl"), ".La_crc_lp64"], xa_a64md_load_q(a0, 5, 5708721108, 7631803798));
+    let a2 = xa_a64md_crc_fold_mem(xa_a64md_crc_fold_mem(xa_a64md_crc_fold_mem(xa_a64md_crc_fold_mem(a1, 0, 5, 0), 1, 5, 16), 2, 5, 32), 3, 5, 48);
+    let a3 = xa_a64md_load_q({
+        let __th_1 = a2;
+        let __th_2 = cons(vec![sym("add-i"), 1, 1, 64], __th_1);
+        let __th_3 = cons(vec![sym("sub-i"), 2, 2, 64], __th_2);
+        let __th_4 = cons(vec![sym("cmp-i"), 2, 64], __th_3);
+        let __th_5 = cons(vec![sym("bcond"), "hs", ".La_crc_lp64"], __th_4);
+        cons(vec![sym("lbl"), ".La_crc_f4"], __th_5)
+    }, 6, 6259578832, 3433693342);
+    let a4 = xa_a64md_crc_fold_reg(xa_a64md_crc_fold_reg(xa_a64md_crc_fold_reg(a3, 0, 1, 6), 1, 2, 6), 2, 3, 6);
+    let a5 = {
+        let __th_1 = cons(vec![sym("lbl"), ".La_crc_lp16"], a4);
+        let __th_2 = cons(vec![sym("cmp-i"), 2, 16], __th_1);
+        let __th_3 = cons(vec![sym("bcond"), "lo", ".La_crc_red"], __th_2);
+        let __th_4 = cons(vec![sym("v-pmull"), 4, 3, 6], __th_3);
+        let __th_5 = cons(vec![sym("v-pmull2"), 7, 3, 6], __th_4);
+        let __th_6 = cons(vec![sym("ldr-q"), 16, 1, 0], __th_5);
+        let __th_7 = cons(vec![sym("v-eor"), 3, 4, 7], __th_6);
+        let __th_8 = cons(vec![sym("v-eor"), 3, 3, 16], __th_7);
+        let __th_9 = cons(vec![sym("add-i"), 1, 1, 16], __th_8);
+        let __th_10 = cons(vec![sym("sub-i"), 2, 2, 16], __th_9);
+        let __th_11 = cons(vec![sym("b"), ".La_crc_lp16"], __th_10);
+        let __th_12 = cons(vec![sym("lbl"), ".La_crc_red"], __th_11);
+        let __th_13 = cons(vec![sym("v-movi0"), 17], __th_12);
+        let __th_14 = cons(vec![sym("v-ext"), 4, 3, 17, 8], __th_13);
+        let __th_15 = cons(vec![sym("v-ext"), 18, 6, 17, 8], __th_14);
+        let __th_16 = cons(vec![sym("v-pmull"), 3, 3, 18], __th_15);
+        cons(vec![sym("v-eor"), 3, 3, 4], __th_16)
+    };
+    let a6 = xa_a64md_load_q(xa_a64md_load_q(a5, 5, 5969371428, 0), 19, 4294967295, 0);
+    let a7 = {
+        let __th_1 = a6;
+        let __th_2 = cons(vec![sym("v-ext"), 4, 3, 17, 4], __th_1);
+        let __th_3 = cons(vec![sym("v-and"), sym("b16"), 3, 3, 19], __th_2);
+        let __th_4 = cons(vec![sym("v-pmull"), 3, 3, 5], __th_3);
+        cons(vec![sym("v-eor"), 3, 3, 4], __th_4)
+    };
+    let a8 = xa_a64md_load_q(xa_a64md_load_q(a7, 5, 8439010881, 0), 6, 7976584769, 0);
+    reverse(
+        {
+            let __th_1 = a8;
+            let __th_2 = cons(vec![sym("v-mov"), 4, 3], __th_1);
+            let __th_3 = cons(vec![sym("v-and"), sym("b16"), 3, 3, 19], __th_2);
+            let __th_4 = cons(vec![sym("v-pmull"), 3, 3, 5], __th_3);
+            let __th_5 = cons(vec![sym("v-and"), sym("b16"), 3, 3, 19], __th_4);
+            let __th_6 = cons(vec![sym("v-pmull"), 3, 3, 6], __th_5);
+            let __th_7 = cons(vec![sym("v-eor"), 3, 3, 4], __th_6);
+            let __th_8 = cons(vec![sym("v-umov-d"), 0, 3, 0], __th_7);
+            let __th_9 = cons(vec![sym("ubfm"), 0, 0, 32, 63], __th_8);
+            let __th_10 = cons(vec![sym("mvn-r"), 0, 0], __th_9);
+            let __th_11 = cons(vec![sym("ubfm"), 0, 0, 0, 31], __th_10);
+            let __th_12 = cons(vec![sym("str-x"), 31, 28, 224], __th_11);
+            cons(vec![sym("ret")], __th_12)
+        }
+    )
+}
+
+/// Emit `rt_adler32_hw(x0=state_u32, x1=ptr, x2=len16, x3=mode) -> x0=state_u32` (len16 >= 16, multiple of 16).
+/// Baseline ARMv8.0 NEON 16B/iter loop (caller-saved v0..v7, v16..v23 only; max chunk 128*16 = 2048 B).
+// local
+fn xa_a64md_adler32_ir(lbl: Val) -> Val {
+    let a0 = xa_a64md_load_q(vec![vec![sym("lbl"), lbl]], 4, 71777214294589695, 71777214294589695);
+    let a1 = xa_a64md_load_q(a0, 5, 2814801307631632, 562967133683720);
+    let a2 = xa_a64md_load_q(a1, 6, 2533322035888143, 281487861940231);
+    reverse(
+        {
+            let __th_1 = a2;
+            let __th_2 = cons(vec![sym("ubfm"), 4, 0, 0, 15], __th_1);
+            let __th_3 = cons(vec![sym("ubfm"), 5, 0, 16, 31], __th_2);
+            let __th_4 = cons(vec![sym("movz"), 8, 65521, 0], __th_3);
+            let __th_5 = cons(vec![sym("lbl"), ".La_adl_out"], __th_4);
+            let __th_6 = cons(vec![sym("ubfm"), 6, 2, 4, 63], __th_5);
+            let __th_7 = cons(vec![sym("cmp-i"), 6, 128], __th_6);
+            let __th_8 = cons(vec![sym("bcond"), "ls", ".La_adl_k"], __th_7);
+            let __th_9 = cons(vec![sym("movz"), 6, 128, 0], __th_8);
+            let __th_10 = cons(vec![sym("lbl"), ".La_adl_k"], __th_9);
+            let __th_11 = cons(vec![sym("movz"), 7, 16, 0], __th_10);
+            let __th_12 = cons(vec![sym("mul"), 7, 6, 7], __th_11);
+            let __th_13 = cons(vec![sym("sub-r"), 2, 2, 7], __th_12);
+            let __th_14 = cons(vec![sym("fmov-dx"), 0, 4], __th_13);
+            let __th_15 = cons(vec![sym("fmov-dx"), 1, 5], __th_14);
+            let __th_16 = cons(vec![sym("v-movi0"), 2], __th_15);
+            let __th_17 = cons(vec![sym("lbl"), ".La_adl_in"], __th_16);
+            let __th_18 = cons(vec![sym("ldr-q"), 3, 1, 0], __th_17);
+            let __th_19 = cons(vec![sym("v-add"), sym("s4"), 2, 2, 0], __th_18);
+            let __th_20 = cons(vec![sym("v-and"), sym("b16"), 7, 3, 4], __th_19);
+            let __th_21 = cons(vec![sym("v-ushr"), sym("h8"), 16, 3, 8], __th_20);
+            let __th_22 = cons(vec![sym("v-add"), sym("h8"), 17, 7, 16], __th_21);
+            let __th_23 = cons(vec![sym("v-saddlp-s4"), 17, 17], __th_22);
+            let __th_24 = cons(vec![sym("v-add"), sym("s4"), 0, 0, 17], __th_23);
+            let __th_25 = cons(vec![sym("v-mul"), sym("h8"), 18, 7, 5], __th_24);
+            let __th_26 = cons(vec![sym("v-mla"), sym("h8"), 18, 16, 6], __th_25);
+            let __th_27 = cons(vec![sym("v-saddlp-s4"), 18, 18], __th_26);
+            let __th_28 = cons(vec![sym("v-add"), sym("s4"), 1, 1, 18], __th_27);
+            let __th_29 = cons(vec![sym("add-i"), 1, 1, 16], __th_28);
+            let __th_30 = cons(vec![sym("sub-i"), 6, 6, 1], __th_29);
+            let __th_31 = cons(vec![sym("cbnz"), 6, ".La_adl_in"], __th_30);
+            let __th_32 = cons(vec![sym("v-shl-s4"), 2, 2, 4], __th_31);
+            let __th_33 = cons(vec![sym("v-add"), sym("s4"), 1, 1, 2], __th_32);
+            let __th_34 = cons(vec![sym("v-addv"), sym("s4"), 0, 0], __th_33);
+            let __th_35 = cons(vec![sym("v-umov-s"), 4, 0, 0], __th_34);
+            let __th_36 = cons(vec![sym("v-addv"), sym("s4"), 1, 1], __th_35);
+            let __th_37 = cons(vec![sym("v-umov-s"), 5, 1, 0], __th_36);
+            let __th_38 = cons(vec![sym("udiv"), 9, 4, 8], __th_37);
+            let __th_39 = cons(vec![sym("msub"), 4, 9, 8, 4], __th_38);
+            let __th_40 = cons(vec![sym("udiv"), 9, 5, 8], __th_39);
+            let __th_41 = cons(vec![sym("msub"), 5, 9, 8, 5], __th_40);
+            let __th_42 = cons(vec![sym("cbnz"), 2, ".La_adl_out"], __th_41);
+            let __th_43 = cons(vec![sym("movz"), 9, 1, 1], __th_42);
+            let __th_44 = cons(vec![sym("madd"), 0, 5, 9, 4], __th_43);
+            let __th_45 = cons(vec![sym("str-x"), 31, 28, 224], __th_44);
+            cons(vec![sym("ret")], __th_45)
+        }
+    )
+}
+
+/// Dispatch hand-assembled AArch64 `a64-media-hw` checksum leaves by routine name.
+pub fn xa_a64_media_leaf_ir(fname: Val, lbl: Val) -> Val {
+    if (fname == "rt_media_hw_probe") {
+        xa_a64md_probe_ir(lbl)
+    } else if (fname == "rt_crc32_ieee_hw") {
+        xa_a64md_crc32_ieee_ir(lbl)
+    } else if (fname == "rt_adler32_hw") {
+        xa_a64md_adler32_ir(lbl)
+    } else {
+        panic!("{}", concat("xa-a64-media-leaf-ir: unknown a64-media-hw leaf ", fname));
+    }
 }
 

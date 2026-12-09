@@ -1,5 +1,7 @@
 #!/usr/bin/env alien-run
-;; Build the freestanding ELF, its Linux KVM launcher, and the static timing probe.
+;; Build the freestanding ELF, its Linux KVM launcher, and the static timing probe behind a fail-closed MIR gate
+;; (33/33 kernel + 3/3 user leaves on x86-64 and AArch64 under --strict-unpriv, plus 7/7 privileged D4a x86-64
+;; ISA leaves under dual MIR verification, with canonical wrappers bound to the emitted leaf maps).
 ;; Usage: build_boot.aln WORKDIR | build_boot.aln --check-mir WORKDIR [VERIFIER]
 
 (import sh :as sh)
@@ -9,16 +11,17 @@
 (def- boot-src () -> str
   "examples/alien_os/boot_x64/")
 
-;; Requires a successful process and preserves diagnostics for compiler and linker failures.
-(def- boot-command ((argv (list str))) -> bool (!exec !io)
-  (let ((r (sh/exec-cmd argv "")))
-    (if (= (at r 0) 0) t
+;; Requires a successful bounded process and preserves diagnostics for compiler and linker failures.
+(def- boot-command ((argv (list str)) (secs i64)) -> bool (!fs-ro !exec !io)
+  (let ((r (sh/exec-timeout secs nil argv "")))
+    (if (fx= (at r 0) 0) t
       (progn (print-err (cat "FAIL: " (str argv) "\n" (at r 1) (at r 2))) nil))))
 
 ;; Enumerate every generated file so a reused directory never supplies an old artifact.
 (def- boot-outputs () -> (list str)
   (list "emitter.aln" "emitter" "kernel-leaves.elf" "kernel-leaves.elf.map" "kernel-leaves.S"
         "user-leaves.elf" "user-leaves.elf.map" "user-leaves.S"
+        "boot-isa.elf" "boot-isa.elf.map" "boot-isa.S" "boot-isa.x64.airdump" "boot-isa.o"
         "kernel-leaves-x64.mir" "kernel-leaves-a64.mir" "user-leaves-x64.mir" "user-leaves-a64.mir"
         "user-start.o" "user-leaves.o" "kv-svc.o" "kv-svc.elf" "mover-worker.o" "mover-worker.elf"
         "rogue-fault.o" "rogue-fault.elf" "guest.o" "user-domain.o" "alienfs.o" "boot_entry.o"
@@ -32,6 +35,10 @@
            (removed (or (null (sys-lstat path)) (eq (sys-unlink path) t))))
       (if (not removed) (print-err (cat "FAIL: cannot remove stale build output " path)))
       (rm-stale work (cdr names) (and ok removed)))))
+
+;; Exact ordered D4a ISA exports emitted by xa-boot-isa-src in kernel_emit.aln.
+(def- expected-isa-exports () -> (list str)
+  (list "boot_in8" "boot_out8" "boot_out16" "boot_out32" "boot_rdtsc" "boot_rdmsr" "boot_wrmsr"))
 
 ;; Keep the wrapper's public ABI independent of the rest of the verified MIR functions.
 (def- expected-exports ((stem str)) -> (list str)
@@ -55,7 +62,7 @@
 
 ;; Check a fixed header length without assuming arbitrary parsed input is a proper list.
 (def- list-size-p ((value any) (n i64)) -> bool
-  (if (= n 0) (null value) (and (pairp value) (list-size-p (cdr value) (- n 1)))))
+  (if (fx= n 0) (null value) (and (pairp value) (list-size-p (cdr value) (fx- n 1)))))
 
 ;; Require one correctly tagged MIR dump and reject duplicate or missing function names.
 (def- dump-names ((path str) (x64 bool)) -> (list str) !fs-ro
@@ -64,7 +71,7 @@
            (forms (at parsed 1))
            (form (if (pairp forms) (car forms) nil)))
       (if (and (eq (at parsed 0) 'ok) (pairp form) (null (cdr forms))
-               (eq (car form) (if x64 'xa-air-mir-dump 'xa-air-a64-mir-dump))
+               (if x64 (eq (car form) 'xa-air-mir-dump) (member (car form) '(xa-air-a64-mir-dump xa-air-a64-mir-dump-v2)))
                (list-size-p form 5))
         (mir-names (nth 4 form) (if x64 "xfn_" "") nil)
         nil))))
@@ -76,60 +83,187 @@
       (wrapper-fields (cdr lines) prefix
         (if (s/starts-with ln prefix) (cons (s/trim (sub ln (len prefix) (len ln))) acc) acc)))))
 
-;; Reconstruct only the expected exports, each with one in-blob alias and a MIR function.
-(def- wrapper-aliases ((exports (list str)) (lines (list str)) (names (list str)) (size i64) (acc str)) -> (? str)
-  (if (null exports) acc
-    (let* ((name (car exports))
-           (prefix (cat ".set " name ", boot_leaves+"))
-           (fields (wrapper-fields lines prefix nil))
-           (off (if (= (length fields) 1) (s/parse-uint (car fields)) nil)))
-      (if (and off (< off size) (member name names))
-        (wrapper-aliases (cdr exports) lines names size (cat acc ".globl " name "\n" prefix (str off) "\n"))
+;; Parse the single `.incbin "<elf-name>",OFF,SIZE` span inside the blob file, returning #(off size) or nil.
+(def- incbin-span-file ((wrapper str) (elf-name str) (file-size i64)) -> (? (vec i64))
+  (let* ((fields (wrapper-fields (s/split-lines wrapper) ".incbin " nil))
+         (parts (if (fx= (length fields) 1) (s/split-char (car fields) ",") nil))
+         (off (if (fx= (length parts) 3) (s/parse-uint (nth 1 parts)) nil))
+         (size (if (fx= (length parts) 3) (s/parse-uint (nth 2 parts)) nil)))
+    (if (and off size (equal (car parts) (cat "\"" elf-name "\"")) (or (fx= off 176) (fx= off 192))
+             (fx> size 0) (fx<= off file-size) (fx<= size (fx- file-size off)))
+      (vec off size)
+      nil)))
+
+;; Parse the single `.incbin "STEM-leaves.elf",OFF,SIZE` span inside the blob file, returning #(off size) or nil.
+(def- incbin-span ((wrapper str) (stem str) (file-size i64)) -> (? (vec i64))
+  (incbin-span-file wrapper (cat stem "-leaves.elf") file-size))
+
+;; Parse `name offset` lines with strictly increasing in-blob offsets; nil on any malformed or unordered line.
+(def- parse-map-loop ((lines (list str)) (size i64) (prev i64) (acc (list pair))) -> (list pair)
+  (if (null lines) (reverse acc)
+    (let* ((parts (s/split-ws (car lines)))
+           (two (fx= (length parts) 2))
+           (name (if two (car parts) ""))
+           (off (if two (s/parse-uint (cadr parts)) nil)))
+      (if (and (fx> (len name) 0) off (fx> off prev) (fx< off size))
+        (parse-map-loop (cdr lines) size off (cons (cons name off) acc))
         nil))))
 
-;; Accept only the emitted assembler grammar, not extra directives that could change the ABI.
-(def- wrapper-valid-p ((wrapper str) (stem str) (file-size i64) (names (list str))) -> bool
-  (let* ((lines (s/split-lines wrapper))
-         (fields (wrapper-fields lines ".incbin " nil))
-         (parts (if (= (length fields) 1) (s/split-char (car fields) ",") nil))
-         (off (if (= (length parts) 3) (s/parse-uint (nth 1 parts)) nil))
-         (size (if (= (length parts) 3) (s/parse-uint (nth 2 parts)) nil))
-         (kernel (equal stem "kernel")))
-    (and off size (or (= off 176) (= off 192)) (> size 0) (<= off file-size) (<= size (- file-size off))
-         (let* ((aliases (wrapper-aliases (expected-exports stem) lines names size ""))
-                (vma (if kernel (cat ".globl __alien_leaves_vma\n.set __alien_leaves_vma, " (str (+ 4194304 off)) "\n") ""))
-                (section (if kernel ".alien.leaves" ".user.leaves")))
-           (and aliases (equal wrapper (cat vma ".section " section ",\"ax\",@progbits\nboot_leaves:\n"
-                     ".incbin \"" stem "-leaves.elf\"," (str off) "," (str size) "\n"
-                     ".section .note.GNU-stack,\"\",@progbits\n" aliases)))))))
+;; Render parsed map entries back to the canonical `name offset\n` text the emitter writes.
+(def- render-map ((entries (list pair)) (acc str)) -> str
+  (if (null entries) acc
+    (render-map (cdr entries) (cat acc (car (car entries)) " " (str (cdr (car entries))) "\n"))))
 
-;; Verify the dump with the strict policy and require a complete, exact function-count field.
-(def- verify-dump ((verifier str) (path str) (count i64)) -> bool (!fs-ro !exec !io)
-  (let* ((res (sh/exec-timeout 30 nil (list verifier "--strict-unpriv" "--air-file" path) ""))
-         (out (at res 1)))
-    (if (and (= (at res 0) 0) (s/contains out "IR-VERIFY PASS")
-             (s/contains out (cat " mir_fns=" (str count) " mir_insts="))) t
-      (progn (print-err (cat "FAIL: MIR --strict-unpriv rejected " path "\n" out (at res 2))) nil))))
+;; Symbol names of a parsed (name . offset) map, in file order.
+(def- map-names ((entries (list pair)) (acc (list str))) -> (list str)
+  (if (null entries) (reverse acc) (map-names (cdr entries) (cons (car (car entries)) acc))))
 
-;; Gate both architectures and the assembler ABI before any guest links against the leaves.
+;; Exact symbol offset in a parsed map, or -1 when absent.
+(def- map-lookup ((entries (list pair)) (sym str)) -> i64
+  (cond
+    ((null entries) -1)
+    ((equal (car (car entries)) sym) (cdr (car entries)))
+    (t (map-lookup (cdr entries) sym))))
+
+;; The emitted leaf map must be canonical, name exactly the verified MIR functions, and stay inside the blob.
+(def- leaf-map ((path str) (size i64) (names (list str))) -> (list pair) !fs-ro
+  (let* ((text (if (sh/file-p path) (read-file path) ""))
+         (entries (parse-map-loop (s/split-lines text) size -1 nil)))
+    (if (and (pairp entries) (equal (render-map entries "") text)
+             (equal (s/sort-strings (map-names entries nil)) names))
+      entries
+      nil)))
+
+;; Reconstruct only the expected exports, each with one `.set` alias equal to its function's map offset.
+(def- wrapper-aliases-at ((exports (list str)) (sym str) (lines (list str)) (lmap (list pair)) (acc str)) -> (? str)
+  (if (null exports) acc
+    (let* ((name (car exports))
+           (prefix (cat ".set " name ", " sym "+"))
+           (fields (wrapper-fields lines prefix nil))
+           (off (if (fx= (length fields) 1) (s/parse-uint (car fields)) nil)))
+      (if (and off (fx= off (map-lookup lmap name)))
+        (wrapper-aliases-at (cdr exports) sym lines lmap (cat acc ".globl " name "\n" prefix (str off) "\n"))
+        nil))))
+
+;; Accept only the byte-exact emitted assembler grammar, not extra directives that could change the ABI.
+(def- wrapper-valid-p ((wrapper str) (stem str) (blob (vec i64)) (lmap (list pair))) -> bool
+  (let* ((off (at blob 0))
+         (kernel (equal stem "kernel"))
+         (aliases (wrapper-aliases-at (expected-exports stem) "boot_leaves" (s/split-lines wrapper) lmap ""))
+         (vma (if kernel (cat ".globl __alien_leaves_vma\n.set __alien_leaves_vma, " (str (fx+ 4194304 off)) "\n") ""))
+         (section (if kernel ".alien.leaves" ".user.leaves")))
+    (and aliases
+         (equal wrapper (cat vma ".section " section ",\"ax\",@progbits\nboot_leaves:\n"
+                             ".incbin \"" stem "-leaves.elf\"," (str off) "," (str (at blob 1)) "\n"
+                             ".section .note.GNU-stack,\"\",@progbits\n" aliases)))))
+
+;; Accept only the byte-exact D4a ISA assembler wrapper bound to boot-isa.elf.map.
+(def- isa-wrapper-valid-p ((wrapper str) (blob (vec i64)) (lmap (list pair))) -> bool
+  (let* ((off (at blob 0))
+         (aliases (wrapper-aliases-at (expected-isa-exports) "boot_isa" (s/split-lines wrapper) lmap "")))
+    (and aliases
+         (equal wrapper (cat ".section .alien.isa,\"ax\",@progbits\n.balign 16\nboot_isa:\n"
+                             ".incbin \"boot-isa.elf\"," (str off) "," (str (at blob 1)) "\n"
+                             ".section .note.GNU-stack,\"\",@progbits\n" aliases)))))
+
+;; True when raw stdout is exactly `IR-VERIFY PASS (<ms> ms):` + meta + `<insts>\n` (no stderr, no trimming).
+(def- verify-pass-p ((raw str) (meta str)) -> bool
+  (let* ((head "IR-VERIFY PASS (")
+         (ms-end (string-find raw " ms):" 0))
+         (meta-at (fx+ ms-end 5))
+         (tail-at (fx+ meta-at (len meta))))
+    (and (s/starts-with raw head) (fx> ms-end (len head)) (s/digits-p (sub raw (len head) ms-end))
+         (s/ends-with raw "\n") (fx< tail-at (fx- (len raw) 1))
+         (equal (sub raw meta-at tail-at) meta) (s/digits-p (sub raw tail-at (fx- (len raw) 1))))))
+
+;; Verify one dump (strict or non-strict) and require the anchored PASS line with exact count metadata.
+(def- verify-dump-opts ((verifier str) (path str) (strict bool) (count i64) (label str)) -> bool (!fs-ro !exec !io)
+  (let* ((argv (if strict (list verifier "--strict-unpriv" "--air-file" path) (list verifier "--air-file" path)))
+         (res (sh/exec-timeout 120 nil argv ""))
+         (raw (at res 1))
+         (meta (cat " air-file=" path " air_fns=0 mir_fns=" (str count) " mir_insts=")))
+    (if (and (fx= (at res 0) 0) (verify-pass-p raw meta)) t
+      (progn
+        (print-err (cat "FAIL: MIR " (if strict "--strict-unpriv " "") "rejected " label " " path " (want "
+                        (str count) "/" (str count) "): rc=" (str (at res 0)) "\n" raw (at res 2)))
+        nil))))
+
+;; Verify the dump with the strict policy and require the anchored PASS line with exact count metadata.
+(def- verify-dump ((verifier str) (path str) (count i64) (label str)) -> bool (!fs-ro !exec !io)
+  (verify-dump-opts verifier path t count label))
+
+;; Require `verifier --strict-unpriv` to reject a privileged ISA dump with a normal non-zero exit (neither
+;; timeout 124 nor signal >= 128), no PASS anchor, and the verifier's privileged-op diagnostic.
+(def- verify-isa-unpriv-reject ((verifier str) (path str)) -> bool (!fs-ro !exec !io)
+  (let* ((r (sh/exec-timeout 120 nil (list verifier "--strict-unpriv" "--air-file" path) ""))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2))
+         (both (cat out err))
+         (ok (and (fx> rc 0) (not (fx= rc 124)) (fx< rc 128) (not (s/starts-with out "IR-VERIFY PASS ("))
+                  (s/contains both "IR-VERIFY FAIL (")
+                  (s/contains both "forbidden privileged ISA op under --strict-unpriv:"))))
+    (if ok t
+      (progn
+        (print-err (cat "FAIL: D4a ISA MIR --strict-unpriv did not report privileged-op rejection: rc="
+                        (str rc) " stdout=" (str (s/rstrip-nl out)) " stderr=" (s/trim err)))
+        nil))))
+
+;; Gate the x86-64-only D4a privileged ISA module: absence of A64 dump, 7/7 structural parse, canonical
+;; map/wrapper parity, non-strict PASS, and --strict-unpriv privileged-op REJECT.
+(def- gate-isa ((work str) (verifier str)) -> bool (!fs-ro !exec !io)
+  (let* ((xp (cat work "/boot-isa.x64.airdump"))
+         (a64 (cat work "/boot-isa.a64.airdump"))
+         (wp (cat work "/boot-isa.S"))
+         (elf (cat work "/boot-isa.elf"))
+         (xs (dump-names xp t))
+         (want (s/sort-strings (expected-isa-exports)))
+         (wrapper (if (sh/file-p wp) (read-file wp) ""))
+         (blob (incbin-span-file wrapper "boot-isa.elf" (if (sh/file-p elf) (sh/file-size elf) 0)))
+         (lmap (if (and (equal xs want) blob) (leaf-map (cat work "/boot-isa.elf.map") (at blob 1) xs) nil)))
+    (cond
+      ((not (null (sys-lstat a64)))
+       (print-err "FAIL: unexpected boot-isa.a64.airdump: boot-isa is x86-64-only") nil)
+      ((not (equal xs want))
+       (print-err "FAIL: D4a ISA MIR dump is missing, malformed or does not hold the 7 ISA leaves") nil)
+      ((null blob)
+       (print-err "FAIL: boot-isa wrapper export parity: missing wrapper or bad .incbin span") nil)
+      ((null lmap)
+       (print-err "FAIL: boot-isa leaf map parity: boot-isa.elf.map is missing, malformed, unordered or not the 7 MIR functions")
+       nil)
+      ((not (isa-wrapper-valid-p wrapper blob lmap))
+       (print-err "FAIL: boot-isa wrapper export parity or in-blob alias") nil)
+      (t (and (verify-dump-opts verifier xp nil 7 "D4a ISA x86-64")
+              (verify-isa-unpriv-reject verifier xp))))))
+
+;; Gate both architectures, the leaf map and the assembler ABI before any guest links against the leaves.
 (def- gate-module ((work str) (verifier str) (stem str) (count i64)) -> bool (!fs-ro !exec !io)
   (let* ((base (cat work "/" stem "-leaves"))
          (xp (cat base "-x64.mir")) (ap (cat base "-a64.mir"))
          (xs (dump-names xp t)) (as (dump-names ap nil))
-         (wrapper (cat base ".S")) (elf (cat base ".elf")))
+         (wp (cat base ".S")) (elf (cat base ".elf"))
+         (wrapper (if (sh/file-p wp) (read-file wp) ""))
+         (blob (incbin-span wrapper stem (if (sh/file-p elf) (sh/file-size elf) 0)))
+         (counted (and (fx= (length xs) count) (equal xs as)))
+         (lmap (if (and counted blob) (leaf-map (cat base ".elf.map") (at blob 1) xs) nil)))
     (cond
-      ((not (and (= (length xs) count) (equal xs as)))
-       (print-err (cat "FAIL: " stem " MIR function count or x64/AArch64 parity")) nil)
-      ((not (and (sh/file-p wrapper) (sh/file-p elf) (wrapper-valid-p (read-file wrapper) stem (sh/file-size elf) xs)))
+      ((not counted) (print-err (cat "FAIL: " stem " MIR function count or x64/AArch64 parity")) nil)
+      ((null blob) (print-err (cat "FAIL: " stem " wrapper export parity: missing wrapper or bad .incbin span")) nil)
+      ((null lmap)
+       (print-err (cat "FAIL: " stem " leaf map parity: " stem "-leaves.elf.map is missing, malformed, unordered or not the "
+                       (str count) " MIR functions"))
+       nil)
+      ((not (wrapper-valid-p wrapper stem blob lmap))
        (print-err (cat "FAIL: " stem " wrapper export parity or in-blob alias")) nil)
-      (t (and (verify-dump verifier xp count) (verify-dump verifier ap count))))))
+      (t (and (verify-dump verifier xp count (cat stem " x86-64")) (verify-dump verifier ap count (cat stem " AArch64")))))))
 
 ;; Missing verifier is a build failure, not an optional-tool skip.
 (def- mir-gate ((work str) (verifier str)) -> bool (!fs-ro !exec !io)
   (cond
-    ((not (sh/exec-p verifier)) (print-err (cat "FAIL: MIR gate verifier not found: " verifier)) nil)
-    ((and (gate-module work verifier "kernel" 33) (gate-module work verifier "user" 3))
-     (print "MIR-GATE PASS kernel x64=33/33 a64=33/33 user x64=3/3 a64=3/3 export parity=ok") t)
+    ((not (and (fx> (len verifier) 0) (sh/exec-p verifier)))
+     (print-err (cat "FAIL: MIR gate verifier not found: " verifier)) nil)
+    ((and (gate-module work verifier "kernel" 33) (gate-module work verifier "user" 3) (gate-isa work verifier))
+     (print "MIR-GATE PASS kernel x64=33/33 a64=33/33 user x64=3/3 a64=3/3 isa=7/7 export parity=ok") t)
     (t nil)))
 
 ;; Constructs the emitter from checked-in compiler and S1 sources, not a duplicate kernel.
@@ -143,67 +277,78 @@
          (mux (cat work "/user-leaves-x64.mir"))
          (mua (cat work "/user-leaves-a64.mir"))
          (args (str (list elf asm mkx mka (cat work "/user-leaves.elf") (cat work "/user-leaves.S") mux mua)))
+         (iargs (str (list (cat work "/boot-isa.elf") (cat work "/boot-isa.S") (cat work "/boot-isa.x64.airdump"))))
          (_ (write-file src
               (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
                                  (read-file "tests/alien_s_os_selftest.aln") "\n"
                                  (read-file "bench/alien_os/kvm/kvm_os_inline.aln") "\n"
                                  (read-file (cat (boot-src) "kernel_emit.aln")) "\n")))))
     (and (boot-command (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
-                             "--aln-file-arg" src "--out-elf" exe))
-         (let ((r (sh/exec-cmd (list exe "--call" "xa-boot-emit" "--args" args) "")))
-           (if (and (= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) "\"ok\"")) t
-             (progn (print-err (cat "FAIL: boot leaf emission: " (at r 1) (at r 2))) nil))))))
+                             "--aln-file-arg" src "--out-elf" exe) 600)
+         (let ((r (sh/exec-timeout 300 nil (list exe "--call" "xa-boot-emit" "--args" args) "")))
+           (if (and (fx= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) "\"ok\"")) t
+             (progn (print-err (cat "FAIL: boot leaf emission: " (at r 1) (at r 2))) nil)))
+         (let ((r (sh/exec-timeout 300 nil (list exe "--call" "xa-boot-emit-isa" "--args" iargs) "")))
+           (if (and (fx= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) "\"ok\"")) t
+             (progn (print-err (cat "FAIL: boot ISA leaf emission: " (at r 1) (at r 2))) nil))))))
 
 ;; Keep all kernel and user C wrappers free of libc, TLS, and vector register state.
-(def- boot-cc ((cc str) (src str) (out str) (extra (list str))) -> bool (!io !exec)
+(def- boot-cc ((cc str) (src str) (out str) (extra (list str))) -> bool (!fs-ro !io !exec)
   (boot-command (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-ffreestanding"
                              "-fno-stack-protector" "-fno-pie" "-fno-pic" "-m64" "-mno-red-zone"
                              "-mgeneral-regs-only")
-                        extra (list "-c" (cat (boot-src) src) "-o" out))))
+                        extra (list "-c" (cat (boot-src) src) "-o" out))
+                120))
 
 ;; Each program gets the same verified Alien-S leaf object but its own ELF headers and entrypoint.
-(def- build-user-elf ((work str) (cc str) (ld str) (kind str) (name str)) -> bool (!io !exec)
+(def- build-user-elf ((work str) (cc str) (ld str) (kind str) (name str)) -> bool (!fs-ro !io !exec)
   (let ((o (cat work "/" name ".o")))
     (and (boot-cc cc "user_program.c" o (list (cat "-DUSER_KIND=" kind)))
          (boot-command (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000"
                              "-T" (cat (boot-src) "user.ld") "-o" (cat work "/" name ".elf")
-                             (cat work "/user-start.o") o (cat work "/user-leaves.o"))))))
+                             (cat work "/user-start.o") o (cat work "/user-leaves.o"))
+                       120))))
 
 ;; Build all three real freestanding ELF images before the kernel embeds them verbatim.
-(def- build-users ((work str) (cc str) (as str) (ld str)) -> bool (!io !exec)
-  (and (boot-command (list cc "-m64" "-c" (cat (boot-src) "user_start.S") "-o" (cat work "/user-start.o")))
-       (boot-command (list as "--64" "-I" work "-o" (cat work "/user-leaves.o") (cat work "/user-leaves.S")))
+(def- build-users ((work str) (cc str) (as str) (ld str)) -> bool (!fs-ro !io !exec)
+  (and (boot-command (list cc "-m64" "-c" (cat (boot-src) "user_start.S") "-o" (cat work "/user-start.o")) 120)
+       (boot-command (list as "--64" "-I" work "-o" (cat work "/user-leaves.o") (cat work "/user-leaves.S")) 120)
        (build-user-elf work cc ld "0" "kv-svc")
        (build-user-elf work cc ld "1" "mover-worker")
        (build-user-elf work cc ld "2" "rogue-fault")))
 
 ;; Links assembly and freestanding C to the emitted Alien-S code at the checked virtual address.
-(def- build-guest ((work str) (cc str) (as str) (ld str)) -> bool (!io !exec)
+(def- build-guest ((work str) (cc str) (as str) (ld str)) -> bool (!fs-ro !io !exec)
   (let* ((src (boot-src))
          (guest (cat work "/guest.o"))
          (entry (cat work "/boot_entry.o"))
          (leaves (cat work "/kernel-leaves.o"))
+         (isa (cat work "/boot-isa.o"))
          (out (cat work "/alienos-x64.elf")))
     (and (boot-cc cc "guest.c" guest nil)
          (boot-cc cc "user_domain.c" (cat work "/user-domain.o") nil)
          (boot-cc cc "alienfs.c" (cat work "/alienfs.o") nil)
-         (boot-command (list cc "-m64" "-c" (cat src "boot_entry.S") "-o" entry))
-         (boot-command (list cc "-m64" "-c" (cat src "user_entry.S") "-o" (cat work "/user-entry.o")))
-         (boot-command (list as "--64" "-I" work "-o" (cat work "/user-images.o") (cat src "user_images.S")))
-         (boot-command (list as "--64" "-I" work "-o" leaves (cat work "/kernel-leaves.S")))
+         (boot-command (list cc "-m64" "-c" (cat src "boot_entry.S") "-o" entry) 120)
+         (boot-command (list cc "-m64" "-c" (cat src "user_entry.S") "-o" (cat work "/user-entry.o")) 120)
+         (boot-command (list as "--64" "-I" work "-o" (cat work "/user-images.o") (cat src "user_images.S")) 120)
+         (boot-command (list as "--64" "-I" work "-o" leaves (cat work "/kernel-leaves.S")) 120)
+         (boot-command (list as "--64" "-I" work "-o" isa (cat work "/boot-isa.S")) 120)
          (boot-command (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000"
-                             "-T" (cat src "kernel.ld") "-o" out entry guest leaves
+                             "-T" (cat src "kernel.ld") "-o" out entry guest leaves isa
                              (cat work "/user-entry.o") (cat work "/user-images.o")
-                             (cat work "/user-domain.o") (cat work "/alienfs.o"))))))
+                             (cat work "/user-domain.o") (cat work "/alienfs.o"))
+                       120))))
 
 ;; The launcher is a host executable; the comparator emits a line and exits with raw syscalls.
-(def- build-host ((work str) (cc str)) -> bool (!exec !io)
+(def- build-host ((work str) (cc str)) -> bool (!fs-ro !exec !io)
   (and (boot-command (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat (boot-src) "kvm_boot.c")
-                           "-o" (cat work "/kvm_boot")))
+                           "-o" (cat work "/kvm_boot"))
+                     120)
        (boot-command (list cc "-m64" "-nostdlib" "-static" "-no-pie" "-Wl,--build-id=none"
-                           (cat (boot-src) "boot_probe.S") "-o" (cat work "/boot_probe")))))
+                           (cat (boot-src) "boot_probe.S") "-o" (cat work "/boot_probe"))
+                     120)))
 
-;; Compile only after every stale output has been cleared, including on missing prerequisites.
+;; Compile only after every stale output has been cleared, including on missing prerequisites (exit 77 skips).
 (def- build-clean ((work str) (verifier str)) -> i64 (!fs-ro !fs !io !exec)
   (let ((cc (sh/which "cc")) (as (sh/which "as")) (ld (sh/which "ld")))
     (cond
@@ -214,6 +359,7 @@
       ((not cc) (print "[SKIP] boot build: cc not found") 77)
       ((not as) (print "[SKIP] boot build: as not found") 77)
       ((not ld) (print "[SKIP] boot build: ld not found") 77)
+      ((not (sh/sys-which "timeout")) (print "[SKIP] boot build: timeout not found") 77)
       ((and (build-emitter work) (mir-gate work verifier) (build-users work cc as ld)
             (build-guest work cc as ld) (build-host work cc)) 0)
       (t (rm-stale work (boot-outputs) t) 1))))
@@ -226,9 +372,9 @@
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
   (let* ((args (cdr (sys-argv))) (n (length args)) (verifier "build/alien-ir-verify"))
     (cond
-      ((and (or (= n 2) (= n 3)) (equal (car args) "--check-mir"))
-       (if (mir-gate (abs-work (cadr args)) (if (= n 3) (nth 2 args) verifier)) 0 1))
-      ((or (not (= n 1)) (s/starts-with (car args) "--") (equal (car args) ""))
+      ((and (or (fx= n 2) (fx= n 3)) (equal (car args) "--check-mir"))
+       (if (mir-gate (abs-work (cadr args)) (if (fx= n 3) (nth 2 args) verifier)) 0 1))
+      ((or (not (fx= n 1)) (s/starts-with (car args) "-") (equal (car args) "") (equal (car args) "/"))
        (print-err "usage: build_boot.aln WORKDIR | build_boot.aln --check-mir WORKDIR [VERIFIER]") 2)
       ((not (sh/mkdir-p (car args))) (print-err "FAIL: cannot create work directory") 1)
       (t (build-clean (abs-work (car args)) verifier)))))

@@ -146,7 +146,7 @@ def xae_trait_tag_tyname(tg, smap) -> str:
 
 # Concrete type name a value dispatches on: the five primitives plus the declared struct/data type of a tagged
 # instance (a BigInt names int). t and nil dispatch as bool (never as sym), matching the typechecker's view of
-# boolean literals.
+# boolean literals. A persistent vector names pvec, never vec, since the compiler types it `(pvec T)`.
 def xae_trait_val_tyname(v, smap) -> str:
     if (v is None):
         return "bool"
@@ -169,6 +169,8 @@ def xae_trait_val_tyname(v, smap) -> str:
             return xae_trait_tag_tyname(al_at(iv, 0), smap)
         else:
             return xae_type_name(v)
+    elif (al_truthy(xae_plain_vec_p(v)) and al_truthy(pvecp(v))):
+        return "pvec"
     elif al_truthy(xae_plain_vec_p(v)):
         if (al_len(v) >= 1):
             return xae_trait_tag_tyname(al_at(v, 0), smap)
@@ -181,7 +183,8 @@ def xae_trait_val_tyname(v, smap) -> str:
 # specific first and the first registered impl wins: an exact i64 or f64 impl beats int, int beats num (a BigInt
 # starts at int and falls back to an i64 impl last, whose parameter guard then reports the i64 overflow as before),
 # nil is a bool before it is the empty list, and a cons is a list (only when it is a proper list, see
-# xae-trait-cand-ok-p) before it is a pair.
+# xae-trait-cand-ok-p) before it is a pair. A persistent vector is only a pvec: as in compiled code, an impl over
+# `(vec a)` never answers it.
 def xae_trait_val_cands(v, smap):
     if (v is None):
         return ["bool", "list"]
@@ -463,8 +466,10 @@ def xae_trait_par_chk(tr: str, key: str, v, smap) -> bool:
         trss = al_at(par, 2)
         if al_equal(kind, "list"):
             xae_trait_desc_chk(v, cons(sym("list"), 0), names, trss, tr, key, smap)
-        elif al_equal(kind, "vec"):
+        elif (al_equal(kind, "vec") or al_equal(kind, "pvec")):
             xae_trait_desc_chk(v, cons(sym("vec"), 0), names, trss, tr, key, smap)
+        elif al_equal(kind, "?"):
+            xae_trait_desc_chk(v, cons(sym("opt"), 0), names, trss, tr, key, smap)
         elif al_equal(kind, "pair"):
             xae_trait_desc_chk(v, cons(sym("pair"), cons(0, 1)), names, trss, tr, key, smap)
         else:
@@ -1806,7 +1811,7 @@ def xae_impl_fill_defaults(ms, tname: str, ty: str, tysym, tp: str, btp, genv, t
         if ((string_to_symbol(mnm) in tbl) or (al_len(rec) < 8) or (not vecp(al_at(rec, 7)))):
             return xae_impl_fill_defaults(tail(ms), tname, ty, tysym, tp, btp, genv, tbl)
         else:
-            clo = xae_impl_build_method(xae_trait_default_form(rec, tp, tysym), rec, tname, ty, tysym, tp, map_put(btp, tp, True), genv)
+            clo = xae_impl_build_method(xae_t21n_default_form(rec, tp, tysym, tname, ty, xae_genv_structs(genv)), rec, tname, ty, tysym, tp, map_put(btp, tp, True), genv)
             return xae_impl_fill_defaults(tail(ms), tname, ty, tysym, tp, btp, xae_env_define_global(
                 string_to_symbol(xae_xat_impl_name(tname, ty, mnm)),
                 clo,
@@ -2189,10 +2194,14 @@ def xae_impl_plain_hdr_p(h, smap) -> bool:
         )
     )
 
-# Kind and type-argument count of a parameterized impl's type constructor: list, vec and pair are built in, any
-# other name must be a declared generic struct or data type; (values "" 0) when it is none of them.
+# Kind and type-argument count of a parameterized impl's type constructor: list, vec, pvec, the option `?` and pair
+# are built in (the compiler's `xa-tr-ctor-arity`), any other name must be a declared generic struct or data type;
+# (values "" 0) when it is none of them.
 def xae_impl_par_ctor(ctor: str, smap):
-    if (al_equal(ctor, "list") or al_equal(ctor, "vec")):
+    if (al_equal(ctor, "list") or
+        al_equal(ctor, "vec") or
+        al_equal(ctor, "pvec") or
+        al_equal(ctor, "?")):
         return (ctor, 1)
     elif al_equal(ctor, "pair"):
         return (ctor, 2)

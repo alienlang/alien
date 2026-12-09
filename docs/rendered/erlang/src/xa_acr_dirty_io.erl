@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 27 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 25 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_acr_dio_data_ir/0, xa_acr_dio_data_labels/0, xa_acr_dio_reloc_targets/0, xa_acr_dio_asm_ir/0, xa_acr_dio_asm_roots/0, xa_acr_dio_forms/0, xa_acr_dio_expected_sigs/0, xa_acr_dio_bclo_fn_lbls/1, xa_acr_dio_combined_manifest/0, xa_acr_selftest_dirty_io/0]).
+-export([xa_acr_dio_data_ir/0, xa_acr_dio_data_labels/0, xa_acr_dio_reloc_targets/0, xa_acr_dio_forms/0, xa_acr_dio_expected_sigs/0, xa_acr_dio_bclo_fn_lbls/1, xa_acr_dio_combined_manifest/0, xa_acr_selftest_dirty_io/0]).
 
 %% Tail-recursively reverse-prepend elements of rxs onto acc.
 % local
@@ -267,40 +267,6 @@ xa_acr_dio_reloc_targets() ->
         "rt_acr_io_fd_fsync_dir"
     ].
 
-%% Emit forward normalized x86-64 ASM IR for raw Linux epoll and eventfd2 syscalls.
-%% Linux x86-64 numbers: epoll_create1=291, epoll_ctl=233, epoll_wait=232, eventfd2=290.
-xa_acr_dio_asm_ir() ->
-    lists:reverse(xa_asm(
-    nil,
-    label("rt_acr_sys_epoll_create1"),
-    mov_ri(0, 291),
-    syscall(),
-    ret(),
-    label("rt_acr_sys_epoll_ctl"),
-    mov_rr(10, 1),
-    mov_ri(0, 233),
-    syscall(),
-    ret(),
-    label("rt_acr_sys_epoll_wait"),
-    mov_rr(10, 1),
-    mov_ri(0, 232),
-    syscall(),
-    ret(),
-    label("rt_acr_sys_eventfd2"),
-    mov_ri(0, 290),
-    syscall(),
-    ret()
-)).
-
-%% Declare handwritten ASM root signatures checked by xa-acr-c-check-asm-calls.
-xa_acr_dio_asm_roots() ->
-    [
-        ["rt_acr_sys_epoll_create1", ["i64"], ["i64"]],
-        ["rt_acr_sys_epoll_ctl", ["i64", "i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_sys_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]],
-        ["rt_acr_sys_eventfd2", ["i64", "i64"], ["i64"]]
-    ].
-
 %% Return static AIR (data ...) forms for dirty I/O env key, empty string, and errors.
 % local
 xa_acr_dio_data_forms() ->
@@ -329,37 +295,10 @@ xa_acr_dio_data_forms() ->
         [data, "acr_d_dio_argv_bytes", "string", "sys-exec/proc-spawn: argv exceeds 16777216 bytes\n"]
     ].
 
-%% Emit the actor-side epoll wait and read-file wrappers.
+%% Emit the actor-side read-file wrapper that parks the caller during blocking reads.
 % local
 xa_acr_dio_abi_read() ->
     [
-        [
-            routine,
-            "rt_acr_epoll_wait_fd",
-            [[fd_i64, i64], [events_i64, i64], [timeout_ms_i64, i64]],
-            '->',
-            [i64],
-            [attrs, noguard],
-            [
-                'let*',
-                [
-                    [act, i64, [call, "rt_acr_current_actor"]],
-                    [job, i64, ['ptr->i64', [alloca, 128]]],
-                    [
-                        tmo,
-                        i64,
-                        ['if', ['or', ['<', timeout_ms_i64, 0], ['>', timeout_ms_i64, 60000]], 60000, timeout_ms_i64]
-                    ]
-                ],
-                [store, i64, ['i64->ptr', job], 16, 9],
-                [store, i64, ['i64->ptr', job], 24, fd_i64],
-                [store, i64, ['i64->ptr', job], 32, events_i64],
-                [store, i64, ['i64->ptr', job], 40, tmo],
-                [store, i64, ['i64->ptr', job], 48, 0],
-                ['call-void', "rt_acr_dio_submit_and_wait", act, job],
-                [ret, [load, i64, ['i64->ptr', job], 56]]
-            ]
-        ],
         [
             routine,
             "rt_acr_io_read_file",
@@ -1897,7 +1836,6 @@ xa_acr_dio_expected_sigs() ->
         ["rt_acr_dio_fast_ensure", nil, nil],
         ["rt_acr_dio_enqueue", ["i64", "i64"], nil],
         ["rt_acr_dio_submit_and_wait", ["i64", "i64"], nil],
-        ["rt_acr_epoll_wait_fd", ["i64", "i64", "i64"], ["i64"]],
         ["rt_acr_io_read_file", ["val"], ["val"]],
         ["rt_acr_dio_finish_write_handoff", ["i64", "i64", "i64", "i64", "i64", "i64"], nil],
         ["rt_acr_io_write_file", ["val", "val"], ["val"]],
@@ -1982,8 +1920,8 @@ xa_acr_dio_combined_manifest() ->
         xa_append_fast(xa_acr_rt_forms(), xa_acr_dio_forms()),
         xa_append_fast(xa_acr_rt_expected_sigs(), xa_acr_dio_expected_sigs()),
         nil,
-        xa_append_fast(xa_acr_rt_asm_ir(), xa_acr_dio_asm_ir()),
-        xa_append_fast(xa_acr_rt_asm_roots(), xa_acr_dio_asm_roots()),
+        xa_acr_rt_asm_ir(),
+        xa_acr_rt_asm_roots(),
         xa_append_fast(xa_acr_rt_data_ir(), xa_acr_dio_data_ir()),
         xa_append_fast(xa_acr_rt_data_labels(), xa_acr_dio_data_labels()),
         xa_append_fast(xa_acr_rt_reloc_targets(), xa_acr_dio_reloc_targets())

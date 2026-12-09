@@ -1,0 +1,957 @@
+;;; lib/browser/web_grid_table.aln -- Real-Web V11 CSS Custom Properties (`var()` with cycle detection),
+;;; bounded `calc()` evaluator, real CSS Grid track solver (`fr`/`repeat`/`gap`), and HTML `<table>`
+;;; auto-column + `colspan`/`rowspan` layout helpers.
+;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
+
+(module browser.web_grid_table
+  (export V11Extra make-v11extra v11extra-p
+          v11extra-z-index v11extra-grid-tpl v11extra-fixed-left v11extra-fixed-right v11extra-fixed-bottom
+          empty-v11extra
+          css-vars-extract css-var-resolve css-calc-eval css-resolve-len-v11
+          GridTrack make-gridtrack gridtrack-p gridtrack-kind gridtrack-val
+          grid-parse-template grid-resolve-tracks grid-span-x grid-span-w
+          table-cell-colspan table-cell-rowspan table-assign-row-slots
+          table-compute-col-widths table-span-x table-span-w
+          v11-apply-extra-style
+          content-w has-complex-child? non-summary-kids
+          flex-grow-go flex-shrink-go flex-fit-count
+          flex-needs-rowh? flex-item-yoff flex-stretch-style
+          raw-attr js-attrs scripts-need-classes? scripts-need-text?
+          has-onclick-sink? has-js-state? count-ignored has-nonempty-scripts?
+          merge-ui-keys ui-toggle-key?
+          override-node-raw table-cells-go table-row-spans
+          take-node-sty drop-node-sty map-flex-grow
+          diff-attrs-map merge-state-map)
+
+  (import result :as res)
+  (import html5 :as h5)
+  (import browser.css_parse :as css)
+  (import browser.web_style :as ws)
+  (import browser.verify_sec :as vs)
+  (import browser.legacy_html :as lh)
+
+  ;; Extra V11 layout properties extracted from inline/resolved declarations without modifying web_style.
+  (struct V11Extra
+    (z-index i64)
+    (grid-tpl str)
+    (fixed-left i64)
+    (fixed-right i64)
+    (fixed-bottom i64))
+
+  ;; Default empty V11Extra (-9999 = unset inset).
+  (def empty-v11extra () -> V11Extra
+    (make-v11extra 0 "" -9999 -9999 -9999))
+
+  ;; One parsed CSS Grid column track: kind 0 = fixed px, kind 1 = milli-fr (1fr = 1000).
+  (struct GridTrack
+    (kind i64)
+    (val i64))
+
+  ;; --- CSS Custom Properties: `var(--name, fallback)` with strict cycle detection & depth cap <= 16 ---
+
+  ;; Extend custom property map `base` with any `--*` declarations in `ds`.
+  (def css-vars-extract ((ds (list css/CssDecl)) (base (map str str))) -> (map str str)
+    (if (null ds)
+      base
+      (let* ((d (car ds)) (p (css/cssdecl-prop d)))
+        (if (and (fx>= (len p) 2) (fx= (byte p 0) 45) (fx= (byte p 1) 45))
+          (css-vars-extract (cdr ds) (put base p (ws/trim (css/cssdecl-val d))))
+          (css-vars-extract (cdr ds) base)))))
+
+  ;; Find matching closing ')' for '(' at start-1, or -1 if unbalanced.
+  (def- find-close-paren ((s str) (i i64) (n i64) (depth i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 40) (find-close-paren s (fx+ i 1) n (fx+ depth 1)))
+          ((fx= b 41) (if (fx= depth 1) i (find-close-paren s (fx+ i 1) n (fx- depth 1))))
+          (t (find-close-paren s (fx+ i 1) n depth))))))
+
+  ;; Find first top-level comma inside s[i, end), or -1 if absent.
+  (def- find-top-comma ((s str) (i i64) (end i64) (depth i64)) -> i64
+    (if (fx>= i end)
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 40) (find-top-comma s (fx+ i 1) end (fx+ depth 1)))
+          ((fx= b 41) (find-top-comma s (fx+ i 1) end (if (fx> depth 0) (fx- depth 1) 0)))
+          ((and (fx= b 44) (fx= depth 0)) i)
+          (t (find-top-comma s (fx+ i 1) end depth))))))
+
+  ;; True when s[i, n) begins with ASCII "var(" (case-insensitive).
+  (def- starts-var? ((s str) (i i64) (n i64)) -> bool
+    (and (fx<= (fx+ i 4) n)
+         (let ((b0 (byte s i)) (b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))) (b3 (byte s (fx+ i 3))))
+           (and (or (fx= b0 118) (fx= b0 86))
+                (or (fx= b1 97) (fx= b1 65))
+                (or (fx= b2 114) (fx= b2 82))
+                (fx= b3 40)))))
+
+  ;; Resolve all `var(--name, fallback)` occurrences in s[i, n) with global step budget (<= 256) and
+  ;; output byte cap (<= 16384); returns (nil . 0) on cycle, depth > 16, or budget exhaustion.
+  (def- var-resolve-go ((s str) (i i64) (n i64) (vars (map str str)) (vis (map str bool))
+                        (depth i64) (steps i64) (rem-bytes i64) (sb !strbuf)) -> (pair (? str) i64)
+    (cond
+      ((or (fx< depth 0) (fx> depth 16) (fx< rem-bytes 0) (not (fx= (vs/sec-css-var-depth-ok depth 16 0) 1)))
+       (cons nil 0))
+      ((fx>= i n) (cons (strbuf-to-str sb) steps))
+      ((starts-var? s i n)
+       (if (fx<= steps 0)
+         (cons nil 0)
+         (let ((rp (find-close-paren s (fx+ i 4) n 1)))
+           (if (fx< rp 0)
+             (cons nil 0)
+             (let* ((cm (find-top-comma s (fx+ i 4) rp 0))
+                    (nm (ws/trim (sub s (fx+ i 4) (if (fx< cm 0) rp cm))))
+                    (fb (if (fx< cm 0) "" (ws/trim (sub s (fx+ cm 1) rp))))
+                    (steps1 (fx- steps 1)))
+               (cond
+                 ((or (fx< (len nm) 3) (not (fx= (byte nm 0) 45)) (not (fx= (byte nm 1) 45))) (cons nil 0))
+                 ((not (fx= (vs/sec-css-var-depth-ok depth 16 (if (has vis nm) 1 0)) 1)) (cons nil 0))
+                 ((has vars nm)
+                  (let* ((vval (get vars nm))
+                         (rr (var-resolve-go vval 0 (len vval) vars (put vis nm t) (fx+ depth 1) steps1 rem-bytes (strbuf-new 32)))
+                         (rv (car rr)))
+                    (if (null rv)
+                      (cons nil 0)
+                      (let ((rem2 (fx- rem-bytes (len rv))))
+                        (if (fx< rem2 0)
+                          (cons nil 0)
+                          (var-resolve-go s (fx+ rp 1) n vars vis depth (cdr rr) rem2 (strbuf-push-str! sb rv)))))))
+                 ((fx> (len fb) 0)
+                  (let* ((rr (var-resolve-go fb 0 (len fb) vars vis (fx+ depth 1) steps1 rem-bytes (strbuf-new 32)))
+                         (rv (car rr)))
+                    (if (null rv)
+                      (cons nil 0)
+                      (let ((rem2 (fx- rem-bytes (len rv))))
+                        (if (fx< rem2 0)
+                          (cons nil 0)
+                          (var-resolve-go s (fx+ rp 1) n vars vis depth (cdr rr) rem2 (strbuf-push-str! sb rv)))))))
+                 (t (cons nil 0))))))))
+      ((fx<= rem-bytes 0) (cons nil 0))
+      (t (var-resolve-go s (fx+ i 1) n vars vis depth steps (fx- rem-bytes 1) (strbuf-push-byte! sb (byte s i))))))
+
+  ;; Resolve CSS `var(--name, fallback)` expressions against `vars` with strict visited-set cycle detection,
+  ;; depth <= 16, <= 256 total substitutions, and <= 16384 output bytes. Fails closed cleanly to "".
+  (def css-var-resolve ((val str) (vars (map str str))) -> str
+    (if (fx< (bytes-find-byte val 0 40) 0)
+      val
+      (let* ((cap (ws/imin (fx+ (len val) 16) 16384))
+             (r (var-resolve-go val 0 (len val) vars (map) 0 256 16384 (strbuf-new cap)))
+             (rv (car r)))
+        (if (null rv) "" rv))))
+
+  ;; --- Bounded `calc(a +|-|*|/ b)` evaluator over px, %, em, rem ---
+
+  ;; Skip ASCII spaces inside calc expression.
+  (def- cskip ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws/ws? (byte s i))) (cskip s (fx+ i 1) n) i))
+
+  ;; Parse unsigned decimal number from s[i, n): returns (value . next-pos).
+  (def- parse-dec-int ((s str) (i i64) (n i64) (acc f64)) -> (pair f64 i64)
+    (if (fx>= i n)
+      (cons acc i)
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (parse-dec-int s (fx+ i 1) n (f64+ (f64* acc 10.0) (f64 (fx- b 48))))
+          (cons acc i)))))
+
+  ;; Parse fractional decimal digits after '.': returns (frac . next-pos).
+  (def- parse-dec-frac ((s str) (i i64) (n i64) (scale f64) (acc f64)) -> (pair f64 i64)
+    (if (fx>= i n)
+      (cons acc i)
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (parse-dec-frac s (fx+ i 1) n (f64* scale 0.1) (f64+ acc (f64* (f64 (fx- b 48)) scale)))
+          (cons acc i)))))
+
+  ;; Parse unit letters or '%' starting at i: returns (unit-str . next-pos).
+  (def- parse-unit-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((b (byte s i)))
+        (if (or (fx= b 37) (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)))
+          (parse-unit-end s (fx+ i 1) n)
+          i))))
+
+  ;; Convert a numeric literal with optional CSS unit (px, %, em, rem) to CSS px.
+  (def- apply-calc-unit ((v f64) (u str) (base-px i64) (pct-ref i64) (root-px i64)) -> f64
+    (let ((lo (bytes-ascii-downcase u)))
+      (cond
+        ((or (equal lo "") (equal lo "px")) v)
+        ((equal lo "%") (f64/ (f64* v (f64 pct-ref)) 100.0))
+        ((equal lo "em") (f64* v (f64 base-px)))
+        ((equal lo "rem") (f64* v (f64 root-px)))
+        (t v))))
+
+  ;; Parse a single calc atom: parenthesized sub-expression, unary +/-, or number+unit. Returns (val . next-pos) or
+  ;; (0.0 . -1) on syntax/depth error.
+  ;; True when unit suffix `u` is a recognized CSS length/percentage unit.
+  (def- valid-css-unit? ((u str)) -> bool
+    (or (equal u "px") (equal u "%") (equal u "em") (equal u "rem") (equal u "vw") (equal u "vh")
+        (equal u "pt") (equal u "ch") (equal u "ex") (equal u "cm") (equal u "mm") (equal u "in")
+        (equal u "vmin") (equal u "vmax")))
+
+  (def- calc-atom ((s str) (i0 i64) (n i64) (base-px i64) (pct-ref i64) (root-px i64) (depth i64)) -> (pair f64 i64)
+    (let ((i (cskip s i0 n)))
+      (cond
+        ((or (fx>= i n) (fx> depth 16)) (cons 0.0 -1))
+        ((fx= (byte s i) 40)
+         (let* ((sub-r (calc-add s (fx+ i 1) n base-px pct-ref root-px (fx+ depth 1)))
+                (j (cskip s (cdr sub-r) n)))
+           (if (or (fx< (cdr sub-r) 0) (fx>= j n) (not (fx= (byte s j) 41)))
+             (cons 0.0 -1)
+             (cons (car sub-r) (fx+ j 1)))))
+        ((fx= (byte s i) 45)
+         (let ((r (calc-atom s (fx+ i 1) n base-px pct-ref root-px (fx+ depth 1))))
+           (if (fx< (cdr r) 0) r (cons (f64- 0.0 (car r)) (cdr r)))))
+        ((fx= (byte s i) 43) (calc-atom s (fx+ i 1) n base-px pct-ref root-px (fx+ depth 1)))
+        ((and (fx<= (fx+ i 5) n) (equal (bytes-ascii-downcase (sub s i (fx+ i 5))) "calc("))
+         (calc-atom s (fx+ i 4) n base-px pct-ref root-px (fx+ depth 1)))
+        (t
+         (let* ((ip (parse-dec-int s i n 0.0))
+                (j0 (cdr ip))
+                (fp (if (and (fx< j0 n) (fx= (byte s j0) 46))
+                      (parse-dec-frac s (fx+ j0 1) n 0.1 0.0)
+                      (cons 0.0 j0)))
+                (j1 (cdr fp))
+                (has-dig (or (fx> j0 i) (and (fx< j0 n) (fx= (byte s j0) 46) (fx> j1 (fx+ j0 1))))))
+           (if (not has-dig)
+             (cons 0.0 -1)
+             (let* ((uend (parse-unit-end s j1 n))
+                    (u (bytes-ascii-downcase (sub s j1 uend))))
+               (if (and (fx> (len u) 0) (not (valid-css-unit? u)))
+                 (cons 0.0 -1)
+                 (cons (apply-calc-unit (f64+ (car ip) (car fp)) u base-px pct-ref root-px) uend)))))))))
+
+  ;; Parse multiplicative terms (`*` and `/`); division by zero fails closed to 0.0.
+  (def- calc-mul-tail ((s str) (lhs f64) (i0 i64) (n i64) (base-px i64) (pct-ref i64) (root-px i64) (depth i64)) -> (pair f64 i64)
+    (let ((i (cskip s i0 n)))
+      (if (fx>= i n)
+        (cons lhs i)
+        (let ((b (byte s i)))
+          (if (or (fx= b 42) (fx= b 47))
+            (let ((rhs (calc-atom s (fx+ i 1) n base-px pct-ref root-px depth)))
+              (if (fx< (cdr rhs) 0)
+                (cons 0.0 -1)
+                (let* ((rv (car rhs))
+                       (abs-rv (if (f64< rv 0.0) (f64- 0.0 rv) rv))
+                       (nv (cond ((fx= b 42) (f64* lhs rv))
+                                 ((f64< abs-rv 0.000001) 0.0)
+                                 (t (f64/ lhs rv)))))
+                  (calc-mul-tail s nv (cdr rhs) n base-px pct-ref root-px depth))))
+            (cons lhs i))))))
+
+  ;; Parse multiplicative expression.
+  (def- calc-mul ((s str) (i i64) (n i64) (base-px i64) (pct-ref i64) (root-px i64) (depth i64)) -> (pair f64 i64)
+    (let ((lhs (calc-atom s i n base-px pct-ref root-px depth)))
+      (if (fx< (cdr lhs) 0) lhs (calc-mul-tail s (car lhs) (cdr lhs) n base-px pct-ref root-px depth))))
+
+  ;; Parse additive terms (`+` and `-`).
+  (def- calc-add-tail ((s str) (lhs f64) (i0 i64) (n i64) (base-px i64) (pct-ref i64) (root-px i64) (depth i64)) -> (pair f64 i64)
+    (let ((i (cskip s i0 n)))
+      (if (fx>= i n)
+        (cons lhs i)
+        (let ((b (byte s i)))
+          (if (or (fx= b 43) (fx= b 45))
+            (let ((rhs (calc-mul s (fx+ i 1) n base-px pct-ref root-px depth)))
+              (if (fx< (cdr rhs) 0)
+                (cons 0.0 -1)
+                (calc-add-tail s (if (fx= b 43) (f64+ lhs (car rhs)) (f64- lhs (car rhs)))
+                               (cdr rhs) n base-px pct-ref root-px depth)))
+            (cons lhs i))))))
+
+  ;; Parse additive expression.
+  (def- calc-add ((s str) (i i64) (n i64) (base-px i64) (pct-ref i64) (root-px i64) (depth i64)) -> (pair f64 i64)
+    (let ((lhs (calc-mul s i n base-px pct-ref root-px depth)))
+      (if (fx< (cdr lhs) 0) lhs (calc-add-tail s (car lhs) (cdr lhs) n base-px pct-ref root-px depth))))
+
+  ;; Evaluate a bounded CSS `calc(...)` expression over px, %, em, rem; fails closed to 0 on syntax error or div-by-0.
+  (def css-calc-eval ((expr str) (base-px i64) (pct-ref i64) (root-px i64)) -> i64
+    (let* ((s0 (ws/trim expr)) (n0 (len s0)))
+      (if (or (fx= n0 0) (fx> n0 512))
+        0
+        (let* ((lo (bytes-ascii-downcase s0))
+               (inner (if (and (fx>= n0 6) (equal (sub lo 0 5) "calc(") (fx= (byte s0 (fx- n0 1)) 41))
+                        (sub s0 5 (fx- n0 1))
+                        s0))
+               (r (calc-add inner 0 (len inner) base-px pct-ref root-px 0))
+               (v (car r)))
+          (if (or (fx< (cdr r) 0) (not (fx= (cskip inner (cdr r) (len inner)) (len inner))) (not (f64= v v)))
+            0
+            (let* ((cl (cond ((f64< v -100000.0) -100000.0) ((f64> v 100000.0) 100000.0) (t v)))
+                   (adj (if (f64< cl 0.0) (f64- cl 0.5) (f64+ cl 0.5))))
+              (f64->int adj)))))))
+
+  ;; Resolve a CSS length string with V11 `var()` + `calc()` support, falling back to `ws/len-px`.
+  (def css-resolve-len-v11 ((raw str) (vars (map str str)) (fs i64) (pct-ref i64)) -> i64
+    (let* ((v0 (ws/trim (css-var-resolve raw vars)))
+           (lo (bytes-ascii-downcase v0)))
+      (cond
+        ((fx= (len v0) 0) 0)
+        ((and (fx>= (len lo) 5) (equal (sub lo 0 5) "calc(")) (css-calc-eval v0 fs pct-ref 16))
+        (t (ws/len-px v0 fs pct-ref)))))
+
+  ;; --- Real CSS Grid track parser & solver (`repeat(N, 1fr)` / mixed `px` + `fr` + `%`) ---
+
+  ;; Split a grid-template-columns value into top-level space-separated tokens (preserving balanced parens).
+  (def- split-grid-toks ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (let ((a (cskip s i n)))
+      (if (fx>= a n)
+        (reverse acc)
+        (let ((e (scan-grid-tok-end s a n 0)))
+          (split-grid-toks s e n (cons (sub s a e) acc))))))
+
+  ;; End index of one top-level grid track token (spaces inside parens stay attached).
+  (def- scan-grid-tok-end ((s str) (i i64) (n i64) (depth i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 40) (scan-grid-tok-end s (fx+ i 1) n (fx+ depth 1)))
+          ((fx= b 41) (scan-grid-tok-end s (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0)))
+          ((and (fx= depth 0) (ws/ws? b)) i)
+          (t (scan-grid-tok-end s (fx+ i 1) n depth))))))
+
+  ;; Parse milli-fr value from "<num>fr" (e.g. "1.5fr" -> 1500), or -1 if not an fr token.
+  (def- parse-fr-milli ((tok str)) -> i64
+    (let ((n (len tok)))
+      (if (or (fx< n 3) (not (equal (bytes-ascii-downcase (sub tok (fx- n 2) n)) "fr")))
+        -1
+        (let* ((num-s (sub tok 0 (fx- n 2)))
+               (ip (parse-dec-int num-s 0 (len num-s) 0.0))
+               (j0 (cdr ip))
+               (fp (if (and (fx< j0 (len num-s)) (fx= (byte num-s j0) 46))
+                     (parse-dec-frac num-s (fx+ j0 1) (len num-s) 0.1 0.0)
+                     (cons 0.0 j0)))
+               (v (f64+ (car ip) (car fp))))
+          (if (or (fx= (cdr fp) 0) (not (f64= v v)) (not (f64> v 0.0)))
+            1000
+            (let ((vc (cond ((f64< v 0.0) 0.0) ((f64> v 1000.0) 1000.0) (t v))))
+              (ws/clampi (f64->int (f64+ (f64* vc 1000.0) 0.5)) 1 1000000)))))))
+
+  ;; Parse a single non-repeat track token (`1fr`, `200px`, `25%`, `calc(...)`, `minmax(a, b)`, `auto`).
+  (def- parse-one-track ((tok0 str) (vars (map str str)) (fs i64) (cw i64)) -> GridTrack
+    (let* ((tok (ws/trim tok0)) (lo (bytes-ascii-downcase tok)) (n (len lo)))
+      (cond
+        ((or (fx= n 0) (equal lo "auto") (equal lo "min-content") (equal lo "max-content")) (make-gridtrack 1 1000))
+        ((and (fx>= n 8) (equal (sub lo 0 7) "minmax(") (fx= (byte tok (fx- n 1)) 41))
+         (let ((cm (find-top-comma tok 7 (fx- n 1) 0)))
+           (if (fx< cm 0)
+             (make-gridtrack 1 1000)
+             (parse-one-track (sub tok (fx+ cm 1) (fx- n 1)) vars fs cw))))
+        ((fx>= (parse-fr-milli tok) 0) (make-gridtrack 1 (parse-fr-milli tok)))
+        ((and (fx>= n 2) (fx= (byte tok (fx- n 1)) 37))
+         (let ((pct (ws/clampi (ws/len-px tok 100 100) 0 100)))
+           (make-gridtrack 0 (ws/imax 1 (fx/ (fx* cw pct) 100)))))
+        (t (make-gridtrack 0 (ws/imax 1 (css-resolve-len-v11 tok vars fs cw)))))))
+
+  ;; Repeat a track list `k` times into reversed `acc`, capping total tracks at 64.
+  (def- repeat-tracks ((ts (list GridTrack)) (k i64) (acc (list GridTrack))) -> (list GridTrack)
+    (if (or (fx<= k 0) (fx>= (len acc) 64))
+      acc
+      (repeat-tracks ts (fx- k 1) (append-tracks-cap ts acc))))
+
+  ;; Prepend `ts` onto `acc` while total length < 64.
+  (def- append-tracks-cap ((ts (list GridTrack)) (acc (list GridTrack))) -> (list GridTrack)
+    (if (or (null ts) (fx>= (len acc) 64)) acc (append-tracks-cap (cdr ts) (cons (car ts) acc))))
+
+  ;; Estimate minimum column width inside `minmax(min, max)` for `repeat(auto-fill|auto-fit, ...)`.
+  (def- auto-repeat-count ((inner str) (vars (map str str)) (fs i64) (cw i64)) -> i64
+    (let* ((lo (bytes-ascii-downcase (ws/trim inner)))
+           (minw (if (and (fx>= (len lo) 8) (equal (sub lo 0 7) "minmax("))
+                   (let ((cm (find-top-comma inner 7 (len inner) 0)))
+                     (ws/imax 40 (css-resolve-len-v11 (sub inner 7 (if (fx< cm 0) (len inner) cm)) vars fs cw)))
+                   (ws/imax 40 (css-resolve-len-v11 inner vars fs cw)))))
+      (ws/clampi (fx/ (ws/imax cw 1) minw) 1 64)))
+
+  ;; Expand a token list into concrete GridTracks (capped at 64 tracks).
+  (def- parse-tracks-go ((toks (list str)) (vars (map str str)) (fs i64) (cw i64) (acc (list GridTrack))) -> (list GridTrack)
+    (if (or (null toks) (fx>= (len acc) 64))
+      (reverse acc)
+      (let* ((tk (ws/trim (car toks))) (lo (bytes-ascii-downcase tk)) (n (len lo)))
+        (if (and (fx>= n 9) (equal (sub lo 0 7) "repeat(") (fx= (byte tk (fx- n 1)) 41))
+          (let ((cm (find-top-comma tk 7 (fx- n 1) 0)))
+            (if (fx< cm 0)
+              (parse-tracks-go (cdr toks) vars fs cw acc)
+              (let* ((cnt-s (bytes-ascii-downcase (ws/trim (sub tk 7 cm))))
+                     (inner (ws/trim (sub tk (fx+ cm 1) (fx- n 1))))
+                     (cnt (if (or (equal cnt-s "auto-fill") (equal cnt-s "auto-fit"))
+                            (auto-repeat-count inner vars fs cw)
+                            (ws/clampi (ws/len-px cnt-s 1 0) 1 64)))
+                     (sub-ts (parse-tracks-go (split-grid-toks inner 0 (len inner) nil) vars fs cw nil)))
+                (parse-tracks-go (cdr toks) vars fs cw (repeat-tracks sub-ts cnt acc)))))
+          (parse-tracks-go (cdr toks) vars fs cw (cons (parse-one-track tk vars fs cw) acc))))))
+
+  ;; Parse a CSS `grid-template-columns` string (supporting `repeat(N, 1fr)`, mixed `px` + `fr` + `%` + `calc()`).
+  (def grid-parse-template ((raw str) (vars (map str str)) (fs i64) (cw i64)) -> (list GridTrack)
+    (let* ((v (ws/trim (css-var-resolve raw vars)))
+           (lo (bytes-ascii-downcase v)))
+      (if (or (fx= (len v) 0) (equal lo "none"))
+        nil
+        (parse-tracks-go (split-grid-toks v 0 (len v) nil) vars fs cw nil))))
+
+  ;; Sum fixed track pixels and milli-fr weights: returns (fixed-px . fr-sum).
+  (def- sum-tracks ((ts (list GridTrack)) (fpx i64) (frs i64)) -> (pair i64 i64)
+    (if (null ts)
+      (cons fpx frs)
+      (let ((tk (car ts)))
+        (if (fx= (gridtrack-kind tk) 0)
+          (sum-tracks (cdr ts) (fx+ fpx (gridtrack-val tk)) frs)
+          (sum-tracks (cdr ts) fpx (fx+ frs (gridtrack-val tk)))))))
+
+  ;; Convert parsed tracks into concrete pixel widths given available width `avail`, fixed sum, and fr sum.
+  (def- resolve-tracks-go ((ts (list GridTrack)) (avail i64) (fpx i64) (frs i64) (acc (list i64))) -> (list i64)
+    (if (null ts)
+      (reverse acc)
+      (let* ((tk (car ts))
+             (rem (ws/imax 0 (fx- avail fpx)))
+             (w
+               (cond
+                 ((fx= (gridtrack-kind tk) 0)
+                  (if (and (fx> fpx avail) (fx> fpx 0))
+                    (ws/imax 1 (fx/ (fx* (gridtrack-val tk) avail) fpx))
+                    (ws/imax 1 (gridtrack-val tk))))
+                 ((fx> frs 0)
+                  (ws/imax 1 (fx/ (fx* rem (gridtrack-val tk)) frs)))
+                 (t 1))))
+        (resolve-tracks-go (cdr ts) avail fpx frs (cons w acc)))))
+
+  ;; Resolve a list of GridTracks into a vector of concrete column widths in CSS px.
+  (def grid-resolve-tracks ((tracks (list GridTrack)) (cw i64) (gap i64)) -> (vec i64)
+    (if (null tracks)
+      (vec (ws/imax 1 cw))
+      (let* ((n (len tracks))
+             (avail (ws/imax 1 (fx- cw (fx* gap (ws/imax 0 (fx- n 1))))))
+             (sm (sum-tracks tracks 0 0)))
+        (apply vec (resolve-tracks-go tracks avail (car sm) (cdr sm) nil)))))
+
+  ;; X offset of grid column `c` inside a resolved column-width vector with column gap `gap`.
+  (def- sum-prefix-gap ((ws0 (vec i64)) (i i64) (end i64) (gap i64) (acc i64)) -> i64
+    (if (or (fx>= i end) (fx>= i (len ws0)))
+      acc
+      (sum-prefix-gap ws0 (fx+ i 1) end gap (fx+ acc (fx+ (at ws0 i) gap)))))
+
+  ;; Starting X offset for column `c` in `col-ws`.
+  (def grid-span-x ((col-ws (vec i64)) (c i64) (gap i64)) -> i64
+    (sum-prefix-gap col-ws 0 c gap 0))
+
+  ;; Total pixel width spanned by `span` columns starting at column `c` in `col-ws`.
+  (def- sum-span-go ((ws0 (vec i64)) (i i64) (rem i64) (gap i64) (acc i64)) -> i64
+    (if (or (fx<= rem 0) (fx>= i (len ws0)))
+      acc
+      (sum-span-go ws0 (fx+ i 1) (fx- rem 1) gap (fx+ acc (fx+ (at ws0 i) (if (fx> rem 1) gap 0))))))
+
+  ;; Pixel width for a grid item at column `c` spanning `span` columns.
+  (def grid-span-w ((col-ws (vec i64)) (c i64) (span i64) (gap i64)) -> i64
+    (ws/imax 1 (sum-span-go col-ws c (ws/imax 1 span) gap 0)))
+
+  ;; --- Real HTML `<table>` auto-column sizing + `colspan`/`rowspan` (capped 1..32) ---
+
+  ;; Parse integer `colspan` attribute on a table cell, clamped to [1, 32] (default 1).
+  (def table-cell-colspan ((nd lh/LegacyNode)) -> i64
+    (let ((raw (ws/trim (get-or (lh/legacynode-attrs nd) "colspan" ""))))
+      (if (fx= (len raw) 0) 1 (ws/clampi (ws/len-px raw 1 0) 1 32))))
+
+  ;; Parse integer `rowspan` attribute on a table cell, clamped to [1, 32] (default 1).
+  (def table-cell-rowspan ((nd lh/LegacyNode)) -> i64
+    (let ((raw (ws/trim (get-or (lh/legacynode-attrs nd) "rowspan" ""))))
+      (if (fx= (len raw) 0) 1 (ws/clampi (ws/len-px raw 1 0) 1 32))))
+
+  ;; True when all `rem` columns starting at `c` are strictly inside [0, 64) and unoccupied in `occ`.
+  (def- span-free? ((occ (map i64 i64)) (c i64) (rem i64)) -> bool
+    (cond
+      ((fx<= rem 0) t)
+      ((or (fx>= c 64) (fx> (get-or occ c 0) 0)) nil)
+      (t (span-free? occ (fx+ c 1) (fx- rem 1)))))
+
+  ;; Find first column index >= c with a contiguous unoccupied span inside [0, 64), or 64 if none.
+  (def- next-free-col ((occ (map i64 i64)) (c i64) (sp i64)) -> i64
+    (cond
+      ((fx>= c 64) 64)
+      ((span-free? occ c (ws/imin sp (fx- 64 c))) c)
+      (t (next-free-col occ (fx+ c 1) sp))))
+
+  ;; Mark columns [c, c+span) as occupied for `rem` subsequent rows in `occ`.
+  (def- mark-rowspan ((occ (map i64 i64)) (c i64) (span i64) (rem i64)) -> (map i64 i64)
+    (if (or (fx<= span 0) (fx>= c 64))
+      occ
+      (mark-rowspan (put occ c (ws/imax (get-or occ c 0) rem)) (fx+ c 1) (fx- span 1) rem)))
+
+  ;; Decrement all remaining rowspan counts in `occ` by 1 when advancing to the next table row.
+  (def- dec-occ ((occ (map i64 i64)) (ks (list i64)) (acc (map i64 i64))) -> (map i64 i64)
+    (if (null ks)
+      acc
+      (let* ((k (car ks)) (v (fx- (get occ k) 1)))
+        (dec-occ occ (cdr ks) (if (fx> v 0) (put acc k v) acc)))))
+
+  ;; Walk one row's `(colspan . rowspan)` list against current `occ`, assigning each cell its `(col . colspan)`
+  ;; strictly within the 64-column hard ceiling.
+  (def- assign-slots-go ((cells (list (pair i64 i64))) (c i64) (occ (map i64 i64)) (next-occ (map i64 i64))
+                         (acc (list (pair i64 i64)))) -> (pair (list (pair i64 i64)) (map i64 i64))
+    (if (or (null cells) (fx>= c 64))
+      (cons (reverse acc) next-occ)
+      (let* ((sp-req (ws/clampi (car (car cells)) 1 32))
+             (c0 (next-free-col occ c sp-req)))
+        (if (fx>= c0 64)
+          (cons (reverse acc) next-occ)
+          (let* ((sp (ws/imin sp-req (fx- 64 c0)))
+                 (rs (ws/clampi (cdr (car cells)) 1 32))
+                 (no1 (if (fx> rs 1) (mark-rowspan next-occ c0 sp (fx- rs 1)) next-occ)))
+            (assign-slots-go (cdr cells) (fx+ c0 sp) occ no1 (cons (cons c0 sp) acc)))))))
+
+  ;; Assign `(col-idx . colspan)` slots for one table row while tracking `rowspan` occupancy into the next row.
+  (def table-assign-row-slots ((cells (list (pair i64 i64))) (occ (map i64 i64)))
+      -> (pair (list (pair i64 i64)) (map i64 i64))
+    (assign-slots-go cells 0 occ (dec-occ occ (map-keys occ) (map)) nil))
+
+  ;; Sum widths of columns [c, c+sp) in map `m`.
+  (def- col-map-sum ((m (map i64 i64)) (c i64) (sp i64) (acc i64)) -> i64
+    (if (fx<= sp 0) acc (col-map-sum m (fx+ c 1) (fx- sp 1) (fx+ acc (get-or m c 24)))))
+
+  ;; Distribute `extra` pixels across columns [c, c+sp) in map `m`.
+  (def- col-map-add ((m (map i64 i64)) (c i64) (sp i64) (per i64)) -> (map i64 i64)
+    (if (fx<= sp 0) m (col-map-add (put m c (fx+ (get-or m c 24) per)) (fx+ c 1) (fx- sp 1) per)))
+
+  ;; Fold one row's `(col, colspan, intrinsic-w)` triples into column width map `m`.
+  (def- fold-row-widths ((cells (list (tuple i64 i64 i64))) (multi? bool) (m (map i64 i64))) -> (map i64 i64)
+    (if (null cells)
+      m
+      (let* ((it (car cells)) (c (at it 0)) (sp (at it 1)) (w (at it 2)))
+        (cond
+          ((and (not multi?) (fx= sp 1))
+           (fold-row-widths (cdr cells) multi? (put m c (ws/imax (get-or m c 24) w))))
+          ((and multi? (fx> sp 1))
+           (let* ((cur (col-map-sum m c sp 0))
+                  (defi (fx- w cur)))
+             (fold-row-widths (cdr cells) multi?
+               (if (fx> defi 0) (col-map-add m c sp (ws/imax 1 (fx/ (fx+ defi (fx- sp 1)) sp))) m))))
+          (t (fold-row-widths (cdr cells) multi? m))))))
+
+  ;; Fold all rows' cell widths into map `m` (pass 1: single-col cells; pass 2: multi-colspan deficits).
+  (def- fold-all-rows ((rows (list (list (tuple i64 i64 i64)))) (multi? bool) (m (map i64 i64))) -> (map i64 i64)
+    (if (null rows) m (fold-all-rows (cdr rows) multi? (fold-row-widths (car rows) multi? m))))
+
+  ;; Convert column width map [0..nc) into a list.
+  (def- col-map-to-list ((m (map i64 i64)) (i i64) (nc i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i nc) (reverse acc) (col-map-to-list m (fx+ i 1) nc (cons (get-or m i 24) acc))))
+
+  ;; Scale column widths proportionally to target `cw` (at least 16px per column).
+  (def- scale-cols ((ws0 (list i64)) (cw i64) (tot i64) (acc (list i64))) -> (list i64)
+    (if (null ws0) (reverse acc) (scale-cols (cdr ws0) cw tot (cons (ws/imax 16 (fx/ (fx* (car ws0) cw) tot)) acc))))
+
+  ;; Compute concrete column widths for a table from per-row `(col, colspan, intrinsic-w)` tuples.
+  (def table-compute-col-widths ((rows (list (list (tuple i64 i64 i64)))) (nc i64) (cw i64) (stretch? bool)) -> (vec i64)
+    (if (fx<= nc 0)
+      (vec)
+      (let* ((m1 (fold-all-rows rows nil (map)))
+             (m2 (fold-all-rows rows t m1))
+             (nat (col-map-to-list m2 0 nc nil))
+             (tot (ws/imax 1 (ws/sum-i nat 0)))
+             (fin (if (or (fx> tot cw) stretch?) (scale-cols nat cw tot nil) nat)))
+        (apply vec fin))))
+
+  ;; Starting X offset of table column `c` in `col-ws`.
+  (def table-span-x ((col-ws (vec i64)) (c i64)) -> i64
+    (grid-span-x col-ws c 0))
+
+  ;; Spanned width of `span` table columns starting at `c` in `col-ws`.
+  (def table-span-w ((col-ws (vec i64)) (c i64) (span i64)) -> i64
+    (grid-span-w col-ws c span 0))
+
+  ;; --- V11 Extra Style Pass (var()/calc() lengths, z-index, grid-template-columns, fixed insets) ---
+
+  ;; Parse integer z-index clamped to [-10000, 10000], rejecting NaN and clamping before f64->int.
+  (def- parse-z-index ((v str)) -> i64
+    (let* ((s (ws/trim v)) (n (len s)))
+      (if (or (fx= n 0) (equal (bytes-ascii-downcase s) "auto"))
+        0
+        (let* ((neg (fx= (byte s 0) 45))
+               (p (parse-dec-int s (if neg 1 0) n 0.0))
+               (raw (car p)))
+          (if (or (fx= (cdr p) (if neg 1 0)) (not (f64= raw raw)))
+            0
+            (let* ((sv (if neg (f64- 0.0 raw) raw))
+                   (cl (cond ((f64< sv -10000.0) -10000.0) ((f64> sv 10000.0) 10000.0) (t sv))))
+              (ws/clampi (f64->int cl) -10000 10000)))))))
+
+  ;; Apply one V11 extra declaration (`z-index`, `grid-template-columns`, `calc()`/`var()` lengths, fixed insets).
+  (def- apply-v11-decl ((st ws/Sty) (ex V11Extra) (p str) (raw-v str) (imp bool) (rest (list css/CssDecl)) (vw i64)) -> (pair ws/Sty V11Extra)
+    (let* ((vars (ws/sty-vars st))
+           (has-fn (fx>= (bytes-find-byte raw-v 0 40) 0))
+           (rv (ws/trim (if has-fn (css-var-resolve raw-v vars) raw-v)))
+           (lo (bytes-ascii-downcase rv))
+           (fs (ws/sty-fs st))
+           (has-calc (and (fx>= (len lo) 5) (equal (sub lo 0 5) "calc(") (valid-calc-expr? rv))))
+      (cond
+        ((equal p "z-index")
+         (cons st (make-v11extra (parse-z-index rv) (v11extra-grid-tpl ex)
+                                 (v11extra-fixed-left ex) (v11extra-fixed-right ex) (v11extra-fixed-bottom ex))))
+        ((equal p "grid-template-columns")
+         (cons st (make-v11extra (v11extra-z-index ex) rv
+                                 (v11extra-fixed-left ex) (v11extra-fixed-right ex) (v11extra-fixed-bottom ex))))
+        ((equal p "left")
+         (let ((lv (if (equal lo "auto") -9999 (css-resolve-len-v11 rv vars fs vw))))
+           (cons st (make-v11extra (v11extra-z-index ex) (v11extra-grid-tpl ex)
+                                   lv (v11extra-fixed-right ex) (v11extra-fixed-bottom ex)))))
+        ((equal p "right")
+         (let ((lv (if (equal lo "auto") -9999 (css-resolve-len-v11 rv vars fs vw))))
+           (cons st (make-v11extra (v11extra-z-index ex) (v11extra-grid-tpl ex)
+                                   (v11extra-fixed-left ex) lv (v11extra-fixed-bottom ex)))))
+        ((equal p "bottom")
+         (let ((lv (if (equal lo "auto") -9999 (css-resolve-len-v11 rv vars fs vw))))
+           (cons st (make-v11extra (v11extra-z-index ex) (v11extra-grid-tpl ex)
+                                   (v11extra-fixed-left ex) (v11extra-fixed-right ex) lv))))
+        ((and has-calc (or (equal p "width") (equal p "max-width") (equal p "height") (equal p "min-height")))
+         (let* ((k (cond ((equal p "width") "w") ((equal p "max-width") "maxw") ((equal p "height") "h") (t "minh")))
+                (px (ws/imax 0 (css-calc-eval rv fs vw 16))))
+           (cons (if (or imp (fx= (ws/sg st (cat "imp:" k) 0) 0)) (ws/sp (ws/sp st (cat k "p") 0) k px) st) ex)))
+        ((and has-calc (equal p "top"))
+         (cons (if (or imp (fx= (ws/sg st "imp:top" 0) 0)) (ws/sp st "top" (ws/clampi (css-calc-eval rv fs vw 16) 0 2048)) st) ex))
+        ((and has-calc (or (equal p "gap") (equal p "grid-gap")))
+         (let* ((g (ws/imax 0 (css-calc-eval rv fs vw 16)))
+                (allow-c (or imp (fx= (ws/sg st "imp:cgap" 0) 0)))
+                (allow-r (or imp (fx= (ws/sg st "imp:rgap" 0) 0)))
+                (st1 (if (and allow-c (not (shadowed-later? "column-gap" imp rest vars))) (ws/sp st "gap" g) st))
+                (st2 (if (and allow-r (not (shadowed-later? "row-gap" imp rest vars))) (ws/sp st1 "rgap" g) st1)))
+           (cons st2 ex)))
+        ((and has-calc (equal p "column-gap"))
+         (cons (if (or imp (fx= (ws/sg st "imp:cgap" 0) 0)) (ws/sp st "gap" (ws/imax 0 (css-calc-eval rv fs vw 16))) st) ex))
+        ((and has-calc (equal p "row-gap"))
+         (cons (if (or imp (fx= (ws/sg st "imp:rgap" 0) 0)) (ws/sp st "rgap" (ws/imax 0 (css-calc-eval rv fs vw 16))) st) ex))
+        ((and has-calc (equal p "padding"))
+         (let* ((pv (ws/imax 0 (css-calc-eval rv fs vw 16)))
+                (s1 (if (and (or imp (fx= (ws/sg st "imp:pt" 0) 0)) (not (shadowed-later? "padding-top" imp rest vars))) (ws/sp st "pt" pv) st))
+                (s2 (if (and (or imp (fx= (ws/sg st "imp:pr" 0) 0)) (not (shadowed-later? "padding-right" imp rest vars))) (ws/sp s1 "pr" pv) s1))
+                (s3 (if (and (or imp (fx= (ws/sg st "imp:pb" 0) 0)) (not (shadowed-later? "padding-bottom" imp rest vars))) (ws/sp s2 "pb" pv) s2))
+                (s4 (if (and (or imp (fx= (ws/sg st "imp:pl" 0) 0)) (not (shadowed-later? "padding-left" imp rest vars))) (ws/sp s3 "pl" pv) s3)))
+           (cons s4 ex)))
+        ((and has-fn (fx> (len rv) 0) (or (equal p "color") (equal p "background") (equal p "background-color") (equal p "border-color")))
+         (let ((ik (cond ((equal p "color") "imp:fg") ((equal p "border-color") "imp:bc") (t "imp:bg"))))
+           (cons (if (or imp (fx= (ws/sg st ik 0) 0)) (ws/apply-decls st (list (css/make-cssdecl p rv imp)) vw) st) ex)))
+        (t (cons st ex)))))
+
+  ;; True when `v` (lowercased, trimmed) is a syntactically valid plain CSS length or keyword (rejects `10banana`).
+  (def- valid-plain-len? ((v str) (allow-kw bool)) -> bool
+    (let ((n (len v)))
+      (cond
+        ((fx= n 0) nil)
+        ((equal v "0") t)
+        ((and allow-kw (or (equal v "auto") (equal v "none"))) t)
+        ((and (not allow-kw) (fx= (byte v 0) 45)) nil)
+        (t
+         (let* ((i0 (if (or (fx= (byte v 0) 45) (fx= (byte v 0) 43)) 1 0))
+                (p1 (parse-dec-int v i0 n 0.0))
+                (i1 (cdr p1))
+                (has-int (fx> i1 i0))
+                (p2 (if (and (fx< i1 n) (fx= (byte v i1) 46)) (parse-dec-frac v (fx+ i1 1) n 0.1 0.0) (cons 0.0 i1)))
+                (i2 (cdr p2))
+                (has-frac (and (fx< i1 n) (fx= (byte v i1) 46) (fx> i2 (fx+ i1 1)))))
+           (if (and (not has-int) (not has-frac))
+             nil
+             (let ((u (sub v i2 n)))
+               (if (fx= (len u) 0) (and (f64= (car p1) 0.0) (f64= (car p2) 0.0)) (valid-css-unit? u)))))))))
+
+  ;; True when `rv` is a syntactically valid `calc(...)` expression (exact grammar & full consumption via `calc-add`).
+  (def- valid-calc-expr? ((rv str)) -> bool
+    (let* ((s0 (ws/trim rv)) (n0 (len s0)) (lo (bytes-ascii-downcase s0)))
+      (if (or (fx< n0 7) (fx> n0 512) (not (equal (sub lo 0 5) "calc(")) (not (fx= (byte s0 (fx- n0 1)) 41)))
+        nil
+        (let* ((inner (sub s0 5 (fx- n0 1)))
+               (r (calc-add inner 0 (len inner) 16 100 16 0)))
+          (and (fx>= (cdr r) 0) (fx= (cskip inner (cdr r) (len inner)) (len inner)) (f64= (car r) (car r)))))))
+
+  ;; True when one resolved length/calc token `rv` is syntactically valid (`allow-kw` allows `auto`/`none`).
+  (def- valid-one-dim? ((rv str) (allow-kw bool)) -> bool
+    (cond
+      ((fx= (len rv) 0) nil)
+      ((and (fx>= (len rv) 5) (equal (sub rv 0 5) "calc(")) (valid-calc-expr? rv))
+      (t (valid-plain-len? rv allow-kw))))
+
+  ;; True when every side token in vector `sd[i, n)` is a valid non-keyword CSS length or calc().
+  (def- all-dims-valid? ((sd (vec str)) (i i64) (n i64) (vars (map str str))) -> bool
+    (if (fx>= i n)
+      t
+      (let* ((tok (bytes-ascii-downcase (ws/trim (at sd i))))
+             (rv (if (fx< (bytes-find-byte tok 0 40) 0) tok (bytes-ascii-downcase (ws/trim (css-var-resolve tok vars))))))
+        (if (valid-one-dim? rv nil) (all-dims-valid? sd (fx+ i 1) n vars) nil))))
+
+  ;; True when value `v` is a syntactically valid CSS dimension/shorthand/calc/var value.
+  (def- valid-dim-shadow? ((p str) (v0 str) (vars (map str str))) -> bool
+    (let* ((v (bytes-ascii-downcase (ws/trim v0))) (n (len v)))
+      (cond
+        ((fx= n 0) nil)
+        ((or (equal p "gap") (equal p "grid-gap") (equal p "padding"))
+         (let ((rv (if (fx< (bytes-find-byte v 0 40) 0) v (bytes-ascii-downcase (ws/trim (css-var-resolve v vars))))))
+           (cond
+             ((fx= (len rv) 0) nil)
+             ((and (fx>= (len rv) 5) (equal (sub rv 0 5) "calc(")) (valid-calc-expr? rv))
+             (t (let* ((tc (ws/count-ws-toks rv 0 (len rv) nil 0))
+                       (mx (if (equal p "padding") 4 2))
+                       (sd (css/css-box-sides rv))
+                       (sn (len sd)))
+                  (and (fx>= tc 1) (fx<= tc mx) (fx>= sn 1) (all-dims-valid? sd 0 sn vars)))))))
+        ((or (equal p "width") (equal p "max-width") (equal p "height") (equal p "min-height")
+             (equal p "top") (equal p "left") (equal p "right") (equal p "bottom")
+             (equal p "column-gap") (equal p "row-gap")
+             (equal p "padding-top") (equal p "padding-right") (equal p "padding-bottom") (equal p "padding-left"))
+         (let ((rv (if (fx< (bytes-find-byte v 0 40) 0) v (bytes-ascii-downcase (ws/trim (css-var-resolve v vars))))))
+           (valid-one-dim? rv (not (or (equal p "column-gap") (equal p "row-gap") (equal p "padding-top") (equal p "padding-right") (equal p "padding-bottom") (equal p "padding-left"))))))
+        (t t))))
+
+  ;; True when property `p2` shadows property `p` (exact match, or `gap`/`grid-gap` shadowing `column-gap`/`row-gap`).
+  (def- prop-shadows? ((p str) (p2 str)) -> bool
+    (or (equal p p2)
+        (and (or (equal p "column-gap") (equal p "row-gap"))
+             (or (equal p2 "gap") (equal p2 "grid-gap")))))
+
+  ;; True when any later valid declaration in `rest` shadows property `p` with equal or higher `!important` precedence.
+  (def- shadowed-later? ((p str) (imp bool) (rest (list css/CssDecl)) (vars (map str str))) -> bool
+    (if (null rest)
+      nil
+      (let ((d2 (car rest)))
+        (if (and (prop-shadows? p (css/cssdecl-prop d2))
+                 (or (css/cssdecl-important d2) (not imp))
+                 (valid-dim-shadow? (css/cssdecl-prop d2) (css/cssdecl-val d2) vars))
+          t
+          (shadowed-later? p imp (cdr rest) vars)))))
+
+  ;; First pass: collect all `--*` custom properties in cascade order (normal first, `!important` second)
+  ;; before evaluating any `var()` / `calc()` expressions.
+  (def- collect-v11-vars ((st ws/Sty) (ds (list css/CssDecl))) -> ws/Sty
+    (if (null ds)
+      st
+      (let* ((d (car ds)) (p (css/cssdecl-prop d)) (dv (css/cssdecl-val d)))
+        (if (and (fx>= (len p) 2) (fx= (byte p 0) 45) (fx= (byte p 1) 45))
+          (collect-v11-vars
+            (ws/make-sty (ws/sty-s st) (ws/sty-has-box st) (put (ws/sty-vars st) p (ws/trim dv))
+                         (ws/sty-href st) (ws/sty-click st) (ws/sty-anc st)
+                         (ws/sty-anc-cls st) (ws/sty-anc-tag st) (ws/sty-depth st)
+                         (ws/sty-fg st) (ws/sty-fs st) (ws/sty-lh st)
+                         (ws/sty-disp st) (ws/sty-align st) (ws/sty-flags st) (ws/sty-list-ty st) (ws/sty-op st))
+            (cdr ds))
+          (collect-v11-vars st (cdr ds))))))
+
+  ;; Second pass: apply V11 calc() lengths, z-index, grid templates, and fixed insets in cascade order,
+  ;; skipping any inline declaration shadowed by a later valid same-property declaration of equal/higher importance.
+  (def- apply-v11-decls ((st ws/Sty) (ex V11Extra) (ds (list css/CssDecl)) (vw i64)) -> (pair ws/Sty V11Extra)
+    (if (null ds)
+      (cons st ex)
+      (let* ((d (car ds)) (p (css/cssdecl-prop d)) (dv (css/cssdecl-val d)) (imp (css/cssdecl-important d)))
+        (cond
+          ((and (fx>= (len p) 2) (fx= (byte p 0) 45) (fx= (byte p 1) 45))
+           (apply-v11-decls st ex (cdr ds) vw))
+          ((shadowed-later? p imp (cdr ds) (ws/sty-vars st))
+           (apply-v11-decls st ex (cdr ds) vw))
+          (t
+           (let ((r1 (apply-v11-decl st ex p dv imp (cdr ds) vw)))
+             (apply-v11-decls (car r1) (cdr r1) (cdr ds) vw)))))))
+
+  ;; Extract and apply V11 extra declarations from inline `style="..."` on `nd` (fast-path O(1) when absent).
+  (def v11-apply-extra-style ((st ws/Sty) (nd lh/LegacyNode) (vw i64)) -> (pair ws/Sty V11Extra)
+    (let ((raw-st (get-or (lh/legacynode-attrs nd) "style" "")))
+      (if (fx= (len raw-st) 0)
+        (cons st (empty-v11extra))
+        (let* ((ds0 (car (css/css-parse-inline-decls raw-st)))
+               (sp (css/css-split-imp-rev ds0 nil nil))
+               (ds (if (null (cdr sp)) (reverse (car sp)) (append (reverse (car sp)) (reverse (cdr sp)))))
+               (st1 (collect-v11-vars st ds)))
+          (apply-v11-decls st1 (empty-v11extra) ds vw)))))
+
+  ;; --- Pure box-width, flex math, and DOM/script scanning helpers (extracted from web_engine.aln) ---
+
+  ;; Content width of a block from the available width: O(1) when no box properties are set.
+  (def content-w ((st ws/Sty) (avail i64)) -> i64
+    (if (not (ws/sty-has-box st))
+      (ws/imax 0 avail)
+      (let* ((ml (ws/sg st "ml" 0)) (mr (ws/sg st "mr" 0))
+             (availb (fx- avail (fx+ (if (fx= ml (ws/AUTO)) 0 ml) (if (fx= mr (ws/AUTO)) 0 mr))))
+             (padh (fx+ (ws/sg st "pl" 0) (fx+ (ws/sg st "pr" 0) (fx* 2 (ws/sg st "bw" 0)))))
+             (w (ws/sg st "w" -1)) (wp (ws/sg st "wp" 0))
+             (cw0 (cond ((fx>= w 0) w) ((fx> wp 0) (fx- (fx/ (fx* availb wp) 100) padh)) (t (fx- availb padh))))
+             (mx (ws/sg st "maxw" -1)) (mxp (ws/sg st "maxwp" 0))
+             (cw1 (if (fx>= mx 0) (ws/imin cw0 mx) cw0))
+             (cw2 (if (fx> mxp 0) (ws/imin cw1 (fx- (fx/ (fx* availb mxp) 100) padh)) cw1)))
+        (ws/imax 0 (ws/imin cw2 (fx- availb padh))))))
+
+  ;; True when any direct child is a complex block/table container.
+  (def has-complex-child? ((ns (list lh/LegacyNode))) -> bool
+    (if (null ns)
+      nil
+      (let ((tg (lh/legacynode-tag (car ns))))
+        (if (or (equal tg "table") (equal tg "ul") (equal tg "ol") (equal tg "pre") (equal tg "blockquote") (equal tg "div"))
+          t
+          (has-complex-child? (cdr ns))))))
+
+  ;; Filter out `<summary>` children of a `<details>` element.
+  (def non-summary-kids ((cs (list lh/LegacyNode)) (acc (list lh/LegacyNode))) -> (list lh/LegacyNode)
+    (if (null cs) (reverse acc)
+      (non-summary-kids (cdr cs) (if (equal (lh/legacynode-tag (car cs)) "summary") acc (cons (car cs) acc)))))
+
+  ;; Preferred flex widths plus their proportional share of free space.
+  (def flex-grow-go ((ps (list i64)) (gs (list i64)) (free i64) (sg0 i64) (acc (list i64))) -> (list i64)
+    (if (null ps) (reverse acc) (flex-grow-go (cdr ps) (cdr gs) free sg0 (cons (fx+ (car ps) (fx/ (fx* free (car gs)) sg0)) acc))))
+
+  ;; Flex widths scaled to fit room (at least 24 px each).
+  (def flex-shrink-go ((ps (list i64)) (room i64) (tot i64) (acc (list i64))) -> (list i64)
+    (if (null ps) (reverse acc) (flex-shrink-go (cdr ps) room tot (cons (ws/imax 24 (fx/ (fx* (car ps) room) tot)) acc))))
+
+  ;; Count longest prefix of items whose preferred widths fit in cw (at least one).
+  (def flex-fit-count ((prefs (list i64)) (cw i64) (gap i64) (k i64) (w i64)) -> i64
+    (if (or (null prefs) (and (fx> k 0) (fx> (fx+ w (fx+ gap (car prefs))) cw)))
+      k
+      (flex-fit-count (cdr prefs) cw gap (fx+ k 1) (fx+ w (fx+ (if (fx> k 0) gap 0) (car prefs))))))
+
+  ;; True when a flex row needs precomputed item heights (align-items center/end/stretch or any child align-self).
+  (def flex-needs-rowh? ((ai i64) (its (list (pair lh/LegacyNode ws/Sty)))) -> bool
+    (cond
+      ((or (fx= ai 1) (fx= ai 2) (fx= ai 3)) t)
+      ((null its) nil)
+      ((fx>= (ws/sg (cdr (car its)) "aself" 0) 2) t)
+      (t (flex-needs-rowh? ai (cdr its)))))
+
+  ;; Vertical offset for a flex item given container align-items (ai), item align-self (aself), row height, item height.
+  ;; aself: 0=auto, 1=flex-start, 2=center, 3=flex-end, 4=stretch; ai: 0=start, 1=center, 2=end, 3=stretch.
+  (def flex-item-yoff ((ai i64) (aself i64) (rowh i64) (ih i64)) -> i64
+    (if (fx<= rowh 0)
+      0
+      (let ((eff
+              (cond
+                ((fx> aself 0) aself)
+                ((fx= ai 1) 2)
+                ((fx= ai 2) 3)
+                ((fx= ai 3) 4)
+                (t 1))))
+        (cond
+          ((fx= eff 2) (ws/imax 0 (fx/ (fx- rowh ih) 2)))
+          ((fx= eff 3) (ws/imax 0 (fx- rowh ih)))
+          (t 0)))))
+
+  ;; Apply `align-self: stretch` (or container `align-items: stretch`) by setting min-height when height is auto.
+  (def flex-stretch-style ((st ws/Sty) (ai i64) (aself i64) (rowh i64)) -> ws/Sty
+    (let ((stretch? (or (fx= aself 4) (and (fx= aself 0) (fx= ai 3)))))
+      (if (and stretch? (fx> rowh 0) (fx< (ws/sg st "h" -1) 0))
+        (let ((inner-h (ws/imax 0 (fx- rowh (fx+ (ws/imax 0 (ws/sg st "mt" 0)) (ws/imax 0 (ws/sg st "mb" 0)))))))
+          (ws/sp st "minh" (ws/imax (ws/sg st "minh" 0) inner-h)))
+        st)))
+
+  ;; Raw (unfiltered) attribute of an html5 node, "" when absent.
+  (def raw-attr ((hdoc (? h5/HtmlDoc)) (nid i64) (name str)) -> str
+    (if (or (null hdoc) (fx< nid 0))
+      ""
+      (match (h5/html-attr hdoc nid name) ((res/Some v) v) (_ ""))))
+
+  ;; Script-visible attributes of an element.
+  (def js-attrs ((attrs (map str str)) (ks (list str)) (acc (map str str))) -> (map str str)
+    (if (null ks) acc (js-attrs attrs (cdr ks) (if (has attrs (car ks)) (put acc (car ks) (get attrs (car ks))) acc))))
+
+  ;; True when any script in ss might query elements by class/tag.
+  (def scripts-need-classes? ((ss (list str))) -> bool
+    (if (null ss)
+      nil
+      (let ((s (car ss)))
+        (if (or (fx>= (string-find s "querySelector" 0) 0) (fx>= (string-find s "getElementsBy" 0) 0))
+          t
+          (scripts-need-classes? (cdr ss))))))
+
+  ;; True when any script in ss might read or modify DOM textContent/innerText/innerHTML/nodeValue.
+  (def scripts-need-text? ((ss (list str))) -> bool
+    (if (null ss)
+      nil
+      (let ((s (car ss)))
+        (if (or (fx>= (string-find s "textContent" 0) 0) (fx>= (string-find s "innerText" 0) 0)
+                (fx>= (string-find s "innerHTML" 0) 0) (fx>= (string-find s "nodeValue" 0) 0))
+          t
+          (scripts-need-text? (cdr ss))))))
+
+  ;; True when blocked-sinks recorded any inline onclick attribute.
+  (def has-onclick-sink? ((bs (list str))) -> bool
+    (cond ((null bs) nil) ((equal (car bs) "blocked:attr:onclick") t) (t (has-onclick-sink? (cdr bs)))))
+
+  ;; True when persisted js-state has any entry other than "t:dark".
+  (def has-js-state? ((ks (list str))) -> bool
+    (cond ((null ks) nil) ((not (equal (car ks) "t:dark")) t) (t (has-js-state? (cdr ks)))))
+
+  ;; Fast ignored-tag counter for static pages with zero JS.
+  (def count-ignored ((ns (list lh/LegacyNode)) (acc i64)) -> i64
+    (if (null ns)
+      acc
+      (let* ((nd (car ns)) (tg (lh/legacynode-tag nd)))
+        (if (equal tg "#text")
+          (count-ignored (cdr ns) acc)
+          (let ((a1 (fx+ acc (if (ws/ignored-tag? tg) 1 0))))
+            (count-ignored (cdr ns) (if (ws/skip-tag? tg) a1 (count-ignored (lh/legacynode-children nd) a1))))))))
+
+  ;; True when any inline script in ss contains non-whitespace bytes.
+  (def has-nonempty-scripts? ((ss (list str))) -> bool
+    (cond ((null ss) nil) ((fx> (len (ws/trim (car ss))) 0) t) (t (has-nonempty-scripts? (cdr ss)))))
+
+  ;; Copy persisted UI toggle keys (`det:*`, `sel:*`, `chk:*`, `rad:*`) from src into dst.
+  (def merge-ui-keys ((dst (map str str)) (src (map str str)) (ks (list str))) -> (map str str)
+    (if (null ks)
+      dst
+      (let* ((k (car ks)) (p4 (if (fx> (len k) 4) (sub k 0 4) "")))
+        (merge-ui-keys (if (or (equal p4 "det:") (equal p4 "sel:") (equal p4 "chk:") (equal p4 "rad:"))
+                         (put dst k (get src k)) dst)
+                       src (cdr ks)))))
+
+  ;; True when click-key encodes a `<details>`, `<select>`, checkbox, or radio toggle (`det:`/`sel:`/`chk:`/`rad:`).
+  (def ui-toggle-key? ((k str)) -> bool
+    (and (fx> (len k) 5) (fx> (bytes-find-byte k 0 1) 4)
+         (let ((p4 (sub k 0 4)))
+           (or (equal p4 "det:") (equal p4 "sel:") (equal p4 "chk:") (equal p4 "rad:")))))
+
+  ;; Node with script overrides applied: replaced text content (`d:<key>`) and form value (`value` attribute).
+  (def override-node-raw ((ov (map str str)) (nd lh/LegacyNode) (key str)) -> lh/LegacyNode
+    (let* ((dk (cat "d:" key))
+           (vk (cat "a:" key (bytes-byte 1) "value"))
+           (nd1 (if (has ov dk)
+                  (lh/make-legacynode (lh/legacynode-tag nd) (lh/legacynode-attrs nd) ""
+                                      (list (lh/make-legacynode "#text" (map) (get ov dk) nil -1)) (lh/legacynode-dom-id nd))
+                  nd)))
+      (if (has ov vk)
+        (lh/make-legacynode (lh/legacynode-tag nd1) (put (lh/legacynode-attrs nd1) "value" (get ov vk)) ""
+                            (lh/legacynode-children nd1) (lh/legacynode-dom-id nd1))
+        nd1)))
+
+  ;; Keep td / th items of a row.
+  (def table-cells-go ((its (list (pair lh/LegacyNode ws/Sty))) (acc (list (pair lh/LegacyNode ws/Sty))))
+      -> (list (pair lh/LegacyNode ws/Sty))
+    (if (null its) (reverse acc)
+      (let ((tg (lh/legacynode-tag (car (car its)))))
+        (table-cells-go (cdr its) (if (or (equal tg "td") (equal tg "th")) (cons (car its) acc) acc)))))
+
+  ;; Extract `(colspan . rowspan)` pairs for one table row.
+  (def table-row-spans ((cells (list (pair lh/LegacyNode ws/Sty))) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null cells) (reverse acc)
+      (let ((nd (car (car cells))))
+        (table-row-spans (cdr cells) (cons (cons (table-cell-colspan nd) (table-cell-rowspan nd)) acc)))))
+
+  ;; First k (node . style) items.
+  (def take-node-sty ((xs (list (pair lh/LegacyNode ws/Sty))) (k i64) (acc (list (pair lh/LegacyNode ws/Sty))))
+      -> (list (pair lh/LegacyNode ws/Sty))
+    (if (or (fx<= k 0) (null xs)) (reverse acc) (take-node-sty (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; (node . style) items after the first k.
+  (def drop-node-sty ((xs (list (pair lh/LegacyNode ws/Sty))) (k i64)) -> (list (pair lh/LegacyNode ws/Sty))
+    (if (or (fx<= k 0) (null xs)) xs (drop-node-sty (cdr xs) (fx- k 1))))
+
+  ;; flex-grow factors of (node . style) items.
+  (def map-flex-grow ((its (list (pair lh/LegacyNode ws/Sty))) (acc (list i64))) -> (list i64)
+    (if (null its) (reverse acc) (map-flex-grow (cdr its) (cons (ws/sg (cdr (car its)) "grow" 0) acc))))
+
+  ;; Diff attribute maps for one DOM node key.
+  (def diff-attrs-map ((k str) (a0 (map str str)) (a1 (map str str)) (ks (list str)) (acc (map str str))) -> (map str str)
+    (if (null ks)
+      acc
+      (let ((ak (car ks)))
+        (diff-attrs-map k a0 a1 (cdr ks)
+                        (if (equal (get-or a0 ak "") (get a1 ak)) acc (put acc (cat "a:" k (bytes-byte 1) ak) (get a1 ak)))))))
+
+  ;; Merge overrides and clickable markers into a persisted JS snapshot map.
+  (def merge-state-map ((m (map str str)) (o (map str str)) (ks (list str)) (clk (list str))) -> (map str str)
+    (cond
+      ((not (null ks)) (merge-state-map (put m (car ks) (get o (car ks))) o (cdr ks) clk))
+      ((not (null clk)) (merge-state-map (put m (cat "c:" (car clk)) "1") o nil (cdr clk)))
+      (t m))))

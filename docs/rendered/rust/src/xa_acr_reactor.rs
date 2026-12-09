@@ -155,6 +155,10 @@ pub fn xa_acr_reactor_data_ir() -> Val {
                 quad_data(0),
                 label("acr_tcp_rbufs"),
                 quad_data(0),
+                label("acr_tcp_fd_pins"),
+                quad_data(0),
+                label("acr_tcp_fd_pins_raw"),
+                quad_data(0),
                 label("acr_udp_batch_cache"),
                 quad_data(0),
                 quad_data(0),
@@ -207,6 +211,8 @@ pub fn xa_acr_reactor_data_labels() -> Val {
         "acr_ctrl_fl_lock",
         "acr_ctrl_fl_head",
         "acr_tcp_rbufs",
+        "acr_tcp_fd_pins",
+        "acr_tcp_fd_pins_raw",
         "acr_udp_batch_cache",
         "acr_shutdown_pending",
         "acr_shutdown_armed",
@@ -372,6 +378,10 @@ pub fn xa_acr_reactor_x64_asm_ir() -> Val {
             mov_rr(10, 1),
             mov_ri(0, 307),
             syscall(),
+            ret(),
+            label("rt_acr_sys_membarrier"),
+            mov_ri(0, 324),
+            syscall(),
             ret()
         )
     )
@@ -446,18 +456,25 @@ pub fn xa_acr_reactor_a64_asm_ir() -> Val {
         vec![sym("lbl"), "rt_acr_sys_sendmmsg"],
         vec![sym("movz"), 8, 269, 0],
         vec![sym("svc"), 0],
+        vec![sym("ret")],
+        vec![sym("lbl"), "rt_acr_sys_membarrier"],
+        vec![sym("movz"), 8, 283, 0],
+        vec![sym("svc"), 0],
         vec![sym("ret")]
     ]
 }
 
 /// True for the raw syscall stubs Android app seccomp policy kills with SIGSYS (io_uring setup/enter/register on every
-/// release, epoll_pwait2 before Android 15); Android objects replace their bodies with an -ENOSYS return.
+/// release, epoll_pwait2 before Android 15, membarrier on older policies); Android objects return -ENOSYS instead.
 pub fn xa_acr_android_blocked_stub_p(lbl: Val) -> Val {
     (
         (lbl == "rt_acr_sys_io_uring_setup") ||
         (
             (lbl == "rt_acr_sys_io_uring_enter") ||
-            ((lbl == "rt_acr_sys_io_uring_register") || (lbl == "rt_acr_sys_epoll_pwait2"))
+            (
+                (lbl == "rt_acr_sys_io_uring_register") ||
+                ((lbl == "rt_acr_sys_epoll_pwait2") || (lbl == "rt_acr_sys_membarrier"))
+            )
         )
     )
 }
@@ -541,7 +558,8 @@ pub fn xa_acr_reactor_asm_roots(x64_p: Val) -> Val {
             vec!["rt_acr_sys_io_uring_register", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
             vec!["rt_acr_sys_epoll_pwait2", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
             vec!["rt_acr_sys_recvmmsg", vec!["i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
-            vec!["rt_acr_sys_sendmmsg", vec!["i64", "i64", "i64", "i64"], vec!["i64"]]
+            vec!["rt_acr_sys_sendmmsg", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
+            vec!["rt_acr_sys_membarrier", vec!["i64", "i64"], vec!["i64"]]
         ]
     )
 }
@@ -1284,6 +1302,15 @@ fn xa_acr_reactor_apple_sys_routines() -> Val {
             vec![sym("i64")],
             vec![sym("attrs"), sym("noguard")],
             vec![sym("ret"), -38]
+        ],
+        vec![
+            sym("routine"),
+            "rt_acr_sys_membarrier",
+            vec![vec![sym("cmd"), sym("i64")], vec![sym("fl"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("ret"), -38]
         ]
     ]
 }
@@ -1316,7 +1343,8 @@ pub fn xa_acr_reactor_apple_expected_sigs() -> Val {
         vec!["rt_acr_sys_io_uring_enter", vec!["i64", "i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
         vec!["rt_acr_sys_io_uring_register", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
         vec!["rt_acr_sys_recvmmsg", vec!["i64", "i64", "i64", "i64", "i64"], vec!["i64"]],
-        vec!["rt_acr_sys_sendmmsg", vec!["i64", "i64", "i64", "i64"], vec!["i64"]]
+        vec!["rt_acr_sys_sendmmsg", vec!["i64", "i64", "i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_sys_membarrier", vec!["i64", "i64"], vec!["i64"]]
     ]
 }
 
@@ -1417,6 +1445,7 @@ fn xa_acr_reactor_core_sigs() -> Val {
         vec!["rt_acr_uring_sqe", vec!["i64", "i64", "i64", "i64", "i64", "i64"], None],
         vec!["rt_acr_uring_find_locked", vec!["i64", "i64"], vec!["i64"]],
         vec!["rt_acr_uring_token_locked", vec!["i64", "i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_reactor_arm_rel_locked", vec!["i64", "i64", "i64"], vec!["i64"]],
         vec!["rt_acr_reactor_expire_locked", vec!["i64", "i64", "i64"], vec!["i64", "i64"]],
         vec!["rt_acr_reactor_dispatch_locked", vec!["i64", "i64", "i64", "i64"], vec!["i64", "i64"]],
         vec![
@@ -1505,8 +1534,10 @@ fn xa_acr_reactor_net_sigs() -> Val {
         vec!["rt_acr_tcp_fd_publish", vec!["i64"], vec!["val"]],
         vec!["rt_acr_tcp_fd_slot_locked", vec!["i64"], vec!["i64"]],
         vec!["rt_acr_tcp_fd_live_p", vec!["i64"], vec!["i64"]],
+        vec!["rt_acr_tcp_fd_unpin_cur", None, None],
         vec!["rt_acr_tcp_fd_get", vec!["i64"], vec!["i64"]],
         vec!["rt_acr_tcp_fd_take", vec!["i64"], vec!["i64"]],
+        vec!["rt_acr_tcp_fd_put_close", vec!["i64"], None],
         vec!["rt_acr_tcp_fd_put", vec!["i64"], None],
         vec!["rt_acr_net_wait_dl", vec!["i64", "i64"], vec!["i64", "i64"]],
         vec!["rt_acr_connect_wait", vec!["i64", "i64", "i64"], vec!["i64"]],
@@ -1520,10 +1551,12 @@ fn xa_acr_reactor_net_sigs() -> Val {
         vec!["rt_acr_tcp_connect", vec!["val", "val", "val"], vec!["val"]],
         vec!["rt_acr_tcp_read", vec!["val", "val", "val"], vec!["val"]],
         vec!["rt_acr_tcp_read_stk", vec!["val", "val", "val"], vec!["val"]],
+        vec!["rt_acr_tcp_read_pinned", vec!["i64", "i64", "i64", "i64"], vec!["val"]],
         vec!["rt_acr_tcp_read_core", vec!["val", "val", "val", "i64"], vec!["val"]],
         vec!["rt_acr_tcp_rbuf", None, vec!["i64"]],
         vec!["rt_acr_tcp_peer_format", vec!["val", "i64", "i64", "i64"], vec!["val"]],
         vec!["rt_acr_tcp_peer_addr", vec!["val"], vec!["val"]],
+        vec!["rt_acr_tcp_write_slow", vec!["i64", "val", "i64", "i64"], vec!["val"]],
         vec!["rt_acr_tcp_write", vec!["val", "val", "val"], vec!["val"]],
         vec!["rt_acr_tcp_owner_cas", vec!["val", "val", "val", "val"], vec!["val"]],
         vec!["rt_acr_tcp_sendfile", vec!["val", "val", "val"], vec!["val"]],

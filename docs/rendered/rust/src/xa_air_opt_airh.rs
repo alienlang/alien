@@ -360,6 +360,7 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_b_bytes_skip_json_ws") ||
         (rtn == "rt_b_bytes_find_byte_in") ||
         (rtn == "rt_b_bytes_find_non_ascii") ||
+        (rtn == "rt_b_bytes_find_html_special") ||
         (rtn == "rt_ffi_read_u8") ||
         (rtn == "rt_ffi_read_i64_fx") ||
         (rtn == "rt_ffi_read_i32") ||
@@ -430,7 +431,11 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_b_i32_vec_mask_range") ||
         (rtn == "rt_b_u8_vec_copy_str") ||
         (rtn == "rt_fbip_u8_vec_copy_str") ||
-        (rtn == "rt_b_f64_vec_mask_filter")) {
+        (rtn == "rt_b_f64_vec_mask_filter") ||
+        (rtn == "rt_b_u8_vec_copy_str_2d") ||
+        (rtn == "rt_fbip_u8_vec_copy_str_2d") ||
+        (rtn == "rt_b_u8_vec_blit_2d") ||
+        (rtn == "rt_fbip_u8_vec_blit_2d")) {
         vec!["kind", "u8-vec"]
     } else if ((rtn == "rt_b_make_map") ||
         (rtn == "rt_b_map_put") ||
@@ -4335,29 +4340,35 @@ pub fn xa_air_opt_h_known_clo_local(funcs: Val) -> Val {
     }
 }
 
-/// Specialize known scalar calls, local closures, IPA HOFs, inlining, and IPA return-value SROA. This is the x86-64 `-O2`
-/// M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls (dropping inlined frames from backtraces).
+/// Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
+/// This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
 pub fn xa_air_opt_h_inline_m4b_fns(funcs: Val, data_kinds: Val) -> Val {
-    xa_air_ipa_ret_sroa(
-        xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(
-            xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
+    xa_air_w13b_promote_mod(
+        xa_air_ipa_ret_sroa(
+            xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(
+                xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
+                data_kinds
+            ), data_kinds),
             data_kinds
-        ), data_kinds),
+        ),
         data_kinds
     )
 }
 
-/// Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, and IPA return-value SROA), sharing immutable data.
-/// Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an inlined callee never keeps a
-/// non-tail direct call, and every frame a runtime backtrace walks through such a call is still there.
+/// Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion),
+/// sharing immutable data. Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an
+/// inlined callee never keeps a non-tail direct call, and every frame a runtime backtrace walks through stays intact.
 pub fn xa_air_opt_h_inline_mod(hmod: Val) -> Val {
     if (!(pairp(hmod) && al_eq(head(hmod), sym("air-mod")))) {
         hmod
     } else {
         let funcs = xa_air_mod_funcs(hmod);
         let data_kinds = map_put(xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), HashMap::new()), sym("keep-frames"), true);
-        let nfuns = xa_air_ipa_ret_sroa(
-            xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds), data_kinds),
+        let nfuns = xa_air_w13b_promote_mod(
+            xa_air_ipa_ret_sroa(
+                xa_air_opt_h_inline_local_fns(xa_air_ipa_spec_hof(xa_air_sroa_clo_fns(funcs, data_kinds), data_kinds), data_kinds),
+                data_kinds
+            ),
             data_kinds
         );
         if al_eq(nfuns, funcs) {
@@ -4526,12 +4537,13 @@ pub fn xa_air_opt_h_term_folded_p(old: Val, new: Val, b: i64, nb: i64) -> Val {
     }
 }
 
-/// Applies the per-function AIR-H optimization pipeline across a module's function list.
-pub fn xa_air_opt_h_fns_loop(fns: Val, literals: Val, acc: Val) -> Val {
+/// Applies the per-function AIR-H optimization pipeline across a module's function list: the same SROA, box
+/// forwarding (with the H-to-L data kinds `dk`) and tag threading as native lowering (`xa-air-opt-h-fn-dk`).
+pub fn xa_air_opt_h_fns_loop(fns: Val, literals: Val, dk: Val, acc: Val) -> Val {
     if fns.is_none() {
         reverse(acc)
     } else {
-        xa_air_opt_h_fns_loop(tail(fns), literals, cons(xa_air_opt_h_fn_with_literals(xa_air_opt_sroa_fn(head(fns)), literals), acc))
+        xa_air_opt_h_fns_loop(tail(fns), literals, dk, cons(xa_air_opt_h_fn_dk_lit(head(fns), dk, literals), acc))
     }
 }
 
@@ -4545,7 +4557,7 @@ pub fn xa_air_opt_h_mod_opts(hmod: Val, no_inline_p: Val) -> Val {
         let kinds = xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), HashMap::new());
         let literals = kinds.get(sym("literal-vecs"));
         let hmod1 = (if al_truthy(&(no_inline_p)) { hmod } else { xa_air_opt_h_inline_mod(hmod) });
-        let fns1 = xa_air_opt_h_fns_loop(xa_air_mod_funcs(hmod1), literals, None);
+        let fns1 = xa_air_opt_h_fns_loop(xa_air_mod_funcs(hmod1), literals, xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod1), HashMap::new()), None);
         let hmod2 = if al_truthy(&(no_inline_p)) {
             hmod1
         } else {
@@ -4554,7 +4566,7 @@ pub fn xa_air_opt_h_mod_opts(hmod: Val, no_inline_p: Val) -> Val {
         let fns2 = if al_truthy(&(no_inline_p)) {
             fns1
         } else {
-            xa_air_opt_h_fns_loop(xa_air_mod_funcs(hmod2), literals, None)
+            xa_air_opt_h_fns_loop(xa_air_mod_funcs(hmod2), literals, xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod2), HashMap::new()), None)
         };
         let priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(hmod2), "privileged");
         let fns = xa_air_l_fix_effects_opts(fns2, priv_p);

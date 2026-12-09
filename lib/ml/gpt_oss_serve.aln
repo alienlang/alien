@@ -41,7 +41,7 @@
           mx-dequant-bf16! mx-rope-yarn! mx-qkv-rope-kv!
           mx-sink-attn-prefill! mx-sink-attn-decode!
           mx-moe-route! mx-moe-gate-up! mx-moe-down! mx-moe-combine!
-          mx-add-rmsnorm! mx-step-prep! mx-bf16-gemv!
+          mx-add-rmsnorm! mx-step-prep! mx-bf16-gemv! mx-slice-last!
           gptoss-make-synthetic-ckpt!)
 
   ;; ---------------------------------------------------------------------------
@@ -255,6 +255,11 @@
   (def mx-bf16-gemv! ((sess rt/RtSession) (x i64) (w i64) (bias i64) (out i64) (m i64) (n i64) (k i64))
     -> (pair sym any) (!io !net !try)
     (mx-x! sess (j (list "MXFP4_BF16_GEMV_BIAS" x w bias out m n k))))
+
+  ;; Copies the last token row per sequence from bf16[B*S, D] into bf16[B, D].
+  (def mx-slice-last! ((sess rt/RtSession) (src i64) (dst i64) (b i64) (s i64) (d i64))
+    -> (pair sym any) (!io !net !try)
+    (mx-x! sess (j (list "MXFP4_SLICE_LAST" src dst b s d))))
 
   ;; Upload/download i32 helpers (inline fast-ring readback for small token vectors).
   (def- fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
@@ -552,7 +557,7 @@
       (ok! "moe route" (mx-moe-route! sess (gptossengine-rlog e) (gptossengine-tke e) (gptossengine-tkw e)
                                       (gptossengine-tids e) (gptossengine-sids e) (gptossengine-wts e)
                                       (gptossengine-texp e) (gptossengine-tst e) (gptossengine-tcnt e)
-                                      (gptossengine-nt e) m ne tk 4))
+                                      (gptossengine-nt e) m ne tk (if (and (fx>= max-t 256) (fx= (fxand d 63) 0) (fx= (fxand ffn 63) 0)) 16 4)))
       ;; 8. Native MXFP4 Gate+Up + Bias + Clamped SwiGLU
       (ok! "moe gu" (mx-moe-gate-up! sess (gptossengine-xn e) (gptosslayer-gu-blocks ly)
                                      (gptosslayer-gu-scales ly) (gptosslayer-gu-bias ly)
@@ -603,7 +608,7 @@
            (half (fx/ hd 2)) (hq (gptossconfig-n-heads c)) (kvw (kv-width c))
            (qw (q-width c)) (qkvw (qkv-width c)) (ffn (gptossconfig-ffn c))
            (ne (gptossconfig-n-experts c)) (tk (gptossconfig-top-k c)) (v (gptossconfig-vocab c))
-           (pref-m (if (fx> b 256) b 256))
+           (pref-m (if (fx> b 512) b 512))
            (slide-cap (if (fx> (gptossconfig-window c) 0) (fx+ 256 (fx* 2 (gptossconfig-window c))) max-ctx))
            (nsp (decode-splits b))
            (kv-res (alloc-kv-layers! sess (gptossmodel-layers md) b kvw slide-cap max-ctx nil nil 0))
@@ -704,14 +709,15 @@
       (run-layers! sess e (gptossmodel-layers md) (gptossengine-kc e) (gptossengine-vc e) b tlen pos0 t)
       t))
 
+  ;; Prefills tokens [pos0, stop-pos) in chunk-t slices and returns the final chunk length.
   (def- prefill-loop! ((sess rt/RtSession) (e GptOssEngine) (prompts (list (list i64)))
-                       (pos0 i64) (stop-pos i64) (chunk-t i64)) -> bool (!io !fs !net !try)
+                       (pos0 i64) (stop-pos i64) (chunk-t i64) (last-t i64)) -> i64 (!io !fs !net !try)
     (if (fx>= pos0 stop-pos)
-      t
+      last-t
       (let* ((rem (fx- stop-pos pos0))
              (tlen (if (fx> rem chunk-t) chunk-t rem)))
         (prefill-chunk! sess e prompts pos0 tlen)
-        (prefill-loop! sess e prompts (fx+ pos0 tlen) stop-pos chunk-t))))
+        (prefill-loop! sess e prompts (fx+ pos0 tlen) stop-pos chunk-t tlen))))
 
   ;; Prefills B equal-length prompts, computes logits & argmax first token for each sequence,
   ;; and sets positions = S-1, seq_lens = S ready for immediate CUDA Graph decode.
@@ -726,18 +732,21 @@
                            nil)
                          (let* ((slen (length (car prompts)))
                                 (chunk-t (let ((ct (fx/ (gptossengine-prefill-m e) b)))
-                                           (if (fx< ct 1) 1 (if (fx> ct 256) 256 ct)))))
+                                           (if (fx< ct 1) 1 (if (fx> ct 512) 512 ct)))))
                            (if (or (fx< slen 1) (fx> slen (gptossengine-max-ctx e)))
                              (error "gpt_oss_serve: prompt length out of range")
                              nil)
-                           ;; Prefill 0 .. slen-2 in chunks, then final token slen-1 as T=1 so h is [B, D]
-                           (if (fx> slen 1)
-                             (prefill-loop! sess e prompts 0 (fx- slen 1) chunk-t)
-                             nil)
-                           (prefill-chunk! sess e prompts (fx- slen 1) 1)
-                           (ok! "final norm" (mx-add-rmsnorm! sess (gptossengine-h e) 0 (gptossmodel-final-norm md)
-                                                              (gptossengine-xn e) b (gptossconfig-dim c)
-                                                              (gptossconfig-eps c)))
+                           (let* ((last-t (prefill-loop! sess e prompts 0 slen chunk-t 1))
+                                  (h-last (if (fx> last-t 1)
+                                            (progn
+                                              (ok! "slice last" (mx-slice-last! sess (gptossengine-h e)
+                                                                                (gptossengine-oproj e) b last-t
+                                                                                (gptossconfig-dim c)))
+                                              (gptossengine-oproj e))
+                                            (gptossengine-h e))))
+                             (ok! "final norm" (mx-add-rmsnorm! sess h-last 0 (gptossmodel-final-norm md)
+                                                                (gptossengine-xn e) b (gptossconfig-dim c)
+                                                                (gptossconfig-eps c))))
                            (bf16-linear! sess (gptossengine-xn e) (gptossmodel-lm-head md) 0
                                          (gptossengine-logits e) b (gptossconfig-vocab c) (gptossconfig-dim c))
                            (ok! "argmax" (cs/cs-argmax! sess (gptossengine-logits e) (gptossengine-tok e)

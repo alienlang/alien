@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 93 fns, 0 structs | 16 effectful]
+% [Alien pure view (erlang) | 95 fns, 0 structs | 16 effectful]
 -module(alien_mod).
--export([xa_mod_own_trait_methods/2, xa_mod_spec_heads/3, xa_mod_trait_elem_name/1, xa_mod_kw_name_p/1, xa_list_tail_safe/2, xa_list_nth_safe/2, xa_mod_uses_bind_names/2, xa_mod_uses_bind_name/1, xa_mod_uses_bind_one/2, xa_mod_uses_pat_names/2, xa_mod_uses_push/3, xa_mod_uses_clauses/4, xa_mod_pat_vars/1, xa_mod_uses_loop/2, xa_mod_uses_let/4, xa_mod_uses_let_inits/4, xa_mod_uses_steps/3, xa_mod_uses_cond_clauses/3, xa_mod_def_body/1, xa_mod_eff_form_p/1, xa_mod_bang_name_p/1, xa_mod_uses_param_names/2, xa_mod_form_uses/2, xa_mod_uses_specs/3, xa_mod_uses_variant_specs/2, xa_mod_trait_uses/2, xa_mod_impl_uses/2, xa_mod_body_uses/2, xa_mod_scope_binds/6, xa_mod_import_binds/5, xa_mod_scope_binds_all/3, xa_mod_scope_bind_map/2, xa_mod_chk_scope_traits/3, xa_umac_chk_scope_traits/2, xa_mod_trait_forms/2, xa_mod_unit_privmap/3, xa_mod_priv_union/3, xa_mod_privmeta_src/2, xa_mod_priv_alist/3, xa_mod_has_privmeta_p/1, xa_mod_xao_privmeta/1, xa_mod_xao_privmeta_loop/4, xa_mod_priv_from_src/2, xa_mod_priv_put_alist/2, xa_mpp_split/2, xa_mpp_no_mods_p/1, xa_mpp_keep_defs/4, xa_mpp_hdrs/3, xa_mpp_drop_syms/3, xa_mpp_expand_body/1, xa_mpp_module/2, xa_mpp_modules/3, xa_mpp_imports/2, xa_mpp_drop/2, xa_mpp_source/2, xa_mod_priv_hit/2, xa_xif_pub_trait_metas/4, xa_expand_program_source/1, xa_expand_program_source_cacheable/1, xa_expand_program_source_mode/2, xa_mod_flat_drops_privacy_p/2, xa_mod_priv_owners/3, xa_mod_flat_decl_p/2, xa_mod_decl_owner_p/2, xa_mod_nocache_marker/0, xa_mod_priv_fail/3, xa_expand_program_pm/2, xa_expand_program_if/2, xa_umac_chk_trait_names/2, xa_compile_xao_a64_xme/3, xa_compile_xao7_a64_xme/3, xa_compile_xao_air_x64_xme/3, xa_compile_xao7_air_x64_xme/3, xa_xao_iface_with_xme/2, xa_xao_iface_xme/1, xa_xme_vec_aliases/1, xa_xme_vec_p/1, xa_xme_vec_elems/1, xa_xme_raw_elems/3, xa_xme_alias_find/3, xa_xme_alias_scan/4, xa_xme_alias_index/3, xa_xme_restore_aliases/2, xa_xme_restore_kids/2, xa_xme_restore_loop/5, xa_xao_expand_unit_xme/3, xa_esq_find/3, xa_esq_plen/2, xa_esq_key/1, xa_esq_vec_p/1, xa_esq_note/2, xa_esq_loop/2, xa_mod_chk_priv_uniq/5]).
+-export([xa_mod_own_trait_methods/2, xa_mod_spec_heads/3, xa_mod_trait_elem_name/1, xa_mod_kw_name_p/1, xa_list_tail_safe/2, xa_list_nth_safe/2, xa_mod_uses_bind_names/2, xa_mod_uses_bind_name/1, xa_mod_uses_bind_one/2, xa_mod_uses_pat_names/2, xa_mod_uses_push/3, xa_mod_uses_clauses/4, xa_mod_pat_vars/1, xa_mod_uses_loop/2, xa_mod_uses_let/4, xa_mod_uses_let_inits/4, xa_mod_uses_steps/3, xa_mod_uses_cond_clauses/3, xa_mod_def_body/1, xa_mod_eff_form_p/1, xa_mod_bang_name_p/1, xa_mod_uses_param_names/2, xa_mod_form_uses/2, xa_mod_uses_specs/3, xa_mod_uses_variant_specs/2, xa_mod_trait_uses/2, xa_mod_impl_uses/2, xa_mod_body_uses/2, xa_mod_scope_binds/6, xa_mod_import_binds/5, xa_mod_scope_binds_all/3, xa_mod_scope_bind_map/2, xa_mod_chk_scope_traits/3, xa_umac_chk_scope_traits/2, xa_mod_trait_forms/2, xa_mod_unit_privmap/3, xa_mod_priv_union/3, xa_mod_privmeta_src_ex/3, xa_mod_privmeta_src/2, xa_mod_priv_alist/3, xa_mod_has_privmeta_p/1, xa_mod_xao_xme_meta/1, xa_mod_xao_privmeta/1, xa_mod_xao_privmeta_loop/5, xa_mod_priv_from_src/2, xa_mod_priv_put_alist/2, xa_mpp_split/2, xa_mpp_no_mods_p/1, xa_mpp_keep_defs/4, xa_mpp_hdrs/3, xa_mpp_drop_syms/3, xa_mpp_expand_body/1, xa_mpp_module/2, xa_mpp_modules/3, xa_mpp_imports/2, xa_mpp_drop/2, xa_mpp_source/2, xa_mod_priv_hit/2, xa_xif_pub_trait_metas/4, xa_expand_program_source/1, xa_expand_program_source_cacheable/1, xa_expand_program_source_mode/2, xa_mod_flat_drops_privacy_p/2, xa_mod_priv_owners/3, xa_mod_flat_decl_p/2, xa_mod_decl_owner_p/2, xa_mod_nocache_marker/0, xa_mod_priv_fail/3, xa_expand_program_pm/2, xa_expand_program_if/2, xa_umac_chk_trait_names/2, xa_compile_xao_a64_xme/3, xa_compile_xao7_a64_xme/3, xa_compile_xao_air_x64_xme/3, xa_compile_xao7_air_x64_xme/3, xa_xao_iface_with_xme/2, xa_xao_iface_xme/1, xa_xme_vec_aliases/1, xa_xme_vec_p/1, xa_xme_vec_elems/1, xa_xme_raw_elems/3, xa_xme_alias_find/3, xa_xme_alias_scan/4, xa_xme_alias_index/3, xa_xme_restore_aliases/2, xa_xme_restore_kids/2, xa_xme_restore_loop/5, xa_xao_expand_unit_xme/3, xa_esq_find/3, xa_esq_plen/2, xa_esq_key/1, xa_esq_vec_p/1, xa_esq_note/2, xa_esq_loop/2, xa_mod_chk_priv_uniq/5]).
 
 %% Lowercase method names of the `(trait ...)` forms in a module body, as an AVL set.
 xa_mod_own_trait_methods(Body, Acc) ->
@@ -681,17 +681,26 @@ xa_mod_priv_union(Ks, Src, Dst) ->
             )
     end.
 
-%% Write privacy and optional vector aliases only in the authenticated XME payload, never ordinary source text.
-xa_mod_privmeta_src(Privmap, Aliases) ->
-    case ((Privmap =:= nil orelse Privmap =:= []) andalso (Aliases =:= nil orelse Aliases =:= [])) of
+%% Write privacy, optional vector aliases, and optional module interface metas in the authenticated XME payload.
+xa_mod_privmeta_src_ex(Privmap, Aliases, ModMetas) ->
+    case ((Privmap =:= nil orelse Privmap =:= []) andalso
+        (Aliases =:= nil orelse Aliases =:= []) andalso
+        (ModMetas =:= nil orelse ModMetas =:= [])) of
         true -> nil;
         false ->
             Pm = [quote, xa_mod_priv_alist(xa_avl_keys_stk([Privmap], nil), Privmap, nil)],
-            case (Aliases =:= nil orelse Aliases =:= []) of
-                true -> ['__xa_mod_priv_meta', Pm];
-                false -> ['__xa_mod_priv_meta', Pm, [quote, Aliases]]
+            case (not (ModMetas =:= nil orelse ModMetas =:= [])) of
+                true -> ['__xa_mod_priv_meta', Pm, [quote, Aliases], [quote, xa_xao_mod_metas_to_entries(ModMetas, nil)]];
+                false -> case (Aliases =:= nil orelse Aliases =:= []) of
+                    true -> ['__xa_mod_priv_meta', Pm];
+                    false -> ['__xa_mod_priv_meta', Pm, [quote, Aliases]]
+                end
             end
     end.
+
+%% Write privacy and optional vector aliases only in the authenticated XME payload, never ordinary source text.
+xa_mod_privmeta_src(Privmap, Aliases) ->
+    xa_mod_privmeta_src_ex(Privmap, Aliases, nil).
 
 %% `((name . owner) ...)` of a privacy map, in canonical key order.
 xa_mod_priv_alist(Ks, Privmap, Acc) ->
@@ -715,22 +724,32 @@ xa_mod_has_privmeta_p(Forms) ->
         end
     end.
 
-%% Decode the authenticated XME records, returning `(forms . privmap)` with shared vector identity restored.
-xa_mod_xao_privmeta(Forms) ->
+%% Decode authenticated XME records into `(list forms privmap mod-metas)` with shared vector identity restored.
+xa_mod_xao_xme_meta(Forms) ->
     case al_null(xa_mod_has_privmeta_p(Forms)) of
-        true -> [Forms];
-        false -> xa_mod_xao_privmeta_loop(Forms, nil, nil, nil)
+        true -> [Forms, nil, nil];
+        false -> xa_mod_xao_privmeta_loop(Forms, nil, nil, nil, nil)
     end.
 
+%% Decode the authenticated XME records, returning `(forms . privmap)` with shared vector identity restored.
+xa_mod_xao_privmeta(Forms) ->
+    R = xa_mod_xao_xme_meta(Forms),
+    al_cons(al_nth(0, R), al_nth(1, R)).
+
 %% Separate metadata from code before restoring aliases; ordinary compiler entry points reject the record.
-xa_mod_xao_privmeta_loop(Forms, Pm, Aliases, Acc) ->
+xa_mod_xao_privmeta_loop(Forms, Pm, Aliases, Mods, Acc) ->
     case al_null((is_list(Forms) andalso Forms =/= [])) of
-        true -> al_cons(xa_xme_restore_aliases(lists:reverse(Acc), Aliases), Pm);
+        true -> [xa_xme_restore_aliases(lists:reverse(Acc), Aliases), Pm, Mods];
         false ->
             F = al_car(Forms),
             case (xa_mpm_head(F) =:= "__xa_mod_priv_meta") of
                 true ->
                     A = xa_list_nth_safe(F, 2),
+                    M = xa_list_nth_safe(F, 3),
+                    Nmods = case ((is_list(M) andalso M =/= []) andalso (al_car(M) =:= quote)) of
+                        true -> xa_append_fast(Mods, xa_xao_read_pre_mods(xa_list_nth_safe(M, 1), nil));
+                        false -> Mods
+                    end,
                     xa_mod_xao_privmeta_loop(
                         al_cdr(Forms),
                         xa_mod_priv_from_src(xa_list_nth_safe(F, 1), Pm),
@@ -738,9 +757,10 @@ xa_mod_xao_privmeta_loop(Forms, Pm, Aliases, Acc) ->
                             true -> xa_list_nth_safe(A, 1);
                             false -> Aliases
                         end,
+                        Nmods,
                         Acc
                     );
-                false -> xa_mod_xao_privmeta_loop(al_cdr(Forms), Pm, Aliases, al_cons(F, Acc))
+                false -> xa_mod_xao_privmeta_loop(al_cdr(Forms), Pm, Aliases, Mods, al_cons(F, Acc))
             end
     end.
 
@@ -1439,7 +1459,7 @@ xa_xao_expand_unit_xme(UnitForms, PreludeItems, UnitIdxStr) ->
     Res = xa_xao_expand_unit_core(UnitForms, PreludeItems, UnitIdxStr),
     Forms = xa_norm_vec_lits(al_nth(0, Res)),
     Hdr = (";; xao-xme-meta: " ++ (xa_std_format_sexp([al_nth(1, Res), al_nth(2, Res)]) ++ "\n")),
-    Meta = xa_mod_privmeta_src(al_nth(3, Res), xa_xme_vec_aliases(Forms)),
+    Meta = xa_mod_privmeta_src_ex(al_nth(3, Res), xa_xme_vec_aliases(Forms), al_nth(4, Res)),
     Out = case (Meta =:= nil orelse Meta =:= []) of
         true -> Forms;
         false -> xa_append_fast(Forms, [Meta])

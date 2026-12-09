@@ -25,18 +25,36 @@ The C glue ([`kernel.c`](kernel.c), [`kdomain.c`](kdomain.c), [`kdev.c`](kdev.c)
 
 `SYSCALL` with `RAX` = number and arguments in `RDI RSI RDX R10 R8`. Capability arguments are CapTable slots (`CAP_*` in [`unified_abi.h`](unified_abi.h)).
 
-| # | Call | Arguments |
-|---|---|---|
-| 0-2 | `mem_alloc_pages`, `mem_unmap`, `dma_alloc_pinned` | `(va, n)`, `(va, n)`, `(dma_cap, va)` |
-| 3-5 | `cap_derive`, `cap_revoke`, `cap_inspect` | `(src, dst, mask)`, `(slot)`, `(slot)` |
-| 6-8 | `ipc_send_move`, `ipc_recv`, `ipc_wait` | `(dst_cap, msg, page_va)`, `(self_cap)` |
-| 9-10 | `domain_spawn`, `domain_kill` | `(spawn_cap, image, mask)`, `(dom_cap)` |
-| 11-12 | `irq_register`, `irq_ack` | `(irq_cap)` |
-| 13-14 | `clock_ns`, `yield` | `()` |
-| 15-16 | `console_write`, `exit` | `(cap, va, len)`, `(code)` |
-| 17 | `irq_wait` | `(irq_cap)` |
-| 18 | `domain_spawn_elf` | `(spawn_cap, sector, len, mask)` |
-| 19 | `blk_io` | `(dev_cap, op, arg, va)` |
+- **0-2:**
+  - **Call:** `mem_alloc_pages`, `mem_unmap`, `dma_alloc_pinned`
+  - **Arguments:** `(va, n)`, `(va, n)`, `(dma_cap, va)`
+- **3-5:**
+  - **Call:** `cap_derive`, `cap_revoke`, `cap_inspect`
+  - **Arguments:** `(src, dst, mask)`, `(slot)`, `(slot)`
+- **6-8:**
+  - **Call:** `ipc_send_move`, `ipc_recv`, `ipc_wait`
+  - **Arguments:** `(dst_cap, msg, page_va)`, `(self_cap)`
+- **9-10:**
+  - **Call:** `domain_spawn`, `domain_kill`
+  - **Arguments:** `(spawn_cap, image, mask)`, `(dom_cap)`
+- **11-12:**
+  - **Call:** `irq_register`, `irq_ack`
+  - **Arguments:** `(irq_cap)`
+- **13-14:**
+  - **Call:** `clock_ns`, `yield`
+  - **Arguments:** `()`
+- **15-16:**
+  - **Call:** `console_write`, `exit`
+  - **Arguments:** `(cap, va, len)`, `(code)`
+- **17:**
+  - **Call:** `irq_wait`
+  - **Arguments:** `(irq_cap)`
+- **18:**
+  - **Call:** `domain_spawn_elf`
+  - **Arguments:** `(spawn_cap, sector, len, mask)`
+- **19:**
+  - **Call:** `blk_io`
+  - **Arguments:** `(dev_cap, op, arg, va)`
 
 Errors are negative (`AOS_EPERM`, `AOS_EAGAIN`, `AOS_ENOEXEC`, `AOS_ERR_MOVED`, ...). A moved IPC page leaves a tombstone: a second send returns `ERR_MOVED` and a sender access faults and is reported as `moved=1`. `mem_unmap` of a `U_MOVE` slot whose message is still queued returns `AOS_EBUSY`, and a send that finds no free slot returns `AOS_ENOMEM` or `AOS_EBUSY` without touching the sender's page.
 

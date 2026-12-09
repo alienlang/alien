@@ -44,13 +44,51 @@
 Replace the 2-way ISA string with an explicit 8-slot target descriptor vector `xa-tgt` (frozen in Wave 0):
 `#(name isa os obj-fmt sym-pfx macho-plat caps-deny impl-chain)`
 
-| Canonical `--target` | Accepted Aliases | `isa` | `os` | `obj-fmt` | `sym-pfx` | `macho-plat` | Compile-Time Denied Features | `impl-chain` |
-|---|---|---|---|---|---|---:|---|---|
-| `x86-64-linux` *(default)* | `x86_64-linux` | `"x86-64"` | `"linux"` | `"elf64"` | `""` | `0` | none | `("x86-64-linux" "linux" "x86-64" "portable")` |
-| `aarch64-linux` | `arm64-linux` | `"aarch64"` | `"linux"` | `"elf64"` | `""` | `0` | none | `("aarch64-linux" "linux" "aarch64" "portable")` |
-| `aarch64-apple-darwin` | `aarch64-darwin`, `arm64-apple-darwin`, `arm64-macos` | `"aarch64"` | `"darwin"` | `"macho64"` | `"_"` | `1` (`PLATFORM_MACOS`) | `--out-elf`, `--safe-jit` (`--acr` builds a Mach-O `--out-obj` with the kqueue reactor) | `("aarch64-apple-darwin" "darwin" "apple" "aarch64" "portable")` |
-| `aarch64-apple-ios` | `arm64-ios` | `"aarch64"` | `"ios"` | `"macho64"` | `"_"` | `2` (`PLATFORM_IOS`) | `--out-elf`, `!jit`, `!exec`, non-`--lib` | `("aarch64-apple-ios" "ios" "apple" "aarch64" "portable")` |
-| `aarch64-apple-ios-sim` | `arm64-ios-sim` | `"aarch64"` | `"ios-sim"` | `"macho64"` | `"_"` | `7` (`PLATFORM_IOSSIMULATOR`) | `--out-elf`, `!jit`, `!exec`, non-`--lib` | `("aarch64-apple-ios-sim" "ios-sim" "ios" "apple" "aarch64" "portable")` |
+- **`x86-64-linux` *(default)*:**
+  - **Accepted Aliases:** `x86_64-linux`
+  - **`isa`:** `"x86-64"`
+  - **`os`:** `"linux"`
+  - **`obj-fmt`:** `"elf64"`
+  - **`sym-pfx`:** `""`
+  - **`macho-plat`:** `0`
+  - **Compile-Time Denied Features:** none
+  - **`impl-chain`:** `("x86-64-linux" "linux" "x86-64" "portable")`
+- **`aarch64-linux`:**
+  - **Accepted Aliases:** `arm64-linux`
+  - **`isa`:** `"aarch64"`
+  - **`os`:** `"linux"`
+  - **`obj-fmt`:** `"elf64"`
+  - **`sym-pfx`:** `""`
+  - **`macho-plat`:** `0`
+  - **Compile-Time Denied Features:** none
+  - **`impl-chain`:** `("aarch64-linux" "linux" "aarch64" "portable")`
+- **`aarch64-apple-darwin`:**
+  - **Accepted Aliases:** `aarch64-darwin`, `arm64-apple-darwin`, `arm64-macos`
+  - **`isa`:** `"aarch64"`
+  - **`os`:** `"darwin"`
+  - **`obj-fmt`:** `"macho64"`
+  - **`sym-pfx`:** `"_"`
+  - **`macho-plat`:** `1` (`PLATFORM_MACOS`)
+  - **Compile-Time Denied Features:** `--out-elf`, `--safe-jit` (`--acr` builds a Mach-O `--out-obj` with the kqueue reactor)
+  - **`impl-chain`:** `("aarch64-apple-darwin" "darwin" "apple" "aarch64" "portable")`
+- **`aarch64-apple-ios`:**
+  - **Accepted Aliases:** `arm64-ios`
+  - **`isa`:** `"aarch64"`
+  - **`os`:** `"ios"`
+  - **`obj-fmt`:** `"macho64"`
+  - **`sym-pfx`:** `"_"`
+  - **`macho-plat`:** `2` (`PLATFORM_IOS`)
+  - **Compile-Time Denied Features:** `--out-elf`, `!jit`, `!exec`, non-`--lib`
+  - **`impl-chain`:** `("aarch64-apple-ios" "ios" "apple" "aarch64" "portable")`
+- **`aarch64-apple-ios-sim`:**
+  - **Accepted Aliases:** `arm64-ios-sim`
+  - **`isa`:** `"aarch64"`
+  - **`os`:** `"ios-sim"`
+  - **`obj-fmt`:** `"macho64"`
+  - **`sym-pfx`:** `"_"`
+  - **`macho-plat`:** `7` (`PLATFORM_IOSSIMULATOR`)
+  - **Compile-Time Denied Features:** `--out-elf`, `!jit`, `!exec`, non-`--lib`
+  - **`impl-chain`:** `("aarch64-apple-ios-sim" "ios-sim" "ios" "apple" "aarch64" "portable")`
 
 **Additional compile-time fail-closed gates:**
 - `x86-64-linux` / `aarch64-linux` with `--out-elf` (static zero-libc): rejects `(extern-c ...)`, `!ffi`, and `--lib` (diagnostic instructs `--out-obj <path.o>`).
@@ -75,7 +113,7 @@ Added to `tools/xa_cli.aln`, `src/xa_comp_mod.aln`, and `src/xa_air_rt_w1_sys.al
 - `--link-exe <path>` / `--link-shared <path>` / `--link-staticlib <path>` *(optional convenience in `alien` CLI only)*, with repeatable `--link-lib <name>` (`-l<name>`) and `--link-dir <dir>` (`-L<dir>`): emits a temp `.o` via `--out-obj` and runs host `cc` / `ar`. On Linux, `--link-exe` and `--link-shared` automatically pass `-pthread`. Fails cleanly if `cc`/`ar` is absent. Never invoked by `alien-compiler`.
 
 **Linux host linking contract for `--out-obj --lib` artifacts:**
-A Linux `.o` or `.a` compiled in `--lib` mode references standard POSIX libc/pthread symbols (`pthread_key_create`, `pthread_key_delete`, `pthread_getspecific`, `pthread_setspecific`, `pthread_create`, `pthread_self`, `pthread_getattr_np`, `pthread_attr_getstack`, `pthread_attr_destroy`, `getauxval`). Host link commands on Linux must link with `-pthread` (and `libc`). On macOS/iOS, all required symbols live in `libSystem` (`-lSystem`, linked automatically by `clang`/`ld64`).
+A Linux `.o` or `.a` compiled in `--lib` mode references standard POSIX libc/pthread symbols (`pthread_key_create`, `pthread_key_delete`, `pthread_getspecific`, `pthread_setspecific`, `pthread_create`, `pthread_self`, `pthread_getattr_np`, `pthread_attr_getstack`, `pthread_attr_destroy`, `getauxval`, `clock_gettime`). Host link commands on Linux must link with `-pthread` (and `libc`). On macOS/iOS, all required symbols live in `libSystem` (`-lSystem`, linked automatically by `clang`/`ld64`).
 
 ---
 
@@ -117,18 +155,56 @@ Add capability `"ffi"` as **bit 9 (`512`)**. Every independent parser, decoder, 
 **61-bit Alien `i64` vs. Full 64-bit `int` Distinction:**
 Alien's source `i64` type enforces a **61-bit signed fixnum** guard (`[-2^60, 2^60 - 1]`), whereas Alien's `int` type admits arbitrary integers (61-bit fixnum fast path + BigInt promotion). The FFI boundary maps them explicitly with zero silent truncation and zero guard mismatch:
 
-| FFI Boundary Type | C99 Type (`--emit-header`) | Permitted Alien Target Type(s) | Allowed Positions | Marshaling Contract |
-|---|---|---|---|---|
-| `i64` | `int64_t` | `int` *(full 64-bit)* or `i64` *(61-bit checked)* | param, return | `int`: exact 64-bit via `rt_i64_to_val` (fixnum if in `[-2^60, 2^60-1]`, else 2-limb BigInt) / `rt_val_to_raw_i64` (traps if outside `[-2^63, 2^63-1]`). `i64`: fast-path 61-bit shift; inbound C values outside `[-2^60, 2^60-1]` trap cleanly into FFI catch frame. |
-| `u64` | `uint64_t` | `int` | param, return | Exact unsigned 64-bit via `rt_u64_to_val` / `rt_val_to_raw_u64` (traps if `< 0` or `>= 2^64`). |
-| `i32` | `int32_t` | `i64` or `int` | param, return | Inbound sign-extended to fixnum; outbound checked in `[-2^31, 2^31-1]` (traps on overflow). |
-| `u32` | `uint32_t` | `i64` or `int` | param, return | Inbound zero-extended to fixnum; outbound checked in `[0, 2^32-1]` (traps on overflow). |
-| `f64` | `double` | `f64` | param, return | Direct IEEE-754 double (`xmm0..7` / `d0..7`) <-> boxed/unboxed Alien `f64`. |
-| `f32` | `float` | `f64` | param, return | Widened `f32 -> f64` (`cvtss2sd`/`fcvt`) on entry; narrowed `f64 -> f32` on exit. |
-| `bool` | `bool` | `bool` | param, return | `0` <-> `nil`, non-zero <-> `t` (C ABI `uint8_t` 0/1 on return). |
-| `c-ptr` | `void *` | `int` *(opaque 64-bit address)* | param, return | Bit-preserving 64-bit unsigned address via `rt_u64_to_val` / `rt_val_to_raw_u64` (preserves ARM64 TBI/PAC top bits; never traced by GC). |
-| `c-str` | `const char *` | `str` | **param ONLY** (both `export-c` and `extern-c`; **disallowed as return** in v1) | **`export-c` param**: `NULL` traps cleanly into FFI catch frame (`alien_last_error`); non-null scanned via bounded `strnlen(p, 16 MiB)` (traps if no NUL within 16 MiB) and copied into immutable Alien `str`. **`extern-c` param**: Alien `str` checked for zero interior NUL bytes (traps if NUL found), copied to a NUL-terminated buffer (`<= 1 KiB` on stack, `> 1 KiB` via `rt_pal_mmap_anon` registered on `TC[70064]`), freed immediately on return or trap. |
-| `void` | `void` | any | **return ONLY** | Discards Alien return value. |
+- **`i64`:**
+  - **C99 Type (`--emit-header`):** `int64_t`
+  - **Permitted Alien Target Type(s):** `int` *(full 64-bit)* or `i64` *(61-bit checked)*
+  - **Allowed Positions:** param, return
+  - **Marshaling Contract:** `int`: exact 64-bit via `rt_i64_to_val` (fixnum if in `[-2^60, 2^60-1]`, else 2-limb BigInt) / `rt_val_to_raw_i64` (traps if outside `[-2^63, 2^63-1]`). `i64`: fast-path 61-bit shift; inbound C values outside `[-2^60, 2^60-1]` trap cleanly into FFI catch frame.
+- **`u64`:**
+  - **C99 Type (`--emit-header`):** `uint64_t`
+  - **Permitted Alien Target Type(s):** `int`
+  - **Allowed Positions:** param, return
+  - **Marshaling Contract:** Exact unsigned 64-bit via `rt_u64_to_val` / `rt_val_to_raw_u64` (traps if `< 0` or `>= 2^64`).
+- **`i32`:**
+  - **C99 Type (`--emit-header`):** `int32_t`
+  - **Permitted Alien Target Type(s):** `i64` or `int`
+  - **Allowed Positions:** param, return
+  - **Marshaling Contract:** Inbound sign-extended to fixnum; outbound checked in `[-2^31, 2^31-1]` (traps on overflow).
+- **`u32`:**
+  - **C99 Type (`--emit-header`):** `uint32_t`
+  - **Permitted Alien Target Type(s):** `i64` or `int`
+  - **Allowed Positions:** param, return
+  - **Marshaling Contract:** Inbound zero-extended to fixnum; outbound checked in `[0, 2^32-1]` (traps on overflow).
+- **`f64`:**
+  - **C99 Type (`--emit-header`):** `double`
+  - **Permitted Alien Target Type(s):** `f64`
+  - **Allowed Positions:** param, return
+  - **Marshaling Contract:** Direct IEEE-754 double (`xmm0..7` / `d0..7`) <-> boxed/unboxed Alien `f64`.
+- **`f32`:**
+  - **C99 Type (`--emit-header`):** `float`
+  - **Permitted Alien Target Type(s):** `f64`
+  - **Allowed Positions:** param, return
+  - **Marshaling Contract:** Widened `f32 -> f64` (`cvtss2sd`/`fcvt`) on entry; narrowed `f64 -> f32` on exit.
+- **`bool`:**
+  - **C99 Type (`--emit-header`):** `bool`
+  - **Permitted Alien Target Type(s):** `bool`
+  - **Allowed Positions:** param, return
+  - **Marshaling Contract:** `0` <-> `nil`, non-zero <-> `t` (C ABI `uint8_t` 0/1 on return).
+- **`c-ptr`:**
+  - **C99 Type (`--emit-header`):** `void *`
+  - **Permitted Alien Target Type(s):** `int` *(opaque 64-bit address)*
+  - **Allowed Positions:** param, return
+  - **Marshaling Contract:** Bit-preserving 64-bit unsigned address via `rt_u64_to_val` / `rt_val_to_raw_u64` (preserves ARM64 TBI/PAC top bits; never traced by GC).
+- **`c-str`:**
+  - **C99 Type (`--emit-header`):** `const char *`
+  - **Permitted Alien Target Type(s):** `str`
+  - **Allowed Positions:** **param ONLY** (both `export-c` and `extern-c`; **disallowed as return** in v1)
+  - **Marshaling Contract:** **`export-c` param**: `NULL` traps cleanly into FFI catch frame (`alien_last_error`); non-null scanned via bounded `strnlen(p, 16 MiB)` (traps if no NUL within 16 MiB) and copied into immutable Alien `str`. **`extern-c` param**: Alien `str` checked for zero interior NUL bytes (traps if NUL found), copied to a NUL-terminated buffer (`<= 1 KiB` on stack, `> 1 KiB` via `rt_pal_mmap_anon` registered on `TC[70064]`), freed immediately on return or trap.
+- **`void`:**
+  - **C99 Type (`--emit-header`):** `void`
+  - **Permitted Alien Target Type(s):** any
+  - **Allowed Positions:** **return ONLY**
+  - **Marshaling Contract:** Discards Alien return value.
 
 **Foreign Memory Builtins (all require `!ffi` unless noted):**
 - `(ffi-null-ptr)` (`-> int`, pure): returns `0`.
@@ -191,18 +267,56 @@ Every `rt_pal_*` routine returns `>= 0` on success and a **canonical negative er
 
 **Verified Per-Target `open` Flag Translation Table:**
 
-| Canonical PAL Flag | Bit | `x86-64-linux` | `aarch64-linux` | `aarch64-apple-*` (Darwin/iOS) |
-|---|---:|---:|---:|---:|
-| `PAL_O_RDONLY` | `0` | `0x0` | `0x0` | `0x0` |
-| `PAL_O_WRONLY` | `1` | `0x1` | `0x1` | `0x1` |
-| `PAL_O_RDWR` | `2` | `0x2` | `0x2` | `0x2` |
-| `PAL_O_CREAT` | `4` | `0x40` | `0x40` | `0x200` |
-| `PAL_O_TRUNC` | `8` | `0x200` | `0x200` | `0x400` |
-| `PAL_O_APPEND` | `16` | `0x400` | `0x400` | `0x8` |
-| `PAL_O_NONBLOCK` | `32` | `0x800` | `0x800` | `0x4` |
-| `PAL_O_CLOEXEC` | `64` | `0x80000` | `0x80000` | `0x1000000` |
-| `PAL_O_NOFOLLOW` | `128` | `0x20000` | `0x8000` *(Linux arm64 uapi)* | `0x100` |
-| `PAL_O_DIRECTORY` | `256` | `0x10000` | `0x4000` *(Linux arm64 uapi)* | `0x100000` |
+- **`PAL_O_RDONLY`:**
+  - **Bit:** `0`
+  - **`x86-64-linux`:** `0x0`
+  - **`aarch64-linux`:** `0x0`
+  - **`aarch64-apple-*` (Darwin/iOS):** `0x0`
+- **`PAL_O_WRONLY`:**
+  - **Bit:** `1`
+  - **`x86-64-linux`:** `0x1`
+  - **`aarch64-linux`:** `0x1`
+  - **`aarch64-apple-*` (Darwin/iOS):** `0x1`
+- **`PAL_O_RDWR`:**
+  - **Bit:** `2`
+  - **`x86-64-linux`:** `0x2`
+  - **`aarch64-linux`:** `0x2`
+  - **`aarch64-apple-*` (Darwin/iOS):** `0x2`
+- **`PAL_O_CREAT`:**
+  - **Bit:** `4`
+  - **`x86-64-linux`:** `0x40`
+  - **`aarch64-linux`:** `0x40`
+  - **`aarch64-apple-*` (Darwin/iOS):** `0x200`
+- **`PAL_O_TRUNC`:**
+  - **Bit:** `8`
+  - **`x86-64-linux`:** `0x200`
+  - **`aarch64-linux`:** `0x200`
+  - **`aarch64-apple-*` (Darwin/iOS):** `0x400`
+- **`PAL_O_APPEND`:**
+  - **Bit:** `16`
+  - **`x86-64-linux`:** `0x400`
+  - **`aarch64-linux`:** `0x400`
+  - **`aarch64-apple-*` (Darwin/iOS):** `0x8`
+- **`PAL_O_NONBLOCK`:**
+  - **Bit:** `32`
+  - **`x86-64-linux`:** `0x800`
+  - **`aarch64-linux`:** `0x800`
+  - **`aarch64-apple-*` (Darwin/iOS):** `0x4`
+- **`PAL_O_CLOEXEC`:**
+  - **Bit:** `64`
+  - **`x86-64-linux`:** `0x80000`
+  - **`aarch64-linux`:** `0x80000`
+  - **`aarch64-apple-*` (Darwin/iOS):** `0x1000000`
+- **`PAL_O_NOFOLLOW`:**
+  - **Bit:** `128`
+  - **`x86-64-linux`:** `0x20000`
+  - **`aarch64-linux`:** `0x8000` *(Linux arm64 uapi)*
+  - **`aarch64-apple-*` (Darwin/iOS):** `0x100`
+- **`PAL_O_DIRECTORY`:**
+  - **Bit:** `256`
+  - **`x86-64-linux`:** `0x10000`
+  - **`aarch64-linux`:** `0x4000` *(Linux arm64 uapi)*
+  - **`aarch64-apple-*` (Darwin/iOS):** `0x100000`
 
 **Additional Verified Darwin ARM64 Constants & PAL Details:**
 - **Memory**: `MAP_PRIVATE = 0x0002`, `MAP_ANON = 0x1000`, `MAP_JIT = 0x0800` (strictly `"darwin"` arm; **never emitted on iOS**). `MAP_NORESERVE` is omitted on Darwin.
@@ -235,16 +349,38 @@ Every `rt_pal_*` routine returns `>= 0` on success and a **canonical negative er
 
 Audited against every raw numeric TC offset across all `src/xa_*.aln` modules (non-ACR ends at `TC+69960`, the pool output arena words `TC+69952..69967`; ACR starts at `TC+122880`). All FFI slots live in a newly reserved, non-scanned, 16-byte-aligned block **`TC+70016..70079` (inclusive, 8 qwords at offsets `70016..70072`)**, registered in `xa-air-tc-slot-info` and `docs/AIR.md` Appendix B (with a self-test asserting zero overlap with every other TC slot):
 
-| Slot Name | Offset | Scanned? | Purpose |
-|---|---:|---|---|
-| `ffi-saved-hp` | `70016` | `nil` | Persisted nursery bump pointer (`hp`) across C boundaries |
-| `ffi-saved-hl` | `70024` | `nil` | Persisted nursery limit (`hl`) across C boundaries |
-| `ffi-host-gs` | `70032` | `nil` | Saved host `gs:` base on x86-64 in `--lib` mode and standalone `--out-obj` (inherited by spawned threads; `0` makes `--out-obj` skip the `extern-c` swap) |
-| `ffi-depth` | `70040` | `nil` | Reentrancy nesting depth (`0` = outside Alien, `>=1` = inside) |
-| `ffi-last-err` | `70048` | `nil` | `1` iff the immediately completed export call trapped (`TC+65536` `errbuf` holds NUL-terminated UTF-8 message) |
-| `ffi-saved-fp` | `70056` | `nil` | Head of explicit FFI Alien FP-segment chain (skips all C frames during reentrant GC) |
-| `ffi-cleanup-top` | `70064` | `nil` | Head of stack-allocated LIFO cleanup chain (temp `c-str` buffers, etc.) |
-| `ffi-tramp-prev` | `70072` | `nil` | Reserved for outer trampoline frame link / diagnostics |
+- **`ffi-saved-hp`:**
+  - **Offset:** `70016`
+  - **Scanned?:** `nil`
+  - **Purpose:** Persisted nursery bump pointer (`hp`) across C boundaries
+- **`ffi-saved-hl`:**
+  - **Offset:** `70024`
+  - **Scanned?:** `nil`
+  - **Purpose:** Persisted nursery limit (`hl`) across C boundaries
+- **`ffi-host-gs`:**
+  - **Offset:** `70032`
+  - **Scanned?:** `nil`
+  - **Purpose:** Saved host `gs:` base on x86-64 in `--lib` mode and standalone `--out-obj` (inherited by spawned threads; `0` makes `--out-obj` skip the `extern-c` swap)
+- **`ffi-depth`:**
+  - **Offset:** `70040`
+  - **Scanned?:** `nil`
+  - **Purpose:** Reentrancy nesting depth (`0` = outside Alien, `>=1` = inside)
+- **`ffi-last-err`:**
+  - **Offset:** `70048`
+  - **Scanned?:** `nil`
+  - **Purpose:** `1` iff the immediately completed export call trapped (`TC+65536` `errbuf` holds NUL-terminated UTF-8 message)
+- **`ffi-saved-fp`:**
+  - **Offset:** `70056`
+  - **Scanned?:** `nil`
+  - **Purpose:** Head of explicit FFI Alien FP-segment chain (skips all C frames during reentrant GC)
+- **`ffi-cleanup-top`:**
+  - **Offset:** `70064`
+  - **Scanned?:** `nil`
+  - **Purpose:** Head of stack-allocated LIFO cleanup chain (temp `c-str` buffers, etc.)
+- **`ffi-tramp-prev`:**
+  - **Offset:** `70072`
+  - **Scanned?:** `nil`
+  - **Purpose:** Reserved for outer trampoline frame link / diagnostics
 
 ### 5.2 Privileged AIR-L Instructions: `call.ext` and `call.ext.raw`
 
@@ -520,12 +656,22 @@ Lands compile-verified, Stage-0-compliant shared definitions so WS-1..WS-4 branc
 
 ### Wave 1 (4 Parallel Neon Workers on Isolated Worktrees Branched Off Wave 0: Strictly Disjoint Files!)
 
-| Worker | Branch / Worktree | Strictly Disjoint Owned Files | Concrete Deliverables & Self-Tests |
-|---|---|---|---|
-| **WS-1: Frontend, `!ffi`, AIR Lowering & Header Gen** | `feat/mt-ws1-frontend` | `src/xa_comp_mac.aln`, `src/xa_comp_caps.aln`, `src/xa_air_lower.aln`, `src/xa_ffi_abi.aln`, `tools/bootstrap/stage0_vm.c` | `!ffi` (bit 9) in analysis/typecheck/Stage-0, `(extern-c ...)` / `(export-c ...)` parsing/validation/typechecking, `ffi-*` builtins, lowering to `call.ext`, C99 `--emit-header` generator, pure unit tests |
-| **WS-2: OS PAL (Linux + Darwin/iOS `libSystem`) & Reentrant GC Walk** | `feat/mt-ws2-pal` | `src/xa_air_rt_pal.aln`, `src/xa_air_rt.aln`, `src/xa_air_rt_w1_data.aln`, `src/xa_air_rt_w1_sys.aln`, `src/xa_air_rt_w2_par.aln`, `src/xa_air_rt_w2_sb.aln` | Hierarchical `(impl ...)` chain dispatch, complete `rt_pal_*` (Linux static, Linux `--lib`, Darwin, iOS with verified flags/4-class errnos/144B `stat`/64-bucket `pthread_mutex+cond` parking table), GC walker `TC[70056]` FP-segment hop, linearizable `rt_lib_lifecycle_lock` init/attach/detach/shutdown + tracked `rt_perm_chunk_head` teardown + full freeze of `xa_const_globals`/`rt_static_roots`/`rt_sym_buckets`, `rt_lib_tc_free`/`rt_lib_tc_destroy` (`no-tc`), sandbox `"all"=191` & `"ffi"` rejection |
-| **WS-3: ELF64 `.o` Writer + x86-64 `call.ext` & C-Export Trampoline** | `feat/mt-ws3-x64-elf` | `src/xa_obj_elf.aln`, `src/xa_ir_asm.aln`, `src/xa_be_x64.aln` | Full ELF64 `ET_REL` emitter (`EM_X86_64` & `EM_AARCH64` + `.note.GNU-stack`), x86-64 reloc-collecting stream emitter (bypassing templates for `--out-obj`), `call.ext` & `call.ext.raw` (`FSGSBASE`/`arch_prctl` `gs:` save/restore, FP-segment push/pop), x86-64 `export-c` trampoline (`[tramp_fp]=0`, root scrub, `rt_arena_unwind_to_depth`) + `readelf`/`gcc` unit tests |
-| **WS-4: Mach-O 64-bit `.o` Writer + AArch64 `call.ext` / Darwin Trampolines** | `feat/mt-ws4-a64-macho` | `src/xa_obj_macho.aln`, `src/xa_be_a64.aln` | Full Mach-O `MH_OBJECT` emitter (verified against `clang`/`llvm-readobj`/`llvm-objdump`), AArch64 reloc-collecting emitter (for both ELF `.o` and Mach-O `.o`), AArch64 `call.ext` & `call.ext.raw` (Darwin promoted variadic stack args, FP-segment push/pop, `x18` preserved), AArch64 `export-c` trampoline (`[tramp_fp]=0`, root scrub) + Darwin `_main` |
+- **WS-1: Frontend, `!ffi`, AIR Lowering & Header Gen:**
+  - **Branch / Worktree:** `feat/mt-ws1-frontend`
+  - **Strictly Disjoint Owned Files:** `src/xa_comp_mac.aln`, `src/xa_comp_caps.aln`, `src/xa_air_lower.aln`, `src/xa_ffi_abi.aln`, `tools/bootstrap/stage0_vm.c`
+  - **Concrete Deliverables & Self-Tests:** `!ffi` (bit 9) in analysis/typecheck/Stage-0, `(extern-c ...)` / `(export-c ...)` parsing/validation/typechecking, `ffi-*` builtins, lowering to `call.ext`, C99 `--emit-header` generator, pure unit tests
+- **WS-2: OS PAL (Linux + Darwin/iOS `libSystem`) & Reentrant GC Walk:**
+  - **Branch / Worktree:** `feat/mt-ws2-pal`
+  - **Strictly Disjoint Owned Files:** `src/xa_air_rt_pal.aln`, `src/xa_air_rt.aln`, `src/xa_air_rt_w1_data.aln`, `src/xa_air_rt_w1_sys.aln`, `src/xa_air_rt_w2_par.aln`, `src/xa_air_rt_w2_sb.aln`
+  - **Concrete Deliverables & Self-Tests:** Hierarchical `(impl ...)` chain dispatch, complete `rt_pal_*` (Linux static, Linux `--lib`, Darwin, iOS with verified flags/4-class errnos/144B `stat`/64-bucket `pthread_mutex+cond` parking table), GC walker `TC[70056]` FP-segment hop, linearizable `rt_lib_lifecycle_lock` init/attach/detach/shutdown + tracked `rt_perm_chunk_head` teardown + full freeze of `xa_const_globals`/`rt_static_roots`/`rt_sym_buckets`, `rt_lib_tc_free`/`rt_lib_tc_destroy` (`no-tc`), sandbox `"all"=191` & `"ffi"` rejection
+- **WS-3: ELF64 `.o` Writer + x86-64 `call.ext` & C-Export Trampoline:**
+  - **Branch / Worktree:** `feat/mt-ws3-x64-elf`
+  - **Strictly Disjoint Owned Files:** `src/xa_obj_elf.aln`, `src/xa_ir_asm.aln`, `src/xa_be_x64.aln`
+  - **Concrete Deliverables & Self-Tests:** Full ELF64 `ET_REL` emitter (`EM_X86_64` & `EM_AARCH64` + `.note.GNU-stack`), x86-64 reloc-collecting stream emitter (bypassing templates for `--out-obj`), `call.ext` & `call.ext.raw` (`FSGSBASE`/`arch_prctl` `gs:` save/restore, FP-segment push/pop), x86-64 `export-c` trampoline (`[tramp_fp]=0`, root scrub, `rt_arena_unwind_to_depth`) + `readelf`/`gcc` unit tests
+- **WS-4: Mach-O 64-bit `.o` Writer + AArch64 `call.ext` / Darwin Trampolines:**
+  - **Branch / Worktree:** `feat/mt-ws4-a64-macho`
+  - **Strictly Disjoint Owned Files:** `src/xa_obj_macho.aln`, `src/xa_be_a64.aln`
+  - **Concrete Deliverables & Self-Tests:** Full Mach-O `MH_OBJECT` emitter (verified against `clang`/`llvm-readobj`/`llvm-objdump`), AArch64 reloc-collecting emitter (for both ELF `.o` and Mach-O `.o`), AArch64 `call.ext` & `call.ext.raw` (Darwin promoted variadic stack args, FP-segment push/pop, `x18` preserved), AArch64 `export-c` trampoline (`[tramp_fp]=0`, root scrub) + Darwin `_main`
 
 ### Wave 2 (Integration + WS-5 Parallel Tools/Tests/Docs + Independent Red-Team Reviews)
 

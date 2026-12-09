@@ -10,9 +10,10 @@
 ;;;   imports list of (module field typeidx) function imports
 ;;;   funcs   list of (typeidx locals body) with locals a list of valtype bytes and body the forward
 ;;;           instruction byte list WITHOUT the final `end`
-;;;   table   nil or (min max) funcref table 0
-;;;   memory  nil or (min max) memory 0 (page counts)
-;;;   tags    list of typeidx exception tags (legacy EH)
+;;;   table      nil or (min max) funcref table 0
+;;;   memory     nil or (min max) memory 0 (page counts)
+;;;   mem-import nil or (module field min max) non-shared imported memory 0 (mutually exclusive with memory)
+;;;   tags       list of typeidx exception tags (legacy EH)
 ;;;   globals list of (valtype mutable-p init-bytes) with init-bytes a forward constant expression without `end`
 ;;;   exports list of (name kind index) with kind 0 func, 1 table, 2 memory, 3 global
 ;;;   start   nil or a function index
@@ -284,6 +285,31 @@
       (xa-obj-wasm-enc-imports (cdr is)
         (xa-obj-wasm-uleb (nth 2 i0) (cons 0 (xa-obj-wasm-name (nth 1 i0) (xa-obj-wasm-name (nth 0 i0) acc))))))))
 
+;; Validate non-shared linear memory limits (1 <= mn <= mx <= 65536).
+(def xa-obj-wasm-check-mem-limits (mn mx)
+  (cond
+    ((or (not (numberp mn)) (fx< mn 1))
+     (error (cat "xa-obj-wasm: invalid memory min pages " (str mn))))
+    ((or (not (numberp mx)) (fx< mx mn) (fx> mx 65536))
+     (error (cat "xa-obj-wasm: invalid memory max pages " (str mx) " (min " (str mn) ")")))
+    (t t)))
+
+;; Encode one non-shared linear memory import `(module field min max)` (kind 0x02, limits flag 0x01 = min+max).
+(def xa-obj-wasm-enc-mem-import (mi acc)
+  (let ((md (nth 0 mi))
+        (fl (nth 1 mi))
+        (mn (nth 2 mi))
+        (mx (nth 3 mi)))
+    (cond
+      ((or (not (stringp md)) (fx= (len md) 0))
+       (error "xa-obj-wasm: mem-import module must be a non-empty string"))
+      ((or (not (stringp fl)) (fx= (len fl) 0))
+       (error "xa-obj-wasm: mem-import field must be a non-empty string"))
+      (t
+       (progn
+         (xa-obj-wasm-check-mem-limits mn mx)
+         (xa-obj-wasm-limits mn mx (cons 2 (xa-obj-wasm-name fl (xa-obj-wasm-name md acc)))))))))
+
 ;; Encode the function section (type index per defined function).
 (def xa-obj-wasm-enc-funcsec (fs acc)
   (if (null fs)
@@ -394,6 +420,15 @@
          (funcs (xa-obj-wasm-spec-get spec 'funcs))
          (table (xa-obj-wasm-spec-get spec 'table))
          (memory (xa-obj-wasm-spec-get spec 'memory))
+         (mem-import (xa-obj-wasm-spec-get spec 'mem-import))
+         (_ (if (and (not (null memory)) (not (null mem-import)))
+              (error "xa-obj-wasm: cannot both import and define linear memory") t))
+         (_ (if (null memory) t (xa-obj-wasm-check-mem-limits (nth 0 memory) (nth 1 memory))))
+         (imp-cnt (fx+ (xa-obj-wasm-len imports) (if (null mem-import) 0 1)))
+         (imp-body (if (fx= imp-cnt 0)
+                     nil
+                     (let ((b0 (xa-obj-wasm-enc-imports imports (xa-obj-wasm-uleb imp-cnt nil))))
+                       (if (null mem-import) b0 (xa-obj-wasm-enc-mem-import mem-import b0)))))
          (tags (xa-obj-wasm-spec-get spec 'tags))
          (globals (xa-obj-wasm-spec-get spec 'globals))
          (exports (xa-obj-wasm-spec-get spec 'exports))
@@ -408,8 +443,7 @@
          (a0 (xa-obj-wasm-bs (list 0 97 115 109 1 0 0 0) nil))
          (a1 (xa-obj-wasm-section 1 (xa-obj-wasm-enc-types types (xa-obj-wasm-uleb (xa-obj-wasm-len types) nil))
                (not (null types)) a0))
-         (a2 (xa-obj-wasm-section 2 (xa-obj-wasm-enc-imports imports (xa-obj-wasm-uleb (xa-obj-wasm-len imports) nil))
-               (not (null imports)) a1))
+         (a2 (xa-obj-wasm-section 2 imp-body (fx> imp-cnt 0) a1))
          (a3 (xa-obj-wasm-section 3 (xa-obj-wasm-enc-funcsec funcs (xa-obj-wasm-uleb (xa-obj-wasm-len funcs) nil))
                (not (null funcs)) a2))
          (a4 (xa-obj-wasm-section 4
@@ -1101,11 +1135,33 @@
                   (list 32 0 66 1 124 33 1 66 5 32 1 124 32 1 124 26)))
       nil)))
 
+;; Verify memory-import binary encoding (alone, alongside function imports, and >256 MiB max pages).
+(def xa-obj-wasm-mem-import-selftest ()
+  (let* ((only-mem (xa-obj-wasm-emit
+                     (list (cons 'mem-import (list "env" "memory" 16 4096)))))
+         (with-fn (xa-obj-wasm-emit
+                    (list (cons 'types (list (list nil nil)))
+                          (cons 'imports (list (list "env" "p" 0)))
+                          (cons 'mem-import (list "env" "memory" 64 32768)))))
+         (big-def (xa-obj-wasm-emit
+                    (list (cons 'memory (list 16 65536))))))
+    (xa-obj-wasm-pp-check
+      (list (list "mem-import-only" only-mem
+                  (list 0 97 115 109 1 0 0 0 2 17 1 3 101 110 118 6 109 101 109 111 114 121 2 1 16 128 32))
+            (list "mem-import-with-fn" with-fn
+                  (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 2 26 2
+                        3 101 110 118 1 112 0 0
+                        3 101 110 118 6 109 101 109 111 114 121 2 1 64 128 128 2))
+            (list "mem-def-65536" big-def
+                  (list 0 97 115 109 1 0 0 0 5 6 1 1 16 128 128 4)))
+      nil)))
+
 ;; CLI entry (`alien-compiler --call xa-obj-wasm-pp-selftest-cli`) failing unless every post-pass case passes.
 (def xa-obj-wasm-pp-selftest-cli () !io
-  (let ((bad (xa-append-fast (xa-obj-wasm-pp-selftest) (xa-obj-wasm-pp-copy-selftest))))
+  (let ((bad (xa-append-fast (xa-obj-wasm-pp-selftest)
+               (xa-append-fast (xa-obj-wasm-pp-copy-selftest) (xa-obj-wasm-mem-import-selftest)))))
     (if (null bad)
-      (progn (print "[PASS] wasm body post-pass self-test (35 cases)") 0)
+      (progn (print "[PASS] wasm body post-pass self-test (38 cases)") 0)
       (error (cat "wasm body post-pass self-test failed: " (format-sexp bad))))))
 
 ;;; ============================================================================

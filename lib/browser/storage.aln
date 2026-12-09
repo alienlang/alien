@@ -25,6 +25,7 @@
           storage-bookmark-add storage-bookmark-remove storage-bookmark-list
           storage-history-record storage-history-search
           storage-encode-snapshot storage-decode-snapshot
+          storage-export-wal storage-import-wal
           storage-vfs-path-valid?)
 
   (import result :as res)
@@ -34,6 +35,7 @@
   (import browser.sec_url :as u)
   (import browser.aml_bin_enc :as enc)
   (import browser.net_cache :as nc)
+  (import browser.storage_wal :as wal)
 
   ;; Hard architectural ceilings (fail-closed):
   ;; Worst-case sum across all collections:
@@ -978,6 +980,139 @@
                     (if (not (fx= (cdr kres) end))
                       (res/Err "ERR_STORAGE_SNAP: trailing bytes after snapshot")
                       (res/Ok (make-storagesnapshot st (car cres) (car kres)))))))))))))))
+
+  ;; ===========================================================================
+  ;; ADML v1 WAL Export / Import (delegated to pure browser.storage_wal)
+  ;; ===========================================================================
+
+  ;; Convert bookmarks to WAL (url . title) pairs preserving order.
+  (def- bms-to-wal ((bs (list Bookmark)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null bs)
+      (reverse acc)
+      (let ((b (car bs)))
+        (bms-to-wal (cdr bs) (cons (cons (bookmark-url b) (bookmark-title b)) acc)))))
+
+  ;; Convert history items to WAL (url . title) pairs preserving order.
+  (def- hist-to-wal ((hs (list HistoryItem)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null hs)
+      (reverse acc)
+      (let ((h (car hs)))
+        (hist-to-wal (cdr hs) (cons (cons (historyitem-url h) (historyitem-title h)) acc)))))
+
+  ;; Flatten one partition's sorted KV map entries into WAL (pk . (k . v)) tuples.
+  (def- part-kv-to-wal ((pk str) (kv (map str str)) (ks (list str))
+                        (acc (list (pair str (pair str str))))) -> (list (pair str (pair str str)))
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (part-kv-to-wal pk kv (cdr ks) (cons (cons pk (cons k (get kv k))) acc)))))
+
+  ;; Flatten all sorted storage partitions into deterministic WAL (pk . (k . v)) tuples.
+  (def- parts-to-wal ((parts (map str OriginStore)) (pks (list str))
+                      (acc (list (pair str (pair str str))))) -> (list (pair str (pair str str)))
+    (if (null pks)
+      (reverse acc)
+      (let* ((pk (car pks))
+             (kv (originstore-kv (get parts pk)))
+             (ks (enc/aml-sort-uniq-strs (map-keys kv))))
+        (parts-to-wal parts (cdr pks) (part-kv-to-wal pk kv ks acc)))))
+
+  ;; Export the bounded portable WAL snapshot (bookmarks, history, and partitioned KV within WAL limits:
+  ;; <= 256 bookmarks, <= 512 history, <= 1024 KV, <= 4096 B strings, <= 2 MiB) into ADML v1 WAL bytes.
+  (def storage-export-wal ((st BrowserStorage) (salt str)) -> (res/Result str str)
+    (let* ((pks (enc/aml-sort-uniq-strs (map-keys (browserstorage-partitions st))))
+           (bms (bms-to-wal (browserstorage-bookmarks st) nil))
+           (hs (hist-to-wal (browserstorage-history st) nil))
+           (kvs (parts-to-wal (browserstorage-partitions st) pks nil))
+           (wst (wal/make-browserwalstate bms hs kvs nil 0)))
+      (wal/browser-wal-encode wst salt)))
+
+  ;; Replay one WAL KV entry into BrowserStorage enforcing partition-key, key/val, per-site, and global quotas.
+  (def- import-wal-kv-one ((st BrowserStorage) (pk str) (key str) (val str)) -> (res/Result BrowserStorage str)
+    (cond
+      ((or (not (valid-part-key? pk)) (fx> (len pk) (MAX-PART-KEY-BYTES)))
+       (res/Err "ERR_WAL_IMPORT: invalid partition key in WAL"))
+      ((or (fx= (len key) 0) (fx> (len key) (MAX-KEY-BYTES)) (has-nul? key 0 (len key)))
+       (res/Err "ERR_WAL_IMPORT: invalid KV key in WAL"))
+      ((fx> (len val) (MAX-VAL-BYTES))
+       (res/Err "ERR_WAL_IMPORT: KV value exceeds ceiling in WAL"))
+      (t
+       (let* ((parts (browserstorage-partitions st))
+              (pkeys (map-keys parts))
+              (exists? (has parts pk))
+              (site-key (origin-str-to-site pk))
+              (su (site-usage-go parts pkeys site-key 0 0))
+              (site-cnt (car su))
+              (site-used (cdr su)))
+         (cond
+           ((and (not exists?) (fx>= (len pkeys) (MAX-PARTITIONS)))
+            (res/Err "ERR_WAL_IMPORT: maximum storage partitions exceeded"))
+           ((and (not exists?) (fx>= site-cnt (MAX-PARTITIONS-PER-SITE)))
+            (res/Err "ERR_WAL_IMPORT: per-site partition cap exceeded"))
+           (t
+            (let* ((os (if exists? (get parts pk)
+                         (make-originstore (map) 0 (DEFAULT-QUOTA-BYTES) (DEFAULT-MAX-KEYS))))
+                   (kv (originstore-kv os))
+                   (had-key? (has kv key))
+                   (old-b (if had-key? (fx+ 8 (fx+ (len key) (len (get kv key)))) 0))
+                   (new-b (fx+ 8 (fx+ (len key) (len val))))
+                   (next-u (fx+ (fx- (originstore-used-bytes os) old-b) new-b))
+                   (next-su (fx+ (fx- site-used old-b) new-b))
+                   (next-tot (fx+ (fx- (browserstorage-total-bytes st) old-b) new-b))
+                   (next-kc (if had-key? (len (map-keys kv)) (fx+ (len (map-keys kv)) 1))))
+              (cond
+                ((fx> next-kc (originstore-max-keys os))
+                 (res/Err "ERR_WAL_IMPORT: partition key count quota exceeded"))
+                ((fx> next-u (originstore-quota-bytes os))
+                 (res/Err "ERR_WAL_IMPORT: partition byte quota exceeded"))
+                ((fx> next-su (MAX-SITE-BYTES))
+                 (res/Err "ERR_WAL_IMPORT: per-site byte ceiling exceeded"))
+                ((fx> next-tot (MAX-TOTAL-BYTES))
+                 (res/Err "ERR_WAL_IMPORT: global storage ceiling exceeded"))
+                (t
+                 (let ((os1 (make-originstore (put kv key val) next-u
+                              (originstore-quota-bytes os) (originstore-max-keys os))))
+                   (res/Ok (make-browserstorage (put parts pk os1) next-tot
+                             (browserstorage-bookmarks st) (browserstorage-history st)))))))))))))
+
+  ;; Replay all WAL KV entries in order into BrowserStorage.
+  (def- import-wal-kv-loop ((kvs (list (pair str (pair str str)))) (st BrowserStorage))
+      -> (res/Result BrowserStorage str)
+    (if (null kvs)
+      (res/Ok st)
+      (let ((e (car kvs)))
+        (match (import-wal-kv-one st (car e) (car (cdr e)) (cdr (cdr e)))
+          ((res/Err err) (res/Err err))
+          ((res/Ok st1) (import-wal-kv-loop (cdr kvs) st1))))))
+
+  ;; Replay WAL bookmarks into BrowserStorage with strict sec_url validation.
+  (def- import-wal-bms-loop ((bms (list (pair str str))) (st BrowserStorage)) -> (res/Result BrowserStorage str)
+    (if (null bms)
+      (res/Ok st)
+      (match (storage-bookmark-add st (car (car bms)) (cdr (car bms)) "default" 0)
+        ((res/Err err) (res/Err err))
+        ((res/Ok st1) (import-wal-bms-loop (cdr bms) st1)))))
+
+  ;; Replay WAL history entries into BrowserStorage with strict sec_url validation.
+  (def- import-wal-hist-loop ((hs (list (pair str str))) (st BrowserStorage)) -> (res/Result BrowserStorage str)
+    (if (null hs)
+      (res/Ok st)
+      (match (storage-history-record st (car (car hs)) (cdr (car hs)) 0)
+        ((res/Err err) (res/Err err))
+        ((res/Ok st1) (import-wal-hist-loop (cdr hs) st1)))))
+
+  ;; Fail-closed ADML v1 WAL replay into a fresh BrowserStorage profile.
+  (def storage-import-wal ((raw str) (salt str)) -> (res/Result BrowserStorage str)
+    (match (wal/browser-wal-decode raw salt)
+      ((res/Err e) (res/Err e))
+      ((res/Ok wst)
+       (match (import-wal-kv-loop (wal/browserwalstate-kv wst) (storage-new))
+         ((res/Err e) (res/Err e))
+         ((res/Ok st1)
+          (match (import-wal-bms-loop (reverse (wal/browserwalstate-bookmarks wst)) st1)
+            ((res/Err e) (res/Err e))
+            ((res/Ok st2)
+             (import-wal-hist-loop (reverse (wal/browserwalstate-history wst)) st2))))))))
 
   ;; Strict single-segment `[A-Za-z0-9_-]+.alst` check confining profile snapshots strictly under `/browser/profiles/`.
   (def- vfs-alst-name-ok? ((s str) (i i64) (n i64)) -> bool

@@ -2716,9 +2716,9 @@ xa_acr_dio_dispatch_write() ->
         ]
     ].
 
-%% Emit dispatch for the first metadata operations and epoll wait.
+%% Emit dispatch for stat, mkdir, rename, and unlink jobs.
 % local
-xa_acr_dio_dispatch_stat_and_poll() ->
+xa_acr_dio_dispatch_stat() ->
     [
         [
             'if',
@@ -2772,130 +2772,6 @@ xa_acr_dio_dispatch_stat_and_poll() ->
                 [store, i64, ['i64->ptr', job], 56, rc],
                 [store, i64, ['i64->ptr', job], 88, 0],
                 [ret]
-            ]
-        ],
-        [
-            'if',
-            ['==', op, 9],
-            [
-                impl,
-                ['acr-no-reactor', [progn]],
-                [
-                    apple,
-                    [
-                        'let',
-                        [[pfd_i, i64, ['ptr->i64', [alloca, 8]]]],
-                        [store, i32, ['i64->ptr', pfd_i], 0, [trunc, i32, arg0]],
-                        [store, i16, ['i64->ptr', pfd_i], 4, [trunc, i16, arg1]],
-                        [store, i16, ['i64->ptr', pfd_i], 6, [trunc, i16, 0]],
-                        [
-                            'let',
-                            [[rc, i64, 0]],
-                            [
-                                while,
-                                ['==', 1, 1],
-                                ['set!', rc, [call, "rt_pal_poll", pfd_i, 1, arg2]],
-                                ['if', ['!=', rc, -4], [break]]
-                            ],
-                            [
-                                'if',
-                                ['>', rc, 0],
-                                [
-                                    progn,
-                                    [
-                                        store,
-                                        i64,
-                                        ['i64->ptr', job],
-                                        56,
-                                        ['and', [zext, i64, [load, i16, ['i64->ptr', pfd_i], 6]], 65535]
-                                    ],
-                                    [store, i64, ['i64->ptr', job], 88, 0]
-                                ],
-                                [
-                                    progn,
-                                    [store, i64, ['i64->ptr', job], 56, rc],
-                                    [store, i64, ['i64->ptr', job], 88, ['if', ['<', rc, 0], rc, 0]]
-                                ]
-                            ],
-                            [ret]
-                        ]
-                    ]
-                ],
-                [
-                    portable,
-                    [
-                        'let',
-                        [[epfd, i64, [call, "rt_acr_sys_epoll_create1", 524288]]],
-                        [
-                            'if',
-                            ['<', epfd, 0],
-                            [progn, [store, i64, ['i64->ptr', job], 56, epfd], [store, i64, ['i64->ptr', job], 88, epfd], [ret]]
-                        ],
-                        [
-                            'let',
-                            [
-                                [evfd, i64, [call, "rt_acr_sys_eventfd2", 0, 526336]],
-                                [ev_i, i64, ['ptr->i64', [alloca, 16]]],
-                                [out_ev_i, i64, ['ptr->i64', [alloca, 16]]]
-                            ],
-                            [
-                                'if',
-                                ['>=', evfd, 0],
-                                [
-                                    progn,
-                                    [store, i32, ['i64->ptr', ev_i], 0, [trunc, i32, 1]],
-                                    [store, i64, ['i64->ptr', ev_i], 4, evfd],
-                                    [call, "rt_acr_sys_epoll_ctl", epfd, 1, evfd, ev_i]
-                                ]
-                            ],
-                            [store, i32, ['i64->ptr', ev_i], 0, [trunc, i32, arg1]],
-                            [store, i64, ['i64->ptr', ev_i], 4, arg0],
-                            [
-                                'let',
-                                [[ctl_rc, i64, [call, "rt_acr_sys_epoll_ctl", epfd, 1, arg0, ev_i]]],
-                                [
-                                    'if',
-                                    ['<', ctl_rc, 0],
-                                    [
-                                        progn,
-                                        ['if', ['>=', evfd, 0], ['sys-void', close, evfd]],
-                                        ['sys-void', close, epfd],
-                                        [store, i64, ['i64->ptr', job], 56, ctl_rc],
-                                        [store, i64, ['i64->ptr', job], 88, ctl_rc],
-                                        [ret]
-                                    ]
-                                ]
-                            ],
-                            [
-                                'let',
-                                [[rc, i64, 0]],
-                                [
-                                    while,
-                                    ['==', 1, 1],
-                                    ['set!', rc, [call, "rt_acr_sys_epoll_wait", epfd, out_ev_i, 1, arg2]],
-                                    ['if', ['!=', rc, -4], [break]]
-                                ],
-                                ['if', ['>=', evfd, 0], ['sys-void', close, evfd]],
-                                ['sys-void', close, epfd],
-                                [
-                                    'if',
-                                    ['>', rc, 0],
-                                    [
-                                        progn,
-                                        [store, i64, ['i64->ptr', job], 56, [zext, i64, [load, i32, ['i64->ptr', out_ev_i], 0]]],
-                                        [store, i64, ['i64->ptr', job], 88, 0]
-                                    ],
-                                    [
-                                        progn,
-                                        [store, i64, ['i64->ptr', job], 56, rc],
-                                        [store, i64, ['i64->ptr', job], 88, ['if', ['<', rc, 0], rc, 0]]
-                                    ]
-                                ],
-                                [ret]
-                            ]
-                        ]
-                    ]
-                ]
             ]
         ]
     ].
@@ -3154,7 +3030,7 @@ xa_acr_dio_pool_fd() ->
 %% Emit worker dispatch, splicing op fragments under the same job locals.
 % local
 xa_acr_dio_pool_dispatch() ->
-    [[routine, "rt_acr_dio_exec_job", [[job, i64]], '->', nil, [attrs, noguard], (['let'] ++ [[[op, i64, [load, i64, ['i64->ptr', job], 16]], [arg0, i64, [load, i64, ['i64->ptr', job], 24]], [arg1, i64, [load, i64, ['i64->ptr', job], 32]], [arg2, i64, [load, i64, ['i64->ptr', job], 40]], [arg3, i64, [load, i64, ['i64->ptr', job], 48]], [nofollow, i64, ['if', ['==', ['arch-id'], 0], 131072, 32768]]]] ++ xa_acr_dio_dispatch_read() ++ xa_acr_dio_dispatch_write() ++ xa_acr_dio_dispatch_stat_and_poll() ++ xa_acr_dio_dispatch_paths_and_proc() ++ xa_acr_dio_dispatch_ring_and_streams() ++ [['if', ['and', ['>=', op, 23], ['<=', op, 25]], ['call-void', "rt_acr_dio_exec_fd", job, op, arg0, arg1]]])]].
+    [[routine, "rt_acr_dio_exec_job", [[job, i64]], '->', nil, [attrs, noguard], (['let'] ++ [[[op, i64, [load, i64, ['i64->ptr', job], 16]], [arg0, i64, [load, i64, ['i64->ptr', job], 24]], [arg1, i64, [load, i64, ['i64->ptr', job], 32]], [arg2, i64, [load, i64, ['i64->ptr', job], 40]], [arg3, i64, [load, i64, ['i64->ptr', job], 48]], [nofollow, i64, ['if', ['==', ['arch-id'], 0], 131072, 32768]]]] ++ xa_acr_dio_dispatch_read() ++ xa_acr_dio_dispatch_write() ++ xa_acr_dio_dispatch_stat() ++ xa_acr_dio_dispatch_paths_and_proc() ++ xa_acr_dio_dispatch_ring_and_streams() ++ [['if', ['and', ['>=', op, 23], ['<=', op, 25]], ['call-void', "rt_acr_dio_exec_fd", job, op, arg0, arg1]]])]].
 
 %% Emit lane selection and OS thread creation.
 % local

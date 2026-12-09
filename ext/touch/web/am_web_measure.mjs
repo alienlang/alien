@@ -1,7 +1,7 @@
 import { AM, decodeAmmq, encodeAmmr } from "./am_web_codec.mjs";
 export const AM_WEB_FONT_STACK = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
 export const fontCss = (q, w) => `${w} ${q / 16}px ${AM_WEB_FONT_STACK}`;
-export const lineHQ4 = (q) => Math.ceil((q / 16) * 1.25 * 16);
+export const lineHQ4 = (q) => Math.ceil(q * 1.25);
 export class TextMeasurer {
 constructor({ ctx, segmenter } = {}) {
 this.ctx = ctx;

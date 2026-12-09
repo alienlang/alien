@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 132 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 138 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -29,6 +29,9 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if a == b else None
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
@@ -72,13 +75,24 @@ def xa_trdyn_unref(ty):
     else:
         return ty
 
-# Trait of a dyn nominal name: the text after `" dyn:"` up to an optional `|` binding suffix.
+# Trait of a dyn nominal name (`xa-trdyn-nom-name` inverted): after `" dyn:"`, a `|<len>:` prefix gives the trait's
+# byte length; otherwise the trait runs up to an optional `|(...)` binding suffix (a plain trait name holds no `|(`,
+# and a binding list always starts with `(`).
 def xa_trdyn_name_trait(nm):
-    bar = string_find(nm, "|", 5)
-    if (bar < 0):
-        return al_sub(nm, 5, al_len(nm))
+    if ((al_len(nm) > 6) and al_equal(al_at(nm, 5), 124)):
+        c = string_find(nm, ":", 6)
+        n = (xa_tr_k_num(nm, 6, c, 0) if (c > 6) else -1)
+        e = (c + (1 + n))
+        if ((n < 0) or (e > al_len(nm))):
+            return al_sub(nm, 5, al_len(nm))
+        else:
+            return al_sub(nm, (c + 1), e)
     else:
-        return al_sub(nm, 5, bar)
+        bar = string_find(nm, "|(", 5)
+        if (bar < 0):
+            return al_sub(nm, 5, al_len(nm))
+        else:
+            return al_sub(nm, 5, bar)
 
 # Parses a dyn spec `T` or `(T E ... (= (A) Ty) ...)` into `(tlow effect-args bindings)`.
 def xa_trdyn_spec_parse(spec):
@@ -172,9 +186,23 @@ def xa_trdyn_ins_bind(b, xs, acc):
     else:
         return xa_trdyn_ins_bind(b, tail(xs), cons(head(xs), acc))
 
-# Nominal struct name of a parsed spec.
+# Nominal struct name of a parsed spec, injective in (trait, bindings): `" dyn:<trait><bindings-key>"` for a plain
+# trait name, else `" dyn:|<len>:<trait><bindings-key>"`. A trait name may hold any bytes, so without the length
+# prefix trait `|tt\|(("a" . i64))|` spelled the nominal of `(dyn (TT (= (A) i64)))` and one dyn type packed or
+# dispatched as the other. The two forms never overlap: only the prefixed one has a `|` right after `" dyn:"`.
 def xa_trdyn_nom_name(tlow, binds):
-    return (" dyn:" + (tlow + xa_trdyn_binds_key(binds)))
+    if al_truthy(xa_trdyn_plain_trait_p(tlow)):
+        return (" dyn:" + (tlow + xa_trdyn_binds_key(binds)))
+    else:
+        return (" dyn:|" + (xa_tr_klen(tlow) + xa_trdyn_binds_key(binds)))
+
+# Tests whether a trait name keeps the readable nominal spelling `xa-trdyn-name-trait` splits back at the first
+# `|(`: non-empty, not `|`-led and holding no `|(` (`a|b` qualifies, `a|(b` does not).
+def xa_trdyn_plain_trait_p(tlow):
+    return (
+        al_bool((al_len(tlow) > 0)) and
+        (al_bool((not al_equal(al_at(tlow, 0), 124))) and al_bool((string_find(tlow, "|(", 0) < 0)))
+    )
 
 # The nominal type of a struct name at effect arguments (rendered sets, or bare variable symbols).
 def xa_trdyn_nom_type(nm, args):
@@ -438,6 +466,8 @@ def xa_trdyn_collect(stk, acc, ctx):
         return xa_trdyn_collect(tail(stk), acc, ctx)
     elif al_truthy(xa_trdyn_head_p(head(stk), "quote")):
         return xa_trdyn_collect(tail(stk), acc, ctx)
+    elif al_truthy(xa_trdyn_qq_form_p(head(stk))):
+        return xa_trdyn_collect(xa_trdyn_qq_holes(head(stk), tail(stk)), acc, ctx)
     elif al_truthy(xa_trdyn_dyn_ty_p(head(stk), ctx)):
         return xa_trdyn_collect(tail(stk), cons(nth(1, head(stk)), acc), ctx)
     elif al_truthy(xa_trdyn_pack_form_p(head(stk))):
@@ -477,6 +507,19 @@ def xa_trdyn_pack_form_p(x):
         if al_truthy(xa_trdyn_head_p(x, "pack-dyn"))
         else None
     )
+
+# Tests whether a form is a one-operand `quasiquote` template: its body is data, and only its depth-0 `,` and `,@`
+# holes are code, so a macro emitting `(pack-dyn Trait ,e)` names no trait of the unit that defines the macro.
+def xa_trdyn_qq_form_p(x):
+    return (
+        (pairp(tail(x)) and al_bool((tail(tail(x)) is None)))
+        if al_truthy(xa_trdyn_head_p(x, "quasiquote"))
+        else None
+    )
+
+# Pushes the depth-0 hole expressions of a `quasiquote` template onto a walk stack (the template itself is data).
+def xa_trdyn_qq_holes(x, rest):
+    return xa_append_fast(xa_chk_push_qq_unq_raw([cons(nth(1, x), 0)], None), rest)
 
 # Pushes the elements of a list onto a walk stack (a list's tail is never itself treated as a form, so
 # `(f x dyn (g))` names no dyn type); a dotted tail is pushed as one item.
@@ -618,12 +661,14 @@ def xa_trdyn_method_fty(ent, selft, binds, ctx, sigma):
     return [sym("fn"), cons(selft, ps), ret, xa_tref_render(xa_tref_norm(nth(4, r), sigma))]
 
 # Rewrites every `(dyn spec)` of a form to its nominal type and every `(pack-dyn spec e)` to
-# `(pack-dyn <nominal> e)`, quoted data excluded.
+# `(pack-dyn <nominal> e)`, quoted data and quasiquote templates (outside their holes) excluded.
 def xa_trdyn_rw(x, ctx):
     if (pairp(x) is None):
         return x
     elif al_truthy(xa_trdyn_head_p(x, "quote")):
         return x
+    elif al_truthy(xa_trdyn_qq_form_p(x)):
+        return [head(x), xa_trdyn_rw_qq(nth(1, x), 0, ctx)]
     elif al_truthy(xa_trdyn_dyn_ty_p(x, ctx)):
         return xa_trdyn_spec_type(nth(1, x), ctx)
     elif al_truthy(xa_trdyn_pack_form_p(x)):
@@ -641,6 +686,40 @@ def xa_trdyn_rw_elems(xs, ctx, acc):
 # Indirection keeping `xa-trdyn-rw` free of non-tail direct self-recursion.
 def xa_trdyn_rw1(x, ctx):
     return xa_trdyn_rw(x, ctx)
+
+# Rebuilds a quasiquote template at nesting `depth`, rewriting only its depth-0 `,` / `,@` holes as code; nested
+# templates step the depth exactly as `xa-chk-push-qq-unq-raw` does, and `__xa_vec_lit` elements stay elements.
+def xa_trdyn_rw_qq(x, depth, ctx):
+    if (pairp(x) is None):
+        return x
+    elif ((al_truthy(xa_trdyn_head_p(x, "unquote")) or al_truthy(xa_trdyn_head_p(x, "unquote-splicing"))) and
+        pairp(tail(x)) and
+        (tail(tail(x)) is None)):
+        return [
+            head(x),
+            (
+                xa_trdyn_rw1(nth(1, x), ctx)
+                if al_equal(depth, 0)
+                else xa_trdyn_rw_qq1(nth(1, x), (depth - 1), ctx)
+            )
+        ]
+    elif al_truthy(xa_trdyn_qq_form_p(x)):
+        return [head(x), xa_trdyn_rw_qq1(nth(1, x), (depth + 1), ctx)]
+    elif al_truthy(xa_trdyn_head_p(x, "__xa_vec_lit")):
+        return cons(head(x), xa_trdyn_rw_qq_elems(tail(x), depth, ctx, None))
+    else:
+        return cons(xa_trdyn_rw_qq1(head(x), depth, ctx), xa_trdyn_rw_qq1(tail(x), depth, ctx))
+
+# Rebuilds each element of a quasiquoted `__xa_vec_lit` element list, keeping a dotted tail as written.
+def xa_trdyn_rw_qq_elems(xs, depth, ctx, acc):
+    if pairp(xs):
+        return xa_trdyn_rw_qq_elems(tail(xs), depth, ctx, cons(xa_trdyn_rw_qq1(head(xs), depth, ctx), acc))
+    else:
+        return xa_rev_prepend(acc, xs)
+
+# Indirection keeping `xa-trdyn-rw-qq` free of non-tail direct self-recursion.
+def xa_trdyn_rw_qq1(x, depth, ctx):
+    return xa_trdyn_rw_qq(x, depth, ctx)
 
 # Pass A entry (Section 4.2): checks object safety for every trait a dyn type or pack-dyn names, prepends one
 # metadata-only struct record per nominal (no constructor, predicate or accessor) and rewrites dyn types; takes
@@ -844,7 +923,7 @@ def xa_trdyn_chk_pack_binds(binds, tlow, c, tdisp, cshow, spec, ctx):
         return True
     else:
         ident = xa_tr_ty_ident(c)
-        ab = (None if (ident is None) else xa_avl_get(("ab:" + (tlow + ("|" + ident))), ctx))
+        ab = (None if (ident is None) else xa_avl_get(("ab:" + xa_tr_k2(tlow, ident)), ctx))
         hit0 = (None if (ab is None) else xa_trdyn_bind_of(head(head(binds)), tail(ab)))
         hit = (hit0 if al_truthy(hit0) else xa_trdyn_proj_bind(head(head(binds)), c, ctx))
         want = tail(head(binds))
@@ -880,9 +959,16 @@ def xa_trdyn_proj_bind(aname, c, ctx):
     else:
         return cons(aname, nt)
 
-# Name of the thunk serving one slot of a pack of receiver type `c`.
-def xa_trdyn_thunk_name(tlow, comp, m):
-    return ("__xat_dyn_" + (xa_tr_zenc(tlow) + ("_" + (xa_tr_zenc(comp) + ("_" + xa_tr_zenc(xa_tr_base_name(m)))))))
+# Name of the thunk serving slot method `m` of trait `tlow` in a pack of receiver component `comp` into nominal `nm`.
+# The thunk's first parameter has the nominal's type, so the name keys on it: the plain nominal of `tlow` keeps
+# `__xat_dyn_<t>_<c>_<m>`, and any other one (a subtrait's, or one binding associated types) is prefixed as
+# `__xat_dyn__<nominal>_<t>_<c>_<m>`. z-encoded components hold no `_` and are never empty, so the forms never meet.
+def xa_trdyn_thunk_name(nm, tlow, comp, m):
+    tail_2 = (xa_tr_zenc(tlow) + ("_" + (xa_tr_zenc(comp) + ("_" + xa_tr_zenc(xa_tr_base_name(m))))))
+    if al_equal(nm, xa_trdyn_nom_name(tlow, None)):
+        return ("__xat_dyn_" + tail_2)
+    else:
+        return ("__xat_dyn__" + (xa_tr_zenc(al_sub(nm, 5, al_len(nm))) + ("_" + tail_2)))
 
 # Typed thunk parameters `((p1 A1) ...)`.
 def xa_trdyn_thunk_ps(tys, i, acc):
@@ -891,15 +977,29 @@ def xa_trdyn_thunk_ps(tys, i, acc):
     else:
         return xa_trdyn_thunk_ps(tail(tys), (i + 1), cons([string_to_symbol(("__xa_dyn_p" + str(i))), head(tys)], acc))
 
-# Builds (once per unit) and rewrites the thunk of one slot: a private `def-` taking the dyn value and the
-# method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
-# receiver's impl through a `__xa_dynself` read of slot 1. Returns `(name . state)`.
+# Builds (once per unit and nominal) and rewrites the thunk of one slot: a private `def-` taking the dyn value and
+# the method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
+# receiver's impl through a `__xa_dynself` read of slot 1. A receiver the naming contract cannot spell (`xa-tr-ty-comp`
+# nil) is refused with `xa-tr-rw-bmethod`'s diagnostic instead of reaching the name encoder. `dth:<name>` records the
+# canonical key (`xa-tr-ty-key`) of the receiver the thunk was built for: two receivers whose components meet (a `_`
+# join, or a printed-form argument against a type name) would otherwise share one thunk, which calls the first
+# receiver's impl on the second one's value, so a different key fails closed as in `xa-tr-enqueue`. Returns
+# `(name . state)`.
 def xa_trdyn_thunk(ent, c, dt, nm, binds, ctx, st):
     comp = xa_trmp_tuple_comp([c], None)
-    name = xa_trdyn_thunk_name(head(ent), comp, nth(0, tail(ent)))
+    _c = (
+        raise_err(("Type error: type " + (xa_tr_ty_show(xa_trdyn_unmark(c)) + (" cannot instantiate trait " + xa_tr_trait_disp(head(ent), ctx)))))
+        if (comp is None)
+        else True
+    )
+    name = xa_trdyn_thunk_name(nm, head(ent), comp, nth(0, tail(ent)))
     key = ("dth:" + name)
-    if al_truthy(xa_sb_has_p(key, nth(0, st))):
+    okey = xa_tr_ty_key(c)
+    prev = xa_avl_get(key, nth(0, st))
+    if ((not (prev is None)) and al_equal(tail(prev), okey)):
         return cons(name, st)
+    elif (not (prev is None)):
+        raise RuntimeError(("Impl error: pack-dyn receivers " + (tail(prev) + (" and " + (okey + (" both generate " + (name + "; rename one so the generated names stay distinct")))))))
     else:
         trec = xa_trmp_trec(head(ent), ctx)
         sigma = xa_tref_mk_sigma(xa_tref_trec_eps(trec), xa_tref_inst_effs(head(ent), [c], ctx, 0), None)
@@ -931,7 +1031,7 @@ def xa_trdyn_thunk(ent, c, dt, nm, binds, ctx, st):
                 xa_avl_put(
                     " ?dynths",
                     cons(nth(0, r), (None if (old is None) else tail(old))),
-                    xa_avl_put(key, True, s0)
+                    xa_avl_put(key, okey, s0)
                 ),
                 nth(1, nth(1, r)),
                 nth(2, nth(1, r))
@@ -1021,7 +1121,7 @@ def xa_trdyn_free_impls_p(tls, head_2, ctx):
     if (tls is None):
         return True
     else:
-        pr = xa_avl_get(("p:" + (head(tls) + ("|" + head_2))), ctx)
+        pr = xa_avl_get(("p:" + xa_tr_k2(head(tls), head_2)), ctx)
         return (
             (
                 xa_trdyn_free_impls_p(tail(tls), head_2, ctx)
@@ -1086,7 +1186,7 @@ def xa_trdyn_unmarks(xs, acc):
 # any other receiver is returned unchanged.
 def xa_trdyn_disp_ty(dty, tlow, tps, ctx):
     pr = (
-        xa_avl_get(("p:" + (tlow + ("|" + xa_tr_ty_head(dty)))), ctx)
+        xa_avl_get(("p:" + xa_tr_k2(tlow, xa_tr_ty_head(dty))), ctx)
         if (pairp(dty) and
             al_truthy(xa_proper_list_p(dty)) and
             (xa_tr_abs_p(tps) is None) and

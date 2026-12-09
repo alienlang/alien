@@ -298,11 +298,23 @@
       (http/http-request c "POST" "/api/entry" (cons (cons "Authorization" (cat "Bearer " other)) hs) body) 401)
     (status "JWT for another audience rejected despite valid signature"
       (http/http-request c "POST" "/api/entry" (cons (cons "Authorization" (cat "Bearer " bad-aud)) hs) body) 401)
-    (let ((api-reply (http/http-request c "POST" "/api/entry" (cons (cons "Authorization" (cat "Bearer " token)) hs) body)))
+    (let* ((auth-h (cons "Authorization" (cat "Bearer " token)))
+           (api-reply (http/http-request c "POST" "/api/entry" (cons auth-h hs) body)))
       (status "valid bearer bypasses browser CSRF, not auth" api-reply 201)
       (check "API emits only exposed model fields without a session write"
         (and (equal (http/httpreply-body api-reply) "{\"id\":99,\"title\":\"test-principal\"}")
-          (null (http/http-header api-reply "Set-Cookie")))))))
+          (null (http/http-header api-reply "Set-Cookie"))))
+      (status "bearer empty body without Content-Type admitted"
+        (http/http-request c "POST" "/api/entry" (list auth-h) "") 201)
+      (status "bearer empty body with JSON Content-Type rejected"
+        (http/http-request c "POST" "/api/entry" (list auth-h (cons "Content-Type" "application/json")) "") 400)
+      (status "bearer empty body with mixed-case JSON Content-Type rejected"
+        (http/http-request c "POST" "/api/entry" (list auth-h (cons "cOnTeNt-TyPe" "application/json")) "") 400)
+      (status "bearer empty body with duplicate Content-Type rejected"
+        (http/http-request c "POST" "/api/entry"
+          (list auth-h (cons "Content-Type" "application/json") (cons "content-type" "text/plain")) "") 400)
+      (status "bearer empty body with malformed multipart Content-Type rejected"
+        (http/http-request c "POST" "/api/entry" (list auth-h (cons "Content-Type" "multipart/form-data")) "") 400))))
 
 ;; Read a typed snapshot cursor and its index data in one repository operation.
 (def- check-index-view ((repo mdl/MvcRepo) (tx i64) (seq i64) (n i64)) -> bool (!io !actors)

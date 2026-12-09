@@ -859,6 +859,15 @@ fn xa_acr_links_link_api() -> Val {
                     ],
                     vec![
                         sym("let"),
+                        vec![vec![sym("lf"), sym("i64"), vec![sym("call"), "rt_acr_tbl_alive_lf", sym("dst_local")]]],
+                        vec![
+                            sym("if"),
+                            vec![sym(">="), sym("lf"), 0],
+                            vec![sym("ret"), vec![sym("if"), vec![sym("!="), sym("lf"), 0], vec![sym("true")], vec![None]]]
+                        ]
+                    ],
+                    vec![
+                        sym("let"),
                         vec![vec![sym("target"), sym("i64"), vec![sym("call"), "rt_acr_tbl_lookup", sym("dst_local")]]],
                         vec![sym("if"), vec![sym("=="), sym("target"), 0], vec![sym("ret"), vec![None]]],
                         vec![

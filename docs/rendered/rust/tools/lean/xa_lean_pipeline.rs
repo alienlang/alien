@@ -1034,11 +1034,7 @@ pub fn xal_translate_emit_opts(mod_name: Val, defuns: Val, tdecls_ord: Val, laws
     let wrapf_ord = xal_topo_sort(wrapf, cg);
     let cg_noself = xal_build_noself_cg_loop(mutf, cg, HashMap::new());
     let mutf_ord = xal_topo_sort(mutf, cg_noself);
-    let s_pre = if al_truthy(&(use_pre)) {
-        xal_emit_prelude_import(mod_name)
-    } else {
-        xal_emit_prelude(mod_name)
-    };
+    let s_pre = (if al_eq(use_pre, sym("open")) { xal_emit_prelude_open(mod_name) } else { (if al_truthy(&(use_pre)) { xal_emit_prelude_import(mod_name) } else { xal_emit_prelude(mod_name) }) });
     let s_types = xal_emit_type_decls_loop(tdecls_ord, xal_tenv_smap(tenv), xal_tenv_dmap(tenv), None);
     let nonf_res = xal_emit_nonfuel_defuns_loop(nonf_ord, nf, HashMap::new(), tenv, cg, None);
     if (al_at(nonf_res, 0)).is_none() {

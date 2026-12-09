@@ -169,6 +169,13 @@ xrt_fmt_check_bench_files() ->
         "bench/physics3d/run.aln",
         "bench/gif_webp/run.aln",
         "bench/gif_webp/alien_arm.aln",
+        "bench/media/run.aln",
+        "bench/media/alien_arm.aln",
+        "bench/media/gen_fixtures.aln",
+        "bench/media/gen_divergences.aln",
+        "bench/media/classify.aln",
+        "bench/media/gen_charts.aln",
+        "bench/verify/media/check-media-extraction.aln",
         "bench/raft/run.aln",
         "bench/raft/driver.aln",
         "bench/ecc_qr/alien_arm.aln",
@@ -289,9 +296,9 @@ xrt_fmt_check_bench_files() ->
         "bench/textidx/run.aln"
     ].
 
-%% Test sources and existing check descriptors formatter manifest, part 1.
+%% Test source formatter manifest, part 1 (plain repository-relative paths only).
 % local
-% -spec xrt_fmt_check_test_files_a() -> list(any()).
+% -spec xrt_fmt_check_test_files_a() -> list(string()).
 xrt_fmt_check_test_files_a() ->
     [
         "tests/turbo_cycle_test.aln",
@@ -401,13 +408,29 @@ xrt_fmt_check_test_files_a() ->
         "tests/compiler/p13_slp_divsqrt_test.aln",
         "tests/compiler/r16_f64vec_raw_entries_airl_test.aln",
         "tests/compiler/p13_simd_lane_emul_test.aln",
-        ["p12-typefacts", "tests/compiler/p12_typefacts_debug_compat_test.aln", "run", nil],
-        ["p12-scalar-fp-los", "tests/compiler/p12_scalar_fp_los_test.aln", "run", nil],
-        ["p12-compile-speed-inliner", "tests/compiler/p12_compile_speed_inliner_test.aln", "run", nil],
+        "tests/compiler/x64_sib_vec_test.aln",
+        "tests/compiler/avx2_v4f64_test.aln",
+        "tests/compiler/avx2_wide_map_test.aln",
+        "tests/compiler/w13_x64_edge_table_test.aln",
+        "tests/compiler/w13a_a64_cold_call_test.aln",
+        "tests/compiler/p2_rt_shake_test.aln",
+        "tests/compiler/w13c_wproof_airl_test.aln",
+        "tests/compiler/w13c_abi_entry_test.aln",
+        "tests/compiler/w13b_layout_sites_test.aln",
+        "tests/multi_target/w13b_mv_f64_abi_test.aln",
+        "tests/multi_target/w13a_csp_targets_test.aln",
+        "tests/compiler/p12_typefacts_debug_compat_test.aln",
+        "tests/compiler/p12_scalar_fp_los_test.aln",
+        "tests/compiler/p12_compile_speed_inliner_test.aln",
+        "tests/compiler/u8_vec_blit_2d_test.aln",
+        "tests/compiler/bytes_find_html_special_test.aln",
         "tests/multi_target/p10_a64_codegen_w2_test.aln",
         "tests/multi_target/p10_mt_apple_android_ml_test.aln",
         "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln",
         "tests/multi_target/p12_wasm32_opt_w2_test.aln",
+        "tests/multi_target/wasm32_serial_par_r6_test.aln",
+        "tests/multi_target/r2_r3_crc32_adler32_test.aln",
+        "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln",
         "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
         "tests/act2_oom_check.aln",
@@ -417,6 +440,8 @@ xrt_fmt_check_test_files_a() ->
         "tests/run_alien_s_num_selftest.aln",
         "tests/run_alien_s_s2_mmio_test.aln",
         "tests/alien_s_s2_mmio_test.aln",
+        "tests/run_alien_s_s2_atomics_test.aln",
+        "tests/alien_s_s2_atomics_selftest.aln",
         "tests/run_air_selftest.aln",
         "tests/run_air_m1_selftest.aln",
         "tests/run_air_m2_selftest.aln",
@@ -521,9 +546,9 @@ xrt_fmt_check_test_files_a() ->
         "tests/diff_scale_test.aln"
     ].
 
-%% Test sources and existing check descriptors formatter manifest, part 2.
+%% Test source formatter manifest, part 2 (plain repository-relative paths only).
 % local
-% -spec xrt_fmt_check_test_files_b() -> list(any()).
+% -spec xrt_fmt_check_test_files_b() -> list(string()).
 xrt_fmt_check_test_files_b() ->
     [
         "tests/datetime_test.aln",
@@ -584,6 +609,9 @@ xrt_fmt_check_test_files_b() ->
         "tests/git_test.aln",
         "tests/git_scale_test.aln",
         "tests/git_oracle_test.aln",
+        "tests/epi_pop_test.aln",
+        "tests/epi_pop_edge_test.aln",
+        "tests/epi_pop_review_test.aln",
         "tests/survival_test.aln",
         "tests/survival_edge_test.aln",
         "tests/survival_review_test.aln",
@@ -701,6 +729,14 @@ xrt_fmt_check_test_files_b() ->
         "tests/gif_webp_test.aln",
         "tests/gif_webp_hostile_test.aln",
         "tests/gif_oracle_test.aln",
+        "tests/media/run_media_tests.aln",
+        "tests/media/golden_test.aln",
+        "tests/media/png_mutants_test.aln",
+        "tests/media/vp8l_mutants_test.aln",
+        "tests/media/routing_scale_test.aln",
+        "tests/media/w5_camera_test.aln",
+        "tests/media/w5_admission_test.aln",
+        "tests/media/wasm_parity_test.aln",
         "tests/raft_test.aln",
         "tests/raft_hostile_test.aln",
         "tests/rope_crdt_test.aln",
@@ -783,9 +819,9 @@ xrt_fmt_check_test_files_b() ->
         "tests/quant_regress_test.aln"
     ].
 
-%% Test sources and existing check descriptors formatter manifest, part 3.
+%% Test source formatter manifest, part 3 (plain repository-relative paths only).
 % local
-% -spec xrt_fmt_check_test_files_c() -> list(any()).
+% -spec xrt_fmt_check_test_files_c() -> list(string()).
 xrt_fmt_check_test_files_c() ->
     [
         "tests/html5_test.aln",
@@ -812,11 +848,14 @@ xrt_fmt_check_test_files_c() ->
         "tests/queue_rely_test.aln",
         "tests/queue_rely_edge_test.aln",
         "tests/textidx_test.aln",
-        "tests/textidx_edge_test.aln"
+        "tests/textidx_edge_test.aln",
+        "tests/act_harness_common.aln",
+        "tests/act_auth_check.aln",
+        "tests/act_tcp_check.aln"
     ].
 
-%% Formatter manifest for test sources and existing check descriptors, in the runner's original order.
-% -spec xrt_fmt_check_test_files() -> list(any()).
+%% Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt.
+% -spec xrt_fmt_check_test_files() -> list(string()).
 xrt_fmt_check_test_files() ->
     (xrt_fmt_check_test_files_a() ++ (xrt_fmt_check_test_files_b() ++ xrt_fmt_check_test_files_c())).
 
@@ -878,7 +917,10 @@ xrt_wave1_lib_jobs_a() ->
         pkg_job("lib-sqlite-test", ["sqlite"]),
         pkg_job("lib-git-test", ["git"]),
         pkg_job("lib-flatbuffers-test", ["flatbuffers"]),
-        pkg_job("lib-cheb-test", ["cheb"])
+        pkg_job("lib-cheb-test", ["cheb"]),
+        pkg_job("lib-nurbs-test", ["nurbs"]),
+        pkg_job("lib-optics-ray-test", ["optics_ray"]),
+        pkg_job("lib-vector-test", ["vector"])
     ].
 
 %% List the second group of library jobs in submission order.
@@ -919,6 +961,7 @@ xrt_wave1_lib_jobs_b() ->
         pkg_job("lib-geodesy-test", ["geodesy"]),
         pkg_job("lib-gopt-test", ["gopt"]),
         pkg_job("lib-prox-opt-test", ["prox_opt"]),
+        pkg_job("lib-epi-pop-test", ["epi_pop"]),
         pkg_job("lib-survival-test", ["survival"]),
         pkg_job("lib-econ-test", ["econ"]),
         pkg_job("lib-milp-test", ["milp"]),
@@ -961,6 +1004,7 @@ xrt_wave1_lib_jobs_b() ->
         pkg_job("lib-binfmt-test", ["binfmt"]),
         pkg_job("lib-bpe-test", ["bpe"]),
         pkg_job("lib-audio-test", ["audio"]),
+        pkg_job("lib-audio-rt-test", ["audio_rt"]),
         pkg_job("lib-ot-test", ["ot"]),
         pkg_job("lib-tsdb-test", ["tsdb"]),
         pkg_job("lib-cp-test", ["cp"]),
@@ -975,6 +1019,7 @@ xrt_wave1_lib_jobs_b() ->
         pkg_job("lib-robo-test", ["robo"]),
         pkg_job("lib-x509-test", ["x509"]),
         pkg_job("lib-gif-test", ["gif"]),
+        pkg_job("lib-media-test", ["media"]),
         pkg_job("lib-automata-test", ["automata"]),
         pkg_job("lib-bio-test", ["bio"]),
         pkg_job("lib-raft-test", ["raft"]),

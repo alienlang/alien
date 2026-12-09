@@ -810,7 +810,7 @@
       ((and (stringp t0) (xa-typ-is-struct-p t0))
        (let ((tm (xa-sb-get-val (cat " ?typmeta:" (sub t0 7 (len t0))) st0)))
          (if (and (not (null tm)) (null (nth 3 tm)) (<= idx (xa-list-len (nth 2 tm))))
-           (cons (xa-gtyp-raw-eval (nth (- idx 1) (nth 2 tm)) nil st0 nil) dyn1)
+           (cons (xa-gtyp-raw-eval (nth (- idx 1) (nth 2 tm)) (xa-gtyp-tm-own-tmap tm) st0 nil) dyn1)
            (xa-gtyp-nom-at-type t0 idx tm st0 dyn1))))
       (t (xa-gtyp-vecref-neg-chk hn t0 idx state (xa-gtyp-eval-vecref-prim t0 dyn1))))))
 
@@ -944,7 +944,8 @@
     nil))
 
 ;; Check an `apply`-shaped call (`apply` or strict-mode `spawn`) against callee type `ft0`: rejects non-function or
-;; `functionp`-refined rigid callables with arguments, rejects untyped callables receiving typed `(pid ...)` under
+;; `functionp`-refined rigid callables with arguments (in every mode once the instance owes a negative effect
+;; obligation, `xa-gtyp-tp-fn-neg-chk`), rejects untyped callables receiving typed `(pid ...)` under
 ;; `--strict-types`, reconstructs positional arg types when typed pids participate, and checks claims/effects.
 (def xa-gtyp-eval-apply-like (hn args_orig arg_vals env state dyn)
   (let ((ft0 (xa-gtyp-deref (car arg_vals) (car dyn))))
@@ -960,7 +961,8 @@
                    (cat hn
                      (cat " functionp-refined type parameter of type "
                        (cat (xa-gtyp-fmt-eval ft0 (car dyn) nil) " with arguments under --strict-types")))))))
-           (let ((_sl0 (if (pairp args_orig) (xa-gtyp-chk-strict-lam-args (list (car args_orig)) nil state dyn) t)))
+           (let ((_ng (xa-gtyp-tp-fn-neg-chk hn ft0 state (car dyn)))
+                 (_sl0 (if (pairp args_orig) (xa-gtyp-chk-strict-lam-args (list (car args_orig)) nil state dyn) t)))
              (cons
                (cond
                  ((equal hn "spawn") "pid")
@@ -1015,12 +1017,12 @@
                                                (cat " spread argument must be a typed list under --strict-types, got "
                                                  (xa-gtyp-fmt-eval tl (car dyn) nil)))))))
                                      t))
-                              (dyn1 (xa-gtyp-chk-apply-claims (cdr arg_vals) rem-orig (nth 1 ft0) env state (nth 2 ap))))
+                              (dyn1 (xa-gtyp-chk-apply-claims hn (cdr arg_vals) rem-orig (nth 1 ft0) env state (nth 2 ap))))
                          (xa-gtyp-call-fn-type hn ft0 (nth 0 ap) (nth 1 ap) env state dyn1)))))
                   ((xa-vlu-type-has-vn-p ft0 (car dyn))
                    (xa-vlu-apply-vn hn ft0 args_orig arg_vals env state dyn))
                   (t
-                   (let ((dyn1 (xa-gtyp-chk-apply-claims (cdr arg_vals) rem-orig (nth 1 ft0) env state dyn)))
+                   (let ((dyn1 (xa-gtyp-chk-apply-claims hn (cdr arg_vals) rem-orig (nth 1 ft0) env state dyn)))
                      (xa-gtyp-call-fn-type hn ft0 (nth 1 ft0) nil env state dyn1))))))
          (if (equal hn "spawn") (cons "pid" (cdr r)) r)))
       (t nil))))

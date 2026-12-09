@@ -1,0 +1,299 @@
+;;; lib/media_yuv.aln -- Memory-safe 4:2:0 YUV (NV12/NV21/I420/YUV420_888) to RGBA8 conversion:
+;;; Alien Q14 ITU reference modes (proved by Lean P7) and libyuv C-path BT.601 mode (Wave 5).
+
+(module media_yuv
+  (export YuvRefMode RefBt601Limited RefBt601Full RefBt709Limited RefBt709Full
+          YuvMode YuvRef YuvLibyuvBt601
+          YuvIntoPlan yuvintoplan-p yuv-into-plan-min-len
+          yuv-to-rgba yuv-to-rgba-plan yuv-to-rgba-into-planned yuv-to-rgba-into
+          yuv-pixel-ref yuv-pixel-libyuv
+          yuv-convert-rows-into!)
+
+  (import result :as res)
+  (import media_geom :as mg)
+  (import media_frame :as mf)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public YUV conversion modes and opaque validated plan
+  ;; ---------------------------------------------------------------------------
+
+  ;; Four Alien Q14 ITU-R reference YUV->RGB modes proved by Lean P7.
+  (data YuvRefMode
+    (RefBt601Limited)
+    (RefBt601Full)
+    (RefBt709Limited)
+    (RefBt709Full))
+
+  ;; All five supported YUV->RGBA8 modes: four Q14 references plus libyuv C-path BT.601.
+  (data YuvMode
+    (YuvRef (m YuvRefMode))
+    (YuvLibyuvBt601))
+
+  ;; Opaque validated reused-destination plan (raw constructor private).
+  (struct YuvIntoPlan
+    (src mf/Frame)
+    (mode YuvMode)
+    (dst-off i64)
+    (dst-stride i64)
+    (min-len i64))
+
+  ;; Returns exact minimum required destination byte length for a validated YuvIntoPlan.
+  (def yuv-into-plan-min-len ((p YuvIntoPlan)) -> i64
+    (yuvintoplan-min-len p))
+
+  ;; Maps YuvRefMode to media_geom integer mode code (0..3).
+  (def- ref-mode-code ((m YuvRefMode)) -> i64
+    (match m
+      ((RefBt601Limited) 0)
+      ((RefBt601Full) 1)
+      ((RefBt709Limited) 2)
+      ((RefBt709Full) 3)))
+
+  ;; Maps YuvMode to integer code: 0..3 for Q14 reference modes, 4 for libyuv BT.601.
+  (def- mode-code ((mode YuvMode)) -> i64
+    (match mode
+      ((YuvRef m) (ref-mode-code m))
+      ((YuvLibyuvBt601) 4)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Single-pixel kernels (libyuv C-path BT.601 and proved Q14 reference)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Inline byte clamp to [0, 255] matching proved media_geom/clamp-u8 exactly.
+  (defmacro clamp-u8-inl (v)
+    `(let ((v# ,v)) (if (fx< v# 0) 0 (if (fx> v# 255) 255 v#))))
+
+  ;; Computes libyuv portable C BT.601 limited R, G, B and writes 4 RGBA bytes into dst[di..di+4) via u8-vec-set-u32.
+  (def- write-libyuv-px! ((dst !u8-vec) (di i64) (y i64) (u i64) (v i64)) -> !u8-vec
+    (let* ((y1 (fx- (fxshr (fx* (fx* y 257) 18997) 16) 1160))
+           (ui (fx- u 128))
+           (vi (fx- v 128))
+           (r (clamp-u8-inl (fxshr (fx+ y1 (fx* vi 102)) 6)))
+           (g (clamp-u8-inl (fxshr (fx- y1 (fx+ (fx* ui 25) (fx* vi 52))) 6)))
+           (b (clamp-u8-inl (fxshr (fx+ y1 (fx* ui 128)) 6)))
+           (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) 4278190080)))))
+      (u8-vec-set-u32 dst di px)))
+
+  ;; Writes 4 RGBA bytes for Q14 reference mode mcode (0..3) via proved media_geom roots and u8-vec-set-u32.
+  (def- write-ref-px! ((dst !u8-vec) (di i64) (y i64) (u i64) (v i64) (mcode i64)) -> !u8-vec
+    (let* ((r (mg/yuv-ref-r y v mcode))
+           (g (mg/yuv-ref-g y u v mcode))
+           (b (mg/yuv-ref-b y u mcode))
+           (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) 4278190080)))))
+      (u8-vec-set-u32 dst di px)))
+
+  ;; Validated 4:4:4 single-pixel Q14 reference helper returning packed 0xFFBBGGRR.
+  (def yuv-pixel-ref ((y i64) (u i64) (v i64) (mode YuvRefMode)) -> (res/Result i64 str)
+    (if (or (fx< y 0) (fx> y 255) (fx< u 0) (fx> u 255) (fx< v 0) (fx> v 255))
+      (res/Err "media: YUV sample out of 0..255")
+      (let* ((mc (ref-mode-code mode))
+             (r (mg/yuv-ref-r y v mc))
+             (g (mg/yuv-ref-g y u v mc))
+             (b (mg/yuv-ref-b y u mc)))
+        (res/Ok (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl 255 24))))))))
+
+  ;; Validated 4:4:4 single-pixel libyuv BT.601 helper returning packed 0xFFBBGGRR.
+  (def yuv-pixel-libyuv ((y i64) (u i64) (v i64)) -> (res/Result i64 str)
+    (if (or (fx< y 0) (fx> y 255) (fx< u 0) (fx> u 255) (fx< v 0) (fx> v 255))
+      (res/Err "media: YUV sample out of 0..255")
+      (let* ((y1 (fx- (fxshr (fx* (fx* y 257) 18997) 16) 1160))
+             (ui (fx- u 128))
+             (vi (fx- v 128))
+             (r (mg/clamp-u8 (fxshr (fx+ y1 (fx* vi 102)) 6)))
+             (g (mg/clamp-u8 (fxshr (fx- y1 (fx+ (fx* ui 25) (fx* vi 52))) 6)))
+             (b (mg/clamp-u8 (fxshr (fx+ y1 (fx* ui 128)) 6))))
+        (res/Ok (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl 255 24))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Zero-allocation row loops (2-pixel chroma reuse for libyuv + proved Q14 ref)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Hot libyuv BT.601 row loop processing 2 luma pixels per chroma pair via u8-vec-u16-at and u8-vec-set-u32.
+  (def- row-libyuv! ((dst !u8-vec) (doff i64) (ybuf u8-vec) (yoff i64)
+                     (ubuf u8-vec) (uoff i64) (vbuf u8-vec) (voff i64)
+                     (cps i64) (x i64) (w i64)) -> !u8-vec
+    (cond
+      ((fx>= x w) dst)
+      ((fx< (fx+ x 1) w)
+       (let* ((co (fx* (fxshr x 1) cps))
+              (u (u8-vec-ref ubuf (fx+ uoff co)))
+              (v (u8-vec-ref vbuf (fx+ voff co)))
+              (ui (fx- u 128))
+              (vi (fx- v 128))
+              (rv (fx* vi 102))
+              (gv (fx+ (fx* ui 25) (fx* vi 52)))
+              (bu (fx* ui 128))
+              (y2 (u8-vec-u16-at ybuf (fx+ yoff x)))
+              (ya (fxand y2 255))
+              (yb (fxshr y2 8))
+              (y1a (fx- (fxshr (fx* (fx* ya 257) 18997) 16) 1160))
+              (y1b (fx- (fxshr (fx* (fx* yb 257) 18997) 16) 1160))
+              (ra (clamp-u8-inl (fxshr (fx+ y1a rv) 6)))
+              (ga (clamp-u8-inl (fxshr (fx- y1a gv) 6)))
+              (ba (clamp-u8-inl (fxshr (fx+ y1a bu) 6)))
+              (rb (clamp-u8-inl (fxshr (fx+ y1b rv) 6)))
+              (gb (clamp-u8-inl (fxshr (fx- y1b gv) 6)))
+              (bb (clamp-u8-inl (fxshr (fx+ y1b bu) 6)))
+              (pa (fxor ra (fxor (fxshl ga 8) (fxor (fxshl ba 16) 4278190080))))
+              (pb (fxor rb (fxor (fxshl gb 8) (fxor (fxshl bb 16) 4278190080))))
+              (di (fx+ doff (fxshl x 2)))
+              ((d0 !u8-vec) (u8-vec-set-u32 dst di pa))
+              ((d1 !u8-vec) (u8-vec-set-u32 d0 (fx+ di 4) pb)))
+         (row-libyuv! d1 doff ybuf yoff ubuf uoff vbuf voff cps (fx+ x 2) w)))
+      (t
+       (let* ((co (fx* (fxshr x 1) cps))
+              (u (u8-vec-ref ubuf (fx+ uoff co)))
+              (v (u8-vec-ref vbuf (fx+ voff co)))
+              (ya (u8-vec-ref ybuf (fx+ yoff x))))
+         (write-libyuv-px! dst (fx+ doff (fxshl x 2)) ya u v)))))
+
+  ;; Q14 reference row loop processing 2 pixels per chroma pair via proved media_geom/yuv-ref-{r,g,b} and u8-vec-set-u32.
+  (def- row-ref! ((dst !u8-vec) (doff i64) (ybuf u8-vec) (yoff i64)
+                  (ubuf u8-vec) (uoff i64) (vbuf u8-vec) (voff i64)
+                  (cps i64) (mcode i64) (x i64) (w i64)) -> !u8-vec
+    (cond
+      ((fx>= x w) dst)
+      ((fx< (fx+ x 1) w)
+       (let* ((co (fx* (fxshr x 1) cps))
+              (u (u8-vec-ref ubuf (fx+ uoff co)))
+              (v (u8-vec-ref vbuf (fx+ voff co)))
+              (y2 (u8-vec-u16-at ybuf (fx+ yoff x)))
+              (di (fx+ doff (fxshl x 2)))
+              ((d0 !u8-vec) (write-ref-px! dst di (fxand y2 255) u v mcode))
+              ((d1 !u8-vec) (write-ref-px! d0 (fx+ di 4) (fxshr y2 8) u v mcode)))
+         (row-ref! d1 doff ybuf yoff ubuf uoff vbuf voff cps mcode (fx+ x 2) w)))
+      (t
+       (let* ((co (fx* (fxshr x 1) cps))
+              (ya (u8-vec-ref ybuf (fx+ yoff x)))
+              (u (u8-vec-ref ubuf (fx+ uoff co)))
+              (v (u8-vec-ref vbuf (fx+ voff co))))
+         (write-ref-px! dst (fx+ doff (fxshl x 2)) ya u v mcode)))))
+
+  ;; Converts rows y in [y, y1) from resolved Y, U, V plane addresses into affine dst.
+  (def- convert-rows-go! ((dst !u8-vec) (doff i64) (dstride i64)
+                          (ybuf u8-vec) (ybase i64) (ystride i64)
+                          (ubuf u8-vec) (ubase i64) (ustride i64)
+                          (vbuf u8-vec) (vbase i64) (vstride i64)
+                          (cps i64) (mcode i64) (w i64) (y0 i64) (y i64) (y1 i64)) -> !u8-vec
+    (if (fx>= y y1)
+      dst
+      (let* ((cy (fxshr y 1))
+             (yr (mg/plane-row-offset ybase ystride y))
+             (ur (mg/plane-row-offset ubase ustride cy))
+             (vr (mg/plane-row-offset vbase vstride cy))
+             (dr (mg/plane-row-offset doff dstride (fx- y y0)))
+             ((d1 !u8-vec)
+              (if (fx= mcode 4)
+                (row-libyuv! dst dr ybuf yr ubuf ur vbuf vr cps 0 w)
+                (row-ref! dst dr ybuf yr ubuf ur vbuf vr cps mcode 0 w))))
+        (convert-rows-go! d1 doff dstride ybuf ybase ystride ubuf ubase ustride
+                          vbuf vbase vstride cps mcode w y0 (fx+ y 1) y1))))
+
+  ;; Converts rows [y0, y1) of any validated 4:2:0 YUV Frame into affine dst[dst-off..] in place (totality-guarded).
+  (def yuv-convert-rows-into! ((src mf/Frame) (mode YuvMode) (y0 i64) (y1 i64)
+                               (dst !u8-vec) (dst-off i64) (dst-stride i64)) -> !u8-vec
+    (let* ((fmt (mf/frame-format src))
+           (w (mf/frame-width src))
+           (h (mf/frame-height src))
+           (rows (fx- y1 y0)))
+      (if (or (not (mf/format-is-yuv? fmt))
+              (fx< y0 0) (fx<= rows 0) (fx> y1 h)
+              (not (mg/plane-in-bounds? (u8-vec-len dst) dst-off rows dst-stride (fxshl w 2) 8589934592)))
+        dst
+        (let* ((mc (mode-code mode))
+               (py (mf/frame-plane src 0))
+               (ybuf (mf/frame-buffer src (mf/plane-slot py)))
+               (ybase (mf/plane-offset py))
+               (ystride (mf/plane-row-stride py)))
+          (cond
+            ((eq fmt 'nv12)
+             (let* ((pc (mf/frame-plane src 1))
+                    (cbuf (mf/frame-buffer src (mf/plane-slot pc)))
+                    (cbase (mf/plane-offset pc))
+                    (cstride (mf/plane-row-stride pc)))
+               (convert-rows-go! dst dst-off dst-stride ybuf ybase ystride
+                                 cbuf cbase cstride cbuf (fx+ cbase 1) cstride 2 mc w y0 y0 y1)))
+            ((eq fmt 'nv21)
+             (let* ((pc (mf/frame-plane src 1))
+                    (cbuf (mf/frame-buffer src (mf/plane-slot pc)))
+                    (cbase (mf/plane-offset pc))
+                    (cstride (mf/plane-row-stride pc)))
+               (convert-rows-go! dst dst-off dst-stride ybuf ybase ystride
+                                 cbuf (fx+ cbase 1) cstride cbuf cbase cstride 2 mc w y0 y0 y1)))
+            (t
+             (let* ((pu (mf/frame-plane src 1))
+                    (pv (mf/frame-plane src 2))
+                    (ubuf (mf/frame-buffer src (mf/plane-slot pu)))
+                    (vbuf (mf/frame-buffer src (mf/plane-slot pv))))
+               (convert-rows-go! dst dst-off dst-stride ybuf ybase ystride
+                                 ubuf (mf/plane-offset pu) (mf/plane-row-stride pu)
+                                 vbuf (mf/plane-offset pv) (mf/plane-row-stride pv)
+                                 (mf/plane-pixel-stride pu) mc w y0 y0 y1))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public allocating and reused-destination YUV->RGBA8 entry points
+  ;; ---------------------------------------------------------------------------
+
+  ;; Allocates and converts a validated 4:2:0 YUV Frame into a straight-alpha rgba8 Frame.
+  (def yuv-to-rgba ((src mf/Frame) (mode YuvMode) (flim mf/FrameLimits) (plim mf/PipelineLimits)) -> (res/Result mf/Frame str)
+    (if (not (mf/format-is-yuv? (mf/frame-format src)))
+      (res/Err "media: yuv-to-rgba requires nv12, nv21, i420, or yuv420-888")
+      (let* ((w (mf/frame-width src))
+             (h (mf/frame-height src))
+             (nbytes (mg/check-dims-bytes w h 4 8
+                       (mf/framelimits-max-width flim) (mf/framelimits-max-height flim)
+                       (mf/framelimits-max-pixels flim) (mf/framelimits-max-bytes flim))))
+        (cond
+          ((fx< nbytes 0) (res/Err "media: yuv-to-rgba output exceeds frame limits"))
+          ((fx> nbytes 268435456) (res/Err "media: yuv-to-rgba output exceeds 256 MiB single-vector limit"))
+          (t
+           (let ((wb (mf/sat-bytes-add (mf/cap-align nbytes) (mf/media-frame-meta-bytes)))
+                 (wk (mf/sat-work-add 16 (mf/sat-work-mul 16 (mf/sat-work-mul w h)))))
+             (cond
+               ((fx> wb (mf/pipelinelimits-max-working-bytes plim))
+                (res/Err "media: yuv-to-rgba working bytes exceed limit"))
+               ((fx> wk (mf/pipelinelimits-max-work plim))
+                (res/Err "media: yuv-to-rgba work exceeds limit"))
+               (t
+                (let (((out !u8-vec) (yuv-convert-rows-into! src mode 0 h (u8-vec-make nbytes 0) 0 (fxshl w 2))))
+                  (mf/frame-make-packed w h 'rgba8 out flim))))))))))
+
+  ;; Validates reused-destination YUV->RGBA8 parameters without consuming caller's !u8-vec.
+  (def yuv-to-rgba-plan ((src mf/Frame) (mode YuvMode) (dst-len i64) (dst-off i64) (dst-stride i64)
+                         (plim mf/PipelineLimits)) -> (res/Result YuvIntoPlan str)
+    (if (not (mf/format-is-yuv? (mf/frame-format src)))
+      (res/Err "media: yuv-to-rgba-plan requires nv12, nv21, i420, or yuv420-888")
+      (let* ((w (mf/frame-width src))
+             (h (mf/frame-height src))
+             (rspan (fxshl w 2)))
+        (cond
+          ((or (fx< dst-len 0) (fx> dst-len 268435456))
+           (res/Err "media: destination length exceeds 256 MiB single-vector limit"))
+          ((not (mg/plane-in-bounds? dst-len dst-off h dst-stride rspan 8589934592))
+           (res/Err "media: destination span out of bounds"))
+          (t
+           (let ((wk (mf/sat-work-add 16 (mf/sat-work-mul 16 (mf/sat-work-mul w h)))))
+             (cond
+               ((fx> 128 (mf/pipelinelimits-max-working-bytes plim))
+                (res/Err "media: yuv-to-rgba-plan working bytes exceed limit"))
+               ((fx> wk (mf/pipelinelimits-max-work plim))
+                (res/Err "media: yuv-to-rgba-plan work exceeds limit"))
+               (t
+                (let ((min-len (fx+ dst-off (mg/plane-total-span h dst-stride rspan))))
+                  (res/Ok (make-YuvIntoPlan src mode dst-off dst-stride min-len)))))))))))
+
+  ;; Prevalidated in-place affine executor (O(1) untouched totality guard if dst is shorter than min-len).
+  (def yuv-to-rgba-into-planned ((plan YuvIntoPlan) (dst !u8-vec)) -> !u8-vec
+    (if (fx< (u8-vec-len dst) (yuvintoplan-min-len plan))
+      dst
+      (let ((src (yuvintoplan-src plan)))
+        (yuv-convert-rows-into! src (yuvintoplan-mode plan) 0 (mf/frame-height src)
+                                dst (yuvintoplan-dst-off plan) (yuvintoplan-dst-stride plan)))))
+
+  ;; Single-call Result wrapper delegating to yuv-to-rgba-plan and yuv-to-rgba-into-planned.
+  (def yuv-to-rgba-into ((src mf/Frame) (mode YuvMode) (dst !u8-vec) (dst-off i64) (dst-stride i64)
+                         (plim mf/PipelineLimits)) -> (res/Result u8-vec str)
+    (match (yuv-to-rgba-plan src mode (u8-vec-len dst) dst-off dst-stride plim)
+      ((res/Err e) (res/Err e))
+      ((res/Ok plan) (res/Ok (yuv-to-rgba-into-planned plan dst)))))
+)

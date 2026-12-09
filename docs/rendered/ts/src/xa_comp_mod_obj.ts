@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 131 fns, 0 structs | 11 effectful]
+// [Alien pure view (ts) | 145 fns, 0 structs | 16 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -434,25 +434,61 @@ export function xaObjPickEntryLbl(fnLblMap: unknown): unknown {
   }
 }
 
-/** Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod. */
+/**
+ * Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod; checked
+ * builds re-check each peepholed function, since the post-emission check inside the backend precedes the peephole.
+ */
 // local
-function xaObjX64CompileFnsTdLoop(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, td: unknown, nogc: unknown, nhrCtx: unknown, acc: unknown): unknown {
+function xaObjX64CompileFnsTdLoop(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, td: unknown, checkP: unknown, nogc: unknown, nhrCtx: unknown, fpre: unknown, acc: unknown): unknown {
   if ((funcs === null)) {
     return cons(cmod, reverse(acc));
   } else {
-    const res = xaBeX64CompileFnTdNhr(head(funcs), fnLblMap, dataMap, cmod, null, null, raTgt, td, nogc, nhrCtx);
+    const res = (
+      al_truthy(fpre)
+        ? xaBeX64CompileFnLegalized(
+          xaBeX64LegalizeFpx(head(funcs), fpre, true),
+          fnLblMap,
+          dataMap,
+          cmod,
+          null,
+          checkP,
+          raTgt,
+          null,
+          td,
+          nogc,
+          nhrCtx,
+          null
+        )
+        : xaBeX64CompileFnTdNhr(head(funcs), fnLblMap, dataMap, cmod, null, checkP, raTgt, td, nogc, nhrCtx)
+    );
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
     } else {
       const pl = tail(res);
-      return xaObjX64CompileFnsTdLoop(tail(funcs), fnLblMap, dataMap, xaCmodUpd(nth(1n, pl), _code, null), raTgt, td, nogc, nhrCtx, cons(xaPeepholeForMod(nth(0n, pl), nth(1n, pl)), acc));
+      const ir = xaPeepholeForMod(nth(0n, pl), nth(1n, pl));
+      const e = (al_truthy(checkP) ? xaBeX64FinalIrErr(xaAirFnName(head(funcs)), ir, nth(2n, pl)) : null);
+      if (al_truthy(e)) {
+        throw new Error(e);
+      } else {
+        return xaObjX64CompileFnsTdLoop(tail(funcs), fnLblMap, dataMap, xaCmodUpd(nth(1n, pl), _code, null), raTgt, td, checkP, nogc, nhrCtx, fpre, cons(ir, acc));
+      }
     }
   }
 }
 
 /** Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc and no-heap-regs facts. */
 export function xaObjX64CompileFnsTd(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, td: unknown, acc: unknown): unknown {
-  return xaObjX64CompileFnsTdLoop(funcs, fnLblMap, dataMap, cmod, raTgt, td, xaBeX64ComputeNogcFns(funcs), xaBeX64MkNhrCtx(funcs, raTgt), acc);
+  return xaObjX64CompileFnsTdIr(funcs, fnLblMap, dataMap, cmod, raTgt, td, null, acc);
+}
+
+/** Compile x86-64 user functions with optional backend IR checks. */
+export function xaObjX64CompileFnsTdIr(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, td: unknown, checkP: unknown, acc: unknown): unknown {
+  return xaObjX64CompileFnsTdLoop(funcs, xaBeX64FpxLabelMap(fnLblMap), dataMap, cmod, raTgt, td, checkP, xaBeX64ComputeNogcFns(funcs), xaBeX64MkNhrCtx(funcs, raTgt), null, acc);
+}
+
+/** Runtime object bodies inherit requirements derived from the full target runtime, never the shaken subset. */
+export function xaObjX64CompileRtTd(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, td: unknown): unknown {
+  return xaObjX64CompileFnsTdLoop(funcs, fnLblMap, dataMap, cmod, raTgt, td, null, xaBeX64ComputeNogcFns(funcs), xaBeX64MkNhrCtx(funcs, raTgt), xaBeX64FpxPreconds(head(xaAirRtFullModAndLblMap(td))), null);
 }
 
 /** Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod. */
@@ -571,22 +607,22 @@ export function xaObjX64CollectExts(insts: unknown, defM: unknown, seen: unknown
 
 /** Compile a list of AIR-L functions to AArch64 IR lists for tgt-desc, threading cmod. */
 export function xaObjA64CompileFns(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, acc: unknown): unknown {
-  return xaObjA64CompileFnsNhr(funcs, fnLblMap, dataMap, cmod, raTgt, null, acc);
+  return xaObjA64CompileFnsNhr(funcs, fnLblMap, dataMap, cmod, raTgt, null, null, acc);
 }
 
 /** `xa-obj-a64-compile-fns` with AArch64 no-heap-regs facts `nhr` (a module map from `xa-be-a64-user-nhr-fns`, or nil). */
-export function xaObjA64CompileFnsNhr(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, nhr: unknown, acc: unknown): unknown {
+export function xaObjA64CompileFnsNhr(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, raTgt: unknown, nhr: unknown, checkP: unknown, acc: unknown): unknown {
   if ((funcs === null)) {
     return cons(cmod, reverse(acc));
   } else {
-    const res = xaBeA64CompileFnWithTgtSvNhr(head(funcs), fnLblMap, dataMap, cmod, null, null, raTgt, null, nhr);
+    const res = xaBeA64CompileFnWithTgtSvNhr(head(funcs), fnLblMap, dataMap, cmod, null, checkP, raTgt, null, nhr);
     if (al_truthy(xaAirErrP(res))) {
       throw new Error(tail(res));
     } else {
       const pl = tail(res);
       const ir = nth(0n, pl);
       const ncmod = xaBeA64CmodResetCode(nth(1n, pl));
-      return xaObjA64CompileFnsNhr(tail(funcs), fnLblMap, dataMap, ncmod, raTgt, nhr, cons(ir, acc));
+      return xaObjA64CompileFnsNhr(tail(funcs), fnLblMap, dataMap, ncmod, raTgt, nhr, checkP, cons(ir, acc));
     }
   }
 }
@@ -852,14 +888,10 @@ function xaObjA64IrsRtRefs(irs: unknown, seen: unknown, acc: unknown): unknown {
   }
 }
 
-/** True when any routine in `fns` references `rt_sha256_blocks_shani` or `rt_crc32c_hw`. */
+/** Collect external runtime references from user and runtime modules for conditional x86-64 leaf emission. */
 // local
-function xaObjX64ShaniNeededP(lmod: unknown, rtMod: unknown): unknown {
-  const refs = xaAirRtShakeScanModFns(xaAirModFuncs(rtMod), xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null));
-  return (
-    al_bool((!(xaAirRtInListP("rt_sha256_blocks_shani", refs) === null))) ||
-    al_bool((!(xaAirRtInListP("rt_crc32c_hw", refs) === null)))
-  );
+function xaObjX64RtRefs(lmod: unknown, rtMod: unknown): unknown {
+  return xaAirRtShakeScanModFns(xaAirModFuncs(rtMod), xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null));
 }
 
 /** Emit 1-instruction x86-64 jump stubs mapping canonical ABI names to any retained compact alternatives. */
@@ -897,7 +929,7 @@ function xaObjA64CompactStubs(alts: unknown, rtFns: unknown, acc: unknown): unkn
 }
 
 /** Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options. */
-export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fnLblMap: unknown, dataMap: unknown, libP: unknown, libPfx: unknown, exps: unknown, exts: unknown, tgtDesc: unknown, nurseryBytes: unknown): unknown {
+export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fnLblMap: unknown, dataMap: unknown, libP: unknown, libPfx: unknown, exps: unknown, exts: unknown, tgtDesc: unknown, nurseryBytes: unknown, checkP: unknown): unknown {
   const tcR15P = ((!(tgtDesc === null)) ? xaTgtTcR15P(tgtDesc) : null);
   const win64P = ((!(tgtDesc === null)) ? xaTgtWin64AbiP(tgtDesc) : null);
   const raTgt = xaAirRaTargetForX64Td(tgtDesc);
@@ -908,7 +940,7 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
   const hasFfi = (al_bool((!(exps === null))) || (al_bool((!(exts === null))) || al_bool((!(cbs === null)))));
   const usesJitP = xaAirM4bModUsesJitP(lmod, bcloRefs0);
   const cmod1 = cmod0;
-  const ur = xaObjX64CompileFnsTd(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, tgtDesc, null);
+  const ur = xaObjX64CompileFnsTdIr(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, tgtDesc, checkP, null);
   const cmod2 = head(ur);
   const uIrs = tail(ur);
   const expIr = xaBeX64EmitExportCTrampsTd(exps, libPfx, tgtDesc, fnLblMap, libP, xaAirModFuncs(lmod), uIrs);
@@ -927,7 +959,7 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
   const rtModData = xaAirModData(rtMod);
   const rtDm = xaAirBuildDataMapLoop(rtModData, new Map());
   const pswap = xaObjX64AndroidPthreadSwap(((!(tgtDesc === null)) ? xaTgtAndroidP(tgtDesc) : null), xaAirModFuncs(rtMod));
-  const rr = xaObjX64CompileFnsTd(head(pswap), rtLblMap, rtDm, cmod2, raTgt, tgtDesc, null);
+  const rr = xaObjX64CompileRtTd(head(pswap), rtLblMap, rtDm, cmod2, raTgt, tgtDesc);
   const cmod3 = head(rr);
   const rtIrs = tail(rr);
   const ipr = xaObjX64InitProgramIrOpts(cmod3, topFn, tcR15P);
@@ -937,10 +969,16 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
   const t0 = xaAirM4bTrampCloIrOpts(null, tcR15P);
   const t1 = xaAirM4bTrampTryUnwindIrTd(t0, tcR15P, (al_truthy(libP) ? libP : hasFfi));
   const t2 = xaAirM4bTrampParSbIrTd(t1, tcR15P, ((!(tgtDesc === null)) ? xaTgtAndroidP(tgtDesc) : null));
-  const t3 = (
-    (al_truthy(usesJitP) || al_truthy(xaObjX64ShaniNeededP(lmod, rtMod)))
-      ? xaAirM4bTrampShaniIr(t2)
+  const tRefs = (al_truthy(usesJitP) ? null : xaObjX64RtRefs(lmod, rtMod));
+  const t2b = (
+    (al_truthy(usesJitP) || (!(xaAirRtInListP("rt_crc32c_hw", tRefs) === null)))
+      ? xaRtCrc32cHwOnto(t2)
       : t2
+  );
+  const t3 = (
+    (al_truthy(usesJitP) || (!(xaAirRtInListP("rt_sha256_blocks_shani", tRefs) === null)))
+      ? xaAirM4bTrampShaniOnlyIr(t2b)
+      : t2b
   );
   const cstubs = (
     (linkMode === null)
@@ -1065,7 +1103,7 @@ export function xaObjA64JitSyms(usesJitP: unknown, rtLblMap: unknown, trampIr: u
  * Compile AArch64 user/runtime IR and validate label/extern invariants, returning (code data bss-sz gdefs bss-lbls)
  * so `lmod`, `cmod`, `u-irs`, and `rt-irs` become unreachable before object assembly and serialization.
  */
-export function xaObjA64BuildIr(cmod0: unknown, lmod: unknown, topFn: unknown, fnLblMap: unknown, dataMap: unknown, libP: unknown, libPfx: unknown, minos: unknown, exps: unknown, exts: unknown, tgtDesc: unknown, nurseryBytes: unknown): unknown {
+export function xaObjA64BuildIr(cmod0: unknown, lmod: unknown, topFn: unknown, fnLblMap: unknown, dataMap: unknown, libP: unknown, libPfx: unknown, minos: unknown, exps: unknown, exts: unknown, tgtDesc: unknown, nurseryBytes: unknown, checkP: unknown): unknown {
   const appleP = xaTgtAppleP(tgtDesc);
   const bcloTbl = xaAirRtBcloTable();
   const bcloRefs0 = xaAirRtCollectBcloRefs(lmod, cmod0);
@@ -1075,7 +1113,7 @@ export function xaObjA64BuildIr(cmod0: unknown, lmod: unknown, topFn: unknown, f
   const usesJitP = xaAirM4bModUsesJitP(lmod, bcloRefs0);
   const cmod1 = cmod0;
   const raTgt = xaAirRaTargetA64();
-  const ur = xaObjA64CompileFnsNhr(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, xaBeA64UserNhrFns(xaAirModFuncs(lmod), cmod1), null);
+  const ur = xaObjA64CompileFnsNhr(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod1, raTgt, xaBeA64UserNhrFns(xaAirModFuncs(lmod), cmod1), checkP, null);
   const cmod2 = head(ur);
   const uIrs = tail(ur);
   const expIdx = (
@@ -1165,8 +1203,8 @@ export function xaObjA64BuildBundle(ir: unknown, libP: unknown, libPfx: unknown,
 }
 
 /** Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options. */
-export function xaObjFinishA64(cmod0: unknown, lmod: unknown, topFn: unknown, fnLblMap: unknown, dataMap: unknown, libP: unknown, libPfx: unknown, minos: unknown, sdk: unknown, exps: unknown, exts: unknown, tgtDesc: unknown, nurseryBytes: unknown): unknown {
-  const bundle = xaObjA64BuildBundle(xaObjA64BuildIr(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, minos, exps, exts, tgtDesc, nurseryBytes), libP, libPfx, minos, sdk, exts, tgtDesc);
+export function xaObjFinishA64(cmod0: unknown, lmod: unknown, topFn: unknown, fnLblMap: unknown, dataMap: unknown, libP: unknown, libPfx: unknown, minos: unknown, sdk: unknown, exps: unknown, exts: unknown, tgtDesc: unknown, nurseryBytes: unknown, checkP: unknown): unknown {
+  const bundle = xaObjA64BuildBundle(xaObjA64BuildIr(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, minos, exps, exts, tgtDesc, nurseryBytes, checkP), libP, libPfx, minos, sdk, exts, tgtDesc);
   if (al_truthy(xaTgtAppleP(tgtDesc))) {
     return xaObjMachoEmit(bundle);
   } else {
@@ -1356,31 +1394,27 @@ export function xaCompileAirObjOpts(forms: unknown, tgtDesc: unknown, outObjPath
  * Frontend, AIR-H lowering, and AIR-L optimization stage for object builds; returns only the minimized payload
  * `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
  */
-/** @caps (!io !fs !try !jit) */
-export function xaObjPrepLmod(forms: unknown, td: unknown, libP: unknown, pfx: unknown, hdrPath: unknown, modmapPath: unknown, minos: unknown, sdk: unknown, capsStr: unknown, shk: unknown, o2: unknown, contracts: unknown, tcMode: unknown, allowStash: unknown): unknown {
-  const hasHdr = (stringp(hdrPath) && al_bool((al_len(hdrPath) > 0n)));
-  const hasMm = (stringp(modmapPath) && al_bool((al_len(modmapPath) > 0n)));
-  const mtOpts = xaBeA64MtOptsWithLse(xaMtOptsMk(td, true, libP, pfx, minos, sdk), xaBeA64CliLseP());
-  const cmod0 = xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash);
+/** @caps (!io !try !jit) */
+export function xaObjPrepLmod(forms: unknown, td: unknown, libP: unknown, pfx: unknown, minos: unknown, sdk: unknown, capsStr: unknown, shk: unknown, o2: unknown, contracts: unknown, tcMode: unknown, allowStash: unknown): unknown {
+  return xaObjPrepLmodFpc(forms, td, libP, pfx, minos, sdk, capsStr, shk, o2, contracts, tcMode, allowStash, null);
+}
+
+/** `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback). */
+/** @caps (!io !try !jit) */
+export function xaObjPrepLmodFpc(forms: unknown, td: unknown, libP: unknown, pfx: unknown, minos: unknown, sdk: unknown, capsStr: unknown, shk: unknown, o2: unknown, contracts: unknown, tcMode: unknown, allowStash: unknown, fpContract: unknown): unknown {
+  const mtOpts = xaMtOptsMkCli(td, true, libP, pfx, minos, sdk, xaBeA64CliLseP());
+  const cmod0 = xaXaoCmodFpContractMode(
+    xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash),
+    fpContract
+  );
   const ffi = xaCmodFfi(cmod0);
   const exts = (pairp(ffi) ? head(ffi) : null);
   const exps = (pairp(ffi) ? tail(ffi) : null);
-  const _hdr = (al_truthy(hasHdr) ? writeFile(hdrPath, xaFfiEmitHeaderExt(exps, exts, pfx)) : null);
-  const _mm = (
-    al_truthy(hasMm)
-      ? writeFile(
-        modmapPath,
-        xaFfiEmitModulemap(
-          xaObjModmapName(pfx, hdrPath),
-          xaObjModmapHdrRef(modmapPath, hdrPath, xaObjSafeCwd())
-        )
-      )
-      : null
-  );
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
   const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["module", true, null]);
-  const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
+  const hmod0 = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
+  const hmod = (al_truthy(xaObjWasmNoSimdP(td)) ? xaObjNoLoopVecMod(hmod0) : hmod0);
   const modData = xaAirModData(hmod);
   const dataMap = xaAirBuildDataMapLoop(modData, new Map());
   const lmod = xaAirOptCompileHmodOpts(null, hmod, null);
@@ -1392,13 +1426,74 @@ export function xaObjPrepLmod(forms: unknown, td: unknown, libP: unknown, pfx: u
   return [cmod0p, lmod, topFn, fnLblMap, dataMap, exps, exts];
 }
 
+/** True when a wasm32 descriptor carries --wasm-no-simd (or the --wasm-embedded preset) in its slot-8 option map. */
+export function xaObjWasmNoSimdP(td: unknown): unknown {
+  const wo = nth(8n, td);
+  return (
+    (!(wo === null))
+      ? (al_truthy(xaTgtWasmP(td)) ? al_bool((!((wo.get("no-simd") ?? null) === null))) : null)
+      : null
+  );
+}
+
+/**
+ * Mark every user function `no-loop-vec` (the attribute of a `'no-vec` definition), so the AIR-L loop vectorizer
+ * keeps --wasm-no-simd loops scalar instead of emitting v.* ops the backend would reject.
+ */
+export function xaObjNoLoopVecMod(hmod: unknown): unknown {
+  return xaAirMkMod(
+    xaAirModName(hmod),
+    xaAirModData(hmod),
+    xaObjNoLoopVecFns(xaAirModFuncs(hmod), null),
+    xaAirModAttrs(hmod)
+  );
+}
+
+/** xa-obj-no-loop-vec-mod over a function list, preserving order. */
+export function xaObjNoLoopVecFns(fns: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return reverse(acc);
+  } else {
+    const f = head(fns);
+    return xaObjNoLoopVecFns(tail(fns), cons(
+      xaAirMkFn(
+        xaAirFnName(f),
+        xaAirFnParams(f),
+        xaAirFnRets(f),
+        xaAirFnEffects(f),
+        xaAirFnCaps(f),
+        xaAirFnBlocks(f),
+        xaAirFnValtbl(f),
+        xaAirFnValord(f),
+        xaAirFnBlkidx(f),
+        cons("no-loop-vec", xaAirFnAttrs(f))
+      ),
+      acc
+    ));
+  }
+}
+
+/**
+ * Test hook (`--call xa-obj-wasm-nosimd-check-cli -- IN.air`): compile every function of the AIR-L module in IN.air
+ * with the wasm32 backend under --wasm-no-simd, so an explicit SIMD op or a v128 value must fail closed.
+ */
+/** @caps (!io !fs-ro) */
+export function xaObjWasmNosimdCheckCli(): unknown {
+  const pr = xaAirParseMod(head(xaStdParseLisp(readFile(head(xaObjCliAfterDd(sysArgv()))))));
+  const m = (al_truthy(xaAirErrP(pr)) ? (() => { throw new Error(tail(pr)); })() : tail(pr));
+  const mc = mapPut(mapPut(mapPut(new Map(), "nogc", new Map()), "fns", new Map()), "wo", mapPut(new Map(), "no-simd", true));
+  xaBeWasmCompileFns(xaAirModFuncs(m), null, null, true, mc, null);
+  print("wasm32 --wasm-no-simd: compiled without SIMD");
+  return 0n;
+}
+
 /** Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes. */
-export function xaObjFinishIsa(prep: unknown, td: unknown, libP: unknown, pfx: unknown, minos: unknown, sdk: unknown, nurseryBytes: unknown): unknown {
+export function xaObjFinishIsa(prep: unknown, td: unknown, libP: unknown, pfx: unknown, minos: unknown, sdk: unknown, nurseryBytes: unknown, checkP: unknown): unknown {
   const isa = xaTgtIsa(td);
   if (al_equal(isa, "x86-64")) {
-    return xaObjFinishX64(nth(0n, prep), nth(1n, prep), nth(2n, prep), nth(3n, prep), nth(4n, prep), libP, pfx, nth(5n, prep), nth(6n, prep), td, nurseryBytes);
+    return xaObjFinishX64(nth(0n, prep), nth(1n, prep), nth(2n, prep), nth(3n, prep), nth(4n, prep), libP, pfx, nth(5n, prep), nth(6n, prep), td, nurseryBytes, checkP);
   } else if (al_equal(isa, "aarch64")) {
-    return xaObjFinishA64(nth(0n, prep), nth(1n, prep), nth(2n, prep), nth(3n, prep), nth(4n, prep), libP, pfx, minos, sdk, nth(5n, prep), nth(6n, prep), td, nurseryBytes);
+    return xaObjFinishA64(nth(0n, prep), nth(1n, prep), nth(2n, prep), nth(3n, prep), nth(4n, prep), libP, pfx, minos, sdk, nth(5n, prep), nth(6n, prep), td, nurseryBytes, checkP);
   } else if (al_equal(isa, "wasm32")) {
     return xaBeWasmCompileMod(
       nth(0n, prep),
@@ -1424,6 +1519,18 @@ export function xaObjFinishIsa(prep: unknown, td: unknown, libP: unknown, pfx: u
  */
 /** @caps (!io !fs !try !jit) */
 export function xaCompileAirObjOptsStash(forms: unknown, tgtDesc: unknown, outObjPath: unknown, libP: unknown, libPfx: unknown, hdrPath: unknown, modmapPath: unknown, minos: unknown, sdk: unknown, capsStr: unknown, shk: unknown, o2: unknown, contracts: unknown, tcMode: unknown, nurseryBytes: unknown, allowStash: unknown): unknown {
+  return xaCompileAirObjOptsIr(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, modmapPath, minos, sdk, capsStr, shk, o2, contracts, tcMode, nurseryBytes, allowStash, null);
+}
+
+/** Materialize and verify user AIR before dispatching to the checked native object backend. */
+/** @caps (!io !fs !try !jit) */
+export function xaCompileAirObjOptsIr(forms: unknown, tgtDesc: unknown, outObjPath: unknown, libP: unknown, libPfx: unknown, hdrPath: unknown, modmapPath: unknown, minos: unknown, sdk: unknown, capsStr: unknown, shk: unknown, o2: unknown, contracts: unknown, tcMode: unknown, nurseryBytes: unknown, allowStash: unknown, checkP: unknown): unknown {
+  return xaCompileAirObjOptsIrFpc(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, modmapPath, minos, sdk, capsStr, shk, o2, contracts, tcMode, nurseryBytes, allowStash, checkP, null);
+}
+
+/** `xa-compile-air-obj-opts-ir` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil`). */
+/** @caps (!io !fs !try !jit) */
+export function xaCompileAirObjOptsIrFpc(forms: unknown, tgtDesc: unknown, outObjPath: unknown, libP: unknown, libPfx: unknown, hdrPath: unknown, modmapPath: unknown, minos: unknown, sdk: unknown, capsStr: unknown, shk: unknown, o2: unknown, contracts: unknown, tcMode: unknown, nurseryBytes: unknown, allowStash: unknown, checkP: unknown, fpContract: unknown): unknown {
   const td = (stringp(tgtDesc) ? xaTgtLookup(tgtDesc) : tgtDesc);
   const _tchk = (
     (td === null)
@@ -1443,7 +1550,27 @@ export function xaCompileAirObjOptsStash(forms: unknown, tgtDesc: unknown, outOb
       : true
   );
   const pfx = (stringp(libPfx) ? libPfx : "");
-  const objBytes = xaObjFinishIsa(xaObjPrepLmod(forms, td, libP, pfx, hdrPath, modmapPath, minos, sdk, capsStr, shk, o2, contracts, tcMode, allowStash), td, libP, pfx, minos, sdk, nurseryBytes);
+  const _vchk = (
+    (al_truthy(checkP) && al_truthy(xaTgtWasmP(td)))
+      ? (() => { throw new Error("--verify-ir is not supported for Wasm"); })()
+      : true
+  );
+  const prep = xaObjPrepLmodFpc(forms, td, libP, pfx, minos, sdk, capsStr, shk, o2, contracts, tcMode, allowStash, fpContract);
+  const ffi = (al_truthy(hasHdr) ? cons(nth(5n, prep), nth(6n, prep)) : null);
+  const _verify = (al_truthy(checkP) ? xaAirM4bVerifyUser(nth(1n, prep)) : true);
+  const objBytes = xaObjFinishIsa(prep, td, libP, pfx, minos, sdk, nurseryBytes, checkP);
+  if (al_truthy(hasHdr)) {
+    writeFile(hdrPath, xaFfiEmitHeaderExt(head(ffi), tail(ffi), pfx));
+  }
+  if (al_truthy(hasMm)) {
+    writeFile(
+      modmapPath,
+      xaFfiEmitModulemap(
+        xaObjModmapName(pfx, hdrPath),
+        xaObjModmapHdrRef(modmapPath, hdrPath, xaObjSafeCwd())
+      )
+    );
+  }
   xaObjWriteFile(outObjPath, objBytes);
   return outObjPath;
 }
@@ -1462,6 +1589,46 @@ export function xaObjCliAfterDd(av: unknown): unknown {
     return tail(av);
   } else {
     return xaObjCliAfterDd(tail(av));
+  }
+}
+
+/** Match the ELF/XAO verification flag only in the first slot after the real option delimiter. */
+// local
+function xaCliVerifyIrLoop(av: unknown): unknown {
+  if ((av === null)) {
+    return null;
+  } else {
+    const a = head(av);
+    const rest = tail(av);
+    if (al_equal(a, "--")) {
+      return (pairp(rest) && al_equal(head(rest), "--verify-ir"));
+    } else if (al_truthy(xaCliValFlagP(a))) {
+      if (pairp(rest)) {
+        return xaCliVerifyIrLoop(tail(rest));
+      } else {
+        return null;
+      }
+    } else {
+      return xaCliVerifyIrLoop(rest);
+    }
+  }
+}
+
+/**
+ * Read the opt-in driver flag, returning nil in Stage-0 where sys-argv is unavailable.
+ * Also serves as the CLI capability probe, so older compilers cannot silently skip verification.
+ */
+/** @caps (!io !try) */
+export function xaCliVerifyIrP(): unknown {
+  const r = xaTry(
+    (() => {
+      return sysArgv();
+    })
+  );
+  if ((al_eq(al_at(r, 0n), sym("ok")) && pairp(al_at(r, 1n)))) {
+    return xaCliVerifyIrLoop(tail(al_at(r, 1n)));
+  } else {
+    return null;
   }
 }
 
@@ -1491,62 +1658,130 @@ export function xaObjReadFormsLoop(paths: unknown, acc: unknown): unknown {
   }
 }
 
-/** Parse --call xa-compile-air-obj-cli -- ... argv into an options map. */
+/** Parse --call xa-compile-air-obj-cli -- ... argv into an options map (accepts nil opts as an empty map). */
 export function xaObjCliParse(av: unknown, opts: unknown): unknown {
+  const opts_2 = ((opts === null) ? new Map() : opts);
   if ((av === null)) {
-    return opts;
+    return opts_2;
   } else {
     const a = head(av);
     const rest = tail(av);
     if (al_equal(a, "--target")) {
-      return xaObjCliParse(tail(rest), mapPut(opts, "target", head(rest)));
+      return xaObjCliParse(tail(rest), mapPut(opts_2, "target", head(rest)));
     } else if (al_equal(a, "--out-obj")) {
-      return xaObjCliParse(tail(rest), mapPut(opts, "out-obj", head(rest)));
+      return xaObjCliParse(tail(rest), mapPut(opts_2, "out-obj", head(rest)));
     } else if (al_equal(a, "--gc-size")) {
       if ((rest === null)) {
         throw new Error("xa-compile-air-obj-cli: missing --gc-size value");
       } else {
-        return xaObjCliParse(tail(rest), mapPut(opts, "gc-size", head(rest)));
+        return xaObjCliParse(tail(rest), mapPut(opts_2, "gc-size", head(rest)));
       }
     } else if (al_equal(a, "--lib")) {
-      return xaObjCliParse(rest, mapPut(opts, "lib", true));
+      return xaObjCliParse(rest, mapPut(opts_2, "lib", true));
     } else if (al_equal(a, "--lib-prefix")) {
-      return xaObjCliParse(tail(rest), mapPut(opts, "lib-prefix", head(rest)));
+      return xaObjCliParse(tail(rest), mapPut(opts_2, "lib-prefix", head(rest)));
     } else if (al_equal(a, "--emit-header")) {
-      return xaObjCliParse(tail(rest), mapPut(opts, "emit-header", head(rest)));
+      return xaObjCliParse(tail(rest), mapPut(opts_2, "emit-header", head(rest)));
     } else if (al_equal(a, "--emit-modulemap")) {
-      return xaObjCliParse(tail(rest), mapPut(opts, "emit-modulemap", head(rest)));
+      return xaObjCliParse(tail(rest), mapPut(opts_2, "emit-modulemap", head(rest)));
     } else if (al_equal(a, "--minos")) {
-      return xaObjCliParse(tail(rest), mapPut(opts, "minos", head(rest)));
+      return xaObjCliParse(tail(rest), mapPut(opts_2, "minos", head(rest)));
     } else if (al_equal(a, "--sdk-version")) {
-      return xaObjCliParse(tail(rest), mapPut(opts, "sdk-version", head(rest)));
+      return xaObjCliParse(tail(rest), mapPut(opts_2, "sdk-version", head(rest)));
     } else if (al_equal(a, "-O1")) {
-      return xaObjCliParse(rest, mapPut(opts, "o2", null));
+      return xaObjCliParse(rest, mapPut(opts_2, "o2", null));
     } else if (al_equal(a, "-O2")) {
-      return xaObjCliParse(rest, mapPut(opts, "o2", true));
+      return xaObjCliParse(rest, mapPut(opts_2, "o2", true));
     } else if (al_equal(a, "--caps")) {
-      return xaObjCliParse(tail(rest), mapPut(opts, "caps", head(rest)));
+      return xaObjCliParse(tail(rest), mapPut(opts_2, "caps", head(rest)));
     } else if (al_equal(a, "--no-typecheck")) {
-      return xaObjCliParse(rest, mapPut(opts, "tc", true));
+      return xaObjCliParse(rest, mapPut(opts_2, "tc", true));
     } else if (al_equal(a, "--strict-types")) {
-      return xaObjCliParse(rest, mapPut(opts, "tc", sym("strict")));
+      return xaObjCliParse(rest, mapPut(opts_2, "tc", sym("strict")));
+    } else if (al_equal(a, "--strict-c-abi")) {
+      return xaObjCliParse(rest, mapPut(opts_2, "strict-c-abi", true));
     } else if (al_equal(a, "--shake")) {
-      return xaObjCliParse(rest, mapPut(opts, "shake", true));
+      return xaObjCliParse(rest, mapPut(opts_2, "shake", true));
     } else if (al_equal(a, "--no-shake")) {
-      return xaObjCliParse(rest, mapPut(opts, "shake", null));
+      return xaObjCliParse(rest, mapPut(opts_2, "shake", null));
     } else if (al_equal(a, "--check-contracts")) {
-      return xaObjCliParse(rest, mapPut(opts, "contracts", true));
+      return xaObjCliParse(rest, mapPut(opts_2, "contracts", true));
+    } else if (al_equal(a, "--verify-ir")) {
+      return xaObjCliParse(rest, mapPut(opts_2, "verify-ir", true));
+    } else if ((al_equal(a, "--fp-contract=fast") || al_equal(a, "--fp-contract=off"))) {
+      return xaObjCliParse(rest, mapPut(opts_2, "fp-contract", al_sub(a, 14n, al_len(a))));
     } else if (al_equal(a, "--eval-host")) {
-      return xaObjCliParse(rest, mapPut(opts, "eval-host", true));
+      return xaObjCliParse(rest, mapPut(opts_2, "eval-host", true));
     } else if ((al_equal(a, "--a64-lse") || al_equal(a, "--no-a64-lse"))) {
-      return xaObjCliParse(rest, mapPut(opts, "a64-lse", al_equal(a, "--a64-lse")));
+      return xaObjCliParse(rest, mapPut(opts_2, "a64-lse", al_equal(a, "--a64-lse")));
     } else if (al_equal(a, "--file")) {
-      return xaObjCliParse(tail(rest), mapPut(opts, "file", head(rest)));
+      return xaObjCliParse(tail(rest), mapPut(opts_2, "file", head(rest)));
     } else if (al_equal(a, "--aln-manifest")) {
-      return xaObjCliParse(tail(rest), mapPut(opts, "manifest", head(rest)));
+      return xaObjCliParse(tail(rest), mapPut(opts_2, "manifest", head(rest)));
+    } else if (((al_len(a) > 7n) && al_equal(al_sub(a, 0n, 7n), "--wasm-"))) {
+      return xaObjCliWasmOpt(a, rest, opts_2);
     } else {
-      return xaDwarfObjCliOpt(a, rest, opts);
+      return xaDwarfObjCliOpt(a, rest, opts_2);
     }
+  }
+}
+
+/** Return the value of option `k` parsed by `xa-obj-cli-parse` over argv list `av`. */
+export function xaObjCliParseGet(av: unknown, k: unknown): unknown {
+  return ((xaObjCliParse(av, null)).get(k) ?? null);
+}
+
+/** Parse a plain decimal wasm32 page count in 1..65536, failing closed on any non-digit or out-of-range value. */
+export function xaObjCliWasmPages(raw: unknown, flag: unknown): unknown {
+  const n = (
+    ((al_len(raw) === 0n) || (al_len(raw) > 5n) || (!(al_equal(stringFind(raw, ":", 0n), -1n))))
+      ? null
+      : xaParseUintUntil((raw + ":"), 0n, al_wrap((al_len(raw) + 1n)), 58n, 0n, null)
+  );
+  if (((n === null) || (n < 1n) || (n > 65536n))) {
+    throw new Error((flag + " expects a page count from 1 to 65536, got: " + raw));
+  } else {
+    return n;
+  }
+}
+
+/**
+ * Parse one opt-in wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
+ * --wasm-compact, --wasm-strip, --wasm-import-memory, --wasm-min-pages <1..65536>, --wasm-max-pages <1..65536>,
+ * and the --wasm-embedded preset (all five embedded flags, minimal pages unless set).
+ */
+export function xaObjCliWasmOpt(a: unknown, rest: unknown, opts: unknown): unknown {
+  const wo = (() => {
+    const m = (opts.get("wasm") ?? null);
+    if ((m === null)) {
+      return new Map();
+    } else {
+      return m;
+    }
+  })();
+  const k = al_sub(a, 7n, al_len(a));
+  if ((al_equal(k, "min-pages") || al_equal(k, "max-pages"))) {
+    const raw = ((rest === null) ? "" : head(rest));
+    const n = xaObjCliWasmPages(raw, a);
+    return xaObjCliParse(tail(rest), mapPut(opts, "wasm", mapPut(wo, k, n)));
+  } else if (al_equal(k, "embedded")) {
+    return xaObjCliParse(rest, mapPut(opts, "wasm", mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(wo, "min-pages", (() => {
+      const n = (wo.get("min-pages") ?? null);
+      if ((n === null)) {
+        return 1n;
+      } else {
+        return n;
+      }
+    })()), "no-eh", true), "no-simd", true), "no-tail-call", true), "compact", true), "strip", true)));
+  } else if ((al_equal(k, "no-eh") ||
+    al_equal(k, "no-simd") ||
+    al_equal(k, "no-tail-call") ||
+    al_equal(k, "compact") ||
+    al_equal(k, "strip") ||
+    al_equal(k, "import-memory"))) {
+    return xaObjCliParse(rest, mapPut(opts, "wasm", mapPut(wo, k, true)));
+  } else {
+    throw new Error(("xa-compile-air-obj-cli: unknown option: " + a));
   }
 }
 
@@ -1596,7 +1831,39 @@ export function xaCompileAirObjCli(): unknown {
   const man = (opts.get("manifest") ?? null);
   const fpath = (opts.get("file") ?? null);
   const paths = ((stringp(man) && (al_len(man) > 0n)) ? xaObjSplitLinesLoop(readFile(man), 0n, al_len(readFile(man)), "", null) : ((stringp(fpath) && (al_len(fpath) > 0n)) ? [fpath] : (() => { throw new Error("xa-compile-air-obj-cli: missing --file or --aln-manifest"); })()));
-  const td = xaTgtLookup((opts.get("target") ?? null));
+  const td0 = xaTgtLookup((opts.get("target") ?? null));
+  const wo = (opts.get("wasm") ?? null);
+  const _wchk = (
+    ((wo === null) || (pairp(td0) && al_truthy(xaTgtWasmP(td0))))
+      ? true
+      : (() => { throw new Error(("Target error: --wasm-* flags require a wasm32 target, got " + al_str((opts.get("target") ?? null)))); })()
+  );
+  const _ichk = (
+    ((!(wo === null)) && al_truthy((wo.get("import-memory") ?? null)) && al_truthy(xaTgtWasiP(td0)))
+      ? (() => { throw new Error("Target error: --wasm-import-memory requires wasm32-web (wasm32-unknown-unknown), not wasm32-wasi"); })()
+      : true
+  );
+  const _mchk = (
+    ((!(wo === null)) && numberp((wo.get("min-pages") ?? null)))
+      ? (() => {
+        const mn = (wo.get("min-pages") ?? null);
+        const mx = (() => {
+          const m = (wo.get("max-pages") ?? null);
+          if (numberp(m)) {
+            return m;
+          } else {
+            return xaBeWasmMaxPages();
+          }
+        })();
+        if ((mn > mx)) {
+          throw new Error(("--wasm-min-pages (" + al_str(mn) + ") exceeds --wasm-max-pages (" + al_str(mx) + ")"));
+        } else {
+          return true;
+        }
+      })()
+      : true
+  );
+  const td = ((wo === null) ? td0 : xaAppendFast(td0, [wo]));
   const libP = al_bool((!((opts.get("lib") ?? null) === null)));
   const libPfx = (opts.get("lib-prefix") ?? null);
   const hdr = (opts.get("emit-header") ?? null);
@@ -1608,8 +1875,15 @@ export function xaCompileAirObjCli(): unknown {
   const o2 = al_bool((!((opts.get("o2") ?? null) === null)));
   const contracts = al_bool((!((opts.get("contracts") ?? null) === null)));
   const tcMode = (opts.get("tc") ?? null);
-  const nurseryBytes = xaObjMainNurseryBytesTd((opts.get("gc-size") ?? null), td);
-  xaCompileAirObjOptsStash(xaObjReadFormsLoop(paths, null), td, outObj, libP, libPfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tcMode, nurseryBytes, al_bool((!((opts.get("eval-host") ?? null) === null))));
+  const gcsz = (
+    (((opts.get("gc-size") ?? null) === null) &&
+      (!(wo === null)) &&
+      al_truthy((wo.get("compact") ?? null)))
+      ? "65536"
+      : (opts.get("gc-size") ?? null)
+  );
+  const nurseryBytes = xaObjMainNurseryBytesTd(gcsz, td);
+  xaCompileAirObjOptsIrFpc(xaObjReadFormsLoop(paths, null), td, outObj, libP, libPfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tcMode, nurseryBytes, (opts.get("eval-host") ?? null), (opts.get("verify-ir") ?? null), (opts.get("fp-contract") ?? null));
   return xaDwarfObjCliPost(opts, outObj);
 }
 

@@ -2776,7 +2776,8 @@ export function xaO2CseBi2P(hn: unknown, args: unknown, rtenv: unknown, mset: un
         "bytes-skip-ws",
         "bytes-scan-atom",
         "bytes-u32-at",
-        "bytes-crc32c"
+        "bytes-crc32c",
+        "bytes-find-html-special"
       )
     );
   }
@@ -3786,18 +3787,18 @@ export function xaTypPredRefineFact(tp: unknown, tgt: unknown): unknown {
  * exact `int`, as `integerp` already does. Every other type, closed unions included (`xa-gtyp-or-refine-mem` refines
  * their `num` members the same way), goes to `xa-gtyp-narrow-pred-type` in its `xa-gtyp-narrow-canon` form.
  */
-export function xaGtypNarrowPredNum(bn: unknown, cur0: unknown, truth: unknown): unknown {
+export function xaGtypNarrowPredNum(bn: unknown, cur0: unknown, truth: unknown, st0: unknown): unknown {
   const cur = xaGtypNarrowCanon(cur0, null);
   const isopt = (pairp(cur) && al_equal(head(cur), "?"));
   const inner = (al_truthy(isopt) ? nth(1n, cur) : cur);
   if (((!(al_equal(inner, "num"))) || (xaGtypNarrowPredBnP(bn) === null))) {
-    return xaGtypNarrowPredType(bn, cur, truth);
+    return xaGtypNarrowPredType(bn, cur, truth, st0);
   } else if ((truth === null)) {
-    return xaGtypNarrowOrPred(bn, ["int", "f64"], isopt, null);
+    return xaGtypNarrowOrPred(bn, ["int", "f64"], isopt, null, st0);
   } else if (al_equal(bn, "numberp")) {
     return cons(true, "int");
   } else {
-    return xaGtypNarrowPredType(bn, cur, truth);
+    return xaGtypNarrowPredType(bn, cur, truth, st0);
   }
 }
 
@@ -3819,8 +3820,9 @@ export function xaGtypNarrowCanon(cur: unknown, opt: unknown): unknown {
 
 /**
  * Classifies a held `f64p` on a local of generic type `tp0` for `xa-gtyp-f64-refine`: `'f64` refines it to `f64`,
- * `'keep` leaves it to `xa-gtyp-narrow-pred-num` (type parameters, unresolved variables, unions), and `'dead` prunes
- * the branch, only for a type with no f64 value. `nil` is never an f64, so a nullable `(? T)` is dead exactly when `T` is.
+ * `'keep` leaves it to `xa-gtyp-narrow-pred-num` (type parameters, unresolved variables, unions, newtypes, which it
+ * reads through their erased base), and `'dead` prunes the branch, only for a type with no f64 value. `nil` is never
+ * an f64, so a nullable `(? T)` is dead exactly when `T` is.
  */
 export function xaGtypF64pKind(tp0: unknown, subst: unknown): unknown {
   const tp = xaGtypDeref(tp0, subst);
@@ -3828,6 +3830,8 @@ export function xaGtypF64pKind(tp0: unknown, subst: unknown): unknown {
   const in_ = (al_truthy(isopt) ? xaGtypDeref(nth(1n, tp), subst) : tp);
   if ((al_truthy(isopt) && pairp(in_) && al_equal(head(in_), "?"))) {
     return xaGtypF64pKind(in_, subst);
+  } else if (al_truthy(xaMtyNtMemberP(in_, xaSbGetVal(" ?st0", subst)))) {
+    return sym("keep");
   } else if (((in_ === null) ||
     al_equal(in_, 0n) ||
     al_truthy(xaStrIn(in_, "f64", "float", "any", "__err__", "num")))) {

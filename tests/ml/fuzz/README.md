@@ -3,12 +3,18 @@
 Each harness does `#define main alien_runtime_main` and `#include "../../../ext/ml/alien_ml_rt.c"`, so it calls the
 daemon's static functions directly. Nothing here is linked into the daemon.
 
-| Harness | Target | Oracle |
-|---|---|---|
-| `w3_prof_json_fuzz.c` | `rt_cuda_profile.h`: PROF_MARK validation (`rt_prof_valid_text`, `rt_prof_utf8`, < 128 bytes), raw `rt_prof_begin` names (verb, kernel and extension-op names, cut at 128 bytes), `rt_prof_begin_op` / `_compute` / graph / copy samples, fake CUDA events with fuzzed timings (NaN, Inf, negative, subnormal) and failures, the 8192-sample ring, `rt_prof_report`, `rt_prof_trace` | strict RFC 8259 parser (`w3_json_strict.h`) on every report (also after the wire's control-byte scrub) and trace; structure, counts, finite numbers, byte-exact name round trip; `rt_prof_utf8` checked differentially against the parser's UTF-8 decoder; no CUDA event leak |
-| `w3_ipc_line_fuzz.c` | whole V1 lines through the real `handle_line`, in process, on the mock driver (`w3_mock_cuda_ext.c`): BATCH_INLINE/BATCH_RUN with W2/XFORM/FLASH/LT bridge ops (`rt_w2_bridge_prescan`, `rt_w2_bridge_exec`), SAFETENSORS_* wire verbs, the path guard, jagged/moe/kv_quant/lora/dcn/pretrain/llama3/interact parsers, PROF_* | ASan/UBSan; every reply is one OK/ERR line without raw control bytes; every PROF_REPORT reply, PROF_EXPORT_CHROME file and final profile is strict JSON (no lenient mode: every name is wire-reachable); poisoned sessions are logged |
-| `w3_path_guard_fuzz.c` | `rt_path_guard.h` `rt_pg_resolve` / `rt_pg_create_tmp` / `rt_pg_commit_tmp` with hostile paths (`//`, `/./`, trailing `/`, `..`, > NAME_MAX, >= PATH_MAX, control bytes, dot-files, reserved names) and hostile `TMPDIR` / `ALIEN_ML_PATH_ROOTS` (odd separators, relative, `..`, `/`, overlong) | independent reference model: the parent fd is the lexical parent under the longest allowed root (no symlink followed, never outside the root), no foreign session dir, no write into a cache dir / dot-file / reserved name, no fd leak |
-| `w3_num_parse_fuzz.c` | `rt_parse_u64/i64/int/hex_u64`, `rt_fast_u64/int`, `rt_parse_scalar_val`, `rt_w2_split_ref`, `rt_st_parse_spec`, `rt_jag_parse_f`, `rt_jag_opts`, `rt_optim_parse_f64` | differential against strict reference grammars |
+- **`w3_prof_json_fuzz.c`:**
+  - **Target:** `rt_cuda_profile.h`: PROF_MARK validation (`rt_prof_valid_text`, `rt_prof_utf8`, < 128 bytes), raw `rt_prof_begin` names (verb, kernel and extension-op names, cut at 128 bytes), `rt_prof_begin_op` / `_compute` / graph / copy samples, fake CUDA events with fuzzed timings (NaN, Inf, negative, subnormal) and failures, the 8192-sample ring, `rt_prof_report`, `rt_prof_trace`
+  - **Oracle:** strict RFC 8259 parser (`w3_json_strict.h`) on every report (also after the wire's control-byte scrub) and trace; structure, counts, finite numbers, byte-exact name round trip; `rt_prof_utf8` checked differentially against the parser's UTF-8 decoder; no CUDA event leak
+- **`w3_ipc_line_fuzz.c`:**
+  - **Target:** whole V1 lines through the real `handle_line`, in process, on the mock driver (`w3_mock_cuda_ext.c`): BATCH_INLINE/BATCH_RUN with W2/XFORM/FLASH/LT bridge ops (`rt_w2_bridge_prescan`, `rt_w2_bridge_exec`), SAFETENSORS_* wire verbs, the path guard, jagged/moe/kv_quant/lora/dcn/pretrain/llama3/interact parsers, PROF_*
+  - **Oracle:** ASan/UBSan; every reply is one OK/ERR line without raw control bytes; every PROF_REPORT reply, PROF_EXPORT_CHROME file and final profile is strict JSON (no lenient mode: every name is wire-reachable); poisoned sessions are logged
+- **`w3_path_guard_fuzz.c`:**
+  - **Target:** `rt_path_guard.h` `rt_pg_resolve` / `rt_pg_create_tmp` / `rt_pg_commit_tmp` with hostile paths (`//`, `/./`, trailing `/`, `..`, > NAME_MAX, >= PATH_MAX, control bytes, dot-files, reserved names) and hostile `TMPDIR` / `ALIEN_ML_PATH_ROOTS` (odd separators, relative, `..`, `/`, overlong)
+  - **Oracle:** independent reference model: the parent fd is the lexical parent under the longest allowed root (no symlink followed, never outside the root), no foreign session dir, no write into a cache dir / dot-file / reserved name, no fd leak
+- **`w3_num_parse_fuzz.c`:**
+  - **Target:** `rt_parse_u64/i64/int/hex_u64`, `rt_fast_u64/int`, `rt_parse_scalar_val`, `rt_w2_split_ref`, `rt_st_parse_spec`, `rt_jag_parse_f`, `rt_jag_opts`, `rt_optim_parse_f64`
+  - **Oracle:** differential against strict reference grammars
 
 The mock driver extension zero-fills device memory, accepts every live stream, provides capture/graph/event/priority
 symbols, and caps "device" allocations (256 MiB each, 1 GiB live) so fuzzed sizes behave like a full GPU. Kernels

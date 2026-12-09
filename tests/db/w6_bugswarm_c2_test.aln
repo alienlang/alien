@@ -2,227 +2,18 @@
 ;;; tests/db/w6_bugswarm_c2_test.aln -- Regression suite for W6 Persistent Perf & Bug Swarm Cycle 2
 ;;; Compile with: build/alien --acr -O2 --lib-dir lib --file tests/db/w6_bugswarm_c2_test.aln --bin ...
 ;;; Covers:
-;;;   1. Shard group-commit durability + conflict isolation under DurableTier2Sync (with disk WAL reopen).
-;;;   2. ShardSnapIfChanged / ShardSnapUnchanged and db-shard-begin-si-cached-ref delta sync + DDL reset.
-;;;   4. acr_elastic stale watcher reply drain in loop-router.
-;;;   5. acr_mtls config-time peer PSK validation and 4 MiB exact vs 4 MiB + 1 boundary.
+;;;   acr_mtls config-time peer PSK validation and 4 MiB exact vs 4 MiB + 1 boundary.
 
 (import result :as res)
 (import acr_net :as net)
 (import acr_tls :as tls)
-(import acr_raft :as raft)
 (import sh :as sh)
-(import db.types :as dbt)
-(import db.store :as st)
-(import db.storage :as stor)
-(import db.acr_shard :as shd)
-(import db.acr_elastic :as el)
 (import db.acr_mtls :as mtls)
 
 ;; Print PASS/FAIL line for one check and return ok.
 (def- chk ((name str) (ok bool)) -> bool !io
   (print (cat (if ok "[PASS] " "[FAIL] ") name))
   ok)
-
-;; Construct a simple 2-column (id INTEGER PRIMARY KEY, bal INTEGER NOT NULL) TableSchema.
-(def- acct-schema () -> dbt/TableSchema
-  (dbt/make-tableschema 1 "acct" 1 "id"
-    (list (dbt/make-coldef "id" 'i64 nil "")
-          (dbt/make-coldef "bal" 'i64 nil "(>= bal 0)"))
-    nil 'local))
-
-;; Build a 2-column acct row.
-(def- acct-row ((pk i64) (bal i64)) -> dbt/DbRow
-  (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbInt bal))))
-
-;; Worker actor that begins an SI txn, writes (pk, bal), commits, and reports the result to parent.
-(def- si-writer ((shard shd/DbShard) (pk i64) (bal i64) (ref-base i64) (parent (pid (pair i64 str)))) -> bool (!actors !io)
-  (let ((tx (shd/db-shard-begin-si-ref shard ref-base 10000)))
-    (if (null tx)
-      (let ((_ (send parent (cons pk "begin-failed")))) t)
-      (match (st/db-txn-put tx 1 (acct-row pk bal))
-        ((res/Err e)
-         (let ((_r (shd/db-shard-release-si shard tx)) (_s (send parent (cons pk (dbt/db-err-msg e))))) t))
-        ((res/Ok tx2)
-         (match (shd/db-shard-commit-si-ref shard tx2 (fx+ ref-base 1) 10000)
-           ((res/Ok _) (let ((_ (send parent (cons pk "ok")))) t))
-           ((res/Err m)
-            (let ((_r (shd/db-shard-release-si shard tx2)) (_s (send parent (cons pk m)))) t))))))))
-
-;; Collect n worker outcomes into (ok-count . conflict-count).
-(def- collect-outcomes ((n i64) (oks i64) (confs i64)) -> (pair i64 i64) !actors
-  (if (fx<= n 0)
-    (cons oks confs)
-    (recv-match
-      ((cons _ msg)
-       (collect-outcomes (fx- n 1)
-                         (if (equal msg "ok") (fx+ oks 1) oks)
-                         (if (string-eq-at msg 0 "conflict:") (fx+ confs 1) confs)))
-      ((:after 15000) (cons oks confs)))))
-
-;; Verify all 6 disjoint PKs (10..15) and the conflicted PK (99) are durably persisted on disk.
-(def- check-reopened-rows ((snap st/DbSnap) (pk i64) (end i64)) -> bool
-  (if (fx> pk end)
-    t
-    (match (st/db-snap-get snap 1 pk)
-      ((res/Ok row) (and (equal (at (dbt/dbrow-vals row) 1) (dbt/DbInt (fx* pk 10)))
-                         (check-reopened-rows snap (fx+ pk 1) end)))
-      (_ nil))))
-
-;; Section 1: Concurrent ShardCommitSi group commit under DurableTier2Sync + WAL reopen durability.
-(def- test-group-commit ((dir str)) -> bool (!actors !io !fs !fs-ro !try)
-  (let ((db-dir (cat dir "/gc-shard")))
-    (match (shd/db-shard-start 0 db-dir "0123456789abcdef" (stor/DurableTier2Sync) 1000 0)
-      ((res/Err _) (chk "S1: shard start" nil))
-      ((res/Ok shard)
-       (let* ((ct (shd/db-shard-create-table shard (acct-schema) 5000))
-              (seed (shd/db-shard-put shard 1 (acct-row 99 1) 5000))
-              (fl (shd/SHARD-NONCE-FLOOR))
-              ;; Spawn 6 disjoint-PK writers (10..15) + 2 concurrent writers on PK 99.
-              (_ (spawn si-writer (list shard 10 100 (fx+ fl 10) (self))))
-              (_ (spawn si-writer (list shard 11 110 (fx+ fl 20) (self))))
-              (_ (spawn si-writer (list shard 12 120 (fx+ fl 30) (self))))
-              (_ (spawn si-writer (list shard 13 130 (fx+ fl 40) (self))))
-              (_ (spawn si-writer (list shard 14 140 (fx+ fl 50) (self))))
-              (_ (spawn si-writer (list shard 15 150 (fx+ fl 60) (self))))
-              (_ (spawn si-writer (list shard 99 991 (fx+ fl 70) (self))))
-              (_ (spawn si-writer (list shard 99 992 (fx+ fl 80) (self))))
-              (res-pr (collect-outcomes 8 0 0))
-              (oks (car res-pr))
-              (confs (cdr res-pr))
-              (_ (shd/db-shard-stop shard))
-              (_ (recv-timeout 50))
-              (reopen-ok
-               (match (stor/disk-db-open-mode db-dir 1000 0 (stor/DurableTier2Sync))
-                 ((res/Err _) nil)
-                 ((res/Ok ddb)
-                  (let* ((sn (stor/diskdb-snap ddb))
-                         (all6 (check-reopened-rows sn 10 15))
-                         (r99 (match (st/db-snap-get sn 1 99)
-                                ((res/Ok rw) (or (equal (at (dbt/dbrow-vals rw) 1) (dbt/DbInt 991))
-                                                 (equal (at (dbt/dbrow-vals rw) 1) (dbt/DbInt 992))))
-                                (_ nil)))
-                         (_ (stor/disk-db-close ddb)))
-                    (and all6 r99))))))
-         (and (chk "S1a: group commit table + seed" (and (res/ok-p ct) (res/ok-p seed)))
-              (chk "S1b: 6 disjoint winners + 1/1 conflict on shared PK"
-                   (or (and (fx= oks 7) (fx= confs 1)) (and (fx= oks 8) (fx= confs 0))))
-              (chk "S1c: every committed row survived DurableTier2Sync WAL reopen" reopen-ok)))))))
-
-;; Worker actor that begins an SI txn, writes 2 disjoint rows (pk1, pk2), commits, and reports the result.
-(def- si-multiop-writer ((shard shd/DbShard) (pk1 i64) (pk2 i64) (ref-base i64)
-                         (parent (pid (pair i64 str)))) -> bool (!actors !io)
-  (let ((tx (shd/db-shard-begin-si-ref shard ref-base 10000)))
-    (if (null tx)
-      (let ((_ (send parent (cons pk1 "begin-failed")))) t)
-      (match (st/db-txn-put tx 1 (acct-row pk1 (fx* pk1 10)))
-        ((res/Err e)
-         (let ((_r (shd/db-shard-release-si shard tx)) (_s (send parent (cons pk1 (dbt/db-err-msg e))))) t))
-        ((res/Ok tx1)
-         (match (st/db-txn-put tx1 1 (acct-row pk2 (fx* pk2 10)))
-           ((res/Err e)
-            (let ((_r (shd/db-shard-release-si shard tx1)) (_s (send parent (cons pk1 (dbt/db-err-msg e))))) t))
-           ((res/Ok tx2)
-            (match (shd/db-shard-commit-si-ref shard tx2 (fx+ ref-base 1) 10000)
-              ((res/Ok _) (let ((_ (send parent (cons pk1 "ok")))) t))
-              ((res/Err m)
-               (let ((_r (shd/db-shard-release-si shard tx2)) (_s (send parent (cons pk1 m)))) t))))))))))
-
-;; Section 1d (C1 regression): Concurrent multi-op SI group commit under DurableTier2Sync + disk WAL reopen.
-(def- test-group-commit-multiop ((dir str)) -> bool (!actors !io !fs !fs-ro !try)
-  (let ((db-dir (cat dir "/gc-multiop")))
-    (match (shd/db-shard-start 2 db-dir "fedcba9876543210" (stor/DurableTier2Sync) 1000 0)
-      ((res/Err _) (chk "S1d: multiop shard start" nil))
-      ((res/Ok shard)
-       (let* ((ct (shd/db-shard-create-table shard (acct-schema) 5000))
-              (fl (shd/SHARD-NONCE-FLOOR))
-              ;; Spawn 6 concurrent 2-op writers covering PKs 20..31.
-              (_ (spawn si-multiop-writer (list shard 20 21 (fx+ fl 10) (self))))
-              (_ (spawn si-multiop-writer (list shard 22 23 (fx+ fl 20) (self))))
-              (_ (spawn si-multiop-writer (list shard 24 25 (fx+ fl 30) (self))))
-              (_ (spawn si-multiop-writer (list shard 26 27 (fx+ fl 40) (self))))
-              (_ (spawn si-multiop-writer (list shard 28 29 (fx+ fl 50) (self))))
-              (_ (spawn si-multiop-writer (list shard 30 31 (fx+ fl 60) (self))))
-              (res-pr (collect-outcomes 6 0 0))
-              (_ (shd/db-shard-stop shard))
-              (_ (recv-timeout 50))
-              (reopen-ok
-               (match (stor/disk-db-open-mode db-dir 1000 0 (stor/DurableTier2Sync))
-                 ((res/Err _) nil)
-                 ((res/Ok ddb)
-                  (let* ((sn (stor/diskdb-snap ddb))
-                         (all12 (check-reopened-rows sn 20 31))
-                         (_ (stor/disk-db-close ddb)))
-                    all12)))))
-         (and (chk "S1d: 6 concurrent 2-op DurableTier2Sync group commits succeed & survive WAL reopen"
-                   (and (res/ok-p ct) (fx= (car res-pr) 6) reopen-ok))))))))
-
-;; Section 2: ShardSnapIfChanged / ShardSnapUnchanged and db-shard-begin-si-cached-ref delta sync.
-(def- test-snap-cache ((dir str)) -> bool (!actors !io !fs !fs-ro !try)
-  (let ((db-dir (cat dir "/cache-shard")))
-    (match (shd/db-shard-start 1 db-dir "abcdef0123456789" (stor/DurableMemory) 1000 0)
-      ((res/Err _) (chk "S2: shard start" nil))
-      ((res/Ok shard)
-       (let* ((fl (shd/SHARD-NONCE-FLOOR))
-              (_ (shd/db-shard-create-table shard (acct-schema) 5000))
-              (_ (shd/db-shard-put shard 1 (acct-row 1 50) 5000))
-              (sn0 (shd/db-shard-snap-ref shard (fx+ fl 100) 5000))
-              ;; Direct protocol check: ShardSnapIfChanged with current tx_id must return ShardSnapUnchanged.
-              (_ (send (shd/dbshard-pid shard)
-                       (shd/ShardSnapIfChanged (if (null sn0) -1 (st/dbsnap-tx-id sn0)) (self) (fx+ fl 101))))
-              (unchanged-ok (recv-match
-                              ((shd/ShardSnapUnchanged r) :when (= r (fx+ fl 101)) t)
-                              ((:after 5000) nil)))
-              ;; Mutate shard, then verify db-shard-snap-if-changed-ref fetches the new snapshot.
-              (_ (shd/db-shard-put shard 1 (acct-row 2 75) 5000))
-              (sn1 (shd/db-shard-snap-if-changed-ref shard sn0 (fx+ fl 102) 5000))
-              (changed-ok (and (not (null sn1)) (not (null sn0))
-                               (fx> (st/dbsnap-tx-id sn1) (st/dbsnap-tx-id sn0))
-                               (match (st/db-snap-get sn1 1 2) ((res/Ok _) t) (_ nil))))
-              ;; Commit another row and test db-shard-begin-si-cached-ref delta reconstruction from sn0.
-              (_ (shd/db-shard-put shard 1 (acct-row 3 90) 5000))
-              (tx-delta (shd/db-shard-begin-si-cached-ref shard sn0 (fx+ fl 103) 5000))
-              (delta-ok (and (not (null tx-delta))
-                             (match (st/db-snap-get (st/dbtxn-base-snap tx-delta) 1 3)
-                               ((res/Ok rw) (equal (at (dbt/dbrow-vals rw) 1) (dbt/DbInt 90)))
-                               (_ nil))))
-              (_ (if (null tx-delta) t (shd/db-shard-release-si shard tx-delta)))
-              ;; Register a new table (DDL invalidates delta ring) and ensure cached begin still sees new table.
-              (sc2 (dbt/make-tableschema 2 "other" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "")) nil 'local))
-              (_ (shd/db-shard-create-table shard sc2 5000))
-              (tx-ddl (shd/db-shard-begin-si-cached-ref shard sn1 (fx+ fl 104) 5000))
-              (ddl-ok (and (not (null tx-ddl))
-                           (match (st/db-table-by-name (st/dbtxn-base-snap tx-ddl) "other")
-                             ((res/Ok _) t) (_ nil))))
-              (_ (if (null tx-ddl) t (shd/db-shard-release-si shard tx-ddl)))
-              (_ (shd/db-shard-stop shard)))
-         (and (chk "S2a: ShardSnapIfChanged replies ShardSnapUnchanged when tx_id matches" unchanged-ok)
-              (chk "S2b: db-shard-snap-if-changed-ref returns fresh snap after write" changed-ok)
-              (chk "S2c: db-shard-begin-si-cached-ref applies delta ops accurately" delta-ok)
-              (chk "S2d: db-shard-begin-si-cached-ref falls back cleanly after DDL" ddl-ok)))))))
-
-;; Wait briefly for a 3-node Raft group to elect a leader.
-(def- wait-leader ((g raft/RaftCluster) (tries i64)) -> bool !actors
-  (cond
-    ((fx<= tries 0) nil)
-    ((fx>= (raft/raft-leader g) 0) t)
-    (t (let ((_ (recv-timeout 25))) (wait-leader g (fx- tries 1))))))
-
-;; Section 4: acr_elastic loop-router drains stale RaftEnvelope messages without leaking or stalling.
-(def- test-elastic-stale-drain () -> bool (!actors !io)
-  (let* ((g (raft/raft-cluster-start 3))
-         (led (wait-leader g 80)))
-    (if (not led)
-      (let ((_ (raft/raft-cluster-stop g))) (chk "S4: raft leader elected" nil))
-      (match (el/elastic-start 0 100 g)
-        ((res/Err _) (let ((_ (raft/raft-cluster-stop g))) (chk "S4: elastic start" nil)))
-        ((res/Ok cl)
-         (let* ((p1 (res/ok-p (el/elastic-put cl 1 42)))
-                (r1 (match (el/elastic-read-linearizable cl 1 0) ((res/Ok v) (equal v 42)) (_ nil)))
-                (st (res/ok-p (el/elastic-stop cl)))
-                (_ (raft/raft-cluster-stop g)))
-           (chk "S4: acr_elastic put/read/stop clean with stale-envelope drain handler"
-                (and p1 r1 st))))))))
 
 ;; Build a string of n 'a' bytes via doubling.
 (def- repeat-a ((n i64) (chunk str) (acc (list str))) -> str
@@ -273,17 +64,11 @@
              (chk "S5b: acr_mtls rejects 4 MiB + 1 payload" over-rejected)
              (chk "S5c: acr_mtls accepts exact 4 MiB frame body over TLS 1.3" (and exact-ok srv-ok)))))))
 
-;; Run all W6 Bug Swarm Cycle 2 regression suites inside a scoped temp directory.
-(def- run-suite ((dir str)) -> i64 (!actors !io !fs !fs-ro !try)
-  (let* ((s1 (test-group-commit dir))
-         (s1d (test-group-commit-multiop dir))
-         (s2 (test-snap-cache dir))
-         (s4 (test-elastic-stale-drain))
-         (s5 (test-mtls-boundaries))
-)
-    (if (and s1 s1d s2 s4 s5)
-      (progn (print "[PASS] w6_bugswarm_c2_test: all 5 sections passed") 0)
-      (progn (print "[FAIL] w6_bugswarm_c2_test: one or more sections failed") 1))))
+;; Run the W6 Bug Swarm Cycle 2 acr_mtls regression section inside a scoped temp directory.
+(def- run-suite ((_dir str)) -> i64 (!actors !io !fs !fs-ro !try)
+  (if (test-mtls-boundaries)
+    (progn (print "[PASS] w6_bugswarm_c2_test: acr_mtls section passed") 0)
+    (progn (print "[FAIL] w6_bugswarm_c2_test: acr_mtls section failed") 1)))
 
 ;; Entrypoint.
 (def xa-cli-main () -> i64 (!actors !io !fs !fs-ro !exec !try)

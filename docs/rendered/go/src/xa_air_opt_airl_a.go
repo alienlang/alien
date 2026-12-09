@@ -1229,7 +1229,6 @@ func xaAirOptLSrOverflow(insts []any, i int64, n int64, valtbl any, blocks any, 
 
 // Intra-block AIR-L strength reduction and simplification: constant folding, algebraic identities, tag0/fit61
 // tracking, val.bits/fix.word and sar/shl round-trips, add/sub reassociation, f64 box forwarding, and div/rem lowering.
-// local
 func xaAirOptLSrInsts(insts []any, i int64, n int64, valtbl any, blocks any, tag0M any, ci64M any, cb1M any, notB1M any, defM any, subst any, ext any, tmpId any, acc any, chg any) any {
 	if (i >= n) {
 		return []any{
@@ -2757,6 +2756,30 @@ func xaAirOptLSrBinopBits(insts []any, i int64, n int64, valtbl any, blocks any,
 			tmpId,
 			xaAirOptLSrAcc(insts, i, nins, acc, chg, true),
 			true,
+		)
+	} else if (!(xaAirOptLMatchMulK(opstr, a0, a1, ca, cb, defM, tag0M) == nil)) {
+		return xaAirOptLSrMulK(
+			insts,
+			i,
+			n,
+			valtbl,
+			blocks,
+			tag0M,
+			ci64M,
+			cb1M,
+			notB1M,
+			defM,
+			subst,
+			ext1,
+			tmpId,
+			acc,
+			chg,
+			d0,
+			dsts,
+			facts,
+			isrc,
+			attrs,
+			xaAirOptLMatchMulK(opstr, a0, a1, ca, cb, defM, tag0M),
 		)
 	} else if (!(xaAirOptLMatchBitReassoc(opstr, a0, a1, ca, cb, defM, tag0M) == nil)) {
 		br := xaAirOptLMatchBitReassoc(opstr, a0, a1, ca, cb, defM, tag0M)
@@ -4613,6 +4636,7 @@ func xaAirOptLSbposRtPureP(rtn any) any {
 				alEqual(rtn, "rt_b_bytes_skip_json_ws") ||
 				alEqual(rtn, "rt_b_bytes_find_byte") ||
 				alEqual(rtn, "rt_b_bytes_find_byte_in") ||
+				alEqual(rtn, "rt_b_bytes_find_html_special") ||
 				alEqual(rtn, "rt_b_bytes_u32_at") ||
 				alEqual(rtn, "rt_b_string_eq_at") ||
 				alEqual(rtn, "rt_b_char_code_at") ||

@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Refined flow from any into a union member, then out through a type pattern (it ran with -5 before).
+(newtype Port (i64 p (and (>= p 1) (<= p 65535))))
+(def- launder ((x any)) -> (or Port str) x)
+(def main () (match (launder -5) ((: p Port) (port-val p)) ((: s str) 0)))

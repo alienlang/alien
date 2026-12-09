@@ -212,18 +212,13 @@ static inline void rt_park_wake(_Atomic uint32_t *uaddr) {
 #define RT_HANDLE_GEN_MASK ((UINT64_C(1) << (60 - RT_HANDLE_SLOT_BITS)) - 1)
 #define RT_MAX_KERNEL_ARGS 64
 #define RT_MAX_BLOBS 2048
-#define RT_MAX_KERNELS 512
+#define RT_MAX_KERNELS 4096
 #define RT_MAX_PLANS 256
-/* CR5-W1: the device free-list pool must hold one buffer per plan op plus every plan input,
- * because PLAN_RUN's pre-capture warm-up keeps all op outputs live and then frees them into
- * cu_pool so the capture pass allocates nothing. A 2048-entry table silently forced every plan
- * above 2,048 ops (4,000+ op training steps) to run eagerly. RT_MAX_POOL is the table capacity,
- * 9216 == RT_PLAN_MAX_OPS + RT_PLAN_MAX_IO (static-asserted in rt_plan.h; 16 bytes per entry,
- * 144 KiB). Ordinary frees (eager plan expiry included) still park at most RT_POOL_EAGER_MAX
- * blocks; only PLAN_RUN's pre-capture warm-up may park its own outputs above that limit
- * (rt_cu_pool_limit), and PLAN_RUN trims the pool back to RT_POOL_EAGER_MAX entries once the
- * run ends, so a session never keeps more freed VRAM parked than before. */
-#define RT_MAX_POOL 9216
+/* The device free-list must hold one buffer per plan op plus every plan input during
+ * pre-capture warm-up (RT_PLAN_MAX_OPS + RT_PLAN_MAX_IO, asserted in rt_plan.h).
+ * Ordinary frees still park at most RT_POOL_EAGER_MAX blocks. PLAN_RUN trims the pool
+ * back to that limit after capture, so the larger table does not retain more idle VRAM. */
+#define RT_MAX_POOL 20480
 #define RT_POOL_EAGER_MAX 2048
 #define RT_HOST_POOL_MAX 256
 #define RT_HOST_POOL_MAX_BYTES (64ULL * 1024ULL * 1024ULL)
@@ -544,6 +539,10 @@ typedef struct {
     CUresult (*cuDeviceGetCount)(int *);
     CUresult (*cuDeviceGetName)(char *, int, CUdevice);
     CUresult (*cuDeviceGetAttribute)(int *, int, CUdevice);
+    CUresult (*cuFuncGetAttribute)(int *, int, CUfunction);
+    CUresult (*cuFuncSetAttribute)(CUfunction, int, int);
+    int max_smem_per_block;
+    int max_smem_per_block_optin;
     CUresult (*cuStreamWaitEvent)(CUstream, CUevent, unsigned int);
     CUresult (*cuEventElapsedTime)(float *, CUevent, CUevent);
     CUresult (*cuMemsetD8Async)(CUdeviceptr, unsigned char, size_t, CUstream);
@@ -557,6 +556,7 @@ typedef struct {
     /* Optional CUDA Graph driver symbols */
     CUresult (*cuStreamBeginCapture_v2)(CUstream, CUstreamCaptureMode);
     CUresult (*cuStreamEndCapture)(CUstream, CUgraph *);
+    CUresult (*cuStreamIsCapturing)(CUstream, int *);
     CUresult (*cuGraphInstantiateWithFlags)(CUgraphExec *, CUgraph, unsigned long long);
     CUresult (*cuGraphLaunch)(CUgraphExec, CUstream);
     CUresult (*cuGraphExecDestroy)(CUgraphExec);
@@ -741,6 +741,13 @@ typedef struct {
     /* Native W8A8 SmoothQuant INT8 Tensor Core state (rt_cuda_w8a8.h): opaque ctx + teardown hook */
     void *w8a8;
     void (*w8a8_teardown)(void *st);
+    /* Generic INT8 W8A16 / W8A8 quantized matmul state (rt_quant_matmul.h): opaque ctx + teardown hook */
+    void *qm_state;
+    void (*qm_teardown)(void *st);
+    /* Production cuBLASLt FP8 GEMM engine (rt_cublaslt_fp8.h / rt_ffi_fp8_lt.h) */
+    void *fp8_lt_state;
+    void (*fp8_lt_teardown)(void *st);
+    void (*fp8_lt_on_stream_free)(void *st, CUstream stream);
     /* Hardware 2:4 structured sparse tensor core engine (rt_cuda_sparse24.h) */
     void *sparse24;
     void (*sparse24_teardown)(void *st);
@@ -845,6 +852,15 @@ typedef struct {
     CUdeviceptr dev_ptr;
     uint64_t free_epoch;
 } CudaPoolEntry;
+
+/* CR11-W5: every device block rt_cuda_alloc_dev hands out while a plan's own CUDA Graph capture is
+ * open, so zero-copy pointer patching can prove a captured output buffer had exactly one owner. */
+typedef struct {
+    CUdeviceptr *ptrs;
+    size_t *bytes;
+    int n, cap;
+    bool active, overflow;
+} RtCgAllocLog;
 
 #define RT_MAX_CGRAPHS 258
 
@@ -1015,6 +1031,8 @@ typedef struct {
     AlienKernelGridFn cpu_grid_fn;
     CUmodule cu_mod;
     CUfunction cu_fn;
+    uint32_t static_smem_bytes;
+    uint32_t configured_max_dyn_smem;
     /* CR5-W1: nonzero when this PTX kernel is a generated axis-sum kernel that
      * rt_kernel_launch reroutes to the block-tiled column reduction (rt_cuda_colred.h). */
     uint8_t colred;
@@ -1030,7 +1048,7 @@ typedef struct {
 
 typedef struct RtCompiledPlan RtCompiledPlan;
 
-#define RT_PLAN_MMAP_MAX_IO_WORDS 16 /* covers RT_PLAN_MAX_IO == 1024 */
+#define RT_PLAN_MMAP_MAX_IO_WORDS 64 /* one bit per input up to RT_PLAN_MAX_IO */
 #define RT_PLAN_MMAP_EXT_INLINE 8
 
 typedef struct {
@@ -1092,6 +1110,27 @@ typedef struct {
     CudaPoolEntry cu_pool[RT_MAX_POOL];
     int cu_pool_len;
     size_t cu_pool_bytes;
+    /* CR11-W5: cap on idle cu_pool bytes (0 = unbounded; ALIEN_ML_CU_POOL_MAX_MB, CU_POOL_CAP or
+     * rt_ctx_set_pool_cap_mb) and reclaim telemetry: trims run, bytes and blocks they freed, and
+     * out-of-memory flushes of the whole pool before an allocation retry. */
+    size_t cu_pool_cap_bytes;
+    uint64_t cu_pool_trims;
+    uint64_t cu_pool_trimmed_bytes;
+    uint64_t cu_pool_evictions;
+    uint64_t cu_pool_oom_flushes;
+    /* Frees left before cap enforcement retries after a failed stream join (a busy comm stream). */
+    int cu_pool_cap_backoff;
+    /* Joins every stream and pending replay before pooled blocks go back to the driver (set by
+     * rt_cuda_init to rt_cu_pool_join; NULL leaves rt_cuda_retry_oom without a flush). */
+    bool (*cu_pool_join_fn)(void *st);
+    RtCgAllocLog cg_alloc_log;
+    /* CR11-W5: session totals of zero-copy CUDA Graph pointer patching (rt_cuda_cg_patch.h). */
+    uint64_t cg_patch_hits;
+    uint64_t cg_patch_fallbacks;
+    uint64_t cg_d2d_bytes_saved;
+    uint64_t cg_patch_node_sets;
+    uint64_t cg_patch_plans;
+    uint64_t cg_patch_rejects;
     /* External-input guard: a block allocated before CGRAPH_BEGIN and FREEd mid-capture is
      * parked here (not in cu_pool, where a later capture-time allocation could alias memory
      * the captured work reads on every replay) and drained right after the capture ends. */
@@ -1106,6 +1145,9 @@ typedef struct {
     uint64_t cuda_launches;
     uint64_t cuda_syncs;
     uint64_t cublas_calls;
+    uint64_t lt_tune_scratch_allocs;
+    uint8_t lt_no_stall_cache_state;      /* 0 = uncached, 1 = off, 2 = on */
+    unsigned int lt_tune_min_hits_cached; /* 0 = uncached, >= 1 = cached ALIEN_ML_LT_TUNE_MIN_HITS */
     double last_batch_ms;
     RtPool pool;
     RtSlot slots[RT_MAX_SLOTS];
@@ -1125,6 +1167,7 @@ typedef struct {
      * buffer and delta-checkpoint writer, freed by rt_etbe_shutdown when this context closes. */
     void *etbe_state;
     int ext_multi_depth;
+    void *jba_state; /* Tensor Core jagged attention/BMM state. */
     /* POSIX shared-memory SPSC RPC ring state */
     void *shm_base;
     size_t shm_size;
@@ -1182,6 +1225,15 @@ typedef struct {
     CUstream colred_ev_stream;
     CUstream dlpack_saved_stream;
     bool dlpack_stream_active;
+    CUevent dlpack_pool_ev;
+    CUstream dlpack_pool_stream;
+    bool dlpack_pool_ev_pending;
+    CUstream dlpack_eager_stream;
+    bool dlpack_eager_active;
+    CUdeviceptr dlpack_out_target_ptr;
+    size_t dlpack_out_target_bytes;
+    RtDtype dlpack_out_target_dtype;
+    bool dlpack_out_target_armed;
     RtExtDefer *ext_defers;
     int n_ext_defers;
     int cap_ext_defers;
@@ -1191,6 +1243,8 @@ typedef struct {
     int plan_pool_limit;
     /* CR8-W2: compute-stream epoch tracking for zero-race H2D overlap and small-upload sync contract. */
     uint64_t comp_epoch;
+    /* Set by rt_plan_async_mark; cleared once a full scan/join proves no plan has an unjoined async replay. */
+    bool plan_async_maybe;
     uint64_t comp_completed_epoch;
     uint64_t comp_any_slot_epoch;
     uint64_t last_alloc_free_epoch;
@@ -1235,12 +1289,38 @@ typedef bool (*RtDistSyncCommFn)(RtState *st, bool abort_on_timeout, bool only_w
                                  char *errcode, char *errbuf, size_t errsz);
 RT_MAYBE_UNUSED static RtDistSyncCommFn g_rt_dist_sync_comm_fn = NULL;
 
+/* Queries active CUDA stream capture state: 0 = not capturing, 1 = capturing, -1 = driver query fault.
+ * Maps CUDA_ERROR_STREAM_CAPTURE_IMPLICIT (906) to capturing (1) so legacy stream 0 is not poisoned. */
+static inline int rt_cuda_capture_state(const RtState *st) {
+    if (!st || !st->is_cuda) return 0;
+    if (st->cu.is_capturing) return 1;
+    if (st->cu.cuStreamIsCapturing) {
+        int cap_status = 0;
+        CUresult cr = st->cu.cuStreamIsCapturing(st->cu.stream, &cap_status);
+        if (cr == (CUresult)906) return 1; /* CUDA_ERROR_STREAM_CAPTURE_IMPLICIT */
+        if (cr != CUDA_SUCCESS) return -1;
+        if (cap_status != 0) return 1;
+    }
+    return 0;
+}
+
+/* Returns true iff st's active CUDA stream is confirmed capturing (runtime-owned OR caller-owned). */
+static inline bool rt_cuda_any_capturing(const RtState *st) {
+    return rt_cuda_capture_state(st) > 0;
+}
+
 /* A failed synchronization may leave queued writes or a faulted CUDA context.
  * Do not let a later RPC continue using those allocations. */
 static inline CUresult rt_cuda_sync(RtState *st) {
     /* Synchronizing a capturing stream is illegal and would invalidate the capture: report
-     * it as a recoverable error (the failing RPC aborts the capture) instead of poisoning. */
-    if (st->cu.is_capturing) return CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
+     * it as a recoverable error (the failing RPC aborts the capture) instead of poisoning.
+     * A sticky asynchronous CUDA fault reported by cuStreamIsCapturing MUST poison the session. */
+    int cap_st = rt_cuda_capture_state(st);
+    if (cap_st > 0) return CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
+    if (cap_st < 0) {
+        st->poisoned = true;
+        return (CUresult)999; /* CUDA_ERROR_UNKNOWN */
+    }
     /* Only drain per-PG NCCL comm streams that st->cu.stream actually depends on (via
      * DIST_COMM_WAIT or sync-op ordering). Unrelated tensor downloads/ops skip this
      * completely so they never block on or abort healthy in-flight collectives. */
@@ -1306,11 +1386,53 @@ static inline bool rt_cgraph_uses_live(const RtState *st, RtGraphUses u) {
 RT_MAYBE_UNUSED static const RtSlot *g_rt_l3_sem_slot;
 RT_MAYBE_UNUSED static bool g_rt_l3_sem_dirty = true;
 
+static inline bool rt_dlpack_pool_sync(RtState *st) {
+    if (!st->is_cuda || !st->cu.loaded) return true;
+    if (st->dlpack_eager_active && st->cu.cuStreamSynchronize) {
+        if (st->cu.cuStreamSynchronize(st->dlpack_eager_stream) != CUDA_SUCCESS) {
+            st->poisoned = true;
+            return false;
+        }
+        st->cuda_syncs++;
+    }
+    if (st->dlpack_pool_ev_pending && st->dlpack_pool_ev && st->cu.cuEventSynchronize) {
+        if (st->cu.cuEventSynchronize(st->dlpack_pool_ev) != CUDA_SUCCESS) {
+            st->poisoned = true;
+            return false;
+        }
+        st->cuda_syncs++;
+        st->dlpack_pool_ev_pending = false;
+    }
+    return true;
+}
+
+/* Orders stream after any pending DLPack pool event: uses zero-host-stall cuStreamWaitEvent on the
+ * same-stream path (guarding against ABA CUstream handle pointer reuse after cuStreamDestroy), or
+ * syncs the host when switching streams or when cuStreamWaitEvent is unavailable/fails. */
+static inline bool rt_dlpack_pool_wait_stream(RtState *st, CUstream stream) {
+    if (!st->is_cuda || !st->cu.loaded || st->cu.is_capturing || !st->dlpack_pool_ev_pending) return true;
+    if (st->dlpack_pool_stream != stream) {
+        return rt_dlpack_pool_sync(st);
+    }
+    if (st->dlpack_pool_ev && st->cu.cuStreamWaitEvent) {
+        if (st->cu.cuStreamWaitEvent(stream, st->dlpack_pool_ev, 0u) == CUDA_SUCCESS) {
+            return true;
+        }
+    }
+    return rt_dlpack_pool_sync(st);
+}
+
 static inline CUresult rt_cuda_retry_oom(RtState *st, CUdeviceptr *p, size_t alloc, CUresult r) {
     if (r != RT_CUDA_ERROR_OUT_OF_MEMORY || st->cu.is_capturing || st->cu_pool_len == 0) return r;
+    /* CR11-W5: a pooled block may still be read by queued work on any stream: join first. */
+    if (st->poisoned || !rt_dlpack_pool_sync(st)) return r;
+    if (!st->cu_pool_join_fn || !st->cu_pool_join_fn(st)) return r;
     for (int i = 0; i < st->cu_pool_len; ++i) {
         if (st->cu_pool[i].dev_ptr) (void)st->cu.cuMemFree_v2(st->cu_pool[i].dev_ptr);
     }
+    st->cu_pool_oom_flushes++; /* CR11-W5 */
+    st->cu_pool_trimmed_bytes += st->cu_pool_bytes;
+    st->cu_pool_evictions += (uint64_t)st->cu_pool_len;
     st->cu_pool_len = 0;
     st->cu_pool_bytes = 0;
     return st->cu.cuMemAlloc_v2(p, alloc);

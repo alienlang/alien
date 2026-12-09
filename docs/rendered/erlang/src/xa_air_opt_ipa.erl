@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 136 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 117 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_ipa_loop_opt_p/1, xa_air_ipa_has_handler_p/3, xa_air_ipa_callee_ok_p/2, xa_air_ipa_call_ok_p/2, xa_air_ipa_origin_name/1, xa_air_ipa_strip_clone_attrs/2, xa_air_ipa_clone_attrs/3, xa_air_ipa_drop_bmask/2, xa_air_ipa_fresh_name/3, xa_air_ipa_val_caps_ok_p/2, xa_air_ipa_ops_all_val_p/2, xa_air_ipa_ops_ref_p/2, xa_air_ipa_ops_ref_except_p/4, xa_air_ipa_repeat/3, xa_air_ipa_get_cnt/2, xa_air_ipa_clo_origin/3, xa_air_ipa_add_inc_ops/2, xa_air_ipa_collect_inc/4, xa_air_ipa_edges_all_in_p/3, xa_air_ipa_seed_bp/5, xa_air_ipa_seed_blks/5, xa_air_ipa_prune_bp/5, xa_air_ipa_alias_gfp/4, xa_air_ipa_hof_aliases/2, xa_air_ipa_hof_cls_inst/10, xa_air_ipa_hof_cls_insts/12, xa_air_ipa_hof_edge_ok_p/3, xa_air_ipa_hof_branch_ok_p/4, xa_air_ipa_hof_cls_term/12, xa_air_ipa_has_invoke_p/2, xa_air_ipa_hof_scan_blks/13, xa_air_ipa_hof_analyze/3, xa_air_ipa_drop_alias_params/3, xa_air_ipa_drop_alias_args/4, xa_air_ipa_hof_rw_blk_ref/6, xa_air_ipa_hof_rw_term_ops/7, xa_air_ipa_hof_rw_insts/10, xa_air_ipa_hof_rw_blks/14, xa_air_ipa_hof_clone/7, xa_air_ipa_pick_hof_arg/5, xa_air_ipa_get_lam_tgt/5, xa_air_ipa_get_hof_spec/8, xa_air_ipa_hof_rw_call/4, xa_air_ipa_hof_rw_tail/4, xa_air_ipa_hof_caller_insts/8, xa_air_ipa_hof_caller_blks/8, xa_air_ipa_drop_dead_clo_insts/6, xa_air_ipa_drop_dead_clo_blks/6, xa_air_ipa_top_init_p/1, xa_air_ipa_blks_clo_new_p/3, xa_air_ipa_insts_clo_new_p/3, xa_air_ipa_hof_caller/2, xa_air_ipa_spec_hof_loop/5, xa_air_ipa_spec_hof/2, xa_air_ipa_find_def_idx/4, xa_air_ipa_const_sym_of/2, xa_air_ipa_scan_raw_stores/10, xa_air_ipa_slots_list/4, xa_air_ipa_match_raw_ret/5, xa_air_ipa_match_ret_blk/3, xa_air_ipa_ret_scan_blks/8, xa_air_ipa_ret_shape_p/3, xa_air_ipa_ret_analyze/1, xa_air_ipa_drop_inst_idxs/5, xa_air_ipa_ret_clone_blks/5, xa_air_ipa_ret_clone/5, xa_air_ipa_var_escapes_insts_p/4, xa_air_ipa_var_escapes_p/4, xa_air_ipa_fresh_dsts/5, xa_air_ipa_emit_raw_stores/5, xa_air_ipa_emit_recon/7, xa_air_ipa_get_ret_spec/5, xa_air_ipa_ret_caller_insts/12, xa_air_ipa_ret_caller_blks/10, xa_air_ipa_ret_caller/2, xa_air_ipa_build_ret_info/2, xa_air_ipa_ret_sroa_loop/5, xa_air_ipa_ret_sroa/2, xa_air_opt_h_inline_update_cands/5, xa_air_opt_h_inline_has_site_p/5, xa_air_opt_h_inline_insts_site_p/5, xa_air_sroa_bx_rt_p/1, xa_air_sroa_bx_use_class/2, xa_air_sroa_bx_def_f64_p/4, xa_air_sroa_bx_region_op_p/1, xa_air_sroa_bx_param_f64s/2, xa_air_sroa_bx_param_names/2, xa_air_sroa_bx_raw_def_p/3, xa_air_sroa_bx_scan_insts/5, xa_air_sroa_bx_scan/6, xa_air_sroa_bx_bad_ops/2, xa_air_sroa_bx_dep/3, xa_air_sroa_bx_pinned_p/1, xa_air_sroa_bx_pinned_params/2, xa_air_sroa_bx_use_insts/4, xa_air_sroa_bx_use_edge/3, xa_air_sroa_bx_use_term/3, xa_air_sroa_bx_uses/5, xa_air_sroa_bx_close/4, xa_air_sroa_bx_seeds/3, xa_air_sroa_bx_root/3, xa_air_sroa_bx_proven_p/2, xa_air_sroa_bx_raw_p/2, xa_air_sroa_bx_chase/4, xa_air_sroa_bx_plan_ub/4, xa_air_sroa_bx_plan_bx/4, xa_air_sroa_bx_flat_put/3, xa_air_sroa_bx_flat_one/5, xa_air_sroa_bx_flatten/3, xa_air_sroa_bx_loads_insts/4, xa_air_sroa_bx_loads/4, xa_air_sroa_bx_win_ok_p/2, xa_air_sroa_bx_walk/9, xa_air_sroa_bx_check_loads/6, xa_air_sroa_bx_prune_loop/4, xa_air_sroa_bx_prune_loads/4, xa_air_sroa_bx_nuse/2, xa_air_sroa_bx_count_ops/3, xa_air_sroa_bx_inst_args/3, xa_air_sroa_bx_count_insts/7, xa_air_sroa_bx_count/7, xa_air_sroa_bx_src/3, xa_air_sroa_bx_deletable_p/4, xa_air_sroa_bx_dead_seeds/6, xa_air_sroa_bx_dead/5, xa_air_sroa_bx_dels/4, xa_air_sroa_bx_rw_insts/7, xa_air_sroa_bx_rw_blocks/7, xa_air_sroa_bx_apply/4, xa_air_sroa_bx_has_box_insts/3, xa_air_sroa_bx_has_box_p/3, xa_air_sroa_bx_fn/2, xa_air_ipa_st_src_a/0, xa_air_ipa_st_src_b/0, xa_air_ipa_selftest/0, xa_air_opt_l_sbpos_split_cands/8]).
+-export([xa_air_ipa_loop_opt_p/1, xa_air_ipa_has_handler_p/3, xa_air_ipa_callee_ok_p/2, xa_air_ipa_call_ok_p/2, xa_air_ipa_origin_name/1, xa_air_ipa_strip_clone_attrs/2, xa_air_ipa_twin_attrs/1, xa_air_ipa_clone_attrs/3, xa_air_ipa_drop_bmask/2, xa_air_ipa_fresh_name/3, xa_air_ipa_val_caps_ok_p/2, xa_air_ipa_ops_all_val_p/2, xa_air_ipa_ops_ref_p/2, xa_air_ipa_ops_ref_except_p/4, xa_air_ipa_repeat/3, xa_air_ipa_get_cnt/2, xa_air_ipa_clo_origin/3, xa_air_ipa_add_inc_ops/2, xa_air_ipa_collect_inc/4, xa_air_ipa_edges_all_in_p/3, xa_air_ipa_seed_bp/5, xa_air_ipa_seed_blks/5, xa_air_ipa_prune_bp/5, xa_air_ipa_alias_gfp/4, xa_air_ipa_hof_aliases/2, xa_air_ipa_hof_cls_inst/10, xa_air_ipa_hof_cls_insts/12, xa_air_ipa_hof_edge_ok_p/3, xa_air_ipa_hof_branch_ok_p/4, xa_air_ipa_hof_cls_term/12, xa_air_ipa_has_invoke_p/2, xa_air_ipa_hof_scan_blks/13, xa_air_ipa_hof_analyze/3, xa_air_ipa_drop_alias_params/3, xa_air_ipa_drop_alias_args/4, xa_air_ipa_hof_rw_blk_ref/6, xa_air_ipa_hof_rw_term_ops/7, xa_air_ipa_hof_rw_insts/10, xa_air_ipa_hof_rw_blks/14, xa_air_ipa_hof_clone/7, xa_air_ipa_pick_hof_arg/5, xa_air_ipa_get_lam_tgt/5, xa_air_ipa_get_hof_spec/8, xa_air_ipa_hof_rw_call/4, xa_air_ipa_hof_rw_tail/4, xa_air_ipa_hof_caller_insts/8, xa_air_ipa_hof_caller_blks/8, xa_air_ipa_drop_dead_clo_insts/6, xa_air_ipa_drop_dead_clo_blks/6, xa_air_ipa_top_init_p/1, xa_air_ipa_blks_clo_new_p/3, xa_air_ipa_insts_clo_new_p/3, xa_air_ipa_hof_caller/2, xa_air_ipa_spec_hof_loop/5, xa_air_ipa_spec_hof/2, xa_air_opt_h_inline_update_cands/5, xa_air_opt_h_inline_has_site_p/5, xa_air_opt_h_inline_insts_site_p/5, xa_air_sroa_bx_rt_p/1, xa_air_sroa_bx_use_class/2, xa_air_sroa_bx_def_f64_p/4, xa_air_sroa_bx_region_op_p/1, xa_air_sroa_bx_param_f64s/2, xa_air_sroa_bx_param_names/2, xa_air_sroa_bx_raw_def_p/3, xa_air_sroa_bx_scan_insts/5, xa_air_sroa_bx_scan/6, xa_air_sroa_bx_bad_ops/2, xa_air_sroa_bx_dep/3, xa_air_sroa_bx_pinned_p/1, xa_air_sroa_bx_pinned_params/2, xa_air_sroa_bx_use_insts/4, xa_air_sroa_bx_use_edge/3, xa_air_sroa_bx_use_term/3, xa_air_sroa_bx_uses/5, xa_air_sroa_bx_close/4, xa_air_sroa_bx_seeds/3, xa_air_sroa_bx_root/3, xa_air_sroa_bx_proven_p/2, xa_air_sroa_bx_raw_p/2, xa_air_sroa_bx_chase/4, xa_air_sroa_bx_plan_ub/4, xa_air_sroa_bx_plan_bx/4, xa_air_sroa_bx_flat_put/3, xa_air_sroa_bx_flat_one/5, xa_air_sroa_bx_flatten/3, xa_air_sroa_bx_loads_insts/4, xa_air_sroa_bx_loads/4, xa_air_sroa_bx_win_ok_p/2, xa_air_sroa_bx_walk/9, xa_air_sroa_bx_check_loads/6, xa_air_sroa_bx_prune_loop/4, xa_air_sroa_bx_prune_loads/4, xa_air_sroa_bx_nuse/2, xa_air_sroa_bx_count_ops/3, xa_air_sroa_bx_inst_args/3, xa_air_sroa_bx_count_insts/7, xa_air_sroa_bx_count/7, xa_air_sroa_bx_src/3, xa_air_sroa_bx_deletable_p/4, xa_air_sroa_bx_dead_seeds/6, xa_air_sroa_bx_dead/5, xa_air_sroa_bx_dels/4, xa_air_sroa_bx_rw_insts/7, xa_air_sroa_bx_rw_blocks/7, xa_air_sroa_bx_apply/4, xa_air_sroa_bx_has_box_insts/3, xa_air_sroa_bx_has_box_p/3, xa_air_sroa_bx_raw_box_op/4, xa_air_sroa_bx_canon_insts/6, xa_air_sroa_bx_canon_blks/6, xa_air_sroa_bx_canon/1, xa_air_sroa_bx_fn/2, xa_air_ipa_st_src_a/0, xa_air_ipa_st_src_b/0, xa_air_ipa_selftest/0, xa_air_opt_l_sbpos_split_cands/8]).
 
 %% True when `fn` carries the `-O2` `loop-opt` attribute.
 xa_air_ipa_loop_opt_p(Fn) ->
@@ -51,7 +51,8 @@ xa_air_ipa_origin_name(Fn) ->
         false -> xa_air_fn_name(Fn)
     end.
 
-%% Strips `entry`, `ffi-export`, and `ipa-owner` attributes from `attrs` for a specialized clone.
+%% Strips `entry`, `ffi-export`, `ipa-owner`, `raw-mv`, `raw-f64-v2`, and `closed-world` attributes from `attrs`
+%% for a specialized clone (IPA clones emit plain calls without `(attr abi ...)`).
 xa_air_ipa_strip_clone_attrs(Attrs, Acc) ->
     case (Attrs =:= nil orelse Attrs =:= []) of
         true -> lists:reverse(Acc);
@@ -63,13 +64,41 @@ xa_air_ipa_strip_clone_attrs(Attrs, Acc) ->
                     case (A =:= "ffi-export") of
                         AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                         _ ->
-                            case (is_list(A) andalso A =/= []) of
-                                true ->
-                                    begin
-                                        K = al_str(al_car(A)),
-                                        ((K =:= "entry") orelse (K =:= "ffi-export") orelse (K =:= "ipa-owner"))
-                                    end;
-                                false -> nil
+                            case (A =:= "raw-mv") of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    case (A =:= "raw-f64-v2") of
+                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                        _ ->
+                                            case (A =:= "closed-world") of
+                                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                                _ ->
+                                                    case case is_atom(A) of
+                                                        true ->
+                                                            begin
+                                                                S = al_str(A),
+                                                                ((S =:= "raw-mv") orelse (S =:= "raw-f64-v2") orelse (S =:= "closed-world"))
+                                                            end;
+                                                        false -> nil
+                                                    end of
+                                                        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                        _ ->
+                                                            case (is_list(A) andalso A =/= []) of
+                                                                true ->
+                                                                    begin
+                                                                        K = al_str(al_car(A)),
+                                                                        ((K =:= "entry") orelse
+                                                                            (K =:= "ffi-export") orelse
+                                                                            (K =:= "ipa-owner") orelse
+                                                                            (K =:= "raw-mv") orelse
+                                                                            (K =:= "raw-f64-v2") orelse
+                                                                            (K =:= "closed-world"))
+                                                                    end;
+                                                                false -> nil
+                                                            end
+                                                    end
+                                            end
+                                    end
                             end
                     end
             end
@@ -77,6 +106,24 @@ xa_air_ipa_strip_clone_attrs(Attrs, Acc) ->
             true -> xa_air_ipa_strip_clone_attrs(al_cdr(Attrs), Acc);
             false -> xa_air_ipa_strip_clone_attrs(al_cdr(Attrs), al_cons(al_car(Attrs), Acc))
         end
+    end.
+
+%% Attributes of a W13-C twin of a function with attributes `attrs`: the clone strip, but keeping the W13-B convention
+%% flags (`raw-mv`, `raw-f64-v2`, `closed-world`), since a twin has the same parameters and reps and its redirected call
+%% sites keep their `(attr abi ...)` clause.
+xa_air_ipa_twin_attrs(Attrs) ->
+    A0 = xa_air_ipa_strip_clone_attrs(Attrs, nil),
+    A1 = case al_truthy(xa_air_v_has_attr_p(Attrs, "closed-world")) of
+        true -> al_cons("closed-world", A0);
+        false -> A0
+    end,
+    A2 = case al_truthy(xa_air_v_has_attr_p(Attrs, "raw-mv")) of
+        true -> al_cons("raw-mv", A1);
+        false -> A1
+    end,
+    case al_truthy(xa_air_v_has_attr_p(Attrs, "raw-f64-v2")) of
+        true -> al_cons("raw-f64-v2", A2);
+        false -> A2
     end.
 
 %% Builds clone function attributes from `attrs`, `caller-attrs`, and originating source name `own`:
@@ -1004,12 +1051,13 @@ xa_air_ipa_get_lam_tgt(Lname, Lfn, Nc, CallerAttrs, St) ->
     end.
 
 %% Obtains or builds the specialized HOF clone for `(hof idx lname lfn nc an)` within clone budgets (<=4/callee, <=24/mod).
-%% Returns `(spec-name . st2)` or nil.
+%% Returns `(spec-name . st2)` or nil. The cache key `<idx>:<nc>:<len hname>:<hname><lname>` is injective (decimal
+%% integers, length-prefixed `hname`), so no function-name text can make two specializations share one clone.
 % -spec xa_air_ipa_get_hof_spec(any(), integer(), any(), any(), integer(), any(), any(), any()) -> any().
 xa_air_ipa_get_hof_spec(Hof, Idx, Lname, Lfn, Nc, An, CallerAttrs, St) ->
     Hname = xa_air_fn_name(Hof),
     Hcache = al_nth(2, St),
-    Hkey = (Hname ++ ("x01" ++ (al_str(Idx) ++ ("x01" ++ (Lname ++ ("x01" ++ al_str(Nc))))))),
+    Hkey = (al_str(Idx) ++ (":" ++ (al_str(Nc) ++ (":" ++ (al_str(al_len(Hname)) ++ (":" ++ (Hname ++ Lname))))))),
     Hit = maps:get(Hkey, Hcache, nil),
     case (not (Hit =:= nil orelse Hit =:= [])) of
         true -> al_cons(Hit, St);
@@ -1402,815 +1450,6 @@ xa_air_ipa_spec_hof(Funcs, DataKinds) ->
             Fm2 = xa_air_sroa_fn_map(R1, #{}),
             St2 = [Fm2, al_nth(1, St1), al_nth(2, St1), al_nth(3, St1), al_nth(4, St1), al_nth(5, St1), nil],
             al_car(xa_air_ipa_spec_hof_loop(R1, R1, St2, nil, nil))
-    end.
-
-%% Finds the instruction index defining SSA variable `nm` in `insts`, or -1.
-% -spec xa_air_ipa_find_def_idx(any(), integer(), integer(), any()) -> any().
-xa_air_ipa_find_def_idx(Insts, I, N, Nm) ->
-    case (I >= N) of
-        true -> -1;
-        false -> case (xa_air_sroa_dst1(al_at(Insts, I)) =:= Nm) of
-            true -> I;
-            false -> xa_air_ipa_find_def_idx(Insts, al_wrap((I + 1)), N, Nm)
-        end
-    end.
-
-%% Resolves `opnd` to a constant symbol name if defined in `fn` by `(h.const (sym S))`, else nil.
-xa_air_ipa_const_sym_of(Opnd, Fn) ->
-    case (not (xa_air_v_op_tag(Opnd) =:= var)) of
-        true -> nil;
-        false ->
-            Ve = maps:get(xa_air_v_op_arg1(Opnd), xa_air_fn_valtbl(Fn), nil),
-            case ((Ve =:= nil orelse Ve =:= []) orelse (not (al_nth(5, Ve) =:= "h.const"))) of
-                true -> nil;
-                false ->
-                    Ins = al_at(xa_air_blk_insts(al_at(xa_air_fn_blocks(Fn), al_nth(3, Ve))), al_nth(4, Ve)),
-                    Args = xa_air_inst_args(Ins),
-                    case ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym')) of
-                        true -> al_str(xa_air_v_op_arg1(al_car(Args)));
-                        false -> nil
-                    end
-            end
-    end.
-
-%% Scans instructions between `alloc-idx+1` and `tag-idx-1` for stores into raw-i64-struct `pnm`.
-%% Returns `(sym-name slots-map del-map store-cnt)` or nil on mismatch.
-% -spec xa_air_ipa_scan_raw_stores(any(), integer(), integer(), any(), integer(), any(), any(), any(), any(), integer()) -> any().
-xa_air_ipa_scan_raw_stores(Insts, I, End, Pnm, Nf, Fn, SymNm, Slots, Dels, Scnt) ->
-    case (I >= End) of
-        true ->
-            case ((not (SymNm =:= nil orelse SymNm =:= [])) andalso
-                (al_len(Slots) =:= Nf) andalso
-                (Scnt =:= al_wrap((Nf + 1)))) of
-                true -> [SymNm, Slots, Dels, Scnt];
-                false -> nil
-            end;
-        false ->
-            Ins = al_at(Insts, I),
-            Op = al_str(xa_air_inst_op(Ins)),
-            Args = xa_air_inst_args(Ins),
-            PUsed = xa_air_ipa_ops_ref_p(Args, al_put(#{}, Pnm, true)),
-            case (not al_truthy(PUsed)) of
-                true -> xa_air_ipa_scan_raw_stores(Insts, al_wrap((I + 1)), End, Pnm, Nf, Fn, SymNm, Slots, Dels, Scnt);
-                false -> case (not ((Op =:= "l.store") andalso
-                    (xa_list_len(Args) =:= 4) andalso
-                    (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
-                    (xa_air_v_op_arg1(al_nth(1, Args)) =:= Pnm))) of
-                    true -> nil;
-                    false -> Sty = xa_air_sroa_imm_type(al_nth(0, Args)),
-                    Off = xa_air_sroa_imm_int(al_nth(2, Args)),
-                    ValOp = al_nth(3, Args),
-                    case ((Sty =:= "val") andalso
-                        (not (Off =:= nil orelse Off =:= [])) andalso
-                        (Off =:= 8) andalso
-                        (SymNm =:= nil orelse SymNm =:= [])) of
-                        true -> Sn = xa_air_ipa_const_sym_of(ValOp, Fn),
-                        case (Sn =:= nil orelse Sn =:= []) of
-                            true -> nil;
-                            false ->
-                                xa_air_ipa_scan_raw_stores(
-                                    Insts,
-                                    al_wrap((I + 1)),
-                                    End,
-                                    Pnm,
-                                    Nf,
-                                    Fn,
-                                    Sn,
-                                    Slots,
-                                    al_put(Dels, I, true),
-                                    al_wrap((Scnt + 1))
-                                )
-                        end;
-                        false -> case ((Sty =:= "i64") andalso
-                            (not (Off =:= nil orelse Off =:= [])) andalso
-                            (Off >= 16) andalso
-                            (al_mod(al_wrap((Off - 16)), 8) =:= 0)) of
-                            true -> Slot = al_wrap(al_div(al_wrap((Off - 16)), 8)),
-                            case ((Slot < 0) orelse (Slot >= Nf) orelse maps:is_key(Slot, Slots)) of
-                                true -> nil;
-                                false ->
-                                    xa_air_ipa_scan_raw_stores(
-                                        Insts,
-                                        al_wrap((I + 1)),
-                                        End,
-                                        Pnm,
-                                        Nf,
-                                        Fn,
-                                        SymNm,
-                                        al_put(Slots, Slot, ValOp),
-                                        al_put(Dels, I, true),
-                                        al_wrap((Scnt + 1))
-                                    )
-                            end;
-                            false -> nil
-                        end
-                    end
-                end
-            end
-    end.
-
-%% Collects ordered slot operands `0..nf-1` from `slots-map`.
-% -spec xa_air_ipa_slots_list(any(), integer(), integer(), any()) -> any().
-xa_air_ipa_slots_list(Slots, K, Nf, Acc) ->
-    case (K >= Nf) of
-        true -> lists:reverse(Acc);
-        false -> xa_air_ipa_slots_list(Slots, al_wrap((K + 1)), Nf, al_cons(maps:get(K, Slots, nil), Acc))
-    end.
-
-%% Recognizes a fresh `raw-i64-struct` allocation ending at `tag-idx` in `insts`, returning `(shape ftys fops dels)` or nil.
-% -spec xa_air_ipa_match_raw_ret(any(), integer(), any(), any(), any()) -> any().
-xa_air_ipa_match_raw_ret(Insts, TagIdx, TagIns, Fn, UseCnt) ->
-    Targs = xa_air_inst_args(TagIns),
-    case (not ((xa_list_len(Targs) =:= 2) andalso
-        (xa_air_v_op_tag(al_car(Targs)) =:= var) andalso
-        (xa_air_sroa_imm_int(al_nth(1, Targs)) =:= 5))) of
-        true -> nil;
-        false ->
-            Pnm = xa_air_v_op_arg1(al_car(Targs)),
-            Aidx = xa_air_ipa_find_def_idx(Insts, 0, TagIdx, Pnm),
-            case (Aidx < 0) of
-                true -> nil;
-                false ->
-                    Ains = al_at(Insts, Aidx),
-                    Aop = al_str(xa_air_inst_op(Ains)),
-                    Aargs = xa_air_inst_args(Ains),
-                    Sz = case ((Aop =:= "l.alloc") andalso (xa_list_len(Aargs) =:= 2)) of
-                        true -> xa_air_sroa_imm_int(al_nth(0, Aargs));
-                        false -> nil
-                    end,
-                    Hdr = case (not (Sz =:= nil orelse Sz =:= [])) of
-                        true -> xa_air_sroa_imm_int(al_nth(1, Aargs));
-                        false -> nil
-                    end,
-                    Nf = case ((not (Sz =:= nil orelse Sz =:= [])) andalso
-                        (Sz >= 24) andalso
-                        (al_mod(al_wrap((Sz - 16)), 8) =:= 0)) of
-                        true -> al_wrap(al_div(al_wrap((Sz - 16)), 8));
-                        false -> -1
-                    end,
-                    case ((Nf < 1) orelse
-                        (Nf > 4) orelse
-                        (Hdr =:= nil orelse Hdr =:= []) orelse
-                        (not ((Hdr band 255) =:= 152)) orelse
-                        (not (xa_air_ipa_get_cnt(UseCnt, Pnm) =:= al_wrap((Nf + 2))))) of
-                        true -> nil;
-                        false ->
-                            Sr = xa_air_ipa_scan_raw_stores(
-                                Insts,
-                                al_wrap((Aidx + 1)),
-                                TagIdx,
-                                Pnm,
-                                Nf,
-                                Fn,
-                                nil,
-                                #{},
-                                al_put(al_put(#{}, Aidx, true), TagIdx, true),
-                                0
-                            ),
-                            case (Sr =:= nil orelse Sr =:= []) of
-                                true -> nil;
-                                false ->
-                                    [
-                                        ['raw-i64', Sz, Hdr, al_nth(0, Sr), Nf],
-                                        xa_air_ipa_repeat(Nf, "i64", nil),
-                                        xa_air_ipa_slots_list(al_nth(1, Sr), 0, Nf, nil),
-                                        al_nth(2, Sr)
-                                    ]
-                            end
-                    end
-            end
-    end.
-
-%% Recognizes a single `ret` block's fresh aggregate return `(shape ftys fops dels)` or nil.
-xa_air_ipa_match_ret_blk(Blk, Fn, UseCnt) ->
-    Term = xa_air_blk_term(Blk),
-    Targs = xa_air_term_args(Term),
-    case (not ((is_list(Targs) andalso Targs =/= []) andalso
-        al_null(al_cdr(Targs)) andalso
-        (xa_air_v_op_tag(al_car(Targs)) =:= var))) of
-        true -> nil;
-        false ->
-            Rv = xa_air_v_op_arg1(al_car(Targs)),
-            Insts = xa_air_blk_insts(Blk),
-            Ni = al_len(Insts),
-            Didx = case (xa_air_ipa_get_cnt(UseCnt, Rv) =:= 1) of
-                true -> xa_air_ipa_find_def_idx(Insts, 0, Ni, Rv);
-                false -> -1
-            end,
-            case (Didx < 0) of
-                true -> nil;
-                false ->
-                    Ins = al_at(Insts, Didx),
-                    Op = al_str(xa_air_inst_op(Ins)),
-                    Args = xa_air_inst_args(Ins),
-                    Na = xa_list_len(Args),
-                    case ((Op =:= "h.cons") andalso (Na =:= 2)) of
-                        true -> [[cons], ["val", "val"], Args, al_put(#{}, Didx, true)];
-                        false -> case ((Op =:= "h.vec.new") andalso (Na >= 1) andalso (Na =< 5)) of
-                            true -> Sym0 = case (Na >= 2) of
-                                true -> xa_air_ipa_const_sym_of(al_car(Args), Fn);
-                                false -> nil
-                            end,
-                            case (not (Sym0 =:= nil orelse Sym0 =:= [])) of
-                                true -> [
-                                    [vec, Na, Sym0],
-                                    xa_air_ipa_repeat(al_wrap((Na - 1)), "val", nil),
-                                    al_cdr(Args),
-                                    al_put(#{}, Didx, true)
-                                ];
-                                false -> case (Na =< 4) of
-                                    true -> [[vec, Na, nil], xa_air_ipa_repeat(Na, "val", nil), Args, al_put(#{}, Didx, true)];
-                                    false -> nil
-                                end
-                            end;
-                            false -> case (Op =:= "l.tag") of
-                                true -> xa_air_ipa_match_raw_ret(Insts, Didx, Ins, Fn, UseCnt);
-                                false -> nil
-                            end
-                        end
-                    end
-            end
-    end.
-
-%% Walks all blocks of `fn` verifying every `ret` returns the same fresh aggregate shape; returns `(shape ftys rmap)` or nil.
-% -spec xa_air_ipa_ret_scan_blks(any(), integer(), integer(), any(), any(), any(), any(), any()) -> any().
-xa_air_ipa_ret_scan_blks(Blocks, B, Nb, Fn, UseCnt, Shape, Ftys, Rmap) ->
-    case (B >= Nb) of
-        true ->
-            case ((Shape =:= nil orelse Shape =:= []) orelse (al_len(Rmap) =:= 0)) of
-                true -> nil;
-                false -> [Shape, Ftys, Rmap]
-            end;
-        false ->
-            Blk = al_at(Blocks, B),
-            Term = xa_air_blk_term(Blk),
-            Op = case (Term =:= nil orelse Term =:= []) of
-                true -> "";
-                false -> al_str(xa_air_term_op(Term))
-            end,
-            case ((Op =:= "jump") orelse (Op =:= "br") orelse (Op =:= "switch") orelse (Op =:= "trap")) of
-                true -> xa_air_ipa_ret_scan_blks(Blocks, al_wrap((B + 1)), Nb, Fn, UseCnt, Shape, Ftys, Rmap);
-                false -> case (Op =:= "ret") of
-                    true -> M = xa_air_ipa_match_ret_blk(Blk, Fn, UseCnt),
-                    case ((M =:= nil orelse M =:= []) orelse
-                        ((not (Shape =:= nil orelse Shape =:= [])) andalso (not (Shape =:= al_nth(0, M))))) of
-                        true -> nil;
-                        false ->
-                            xa_air_ipa_ret_scan_blks(
-                                Blocks,
-                                al_wrap((B + 1)),
-                                Nb,
-                                Fn,
-                                UseCnt,
-                                al_nth(0, M),
-                                al_nth(1, M),
-                                al_put(Rmap, B, al_cons(al_nth(2, M), al_nth(3, M)))
-                            )
-                    end;
-                    false -> nil
-                end
-            end
-    end.
-
-%% True when every terminator of `blocks` from `b` is a `jump` / `br` / `switch` / `trap`, or a `ret` of one variable
-%% its own block defines by `h.cons`, `h.vec.new` or `l.tag`: the use-count-free shape test xa-air-ipa-ret-scan-blks
-%% needs to pass, so the whole-function use count is only taken for a function that can still match.
-% -spec xa_air_ipa_ret_shape_p(any(), integer(), integer()) -> any().
-xa_air_ipa_ret_shape_p(Blocks, B, Nb) ->
-    case (B >= Nb) of
-        true -> true;
-        false ->
-            Blk = al_at(Blocks, B),
-            Term = xa_air_blk_term(Blk),
-            Op = case (Term =:= nil orelse Term =:= []) of
-                true -> "";
-                false -> al_str(xa_air_term_op(Term))
-            end,
-            case ((Op =:= "jump") orelse (Op =:= "br") orelse (Op =:= "switch") orelse (Op =:= "trap")) of
-                true -> xa_air_ipa_ret_shape_p(Blocks, al_wrap((B + 1)), Nb);
-                false -> case (not (Op =:= "ret")) of
-                    true -> nil;
-                    false -> Targs = xa_air_term_args(Term),
-                    Insts = xa_air_blk_insts(Blk),
-                    Di = case ((is_list(Targs) andalso Targs =/= []) andalso
-                        al_null(al_cdr(Targs)) andalso
-                        (xa_air_v_op_tag(al_car(Targs)) =:= var)) of
-                        true -> xa_air_ipa_find_def_idx(Insts, 0, al_len(Insts), xa_air_v_op_arg1(al_car(Targs)));
-                        false -> -1
-                    end,
-                    Dop = case (Di < 0) of
-                        true -> "";
-                        false -> al_str(xa_air_inst_op(al_at(Insts, Di)))
-                    end,
-                    case ((Dop =:= "h.cons") orelse (Dop =:= "h.vec.new") orelse (Dop =:= "l.tag")) of
-                        true -> xa_air_ipa_ret_shape_p(Blocks, al_wrap((B + 1)), Nb);
-                        false -> nil
-                    end
-                end
-            end
-    end.
-
-%% Analyzes `fn` as a single-shape fresh-aggregate returner; returns `(shape ftys rmap)` or nil.
-xa_air_ipa_ret_analyze(Fn) ->
-    case ((not (xa_air_fn_rets(Fn) =:= ["val"])) orelse
-        (not al_truthy(xa_air_ipa_ret_shape_p(xa_air_fn_blocks(Fn), 0, al_len(xa_air_fn_blocks(Fn))))) orelse
-        (not al_truthy(xa_air_ipa_callee_ok_p(Fn, 600)))) of
-        true -> nil;
-        false ->
-            Blocks = xa_air_fn_blocks(Fn),
-            Nb = al_len(Blocks),
-            UseCnt = xa_air_opt_count_uses_blks(Blocks, 0, Nb, #{}),
-            xa_air_ipa_ret_scan_blks(Blocks, 0, Nb, Fn, UseCnt, nil, nil, #{})
-    end.
-
-%% Drops instruction indices in `dels` from `insts`.
-% -spec xa_air_ipa_drop_inst_idxs(any(), integer(), integer(), any(), any()) -> any().
-xa_air_ipa_drop_inst_idxs(Insts, I, N, Dels, Acc) ->
-    case (I >= N) of
-        true -> xa_air_list_to_vec(lists:reverse(Acc));
-        false ->
-            xa_air_ipa_drop_inst_idxs(
-                Insts,
-                al_wrap((I + 1)),
-                N,
-                Dels,
-                case maps:is_key(I, Dels) of
-                    true -> Acc;
-                    false -> al_cons(al_at(Insts, I), Acc)
-                end
-            )
-    end.
-
-%% Rewrites blocks of `fn` into its unboxed multi-return clone body.
-% -spec xa_air_ipa_ret_clone_blks(any(), integer(), integer(), any(), any()) -> any().
-xa_air_ipa_ret_clone_blks(Blocks, B, Nb, Rmap, Acc) ->
-    case (B >= Nb) of
-        true -> xa_air_list_to_vec(lists:reverse(Acc));
-        false ->
-            Blk = al_at(Blocks, B),
-            Ri = maps:get(B, Rmap, nil),
-            case (Ri =:= nil orelse Ri =:= []) of
-                true -> xa_air_ipa_ret_clone_blks(Blocks, al_wrap((B + 1)), Nb, Rmap, al_cons(Blk, Acc));
-                false ->
-                    Insts = xa_air_blk_insts(Blk),
-                    Ninsts = xa_air_ipa_drop_inst_idxs(Insts, 0, al_len(Insts), al_cdr(Ri), nil),
-                    T0 = xa_air_blk_term(Blk),
-                    Nterm = xa_air_mk_term("ret", al_car(Ri), xa_air_term_src(T0), nil),
-                    xa_air_ipa_ret_clone_blks(
-                        Blocks,
-                        al_wrap((B + 1)),
-                        Nb,
-                        Rmap,
-                        al_cons(xa_air_mk_blk(
-                            xa_air_blk_id(Blk),
-                            xa_air_blk_name(Blk),
-                            xa_air_blk_params(Blk),
-                            Ninsts,
-                            Nterm,
-                            xa_air_blk_attrs(Blk)
-                        ), Acc)
-                    )
-            end
-    end.
-
-%% Clones `fn` into an unboxed multi-return function `new-name` returning `ftys`.
-xa_air_ipa_ret_clone(Fn, NewName, Ftys, Rmap, CallerAttrs) ->
-    Blocks = xa_air_fn_blocks(Fn),
-    Nblks = xa_air_ipa_ret_clone_blks(Blocks, 0, al_len(Blocks), Rmap, nil),
-    Nattrs = xa_air_ipa_clone_attrs(xa_air_fn_attrs(Fn), CallerAttrs, xa_air_ipa_origin_name(Fn)),
-    xa_air_opt_rebuild_fn(
-        xa_air_mk_fn(
-            NewName,
-            xa_air_fn_params(Fn),
-            Ftys,
-            xa_air_fn_effects(Fn),
-            xa_air_fn_caps(Fn),
-            Nblks,
-            #{},
-            nil,
-            #{},
-            Nattrs
-        ),
-        Nblks
-    ).
-
-%% True when `nm` immediately escapes in `insts` (passed to any call or compared by `h.eq`).
-% -spec xa_air_ipa_var_escapes_insts_p(any(), integer(), integer(), any()) -> any().
-xa_air_ipa_var_escapes_insts_p(Insts, I, N, Vset) ->
-    case (I >= N) of
-        true -> nil;
-        false ->
-            Ins = al_at(Insts, I),
-            Op = al_str(xa_air_inst_op(Ins)),
-            case (((Op =:= "call") orelse
-                    (Op =:= "call.u") orelse
-                    (Op =:= "call.rt") orelse
-                    (Op =:= "call.clo") orelse
-                    (Op =:= "h.mv.call") orelse
-                    (Op =:= "h.eq")) andalso
-                al_truthy(xa_air_ipa_ops_ref_p(xa_air_inst_args(Ins), Vset))) of
-                true -> true;
-                false -> xa_air_ipa_var_escapes_insts_p(Insts, al_wrap((I + 1)), N, Vset)
-            end
-    end.
-
-%% True when `nm` immediately escapes in non-cold `blocks` (direct `ret`, `tailcall*`, call arg, or `h.eq`).
-% -spec xa_air_ipa_var_escapes_p(any(), integer(), integer(), any()) -> any().
-xa_air_ipa_var_escapes_p(Blocks, B, Nb, Vset) ->
-    case (B >= Nb) of
-        true -> nil;
-        false ->
-            Blk = al_at(Blocks, B),
-            ColdP = xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "cold"),
-            Insts = xa_air_blk_insts(Blk),
-            Term = xa_air_blk_term(Blk),
-            Top = case (Term =:= nil orelse Term =:= []) of
-                true -> "";
-                false -> al_str(xa_air_term_op(Term))
-            end,
-            case ((not al_truthy(ColdP)) andalso
-                (al_truthy(xa_air_ipa_var_escapes_insts_p(Insts, 0, al_len(Insts), Vset)) orelse
-                    (((Top =:= "ret") orelse
-                            (Top =:= "tailcall") orelse
-                            (Top =:= "tailcall.u") orelse
-                            (Top =:= "tailcall.clo")) andalso
-                        al_truthy(xa_air_ipa_ops_ref_p(xa_air_term_args(Term), Vset))))) of
-                true -> true;
-                false -> xa_air_ipa_var_escapes_p(Blocks, al_wrap((B + 1)), Nb, Vset)
-            end
-    end.
-
-%% Allocates fresh SSA destination specs `(name ty)` for each field type in `ftys`.
-% -spec xa_air_ipa_fresh_dsts(any(), any(), integer(), any(), any()) -> any().
-xa_air_ipa_fresh_dsts(Ftys, Used, Cnt, Dsts, Vars) ->
-    case (Ftys =:= nil orelse Ftys =:= []) of
-        true -> [lists:reverse(Dsts), lists:reverse(Vars), Used, Cnt];
-        false ->
-            Fr = xa_air_opt_fresh_var("ipa_f", Cnt, Used),
-            Nm = al_car(Fr),
-            Ncnt = al_cdr(Fr),
-            xa_air_ipa_fresh_dsts(
-                al_cdr(Ftys),
-                al_put(Used, Nm, true),
-                Ncnt,
-                al_cons([Nm, al_car(Ftys)], Dsts),
-                al_cons([var, Nm], Vars)
-            )
-    end.
-
-%% Emits raw-i64-struct field stores `off = 16 + 8*k` onto reversed `acc`.
-% -spec xa_air_ipa_emit_raw_stores(any(), any(), integer(), any(), any()) -> any().
-xa_air_ipa_emit_raw_stores(Fvars, Pvar, K, Src, Acc) ->
-    case (Fvars =:= nil orelse Fvars =:= []) of
-        true -> Acc;
-        false ->
-            xa_air_ipa_emit_raw_stores(
-                al_cdr(Fvars),
-                Pvar,
-                al_wrap((K + 1)),
-                Src,
-                al_cons(xa_air_mk_inst(
-                    nil,
-                    "l.store",
-                    [['imm-type', "i64"], Pvar, ['imm-i', al_wrap((16 + al_wrap((K * 8))))], al_car(Fvars)],
-                    nil,
-                    Src,
-                    nil
-                ), Acc)
-            )
-    end.
-
-%% Emits local reconstruction of `r-dst` from unboxed field vars `fvars` according to `shape`, onto reversed `acc`.
-% -spec xa_air_ipa_emit_recon(any(), any(), any(), any(), any(), integer(), any()) -> any().
-xa_air_ipa_emit_recon(Shape, RDst, Fvars, Src, Used, Cnt, Acc) ->
-    Kind = al_car(Shape),
-    case (Kind =:= cons) of
-        true -> [al_cons(xa_air_mk_inst([RDst], "h.cons", Fvars, nil, Src, nil), Acc), Used, Cnt];
-        false -> case (Kind =:= vec) of
-            true -> Sym0 = al_nth(2, Shape),
-            case (Sym0 =:= nil orelse Sym0 =:= []) of
-                true -> [al_cons(xa_air_mk_inst([RDst], "h.vec.new", Fvars, nil, Src, nil), Acc), Used, Cnt];
-                false ->
-                    Fr = xa_air_opt_fresh_var("ipa_s", Cnt, Used),
-                    Snm = al_car(Fr),
-                    Ncnt = al_cdr(Fr),
-                    U1 = al_put(Used, Snm, true),
-                    Cins = xa_air_mk_inst([[Snm, "val"]], "h.const", [['imm-sym', Sym0]], nil, Src, nil),
-                    Vins = xa_air_mk_inst([RDst], "h.vec.new", al_cons([var, Snm], Fvars), nil, Src, nil),
-                    [[Vins | al_cons(Cins, Acc)], U1, Ncnt]
-            end;
-            false -> case (Kind =:= 'raw-i64') of
-                true -> Sz = al_nth(1, Shape),
-                Hdr = al_nth(2, Shape),
-                Sym0_1 = al_nth(3, Shape),
-                F1 = xa_air_opt_fresh_var("ipa_s", Cnt, Used),
-                Snm_1 = al_car(F1),
-                U1_1 = al_put(Used, Snm_1, true),
-                F2 = xa_air_opt_fresh_var("ipa_p", al_cdr(F1), U1_1),
-                Pnm = al_car(F2),
-                U2 = al_put(U1_1, Pnm, true),
-                Pvar = [var, Pnm],
-                Cins_1 = xa_air_mk_inst([[Snm_1, "val"]], "h.const", [['imm-sym', Sym0_1]], nil, Src, nil),
-                Ains = xa_air_mk_inst([[Pnm, "ptr"]], "l.alloc", [['imm-i', Sz], ['imm-i', Hdr]], nil, Src, nil),
-                S0 = xa_air_mk_inst(
-                    nil,
-                    "l.store",
-                    [['imm-type', "val"], Pvar, ['imm-i', 8], [var, Snm_1]],
-                    nil,
-                    Src,
-                    nil
-                ),
-                Acc1 = xa_air_ipa_emit_raw_stores(Fvars, Pvar, 0, Src, [S0 | [Ains | al_cons(Cins_1, Acc)]]),
-                Tins = xa_air_mk_inst([RDst], "l.tag", [Pvar, ['imm-i', 5]], nil, Src, nil),
-                [al_cons(Tins, Acc1), U2, al_cdr(F2)];
-                false -> [Acc, Used, Cnt]
-            end
-        end
-    end.
-
-%% Obtains or builds the unboxed multi-return clone of `helper` in state `st = (fm ret-info rcache tot next-id new-fns)`.
-xa_air_ipa_get_ret_spec(Hname, Hfn, Info, CallerAttrs, St) ->
-    Rcache = al_nth(2, St),
-    Hit = maps:get(Hname, Rcache, nil),
-    case (not (Hit =:= nil orelse Hit =:= [])) of
-        true -> al_cons(Hit, St);
-        false -> case (al_nth(3, St) >= 24) of
-            true -> nil;
-            false -> Fr = xa_air_ipa_fresh_name("ret", al_nth(4, St), al_nth(0, St)),
-            Snm = al_car(Fr),
-            Nid = al_cdr(Fr),
-            Sfn = xa_air_ipa_ret_clone(Hfn, Snm, al_nth(1, Info), al_nth(2, Info), CallerAttrs),
-            St2 = [
-                al_put(al_nth(0, St), Snm, Sfn),
-                al_nth(1, St),
-                al_put(Rcache, Hname, Snm),
-                al_wrap((al_nth(3, St) + 1)),
-                Nid,
-                al_cons(Sfn, al_nth(5, St))
-            ],
-            al_cons(Snm, St2)
-        end
-    end.
-
-%% Rewrites eligible fresh-aggregate return calls in one caller block.
-% -spec xa_air_ipa_ret_caller_insts(any(), integer(), integer(), any(), any(), any(), any(), any(), any(), integer(), any(), any()) -> any().
-xa_air_ipa_ret_caller_insts(Insts, I, N, Caller, CallerCaps, Cblocks, Cnb, St, Used, Cnt, Acc, Chg) ->
-    case (I >= N) of
-        true ->
-            [
-                case al_truthy(Chg) of
-                    true -> xa_air_list_to_vec(lists:reverse(Acc));
-                    false -> Insts
-                end,
-                St,
-                Used,
-                Cnt,
-                Chg
-            ];
-        false ->
-            Ins = al_at(Insts, I),
-            Op = al_str(xa_air_inst_op(Ins)),
-            Args = xa_air_inst_args(Ins),
-            Dsts = xa_air_inst_dsts(Ins),
-            Vt = xa_air_fn_valtbl(Caller),
-            Hname = case ((Op =:= "call") andalso
-                (is_list(Args) andalso Args =/= []) andalso
-                (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym') andalso
-                (is_list(Dsts) andalso Dsts =/= []) andalso
-                al_null(al_cdr(Dsts)) andalso
-                (al_str(xa_air_v_dst_type(al_car(Dsts))) =:= "val") andalso
-                al_truthy(xa_air_ipa_call_ok_p(Ins, Vt))) of
-                true -> al_str(xa_air_v_op_arg1(al_car(Args)));
-                false -> nil
-            end,
-            Info = case ((Hname =:= nil orelse Hname =:= []) orelse (Hname =:= xa_air_fn_name(Caller))) of
-                true -> nil;
-                false -> maps:get(Hname, al_nth(1, St), nil)
-            end,
-            Hfn = case (Info =:= nil orelse Info =:= []) of
-                true -> nil;
-                false -> maps:get(Hname, al_nth(0, St), nil)
-            end,
-            case ((Hfn =:= nil orelse Hfn =:= []) orelse
-                (not al_truthy(xa_air_cap_allowed_p(
-                    begin
-                        C = xa_air_fn_caps(Hfn),
-                        case is_number(C) of
-                            true -> C;
-                            false -> 0
-                        end
-                    end,
-                    CallerCaps
-                ))) orelse
-                (not al_truthy(xa_air_opt_h_inline_args_match_p(al_cdr(Args), xa_air_fn_params(Hfn), Vt))) orelse
-                al_truthy(xa_air_ipa_var_escapes_p(Cblocks, 0, Cnb, al_put(#{}, xa_air_v_dst_name(al_car(Dsts)), true)))) of
-                true ->
-                    xa_air_ipa_ret_caller_insts(
-                        Insts,
-                        al_wrap((I + 1)),
-                        N,
-                        Caller,
-                        CallerCaps,
-                        Cblocks,
-                        Cnb,
-                        St,
-                        Used,
-                        Cnt,
-                        al_cons(Ins, Acc),
-                        Chg
-                    );
-                false ->
-                    Sr = xa_air_ipa_get_ret_spec(Hname, Hfn, Info, xa_air_fn_attrs(Caller), St),
-                    case (Sr =:= nil orelse Sr =:= []) of
-                        true ->
-                            xa_air_ipa_ret_caller_insts(
-                                Insts,
-                                al_wrap((I + 1)),
-                                N,
-                                Caller,
-                                CallerCaps,
-                                Cblocks,
-                                Cnb,
-                                St,
-                                Used,
-                                Cnt,
-                                al_cons(Ins, Acc),
-                                Chg
-                            );
-                        false ->
-                            Snm = al_car(Sr),
-                            St2 = al_cdr(Sr),
-                            Ftys = al_nth(1, Info),
-                            Fd = xa_air_ipa_fresh_dsts(Ftys, Used, Cnt, nil, nil),
-                            Cattrs = case (xa_list_len(Ftys) >= 2) of
-                                true -> [["mv-exact", true]];
-                                false -> nil
-                            end,
-                            Cins = xa_air_mk_inst(
-                                al_nth(0, Fd),
-                                "call",
-                                al_cons(['imm-sym', Snm], al_cdr(Args)),
-                                nil,
-                                xa_air_inst_src(Ins),
-                                Cattrs
-                            ),
-                            Rc = xa_air_ipa_emit_recon(
-                                al_nth(0, Info),
-                                al_car(Dsts),
-                                al_nth(1, Fd),
-                                xa_air_inst_src(Ins),
-                                al_nth(2, Fd),
-                                al_nth(3, Fd),
-                                al_cons(Cins, Acc)
-                            ),
-                            xa_air_ipa_ret_caller_insts(
-                                Insts,
-                                al_wrap((I + 1)),
-                                N,
-                                Caller,
-                                CallerCaps,
-                                Cblocks,
-                                Cnb,
-                                St2,
-                                al_nth(1, Rc),
-                                al_nth(2, Rc),
-                                al_nth(0, Rc),
-                                true
-                            )
-                    end
-            end
-    end.
-
-%% Rewrites all blocks of `caller` for return-value SROA.
-% -spec xa_air_ipa_ret_caller_blks(any(), integer(), integer(), any(), any(), any(), any(), integer(), any(), any()) -> any().
-xa_air_ipa_ret_caller_blks(Blocks, B, Nb, Caller, CallerCaps, St, Used, Cnt, Acc, Chg) ->
-    case (B >= Nb) of
-        true ->
-            [
-                case al_truthy(Chg) of
-                    true -> xa_air_list_to_vec(lists:reverse(Acc));
-                    false -> Blocks
-                end,
-                St,
-                Chg
-            ];
-        false ->
-            Blk = al_at(Blocks, B),
-            Insts = xa_air_blk_insts(Blk),
-            Ir = xa_air_ipa_ret_caller_insts(
-                Insts,
-                0,
-                al_len(Insts),
-                Caller,
-                CallerCaps,
-                Blocks,
-                Nb,
-                St,
-                Used,
-                Cnt,
-                nil,
-                nil
-            ),
-            Nblk = case al_truthy(al_nth(4, Ir)) of
-                true ->
-                    xa_air_mk_blk(
-                        xa_air_blk_id(Blk),
-                        xa_air_blk_name(Blk),
-                        xa_air_blk_params(Blk),
-                        al_nth(0, Ir),
-                        xa_air_blk_term(Blk),
-                        xa_air_blk_attrs(Blk)
-                    );
-                false -> Blk
-            end,
-            xa_air_ipa_ret_caller_blks(
-                Blocks,
-                al_wrap((B + 1)),
-                Nb,
-                Caller,
-                CallerCaps,
-                al_nth(1, Ir),
-                al_nth(2, Ir),
-                al_nth(3, Ir),
-                al_cons(Nblk, Acc),
-                case Chg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_nth(4, Ir) end
-            )
-    end.
-
-%% Applies return-value SROA call-site rewriting to one `-O2` (`loop-opt`) caller.
-xa_air_ipa_ret_caller(Fn, St) ->
-    case (not al_truthy(xa_air_ipa_loop_opt_p(Fn))) of
-        true -> al_cons(Fn, St);
-        false ->
-            Blocks = xa_air_fn_blocks(Fn),
-            Nb = al_len(Blocks),
-            Ccaps = begin
-                C = xa_air_fn_caps(Fn),
-                case is_number(C) of
-                    true -> C;
-                    false -> 0
-                end
-            end,
-            Used = begin
-                V = xa_air_fn_valtbl(Fn),
-                case is_map(V) of
-                    true -> V;
-                    false -> #{}
-                end
-            end,
-            R = xa_air_ipa_ret_caller_blks(Blocks, 0, Nb, Fn, Ccaps, St, Used, 0, nil, nil),
-            case al_truthy(al_nth(2, R)) of
-                true -> al_cons(xa_air_opt_rebuild_fn(Fn, al_nth(0, R)), al_nth(1, R));
-                false -> al_cons(Fn, al_nth(1, R))
-            end
-    end.
-
-%% Builds the map of single-shape fresh-aggregate returners across `funcs`.
-xa_air_ipa_build_ret_info(Fs, Acc) ->
-    case (Fs =:= nil orelse Fs =:= []) of
-        true -> Acc;
-        false ->
-            Fn = al_car(Fs),
-            An = xa_air_ipa_ret_analyze(Fn),
-            xa_air_ipa_build_ret_info(
-                al_cdr(Fs),
-                case (An =:= nil orelse An =:= []) of
-                    true -> Acc;
-                    false -> al_put(Acc, xa_air_fn_name(Fn), An)
-                end
-            )
-    end.
-
-%% Iterates Pass B across all module functions, appending cloned unboxed return helpers.
-xa_air_ipa_ret_sroa_loop(Fs, Orig, St, Acc, Chg) ->
-    case (Fs =:= nil orelse Fs =:= []) of
-        true ->
-            case (not al_truthy(Chg)) of
-                true -> Orig;
-                false -> xa_append_fast(lists:reverse(Acc), lists:reverse(al_nth(5, St)))
-            end;
-        false ->
-            Fn = al_car(Fs),
-            R = xa_air_ipa_ret_caller(Fn, St),
-            Nfn = al_car(R),
-            xa_air_ipa_ret_sroa_loop(
-                al_cdr(Fs),
-                Orig,
-                al_cdr(R),
-                al_cons(Nfn, Acc),
-                case Chg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (not (Nfn =:= Fn)) end
-            )
-    end.
-
-%% Pass B entry point: specializes fresh-aggregate returners for `-O2` (`loop-opt`) callers.
-xa_air_ipa_ret_sroa(Funcs, DataKinds) ->
-    Rinfo = xa_air_ipa_build_ret_info(Funcs, #{}),
-    case (al_len(Rinfo) =:= 0) of
-        true -> Funcs;
-        false ->
-            Fm = xa_air_sroa_fn_map(Funcs, #{}),
-            St = [Fm, Rinfo, #{}, 0, 0, nil],
-            xa_air_ipa_ret_sroa_loop(Funcs, Funcs, St, nil, nil)
     end.
 
 %% The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,
@@ -3312,17 +2551,121 @@ xa_air_sroa_bx_has_box_p(Blocks, B, Nb) ->
         end
     end.
 
-%% f64 box forwarding over one function, with module data kinds `dk` (label -> kind, or nil). Returns `fn` itself when
-%% it has no box, has a catch or arena region or a handler block, or nothing changes.
-xa_air_sroa_bx_fn(Fn, Dk) ->
+%% Raw `f64` operand an instruction triple from `i` boxes with H-to-L's own inline sequence (`l.alloc (i 16) (i 4312)`,
+%% the payload stored at offset 8, `l.tag` 5, as a raw-struct field read emits it) when the pointer has no other use,
+%% or nil.
+% -spec xa_air_sroa_bx_raw_box_op(any(), integer(), integer(), any()) -> any().
+xa_air_sroa_bx_raw_box_op(Insts, I, N, Uses) ->
+    case (al_wrap((I + 2)) >= N) of
+        true -> nil;
+        false ->
+            A = al_at(Insts, I),
+            S = al_at(Insts, al_wrap((I + 1))),
+            T2 = al_at(Insts, al_wrap((I + 2))),
+            Aa = xa_air_inst_args(A),
+            Sa = xa_air_inst_args(S),
+            Ta = xa_air_inst_args(T2),
+            P = xa_air_sroa_dst1(A),
+            case ((not (P =:= nil orelse P =:= [])) andalso
+                (al_str(xa_air_inst_op(A)) =:= "l.alloc") andalso
+                (xa_air_sroa_imm_int(al_nth(0, Aa)) =:= 16) andalso
+                (xa_air_sroa_imm_int(al_nth(1, Aa)) =:= 4312) andalso
+                (xa_air_ipa_get_cnt(Uses, P) =:= 2) andalso
+                (al_str(xa_air_inst_op(S)) =:= "l.store") andalso
+                (xa_list_len(Sa) =:= 4) andalso
+                (xa_air_sroa_imm_type(al_nth(0, Sa)) =:= "f64") andalso
+                (xa_air_sroa_vname(al_nth(1, Sa)) =:= P) andalso
+                (xa_air_sroa_imm_int(al_nth(2, Sa)) =:= 8) andalso
+                (al_str(xa_air_inst_op(T2)) =:= "l.tag") andalso
+                (not al_null(xa_air_sroa_dst1(T2))) andalso
+                (xa_list_len(Ta) =:= 2) andalso
+                (xa_air_sroa_vname(al_nth(0, Ta)) =:= P) andalso
+                (xa_air_sroa_imm_int(al_nth(1, Ta)) =:= 5)) of
+                true -> al_nth(3, Sa);
+                false -> nil
+            end
+    end.
+
+%% Instructions of one block from `i` with every inline raw box triple folded into one `h.f64.box`. Returns
+%% `(insts-rev . changed)`.
+% -spec xa_air_sroa_bx_canon_insts(any(), integer(), integer(), any(), any(), any()) -> any().
+xa_air_sroa_bx_canon_insts(Insts, I, N, Uses, Acc, Chg) ->
+    case (I >= N) of
+        true -> al_cons(Acc, Chg);
+        false ->
+            X = xa_air_sroa_bx_raw_box_op(Insts, I, N, Uses),
+            case (X =:= nil orelse X =:= []) of
+                true -> xa_air_sroa_bx_canon_insts(Insts, al_wrap((I + 1)), N, Uses, al_cons(al_at(Insts, I), Acc), Chg);
+                false ->
+                    T2 = al_at(Insts, al_wrap((I + 2))),
+                    xa_air_sroa_bx_canon_insts(
+                        Insts,
+                        al_wrap((I + 3)),
+                        N,
+                        Uses,
+                        al_cons(xa_air_mk_inst(xa_air_inst_dsts(T2), "h.f64.box", [X], [["kind", "f64"]], xa_air_inst_src(T2), nil), Acc),
+                        true
+                    )
+            end
+    end.
+
+%% Blocks from `b` with their inline raw `f64` boxes folded (`xa-air-sroa-bx-canon-insts`), or nil when none folds.
+% -spec xa_air_sroa_bx_canon_blks(any(), integer(), integer(), any(), any(), any()) -> any().
+xa_air_sroa_bx_canon_blks(Blocks, B, Nb, Uses, Acc, Chg) ->
+    case (B >= Nb) of
+        true ->
+            case al_truthy(Chg) of
+                true -> xa_air_list_to_vec(lists:reverse(Acc));
+                false -> nil
+            end;
+        false ->
+            Blk = al_at(Blocks, B),
+            Insts = xa_air_blk_insts(Blk),
+            R = xa_air_sroa_bx_canon_insts(Insts, 0, al_len(Insts), Uses, nil, nil),
+            xa_air_sroa_bx_canon_blks(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Uses,
+                al_cons(case al_truthy(al_cdr(R)) of
+                    true ->
+                        xa_air_mk_blk(
+                            xa_air_blk_id(Blk),
+                            xa_air_blk_name(Blk),
+                            xa_air_blk_params(Blk),
+                            xa_air_list_to_vec(lists:reverse(al_car(R))),
+                            xa_air_blk_term(Blk),
+                            xa_air_blk_attrs(Blk)
+                        );
+                    false -> Blk
+                end, Acc),
+                case Chg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_cdr(R) end
+            )
+    end.
+
+%% `fn` with the inline raw `f64` boxes of its field reads written as `h.f64.box`, so forwarding can drop them.
+xa_air_sroa_bx_canon(Fn) ->
+    Blocks = xa_air_fn_blocks(Fn),
+    Nb = al_len(Blocks),
+    R = xa_air_sroa_bx_canon_blks(Blocks, 0, Nb, xa_air_opt_count_uses_blks(Blocks, 0, Nb, #{}), nil, nil),
+    case (R =:= nil orelse R =:= []) of
+        true -> Fn;
+        false -> xa_air_opt_rebuild_fn(Fn, R)
+    end.
+
+%% f64 box forwarding over one function, with module data kinds `dk` (label -> kind, or nil), after folding its inline
+%% raw `f64` boxes into `h.f64.box` (`xa-air-sroa-bx-canon`). Returns `fn0` itself when it has no box, has a catch or
+%% arena region or a handler block, or nothing changes.
+xa_air_sroa_bx_fn(Fn0, Dk) ->
+    Fn = xa_air_sroa_bx_canon(Fn0),
     Blocks = xa_air_fn_blocks(Fn),
     Nb = al_len(Blocks),
     case (not al_truthy(xa_air_sroa_bx_has_box_p(Blocks, 0, Nb))) of
-        true -> Fn;
+        true -> Fn0;
         false ->
             Sc = xa_air_sroa_bx_scan(Blocks, 0, Nb, Dk, [#{}, #{}, #{}, #{}, nil, #{}], #{}),
             case ((al_len(al_nth(0, Sc)) =:= 0) orelse al_truthy(al_nth(4, Sc))) of
-                true -> Fn;
+                true -> Fn0;
                 false -> xa_air_sroa_bx_apply(Fn, Blocks, Nb, Sc)
             end
     end.
@@ -3342,8 +2685,8 @@ xa_air_ipa_st_src_b() ->
     ("  (func mk_pt_loop ((a i64) (b i64)) -> (val)\n" ++ Lo ++ "    (block entry ((a i64) (b i64))\n      (jump lp a b (i 2)))\n" ++ "    (block lp ((x i64) (y i64) (k i64))\n      (attrs loop-header)\n" ++ "      (= (z b1) (l.eq k (i 0)))\n      (br z dn bd))\n" ++ "    (block bd ()\n      (= (x1 i64) (l.add x (i 1)))\n      (= (y1 i64) (l.add y (i 2)))\n" ++ "      (= (k1 i64) (l.sub k (i 1)))\n      (jump lp x1 y1 k1))\n" ++ "    (block dn ()\n      (= (s val) (h.const (sym __struct_pt)))\n" ++ "      (= (p ptr) (l.alloc (i 32) (i 8344)))\n      (l.store (type val) p (i 8) s)\n" ++ "      (l.store (type i64) p (i 16) x)\n      (l.store (type i64) p (i 24) y)\n" ++ "      (= (r val) (l.tag p (i 5)))\n      (ret r)))\n" ++ "  (func mk_pair_loop ((a val) (b val)) -> (val)\n" ++ Lo ++ "    (block entry ((a val) (b val))\n      (jump lp a b (i 1)))\n" ++ "    (block lp ((x val) (y val) (k i64))\n      (attrs loop-header)\n" ++ "      (= (z b1) (l.eq k (i 0)))\n      (br z dn bd))\n" ++ "    (block bd ()\n      (= (k1 i64) (l.sub k (i 1)))\n      (jump lp y x k1))\n" ++ "    (block dn ()\n      (= (c val) (h.cons x y))\n      (ret c)))\n" ++ "  (func mk_mixed ((f b1) (a val) (b val)) -> (val)\n" ++ Lo ++ "    (block entry ((f b1) (a val) (b val))\n      (br f t1 t2))\n" ++ "    (block t1 ()\n      (= (c val) (h.cons a b))\n      (ret c))\n" ++ "    (block t2 ()\n      (= (v val) (h.vec.new a b))\n      (ret v)))\n" ++ "  (func use_pt ((a i64) (b i64)) -> (val)\n" ++ Lo ++ "    (block entry ((a i64) (b i64))\n      (= (r val) (call (sym mk_pt_loop) a b))\n" ++ "      (= (x i64) (l.load (type i64) r (i 11)))\n      (= (y i64) (l.load (type i64) r (i 19)))\n" ++ "      (= (z i64) (l.add x y))\n      (= (zv val) (l.fix.word z))\n      (ret zv)))\n" ++ "  (func use_pair ((a val) (b val)) -> (val)\n" ++ Lo ++ "    (block entry ((a val) (b val))\n      (= (r val) (call (sym mk_pair_loop) a b))\n" ++ "      (= (x val) (h.car r))\n      (ret x)))\n" ++ "  (func use_pt_esc ((a i64) (b i64)) -> (val)\n" ++ Lo ++ "    (block entry ((a i64) (b i64))\n      (= (r val) (call (sym mk_pt_loop) a b))\n      (ret r)))\n" ++ "  (func use_pt_noattr ((a i64) (b i64)) -> (val)\n" ++ Nolo ++ "    (block entry ((a i64) (b i64))\n      (= (r val) (call (sym mk_pt_loop) a b))\n" ++ "      (= (x i64) (l.load (type i64) r (i 11)))\n      (= (xv val) (l.fix.word x))\n      (ret xv)))\n" ++ "  (func use_mixed ((f b1) (a val) (b val)) -> (val)\n" ++ Lo ++ "    (block entry ((f b1) (a val) (b val))\n      (= (r val) (call (sym mk_mixed) f a b))\n      (ret r))))\n").
 
 %% Runs the IPA self-test: checks HOF specialization, return-value SROA, gating, arity safety, `ipa-owner`,
-%% mode-attr propagation (`no-loop-vec`, `acr-preempt`), `bmask` stripping, and AIR verifier.
-%% Returns nil on success or a list of failing check names.
+%% mode-attr propagation (`no-loop-vec`, `acr-preempt`), `bmask` stripping, and AIR verifier, then the return-slot
+%% fixtures (`xa-air-ipa-ret-selftest`). Returns nil on success or a list of failing check names.
 xa_air_ipa_selftest() ->
     Pr = xa_air_parse_str(("(air-module st_ipa\n" ++ (xa_air_ipa_st_src_a() ++ xa_air_ipa_st_src_b()))),
     case al_truthy(xa_air_err_p(Pr)) of
@@ -3442,7 +2785,7 @@ xa_air_ipa_selftest() ->
                         "ipa-drop-bmask"
                     )
                 ],
-                nil
+                xa_air_ipa_ret_selftest()
             )
     end.
 
@@ -3488,22 +2831,6 @@ xa_air_opt_l_sbpos_split_cands(Rpo, Blocks, Preds, InM, OutM, Blkidx, Info, Acc)
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
-
-al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
-    Q = A div B,
-    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
-        true -> Q - 1;
-        false -> Q
-    end;
-al_div(A, B) when is_float(A), is_float(B) ->
-    A / B.
-
-al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
-    M = A rem B,
-    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of
-        true -> M + B;
-        false -> M
-    end.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).

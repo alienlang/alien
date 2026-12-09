@@ -1,0 +1,535 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_unified_extract_test.aln -- End-to-end AlienOS unified_x64 Typed Alien-S extraction formal gate
+;;; Verifies tools/os_unified_extract.aln and bench/verify/os/extract/{ExtractedUnified,UnifiedRefinementProofs}.lean:
+;;;   1. Snapshots both modules into a private 0700 temp directory (no TOCTOU window).
+;;;   2. Drift check: runs `tools/os_unified_extract.aln --check --out <snap>` (0 bytes drift).
+;;;   3. Fail-closed mutation check: both a 1-byte tail mutation and a mid-file semantic mutation
+;;;      (`BitVec.slt` -> `BitVec.ult`) of ExtractedUnified.lean are rejected.
+;;;   4. Canonical `bench/verify/run_verify.aln --scan-lean-file` on both modules.
+;;;   5. Static anti-cheating audit: 0 forbidden tokens (incl. `opaque`/`instance`), strict import
+;;;      allowlist, 0 em/en dashes, exact theorem counts (49 public / 80 total), all 40 required
+;;;      headline theorems across all 4 domains present.
+;;;   6. With `lean`: compiles both modules with `lean -DwarningAsError=true` and audits `#print axioms`
+;;;      1-to-1 on EVERY public theorem (0 sorryAx, standard axioms only).
+;;;   7. Without `lean`: prints `[SKIP] os-unified-extract: lean not found` and exits 0 unless `--require-lean`.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Ordered list of unified extract Lean 4 modules as `#(module-name namespace-prefix)`.
+(def- unified-lean-modules () -> (list (vec str))
+  (list (vec "ExtractedUnified" "AlienOSUnifiedExtract")
+        (vec "UnifiedRefinementProofs" "AlienOSUnifiedExtract")))
+
+;; Allowed import targets inside the unified extract Lean modules.
+(def- allowed-imports () -> (list str)
+  (list "Init" "ExtractedUnified"))
+
+;; Forbidden Lean 4 escape-hatch tokens rejected anywhere outside comments and string/char literals.
+(def- forbidden-tokens () -> (list str)
+  (list "sorry" "sorryAx" "admit" "axiom" "opaque" "instance"
+        "native_decide" "bv_decide" "config" "DecideConfig"
+        "ofReduceBool" "ofReduceNat" "reduceBool" "reduceNat" "trustCompiler"
+        "unsafe" "partial" "meta" "macro" "macro_rules" "elab" "elab_rules"
+        "syntax" "notation" "infix" "prefix" "postfix" "local" "scoped"
+        "run_cmd" "run_meta" "initialize" "builtin_initialize"
+        "dbg_trace" "Macro.trace" "unreachable" "panic" "implemented_by" "extern" "attribute" "set_option"))
+
+;; Required headline theorems across all 4 security domains of unified_x64.
+(def- required-headline-theorems () -> (list str)
+  (list "AlienOSUnifiedExtract.cap32_mint_short_table_fails"
+        "AlienOSUnifiedExtract.cap32_mint_live_slot_fails_closed"
+        "AlienOSUnifiedExtract.cap32_mint_saturated_slot_retired"
+        "AlienOSUnifiedExtract.cap32_mint_slot_isolation"
+        "AlienOSUnifiedExtract.cap32_check_consume_ok_implies_valid"
+        "AlienOSUnifiedExtract.cap32_oneshot_single_use"
+        "AlienOSUnifiedExtract.cap32_mint_oneshot_single_use"
+        "AlienOSUnifiedExtract.cap32_revoke_slot_isolates_and_invalidates"
+        "AlienOSUnifiedExtract.cap32_revoke_then_remint_rejects_stale_aba"
+        "AlienOSUnifiedExtract.cap32_oneshot_lifecycle_witness"
+        "AlienOSUnifiedExtract.capstone_consent_mint_admit_sound"
+        "AlienOSUnifiedExtract.vgpu_rect_safe_iff"
+        "AlienOSUnifiedExtract.vgpu_rect_safe_client_never_touches_chrome"
+        "AlienOSUnifiedExtract.vgpu_rect_safe_rejects_chrome_spoof"
+        "AlienOSUnifiedExtract.vgpu_submit_cmd_fail_closed"
+        "AlienOSUnifiedExtract.vgpu_submit_cmd_preserves_used_ring"
+        "AlienOSUnifiedExtract.upt_map_wx_rejected"
+        "AlienOSUnifiedExtract.upt_map_preserves_other_slots"
+        "AlienOSUnifiedExtract.upt_tomb_marks_moved_and_blocks_reuse"
+        "AlienOSUnifiedExtract.upt_tomb_preserves_other_slots"
+        "AlienOSUnifiedExtract.upt_lookup_rejects_write_on_ro"
+        "AlienOSUnifiedExtract.cap_grant_attenuates_and_strips_grant"
+        "AlienOSUnifiedExtract.cap_grant_slot_epoch_monotonic"
+        "AlienOSUnifiedExtract.cap_grant_saturated_slot_epoch_fails_closed"
+        "AlienOSUnifiedExtract.ipc_take_short_bufs_fail_closed"
+        "AlienOSUnifiedExtract.ipc_take_writes_only_out_24_and_advances_head"
+        "AlienOSUnifiedExtract.vq_desc_fail_closed"
+        "AlienOSUnifiedExtract.vq_publish_fail_closed"
+        "AlienOSUnifiedExtract.vq_take_short_ring_fails"
+        "AlienOSUnifiedExtract.blk_submit_fail_closed"
+        "AlienOSUnifiedExtract.blk_done_short_ring_fails"
+        "AlienOSUnifiedExtract.vinp_post_event_fail_closed"
+        "AlienOSUnifiedExtract.vinp_poll_event_short_ring_fails"
+        "AlienOSUnifiedExtract.ioapic_route_fail_closed"
+        "AlienOSUnifiedExtract.ioapic_mask_fail_closed"
+        "AlienOSUnifiedExtract.vq_publish_total_on_valid_ring"
+        "AlienOSUnifiedExtract.vq_take_total_and_bounded_on_valid_ring"
+        "AlienOSUnifiedExtract.blk_done_total_and_bounded_on_valid_ring"
+        "AlienOSUnifiedExtract.vgpu_poll_resp_total_and_bounded_on_valid_ring"
+        "AlienOSUnifiedExtract.vinp_poll_event_total_and_bounded_on_valid_ring"))
+
+;; Return the first required qualified theorem name missing from `pubs`, or "" when all are present.
+(def- missing-required-theorem ((req (list str)) (pubs (list str))) -> str
+  (cond
+    ((null req) "")
+    ((not (null (member (car req) pubs))) (missing-required-theorem (cdr req) pubs))
+    (t (car req))))
+
+;; ---------------------------------------------------------------------------
+;; Pure Lean 4 lexical scanner & static anti-cheating audit
+;; ---------------------------------------------------------------------------
+
+;; True for identifier continuation bytes.
+(def- id-char-p ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57))
+      (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))
+      (fx= b 95) (fx= b 39) (fx= b 33) (fx= b 63) (fx>= b 128)))
+
+;; Skip a nested `/- ... -/` block comment starting after its opener (returns -1 on EOF).
+(def- skip-block ((src str) (i i64) (n i64) (depth i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((and (fx< (fx+ i 1) n) (fx= (byte src i) 47) (fx= (byte src (fx+ i 1)) 45))
+     (skip-block src (fx+ i 2) n (fx+ depth 1)))
+    ((and (fx< (fx+ i 1) n) (fx= (byte src i) 45) (fx= (byte src (fx+ i 1)) 47))
+     (if (fx= depth 1) (fx+ i 2) (skip-block src (fx+ i 2) n (fx- depth 1))))
+    (t (skip-block src (fx+ i 1) n depth))))
+
+;; Skip a `--` line comment up to its terminating newline.
+(def- skip-line ((src str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte src i) 10) i)
+    (t (skip-line src (fx+ i 1) n))))
+
+;; Skip a double-quoted string literal starting after its opening quote (returns -1 on EOF).
+(def- skip-string ((src str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (byte src i) 92) (if (fx< (fx+ i 1) n) (skip-string src (fx+ i 2) n) -1))
+    ((fx= (byte src i) 34) (fx+ i 1))
+    (t (skip-string src (fx+ i 1) n))))
+
+;; Match Lean whitespace bytes (space, tab, LF, CR).
+(def- lean-whitespace-p ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+;; Strip comments and string literals, rejecting `!`-interpolated strings.
+(def- strip-loop ((src str) (i i64) (n i64) (seg i64) (acc (list str)) (bang bool)) -> (vec any)
+  (cond
+    ((fx>= i n) (vec t (string-join (reverse (cons (sub src seg n) acc)) "")))
+    ((and (fx< (fx+ i 1) n) (fx= (byte src i) 47) (fx= (byte src (fx+ i 1)) 45))
+     (let ((j (skip-block src (fx+ i 2) n 1)))
+       (if (fx< j 0)
+         (vec nil "unterminated block comment")
+         (strip-loop src j n j (cons " " (cons (sub src seg i) acc)) bang))))
+    ((and (fx< (fx+ i 1) n) (fx= (byte src i) 45) (fx= (byte src (fx+ i 1)) 45))
+     (let ((j (skip-line src (fx+ i 2) n)))
+       (strip-loop src j n j (cons " " (cons (sub src seg i) acc)) bang)))
+    ((and (fx= (byte src i) 34) bang)
+     (vec nil "interpolated string literal is forbidden in proof modules"))
+    ((fx= (byte src i) 34)
+     (let ((j (skip-string src (fx+ i 1) n)))
+       (if (fx< j 0)
+         (vec nil "unterminated string literal")
+         (strip-loop src j n j (cons " " (cons (sub src seg i) acc)) nil))))
+    (t
+     (let ((b (byte src i)))
+       (strip-loop src (fx+ i 1) n seg acc
+                   (or (fx= b 33) (and bang (lean-whitespace-p b))))))))
+
+;; Return `#(ok stripped-or-err)` with comments and string literals replaced by spaces.
+(def- strip-lean ((src str)) -> (vec any)
+  (strip-loop src 0 (len src) 0 nil nil))
+
+;; Count UTF-8 em dashes (U+2014) and en dashes (U+2013) in raw text.
+(def- count-unicode-dash ((text str) (i i64) (acc i64)) -> i64
+  (if (fx> (fx+ i 3) (len text))
+    acc
+    (let ((hit (and (fx= (byte text i) 226)
+                    (fx= (byte text (fx+ i 1)) 128)
+                    (or (fx= (byte text (fx+ i 2)) 148) (fx= (byte text (fx+ i 2)) 147)))))
+      (count-unicode-dash text (fx+ i 1) (if hit (fx+ acc 1) acc)))))
+
+;; True when French-quote guillemet delimiters appear in code.
+(def- has-guillemet-p ((code str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= (fx+ i 1) n) nil)
+    ((and (fx= (byte code i) 194)
+          (or (fx= (byte code (fx+ i 1)) 171) (fx= (byte code (fx+ i 1)) 187)))
+     t)
+    (t (has-guillemet-p code (fx+ i 1) n))))
+
+;; Count whole-word occurrences of `word` inside stripped Lean code.
+(def- count-word ((code str) (word str) (from i64) (acc i64)) -> i64
+  (let ((k (string-find code word from)))
+    (if (fx< k 0)
+      acc
+      (let* ((e (fx+ k (len word)))
+             (pre-ok (or (fx= k 0) (not (id-char-p (byte code (fx- k 1))))))
+             (post-ok (or (fx>= e (len code)) (not (id-char-p (byte code e))))))
+        (count-word code word (fx+ k 1) (if (and pre-ok post-ok) (fx+ acc 1) acc))))))
+
+;; Collect diagnostic summary of any forbidden escape-hatch tokens present in `code`.
+(def- scan-forbidden ((code str) (words (list str)) (acc str)) -> str
+  (if (null words)
+    acc
+    (let ((c (count-word code (car words) 0 0)))
+      (scan-forbidden code (cdr words) (if (fx> c 0) (cat acc (car words) "=" (str c) " ") acc)))))
+
+;; Validate every `import <mod>` statement in token stream against the strict allowlist.
+(def- check-imports ((toks (list str))) -> str
+  (cond
+    ((null toks) "")
+    ((equal (car toks) "import")
+     (if (null (cdr toks))
+       "bare import without module"
+       (let ((m (car (cdr toks))))
+         (if (not (null (member m (allowed-imports))))
+           (check-imports (cdr (cdr toks)))
+           (cat "forbidden import: " m)))))
+    (t (check-imports (cdr toks)))))
+
+;; Extract qualified public theorem/lemma names and private count: `#(qualified-pubs priv-cnt)`.
+(def- collect-theorems ((toks (list str)) (ns str) (prev str) (pubs (list str)) (privs i64)) -> (vec any)
+  (cond
+    ((null toks) (vec (reverse pubs) privs))
+    ((and (or (equal (car toks) "theorem") (equal (car toks) "lemma")) (pairp (cdr toks)))
+     (let ((nm (car (cdr toks))))
+       (if (equal prev "private")
+         (collect-theorems (cdr (cdr toks)) ns nm pubs (fx+ privs 1))
+         (collect-theorems (cdr (cdr toks)) ns nm (cons (cat ns "." nm) pubs) privs))))
+    (t (collect-theorems (cdr toks) ns (car toks) pubs privs))))
+
+;; True iff every axiom name in a `#print axioms` bracket list is one of Lean's three standard axioms.
+(def- std-axioms-p ((items (list str))) -> bool
+  (or (null items)
+      (let ((a (s/trim (car items))))
+        (and (or (equal a "propext") (equal a "Classical.choice") (equal a "Quot.sound"))
+             (std-axioms-p (cdr items))))))
+
+;; Join multi-line wrapped `#print axioms` reports (`[...` continuing onto next line until `]`).
+(def- join-axiom-lines ((lines (list str)) (pending str) (acc (list str))) -> (list str)
+  (cond
+    ((null lines)
+     (reverse (if (equal pending "") acc (cons pending acc))))
+    ((not (equal pending ""))
+     (let ((merged (cat pending " " (s/trim (car lines)))))
+       (if (s/contains merged "]")
+         (join-axiom-lines (cdr lines) "" (cons merged acc))
+         (join-axiom-lines (cdr lines) merged acc))))
+    ((s/blank-p (car lines))
+     (join-axiom-lines (cdr lines) "" acc))
+    (t
+     (let ((ln (car lines)))
+       (if (and (s/contains ln "depends on axioms: [") (not (s/contains ln "]")))
+         (join-axiom-lines (cdr lines) ln acc)
+         (join-axiom-lines (cdr lines) "" (cons ln acc)))))))
+
+;; True iff a `#print axioms` output line depends only on Lean's three standard axioms (or none).
+(def- axiom-line-ok-p ((ln str)) -> bool
+  (cond
+    ((s/contains ln "does not depend on any axioms") t)
+    ((s/contains ln "depends on axioms: [")
+     (let* ((i (fx+ (s/index-of ln "[") 1))
+            (j (s/index-of ln "]"))
+            (items (if (fx> j i) (s/split-str (sub ln i j) ",") nil)))
+       (and (fx> j i) (std-axioms-p items))))
+    (t nil)))
+
+;; Verify every `#print axioms` report matches its expected qualified theorem name in exact order.
+(def- audit-axiom-exact ((lines (list str)) (want (list str)) (n-ok i64)) -> (vec any)
+  (cond
+    ((null lines)
+     (if (null want) (vec t n-ok "") (vec nil n-ok (cat "missing axiom report for " (car want)))))
+    ((s/blank-p (car lines)) (audit-axiom-exact (cdr lines) want n-ok))
+    ((null want) (vec nil n-ok (cat "unexpected extra axiom line: " (car lines))))
+    (t
+     (let* ((ln (car lines))
+            (nm (car want))
+            (pfx (cat "'" nm "' ")))
+       (if (and (s/starts-with ln pfx) (axiom-line-ok-p ln))
+         (audit-axiom-exact (cdr lines) (cdr want) (fx+ n-ok 1))
+         (vec nil n-ok (cat "bad axiom report for " nm ": " ln)))))))
+
+;; Build `#print axioms <qualified-name>` lines for all public theorems.
+(def- axiom-cmds ((names (list str)) (acc (list str))) -> (list str)
+  (if (null names)
+    (reverse acc)
+    (axiom-cmds (cdr names) (cons (cat "#print axioms " (car names)) acc))))
+
+;; ---------------------------------------------------------------------------
+;; PATH & Lean lookup helpers
+;; ---------------------------------------------------------------------------
+
+;; Search colon-separated PATH directories for an executable named `bin`.
+(def- scan-path-dirs ((dirs (list str)) (bin str)) -> (? str) !fs-ro
+  (if (null dirs)
+    nil
+    (let* ((d (car dirs))
+           (cand (if (equal d "") nil (sh/path-join d bin))))
+      (if (and (not (null cand)) (sh/exec-p cand))
+        cand
+        (scan-path-dirs (cdr dirs) bin)))))
+
+;; Locate `lean` on PATH or under `$HOME/.elan/bin/lean` (returns nil if absent).
+(def- find-lean () -> (? str) (!fs-ro !exec)
+  (let* ((p (sh/getenv-or "PATH" ""))
+         (found (if (equal p "") nil (scan-path-dirs (s/split-str p ":") "lean"))))
+    (if (not (null found))
+      found
+      (let* ((home (sh/getenv-or "HOME" ""))
+             (cand (if (equal home "") "" (sh/path-join home ".elan/bin/lean"))))
+        (if (and (not (equal cand "")) (sh/exec-p cand)) cand nil)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate Steps: snapshot, drift check, mutation check, static audit, Lean build
+;; ---------------------------------------------------------------------------
+
+;; Modules compiled by this gate as `#(module repo-path)`.
+(def- snapshot-sources () -> (list (vec str))
+  (list (vec "ExtractedUnified" "bench/verify/os/extract/ExtractedUnified.lean")
+        (vec "UnifiedRefinementProofs" "bench/verify/os/extract/UnifiedRefinementProofs.lean")))
+
+;; Copy every compiled module once into the private `src-dir` snapshot (0600).
+(def- snapshot-modules ((src-dir str) (srcs (list (vec str)))) -> str (!fs !try)
+  (if (null srcs)
+    ""
+    (let* ((m (at (car srcs) 0))
+           (path (at (car srcs) 1))
+           (raw (sh/read-file-or path "")))
+      (cond
+        ((equal raw "") (cat "missing or empty " path))
+        ((not (sh/write-atomic (sh/path-join src-dir (cat m ".lean")) raw 384))
+         (cat "cannot snapshot " path))
+        (t (snapshot-modules src-dir (cdr srcs)))))))
+
+;; Verify 0-byte drift between unified_x64 sources and the `ExtractedUnified.lean` snapshot.
+(def- check-extractor-drift ((runner str) (src-dir str)) -> bool (!io !fs-ro !exec)
+  (let* ((argv (list runner "--lib-dir" "lib" "tools/os_unified_extract.aln" "--check"
+                     "--out" (sh/path-join src-dir "ExtractedUnified.lean")))
+         (res (sh/exec-cmd argv ""))
+         (rc (at res 0))
+         (out (s/trim (at res 1)))
+         (err (s/trim (at res 2))))
+    (if (fx= rc 0)
+      (progn (print out) t)
+      (progn (print-err (cat "[FAIL] os_unified_extract --check (exit " (str rc) "): " out " " err)) nil))))
+
+;; Fail-closed self-test: both a 1-byte tail mutation and a mid-file semantic mutation
+;; (`BitVec.slt` -> `BitVec.ult`) of `ExtractedUnified.lean` must be rejected by `--check`.
+(def- check-drift-rejects-mutation ((runner str)) -> bool (!io !fs !exec !try)
+  (sh/with-temp-dir "os-unified-drift"
+    (lambda ((tmp str)) -> bool
+      (let* ((orig (sh/read-file-or "bench/verify/os/extract/ExtractedUnified.lean" ""))
+             (mut-tail (sh/path-join tmp "ExtractedUnified.tail.lean"))
+             (mut-mid (sh/path-join tmp "ExtractedUnified.mid.lean"))
+             (idx (s/index-of orig "BitVec.slt"))
+             (ok-tail (and (fx> (len orig) 2)
+                           (sh/write-atomic mut-tail (cat (sub orig 0 (fx- (len orig) 2)) "X\n") 420)))
+             (mid-src (if (fx>= idx 0)
+                        (cat (sub orig 0 idx) "BitVec.ult" (sub orig (fx+ idx 10) (len orig)))
+                        ""))
+             (ok-mid (and (fx>= idx 0) (not (equal mid-src orig))
+                          (sh/write-atomic mut-mid mid-src 420)))
+             (res-tail (if ok-tail
+                         (sh/exec-cmd (list runner "--lib-dir" "lib" "tools/os_unified_extract.aln"
+                                            "--check" "--out" mut-tail) "")
+                         (vec 0 "" "")))
+             (res-mid (if ok-mid
+                        (sh/exec-cmd (list runner "--lib-dir" "lib" "tools/os_unified_extract.aln"
+                                           "--check" "--out" mut-mid) "")
+                        (vec 0 "" ""))))
+        (if (and ok-tail ok-mid (not (fx= (at res-tail 0) 0)) (not (fx= (at res-mid 0) 0)))
+          (progn
+            (print "[PASS] os_unified_extract --check rejects tail 1-byte and mid-file semantic mutations (fail-closed)")
+            t)
+          (progn
+            (print-err "[FAIL] os_unified_extract --check accepted a mutated ExtractedUnified.lean")
+            nil))))))
+
+;; Source lines without their `import` lines (for canonical `run_verify.aln --scan-lean-file`).
+(def- drop-import-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null lines) (reverse acc))
+    ((s/starts-with (car lines) "import ") (drop-import-lines (cdr lines) acc))
+    (t (drop-import-lines (cdr lines) (cons (car lines) acc)))))
+
+;; Helper of `canonical-scan-all` scanning each module snapshot with `run_verify.aln --scan-lean-file`.
+(def- canonical-scan-loop ((runner str) (src-dir str) (tmp str) (mods (list (vec str)))) -> bool (!io !fs !exec !try)
+  (if (null mods)
+    (progn (print "[PASS] canonical run_verify.aln --scan-lean-file on both unified extract modules") t)
+    (let* ((mod (at (car mods) 0))
+           (src (cat "bench/verify/os/extract/" mod ".lean"))
+           (lines (s/split-lines (sh/read-file-or (sh/path-join src-dir (cat mod ".lean")) "")))
+           (body (cat (string-join (drop-import-lines lines nil) "\n") "\n"))
+           (f (sh/path-join tmp (cat mod ".scan.lean")))
+           (res (if (sh/write-atomic f body 420)
+                  (sh/exec-cmd (list runner "bench/verify/run_verify.aln" "--scan-lean-file" f) "")
+                  (vec 1 "" "cannot write scan copy"))))
+      (if (fx= (at res 0) 0)
+        (canonical-scan-loop runner src-dir tmp (cdr mods))
+        (progn (print-err (cat "[FAIL] canonical scan " src ": " (at res 1) (at res 2))) nil)))))
+
+;; Run the canonical `run_verify.aln --scan-lean-file` on import-stripped copies of both snapshots.
+(def- canonical-scan-all ((runner str) (src-dir str) (mods (list (vec str)))) -> bool (!io !fs !exec !try)
+  (sh/with-temp-dir "os-unified-scan"
+    (lambda ((tmp str)) -> bool
+      (canonical-scan-loop runner src-dir tmp mods))))
+
+;; Statically audit one unified extract Lean file; returns `#(ok qualified-pub-names priv-cnt err-msg)`.
+(def- audit-file-static ((src-dir str) (mod str) (ns str)) -> (vec any) (!fs-ro !try)
+  (let* ((path (cat "bench/verify/os/extract/" mod ".lean"))
+         (raw (sh/read-file-or (sh/path-join src-dir (cat mod ".lean")) "")))
+    (if (equal raw "")
+      (vec nil nil 0 (cat "missing or empty " path))
+      (let* ((dashes (count-unicode-dash raw 0 0))
+             (sr (strip-lean raw)))
+        (if (not (at sr 0))
+          (vec nil nil 0 (cat path ": lexical scan error: " (at sr 1)))
+          (let* ((code (at sr 1))
+                 (toks (s/split-ws code))
+                 (guil (has-guillemet-p code 0 (len code)))
+                 (bad-toks (scan-forbidden code (forbidden-tokens) ""))
+                 (eval-hit (fx>= (s/index-of code "#eval") 0))
+                 (nat-hit (fx>= (s/index-of code "+native") 0))
+                 (imp-err (check-imports toks))
+                 (thms (collect-theorems toks ns "" nil 0))
+                 (pubs (at thms 0))
+                 (privs (at thms 1))
+                 (kw-cnt (fx+ (count-word code "theorem" 0 0) (count-word code "lemma" 0 0))))
+            (cond
+              ((fx> dashes 0) (vec nil nil 0 (cat path ": contains " (str dashes) " em/en dash(es)")))
+              (guil (vec nil nil 0 (cat path ": forbidden guillemet delimiter")))
+              ((not (equal bad-toks "")) (vec nil nil 0 (cat path ": forbidden tokens: " bad-toks)))
+              (eval-hit (vec nil nil 0 (cat path ": forbidden #eval")))
+              (nat-hit (vec nil nil 0 (cat path ": forbidden +native")))
+              ((not (equal imp-err "")) (vec nil nil 0 (cat path ": " imp-err)))
+              ((not (fx= kw-cnt (fx+ (len pubs) privs)))
+               (vec nil nil 0 (cat path ": theorem keyword count mismatch")))
+              (t (vec t pubs privs "")))))))))
+
+;; Statically audit every module in `mods`; returns `#(ok all-qualified-pubs total-privs err-msg)`.
+(def- audit-all-static ((src-dir str) (mods (list (vec str))) (pubs (list str)) (privs i64)) -> (vec any)
+  (!io !fs-ro !try)
+  (if (null mods)
+    (vec t pubs privs "")
+    (let* ((entry (car mods))
+           (m (at entry 0))
+           (ns (at entry 1))
+           (r (audit-file-static src-dir m ns)))
+      (if (not (at r 0))
+        (vec nil nil 0 (at r 3))
+        (let ((mpubs (at r 1))
+              (mpriv (at r 2)))
+          (print (cat "[PASS] static-audit bench/verify/os/extract/" m ".lean (" (str (len mpubs))
+                      " public, " (str mpriv) " private, 0 forbidden)"))
+          (audit-all-static src-dir (cdr mods) (append pubs mpubs) (fx+ privs mpriv)))))))
+
+;; Compile a single snapshot module with `lean -DwarningAsError=true` into `olean-dir`.
+(def- build-one-lean ((lean str) (src-dir str) (olean-dir str) (mod str)) -> bool (!io !fs-ro !exec)
+  (let* ((argv (list lean "-DwarningAsError=true" "-R" src-dir
+                     "-o" (sh/path-join olean-dir (cat mod ".olean"))
+                     (sh/path-join src-dir (cat mod ".lean"))))
+         (res (sh/exec-env (list (cons "LEAN_PATH" olean-dir)) argv ""))
+         (rc (at res 0))
+         (out (s/trim (at res 1)))
+         (err (s/trim (at res 2))))
+    (if (and (fx= rc 0) (equal out "") (equal err ""))
+      (progn (print (cat "[PASS] lean -DwarningAsError=true bench/verify/os/extract/" mod ".lean")) t)
+      (progn (print-err (cat "[FAIL] lean " mod ".lean (exit " (str rc) "): " out " " err)) nil))))
+
+;; Run `#print axioms` on every public theorem and verify standard axioms only.
+(def- run-axioms-audit ((lean str) (olean-dir str) (pubs (list str))) -> bool (!io !fs !exec !try)
+  (let* ((imports (list "import ExtractedUnified" "import UnifiedRefinementProofs"))
+         (body (cat (string-join imports "\n") "\n" (string-join (axiom-cmds pubs nil) "\n") "\n"))
+         (probe (sh/path-join olean-dir "UnifiedAxiomsAudit.lean")))
+    (if (not (sh/write-atomic probe body 420))
+      (progn (print-err "[FAIL] axioms-audit: cannot write probe file") nil)
+      (let* ((argv (list lean "-DwarningAsError=true" probe))
+             (res (sh/exec-env (list (cons "LEAN_PATH" olean-dir)) argv ""))
+             (rc (at res 0))
+             (lines (join-axiom-lines (s/split-lines (at res 1)) "" nil))
+             (err (s/trim (at res 2)))
+             (chk (audit-axiom-exact lines pubs 0))
+             (want (len pubs)))
+        (if (and (fx= rc 0) (equal err "") (at chk 0) (fx= (at chk 1) want))
+          (progn (print (cat "[PASS] #print axioms audit: " (str (at chk 1)) "/" (str want)
+                             " public theorems verified 1-to-1 (standard axioms only, 0 sorryAx)")) t)
+          (progn (print-err (cat "[FAIL] #print axioms audit: rc=" (str rc) " " (at chk 2) " err=" err)) nil))))))
+
+;; Execute all Lean 4 kernel checks on the snapshot, building into `olean-dir`.
+(def- run-lean-checks ((lean str) (pubs (list str)) (src-dir str) (olean-dir str)) -> i64 (!io !fs !exec !try)
+  (if (and (build-one-lean lean src-dir olean-dir "ExtractedUnified")
+           (build-one-lean lean src-dir olean-dir "UnifiedRefinementProofs")
+           (run-axioms-audit lean olean-dir pubs))
+    0
+    1))
+
+;; Runs drift check, mutation check, canonical scan, static audit, and Lean 4 + `#print axioms` gate.
+(def- extract-main ((src-dir str) (olean-dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (require-lean (not (null (member "--require-lean" args))))
+         (runner (sh/abs-path "build/alien-run"))
+         (snap-err (snapshot-modules src-dir (snapshot-sources))))
+    (cond
+      ((not (sh/exec-p runner)) (progn (print-err "[FAIL] build/alien-run not found") 1))
+      ((not (equal snap-err "")) (progn (print-err (cat "[FAIL] " snap-err)) 1))
+      ((not (check-extractor-drift runner src-dir)) 1)
+      ((not (check-drift-rejects-mutation runner)) 1)
+      ((not (canonical-scan-all runner src-dir (unified-lean-modules))) 1)
+      (t
+       (let ((st (audit-all-static src-dir (unified-lean-modules) nil 0)))
+         (cond
+           ((not (at st 0)) (progn (print-err (cat "[FAIL] " (at st 3))) 1))
+           ((not (fx= (len (at st 1)) 49))
+            (progn (print-err (cat "[FAIL] expected exact 49 public theorems, got " (str (len (at st 1))))) 1))
+           ((not (fx= (fx+ (len (at st 1)) (at st 2)) 80))
+            (progn (print-err (cat "[FAIL] expected exact 80 total theorems, got "
+                                   (str (fx+ (len (at st 1)) (at st 2))))) 1))
+           ((not (equal (missing-required-theorem (required-headline-theorems) (at st 1)) ""))
+            (progn (print-err (cat "[FAIL] missing required headline theorem: "
+                                   (missing-required-theorem (required-headline-theorems) (at st 1)))) 1))
+           (t
+            (let* ((pubs (at st 1))
+                   (npub (len pubs))
+                   (npriv (at st 2))
+                   (nhead (len (required-headline-theorems)))
+                   (lean (find-lean)))
+              (print (cat "[PASS] headline theorems: " (str nhead) "/" (str nhead)
+                          " required unified_x64 theorems present (" (str npub) " public total)"))
+              (cond
+                ((null lean)
+                 (if require-lean
+                   (progn (print-err "[FAIL] os-unified-extract: lean not found (--require-lean)") 1)
+                   (progn (print "[SKIP] os-unified-extract: lean not found") 0)))
+                (t
+                 (let ((rc (run-lean-checks lean pubs src-dir olean-dir)))
+                   (if (fx= rc 0)
+                     (progn
+                       (print (cat "[PASS] os-unified-extract: 2 Lean modules (" (str npub) " public / "
+                                   (str (fx+ npub npriv)) " total theorems, " (str nhead) "/" (str nhead)
+                                   " headline theorems, 0 drift, 0 sorry, 0 custom axioms)"))
+                       0)
+                     1))))))))))))
+
+;; Entrypoint: snapshots both modules into a private temp dir, then runs `extract-main`.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (sh/with-temp-dir "os-unified-extract"
+    (lambda ((tmp str)) -> i64
+      (let ((src-dir (sh/path-join tmp "src"))
+            (olean-dir (sh/path-join tmp "olean")))
+        (if (and (sh/mkdir-p src-dir) (sh/mkdir-p olean-dir))
+          (extract-main src-dir olean-dir)
+          (progn (print-err "[FAIL] os-unified-extract: cannot create snapshot directories") 1))))))

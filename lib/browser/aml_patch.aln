@@ -28,7 +28,6 @@
           aml-patch-apply aml-patch-apply-bin aml-patch-apply-scoped aml-patch-apply-bin-scoped)
 
   (import result :as res)
-  (import deflate :as z)
   (import unicode :as uc)
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
@@ -49,6 +48,27 @@
 
   (def- MAX-PATCH-BYTES () -> i64 262144)
   (def- MAX-PATCH-OPS () -> i64 1024)
+
+  ;; Compile-time 256-entry IEEE 802.3 CRC-32 byte table (no per-call table construction).
+  (defmacro patch-crc-table ()
+    (let* ((bits (lambda (self c n)
+                   (if (= n 0) c
+                     (self self (fxxor (fxshr c 1) (if (= (fxand c 1) 0) 0 3988292384)) (- n 1)))))
+           (rows (lambda (self i acc)
+                   (if (= i 256) (bytes-concat (reverse acc))
+                     (self self (+ i 1) (cons (bytes-u32 (bits bits i 8)) acc))))))
+      (rows rows 0 nil)))
+
+  ;; Byte-at-a-time CRC-32 update over s[i..end) without the final complement.
+  (def- patch-crc-loop ((tbl str) (s str) (i i64) (end i64) (c i64)) -> i64
+    (if (fx>= i end)
+      c
+      (patch-crc-loop tbl s (fx+ i 1) end
+        (fxxor (bytes-u32-at tbl (fxshl (fxand (fxxor c (byte s i)) 255) 2)) (fxshr c 8)))))
+
+  ;; IEEE CRC-32 of s[0..end) (identical to deflate/crc32 of that prefix) with zero substring allocation.
+  (def- patch-crc32 ((s str) (end i64)) -> i64
+    (fxxor (patch-crc-loop (patch-crc-table) s 0 end 4294967295) 4294967295))
   (def- MAX-PATH-DEPTH () -> i64 64)
   (def- MAX-SUBTREE-NODES () -> i64 512)
   ;; 2^50 symmetric bound across encoder and decoder (prevents ZigZag / LEB128 overflow and gen exhaustion).
@@ -225,7 +245,7 @@
                 ((s5 !strbuf) (enc/aml-push-uvarint! s4 (len ops)))
                 ((s6 !strbuf) (push-ops! ops s5))
                 (body (strbuf-to-str s6))
-                (crc (z/crc32 body))
+                (crc (patch-crc32 body (len body)))
                 (out (strbuf-to-str (push-u32! (strbuf-push-str! (strbuf-new (fx+ (len body) 4)) body) crc))))
            (if (fx> (len out) (MAX-PATCH-BYTES))
              (res/Err "ERR_PATCH_LIMIT: encoded AMLP1 payload exceeds 256 KiB")
@@ -426,7 +446,7 @@
         (t
          (let* ((end (fx- n 4))
                 (want-crc (enc/aml-u32-le-str raw end))
-                (got-crc (z/crc32 (sub raw 0 end))))
+                (got-crc (patch-crc32 raw end)))
            (if (not (fx= want-crc got-crc))
              (res/Err "ERR_PATCH_BIN: CRC-32 mismatch")
              (match (dec-uvarint raw 5 end)
@@ -678,7 +698,7 @@
         ((PRemoveChild path idx)
          (let* ((par (node-at-path root path))
                 (rem-nd (if (null par) nil (nth-child (ast/amlnode-children par) idx)))
-                (rem-n (if (null rem-nd) 0 (count-node rem-nd))))
+                (rem-n (if (or (null rem-nd) (fx< cur-nodes 0)) 0 (count-node rem-nd))))
            (match (update-at-path root path
                     (lambda ((nd ast/AmlNode))
                       (match (remove-child-at (ast/amlnode-children nd) idx)
@@ -702,12 +722,22 @@
                     ((res/Err e) (res/Err e))
                     ((res/Ok r1) (res/Ok (vec r1 vst next-n (add-dirty-root dirty path))))))))))))))
 
+  ;; Exact live node count is needed only by ops that can grow the tree; it is counted lazily from the
+  ;; current root on the first such op (`cur-nodes < 0` means not yet counted; removals keep it unknown).
+  (def- resolve-node-count ((op AmlPatchOp) (root ast/AmlNode) (cur-nodes i64)) -> i64
+    (if (fx>= cur-nodes 0)
+      cur-nodes
+      (match op
+        ((PInsertChild _ _ _) (count-node root))
+        ((PReplaceSubtree _ _) (count-node root))
+        (_ cur-nodes))))
+
   (def- apply-ops-loop ((ops (list AmlPatchOp)) (root ast/AmlNode) (vst (? vm/VmState)) (cur-nodes i64)
                         (ctx PatchCtx) (dirty (list i64)))
       -> (res/Result (tuple ast/AmlNode (? vm/VmState) (list i64)) str)
     (if (null ops)
       (res/Ok (vec root vst (reverse dirty)))
-      (match (apply-one-op (car ops) root vst cur-nodes ctx dirty)
+      (match (apply-one-op (car ops) root vst (resolve-node-count (car ops) root cur-nodes) ctx dirty)
         ((res/Err e) (res/Err e))
         ((res/Ok step)
          (apply-ops-loop (cdr ops) (vec-ref step 0) (vec-ref step 1) (vec-ref step 2) ctx (vec-ref step 3))))))
@@ -742,7 +772,7 @@
                 (ctx (make-patchctx (len (ast/amldoc-styles doc)) (len (ast/capmanifest-embed-policies caps))
                        (if (null actn) 0 (len (ast/amlactn-exprs actn))) (not (null actn))
                        eff-cm img-res emb-res upol lims))
-                (init-n (count-node (ast/amldoc-root doc))))
+                (init-n -1))
            (match (apply-ops-loop ops (ast/amldoc-root doc) vst init-n ctx nil)
              ((res/Err e) (res/Err e))
              ((res/Ok res3)

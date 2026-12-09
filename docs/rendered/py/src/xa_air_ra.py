@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 271 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 276 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1700,10 +1700,19 @@ def xa_air_ra_bridge_inst(ins, vmap, vrep_m, target):
         )
     )
     sys_p = al_equal(opstr, "l.sys")
+    isa_p = al_equal(opstr, "l.isa")
+    isa_kind = (
+        (
+            lambda ka:
+                (tail(ka) if ((not (ka is None)) and stringp(tail(ka))) else "")
+        )(xa_air_v_get_attr(xa_air_inst_attrs(ins), "isa"))
+        if al_truthy(isa_p)
+        else ""
+    )
     clobbers = (append(xa_air_ra_tgt_all_caller(target), xa_air_ra_tgt_root(target)) if al_truthy(ext_call_p) else (xa_air_ra_tgt_all_caller(target) if (al_truthy(call_p) or
         al_truthy(arena_exit_p) or
         al_truthy(safepoint_p) or
-        al_truthy(arena_enter_p)) else (["r10", "flags"] if al_truthy(in_nurs_p) else (["rax", "rcx", "r11"] if (al_truthy(x64_p) and al_truthy(sys_p)) else (xa_air_ra_tgt_scratch(target) if al_truthy(sys_p) else (["rax", "rdx"] if (al_truthy(x64_p) and (al_truthy(sdiv_p) or al_truthy(mul_clob_p))) else None))))))
+        al_truthy(arena_enter_p)) else (["r10", "flags"] if al_truthy(in_nurs_p) else (["rax", "rcx", "rdx", "flags"] if (al_truthy(x64_p) and al_truthy(isa_p)) else (cons("flags", xa_air_ra_tgt_all_caller(target)) if (al_truthy(isa_p) and (al_equal(isa_kind, "a64-hvc0") or al_equal(isa_kind, "a64-smc0"))) else (cons("flags", xa_air_ra_tgt_scratch(target)) if (al_truthy(isa_p) and (al_equal(isa_kind, "a64-rndr") or al_equal(isa_kind, "a64-rndrrs"))) else (xa_air_ra_tgt_scratch(target) if al_truthy(isa_p) else (["rax", "rcx", "r11"] if (al_truthy(x64_p) and al_truthy(sys_p)) else (xa_air_ra_tgt_scratch(target) if al_truthy(sys_p) else (["rax", "rdx"] if (al_truthy(x64_p) and (al_truthy(sdiv_p) or al_truthy(mul_clob_p))) else None))))))))))
     uses = xa_air_ra_bridge_build_uses_raw(raw_args, 0, vmap, vrep_m, opstr, target, call_p, clo_call_p, x64_p, 0, 0, None)
     tied0_ok = (
         (
@@ -2100,20 +2109,19 @@ def xa_air_ra_bset_del(bs, b):
         w = (b >> 5)
         return i64_vec_set(bs, w, xa_air_ra_bm_andnot(al_vec_ref(bs, w), al_wrap((1 << ((b & 31) & 63)))))
 
-# Returns the DFS-path successor of loop header `hd` on the explicit stack (frames top first): the block of the
-# frame directly above hd's frame, i.e. the successor of hd whose subtree just closed a back edge to hd.
-def xa_air_ra_rpo_path_child(frames, hd):
+# Returns the DFS stack depth (frames at/below `hd`, higher = deeper inner loop) of loop header `hd`, or 0 if absent.
+# Higher depth identifies an inner loop header so inner-loop bodies stay contiguous in RPO layout.
+# local
+def xa_air_ra_rpo_hd_depth(frames, hd):
     if (frames is None):
-        return None
+        return 0
     elif al_num_eq(head(head(frames)), hd):
-        return hd
-    elif (pairp(tail(frames)) and al_num_eq(head(head(tail(frames))), hd)):
-        return head(head(frames))
+        return xa_list_len(frames)
     else:
-        return xa_air_ra_rpo_path_child(tail(frames), hd)
+        return xa_air_ra_rpo_hd_depth(tail(frames), hd)
 
-# Finds loop headers by an explicit-stack DFS from entry: a successor still on the stack closes a back edge, and the
-# header's successor on the current DFS path is recorded as inside the loop (`heads`: header -> in-loop successors).
+# Finds loop headers and in-loop path edges by an explicit-stack DFS from entry, recording each edge's innermost
+# enclosing header depth in `heads` (`parent -> ((child . depth) ...)`).
 def xa_air_ra_rpo_heads_loop(stk, blks, nblks, vis, onstk, heads):
     if (stk is None):
         return heads
@@ -2130,43 +2138,51 @@ def xa_air_ra_rpo_heads_loop(stk, blks, nblks, vis, onstk, heads):
             if ((s < 0) or (s >= nblks)):
                 return xa_air_ra_rpo_heads_loop(nstk, blks, nblks, vis, onstk, heads)
             elif al_truthy(xa_air_ra_bset_has(onstk, s)):
-                child = xa_air_ra_rpo_path_child(nstk, s)
-                cur = heads.get(s)
-                return xa_air_ra_rpo_heads_loop(nstk, blks, nblks, vis, onstk, map_put(heads, s, (cur if (child is None) else cons(child, cur))))
+                d = xa_air_ra_rpo_hd_depth(nstk, s)
+                nh = xa_air_ra_rpo_mark_path(nstk, s, d, heads)
+                return xa_air_ra_rpo_heads_loop(nstk, blks, nblks, vis, onstk, nh)
             elif al_truthy(xa_air_ra_bset_has(vis, s)):
                 return xa_air_ra_rpo_heads_loop(nstk, blks, nblks, vis, onstk, heads)
             else:
                 return xa_air_ra_rpo_heads_loop(cons(cons(s, (al_vec_ref(blks, s))[5]), nstk), blks, nblks, xa_air_ra_bset_add(vis, s), xa_air_ra_bset_add(onstk, s), heads)
 
-# Membership test of a block id in a small id list.
-def xa_air_ra_rpo_mem_p(x, xs):
-    if (xs is None):
-        return None
-    elif al_num_eq(head(xs), x):
-        return True
+# Recorded innermost loop depth for edge `(* -> s)` in alist `al`, or 0 when outside all loops.
+# local
+def xa_air_ra_rpo_edge_depth(s, al):
+    if (al is None):
+        return 0
+    elif al_num_eq(head(head(al)), s):
+        return tail(head(al))
     else:
-        return xa_air_ra_rpo_mem_p(x, tail(xs))
+        return xa_air_ra_rpo_edge_depth(s, tail(al))
 
-# Splits a loop header's successors into those outside the loop and the in-loop ones (recorded DFS path children).
-def xa_air_ra_rpo_loop_split(succs, inl, out_acc, in_acc):
+# Splits successors into `(cold-list . hot-list)` preserving original order in each partition.
+# local
+def xa_air_ra_rpo_part_cold(succs, cold_v, cold_acc, hot_acc):
     if (succs is None):
-        return xa_append_fast(reverse(out_acc), reverse(in_acc))
+        return cons(reverse(cold_acc), reverse(hot_acc))
     else:
         s = head(succs)
-        if al_truthy(xa_air_ra_rpo_mem_p(s, inl)):
-            return xa_air_ra_rpo_loop_split(tail(succs), inl, out_acc, cons(s, in_acc))
+        if ((s >= 0) and (s < al_len(cold_v)) and al_truthy(al_vec_ref(cold_v, s))):
+            return xa_air_ra_rpo_part_cold(tail(succs), cold_v, cons(s, cold_acc), hot_acc)
         else:
-            return xa_air_ra_rpo_loop_split(tail(succs), inl, cons(s, out_acc), in_acc)
+            return xa_air_ra_rpo_part_cold(tail(succs), cold_v, cold_acc, cons(s, hot_acc))
 
-# DFS successor order of block `bid`: cold successors first, then hot ones; at a loop header the successors leaving
-# the loop precede those inside it, so reverse postorder lays the loop body out right after its header (intervals of
-# loop-carried values then cover only the loop, not the code after it).
+# DFS successor order of block `bid`: cold successors first, then hot ones ordered by ascending innermost loop depth
+# so reverse postorder keeps inner loop bodies contiguous right after their header and before exit/outer-loop paths.
 def xa_air_ra_rpo_order_succs(bid, blks, cold_v, heads, nblks):
-    ss = xa_air_ra_rpo_split_succs((al_vec_ref(blks, bid))[5], cold_v, None, None)
-    if (pairp(ss) and pairp(tail(ss)) and (bid in heads)):
-        return xa_air_ra_rpo_loop_split(ss, heads.get(bid), None, None)
+    part = xa_air_ra_rpo_part_cold((al_vec_ref(blks, bid))[5], cold_v, None, None)
+    cold = head(part)
+    hot = tail(part)
+    hot1 = (
+        xa_air_ra_rpo_sort_hot(hot, heads.get(bid), None)
+        if (pairp(hot) and pairp(tail(hot)) and (bid in heads))
+        else hot
+    )
+    if (cold is None):
+        return hot1
     else:
-        return ss
+        return xa_append_fast(cold, hot1)
 
 # Iterative explicit-stack DFS building reverse postorder over reachable CFG blocks.
 def xa_air_ra_rpo_dfs_loop(stk, blks, cold_v, heads, nblks, vis, rpo):
@@ -2233,9 +2249,9 @@ def xa_air_ra_rpo_heads_loop_u(stk, blks, nblks, vis: list[int], onstk: list[int
             if ((s < 0) or (s >= nblks)):
                 return xa_air_ra_rpo_heads_loop_u(nstk, blks, nblks, vis, onstk, heads)
             elif (not al_num_eq((al_vec_ref(onstk, (s >> 5)) & al_wrap((1 << ((s & 31) & 63)))), 0)):
-                child = xa_air_ra_rpo_path_child(nstk, s)
-                cur = heads.get(s)
-                return xa_air_ra_rpo_heads_loop_u(nstk, blks, nblks, vis, onstk, map_put(heads, s, (cur if (child is None) else cons(child, cur))))
+                d = xa_air_ra_rpo_hd_depth(nstk, s)
+                nh = xa_air_ra_rpo_mark_path(nstk, s, d, heads)
+                return xa_air_ra_rpo_heads_loop_u(nstk, blks, nblks, vis, onstk, nh)
             elif (not al_num_eq((al_vec_ref(vis, (s >> 5)) & al_wrap((1 << ((s & 31) & 63)))), 0)):
                 return xa_air_ra_rpo_heads_loop_u(nstk, blks, nblks, vis, onstk, heads)
             else:
@@ -2669,14 +2685,22 @@ def xa_air_ra_xc_mark(blocks, i, n, mk, acc):
             acc
         ))
 
-# `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on x86-64 targets that pin `r12`, or
-# `air-fn` itself when there are none, they hold more than two calls, or it has a handler, catch or arena region.
+# True for the targets whose cold-block calls become cold safepoints: x86-64 when `r12` is pinned (the no-heap-regs twin
+# descriptors unpin it) and AArch64, whose no-heap-regs exclusion is per call (xa-be-a64-mir-cold-call).
+def xa_air_ra_tgt_cold_calls_p(target):
+    nm = xa_air_ra_tgt_name(target)
+    return al_or(
+        (xa_air_ra_tgt_is_pinned_p(target, "r12") if al_equal(nm, "x86-64") else None),
+        lambda: al_equal(nm, "aarch64")
+    )
+
+# `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
+# (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than two calls, or it has a
+# handler, catch or arena region.
 def xa_air_ra_xc_mark_exit_calls(air_fn, target):
     blocks = xa_air_fn_blocks(air_fn)
     n = (al_len(blocks) if vecp(blocks) else 0)
-    if ((n < 2) or
-        (not al_equal(xa_air_ra_tgt_name(target), "x86-64")) or
-        (not al_truthy(xa_air_ra_tgt_is_pinned_p(target, "r12")))):
+    if ((n < 2) or (not al_truthy(xa_air_ra_tgt_cold_calls_p(target)))):
         return air_fn
     else:
         bi = xa_air_ra_xc_blocks(blocks, 0, n, xa_air_ra_bridge_blk_map_loop(blocks, 0, n, {}), None, None, None)
@@ -3525,4 +3549,48 @@ def xa_air_ra_loop_stats(forms):
         pairp(head(forms)) and
         al_equal(xa_air_ident_str(head(head(forms))), "air-module")) else (forms if pairp(forms) else None))
     return xa_air_ra_loop_stats_forms(fs, xa_air_ra_target_x64(), xa_air_ra_target_a64(), None)
+
+# Updates `(child . depth)` in alist `al` to keep the maximum enclosing loop depth for `child`.
+# local
+def xa_air_ra_rpo_alist_max(al, child, depth, acc):
+    if (al is None):
+        return cons(cons(child, depth), acc)
+    elif al_num_eq(head(head(al)), child):
+        nd = (depth if (depth > tail(head(al))) else tail(head(al)))
+        return xa_rev_prepend(acc, cons(cons(child, nd), tail(al)))
+    else:
+        return xa_air_ra_rpo_alist_max(tail(al), child, depth, cons(head(al), acc))
+
+# Marks every `(parent -> child)` DFS-path edge from backedge source down to loop header `hd` with `hd`'s depth.
+# local
+def xa_air_ra_rpo_mark_path(frames, hd, depth, heads):
+    if ((frames is None) or
+        (depth <= 0) or
+        al_num_eq(head(head(frames)), hd) or
+        (tail(frames) is None)):
+        return heads
+    else:
+        child = head(head(frames))
+        parent = head(head(tail(frames)))
+        cur = heads.get(parent)
+        return xa_air_ra_rpo_mark_path(tail(frames), hd, depth, map_put(heads, parent, xa_air_ra_rpo_alist_max(cur, child, depth, None)))
+
+# Inserts successor `s` (of loop depth `ds`) into `acc` sorted stably by ascending loop depth.
+# local
+def xa_air_ra_rpo_ins_depth(s, ds, al, xs, acc):
+    if (xs is None):
+        return reverse(cons(s, acc))
+    elif (ds < xa_air_ra_rpo_edge_depth(head(xs), al)):
+        return xa_rev_prepend(acc, cons(s, xs))
+    else:
+        return xa_air_ra_rpo_ins_depth(s, ds, al, tail(xs), cons(head(xs), acc))
+
+# Sorts hot successors stably by ascending innermost loop depth (outer/exit first in DFS -> inner body first in RPO).
+# local
+def xa_air_ra_rpo_sort_hot(ss, al, acc):
+    if (ss is None):
+        return acc
+    else:
+        s = head(ss)
+        return xa_air_ra_rpo_sort_hot(tail(ss), al, xa_air_ra_rpo_ins_depth(s, xa_air_ra_rpo_edge_depth(s, al), al, acc, None))
 

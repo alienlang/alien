@@ -1480,7 +1480,7 @@ function xatSlWalk(root: unknown, pend: unknown, deep: unknown, acc: unknown): u
   }
 }
 
-/** Discover every policy-scoped hand-written `.aln` file (src/*.aln, tools/** and lib/** at any depth), sorted. */
+/** Discover every policy-scoped hand-written `.aln` file (src/ *.aln, tools/ ** and lib/ ** at any depth), sorted. */
 /** @caps !fs-ro */
 export function xatSlDiscover(root: unknown): unknown {
   return xatSortStrs(xatAppendList(xatSlWalk(root, ["src"], null, null), xatSlWalk(root, ["tools", "lib"], true, null)));

@@ -1145,7 +1145,8 @@ static void rt_bulk_invalidate(RtState *st, const RtBulkBatch *b) {
         if (w->state != 1 || w->st != st) continue;
         for (size_t j = 0; j < b->count; ++j) {
             const RtBulkEntry *e = &b->entries[j];
-            if (w->src_h == e->handle || w->pack_h == e->handle || (w->aux_ptr && w->aux_ptr == e->slot->host_ptr)) {
+            if (w->src_h == e->handle || w->pack_h == e->handle || (w->aux_h && w->aux_h == e->handle) ||
+                (w->aux_ptr && w->aux_ptr == e->slot->host_ptr)) {
                 w->state = 2;
                 atomic_fetch_sub_explicit(&rt_wpack_live, 1, memory_order_relaxed);
                 break;
@@ -2401,7 +2402,7 @@ static bool rt_bulk_fused_sync_cg_direct(RtState *st, int fd, uint64_t id, RtBul
     /* Committed to the direct zero-copy path. Stamp input use epochs to match handle_plan_run. */
     uint64_t ep = st->comp_epoch ? st->comp_epoch : 1u;
     for (uint64_t i = 0; i < ni; ++i) in_slots[i]->last_use_epoch = ep;
-    if (pl->cg_async_pending && pl->cg_async_stream != st->cu.stream && !rt_plan_async_join(st, pl)) {
+    if (pl->cg_async_pending && !rt_plan_async_wait_stream(st, pl, st->cu.stream)) {
         rt_bulk_fused_fail(st, fd, id, 0, "ERR_SESSION_POISONED", "join of the plan's async replay failed");
         return true;
     }
@@ -2419,7 +2420,11 @@ static bool rt_bulk_fused_sync_cg_direct(RtState *st, int fd, uint64_t id, RtBul
     bool d2h_q = false;
     CUresult drc = launched ? rt_bulk_dma_d2h_ptrs(st, &ob, src_ptrs, dst, st->cu.stream, &d2h_q) : CUDA_SUCCESS;
     if (launched && drc == CUDA_SUCCESS && rt_cuda_sync(st) == CUDA_SUCCESS) {
-        if (pl->cg_async_pending && pl->cg_async_stream == st->cu.stream) pl->cg_async_pending = false;
+        if (pl->cg_async_pending && pl->cg_async_stream == st->cu.stream) {
+            pl->cg_async_pending = false;
+            pl->cg_async_stream = NULL;
+            pl->cg_async_ev_recorded = false;
+        }
         pl->cg_replays++;
         rt_plan_cg_track_ptrs(pl, in_slots, (int)ni);
         rt_bulk_fused_reply(fd, id, &ob);
@@ -2543,6 +2548,15 @@ static void rt_bulk_run_ul_dl(RtState *st, int fd, uint64_t id, char **toks, int
                    ntoks != 6 + (int)ni)) {
         rt_bulk_error(fd, id, "ERR_PARSE expected UL_RUN_DL sync|pipe <size> <ticket> @<ulbuf> <plan> <ni> <in...> | drain");
         return;
+    }
+    if (!drain) {
+        int plan_id = 0;
+        RtCompiledPlan *pl = rt_parse_int(toks[4], &plan_id) ? rt_plan_lookup(st, plan_id) : NULL;
+        /* Both the reply descriptor table and the pipe's pending handles are bulk-sized. */
+        if (pl && (pl->n_outputs <= 0 || (unsigned)pl->n_outputs > RT_BULK_COUNT)) {
+            rt_bulk_error(fd, id, "ERR_INVALID_ARG plan output count is outside the bulk protocol limits");
+            return;
+        }
     }
     if (!rt_bulk_arena_out.base) {
         rt_bulk_error(fd, id, "ERR_INVALID_ARG bulk arena is not reserved");

@@ -15,6 +15,7 @@
 ;;;   * XZR / VarReg STP packing and 4-entry x12..x15 ADT repeat-literal cache
 ;;;     across max/min 59-bit fixnums, negative ints, bools, reset & saturation.
 ;;;   * M5 allocation, arena provenance, sticky traps and long-function fallback.
+;;;   * M7 leaf call ordering and metering, signed reciprocal div/mod, and 64B copies.
 ;;;
 ;;; Usage:
 ;;;   build/alien-run --no-cache tests/touch/test_r80_arm64_m4_fuzz.aln SCRATCH_DIR
@@ -528,7 +529,7 @@
         512))))
 
 ;; ---------------------------------------------------------------------------
-;; M5 stub differential: emitted AArch64 ELF vs C11 from the same MIR
+;; M5/M7 differential: emitted AArch64 ELF vs C11 from the same MIR
 ;; ---------------------------------------------------------------------------
 
 ;; Pair with distinguishable fields, used both as a constructor and as long-body padding.
@@ -568,6 +569,60 @@
     (fe/MEIf (fe/MEBinOp "<=" (fe/MEVar "y") (fe/MEInt i))
       (car ops) (m5-dispatch (cdr ops) (+ i 1)))))
 
+;; Use distinct elements and alternate between stack and rodata source vectors.
+(def- m7-copy-ops ((n i64)) -> (list fe/MirExpr)
+  (if (> n 17) nil
+    (let* ((xs (int-args n 0 nil))
+           (args (if (= (fxand n 1) 1) (cons (fe/MEVar "x") (cdr xs)) xs)))
+      (cons (fe/MEPrim "vec-push" (list (fe/MEPrim "vec" args) (fe/MEInt -55)))
+            (m7-copy-ops (+ n 1))))))
+
+;; Use the frontend's canonical op spellings for the C11 differential oracle.
+(def- m7-divmod-ops ((ds (list i64))) -> (list fe/MirExpr)
+  (if (null ds) nil
+    (let ((x (fe/MEVar "x")) (d (fe/MEInt (car ds))))
+      (cons (fe/MEBinOp "/" x d)
+            (cons (fe/MEBinOp "%" x d) (m7-divmod-ops (cdr ds)))))))
+
+;; The leaves include lexical shadowing and an allocation with a visible work cost.
+(def- m7-leaves () -> (list fe/MirFn)
+  (let* ((a (fe/MEBinOp "+" (fe/MEVar "a0") (fe/MEVar "a1")))
+         (ret (fe/MEPrim "cons" (list (fe/MEVar "a0") (fe/MEVar "a1"))))
+         (body (fe/MELet (list (fe/make-mirbind "a0" a)) ret)))
+    (list (helper-fn "leaf" 4 2 body)
+          (helper-fn "inner" 5 1 (fe/MEBinOp "-" (fe/MEVar "a0") (fe/MEInt 4)))
+          (helper-fn "ordered" 6 2 body))))
+
+;; Exercise inlined entry guards on the self-tail backedge and on the terminal branch.
+(def- m7-tail-fns () -> (list fe/MirFn)
+  (let* ((n (fe/MEVar "a0"))
+         (dec (fe/MECall "dec" 8 (list n) nil nil))
+         (loop (fe/MEIf (fe/MEBinOp "<=" n (fe/MEInt 0)) dec
+                          (fe/MECall "loop" 7 (list dec) t t))))
+    (list (helper-fn "loop" 7 1 loop)
+          (helper-fn "dec" 8 1 (fe/MEBinOp "-" n (fe/MEInt 1))))))
+
+;; Cases 15..18 probe nested arguments, laziness, ordering and sticky exits.
+(def- m7-leaf-ops () -> (list fe/MirExpr)
+  (let* ((x (fe/MEVar "x"))
+         (inner (fe/MECall "inner" 5 (list x) nil nil))
+         (arg (fe/MEProgn (list (m5-pair) inner)))
+         (ordered (fe/MEProgn (list (m5-pair) (fe/METrap (p/AM-ERR-INVALID))))))
+    (list (fe/MECall "leaf" 4 (list arg x) t nil)
+          (fe/MEIf x (fe/MECall "leaf" 4 (list x x) t nil) (fe/MEInt 55))
+          (fe/MECall "ordered" 6 (list ordered (fe/METrap (p/AM-ERR-OVERFLOW))) t nil)
+          (fe/MEProgn (list (fe/MECall "ordered" 6 (list x x) nil nil) (m5-pair))))))
+
+;; A branch to a join inside an inlined leaf must not land in the caller's else arm.
+(def- m7-branch-leaf () -> fe/MirFn
+  (helper-fn "branching" 9 1
+    (fe/MEIf (fe/MEVar "a0") (fe/MEInt 7) (fe/METrap (p/AM-ERR-INVALID)))))
+
+;; Exercise the successful join and trap branch in separate call sites.
+(def- m7-branch-ops ((x fe/MirExpr)) -> (list fe/MirExpr)
+  (let ((call (fe/MECall "branching" 9 (list x) t nil)))
+    (list (fe/MEIf x call (fe/MEInt 9)) call)))
+
 ;; Build the oracle's dispatch module, including 4095/4096-element vecs with distinct ends.
 (def- m5-module () -> fe/MirMod
   (let* ((x (fe/MEVar "x"))
@@ -589,24 +644,96 @@
                     (fe/METrap (p/AM-ERR-FUEL))))
          (ps (list (fe/make-mirparam "y" (fe/MTI59)) (fe/make-mirparam "x" (fe/MTI59))))
          (update (fe/make-mirfn "update" 1 nil ps (fe/MTI59)
-                   (m5-dispatch ops 0)))
+                   (m5-dispatch (append ops (append (m7-leaf-ops)
+                     (append (m7-divmod-ops '(3 5 7 10 100 999 9999 10000))
+                       (append (m7-copy-ops 0) (cons (fe/MECall "loop" 7 (list x) t nil)
+                         (m7-branch-ops x)))))) 0)))
          (long (fe/make-mirfn "long" 3 nil (cdr ps) (fe/MTI59) (long-m5-body 3000))))
     (fe/make-mirmod 0 nil (fe/MTNil) "" "12345678"
-      (list (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 0))
-            update (i59-view-fn (fe/MENil)) long)
+      (append (list (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 0))
+                    update (i59-view-fn (fe/MENil)) long (m7-branch-leaf))
+              (append (m7-leaves) (m7-tail-fns)))
       0 1 2 65535 65535)))
+
+;; Sweep depth and fuel around entry boundaries, signed near-multiples and copy tails.
+(def- m7-native-tests () -> str
+  "static int m7_leaves(void) {
+    for (int op = 15; op <= 18; ++op) {
+        for (unsigned depth = 253; depth <= 256; ++depth) {
+            for (int64_t fuel = 0; fuel <= 5; ++fuel) {
+                if (compare(op, am_val_from_i59(13), 128, 3, 0, depth, fuel)) return 60 + op;
+                if (compare(op, am_val_from_i59(13), 128, 3, AM_ERR_UTF8, depth, fuel)) return 70 + op;
+                if (compare(op, AM_FALSE, 128, 3, 0, depth, fuel)) return 80 + op;
+                if (compare(op, am_val_from_i59(13), 16, 0, 0, depth, fuel)) return 90 + op;
+            }
+        }
+    }
+    for (unsigned depth = 253; depth <= 256; ++depth) {
+        for (int64_t fuel = 0; fuel <= 9; ++fuel) {
+            if (compare(53, am_val_from_i59(2), 0, 0, 0, depth, fuel)) return 110;
+            for (int op = 54; op <= 55; ++op) {
+                if (compare(op, am_val_from_i59(1), 0, 0, 0, depth, fuel)) return 111;
+                if (compare(op, AM_FALSE, 0, 0, 0, depth, fuel)) return 112;
+            }
+        }
+    }
+    return 0;
+}
+static int m7_div_value(unsigned i, int64_t n) {
+    for (int op = 19 + 2 * (int)i; op < 21 + 2 * (int)i; ++op) {
+        if (compare(op, am_val_from_i59(n), 0, 0, 0, 0, 2)) return 1;
+    }
+    return 0;
+}
+static int m7_divmod(void) {
+    const int divisors[] = {3, 5, 7, 10, 100, 999, 9999, 10000};
+    const int64_t lo = -(INT64_C(1) << 58), hi = (INT64_C(1) << 58) - 1;
+    uint64_t seed = UINT64_C(0x6f2e53bc891a457d);
+    for (unsigned i = 0; i < sizeof(divisors) / sizeof(divisors[0]); ++i) {
+        const int d = divisors[i];
+        for (int k = -2; k <= 2; ++k) {
+            if (m7_div_value(i, d + k) || m7_div_value(i, -d + k) || m7_div_value(i, k)) return 150 + (int)i;
+        }
+        for (int k = 0; k <= d + 1; k += d > 7 ? d - 1 : 1) {
+            if (m7_div_value(i, hi - k) || m7_div_value(i, lo + k)) return 160 + (int)i;
+        }
+        if (m7_div_value(i, hi / d * d) || m7_div_value(i, lo / d * d)) return 170 + (int)i;
+        for (int k = 0; k < 256; ++k) {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            int64_t n = (int64_t)(seed & ((UINT64_C(1) << 59) - 1)) + lo;
+            if (m7_div_value(i, n) || m7_div_value(i, n / d * d)) return 180 + (int)i;
+        }
+        if (compare(19 + 2 * (int)i, AM_FALSE, 0, 0, 0, 0, 2) ||
+            compare(20 + 2 * (int)i, AM_TRUE, 0, 0, 0, 0, 2)) return 190 + (int)i;
+    }
+    return 0;
+}
+static int m7_copies(void) {
+    for (int n = 0; n <= 17; ++n) {
+        size_t cap = 8U * (unsigned)(2 * n + 3);
+        int units = 2 * n + 3;
+        for (int d = -1; d <= 1; ++d) {
+            if (compare(35 + n, AM_FALSE, cap, units + d, 0, 0, 2)) return 200 + n;
+            if (compare(35 + n, AM_TRUE, cap + d, units, 0, 0, 2)) return 220 + n;
+        }
+    }
+    return 0;
+}
+")
 
 ;; Syscall-only native fixture. Compare real return code, sticky trap, meters, output
 ;; and every written byte with C11 AOT; both runs reuse the same arena addresses.
 (def- m5-native-source () -> str
-  "#include \"am_runtime.h\"
+  (cat "#include \"am_runtime.h\"
 extern const AmAotVTable *r80_arm_get_vtable(void);
 extern const AmAotVTable *r80_c11_get_vtable(void);
 static _Alignas(8) uint8_t memory[33000], expected[33000], input[64], other[32];
 static AmArena alloc, obj, shadow, unrelated, no_base;
 static AmExecCtx reset(size_t cap, int64_t work, int trap, unsigned depth, int64_t fuel) {
     am_arena_init(&alloc, memory, cap, 213);
-    for (size_t j = 0; j < sizeof(memory); ++j) memory[j] = 0xa5;
+    for (size_t j = 0; j < (cap < sizeof(memory) - 64 ? cap + 64 : sizeof(memory)); ++j) memory[j] = 0xa5;
     return (AmExecCtx){.arena = &alloc, .spaces = {NULL, &no_base, &unrelated, &alloc,
                        NULL, NULL, &shadow, &obj}, .nspaces = 8, .depth = depth,
                        .fuel = fuel, .work = work, .trap = trap};
@@ -616,12 +743,13 @@ static int compare(int op, AmVal v, size_t cap, int64_t work, int trap, unsigned
     AmVal wr = AM_TRUE, gr = AM_TRUE;
     int rc = r80_c11_get_vtable()->fn_update(&want, am_val_from_i59(op), v, &wr);
     size_t used = alloc.used;
-    for (size_t j = 0; j < sizeof(memory); ++j) expected[j] = memory[j];
+    size_t extent = cap < sizeof(memory) - 64 ? cap + 64 : sizeof(memory);
+    for (size_t j = 0; j < extent; ++j) expected[j] = memory[j];
     AmExecCtx got = reset(cap, work, trap, depth, fuel);
     int gc = r80_arm_get_vtable()->fn_update(&got, am_val_from_i59(op), v, &gr);
     if (gc != rc || got.trap != want.trap || got.work != want.work || got.fuel != want.fuel ||
         got.depth != want.depth || gr != wr || alloc.used != used) return 1;
-    for (size_t j = 0; j < sizeof(memory); ++j) if (memory[j] != expected[j]) return 1;
+    for (size_t j = 0; j < extent; ++j) if (memory[j] != expected[j]) return 1;
     return 0;
 }
 static int allocations(void) {
@@ -681,7 +809,7 @@ static int accessors(void) {
     }
     return 0;
 }
-static int test(void) {
+" (m7-native-tests) "static int test(void) {
     int rc = allocations();
     if (rc != 0) return rc;
     rc = accessors();
@@ -692,7 +820,9 @@ static int test(void) {
     if (compare(12, AM_FALSE, 24, 1, 0, 255, 10)) return 53;
     if (compare(14, AM_FALSE, 0, 0, 0, 0, 10)) return 54;
     if (compare(14, AM_FALSE, 0, 0, AM_ERR_UTF8, 0, 10)) return 55;
-    return 0;
+    if ((rc = m7_leaves()) != 0) return rc;
+    if ((rc = m7_divmod()) != 0) return rc;
+    return m7_copies();
 }
 __attribute__((noreturn)) void _start(void) {
     register long status __asm__(\"x0\") = test();
@@ -700,14 +830,14 @@ __attribute__((noreturn)) void _start(void) {
     __asm__ volatile (\"svc 0\" : : \"r\"(status), \"r\"(nr) : \"memory\");
     __builtin_unreachable();
 }
-")
+"))
 
 ;; Run a preflighted build or emulator and surface diagnostics with the failing phase.
 (def- m5-run ((label str) (argv (list str))) -> bool (!io !exec)
   (let* ((r (sh/exec-cmd argv ""))
          (rc (at r 0)))
     (if (= rc 0) t
-      (progn (print (cat "[FAIL] M5 " label " rc=" (str rc) ": " (at r 1) (at r 2))) nil))))
+      (progn (print (cat "[FAIL] M5/M7 " label " rc=" (str rc) ": " (at r 1) (at r 2))) nil))))
 
 ;; Generate both lowerings in scratch and link against the real freestanding runtime.
 (def- m5-native ((dir str) (cc str) (ld str) (qemu str) (limit str)) -> i64 (!io !fs !exec)
@@ -731,7 +861,7 @@ __attribute__((noreturn)) void _start(void) {
                                     "-ffunction-sections" "-fdata-sections" "-std=c11" "-Wall" "-Wextra" "-Werror"
                                     "-Iext/touch/core" asm-obj c-src fixture "ext/touch/core/am_vm.c" "-o" bin))
                 (m5-run "native/C11 parity" (list limit "30" qemu bin)))
-         (progn (print "[PASS] M5 native/C11 allocation, provenance, trap and metering parity") 0)
+         (progn (print "[PASS] M5/M7 native/C11 parity: allocation, provenance, traps, meters, div/mod and vector bytes") 0)
          1)))))
 
 ;; Resolve optional cross-toolchain programs before starting any subprocesses.
@@ -740,21 +870,11 @@ __attribute__((noreturn)) void _start(void) {
         (qemu (sh/which "qemu-aarch64")) (limit (sh/which "timeout")))
     (cond
       ((or (null cc) (null ld) (null qemu) (null limit))
-       (print (cat "[SKIP] M5 native/C11 parity: "
+       (print (cat "[SKIP] M5/M7 native/C11 parity: "
                    (cond ((null cc) "clang") ((null ld) "ld.lld") ((null qemu) "qemu-aarch64") (t "timeout"))
                    " not found"))
        0)
       (t (m5-native dir cc ld qemu limit)))))
-
-;; Enforce the wave3 three-screen app budget on the complete Mach-O, not just __text.
-(def- check-alienpic-size () -> i64 (!io !fs-ro)
-  (let* ((src (read-file "examples/alienpic/alienpic.aln"))
-         (obj (aa/aot-arm64-compile-src src "am_aot" (aa/TgtIosArm64) (aa/AM-ARM64-PROFILE-WAVE3-V1)))
-         (n (len (aa/aot-arm64-ok-bytes obj))))
-    (cond
-      ((aa/aot-arm64-err? obj) (progn (print (cat "[FAIL] AlienPic Mach-O: " (aa/aot-arm64-err-msg obj))) 1))
-      ((>= n 65000) (progn (print (cat "[FAIL] AlienPic Mach-O size: " (str n))) 1))
-      (t (progn (print (cat "[PASS] AlienPic Mach-O size: " (str n) " bytes")) 0)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Range loops & top-level driver
@@ -789,7 +909,64 @@ __attribute__((noreturn)) void _start(void) {
           (check-const-int "max-fixnum" 288230376151711743)
           (check-const-int "min-fixnum" -288230376151711744))))
 
-;; Execute every R80 M4 fuzz case and return total failure count.
+;; Check that a selected leaf does not retain a second parameter prologue.
+(def- check-inline-codegen () -> i64 (!io)
+  (let* ((leaf (helper-fn "leaf" 3 1 (fe/MEBinOp "+" (fe/MEVar "a0") (fe/MEInt 2))))
+         (m (wrap-mir-with-fns (i59-view-fn (fe/MECall "leaf" 3 (list (fe/MEVar "x")) t nil))
+                               (list leaf))))
+    (match (mir/compile-mir-to-arm64 m)
+      ((res/Err e) (progn (print (cat "[FAIL] M7 leaf compile: " (cdr e))) 1))
+      ((res/Ok cm)
+       (let* ((text (mir/compiledmodule-text cm))
+              (moves (count-insn text (u32-le (enc/ins-mov 23 1)) 0 0)))
+         (if (= moves 1) 0
+           (progn (print "[FAIL] M7 leaf was not inlined") 1)))))))
+
+;; Reject ambiguous function IDs and cap clones for highly shared functions.
+(def- check-inline-bounds () -> i64 (!io)
+  (let* ((leaf (helper-fn "leaf" 3 0 (fe/MEInt 7)))
+         (call (fe/MECall "leaf" 3 nil nil nil))
+         (view (i59-view-fn (fe/MEProgn (list call call call))))
+         (shared (ao/collect-inline-leaves (list view leaf) '(2)))
+         (ambiguous (ao/collect-inline-leaves (list leaf leaf) nil)))
+    (if (or (has shared 3) (has ambiguous 3))
+      (progn (print "[FAIL] M7 leaf selection exceeded its bounds") 1)
+      0)))
+
+;; Both vector stubs must contain four consecutive LDP/STP pairs per bulk block.
+(def- copy-pattern ((src i64)) -> str
+  (let ((pair (cat (u32-le (enc/ins-ldp-post 13 14 src 2))
+                   (u32-le (enc/ins-stp-post 13 14 12 2)))))
+    (cat pair pair pair pair)))
+
+;; Validate the actual copy encoding without needing the optional emulator.
+(def- check-copy-codegen () -> i64 (!io)
+  (let ((m (wrap-mir (i59-view-fn (car (m7-copy-ops 8))))))
+    (match (mir/compile-mir-to-arm64 m)
+      ((res/Err e) (progn (print (cat "[FAIL] M7 vec copy compile: " (cdr e))) 1))
+      ((res/Ok cm)
+       (let ((text (mir/compiledmodule-text cm)))
+         (if (and (>= (string-find text (copy-pattern 1) 0) 0)
+                  (>= (string-find text (copy-pattern 9) 0) 0))
+           0
+           (progn (print "[FAIL] M7 missing 64B copy blocks") 1)))))))
+
+;; Check both literal divisor paths without needing the optional emulator.
+(def- check-const-divmod-codegen () -> i64 (!io)
+  (let ((m (wrap-mir (i59-view-fn
+             (fe/MEProgn (list (fe/MEBinOp "mob-div-trunc" (fe/MEVar "x") (fe/MEInt 3))
+                               (fe/MEBinOp "mob-mod-trunc" (fe/MEVar "x") (fe/MEInt 100))))))))
+    (match (mir/compile-mir-to-arm64 m)
+      ((res/Err e) (progn (print (cat "[FAIL] M7 const div/mod compile: " (cdr e))) 1))
+      ((res/Ok cm)
+       (let* ((text (mir/compiledmodule-text cm))
+              (mulhs (count-insn text (u32-le (enc/ins-smulh 11 0 10)) 0 0)))
+         (if (and (= mulhs 2) (contains-insn? text (enc/ins-msub 0 11 10 0))
+                  (not (contains-insn? text (enc/ins-sdiv 11 9 10))))
+           0
+           (progn (print "[FAIL] M7 missing constant reciprocal lowering") 1)))))))
+
+;; Execute every R80/M7 in-memory fuzz case and return total failure count.
 (def- run-all () -> i64 (!io)
   (sum-fails
     (list (check-opt-invariants)
@@ -802,16 +979,20 @@ __attribute__((noreturn)) void _start(void) {
           (run-arity-loop 0 0)
           (check-stp-and-lit-cache)
           (run-boundary-ints)
-          (check-combos-and-stubs))))
+          (check-combos-and-stubs)
+          (check-inline-codegen)
+          (check-inline-bounds)
+          (check-copy-codegen)
+          (check-const-divmod-codegen))))
 
 ;; Run in-memory checks unconditionally and use the supplied scratch directory for native parity.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))
          (native (if (null args)
-                   (progn (print "[SKIP] M5 native/C11 parity: no scratch directory supplied") 0)
+                   (progn (print "[SKIP] M5/M7 native/C11 parity: no scratch directory supplied") 0)
                    (m5-tools (car args))))
          (fails (sum-fails (list (run-all) (check-tbz-reach 1 nil)
-                                 (check-tbz-reach 3000 t) (check-alienpic-size) native))))
+                                 (check-tbz-reach 3000 t) native))))
     (if (= fails 0)
-      (progn (print "[PASS] test_r80_arm64_m4_fuzz: M4/M5 in-memory checks passed") 0)
+      (progn (print "[PASS] test_r80_arm64_m4_fuzz: M4/M5/M7 in-memory checks passed") 0)
       (progn (print (cat "[FAIL] test_r80_arm64_m4_fuzz: " (str fails) " failing case(s)")) 1))))

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 87 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 142 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -111,7 +111,10 @@ function xaMtyLegacyInnerP(args) {
   return (pairp(spec) ? xaStrIn(al_str(head(spec)), "__xa_mexh", "__xa_mdflt") : null);
 }
 
-/** Explicit-stack flattening of a type into its members: `or` and `?` are spread, `?` adds `"nil"`; `any` is nil. */
+/**
+ * Explicit-stack flattening of a type into its members: `or`, `?` and the two-sided fold union `("u" init ret)` (whose
+ * value is either side) are spread, `?` adds `"nil"`; `any` is nil.
+ */
 function xaMtyMembersLoop(stk, subst, acc) {
   if ((stk === null)) {
     return reverse(acc);
@@ -122,6 +125,8 @@ function xaMtyMembersLoop(stk, subst, acc) {
       return xaMtyMembersLoop(cons(nth(1n, d), cons("nil", rem)), subst, acc);
     } else if ((pairp(d) && al_equal(head(d), "or") && pairp(nth(1n, d)))) {
       return xaMtyMembersLoop(xaAppendFast(nth(1n, d), rem), subst, acc);
+    } else if ((pairp(d) && al_equal(head(d), "u"))) {
+      return xaMtyMembersLoop(cons(nth(1n, d), cons(nth(2n, d), rem)), subst, acc);
     } else if (al_truthy(xaGtypOrMemberP(d, acc))) {
       return xaMtyMembersLoop(rem, subst, acc);
     } else {
@@ -209,32 +214,129 @@ function xaMtyBaseClasses(m, st0) {
   }
 }
 
-/** Classes of a newtype member: those of its erased base (a newtype has no runtime identity of its own). */
+/**
+ * Classes of a newtype member: those of its erased base (a newtype has no runtime identity of its own), member by
+ * member (`xa-nt-members` spreads a nullable or union base), so a newtype over a record is a map.
+ */
 function xaMtyNtClasses(n, st0) {
-  const c = xaNteNameCode(n, st0);
-  if (al_equal(c, 0n)) {
-    return ["ANY"];
-  } else if (al_equal(c, 1n)) {
-    return xaMtyBaseClasses("i64", st0);
-  } else if (stringp(c)) {
-    return xaMtyBaseClasses(c, st0);
+  return xaMtyNtClsLoop(xaNtMembers(xaNteNameCode(n, st0)), st0, null);
+}
+
+/** Classes of erased base member codes `cs`; an unknown, parametric or compound member is `"ANY"`. */
+function xaMtyNtClsLoop(cs, st0, acc) {
+  if ((cs === null)) {
+    return acc;
   } else {
-    return ["ANY"];
+    const s = xaMtyNtBaseStr(head(cs));
+    return xaMtyNtClsLoop(tail(cs), st0, ((s === null) ? cons("ANY", acc) : xaAppendFast(xaMtyBaseClasses(s, st0), acc)));
   }
 }
 
-/** Whether newtype pattern member `n` may accept class `cls`: exactly when its erased base's test does. */
+/**
+ * Base-type string the class and kind tables read for one erased newtype base member (a mono code): `i64` for the
+ * fixnum code, `map` for a record, `tuple` for a tuple, the kind of a length-indexed vector; nil when unknown,
+ * parametric, nullable or compound.
+ */
+function xaMtyNtBaseStr(c) {
+  if (al_equal(c, 1n)) {
+    return "i64";
+  } else if ((stringp(c) === null)) {
+    return null;
+  } else if (al_truthy(xaTypRecCodeP(c))) {
+    return "map";
+  } else if (al_truthy(xaTypIsTupP(c))) {
+    return "tuple";
+  } else if (al_truthy(xaTypIsVecnP(c))) {
+    return xaTypVecnKind(c);
+  } else if (al_truthy(xaTypIsOptP(c))) {
+    return null;
+  } else {
+    return c;
+  }
+}
+
+/**
+ * Whether newtype pattern member `n` may accept class `cls`: exactly when its erased base's test does. The base test
+ * sees the member's runtime value, so a newtype member is read through its own erased base; a base the runtime test
+ * cannot check (`xa-mty-nt-test-all-p`) passes every value.
+ */
 function xaMtyNtMayP(n, m, cls, cx) {
   const c = xaNteNameCode(n, nth(1n, cx));
-  if (al_equal(c, 0n)) {
+  const rm = xaMtyNtRtMember(m, nth(1n, cx));
+  if (al_truthy(xaMtyNtTestAllP(c))) {
     return true;
   } else if (al_equal(c, 1n)) {
-    return xaMtyStrMayP("i64", m, cls, cx);
+    return xaMtyStrMayP("i64", rm, cls, cx);
+  } else {
+    return xaMtyStrMayP(c, rm, cls, cx);
+  }
+}
+
+/**
+ * True when the runtime test of a newtype over erased base code `c` (`xa-nt-rep-test`) is `t`: the base has no
+ * primitive guard and is no struct or ADT (a record, tuple, `bool`, nullable, union or parametric base).
+ */
+function xaMtyNtTestAllP(c) {
+  if (al_equal(c, 1n)) {
+    return null;
   } else if (stringp(c)) {
-    return xaMtyStrMayP(c, m, cls, cx);
+    return (
+      al_bool((xaAirLCmodPrimGuardExpr(sym("v"), c) === null)) &&
+      al_bool((xaTypIsStructP(c) === null))
+    );
   } else {
     return true;
   }
+}
+
+/**
+ * Runtime view of a member for a base test: a newtype member (nominal code or generic term) carries no identity of
+ * its own, so it reads as its erased base code (`P2` over struct `Pt` reads as `struct:pt`); other members are kept.
+ */
+function xaMtyNtRtMember(m, st0) {
+  if (al_truthy(xaMtyNtMemberP(m, st0))) {
+    return xaNteNameCode((stringp(m) ? xaNtCodeName(m) : nth(1n, m)), st0);
+  } else {
+    return m;
+  }
+}
+
+/**
+ * True when a value of member `m` may carry the runtime identity of struct or ADT `nm`, the member read through its
+ * runtime view (`xa-mty-nt-rt-member`) with every nullable or union member of it spread (`xa-nt-members`), so a
+ * newtype over `(? Pt)` or `(or Pt str)` carries `Pt` exactly as one over `Pt` does; an unknown base (`0`, a
+ * parametric one included) may carry any.
+ */
+function xaMtyRtNomP(m, nm, st0) {
+  return xaMtyRtNomLoop(xaNtMembers(xaMtyNtRtMember(m, st0)), nm);
+}
+
+/** True when some member code of `cs` denotes the struct or ADT `nm` or is unknown. */
+function xaMtyRtNomLoop(cs, nm) {
+  if ((cs === null)) {
+    return null;
+  } else if ((al_equal(head(cs), 0n) || al_equal(xaMtyNom(head(cs)), nm))) {
+    return true;
+  } else {
+    return xaMtyRtNomLoop(tail(cs), nm);
+  }
+}
+
+/**
+ * True for a newtype member, a nominal code or a generic newtype term: it is erased to its base, so every test of
+ * that base (a type, struct or variant pattern, a predicate) passes its values as it passes the base's own.
+ */
+function xaMtyNtMemberP(m, st0) {
+  return al_or(
+    xaNtCodeP(m),
+    () => (
+      pairp(m) &&
+      (
+        al_equal(head(m), "g") &&
+        (stringp(nth(1n, m)) && al_bool((!(xaNtRep(nth(1n, m), st0) === null))))
+      )
+    )
+  );
 }
 
 /** Runtime classes of one member; unknown and parametric members are `"ANY"`. */
@@ -243,7 +345,7 @@ function xaMtyClasses(m, st0) {
     return ["ANY"];
   } else if (stringp(m)) {
     return xaMtyBaseClasses(m, st0);
-  } else if ((pairp(m) && al_equal(head(m), "g"))) {
+  } else if ((pairp(m) && (al_equal(head(m), "g") || al_equal(head(m), "m")))) {
     const nm = nth(1n, m);
     if ((!(xaNtRep(nm, st0) === null))) {
       return xaMtyNtClasses(nm, st0);
@@ -343,8 +445,9 @@ function xaMtySubP(m, tm, cx) {
 }
 
 /**
- * True when a type term holds an `any` (nil) or unresolved variable slot below its top level, or is a bare container
- * (`vec`, `list`, `map`, `fn`, ...) whose elements are unknown.
+ * True when a type term holds an `any` (nil), heterogeneous (`"__het__"`) or unresolved variable slot below its top
+ * level (a length-indexed vector's element included), or is a bare container (`vec`, `list`, `map`, `fn`, ...)
+ * whose elements are unknown.
  */
 function xaMtyHolesP(stk, subst, n) {
   if (((stk === null) || (n > 4096n))) {
@@ -352,8 +455,12 @@ function xaMtyHolesP(stk, subst, n) {
   } else {
     const d = xaGtypDeref(head(stk), subst);
     const rem = tail(stk);
-    if ((pairp(d) && al_truthy(xaStrIn(head(d), "g", "h")) && pairp(tail(d)) && pairp(tail(tail(d))))) {
-      if (al_truthy(xaMpatMemberEqualP(null, nth(2n, d)))) {
+    if ((pairp(d) &&
+      al_truthy(xaStrIn(head(d), "g", "h", "m")) &&
+      pairp(tail(d)) &&
+      pairp(tail(tail(d))))) {
+      if ((al_truthy(xaMpatMemberEqualP(null, nth(2n, d))) ||
+        al_truthy(xaMpatMemberEqualP("__het__", nth(2n, d))))) {
         return true;
       } else {
         return xaMtyHolesP(xaAppendFast(nth(2n, d), rem), subst, (n + 1n));
@@ -364,7 +471,13 @@ function xaMtyHolesP(stk, subst, n) {
       } else {
         return xaMtyHolesP(cons(nth(2n, d), xaAppendFast(nth(1n, d), rem)), subst, (n + 1n));
       }
-    } else if ((pairp(d) && al_truthy(xaStrIn(head(d), "?", "or")))) {
+    } else if (al_truthy(xaGtypVnP(d))) {
+      if (((xaGtypDeref(nth(2n, d), subst) === null) || al_equal(nth(2n, d), "__het__"))) {
+        return true;
+      } else {
+        return xaMtyHolesP(cons(nth(2n, d), rem), subst, (n + 1n));
+      }
+    } else if ((pairp(d) && al_truthy(xaStrIn(head(d), "?", "or", "u")))) {
       return xaMtyHolesP(xaAppendFast(xaMtyMembers(d, subst), rem), subst, (n + 1n));
     } else if ((pairp(d) && al_equal(head(d), "uv"))) {
       return true;
@@ -388,7 +501,8 @@ function xaMtyClaimP(t0, subst) {
 /**
  * Explicit-stack exactness: passing the emitted test implies membership. Scalars, strict `bool`, singletons,
  * `any`, bare containers and monomorphic nominals are exact; records are exact when closed or anonymously open
- * with exact fields; parameterized types and row-variable records are not.
+ * with exact fields; parameterized types and row-variable records are not. A nominal's header test still passes a
+ * plain vector or tuple forging its header, judged member by member (`xa-mty-forge-p`).
  */
 function xaMtyExactLoop(stk, cx) {
   if ((stk === null)) {
@@ -398,7 +512,7 @@ function xaMtyExactLoop(stk, cx) {
     const rem = tail(stk);
     if ((d === null)) {
       return xaMtyExactLoop(rem, cx);
-    } else if ((pairp(d) && (al_equal(head(d), "?") || al_equal(head(d), "or")))) {
+    } else if ((pairp(d) && al_truthy(xaStrIn(head(d), "?", "or", "u")))) {
       return xaMtyExactLoop(xaAppendFast(xaMtyMembers(d, nth(0n, cx)), rem), cx);
     } else if (al_truthy(xaNtCodeP(d))) {
       return null;
@@ -456,32 +570,78 @@ function xaMtyVecpClsP(cls) {
 }
 
 /**
- * True when a vector member's slot 0 may hold a nominal header (a struct's tag symbol or an ADT's integer tag), so a
- * forged nominal value may hide in it.
+ * True when a vector member's slot 0 may hold the header of a nominal of header kind `hk` (`xa-mty-hdr-kind`), so a
+ * forged value of it may hide in it: some member of the slot's type has a runtime class such a header may occupy
+ * (`xa-mty-hdr-cls-p`), an erased newtype (`Tag0` over `i64`, `(Wrap i64)`, one over `(? i64)`) read through its base
+ * as `xa-mty-classes` reads it, since its values are the base's own. A newtype member over a vector carries type
+ * arguments, not slots, so it may hold one.
  */
-function xaMtyVecSymP(m, subst) {
-  if (stringp(m)) {
-    return true;
-  } else if ((pairp(m) && al_equal(head(m), "g") && pairp(nth(2n, m)))) {
-    const e = xaGtypDeref(head(nth(2n, m)), subst);
-    return (
-      (e === null)
-        ? true
-        : al_or(
-          xaStrIn(e, "sym", "i64", "fixnum", "int", "integer", "num", "number"),
-          () => al_or(xaSymLitP(e), () => (pairp(e) ? xaStrIn(head(e), "or", "?", "tp", "uv") : null))
-        )
-    );
+function xaMtyVecSymP(m, hk, cx) {
+  if ((pairp(m) &&
+    al_equal(head(m), "g") &&
+    pairp(nth(2n, m)) &&
+    (xaMtyNtMemberP(m, nth(1n, cx)) === null))) {
+    return xaMtyHdrMemsP(xaMtyMembers(head(nth(2n, m)), nth(0n, cx)), hk, nth(1n, cx));
   } else {
     return true;
   }
 }
 
-/** Nominal predicate inclusion: the nominal's own atoms, plus symbol-admitting plain vectors (forgeries). */
+/** True when some member of `ms` may hold a header of kind `hk`: a heterogeneous slot, or one whose runtime classes may. */
+function xaMtyHdrMemsP(ms, hk, st0) {
+  if ((ms === null)) {
+    return null;
+  } else if ((al_equal(head(ms), "__het__") || al_truthy(xaMtyHdrClsP(xaMtyClasses(head(ms), st0), hk)))) {
+    return true;
+  } else {
+    return xaMtyHdrMemsP(tail(ms), hk, st0);
+  }
+}
+
+/**
+ * True when class list `cs` holds a class a header of kind `hk` may occupy: an unknown value, a symbol (`t` and
+ * singletons included) for a struct's tag (`"S"`), an integer for an ADT's variant tag (`"D"`), either for `"B"`.
+ */
+function xaMtyHdrClsP(cs, hk) {
+  if ((cs === null)) {
+    return null;
+  } else if ((al_equal(head(cs), "ANY") ||
+    ((!(al_equal(hk, "D"))) &&
+      (al_truthy(xaStrIn(head(cs), "SYM", "T")) || al_truthy(xaMtyPfxP(head(cs), "SYM:")))) ||
+    ((!(al_equal(hk, "S"))) && al_truthy(xaStrIn(head(cs), "FIX", "BIG"))))) {
+    return true;
+  } else {
+    return xaMtyHdrClsP(tail(cs), hk);
+  }
+}
+
+/**
+ * Header kind of nominal `nm`, as its emitted tests compare slot 0 with `eq`: `"S"` for a struct (its tag symbol),
+ * `"D"` for an ADT (an integer variant tag), `"B"` (both) when the nominal is unknown.
+ */
+function xaMtyHdrKind(nm, cx) {
+  const tm = xaSbGetVal((" ?typmeta:" + nm), nth(1n, cx));
+  if ((pairp(tm) === null)) {
+    return "B";
+  } else if (al_truthy(nth(3n, tm))) {
+    return "D";
+  } else {
+    return "S";
+  }
+}
+
+/**
+ * Nominal predicate inclusion: the nominal's own atoms (a newtype member read through its erased base, as the
+ * runtime test sees it), plus plain vectors that may hold its header (forgeries).
+ */
 function xaMtyNomMayP(nm, m, cls, cx) {
   return al_or(
-    (al_equal(cls, "VEC") ? xaMtyVecSymP(m, nth(0n, cx)) : null),
-    () => (al_equal(xaMtyNom(m), nm) ? (al_equal(cls, "S") ? true : xaMtyPfxP(cls, "D:")) : null)
+    (al_equal(cls, "VEC") ? xaMtyVecSymP(m, xaMtyHdrKind(nm, cx), cx) : null),
+    () => (
+      al_truthy(xaMtyRtNomP(m, nm, nth(1n, cx)))
+        ? (al_equal(cls, "S") ? true : xaMtyPfxP(cls, "D:"))
+        : null
+    )
   );
 }
 
@@ -613,7 +773,8 @@ function xaMtyTmMayP(tm, m, cls, cx) {
 
 /**
  * True when every value of atom `(m . cls)` passes member `tm`'s test and is a value of `tm` (`ex`: the whole
- * pattern type is exact).
+ * pattern type is exact). Exactness never covers a newtype member: its values pass the test of its erased base
+ * without being values of that base, so only a subtype of `tm` is covered.
  */
 function xaMtyTmCoversP(tm, m, cls, ex, cx) {
   if ((tm === null)) {
@@ -632,7 +793,10 @@ function xaMtyTmCoversP(tm, m, cls, ex, cx) {
     al_truthy(xaGtrecNameP(nth(1n, tm))))) {
     return null;
   } else {
-    return (al_truthy(ex) ? ex : xaMtySubP(m, tm, cx));
+    return al_or(
+      (al_truthy(ex) ? al_bool((xaMtyNtMemberP(m, nth(1n, cx)) === null)) : null),
+      () => xaMtySubP(m, tm, cx)
+    );
   }
 }
 
@@ -789,13 +953,13 @@ function xaMtySumMayP(s, m, cls, cx) {
     );
   } else if (al_equal(k, "var")) {
     return al_or(
-      (al_equal(cls, "VEC") ? xaMtyVecSymP(m, nth(0n, cx)) : null),
-      () => (al_equal(cls, ("D:" + nth(2n, s))) && al_equal(xaMtyNom(m), nth(1n, s)))
+      (al_equal(cls, "VEC") ? xaMtyVecSymP(m, "D", cx) : null),
+      () => (al_equal(cls, ("D:" + nth(2n, s))) ? xaMtyRtNomP(m, nth(1n, s), nth(1n, cx)) : null)
     );
   } else if (al_equal(k, "struct")) {
     return al_or(
-      (al_equal(cls, "VEC") ? xaMtyVecSymP(m, nth(0n, cx)) : null),
-      () => (al_equal(cls, "S") && al_equal(xaMtyNom(m), nth(1n, s)))
+      (al_equal(cls, "VEC") ? xaMtyVecSymP(m, "S", cx) : null),
+      () => (al_equal(cls, "S") ? xaMtyRtNomP(m, nth(1n, s), nth(1n, cx)) : null)
     );
   } else {
     return true;
@@ -1002,7 +1166,11 @@ function xaMtyChkAdmissible(s, res, ms, st, cx) {
   return xaMtyAdmLoop(res, tms, head(tr), ex, nth(1n, s), ms, st, cx);
 }
 
-/** Walks the residual atoms for `xa-mty-chk-admissible`. */
+/**
+ * Walks the residual atoms for `xa-mty-chk-admissible`; an exact pattern decides every member but a newtype one,
+ * whose erased values pass the test without being values of the pattern type, and a forgery of a nominal member of
+ * the pattern (`xa-mty-tms-forge-p`).
+ */
 function xaMtyAdmLoop(res, tms, term, ex, rawt, ms, st, cx) {
   if ((res === null)) {
     return true;
@@ -1010,14 +1178,497 @@ function xaMtyAdmLoop(res, tms, term, ex, rawt, ms, st, cx) {
     const a = head(res);
     const m = nth(head(a), ms);
     const cls = tail(a);
-    if ((al_truthy(xaMtyTmsMayP(tms, m, cls, cx)) &&
-      (ex === null) &&
-      (al_equal(cls, "ANY") || (xaMtySubP(m, term, cx) === null)))) {
-      return xaMtyErr(cx, ("type pattern " + (xaMtyRawDisp(rawt) + (" cannot be decided against " + (xaMtyFmt(st, cx) + (": " + (xaMtyFmt(m, cx) + (" passes the same runtime test (match " + (xaMtyFmt(m, cx) + " first or test the elements)")))))))));
+    if (al_truthy(xaMtyAdmBadP(m, cls, tms, term, ex, cx))) {
+      return xaMtyErr(cx, ("type pattern " + (xaMtyRawDisp(rawt) + (" cannot be decided against " + (xaMtyFmt(st, cx) + (": " + (xaMtyFmt(m, cx) + (" passes the same runtime test" + xaMtyAdmHint(m, al_or(xaMtyNtMemberP(m, nth(1n, cx)), () => xaMtyNtTmsMayP(tms, m, cls, cx)), cx)))))))));
     } else {
       return xaMtyAdmLoop(tail(res), tms, term, ex, rawt, ms, st, cx);
     }
   }
+}
+
+/**
+ * True when atom `(m . cls)` passes the test of pattern members `tms` (of type `term`, exact when `ex`) without being a
+ * value of it: the test does not decide it (an inexact type, a newtype member, a forgery) and it is no subtype.
+ */
+function xaMtyAdmBadP(m, cls, tms, term, ex, cx) {
+  return (
+    al_truthy(xaMtyTmsMayP(tms, m, cls, cx))
+      ? (
+        (al_equal(cls, "ANY") || (xaMtySubP(m, term, cx) === null))
+          ? (
+            (ex === null)
+              ? true
+              : al_or(xaMtyNtMemberP(m, nth(1n, cx)), () => xaMtyTmsForgeP(tms, m, cls, cx))
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * True when atom `(m . cls)` passes the test of a struct or ADT member of pattern members `tms` as a forgery of it
+ * (`xa-mty-forge-p`, every variant of an ADT considered), which no exactness of the pattern decides, or the test of a
+ * record member holding such a field (`xa-mty-rec-fld-bad-p`).
+ */
+function xaMtyTmsForgeP(tms, m, cls, cx) {
+  if ((tms === null)) {
+    return null;
+  } else if (al_truthy(xaMtyTmForgeP(head(tms), m, cls, cx))) {
+    return true;
+  } else {
+    return xaMtyTmsForgeP(tail(tms), m, cls, cx);
+  }
+}
+
+/** `xa-mty-tms-forge-p` for one pattern member `tm` whose test the atom may pass: a nominal (no newtype), or a record. */
+function xaMtyTmForgeP(tm, m, cls, cx) {
+  const nm = xaMtyNom(tm);
+  if (al_truthy(xaMtyNtMemberP(tm, nth(1n, cx)))) {
+    return null;
+  } else if ((xaMtyTmMayP(tm, m, cls, cx) === null)) {
+    return null;
+  } else if ((!(nm === null))) {
+    return xaMtyForgeP(nm, null, m, cls, cx);
+  } else if ((pairp(tm) && al_equal(head(tm), "g") && al_truthy(xaGtrecNameP(nth(1n, tm))))) {
+    return xaMtyRecFldBadP(tm, m, cx);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when the record type pattern member `tm` (exact, so every field type is) would read a field of member `m` its
+ * test does not decide: the field's type is not admissible (`xa-mty-adm-bad-p`) against the type `m` gives the key
+ * (`xa-mty-key-type`), so `(: r (record (:d DO)))` cannot read a forging `(tuple i64 UserId)`, a type parameter or a
+ * newtype over `DO` under `:d` as a `DO`, exactly as `(record (:d (: d DO)))` cannot.
+ */
+function xaMtyRecFldBadP(tm, m, cx) {
+  return xaMtyRecFldLoop(xaGtrecFFields(xaGtrecFlat(tm, nth(0n, cx))), m, cx);
+}
+
+/** Worker of `xa-mty-rec-fld-bad-p` over the pattern's fields `(key required type)`. */
+function xaMtyRecFldLoop(fs, m, cx) {
+  if ((fs === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const kt = xaMtyKeyType(m, head(head(fs)), cx);
+    return ((!(al_eq(kt, sym("none")))) ? xaMtyTypeAdmBadP(nth(2n, head(fs)), kt, cx) : null);
+  })())) {
+    return true;
+  } else {
+    return xaMtyRecFldLoop(tail(fs), m, cx);
+  }
+}
+
+/**
+ * Value type member `m` gives key `k` under a record test: a record's declared field type (`'none` when a closed one
+ * lacks the key or `m` is a length-indexed vector, never a map), a typed map's value type, a rigid member itself, and
+ * for a key an open record does not declare a rigid unknown (its value may be anything, as `xa-mty-open-field` has
+ * it, never a gradual `any`), else `any`.
+ */
+function xaMtyKeyType(m, k, cx) {
+  if ((m === null)) {
+    return null;
+  } else if ((pairp(m) && al_equal(head(m), "g") && al_truthy(xaGtrecNameP(nth(1n, m))))) {
+    const fv = xaGtrecFlat(m, nth(0n, cx));
+    const rf = xaGtrecField(xaGtrecFFields(fv), k);
+    if ((!(rf === null))) {
+      return nth(2n, rf);
+    } else if (al_truthy(xaGtrecFOpen(fv))) {
+      return ["tp", "__xa_open_key"];
+    } else {
+      return sym("none");
+    }
+  } else if ((pairp(m) &&
+    al_truthy(xaStrIn(head(m), "g", "m")) &&
+    al_equal(nth(1n, m), "map") &&
+    pairp(tail(nth(2n, m))))) {
+    if (al_equal(xaGtypDeref(nth(1n, nth(2n, m)), nth(0n, cx)), "__het__")) {
+      return null;
+    } else {
+      return nth(1n, nth(2n, m));
+    }
+  } else if ((pairp(m) && al_equal(head(m), "vn"))) {
+    return sym("none");
+  } else if (al_truthy(xaMtyRigidP(m))) {
+    return m;
+  } else {
+    return null;
+  }
+}
+
+/** True when pattern type `tk` is not admissible against some atom of type `kt` (`xa-mty-adm-bad-p`). */
+function xaMtyTypeAdmBadP(tk, kt, cx) {
+  const ms = xaMtyMembers(kt, nth(0n, cx));
+  return xaMtyAtomsAdmBadP(xaMtyAtoms(ms, 0n, nth(1n, cx), null), ms, xaMtyMembers(tk, nth(0n, cx)), tk, xaMtyExactP(tk, null, cx), cx);
+}
+
+/** Worker of `xa-mty-type-adm-bad-p` over the atoms of `ms`. */
+function xaMtyAtomsAdmBadP(atoms, ms, tms, tk, ex, cx) {
+  if ((atoms === null)) {
+    return null;
+  } else if (al_truthy(xaMtyAdmBadP(nth(head(head(atoms)), ms), tail(head(atoms)), tms, tk, ex, cx))) {
+    return true;
+  } else {
+    return xaMtyAtomsAdmBadP(tail(atoms), ms, tms, tk, ex, cx);
+  }
+}
+
+/**
+ * Advice closing an admissibility diagnostic for member `m`: a newtype on either side (`nt`) shares its base's
+ * representation, so no runtime test separates them; a type parameter or a length-indexed vector may hold any
+ * representation (`xa-mty-rigid-p`); an `any` value may be a vector forging the header; otherwise an earlier arm or an
+ * element test does.
+ */
+function xaMtyAdmHint(m, nt, cx) {
+  if (al_truthy(nt)) {
+    return " (a newtype is erased to its base representation, so no runtime test tells them apart)";
+  } else if (al_truthy(xaMtyRigidP(m))) {
+    return " (its values may have any representation, so no runtime test tells them apart)";
+  } else if ((m === null)) {
+    return " (an any value may be a vector forging its header, so no runtime test decides it; give the value a precise type)";
+  } else {
+    return (" (match " + (xaMtyFmt(m, cx) + " first or test the elements)"));
+  }
+}
+
+/** True when a newtype member of pattern members `tms` may accept atom `(m . cls)`. */
+function xaMtyNtTmsMayP(tms, m, cls, cx) {
+  if ((tms === null)) {
+    return null;
+  } else if ((al_truthy(xaMtyNtMemberP(head(tms), nth(1n, cx))) &&
+    al_truthy(xaMtyTmMayP(head(tms), m, cls, cx)))) {
+    return true;
+  } else {
+    return xaMtyNtTmsMayP(tail(tms), m, cls, cx);
+  }
+}
+
+/**
+ * Admissibility of a struct, variant or record arm (summary `s`, an `or` of them included) against the residual atoms
+ * `res`: a newtype member over that nominal (`(or P2 Pt)` for `(Pt a b)`, `(or Sh Shape)` for `(Circle r)`), or over a
+ * map, record or unknown base for a record arm (`(or FakeRec (record (:f Port)))`), passes the arm's test exactly as
+ * the base's own values do, so the arm could neither tell them apart nor keep its identity; a plain vector or an
+ * unknown value forging the nominal's header is refused as a type pattern of that nominal is (`xa-mty-nom-forge-p`).
+ */
+function xaMtyChkNomAdm(s, pat, res, ms, st, cx) {
+  const a = xaMtyNomNtHit([s], res, ms, cx);
+  if ((a === null)) {
+    return true;
+  } else {
+    const m = nth(head(a), ms);
+    return xaMtyErr(cx, ("pattern " + (formatSexp(pat) + (" cannot be decided against " + (xaMtyFmt(st, cx) + (": " + (xaMtyFmt(m, cx) + (" passes the same runtime test" + xaMtyAdmHint(m, xaMtyNtMemberP(m, nth(1n, cx)), cx)))))))));
+  }
+}
+
+/**
+ * First residual atom a struct, variant or record summary on the worklist `stk` (an `or` spread) cannot decide (a
+ * newtype member matching through its erased base, or a forgery), else nil; an atom, so an `any` member is a hit too.
+ */
+function xaMtyNomNtHit(stk, res, ms, cx) {
+  if ((stk === null)) {
+    return null;
+  } else if ((al_equal(head(head(stk)), "or") && pairp(nth(1n, head(stk))))) {
+    return xaMtyNomNtHit(xaAppendFast(nth(1n, head(stk)), tail(stk)), res, ms, cx);
+  } else if (al_truthy(xaStrIn(head(head(stk)), "struct", "var", "rec"))) {
+    const a = (
+      al_equal(head(head(stk)), "rec")
+        ? xaMtyRecNtAtom(head(stk), res, ms, cx)
+        : xaMtyNomNtAtom(head(stk), res, ms, cx)
+    );
+    if ((a === null)) {
+      return xaMtyNomNtHit(tail(stk), res, ms, cx);
+    } else {
+      return a;
+    }
+  } else {
+    return xaMtyNomNtHit(tail(stk), res, ms, cx);
+  }
+}
+
+/**
+ * First atom of `res` with a newtype member that record summary `s` may match (its erased base is a map, a record or
+ * unknown, `xa-mty-nt-classes`), else nil.
+ */
+function xaMtyRecNtAtom(s, res, ms, cx) {
+  if ((res === null)) {
+    return null;
+  } else {
+    const m = nth(head(head(res)), ms);
+    if ((al_truthy(xaMtyNtMemberP(m, nth(1n, cx))) &&
+      al_truthy(xaMtySumMayP(s, m, tail(head(res)), cx)))) {
+      return head(res);
+    } else {
+      return xaMtyRecNtAtom(s, tail(res), ms, cx);
+    }
+  }
+}
+
+/**
+ * First atom of `res` that struct or variant summary `s` cannot decide: a newtype member whose erased base is the
+ * nominal of `s` at the atom class `s` tests (`"S"`, or `"D:<variant>"`) or is unknown (an `"ANY"` atom: a parametric
+ * base, a generic newtype over `(? (D a))` included), or a forgery of the nominal (`xa-mty-nom-forge-p`), else nil.
+ */
+function xaMtyNomNtAtom(s, res, ms, cx) {
+  if ((res === null)) {
+    return null;
+  } else {
+    const m = nth(head(head(res)), ms);
+    const cls = tail(head(res));
+    if (((al_truthy(xaMtyNtMemberP(m, nth(1n, cx))) &&
+        (al_equal(cls, "ANY") ||
+          (al_truthy(xaMtyRtNomP(m, nth(1n, s), nth(1n, cx))) &&
+            al_truthy((al_equal(head(s), "var") ? al_equal(cls, ("D:" + nth(2n, s))) : al_equal(cls, "S")))))) ||
+      al_truthy(xaMtyNomForgeP(s, m, cls, cx)))) {
+      return head(res);
+    } else {
+      return xaMtyNomNtAtom(s, tail(res), ms, cx);
+    }
+  }
+}
+
+/**
+ * True when atom `(m . cls)` may forge the nominal of struct or variant summary `s` (`xa-mty-forge-p`, for the
+ * summary's own variant).
+ */
+function xaMtyNomForgeP(s, m, cls, cx) {
+  return xaMtyForgeP(nth(1n, s), (al_equal(head(s), "var") ? nth(2n, s) : null), m, cls, cx);
+}
+
+/**
+ * True when atom `(m . cls)` may pass the header test of struct or ADT `nm` (of its variant `v`, of any variant when
+ * `v` is nil) without being a value of it, so a pattern of `nm` would type what it reads as the declared fields: a
+ * plain vector that may hold the header (`xa-mty-vec-sym-p`) when `nm` is inexact (parameterized, or holding a refined
+ * newtype or an effect claim) or its slots do not soundly fill the fields (`xa-mty-vec-forge-bad-p`; the header test
+ * checks the tag and the length, never a field, while no plain vector passes the test of a raw unboxed struct,
+ * `xa-mty-raw-struct-p`), a value of a known type whose classes are unknown (`xa-mty-rigid-p`), or an `any` value
+ * when no unknown value may be cast to `nm` (`xa-gtyp-eff-cast-bad-p`) or, under `--strict-types`, when the pattern
+ * would type a declared field (`xa-mty-payload-p`), the rules type patterns and calls follow.
+ */
+function xaMtyForgeP(nm, v, m, cls, cx) {
+  const nt = xaMtyOpenAdt(("struct:" + nm), cx);
+  if (al_equal(cls, "VEC")) {
+    return (
+      al_truthy(xaMtyVecSymP(m, xaMtyHdrKind(nm, cx), cx))
+        ? (
+          (xaMtyExactP(nt, null, cx) === null)
+            ? true
+            : ((xaMtyRawStructP(nm, cx) === null) ? xaMtyVecForgeBadP(nm, v, m, cx) : null)
+        )
+        : null
+    );
+  } else if (al_equal(cls, "ANY")) {
+    return al_or(
+      xaMtyRigidP(m),
+      () => al_or(
+        xaGtypEffCastBadP(nt, nth(0n, cx)),
+        () => (
+          (m === null)
+            ? (al_truthy(xaGtypSubstStrictP(nth(0n, cx))) ? xaMtyPayloadP(nm, v, cx) : null)
+            : null
+        )
+      )
+    );
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when a pattern of nominal `nm` types a declared field: its variant `v` has one (an unknown variant fails
+ * closed), some variant has one when `v` is nil, the struct has one; an unknown nominal fails closed.
+ */
+function xaMtyPayloadP(nm, v, cx) {
+  const tm = xaSbGetVal((" ?typmeta:" + nm), nth(1n, cx));
+  if ((pairp(tm) === null)) {
+    return true;
+  } else if (al_truthy(nth(3n, tm))) {
+    return xaMtyVarsPayloadP(nth(2n, tm), v);
+  } else {
+    return pairp(nth(2n, tm));
+  }
+}
+
+/** Worker of `xa-mty-payload-p` over an ADT's raw variants `(name T ...)` (a nullary one lists no type). */
+function xaMtyVarsPayloadP(vs, v) {
+  if ((vs === null)) {
+    return al_bool((!(v === null)));
+  } else if (((!(v === null)) &&
+    (!(al_equal(stringDowncase(al_str((pairp(head(vs)) ? head(head(vs)) : head(vs)))), v))))) {
+    return xaMtyVarsPayloadP(tail(vs), v);
+  } else if ((pairp(head(vs)) && pairp(tail(head(vs))))) {
+    return true;
+  } else if ((v === null)) {
+    return xaMtyVarsPayloadP(tail(vs), v);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when struct `nm` has the unboxed raw `f64` or `i64` representation codegen picks (a monomorphic struct of one to
+ * six such fields, `xa-typ-all-f64-fields-p`, `xa-typ-all-i64-fields-p`), whose header test no plain vector passes.
+ */
+function xaMtyRawStructP(nm, cx) {
+  const rec = xaSbGetVal(("struct:" + nm), nth(1n, cx));
+  return (
+    pairp(rec)
+      ? (
+        numberp(head(rec))
+          ? (
+            (head(rec) >= 0n)
+              ? (
+                (xaTypStypesGenericP(("struct:" + nm), nth(1n, cx)) === null)
+                  ? al_or(xaTypAllF64FieldsP(tail(rec)), () => xaTypAllI64FieldsP(tail(rec)))
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * True for a member of a known type whose runtime classes are unknown (a rigid type parameter `("tp" a)`, a
+ * length-indexed vector): unlike `any`, which casts gradually, its values are never values of a nominal, yet any of
+ * them may pass the nominal's test (a type parameter may stand for a forging tuple, or for the nominal at other type
+ * arguments). An unbound inference variable is gradual; applications, heterogeneous vectors and functions have
+ * classes of their own (`xa-mty-classes`).
+ */
+function xaMtyRigidP(m) {
+  return (pairp(m) && al_bool((!(al_truthy(xaStrIn(head(m), "uv", "g", "m", "h", "fn"))))));
+}
+
+/**
+ * True when vector member `m` may pass the header test of a variant `v` of the claim-free monomorphic nominal `nm` (of
+ * every variant when `v` is nil, of the struct itself) holding slots that do not soundly fill the variant's declared
+ * fields (`xa-mty-slots-ok-p`), which a pattern of it would read at their declared types; an unknown nominal fails
+ * closed.
+ */
+function xaMtyVecForgeBadP(nm, v, m, cx) {
+  const tm = xaSbGetVal((" ?typmeta:" + nm), nth(1n, cx));
+  if ((pairp(tm) === null)) {
+    return true;
+  } else if (al_truthy(nth(3n, tm))) {
+    return xaMtyVarsBadP(nth(2n, tm), v, nth(1n, tm), m, cx, null);
+  } else {
+    return xaMtyFldsBadP(nth(2n, tm), nth(1n, tm), m, cx);
+  }
+}
+
+/**
+ * Worker of `xa-mty-vec-forge-bad-p` over an ADT's raw variants `(name T ...)` (a nullary one lists no type); `hit`
+ * records that variant `v` was met, so a variant missing from the declaration fails closed.
+ */
+function xaMtyVarsBadP(vs, v, tps, m, cx, hit) {
+  if ((vs === null)) {
+    return (al_bool((!(v === null))) && al_bool((hit === null)));
+  } else if ((pairp(head(vs)) && ((v === null) || al_equal(stringDowncase(al_str(head(head(vs)))), v)))) {
+    if (al_truthy(xaMtyFldsBadP(tail(head(vs)), tps, m, cx))) {
+      return true;
+    } else {
+      return xaMtyVarsBadP(tail(vs), v, tps, m, cx, true);
+    }
+  } else {
+    return xaMtyVarsBadP(tail(vs), v, tps, m, cx, hit);
+  }
+}
+
+/**
+ * True when vector member `m` may hold `n + 1` slots for the `n` raw field types `raws` (declared under parameters
+ * `tps`, read as the claim tables read declarations) and its slots do not soundly fill them.
+ */
+function xaMtyFldsBadP(raws, tps, m, cx) {
+  const ss = xaMtyVecSlots(m, xaListLen(raws), cx);
+  if (al_eq(ss, sym("none"))) {
+    return null;
+  } else if (al_eq(ss, sym("bad"))) {
+    return true;
+  } else {
+    return al_bool((xaMtySlotsOkP(ss, xaGtypRawList(raws, xaGtypClaimTmap(tps, null), nth(1n, cx), null), cx) === null));
+  }
+}
+
+/**
+ * Types of slots 1..`n` of a value of vector member `m` with the `n + 1` slots a header test for `n` fields requires:
+ * a `(vec T)` repeats `T`, a tuple or a heterogeneous vector gives its own slots (an unknown one, and every slot of a
+ * bare vector, is `any`); `'none` when no value of `m` has that length (a tuple of another arity), `'bad` for an erased
+ * newtype, whose base slots are not read here.
+ */
+function xaMtyVecSlots(m, n, cx) {
+  if (al_truthy(xaMtyNtMemberP(m, nth(1n, cx)))) {
+    return sym("bad");
+  } else if ((pairp(m) &&
+    al_truthy(xaStrIn(head(m), "g", "m")) &&
+    al_equal(nth(1n, m), "vec") &&
+    pairp(nth(2n, m)))) {
+    return xaMtyRepN(head(nth(2n, m)), n, null);
+  } else if ((pairp(m) &&
+    al_truthy(xaStrIn(head(m), "g", "m")) &&
+    al_equal(nth(1n, m), "tuple") &&
+    pairp(nth(2n, m)))) {
+    if (al_equal(xaListLen(nth(2n, m)), (n + 1n))) {
+      return tail(nth(2n, m));
+    } else {
+      return sym("none");
+    }
+  } else if ((pairp(m) && al_equal(head(m), "h"))) {
+    return xaMtyHetSlots((pairp(tail(tail(m))) ? nth(2n, m) : null), 1n, n, null);
+  } else {
+    return xaMtyRepN(null, n, null);
+  }
+}
+
+/** A list of `n` copies of `x`. */
+function xaMtyRepN(x, n, acc) {
+  if ((n > 0n)) {
+    return xaMtyRepN(x, (n - 1n), cons(x, acc));
+  } else {
+    return acc;
+  }
+}
+
+/** Slots `i`..`n` of heterogeneous slot types `ds` (`any` past its end). */
+function xaMtyHetSlots(ds, i, n, acc) {
+  if ((i > n)) {
+    return reverse(acc);
+  } else {
+    return xaMtyHetSlots(ds, (i + 1n), n, cons(xaNthSafe(i, ds), acc));
+  }
+}
+
+/** True when slot types `ss` soundly fill field types `fs`, position by position (`xa-mty-slot-ok-p`). */
+function xaMtySlotsOkP(ss, fs, cx) {
+  if (((ss === null) || (fs === null))) {
+    return true;
+  } else if (al_truthy(xaMtySlotOkP(head(ss), head(fs), cx))) {
+    return xaMtySlotsOkP(tail(ss), tail(fs), cx);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when every value of slot type `s` is a value of field type `f` (`xa-mty-sub-p`), or, outside `--strict-types`,
+ * `s` is unknown or holds an `any` hole and unifies with `f` gradually (refused for a field making a claim, as an `any`
+ * value cast to the nominal itself is).
+ */
+function xaMtySlotOkP(s, f, cx) {
+  return al_or(
+    xaMtySubP(s, f, cx),
+    () => (
+      (xaGtypSubstStrictP(nth(0n, cx)) === null)
+        ? (
+          al_truthy(((s === null) ? true : xaMtyHolesP([s], nth(0n, cx), 0n)))
+            ? al_bool((!(head(xaGtypUnifyOne(s, f, nth(3n, cx))) === null)))
+            : null
+        )
+        : null
+    )
+  );
 }
 
 /** Record members of `ms`. */
@@ -1136,6 +1787,11 @@ function xaMtyArmLoop(arms, i, res, atoms, ms, st, info, cx) {
     const pat = nth(0n, a);
     const s = nth(1n, a);
     const _adm = (al_equal(head(s), "ty") ? xaMtyChkAdmissible(s, res, ms, st, cx) : true);
+    const _nom = (
+      al_truthy(xaStrIn(head(s), "struct", "var", "or", "rec"))
+        ? xaMtyChkNomAdm(s, pat, res, ms, st, cx)
+        : true
+    );
     const _rec = (al_equal(head(s), "rec") ? xaMtyChkRecArm(s, pat, i, atoms, ms, st, cx) : true);
     const _reach = (al_truthy(nth(3n, a)) ? true : xaMtyChkReach(s, pat, i, res, atoms, ms, st, cx));
     const nres = (al_truthy(nth(2n, a)) ? res : xaMtyUncovered(res, [s], ms, cx, null));
@@ -1148,6 +1804,40 @@ function xaMtyAnalyze(st, arms, info, cx) {
   const ms = xaMtyMembers(st, nth(0n, cx));
   const atoms = xaMtyAtoms(ms, 0n, nth(1n, cx), null);
   return xaMtyArmLoop(arms, 1n, atoms, atoms, ms, st, info, cx);
+}
+
+/**
+ * First newtype member of type `t0` erased to the struct or ADT named `nm` (its values pass every pattern of `nm`),
+ * else nil.
+ */
+function xaMtyNtOverNom(t0, nm, cx) {
+  return xaMtyNtOverLoop(xaMtyMembers(t0, nth(0n, cx)), nm, cx);
+}
+
+/** Worker of `xa-mty-nt-over-nom` over the members `ms`. */
+function xaMtyNtOverLoop(ms, nm, cx) {
+  if ((ms === null)) {
+    return null;
+  } else if ((al_truthy(xaMtyNtMemberP(head(ms), nth(1n, cx))) &&
+    al_truthy(xaMtyRtNomP(head(ms), nm, nth(1n, cx))))) {
+    return head(ms);
+  } else {
+    return xaMtyNtOverLoop(tail(ms), nm, cx);
+  }
+}
+
+/**
+ * Admissibility of a plain variant `match` arm of data type `nm` over a value of static type `t0` (the legacy match a
+ * typed one is not, read at its field binders): a newtype over `nm` among the members passes the arm's test like the
+ * base's own values, so the arm is refused as `xa-mty-chk-nom-adm` refuses one in a typed match.
+ */
+function xaMtyChkNomMember(t0, nm, cx) {
+  const m = xaMtyNtOverNom(t0, nm, cx);
+  if ((m === null)) {
+    return true;
+  } else {
+    return xaMtyErr(cx, ("a " + (nm + (" variant pattern cannot be decided against " + (xaMtyFmt(t0, cx) + (": " + (xaMtyFmt(m, cx) + (" passes the same runtime test" + xaMtyAdmHint(m, true, cx)))))))));
+  }
 }
 
 /** Analysis context from the checker state and the current `dyn`. */
@@ -1194,25 +1884,173 @@ function xaMtyDropNil(ts, acc) {
   }
 }
 
-/** Joins a list of types into one `(type . dyn)`; an empty list yields `dflt`. */
+/**
+ * Joins a list of types into one `(type . dyn)`; an empty list yields `dflt`. The gradual join stands only when it
+ * keeps every candidate's precision; a lossy one (`xa-mty-join-lossy-p`) gives way to the closed union of the
+ * candidates, so a later pattern, field read or call still sees each member (a tuple forging a nominal, a type
+ * parameter, an erased newtype, a field type) instead of an `any` it would admit. When some candidate is already `any`,
+ * the full gradual fold runs without early bailout so a negative-obligation candidate still keeps its obligation.
+ */
 function xaMtyJoinRaw(ts, dflt, dyn) {
   if ((ts === null)) {
     return cons(dflt, dyn);
   } else if ((tail(ts) === null)) {
     return cons(head(ts), dyn);
+  } else if (al_truthy(xaMtyAnyCandP(ts, head(dyn)))) {
+    return xaMtyJoinFold(ts, dyn, null);
   } else {
-    const r = xaGtypJoin2(head(ts), nth(1n, ts), dyn);
-    return xaMtyJoinRaw(cons(head(r), tail(tail(ts))), dflt, tail(r));
+    const r = xaMtyJoinFold(ts, dyn, true);
+    if (al_truthy(xaMtyJoinLossyP(head(r), ts, head(tail(r))))) {
+      return cons(xaGtypMkOr(ts), dyn);
+    } else {
+      return r;
+    }
   }
 }
 
-/** Clips each candidate member to the pattern type: a member already a subtype keeps its type, else the type. */
+/**
+ * Gradual join (`xa-gtyp-join2`) of two or more candidates, left to right; returns `(type . dyn)`. When `bail-p` holds
+ * (no input candidate is `any`), an `any` or loose partial join (`xa-mty-loose-p`) with candidates left gives `any`, so
+ * the caller keeps their closed union: a later step can drop the loose mark (an inferred `(vec T 2)` joined with
+ * `(vec T 3)` or `(vec T)` is a plain `(vec T)`) or wash `any` into a negative-obligation candidate
+ * (`xa-gtyp-join-any-claim`).
+ */
+function xaMtyJoinFold(ts, dyn, bailP) {
+  if ((tail(ts) === null)) {
+    return cons(head(ts), dyn);
+  } else {
+    const r = xaGtypJoin2(head(ts), nth(1n, ts), dyn);
+    if ((al_truthy(bailP) &&
+      pairp(tail(tail(ts))) &&
+      ((head(r) === null) || al_truthy(xaMtyLooseP(head(r), head(tail(r))))))) {
+      return cons(null, tail(r));
+    } else {
+      return xaMtyJoinFold(cons(head(r), tail(tail(ts))), tail(r), bailP);
+    }
+  }
+}
+
+/**
+ * True when the gradual join `r` of candidates `ts`, none of them `any`, loses precision: `r` is `any`, or is loose
+ * (`xa-mty-loose-p`: an `any` slot or field, a bare container, an open record tail, an inferred vector index) while
+ * some candidate is not that same type (`(tuple i64 UserId)` with `DO` is `any`, `(record (:d UserId))` with
+ * `(record (:d i64))` is `(record (:d any))`, `(vec i64)` with a bare `vec` is `any`, `(vec OrderId 2)` with a bare
+ * `vec` is the inferred `(vec OrderId 2)` the bare member never promised).
+ */
+function xaMtyJoinLossyP(r, ts, subst) {
+  if (al_truthy(xaMtyAnyCandP(ts, subst))) {
+    return null;
+  } else if ((r === null)) {
+    return true;
+  } else if ((xaMtyLooseP(r, subst) === null)) {
+    return null;
+  } else {
+    return al_bool((!(al_truthy(xaMtyAllSameP(ts, xaGtypResolveEval(r, subst, null), subst)))));
+  }
+}
+
+/** True when some candidate of `ts` is `any` (their closed union is `any` too). */
+function xaMtyAnyCandP(ts, subst) {
+  if ((ts === null)) {
+    return null;
+  } else if ((xaGtypDeref(head(ts), subst) === null)) {
+    return true;
+  } else {
+    return xaMtyAnyCandP(tail(ts), subst);
+  }
+}
+
+/** True when every candidate of `ts` resolves to the resolved type `rr`. */
+function xaMtyAllSameP(ts, rr, subst) {
+  if ((ts === null)) {
+    return true;
+  } else if (al_equal(xaGtypResolveEval(head(ts), subst, null), rr)) {
+    return xaMtyAllSameP(tail(ts), rr, subst);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when type `t0` is loose: it holds a hole (`xa-mty-holes-p`), an open record or an inferred vector index at any
+ * depth (`xa-mty-open-or-inf-p`).
+ */
+function xaMtyLooseP(t0, subst) {
+  return al_or(xaMtyHolesP([t0], subst, 0n), () => xaMtyOpenOrInfP([t0], subst, 0n));
+}
+
+/**
+ * True when a type term holds an open record (an anonymous tail or a row variable) or an inferred length-indexed
+ * vector (`("vn" kind elem len 'inf)`): a record join with an open side drops into the tail every key one side alone
+ * declares (`xa-gtrec-join-common`), and a later pattern reads it untyped; a join of `(vec T N)` with its bare kind
+ * gives the bare side `T` and `N` (`xa-gtyp-join-vn-one`), which no runtime test checks for an erased `T`.
+ */
+function xaMtyOpenOrInfP(stk, subst, n) {
+  if (((stk === null) || (n > 4096n))) {
+    return null;
+  } else {
+    const d = xaGtypDeref(head(stk), subst);
+    const rem = tail(stk);
+    if ((al_truthy(xaGtrecTermP(d)) && al_truthy(xaGtrecFOpen(xaGtrecFlat(d, subst))))) {
+      return true;
+    } else if (al_truthy(xaGtypVnP(d))) {
+      if (al_truthy(xaGtypVnInferredP(d))) {
+        return true;
+      } else {
+        return xaMtyOpenOrInfP(cons(nth(2n, d), rem), subst, (n + 1n));
+      }
+    } else if ((pairp(d) &&
+      al_truthy(xaStrIn(head(d), "g", "h", "m")) &&
+      pairp(tail(d)) &&
+      pairp(tail(tail(d))) &&
+      pairp(nth(2n, d)))) {
+      return xaMtyOpenOrInfP(xaAppendFast(nth(2n, d), rem), subst, (n + 1n));
+    } else if ((pairp(d) && al_equal(head(d), "fn") && pairp(tail(d)) && pairp(tail(tail(d))))) {
+      return xaMtyOpenOrInfP(cons(nth(2n, d), xaAppendFast(nth(1n, d), rem)), subst, (n + 1n));
+    } else if ((pairp(d) && al_truthy(xaStrIn(head(d), "?", "or", "u")))) {
+      return xaMtyOpenOrInfP(xaAppendFast(xaMtyMembers(d, subst), rem), subst, (n + 1n));
+    } else {
+      return xaMtyOpenOrInfP(rem, subst, (n + 1n));
+    }
+  }
+}
+
+/**
+ * Clips each candidate member to the pattern type: a member already a subtype keeps its type, else the type, which
+ * must keep every obligation the member owes (`xa-mty-chk-widen`).
+ */
 function xaMtyClip(idxs, ms, term, cx, acc) {
   if ((idxs === null)) {
     return reverse(acc);
   } else {
     const m = nth(head(idxs), ms);
-    return xaMtyClip(tail(idxs), ms, term, cx, cons(((al_truthy(xaMtySubP(m, term, cx)) || al_truthy(xaMtySameAdtP(m, term, cx))) ? m : term), acc));
+    return xaMtyClip(tail(idxs), ms, term, cx, cons(
+      (
+        (al_truthy(xaMtySubP(m, term, cx)) || al_truthy(xaMtySameAdtP(m, term, cx)))
+          ? m
+          : xaMtyChkWiden(m, term, cx)
+      ),
+      acc
+    ));
+  }
+}
+
+/**
+ * Pattern type `term` bound for a known member `m` it does not contain. An exact pattern (`fn`, `vec`, `list`, `map`,
+ * `(record (:f any))`, ...) widens `m`, so a function inside `m` expecting a refined newtype would then take any value
+ * (message 18) and a value owing a negative effect obligation would lose it; both are refused.
+ */
+function xaMtyChkWiden(m, term, cx) {
+  if ((m === null)) {
+    return term;
+  } else {
+    const _nt = xaNtGchkRefinedIn(m, term, nth(1n, cx), nth(0n, cx));
+    if ((al_truthy(xaGtypEffClaimNegP(m, nth(0n, cx))) &&
+      (xaGtypEffClaimNegP(term, nth(0n, cx)) === null))) {
+      return xaMtyErr(cx, ("type pattern " + (xaMtyFmt(term, cx) + (" would widen " + (xaMtyFmt(m, cx) + ", dropping the effect obligation it owes (match it at its own type)")))));
+    } else {
+      return term;
+    }
   }
 }
 
@@ -1249,6 +2087,22 @@ function xaMtyResidual(st, pri, cx) {
 function xaMtyChkAdmAt(st, spec, cx) {
   const rs = xaMtyResidual(st, nth(2n, spec), cx);
   return xaMtyChkAdmissible(["ty", nth(1n, spec), true], head(rs), tail(rs), st, cx);
+}
+
+/**
+ * Admissibility of a variant or struct pattern inside another pattern, read through the marker `(__xa_mty D nil variant
+ * V priors)` (`(__xa_mty S nil struct S priors)` for a struct) over the static type `st` of the value it matches: a
+ * typed match's variant or struct arm rule (`xa-mty-chk-nom-adm`) against the residual after `priors`, which only a
+ * top-level position carries.
+ */
+function xaMtyChkVarAt(st, spec, cx) {
+  const rs = xaMtyResidual(st, xaNthSafe(5n, spec), cx);
+  const s = (
+    al_equal(al_str(nth(3n, spec)), "struct")
+      ? ["struct", al_str(nth(1n, spec)), true]
+      : ["var", al_str(nth(1n, spec)), al_str(nth(4n, spec)), true]
+  );
+  return xaMtyChkNomAdm(s, nth(4n, spec), head(rs), tail(rs), st, cx);
 }
 
 /**
@@ -1303,9 +2157,10 @@ function xaMtyNils(n, acc) {
 }
 
 /**
- * Field type of key `k` (mode `req`, `opt`, `dflt`) contributed by one member, or `'none` when it contributes
- * nothing (a closed record lacking the key under `req`/`dflt`, a non-map member); under `opt` such a record
- * contributes `nil`, the value an absent key binds.
+ * Field type of key `k` (mode `req`, `opt`, `dflt`) contributed by one member, or `'none` when no value of it reaches
+ * the read (a closed record lacking the key under `req`/`dflt`, a member never a map); under `opt` such a record adds
+ * `nil`, and an open record lacking the key is refused (`xa-mty-open-field`). A typed or inferred map gives its value
+ * type; a member a map may hide in without one is `any` or refused.
  */
 function xaMtyMemberField(m, k, mode, cx) {
   if ((m === null)) {
@@ -1315,7 +2170,7 @@ function xaMtyMemberField(m, k, mode, cx) {
     const rf = xaGtrecField(xaGtrecFFields(fv), k);
     if ((rf === null)) {
       if (al_truthy(xaGtrecFOpen(fv))) {
-        return null;
+        return xaMtyOpenField(m, k, cx);
       } else if (al_equal(mode, "opt")) {
         return "nil";
       } else {
@@ -1326,15 +2181,101 @@ function xaMtyMemberField(m, k, mode, cx) {
     } else {
       return nth(2n, rf);
     }
-  } else if ((pairp(m) && al_equal(head(m), "g") && al_equal(nth(1n, m), "map") && pairp(tail(nth(2n, m))))) {
+  } else if ((pairp(m) &&
+    al_truthy(xaStrIn(head(m), "g", "m")) &&
+    al_equal(nth(1n, m), "map") &&
+    pairp(tail(nth(2n, m))))) {
     const v = nth(1n, nth(2n, m));
-    if (al_equal(mode, "opt")) {
+    if (al_equal(xaGtypDeref(v, nth(0n, cx)), "__het__")) {
+      return xaMtyUnkField(m, cx);
+    } else if (al_equal(mode, "opt")) {
       return xaGtypMkOpt(v);
     } else {
       return v;
     }
   } else if (al_equal(m, "map")) {
     return null;
+  } else if (al_truthy(xaMtyNtMemberP(m, nth(1n, cx)))) {
+    return xaMtyNtField(m, cx);
+  } else if ((pairp(m) && al_equal(head(m), "tp"))) {
+    return xaMtyTpField(m, mode, cx);
+  } else if (al_truthy(xaMtyMayMapP(m, cx))) {
+    return xaMtyUnkField(m, cx);
+  } else {
+    return sym("none");
+  }
+}
+
+/**
+ * An open record (an anonymous tail or a row variable) gives no type to a key it does not declare, while its values may
+ * hold that key with any value, so a record pattern reading it is refused, in every mode, as `get` refuses it.
+ */
+function xaMtyOpenField(m, k, cx) {
+  return xaMtyErr(cx, ("record pattern key " + (k + (" is not a key of " + (xaMtyFmt(m, cx) + " (an open record leaves its other keys untyped; declare the key, with :opt when it may be absent)")))));
+}
+
+/**
+ * True when a value of member `m` may pass a record pattern's `mapp` test: a runtime class of it is a map, a record
+ * or unknown (a length-indexed vector, which `xa-mty-classes` leaves unknown, is always a vector).
+ */
+function xaMtyMayMapP(m, cx) {
+  return (
+    ((pairp(m) && al_equal(head(m), "vn")) === null)
+      ? xaMtyClsMapP(xaMtyClasses(m, nth(1n, cx)))
+      : null
+  );
+}
+
+/** True when class list `cs` holds a map, record or unknown class. */
+function xaMtyClsMapP(cs) {
+  if ((cs === null)) {
+    return null;
+  } else if (al_truthy(xaStrIn(head(cs), "MAP", "R", "ANY"))) {
+    return true;
+  } else {
+    return xaMtyClsMapP(tail(cs));
+  }
+}
+
+/**
+ * Field type `any` of member `m`, a map whose value type is unknown (a `"__het__"` slot, a type parameter, an unknown
+ * member); refused when `m` owes a negative effect obligation, as `xa-gtyp-vecref-neg-chk` refuses an `any` element.
+ */
+function xaMtyUnkField(m, cx) {
+  if (al_truthy(xaGtypEffClaimNegP(m, nth(0n, cx)))) {
+    return xaMtyErr(cx, ("record pattern cannot type a field of " + (xaMtyFmt(m, cx) + ", which holds a value owing an effect obligation (give it a precise record or map type)")));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Field type a type parameter contributes: none once a predicate refined it to a kind never a map; under
+ * `--strict-types` the opaque element `get` reads (`<a#v>`, nullable under `opt`); else `any` (`xa-mty-unk-field`).
+ */
+function xaMtyTpField(m, mode, cx) {
+  const rk = xaGtypTpRefKind(m);
+  if ((stringp(rk) && (!(al_equal(rk, "map"))))) {
+    return sym("none");
+  } else if (al_truthy(xaGtypSubstStrictP(nth(0n, cx)))) {
+    const e = xaGtypTpElem(m, "#v");
+    if (al_equal(mode, "opt")) {
+      return xaGtypMkOpt(e);
+    } else {
+      return e;
+    }
+  } else {
+    return xaMtyUnkField(m, cx);
+  }
+}
+
+/**
+ * A newtype member a record pattern may match (its erased base is a map, a record or unknown) is refused: the pattern
+ * would read its representation without its accessor, stripping its identity; one never a map contributes nothing.
+ */
+function xaMtyNtField(m, cx) {
+  if (al_truthy(xaMtyMayMapP(m, cx))) {
+    return xaMtyErr(cx, ("record pattern cannot read a field of " + (xaMtyFmt(m, cx) + " (a newtype is erased to its base representation; unwrap it with its accessor first)")));
   } else {
     return sym("none");
   }
@@ -1386,12 +2327,16 @@ function xaMtyMsrc(sdxs, env, state, dyn, acc) {
   }
 }
 
-/** Types a defaulted field's default against the field type (rule 5 default diagnostic); returns `(type . dyn)`. */
+/**
+ * Types a defaulted field's default against the field type (rule 5 default diagnostic, and message 18: an `any`
+ * default never binds as a refined newtype); returns `(type . dyn)`.
+ */
 function xaMtyEvalDflt(spec, e, env, state, dyn) {
   const mr = xaMtySync(nth(1n, spec), env, state, dyn);
   const fr = xaMtyFieldType(head(mr), nth(2n, spec), sym("dflt"), nth(3n, spec), xaMtyCx(state, tail(mr)));
   const exp = head(fr);
   const dr = xaMtySync(e, env, state, tail(fr));
+  const _nt = ((exp === null) ? true : xaNtGchkRefined(head(dr), exp, state, tail(dr)));
   if ((exp === null)) {
     return dr;
   } else if (al_truthy(head(xaGtypUnifyOne(head(dr), exp, tail(dr))))) {
@@ -1416,7 +2361,7 @@ function xaMtyEval(spec, args, env, kstk, state, dyn) {
   } else if (al_equal(hd, "__xa_mty")) {
     const r = xaMtySync(e, env, state, dyn);
     const cx = xaMtyCx(state, tail(r));
-    const _adm = (pairp(tail(tail(tail(spec)))) ? true : xaMtyChkAdmAt(head(r), spec, cx));
+    const _adm = ((pairp(tail(tail(tail(spec)))) === null) ? xaMtyChkAdmAt(head(r), spec, cx) : (pairp(tail(tail(tail(tail(spec))))) ? xaMtyChkVarAt(head(r), spec, cx) : true));
     const bt = xaMtyBinderType(head(r), nth(1n, spec), nth(2n, spec), cx);
     return xaGtypCont(head(bt), env, kstk, state, tail(bt));
   } else if (al_equal(hd, "__xa_msrc")) {

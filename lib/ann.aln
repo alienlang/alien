@@ -525,12 +525,34 @@
          (build-scaled-mat! data dnorms sc unit? i n dim (fx+ j 1)
            (f32-vec-set out idx (f64* w (f32-vec-ref data idx))) snorms)))))
 
+  ;; 4x-unrolled #505-BCE scaled query writer for lanes [j..dim4).
+  (def- fill-scaled-q4! ((queries f32-vec) (qoff i64) (scale f64) (j i64) (dim4 i64) (qbuf !f32-vec)) -> !f32-vec
+    (if (fx>= j dim4)
+      qbuf
+      (let* ((s0 (fx+ qoff j))
+             (v0 (f64* scale (f32-vec-ref queries s0)))
+             (v1 (f64* scale (f32-vec-ref queries (fx+ s0 1))))
+             (v2 (f64* scale (f32-vec-ref queries (fx+ s0 2))))
+             (v3 (f64* scale (f32-vec-ref queries (fx+ s0 3))))
+             ((q1 !f32-vec) (f32-vec-set qbuf j v0))
+             ((q2 !f32-vec) (f32-vec-set q1 (fx+ j 1) v1))
+             ((q3 !f32-vec) (f32-vec-set q2 (fx+ j 2) v2)))
+        (fill-scaled-q4! queries qoff scale (fx+ j 4) dim4 (f32-vec-set q3 (fx+ j 3) v3)))))
+
+  ;; Scalar tail for fill-scaled-q!.
+  (def- fill-scaled-q1! ((queries f32-vec) (qoff i64) (scale f64) (j i64) (dim i64) (qbuf !f32-vec)) -> !f32-vec
+    (if (fx>= j dim)
+      qbuf
+      (fill-scaled-q1! queries qoff scale (fx+ j 1) dim
+        (f32-vec-set qbuf j (f64* scale (f32-vec-ref queries (fx+ qoff j)))))))
+
   ;; Fills reusable query vector qbuf[0..dim) with scale * queries[qoff..qoff+dim) in place.
   (def- fill-scaled-q! ((queries f32-vec) (qoff i64) (scale f64) (j i64) (dim i64) (qbuf !f32-vec)) -> !f32-vec
     (if (fx>= j dim)
       qbuf
-      (fill-scaled-q! queries qoff scale (fx+ j 1) dim
-        (f32-vec-set qbuf j (f64* scale (f32-vec-ref queries (fx+ qoff j)))))))
+      (let* ((dim4 (fx+ j (fxand (fx- dim j) -4)))
+             ((q1 !f32-vec) (fill-scaled-q4! queries qoff scale j dim4 qbuf)))
+        (fill-scaled-q1! queries qoff scale dim4 dim q1))))
 
   ;; Fills reusable query vector qbuf[0..dim) with -2 * (queries[qoff+j] - mu[j]) * scale in place.
   (def- fill-shifted-q! ((queries f32-vec) (qoff i64) (mu f64-vec) (scale f64) (j i64) (dim i64)

@@ -2,65 +2,161 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>AlienBrowser Playground (WebAssembly)</title>
-  <link rel="stylesheet" href="browser_demo.css" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#16181d" media="(prefers-color-scheme: dark)" />
+  <title>AlienBrowser V12 (Lean Split WebAssembly)</title>
+  <link rel="preload" href="./alien_browser_web.wasm?v=12.0" as="fetch" type="application/wasm" crossorigin />
+  <link rel="preload" href="./fonts/sans.ttf?v=12.0" as="fetch" crossorigin />
+  <link rel="preload" href="./fonts/bold.ttf?v=12.0" as="fetch" crossorigin />
+  <link rel="preload" href="./fonts/mono.ttf?v=12.0" as="fetch" crossorigin />
+  <link rel="stylesheet" href="browser_demo.css?v=12.0" />
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">AlienBrowser <span class="badge">V7 Wasm · 203 Lean Proofs</span></div>
-    <button id="btn-back" type="button" title="Back">&lt;</button>
-    <button id="btn-fwd" type="button" title="Forward">&gt;</button>
-    <input id="url-input" type="text" value="https://playground.alien.dev/" aria-label="URL bar" />
-    <input id="find-input" type="text" placeholder="Find in page..." aria-label="Find in page" style="max-width:130px" />
-    <button id="btn-audit-url" type="button">Audit URL</button>
-    <select id="mode-select" aria-label="Mode">
-      <option value="aml">Tier-1 AML (Interactive)</option>
-      <option value="reader">Safe Reader (HTML -> Tier 0)</option>
-      <option value="html">Tier-2 Legacy HTML5+CSS4</option>
-    </select>
-    <label style="font-size:12px;display:flex;align-items:center;gap:4px">
-      <input id="chk-heatmap" type="checkbox" checked /> Dirty Tiles
-    </label>
-    <label style="font-size:12px;display:flex;align-items:center;gap:4px">
-      <input id="chk-dark" type="checkbox" checked /> Dark
-    </label>
-    <button id="btn-render" class="primary" type="button">Audit &amp; Render</button>
+  <nav id="tabbar" class="tabbar" aria-label="Tabs">
+    <div id="tabs" class="tabs" role="tablist"></div>
+    <button id="btn-newtab" class="tab-new" type="button" title="New tab (Alt+T)" aria-label="New tab">+</button>
+  </nav>
+  <header class="chrome" role="toolbar" aria-label="Browser toolbar">
+    <div class="nav">
+      <button id="btn-back" class="icon-btn" type="button" title="Back (Alt+Left)" aria-label="Back" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" /></svg>
+      </button>
+      <button id="btn-fwd" class="icon-btn" type="button" title="Forward (Alt+Right)" aria-label="Forward" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7" /></svg>
+      </button>
+      <button id="btn-reload" class="icon-btn" type="button" title="Reload (Ctrl+R)" aria-label="Reload">
+        <svg class="ico-reload" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12a7 7 0 1 1-2.05-4.95M19 4v4h-4" /></svg>
+        <svg class="ico-stop" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
+      </button>
+    </div>
+
+    <form id="url-form" class="omnibox" autocomplete="off" role="search">
+      <span id="url-lock" class="lock" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></svg>
+      </span>
+      <input id="url-input" type="text" inputmode="url" spellcheck="false" autocapitalize="off" autocorrect="off"
+             enterkeyhint="go" aria-label="Address" aria-autocomplete="list" aria-controls="omni-drop"
+             aria-expanded="false" placeholder="Search or type a URL (example.com, aml://home)" />
+      <span id="url-spinner" class="spinner" aria-hidden="true"></span>
+      <div id="omni-drop" class="omni-drop" role="listbox" aria-label="Omnibox suggestions" hidden></div>
+    </form>
+
+    <button id="shield-badge" class="shield" type="button" title="AlienOS V12 Shield: 444 Lean 4 Proofs, 731 Security Assertions, ANET-5, BM25 Omnibox, ADML v1 WAL, Lean Split Wasm32">V12 &middot; 444 Proofs</button>
+    <span id="speed-badge" class="speed" title="Last frame time inside Lean Split Wasm32">Lean Wasm32</span>
+
+    <div class="tools">
+      <button id="btn-reader" class="icon-btn toggle" type="button" title="Toggle Reader Mode"
+              aria-label="Toggle Reader Mode" aria-pressed="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6h14M5 10h14M5 14h10M5 18h12" /></svg>
+      </button>
+      <button id="btn-star" class="icon-btn toggle" type="button" title="Bookmark this page (ADML v1 WAL)"
+              aria-label="Bookmark this page" aria-pressed="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l2.7 5.5 6.1.9-4.4 4.3 1 6.1L12 17.4 6.6 20.3l1-6.1-4.4-4.3 6.1-.9z" /></svg>
+      </button>
+      <button id="btn-library" class="icon-btn toggle" type="button" title="Bookmarks &amp; History (ADML v1 WAL)"
+              aria-label="Toggle bookmarks and history" aria-pressed="false" aria-controls="library-drawer">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h11a2 2 0 0 1 2 2v14l-7-3.5L5 20V6a2 2 0 0 1 1-2z" /></svg>
+      </button>
+      <button id="btn-find" class="icon-btn toggle" type="button" title="Find in page (Ctrl+F)"
+              aria-label="Find in page" aria-pressed="false" aria-controls="findbar">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6" /><path d="M15 15l5 5" /></svg>
+      </button>
+      <button id="btn-markup" class="icon-btn toggle" type="button" title="Live markup (HTML / AML)"
+              aria-label="Toggle live markup editor" aria-pressed="false" aria-controls="drawer-markup">
+        <span class="glyph">&lt;/&gt;</span>
+      </button>
+      <button id="btn-devtools" class="icon-btn toggle" type="button" title="Inspector"
+              aria-label="Toggle inspector" aria-pressed="false" aria-controls="drawer-devtools">
+        <span class="glyph">&#9881;</span>
+      </button>
+    </div>
+    <div id="progress" class="progress" aria-hidden="true"><div class="bar"></div></div>
   </header>
 
-  <main class="workspace">
-    <section class="pane editor-pane">
-      <div class="pane-head">
-        <span>Document Source</span>
-        <div class="presets">
-          <button type="button" data-preset="dashboard">AML Dashboard</button>
-          <button type="button" data-preset="ssrf">Attack: IPv6 SSRF</button>
-          <button type="button" data-preset="svgxss">Attack: SVG XSS</button>
-          <button type="button" data-preset="autofetch">Attack: Tier-0 Leak</button>
-          <button type="button" data-preset="legacy">Legacy HTML + Eval</button>
+  <form id="findbar" class="findbar" role="search" aria-label="Find in page" autocomplete="off" hidden>
+    <input id="find-input" type="search" spellcheck="false" autocapitalize="off" autocorrect="off"
+           enterkeyhint="search" aria-label="Find in page" placeholder="Find in page" />
+    <span id="find-count" class="find-count" aria-live="polite">0 / 0</span>
+    <button id="find-prev" class="icon-btn" type="button" title="Previous match (Shift+Enter)" aria-label="Previous match">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 15l6-6 6 6" /></svg>
+    </button>
+    <button id="find-next" class="icon-btn" type="button" title="Next match (Enter)" aria-label="Next match">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
+    </button>
+    <button id="find-close" class="icon-btn" type="button" title="Close (Esc)" aria-label="Close find bar">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
+    </button>
+  </form>
+
+  <main class="stage">
+    <section id="viewport" class="viewport" tabindex="0" aria-label="Page viewport">
+      <div id="scroller" class="scroller">
+        <div id="scroll-spacer" class="scroll-spacer">
+          <canvas id="view" aria-label="Rendered page"></canvas>
         </div>
       </div>
-      <textarea id="source-editor" spellcheck="false"></textarea>
+      <div id="field-pill" class="field-pill" hidden>
+        <input id="field-input" type="text" spellcheck="false" autocapitalize="off" autocorrect="off"
+               enterkeyhint="go" aria-label="Form field" />
+        <textarea id="field-area" spellcheck="false" aria-label="Form text area" hidden></textarea>
+      </div>
+      <div id="audio-pill" class="audio-pill" role="region" aria-label="Pure Alien WAV PCM audio player" hidden>
+        <button id="audio-play" class="audio-btn" type="button" aria-label="Play or pause WAV audio">&#9654;</button>
+        <div class="audio-info">
+          <div class="audio-row">
+            <span id="audio-title" class="audio-title">WAV Audio</span>
+            <span id="audio-time" class="audio-time">0:00</span>
+          </div>
+          <div class="audio-meta">
+            <span class="audio-tag">Pure Alien WAV PCM</span>
+            <span id="audio-spec" class="audio-spec"></span>
+          </div>
+        </div>
+        <button id="audio-close" class="audio-close" type="button" title="Close audio player" aria-label="Close audio player">&times;</button>
+      </div>
+      <div id="sub-pill" class="sub-pill" aria-live="off"></div>
+      <div id="hover-pill" class="hover-pill" aria-live="off"></div>
+      <div id="boot-msg" class="boot-msg">Loading alien_browser_web.wasm (Lean Split Wasm32)&hellip;</div>
     </section>
 
-    <section class="pane viewport-pane">
-      <div class="pane-head">
-        <span>Compositor Viewport (640x360 RGBA from alien_browser.wasm)</span>
-        <span id="render-time">Ready</span>
+    <aside id="library-drawer" class="drawer" aria-label="Bookmarks and History" hidden>
+      <div class="drawer-head">
+        <span>Bookmarks &amp; History</span>
+        <span id="lib-wal-pill" class="pill ok">ADML v1 WAL</span>
       </div>
-      <div class="canvas-wrap">
-        <canvas id="viewport-canvas" width="640" height="360"></canvas>
+      <div class="lib-section">Bookmarks</div>
+      <div id="lib-bookmarks" class="lib-list" role="list"></div>
+      <div class="lib-section">History</div>
+      <div id="lib-history" class="lib-list" role="list"></div>
+      <div class="drawer-foot">CRC32C-checksummed, salt-bound pure-Alien <code>ADML v1 WAL</code> in localStorage (corruption/truncation-checked).</div>
+    </aside>
+
+    <aside id="drawer-markup" class="drawer" aria-label="Live markup" hidden>
+      <div class="drawer-head">
+        <span>Live markup</span>
+        <span id="markup-kind" class="pill">HTML</span>
       </div>
-      <div class="inspector">
-        <div class="inspector-head">
-          <span>Security Inspector &amp; AlienOS Topology</span>
-          <span id="tier-pill" class="pill">Tier -</span>
-        </div>
-        <pre id="inspector-log">Loading alien_browser.wasm...</pre>
+      <textarea id="markup" spellcheck="false" autocapitalize="off" autocorrect="off"
+                aria-label="Page source (HTML+CSS+JS or AML)"></textarea>
+      <div class="drawer-foot">Edits re-render live. Start with <code>(aml</code> for AML, or <code>&lt;</code> for HTML.</div>
+    </aside>
+
+    <aside id="drawer-devtools" class="drawer" aria-label="Inspector" hidden>
+      <div class="drawer-head">
+        <span>Inspector</span>
+        <span id="tier-pill" class="pill">Tier -</span>
       </div>
-    </section>
+      <div id="dt-shield" class="dt-shield"></div>
+      <div id="dt-cards" class="dt-cards"></div>
+      <div class="dt-section">Console</div>
+      <pre id="dt-console" class="dt-pre"></pre>
+      <div class="dt-section">Security &amp; frames</div>
+      <pre id="dt-json" class="dt-pre"></pre>
+    </aside>
   </main>
 
-  <script type="module" src="browser_demo.mjs"></script>
+  <script type="module" src="browser_demo.mjs?v=12.0"></script>
 </body>
 </html>

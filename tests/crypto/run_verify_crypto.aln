@@ -6,22 +6,21 @@
 ;;;   1. Every bench/verify/crypto/*.lean proof/extraction file (all required files) through
 ;;;      `bench/verify/run_verify.aln --verify-acr-file` (static gate, `lean -DwarningAsError=true`, one audited
 ;;;      `#print axioms` per public theorem, 0 sorry), with fresh extractions, negative provenance checks on
-;;;      hand-edited Field25519, ML-DSA, P-256 and ChaCha20/GHASH artifacts, and the five extraction drift checks
-;;;      (`check-{mldsa,p256,crypto,aes-poly,chacha-ghash}-extraction.aln --check`). Fails closed without `lean`.
-;;;   2. `tests/run_pkg_test.aln crypto`: 16 zero-capability module compiles, crypto, codec memory/scale
-;;;      bounds, scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, webauth JWKS, P-256, crypto_safe, Wycheproof/ACVP, the
+;;;      hand-edited Field25519, ML-DSA, P-256, ChaCha20/GHASH and TLS/QUIC artifacts, and extraction drift checks
+;;;      (`check-{mldsa,p256,crypto,aes-poly,chacha-ghash,tls-quic}-extraction.aln --check`). Fails closed without `lean`.
+;;;   2. `tests/run_pkg_test.aln crypto`: 14 zero-capability module compiles, crypto, codec memory/scale
+;;;      bounds, scalar25519, ML-KEM, ML-DSA, HPKE/X-Wing, webauth JWKS, P-256, crypto_safe, Wycheproof/ACVP, the
 ;;;      Wycheproof-derived classical corpus, the ACVP-style PQC KAT suite, the P-256 fast path, SHA-256 and
 ;;;      SHA-512/384 HW parity and linked dudect smoke across -O1, -O2, GC64K and AArch64 (qemu-aarch64).
 ;;;   3. Remaining tests/crypto/*_test.aln suites (`adversarial_cve_suite.aln` across -O1/-O2/GC64K,
 ;;;      `aes_ct_test.aln` across -O1/-O2/GC64K, `csprng_secret_test.aln` with automatic `--qemu` discovery,
 ;;;      `hw_aead_v2_test.aln` through `hw_aead_v2_driver.aln` (hardware dispatch, `ALIEN_NO_HW_AEAD=1`,
 ;;;      -O1/-O2/GC64K and `qemu-aarch64` against live OpenSSL), `pqc_x509_ssh_test.aln` at -O1/-O2 with live
-;;;      OpenSSL / ssh-keygen interop, `scram_test.aln` (RFC 5802 / RFC 7677 SCRAM-SHA-256) at -O1/-O2/GC64K,
-;;;      `crypto_safe_static_test.aln` (compile-time misuse rejection + GCM-SIV CT-taint audit), plus any newly
-;;;      added tests/crypto/*_test.aln).
+;;;      OpenSSL interop, `crypto_safe_static_test.aln` (compile-time misuse rejection + GCM-SIV CT-taint audit),
+;;;      plus any newly added tests/crypto/*_test.aln).
 ;;;   4. The dudect timing harness positive control (DUDECT_SANITY_OK); CT rows are printed, not gated.
-;;;   5. All 7 OpenSSL 3.5+ differential drivers (`diff_openssl_fuzz.py`, `diff_pqc_openssl.py`,
-;;;      `diff_mldsa_openssl.py`, `diff_slhdsa_openssl.py`, `diff_webauth_jwks_openssl.py`, the RFC 8452
+;;;   5. All 7 OpenSSL 3.5+ differential drivers (`diff_aes_gcm_any_iv_openssl.py`, `diff_openssl_fuzz.py`,
+;;;      `diff_pqc_openssl.py`, `diff_mldsa_openssl.py`, `diff_webauth_jwks_openssl.py`, the RFC 8452
 ;;;      AES-256-GCM-SIV oracle `diff_gcm_siv_openssl.py`, and the RFC 9180 HPKE / X-Wing reference oracle
 ;;;      `diff_hpke_xwing.py`) under python3; fails
 ;;;      closed if any required driver is missing, [SKIP] without python3.
@@ -43,6 +42,11 @@
 
 ;; Result of one streamed child run: normalized exit code and its stdout lines in order.
 (struct Run (rc i64) (lines (list str)))
+
+;; Type aliases for parallel Lean 4 proof jobs run via sh/run-parallel.
+(type ProofEnv (list (pair str str)))
+(type ProofJob (tuple str (list str) (? ProofEnv) (? str) i64))
+(type ProofRes (tuple str i64 str str i64))
 
 ;; Required Lean 4 proof and extraction files under bench/verify/crypto/.
 (def- required-lean-files () -> (list str)
@@ -69,18 +73,21 @@
         "bench/verify/crypto/QuicTlsStateProofs.lean"
         "bench/verify/crypto/Scalar25519Extracted.lean"
         "bench/verify/crypto/Scalar25519ExtractedProof.lean"
-        "bench/verify/crypto/TlsAndAsn1Proofs.lean"))
+        "bench/verify/crypto/SlhDsaProofs.lean"
+        "bench/verify/crypto/TlsAndAsn1Proofs.lean"
+        "bench/verify/crypto/TlsQuicKeyScheduleExtracted.lean"
+        "bench/verify/crypto/TlsQuicKeyScheduleExtractedProof.lean"))
 
-;; All 7 required OpenSSL differential drivers under tests/crypto/.
+;; All 8 required OpenSSL differential drivers under tests/crypto/.
 (def- required-fuzzers () -> (list str)
-  (list "diff_gcm_siv_openssl.py" "diff_hpke_xwing.py" "diff_mldsa_openssl.py" "diff_openssl_fuzz.py"
-        "diff_pqc_openssl.py" "diff_slhdsa_openssl.py" "diff_webauth_jwks_openssl.py"))
+  (list "diff_aes_gcm_any_iv_openssl.py" "diff_gcm_siv_openssl.py" "diff_hpke_xwing.py" "diff_mldsa_openssl.py"
+        "diff_openssl_fuzz.py" "diff_pqc_openssl.py" "diff_slhdsa_openssl.py" "diff_webauth_jwks_openssl.py"))
 
 ;; Suites already run by `tests/run_pkg_test.aln crypto` or step 6, excluded from the step 3 sweep.
 (def- covered-suites () -> (list str)
   (list "scalar25519_test.aln" "pqc_mlkem_test.aln" "pqc_mldsa_test.aln" "pqc_slhdsa_hpke_test.aln"
         "webauth_jwks_test.aln" "wycheproof_acvp_test.aln" "wycheproof_corpus_test.aln" "acvp_pqc_kat_test.aln"
-        "sha256_hw_parity_test.aln" "sha512_hw_parity_test.aln" "pqc_simd_parity_test.aln" "ct_taint_test.aln"
+        "sha256_hw_parity_test.aln" "sha512_hw_parity_test.aln" "blake2b_test.aln" "sha1_test.aln" "hmac_sha256_keyed_test.aln" "modexp_ct_test.aln" "secret_slot_residue_test.aln" "pqc_simd_parity_test.aln" "ct_taint_test.aln"
         "ct_leaf_audit_test.aln" "p256_fast_test.aln" "crypto_safe_test.aln"))
 
 ;; Adds a skip line to the gate unless already recorded.
@@ -148,17 +155,17 @@
 (def- step-into ((label str) (argv (list str)) (marker str) (g Gate)) -> Gate (!io !exec)
   (step g label argv marker))
 
-;; Theorem count N from a gate line "[OK] F.lean: N public theorem(s), ...", or 0.
+;; Theorem count N from a gate line "[OK] F.lean: N public theorem(s), ...", or -1 when missing.
 (def- ok-theorems ((lines (list str))) -> i64
   (cond
-    ((null lines) 0)
+    ((null lines) -1)
     ((and (s/starts-with (car lines) "[OK] ") (s/contains (car lines) " public theorem"))
      (let* ((ln (car lines))
             (c (s/index-of ln ": "))
             (rest (if (fx< c 0) "" (sub ln (fx+ c 2) (len ln))))
             (sp (s/index-of rest " "))
             (v (if (fx< sp 0) nil (s/parse-uint (sub rest 0 sp)))))
-       (if (null v) 0 v)))
+       (if (null v) -1 v)))
     (t (ok-theorems (cdr lines)))))
 
 ;; Returns the first item of req not present in present, or nil when all required items exist.
@@ -168,20 +175,51 @@
     ((not (member (car req) present)) (car req))
     (t (missing-from (cdr req) present))))
 
-;; Step 1 body: runs the proof gate on each file, accumulating file and theorem counts.
-(def- prove-files ((g Gate) (runner str) (files (list str))) -> Gate (!io !exec)
+;; Worker concurrency for parallel Lean 4 proof verification (VERIFY_JOBS env var in 1..32, default 8).
+(def- proof-jobs () -> i64 (!fs-ro !exec)
+  (let* ((raw (sh/getenv "VERIFY_JOBS"))
+         (n (if (or (null raw) (fx= (len raw) 0)) 8 (s/parse-pos-int raw))))
+    (cond
+      ((or (null n) (fx< n 1)) 8)
+      ((fx> n 32) 32)
+      (t n))))
+
+;; Build one sh/run-parallel job spec for each Lean proof file in order.
+(def- make-proof-jobs ((runner str) (files (list str)) (acc (list ProofJob))) -> (list ProofJob)
   (if (null files)
-    g
+    (reverse acc)
     (let* ((f (car files))
-           (_ (print (cat "[verify-crypto] proof gate " f)))
-           (r (stream (list runner "bench/verify/run_verify.aln" "--verify-acr-file" f)))
-           (n (ok-theorems (run-lines r)))
-           (ok (and (fx= (run-rc r) 0) (fx> n 0)))
-           (g2 (make-gate (gate-pass g) (gate-fail g) (gate-skips g) (fx+ (gate-files g) 1) (fx+ (gate-thms g) n))))
-      (prove-files
-        (verdict g2 ok (if ok (cat f ": " (str n) " theorems, 0 sorry, all axioms audited")
-                              (cat f ": rejected by the proof gate (exit " (str (run-rc r)) ")")))
-        runner (cdr files)))))
+           (argv (list runner "bench/verify/run_verify.aln" "--verify-acr-file" f)))
+      (make-proof-jobs runner (cdr files) (cons (vec f argv nil nil 600) acc)))))
+
+;; Record parallel Lean proof results in deterministic file order, printing any failure tail.
+(def- tally-proof-results ((g Gate) (results (list ProofRes))) -> Gate !io
+  (if (null results)
+    g
+    (let* ((res (car results))
+           (f (at res 0))
+           (rc (at res 1))
+           (out (cat (at res 2) "\n" (at res 3)))
+           (lines (s/split-lines out))
+           (n (ok-theorems lines))
+           (bridge-p (s/ends-with f "Extracted.lean"))
+           (ok (and (fx= rc 0) (if bridge-p (fx>= n 0) (fx> n 0))))
+           (thms (if (fx> n 0) n 0))
+           (_ (if ok nil (print out)))
+           (g2 (make-gate (gate-pass g) (gate-fail g) (gate-skips g) (fx+ (gate-files g) 1) (fx+ (gate-thms g) thms))))
+      (tally-proof-results
+        (verdict g2 ok (if ok (if (and bridge-p (fx= thms 0))
+                                (cat f ": fresh extraction bridge verified (0 sorry, 0 warnings)")
+                                (cat f ": " (str thms) " theorems, 0 sorry, all axioms audited"))
+                              (cat f ": rejected by the proof gate (exit " (str rc) ")")))
+        (cdr results)))))
+
+;; Step 1 body: runs the proof gate across all crypto Lean files in parallel, accumulating file and theorem counts.
+(def- prove-files ((g Gate) (runner str) (files (list str))) -> Gate (!io !fs-ro !exec !actors !try)
+  (let* ((jobs (proof-jobs))
+         (_ (print (cat "[verify-crypto] proof gate (" (str (len files)) " files, jobs=" (str jobs) ")")))
+         (results (sh/run-parallel jobs (make-proof-jobs runner files nil))))
+    (tally-proof-results g results)))
 
 ;; Negative provenance check: mutate one literal in a scratch copy and require the drift diagnostic.
 (def- step-provenance-neg ((g Gate) (runner str) (name str) (literal str) (replacement str)) -> Gate (!io !fs !exec !try)
@@ -215,20 +253,23 @@
     nil
     (s/sort-strings (pick (sys-readdir dir) suffix needle ""))))
 
-;; Step 1: Lean 4 proof gate over all bench/verify/crypto/*.lean plus the extraction provenance checks.
-(def- step-proofs ((g Gate) (runner str)) -> Gate (!io !fs !exec !try)
+;; Step 1: Lean 4 proof gate over AlienPrelude.lean + all bench/verify/crypto/*.lean plus extraction provenance checks.
+(def- step-proofs ((g Gate) (runner str)) -> Gate (!io !fs !exec !actors !try)
   (let* ((files (pick (dir-files "bench/verify/crypto" ".lean" "") ".lean" "" "bench/verify/crypto/"))
          (miss (missing-from (required-lean-files) files)))
     (cond
       ((null (sh/find-lean)) (verdict g nil "Lean 4 crypto proofs: lean not found (this gate requires lean)"))
+      ((not (sh/file-p "bench/verify/AlienPrelude.lean"))
+       (verdict g nil "Lean 4 crypto proofs: required file missing: bench/verify/AlienPrelude.lean"))
       ((not (null miss)) (verdict g nil (cat "Lean 4 crypto proofs: required file missing: " miss)))
       (t
-       (let* ((g1 (prove-files g runner files))
+       (let* ((g1 (prove-files g runner (cons "bench/verify/AlienPrelude.lean" files)))
               (g2 (step-provenance-neg g1 runner "Field25519Extracted.lean" "2251799813685247" "2251799813685246"))
               (g3 (step-provenance-neg g2 runner "MlDsaNttExtracted.lean" "8380417" "8380416"))
               (g4 (step-provenance-neg g3 runner "P256Extracted.lean" "2756213597218129" "2756213597218128"))
-              (g5 (step-provenance-neg g4 runner "ChaChaGhashExtracted.lean" "1227133513" "1227133512")))
-         (->> g5
+              (g5 (step-provenance-neg g4 runner "ChaChaGhashExtracted.lean" "1227133513" "1227133512"))
+              (g6 (step-provenance-neg g5 runner "TlsQuicKeyScheduleExtracted.lean" "68719476704" "68719476705")))
+         (->> g6
            (step-into "ML-DSA extraction provenance (check-mldsa-extraction.aln --check)"
              (list runner "bench/verify/crypto/check-mldsa-extraction.aln" "--check")
              "[PASS] MlDsaNttExtracted is byte-identical to a fresh alien-lean extraction")
@@ -243,7 +284,10 @@
              "[PASS] AES and Poly1305 extracted Lean definitions are current")
            (step-into "ChaCha20/GHASH extraction provenance (check-chacha-ghash-extraction.aln --check)"
              (list runner "bench/verify/crypto/check-chacha-ghash-extraction.aln" "--check")
-             "[PASS] ChaCha20 and GHASH extracted Lean definitions are current")))))))
+             "[PASS] ChaCha20 and GHASH extracted Lean definitions are current")
+           (step-into "TLS/QUIC extraction provenance (check-tls-quic-extraction.aln --check)"
+             (list runner "bench/verify/crypto/check-tls-quic-extraction.aln" "--check")
+             "[PASS] TlsQuicKeyScheduleExtracted matches a fresh alien-lean extraction")))))))
 
 ;; Step 3 body for one extra suite: enforce its success marker or run the generic test modes.
 (def- extra-suite ((g Gate) (runner str) (alien str) (name str)) -> Gate (!io !fs-ro !exec !try)
@@ -281,6 +325,12 @@
          (step g (cat f " (alien-run)") argv "PASS csprng_secret_test")))
       ((equal name "wasm32_crypto_test.aln")
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "WASM32_CRYPTO_OK"))
+      ((equal name "a64_simd_crypto_test.aln")
+       (step g "AArch64 SIMD crypto parity and dispatch" (list runner "--lib-dir" "lib" f) "A64_SIMD_CRYPTO PASS"))
+      ((equal name "slhdsa_test.aln")
+       (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "ALL_SLHDSA_TESTS_PASSED"))
+      ((equal name "slhdsa_ct_taint_test.aln")
+       (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "SLHDSA_CT_TAINT_PASSED"))
       ((s/starts-with (sh/read-file-or f "") "#!")
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) ""))
       (t
@@ -310,10 +360,11 @@
     ((equal name "diff_openssl_fuzz.py") "ALL_DIFF_FUZZ_PASSED")
     ((equal name "diff_pqc_openssl.py") "PQC_DIFF_OK")
     ((equal name "diff_mldsa_openssl.py") "ML-DSA-87: 63 OpenSSL")
-    ((equal name "diff_slhdsa_openssl.py") "Summary: 50/50 passed, 0 failed")
     ((equal name "diff_webauth_jwks_openssl.py") "ALL_WEBAUTH_JWKS_OPENSSL_DIFF_OK")
     ((equal name "diff_hpke_xwing.py") "ALL_HPKE_XWING_DIFF_OK")
+    ((equal name "diff_aes_gcm_any_iv_openssl.py") "ALL_AES_GCM_ANY_IV_OPENSSL_DIFF_OK")
     ((equal name "diff_gcm_siv_openssl.py") "ALL_GCM_SIV_OPENSSL_DIFF_OK")
+    ((equal name "diff_slhdsa_openssl.py") "ALL_SLHDSA_OPENSSL_DIFF_OK")
     (t "")))
 
 ;; Python interpreter for the OpenSSL oracles: $PYTHON3 when set, else /usr/bin/python3, else nil.
@@ -361,12 +412,15 @@
        (verdict g nil "CT-taint check: tests/crypto/ct_taint_test.aln is missing"))
       ((not (sh/file-p "tests/crypto/ct_leaf_audit_test.aln"))
        (verdict g nil "CT leaf audit: tests/crypto/ct_leaf_audit_test.aln is missing"))
-      (t (step (step g "CT-taint suite tests/crypto/ct_taint_test.aln"
-                 (list alien "--strict-types" "--lib-dir" "lib" "-O2" "--file" "tests/crypto/ct_taint_test.aln" "--run" "main")
-                 "CT_TAINT_TESTS_PASSED")
-           "Machine-code CT leaf audit tests/crypto/ct_leaf_audit_test.aln"
-           (list alien "--strict-types" "-O2" "--file" "tests/crypto/ct_leaf_audit_test.aln" "--run" "main")
-           "CT_LEAF_AUDIT_PASSED")))))
+      (t (->> g
+           (step-into "IR verifier self-test (including machine-code CT decoder unit tests)"
+             (list irv "--selftest") "IR-VERIFY PASS")
+           (step-into "CT-taint suite tests/crypto/ct_taint_test.aln"
+             (list alien "--strict-types" "--lib-dir" "lib" "-O2" "--file" "tests/crypto/ct_taint_test.aln" "--run" "main")
+             "CT_TAINT_TESTS_PASSED")
+           (step-into "Machine-code CT leaf audit tests/crypto/ct_leaf_audit_test.aln"
+             (list alien "--strict-types" "-O2" "--file" "tests/crypto/ct_leaf_audit_test.aln" "--run" "main")
+             "CT_LEAF_AUDIT_PASSED"))))))
 
 ;; Post-quantum ACR TLS / QUIC fixtures run by step 7 (each prints "PASS <name>").
 (def- acr-pq-fixtures () -> (list str)
@@ -418,7 +472,7 @@
       (t (print "VERIFY_CRYPTO_OK") 0))))
 
 ;; Entry point: runs step 1 (--lean-only) or all eight steps from the repo root and returns the gate exit code.
-(def xa-cli-main () (!io !fs !exec !try)
+(def xa-cli-main () (!io !fs !exec !actors !try)
   (let* ((args (cdr (sys-argv)))
          (env-strict (sh/getenv "VERIFY_CRYPTO_STRICT"))
          (strict (if (or (member "--strict" args) (equal env-strict "1")) t nil))

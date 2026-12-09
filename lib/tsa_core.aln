@@ -58,10 +58,21 @@
     (if (and (fixnump n) (fx>= n 0) (fx<= n 33554432))
       (tabulate-loop f 0 n (f64-vec-make n 0.0)) (f64-vec-make 0 0.0)))
 
+  ;; Handles nonfinite and non-positive 1+x edge cases for tsa-log1p off the hot path.
+  (def- log1p-edge ((x f64) (u f64)) -> f64
+    (cond
+      ((not (f64= (f64- u u) 0.0)) (if (f64> x 0.0) x (f64/ 0.0 0.0)))
+      ((f64= u 0.0) (f64/ -1.0 0.0))
+      (t (f64/ 0.0 0.0))))
+
   ;; Stabilize log(1+x) near zero by restoring the discarded low bits of 1+x.
   (def tsa-log1p ((x f64)) -> f64
     (let ((u (f64+ 1.0 x)))
-      (if (f64= u 1.0) x (f64* (c/ctrl-fast-log u) (f64/ x (f64- u 1.0))))))
+      (cond
+        ((f64= u 1.0) x)
+        ((and (f64> u 0.0) (f64= (f64- u u) 0.0))
+         (f64* (c/ctrl-fast-log u) (f64/ x (f64- u 1.0))))
+        (t (log1p-edge x u)))))
 
   ;; Compute a column scale from the triangular factor, not from squared normal equations.
   (def- col-scale ((a f64-vec) (k i64) (j i64) (i i64) (v f64)) -> f64
@@ -109,35 +120,35 @@
       (let ((term (f64* (f64-vec-ref a (fx+ (fx* i k) l)) (f64-vec-ref out (fx+ (fx* l m0) j)))))
         (upper-dot a b out k m0 i j (fx+ l 1) (f64+ s term)))))
 
-  ;; Four sequential dot products of a strided a-lane run with four adjacent b-columns, each summed in index order from
-  ;; 0.0 exactly as c/mat-t-mul sums one; the sums land in out[o..o+3].
-  (def- dot4 ((out !f64-vec) (a &f64-vec) (b f64-vec) (pa i64) (pb i64) (sa i64) (sb i64) (end i64) (o i64)
+  ;; Four sequential dot products of a strided a-lane run with four adjacent b-columns via #505-BCE induction i in [0, n).
+  (def- dot4 ((out !f64-vec) (a &f64-vec) (b f64-vec) (pa0 i64) (pb0 i64) (sa i64) (sb i64) (i i64) (n i64) (o i64)
               (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec
-    (if (fx>= pa end)
+    (if (fx>= i n)
       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out o s0) (fx+ o 1) s1) (fx+ o 2) s2) (fx+ o 3) s3)
-      (let* ((x (f64-vec-ref a pa)) (p0 (f64* x (f64-vec-ref b pb))) (p1 (f64* x (f64-vec-ref b (fx+ pb 1))))
+      (let* ((x (f64-vec-ref a (fx+ pa0 (fx* i sa)))) (pb (fx+ pb0 (fx* i sb)))
+             (p0 (f64* x (f64-vec-ref b pb))) (p1 (f64* x (f64-vec-ref b (fx+ pb 1))))
              (p2 (f64* x (f64-vec-ref b (fx+ pb 2)))) (p3 (f64* x (f64-vec-ref b (fx+ pb 3)))))
-        (dot4 out a b (fx+ pa sa) (fx+ pb sb) sa sb end o (f64+ s0 p0) (f64+ s1 p1) (f64+ s2 p2) (f64+ s3 p3)))))
+        (dot4 out a b pa0 pb0 sa sb (fx+ i 1) n o (f64+ s0 p0) (f64+ s1 p1) (f64+ s2 p2) (f64+ s3 p3)))))
 
-  ;; Six sequential dot products of a strided a-lane run with six adjacent b-columns, each summed in index order from
-  ;; 0.0 like dot4; the sums land in out[o..o+5].
-  (def- dot6 ((out !f64-vec) (a &f64-vec) (b f64-vec) (pa i64) (pb i64) (sa i64) (sb i64) (end i64) (o i64)
+  ;; Six sequential dot products of a strided a-lane run with six adjacent b-columns via #505-BCE induction i in [0, n).
+  (def- dot6 ((out !f64-vec) (a &f64-vec) (b f64-vec) (pa0 i64) (pb0 i64) (sa i64) (sb i64) (i i64) (n i64) (o i64)
               (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64)) -> !f64-vec
-    (if (fx>= pa end)
+    (if (fx>= i n)
       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out o s0) (fx+ o 1) s1) (fx+ o 2) s2)
                                   (fx+ o 3) s3) (fx+ o 4) s4) (fx+ o 5) s5)
-      (let* ((x (f64-vec-ref a pa)) (p0 (f64* x (f64-vec-ref b pb))) (p1 (f64* x (f64-vec-ref b (fx+ pb 1))))
+      (let* ((x (f64-vec-ref a (fx+ pa0 (fx* i sa)))) (pb (fx+ pb0 (fx* i sb)))
+             (p0 (f64* x (f64-vec-ref b pb))) (p1 (f64* x (f64-vec-ref b (fx+ pb 1))))
              (p2 (f64* x (f64-vec-ref b (fx+ pb 2)))) (p3 (f64* x (f64-vec-ref b (fx+ pb 3))))
              (p4 (f64* x (f64-vec-ref b (fx+ pb 4)))) (p5 (f64* x (f64-vec-ref b (fx+ pb 5)))))
-        (dot6 out a b (fx+ pa sa) (fx+ pb sb) sa sb end o (f64+ s0 p0) (f64+ s1 p1) (f64+ s2 p2) (f64+ s3 p3) (f64+ s4 p4)
+        (dot6 out a b pa0 pb0 sa sb (fx+ i 1) n o (f64+ s0 p0) (f64+ s1 p1) (f64+ s2 p2) (f64+ s3 p3) (f64+ s4 p4)
           (f64+ s5 p5)))))
 
-  ;; One column of dot4, for the columns left over after blocks of six or four.
-  (def- dot1 ((out !f64-vec) (a &f64-vec) (b f64-vec) (pa i64) (pb i64) (sa i64) (sb i64) (end i64) (o i64) (s0 f64))
+  ;; One column of dot4 via #505-BCE induction i in [0, n), for columns left over after blocks of six or four.
+  (def- dot1 ((out !f64-vec) (a &f64-vec) (b f64-vec) (pa0 i64) (pb0 i64) (sa i64) (sb i64) (i i64) (n i64) (o i64) (s0 f64))
     -> !f64-vec
-    (if (fx>= pa end) (f64-vec-set out o s0)
-      (let ((p0 (f64* (f64-vec-ref a pa) (f64-vec-ref b pb))))
-        (dot1 out a b (fx+ pa sa) (fx+ pb sb) sa sb end o (f64+ s0 p0)))))
+    (if (fx>= i n) (f64-vec-set out o s0)
+      (let ((p0 (f64* (f64-vec-ref a (fx+ pa0 (fx* i sa))) (f64-vec-ref b (fx+ pb0 (fx* i sb))))))
+        (dot1 out a b pa0 pb0 sa sb (fx+ i 1) n o (f64+ s0 p0)))))
 
   ;; Fills out[r][c] = sum_t a[t][r] * b[t][c] for a (n x k) and b (n x m0) row by row, six or four columns at a time, with
   ;; the exact sums of c/mat-t-mul but no transposed copies.
@@ -145,27 +156,26 @@
     (cond ((fx>= r k) out)
           ((fx>= c m0) (qt-rows out a b n k m0 (fx+ r 1) 0))
           ((fx<= (fx+ c 6) m0)
-           (qt-rows (dot6 out a b r c k m0 (fx+ r (fx* n k)) (fx+ (fx* r m0) c) 0.0 0.0 0.0 0.0 0.0 0.0) a b n k m0 r (fx+ c 6)))
+           (qt-rows (dot6 out a b r c k m0 0 n (fx+ (fx* r m0) c) 0.0 0.0 0.0 0.0 0.0 0.0) a b n k m0 r (fx+ c 6)))
           ((fx<= (fx+ c 4) m0)
-           (qt-rows (dot4 out a b r c k m0 (fx+ r (fx* n k)) (fx+ (fx* r m0) c) 0.0 0.0 0.0 0.0) a b n k m0 r (fx+ c 4)))
-          (t (qt-rows (dot1 out a b r c k m0 (fx+ r (fx* n k)) (fx+ (fx* r m0) c) 0.0) a b n k m0 r (fx+ c 1)))))
+           (qt-rows (dot4 out a b r c k m0 0 n (fx+ (fx* r m0) c) 0.0 0.0 0.0 0.0) a b n k m0 r (fx+ c 4)))
+          (t (qt-rows (dot1 out a b r c k m0 0 n (fx+ (fx* r m0) c) 0.0) a b n k m0 r (fx+ c 1)))))
 
   ;; Row j of Q'Y from column q of Q: out[j][c] = sum_t q[t] * y[t][c], with the sums and products of c/mat-t-mul.
   (def- qt-row ((out !f64-vec) (q &f64-vec) (y f64-vec) (n i64) (m0 i64) (j i64) (c i64)) -> !f64-vec
     (let ((o (fx+ (fx* j m0) c)))
       (cond ((fx>= c m0) out)
-            ((fx<= (fx+ c 6) m0) (qt-row (dot6 out q y 0 c 1 m0 n o 0.0 0.0 0.0 0.0 0.0 0.0) q y n m0 j (fx+ c 6)))
-            ((fx<= (fx+ c 4) m0) (qt-row (dot4 out q y 0 c 1 m0 n o 0.0 0.0 0.0 0.0) q y n m0 j (fx+ c 4)))
-            (t (qt-row (dot1 out q y 0 c 1 m0 n o 0.0) q y n m0 j (fx+ c 1))))))
+            ((fx<= (fx+ c 6) m0) (qt-row (dot6 out q y 0 c 1 m0 0 n o 0.0 0.0 0.0 0.0 0.0 0.0) q y n m0 j (fx+ c 6)))
+            ((fx<= (fx+ c 4) m0) (qt-row (dot4 out q y 0 c 1 m0 0 n o 0.0 0.0 0.0 0.0) q y n m0 j (fx+ c 4)))
+            (t (qt-row (dot1 out q y 0 c 1 m0 0 n o 0.0) q y n m0 j (fx+ c 1))))))
 
-  ;; Column j of the row-major n x k panel x, copied from lane p on.
-  (def- column ((x f64-vec) (out !f64-vec) (i i64) (p i64) (n i64) (k i64)) -> !f64-vec
-    (if (fx>= i n) out (column x (f64-vec-set out i (f64-vec-ref x p)) (fx+ i 1) (fx+ p k) n k)))
-
-  ;; Largest magnitude of v[i..n), the column peak d/qr tests before choosing its unscaled path.
-  (def- col-peak ((v &f64-vec) (i i64) (n i64) (best f64)) -> f64
-    (if (fx>= i n) best
-      (let* ((x (f64-vec-ref v i)) (a (if (f64< x 0.0) (f64- 0.0 x) x))) (col-peak v (fx+ i 1) n (if (f64> a best) a best)))))
+  ;; Copies column j of row-major n x k panel x into out[0..n-1] while tracking its max magnitude, then enters qr-col.
+  (def- column-peak! ((x f64-vec) (y f64-vec) (vs (vec f64-vec)) (taus f64-vec) (upper !f64-vec) (out !f64-vec)
+                      (i i64) (j i64) (n i64) (k i64) (m0 i64) (best f64)) -> (r/Option (pair f64-vec f64-vec))
+    (if (fx>= i n) (qr-col x y vs taus upper out best j n k m0)
+      (let* ((v (f64-vec-ref x (fx+ j (fx* i k))))
+             (a (if (f64< v 0.0) (f64- 0.0 v) v)))
+        (column-peak! x y vs taus upper (f64-vec-set out i v) (fx+ i 1) j n k m0 (if (f64> a best) a best)))))
 
   ;; Applies reflectors i..limit-1 to col by AVX dot and axpy, skipping zero coefficients as d/qr's band does.
   (def- reflect-up ((col !f64-vec) (vs (vec f64-vec)) (taus f64-vec) (i i64) (limit i64)) -> !f64-vec
@@ -214,6 +224,20 @@
         (if (not (finite-lanes? q)) (r/None)
           (let (((out !f64-vec) (qt-row out q y n m0 j 0))) (qty-rows out (clear-lanes q 0 n) vs taus y (fx+ j 1) n k m0))))))
 
+  ;; Processes one copied column col0 of peak magnitude peak in the unscaled Householder QR sweep.
+  (def- qr-col ((x f64-vec) (y f64-vec) (vs (vec f64-vec)) (taus f64-vec) (upper !f64-vec) (col0 !f64-vec)
+                (peak f64) (j i64) (n i64) (k i64) (m0 i64)) -> (r/Option (pair f64-vec f64-vec))
+    (if (not (or (f64= peak 0.0) (and (not (f64< peak 1.0e-60)) (not (f64> peak 1.0e+60))))) (r/None)
+      (let* (((col !f64-vec) (reflect-up col0 vs taus 0 j)) ((upper !f64-vec) (r-column upper col 0 j k))
+             ((vj0 !f64-vec) (clear-lanes col 0 j)) (ss (f64-vec-dot vj0 vj0)))
+        (if (not (and (f64< ss 1.0e+200) (f64> ss 1.0e-200))) (r/None)
+          (let* ((norm (f64sqrt ss)) (x0 (f64-vec-ref vj0 j)) (rjj (if (f64< x0 0.0) norm (f64- 0.0 norm)))
+                 (vj1 (f64-vec-set vj0 j (f64- x0 rjj))) (vss (f64-vec-dot vj1 vj1))
+                 (tau (if (f64> vss 0.0) (f64/ -2.0 vss) 0.0)))
+            (if (not (f64= (f64- rjj rjj) 0.0)) (r/None)
+              (qr-sweep x y (vec-set vs j vj1) (f64-vec-set taus j tau) (f64-vec-set upper (fx+ (fx* j k) j) rjj)
+                (fx+ j 1) n k m0)))))))
+
   ;; Unscaled left-looking Householder QR of the finite row-major n x k panel x from column j on, with the exact
   ;; operations of d/qr's unscaled path for k <= 64 (one reflector band, full-length vectors), so every rounding is
   ;; the same; R lands in upper and the result is (Q'Y, R). None whenever d/qr would scale (a column peak outside
@@ -223,17 +247,7 @@
     (if (fx>= j k)
       (match (qty-rows (f64-vec-make (fx* k m0) 0.0) (f64-vec-make n 0.0) vs taus y 0 n k m0)
         ((r/Some rhs) (r/Some (cons rhs upper))) (_ (r/None)))
-      (let* (((col0 !f64-vec) (column x (f64-vec-make n 0.0) 0 j n k)) (peak (col-peak col0 0 n 0.0)))
-        (if (not (or (f64= peak 0.0) (and (not (f64< peak 1.0e-60)) (not (f64> peak 1.0e+60))))) (r/None)
-          (let* (((col !f64-vec) (reflect-up col0 vs taus 0 j)) ((upper !f64-vec) (r-column upper col 0 j k))
-                 ((vj0 !f64-vec) (clear-lanes col 0 j)) (ss (f64-vec-dot vj0 vj0)))
-            (if (not (and (f64< ss 1.0e+200) (f64> ss 1.0e-200))) (r/None)
-              (let* ((norm (f64sqrt ss)) (x0 (f64-vec-ref vj0 j)) (rjj (if (f64< x0 0.0) norm (f64- 0.0 norm)))
-                     (vj1 (f64-vec-set vj0 j (f64- x0 rjj))) (vss (f64-vec-dot vj1 vj1))
-                     (tau (if (f64> vss 0.0) (f64/ -2.0 vss) 0.0)))
-                (if (not (f64= (f64- rjj rjj) 0.0)) (r/None)
-                  (qr-sweep x y (vec-set vs j vj1) (f64-vec-set taus j tau) (f64-vec-set upper (fx+ (fx* j k) j) rjj)
-                    (fx+ j 1) n k m0)))))))))
+      (column-peak! x y vs taus upper (f64-vec-make n 0.0) 0 j n k m0 0.0)))
 
   ;; Q'Y and R of the panel from d/qr.
   (def- qr-project-general ((x f64-vec) (y f64-vec) (n i64) (k i64) (m0 i64)) -> (r/Result (pair f64-vec f64-vec) str)
@@ -280,5 +294,4 @@
     (if (and (fixnump n) (fx> n 0) (fx<= n 64) (fx= (fx* n n) (len a)) (c/ctrl-vec-finite? a))
       (match (c/chol-factor a n)
         ((r/Err _) (chol-equilibrate a n)) ((r/Ok ch) (r/Ok ch)))
-      (r/Err "tsa: invalid covariance shape or lanes")))
-)
+      (r/Err "tsa: invalid covariance shape or lanes"))))

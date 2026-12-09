@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 49 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 57 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1016,5 +1016,150 @@ pub fn xal_t21a_emit_nt_aval(srec: Val, smap: Val, dmap: Val) -> String {
     let a_def = concat("@[simp] def ", a_lname, " (v : AVal) : AVal := ", acc_body, "\n");
     let u_def = concat("@[simp] def ", u_lname, " ", v_param, " (nv : AVal) : AVal := ", u_body, "\n");
     concat(mk_def, p_def, a_def, u_def, "\n")
+}
+
+/// True when `k` is the kind of a non-generic newtype `(struct N nil)` declared in `smap`.
+// local
+fn xal_t21a_nt_mono_kind_p(k: Val, smap: Val) -> bool {
+    if al_truthy(&(xal_t21a_nt_kind_p(k, smap))) {
+        (pairp(tail(tail(k))) && (nth(2, k)).is_none())
+    } else {
+        None
+    }
+}
+
+/// Peels a newtype chain (`A` over `UserId` over `i64`) down to its erased base: `(cons base-kind field-read-text)`,
+/// reading one field per link (`((x).val).val`); nil for a non-newtype kind or a chain deeper than `depth`.
+// local
+fn xal_t21a_nt_peel(k: Val, s: Val, smap: Val, dmap: Val, depth: i64) -> Val {
+    if (depth <= 0) {
+        None
+    } else if (!(al_truthy(&(xal_t21a_nt_mono_kind_p(k, smap))))) {
+        None
+    } else {
+        let sr = smap.get(head(tail(k)));
+        let fk = (if pairp(al_at(sr, 2)) { xal_type_kind(head(al_at(sr, 2)), smap, dmap) } else { None });
+        let s1 = concat("(", s, ").", xal_lean_ident(head(al_at(sr, 1))));
+        if fk.is_none() {
+            None
+        } else if al_truthy(&(xal_t21a_nt_mono_kind_p(fk, smap))) {
+            xal_t21a_nt_peel(fk, s1, smap, dmap, al_wrap((depth - 1)))
+        } else {
+            cons(fk, s1)
+        }
+    }
+}
+
+/// Erased base kind of the non-generic newtype kind `k` (`'int` for `UserId` over `i64`, also through a chain), or nil.
+pub fn xal_t21a_nt_base_kind(k: Val, smap: Val, dmap: Val) -> Val {
+    let r = xal_t21a_nt_peel(k, "x", smap, dmap, 16);
+    if r.is_none() {
+        None
+    } else {
+        head(r)
+    }
+}
+
+/// True when `op` compares two values of the one newtype kind `k` faithfully: comparing the peeled erased bases is
+/// equality of the values, which `=` models for an `i64` base and `equal` for an `i64` or `str` base (a `bool` base
+/// is excluded: an erased `bool` accepts any truthy value, which Lean `Bool` cannot represent).
+pub fn xal_t21a_nt_cmp_kind_p(op: Val, k: Val, tenv: Val) -> bool {
+    let bk = xal_t21a_nt_base_kind(k, xal_tenv_smap(tenv), xal_tenv_dmap(tenv));
+    if bk.is_none() {
+        None
+    } else if al_eq(op, sym("=")) {
+        al_eq(bk, sym("int"))
+    } else if al_eq(op, sym("equal")) {
+        (al_eq(bk, sym("int")) || al_eq(bk, sym("str")))
+    } else {
+        None
+    }
+}
+
+/// True when the inner kind of a typed `(? N)` is an unrefined non-generic newtype over a symbol-named `i64`, `str`
+/// or `sym` base, so `Option N` models it exactly (a refined base keeps failing closed).
+pub fn xal_t21a_nt_opt_inner_p(ik: Val, smap: Val) -> bool {
+    if al_truthy(&(xal_t21a_nt_kind_p(ik, smap))) {
+        if pairp(tail(tail(ik))) {
+            if (nth(2, ik)).is_none() {
+                {
+                    let info = al_at(smap.get(head(tail(ik))), 7);
+                    if pairp(info) {
+                        if symbolp(head(info)) {
+                            if (!head(info).is_none()) {
+                                {
+                                    let sk = xal_scalar_kind(head(info));
+                                    (al_eq(sk, sym("int")) || (al_eq(sk, sym("str")) || al_eq(sk, sym("sym"))))
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Newtype name symbol whose `<n>-p` predicate is `hd`, or nil.
+pub fn xal_t21a_pred_nt(hd: Val, smap: Val) -> Val {
+    let s = (if (symbolp(hd) && (!hd.is_none())) { hd.to_string() } else { "" });
+    let n = s.len();
+    if ((n < 3) ||
+        smap.is_none() ||
+        (!((&s[al_wrap((n - 2))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "-p"))) {
+        None
+    } else {
+        let nm = string_to_symbol((&s[0..al_wrap((n - 2))] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+        if (smap.contains_key(nm) &&
+            al_truthy(&(xal_t21a_nt_srec_p(smap.get(nm)))) &&
+            (xal_struct_op_sym_pred(nm).to_string() == s)) {
+            nm
+        } else {
+            None
+        }
+    }
+}
+
+/// Typed `(<n>-p e)` with `e` statically of newtype kind `N` (never `(? N)` or a union): the erased representation
+/// test always holds for a guarded `N`, so the result is `true`, applied to the translated operand so Lean still
+/// elaborates every obligation inside `e` (a callee's `requires`); any other operand fails closed (nil).
+pub fn xal_t21a_typed_pred(nm: Val, args: Val, vt: Val, tsigs: Val, tenv: Val) -> Val {
+    if (!(pairp(args) && tail(args).is_none())) {
+        None
+    } else {
+        let r = xal_typed_expr(head(args), vt, tsigs, tenv, None, None);
+        if ((!r.is_none()) &&
+            al_truthy(&(xal_t21a_nt_kind_p(head(r), xal_tenv_smap(tenv)))) &&
+            pairp(tail(tail(head(r)))) &&
+            (nth(2, head(r))).is_none() &&
+            (head(tail(head(r))).to_string() == nm.to_string())) {
+            cons(sym("bool"), concat("((fun (_ : ", xal_kind_lean_type(head(r)), ") => true) ", tail(r), ")"))
+        } else {
+            None
+        }
+    }
+}
+
+/// Operand text of a comparison: a newtype-kind operand is read down to its erased base through every chain link
+/// (`((a).val).val`), so Lean compares base values that `omega` and `simp` see directly; other kinds are unchanged.
+pub fn xal_t21a_nt_cmp_term(k: Val, s: Val, tenv: Val) -> String {
+    let r = xal_t21a_nt_peel(k, s, xal_tenv_smap(tenv), xal_tenv_dmap(tenv), 16);
+    if r.is_none() {
+        s
+    } else {
+        tail(r)
+    }
 }
 

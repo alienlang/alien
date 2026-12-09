@@ -893,7 +893,7 @@ function xaVecnFreshLen(l, tmap, uvmap, gid) {
   if (al_truthy(xaVlinP(l))) {
     return xaVluFreshLen(l, tmap, uvmap, gid);
   } else if ((al_truthy(xaVecnLenRigidP(l)) && (!(tmap === null)))) {
-    const th = xaAvlGet(nth(1n, l), tmap);
+    const th = xaGtypLrGet(nth(1n, l), tmap);
     return [((th === null) ? l : tail(th)), uvmap, gid];
   } else if (al_truthy(xaVecnLenVarP(l))) {
     const uk = al_str(nth(1n, l));

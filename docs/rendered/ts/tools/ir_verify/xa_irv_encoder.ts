@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 60 fns, 0 structs | 10 effectful]
+// [Alien pure view (ts) | 62 fns, 0 structs | 11 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -398,6 +398,7 @@ export function xavGenR5Ops(ccs: XaiStrList, a0: readonly unknown[]): readonly u
   const ti = [0n, 1n, 5n, 12n, 13n, 15n];
   const ds = [0n, 1n, -1n, 127n, -128n, 128n, -129n, 65536n, -65536n];
   const ids = [0n, -128n, 127n, 128n, -129n, 70000n];
+  const vds = [0n, 8n, 127n, 128n, -128n, -129n, 4096n];
   const __th_1 = a0;
   const __th_2 = xavGenCross(140n, [ccs, regs16], __th_1);
   const __th_3 = xavGenCross(141n, [regs16], __th_2);
@@ -419,8 +420,24 @@ export function xavGenR5Ops(ccs: XaiStrList, a0: readonly unknown[]): readonly u
   const __th_19 = xavGenCross(120n, [dst, [0n, 4n, 5n, 12n, 13n], [1n, 5n, 12n, 15n], ids], __th_18);
   const __th_20 = xavGenCross(196n, [[0n, 7n, 8n, 15n], [0n, 4n, 5n, 12n, 13n], [1n, 5n, 12n, 15n], ids, [0n, 1n, 2n, 3n]], __th_19);
   const __th_21 = xavGenCross(197n, [[0n, 7n, 8n, 15n], [0n, 4n, 5n, 12n, 13n], [1n, 5n, 12n, 15n], ids, [0n, 1n, 2n, 3n]], __th_20);
-  const __th_22 = xavGenSseMem(151n, [0n, 7n, 8n, 12n, 15n], [0n, 4n, 5n, 12n, 13n], [0n, 16n, -16n, 256n], __th_21);
-  const __th_23 = xavGenRrOps([
+  const __th_22 = xavGenCross(210n, [
+    [0n, 7n, 8n, 15n],
+    [0n, 4n, 5n, 8n, 12n, 13n],
+    [0n, 1n, 5n, 8n, 12n, 13n],
+    vds,
+    [0n, 3n],
+    [0n, 1n, 2n, 3n]
+  ], __th_21);
+  const __th_23 = xavGenCross(211n, [
+    [0n, 4n, 5n, 8n, 12n, 13n],
+    [0n, 1n, 5n, 8n, 12n, 13n],
+    [0n, 7n, 8n, 15n],
+    vds,
+    [0n, 3n],
+    [0n, 1n, 2n, 3n]
+  ], __th_22);
+  const __th_24 = xavGenSseMem(151n, [0n, 7n, 8n, 12n, 15n], [0n, 4n, 5n, 12n, 13n], [0n, 16n, -16n, 256n], __th_23);
+  const __th_25 = xavGenRrOps([
     152n,
     153n,
     154n,
@@ -446,21 +463,62 @@ export function xavGenR5Ops(ccs: XaiStrList, a0: readonly unknown[]): readonly u
     205n,
     206n,
     208n,
-    209n
-  ], [cons(0n, 1n), cons(0n, 7n), cons(7n, 8n), cons(8n, 12n), cons(12n, 15n), cons(15n, 0n)], __th_22);
-  const __th_24 = xavGenCross(155n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 14n, 27n, 177n, 255n]], __th_23);
-  const __th_25 = xavGenCross(157n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 4n, 8n, 12n, 16n, 255n]], __th_24);
-  const __th_26 = xavGenCross(161n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n]], __th_25);
-  const __th_27 = xavGenCross(162n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n]], __th_26);
-  const __th_28 = xavGenCross(163n, [regs16, regs16], __th_27);
-  const __th_29 = xavGenRrOps([164n, 165n, 166n, 167n, 168n, 169n, 170n, 173n], [cons(0n, 1n), cons(0n, 7n), cons(7n, 8n), cons(8n, 12n), cons(12n, 15n), cons(15n, 0n)], __th_28);
-  const __th_30 = xavGenSseMem(171n, [0n, 7n, 8n, 12n, 15n], [0n, 4n, 5n, 12n, 13n], [0n, 16n, -16n, 256n], __th_29);
-  const __th_31 = xavGenCross(172n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_30);
-  const __th_32 = xavGenCross(174n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_31);
-  const __th_33 = xavGenCross(175n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_32);
-  const __th_34 = xavGenCross(176n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_33);
-  const __th_35 = xavGenCross(177n, [regs16], __th_34);
-  return xavGenCross(178n, [regs16], __th_35);
+    209n,
+    240n,
+    241n,
+    242n
+  ], [cons(0n, 1n), cons(0n, 7n), cons(7n, 8n), cons(8n, 12n), cons(12n, 15n), cons(15n, 0n)], __th_24);
+  const __th_26 = xavGenCross(239n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 1n, 2n, 3n]], __th_25);
+  const __th_27 = xavGenCross(155n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 14n, 27n, 177n, 255n]], __th_26);
+  const __th_28 = xavGenCross(157n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 4n, 8n, 12n, 16n, 255n]], __th_27);
+  const __th_29 = xavGenCross(161n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n]], __th_28);
+  const __th_30 = xavGenCross(162n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n]], __th_29);
+  const __th_31 = xavGenCross(163n, [regs16, regs16], __th_30);
+  const __th_32 = xavGenRrOps([164n, 165n, 166n, 167n, 168n, 169n, 170n, 173n], [cons(0n, 1n), cons(0n, 7n), cons(7n, 8n), cons(8n, 12n), cons(12n, 15n), cons(15n, 0n)], __th_31);
+  const __th_33 = xavGenSseMem(171n, [0n, 7n, 8n, 12n, 15n], [0n, 4n, 5n, 12n, 13n], [0n, 16n, -16n, 256n], __th_32);
+  const __th_34 = xavGenCross(172n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_33);
+  const __th_35 = xavGenCross(174n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_34);
+  const __th_36 = xavGenCross(175n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_35);
+  const __th_37 = xavGenCross(176n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_36);
+  const __th_38 = xavGenCross(212n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n]], __th_37);
+  const __th_39 = xavGenCross(213n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n]], __th_38);
+  const __th_40 = xavGenRrOps([214n], [
+    cons(0n, 1n),
+    cons(0n, 7n),
+    cons(7n, 8n),
+    cons(8n, 12n),
+    cons(12n, 15n),
+    cons(15n, 0n),
+    cons(9n, 9n)
+  ], __th_39);
+  const __th_41 = xavGenFpxOps(__th_40);
+  const __th_42 = xavGenCross(177n, [regs16], __th_41);
+  return xavGenCross(178n, [regs16], __th_42);
+}
+
+/** Exercise both REX/VEX extension bits and each VEX.vvvv extension independently. */
+// local
+function xavGenFpxOps(acc: readonly unknown[]): readonly unknown[] {
+  const r = [0n, 7n, 8n, 15n];
+  const rr = [r, r];
+  const rrr = [r, r, r];
+  const __th_1 = acc;
+  const __th_2 = xavGenCross(215n, rrr, __th_1);
+  const __th_3 = xavGenCross(216n, rrr, __th_2);
+  const __th_4 = xavGenCross(217n, rr, __th_3);
+  const __th_5 = xavGenCross(218n, rr, __th_4);
+  const __th_6 = xavGenCross(219n, rr, __th_5);
+  const __th_7 = xavGenCross(220n, [r, [0n, 8n, 15n]], __th_6);
+  const __th_8 = xavGenCross(221n, [r, r, [0n, 136n, 221n, 255n]], __th_7);
+  const __th_9 = xavGenCross(222n, rr, __th_8);
+  const __th_10 = xavGenCross(223n, [r, r, [0n, 3n, 7n]], __th_9);
+  const __th_11 = xavGenCross(224n, rr, __th_10);
+  const __th_12 = xavGenCross(225n, rr, __th_11);
+  const __th_13 = xavGenCross(226n, [r, r, [0n]], __th_12);
+  const __th_14 = xavGenCross(235n, [[0n, 3n, 7n, 8n, 11n, 15n]], __th_13);
+  const __th_15 = xavGenCross(236n, [[0n, 3n, 7n, 8n, 11n, 15n]], __th_14);
+  const __th_16 = xavGenCross(238n, [[0n, 3n, 6n, 7n, 8n, 11n, 15n]], __th_15);
+  return append([[227n], [228n], [229n], [230n], [231n], [232n], [233n], [234n], [237n]], __th_16);
 }
 
 /**
@@ -552,7 +610,9 @@ export function xavBuildEncCodeIr(): readonly unknown[] {
     65n(6n),
     65n(11n),
     66n(7n),
-    66n(15n)
+    66n(15n),
+    238n(6n),
+    238n(11n)
   );
   const a_35 = xavPushInsts(a_34, 68n(), 75n());
   const a_36 = xavGenRrOps([69n, 78n, 139n, 189n], rrPairs, a_35);
@@ -591,7 +651,7 @@ export function xavBuildEncCodeIr(): readonly unknown[] {
   const a_50 = xavGenSseMem(107n, xregs, mBases, mDisps, a_49);
   const a_51 = xavPushInsts(a_50, 108n(0n, 7n, 8n), 108n(8n, 12n, 15n), 108n(15n, 0n, 12n));
   const a_52 = xavPushInsts(a_51, 109n(0n, 7n, 8n), 109n(12n, 15n, 0n), 109n(8n, 8n, 15n));
-  const a_53 = xavPushInsts(a_52, 110n(0n, 7n, 8n), 110n(8n, 12n, 15n), 110n(15n, 8n, 0n));
+  const a_53 = xavPushInsts(a_52, 110n(0n, 7n, 8n), 110n(8n, 12n, 15n), 110n(15n, 8n, 0n), 110n(15n, 8n, 12n, 0n));
   const a_54 = xavGenSseMem(111n, xregs, mBases, mDisps, a_53);
   const a_55 = xavPushInsts(a_54, 112n(0n, 7n, 0n), 112n(0n, 7n, 1n), 112n(8n, 15n, 0n), 112n(15n, 12n, 1n));
   const a_56 = xavPushInsts(a_55, 113n(0n, 0n, 0n), 113n(8n, 12n, 15n), 113n(15n, 15n, 15n));
@@ -631,7 +691,7 @@ export function xavBuildEncCodeIr(): readonly unknown[] {
   const a_71 = xavGenSseMem(122n, xregs, mBases, mDisps, a_70);
   const a_72 = xavPushInsts(a_71, 123n(0n, 7n, 8n), 123n(8n, 12n, 15n), 123n(15n, 0n, 12n));
   const a_73 = xavPushInsts(a_72, 124n(0n, 7n, 8n), 124n(12n, 15n, 0n), 124n(8n, 8n, 15n));
-  const a_74 = xavPushInsts(a_73, 125n(0n, 7n, 8n), 125n(8n, 12n, 15n), 125n(15n, 8n, 0n));
+  const a_74 = xavPushInsts(a_73, 125n(0n, 7n, 8n), 125n(8n, 12n, 15n), 125n(15n, 8n, 0n), 125n(0n, 15n, 8n, 0n));
   const a_75 = xavGenSseMem(126n, xregs, mBases, mDisps, a_74);
   const a_76 = xavGenSseMem(127n, xregs, mBases, mDisps, a_75);
   const a_77 = xavGenSseMem(128n, xregs, mBases, mDisps, a_76);
@@ -1230,18 +1290,46 @@ function xavRunCheckEncVsGasQuiet(comp: string, td: string): unknown {
   }
 }
 
-/** Check code size before the disassembly comparison, even on hosts without assembler tools. */
+/** Pin every W13-D opcode against independently assembled bytes, including reversed F16C narrow ModRM operands. */
+// local
+/** @caps (!fs !exec) */
+function xavCheckFpxEncoding(comp: string, td: string): [boolean, string] {
+  const path = xavPathJoin(td, "enc_fpx.elf");
+  const args = ("(((0 \"_start\") (215 15 8 12) (216 0 15 8) (217 15 8) (218 0 15) (219 8 0) (220 15 8) " + "(221 8 15 136) (222 12 0) (223 15 8 3) (224 0 8) (225 15 8) (226 15 0 0) " + "(110 15 8 12 0) (125 0 15 8 0) (21)) ((46 1)) 0)");
+  const hex = ("c442b9bdfcc4c201bdc066450ff5f866410f60c766440f68c066410f71e708" + "450fc6c78866440f6be0450fc2f80366410fdfc0c4427913f8c4c3791dc700c442b9b8fcc4c201b8c0c3");
+  const [ok, msg] = xavRunCmd(
+  [comp, "--call", "xa-emit-elf-packed", "--args", args, "--out-elf", path],
+  "numeric SIMD x86 encoder fixture"
+);
+  if ((ok === null)) {
+    return [null, msg];
+  } else {
+    const raw = readFile(path);
+    if (((al_len(raw) >= 255n) && al_truthy(xavEncHexAtP(raw, 192n, hex, 0n)))) {
+      return [true, "fpx_bytes=OK"];
+    } else {
+      return [null, "numeric SIMD x86 fixture: text bytes differ"];
+    }
+  }
+}
+
+/** Check exact bytes and code size before disassembly comparison, even on hosts without assembler tools. */
 /** @caps (!fs !exec) */
 export function xavRunCheckEncoderQuiet(comp: string, td: string): unknown {
   const [ok, msg] = xavCheckCompactEncoding(comp, td);
   if ((ok === null)) {
     return [null, msg, null];
   } else {
-    const [okG, gasMsg, skipMsg] = xavRunCheckEncVsGasQuiet(comp, td);
-    if (al_truthy(okG)) {
-      return [true, (msg + " " + gasMsg), skipMsg];
+    const [okF, fpxMsg] = xavCheckFpxEncoding(comp, td);
+    if ((okF === null)) {
+      return [null, fpxMsg, null];
     } else {
-      return [null, gasMsg, skipMsg];
+      const [okG, gasMsg, skipMsg] = xavRunCheckEncVsGasQuiet(comp, td);
+      if (al_truthy(okG)) {
+        return [true, (msg + " " + fpxMsg + " " + gasMsg), skipMsg];
+      } else {
+        return [null, gasMsg, skipMsg];
+      }
     }
   }
 }

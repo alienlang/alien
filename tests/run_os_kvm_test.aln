@@ -504,7 +504,10 @@
     (list a o "1" "999" cpu) (list a o "1" "50000001" cpu) (list a o "1" "1000" (cat "+" cpu))
     (list a o "1" "1000" (cat cpu "x")) (list a o "1" "1000" "99999") (list a o " 1" "1000" cpu)
     (list a o "1" "1000") (list a o "1" "1000" cpu a) (list "--mode" "probe" a o "1000" cpu)
-    (list "--mode" "parity" a o cpu) (list "--mode" "witness" a o cpu "extra") (list "--mode" "probe" a "" cpu)))
+    (list "--mode" "parity" a o cpu) (list "--mode" "witness" a o cpu "extra") (list "--mode" "probe" a "" cpu)
+    (list "--timeout" "--mode" "probe" a o cpu) (list "--timeout" "0" "--mode" "probe" a o cpu)
+    (list "--timeout" "3601" "--mode" "probe" a o cpu)
+    (list "--timeout" "5" "--timeout" "6" "--mode" "probe" a o cpu)))
 
 ;; Check every bad CLI vector exits 2 with "Usage:" on stderr; "" or the first mismatch.
 (def- run-bad-cli ((exe str) (cases (list (list str))) (idx i64)) -> str (!fs-ro !exec)
@@ -521,20 +524,32 @@
     (report (fx= (len why) 0) "kvm_os_bench strict CLI parsing (exit 2 with Usage:)"
             (if (fx= (len why) 0) (cat (str (length cases)) "/" (str (length cases)) " bad CLI cases exit 2") why))))
 
-;; KVM-only modes exit 77 (EXIT_NO_KVM) when /dev/kvm is missing, not a KVM device, or disabled.
-(def- check-no-kvm-77 ((ctx (vec str))) -> sym (!fs-ro !exec !io)
+;; KVM-only modes exit 77 (EXIT_NO_KVM) when /dev/kvm is missing, a directory, a FIFO, not a KVM device, or disabled.
+(def- check-no-kvm-77 ((work str) (ctx (vec str))) -> (list sym) (!fs-ro !fs !exec !io)
   (let* ((nk (list "--kvm-dev" "/nonexistent/w18-no-kvm"))
-         (cases (list (mode-argv ctx (append nk (list "--mode" "probe")))
-                      (mode-argv ctx (append nk (list "--mode" "witness")))
-                      (mode-argv ctx (append nk (list "--mode" "nosmap")))
-                      (mode-argv ctx (append nk (list "--mode" "io_test" "--io-case" "0")))
-                      (vmm-argv ctx (append nk (list "--mode" "parity")) (list "1000" (at ctx 3)))
-                      (mode-argv ctx (append nk (list "--kernel" (at ctx 0) "--mode" "witness")))
-                      (mode-argv ctx (list "--kvm-dev" "/dev/null" "--mode" "witness"))
-                      (mode-argv ctx (list "--no-kvm" "--mode" "probe"))))
+         (kfifo (cat work "/no-kvm-fifo"))
+         (mk (sh/which "mkfifo"))
+         (_ (if (sys-lstat kfifo) (sys-unlink kfifo)))
+         (made (and mk (fx= (at (sh/exec-timeout 10 nil (list mk kfifo) "") 0) 0)))
+         (cases (append
+                  (list (mode-argv ctx (append nk (list "--mode" "probe")))
+                        (mode-argv ctx (append nk (list "--mode" "witness")))
+                        (mode-argv ctx (append nk (list "--mode" "nosmap")))
+                        (mode-argv ctx (append nk (list "--mode" "io_test" "--io-case" "0")))
+                        (vmm-argv ctx (append nk (list "--mode" "parity")) (list "1000" (at ctx 3)))
+                        (mode-argv ctx (append nk (list "--kernel" (at ctx 0) "--mode" "witness")))
+                        (mode-argv ctx (list "--kvm-dev" "/dev/null" "--mode" "witness"))
+                        (mode-argv ctx (list "--kvm-dev" work "--mode" "witness"))
+                        (mode-argv ctx (list "--no-kvm" "--mode" "probe")))
+                  (if made (list (mode-argv ctx (list "--kvm-dev" kfifo "--mode" "witness"))) nil)))
          (why (check-rc77-loop cases 0)))
-    (report (fx= (len why) 0) "kvm_os_bench EXIT_NO_KVM (77) propagation"
-            (if (fx= (len why) 0) (cat (str (length cases)) "/" (str (length cases)) " unavailable-KVM calls exit 77") why))))
+    (if made (sys-unlink kfifo))
+    (append
+      (if made nil (list (skip "kvm_os_bench FIFO --kvm-dev EXIT_NO_KVM(77)" "mkfifo not found")))
+      (list (report (fx= (len why) 0) "kvm_os_bench EXIT_NO_KVM (77) propagation (missing, /dev/null, dir, FIFO)"
+                    (if (fx= (len why) 0)
+                      (cat (str (length cases)) "/" (str (length cases)) " unavailable-KVM calls exit 77")
+                      why))))))
 
 ;; Tail-recursive check that each argv returns exit code 77.
 (def- check-rc77-loop ((cases (list (list str))) (idx i64)) -> str (!fs-ro !exec)
@@ -575,9 +590,10 @@
         (run-io-cases ctx (cdr cases))
         (cat "io-case " (car c) " (want \"" (cdr c) "\"): rc=" (str (at r 0)) " " (s/trim (at r 2)))))))
 
-;; Live probe, Ring-3 witnesses, 32-vector IDT, SMEP/SMAP, conditional UMIP, CPUID gate, and --kernel boot parity.
+;; Live probe, Ring-3 witnesses, 32-vector IDT, SMEP/SMAP, conditional UMIP, CPUID gate, --timeout, and --kernel parity.
 (def- check-live-witnesses ((ctx (vec str))) -> (list sym) (!fs-ro !exec !io)
   (let* ((rp (sh/exec-timeout 30 nil (mode-argv ctx (list "--mode" "probe")) nil))
+         (rt (sh/exec-timeout 30 nil (mode-argv ctx (list "--timeout" "60" "--mode" "probe")) nil))
          (rw (sh/exec-timeout 30 nil (mode-argv ctx (list "--mode" "witness")) nil))
          (rk (sh/exec-timeout 30 nil (mode-argv ctx (list "--kernel" (at ctx 0) "--mode" "witness")) nil))
          (rn (sh/exec-timeout 30 nil (mode-argv ctx (list "--mode" "nosmap")) nil))
@@ -597,6 +613,9 @@
       (report (and (fx= (at rp 0) 0) (equal (s/trim (at rp 1)) "ok"))
               "live KVM probe (boot through the CPUID gate, SREGS/MSR/IDT attestation)"
               (if (fx= (at rp 0) 0) "ok" (s/trim (at rp 2))))
+      (report (and (fx= (at rt 0) 0) (equal (s/trim (at rt 1)) "ok"))
+              "live KVM --timeout 60 probe (KVM_SET_SIGNAL_MASK watchdog starts and stops cleanly)"
+              (if (fx= (at rt 0) 0) "ok" (s/trim (at rt 2))))
       (report base-ok "live KVM Ring-3 AC/DF flag-leak (3/3 traps) + 32-vector IDT + SMEP/SMAP witness"
               (if base-ok wline (cat "rc=" (str (at rw 0)) " out=" wline " err=" (s/trim (at rw 2)))))
       (if host-umip
@@ -652,9 +671,11 @@
                      (append (check-direct-mir work)
                              (append (list (check-mir-gate work (at bld 1)) (check-stale-cleanup work))
                                      (append (gcc-checks work)
-                                             (list (check-malformed-elfs work ctx) (check-malformed-aos work ctx)
-                                                   (check-cli-args ctx) (check-no-kvm-77 ctx)
-                                                   (check-bench-no-kvm ctx)))))))
+                                             (append
+                                               (list (check-malformed-elfs work ctx) (check-malformed-aos work ctx)
+                                                     (check-cli-args ctx))
+                                               (append (check-no-kvm-77 work ctx)
+                                                       (list (check-bench-no-kvm ctx)))))))))
              (kvm (if (kvm-available-p)
                     (append (list (check-live-io-policy ctx)) (append (check-live-witnesses ctx) (check-live-parity ctx)))
                     (list (if require-kvm

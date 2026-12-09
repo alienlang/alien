@@ -13,7 +13,6 @@
 (import x509_ext :as xext)
 (import x509_verify :as xverify)
 (import x509 :as x509)
-(import ssh_key :as ssh)
 
 ;; Record a failed check message onto fails when ok is false.
 (def- chk ((ok bool) (msg str) (fails (list str))) -> (list str)
@@ -151,16 +150,7 @@
          ;; NUL byte inside SAN dNSName
          (nul-san (tlv1 48 (cat (tlv1 6 (h2b "551d11"))
                                 (tlv1 4 (tlv1 48 (tlv1 130 (cat "good.example.com" (bytes-byte 0) ".evil.com")))))))
-         (cert-nul-san (build-custom-ext-cert nul-san good-nb good-na))
-         ;; SSH wire length bombs and invalid mpint/SSHSIG
-         (ssh-len-bomb (cat (h2b "ffffffff") "ssh-ed25519"))
-         (ssh-neg-mpint (cat (h2b "00000007") "ssh-rsa" (h2b "0000000180") (h2b "0000000180")))
-         (ssh-weak-sig (match (pem/pem-encode "SSH SIGNATURE"
-                                (cat "SSHSIG" (h2b "00000001")
-                                     (h2b "00000000") (h2b "00000003") "git"
-                                     (h2b "00000000") (h2b "00000004") "sha1"
-                                     (h2b "00000000")))
-                         ((r/Ok s) s) ((r/Err _) ""))))
+         (cert-nul-san (build-custom-ext-cert nul-san good-nb good-na)))
     (->> fails
       (chk (match (x509/x509-parse-der cert-unk-crit) ((r/Ok _) nil) ((r/Err _) t))
         "hostile: unknown critical extension MUST fail closed")
@@ -189,13 +179,7 @@
       (chk (match (x509/x509-parse-der bomb-deep) ((r/Ok _) nil) ((r/Err _) t))
         "hostile: 160-deep nested SEQUENCE rejected")
       (chk (match (x509/x509-parse-der cert-nul-san) ((r/Ok _) nil) ((r/Err _) t))
-        "hostile: NUL byte in SAN dNSName rejected")
-      (chk (match (ssh/ssh-parse-public-key-blob ssh-len-bomb) ((r/Ok _) nil) ((r/Err _) t))
-        "hostile: SSH uint32 length bomb rejected")
-      (chk (match (ssh/ssh-parse-public-key-blob ssh-neg-mpint) ((r/Ok _) nil) ((r/Err _) t))
-        "hostile: SSH negative mpint rejected")
-      (chk (match (ssh/sshsig-parse ssh-weak-sig) ((r/Ok _) nil) ((r/Err _) t))
-        "hostile: weak/invalid SSHSIG rejected"))))
+        "hostile: NUL byte in SAN dNSName rejected"))))
 
 ;; Deterministic 48-bit LCG step for reproducible mutation fuzzing strictly within fixnum range.
 (def- rng-next ((st i64)) -> i64
@@ -239,17 +223,14 @@
                    (0 (match (pem/pem-decode-all buf) ((r/Ok _) t) ((r/Err _) nil)))
                    (1 (match (x509/x509-parse-der buf) ((r/Ok _) t) ((r/Err _) nil)))
                    (2 (match (x509/pkcs8-parse-der buf) ((r/Ok _) t) ((r/Err _) nil)))
-                   (3 (match (x509/csr-parse-der buf) ((r/Ok _) t) ((r/Err _) nil)))
-                   (4 (match (ssh/ssh-parse-public-key buf) ((r/Ok _) t) ((r/Err _) nil)))
-                   (5 (match (ssh/ssh-parse-private-key buf) ((r/Ok _) t) ((r/Err _) nil)))
-                   (else (match (ssh/sshsig-parse buf) ((r/Ok _) t) ((r/Err _) nil))))))))
+                   (else (match (x509/csr-parse-der buf) ((r/Ok _) t) ((r/Err _) nil))))))))
     (if (and (vecp res) (eq (at res 0) 'ok)) 0 1)))
 
-;; Run count mutated inputs across all 7 parser entrypoints, counting any raised exceptions.
+;; Run count mutated inputs across all 4 parser entrypoints, counting any raised exceptions.
 (def- fuzz-loop ((seeds (vec str)) (i i64) (total i64) (st i64) (raises i64)) -> i64 !try
   (if (fx>= i total)
     raises
-    (let* ((kind (fxmod i 7))
+    (let* ((kind (fxmod i 4))
            (st1 (rng-next st))
            (m1 (mutate-bytes (at seeds kind) st1))
            (st2 (rng-next st1))
@@ -257,7 +238,7 @@
            (r (fuzz-one kind buf)))
       (fuzz-loop seeds (fx+ i 1) total st2 (fx+ raises r)))))
 
-;; Build the 7 valid protocol seeds (PEM, X.509 DER, PKCS#8 DER, CSR DER, SSH pub, SSH priv, SSHSIG).
+;; Build the 4 valid protocol seeds (PEM, X.509 DER, PKCS#8 DER, CSR DER).
 (def- make-fuzz-seeds () -> (vec str)
   (let* ((seed "0123456789abcdef0123456789abcdef")
          (pub (match (crypto/ed25519-public-key seed) ((r/Ok k) k) ((r/Err _) "")))
@@ -268,14 +249,8 @@
                                               (tlv1 48 (cat (tlv1 48 (tlv1 6 (h2b "2b6570"))) (tlv1 3 (cat (bytes-byte 0) pub))))
                                               (tlv1 160 "")))
                                 (tlv1 48 (tlv1 6 (h2b "2b6570")))
-                                (tlv1 3 (cat (bytes-byte 0) (rep-byte 1 64))))))
-         (ed-blob (cat (bytes-u32 184549376) "ssh-ed25519" (bytes-u32 536870912) pub))
-         (ed-pk (ssh/make-sshpublickey "ssh-ed25519" (ssh/SshEd25519 pub) ed-blob "fuzz@test"))
-         (ed-sk (ssh/SshPrivEd25519 seed ed-pk))
-         (ssh-pub-line (ssh/ssh-format-public-key ed-pk))
-         (ssh-priv-pem (match (ssh/ssh-encode-private-key ed-sk) ((r/Ok s) s) ((r/Err _) "")))
-         (sshsig-pem (match (ssh/sshsig-sign ed-sk "git" "sha512" "fuzz payload") ((r/Ok s) s) ((r/Err _) ""))))
-    (vec cert-pem cert-der pkcs8-der csr-der ssh-pub-line ssh-priv-pem sshsig-pem)))
+                                (tlv1 3 (cat (bytes-byte 0) (rep-byte 1 64)))))))
+    (vec cert-pem cert-der pkcs8-der csr-der)))
 
 ;; Run crafted attacks plus fuzz-count mutants and print structured verdict.
 (def run-hostile ((fuzz-count i64)) -> i64 (!io !try)

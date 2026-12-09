@@ -1,6 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; bench/ml/bench_gpu_recsys_plan.aln -- Interleaved GPU RecSys benchmark: Alien PLAN_RUN (CUDA Graph
-;;; auto-capture + SHM transport) vs PyTorch CUDA (eager and torch.compile reduce-overhead).
+;;; auto-capture + SHM transport) vs best-of-6 PyTorch CUDA (eager, manual CUDAGraph, compile default,
+;;; compile max-autotune-no-cudagraphs, compile reduce-overhead, and compile max-autotune + manual CUDAGraph).
 ;;;
 ;;; Workloads (identical data, written once by the PyTorch worker and uploaded byte for byte):
 ;;;   DLRM  : 26 tables x rows x 64, multi-hot bags, bottom MLP 13-512-256-64, dot interaction,
@@ -455,14 +456,14 @@
   (must-ok "download" (rt/rt-download-f32 sess h)))
 
 ;; Prints one result row and returns it as a JSON object string.
-(def- report! ((name str) (alien f64) (pts (list f64)) (pt-names (list str))) -> str (!io)
+(def- report! ((name str) (alien f64) (pts (list f64)) (pt-names (list str)) (perr f64)) -> str (!io)
   (let* ((best (best-pt pts -1.0))
          (sp (if (f64> best 0.0) (f64/ best alien) 0.0))
          (cells (pt-cells pts pt-names)))
     (print (cat "  " (strx/pad-right name 34 " ") " alien " (strx/fmt-f64-1 alien) " us | " cells
                 " | best-pytorch/alien " (strx/fmt-f64-2 sp) "x"))
     (cat "{\"name\": \"" name "\", \"alien_us\": " (strx/fmt-f64-2 alien) ", \"pytorch_us\": {" (pt-json pts pt-names)
-         "}, \"speedup_vs_best_pytorch\": " (strx/fmt-f64-2 sp) "}")))
+         "}, \"speedup_vs_best_pytorch\": " (strx/fmt-f64-2 sp) ", \"parity_max_rel\": " (str perr) "}")))
 
 ;; Fastest positive PyTorch time.
 (def- best-pt ((pts (list f64)) (best f64)) -> f64
@@ -523,14 +524,12 @@
          ;; parity: fp32 and INT8 forward
          (of (must-ok "run fwd" (rt/rt-plan-run sess pf ins nil)))
          (_p1 (pt-cmd! pt (cat "DUMP dlrm_fwd_eager " (sh/path-join dir "pf.f32"))))
-         (_c1 (parity! (cat "DLRM B=" (str b) " fwd f32 vs PyTorch") (max-rel (dl-f32! sess (car of))
-                                                                           (f32-of-bytes (read-file (sh/path-join dir "pf.f32"))))
-                       1.0e-4))
+         (e1 (max-rel (dl-f32! sess (car of)) (f32-of-bytes (read-file (sh/path-join dir "pf.f32")))))
+         (_c1 (parity! (cat "DLRM B=" (str b) " fwd f32 vs PyTorch") e1 1.0e-4))
          (oq (must-ok "run int8" (rt/rt-plan-run sess pq ins nil)))
          (_p2 (pt-cmd! pt (cat "DUMP dlrm_int8_eager " (sh/path-join dir "pq.f32"))))
-         (_c2 (parity! (cat "DLRM B=" (str b) " fwd int8 vs PyTorch") (max-rel (dl-f32! sess (car oq))
-                                                                            (f32-of-bytes (read-file (sh/path-join dir "pq.f32"))))
-                       1.0e-2))
+         (e2 (max-rel (dl-f32! sess (car oq)) (f32-of-bytes (read-file (sh/path-join dir "pq.f32")))))
+         (_c2 (parity! (cat "DLRM B=" (str b) " fwd int8 vs PyTorch") e2 1.0e-2))
          ;; train step
          (hacc (must-ok "acc" (rt/rt-fill sess 'f32 (fx* nt rows) 0.0)))
          (hinv (must-ok "invB" (rt/rt-upload-f32 sess (f32-vec-of1 (f64/ 1.0 (f64 b))))))
@@ -544,18 +543,27 @@
          (ot (must-ok "run train 2" (rt/rt-plan-run sess pt-train (append tbase (cdr ot0)) ot0)))
          (_p3 (pt-cmd! pt (cat "DUMP dlrm_train_eager " (sh/path-join dir "pt0.f32"))))
          (_p4 (pt-cmd! pt (cat "DUMP dlrm_train_eager " (sh/path-join dir "pt.f32"))))
-         (_c3 (parity! (cat "DLRM B=" (str b) " step-2 prob after SGD + row-wise Adagrad vs PyTorch")
-                       (max-rel (dl-f32! sess (car ot)) (f32-of-bytes (read-file (sh/path-join dir "pt.f32")))) 1.0e-4))
+         (e3 (max-rel (dl-f32! sess (car ot)) (f32-of-bytes (read-file (sh/path-join dir "pt.f32")))))
+         (_c3 (parity! (cat "DLRM B=" (str b) " step-2 prob after SGD + row-wise Adagrad vs PyTorch") e3 1.0e-4))
          (tag (cat "dlrm_b" (str b))))
     (if (fx<= reps 0)
       (let ((_f (free-all! sess (append of (append oq ot))))) nil)
-      (let* ((names (list "eager" "compile"))
-             (rf (bench-pair! sess pf ins 0 of pt (list "dlrm_fwd_eager" "dlrm_fwd_compile") iters reps))
-             (rq (bench-pair! sess pq ins 0 oq pt (list "dlrm_int8_eager" "dlrm_int8_compile") iters reps))
+      (let* ((names (list "eager" "cudagraph" "compile_default" "compile_max_autotune" "compile_reduce_overhead"
+                          "compile_cudagraph"))
+             (rf (bench-pair! sess pf ins 0 of pt
+                              (list "dlrm_fwd_eager" "dlrm_fwd_cudagraph" "dlrm_fwd_compile_default"
+                                    "dlrm_fwd_compile_max_autotune" "dlrm_fwd_compile_reduce_overhead"
+                                    "dlrm_fwd_compile_cudagraph")
+                              iters reps))
+             (rq (bench-pair! sess pq ins 0 oq pt
+                              (list "dlrm_int8_eager" "dlrm_int8_cudagraph" "dlrm_int8_compile_default"
+                                    "dlrm_int8_compile_max_autotune" "dlrm_int8_compile_reduce_overhead"
+                                    "dlrm_int8_compile_cudagraph")
+                              iters reps))
              (rt-tr (bench-pair! sess pt-train tbase 12 ot pt (list "dlrm_train_eager") iters reps))
-             (j1 (report! (cat tag "_infer_f32") (car rf) (cdr rf) names))
-             (j2 (report! (cat tag "_infer_int8") (car rq) (cdr rq) names))
-             (j3 (report! (cat tag "_train_step") (car rt-tr) (cdr rt-tr) (list "eager")))
+             (j1 (report! (cat tag "_infer_f32") (car rf) (cdr rf) names e1))
+             (j2 (report! (cat tag "_infer_int8") (car rq) (cdr rq) names e2))
+             (j3 (report! (cat tag "_train_step") (car rt-tr) (cdr rt-tr) (list "eager") e3))
              (_i (print (cat "    plan info fwd: " (must-ok "info" (rt/rt-plan-info sess pf))
                              "\n    plan info train: " (must-ok "info" (rt/rt-plan-info sess pt-train))))))
         (list j1 j2 j3)))))
@@ -626,8 +634,8 @@
          (ins (list hx ho))
          (of (must-ok "run hstu fwd" (rt/rt-plan-run sess pf ins nil)))
          (_p1 (pt-cmd! pt (cat "DUMP hstu_fwd_eager " (sh/path-join dir "hf.f32"))))
-         (_c1 (parity! (cat "HSTU B=" (str b) " S=" (str s) " fwd vs PyTorch")
-                       (max-rel (dl-f32! sess (car of)) (f32-of-bytes (read-file (sh/path-join dir "hf.f32")))) 1.0e-4))
+         (e1 (max-rel (dl-f32! sess (car of)) (f32-of-bytes (read-file (sh/path-join dir "hf.f32")))))
+         (_c1 (parity! (cat "HSTU B=" (str b) " S=" (str s) " fwd vs PyTorch") e1 1.0e-4))
          (hinv (must-ok "invL" (rt/rt-upload-f32 sess (f32-vec-of1 (f64/ 1.0 (f64 l))))))
          (hone (must-ok "onesL" (rt/rt-fill sess 'f32 l 1.0)))
          (hneg (must-ok "neglr" (rt/rt-upload-f32 sess (f32-vec-of1 -0.01))))
@@ -638,16 +646,25 @@
          (ot (must-ok "run hstu train 2" (rt/rt-plan-run sess ptr (append tbase (cdr ot0)) ot0)))
          (_p2 (pt-cmd! pt (cat "DUMP hstu_train_eager " (sh/path-join dir "ht0.f32"))))
          (_p3 (pt-cmd! pt (cat "DUMP hstu_train_eager " (sh/path-join dir "ht.f32"))))
-         (_c2 (parity! (cat "HSTU B=" (str b) " S=" (str s) " step-2 prob after SGD vs PyTorch")
-                       (max-rel (dl-f32! sess (car ot)) (f32-of-bytes (read-file (sh/path-join dir "ht.f32")))) 1.0e-4))
+         (e2 (max-rel (dl-f32! sess (car ot)) (f32-of-bytes (read-file (sh/path-join dir "ht.f32")))))
+         (_c2 (parity! (cat "HSTU B=" (str b) " S=" (str s) " step-2 prob after SGD vs PyTorch") e2 1.0e-4))
          (tag (cat "hstu_b" (str b) "_s" (str s))))
     (if (fx<= reps 0)
       (let ((_f (free-all! sess (append of ot)))) nil)
-      (let* ((names (list "eager" "compile"))
-             (rf (bench-pair! sess pf ins 0 of pt (list "hstu_fwd_eager" "hstu_fwd_compile") iters reps))
-             (rtr (bench-pair! sess ptr tbase 12 ot pt (list "hstu_train_eager" "hstu_train_compile") iters reps))
-             (j1 (report! (cat tag "_infer") (car rf) (cdr rf) names))
-             (j2 (report! (cat tag "_train_step") (car rtr) (cdr rtr) names))
+      (let* ((names (list "eager" "cudagraph" "compile_default" "compile_max_autotune" "compile_reduce_overhead"
+                          "compile_cudagraph"))
+             (rf (bench-pair! sess pf ins 0 of pt
+                              (list "hstu_fwd_eager" "hstu_fwd_cudagraph" "hstu_fwd_compile_default"
+                                    "hstu_fwd_compile_max_autotune" "hstu_fwd_compile_reduce_overhead"
+                                    "hstu_fwd_compile_cudagraph")
+                              iters reps))
+             (rtr (bench-pair! sess ptr tbase 12 ot pt
+                               (list "hstu_train_eager" "hstu_train_cudagraph" "hstu_train_compile_default"
+                                     "hstu_train_compile_max_autotune" "hstu_train_compile_reduce_overhead"
+                                     "hstu_train_compile_cudagraph")
+                               iters reps))
+             (j1 (report! (cat tag "_infer") (car rf) (cdr rf) names e1))
+             (j2 (report! (cat tag "_train_step") (car rtr) (cdr rtr) names e2))
              (_i (print (cat "    plan info fwd: " (must-ok "info" (rt/rt-plan-info sess pf))
                              "\n    plan info train: " (must-ok "info" (rt/rt-plan-info sess ptr))))))
         (list j1 j2)))))

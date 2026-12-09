@@ -17,28 +17,11 @@
   (import db.store :as st)
   (import db.wal :as wal)
   (import db.embed_wasm_accounts :as acct)
-  (import db.btree :as bt)
+  (import db.embed_lite_core :as core)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Deterministic Schema & Dataset Generators
   ;; ---------------------------------------------------------------------------
-
-  ;; Deterministic balance value in [0, 99999] for account id.
-  (def- gen-bal ((id i64)) -> i64
-    (fxmod (fx+ (fx* id 7919) 13) 100000))
-
-  ;; Deterministic secondary index code in [0, 4999] for account id.
-  (def- gen-code ((id i64)) -> i64
-    (fxmod (fx+ (fx* id 31337) 7) 5000))
-
-  ;; Overflow-safe pseudo-random probe key in [0, n-1].
-  (def- probe-key ((im i64) (cm i64) (n i64)) -> i64
-    (fxmod (fx* im cm) n))
-
-  ;; Advance im = i mod n by one step without division.
-  (def- next-mod ((im i64) (n i64)) -> i64
-    (let ((j (fx+ im 1)))
-      (if (fx>= j n) 0 j)))
 
   ;; Upper row bound for stateless mobile/embedded exports.
   (def- max-rows () -> i64 2000000)
@@ -47,74 +30,46 @@
   (def- valid-rows-p ((n i64)) -> bool
     (and (fx> n 0) (fx<= n (max-rows))))
 
-  ;; Use the shared accounts layout for bulk loading, mutation and WAL roundtrips.
-  (def- make-acct-row ((id i64) (bal i64)) -> dbt/DbRow
-    (acct/account-row id bal (gen-code id)))
-
   ;; Generate n deterministic account DbRow values into a packed vector for bulk load.
   (def- gen-rows-loop ((out (!vec dbt/DbRow)) (i i64) (n i64)) -> (vec dbt/DbRow)
     (if (fx>= i n)
       out
-      (gen-rows-loop (vec-set out i (make-acct-row i (gen-bal i))) (fx+ i 1) n)))
+      (gen-rows-loop (vec-set out i (core/account-fixture-row i (core/gen-bal i))) (fx+ i 1) n)))
 
   ;; Build a fresh DbSnap with accounts table and n deterministic rows via transactional bulk load.
   (def- build-snap ((n i64)) -> st/DbSnap
-    (let ((snap (acct/load-integer-rows (gen-rows-loop (vec-make n (make-acct-row 0 0)) 0 n))))
+    (let ((snap (acct/load-integer-rows (gen-rows-loop (vec-make n (core/account-fixture-row 0 0)) 0 n))))
       (if snap snap (error "invalid accounts fixture"))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Core OLTP Exports: PK Lookup, B+Tree Secondary Index & ColSegment SUM
   ;; ---------------------------------------------------------------------------
 
-  ;; Probe the PK map without allocating result wrappers.
-  (def- pk-loop ((rows (map i64 dbt/DbRow)) (n i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
-    (if (fx<= rem 0) acc
-      (let ((row (get rows (probe-key im cm n))))
-        (pk-loop rows n cm (next-mod im n) (fx- rem 1) (fx+ acc (acct/row-balance row))))))
-
-  ;; Build DbSnap (n_rows) and execute n_lookups PK lookups, returning balance checksum (-1 on invalid args).
+  ;; Build DbSnap (n_rows) and execute n_lookups (capped at 1,000,000) PK lookups, returning balance checksum (-1 on invalid args).
   (def alndb-lite-pk-batch ((n-rows i64) (n-lookups i64)) -> i64
-    (if (or (not (valid-rows-p n-rows)) (fx< n-lookups 0))
+    (if (or (not (valid-rows-p n-rows)) (fx< n-lookups 0) (fx> n-lookups 1000000))
       -1
       (with-arena
-        (let ((snap (build-snap n-rows)))
-          (pk-loop (acct/account-rows snap) n-rows (fxmod 2654435761 n-rows) 0 n-lookups 0)))))
+        (core/pk-sum (acct/account-rows (build-snap n-rows)) n-rows n-lookups))))
 
   (export-c "alndb_lite_pk_batch" alndb-lite-pk-batch ((n_rows i64) (n_lookups i64)) -> i64)
 
-  ;; Traverse each equality range directly instead of materializing a list of matches.
-  (def- idx-loop ((tree bt/OrdTree) (rows (map i64 dbt/DbRow)) (n i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
-    (if (fx<= rem 0) acc
-      (let ((code (gen-code (probe-key im cm n))))
-        (idx-loop tree rows n cm (next-mod im n) (fx- rem 1) (acct/code-balance tree rows code acc)))))
-
-  ;; Build DbSnap (n_rows) and execute n_lookups B+Tree secondary-index queries (-1 on invalid args).
+  ;; Build DbSnap (n_rows) and execute n_lookups (capped at 200,000) B+Tree secondary-index queries (-1 on invalid args).
   (def alndb-lite-idx-batch ((n-rows i64) (n-lookups i64)) -> i64
-    (if (or (not (valid-rows-p n-rows)) (fx< n-lookups 0))
+    (if (or (not (valid-rows-p n-rows)) (fx< n-lookups 0) (fx> n-lookups 200000))
       -1
       (with-arena
         (let ((snap (build-snap n-rows)))
-          (idx-loop (acct/index-tree snap) (acct/account-rows snap) n-rows (fxmod 2654435761 n-rows) 0 n-lookups 0)))))
+          (core/idx-sum (acct/index-tree snap) (acct/account-rows snap) n-rows n-lookups)))))
 
   (export-c "alndb_lite_idx_batch" alndb-lite-idx-batch ((n_rows i64) (n_lookups i64)) -> i64)
 
-  ;; Repeat st/db-col-sum-where-ge rem times over a materialized ColSegment, returning last sum.
-  (def- col-sum-rep-loop ((seg st/ColSegment) (thresh i64) (rem i64) (last i64)) -> i64
-    (if (fx<= rem 0)
-      last
-      (match (st/db-col-sum-where-ge seg thresh)
-        ((res/Ok pr) (col-sum-rep-loop seg thresh (fx- rem 1) (car pr)))
-        ((res/Err _) -1))))
-
-  ;; Build DbSnap + ColSegment on balance and execute reps filtered SUM (>= thresh) scans.
+  ;; Build DbSnap + ColSegment on balance and execute reps (capped at 10,000) filtered SUM (>= thresh) scans.
   (def alndb-lite-sum-ge ((n-rows i64) (thresh i64) (reps i64)) -> i64
-    (if (or (not (valid-rows-p n-rows)) (fx<= reps 0))
+    (if (or (not (valid-rows-p n-rows)) (fx<= reps 0) (fx> reps 10000))
       -1
       (with-arena
-        (let ((snap (build-snap n-rows)))
-          (match (st/db-build-col-segment snap 1 2)
-            ((res/Ok seg) (col-sum-rep-loop seg thresh reps 0))
-            ((res/Err _) -1))))))
+        (core/sum-ge-reps (build-snap n-rows) thresh reps))))
 
   (export-c "alndb_lite_sum_ge" alndb-lite-sum-ge ((n_rows i64) (thresh i64) (reps i64)) -> i64)
 
@@ -137,7 +92,7 @@
              (match (wal/ckpt-decode ckpt-bytes man)
                ((res/Err _) -1)
                ((res/Ok base)
-                (let* ((extra-row (make-acct-row n-rows 42424))
+                (let* ((extra-row (core/account-fixture-row n-rows 42424))
                        (ops (list (st/TxnPut 1 n-rows extra-row))))
                   (match (wal/wal-header-encode uuid 1)
                     ((res/Err _) -1)
@@ -155,63 +110,13 @@
   ;; 4. Incremental Reactive Aggregate View over DbSnap
   ;; ---------------------------------------------------------------------------
 
-  ;; Incremental reactive aggregate view bound to a live DbSnap.
-  (struct LiteReactView
-    (snap st/DbSnap)
-    (thresh i64)
-    (live-sum i64)
-    (live-cnt i64)
-    (version i64))
-
-  ;; Apply one reactive row mutation on DbSnap and incrementally update the aggregate and delta version.
-  (def- react-step ((rv LiteReactView) (pk i64) (new-bal i64)) -> LiteReactView
-    (let* ((snap (litereactview-snap rv))
-           (th (litereactview-thresh rv))
-           (old-bal (acct/row-balance (get (acct/account-rows snap) pk)))
-           (next (acct/try-update-balance-row snap (make-acct-row pk new-bal)))
-           (snap1 (if next next (error "invalid accounts fixture update")))
-           (old-in (fx>= old-bal th))
-           (new-in (fx>= new-bal th))
-           (dsum (fx- (if new-in new-bal 0) (if old-in old-bal 0)))
-           (dcnt (fx- (if new-in 1 0) (if old-in 1 0)))
-           (changed (or (not (fx= dsum 0)) (not (fx= dcnt 0)))))
-      (make-litereactview snap1 th
-                          (fx+ (litereactview-live-sum rv) dsum)
-                          (fx+ (litereactview-live-cnt rv) dcnt)
-                          (if changed (fx+ (litereactview-version rv) 1) (litereactview-version rv)))))
-
-  ;; Run n_ticks reactive mutations over DbSnap and return final LiteReactView.
-  (def- react-loop ((rv LiteReactView) (n-rows i64) (i i64) (n-ticks i64)) -> LiteReactView
-    (if (fx>= i n-ticks)
-      rv
-      (let* ((pk (fxmod (fx* i 37) n-rows))
-             (new-bal (fxmod (fx+ (fx* i 7919) 101) 100000)))
-        (react-loop (react-step rv pk new-bal) n-rows (fx+ i 1) n-ticks))))
-
-  ;; Run n_ticks reactive updates on DbSnap, verify against ColSegment recompute, return verified sum (-1 on error).
+  ;; Run n_ticks (capped at 100,000) reactive updates on DbSnap, verify against ColSegment recompute, return verified sum (-1 on error).
   (def alndb-lite-reactive-delta ((n-rows i64) (n-ticks i64) (thresh i64)) -> i64
-    (if (or (fx<= n-rows 0) (fx> n-rows 4096) (fx< n-ticks 0))
+    (if (or (fx<= n-rows 0) (fx> n-rows 4096) (fx< n-ticks 0) (fx> n-ticks 100000))
       -1
       (with-arena
-        (let ((snap0 (build-snap n-rows)))
-          (match (st/db-build-col-segment snap0 1 2)
-            ((res/Err _) -1)
-            ((res/Ok seg0)
-             (match (st/db-col-sum-where-ge seg0 thresh)
-               ((res/Err _) -1)
-               ((res/Ok init-pr)
-                (let* ((rv0 (make-litereactview snap0 thresh (car init-pr) (cdr init-pr) 0))
-                       (rv1 (react-loop rv0 n-rows 0 n-ticks)))
-                  (match (st/db-build-col-segment (litereactview-snap rv1) 1 2)
-                    ((res/Err _) -1)
-                    ((res/Ok seg1)
-                     (match (st/db-col-sum-where-ge seg1 thresh)
-                       ((res/Err _) -1)
-                       ((res/Ok chk-pr)
-                        (if (and (fx= (litereactview-live-sum rv1) (car chk-pr))
-                                 (fx= (litereactview-live-cnt rv1) (cdr chk-pr)))
-                          (litereactview-live-sum rv1)
-                          -2))))))))))))))
+        (let ((pr (core/reactive-run (build-snap n-rows) n-rows n-ticks thresh)))
+          (if pr (car pr) -1)))))
 
   (export-c "alndb_lite_reactive_delta" alndb-lite-reactive-delta
     ((n_rows i64) (n_ticks i64) (thresh i64)) -> i64))

@@ -1,6 +1,8 @@
-// [Alien pure view (go) | 175 fns, 0 structs | 12 effectful]
+// [Alien pure view (go) | 178 fns, 0 structs | 12 effectful]
 // effects: spawn=1
 package alien
+
+import alMath "math"
 
 // Alien semantics helpers used below
 type AlSym string
@@ -210,6 +212,17 @@ func alCatchReturn(fn func() any) (res any) {
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alValues(xs ...any) []any { return xs }
+func alF64Fma(a, b, c float64) float64 { return alMath.FMA(a, b, c) }
+func alF32Fma(a, b, c float64) float64 {
+	a, b, c = float64(float32(a)), float64(float32(b)), float64(float32(c))
+	p := a * b // The binary32 product is exact in binary64.
+	if alMath.Abs(p) < alMath.Abs(c) { p, c = c, p }
+	s := p + c
+	if alMath.IsInf(s, 0) || alMath.IsNaN(s) { return s }
+	err := c - (s - p) // FastTwoSum residual.
+	if err != 0 && alMath.Float64bits(s)&1 == 0 { s = alMath.Nextafter(s, alMath.Copysign(alMath.Inf(1), err)) }
+	return float64(float32(s)) // Round-to-odd above prevents double rounding.
+}
 func alNarrow[T any](x any) T {
 	var zero T
 	if x == nil { return zero }
@@ -327,6 +340,44 @@ func xaeBmacBuild(fname any, bname any, caps any, op any, kinds any, asym any, g
 // macro
 func xaeDefB(fname any, bname any, op any, kinds ...any) any {
 	return xaeBmacBuild(fname, bname, nil, op, kinds, alQuasiquote(alSym("a#")), alQuasiquote(alSym("g#")))
+}
+
+// Normalize only FMA NaNs so the source and AIR evaluators model the portable Wasm result.
+// local
+func xaeFmaResult(x float64) float64 {
+	if (x == x) {
+		return x
+	} else {
+		return bitsToF64(9221120237041090560)
+	}
+}
+
+// Delegate to the native exact fallback or fused instruction, not a multiply and add.
+// local
+func xaeFma64(a float64, b float64, c float64) float64 {
+	return xaeFmaResult(alF64Fma(a, b, c))
+}
+
+// Round inputs and result at binary32 precision through the public builtin.
+// local
+func xaeFma32(a float64, b float64, c float64) float64 {
+	return xaeFmaResult(alF32Fma(a, b, c))
+}
+
+func init() {
+	xaeDefB(xaeBF64Fma, "f64-fma", xaeFma64, f64numF64, f64numF64, f64numF64)
+}
+
+func init() {
+	xaeDefB(xaeBF32Fma, "f32-fma", xaeFma32, f64numF64, f64numF64, f64numF64)
+}
+
+func init() {
+	xaeDefB(xaeBF16Widen, "f16-bits->f32", f16BitsToF32, int)
+}
+
+func init() {
+	xaeDefB(xaeBF16Narrow, "f32->f16-bits", f32ToF16Bits, f64numF64)
 }
 
 // Defines a capability-annotated 0-to-3-arg builtin handler delegating to a native Alien primitive.

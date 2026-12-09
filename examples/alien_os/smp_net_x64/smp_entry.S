@@ -303,7 +303,7 @@ trap_common:
 .endm
 .section .user_text,"ax",@progbits
 .balign 4096
-.global user_code_start, u_spin, u_count, u_probe, user_code_end
+.global user_code_start, u_spin, u_count, u_probe, u_dirty_ud, u_dirty_pf, u_dirty_gp, u_umip, user_code_end
 user_code_start:
 u_spin:                      /* never yields: only the LAPIC timer can take the CPU away */
     DIRTY_FLAGS
@@ -320,6 +320,27 @@ u_probe:                     /* reads the shared page through the TLB, records t
     mov %rax, 0x40002008
     incq 0x40002000
     jmp u_probe
+/* `witness` domains: three set DF and AC and then fault (#UD, #PF on the unmapped shared page, #GP from a CPL-3
+ * HLT), so each fault enters the kernel with both flags set; u_umip runs SGDT, which raises #GP when CR4.UMIP is
+ * set and otherwise stores the GDTR into the private data page and reaches the ud2 (#UD). */
+.balign 16
+u_dirty_ud:
+    DIRTY_FLAGS
+    ud2
+.balign 16
+u_dirty_pf:
+    DIRTY_FLAGS
+    mov 0x40003000, %rax
+    ud2
+.balign 16
+u_dirty_gp:
+    DIRTY_FLAGS
+    hlt
+    ud2
+.balign 16
+u_umip:
+    sgdt 0x40002010
+    ud2
 .balign 16
 user_code_end:
 .balign 4096

@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 165 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 167 fns, 0 structs | 0 effectful]
 % effects: pmap=2
 -module(alien_mod).
--export([xa_fncap_init_cands/7, xa_fncap_s_push/4, xa_fncap_s_push_let_rhss/4, xa_fncap_s_push_letstar/4, xa_fncap_s_push_cond/4, xa_fncap_s_push_case/4, xa_fncap_pure_ho_arg_p/12, xa_fncap_cand_args_ok_p/12, xa_fncap_verify_sites_loop/9, xa_fncap_verify_all_fns/7, xa_fncap_safe_ind_info/7, xa_fncap_pass2_loop/7, xa_fncap_mark_targs_clo_ok/4, xa_fncap_mark_all_clo_ok/4, xa_fncap_mark_safe/3, xa_check_fn_caps_mod/2, xa_uq_dead_has_p/2, xa_uq_dead_mark/2, xa_uq_dead_join/3, xa_uq_env_vars/1, xa_uq_env_ldepth/1, xa_uq_env_adepth/1, xa_uq_env_lamfloor/1, xa_uq_env_set_vars/2, xa_uq_bind_shared_list/5, xa_uq_bind_params/4, xa_uq_consume_any/4, xa_uq_vecx_base_p/1, xa_uq_vecx_res_base/2, xa_uq_consume_to_uniq/5, xa_uq_join_vals/2, xa_uq_ro_1arg_p/1, xa_uq_ro_2arg_p/1, xa_uq_fresh_prod_type/2, xa_uq_fresh_ro_p/2, xa_uq_ro_upd_idx/2, xa_uq_drop_nth/4, xa_uq_eval_ro_upd/8, xa_uq_upd_result_base/2, xa_uq_upd_target_idx/2, xa_uq_sym_readable_ent/4, xa_uq_any_nonnull_p/1, xa_uq_utbl_get/2, xa_uq_has_uniq_param_p/2, xa_uq_chk_fn_val/3, xa_uq_chk_quote_fn/3, xa_uq_eval_seq/6, xa_uq_eval/7, xa_uq_par_ref_form_p/1, xa_uq_eval_form/8, xa_uq_eval_let/7, xa_uq_eval_letstar/7, xa_uq_eval_if/6, xa_uq_eval_cond/9, xa_uq_eval_case/6, xa_uq_eval_case_cls/9, xa_uq_eval_andor/8, xa_uq_eval_setq/6, xa_uq_eval_fn_args/9, xa_uq_collect_ro_borrows/3, xa_uq_check_borrows/2, xa_uq_eval_ro_args_loop/6, xa_uq_eval_ro_args/6, xa_uq_eval_vec_push/7, xa_uq_eval_call/8, xa_uq_apply_vec_p/4, xa_uq_plain_fresh_call_p/3, xa_uq_cont_vmk/7, xa_uq_eval_upd/9, xa_uq_cont/5, xa_uq_cont2/7, xa_uq_cont3/7, xa_uq_cont4/7, xa_uq_bind_let_list/5, xa_uq_fn_has_uparam_p/2, xa_uq_upset_add/3, xa_uq_upset_from_list/4, xa_uq_upset_from_keys/4, xa_uq_build_upset/1, xa_uq_sym_in_upset_p/3, xa_uq_mentions_spine/4, xa_uq_mentions_loop/3, xa_uq_check_funs_fast/8, xa_uq_check_chunk_worker/1, xa_uq_mk_check_tasks/9, xa_uq_check_funs_par/6, xa_uq_check_funs_loop/5, xa_uq_check_tops_loop/7, xa_uq_mask_to_pu/4, xa_uq_build_tbl_loop/4, xa_uq_build_tbl/3, xa_uq_utbl_any_nonnil_p/2, xa_uq_utbl_nonempty_p/1, xa_uq_ps_has_uniq_p/1, xa_uq_scan_exprs_p/1, xa_uq_scan_funs_uses_p/2, xa_check_unique_mod/1, xa_rstl_get/2, xa_rstl_k/1, xa_rstl_mask/2, xa_rstl_mask_binder/2, xa_rstl_mask_binders/2, xa_rstl_strip_loop/2, xa_rstl_strip_params/1, xa_rstl_lam_ridx/1, xa_rstl_pack/1, xa_rstl_split/3, xa_rstl_nths/4, xa_rstl_cdrs/2, xa_rstl_rebuild/2, xa_rstl_tail_proper_p/2, xa_rstl_apply_raise/0, xa_rstl_apply_guard/2, xa_rstl_apply_wide/4, xa_rstl_tmp_sym/1, xa_rstl_apply_bnds/3, xa_rstl_apply_names/3, xa_rstl_apply_err/3, xa_rstl_apply_narrow/5, xa_rstl_mk_apply/4, xa_rstl_mk_call/3, xa_rstl_escape_err/0, xa_rstl_list/3, xa_rstl_callee/3, xa_rstl_lambda/3, xa_nth_cdr_safe/2, xa_rstl_let/7, xa_rstl_uniq_inner/1, xa_rstl_init_ridx/1, xa_rstl_init/3, xa_rstl_bind_var/3, xa_rstl_case_cls/5, xa_rstl_cond_cls/5, xa_rstl_callee_k/2, xa_rstl_callee_shape/3, xa_rstl_thread_chk/2, xa_rstl_expr/3, xa_rstl_shadowed_p/2, xa_rstl_form/5, xa_rstl_cont/2, xa_rstl_body/2, xa_rstl_collect/3, xa_rstl_has_rest_loop/1, xa_rstl_has_rest_qq/3, xa_rstl_has_rest_case/2, xa_rstl_push_forms/2, xa_rstl_has_rest_spine/2, xa_rstl_datum_form_p/1, xa_rstl_any_lam_rest_p/3, xa_rstl_fn_loop/3, xa_rstl_mask_user_name/4, xa_rstl_mask_user_builtins/3, xa_rstl_lower_cmod/1, xa_chk_trait_args/2, xa_gtyp_ev_neff/2, xa_gtyp_ev_nparams/2, xa_num_exact_join/2, xa_num_exact_err/2, xa_gtyp_num_fold/3, xa_gtyp_chk_num_ops/4, xa_typ_num_fold/4, xa_typ_bi_argk/6, xa_tr_lows/2, xa_tr_bimpl_cons/2, xa_tr_valid_impl_cons_p/1]).
+-export([xa_fncap_init_cands/7, xa_fncap_s_push/4, xa_fncap_s_push_let_rhss/4, xa_fncap_s_push_letstar/4, xa_fncap_s_push_cond/4, xa_fncap_s_push_case/4, xa_fncap_pure_ho_arg_p/12, xa_fncap_cand_args_ok_p/12, xa_fncap_verify_sites_loop/9, xa_fncap_verify_all_fns/7, xa_fncap_safe_ind_info/7, xa_fncap_pass2_loop/7, xa_fncap_mark_targs_clo_ok/4, xa_fncap_mark_all_clo_ok/4, xa_fncap_mark_safe/3, xa_check_fn_caps_mod/2, xa_uq_dead_has_p/2, xa_uq_dead_mark/2, xa_uq_dead_join/3, xa_uq_env_vars/1, xa_uq_env_ldepth/1, xa_uq_env_adepth/1, xa_uq_env_lamfloor/1, xa_uq_env_set_vars/2, xa_uq_bind_shared_list/5, xa_uq_bind_params/4, xa_uq_consume_any/4, xa_uq_vecx_base_p/1, xa_uq_vecx_res_base/2, xa_uq_consume_to_uniq/5, xa_uq_join_vals/2, xa_uq_ro_1arg_p/1, xa_uq_ro_2arg_p/1, xa_uq_fresh_prod_type/2, xa_uq_fresh_ro_p/2, xa_uq_ro_upd_idx/2, xa_uq_drop_nth/4, xa_uq_drop_borrow_nm/3, xa_uq_ro_upd_borrows/4, xa_uq_eval_ro_upd/8, xa_uq_upd_result_base/2, xa_uq_upd_target_idx/2, xa_uq_sym_readable_ent/4, xa_uq_any_nonnull_p/1, xa_uq_utbl_get/2, xa_uq_has_uniq_param_p/2, xa_uq_chk_fn_val/3, xa_uq_chk_quote_fn/3, xa_uq_eval_seq/6, xa_uq_eval/7, xa_uq_par_ref_form_p/1, xa_uq_eval_form/8, xa_uq_eval_let/7, xa_uq_eval_letstar/7, xa_uq_eval_if/6, xa_uq_eval_cond/9, xa_uq_eval_case/6, xa_uq_eval_case_cls/9, xa_uq_eval_andor/8, xa_uq_eval_setq/6, xa_uq_eval_fn_args/9, xa_uq_collect_ro_borrows/3, xa_uq_check_borrows/2, xa_uq_eval_ro_args_loop/6, xa_uq_eval_ro_args/6, xa_uq_eval_vec_push/7, xa_uq_eval_call/8, xa_uq_apply_vec_p/4, xa_uq_plain_fresh_call_p/3, xa_uq_cont_vmk/7, xa_uq_eval_upd/9, xa_uq_cont/5, xa_uq_cont2/7, xa_uq_cont3/7, xa_uq_cont4/7, xa_uq_bind_let_list/5, xa_uq_fn_has_uparam_p/2, xa_uq_upset_add/3, xa_uq_upset_from_list/4, xa_uq_upset_from_keys/4, xa_uq_build_upset/1, xa_uq_sym_in_upset_p/3, xa_uq_mentions_spine/4, xa_uq_mentions_loop/3, xa_uq_check_funs_fast/8, xa_uq_check_chunk_worker/1, xa_uq_mk_check_tasks/9, xa_uq_check_funs_par/6, xa_uq_check_funs_loop/5, xa_uq_check_tops_loop/7, xa_uq_mask_to_pu/4, xa_uq_build_tbl_loop/4, xa_uq_build_tbl/3, xa_uq_utbl_any_nonnil_p/2, xa_uq_utbl_nonempty_p/1, xa_uq_ps_has_uniq_p/1, xa_uq_scan_exprs_p/1, xa_uq_scan_funs_uses_p/2, xa_check_unique_mod/1, xa_rstl_get/2, xa_rstl_k/1, xa_rstl_mask/2, xa_rstl_mask_binder/2, xa_rstl_mask_binders/2, xa_rstl_strip_loop/2, xa_rstl_strip_params/1, xa_rstl_lam_ridx/1, xa_rstl_pack/1, xa_rstl_split/3, xa_rstl_nths/4, xa_rstl_cdrs/2, xa_rstl_rebuild/2, xa_rstl_tail_proper_p/2, xa_rstl_apply_raise/0, xa_rstl_apply_guard/2, xa_rstl_apply_wide/4, xa_rstl_tmp_sym/1, xa_rstl_apply_bnds/3, xa_rstl_apply_names/3, xa_rstl_apply_err/3, xa_rstl_apply_narrow/5, xa_rstl_mk_apply/4, xa_rstl_mk_call/3, xa_rstl_escape_err/0, xa_rstl_list/3, xa_rstl_callee/3, xa_rstl_lambda/3, xa_nth_cdr_safe/2, xa_rstl_let/7, xa_rstl_uniq_inner/1, xa_rstl_init_ridx/1, xa_rstl_init/3, xa_rstl_bind_var/3, xa_rstl_case_cls/5, xa_rstl_cond_cls/5, xa_rstl_callee_k/2, xa_rstl_callee_shape/3, xa_rstl_thread_chk/2, xa_rstl_expr/3, xa_rstl_shadowed_p/2, xa_rstl_form/5, xa_rstl_cont/2, xa_rstl_body/2, xa_rstl_collect/3, xa_rstl_has_rest_loop/1, xa_rstl_has_rest_qq/3, xa_rstl_has_rest_case/2, xa_rstl_push_forms/2, xa_rstl_has_rest_spine/2, xa_rstl_datum_form_p/1, xa_rstl_any_lam_rest_p/3, xa_rstl_fn_loop/3, xa_rstl_mask_user_name/4, xa_rstl_mask_user_builtins/3, xa_rstl_lower_cmod/1, xa_chk_trait_args/2, xa_gtyp_ev_neff/2, xa_gtyp_ev_nparams/2, xa_num_exact_join/2, xa_num_exact_err/2, xa_gtyp_num_fold/3, xa_gtyp_chk_num_ops/4, xa_typ_num_fold/4, xa_typ_bi_argk/6, xa_tr_lows/2, xa_tr_bimpl_cons/2, xa_tr_valid_impl_cons_p/1]).
 
 %% Seeds candidate non-`!dyn` indirect-calling functions whose only dynamic calls target unshadowed parameters
 %% (a function passing an unchecked `'dyn` value to an effect-typed callback parameter never qualifies).
@@ -1036,6 +1036,9 @@ xa_uq_ro_2arg_p(Hn) ->
         "f32-vec-ref",
         "i32-vec-ref",
         "u8-vec-ref",
+        "u8-vec-u16-at",
+        "u8-vec-u32-at",
+        "u8-vec-u56-at",
         "at",
         "get",
         "has",
@@ -1119,25 +1122,31 @@ xa_uq_fresh_ro_p(Hn, Argc) ->
     end.
 
 %% Index of the packed vector an in-place SIMD builtin updates while only borrowing its other arguments (the f32
-%% gather-dot builtins update their trailing out f64-vec, the f64 beam builtins and beam step their leading f64-vec
-%% and the diversity selection its leading i32-vec), else -1.
+%% gather-dot builtins update their trailing out f64-vec, the f64 beam builtins and beam step their leading f64-vec,
+%% the diversity selection its leading i32-vec and `u8-vec-blit-2d` its destination u8-vec), else -1.
 xa_uq_ro_upd_idx(Hn, Argc) ->
     case ((Argc =:= 8) andalso (Hn =:= "f32-vec-dot-batch")) of
         true -> 7;
-        false -> case ((Argc =:= 7) andalso (Hn =:= "f32-vec-dot-rows")) of
-            true -> 6;
-            false -> case ((Argc =:= 6) andalso al_truthy(xa_str_in(Hn, "u8-vec-hamming-rows", "u8-vec-adc-rows"))) of
-                true -> 5;
-                false -> case (((Argc =:= 4) andalso (Hn =:= "f64-beam-reset")) orelse
-                    ((Argc =:= 7) andalso (Hn =:= "f64-beam-merge")) orelse
-                    ((Argc =:= 2) andalso (Hn =:= "f64-beam-pop")) orelse
-                    ((Argc =:= 3) andalso (Hn =:= "f64-beam-sort")) orelse
-                    ((Argc =:= 10) andalso (Hn =:= "f32-vec-rng-select")) orelse
-                    ((Argc =:= 10) andalso (Hn =:= "f32-beam-step")) orelse
-                    ((Argc =:= 10) andalso (Hn =:= "f32-beam-search")) orelse
-                    ((Argc =:= 4) andalso al_truthy(xa_str_in(Hn, "i64-vec-ntt", "i64-vec-pqmul")))) of
-                    true -> 0;
-                    false -> -1
+        false -> case ((Argc =:= 8) andalso (Hn =:= "u8-vec-blit-2d")) of
+            true -> 0;
+            false -> case ((Argc =:= 5) andalso (Hn =:= "u8-vec-copy")) of
+                true -> 0;
+                false -> case ((Argc =:= 7) andalso (Hn =:= "f32-vec-dot-rows")) of
+                    true -> 6;
+                    false -> case ((Argc =:= 6) andalso al_truthy(xa_str_in(Hn, "u8-vec-hamming-rows", "u8-vec-adc-rows"))) of
+                        true -> 5;
+                        false -> case (((Argc =:= 4) andalso (Hn =:= "f64-beam-reset")) orelse
+                            ((Argc =:= 7) andalso (Hn =:= "f64-beam-merge")) orelse
+                            ((Argc =:= 2) andalso (Hn =:= "f64-beam-pop")) orelse
+                            ((Argc =:= 3) andalso (Hn =:= "f64-beam-sort")) orelse
+                            ((Argc =:= 10) andalso (Hn =:= "f32-vec-rng-select")) orelse
+                            ((Argc =:= 10) andalso (Hn =:= "f32-beam-step")) orelse
+                            ((Argc =:= 10) andalso (Hn =:= "f32-beam-search")) orelse
+                            ((Argc =:= 4) andalso al_truthy(xa_str_in(Hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))) of
+                            true -> 0;
+                            false -> -1
+                        end
+                    end
                 end
             end
         end
@@ -1153,12 +1162,34 @@ xa_uq_drop_nth(Args, Tidx, I, Acc) ->
         end
     end.
 
-%% Evaluates an xa-uq-ro-upd-idx updater: borrow the other arguments read-only, then consume the updated f64-vec
+%% Borrow pairs `bs` without those naming variable `nm`, in order.
+xa_uq_drop_borrow_nm(Bs, Nm, Acc) ->
+    case (Bs =:= nil orelse Bs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (al_cdr(al_car(Bs)) =:= Nm) of
+            true -> xa_uq_drop_borrow_nm(al_cdr(Bs), Nm, Acc);
+            false -> xa_uq_drop_borrow_nm(al_cdr(Bs), Nm, al_cons(al_car(Bs), Acc))
+        end
+    end.
+
+%% Borrows the sibling arguments `ro` of an xa-uq-ro-upd-idx updater must keep alive. `u8-vec-blit-2d` and
+%% `u8-vec-copy` may also read their own bare-symbol destination as the source (an in-place move/scroll): the runtime
+%% reads every source byte before the call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
+xa_uq_ro_upd_borrows(Hn, Ro, Targ, Env) ->
+    Bs = xa_uq_collect_ro_borrows(Ro, Env, nil),
+    case (al_truthy(xa_str_in(Hn, "u8-vec-blit-2d", "u8-vec-copy")) andalso
+        is_atom(Targ) andalso
+        (not (Targ =:= nil orelse Targ =:= []))) of
+        true -> xa_uq_drop_borrow_nm(Bs, al_str(Targ), nil);
+        false -> Bs
+    end.
+
+%% Evaluates an xa-uq-ro-upd-idx updater: borrow the other arguments read-only, then consume the updated packed vector
 %% (uniqueness flows to the result, as for `f64-vec-axpy`) and reject a borrowed `!T` consumed by that target.
 xa_uq_eval_ro_upd(Hn, Args, Tidx, Env, Dead, Uid, Kstk, State) ->
     Ro = xa_uq_drop_nth(Args, Tidx, 0, nil),
     Targ = al_nth(Tidx, Args),
-    Bs = xa_uq_collect_ro_borrows(Ro, Env, nil),
+    Bs = xa_uq_ro_upd_borrows(Hn, Ro, Targ, Env),
     K3 = case (Bs =:= nil orelse Bs =:= []) of
         true -> Kstk;
         false -> al_cons(['chk-borrows', Bs], Kstk)
@@ -1177,7 +1208,16 @@ xa_uq_upd_result_base(Hn, Vbase) ->
                 true -> "f32-vec";
                 false -> case (Hn =:= "i32-vec-set") of
                     true -> "i32-vec";
-                    false -> case al_truthy(xa_str_in(Hn, "u8-vec-set", "u8-vec-copy-str")) of
+                    false -> case al_truthy(xa_str_in(
+                        Hn,
+                        "u8-vec-set",
+                        "u8-vec-set-u16",
+                        "u8-vec-set-u32",
+                        "u8-vec-set-u56",
+                        "u8-vec-copy-str",
+                        "u8-vec-copy-str-2d",
+                        "u8-vec-fill"
+                    )) of
                         true -> "u8-vec";
                         false -> case (Hn =:= "vec-set") of
                             true -> "vec";
@@ -1207,9 +1247,14 @@ xa_uq_upd_target_idx(Hn, Argc) ->
                         (Hn =:= "f32-vec-set") orelse
                         (Hn =:= "i32-vec-set") orelse
                         (Hn =:= "u8-vec-set") orelse
+                        (Hn =:= "u8-vec-set-u16") orelse
+                        (Hn =:= "u8-vec-set-u32") orelse
+                        (Hn =:= "u8-vec-set-u56") orelse
                         (Hn =:= "u8-vec-copy-str") orelse
                         (Hn =:= "map-put") orelse
                         (Hn =:= "ffi-read-f64-vec-into!"))) orelse
+                ((Argc =:= 4) andalso (Hn =:= "u8-vec-fill")) orelse
+                ((Argc =:= 5) andalso (Hn =:= "u8-vec-copy-str-2d")) orelse
                 ((Argc =:= 2) andalso ((Hn =:= "map-del") orelse (Hn =:= "del")))) of
                 true -> 0;
                 false -> -1
@@ -1923,7 +1968,7 @@ xa_uq_eval_call(Hn, Args, BorrowP, Env, Dead, Uid, Kstk, State) ->
                                                     true -> nil;
                                                     false -> al_cdr(al_cdr(Uhit))
                                                 end,
-                                                Bs_1 = xa_bor_collect_lent(Args, Pu, Env, nil),
+                                                Bs_1 = xa_bor_collect_lent(xa_nt_unproj_args(Args, xa_nth_safe(4, State), nil), Pu, Env, nil),
                                                 K1_1 = al_cons(['ret-fn', Ru], Kstk),
                                                 xa_uq_eval_fn_args(
                                                     Args,
@@ -1963,7 +2008,8 @@ xa_uq_eval_call(Hn, Args, BorrowP, Env, Dead, Uid, Kstk, State) ->
                                                                     ((Argc =:= 2) andalso al_truthy(xa_uq_ro_2arg_p(Bhn))) orelse
                                                                     ((Argc =:= 3) andalso
                                                                         al_truthy(xa_str_in(Bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) orelse
-                                                                    ((Argc =:= 4) andalso (Bhn =:= "crc32c-u8-vec")) orelse
+                                                                    ((Argc =:= 4) andalso
+                                                                        al_truthy(xa_str_in(Bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update"))) orelse
                                                                     ((Argc =:= 5) andalso
                                                                         al_truthy(xa_str_in(Bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at")))) of
                                                                     true -> xa_uq_eval_ro_args(Args, Env, Dead, Uid, Kstk, State);

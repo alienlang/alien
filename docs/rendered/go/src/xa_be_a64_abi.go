@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 140 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 213 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -56,6 +56,7 @@ func alEqual(a, b any) bool { // structural equality
 }
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -363,13 +364,16 @@ func xaBeA64RtNogcP(rtName string) bool {
 				alEqual(rtName, "rt_b_map_has_sym_raw") ||
 				alEqual(rtName, "rt_b_bytes_find_byte") ||
 				alEqual(rtName, "rt_b_recv_stash_take") ||
-				alEqual(rtName, "rt_b_shm_ring_attach"))
+				alEqual(rtName, "rt_b_shm_ring_attach") ||
+				alEqual(rtName, "rt_sha1_blocks_shani"))
 		case 22:
 			return alEqual(rtName, "rt_sha256_blocks_shani")
 		case 24:
 			return alEqual(rtName, "rt_arena_unwind_to_depth")
 		case 25:
 			return alEqual(rtName, "rt_b_bytes_find_non_ascii")
+		case 28:
+			return alEqual(rtName, "rt_b_bytes_find_html_special")
 		default:
 			return nil
 		}
@@ -386,6 +390,8 @@ func xaBeA64RtFixedArity1(rtName any) any {
 		return 4
 	} else if alTruthy(xaWordRtArity3P(rtName)) {
 		return 3
+	} else if alTruthy(xaWordRtArity5P(rtName)) {
+		return 5
 	} else {
 		__xar_case_k := alLen(rtName)
 		switch __xar_case_k {
@@ -760,7 +766,8 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 			return 2
 		} else if (alEqual(rtName, "rt_b_bytes_find_byte") ||
 			alEqual(rtName, "rt_b_bytes_patch_u32") ||
-			alEqual(rtName, "rt_ffi_f64_dot_ptr_u")) {
+			alEqual(rtName, "rt_ffi_f64_dot_ptr_u") ||
+			alEqual(rtName, "rt_sha1_blocks_shani")) {
 			return 3
 		} else if alEqual(rtName, "rt_map_get_str_range") {
 			return 4
@@ -809,6 +816,12 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 	case 27:
 		if alEqual(rtName, "rt_b_unix_read_line_bounded") {
 			return 3
+		} else {
+			return -1
+		}
+	case 28:
+		if alEqual(rtName, "rt_b_bytes_find_html_special") {
+			return 2
 		} else {
 			return -1
 		}
@@ -897,11 +910,11 @@ func xaBeA64FprId(rname any) any {
 	}
 }
 
-// Frame descriptor (26-element vector, indices 0..25):
+// Frame descriptor (28-element vector, indices 0..27):
 // (vec 'a64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
 //      stage-start saved-roots saved-raw-offs saved-rawsave-offs saved-fpsave-offs
 //      raw-off-map tmp0-off tmp1-off tmp2-off tmp3-off total-below vrep-m has-simd live-m
-//      prof-fid prof-off alloca-base alloca-map pos-after-prof xloc-map)
+//      prof-fid prof-off alloca-base alloca-map pos-after-prof xloc-map tier2-out-bytes csp-call-sites)
 // Frame accessor: whether the prologue writes a GC-scanned slot count at `[x29 - 8]`.
 func xaBeA64FrCountedP(fr any) any {
 	return alAt(fr, 1)
@@ -1025,6 +1038,26 @@ func xaBeA64FrPosAfterProf(fr any) any {
 // Frame accessor: pre-resolved `vname -> xloc` operand map built once per function.
 func xaBeA64FrXlocMap(fr any) any {
 	return alAt(fr, 25)
+}
+
+// Frame accessor: bytes of the Tier-2 outgoing argument area reserved below the frame (0 for hand-built frames), so
+// frame trimming never shrinks it.
+func xaBeA64FrTier2OutBytes(fr any) any {
+	if (alLen(fr) > 26) {
+		return alAt(fr, 26)
+	} else {
+		return 0
+	}
+}
+
+// Frame accessor: the cold-safepoint call sites `((ins . saves) ...)` of xa-be-a64-csp-call-sites (nil for hand-built
+// frames, which hold no cold-safepoint call).
+func xaBeA64FrCspCallSites(fr any) any {
+	if (alLen(fr) > 27) {
+		return alAt(fr, 27)
+	} else {
+		return nil
+	}
 }
 
 // Test whether an AIR attribute list has a truthy flag (bare attribute or `(key val)`).
@@ -1637,8 +1670,13 @@ func xaBeA64BuildFrameWithScan(airFn any, mfn any, raRes any, vrepM any, fscan a
 	totalAllocaBytes := alHead(allocaScan)
 	allocaOffsMap := alTail(allocaScan)
 	hasAlloca := (totalAllocaBytes > 0)
+	isrP := xaAirVHasAttrP(xaAirFnAttrs(airFn), "isr")
+	t2Out := xaBeA64Tier2OutBytes(airFn)
 	canFramelessBase := ((!alTruthy(forceFrameP)) &&
+		(t2Out == 0) &&
+		(!alTruthy(xaBeA64Tier2InP(airFn))) &&
 		(!alTruthy(effCounted)) &&
+		(!alTruthy(isrP)) &&
 		(!alTruthy(hasCall)) &&
 		(!alTruthy(hasSimd)) &&
 		(savedRoots == nil) &&
@@ -1669,7 +1707,36 @@ func xaBeA64BuildFrameWithScan(airFn any, mfn any, raRes any, vrepM any, fscan a
 		}
 	}()
 	rmap0 := func() any { if (n16 > 0) { return xaBeA64Map16bSlots(s16, xaBeA64AlignUp(topUsed, 16), map[any]any{}) }; return map[any]any{} }()
-	savedRawRegs := func() any { if alTruthy(effCounted) { return nil }; return savedRoots }()
+	savedRawRegs := func() any {
+		if alTruthy(effCounted) {
+			return nil
+		} else if alTruthy(isrP) {
+			return xaAppendFast(
+				savedRoots,
+				[]any{
+					"x16",
+					"x17",
+					"x1",
+					"x2",
+					"x3",
+					"x4",
+					"x5",
+					"x6",
+					"x7",
+					"x8",
+					"x9",
+					"x10",
+					"x11",
+					"x12",
+					"x13",
+					"x14",
+					"x15",
+				},
+			)
+		} else {
+			return savedRoots
+		}
+	}()
 	savedRawOffs := xaBeA64MapSavedRegs(savedRawRegs, posAfter16, nil)
 	posAfterRr := alWrap((posAfter16 + alWrap((8 * xaListLen(savedRawRegs)))))
 	savedRawsaveOffs := xaBeA64MapSavedRegs(savedRawsave, posAfterRr, nil)
@@ -1692,9 +1759,9 @@ func xaBeA64BuildFrameWithScan(airFn any, mfn any, raRes any, vrepM any, fscan a
 		if alTruthy(framelessP) {
 			return 0
 		} else if alTruthy(hasAlloca) {
-			return allocaEndPos
+			return alWrap((allocaEndPos + t2Out))
 		} else {
-			return xaBeA64AlignUp(alWrap((tmpBase + 64)), 16)
+			return alWrap((xaBeA64AlignUp(alWrap((tmpBase + 64)), 16) + t2Out))
 		}
 	}()
 	fr := []any{
@@ -1724,6 +1791,8 @@ func xaBeA64BuildFrameWithScan(airFn any, mfn any, raRes any, vrepM any, fscan a
 		allocaOffsMap,
 		posAfterProf,
 		nil,
+		t2Out,
+		xaBeA64CspCallSites(airFn, raRes),
 	}
 	return alPut(fr, 25, xaBeA64BuildXlocs(vregs, 0, nv, locMap, fr, nil))
 }
@@ -2523,12 +2592,12 @@ func xaBeA64MirUseKind(opstr any) any {
 }
 
 // Bundle per-instruction AArch64 RA use-constraint parameters (op name, arg/ret regs, FP regs, call flag).
-func xaBeA64MirMkUseCfg(opstr any, target any, fixedCallP any, retP any) any {
+func xaBeA64MirMkUseCfg(opstr any, target any, fixedCallP any, retP any, lay any) any {
 	ukind := func() any { if alTruthy(fixedCallP) { return 0 }; return xaBeA64MirUseKind(opstr) }()
 	argRegs := func() any { if alTruthy(fixedCallP) { return func() any { if alTruthy(retP) { return xaAirRaTgtRets(target) }; return xaAirRaTgtArgs(target) }() }; return nil }()
 	nTargs := func() any { if (argRegs == nil) { return 0 }; return xaListLen(argRegs) }()
 	tfp := func() any { if alTruthy(fixedCallP) { return xaAirRaTgtFp(target) }; return nil }()
-	return []any{ukind, argRegs, tfp, fixedCallP, nTargs}
+	return []any{ukind, argRegs, tfp, fixedCallP, nTargs, lay, retP}
 }
 
 // Fast O(1) first-byte check whether a normalized RA representation string is `"f64"`, `"f32"`, or `"simd"`.
@@ -2630,7 +2699,7 @@ func xaBeA64MirAddUsesRaw(rawArgs any, rawIdx any, vmap any, vrepM any, ucfg any
 				conRaw := func() any {
 					if alTruthy(fixedCallP) {
 						if alTruthy(fpOrSimd) {
-							if (fidx < 8) {
+							if alTruthy(func() any { if alTruthy(nth(6, ucfg)) { return xaAirIntFpRetRegP(nth(5, ucfg), fidx) }; return xaAirIntFpArgRegP(nth(5, ucfg), fidx) }()) {
 								return []any{alSym("fixed"), nth(fidx, tfp)}
 							} else {
 								return alSym("fp")
@@ -2675,7 +2744,7 @@ func xaBeA64MirAddUsesRaw(rawArgs any, rawIdx any, vmap any, vrepM any, ucfg any
 }
 
 // Attach AArch64 RA definition constraints (x0 for `l.sys`, x0..x7 / d0..d7 for calls/rets) to instruction defs.
-func xaBeA64MirBuildDefsLoop(dvids any, idx any, vrepM any, sysP any, trets any, nTrets any, tfp any, callOrRet any, gidx any, fidx any, acc any) any {
+func xaBeA64MirBuildDefsLoop(dvids any, idx any, vrepM any, sysP any, trets any, nTrets any, tfp any, callOrRet any, gidx any, fidx any, acc any, lay any) any {
 	if (dvids == nil) {
 		return reverse(acc)
 	} else {
@@ -2686,7 +2755,7 @@ func xaBeA64MirBuildDefsLoop(dvids any, idx any, vrepM any, sysP any, trets any,
 				return []any{alSym("fixed"), "x0"}
 			} else if alTruthy(callOrRet) {
 				if alTruthy(fpOrSimd) {
-					if (fidx < 8) {
+					if alTruthy(xaAirIntFpRetRegP(lay, fidx)) {
 						return []any{alSym("fixed"), nth(fidx, tfp)}
 					} else {
 						return alSym("fp")
@@ -2718,18 +2787,33 @@ func xaBeA64MirBuildDefsLoop(dvids any, idx any, vrepM any, sysP any, trets any,
 			gidx1,
 			fidx1,
 			alCons(xaAirRaMkDef(vid, con), acc),
+			lay,
 		)
 	}
 }
 
-// Build RA MIR definition constraints for an AArch64 instruction using its opcode and call/return ABI registers.
-func xaBeA64MirBuildDefs(dvids any, idx any, vrepM any, opstr any, target any, callP any, retP any, gidx any, fidx any, acc any) any {
+// Build RA MIR definition constraints for an AArch64 instruction using its opcode and call/return ABI registers (the
+// result half of the call's layout `lay`, nil for today's convention).
+func xaBeA64MirBuildDefs(dvids any, idx any, vrepM any, opstr any, target any, callP any, retP any, gidx any, fidx any, acc any, lay any) any {
 	callOrRet := alOr(callP, func() any { return retP })
 	sysP := ((!alTruthy(callOrRet)) && alEqual(opstr, "l.sys"))
 	trets := func() any { if alTruthy(callOrRet) { return xaAirRaTgtRets(target) }; return nil }()
 	nTrets := func() any { if alTruthy(callOrRet) { return xaListLen(trets) }; return 0 }()
 	tfp := func() any { if alTruthy(callOrRet) { return xaAirRaTgtFp(target) }; return nil }()
-	return xaBeA64MirBuildDefsLoop(dvids, idx, vrepM, sysP, trets, nTrets, tfp, callOrRet, gidx, fidx, acc)
+	return xaBeA64MirBuildDefsLoop(
+		dvids,
+		idx,
+		vrepM,
+		sysP,
+		trets,
+		nTrets,
+		tfp,
+		callOrRet,
+		gidx,
+		fidx,
+		acc,
+		lay,
+	)
 }
 
 // Check whether any vreg in a function carries an FP or SIMD representation so integer-only functions skip `vrep-m` lookups.
@@ -2785,7 +2869,7 @@ func xaBeA64MirPlainDefs(defVids any, vrepM any) any {
 	} else if ((vrepM == nil) && (alTail(defVids) == nil)) {
 		return []any{xaAirRaMkDef(alHead(defVids), alSym("any"))}
 	} else {
-		return xaBeA64MirBuildDefsLoop(defVids, 0, vrepM, nil, nil, 0, nil, nil, 0, 0, nil)
+		return xaBeA64MirBuildDefsLoop(defVids, 0, vrepM, nil, nil, 0, nil, nil, 0, 0, nil, nil)
 	}
 }
 
@@ -2836,8 +2920,23 @@ func xaBeA64MirInstOp(ins any, opstr any, c0 any, vmap any, vrepM any, target an
 			return xaAirRaMkMinst(opstr, uses, nil, clobbers, 0)
 		} else if ((c2 == 115) && alEqual(opstr, "l.sys")) {
 			uses := xaBeA64MirAddUsesRaw(rawArgs, 0, vmap, vrepM, []any{2, nil, nil, nil, 0}, 0, 0, nil, nil)
-			defs := func() any { if (defVids == nil) { return nil }; return xaBeA64MirBuildDefsLoop(defVids, 0, vrepM, true, nil, 0, nil, nil, 0, 0, nil) }()
+			defs := func() any { if (defVids == nil) { return nil }; return xaBeA64MirBuildDefsLoop(defVids, 0, vrepM, true, nil, 0, nil, nil, 0, 0, nil, nil) }()
 			return xaAirRaMkMinst(opstr, uses, defs, []any{"x0", "x1", "x2", "x3", "x4", "x5", "x8"}, 0)
+		} else if ((c2 == 105) && alEqual(opstr, "l.isa")) {
+			ka := xaAirVGetAttr(xaAirInstAttrs(ins), "isa")
+			kind := func() any { if ((!(ka == nil)) && stringp(alTail(ka))) { return alTail(ka) }; return "" }()
+			clobbers := func() any {
+				if (alEqual(kind, "a64-hvc0") || alEqual(kind, "a64-smc0")) {
+					return alCons("flags", allCallerClobs)
+				} else if (alEqual(kind, "a64-rndr") || alEqual(kind, "a64-rndrrs")) {
+					return []any{"flags"}
+				} else {
+					return nil
+				}
+			}()
+			uses := xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, nil)
+			defs := xaBeA64MirPlainDefs(defVids, vrepM)
+			return xaAirRaMkMinst(opstr, uses, defs, clobbers, 0)
 		} else {
 			uses := xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, nil)
 			defs := xaBeA64MirPlainDefs(defVids, vrepM)
@@ -2850,13 +2949,13 @@ func xaBeA64MirInstOp(ins any, opstr any, c0 any, vmap any, vrepM any, target an
 	} else if ((c0 == 99) && alEqual(opstr, "call.ext")) {
 		cargs := func() any { if (pairp(rawArgs) && pairp(alTail(rawArgs))) { return alTail(alTail(rawArgs)) }; return nil }()
 		uses := xaBeA64MirAddUsesNofixed(cargs, vmap, vrepM, nil)
-		defs := func() any { if (defVids == nil) { return nil }; return xaBeA64MirBuildDefs(defVids, 0, vrepM, opstr, target, true, nil, 0, 0, nil) }()
+		defs := func() any { if (defVids == nil) { return nil }; return xaBeA64MirBuildDefs(defVids, 0, vrepM, opstr, target, true, nil, 0, 0, nil, nil) }()
 		clobs := xaAppendFast(allCallerClobs, xaAirRaTgtRoot(target))
 		return xaAirRaMkMinst(opstr, uses, defs, clobs, 3)
 	} else if ((c0 == 99) && alEqual(opstr, "call.ext.raw")) {
 		cargs := func() any { if (pairp(rawArgs) && pairp(alTail(rawArgs))) { return alTail(alTail(rawArgs)) }; return nil }()
 		uses := xaBeA64MirAddUsesNofixed(cargs, vmap, vrepM, nil)
-		defs := func() any { if (defVids == nil) { return nil }; return xaBeA64MirBuildDefs(defVids, 0, vrepM, opstr, target, true, nil, 0, 0, nil) }()
+		defs := func() any { if (defVids == nil) { return nil }; return xaBeA64MirBuildDefs(defVids, 0, vrepM, opstr, target, true, nil, 0, 0, nil, nil) }()
 		return xaAirRaMkMinst(opstr, uses, defs, allCallerClobs, 2)
 	} else {
 		attrs := xaAirInstAttrs(ins)
@@ -2939,16 +3038,17 @@ func xaBeA64MirInstOp(ins any, opstr any, c0 any, vmap any, vrepM any, target an
 				return alAnd((!(rtCallee == nil)), func() any { return xaBeA64RtVariadicP(rtCallee) })
 			},
 		)
+		lay := func() any { if alTruthy(callP) { return xaAirIntCallLayout(ins, target) }; return nil }()
 		fixedCallP := alAnd(callP, func() any { return ((!alTruthy(cloCallP)) && (!alTruthy(varRtP))) })
 		uses := func() any {
 			if alTruthy(fixedCallP) {
-				ucfg := xaBeA64MirMkUseCfg(opstr, target, true, nil)
+				ucfg := xaBeA64MirMkUseCfg(opstr, target, true, nil, lay)
 				return xaBeA64MirAddUsesRaw(rawArgs, 0, vmap, vrepM, ucfg, 0, 0, nil, nil)
 			} else {
 				return xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, nil)
 			}
 		}()
-		defs := func() any { if (defVids == nil) { return nil }; return xaBeA64MirBuildDefs(defVids, 0, vrepM, opstr, target, callP, nil, 0, 0, nil) }()
+		defs := func() any { if (defVids == nil) { return nil }; return xaBeA64MirBuildDefs(defVids, 0, vrepM, opstr, target, callP, nil, 0, 0, nil, lay) }()
 		return xaAirRaMkMinst(opstr, uses, defs, clobbers, flags)
 	}
 }
@@ -3036,7 +3136,7 @@ func xaBeA64MirInstsRev(insts any, i any, n any, vmap any, vrepM any, target any
 // Lower all AIR blocks and terminators into RA MIR blocks while collecting `l.clo.self` vreg ids,
 // `h.case` hints, frame-retaining tailcall safepoints, and abnormal catch edges in a single pass.
 // local
-func xaBeA64MirBlocksLoopCs(blocks any, i any, n any, bmap any, bpvids any, vmap any, vrepM any, abnEdgesM any, target any, allCallerClobs any, blkAcc any, spP any, catchP any, csAcc any) any {
+func xaBeA64MirBlocksLoopCs(blocks any, i any, n any, bmap any, bpvids any, vmap any, vrepM any, abnEdgesM any, target any, allCallerClobs any, blkAcc any, spP any, catchP any, csAcc any, fnLay any) any {
 	if (i >= n) {
 		csVids := func() any { if (csAcc == nil) { return nil }; return reverse(csAcc) }()
 		mblks0 := xaAirListToVec(reverse(blkAcc))
@@ -3086,7 +3186,7 @@ func xaBeA64MirBlocksLoopCs(blocks any, i any, n any, bmap any, bpvids any, vmap
 		)
 		tmUses := func() any {
 			if alTruthy(tmFixedCallP) {
-				tmUcfg := xaBeA64MirMkUseCfg(tmOp, target, true, retP)
+				tmUcfg := xaBeA64MirMkUseCfg(tmOp, target, true, retP, xaAirIntTermLayout(tm, tmOp, fnLay, target))
 				return xaBeA64MirAddUsesRaw(tmArgs, 0, vmap, vrepM, tmUcfg, 0, 0, nil, nil)
 			} else {
 				return xaBeA64MirAddUsesNofixed(tmArgs, vmap, vrepM, nil)
@@ -3126,6 +3226,7 @@ func xaBeA64MirBlocksLoopCs(blocks any, i any, n any, bmap any, bpvids any, vmap
 			alOr(spP, func() any { return blkSp }),
 			alOr(catchP, func() any { return blkCatch }),
 			csAcc1,
+			fnLay,
 		)
 	}
 }
@@ -3147,6 +3248,7 @@ func xaBeA64MirBlocksLoop(blocks any, i any, n any, bmap any, bpvids any, vmap a
 		blkAcc,
 		spP,
 		catchP,
+		nil,
 		nil,
 	)
 	mblks0 := nth(0, res)
@@ -3422,7 +3524,8 @@ func xaBeA64MirScanInst(ins any, op any, c0 any, valtbl any, fnLblMap any, sc an
 }
 
 // Compact 7-arg fused MIR + frame/callee-mask instruction loop
-// (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map nhr-m)`).
+// (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map nhr-m fn-lay csp-ok)`); bit 1024 of
+// the seed `fmask` marks a cold block whose safepoint calls become cold safepoints (xa-be-a64-mir-cold-call).
 // local
 func xaBeA64MirInstsRevScan(insts any, i any, n any, menv any, acc any, fmask any, csSc any) any {
 	if (i >= n) {
@@ -3432,13 +3535,14 @@ func xaBeA64MirInstsRevScan(insts any, i any, n any, menv any, acc any, fmask an
 		op := xaBeA64OpStr(xaAirInstOp(ins))
 		c0 := func() any { if (alLen(op) > 0) { return alAt(op, 0) }; return 0 }()
 		vmap := alAt(menv, 3)
-		mi := xaBeA64NhrDemoteCall(
+		mi0 := xaBeA64NhrDemoteCall(
 			xaBeA64MirInstOp(ins, op, c0, vmap, alAt(menv, 4), alAt(menv, 6), alAt(menv, 7)),
 			ins,
 			op,
 			c0,
 			alAt(menv, 10),
 		)
+		mi := func() any { if ((fmask & 1024) == 0) { return mi0 }; return xaBeA64MirColdCall(op, mi0) }()
 		cs0 := alHead(csSc)
 		sc0 := alTail(csSc)
 		cs1 := func() any { if ((c0 == 108) && (alLen(op) > 2) && (alAt(op, 2) == 99) && alEqual(op, "l.clo.self")) { return xaRevPrepend(xaAirRaBridgeDstVids(xaAirInstDsts(ins), vmap, nil), cs0) }; return cs0 }()
@@ -3497,7 +3601,15 @@ func xaBeA64MirBlocksLoopScan(i any, n any, menv any, blkAcc any, bflags any, cs
 		params := alVecRef(bpvids, i)
 		insts := xaAirBlkInsts(blk)
 		ni := xaAirVNinsts(insts)
-		miRes := xaBeA64MirInstsRevScan(insts, 0, ni, menv, nil, 0, alCons(csAcc, sc))
+		miRes := xaBeA64MirInstsRevScan(
+			insts,
+			0,
+			ni,
+			menv,
+			nil,
+			func() any { if (alTruthy(coldP) && (alLen(menv) > 12) && alTruthy(alAt(menv, 12))) { return 1024 }; return 0 }(),
+			alCons(csAcc, sc),
+		)
 		minstsRev := nth(0, miRes)
 		bodyFmask := nth(1, miRes)
 		csAcc1 := nth(2, miRes)
@@ -3533,7 +3645,13 @@ func xaBeA64MirBlocksLoopScan(i any, n any, menv any, blkAcc any, bflags any, cs
 		)
 		tmUses := func() any {
 			if alTruthy(tmFixedCallP) {
-				tmUcfg := xaBeA64MirMkUseCfg(tmOp, target, true, retP)
+				tmUcfg := xaBeA64MirMkUseCfg(
+					tmOp,
+					target,
+					true,
+					retP,
+					xaAirIntTermLayout(tm, tmOp, alAt(menv, 11), target),
+				)
 				return xaBeA64MirAddUsesRaw(tmArgs, 0, vmap, vrepM, tmUcfg, 0, 0, nil, nil)
 			} else {
 				return xaBeA64MirAddUsesNofixed(tmArgs, vmap, vrepM, nil)
@@ -3624,6 +3742,12 @@ func xaBeA64BuildMirWithScan(airFn any, target any, fnLblMap any) any {
 
 // `xa-be-a64-build-mir-with-scan` with an NHR callee map `nhr-m`: direct calls to its members are not GC safepoints.
 func xaBeA64BuildMirWithScanNhr(airFn any, target any, fnLblMap any, nhrM any) any {
+	return xaBeA64BuildMirWithScanNhrCsp(airFn, target, fnLblMap, nhrM, true)
+}
+
+// `xa-be-a64-build-mir-with-scan-nhr` whose cold-block calls become cold safepoints only when the compile mode admits
+// them (`csp-on`, xa-be-a64-csp-mode-ok-p) and the function passes xa-be-a64-cold-csp-ok-p.
+func xaBeA64BuildMirWithScanNhrCsp(airFn any, target any, fnLblMap any, nhrM any, cspOn any) any {
 	blocks := xaAirFnBlocks(airFn)
 	nblks := xaAirVNblks(blocks)
 	valtbl := xaAirFnValtbl(airFn)
@@ -3662,6 +3786,8 @@ func xaBeA64BuildMirWithScanNhr(airFn any, target any, fnLblMap any, nhrM any) a
 		valtbl,
 		fnLblMap,
 		nhrM,
+		xaAirIntFnLayout(airFn, target),
+		alAnd(cspOn, func() any { return xaBeA64ColdCspOkP(airFn) }),
 	}
 	bres := xaBeA64MirBlocksLoopScan(0, nblks, menv, nil, 0, nil, []any{0, nil, nil, map[any]any{}})
 	return []any{
@@ -3725,6 +3851,7 @@ func xaBeA64BuildMir(airFn any, target any) any {
 		nil,
 		nil,
 		nil,
+		xaAirIntFnLayout(airFn, target),
 	)
 	return []any{
 		xaAirRaMkMfn(
@@ -3740,5 +3867,1357 @@ func xaBeA64BuildMir(airFn any, target any) any {
 		bmap,
 		nth(3, bres),
 	}
+}
+
+// Lower one AIR `c` instruction (`call`, `call.u`, `call.rt`, `call.ext*`, `call.clo`). A cold-safepoint call (MIR flag
+// 256, bound to its RA save plan by xa-be-a64-csp-call-sites) is wrapped inline on the main stream: saves before the
+// argument staging, then the ordinary call and result capture, then reloads and the GC save-slot nil scrub.
+func xaBeA64LowerInstOpC(ins any, ctx any, st any, opstr any, args any, dsts any, valtbl any) any {
+	saves := xaBeA64CspSiteSaves(xaBeA64FrCspCallSites(alAt(ctx, 4)), ins)
+	if (saves == nil) {
+		return xaBeA64LowerCallCore(ins, ctx, st, opstr, args, dsts, valtbl)
+	} else {
+		fr := alAt(ctx, 4)
+		st1 := []any{xaBeA64EmitCspSavesColdOnto(saves, fr, nth(0, st)), nth(1, st), nth(2, st)}
+		st2 := xaBeA64LowerCallCore(ins, ctx, st1, opstr, args, dsts, valtbl)
+		h1 := xaBeA64EmitCspReloadsColdOnto(saves, fr, nth(0, st2))
+		return []any{xaBeA64EmitCspScrubGcColdOnto(saves, fr, nil, h1), nth(1, st2), nth(2, st2)}
+	}
+}
+
+// Ordinary lowering of one AIR `c` instruction; direct calls stage arguments and receive results only through the
+// B-owned xa-be-a64-call-stage-args / xa-be-a64-call-recv protocol helpers.
+func xaBeA64LowerCallCore(ins any, ctx any, st any, opstr any, args any, dsts any, valtbl any) any {
+	fnLblMap := alAt(ctx, 0)
+	dataMap := alAt(ctx, 1)
+	locMap := alAt(ctx, 2)
+	vmap := alAt(ctx, 3)
+	fr := alAt(ctx, 4)
+	if (alEqual(opstr, "call") || alEqual(opstr, "call.u")) {
+		cname := xaAirVCalleeName(args)
+		flbl := xaBeA64FnLbl(cname, fnLblMap)
+		useCntM := alAt(ctx, 8)
+		st0 := func() any { if alTruthy(xaBeA64DstsNeedMvP(dsts, useCntM, nil)) { return xaBeA64Emit([]any{alSym("str-x"), 31, 28, 224}, st) }; return st }()
+		st1 := func() any {
+			__th_1 := st0
+			__th_2 := xaBeA64CallStageArgs(ins, args, valtbl, locMap, vmap, fr, dataMap, __th_1)
+			return xaBeA64Emit([]any{alSym("bl"), flbl}, __th_2)
+		}()
+		return xaBeA64CallRecv(ins, dsts, locMap, vmap, fr, useCntM, st1)
+	} else if alEqual(opstr, "call.rt") {
+		return xaBeA64EmitCallRtEx(dsts, args, locMap, vmap, fr, valtbl, dataMap, alAt(ctx, 8), st)
+	} else if (alEqual(opstr, "call.ext") || alEqual(opstr, "call.ext.raw")) {
+		cmodC := func() any { if (alLen(ctx) > 13) { return alAt(ctx, 13) }; return nil }()
+		td := func() any { if (cmodC == nil) { return nil }; return xaCmodTargetDesc(cmodC) }()
+		return xaBeA64EmitCallExt(
+			alEqual(opstr, "call.ext.raw"),
+			dsts,
+			args,
+			locMap,
+			vmap,
+			fr,
+			valtbl,
+			dataMap,
+			cmodC,
+			td,
+			st,
+		)
+	} else if alEqual(opstr, "call.clo") {
+		return xaBeA64EmitCallCloEx(dsts, args, locMap, vmap, fr, valtbl, dataMap, alAt(ctx, 8), st)
+	} else {
+		panic(alCat("Unsupported AIR-L instruction in xa_be_a64: ", opstr))
+	}
+}
+
+// True for an AIR opcode string A1 may turn into a cold safepoint call.
+func xaBeA64CspCallOpP(op any) any {
+	return (alEqual(op, "call") || alEqual(op, "call.u") || alEqual(op, "call.rt"))
+}
+
+// True when instructions [i, n) open no catch or arena region (`h.catch.enter`, `h.arena.enter`, `h.arena.exit`).
+func xaBeA64CspInstsOkP(insts any, i any, n any) any {
+	if (i >= n) {
+		return true
+	} else if alTruthy(func() any {
+		op := xaBeA64OpStr(xaAirInstOp(xaAirVInstAt(insts, i)))
+		return (alEqual(op, "h.catch.enter") || alEqual(op, "h.arena.enter") || alEqual(op, "h.arena.exit"))
+	}()) {
+		return nil
+	} else {
+		return xaBeA64CspInstsOkP(insts, alWrap((i + 1)), n)
+	}
+}
+
+// True when blocks [i, n) hold no `handler` block and no catch or arena region.
+func xaBeA64CspBlksOkP(blocks any, i any, n any) any {
+	if (i >= n) {
+		return true
+	} else if alTruthy(func() any {
+		ba := xaAirBlkAttrs(xaAirVBlkAt(blocks, i))
+		return alAnd(pairp(ba), func() any { return xaAirVHasAttrP(ba, "handler") })
+	}()) {
+		return nil
+	} else if (!(alTruthy(func() any {
+		insts := xaAirBlkInsts(xaAirVBlkAt(blocks, i))
+		return xaBeA64CspInstsOkP(insts, 0, xaAirVNinsts(insts))
+	}()))) {
+		return nil
+	} else {
+		return xaBeA64CspBlksOkP(blocks, alWrap((i + 1)), n)
+	}
+}
+
+// Count the instructions of blocks [i, n) that are `eq` to `ins` (shared instruction objects bind ambiguously).
+func xaBeA64CspCountEq(blocks any, i any, n any, ins any, k any) any {
+	if (i >= n) {
+		return k
+	} else {
+		insts := xaAirBlkInsts(xaAirVBlkAt(blocks, i))
+		return xaBeA64CspCountEq(
+			blocks,
+			alWrap((i + 1)),
+			n,
+			ins,
+			xaBeA64CspCountEqInsts(insts, 0, xaAirVNinsts(insts), ins, k),
+		)
+	}
+}
+
+// Count the instructions of insts[i, n) that are `eq` to `ins`, added to `k`.
+func xaBeA64CspCountEqInsts(insts any, i any, n any, ins any, k any) any {
+	if (i >= n) {
+		return k
+	} else if alEq(xaAirVInstAt(insts, i), ins) {
+		return xaBeA64CspCountEqInsts(insts, alWrap((i + 1)), n, ins, alWrap((k + 1)))
+	} else {
+		return xaBeA64CspCountEqInsts(insts, alWrap((i + 1)), n, ins, k)
+	}
+}
+
+// True when no candidate call in insts[i, n) (a cold block's instructions) is an instruction object shared with another
+// position of `blocks`; the emitter binds a call to its save plan by object identity, so sharing turns conversion off.
+func xaBeA64CspColdUnsharedP(insts any, i any, n any, blocks any, nb any) any {
+	if (i >= n) {
+		return true
+	} else if alTruthy(func() any {
+		ins := xaAirVInstAt(insts, i)
+		return alAnd(
+			xaBeA64CspCallOpP(xaBeA64OpStr(xaAirInstOp(ins))),
+			func() any {
+				return (xaBeA64CspCountEq(blocks, 0, nb, ins, 0) > 1)
+			},
+		)
+	}()) {
+		return nil
+	} else {
+		return xaBeA64CspColdUnsharedP(insts, alWrap((i + 1)), n, blocks, nb)
+	}
+}
+
+// True when every cold block of [i, n) satisfies xa-be-a64-csp-cold-unshared-p.
+func xaBeA64CspBlksUnsharedP(blocks any, i any, n any) any {
+	if (i >= n) {
+		return true
+	} else if alTruthy(func() any {
+		blk := xaAirVBlkAt(blocks, i)
+		return alAnd(
+			pairp(xaAirBlkAttrs(blk)),
+			func() any {
+				return alAnd(
+					xaAirVHasAttrP(xaAirBlkAttrs(blk), "cold"),
+					func() any {
+						return (!(alTruthy(xaBeA64CspColdUnsharedP(xaAirBlkInsts(blk), 0, xaAirVNinsts(xaAirBlkInsts(blk)), blocks, n))))
+					},
+				)
+			},
+		)
+	}()) {
+		return nil
+	} else {
+		return xaBeA64CspBlksUnsharedP(blocks, alWrap((i + 1)), n)
+	}
+}
+
+// Function-level gate of A1 cold-safepoint calls: no handler, catch or arena region, no ISR or preemptive-ACR attribute,
+// and no cold candidate call sharing its instruction object with another position.
+func xaBeA64ColdCspOkP(airFn any) any {
+	attrs := xaAirFnAttrs(airFn)
+	blocks := xaAirFnBlocks(airFn)
+	nb := xaAirVNblks(blocks)
+	return alAnd(
+		(!(alTruthy(xaAirVHasAttrP(attrs, "isr")))),
+		func() any {
+			return alAnd(
+				(!(alTruthy(xaAirVHasAttrP(attrs, "acr-preempt")))),
+				func() any {
+					return alAnd(
+						xaBeA64CspBlksOkP(blocks, 0, nb),
+						func() any {
+							return xaBeA64CspBlksUnsharedP(blocks, 0, nb)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Compile-mode gate of A1 cold-safepoint calls: off for the O(N) fast allocator and sandboxed compiles (`fast-ra-p`,
+// the sandbox flag) and for every ACR compile (preemptive by its cflags, cooperative by the ACR builtin closure labels
+// xa-acr-rt-bclo-fn-lbls adds to its function label map), whose cold calls stay ordinary calls.
+func xaBeA64CspModeOkP(cmod any, fastRaP any, fnLblMap any) any {
+	return (!(alTruthy(fastRaP) ||
+		alTruthy(xaCmodSandboxP(cmod)) ||
+		alTruthy(xaCmodAcrPreemptP(cmod)) ||
+		((!(fnLblMap == nil)) && (!numberp(fnLblMap)) && (!(alGet(fnLblMap, "__acr_b_self") == nil)))))
+}
+
+// Turn the MIR of a `call`, `call.u` or `call.rt` in a cold block into a cold safepoint (flag 256, no clobbers) when its
+// safepoint bit `1` survived NHR demotion and its call bit `2` is set; every other instruction is returned unchanged.
+func xaBeA64MirColdCall(op any, mi any) any {
+	fl := xaAirRaMinstFlags(mi)
+	if (((fl & 259) == 3) && alTruthy(xaBeA64CspCallOpP(op))) {
+		return xaAirRaMkMinst(alVecRef(mi, 0), alVecRef(mi, 1), alVecRef(mi, 2), nil, (fl | 256))
+	} else {
+		return mi
+	}
+}
+
+// Save entries bound to the AIR call object `ins` in the frame's cold-safepoint call sites, or nil.
+func xaBeA64CspSiteSaves(sites any, ins any) any {
+	if (sites == nil) {
+		return nil
+	} else if alEq(alHead(alHead(sites)), ins) {
+		return alTail(alHead(sites))
+	} else {
+		return xaBeA64CspSiteSaves(alTail(sites), ins)
+	}
+}
+
+// Walk insts[i, n) of one block starting at linear position `bstart`: `(sites . bound)` with each call whose position
+// `bstart + 2*(i+1)` holds a plan entry in `pm` consed onto `sites`, and every bound position (call or `l.alloc`)
+// counted in `bound`.
+func xaBeA64CspSitesInsts(insts any, i any, n any, bstart any, pm any, sites any, bound any) any {
+	if (i >= n) {
+		return alCons(sites, bound)
+	} else {
+		ipos := alWrap((bstart + alWrap((2 * alWrap((i + 1))))))
+		saves := alGet(pm, ipos)
+		if (saves == nil) {
+			return xaBeA64CspSitesInsts(insts, alWrap((i + 1)), n, bstart, pm, sites, bound)
+		} else {
+			ins := xaAirVInstAt(insts, i)
+			op := xaBeA64OpStr(xaAirInstOp(ins))
+			if alTruthy(xaBeA64CspCallOpP(op)) {
+				return xaBeA64CspSitesInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					bstart,
+					pm,
+					alCons(alCons(ins, saves), sites),
+					alWrap((bound + 1)),
+				)
+			} else if alEqual(op, "l.alloc") {
+				return xaBeA64CspSitesInsts(insts, alWrap((i + 1)), n, bstart, pm, sites, alWrap((bound + 1)))
+			} else {
+				return xaBeA64CspSitesInsts(insts, alWrap((i + 1)), n, bstart, pm, sites, bound)
+			}
+		}
+	}
+}
+
+// Walk blocks [i, n) with xa-be-a64-csp-sites-insts using the RA block spans `spans`.
+func xaBeA64CspSitesBlks(blocks any, i any, n any, spans any, pm any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		bs := alGet(spans, i)
+		insts := xaAirBlkInsts(xaAirVBlkAt(blocks, i))
+		return xaBeA64CspSitesBlks(
+			blocks,
+			alWrap((i + 1)),
+			n,
+			spans,
+			pm,
+			func() any { if (bs == nil) { return acc }; return xaBeA64CspSitesInsts(insts, 0, xaAirVNinsts(insts), alHead(bs), pm, alHead(acc), alTail(acc)) }(),
+		)
+	}
+}
+
+// Bind every cold-safepoint call of `air-fn` to its RA save entries: `((ins . saves) ...)`, nil without a save plan.
+// Fails the compile when a plan position names no `l.alloc` and no A1 call, so a plan can never be silently dropped.
+func xaBeA64CspCallSites(airFn any, raRes any) any {
+	plan := xaAirRaResSavePlan(raRes)
+	if (plan == nil) {
+		return nil
+	} else {
+		pm := xaBeA64SavePlanMap(plan, map[any]any{})
+		blocks := xaAirFnBlocks(airFn)
+		r := xaBeA64CspSitesBlks(
+			blocks,
+			0,
+			xaAirVNblks(blocks),
+			xaAirRaIvinfoBlkSpans(xaAirRaResIvinfo(raRes)),
+			pm,
+			alCons(nil, 0),
+		)
+		if (alTail(r) == alLen(pm)) {
+			return alHead(r)
+		} else {
+			panic(alCat("A64 cold safepoint: save plan position bound to no l.alloc or call in ", xaAirFnName(airFn)))
+		}
+	}
+}
+
+// Collect all rodata pool labels referenced by `adr-lbl`/`adrp`/`add-lo12` in AArch64 MIR `insts`.
+func xaBeA64T2CollectRoLbls(insts any, acc any) any {
+	if (insts == nil) {
+		return acc
+	} else {
+		ins := alHead(insts)
+		op := func() any { if pairp(ins) { return alHead(ins) }; return nil }()
+		lbl := func() any {
+			if ((alEq(op, alSym("adr-lbl")) || alEq(op, alSym("adrp"))) &&
+				(xaListLen(ins) >= 3) &&
+				stringp(nth(2, ins))) {
+				return nth(2, ins)
+			} else if (alEq(op, alSym("add-lo12")) && (xaListLen(ins) >= 4) && stringp(nth(3, ins))) {
+				return nth(3, ins)
+			} else {
+				return nil
+			}
+		}()
+		return xaBeA64T2CollectRoLbls(
+			alTail(insts),
+			func() any { if stringp(lbl) { return alPut(acc, lbl, true) }; return acc }(),
+		)
+	}
+}
+
+// Scan reversed `xcmdata` for immutable 8B AArch64 pool entries `(50) (0 lbl) (46 bits)` whose `lbl` is in `want`.
+func xaBeA64T2RodataScan(xs any, want any, seen any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		d0 := alHead(xs)
+		r1 := alTail(xs)
+		if (pairp(d0) &&
+			alEq(alHead(d0), 46) &&
+			numberp(alHead(alTail(d0))) &&
+			pairp(r1) &&
+			pairp(alHead(r1)) &&
+			alEq(alHead(alHead(r1)), 0) &&
+			stringp(alHead(alTail(alHead(r1)))) &&
+			alHas(want, alHead(alTail(alHead(r1)))) &&
+			(!(alHas(seen, alHead(alTail(alHead(r1)))))) &&
+			pairp(alTail(r1)) &&
+			alEqual(alHead(alTail(r1)), []any{50})) {
+			lbl := alHead(alTail(alHead(r1)))
+			bits := alHead(alTail(d0))
+			row := alCat(" (", alCat(xaIrSexpEsc(lbl), alCat(" ", alCat(alStr(bits), ")"))))
+			return xaBeA64T2RodataScan(alTail(r1), want, alPut(seen, lbl, true), alCat(row, acc))
+		} else {
+			return xaBeA64T2RodataScan(r1, want, seen, acc)
+		}
+	}
+}
+
+// Format optional ` (rodata (LBL BITS) ...)` evidence section for AArch64 rodata constants referenced in `ir-list`.
+func xaBeA64T2FmtRodata(irList any, xcmdata any) any {
+	if (xcmdata == nil) {
+		return ""
+	} else {
+		want := xaBeA64T2CollectRoLbls(irList, map[any]any{})
+		if (alLen(want) == 0) {
+			return ""
+		} else {
+			rows := xaBeA64T2RodataScan(xcmdata, want, map[any]any{}, "")
+			if alEqual(rows, "") {
+				return ""
+			} else {
+				return alCat(" (rodata", alCat(rows, ")"))
+			}
+		}
+	}
+}
+
+// Root symbol of AArch64 MIR dumps: the versioned `xa-air-a64-mir-dump-v2` whose entries carry mandatory evidence.
+func xaBeA64MirDumpRoot() any {
+	return "xa-air-a64-mir-dump-v2"
+}
+
+// Text appended to one AArch64 dump entry for AIR function `afn`, MIR `ir-list` and `xcmdata`: combines the `csp-v1`
+// section with xa-be-a64-tier2-dump-ev and optional `(rodata ...)` for Tier-2 out-slot pool constants.
+func xaBeA64MirDumpEvData(afn any, irList any, xcmdata any) any {
+	t2 := func() any { if (afn == nil) { return "" }; return xaBeA64Tier2DumpEv(afn, irList) }()
+	csp := xaBeA64CspEvText(xaAirListToVec(irList))
+	ro := func() any { if ((!(alEqual(t2, ""))) && (xaBeA64Tier2OutBytes(afn) > 0)) { return xaBeA64T2FmtRodata(irList, xcmdata) }; return "" }()
+	return alCat(" (ev 1 ", alCat(csp, func() any { if alEqual(t2, "") { return ")" }; return alCat(" ", alCat(t2, alCat(ro, ")"))) }()))
+}
+
+// Text appended to one AArch64 dump entry for AIR function `afn` and its final MIR `ir-list` without rodata pool data.
+func xaBeA64MirDumpEv(afn any, irList any) any {
+	return xaBeA64MirDumpEvData(afn, irList, nil)
+}
+
+// Header of a Typed Alien-S AArch64 MIR dump in `mode`: the versioned `-v2` root with no AIR-H and no AIR-L text (the
+// verified module `air-l` is a privileged Layer-0 module, which alien-ir-verify refuses to check as user AIR-L), so its
+// entries carry the AIR-free csp-v1 evidence (empty binding, no site).
+func xaBeA64MirDumpHead(mode any, airH any, airL any) any {
+	return alCat("(xa-air-a64-mir-dump-v2 \"", alCat(mode, "\" nil nil\n"))
+}
+
+// True for a machine instruction that ends a straight-line run: a label, branch, call, return or trap.
+func xaBeA64CspEvCutP(ins any) any {
+	__xar_case_k := alHead(ins)
+	switch __xar_case_k {
+	case alSym("lbl"), alSym("b"), alSym("b-far"), alSym("bcond"), alSym("bcond-far"), alSym("cbz"), alSym("cbz-far"), alSym("cbnz"), alSym("cbnz-far"), alSym("tbz"), alSym("tbz-far"), alSym("tbnz"), alSym("tbnz-far"), alSym("ret"), alSym("br"), alSym("bl"), alSym("blr"), alSym("brk"):
+		return true
+	default:
+		return nil
+	}
+}
+
+// Noreturn routine set of the evidence (`bl` of one followed by `brk #0` is a `(rt trap)`): every `rt_err_*` and the
+// bounds, divide, stack, fuel, capability, out-of-memory and fatal traps. alien-ir-verify keeps the same set.
+func xaBeA64CspEvNoreturnP(lbl any) any {
+	return alAnd(
+		stringp(lbl),
+		func() any {
+			return alOr(
+				alAnd((alLen(lbl) >= 7), func() any { return stringEqAt(lbl, 0, "rt_err_") }),
+				func() any {
+					return (alEqual(lbl, "rt_prim_oob") ||
+						alEqual(lbl, "rt_prim_oob_val") ||
+						alEqual(lbl, "rt_div_zero") ||
+						alEqual(lbl, "rt_sb_stack_err") ||
+						alEqual(lbl, "rt_sandbox_fuel_err") ||
+						alEqual(lbl, "rt_sb_cap_err") ||
+						alEqual(lbl, "rt_gc_oom") ||
+						alEqual(lbl, "rt_fatal_str"))
+				},
+			)
+		},
+	)
+}
+
+// Constant held by GPR `r` at index `k` from a `movz`/`movk` chain in v[i, k) of a prologue region (xzr is 0), or -1
+// when unknown; an `add`/`sub` into `r` forgets it.
+func xaBeA64CspEvConst(v any, i any, k any, r any, acc any) any {
+	if (r == 31) {
+		return 0
+	} else if (i >= k) {
+		return acc
+	} else {
+		ins := alAt(v, i)
+		return xaBeA64CspEvConst(
+			v,
+			alWrap((i + 1)),
+			k,
+			r,
+			func() any {
+				if (alEq(alHead(ins), alSym("movz")) && alEqual(nth(1, ins), r)) {
+					return alWrap(alShl(nth(2, ins), alWrap((16 * nth(3, ins)))))
+				} else if (alEq(alHead(ins), alSym("movk")) && alEqual(nth(1, ins), r) && (acc >= 0)) {
+					return (alWrap((acc - (acc & alWrap(alShl(65535, alWrap((16 * nth(3, ins)))))))) | alWrap(alShl(nth(2, ins), alWrap((16 * nth(3, ins))))))
+				} else if ((alEq(alHead(ins), alSym("add-i")) ||
+						alEq(alHead(ins), alSym("sub-i")) ||
+						alEq(alHead(ins), alSym("sub-i12"))) &&
+					alEqual(nth(1, ins), r)) {
+					return -1
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Index of the first `(stp-pre 29 30 31 -2)` frame push in v[i, n), or -1.
+func xaBeA64CspEvPush(v any, i any, n any) any {
+	if (i >= n) {
+		return -1
+	} else if alEqual(alAt(v, i), []any{alSym("stp-pre"), 29, 30, 31, -2}) {
+		return i
+	} else {
+		return xaBeA64CspEvPush(v, alWrap((i + 1)), n)
+	}
+}
+
+// `(base lo . hi)` byte span of a store (stur/str x/d/w/h/b/s/q, stp-off, stp-d-off, stp-q-off), else nil.
+func xaBeA64CspEvStSpan(ins any) any {
+	__xar_case_k := alHead(ins)
+	switch __xar_case_k {
+	case alSym("stur-x"), alSym("str-x"), alSym("stur-d"), alSym("str-d"):
+		return alCons(nth(2, ins), alCons(nth(3, ins), alWrap((nth(3, ins) + 8))))
+	case alSym("stur-w"), alSym("str-w"), alSym("stur-s"), alSym("str-s"):
+		return alCons(nth(2, ins), alCons(nth(3, ins), alWrap((nth(3, ins) + 4))))
+	case alSym("stur-h"), alSym("str-h"):
+		return alCons(nth(2, ins), alCons(nth(3, ins), alWrap((nth(3, ins) + 2))))
+	case alSym("stur-b"), alSym("str-b"):
+		return alCons(nth(2, ins), alCons(nth(3, ins), alWrap((nth(3, ins) + 1))))
+	case alSym("stur-q"), alSym("str-q"):
+		return alCons(nth(2, ins), alCons(nth(3, ins), alWrap((nth(3, ins) + 16))))
+	case alSym("stp-off"), alSym("stp-d-off"):
+		return alCons(nth(3, ins), alCons(alWrap((8 * nth(4, ins))), alWrap((alWrap((8 * nth(4, ins))) + 16))))
+	case alSym("stp-q-off"):
+		return alCons(nth(3, ins), alCons(alWrap((16 * nth(4, ins))), alWrap((alWrap((16 * nth(4, ins))) + 32))))
+	default:
+		return nil
+	}
+}
+
+// Association pair of key `k` in alist `xs`, or nil.
+func xaBeA64CspEvAssq(k any, xs any) any {
+	if (xs == nil) {
+		return nil
+	} else if alEqual(alHead(alHead(xs)), k) {
+		return alHead(xs)
+	} else {
+		return xaBeA64CspEvAssq(k, alTail(xs))
+	}
+}
+
+// `(lo . hi)` x29-relative span of store `ins` under the x29-derived address registers `xb`, or nil.
+func xaBeA64CspEvFspan(ins any, xb any) any {
+	sp := xaBeA64CspEvStSpan(ins)
+	base := func() any { if pairp(sp) { return alHead(sp) }; return -1 }()
+	hit := xaBeA64CspEvAssq(base, xb)
+	adj := func() any {
+		if alEqual(base, 29) {
+			return 0
+		} else if pairp(hit) {
+			return alTail(hit)
+		} else {
+			return nil
+		}
+	}()
+	if (adj == nil) {
+		return nil
+	} else {
+		return alCons(alWrap((adj + alHead(alTail(sp)))), alWrap((adj + alTail(alTail(sp)))))
+	}
+}
+
+// `xb` without the entries of register `r` (order kept).
+func xaBeA64CspEvXbDrop(r any, xb any) any {
+	return xaBeA64CspEvXbDropAcc(r, xb, nil)
+}
+
+// Tail loop of xa-be-a64-csp-ev-xb-drop accumulating the kept entries in reverse on `acc`.
+func xaBeA64CspEvXbDropAcc(r any, xb any, acc any) any {
+	if (xb == nil) {
+		return reverse(acc)
+	} else if alEqual(alHead(alHead(xb)), r) {
+		return xaBeA64CspEvXbDropAcc(r, alTail(xb), acc)
+	} else {
+		return xaBeA64CspEvXbDropAcc(r, alTail(xb), alCons(alHead(xb), acc))
+	}
+}
+
+// `xb` after a prologue-region instruction: `add-i`/`sub-i`/`add-i12`/`sub-i12 x16|x17, base, #imm` from x29 or a
+// recorded x16/x17 frame address record a frame address (`i12` forms shifted by 12); any other write of x16/x17
+// forgets one. alien-ir-verify tracks the same addresses.
+func xaBeA64CspEvXbStep(ins any, xb any) any {
+	op := alHead(ins)
+	d := nth(1, ins)
+	sc := func() any { if (alEq(op, alSym("add-i12")) || alEq(op, alSym("sub-i12"))) { return 4096 }; return 1 }()
+	b := func() any {
+		if (!(numberp(nth(2, ins)))) {
+			return nil
+		} else if (nth(2, ins) == 29) {
+			return 0
+		} else {
+			h := xaBeA64CspEvAssq(nth(2, ins), xb)
+			if pairp(h) {
+				return alTail(h)
+			} else {
+				return nil
+			}
+		}
+	}()
+	if (!(alEqual(d, 16) || alEqual(d, 17))) {
+		return xb
+	} else if ((!(b == nil)) && (alEq(op, alSym("add-i")) || alEq(op, alSym("add-i12")))) {
+		return alCons(alCons(d, alWrap((b + alWrap((sc * nth(3, ins)))))), xaBeA64CspEvXbDrop(d, xb))
+	} else if ((!(b == nil)) && (alEq(op, alSym("sub-i")) || alEq(op, alSym("sub-i12")))) {
+		return alCons(alCons(d, alWrap((b - alWrap((sc * nth(3, ins)))))), xaBeA64CspEvXbDrop(d, xb))
+	} else if pairp(xaBeA64CspEvStSpan(ins)) {
+		return xb
+	} else {
+		return xaBeA64CspEvXbDrop(d, xb)
+	}
+}
+
+// True when vector register `r` holds a nil vector at `j`: its last `v-dup-gpr` in v(p, j] reads a GPR holding 7.
+func xaBeA64CspEvVnilP(v any, p any, j any, r any) any {
+	if (j <= p) {
+		return nil
+	} else if alTruthy(func() any {
+		ins := alAt(v, j)
+		return (alEq(alHead(ins), alSym("v-dup-gpr")) && alEqual(nth(2, ins), r))
+	}()) {
+		return (xaBeA64CspEvConst(v, alWrap((p + 1)), j, nth(3, alAt(v, j)), -1) == 7)
+	} else {
+		return xaBeA64CspEvVnilP(v, p, alWrap((j - 1)), r)
+	}
+}
+
+// True when GPR `r` may source the prologue word at x29 offset `woff` (nil when unknown) at index `i` (push at `p`):
+// `xzr`, a callee-saved GPR `x19..x25`, or `x16`/`x17` holding nil (7), or any known constant for the header word.
+func xaBeA64CspEvProSrcOk(v any, p any, i any, r any, woff any) any {
+	if (!numberp(r)) {
+		return nil
+	} else if ((r == 31) || ((r >= 19) && (r <= 25))) {
+		return true
+	} else if ((r == 16) || (r == 17)) {
+		c := xaBeA64CspEvConst(v, alWrap((p + 1)), i, r, -1)
+		if alEqual(woff, -8) {
+			return (c >= 0)
+		} else {
+			return (c == 7)
+		}
+	} else {
+		return nil
+	}
+}
+
+// True for a callee-saved FP register `d8..d15`.
+func xaBeA64CspEvFpsaveP(r any) any {
+	return (numberp(r) && (r >= 8) && (r <= 15))
+}
+
+// True for a non-store instruction of the frame-setup sequence: frame pointer and stack adjustments, `x16`/`x17`
+// constants and frame addresses, and the nil vector.
+func xaBeA64CspEvProOpP(ins any) any {
+	__xar_case_k := alHead(ins)
+	switch __xar_case_k {
+	case alSym("mov-rr"):
+		return alEqual(ins, []any{alSym("mov-rr"), 29, 31})
+	case alSym("sub-i"), alSym("sub-i12"):
+		return ((alEqual(nth(1, ins), 31) && alEqual(nth(2, ins), 31)) ||
+			((alEqual(nth(1, ins), 16) || alEqual(nth(1, ins), 17)) && alEqual(nth(2, ins), 29)))
+	case alSym("add-i"):
+		return ((alEqual(nth(1, ins), 16) || alEqual(nth(1, ins), 17)) && alEqual(nth(2, ins), 29))
+	case alSym("sub-ext"):
+		return (alEqual(nth(1, ins), 31) && alEqual(nth(2, ins), 31))
+	case alSym("movz"), alSym("movk"):
+		return (alEqual(nth(1, ins), 16) || alEqual(nth(1, ins), 17))
+	case alSym("v-dup-gpr"):
+		return (alEqual(nth(3, ins), 16) || alEqual(nth(3, ins), 17))
+	default:
+		return nil
+	}
+}
+
+// True for the instruction at `i` of the prologue region of the push at `p` (`xb`: x29-derived address registers): a
+// frame-setup operation (xa-be-a64-csp-ev-pro-op-p), a frame store of prologue sources (xa-be-a64-csp-ev-pro-src-ok,
+// `d8..d15`, nil vectors) or the uncounted `stp Rt, xzr, [x29, #-16]` raw save. alien-ir-verify recognizes the same
+// region.
+func xaBeA64CspEvProP(v any, p any, i any, xb any) any {
+	ins := alAt(v, i)
+	fs := xaBeA64CspEvFspan(ins, xb)
+	w0 := func() any { if pairp(fs) { return alHead(fs) }; return nil }()
+	w1 := func() any { if pairp(fs) { return alWrap((alHead(fs) + 8)) }; return nil }()
+	__xar_case_k := alHead(ins)
+	switch __xar_case_k {
+	case alSym("stur-x"), alSym("str-x"):
+		return alAnd(pairp(fs), func() any { return xaBeA64CspEvProSrcOk(v, p, i, nth(1, ins), w0) })
+	case alSym("stp-off"):
+		return alAnd(
+			pairp(fs),
+			func() any {
+				return alOr(
+					(alEqual(nth(2, ins), 31) && alEqual(nth(3, ins), 29) && alEqual(nth(4, ins), -2)),
+					func() any {
+						return alAnd(
+							xaBeA64CspEvProSrcOk(v, p, i, nth(1, ins), w0),
+							func() any {
+								return xaBeA64CspEvProSrcOk(v, p, i, nth(2, ins), w1)
+							},
+						)
+					},
+				)
+			},
+		)
+	case alSym("stur-d"), alSym("str-d"):
+		return alAnd(pairp(fs), func() any { return xaBeA64CspEvFpsaveP(nth(1, ins)) })
+	case alSym("stp-d-off"):
+		return alAnd(
+			pairp(fs),
+			func() any {
+				return alAnd(xaBeA64CspEvFpsaveP(nth(1, ins)), func() any { return xaBeA64CspEvFpsaveP(nth(2, ins)) })
+			},
+		)
+	case alSym("stur-q"), alSym("str-q"):
+		return alAnd(pairp(fs), func() any { return xaBeA64CspEvVnilP(v, p, alWrap((i - 1)), nth(1, ins)) })
+	case alSym("stp-q-off"):
+		return alAnd(
+			pairp(fs),
+			func() any {
+				return alAnd(
+					xaBeA64CspEvVnilP(v, p, alWrap((i - 1)), nth(1, ins)),
+					func() any {
+						return xaBeA64CspEvVnilP(v, p, alWrap((i - 1)), nth(2, ins))
+					},
+				)
+			},
+		)
+	default:
+		return xaBeA64CspEvProOpP(ins)
+	}
+}
+
+// First index at or after `i` outside the prologue region of the push at `p`, or n.
+func xaBeA64CspEvProEnd(v any, p any, i any, n any, xb any) any {
+	if (i >= n) {
+		return n
+	} else if alTruthy(xaBeA64CspEvProP(v, p, i, xb)) {
+		return xaBeA64CspEvProEnd(v, p, alWrap((i + 1)), n, xaBeA64CspEvXbStep(alAt(v, i), xb))
+	} else {
+		return i
+	}
+}
+
+// Index of the count-header store (span covering `[x29 - 8, x29)`) in the region v[i, e), or -1.
+func xaBeA64CspEvHdr(v any, i any, e any, xb any) any {
+	if (i >= e) {
+		return -1
+	} else {
+		fs := xaBeA64CspEvFspan(alAt(v, i), xb)
+		if (pairp(fs) && (alHead(fs) < 0) && (alTail(fs) > -8)) {
+			return i
+		} else {
+			return xaBeA64CspEvHdr(v, alWrap((i + 1)), e, xaBeA64CspEvXbStep(alAt(v, i), xb))
+		}
+	}
+}
+
+// Index of the last store into `[x29 - 8*(N+1), x29)` in the region v[i, e), at least `last`.
+func xaBeA64CspEvPend(v any, i any, e any, nn any, last any, xb any) any {
+	if (i >= e) {
+		return last
+	} else {
+		fs := xaBeA64CspEvFspan(alAt(v, i), xb)
+		return xaBeA64CspEvPend(
+			v,
+			alWrap((i + 1)),
+			e,
+			nn,
+			func() any { if (pairp(fs) && (alHead(fs) < 0) && (alTail(fs) > alWrap((-8 * alWrap((nn + 1)))))) { return i }; return last }(),
+			xaBeA64CspEvXbStep(alAt(v, i), xb),
+		)
+	}
+}
+
+// Slot count written by the header store at `h` (push at `p`): the constant of `Rt2` of `stp Rt1, Rt2, [x29, #-16]`
+// or of `Rt` of `stur Rt, [x29, #-8]`, else 0.
+func xaBeA64CspEvHdrCount(v any, p any, h any) any {
+	ins := alAt(v, h)
+	if (alEq(alHead(ins), alSym("stp-off")) && alEqual(nth(3, ins), 29) && alEqual(nth(4, ins), -2)) {
+		return xaBeA64CspEvConst(v, alWrap((p + 1)), h, nth(2, ins), -1)
+	} else if (alEq(alHead(ins), alSym("stur-x")) && alEqual(nth(2, ins), 29) && alEqual(nth(3, ins), -8)) {
+		return xaBeA64CspEvConst(v, alWrap((p + 1)), h, nth(1, ins), -1)
+	} else {
+		return 0
+	}
+}
+
+// `(N . PEND)` of the first counted prologue region of v[i, n) (from a frame push): the slot count its header writes
+// and the index of its last footprint store, or `(0 . -1)` when no region writes a count (frameless, uncounted, bare
+// trap pads).
+func xaBeA64CspEvFrameFrom(v any, i any, n any) any {
+	p := xaBeA64CspEvPush(v, i, n)
+	e := func() any { if (p < 0) { return -1 }; return xaBeA64CspEvProEnd(v, p, alWrap((p + 1)), n, nil) }()
+	h := func() any { if (p < 0) { return -1 }; return xaBeA64CspEvHdr(v, alWrap((p + 1)), e, nil) }()
+	nn := func() any { if (h < 0) { return 0 }; return xaBeA64CspEvHdrCount(v, p, h) }()
+	if (p < 0) {
+		return alCons(0, -1)
+	} else if (nn > 0) {
+		return alCons(nn, xaBeA64CspEvPend(v, alWrap((p + 1)), e, nn, h, nil))
+	} else {
+		return xaBeA64CspEvFrameFrom(v, alWrap((p + 1)), n)
+	}
+}
+
+// `(N . PEND)` of machine vector `v` (xa-be-a64-csp-ev-frame-from over the whole vector).
+func xaBeA64CspEvFrame(v any) any {
+	return xaBeA64CspEvFrameFrom(v, 0, alLen(v))
+}
+
+// True when v[i, ...) reaches `ret` through straight-line code, with no label, call, trap or branch.
+func xaBeA64CspEvRetAheadP(v any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else if alEq(alHead(alAt(v, i)), alSym("ret")) {
+		return true
+	} else if alTruthy(xaBeA64CspEvCutP(alAt(v, i))) {
+		return nil
+	} else {
+		return xaBeA64CspEvRetAheadP(v, alWrap((i + 1)), n)
+	}
+}
+
+// True when the instructions after the `bl rt_b_error` at `k - 1` are the stage-slot scrub (`movz x16, #7`, X stores
+// of x16 to the frame, single, pair or through the far-offset `sub x17, x29, #k` address) followed by the exact
+// forwarding epilogue of xa-be-a64-emit-mv-fwd-epilogue (`ldr x16, [x28, #224]`, `cmp x16, x29`, `b.ne L`, the marker
+// forward, `L:`) and straight-line code to `ret`. alien-ir-verify applies the same rule.
+func xaBeA64CspEvFwdP(v any, k any, n any) any {
+	j := xaBeA64CspEvScrubEnd(v, k, n)
+	return alAnd(
+		(alWrap((j + 5)) < n),
+		func() any {
+			return alAnd(
+				alEqual(alAt(v, j), []any{alSym("ldr-x"), 16, 28, 224}),
+				func() any {
+					return alAnd(
+						alEqual(alAt(v, alWrap((j + 1))), []any{alSym("cmp-r"), 16, 29}),
+						func() any {
+							return alAnd(
+								alEq(alHead(alAt(v, alWrap((j + 2)))), alSym("bcond")),
+								func() any {
+									return alAnd(
+										alEqual(nth(1, alAt(v, alWrap((j + 2)))), "ne"),
+										func() any {
+											return alAnd(
+												alEqual(alAt(v, alWrap((j + 3))), []any{alSym("ldr-x"), 16, 29, 0}),
+												func() any {
+													return alAnd(
+														alEqual(alAt(v, alWrap((j + 4))), []any{alSym("str-x"), 16, 28, 224}),
+														func() any {
+															return alAnd(
+																alEqual(alAt(v, alWrap((j + 5))), []any{alSym("lbl"), nth(2, alAt(v, alWrap((j + 2))))}),
+																func() any {
+																	return xaBeA64CspEvRetAheadP(v, alWrap((j + 6)), n)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Index after the stage-slot scrub starting at `k` (xa-be-a64-csp-ev-fwd-p).
+func xaBeA64CspEvScrubEnd(v any, k any, n any) any {
+	if (k >= n) {
+		return k
+	} else {
+		ins := alAt(v, k)
+		if alEqual(ins, []any{alSym("movz"), 16, 7, 0}) {
+			return xaBeA64CspEvScrubEnd(v, alWrap((k + 1)), n)
+		} else if ((alEq(alHead(ins), alSym("stur-x")) || alEq(alHead(ins), alSym("str-x"))) &&
+			alEqual(nth(1, ins), 16) &&
+			alEqual(nth(2, ins), 29)) {
+			return xaBeA64CspEvScrubEnd(v, alWrap((k + 1)), n)
+		} else if (alEq(alHead(ins), alSym("stp-off")) &&
+			alEqual(nth(1, ins), 16) &&
+			alEqual(nth(2, ins), 16) &&
+			alEqual(nth(3, ins), 29)) {
+			return xaBeA64CspEvScrubEnd(v, alWrap((k + 1)), n)
+		} else if ((alEq(alHead(ins), alSym("sub-i")) || alEq(alHead(ins), alSym("sub-i12"))) &&
+			alEqual(nth(1, ins), 17) &&
+			alEqual(nth(2, ins), 29) &&
+			(alWrap((k + 1)) < n) &&
+			alTruthy(func() any {
+				nx := alAt(v, alWrap((k + 1)))
+				return ((alEq(alHead(nx), alSym("stur-x")) || alEq(alHead(nx), alSym("str-x"))) &&
+					alEqual(nth(1, nx), 16) &&
+					alEqual(nth(2, nx), 17))
+			}())) {
+			return xaBeA64CspEvScrubEnd(v, alWrap((k + 2)), n)
+		} else {
+			return k
+		}
+	}
+}
+
+// Origin text of the call at index `k` of `v` (`n` instructions): `(rt trap)`, `(rt trap-user)`, `(rt alloc)`,
+// `(call "sym")` or `(icall)`.
+func xaBeA64CspEvOrigin(v any, k any, n any) any {
+	ins := alAt(v, k)
+	tgt := nth(1, ins)
+	if alEq(alHead(ins), alSym("blr")) {
+		return "(icall)"
+	} else if (alTruthy(xaBeA64CspEvNoreturnP(tgt)) &&
+		(alWrap((k + 1)) < n) &&
+		alEq(alHead(alAt(v, alWrap((k + 1)))), alSym("brk"))) {
+		return "(rt trap)"
+	} else if (alEqual(tgt, "rt_b_error") && alTruthy(xaBeA64CspEvFwdP(v, alWrap((k + 1)), n))) {
+		return "(rt trap-user)"
+	} else if alEqual(tgt, "rt_alloc") {
+		return "(rt alloc)"
+	} else if stringp(tgt) {
+		return alCat("(call ", alCat(xaIrSexpEsc(tgt), ")"))
+	} else {
+		return "(icall)"
+	}
+}
+
+// Text of the `(calls ...)` records of every `bl` / `blr` in v[i, n), accumulated in reverse on `acc`.
+func xaBeA64CspEvCalls(v any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		op := alHead(alAt(v, i))
+		if (alEq(op, alSym("bl")) || alEq(op, alSym("blr"))) {
+			o := xaBeA64CspEvOrigin(v, i, n)
+			return xaBeA64CspEvCalls(
+				v,
+				alWrap((i + 1)),
+				n,
+				alCons(alCat(" (", alCat(alStr(i), alCat(" ", alCat(o, func() any { if alTruthy(stringEqAt(o, 0, "(rt trap")) { return " 0)" }; return " 1)" }())))), acc),
+			)
+		} else {
+			return xaBeA64CspEvCalls(v, alWrap((i + 1)), n, acc)
+		}
+	}
+}
+
+// True for a caller-saved register `(kind . id)` a save plan may hold (`x0..x15`, `d0..d7`, `d16..d31`).
+func xaBeA64CspEvCsP(kind any, r any) any {
+	return alAnd(
+		numberp(r),
+		func() any {
+			return alAnd(
+				(r >= 0),
+				func() any {
+					return func() any { if alEq(kind, alSym("x")) { return (r <= 15) }; return ((r <= 31) && ((r <= 7) || (r >= 16))) }()
+				},
+			)
+		},
+	)
+}
+
+// `xb` (x29-relative address registers) after `ins`: moves and immediate adds and subtracts from x29 or a recorded
+// register record an exact offset (`i12` forms shifted by 12), any other write of a register drops it, labels clear all.
+func xaBeA64CspEvAxb(ins any, xb any) any {
+	op := alHead(ins)
+	d := nth(1, ins)
+	b := func() any {
+		if numberp(nth(2, ins)) {
+			if (nth(2, ins) == 29) {
+				return 0
+			} else {
+				h := xaBeA64CspEvAssq(nth(2, ins), xb)
+				if pairp(h) {
+					return alTail(h)
+				} else {
+					return nil
+				}
+			}
+		} else {
+			return nil
+		}
+	}()
+	k := func() any {
+		if (alEq(op, alSym("add-i12")) || alEq(op, alSym("sub-i12"))) {
+			return alWrap((nth(3, ins) * 4096))
+		} else if (alEq(op, alSym("add-i")) || alEq(op, alSym("sub-i"))) {
+			return nth(3, ins)
+		} else {
+			return 0
+		}
+	}()
+	if alEq(op, alSym("lbl")) {
+		return nil
+	} else if (alEq(op, alSym("bl")) || alEq(op, alSym("blr"))) {
+		return nil
+	} else if (numberp(d) &&
+		(d < 29) &&
+		(!(b == nil)) &&
+		(alEq(op, alSym("mov-rr")) || alEq(op, alSym("add-i")) || alEq(op, alSym("add-i12")))) {
+		return alCons(alCons(d, alWrap((b + k))), xaBeA64CspEvXbDrop(d, xb))
+	} else if (numberp(d) &&
+		(d < 29) &&
+		(!(b == nil)) &&
+		(alEq(op, alSym("sub-i")) || alEq(op, alSym("sub-i12")))) {
+		return alCons(alCons(d, alWrap((b - k))), xaBeA64CspEvXbDrop(d, xb))
+	} else if (numberp(d) && pairp(xaBeA64CspEvAssq(d, xb)) && (!pairp(xaBeA64CspEvStSpan(ins)))) {
+		return xaBeA64CspEvXbDrop(d, xb)
+	} else {
+		return xb
+	}
+}
+
+// Frame span vectors `(vec stores loads)` of v[j, n): `stores[j] = (lo . hi)` and `loads[j] = (off . width)` for the
+// frame accesses through x29 or an adjacent x29-relative address register (alien-ir-verify recognizes the same spans).
+func xaBeA64CspEvSpans(v any, j any, n any, xb any, sa any, la any) any {
+	if (j >= n) {
+		return []any{xaAirListToVec(reverse(sa)), xaAirListToVec(reverse(la))}
+	} else {
+		ins := alAt(v, j)
+		ss := xaBeA64CspEvStSpan(ins)
+		sb := func() any {
+			if pairp(ss) {
+				if alEqual(alHead(ss), 29) {
+					return 0
+				} else {
+					h := xaBeA64CspEvAssq(alHead(ss), xb)
+					if pairp(h) {
+						return alTail(h)
+					} else {
+						return nil
+					}
+				}
+			} else {
+				return nil
+			}
+		}()
+		ls := xaBeA64CspEvLdSpan(ins)
+		lb := func() any {
+			if pairp(ls) {
+				if alEqual(alHead(ls), 29) {
+					return 0
+				} else {
+					h := xaBeA64CspEvAssq(alHead(ls), xb)
+					if pairp(h) {
+						return alTail(h)
+					} else {
+						return nil
+					}
+				}
+			} else {
+				return nil
+			}
+		}()
+		return xaBeA64CspEvSpans(
+			v,
+			alWrap((j + 1)),
+			n,
+			xaBeA64CspEvAxb(ins, xb),
+			alCons(func() any { if (sb == nil) { return nil }; return alCons(alWrap((sb + alHead(alTail(ss)))), alWrap((sb + alTail(alTail(ss))))) }(), sa),
+			alCons(func() any { if (lb == nil) { return nil }; return alCons(alWrap((lb + alHead(alTail(ls)))), alTail(alTail(ls))) }(), la),
+		)
+	}
+}
+
+// True for a multi-value receiver label or branch to one (`.Lmvsng_`, `.Lmvdon_`, `.Lmv8n_`), which a site scan walks
+// across.
+func xaBeA64CspEvMvCutP(ins any) any {
+	l := func() any {
+		if alEq(alHead(ins), alSym("lbl")) {
+			return nth(1, ins)
+		} else if (alEq(alHead(ins), alSym("b")) || alEq(alHead(ins), alSym("b-far"))) {
+			return nth(1, ins)
+		} else if (alEq(alHead(ins), alSym("bcond")) || alEq(alHead(ins), alSym("bcond-far"))) {
+			return nth(2, ins)
+		} else {
+			return nil
+		}
+	}()
+	return alAnd(
+		stringp(l),
+		func() any {
+			return alOr(
+				stringEqAt(l, 0, ".Lmvsng_"),
+				func() any {
+					return alOr(stringEqAt(l, 0, ".Lmvdon_"), func() any { return stringEqAt(l, 0, ".Lmv8n_") })
+				},
+			)
+		},
+	)
+}
+
+// True for an instruction that ends a site scan (a cut other than a multi-value receiver label or branch).
+func xaBeA64CspEvScutP(ins any) any {
+	return alAnd(xaBeA64CspEvCutP(ins), func() any { return (!alTruthy(xaBeA64CspEvMvCutP(ins))) })
+}
+
+// Entries `((kind id off) ...)` of the caller-saved registers that the 8-byte frame access at `j` stores (`ld-p` nil)
+// or loads (`ld-p` t), from the span vectors `sp`: X and D singles and pairs.
+func xaBeA64CspEvAccEnts(v any, sp any, j any, ldP any) any {
+	ins := alAt(v, j)
+	op := alHead(ins)
+	s := alVecRef(alVecRef(sp, func() any { if alTruthy(ldP) { return 1 }; return 0 }()), j)
+	xs := func() any { if alTruthy(ldP) { return []any{alSym("ldur-x"), alSym("ldr-x")} }; return []any{alSym("stur-x"), alSym("str-x")} }()
+	ds := func() any { if alTruthy(ldP) { return []any{alSym("ldur-d"), alSym("ldr-d")} }; return []any{alSym("stur-d"), alSym("str-d")} }()
+	kind := func() any {
+		if alTruthy(member(op, xs)) {
+			return alSym("x")
+		} else if alTruthy(member(op, ds)) {
+			return alSym("d")
+		} else if alEq(op, func() any { if alTruthy(ldP) { return alSym("ldp-off") }; return alSym("stp-off") }()) {
+			return alSym("xp")
+		} else if alEq(op, func() any { if alTruthy(ldP) { return alSym("ldp-d-off") }; return alSym("stp-d-off") }()) {
+			return alSym("dp")
+		} else {
+			return nil
+		}
+	}()
+	if ((kind == nil) || (!pairp(s))) {
+		return nil
+	} else if (alEq(kind, alSym("x")) || alEq(kind, alSym("d"))) {
+		if alTruthy(xaBeA64CspEvCsP(kind, nth(1, ins))) {
+			return []any{[]any{kind, nth(1, ins), alHead(s)}}
+		} else {
+			return nil
+		}
+	} else {
+		k := func() any { if alEq(kind, alSym("xp")) { return alSym("x") }; return alSym("d") }()
+		e1 := func() any { if alTruthy(xaBeA64CspEvCsP(k, nth(1, ins))) { return []any{[]any{k, nth(1, ins), alHead(s)}} }; return nil }()
+		if alTruthy(xaBeA64CspEvCsP(k, nth(2, ins))) {
+			return alCons([]any{k, nth(2, ins), alWrap((alHead(s) + 8))}, e1)
+		} else {
+			return e1
+		}
+	}
+}
+
+// Saved entries of v[i, k), accumulated on `acc`.
+func xaBeA64CspEvSaves(v any, sp any, i any, k any, acc any) any {
+	if (i >= k) {
+		return acc
+	} else {
+		return xaBeA64CspEvSaves(
+			v,
+			sp,
+			alWrap((i + 1)),
+			k,
+			xaAppendFast(xaBeA64CspEvAccEnts(v, sp, i, nil), acc),
+		)
+	}
+}
+
+// First index of the site scan containing `k` (just after the previous site cut).
+func xaBeA64CspEvRunStart(v any, k any) any {
+	if ((k < 0) || alTruthy(xaBeA64CspEvScutP(alAt(v, k)))) {
+		return alWrap((k + 1))
+	} else {
+		return xaBeA64CspEvRunStart(v, alWrap((k - 1)))
+	}
+}
+
+// True when the span `s` (`(lo . hi)`, or `(off . width)` when `w-p`) overlaps the word `[off, off + 8)`.
+func xaBeA64CspEvSpHitsP(s any, off any, wP any) any {
+	return (pairp(s) &&
+		(alHead(s) < alWrap((off + 8))) &&
+		(func() any { if alTruthy(wP) { return alWrap((alHead(s) + alTail(s))) }; return alTail(s) }() > off))
+}
+
+// `(base off . width)` of an immediate-offset load (single, pair, acquire), else nil.
+func xaBeA64CspEvLdSpan(ins any) any {
+	__xar_case_k := alHead(ins)
+	switch __xar_case_k {
+	case alSym("ldr-x"), alSym("ldur-x"), alSym("ldr-d"), alSym("ldur-d"):
+		return alCons(nth(2, ins), alCons(nth(3, ins), 8))
+	case alSym("ldr-w"), alSym("ldur-w"), alSym("ldrsw-x"), alSym("ldursw-x"), alSym("ldr-s"), alSym("ldur-s"):
+		return alCons(nth(2, ins), alCons(nth(3, ins), 4))
+	case alSym("ldr-h"), alSym("ldur-h"), alSym("ldrsh-x"), alSym("ldursh-x"):
+		return alCons(nth(2, ins), alCons(nth(3, ins), 2))
+	case alSym("ldr-b"), alSym("ldur-b"), alSym("ldrsb-x"), alSym("ldursb-x"):
+		return alCons(nth(2, ins), alCons(nth(3, ins), 1))
+	case alSym("ldr-q"), alSym("ldur-q"):
+		return alCons(nth(2, ins), alCons(nth(3, ins), 16))
+	case alSym("ldp-off"), alSym("ldp-d-off"):
+		return alCons(nth(3, ins), alCons(alWrap((8 * nth(4, ins))), 16))
+	case alSym("ldp-q-off"):
+		return alCons(nth(3, ins), alCons(alWrap((16 * nth(4, ins))), 32))
+	default:
+		return nil
+	}
+}
+
+// Register stored to the frame word `off` by the X store at `j` (single or either half of a pair), or -1.
+func xaBeA64CspEvWordSrc(v any, sp any, j any, off any) any {
+	ins := alAt(v, j)
+	s := alVecRef(alVecRef(sp, 0), j)
+	if (!pairp(s)) {
+		return -1
+	} else if ((alEq(alHead(ins), alSym("stur-x")) || alEq(alHead(ins), alSym("str-x"))) &&
+		(alHead(s) == off)) {
+		return nth(1, ins)
+	} else if (alEq(alHead(ins), alSym("stp-off")) && (alHead(s) == off)) {
+		return nth(1, ins)
+	} else if (alEq(alHead(ins), alSym("stp-off")) && (alWrap((alHead(s) + 8)) == off)) {
+		return nth(2, ins)
+	} else {
+		return -1
+	}
+}
+
+// Index of the last store to the word `off` in v[s, j], or -1.
+func xaBeA64CspEvLastStore(sp any, j any, s any, off any) any {
+	if (j < s) {
+		return -1
+	} else if alTruthy(xaBeA64CspEvSpHitsP(alVecRef(alVecRef(sp, 0), j), off, nil)) {
+		return j
+	} else {
+		return xaBeA64CspEvLastStore(sp, alWrap((j - 1)), s, off)
+	}
+}
+
+// True when no load in v[i, k) reads the word `off`.
+func xaBeA64CspEvNoLoadP(sp any, i any, k any, off any) any {
+	if (i >= k) {
+		return true
+	} else if alTruthy(xaBeA64CspEvSpHitsP(alVecRef(alVecRef(sp, 1), i), off, true)) {
+		return nil
+	} else {
+		return xaBeA64CspEvNoLoadP(sp, alWrap((i + 1)), k, off)
+	}
+}
+
+// Index of the first instruction from `j` in its site scan that loads (`any-p`) or stores the word `off`, or -1.
+func xaBeA64CspEvFirstTouch(v any, sp any, j any, n any, off any, anyP any) any {
+	if ((j >= n) || alTruthy(xaBeA64CspEvScutP(alAt(v, j)))) {
+		return -1
+	} else if ((alTruthy(anyP) && alTruthy(xaBeA64CspEvSpHitsP(alVecRef(alVecRef(sp, 1), j), off, true))) ||
+		alTruthy(xaBeA64CspEvSpHitsP(alVecRef(alVecRef(sp, 0), j), off, nil))) {
+		return j
+	} else {
+		return xaBeA64CspEvFirstTouch(v, sp, alWrap((j + 1)), n, off, anyP)
+	}
+}
+
+// True when entry `e` = `(kind id off)` is a cold-safepoint save of the `bl` at `k` (run start `s`): its word's last
+// store before the call is the save and no load reads it before the call, the first access after the call is the
+// reload, and (GC slot, `gc-p`) the first store after the reload is the nil scrub from `x16` / `x17`.
+func xaBeA64CspEvSiteP(v any, sp any, k any, s any, n any, e any, gcP any) any {
+	off := nth(2, e)
+	si := xaBeA64CspEvLastStore(sp, alWrap((k - 1)), s, off)
+	ri := func() any {
+		if ((si >= 0) &&
+			alTruthy(member(e, xaBeA64CspEvAccEnts(v, sp, si, nil))) &&
+			alTruthy(xaBeA64CspEvNoLoadP(sp, alWrap((si + 1)), k, off))) {
+			return xaBeA64CspEvFirstTouch(v, sp, alWrap((k + 1)), n, off, true)
+		} else {
+			return -1
+		}
+	}()
+	ok := alAnd((ri >= 0), func() any { return member(e, xaBeA64CspEvAccEnts(v, sp, ri, true)) })
+	sc := func() any { if (alTruthy(ok) && alTruthy(gcP)) { return xaBeA64CspEvFirstTouch(v, sp, alWrap((ri + 1)), n, off, nil) }; return 0 }()
+	if (!alTruthy(ok)) {
+		return nil
+	} else if (!alTruthy(gcP)) {
+		return true
+	} else if (sc < 0) {
+		return nil
+	} else {
+		r := xaBeA64CspEvWordSrc(v, sp, sc, off)
+		return alAnd(
+			(alEqual(r, 16) || alEqual(r, 17)),
+			func() any {
+				return xaBeA64CspEvNilSrcP(v, alWrap((sc - 1)), k, r)
+			},
+		)
+	}
+}
+
+// True when GPR `r` holds nil at the scrub store after `lo` (the call): scanning back from `j`, a `(movz r 7 0)` comes before any
+// instruction other than a store or an address computation into another register that names `r` (a syntactic rule
+// alien-ir-verify applies identically).
+func xaBeA64CspEvNilSrcP(v any, j any, lo any, r any) any {
+	if (j <= lo) {
+		return nil
+	} else if alEqual(alAt(v, j), []any{alSym("movz"), r, 7, 0}) {
+		return true
+	} else if pairp(xaBeA64CspEvStSpan(alAt(v, j))) {
+		return xaBeA64CspEvNilSrcP(v, alWrap((j - 1)), lo, r)
+	} else if alEqual(nth(1, alAt(v, j)), r) {
+		return nil
+	} else {
+		return xaBeA64CspEvNilSrcP(v, alWrap((j - 1)), lo, r)
+	}
+}
+
+// Class of a plan entry `(kind id off)`: `fp` for a D register, `val` for a counted GC slot word, `raw` otherwise.
+func xaBeA64CspEvClass(e any, nn any) any {
+	if alEq(nth(0, e), alSym("d")) {
+		return "fp"
+	} else if ((nn > 0) && (nth(2, e) <= -16) && (nth(2, e) >= alWrap((-8 * alWrap((nn + 1)))))) {
+		return "val"
+	} else {
+		return "raw"
+	}
+}
+
+// Plan entries of the saved entries `ss` of the `bl` at `k` (run start `s`) that are cold-safepoint saves, deduplicated.
+func xaBeA64CspEvPlan(ss any, v any, sp any, k any, s any, n any, nn any, acc any) any {
+	if (ss == nil) {
+		return acc
+	} else {
+		e := alHead(ss)
+		return xaBeA64CspEvPlan(
+			alTail(ss),
+			v,
+			sp,
+			k,
+			s,
+			n,
+			nn,
+			func() any {
+				if ((!(alTruthy(member(e, acc)))) &&
+					alTruthy(xaBeA64CspEvSiteP(v, sp, k, s, n, e, alEqual(xaBeA64CspEvClass(e, nn), "val")))) {
+					return alCons(e, acc)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Text of plan entries `es`, accumulated on `acc`.
+func xaBeA64CspEvPlanText(es any, nn any, acc any) any {
+	if (es == nil) {
+		return acc
+	} else {
+		e := alHead(es)
+		return xaBeA64CspEvPlanText(
+			alTail(es),
+			nn,
+			alCons(alCat(" (\"", alCat(alStr(nth(0, e)), alCat(alStr(nth(1, e)), alCat("\" ", alCat(xaBeA64CspEvClass(e, nn), alCat(" ", alCat(alStr(nth(2, e)), ")"))))))), acc),
+		)
+	}
+}
+
+// Text of the `(site ...)` records of every `bl` in v[i, n) outside `skip` (the ordinary AIR calls, whose frame
+// stores and loads are spills) with a non-empty recognized save plan, on `acc`.
+func xaBeA64CspEvSites(v any, sp any, i any, n any, nn any, acc any, skip any) any {
+	if (i >= n) {
+		return acc
+	} else if (alEq(alHead(alAt(v, i)), alSym("bl")) && (!(alHas(skip, i)))) {
+		s := xaBeA64CspEvRunStart(v, alWrap((i - 1)))
+		pl := xaBeA64CspEvPlan(xaBeA64CspEvSaves(v, sp, s, i, nil), v, sp, i, s, n, nn, nil)
+		return xaBeA64CspEvSites(
+			v,
+			sp,
+			alWrap((i + 1)),
+			n,
+			nn,
+			func() any { if (pl == nil) { return acc }; return alCons(alCat(" (site ", alCat(alStr(i), alCat(" (plan", alCat(xaJoinRev(xaBeA64CspEvPlanText(pl, nn, nil)), "))")))), acc) }(),
+			skip,
+		)
+	} else {
+		return xaBeA64CspEvSites(v, sp, alWrap((i + 1)), n, nn, acc, skip)
+	}
+}
+
+// Full `(csp-v1 ...)` section text of one machine vector `v`.
+func xaBeA64CspEvText(v any) any {
+	n := alLen(v)
+	fp := xaBeA64CspEvFrame(v)
+	calls := xaBeA64CspEvCalls(v, 0, n, nil)
+	sites := xaBeA64CspEvSites(
+		v,
+		xaBeA64CspEvSpans(v, 0, n, nil, nil, nil),
+		0,
+		n,
+		alHead(fp),
+		nil,
+		map[any]any{},
+	)
+	return alCat("(csp-v1 ", alCat(alStr(alHead(fp)), alCat(" ", alCat(alStr(alTail(fp)), alCat(" (imap) (def) (use) (calls", alCat(xaJoinRev(calls), alCat(")", alCat(xaJoinRev(sites), ")"))))))))
 }
 

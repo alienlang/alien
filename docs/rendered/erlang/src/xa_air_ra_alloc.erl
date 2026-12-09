@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 255 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_ra_parcopy_slot_p/1, xa_air_ra_parcopy_starts_with_p/2, xa_air_ra_parcopy_digit_p/1, xa_air_ra_parcopy_simd_loc_p/1, xa_air_ra_len_le_p/2, xa_air_ra_parcopy_validate_l/3, xa_air_ra_parcopy_validate/3, xa_air_ra_parcopy_filter_self/2, xa_air_ra_parcopy_fp_simd_p/1, xa_air_ra_parcopy_has_simd_p/1, xa_air_ra_parcopy_has_ymm_p/1, xa_air_ra_parcopy_seed/4, xa_air_ra_parcopy_expand/5, xa_air_ra_parcopy_partition/1, xa_air_ra_parcopy_src_counts/2, xa_air_ra_parcopy_find_ready/3, xa_air_ra_parcopy_read_p/2, xa_air_ra_parcopy_find_ready_l/3, xa_air_ra_parcopy_find_slot_pair/1, xa_air_ra_parcopy_rewrite_src/4, xa_air_ra_parcopy_emit_mov/4, xa_air_ra_parcopy_reader/2, xa_air_ra_parcopy_cycle_m2m_p/4, xa_air_ra_parcopy_pick_rtmp/4, xa_air_ra_parcopy_touches_p/2, xa_air_ra_parcopy_loop/8, xa_air_ra_parcopy_run_part/5, xa_air_ra_resolve_parcopy/2, xa_air_ra_resolve_parcopy_fp/3, xa_air_ra_res_mode/1, xa_air_ra_res_loc_map/1, xa_air_ra_res_loc_vec/1, xa_air_ra_res_counted_p/1, xa_air_ra_res_n_gc_slots/1, xa_air_ra_res_saved_roots/1, xa_air_ra_res_saved_rawsave/1, xa_air_ra_res_saved_fpsave/1, xa_air_ra_res_raw_bytes/1, xa_air_ra_res_total_frame_bytes/1, xa_air_ra_res_scrub_plan/1, xa_air_ra_res_parcopies/1, xa_air_ra_res_moves/1, xa_air_ra_res_order/1, xa_air_ra_res_ivinfo/1, xa_air_ra_res_save_plan/1, xa_air_ra_gc_slot_p/1, xa_air_ra_raw_slot_p/1, xa_air_ra_any_slot_p/1, xa_air_ra_in_flag_pre_p/2, xa_air_ra_in_flag_post_p/2, xa_air_ra_advance_fr/2, xa_air_ra_in_flag_pre_sorted_p/2, xa_air_ra_in_flag_post_sorted_p/2, xa_air_ra_clob_add_regs/3, xa_air_ra_clob_add_explicit/6, xa_air_ra_clob_filter_sps/3, xa_air_ra_strict_asc_loop/2, xa_air_ra_ensure_iset/1, xa_air_ra_clob_finalize_regs/3, xa_air_ra_build_clob_map/4, xa_air_ra_soft_group/2, xa_air_ra_clob_map_with_soft/2, xa_air_ra_reg_clobbered_p/4, xa_air_ra_reg_clobbered_at_loop/4, xa_air_ra_reg_clobbered_at_p/3, xa_air_ra_iv_clobbered_p/3, xa_air_ra_ranges_meet_p/2, xa_air_ra_ranges_meet1_p/3, xa_air_ra_lx_fits1_p/3, xa_air_ra_lx_fits_p/3, xa_air_ra_lx_fits_class_p/4, xa_air_ra_lx_copy_fits_p/4, xa_air_ra_occ_live/3, xa_air_ra_occ_drop/3, xa_air_ra_soft_hit_p/3, xa_air_ra_lx_free_pass/7, xa_air_ra_lx_pick_free/7, xa_air_ra_expire_slots/3, xa_air_ra_alloc_slot/5, xa_air_ra_ls_spill_iv/2, xa_air_ra_lx_evict_and_take/5, xa_air_ra_pack_spill_slots/10, xa_air_ra_lx_spill_homes/2, xa_air_ra_w_add/3, xa_air_ra_w_opnds/3, xa_air_ra_w_vids/3, xa_air_ra_w_ec_pairs/3, xa_air_ra_w_ecs/3, xa_air_ra_w_insts/5, xa_air_ra_w_blk_bw/3, xa_air_ra_w_blks/4, xa_air_ra_w_dense_len/4, xa_air_ra_compute_weights/3, xa_air_ra_iv_weight/2, xa_air_ra_lx_assign/5, xa_air_ra_occ_dropped_max/3, xa_air_ra_lx_fits_all_p/2, xa_air_ra_lx_reloc_pick/9, xa_air_ra_lx_reloc_target/4, xa_air_ra_lx_move_and_take/7, xa_air_ra_lx_relocate/7, xa_air_ra_density/3, xa_air_ra_iv_density/2, xa_air_ra_evict_one_w/6, xa_air_ra_lx_find_evict/12, xa_air_ra_lx_weights/1, xa_air_ra_lx_with_weights/2, xa_air_ra_vid_rep/2, xa_air_ra_param_prefs/6, xa_air_ra_add_prefs/4, xa_air_ra_prefer_entry_params/3, xa_air_ra_lx_context/7, xa_air_ra_lx_raw_copied/2, xa_air_ra_lx_pos_masks/4, xa_air_ra_lx_pos_masks_v/4, xa_air_ra_lx_soft_vec/5, xa_air_ra_lx_clob_mask/2, xa_air_ra_lx_xp_mask/5, xa_air_ra_lx_span_mask/5, xa_air_ra_lx_cand_code/2, xa_air_ra_lx_cand_idx/3, xa_air_ra_lx_evict_or_spill/5, xa_air_ra_ls_step/3, xa_air_ra_rp_scratch_iv_p/1, xa_air_ra_rp_max_end/2, xa_air_ra_raw_pressure/5, xa_air_ra_raw_hot_p/2, xa_air_ra_lx_raw_pressure/6, xa_air_ra_lx_step_live/6, xa_air_ra_lx_step_hints/8, xa_air_ra_lx_step_rest/8, xa_air_ra_ls_loop/3, xa_air_ra_lx_init_st/2, xa_air_ra_lx_nils/2, xa_air_ra_collect_used_regs_map/5, xa_air_ra_filter_ordered_used/3, xa_air_ra_offset_gc_loc_map/7, xa_air_ra_lower_uses/5, xa_air_ra_lower_defs/7, xa_air_ra_lower_insts/7, xa_air_ra_lower_constraints_blks/6, xa_air_ra_raw_layout_stats/5, xa_air_ra_mk_saved_root_slots/3, xa_air_ra_live_across_ae_locs/4, xa_air_ra_scrub_locs_for_ae/8, xa_air_ra_build_scrub_plan/5, xa_air_ra_find_pos_blk_rest/3, xa_air_ra_ae_mark_uses/3, xa_air_ra_ae_kill_vids/2, xa_air_ra_ae_mscan/6, xa_air_ra_ae_mark_ec_pairs/3, xa_air_ra_ae_mark_ecs/3, xa_air_ra_ae_push_succs/3, xa_air_ra_ae_unseen/3, xa_air_ra_ae_seen_add/2, xa_air_ra_ae_pass_loop/7, xa_air_ra_ae_post_cstk_pre/5, xa_air_ra_ae_post_abn_suf/6, xa_air_ra_ae_post_succs/3, xa_air_ra_ae_add_live_vids/3, xa_air_ra_ae_add_ec_pairs/2, xa_air_ra_ae_add_ecs/3, xa_air_ra_ae_succs_live_out/5, xa_air_ra_ae_bwd_scan/4, xa_air_ra_ae_exact_live_locs/7, xa_air_ra_ae_any_abn_p/4, xa_air_ra_build_scrub_plan_abn/11, xa_air_ra_ae_live_pass/8, xa_air_ra_ae_span_cands/5, xa_air_ra_ae_live_locs/3, xa_air_ra_ae_count_insts/4, xa_air_ra_build_scrub_plan_fast_cs/11, xa_air_ra_build_scrub_plan_fast/10, xa_air_ra_parcopy_tag_loc/3, xa_air_ra_map_ec_pairs/4, xa_air_ra_resolve_blk_ecs/6, xa_air_ra_resolve_all_parcopies/6, xa_air_ra_offset_gc_loc_only/5, xa_air_ra_build_simd_vrep_map/4, xa_air_ra_has_any_ecs_p/2, xa_air_ra_build_vrep_map/4, xa_air_ra_span_csps_loop/4, xa_air_ra_span_csps/3, xa_air_ra_save_add/4, xa_air_ra_save_group/7, xa_air_ra_ranges_keep_across/3, xa_air_ra_save_assign/6, xa_air_ra_save_plan_loop/7, xa_air_ra_build_save_plan/6, xa_air_ra_filter_mask_used/4, xa_air_ra_finalize_frame_and_res_opts/12, xa_air_ra_finalize_frame_and_res_used/13, xa_air_ra_finalize_frame_and_res_live/14, xa_air_ra_scan_allocas_insts/5, xa_air_ra_scan_allocas_blks/5, xa_air_ra_scan_allocas/1, xa_air_ra_single_blk_p/1, xa_air_ra_uses_has_unfixed_p/1, xa_air_ra_insts_may_stage_p/3, xa_air_ra_blks_may_stage_p/3, xa_air_ra_mfn_may_stage_p/1, xa_air_ra_minsts_no_live_in_p/4, xa_air_ra_opnds_defined_p/2, xa_air_ra_opnds_add_defs/2, xa_air_ra_sinkable_exit_p/3, xa_air_ra_sink_exits_loop/5, xa_air_ra_lin_order/1, xa_air_ra_unique_preds_loop/5, xa_air_ra_unique_preds_succs/5, xa_air_ra_trap_cands/4, xa_air_ra_hoistable_trap_p/4, xa_air_ra_minsts_flag_p/4, xa_air_ra_trap_hoist_map/9, xa_air_ra_hoist_traps_loop/5, xa_air_ra_allocate_opts/3, xa_air_ra_allocate/2, xa_air_ra_remat_imm_p/2, xa_air_ra_remat_scan_insts/6, xa_air_ra_remat_fact_vars/2, xa_air_ra_remat_arg_vars/2, xa_air_ra_remat_mark_bad/3, xa_air_ra_remat_scan_blks/6, xa_air_ra_remat_spilled/7, xa_air_ra_remat_subst_vars/3, xa_air_ra_remat_subst_blkref/2, xa_air_ra_remat_subst_args/3, xa_air_ra_remat_clones/7, xa_air_ra_remat_fresh/4, xa_air_ra_remat_all_vars/2, xa_air_ra_remat_blk_insts/9, xa_air_ra_remat_blks/8, xa_air_ra_remat_fn/4, xa_air_ra_remat_vregs_per_slot/0, xa_air_ra_remat_any_val_slot_p/4, xa_air_ra_remat_better_p/2, xa_air_ra_remat_sp_op_p/1, xa_air_ra_remat_sp_defs/7, xa_air_ra_remat_sp_scan/6, xa_air_ra_remat_sp_uses/7, xa_air_ra_remat_sp_blk/10, xa_air_ra_remat_sp_split/7, xa_air_ra_remat_presplit/2]).
+-export([xa_air_ra_parcopy_slot_p/1, xa_air_ra_parcopy_starts_with_p/2, xa_air_ra_parcopy_digit_p/1, xa_air_ra_parcopy_simd_loc_p/1, xa_air_ra_len_le_p/2, xa_air_ra_parcopy_validate_l/3, xa_air_ra_parcopy_validate/3, xa_air_ra_parcopy_filter_self/2, xa_air_ra_parcopy_fp_simd_p/1, xa_air_ra_parcopy_has_simd_p/1, xa_air_ra_parcopy_has_ymm_p/1, xa_air_ra_parcopy_seed/4, xa_air_ra_parcopy_expand/5, xa_air_ra_parcopy_partition/1, xa_air_ra_parcopy_src_counts/2, xa_air_ra_parcopy_find_ready/3, xa_air_ra_parcopy_read_p/2, xa_air_ra_parcopy_find_ready_l/3, xa_air_ra_parcopy_find_slot_pair/1, xa_air_ra_parcopy_rewrite_src/4, xa_air_ra_parcopy_emit_mov/4, xa_air_ra_parcopy_reader/2, xa_air_ra_parcopy_cycle_m2m_p/4, xa_air_ra_parcopy_pick_rtmp/4, xa_air_ra_parcopy_touches_p/2, xa_air_ra_parcopy_loop/8, xa_air_ra_parcopy_run_part/5, xa_air_ra_resolve_parcopy/2, xa_air_ra_resolve_parcopy_fp/3, xa_air_ra_res_mode/1, xa_air_ra_res_loc_map/1, xa_air_ra_res_loc_vec/1, xa_air_ra_res_counted_p/1, xa_air_ra_res_n_gc_slots/1, xa_air_ra_res_saved_roots/1, xa_air_ra_res_saved_rawsave/1, xa_air_ra_res_saved_fpsave/1, xa_air_ra_res_raw_bytes/1, xa_air_ra_res_total_frame_bytes/1, xa_air_ra_res_scrub_plan/1, xa_air_ra_res_parcopies/1, xa_air_ra_res_moves/1, xa_air_ra_res_order/1, xa_air_ra_res_ivinfo/1, xa_air_ra_res_save_plan/1, xa_air_ra_gc_slot_p/1, xa_air_ra_raw_slot_p/1, xa_air_ra_any_slot_p/1, xa_air_ra_in_flag_pre_p/2, xa_air_ra_in_flag_post_p/2, xa_air_ra_advance_fr/2, xa_air_ra_in_flag_pre_sorted_p/2, xa_air_ra_in_flag_post_sorted_p/2, xa_air_ra_clob_add_regs/3, xa_air_ra_clob_add_explicit/6, xa_air_ra_clob_filter_sps/3, xa_air_ra_strict_asc_loop/2, xa_air_ra_ensure_iset/1, xa_air_ra_clob_finalize_regs/3, xa_air_ra_build_clob_map/4, xa_air_ra_soft_group/2, xa_air_ra_clob_map_with_soft/2, xa_air_ra_reg_clobbered_p/4, xa_air_ra_reg_clobbered_at_loop/4, xa_air_ra_reg_clobbered_at_p/3, xa_air_ra_iv_clobbered_p/3, xa_air_ra_ranges_meet_p/2, xa_air_ra_ranges_meet1_p/3, xa_air_ra_lx_fits1_p/3, xa_air_ra_lx_fits_p/3, xa_air_ra_lx_fits_class_p/4, xa_air_ra_lx_copy_fits_p/4, xa_air_ra_occ_live/3, xa_air_ra_occ_drop/3, xa_air_ra_soft_hit_p/3, xa_air_ra_lx_free_pass/7, xa_air_ra_lx_pick_free/7, xa_air_ra_expire_slots/3, xa_air_ra_alloc_slot/5, xa_air_ra_ls_spill_iv/2, xa_air_ra_lx_evict_and_take/5, xa_air_ra_pack_spill_slots/10, xa_air_ra_lx_spill_homes/2, xa_air_ra_w_add/3, xa_air_ra_w_opnds/3, xa_air_ra_w_vids/3, xa_air_ra_w_ec_pairs/3, xa_air_ra_w_ecs/3, xa_air_ra_w_insts/5, xa_air_ra_w_blk_bw/3, xa_air_ra_w_blks/4, xa_air_ra_w_dense_len/4, xa_air_ra_compute_weights/3, xa_air_ra_iv_weight/2, xa_air_ra_lx_assign/5, xa_air_ra_occ_dropped_max/3, xa_air_ra_lx_fits_all_p/2, xa_air_ra_lx_reloc_pick/9, xa_air_ra_lx_reloc_target/4, xa_air_ra_lx_move_and_take/7, xa_air_ra_lx_relocate/7, xa_air_ra_density/3, xa_air_ra_iv_density/2, xa_air_ra_evict_one_w/6, xa_air_ra_lx_find_evict/12, xa_air_ra_lx_weights/1, xa_air_ra_lx_with_weights/2, xa_air_ra_vid_rep/2, xa_air_ra_param_prefs/7, xa_air_ra_add_prefs/4, xa_air_ra_prefer_entry_params/3, xa_air_ra_lx_context/7, xa_air_ra_lx_raw_copied/2, xa_air_ra_lx_pos_masks/4, xa_air_ra_lx_pos_masks_v/4, xa_air_ra_lx_soft_vec/5, xa_air_ra_lx_clob_mask/2, xa_air_ra_lx_xp_mask/5, xa_air_ra_lx_span_mask/5, xa_air_ra_lx_cand_code/2, xa_air_ra_lx_cand_idx/3, xa_air_ra_lx_evict_or_spill/5, xa_air_ra_ls_step/3, xa_air_ra_rp_scratch_iv_p/1, xa_air_ra_rp_max_end/2, xa_air_ra_raw_pressure/5, xa_air_ra_raw_hot_p/2, xa_air_ra_lx_raw_pressure/6, xa_air_ra_lx_step_live/6, xa_air_ra_lx_step_hints/8, xa_air_ra_lx_step_rest/8, xa_air_ra_ls_loop/3, xa_air_ra_lx_init_st/2, xa_air_ra_lx_nils/2, xa_air_ra_collect_used_regs_map/5, xa_air_ra_filter_ordered_used/3, xa_air_ra_offset_gc_loc_map/7, xa_air_ra_lower_uses/5, xa_air_ra_lower_defs/7, xa_air_ra_lower_insts/7, xa_air_ra_lower_constraints_blks/6, xa_air_ra_raw_layout_stats/5, xa_air_ra_mk_saved_root_slots/3, xa_air_ra_live_across_ae_locs/4, xa_air_ra_scrub_locs_for_ae/8, xa_air_ra_build_scrub_plan/5, xa_air_ra_find_pos_blk_rest/3, xa_air_ra_ae_mark_uses/3, xa_air_ra_ae_kill_vids/2, xa_air_ra_ae_mscan/6, xa_air_ra_ae_mark_ec_pairs/3, xa_air_ra_ae_mark_ecs/3, xa_air_ra_ae_push_succs/3, xa_air_ra_ae_unseen/3, xa_air_ra_ae_seen_add/2, xa_air_ra_ae_pass_loop/7, xa_air_ra_ae_post_cstk_pre/5, xa_air_ra_ae_post_abn_suf/6, xa_air_ra_ae_post_succs/3, xa_air_ra_ae_add_live_vids/3, xa_air_ra_ae_add_ec_pairs/2, xa_air_ra_ae_add_ecs/3, xa_air_ra_ae_succs_live_out/5, xa_air_ra_ae_bwd_scan/4, xa_air_ra_ae_exact_live_locs/7, xa_air_ra_ae_any_abn_p/4, xa_air_ra_build_scrub_plan_abn/11, xa_air_ra_ae_live_pass/8, xa_air_ra_ae_span_cands/5, xa_air_ra_ae_live_locs/3, xa_air_ra_ae_count_insts/4, xa_air_ra_build_scrub_plan_fast_cs/11, xa_air_ra_build_scrub_plan_fast/10, xa_air_ra_parcopy_tag_loc/3, xa_air_ra_map_ec_pairs/4, xa_air_ra_resolve_blk_ecs/6, xa_air_ra_resolve_all_parcopies/6, xa_air_ra_offset_gc_loc_only/5, xa_air_ra_build_simd_vrep_map/4, xa_air_ra_has_any_ecs_p/2, xa_air_ra_build_vrep_map/4, xa_air_ra_span_csps_loop/4, xa_air_ra_span_csps/3, xa_air_ra_save_add/4, xa_air_ra_save_group/7, xa_air_ra_ranges_keep_across/3, xa_air_ra_save_assign/7, xa_air_ra_save_plan_loop/8, xa_air_ra_build_save_plan/7, xa_air_ra_filter_mask_used/4, xa_air_ra_finalize_frame_and_res_opts/12, xa_air_ra_finalize_frame_and_res_used/13, xa_air_ra_finalize_frame_and_res_live/14, xa_air_ra_scan_allocas_insts/5, xa_air_ra_scan_allocas_blks/5, xa_air_ra_scan_allocas/1, xa_air_ra_single_blk_p/1, xa_air_ra_uses_has_unfixed_p/1, xa_air_ra_insts_may_stage_p/3, xa_air_ra_blks_may_stage_p/3, xa_air_ra_mfn_may_stage_p/1, xa_air_ra_minsts_no_live_in_p/4, xa_air_ra_opnds_defined_p/2, xa_air_ra_opnds_add_defs/2, xa_air_ra_sinkable_exit_p/3, xa_air_ra_sink_exits_loop/5, xa_air_ra_lin_order/1, xa_air_ra_unique_preds_loop/5, xa_air_ra_unique_preds_succs/5, xa_air_ra_trap_cands/4, xa_air_ra_hoistable_trap_p/4, xa_air_ra_minsts_flag_p/4, xa_air_ra_trap_hoist_map/9, xa_air_ra_hoist_traps_loop/5, xa_air_ra_allocate_opts/3, xa_air_ra_allocate/2, xa_air_ra_remat_imm_p/2, xa_air_ra_remat_scan_insts/6, xa_air_ra_remat_fact_vars/2, xa_air_ra_remat_arg_vars/2, xa_air_ra_remat_mark_bad/3, xa_air_ra_remat_scan_blks/6, xa_air_ra_remat_spilled/7, xa_air_ra_remat_subst_vars/3, xa_air_ra_remat_subst_blkref/2, xa_air_ra_remat_subst_args/3, xa_air_ra_remat_clones/7, xa_air_ra_remat_fresh/4, xa_air_ra_remat_all_vars/2, xa_air_ra_remat_blk_insts/9, xa_air_ra_remat_blks/8, xa_air_ra_remat_fn/4, xa_air_ra_remat_vregs_per_slot/0, xa_air_ra_remat_any_val_slot_p/4, xa_air_ra_remat_better_p/2, xa_air_ra_remat_sp_op_p/1, xa_air_ra_remat_sp_defs/7, xa_air_ra_remat_sp_scan/6, xa_air_ra_remat_sp_uses/7, xa_air_ra_remat_sp_blk/10, xa_air_ra_remat_sp_split/7, xa_air_ra_remat_presplit/2]).
 
 %% Returns true when a parallel-copy location is a stack/memory slot (`gc-slot`, `raw-slot`, `simd-slot`, or `scratch-slot`).
 xa_air_ra_parcopy_slot_p(Loc) ->
@@ -1733,9 +1733,9 @@ xa_air_ra_vid_rep(Vregs, Vid) ->
     end.
 
 %% Maps entry-block parameter vregs to their incoming registers: GPR-class params take the target's integer
-%% argument registers in order, FP/SIMD params the first 8 FP registers (the backends' entry ABI split).
-%% A parameter whose representation is unknown stops the mapping (no guesses past it).
-xa_air_ra_param_prefs(Params, Vregs, Target, Gidx, Fidx, M) ->
+%% argument registers in order, FP/SIMD params the FP registers the function's layout `lay` assigns (the backends'
+%% entry ABI split). A parameter whose representation is unknown stops the mapping (no guesses past it).
+xa_air_ra_param_prefs(Params, Vregs, Target, Lay, Gidx, Fidx, M) ->
     case (Params =:= nil orelse Params =:= []) of
         true -> M;
         false ->
@@ -1748,7 +1748,7 @@ xa_air_ra_param_prefs(Params, Vregs, Target, Gidx, Fidx, M) ->
                     FpP = ((Rk =:= fp) orelse (Rk =:= simd)),
                     Args = xa_air_ra_tgt_args(Target),
                     Reg = case al_truthy(FpP) of
-                        true -> case (Fidx < 8) of
+                        true -> case al_truthy(xa_air_int_fp_arg_reg_p(Lay, Fidx)) of
                             true -> al_nth(Fidx, xa_air_ra_tgt_fp(Target));
                             false -> nil
                         end;
@@ -1761,6 +1761,7 @@ xa_air_ra_param_prefs(Params, Vregs, Target, Gidx, Fidx, M) ->
                         al_cdr(Params),
                         Vregs,
                         Target,
+                        Lay,
                         case al_truthy(FpP) of
                             true -> Gidx;
                             false -> al_wrap((Gidx + 1))
@@ -1800,7 +1801,7 @@ xa_air_ra_prefer_entry_params(Ivs, Mfn, Target) ->
     end,
     PrefM = case (Params =:= nil orelse Params =:= []) of
         true -> nil;
-        false -> xa_air_ra_param_prefs(Params, al_at(Mfn, 2), Target, 0, 0, #{})
+        false -> xa_air_ra_param_prefs(Params, al_at(Mfn, 2), Target, xa_air_int_fn_layout(Mfn, Target), 0, 0, #{})
     end,
     case ((PrefM =:= nil orelse PrefM =:= []) orelse (al_len(PrefM) =:= 0)) of
         true -> Ivs;
@@ -3474,16 +3475,17 @@ xa_air_ra_ranges_keep_across(Ps, Rs, Acc) ->
 %% Assigns one position's save slots: `val` entries take GC save slots gc-base.., other scalars raw save slots
 %% raw-base..; returns `(pairs kv kr)` with pairs `((loc save-loc rk) ...)`. A SIMD entry fails closed (SIMD values
 %% never stay in registers across a cold safepoint).
-xa_air_ra_save_assign(Ents, GcBase, RawBase, Kv, Kr, Acc) ->
+xa_air_ra_save_assign(Ents, CountedP, GcBase, RawBase, Kv, Kr, Acc) ->
     case (Ents =:= nil orelse Ents =:= []) of
         true -> [lists:reverse(Acc), Kv, Kr];
         false ->
             Ent = al_car(Ents),
             Loc = al_nth(1, Ent),
             Rk = al_nth(2, Ent),
-            case (Rk =:= val) of
+            case ((Rk =:= val) andalso al_truthy(CountedP)) of
                 true -> xa_air_ra_save_assign(
                     al_cdr(Ents),
+                    CountedP,
                     GcBase,
                     RawBase,
                     al_wrap((Kv + 1)),
@@ -3494,6 +3496,7 @@ xa_air_ra_save_assign(Ents, GcBase, RawBase, Kv, Kr, Acc) ->
                     true -> error(("air-ra: SIMD register live across a cold safepoint: " ++ Loc));
                     false -> xa_air_ra_save_assign(
                         al_cdr(Ents),
+                        CountedP,
                         GcBase,
                         RawBase,
                         Kv,
@@ -3506,18 +3509,19 @@ xa_air_ra_save_assign(Ents, GcBase, RawBase, Kv, Kr, Acc) ->
 
 %% Builds the save plan over ascending cold-safepoint positions: `(plan k-gc k-raw)` with plan
 %% `((pos (loc save-loc rk) ...) ...)` and the save slot counts (maximum over positions; slots are shared).
-xa_air_ra_save_plan_loop(Poss, Grp, GcBase, RawBase, Kg, Kr, Acc) ->
+xa_air_ra_save_plan_loop(Poss, Grp, CountedP, GcBase, RawBase, Kg, Kr, Acc) ->
     case (Poss =:= nil orelse Poss =:= []) of
         true -> [lists:reverse(Acc), Kg, Kr];
         false ->
             Ents = maps:get(al_car(Poss), Grp, nil),
             case (Ents =:= nil orelse Ents =:= []) of
-                true -> xa_air_ra_save_plan_loop(al_cdr(Poss), Grp, GcBase, RawBase, Kg, Kr, Acc);
+                true -> xa_air_ra_save_plan_loop(al_cdr(Poss), Grp, CountedP, GcBase, RawBase, Kg, Kr, Acc);
                 false ->
-                    R = xa_air_ra_save_assign(lists:reverse(Ents), GcBase, RawBase, 0, 0, nil),
+                    R = xa_air_ra_save_assign(lists:reverse(Ents), CountedP, GcBase, RawBase, 0, 0, nil),
                     xa_air_ra_save_plan_loop(
                         al_cdr(Poss),
                         Grp,
+                        CountedP,
                         GcBase,
                         RawBase,
                         xa_air_ra_max2(Kg, al_nth(1, R)),
@@ -3529,14 +3533,14 @@ xa_air_ra_save_plan_loop(Poss, Grp, GcBase, RawBase, Kg, Kr, Acc) ->
 
 %% Save plan of a finished allocation (`(plan k-gc k-raw)`, all empty without cold safepoints); `gc-base` is the
 %% first free final GC slot index (after saved roots and GC spill slots), `raw-base` the first free raw slot.
-xa_air_ra_build_save_plan(Csps, Ivs, LocMap, Target, GcBase, RawBase) ->
+xa_air_ra_build_save_plan(Csps, Ivs, LocMap, Target, CountedP, GcBase, RawBase) ->
     case (Csps =:= nil orelse Csps =:= []) of
         true -> [nil, 0, 0];
         false ->
             Grp = xa_air_ra_save_group(Ivs, Csps, nil, xa_air_list_to_vec(Csps), LocMap, Target, #{}),
             case (al_len(Grp) =:= 0) of
                 true -> [nil, 0, 0];
-                false -> xa_air_ra_save_plan_loop(Csps, Grp, GcBase, RawBase, 0, 0, nil)
+                false -> xa_air_ra_save_plan_loop(Csps, Grp, CountedP, GcBase, RawBase, 0, 0, nil)
             end
     end.
 
@@ -3608,11 +3612,7 @@ xa_air_ra_finalize_frame_and_res_live(Mode, Mfn, Target, Order, Ivinfo, Ivs, Loc
             case (not al_null(xa_air_ra_ivinfo_safepoints(Ivinfo))) of
                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
-                    case (not al_null(xa_air_ra_ivinfo_csps(Ivinfo))) of
-                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                        _ ->
-                            case HasCatch of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> (GcNext > 0) end
-                    end
+                    case HasCatch of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> (GcNext > 0) end
             end
     end,
     UsedM = case (al_truthy(HasCatch) orelse is_number(UsedMask)) of
@@ -3652,6 +3652,7 @@ xa_air_ra_finalize_frame_and_res_live(Mode, Mfn, Target, Order, Ivinfo, Ivs, Loc
         Ivs,
         LocMap,
         Target,
+        CountedP,
         al_wrap((KShift + GcNext)),
         RawNext
     ),
@@ -4193,9 +4194,7 @@ xa_air_ra_allocate_opts(Mfn, Target, NeedMovesP) ->
             Ivs = xa_air_ra_prefer_entry_params(xa_air_ra_ivinfo_ivs(Ivinfo), Mfn, Target),
             SortedIvs = xa_air_ra_sort(Ivs, 'iv-start'),
             ClobMap = xa_air_ra_clob_map_with_soft(xa_air_ra_ivinfo_clob_map(Ivinfo), xa_air_ra_ivinfo_soft(Ivinfo)),
-            AllowGcP = ((not al_null(al_at(Mfn, 4))) orelse
-                (not al_null(xa_air_ra_ivinfo_safepoints(Ivinfo))) orelse
-                (not al_null(xa_air_ra_ivinfo_csps(Ivinfo)))),
+            AllowGcP = xa_air_ra_allow_gc_spill_p(Mfn, nil, xa_air_ra_ivinfo_safepoints(Ivinfo)),
             AllowRawRootP = ((not al_truthy(AllowGcP)) andalso (not al_truthy(xa_air_ra_mfn_may_stage_p(Mfn)))),
             St = xa_air_ra_ls_loop(
                 SortedIvs,
@@ -4234,10 +4233,7 @@ xa_air_ra_allocate_opts(Mfn, Target, NeedMovesP) ->
                     Ivs_1 = xa_air_ra_prefer_entry_params(xa_air_ra_ivinfo_ivs(Ivinfo_1), Mfn, Target),
                     SortedIvs_1 = xa_air_ra_sort(Ivs_1, 'iv-start'),
                     ClobMap_1 = xa_air_ra_clob_map_with_soft(xa_air_ra_ivinfo_clob_map(Ivinfo_1), xa_air_ra_ivinfo_soft(Ivinfo_1)),
-                    AllowGcP_1 = ((not al_null(al_at(Mfn, 4))) orelse
-                        (not al_null(al_at(Mfn, 5))) orelse
-                        (not al_null(xa_air_ra_ivinfo_safepoints(Ivinfo_1))) orelse
-                        (not al_null(xa_air_ra_ivinfo_csps(Ivinfo_1)))),
+                    AllowGcP_1 = xa_air_ra_allow_gc_spill_p(Mfn, true, xa_air_ra_ivinfo_safepoints(Ivinfo_1)),
                     AllowRawRootP_1 = ((not al_truthy(AllowGcP_1)) andalso (not al_truthy(xa_air_ra_mfn_may_stage_p(Mfn)))),
                     St_1 = xa_air_ra_ls_loop(
                         SortedIvs_1,

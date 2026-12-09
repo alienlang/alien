@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 48 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 47 fns, 0 structs | 0 effectful]
 
 /// Return the byte size of the 16-byte-aligned AArch64 saved context frame (160 bytes).
 pub fn xa_acr_a64_frame_bytes() -> Val {
@@ -362,19 +362,6 @@ pub fn xa_acr_a64_madvise_ir() -> Val {
     ]
 }
 
-/// Emit legacy AArch64 rt_acr_sys_epoll_wait stub solely to satisfy dead op 9 in acr-dirty-io.aln.
-/// Active epoll/eventfd/getsockname AArch64 syscall stubs live in acr-reactor.aln.
-pub fn xa_acr_a64_dio_asm_ir() -> Val {
-    vec![
-        vec![sym("lbl"), "rt_acr_sys_epoll_wait"],
-        vec![sym("movz"), 4, 0, 0],
-        vec![sym("movz"), 5, 8, 0],
-        vec![sym("movz"), 8, 22, 0],
-        vec![sym("svc"), 0],
-        vec![sym("ret")]
-    ]
-}
-
 /// Release an actor pin with acquire/release exclusives; tail-call recycle on the last pin.
 // local
 fn xa_acr_a64_desc_release_ir() -> Val {
@@ -425,7 +412,7 @@ fn xa_acr_a64_clear_ir() -> Val {
     cons(vec![sym("lbl"), "rt_acr_clear_desc"], __th_16)
 }
 
-/// Combine switch, polling, descriptor lifetime, and legacy syscall stubs for the native backend.
+/// Combine switch, polling, descriptor lifetime, and memory syscall stubs for the native backend.
 pub fn xa_acr_a64_switch_runtime_ir() -> Val {
     xa_append_fast(
         xa_acr_a64_switch_ir(),
@@ -437,10 +424,7 @@ pub fn xa_acr_a64_switch_runtime_ir() -> Val {
                     xa_acr_a64_poll_ir(),
                     xa_append_fast(
                         xa_acr_a64_desc_release_ir(),
-                        xa_append_fast(
-                            xa_acr_a64_clear_ir(),
-                            xa_append_fast(xa_acr_a64_madvise_ir(), xa_acr_a64_dio_asm_ir())
-                        )
+                        xa_append_fast(xa_acr_a64_clear_ir(), xa_acr_a64_madvise_ir())
                     )
                 )
             )

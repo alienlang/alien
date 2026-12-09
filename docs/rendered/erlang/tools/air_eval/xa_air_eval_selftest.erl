@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 27 fns, 0 structs | 23 effectful]
+% [Alien pure view (erlang) | 28 fns, 0 structs | 24 effectful]
 -module(alien_mod).
 -export([xaire_res_ok_str/1, xaire_run_all_self_tests/0, xaire_repeat_wrap/2, xaire_repeat_wrap_loop/3, xaire_str_word/5, xaire_report_self_tests/3]).
 
@@ -1137,6 +1137,37 @@ xaire_tests_19(Acc) ->
         _Th2
     ).
 
+%% Runs self-test cases `66a`/`66b` for bytes-find-html-special: direct and first-class calls (a negative start scans
+%% from 0, a start past the end and a string of near misses give -1) and the native error order (a non-string first).
+% local
+% !caps: (!io !try)
+% -spec xaire_tests_21_html(xaae_st_list()) -> xaae_st_list().
+xaire_tests_21_html(Acc) ->
+    M66 = "(air-module m66\n                (func hs_main () -> (val val val val val)\n                  (block entry ()\n                    (= hc (h.clo.new bytes-find-html-special))\n                    (= s (h.const (str \"ab<c&d\")))\n                    (= e (h.const (str \"#/!=?\")))\n                    (= n0 (h.const 0))\n                    (= n3 (h.const 3))\n                    (= nm (h.const -7))\n                    (= n9 (h.const 9))\n                    (= r0 (call.rt (sym rt_b_bytes_find_html_special) s n0))\n                    (= r1 (call.clo hc s n3))\n                    (= r2 (call.clo hc s nm))\n                    (= r3 (call.rt (sym rt_b_bytes_find_html_special) s n9))\n                    (= r4 (call.clo hc e n0))\n                    (ret r0 r1 r2 r3 r4)))\n                (func hs_nostr () -> (val)\n                  (block entry () (= k (h.const 5)) (= f (call.rt (sym rt_b_f64) k))\n                    (= r (call.rt (sym rt_b_bytes_find_html_special) k f)) (ret r)))\n                (func hs_nofix () -> (val)\n                  (block entry () (= s (h.const (str \"a<\"))) (= k (h.const 5)) (= f (call.rt (sym rt_b_f64) k))\n                    (= r (call.rt (sym rt_b_bytes_find_html_special) s f)) (ret r)))\n                (func hs_err () -> (val val)\n                  (block entry () (= t0 (h.clo.new hs_nostr)) (= t1 (h.clo.new hs_nofix))\n                    (= r0 (call.rt (sym rt_b_xa_try) t0)) (= r1 (call.rt (sym rt_b_xa_try) t1)) (ret r0 r1))))",
+    _Th1 = Acc,
+    _Th2 = xaire_st_check(
+        "66a.html_special_direct_and_first_class",
+        M66,
+        "hs_main",
+        nil,
+        10000,
+        nil,
+        done,
+        "(values 2 4 2 -1 -1)",
+        _Th1
+    ),
+    xaire_st_check(
+        "66b.html_special_error_order",
+        M66,
+        "hs_err",
+        nil,
+        10000,
+        nil,
+        done,
+        "(values #(err \"Expected string\") #(err \"Index out of bounds\"))",
+        _Th2
+    ).
+
 %% Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 %% fact-check, and privileged-op regression suite.
 % !caps: (!io !try)
@@ -1163,7 +1194,8 @@ xaire_run_all_self_tests() ->
     _Th19 = xaire_tests_18(_Th18),
     _Th20 = xaire_tests_19(_Th19),
     _Th21 = xaire_tests_20_t21(_Th20),
-    lists:reverse(_Th21).
+    _Th22 = xaire_tests_21_html(_Th21),
+    lists:reverse(_Th22).
 
 %% Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.
 % -spec xaire_repeat_wrap(integer(), string()) -> string().

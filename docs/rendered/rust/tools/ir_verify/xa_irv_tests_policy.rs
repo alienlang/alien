@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 51 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 82 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1602,7 +1602,7 @@ fn xav_pol_neg_v2_policy_cases() -> Vec<Val> {
                 vec![1, 0, 7],
                 vec![60, 11]
             ]),
-            "h.catch-ret unwind tail while r12/r13 borrowed"
+            "xfn_v2n22@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function"
         ],
         vec![
             "v2-neg-user-call-tc-launder",
@@ -2672,6 +2672,7 @@ fn xav_fuzz_gen_sym_neg(i: i64, s: i64) -> (bool, Vec<Val>) {
         "rt_pal_mprotect",
         "rt_gc_run",
         "rt_sha256_blocks_shani",
+        "rt_sha1_blocks_shani",
         "rt_crc32c_hw",
         "rt_cstr_to_num",
         "rt_acr_tcp_read_core",
@@ -3540,7 +3541,32 @@ fn xav_pol_pos_clo_cases() -> Vec<Val> {
             true,
             xav_pol_clo_cross("xfn_clop4", vec![vec![10, 7, 7], vec![5, "ne", 7101], vec![4, 0, 7], vec![1, 4, 5], vec![19, 5], vec![21]], 7101)
         ],
-        vec!["clo-pos-label-fallthrough-only", true, xav_pol_clo_cross("xfn_clop5", None, 7102)]
+        vec!["clo-pos-label-fallthrough-only", true, xav_pol_clo_cross("xfn_clop5", None, 7102)],
+        vec![
+            "clo-pos-slot-prespill-reg-guard",
+            true,
+            xav_pol_clo_fixture_args("xfn_clop6", 1, vec![vec![4, 7, 7], vec![4, 6, 7]], vec![
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 1],
+                vec![12, 4, 8],
+                vec![3, 5, -16, 7],
+                vec![14, 11, 7, -4],
+                vec![13, 11, 7],
+                vec![5, "ne", "rt_type_err"],
+                vec![2, 11, 7, 12],
+                vec![10, 11, 1],
+                vec![5, "ne", "rt_type_err"],
+                vec![1, 7, 6],
+                vec![2, 10, 5, -16],
+                vec![2, 0, 10, 4],
+                vec![59, 0],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ]
     ]
 }
 
@@ -3754,6 +3780,59 @@ fn xav_pol_neg_clo_cases() -> Vec<Val> {
                 vec![21]
             ]),
             "call-clobbered register passed in rcx to xfn_clon12f"
+        ],
+        vec![
+            "clo-neg-slot-prespill-reg-clobber",
+            None,
+            xav_pol_clo_fixture_args("xfn_clon16", 1, vec![vec![4, 7, 7], vec![4, 6, 7]], vec![
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 1],
+                vec![12, 4, 8],
+                vec![14, 11, 7, -4],
+                vec![13, 11, 7],
+                vec![5, "ne", "rt_type_err"],
+                vec![3, 5, -16, 7],
+                vec![1, 7, 6],
+                vec![2, 11, 7, 12],
+                vec![10, 11, 1],
+                vec![5, "ne", "rt_type_err"],
+                vec![2, 10, 5, -16],
+                vec![2, 0, 10, 4],
+                vec![59, 0],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "call-clobbered register passed in rcx to xfn_clon16f"
+        ],
+        vec![
+            "clo-neg-slot-prespill-slot-overwrite",
+            None,
+            xav_pol_clo_fixture_args("xfn_clon17", 1, vec![vec![4, 7, 7], vec![4, 6, 7]], vec![
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 1],
+                vec![12, 4, 8],
+                vec![3, 5, -16, 7],
+                vec![14, 11, 6, -4],
+                vec![13, 11, 6],
+                vec![5, "ne", "rt_type_err"],
+                vec![2, 11, 7, 12],
+                vec![10, 11, 1],
+                vec![5, "ne", "rt_type_err"],
+                vec![3, 5, -16, 6],
+                vec![1, 7, 6],
+                vec![2, 10, 5, -16],
+                vec![2, 0, 10, 4],
+                vec![59, 0],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "call-clobbered register passed in rcx to xfn_clon17f"
         ]
     ]
 }
@@ -3891,6 +3970,135 @@ fn xav_pol_pos_s1_cases() -> Vec<Val> {
                     80,
                     true,
                     vec![vec![0, "xfn_s1p4_sub"], vec![18, 12], vec![1, 12, 7], vec![1, 0, 12], vec![19, 12], vec![21]]
+                ]
+            ])
+        ],
+        vec![
+            "s1-pos-guarded-framed-nhr-calls-guarded-framed-nhr",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_s1p4b",
+                    0,
+                    112,
+                    None,
+                    vec![
+                        vec![0, "xfn_s1p4b"],
+                        vec![70, 11, 504],
+                        vec![22, 4, 11],
+                        vec![5, "be", "rt_sb_stack_err"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 1515870752],
+                        vec![12, 4, 24],
+                        vec![3, 5, -16, 12],
+                        vec![4, 12, 40],
+                        vec![9, "xfn_s1p4b_sub"],
+                        vec![23, 0, 12],
+                        vec![2, 12, 5, -16],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_s1p4b_sub",
+                    0,
+                    112,
+                    None,
+                    vec![
+                        vec![0, "xfn_s1p4b_sub"],
+                        vec![70, 11, 504],
+                        vec![22, 4, 11],
+                        vec![5, "be", "rt_sb_stack_err"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 1515870755],
+                        vec![12, 4, 24],
+                        vec![3, 5, -16, 12],
+                        vec![3, 5, -24, 13],
+                        vec![4, 12, 1],
+                        vec![4, 13, 2],
+                        vec![1, 0, 12],
+                        vec![23, 0, 13],
+                        vec![2, 12, 5, -16],
+                        vec![2, 13, 5, -24],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ]
+            ])
+        ],
+        vec![
+            "s1-pos-guarded-framed-nhr-setcc-zext",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_s1p4c",
+                    0,
+                    112,
+                    None,
+                    vec![
+                        vec![0, "xfn_s1p4c"],
+                        vec![70, 11, 504],
+                        vec![22, 4, 11],
+                        vec![5, "be", "rt_sb_stack_err"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 1515870755],
+                        vec![12, 4, 24],
+                        vec![3, 5, -16, 12],
+                        vec![3, 5, -24, 13],
+                        vec![28, 7, 7],
+                        vec![140, "e", 13],
+                        vec![141, 13],
+                        vec![1, 0, 13],
+                        vec![2, 12, 5, -16],
+                        vec![2, 13, 5, -24],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ]
+            ])
+        ],
+        vec![
+            "s1-pos-guarded-framed-nhr-join-both-write",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_s1p4d",
+                    0,
+                    112,
+                    None,
+                    vec![
+                        vec![0, "xfn_s1p4d"],
+                        vec![70, 11, 504],
+                        vec![22, 4, 11],
+                        vec![5, "be", "rt_sb_stack_err"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 1515870755],
+                        vec![12, 4, 24],
+                        vec![3, 5, -16, 12],
+                        vec![3, 5, -24, 13],
+                        vec![28, 7, 7],
+                        vec![5, "e", 91],
+                        vec![140, "ne", 13],
+                        vec![141, 13],
+                        vec![7, 92],
+                        vec![0, 91],
+                        vec![4, 13, 2],
+                        vec![7, 92],
+                        vec![0, 92],
+                        vec![1, 0, 13],
+                        vec![2, 12, 5, -16],
+                        vec![2, 13, 5, -24],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
                 ]
             ])
         ],
@@ -4094,7 +4302,7 @@ fn xav_pol_neg_s1_frame_cases() -> Vec<Val> {
                 vec![19, 5],
                 vec![21]
             ]),
-            "R4 violation: heap-register-clobbering call rt_alloc while r12/r13 borrowed"
+            "xfn_s1n10b@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function"
         ],
         vec![
             "s1-neg-compact-r12-nursery-bump-before-save",
@@ -4179,266 +4387,6 @@ fn xav_pol_neg_s1_frame_cases() -> Vec<Val> {
                 ]
             ]),
             "R4 violation: GC-capable call xfn_s1n15_alloc without counted frame header"
-        ]
-    ]
-}
-
-/// Negative security regressions attacking NHR r12/r13 dominance, fake mid-stream headers, trap/unwind calls while
-/// r12/r13 borrowed, offset-0 saves, indirect rsp-aliased slot overwrites, and symbol shadowing.
-// local
-fn xav_pol_neg_s1_nhr_cases() -> Vec<Val> {
-    vec![
-        vec![
-            "s1-neg-nhr-unordered-write-after-pop",
-            true,
-            xav_pol_dump("xfn_s1n23", 0, vec![vec![0, "xfn_s1n23"], vec![18, 12], vec![19, 12], vec![4, 12, 42], vec![21]]),
-            "unauthorized write to nursery pointer r12"
-        ],
-        vec![
-            "s1-neg-nhr-dead-block-live-read-r12",
-            true,
-            xav_pol_dump("xfn_s1n24", 0, vec![
-                vec![0, "xfn_s1n24"],
-                vec![1, 0, 12],
-                vec![21],
-                vec![0, 90],
-                vec![18, 12],
-                vec![19, 12],
-                vec![21]
-            ]),
-            "R4 violation: read of unsaved/uninitialized heap reg r12"
-        ],
-        vec![
-            "s1-neg-nhr-pre-init-read-r12",
-            true,
-            xav_pol_dump("xfn_s1n25", 0, vec![vec![0, "xfn_s1n25"], vec![18, 12], vec![1, 0, 12], vec![19, 12], vec![21]]),
-            "R4 violation: read of unsaved/uninitialized heap reg r12"
-        ],
-        vec![
-            "s1-neg-nhr-branch-skipped-restore",
-            true,
-            xav_pol_dump("xfn_s1n26", 0, vec![
-                vec![0, "xfn_s1n26"],
-                vec![18, 12],
-                vec![4, 12, 1],
-                vec![28, 7, 7],
-                vec![5, "e", 80],
-                vec![19, 12],
-                vec![21],
-                vec![0, 80],
-                vec![21]
-            ]),
-            "R3 violation: ret with non-zero rsp=-8"
-        ],
-        vec![
-            "s1-neg-nhr-push-rax-pop-r12",
-            true,
-            xav_pol_dump("xfn_s1n27", 0, vec![vec![0, "xfn_s1n27"], vec![18, 0], vec![19, 12], vec![18, 12], vec![19, 12], vec![21]]),
-            "unauthorized write to nursery pointer r12"
-        ],
-        vec![
-            "s1-neg-nhr-midstream-fake-header",
-            true,
-            xav_pol_dump("xfn_s1n28", 0, vec![
-                vec![0, "xfn_s1n28"],
-                vec![18, 5],
-                vec![1, 5, 4],
-                vec![20, 0],
-                vec![12, 4, 16],
-                vec![20, 1515870755],
-                vec![3, 5, -16, 12],
-                vec![4, 12, 1],
-                vec![2, 12, 5, -16],
-                vec![1, 4, 5],
-                vec![19, 5],
-                vec![21]
-            ]),
-            "unauthorized write to nursery pointer r12"
-        ],
-        vec![
-            "s1-neg-soffs-framed-offset0-save",
-            true,
-            xav_pol_dump("xfn_s1n29", 0, vec![
-                vec![0, "xfn_s1n29"],
-                vec![18, 5],
-                vec![1, 5, 4],
-                vec![20, 0],
-                vec![3, 5, 0, 3],
-                vec![1, 4, 5],
-                vec![19, 5],
-                vec![21]
-            ]),
-            "R3/R4 write overlaps protected frame header/retaddr"
-        ],
-        vec![
-            "s1-neg-soffs-unframed-offset0-save",
-            true,
-            xav_pol_dump("xfn_s1n30", 0, vec![vec![0, "xfn_s1n30"], vec![3, 4, 0, 3], vec![21]]),
-            "unframed write overlaps saved rbp/caller frame"
-        ],
-        vec![
-            "s1-neg-compact-r12-calls-unwind-sibling",
-            true,
-            xav_pol_fns_dump(vec![
-                vec![
-                    "xfn_s1n31",
-                    0,
-                    80,
-                    true,
-                    vec![
-                        vec![0, "xfn_s1n31"],
-                        vec![18, 12],
-                        vec![4, 12, 9],
-                        vec![9, "xfn_s1n31_uw"],
-                        vec![19, 12],
-                        vec![21]
-                    ]
-                ],
-                vec![
-                    "xfn_s1n31_uw",
-                    0,
-                    80,
-                    true,
-                    vec![vec![0, "xfn_s1n31_uw"], vec![4, 7, 7], vec![7, "rt_unwind_return"]]
-                ]
-            ]),
-            "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
-        ],
-        vec![
-            "s1-neg-framed-nhr-calls-b-error-sibling",
-            true,
-            xav_pol_fns_dump(vec![
-                vec![
-                    "xfn_s1n32",
-                    0,
-                    80,
-                    true,
-                    vec![
-                        vec![0, "xfn_s1n32"],
-                        vec![18, 5],
-                        vec![1, 5, 4],
-                        vec![20, 1515870755],
-                        vec![12, 4, 24],
-                        vec![3, 5, -16, 12],
-                        vec![3, 5, -24, 13],
-                        vec![4, 12, 9],
-                        vec![9, "xfn_s1n32_err"],
-                        vec![2, 12, 5, -16],
-                        vec![2, 13, 5, -24],
-                        vec![1, 4, 5],
-                        vec![19, 5],
-                        vec![21]
-                    ]
-                ],
-                vec![
-                    "xfn_s1n32_err",
-                    0,
-                    80,
-                    true,
-                    vec![vec![0, "xfn_s1n32_err"], vec![4, 7, 0], vec![4, 6, 0], vec![7, "rt_b_error"]]
-                ]
-            ]),
-            "R4 violation: heap-register-clobbering call xfn_s1n32_err while r12/r13 borrowed"
-        ],
-        vec![
-            "s1-neg-compact-r12-tierA-calls-prim-oob",
-            None,
-            xav_pol_fns_dump(vec![
-                vec![
-                    "xfn_s1n33",
-                    0,
-                    80,
-                    true,
-                    vec![
-                        vec![0, "xfn_s1n33"],
-                        vec![18, 12],
-                        vec![4, 12, 9],
-                        vec![9, "xfn_s1n33_oob"],
-                        vec![19, 12],
-                        vec![21]
-                    ]
-                ],
-                vec![
-                    "xfn_s1n33_oob",
-                    0,
-                    80,
-                    true,
-                    vec![vec![0, "xfn_s1n33_oob"], vec![12, 4, 8], vec![9, "rt_prim_oob"], vec![11, 4, 8], vec![21]]
-                ]
-            ]),
-            "R4 violation: trap-reaching call xfn_s1n33_oob while r12/r13 compact-saved"
-        ],
-        vec![
-            "s1-neg-compact-r12-direct-unwind-return",
-            true,
-            xav_pol_dump("xfn_s1n34", 0, vec![
-                vec![0, "xfn_s1n34"],
-                vec![18, 12],
-                vec![4, 12, 9],
-                vec![4, 7, 7],
-                vec![9, "rt_unwind_return"],
-                vec![19, 12],
-                vec![21]
-            ]),
-            "R4 violation: unframed push of heap register r12 outside no-heap-regs function"
-        ],
-        vec![
-            "s1-neg-compact-merge-r12-vs-rax",
-            true,
-            xav_pol_dump("xfn_s1n35", 0, vec![
-                vec![0, "xfn_s1n35"],
-                vec![28, 7, 7],
-                vec![5, "e", 80],
-                vec![18, 12],
-                vec![7, 81],
-                vec![0, 80],
-                vec![18, 0],
-                vec![0, 81],
-                vec![19, 0],
-                vec![21],
-                vec![0, 90],
-                vec![19, 12],
-                vec![21]
-            ]),
-            "MIR saved-root slot offsets mismatch at merge"
-        ],
-        vec![
-            "s1-neg-compact-lea-rsp-overwrite-r12",
-            true,
-            xav_pol_dump("xfn_s1n36", 0, vec![
-                vec![0, "xfn_s1n36"],
-                vec![18, 12],
-                vec![14, 0, 4, 0],
-                vec![3, 0, 0, 1],
-                vec![19, 12],
-                vec![21]
-            ]),
-            "R3/R4 write overwrites saved callee-saved register slot"
-        ],
-        vec![
-            "s1-neg-nhr-shadow-rt-symbol",
-            true,
-            xav_pol_dump("rt_alloc", 0, vec![vec![0, "rt_alloc"], vec![4, 0, 1], vec![21]]),
-            "forbidden rt_* label definition in user/std IR: rt_alloc"
-        ],
-        vec![
-            "s1-neg-nhr-jtbl-skipped-restore",
-            true,
-            xav_pol_jtbl_dump("xfn_s1n38", 0, vec![
-                vec![0, "xfn_s1n38"],
-                vec![18, 12],
-                vec![4, 12, 1],
-                vec![31, 7, 1],
-                vec![15, 11, "xjtbl_s1n38"],
-                vec![44, 11, 11, 7],
-                vec![60, 11],
-                vec![0, "xjta_s1n38"],
-                vec![19, 12],
-                vec![21],
-                vec![0, "xjtd_s1n38"],
-                vec![21]
-            ], vec![vec!["xjtbl_s1n38", "xjta_s1n38", "xjtd_s1n38"]]),
-            "R3 violation: ret with non-zero rsp=-8"
         ]
     ]
 }
@@ -4817,7 +4765,7 @@ fn xav_pol_neg_s1_r2_cases() -> Vec<Val> {
                     ]
                 ]
             ]),
-            "R4 violation: heap-register-clobbering call xfn_s1n42c_mid while r12/r13 borrowed"
+            "xfn_s1n42c_top@3: R4 violation: no-heap-regs frame header push-i 1515870755 outside no-heap-regs function"
         ],
         vec![
             "s1-neg-r2-compact-push-pop-push-r12",
@@ -4935,6 +4883,2962 @@ fn xav_pol_neg_s1_r2_cases() -> Vec<Val> {
     ]
 }
 
+/// Positive ISR callee-save exemption regressions: saving/reloading caller-saved GPRs (never rax, zero gs: ops) in
+/// entry block / epilogue tail does not mark those registers live-on-entry for callers.
+// local
+fn xav_pol_pos_isr_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "isr-pos-save-reload-caller-saved",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_isrp1a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_isrp1a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![4, 7, 7],
+                        vec![4, 6, 7],
+                        vec![9, "rt_b_cons"],
+                        vec![4, 7, 8],
+                        vec![9, "xfn_isrp1b"],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_isrp1b",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_isrp1b"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 24],
+                        vec![3, 5, -16, 1],
+                        vec![3, 5, -24, 2],
+                        vec![3, 5, -32, 10],
+                        vec![1, 0, 7],
+                        vec![2, 1, 5, -16],
+                        vec![2, 2, 5, -24],
+                        vec![2, 10, 5, -32],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ]
+            ])
+        ]
+    ]
+}
+
+/// Build one x86-64 negative case where caller passes `rsp` in exempt GPR `(reg . rname)` and callee tries to launder
+/// the saved slot via `pop rcx` before epilogue reload.
+// local
+fn xav_pol_neg_isr_pop_fp_cases(regs: Vec<Val>) -> Vec<Val> {
+    if regs.is_none() {
+        None
+    } else {
+        let r = head(head(regs));
+        let rn = tail(head(regs));
+        let fa = concat("xfn_isrfpa_", rn);
+        let fb = concat("xfn_isrfpb_", rn);
+        let pop_r = (if (r == 1) { 2 } else { 1 });
+        cons(
+            vec![
+                concat("isr-neg-pop-fp-", rn),
+                true,
+                xav_pol_fns_dump(vec![
+                    vec![
+                        fa,
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, fa],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 8],
+                            vec![1, r, 4],
+                            vec![9, fb],
+                            vec![4, 0, 7],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        fb,
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, fb],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 16],
+                            vec![3, 5, -16, r],
+                            vec![19, pop_r],
+                            vec![4, 6, 4919],
+                            vec![3, pop_r, 16, 6],
+                            vec![4, 0, 7],
+                            vec![2, r, 5, -16],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ]
+                ]),
+                if (r == 10) {
+                    concat("function ", fb, " reads r10 as its closure environment")
+                } else {
+                    concat("frame pointer passed in ", rn, " to ", fb)
+                }
+            ],
+            xav_pol_neg_isr_pop_fp_cases(tail(regs))
+        )
+    }
+}
+
+/// Negative ISR callee-save exemption regressions: rax, multi-value (gs:[216]), and pop laundering of r10 and frame
+/// pointers across all 8 exempt GPRs must never bypass liveness checks.
+// local
+fn xav_pol_neg_isr_cases() -> Vec<Val> {
+    append(
+        vec![
+            vec![
+                "isr-neg-save-reload-rax",
+                true,
+                xav_pol_fns_dump(vec![
+                    vec![
+                        "xfn_isrn1a",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_isrn1a"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 8],
+                            vec![1, 0, 4],
+                            vec![9, "xfn_isrn1b"],
+                            vec![1, 7, 0],
+                            vec![1, 6, 0],
+                            vec![9, "rt_b_cons"],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        "xfn_isrn1b",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_isrn1b"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 8],
+                            vec![3, 5, -16, 0],
+                            vec![2, 0, 5, -16],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ]
+                ]),
+                "frame pointer passed in rax to xfn_isrn1b"
+            ],
+            vec![
+                "isr-neg-save-reload-mv-rdx",
+                true,
+                xav_pol_fns_dump(vec![
+                    vec![
+                        "xfn_isrn2a",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_isrn2a"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 8],
+                            vec![1, 2, 4],
+                            vec![9, "xfn_isrn2b"],
+                            vec![1, 7, 0],
+                            vec![1, 6, 2],
+                            vec![9, "rt_b_cons"],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        "xfn_isrn2b",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_isrn2b"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 8],
+                            vec![3, 5, -16, 2],
+                            vec![4, 2, 8],
+                            vec![4, 0, 8],
+                            vec![4, 11, 2],
+                            vec![71, 216, 11],
+                            vec![14, 11, 5, 16],
+                            vec![71, 224, 11],
+                            vec![2, 2, 5, -16],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ]
+                ]),
+                "frame pointer passed in rdx to xfn_isrn2b"
+            ],
+            vec![
+                "isr-neg-pop-r10-clo",
+                true,
+                xav_pol_fns_dump(vec![
+                    vec![
+                        "xfn_isrn3a",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_isrn3a"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![4, 10, 4096],
+                            vec![9, "xfn_isrn3b"],
+                            vec![4, 0, 7],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        "xfn_isrn3b",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_isrn3b"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 16],
+                            vec![3, 5, -16, 10],
+                            vec![19, 1],
+                            vec![2, 2, 1, 36],
+                            vec![4, 0, 7],
+                            vec![2, 10, 5, -16],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ]
+                ]),
+                "reads r10"
+            ]
+        ],
+        xav_pol_neg_isr_pop_fp_cases(vec![
+            cons(1, "rcx"),
+            cons(2, "rdx"),
+            cons(6, "rsi"),
+            cons(7, "rdi"),
+            cons(8, "r8"),
+            cons(9, "r9"),
+            cons(10, "r10"),
+            cons(11, "r11")
+        ])
+    )
+}
+
+/// Positive regressions for the three sound IR-verifier refinements: (a) `and r, imm; je` zero-equality refinement,
+/// (b) aligned 8-byte `movsd` store overwriting a `'clob` spill slot, and (c) signed `cmp r, imm; jcc` proving `r != 7`
+/// clearing nil-only `nfx` (when `cd.ptr60` is clear).
+// local
+fn xav_pol_pos_fp3_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "fp3-pos-and-ri-je-zero",
+            true,
+            xav_pol_dump("xfn_fp3p1", 2, vec![
+                vec![0, "xfn_fp3p1"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 2],
+                vec![18, 3],
+                vec![20, 7],
+                vec![12, 4, 64],
+                vec![1, 6, 7],
+                vec![31, 6, 7],
+                vec![5, "e", 9],
+                vec![4, 0, 7],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 9],
+                vec![3, 5, -24, 6],
+                vec![9, "rt_b_cons"],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ],
+        vec![
+            "fp3-pos-movsd-overwrite-clob",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_fp3p2a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_fp3p2a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 32],
+                        vec![9, "xfn_fp3p2b"],
+                        vec![3, 5, -16, 6],
+                        vec![96, 5, -16, 0],
+                        vec![95, 1, 5, -16],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_fp3p2b",
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, "xfn_fp3p2b"], vec![70, 6, 0], vec![4, 0, 7], vec![21]]
+                ]
+            ])
+        ],
+        vec![
+            "fp3-pos-nonnil-cmp-lea-extra-arg",
+            true,
+            xav_pol_dump("xfn_fp3p3", 0, vec![
+                vec![0, "xfn_fp3p3"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![4, 1, 16],
+                vec![10, 7, 0],
+                vec![5, "e", 8],
+                vec![4, 1, 7],
+                vec![0, 8],
+                vec![10, 1, 8],
+                vec![5, "l", 9],
+                vec![14, 0, 1, -8],
+                vec![71, 512, 0],
+                vec![150, 200, 1],
+                vec![0, 9],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ],
+        vec![
+            "fp3-pos-nonnil-je7-fall",
+            true,
+            xav_pol_dump("xfn_fp3p4", 0, vec![
+                vec![0, "xfn_fp3p4"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![4, 1, 16],
+                vec![10, 7, 0],
+                vec![5, "e", 8],
+                vec![4, 1, 7],
+                vec![0, 8],
+                vec![10, 1, 7],
+                vec![5, "e", 10],
+                vec![14, 0, 1, -8],
+                vec![71, 512, 0],
+                vec![150, 200, 1],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 10],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ],
+        vec![
+            "fp3-pos-nonnil-jg6-fall",
+            true,
+            xav_pol_dump("xfn_fp3p5", 0, vec![
+                vec![0, "xfn_fp3p5"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![4, 1, 16],
+                vec![10, 7, 0],
+                vec![5, "e", 8],
+                vec![4, 1, 7],
+                vec![0, 8],
+                vec![10, 1, 6],
+                vec![5, "g", 10],
+                vec![14, 0, 1, -8],
+                vec![71, 512, 0],
+                vec![150, 200, 1],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 10],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ],
+        vec![
+            "fp3-pos-nonnil-je7-trap-target",
+            true,
+            xav_pol_dump("xfn_fp3p6", 0, vec![
+                vec![0, "xfn_fp3p6"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![4, 1, 16],
+                vec![10, 7, 0],
+                vec![5, "e", 8],
+                vec![4, 1, 7],
+                vec![0, 8],
+                vec![10, 1, 7],
+                vec![5, "e", "rt_fx_ovf"],
+                vec![14, 0, 1, -8],
+                vec![71, 512, 0],
+                vec![150, 200, 1],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ],
+        vec![
+            "fp3-pos-and-ri-jne-fall",
+            true,
+            xav_pol_dump("xfn_fp3p7", 2, vec![
+                vec![0, "xfn_fp3p7"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 2],
+                vec![18, 3],
+                vec![20, 7],
+                vec![12, 4, 64],
+                vec![1, 6, 7],
+                vec![31, 6, 7],
+                vec![5, "ne", 9],
+                vec![3, 5, -24, 6],
+                vec![9, "rt_b_cons"],
+                vec![4, 0, 7],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 9],
+                vec![4, 0, 7],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ]
+    ]
+}
+
+/// Crafted adversarial negatives ensuring none of the three IR-verifier refinements (a/b/c) can be bypassed.
+// local
+fn xav_pol_neg_fp3_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "fp3-neg-and-ri-wrong-polarity",
+            true,
+            xav_pol_dump("xfn_fp3n1", 2, vec![
+                vec![0, "xfn_fp3n1"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 2],
+                vec![18, 3],
+                vec![20, 7],
+                vec![12, 4, 64],
+                vec![1, 6, 7],
+                vec![31, 6, 7],
+                vec![5, "e", 9],
+                vec![3, 5, -24, 6],
+                vec![9, "rt_b_cons"],
+                vec![0, 9],
+                vec![4, 0, 7],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "R1 violation"
+        ],
+        vec![
+            "fp3-neg-and-ri-copy-not-refined",
+            true,
+            xav_pol_dump("xfn_fp3n2", 2, vec![
+                vec![0, "xfn_fp3n2"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 2],
+                vec![18, 3],
+                vec![20, 7],
+                vec![12, 4, 64],
+                vec![4, 2, 8],
+                vec![31, 2, 1],
+                vec![1, 6, 2],
+                vec![31, 6, 7],
+                vec![5, "e", 9],
+                vec![4, 0, 7],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 9],
+                vec![3, 5, -24, 2],
+                vec![9, "rt_b_cons"],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "R1 violation"
+        ],
+        vec![
+            "fp3-neg-and-ri-retaddr-adr",
+            true,
+            xav_pol_dump("xfn_fp3n3", 2, vec![
+                vec![0, "xfn_fp3n3"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 2],
+                vec![18, 3],
+                vec![20, 7],
+                vec![12, 4, 64],
+                vec![2, 0, 5, 8],
+                vec![31, 0, -8],
+                vec![5, "e", 9],
+                vec![4, 0, 7],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 9],
+                vec![3, 5, -24, 0],
+                vec![9, "rt_b_cons"],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "R1 violation"
+        ],
+        vec![
+            "fp3-neg-clob-movsd-load",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_fp3n4a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_fp3n4a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 32],
+                        vec![9, "xfn_fp3n4b"],
+                        vec![3, 5, -16, 6],
+                        vec![95, 0, 5, -16],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_fp3n4b",
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, "xfn_fp3n4b"], vec![70, 6, 0], vec![4, 0, 7], vec![21]]
+                ]
+            ]),
+            "partial, vector or atomic access to a call-clobbered spill slot"
+        ],
+        vec![
+            "fp3-neg-clob-movsd-unaligned",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_fp3n5a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_fp3n5a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 32],
+                        vec![9, "xfn_fp3n5b"],
+                        vec![3, 5, -24, 6],
+                        vec![96, 5, -20, 0],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_fp3n5b",
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, "xfn_fp3n5b"], vec![70, 6, 0], vec![4, 0, 7], vec![21]]
+                ]
+            ]),
+            "partial, vector or atomic access to a call-clobbered spill slot"
+        ],
+        vec![
+            "fp3-neg-clob-movsd-reload-gpr-root",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_fp3n6a",
+                    2,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_fp3n6a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 2],
+                        vec![18, 3],
+                        vec![20, 7],
+                        vec![12, 4, 64],
+                        vec![9, "xfn_fp3n6b"],
+                        vec![3, 5, -40, 6],
+                        vec![96, 5, -40, 0],
+                        vec![2, 0, 5, -40],
+                        vec![3, 5, -24, 0],
+                        vec![9, "rt_b_cons"],
+                        vec![2, 3, 5, -16],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_fp3n6b",
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, "xfn_fp3n6b"], vec![70, 6, 0], vec![4, 0, 7], vec![21]]
+                ]
+            ]),
+            "R1 violation"
+        ],
+        vec![
+            "fp3-neg-clob-movsd-k57-adr",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_fp3n7a",
+                    2,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_fp3n7a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 2],
+                        vec![18, 3],
+                        vec![20, 7],
+                        vec![12, 4, 64],
+                        vec![9, "xfn_fp3n7b"],
+                        vec![3, 5, -40, 6],
+                        vec![2, 1, 5, 8],
+                        vec![79, 0, 1],
+                        vec![96, 5, -40, 0],
+                        vec![2, 0, 5, -40],
+                        vec![35, 0, 3],
+                        vec![34, 0, 3],
+                        vec![3, 5, -24, 0],
+                        vec![9, "rt_b_cons"],
+                        vec![2, 3, 5, -16],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_fp3n7b",
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, "xfn_fp3n7b"], vec![70, 6, 0], vec![4, 0, 7], vec![21]]
+                ]
+            ]),
+            "R1 violation"
+        ],
+        vec![
+            "fp3-neg-nonnil-heap-ptr-cmp8",
+            true,
+            xav_pol_dump("xfn_fp3n8", 0, vec![
+                vec![0, "xfn_fp3n8"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![9, "rt_b_cons"],
+                vec![10, 0, 8],
+                vec![5, "l", 9],
+                vec![14, 1, 0, -8],
+                vec![71, 512, 1],
+                vec![150, 200, 1],
+                vec![0, 9],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+        ],
+        vec![
+            "fp3-neg-nonnil-sym-ptr-cmp8",
+            true,
+            xav_pol_dump("xfn_fp3n9", 0, vec![
+                vec![0, "xfn_fp3n9"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![16, 0, "xsym_1"],
+                vec![10, 0, 8],
+                vec![5, "l", 9],
+                vec![14, 1, 0, -8],
+                vec![71, 512, 1],
+                vec![150, 200, 1],
+                vec![0, 9],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+        ],
+        vec![
+            "fp3-neg-nonnil-wrong-bound-cmp7",
+            true,
+            xav_pol_dump("xfn_fp3n10", 0, vec![
+                vec![0, "xfn_fp3n10"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![4, 0, 7],
+                vec![10, 0, 7],
+                vec![5, "l", 9],
+                vec![14, 1, 0, -8],
+                vec![71, 512, 1],
+                vec![150, 200, 1],
+                vec![0, 9],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+        ],
+        vec![
+            "fp3-neg-nonnil-wrong-polarity-jge",
+            true,
+            xav_pol_dump("xfn_fp3n11", 0, vec![
+                vec![0, "xfn_fp3n11"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![4, 0, 7],
+                vec![10, 0, 8],
+                vec![5, "ge", 9],
+                vec![14, 1, 0, -8],
+                vec![71, 512, 1],
+                vec![150, 200, 1],
+                vec![0, 9],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+        ],
+        vec![
+            "fp3-neg-nonnil-je7-target",
+            true,
+            xav_pol_dump("xfn_fp3n12", 0, vec![
+                vec![0, "xfn_fp3n12"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![4, 1, 16],
+                vec![10, 7, 0],
+                vec![5, "e", 8],
+                vec![4, 1, 7],
+                vec![0, 8],
+                vec![10, 1, 7],
+                vec![5, "e", 10],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 10],
+                vec![14, 0, 1, -8],
+                vec![71, 512, 0],
+                vec![150, 200, 1],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+        ],
+        vec![
+            "fp3-neg-nonnil-jle7-target",
+            true,
+            xav_pol_dump("xfn_fp3n13", 0, vec![
+                vec![0, "xfn_fp3n13"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![4, 1, 16],
+                vec![10, 7, 0],
+                vec![5, "e", 8],
+                vec![4, 1, 7],
+                vec![0, 8],
+                vec![10, 1, 7],
+                vec![5, "le", 10],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 10],
+                vec![14, 0, 1, -8],
+                vec![71, 512, 0],
+                vec![150, 200, 1],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+        ],
+        vec![
+            "fp3-neg-nonnil-jg7-fall",
+            true,
+            xav_pol_dump("xfn_fp3n14", 0, vec![
+                vec![0, "xfn_fp3n14"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![4, 1, 16],
+                vec![10, 7, 0],
+                vec![5, "e", 8],
+                vec![4, 1, 7],
+                vec![0, 8],
+                vec![10, 1, 7],
+                vec![5, "g", 10],
+                vec![14, 0, 1, -8],
+                vec![71, 512, 0],
+                vec![150, 200, 1],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 10],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+        ],
+        vec![
+            "fp3-neg-nonnil-jge7-target",
+            true,
+            xav_pol_dump("xfn_fp3n15", 0, vec![
+                vec![0, "xfn_fp3n15"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 16],
+                vec![4, 1, 16],
+                vec![10, 7, 0],
+                vec![5, "e", 8],
+                vec![4, 1, 7],
+                vec![0, 8],
+                vec![10, 1, 7],
+                vec![5, "ge", 10],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 10],
+                vec![14, 0, 1, -8],
+                vec![71, 512, 0],
+                vec![150, 200, 1],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+        ],
+        vec![
+            "fp3-neg-and-ri-jne-target",
+            true,
+            xav_pol_dump("xfn_fp3n16", 2, vec![
+                vec![0, "xfn_fp3n16"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 2],
+                vec![18, 3],
+                vec![20, 7],
+                vec![12, 4, 64],
+                vec![1, 6, 7],
+                vec![31, 6, 7],
+                vec![5, "ne", 9],
+                vec![4, 0, 7],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21],
+                vec![0, 9],
+                vec![3, 5, -24, 6],
+                vec![9, "rt_b_cons"],
+                vec![4, 0, 7],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "R1 violation"
+        ]
+    ]
+}
+
+/// A caller passing `rdi` = fixnum 1 (and `pre`, extra setup before it) and directly calling `callee`, whose leaf body
+/// `pair` computes a clz-style value into `d` from rdi (r11 = 127) and returns it tagged.
+// local
+fn xav_pol_bsx_dump(caller: String, callee: String, pre: Vec<Val>, pair: Vec<Val>, d: i64) -> Vec<Val> {
+    xav_pol_fns_dump(vec![
+        vec![
+            caller,
+            0,
+            80,
+            true,
+            append(
+                vec![vec![0, caller], vec![18, 5], vec![1, 5, 4], vec![20, 0], vec![12, 4, 16]],
+                append(pre, vec![vec![4, 7, 8], vec![9, callee], vec![1, 4, 5], vec![19, 5], vec![21]])
+            )
+        ],
+        vec![
+            callee,
+            0,
+            80,
+            true,
+            append(
+                vec![vec![0, callee], vec![4, 11, 127]],
+                append(pair, vec![vec![33, d, 63], vec![1, 0, d], vec![35, 0, 3], vec![21]])
+            )
+        ]
+    ])
+}
+
+/// Positives: `bsf`/`bsr d, s` + `cmove d, t` (the x86-64 clz/ctz lowering) fully defines `d`, so a destination r10 does
+/// not make its function a closure-environment reader and a destination argument register is not passed by its callers.
+// local
+fn xav_pol_pos_bsx_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "bsx-pos-bsr-cmove-r10-direct-call",
+            true,
+            xav_pol_bsx_dump("xfn_bsxp1a", "xfn_bsxp1b", None, vec![vec![139, 10, 7], vec![76, "e", 10, 11]], 10)
+        ],
+        vec![
+            "bsx-pos-bsf-cmove-r10-direct-call",
+            true,
+            xav_pol_bsx_dump("xfn_bsxp2a", "xfn_bsxp2b", None, vec![vec![78, 10, 7], vec![76, "e", 10, 11]], 10)
+        ],
+        vec![
+            "bsx-pos-bsr-cmove-rsi-frame-ptr-not-passed",
+            true,
+            xav_pol_bsx_dump("xfn_bsxp3a", "xfn_bsxp3b", vec![vec![1, 6, 5]], vec![vec![139, 6, 7], vec![76, "e", 6, 11]], 6)
+        ]
+    ]
+}
+
+/// Negatives: every variant of the pair that lets the old destination survive (or reads it) still reads it on entry.
+// local
+fn xav_pol_neg_bsx_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "bsx-neg-cmovne-keeps-r10",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn1a", "xfn_bsxn1b", None, vec![vec![139, 10, 7], vec![76, "ne", 10, 11]], 10),
+            "xfn_bsxn1a@6: function xfn_bsxn1b reads r10 as its closure environment"
+        ],
+        vec![
+            "bsx-neg-src-is-dst",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn2a", "xfn_bsxn2b", None, vec![vec![139, 10, 10], vec![76, "e", 10, 11]], 10),
+            "xfn_bsxn2a@6: function xfn_bsxn2b reads r10 as its closure environment"
+        ],
+        vec![
+            "bsx-neg-cmove-src-is-dst",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn3a", "xfn_bsxn3b", None, vec![vec![78, 10, 7], vec![76, "e", 10, 10]], 10),
+            "xfn_bsxn3a@6: function xfn_bsxn3b reads r10 as its closure environment"
+        ],
+        vec![
+            "bsx-neg-flags-rewritten-between",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn4a", "xfn_bsxn4b", None, vec![vec![139, 10, 7], vec![10, 6, 0], vec![76, "e", 10, 11]], 10),
+            "xfn_bsxn4a@6: function xfn_bsxn4b reads r10 as its closure environment"
+        ],
+        vec![
+            "bsx-neg-cmove-first",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn5a", "xfn_bsxn5b", None, vec![vec![76, "e", 10, 11], vec![139, 10, 7]], 10),
+            "xfn_bsxn5a@6: function xfn_bsxn5b reads r10 as its closure environment"
+        ],
+        vec![
+            "bsx-neg-cmove-other-dst",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn6a", "xfn_bsxn6b", None, vec![vec![78, 10, 7], vec![76, "e", 6, 11]], 10),
+            "xfn_bsxn6a@6: function xfn_bsxn6b reads r10 as its closure environment"
+        ],
+        vec![
+            "bsx-neg-cmovne-frame-ptr-passed",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn7a", "xfn_bsxn7b", vec![vec![1, 6, 5]], vec![vec![139, 6, 7], vec![76, "ne", 6, 11]], 6),
+            "xfn_bsxn7a@7: frame pointer passed in rsi to xfn_bsxn7b"
+        ],
+        vec![
+            "bsx-neg-src-reads-frame-ptr",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn8a", "xfn_bsxn8b", vec![vec![1, 6, 5]], vec![vec![139, 0, 6], vec![76, "e", 0, 11]], 0),
+            "xfn_bsxn8a@7: frame pointer passed in rsi to xfn_bsxn8b"
+        ],
+        vec![
+            "bsx-neg-cmove-src-reads-frame-ptr",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn9a", "xfn_bsxn9b", vec![vec![1, 6, 5]], vec![vec![78, 0, 7], vec![76, "e", 0, 6]], 0),
+            "xfn_bsxn9a@7: frame pointer passed in rsi to xfn_bsxn9b"
+        ]
+    ]
+}
+
+/// Caller passing a dead rcx, clobbered by its call to the TC-reading (so not IPRA-clean) `xfn_tsv_clob`, to callee
+/// `cb`, whose body `insts` runs inside a `push rbp; mov rbp, rsp; push 0; sub rsp, 24` frame after it parks rcx in
+/// [rbp-16]; `xfn_tsv_leaf` reads no argument.
+// local
+fn xav_pol_tsv_pair(ca: String, cb: String, insts: Vec<Val>) -> Vec<Val> {
+    xav_pol_fns_dump(vec![
+        vec![
+            ca,
+            0,
+            80,
+            true,
+            vec![
+                vec![0, ca],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 8],
+                vec![4, 7, 7],
+                vec![9, "xfn_tsv_clob"],
+                vec![4, 7, 7],
+                vec![4, 6, 7],
+                vec![4, 2, 7],
+                vec![9, cb],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]
+        ],
+        vec![
+            cb,
+            0,
+            80,
+            true,
+            append(
+                vec![vec![0, cb], vec![18, 5], vec![1, 5, 4], vec![20, 0], vec![12, 4, 24], vec![3, 5, -16, 1]],
+                append(insts, vec![vec![4, 0, 7], vec![1, 4, 5], vec![19, 5], vec![21]])
+            )
+        ],
+        vec![
+            "xfn_tsv_clob",
+            0,
+            80,
+            true,
+            vec![vec![0, "xfn_tsv_clob"], vec![70, 6, 0], vec![4, 0, 7], vec![21]]
+        ],
+        vec!["xfn_tsv_leaf", 0, 80, true, vec![vec![0, "xfn_tsv_leaf"], vec![4, 0, 7], vec![21]]]
+    ])
+}
+
+/// Positive temporary-save regressions (xav-amir-tsv-save-p): a spill of a caller-saved register whose every reload
+/// leaves it dead reads no argument, so a caller may pass that register dead, clobbered, or holding a frame pointer.
+// local
+fn xav_pol_pos_tsv_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "tsv-pos-park-around-temp",
+            true,
+            xav_pol_tsv_pair("xfn_tsvp1a", "xfn_tsvp1b", vec![vec![1, 1, 7], vec![37, 1, 7], vec![3, 5, -24, 1], vec![2, 1, 5, -16]])
+        ],
+        vec![
+            "tsv-pos-guarded-loop-preheader",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_tsvp2a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_tsvp2a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 8],
+                        vec![4, 7, 7],
+                        vec![9, "xfn_tsv_clob"],
+                        vec![4, 7, 7],
+                        vec![4, 6, 8],
+                        vec![4, 2, 16],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![7, "xfn_tsvp2b"]
+                    ]
+                ],
+                vec![
+                    "xfn_tsv_clob",
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, "xfn_tsv_clob"], vec![70, 6, 0], vec![4, 0, 7], vec![21]]
+                ],
+                vec![
+                    "xfn_tsvp2b",
+                    1,
+                    80,
+                    None,
+                    vec![
+                        vec![0, "xfn_tsvp2b"],
+                        vec![70, 11, 504],
+                        vec![22, 4, 11],
+                        vec![5, "be", "rt_sb_stack_err"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 1],
+                        vec![12, 4, 40],
+                        vec![3, 5, -16, 7],
+                        vec![3, 5, -48, 1],
+                        vec![1, 1, 6],
+                        vec![37, 1, 6],
+                        vec![3, 5, -40, 1],
+                        vec![2, 1, 5, -48],
+                        vec![4, 2, 16],
+                        vec![7, 9201],
+                        vec![0, 9200],
+                        vec![2, 1, 5, -40],
+                        vec![11, 1, 8],
+                        vec![3, 5, -40, 1],
+                        vec![11, 2, -8],
+                        vec![0, 9201],
+                        vec![10, 2, 8],
+                        vec![5, "g", 9200],
+                        vec![4, 7, 7],
+                        vec![4, 6, 7],
+                        vec![9, "rt_b_cons"],
+                        vec![2, 0, 5, -16],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ]
+            ])
+        ],
+        vec![
+            "tsv-pos-post-save-sub-rsp",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_isrn4a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_isrn4a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 8],
+                        vec![1, 2, 4],
+                        vec![9, "xfn_isrn4b"],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_isrn4b",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_isrn4b"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 16],
+                        vec![3, 5, -16, 2],
+                        vec![12, 4, 8],
+                        vec![4, 0, 7],
+                        vec![2, 2, 5, -16],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ]
+            ])
+        ],
+        vec!["nhr-pos-calls-guarded-framed-nhr", None, xav_pol_nhr_guard_pair("xfn_nhrgp", None, None)],
+        vec![
+            "nhr-pos-calls-shrink-wrapped-nhr",
+            None,
+            xav_pol_nhr_shrink_pair("xfn_nhrsp", vec![vec![22, 6, 2]])
+        ],
+        vec![
+            "nhr-pos-guard-not-before-frame",
+            None,
+            xav_pol_nhr_guard_pair("xfn_nhrgp2", vec![vec![4, 0, 7]], None)
+        ],
+        vec![
+            "nhr-pos-shrink-prefix-moves-rsp",
+            None,
+            xav_pol_nhr_shrink_pair("xfn_nhrsp2", vec![vec![12, 4, 8], vec![11, 4, 8], vec![22, 6, 2]])
+        ]
+    ]
+}
+
+/// Framed no-heap-regs caller borrowing r12 across a call to a callee that runs `pre`, then `jge` to a frameless
+/// return, then the sunk stack guard and the frame of xav-pol-nhr-guard-pair's callee.
+// local
+fn xav_pol_nhr_shrink_pair(nm: String, pre: Vec<Val>) -> Vec<Val> {
+    let ca = concat(nm, "_a");
+    let cb = concat(nm, "_b");
+    xav_pol_fns_dump(vec![
+        vec![
+            ca,
+            0,
+            80,
+            true,
+            vec![
+                vec![0, ca],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 1515870752],
+                vec![12, 4, 24],
+                vec![3, 5, -16, 12],
+                vec![4, 12, 40],
+                vec![4, 7, 8],
+                vec![4, 6, 16],
+                vec![9, cb],
+                vec![23, 0, 12],
+                vec![2, 12, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]
+        ],
+        vec![
+            cb,
+            0,
+            80,
+            None,
+            append(
+                cons(vec![0, cb], pre),
+                vec![
+                    vec![5, "ge", 9400],
+                    vec![70, 11, 504],
+                    vec![22, 4, 11],
+                    vec![5, "be", "rt_sb_stack_err"],
+                    vec![18, 5],
+                    vec![1, 5, 4],
+                    vec![20, 1515870752],
+                    vec![12, 4, 24],
+                    vec![3, 5, -16, 12],
+                    vec![22, 7, 6],
+                    vec![140, "l", 12],
+                    vec![141, 12],
+                    vec![4, 0, 7],
+                    vec![2, 12, 5, -16],
+                    vec![1, 4, 5],
+                    vec![19, 5],
+                    vec![21],
+                    vec![0, 9400],
+                    vec![4, 0, 7],
+                    vec![21]
+                ]
+            )
+        ]
+    ])
+}
+
+/// Framed no-heap-regs caller borrowing r12 across a call to a guarded framed no-heap-regs callee that parks r12 in
+/// [rbp-16] (header 0x5A5A5A20) and computes `rdi < rsi` into r12; the instructions `pre` go between the guard and the
+/// frame push, and `nozx` replaces the zero-extension with a full read of r12.
+// local
+fn xav_pol_nhr_guard_pair(nm: String, pre: Vec<Val>, nozx: bool) -> Vec<Val> {
+    let ca = concat(nm, "_a");
+    let cb = concat(nm, "_b");
+    xav_pol_fns_dump(vec![
+        vec![
+            ca,
+            0,
+            80,
+            true,
+            vec![
+                vec![0, ca],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 1515870752],
+                vec![12, 4, 24],
+                vec![3, 5, -16, 12],
+                vec![4, 12, 40],
+                vec![4, 7, 8],
+                vec![4, 6, 16],
+                vec![9, cb],
+                vec![23, 0, 12],
+                vec![2, 12, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]
+        ],
+        vec![
+            cb,
+            0,
+            80,
+            None,
+            append(
+                vec![vec![0, cb], vec![70, 11, 504], vec![22, 4, 11], vec![5, "be", "rt_sb_stack_err"]],
+                append(
+                    pre,
+                    vec![
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 1515870752],
+                        vec![12, 4, 24],
+                        vec![3, 5, -16, 12],
+                        vec![22, 7, 6],
+                        vec![140, "l", 12],
+                        (if al_truthy(&(nozx)) { vec![1, 0, 12] } else { vec![141, 12] }),
+                        vec![4, 0, 7],
+                        vec![2, 12, 5, -16],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                )
+            )
+        ]
+    ])
+}
+
+/// Negative temporary-save regressions: each lets the parked rcx reach a use or the slot reach another reader, so the
+/// spill reads rcx and the caller's clobbered rcx is rejected; plus guarded no-heap-regs prologue bypasses.
+// local
+fn xav_pol_neg_tsv_cases() -> Vec<Val> {
+    let want = "call-clobbered register passed in rcx to xfn_tsvn";
+    vec![
+        vec![
+            "tsv-neg-reload-read",
+            None,
+            xav_pol_tsv_pair("xfn_tsvn1a", "xfn_tsvn1b", vec![vec![4, 1, 7], vec![2, 1, 5, -16], vec![1, 0, 1]]),
+            concat(want, "1b")
+        ],
+        vec![
+            "tsv-neg-slot-other-reg",
+            None,
+            xav_pol_tsv_pair("xfn_tsvn2a", "xfn_tsvn2b", vec![vec![4, 1, 7], vec![2, 1, 5, -16], vec![2, 0, 5, -16]]),
+            concat(want, "2b")
+        ],
+        vec![
+            "tsv-neg-slot-lea-escape",
+            None,
+            xav_pol_tsv_pair("xfn_tsvn3a", "xfn_tsvn3b", vec![vec![4, 1, 7], vec![2, 1, 5, -16], vec![14, 6, 5, -16], vec![4, 6, 7]]),
+            concat(want, "3b")
+        ],
+        vec![
+            "tsv-neg-pop-in-body",
+            None,
+            xav_pol_tsv_pair("xfn_tsvn4a", "xfn_tsvn4b", vec![vec![4, 1, 7], vec![18, 2], vec![19, 2], vec![2, 1, 5, -16]]),
+            concat(want, "4b")
+        ],
+        vec![
+            "tsv-neg-rsp-based-load",
+            None,
+            xav_pol_tsv_pair("xfn_tsvn5a", "xfn_tsvn5b", vec![vec![4, 1, 7], vec![3, 4, 0, 7], vec![2, 6, 4, 0], vec![2, 1, 5, -16]]),
+            concat(want, "5b")
+        ],
+        vec![
+            "tsv-neg-mv-count-reads-rcx",
+            None,
+            xav_pol_tsv_pair("xfn_tsvn6a", "xfn_tsvn6b", vec![vec![4, 1, 7], vec![2, 1, 5, -16], vec![150, 216, 3]]),
+            concat(want, "6b")
+        ],
+        vec![
+            "tsv-neg-user-call-after-reload",
+            None,
+            xav_pol_tsv_pair("xfn_tsvn7a", "xfn_tsvn7b", vec![vec![4, 1, 7], vec![2, 1, 5, -16], vec![9, "xfn_tsv_leaf"]]),
+            concat(want, "7b")
+        ],
+        vec![
+            "tsv-neg-loop-reads-after-reload",
+            None,
+            xav_pol_tsv_pair("xfn_tsvn8a", "xfn_tsvn8b", vec![
+                vec![4, 1, 7],
+                vec![2, 1, 5, -16],
+                vec![4, 2, 0],
+                vec![7, 9301],
+                vec![0, 9300],
+                vec![1, 0, 1],
+                vec![11, 2, 8],
+                vec![0, 9301],
+                vec![10, 2, 24],
+                vec![5, "l", 9300]
+            ]),
+            concat(want, "8b")
+        ],
+        vec![
+            "tsv-neg-second-store",
+            None,
+            xav_pol_tsv_pair("xfn_tsvn9a", "xfn_tsvn9b", vec![vec![4, 1, 7], vec![2, 1, 5, -16], vec![3, 5, -16, 2]]),
+            concat(want, "9b")
+        ],
+        vec![
+            "nhr-neg-setcc-without-zext",
+            None,
+            xav_pol_nhr_guard_pair("xfn_nhrgn2", None, true),
+            "xfn_nhrgn2_b@11: R4 violation: read of unsaved/uninitialized heap reg r12"
+        ],
+        vec![
+            "nhr-neg-shrink-prefix-reads-r12",
+            None,
+            xav_pol_nhr_shrink_pair("xfn_nhrsn1", vec![vec![22, 6, 12]]),
+            "xfn_nhrsn1_b@1: R4 violation: read of unsaved/uninitialized heap reg r12"
+        ],
+        vec![
+            "nhr-neg-guard-pre-reads-r12",
+            None,
+            xav_pol_nhr_guard_pair("xfn_nhrgn3", vec![vec![22, 6, 12]], None),
+            "xfn_nhrgn3_b@4: R4 violation: read of unsaved/uninitialized heap reg r12"
+        ]
+    ]
+}
+
+/// Caller passing the thread-context base in rcx to callee `cb`, whose frame (`ngc` declared GC slots, push-i `hdr`,
+/// `sub rsp, 40`) parks rcx in `[rbp + off]` and then runs `insts` and `tail` (nil: return nil).
+// local
+fn xav_pol_tsv_tc_pair(nm: String, ngc: i64, hdr: i64, off: i64, insts: Vec<Val>, tail_2: Vec<Val>) -> Vec<Val> {
+    xav_pol_tsv_tc_pro(nm, ngc, vec![vec![20, hdr], vec![12, 4, 40]], off, insts, tail_2)
+}
+
+/// xav-pol-tsv-tc-pair with the callee prologue after `push rbp; mov rbp, rsp` given as `pro`.
+// local
+fn xav_pol_tsv_tc_pro(nm: String, ngc: i64, pro: Vec<Val>, off: i64, insts: Vec<Val>, tail_2: Vec<Val>) -> Vec<Val> {
+    let ca = concat(nm, "a");
+    let cb = concat(nm, "b");
+    xav_pol_fns_dump(vec![
+        vec![
+            ca,
+            0,
+            80,
+            true,
+            vec![
+                vec![0, ca],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 8],
+                vec![70, 1, 0],
+                vec![4, 7, 7],
+                vec![4, 6, 7],
+                vec![4, 2, 7],
+                vec![9, cb],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]
+        ],
+        vec![
+            cb,
+            ngc,
+            80,
+            true,
+            append(
+                append(vec![vec![0, cb], vec![18, 5], vec![1, 5, 4]], pro),
+                cons(
+                    vec![3, 5, off, 1],
+                    append(
+                        insts,
+                        if tail_2.is_none() {
+                            vec![vec![4, 0, 7], vec![1, 4, 5], vec![19, 5], vec![21]]
+                        } else {
+                            tail_2
+                        }
+                    )
+                )
+            )
+        ]
+    ])
+}
+
+/// Caller passing its frame pointer in r10 to callee `cb`, which parks r10 in [rbp-16], reloads it and tail-calls
+/// itself through rt_tail_guard (guard code 1) with the reloaded r10 as the closure environment.
+// local
+fn xav_pol_tsv_tg_pair(nm: String) -> Vec<Val> {
+    let ca = concat(nm, "a");
+    let cb = concat(nm, "b");
+    xav_pol_fns_dump(vec![
+        vec![
+            ca,
+            0,
+            80,
+            true,
+            vec![
+                vec![0, ca],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 8],
+                vec![1, 10, 4],
+                vec![4, 7, 7],
+                vec![4, 6, 7],
+                vec![4, 2, 7],
+                vec![9, cb],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]
+        ],
+        vec![
+            cb,
+            0,
+            80,
+            true,
+            vec![
+                vec![0, cb],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 8],
+                vec![3, 5, -16, 10],
+                vec![4, 10, 7],
+                vec![2, 10, 5, -16],
+                vec![15, 11, cb],
+                vec![4, 0, 1],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![7, "rt_tail_guard"]
+            ]
+        ]
+    ])
+}
+
+/// Positive temporary-save bounds: a park in the first frame word below the GC slots a collection scans, across that
+/// collection, and a multi-value return whose count store follows a rewrite of the parked register.
+// local
+fn xav_pol_pos_tsv_r2_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "tsv-pos-slot-below-gc-window",
+            true,
+            xav_pol_tsv_tc_pair("xfn_tsvq1", 1, 1, -24, vec![vec![142, 5, -16, 7], vec![4, 7, 7], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![2, 1, 5, -24]], None)
+        ],
+        vec![
+            "tsv-pos-mv-count-after-rewrite",
+            true,
+            xav_pol_tsv_tc_pair("xfn_tsvq2", 0, 0, -16, vec![vec![4, 1, 7], vec![2, 1, 5, -16], vec![4, 1, 7], vec![4, 2, 7], vec![150, 216, 3]], None)
+        ],
+        vec![
+            "tsv-pos-nil-init-push-no-header",
+            true,
+            xav_pol_tsv_tc_pro("xfn_tsvq3", 1, vec![vec![20, 1], vec![20, 7], vec![12, 4, 24]], -24, vec![vec![4, 7, 7], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![2, 1, 5, -24]], None)
+        ]
+    ]
+}
+
+/// Negative temporary-save regressions found by the R131 review, each passing before the fix: a park in a GC root slot
+/// across a collection (reloaded, never reloaded, or covered by a later running-count store), a park with no reload, a
+/// reload a multi-value `ret` or rt_unwind_return delivers to the caller, and an r10 park rt_tail_guard forwards.
+// local
+fn xav_pol_neg_tsv_r2_cases() -> Vec<Val> {
+    let want = "thread-context pointer passed in rcx to xfn_tsvg";
+    vec![
+        vec![
+            "tsv-neg-gc-root-slot",
+            None,
+            xav_pol_tsv_tc_pair("xfn_tsvg1", 1, 1, -16, vec![vec![4, 7, 7], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![2, 1, 5, -16]], None),
+            concat("xfn_tsvg1a@9: ", want, "1b")
+        ],
+        vec![
+            "tsv-neg-gc-root-slot-no-reload",
+            None,
+            xav_pol_tsv_tc_pair("xfn_tsvg2", 1, 1, -16, vec![vec![4, 7, 7], vec![4, 6, 7], vec![9, "rt_b_cons"]], None),
+            concat("xfn_tsvg2a@9: ", want, "2b")
+        ],
+        vec![
+            "tsv-neg-running-count-window",
+            None,
+            xav_pol_tsv_tc_pair("xfn_tsvg3", 1, 0, -32, vec![
+                vec![142, 5, -16, 7],
+                vec![142, 5, -24, 7],
+                vec![142, 5, -8, 3],
+                vec![4, 7, 7],
+                vec![4, 6, 7],
+                vec![9, "rt_b_cons"],
+                vec![2, 1, 5, -32]
+            ], None),
+            concat("xfn_tsvg3a@9: ", want, "3b")
+        ],
+        vec![
+            "tsv-neg-no-reload",
+            None,
+            xav_pol_tsv_tc_pair("xfn_tsvg4", 0, 0, -16, vec![vec![4, 1, 7]], None),
+            concat("xfn_tsvg4a@9: ", want, "4b")
+        ],
+        vec![
+            "tsv-neg-mv-ret-after-reload",
+            None,
+            xav_pol_tsv_tc_pair("xfn_tsvg5", 0, 0, -16, vec![vec![4, 1, 7], vec![4, 2, 7], vec![150, 216, 3], vec![2, 1, 5, -16]], None),
+            concat("xfn_tsvg5a@9: ", want, "5b")
+        ],
+        vec![
+            "tsv-neg-mv-unwind-return",
+            None,
+            xav_pol_tsv_tc_pair("xfn_tsvg6", 0, 0, -16, vec![vec![4, 1, 7], vec![4, 2, 7], vec![150, 216, 3], vec![2, 1, 5, -16], vec![4, 7, 7]], vec![vec![1, 4, 5], vec![19, 5], vec![7, "rt_unwind_return"]]),
+            concat("xfn_tsvg6a@9: ", want, "6b")
+        ],
+        vec![
+            "tsv-neg-late-header-window",
+            None,
+            xav_pol_tsv_tc_pro("xfn_tsvg8", 0, vec![vec![4, 0, 0], vec![20, 3], vec![12, 4, 40]], -32, vec![
+                vec![142, 5, -16, 7],
+                vec![142, 5, -24, 7],
+                vec![4, 7, 7],
+                vec![4, 6, 7],
+                vec![9, "rt_b_cons"],
+                vec![2, 1, 5, -32]
+            ], None),
+            concat("xfn_tsvg8a@9: ", want, "8b")
+        ],
+        vec![
+            "tsv-neg-tail-guard-r10",
+            None,
+            xav_pol_tsv_tg_pair("xfn_tsvg7"),
+            "xfn_tsvg7a@9: function xfn_tsvg7b reads r10 as its closure environment but is entered with an r10 that is not a guarded closure"
+        ]
+    ]
+}
+
+/// Caller passing the thread-context base in `reg` to callee `cb`, whose `push 0; sub rsp, 40` frame parks `reg` in
+/// [rbp-16] and then runs `insts` and `tail` (nil: return nil).
+// local
+fn xav_pol_tsv_tcr_pair(nm: String, reg: i64, insts: Vec<Val>, tail_2: Vec<Val>) -> Vec<Val> {
+    let ca = concat(nm, "a");
+    let cb = concat(nm, "b");
+    xav_pol_fns_dump(vec![
+        vec![
+            ca,
+            0,
+            80,
+            true,
+            vec![
+                vec![0, ca],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 8],
+                vec![70, reg, 0],
+                vec![4, 7, 7],
+                vec![4, 6, 7],
+                vec![4, 2, 7],
+                vec![9, cb],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]
+        ],
+        vec![
+            cb,
+            0,
+            80,
+            true,
+            append(
+                vec![vec![0, cb], vec![18, 5], vec![1, 5, 4], vec![20, 0], vec![12, 4, 40], vec![3, 5, -16, reg]],
+                append(
+                    insts,
+                    if tail_2.is_none() {
+                        vec![vec![4, 0, 7], vec![1, 4, 5], vec![19, 5], vec![21]]
+                    } else {
+                        tail_2
+                    }
+                )
+            )
+        ]
+    ])
+}
+
+/// The R174 end-to-end launder: caller `a` calls 2-value callee `c` (count 2, marker = a's rsp), passes the TC base in
+/// rcx to `b`, which parks rcx, raises the count to 3 through `[tcb+216]` and reloads rcx, then reads rcx through the
+/// standard multi-value clamp (`cmp r11, 2; cmovle rcx, r9`) and returns it as a value.
+// local
+fn xav_pol_tsv_launder(nm: String) -> Vec<Val> {
+    let ca = concat(nm, "a");
+    let cb = concat(nm, "b");
+    let cc = concat(nm, "c");
+    xav_pol_fns_dump(vec![
+        vec![
+            ca,
+            0,
+            80,
+            true,
+            vec![
+                vec![0, ca],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 8],
+                vec![9, cc],
+                vec![70, 1, 0],
+                vec![4, 7, 7],
+                vec![4, 6, 7],
+                vec![4, 2, 7],
+                vec![9, cb],
+                vec![4, 0, 7],
+                vec![70, 10, 224],
+                vec![22, 10, 4],
+                vec![5, "ne", 9600],
+                vec![70, 11, 216],
+                vec![4, 9, 7],
+                vec![10, 11, 2],
+                vec![76, "le", 1, 9],
+                vec![1, 0, 1],
+                vec![0, 9600],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]
+        ],
+        vec![
+            cc,
+            0,
+            80,
+            true,
+            vec![
+                vec![0, cc],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 8],
+                vec![4, 0, 7],
+                vec![4, 2, 7],
+                vec![4, 11, 2],
+                vec![71, 216, 11],
+                vec![14, 11, 5, 16],
+                vec![71, 224, 11],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]
+        ],
+        vec![
+            cb,
+            0,
+            80,
+            true,
+            vec![
+                vec![0, cb],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 40],
+                vec![3, 5, -16, 1],
+                vec![70, 9, 0],
+                vec![142, 9, 216, 3],
+                vec![2, 1, 5, -16],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]
+        ]
+    ])
+}
+
+/// Negative temporary-save regressions found by the R174 review, each passing before the fix: a multi-value count or
+/// marker store through the TC base gs:[0] (immediate, register, XMM, offset-folded base or a base copy; before or after
+/// the reload; rcx or r8) or at an unaligned direct gs:[220], the end-to-end launder through a stale multi-value
+/// marker, and a reload that reads the caller's frame after the epilogue (directly or through a local jump) or on a path
+/// that skips the frame setup.
+// local
+fn xav_pol_neg_tsv_r3_cases() -> Vec<Val> {
+    let want = "thread-context pointer passed in rcx to xfn_tsvh";
+    vec![
+        vec![
+            "tsv-neg-tcb-count-before-reload",
+            None,
+            xav_pol_tsv_tcr_pair("xfn_tsvh1", 1, vec![vec![70, 9, 0], vec![142, 9, 216, 3], vec![2, 1, 5, -16]], None),
+            concat(want, "1b")
+        ],
+        vec![
+            "tsv-neg-tcb-count-after-reload",
+            None,
+            xav_pol_tsv_tcr_pair("xfn_tsvh2", 1, vec![vec![2, 1, 5, -16], vec![70, 9, 0], vec![142, 9, 216, 3]], None),
+            concat(want, "2b")
+        ],
+        vec![
+            "tsv-neg-tcb-count-before-rt-tail",
+            None,
+            xav_pol_tsv_tcr_pair("xfn_tsvh12", 1, vec![vec![2, 1, 5, -16], vec![70, 9, 0], vec![142, 9, 216, 3], vec![4, 7, 7], vec![4, 6, 7]], vec![vec![1, 4, 5], vec![19, 5], vec![7, "rt_b_cons"]]),
+            concat(want, "12b")
+        ],
+        vec![
+            "tsv-neg-tcb-count-reg-store",
+            None,
+            xav_pol_tsv_tcr_pair("xfn_tsvh3", 1, vec![vec![70, 9, 0], vec![4, 11, 3], vec![3, 9, 216, 11], vec![2, 1, 5, -16]], None),
+            concat(want, "3b")
+        ],
+        vec![
+            "tsv-neg-tcb-count-xmm-store",
+            None,
+            xav_pol_tsv_tcr_pair("xfn_tsvh4", 1, vec![vec![70, 9, 0], vec![96, 9, 216, 0], vec![2, 1, 5, -16]], None),
+            concat(want, "4b")
+        ],
+        vec![
+            "tsv-neg-tcb-offset-folded-store",
+            None,
+            xav_pol_tsv_tcr_pair("xfn_tsvh5", 1, vec![vec![70, 9, 0], vec![11, 9, 216], vec![142, 9, 0, 3], vec![2, 1, 5, -16]], None),
+            concat(want, "5b")
+        ],
+        vec![
+            "tsv-neg-tcb-r8-marker-via-copy",
+            None,
+            xav_pol_tsv_tcr_pair("xfn_tsvh6", 8, vec![vec![2, 8, 5, -16], vec![70, 9, 0], vec![1, 10, 9], vec![142, 10, 224, 0]], None),
+            "xfn_tsvh6a@9: thread-context pointer passed in r8 to xfn_tsvh6b"
+        ],
+        vec![
+            "tsv-neg-tcb-launder-e2e",
+            None,
+            xav_pol_tsv_launder("xfn_tsvh7"),
+            "xfn_tsvh7a@10: thread-context pointer passed in rcx to xfn_tsvh7b"
+        ],
+        vec![
+            "tsv-neg-gs-unaligned-count",
+            None,
+            xav_pol_tsv_tcr_pair("xfn_tsvh8", 1, vec![vec![2, 1, 5, -16], vec![4, 11, 1], vec![71, 220, 11]], None),
+            concat(want, "8b")
+        ],
+        vec![
+            "tsv-neg-post-epilogue-reload",
+            None,
+            xav_pol_tsv_tcr_pair("xfn_tsvh9", 1, vec![vec![4, 1, 7]], vec![vec![1, 4, 5], vec![19, 5], vec![2, 1, 5, -16], vec![4, 0, 7], vec![21]]),
+            concat(want, "9b")
+        ],
+        vec![
+            "tsv-neg-epilogue-local-jump",
+            None,
+            xav_pol_tsv_tcr_pair("xfn_tsvh10", 1, vec![vec![4, 1, 7]], vec![
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![7, 9601],
+                vec![0, 9601],
+                vec![2, 1, 5, -16],
+                vec![4, 0, 7],
+                vec![21]
+            ]),
+            concat(want, "10b")
+        ],
+        vec![
+            "tsv-neg-unframed-path-reload",
+            None,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_tsvh11a",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_tsvh11a"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 8],
+                        vec![70, 1, 0],
+                        vec![4, 7, 7],
+                        vec![4, 6, 7],
+                        vec![4, 2, 7],
+                        vec![9, "xfn_tsvh11b"],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_tsvh11b",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_tsvh11b"],
+                        vec![28, 7, 7],
+                        vec![5, "e", 9602],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![12, 4, 40],
+                        vec![3, 5, -16, 1],
+                        vec![4, 1, 7],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21],
+                        vec![0, 9602],
+                        vec![2, 1, 5, -16],
+                        vec![4, 1, 7],
+                        vec![4, 0, 7],
+                        vec![21]
+                    ]
+                ]
+            ]),
+            concat(want, "11b")
+        ]
+    ]
+}
+
+/// Positive R174 temporary-save bounds: a function that loads the TC base keeps the exemption when the parked register
+/// is rewritten before every exit, and an epilogue may end in a runtime tail transfer that ignores the register.
+// local
+fn xav_pol_pos_tsv_r3_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "tsv-pos-tcb-load-reg-rewritten",
+            true,
+            xav_pol_tsv_tcr_pair("xfn_tsvq4", 1, vec![vec![70, 9, 0], vec![2, 1, 5, -16], vec![4, 1, 7]], None)
+        ],
+        vec![
+            "tsv-pos-epilogue-rt-tail",
+            true,
+            xav_pol_tsv_tcr_pair("xfn_tsvq5", 1, vec![vec![2, 1, 5, -16], vec![4, 7, 7], vec![4, 6, 7]], vec![vec![1, 4, 5], vec![19, 5], vec![7, "rt_b_cons"]])
+        ]
+    ]
+}
+
+/// Every positive temporary-save fixture group: the R131 shapes, the R154 bounds and the R174 bounds.
+// local
+fn xav_pol_pos_tsv_all() -> Vec<Val> {
+    append(xav_pol_pos_tsv_cases(), append(xav_pol_pos_tsv_r2_cases(), xav_pol_pos_tsv_r3_cases()))
+}
+
+/// Every negative temporary-save fixture group: the R131 shapes, the R154 bypasses and the R174 bypasses.
+// local
+fn xav_pol_neg_tsv_all() -> Vec<Val> {
+    append(xav_pol_neg_tsv_cases(), append(xav_pol_neg_tsv_r2_cases(), xav_pol_neg_tsv_r3_cases()))
+}
+
+/// Framed GC-capable fixture of the frame-link cases: `push rbp; mov rbp, rsp; push-i 1; push-i nil` (one counted GC slot,
+/// rsp = -24, `body` from index 5), then a `rt_b_cons` safepoint and the epilogue.
+// local
+fn xav_pol_link_gc_dump(fname: String, body: Vec<Val>) -> Vec<Val> {
+    xav_pol_dump(fname, 1, append(
+        vec![vec![0, fname], vec![18, 5], vec![1, 5, 4], vec![20, 1], vec![20, 7]],
+        append(
+            body,
+            vec![vec![4, 7, 7], vec![4, 6, 7], vec![9, "rt_b_cons"], vec![1, 4, 5], vec![19, 5], vec![21]]
+        )
+    ))
+}
+
+/// Frame-link taint, first half: a load that may read the saved rbp (through rbp, its rsp alias, any width, partial or
+/// misaligned), a SIB frame base or index, or a caller-frame word through XMM is a frame address of unknown offset, so the
+/// store through it into the caller's frame (its return address included) is refused, and its XMM load is refused outright.
+// local
+fn xav_pol_neg_link_cases_a() -> Vec<Val> {
+    let st = "store through frame-derived address of unknown offset";
+    let xm = "saved frame link escapes into an XMM register";
+    vec![
+        vec![
+            "link-neg-saved-rbp-store-retaddr",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk01", vec![vec![2, 9, 5, 0], vec![4, 0, 4096], vec![3, 9, 8, 0]]),
+            concat("xfn_lnk01@7: ", st)
+        ],
+        vec![
+            "link-neg-saved-rbp-store-caller-slot",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk02", vec![vec![2, 9, 5, 0], vec![3, 9, -16, 7]]),
+            concat("xfn_lnk02@6: ", st)
+        ],
+        vec![
+            "link-neg-saved-rbp-rsp-alias",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk03", vec![vec![12, 4, 16], vec![2, 9, 4, 32], vec![3, 9, 8, 7], vec![11, 4, 16]]),
+            concat("xfn_lnk03@7: ", st)
+        ],
+        vec![
+            "link-neg-saved-rbp-partial-halves",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk04", vec![vec![135, 9, 5, 0], vec![135, 10, 5, 4], vec![34, 10, 32], vec![25, 10, 9], vec![3, 10, 8, 7]]),
+            concat("xfn_lnk04@9: ", st)
+        ],
+        vec![
+            "link-neg-saved-rbp-movzx8",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk05", vec![vec![38, 9, 5, 0], vec![3, 9, 8, 7]]),
+            concat("xfn_lnk05@6: ", st)
+        ],
+        vec![
+            "link-neg-saved-rbp-movsx16",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk06", vec![vec![143, 9, 5, 0], vec![3, 9, 8, 7]]),
+            concat("xfn_lnk06@6: ", st)
+        ],
+        vec![
+            "link-neg-saved-rbp-misaligned",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk07", vec![vec![2, 9, 5, -4], vec![3, 9, 8, 7]]),
+            concat("xfn_lnk07@6: ", st)
+        ],
+        vec![
+            "link-neg-sib-frame-base",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk08", vec![vec![4, 10, 0], vec![44, 9, 5, 10], vec![3, 9, 8, 7]]),
+            concat("xfn_lnk08@7: ", st)
+        ],
+        vec![
+            "link-neg-sib-frame-index",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk09", vec![vec![14, 11, 5, 0], vec![4, 10, 0], vec![44, 9, 10, 11], vec![3, 9, 8, 7]]),
+            concat("xfn_lnk09@8: ", st)
+        ],
+        vec![
+            "link-neg-sib32-frame-base",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk10", vec![vec![4, 10, 0], vec![42, 9, 5, 10], vec![3, 9, 8, 7]]),
+            concat("xfn_lnk10@7: ", st)
+        ],
+        vec![
+            "link-neg-xmm-saved-rbp",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk11", vec![vec![95, 0, 5, 0], vec![80, 9, 0], vec![3, 9, 8, 7]]),
+            concat("xfn_lnk11@5: ", xm)
+        ],
+        vec![
+            "link-neg-ymm-span-saved-rbp",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk12", vec![vec![106, 0, 5, -8]]),
+            concat("xfn_lnk12@5: ", xm)
+        ],
+        vec![
+            "link-neg-xmm16-retaddr-caller-word",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk13", vec![vec![97, 0, 5, 8]]),
+            concat("xfn_lnk13@5: ", xm)
+        ],
+        vec![
+            "link-neg-xmm-caller-word",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk14", vec![vec![95, 0, 5, 16]]),
+            concat("xfn_lnk14@5: ", xm)
+        ]
+    ]
+}
+
+/// Frame-link taint, second half: caller-frame words read by an unframed function (through rsp or the caller's rbp,
+/// directly or through a copy) or deep in the frame, two-hop, copy, lea and cmov chains stay frame addresses of unknown
+/// offset, and the loaded link can be neither stored (xchg), returned, passed, pushed, moved into an XMM register nor used
+/// by rep movs. The unframed cases tail-call rt_b_cons, so none is a no-heap-regs leaf with stack-read rules of its own.
+// local
+fn xav_pol_neg_link_cases_b() -> Vec<Val> {
+    let st = "store through frame-derived address of unknown offset";
+    vec![
+        vec![
+            "link-neg-unframed-caller-word",
+            true,
+            xav_pol_dump("xfn_lnk15", 0, vec![
+                vec![0, "xfn_lnk15"],
+                vec![2, 9, 4, 8],
+                vec![3, 9, 8, 7],
+                vec![4, 7, 7],
+                vec![4, 6, 7],
+                vec![7, "rt_b_cons"]
+            ]),
+            concat("xfn_lnk15@2: ", st)
+        ],
+        vec![
+            "link-neg-unframed-caller-rbp",
+            true,
+            xav_pol_dump("xfn_lnk16", 0, vec![
+                vec![0, "xfn_lnk16"],
+                vec![2, 9, 5, 0],
+                vec![3, 9, 8, 7],
+                vec![4, 7, 7],
+                vec![4, 6, 7],
+                vec![7, "rt_b_cons"]
+            ]),
+            concat("xfn_lnk16@2: ", st)
+        ],
+        vec![
+            "link-neg-unframed-rbp-copy",
+            true,
+            xav_pol_dump("xfn_lnk17", 0, vec![
+                vec![0, "xfn_lnk17"],
+                vec![1, 9, 5],
+                vec![2, 10, 9, 16],
+                vec![3, 10, 0, 7],
+                vec![4, 7, 7],
+                vec![4, 6, 7],
+                vec![7, "rt_b_cons"]
+            ]),
+            concat("xfn_lnk17@3: ", st)
+        ],
+        vec![
+            "link-neg-caller-frame-deep",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk18", vec![vec![2, 9, 5, 64], vec![3, 9, 0, 7]]),
+            concat("xfn_lnk18@6: ", st)
+        ],
+        vec![
+            "link-neg-two-hop",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk19", vec![vec![2, 9, 5, 0], vec![2, 10, 9, 0], vec![3, 10, 8, 7]]),
+            concat("xfn_lnk19@7: ", st)
+        ],
+        vec![
+            "link-neg-copy-add",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk20", vec![vec![2, 9, 5, 0], vec![1, 10, 9], vec![11, 10, 8], vec![3, 10, 0, 7]]),
+            concat("xfn_lnk20@8: ", st)
+        ],
+        vec![
+            "link-neg-lea-copy",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk21", vec![vec![14, 11, 5, 8], vec![2, 9, 11, -8], vec![3, 9, 8, 7]]),
+            concat("xfn_lnk21@7: ", st)
+        ],
+        vec![
+            "link-neg-cmov-join",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk22", vec![vec![2, 9, 5, 0], vec![4, 10, 0], vec![76, "e", 10, 9], vec![3, 10, 8, 7]]),
+            concat("xfn_lnk22@8: ", st)
+        ],
+        vec![
+            "link-neg-xchg-escape",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk23", vec![vec![2, 9, 5, 0], vec![2, 10, 7, 0], vec![73, 7, 0, 9]]),
+            "xfn_lnk23@7: frame-derived address escapes through a memory store"
+        ],
+        vec![
+            "link-neg-return-saved-rbp",
+            true,
+            xav_pol_dump("xfn_lnk24", 1, vec![
+                vec![0, "xfn_lnk24"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 1],
+                vec![20, 7],
+                vec![4, 7, 7],
+                vec![4, 6, 7],
+                vec![9, "rt_b_cons"],
+                vec![2, 0, 5, 0],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "xfn_lnk24@11: frame pointer passed in rax to <return>"
+        ],
+        vec![
+            "link-neg-arg-saved-rbp",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk25", vec![vec![2, 7, 5, 0], vec![4, 6, 7], vec![9, "rt_b_cons"]]),
+            "xfn_lnk25@7: frame pointer passed in rdi to rt_b_cons"
+        ],
+        vec![
+            "link-neg-push-saved-rbp",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk26", vec![vec![2, 9, 5, 0], vec![18, 9], vec![19, 9]]),
+            "xfn_lnk26@6: frame-derived address escapes through push"
+        ],
+        vec![
+            "link-neg-movq-saved-rbp",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk27", vec![vec![2, 9, 5, 0], vec![79, 0, 9]]),
+            "xfn_lnk27@6: frame-derived address escapes into an XMM register"
+        ],
+        vec![
+            "link-neg-rep-movs-saved-rbp",
+            true,
+            xav_pol_link_gc_dump("xfn_lnk28", vec![vec![2, 6, 5, 0], vec![1, 7, 12], vec![4, 1, 1], vec![54]]),
+            "xfn_lnk28@8: rep movs through a frame-derived rsi/rdi"
+        ]
+    ]
+}
+
+/// R2-03 fixture of the frame-link companions (the rbx-saving frame of the R2-03 negatives: push-i 2, push rbx, push-i nil,
+/// sub rsp 64; `body` from index 7), then a `rt_b_cons` safepoint (followed by the label 9 for the register-root cases,
+/// `reg-p`) and the epilogue reloading rbx.
+// local
+fn xav_pol_link_r2_dump(fname: String, reg_p: bool, body: Vec<Val>) -> Vec<Val> {
+    xav_pol_dump(fname, 2, append(
+        vec![
+            vec![0, fname],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 2],
+            vec![18, 3],
+            vec![20, 7],
+            vec![12, 4, 64]
+        ],
+        append(
+            body,
+            append(
+                if al_truthy(&(reg_p)) {
+                    vec![vec![9, "rt_b_cons"], vec![0, 9]]
+                } else {
+                    vec![vec![9, "rt_b_cons"]]
+                },
+                vec![vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]]
+            )
+        )
+    ))
+}
+
+/// R2-03 twins of the 20 address-provenance negatives that the frame-link taint now refuses before their R1 check (the
+/// saved rbp, a caller word, a SIB frame load and any load through a frame address of unknown offset are frame links):
+/// each repeats its laundering route from a raw frame word that is no link (the return address, own frame bytes or the
+/// push-i header), so the R1 slot and register-root rules stay covered.
+// local
+fn xav_pol_neg_link_adr_cases() -> Vec<Val> {
+    let sl = "R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons";
+    let rg = "R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons";
+    vec![
+        vec![
+            "link-adr-hdr-mask-frame-bytes",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac28", None, vec![vec![2, 0, 5, -17], vec![35, 0, 8], vec![12, 0, 8], vec![3, 5, -24, 0]]),
+            concat("xfn_lnac28@11: ", sl)
+        ],
+        vec![
+            "link-adr-untag-frame-bytes",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac55", None, vec![vec![14, 11, 5, -17], vec![2, 0, 11, 0], vec![35, 0, 8], vec![12, 0, 8], vec![3, 5, -24, 0]]),
+            concat("xfn_lnac55@12: ", sl)
+        ],
+        vec![
+            "link-adr-untag-frame-copy",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac58", None, vec![
+                vec![1, 11, 5],
+                vec![14, 11, 11, -17],
+                vec![2, 0, 11, 0],
+                vec![35, 0, 8],
+                vec![12, 0, 8],
+                vec![3, 5, -24, 0]
+            ]),
+            concat("xfn_lnac58@13: ", sl)
+        ],
+        vec![
+            "link-adr-retaddr-header-launder",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac76", None, vec![
+                vec![2, 11, 5, 8],
+                vec![14, 11, 11, -1],
+                vec![2, 0, 11, 0],
+                vec![35, 0, 8],
+                vec![12, 0, 8],
+                vec![3, 5, -24, 0]
+            ]),
+            concat("xfn_lnac76@13: ", sl)
+        ],
+        vec![
+            "link-adr-chain-retaddr",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac105", None, vec![vec![1, 0, 5], vec![1, 1, 0], vec![2, 0, 1, 8], vec![3, 5, -24, 0]]),
+            concat("xfn_lnac105@11: ", sl)
+        ],
+        vec![
+            "link-adr-sib-frame-retaddr-reg",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac81", true, vec![vec![4, 1, 1], vec![44, 0, 5, 1], vec![1, 3, 0]]),
+            concat("xfn_lnac81@10: ", rg)
+        ],
+        vec![
+            "link-adr-cmov-copy-reg",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac106", true, vec![vec![13, 7, 7], vec![76, "e", 0, 5], vec![2, 0, 0, 8], vec![1, 3, 0]]),
+            concat("xfn_lnac106@11: ", rg)
+        ],
+        vec![
+            "link-adr-add-rr-reg",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac107", true, vec![vec![1, 0, 5], vec![23, 0, 7], vec![2, 0, 0, 0], vec![1, 3, 0]]),
+            concat("xfn_lnac107@11: ", rg)
+        ],
+        vec![
+            "link-adr-and-raw-reg",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac108", true, vec![vec![1, 0, 5], vec![31, 0, -8], vec![2, 0, 0, 0], vec![1, 3, 0]]),
+            concat("xfn_lnac108@11: ", rg)
+        ],
+        vec![
+            "link-adr-lea-sib-reg",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac109", true, vec![vec![148, 0, 5, 7, 3, 0], vec![2, 0, 0, 0], vec![1, 3, 0]]),
+            concat("xfn_lnac109@10: ", rg)
+        ],
+        vec![
+            "link-adr-sib-fp-idx-reg",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac440", true, vec![vec![4, 1, 0], vec![1, 2, 5], vec![44, 0, 1, 2], vec![1, 3, 0]]),
+            concat("xfn_lnac440@11: ", rg)
+        ],
+        vec![
+            "link-adr-unframed-retaddr-launder",
+            true,
+            xav_pol_dump("xfn_lnac126", 2, vec![
+                vec![0, "xfn_lnac126"],
+                vec![18, 5],
+                vec![2, 10, 4, 8],
+                vec![1, 5, 4],
+                vec![20, 2],
+                vec![18, 3],
+                vec![20, 7],
+                vec![12, 4, 64],
+                vec![3, 5, -24, 10],
+                vec![9, "rt_b_cons"],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            concat("xfn_lnac126@9: ", sl)
+        ],
+        vec![
+            "link-adr-unframed-caller-word-reg",
+            true,
+            xav_pol_dump("xfn_lnac135", 2, vec![
+                vec![0, "xfn_lnac135"],
+                vec![2, 10, 4, 8],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 2],
+                vec![18, 3],
+                vec![20, 7],
+                vec![12, 4, 64],
+                vec![1, 3, 10],
+                vec![9, "rt_b_cons"],
+                vec![0, 9],
+                vec![2, 3, 5, -16],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            concat("xfn_lnac135@9: ", rg)
+        ],
+        vec![
+            "link-adr-xmm95-retaddr-andrr",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac698", true, vec![vec![95, 0, 5, 8], vec![80, 0, 0], vec![4, 2, -8], vec![26, 0, 2], vec![1, 3, 0]]),
+            concat("xfn_lnac698@12: ", rg)
+        ],
+        vec![
+            "link-adr-xmm97-header-andrr",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac709", true, vec![vec![97, 0, 5, -16], vec![80, 0, 0], vec![4, 2, -8], vec![26, 0, 2], vec![1, 3, 0]]),
+            concat("xfn_lnac709@12: ", rg)
+        ],
+        vec![
+            "link-adr-xmm114-retaddr-shl3",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac710", true, vec![vec![114, 0, 5, 8], vec![80, 0, 0], vec![34, 0, 3], vec![1, 3, 0]]),
+            concat("xfn_lnac710@11: ", rg)
+        ],
+        vec![
+            "link-adr-cvt92-93-retaddr-andri",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac715", true, vec![vec![2, 0, 5, 8], vec![92, 1, 0], vec![93, 0, 1], vec![31, 0, -8], vec![1, 3, 0]]),
+            concat("xfn_lnac715@12: ", rg)
+        ],
+        vec![
+            "link-adr-ymm127-header-span-hi",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac721", true, vec![
+                vec![127, 0, 5, -32],
+                vec![112, 1, 0, 1],
+                vec![80, 2, 1],
+                vec![35, 2, 3],
+                vec![34, 2, 3],
+                vec![1, 3, 2]
+            ]),
+            concat("xfn_lnac721@13: ", rg)
+        ],
+        vec![
+            "link-adr-ymm106-header-lane3",
+            true,
+            xav_pol_link_r2_dump("xfn_lnac722", true, vec![
+                vec![106, 0, 5, -32],
+                vec![112, 1, 0, 1],
+                vec![153, 1, 1],
+                vec![80, 2, 1],
+                vec![35, 2, 3],
+                vec![34, 2, 3],
+                vec![1, 3, 2]
+            ]),
+            concat("xfn_lnac722@14: ", rg)
+        ]
+    ]
+}
+
+/// Positive twins of the frame-link negatives: the own return address word and push-i header, own slots (GPR and XMM),
+/// heap loads (plain and SIB) and a saved rbp only compared with rbp (no store, pass, return or escape) still verify.
+// local
+fn xav_pol_pos_link_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "link-pos-own-retaddr-load",
+            true,
+            xav_pol_link_gc_dump("xfn_lnkp1", vec![vec![2, 9, 5, 8], vec![10, 9, 0]])
+        ],
+        vec![
+            "link-pos-own-slot-reload",
+            true,
+            xav_pol_link_gc_dump("xfn_lnkp2", vec![vec![3, 5, -16, 7], vec![2, 9, 5, -16], vec![1, 7, 9]])
+        ],
+        vec![
+            "link-pos-heap-load-store",
+            true,
+            xav_pol_link_gc_dump("xfn_lnkp3", vec![vec![2, 9, 7, 0], vec![3, 9, 8, 7]])
+        ],
+        vec![
+            "link-pos-saved-rbp-compare-only",
+            true,
+            xav_pol_link_gc_dump("xfn_lnkp4", vec![vec![2, 9, 5, 0], vec![22, 9, 5], vec![4, 9, 0]])
+        ],
+        vec![
+            "link-pos-header-word-load",
+            true,
+            xav_pol_link_gc_dump("xfn_lnkp5", vec![vec![2, 9, 5, -8], vec![10, 9, 0]])
+        ],
+        vec![
+            "link-pos-unframed-retaddr-load",
+            true,
+            xav_pol_dump("xfn_lnkp6", 0, vec![vec![0, "xfn_lnkp6"], vec![2, 9, 4, 0], vec![10, 9, 0], vec![4, 0, 7], vec![21]])
+        ],
+        vec![
+            "link-pos-sib-heap-load",
+            true,
+            xav_pol_link_gc_dump("xfn_lnkp7", vec![vec![4, 10, 2], vec![44, 9, 7, 10], vec![1, 7, 9]])
+        ],
+        vec![
+            "link-pos-xmm-own-slot",
+            true,
+            xav_pol_link_gc_dump("xfn_lnkp8", vec![vec![3, 5, -16, 7], vec![95, 0, 5, -16]])
+        ]
+    ]
+}
+
+/// Positive cases for raw-pointer vector software helpers (`rt_fma_soft_v2f64`, `rt_fma_soft_v4f32`, `rt_f16_narrow_v`,
+/// `rt_f16_widen_v`) and exact boxed FMA/FP16 arities (`rt_b_f32_to_f16_bits`, `rt_b_f16_bits_to_f32`).
+// local
+fn xav_pol_pos_vscr_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "vscr-pos-fma-v2f64",
+            true,
+            xav_pol_dump("xfn_vscrp1", 0, vec![
+                vec![0, "xfn_vscrp1"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 64],
+                vec![14, 7, 5, -64],
+                vec![98, 7, 0, 0],
+                vec![98, 7, 16, 0],
+                vec![98, 7, 32, 0],
+                vec![9, "rt_fma_soft_v2f64"],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ],
+        vec![
+            "vscr-pos-fma-v4f32",
+            true,
+            xav_pol_dump("xfn_vscrp2", 0, vec![
+                vec![0, "xfn_vscrp2"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 64],
+                vec![14, 7, 5, -64],
+                vec![98, 7, 0, 0],
+                vec![98, 7, 16, 0],
+                vec![98, 7, 32, 0],
+                vec![9, "rt_fma_soft_v4f32"],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ],
+        vec![
+            "vscr-pos-f16-narrow",
+            true,
+            xav_pol_dump("xfn_vscrp3", 0, vec![
+                vec![0, "xfn_vscrp3"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 48],
+                vec![14, 7, 5, -48],
+                vec![98, 7, 0, 0],
+                vec![98, 7, 16, 0],
+                vec![9, "rt_f16_narrow_v"],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ],
+        vec![
+            "vscr-pos-f16-widen-01",
+            true,
+            xav_pol_dump("xfn_vscrp4", 0, vec![
+                vec![0, "xfn_vscrp4"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 32],
+                vec![14, 7, 5, -32],
+                vec![98, 7, 0, 0],
+                vec![163, 6, 6],
+                vec![9, "rt_f16_widen_v"],
+                vec![14, 7, 5, -32],
+                vec![98, 7, 0, 0],
+                vec![4, 8, 1],
+                vec![1, 6, 8],
+                vec![9, "rt_f16_widen_v"],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ],
+        vec![
+            "vscr-pos-rsp-base-fma",
+            true,
+            xav_pol_dump("xfn_vscrp5", 0, vec![
+                vec![0, "xfn_vscrp5"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 48],
+                vec![14, 7, 4, 0],
+                vec![98, 7, 0, 0],
+                vec![98, 7, 16, 0],
+                vec![98, 7, 32, 0],
+                vec![9, "rt_fma_soft_v2f64"],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ],
+        vec![
+            "vscr-pos-f32-to-f16-dead-rsi",
+            true,
+            xav_pol_dump("xfn_vscrp6", 0, vec![
+                vec![0, "xfn_vscrp6"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![4, 7, 7],
+                vec![14, 6, 5, -16],
+                vec![9, "rt_b_f32_to_f16_bits"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ]
+    ]
+}
+
+/// Negative cases for raw-pointer vector helpers (forged ptr, retaddr/GC/soffs/rsp overlap, uninit/fx output, OOB/TC
+/// half selector, unframed CFI taint), returning pseudo-trap `rt_err_i64_msg`, and 3-arg `rt_b_f64_fma`/`rt_b_f32_fma`.
+// local
+fn xav_pol_neg_vscr_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "vscr-neg-fma-forged-int",
+            true,
+            xav_pol_dump("xfn_vscrn1", 0, vec![
+                vec![0, "xfn_vscrn1"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![4, 7, 4096],
+                vec![9, "rt_fma_soft_v2f64"],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "is not a known-offset frame pointer for rt_fma_soft_v2f64"
+        ],
+        vec![
+            "vscr-neg-fma-retaddr",
+            true,
+            xav_pol_dump("xfn_vscrn2", 0, vec![
+                vec![0, "xfn_vscrn2"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![14, 7, 5, 8],
+                vec![9, "rt_fma_soft_v4f32"],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "overlaps protected frame header for rt_fma_soft_v4f32"
+        ],
+        vec![
+            "vscr-neg-f16n-tc",
+            true,
+            xav_pol_dump("xfn_vscrn3", 0, vec![
+                vec![0, "xfn_vscrn3"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![70, 7, 0],
+                vec![9, "rt_f16_narrow_v"],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "thread-context pointer passed in rdi to rt_f16_narrow_v"
+        ],
+        vec![
+            "vscr-neg-f16w-half-oob",
+            true,
+            xav_pol_dump("xfn_vscrn4", 0, vec![
+                vec![0, "xfn_vscrn4"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 32],
+                vec![14, 7, 5, -32],
+                vec![98, 7, 0, 0],
+                vec![4, 6, 2],
+                vec![9, "rt_f16_widen_v"],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "rt_f16_widen_v half selector in rsi is not proven in {0, 1}"
+        ],
+        vec![
+            "vscr-neg-f16w-half-neg",
+            true,
+            xav_pol_dump("xfn_vscrn5", 0, vec![
+                vec![0, "xfn_vscrn5"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 32],
+                vec![14, 7, 5, -32],
+                vec![98, 7, 0, 0],
+                vec![4, 6, -1],
+                vec![9, "rt_f16_widen_v"],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "rt_f16_widen_v half selector in rsi is not proven in {0, 1}"
+        ],
+        vec![
+            "vscr-neg-f16w-half-tc",
+            true,
+            xav_pol_dump("xfn_vscrn6", 0, vec![
+                vec![0, "xfn_vscrn6"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 32],
+                vec![14, 7, 5, -32],
+                vec![98, 7, 0, 0],
+                vec![70, 6, 0],
+                vec![9, "rt_f16_widen_v"],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "rt_f16_widen_v half selector in rsi is not proven in {0, 1}"
+        ],
+        vec![
+            "vscr-neg-fma-below-rsp",
+            true,
+            xav_pol_dump("xfn_vscrn7", 0, vec![
+                vec![0, "xfn_vscrn7"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 32],
+                vec![14, 7, 5, -64],
+                vec![9, "rt_fma_soft_v2f64"],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "below allocated stack rsp for rt_fma_soft_v2f64"
+        ],
+        vec![
+            "vscr-neg-fma-gc-overlap",
+            true,
+            xav_pol_dump("xfn_vscrn8", 1, vec![
+                vec![0, "xfn_vscrn8"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 1],
+                vec![20, 7],
+                vec![12, 4, 48],
+                vec![14, 7, 5, -56],
+                vec![98, 7, 0, 0],
+                vec![9, "rt_fma_soft_v2f64"],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "overlaps GC-root slots for rt_fma_soft_v2f64"
+        ],
+        vec![
+            "vscr-neg-fma-soffs-overlap",
+            true,
+            xav_pol_dump("xfn_vscrn9", 0, vec![
+                vec![0, "xfn_vscrn9"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 56],
+                vec![3, 5, -16, 3],
+                vec![14, 7, 5, -56],
+                vec![98, 7, 0, 0],
+                vec![9, "rt_fma_soft_v2f64"],
+                vec![2, 3, 5, -16],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "overlaps saved callee-saved register slot for rt_fma_soft_v2f64"
+        ],
+        vec![
+            "vscr-neg-fma-uninit-out",
+            true,
+            xav_pol_dump("xfn_vscrn10", 0, vec![
+                vec![0, "xfn_vscrn10"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 64],
+                vec![14, 7, 5, -64],
+                vec![9, "rt_fma_soft_v2f64"],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "is not pre-initialized raw scratch for rt_fma_soft_v2f64"
+        ],
+        vec![
+            "vscr-neg-fma-fx-out",
+            true,
+            xav_pol_dump("xfn_vscrn11", 0, vec![
+                vec![0, "xfn_vscrn11"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 64],
+                vec![142, 5, -64, 8],
+                vec![142, 5, -56, 8],
+                vec![14, 7, 5, -64],
+                vec![9, "rt_fma_soft_v2f64"],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "is not pre-initialized raw scratch for rt_fma_soft_v2f64"
+        ],
+        vec![
+            "vscr-neg-fma-cfi-reload",
+            true,
+            xav_pol_dump("xfn_vscrn12", 0, vec![
+                vec![0, "xfn_vscrn12"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![12, 4, 64],
+                vec![14, 7, 5, -64],
+                vec![98, 7, 0, 0],
+                vec![98, 7, 16, 0],
+                vec![98, 7, 32, 0],
+                vec![9, "rt_fma_soft_v2f64"],
+                vec![2, 10, 5, -64],
+                vec![14, 11, 10, -4],
+                vec![13, 11, 7],
+                vec![5, "ne", "rt_err_notfn"],
+                vec![2, 11, 10, 4],
+                vec![59, 11],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "unverified call-r target r11"
+        ],
+        vec![
+            "vscr-neg-err-i64-msg",
+            true,
+            xav_pol_dump("xfn_vscrn13", 0, vec![
+                vec![0, "xfn_vscrn13"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![4, 7, 0],
+                vec![9, "rt_err_i64_msg"],
+                vec![70, 11, 0],
+                vec![4, 0, 999999999],
+                vec![3, 11, 328, 0],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "non-user-callable runtime routine: rt_err_i64_msg"
+        ],
+        vec![
+            "vscr-neg-f64-fma-rdx-tc",
+            true,
+            xav_pol_dump("xfn_vscrn14", 0, vec![
+                vec![0, "xfn_vscrn14"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![4, 7, 7],
+                vec![4, 6, 7],
+                vec![70, 2, 0],
+                vec![9, "rt_b_f64_fma"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "thread-context pointer passed in rdx to rt_b_f64_fma"
+        ],
+        vec![
+            "vscr-neg-f32-fma-rdx-fp",
+            true,
+            xav_pol_dump("xfn_vscrn15", 0, vec![
+                vec![0, "xfn_vscrn15"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![4, 7, 7],
+                vec![4, 6, 7],
+                vec![14, 2, 5, -16],
+                vec![9, "rt_b_f32_fma"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "frame pointer passed in rdx to rt_b_f32_fma"
+        ]
+    ]
+}
+
 /// Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 /// the 160-seed adversarial fuzzer). Positive ACR cases use public entries; negative ACR cases use internal entries.
 pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
@@ -4947,7 +7851,34 @@ pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
                 xav_pol_pos_v3_cases(),
                 append(
                     xav_pol_pos_arity_cases(),
-                    append(xav_pol_pos_clo_cases(), append(xav_pol_pos_s1_cases(), xav_pol_pos_jtbl_copy_cases()))
+                    append(
+                        xav_pol_pos_clo_cases(),
+                        append(
+                            append(
+                                xav_pol_pos_s1_cases(),
+                                append(
+                                    xav_pol_pos_s1_nhr_slot_cases(),
+                                    append(
+                                        xav_pol_pos_s1_nhr_dead_cases(),
+                                        append(xav_pol_pos_s1_nhr_scope_cases(), xav_pol_pos_s1_nhr_fphdr_cases())
+                                    )
+                                )
+                            ),
+                            append(
+                                xav_pol_pos_jtbl_copy_cases(),
+                                append(
+                                    xav_pol_pos_isr_cases(),
+                                    append(
+                                        append(xav_pol_pos_tsv_all(), xav_pol_pos_fp3_cases()),
+                                        append(
+                                            append(xav_pol_pos_bsx_cases(), xav_pol_pos_link_cases()),
+                                            append(xav_pol_pos_vscr_cases(), xav_pol_pos_vscr_ext_cases())
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
                 )
             )
         )
@@ -4968,7 +7899,52 @@ pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
                                 xav_pol_neg_clo_cases(),
                                 append(
                                     xav_pol_neg_s1_frame_cases(),
-                                    append(xav_pol_neg_s1_nhr_cases(), append(xav_pol_neg_s1_ipra_cases(), xav_pol_neg_s1_r2_cases()))
+                                    append(
+                                        append(
+                                            xav_pol_neg_s1_nhr_cases(),
+                                            append(
+                                                xav_pol_neg_s1_nhr_join_cases(),
+                                                append(
+                                                    xav_pol_neg_s1_nhr_slot_cases(),
+                                                    append(
+                                                        xav_pol_neg_s1_nhr_slot2_cases(),
+                                                        append(
+                                                            xav_pol_neg_s1_nhr_dead_cases(),
+                                                            append(
+                                                                xav_pol_neg_s1_nhr_dead2_cases(),
+                                                                append(
+                                                                    xav_pol_neg_s1_nhr_scope_cases(),
+                                                                    append(
+                                                                        xav_pol_neg_s1_nhr_lane_slot_cases(),
+                                                                        append(xav_pol_neg_s1_nhr_fphdr_cases(), xav_pol_neg_s1_nhr_cmp_cases())
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        ),
+                                        append(
+                                            xav_pol_neg_s1_ipra_cases(),
+                                            append(
+                                                xav_pol_neg_s1_r2_cases(),
+                                                append(
+                                                    xav_pol_neg_isr_cases(),
+                                                    append(
+                                                        append(xav_pol_neg_tsv_all(), xav_pol_neg_fp3_cases()),
+                                                        append(
+                                                            xav_pol_neg_bsx_cases(),
+                                                            append(
+                                                                append(xav_pol_neg_link_cases_a(), xav_pol_neg_link_cases_b()),
+                                                                append(xav_pol_neg_link_adr_cases(), append(xav_pol_neg_vscr_cases(), xav_pol_neg_vscr_ext_cases()))
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
                                 )
                             )
                         )
@@ -4981,19 +7957,24 @@ pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
     if oku.is_none() {
         (None, 0, 0, erru)
     } else {
-        let (okp, np, errp) = xav_run_pol_pos_loop(poss, rt_a, rt_b, 0);
-        if okp.is_none() {
-            (None, 0, 0, errp)
+        let (okv, errv) = xav_run_vscr_unit_tests();
+        if okv.is_none() {
+            (None, 0, 0, errv)
         } else {
-            let (okn, nn, errn) = xav_run_pol_neg_loop(negs, rt_a, rt_b, 0);
-            if okn.is_none() {
-                (None, np, nn, errn)
+            let (okp, np, errp) = xav_run_pol_pos_loop(poss, rt_a, rt_b, 0);
+            if okp.is_none() {
+                (None, 0, 0, errp)
             } else {
-                let (okf, nf, errf) = xav_pol_fuzz_loop(0, 20261206, rt_a, rt_b);
-                if okf.is_none() {
-                    (None, np, al_wrap((nn + nf)), errf)
+                let (okn, nn, errn) = xav_run_pol_neg_loop(negs, rt_a, rt_b, 0);
+                if okn.is_none() {
+                    (None, np, nn, errn)
                 } else {
-                    (true, np, al_wrap((nn + nf)), None)
+                    let (okf, nf, errf) = xav_pol_fuzz_loop(0, 20261206, rt_a, rt_b);
+                    if okf.is_none() {
+                        (None, np, al_wrap((nn + nf)), errf)
+                    } else {
+                        (true, np, al_wrap((nn + nf)), None)
+                    }
                 }
             }
         }

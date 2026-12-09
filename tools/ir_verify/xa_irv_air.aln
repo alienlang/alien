@@ -101,12 +101,16 @@
             (xav-air-list-has-id-p (cdr a) "hp"))
         (xav-air-fn-has-alloc-eff-p (cdr attrs))))))
 
-;; Parse type form -> canonical string ("ptr", "val", "i64", ..., or "vec")
+;; Parse type forms, preserving lane type and count for vector operations with mixed shapes.
 (def xav-air-type-str (ty) -> str
   (cond
-    ((symbolp ty) (str ty))
-    ((stringp ty) (string-downcase ty))
-    ((and (pairp ty) (or (equal (xav-air-id (car ty)) "v") (equal (xav-air-id (car ty)) "vec"))) "vec")
+    ((or (symbolp ty) (stringp ty))
+     (let ((s (if (symbolp ty) (str ty) (string-downcase ty))))
+       (if (xav-air-vec-ty-p s) "unknown" s)))
+    ((and (pairp ty) (fx= (xav-list-len ty) 3)
+          (or (equal (xav-air-id (car ty)) "v") (equal (xav-air-id (car ty)) "vec"))
+          (xav-air-ty-in-p (xav-air-id (nth 1 ty)) "scalar") (fixnump (nth 2 ty)) (fx> (nth 2 ty) 0))
+     (cat "vec:" (xav-air-id (nth 1 ty)) ":" (str (nth 2 ty))))
     (t "unknown")))
 
 ;; Parse parameter list ((name ty ...) ...) -> (values ok-p ((name . ty-str) ...) err)
@@ -918,7 +922,7 @@
     ("l.fdiv" 2 2 nil) ("l.fsqrt" 1 1 nil) ("l.fma" 3 3 nil) ("l.fmsub" 3 3 nil) ("l.fmin" 2 2 nil) ("l.fmax" 2 2 nil)
     ("l.fcmp" 2 3 nil) ("l.fence" 0 1 nil)
     ("l.fp.get" 0 0 t) ("l.fix.word" 1 1 nil) ("l.ge" 2 2 nil) ("l.gt" 2 2 nil) ("l.hp.get" 0 0 t)
-    ("l.hp.set" 1 1 t) ("l.hl.get" 0 0 t) ("l.hl.set" 1 1 t) ("l.i64.to.ptr" 1 1 t) ("l.icache.flush" 2 2 t)
+    ("l.hp.set" 1 1 t) ("l.hl.get" 0 0 t) ("l.hl.set" 1 1 t) ("l.i64.to.ptr" 1 1 t) ("l.icache.flush" 2 2 t) ("l.isa" 0 4 t)
     ("l.le" 2 2 nil) ("l.lt" 2 2 nil) ("l.load" 3 3 nil) ("l.load.imm" 3 3 nil) ("l.load.vol" 3 3 nil)
     ("l.loadx" 4 5 nil) ("l.load.acq" 3 3 nil) ("l.load.sc" 3 3 nil) ("l.memcpy" 3 3 nil) ("l.memset" 3 3 nil)
     ("l.mul" 2 2 nil) ("l.mul.ovf" 2 2 nil) ("l.mulh" 2 2 nil) ("l.ne" 2 2 nil) ("l.neg" 1 1 nil)
@@ -932,7 +936,8 @@
     ("l.ugt" 2 2 nil) ("l.ule" 2 2 nil) ("l.ult" 2 2 nil) ("l.umulh" 2 2 nil) ("l.urem" 2 2 nil)
     ("l.val.bits" 1 1 nil) ("l.val.from.i64" 1 1 t) ("l.xadd" 4 4 nil) ("l.xchg" 4 4 nil) ("l.xor" 2 2 nil)
     ("l.zext" 1 2 nil) ("v.load" 3 3 nil) ("v.store" 4 4 nil) ("v.add" 2 2 nil) ("v.sub" 2 2 nil) ("v.mul" 2 2 nil) ("v.min" 2 2 nil) ("v.max" 2 2 nil)
-    ("v.div" 2 2 nil) ("v.sqrt" 1 1 nil)
+    ("v.div" 2 2 nil) ("v.sqrt" 1 1 nil) ("v.sdot" 3 3 nil)
+    ("v.f16.widen" 2 2 nil) ("v.f16.narrow" 2 2 nil) ("l.f16.widen" 1 1 nil) ("l.f16.narrow" 1 1 nil)
     ("v.or" 2 2 nil) ("v.and" 2 2 nil) ("v.xor" 2 2 nil) ("v.fma" 3 3 nil) ("v.broadcast" 1 2 nil) ("v.cmpeq" 2 2 nil) ("v.cmpgt" 2 2 nil) ("v.movemask" 1 2 nil)
     ("v.reduce" 1 3 nil) ("v.widen" 1 2 nil) ("v.extract" 3 3 nil) ("v.zeroupper" 0 0 nil) ("call" 1 -1 nil)
     ("call.u" 1 -1 nil) ("call.clo" 1 -1 nil) ("call.rt" 1 -1 nil) ("call.ext" 2 -1 nil) ("call.ext.raw" 2 -1 nil)
@@ -974,22 +979,23 @@
     ((equal (car (car rows)) name) (car rows))
     (t (xav-air-tc-slot-row name (cdr rows)))))
 
-;; Static builtin closure names: every xa-builtin-info entry with a closure label (src/xa_comp_analysis.aln, the
-;; ffi-* and shm-ring-* builtins included) plus the xa-air-l-builtin-sym-p helper tables (src/xa_air_lower.aln);
-;; every entry is a 0-capture runtime closure taking and returning tagged vals.
+;; Static builtin closure names, covering every xa-builtin-info entry (src/xa_comp_mac.aln) whose closure label
+;; xa-air-rt-bclo-table (src/xa_air_rt_link.aln) defines, plus the xa-air-l-builtin-sym-p helper tables
+;; (src/xa_air_lower.aln); every entry is a 0-capture runtime closure taking and returning tagged vals.
 (def xav-air-builtin-clo-names () -> xai-str-list
   '(
     "*" "+" "-" "/" "<" "<=" "=" ">" ">=" "__xa_contract_fail" "__xa_contract_nonnegative" "__xa_fixp" "__xa_future"
     "__xa_map_get_str_range" "__xa_par_ref" "__xa_par_run" "__xa_par_vec" "__xa_recv_deadline" "__xa_recv_mbox_raw"
     "__xa_recv_stash_put" "__xa_recv_stash_take" "__xa_slice_chk" "__xa_str_range_eq" "__xa_str_range_to_str"
-    "__xa_str_range_to_sym" "append" "append-file" "apply" "assoc" "at" "bits->f64" "byte" "bytes-ascii-downcase"
+    "__xa_str_range_to_sym" "adler32-combine" "adler32-update" "append" "append-file" "apply" "assoc" "at" "bits->f64" "byte" "bytes-ascii-downcase"
     "bytes-ascii-upcase" "bytes-byte" "bytes-concat" "bytes-f32-at" "bytes-f64-at" "bytes-f64be-at"
-    "bytes-find-byte" "bytes-find-byte-in" "bytes-find-json-special" "bytes-find-non-ascii" "bytes-i64-at"
+    "bytes-find-byte" "bytes-find-byte-in" "bytes-find-html-special" "bytes-find-json-special" "bytes-find-non-ascii"
+    "bytes-i64-at"
     "bytes-patch-u32" "bytes-scan-atom" "bytes-skip-json-ws" "bytes-skip-ws" "bytes-span-eq" "bytes-u16-at"
     "bytes-u16be-at" "bytes-u32" "bytes-u32-at" "bytes-u32be-at" "bytes-u56-at" "bytes-u64" "bytes-u64-at" "bytes-write-file" "bytes-xxh32" "bytes-xxh64" "bytes-xxh64-low" "caar" "cadr" "car" "cat" "cdar" "cddr" "cdr"
-    "char-code" "char-code-at" "cli-args" "cons" "crc32c-str" "crc32c-u8-vec" "del" "elt" "eq" "equal" "error" "f32-vec-add" "f32-vec-dot"
+    "char-code" "char-code-at" "cli-args" "cons" "crc32-ieee-str" "crc32-ieee-u8-vec" "crc32c-str" "crc32c-u8-vec" "del" "elt" "eq" "equal" "error" "f16-bits->f32" "f32->f16-bits" "f32-fma" "f32-vec-add" "f32-vec-dot"
     "f32-vec-from-list" "f32-vec-len" "f32-vec-make" "f32-vec-ref" "f32-vec-scale" "f32-vec-set" "f32-vec-sum"
-    "f32-vecp" "f64" "f64*" "f64+" "f64-" "f64->bits" "f64->int" "f64->str" "f64-vec-add" "f64-vec-axpy" "f64-vec-dot"
+    "f32-vecp" "f64" "f64*" "f64+" "f64-" "f64->bits" "f64->int" "f64->str" "f64-fma" "f64-vec-add" "f64-vec-axpy" "f64-vec-dot"
     "f64-vec-from-list" "f64-vec-len" "f64-vec-make" "f64-vec-mul" "f64-vec-ref" "f64-vec-scale" "f64-vec-set" "f64-vec-sum"
     "f64-vecp" "f64/" "f64<" "f64=" "f64>" "f64p" "f64sqrt" "fd-close" "fd-fallocate" "fd-fallocate-keep-size" "fd-fdatasync" "fd-flock" "fd-fsync-dir"
     "fd-ftruncate" "fd-mmap-len" "fd-mmap-read-f64-vec" "fd-mmap-read-i64" "fd-mmap-read-i64-vec" "fd-mmap-read-u8"
@@ -1024,7 +1030,21 @@
     "unix-read-line-bounded" "unix-write" "unix-write-bounded" "uring-batch-pread-u8" "uring-batch-pwrite-sync"
     "uring-probe" "vec" "vec-len" "vec-make" "vec-ref" "vec-set" "vecp" "write-file"
     "write-stdout" "xa-jit-call" "xa-jit-sandbox" "xa-jit-sandbox-isolated" "xa-jit-sandbox-stats" "xa-try"
-    "xa-write-elf-raw")
+    "xa-write-elf-raw"
+    ;; Later xa-air-rt-bclo-table closures (typed byte views, column and beam kernels, io_uring, Wave-T21 vec-*, the
+    ;; Wave-13 float builtins); tests/multi_target/irv_regress_test.aln checks that this list keeps mirroring the table.
+    "bytes-crc32c" "bytes-from-tvec" "bytes-to-f32-vec" "bytes-to-f64-vec" "bytes-to-i32-vec" "bytes-to-i64-vec"
+    "f16-bits->f32" "f32->f16-bits" "f32-fma" "f64-fma"
+    "f32-beam-search" "f32-beam-step" "f32-vec-dot-at" "f32-vec-dot-batch" "f32-vec-dot-rows" "f32-vec-rng-select"
+    "f64-beam-merge" "f64-beam-pop" "f64-beam-reset" "f64-beam-sort" "f64-vec-dot-sel" "f64-vec-filter-sel"
+    "f64-vec-mask-dot" "f64-vec-mask-filter" "f64-vec-mul-add1" "f64-vec-scatter-add" "f64-vec-scatter-add2"
+    "fd-mmap-read-f32-vec" "fd-mmap-read-i32-vec" "i32-vec-filter-range" "i32-vec-filter-sel" "i32-vec-hist"
+    "i32-vec-mask-range" "i32-vec-pack-cond" "i64-vec-count-distinct-sel" "i64-vec-ecc" "i64-vec-hash-sum" "i64-vec-ntt"
+    "i64-vec-pqmul" "i64-vec-radix-part8" "u8-vec-adc-rows" "u8-vec-blit-2d" "u8-vec-copy" "u8-vec-copy-str-2d"
+    "u8-vec-fill" "u8-vec-hamming-rows" "u8-vec-set-u16" "u8-vec-set-u32" "u8-vec-set-u56"
+    "u8-vec-u16-at" "u8-vec-u32-at" "u8-vec-u56-at"
+    "uring-close" "uring-open"
+    "uring-ring-pread-u8" "uring-ring-pwrite-sync" "vec-append" "vec-drop" "vec-push" "vec-sub" "vec-tail" "vec-take")
 )
 
 ;; Build a string lookup set from a list of names.
@@ -1039,12 +1059,15 @@
 (def xav-air-var-opnd-p (x) -> bool
   (and (symbolp x) (not (null x)) (not (eq x t))))
 
-;; Canonical AIR value types: the scalars of xa-air-scalar-type-bytes plus "vec", which xav-air-type-str folds every
-;; (v ELEM LANES) SIMD type to.
+;; Recognize canonical lane-typed vectors, excluding malformed vector type forms.
+(def- xav-air-vec-ty-p (ty) -> bool
+  (and (stringp ty) (xav-str-starts-with-p ty "vec:")))
+
+;; Canonical AIR value types: scalar machine types, boxed values, pointers and lane-typed vectors.
 (def xav-air-valid-ty-p (ty) -> bool
   (and (stringp ty)
        (or (equal ty "val") (equal ty "ptr") (equal ty "i64") (equal ty "i32") (equal ty "i16") (equal ty "i8")
-           (equal ty "b1") (equal ty "f64") (equal ty "f32") (equal ty "vec"))))
+           (equal ty "b1") (equal ty "f64") (equal ty "f32") (xav-air-vec-ty-p ty))))
 
 ;; Unboxed raw integer types i8..i64 (xa-air-v-raw-int-type-p).
 (def xav-air-raw-int-ty-p (ty) -> bool
@@ -1065,6 +1088,7 @@
 (def xav-air-ty-in-p (ty (cls str)) -> bool
   (cond
     ((not (stringp ty)) nil)
+    ((equal cls "vec") (xav-air-vec-ty-p ty))
     ((equal cls "raw-int") (xav-air-raw-int-ty-p ty))
     ((equal cls "float") (or (equal ty "f64") (equal ty "f32")))
     ((equal cls "scalar") (or (xav-air-raw-int-ty-p ty) (equal ty "f64") (equal ty "f32")))
@@ -1261,7 +1285,7 @@
       ((xav-air-mem-load-op-p op)
        (cond
          ((not (and (pairp dsts) (null (cdr dsts)))) (cat op " requires exactly 1 destination"))
-         ((and (equal op "v.load") (not (equal d0 "vec"))) "v.load must produce a vec destination")
+         ((and (equal op "v.load") (not (xav-air-vec-ty-p d0))) "v.load must produce a vec destination")
          ((not (equal d0 mty)) (cat op " destination type " (xav-air-ty-name d0) " mismatches (type " mty ")"))
          (t nil)))
       ((or (equal op "l.store") (equal op "l.store.vol") (equal op "l.store.rel") (equal op "l.store.sc"))
@@ -1278,7 +1302,7 @@
          (t (xav-air-opnd-in-err (xav-air-nth-opnd rem 2) "val" val-ty "l.store.wb value"))))
       ((equal op "v.store")
        (or (xav-air-no-dst-err dsts op)
-           (if (equal mty "vec") nil "v.store (type T) must be a vector type")
+           (if (xav-air-vec-ty-p mty) nil "v.store (type T) must be a vector type")
            (xav-air-opnd-in-err (xav-air-nth-opnd rem 2) "vec" val-ty "v.store value")))
       ((equal op "l.cas")
        (cond
@@ -1541,8 +1565,28 @@
       ((or (equal op "h.catch.exit") (equal op "h.arena.enter") (equal op "h.fuel")) (xav-air-no-dst-err dsts op))
       (t nil))))
 
-;; Typing of the SIMD ops (xa-air-v-check-inst-typing) with every (v ELEM LANES) type folded to "vec": vector
-;; operands and destinations, scalar lanes in and out, and an i64 movemask; no lane is ever a val or ptr.
+;; Check the mixed-shape signed dot and binary16 forms without relying on a compiler-side type check.
+(def- xav-air-fpx-typing-err ((dsts xai-str-pair-list) (op str) args (val-ty xai-str-str-map)) -> (? str)
+  (let* ((a (xav-air-nth-opnd args 0)) (b (xav-air-nth-opnd args 1))
+         (ty (xav-air-opnd-ty b val-ty)))
+    (cond
+      ((equal op "l.f16.widen")
+       (or (xav-air-dst1-err dsts "f32" op) (xav-air-opnd-in-err a "i64" val-ty op)))
+      ((equal op "l.f16.narrow")
+       (or (xav-air-dst1-err dsts "i64" op) (xav-air-opnd-in-err a "f32" val-ty op)))
+      ((equal op "v.f16.widen")
+       (or (xav-air-dst1-err dsts "vec:f32:4" op) (xav-air-opnd-in-err a "vec:i16:8" val-ty op)
+           (if (and (xav-air-int-imm-p b) (fx= (xav-list-len b) 2) (or (equal (nth 1 b) 0) (equal (nth 1 b) 1)))
+             nil "v.f16.widen requires an (i 0) or (i 1) half selector")))
+      ((equal op "v.f16.narrow")
+       (or (xav-air-dst1-err dsts "vec:i16:8" op) (xav-air-opnds-in-err args "vec:f32:4" val-ty op 0)))
+      (t
+       (or (xav-air-dst1-err dsts "vec:i32:4" op) (xav-air-opnd-in-err a "vec:i32:4" val-ty op)
+           (if (and (or (equal ty "vec:i16:8") (equal ty "vec:i8:16"))
+                    (equal ty (xav-air-opnd-ty (xav-air-nth-opnd args 2) val-ty)))
+             nil "v.sdot requires matching i8x16 or i16x8 operands"))))))
+
+;; Typing of the SIMD ops: vector operands and destinations, scalar lanes in and out, and an i64 movemask.
 (def xav-air-v-typing-err ((dsts xai-str-pair-list) (op str) args (val-ty xai-str-str-map)) -> (? str)
   (let* ((mty (xav-air-lead-ty args))
          (rem (xav-air-after-ty args))
@@ -1560,7 +1604,7 @@
        (or (xav-air-dst1-err dsts "i64" op) (xav-air-opnd-in-err (xav-air-nth-opnd rem 0) "vec" val-ty "v.movemask operand")))
       ((equal op "v.extract")
        (cond
-         ((not (and (stringp mty) (or (equal mty "vec") (xav-air-ty-in-p mty "scalar"))))
+         ((not (and (stringp mty) (or (xav-air-vec-ty-p mty) (xav-air-ty-in-p mty "scalar"))))
           "v.extract needs a leading lane or vector (type T)")
          ((not (and (pairp dsts) (null (cdr dsts)) (equal d0 mty))) "v.extract needs one destination of its (type T)")
          ((not (and (xav-air-int-imm-p (xav-air-nth-opnd rem 1)) (>= (nth 1 (xav-air-nth-opnd rem 1)) 0)))
@@ -1686,6 +1730,9 @@
     ((or (equal op "l.tc.load") (equal op "l.tc.store")) (xav-air-tc-typing-err dsts op args val-ty))
     ((xav-air-is-any-call-p op) (xav-air-call-typing-err dsts op args val-ty sigm))
     ((equal op "h.clo.new") (or (xav-air-h-typing-err dsts op args val-ty) (xav-air-clo-new-err args val-ty sigm bclos)))
+    ((or (equal op "v.sdot") (equal op "v.f16.widen") (equal op "v.f16.narrow")
+         (equal op "l.f16.widen") (equal op "l.f16.narrow"))
+     (xav-air-fpx-typing-err dsts op args val-ty))
     ((xav-air-op-family-p op "v.") (xav-air-v-typing-err dsts op args val-ty))
     ((xav-air-op-family-p op "h.") (xav-air-h-typing-err dsts op args val-ty))
     (t (xav-air-l-typing-err dsts op args val-ty))))
@@ -2258,7 +2305,12 @@
              (bind (ok-g sigm err-g) (xav-air-collect-sigs fns (map))
                (if (null ok-g)
                  (values nil err-g 0)
-                 (xav-air-verify-fns-loop fns fn-eff-map 0
-                   (vec (xav-air-build-op-map (xav-air-op-rows) (map))
-                        sigm
-                        (xav-air-build-str-set (xav-air-builtin-clo-names) (map)))))))))))))
+                 (bind (ok-f msg-f nf)
+                   (xav-air-verify-fns-loop fns fn-eff-map 0
+                     (vec (xav-air-build-op-map (xav-air-op-rows) (map))
+                          sigm
+                          (xav-air-build-str-set (xav-air-builtin-clo-names) (map))))
+                   (if (null ok-f)
+                     (values nil msg-f nf)
+                     (bind (ok-a msg-a) (xav-t2-check-air-abi-mod mod-form)
+                       (if (null ok-a) (values nil msg-a nf) (values t "OK" nf))))))))))))))

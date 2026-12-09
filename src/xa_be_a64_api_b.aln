@@ -352,7 +352,7 @@
            (if (and (stringp tgt) (xa-be-a64-str-pfx-p tgt "rt_acr_"))
              nil
              (let ((cand (and (stringp tgt) (not (xa-be-a64-peep-noreturn-trap-p tgt))
-                              (or (xa-be-a64-peep-rt-sv-p tgt)
+                              (or (xa-be-a64-tco-rt-ok-p tgt)
                                   (and (not (null sv-m)) (not (eq sv-m t)) (has sv-m tgt))))))
                (xa-be-a64-tco-fn-ok-p (cdr xs) sv-m (or has-cand cand))))))
         ((add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12)
@@ -421,7 +421,7 @@
       (if (and (eq (car ins) 'bl)
                (let ((tgt (nth 1 ins)))
                  (and (stringp tgt) (not (xa-be-a64-peep-noreturn-trap-p tgt))
-                      (or (xa-be-a64-peep-rt-sv-p tgt)
+                      (or (xa-be-a64-tco-rt-ok-p tgt)
                           (and (not (null sv-m)) (not (eq sv-m t)) (has sv-m tgt))))))
         (let ((ep (xa-be-a64-tco-match-epi (cdr xs) 0 nil epi-m nil)))
           (if (null ep)
@@ -429,6 +429,13 @@
             (xa-be-a64-tco-rewrite (cdr ep) sv-m epi-m
               (cons (list 'b (nth 1 ins)) (xa-rev-prepend (car ep) acc)))))
         (xa-be-a64-tco-rewrite (cdr xs) sv-m epi-m (cons ins acc))))))
+
+;; Runtime helpers the sibling TCO may tail-jump to: single-value allocators (`xa-be-a64-peep-rt-sv-p`) whose only
+;; failure, out of memory, is a fatal exit. Every other helper can raise a catchable error (`vec-ref` out of bounds,
+;; `car` of a non-pair, a non-fixnum `+`), whose backtrace would lose the frame of the function that tail-jumped, the one
+;; whose operation failed; x86-64 keeps that call a call, so both targets print the same frames.
+(def xa-be-a64-tco-rt-ok-p (lbl)
+  (and (stringp lbl) (or (equal lbl "rt_alloc") (equal lbl "rt_alloc_slow") (equal lbl "rt_b_cons"))))
 
 ;; Sibling tail-call optimization for framed non-profiled functions without escaping `x29` or stack args:
 ;; turns `bl sv-callee; [str xzr,[x28,#224]]; <canonical epilogue>; ret` into `<canonical epilogue>; b sv-callee`.
@@ -477,8 +484,9 @@
            (or df (xa-be-a64-peep-flag-sink-p op))))))))
 
 ;; Split a cold block starting right after `(lbl L_cold)` into a cold-block spec:
-;; - `(list 'trap lbl setup callee rest-after)` for noreturn trap blocks, or
-;; - `(list 'cold lbl setup callee post term-ins uses-fp-p rest-after)` for single cold-call blocks, or nil.
+;; - `(list 'trap lbl setup callee rest-after bl-ins)` for noreturn trap blocks, or
+;; - `(list 'cold lbl setup callee post term-ins uses-fp-p rest-after bl-ins)` for single cold-call blocks, or nil
+;; (`bl-ins` the original call instruction, re-emitted as the same object; `callee` is it while parsing).
 (def xa-be-a64-ccsw-parse-cold-blk (lbl xs seen-bl setup-rev callee post-rev uses-fp k)
   (if (or (null xs) (fx> k 26))
     nil
@@ -492,20 +500,20 @@
            (cond
              ((and (not uses-fp) (xa-be-a64-peep-noreturn-trap-p tgt) (pairp r1) (eq (car (car r1)) 'brk))
               (if (xa-be-a64-ccsw-setup-ok-p (reverse setup-rev) nil nil nil)
-                (list 'trap lbl (reverse setup-rev) tgt (cdr r1))
+                (list 'trap lbl (reverse setup-rev) tgt (cdr r1) ins)
                 nil))
              ((xa-be-a64-ccsw-cold-callee-p tgt)
               (let ((setup (reverse setup-rev)))
                 (if (xa-be-a64-ccsw-setup-ok-p setup nil nil nil)
-                  (xa-be-a64-ccsw-parse-cold-blk lbl r1 t setup tgt nil uses-fp (fx+ k 1))
+                  (xa-be-a64-ccsw-parse-cold-blk lbl r1 t setup ins nil uses-fp (fx+ k 1))
                   nil)))
              (t nil))))
         ((and seen-bl (eq op 'b) (xa-be-a64-peep-local-lbl-p (nth 1 ins)))
-         (list 'cold lbl setup-rev callee (reverse post-rev) ins uses-fp r1))
+         (list 'cold lbl setup-rev (nth 1 callee) (reverse post-rev) ins uses-fp r1 callee))
         ((and seen-bl (equal ins '(mov-rr 31 29)) (pairp r1) (equal (car r1) '(ldp-post 29 30 31 2))
               (pairp (cdr r1)) (or (eq (car (nth 1 r1)) 'ret)
                                    (and (eq (car (nth 1 r1)) 'b) (not (xa-be-a64-peep-local-lbl-p (nth 1 (nth 1 r1)))))))
-         (list 'cold lbl setup-rev callee (reverse post-rev) (nth 1 r1) uses-fp (cdr (cdr r1))))
+         (list 'cold lbl setup-rev (nth 1 callee) (reverse post-rev) (nth 1 r1) uses-fp (cdr (cdr r1)) callee))
         ((case op ((bl blr br b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far ret brk svc stp-pre ldp-post) t) (else nil))
          nil)
         ((not (xa-be-a64-rcs-known-op-p op)) nil)
@@ -798,13 +806,19 @@
         a2)
       (xa-be-a64-ccsw-emit-saves raw-saves)
       (xa-be-a64-ccsw-subst-list setup remap-m)
-      (cons (list 'bl callee))
+      (cons (xa-be-a64-ccsw-bl cb 8))
       (xa-be-a64-ccsw-emit-loads gc-saves)
       (xa-be-a64-ccsw-emit-loads raw-saves)
       (xa-be-a64-ccsw-subst-list post remap-m)
       (cons '(mov-rr 31 29))
       (cons '(ldp-post 29 30 31 2))
       (cons term))))
+
+;; The call instruction of cold-block spec `cb`: its original object (element `k`) when kept, else a fresh
+;; `bl callee` (the dump evidence binds calls by object identity).
+(def xa-be-a64-ccsw-bl (cb k)
+  (let ((o (if (fx> (xa-list-len cb) k) (nth k cb) nil)))
+    (if (pairp o) o (list 'bl (nth 3 cb)))))
 
 ;; Emit all partitioned hot items and cold bridges onto reversed accumulator `acc`.
 (def xa-be-a64-ccsw-emit-items (items fr pro any-fp cs-gc cs-raw remap-m cold-live-m acc)
@@ -815,14 +829,14 @@
       (cond
         ((eq tag 'trap)
          (let* ((a0 (xa-be-a64-ccsw-subst-list (nth 2 it) remap-m (cons (list 'lbl (nth 1 it)) acc)))
-                (a1 (cons '(brk 0) (cons (list 'bl (nth 3 it)) (cons '(mov-rr 29 31) (cons '(stp-pre 29 30 31 -2) a0))))))
+                (a1 (cons '(brk 0) (cons (xa-be-a64-ccsw-bl it 5) (cons '(mov-rr 29 31) (cons '(stp-pre 29 30 31 -2) a0))))))
            (xa-be-a64-ccsw-emit-items (cdr items) fr pro any-fp cs-gc cs-raw remap-m cold-live-m a1)))
         ((eq tag 'cold)
          (if any-fp
            ;; Case B (zero cs-used, cold rt_alloc spills): reuse original prologue `pro` verbatim!
            (let* ((a0 (xa-rev-prepend pro (cons (list 'lbl (nth 1 it)) acc)))
                   (a1 (xa-rev-prepend (nth 2 it) a0))
-                  (a2 (cons (list 'bl (nth 3 it)) a1))
+                  (a2 (cons (xa-be-a64-ccsw-bl it 8) a1))
                   (a3 (xa-rev-prepend (nth 4 it) a2))
                   (a4 (cons (nth 5 it) (cons '(ldp-post 29 30 31 2) (cons '(mov-rr 31 29) a3)))))
              (xa-be-a64-ccsw-emit-items (cdr items) fr pro any-fp cs-gc cs-raw remap-m cold-live-m a4))
@@ -1049,7 +1063,7 @@
         (xa-be-a64-find-shared-epi (cdr ord) blks rets valtbl hot-bid first-cold cold-m)))))
 
 ;; Emit one function's prologue, entry parameter setup, lowered blocks, shared cold epilogue, and cold stubs.
-(def xa-be-a64-emit-fn-body-ex (air-l-fn ra-res loc-map vmap fr target clo-self-vids fn-lbl-map data-map blk-lbl-map bmap use-cnt-m bjoin-m emit-ord has-sw-p cmod1)
+(def xa-be-a64-emit-fn-body-ex (air-l-fn ra-res loc-map vmap fr target clo-self-vids fn-lbl-map data-map blk-lbl-map bmap use-cnt-m bjoin-m emit-ord has-sw-p cmod1 ev-p)
   (let* ((fname (xa-air-fn-name air-l-fn))
          (fn-lbl (xa-be-a64-fn-lbl fname fn-lbl-map))
          (fattrs (xa-air-fn-attrs air-l-fn))
@@ -1068,17 +1082,20 @@
          (epi-r (if (null epi-hit) (cons nil cmod2) (xa-cmod-label ".Lepi_" cmod2)))
          (epi-info (if (null epi-hit) nil (list (car epi-hit) (car epi-r) (cdr epi-hit))))
          (no-tc-p (xa-be-a64-fn-no-tc-p air-l-fn))
-         (ctx (vec fn-lbl-map data-map loc-map vmap fr ra-res blk-lbl-map bmap use-cnt-m bjoin-m splan-m (car jres) epi-info cmod1 no-tc-p))
+         (ctx (vec fn-lbl-map data-map loc-map vmap fr ra-res blk-lbl-map bmap use-cnt-m bjoin-m splan-m (car jres) epi-info cmod1 no-tc-p
+                   ev-p))
          (st0 (list nil nil (cdr epi-r)))
          (st1 (xa-be-a64-emit-prologue-opts fn-lbl entry-aliases noguard-p fr st0))
          (st2 (xa-be-a64-emit-entry-params air-l-fn ra-res loc-map vmap fr target clo-self-vids st1))
          (st3 (xa-be-a64-lower-blks-loop emit-ord air-l-fn ctx st2))
-         (ir-list (xa-rev-prepend (nth 0 st3) (reverse (nth 1 st3)))))
+         (cold (reverse (nth 1 st3)))
+         (ir-list (xa-rev-prepend (nth 0 st3) (if ev-p (cons (list 'air-mark 'cold) cold) cold))))
     (cons ir-list (nth 2 st3))))
 
 ;; Emit one function's lowered AArch64 IR using default switch and bool-join settings.
 (def xa-be-a64-emit-fn-body (air-l-fn ra-res loc-map vmap fr target clo-self-vids fn-lbl-map data-map blk-lbl-map bmap use-cnt-m emit-ord cmod1)
-  (xa-be-a64-emit-fn-body-ex air-l-fn ra-res loc-map vmap fr target clo-self-vids fn-lbl-map data-map blk-lbl-map bmap use-cnt-m nil emit-ord t cmod1))
+  (xa-be-a64-emit-fn-body-ex air-l-fn ra-res loc-map vmap fr target clo-self-vids fn-lbl-map data-map blk-lbl-map bmap use-cnt-m nil emit-ord t cmod1
+    nil))
 
 ;; Scan one AIR-L function's block terminators to check single-value return eligibility, returning `(cons ok-p tail-dep-lbls)`.
 (def xa-be-a64-sv-scan-blks (blks i n fn-lbl-map deps)
@@ -1472,7 +1489,7 @@
 (def- xa-be-a64-ipra-ins-mask (ins own lbl-m)
   (let ((op (car ins)))
     (case op
-      ((lbl align8 align16 align32 nop ret brk dmb-ish dmb-ishld dmb-osh dmb-oshld dsb-ish dsb-sy isb yield clrex
+      ((lbl align8 align16 align32 nop ret brk dmb-ish dmb-ishld dmb-osh dmb-oshld dsb-ish dsb-ishst dsb-sy isb wfi yield clrex
         cmp-r cmp-sp cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr cmp-i cmp-i12 cmn-i cmn-i12 ccmp-i
         tst-r tst-r-lsl tst-r-lsr tst-r-asr tst-bm tst-bm0
         str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-rx str-rw str-rh str-rb
@@ -1495,7 +1512,7 @@
         and-r bic-r orr-r eor-r orn-r
         and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
         and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0
-        mul smulh umulh madd msub sdiv udiv lslv lsrv asrv rorv rorv32 ror-i32 ror-i64
+        mul smulh umulh madd msub sdiv udiv udiv32 lslv lsrv asrv rorv rorv32 ror-i32 ror-i64
         ubfm sbfm rbit clz rev rev32 cset csel csinc csinv csneg
         adr-lbl adr-lbl-add adr-ldr-x mrs-cntvct
         ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x
@@ -1938,11 +1955,11 @@
 ;; frame for pure zero-call leaves, or strip the empty 16B slot down to bare `stp/mov x29,sp ... ldp/ret`.
 (def- xa-be-a64-compact-raw-frame (ir no-tc-p noguard-p counted-p has-fp ipra-lbl-m)
   (let ((ir0 (xa-be-a64-elide-pure-leaf-frame ir no-tc-p noguard-p counted-p has-fp)))
-    (if (not (eq ir0 ir))
-      ir0
-      (if (and no-tc-p noguard-p (not counted-p) (not has-fp) (xa-be-a64-compact-scan ir ipra-lbl-m 0))
-        (xa-be-a64-compact-strip-loop ir nil nil)
-        ir))))
+    (cond
+      ((not (eq ir0 ir)) ir0)
+      ((and no-tc-p noguard-p (not counted-p) (not has-fp) (xa-be-a64-compact-scan ir ipra-lbl-m 0))
+       (xa-be-a64-compact-strip-loop ir nil nil))
+      (t ir))))
 
 ;; True when no block in `blks` forwards multi-value returns via tailcall or `h.catch-ret`.
 (def- xa-be-a64-no-mv-fwd-blks-p (blks i n)
@@ -1983,29 +2000,116 @@
           ir1
           (xa-be-a64-rot-apply (car rc) (cdr rc) nil))))))
 
+;; Recover the ordered vector inputs of one scalarized fused-subtract lane. None of the erased SSA names may escape.
+(def- xa-be-a64-fmls-lane (is i k ety dst off uses)
+  (let* ((ia (vec-ref is i)) (ib (vec-ref is (fx+ i 1))) (ic (vec-ref is (fx+ i 2)))
+         (f (vec-ref is (fx+ i 3))) (st (vec-ref is (fx+ i 4)))
+         (a (xa-be-a64-fmls-extract ia k ety uses)) (b (xa-be-a64-fmls-extract ib k ety uses))
+         (c (xa-be-a64-fmls-extract ic k ety uses))
+         (sd (xa-be-a64-fmls-single-dst f ety uses))
+         (delta (fx* k (if (equal ety "f64") 8 4))))
+    (if (and a b c sd (equal (xa-air-inst-op f) "l.fmsub")
+             (equal (xa-air-inst-args f) (list (cdr a) (cdr b) (cdr c)))
+             (equal (xa-air-inst-op st) "l.storex") (null (xa-air-inst-attrs st))
+             (equal (xa-air-inst-args st) (list (list 'imm-type ety) dst off '(imm-i 1)
+                                          (list 'imm-i delta) sd)))
+      (list (car a) (car b) (car c)) nil)))
+
+;; Match one scalar destination consumed exactly once, so deleting or retyping it cannot affect another use.
+(def- xa-be-a64-fmls-single-dst (ins ety uses)
+  (let* ((ds (xa-air-inst-dsts ins)) (nm (xa-air-v-dst-name (car ds))))
+    (if (and (pairp ds) (null (cdr ds)) (equal (xa-air-v-dst-type (car ds)) ety) (equal (get uses nm) 1))
+      (list 'var nm) nil)))
+
+;; Match a lane extraction precisely; using bitcasts or a different lane number is not equivalent.
+(def- xa-be-a64-fmls-extract (ins k ety uses)
+  (if (equal (xa-air-inst-op ins) "v.extract")
+    (let* ((as (xa-air-inst-args ins)) (v (nth 1 as)) (d (xa-be-a64-fmls-single-dst ins ety uses)))
+      (if (and d (eq (xa-air-v-op-tag v) 'var)
+               (equal as (list (list 'imm-type ety) v (list 'imm-i k)))) (cons v d) nil)) nil))
+
+;; Require the same ordered inputs, base and offset for all contiguous lane stores.
+(def- xa-be-a64-fmls-lanes-p (is i k n ety dst off uses args)
+  (or (fx= k n)
+      (and (equal (xa-be-a64-fmls-lane is i k ety dst off uses) args)
+           (xa-be-a64-fmls-lanes-p is (fx+ i 5) (fx+ k 1) n ety dst off uses args))))
+
+;; Keep the portable AIR scalarized. AArch64 can combine exactly 16 bytes into FMLS + STR Q on an Alien vector.
+(def- xa-be-a64-fmls-group (is i vt uses)
+  (let* ((f (vec-ref is (fx+ i 3))) (st (vec-ref is (fx+ i 4))) (sa (xa-air-inst-args st))
+         (ety (xa-air-v-dst-type (car (xa-air-inst-dsts f))))
+         (n (cond ((equal ety "f64") 2) ((equal ety "f32") 4) (t 0)))
+         (ty (list 'vec ety n)) (dst (nth 1 sa)) (off (nth 2 sa))
+         (as (if (and (fx> n 0) (fx<= (fx+ i (fx* n 5)) (vec-len is))
+                      (xa-air-v-type-is-p (xa-air-v-op-type dst vt) "val")
+                      (xa-air-v-type-is-p (xa-air-v-op-type off vt) "i64"))
+               (xa-be-a64-fmls-lane is i 0 ety dst off uses) nil)))
+    (if (and as (xa-air-type-eq-p (xa-air-v-op-type (nth 0 as) vt) ty)
+                (xa-air-type-eq-p (xa-air-v-op-type (nth 1 as) vt) ty)
+                (xa-air-type-eq-p (xa-air-v-op-type (nth 2 as) vt) ty)
+                (xa-be-a64-fmls-lanes-p is (fx+ i 5) 1 n ety dst off uses as))
+      (let* ((nm (xa-air-v-dst-name (car (xa-air-inst-dsts f))))
+             (op (xa-air-mk-inst (list (list nm ty)) "v.a64.fmls" as nil (xa-air-inst-src f) nil))
+             (ss (xa-air-mk-inst nil "v.store" (list (list 'imm-type ty) dst off (list 'var nm)) nil nil nil)))
+        (list (fx* n 5) op ss)) nil)))
+
+;; Cheap prefilter for the first lane; exact validation happens before the backend changes any instruction.
+(def- xa-be-a64-fmls-candidate-p (is i)
+  (and (fx<= (fx+ i 10) (vec-len is)) (equal (xa-air-inst-op (vec-ref is i)) "v.extract")
+       (equal (xa-air-inst-op (vec-ref is (fx+ i 3))) "l.fmsub")))
+
+;; Rebuild only changed blocks, and compute function-wide use counts lazily on the first candidate.
+(def- xa-be-a64-fmls-walk (bs b i vt uses changed)
+  (cond
+    ((fx= b (vec-len bs)) (if changed bs nil))
+    (t
+     (let* ((blk (vec-ref bs b)) (is (xa-air-blk-insts blk)))
+       (cond
+         ((fx= i (vec-len is)) (xa-be-a64-fmls-walk bs (fx+ b 1) 0 vt uses changed))
+         ((not (xa-be-a64-fmls-candidate-p is i)) (xa-be-a64-fmls-walk bs b (fx+ i 1) vt uses changed))
+         (t
+          (let* ((um (if uses uses (xa-air-opt-count-uses-blks bs 0 (vec-len bs) (map))))
+                 (r (xa-be-a64-fmls-group is i vt um)))
+            (if (null r) (xa-be-a64-fmls-walk bs b (fx+ i 1) vt um changed)
+              (let* ((out (xa-be-a64-fmls-replace is i r))
+                     (bb (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk)
+                           out (xa-air-blk-term blk) (xa-air-blk-attrs blk))))
+                (xa-be-a64-fmls-walk (vec-set bs b bb) b (fx+ i 2) vt um t))))))))))
+
+;; Replace the verified run and retain the surrounding instruction order.
+(def- xa-be-a64-fmls-replace (is i r)
+  (xa-air-list-to-vec (xa-rev-prepend (xa-air-opt-vec-to-rev-list is 0 i nil)
+    (cons (nth 1 r) (cons (nth 2 r) (reverse (xa-air-opt-vec-to-rev-list is (fx+ i (car r)) (vec-len is) nil)))))))
+
+;; Run the combine before allocation so all three packed inputs and any spilled result get correct live ranges.
+(def- xa-be-a64-fmls-combine (fn)
+  (let* ((bs (xa-air-fn-blocks fn)) (out (xa-be-a64-fmls-walk bs 0 0 (xa-air-fn-valtbl fn) nil nil)))
+    (if out (xa-air-opt-rebuild-fn-bi fn out (xa-air-fn-blkidx fn)) fn)))
+
 ;; MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers,
-;; after the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
-(def xa-be-a64-ra-remat-nhr-ipra (air-fn00 fast-ra-p check-p target fn-lbl-map nhr-m ipra-m)
-  (let* ((air-fn0 (xa-air-l-r1w-fn air-fn00))
+;; after every dual-width AVX2 select is sent to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn: AArch64 has no 256-bit
+;; vectors) and the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
+(def xa-be-a64-ra-remat-nhr-ipra (air-fn00 fast-ra-p check-p target fn-lbl-map nhr-m ipra-m csp-on)
+  (let* ((air-fn0 (xa-be-a64-fmls-combine (xa-air-l-r1w-fn (xa-air-opt-lv-avx2-strip-fn air-fn00))))
          (air-fn (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
-         (mir0 (xa-be-a64-ipra-apply (xa-be-a64-build-mir-with-scan-nhr air-fn target fn-lbl-map nhr-m) air-fn ipra-m))
+         (mir0 (xa-be-a64-ipra-apply (xa-be-a64-build-mir-with-scan-nhr-csp air-fn target fn-lbl-map nhr-m csp-on) air-fn ipra-m))
          (ra0 (if fast-ra-p
                 (xa-air-ra-allocate-fast-opts (nth 0 mir0) target check-p)
                 (xa-air-ra-allocate-opts (nth 0 mir0) target check-p)))
          (fn1 (if fast-ra-p nil (xa-air-ra-remat-fn air-fn (nth 0 mir0) ra0 target))))
     (if (null fn1)
       (list air-fn mir0 ra0)
-      (let* ((mir1 (xa-be-a64-ipra-apply (xa-be-a64-build-mir-with-scan-nhr fn1 target fn-lbl-map nhr-m) fn1 ipra-m))
+      (let* ((mir1 (xa-be-a64-ipra-apply (xa-be-a64-build-mir-with-scan-nhr-csp fn1 target fn-lbl-map nhr-m csp-on) fn1 ipra-m))
              (ra1 (xa-air-ra-allocate-opts (nth 0 mir1) target check-p)))
         (if (xa-air-ra-remat-better-p ra0 ra1) (list fn1 mir1 ra1) (list air-fn mir0 ra0))))))
 
 ;; `xa-be-a64-ra-remat` lowering direct calls to members of the NHR callee map `nhr-m` as non-safepoint calls.
 (def xa-be-a64-ra-remat-nhr (air-fn0 fast-ra-p check-p target fn-lbl-map nhr-m)
-  (xa-be-a64-ra-remat-nhr-ipra air-fn0 fast-ra-p check-p target fn-lbl-map nhr-m nil))
+  (xa-be-a64-ra-remat-nhr-ipra air-fn0 fast-ra-p check-p target fn-lbl-map nhr-m nil t))
 
 ;; MIR build plus allocation `(air-fn mir-res ra-res)` with optional AArch64 IPRA narrowed leaf call clobbers.
 (def xa-be-a64-ra-remat-ipra (air-fn0 fast-ra-p check-p target fn-lbl-map ipra-m)
-  (xa-be-a64-ra-remat-nhr-ipra air-fn0 fast-ra-p check-p target fn-lbl-map nil ipra-m))
+  (xa-be-a64-ra-remat-nhr-ipra air-fn0 fast-ra-p check-p target fn-lbl-map nil ipra-m t))
 
 ;; MIR build plus allocation `(air-fn mir-res ra-res)`: small constants live across a safepoint are first cloned at
 ;; their uses (xa-air-ra-remat-presplit); if the allocator still spills one, the function is re-lowered once with the
@@ -2031,10 +2135,38 @@
 
 ;; `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` and optional module IPRA state `ipra`.
 (def xa-be-a64-compile-fn-with-tgt-sv-nhr-ipra (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr ipra)
-  (if (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn0) "a64-aead-hw")
-    (let ((fname (xa-air-fn-name air-l-fn0)))
-      (xa-air-ok (list (xa-a64-aead-leaf-ir fname (xa-be-a64-fn-lbl fname fn-lbl-map)) cmod (list 0 0 0 'fast))))
-    (xa-be-a64-compile-air-fn-sv-ipra air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr ipra)))
+  (let ((fattrs (xa-air-fn-attrs air-l-fn0)))
+    (cond
+      ((xa-air-v-has-attr-p fattrs "a64-aead-hw")
+       (let ((fname (xa-air-fn-name air-l-fn0)))
+         (xa-air-ok (list (xa-a64-aead-leaf-ir fname (xa-be-a64-fn-lbl fname fn-lbl-map)) cmod (list 0 0 0 'fast)))))
+      ((xa-air-v-has-attr-p fattrs "a64-media-hw")
+       (let ((fname (xa-air-fn-name air-l-fn0)))
+         (xa-air-ok (list (xa-a64-media-leaf-ir fname (xa-be-a64-fn-lbl fname fn-lbl-map)) cmod (list 0 0 0 'fast)))))
+      ((and (xa-air-v-has-attr-p fattrs "hw-sha1") (xa-air-v-has-attr-p fattrs "noguard")
+            (equal (xa-air-fn-name air-l-fn0) "rt_sha1_blocks_shani"))
+       (xa-air-ok (list (xa-a64-sha1-hw-ir (xa-be-a64-fn-lbl "rt_sha1_blocks_shani" fn-lbl-map)) cmod (list 0 0 0 'fast))))
+      (t (xa-be-a64-compile-air-fn-sv-ipra air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr ipra nil)))))
+
+;; Dump-evidence compile of one AIR-L function (checked, no IPRA): the payload of xa-be-a64-compile-fn-with-tgt-sv-nhr
+;; extended with the entry's ` (ev 1 ...)` text bound to the compiled AIR-L function (xa-be-a64-csp-bind-ev) and that
+;; function itself, which the dump prints as its AIR-L.
+(def xa-be-a64-compile-fn-ev (air-l-fn0 fn-lbl-map data-map cmod target sv-m nhr)
+  (let ((fattrs (xa-air-fn-attrs air-l-fn0)))
+    (cond
+      ((xa-air-v-has-attr-p fattrs "a64-aead-hw")
+       (let* ((fname (xa-air-fn-name air-l-fn0))
+              (ir (xa-a64-aead-leaf-ir fname (xa-be-a64-fn-lbl fname fn-lbl-map))))
+         (xa-air-ok (list ir cmod (list 0 0 0 'fast) (xa-be-a64-mir-dump-ev air-l-fn0 ir) air-l-fn0))))
+      ((xa-air-v-has-attr-p fattrs "a64-media-hw")
+       (let* ((fname (xa-air-fn-name air-l-fn0))
+              (ir (xa-a64-media-leaf-ir fname (xa-be-a64-fn-lbl fname fn-lbl-map))))
+         (xa-air-ok (list ir cmod (list 0 0 0 'fast) (xa-be-a64-mir-dump-ev air-l-fn0 ir) air-l-fn0))))
+      ((and (xa-air-v-has-attr-p fattrs "hw-sha1") (xa-air-v-has-attr-p fattrs "noguard")
+            (equal (xa-air-fn-name air-l-fn0) "rt_sha1_blocks_shani"))
+       (let ((ir (xa-a64-sha1-hw-ir (xa-be-a64-fn-lbl "rt_sha1_blocks_shani" fn-lbl-map))))
+         (xa-air-ok (list ir cmod (list 0 0 0 'fast) (xa-be-a64-mir-dump-ev air-l-fn0 ir) air-l-fn0))))
+      (t (xa-be-a64-compile-air-fn-sv-ipra air-l-fn0 fn-lbl-map data-map cmod nil t target sv-m nhr nil t)))))
 
 ;; `xa-be-a64-compile-fn-with-tgt-sv` with no-heap-regs facts `nhr` (nil, `'local`, or a module NHR map).
 (def xa-be-a64-compile-fn-with-tgt-sv-nhr (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr)
@@ -2045,11 +2177,12 @@
   (xa-be-a64-compile-fn-with-tgt-sv-nhr-ipra air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nil ipra))
 
 ;; Compile one AIR-L function body to peephole-optimized AArch64 IR with resolved NHR call facts `nhr` and optional IPRA state.
-(def- xa-be-a64-compile-air-fn-sv-ipra (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr ipra)
-  (let* ((ipra-m (if (null ipra) nil (vec-ref ipra 1)))
+(def- xa-be-a64-compile-air-fn-sv-ipra (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr ipra ev-p)
+  (let* ((air-l-fn0b (if fast-ra-p air-l-fn0 (xa-be-a64-hoist-loop-consts air-l-fn0)))
+         (ipra-m (if (null ipra) nil (vec-ref ipra 1)))
          (ipra-lbl-m (if (null ipra) nil (vec-ref ipra 2)))
-         (rm (xa-be-a64-ra-remat-nhr-ipra air-l-fn0 fast-ra-p check-p target fn-lbl-map
-               (xa-be-a64-nhr-resolve nhr air-l-fn0 cmod fast-ra-p) ipra-m))
+         (rm (xa-be-a64-ra-remat-nhr-ipra air-l-fn0b fast-ra-p check-p target fn-lbl-map
+               (xa-be-a64-nhr-resolve nhr air-l-fn0b cmod fast-ra-p) ipra-m (xa-be-a64-csp-mode-ok-p cmod fast-ra-p fn-lbl-map)))
          (air-l-fn (nth 0 rm))
          (mir-res (nth 1 rm))
          (mfn (nth 0 mir-res))
@@ -2083,41 +2216,49 @@
              (emit-ord0 (xa-be-a64-partition-cold-order-ex (xa-air-ra-res-order ra-res) blks bjoin-m nil nil))
              (emit-ord (car (xa-air-opt-loop-layout emit-ord0 blks bmap nil nil)))
              (fr0 (xa-be-a64-build-frame-with-scan air-l-fn mfn ra-res (nth 2 mir-res) fscan nil))
-             (em0 (xa-be-a64-emit-fn-body-ex air-l-fn ra-res loc-map vmap fr0 target clo-self-vids
-                    fn-lbl-map data-map blk-lbl-map bmap use-cnt-m bjoin-m emit-ord has-sw cmod1))
+             (em0r (xa-be-a64-emit-fn-body-ex air-l-fn ra-res loc-map vmap fr0 target clo-self-vids
+                     fn-lbl-map data-map blk-lbl-map bmap use-cnt-m bjoin-m emit-ord has-sw cmod1 ev-p))
+             (em0 (xa-be-a64-ev-strip-em ev-p em0r))
              (need-retry (and (xa-be-a64-fr-frameless-p fr0)
                               (xa-be-a64-ir-uses-neg-fp-p (car em0))))
              (fr (if need-retry
                    (xa-be-a64-build-frame-with-scan air-l-fn mfn ra-res (nth 2 mir-res) fscan t)
                    fr0))
-             (em (if need-retry
-                   (xa-be-a64-emit-fn-body-ex air-l-fn ra-res loc-map vmap fr target clo-self-vids
-                     fn-lbl-map data-map blk-lbl-map bmap use-cnt-m bjoin-m emit-ord has-sw cmod1)
-                   em0))
+             (emr (if need-retry
+                    (xa-be-a64-emit-fn-body-ex air-l-fn ra-res loc-map vmap fr target clo-self-vids
+                      fn-lbl-map data-map blk-lbl-map bmap use-cnt-m bjoin-m emit-ord has-sw cmod1 ev-p)
+                    em0r))
+             (em (if need-retry (xa-be-a64-ev-strip-em ev-p emr) em0))
              (safe-slot-min (cond
                               (has-fp 0)
                               ((fx< (xa-be-a64-fr-alloca-base fr) 0) (xa-be-a64-fr-tmp3 fr))
                               (t -1000000000)))
-             (ir-peep (xa-be-a64-peephole-core-sv (xa-be-a64-peep-pre (car em)) safe-slot-min has-sw call-use-m sv-m))
-             (ir-tco (xa-be-a64-peep-sibling-tco ir-peep fr has-fp sv-m))
-             (ir-rcs (xa-be-a64-remap-callee-saved ir-tco fr clo-self-vids has-fp call-use-m))
-             (ir-dss (xa-be-a64-dead-slot-stores ir-rcs fr safe-slot-min has-fp))
+             ;; ISR leaves skip optional peephole/remap/shrink-wrap/compact passes (all pseudo-ops lower before
+             ;; peepholes) so caller-saved prologue saves and epilogue reloads are never elided or reordered.
+             (isr-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "isr"))
+             (ir-pre (if isr-p (car em) (xa-be-a64-peep-pre (car em))))
+             (ir-peep (if isr-p ir-pre (xa-be-a64-peephole-core-sv ir-pre safe-slot-min has-sw call-use-m sv-m)))
+             (ir-tco (if isr-p ir-peep (xa-be-a64-peep-sibling-tco ir-peep fr has-fp sv-m)))
+             (ir-rcs (if isr-p ir-tco (xa-be-a64-remap-callee-saved ir-tco fr clo-self-vids has-fp call-use-m)))
+             (ir-dss (if isr-p ir-rcs (xa-be-a64-dead-slot-stores ir-rcs fr safe-slot-min has-fp)))
              (ir-trim (xa-be-a64-trim-frame ir-dss fr))
-             (ir-ccsw (xa-be-a64-cold-call-sw ir-trim fr clo-self-vids has-fp call-use-m (cdr em)))
-             (sw-res (xa-be-a64-shrink-wrap ir-ccsw fr noguard-p has-fp (cdr em)))
+             (ir-ccsw (if isr-p ir-trim (xa-be-a64-cold-call-sw ir-trim fr clo-self-vids has-fp call-use-m (cdr em))))
+             (sw-res (if isr-p (cons ir-ccsw (cdr em)) (xa-be-a64-shrink-wrap ir-ccsw fr noguard-p has-fp (cdr em))))
              (ir-scm (xa-be-a64-peep-sink-cold-mov (car sw-res)))
              (ir-thr (xa-be-a64-peep-thread-jmps-late ir-scm))
              (has-vol (xa-be-a64-fn-has-vol-p blks 0 nblks))
-             (ir-pair (xa-be-a64-peep-pair-ldst-ex (xa-be-a64-peep-post ir-thr) nil has-vol))
+             (ir-post (xa-be-a64-peep-post ir-thr))
+             (ir-pair (xa-be-a64-peep-pair-ldst-ex ir-post nil has-vol))
              (ir-relo (xa-be-a64-peep-final-reloads ir-pair safe-slot-min nil))
              (no-tc-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "no-tc"))
              (single-ret-p (and no-tc-p (fx<= (xa-list-len (xa-air-fn-rets air-l-fn)) 1)
                                 (xa-be-a64-no-mv-fwd-blks-p blks 0 nblks)))
-             (ir-pp (xa-be-a64-post-peep ir-relo call-use-m single-ret-p))
+             (ir-pp (if isr-p ir-relo (xa-be-a64-post-peep ir-relo call-use-m single-ret-p)))
              (new-cmod (cdr sw-res))
              (n-gc-slots (xa-be-a64-fr-n-tot fr))
              (tot-bytes (xa-be-a64-fr-tot-below fr))
-             (ir-list (xa-be-a64-compact-raw-frame ir-pp no-tc-p noguard-p (xa-be-a64-fr-counted-p fr) has-fp ipra-lbl-m))
+             (ir-list (if isr-p ir-pp
+                        (xa-be-a64-compact-raw-frame ir-pp no-tc-p noguard-p (xa-be-a64-fr-counted-p fr) has-fp ipra-lbl-m)))
              (min-guard (if (xa-be-a64-fr-frameless-p fr) 0 (fx+ tot-bytes 16)))
              (chk (if check-p
                     (xa-be-a64-check-ir-full ir-list (xa-be-a64-fr-counted-p fr) n-gc-slots noguard-p min-guard)
@@ -2126,9 +2267,12 @@
           (xa-air-err (cat "Post-emission A64 IR check failed in "
                         (cat fname (cat ": " (xa-be-a64-join-errs (cdr chk))))))
           (xa-air-ok
-            (list ir-list
-                  new-cmod
-                  (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res)))))))))
+            (xa-be-a64-ev-payload ev-p ir-list new-cmod (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res))
+              (vec air-l-fn mfn ra-res emit-ord fn-lbl-map (car emr) (car em) vmap loc-map blk-lbl-map
+                (xa-be-a64-own-chain ev-p (if ev-p (cdr (xa-be-a64-ev-split (car emr) -1 -1 nil nil nil nil)) nil)
+                  (list (car em) ir-pre ir-peep ir-tco ir-rcs ir-dss ir-trim ir-ccsw (car sw-res) ir-scm ir-thr ir-post
+                    ir-pair ir-relo ir-pp ir-list))
+                nil fr))))))))
 
 ;; Compile one AIR-L function to peephole-optimized AArch64 IR using a prebuilt RA target and optional `sv-m`.
 (def xa-be-a64-compile-fn-with-tgt-sv (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m)
@@ -2486,6 +2630,7 @@
            (equal bn "cat") (equal bn "sub") (equal bn "byte") (equal bn "char-code") (equal bn "char-code-at")
            (equal bn "substring") (equal bn "reverse") (equal bn "string-append") (equal bn "string-downcase")
            (equal bn "bytes-concat") (equal bn "bytes-skip-ws") (equal bn "bytes-scan-atom") (equal bn "bytes-find-byte")
+           (equal bn "bytes-find-html-special")
            (equal bn "str-range-to-sym") (equal bn "str-range-to-str") (equal bn "slice")
            (equal bn "vec-ref") (equal bn "vec-len") (equal bn "map") (equal bn "make-map")
            (equal bn "map-get") (equal bn "map-put") (equal bn "map-get-or") (equal bn "map-has")

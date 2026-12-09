@@ -1,0 +1,256 @@
+;;; audio_rt.opt_licm -- hygienic segment-level loop-invariant hoisting and small constant-trip unrolling
+;;; for audio_rt backends (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 5.4, 7.2, and 7.3). Pure (--caps none --strict-types).
+;;; Inside a scheduler segment `[seg_start, seg_start + seg_len)`, no events execute and no step may write
+;;; `KParam`, `KConst`, or `KBank` regions (`audio_rt.check`). Therefore any top-level `SLet` (including after
+;;; hygienically unrolling flat constant-trip `SFor` loops within a recursive statement budget) whose expression
+;;; depends only on constants, `KParam`/`KConst`/`KBank` constant-index loads, and earlier hoisted locals --
+;;; and is never mutated by `SSet` -- is bit-for-bit identical across all frames of the segment and can be
+;;; evaluated once before the inner frame loop.
+;;; Hygiene: collects every binder/variable name in the step, picks a fresh `"%l_"` prefix disjoint from all
+;;; source names, allocates unique monotonic integer suffixes across all unrolled iterations and `SIf` arms,
+;;; applies the lexical rename map to BOTH `XVar` AND `IVar` (inside `IExpr`), and evicts shadowed names from
+;;; the invariant set.
+(module audio_rt.opt_licm
+  (export
+    step-split-licm
+    step-split-licm-budget)
+
+  (import audio_rt.ir :as ir)
+  (import audio_rt.eval :as ev)
+
+  ;; True when `ss` has no nested loops (`SFor`/`SLoopExit`), eligible for small constant-trip unrolling.
+  (def- flat-ok ((ss (list ir/Stmt))) -> bool
+    (if (null ss) t
+      (and (match (car ss)
+             ((ir/SFor _ _ _) nil)
+             ((ir/SLoopExit _ _ _ _) nil)
+             ((ir/SIf _ th el) (and (flat-ok th) (flat-ok el)))
+             (_ t))
+           (flat-ok (cdr ss)))))
+
+  ;; Recursive statement count of `ss` (including nested `SIf` arms) so unrolling respects an aggregate budget.
+  (def- stmt-count ((ss (list ir/Stmt)) (acc i64)) -> i64
+    (if (null ss) acc
+      (let ((n (match (car ss)
+                 ((ir/SIf _ th el) (fx+ 1 (fx+ (stmt-count th 0) (stmt-count el 0))))
+                 ((ir/SFor _ _ body) (fx+ 1 (stmt-count body 0)))
+                 ((ir/SLoopExit _ _ _ body) (fx+ 1 (stmt-count body 0)))
+                 (_ 1))))
+        (stmt-count (cdr ss) (fx+ acc n)))))
+
+  ;; Wrap an exact integer to signed 32-bit `i64` (matching `audio_rt.eval` i32 index wraparound).
+  (def- wrap-i32 ((v int)) -> i64
+    (let ((w (ev/wrap32 v))) (if (fixnump w) w 0)))
+
+  ;; Substitute loop counter `vn -> k` and apply lexical rename map `ren` to every `IVar` inside `ix`.
+  (def- ren-ix ((ix ir/IExpr) (vn str) (k i64) (ren (map str str))) -> ir/IExpr
+    (match ix
+      ((ir/IVar nm)
+       (cond
+         ((equal nm vn) (ir/IConst k))
+         (t (if-some (r (map-get ren nm)) (ir/IVar r) ix))))
+      ((ir/IAdd a b)
+       (let ((a1 (ren-ix a vn k ren)) (b1 (ren-ix b vn k ren)))
+         (match a1
+           ((ir/IConst ca) (match b1 ((ir/IConst cb) (ir/IConst (wrap-i32 (+ ca cb)))) (_ (ir/IAdd a1 b1))))
+           (_ (ir/IAdd a1 b1)))))
+      ((ir/IMulc c a)
+       (let ((a1 (ren-ix a vn k ren)))
+         (match a1 ((ir/IConst ca) (ir/IConst (wrap-i32 (* c ca)))) (_ (ir/IMulc c a1)))))
+      ((ir/IMask m a) (ir/IMask m (ren-ix a vn k ren)))
+      ((ir/IClamp lo hi a) (ir/IClamp lo hi (ren-ix a vn k ren)))
+      (_ ix)))
+
+  ;; Apply lexical rename map `ren` and substitute loop counter `vn -> k` throughout expression `e`.
+  (def- ren-expr ((e ir/Expr) (vn str) (k i64) (ren (map str str))) -> ir/Expr
+    (match e
+      ((ir/XVar nm)
+       (cond
+         ((equal nm vn) (ir/XInt (ir/TI32) k))
+         (t (if-some (r (map-get ren nm)) (ir/XVar r) e))))
+      ((ir/XLoad ty rn idx) (ir/XLoad ty rn (ren-ix idx vn k ren)))
+      ((ir/XIdx idx) (ir/XIdx (ren-ix idx vn k ren)))
+      ((ir/XFBin op ty a b) (ir/XFBin op ty (ren-expr a vn k ren) (ren-expr b vn k ren)))
+      ((ir/XFUn op ty a) (ir/XFUn op ty (ren-expr a vn k ren)))
+      ((ir/XFma ty a b c) (ir/XFma ty (ren-expr a vn k ren) (ren-expr b vn k ren) (ren-expr c vn k ren)))
+      ((ir/XFCmp op ty a b) (ir/XFCmp op ty (ren-expr a vn k ren) (ren-expr b vn k ren)))
+      ((ir/XIBin op ty a b) (ir/XIBin op ty (ren-expr a vn k ren) (ren-expr b vn k ren)))
+      ((ir/XIUn op ty a) (ir/XIUn op ty (ren-expr a vn k ren)))
+      ((ir/XICmp op ty a b) (ir/XICmp op ty (ren-expr a vn k ren) (ren-expr b vn k ren)))
+      ((ir/XSelect ty m a b) (ir/XSelect ty (ren-expr m vn k ren) (ren-expr a vn k ren) (ren-expr b vn k ren)))
+      ((ir/XGuard ty a r) (ir/XGuard ty (ren-expr a vn k ren) (ren-expr r vn k ren)))
+      ((ir/XCvt op fr to a) (ir/XCvt op fr to (ren-expr a vn k ren)))
+      ((ir/XSplat ty a) (ir/XSplat ty (ren-expr a vn k ren)))
+      ((ir/XExtract ty l a) (ir/XExtract ty l (ren-expr a vn k ren)))
+      ((ir/XInsert ty l a v) (ir/XInsert ty l (ren-expr a vn k ren) (ren-expr v vn k ren)))
+      ((ir/XHadd ty a) (ir/XHadd ty (ren-expr a vn k ren)))
+      ((ir/XDelayRead ln d) (ir/XDelayRead ln (ren-expr d vn k ren)))
+      ((ir/XBlockIn pt j) (ir/XBlockIn pt (ren-ix j vn k ren)))
+      (_ e)))
+
+  ;; Alpha-rename `SLet`s inside `ss` using globally unique monotonic id `nid` and prefix `bpfx` (`"%l_"`).
+  ;; Returns `(pair renamed-stmts (pair next-nid updated-ren))`.
+  (def- ren-stmts ((ss (list ir/Stmt)) (vn str) (k i64) (bpfx str) (nid i64)
+                   (ren (map str str)) (acc (list ir/Stmt))) -> (pair (list ir/Stmt) (pair i64 (map str str)))
+    (if (null ss)
+      (cons (reverse acc) (cons nid ren))
+      (match (car ss)
+        ((ir/SLet nm ty e)
+         (let* ((e1 (ren-expr e vn k ren))
+                (nnm (cat bpfx (str nid)))
+                (ren1 (map-put ren nm nnm)))
+           (ren-stmts (cdr ss) vn k bpfx (fx+ nid 1) ren1 (cons (ir/SLet nnm ty e1) acc))))
+        ((ir/SSet nm e)
+         (let ((nnm (or (map-get ren nm) nm)))
+           (ren-stmts (cdr ss) vn k bpfx nid ren (cons (ir/SSet nnm (ren-expr e vn k ren)) acc))))
+        ((ir/SStore ty rn idx v)
+         (ren-stmts (cdr ss) vn k bpfx nid ren
+                    (cons (ir/SStore ty rn (ren-ix idx vn k ren) (ren-expr v vn k ren)) acc)))
+        ((ir/SIf c th el)
+         (let* ((c1 (ren-expr c vn k ren))
+                (rt (ren-stmts th vn k bpfx nid ren nil))
+                (re (ren-stmts el vn k bpfx (car (cdr rt)) ren nil)))
+           (ren-stmts (cdr ss) vn k bpfx (car (cdr re)) ren
+                      (cons (ir/SIf c1 (car rt) (car re)) acc))))
+        ((ir/SOut pt e)
+         (ren-stmts (cdr ss) vn k bpfx nid ren (cons (ir/SOut pt (ren-expr e vn k ren)) acc)))
+        ((ir/SDelayWrite ln v)
+         (ren-stmts (cdr ss) vn k bpfx nid ren (cons (ir/SDelayWrite ln (ren-expr v vn k ren)) acc)))
+        (other (ren-stmts (cdr ss) vn k bpfx nid ren (cons other acc))))))
+
+  ;; Expand iterations `k .. n - 1` of an eligible `SFor` threading monotonic `nid`.
+  ;; Returns `(pair expanded-stmts next-nid)`.
+  (def- unroll-iters ((vn str) (k i64) (n i64) (body (list ir/Stmt)) (bpfx str) (nid i64) (acc (list ir/Stmt)))
+      -> (pair (list ir/Stmt) i64)
+    (if (fx>= k n)
+      (cons acc nid)
+      (let* ((pr (ren-stmts body vn k bpfx nid (map) nil))
+             (nid1 (car (cdr pr))))
+        (unroll-iters vn (fx+ k 1) n body bpfx nid1 (append acc (car pr))))))
+
+  ;; Unroll top-level small constant-trip `SFor` loops (`1 <= n <= 8`, flat, recursive `n * stmt-count <= 192`,
+  ;; aggregate expansion budget `rem-budget >= 0`) so LICM sees static loads without risking local explosion.
+  ;; Returns `(pair expanded-stmts remaining-budget)`.
+  (def- unroll-top ((ss (list ir/Stmt)) (bpfx str) (nid i64) (rem-budget i64) (acc (list ir/Stmt)))
+      -> (pair (list ir/Stmt) i64)
+    (if (null ss) (cons acc rem-budget)
+      (match (car ss)
+        ((ir/SFor vn n body)
+         (let* ((bc (stmt-count body 0))
+                (exp-c (fx* n bc)))
+           (if (and (fx>= n 1) (fx<= n 8) (fx<= bc 24) (fx<= exp-c 192) (fx<= exp-c rem-budget) (flat-ok body))
+             (let ((ur (unroll-iters vn 0 n body bpfx nid nil)))
+               (unroll-top (cdr ss) bpfx (cdr ur) (fx- rem-budget exp-c) (append acc (car ur))))
+             (unroll-top (cdr ss) bpfx nid rem-budget (append acc (list (car ss)))))))
+        (other (unroll-top (cdr ss) bpfx nid rem-budget (append acc (list other)))))))
+
+  ;; Collect all variable names mutated by `SSet` anywhere in `ss`.
+  (def- mutated-vars ((ss (list ir/Stmt)) (acc (list str))) -> (list str)
+    (if (null ss) acc
+      (mutated-vars (cdr ss)
+        (match (car ss)
+          ((ir/SSet nm _) (if (null (member nm acc)) (cons nm acc) acc))
+          ((ir/SIf _ th el) (mutated-vars el (mutated-vars th acc)))
+          ((ir/SFor _ _ body) (mutated-vars body acc))
+          ((ir/SLoopExit _ _ _ body) (mutated-vars body acc))
+          (_ acc)))))
+
+  ;; True when any binder name in `ss` starts with prefix `pfx`.
+  (def- starts-p ((s str) (pfx str)) -> bool
+    (and (fx>= (len s) (len pfx)) (equal (sub s 0 (len pfx)) pfx)))
+
+  ;; True when any `SLet`/`SFor`/`SLoopExit` binder in `ss` starts with `pfx`.
+  (def- any-binder-starts ((ss (list ir/Stmt)) (pfx str)) -> bool
+    (if (null ss) nil
+      (let ((hit (match (car ss)
+                   ((ir/SLet nm _ _) (starts-p nm pfx))
+                   ((ir/SIf _ th el) (or (any-binder-starts th pfx) (any-binder-starts el pfx)))
+                   ((ir/SFor vn _ body) (or (starts-p vn pfx) (any-binder-starts body pfx)))
+                   ((ir/SLoopExit vn _ _ body) (or (starts-p vn pfx) (any-binder-starts body pfx)))
+                   (_ nil))))
+        (or hit (any-binder-starts (cdr ss) pfx)))))
+
+  ;; Choose a guaranteed-fresh binder prefix disjoint from every binder in `ss`.
+  (def- fresh-prefix ((ss (list ir/Stmt)) (cand str)) -> str
+    (if (any-binder-starts ss cand) (fresh-prefix ss (cat cand "_")) cand))
+
+  ;; Remove `nm` from string list `xs`.
+  (def- remove-str ((xs (list str)) (nm str) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (remove-str (cdr xs) nm (if (equal (car xs) nm) acc (cons (car xs) acc)))))
+
+  ;; True when index expression `ix` is a compile-time constant (no variables).
+  (def- iexpr-const-p ((ix ir/IExpr)) -> bool
+    (match ix
+      ((ir/IConst _) t)
+      ((ir/IAdd a b) (and (iexpr-const-p a) (iexpr-const-p b)))
+      ((ir/IMulc _ a) (iexpr-const-p a))
+      ((ir/IMask _ a) (iexpr-const-p a))
+      ((ir/IClamp _ _ a) (iexpr-const-p a))
+      (_ nil)))
+
+  ;; True when region `rn` is segment-invariant (`KParam`, `KConst`, or `KBank`).
+  (def- inv-region-p ((k ir/Kernel) (rn str)) -> bool
+    (if-some (r (ir/kernel-find-region k rn))
+      (let ((kd (ir/region-kind r)))
+        (or (equal kd (ir/KParam)) (equal kd (ir/KConst)) (equal kd (ir/KBank))))
+      nil))
+
+  ;; True when expression `e` is strictly invariant across all frames of a segment given hoisted `inv-vars`.
+  (def- expr-inv-p ((k ir/Kernel) (inv-vars (list str)) (e ir/Expr)) -> bool
+    (match e
+      ((ir/XF32 _) t)
+      ((ir/XF64 _) t)
+      ((ir/XInt _ _) t)
+      ((ir/XVar nm) (not (null (member nm inv-vars))))
+      ((ir/XLoad _ rn idx) (and (inv-region-p k rn) (iexpr-const-p idx)))
+      ((ir/XIdx idx) (iexpr-const-p idx))
+      ((ir/XFBin _ _ a b) (and (expr-inv-p k inv-vars a) (expr-inv-p k inv-vars b)))
+      ((ir/XFUn _ _ a) (expr-inv-p k inv-vars a))
+      ((ir/XFma _ a b c)
+        (and (expr-inv-p k inv-vars a)
+          (expr-inv-p k inv-vars b)
+          (expr-inv-p k inv-vars c)))
+      ((ir/XFCmp _ _ a b) (and (expr-inv-p k inv-vars a) (expr-inv-p k inv-vars b)))
+      ((ir/XIBin _ _ a b) (and (expr-inv-p k inv-vars a) (expr-inv-p k inv-vars b)))
+      ((ir/XIUn _ _ a) (expr-inv-p k inv-vars a))
+      ((ir/XICmp _ _ a b) (and (expr-inv-p k inv-vars a) (expr-inv-p k inv-vars b)))
+      ((ir/XSelect _ m a b)
+        (and (expr-inv-p k inv-vars m)
+          (expr-inv-p k inv-vars a)
+          (expr-inv-p k inv-vars b)))
+      ((ir/XGuard _ a r) (and (expr-inv-p k inv-vars a) (expr-inv-p k inv-vars r)))
+      ((ir/XCvt _ _ _ a) (expr-inv-p k inv-vars a))
+      ((ir/XSplat _ a) (expr-inv-p k inv-vars a))
+      ((ir/XExtract _ _ a) (expr-inv-p k inv-vars a))
+      ((ir/XInsert _ _ a v) (and (expr-inv-p k inv-vars a) (expr-inv-p k inv-vars v)))
+      ((ir/XHadd _ a) (expr-inv-p k inv-vars a))
+      (_ nil)))
+
+  ;; Partition top-level statements into `(hoisted-SLets . remaining-per-frame-stmts)`.
+  ;; Evicts shadowed names from `inv` if any non-hoisted `SLet` rebinds them.
+  (def- partition-licm ((k ir/Kernel) (ss (list ir/Stmt)) (mut (list str)) (inv (list str)) (seen (list str))
+                       (hoist (list ir/Stmt)) (body (list ir/Stmt))) -> (pair (list ir/Stmt) (list ir/Stmt))
+    (if (null ss)
+      (cons (reverse hoist) (reverse body))
+      (match (car ss)
+        ((ir/SLet nm ty e)
+         (if (and (null (member nm mut)) (null (member nm seen)) (expr-inv-p k inv e))
+           (partition-licm k (cdr ss) mut (cons nm inv) (cons nm seen) (cons (car ss) hoist) body)
+           (partition-licm k (cdr ss) mut (remove-str inv nm nil) (cons nm seen) hoist (cons (car ss) body))))
+        (other (partition-licm k (cdr ss) mut inv seen hoist (cons other body))))))
+
+  ;; Hygienically unroll eligible small loops within function-wide remaining statement budget `rem-budget`
+  ;; and partition frame step `st` into `(pair (pair hoisted-stmts per-frame-stmts) next-rem-budget)`.
+  (def step-split-licm-budget ((k ir/Kernel) (st ir/Step) (rem-budget i64))
+      -> (pair (pair (list ir/Stmt) (list ir/Stmt)) i64)
+    (let* ((raw (ir/step-body st))
+           (bpfx (fresh-prefix raw "%l_"))
+           (ur (unroll-top raw bpfx 0 rem-budget nil))
+           (u (car ur))
+           (mut (mutated-vars u nil)))
+      (cons (partition-licm k u mut nil nil nil nil) (cdr ur))))
+
+  ;; Hygienically unroll eligible small loops and partition frame step `st` into `(hoisted-stmts . per-frame-stmts)`.
+  (def step-split-licm ((k ir/Kernel) (st ir/Step)) -> (pair (list ir/Stmt) (list ir/Stmt))
+    (car (step-split-licm-budget k st 512))))

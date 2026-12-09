@@ -261,12 +261,12 @@ pub fn xa_gtrec_field_del(fields: Val, k: Val, acc: Val) -> Val {
 }
 
 /// Row term of a raw row variable name: its binding in `tmap` (an instantiated variable at a call site, a skolem in
-/// its own body), else a rigid `("tp" r)` when it is a declared type parameter, else nil (anonymous).
+/// its own body, `xa-gtyp-lr-get`), else a rigid `("tp" r)` when it is a declared type parameter, else nil (anonymous).
 pub fn xa_gtrec_raw_row(rv: Val, tmap: Val, st0: Val) -> Val {
     if rv.is_none() {
         None
     } else {
-        let hit = xa_avl_get(rv, tmap);
+        let hit = xa_gtyp_lr_get(rv, tmap);
         if (!hit.is_none()) {
             tail(hit)
         } else if al_truthy(&(xa_sb_has_p(rv, xa_sb_get_val(" ?all_tparams", st0)))) {

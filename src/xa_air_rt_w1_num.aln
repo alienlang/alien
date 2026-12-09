@@ -1826,11 +1826,315 @@
       (call-void "rt_fatal_str" (data "rt_d_msg_bits_f64"))
       (ret (nil)))))
 
+;; Build the integer accumulator helpers for a single round-to-nearest-even FMA.
+(def- xa-air-rt-w1n-fmx-acc-routines ()
+  '(
+    ;; Read an unshifted limb of a 128-bit unsigned significand, zero outside its extent.
+    (routine "rt_fmx_src_word" ((lo i64) (hi i64) (i i64)) -> (i64)
+      (attrs noguard)
+      (ret (if (== i 0) lo (if (== i 1) hi 0))))
+
+    ;; Place a 128-bit significand at any signed bit offset in a 192-bit accumulator and jam discarded bits.
+    (routine "rt_fmx_align" ((dst ptr) (lo i64) (hi i64) (shift i64)) -> ()
+      (attrs noguard)
+      (let* ((words i64 (sar shift 6))
+             (bits i64 (and shift 63))
+             (i i64 0))
+        (while (< i 3)
+          (let* ((k i64 (- i words))
+                 (here i64 (shl (call "rt_fmx_src_word" lo hi k) bits))
+                 (prev i64 (if (== bits 0) 0
+                             (shr (call "rt_fmx_src_word" lo hi (- k 1)) (- 64 bits)))))
+            (store i64 dst (shl i 3) (or here prev))
+            (set! i (+ i 1)))))
+      (if (< shift 0)
+        (let* ((d i64 (- 0 shift))
+               (lost i64 (if (>= d 128) (or lo hi)
+                           (if (> d 64) (or lo (shl hi (- 128 d)))
+                             (if (== d 64) lo (shl lo (- 64 d)))))))
+          (if (!= lost 0) (store i64 dst 0 (or (load i64 dst 0) 1)))))
+      (ret))
+
+    ;; Add magnitudes, or subtract y from the already ordered x, using unsigned carry and borrow.
+    (routine "rt_fmx_combine" ((x ptr) (y ptr) (sub i64)) -> ()
+      (attrs noguard)
+      (let ((i i64 0) (carry i64 0))
+        (while (< i 24)
+          (let* ((a i64 (load i64 x i))
+                 (b i64 (load i64 y i))
+                 (mid i64 (if (== sub 0) (+ a b) (- a b)))
+                 (out i64 (if (== sub 0) (+ mid carry) (- mid carry)))
+                 (wrap i64 (if (== sub 0)
+                             (select (or (u< mid a) (u< out mid)) 1 0)
+                             (select (or (u< a b) (u< mid carry)) 1 0))))
+            (store i64 x i out)
+            (set! carry wrap)
+            (set! i (+ i 8)))))
+      (ret))
+
+    ;; Round a nonzero accumulator with its binary point 190 bits below top-exp.
+    (routine "rt_fmx_round" ((x ptr) (top_exp i64) (frac i64) (bias i64) (sign i64)) -> (i64)
+      (attrs noguard)
+      (let* ((lo i64 (load i64 x 0))
+             (mid i64 (load i64 x 8))
+             (hi i64 (load i64 x 16))
+             (lead i64 (if (!= hi 0) (- 191 (clz hi))
+                         (if (!= mid 0) (- 127 (clz mid)) (- 63 (clz lo)))))
+             (exp i64 (+ top_exp (- lead 190)))
+             (emin i64 (- 1 bias))
+             (e i64 (if (< exp emin) emin exp))
+             (shift i64 (- (+ 190 (- e top_exp)) frac))
+             (hidden i64 (shl 1 frac)))
+        (if (> exp bias) (ret (or sign (shl (+ (* bias 2) 1) frac))))
+        (if (> shift 192) (ret sign))
+        ;; Use guard's word rather than quotient's word, so exact limb boundaries need no shift by 64.
+        (let* ((gidx i64 (- shift 1))
+               (word i64 (sar gidx 6))
+               (k i64 (and gidx 63))
+               (cur i64 (load i64 x (shl word 3)))
+               (above i64 (if (< word 2) (load i64 x (shl (+ word 1) 3)) 0))
+               (q i64 (if (== k 63) above (or (shr cur (+ k 1)) (shl above (- 63 k)))))
+               (guard i64 (and (shr cur k) 1))
+               (sticky i64 (or (and cur (- (shl 1 k) 1))
+                             (if (== word 2) (or lo mid) (if (== word 1) lo 0))))
+               (r i64 (+ q (and guard (select (or (!= sticky 0) (!= (and q 1) 0)) 1 0)))))
+          (if (u>= r (shl hidden 1)) (progn (set! r (shr r 1)) (set! e (+ e 1))))
+          (if (> e bias) (ret (or sign (shl (+ (* bias 2) 1) frac))))
+          (ret (or sign (if (u< r hidden) r
+                          (or (shl (+ e bias) frac) (and r (- hidden 1)))))))))))
+
+;; Build the binary32/binary64 core, handling special values before changing a product sign.
+(def- xa-air-rt-w1n-fmx-core-routines ()
+  '(
+    ;; Match x86-64 FMA231's tested a/b/c priority; Arm uses signaling-first with addend priority.
+    (routine "rt_fmx_nan" ((a i64) (b i64) (c i64) (inf i64) (quiet i64) (mode i64)) -> (i64)
+      (attrs noguard)
+      (if (== mode 2) (ret (or inf quiet)))
+      (let* ((sign i64 (+ inf (shl quiet 1)))
+             (abs i64 (- sign 1))
+             (aa i64 (and a abs))
+             (bb i64 (and b abs))
+             (cc i64 (and c abs)))
+        (if (== mode 0)
+          (progn
+            (if (u> aa inf) (ret (or a quiet)))
+            (if (u> bb inf) (ret (or b quiet)))
+            (if (u> cc inf) (ret (or c quiet)))
+            (ret (or sign (or inf quiet)))))
+        (if (and (u> cc inf) (== (and c quiet) 0)) (ret (or c quiet)))
+        (if (and (u> aa inf) (== (and a quiet) 0)) (ret (or a quiet)))
+        (if (and (u> bb inf) (== (and b quiet) 0)) (ret (or b quiet)))
+        (if (or (and (== aa inf) (== bb 0)) (and (== aa 0) (== bb inf))) (ret (or inf quiet)))
+        (if (u> cc inf) (ret c))
+        (if (u> aa inf) (ret a))
+        (if (u> bb inf) (ret b))
+        (ret (or inf quiet))))
+
+    ;; Compute a*b+c (or c-a*b) from input bits with one final rounding.
+    (routine "rt_fmx_soft_core" ((a i64) (b i64) (c i64) (frac i64) (neg i64) (mode i64)) -> (i64)
+      (attrs noguard)
+      (let* ((bias i64 (if (== frac 52) 1023 127))
+             (expmask i64 (+ (* bias 2) 1))
+             (one i64 (shl 1 frac))
+             (fm i64 (- one 1))
+             (inf i64 (shl expmask frac))
+             (signbit i64 (+ inf one))
+             (aa i64 (and a (- signbit 1)))
+             (bb i64 (and b (- signbit 1)))
+             (cc i64 (and c (- signbit 1)))
+             (ps i64 (xor (and (xor a b) signbit) (if (== neg 0) 0 signbit)))
+             (cs i64 (and c signbit)))
+        (if (or (u> aa inf) (u> bb inf) (u> cc inf))
+          (tailcall "rt_fmx_nan" (if (and (== mode 1) (!= neg 0)) (xor a signbit) a) b c inf (shr one 1) mode))
+        (if (or (== aa inf) (== bb inf))
+          (progn
+            (if (or (== aa 0) (== bb 0) (and (== cc inf) (!= ps cs)))
+              (tailcall "rt_fmx_nan" a b c inf (shr one 1) mode))
+            (ret (or ps inf))))
+        (if (== cc inf) (ret c))
+        (if (or (== aa 0) (== bb 0))
+          (ret (if (== cc 0) (and ps cs) c)))
+        (let* ((ae i64 (shr aa frac)) (be i64 (shr bb frac)) (ce i64 (shr cc frac))
+               (as i64 (if (== ae 0) aa (or one (and aa fm))))
+               (bs i64 (if (== be 0) bb (or one (and bb fm))))
+               (cm i64 (if (== ce 0) cc (or one (and cc fm))))
+               (plo i64 (* as bs))
+               (phi i64 (if (== frac 52) (umulh as bs) 0))
+               (pbit i64 (if (== phi 0) (- 63 (clz plo)) (- 127 (clz phi))))
+               (cbit i64 (if (== cm 0) 0 (- 63 (clz cm))))
+               (pe i64 (- (+ (if (== ae 0) 1 ae) (if (== be 0) 1 be)) (* 2 (+ bias frac))))
+               (qe i64 (- (if (== ce 0) 1 ce) (+ bias frac)))
+               (pt i64 (+ pe pbit))
+               (ct i64 (+ qe cbit))
+               (top_exp i64 (if (or (== cm 0) (>= pt ct)) pt ct))
+               (x ptr (alloca 24)) (y ptr (alloca 24)))
+          (call-void "rt_fmx_align" x plo phi (+ 190 (- pe top_exp)))
+          (call-void "rt_fmx_align" y cm 0 (+ 190 (- qe top_exp)))
+          (let* ((xh i64 (load i64 x 16)) (yh i64 (load i64 y 16))
+                 (xm i64 (load i64 x 8)) (ym i64 (load i64 y 8))
+                 (xl i64 (load i64 x 0)) (yl i64 (load i64 y 0))
+                 (other i64 (select (!= ps cs) 1 0)))
+            (if (and (!= other 0) (== xh yh) (== xm ym) (== xl yl)) (ret 0))
+            (if (and (!= other 0)
+                     (or (u< xh yh) (and (== xh yh) (or (u< xm ym) (and (== xm ym) (u< xl yl))))))
+              (progn
+                (call-void "rt_fmx_combine" y x 1)
+                (ret (call "rt_fmx_round" y top_exp frac bias cs))))
+            (call-void "rt_fmx_combine" x y other)
+            (ret (call "rt_fmx_round" x top_exp frac bias ps))))))))
+
+;; Build an ABI adapter that only bitcasts FP operands before entering the integer core.
+(def- xa-air-rt-w1n-fmx-scalar (name ty frac neg from-bits to-bits)
+  (let* ((a (list to-bits 'a)) (b (list to-bits 'b)) (c (list to-bits 'c))
+         (aa (if (eq ty 'f32) (list 'zext 'i64 a) a))
+         (bb (if (eq ty 'f32) (list 'zext 'i64 b) b))
+         (cc (if (eq ty 'f32) (list 'zext 'i64 c) c)))
+    (list 'routine name (list (list 'a ty) (list 'b ty) (list 'c ty)) '-> (list ty) '(attrs noguard)
+      (list 'impl
+        (list 'x86-64 (xa-air-rt-w1n-fmx-ret ty from-bits aa bb cc frac neg 0))
+        (list 'wasm32 (xa-air-rt-w1n-fmx-ret ty from-bits aa bb cc frac neg 2))
+        (list 'portable (xa-air-rt-w1n-fmx-ret ty from-bits aa bb cc frac neg 1))))))
+
+;; Build the bitcast and call for the target-specific NaN policy of an ABI adapter.
+(def- xa-air-rt-w1n-fmx-ret (ty from-bits a b c frac neg mode)
+  (let ((bits (list 'call "rt_fmx_soft_core" a b c frac neg mode)))
+    (list 'ret (list from-bits (if (eq ty 'f32) (list 'trunc 'i32 bits) bits)))))
+
+;; Build vector fallback adapters over three 16-byte input chunks, replacing the first chunk in place and returning
+;; `buf`, which the x86-64 caller reloads the result through (it keeps no frame address live across the call).
+(def- xa-air-rt-w1n-fmx-vector (name helper ty lanes width)
+  (list 'routine name '((buf i64)) '-> '(i64) '(attrs noguard)
+    (list 'let '((i i64 0))
+      (list 'while (list '< 'i lanes)
+        (list 'let (list (list 'off 'i64 (list '* 'i width)))
+          (list 'store ty '(i64->ptr buf) 'off
+            (list 'call helper (list 'load ty '(i64->ptr buf) 'off)
+              (list 'load ty '(i64->ptr buf) '(+ off 16)) (list 'load ty '(i64->ptr buf) '(+ off 32))))
+          '(set! i (+ i 1)))))
+    '(ret buf)))
+
+;; Collect the scalar and vector ABI adapters and the shared integer FMA routines.
+(def- xa-air-rt-w1n-fmx-routines ()
+  (xa-append-fast (xa-air-rt-w1n-fmx-acc-routines)
+    (xa-append-fast (xa-air-rt-w1n-fmx-core-routines)
+      (list (xa-air-rt-w1n-fmx-scalar "rt_fma_soft_f64" 'f64 52 0 'bits->f64 'f64->bits)
+            (xa-air-rt-w1n-fmx-scalar "rt_fma_soft_f32" 'f32 23 0 'bits->f32 'f32->bits)
+            (xa-air-rt-w1n-fmx-scalar "rt_fmsub_soft_f64" 'f64 52 1 'bits->f64 'f64->bits)
+            (xa-air-rt-w1n-fmx-scalar "rt_fmsub_soft_f32" 'f32 23 1 'bits->f32 'f32->bits)
+            (xa-air-rt-w1n-fmx-vector "rt_fma_soft_v2f64" "rt_fma_soft_f64" 'f64 2 8)
+            (xa-air-rt-w1n-fmx-vector "rt_fma_soft_v4f32" "rt_fma_soft_f32" 'f32 4 4)))))
+
+;; Build scalar bit conversions and in-place vector adapters without FP arithmetic or heap allocation.
+(def- xa-air-rt-w1n-f16-routines ()
+  '(
+    ;; Normalize subnormals and preserve signed NaN payloads when widening binary16.
+    (routine "rt_f16_widen_bits" ((bits i64)) -> (i64)
+      (attrs noguard)
+      (let* ((sign i64 (shl (and bits 32768) 16))
+             (exp i64 (and (shr bits 10) 31))
+             (frac i64 (and bits 1023)))
+        (if (== exp 0)
+          (progn
+            (if (== frac 0) (ret sign))
+            (let ((shift i64 (- (clz frac) 53)))
+              (ret (or sign (or (shl (- 113 shift) 23) (shl (and (shl frac shift) 1023) 13)))))))
+        (if (== exp 31)
+          (ret (or sign (or 2139095040 (if (== frac 0) 0 (or (shl frac 13) 4194304))))))
+        (ret (or sign (or (shl (+ exp 112) 23) (shl frac 13))))))
+
+    ;; Round binary32 to binary16, retaining signed zero and canonicalizing every NaN.
+    (routine "rt_f16_narrow_bits" ((bits i64)) -> (i64)
+      (attrs noguard)
+      (let* ((sign i64 (and (shr bits 16) 32768))
+             (exp i64 (and (shr bits 23) 255))
+             (frac i64 (and bits 8388607)))
+        (if (and (== exp 255) (!= frac 0)) (ret 32256))
+        (if (>= exp 143) (ret (or sign 31744)))
+        (if (< exp 102) (ret sign))
+        (let* ((he i64 (- exp 112))
+               (shift i64 (if (> he 0) 13 (- 14 he)))
+               (sig i64 (or frac 8388608))
+               (q i64 (shr sig shift))
+               (half i64 (shl 1 (- shift 1)))
+               (rem i64 (and sig (- (shl half 1) 1)))
+               (inc i64 (select (or (> rem half) (and (== rem half) (!= (and q 1) 0))) 1 0))
+               (base i64 (if (> he 0) (shl (- he 1) 10) 0)))
+          (ret (or sign (+ base (+ q inc)))))))
+
+    ;; Reinterpret the exact widened pattern as f32 at the ABI boundary.
+    (routine "rt_f16_to_f32" ((bits i64)) -> (f32)
+      (attrs noguard)
+      (ret (bits->f32 (trunc i32 (call "rt_f16_widen_bits" bits)))))
+
+    ;; Reinterpret the input as bits before applying the format-independent integer rounding rule.
+    (routine "rt_f32_to_f16" ((x f32)) -> (i64)
+      (attrs noguard)
+      (tailcall "rt_f16_narrow_bits" (zext i64 (f32->bits x))))
+
+    ;; Expand in place and return `buf`. The low half must run backward; the high half forward, keeping unread lanes.
+    (routine "rt_f16_widen_v" ((buf i64) (half i64)) -> (i64)
+      (attrs noguard)
+      (let ((n i64 0))
+        (while (< n 4)
+          (let* ((i i64 (if (== half 0) (- 3 n) n))
+                 (src i64 (+ (shl half 3) (shl i 1)))
+                 (h i64 (zext i64 (load i16 (i64->ptr buf) src)))
+                 (f i64 (call "rt_f16_widen_bits" h)))
+            (store i32 (i64->ptr buf) (shl i 2) (trunc i32 f))
+            (set! n (+ n 1)))))
+      (ret buf))
+
+    ;; Pack eight single words into the first sixteen bytes, front to back for the same aliasing reason; return `buf`.
+    (routine "rt_f16_narrow_v" ((buf i64)) -> (i64)
+      (attrs noguard)
+      (let ((i i64 0))
+        (while (< i 8)
+          (let* ((f i64 (zext i64 (load i32 (i64->ptr buf) (shl i 2))))
+                 (h i64 (call "rt_f16_narrow_bits" f)))
+            (store i16 (i64->ptr buf) (shl i 1) (trunc i16 h))
+            (set! i (+ i 1)))))
+      (ret buf))))
+
+;; Provide boxed entry points for callers that cannot inline the raw numeric operations.
+(def- xa-air-rt-w1n-fpx-builtins ()
+  '(
+    ;; Coerce in argument order and box the fused binary64 result.
+    (routine "rt_b_f64_fma" ((a val) (b val) (c val)) -> (val)
+      (attrs noguard)
+      (let* ((x f64 (call "rt_f64_unbox" a))
+             (y f64 (call "rt_f64_unbox" b))
+             (z f64 (call "rt_f64_unbox" c)))
+        (tailcall "rt_f64_box" (fma x y z))))
+
+    ;; Round inputs to binary32, fuse at binary32 precision, and widen only for boxing.
+    (routine "rt_b_f32_fma" ((a val) (b val) (c val)) -> (val)
+      (attrs noguard)
+      (let* ((x f32 (f64->f32 (call "rt_f64_unbox" a)))
+             (y f32 (f64->f32 (call "rt_f64_unbox" b)))
+             (z f32 (f64->f32 (call "rt_f64_unbox" c))))
+        (tailcall "rt_f64_box" (f32->f64 (f32-fma x y z)))))
+
+    ;; Decode the low sixteen bits of the checked integer operand.
+    (routine "rt_b_f16_bits_to_f32" ((h val)) -> (val)
+      (attrs noguard)
+      (let ((bits i64 (call "rt_val_to_i64" h)))
+        (tailcall "rt_f64_box" (f32->f64 (call "rt_f16_to_f32" bits)))))
+
+    ;; Return the rounded binary16 pattern as a nonnegative fixnum.
+    (routine "rt_b_f32_to_f16_bits" ((x val)) -> (val)
+      (attrs noguard)
+      (let* ((f f32 (f64->f32 (call "rt_f64_unbox" x)))
+             (h i64 (call "rt_f32_to_f16" f)))
+        (ret (fix-word (shl h 3)))))))
+
 ;; Returns the f64 half of xa-air-rt-w1n-routines: f64 box/unbox and comparisons, the shared power-of-5 table,
 ;; the Eisel-Lemire and exact decimal parsers, raw struct field accessors and the IEEE-754 bit casts, in their
 ;; canonical runtime order.
 (def- xa-air-rt-w1n-flt-routines ()
-  (->> (xa-append-fast (xa-air-rt-w1n-flt-part-10) (xa-air-rt-w1n-bits-routines))
+  (->> (xa-append-fast (xa-air-rt-w1n-fmx-routines) (xa-air-rt-w1n-fpx-builtins))
+    (xa-append-fast (xa-air-rt-w1n-f16-routines))
+    (xa-append-fast (xa-air-rt-w1n-bits-routines))
+    (xa-append-fast (xa-air-rt-w1n-flt-part-10))
     (xa-append-fast (xa-air-rt-w1n-flt-part-9))
     (xa-append-fast (xa-air-rt-w1n-flt-part-8))
     (xa-append-fast (xa-air-rt-w1n-flt-part-7))

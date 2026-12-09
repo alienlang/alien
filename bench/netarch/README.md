@@ -14,12 +14,18 @@ build/alien -O2 --strict-types --caps io,fs --lib-dir "$scratch/before/lib" \
 
 Pass `-` instead of the reference ELF to omit that arm. The runner writes `results.json` into a fresh `netarch.*` directory under scratch. Timings include process startup, one buffered file read, both codec directions, and materializing canonical output. A timed sample checks output length and a sampled byte; full SHA-256 and output-file writes are untimed. Wall and CPU times use Linux `wait4`. Peak RSS is whole-process KiB; `ALLOC_BYTES` is total allocation from a separate Alien GC-stat run, not a comparable metric for other runtimes. Results retain per-round wall samples and start/end uptime. A loaded run is diagnostic, not an architectural ceiling.
 
-| Workload | Operation | Verification bytes |
-|---|---|---|
-| `dns` | Decode 20,000 compressed responses with A, AAAA, CNAME, MX, TXT, SRV, SOA and EDNS0, then serialize without compression | Independently generated uncompressed wire responses |
-| `asn1` | Decode 6,000 PEM bundles of two synthetic Ed25519 X.509 certificates, parse and re-emit each DER tree, and wrap it as PEM | Original canonical PEM, including both validity time forms; no signature validation is timed |
-| `http1` | Parse and serialize 20,000 alternating keep-alive requests and two-chunk responses | Canonical header bytes and one-chunk response bodies |
-| `zip-store`, `zip-deflate`, `tar` | Pack and extract 500 files with about 12 MiB of mixed-entropy payloads. TAR exercises USTAR and long-path PAX; ZIP DEFLATE uses nominal level 6 | Ordered length-prefixed paths and complete member data, not necessarily identical packed containers |
+- **`dns`:**
+  - **Operation:** Decode 20,000 compressed responses with A, AAAA, CNAME, MX, TXT, SRV, SOA and EDNS0, then serialize without compression
+  - **Verification bytes:** Independently generated uncompressed wire responses
+- **`asn1`:**
+  - **Operation:** Decode 6,000 PEM bundles of two synthetic Ed25519 X.509 certificates, parse and re-emit each DER tree, and wrap it as PEM
+  - **Verification bytes:** Original canonical PEM, including both validity time forms; no signature validation is timed
+- **`http1`:**
+  - **Operation:** Parse and serialize 20,000 alternating keep-alive requests and two-chunk responses
+  - **Verification bytes:** Canonical header bytes and one-chunk response bodies
+- **`zip-store`, `zip-deflate`, `tar`:**
+  - **Operation:** Pack and extract 500 files with about 12 MiB of mixed-entropy payloads. TAR exercises USTAR and long-path PAX; ZIP DEFLATE uses nominal level 6
+  - **Verification bytes:** Ordered length-prefixed paths and complete member data, not necessarily identical packed containers
 
 The [C comparator](baseline.c) uses libresolv, OpenSSL ASN.1/PEM and libarchive, plus a bounded HTTP scanner. The [Go comparator](baseline.go) uses `encoding/asn1`, `encoding/pem`, `net/http`, `archive/tar` and `archive/zip`. Python uses `http.client`, `http.server`, `tarfile`, `zipfile` and `base64`. Node uses `Buffer` and hand-written framing, with no archive arm. Other DNS and DER comparators materialize the fixture-profile fields and reserialize them, but do not reproduce every Alien validation rule. The C HTTP arm likewise does not implement the full HTTP state machine. Equal verification hashes establish the same output for these inputs, not identical validation or compression effort. Only synthetic local inputs are used; no live DNS/HTTP I/O or filesystem archive extraction is involved.
 

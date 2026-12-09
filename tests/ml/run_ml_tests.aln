@@ -906,6 +906,8 @@
         nil "xa-cli-main" "M10_GPU_PLAN_UNIFY_PASSED" (ml-modes))
       (run-modes repo-dir alien "m10_formal_gpu_proofs_test" "tests/ml/m10_formal_gpu_proofs_test.aln"
         nil "M10_FORMAL_GPU_PROOFS_ALL_PASSED" (ml-modes))
+      (run-modes repo-dir alien "cuda_mem_plan_test" "tests/ml/cuda_mem_plan_test.aln"
+        (list "--caps" "none") "CUDA_MEM_PLAN_PASSED" (ml-modes))
       (run-modes repo-dir alien "m10_ptx_hygiene_test" "tests/ml/m10_ptx_hygiene_test.aln"
         nil "M10_PTX_HYGIENE_ALL_PASSED" (ml-modes))
       (run-modes-entry repo-dir alien "m10_cuda_fuse_test" "tests/ml/m10_cuda_fuse_test.aln"
@@ -1752,6 +1754,42 @@
         nil "xa-cli-main" "M13_PT_IMPORT_NATIVE_OK" (ml-modes))
       (run-modes repo-dir alien "m13_fx_import_test" "tests/ml/m13_fx_import_test.aln"
         nil "M13_FX_IMPORT_ALL_PASSED" (ml-modes))
+      (run-marker-check repo-dir "optimizer FFI (CPU and CUDA mock)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m14_shampoo_ffi_test.aln") nil
+        "M14_SHAMPOO_FFI_ALL_TESTS_PASSED")
+      (run-marker-check repo-dir "recsys_layers pure --caps none unit + autograd tests"
+        (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/ml/m14_recsys_layers_test.aln"
+              "--run" "main")
+        nil "M14_RECSYS_LAYERS_OK")
+      (run-marker-check repo-dir "quant_ptq pure --caps none unit tests"
+        (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/ml/m15_quant_ptq_test.aln"
+              "--run" "main")
+        nil "M15_QUANT_PTQ_OK")
+      (run-marker-check repo-dir "dmp_shard pure --caps none unit tests"
+        (list alien "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/ml/m15_dmp_shard_test.aln"
+              "--run" "main")
+        nil "M15_DMP_SHARD_OK")
+      (run-marker-check repo-dir "quant_matmul + nccl_alltoall FFI (CPU and mock CUDA/NCCL)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_quant_dist_ffi_test.aln") nil
+        "M15_QUANT_DIST_FFI_OK")
+      (run-marker-check repo-dir "swish_ln + fp8 quant FFI (CPU and mock CUDA/capture)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m16_swish_ln_ffi_test.aln") nil
+        "M16_SWISH_LN_FFI_OK")
+      (run-marker-check repo-dir "sm90a wgmma jagged attn + grouped gemm FFI (CPU and mock CUDA/capture)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m17_sm90a_wgmma_ffi_test.aln") nil
+        "M17_SM90A_WGMMA_FFI_OK")
+      (run-marker-check repo-dir "cublaslt fp8 gemm FFI (CPU and mock CUDA/cuBLASLt/capture)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m18_fp8_lt_ffi_test.aln") nil
+        "M18_FP8_LT_FFI_OK")
+      (run-marker-check repo-dir "recsys evaluation, slice NE, weighted AUC, ECE, Platt calibration & bootstrap CI (--caps try)"
+        (list "build/alien" "-O1" "--caps" "try" "--lib-dir" "lib" "--file" "tests/ml/m19_eval_recsys_test.aln" "--run" "main") nil
+        "M19_EVAL_RECSYS_OK")
+      (run-marker-check repo-dir "recsys convex logit blending, shrunk group Platt, residual correlation & OOF CV (--caps none)"
+        (list "build/alien" "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/ml/m20_ensemble_recsys_test.aln" "--run" "main") nil
+        "M20_ENSEMBLE_RECSYS_OK")
+      (run-marker-check repo-dir "tabular & recsys layers: PLE quantile embeddings, NODE oblivious trees & dense bilinear FM (--caps none)"
+        (list "build/alien" "-O1" "--caps" "none" "--lib-dir" "lib" "--file" "tests/ml/m21_tabular_layers_test.aln" "--run" "main") nil
+        "M21_TABULAR_LAYERS_OK")
       (run-marker-check repo-dir "m13_ffi_inproc_rt_test (runtime_ffi --link-exe drivers, C ABI self-tests)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_ffi_inproc_rt_test.aln") nil
         "[PASS] m13_ffi_inproc_rt_test")
@@ -1844,6 +1882,70 @@
         nil "main" "M13_CR11_SYM_GEMM_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr11_optim_guard_test" "tests/ml/m13_cr11_optim_guard_test.aln"
         nil "xa-cli-main" "M13_CR11_OPTIM_GUARD_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr11_bwd_fused_test" "tests/ml/m13_cr11_bwd_fused_test.aln"
+        nil "main" "M13_CR11_BWD_FUSED_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr11_dcn_vec8_test" "tests/ml/m13_cr11_dcn_vec8_test.aln"
+        nil "main" "M13_CR11_DCN_VEC8_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_bp_bug25_recsys_test" "tests/ml/m13_bp_bug25_recsys_test.aln"
+        nil "main" "[PASS] m13_bp_bug25_recsys_test" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr11_jagged_splitcat_test" "tests/ml/m13_cr11_jagged_splitcat_test.aln"
+        nil "main" "M13_CR11_JAGGED_SPLITCAT_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr16_jagged_plan_test" "tests/ml/m13_cr16_jagged_plan_test.aln"
+        nil "main" "M13_CR16_JAGGED_PLAN_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr11_rope_lnv2_test" "tests/ml/m13_cr11_rope_lnv2_test.aln"
+        nil "main" "M13_CR11_ROPE_LNV2_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr11_cg_zerocopy_test" "tests/ml/m13_cr11_cg_zerocopy_test.aln"
+        nil "xa-cli-main" "M13_CR11_CG_ZEROCOPY_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr12_session_flash_test" "tests/ml/m13_cr12_session_flash_test.aln"
+        nil "main" "M13_CR12_SESSION_FLASH_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr12_plan_wire_test" "tests/ml/m13_cr12_plan_wire_test.aln"
+        nil "main" "M13_CR12_PLAN_WIRE_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr12_inproc_plan_test" "tests/ml/m13_cr12_inproc_plan_test.aln"
+        nil "xa-cli-main" "M13_CR12_INPROC_PLAN_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr12_lt_autotune_test" "tests/ml/m13_cr12_lt_autotune_test.aln"
+        nil "xa-cli-main" "M13_CR12_LT_AUTOTUNE_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr13_mmoe_fused_test" "tests/ml/m13_cr13_mmoe_fused_test.aln"
+        nil "main" "M13_CR13_MMOE_FUSED_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr13_dcn_bgrad_wire_test" "tests/ml/m13_cr13_dcn_bgrad_wire_test.aln"
+        nil "main" "M13_CR13_DCN_BGRAD_WIRE_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr16_dcn_f32_train_test" "tests/ml/m13_cr16_dcn_f32_train_test.aln"
+        nil "main" "M13_CR16_DCN_F32_TRAIN_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr13_seq_peak_test" "tests/ml/m13_cr13_seq_peak_test.aln"
+        nil "main" "M13_CR13_SEQ_PEAK_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr14_smem_syncio_test" "tests/ml/m13_cr14_smem_syncio_test.aln"
+        nil "xa-cli-main" "M13_CR14_SMEM_SYNCIO_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr14_optim_guard_fused_test" "tests/ml/m13_cr14_optim_guard_fused_test.aln"
+        nil "main" "M13_CR14_OPTIM_GUARD_FUSED_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr14_dlrm_fused_test" "tests/ml/m13_cr14_dlrm_fused_test.aln"
+        nil "main" "M13_CR14_DLRM_FUSED_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr14_dcn_tc_gemm_test" "tests/ml/m13_cr14_dcn_tc_gemm_test.aln"
+        nil "main" "M13_CR14_DCN_TC_GEMM_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr15_dcn_tc_dyn_test" "tests/ml/m13_cr15_dcn_tc_dyn_test.aln"
+        nil "xa-cli-main" "M13_CR15_DCN_TC_DYN_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr16_dcn_tc_16sweep_test" "tests/ml/m13_cr16_dcn_tc_16sweep_test.aln"
+        nil "xa-cli-main" "M13_CR16_DCN_TC_16SWEEP_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr15_seq_vec8_wire_test" "tests/ml/m13_cr15_seq_vec8_wire_test.aln"
+        nil "main" "M13_CR15_SEQ_VEC8_WIRE_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr16_seq_vec8_sweep_test" "tests/ml/m13_cr16_seq_vec8_sweep_test.aln"
+        nil "main" "M13_CR16_SEQ_VEC8_SWEEP_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr17_moe_route_fused_test" "tests/ml/m13_cr17_moe_route_fused_test.aln"
+        nil "main" "M13_CR17_MOE_ROUTE_FUSED_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr17_moe_gateup_test" "tests/ml/m13_cr17_moe_gateup_test.aln"
+        nil "main" "M13_CR17_MOE_GATEUP_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr17_wukong_fm_fused_test" "tests/ml/m13_cr17_wukong_fm_fused_test.aln"
+        nil "main" "M13_CR17_WUKONG_FM_FUSED_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr17_mmoe_ple_fused_test" "tests/ml/m13_cr17_mmoe_ple_fused_test.aln"
+        nil "main" "M13_CR17_MMOE_PLE_FUSED_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr17_mmoe_packed_test" "tests/ml/m13_cr17_mmoe_packed_test.aln"
+        nil "main" "M13_CR17_MMOE_PACKED_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr17_jagged_hstu_perf_test" "tests/ml/m13_cr17_jagged_hstu_perf_test.aln"
+        nil "main" "M13_CR17_JAGGED_HSTU_PERF_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr16_sharded_upgrade_test" "tests/ml/m13_cr16_sharded_upgrade_test.aln"
+        nil "main" "M13_CR16_SHARDED_UPGRADE_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr15_tbe_i32_lt_nostall_test" "tests/ml/m13_cr15_tbe_i32_lt_nostall_test.aln"
+        nil "main" "M13_CR15_TBE_I32_LT_NOSTALL_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr15_dlrm_train_fused_test" "tests/ml/m13_cr15_dlrm_train_fused_test.aln"
+        nil "main" "M13_CR15_DLRM_TRAIN_FUSED_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr9_serve_c64_test" "tests/ml/m13_cr9_serve_c64_test.aln"
         nil "xa-cli-main" "M13_CR9_SERVE_C64_PASSED" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr9_bf16_kernels_test" "tests/ml/m13_cr9_bf16_kernels_test.aln"

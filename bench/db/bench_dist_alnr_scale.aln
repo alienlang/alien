@@ -412,7 +412,7 @@
          (s4 (db-ok (st/db-create-table s3 (tschema 4 "history"))))
          (eng (st/make-dbengine (zero-rows (zero-rows (zero-rows s4 1 1 100000) 2 1 10) 3 1 100) nil 0 (map) 1 nil 0))
          (staged (disk/make-diskdb dir (disk/diskdb-mode d) (disk/diskdb-epoch d) (disk/diskdb-wal-bytes d) 0 eng (disk/diskdb-crc-tbl d)
-                   (disk/diskdb-wal-fd d) (disk/diskdb-lock-fd d) (disk/diskdb-wal-scratch d) 0))
+                   (disk/diskdb-wal-fd d) (disk/diskdb-lock-fd d) (disk/diskdb-wal-scratch d) 0 ""))
          (saved (db-ok (disk/disk-db-checkpoint staged))) (_ (disk/disk-db-close saved)))
     t))
 

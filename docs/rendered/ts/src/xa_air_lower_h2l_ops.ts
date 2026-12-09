@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 112 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 124 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1060,7 +1060,10 @@ export function xaAirH2lEmitNumberp(xOp: unknown, dst: unknown, st: unknown): un
 
 /**
  * Lower `h.vec.len` inline for known `h.vec.new` (direct load), known `vec` (subtag 104 vs raw-struct
- * 120/152 with zero runtime fallback), or general values falling back to `rt_b_vec_len`.
+ * 120/152 with zero runtime fallback), or general values falling back to `rt_b_vec_len`. A raw struct's length is its
+ * header size minus 8 (a multiple of 8, so already the tagged fixnum), but only the backend's `and -8` of an untagged
+ * `l.fix.word` shows that to the MIR verifier (no `tag0`): kept in a callee-saved GC root across a call, a
+ * `tag0`-trusted size fails R1 there (a newtype over a vector reaches these paths).
  */
 export function xaAirH2lEmitVecLen(vOp: unknown, dst: unknown, knownVecNew: unknown, knownVec: unknown, st: unknown): unknown {
   if (al_truthy(knownVecNew)) {
@@ -1087,13 +1090,7 @@ export function xaAirH2lEmitVecLen(vOp: unknown, dst: unknown, knownVecNew: unkn
     const hdrr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], vOp, [sym("imm-i"), -5n]], st4);
     const szr = xaAirH2lEmitFresh("i64", "l.shr", [[sym("var"), head(hdrr)], [sym("imm-i"), 8n]], tail(hdrr));
     const sub8 = xaAirH2lEmitFresh("i64", "l.sub", [[sym("var"), head(szr)], [sym("imm-i"), 8n]], tail(szr));
-    const fwr0 = xaAirH2lEmitFreshAttrs(
-      "val",
-      "l.fix.word",
-      [[sym("var"), head(sub8)]],
-      [["tag0", true]],
-      tail(sub8)
-    );
+    const fwr0 = xaAirH2lEmitFresh("val", "l.fix.word", [[sym("var"), head(sub8)]], tail(sub8));
     const st5 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(fwr0)], src), tail(fwr0));
     return xaAirH2lOpenBlk(jblk, [[dst, "val", null]], null, st5);
   } else {
@@ -1130,13 +1127,7 @@ export function xaAirH2lEmitVecLen(vOp: unknown, dst: unknown, knownVecNew: unkn
     const st2d = xaAirH2lOpenBlk(rblk, null, null, st2c);
     const szr = xaAirH2lEmitFresh("i64", "l.shr", [[sym("var"), head(hdrr)], [sym("imm-i"), 8n]], st2d);
     const sub8 = xaAirH2lEmitFresh("i64", "l.sub", [[sym("var"), head(szr)], [sym("imm-i"), 8n]], tail(szr));
-    const fwr0 = xaAirH2lEmitFreshAttrs(
-      "val",
-      "l.fix.word",
-      [[sym("var"), head(sub8)]],
-      [["tag0", true]],
-      tail(sub8)
-    );
+    const fwr0 = xaAirH2lEmitFresh("val", "l.fix.word", [[sym("var"), head(sub8)]], tail(sub8));
     const st3 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(fwr0)], src), tail(fwr0));
     const st4 = xaAirH2lOpenBlk(fblk, null, null, st3);
     const lr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], vOp, [sym("imm-i"), 3n]], st4);
@@ -2061,6 +2052,124 @@ export function xaAirH2lF64BinLop(rtn: unknown): unknown {
     return "l.fdiv";
   } else {
     return null;
+  }
+}
+
+/** Find a contractible product used exactly once, counting edge arguments and terminators too. */
+export function xaAirH2lContractMul(a: unknown, uses: unknown, fn: unknown): unknown {
+  if ((al_eq(xaAirVOpTag(a), sym("var")) && al_equal((uses.get(nth(1n, a)) ?? null), 1n))) {
+    const site = xaAirOptLicmSite(nth(1n, a), xaAirFnValtbl(fn), xaAirFnBlocks(fn));
+    const ins = nth(1n, site);
+    if ((al_truthy(ins) && al_equal(al_str(xaAirInstOp(ins)), "l.fmul"))) {
+      return xaAirInstArgs(ins);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Replace only add or subtract of a single-use product. FMSUB is c - a*b, never a*b - c. */
+export function xaAirH2lContractInst(ins: unknown, uses: unknown, fn: unknown): unknown {
+  const op = al_str(xaAirInstOp(ins));
+  if ((al_equal(op, "l.fadd") || al_equal(op, "l.fsub"))) {
+    const as = xaAirInstArgs(ins);
+    const a = head(as);
+    const b = nth(1n, as);
+    const left = (al_equal(op, "l.fadd") ? xaAirH2lContractMul(a, uses, fn) : null);
+    const right = (al_truthy(left) ? null : xaAirH2lContractMul(b, uses, fn));
+    const mp = (al_truthy(left) ? left : right);
+    if (al_truthy(mp)) {
+      return xaAirMkInst(
+        xaAirInstDsts(ins),
+        (al_equal(op, "l.fadd") ? "l.fma" : "l.fmsub"),
+        [nth(0n, mp), nth(1n, mp), (al_truthy(left) ? b : a)],
+        xaAirInstFacts(ins),
+        xaAirInstSrc(ins),
+        xaAirInstAttrs(ins)
+      );
+    } else {
+      return ins;
+    }
+  } else {
+    return ins;
+  }
+}
+
+/** Rewrite arithmetic sites in one block using the original SSA graph and use counts. */
+export function xaAirH2lContractInsts(is: unknown, i: bigint, n: bigint, uses: unknown, fn: unknown, acc: unknown): unknown {
+  if ((i === n)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    return xaAirH2lContractInsts(is, al_wrap((i + 1n)), n, uses, fn, cons(xaAirH2lContractInst(al_vec_ref(is, i), uses, fn), acc));
+  }
+}
+
+/** Keep CFG and block parameters unchanged while contracting arithmetic sites. */
+export function xaAirH2lContractBlks(bs: unknown, i: bigint, n: bigint, uses: unknown, fn: unknown, acc: unknown): unknown {
+  if ((i === n)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const b = al_vec_ref(bs, i);
+    const is = xaAirBlkInsts(b);
+    return xaAirH2lContractBlks(bs, al_wrap((i + 1n)), n, uses, fn, cons(
+      xaAirMkBlk(
+        i,
+        xaAirBlkName(b),
+        xaAirBlkParams(b),
+        xaAirH2lContractInsts(is, 0n, al_len(is), uses, fn, null),
+        xaAirBlkTerm(b),
+        xaAirBlkAttrs(b)
+      ),
+      acc
+    ));
+  }
+}
+
+/** Contract before AIR-L optimization, so the scalar remainder and optimized vector lanes agree. */
+export function xaAirH2lContractFn(fn: unknown): unknown {
+  if (al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "fp-contract-fast"))) {
+    const bs = xaAirFnBlocks(fn);
+    const n = al_len(bs);
+    const uses = xaAirOptCountUsesBlks(bs, 0n, n, new Map());
+    return xaAirOptRebuildFnBi(fn, xaAirH2lContractBlks(bs, 0n, n, uses, fn, null), xaAirFnBlkidx(fn));
+  } else {
+    return fn;
+  }
+}
+
+/** A typed FMA call can inline without changing runtime coercions or type errors. */
+export function xaAirH2lFmaInlineP(cname: unknown, args: unknown, orig: unknown, kmap: unknown): unknown {
+  return (
+    (al_equal(cname, "rt_b_f64_fma") || al_equal(cname, "rt_b_f32_fma"))
+      ? ((xaListLen(args) === 4n) ? xaAirH2lFmaKnownP(tail(args), tail(orig), kmap) : null)
+      : null
+  );
+}
+
+/** Check both the original and substituted names for the f64 proofs used by the raw FMA path. */
+export function xaAirH2lFmaKnownP(args: unknown, orig: unknown, kmap: unknown): unknown {
+  return (
+    (args === null)
+      ? true
+      : (
+        al_truthy(al_or(
+          xaAirH2lOpIsKindP(head(orig), kmap, "f64"),
+          () => xaAirH2lOpIsKindP(head(args), kmap, "f64")
+        ))
+          ? xaAirH2lFmaKnownP(tail(args), tail(orig), kmap)
+          : null
+      )
+  );
+}
+
+/** Let each proven float input reach an inline FMA unboxed where its raw definition dominates. */
+export function xaAirH2lMarkFmaArgs(args: unknown, orig: unknown, b: unknown, defBlk: unknown, kmap: unknown, pbox: unknown, mustBox: unknown): unknown {
+  if ((args === null)) {
+    return mustBox;
+  } else {
+    return xaAirH2lMarkFmaArgs(tail(args), tail(orig), b, defBlk, kmap, pbox, xaAirH2lMarkF64Arg(head(args), head(orig), b, null, null, null, defBlk, kmap, pbox, mustBox));
   }
 }
 
@@ -3117,13 +3226,90 @@ function xaAirH2lLowerRtSkipWs(origArgs: unknown, args: unknown, valtbl: unknown
   return xaAirH2lEmitSkipWs(a0, a1, ks, kf, dst, st0);
 }
 
+/** Unbox an explicit FP operation's operand, retaining the checked runtime conversion for unknown numeric values. */
+// local
+function xaAirH2lFpxArg(op: unknown, single: unknown, orig: unknown, kmap: unknown, st: unknown): unknown {
+  const known = al_or(
+    xaAirH2lOpIsKindP(op, kmap, "f64"),
+    () => al_or(
+      xaAirH2lOpIsKindP(orig, kmap, "f64"),
+      () => al_bool((!(xaAirH2lLookupUnboxedF64(op, st) === null)))
+    )
+  );
+  const raw = (
+    al_truthy(known)
+      ? xaAirH2lUnboxF64Chk(op, true, null, xaAirH2lStSrc(st), st)
+      : xaAirH2lEmitFresh("f64", "call.rt", [[sym("imm-sym"), "rt_f64_unbox"], op], st)
+  );
+  if (al_truthy(single)) {
+    return xaAirH2lEmitFresh("f32", "l.cvt.f32.f64", [[sym("var"), head(raw)]], tail(raw));
+  } else {
+    return raw;
+  }
+}
+
+/** Emit one explicitly fused operation; binary32 rounds operands first and widens only the result for boxing. */
+// local
+function xaAirH2lFpxFma(single: unknown, args: unknown, orig: unknown, kmap: unknown, dst: unknown, facts: unknown, attrs: unknown, st: unknown): unknown {
+  const a = xaAirH2lFpxArg(nth(1n, args), single, nth(1n, orig), kmap, st);
+  const b = xaAirH2lFpxArg(nth(2n, args), single, nth(2n, orig), kmap, tail(a));
+  const c = xaAirH2lFpxArg(nth(3n, args), single, nth(3n, orig), kmap, tail(b));
+  const f = xaAirH2lEmitFresh(
+    (al_truthy(single) ? "f32" : "f64"),
+    "l.fma",
+    [[sym("var"), head(a)], [sym("var"), head(b)], [sym("var"), head(c)]],
+    tail(c)
+  );
+  const r = (
+    al_truthy(single)
+      ? xaAirH2lEmitFresh("f64", "l.cvt.f64.f32", [[sym("var"), head(f)]], tail(f))
+      : f
+  );
+  return tail(xaAirH2lBoxF64To(head(r), dst, facts, attrs, tail(r)));
+}
+
+/** Convert a checked integer's low 16 bits and box the widened result without intervening arithmetic. */
+// local
+function xaAirH2lFpxWiden(op: unknown, known: unknown, dst: unknown, facts: unknown, attrs: unknown, st: unknown): unknown {
+  const w = (
+    al_truthy(known)
+      ? xaAirH2lEmitFresh("i64", "l.val.bits", [op], st)
+      : xaAirH2lEmitFresh("i64", "call.rt", [[sym("imm-sym"), "rt_val_to_i64"], op], st)
+  );
+  const i = (
+    al_truthy(known)
+      ? xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(w)], [sym("imm-i"), 3n]], tail(w))
+      : w
+  );
+  const f = xaAirH2lEmitFresh("f32", "l.f16.widen", [[sym("var"), head(i)]], tail(i));
+  const r = xaAirH2lEmitFresh("f64", "l.cvt.f64.f32", [[sym("var"), head(f)]], tail(f));
+  return tail(xaAirH2lBoxF64To(head(r), dst, facts, attrs, tail(r)));
+}
+
+/** The narrowed unsigned 16-bit pattern always fits in a fixnum, so no integer allocation is needed. */
+// local
+function xaAirH2lFpxNarrow(op: unknown, orig: unknown, kmap: unknown, dst: unknown, st: unknown): unknown {
+  const f = xaAirH2lFpxArg(op, true, orig, kmap, st);
+  const h = xaAirH2lEmitFresh("i64", "l.f16.narrow", [[sym("var"), head(f)]], tail(f));
+  const w = xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(h)], [sym("imm-i"), 3n]], tail(h));
+  return xaAirH2lEmitDst(dst, "val", "l.fix.word", [[sym("var"), head(w)]], [["tag0", true]], tail(w));
+}
+
 /**
  * Specialize numeric runtime calls when operand facts justify a fast path.
  * Otherwise preserve the original call with its rewritten operands.
  */
 // local
 function xaAirH2lLowerRtNumber(ins: unknown, dsts: unknown, origArgs: unknown, args: unknown, facts: unknown, src: unknown, attrs: unknown, valtbl: unknown, blocks: unknown, st0: unknown, kmap: unknown, dst: unknown, ak1: unknown, cname: unknown, blop: unknown, cpred: unknown): unknown {
-  if ((al_truthy(xaAirH2lF2iP(cname, args, valtbl, dst)) &&
+  if ((al_truthy(dst) &&
+    (al_equal(cname, "rt_b_f64_fma") || al_equal(cname, "rt_b_f32_fma")) &&
+    (xaListLen(args) === 4n))) {
+    return xaAirH2lFpxFma(al_equal(cname, "rt_b_f32_fma"), args, origArgs, kmap, dst, facts, attrs, st0);
+  } else if ((al_truthy(dst) && al_equal(cname, "rt_b_f16_bits_to_f32") && (xaListLen(args) === 2n))) {
+    return xaAirH2lFpxWiden(nth(1n, args), xaAirH2lArgFixP(1n, ak1, origArgs, args, kmap, valtbl, blocks), dst, facts, attrs, st0);
+  } else if ((al_truthy(dst) && al_equal(cname, "rt_b_f32_to_f16_bits") && (xaListLen(args) === 2n))) {
+    return xaAirH2lFpxNarrow(nth(1n, args), nth(1n, origArgs), kmap, dst, st0);
+  } else if ((al_truthy(xaAirH2lF2iP(cname, args, valtbl, dst)) &&
     (al_equal(cname, "rt_b_f64_to_int") ||
       (!(xaAirH2lLookupUnboxedF64(nth(1n, args), st0) === null)) ||
       al_truthy(xaAirH2lArgKindP(1n, ak1, origArgs, args, kmap, "f64"))))) {
@@ -3381,6 +3567,19 @@ function xaAirH2lLowerRtAccess(ins: unknown, dsts: unknown, origArgs: unknown, a
         : xaAirH2lArgFixP(3n, null, origArgs, args, kmap, valtbl, blocks)
     );
     return xaAirH2lEmitPackedSet(ek, args, kv, ki, kx, dst, st0);
+  } else if (((!(dst === null)) &&
+    (xaWordU8setWidth(cname) > 0n) &&
+    (xaListLen(args) === 4n) &&
+    al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
+    al_equal(xaAirVOpType(nth(1n, args), valtbl), "val") &&
+    al_equal(xaAirVOpType(nth(2n, args), valtbl), "val") &&
+    al_equal(xaAirVOpType(nth(3n, args), valtbl), "val"))) {
+    const w = xaWordU8setWidth(cname);
+    const kv = xaAirH2lArgKindP(1n, ak1, origArgs, args, kmap, "u8-vec");
+    const ck = xaAirH2lConstNonnegIdx(nth(2n, args), null, xaAirH2lConstFixnum(nth(2n, args), valtbl, blocks), 268435450n);
+    const ki = ((!(ck === null)) ? true : xaAirH2lArgFixP(2n, ak2, origArgs, args, kmap, valtbl, blocks));
+    const kx = xaAirH2lArgFixP(3n, null, origArgs, args, kmap, valtbl, blocks);
+    return xaAirH2lWordEmitU8set(w, args, kv, ki, kx, ck, dst, st0);
   } else if ((al_equal(cname, "rt_fbip_strbuf_push_byte") &&
     (!(dst === null)) &&
     (xaListLen(args) === 3n) &&

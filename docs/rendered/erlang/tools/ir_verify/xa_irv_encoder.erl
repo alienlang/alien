@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 60 fns, 0 structs | 10 effectful]
+% [Alien pure view (erlang) | 62 fns, 0 structs | 11 effectful]
 -module(alien_mod).
 -export([xav_esc_str_loop/4, xav_fmt_atom/1, xav_fmt_inst_args/2, xav_fmt_ir_loop/2, xav_gen_mov_rm_mr_disps/3, xav_gen_mov_mem_bases/3, xav_gen_mov_ri_imms/3, xav_gen_mov_ri_for_reg/3, xav_gen_jcc_all/4, xav_gen_cmov_all/2, xav_gen_sib_for_base/3, xav_gen_sib_all/3, xav_gen_aluri_ops/4, xav_int_range/3, xav_gen_aluri_regs/4, xav_gen_aluri_imms/4, xav_gen_rr_ops/3, xav_gen_rr_pairs/3, xav_gen_sse_mem/5, xav_gen_sse_mem_bases/5, xav_gen_sse_mem_disps/5, xav_push_rax_n/2, xav_gen_align16_shifts_loop/2, xav_gen_align16_shifts/1, xav_gen_align32_shifts_loop/2, xav_cross_ext/3, xav_cross_ext_vals/3, xav_cross_loop/2, xav_cross_emit/3, xav_gen_cross/3, xav_gen_r5_ops/2, xav_build_enc_code_ir/0, xav_build_enc_all114_ir/0, xav_collapse_ws/1, xav_strip_from_char/2, xav_extract_comment_addr/1, xav_pre_clean_disasm/1, xav_norm_rip_expr/4, xav_reg32_to_64/1, xav_reg8_to_64/1, xav_is_branch_mnem_p/1, xav_is_nop_line_p/1, xav_norm_disasm_insn/3, xav_parse_objdump_p1/5, xav_parse_objdump_p2/4, xav_parse_objdump/1, xav_cmp_disasm_loop/3, xav_disasm_elf/2, xav_run_check_sizes_only_quiet/2, xav_run_check_encoder_quiet/2, xav_run_check_encoder/2, xav_print_lines/1, xav_write_n22_reg/1, xav_write_r3_reg/1, xav_write_tailfall_reg/1]).
 
@@ -349,6 +349,7 @@ xav_gen_r5_ops(Ccs, A0) ->
     Ti = [0, 1, 5, 12, 13, 15],
     Ds = [0, 1, -1, 127, -128, 128, -129, 65536, -65536],
     Ids = [0, -128, 127, 128, -129, 70000],
+    Vds = [0, 8, 127, 128, -128, -129, 4096],
     _Th1 = A0,
     _Th2 = xav_gen_cross(140, [Ccs, Regs16], _Th1),
     _Th3 = xav_gen_cross(141, [Regs16], _Th2),
@@ -374,8 +375,18 @@ xav_gen_r5_ops(Ccs, A0) ->
     _Th19 = xav_gen_cross(120, [Dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids], _Th18),
     _Th20 = xav_gen_cross(196, [[0, 7, 8, 15], [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids, [0, 1, 2, 3]], _Th19),
     _Th21 = xav_gen_cross(197, [[0, 7, 8, 15], [0, 4, 5, 12, 13], [1, 5, 12, 15], Ids, [0, 1, 2, 3]], _Th20),
-    _Th22 = xav_gen_sse_mem(151, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], _Th21),
-    _Th23 = xav_gen_rr_ops(
+    _Th22 = xav_gen_cross(
+        210,
+        [[0, 7, 8, 15], [0, 4, 5, 8, 12, 13], [0, 1, 5, 8, 12, 13], Vds, [0, 3], [0, 1, 2, 3]],
+        _Th21
+    ),
+    _Th23 = xav_gen_cross(
+        211,
+        [[0, 4, 5, 8, 12, 13], [0, 1, 5, 8, 12, 13], [0, 7, 8, 15], Vds, [0, 3], [0, 1, 2, 3]],
+        _Th22
+    ),
+    _Th24 = xav_gen_sse_mem(151, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], _Th23),
+    _Th25 = xav_gen_rr_ops(
         [
             152,
             153,
@@ -402,28 +413,73 @@ xav_gen_r5_ops(Ccs, A0) ->
             205,
             206,
             208,
-            209
+            209,
+            240,
+            241,
+            242
         ],
         [al_cons(0, 1), al_cons(0, 7), al_cons(7, 8), al_cons(8, 12), al_cons(12, 15), al_cons(15, 0)],
-        _Th22
+        _Th24
     ),
-    _Th24 = xav_gen_cross(155, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 14, 27, 177, 255]], _Th23),
-    _Th25 = xav_gen_cross(157, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 4, 8, 12, 16, 255]], _Th24),
-    _Th26 = xav_gen_cross(161, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th25),
-    _Th27 = xav_gen_cross(162, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th26),
-    _Th28 = xav_gen_cross(163, [Regs16, Regs16], _Th27),
-    _Th29 = xav_gen_rr_ops(
+    _Th26 = xav_gen_cross(239, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 1, 2, 3]], _Th25),
+    _Th27 = xav_gen_cross(155, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 14, 27, 177, 255]], _Th26),
+    _Th28 = xav_gen_cross(157, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 4, 8, 12, 16, 255]], _Th27),
+    _Th29 = xav_gen_cross(161, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th28),
+    _Th30 = xav_gen_cross(162, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th29),
+    _Th31 = xav_gen_cross(163, [Regs16, Regs16], _Th30),
+    _Th32 = xav_gen_rr_ops(
         [164, 165, 166, 167, 168, 169, 170, 173],
         [al_cons(0, 1), al_cons(0, 7), al_cons(7, 8), al_cons(8, 12), al_cons(12, 15), al_cons(15, 0)],
-        _Th28
+        _Th31
     ),
-    _Th30 = xav_gen_sse_mem(171, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], _Th29),
-    _Th31 = xav_gen_cross(172, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th30),
-    _Th32 = xav_gen_cross(174, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th31),
-    _Th33 = xav_gen_cross(175, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th32),
-    _Th34 = xav_gen_cross(176, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th33),
-    _Th35 = xav_gen_cross(177, [Regs16], _Th34),
-    xav_gen_cross(178, [Regs16], _Th35).
+    _Th33 = xav_gen_sse_mem(171, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], _Th32),
+    _Th34 = xav_gen_cross(172, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th33),
+    _Th35 = xav_gen_cross(174, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th34),
+    _Th36 = xav_gen_cross(175, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th35),
+    _Th37 = xav_gen_cross(176, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th36),
+    _Th38 = xav_gen_cross(212, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th37),
+    _Th39 = xav_gen_cross(213, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th38),
+    _Th40 = xav_gen_rr_ops(
+        [214],
+        [
+            al_cons(0, 1),
+            al_cons(0, 7),
+            al_cons(7, 8),
+            al_cons(8, 12),
+            al_cons(12, 15),
+            al_cons(15, 0),
+            al_cons(9, 9)
+        ],
+        _Th39
+    ),
+    _Th41 = xav_gen_fpx_ops(_Th40),
+    _Th42 = xav_gen_cross(177, [Regs16], _Th41),
+    xav_gen_cross(178, [Regs16], _Th42).
+
+%% Exercise both REX/VEX extension bits and each VEX.vvvv extension independently.
+% local
+% -spec xav_gen_fpx_ops(list()) -> list().
+xav_gen_fpx_ops(Acc) ->
+    R = [0, 7, 8, 15],
+    Rr = [R, R],
+    Rrr = [R, R, R],
+    _Th1 = Acc,
+    _Th2 = xav_gen_cross(215, Rrr, _Th1),
+    _Th3 = xav_gen_cross(216, Rrr, _Th2),
+    _Th4 = xav_gen_cross(217, Rr, _Th3),
+    _Th5 = xav_gen_cross(218, Rr, _Th4),
+    _Th6 = xav_gen_cross(219, Rr, _Th5),
+    _Th7 = xav_gen_cross(220, [R, [0, 8, 15]], _Th6),
+    _Th8 = xav_gen_cross(221, [R, R, [0, 136, 221, 255]], _Th7),
+    _Th9 = xav_gen_cross(222, Rr, _Th8),
+    _Th10 = xav_gen_cross(223, [R, R, [0, 3, 7]], _Th9),
+    _Th11 = xav_gen_cross(224, Rr, _Th10),
+    _Th12 = xav_gen_cross(225, Rr, _Th11),
+    _Th13 = xav_gen_cross(226, [R, R, [0]], _Th12),
+    _Th14 = xav_gen_cross(235, [[0, 3, 7, 8, 11, 15]], _Th13),
+    _Th15 = xav_gen_cross(236, [[0, 3, 7, 8, 11, 15]], _Th14),
+    _Th16 = xav_gen_cross(238, [[0, 3, 6, 7, 8, 11, 15]], _Th15),
+    ([[227], [228], [229], [230], [231], [232], [233], [234], [237]] ++ _Th16).
 
 %% Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and
 %% reserved 146, 147, 149) plus indexed-with-displacement forms (40..45, 120, 148).
@@ -527,7 +583,9 @@ xav_build_enc_code_ir() ->
         (65)(6),
         (65)(11),
         (66)(7),
-        (66)(15)
+        (66)(15),
+        (238)(6),
+        (238)(11)
     ),
     A_34 = xav_push_insts(A_33, (68)(), (75)()),
     A_35 = xav_gen_rr_ops([69, 78, 139, 189], RrPairs, A_34),
@@ -566,7 +624,7 @@ xav_build_enc_code_ir() ->
     A_49 = xav_gen_sse_mem(107, Xregs, MBases, MDisps, A_48),
     A_50 = xav_push_insts(A_49, (108)(0, 7, 8), (108)(8, 12, 15), (108)(15, 0, 12)),
     A_51 = xav_push_insts(A_50, (109)(0, 7, 8), (109)(12, 15, 0), (109)(8, 8, 15)),
-    A_52 = xav_push_insts(A_51, (110)(0, 7, 8), (110)(8, 12, 15), (110)(15, 8, 0)),
+    A_52 = xav_push_insts(A_51, (110)(0, 7, 8), (110)(8, 12, 15), (110)(15, 8, 0), (110)(15, 8, 12, 0)),
     A_53 = xav_gen_sse_mem(111, Xregs, MBases, MDisps, A_52),
     A_54 = xav_push_insts(A_53, (112)(0, 7, 0), (112)(0, 7, 1), (112)(8, 15, 0), (112)(15, 12, 1)),
     A_55 = xav_push_insts(A_54, (113)(0, 0, 0), (113)(8, 12, 15), (113)(15, 15, 15)),
@@ -606,7 +664,7 @@ xav_build_enc_code_ir() ->
     A_70 = xav_gen_sse_mem(122, Xregs, MBases, MDisps, A_69),
     A_71 = xav_push_insts(A_70, (123)(0, 7, 8), (123)(8, 12, 15), (123)(15, 0, 12)),
     A_72 = xav_push_insts(A_71, (124)(0, 7, 8), (124)(12, 15, 0), (124)(8, 8, 15)),
-    A_73 = xav_push_insts(A_72, (125)(0, 7, 8), (125)(8, 12, 15), (125)(15, 8, 0)),
+    A_73 = xav_push_insts(A_72, (125)(0, 7, 8), (125)(8, 12, 15), (125)(15, 8, 0), (125)(0, 15, 8, 0)),
     A_74 = xav_gen_sse_mem(126, Xregs, MBases, MDisps, A_73),
     A_75 = xav_gen_sse_mem(127, Xregs, MBases, MDisps, A_74),
     A_76 = xav_gen_sse_mem(128, Xregs, MBases, MDisps, A_75),
@@ -1227,7 +1285,29 @@ xav_run_check_enc_vs_gas_quiet(Comp, Td) ->
             end
     end.
 
-%% Check code size before the disassembly comparison, even on hosts without assembler tools.
+%% Pin every W13-D opcode against independently assembled bytes, including reversed F16C narrow ModRM operands.
+% local
+% !caps: (!fs !exec)
+% -spec xav_check_fpx_encoding(string(), string()) -> {boolean(), string()}.
+xav_check_fpx_encoding(Comp, Td) ->
+    Path = xav_path_join(Td, "enc_fpx.elf"),
+    Args = ("(((0 \"_start\") (215 15 8 12) (216 0 15 8) (217 15 8) (218 0 15) (219 8 0) (220 15 8) " ++ "(221 8 15 136) (222 12 0) (223 15 8 3) (224 0 8) (225 15 8) (226 15 0 0) " ++ "(110 15 8 12 0) (125 0 15 8 0) (21)) ((46 1)) 0)"),
+    Hex = ("c442b9bdfcc4c201bdc066450ff5f866410f60c766440f68c066410f71e708" ++ "450fc6c78866440f6be0450fc2f80366410fdfc0c4427913f8c4c3791dc700c442b9b8fcc4c201b8c0c3"),
+    {values, Ok, Msg} = xav_run_cmd(
+        [Comp, "--call", "xa-emit-elf-packed", "--args", Args, "--out-elf", Path],
+        "numeric SIMD x86 encoder fixture"
+    ),
+    case (Ok =:= nil orelse Ok =:= []) of
+        true -> {values, nil, Msg};
+        false ->
+            Raw = read_file(Path),
+            case ((al_len(Raw) >= 255) andalso al_truthy(xav_enc_hex_at_p(Raw, 192, Hex, 0))) of
+                true -> {values, true, "fpx_bytes=OK"};
+                false -> {values, nil, "numeric SIMD x86 fixture: text bytes differ"}
+            end
+    end.
+
+%% Check exact bytes and code size before disassembly comparison, even on hosts without assembler tools.
 % !caps: (!fs !exec)
 % -spec xav_run_check_encoder_quiet(string(), string()) -> any().
 xav_run_check_encoder_quiet(Comp, Td) ->
@@ -1235,10 +1315,15 @@ xav_run_check_encoder_quiet(Comp, Td) ->
     case (Ok =:= nil orelse Ok =:= []) of
         true -> {values, nil, Msg, nil};
         false ->
-            {values, OkG, GasMsg, SkipMsg} = xav_run_check_enc_vs_gas_quiet(Comp, Td),
-            case al_truthy(OkG) of
-                true -> {values, true, (Msg ++ " " ++ GasMsg), SkipMsg};
-                false -> {values, nil, GasMsg, SkipMsg}
+            {values, OkF, FpxMsg} = xav_check_fpx_encoding(Comp, Td),
+            case (OkF =:= nil orelse OkF =:= []) of
+                true -> {values, nil, FpxMsg, nil};
+                false ->
+                    {values, OkG, GasMsg, SkipMsg} = xav_run_check_enc_vs_gas_quiet(Comp, Td),
+                    case al_truthy(OkG) of
+                        true -> {values, true, (Msg ++ " " ++ FpxMsg ++ " " ++ GasMsg), SkipMsg};
+                        false -> {values, nil, GasMsg, SkipMsg}
+                    end
             end
     end.
 

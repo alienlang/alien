@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 155 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 158 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -554,6 +554,33 @@ func xaObjWasmEncImports(is any, acc any) any {
 	}
 }
 
+// Validate non-shared linear memory limits (1 <= mn <= mx <= 65536).
+func xaObjWasmCheckMemLimits(mn any, mx any) any {
+	if ((!numberp(mn)) || (mn < 1)) {
+		panic(alCat("xa-obj-wasm: invalid memory min pages ", alStr(mn)))
+	} else if ((!numberp(mx)) || (mx < mn) || (mx > 65536)) {
+		panic(alCat("xa-obj-wasm: invalid memory max pages ", alStr(mx), " (min ", alStr(mn), ")"))
+	} else {
+		return true
+	}
+}
+
+// Encode one non-shared linear memory import `(module field min max)` (kind 0x02, limits flag 0x01 = min+max).
+func xaObjWasmEncMemImport(mi any, acc any) any {
+	md := nth(0, mi)
+	fl := nth(1, mi)
+	mn := nth(2, mi)
+	mx := nth(3, mi)
+	if ((!stringp(md)) || (alLen(md) == 0)) {
+		panic("xa-obj-wasm: mem-import module must be a non-empty string")
+	} else if ((!stringp(fl)) || (alLen(fl) == 0)) {
+		panic("xa-obj-wasm: mem-import field must be a non-empty string")
+	} else {
+		xaObjWasmCheckMemLimits(mn, mx)
+		return xaObjWasmLimits(mn, mx, alCons(2, xaObjWasmName(fl, xaObjWasmName(md, acc))))
+	}
+}
+
 // Encode the function section (type index per defined function).
 func xaObjWasmEncFuncsec(fs any, acc any) any {
 	if (fs == nil) {
@@ -751,6 +778,22 @@ func xaObjWasmEmit(spec any) any {
 	funcs := xaObjWasmSpecGet(spec, alSym("funcs"))
 	table := xaObjWasmSpecGet(spec, alSym("table"))
 	memory := xaObjWasmSpecGet(spec, alSym("memory"))
+	memImport := xaObjWasmSpecGet(spec, alSym("mem-import"))
+	_ = func() any { if ((!(memory == nil)) && (!(memImport == nil))) { return func() any { panic("xa-obj-wasm: cannot both import and define linear memory") }() }; return true }()
+	_ = func() any { if (memory == nil) { return true }; return xaObjWasmCheckMemLimits(nth(0, memory), nth(1, memory)) }()
+	impCnt := alWrap((xaObjWasmLen(imports) + func() any { if (memImport == nil) { return 0 }; return 1 }()))
+	impBody := func() any {
+		if (impCnt == 0) {
+			return nil
+		} else {
+			b0 := xaObjWasmEncImports(imports, xaObjWasmUleb(impCnt, nil))
+			if (memImport == nil) {
+				return b0
+			} else {
+				return xaObjWasmEncMemImport(memImport, b0)
+			}
+		}
+	}()
 	tags := xaObjWasmSpecGet(spec, alSym("tags"))
 	globals := xaObjWasmSpecGet(spec, alSym("globals"))
 	exports := xaObjWasmSpecGet(spec, alSym("exports"))
@@ -768,12 +811,7 @@ func xaObjWasmEmit(spec any) any {
 		(!(types == nil)),
 		a0,
 	)
-	a2 := xaObjWasmSection(
-		2,
-		xaObjWasmEncImports(imports, xaObjWasmUleb(xaObjWasmLen(imports), nil)),
-		(!(imports == nil)),
-		a1,
-	)
+	a2 := xaObjWasmSection(2, impBody, (impCnt > 0), a1)
 	a3 := xaObjWasmSection(
 		3,
 		xaObjWasmEncFuncsec(funcs, xaObjWasmUleb(xaObjWasmLen(funcs), nil)),
@@ -2135,12 +2173,115 @@ func xaObjWasmPpCopySelftest() any {
 	)
 }
 
+// Verify memory-import binary encoding (alone, alongside function imports, and >256 MiB max pages).
+func xaObjWasmMemImportSelftest() any {
+	onlyMem := xaObjWasmEmit([]any{alCons(alSym("mem-import"), []any{"env", "memory", 16, 4096})})
+	withFn := xaObjWasmEmit(
+		[]any{
+			alCons(alSym("types"), []any{[]any{nil, nil}}),
+			alCons(alSym("imports"), []any{[]any{"env", "p", 0}}),
+			alCons(alSym("mem-import"), []any{"env", "memory", 64, 32768}),
+		},
+	)
+	bigDef := xaObjWasmEmit([]any{alCons(alSym("memory"), []any{16, 65536})})
+	return xaObjWasmPpCheck(
+		[]any{
+			[]any{
+				"mem-import-only",
+				onlyMem,
+				[]any{
+					0,
+					97,
+					115,
+					109,
+					1,
+					0,
+					0,
+					0,
+					2,
+					17,
+					1,
+					3,
+					101,
+					110,
+					118,
+					6,
+					109,
+					101,
+					109,
+					111,
+					114,
+					121,
+					2,
+					1,
+					16,
+					128,
+					32,
+				},
+			},
+			[]any{
+				"mem-import-with-fn",
+				withFn,
+				[]any{
+					0,
+					97,
+					115,
+					109,
+					1,
+					0,
+					0,
+					0,
+					1,
+					4,
+					1,
+					96,
+					0,
+					0,
+					2,
+					26,
+					2,
+					3,
+					101,
+					110,
+					118,
+					1,
+					112,
+					0,
+					0,
+					3,
+					101,
+					110,
+					118,
+					6,
+					109,
+					101,
+					109,
+					111,
+					114,
+					121,
+					2,
+					1,
+					64,
+					128,
+					128,
+					2,
+				},
+			},
+			[]any{"mem-def-65536", bigDef, []any{0, 97, 115, 109, 1, 0, 0, 0, 5, 6, 1, 1, 16, 128, 128, 4}},
+		},
+		nil,
+	)
+}
+
 // CLI entry (`alien-compiler --call xa-obj-wasm-pp-selftest-cli`) failing unless every post-pass case passes.
 // !caps: !io
 func xaObjWasmPpSelftestCli() any {
-	bad := xaAppendFast(xaObjWasmPpSelftest(), xaObjWasmPpCopySelftest())
+	bad := xaAppendFast(
+		xaObjWasmPpSelftest(),
+		xaAppendFast(xaObjWasmPpCopySelftest(), xaObjWasmMemImportSelftest()),
+	)
 	if (bad == nil) {
-		print("[PASS] wasm body post-pass self-test (35 cases)")
+		print("[PASS] wasm body post-pass self-test (38 cases)")
 		return 0
 	} else {
 		panic(alCat("wasm body post-pass self-test failed: ", formatSexp(bad)))

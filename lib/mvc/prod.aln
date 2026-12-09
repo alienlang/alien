@@ -22,7 +22,7 @@
     MvcProdHandle
     mvc-prod-port mvc-prod-origin mvc-prod-h3-pub mvc-prod-repo mvc-prod-broker mvc-prod-unified
     mvc-prod-telemetry mvc-prod-storage mvc-prod-mail-transport mvc-prod-webhooks mvc-prod-stopped-p
-    mvc-serve-prod mvc-serve-prod-ex mvc-serve-prod-ext mvc-serve-prod-ext-ex
+    mvc-serve-prod mvc-serve-prod-ex mvc-serve-prod-ext mvc-serve-prod-ext-ex mvc-serve-prod-wrapped
     mvc-prod-drain-stop mvc-prod-await-stop mvc-prod-start-mail-jobs)
 
   (import result :as res)
@@ -390,6 +390,61 @@
                 ((res/Err e) (res/Err e))
                 ((res/Ok uh-th)
                  (res/Ok (make-mvcprodhandle (car uh-th) (cdr uh-th) st mt whp)))))))))))
+
+  ;; Pre-listen hook of mvc-serve-prod-wrapped: telemetry, then boot; a boot Err stops the just-started TelemetryHandle.
+  (def- (wrapped-pre c) ((cfg MvcProdCfg) (boot (fn (app/MvcRuntimeHandle) (res/Result c str) (!io !actors !try !fs-ro !fs)))
+                         (rt0 app/MvcRuntimeHandle)) -> (res/Result (pair (? tel/TelemetryHandle) c) str) (!io !actors !try !fs-ro !fs)
+    (match (boot-pre-listen-telemetry cfg rt0) ((res/Err e) (res/Err e))
+      ((res/Ok th) (match (funcall boot rt0)
+                     ((res/Err e) (if (null th) nil (tel/telemetry-stop-deadline th (fx+ (net/acr-monotonic-ns) 5000000000))) (res/Err e))
+                     ((res/Ok c1) (res/Ok (cons th c1)))))))
+
+  ;; Apply f to x and the remaining arguments (keeps indirect calls out of the hook lambdas).
+  (def- (wrapped-call c r) ((f (fn (c app/MvcServices i64 mvc/MvcCtx) r (!io !actors !try !fs-ro !fs))) (x c) (svc app/MvcServices) (id i64) (ctx mvc/MvcCtx)) -> r (!io !actors !try !fs-ro !fs)
+    (funcall f x svc id ctx))
+
+  ;; Stop hook of mvc-serve-prod-wrapped: stop c first (the initial context on an early failure), then the auxiliaries.
+  (def- (wrapped-stop c) ((stop (fn (c i64) bool (!io !actors !try))) (x c) (dl-ns i64)) -> bool (!io !actors !try) (funcall stop x dl-ns))
+
+  ;; Production boot whose action closes over a context c created by boot on the booted MvcRuntimeHandle before any
+  ;; listener exists (finite-only hosts), built like mvc-serve-prod-ext-ex over mvc-serve-unified-wrapped-ex.
+  (def (mvc-serve-prod-wrapped c) ((cfg MvcProdCfg) (ex app/MvcExtOpts) (routes router/MvcRoutes) (init c)
+                                   (boot (fn (app/MvcRuntimeHandle) (res/Result c str) (!io !actors !try !fs-ro !fs)))
+                                   (action (fn (c app/MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))
+                                   (stop (fn (c i64) bool (!io !actors !try)))
+                                   (jobs (fn (app/MvcJobsCfg mdl/MvcRepo) (? (pid sup/SupCtl)) (!io !actors !try !fs-ro !fs))))
+      -> (res/Result (pair MvcProdHandle c) str) (!io !actors !try !fs-ro !fs)
+    (let* ((st-r (init-storage (mvcprodcfg-storage cfg))) (dl0 (fx+ (net/acr-monotonic-ns) 5000000000))
+           (stp (match st-r ((res/Ok p) p) ((res/Err _) (cons nil nil)))) (st (car stp)) (owns-st (cdr stp))
+           (mt-pair (init-mail (mvcprodcfg-mail cfg))) (mt (car mt-pair)) (owns-mt (cdr mt-pair))
+           (wh-r (match st-r ((res/Err e) (res/Err e)) ((res/Ok _) (init-webhooks cfg)))))
+      (match wh-r
+        ((res/Err e) (wrapped-stop stop init dl0) (stop-aux-resources nil nil st owns-st mt owns-mt nil dl0) (res/Err e))
+        ((res/Ok whp)
+         (let ((ocell (if (and (not (null (mvcprodcfg-telemetry cfg)))
+                               (fx= (unified/unifiedservercfg-port (appu/mvctransportcfg-unified (mvcprodcfg-transport cfg))) 0))
+                        (spawn (lambda () -> bool (origin-cell-loop nil)) nil) nil)))
+           (match (appu/mvc-serve-unified-wrapped-ex (mvcprodcfg-app-cfg cfg) ex (mvcprodcfg-transport cfg)
+                    (mvcprodcfg-enable-os-signals cfg) routes (let (((init-th (? tel/TelemetryHandle)) nil)) (cons init-th init))
+                    (lambda ((rt0 app/MvcRuntimeHandle)) -> (res/Result (pair (? tel/TelemetryHandle) c) str) (wrapped-pre cfg boot rt0))
+                    (lambda ((pc (pair (? tel/TelemetryHandle) c)) (rt app/MvcRuntimeHandle) (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+                      (dispatch-prod-req cfg ex (car pc) ocell mt rt
+                        (lambda ((_rt app/MvcRuntimeHandle) (_req wt/WebReq) (_env wt/ReqEnv)) -> (? wt/WebResp) nil)
+                        (lambda ((svc app/MvcServices) (id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp (wrapped-call action (cdr pc) svc id ctx))
+                        req env))
+                    jobs
+                    (lambda ((pc (pair (? tel/TelemetryHandle) c)) (_rt app/MvcRuntimeHandle) (_port i64) (origin str))
+                        -> (res/Result (pair (? tel/TelemetryHandle) c) str)
+                      (let ((th0 (car pc)))
+                        (if (or (null th0) (null ocell)) (res/Ok pc)
+                          (if (origin-cell-set ocell origin (origin-authority origin))
+                            (res/Ok (cons (tel/telemetry-handle-with-origin th0 origin (origin-authority origin)) (cdr pc)))
+                            (res/Err "mvc-prod: failed to publish post-bind telemetry origin")))))
+                    (lambda ((pc (pair (? tel/TelemetryHandle) c)) (dl-ns i64)) -> bool
+                      (wrapped-stop stop (cdr pc) dl-ns)
+                      (stop-aux-resources (car pc) ocell st owns-st mt owns-mt whp dl-ns)))
+             ((res/Err e) (res/Err e))
+             ((res/Ok uh-pc) (res/Ok (cons (make-mvcprodhandle (car uh-pc) (car (cdr uh-pc)) st mt whp) (cdr (cdr uh-pc)))))))))))
 
   ;; Boot a Wave 6.5 production stack with an optional pre-MVC hook for binary multipart uploads or raw webhooks.
   ;; Hook responses bypass MVC dispatch and MvcExtOpts; prefer mvc-serve-prod-ex when no pre-MVC hook is needed.

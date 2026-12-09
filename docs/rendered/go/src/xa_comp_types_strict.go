@@ -1448,7 +1448,7 @@ func xaGtypEvalVecrefSlot(hn any, arg0 any, idx any, t0 any, arg_vals any, env a
 	} else if (stringp(t0) && alTruthy(xaTypIsStructP(t0))) {
 		tm := xaSbGetVal(alCat(" ?typmeta:", alSub(t0, 7, alLen(t0))), st0)
 		if ((!(tm == nil)) && (nth(3, tm) == nil) && (idx <= xaListLen(nth(2, tm)))) {
-			return alCons(xaGtypRawEval(nth((idx - 1), nth(2, tm)), nil, st0, nil), dyn1)
+			return alCons(xaGtypRawEval(nth((idx - 1), nth(2, tm)), xaGtypTmOwnTmap(tm), st0, nil), dyn1)
 		} else {
 			return xaGtypNomAtType(t0, idx, tm, st0, dyn1)
 		}
@@ -1716,7 +1716,8 @@ func xaGtypApplyKnownEmptyP(remVals any, remOrig any, env any, state any, subst 
 }
 
 // Check an `apply`-shaped call (`apply` or strict-mode `spawn`) against callee type `ft0`: rejects non-function or
-// `functionp`-refined rigid callables with arguments, rejects untyped callables receiving typed `(pid ...)` under
+// `functionp`-refined rigid callables with arguments (in every mode once the instance owes a negative effect
+// obligation, `xa-gtyp-tp-fn-neg-chk`), rejects untyped callables receiving typed `(pid ...)` under
 // `--strict-types`, reconstructs positional arg types when typed pids participate, and checks claims/effects.
 func xaGtypEvalApplyLike(hn any, args_orig any, arg_vals any, env any, state any, dyn any) any {
 	ft0 := xaGtypDeref(alHead(arg_vals), alHead(dyn))
@@ -1732,6 +1733,7 @@ func xaGtypEvalApplyLike(hn any, args_orig any, arg_vals any, env any, state any
 				))))) {
 				panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": cannot ", alCat(hn, alCat(" functionp-refined type parameter of type ", alCat(xaGtypFmtEval(ft0, alHead(dyn), nil), " with arguments under --strict-types")))))))
 			} else {
+				_ng := xaGtypTpFnNegChk(hn, ft0, state, alHead(dyn))
 				_sl0 := func() any { if pairp(args_orig) { return xaGtypChkStrictLamArgs([]any{alHead(args_orig)}, nil, state, dyn) }; return true }()
 				return alCons(func() any {
 					if alEqual(hn, "spawn") {
@@ -1791,13 +1793,13 @@ func xaGtypEvalApplyLike(hn any, args_orig any, arg_vals any, env any, state any
 				} else {
 					tl := xaGtypDeref(alTail(xaGtypSplitLast(alTail(arg_vals), nil)), alHead(dyn))
 					_rt := func() any { if (alTruthy(alVecRef(state, 10)) && pairp(tl) && alEqual(alHead(tl), "tp")) { return func() any { panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": ", alCat(hn, alCat(" spread argument must be a typed list under --strict-types, got ", xaGtypFmtEval(tl, alHead(dyn), nil))))))) }() }; return true }()
-					dyn1 := xaGtypChkApplyClaims(alTail(arg_vals), remOrig, nth(1, ft0), env, state, nth(2, ap))
+					dyn1 := xaGtypChkApplyClaims(hn, alTail(arg_vals), remOrig, nth(1, ft0), env, state, nth(2, ap))
 					return xaGtypCallFnType(hn, ft0, nth(0, ap), nth(1, ap), env, state, dyn1)
 				}
 			} else if alTruthy(xaVluTypeHasVnP(ft0, alHead(dyn))) {
 				return xaVluApplyVn(hn, ft0, args_orig, arg_vals, env, state, dyn)
 			} else {
-				dyn1 := xaGtypChkApplyClaims(alTail(arg_vals), remOrig, nth(1, ft0), env, state, dyn)
+				dyn1 := xaGtypChkApplyClaims(hn, alTail(arg_vals), remOrig, nth(1, ft0), env, state, dyn)
 				return xaGtypCallFnType(hn, ft0, nth(1, ft0), nil, env, state, dyn1)
 			}
 		}()

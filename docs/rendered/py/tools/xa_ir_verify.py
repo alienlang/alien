@@ -1,10 +1,20 @@
-# [Alien pure view (python) | 22 fns, 0 structs | 10 effectful]
+# [Alien pure view (python) | 34 fns, 0 structs | 17 effectful]
 # effects: sys-exec=1
 from __future__ import annotations
 # Alien semantics helpers used below
+class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
+    __slots__ = ("name",)
+    def __init__(self, name): self.name = name
+    def __repr__(self): return self.name
+_al_syms = {}
+def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
 def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -42,6 +52,8 @@ def xav_print_help():
     print("")
     print("Usage: alien-ir-verify [options]")
     print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64/AArch64 MIR at -O1 and -O2")
+    print("  --lib-dir <dir>     Library modules of a --file importing modules it does not define (flattened by the")
+    print("                      sibling alien CLI, modules beside the file first; default: the lib/ beside this tool)")
     print("  --arch <arch>       Target architecture for --file: x86-64 (default) or aarch64")
     print("  --target <triple>   Alias for --arch: x86_64-linux or aarch64-linux")
     print("  --air-file <dump>   Directly verify a dumped AIR, x86-64 MIR, or AArch64 MIR S-expression file")
@@ -69,6 +81,10 @@ def xav_print_help():
     print("  --selftest          Alias for --self-test")
     print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)")
     print("  --compiler <path>   Compiler binary (default: next to this executable)")
+    print("  --legacy-dump       Accept historical -v1 MIR dump roots (reserved; no gate passes it)")
+    print("  --strict-binding    Reject an AArch64 csp-v1 AIR binding the post-emission passes left inconsistent")
+    print("  --image <exe>       Verify linked x86-64 ELF against --air-file <dump> (rt-air-v1) or inspect layout with --x64-edge-table")
+    print("  --x64-edge-table    Print the x86-64 lowering edge table and check that every row is well formed")
     print("  --verbose, -v       Print per-target verification details")
     print("  --help, -h          Show this help message")
     return 0
@@ -127,23 +143,24 @@ def xav_fill_defaults(cfg: XaiCfgMap) -> XaiCfgMap:
 def xav_default_cfg() -> XaiCfgMap:
     m = {}
     m_2 = map_put(m, "file", None)
-    m_3 = map_put(m_2, "air-file", None)
-    m_4 = map_put(m_3, "elf-mir", None)
-    m_5 = map_put(m_4, "check-encoder", None)
-    m_6 = map_put(m_5, "self-test", None)
-    m_7 = map_put(m_6, "compiler", None)
-    m_8 = map_put(m_7, "jobs", 8)
-    m_9 = map_put(m_8, "verbose", None)
-    m_10 = map_put(m_9, "strict-unpriv", None)
-    m_11 = map_put(m_10, "arch", "x86-64")
-    m_12 = map_put(m_11, "help", None)
-    m_13 = map_put(m_12, "ct-specs", None)
-    m_14 = map_put(m_13, "ct-declass", None)
-    m_15 = map_put(m_14, "ct-level", "both")
-    m_16 = map_put(m_15, "ct-leaf", None)
-    m_17 = map_put(m_16, "ct-leaf-hex", None)
-    m_18 = map_put(m_17, "leaves", None)
-    return m_18
+    m_3 = map_put(m_2, "lib-dir", None)
+    m_4 = map_put(m_3, "air-file", None)
+    m_5 = map_put(m_4, "elf-mir", None)
+    m_6 = map_put(m_5, "check-encoder", None)
+    m_7 = map_put(m_6, "self-test", None)
+    m_8 = map_put(m_7, "compiler", None)
+    m_9 = map_put(m_8, "jobs", 8)
+    m_10 = map_put(m_9, "verbose", None)
+    m_11 = map_put(m_10, "strict-unpriv", None)
+    m_12 = map_put(m_11, "arch", "x86-64")
+    m_13 = map_put(m_12, "help", None)
+    m_14 = map_put(m_13, "ct-specs", None)
+    m_15 = map_put(m_14, "ct-declass", None)
+    m_16 = map_put(m_15, "ct-level", "both")
+    m_17 = map_put(m_16, "ct-leaf", None)
+    m_18 = map_put(m_17, "ct-leaf-hex", None)
+    m_19 = map_put(m_18, "leaves", None)
+    return m_19
 
 # Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
 def xav_parse_pos_int_loop(s: str, i: int, n: int, acc: int):
@@ -202,6 +219,11 @@ def xav_parse_args_loop(args: XaiStrList, cfg: XaiCfgMap) -> tuple[bool, Any]:
                 return cons(None, "missing value for --file")
             else:
                 return xav_parse_args_loop(tail(rem), map_put(cfg, "file", head(rem)))
+        elif al_equal(a, "--lib-dir"):
+            if (rem is None):
+                return cons(None, "missing value for --lib-dir")
+            else:
+                return xav_parse_args_loop(tail(rem), map_put(cfg, "lib-dir", head(rem)))
         elif al_equal(a, "--air-file"):
             if ((rem is None) or al_truthy(cfg.get("air-file"))):
                 return cons(None, "expected one --air-file <dump>")
@@ -250,6 +272,17 @@ def xav_parse_args_loop(args: XaiStrList, cfg: XaiCfgMap) -> tuple[bool, Any]:
                 return cons(None, "missing value for --compiler")
             else:
                 return xav_parse_args_loop(tail(rem), map_put(cfg, "compiler", head(rem)))
+        elif al_equal(a, "--legacy-dump"):
+            return xav_parse_args_loop(rem, map_put(cfg, "legacy-dump", True))
+        elif al_equal(a, "--strict-binding"):
+            return xav_parse_args_loop(rem, map_put(cfg, "strict-binding", True))
+        elif al_equal(a, "--image"):
+            if ((rem is None) or al_truthy(cfg.get("image"))):
+                return cons(None, "expected one --image <exe>")
+            else:
+                return xav_parse_args_loop(tail(rem), map_put(cfg, "image", head(rem)))
+        elif al_equal(a, "--x64-edge-table"):
+            return xav_parse_args_loop(rem, map_put(cfg, "x64-edge-table", True))
         else:
             return cons(None, ("unknown argument: " + a))
 
@@ -265,28 +298,183 @@ def xav_finish(td, t0, ok_p: bool, msg: str) -> int:
         xav_write_stderr(("IR-VERIFY FAIL (" + str(ms) + " ms): " + msg + "\n"))
         return 1
 
-# Verify a single .aln source file's AIR-H/AIR-L/MIR under AIR, AIR m4b, and AIR -O2.
+# Lowercase name of the symbol `x`, or nil.
+def xav_sym_name(x) -> str | None:
+    if symbolp(x):
+        return string_downcase(str(x))
+    else:
+        return None
+
+# Module names the forms `fs` define and import, as (defined . imported) name lists consed onto `dm` / `im`: every
+# `(module NAME ...)` (nested ones included) defines NAME, every `(import NAME ...)` (also in module bodies) imports it.
+def xav_mod_names(fs, dm, im) -> tuple[list[Any], list[Any]]:
+    if (not pairp(fs)):
+        return cons(dm, im)
+    else:
+        f = head(fs)
+        h = (xav_sym_name(head(f)) if pairp(f) else None)
+        nm = (xav_sym_name(nth(1, f)) if (stringp(h) and pairp(tail(f))) else None)
+        if (al_equal(h, "import") and stringp(nm)):
+            return xav_mod_names(tail(fs), dm, cons(nm, im))
+        elif (al_equal(h, "module") and stringp(nm)):
+            r = xav_mod_names(tail(tail(f)), cons(nm, dm), im)
+            return xav_mod_names(tail(fs), head(r), tail(r))
+        else:
+            return xav_mod_names(tail(fs), dm, im)
+
+# True when some name of `im` is missing from `dm`.
+def xav_names_missing_p(im, dm) -> bool:
+    if (im is None):
+        return None
+    elif al_truthy(xav_str_in_list_p(head(im), dm)):
+        return xav_names_missing_p(tail(im), dm)
+    else:
+        return True
+
+# True when `s` is an element of the string list `xs`.
+def xav_str_in_list_p(s: str, xs) -> bool:
+    if (xs is None):
+        return None
+    elif al_equal(s, head(xs)):
+        return True
+    else:
+        return xav_str_in_list_p(s, tail(xs))
+
+# True when the source file `lp` reads and parses and imports a module that it does not define itself (modules
+# defined in the same file are resolved by the compiler, so such a file is verified as is).
+# !caps: (!fs-ro !try)
+def xav_file_imports_p(lp: str) -> bool:
+    rf = xa_try((lambda : read_file(lp)))
+    return (
+        (
+            (
+                lambda pr:
+                    (
+                        (
+                            (lambda r: xav_names_missing_p(tail(r), head(r)))(xav_mod_names(al_at(pr, 1), None, None))
+                            if al_eq(al_at(pr, 0), sym("ok"))
+                            else None
+                        )
+                        if vecp(pr)
+                        else None
+                    )
+            )(xa_try((lambda : parse_lisp(al_at(rf, 1)))))
+            if al_eq(al_at(rf, 0), sym("ok"))
+            else None
+        )
+        if vecp(rf)
+        else None
+    )
+
+# Executable `alien` CLI beside the compiler `comp`, else beside this verifier, else nil (never a CWD-relative
+# binary, like every other default helper of this tool).
+# !caps: (!fs-ro !exec)
+def xav_sibling_cli(comp: str) -> str | None:
+    i = xav_last_slash(comp, al_wrap((al_len(comp) - 1)))
+    p1 = ((al_sub(comp, 0, i) + "/alien") if (i > 0) else ("/alien" if al_num_eq(i, 0) else ""))
+    p2 = xav_default_path(xav_self_dir(), "alien")
+    if ((al_len(p1) > 0) and al_truthy(xav_executable_p(p1))):
+        return p1
+    elif ((al_len(p2) > 0) and al_truthy(xav_executable_p(p2))):
+        return p2
+    else:
+        return None
+
+# Library directory for flattening imports: --lib-dir, else the `lib` directory beside this verifier's directory (the
+# repository's lib/ for build/alien-ir-verify) when it exists, else nil (modules beside the source only).
+# !caps: (!fs-ro !exec)
+def xav_lib_dir(cfg: XaiCfgMap) -> str | None:
+    if (not (cfg.get("lib-dir") is None)):
+        return cfg.get("lib-dir")
+    else:
+        sd = xav_self_dir()
+        i = (-1 if (sd is None) else xav_last_slash(sd, al_wrap((al_len(sd) - 1))))
+        p = ((al_sub(sd, 0, i) + "/lib") if (i > 0) else "")
+        st = (sys_stat(p) if (al_len(p) > 0) else None)
+        if ((not (st is None)) and al_truthy(nth(3, st))):
+            return p
+        else:
+            return None
+
+# The configuration the --file dump steps use. The compiler resolves no module paths, so a source that imports a
+# module it does not define is first flattened to one file by the `alien` CLI (`--expand-macros`, modules beside the
+# source, then the library directory) under `td`; "file" then names that copy and "file-label" the original. Returns
+# (ok . cfg-or-msg).
+# !caps: (!fs-ro !exec !try)
+def xav_resolve_file_cfg(cfg: XaiCfgMap, td: str) -> tuple[bool, Any]:
+    lp = cfg.get("file")
+    if ((lp is None) or
+        (not al_truthy(xav_file_exists_p(lp))) or
+        (not al_truthy(xav_file_imports_p(lp)))):
+        return cons(True, cfg)
+    else:
+        cli = xav_sibling_cli(cfg.get("compiler"))
+        ld = xav_lib_dir(cfg)
+        out = xav_path_join(td, "flat_src.aln")
+        if (cli is None):
+            return cons(
+                None,
+                (lp + " imports modules, but no alien CLI was found next to the compiler or this verifier")
+            )
+        else:
+            ok, msg = xav_run_cmd(
+    append(
+        [cli, "--compiler", cfg.get("compiler")],
+        (None if (ld is None) else ["--lib-dir", ld]),
+        ["--file", lp, "--expand-macros", "--out", out]
+    ),
+    ("flatten imports of " + lp)
+)
+            if al_truthy(ok):
+                return cons(True, map_put(map_put(cfg, "file", out), "file-label", lp))
+            else:
+                return cons(None, ((msg + " (pass --lib-dir <dir> for library modules)") if (ld is None) else msg))
+
+# The --file path to report: the original source when its flattened copy is the one verified.
+def xav_file_label(cfg: XaiCfgMap) -> str:
+    if (cfg.get("file-label") is None):
+        return cfg.get("file")
+    else:
+        return cfg.get("file-label")
+
+# Verify a source file's AIR-H, AIR-L, and MIR in both baseline and shaken -O2 builds.
 # !caps: (!io !fs-ro !exec !try)
 def xav_run_file_mode(cfg: XaiCfgMap, td: str, t0) -> int:
     comp = cfg.get("compiler")
     lp = cfg.get("file")
+    lbl = xav_file_label(cfg)
     if (not al_truthy(xav_file_exists_p(lp))):
         return xav_finish(td, t0, None, ("source file not found: " + lp))
     else:
         rt_tbls = xav_make_rt_tables_opts(cfg.get("strict-unpriv"))
         ok1, m1, af1, mf1, mi1 = xav_verify_lisp_air_rt(comp, lp, td, "file_air", None, rt_tbls)
         if (ok1 is None):
-            return xav_finish(td, t0, None, (lp + " (AIR): " + m1))
+            return xav_finish(td, t0, None, (lbl + " (AIR): " + m1))
         else:
             ok2, m2, af2, mf2, mi2 = xav_verify_lisp_air_rt(comp, lp, td, "file_m4b", True, rt_tbls)
             if (ok2 is None):
-                return xav_finish(td, t0, None, (lp + " (AIR m4b): " + m2))
+                return xav_finish(td, t0, None, (lbl + " (AIR m4b): " + m2))
             else:
                 ok3, m3, af3, mf3, mi3 = xav_verify_lisp_air_o2_rt(comp, lp, td, "file_air_o2", rt_tbls)
                 if (ok3 is None):
-                    return xav_finish(td, t0, None, (lp + " (AIR -O2): " + m3))
+                    return xav_finish(td, t0, None, (lbl + " (AIR -O2): " + m3))
                 else:
-                    return xav_finish(td, t0, True, ("file=" + lp + " air(air_fns=" + str(af1) + ",mir_fns=" + str(mf1) + ",mir_insts=" + str(mi1) + ")" + " air-m4b(air_fns=" + str(af2) + ",mir_fns=" + str(mf2) + ",mir_insts=" + str(mi2) + ")" + " air-o2(air_fns=" + str(af3) + ",mir_fns=" + str(mf3) + ",mir_insts=" + str(mi3) + ")"))
+                    ok4, m4, af4, mf4, mi4 = xav_verify_lisp_air_m4b_o2_rt(comp, lp, td, "file_air_m4b_o2", rt_tbls)
+                    if (ok4 is None):
+                        return xav_finish(td, t0, None, (lbl + " (AIR m4b -O2): " + m4))
+                    else:
+                        return xav_finish(td, t0, True, ("file=" + lbl + " air(air_fns=" + str(af1) + ",mir_fns=" + str(mf1) + ",mir_insts=" + str(mi1) + ")" + " air-m4b(air_fns=" + str(af2) + ",mir_fns=" + str(mf2) + ",mir_insts=" + str(mi2) + ")" + " air-o2(air_fns=" + str(af3) + ",mir_fns=" + str(mf3) + ",mir_insts=" + str(mi3) + ")" + " air-m4b-o2(air_fns=" + str(af4) + ",mir_fns=" + str(mf4) + ",mir_insts=" + str(mi4) + ")"))
+
+# Source-file mode for the selected --arch, after imports are resolved (xav-resolve-file-cfg).
+# !caps: (!io !fs-ro !exec !try)
+def xav_run_file_modes(cfg: XaiCfgMap, td: str, t0) -> int:
+    rc = xav_resolve_file_cfg(cfg, td)
+    if (not al_truthy(head(rc))):
+        return xav_finish(td, t0, None, tail(rc))
+    elif al_equal(cfg.get("arch"), "aarch64"):
+        return xav_a64_run_file_mode(tail(rc), td, t0)
+    else:
+        return xav_run_file_mode(tail(rc), td, t0)
 
 # Split one --ct-check value into specs: a comma at bracket depth 0 starts a new spec only when the next segment
 # names a function ("fn:..."), so "f:0s,1s" stays one spec and "f:0s,1s,g:0x" yields two.
@@ -435,17 +623,25 @@ def xav_run_ct_mode(cfg0: XaiCfgMap, t0) -> int:
             if (head(td_res) is None):
                 return xav_err(tail(td_res))
             else:
-                r = xcb_run_file(
-                    cfg.get("compiler"),
-                    cfg.get("file"),
-                    tail(td_res),
-                    specs,
-                    lvl,
-                    dc,
-                    al_equal(isa, "aarch64")
+                rc = xav_resolve_file_cfg(cfg, tail(td_res))
+                r = (
+                    xcb_run_file(
+                        cfg.get("compiler"),
+                        tail(rc).get("file"),
+                        tail(td_res),
+                        specs,
+                        lvl,
+                        dc,
+                        al_equal(isa, "aarch64")
+                    )
+                    if al_truthy(head(rc))
+                    else None
                 )
                 xav_rm_rf(tail(td_res))
-                return xav_ct_summary(r, isa, "-O1 and -O2", lvl)
+                if al_truthy(head(rc)):
+                    return xav_ct_summary(r, isa, "-O1 and -O2", lvl)
+                else:
+                    return xav_err(tail(rc))
 
 # Dispatch binary binding before the dump-only and CT modes so it cannot accidentally report their PASS.
 # local
@@ -474,6 +670,60 @@ def xav_run_elf_mir_mode(cfg: XaiCfgMap, t0) -> int:
             err = xav_elf_bind_files(elf, mir, comp, tail(td))
             return xav_finish(tail(td), t0, al_equal(err, ""), ("packed ELF text and jump-table bytes match verified MIR" if al_equal(err, "") else err))
 
+# `--x64-edge-table`: print the x86-64 lowering edge table and every runtime name it accounts for as S-expressions
+# (read by tests/compiler/w13_x64_edge_table_test.aln), passing only when every row is well formed; with
+# `--image <exe>` also print the linked-image layout (xav-elf-image-layout) and require a supported one.
+# local
+# !caps: (!io !fs-ro !exec)
+def xav_run_x64_edge_table_mode(cfg: XaiCfgMap, t0) -> int:
+    rows = xav_x64_lower_edges()
+    err0 = xav_x64_lower_edges_err(rows)
+    img = cfg.get("image")
+    uerr = (xav_fpre_decoder_unit_tests() if (al_equal(err0, "") and (img is None)) else "")
+    lay = (
+        None
+        if ((img is None) or (not al_truthy(xav_file_exists_p(img))))
+        else xav_elf_image_layout(read_file(img))
+    )
+    err = (err0 if (not al_equal(err0, "")) else (uerr if (not al_equal(uerr, "")) else (("unsupported linked image layout: " + img) if ((not (img is None)) and ((lay is None) or al_num_eq(al_at(lay, 0), 0))) else "")))
+    print(
+        format_sexp(
+            [
+                sym("x64-lower-edges"),
+                cons(sym("rows"), rows),
+                cons(sym("names"), xav_x64_lower_edge_names(rows, None))
+            ]
+        )
+    )
+    if (lay is None):
+        None
+    else:
+        print(format_sexp([sym("image-layout"), al_at(lay, 0), al_at(lay, 1), al_at(lay, 2), al_at(lay, 3), al_at(lay, 4)]))
+    return xav_finish(None, t0, al_equal(err, ""), (("x64-edge-table rows=" + str(xav_list_len(rows))) if al_equal(err, "") else err))
+
+# `--air-file <dump> --image <exe>`: verify a linked x86-64 ELF against its `(rt-air-v1 ...)` MIR dump.
+# local
+# !caps: (!io !fs !exec !try)
+def xav_run_image_mode(cfg: XaiCfgMap, t0) -> int:
+    img = cfg.get("image")
+    ap = cfg.get("air-file")
+    comp = cfg.get("compiler")
+    if (ap is None):
+        return xav_err("--image requires --air-file <dump> or --x64-edge-table")
+    elif (not al_truthy(xav_file_exists_p(img))):
+        return xav_err(("ELF image not found: " + img))
+    elif (not al_truthy(xav_file_exists_p(ap))):
+        return xav_err(("MIR dump not found: " + ap))
+    elif (not al_truthy(xav_executable_p(comp))):
+        return xav_err(("encoder compiler not executable: " + comp))
+    else:
+        td = xav_mktemp_dir()
+        if (not al_truthy(head(td))):
+            return xav_err(tail(td))
+        else:
+            err = xav_fpre_verify_image_files(img, ap, comp, tail(td))
+            return xav_finish(tail(td), t0, al_equal(err, ""), (("linked image verified: " + img) if al_equal(err, "") else err))
+
 # Exported CLI entrypoint dispatching dump, binary binding, source and self-test modes.
 # !caps: (!io !fs !exec !actors !try)
 def xa_cli_main():
@@ -485,6 +735,13 @@ def xa_cli_main():
         cfg = xav_fill_defaults(tail(pres))
         if al_truthy(cfg.get("help")):
             return xav_print_help()
+        elif (al_truthy(cfg.get("x64-edge-table")) and
+            (al_truthy(cfg.get("air-file")) or al_truthy(cfg.get("elf-mir")) or al_truthy(cfg.get("file")))):
+            return xav_err("--x64-edge-table cannot verify a MIR dump or Alien source")
+        elif al_truthy(cfg.get("x64-edge-table")):
+            return xav_run_x64_edge_table_mode(cfg, t0)
+        elif al_truthy(cfg.get("image")):
+            return xav_run_image_mode(cfg, t0)
         elif al_truthy(cfg.get("elf-mir")):
             return xav_run_elf_mir_mode(cfg, t0)
         elif (not (cfg.get("ct-leaf") is None)):
@@ -502,7 +759,9 @@ def xa_cli_main():
             return xav_run_ct_mode(cfg, t0)
         elif (not (cfg.get("air-file") is None)):
             ap = cfg.get("air-file")
-            rt_tbls = xav_make_rt_tables_opts(cfg.get("strict-unpriv"))
+            rt0 = xav_make_rt_tables_opts(cfg.get("strict-unpriv"))
+            rt1 = (xav_a64_csp_legacy_tbls(rt0) if al_truthy(cfg.get("legacy-dump")) else rt0)
+            rt_tbls = (xav_a64_csp_strict_tbls(rt1) if al_truthy(cfg.get("strict-binding")) else rt1)
             ok, msg, af, mf, mi = xav_a64_verify_air_file_rt(ap, rt_tbls)
             if al_truthy(ok):
                 return xav_finish(None, t0, True, ("air-file=" + ap + " air_fns=" + str(af) + " mir_fns=" + str(mf) + " mir_insts=" + str(mi)))
@@ -522,15 +781,12 @@ def xa_cli_main():
                     td = tail(td_res)
                     if al_truthy(cfg.get("self-test")):
                         ok, msg = xav_run_self_test(comp, td, cfg.get("verbose"), cfg.get("jobs"))
-                        sip_err = (xav_sip_selftest(comp, td) if al_truthy(ok) else "")
-                        return xav_finish(td, t0, (al_equal(sip_err, "") if al_truthy(ok) else None), (msg if (not al_truthy(ok)) else ((msg + " elf_mir_binding=OK") if al_equal(sip_err, "") else ("ELF/MIR binding self-test: " + sip_err))))
+                        return xav_finish(td, t0, ok, msg)
                     elif al_truthy(cfg.get("check-encoder")):
                         ok, msg = xav_run_check_encoder(comp, td)
                         return xav_finish(td, t0, ok, msg)
-                    elif al_equal(cfg.get("arch"), "aarch64"):
-                        return xav_a64_run_file_mode(cfg, td, t0)
                     else:
-                        return xav_run_file_mode(cfg, td, t0)
+                        return xav_run_file_modes(cfg, td, t0)
         else:
             xav_print_help()
             return 1

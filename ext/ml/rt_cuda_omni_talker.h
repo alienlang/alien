@@ -33,7 +33,7 @@
  * graph replay is bit-identical to eager execution.
  *
  * RT_OT_PTX is generated from ot_kernels.cu below via
- * tools/scripts/verify_ptx_repro.py --write rt_cuda_omni_talker
+ * tools/scripts/verify-ptx-repro.aln --write rt_cuda_omni_talker
  * (nvcc 12.8 -ptx -arch=sm_80 -std=c++17 -O3; 0 spills and 0 stack on sm_80 & sm_90).
  * ------------------------------------------------------------------------- */
 

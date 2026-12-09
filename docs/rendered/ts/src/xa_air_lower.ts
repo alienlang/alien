@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 236 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 237 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1022,7 +1022,8 @@ export function xaAirLEmitT(st: unknown): unknown {
 /** Emit an immediate `h.const` for 61-bit fixnums, or intern wider integers as `bigint` module data. */
 export function xaAirLEmitInt(n: unknown, st: unknown): unknown {
   if (al_truthy(xaAirLFixnumFits(n))) {
-    return xaAirLEmit1("v", "val", "h.const", [[sym("imm-i"), n]], st);
+    const r = xaAirLEmit1("v", "val", "h.const", [[sym("imm-i"), n]], st);
+    return cons(head(r), xaVlinSvPutCi(head(r), n, tail(r)));
   } else {
     const dr = xaAirLInternData("bi_", "bigint", ("B:" + numberToString(n)), n, st);
     return xaAirLEmit1Facts("v", "val", "h.const", [[sym("imm-data"), head(dr)]], [["kind", "bigint"]], tail(dr));
@@ -1182,7 +1183,8 @@ export function xaAirLEmitPairDataSrc(src: unknown, p0: unknown, st: unknown): u
 export function xaAirLEmitVecDataSrc(src: unknown, v0: unknown, st: unknown): unknown {
   const v = xaAirLMaterializeVecLits(v0);
   const dr = xaAirLIdentData("vec_", "vec", src, v, st);
-  return xaAirLEmit1Facts("v", "val", "h.const", [[sym("imm-data"), head(dr)]], [["kind", "vec"]], tail(dr));
+  const r = xaAirLEmit1Facts("v", "val", "h.const", [[sym("imm-data"), head(dr)]], [["kind", "vec"]], tail(dr));
+  return cons(head(r), xaVlinSvPutVs(head(r), 104n, al_len(v), tail(r)));
 }
 
 /** Emit a constant vector literal keyed by `v0`'s own object identity. */
@@ -3075,6 +3077,21 @@ export function xaAirLTernaryHOp(hn: unknown): unknown {
   }
 }
 
+/** Map explicit fused arithmetic and binary16 conversions to their pure boxed entry points. */
+export function xaAirLW13FpBuiltin(hn: unknown): unknown {
+  if (al_equal(hn, "f64-fma")) {
+    return [3n, 3n, "rt_b_f64_fma", null];
+  } else if (al_equal(hn, "f32-fma")) {
+    return [3n, 3n, "rt_b_f32_fma", null];
+  } else if (al_equal(hn, "f16-bits->f32")) {
+    return [1n, 1n, "rt_b_f16_bits_to_f32", null];
+  } else if (al_equal(hn, "f32->f16-bits")) {
+    return [1n, 1n, "rt_b_f32_to_f16_bits", null];
+  } else {
+    return null;
+  }
+}
+
 /** Returns `(list min-args max-args rt-name cap-or-nil)` for builtins with first byte `< 109` (`_`..`l`), else nil. */
 export function xaAirLRtBuiltinLo(hn: unknown): unknown {
   if (al_equal(hn, "len")) {
@@ -3255,6 +3272,14 @@ export function xaAirLRtBuiltinLo(hn: unknown): unknown {
     return [4n, 4n, "rt_b_crc32c_u8_vec", null];
   } else if (al_equal(hn, "crc32c-str")) {
     return [4n, 4n, "rt_b_crc32c_str", null];
+  } else if (al_equal(hn, "crc32-ieee-u8-vec")) {
+    return [4n, 4n, "rt_b_crc32_ieee_u8_vec", null];
+  } else if (al_equal(hn, "crc32-ieee-str")) {
+    return [4n, 4n, "rt_b_crc32_ieee_str", null];
+  } else if (al_equal(hn, "adler32-update")) {
+    return [4n, 4n, "rt_b_adler32_update", null];
+  } else if (al_equal(hn, "adler32-combine")) {
+    return [3n, 3n, "rt_b_adler32_combine", null];
   } else if (al_equal(hn, "fd-fdatasync")) {
     return [1n, 1n, "rt_b_fd_fdatasync", "fs-rw"];
   } else if (al_equal(hn, "fd-ftruncate")) {
@@ -3340,7 +3365,7 @@ export function xaAirLRtBuiltinLo(hn: unknown): unknown {
   } else if (al_equal(hn, "__xa_str_range_eq")) {
     return [4n, 4n, "rt_str_range_eq", null];
   } else {
-    return null;
+    return xaAirLW13FpBuiltin(hn);
   }
 }
 
@@ -3431,6 +3456,8 @@ export function xaAirLRtBuiltinHi(hn: unknown): unknown {
     return [0n, 0n, "rt_b_sys_wall_seconds", "io"];
   } else if (al_equal(hn, "sys-random-bytes")) {
     return [1n, 1n, "rt_b_sys_random_bytes", "fs-ro"];
+  } else if (al_equal(hn, "secret-slot-random")) {
+    return [1n, 1n, "rt_b_secret_slot_random", "fs-ro"];
   } else if (al_equal(hn, "sys-fd-read-ptr")) {
     return [3n, 3n, "rt_b_sys_fd_read_ptr", "io+ffi"];
   } else if (al_equal(hn, "sys-fd-read-exact-ptr")) {

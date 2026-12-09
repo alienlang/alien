@@ -3,13 +3,15 @@
    for the Alien Concurrent Runtime (ACR). Dependency-free Lean 4 (core Init only,
    no Lake, no Mathlib).
 
-   Source (Wave 10A, `c505b2b01` on `main`):
-   - `rt_acr_old_bucket`, `rt_acr_old_pool_reserve`, `rt_acr_old_alloc`,
-     `rt_acr_old_free`, `rt_acr_old_pool_trim_idle` and `rt_acr_old_pool_drain`
-     in `src/xa_acr_runtime_core.aln` (per-worker magazines at scheduler
-     `TC+127536 + b*16`, `(head, count)`, capacity `8 >> b`; global buckets
-     `acr_old_pool_free` / `acr_old_pool_cnt` under `acr_old_pool_lock`; byte
-     counter `acr_old_pool_bytes`; cap `acr_old_pool_cap` stored as `ocap + 1`).
+   Source (Wave 10A, `c505b2b01` on `main`; six buckets up to 2 MiB since the 1 MiB / 2 MiB
+   extension):
+   - `rt_acr_old_bucket`, `rt_acr_old_pool_reserve`, `rt_acr_old_alloc` and
+     `rt_acr_old_free` in `src/xa_acr_runtime_core.aln`, `rt_acr_old_pool_trim_idle` and
+     `rt_acr_old_pool_drain` in `src/xa_acr_runtime.aln` (per-worker magazines at scheduler
+     `TC+127792 + b*16`, `(head, count)`, capacity `8 >> b`, 1 for the 1 MiB and 2 MiB
+     buckets; global buckets `acr_old_pool_free` / `acr_old_pool_cnt` under
+     `acr_old_pool_lock`; byte counter `acr_old_pool_bytes`; cap `acr_old_pool_cap` stored as
+     `ocap + 1`).
    - The `TC+184` VMA-split flag (inside the live snapshot range) set after
      `MREMAP_DONTUNMAP` / `MREMAP_FIXED`
      in `src/xa_acr_runtime.aln`, checked on every old-space release
@@ -20,10 +22,10 @@
      `--acr --lib` scheduler release (`src/xa_acr_compile.aln`).
 
    What is proved (0 sorry, 0 axiom, 0 admit, 0 native_decide):
-   1. `Bucket`: exact `{64K, 128K, 256K, 512K}` bucket map, per-worker magazine
-      capacity `8 >> b` (exactly 512 KiB per bucket, 2 MiB per worker), path C
-      to-space rounding, cap encoding (`ocap + 1`, `0` = default 64 MiB, `ocap = 0`
-      disables pooling) and the CAS reserve bound.
+   1. `Bucket`: exact `{64K, 128K, 256K, 512K, 1M, 2M}` bucket map, per-worker magazine
+      capacity `8 >> b`, 1 for the two large buckets (exactly 512 KiB per small bucket,
+      5 MiB per worker), path C to-space rounding, cap encoding (`ocap + 1`, `0` = default
+      64 MiB, `ocap = 0` disables pooling) and the CAS reserve bound.
    2. `Pool`: every region is in exactly one location (`actor`, in-flight
       `reserved`/`popped`/`trimming`, `mag w b`, `glob b`, `unmapped`). Across every
       mmap/OOM/pop/debit/free/reserve/push/trim/teardown transition: `acr_old_pool_bytes <= cap`,
@@ -43,8 +45,10 @@
    Model assumptions (documented in full in `bench/verify/acr/README.md`): atomic steps;
    magazines touched only by their own worker; a fixed effective cap (the cap word is not
    state, the `effCap` lemmas only describe its encoding); trim and `markSplit` steps
-   over-approximate the source's trim gating and split detection; the split flag is
-   modeled per region; slab contents are not modeled. -/
+   over-approximate the source's trim gating (including the per-bucket idle hysteresis
+   `rt_acr_old_bkt_idle` and the warm budget `rt_acr_old_warm_cap`) and split detection; the
+   split flag is modeled per region; slab contents (and so the zeroing `rt_acr_old_zero` does)
+   are not modeled. -/
 
 namespace GcSemiSpaceSafety
 
@@ -65,21 +69,23 @@ theorem upd_other {α : Type} (f : Nat → α) (k x : Nat) (v : α) (h : x ≠ k
 
 namespace Bucket
 
-/-- `rt_acr_old_bucket`: exact power-of-2 slab sizes map to buckets `0..3`, else `-1`. -/
+/-- `rt_acr_old_bucket`: exact power-of-2 slab sizes map to buckets `0..5`, else `-1`. -/
 def bucket (sz : Nat) : Option Nat :=
   if sz = 65536 then some 0
   else if sz = 131072 then some 1
   else if sz = 262144 then some 2
   else if sz = 524288 then some 3
+  else if sz = 1048576 then some 4
+  else if sz = 2097152 then some 5
   else none
 
 /-- Bucket slab size `(shl 65536 b)`. -/
 def bsize (b : Nat) : Nat := 65536 * 2 ^ b
 
-/-- Per-worker magazine capacity `(shr 8 b)`: 8, 4, 2, 1 slabs. -/
-def wcap (b : Nat) : Nat := 8 / 2 ^ b
+/-- Per-worker magazine capacity `(if (> b 3) 1 (shr 8 b))`: 8, 4, 2, 1, 1, 1 slabs. -/
+def wcap (b : Nat) : Nat := if b < 4 then 8 / 2 ^ b else 1
 
-theorem bucket_some_iff (sz b : Nat) : bucket sz = some b ↔ b < 4 ∧ sz = bsize b := by
+theorem bucket_some_iff (sz b : Nat) : bucket sz = some b ↔ b < 6 ∧ sz = bsize b := by
   constructor
   · intro h
     unfold bucket at h
@@ -91,30 +97,39 @@ theorem bucket_some_iff (sz b : Nat) : bucket sz = some b ↔ b < 4 ∧ sz = bsi
         · rename_i h2; cases h; subst h2; decide
         · split at h
           · rename_i h3; cases h; subst h3; decide
-          · cases h
+          · split at h
+            · rename_i h4; cases h; subst h4; decide
+            · split at h
+              · rename_i h5; cases h; subst h5; decide
+              · cases h
   · rintro ⟨hb, rfl⟩
     match b, hb with
     | 0, _ => rfl
     | 1, _ => rfl
     | 2, _ => rfl
     | 3, _ => rfl
+    | 4, _ => rfl
+    | 5, _ => rfl
 
-/-- Pooled slabs are between 64 KiB and 512 KiB. -/
+/-- Pooled slabs are between 64 KiB and 2 MiB. -/
 theorem bucket_range {sz b : Nat} (h : bucket sz = some b) :
-    b < 4 ∧ 65536 ≤ sz ∧ sz ≤ 524288 := by
+    b < 6 ∧ 65536 ≤ sz ∧ sz ≤ 2097152 := by
   obtain ⟨hb, rfl⟩ := (bucket_some_iff sz b).1 h
   match b, hb with
   | 0, _ => decide
   | 1, _ => decide
   | 2, _ => decide
   | 3, _ => decide
+  | 4, _ => decide
+  | 5, _ => decide
 
 /-- One bucket holds exactly one slab size. -/
 theorem bucket_inj {sz sz' b : Nat} (h : bucket sz = some b) (h' : bucket sz' = some b) :
     sz = sz' := by
   rw [((bucket_some_iff sz b).1 h).2, ((bucket_some_iff sz' b).1 h').2]
 
-/-- Each per-worker bucket magazine holds at most 512 KiB. -/
+/-- Each per-worker magazine of the four small buckets holds at most 512 KiB (the 1 MiB and
+    2 MiB magazines hold one slab each). -/
 theorem wcap_bytes (b : Nat) (hb : b < 4) : wcap b * bsize b = 524288 := by
   match b, hb with
   | 0, _ => decide
@@ -122,20 +137,23 @@ theorem wcap_bytes (b : Nat) (hb : b < 4) : wcap b * bsize b = 524288 := by
   | 2, _ => decide
   | 3, _ => decide
 
-/-- The four magazines of one worker hold at most 2 MiB. -/
+/-- The six magazines of one worker hold at most 5 MiB. -/
 theorem worker_mag_capacity :
-    wcap 0 * bsize 0 + wcap 1 * bsize 1 + wcap 2 * bsize 2 + wcap 3 * bsize 3 = 2097152 := by
+    wcap 0 * bsize 0 + wcap 1 * bsize 1 + wcap 2 * bsize 2 + wcap 3 * bsize 3 +
+      wcap 4 * bsize 4 + wcap 5 * bsize 5 = 5242880 := by
   decide
 
-/-- Path C to-space rounding of `rt_gc_run` for ACR (`<= 512 KiB` rounds up to a bucket). -/
+/-- Path C to-space rounding of `rt_gc_run` for ACR (`<= 2 MiB` rounds up to a bucket). -/
 def roundBucket (n : Nat) : Nat :=
   if n ≤ 65536 then 65536
   else if n ≤ 131072 then 131072
   else if n ≤ 262144 then 262144
   else if n ≤ 524288 then 524288
+  else if n ≤ 1048576 then 1048576
+  else if n ≤ 2097152 then 2097152
   else n
 
-theorem round_bucket_poolable (n : Nat) (h : n ≤ 524288) :
+theorem round_bucket_poolable (n : Nat) (h : n ≤ 2097152) :
     n ≤ roundBucket n ∧ (bucket (roundBucket n)).isSome = true := by
   unfold roundBucket
   by_cases h0 : n ≤ 65536
@@ -144,7 +162,11 @@ theorem round_bucket_poolable (n : Nat) (h : n ≤ 524288) :
     · simp [h0, h1, bucket]
     · by_cases h2 : n ≤ 262144
       · simp [h0, h1, h2, bucket] <;> omega
-      · simp [h0, h1, h2, h, bucket] <;> omega
+      · by_cases h3 : n ≤ 524288
+        · simp [h0, h1, h2, h3, bucket] <;> omega
+        · by_cases h4 : n ≤ 1048576
+          · simp [h0, h1, h2, h3, h4, bucket] <;> omega
+          · simp [h0, h1, h2, h3, h4, h, bucket] <;> omega
 
 /-- Effective cap from `acr_old_pool_cap` (`raw = ocap + 1`; `0` = never initialized;
     `-1` = disabled after `rt_acr_old_pool_drain`). -/
@@ -289,7 +311,7 @@ inductive Loc where
   | actor (a : Nat)
   /-- `rt_acr_old_free` after a successful reserve, before the push (bytes counted). -/
   | reserved (a : Nat)
-  /-- In worker `w`'s bucket-`b` magazine (`TC+127536 + b*16`). -/
+  /-- In worker `w`'s bucket-`b` magazine (`TC+127792 + b*16`). -/
   | mag (w b : Nat)
   /-- In global bucket `b` (`acr_old_pool_free[b]`). -/
   | glob (b : Nat)
@@ -339,7 +361,7 @@ structure S where
   split : Nat → Bool
   /-- `acr_old_pool_bytes`. -/
   bytes : Nat
-  /-- Magazine count word `TC+127536 + b*16 + 8` of worker `w`. -/
+  /-- Magazine count word `TC+127792 + b*16 + 8` of worker `w`. -/
   magCnt : Nat → Nat → Nat
   /-- `acr_old_pool_cnt[b]`. -/
   globCnt : Nat → Nat
@@ -364,7 +386,7 @@ def liveCount (s : S) : Nat := sumTo (fun i => if (s.loc i).live then 1 else 0) 
 def upd2 (f : Nat → Nat → Nat) (w b v : Nat) : Nat → Nat → Nat :=
   fun w' b' => if w' = w ∧ b' = b then v else f w' b'
 
-/-- `rt_acr_lib_drain_old_mags tc`: unmap every slab of worker `w`'s four magazines and zero
+/-- `rt_acr_lib_drain_old_mags tc`: unmap every slab of worker `w`'s six magazines and zero
     their `(head, count)` words, without touching `acr_old_pool_bytes`. -/
 def drainMagsF (s : S) (w : Nat) : S :=
   { s with loc := fun i => if (s.loc i).isMagOf w then .unmapped else s.loc i,
@@ -1079,9 +1101,9 @@ theorem split_never_pooled {cap W : Nat} {s : S} (h : Reachable cap W s) (i : Na
   | false => rfl
   | true => have := (reachable_inv h).noSplit i hc; rw [hs] at this; cases this
 
-/-- Every pooled slab is an exact bucket size between 64 KiB and 512 KiB. -/
+/-- Every pooled slab is an exact bucket size between 64 KiB and 2 MiB. -/
 theorem pooled_bucket_sized {cap W : Nat} {s : S} (h : Reachable cap W s) (i : Nat)
-    (hc : (s.loc i).counted = true) : 65536 ≤ s.size i ∧ s.size i ≤ 524288 := by
+    (hc : (s.loc i).counted = true) : 65536 ≤ s.size i ∧ s.size i ≤ 2097152 := by
   have := (reachable_inv h).pooledBucket i hc
   cases hb : bucket (s.size i) with
   | none => rw [hb] at this; cases this
@@ -1096,32 +1118,35 @@ theorem glob_count_exact {cap W : Nat} {s : S} (h : Reachable cap W s) (b : Nat)
     s.globCnt b = globCount s b :=
   (reachable_inv h).globCntEq b
 
-/-- Magazines exist only for real workers (`w < W`) and real buckets (`b < 4`). -/
+/-- Magazines exist only for real workers (`w < W`) and real buckets (`b < 6`). -/
 theorem mag_slot_valid {cap W : Nat} {s : S} (h : Reachable cap W s) {i w b : Nat}
-    (hl : s.loc i = .mag w b) : w < W ∧ b < 4 ∧ s.size i = bsize b := by
+    (hl : s.loc i = .mag w b) : w < W ∧ b < 6 ∧ s.size i = bsize b := by
   have := (reachable_inv h).magOk i w b hl
   exact ⟨this.2, ((bucket_some_iff _ _).1 this.1).1, ((bucket_some_iff _ _).1 this.1).2⟩
 
-/-- One worker's four magazines retain at most 2 MiB. -/
+/-- One worker's six magazines retain at most 5 MiB. -/
 theorem worker_mag_bytes_le {cap W : Nat} {s : S} (h : Reachable cap W s) (w : Nat) :
-    magBytesW s w ≤ 2097152 := by
+    magBytesW s w ≤ 5242880 := by
   have hi := reachable_inv h
   let F : Nat → Nat → Nat := fun b i => if s.loc i = .mag w b then s.size i else 0
   have hpt : ∀ i, i < s.n →
-      (if (s.loc i).isMagOf w then s.size i else 0) = F 0 i + F 1 i + F 2 i + F 3 i := by
+      (if (s.loc i).isMagOf w then s.size i else 0) =
+        F 0 i + F 1 i + F 2 i + F 3 i + F 4 i + F 5 i := by
     intro i _
     cases hl : s.loc i with
     | mag w' b =>
       by_cases hw : w' = w
       · subst hw
         have hb := (bucket_some_iff _ _).1 ((hi.magOk i w' b hl).1)
-        have hb4 := hb.1
+        have hb6 := hb.1
         simp only [F, hl, Loc.isMagOf, beq_self_eq_true, ite_true, Loc.mag.injEq, true_and]
-        match b, hb4 with
+        match b, hb6 with
         | 0, _ => simp
         | 1, _ => simp
         | 2, _ => simp
         | 3, _ => simp
+        | 4, _ => simp
+        | 5, _ => simp
       · simp [F, hl, Loc.isMagOf, hw]
     | _ => simp [F, hl, Loc.isMagOf]
   have hb : ∀ b, sumTo (F b) s.n = bsize b * s.magCnt w b := by
@@ -1129,23 +1154,31 @@ theorem worker_mag_bytes_le {cap W : Nat} {s : S} (h : Reachable cap W s) (w : N
     rw [hi.magCntEq w b]
     exact sumTo_ind_const (fun i => s.loc i = .mag w b) s.size (bsize b) s.n
       (fun i _ hp => ((bucket_some_iff _ _).1 (hi.magOk i w b hp).1).2)
-  have e1 := sumTo_split (f := fun i => F 0 i + F 1 i + F 2 i + F 3 i)
+  have e1 := sumTo_split (f := fun i => F 0 i + F 1 i + F 2 i + F 3 i + F 4 i + F 5 i)
+    (g := fun i => F 0 i + F 1 i + F 2 i + F 3 i + F 4 i) (h := F 5) (n := s.n) (fun _ _ => rfl)
+  have e2 := sumTo_split (f := fun i => F 0 i + F 1 i + F 2 i + F 3 i + F 4 i)
+    (g := fun i => F 0 i + F 1 i + F 2 i + F 3 i) (h := F 4) (n := s.n) (fun _ _ => rfl)
+  have e3 := sumTo_split (f := fun i => F 0 i + F 1 i + F 2 i + F 3 i)
     (g := fun i => F 0 i + F 1 i + F 2 i) (h := F 3) (n := s.n) (fun _ _ => rfl)
-  have e2 := sumTo_split (f := fun i => F 0 i + F 1 i + F 2 i)
+  have e4 := sumTo_split (f := fun i => F 0 i + F 1 i + F 2 i)
     (g := fun i => F 0 i + F 1 i) (h := F 2) (n := s.n) (fun _ _ => rfl)
-  have e3 := sumTo_split (f := fun i => F 0 i + F 1 i) (g := F 0) (h := F 1) (n := s.n)
+  have e5 := sumTo_split (f := fun i => F 0 i + F 1 i) (g := F 0) (h := F 1) (n := s.n)
     (fun _ _ => rfl)
-  have e0 : magBytesW s w = sumTo (fun i => F 0 i + F 1 i + F 2 i + F 3 i) s.n :=
+  have e0 : magBytesW s w = sumTo (fun i => F 0 i + F 1 i + F 2 i + F 3 i + F 4 i + F 5 i) s.n :=
     sumTo_congr hpt
-  have c0 := hi.magCntLe w 0
-  have c1 := hi.magCntLe w 1
-  have c2 := hi.magCntLe w 2
-  have c3 := hi.magCntLe w 3
-  rw [hb 0] at e3
-  rw [hb 1] at e3
-  rw [hb 2] at e2
-  rw [hb 3] at e1
-  simp only [bsize, wcap] at e1 e2 e3 c0 c1 c2 c3
+  have c0 : s.magCnt w 0 ≤ 8 := (show wcap 0 = 8 by decide) ▸ hi.magCntLe w 0
+  have c1 : s.magCnt w 1 ≤ 4 := (show wcap 1 = 4 by decide) ▸ hi.magCntLe w 1
+  have c2 : s.magCnt w 2 ≤ 2 := (show wcap 2 = 2 by decide) ▸ hi.magCntLe w 2
+  have c3 : s.magCnt w 3 ≤ 1 := (show wcap 3 = 1 by decide) ▸ hi.magCntLe w 3
+  have c4 : s.magCnt w 4 ≤ 1 := (show wcap 4 = 1 by decide) ▸ hi.magCntLe w 4
+  have c5 : s.magCnt w 5 ≤ 1 := (show wcap 5 = 1 by decide) ▸ hi.magCntLe w 5
+  rw [hb 0] at e5
+  rw [hb 1] at e5
+  rw [hb 2] at e4
+  rw [hb 3] at e3
+  rw [hb 4] at e2
+  rw [hb 5] at e1
+  simp only [bsize] at e1 e2 e3 e4 e5
   omega
 
 /-- Unmapped regions never come back: a new mapping is always a fresh region id. -/

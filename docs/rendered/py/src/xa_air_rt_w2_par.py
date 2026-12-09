@@ -2311,7 +2311,7 @@ def xa_air_rt_w2p_actor_part_02():
                                         [
                                             sym("if"),
                                             [sym("=="), [sym("call"), "rt_w2p_sbin_register_tc", sym("dst_tc"), [sym("-"), sym("obj"), 16]], 0],
-                                            [sym("ret"), -1]
+                                            [sym("ret"), -3]
                                         ]
                                     ]
                                 ]
@@ -2395,7 +2395,7 @@ def xa_air_rt_w2p_actor_part_02():
                                             [
                                                 sym("if"),
                                                 [sym("=="), [sym("call"), "rt_w1s_fut_weak_reg_tc", sym("dst_tc"), sym("dst"), sym("pend2"), 0], 0],
-                                                [sym("ret"), -1],
+                                                [sym("ret"), -3],
                                                 [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("pend2"), 56]], 0, 1]
                                             ]
                                         ]
@@ -2497,7 +2497,7 @@ def xa_air_rt_w2p_actor_part_03():
                     [
                         sym("if"),
                         [sym("or"), [sym("<="), sym("m"), 0], [sym("u>"), sym("m"), -4096]],
-                        [sym("ret"), [None], -1, 0, 0]
+                        [sym("ret"), [None], -3, 0, 0]
                     ],
                     [
                         sym("let*"),
@@ -2529,11 +2529,11 @@ def xa_air_rt_w2p_actor_part_03():
                             ],
                             [
                                 sym("if"),
-                                [sym("=="), sym("ncw"), -1],
+                                [sym("or"), [sym("=="), sym("ncw"), -1], [sym("=="), sym("ncw"), -3]],
                                 [
                                     sym("progn"),
                                     [sym("sys-void"), sym("munmap"), sym("m"), sym("tot_map")],
-                                    [sym("ret"), [None], -1, 0, 0]
+                                    [sym("ret"), [None], sym("ncw"), 0, 0]
                                 ]
                             ],
                             [
@@ -2633,11 +2633,11 @@ def xa_air_rt_w2p_actor_part_03():
                                                     ],
                                                     [
                                                         sym("if"),
-                                                        [sym("=="), sym("nv"), -1],
+                                                        [sym("or"), [sym("=="), sym("nv"), -1], [sym("=="), sym("nv"), -3]],
                                                         [
                                                             sym("progn"),
                                                             [sym("sys-void"), sym("munmap"), sym("m"), sym("tot_map")],
-                                                            [sym("ret"), [None], -1, 0, 0]
+                                                            [sym("ret"), [None], sym("nv"), 0, 0]
                                                         ]
                                                     ],
                                                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("p")], 0, sym("nv")]
@@ -3168,7 +3168,12 @@ def xa_air_rt_w2p_spawn_apple_piece():
                             ],
                             [sym("sys-void"), sym("munmap"), sym("tc"), 131072],
                             [sym("call-void"), "rt_w2p_msg_free", sym("amsg")],
-                            [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2p_msg_msg_err"]],
+                            [
+                                sym("if"),
+                                [sym("=="), sym("cap_b"), -3],
+                                [sym("call-void"), "rt_gc_oom"],
+                                [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2p_msg_msg_err"]]
+                            ],
                             [sym("ret"), [None]]
                         ]
                     ],
@@ -3410,7 +3415,12 @@ def xa_air_rt_w2p_spawn_portable_piece():
                                 [sym("sys-void"), sym("munmap"), sym("tc"), 131072],
                                 [sym("sys-void"), sym("munmap"), sym("stk"), 2097152],
                                 [sym("call-void"), "rt_w2p_msg_free", sym("amsg")],
-                                [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2p_msg_msg_err"]],
+                                [
+                                    sym("if"),
+                                    [sym("=="), sym("cap_b"), -3],
+                                    [sym("call-void"), "rt_gc_oom"],
+                                    [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2p_msg_msg_err"]]
+                                ],
                                 [sym("ret"), [None]]
                             ]
                         ],

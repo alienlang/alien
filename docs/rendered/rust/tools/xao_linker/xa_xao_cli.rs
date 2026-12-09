@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 55 fns, 0 structs | 34 effectful]
-// effects: sys-exec=20
+// [Alien pure view (rust) | 57 fns, 0 structs | 36 effectful]
+// effects: sys-exec=21
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -19,18 +19,19 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
-/// Options vec (10 slots):
-/// 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode
-/// Construct the default 10-slot CLI options vector expected by xal-parse-cli.
+/// Options vec (15 slots):
+/// 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
+/// 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop") 14:a64-lse ("", "on" or "off")
+/// Construct the default CLI options vector expected by xal-parse-cli.
 // local
 fn xal_default_cli_opts() -> Vec<Val> {
-    vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux", ""]
+    vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux", "", None, "", None, "", ""]
 }
 
-/// Parse alien-link CLI flags into the 10-slot options vector, validating target, worker count (0..64), BSS size, and typecheck mode.
+/// Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, and typecheck mode.
 pub fn xal_parse_cli(args: XalStrlist, opts: Vec<Val>) -> Val {
-    if (opts.len() < 10) {
-        (None, "Internal error: xal-parse-cli requires a 10-slot options vector")
+    if (opts.len() < 11) {
+        (None, "Internal error: xal-parse-cli requires an 11-slot options vector")
     } else if args.is_none() {
         (opts, None)
     } else {
@@ -42,6 +43,42 @@ pub fn xal_parse_cli(args: XalStrlist, opts: Vec<Val>) -> Val {
             xal_parse_cli(rem, map_put(opts, 7, true))
         } else if (flag == "--json") {
             xal_parse_cli(rem, map_put(opts, 6, true))
+        } else if (flag == "--verify-ir") {
+            xal_parse_cli(rem, map_put(opts, 10, true))
+        } else if ((flag == "-O2") || (flag == "--O2")) {
+            if (opts.len() < 14) {
+                (None, "Internal error: -O2 requires a 14-slot options vector")
+            } else if (al_at(opts, 13) == "acr-coop") {
+                (None, "CLI error: --acr-coop cannot be combined with -O2")
+            } else {
+                xal_parse_cli(rem, map_put(opts, 12, true))
+            }
+        } else if (flag == "--acr") {
+            if (opts.len() < 14) {
+                (None, "Internal error: --acr requires a 14-slot options vector")
+            } else {
+                xal_parse_cli(rem, (if (al_at(opts, 13) == "acr-coop") { opts } else { map_put(opts, 13, "acr") }))
+            }
+        } else if (flag == "--acr-coop") {
+            if (opts.len() < 14) {
+                (None, "Internal error: --acr-coop requires a 14-slot options vector")
+            } else if al_truthy(&(al_at(opts, 12))) {
+                (None, "CLI error: --acr-coop cannot be combined with -O2")
+            } else {
+                xal_parse_cli(rem, map_put(opts, 13, "acr-coop"))
+            }
+        } else if ((flag == "--fp-contract=fast") || (flag == "--fp-contract=off")) {
+            if (opts.len() < 12) {
+                (None, "Internal error: --fp-contract requires a 12-slot options vector")
+            } else {
+                xal_parse_cli(rem, map_put(opts, 11, (&flag[14..flag.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))
+            }
+        } else if ((flag == "--a64-lse") || (flag == "--no-a64-lse")) {
+            if (opts.len() < 15) {
+                (None, "Internal error: --a64-lse requires a 15-slot options vector")
+            } else {
+                xal_parse_cli(rem, map_put(opts, 14, (if (flag == "--a64-lse") { "on" } else { "off" })))
+            }
         } else if (flag == "--strict-types") {
             if (al_at(opts, 9) == "notc") {
                 (None, "CLI error: --strict-types cannot be combined with --no-typecheck")
@@ -2514,11 +2551,39 @@ pub fn xal_st_xif_resolution(comp: String) -> Val {
                                                                                     "(def fwd () (two)) (def spin-b (n) (spin-a n))",
                                                                                     "(def main () (list (bind (x y) (two) (list x y)) (bind (x y) (fwd) (list x y)) (bind (a b c) (three 5) (list a b c))\n           (spin-a 1000000)))"
                                                                                 ], "((1 2) (1 2) (5 6 7) done)", None),
-                                                                                || xal_st_xif_build(comp, "cross-unit &rest packing (bare and typed, direct and apply)", vec![
-                                                                                    "(def g (a &rest xs) (list a xs))\n         (def u1-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))",
-                                                                                    "(def fwd (q) (g q 20 30))",
-                                                                                    "(def main () (list (g 10 20) (u1-sum 10 1 2 3) (fwd 10) (apply g 10 (list 1 2)) (g 10)))"
-                                                                                ], "((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))", None)
+                                                                                || al_or(
+                                                                                    xal_st_xif_build(comp, "cross-unit &rest packing (bare and typed, direct and apply)", vec![
+                                                                                        "(def g (a &rest xs) (list a xs))\n         (def u1-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))",
+                                                                                        "(def fwd (q) (g q 20 30))",
+                                                                                        "(def main () (list (g 10 20) (u1-sum 10 1 2 3) (fwd 10) (apply g 10 (list 1 2)) (g 10)))"
+                                                                                    ], "((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))", None),
+                                                                                    || al_or(
+                                                                                        xal_st_xif_build(comp, "private defmacro with cross-unit module import", vec![
+                                                                                            "(module m1 (export f) (def f () -> i64 42))",
+                                                                                            "(module m2 (export g) (import m1 :as m1) (defmacro id (x) x) (def g () -> i64 (id (m1/f))))",
+                                                                                            "(import m2 :as m2) (def main () -> i64 (m2/g))"
+                                                                                        ], "42", None),
+                                                                                        || al_or(
+                                                                                            xal_st_xif_build(comp, "private defmacro with unqualified cross-unit import", vec![
+                                                                                                "(module m1 (export f) (def f () -> i64 40))",
+                                                                                                "(module m2 (export g) (import m1) (defmacro add2 (x) `(+ ,x 2)) (def g () -> i64 (add2 (f))))",
+                                                                                                "(import m2 :as m2) (def main () -> i64 (m2/g))"
+                                                                                            ], "42", None),
+                                                                                            || al_or(
+                                                                                                xal_st_xif_build(comp, "private defmacro calling imported sibling pure helper", vec![
+                                                                                                    "(module mh (export mk) (def- bump ((n i64)) -> i64 (+ n 2)) (def mk ((n i64)) -> i64 (bump n)))",
+                                                                                                    "(module m2 (export g) (import mh :as h) (def- w ((n i64)) -> i64 (h/mk n)) (defmacro gen () (w 40)) (def g () -> i64 (gen)))",
+                                                                                                    "(import m2 :as m2) (def main () -> i64 (m2/g))"
+                                                                                                ], "42", None),
+                                                                                                || xal_st_xif_build(comp, "chained private-macro helper called by needed sibling private macro", vec![
+                                                                                                    "(module ma (export mk) (defmacro twice (x) `(* 2 ,x)) (def mk ((n i64)) -> i64 (twice n)))",
+                                                                                                    "(module mb (export g em) (import ma :as a) (defmacro gen () (a/mk 21)) (defmacro em () 0) (def g () -> i64 (gen)))",
+                                                                                                    "(import mb :as b) (def main () -> i64 (+ (b/em) (b/g)))"
+                                                                                                ], "42", None)
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
                                                                             )
                                                                         )
                                                                     )
@@ -2825,6 +2890,61 @@ pub fn xal_st_r16_xao_checks(comp: String, qemu: String) -> Val {
     )
 }
 
+/// Exercise real linker argv and require a fresh compile or cache hit in exactly the requested verification mode.
+// local
+// !caps: !exec
+fn xal_st_verify_ir_modes(argv: XalStrlist, modes: Vec<bool>, misses: Vec<i64>) -> Option<String> {
+    if modes.is_none() {
+        None
+    } else {
+        let verified = head(modes);
+        let r = sys_exec((if al_truthy(&(verified)) { append(argv, vec!["--verify-ir"]) } else { argv }), "");
+        let want = concat("\"user_misses\": ", head(misses).to_string(), ",");
+        if ((head(r) == 0) && (string_find(head(tail(r)), want, 0) >= 0)) {
+            xal_st_verify_ir_modes(argv, tail(modes), tail(misses))
+        } else {
+            concat("XAO --verify-ir cache mode=", verified.to_string(), ": expected ", want, "\n", head(tail(r)), nth(2, r))
+        }
+    }
+}
+
+/// Check cold and warm cache isolation, including a first-class function from another unit, on both ISAs.
+// local
+// !caps: (!io !fs !exec !try)
+fn xal_st_verify_ir(comp: String) -> Option<String> {
+    let (td, err) = xal_mktemp_dir("xa_verify_ir");
+    if al_truthy(&(err)) {
+        err
+    } else {
+        let man = xal_path_join(td, "test.manifest");
+        let paths = xal_st_xif_write_units(td, vec![
+            concat("(def bump ((x i64)) -> i64 (+ x 1)) (def through (f) f)", "(def read-len ((v (&vec i64))) -> i64 !io (print (len v)) (len v))"),
+            concat("(def main () (let ((f (through bump))) (funcall f 41)))", "(def borrow-demo () -> i64 !io (let (((v (!vec i64)) (vec 1 2 3))) (read-len v)))")
+        ], 0, None);
+        let _w = bytes_write_file(bytes_concat(paths), man, 384);
+        let argv = vec![
+            head(sys_argv()),
+            "--manifest",
+            man,
+            "--compiler",
+            comp,
+            "--json",
+            "--out-elf",
+            xal_path_join(td, "out.elf"),
+            "--cache-dir",
+            xal_path_join(td, "cache")
+        ];
+        let modes = vec![None, true, true, None];
+        let misses = vec![2, 2, 0, 0];
+        let problem = al_or(
+            xal_st_verify_ir_modes(argv, modes, misses),
+            || xal_st_verify_ir_modes(append(argv, vec!["--target", "aarch64-linux"]), modes, misses)
+        );
+        xal_rm_temp_dir(td);
+        problem
+    }
+}
+
 /// Run reader parity, XAO1 escaping, cache/alias security, AArch64, and end-to-end ELF64 linker self-tests.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xal_run_self_test_all(comp: String) -> Val {
@@ -2838,11 +2958,11 @@ pub fn xal_run_self_test_all(comp: String) -> Val {
     print(concat((if rerr.is_none() { "[PASS] " } else { "[FAIL] " }), "linker reader parity (|...| strings comments vs compiler reader) + XAO1 name escaping + cache identity/reaping + AArch64 XAO7/BTBL/relocs/veneers", (if rerr.is_none() { "" } else { concat(": ", rerr) })));
     let ierr = (if al_truthy(&(rerr)) { rerr } else { (if ((!(comp == "")) && xal_stat_quiet(comp).is_none()) { concat("Compiler not found: ", comp) } else { (if ((!(comp == "")) || al_truthy(&(xal_stat_quiet("build/alien-compiler")))) { {
         let c = (if (comp == "") { "build/alien-compiler" } else { comp });
-        let err = al_or(xal_st_xif_resolution(c), || xal_st_xif_t9c_cross_unit(c));
+        let err = al_or(xal_st_verify_ir(c), || al_or(xal_st_xif_resolution(c), || xal_st_xif_t9c_cross_unit(c)));
         if al_truthy(&(err)) {
             err
         } else {
-            let _p = print("[PASS] XIF field resolution, Wave-2 aliases, reserved names, untyped cross-unit values and Wave-T9C cross-unit traits/impl coherence (x86-64 AIR)");
+            let _p_2 = print("[PASS] Verified XAO cache isolation (both targets); XIF field resolution, aliases, names, cross-unit values and traits (x86-64 AIR)");
             let qemu = xal_st_find_qemu();
             let aerr = xal_st_xif_adt_bases(c, qemu);
             if al_truthy(&(aerr)) {

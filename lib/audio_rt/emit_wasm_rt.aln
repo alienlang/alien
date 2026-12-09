@@ -1,0 +1,687 @@
+;;; audio_rt.emit_wasm_rt -- leaf WebAssembly runtime templates for audio_rt.emit_wasm
+;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 5.5, 5.6, 6.5, and 7.3). Pure.
+;;; Emits inline, zero-`call` bytecode blocks for slab header validation, atomic/non-atomic header loads and
+;;; stores, byte-range zeroing, stats counters, parameter clamping, bank validation and state resets, event
+;;; unit classification, and ring draining. All `!strbuf` arguments are threaded strictly linearly.
+(module audio_rt.emit_wasm_rt
+  (export
+    emit-hdr-ld! emit-hdr-st! emit-check-slab! emit-bump-stat! emit-zero-range!
+    emit-reset-writes! emit-bank-state-resets! emit-apply-param!
+    emit-validate-bank-stage! emit-validate-bank-slab! emit-bank-sched-addr
+    emit-classify-unit! emit-drain!
+    cnt-step-kind)
+
+  (import audio_rt.ir :as ir)
+  (import audio_rt.layout :as lay)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.wasm_enc :as we)
+  (import audio_rt.wasm_layout :as wl)
+
+  ;; Count `SKBlock` (`is-blk = t`) or `SKControl` (`is-blk = nil`) steps in `sts`.
+  (def cnt-step-kind ((sts (list ir/Step)) (is-blk bool) (acc i64)) -> i64
+    (if (null sts) acc
+      (cnt-step-kind (cdr sts) is-blk
+                     (match (ir/step-kind (car sts))
+                       ((ir/SKBlock _) (if is-blk (fx+ acc 1) acc))
+                       ((ir/SKControl _) (if is-blk acc (fx+ acc 1)))
+                       (_ acc)))))
+
+  ;; Byte address inside `_adsp_sched` for bank `bid`'s 4-word metadata `(active, fading, prog, has_pending)`.
+  (def emit-bank-sched-addr ((p sc/Program) (wml wl/WasmMemLayout) (bid i64)) -> i64
+    (let* ((sts (ir/kernel-steps (sc/program-kernel p)))
+           (sbase (fx+ 1 (fx+ (len (sc/program-delays p))
+                              (fx+ (cnt-step-kind sts t 0) (cnt-step-kind sts nil 0))))))
+      (fx+ (wl/wasm-region-addr p wml (sc/program-sched p))
+           (fx* (fx+ sbase (fx* 4 bid)) 4))))
+
+  ;; Emit a header word load (`off` in {128, 256, 260}) using `i32.atomic.load` when `shared` else `i32.load`.
+  (def emit-hdr-ld! ((sb !strbuf) (wml wl/WasmMemLayout) (off i64) (shared bool)) -> !strbuf
+    (let ((addr (fx+ (wl/wasmmemlayout-slab-base wml) off)))
+      (if shared (we/sb-i32-at-ld! (we/sb-i32-c! sb 0) addr) (we/sb-i32-ld! (we/sb-i32-c! sb 0) 2 addr))))
+
+  ;; Emit a header word store (`off` in {128, 256, 260}, value already on stack) using atomic store when `shared`.
+  ;; Consumes `val` on stack by placing address 0 underneath via scratch local `tmp`.
+  (def emit-hdr-st! ((sb !strbuf) (wml wl/WasmMemLayout) (off i64) (shared bool) (tmp i64)) -> !strbuf
+    (let* ((addr (fx+ (wl/wasmmemlayout-slab-base wml) off))
+           ((sb1 !strbuf) (we/sb-lget! (we/sb-i32-c! (we/sb-lset! sb tmp) 0) tmp)))
+      (if shared (we/sb-i32-at-st! sb1 addr) (we/sb-i32-st! sb1 2 addr))))
+
+  ;; Push `1` when slab header matches magic, initialized flag (1), layout hash, and slab size; else `0`.
+  (def emit-check-slab! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout)) -> !strbuf
+    (let* ((l (sc/program-layout p))
+           (sb-base (wl/wasmmemlayout-slab-base wml))
+           ((s1 !strbuf) (we/sb-op! (we/sb-i32-c! (we/sb-i32-ld! (we/sb-i32-c! sb 0) 2 (fx+ sb-base (lay/HDR-MAGIC-OFF)))
+                                        (lay/HDR-MAGIC))
+                          (we/OP-I32-EQ)))
+           ((s2 !strbuf) (we/sb-op! (we/sb-i32-c! (we/sb-i32-ld! (we/sb-i32-c! s1 0) 2 (fx+ sb-base (lay/HDR-INIT-OFF))) 1)
+                          (we/OP-I32-EQ)))
+           ((s3 !strbuf) (we/sb-op! s2 (we/OP-I32-AND)))
+           ((s4 !strbuf) (we/sb-op! (we/sb-i64-c! (we/sb-i64-ld! (we/sb-i32-c! s3 0) 3 (fx+ sb-base (lay/HDR-HASH-OFF)))
+                                        (lay/layout-hash l))
+                          (we/OP-I64-EQ)))
+           ((s5 !strbuf) (we/sb-op! s4 (we/OP-I32-AND)))
+           ((s6 !strbuf) (we/sb-op! (we/sb-i32-c! (we/sb-i32-ld! (we/sb-i32-c! s5 0) 2 (fx+ sb-base (lay/HDR-SIZE-OFF)))
+                                        (lay/layout-slab-bytes l))
+                          (we/OP-I32-EQ))))
+      (we/sb-op! s6 (we/OP-I32-AND))))
+
+  ;; Add `delta` (i64) to `_adsp_stats[stat-idx]`.
+  (def emit-bump-stat! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (stat-idx i64) (delta-local i64)
+                        (const-delta i64)) -> !strbuf
+    (let* ((addr (fx+ (wl/wasm-region-addr p wml (sc/program-stats p)) (fx* stat-idx 8)))
+           ((s1 !strbuf) (we/sb-i64-ld! (we/sb-i32-c! (we/sb-i32-c! sb 0) 0) 3 addr))
+           ((s2 !strbuf) (if (fx>= delta-local 0) (we/sb-lget! s1 delta-local) (we/sb-i64-c! s1 const-delta))))
+      (we/sb-i64-st! (we/sb-op! s2 (we/OP-I64-ADD)) 3 addr)))
+
+  ;; Zero `[base, base + nbytes)` using 8-byte `i64.store` chunks (`li = 0 .. n8 - 1`, offset `li << 3`) plus tail.
+  (def emit-zero-range! ((sb !strbuf) (base i64) (nbytes i64) (li i64)) -> !strbuf
+    (let* ((n8 (fx/ nbytes 8))
+           (q8 (fx* n8 8))
+           (rem (fx- nbytes q8))
+           (al (if (fx= (fxmod base 8) 0) 3 0))
+           ((s1 !strbuf) (if (fx> n8 0)
+                 (let* (((a !strbuf) (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! sb 0) li) (we/WT-VOID))
+                                        (we/WT-VOID)))
+                        ((b !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! a li) n8) (we/OP-I32-GE-U)) 1))
+                        ((c !strbuf) (we/sb-i64-st!
+                                       (we/sb-i64-c! (we/sb-op! (we/sb-i32-c! (we/sb-lget! b li) 3) (we/OP-I32-SHL)) 0)
+                                       al base))
+                        ((d !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! c li) 1) (we/OP-I32-ADD)) li)))
+                   (we/sb-end! (we/sb-end! (we/sb-br! d 0))))
+                 sb)))
+      (emit-zero-tail! s1 (fx+ base q8) rem)))
+
+  ;; Zero `rem` trailing bytes (0..7) starting at `addr`.
+  (def- emit-zero-tail! ((sb !strbuf) (addr i64) (rem i64)) -> !strbuf
+    (if (fx<= rem 0) sb
+      (emit-zero-tail! (we/sb-i32-st8! (we/sb-i32-c! (we/sb-i32-c! sb 0) 0) 0 addr) (fx+ addr 1) (fx- rem 1))))
+
+  ;; Emit static writes of one `ResetInit` list into region `rn`.
+  (def emit-reset-writes! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (rn str) (el ir/Elem)
+                           (vs (list ev/Val)) (i i64)) -> !strbuf
+    (if (null vs) sb
+      (let* ((addr (fx+ (wl/wasm-region-addr p wml rn) (fx* i (ir/elem-bytes el))))
+             (v (car vs))
+             ((s1 !strbuf) (match el
+                   ((ir/EF32) (we/sb-f32-st! (we/sb-f32-c! (we/sb-i32-c! sb 0)
+                                                            (match v ((ev/VF x) (fe/f32-bits x)) (_ 0))) 2 addr))
+                   ((ir/EF64) (we/sb-f64-st! (we/sb-f64-c! (we/sb-i32-c! sb 0)
+                                                            (match v ((ev/VF x) (fe/f64-bits-u x)) (_ 0))) 3 addr))
+                   ((ir/EI32) (we/sb-i32-st! (we/sb-i32-c! (we/sb-i32-c! sb 0)
+                                                            (match v ((ev/VI x) x) (_ 0))) 2 addr))
+                   ((ir/EI64) (we/sb-i64-st! (we/sb-i64-c! (we/sb-i32-c! sb 0)
+                                                            (match v ((ev/VI x) x) (_ 0))) 3 addr))
+                   ((ir/EI16) (we/sb-i32-st16! (we/sb-i32-c! (we/sb-i32-c! sb 0)
+                                                              (match v ((ev/VI x) x) (_ 0))) 1 addr)))))
+        (emit-reset-writes! s1 p wml rn el (cdr vs) (fx+ i 1)))))
+
+  ;; Lookup `ResetInit` for region `rn`, or nil.
+  (def- find-reset-init ((rs (list sc/ResetInit)) (rn str)) -> (? sc/ResetInit)
+    (cond ((null rs) nil) ((equal (sc/resetinit-region (car rs)) rn) (car rs)) (t (find-reset-init (cdr rs) rn))))
+
+  ;; Emit resets for every region in `ns` using loop local `li`.
+  (def emit-bank-state-resets! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (ns (list str)) (li i64)) -> !strbuf
+    (if (null ns) sb
+      (let* ((rn (car ns))
+             (r (ir/kernel-find-region (sc/program-kernel p) rn))
+             (ri (find-reset-init (sc/program-resets p) rn)))
+        (if (null r)
+          (emit-bank-state-resets! sb p wml (cdr ns) li)
+          (let (((s1 !strbuf) (if (null ri)
+                      (emit-zero-range! sb (wl/wasm-region-addr p wml rn) (ir/region-bytes r) li)
+                      (emit-reset-writes! sb p wml rn (ir/region-elem r) (sc/resetinit-values ri) 0))))
+            (emit-bank-state-resets! s1 p wml (cdr ns) li))))))
+
+  ;; Inline O(1) table-driven `apply_param(l-id, l-val)`: reads 32-byte metadata from `param_meta[id]`,
+  ;; replaces NaN with default, clamps to `[lo, hi]`, writes f32/f64 to slab, and leaves status (`0` or `-2`).
+  (def emit-apply-param! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout)
+                          (l-id i64) (l-val i64) (l-tmpd i64) (l-tmpi i64)) -> !strbuf
+    (let ((np (len (sc/program-params p)))
+          (pm-off (wl/wasmmemlayout-param-meta-off wml)))
+      (if (or (fx<= np 0) (fx< pm-off 0))
+        (we/sb-i32-c! sb (sc/ADSP-ERR-ARG))
+        (let* (((s0 !strbuf) (we/sb-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! sb l-id) np) (we/OP-I32-LT-U))
+                                        (we/WT-I32)))
+               ;; l-tmpi = pm_off + (id << 5)
+               ((s1 !strbuf) (we/sb-lset!
+                               (we/sb-op!
+                                 (we/sb-i32-c!
+                                   (we/sb-op! (we/sb-i32-c! (we/sb-lget! s0 l-id) 5) (we/OP-I32-SHL))
+                                   pm-off)
+                                 (we/OP-I32-ADD))
+                               l-tmpi))
+               ;; NaN -> def: (val == val) ? val : def (+24)
+               ((s2 !strbuf) (we/sb-lset!
+                               (we/sb-select!
+                                 (we/sb-op!
+                                   (we/sb-lget!
+                                     (we/sb-lget!
+                                       (we/sb-f64-ld! (we/sb-lget! (we/sb-lget! s1 l-val) l-tmpi) 3 24)
+                                       l-val)
+                                     l-val)
+                                   (we/OP-F64-EQ)))
+                               l-tmpd))
+               ;; clamp lo (+8): (tmp < lo) ? lo : tmp
+               ((s3 !strbuf) (we/sb-lset!
+                               (we/sb-select!
+                                 (we/sb-op!
+                                   (we/sb-f64-ld!
+                                     (we/sb-lget!
+                                       (we/sb-lget!
+                                         (we/sb-lget! (we/sb-f64-ld! (we/sb-lget! s2 l-tmpi) 3 8) l-tmpd)
+                                         l-tmpd)
+                                       l-tmpi)
+                                     3 8)
+                                   (we/OP-F64-LT)))
+                               l-tmpd))
+               ;; clamp hi (+16): (hi < tmp) ? hi : tmp
+               ((s4 !strbuf) (we/sb-lset!
+                               (we/sb-select!
+                                 (we/sb-op!
+                                   (we/sb-lget!
+                                     (we/sb-f64-ld!
+                                       (we/sb-lget!
+                                         (we/sb-lget! (we/sb-f64-ld! (we/sb-lget! s3 l-tmpi) 3 16) l-tmpd)
+                                         l-tmpi)
+                                       3 16)
+                                     l-tmpd)
+                                   (we/OP-F64-LT)))
+                               l-tmpd))
+               ;; store f32 if is_f32 (+4) != 0 else f64 at dst (+0)
+               ((s5 !strbuf) (we/sb-if! (we/sb-i32-ld! (we/sb-lget! s4 l-tmpi) 2 4) (we/WT-VOID)))
+               ((s6 !strbuf) (we/sb-f32-st!
+                               (we/sb-op! (we/sb-lget! (we/sb-i32-ld! (we/sb-lget! s5 l-tmpi) 2 0) l-tmpd)
+                                          (we/OP-F32-DEMOTE-F64))
+                               2 0))
+               ((s7 !strbuf) (we/sb-else! s6))
+               ((s8 !strbuf) (we/sb-f64-st! (we/sb-lget! (we/sb-i32-ld! (we/sb-lget! s7 l-tmpi) 2 0) l-tmpd) 3 0))
+               ((s9 !strbuf) (we/sb-i32-c! (we/sb-end! s8) (sc/ADSP-OK)))
+               ((s10 !strbuf) (we/sb-i32-c! (we/sb-else! s9) (sc/ADSP-ERR-ARG))))
+          (we/sb-end! s10)))))
+
+  ;; Emit biquad stability check loop for bank `b` reading `f64` from `stage-addr` (sets `l-ok = 0` on failure).
+  (def- emit-biq-stage-loop! ((sb !strbuf) (b sc/BankSpec) (stage-addr i64) (l-ok i64) (l-i i64)
+                              (l-fa i64) (l-fb i64)) -> !strbuf
+    (if (not (sc/bankspec-biquad-p b))
+      sb
+      (let* ((sz (sc/bankspec-size b))
+             (mg (fe/f32-bits (sc/bankspec-margin b)))
+             (one (fe/f32-bits 1.0))
+             ((s1 !strbuf) (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! sb 0) l-i) (we/WT-VOID)) (we/WT-VOID)))
+             ((s2 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! s1 l-i) sz) (we/OP-I32-GE-U)) 1))
+             ;; a1 = (f32)stage[i+3], a2 = (f32)stage[i+4]
+             ((s3 !strbuf) (we/sb-lset!
+                   (we/sb-op! (we/sb-f64-ld! (we/sb-op! (we/sb-i32-c! (we/sb-lget! s2 l-i) 3) (we/OP-I32-SHL))
+                                             3 (fx+ stage-addr 24))
+                              (we/OP-F32-DEMOTE-F64))
+                   l-fa))
+             ((s4 !strbuf) (we/sb-lset!
+                   (we/sb-op! (we/sb-f64-ld! (we/sb-op! (we/sb-i32-c! (we/sb-lget! s3 l-i) 3) (we/OP-I32-SHL))
+                                             3 (fx+ stage-addr 32))
+                              (we/OP-F32-DEMOTE-F64))
+                   l-fb))
+             ;; !(|a2| < 1.0f - mg)
+             ((s5 !strbuf) (we/sb-if!
+                   (we/sb-op!
+                     (we/sb-op!
+                       (we/sb-op! (we/sb-f32-c! (we/sb-f32-c! (we/sb-op! (we/sb-lget! s4 l-fb) (we/OP-F32-ABS)) one) mg)
+                                  (we/OP-F32-SUB))
+                       (we/OP-F32-LT))
+                     (we/OP-I32-EQZ))
+                   (we/WT-VOID)))
+             ((s6 !strbuf) (we/sb-end! (we/sb-br! (we/sb-lset! (we/sb-i32-c! s5 0) l-ok) 2)))
+             ;; !(|a1| < (1.0f + a2) - mg)
+             ((s7 !strbuf) (we/sb-if!
+                   (we/sb-op!
+                     (we/sb-op!
+                       (we/sb-op!
+                         (we/sb-f32-c!
+                           (we/sb-op! (we/sb-lget! (we/sb-f32-c! (we/sb-op! (we/sb-lget! s6 l-fa) (we/OP-F32-ABS)) one)
+                                                   l-fb)
+                                      (we/OP-F32-ADD))
+                           mg)
+                         (we/OP-F32-SUB))
+                       (we/OP-F32-LT))
+                     (we/OP-I32-EQZ))
+                   (we/WT-VOID)))
+             ((s8 !strbuf) (we/sb-end! (we/sb-br! (we/sb-lset! (we/sb-i32-c! s7 0) l-ok) 2)))
+             ((s9 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! s8 l-i) 5) (we/OP-I32-ADD)) l-i)))
+        (we/sb-end! (we/sb-end! (we/sb-br! s9 0))))))
+
+  ;; Validate `f64[size]` staged at `bank_stage[bid]` for `bank_commit`, storing `1` or `0` in `l-ok`.
+  (def emit-validate-bank-stage! ((sb !strbuf) (wml wl/WasmMemLayout) (b sc/BankSpec)
+                                  (l-ok i64) (l-i i64) (l-fa i64) (l-fb i64)) -> !strbuf
+    (let* ((sz (sc/bankspec-size b))
+           (mb (fe/f32-bits (sc/bankspec-mag-bound b)))
+           (st-addr (wl/wasm-bank-stage-addr wml (sc/bankspec-id b)))
+           ((s0 !strbuf) (we/sb-lset! (we/sb-i32-c! sb 1) l-ok))
+           ((s1 !strbuf) (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! s0 0) l-i) (we/WT-VOID)) (we/WT-VOID)))
+           ((s2 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! s1 l-i) sz) (we/OP-I32-GE-U)) 1))
+           ((s3 !strbuf) (we/sb-lset!
+                 (we/sb-op! (we/sb-f64-ld! (we/sb-op! (we/sb-i32-c! (we/sb-lget! s2 l-i) 3) (we/OP-I32-SHL)) 3 st-addr)
+                            (we/OP-F32-DEMOTE-F64))
+                 l-fa))
+           ((s4 !strbuf) (we/sb-if!
+                 (we/sb-op! (we/sb-op! (we/sb-f32-c! (we/sb-op! (we/sb-lget! s3 l-fa) (we/OP-F32-ABS)) mb)
+                                       (we/OP-F32-LE))
+                            (we/OP-I32-EQZ))
+                 (we/WT-VOID)))
+           ((s5 !strbuf) (we/sb-end! (we/sb-br! (we/sb-lset! (we/sb-i32-c! s4 0) l-ok) 2)))
+           ((s6 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! s5 l-i) 1) (we/OP-I32-ADD)) l-i))
+           ((s7 !strbuf) (we/sb-end! (we/sb-end! (we/sb-br! s6 0))))
+           ((s8 !strbuf) (we/sb-if! (we/sb-lget! s7 l-ok) (we/WT-VOID)))
+           ((s9 !strbuf) (emit-biq-stage-loop! s8 b st-addr l-ok l-i l-fa l-fb)))
+      (we/sb-end! s9)))
+
+  ;; Emit load of logical coefficient `idx-expr` from slab `stage` via read-only `l2p` table.
+  (def- emit-ld-stage-logical! ((sb !strbuf) (st-addr i64) (l2p-addr i64) (l-i i64) (add-k i64)) -> !strbuf
+    (let* (((s1 !strbuf) (if (fx= add-k 0) (we/sb-lget! sb l-i)
+                 (we/sb-op! (we/sb-i32-c! (we/sb-lget! sb l-i) add-k) (we/OP-I32-ADD))))
+           ((s2 !strbuf) (we/sb-i32-ld! (we/sb-op! (we/sb-i32-c! s1 2) (we/OP-I32-SHL)) 2 l2p-addr)))
+      (we/sb-f32-ld! (we/sb-op! (we/sb-i32-c! s2 2) (we/OP-I32-SHL)) 2 st-addr)))
+
+  ;; Validate `f32[size]` inside slab `stage` for bank `b`, storing `1` or `0` in `l-ok`.
+  (def emit-validate-bank-slab! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (b sc/BankSpec)
+                                 (l-ok i64) (l-i i64) (l-fa i64) (l-fb i64)) -> !strbuf
+    (let* ((sz (sc/bankspec-size b))
+           (mb (fe/f32-bits (sc/bankspec-mag-bound b)))
+           (mg (fe/f32-bits (sc/bankspec-margin b)))
+           (one (fe/f32-bits 1.0))
+           (st-addr (wl/wasm-region-addr p wml (sc/bankspec-stage b)))
+           (l2p-addr (wl/wasm-bank-l2p-addr wml (sc/bankspec-id b)))
+           ((s0 !strbuf) (we/sb-lset! (we/sb-i32-c! sb 1) l-ok))
+           ((s1 !strbuf) (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! s0 0) l-i) (we/WT-VOID)) (we/WT-VOID)))
+           ((s2 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! s1 l-i) sz) (we/OP-I32-GE-U)) 1))
+           ((s3 !strbuf) (we/sb-lset! (emit-ld-stage-logical! s2 st-addr l2p-addr l-i 0) l-fa))
+           ((s4 !strbuf) (we/sb-if!
+                 (we/sb-op! (we/sb-op! (we/sb-f32-c! (we/sb-op! (we/sb-lget! s3 l-fa) (we/OP-F32-ABS)) mb)
+                                       (we/OP-F32-LE))
+                            (we/OP-I32-EQZ))
+                 (we/WT-VOID)))
+           ((s5 !strbuf) (we/sb-end! (we/sb-br! (we/sb-lset! (we/sb-i32-c! s4 0) l-ok) 2)))
+           ((s6 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! s5 l-i) 1) (we/OP-I32-ADD)) l-i))
+           ((s7 !strbuf) (we/sb-end! (we/sb-end! (we/sb-br! s6 0)))))
+      (if (not (sc/bankspec-biquad-p b))
+        s7
+        (let* (((b0 !strbuf) (we/sb-if! (we/sb-lget! s7 l-ok) (we/WT-VOID)))
+               ((b1 !strbuf) (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! b0 0) l-i) (we/WT-VOID)) (we/WT-VOID)))
+               ((b2 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! b1 l-i) sz) (we/OP-I32-GE-U)) 1))
+               ((b3 !strbuf) (we/sb-lset! (emit-ld-stage-logical! b2 st-addr l2p-addr l-i 3) l-fa))
+               ((b4 !strbuf) (we/sb-lset! (emit-ld-stage-logical! b3 st-addr l2p-addr l-i 4) l-fb))
+               ((b5 !strbuf) (we/sb-if!
+                     (we/sb-op!
+                       (we/sb-op!
+                         (we/sb-op! (we/sb-f32-c! (we/sb-f32-c! (we/sb-op! (we/sb-lget! b4 l-fb) (we/OP-F32-ABS)) one)
+                                                  mg)
+                                    (we/OP-F32-SUB))
+                         (we/OP-F32-LT))
+                       (we/OP-I32-EQZ))
+                     (we/WT-VOID)))
+               ((b6 !strbuf) (we/sb-end! (we/sb-br! (we/sb-lset! (we/sb-i32-c! b5 0) l-ok) 2)))
+               ((b7 !strbuf) (we/sb-if!
+                     (we/sb-op!
+                       (we/sb-op!
+                         (we/sb-op!
+                           (we/sb-f32-c!
+                             (we/sb-op! (we/sb-lget! (we/sb-f32-c! (we/sb-op! (we/sb-lget! b6 l-fa) (we/OP-F32-ABS))
+                                                                   one) l-fb)
+                                        (we/OP-F32-ADD))
+                             mg)
+                           (we/OP-F32-SUB))
+                         (we/OP-F32-LT))
+                       (we/OP-I32-EQZ))
+                     (we/WT-VOID)))
+               ((b8 !strbuf) (we/sb-end! (we/sb-br! (we/sb-lset! (we/sb-i32-c! b7 0) l-ok) 2)))
+               ((b9 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! b8 l-i) 5) (we/OP-I32-ADD)) l-i)))
+          (we/sb-end! (we/sb-end! (we/sb-end! (we/sb-br! b9 0))))))))
+
+  ;; Push byte offset `base-addr + (l-base + k) * stride` onto stack (`stride` is 24 or 32).
+  (def- emit-ev-ptr! ((sb !strbuf) (base-addr i64) (stride i64) (l-base i64) (l-k i64)) -> !strbuf
+    (let* (((s1 !strbuf) (if (fx< l-k 0) (we/sb-lget! sb l-base)
+                 (we/sb-op! (we/sb-lget! (we/sb-lget! sb l-base) l-k) (we/OP-I32-ADD))))
+           ((s2 !strbuf) (if (fx= stride 32)
+                 (we/sb-op! (we/sb-i32-c! s1 5) (we/OP-I32-SHL))
+                 (we/sb-op! (we/sb-i32-c! s1 stride) (we/OP-I32-MUL)))))
+      (we/sb-op! (we/sb-i32-c! s2 base-addr) (we/OP-I32-ADD))))
+
+  ;; Clean OR-chain checking custom single event `(l-kd, l-tg)` against `cs`.
+  (def- emit-custom-cond-clean! ((sb !strbuf) (cs (list (pair i64 i64))) (l-kd i64) (l-tg i64)) -> !strbuf
+    (if (null cs)
+      (we/sb-i32-c! sb 0)
+      (let* ((c (car cs))
+             ((s1 !strbuf) (we/sb-op! (we/sb-i32-c! (we/sb-lget! sb l-kd) (car c)) (we/OP-I32-EQ)))
+             ((s2 !strbuf) (we/sb-op! (we/sb-i32-c! (we/sb-lget! s1 l-tg) (cdr c)) (we/OP-I32-LT-U)))
+             ((s3 !strbuf) (we/sb-op! s2 (we/OP-I32-AND))))
+        (if (null (cdr cs))
+          s3
+          (we/sb-op! (emit-custom-cond-clean! s3 (cdr cs) l-kd l-tg) (we/OP-I32-OR))))))
+
+  ;; O(1) lookup setting `l-bsz`, `l-bus`, `l-bpart` from read-only `bank_meta[l-tg]` (already bounds-checked `< nb`).
+  (def- emit-bank-meta-lookup! ((sb !strbuf) (wml wl/WasmMemLayout) (l-tg i64)
+                                (l-ptr i64) (l-bsz i64) (l-bus i64) (l-bpart i64)) -> !strbuf
+    (let* ((bm-off (wl/wasmmemlayout-bank-meta-off wml))
+           ((s0 !strbuf) (we/sb-lset!
+                           (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-i32-c! (we/sb-lget! sb l-tg) 4) (we/OP-I32-SHL))
+                                                    bm-off)
+                                      (we/OP-I32-ADD))
+                           l-ptr))
+           ((s1 !strbuf) (we/sb-lset! (we/sb-i32-ld! (we/sb-lget! s0 l-ptr) 2 0) l-bsz))
+           ((s2 !strbuf) (we/sb-lset! (we/sb-i32-ld! (we/sb-lget! s1 l-ptr) 2 4) l-bus)))
+      (we/sb-lset! (we/sb-i32-ld! (we/sb-lget! s2 l-ptr) 2 8) l-bpart)))
+
+  ;; Check one bank member slot at `l-ptr` has flags=2, kind=4, group=0, when=l-wh, target=`l-exp`.
+  (def- emit-check-bank-member! ((sb !strbuf) (l-ptr i64) (l-wh i64) (l-exp i64) (fail-depth i64)) -> !strbuf
+    (let* (((s1 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-i32-ld16u! (we/sb-lget! sb l-ptr) 1 2) 2)
+                                        (we/OP-I32-NE)) fail-depth))
+           ((s2 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-i32-ld16u! (we/sb-lget! s1 l-ptr) 1 0) 4)
+                                        (we/OP-I32-NE)) fail-depth))
+           ((s3 !strbuf) (we/sb-br-if! (we/sb-i32-ld! (we/sb-lget! s2 l-ptr) 2 12) fail-depth))
+           ((s4 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-i32-ld! (we/sb-lget! s3 l-ptr) 2 8) l-wh)
+                                        (we/OP-I32-NE)) fail-depth)))
+      (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-i32-ld! (we/sb-lget! s4 l-ptr) 2 4) l-exp) (we/OP-I32-NE))
+                    fail-depth)))
+
+  ;; Clean bank-group member check (whole-bank and partial) breaking to `fail-depth` on any malformed member.
+  (def- emit-bank-unit-check-clean! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (base-addr i64) (stride i64)
+                                     (l-base i64) (l-tg i64) (l-wh i64) (l-gr i64)
+                                     (l-j i64) (l-k i64) (l-ptr i64) (l-bsz i64) (l-bus i64) (l-bpart i64)
+                                     (l-prev i64) (l-bs i64) (fail-depth i64)) -> !strbuf
+    (let ((nb (len (sc/program-banks p))))
+      (if (fx= nb 0)
+        (we/sb-br! sb fail-depth)
+        (let* (((s1 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! sb l-tg) nb) (we/OP-I32-GE-U)) fail-depth))
+               ((s2 !strbuf) (emit-bank-meta-lookup! s1 wml l-tg l-ptr l-bsz l-bus l-bpart))
+               ((s3 !strbuf) (we/sb-if! (we/sb-op! (we/sb-lget! s2 l-bpart) (we/OP-I32-EQZ)) (we/WT-VOID)))
+               ;; Whole-bank branch
+               ((w1 !strbuf) (we/sb-br-if!
+                     (we/sb-op! (we/sb-lget! (we/sb-op! (we/sb-i32-c! (we/sb-lget! s3 l-gr) 1) (we/OP-I32-SUB)) l-bsz)
+                                (we/OP-I32-NE))
+                     (fx+ fail-depth 1)))
+               ((w2 !strbuf) (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! w1 0) l-j) (we/WT-VOID)) (we/WT-VOID)))
+               ((w3 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-lget! w2 l-j) l-bsz) (we/OP-I32-GE-U)) 1))
+               ((w4 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! w3 l-j) 1) (we/OP-I32-ADD)) l-k))
+               ((w5 !strbuf) (we/sb-lset! (emit-ev-ptr! w4 base-addr stride l-base l-k) l-ptr))
+               ((w6 !strbuf) (emit-check-bank-member! w5 l-ptr l-wh l-j (fx+ fail-depth 3)))
+               ((w7 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! w6 l-j) 1) (we/OP-I32-ADD)) l-j))
+               ((w8 !strbuf) (we/sb-end! (we/sb-end! (we/sb-br! w7 0))))
+               ;; Partial-bank branch
+               ((p0 !strbuf) (we/sb-else! w8))
+               ((p1 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! p0 l-gr) 1) (we/OP-I32-LE-U))
+                                 (fx+ fail-depth 1)))
+               ((p2 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! p1 l-bus) (we/OP-I32-EQZ)) (fx+ fail-depth 1)))
+               ((p3 !strbuf) (we/sb-br-if!
+                     (we/sb-op! (we/sb-lget! (we/sb-op! (we/sb-i32-c! (we/sb-lget! p2 l-gr) 1) (we/OP-I32-SUB)) l-bus)
+                                (we/OP-I32-REM-U))
+                     (fx+ fail-depth 1)))
+               ((p4 !strbuf) (we/sb-lset! (we/sb-i32-c! p3 -1) l-prev))
+               ((p5 !strbuf) (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! p4 0) l-j) (we/WT-VOID)) (we/WT-VOID)))
+               ((p6 !strbuf) (we/sb-br-if!
+                     (we/sb-op! (we/sb-op! (we/sb-i32-c! (we/sb-lget! (we/sb-lget! p5 l-j) l-gr) 1) (we/OP-I32-SUB))
+                                (we/OP-I32-GE-U))
+                     1))
+               ((p7 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! p6 l-j) 1) (we/OP-I32-ADD)) l-k))
+               ((p8 !strbuf) (we/sb-lset! (emit-ev-ptr! p7 base-addr stride l-base l-k) l-ptr))
+               ((p9 !strbuf) (we/sb-lset! (we/sb-i32-ld! (we/sb-lget! p8 l-ptr) 2 4) l-bs))
+               ((p10 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-lget! p9 l-bs) l-bsz) (we/OP-I32-GE-U))
+                                  (fx+ fail-depth 3)))
+               ((p11 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-lget! p10 l-bs) l-prev) (we/OP-I32-LE-S))
+                                  (fx+ fail-depth 3)))
+               ((p12 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! p11 l-bus) (we/OP-I32-EQZ)) (fx+ fail-depth 3)))
+               ((p13 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-lget! p12 l-bs) l-bus) (we/OP-I32-REM-U))
+                                  (fx+ fail-depth 3)))
+               ((p14 !strbuf) (we/sb-br-if!
+                      (we/sb-op! (we/sb-lget! (we/sb-op! (we/sb-lget! (we/sb-lget! p13 l-bs) l-bus) (we/OP-I32-ADD))
+                                              l-bsz)
+                                 (we/OP-I32-GT-U))
+                      (fx+ fail-depth 3)))
+               ((q1 !strbuf) (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! p14 0) l-k) (we/WT-VOID)) (we/WT-VOID)))
+               ((q2 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-lget! q1 l-k) l-bus) (we/OP-I32-GE-U)) 1))
+               ((q3 !strbuf) (we/sb-lset!
+                     (we/sb-op!
+                       (we/sb-i32-c!
+                         (we/sb-op!
+                           (we/sb-i32-c!
+                             (we/sb-op! (we/sb-lget!
+                               (we/sb-op! (we/sb-lget!
+                                 (we/sb-op! (we/sb-i32-c! (we/sb-lget! q2 l-base) 1) (we/OP-I32-ADD))
+                                 l-j) (we/OP-I32-ADD))
+                               l-k) (we/OP-I32-ADD))
+                             (if (fx= stride 32) 5 stride))
+                           (if (fx= stride 32) (we/OP-I32-SHL) (we/OP-I32-MUL)))
+                         base-addr)
+                       (we/OP-I32-ADD))
+                     l-ptr))
+               ((q4 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-i32-ld16u! (we/sb-lget! q3 l-ptr) 1 2) 2)
+                                            (we/OP-I32-NE)) (fx+ fail-depth 5)))
+               ((q5 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-i32-ld16u! (we/sb-lget! q4 l-ptr) 1 0) 4)
+                                            (we/OP-I32-NE)) (fx+ fail-depth 5)))
+               ((q6 !strbuf) (we/sb-br-if! (we/sb-i32-ld! (we/sb-lget! q5 l-ptr) 2 12) (fx+ fail-depth 5)))
+               ((q7 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-i32-ld! (we/sb-lget! q6 l-ptr) 2 8) l-wh)
+                                            (we/OP-I32-NE)) (fx+ fail-depth 5)))
+               ((q8 !strbuf) (we/sb-br-if!
+                     (we/sb-op! (we/sb-op! (we/sb-lget! (we/sb-lget! (we/sb-i32-ld! (we/sb-lget! q7 l-ptr) 2 4)
+                                                                    l-bs) l-k) (we/OP-I32-ADD))
+                                (we/OP-I32-NE))
+                     (fx+ fail-depth 5)))
+               ((q9 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! q8 l-k) 1) (we/OP-I32-ADD)) l-k))
+               ((q10 !strbuf) (we/sb-end! (we/sb-end! (we/sb-br! q9 0))))
+               ;; prev_end = bs + bus - 1; pos += bus
+               ((r1 !strbuf) (we/sb-lset!
+                     (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! q10 l-bs) l-bus) (we/OP-I32-ADD)) 1)
+                                (we/OP-I32-SUB))
+                     l-prev))
+               ((r2 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-lget! (we/sb-lget! r1 l-j) l-bus) (we/OP-I32-ADD)) l-j))
+               ((r3 !strbuf) (we/sb-end! (we/sb-end! (we/sb-br! r2 0)))))
+          (we/sb-end! r3)))))
+
+  ;; Inline unit classifier over event array at `(base-addr, stride)` starting at slot `l-base` with `l-avail`
+  ;; records available. Sets `l-ok` (1 or 0), `l-sz`, and `l-when`.
+  (def emit-classify-unit! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (base-addr i64) (stride i64)
+                            (l-base i64) (l-avail i64) (l-ok i64) (l-sz i64) (l-when i64)
+                            (ls (list i64))) -> !strbuf
+    ;; `ls` holds 12 dedicated i32 scratch locals: fl kd tg gr j k ptr bsz bus bpart prev bs.
+    (let* ((l-fl (nth 0 ls)) (l-kd (nth 1 ls)) (l-tg (nth 2 ls)) (l-gr (nth 3 ls))
+           (l-j (nth 4 ls)) (l-k (nth 5 ls)) (l-ptr (nth 6 ls)) (l-bsz (nth 7 ls))
+           (l-bus (nth 8 ls)) (l-bpart (nth 9 ls)) (l-prev (nth 10 ls)) (l-bs (nth 11 ls))
+           (gb (ir/kernel-group-g (sc/program-kernel p)))
+           (np (len (sc/program-params p)))
+           ((s0 !strbuf) (we/sb-block! (we/sb-lset! (we/sb-i32-c! sb 0) l-ok) (we/WT-VOID)))
+           ((s1 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! s0 l-avail) (we/OP-I32-EQZ)) 0))
+           ((s2 !strbuf) (we/sb-lset! (emit-ev-ptr! s1 base-addr stride l-base -1) l-ptr))
+           ((s3 !strbuf) (we/sb-lset! (we/sb-i32-ld16u! (we/sb-lget! s2 l-ptr) 1 0) l-kd))
+           ((s4 !strbuf) (we/sb-lset! (we/sb-i32-ld16u! (we/sb-lget! s3 l-ptr) 1 2) l-fl))
+           ((s5 !strbuf) (we/sb-lset! (we/sb-i32-ld! (we/sb-lget! s4 l-ptr) 2 4) l-tg))
+           ((s6 !strbuf) (we/sb-lset! (we/sb-i32-ld! (we/sb-lget! s5 l-ptr) 2 8) l-when))
+           ((s7 !strbuf) (we/sb-lset! (we/sb-i32-ld! (we/sb-lget! s6 l-ptr) 2 12) l-gr))
+           ;; Case fl == 0 (single event)
+           ((a0 !strbuf) (we/sb-if! (we/sb-op! (we/sb-lget! s7 l-fl) (we/OP-I32-EQZ)) (we/WT-VOID)))
+           ((a1 !strbuf) (we/sb-br-if! (we/sb-lget! a0 l-gr) 1))
+           ((a2 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! a1 l-kd) 2) (we/OP-I32-EQ)) 1))
+           ((a3 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! a2 l-kd) 3) (we/OP-I32-EQ)) 1))
+           ((a4 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! a3 l-kd) 4) (we/OP-I32-EQ)) 1))
+           ((a5 !strbuf) (we/sb-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! a4 l-kd) 1) (we/OP-I32-EQ)) (we/WT-VOID)))
+           ((a6 !strbuf) (if (fx= np 0) (we/sb-br! a5 2)
+                 (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! a5 l-tg) np) (we/OP-I32-GE-U)) 2)))
+           ((a7 !strbuf) (we/sb-else! a6))
+           ((a8 !strbuf) (we/sb-br-if! (we/sb-op! (emit-custom-cond-clean! a7 (sc/program-custom-events p) l-kd l-tg)
+                                        (we/OP-I32-EQZ)) 2))
+           ((a9 !strbuf) (we/sb-end! a8))
+           ((a10 !strbuf) (we/sb-br! (we/sb-lset! (we/sb-i32-c! (we/sb-lset! (we/sb-i32-c! a9 1) l-sz) 1) l-ok) 1))
+           ;; Case fl == 1 (group head)
+           ((b0 !strbuf) (we/sb-else! a10))
+           ((b1 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! b0 l-fl) 1) (we/OP-I32-NE)) 1))
+           ((b2 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! b1 l-gr) 1) (we/OP-I32-LT-U)) 1))
+           ((b3 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! b2 l-gr) gb) (we/OP-I32-GT-U)) 1))
+           ((b4 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-lget! b3 l-gr) l-avail) (we/OP-I32-GT-U)) 1))
+           ;; kd == 2: param group
+           ((b5 !strbuf) (we/sb-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! b4 l-kd) 2) (we/OP-I32-EQ)) (we/WT-VOID)))
+           ((b6 !strbuf) (if (fx= np 0)
+                 (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! b5 l-gr) 1) (we/OP-I32-GT-U)) 2)
+                 (let* (((g1 !strbuf) (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! b5 1) l-j) (we/WT-VOID))
+                                         (we/WT-VOID)))
+                        ((g2 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-lget! g1 l-j) l-gr) (we/OP-I32-GE-U)) 1))
+                        ((g3 !strbuf) (we/sb-lset! (emit-ev-ptr! g2 base-addr stride l-base l-j) l-ptr))
+                        ((g4 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-i32-ld16u! (we/sb-lget! g3 l-ptr) 1 2) 2)
+                                                     (we/OP-I32-NE)) 4))
+                        ((g5 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-i32-ld16u! (we/sb-lget! g4 l-ptr) 1 0) 1)
+                                                     (we/OP-I32-NE)) 4))
+                        ((g6 !strbuf) (we/sb-br-if! (we/sb-i32-ld! (we/sb-lget! g5 l-ptr) 2 12) 4))
+                        ((g7 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-i32-ld! (we/sb-lget! g6 l-ptr) 2 8) l-when)
+                                                     (we/OP-I32-NE)) 4))
+                        ((g8 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-i32-ld! (we/sb-lget! g7 l-ptr) 2 4) np)
+                                                     (we/OP-I32-GE-U)) 4))
+                        ((g9 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! g8 l-j) 1) (we/OP-I32-ADD)) l-j)))
+                   (we/sb-end! (we/sb-end! (we/sb-br! g9 0))))))
+           ((b7 !strbuf) (we/sb-br! (we/sb-lset! (we/sb-i32-c! (we/sb-lset! (we/sb-lget! b6 l-gr) l-sz) 1) l-ok) 2))
+           ;; kd == 3: bank group
+           ((c0 !strbuf) (we/sb-else! b7))
+           ((c1 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-i32-c! (we/sb-lget! c0 l-kd) 3) (we/OP-I32-NE)) 2))
+           ((c2 !strbuf) (emit-bank-unit-check-clean! c1 p wml base-addr stride l-base l-tg l-when l-gr
+                                            l-j l-k l-ptr l-bsz l-bus l-bpart l-prev l-bs 2))
+           ((c3 !strbuf) (we/sb-lset! (we/sb-i32-c! (we/sb-lset! (we/sb-lget! c2 l-gr) l-sz) 1) l-ok)))
+      (we/sb-end! (we/sb-end! (we/sb-end! c3)))))
+
+  ;; Inline ring drain into `_adsp_ev_stage`, storing count of staged records in `l-staged`.
+  ;; Uses 9 i32 locals in `dls` (`prod cur rem budget last_fr avail k ok sz wh delta`) + `cls-ls` (12) + 2 i64
+  ;; (`l-malf`, `l-late`).
+  (def emit-drain! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (shared bool)
+                    (l-pos i64) (l-frames i64) (l-staged i64)
+                    (dls (list i64)) (cls-ls (list i64)) (l-malf i64) (l-late i64)) -> !strbuf
+    (let* ((k (sc/program-kernel p))
+           (ring-addr (wl/wasm-region-addr p wml (sc/program-ring p)))
+           (evs-addr (wl/wasm-region-addr p wml (sc/program-event-stage p)))
+           (rmask (fx- (fxshl 1 (ir/kernel-ring-log2 k)) 1))
+           (eb (ir/kernel-budget-e k))
+           (gb (ir/kernel-group-g k))
+           (l-prod (nth 0 dls)) (l-cur (nth 1 dls)) (l-rem (nth 2 dls)) (l-bud (nth 3 dls))
+           (l-lfr (nth 4 dls)) (l-avail (nth 5 dls)) (l-k (nth 6 dls)) (l-ok (nth 7 dls))
+           (l-sz (nth 8 dls)) (l-wh (nth 9 dls)) (l-del (nth 10 dls)) (l-fr (nth 11 dls))
+           (l-rp (nth 12 dls)) (l-sp (nth 13 dls))
+           ;; init drain locals
+           ((s0 !strbuf) (we/sb-lset! (emit-hdr-ld! sb wml (lay/HDR-PROD-OFF) shared) l-prod))
+           ((s1 !strbuf) (we/sb-lset! (emit-hdr-ld! s0 wml (lay/HDR-CONS-OFF) shared) l-cur))
+           ((s2 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-lget! (we/sb-lget! s1 l-prod) l-cur) (we/OP-I32-SUB)) l-rem))
+           ((s3 !strbuf) (we/sb-lset! (we/sb-i32-c! s2 eb) l-bud))
+           ((s4 !strbuf) (we/sb-lset! (we/sb-i32-c! (we/sb-lset! (we/sb-i32-c! s3 0) l-lfr) 0) l-staged))
+           ((s5 !strbuf) (we/sb-lset! (we/sb-i64-c! (we/sb-lset! (we/sb-i64-c! s4 0) l-malf) 0) l-late))
+           ;; while (rem > 0 && bud > 0)
+           ((w0 !strbuf) (we/sb-loop! (we/sb-block! s5 (we/WT-VOID)) (we/WT-VOID)))
+           ((w1 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! w0 l-rem) (we/OP-I32-EQZ)) 1))
+           ((w2 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! w1 l-bud) (we/OP-I32-EQZ)) 1))
+           ;; avail = (rem < G) ? rem : G
+           ((w3 !strbuf) (we/sb-lset!
+                 (we/sb-select!
+                   (we/sb-op! (we/sb-i32-c! (we/sb-lget! (we/sb-i32-c! (we/sb-lget! w2 l-rem) gb) l-rem) gb)
+                              (we/OP-I32-LT-U)))
+                 l-avail))
+           ;; copy avail slots from ring[(cur + k) & rmask] to ev_stage[staged + k]
+           ((c0 !strbuf) (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! w3 0) l-k) (we/WT-VOID)) (we/WT-VOID)))
+           ((c1 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-lget! c0 l-k) l-avail) (we/OP-I32-GE-U)) 1))
+           ((c2 !strbuf) (we/sb-lset!
+                 (we/sb-op!
+                   (we/sb-i32-c!
+                     (we/sb-op!
+                       (we/sb-i32-c!
+                         (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! c1 l-cur) l-k) (we/OP-I32-ADD))
+                                                  rmask)
+                                    (we/OP-I32-AND))
+                         24)
+                       (we/OP-I32-MUL))
+                     ring-addr)
+                   (we/OP-I32-ADD))
+                 l-rp))
+           ((c3 !strbuf) (we/sb-lset!
+                 (we/sb-op!
+                   (we/sb-i32-c!
+                     (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! c2 l-staged) l-k) (we/OP-I32-ADD))
+                                              5)
+                                (we/OP-I32-SHL))
+                     evs-addr)
+                   (we/OP-I32-ADD))
+                 l-sp))
+           ;; copy 24 bytes (three 64-bit chunks: 0..7, 8..15, 16..23)
+           ((c4 !strbuf) (we/sb-i64-st! (we/sb-i64-ld! (we/sb-lget! (we/sb-lget! c3 l-sp) l-rp) 3 0) 3 0))
+           ((c5 !strbuf) (we/sb-i64-st! (we/sb-i64-ld! (we/sb-lget! (we/sb-lget! c4 l-sp) l-rp) 3 8) 3 8))
+           ((c6 !strbuf) (we/sb-i64-st! (we/sb-i64-ld! (we/sb-lget! (we/sb-lget! c5 l-sp) l-rp) 3 16) 3 16))
+           ((c7 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! c6 l-k) 1) (we/OP-I32-ADD)) l-k))
+           ((c8 !strbuf) (we/sb-end! (we/sb-end! (we/sb-br! c7 0))))
+           ;; classify unit at ev_stage[staged .. staged + avail)
+           ((u1 !strbuf) (emit-classify-unit! c8 p wml evs-addr 32 l-staged l-avail l-ok l-sz l-wh cls-ls))
+           ;; if !ok: malf += 1; cur += 1; rem -= 1; bud -= 1; continue
+           ((u2 !strbuf) (we/sb-if! (we/sb-op! (we/sb-lget! u1 l-ok) (we/OP-I32-EQZ)) (we/WT-VOID)))
+           ((u3 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i64-c! (we/sb-lget! u2 l-malf) 1) (we/OP-I64-ADD)) l-malf))
+           ((u4 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! u3 l-cur) 1) (we/OP-I32-ADD)) l-cur))
+           ((u5 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! u4 l-rem) 1) (we/OP-I32-SUB)) l-rem))
+           ((u6 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! u5 l-bud) 1) (we/OP-I32-SUB)) l-bud))
+           ((u7 !strbuf) (we/sb-end! (we/sb-br! u6 1)))
+           ;; delta = wh - pos (signed i32); if delta >= frames break; if bud < sz break
+           ((v1 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-lget! (we/sb-lget! u7 l-wh) l-pos) (we/OP-I32-SUB)) l-del))
+           ((v2 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-lget! v1 l-del) l-frames) (we/OP-I32-GE-S)) 1))
+           ((v3 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-lget! v2 l-bud) l-sz) (we/OP-I32-LT-U)) 1))
+           ;; cl = clamp_s(delta, 0, frames - 1)
+           ((v4 !strbuf) (we/sb-lset!
+                 (we/sb-select!
+                   (we/sb-op! (we/sb-i32-c! (we/sb-lget! (we/sb-lget! (we/sb-i32-c! v3 0) l-del) l-del) 0)
+                              (we/OP-I32-LT-S)))
+                 l-fr))
+           ((v5 !strbuf) (we/sb-lset!
+                 (we/sb-select!
+                   (we/sb-op!
+                     (we/sb-op! (we/sb-i32-c! (we/sb-lget!
+                       (we/sb-lget!
+                         (we/sb-lget!
+                           (we/sb-op! (we/sb-i32-c! (we/sb-lget! v4 l-frames) 1) (we/OP-I32-SUB))
+                           l-fr)
+                         l-fr)
+                       l-frames) 1) (we/OP-I32-SUB))
+                     (we/OP-I32-GT-S)))
+                 l-fr))
+           ;; fr = (fr > last_fr) ? fr : last_fr
+           ((v6 !strbuf) (we/sb-lset!
+                 (we/sb-select!
+                   (we/sb-op! (we/sb-lget! (we/sb-lget! (we/sb-lget! (we/sb-lget! v5 l-fr) l-lfr) l-fr) l-lfr)
+                              (we/OP-I32-GT-U)))
+                 l-fr))
+           ;; if (i64_u)fr > (i64_s)delta: late += 1
+           ((v7 !strbuf) (we/sb-if!
+                 (we/sb-op!
+                   (we/sb-op! (we/sb-lget! (we/sb-op! (we/sb-lget! v6 l-fr) (we/OP-I64-EXTEND-I32-U)) l-del)
+                              (we/OP-I64-EXTEND-I32-S))
+                   (we/OP-I64-GT-S))
+                 (we/WT-VOID)))
+           ((v8 !strbuf) (we/sb-end! (we/sb-lset! (we/sb-op! (we/sb-i64-c! (we/sb-lget! v7 l-late) 1) (we/OP-I64-ADD)) l-late)))
+           ;; stamp fr (+24) and usz (+28) on k = 0..sz-1
+           ((t0 !strbuf) (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! v8 0) l-k) (we/WT-VOID)) (we/WT-VOID)))
+           ((t1 !strbuf) (we/sb-br-if! (we/sb-op! (we/sb-lget! (we/sb-lget! t0 l-k) l-sz) (we/OP-I32-GE-U)) 1))
+           ((t2 !strbuf) (we/sb-lset!
+                 (we/sb-op!
+                   (we/sb-i32-c!
+                     (we/sb-op! (we/sb-i32-c! (we/sb-op! (we/sb-lget! (we/sb-lget! t1 l-staged) l-k) (we/OP-I32-ADD))
+                                              5)
+                                (we/OP-I32-SHL))
+                     evs-addr)
+                   (we/OP-I32-ADD))
+                 l-sp))
+           ((t3 !strbuf) (we/sb-i32-st! (we/sb-lget! (we/sb-lget! t2 l-sp) l-fr) 2 24))
+           ((t4 !strbuf) (we/sb-i32-st!
+                 (we/sb-select!
+                   (we/sb-op! (we/sb-lget! (we/sb-i32-c! (we/sb-lget! (we/sb-lget! t3 l-sp) l-sz) 0) l-k)
+                              (we/OP-I32-EQZ)))
+                 2 28))
+           ((t5 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! t4 l-k) 1) (we/OP-I32-ADD)) l-k))
+           ((t6 !strbuf) (we/sb-end! (we/sb-end! (we/sb-br! t5 0))))
+           ;; staged += sz; cur += sz; rem -= sz; bud -= sz; last_fr = fr
+           ((e1 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-lget! (we/sb-lget! t6 l-staged) l-sz) (we/OP-I32-ADD)) l-staged))
+           ((e2 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-lget! (we/sb-lget! e1 l-cur) l-sz) (we/OP-I32-ADD)) l-cur))
+           ((e3 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-lget! (we/sb-lget! e2 l-rem) l-sz) (we/OP-I32-SUB)) l-rem))
+           ((e4 !strbuf) (we/sb-lset! (we/sb-op! (we/sb-lget! (we/sb-lget! e3 l-bud) l-sz) (we/OP-I32-SUB)) l-bud))
+           ((e5 !strbuf) (we/sb-lset! (we/sb-lget! e4 l-fr) l-lfr))
+           ((e6 !strbuf) (we/sb-end! (we/sb-end! (we/sb-br! e5 0))))
+           ;; store cons header word and bump malf/late stats
+           ((f1 !strbuf) (emit-hdr-st! (we/sb-lget! e6 l-cur) wml (lay/HDR-CONS-OFF) shared l-rp))
+           ((f2 !strbuf) (we/sb-if! (we/sb-op! (we/sb-i64-c! (we/sb-lget! f1 l-malf) 0) (we/OP-I64-GT-S)) (we/WT-VOID)))
+           ((f3 !strbuf) (we/sb-end! (emit-bump-stat! f2 p wml (sc/STAT-MALFORMED-EVENTS) l-malf 0)))
+           ((f4 !strbuf) (we/sb-if! (we/sb-op! (we/sb-i64-c! (we/sb-lget! f3 l-late) 0) (we/OP-I64-GT-S)) (we/WT-VOID))))
+      (we/sb-end! (emit-bump-stat! f4 p wml (sc/STAT-LATE-EVENTS) l-late 0)))))

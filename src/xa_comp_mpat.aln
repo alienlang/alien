@@ -582,8 +582,11 @@
 (def xa-mpat-rev-items (stk0 stk)
   (if (null stk0) stk (xa-mpat-rev-items (cdr stk0) (cons (car stk0) stk))))
 
-;; Compiles a struct or variant pattern: header test, then one temporary per non-wildcard field.
-(def xa-mpat-pc-nominal (p v sdx rem steps gid ctx)
+;; Compiles a struct or variant pattern: header test, then one temporary per non-wildcard field. The fields read a
+;; value narrowed by a marker naming the variant (or the struct) and the priors `apri` of a top-level position, so the
+;; checker decides its admissibility as it does a typed match's variant or struct arm (a vector forging the header, a
+;; newtype over the nominal); a struct's fields then read that narrowed value.
+(def xa-mpat-pc-nominal (p v sdx apri rem steps gid ctx)
   (let* ((stbl (nth 3 ctx))
          (hn (xa-mpat-hn p))
          (args (cdr p))
@@ -598,8 +601,10 @@
              (rds (xa-mpat-vref-reads nf 1 v nil))
              (sds (if (null shit)
                     (xa-mpat-var-sds nf 1 (car gp)
-                      (xa-mpat-mark sdx (list '__xa_mty (string-to-symbol (nth 0 vrec)) nil 'variant)) hn stbl nil)
-                    (xa-mpat-vref-reads nf 1 sdx nil)))
+                      (xa-mpat-mark sdx (list '__xa_mty (string-to-symbol (nth 0 vrec)) nil 'variant (string-to-symbol hn) apri))
+                      hn stbl nil)
+                    (xa-mpat-vref-reads nf 1
+                      (xa-mpat-mark sdx (list '__xa_mty (string-to-symbol hn) nil 'struct (string-to-symbol hn) apri)) nil)))
              (r (xa-mpat-pc-slots args 1 v sdx rds sds nil steps1 (cdr gp))))
         (list (xa-mpat-rev-items (nth 0 r) rem) (nth 1 r) (nth 2 r))))))
 
@@ -843,7 +848,7 @@
            (if (eq (car tr) t) (cons chk steps) (cons (list 't (car tr)) (cons chk steps))) outs (cdr tr))))
       ((equal hn "or") (error "Match error: internal: or pattern reached the probe compiler"))
       (t
-       (let ((r (xa-mpat-pc-nominal p v sdx rem steps gid ctx)))
+       (let ((r (xa-mpat-pc-nominal p v sdx (if top (nth 1 ctx) nil) rem steps gid ctx)))
          (list (nth 0 r) (nth 1 r) outs (nth 2 r)))))))
 
 ;; Explicit-stack probe compiler over work items; returns `(steps dflts outs gid)` (steps and dflts newest first).

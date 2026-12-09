@@ -892,7 +892,7 @@ xar_compact_str_loop(S, I, N, Seg, Acc, LastWs) ->
     end.
 
 %% Strip line breaks (including U+2028/U+2029), NUL bytes, and ill-formed UTF-8 bytes, and break `*/`
-%% inside block comments so rendered comments stay syntactically safe across all targets.
+%% and `/*` inside block comments so rendered comments stay syntactically safe across all targets (including Rust nested comments).
 xar_sanitize_comment_loop(S, I, N, Seg, IsBlock, Acc) ->
     case (I >= N) of
         true ->
@@ -912,11 +912,13 @@ xar_sanitize_comment_loop(S, I, N, Seg, IsBlock, Acc) ->
                         true -> Acc2_2 = xar_core_m_flush(S, Seg, I, Acc),
                         xar_sanitize_comment_loop(S, al_wrap((I + 3)), N, al_wrap((I + 3)), IsBlock, al_cons(" ", Acc2_2));
                         false -> case (al_truthy(IsBlock) andalso
-                            (Cc =:= 42) andalso
                             (al_wrap((I + 1)) < N) andalso
-                            (al_at(S, al_wrap((I + 1))) =:= 47)) of
-                            true -> Acc2_3 = xar_core_m_flush(S, Seg, I, Acc),
-                            xar_sanitize_comment_loop(S, al_wrap((I + 2)), N, al_wrap((I + 2)), IsBlock, al_cons("* /", Acc2_3));
+                            al_truthy(begin
+                                D = al_at(S, al_wrap((I + 1))),
+                                (((Cc =:= 42) andalso (D =:= 47)) orelse ((Cc =:= 47) andalso (D =:= 42)))
+                            end)) of
+                            true -> Acc2_3 = xar_core_m_flush(S, Seg, al_wrap((I + 1)), Acc),
+                            xar_sanitize_comment_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), IsBlock, al_cons(" ", Acc2_3));
                             false -> case (Cc >= 128) of
                                 true -> K = xar_utf8_seq_len(S, I, N),
                                 case (K > 0) of

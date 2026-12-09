@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 103 fns, 0 structs | 13 effectful]
+# [Alien pure view (python) | 112 fns, 0 structs | 13 effectful]
 # effects: sys-exec=4
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1194,9 +1194,9 @@ def xav_build_set_loop[K](xs: list[K], m: dict[K, bool]) -> dict[K, bool]:
 def xav_build_mask_map_loop[K, V](xs: list[K], mask: V, m: dict[K, V]) -> dict[K, V]:
     return xav_list_fold((lambda acc, x: map_put(acc, x, mask)), m, xs)
 
-# Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers and the 0/1
+# Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers, the 0/1
 # in-place probes the inline FBIP fast paths call (`rt_w1d_in_nursery`, `rt_w1d_strbuf_writable`,
-# `rt_w1d_vec_writable`; x86-64 normally expands the first and last inline, but a real call stays raw).
+# `rt_w1d_vec_writable`), and the raw-pointer vector scratch helpers (which return their `rdi` frame buffer in `rax`).
 def xav_rt_i64_unbox_p(tgt):
     return (
         al_equal(tgt, "rt_val_to_i64") or
@@ -1204,7 +1204,10 @@ def xav_rt_i64_unbox_p(tgt):
             al_equal(tgt, "rt_val_to_raw_i64") or
             (
                 al_equal(tgt, "rt_w1d_in_nursery") or
-                (al_equal(tgt, "rt_w1d_strbuf_writable") or al_equal(tgt, "rt_w1d_vec_writable"))
+                (
+                    al_equal(tgt, "rt_w1d_strbuf_writable") or
+                    (al_equal(tgt, "rt_w1d_vec_writable") or al_bool((xav_amir_vec_scratch_size(tgt) > 0)))
+                )
             )
         )
     )
@@ -1292,13 +1295,21 @@ def xav_rt_strict_noalloc_set() -> XaiStrSet:
         "rt_b_bytes_byte",
         "rt_b_bytes_find_non_ascii",
         "rt_b_bytes_find_byte_in",
+        "rt_b_crc32_ieee_str",
+        "rt_b_crc32_ieee_u8_vec",
+        "rt_b_adler32_update",
+        "rt_b_adler32_combine",
         "rt_b_bytes_find_json_special",
         "rt_b_bytes_skip_json_ws",
+        "rt_b_bytes_find_html_special",
         "rt_w1d_strbuf_writable",
         "rt_w1d_in_nursery",
         "rt_w1d_vec_writable",
         "rt_b_i32_vec_ref",
         "rt_b_u8_vec_ref",
+        "rt_b_u8_vec_u16_at",
+        "rt_b_u8_vec_u32_at",
+        "rt_b_u8_vec_u56_at",
         "rt_b_u8_vec_find",
         "rt_b_u8_vec_sum",
         "rt_b_nth",
@@ -1329,6 +1340,7 @@ def xav_rt_strict_noalloc_set() -> XaiStrSet:
         "rt_ryu_ent_mv",
         "rt_slice_chk",
         "rt_sha256_blocks_shani",
+        "rt_sha1_blocks_shani",
         "rt_ffi_find_json_special",
         "rt_ffi_skip_json_ws",
         "rt_ffi_span_eq",
@@ -1526,6 +1538,9 @@ def xav_rt_xmm_preserve_set() -> XaiStrSet:
         "rt_b_u8_vec_make",
         "rt_b_u8_vec_from_list",
         "rt_b_u8_vec_ref",
+        "rt_b_u8_vec_u16_at",
+        "rt_b_u8_vec_u32_at",
+        "rt_b_u8_vec_u56_at",
         "rt_b_u8_vec_set",
         "rt_fbip_u8_vec_set",
         "rt_b_u8_vec_sum",
@@ -1747,6 +1762,8 @@ def xav_call_clobber_masks(lbl, rt_tbls: list[Any], fn_mv_min: XaiStrIntMap) -> 
         return (4038, 1, 0, 0)
     elif (lbl in xmm_part):
         return (4038, 1, xmm_part.get(lbl), 0)
+    elif (xav_amir_vec_scratch_size(lbl) > 0):
+        return (4038, 65537, 65535, 0)
     else:
         return (4038, 1, 65535, 0)
 
@@ -1771,6 +1788,40 @@ def xav_i64_ok_p(x) -> bool:
             (al_bool((x >= -9223372036854775808)) and al_bool((x <= 18446744073709551615)))
         )
     )
+
+# Check exact arity and register/immediate classes for the W13-D numeric MIR forms.
+def xav_check_fpx_inst(ins, fn_name: str, idx: int, op: int, alen: int) -> str | None:
+    s = xav_i2(ins)
+    u = xav_i3(ins)
+    ok = (
+        (lambda __xar_k: (((xav_reg_ok_p(u) if al_truthy(xav_reg_ok_p(s)) else None) if al_num_eq(alen, 4) else None) if al_equal(__xar_k, 215) or al_equal(__xar_k, 216) else ((
+            ((al_bool((s >= 0)) and al_bool((s <= 255))) if al_truthy(fixnump(s)) else None)
+            if al_num_eq(alen, 3)
+            else None
+        ) if al_equal(__xar_k, 220) else ((
+            (
+                ((al_bool((u >= 0)) and al_bool((u <= 255))) if al_truthy(fixnump(u)) else None)
+                if al_truthy(xav_reg_ok_p(s))
+                else None
+            )
+            if al_num_eq(alen, 4)
+            else None
+        ) if al_equal(__xar_k, 221) or al_equal(__xar_k, 223) else ((
+            (
+                (al_bool(al_num_eq(u, 0)) if al_truthy(fixnump(u)) else None)
+                if al_truthy(xav_reg_ok_p(s))
+                else None
+            )
+            if al_num_eq(alen, 4)
+            else None
+        ) if al_equal(__xar_k, 226) else (xav_reg_ok_p(s) if al_num_eq(alen, 3) else None))))))(op)
+        if al_truthy(xav_reg_ok_p(xav_i1(ins)))
+        else None
+    )
+    if al_truthy(ok):
+        return None
+    else:
+        return (fn_name + "@" + str(idx) + ": invalid numeric SIMD operand in op " + str(op))
 
 # Check that a branch, call, or RIP-relative label operand is a non-empty string or numeric ID.
 def xav_lbl_operand_ok_p(x) -> bool:
@@ -1898,7 +1949,7 @@ def xav_check_inst_operands(ins, fn_name: str, idx: int, op, alen: int):
             return None
         else:
             return (fn_name + "@" + str(idx) + ": invalid mov-ripr operand")
-    elif al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 59) or al_equal(__xar_case_k, 60) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 207):
+    elif al_equal(__xar_case_k, 18) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 59) or al_equal(__xar_case_k, 60) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64) or al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 207) or al_equal(__xar_case_k, 235) or al_equal(__xar_case_k, 236) or al_equal(__xar_case_k, 238):
         if (al_num_eq(alen, 2) and al_truthy(xav_reg_ok_p(xav_i1(ins)))):
             return None
         else:
@@ -1908,7 +1959,7 @@ def xav_check_inst_operands(ins, fn_name: str, idx: int, op, alen: int):
             return None
         else:
             return (fn_name + "@" + str(idx) + ": invalid push-i imm32")
-    elif al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 50) or al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 52) or al_equal(__xar_case_k, 53) or al_equal(__xar_case_k, 54) or al_equal(__xar_case_k, 55) or al_equal(__xar_case_k, 68) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 103) or al_equal(__xar_case_k, 104) or al_equal(__xar_case_k, 105):
+    elif al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 50) or al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 52) or al_equal(__xar_case_k, 53) or al_equal(__xar_case_k, 54) or al_equal(__xar_case_k, 55) or al_equal(__xar_case_k, 68) or al_equal(__xar_case_k, 75) or al_equal(__xar_case_k, 103) or al_equal(__xar_case_k, 104) or al_equal(__xar_case_k, 105) or al_equal(__xar_case_k, 227) or al_equal(__xar_case_k, 228) or al_equal(__xar_case_k, 229) or al_equal(__xar_case_k, 230) or al_equal(__xar_case_k, 231) or al_equal(__xar_case_k, 232) or al_equal(__xar_case_k, 233) or al_equal(__xar_case_k, 234) or al_equal(__xar_case_k, 237):
         if al_num_eq(alen, 1):
             return None
         else:
@@ -2010,7 +2061,8 @@ def xav_check_inst_operands_b(ins, fn_name: str, idx: int, op, alen: int):
         else:
             return (fn_name + "@" + str(idx) + ": invalid imul-rri operand")
     elif al_equal(__xar_case_k, 108) or al_equal(__xar_case_k, 109) or al_equal(__xar_case_k, 110) or al_equal(__xar_case_k, 113) or al_equal(__xar_case_k, 123) or al_equal(__xar_case_k, 124) or al_equal(__xar_case_k, 125) or al_equal(__xar_case_k, 129) or al_equal(__xar_case_k, 130) or al_equal(__xar_case_k, 131):
-        if (al_num_eq(alen, 4) and
+        if ((al_num_eq(alen, 4) or
+                (al_num_eq(alen, 5) and (al_num_eq(op, 110) or al_num_eq(op, 125)) and al_equal(nth(4, ins), 0))) and
             al_truthy(xav_reg_ok_p(nth(1, ins))) and
             al_truthy(xav_reg_ok_p(nth(2, ins))) and
             al_truthy(xav_reg_ok_p(nth(3, ins)))):
@@ -2084,14 +2136,22 @@ def xav_inst_needs_ubnd_p(ins: list[Any], op: int) -> bool:
     elif ((al_num_eq(op, 5) or al_num_eq(op, 6)) and pairp(tail(ins)) and pairp(tail(tail(ins)))):
         tgt = xav_i2(ins)
         return (
-            (True if al_equal(tgt, "rt_call_clo") else xav_rt_variadic_name_p(tgt))
+            (
+                True
+                if al_equal(tgt, "rt_call_clo")
+                else (True if al_equal(tgt, "rt_f16_widen_v") else xav_rt_variadic_name_p(tgt))
+            )
             if stringp(tgt)
             else None
         )
     elif ((al_num_eq(op, 7) or al_num_eq(op, 8) or al_num_eq(op, 9)) and pairp(tail(ins))):
         tgt = xav_i1(ins)
         return (
-            (True if al_equal(tgt, "rt_call_clo") else xav_rt_variadic_name_p(tgt))
+            (
+                True
+                if al_equal(tgt, "rt_call_clo")
+                else (True if al_equal(tgt, "rt_f16_widen_v") else xav_rt_variadic_name_p(tgt))
+            )
             if stringp(tgt)
             else None
         )
@@ -2099,11 +2159,12 @@ def xav_inst_needs_ubnd_p(ins: list[Any], op: int) -> bool:
         return None
 
 # True when MIR instruction `ins` (opcode `op`) can read `cd.ptr60` or distinguish `'nfx` from `'nfx-nil`
-# (`and-rr`, non-tag `and-ri`, lock RMW, GPR->XMM, XMM/YMM loads, `mov-ripr`, writable-TC `mov-gsr`, or `'tcb` base load `gs:[0]`).
+# (`cmp-ri`, whose `r != 7` edge clears a nil-only `nfx` (xav-nonnil-guard-edge), `and-rr`, non-tag `and-ri`, lock RMW,
+# GPR->XMM, XMM/YMM loads, `mov-ripr`, writable-TC `mov-gsr`, or `'tcb` base load `gs:[0]`).
 # local
 def xav_inst_needs_ptr60_p(ins: list[Any], op: int) -> bool:
     __xar_case_k = op
-    if al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 171):
+    if al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 92) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 127) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 171):
         return True
     elif al_equal(__xar_case_k, 31):
         return (
@@ -2325,4 +2386,243 @@ def xav_block_succs(b: int, nb: int, bmap: XaiBlkVec, imap: XaiInstVec, llist: l
             return (None, None, (fn_name + "@" + str(last_idx) + ": control falls off end of function without ret/jmp/trap"))
         else:
             return (fall, None, None)
+
+# Rows `(KEY PRED (add EDGE ...) (remove EDGE ...))`: KEY an AIR-L op or terminator, or `(fn KIND)` for a
+# function-level emission owned by no occurrence; PRED names the backend predicate under which the row applies.
+def xav_x64_lower_edges() -> list[Any]:
+    return [
+        ["l.sdiv", sym("always"), [sym("add"), [sym("call"), "rt_div_zero"]], [sym("remove")]],
+        ["l.udiv", sym("always"), [sym("add"), [sym("call"), "rt_div_zero"]], [sym("remove")]],
+        ["l.srem", sym("always"), [sym("add"), [sym("call"), "rt_div_zero"]], [sym("remove")]],
+        ["l.urem", sym("always"), [sym("add"), [sym("call"), "rt_div_zero"]], [sym("remove")]],
+        ["l.alloc", sym("always"), [sym("add"), [sym("call"), "rt_alloc"]], [sym("remove")]],
+        [
+            "l.alloc.fill",
+            sym("always"),
+            [sym("add"), [sym("call"), "rt_alloc"], [sym("call"), "rt_rem_slot"]],
+            [sym("remove")]
+        ],
+        ["l.store.wb", sym("always"), [sym("add"), [sym("call"), "rt_rem_slot"]], [sym("remove")]],
+        [
+            "h.clo.new",
+            sym("always"),
+            [sym("add"), [sym("call"), "rt_alloc_clo"], [sym("call"), "rt_rem_slot"]],
+            [sym("remove")]
+        ],
+        ["call.clo", sym("always"), [sym("add"), [sym("call"), "rt_call_clo"]], [sym("remove")]],
+        ["h.mv.call", sym("always"), [sym("add"), [sym("call"), "rt_call_clo"]], [sym("remove")]],
+        ["h.arena.enter", sym("always"), [sym("add"), [sym("call"), "rt_arena_enter"]], [sym("remove")]],
+        ["h.arena.exit", sym("one-value"), [sym("add"), [sym("call"), "rt_arena_exit"]], [sym("remove")]],
+        [
+            "h.arena.exit",
+            sym("multi-value"),
+            [sym("add"), [sym("call"), "rt_arena_exit_mv"]],
+            [sym("remove")]
+        ],
+        ["h.catch.enter", sym("always"), [sym("add"), [sym("call"), "rt_err_catch_depth"]], [sym("remove")]],
+        [
+            "call.rt",
+            sym("rt-in-nursery-1x1"),
+            [sym("add")],
+            [sym("remove"), [sym("call"), "rt_w1d_in_nursery"]]
+        ],
+        [
+            "call.rt",
+            sym("rt-vec-writable-1x1"),
+            [sym("add")],
+            [sym("remove"), [sym("call"), "rt_w1d_vec_writable"]]
+        ],
+        [
+            "br",
+            sym("fused-writable-probe"),
+            [sym("add")],
+            [sym("remove"), [sym("call"), "rt_w1d_in_nursery"], [sym("call"), "rt_w1d_vec_writable"]]
+        ],
+        ["tailcall.clo", sym("unguarded"), [sym("add"), [sym("call"), "rt_call_clo"]], [sym("remove")]],
+        [
+            "tailcall.clo",
+            sym("guarded"),
+            [
+                sym("add"),
+                [sym("call"), "rt_call_clo"],
+                [sym("tail"), "rt_tail_guard"],
+                [sym("call"), "rt_tail_guard_chk"]
+            ],
+            [sym("remove")]
+        ],
+        ["tailcall", sym("self-unguarded"), [sym("add")], [sym("remove"), [sym("tail"), "F"]]],
+        [
+            "tailcall",
+            sym("guarded"),
+            [sym("add"), [sym("addr"), "F"], [sym("tail"), "rt_tail_guard"]],
+            [sym("remove"), [sym("tail"), "F"]]
+        ],
+        ["tailcall.u", sym("self-unguarded"), [sym("add")], [sym("remove"), [sym("tail"), "F"]]],
+        [
+            "tailcall.u",
+            sym("guarded"),
+            [sym("add"), [sym("addr"), "F"], [sym("tail"), "rt_tail_guard"]],
+            [sym("remove"), [sym("tail"), "F"]]
+        ],
+        ["tailcall.rt", sym("self-unguarded"), [sym("add")], [sym("remove"), [sym("tail"), "F"]]],
+        [
+            "tailcall.rt",
+            sym("guarded"),
+            [sym("add"), [sym("addr"), "F"], [sym("tail"), "rt_tail_guard"]],
+            [sym("remove"), [sym("tail"), "F"]]
+        ],
+        [
+            "tailcall.rt",
+            sym("variadic"),
+            [sym("add"), [sym("call"), "F"], [sym("call"), "rt_tail_guard_chk"]],
+            [sym("remove"), [sym("tail"), "F"]]
+        ],
+        ["trap", sym("type"), [sym("add"), [sym("call"), "rt_err_type"]], [sym("remove")]],
+        ["trap", sym("pair"), [sym("add"), [sym("call"), "rt_err_pair"]], [sym("remove")]],
+        ["trap", sym("int"), [sym("add"), [sym("call"), "rt_err_not_num"]], [sym("remove")]],
+        ["trap", sym("i64"), [sym("add"), [sym("call"), "rt_err_i64_val"]], [sym("remove")]],
+        ["trap", sym("bounds"), [sym("add"), [sym("call"), "rt_prim_oob"]], [sym("remove")]],
+        ["trap", sym("arity"), [sym("add"), [sym("call"), "rt_err_arity"]], [sym("remove")]],
+        ["trap", sym("overflow"), [sym("add"), [sym("call"), "rt_err_i64raw_ovf"]], [sym("remove")]],
+        ["trap", sym("cap"), [sym("add"), [sym("call"), "rt_sb_cap_err"]], [sym("remove")]],
+        ["trap", sym("stack"), [sym("add"), [sym("call"), "rt_sb_stack_err"]], [sym("remove")]],
+        ["trap", sym("fuel"), [sym("add"), [sym("call"), "rt_sandbox_fuel_err"]], [sym("remove")]],
+        ["trap", sym("oom"), [sym("add"), [sym("call"), "rt_gc_oom"]], [sym("remove")]],
+        ["trap", sym("user"), [sym("add"), [sym("call"), "rt_b_error"]], [sym("remove")]],
+        ["unreachable", sym("always"), [sym("add"), [sym("call"), "rt_err_type"]], [sym("remove")]],
+        ["h.catch-ret", sym("values-0-1"), [sym("add"), [sym("tail"), "rt_unwind_return"]], [sym("remove")]],
+        [
+            "h.catch-ret",
+            sym("values-n"),
+            [sym("add"), [sym("cjmp"), "rt_unwind_return"], [sym("call"), "rt_arena_unwind_to"]],
+            [sym("remove")]
+        ],
+        [
+            [sym("fn"), sym("prologue")],
+            sym("stack-guard"),
+            [sym("add"), [sym("cjmp"), "rt_sb_stack_err"]],
+            [sym("remove")]
+        ],
+        [
+            [sym("fn"), sym("prologue")],
+            sym("frame-above-i32"),
+            [sym("add"), [sym("tail"), "rt_sb_stack_err"]],
+            [sym("remove")]
+        ],
+        [
+            [sym("fn"), sym("prologue")],
+            sym("sandbox-fuel"),
+            [sym("add"), [sym("cjmp"), "rt_sandbox_fuel_err"]],
+            [sym("remove")]
+        ],
+        [
+            [sym("fn"), sym("loop-header")],
+            sym("sandbox-fuel-frameless"),
+            [sym("add"), [sym("cjmp"), "rt_sandbox_fuel_err"]],
+            [sym("remove")]
+        ],
+        [
+            [sym("fn"), sym("loop-header")],
+            sym("sandbox-fuel-framed"),
+            [sym("add"), [sym("call"), "rt_sandbox_fuel_err"]],
+            [sym("remove")]
+        ]
+    ]
+
+# Runtime names the x86-64 selectors only compare and never emit as an edge: the syscall name table, the `nogc` /
+# `nhr` whitelists, the noreturn-label predicate, the stack-guard matcher, name-prefix tests and the JIT-only init.
+def xav_x64_lower_edge_non_edges() -> list[Any]:
+    return [
+        "rt_sigaction",
+        "rt_err_",
+        "rt_arena_",
+        "rt_fatal_str",
+        "rt_prim_oob_val",
+        "rt_map_get_str_range",
+        "rt_ffi_memset",
+        "rt_equal_bool",
+        "rt_b_recv_stash_put",
+        "rt_b_map_has_sym_raw",
+        "rt_b_map_has_raw",
+        "rt_b_map_has",
+        "rt_b_map_get_sym_raw",
+        "rt_b_map_get_raw",
+        "rt_b_map_get",
+        "rt_b_fx_sub",
+        "rt_b_fx_mul",
+        "rt_b_fx_mod",
+        "rt_b_fx_div",
+        "rt_b_fx_add",
+        "rt_b_equal",
+        "rt_w1d_strbuf_writable",
+        "rt_w2s_jit_init_freeze",
+        "rt_sha1_blocks_shani"
+    ]
+
+# RW data words the lowering reads RIP-relative (CPU feature flags): data references, never code-item edges.
+def xav_x64_lower_edge_data_syms() -> list[Any]:
+    return ["rt_has_fsgsbase", "rt_has_avx2_fma", "rt_has_f16c"]
+
+# True for a well-formed edge `(KIND CALLEE)` of the lowering edge table.
+# local
+def xav_x64_edge_ok_p(e) -> bool:
+    return (
+        pairp(e) and
+        (
+            al_bool(al_num_eq(xav_list_len(e), 2)) and
+            (
+                stringp(nth(1, e)) and
+                (
+                    al_eq(head(e), sym("call")) or
+                    (al_eq(head(e), sym("tail")) or (al_eq(head(e), sym("cjmp")) or al_eq(head(e), sym("addr"))))
+                )
+            )
+        )
+    )
+
+# True when every element of `es` is a well-formed edge.
+# local
+def xav_x64_edges_ok_p(es) -> bool:
+    if (es is None):
+        return True
+    elif al_truthy(xav_x64_edge_ok_p(head(es))):
+        return xav_x64_edges_ok_p(tail(es))
+    else:
+        return None
+
+# First malformed row of the lowering edge table as a diagnostic, or "" when every row is well formed.
+def xav_x64_lower_edges_err(rows: list[Any]) -> str:
+    if (rows is None):
+        return ""
+    else:
+        r = head(rows)
+        if (pairp(r) and
+            al_num_eq(xav_list_len(r), 4) and
+            (stringp(nth(0, r)) or pairp(nth(0, r))) and
+            symbolp(nth(1, r)) and
+            pairp(nth(2, r)) and
+            al_eq(head(nth(2, r)), sym("add")) and
+            al_truthy(xav_x64_edges_ok_p(tail(nth(2, r)))) and
+            pairp(nth(3, r)) and
+            al_eq(head(nth(3, r)), sym("remove")) and
+            al_truthy(xav_x64_edges_ok_p(tail(nth(3, r)))) and
+            (pairp(tail(nth(2, r))) or pairp(tail(nth(3, r))))):
+            return xav_x64_lower_edges_err(tail(rows))
+        else:
+            return ("malformed x86-64 lowering edge row: " + str(r))
+
+# Callee names of every edge in `es` onto `acc`.
+# local
+def xav_x64_edge_names(es, acc):
+    if (es is None):
+        return acc
+    else:
+        return xav_x64_edge_names(tail(es), cons(nth(1, head(es)), acc))
+
+# Every runtime name the table accounts for (row add / remove callees, non-edges, data symbols), for the static scan.
+def xav_x64_lower_edge_names(rows: list[Any], acc) -> list[Any]:
+    if (rows is None):
+        return append(acc, xav_x64_lower_edge_non_edges(), xav_x64_lower_edge_data_syms())
+    else:
+        return xav_x64_lower_edge_names(tail(rows), xav_x64_edge_names(tail(nth(2, head(rows))), xav_x64_edge_names(tail(nth(3, head(rows))), acc)))
 

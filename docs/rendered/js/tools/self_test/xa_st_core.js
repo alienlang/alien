@@ -1070,6 +1070,11 @@ function xatCompilerModules() {
     "xa_air_rt_w1_data_bytes",
     "xa_air_rt_w1_data_poly",
     "xa_air_rt_w1_data_aead",
+    "xa_air_rt_w1_data_blake2b",
+    "xa_air_rt_w1_data_sha1",
+    "xa_air_rt_w1_data_hmac",
+    "xa_air_rt_w1_data_modexp",
+    "xa_air_rt_w1_data_siv",
     "xa_air_rt_w1_sys",
     "xa_air_rt_w1_sys_gc",
     "xa_air_rt_w1_sys_gc_b",
@@ -1094,6 +1099,7 @@ function xatCompilerModules() {
     "xa_air_opt_airh",
     "xa_air_opt_sroa",
     "xa_air_opt_ipa",
+    "xa_air_opt_ipa_ret",
     "xa_air_opt_airl_a",
     "xa_air_opt_licm",
     "xa_air_opt_loop",
@@ -1136,6 +1142,7 @@ function xatCompilerModules() {
     "xa_be_a64_selftest_b",
     "xa_be_wasm",
     "xa_be_wasm_isel",
+    "xa_be_wasm_vec",
     "xa_comp_mac",
     "xa_comp_mac_struct",
     "xa_comp_newtype",
@@ -1189,6 +1196,7 @@ function xatCompilerModules() {
     "xa_comp_modscope",
     "xa_comp_word",
     "xa_comp_aead_x64",
+    "xa_comp_aead_simd_x64",
     "xa_comp_aead_a64",
     "xa_dwarf_cfi",
     "xa_dwarf",
@@ -3152,7 +3160,7 @@ function xatScanToolSubdirsLoop(toolsDir, entries, sibMap, fcnt) {
   }
 }
 
-/** Report any compiler `src/` definition name that collides with a `tools/*.aln` definition. */
+/** Report any compiler `src/` definition name that collides with a `tools/ *.aln` definition. */
 function xatFindCollisionsLoop(names, sibMap, acc) {
   if ((names === null)) {
     return reverse(acc);

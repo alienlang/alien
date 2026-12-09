@@ -112,18 +112,20 @@
 (def xa-air-opt-h-both-fix-attrs-p (attrs)
   (and (pairp attrs) (xa-air-opt-h-both-fix-attrs-loop attrs 0)))
 
-;; Returns the logical complement predicate key for proven-fixnum AIR-H comparisons (`lt <-> ge`, `le <-> gt`), else nil.
+;; Returns the logical complement predicate key for AIR-H fixnum and AIR-L integer comparisons, else nil.
 (def xa-air-opt-gvn-neg-key (key)
-  (if (or (not (stringp key)) (fx< (len key) 11) (not (fx= (char-code-at key 0) 104))
-          (not (fx= (char-code-at key 2) 102)))
-    nil
-    (let ((p (substring key 0 11)))
-      (cond
-        ((equal p "h.fxcmp.lt:") (cat "h.fxcmp.ge:" (substring key 11 (len key))))
-        ((equal p "h.fxcmp.ge:") (cat "h.fxcmp.lt:" (substring key 11 (len key))))
-        ((equal p "h.fxcmp.le:") (cat "h.fxcmp.gt:" (substring key 11 (len key))))
-        ((equal p "h.fxcmp.gt:") (cat "h.fxcmp.le:" (substring key 11 (len key))))
-        (t nil)))))
+  (cond
+    ((or (not (stringp key)) (fx< (len key) 5)) nil)
+    ((and (fx= (char-code-at key 0) 104) (fx>= (len key) 11) (fx= (char-code-at key 2) 102))
+     (let ((p (substring key 0 11)))
+       (cond
+         ((equal p "h.fxcmp.lt:") (cat "h.fxcmp.ge:" (substring key 11 (len key))))
+         ((equal p "h.fxcmp.ge:") (cat "h.fxcmp.lt:" (substring key 11 (len key))))
+         ((equal p "h.fxcmp.le:") (cat "h.fxcmp.gt:" (substring key 11 (len key))))
+         ((equal p "h.fxcmp.gt:") (cat "h.fxcmp.le:" (substring key 11 (len key))))
+         (t nil))))
+    ((and (fx= (char-code-at key 0) 108) (fx= (char-code-at key 1) 46)) (xa-air-opt-gvn-neg-l-key key))
+    (t nil)))
 
 ;; Selects only single-result expressions whose reuse never creates an effect or hoists a trap,
 ;; dispatching by prefix character to avoid scanning all op names on every instruction.
@@ -152,9 +154,9 @@
                    ((fx= c2 102) (equal op "l.fix.word"))
                    ((fx= c2 103) (or (equal op "l.gt") (equal op "l.ge")))
                    ((fx= c2 105) (equal op "l.i64.to.ptr"))
-                   ((fx= c2 108) (or (equal op "l.load.imm") (equal op "l.load")))
+                   ((fx= c2 108) (or (equal op "l.load.imm") (equal op "l.load") (equal op "l.lt") (equal op "l.le")))
                    ((fx= c2 110) (equal op "l.ne"))
-                   ((fx= c2 117) (equal op "l.ult"))
+                   ((fx= c2 117) (or (equal op "l.ult") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge")))
                    ((fx= c2 118) (equal op "l.val.bits"))
                    (t nil))
                  (xa-air-opt-gvn-arith-op-p op)))))))
@@ -225,16 +227,15 @@
        (cat ck ":iv:" (str (xa-air-v-op-arg1 a)) ":" (xa-air-v-op-arg1 b)))
       (t nil))))
 
-;; Keys equality-to-immediate and unsigned bounds tests, preserving the direction of l.ult.
+;; Keys AIR-L integer comparison tests, canonicalizing only symmetric equality/inequality (`l.eq`/`l.ne`).
 (def xa-air-opt-gvn-test-key (op a b)
   (cond
     ((and (eq (xa-air-v-op-tag a) 'var) (eq (xa-air-v-op-tag b) 'imm-i))
      (cat op ":i" (str (xa-air-v-op-arg1 b)) ":" (xa-air-v-op-arg1 a)))
-    ((and (not (equal op "l.ult")) (eq (xa-air-v-op-tag b) 'var) (eq (xa-air-v-op-tag a) 'imm-i))
-     (cat op ":i" (str (xa-air-v-op-arg1 a)) ":" (xa-air-v-op-arg1 b)))
+    ((and (eq (xa-air-v-op-tag b) 'var) (eq (xa-air-v-op-tag a) 'imm-i))
+     (cat op (if (or (equal op "l.eq") (equal op "l.ne")) ":i" ":ri") (str (xa-air-v-op-arg1 a)) ":" (xa-air-v-op-arg1 b)))
     ((and (eq (xa-air-v-op-tag a) 'var) (eq (xa-air-v-op-tag b) 'var))
-     (let ((an (xa-air-v-op-arg1 a)))
-       (cat op ":v" (str (len an)) ":" an (xa-air-v-op-arg1 b))))
+     (let ((an (xa-air-v-op-arg1 a))) (cat op ":v" (str (len an)) ":" an (xa-air-v-op-arg1 b))))
     (t nil)))
 
 ;; Keys an eligible expression; length-prefix the arbitrary part of a two-name key. AIR-L arithmetic ops
@@ -270,11 +271,11 @@
            ((equal k 7) (cat "l.and:7:" (xa-air-v-op-arg1 a)))
            ((equal k 248) (cat "l.and:248:" (xa-air-v-op-arg1 a)))
            (t (xa-air-opt-gvn-arith-key args "#l.and|")))))
-      ((and (not hi) (or (equal op "l.eq") (equal op "l.ne") (equal op "l.ult")))
+      ((and (not hi) (null attrs) (xa-air-opt-l-cmp-op-p op))
+       ;; Exclude attributed comparisons (e.g. CT-taint/secret attrs) from GVN reuse and folding.
+       ;; Both var-imm and var-var forms are keyed in xa-air-opt-gvn-test-key.
+       ;; Ordered imm-var comparisons receive a distinct ":ri" prefix.
        (xa-air-opt-gvn-test-key op a b))
-      ((and (not hi) (or (equal op "l.gt") (equal op "l.ge"))
-            (eq atag 'var) (eq btag 'imm-i) (equal (xa-air-v-op-arg1 b) 0))
-       (cat op ":i0:" (xa-air-v-op-arg1 a)))
       ((and (not hi) (or (equal op "l.load.imm") (equal op "l.load"))
             (eq atag 'imm-type) (or (eq btag 'var) (eq btag 'imm-data))
             (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i)
@@ -562,11 +563,10 @@
                (name (xa-air-v-dst-name dst))
                (hit (if av-nonempty (get av-m key) nil))
                (pred (if hi (or (equal op "h.is") (equal op "h.null?") (xa-air-opt-h-fix2-cmp-p op))
-                       (or (equal op "l.eq") (equal op "l.ne") (equal op "l.ult")
-                           (equal op "l.gt") (equal op "l.ge"))))
+                       (xa-air-opt-l-cmp-op-p op)))
                (known (if (and pred av-nonempty) (nth 3 (get av-m (cat "?" key))) nil)))
           (cond
-            ((not (null known))
+            ((and (not (null known)) (or hi (xa-air-v-type-is-p (xa-air-v-dst-type dst) "b1")))
              (let ((src (if (pairp ie) (car ie) nil))
                    (truth (eq known 'true))
                    (prefix (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil))))
@@ -2821,23 +2821,24 @@
 ;; box sinking (xa-air-opt-licm-sink-fn), branchless f64 min/max fusion (xa-air-opt-l-fminmax-fn), natural-loop
 ;; invariant code motion (xa-air-opt-licm-fn), on `loop-opt` functions the counted-loop pass (xa-air-opt-loop-fn) and
 ;; straight-line bounds-check window coalescing (xa-air-opt-bw-fn), and, last, writable-flag threading between chained
-;; in-place FBIP updates (xa-air-opt-pwf-fn, final CFG).
+;; in-place FBIP updates (xa-air-opt-pwf-fn, final CFG); W13-C first drops stale peer facts (xa-air-wproof-peer-drop)
+;; and last revalidates (or demotes) `wproof` sites on the result.
 (def xa-air-opt-l-fn (fn0)
   (let* ((f0 (xa-air-opt-l-fminmax-fn
-               (xa-air-opt-l-unswitch-fn (xa-air-opt-licm-sink-fn (xa-air-opt-l-fn-core fn0)))))
+               (xa-air-opt-l-unswitch-fn (xa-air-opt-licm-sink-fn (xa-air-opt-l-fn-core (xa-air-wproof-peer-drop fn0))))))
          (f1 (xa-air-opt-licm-fn f0))
          (caps1 (xa-air-fn-caps f1))
          (f2 (if (and (not (eq f1 f0)) (numberp caps1) (not (fx= (fxand caps1 512) 0))
                       (not (fx= (vec-len (xa-air-fn-blocks f1)) (vec-len (xa-air-fn-blocks f0)))))
                (xa-air-opt-l-fn-core f1)
                f1)))
-    (xa-air-opt-pwf-fn (xa-air-opt-l-cse-imm64-fn (xa-air-opt-bw-fn (xa-air-opt-loop-fn f2))))))
+    (xa-air-wproof-l-check (xa-air-opt-pwf-fn (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn (xa-air-opt-bw-fn (xa-air-opt-loop-fn (xa-air-opt-l-unroll-scan-fn f2)))))))))
 
 ;; The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and
 ;; strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
 ;; reduction folds the branches they decide.
 (def xa-air-opt-l-fn-core (fn0)
-  (let* ((fn (xa-air-opt-l-dom-prop-fn (xa-air-opt-kb-fn (xa-air-opt-kb-f64-fn (xa-air-opt-l-kind-guard-fold fn0)))))
+  (let* ((fn (xa-air-opt-l-dom-prop-fn (xa-air-opt-kd-fn (xa-air-opt-kb-fn (xa-air-opt-kb-f64-fn (xa-air-opt-l-kind-guard-fold fn0))))))
          (blocks0 (xa-air-fn-blocks fn))
          (valtbl0 (xa-air-fn-valtbl fn))
          (blkidx0 (xa-air-fn-blkidx fn))
@@ -2910,7 +2911,8 @@
 (def xa-air-opt-l-mod (lmod)
   (if (not (and (pairp lmod) (eq (car lmod) 'air-mod)))
     (xa-air-err "xa-air-opt-l-mod: expected air-mod record")
-    (let* ((fns1 (xa-air-opt-l-fns-loop (xa-air-mod-funcs lmod) nil))
+    (let* ((fns0 (xa-air-opt-kd-mod-pass (xa-air-mod-funcs lmod) (xa-air-mod-data lmod)))
+           (fns1 (xa-air-opt-l-fns-loop fns0 nil))
            (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "privileged"))
            (fns (xa-air-l-fix-effects-opts fns1 priv-p)))
       (xa-air-ok (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) fns (xa-air-mod-attrs lmod))))))
@@ -2922,7 +2924,12 @@
       nil
       (let* ((k (cdr kc))
              (sc (xa-air-v-op-arg1 sc-op))
-             (d (if (null disp-op) 0 (if (eq (xa-air-v-op-tag disp-op) 'imm-i) (xa-air-v-op-arg1 disp-op) nil))))
+             (d
+               (cond
+                 ((null disp-op) 0)
+                 ((eq (xa-air-v-op-tag disp-op) 'imm-i)
+                  (xa-air-v-op-arg1 disp-op))
+                 (t nil))))
         (if (or (null d) (not (numberp k)) (not (numberp sc)) (not (numberp d))
                 (and (> d 0) (< k 0)) (< k -2147483648) (> k 2147483647) (< sc 1) (> sc 8))
           nil
@@ -2964,3 +2971,21 @@
          (schg1 (or sub-chg (not (null sxf)))))
     (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst next tmp-id
       (xa-air-opt-l-sr-acc insts i ins1 acc chg schg1) (or chg schg1))))
+
+;; Returns the logical complement key for an AIR-L integer comparison predicate key (`l.eq:`..`l.ugt:`), else nil.
+(def- xa-air-opt-gvn-neg-l-key (key)
+  (let* ((n (len key))
+         (p5 (substring key 0 5))
+         (p6 (if (fx>= n 6) (substring key 0 6) "")))
+    (cond
+      ((equal p5 "l.eq:") (cat "l.ne:" (substring key 5 n)))
+      ((equal p5 "l.ne:") (cat "l.eq:" (substring key 5 n)))
+      ((equal p5 "l.lt:") (cat "l.ge:" (substring key 5 n)))
+      ((equal p5 "l.ge:") (cat "l.lt:" (substring key 5 n)))
+      ((equal p5 "l.le:") (cat "l.gt:" (substring key 5 n)))
+      ((equal p5 "l.gt:") (cat "l.le:" (substring key 5 n)))
+      ((equal p6 "l.ult:") (cat "l.uge:" (substring key 6 n)))
+      ((equal p6 "l.uge:") (cat "l.ult:" (substring key 6 n)))
+      ((equal p6 "l.ule:") (cat "l.ugt:" (substring key 6 n)))
+      ((equal p6 "l.ugt:") (cat "l.ule:" (substring key 6 n)))
+      (t nil))))

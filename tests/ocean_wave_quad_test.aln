@@ -62,10 +62,49 @@
                       (near (f64-vec-ref v 2) drag 1e-13)))
           ((r/Err _) nil))))))
 
+;; Shallow TMA normalization, budget enforcement and sharp JONSWAP spectral moments.
+(def- tma-shallow ((lim w/OceanLimits)) -> bool
+  (let ((ts (ok (s/ocean-tma-spectrum 3.0 1.0 3.3 1e-8 1.0)))
+        (tm (ok (s/ocean-tma-spectrum 3.0 1.0 3.3 0.01 1.0)))
+        (jg (ok (s/ocean-jonswap-spectrum 3.0 0.8 50.0)))
+        (tight (ok (w/ocean-limits 64 1 1))))
+    (and (match (s/ocean-spectrum-density ts 1.0 nil)
+           ((r/Ok v) (near v 1.0538319199821895 1e-13)) ((r/Err _) nil))
+         (moment? (s/ocean-spectral-moments tm 0.0 1e6 4 lim)
+           0.5625000000000001 1.0246508904655618 3.362506061529596 2597.4531127905125 1e-13)
+         (moment? (s/ocean-spectral-moments jg 0.0 10.0 4 lim)
+           0.5624966660146695 0.46909165080514376 0.407012667371689 0.524686941484038 1e-13)
+         (r/err-p (s/ocean-spectral-moments tm 0.0 1e6 1 tight)))))
+
+;; MacCamy-Fuchs stays continuous across ka=1e-6, supports normal Cm up to ~1.7e205, and rejects subnormal Cm.
+(def- diffraction-scale () -> bool
+  (and (match (p/ocean-maccamy-fuchs 9.999e-7)
+         ((r/Ok v) (and (near (f64-vec-ref v 0) 2.0000000000134297 1e-14)
+                     (near (f64-vec-ref v 1) 7.852410916237286e-13 1e-14)))
+         ((r/Err _) nil))
+       (match (p/ocean-maccamy-fuchs 1e155)
+         ((r/Ok v) (near (f64-vec-ref v 0) 5.04626504404032e-233 1e-12))
+         ((r/Err _) nil))
+       (match (p/ocean-maccamy-fuchs 1e200)
+         ((r/Ok v) (near (f64-vec-ref v 0) 1.595769121605731e-300 1e-12))
+         ((r/Err _) nil))
+       (r/err-p (p/ocean-maccamy-fuchs 1.74e205))
+       (r/err-p (p/ocean-maccamy-fuchs 1e210))
+       (r/err-p (p/ocean-maccamy-fuchs 7.35e215))))
+
+;; Snell refraction preserves tiny incidence angles when phase speeds are large.
+(def- snell-scale () -> bool
+  (let ((w0 (ok (w/ocean-dispersion 1e100 1e150 9.80665))))
+    (match (w/ocean-shoal-refract 1.0 1e-250 w0 w0)
+      ((r/Ok v) (and (near (f64-vec-ref v 0) 1.0 1e-14) (near (f64-vec-ref v 1) 1e-250 1e-14)))
+      ((r/Err _) nil))))
+
 ;; The fixed transcript reports each independent case, including when compiled against the old library.
 (def main () -> str
   (let* ((lim (w/ocean-default-limits)) (model (ok (s/ocean-jonswap-spectrum 3.0 1.2 3.3)))
          (a (single-reversal lim)) (b (double-reversal lim)) (c (high-band model lim))
-         (d (low-band model lim)) (e (zero-drag)) (f (coth-scale)))
+         (d (low-band model lim)) (e (zero-drag)) (f (coth-scale))
+         (g (tma-shallow lim)) (h (diffraction-scale)) (i (snell-scale)))
     (cat "reversal=" (str (list a b)) " bands=" (str (list c d)) " shallow=" (str (list e f))
-      (if (and a b c d e f) " ALL_TESTS_PASSED" " REGRESSION_FAILED"))))
+      " scale=" (str (list g h i))
+      (if (and a b c d e f g h i) " ALL_TESTS_PASSED" " REGRESSION_FAILED"))))

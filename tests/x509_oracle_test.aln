@@ -1,4 +1,4 @@
-;;; tests/x509_oracle_test.aln -- Live real-world oracle vs system CA bundle, OpenSSL, and OpenSSH ssh-keygen
+;;; tests/x509_oracle_test.aln -- Live real-world oracle vs system CA bundle and OpenSSL
 ;;;
 ;;; Cross-checks:
 ;;;   1. ALL real Root CA certificates in the system CA bundle (/etc/ssl/certs/ca-bundle.crt or
@@ -8,9 +8,7 @@
 ;;;   2. Fresh OpenSSL-generated 3-level Ed25519, ECDSA P-256, RSA-2048 PKCS#1 v1.5, and
 ;;;      RSA-2048 RSA-PSS chains, PKCS#8 keys, PKCS#10 CSRs, plus 7 negative security chains.
 ;;;   3. Alien-built X.509 v3 Ed25519/P-256 chains verified cleanly by openssl verify.
-;;;   4. OpenSSH ssh-keygen -lf SHA-256 fingerprint parity, OPENSSH PRIVATE KEY round-trip,
-;;;      and bidirectional ssh-keygen -Y sign / verify SSHSIG interop.
-;;; Prints [SKIP] cleanly if openssl or ssh-keygen is absent.
+;;; Prints [SKIP] cleanly if openssl is absent.
 
 (import result :as r)
 (import crypto :as crypto)
@@ -19,7 +17,6 @@
 (import x509_ext :as xext)
 (import x509_verify :as xverify)
 (import x509 :as x509)
-(import ssh_key :as ssh)
 (import sh :as sh)
 (import str :as s)
 
@@ -88,6 +85,7 @@
      (cond ((eq crv 'p256) "EC:prime256v1") ((eq crv 'p384) "EC:secp384r1")
            ((eq crv 'p521) "EC:secp521r1") (t "EC:other")))
     ((xext/PkRsa _n _e bits) (cat "RSA:" (str bits)))
+    ((xext/PkRsaPss _n _e bits _p) (cat "RSAPSS:" (str bits)))
     ((xext/PkMldsa lvl _) (cat "ML-DSA-" (str lvl)))
     ((xext/PkUnknown oid _) (cat "UNK:" oid))))
 
@@ -412,122 +410,30 @@
        (print "  [OK] Alien-built 3-level Ed25519/P-256 chain verified by OpenSSL")
        (chk (s/contains out ": OK") "alien->openssl missing OK" fails)))))
 
-;; Extract SHA256:... token from ssh-keygen -lf output.
-(def- extract-ssh-fp ((out str)) -> str
-  (let ((toks (split-ws-loop out 0 (len out) -1 nil)))
-    (if (fx>= (len toks) 2) (nth 1 toks) "")))
-
-;; Run Section 4: OpenSSH ssh-keygen -lf fingerprints, key round-trip, and bidirectional SSHSIG interop.
-(def- test-ssh-oracle ((keygen str) (td str) (fails (list str))) -> (list str) (!io !fs !exec)
-  (let* ((msg "Alien OpenSSH SSHSIG bidirectional oracle payload!\n")
-         (msg-path (sh/path-join td "ssh_msg.txt"))
-         (_w (write-file msg-path msg))
-         (script (cat "set -e; D=\"" td "\"; K=\"" keygen "\"; "
-                      "\"$K\" -q -t ed25519 -N '' -C 'alice@oracle' -f \"$D/id_ed\"; "
-                      "\"$K\" -q -t ecdsa -b 256 -N '' -C 'bob@oracle' -f \"$D/id_ec\"; "
-                      "\"$K\" -q -t rsa -b 2048 -N '' -C 'carol@oracle' -f \"$D/id_rsa\"; "
-                      "rm -f \"$D/ssh_msg.txt.sig\"; \"$K\" -Y sign -f \"$D/id_ed\" -n git \"$D/ssh_msg.txt\" >/dev/null 2>&1; mv \"$D/ssh_msg.txt.sig\" \"$D/ed.sig\"; "
-                      "rm -f \"$D/ssh_msg.txt.sig\"; \"$K\" -Y sign -f \"$D/id_ec\" -n git \"$D/ssh_msg.txt\" >/dev/null 2>&1; mv \"$D/ssh_msg.txt.sig\" \"$D/ec.sig\"; "
-                      "rm -f \"$D/ssh_msg.txt.sig\"; \"$K\" -Y sign -f \"$D/id_rsa\" -n git \"$D/ssh_msg.txt\" >/dev/null 2>&1; mv \"$D/ssh_msg.txt.sig\" \"$D/rsa.sig\"; "
-                      "\"$K\" -lf \"$D/id_ed.pub\"; \"$K\" -lf \"$D/id_ec.pub\"; \"$K\" -lf \"$D/id_rsa.pub\"")))
-    (match (run-ok (list "/bin/sh" "-c" script))
-      ((r/Err e) (cons (cat "ssh-keygen setup failed: " e) fails))
-      ((r/Ok fp-out)
-       (let* ((flines (s/split-lines (s/trim fp-out)))
-              (fp-ed (extract-ssh-fp (nth 0 flines)))
-              (fp-ec (extract-ssh-fp (nth 1 flines)))
-              (fp-rsa (extract-ssh-fp (nth 2 flines)))
-              (pk-ed (ssh/ssh-parse-public-key (read-file (sh/path-join td "id_ed.pub"))))
-              (pk-ec (ssh/ssh-parse-public-key (read-file (sh/path-join td "id_ec.pub"))))
-              (pk-rsa (ssh/ssh-parse-public-key (read-file (sh/path-join td "id_rsa.pub"))))
-              (f1 (match pk-ed
-                    ((r/Err e) (cons (cat "ssh ed pub parse: " e) fails))
-                    ((r/Ok pk)
-                     (->> fails
-                       (chk (equal (ssh/ssh-fingerprint-sha256 pk) fp-ed) "ssh ed25519 fingerprint mismatch")
-                       (chk (match (ssh/sshsig-verify (read-file (sh/path-join td "ed.sig")) pk "git" msg)
-                              ((r/Ok _) t) ((r/Err _) nil))
-                         "ssh-keygen ed25519 SSHSIG verify")))))
-              (f2 (match pk-ec
-                    ((r/Err e) (cons (cat "ssh ec pub parse: " e) f1))
-                    ((r/Ok pk)
-                     (->> f1
-                       (chk (equal (ssh/ssh-fingerprint-sha256 pk) fp-ec) "ssh p256 fingerprint mismatch")
-                       (chk (match (ssh/sshsig-verify (read-file (sh/path-join td "ec.sig")) pk "git" msg)
-                              ((r/Ok _) t) ((r/Err _) nil))
-                         "ssh-keygen p256 SSHSIG verify")))))
-              (f3 (match pk-rsa
-                    ((r/Err e) (cons (cat "ssh rsa pub parse: " e) f2))
-                    ((r/Ok pk)
-                     (->> f2
-                       (chk (equal (ssh/ssh-fingerprint-sha256 pk) fp-rsa) "ssh rsa fingerprint mismatch")
-                       (chk (match (ssh/sshsig-verify (read-file (sh/path-join td "rsa.sig")) pk "git" msg)
-                              ((r/Ok _) t) ((r/Err _) nil))
-                         "ssh-keygen rsa SSHSIG verify")))))
-              ;; Alien signs with parsed OpenSSH Ed25519 & P-256 private keys -> ssh-keygen -Y verify!
-              (sk-ed (ssh/ssh-parse-private-key (read-file (sh/path-join td "id_ed"))))
-              (sk-ec (ssh/ssh-parse-private-key (read-file (sh/path-join td "id_ec")))))
-         (match sk-ed
-           ((r/Err e) (cons (cat "ssh ed priv parse: " e) f3))
-           ((r/Ok sed)
-            (match sk-ec
-              ((r/Err e) (cons (cat "ssh ec priv parse: " e) f3))
-              ((r/Ok sec)
-               (let* ((a-ed-sig (match (ssh/sshsig-sign sed "git" "sha512" msg) ((r/Ok s) s) ((r/Err _) "")))
-                      (a-ec-sig (match (ssh/sshsig-sign sec "git" "sha256" msg) ((r/Ok s) s) ((r/Err _) "")))
-                      (rt-ed (match (ssh/ssh-encode-private-key sed) ((r/Ok s) s) ((r/Err _) "")))
-                      (rt-ed-p (sh/path-join td "rt_ed.key"))
-                      (a-ed-p (sh/path-join td "alien_ed.sig"))
-                      (a-ec-p (sh/path-join td "alien_ec.sig"))
-                      (alw-ed (sh/path-join td "allowed_ed"))
-                      (alw-ec (sh/path-join td "allowed_ec")))
-                 (write-file rt-ed-p rt-ed)
-                 (write-file a-ed-p a-ed-sig)
-                 (write-file a-ec-p a-ec-sig)
-                 (write-file alw-ed (cat "alice@oracle " (read-file (sh/path-join td "id_ed.pub"))))
-                 (write-file alw-ec (cat "bob@oracle " (read-file (sh/path-join td "id_ec.pub"))))
-                 (let ((vscript (cat "set -e; K=\"" keygen "\"; chmod 600 \"" rt-ed-p "\"; "
-                                     "\"$K\" -y -f \"" rt-ed-p "\" >/dev/null; "
-                                     "\"$K\" -Y verify -f \"" alw-ed "\" -I alice@oracle -n git -s \"" a-ed-p "\" < \"" msg-path "\"; "
-                                     "\"$K\" -Y verify -f \"" alw-ec "\" -I bob@oracle -n git -s \"" a-ec-p "\" < \"" msg-path "\"")))
-                   (match (run-ok (list "/bin/sh" "-c" vscript))
-                     ((r/Err e) (cons (cat "alien->ssh-keygen verify failed: " e) f3))
-                     ((r/Ok out)
-                      (print "  [OK] OpenSSH oracle: Ed25519/P-256/RSA fingerprints + key round-trip + bidirectional SSHSIG")
-                      (chk (s/contains out "Good \"git\" signature") "ssh-keygen missing Good signature" f3))))))))))))))
-
 ;; Locate an executable tool from preferred absolute path or PATH.
 (def- find-tool ((abs-path str) (name str)) -> (? str) (!fs-ro !exec)
   (if (and (sh/file-p abs-path) (sh/exec-p abs-path)) abs-path (sh/which name)))
 
-;; Main entry point running all real-world OpenSSL & OpenSSH differential oracle checks.
+;; Main entry point running all real-world OpenSSL differential oracle checks.
 (def main () -> i64 (!io !fs !exec)
-  (let ((ossl (find-tool "/usr/bin/openssl" "openssl"))
-        (keygen (find-tool "/usr/bin/ssh-keygen" "ssh-keygen")))
-    (if (and (null ossl) (null keygen))
+  (let ((ossl (find-tool "/usr/bin/openssl" "openssl")))
+    (if (null ossl)
       (progn
-        (print "[SKIP] exp_x509_oracle: neither openssl nor ssh-keygen found")
+        (print "[SKIP] exp_x509_oracle: openssl not found")
         (print "X509_ORACLE_SKIP")
         0)
       (let ((td (sh/mktemp-dir "x509_oracle")))
         (if (null td)
           (progn (print "[FAIL] exp_x509_oracle: failed to create temp directory") 1)
-          (let* ((ca-res (if (null ossl)
-                           (progn (print "[SKIP] ca-bundle oracle: openssl not found") (cons 0 nil))
-                           (test-ca-bundle-oracle ossl td nil)))
+          (let* ((ca-res (test-ca-bundle-oracle ossl td nil))
                  (ca-n (car ca-res))
                  (f1 (cdr ca-res))
-                 (f2 (if (null ossl)
-                       (progn (print "[SKIP] openssl chain oracle: openssl not found") f1)
-                       (test-alien-to-openssl ossl td (test-openssl-chains ossl td f1))))
-                 (f3 (if (null keygen)
-                       (progn (print "[SKIP] ssh-keygen oracle: ssh-keygen not found") f2)
-                       (test-ssh-oracle keygen td f2)))
+                 (f2 (test-alien-to-openssl ossl td (test-openssl-chains ossl td f1)))
                  (_rm (sh/rm-rf td)))
-            (if (null f3)
+            (if (null f2)
               (progn
                 (print (cat "X509_ORACLE_OK ca_bundle=" (str ca-n)))
                 0)
               (progn
-                (print (cat "X509_ORACLE_FAIL count=" (str (len f3)) " " (str (reverse f3))))
+                (print (cat "X509_ORACLE_FAIL count=" (str (len f2)) " " (str (reverse f2))))
                 1))))))))

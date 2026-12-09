@@ -282,12 +282,12 @@ xa_gtrec_field_del(Fields, K, Acc) ->
     end.
 
 %% Row term of a raw row variable name: its binding in `tmap` (an instantiated variable at a call site, a skolem in
-%% its own body), else a rigid `("tp" r)` when it is a declared type parameter, else nil (anonymous).
+%% its own body, `xa-gtyp-lr-get`), else a rigid `("tp" r)` when it is a declared type parameter, else nil (anonymous).
 xa_gtrec_raw_row(Rv, Tmap, St0) ->
     case (Rv =:= nil orelse Rv =:= []) of
         true -> nil;
         false ->
-            Hit = xa_avl_get(Rv, Tmap),
+            Hit = xa_gtyp_lr_get(Rv, Tmap),
             case (not (Hit =:= nil orelse Hit =:= [])) of
                 true -> al_cdr(Hit);
                 false -> case al_truthy(xa_sb_has_p(Rv, xa_sb_get_val(" ?all_tparams", St0))) of

@@ -531,21 +531,24 @@ def train_step_pt(rank: int, world: int, bg: int,
         0, bg * t_local * POOL + 1, POOL,
         device=device, dtype=torch.int64)
 
+    # Pre-generate representative batch BEFORE timed region (symmetric
+    # with the .aln side which also pre-loads; keeps GPU work identical).
+    pre_dense_x = torch.randn(
+        B_LOCAL, D_DENSE, device=device, dtype=torch.bfloat16)
+    pre_raw_idx = torch.randint(
+        0, ROWS, (t_local, bg * POOL),
+        device=device, dtype=torch.int64)
+    pre_shifted_idx = (pre_raw_idx + table_offsets).reshape(-1)
+    pre_labels = torch.randint(
+        0, 2, (B_LOCAL,), device=device, dtype=torch.float32)
+
     def one_step(step_idx):
         """One training step with differentiable AllToAll."""
         opt_dense.zero_grad()
         opt_sparse.zero_grad()
 
-        dense_x = torch.randn(
-            B_LOCAL, D_DENSE,
-            device=device, dtype=torch.bfloat16)
-
-        # B_GLOBAL bags per local table (full batch on each rank's
-        # tables), then AllToAll distributes to all ranks.
-        raw_idx = torch.randint(
-            0, ROWS, (t_local, bg * POOL),
-            device=device, dtype=torch.int64)
-        shifted_idx = (raw_idx + table_offsets).reshape(-1)
+        dense_x = pre_dense_x
+        shifted_idx = pre_shifted_idx
 
         # Vectorized single EmbeddingBag: [t_local * bg] bags
         tbe_flat = tbe(shifted_idx, bag_offsets[:-1]).to(
@@ -578,9 +581,7 @@ def train_step_pt(rank: int, world: int, bg: int,
 
         logits = overarch_ddp(inter)
 
-        labels = torch.randint(
-            0, 2, (B_LOCAL,),
-            device=device, dtype=torch.float32)
+        labels = pre_labels
         loss = F.binary_cross_entropy_with_logits(
             logits.float(), labels)
         loss.backward()

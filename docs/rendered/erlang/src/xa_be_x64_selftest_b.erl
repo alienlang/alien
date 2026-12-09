@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 58 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 81 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_leaf_chk_args/4, xa_be_x64_tramp_leaf_tag_args/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/1, xa_be_x64_standalone_cb_enter_sysv_ir/0, xa_be_x64_standalone_cb_enter_tcr15_ir/0, xa_be_x64_sa_anchor_ins/1, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nhr/10, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_emit_export_c_tramp_win64/4, xa_be_x64_tramp_sysv_entry_onto/5, xa_be_x64_tramp_sysv_exit_onto/7, xa_be_x64_tramp_sysv_catch_onto/6, xa_be_x64_emit_export_c_tramp_sysv_v2/5, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_peep_sext_selftest/0, xa_be_x64_peep_ctz_selftest/0, xa_be_x64_rot_selftest_src/0, xa_be_x64_rotate_selftest/0, xa_be_x64_nhr_harden_selftest/0, xa_be_x64_mmio_selftest_src/0, xa_be_x64_mmio_selftest/0, xa_be_x64_crf_demote_selftest/0, xa_be_x64_dss_nhr_selftest/0]).
+-export([xa_be_x64_tramp_nil_slots/3, xa_be_x64_tramp_save_tc/4, xa_be_x64_tramp_restore_tc/4, xa_be_x64_tramp_emit_gs_restore/3, xa_be_x64_tramp_save_gprs/3, xa_be_x64_tramp_save_fprs/3, xa_be_x64_tramp_leaf_chk_args/4, xa_be_x64_tramp_leaf_tag_args/3, xa_be_x64_tramp_load_alien_args/3, xa_be_x64_tramp_unmarshal_ret/4, xa_be_x64_emit_export_c_tramp_lbl_opts/3, xa_be_x64_emit_export_c_tramp_lbl/3, xa_be_x64_emit_export_c_tramp/2, xa_be_x64_emit_lib_lifecycle_wrappers/1, xa_be_x64_emit_pthread_start_tramp/1, xa_be_x64_standalone_cb_enter_sysv_ir/0, xa_be_x64_standalone_cb_enter_tcr15_ir/0, xa_be_x64_sa_anchor_ins/1, xa_be_x64_emit_x64_c_main/2, xa_be_x64_compile_fn_td_nhr/10, xa_be_x64_compile_fn_td_nogc/9, xa_be_x64_compile_fn_td/8, xa_be_x64_param_fty/1, xa_be_x64_tramp_marshal_args_sysv/8, xa_be_x64_tramp_marshal_args_win64/4, xa_be_x64_tramp_unmarshal_ret_off/4, xa_be_x64_win64_save_xmms/2, xa_be_x64_win64_restore_xmms/2, xa_be_x64_tramp_err_ret_onto/3, xa_be_x64_emit_export_c_tramp_win64_err/5, xa_be_x64_emit_export_c_tramp_win64/4, xa_be_x64_tramp_sysv_entry_onto/5, xa_be_x64_tramp_sysv_exit_onto/7, xa_be_x64_tramp_sysv_catch_onto/6, xa_be_x64_emit_export_c_tramp_sysv_v2_err/6, xa_be_x64_emit_export_c_tramp_sysv_v2/5, xa_be_x64_count_param_tys/3, xa_be_x64_emit_export_c_tramp_lbl_td/4, xa_be_x64_tramp_catch_barrier_onto/2, xa_be_x64_tramp_clear_err_onto/2, xa_be_x64_peep_sext_selftest/0, xa_be_x64_peep_ctz_selftest/0, xa_be_x64_rot_selftest_src/0, xa_be_x64_rotate_selftest/0, xa_be_x64_nhr_harden_selftest/0, xa_be_x64_mmio_selftest_src/0, xa_be_x64_mmio_selftest/0, xa_be_x64_crf_demote_selftest/0, xa_be_x64_dss_nhr_selftest/0, xa_be_x64_vsib_selftest/0, xa_be_x64_avx2_dual_selftest/0]).
 
 %% Emit nil-fill (tagged 7) for all M counted GC slots [rbp-16 .. rbp-8*(M+1)] in one non-allocating block.
 xa_be_x64_tramp_nil_slots(Idx, M, Acc) ->
@@ -286,7 +286,7 @@ xa_be_x64_tramp_unmarshal_ret(RetTy, OuterOff, CSym, Acc) ->
 
 %% Emit SysV gs: x86-64 C-ABI export trampoline IR by delegating to the unified FFI v2 trampoline.
 xa_be_x64_emit_export_c_tramp_lbl_opts(ExportDecl, LibPfx, AlienFnLbl) ->
-    xa_be_x64_emit_export_c_tramp_sysv_v2(
+    xa_be_x64_emit_export_c_tramp_sysv_v2_err(
         xa_ffi_exp_c_sym(ExportDecl),
         case is_list(AlienFnLbl) of
             true -> AlienFnLbl;
@@ -294,7 +294,8 @@ xa_be_x64_emit_export_c_tramp_lbl_opts(ExportDecl, LibPfx, AlienFnLbl) ->
         end,
         xa_ffi_exp_params(ExportDecl),
         al_str(xa_ffi_exp_ret(ExportDecl)),
-        nil
+        nil,
+        xa_ffi_exp_on_error(ExportDecl)
     ).
 
 %% Emit x86-64 C-ABI export trampoline IR for one export-c declaration targeting resolved AIR label alien-fn-lbl.
@@ -1209,8 +1210,21 @@ xa_be_x64_win64_restore_xmms(K, Acc) ->
             )
     end.
 
-%% Emit Win64 C-ABI export-c / callback trampoline (saves nonvol GPRs + xmm6..15, preserves LastError, pins r15=tc).
-xa_be_x64_emit_export_c_tramp_win64(CSym, AlienFn, Params, RetTy) ->
+%% Emit the C-ABI error return sentinel into rax (plus xmm0=0 for f32/f64); on-err=0 keeps xor eax, eax byte-identical.
+xa_be_x64_tramp_err_ret_onto(RetTy, OnErr, Acc) ->
+    FpRetP = ((RetTy =:= "f64") orelse (RetTy =:= "f32")),
+    R0 = case ((OnErr =:= nil orelse OnErr =:= []) orelse (OnErr =:= 0)) of
+        true -> al_cons([163, 0, 0], Acc);
+        false -> al_cons([4, 0, OnErr], Acc)
+    end,
+    case al_truthy(FpRetP) of
+        true -> al_cons([168, 0, 0], R0);
+        false -> R0
+    end.
+
+%% Emit Win64 C-ABI export-c / callback trampoline with explicit `:on-error` sentinel (saves nonvol GPRs + xmm6..15,
+%% preserves LastError, pins r15=tc).
+xa_be_x64_emit_export_c_tramp_win64_err(CSym, AlienFn, Params, RetTy, OnErr) ->
     Nparams = xa_list_len(Params),
     MSlots = case (Nparams > 0) of
         true -> Nparams;
@@ -1223,7 +1237,6 @@ xa_be_x64_emit_export_c_tramp_win64(CSym, AlienFn, Params, RetTy) ->
         true -> RawFrame;
         false -> al_wrap((RawFrame + 8))
     end,
-    FpRetP = ((RetTy =:= "f64") orelse (RetTy =:= "f32")),
     TcOffs = [208, 63392, 320, 504, 344, 352, 360, 376, 384, 392, 65496, 200, 216, 224, 70064],
     LFail = (".Ltramp_fail_" ++ CSym),
     LCatch = (".Ltramp_catch_" ++ CSym),
@@ -1372,13 +1385,7 @@ xa_be_x64_emit_export_c_tramp_win64(CSym, AlienFn, Params, RetTy) ->
         _Th7_5 = al_cons([71, 70040, 11], _Th6_5),
         al_cons([2, 10, 5, OuterOff], _Th7_5)
     end,
-    A18 = begin
-        Z1 = al_cons([163, 0, 0], A17),
-        case al_truthy(FpRetP) of
-            true -> al_cons([168, 0, 0], Z1);
-            false -> Z1
-        end
-    end,
+    A18 = xa_be_x64_tramp_err_ret_onto(RetTy, OnErr, A17),
     A19 = xa_be_x64_win64_restore_xmms(6, al_cons([1, 4, 10], A18)),
     A20 = begin
         _Th1_8 = A19,
@@ -1393,20 +1400,12 @@ xa_be_x64_emit_export_c_tramp_win64(CSym, AlienFn, Params, RetTy) ->
         _Th10_5 = al_cons([19, 3], _Th9_5),
         al_cons([21], _Th10_5)
     end,
-    A21 = begin
-        _Th1_9 = A20,
-        _Th2_9 = al_cons([0, LFail], _Th1_9),
-        al_cons([163, 0, 0], _Th2_9)
-    end,
-    A22 = case al_truthy(FpRetP) of
-        true -> al_cons([168, 0, 0], A21);
-        false -> A21
-    end,
+    A22 = xa_be_x64_tramp_err_ret_onto(RetTy, OnErr, al_cons([0, LFail], A20)),
     A23 = xa_be_x64_win64_restore_xmms(6, A22),
     A24 = begin
-        _Th1_10 = A23,
-        _Th2_10 = al_cons([11, 4, 264], _Th1_10),
-        _Th3_7 = al_cons([19, 15], _Th2_10),
+        _Th1_9 = A23,
+        _Th2_9 = al_cons([11, 4, 264], _Th1_9),
+        _Th3_7 = al_cons([19, 15], _Th2_9),
         _Th4_7 = al_cons([19, 14], _Th3_7),
         _Th5_7 = al_cons([19, 13], _Th4_7),
         _Th6_7 = al_cons([19, 12], _Th5_7),
@@ -1417,6 +1416,10 @@ xa_be_x64_emit_export_c_tramp_win64(CSym, AlienFn, Params, RetTy) ->
         al_cons([21], _Th10_6)
     end,
     lists:reverse(A24).
+
+%% Emit Win64 C-ABI export-c / callback trampoline with default zero error sentinel.
+xa_be_x64_emit_export_c_tramp_win64(CSym, AlienFn, Params, RetTy) ->
+    xa_be_x64_emit_export_c_tramp_win64_err(CSym, AlienFn, Params, RetTy, 0).
 
 %% Emit SysV FFI v2 TC entry setup (fast non-reentrant 4-slot path when gs: and (TC[70040]|TC[70072])==0,
 %% else full 15-slot save + catch-return barrier) onto reversed IR accumulator acc.
@@ -1653,9 +1656,10 @@ xa_be_x64_tramp_sysv_catch_onto(CSym, TcOffs, BaseOff, OuterOff, TcR15P, Acc) ->
     _Th9_1 = al_cons([2, 10, 5, OuterOff], _Th8_1),
     al_cons([0, LEpiEr], _Th9_1).
 
-%% Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64),
-%% saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot non-reentrant fast path on gs:.
-xa_be_x64_emit_export_c_tramp_sysv_v2(CSym, AlienFn, Params, RetTy, TcR15P) ->
+%% Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with optional tc-r15 mode (Android x64)
+%% and explicit `:on-error` sentinel, saving only used C arg regs, inlining fixnum marshaling, and taking the 4-slot
+%% non-reentrant fast path on gs:.
+xa_be_x64_emit_export_c_tramp_sysv_v2_err(CSym, AlienFn, Params, RetTy, TcR15P, OnErr) ->
     Nparams = xa_list_len(Params),
     ArgCnts = xa_be_x64_count_param_tys(Params, 0, 0),
     Ngpr = al_car(ArgCnts),
@@ -1671,7 +1675,6 @@ xa_be_x64_emit_export_c_tramp_sysv_v2(CSym, AlienFn, Params, RetTy, TcR15P) ->
         true -> RawFrame;
         false -> al_wrap((RawFrame + 8))
     end,
-    FpRetP = ((RetTy =:= "f64") orelse (RetTy =:= "f32")),
     TcOffs = [208, 63392, 320, 504, 344, 352, 360, 376, 384, 392, 65496, 200, 216, 224, 70064],
     LFail = (".Ltramp_fail_" ++ CSym),
     LPrOk = (".Ltramp_prok_" ++ CSym),
@@ -1786,13 +1789,7 @@ xa_be_x64_emit_export_c_tramp_sysv_v2(CSym, AlienFn, Params, RetTy, TcR15P) ->
         true -> A17;
         false -> xa_be_x64_tramp_emit_gs_restore(LPrEr, LDnEr, A17)
     end,
-    A19 = begin
-        Z1 = al_cons([163, 0, 0], A18),
-        case al_truthy(FpRetP) of
-            true -> al_cons([168, 0, 0], Z1);
-            false -> Z1
-        end
-    end,
+    A19 = xa_be_x64_tramp_err_ret_onto(RetTy, OnErr, A18),
     A20 = begin
         _Th1_7 = A19,
         _Th2_7 = al_cons([1, 4, 10], _Th1_7),
@@ -1805,19 +1802,11 @@ xa_be_x64_emit_export_c_tramp_sysv_v2(CSym, AlienFn, Params, RetTy, TcR15P) ->
         _Th9_2 = al_cons([19, 3], _Th8_2),
         al_cons([21], _Th9_2)
     end,
-    A21 = begin
-        _Th1_8 = A20,
-        _Th2_8 = al_cons([0, LFail], _Th1_8),
-        al_cons([163, 0, 0], _Th2_8)
-    end,
-    A22 = case al_truthy(FpRetP) of
-        true -> al_cons([168, 0, 0], A21);
-        false -> A21
-    end,
+    A22 = xa_be_x64_tramp_err_ret_onto(RetTy, OnErr, al_cons([0, LFail], A20)),
     A23 = begin
-        _Th1_9 = A22,
-        _Th2_9 = al_cons([11, 4, 152], _Th1_9),
-        _Th3_6 = al_cons([19, 15], _Th2_9),
+        _Th1_8 = A22,
+        _Th2_8 = al_cons([11, 4, 152], _Th1_8),
+        _Th3_6 = al_cons([19, 15], _Th2_8),
         _Th4_6 = al_cons([19, 14], _Th3_6),
         _Th5_6 = al_cons([19, 13], _Th4_6),
         _Th6_5 = al_cons([19, 12], _Th5_6),
@@ -1826,6 +1815,10 @@ xa_be_x64_emit_export_c_tramp_sysv_v2(CSym, AlienFn, Params, RetTy, TcR15P) ->
         al_cons([21], _Th8_3)
     end,
     lists:reverse(A23).
+
+%% Emit SysV x86-64 FFI v2 (0..16 params) export-c / callback trampoline with default zero error sentinel.
+xa_be_x64_emit_export_c_tramp_sysv_v2(CSym, AlienFn, Params, RetTy, TcR15P) ->
+    xa_be_x64_emit_export_c_tramp_sysv_v2_err(CSym, AlienFn, Params, RetTy, TcR15P, 0).
 
 %% Count GPR and FP parameters in an export-c parameter list, returning (cons ng nf).
 xa_be_x64_count_param_tys(Params, Ng, Nf) ->
@@ -1848,13 +1841,14 @@ xa_be_x64_emit_export_c_tramp_lbl_td(ExportDecl, LibPfx, Flbl, Td) ->
     end,
     Params = xa_ffi_exp_params(ExportDecl),
     RetTy = al_str(xa_ffi_exp_ret(ExportDecl)),
+    OnErr = xa_ffi_exp_on_error(ExportDecl),
     Win64P = case (not (Td =:= nil orelse Td =:= [])) of true -> xa_tgt_win64_abi_p(Td); false -> nil end,
     TcR15P = case (not (Td =:= nil orelse Td =:= [])) of true -> xa_tgt_tc_r15_p(Td); false -> nil end,
     case al_truthy(Win64P) of
-        true -> xa_be_x64_emit_export_c_tramp_win64(CSym, AlienFn, Params, RetTy);
+        true -> xa_be_x64_emit_export_c_tramp_win64_err(CSym, AlienFn, Params, RetTy, OnErr);
         false -> case al_truthy(TcR15P) of
-            true -> xa_be_x64_emit_export_c_tramp_sysv_v2(CSym, AlienFn, Params, RetTy, true);
-            false -> xa_be_x64_emit_export_c_tramp_sysv_v2(CSym, AlienFn, Params, RetTy, nil)
+            true -> xa_be_x64_emit_export_c_tramp_sysv_v2_err(CSym, AlienFn, Params, RetTy, true, OnErr);
+            false -> xa_be_x64_emit_export_c_tramp_sysv_v2_err(CSym, AlienFn, Params, RetTy, nil, OnErr)
         end
     end.
 
@@ -2525,14 +2519,491 @@ xa_be_x64_dss_nhr_selftest() ->
         false -> error("x64 selftest: no-heap-regs header save slot dropped by dead-slot-store elimination")
     end.
 
+%% Golden SIB vector move encodings `(ins . hex)` (xa-enc-vsib-raw): rbp / r13 bases at disp 0 keep a disp8 0, rsp /
+%% r12 bases and r12 / r13 indexes, REX.R/X/B and VEX ~R/~X/~B, disp8 and disp32, both SSE and both VEX.256 kinds.
+% local
+xa_be_x64_st_vsib_golden() ->
+    [
+        al_cons([210, 0, 0, 1, 0, 0, 0], "660f100408"),
+        al_cons([210, 15, 5, 1, 0, 0, 0], "66440f107c0d00"),
+        al_cons([210, 0, 13, 0, 0, 0, 1], "f3410f6f440500"),
+        al_cons([210, 8, 13, 12, -129, 3, 1], "f3470f6f84e57fffffff"),
+        al_cons([211, 4, 0, 7, 127, 3, 0], "660f117cc47f"),
+        al_cons([211, 12, 13, 15, 128, 0, 3], "c4017e7fbc2c80000000"),
+        al_cons([210, 0, 0, 1, 0, 0, 2], "c4e17d100408")
+    ].
+
+%% True when every golden case of `gs` passes the MIR checker and encodes to its bytes at its size-table length.
+% local
+xa_be_x64_st_vsib_golden_ok(Gs) ->
+    case (Gs =:= nil orelse Gs =:= []) of
+        true -> true;
+        false -> case al_truthy(begin
+            Chs = xa_enc_inst_raw(al_car(al_car(Gs)), 0, #{}, nil),
+            ((xa_chunks_to_hex_safe(lists:reverse(Chs)) =:= al_cdr(al_car(Gs))) andalso
+                (xa_inst_size(al_car(al_car(Gs)), 0) =:= xa_enc_chunks_len(Chs, 0)) andalso
+                al_null(xa_be_x64_chk_one_inst(al_car(al_car(Gs)), 0, nil)))
+        end) of
+            true -> xa_be_x64_st_vsib_golden_ok(al_cdr(Gs));
+            false -> nil
+        end
+    end.
+
+%% Size-table mismatches (from `bad`) over encodings n..16127 of the SIB vector move matrix: bases {rax, rbp, rsp, r8,
+%% r12, r13} x indexes {rax, rcx, rbp, r8, r12, r13} x xmm {0, 7, 8, 15} x scales {1, 8} x displacements {0, 8, 127,
+%% 128, -128, -129, 4096} x kinds 0..3 x load / store.
+% local
+xa_be_x64_st_vsib_matrix(N, Bad) ->
+    case (N >= 16128) of
+        true -> Bad;
+        false ->
+            Q1 = al_wrap(al_div(N, 6)),
+            Q2 = al_wrap(al_div(Q1, 6)),
+            Q3 = al_wrap(al_div(Q2, 4)),
+            Q4 = al_wrap(al_div(Q3, 2)),
+            Q5 = al_wrap(al_div(Q4, 7)),
+            B = al_nth(al_mod(N, 6), [0, 5, 4, 8, 12, 13]),
+            I = al_nth(al_mod(Q1, 6), [0, 1, 5, 8, 12, 13]),
+            X = al_nth(al_mod(Q2, 4), [0, 7, 8, 15]),
+            Sc = al_wrap((3 * al_mod(Q3, 2))),
+            D = al_nth(al_mod(Q4, 7), [0, 8, 127, 128, -128, -129, 4096]),
+            K = al_mod(Q5, 4),
+            Ins = case (al_wrap(al_div(Q5, 4)) =:= 0) of
+                true -> [210, X, B, I, D, Sc, K];
+                false -> [211, B, I, X, D, Sc, K]
+            end,
+            xa_be_x64_st_vsib_matrix(
+                al_wrap((N + 1)),
+                case (xa_inst_size(Ins, 0) =:= xa_enc_chunks_len(xa_enc_inst_raw(Ins, 0, #{}, nil), 0)) of
+                    true -> Bad;
+                    false -> al_wrap((Bad + 1))
+                end
+            )
+    end.
+
+%% Vector address selection (xa-be-x64-v-mem-addr) over vregs b (r13), i (r12), sp (rsp) and a spilled s: `(base idx
+%% disp sc)` with the scratch-r11 load it emits, or nil when the address needs the slow path.
+% local
+xa_be_x64_st_vsib_addr(Ob, Oo, Ext) ->
+    Fr = al_vec([
+        'x64-frame',
+        nil,
+        nil,
+        0,
+        0,
+        0,
+        0,
+        nil,
+        nil,
+        #{},
+        -16,
+        -24,
+        -32,
+        -40,
+        48,
+        48,
+        #{},
+        nil,
+        #{},
+        nil,
+        0,
+        0,
+        #{},
+        0,
+        0,
+        #{}
+    ]),
+    Vm = al_put(al_put(al_put(al_put(#{}, "s", 3), "sp", 2), "i", 1), "b", 0),
+    Lm = al_put(al_put(al_put(al_put(#{}, 3, ['gc-slot', 2]), 2, "rsp"), 1, "r12"), 0, "r13"),
+    Ad = xa_be_x64_v_mem_addr(Ob, Oo, Ext, Lm, Vm, Fr, [nil, nil, xa_cmod_new()]),
+    case (Ad =:= nil orelse Ad =:= []) of
+        true -> nil;
+        false -> [al_nth(0, Ad), al_nth(1, Ad), al_nth(2, Ad), al_nth(3, Ad), al_nth(0, al_nth(4, Ad))]
+    end.
+
+%% AIR fixture for the vector offset fold (xa-be-x64-vsib-fold-fn): o and p fold into their vector uses, q keeps a
+%% non-vector use and r is returned, so both stay.
+% local
+xa_be_x64_st_vsib_fold_src() ->
+    "(air-module vf\n     (func vf ((b val) (x i64) (y i64)) -> (i64)\n       (attrs (effects read write) (caps))\n       (block entry ((b val) (x i64) (y i64))\n         (= (o i64) (l.add x (i 24)))\n         (= (p i64) (l.sub x (i 8)))\n         (= (q i64) (l.add (i 16) y))\n         (= (r i64) (l.add y (i 8)))\n         (= (v (v f64 2)) (v.load (type (v f64 2)) b o))\n         (v.store (type (v f64 2)) b p v)\n         (= (w (v f64 2)) (v.load (type (v f64 2)) b q))\n         (= (z i64) (l.add r q))\n         (ret z))))".
+
+%% Selftest of the SIB vector moves 210 / 211: golden encodings, the size table over the whole encoding matrix, MIR
+%% checker rejections (rsp index, kind, scale), address selection (swap, spill, displacement limits) and the fold.
+xa_be_x64_vsib_selftest() ->
+    Pr = xa_air_parse_str(xa_be_x64_st_vsib_fold_src()),
+    Fn0 = case al_truthy(al_car(Pr)) of
+        true -> al_car(xa_air_mod_funcs(al_cdr(Pr)));
+        false -> nil
+    end,
+    Fn1 = case (Fn0 =:= nil orelse Fn0 =:= []) of
+        true -> nil;
+        false -> xa_be_x64_vsib_fold_fn(Fn0)
+    end,
+    Ins1 = case (Fn1 =:= nil orelse Fn1 =:= []) of
+        true -> nil;
+        false -> xa_air_blk_insts(al_at(xa_air_fn_blocks(Fn1), 0))
+    end,
+    Vt1 = case (Fn1 =:= nil orelse Fn1 =:= []) of
+        true -> nil;
+        false -> xa_air_fn_valtbl(Fn1)
+    end,
+    case (al_truthy(xa_be_x64_st_vsib_golden_ok(xa_be_x64_st_vsib_golden())) andalso
+        (xa_be_x64_st_vsib_matrix(0, 0) =:= 0) andalso
+        (not al_null(xa_be_x64_chk_one_inst([210, 0, 8, 4, 0, 0, 0], 0, nil))) andalso
+        (not al_null(xa_be_x64_chk_one_inst([211, 8, 4, 0, 0, 0, 1], 0, nil))) andalso
+        (not al_null(xa_be_x64_chk_one_inst([210, 0, 8, 1, 0, 0, 4], 0, nil))) andalso
+        (not al_null(xa_be_x64_chk_one_inst([211, 8, 1, 0, 0, 4, 0], 0, nil))) andalso
+        (xa_be_x64_st_vsib_addr([var, "b"], [var, "i"], nil) =:= [13, 12, 0, 0, nil]) andalso
+        (xa_be_x64_st_vsib_addr([var, "b"], [var, "i"], [['imm-i', -129]]) =:= [13, 12, -129, 0, nil]) andalso
+        (xa_be_x64_st_vsib_addr([var, "b"], [var, "sp"], nil) =:= [4, 13, 0, 0, nil]) andalso
+        (xa_be_x64_st_vsib_addr([var, "s"], [var, "i"], [['imm-i', 8]]) =:= [11, 12, 8, 0, [[2, 11, 5, -32]]]) andalso
+        (xa_be_x64_st_vsib_addr([var, "b"], ['imm-i', 4096], nil) =:= [13, -1, 4096, 0, nil]) andalso
+        al_null(xa_be_x64_st_vsib_addr([var, "b"], ['imm-i', 4294967296], nil)) andalso
+        al_null(xa_be_x64_st_vsib_addr([var, "b"], [var, "i"], [['imm-i', 2147483648]])) andalso
+        al_null(xa_be_x64_st_vsib_addr([var, "s"], [var, "s"], nil)) andalso
+        (not (Ins1 =:= nil orelse Ins1 =:= [])) andalso
+        (al_len(Ins1) =:= 6) andalso
+        (al_cdr(xa_air_inst_args(al_at(Ins1, 2))) =:= [[var, "b"], [var, "x"], ['imm-i', 24]]) andalso
+        (al_cdr(xa_air_inst_args(al_at(Ins1, 3))) =:= [[var, "b"], [var, "x"], [var, "v"], ['imm-i', -8]]) andalso
+        (al_cdr(xa_air_inst_args(al_at(Ins1, 4))) =:= [[var, "b"], [var, "q"]]) andalso
+        al_null(xa_air_v_val_entry("o", Vt1)) andalso
+        (al_nth(4, xa_air_v_val_entry("z", Vt1)) =:= 5)) of
+        true -> true;
+        false -> error("x64 selftest: SIB vector move (210 / 211) encoding, selection or offset fold regression")
+    end.
+
+%% AIR fixture of the 256-bit `f64` lowerings the dual-width loop vectorizer emits: loads, broadcasts of a parameter and
+%% of an immediate, `v.sub`, `v.div`, `v.sqrt`, `v.mul`, a store, `v.zeroupper`, and the `avx2-fma` CPU select.
+% local
+xa_be_x64_st_avx2_src() ->
+    "(air-module avx2_ops (attrs privileged)\n     (func t_v4 ((p ptr) (k f64)) -> (i64)\n       (attrs (effects read write sync) noguard)\n       (block b0 ((p ptr) (k f64))\n         (= (h b1) (l.cpu.has (sym avx2-fma)))\n         (= (a (vec f64 4)) (v.load (type (vec f64 4)) p (i 0)))\n         (= (b (vec f64 4)) (v.load (type (vec f64 4)) p (i 32)))\n         (= (c (vec f64 4)) (v.broadcast (type (vec f64 4)) k))\n         (= (d (vec f64 4)) (v.broadcast (type (vec f64 4)) (f 0.5)))\n         (= (e (vec f64 4)) (v.sub a b))\n         (= (f (vec f64 4)) (v.div e c))\n         (= (g (vec f64 4)) (v.sqrt f))\n         (= (q (vec f64 4)) (v.mul g d))\n         (v.store (type (vec f64 4)) p (i 64) q)\n         (v.zeroupper)\n         (= (r i64) (l.zext (type i64) h))\n         (ret r))))".
+
+%% True when some IR list of `irs` contains opcode `op`.
+% local
+% -spec xa_be_x64_st_irs_op_p(any(), integer()) -> any().
+xa_be_x64_st_irs_op_p(Irs, Op) ->
+    case (Irs =:= nil orelse Irs =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_be_x64_ir_has_op_p(al_car(Irs), Op)) of
+            true -> true;
+            false -> xa_be_x64_st_irs_op_p(al_cdr(Irs), Op)
+        end
+    end.
+
+%% True when IR list `ir` loads the cached `rt_has_avx2_fma` flag into a GPR (`(16 r "rt_has_avx2_fma")`).
+% local
+xa_be_x64_st_avx2_flag_p(Ir) ->
+    case (Ir =:= nil orelse Ir =:= []) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Ir)) andalso
+            (al_car(al_car(Ir)) =:= 16) andalso
+            (al_nth(2, al_car(Ir)) =:= "rt_has_avx2_fma")) of
+            true -> true;
+            false -> xa_be_x64_st_avx2_flag_p(al_cdr(Ir))
+        end
+    end.
+
+%% Golden encodings `(ins . hex)` of the 256-bit `vsubpd` / `vdivpd` (VEX.256 66 0F 5C / 5E) and `vsqrtpd` (51) forms,
+%% low and high registers (VEX ~R / ~X / ~B), each equal to the GNU as encoding of the same instruction.
+% local
+xa_be_x64_st_avx2_golden() ->
+    [
+        al_cons([212, 0, 1, 2], "c4e1755cc2"),
+        al_cons([212, 8, 9, 10], "c441355cc2"),
+        al_cons([213, 15, 0, 15], "c4417d5eff"),
+        al_cons([213, 3, 12, 4], "c4e11d5edc"),
+        al_cons([214, 0, 1], "c4e17d51c1"),
+        al_cons([214, 12, 9], "c4417d51e1"),
+        al_cons([214, 2, 15], "c4c17d51d7")
+    ].
+
+%% The loop self-test fixtures of xa-air-opt-lv-st-ms-src after the loop pass (dual-width `f64` rewrites), or nil.
+% local
+xa_be_x64_st_avx2_loop_mod() ->
+    Pr = xa_air_parse_str(("(air-module lv_st (attrs privileged)\n" ++ (xa_air_opt_lv_st_ms_src() ++ ")\n"))),
+    case al_truthy(al_car(Pr)) of
+        true -> xa_air_opt_loop_mod(al_cdr(Pr));
+        false -> nil
+    end.
+
+%% Address forms (xa-be-x64-v-mem-form) of `(bg og b-var otag oimm d0)` cases and their expected forms: every form, a
+%% spilled base and offset (the dual-width compile crash), an rsp pair, a non-variable spilled base and displacements
+%% outside the signed 32-bit range.
+% local
+xa_be_x64_st_avx2_forms() ->
+    [
+        al_cons([0, -1, true, 'imm-i', 8, 0], imm),
+        al_cons([-1, -1, true, 'imm-i', 8, 0], 'imm-r11'),
+        [[-1, -1, nil, 'imm-i', 8, 0]],
+        al_cons([0, 1, true, var, nil, 0], sib),
+        al_cons([0, 4, true, var, nil, 0], 'sib-swap'),
+        [[4, 4, true, var, nil, 0]],
+        al_cons([-1, 1, true, var, nil, 0], b11),
+        al_cons([-1, 4, true, var, nil, 0], 'b11-swap'),
+        [[-1, 1, nil, var, nil, 0]],
+        al_cons([0, -1, true, var, nil, 0], o11),
+        [[-1, -1, true, var, nil, 0]],
+        [[0, 1, true, var, nil, 2147483648]],
+        [[0, -1, true, 'imm-i', 2147483648, 0]],
+        [[0, 1, true, 'imm-f', nil, 0]]
+    ].
+
+%% True when every case of `cs` (xa-be-x64-st-avx2-forms) gets its expected address form.
+% local
+xa_be_x64_st_avx2_forms_ok(Cs) ->
+    case (Cs =:= nil orelse Cs =:= []) of
+        true -> true;
+        false -> case al_truthy(begin
+            A = al_car(al_car(Cs)),
+            (xa_be_x64_v_mem_form(
+            al_nth(0, A),
+            al_nth(1, A),
+            al_nth(2, A),
+            al_nth(3, A),
+            al_nth(4, A),
+            al_nth(5, A)
+        ) =:= al_cdr(al_car(Cs)))
+        end) of
+            true -> xa_be_x64_st_avx2_forms_ok(al_cdr(Cs));
+            false -> nil
+        end
+    end.
+
+%% AIR fixture for the synthetic-allocation checks of xa-be-x64-st-avx2-unlowered: a 256-bit load, `f64` broadcast, add
+%% and store, a 128-bit load and a 256-bit `i64` broadcast.
+% local
+xa_be_x64_st_avx2_alloc_src() ->
+    "(air-module avx2_alloc (attrs privileged)\n     (func t_al ((p ptr) (q ptr) (o i64) (k f64)) -> ()\n       (attrs (effects read write) noguard)\n       (block b0 ((p ptr) (q ptr) (o i64) (k f64))\n         (= (a (vec f64 4)) (v.load (type (vec f64 4)) p o))\n         (= (b (vec f64 4)) (v.broadcast (type (vec f64 4)) k))\n         (= (c (vec f64 4)) (v.add a b))\n         (v.store (type (vec f64 4)) q o c)\n         (= (h (vec f64 2)) (v.load (type (vec f64 2)) p o))\n         (= (n (vec f64 4)) (v.min a c))\n         (= (m (vec i64 4)) (v.broadcast (type (vec i64 4)) o))\n         (= (g (vec i8 32)) (v.broadcast (type (vec i8 32)) o))\n         (= (e (vec f32 8)) (v.broadcast (type (vec f32 8)) (f 1.5)))\n         (ret))))".
+
+%% Name -> vreg id map giving the names of `ns` the ids i, i + 1, ... in order.
+% local
+% -spec xa_be_x64_st_avx2_vmap(any(), integer(), any()) -> any().
+xa_be_x64_st_avx2_vmap(Ns, I, M) ->
+    case (Ns =:= nil orelse Ns =:= []) of
+        true -> M;
+        false -> xa_be_x64_st_avx2_vmap(al_cdr(Ns), al_wrap((I + 1)), al_put(M, al_car(Ns), I))
+    end.
+
+%% Location map (vreg id -> location) of the fixture's values p q o k a b c h n m g e (ids 0..11) from `locs`, nil
+%% entries left unallocated.
+% local
+% -spec xa_be_x64_st_avx2_locs(any(), integer(), any()) -> any().
+xa_be_x64_st_avx2_locs(Locs, I, M) ->
+    case (Locs =:= nil orelse Locs =:= []) of
+        true -> M;
+        false -> case al_null(al_car(Locs)) of
+            true -> xa_be_x64_st_avx2_locs(al_cdr(Locs), al_wrap((I + 1)), M);
+            false -> xa_be_x64_st_avx2_locs(al_cdr(Locs), al_wrap((I + 1)), al_put(M, I, al_car(Locs)))
+        end
+    end.
+
+%% Which fixture instructions (indexes 0..8) xa-be-x64-wide-inst-bad-p reports under the locations `locs`, as a list
+%% of booleans.
+% local
+xa_be_x64_st_avx2_bad(Insts, Valtbl, Vmap, Locs) ->
+    xa_be_x64_st_avx2_bad_go(Insts, Valtbl, Vmap, xa_be_x64_st_avx2_locs(Locs, 0, #{}), 8, nil).
+
+%% Reports of fixture instructions 0..k under the location map `lm`, consed onto `acc` in index order.
+% local
+% -spec xa_be_x64_st_avx2_bad_go(any(), any(), any(), any(), integer(), any()) -> any().
+xa_be_x64_st_avx2_bad_go(Insts, Valtbl, Vmap, Lm, K, Acc) ->
+    case (K < 0) of
+        true -> Acc;
+        false ->
+            xa_be_x64_st_avx2_bad_go(
+                Insts,
+                Valtbl,
+                Vmap,
+                Lm,
+                al_wrap((K - 1)),
+                al_cons(xa_be_x64_wide_inst_bad_p(al_at(Insts, K), Valtbl, Vmap, Lm), Acc)
+            )
+    end.
+
+%% Synthetic-allocation checks of the AVX2 dual-width fallback test (xa-be-x64-wide-inst-bad-p): with everything in
+%% registers only the 256-bit min (no dual-width arm emits one) and the `f32` splat of a literal are reported; a load
+%% whose base and offset both sit in stack slots is reported while one spilled address operand (loaded into r11) is
+%% not; an `i64` splat lowers from a register or a slot (through r11) but a `u8` splat only from a register; a spilled
+%% 256-bit result or operand and an unallocated stored value are reported; a 128-bit load never is. Returns the
+%% failure list.
+% local
+xa_be_x64_st_avx2_unlowered() ->
+    Pr = xa_air_parse_str(xa_be_x64_st_avx2_alloc_src()),
+    Fn = case al_truthy(al_car(Pr)) of
+        true -> al_car(xa_air_mod_funcs(al_cdr(Pr)));
+        false -> nil
+    end,
+    Insts = case (Fn =:= nil orelse Fn =:= []) of
+        true -> nil;
+        false -> xa_air_blk_insts(al_at(xa_air_fn_blocks(Fn), 0))
+    end,
+    Vt = case (Fn =:= nil orelse Fn =:= []) of
+        true -> nil;
+        false -> xa_air_fn_valtbl(Fn)
+    end,
+    Vm = xa_be_x64_st_avx2_vmap(["p", "q", "o", "k", "a", "b", "c", "h", "n", "m", "g", "e"], 0, #{}),
+    Rs = ["rdi", "rsi", "rdx", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"],
+    Sl0 = ['raw-slot', 0],
+    Sl1 = ['raw-slot', 1],
+    Sl2 = ['raw-slot', 2, simd],
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> ['avx2-alloc-parse'];
+        false ->
+            _Th1 = nil,
+            _Th2 = al_cons(case al_truthy(xa_be_x64_st_avx2_forms_ok(xa_be_x64_st_avx2_forms())) of
+    true -> nil;
+    false -> ['avx2-mem-forms']
+end, _Th1),
+            _Th3 = al_cons(case (xa_be_x64_st_avx2_bad(Insts, Vt, Vm, Rs) =:= [nil, nil, nil, nil, nil, true, nil, nil, true]) of
+    true -> nil;
+    false -> ['avx2-alloc-regs']
+end, _Th2),
+            _Th4 = al_cons(case (xa_be_x64_st_avx2_bad(
+    Insts,
+    Vt,
+    Vm,
+    [Sl0, "rsi", Sl1, "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"]
+) =:= [true, nil, nil, nil, nil, true, nil, true, true]) of
+    true -> nil;
+    false -> ['avx2-alloc-both-spilled']
+end, _Th3),
+            _Th5 = al_cons(case (xa_be_x64_st_avx2_bad(
+    Insts,
+    Vt,
+    Vm,
+    [Sl0, "rsi", "rdx", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"]
+) =:= [nil, nil, nil, nil, nil, true, nil, nil, true]) of
+    true -> nil;
+    false -> ['avx2-alloc-base-spilled']
+end, _Th4),
+            al_cons(case (xa_be_x64_st_avx2_bad(
+    Insts,
+    Vt,
+    Vm,
+    ["rdi", "rsi", "rdx", "xmm0", Sl2, "xmm2", nil, "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"]
+) =:= [true, nil, true, true, nil, true, nil, nil, true]) of
+    true -> nil;
+    false -> ['avx2-alloc-vector-spilled']
+end, _Th5)
+    end.
+
+%% AVX2 dual-width regression checks (part of xa-be-x64-simd-selftest): golden 212 / 213 / 214 encodings, the checked
+%% 256-bit lowering of every op the vectorizer emits (the `avx2-fma` select as one flag load), the fallback test on
+%% synthetic allocations (xa-be-x64-st-avx2-unlowered), and a vectorized dual-width loop module that keeps its 256-bit
+%% arm under the full allocator and, under the fast allocator (no spill-free proof), compiles with every select sent to
+%% its 128-bit arm. Returns the failure list (nil when all pass).
+xa_be_x64_avx2_dual_selftest() ->
+    Pr = xa_air_parse_str(xa_be_x64_st_avx2_src()),
+    Res = case al_truthy(al_car(Pr)) of
+        true -> xa_be_x64_compile_mod_full_opts(al_cdr(Pr), #{}, xa_cmod_new(), nil, true, true, true);
+        false -> xa_air_err("parse")
+    end,
+    Ir = case al_truthy(xa_air_err_p(Res)) of
+        true -> nil;
+        false -> al_nth(0, al_nth(0, al_cdr(Res)))
+    end,
+    Lm = xa_be_x64_st_avx2_loop_mod(),
+    Full = case (Lm =:= nil orelse Lm =:= []) of
+        true -> xa_air_err("loop");
+        false -> xa_be_x64_compile_mod_full_opts(Lm, #{}, xa_cmod_new(), nil, true, true, true)
+    end,
+    Fast = case (Lm =:= nil orelse Lm =:= []) of
+        true -> xa_air_err("loop");
+        false -> xa_be_x64_compile_mod_full_opts(Lm, #{}, xa_cmod_new(), true, true, true, true)
+    end,
+    Firs = case al_truthy(xa_air_err_p(Full)) of
+        true -> nil;
+        false -> al_nth(0, al_cdr(Full))
+    end,
+    Sirs = case al_truthy(xa_air_err_p(Fast)) of
+        true -> nil;
+        false -> al_nth(0, al_cdr(Fast))
+    end,
+    _Th1 = xa_be_x64_st_avx2_unlowered(),
+    _Th2 = al_cons(case al_truthy(xa_be_x64_st_vsib_golden_ok(xa_be_x64_st_avx2_golden())) of
+    true -> nil;
+    false -> ['avx2-golden']
+end, _Th1),
+    _Th3 = al_cons(case al_truthy(xa_air_err_p(Res)) of
+    true -> ['avx2-ops', al_cdr(Res)];
+    false -> nil
+end, _Th2),
+    _Th4 = al_cons(case (al_truthy(xa_be_x64_ir_has_op_p(Ir, 212)) andalso
+    al_truthy(xa_be_x64_ir_has_op_p(Ir, 213)) andalso
+    al_truthy(xa_be_x64_ir_has_op_p(Ir, 214)) andalso
+    al_truthy(xa_be_x64_ir_has_op_p(Ir, 165)) andalso
+    al_truthy(xa_be_x64_ir_has_op_p(Ir, 109)) andalso
+    al_truthy(xa_be_x64_ir_has_op_p(Ir, 105)) andalso
+    al_truthy(xa_be_x64_st_avx2_flag_p(Ir))) of
+    true -> nil;
+    false -> ['avx2-lowering', Ir]
+end, _Th3),
+    _Th5 = al_cons(case al_truthy(xa_air_err_p(Full)) of
+    true -> ['avx2-loop-full', al_cdr(Full)];
+    false -> nil
+end, _Th4),
+    _Th6 = al_cons(case al_truthy(xa_air_err_p(Fast)) of
+    true -> ['avx2-loop-fast', al_cdr(Fast)];
+    false -> nil
+end, _Th5),
+    _Th7 = al_cons(case (al_truthy(xa_be_x64_st_irs_op_p(Firs, 105)) andalso
+    al_truthy(xa_be_x64_st_irs_op_p(Firs, 108)) andalso
+    al_truthy(xa_be_x64_st_irs_op_p(Firs, 109))) of
+    true -> nil;
+    false -> ['avx2-loop-ymm']
+end, _Th6),
+    al_cons(case ((Sirs =:= nil orelse Sirs =:= []) orelse
+    al_truthy(xa_be_x64_st_irs_op_p(Sirs, 105)) orelse
+    al_truthy(xa_be_x64_st_irs_op_p(Sirs, 108)) orelse
+    al_truthy(xa_be_x64_st_irs_op_p(Sirs, 109)) orelse
+    al_truthy(xa_be_x64_st_irs_op_p(Sirs, 212))) of
+    true -> ['avx2-loop-fast-strip'];
+    false -> nil
+end, _Th7).
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
 
+al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    Q = A div B,
+    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
+        true -> Q - 1;
+        false -> Q
+    end;
+al_div(A, B) when is_float(A), is_float(B) ->
+    A / B.
+
+al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    M = A rem B,
+    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of
+        true -> M + B;
+        false -> M
+    end.
+
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
 
 al_len(nil) -> 0;
 al_len({al_vec, L}) -> length(L);

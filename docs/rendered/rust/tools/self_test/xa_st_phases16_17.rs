@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 48 fns, 0 structs | 27 effectful]
+// [Alien pure view (rust) | 49 fns, 0 structs | 27 effectful]
 // effects: sys-exec=6
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3046,7 +3046,42 @@ pub fn xat_p16e_reject_cases_at(opt_flag: Val, opt_lbl: Val) -> Val {
     ]
 }
 
-/// Phase 17E: verify pure-concurrency parity, sandbox futures/fuel, module `par-let` hygiene, 180-defun parallel codegen, and 34 rejects.
+/// Return 4 `--acr` rejection cases at a given `-O` level: the ACR runtime accepts read-only `par-let` borrows but still
+/// rejects a branch returning (B1), updating or storing (B2) an outer `!T`, and a closure capturing it.
+pub fn xat_p16e_acr_reject_cases_at(opt_flag: Val, opt_lbl: Val) -> Val {
+    vec![
+        vec![
+            concat("p16e_acr_rej_ret_", opt_lbl),
+            "(def f ((v !vec)) (par-let ((a v) (b (len v))) (+ (len a) b)))\n",
+            vec!["--acr", opt_flag],
+            vec!["Borrow error: par-let branch 1 cannot return the borrowed variable v"],
+            concat("Phase16E-acr-rej-parlet-ret-", opt_lbl)
+        ],
+        vec![
+            concat("p16e_acr_rej_mutu_", opt_lbl),
+            "(def f ((v !vec)) (par-let ((a (vec-set v 0 9)) (b 1)) (+ (at a 0) b)))\n",
+            vec!["--acr", opt_flag],
+            vec!["Borrow error: par-let branch 1 cannot consume or update the outer unique variable v"],
+            concat("Phase16E-acr-rej-parlet-mutuniq-", opt_lbl)
+        ],
+        vec![
+            concat("p16e_acr_rej_stou_", opt_lbl),
+            "(def f ((v !vec)) (par-let ((a (len (list v))) (b 1)) (+ a b)))\n",
+            vec!["--acr", opt_flag],
+            vec!["cannot consume or update the outer unique variable"],
+            concat("Phase16E-acr-rej-parlet-storeuniq-", opt_lbl)
+        ],
+        vec![
+            concat("p16e_acr_rej_capu_", opt_lbl),
+            "(def f ((v !vec)) (par-let ((a (funcall (lambda () (at v 0)))) (b 1)) (+ a b)))\n",
+            vec!["--acr", opt_flag],
+            vec!["Uniqueness error: cannot capture unique variable in closure: v"],
+            concat("Phase16E-acr-rej-parlet-capuniq-", opt_lbl)
+        ]
+    ]
+}
+
+/// Phase 17E: verify pure-concurrency parity, sandbox futures/fuel, module `par-let` hygiene, 180-defun parallel codegen, and 42 rejects.
 // !caps: (!io !fs !exec)
 pub fn xat_check_p16e(cli_bin: Val, comp: Val, td: Val) -> Val {
     let exp_conc = concat("((t t t t) (t t t t) (72 44 72 36 116 36 204) ", "(77 42 42 105 6765 t 255 (7 12)) ", "(42 t nil 42 42 (1 2 3) (1 2 3) 39060 27 42) ", "(20 420) (t t t 30 (2 3 4 5 6 7)) ", "(120000 160000 240000 280000 240000 200000 60000 t 320000 480000 280000 480000 t t t t 420000))");
@@ -3131,7 +3166,13 @@ pub fn xat_check_p16e(cli_bin: Val, comp: Val, td: Val) -> Val {
                                 cli_bin,
                                 comp,
                                 td,
-                                append(xat_p16e_reject_cases_at("-O1", "o1"), xat_p16e_reject_cases_at("-O2", "o2"))
+                                append(
+                                    xat_p16e_reject_cases_at("-O1", "o1"),
+                                    append(
+                                        xat_p16e_reject_cases_at("-O2", "o2"),
+                                        append(xat_p16e_acr_reject_cases_at("-O1", "o1"), xat_p16e_acr_reject_cases_at("-O2", "o2"))
+                                    )
+                                )
                             )
                         )
                     }

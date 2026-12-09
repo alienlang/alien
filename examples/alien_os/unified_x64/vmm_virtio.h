@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "unified.h"
@@ -39,9 +40,11 @@ typedef struct {
 typedef struct Vdev Vdev;
 struct Vdev {
     pthread_mutex_t lock;
+    pthread_cond_t drain_cond;
     const char *name;
     uint32_t device_id, nq, status, dfsel, gfsel, qsel, isr;
-    uint64_t gfeat;
+    uint64_t dev_features, gfeat, reset_gen;
+    int accepting, resetting, active_workers, capstone_mode, quarantined;
     Vq q[2];
     uint8_t *ram;
     uint64_t dma_lo, dma_hi;
@@ -59,6 +62,30 @@ static void vd_fail(Vdev *v, const char *why) {
     snprintf(v->err, sizeof v->err, "%s: %s", v->name, why);
 }
 
+static void vd_raise_irq_locked(Vdev *v, uint32_t isr_bit) {
+    v->isr |= isr_bit;
+    struct kvm_irq_level hi = {.irq = (uint32_t)v->gsi, .level = 1}, lo = {.irq = (uint32_t)v->gsi, .level = 0};
+    if (ioctl(v->vmfd, KVM_IRQ_LINE, &hi) != 0 || ioctl(v->vmfd, KVM_IRQ_LINE, &lo) != 0) {
+        vd_fail(v, "KVM_IRQ_LINE failed");
+        return;
+    }
+    ++v->irqs;
+}
+
+/* Capstone fault-containment: latch quarantine + DEVICE_NEEDS_RESET + config-change IRQ without killing the VM. */
+static void vd_quarantine(Vdev *v, const char *why) {
+    v->quarantined = 1;
+    v->accepting = 0;
+    v->status |= VD_S_NEEDS_RESET;
+    snprintf(v->err, sizeof v->err, "%s: %s", v->name, why);
+    vd_raise_irq_locked(v, 2u);
+}
+
+static void vd_fault(Vdev *v, const char *why) {
+    if (v->capstone_mode) vd_quarantine(v, why);
+    else vd_fail(v, why);
+}
+
 /* Host pointer of guest range [a, a + n) when it lies entirely inside the DMA aperture, else NULL. */
 static uint8_t *vd_gpa(Vdev *v, uint64_t a, uint64_t n) {
     if (a < v->dma_lo || a > v->dma_hi || n > v->dma_hi - a) return NULL;
@@ -73,20 +100,12 @@ static int vd_queue_ok(Vdev *v, const Vq *q) {
 }
 
 static int vd_live(Vdev *v, unsigned qi) {
-    return qi < v->nq && (v->status & (VD_S_DRIVER_OK | VD_S_FAILED)) == VD_S_DRIVER_OK && v->q[qi].ready &&
-           !atomic_load(&v->broken);
+    return qi < v->nq && (v->status & (VD_S_DRIVER_OK | VD_S_FAILED | VD_S_NEEDS_RESET)) == VD_S_DRIVER_OK &&
+           v->q[qi].ready && v->accepting && !v->resetting && !v->quarantined && !atomic_load(&v->broken);
 }
 
 /* Raises the device interrupt: InterruptStatus bit 0, then a rising edge on the IOAPIC pin. */
-static void vd_interrupt(Vdev *v) {
-    v->isr |= 1;
-    struct kvm_irq_level hi = {.irq = (uint32_t)v->gsi, .level = 1}, lo = {.irq = (uint32_t)v->gsi, .level = 0};
-    if (ioctl(v->vmfd, KVM_IRQ_LINE, &hi) != 0 || ioctl(v->vmfd, KVM_IRQ_LINE, &lo) != 0) {
-        vd_fail(v, "KVM_IRQ_LINE failed");
-        return;
-    }
-    ++v->irqs;
-}
+static void vd_interrupt(Vdev *v) { vd_raise_irq_locked(v, 1u); }
 
 /* Next available chain head, or -1 when the ring is empty (a runaway avail index breaks the device). */
 static int vd_pop(Vdev *v, Vq *q) {
@@ -94,14 +113,14 @@ static int vd_pop(Vdev *v, Vq *q) {
     uint16_t idx = __atomic_load_n((const uint16_t *)(avail + 2), __ATOMIC_ACQUIRE);
     if (idx == q->last_avail) return -1;
     if ((uint16_t)(idx - q->last_avail) > q->num) {
-        vd_fail(v, "avail index ran past the ring");
+        vd_fault(v, "avail index ran past the ring");
         return -1;
     }
     uint16_t head;
     memcpy(&head, avail + 4 + 2ull * (q->last_avail % q->num), 2);
     ++q->last_avail;
     if (head >= q->num) {
-        vd_fail(v, "avail ring names an out-of-range descriptor");
+        vd_fault(v, "avail ring names an out-of-range descriptor");
         return -1;
     }
     return head;
@@ -127,10 +146,36 @@ static void vd_push_used(Vdev *v, Vq *q, uint32_t id, uint32_t len) {
 }
 
 static void vd_reset(Vdev *v) {
-    v->status = v->dfsel = v->gfsel = v->qsel = v->isr = 0;
+    v->resetting = 1;
+    ++v->reset_gen;
+    v->accepting = 0;
+    if (v->capstone_mode && v->active_workers > 0) {
+        struct timespec dl;
+        clock_gettime(CLOCK_REALTIME, &dl);
+        dl.tv_nsec += 500000000L;
+        if (dl.tv_nsec >= 1000000000L) {
+            dl.tv_sec += 1;
+            dl.tv_nsec -= 1000000000L;
+        }
+        while (v->active_workers > 0) {
+            if (pthread_cond_timedwait(&v->drain_cond, &v->lock, &dl) == ETIMEDOUT) break;
+        }
+        if (v->active_workers > 0) {
+            v->dfsel = v->gfsel = v->qsel = 0;
+            v->gfeat = 0;
+            memset(v->q, 0, sizeof v->q);
+            if (v->reset) v->reset(v);
+            vd_quarantine(v, "reset worker drain timeout");
+            v->resetting = 0;
+            return;
+        }
+    }
+    v->status = v->quarantined ? VD_S_NEEDS_RESET : 0;
+    v->dfsel = v->gfsel = v->qsel = v->isr = 0;
     v->gfeat = 0;
     memset(v->q, 0, sizeof v->q);
     if (v->reset) v->reset(v);
+    v->resetting = 0;
 }
 
 static uint32_t vd_read(Vdev *v, uint64_t off) {
@@ -140,7 +185,10 @@ static uint32_t vd_read(Vdev *v, uint64_t off) {
     case VM_VERSION: return 2;
     case VM_DEVICE_ID: return v->device_id;
     case VM_VENDOR_ID: return 0x4e4c4100u;
-    case VM_DEV_FEAT: return v->dfsel == 1 ? (uint32_t)(VD_FEATURES >> 32) : 0;
+    case VM_DEV_FEAT:
+        return v->dfsel == 0 ? (uint32_t)(v->dev_features & 0xffffffffu)
+             : v->dfsel == 1 ? (uint32_t)(v->dev_features >> 32)
+                             : 0;
     case VM_QUEUE_NUM_MAX: return q ? VD_QMAX : 0;
     case VM_QUEUE_READY: return q ? q->ready : 0;
     case VM_INT_STATUS: return v->isr;
@@ -157,7 +205,7 @@ static uint32_t vd_read(Vdev *v, uint64_t off) {
 }
 
 static int vd_write_queue(Vdev *v, uint64_t off, uint32_t val) {
-    if (v->qsel >= v->nq) return -1;
+    if (v->resetting || v->qsel >= v->nq) return -1;
     Vq *q = &v->q[v->qsel];
     if (q->ready && off != VM_QUEUE_READY) return -1;
     switch (off) {
@@ -183,15 +231,17 @@ static int vd_write_status(Vdev *v, uint32_t val) {
         vd_reset(v);
         return 0;
     }
+    if (v->resetting || v->quarantined) return -1;
     if ((val & v->status) != v->status || (val & ~(VD_S_ACK | VD_S_DRIVER | VD_S_DRIVER_OK | VD_S_FEATURES_OK | VD_S_FAILED)))
         return -1;
     if ((val & VD_S_FEATURES_OK) && !(v->status & VD_S_FEATURES_OK) &&
-        (!(v->gfeat & VD_FEATURES) || (v->gfeat & ~VD_FEATURES)))
+        (!(v->gfeat & VD_FEATURES) || (v->gfeat & ~v->dev_features)))
         val &= ~VD_S_FEATURES_OK; /* refuse: the driver reads FEATURES_OK back */
     if ((val & VD_S_DRIVER_OK) && !(v->status & VD_S_DRIVER_OK)) {
         if (!(val & VD_S_FEATURES_OK)) return -1;
         for (uint32_t i = 0; i < v->nq; ++i)
             if (!v->q[i].ready) return -1;
+        v->accepting = 1;
     }
     v->status = val;
     return 0;
@@ -231,9 +281,10 @@ static int vd_mmio(Vdev *v, uint64_t off, int is_write, uint8_t *data, uint32_t 
         uint32_t val = vd_read(v, off);
         memcpy(data, &val, 4);
     }
+    if (rc) vd_fault(v, "invalid register access");
+    int keep_alive = v->capstone_mode;
     pthread_mutex_unlock(&v->lock);
-    if (rc) vd_fail(v, "invalid register access");
-    return rc;
+    return (rc && keep_alive) ? 0 : rc;
 }
 
 #endif

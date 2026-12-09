@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 271 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 276 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2006,7 +2006,20 @@ export function xaAirRaBridgeInst(ins: unknown, vmap: unknown, vrepM: unknown, t
     )
   );
   const sysP = al_equal(opstr, "l.sys");
-  const clobbers = (al_truthy(extCallP) ? append(xaAirRaTgtAllCaller(target), xaAirRaTgtRoot(target)) : ((al_truthy(callP) || al_truthy(arenaExitP) || al_truthy(safepointP) || al_truthy(arenaEnterP)) ? xaAirRaTgtAllCaller(target) : (al_truthy(inNursP) ? ["r10", "flags"] : ((al_truthy(x64P) && al_truthy(sysP)) ? ["rax", "rcx", "r11"] : (al_truthy(sysP) ? xaAirRaTgtScratch(target) : ((al_truthy(x64P) && (al_truthy(sdivP) || al_truthy(mulClobP))) ? ["rax", "rdx"] : null))))));
+  const isaP = al_equal(opstr, "l.isa");
+  const isaKind = (
+    al_truthy(isaP)
+      ? (() => {
+        const ka = xaAirVGetAttr(xaAirInstAttrs(ins), "isa");
+        if (((!(ka === null)) && stringp(tail(ka)))) {
+          return tail(ka);
+        } else {
+          return "";
+        }
+      })()
+      : ""
+  );
+  const clobbers = (al_truthy(extCallP) ? append(xaAirRaTgtAllCaller(target), xaAirRaTgtRoot(target)) : ((al_truthy(callP) || al_truthy(arenaExitP) || al_truthy(safepointP) || al_truthy(arenaEnterP)) ? xaAirRaTgtAllCaller(target) : (al_truthy(inNursP) ? ["r10", "flags"] : ((al_truthy(x64P) && al_truthy(isaP)) ? ["rax", "rcx", "rdx", "flags"] : ((al_truthy(isaP) && (al_equal(isaKind, "a64-hvc0") || al_equal(isaKind, "a64-smc0"))) ? cons("flags", xaAirRaTgtAllCaller(target)) : ((al_truthy(isaP) && (al_equal(isaKind, "a64-rndr") || al_equal(isaKind, "a64-rndrrs"))) ? cons("flags", xaAirRaTgtScratch(target)) : (al_truthy(isaP) ? xaAirRaTgtScratch(target) : ((al_truthy(x64P) && al_truthy(sysP)) ? ["rax", "rcx", "r11"] : (al_truthy(sysP) ? xaAirRaTgtScratch(target) : ((al_truthy(x64P) && (al_truthy(sdivP) || al_truthy(mulClobP))) ? ["rax", "rdx"] : null))))))))));
   const uses = xaAirRaBridgeBuildUsesRaw(rawArgs, 0n, vmap, vrepM, opstr, target, callP, cloCallP, x64P, 0n, 0n, null);
   const tied0Ok = (
     al_truthy(x64P)
@@ -2455,24 +2468,23 @@ export function xaAirRaBsetDel(bs: unknown, b: unknown): unknown {
 }
 
 /**
- * Returns the DFS-path successor of loop header `hd` on the explicit stack (frames top first): the block of the
- * frame directly above hd's frame, i.e. the successor of hd whose subtree just closed a back edge to hd.
+ * Returns the DFS stack depth (frames at/below `hd`, higher = deeper inner loop) of loop header `hd`, or 0 if absent.
+ * Higher depth identifies an inner loop header so inner-loop bodies stay contiguous in RPO layout.
  */
-export function xaAirRaRpoPathChild(frames: unknown, hd: unknown): unknown {
+// local
+function xaAirRaRpoHdDepth(frames: unknown, hd: unknown): unknown {
   if ((frames === null)) {
-    return null;
+    return 0n;
   } else if ((head(head(frames)) === hd)) {
-    return hd;
-  } else if ((pairp(tail(frames)) && (head(head(tail(frames))) === hd))) {
-    return head(head(frames));
+    return xaListLen(frames);
   } else {
-    return xaAirRaRpoPathChild(tail(frames), hd);
+    return xaAirRaRpoHdDepth(tail(frames), hd);
   }
 }
 
 /**
- * Finds loop headers by an explicit-stack DFS from entry: a successor still on the stack closes a back edge, and the
- * header's successor on the current DFS path is recorded as inside the loop (`heads`: header -> in-loop successors).
+ * Finds loop headers and in-loop path edges by an explicit-stack DFS from entry, recording each edge's innermost
+ * enclosing header depth in `heads` (`parent -> ((child . depth) ...)`).
  */
 export function xaAirRaRpoHeadsLoop(stk: unknown, blks: unknown, nblks: unknown, vis: unknown, onstk: unknown, heads: unknown): unknown {
   if ((stk === null)) {
@@ -2490,9 +2502,9 @@ export function xaAirRaRpoHeadsLoop(stk: unknown, blks: unknown, nblks: unknown,
       if (((s < 0n) || (s >= nblks))) {
         return xaAirRaRpoHeadsLoop(nstk, blks, nblks, vis, onstk, heads);
       } else if (al_truthy(xaAirRaBsetHas(onstk, s))) {
-        const child = xaAirRaRpoPathChild(nstk, s);
-        const cur = (heads.get(s) ?? null);
-        return xaAirRaRpoHeadsLoop(nstk, blks, nblks, vis, onstk, mapPut(heads, s, ((child === null) ? cur : cons(child, cur))));
+        const d = xaAirRaRpoHdDepth(nstk, s);
+        const nh = xaAirRaRpoMarkPath(nstk, s, d, heads);
+        return xaAirRaRpoHeadsLoop(nstk, blks, nblks, vis, onstk, nh);
       } else if (al_truthy(xaAirRaBsetHas(vis, s))) {
         return xaAirRaRpoHeadsLoop(nstk, blks, nblks, vis, onstk, heads);
       } else {
@@ -2502,42 +2514,50 @@ export function xaAirRaRpoHeadsLoop(stk: unknown, blks: unknown, nblks: unknown,
   }
 }
 
-/** Membership test of a block id in a small id list. */
-export function xaAirRaRpoMemP(x: unknown, xs: unknown): unknown {
-  if ((xs === null)) {
-    return null;
-  } else if ((head(xs) === x)) {
-    return true;
+/** Recorded innermost loop depth for edge `(* -> s)` in alist `al`, or 0 when outside all loops. */
+// local
+function xaAirRaRpoEdgeDepth(s: unknown, al: unknown): unknown {
+  if ((al === null)) {
+    return 0n;
+  } else if ((head(head(al)) === s)) {
+    return tail(head(al));
   } else {
-    return xaAirRaRpoMemP(x, tail(xs));
+    return xaAirRaRpoEdgeDepth(s, tail(al));
   }
 }
 
-/** Splits a loop header's successors into those outside the loop and the in-loop ones (recorded DFS path children). */
-export function xaAirRaRpoLoopSplit(succs: unknown, inl: unknown, outAcc: unknown, inAcc: unknown): unknown {
+/** Splits successors into `(cold-list . hot-list)` preserving original order in each partition. */
+// local
+function xaAirRaRpoPartCold(succs: unknown, coldV: unknown, coldAcc: unknown, hotAcc: unknown): unknown {
   if ((succs === null)) {
-    return xaAppendFast(reverse(outAcc), reverse(inAcc));
+    return cons(reverse(coldAcc), reverse(hotAcc));
   } else {
     const s = head(succs);
-    if (al_truthy(xaAirRaRpoMemP(s, inl))) {
-      return xaAirRaRpoLoopSplit(tail(succs), inl, outAcc, cons(s, inAcc));
+    if (((s >= 0n) && (s < al_len(coldV)) && al_truthy(al_vec_ref(coldV, s)))) {
+      return xaAirRaRpoPartCold(tail(succs), coldV, cons(s, coldAcc), hotAcc);
     } else {
-      return xaAirRaRpoLoopSplit(tail(succs), inl, cons(s, outAcc), inAcc);
+      return xaAirRaRpoPartCold(tail(succs), coldV, coldAcc, cons(s, hotAcc));
     }
   }
 }
 
 /**
- * DFS successor order of block `bid`: cold successors first, then hot ones; at a loop header the successors leaving
- * the loop precede those inside it, so reverse postorder lays the loop body out right after its header (intervals of
- * loop-carried values then cover only the loop, not the code after it).
+ * DFS successor order of block `bid`: cold successors first, then hot ones ordered by ascending innermost loop depth
+ * so reverse postorder keeps inner loop bodies contiguous right after their header and before exit/outer-loop paths.
  */
 export function xaAirRaRpoOrderSuccs(bid: unknown, blks: unknown, coldV: unknown, heads: unknown, nblks: unknown): unknown {
-  const ss = xaAirRaRpoSplitSuccs(al_vec_ref(al_vec_ref(blks, bid), 5n), coldV, null, null);
-  if ((pairp(ss) && pairp(tail(ss)) && heads.has(bid))) {
-    return xaAirRaRpoLoopSplit(ss, (heads.get(bid) ?? null), null, null);
+  const part = xaAirRaRpoPartCold(al_vec_ref(al_vec_ref(blks, bid), 5n), coldV, null, null);
+  const cold = head(part);
+  const hot = tail(part);
+  const hot1 = (
+    (pairp(hot) && pairp(tail(hot)) && heads.has(bid))
+      ? xaAirRaRpoSortHot(hot, (heads.get(bid) ?? null), null)
+      : hot
+  );
+  if ((cold === null)) {
+    return hot1;
   } else {
-    return ss;
+    return xaAppendFast(cold, hot1);
   }
 }
 
@@ -2614,9 +2634,9 @@ function xaAirRaRpoHeadsLoopU(stk: unknown, blks: unknown, nblks: unknown, vis: 
       if (((s < 0n) || (s >= nblks))) {
         return xaAirRaRpoHeadsLoopU(nstk, blks, nblks, vis, onstk, heads);
       } else if ((!((al_vec_ref(onstk, (s >> 5n)) & al_wrap((1n << ((s & 31n) & 63n)))) === 0n))) {
-        const child = xaAirRaRpoPathChild(nstk, s);
-        const cur = (heads.get(s) ?? null);
-        return xaAirRaRpoHeadsLoopU(nstk, blks, nblks, vis, onstk, mapPut(heads, s, ((child === null) ? cur : cons(child, cur))));
+        const d = xaAirRaRpoHdDepth(nstk, s);
+        const nh = xaAirRaRpoMarkPath(nstk, s, d, heads);
+        return xaAirRaRpoHeadsLoopU(nstk, blks, nblks, vis, onstk, nh);
       } else if ((!((al_vec_ref(vis, (s >> 5n)) & al_wrap((1n << ((s & 31n) & 63n)))) === 0n))) {
         return xaAirRaRpoHeadsLoopU(nstk, blks, nblks, vis, onstk, heads);
       } else {
@@ -3143,15 +3163,26 @@ export function xaAirRaXcMark(blocks: unknown, i: unknown, n: unknown, mk: unkno
 }
 
 /**
- * `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on x86-64 targets that pin `r12`, or
- * `air-fn` itself when there are none, they hold more than two calls, or it has a handler, catch or arena region.
+ * True for the targets whose cold-block calls become cold safepoints: x86-64 when `r12` is pinned (the no-heap-regs twin
+ * descriptors unpin it) and AArch64, whose no-heap-regs exclusion is per call (xa-be-a64-mir-cold-call).
+ */
+export function xaAirRaTgtColdCallsP(target: unknown): unknown {
+  const nm = xaAirRaTgtName(target);
+  return al_or(
+    (al_equal(nm, "x86-64") ? xaAirRaTgtIsPinnedP(target, "r12") : null),
+    () => al_equal(nm, "aarch64")
+  );
+}
+
+/**
+ * `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
+ * (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than two calls, or it has a
+ * handler, catch or arena region.
  */
 export function xaAirRaXcMarkExitCalls(airFn: unknown, target: unknown): unknown {
   const blocks = xaAirFnBlocks(airFn);
   const n = (vecp(blocks) ? al_len(blocks) : 0n);
-  if (((n < 2n) ||
-    (!(al_equal(xaAirRaTgtName(target), "x86-64"))) ||
-    (!(al_truthy(xaAirRaTgtIsPinnedP(target, "r12")))))) {
+  if (((n < 2n) || (!al_truthy(xaAirRaTgtColdCallsP(target))))) {
     return airFn;
   } else {
     const bi = xaAirRaXcBlocks(blocks, 0n, n, xaAirRaBridgeBlkMapLoop(blocks, 0n, n, new Map()), null, null, null);
@@ -4189,5 +4220,54 @@ export function xaAirRaLoopStatsForms(forms: unknown, tx: unknown, ta: unknown, 
 export function xaAirRaLoopStats(forms: unknown): unknown {
   const fs = ((pairp(forms) && pairp(head(forms)) && al_equal(xaAirIdentStr(head(head(forms))), "air-module")) ? tail(head(forms)) : (pairp(forms) ? forms : null));
   return xaAirRaLoopStatsForms(fs, xaAirRaTargetX64(), xaAirRaTargetA64(), null);
+}
+
+/** Updates `(child . depth)` in alist `al` to keep the maximum enclosing loop depth for `child`. */
+// local
+function xaAirRaRpoAlistMax(al: unknown, child: unknown, depth: unknown, acc: unknown): unknown {
+  if ((al === null)) {
+    return cons(cons(child, depth), acc);
+  } else if ((head(head(al)) === child)) {
+    const nd = ((depth > tail(head(al))) ? depth : tail(head(al)));
+    return xaRevPrepend(acc, cons(cons(child, nd), tail(al)));
+  } else {
+    return xaAirRaRpoAlistMax(tail(al), child, depth, cons(head(al), acc));
+  }
+}
+
+/** Marks every `(parent -> child)` DFS-path edge from backedge source down to loop header `hd` with `hd`'s depth. */
+// local
+function xaAirRaRpoMarkPath(frames: unknown, hd: unknown, depth: unknown, heads: unknown): unknown {
+  if (((frames === null) || (depth <= 0n) || (head(head(frames)) === hd) || (tail(frames) === null))) {
+    return heads;
+  } else {
+    const child = head(head(frames));
+    const parent = head(head(tail(frames)));
+    const cur = (heads.get(parent) ?? null);
+    return xaAirRaRpoMarkPath(tail(frames), hd, depth, mapPut(heads, parent, xaAirRaRpoAlistMax(cur, child, depth, null)));
+  }
+}
+
+/** Inserts successor `s` (of loop depth `ds`) into `acc` sorted stably by ascending loop depth. */
+// local
+function xaAirRaRpoInsDepth(s: unknown, ds: unknown, al: unknown, xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(cons(s, acc));
+  } else if ((ds < xaAirRaRpoEdgeDepth(head(xs), al))) {
+    return xaRevPrepend(acc, cons(s, xs));
+  } else {
+    return xaAirRaRpoInsDepth(s, ds, al, tail(xs), cons(head(xs), acc));
+  }
+}
+
+/** Sorts hot successors stably by ascending innermost loop depth (outer/exit first in DFS -> inner body first in RPO). */
+// local
+function xaAirRaRpoSortHot(ss: unknown, al: unknown, acc: unknown): unknown {
+  if ((ss === null)) {
+    return acc;
+  } else {
+    const s = head(ss);
+    return xaAirRaRpoSortHot(tail(ss), al, xaAirRaRpoInsDepth(s, xaAirRaRpoEdgeDepth(s, al), al, acc, null));
+  }
 }
 

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 3 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 11 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xae_b_bytes_xxh/3, xae_word_reg_builtins/1, xae_dispatch_word/3, al_toplevel/0]).
+-export([xae_b_bytes_xxh/3, xae_b_crc32_ieee_str/2, xae_b_crc32_ieee_u8_vec/2, xae_b_adler32_update/2, xae_b_adler32_combine/2, xae_b_u8_vec_copy/2, xae_b_u8_vec_fill/2, xae_word_reg_builtins/1, xae_dispatch_word/3, al_toplevel/0]).
 
 %% XXH32, exact XXH64 or XXH64 low word (`mode` h32, h64 or low) of bytes start..end-1 of a string. The native
 %% builtin checks the string, then the three exact integers, then 0 <= start <= end <= (len s), so it raises the
@@ -17,6 +17,89 @@ xae_b_bytes_xxh(Args, Name, Mode) ->
             true -> bytes_xxh64(S, A, B, K);
             false -> bytes_xxh64_low(S, A, B, K)
         end
+    end.
+
+%% Seeded IEEE 802.3 CRC-32 over a string slice, delegating all checks to the native builtin.
+xae_b_crc32_ieee_str(Args, Genv) ->
+    xae_arity4(Args, "crc32-ieee-str"),
+    crc32_ieee_str(al_car(Args), al_car(al_cdr(Args)), al_nth(2, Args), al_nth(3, Args)).
+
+%% Seeded IEEE 802.3 CRC-32 over a u8-vec slice, delegating all checks to the native builtin.
+xae_b_crc32_ieee_u8_vec(Args, Genv) ->
+    xae_arity4(Args, "crc32-ieee-u8-vec"),
+    crc32_ieee_u8_vec(al_car(Args), al_car(al_cdr(Args)), al_nth(2, Args), al_nth(3, Args)).
+
+%% RFC 1950 Adler-32 update over a string or u8-vec slice, delegating all checks to the native builtin.
+xae_b_adler32_update(Args, Genv) ->
+    xae_arity4(Args, "adler32-update"),
+    adler32_update(al_car(Args), al_car(al_cdr(Args)), al_nth(2, Args), al_nth(3, Args)).
+
+%% RFC 1950 Adler-32 combine over two canonical checksums and non-negative suffix length.
+xae_b_adler32_combine(Args, Genv) ->
+    xae_arity3(Args, "adler32-combine"),
+    adler32_combine(al_car(Args), al_car(al_cdr(Args)), al_nth(2, Args)).
+
+%% Little-endian unsigned word read on a u8-vec (width 2, 4, or 7) with compiled check order.
+% local
+% -spec xae_u8_word_at(any(), any(), integer(), any()) -> any().
+xae_u8_word_at(Args, Name, Width, Op) ->
+    xae_arity2(Args, Name),
+    V = xae_expect_u8vec(al_car(Args), Name),
+    Off = xae_expect_cidx(al_car(al_cdr(Args)), Name),
+    N = al_len(V),
+    case ((Off < 0) orelse (Off > N) orelse (Width > (N - Off))) of
+        true -> xae_raise("Index out of bounds");
+        false -> Op(V, Off)
+    end.
+
+%% Little-endian word write on a u8-vec (width 2, 4, or 7), validating bounds and fixnum val before calling native.
+% local
+% -spec xae_u8_set_word(any(), any(), integer(), any()) -> any().
+xae_u8_set_word(Args, Name, Width, Op) ->
+    xae_arity3(Args, Name),
+    V = xae_expect_u8vec(al_car(Args), Name),
+    Off = xae_expect_cidx(al_car(al_cdr(Args)), Name),
+    N = al_len(V),
+    case ((Off < 0) orelse (Off > N) orelse (Width > (N - Off))) of
+        true -> xae_raise("Index out of bounds");
+        false ->
+            Val = xae_expect_idx(al_nth(2, Args), Name),
+            Op(V, Off, Val)
+    end.
+
+%% Overlap-safe memmove copy between u8-vecs with compiled check order and persistent evaluator semantics.
+xae_b_u8_vec_copy(Args, Genv) ->
+    xae_arity_exact(Args, 5, "u8-vec-copy"),
+    D = xae_expect_u8vec(al_car(Args), "u8-vec-copy"),
+    S = xae_expect_u8vec(al_nth(2, Args), "u8-vec-copy"),
+    Doff = xae_expect_cidx(al_nth(1, Args), "u8-vec-copy"),
+    Soff = xae_expect_cidx(al_nth(3, Args), "u8-vec-copy"),
+    Cnt = xae_expect_cidx(al_nth(4, Args), "u8-vec-copy"),
+    Dl = al_len(D),
+    Sl = al_len(S),
+    case ((Doff < 0) orelse
+        (Soff < 0) orelse
+        (Cnt < 0) orelse
+        (Doff > Dl) orelse
+        (Soff > Sl) orelse
+        (Cnt > (Dl - Doff)) orelse
+        (Cnt > (Sl - Soff))) of
+        true -> xae_raise("Index out of bounds");
+        false -> u8_vec_copy(D, Doff, S, Soff, Cnt)
+    end.
+
+%% Bulk byte fill on a u8-vec validating receiver, bounds, and fixnum byte before calling native.
+xae_b_u8_vec_fill(Args, Genv) ->
+    xae_arity4(Args, "u8-vec-fill"),
+    D = xae_expect_u8vec(al_car(Args), "u8-vec-fill"),
+    Off = xae_expect_cidx(al_nth(1, Args), "u8-vec-fill"),
+    Cnt = xae_expect_cidx(al_nth(2, Args), "u8-vec-fill"),
+    Dl = al_len(D),
+    case ((Off < 0) orelse (Cnt < 0) orelse (Off > Dl) orelse (Cnt > (Dl - Off))) of
+        true -> xae_raise("Index out of bounds");
+        false ->
+            B = xae_expect_idx(al_nth(3, Args), "u8-vec-fill"),
+            u8_vec_fill(D, Off, Cnt, B)
     end.
 
 %% Registers the word builtins in the global binding map built by xae-make-env-ex.
@@ -50,7 +133,19 @@ xae_word_reg_builtins(M) ->
             'bits->f64',
             'i64-popcnt',
             'i64-ctz',
-            'i64-clz'
+            'i64-clz',
+            'crc32-ieee-str',
+            'crc32-ieee-u8-vec',
+            'adler32-update',
+            'adler32-combine',
+            'u8-vec-u16-at',
+            'u8-vec-u32-at',
+            'u8-vec-u56-at',
+            'u8-vec-set-u16',
+            'u8-vec-set-u32',
+            'u8-vec-set-u56',
+            'u8-vec-copy',
+            'u8-vec-fill'
         ]
     ).
 
@@ -83,6 +178,18 @@ xae_dispatch_word(Bname, ArgVals, Genv) ->
         'i64-popcnt' -> xae_b_i64_popcnt(ArgVals, Genv);
         'i64-ctz' -> xae_b_i64_ctz(ArgVals, Genv);
         'i64-clz' -> xae_b_i64_clz(ArgVals, Genv);
+        'crc32-ieee-str' -> xae_b_crc32_ieee_str(ArgVals, Genv);
+        'crc32-ieee-u8-vec' -> xae_b_crc32_ieee_u8_vec(ArgVals, Genv);
+        'adler32-update' -> xae_b_adler32_update(ArgVals, Genv);
+        'adler32-combine' -> xae_b_adler32_combine(ArgVals, Genv);
+        'u8-vec-u16-at' -> xae_u8_word_at(ArgVals, "u8-vec-u16-at", 2, 'u8-vec-u16-at');
+        'u8-vec-u32-at' -> xae_u8_word_at(ArgVals, "u8-vec-u32-at", 4, 'u8-vec-u32-at');
+        'u8-vec-u56-at' -> xae_u8_word_at(ArgVals, "u8-vec-u56-at", 7, 'u8-vec-u56-at');
+        'u8-vec-set-u16' -> xae_u8_set_word(ArgVals, "u8-vec-set-u16", 2, 'u8-vec-set-u16');
+        'u8-vec-set-u32' -> xae_u8_set_word(ArgVals, "u8-vec-set-u32", 4, 'u8-vec-set-u32');
+        'u8-vec-set-u56' -> xae_u8_set_word(ArgVals, "u8-vec-set-u56", 7, 'u8-vec-set-u56');
+        'u8-vec-copy' -> xae_b_u8_vec_copy(ArgVals, Genv);
+        'u8-vec-fill' -> xae_b_u8_vec_fill(ArgVals, Genv);
         _ -> xae_raise(("Unknown builtin: " ++ al_str(Bname)))
     end.
 
@@ -112,6 +219,12 @@ al_toplevel() ->
     xae_def_b('xae-b-i64-clz', "i64-clz", 'i64-clz', any).
 
 %% Alien semantics helpers
+
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of

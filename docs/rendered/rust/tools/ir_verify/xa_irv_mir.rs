@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 139 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 157 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -18,6 +18,101 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// `(arch version)` of a MIR dump root: the `-v1` roots `xa-air-mir-dump` / `xa-air-a64-mir-dump` and their versioned
+/// `-v2` successors (whose entries carry a mandatory 7th evidence element), nil for any other head.
+pub fn xav_mir_dump_root_info(root: Val) -> Val {
+    let id = xav_air_id(root);
+    if (id == "xa-air-mir-dump") {
+        vec!["x64", 1]
+    } else if (id == "xa-air-mir-dump-v2") {
+        vec!["x64", 2]
+    } else if (id == "xa-air-a64-mir-dump") {
+        vec!["a64", 1]
+    } else if (id == "xa-air-a64-mir-dump-v2") {
+        vec!["a64", 2]
+    } else {
+        None
+    }
+}
+
+/// True for a function entry's evidence element `(ev 1 SECTION ...)` (Section 5.5 of the W13 design).
+pub fn xav_mir_ev_elem_p(x: Val) -> bool {
+    (pairp(x) && ((xav_list_len(x) >= 2) && ((xav_air_id(head(x)) == "ev") && (nth(1, x) == 1))))
+}
+
+/// MIR function entry without its evidence element: a 7-element entry ending in `(ev ...)` keeps its first six
+/// elements (models that do not read the evidence see a `-v1` entry); any other entry is returned unchanged.
+pub fn xav_mir_dump_strip_ev(fe: Val) -> Val {
+    if (pairp(fe) && (xav_list_len(fe) == 7) && al_truthy(&(xav_mir_ev_elem_p(nth(6, fe))))) {
+        vec![nth(0, fe), nth(1, fe), nth(2, fe), nth(3, fe), nth(4, fe), nth(5, fe)]
+    } else {
+        fe
+    }
+}
+
+/// Every entry of a MIR function list with its evidence element stripped (xav-mir-dump-strip-ev); a dotted or empty
+/// list is returned as is so the callers' shape checks still see it.
+pub fn xav_mir_dump_strip_ev_fns(fents: Val) -> Val {
+    if (pairp(fents) && (xav_list_len(fents) >= 0)) {
+        xav_mir_dump_strip_ev_loop(fents, None)
+    } else {
+        fents
+    }
+}
+
+/// Tail loop of xav-mir-dump-strip-ev-fns over a proper entry list.
+// local
+fn xav_mir_dump_strip_ev_loop(fents: Val, acc: Val) -> Val {
+    if pairp(fents) {
+        xav_mir_dump_strip_ev_loop(tail(fents), cons(xav_mir_dump_strip_ev(head(fents)), acc))
+    } else {
+        reverse(acc)
+    }
+}
+
+/// First diagnostic for an entry of a `-v2` dump (`version` 2) that lacks the evidence element, or nil; `-v1` dumps
+/// carry none and always pass.
+pub fn xav_mir_dump_ev_err(version: Val, fents: Val) -> Option<String> {
+    if (!(version == 2)) {
+        None
+    } else if (!pairp(fents)) {
+        None
+    } else if (!(pairp(head(fents)) &&
+        (xav_list_len(head(fents)) == 7) &&
+        al_truthy(&(xav_mir_ev_elem_p(nth(6, head(fents))))))) {
+        concat("-v2 MIR dump entry lacks its (ev 1 ...) evidence element: ", (if (pairp(head(fents)) && stringp(head(head(fents)))) { head(head(fents)) } else { "?" }))
+    } else {
+        xav_mir_dump_ev_err(version, tail(fents))
+    }
+}
+
+/// `(arch version)` (xav-mir-dump-root-info) of dump form `form` when its root is a `-v1` or `-v2` root of `arch`
+/// ("x64" or "a64"), else nil.
+pub fn xav_mir_dump_root_of(form: Val, arch: String) -> Val {
+    let ri = (if pairp(form) { xav_mir_dump_root_info(head(form)) } else { None });
+    if (pairp(ri) && (head(ri) == arch)) {
+        ri
+    } else {
+        None
+    }
+}
+
+/// Constrain the root to five elements, except for the x86-64 v2 linked-image extension. Readers must bind it or reject.
+pub fn xav_mir_dump_len_ok_p(ri: Val, form: Val) -> bool {
+    let n = xav_list_len(form);
+    ((n == 5) || (pairp(ri) && ((head(ri) == "x64") && ((nth(1, ri) == 2) && (n == 6)))))
+}
+
+/// `-v2` evidence diagnostic (xav-mir-dump-ev-err) of a dump form whose root names `arch`, or nil.
+pub fn xav_mir_dump_form_ev_err(form: Val, arch: String) -> Option<String> {
+    let ri = xav_mir_dump_root_of(form, arch);
+    if pairp(ri) {
+        xav_mir_dump_ev_err(nth(1, ri), nth(4, form))
+    } else {
+        None
+    }
+}
 
 /// True when label `lbl` lies in a namespace the runtime, its M4b trampolines or the assembler define labels in (besides
 /// `rt_*`, which xav-check-inst-bounds refuses): `_start` and every `_`-prefixed name, `xa_*`, `m4b_*`, `acr_*`, the
@@ -137,7 +232,11 @@ fn xav_amir_rrip_raw_lbl_p(lbl: Val, code_lbls: XaiStrSet) -> bool {
             if (lbl == "rt_has_avx2_fma") {
                 true
             } else {
-                (if (lbl == "rt_has_fsgsbase") { true } else { xav_str_starts_with_p(lbl, "xpc_") })
+                if (lbl == "rt_has_f16c") {
+                    true
+                } else {
+                    (if (lbl == "rt_has_fsgsbase") { true } else { xav_str_starts_with_p(lbl, "xpc_") })
+                }
             }
         } else {
             None
@@ -755,12 +854,72 @@ fn xav_amir_rt_data_lbl_p(lbl: Val) -> bool {
     }
 }
 
+/// True when x86-64 MIR opcode `op` is a D4a privileged ISA instruction (`in`/`out` 227..232, `rdmsr`/`wrmsr` 233..234, `hlt` 237).
+// local
+fn xav_amir_d4a_priv_op_p(op: i64) -> bool {
+    (((op >= 227) && (op <= 234)) || (op == 237))
+}
+
+/// Scan one MIR instruction list `insts` for D4a privileged ISA opcodes in an unprivileged AIR-bound dump.
+// local
+fn xav_amir_unpriv_d4a_insts(insts: Val, fn_name: String, idx: i64) -> Option<String> {
+    if insts.is_none() {
+        None
+    } else {
+        let ins = head(insts);
+        if (pairp(ins) &&
+            al_truthy(&(fixnump(head(ins)))) &&
+            al_truthy(&(xav_amir_d4a_priv_op_p(head(ins))))) {
+            concat(fn_name, "@", idx.to_string(), ": forbidden privileged ISA op in unprivileged AIR-bound MIR: ", head(ins).to_string())
+        } else {
+            xav_amir_unpriv_d4a_insts(tail(insts), fn_name, al_wrap((idx + 1)))
+        }
+    }
+}
+
+/// Reject any D4a privileged ISA opcode (`227..234`, `237`) across all MIR entries of an unprivileged AIR-bound dump.
+pub fn xav_amir_check_unpriv_d4a_fns(mir_fns: Val) -> Option<String> {
+    if mir_fns.is_none() {
+        None
+    } else {
+        let fe = head(mir_fns);
+        let e = if (pairp(fe) && (xav_list_len(fe) >= 5) && pairp(nth(4, fe))) {
+            xav_amir_unpriv_d4a_insts(nth(4, fe), (nth(0, fe)).to_string(), 0)
+        } else {
+            None
+        };
+        if (!e.is_none()) {
+            e
+        } else {
+            xav_amir_check_unpriv_d4a_fns(tail(mir_fns))
+        }
+    }
+}
+
+/// Validate D4a privileged & entropy x86-64 MIR opcodes `227..237` (rejecting privileged ops under `--strict-unpriv`).
+// local
+fn xav_amir_check_d4a_isa(ins: Val, fn_name: String, idx: i64, strict_p: bool, op: i64, alen: i64) -> Option<String> {
+    if ((op == 235) || (op == 236)) {
+        if ((alen == 2) && al_truthy(&(xav_reg_ok_p(xav_i1(ins))))) {
+            None
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid rdrand/rdseed operand in op ", op.to_string())
+        }
+    } else if al_truthy(&(strict_p)) {
+        concat(fn_name, "@", idx.to_string(), ": forbidden privileged ISA op under --strict-unpriv: ", op.to_string())
+    } else if (!(alen == 1)) {
+        concat(fn_name, "@", idx.to_string(), ": unexpected operands on 0-arg op ", op.to_string())
+    } else {
+        None
+    }
+}
+
 /// Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 /// Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
 /// minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
-/// SSE SIB movsd/movss 196/197; rejects Win64
+/// SSE SIB movsd/movss 196/197, SIB vector moves 210/211; rejects Win64
 /// probe 182); label ops route to `xav-amir-check-inst-labels`.
-pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_lbls: HashMap<String, V>, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool) -> Val {
+pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_lbls: HashMap<String, V>, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool, allow_fpx: bool) -> Val {
     if (!pairp(ins)) {
         concat(fn_name, "@", idx.to_string(), ": MIR instruction is not a list")
     } else {
@@ -768,12 +927,12 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
         let alen = xav_list_len(ins);
         if ((!numberp(op)) ||
             (op < 0) ||
-            (op > 209) ||
+            (op > 242) ||
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||
             (op == 182)) {
-            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..209: ", op.to_string())
+            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..242: ", op.to_string())
         } else {
             match op {
                 0 | 5 | 6 | 7 | 8 | 9 | 15 | 16 | 17 | 47 | 180 => {
@@ -788,7 +947,7 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                         concat(fn_name, "@", idx.to_string(), ": forbidden wrgsbase: the GS base is the thread-context pointer")
                     }
                 }
-                164 | 165 | 166 | 167 | 168 | 169 | 170 | 173 => {
+                164 | 165 | 166 | 167 | 168 | 169 | 170 | 173 | 214 => {
                     if ((alen == 3) &&
                         al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
                         al_truthy(&(xav_reg_ok_p(xav_i2(ins))))) {
@@ -807,7 +966,20 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                         concat(fn_name, "@", idx.to_string(), ": invalid vpmovsxdq-ym operand in op 171")
                     }
                 }
-                172 | 174 | 175 | 176 => {
+                215 | 216 | 225 | 226 => {
+                    al_or(
+                        xav_check_fpx_inst(ins, fn_name, idx, op, alen),
+                        || if al_truthy(&(allow_fpx)) {
+                            None
+                        } else {
+                            concat(fn_name, "@", idx.to_string(), ": numeric SIMD opcode requires byte-grounded CPU feature evidence")
+                        }
+                    )
+                }
+                217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 => {
+                    xav_check_fpx_inst(ins, fn_name, idx, op, alen)
+                }
+                172 | 174 | 175 | 176 | 212 | 213 => {
                     if ((alen == 4) &&
                         al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
                         al_truthy(&(xav_reg_ok_p(xav_i2(ins)))) &&
@@ -841,6 +1013,25 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                         (nth(5, ins) <= 3))) {
                         concat(fn_name, "@", idx.to_string(), ": invalid SSE SIB load operand in op ", op.to_string())
                     } else if (xav_i3(ins) == 4) {
+                        concat(fn_name, "@", idx.to_string(), ": forbidden rsp (reg 4) as SIB index in op ", op.to_string())
+                    } else {
+                        None
+                    }
+                }
+                210 | 211 => {
+                    if (!((alen == 7) &&
+                        al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
+                        al_truthy(&(xav_reg_ok_p(xav_i2(ins)))) &&
+                        al_truthy(&(xav_reg_ok_p(xav_i3(ins)))) &&
+                        al_truthy(&(xav_i32_ok_p(xav_i4(ins)))) &&
+                        al_truthy(&(fixnump(xav_i5(ins)))) &&
+                        (xav_i5(ins) >= 0) &&
+                        (xav_i5(ins) <= 3) &&
+                        al_truthy(&(fixnump(nth(6, ins)))) &&
+                        (nth(6, ins) >= 0) &&
+                        (nth(6, ins) <= 3))) {
+                        concat(fn_name, "@", idx.to_string(), ": invalid SIB vector move operand in op ", op.to_string())
+                    } else if ((if (op == 211) { xav_i2(ins) } else { xav_i3(ins) }) == 4) {
                         concat(fn_name, "@", idx.to_string(), ": forbidden rsp (reg 4) as SIB index in op ", op.to_string())
                     } else {
                         None
@@ -951,7 +1142,7 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                         concat(fn_name, "@", idx.to_string(), ": invalid movdqu-mx operand in op 151")
                     }
                 }
-                152 | 153 | 154 | 156 | 158 | 159 | 160 | 179 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 => {
+                152 | 153 | 154 | 156 | 158 | 159 | 160 | 179 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 | 240 | 241 | 242 => {
                     if ((alen == 3) &&
                         al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
                         al_truthy(&(xav_reg_ok_p(xav_i2(ins))))) {
@@ -960,7 +1151,7 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                         concat(fn_name, "@", idx.to_string(), ": invalid SSE/SHA-NI reg-reg operand in op ", op.to_string())
                     }
                 }
-                155 | 157 => {
+                155 | 157 | 239 => {
                     if ((alen == 4) &&
                         al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) &&
                         al_truthy(&(xav_reg_ok_p(xav_i2(ins)))) &&
@@ -997,6 +1188,9 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                     } else {
                         xav_check_inst_bounds(ins, fn_name, idx, local_lbls, fn_entries)
                     }
+                }
+                227 | 228 | 229 | 230 | 231 | 232 | 233 | 234 | 235 | 236 | 237 => {
+                    xav_amir_check_d4a_isa(ins, fn_name, idx, strict_p, op, alen)
                 }
                 183 => {
                     if ((alen == 3) &&
@@ -1049,11 +1243,11 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                         concat(fn_name, "@", idx.to_string(), ": invalid tzcnt-rr operands")
                     }
                 }
-                207 => {
+                207 | 238 => {
                     if ((alen == 2) && al_truthy(&(xav_reg_ok_p(xav_i1(ins))))) {
                         None
                     } else {
-                        concat(fn_name, "@", idx.to_string(), ": invalid bswap64 operand")
+                        concat(fn_name, "@", idx.to_string(), ": invalid unary reg operand in op ", op.to_string())
                     }
                 }
                 _ => {
@@ -1217,15 +1411,15 @@ fn xav_amir_check_inst_labels<V>(ins: Vec<Val>, fn_name: String, idx: i64, local
 }
 
 /// Validate register indices, immediates, and jump/call targets for every lowered x86-64 MIR instruction in a function.
-pub fn xav_amir_check_bounds_loop<V>(insts: Vec<Val>, idx: i64, fn_name: String, local_lbls: HashMap<String, V>, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool) -> Val {
+pub fn xav_amir_check_bounds_loop<V>(insts: Vec<Val>, idx: i64, fn_name: String, local_lbls: HashMap<String, V>, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool, allow_fpx: bool) -> Val {
     if insts.is_none() {
         None
     } else {
-        let e = xav_amir_check_inst_bounds(head(insts), fn_name, idx, local_lbls, fn_entries, code_lbls, strict_p);
+        let e = xav_amir_check_inst_bounds(head(insts), fn_name, idx, local_lbls, fn_entries, code_lbls, strict_p, allow_fpx);
         if (!e.is_none()) {
             e
         } else {
-            xav_amir_check_bounds_loop(tail(insts), al_wrap((idx + 1)), fn_name, local_lbls, fn_entries, code_lbls, strict_p)
+            xav_amir_check_bounds_loop(tail(insts), al_wrap((idx + 1)), fn_name, local_lbls, fn_entries, code_lbls, strict_p, allow_fpx)
         }
     }
 }
@@ -1329,7 +1523,8 @@ pub fn xav_amir_mem_info(ins: Val) -> Val {
 ///                     keys 16..31 hold the catch-record provenance of GPR key-16, see xav-fpm-tc-kind; keys 32..34
 ///                     the catch-chain facts, xav-fpm-drop-catch-facts; key 35 the catch stack, xav-amir-cstack-step;
 ///                     keys 36 and 37 the local-code-label and exact-label-address GPR masks, xav-amir-llbl-step;
-///                     keys 38 and 39 no-heap-regs metadata/state; never holds ubnds or slot-13 `cd`/R2-03 fields)
+///                     keys 38 and 39 no-heap-regs metadata/state, key 40 the function's allocated but unwritten stack
+///                     bytes, xav-fpm-us; never holds ubnds or slot-13 `cd`/R2-03 fields)
 ///  11: ubnds         (HAMT map of GPR 0..15 -> exclusive unsigned upper bound u > 0)
 ///  12: um            (16-bit bitmask of GPRs present in ubnds)
 ///  13: cd            (57-bit packed call-clobber & R2-03 word, kept out of fp-map so P3's empty-fpm fast paths survive:
@@ -1656,6 +1851,14 @@ pub fn xav_amir_nhr_reg_dirty_p(fpm: XaiFpMap, r: i64) -> bool {
     ((fpm.len() > 0) && (!((al_map_get_or(fpm, 39, 0) & (if (r == 12) { 4 } else { 8 })) == 0)))
 }
 
+/// True when `r` (`12` or `13`) may still hold bits of the caller's heap register on some path: set by its save and by
+/// a reload from its save slot, kept by a partial 8-bit `setcc` write (bits 8..63 stay the caller's), cleared by a full
+/// 64-bit write (`(141 r)` zext included) and unioned at joins (xav-fpm-merge ORs key 39), so a branch that skips the
+/// write still blocks the read after the join.
+pub fn xav_amir_nhr_reg_partial_p(fpm: XaiFpMap, r: i64) -> bool {
+    ((fpm.len() > 0) && (!((al_map_get_or(fpm, 39, 0) & (if (r == 12) { 16 } else { 32 })) == 0)))
+}
+
 /// True when `fpm` declares an `r12` or `r13` no-heap-regs save slot (`fpm` key 38) that has not yet been saved.
 pub fn xav_amir_nhr_unsaved_decl_p(fpm: XaiFpMap) -> bool {
     (
@@ -1903,39 +2106,62 @@ pub fn xav_amir_jtbl_meta_local_p(jtbls: Val, tlbl: Val, l2b: Val) -> bool {
     }
 }
 
-/// Skip leading `(0 lbl)` label directives and decode a framed `0x5A5A5A__` NHR header ONLY at the canonical prologue
-/// position `push rbp; mov rbp, rsp; push-i imm` (never mid-stream). Back-edges to leading entry labels with a live
-/// frame are rejected by `xav-amir-st-merge` and `xav-amir-step-push-pop`. Returns `0` when absent or non-canonical.
+/// Exact 2-element instruction predicate `(op a1)` for frame prologue matching.
+// local
+fn xav_amir_ins2_p(ins: Val, op: i64, a1: Val) -> bool {
+    (
+        pairp(ins) &&
+        ((head(ins) == op) && (pairp(tail(ins)) && ((nth(1, ins) == a1) && tail(tail(ins)).is_none())))
+    )
+}
+
+/// Exact 3-element instruction predicate `(op a1 a2)` for frame prologue matching.
+// local
+fn xav_amir_ins3_p(ins: Val, op: i64, a1: Val, a2: Val) -> bool {
+    (
+        pairp(ins) &&
+        (
+            (head(ins) == op) &&
+            (
+                pairp(tail(ins)) &&
+                (
+                    pairp(tail(tail(ins))) &&
+                    ((nth(1, ins) == a1) && ((nth(2, ins) == a2) && tail(tail(tail(ins))).is_none()))
+                )
+            )
+        )
+    )
+}
+
+/// Payload bits (OR of every `(q12<<4)|q13`) of the valid framed `0x5A5A5A__` NHR headers that the frame prologues
+/// `push rbp; mov rbp, rsp; push-i imm` of `insts` push, wherever they sit: at entry, behind the entry stack and fuel
+/// guards, after a shrink-wrapped prefix of argument checks and early exits (xa-be-x64-shrink-wrap-ex) or on a cold-call
+/// bridge (xa-be-x64-cold-call-wrap); 0 when there is none. Each header still binds only its own frame on its own paths:
+/// fpm key 38 is set only by a header pushed in prologue position (xav-amir-step-pushi-pro), and the path-sensitive
+/// step checks refuse every heap-register use outside such a frame.
 // local
 fn xav_amir_nhr_pro_hdr(insts: Vec<Val>) -> i64 {
-    if (!pairp(insts)) {
-        0
-    } else if (pairp(head(insts)) && (head(head(insts)) == 0)) {
-        xav_amir_nhr_pro_hdr(tail(insts))
-    } else if (pairp(tail(insts)) && pairp(tail(tail(insts)))) {
-        let i0 = head(insts);
-        let i1 = head(tail(insts));
-        let i2 = head(tail(tail(insts)));
-        if (pairp(i0) &&
-            (head(i0) == 18) &&
-            pairp(tail(i0)) &&
-            (nth(1, i0) == 5) &&
-            pairp(i1) &&
-            (head(i1) == 1) &&
-            pairp(tail(i1)) &&
-            pairp(tail(tail(i1))) &&
-            (nth(1, i1) == 5) &&
-            (nth(2, i1) == 4) &&
-            pairp(i2) &&
-            (head(i2) == 20) &&
-            pairp(tail(i2)) &&
-            numberp(nth(1, i2))) {
-            xav_amir_nhr_hdr_meta(nth(1, i2))
-        } else {
-            0
-        }
+    xav_amir_nhr_pro_hdr_loop(insts, 0)
+}
+
+/// Loop of xav-amir-nhr-pro-hdr over every 3-instruction window of `insts`, OR-ing header payloads into `acc`.
+// local
+fn xav_amir_nhr_pro_hdr_loop(insts: Vec<Val>, acc: i64) -> i64 {
+    if (!(pairp(insts) && pairp(tail(insts)) && pairp(tail(tail(insts))))) {
+        acc
     } else {
-        0
+        let i2 = head(tail(tail(insts)));
+        xav_amir_nhr_pro_hdr_loop(tail(insts), if (al_truthy(&(xav_amir_ins2_p(head(insts), 18, 5))) &&
+                al_truthy(&(xav_amir_ins3_p(head(tail(insts)), 1, 5, 4))) &&
+                pairp(i2) &&
+                (head(i2) == 20) &&
+                pairp(tail(i2)) &&
+                al_truthy(&(fixnump(nth(1, i2)))) &&
+                tail(tail(i2)).is_none()) {
+            (acc | xav_amir_nhr_hdr_meta(nth(1, i2)))
+        } else {
+            acc
+        })
     }
 }
 
@@ -1958,8 +2184,8 @@ fn xav_amir_nhr_compact_mask(insts: Vec<Val>, p12: i64, p13: i64) -> i64 {
     }
 }
 
-/// Determine which heap registers (`r12`=4096, `r13`=8192) a function is eligible to borrow for `mir-nhr`:
-/// canonical prologue `0x5A5A5A__` header bits `q12`/`q13`, or ordered unframed compact `push`/`pop` pairs.
+/// Determine which heap registers (`r12`=4096, `r13`=8192) a function is eligible to borrow for `mir-nhr`: the
+/// framed `0x5A5A5A__` header bits `q12`/`q13` (xav-amir-nhr-pro-hdr), or ordered unframed compact `push`/`pop` pairs.
 // local
 fn xav_amir_nhr_allowed_mask(insts: Vec<Val>) -> i64 {
     let hm = xav_amir_nhr_pro_hdr(insts);
@@ -1975,7 +2201,7 @@ fn xav_amir_nhr_allowed_mask(insts: Vec<Val>) -> i64 {
 /// and `trap-kind` is `0` (trap-free), `1` (pure IPRA-noreturn fatal traps only), or `2` (framed-NHR fatal traps).
 /// Rejects out-of-range/reserved opcodes, syscall/`rep`/indirect-call/FSGSBASE ops, cross-block `op 60` jump tables
 /// (`icache` `imap` uses 0-based `insts` indexing and `xav-amir-jtbl-find-mov` aborts on `op 9` or any dst write),
-/// and `tk=2` header-dependent traps in functions lacking a canonical framed `0x5A5A5A__` header (`has-framed-hdr`).
+/// and `tk=2` header-dependent traps in functions lacking a framed `0x5A5A5A__` header (`has-framed-hdr`).
 // local
 fn xav_amir_nhr_scan_insts(insts: Vec<Val>, idx: i64, blk_start: i64, imap: Val, l2b: XaiStrSet, strict_noalloc: XaiStrSet, allow_r1213: i64, has_framed_hdr: bool, jtbls: Val, deps: Val, tk: i64) -> Val {
     if (deps.is_none() || insts.is_none()) {
@@ -1993,7 +2219,7 @@ fn xav_amir_nhr_scan_insts(insts: Vec<Val>, idx: i64, blk_start: i64, imap: Val,
         };
         if ((!numberp(op)) ||
             (op < 0) ||
-            (op > 207) ||
+            (op > 242) ||
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||
@@ -2618,7 +2844,8 @@ pub fn xav_amir_st_eq_p(s1: XaiAmirSt, s2: XaiAmirSt) -> bool {
 }
 
 /// Merge AIR MIR states at CFG join: rsp, framed(1), has-pushi(2), rbp-saved(4), saved-cs(56), nslots and the catch
-/// records this function installed (fpm key 35) MUST match!
+/// records this function installed (fpm key 35) MUST match! The dirty bits (448) and the freed-header flag (32768, set
+/// by `mov rsp, rbp`) join by union.
 pub fn xav_amir_st_merge(old: XaiAmirSt, new: XaiAmirSt, fn_name: String, blk: i64) -> (bool, Val) {
     let rsp1 = al_at(old, 0);
     let rsp2 = al_at(new, 0);
@@ -2652,7 +2879,7 @@ pub fn xav_amir_st_merge(old: XaiAmirSt, new: XaiAmirSt, fn_name: String, blk: i
         (None, concat(fn_name, " blk#", blk.to_string(), ": MIR no-heap-regs saved-reg state mismatch at merge"))
     } else {
         let struct_fl = (fl1 & 1087);
-        let dirty_fl = ((fl1 | fl2) & 448);
+        let dirty_fl = ((fl1 | fl2) & 33216);
         let pro_fl = ((fl1 & fl2) & 31232);
         let mfl = ((struct_fl | (dirty_fl | pro_fl)) | al_wrap(((if (xav_hi(fl1) > xav_hi(fl2)) { xav_hi(fl1) } else { xav_hi(fl2) }) << 16)));
         let mns = (if (ns2 < ns1) { ns2 } else { ns1 });
@@ -3355,7 +3582,7 @@ pub fn xav_amir_update_vkind(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_au
         }
         3 => {
             let b = xav_i1(ins);
-            if ((fpm.len() == 0) && (!(b == 4)) && (!(b == 5))) {
+            if (al_truthy(&(xav_fpm_bare_p(fpm))) && (!(b == 4)) && (!(b == 5))) {
                 (vk, rslots, nfx)
             } else {
                 xav_amir_vk_mov_mr(ins, rsp, framed, amask, aux, vk, rslots, nfx, fpm, cd)
@@ -3451,12 +3678,16 @@ fn xav_amir_update_vkind_b(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_aux:
             let be = xav_fp_base_ea(base, rsp, framed, fpm);
             if (al_truthy(&(framed)) && numberp(be)) {
                 let roff = al_wrap((al_wrap((be + off)) + 8));
-                let r1 = xav_amir_taint_store_range(roff, al_wrap((roff + width)), rslots);
-                (vk, if (!al_truthy(&(xav_cd_k57_p(cd)))) {
-                    r1
+                if ((op == 96) && ((roff & 7) == 0) && (roff <= -16)) {
+                    (vk, xav_rs_put(rslots, roff, (if al_truthy(&(xav_cd_k57_p(cd))) { sym("adr") } else { true })), nfx)
                 } else {
-                    xav_amir_adr_store_range(xav_align_down_8(roff), al_wrap((roff + width)), r1)
-                }, nfx)
+                    let r1 = xav_amir_taint_store_range(roff, al_wrap((roff + width)), rslots);
+                    (vk, if (!al_truthy(&(xav_cd_k57_p(cd)))) {
+                        r1
+                    } else {
+                        xav_amir_adr_store_range(xav_align_down_8(roff), al_wrap((roff + width)), r1)
+                    }, nfx)
+                }
             } else {
                 (vk, rslots, nfx)
             }
@@ -3545,7 +3776,7 @@ pub fn xav_amir_escape_err(ins: Vec<Val>, rsp: i64, framed: bool, fpm: XaiFpMap)
 /// (an exact 'ctop stored at `[cslot+0]`) and gs:[208] (xav-amir-implicit-mem-err admits only an exact 'cslot or
 /// 'cprev there).
 pub fn xav_amir_tc_escape_err(ins: Vec<Val>, fpm: XaiFpMap) -> String {
-    if (fpm.len() == 0) {
+    if al_truthy(&(xav_fpm_bare_p(fpm))) {
         ""
     } else {
         let src = xav_amir_escape_src(ins);
@@ -3973,7 +4204,7 @@ fn xav_amir_uncounted_gc_addr_off(ins: Vec<Val>, rsp: i64, framed: bool, fpm: Xa
 /// uncounted GC slots exist (`nslots < meta-ngc`), blocking ALU/`lea-sib` bypasses of the uncounted GC-slot check.
 // local
 fn xav_amir_fpm_uncounted_gc_err(fpm: XaiFpMap, r: i64, nslots: i64, meta_ngc: i64, gc_lo: i64) -> String {
-    if ((r >= 16) || (fpm.len() == 0)) {
+    if ((r >= 16) || al_truthy(&(xav_fpm_bare_p(fpm)))) {
         ""
     } else if fpm.contains_key(r) {
         let v = fpm.get(r);
@@ -4040,12 +4271,7 @@ pub fn xav_amir_pair_fpm(ins: Vec<Val>, prev_ins: Val, fpm: XaiFpMap) -> XaiFpMa
         fpm
     } else if ((op == 141) && al_eq(head(prev_ins), 140) && (nth(2, prev_ins) == nth(1, ins))) {
         xav_fpm_del_mask(fpm, xav_bit(nth(1, ins)))
-    } else if ((op == 76) &&
-        (nth(1, ins) == "e") &&
-        (al_eq(head(prev_ins), 78) || al_eq(head(prev_ins), 139)) &&
-        (nth(1, prev_ins) == nth(2, ins)) &&
-        (!(nth(2, prev_ins) == nth(1, prev_ins))) &&
-        (!(nth(3, ins) == nth(2, ins)))) {
+    } else if al_truthy(&(xav_amir_bsx_cmove_p(ins, prev_ins))) {
         let d = nth(2, ins);
         let s = nth(2, prev_ins);
         let f0 = xav_fpm_del_mask(fpm, xav_bit(d));
@@ -4065,7 +4291,7 @@ pub fn xav_amir_pair_fpm(ins: Vec<Val>, prev_ins: Val, fpm: XaiFpMap) -> XaiFpMa
 /// a pointer of that kind and unknown offset ('raw) rather than untracked (a handler must not receive an rbp copy or the
 /// TC base laundered), and an untracked one stays untracked.
 pub fn xav_fpm_call_clobber(fpm: XaiFpMap, mask: i64, r: i64) -> XaiFpMap {
-    if ((r >= 16) || (fpm.len() == 0)) {
+    if ((r >= 16) || al_truthy(&(xav_fpm_bare_p(fpm)))) {
         fpm
     } else if ((mask & xav_bit(r)) == 0) {
         xav_fpm_call_clobber(fpm, mask, al_wrap((r + 1)))
@@ -4090,19 +4316,20 @@ pub fn xav_amir_deliver_ok_p(st: XaiAmirSt, r: i64) -> bool {
     let cd = al_at(st, 13);
     let b = xav_bitm(r);
     let k = xav_vk_get(al_at(st, 5), r);
-    (
-        (
-            (fpm.len() == 0) ||
-            (
+    if al_truthy(&(al_or(
+            xav_fpm_bare_p(fpm),
+            || (
                 (!fpm.contains_key(r)) &&
                 (
                     (!(fpm.contains_key(al_wrap((r + 16))))) &&
                     (((al_map_get_or(fpm, 36, 0) | al_map_get_or(fpm, 37, 0)) & b) == 0)
                 )
             )
-        ) &&
+        ))) {
         ((((xav_cd_dead(cd) | xav_cd_adr(cd)) & b) == 0) && ((k == 1) || (k == 3)))
-    )
+    } else {
+        None
+    }
 }
 
 /// "" or why state `st` may not deliver a `k`-value h.catch-ret: the handler takes rdi (copied into rax) as a tagged
@@ -4126,7 +4353,7 @@ pub fn xav_amir_deliver_err(st: XaiAmirSt, k: i64) -> String {
 /// removing a key when it becomes zero.
 // local
 fn xav_amir_llbl_clr(fpm: XaiFpMap, mask: i64) -> XaiFpMap {
-    if (fpm.len() == 0) {
+    if al_truthy(&(xav_fpm_bare_p(fpm))) {
         fpm
     } else {
         let keep = ((mask ^ 65535) & 65535);
@@ -4379,6 +4606,29 @@ pub fn xav_amir_setcc_zext_p(ins: Vec<Val>, prev_ins: Val) -> bool {
     )
 }
 
+/// True when `ins` is `cmove d, t` (76 "e") right after `bsf`/`bsr d, s` (78 / 139) `prev-ins` with `s` and `t` both
+/// distinct from `d`: a zero source, the only case where bsf/bsr keep `d`, sets ZF and the cmove then takes `t`, so the
+/// pair reads `s` and `t` and fully defines `d` (the clz/ctz lowering, any allocatable `d` including r10). `cmovne`,
+/// `s == d` (bsf/bsr then read `d` as its source) and `t == d` all let the old `d` survive.
+pub fn xav_amir_bsx_cmove_p(ins: Vec<Val>, prev_ins: Val) -> bool {
+    (
+        (head(ins) == 76) &&
+        (
+            (nth(1, ins) == "e") &&
+            (
+                pairp(prev_ins) &&
+                (
+                    (al_eq(head(prev_ins), 78) || al_eq(head(prev_ins), 139)) &&
+                    (
+                        (nth(1, prev_ins) == nth(2, ins)) &&
+                        ((!(nth(2, prev_ins) == nth(1, prev_ins))) && (!(nth(3, ins) == nth(2, ins))))
+                    )
+                )
+            )
+        )
+    )
+}
+
 /// True when `ins` reads GPRs only as memory addresses or leaves its written GPRs independent of their values (loads
 /// of every width, xadd / xchg, which load their register from memory, pop, syscall): such a read of an exact label
 /// address (fpm key 37) computes no code address in a register (a load or store through one is rejected outright,
@@ -4504,7 +4754,7 @@ fn xav_amir_elbl_step(ins: Vec<Val>, prev_ins: Val, e0: i64, rmask: i64, wmask: 
 /// outside the h.catch.enter handler slot `[cslot+24]`, preventing spill-and-reload indirect jumps to local labels.
 // local
 fn xav_amir_llbl_escape_err(ins: Vec<Val>, prev_ins: Val, fpm: XaiFpMap, l2b: XaiStrIntMap) -> String {
-    if (fpm.len() == 0) {
+    if al_truthy(&(xav_fpm_bare_p(fpm))) {
         ""
     } else {
         let src = xav_amir_escape_src(ins);
@@ -4532,7 +4782,7 @@ fn xav_amir_llbl_escape_err(ins: Vec<Val>, prev_ins: Val, fpm: XaiFpMap, l2b: Xa
 /// (docs/internals.md).
 // local
 fn xav_amir_elbl_escape_err(ins: Vec<Val>, be: Val, tcbp: Val, fpm: XaiFpMap) -> String {
-    if (fpm.len() == 0) {
+    if al_truthy(&(xav_fpm_bare_p(fpm))) {
         ""
     } else {
         let src = xav_amir_escape_src(ins);

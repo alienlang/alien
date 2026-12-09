@@ -255,9 +255,69 @@
       (equal (cs/cs-errors->json-redacted cs2 (post-api-secret-names))
         "{\"errors\":{\"_redacted\":[\"is invalid\"],\"title\":[\"is required\"]}}"))))
 
+;; Verify extra-statuses validation rejects 2xx/out-of-range codes and sorts+deduplicates valid codes cleanly.
+(def- extra-statuses-tests () -> bool
+  (let* ((d-get (core/make-routedoc "GET" "/items/:id<i64>" "item-show" 'session 'json ""))
+         (d-put (core/make-routedoc "PUT" "/items/:id<i64>" "item-put" 'session 'json ""))
+         (pn (post-api-name))
+         (b-get (api/make-apibinding "item-show" nil nil (oa/ShapeJsonObject pn) 200 "application/json" "Show"))
+         (b-bad (api/apibinding-with-statuses
+                  (api/make-apibinding "item-put" nil (cat pn "Update") (oa/ShapeJsonObject pn) 200 "application/json" "Put")
+                  (list 201)))
+         (b-ok (api/apibinding-with-statuses
+                 (api/make-apibinding "item-put" nil (cat pn "Update") (oa/ShapeJsonObject pn) 200 "application/json" "Put")
+                 (list 428 412 428)))
+         (c-bad (cfg (list d-put) (list b-bad) nil nil nil t "http://127.0.0.1:8080"))
+         (c-ok (cfg (list d-get d-put) (list b-get b-ok) nil nil nil t "http://127.0.0.1:8080"))
+         (js (must (api/mvc-openapi-render "json" c-ok)))
+         (put-i (string-find js "\"put\":" 0))
+         (get-s (if (fx> put-i 0) (sub js 0 put-i) ""))
+         (put-s (if (fx> put-i 0) (sub js put-i (len js)) ""))
+         (i412 (string-find put-s "\"412\":" 0))
+         (i428 (string-find put-s "\"428\":" 0))
+         (i428-2 (if (fx>= i428 0) (string-find put-s "\"428\":" (fx+ i428 5)) -1)))
+    (and (check "extra-statuses rejects 2xx code" (res/err-p (api/mvc-openapi-build c-bad)))
+         (check "safe GET automatically emits 304 and 412 without 428"
+           (and (contains get-s "\"304\":") (contains get-s "\"412\":") (not (contains get-s "\"428\":"))))
+         (check "unsafe PUT emits sorted deduplicated 412 and 428 without 304"
+           (and (fx>= i412 0) (fx> i428 i412) (fx< i428-2 0) (not (contains put-s "\"304\":")))))))
+
+;; A3-M8 regression: generated TypeScript and Alien clients reject "." and ".." path parameter segments before fetch.
+(def- dot-segment-path-param-tests ((c api/MvcApiCfg)) -> bool
+  (let* ((spec (must (api/mvc-openapi-build c)))
+         (opts (api/mvc-openapi-emit-opts c))
+         (ts (oa/openapi-ts-client-opts spec opts))
+         (ts-leg (oa/openapi-ts-client spec))
+         (aln (oa/openapi-aln-client-opts spec opts))
+         (col-spec (oa/openapi-add-route (oa/openapi-spec-new "Col" "1" "")
+                     (oa/make-openapiroute "GET" "/items/{id}" "encodePathParam" "" ""
+                       (list (oa/make-oaparam "id" (oa/InPath) (oa/OaString) t "")) nil nil nil nil)))
+         (ts-col (oa/openapi-ts-client col-spec)))
+    (and
+      (check "ts shaped client emits encodePathParam rejecting . and .."
+        (and (contains ts "private encodePathParam(value: unknown): string {")
+             (contains ts "if (s === \".\" || s === \"..\") {")
+             (contains ts "throw new Error(\"Invalid path parameter segment\");")
+             (contains ts "this.encodePathParam(params[\"id\"])")))
+      (check "ts shaped client guards dot segments before fetchImpl"
+        (and (contains ts "if (/(?:^|\\/)(?:\\.|%2e){1,2}(?:\\/|$)/i.test(path)) {")
+             (contains ts "throw new Error(\"Invalid dot segment in request path\");")))
+      (check "ts legacy client also emits encodePathParam and path guard"
+        (and (contains ts-leg "private encodePathParam(value: unknown): string {")
+             (contains ts-leg "this.encodePathParam(params[\"id\"])")
+             (contains ts-leg "throw new Error(\"Invalid dot segment in request path\");")))
+      (check "ts operation named encodePathParam is renamed to avoid collision"
+        (and (not (contains ts-col "async encodePathParam("))
+             (contains ts-col "async encodePathParam_2(")))
+      (check "aln client rejects . and .. via api--path-seg"
+        (and (contains aln "(def- api--path-seg ((s str)) -> str")
+             (contains aln "(if (or (equal s \".\") (equal s \"..\"))")
+             (contains aln "(api--path-seg p-id)"))))))
+
 ;; Run native pure vectors with either optimization level.
 (def main () -> i64
   (let ((c (cfg (append (sample-routes-table) (shape-docs)) (shape-bindings) nil nil t t "http://127.0.0.1:8080")))
     (artifact-tests c) (conformance-tests c) (shape-rejections) (schema-audits) (emitter-validation) (nonstrict-tests)
-    (operation-id-tests) (auth-tests) (cookie-name-tests) (serving-tests c) (redaction-test)
+    (operation-id-tests) (auth-tests) (cookie-name-tests) (serving-tests c) (redaction-test) (extra-statuses-tests)
+    (dot-segment-path-param-tests c)
     42))

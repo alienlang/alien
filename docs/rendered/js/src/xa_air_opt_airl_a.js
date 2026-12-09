@@ -1054,7 +1054,6 @@ function xaAirOptLSrOverflow(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, no
  * Intra-block AIR-L strength reduction and simplification: constant folding, algebraic identities, tag0/fit61
  * tracking, val.bits/fix.word and sar/shl round-trips, add/sub reassociation, f64 box forwarding, and div/rem lowering.
  */
-// local
 /** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n */
 function xaAirOptLSrInsts(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext, tmpId, acc, chg) {
   if ((i >= n)) {
@@ -1570,6 +1569,30 @@ function xaAirOptLSrBinopBits(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, n
     const ntag0 = (al_truthy(isT0) ? mapPut(tag0M, d0, true) : tag0M);
     const ndef = mapPut(defM, d0, [sym("shl"), xOp, k]);
     return xaAirOptLSrInsts(insts, al_wrap((i + 1n)), n, valtbl, blocks, ntag0, ci64M, cb1M, notB1M, ndef, subst, ext1, tmpId, xaAirOptLSrAcc(insts, i, nins, acc, chg, true), true);
+  } else if ((!(xaAirOptLMatchMulK(opstr, a0, a1, ca, cb, defM, tag0M) === null))) {
+    return xaAirOptLSrMulK(
+      insts,
+      i,
+      n,
+      valtbl,
+      blocks,
+      tag0M,
+      ci64M,
+      cb1M,
+      notB1M,
+      defM,
+      subst,
+      ext1,
+      tmpId,
+      acc,
+      chg,
+      d0,
+      dsts,
+      facts,
+      isrc,
+      attrs,
+      xaAirOptLMatchMulK(opstr, a0, a1, ca, cb, defM, tag0M)
+    );
   } else if ((!(xaAirOptLMatchBitReassoc(opstr, a0, a1, ca, cb, defM, tag0M) === null))) {
     const br = xaAirOptLMatchBitReassoc(opstr, a0, a1, ca, cb, defM, tag0M);
     const bk = head(br);
@@ -2961,30 +2984,33 @@ function xaAirOptLSbposRtPureP(rtn) {
           (
             al_equal(rtn, "rt_b_bytes_find_byte_in") ||
             (
-              al_equal(rtn, "rt_b_bytes_u32_at") ||
+              al_equal(rtn, "rt_b_bytes_find_html_special") ||
               (
-                al_equal(rtn, "rt_b_string_eq_at") ||
+                al_equal(rtn, "rt_b_bytes_u32_at") ||
                 (
-                  al_equal(rtn, "rt_b_char_code_at") ||
+                  al_equal(rtn, "rt_b_string_eq_at") ||
                   (
-                    al_equal(rtn, "rt_add2") ||
+                    al_equal(rtn, "rt_b_char_code_at") ||
                     (
-                      al_equal(rtn, "rt_sub2") ||
+                      al_equal(rtn, "rt_add2") ||
                       (
-                        al_equal(rtn, "rt_mul2") ||
+                        al_equal(rtn, "rt_sub2") ||
                         (
-                          al_equal(rtn, "rt_add2_fold") ||
+                          al_equal(rtn, "rt_mul2") ||
                           (
-                            al_equal(rtn, "rt_sub2_fold") ||
+                            al_equal(rtn, "rt_add2_fold") ||
                             (
-                              al_equal(rtn, "rt_mul2_fold") ||
+                              al_equal(rtn, "rt_sub2_fold") ||
                               (
-                                al_equal(rtn, "rt_b_lt") ||
+                                al_equal(rtn, "rt_mul2_fold") ||
                                 (
-                                  al_equal(rtn, "rt_b_le") ||
+                                  al_equal(rtn, "rt_b_lt") ||
                                   (
-                                    al_equal(rtn, "rt_b_gt") ||
-                                    (al_equal(rtn, "rt_b_ge") || (al_equal(rtn, "rt_b_eq") || al_equal(rtn, "rt_f64_unbox")))
+                                    al_equal(rtn, "rt_b_le") ||
+                                    (
+                                      al_equal(rtn, "rt_b_gt") ||
+                                      (al_equal(rtn, "rt_b_ge") || (al_equal(rtn, "rt_b_eq") || al_equal(rtn, "rt_f64_unbox")))
+                                    )
                                   )
                                 )
                               )

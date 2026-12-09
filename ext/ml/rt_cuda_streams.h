@@ -526,6 +526,7 @@ static void rt_cuda_streams_sync_comm(RtState *st) {
 static bool rt_streams_sync_local(RtState *st) {
     RtCudaStreamsState *ss = (RtCudaStreamsState *)st->streams_state;
     if (!rt_streams_sync_handle(st, ss ? ss->default_stream : st->cu.stream, NULL, NULL, 0)) return false;
+    if (!rt_dlpack_pool_sync(st)) return false;
     if (ss) {
         if (!rt_streams_sync_copy(st)) return false;
         for (int i = 1; i < RT_MAX_STREAMS; ++i) {
@@ -1768,6 +1769,7 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
         /* Synced above: detach its cuBLASLt buffers and P2P stream tracking before CUstream address reuse. */
         rt_p2p_ar_on_stream_free(ss->streams[sid]);
         rt_cublaslt_on_stream_free(st, ss->streams[sid]);
+        if (st->cu.fp8_lt_on_stream_free) st->cu.fp8_lt_on_stream_free(st, ss->streams[sid]);
         CUresult dr = st->cu.cuStreamDestroy_v2(ss->streams[sid]);
         ss->streams[sid] = NULL;
         ss->stream_used[sid] = false;

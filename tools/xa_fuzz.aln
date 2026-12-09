@@ -1044,13 +1044,16 @@
         ((xaf-executable-p "/usr/bin/lean") "/usr/bin/lean")
         (t nil)))))
 
-;; Execute a subprocess and classify exit codes into ok output, normal failure, or signal crash diagnostics.
+;; Execute a subprocess under a bounded wall timeout and classify exit codes into ok output, timeout, failure, or signal crash.
 (def xaf-run-cmd ((argv xafz-str-list) (label str)) -> (values bool str) !exec
-  (let* ((res (sys-exec argv ""))
+  (let* ((res (sys-exec (cons "timeout" (cons "-k" (cons "5" (cons "120" argv)))) ""))
          (rc (nth 0 res))
          (out (nth 1 res))
          (err (nth 2 res)))
     (cond
+      ((fx= rc 124)
+       (values nil (cat label " TIMEOUT (120s) out=" (xaf-trunc out 160)
+                              " err=" (xaf-trunc err 160))))
       ((or (fx< rc 0) (fx>= rc 128))
        (values nil (cat label " SIGNAL CRASH rc=" (str rc)
                               " out=" (xaf-trunc out 160)
@@ -1409,9 +1412,16 @@
                 (xaf-ir-pass-summary-p out (fx+ end 1) n t))))
         (t (xaf-ir-pass-summary-p out (fx+ end 1) n seen))))))
 
-;; Check statement boundaries, duplicate summaries, and malformed durations in the IR result parser.
+;; Return true when alien-ir-verify output contains a skipped-subcheck marker (e.g. elf_vs_gas=SKIPPED or [SKIP]).
+(def- xaf-ir-output-has-skip-p ((out str) (err str)) -> bool
+  (or (xaf-contains out "SKIPPED")
+      (xaf-contains out "[SKIP]")
+      (xaf-contains err "[SKIP]")))
+
+;; Check statement boundaries, duplicate summaries, malformed durations, and skip detection in the IR result parser.
 (def- xaf-ir-summary-self-test () -> bool
   (let* ((pass "IR-VERIFY PASS (10 ms): verified")
+         (pass-skip "IR-VERIFY PASS (10 ms): sizes=10 elf_vs_gas=SKIPPED(as not found)")
          (mixed (cat pass "\nIR-VERIFY FAIL (12 ms): failed\n"))
          (duplicate (cat pass "\n" pass "\n"))
          (mention (cat "warning: expected " pass))
@@ -1420,32 +1430,47 @@
          (not (xaf-ir-pass-summary-p mixed 0 (len mixed) nil))
          (not (xaf-ir-pass-summary-p duplicate 0 (len duplicate) nil))
          (not (xaf-ir-pass-summary-p mention 0 (len mention) nil))
-         (not (xaf-ir-pass-summary-p malformed 0 (len malformed) nil)))))
+         (not (xaf-ir-pass-summary-p malformed 0 (len malformed) nil))
+         (not (xaf-ir-output-has-skip-p pass ""))
+         (xaf-ir-output-has-skip-p pass-skip "")
+         (xaf-ir-output-has-skip-p "[SKIP] encoder: as not found\n" ""))))
 
-;; Run the live alien-ir-verify CFG verifier on a fuzz program and require an explicit IR-VERIFY PASS marker.
-(def xaf-verify-ir-case ((cfg xafz-cfg) (case-id str) (lp str)) -> (? str) !exec
+;; Run the live alien-ir-verify CFG verifier under a timeout, requiring an IR-VERIFY PASS marker and returning (values err ir-skip-count).
+(def- xaf-verify-ir-case-ex ((cfg xafz-cfg) (case-id str) (lp str)) -> (values (? str) i64) !exec
   (if (not (get cfg "ir-verify"))
-    nil
+    (values nil 0)
     (let* ((ir-ver (get cfg "ir-verifier"))
            (comp (get cfg "compiler"))
-           (res (sys-exec (list ir-ver "--compiler" comp "--file" lp) ""))
+           (res (sys-exec (list "timeout" "-k" "5" "120" ir-ver "--compiler" comp "--file" lp) ""))
            (rc (nth 0 res))
            (out (nth 1 res))
            (err (nth 2 res)))
       (cond
+        ((fx= rc 124)
+         (values (cat case-id " alien-ir-verify TIMEOUT (120s) out=" (xaf-trunc out 320)
+                      " err=" (xaf-trunc err 320))
+                 0))
         ((or (fx< rc 0) (fx>= rc 128))
-         (cat case-id " alien-ir-verify SIGNAL CRASH rc=" (str rc)
-              " out=" (xaf-trunc out 320)
-              " err=" (xaf-trunc err 320)))
+         (values (cat case-id " alien-ir-verify SIGNAL CRASH rc=" (str rc)
+                      " out=" (xaf-trunc out 320)
+                      " err=" (xaf-trunc err 320))
+                 0))
         ((not (fx= rc 0))
-         (cat case-id " alien-ir-verify FAILED rc=" (str rc)
-              " out=" (xaf-trunc out 320)
-              " err=" (xaf-trunc err 320)))
+         (values (cat case-id " alien-ir-verify FAILED rc=" (str rc)
+                      " out=" (xaf-trunc out 320)
+                      " err=" (xaf-trunc err 320))
+                 0))
         ((not (xaf-ir-pass-summary-p out 0 (len out) nil))
-         (cat case-id " alien-ir-verify missing or invalid IR-VERIFY PASS summary"
-              " out=" (xaf-trunc out 320)
-              " err=" (xaf-trunc err 320)))
-        (t nil)))))
+         (values (cat case-id " alien-ir-verify missing or invalid IR-VERIFY PASS summary"
+                      " out=" (xaf-trunc out 320)
+                      " err=" (xaf-trunc err 320))
+                 0))
+        (t (values nil (if (xaf-ir-output-has-skip-p out err) 1 0)))))))
+
+;; Run the live alien-ir-verify CFG verifier on a fuzz program and return nil on pass or a diagnostic string.
+(def xaf-verify-ir-case ((cfg xafz-cfg) (case-id str) (lp str)) -> (? str) !exec
+  (bind ((err (? str)) (_sk i64)) (xaf-verify-ir-case-ex cfg case-id lp)
+    err))
 
 ;; Emit AIR-H via the compiler and cross-check fuzz-main execution under alien-air-eval --check-facts.
 (def xaf-verify-air-eval-case ((cfg xafz-cfg) (td str) (case-id str) (lp str) (expected str)) -> (? str) (!fs !exec)
@@ -1575,78 +1600,84 @@
            ((equal (xaf-trim outev) want) nil)
            (t (cat case-id eval-pfx want " EVAL=" (xaf-trim outev)))))))))
 
-;; Compile and execute an adversarial !try case across -O1, -O2, GC64K, alien-opt + -O2, alien-eval, and IR verify against exact expected (t ... t).
-(def xaf-verify-adv-case ((cfg xafz-cfg) (td str) (case-id str) (lp str) (src str)) -> (? str) (!fs !exec)
+;; Compile and execute an adversarial !try case across -O1, -O2, GC64K, alien-opt + -O2, alien-eval, and IR verify, returning (values err ir-skips).
+(def- xaf-verify-adv-case-ex ((cfg xafz-cfg) (td str) (case-id str) (lp str) (src str)) -> (values (? str) i64) (!fs !exec)
   (let ((exp-res (xaf-adv-expected-output src)))
     (if (null (car exp-res))
-      (cat case-id " " (cdr exp-res))
+      (values (cat case-id " " (cdr exp-res)) 0)
       (let ((exp (cdr exp-res))
             (c-o2 "xa-compile-air-m4b-elf-o2"))
         (bind (err s1 s2 sg) (xaf-m-build-run3 cfg td case-id lp "xa-compile-air-m4b-elf-packed" c-o2)
           (cond
-            ((not (null err)) err)
+            ((not (null err)) (values err 0))
             ((not (equal s1 exp))
-             (cat case-id " adv -O1 oracle mismatch: expected=" exp " got=" s1))
+             (values (cat case-id " adv -O1 oracle mismatch: expected=" exp " got=" s1) 0))
             ((not (equal s2 exp))
-             (cat case-id " adv -O2 oracle mismatch: expected=" exp " got=" s2))
+             (values (cat case-id " adv -O2 oracle mismatch: expected=" exp " got=" s2) 0))
             ((not (equal sg exp))
-             (cat case-id " adv GC64K oracle mismatch: expected=" exp " got=" sg))
+             (values (cat case-id " adv GC64K oracle mismatch: expected=" exp " got=" sg) 0))
             (t
              (let ((e-oe (xaf-m-opt-eval-check cfg td case-id lp c-o2 exp
                            " adv OPT-O2 mismatch: expected=" " adv eval mismatch: expected=")))
                (if (not (null e-oe))
-                 e-oe
-                 (xaf-verify-ir-case cfg case-id lp))))))))))
+                 (values e-oe 0)
+                 (xaf-verify-ir-case-ex cfg case-id lp))))))))))
 
-;; Run the full differential pipeline on a pure case, returning (values err-or-nil deferred-lean-out).
+;; Compile and execute an adversarial !try case across -O1, -O2, GC64K, alien-opt + -O2, alien-eval, and IR verify against exact expected (t ... t).
+(def xaf-verify-adv-case ((cfg xafz-cfg) (td str) (case-id str) (lp str) (src str)) -> (? str) (!fs !exec)
+  (bind ((err (? str)) (_sk i64)) (xaf-verify-adv-case-ex cfg td case-id lp src)
+    err))
+
+;; Run the full differential pipeline on a pure case, returning (values err-or-nil deferred-lean-out ir-skips).
 ;; When defer-lean is set in cfg, runs alien-lean extraction now and returns s1 so live Lean 4 runs in Wave 2 against FuzzPrelude.olean.
-(def- xaf-verify-pure-case-ex ((cfg xafz-cfg) (td str) (case-id str) (mode i64) (lp str)) -> (values (? str) str) (!fs !exec !try)
+(def- xaf-verify-pure-case-ex ((cfg xafz-cfg) (td str) (case-id str) (mode i64) (lp str)) -> (values (? str) str i64) (!fs !exec !try)
   (let ((c-o1 (if (fx= mode 5) "xa-compile-air-m4b-elf-contracts" "xa-compile-air-m4b-elf-packed"))
         (c-o2 (if (fx= mode 5) "xa-compile-air-m4b-elf-contracts-o2" "xa-compile-air-m4b-elf-o2")))
     (bind (err s1 s2 sg) (xaf-m-build-run3 cfg td case-id lp c-o1 c-o2)
       (cond
-        ((not (null err)) (values err ""))
+        ((not (null err)) (values err "" 0))
         ((not (equal s1 s2))
-         (values (cat case-id " -O1 vs -O2 mismatch: O1=" s1 " O2=" s2) ""))
+         (values (cat case-id " -O1 vs -O2 mismatch: O1=" s1 " O2=" s2) "" 0))
         ((not (equal s1 sg))
-         (values (cat case-id " -O2 vs GC64K mismatch: O2=" s2 " GC=" sg) ""))
+         (values (cat case-id " -O2 vs GC64K mismatch: O2=" s2 " GC=" sg) "" 0))
         (t
          (let ((e-oe (xaf-m-opt-eval-check cfg td case-id lp c-o2 s1 " OPT-O2 mismatch: O1=" " eval mismatch: O1=")))
            (if (not (null e-oe))
-             (values e-oe "")
+             (values e-oe "" 0)
              (let ((e-air (if (or (fx= mode 0) (fx= mode 1))
                             (xaf-verify-air-eval-case cfg td case-id lp s1)
                             nil)))
                (if (not (null e-air))
-                 (values e-air "")
-                 (let ((e-ir (xaf-verify-ir-case cfg case-id lp)))
+                 (values e-air "" 0)
+                 (bind ((e-ir (? str)) (ir-sk i64)) (xaf-verify-ir-case-ex cfg case-id lp)
                    (cond
-                     ((not (null e-ir)) (values e-ir ""))
+                     ((not (null e-ir)) (values e-ir "" ir-sk))
                      ((and (get cfg "lean-oracle") (or (fx= mode 0) (fx= mode 1)))
                       (if (get-or cfg "defer-lean" nil)
                         (let ((e-ex (xaf-lean-extract-case (get cfg "lean") td case-id lp)))
                           (if (not (null e-ex))
-                            (values e-ex "")
-                            (values nil s1)))
-                        (values (xaf-verify-lean-oracle cfg td case-id lp s1) "")))
-                     (t (values nil "")))))))))))))
+                            (values e-ex "" ir-sk)
+                            (values nil s1 ir-sk)))
+                        (values (xaf-verify-lean-oracle cfg td case-id lp s1) "" ir-sk)))
+                     (t (values nil "" ir-sk)))))))))))))
 
 ;; Run the full differential pipeline on a pure case: -O1, -O2, GC64K, alien-opt + -O2, alien-eval, AIR-eval (modes 0/1), IR verify, and Lean 4 oracle.
 (def xaf-verify-pure-case ((cfg xafz-cfg) (td str) (case-id str) (mode i64) (lp str)) -> (? str) (!fs !exec !try)
-  (bind ((err (? str)) (_lo str)) (xaf-verify-pure-case-ex cfg td case-id mode lp)
+  (bind ((err (? str)) (_lo str) (_sk i64)) (xaf-verify-pure-case-ex cfg td case-id mode lp)
     err))
 
-;; Materialize a fuzz case source file and dispatch to adversarial or pure verification, returning (values err-or-nil deferred-lean-out).
-(def- xaf-run-case-ex ((cfg xafz-cfg) (td str) (case-id str) (mode i64) (src str)) -> (values (? str) str) (!fs !exec !try)
+;; Materialize a fuzz case source file and dispatch to adversarial or pure verification, returning (values err-or-nil deferred-lean-out ir-skips).
+(def- xaf-run-case-ex ((cfg xafz-cfg) (td str) (case-id str) (mode i64) (src str)) -> (values (? str) str i64) (!fs !exec !try)
   (let ((lp (xaf-path-join td (cat case-id ".aln"))))
     (write-file lp src)
     (if (fx= mode 3)
-      (values (xaf-verify-adv-case cfg td case-id lp src) "")
+      (bind ((err (? str)) (ir-sk i64)) (xaf-verify-adv-case-ex cfg td case-id lp src)
+        (values err "" ir-sk))
       (xaf-verify-pure-case-ex cfg td case-id mode lp))))
 
 ;; Materialize a fuzz case source file in the temp workspace and dispatch to either adversarial or pure verification.
 (def xaf-run-case ((cfg xafz-cfg) (td str) (case-id str) (mode i64) (src str)) -> (? str) (!fs !exec !try)
-  (bind ((err (? str)) (_lo str)) (xaf-run-case-ex cfg td case-id mode src)
+  (bind ((err (? str)) (_lo str) (_sk i64)) (xaf-run-case-ex cfg td case-id mode src)
     err))
 
 ;; Advance the (lean ir air) oracle tallies for one case: AIR-eval (and Lean when wanted) cover only the
@@ -1657,19 +1688,19 @@
             (if want-ir (fx+ ir-cnt 1) ir-cnt)
             (if heavy (fx+ air-cnt 1) air-cnt))))
 
-;; Sequentially execute curated --self-test cases, stopping on the first mismatch while tallying Lean, IR, and AIR-eval checks.
-(def xaf-run-curated-loop ((cfg xafz-cfg) (td str) (cases xafz-curated-list) (lean-cnt i64) (ir-cnt i64) (air-cnt i64)) -> (values (? str) i64 i64 i64) (!fs !exec !try)
+;; Sequentially execute curated --self-test cases, stopping on the first mismatch while tallying Lean, IR, AIR-eval, and IR-skip counts.
+(def xaf-run-curated-loop ((cfg xafz-cfg) (td str) (cases xafz-curated-list) (lean-cnt i64) (ir-cnt i64) (air-cnt i64) (ir-sk-cnt i64)) -> (values (? str) i64 i64 i64 i64) (!fs !exec !try)
   (if (null cases)
-    (values nil lean-cnt ir-cnt air-cnt)
+    (values nil lean-cnt ir-cnt air-cnt ir-sk-cnt)
     (let* ((c (car cases))
            (mode (at c 0))
            (cname (at c 1))
-           (src (at c 2))
-           (err (xaf-run-case cfg td cname mode src)))
-      (if (not (null err))
-        (values err lean-cnt ir-cnt air-cnt)
-        (bind (nlean nir nair) (xaf-m-bump-counts (get-or cfg "lean-oracle" nil) (get-or cfg "ir-verify" nil) mode lean-cnt ir-cnt air-cnt)
-          (xaf-run-curated-loop cfg td (cdr cases) nlean nir nair))))))
+           (src (at c 2)))
+      (bind ((err (? str)) (_lo str) (ir-sk i64)) (xaf-run-case-ex cfg td cname mode src)
+        (if (not (null err))
+          (values err lean-cnt ir-cnt air-cnt (fx+ ir-sk-cnt ir-sk))
+          (bind (nlean nir nair) (xaf-m-bump-counts (get-or cfg "lean-oracle" nil) (get-or cfg "ir-verify" nil) mode lean-cnt ir-cnt air-cnt)
+            (xaf-run-curated-loop cfg td (cdr cases) nlean nir nair (fx+ ir-sk-cnt ir-sk))))))))
 
 ;; Dispatch a PRNG seed and generator mode (0..5 default, 6 opt-in t18a) to the corresponding fuzz program synthesizer.
 (def xaf-gen-by-mode ((seed i64) (mode i64)) -> (values i64 str)
@@ -1683,17 +1714,17 @@
     (else (xaf-gen-wave2-prog seed))))
 
 ;; Sequentially synthesize and differentially verify random fuzz cases cycling across all 6 generator modes.
-(def xaf-run-fuzz-loop ((cfg xafz-cfg) (td str) (i i64) (total i64) (seed i64) (lean-cnt i64) (ir-cnt i64) (air-cnt i64)) -> (values (? str) i64 i64 i64 i64) (!fs !exec !try)
+(def xaf-run-fuzz-loop ((cfg xafz-cfg) (td str) (i i64) (total i64) (seed i64) (lean-cnt i64) (ir-cnt i64) (air-cnt i64) (ir-sk-cnt i64)) -> (values (? str) i64 i64 i64 i64 i64) (!fs !exec !try)
   (if (fx>= i total)
-    (values nil lean-cnt ir-cnt air-cnt seed)
+    (values nil lean-cnt ir-cnt air-cnt seed ir-sk-cnt)
     (let ((mode (fxmod i 6))
           (cid (cat "fuzz_" (str i))))
       (bind ((s2 i64) (src str)) (xaf-gen-by-mode seed mode)
-        (let ((err (xaf-run-case cfg td cid mode src)))
+        (bind ((err (? str)) (_lo str) (ir-sk i64)) (xaf-run-case-ex cfg td cid mode src)
           (if (not (null err))
-            (values err lean-cnt ir-cnt air-cnt s2)
+            (values err lean-cnt ir-cnt air-cnt s2 (fx+ ir-sk-cnt ir-sk))
             (bind (nlean nir nair) (xaf-m-bump-counts (get-or cfg "lean-oracle" nil) (get-or cfg "ir-verify" nil) mode lean-cnt ir-cnt air-cnt)
-              (xaf-run-fuzz-loop cfg td (fx+ i 1) total s2 nlean nir nair))))))))
+              (xaf-run-fuzz-loop cfg td (fx+ i 1) total s2 nlean nir nair (fx+ ir-sk-cnt ir-sk)))))))))
 
 ;;; ============================================================================
 ;;; Section 8b: Fast Batch JIT + GC64K (Tier-1 & Tier-2 seccomp-bpf) + Full Eval Oracle
@@ -2099,8 +2130,8 @@
        (let ((cid (nth 2 job))
              (mode (nth 3 job))
              (src (nth 4 job)))
-         (bind ((err (? str)) (lean-out str)) (xaf-run-case-ex cfg td cid mode src)
-           (vec idx cid err 0 0 lean-out))))
+         (bind ((err (? str)) (lean-out str) (ir-sk i64)) (xaf-run-case-ex cfg td cid mode src)
+           (vec idx cid err ir-sk 0 lean-out))))
       ((eq kind 'jit-shard)
        (let ((sid (nth 2 job))
              (s-start (nth 3 job))
@@ -2340,8 +2371,15 @@
           (cons (list 'lean-check lidx cid lout) acc))
         (xaf-collect-deferred-lean-jobs res-map (fx+ i 1) idx2 lidx acc)))))
 
+;; Sum IR-verifier skip counts recorded in slot 2 across settled pool case results [i .. total-1].
+(def- xaf-sum-pool-ir-skips ((res-map xafz-pool-res-map) (i i64) (total i64) (acc i64)) -> i64
+  (if (fx>= i total)
+    acc
+    (let ((sk (if (has res-map i) (at (get res-map i) 2) 0)))
+      (xaf-sum-pool-ir-skips res-map (fx+ i 1) total (fx+ acc sk)))))
+
 ;; Run curated, random, and JIT-batch fuzz suites sequentially (--jobs 1), sharing a fresh per-run FuzzPrelude.olean when >= 2 Lean cases run.
-(def xaf-run-serial ((cfg xafz-cfg) (td str) (self-test bool) (count i64) (jit-n i64)) -> (values (? str) i64 i64 i64 i64 i64) (!fs !exec !try)
+(def xaf-run-serial ((cfg xafz-cfg) (td str) (self-test bool) (count i64) (jit-n i64)) -> (values (? str) i64 i64 i64 i64 i64 i64) (!fs !exec !try)
   (let* ((want-lean (get-or cfg "lean-oracle" nil))
          (est-lean (if want-lean
                      (fx+ (if self-test 2 0)
@@ -2355,21 +2393,21 @@
                           (put (put (put cfg "prelude-prefix" ppfx) "prelude-ok" pok)
                                "lean-path-env" (xaf-lean-path-env td)))))
                     cfg)))
-    (bind ((e-cur (? str)) (lean-c0 i64) (ir-c0 i64) (air-c0 i64))
+    (bind ((e-cur (? str)) (lean-c0 i64) (ir-c0 i64) (air-c0 i64) (ir-sk0 i64))
       (if self-test
-        (xaf-run-curated-loop cfg-use td (xaf-curated-cases) 0 0 0)
-        (values nil 0 0 0))
+        (xaf-run-curated-loop cfg-use td (xaf-curated-cases) 0 0 0 0)
+        (values nil 0 0 0 0))
       (if (not (null e-cur))
-        (values e-cur lean-c0 ir-c0 air-c0 0 0)
-        (bind ((e-rnd (? str)) (lean-c1 i64) (ir-c1 i64) (air-c1 i64) (seed-after i64))
-          (xaf-run-fuzz-loop cfg-use td 0 count (get-or cfg-use "seed" 1337) lean-c0 ir-c0 air-c0)
+        (values e-cur lean-c0 ir-c0 air-c0 0 0 ir-sk0)
+        (bind ((e-rnd (? str)) (lean-c1 i64) (ir-c1 i64) (air-c1 i64) (seed-after i64) (ir-sk1 i64))
+          (xaf-run-fuzz-loop cfg-use td 0 count (get-or cfg-use "seed" 1337) lean-c0 ir-c0 air-c0 ir-sk0)
           (if (not (null e-rnd))
-            (values e-rnd lean-c1 ir-c1 air-c1 0 0)
+            (values e-rnd lean-c1 ir-c1 air-c1 0 0 ir-sk1)
             (bind ((e-jb (? str)) (t2-n i64) (je-n i64))
               (xaf-run-jit-batch cfg-use td jit-n seed-after)
               (if (not (null e-jb))
-                (values e-jb lean-c1 ir-c1 air-c1 0 0)
-                (values nil lean-c1 ir-c1 air-c1 t2-n je-n)))))))))
+                (values e-jb lean-c1 ir-c1 air-c1 0 0 ir-sk1)
+                (values nil lean-c1 ir-c1 air-c1 t2-n je-n ir-sk1)))))))))
 
 ;; Dispatch cases that also run AIR evaluation (and possibly Lean) ahead of cheaper cases.
 ;; Case indices stay in seed order for result accounting; each group keeps its original order.
@@ -2392,7 +2430,7 @@
 
 ;; Run curated, random, and sharded JIT-batch fuzz suites across a bounded !actors pool with overlapped fresh FuzzPrelude.olean compilation.
 ;; Preserves exact deterministic first-failure ordering: deferred Lean checks for cases < err-idx run BEFORE reporting err-idx or JIT-batch errors.
-(def xaf-run-parallel ((cfg xafz-cfg) (td str) (self-test bool) (count i64) (jit-n i64) (jobs i64)) -> (values (? str) i64 i64 i64 i64 i64) (!actors !fs !exec !try)
+(def xaf-run-parallel ((cfg xafz-cfg) (td str) (self-test bool) (count i64) (jit-n i64) (jobs i64)) -> (values (? str) i64 i64 i64 i64 i64 i64) (!actors !fs !exec !try)
   (let ((want-lean (get-or cfg "lean-oracle" nil))
         (want-ir (get-or cfg "ir-verify" nil))
         (seed0 (get-or cfg "seed" 1337)))
@@ -2421,9 +2459,10 @@
                                work-jobs))
                    (cfg-w1 (put (put cfg "defer-lean" use-defer) "jit-drv" drv-lp)))
               (if (null all-jobs)
-                (values nil lean-c1 ir-c1 air-c1 0 0)
+                (values nil lean-c1 ir-c1 air-c1 0 0 0)
                 (let* ((res-map (xaf-run-pool-wave cfg-w1 td all-jobs jobs))
                        (err-idx (xaf-first-pool-err-idx res-map 0 idx2))
+                       (ir-sk (xaf-sum-pool-ir-skips res-map 0 idx2 0))
                        (lean-err
                          (if (not use-defer)
                            nil
@@ -2442,19 +2481,19 @@
                                   (xaf-check-pool-cases lmap 0 ln))))))))
                   (cond
                     ((not (null lean-err))
-                     (values lean-err lean-c1 ir-c1 air-c1 0 0))
+                     (values lean-err lean-c1 ir-c1 air-c1 0 0 ir-sk))
                     ((fx< err-idx idx2)
-                     (values (xaf-check-pool-cases res-map err-idx idx2) lean-c1 ir-c1 air-c1 0 0))
+                     (values (xaf-check-pool-cases res-map err-idx idx2) lean-c1 ir-c1 air-c1 0 0 ir-sk))
                     (t
                      (bind ((jit-err (? str)) (t2-n i64) (je-n i64))
                        (xaf-check-jit-shards res-map idx2 idx3 0 0)
                        (cond
                          ((not (null jit-err))
-                          (values jit-err lean-c1 ir-c1 air-c1 0 0))
+                          (values jit-err lean-c1 ir-c1 air-c1 0 0 ir-sk))
                          ((and (fx> jit-n 0) (not (fx= je-n jit-n)))
                           (values (cat "jit-batch eval count mismatch: expected=" (str jit-n) " got=" (str je-n))
-                                  lean-c1 ir-c1 air-c1 0 0))
-                         (t (values nil lean-c1 ir-c1 air-c1 t2-n je-n)))))))))))))))
+                                  lean-c1 ir-c1 air-c1 0 0 ir-sk))
+                         (t (values nil lean-c1 ir-c1 air-c1 t2-n je-n ir-sk)))))))))))))))
 
 ;;; ============================================================================
 ;;; Section 9: CLI Parser & Exported Standalone Entrypoint (xa-cli-main)
@@ -2481,6 +2520,7 @@
     (print "  --lean <path>         Lean extractor binary (default: next to this executable: alien-lean)")
     (print "  --lean-bin <path>     Lean 4 binary (fails closed if non-executable; auto-detects when omitted)")
     (print "  --lean-oracle         Require Lean 4 differential oracle (fails closed if lean/alien-lean unavailable)")
+    (print "  --keep-workspace      Preserve temporary workspace directory on failure (also ALIEN_FUZZ_KEEP_WORK=1)")
     (print "  --self-test           Run deterministic curated + random + batch JIT fuzz suite")
     (print "  --help, -h            Show this help message")
     0))
@@ -2549,6 +2589,7 @@
          (m (put m "lean" nil))
          (m (put m "lean-bin" nil))
          (m (put m "lean-oracle" nil))
+         (m (put m "keep-workspace" nil))
          (m (put m "self-test" nil))
          (m (put m "help" nil)))
     m))
@@ -2597,6 +2638,8 @@
          (xaf-parse-args-loop rem (put cfg "ir-verify-mode" 'off)))
         ((equal a "--lean-oracle")
          (xaf-parse-args-loop rem (put cfg "lean-oracle" t)))
+        ((equal a "--keep-workspace")
+         (xaf-parse-args-loop rem (put cfg "keep-workspace" t)))
         ((equal a "--self-test")
          (xaf-parse-args-loop rem (put cfg "self-test" t)))
         (t
@@ -2644,12 +2687,13 @@
                     (cons nil "failed to create private temporary directory"))))))
           (cons nil "failed to create private temporary directory"))))))
 
-;; Remove the temporary fuzz workspace, print the timed PASS/SKIP/FAIL summary, and return the exit status.
-(def xaf-cleanup-and-exit ((td (? str)) (t0 any) (ok-p any) (msg str)) -> i64 (!io !exec)
-  (let ((_rm (if (and (not (null td)) (fx> (len td) 0) (fx= (at td 0) 47))
-               (sys-exec (list "/bin/rm" "-rf" "--" td) "")
-               nil))
-        (ms (xaf-ms-since t0)))
+;; Remove the temporary fuzz workspace unless keep-work is set on failure, then print the final pass/fail banner.
+(def- xaf-cleanup-and-exit-opt ((td (? str)) (t0 any) (ok-p any) (msg str) (keep-work bool)) -> i64 (!io !exec)
+  (let ((ms (xaf-ms-since t0))
+        (preserve (and (not ok-p) keep-work)))
+    (if (and (not preserve) (not (null td)) (fx> (len td) 0) (fx= (at td 0) 47))
+      (sys-exec (list "/bin/rm" "-rf" "--" td) "")
+      nil)
     (if ok-p
       (progn
         (if (stringp ok-p)
@@ -2658,7 +2702,58 @@
         0)
       (progn
         (print (cat "FUZZ FAIL (" (str ms) " ms): " msg))
+        (if (and preserve (not (null td)) (fx> (len td) 0))
+          (print (cat "  reproducer workspace preserved at: " td))
+          nil)
         1))))
+
+;; Default workspace cleanup/exit honoring ALIEN_FUZZ_KEEP_WORK=1 on failure (zero leak by default).
+(def xaf-cleanup-and-exit ((td (? str)) (t0 any) (ok-p any) (msg str)) -> i64 (!io !fs-ro !exec !try)
+  (xaf-cleanup-and-exit-opt td t0 ok-p msg (equal (xaf-getenv "ALIEN_FUZZ_KEEP_WORK") "1")))
+
+;; Finalize a completed fuzz run: fail closed when explicit --lean-oracle executed 0 checks, surface IR skips, and print summary.
+(def- xaf-finish-run ((td str) (t0 any) (cfg xafz-cfg) (self-test bool) (count i64) (jit-n i64)
+                      (exp-lean-oracle bool) (lean-skip bool) (lean-skip-why str) (ir-skip bool)
+                      (skip-banner any) (keep-work bool) (rv (vec any))) -> i64 (!io !exec)
+  (let* ((run-err (at rv 0))
+         (lean-c1 (at rv 1))
+         (ir-c1 (at rv 2))
+         (air-c1 (at rv 3))
+         (t2-n (at rv 4))
+         (je-n (at rv 5))
+         (ir-sk (at rv 6))
+         (seed-s (str (get cfg "seed"))))
+    (cond
+      ((not (null run-err))
+       (xaf-cleanup-and-exit-opt td t0 nil (cat run-err " (seed=" seed-s ")") keep-work))
+      ((and exp-lean-oracle (fx<= lean-c1 0))
+       (xaf-cleanup-and-exit-opt td t0 nil
+         (cat "[FAIL] --lean-oracle requested but 0 Lean oracle comparisons executed (seed="
+              seed-s " count=" (str count) ")")
+         keep-work))
+      (t
+       (let* ((cur-n (if self-test (xaf-list-len (xaf-curated-cases)) 0))
+              (tot (fx+ (fx+ cur-n count) jit-n))
+              (ir-sk-note (cat "alien-ir-verify skipped " (str ir-sk) " sub-check(s)"))
+              (banner (if (fx> ir-sk 0)
+                        (if (stringp skip-banner) (cat skip-banner "; " ir-sk-note) ir-sk-note)
+                        skip-banner)))
+         (xaf-cleanup-and-exit-opt td t0 banner
+           (cat "cases=" (str tot)
+                " curated=" (str cur-n)
+                " random=" (str count)
+                " seed=" seed-s
+                " lean_oracles=" (str lean-c1)
+                (if lean-skip (cat "(SKIPPED: " lean-skip-why ")") "")
+                " air_eval=" (str air-c1)
+                " ir_verified=" (str ir-c1)
+                (if ir-skip "(SKIPPED: alien-ir-verify not found)" "")
+                " ir_skips=" (str ir-sk)
+                " jit_batch=" (str jit-n)
+                " tier2_seccomp=" (str t2-n)
+                " jit_eval=" (str je-n)
+                " mismatches=0 crashes=0")
+           keep-work))))))
 
 ;; Standalone alien-fuzz entrypoint: parse flags, preflight tools (failing closed on explicit --lean-bin/--lean/--lean-oracle), run serial/parallel suites, and report results.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
@@ -2754,41 +2849,19 @@
                       (cfg1 (put cfg0 "lean-bin" lean-bin))
                       (cfg2 (put cfg1 "lean-oracle" want-lean))
                       (cfg (put cfg2 "ir-verify" want-ir))
+                      (keep-work (or (not (null (get cfg0 "keep-workspace")))
+                                     (equal (xaf-getenv "ALIEN_FUZZ_KEEP_WORK") "1")))
                       (td-res (xaf-mktemp-dir)))
                  (if (null (car td-res))
                    (progn (print (cat "alien-fuzz: " (cdr td-res))) 1)
                    (let* ((td (cdr td-res))
                           (tr (xa-try
                                 (lambda () -> (vec any)
-                                  (bind ((run-err (? str)) (lean-c1 i64) (ir-c1 i64) (air-c1 i64) (t2-n i64) (je-n i64))
+                                  (bind ((run-err (? str)) (lean-c1 i64) (ir-c1 i64) (air-c1 i64) (t2-n i64) (je-n i64) (ir-sk i64))
                                     (if (fx<= jobs 1)
                                       (xaf-run-serial cfg td self-test count jit-n)
                                       (xaf-run-parallel cfg td self-test count jit-n jobs))
-                                    (vec run-err lean-c1 ir-c1 air-c1 t2-n je-n))))))
+                                    (vec run-err lean-c1 ir-c1 air-c1 t2-n je-n ir-sk))))))
                      (if (not (and (vecp tr) (eq (at tr 0) 'ok)))
-                       (xaf-cleanup-and-exit td t0 nil (cat "fuzz runtime error: " (str (vec-get-or tr 1 nil))))
-                       (let* ((rv (at tr 1))
-                              (run-err (at rv 0))
-                              (lean-c1 (at rv 1))
-                              (ir-c1 (at rv 2))
-                              (air-c1 (at rv 3))
-                              (t2-n (at rv 4))
-                              (je-n (at rv 5)))
-                         (if (not (null run-err))
-                           (xaf-cleanup-and-exit td t0 nil run-err)
-                           (let* ((cur-n (if self-test (xaf-list-len (xaf-curated-cases)) 0))
-                                  (tot (fx+ (fx+ cur-n count) jit-n)))
-                             (xaf-cleanup-and-exit td t0 skip-banner
-                               (cat "cases=" (str tot)
-                                    " curated=" (str cur-n)
-                                    " random=" (str count)
-                                    " seed=" (str (get cfg "seed"))
-                                    " lean_oracles=" (str lean-c1)
-                                    (if lean-skip (cat "(SKIPPED: " lean-skip-why ")") "")
-                                    " air_eval=" (str air-c1)
-                                    " ir_verified=" (str ir-c1)
-                                    (if ir-skip "(SKIPPED: alien-ir-verify not found)" "")
-                                    " jit_batch=" (str jit-n)
-                                    " tier2_seccomp=" (str t2-n)
-                                    " jit_eval=" (str je-n)
-                                    " mismatches=0 crashes=0")))))))))))))))))))
+                       (xaf-cleanup-and-exit-opt td t0 nil (cat "fuzz runtime error: " (str (vec-get-or tr 1 nil)) " (seed=" (str (get cfg "seed")) ")") keep-work)
+                       (xaf-finish-run td t0 cfg self-test count jit-n exp-lean-oracle lean-skip lean-skip-why ir-skip skip-banner keep-work (at tr 1))))))))))))))))

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 60 fns, 0 structs | 13 effectful]
+// [Alien pure view (rust) | 60 fns, 0 structs | 14 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -475,39 +475,6 @@ fn xa_acr_c_patch_max_frame(xs: Val, mf: Val, acc: Val) -> Val {
     }
 }
 
-/// Filter out legacy rt_acr_epoll_wait_fd from dirty-io forms (replaced by acr-reactor.aln).
-pub fn xa_acr_c_drop_dio_epoll_forms(forms: Val, acc: Val) -> Val {
-    if forms.is_none() {
-        reverse(acc)
-    } else {
-        let f = head(forms);
-        let is_ep = (
-            pairp(f) &&
-            (
-                (xa_air_rt_kw_str(head(f)) == "routine") &&
-                (pairp(tail(f)) && (nth(1, f) == "rt_acr_epoll_wait_fd"))
-            )
-        );
-        xa_acr_c_drop_dio_epoll_forms(tail(forms), (if al_truthy(&(is_ep)) { acc } else { cons(f, acc) }))
-    }
-}
-
-/// Filter out legacy rt_acr_epoll_wait_fd from dirty-io expected-sigs (replaced by acr-reactor.aln).
-pub fn xa_acr_c_drop_dio_epoll_sigs(sigs: Val, acc: Val) -> Val {
-    if sigs.is_none() {
-        reverse(acc)
-    } else {
-        let s = head(sigs);
-        xa_acr_c_drop_dio_epoll_sigs(tail(sigs), (if (head(s) == "rt_acr_epoll_wait_fd") { acc } else { cons(s, acc) }))
-    }
-}
-
-/// Emit legacy x86-64 rt_acr_sys_epoll_wait stub solely to satisfy dead op 9 in untouched acr-dirty-io.aln.
-// local
-fn xa_acr_c_legacy_epoll_wait_asm() -> Val {
-    reverse(xa_asm(None, label("rt_acr_sys_epoll_wait"), mov_rr(10, 1), mov_ri(0, 232), syscall(), ret()))
-}
-
 /// Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation.
 // local
 fn xa_acr_c_full_manifest() -> Val {
@@ -519,19 +486,17 @@ fn xa_acr_c_full_manifest() -> Val {
 /// epoll_pwait2 return -ENOSYS without a syscall).
 // local
 fn xa_acr_c_full_manifest_r15(r15_p: Val) -> Val {
-    let dio_forms = xa_acr_c_drop_dio_epoll_forms(xa_acr_dio_forms(), None);
-    let dio_sigs = xa_acr_c_drop_dio_epoll_sigs(xa_acr_dio_expected_sigs(), None);
     let all_forms = xa_append_fast(
         xa_acr_rt_forms(),
         xa_append_fast(
-            dio_forms,
+            xa_acr_dio_forms(),
             xa_append_fast(xa_acr_reactor_forms(), xa_append_fast(xa_acr_par_forms(), xa_acr_lib_forms()))
         )
     );
     let all_sigs = xa_append_fast(
         xa_acr_rt_expected_sigs(),
         xa_append_fast(
-            dio_sigs,
+            xa_acr_dio_expected_sigs(),
             xa_append_fast(
                 xa_acr_reactor_expected_sigs(),
                 xa_append_fast(xa_acr_par_expected_sigs(), xa_acr_lib_expected_sigs())
@@ -540,22 +505,13 @@ fn xa_acr_c_full_manifest_r15(r15_p: Val) -> Val {
     );
     let all_asm = xa_append_fast(
         (if al_truthy(&(r15_p)) { xa_acr_rt_asm_ir_r15() } else { xa_acr_rt_asm_ir() }),
-        xa_append_fast(
-            if al_truthy(&(r15_p)) {
-                xa_acr_reactor_x64_asm_ir_android()
-            } else {
-                xa_acr_reactor_x64_asm_ir()
-            },
-            xa_acr_c_legacy_epoll_wait_asm()
-        )
+        if al_truthy(&(r15_p)) {
+            xa_acr_reactor_x64_asm_ir_android()
+        } else {
+            xa_acr_reactor_x64_asm_ir()
+        }
     );
-    let all_roots = xa_append_fast(
-        xa_acr_rt_asm_roots(),
-        xa_append_fast(
-            xa_acr_reactor_asm_roots(true),
-            vec![vec!["rt_acr_sys_epoll_wait", vec!["i64", "i64", "i64", "i64"], vec!["i64"]]]
-        )
-    );
+    let all_roots = xa_append_fast(xa_acr_rt_asm_roots(), xa_acr_reactor_asm_roots(true));
     let all_data = xa_append_fast(
         xa_acr_rt_data_ir(),
         xa_append_fast(
@@ -605,12 +561,17 @@ pub fn xa_acr_front_opts(forms: Val, o2_p: Val, preempt_p: Val, jit_msg: Val, ca
         xa_acr_front(forms, o2_p, preempt_p, jit_msg)
     } else {
         let cmod00 = xa_air_prep_cmod_opts(forms, caps_str, true, None, true, o2_p, contracts, None, true);
-        let _bchk = xa_borp_acr_reject(cmod00);
         let cmod01 = (if dbg.is_none() { cmod00 } else { xa_cmod_upd(cmod00, _dbg, dbg) });
         let cmod0 = (if al_truthy(&(preempt_p)) { xa_cmod_with_acr_preempt(cmod01) } else { cmod01 });
         let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);
         let n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))));
-        let par_p = (xa_cmod_sandbox_p(cmod0).is_none() && (xa_cmod_caps(cmod0).is_none() && (n_f0 >= 160)));
+        let par_p = (
+            xa_cmod_sandbox_p(cmod0).is_none() &&
+            (
+                xa_cmod_caps(cmod0).is_none() &&
+                ((n_f0 >= 160) && xa_air_wproof_module_proposals_p(cmod0).is_none())
+            )
+        );
         let lw = xa_acr_c_front_lower(cmod0, top_fn, xa_air_build_fn_lbl_map(cmod0, top_fn), par_p);
         let cmod0b = nth(1, lw);
         let lmod = nth(3, lw);
@@ -1453,9 +1414,9 @@ fn xa_acr_lib_stop_routines() -> Val {
     ]
 }
 
-/// Return the --acr --lib memory teardown routines: reactor shards and fd tables, then scheduler and allocator state.
+/// Return the --acr --lib reactor teardown routines: shards, fd tables, scratch regions, hazard pins and staging slabs.
 // local
-fn xa_acr_lib_free_routines() -> Val {
+fn xa_acr_lib_free_reactor_routines() -> Val {
     vec![
         vec![
             sym("routine"),
@@ -1548,6 +1509,16 @@ fn xa_acr_lib_free_routines() -> Val {
                         sym("i64"),
                         vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_rbufs"]], 0]
                     ],
+                    vec![
+                        sym("pins"),
+                        sym("i64"),
+                        vec![
+                            sym("load"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_fd_pins_raw"]],
+                            0
+                        ]
+                    ],
                     vec![sym("i"), sym("i64"), 0]
                 ],
                 vec![
@@ -1586,6 +1557,11 @@ fn xa_acr_lib_free_routines() -> Val {
                     sym("if"),
                     vec![sym("!="), sym("rbufs"), 0],
                     vec![sym("call-void"), "rt_pal_munmap_raw", sym("rbufs"), 12451840]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), sym("pins"), 0],
+                    vec![sym("call-void"), "rt_pal_munmap_raw", sym("pins"), 4096]
                 ],
                 vec![
                     sym("let"),
@@ -1717,6 +1693,20 @@ fn xa_acr_lib_free_routines() -> Val {
                 vec![
                     sym("store-rel"),
                     sym("i64"),
+                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_fd_pins"]],
+                    0,
+                    0
+                ],
+                vec![
+                    sym("store-rel"),
+                    sym("i64"),
+                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_fd_pins_raw"]],
+                    0,
+                    0
+                ],
+                vec![
+                    sym("store-rel"),
+                    sym("i64"),
                     vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_reactor_inited"]],
                     0,
                     0
@@ -1758,7 +1748,14 @@ fn xa_acr_lib_free_routines() -> Val {
                 ],
                 vec![sym("ret")]
             ]
-        ],
+        ]
+    ]
+}
+
+/// Return the --acr --lib scheduler and allocator teardown routines: word zeroer, magazine drains and sched free.
+// local
+fn xa_acr_lib_free_sched_routines() -> Val {
+    vec![
         vec![
             sym("routine"),
             "rt_acr_lib_zero_words",
@@ -1819,14 +1816,14 @@ fn xa_acr_lib_free_routines() -> Val {
                 vec![vec![sym("b"), sym("i64"), 0]],
                 vec![
                     sym("while"),
-                    vec![sym("<"), sym("b"), 4],
+                    vec![sym("<"), sym("b"), 6],
                     vec![
                         sym("let*"),
                         vec![
                             vec![
                                 sym("mslot"),
                                 sym("i64"),
-                                vec![sym("+"), sym("tc"), vec![sym("+"), 127536, vec![sym("shl"), sym("b"), 4]]]
+                                vec![sym("+"), sym("tc"), vec![sym("+"), 127792, vec![sym("shl"), sym("b"), 4]]]
                             ],
                             vec![sym("hd"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("mslot")], 0]],
                             vec![sym("sz"), sym("i64"), vec![sym("shl"), 65536, sym("b")]]
@@ -2217,13 +2214,6 @@ fn xa_acr_lib_gate_routines() -> Val {
             vec![
                 sym("store-rel"),
                 sym("i64"),
-                vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_end"]],
-                0,
-                0
-            ],
-            vec![
-                sym("store-rel"),
-                sym("i64"),
                 vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tcp_batches"]],
                 0,
                 0
@@ -2232,6 +2222,13 @@ fn xa_acr_lib_gate_routines() -> Val {
                 sym("store-rel"),
                 sym("i64"),
                 vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_tc_attached"]],
+                0,
+                0
+            ],
+            vec![
+                sym("store-rel"),
+                sym("i64"),
+                vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_nur_grown"]],
                 0,
                 0
             ],
@@ -2706,8 +2703,11 @@ pub fn xa_acr_lib_forms() -> Val {
         xa_append_fast(
             xa_acr_lib_stop_routines(),
             xa_append_fast(
-                xa_acr_lib_free_routines(),
-                xa_append_fast(xa_acr_lib_gate_routines(), xa_acr_lib_shutdown_routines())
+                xa_acr_lib_free_reactor_routines(),
+                xa_append_fast(
+                    xa_acr_lib_free_sched_routines(),
+                    xa_append_fast(xa_acr_lib_gate_routines(), xa_acr_lib_shutdown_routines())
+                )
             )
         )
     )
@@ -2840,6 +2840,25 @@ pub fn xa_acr_lib_shutdown_gate_x64(ir: Val, acc: Val) -> Val {
     }
 }
 
+/// Emit x86-64 CRC32C and SHA-NI trampolines only when referenced by rt-mod, opt-fns, or user-lfuncs.
+// local
+fn xa_acr_x64_shani_tramp_ir(t2: Val, rt_mod: Val, opt_fns: Val, user_lfuncs: Val) -> Val {
+    let refs = xa_air_rt_shake_scan_mod_fns(
+        xa_air_mod_funcs(rt_mod),
+        xa_air_rt_shake_scan_mod_fns(opt_fns, xa_air_rt_shake_scan_mod_fns(user_lfuncs, None))
+    );
+    let t2b = if (!(xa_air_rt_in_list_p("rt_crc32c_hw", refs)).is_none()) {
+        xa_rt_crc32c_hw_onto(t2)
+    } else {
+        t2
+    };
+    if (!(xa_air_rt_in_list_p("rt_sha256_blocks_shani", refs)).is_none()) {
+        xa_air_m4b_tramp_shani_only_ir(t2b)
+    } else {
+        t2b
+    }
+}
+
 /// Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15
 /// TC register (zero %gs / FSGSBASE / arch_prctl), the Linux epoll reactor over raw syscalls, every scheduler,
 /// reactor, dirty-I/O and node thread started by Bionic pthread_create through the machine-level tc-r15 trampoline.
@@ -2847,6 +2866,12 @@ pub fn xa_acr_lib_shutdown_gate_x64(ir: Val, acc: Val) -> Val {
 /// xa-obj-finish-x64 (object layout, .bss split); nursery-bytes sizes the main TC nursery of an executable.
 // !caps: (!jit !io !try)
 pub fn xa_acr_compile_x64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val, lib_p: Val, lib_pfx: Val, nursery_bytes: Val) -> Val {
+    xa_acr_compile_x64_obj_td_fpc(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nursery_bytes, None)
+}
+
+/// `xa-acr-compile-x64-obj-td` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback).
+// !caps: (!jit !io !try)
+pub fn xa_acr_compile_x64_obj_td_fpc(forms: Val, td: Val, o2_p: Val, preempt_p: Val, lib_p: Val, lib_pfx: Val, nursery_bytes: Val, fp_contract: Val) -> Val {
     let td0 = (if stringp(td) { xa_tgt_lookup(td) } else { td });
     let _tchk = if td0.is_none() {
         panic!("{}", concat("acr-compile-x64-obj: unknown target: ", td.to_string()))
@@ -2860,14 +2885,15 @@ pub fn xa_acr_compile_x64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val,
         panic!("{}", concat("acr-compile-x64-obj: not an x86-64 Android target: ", td.to_string()))
     };
     let pfx = (if stringp(lib_pfx) { lib_pfx } else { "" });
-    let s1 = xa_air_m4b_stage1_user_mt_opts(
+    let s1 = xa_air_m4b_stage1_user_mt_fpc(
         forms,
         "all",
         true,
         true,
         o2_p,
-        xa_mt_opts_mk(td1, true, lib_p, pfx, None, None),
-        preempt_p
+        xa_mt_opts_mk_cli(td1, true, lib_p, pfx, None, None, None),
+        preempt_p,
+        fp_contract
     );
     let top_fn = nth(0, s1);
     let fn_lbl_map0 = nth(1, s1);
@@ -2944,7 +2970,7 @@ pub fn xa_acr_compile_x64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val,
             let rt_dm = xa_air_build_data_map_loop(rt_mod_data, HashMap::new());
             let cmod0r = xa_air_preintern_data_loop(rt_mod_data, cmod0c);
             let pswap = xa_obj_x64_android_pthread_swap(true, xa_air_mod_funcs(rt_mod));
-            let rr = xa_obj_x64_compile_fns_td(head(pswap), rt_lbl_map, rt_dm, cmod0r, ra_tgt, td1, None);
+            let rr = xa_obj_x64_compile_rt_td(head(pswap), rt_lbl_map, rt_dm, cmod0r, ra_tgt, td1);
             let cmod1 = head(rr);
             let rt_irs = tail(rr);
             let opt_dm = xa_air_build_data_map_loop(opt_data, HashMap::new());
@@ -2959,11 +2985,9 @@ pub fn xa_acr_compile_x64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val,
             let t0 = xa_air_m4b_tramp_clo_ir_opts(None, true);
             let t1 = xa_air_m4b_tramp_try_unwind_ir_td(t0, true, (if al_truthy(&(lib_p)) { lib_p } else { has_ffi }));
             let t2 = xa_air_m4b_tramp_par_sb_ir_td(t1, true, true);
+            let t3 = xa_acr_x64_shani_tramp_ir(t2, rt_mod, opt_fns, user_lfuncs);
             let tramp_ir = xa_rt_ffi_bmi2_maybe_append(
-                xa_append_fast(
-                    xa_acr_c_gc_run_gate_x64(reverse(xa_air_m4b_tramp_shani_ir(t2)), None, None),
-                    tail(pswap)
-                ),
+                xa_append_fast(xa_acr_c_gc_run_gate_x64(reverse(t3), None, None), tail(pswap)),
                 rt_mod
             );
             let exp_ir = xa_be_x64_emit_export_c_tramps_td(exps, pfx, td1, fn_lbl_map, lib_p, user_lfuncs, u_irs);
@@ -3078,9 +3102,7 @@ pub fn xa_acr_compile_x64_obj_cli() -> Val {
         panic!("{}", "xa-acr-compile-x64-obj-cli: missing --file <path.aln>")
     };
     let forms = xa_obj_read_forms_loop(vec![file_path], None);
-    let __th_1 = xa_obj_main_nursery_bytes_td(opts.get("gc-size"), xa_tgt_lookup(tgt));
-    let __th_2 = xa_acr_compile_x64_obj_td(forms, tgt, o2, true, lib_p, lib_pfx, __th_1);
-    xa_acr_obj_write_outputs(opts, out_obj, __th_2)
+    xa_acr_obj_write_outputs(opts, out_obj, xa_acr_compile_x64_obj_td_fpc(forms, tgt, o2, true, lib_p, lib_pfx, xa_obj_main_nursery_bytes_td(opts.get("gc-size"), xa_tgt_lookup(tgt)), opts.get("fp-contract")))
 }
 
 /// Write an ACR object result (bytes . ffi) plus the optional --emit-header / --emit-modulemap outputs; returns out-obj.

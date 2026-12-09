@@ -38,9 +38,6 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
-  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
-}
 function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
@@ -110,7 +107,7 @@ export function xavCdClrPtr60(cd: unknown, mask: unknown): unknown {
  * so they stay tracked as addresses until overwritten with a non-address, and monotone joins preserve one-arm paths.
  */
 export function xavAmirFixedAdrMask(fpm: XaiFpMap): bigint {
-  if ((al_len(fpm) === 0n)) {
+  if (al_truthy(xavFpmBareP(fpm))) {
     return 12336n;
   } else {
     const nhr = al_map_get_or(fpm, 39n, 0n);
@@ -125,7 +122,7 @@ export function xavAmirFixedAdrMask(fpm: XaiFpMap): bigint {
 // local
 function xavAmirAdrRegP(r: bigint, amask: bigint, aux: bigint, fpm: XaiFpMap, cd: bigint): boolean {
   const b = xavBitm(r);
-  if ((al_len(fpm) === 0n)) {
+  if (al_truthy(xavFpmBareP(fpm))) {
     return al_bool((!(((12336n | (amask | (((aux >> 32n) & 65535n) | xavCdAdr(cd)))) & b) === 0n)));
   } else {
     return (
@@ -159,7 +156,7 @@ function xavAmirAdrAnyP(mask: bigint, amask: bigint, aux: bigint, fpm: XaiFpMap,
   if ((mask === 0n)) {
     return null;
   } else {
-    const emptyP = al_bool((al_len(fpm) === 0n));
+    const emptyP = xavFpmBareP(fpm);
     const fastMask = ((al_truthy(emptyP) ? 12336n : xavAmirFixedAdrMask(fpm)) | (amask | (((aux >> 32n) & 65535n) | (xavCdAdr(cd) | (al_truthy(emptyP) ? 0n : (al_map_get_or(fpm, 36n, 0n) | al_map_get_or(fpm, 37n, 0n)))))));
     if ((!((mask & fastMask) === 0n))) {
       return true;
@@ -342,7 +339,8 @@ function xavAmirAdrCdLoad(ins: readonly unknown[], op: bigint, st: XaiAmirSt, cd
         }
       }
     })();
-    if (((al_len(fpm) > 0n) && al_truthy(xavAmirTcbAnyWordP(xavI2(ins), xavI3(ins), w, fpm)))) {
+    if (((!al_truthy(xavFpmBareP(fpm))) &&
+      al_truthy(xavAmirTcbAnyWordP(xavI2(ins), xavI3(ins), w, fpm)))) {
       return ((cd & (clr ^ -1n)) | al_wrap(((wmask & 65487n) << 21n)));
     } else if (((cd & clr) === 0n)) {
       return cd;
@@ -436,13 +434,13 @@ function xavAmirAdrCdRmw(ins: readonly unknown[], op: bigint, st: XaiAmirSt, cd:
             );
           })()
       )
-  ) : ((al_truthy(xavCdK59P(cd)) && (al_len(fpm) > 0n)) ? xavAmirTcbAnyWordP(base, off, 8n, fpm) : null));
+  ) : ((al_truthy(xavCdK59P(cd)) && (!al_truthy(xavFpmBareP(fpm)))) ? xavAmirTcbAnyWordP(base, off, 8n, fpm) : null));
   const keepRax = ((op === 74n) ? xavAmirAdrRegP(0n, amask, aux, fpm, cd) : null);
   const setAdr = ((al_truthy(badLd) || al_truthy(keepRax)) ? al_wrap((db << 21n)) : 0n);
   const setP60 = (((op === 74n) && (!((xavCdPtr60(cd) & 1n) === 0n))) ? al_wrap((1n << 37n)) : 0n);
   const setK59 = (
     ((!al_truthy(xavCdK59P(cd))) &&
-      (al_len(fpm) > 0n) &&
+      (!al_truthy(xavFpmBareP(fpm))) &&
       al_truthy(xavAmirTcbAnyWordP(base, off, 8n, fpm)) &&
       al_truthy(xavAmirAdrTaintSrcP(src, rsp, framed, amask, aux, nfx, fpm, cd)))
       ? 36028797018963968n
@@ -615,7 +613,7 @@ function xavAmirAdrCdXmmLd(ins: readonly unknown[], op: bigint, st: XaiAmirSt, c
   })();
   if ((al_truthy(xavAmirAdrXmmLdBeP(be, xavI3(ins), w, framed, rslots)) ||
     (al_truthy(xavCdK59P(cd)) &&
-      (al_len(fpm) > 0n) &&
+      (!al_truthy(xavFpmBareP(fpm))) &&
       al_truthy(xavAmirTcbAnyWordP(xavI2(ins), xavI3(ins), w, fpm))))) {
     return (cd | 9007199254740992n);
   } else {
@@ -752,6 +750,10 @@ function xavAmirAdrCdStep(ins: readonly unknown[], prevIns: unknown, st: XaiAmir
     case 188n:
     case 190n:
     case 191n:
+    case 239n:
+    case 240n:
+    case 241n:
+    case 242n:
     {
       return cd;
     }
@@ -761,7 +763,7 @@ function xavAmirAdrCdStep(ins: readonly unknown[], prevIns: unknown, st: XaiAmir
     case 144n:
     {
       const fpm = al_at(st, 10n);
-      if (((al_len(fpm) === 0n) || al_truthy(xavCdK59P(cd)))) {
+      if ((al_truthy(xavFpmBareP(fpm)) || al_truthy(xavCdK59P(cd)))) {
         return cd;
       } else if ((al_truthy(xavAmirTcbAnyWordP(xavI1(ins), xavI2(ins), (() => {
           switch (op) {
@@ -1004,7 +1006,7 @@ function xavAmirAdrCdStep(ins: readonly unknown[], prevIns: unknown, st: XaiAmir
       const fpm = al_at(st, 10n);
       if ((al_truthy(xavCdK57P(cd)) &&
         (!al_truthy(xavCdK59P(cd))) &&
-        (al_len(fpm) > 0n) &&
+        (!al_truthy(xavFpmBareP(fpm))) &&
         al_truthy(xavAmirTcbAnyWordP(xavI1(ins), xavI2(ins), 1n, fpm)))) {
         return (cd | 36028797018963968n);
       } else {

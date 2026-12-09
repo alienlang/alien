@@ -1,0 +1,423 @@
+#!/usr/bin/env alien-run
+;;; bench/audio_rt/run_bench.aln -- matched-algorithm benchmark driver for audio_rt
+;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 7.2, 10.1, 10.2, 10.3, 10.5, and 10.6).
+;;; Emits W1 (adsp_w1_biquad8), W2 (adsp_w2_svf16), W3 (adsp_w3_synth64), and W6 (adsp_w6_comp_lim)
+;;; to freestanding C11 (`fused`, section 7.2 flags + `nm -u` audit) and audited wasm32 SIMD128 (`unfused`,
+;;; unshared & shared), generates golden 4x128 outputs from `audio_rt.sched`, compiles matched-algorithm
+;;; C++ scalar/SIMD/fast-math comparators natively and for wasm32, verifies 0-ULP bit-exact parity of BOTH
+;;; Alien and C++ arms against `audio_rt.sched` before timing, runs interleaved benchmarks on native x86-64,
+;;; V8 (Node), and JSC (Bun), and optionally writes `bench/audio_rt/results.json`.
+;;;
+;;; Usage:
+;;;   ./bench/audio_rt/run_bench.aln [--iters N] [--warmup N] [--rounds N] [--write] [--allow-partial]
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import audio_rt.ir :as ir)
+(import audio_rt.f32_exact :as fe)
+(import audio_rt.sched :as sc)
+(import audio_rt.kernels_w1 :as kw1)
+(import audio_rt.kernels_w2 :as kw2)
+(import audio_rt.emit_c11 :as c11)
+(import audio_rt.emit_wasm :as ew)
+(import audio_rt.manifest :as mf)
+
+;; Locate the Alien checkout root from `dir`.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "bench/audio_rt/cpp_matched.cc")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Parse CLI arguments (`--iters N`, `--warmup N`, `--rounds N`, `--write`, `--allow-partial`, `--help`).
+;; Returns `(list iters warmup rounds write-flag partial-flag help-flag err-msg)`.
+(def- parse-args ((args (list str)) (it i64) (wm i64) (rd i64) (wr i64) (pt i64) (hlp i64)) -> (list str)
+  (if (null args)
+    (list (str it) (str wm) (str rd) (str wr) (str pt) (str hlp) "")
+    (let ((a (car args)))
+      (cond
+        ((or (equal a "--help") (equal a "-h")) (list (str it) (str wm) (str rd) (str wr) (str pt) "1" ""))
+        ((equal a "--write") (parse-args (cdr args) it wm rd 1 pt hlp))
+        ((equal a "--allow-partial") (parse-args (cdr args) it wm rd wr 1 hlp))
+        ((and (equal a "--iters") (not (null (cdr args))))
+         (let ((v (s/parse-uint (nth 1 args))))
+           (if (and (not (null v)) (fx>= v 100) (fx<= v 10000000))
+             (parse-args (cdr (cdr args)) v wm rd wr pt hlp)
+             (list "" "" "" "" "" "" "invalid --iters (must be 100..10000000)"))))
+        ((and (equal a "--warmup") (not (null (cdr args))))
+         (let ((v (s/parse-uint (nth 1 args))))
+           (if (and (not (null v)) (fx>= v 0) (fx<= v 1000000))
+             (parse-args (cdr (cdr args)) it v rd wr pt hlp)
+             (list "" "" "" "" "" "" "invalid --warmup (must be 0..1000000)"))))
+        ((and (equal a "--rounds") (not (null (cdr args))))
+         (let ((v (s/parse-uint (nth 1 args))))
+           (if (and (not (null v)) (fx>= v 1) (fx<= v 20))
+             (parse-args (cdr (cdr args)) it wm v wr pt hlp)
+             (list "" "" "" "" "" "" "invalid --rounds (must be 1..20)"))))
+        (t (list "" "" "" "" "" "" (cat "unknown argument: " a)))))))
+
+;; Format unsigned 32-bit int `u` as 8-char lowercase hex.
+(def- hex32 ((u i64)) -> str
+  (let* ((hx "0123456789abcdef")
+         (dig (lambda ((sh i64)) -> str
+                (let ((d (fxand (fxshr u sh) 15)))
+                  (sub hx d (fx+ d 1))))))
+    (cat (dig 28) (dig 24) (dig 20) (dig 16) (dig 12) (dig 8) (dig 4) (dig 0))))
+
+;; Accumulate hex32 strings for `rem`.
+(def- fmt-ref-loop ((rem (list f64)) (acc (list str))) -> str
+  (if (null rem) (cat (s/join-nonempty (reverse acc) " ") "\n")
+    (fmt-ref-loop (cdr rem) (cons (hex32 (fe/f32-bits (car rem))) acc))))
+
+;; Format a channel's 128 f32 outputs as `"TAG h0 h1 ...\n"`.
+(def- fmt-ref-line ((tag str) (xs (list f64))) -> str
+  (fmt-ref-loop xs (list tag)))
+
+;; Deterministic rational input channel matching `bench_native.c` and `bench_wasm.mjs`.
+(def- make-sig ((mul i64) (add i64) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i 128) (reverse acc)
+    (let* ((m (fx- (fx* 2 (mod (fx+ (fx* i mul) add) 16)) 15))
+           (v (fe/f32-round (* (fe/int-to-f64 m) 0.05))))
+      (make-sig mul add (fx+ i 1) (cons v acc)))))
+
+;; Recursive block runner returning ALL `n` blocks' output channels in order `0 .. n - 1`.
+(def- sched-blocks-all ((p sc/Program) (ins (list (list f64))) (k i64) (cur sc/SchedState)
+                        (acc (list (list (list f64))))) -> (list (list (list f64)))
+  (if (fx<= k 0) (reverse acc)
+    (let ((out (sc/sched-process p cur ins 128)))
+      (if (not (fx= (sc/schedout-status out) (sc/ADSP-OK)))
+        (error (cat "sched-process failed: " (str (sc/schedout-status out))))
+        (sched-blocks-all p ins (fx- k 1) (sc/schedout-state out) (cons (sc/schedout-outs out) acc))))))
+
+;; Advance `audio_rt.sched` for `n` blocks of 128 frames and return all `n` blocks' output channels.
+(def- sched-run-blocks ((p sc/Program) (ins (list (list f64))) (n i64)) -> (list (list (list f64)))
+  (let ((init-out (sc/sched-init p (sc/sched-empty p) 48000)))
+    (if (not (fx= (car init-out) (sc/ADSP-OK)))
+      (error (cat "sched-init failed: " (str (car init-out))))
+      (sched-blocks-all p ins n (cdr init-out) nil))))
+
+;; Format all blocks `t = 0 ..` for mono (`tag0`) or stereo (`tag0`, `tag1`) output sequences.
+(def- fmt-blocks-1 ((tag0 str) (blks (list (list (list f64)))) (t0 i64) (acc str)) -> str
+  (if (null blks) acc
+    (fmt-blocks-1 tag0 (cdr blks) (fx+ t0 1)
+                  (cat acc (fmt-ref-line (cat tag0 "_" (str t0)) (nth 0 (car blks)))))))
+
+;; Format all stereo blocks `t = 0 ..` (`tag0_t` followed by `tag1_t`).
+(def- fmt-blocks-2 ((tag0 str) (tag1 str) (blks (list (list (list f64)))) (t0 i64) (acc str)) -> str
+  (if (null blks) acc
+    (fmt-blocks-2 tag0 tag1 (cdr blks) (fx+ t0 1)
+                  (cat acc (fmt-ref-line (cat tag0 "_" (str t0)) (nth 0 (car blks)))
+                       (fmt-ref-line (cat tag1 "_" (str t0)) (nth 1 (car blks)))))))
+
+;; Compute and write golden `audio_rt.sched` 4x128 (512 frames) reference hex lines for W1, W2, W3, W6.
+(def- write-sched-refs ((path str) (fused bool)) -> i64 !fs
+  (let* ((in0 (make-sig 5 1 0 nil))
+         (in1 (make-sig 7 3 0 nil))
+         (o1 (sched-run-blocks (kw1/w1-biquad8 fused) (list in0 in1) 4))
+         (o2 (sched-run-blocks (kw1/w2-svf16 fused) (list in0) 4))
+         (o3 (sched-run-blocks (kw2/w3-synth64 fused) nil 4))
+         (o6 (sched-run-blocks (kw2/w6-comp-lim fused) (list in0 in1) 4))
+         (txt (cat (fmt-blocks-2 "W1_L" "W1_R" o1 0 "")
+                   (fmt-blocks-1 "W2_O" o2 0 "")
+                   (fmt-blocks-2 "W3_L" "W3_R" o3 0 "")
+                   (fmt-blocks-2 "W6_L" "W6_R" o6 0 ""))))
+    (progn (write-file path txt) 0)))
+
+;; Emit a Program's C11 `.c` and `.h` into `tdir`.
+(def- emit-c11-files ((tdir str) (p sc/Program)) -> i64 !fs
+  (let ((nm (ir/kernel-name (sc/program-kernel p))))
+    (match (c11/emit-c11 p)
+      ((res/Err m) (error (cat "emit-c11(" nm "): " m)))
+      ((res/Ok src)
+       (match (c11/emit-c11-header p)
+         ((res/Err m) (error (cat "emit-c11-header(" nm "): " m)))
+         ((res/Ok hdr)
+          (progn
+            (write-file (sh/path-join tdir (cat nm ".c")) src)
+            (write-file (sh/path-join tdir (cat nm ".h")) hdr)
+            0)))))))
+
+;; Emit a Program's audited unshared + shared `.wasm` files into `tdir` under stem `key`.
+(def- emit-wasm-files ((tdir str) (key str) (p sc/Program)) -> i64 !fs
+  (match (ew/emit-wasm p nil)
+    ((res/Err m) (error (cat "emit-wasm(" key ", unshared): " m)))
+    ((res/Ok bu)
+     (match (ew/emit-wasm p t)
+       ((res/Err m) (error (cat "emit-wasm(" key ", shared): " m)))
+       ((res/Ok bs)
+        (progn
+          (write-file (sh/path-join tdir (cat key "_u.wasm")) bu)
+          (write-file (sh/path-join tdir (cat key "_s.wasm")) bs)
+          0))))))
+
+;; Run a command and fail with diagnostics on non-zero exit.
+(def- must-exec ((argv (list str)) (label str)) -> str (!exec)
+  (let* ((r (sh/exec-cmd argv ""))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2)))
+    (if (fx= rc 0) out (error (cat label " failed (rc=" (str rc) "):\n" out "\n" err)))))
+
+;; Read a trimmed one-line command output, or fallback if command fails.
+(def- try-line ((argv (list str)) (fb str)) -> str (!exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      (let* ((t0 (s/trim (at r 1)))
+             (nl (string-find t0 "\n" 0)))
+        (if (fx< nl 0) t0 (sub t0 0 nl)))
+      fb)))
+
+;; Read host loadavg string from `/proc/loadavg`, or `"unknown"`.
+(def- read-loadavg () -> str (!fs-ro)
+  (if (sh/file-p "/proc/loadavg") (s/trim (read-file "/proc/loadavg")) "unknown"))
+
+;; Scan `/proc/cpuinfo` lines for the first `model name : ...` value.
+(def- find-cpu-model ((ls (list str))) -> str
+  (if (null ls) "unknown"
+    (let ((ln (car ls)))
+      (if (and (s/contains ln "model name") (s/contains ln ":"))
+        (s/trim (sub ln (fx+ (string-find ln ":" 0) 1) (len ln)))
+        (find-cpu-model (cdr ls))))))
+
+;; Extract first CPU model name from `/proc/cpuinfo`, or `"unknown"`.
+(def- read-cpu-model () -> str (!fs-ro)
+  (if (not (sh/file-p "/proc/cpuinfo")) "unknown"
+    (find-cpu-model (s/split-lines (read-file "/proc/cpuinfo")))))
+
+;; Scan `/proc/cpuinfo` lines for exact whitespace-delimited token `flag` in a `flags : ...` line.
+(def- find-cpu-flag ((ls (list str)) (flag str)) -> bool
+  (if (null ls) nil
+    (let ((ln (s/trim (car ls))))
+      (if (and (s/starts-with ln "flags") (s/contains ln ":"))
+        (let* ((rhs (sub ln (fx+ (string-find ln ":" 0) 1) (len ln)))
+               (toks (s/split-ws rhs)))
+          (not (null (member flag toks))))
+        (find-cpu-flag (cdr ls) flag)))))
+
+;; Word-boundary check for CPU feature flag `flag` in `/proc/cpuinfo` `flags : ...` lines.
+(def- host-cpu-flag ((flag str)) -> bool (!fs-ro)
+  (if (not (sh/file-p "/proc/cpuinfo")) nil
+    (find-cpu-flag (s/split-lines (read-file "/proc/cpuinfo")) flag)))
+
+;; Locate `nm` (or `llvm-nm`) for the section 7.2 freestanding zero-undefined-symbol audit.
+(def- find-nm () -> (? str) (!fs-ro !exec)
+  (let ((n1 (sh/which "nm")))
+    (if (and (not (null n1)) (not (equal n1 ""))) n1
+      (let ((n2 (sh/which "llvm-nm")))
+        (if (and (not (null n2)) (not (equal n2 ""))) n2 nil)))))
+
+;; Audit an Alien freestanding C11 object file via `nm-bin -u` for zero undefined symbols (section 7.2).
+(def- audit-freestanding-obj ((nm-bin str) (obj str)) -> i64 (!exec)
+  (let ((u (s/trim (must-exec (list nm-bin "-u" obj) (cat "nm -u " obj)))))
+    (if (equal u "") 0 (error (cat "freestanding audit failed (" obj ") has undefined symbols:\n" u)))))
+
+;; Build and execute the native benchmark, returning `(pair json-or-null nm-audited-bool)`.
+(def- run-native ((root str) (tdir str) (ref-path str) (iters i64) (warmup i64) (rounds i64))
+    -> (pair str bool) (!io !fs !fs-ro !exec)
+  (let ((cc (sh/which "clang"))
+        (cxx (sh/which "clang++"))
+        (nm-bin (find-nm)))
+    (if (or (null cc) (equal cc "") (null cxx) (equal cxx ""))
+      (progn (print "[SKIP] native benchmark (native_x86_64): clang/clang++ not found") (cons "null" nil))
+      (let* ((hw-flags (append (if (host-cpu-flag "fma") (list "-mfma") nil)
+                               (if (host-cpu-flag "avx2") (list "-mavx2") nil)))
+             ;; Exact section 7.2 freestanding release flags for Alien C11 kernels:
+             (c-base (append (list cc "-std=c11" "-O2" "-ffreestanding" "-fno-builtin"
+                                   "-fno-strict-aliasing" "-fno-unwind-tables"
+                                   "-fno-asynchronous-unwind-tables" "-fno-stack-protector"
+                                   "-fvisibility=hidden" "-ffp-contract=off" "-fno-fast-math"
+                                   "-fno-math-errno" "-Wall" "-Wextra" "-Werror"
+                                   (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir))
+                             hw-flags))
+             (o1 (sh/path-join tdir "w1.o")) (o2 (sh/path-join tdir "w2.o"))
+             (o3 (sh/path-join tdir "w3.o")) (o6 (sh/path-join tdir "w6.o"))
+             (_c1 (must-exec (append c-base (list "-c" (sh/path-join tdir "adsp_w1_biquad8.c") "-o" o1)) "clang w1"))
+             (_c2 (must-exec (append c-base (list "-c" (sh/path-join tdir "adsp_w2_svf16.c") "-o" o2)) "clang w2"))
+             (_c3 (must-exec (append c-base (list "-c" (sh/path-join tdir "adsp_w3_synth64.c") "-o" o3)) "clang w3"))
+             (_c6 (must-exec (append c-base (list "-c" (sh/path-join tdir "adsp_w6_comp_lim.c") "-o" o6)) "clang w6"))
+             (nm-ok (if (null nm-bin)
+                      (progn (print "[SKIP] freestanding nm -u audit: nm/llvm-nm not found") nil)
+                      (progn
+                        (audit-freestanding-obj nm-bin o1)
+                        (audit-freestanding-obj nm-bin o2)
+                        (audit-freestanding-obj nm-bin o3)
+                        (audit-freestanding-obj nm-bin o6)
+                        t)))
+             (cpp-src (sh/path-join root "bench/audio_rt/cpp_matched.cc"))
+             (_p1 (must-exec (append (list cxx "-std=c++17" "-O3" "-ffp-contract=off" "-fno-fast-math" "-DADSP_FUSED=1"
+                                           "-Wall" "-Wextra" "-Werror")
+                                     (append hw-flags (list "-c" cpp-src "-o" (sh/path-join tdir "cpp_m.o"))))
+                             "clang++ matched"))
+             (_p2 (must-exec (append (list cxx "-std=c++17" "-O3" "-ffast-math" "-DADSP_FUSED=1" "-DADSP_FM_BUILD"
+                                           "-Wall" "-Wextra" "-Werror")
+                                     (append hw-flags (list "-c" cpp-src "-o" (sh/path-join tdir "cpp_fm.o"))))
+                             "clang++ fast-math"))
+             (bin (sh/path-join tdir "bench_native"))
+             (_lk (must-exec (list cc "-std=c11" "-O3" "-Wall" "-Wextra" "-Werror"
+                                   (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir)
+                                   (sh/path-join root "bench/audio_rt/bench_native.c")
+                                   o1 o2 o3 o6 (sh/path-join tdir "cpp_m.o") (sh/path-join tdir "cpp_fm.o")
+                                   "-lm" "-o" bin)
+                             "link bench_native"))
+             (out (s/trim (must-exec (list bin "--iters" (str iters) "--warmup" (str warmup)
+                                           "--rounds" (str rounds) "--ref" ref-path)
+                                     "bench_native"))))
+        (cons out nm-ok)))))
+
+;; Run `bench_wasm.mjs` on `eng-name` (`node` or `bun`), or emit `[SKIP]` if unavailable.
+(def- run-wasm-engine ((root str) (spec-path str) (eng-name str) (iters i64) (warmup i64) (rounds i64))
+    -> str (!io !fs-ro !exec)
+  (if-some (bin (sh/which eng-name))
+    (if (equal bin "")
+      (progn (print (cat "[SKIP] wasm32 engine benchmark (" eng-name "): not found on PATH")) "null")
+      (s/trim (must-exec (list bin (sh/path-join root "bench/audio_rt/bench_wasm.mjs")
+                               spec-path (str iters) (str warmup) (str rounds))
+                         (cat "bench_wasm(" eng-name ")"))))
+    (progn (print (cat "[SKIP] wasm32 engine benchmark (" eng-name "): not found on PATH")) "null")))
+
+;; Probe whether `cxx` supports `--target=wasm32 -msimd128` and `<wasm_simd128.h>` on a trivial 2-line file.
+;; Only missing target support yields `[SKIP]`; actual `cpp_matched.cc` compilation always uses `must-exec`.
+(def- probe-wasm-simd128 ((cxx str) (tdir str)) -> bool (!fs !exec)
+  (let* ((psrc (sh/path-join tdir "wasm_probe.cc"))
+         (pobj (sh/path-join tdir "wasm_probe.o"))
+         (_w (write-file psrc "#include <wasm_simd128.h>\nextern \"C\" v128_t adsp_probe(v128_t x) { return x; }\n"))
+         (r (sh/exec-cmd (list cxx "--target=wasm32" "-msimd128" "-std=c++17" "-O2" "-nostdlib" "-c" psrc "-o" pobj) "")))
+    (fx= (at r 0) 0)))
+
+;; Run full benchmark suite inside temporary directory `tdir`.
+(def- run-all ((root str) (tdir str) (iters i64) (warmup i64) (rounds i64) (do-write bool) (allow-partial bool)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((load-before (read-loadavg))
+         (ref-fused (sh/path-join tdir "refs_fused.txt"))
+         (ref-unfused (sh/path-join tdir "refs_unfused.txt"))
+         (_rf (write-sched-refs ref-fused t))
+         (_ru (write-sched-refs ref-unfused nil))
+         (_e1 (emit-c11-files tdir (kw1/w1-biquad8 t)))
+         (_e2 (emit-c11-files tdir (kw1/w2-svf16 t)))
+         (_e3 (emit-c11-files tdir (kw2/w3-synth64 t)))
+         (_e6 (emit-c11-files tdir (kw2/w6-comp-lim t)))
+         (_w1 (emit-wasm-files tdir "w1" (kw1/w1-biquad8 nil)))
+         (_w2 (emit-wasm-files tdir "w2" (kw1/w2-svf16 nil)))
+         (_w3 (emit-wasm-files tdir "w3" (kw2/w3-synth64 nil)))
+         (_w6 (emit-wasm-files tdir "w6" (kw2/w6-comp-lim nil)))
+         (cxx (sh/which "clang++"))
+         (has-cxx (and (not (null cxx)) (not (equal cxx ""))))
+         (node-bin (sh/which "node"))
+         (bun-bin (sh/which "bun"))
+         (has-js (or (and (not (null node-bin)) (not (equal node-bin "")))
+                     (and (not (null bun-bin)) (not (equal bun-bin "")))))
+         (cpp-wobj (sh/path-join tdir "cpp_wasm.o"))
+         (wasm-cc-ok
+           (cond
+             ((not has-cxx)
+              (progn (print "[SKIP] wasm32 engine benchmark (wasm32_v8_node): clang++ not found")
+                     (print "[SKIP] wasm32 engine benchmark (wasm32_jsc_bun): clang++ not found")
+                     nil))
+             ((not has-js) nil)
+             ((not (probe-wasm-simd128 (or cxx "") tdir))
+              (progn (print "[SKIP] wasm32 engine benchmark (wasm32_v8_node): clang++ lacks wasm32/simd128 target")
+                     (print "[SKIP] wasm32 engine benchmark (wasm32_jsc_bun): clang++ lacks wasm32/simd128 target")
+                     nil))
+             (t (progn
+                  (must-exec (list (or cxx "") "--target=wasm32" "-msimd128" "-std=c++17" "-O3"
+                                   "-ffp-contract=off" "-fno-fast-math" "-DADSP_FUSED=0"
+                                   "-fno-exceptions" "-fno-rtti" "-nostdlib" "-Wall" "-Wextra" "-Werror"
+                                   "-c" (sh/path-join root "bench/audio_rt/cpp_matched.cc") "-o" cpp-wobj)
+                             "clang++ wasm32 SIMD128")
+                  t))))
+         (spec-path (sh/path-join tdir "wasm_bench_spec.json"))
+         (_ws (write-file spec-path
+                (cat "{\"cpp_wasm_obj\":\"" (mf/json-escape cpp-wobj)
+                     "\",\"refs_path\":\"" (mf/json-escape ref-unfused)
+                     "\",\"w1_u\":\"" (mf/json-escape (sh/path-join tdir "w1_u.wasm"))
+                     "\",\"w1_s\":\"" (mf/json-escape (sh/path-join tdir "w1_s.wasm"))
+                     "\",\"w2_u\":\"" (mf/json-escape (sh/path-join tdir "w2_u.wasm"))
+                     "\",\"w2_s\":\"" (mf/json-escape (sh/path-join tdir "w2_s.wasm"))
+                     "\",\"w3_u\":\"" (mf/json-escape (sh/path-join tdir "w3_u.wasm"))
+                     "\",\"w3_s\":\"" (mf/json-escape (sh/path-join tdir "w3_s.wasm"))
+                     "\",\"w6_u\":\"" (mf/json-escape (sh/path-join tdir "w6_u.wasm"))
+                     "\",\"w6_s\":\"" (mf/json-escape (sh/path-join tdir "w6_s.wasm")) "\"}\n")))
+         (nat-res (run-native root tdir ref-fused iters warmup rounds))
+         (nat-json (car nat-res))
+         (nm-audited (cdr nat-res))
+         (v8-json
+           (cond
+             (wasm-cc-ok
+              (run-wasm-engine root spec-path "node" iters warmup rounds))
+             ((and has-cxx (not has-js))
+              (run-wasm-engine root spec-path "node" iters warmup rounds))
+             (t "null")))
+         (jsc-json
+           (cond
+             (wasm-cc-ok
+              (run-wasm-engine root spec-path "bun" iters warmup rounds))
+             ((and has-cxx (not has-js))
+              (run-wasm-engine root spec-path "bun" iters warmup rounds))
+             (t "null")))
+         (load-after (read-loadavg))
+         (uname-sm (try-line (list "uname" "-s" "-m") "unknown"))
+         (cpu-mod (read-cpu-model))
+         (has-fma (host-cpu-flag "fma"))
+         (has-avx2 (host-cpu-flag "avx2"))
+         (hw-str (s/trim (cat (if has-fma "-mfma " "") (if has-avx2 "-mavx2" ""))))
+         (clang-v (try-line (list (or (sh/which "clang") "clang") "--version") "unavailable"))
+         (node-v (try-line (list (or node-bin "node") "--version") "unavailable"))
+         (bun-v (try-line (list (or bun-bin "bun") "--version") "unavailable"))
+         (partial-p (or (equal nat-json "null") (not nm-audited) (equal v8-json "null") (equal jsc-json "null")))
+         (full-json
+           (cat "{\n"
+                "  \"schema\": \"adsp-bench-results-v1\",\n"
+                "  \"tier\": \"LINUX\",\n"
+                "  \"note\": \"Linux host development indicators and V8/JSC engine tests (section 10.5); native ARM64/Apple Silicon and browser headlines land in Waves 3-6. Native Alien times the full public _process ABI (header/ring/IO copies/W1 history); Wasm Alien times the full _process ABI over pre-populated linear-memory IO buffers; C++ arms time bare DSP functions.\",\n"
+                "  \"freestanding_nm_audit\": " (if nm-audited "true" "false") ",\n"
+                "  \"platform\": { \"uname\": \"" (mf/json-escape uname-sm)
+                "\", \"cpu_model\": \"" (mf/json-escape cpu-mod)
+                "\", \"host_fma\": " (if has-fma "true" "false")
+                ", \"host_avx2\": " (if has-avx2 "true" "false") " },\n"
+                "  \"flags\": { \"alien_c11\": \"-std=c11 -O2 -ffreestanding -fno-builtin -fno-strict-aliasing -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-stack-protector -fvisibility=hidden -ffp-contract=off -fno-fast-math -fno-math-errno "
+                (mf/json-escape hw-str) "\", \"cpp_matched\": \"-std=c++17 -O3 -ffp-contract=off -fno-fast-math -DADSP_FUSED=1 "
+                (mf/json-escape hw-str) "\", \"cpp_fastmath\": \"-std=c++17 -O3 -ffast-math -DADSP_FUSED=1 "
+                (mf/json-escape hw-str) "\", \"cpp_wasm32\": \"--target=wasm32 -msimd128 -std=c++17 -O3 -ffp-contract=off -fno-fast-math -DADSP_FUSED=0 -fno-exceptions -fno-rtti -nostdlib\" },\n"
+                "  \"tools\": { \"clang\": \"" (mf/json-escape clang-v)
+                "\", \"node\": \"" (mf/json-escape node-v)
+                "\", \"bun\": \"" (mf/json-escape bun-v) "\" },\n"
+                "  \"host_load\": { \"before\": \"" (mf/json-escape load-before)
+                "\", \"after\": \"" (mf/json-escape load-after) "\" },\n"
+                "  \"native_x86_64\": " nat-json ",\n"
+                "  \"wasm32_v8_node\": " v8-json ",\n"
+                "  \"wasm32_jsc_bun\": " jsc-json "\n"
+                "}\n")))
+    (cond
+      ((and do-write partial-p (not allow-partial))
+       (progn (print-err "run_bench.aln: refusing --write with skipped cohorts (pass --allow-partial to override)") 1))
+      (do-write
+       (let ((out-path (sh/path-join root "bench/audio_rt/results.json")))
+         (progn
+           (write-file out-path full-json)
+           (print (cat "[OK] wrote " out-path))
+           0)))
+      (t (progn (print full-json) 0)))))
+
+;; CLI entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((pa (parse-args (cdr (sys-argv)) 15000 2000 3 0 0 0))
+         (err (nth 6 pa))
+         (script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
+    (cond
+      ((not (equal err ""))
+       (progn (print-err (cat "run_bench.aln: " err)) 2))
+      ((equal (nth 5 pa) "1")
+       (progn (print "usage: run_bench.aln [--iters N] [--warmup N] [--rounds N] [--write] [--allow-partial]") 0))
+      ((null root)
+       (progn (print-err "run_bench.aln: could not locate Alien repo root") 1))
+      (t
+       (let ((it (or (s/parse-uint (nth 0 pa)) 15000))
+             (wm (or (s/parse-uint (nth 1 pa)) 2000))
+             (rd (or (s/parse-uint (nth 2 pa)) 3))
+             (wr (equal (nth 3 pa) "1"))
+             (pt (equal (nth 4 pa) "1")))
+         (sh/with-temp-dir "audio_rt_bench"
+           (lambda ((tdir str)) -> i64
+             (run-all root tdir it wm rd wr pt))))))))

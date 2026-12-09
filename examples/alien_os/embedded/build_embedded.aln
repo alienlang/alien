@@ -1,0 +1,1278 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_os/embedded/build_embedded.aln -- Build and measure T0/T1/T1-Enc embedded AlienFS targets
+;;;
+;;; Compiles an empty `--caps none` baseline, T0 (`embedded_min.aln`), T1 (`embedded_io.aln`),
+;;; and optional T1-Enc (`embedded_io_enc.aln` when present) to native x86-64 ELF, a `-g` standalone
+;;; companion ELF (verified `PT_LOAD`-identical to the delivered ELF for symbol-level `.text` and
+;;; zero-crypto auditing via `nm -S` or `objdump -t`),
+;;; and `wasm32-web` (`--wasm-embedded` + gzip, build-and-measure only). Executes native ELFs to verify
+;;; exit code 0, reports linked artifact byte deltas over baseline, separates total `.text`
+;;; (`text_all_bytes`), compiled Alien user/module `.text` (`text_user_bytes`), and `os_*`-only
+;;; module `.text` (`text_os_bytes`), and explicitly reports unbuilt targets/missing tools as [SKIP].
+
+(import sh :as sh)
+(import str :as s)
+
+;; Struct holding measured artifact sizes and `.text` symbol sums for one compiled target.
+(struct BuildMetrics
+  (name str) (elf-bytes i64) (elf-g-bytes i64) (wasm-bytes i64) (wasm-gz-bytes i64)
+  (wasm-fn-names i64) (wasm-crypto-fns i64) (wasm-sha256-fns i64)
+  (wasm-aead-seal-fns i64) (wasm-aead-open-fns i64) (wasm-os-crypto-fns i64)
+  (wasm-crypto-syms str) (wasm-val-ok bool)
+  (text-all-bytes i64) (text-user-bytes i64) (text-user-fns i64)
+  (text-os-bytes i64) (text-os-fns i64) (text-crypto-bytes i64) (text-crypto-fns i64)
+  (text-sha256-bytes i64) (text-sha256-fns i64)
+  (text-aead-seal-fns i64) (text-aead-open-fns i64) (text-os-crypto-fns i64)
+  (text-crypto-syms str) (run-rc i64))
+
+;; Abort with a diagnostic message if `ok` is false.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "build_embedded: " msg))))
+
+;; Locate repository root containing `Makefile` and `examples/alien_os/embedded`.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((and (sh/file-p (sh/path-join dir "Makefile"))
+          (sh/dir-p (sh/path-join dir "examples/alien_os/embedded")))
+     dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Parse one unsigned hexadecimal ASCII string into an i64, returning -1 on invalid input.
+(def- parse-hex-loop ((hs str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((c (byte hs i))
+           (d (cond
+                ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                ((and (fx>= c 97) (fx<= c 102)) (fx+ 10 (fx- c 97)))
+                ((and (fx>= c 65) (fx<= c 70)) (fx+ 10 (fx- c 65)))
+                (t -1))))
+      (if (fx< d 0) -1 (parse-hex-loop hs (fx+ i 1) n (fx+ (fx* acc 16) d))))))
+
+;; Parse a non-empty hexadecimal string to i64 (-1 on error).
+(def- parse-hex ((hs str)) -> i64
+  (if (fx= (len hs) 0) -1 (parse-hex-loop hs 0 (len hs) 0)))
+
+;; True iff a `-g` `.text` symbol is a compiled Alien user/module function (excluding runtime `rt_*`, `main`, `xa_init_program`).
+(def- user-text-sym-p ((sym-name str)) -> bool
+  (and (not (s/starts-with sym-name "rt_"))
+       (not (s/starts-with sym-name "m4b_"))
+       (not (equal sym-name "_start"))
+       (not (equal sym-name "main"))
+       (not (equal sym-name "xa_init_program"))))
+
+;; True iff a `-g` `.text` symbol belongs strictly to an `os_*` module (`os_sys/*`, `os_access*/*`, `os_fs_*/*`).
+(def- os-text-sym-p ((sym-name str)) -> bool
+  (and (s/starts-with sym-name "os_")
+       (s/contains sym-name "/")))
+
+;; True iff a linked ELF `.text` or Wasm function symbol belongs to keyed crypto, HMAC, AEAD, SHA-384/512,
+;; Keccak/SHA-3, ECC VM, PQC, or a crypto/TLS/X.509 module (explicitly preserving unkeyed `sha256` only).
+(def- crypto-text-sym-p ((sym-name str)) -> bool
+  (let ((lo (string-downcase sym-name)))
+    (or (s/contains lo "hmac")
+        (s/contains lo "aead")
+        (s/contains lo "_aes")
+        (s/contains lo "aes128")
+        (s/contains lo "aes256")
+        (s/contains lo "_gcm")
+        (s/contains lo "chacha")
+        (s/contains lo "poly1305")
+        (s/contains lo "sha512")
+        (s/contains lo "sha384")
+        (s/contains lo "keccak")
+        (s/contains lo "sha3")
+        (s/contains lo "_ecc")
+        (s/contains lo "x25519")
+        (s/contains lo "ed25519")
+        (s/contains lo "fe25519")
+        (s/contains lo "scalar25519")
+        (s/contains lo "p256")
+        (s/contains lo "_pqc")
+        (s/contains lo "mlkem")
+        (s/contains lo "mldsa")
+        (s/contains lo "slhdsa")
+        (s/contains lo "hpke")
+        (s/contains lo "pqmul")
+        (s/contains lo "_ntt")
+        (s/contains lo "hkdf")
+        (s/contains lo "pbkdf")
+        (s/contains lo "argon")
+        (s/contains lo "scrypt")
+        (s/contains lo "x509")
+        (s/contains lo "acr_tls")
+        (s/contains lo "acr_quic")
+        (s/contains lo "ghash")
+        (s/contains lo "cc_ctx")
+        (s/contains lo "pq_ntt")
+        (s/contains lo "crypto"))))
+
+;; True iff a linked ELF `.text` or Wasm symbol belongs to unkeyed SHA-256 (allowed in T1, forbidden in T0).
+(def- sha256-text-sym-p ((sym-name str)) -> bool
+  (let ((lo (string-downcase sym-name)))
+    (and (s/contains lo "sha256")
+         (not (s/contains lo "hmac")))))
+
+;; True iff `sym-name` is the exact RFC 8452 AES-256-GCM-SIV seal symbol required by AlienFS T1-Enc
+;; (`crypto_safe/aes256-gcm-siv-seal`; rejects misleading helper names and unrelated AEAD algorithms).
+(def- aead-seal-sym-p ((sym-name str)) -> bool
+  (equal sym-name "crypto_safe/aes256-gcm-siv-seal"))
+
+;; True iff `sym-name` is the exact RFC 8452 AES-256-GCM-SIV open symbol required by AlienFS T1-Enc
+;; (`crypto_safe/aes256-gcm-siv-open`; rejects misleading helper names and unrelated AEAD algorithms).
+(def- aead-open-sym-p ((sym-name str)) -> bool
+  (equal sym-name "crypto_safe/aes256-gcm-siv-open"))
+
+;; True iff `sym-name` is one of the exact encrypted-storage roundtrip entrypoints (`os_fs_crypto/os-fs-crypto-put`
+;; or `os_fs_crypto/os-fs-crypto-read`; rejects non-encrypting helpers like AAD formatters).
+(def- os-fs-crypto-sym-p ((sym-name str)) -> bool
+  (or (equal sym-name "os_fs_crypto/os-fs-crypto-put")
+      (equal sym-name "os_fs_crypto/os-fs-crypto-read")))
+
+;; Append `sym` onto comma-delimited `acc` (no leading comma).
+(def- join-csv-sym ((acc str) (sym str)) -> str
+  (if (equal acc "") sym (cat acc "," sym)))
+
+;; Accumulate `(vec all-b user-b user-n os-b os-n cr-b cr-n cr-syms sh-b sh-n as-n ao-n oc-n)` over `nm -S` lines.
+(def- sum-nm-lines ((lines (list str)) (all-b i64) (user-b i64) (user-n i64)
+                    (os-b i64) (os-n i64) (cr-b i64) (cr-n i64) (sh-b i64) (sh-n i64)
+                    (as-n i64) (ao-n i64) (oc-n i64) (cr-syms str)) -> (vec any)
+  (if (null lines)
+    (vec all-b user-b user-n os-b os-n cr-b cr-n cr-syms sh-b sh-n as-n ao-n oc-n)
+    (let* ((cols (s/split-ws (s/trim (car lines))))
+           (is-txt (and (fx>= (len cols) 4)
+                        (or (equal (at cols 2) "T") (equal (at cols 2) "t"))))
+           (sz (if is-txt (parse-hex (at cols 1)) -1)))
+      (if (and is-txt (fx>= sz 0))
+        (let* ((sym (at cols 3))
+               (is-u (user-text-sym-p sym))
+               (is-o (os-text-sym-p sym))
+               (is-cr (crypto-text-sym-p sym))
+               (is-sh (sha256-text-sym-p sym))
+               (is-as (aead-seal-sym-p sym))
+               (is-ao (aead-open-sym-p sym))
+               (is-oc (os-fs-crypto-sym-p sym)))
+          (sum-nm-lines (cdr lines) (fx+ all-b sz)
+            (if is-u (fx+ user-b sz) user-b) (if is-u (fx+ user-n 1) user-n)
+            (if is-o (fx+ os-b sz) os-b) (if is-o (fx+ os-n 1) os-n)
+            (if is-cr (fx+ cr-b sz) cr-b) (if is-cr (fx+ cr-n 1) cr-n)
+            (if is-sh (fx+ sh-b sz) sh-b) (if is-sh (fx+ sh-n 1) sh-n)
+            (if is-as (fx+ as-n 1) as-n) (if is-ao (fx+ ao-n 1) ao-n) (if is-oc (fx+ oc-n 1) oc-n)
+            (if is-cr (join-csv-sym cr-syms sym) cr-syms)))
+        (sum-nm-lines (cdr lines) all-b user-b user-n os-b os-n cr-b cr-n sh-b sh-n as-n ao-n oc-n cr-syms)))))
+
+;; Find the 0-based index of `target` in `xs` starting at `i` (-1 if absent).
+(def- list-find-str ((xs (list str)) (target str) (i i64)) -> i64
+  (cond
+    ((null xs) -1)
+    ((equal (car xs) target) i)
+    (t (list-find-str (cdr xs) target (fx+ i 1)))))
+
+;; True iff `target` appears in `xs` at an index in `[lo, hi)`.
+(def- list-has-in-range ((xs (list str)) (target str) (i i64) (lo i64) (hi i64)) -> bool
+  (cond
+    ((or (null xs) (fx>= i hi)) nil)
+    ((and (fx>= i lo) (equal (car xs) target)) t)
+    (t (list-has-in-range (cdr xs) target (fx+ i 1) lo hi))))
+
+;; Accumulate `(vec all-b user-b user-n os-b os-n cr-b cr-n cr-syms sh-b sh-n as-n ao-n oc-n)` over `objdump -t` lines.
+(def- sum-objdump-lines ((lines (list str)) (all-b i64) (user-b i64) (user-n i64)
+                         (os-b i64) (os-n i64) (cr-b i64) (cr-n i64) (sh-b i64) (sh-n i64)
+                         (as-n i64) (ao-n i64) (oc-n i64) (cr-syms str)) -> (vec any)
+  (if (null lines)
+    (vec all-b user-b user-n os-b os-n cr-b cr-n cr-syms sh-b sh-n as-n ao-n oc-n)
+    (let* ((cols (s/split-ws (s/trim (car lines))))
+           (n (len cols))
+           (tidx (if (fx>= n 6) (list-find-str cols ".text" 0) -1))
+           (is-fn (and (fx>= tidx 2)
+                       (fx< (fx+ tidx 2) n)
+                       (list-has-in-range cols "F" 0 1 tidx)))
+           (sz (if is-fn (parse-hex (at cols (fx+ tidx 1))) -1))
+           (sym (if is-fn (at cols (fx- n 1)) "")))
+      (if (and is-fn (fx>= sz 0))
+        (let ((is-u (user-text-sym-p sym))
+              (is-o (os-text-sym-p sym))
+              (is-cr (crypto-text-sym-p sym))
+              (is-sh (sha256-text-sym-p sym))
+              (is-as (aead-seal-sym-p sym))
+              (is-ao (aead-open-sym-p sym))
+              (is-oc (os-fs-crypto-sym-p sym)))
+          (sum-objdump-lines (cdr lines) (fx+ all-b sz)
+            (if is-u (fx+ user-b sz) user-b) (if is-u (fx+ user-n 1) user-n)
+            (if is-o (fx+ os-b sz) os-b) (if is-o (fx+ os-n 1) os-n)
+            (if is-cr (fx+ cr-b sz) cr-b) (if is-cr (fx+ cr-n 1) cr-n)
+            (if is-sh (fx+ sh-b sz) sh-b) (if is-sh (fx+ sh-n 1) sh-n)
+            (if is-as (fx+ as-n 1) as-n) (if is-ao (fx+ ao-n 1) ao-n) (if is-oc (fx+ oc-n 1) oc-n)
+            (if is-cr (join-csv-sym cr-syms sym) cr-syms)))
+        (sum-objdump-lines (cdr lines) all-b user-b user-n os-b os-n cr-b cr-n sh-b sh-n as-n ao-n oc-n cr-syms)))))
+
+;; Measure `(vec all-b user-b user-n os-b os-n cr-b cr-n cr-syms sh-b sh-n as-n ao-n oc-n)` via `nm -S` or `objdump -t`.
+;; Returns `(vec -1 -1 0 -1 0 -1 0 "" -1 0 0 0 0)` when neither tool is installed, failing closed on tool error.
+(def- measure-text-syms ((nm-bin (? str)) (objdump-bin (? str)) (elf-g-path str)) -> (vec any) !exec
+  (cond
+    ((not (null nm-bin))
+     (let ((r (sh/exec-cmd (list nm-bin "-S" "--defined-only" elf-g-path) "")))
+       (need (fx= (at r 0) 0) (cat "nm failed on " elf-g-path ": " (at r 2)))
+       (sum-nm-lines (s/split-lines (at r 1)) 0 0 0 0 0 0 0 0 0 0 0 0 "")))
+    ((not (null objdump-bin))
+     (let ((r (sh/exec-cmd (list objdump-bin "-t" elf-g-path) "")))
+       (need (fx= (at r 0) 0) (cat "objdump failed on " elf-g-path ": " (at r 2)))
+       (sum-objdump-lines (s/split-lines (at r 1)) 0 0 0 0 0 0 0 0 0 0 0 0 "")))
+    (t (vec -1 -1 0 -1 0 -1 0 "" -1 0 0 0 0))))
+
+;; Decode a little-endian unsigned 16-bit integer at byte offset `off`.
+(def- rd-u16-le ((b str) (off i64)) -> i64
+  (fx+ (at b off) (fx* (at b (fx+ off 1)) 256)))
+
+;; Decode a little-endian unsigned 32-bit integer at byte offset `off`.
+(def- rd-u32-le ((b str) (off i64)) -> i64
+  (fx+ (rd-u16-le b off) (fx* (rd-u16-le b (fx+ off 2)) 65536)))
+
+;; Decode a little-endian non-negative 64-bit integer at byte offset `off` (rejects top byte >= 128).
+(def- rd-u64-le ((b str) (off i64)) -> i64
+  (if (fx>= (at b (fx+ off 7)) 128)
+    -1
+    (fx+ (rd-u32-le b off) (fx* (rd-u32-le b (fx+ off 4)) 4294967296))))
+
+;; Verify all `PT_LOAD` program headers and loadable segment bytes match byte-for-byte between `b1` (delivered ELF)
+;; and `b2` (`-g` symbol-bearing companion ELF), allowing only Elf64_Ehdr section-header pointers [0..64) to differ.
+(def- verify-elf-phdrs-loop ((b1 str) (b2 str) (phoff i64) (phent i64) (i i64) (n i64) (loads i64)) -> i64
+  (if (fx>= i n)
+    loads
+    (let* ((o (fx+ phoff (fx* i phent)))
+           (t1 (rd-u32-le b1 o))
+           (t2 (rd-u32-le b2 o)))
+      (cond
+        ((not (and (fx= t1 t2) (equal (sub b1 o (fx+ o phent)) (sub b2 o (fx+ o phent)))))
+         -1)
+        ((fx= t1 1)
+         (let* ((p-off (rd-u64-le b1 (fx+ o 8)))
+                (p-fsz (rd-u64-le b1 (fx+ o 32)))
+                (p-end (fx+ p-off p-fsz))
+                (cmp-st (if (fx< p-off 64) 64 p-off)))
+           (if (or (fx< p-off 0) (fx<= p-fsz 0) (fx> p-end (len b1)) (fx> p-end (len b2))
+                   (fx> cmp-st p-end)
+                   (not (equal (sub b1 cmp-st p-end) (sub b2 cmp-st p-end))))
+             -1
+             (verify-elf-phdrs-loop b1 b2 phoff phent (fx+ i 1) n (fx+ loads 1)))))
+        (t (verify-elf-phdrs-loop b1 b2 phoff phent (fx+ i 1) n loads))))))
+
+;; Fail closed unless delivered ELF `elf-p` and `-g` companion ELF `elf-g-p` have identical ELF64 PT_LOAD segments.
+(def- verify-elf-load-match ((elf-p str) (elf-g-p str)) -> bool !fs-ro
+  (let* ((b1 (read-file elf-p))
+         (b2 (read-file elf-g-p))
+         (_ (need (and (not (null b1)) (not (null b2)) (fx>= (len b1) 64) (fx>= (len b2) 64)
+                       (fx= (at b1 0) 127) (equal (sub b1 1 4) "ELF") (fx= (at b1 4) 2) (fx= (at b1 5) 1)
+                       (equal (sub b1 0 40) (sub b2 0 40))
+                       (equal (sub b1 48 58) (sub b2 48 58)))
+                  (cat "invalid or mismatched ELF64 header between " elf-p " and " elf-g-p)))
+         (phoff (rd-u64-le b1 32))
+         (phent (rd-u16-le b1 54))
+         (phnum (rd-u16-le b1 56))
+         (ph-end (fx+ phoff (fx* phent phnum)))
+         (_ (need (and (fx>= phoff 64) (fx= phent 56) (fx> phnum 0)
+                       (fx<= ph-end (len b1)) (fx<= ph-end (len b2)))
+                  (cat "invalid ELF64 program-header table in " elf-p)))
+         (loads (verify-elf-phdrs-loop b1 b2 phoff phent 0 phnum 0)))
+    (need (fx>= loads 1) (cat "delivered ELF and -g companion ELF PT_LOAD contents diverged for " elf-p))
+    t))
+
+;; Decode an exact Wasm u32 unsigned LEB128 integer (`<= 5` bytes, 5th byte `< 16`, `0 <= val <= 2^32-1`).
+;; Returns `(cons val next-pos)` or `nil` on truncation or out-of-range u32 encoding.
+(def- wasm-read-uleb ((buf str) (pos i64) (end i64) (acc i64) (mult i64)) -> (? (pair i64 i64))
+  (if (or (fx>= pos end) (fx> mult 268435456))
+    nil
+    (let ((b (at buf pos)))
+      (if (and (fx= mult 268435456) (fx>= b 16))
+        nil
+        (let* ((lo (if (fx>= b 128) (fx- b 128) b))
+               (v (fx+ acc (fx* lo mult))))
+          (if (fx< b 128)
+            (cons v (fx+ pos 1))
+            (wasm-read-uleb buf (fx+ pos 1) end v (fx* mult 128))))))))
+
+;; Decode a signed LEB128 integer starting at `pos`; returns `(cons val next-pos)` or `nil`.
+(def- wasm-read-sleb ((buf str) (pos i64) (end i64) (acc i64) (mult i64) (n i64)) -> (? (pair i64 i64))
+  (if (or (fx>= pos end) (fx>= n 9))
+    nil
+    (let* ((b (at buf pos))
+           (lo (if (fx>= b 128) (fx- b 128) b))
+           (v (fx+ acc (fx* lo mult))))
+      (if (fx< b 128)
+        (let ((signed (if (fx>= b 64) (fx- v (fx* mult 128)) v)))
+          (cons signed (fx+ pos 1)))
+        (wasm-read-sleb buf (fx+ pos 1) end v (fx* mult 128) (fx+ n 1))))))
+
+;; Skip a signed LEB128 immediate starting at `pos`; returns next offset or -1 on truncation/overflow.
+(def- wasm-skip-sleb ((buf str) (pos i64) (end i64) (n i64)) -> i64
+  (cond
+    ((or (fx>= pos end) (fx>= n 10)) -1)
+    ((fx< (at buf pos) 128) (fx+ pos 1))
+    (t (wasm-skip-sleb buf (fx+ pos 1) end (fx+ n 1)))))
+
+;; Parse `rem` entries of Wasm `name` subsection 1 enforcing strictly increasing unique indices in `[0, fn-cnt)`
+;; AND globally unique non-empty function-name strings (preventing duplicate `rt_wasm_oob_trap` / helper names).
+;; Returns `(vec ok-flag total-named crypto-count named-map cr-syms)` where `named-map` maps `fidx -> name`.
+(def- wasm-scan-fn-names ((buf str) (pos i64) (end i64) (rem i64) (prev i64) (fn-cnt i64)
+                          (tot i64) (cr i64) (nmap (map i64 str)) (seen (map str bool)) (cr-syms str)) -> (vec any)
+  (if (fx<= rem 0)
+    (if (fx= pos end) (vec t tot cr nmap cr-syms) (vec nil -1 -1 nmap ""))
+    (let ((r-idx (wasm-read-uleb buf pos end 0 1)))
+      (if (null r-idx)
+        (vec nil -1 -1 nmap "")
+        (let* ((fidx (car r-idx))
+               (r-len (wasm-read-uleb buf (cdr r-idx) end 0 1)))
+          (if (or (null r-len) (fx<= fidx prev) (fx< fidx 0) (fx>= fidx fn-cnt) (has nmap fidx))
+            (vec nil -1 -1 nmap "")
+            (let* ((nlen (car r-len))
+                   (ns (cdr r-len))
+                   (ne (fx+ ns nlen)))
+              (if (or (fx<= nlen 0) (fx> ne end))
+                (vec nil -1 -1 nmap "")
+                (let ((nm (sub buf ns ne)))
+                  (if (has seen nm)
+                    (vec nil -1 -1 nmap "")
+                    (let ((is-cr (crypto-text-sym-p nm)))
+                      (wasm-scan-fn-names buf ne end (fx- rem 1) fidx fn-cnt (fx+ tot 1)
+                        (if is-cr (fx+ cr 1) cr) (put nmap fidx nm) (put seen nm t)
+                        (if is-cr (join-csv-sym cr-syms nm) cr-syms)))))))))))))
+
+;; Scan ALL subsections of a Wasm custom `"name"` section to `end`, requiring exactly ONE subsection 1
+;; (rejecting duplicate subsection 1 or trailing/malformed subsections).
+(def- wasm-scan-name-subs-loop ((buf str) (pos i64) (end i64) (fn-cnt i64)
+                                (found bool) (tot i64) (cr i64) (nmap (map i64 str)) (cr-syms str)) -> (vec any)
+  (if (fx>= pos end)
+    (if (and (fx= pos end) found) (vec t tot cr nmap cr-syms) (vec nil -1 -1 nmap ""))
+    (let* ((sub-id (at buf pos))
+           (r-len (wasm-read-uleb buf (fx+ pos 1) end 0 1)))
+      (if (null r-len)
+        (vec nil -1 -1 nmap "")
+        (let* ((slen (car r-len))
+               (spos (cdr r-len))
+               (send (fx+ spos slen)))
+          (cond
+            ((fx> send end) (vec nil -1 -1 nmap ""))
+            ((fx= sub-id 1)
+             (if found
+               (vec nil -1 -1 nmap "")
+               (let ((r-cnt (wasm-read-uleb buf spos send 0 1)))
+                 (if (null r-cnt)
+                   (vec nil -1 -1 nmap "")
+                   (let ((rf (wasm-scan-fn-names buf (cdr r-cnt) send (car r-cnt) -1 fn-cnt 0 0 (map) (map) "")))
+                     (if (not (at rf 0))
+                       (vec nil -1 -1 nmap "")
+                       (wasm-scan-name-subs-loop buf send end fn-cnt t (at rf 1) (at rf 2) (at rf 3) (at rf 4))))))))
+            (t
+             (wasm-scan-name-subs-loop buf send end fn-cnt found tot cr nmap cr-syms))))))))
+
+;; Scan subsections of a Wasm custom `"name"` section, enforcing a unique subsection 1 (Function Names).
+(def- wasm-scan-name-subs ((buf str) (pos i64) (end i64) (fn-cnt i64)) -> (vec any)
+  (wasm-scan-name-subs-loop buf pos end fn-cnt nil -1 -1 (map) ""))
+
+;; Read `rem` single-byte Wasm valtypes from `buf[pos..end)` into a list (in forward order).
+(def- wasm-read-vts ((buf str) (pos i64) (rem i64) (acc (list i64))) -> (list i64)
+  (if (fx<= rem 0)
+    (reverse acc)
+    (wasm-read-vts buf (fx+ pos 1) (fx- rem 1) (cons (at buf pos) acc))))
+
+;; Parse Wasm Type Section 1 into `sigs` (`tid -> (cons param-vts res-vts)`) and `ttypes` (`(i64,i32,i32)->(i64)`).
+(def- wasm-scan-types ((buf str) (pos i64) (end i64) (tid i64) (rem i64)
+                       (ttypes (map i64 bool)) (sigs (map i64 (pair (list i64) (list i64))))) -> (vec any)
+  (cond
+    ((fx<= rem 0)
+     (if (fx= pos end) (vec t ttypes sigs) (vec nil ttypes sigs)))
+    ((or (fx>= pos end) (not (fx= (at buf pos) 96))) (vec nil ttypes sigs))
+    (t
+     (let ((r-np (wasm-read-uleb buf (fx+ pos 1) end 0 1)))
+       (if (null r-np)
+         (vec nil ttypes sigs)
+         (let* ((np (car r-np))
+                (ps (cdr r-np))
+                (pe (fx+ ps np)))
+           (if (fx> pe end)
+             (vec nil ttypes sigs)
+             (let ((r-nr (wasm-read-uleb buf pe end 0 1)))
+               (if (null r-nr)
+                 (vec nil ttypes sigs)
+                 (let* ((nr (car r-nr))
+                        (rs (cdr r-nr))
+                        (re (fx+ rs nr)))
+                   (if (fx> re end)
+                     (vec nil ttypes sigs)
+                     (let* ((pvs (wasm-read-vts buf ps np nil))
+                            (rvs (wasm-read-vts buf rs nr nil))
+                            (is-th (and (fx= np 3) (fx= nr 1)
+                                        (fx= (at buf ps) 126) (fx= (at buf (fx+ ps 1)) 127)
+                                        (fx= (at buf (fx+ ps 2)) 127) (fx= (at buf rs) 126))))
+                       (wasm-scan-types buf re end (fx+ tid 1) (fx- rem 1)
+                         (if is-th (put ttypes tid t) ttypes)
+                         (put sigs tid (cons pvs rvs)))))))))))))))
+
+;; Parse Wasm Function Section 3 into `ftypes` (`fidx -> type-idx`).
+(def- wasm-scan-ftypes ((buf str) (pos i64) (end i64) (i i64) (rem i64)
+                        (ftypes (map i64 i64))) -> (vec any)
+  (if (fx<= rem 0)
+    (if (fx= pos end) (vec t ftypes) (vec nil ftypes))
+    (let ((r-ti (wasm-read-uleb buf pos end 0 1)))
+      (if (null r-ti)
+        (vec nil ftypes)
+        (wasm-scan-ftypes buf (cdr r-ti) end (fx+ i 1) (fx- rem 1) (put ftypes i (car r-ti)))))))
+
+;; Decode a Wasm constant expression (`i32.const`, `i64.const`, `global.get`) ending at `0x0b` (`end`).
+(def- wasm-skip-expr ((buf str) (pos i64) (end i64)) -> i64
+  (if (fx>= pos end)
+    -1
+    (let ((op (at buf pos)))
+      (cond
+        ((fx= op 11) (fx+ pos 1))
+        ((or (fx= op 65) (fx= op 66))
+         (let ((nxt (wasm-skip-sleb buf (fx+ pos 1) end 0)))
+           (if (fx< nxt 0) -1 (wasm-skip-expr buf nxt end))))
+        ((fx= op 35)
+         (let ((r-g (wasm-read-uleb buf (fx+ pos 1) end 0 1)))
+           (if (null r-g) -1 (wasm-skip-expr buf (cdr r-g) end))))
+        (t -1)))))
+
+;; Parse `rem` function indices from one Wasm Element Section 9 active segment (flags=0).
+(def- wasm-read-elem-idxs ((buf str) (pos i64) (end i64) (rem i64) (fn-cnt i64)
+                           (emap (map i64 bool))) -> (vec any)
+  (if (fx<= rem 0)
+    (vec t pos emap)
+    (let ((r-fi (wasm-read-uleb buf pos end 0 1)))
+      (if (or (null r-fi) (fx< (car r-fi) 0) (fx>= (car r-fi) fn-cnt))
+        (vec nil -1 emap)
+        (wasm-read-elem-idxs buf (cdr r-fi) end (fx- rem 1) fn-cnt (put emap (car r-fi) t))))))
+
+;; Parse `rem` segments of Wasm Element Section 9 (flags=0 active funcidx segments).
+(def- wasm-scan-elem-segs ((buf str) (pos i64) (end i64) (rem i64) (fn-cnt i64)
+                           (emap (map i64 bool))) -> (vec any)
+  (if (fx<= rem 0)
+    (if (fx= pos end) (vec t emap) (vec nil emap))
+    (let ((r-fl (wasm-read-uleb buf pos end 0 1)))
+      (if (or (null r-fl) (not (fx= (car r-fl) 0)))
+        (vec nil emap)
+        (let ((after-expr (wasm-skip-expr buf (cdr r-fl) end)))
+          (if (fx< after-expr 0)
+            (vec nil emap)
+            (let ((r-cnt (wasm-read-uleb buf after-expr end 0 1)))
+              (if (null r-cnt)
+                (vec nil emap)
+                (let ((rd (wasm-read-elem-idxs buf (cdr r-cnt) end (car r-cnt) fn-cnt emap)))
+                  (if (not (at rd 0))
+                    (vec nil emap)
+                    (wasm-scan-elem-segs buf (at rd 1) end (fx- rem 1) fn-cnt (at rd 2))))))))))))
+
+;; Skip `rem` Wasm local declaration entries `(count: uleb, valtype: byte)` enforcing total locals `<= 50000`.
+(def- wasm-skip-locals ((buf str) (pos i64) (end i64) (rem i64) (tot i64)) -> i64
+  (if (fx<= rem 0)
+    pos
+    (let ((rc (wasm-read-uleb buf pos end 0 1)))
+      (if (or (null rc) (fx>= (cdr rc) end) (fx> (fx+ tot (car rc)) 50000))
+        -1
+        (let ((vt (at buf (cdr rc))))
+          (if (or (fx= vt 127) (fx= vt 126) (fx= vt 125) (fx= vt 124) (fx= vt 123))
+            (wasm-skip-locals buf (fx+ (cdr rc) 1) end (fx- rem 1) (fx+ tot (car rc)))
+            -1))))))
+
+;; Verify a Code-Section-10 body `bs..be` is non-empty, has valid local declarations, and ends with `0x0b`.
+(def- wasm-body-well-formed-p ((buf str) (bs i64) (be i64)) -> bool
+  (if (fx<= be bs)
+    nil
+    (let ((r-lc (wasm-read-uleb buf bs be 0 1)))
+      (if (null r-lc)
+        nil
+        (let ((code-st (wasm-skip-locals buf (cdr r-lc) be (car r-lc) 0)))
+          (and (fx>= code-st 0) (fx< code-st be) (fx= (at buf (fx- be 1)) 11)))))))
+
+;; Parse `rem` code bodies in Wasm Code Section 10 into `bmap` (`fidx -> (cons body-start body-end)`),
+;; rejecting empty or malformed bodies.
+(def- wasm-scan-code-bodies ((buf str) (pos i64) (end i64) (i i64) (rem i64)
+                             (bmap (map i64 (pair i64 i64)))) -> (vec any)
+  (if (fx<= rem 0)
+    (if (fx= pos end) (vec t bmap) (vec nil bmap))
+    (let ((r-bl (wasm-read-uleb buf pos end 0 1)))
+      (if (null r-bl)
+        (vec nil bmap)
+        (let* ((bs (cdr r-bl))
+               (be (fx+ bs (car r-bl))))
+          (if (or (fx> be end) (not (wasm-body-well-formed-p buf bs be)))
+            (vec nil bmap)
+            (wasm-scan-code-bodies buf be end (fx+ i 1) (fx- rem 1) (put bmap i (cons bs be)))))))))
+
+;; True iff bytes at `pos..pos+(len seq)` match exact byte list `seq`.
+(def- wasm-match-bytes ((buf str) (pos i64) (end i64) (seq (list i64))) -> bool
+  (cond
+    ((null seq) t)
+    ((or (fx>= pos end) (not (fx= (at buf pos) (car seq)))) nil)
+    (t (wasm-match-bytes buf (fx+ pos 1) end (cdr seq)))))
+
+;; Match exact `xa-be-wasm-conv` bytes for `126 -> to-vt`; returns next offset or -1 on mismatch.
+(def- wasm-match-conv-from-i64 ((buf str) (pos i64) (end i64) (to-vt i64)) -> i64
+  (cond
+    ((fx= to-vt 126) pos)
+    ((fx= to-vt 127) (if (wasm-match-bytes buf pos end (list 167)) (fx+ pos 1) -1))
+    ((fx= to-vt 124) (if (wasm-match-bytes buf pos end (list 191)) (fx+ pos 1) -1))
+    ((fx= to-vt 125) (if (wasm-match-bytes buf pos end (list 167 190)) (fx+ pos 2) -1))
+    (t -1)))
+
+;; Match exact `xa-be-wasm-conv` bytes for `from-vt -> 126`; returns next offset or -1 on mismatch.
+(def- wasm-match-conv-to-i64 ((buf str) (pos i64) (end i64) (from-vt i64)) -> i64
+  (cond
+    ((fx= from-vt 126) pos)
+    ((fx= from-vt 127) (if (wasm-match-bytes buf pos end (list 173)) (fx+ pos 1) -1))
+    ((fx= from-vt 124) (if (wasm-match-bytes buf pos end (list 189)) (fx+ pos 1) -1))
+    ((fx= from-vt 125) (if (wasm-match-bytes buf pos end (list 188 172)) (fx+ pos 2) -1))
+    (t -1)))
+
+;; Match exact `xa-be-wasm-native-to-mv` descending spills for extra results `rev-extra` (`k = nres-1 .. 1`):
+;; each extra result converts `vt -> 126` then executes `global.set (5+k)`, followed by `i32.const nres; global.set 5`.
+(def- wasm-match-mv-spills ((buf str) (pos i64) (end i64) (rev-extra (list i64)) (k i64) (nres i64)) -> i64
+  (if (null rev-extra)
+    (if (and (fx= k 0) (wasm-match-bytes buf pos end (list 65 nres 36 5)))
+      (fx+ pos 4)
+      -1)
+    (let ((p1 (wasm-match-conv-to-i64 buf pos end (car rev-extra))))
+      (if (or (fx< p1 0) (not (wasm-match-bytes buf p1 end (list 36 (fx+ 5 k)))))
+        -1
+        (wasm-match-mv-spills buf (fx+ p1 2) end (cdr rev-extra) (fx- k 1) nres)))))
+
+;; Match exact callee-signature-driven `xa-be-wasm-call-legacy` + `xa-be-wasm-thunk-ret` + trailing `end (0x0b)`.
+(def- wasm-match-typed-ret ((buf str) (pos i64) (end i64) (rvs (list i64))) -> bool
+  (let ((nres (len rvs)))
+    (cond
+      ((fx= nres 0)
+       (or (and (fx= (fx- end pos) 7) (wasm-match-bytes buf pos end (list 65 1 36 5 66 7 11)))
+           (and (fx= (fx- end pos) 8) (wasm-match-bytes buf pos end (list 65 1 36 5 66 7 15 11)))))
+      (t
+       (let ((p1
+               (cond
+                 ((fx= nres 1) pos)
+                 ((fx> nres 8) -1)
+                 (t
+                  (wasm-match-mv-spills buf pos end (reverse (cdr rvs)) (fx- nres 1) nres)))))
+         (if (fx< p1 0)
+           nil
+           (let ((p2 (wasm-match-conv-to-i64 buf p1 end (car rvs))))
+             (if (fx< p2 0)
+               nil
+               (let ((rem (fx- end p2)))
+                 (or (and (fx= rem 1) (fx= (at buf p2) 11))
+                     (and (fx= rem 2) (fx= (at buf p2) 15) (fx= (at buf (fx+ p2 1)) 11))))))))))))
+
+;; Match exact `n` argument loads `local.get 1; i64.load align=3 offset=8*k; conv(126 -> pvt)` matching `pvs`.
+(def- wasm-match-thunk-args ((buf str) (pos i64) (end i64) (k i64) (pvs (list i64))) -> i64
+  (cond
+    ((null pvs) pos)
+    ((not (wasm-match-bytes buf pos end (list 32 1 41 3))) -1)
+    (t
+     (let ((r-off (wasm-read-uleb buf (fx+ pos 4) end 0 1)))
+       (if (or (null r-off) (not (fx= (car r-off) (fx* 8 k))))
+         -1
+         (let ((p2 (wasm-match-conv-from-i64 buf (cdr r-off) end (car pvs))))
+           (if (fx< p2 0) -1 (wasm-match-thunk-args buf p2 end (fx+ k 1) (cdr pvs)))))))))
+
+;; Match exact compiler-generated fixed-arity closure thunk (`xa-be-wasm-thunk-body`, non-variadic branch)
+;; against the callee's exact Wasm `(param-vts . res-vts)` signature in Type Section 1.
+(def- wasm-match-fixed-thunk ((buf str) (bs i64) (be i64) (nmap (map i64 str))
+                              (ftypes (map i64 i64)) (sigs (map i64 (pair (list i64) (list i64))))) -> bool
+  (if (not (wasm-match-bytes buf bs be (list 0 32 2 65)))
+    nil
+    (let ((r-n (wasm-read-sleb buf (fx+ bs 4) be 0 1 0)))
+      (if (or (null r-n) (fx< (car r-n) 0))
+        nil
+        (let* ((n (car r-n))
+               (p1 (cdr r-n)))
+          (if (not (wasm-match-bytes buf p1 be (list 71 4 64 32 0 32 2 173 16)))
+            nil
+            (let ((r-ae (wasm-read-uleb buf (fx+ p1 9) be 0 1)))
+              (if (or (null r-ae) (not (equal (get nmap (car r-ae)) "rt_err_arity_clo")))
+                nil
+                (let ((p2 (cdr r-ae)))
+                  (if (not (wasm-match-bytes buf p2 be (list 0 11 32 0 36 4)))
+                    nil
+                    ;; Locate target after scanning n arg loads, then validate args & return strictly against callee sig!
+                    (let* ((p-scan (fx+ p2 6)))
+                      (wasm-match-fixed-tail buf p-scan be n nmap ftypes sigs))))))))))))
+
+;; Helper for `wasm-match-fixed-thunk`: validate `n` arg loads + callee dispatch + typed return against `sigs`.
+(def- wasm-match-fixed-tail ((buf str) (p-args i64) (be i64) (n i64) (nmap (map i64 str))
+                             (ftypes (map i64 i64)) (sigs (map i64 (pair (list i64) (list i64))))) -> bool
+  (let ((p-op (wasm-skip-arg-loads buf p-args be 0 n)))
+    (if (or (fx< p-op 0) (fx>= p-op be))
+      nil
+      (let ((op (at buf p-op)))
+        ;; Embedded Wasm builds pass `--wasm-no-tail-call`, so ONLY `call` (`0x10`) is allowed (reject `return_call`).
+        (if (not (fx= op 16))
+          nil
+          (let ((rt (wasm-read-uleb buf (fx+ p-op 1) be 0 1)))
+            (if (or (null rt) (not (has nmap (car rt))))
+              nil
+              (let* ((tid (get ftypes (car rt)))
+                     (sig (if (null tid) nil (get sigs tid))))
+                (if (or (null sig) (not (fx= (len (car sig)) n)))
+                  nil
+                  (let ((p-chk (wasm-match-thunk-args buf p-args be 0 (car sig))))
+                    (if (not (fx= p-chk p-op))
+                      nil
+                      (wasm-match-typed-ret buf (cdr rt) be (cdr sig)))))))))))))
+
+;; Skip `n` arg-load shapes (`local.get 1; i64.load align=3 offset=8*k; [conv]`) to locate the callee opcode.
+(def- wasm-skip-arg-loads ((buf str) (pos i64) (end i64) (k i64) (n i64)) -> i64
+  (cond
+    ((fx>= k n) pos)
+    ((not (wasm-match-bytes buf pos end (list 32 1 41 3))) -1)
+    (t
+     (let ((r-off (wasm-read-uleb buf (fx+ pos 4) end 0 1)))
+       (if (or (null r-off) (not (fx= (car r-off) (fx* 8 k))))
+         -1
+         (let ((p1 (cdr r-off)))
+           (cond
+             ((and (fx< (fx+ p1 1) end) (fx= (at buf p1) 167) (fx= (at buf (fx+ p1 1)) 190))
+              (wasm-skip-arg-loads buf (fx+ p1 2) end (fx+ k 1) n))
+             ((and (fx< p1 end) (or (fx= (at buf p1) 167) (fx= (at buf p1) 191)))
+              (wasm-skip-arg-loads buf (fx+ p1 1) end (fx+ k 1) n))
+             (t (wasm-skip-arg-loads buf p1 end (fx+ k 1) n)))))))))
+
+;; Parse `rem` active segments of Wasm Data Section 11 to locate the exact resolved address of `rt_wasm_tail_argv`
+;; (immediately preceding `"LispError: Memory access out of bounds\nLispError: Stack overflow\n"` by 8192 bytes).
+(def- wasm-scan-data-segs ((buf str) (pos i64) (end i64) (rem i64) (tail-addr i64)) -> (vec any)
+  (if (fx<= rem 0)
+    (if (fx= pos end) (vec t tail-addr) (vec nil -1))
+    (let ((r-fl (wasm-read-uleb buf pos end 0 1)))
+      (if (null r-fl)
+        (vec nil -1)
+        (let ((fl (car r-fl))
+              (p1 (cdr r-fl)))
+          (cond
+            ((not (fx= fl 0)) (vec nil -1))
+            ((or (fx>= p1 end) (not (fx= (at buf p1) 65))) (vec nil -1))
+            (t
+             (let ((r-off (wasm-read-sleb buf (fx+ p1 1) end 0 1 0)))
+               (if (or (null r-off) (fx>= (cdr r-off) end) (not (fx= (at buf (cdr r-off)) 11)))
+                 (vec nil -1)
+                 (let ((r-dl (wasm-read-uleb buf (fx+ (cdr r-off) 1) end 0 1)))
+                   (if (null r-dl)
+                     (vec nil -1)
+                     (let* ((ds (cdr r-dl))
+                            (de (fx+ ds (car r-dl)))
+                            (oob-msg "LispError: Memory access out of bounds\nLispError: Stack overflow\n"))
+                       (if (fx> de end)
+                         (vec nil -1)
+                         (let ((is-oob (equal (sub buf ds de) oob-msg)))
+                           (if is-oob
+                             ;; Reject duplicate markers, non-final runtime segments, or unaligned/short offsets.
+                             (if (or (fx>= tail-addr 0) (not (fx= rem 1))
+                                     (fx< (car r-off) 8192) (not (fx= (fxmod (car r-off) 8) 0)))
+                               (vec nil -1)
+                               (wasm-scan-data-segs buf de end (fx- rem 1) (fx- (car r-off) 8192)))
+                             (wasm-scan-data-segs buf de end (fx- rem 1) tail-addr))))))))))))))))
+
+;; Match exact compiler-generated variadic closure thunk (`xa-be-wasm-thunk-body` + `xa-be-wasm-thunk-var`):
+;; 1 i32 local (`$tsb`), `local.get 0; global.set 4`, EXACT resolved `rt_wasm_tail_argv` address check, exact
+;; prologue constants `8208, 0, 1024` calling `__wasm_pro`, `memory.copy`, target call + `__wasm_epi`,
+;; `else`, identical audited named target call, `end`, exact callee-signature-driven `thunk-ret` + `0x0b`.
+(def- wasm-match-var-thunk ((buf str) (bs i64) (be i64) (tail-addr i64) (nmap (map i64 str))
+                            (ftypes (map i64 i64)) (sigs (map i64 (pair (list i64) (list i64))))) -> bool
+  (if (or (fx< tail-addr 0) (not (wasm-match-bytes buf bs be (list 1 1 127 32 0 36 4 32 1 65))))
+    nil
+    (let ((r-addr (wasm-read-sleb buf (fx+ bs 10) be 0 1 0)))
+      (if (or (null r-addr) (not (fx= (car r-addr) tail-addr)))
+        nil
+        (let ((p1 (cdr r-addr)))
+          (if (or (not (wasm-match-bytes buf p1 be (list 70 4))) (fx>= (fx+ p1 3) be))
+            nil
+            (let* ((bt (at buf (fx+ p1 2)))
+                   (p2 (fx+ p1 3)))
+              (if (not (fx= (at buf p2) 65))
+                nil
+                (let* ((ra (wasm-read-sleb buf (fx+ p2 1) be 0 1 0))
+                       (rb (if (and (not (null ra)) (fx= (car ra) 8208) (fx< (cdr ra) be) (fx= (at buf (cdr ra)) 65))
+                             (wasm-read-sleb buf (fx+ (cdr ra) 1) be 0 1 0) nil))
+                       (rc (if (and (not (null rb)) (fx= (car rb) 0) (fx< (cdr rb) be) (fx= (at buf (cdr rb)) 65))
+                             (wasm-read-sleb buf (fx+ (cdr rb) 1) be 0 1 0) nil)))
+                  (if (or (null rc) (not (fx= (car rc) 1024)) (fx>= (cdr rc) be) (not (fx= (at buf (cdr rc)) 16)))
+                    nil
+                    (let ((r-pro (wasm-read-uleb buf (fx+ (cdr rc) 1) be 0 1)))
+                      (if (or (null r-pro) (not (equal (get nmap (car r-pro)) "__wasm_pro")))
+                        nil
+                        (let ((p3 (cdr r-pro)))
+                          (if (not (wasm-match-bytes buf p3 be (list 34 3 32 1 32 2 65 3 116 252 10 0 0 32 2 173 32 3 173 16)))
+                            nil
+                            (let ((r-t1 (wasm-read-uleb buf (fx+ p3 20) be 0 1)))
+                              (if (or (null r-t1) (not (has nmap (car r-t1)))
+                                      (fx>= (cdr r-t1) be) (not (fx= (at buf (cdr r-t1)) 16)))
+                                nil
+                                (let ((r-epi (wasm-read-uleb buf (fx+ (cdr r-t1) 1) be 0 1)))
+                                  (if (or (null r-epi) (not (equal (get nmap (car r-epi)) "__wasm_epi")))
+                                    nil
+                                    (let ((p4 (cdr r-epi)))
+                                      (if (not (wasm-match-bytes buf p4 be (list 5 32 2 173 32 1 173 16)))
+                                        nil
+                                        (let* ((r-t2 (wasm-read-uleb buf (fx+ p4 8) be 0 1))
+                                               (tid (if (null r-t2) nil (get ftypes (car r-t1))))
+                                               (sig (if (null tid) nil (get sigs tid)))
+                                               (exp-bt
+                                                 (cond
+                                                   ((null sig) -1)
+                                                   ((null (cdr sig)) 64)
+                                                   (t (car (cdr sig))))))
+                                          (and (not (null r-t2)) (fx= (car r-t1) (car r-t2))
+                                               (not (null sig)) (fx= bt exp-bt)
+                                               (fx< (cdr r-t2) be) (fx= (at buf (cdr r-t2)) 11)
+                                               (wasm-match-typed-ret buf (fx+ (cdr r-t2) 1) be (cdr sig))))))))))))))))))))))))
+
+;; Verify unnamed function `fidx` has exact thunk type `(i64, i32, i32) -> (i64)` and matches either the
+;; fixed-arity or variadic compiler-generated closure-trampoline template calling ONLY audited named targets.
+(def- wasm-verify-thunk-body ((buf str) (fidx i64) (tail-addr i64) (ttypes (map i64 bool)) (ftypes (map i64 i64))
+                              (sigs (map i64 (pair (list i64) (list i64))))
+                              (bmap (map i64 (pair i64 i64))) (nmap (map i64 str))) -> bool
+  (let ((sp (get bmap fidx))
+        (tid (get ftypes fidx)))
+    (if (or (null sp) (null tid) (not (has ttypes tid)))
+      nil
+      (or (wasm-match-fixed-thunk buf (car sp) (cdr sp) nmap ftypes sigs)
+          (wasm-match-var-thunk buf (car sp) (cdr sp) tail-addr nmap ftypes sigs)))))
+
+;; Verify every function index in `[i, fn-cnt)` has a Code-Section-10 body AND is EITHER uniquely named in `nmap`
+;; OR an Element-Section-9 compiler-generated closure trampoline calling ONLY audited named functions.
+(def- wasm-verify-fn-partition ((buf str) (i i64) (fn-cnt i64) (tail-addr i64) (ttypes (map i64 bool))
+                                (ftypes (map i64 i64)) (sigs (map i64 (pair (list i64) (list i64))))
+                                (nmap (map i64 str)) (emap (map i64 bool))
+                                (bmap (map i64 (pair i64 i64)))) -> bool
+  (if (fx>= i fn-cnt)
+    t
+    (let ((has-body (has bmap i))
+          (in-n (has nmap i))
+          (in-e (has emap i)))
+      (cond
+        ((not has-body) nil)
+        ((and in-n (not in-e))
+         (wasm-verify-fn-partition buf (fx+ i 1) fn-cnt tail-addr ttypes ftypes sigs nmap emap bmap))
+        ((and (not in-n) in-e (wasm-verify-thunk-body buf i tail-addr ttypes ftypes sigs bmap nmap))
+         (wasm-verify-fn-partition buf (fx+ i 1) fn-cnt tail-addr ttypes ftypes sigs nmap emap bmap))
+        (t nil)))))
+
+;; Walk all Wasm sections starting at offset 8; hashes every non-`name` section byte-for-byte into `sec-hash`,
+;; forbids Section-2 imports, requires unique Section 10 (code bodies), parses Section 1 (types + sigs),
+;; Section 3 (fn types), Section 9 (thunk indices), Section 11 (resolved `rt_wasm_tail_argv`), and `"name"`.
+;; Returns `(vec ok fn-cnt sec-hash name-ok nm-tot nm-cr nmap emap bmap cr-syms ttypes ftypes sigs code-ok tail-addr)`.
+(def- wasm-scan-sections ((buf str) (pos i64) (end i64) (fn-cnt i64) (sec-hash str)
+                          (name-ok bool) (nm-tot i64) (nm-cr i64)
+                          (nmap (map i64 str)) (emap (map i64 bool))
+                          (bmap (map i64 (pair i64 i64))) (cr-syms str)
+                          (ttypes (map i64 bool)) (ftypes (map i64 i64))
+                          (sigs (map i64 (pair (list i64) (list i64))))
+                          (code-ok bool) (tail-addr i64)) -> (vec any)
+  (if (fx>= pos end)
+    (vec (fx= pos end) fn-cnt sec-hash name-ok nm-tot nm-cr nmap emap bmap cr-syms ttypes ftypes sigs code-ok tail-addr)
+    (let* ((sid (at buf pos))
+           (r-len (wasm-read-uleb buf (fx+ pos 1) end 0 1)))
+      (if (null r-len)
+        (vec nil -1 "" nil -1 -1 nmap emap bmap "" ttypes ftypes sigs nil -1)
+        (let* ((slen (car r-len))
+               (spos (cdr r-len))
+               (send (fx+ spos slen)))
+          (if (fx> send end)
+            (vec nil -1 "" nil -1 -1 nmap emap bmap "" ttypes ftypes sigs nil -1)
+            (let ((raw-sec (sub buf pos send)))
+              (cond
+                ((fx= sid 1)
+                 (let ((r-tc (wasm-read-uleb buf spos send 0 1)))
+                   (if (null r-tc)
+                     (vec nil -1 "" nil -1 -1 nmap emap bmap "" ttypes ftypes sigs nil -1)
+                     (let ((rt (wasm-scan-types buf (cdr r-tc) send 0 (car r-tc) ttypes sigs)))
+                       (if (not (at rt 0))
+                         (vec nil -1 "" nil -1 -1 nmap emap bmap "" ttypes ftypes sigs nil -1)
+                         (wasm-scan-sections buf send end fn-cnt (sha256 (cat sec-hash raw-sec))
+                           name-ok nm-tot nm-cr nmap emap bmap cr-syms (at rt 1) ftypes (at rt 2) code-ok tail-addr))))))
+                ((fx= sid 2)
+                 (vec nil -1 "" nil -1 -1 nmap emap bmap "" ttypes ftypes sigs nil -1))
+                ((fx= sid 3)
+                 (let ((r-cnt (wasm-read-uleb buf spos send 0 1)))
+                   (if (or (null r-cnt) (fx>= fn-cnt 0))
+                     (vec nil -1 "" nil -1 -1 nmap emap bmap "" ttypes ftypes sigs nil -1)
+                     (let ((rf (wasm-scan-ftypes buf (cdr r-cnt) send 0 (car r-cnt) ftypes)))
+                       (if (not (at rf 0))
+                         (vec nil -1 "" nil -1 -1 nmap emap bmap "" ttypes ftypes sigs nil -1)
+                         (wasm-scan-sections buf send end (car r-cnt) (sha256 (cat sec-hash raw-sec))
+                           name-ok nm-tot nm-cr nmap emap bmap cr-syms ttypes (at rf 1) sigs code-ok tail-addr))))))
+                ((fx= sid 9)
+                 (let ((r-sc (wasm-read-uleb buf spos send 0 1)))
+                   (if (or (null r-sc) (fx< fn-cnt 0))
+                     (vec nil -1 "" nil -1 -1 nmap emap bmap "" ttypes ftypes sigs nil -1)
+                     (let ((re (wasm-scan-elem-segs buf (cdr r-sc) send (car r-sc) fn-cnt emap)))
+                       (if (not (at re 0))
+                         (vec nil -1 "" nil -1 -1 nmap emap bmap "" ttypes ftypes sigs nil -1)
+                         (wasm-scan-sections buf send end fn-cnt (sha256 (cat sec-hash raw-sec))
+                           name-ok nm-tot nm-cr nmap (at re 1) bmap cr-syms ttypes ftypes sigs code-ok tail-addr))))))
+                ((fx= sid 10)
+                 (let ((r-bc (wasm-read-uleb buf spos send 0 1)))
+                   (if (or code-ok (null r-bc) (not (fx= (car r-bc) fn-cnt)))
+                     (vec nil -1 "" nil -1 -1 nmap emap bmap "" ttypes ftypes sigs nil -1)
+                     (let ((rb (wasm-scan-code-bodies buf (cdr r-bc) send 0 (car r-bc) bmap)))
+                       (if (not (at rb 0))
+                         (vec nil -1 "" nil -1 -1 nmap emap bmap "" ttypes ftypes sigs nil -1)
+                         (wasm-scan-sections buf send end fn-cnt (sha256 (cat sec-hash raw-sec))
+                           name-ok nm-tot nm-cr nmap emap (at rb 1) cr-syms ttypes ftypes sigs t tail-addr))))))
+                ((fx= sid 11)
+                 (let ((r-dc (wasm-read-uleb buf spos send 0 1)))
+                   (if (null r-dc)
+                     (vec nil -1 "" nil -1 -1 nmap emap bmap "" ttypes ftypes sigs nil -1)
+                     (let ((rd (wasm-scan-data-segs buf (cdr r-dc) send (car r-dc) tail-addr)))
+                       (if (not (at rd 0))
+                         (vec nil -1 "" nil -1 -1 nmap emap bmap "" ttypes ftypes sigs nil -1)
+                         (wasm-scan-sections buf send end fn-cnt (sha256 (cat sec-hash raw-sec))
+                           name-ok nm-tot nm-cr nmap emap bmap cr-syms ttypes ftypes sigs code-ok (at rd 1)))))))
+                ((fx= sid 0)
+                 (let ((r-nl (wasm-read-uleb buf spos send 0 1)))
+                   (if (null r-nl)
+                     (vec nil -1 "" nil -1 -1 nmap emap bmap "" ttypes ftypes sigs nil -1)
+                     (let* ((nlen (car r-nl))
+                            (ns (cdr r-nl))
+                            (ne (fx+ ns nlen)))
+                       (cond
+                         ((fx> ne send)
+                          (vec nil -1 "" nil -1 -1 nmap emap bmap "" ttypes ftypes sigs nil -1))
+                         ((equal (sub buf ns ne) "name")
+                          (if (or name-ok (fx< fn-cnt 0))
+                            (vec nil -1 "" nil -1 -1 nmap emap bmap "" ttypes ftypes sigs nil -1)
+                            (let ((rn (wasm-scan-name-subs buf ne send fn-cnt)))
+                              (if (not (at rn 0))
+                                (vec nil -1 "" nil -1 -1 nmap emap bmap "" ttypes ftypes sigs nil -1)
+                                (wasm-scan-sections buf send end fn-cnt sec-hash
+                                  t (at rn 1) (at rn 2) (at rn 3) emap bmap (at rn 4) ttypes ftypes sigs code-ok tail-addr)))))
+                         (t
+                          (wasm-scan-sections buf send end fn-cnt (sha256 (cat sec-hash raw-sec))
+                            name-ok nm-tot nm-cr nmap emap bmap cr-syms ttypes ftypes sigs code-ok tail-addr)))))))
+                (t (wasm-scan-sections buf send end fn-cnt (sha256 (cat sec-hash raw-sec))
+                     name-ok nm-tot nm-cr nmap emap bmap cr-syms ttypes ftypes sigs code-ok tail-addr))))))))))
+
+;; Locate the exact byte offset of `global.set 4`'s `0x04` operand inside the first verified fixed-arity thunk
+;; in Code Section 10 of `buf` (for targeted negative non-trampoline mutation tests; returns -1 if none found).
+(def- wasm-find-thunk-gset-off ((buf str) (i i64) (fn-cnt i64) (ttypes (map i64 bool)) (ftypes (map i64 i64))
+                                (sigs (map i64 (pair (list i64) (list i64)))) (nmap (map i64 str))
+                                (emap (map i64 bool)) (bmap (map i64 (pair i64 i64)))) -> i64
+  (cond
+    ((fx>= i fn-cnt) -1)
+    ((and (not (has nmap i)) (has emap i))
+     (let ((sp (get bmap i))
+           (tid (get ftypes i)))
+       (if (and (not (null sp)) (not (null tid)) (has ttypes tid)
+                (wasm-match-fixed-thunk buf (car sp) (cdr sp) nmap ftypes sigs))
+         (let* ((bs (car sp))
+                (be (cdr sp))
+                (r-n (wasm-read-sleb buf (fx+ bs 4) be 0 1 0))
+                (r-ae (if (null r-n) nil (wasm-read-uleb buf (fx+ (cdr r-n) 9) be 0 1))))
+           (if (null r-ae) -1 (fx+ (cdr r-ae) 5)))
+         (wasm-find-thunk-gset-off buf (fx+ i 1) fn-cnt ttypes ftypes sigs nmap emap bmap))))
+    (t
+     (wasm-find-thunk-gset-off buf (fx+ i 1) fn-cnt ttypes ftypes sigs nmap emap bmap))))
+
+;; Self-test `wasm-match-typed-ret` on typed multi-value `(i64, f64)` and `(f64, f64)` returns (confirming
+;; descending spill order + `0xbd` conversion before `global.set 6`, and rejecting out-of-order / duplicate spills).
+(def- selftest-typed-mv-matcher () -> bool
+  (let* ((b-i64-f64 (s/hex-to-bytes "bd2406410224050b"))
+         (b-f64-f64 (s/hex-to-bytes "bd240641022405bd0b"))
+         (b-bad-ord (s/hex-to-bytes "24062407410324050b"))
+         (b-bad-dup (s/hex-to-bytes "24062406410324050b"))
+         (b-good-3  (s/hex-to-bytes "2407bd2406410324050b")))
+    (and (wasm-match-typed-ret b-i64-f64 0 (len b-i64-f64) (list 126 124))
+         (wasm-match-typed-ret b-f64-f64 0 (len b-f64-f64) (list 124 124))
+         (wasm-match-typed-ret b-good-3  0 (len b-good-3)  (list 126 124 126))
+         (not (wasm-match-typed-ret b-bad-ord 0 (len b-bad-ord) (list 126 126 126)))
+         (not (wasm-match-typed-ret b-bad-dup 0 (len b-bad-dup) (list 126 126 126))))))
+
+;; Find the function index in `[i, fn-cnt)` whose name in `nmap` equals `target` (-1 if absent).
+(def- wasm-find-fn-by-name ((i i64) (fn-cnt i64) (nmap (map i64 str)) (target str)) -> i64
+  (cond
+    ((fx>= i fn-cnt) -1)
+    ((equal (get nmap i) target) i)
+    (t (wasm-find-fn-by-name (fx+ i 1) fn-cnt nmap target))))
+
+;; Independently verify `rt_wasm_oob_trap`'s compiled Code-Section-10 body (`xa-be-wasm-fatal-stub-body`):
+;; `00 42 02 42 <sleb oob_addr> 42 27 10 <rt_wasm_host_write> 1a 42 01 10 <rt_wasm_host_exit> 00 0b`,
+;; proving `oob_addr == tail-addr + 8192` (cryptographically/structurally binding `rt_wasm_tail_argv`
+;; to the runtime's own compiled trap handler, immune to user string segments).
+(def- wasm-verify-oob-trap-addr ((buf str) (fn-cnt i64) (tail-addr i64)
+                                 (nmap (map i64 str)) (bmap (map i64 (pair i64 i64)))) -> bool
+  (if (fx< tail-addr 0)
+    t
+    (let ((fi (wasm-find-fn-by-name 0 fn-cnt nmap "rt_wasm_oob_trap")))
+      (if (fx< fi 0)
+        nil
+        (let ((sp (get bmap fi)))
+          (if (or (null sp) (not (wasm-match-bytes buf (car sp) (cdr sp) (list 0 66 2 66))))
+            nil
+            (let ((r-oa (wasm-read-sleb buf (fx+ (car sp) 4) (cdr sp) 0 1 0)))
+              (if (or (null r-oa) (not (fx= (car r-oa) (fx+ tail-addr 8192))))
+                nil
+                (let ((p1 (cdr r-oa)))
+                  (if (not (wasm-match-bytes buf p1 (cdr sp) (list 66 39 16)))
+                    nil
+                    (let ((r-wr (wasm-read-uleb buf (fx+ p1 3) (cdr sp) 0 1)))
+                      (if (or (null r-wr) (not (equal (get nmap (car r-wr)) "rt_wasm_host_write"))
+                              (not (wasm-match-bytes buf (cdr r-wr) (cdr sp) (list 26 66 1 16))))
+                        nil
+                        (let ((r-ex (wasm-read-uleb buf (fx+ (cdr r-wr) 4) (cdr sp) 0 1)))
+                          (and (not (null r-ex))
+                               (equal (get nmap (car r-ex)) "rt_wasm_host_exit")
+                               (fx= (fx+ (cdr r-ex) 2) (cdr sp))
+                               (wasm-match-bytes buf (cdr r-ex) (cdr sp) (list 0 11))))))))))))))))
+
+;; Count `(vec sha256-fns aead-seal-fns aead-open-fns os-crypto-fns)` in Wasm `nmap` across `[i, fn-cnt)`.
+(def- wasm-count-sha256-fns ((i i64) (fn-cnt i64) (nmap (map i64 str)) (sh i64) (as i64) (ao i64) (oc i64)) -> (vec i64)
+  (if (fx>= i fn-cnt)
+    (vec sh as ao oc)
+    (let ((nm (get nmap i)))
+      (wasm-count-sha256-fns (fx+ i 1) fn-cnt nmap
+        (if (and (not (null nm)) (sha256-text-sym-p nm)) (fx+ sh 1) sh)
+        (if (and (not (null nm)) (aead-seal-sym-p nm)) (fx+ as 1) as)
+        (if (and (not (null nm)) (aead-open-sym-p nm)) (fx+ ao 1) ao)
+        (if (and (not (null nm)) (os-fs-crypto-sym-p nm)) (fx+ oc 1) oc)))))
+
+;; Validate a Wasm module binary with Node's built-in W3C `WebAssembly.validate` (when `node` is installed),
+;; failing closed on any malformed instruction stream (e.g. `00 41 0b` missing `end`), invalid type/stack, or
+;; out-of-range u32 local count.
+;; Locate `node` unless `ALIEN_BUILD_EMBEDDED_NO_NODE=1` is set (used to test Node-absent hosts cleanly).
+(def- find-node-bin () -> (? str) (!fs-ro !exec)
+  (if (equal (sh/getenv-or "ALIEN_BUILD_EMBEDDED_NO_NODE" "") "1")
+    nil
+    (sh/which "node")))
+
+;; Human-readable reason when W3C `WebAssembly.validate` is skipped (distinguishes env override vs missing binary).
+(def- node-skip-reason () -> str !exec
+  (if (equal (sh/getenv-or "ALIEN_BUILD_EMBEDDED_NO_NODE" "") "1")
+    "node disabled by ALIEN_BUILD_EMBEDDED_NO_NODE=1"
+    "node not found"))
+
+;; Validate a compiled Wasm module via `node` (`WebAssembly.validate`) when available, or report skip.
+(def- validate-wasm-module ((wasm-p str)) -> bool (!fs-ro !exec)
+  (let ((node-bin (find-node-bin)))
+    (if (null node-bin)
+      nil
+      (let* ((js "const fs=require('fs');const b=fs.readFileSync(process.argv[1]);process.exit(WebAssembly.validate(b)?0:1);")
+             (r (sh/exec-cmd (list node-bin "-e" js "--" wasm-p) "")))
+        (need (fx= (at r 0) 0) (cat "WebAssembly.validate failed on " wasm-p ": " (at r 2)))
+        t))))
+
+;; Audit linked Wasm function names in `wasm-named-p`: verify all non-`name` sections are byte-for-byte
+;; identical to `wasm-emb-p`, require unique Code Section 10 covering every defined function, and verify
+;; every function index `0..fn_cnt-1` is uniquely named or an exact compiler-generated closure trampoline.
+(def- measure-wasm-crypto-fns ((wasm-emb-p str) (wasm-named-p str)) -> (vec any) (!fs-ro !exec)
+  (let* ((_ (need (selftest-typed-mv-matcher) "typed multi-value thunk matcher selftest failed"))
+         (b-emb (read-file wasm-emb-p))
+         (b-nam (read-file wasm-named-p))
+         (_ (need (and (not (null b-emb)) (not (null b-nam))
+                       (fx>= (len b-emb) 8) (fx>= (len b-nam) 8)
+                       (equal (sub b-emb 0 8) (sub b-nam 0 8))
+                       (fx= (at b-emb 0) 0) (equal (sub b-emb 1 4) "asm"))
+                  (cat "invalid or mismatched wasm header in " wasm-emb-p)))
+         (s-emb (wasm-scan-sections b-emb 8 (len b-emb) -1 "" nil -1 -1 (map) (map) (map) "" (map) (map) (map) nil -1))
+         (s-nam (wasm-scan-sections b-nam 8 (len b-nam) -1 "" nil -1 -1 (map) (map) (map) "" (map) (map) (map) nil -1)))
+    (need (and (at s-emb 0) (at s-nam 0))
+          (cat "wasm section scan failed for " wasm-emb-p " / " wasm-named-p))
+    (need (and (fx> (at s-emb 1) 0) (fx= (at s-emb 1) (at s-nam 1)))
+          (cat "wasm stripped vs named function-section mismatch: emb=" (str (at s-emb 1))
+               " named=" (str (at s-nam 1))))
+    (need (and (at s-emb 13) (at s-nam 13)
+               (fx= (map-len (at s-emb 8)) (at s-emb 1))
+               (fx= (map-len (at s-nam 8)) (at s-nam 1)))
+          (cat "missing or incomplete wasm Code Section 10 in " wasm-emb-p " / " wasm-named-p))
+    (need (equal (at s-emb 2) (at s-nam 2))
+          (cat "wasm stripped vs named non-name sections diverged for " wasm-emb-p))
+    (need (and (at s-nam 3) (fx> (at s-nam 4) 0) (fx>= (at s-nam 5) 0))
+          (cat "missing or invalid wasm custom name subsection 1 in " wasm-named-p))
+    (need (wasm-verify-oob-trap-addr b-nam (at s-nam 1) (at s-nam 14) (at s-nam 6) (at s-nam 8))
+          (cat "wasm rt_wasm_tail_argv / rt_wasm_oob_trap address mismatch in " wasm-named-p))
+    (need (wasm-verify-fn-partition b-nam 0 (at s-nam 1) (at s-nam 14) (at s-nam 10) (at s-nam 11) (at s-nam 12)
+                                    (at s-nam 6) (at s-nam 7) (at s-nam 8))
+          (cat "wasm function-name/thunk-body audit failed in " wasm-named-p))
+    (let ((v1 (validate-wasm-module wasm-emb-p))
+          (v2 (validate-wasm-module wasm-named-p))
+          (wcnt (wasm-count-sha256-fns 0 (at s-nam 1) (at s-nam 6) 0 0 0 0)))
+      (vec (at s-nam 4) (at s-nam 5) (at s-nam 9) (and v1 v2) (at wcnt 0) (at wcnt 1) (at wcnt 2) (at wcnt 3)))))
+
+;; Compress `wasm-path` with `gzip -n -9 -c`; returns -1 if gzip is absent, fails closed if gzip errors.
+(def- measure-wasm-gz ((gzip-bin (? str)) (wasm-path str)) -> i64 !exec
+  (if (null gzip-bin)
+    -1
+    (let ((r (sh/exec-cmd (list gzip-bin "-n" "-9" "-c" wasm-path) "")))
+      (need (fx= (at r 0) 0) (cat "gzip failed on " wasm-path ": " (at r 2)))
+      (len (at r 1)))))
+
+;; Return host OS name via `uname -s` (e.g. `"Linux"`, `"Darwin"`, or `"unknown"`).
+(def- host-os-name () -> str (!fs-ro !exec)
+  (let ((ub (sh/which "uname")))
+    (if (null ub)
+      "unknown"
+      (let ((r (sh/exec-cmd (list ub "-s") "")))
+        (if (fx= (at r 0) 0) (s/trim (at r 1)) "unknown")))))
+
+;; True iff `path` begins with the 4-byte ELF magic (`0x7f 'E' 'L' 'F'`).
+(def- file-is-elf-p ((path str)) -> bool !fs-ro
+  (let ((raw (read-file path)))
+    (and (fx>= (len raw) 4)
+         (fx= (at raw 0) 127) (fx= (at raw 1) 69)
+         (fx= (at raw 2) 76) (fx= (at raw 3) 70))))
+
+;; Compile one target (`name`, `src`) to native binary (`-g` companion + ELF64 PT_LOAD/nm audit on Linux ELF hosts;
+;; native build+exec + full OS-independent `wasm32-web` audit on non-ELF hosts such as Apple Silicon macOS Mach-O).
+(def- build-one ((alien-bin str) (lib-dir str) (tmp str) (name str) (src str)
+                 (nm-bin (? str)) (objdump-bin (? str)) (gzip-bin (? str)) (is-linux bool)) -> BuildMetrics (!fs-ro !exec)
+  (let* ((elf-p (sh/path-join tmp (cat name ".elf")))
+         (elf-g-p (sh/path-join tmp (cat name "_g.elf")))
+         (wasm-p (sh/path-join tmp (cat name ".wasm")))
+         (wasm-nam-p (sh/path-join tmp (cat name "_named.wasm")))
+         (r-elf (sh/exec-cmd (list alien-bin "--caps" "none" "--no-macro-cache" "-O2"
+                                   "--lib-dir" lib-dir "--file" src "--out-elf" elf-p) ""))
+         (_ (need (fx= (at r-elf 0) 0) (cat name " native build failed:\n" (at r-elf 1) (at r-elf 2))))
+         (elf-ok (if is-linux t (file-is-elf-p elf-p)))
+         (_ (if elf-ok
+              (let ((r-elf-g (sh/exec-cmd (list alien-bin "-g" "--caps" "none" "--no-macro-cache" "-O2"
+                                                "--lib-dir" lib-dir "--file" src "--out-elf" elf-g-p) "")))
+                (need (fx= (at r-elf-g 0) 0) (cat name " native -g ELF build failed:\n" (at r-elf-g 1) (at r-elf-g 2)))
+                (verify-elf-load-match elf-p elf-g-p))
+              0))
+         (r-wasm (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "--wasm-embedded"
+                                    "--caps" "none" "--no-macro-cache" "-O2"
+                                    "--lib-dir" lib-dir "--file" src "--out-obj" wasm-p) ""))
+         (_ (need (fx= (at r-wasm 0) 0) (cat name " wasm32-web build failed:\n" (at r-wasm 1) (at r-wasm 2))))
+         (r-wnam (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "--wasm-min-pages" "1"
+                                    "--wasm-no-eh" "--wasm-no-simd" "--wasm-no-tail-call" "--wasm-compact"
+                                    "--caps" "none" "--no-macro-cache" "-O2"
+                                    "--lib-dir" lib-dir "--file" src "--out-obj" wasm-nam-p) ""))
+         (_ (need (fx= (at r-wnam 0) 0) (cat name " wasm32-web named build failed:\n" (at r-wnam 1) (at r-wnam 2))))
+         (r-run (sh/exec-cmd (list elf-p) ""))
+         (elf-sz (sh/file-size elf-p))
+         (elf-g-sz (if elf-ok (sh/file-size elf-g-p) nil))
+         (wasm-sz (sh/file-size wasm-p))
+         (gz-sz (measure-wasm-gz gzip-bin wasm-p))
+         (wsyms (measure-wasm-crypto-fns wasm-p wasm-nam-p))
+         (syms (if elf-ok (measure-text-syms nm-bin objdump-bin elf-g-p) (vec -1 -1 -1 -1 -1 -1 -1 "" -1 -1 -1 -1 -1))))
+    (make-buildmetrics name (if (null elf-sz) -1 elf-sz) (if (null elf-g-sz) -1 elf-g-sz)
+                       (if (null wasm-sz) -1 wasm-sz) gz-sz (at wsyms 0) (at wsyms 1) (at wsyms 4) (at wsyms 5) (at wsyms 6)
+                       (at wsyms 7) (at wsyms 2) (at wsyms 3)
+                       (at syms 0) (at syms 1) (at syms 2) (at syms 3) (at syms 4) (at syms 5) (at syms 6)
+                       (at syms 8) (at syms 9) (at syms 10) (at syms 11) (at syms 12) (at syms 7) (at r-run 0))))
+
+;; Compute `a - b` when both are non-negative, else -1.
+(def- opt-delta ((a i64) (b i64)) -> i64
+  (if (and (fx>= a 0) (fx>= b 0)) (fx- a b) -1))
+
+;; Return canonical native artifact format label (`"elf"`, `"macho"`, or `"native"`) for host OS `os`.
+(def- native-format-str ((os str)) -> str
+  (cond ((equal os "Linux") "elf") ((equal os "Darwin") "macho") (t "native")))
+
+;; Print one target's key=value metrics line relative to baseline `b`.
+(def- print-metric-line ((m BuildMetrics) (b BuildMetrics) (nfmt str)) -> i64 !io
+  (let* ((d-elf (opt-delta (buildmetrics-elf-bytes m) (buildmetrics-elf-bytes b)))
+         (d-wasm (opt-delta (buildmetrics-wasm-bytes m) (buildmetrics-wasm-bytes b)))
+         (d-gz (opt-delta (buildmetrics-wasm-gz-bytes m) (buildmetrics-wasm-gz-bytes b)))
+         (d-all (opt-delta (buildmetrics-text-all-bytes m) (buildmetrics-text-all-bytes b)))
+         (d-user (opt-delta (buildmetrics-text-user-bytes m) (buildmetrics-text-user-bytes b)))
+         (d-os (opt-delta (buildmetrics-text-os-bytes m) (buildmetrics-text-os-bytes b)))
+         (text-st (if (and (fx>= (buildmetrics-text-all-bytes m) 0)
+                           (fx>= (buildmetrics-text-all-bytes b) 0))
+                    "ok" "skipped"))
+         (gz-st (if (and (fx>= (buildmetrics-wasm-gz-bytes m) 0)
+                         (fx>= (buildmetrics-wasm-gz-bytes b) 0))
+                  "ok" "skipped")))
+    (print (cat "target=" (buildmetrics-name m)
+                " native_format=" nfmt
+                " run_rc=" (str (buildmetrics-run-rc m))
+                " elf_bytes=" (str (buildmetrics-elf-bytes m))
+                " elf_delta=" (str d-elf)
+                " text_status=" text-st
+                " text_all_bytes=" (str (buildmetrics-text-all-bytes m))
+                " text_all_delta=" (str d-all)
+                " text_user_bytes=" (str (buildmetrics-text-user-bytes m))
+                " text_user_delta=" (str d-user)
+                " text_user_fns=" (str (buildmetrics-text-user-fns m))
+                " text_os_bytes=" (str (buildmetrics-text-os-bytes m))
+                " text_os_delta=" (str d-os)
+                " text_os_fns=" (str (buildmetrics-text-os-fns m)) " text_crypto_bytes=" (str (buildmetrics-text-crypto-bytes m)) " text_crypto_fns=" (str (buildmetrics-text-crypto-fns m)) " text_sha256_bytes=" (str (buildmetrics-text-sha256-bytes m)) " text_sha256_fns=" (str (buildmetrics-text-sha256-fns m)) " text_aead_seal_fns=" (str (buildmetrics-text-aead-seal-fns m)) " text_aead_open_fns=" (str (buildmetrics-text-aead-open-fns m)) " text_os_crypto_fns=" (str (buildmetrics-text-os-crypto-fns m))
+                " wasm_bytes=" (str (buildmetrics-wasm-bytes m))
+                " wasm_delta=" (str d-wasm)
+                " wasm_gz_status=" gz-st
+                " wasm_gz_bytes=" (str (buildmetrics-wasm-gz-bytes m))
+                " wasm_gz_delta=" (str d-gz)
+                " wasm_fn_names=" (str (buildmetrics-wasm-fn-names m))
+                " wasm_crypto_fns=" (str (buildmetrics-wasm-crypto-fns m)) " wasm_sha256_fns=" (str (buildmetrics-wasm-sha256-fns m)) " wasm_aead_seal_fns=" (str (buildmetrics-wasm-aead-seal-fns m)) " wasm_aead_open_fns=" (str (buildmetrics-wasm-aead-open-fns m)) " wasm_os_crypto_fns=" (str (buildmetrics-wasm-os-crypto-fns m))
+                " wasm_validate_status=" (if (buildmetrics-wasm-val-ok m) "ok" "skipped")))
+    0))
+
+;; Format one target's metrics as a JSON object string.
+(def- metric-json ((m BuildMetrics) (b BuildMetrics) (nfmt str)) -> str
+  (let* ((d-elf (opt-delta (buildmetrics-elf-bytes m) (buildmetrics-elf-bytes b)))
+         (d-wasm (opt-delta (buildmetrics-wasm-bytes m) (buildmetrics-wasm-bytes b)))
+         (d-gz (opt-delta (buildmetrics-wasm-gz-bytes m) (buildmetrics-wasm-gz-bytes b)))
+         (d-all (opt-delta (buildmetrics-text-all-bytes m) (buildmetrics-text-all-bytes b)))
+         (d-user (opt-delta (buildmetrics-text-user-bytes m) (buildmetrics-text-user-bytes b)))
+         (d-os (opt-delta (buildmetrics-text-os-bytes m) (buildmetrics-text-os-bytes b)))
+         (text-st (if (and (fx>= (buildmetrics-text-all-bytes m) 0)
+                           (fx>= (buildmetrics-text-all-bytes b) 0))
+                    "ok" "skipped"))
+         (gz-st (if (and (fx>= (buildmetrics-wasm-gz-bytes m) 0)
+                         (fx>= (buildmetrics-wasm-gz-bytes b) 0))
+                  "ok" "skipped")))
+    (cat "{\"target\":\"" (buildmetrics-name m) "\""
+         ",\"native_format\":\"" nfmt "\""
+         ",\"run_rc\":" (str (buildmetrics-run-rc m))
+         ",\"elf_bytes\":" (str (buildmetrics-elf-bytes m))
+         ",\"elf_delta\":" (str d-elf)
+         ",\"text_status\":\"" text-st "\""
+         ",\"text_all_bytes\":" (str (buildmetrics-text-all-bytes m))
+         ",\"text_all_delta\":" (str d-all)
+         ",\"text_user_bytes\":" (str (buildmetrics-text-user-bytes m))
+         ",\"text_user_delta\":" (str d-user)
+         ",\"text_user_fns\":" (str (buildmetrics-text-user-fns m))
+         ",\"text_os_bytes\":" (str (buildmetrics-text-os-bytes m))
+         ",\"text_os_delta\":" (str d-os)
+         ",\"text_os_fns\":" (str (buildmetrics-text-os-fns m)) ",\"text_crypto_bytes\":" (str (buildmetrics-text-crypto-bytes m)) ",\"text_crypto_fns\":" (str (buildmetrics-text-crypto-fns m)) ",\"text_sha256_bytes\":" (str (buildmetrics-text-sha256-bytes m)) ",\"text_sha256_fns\":" (str (buildmetrics-text-sha256-fns m)) ",\"text_aead_seal_fns\":" (str (buildmetrics-text-aead-seal-fns m)) ",\"text_aead_open_fns\":" (str (buildmetrics-text-aead-open-fns m)) ",\"text_os_crypto_fns\":" (str (buildmetrics-text-os-crypto-fns m))
+         ",\"wasm_bytes\":" (str (buildmetrics-wasm-bytes m))
+         ",\"wasm_delta\":" (str d-wasm)
+         ",\"wasm_gz_status\":\"" gz-st "\""
+         ",\"wasm_gz_bytes\":" (str (buildmetrics-wasm-gz-bytes m))
+         ",\"wasm_gz_delta\":" (str d-gz)
+         ",\"wasm_fn_names\":" (str (buildmetrics-wasm-fn-names m))
+         ",\"wasm_crypto_fns\":" (str (buildmetrics-wasm-crypto-fns m)) ",\"wasm_sha256_fns\":" (str (buildmetrics-wasm-sha256-fns m)) ",\"wasm_aead_seal_fns\":" (str (buildmetrics-wasm-aead-seal-fns m)) ",\"wasm_aead_open_fns\":" (str (buildmetrics-wasm-aead-open-fns m)) ",\"wasm_os_crypto_fns\":" (str (buildmetrics-wasm-os-crypto-fns m))
+         ",\"wasm_validate_status\":\"" (if (buildmetrics-wasm-val-ok m) "ok" "skipped") "\"}")))
+
+;; Emit final JSON or text report for measured targets and explicit [SKIP] notices.
+(def- emit-report ((json-mode bool) (mb BuildMetrics) (m0 BuildMetrics) (m1 BuildMetrics)
+                   (m-enc (? BuildMetrics)) (nm-bin (? str)) (objdump-bin (? str))
+                   (gzip-bin (? str)) (arm-bin (? str)) (is-linux bool) (host-os str)) -> i64 (!io !exec)
+  (let ((native-fmt (cond (is-linux "native ELF") ((equal host-os "Darwin") "native Mach-O") (t "native host binary")))
+        (nfmt (native-format-str host-os)))
+    (if json-mode
+      (print (cat "{\"baseline\":" (metric-json mb mb nfmt)
+                  ",\"t0\":" (metric-json m0 mb nfmt)
+                  ",\"t1\":" (metric-json m1 mb nfmt)
+                  ",\"t1_enc\":" (if (null m-enc) "\"skipped\"" (metric-json m-enc mb nfmt))
+                  ",\"cortex_m33\":\"skipped\",\"aarch64_none\":\"skipped\",\"x86_64_none\":\"skipped\"}"))
+      (progn
+        (if (and is-linux (null nm-bin) (null objdump-bin))
+          (print "[SKIP] text_bytes: nm/objdump not found")
+          nil)
+        (if (null gzip-bin)
+          (print "[SKIP] wasm_gz_bytes: gzip not found")
+          nil)
+        (if (not (buildmetrics-wasm-val-ok mb))
+          (print (cat "[SKIP] wasm_validate: " (node-skip-reason) " (W3C WebAssembly.validate skipped)"))
+          nil)
+        (print-metric-line mb mb nfmt)
+        (print-metric-line m0 mb nfmt)
+        (print-metric-line m1 mb nfmt)
+        (if (null m-enc)
+          (print "[SKIP] T1-Enc: examples/alien_os/embedded/embedded_io_enc.aln not present (pending afs-4)")
+          (print-metric-line m-enc mb nfmt))
+        (if (null arm-bin)
+          (print "[SKIP] cortex_m33: arm-none-eabi-gcc not found (bare-metal target not built)")
+          (print "[SKIP] cortex_m33: freestanding bare-metal backend not built (arm-none-eabi-gcc present)"))
+        (print "[SKIP] aarch64_none: freestanding bare-metal target not built on hosted runner")
+        (print "[SKIP] x86_64_none: freestanding bare-metal target not built on hosted runner")
+        (print (cat "[PASS] build_embedded: T0 and T1 compiled (--caps none, " native-fmt
+                    " + wasm32-web) and passed runtime self-checks")))))
+  0)
+
+;; Build baseline, T0, T1, and optional T1-Enc inside a leak-free temp directory and emit metrics.
+(def- run-build ((root str) (json-mode bool)) -> i64 (!fs-ro !fs !io !exec !try)
+  (let* ((alien-bin (sh/path-join root "build/alien"))
+         (lib-dir (sh/path-join root "lib"))
+         (t0-src (sh/path-join root "examples/alien_os/embedded/embedded_min.aln"))
+         (t1-src (sh/path-join root "examples/alien_os/embedded/embedded_io.aln"))
+         (enc-src (sh/path-join root "examples/alien_os/embedded/embedded_io_enc.aln"))
+         (nm-bin (sh/which "nm"))
+         (objdump-bin (sh/which "objdump"))
+         (gzip-bin (sh/which "gzip"))
+         (arm-bin (sh/which "arm-none-eabi-gcc")))
+    (need (sh/file-p alien-bin) (cat "missing " alien-bin " (run make first)"))
+    (sh/with-temp-dir "alien-embedded-build"
+      (lambda ((tmp str))
+        (let* ((base-src (sh/path-join tmp "baseline_empty.aln"))
+               (_ (need (sh/write-atomic base-src "(def xa-cli-main () -> i64 0)\n" 420) "write baseline failed"))
+               (host-os (host-os-name))
+               (is-linux (equal host-os "Linux"))
+               (mb (build-one alien-bin lib-dir tmp "baseline" base-src nm-bin objdump-bin gzip-bin is-linux))
+               (m0 (build-one alien-bin lib-dir tmp "t0_embedded_min" t0-src nm-bin objdump-bin gzip-bin is-linux))
+               (m1 (build-one alien-bin lib-dir tmp "t1_embedded_io" t1-src nm-bin objdump-bin gzip-bin is-linux))
+               (m-enc (if (sh/file-p enc-src)
+                        (build-one alien-bin lib-dir tmp "t1_enc" enc-src nm-bin objdump-bin gzip-bin is-linux)
+                        nil)))
+          (need (fx= (buildmetrics-run-rc mb) 0) "baseline native binary returned non-zero")
+          (need (fx= (buildmetrics-run-rc m0) 0)
+                (cat "t0_embedded_min native binary failed with exit code " (str (buildmetrics-run-rc m0))))
+          (need (fx= (buildmetrics-run-rc m1) 0)
+                (cat "t1_embedded_io native binary failed with exit code " (str (buildmetrics-run-rc m1))))
+          (if (not (null m-enc))
+            (need (fx= (buildmetrics-run-rc m-enc) 0)
+                  (cat "t1_enc native binary failed with exit code " (str (buildmetrics-run-rc m-enc))))
+            t)
+          (if (and (not json-mode) (not is-linux))
+            (print (cat "[SKIP] native_elf_audit: host OS is " host-os " (non-ELF binary; Linux ELF64 PT_LOAD/nm audit skipped)"))
+            nil)
+          (emit-report json-mode mb m0 m1 m-enc nm-bin objdump-bin gzip-bin arm-bin is-linux host-os))))))
+
+;; Compile and audit one caller-supplied `--caps none` file via the exact production `build-one` pipeline.
+(def- run-audit-file ((root str) (src str)) -> i64 (!fs-ro !fs !io !exec !try)
+  (let* ((alien-bin (sh/path-join root "build/alien"))
+         (lib-dir (sh/path-join root "lib"))
+         (nm-bin (sh/which "nm"))
+         (objdump-bin (sh/which "objdump"))
+         (gzip-bin (sh/which "gzip")))
+    (need (sh/file-p alien-bin) (cat "missing " alien-bin " (run make first)"))
+    (need (sh/file-p src) (cat "missing audit source file " src))
+    (sh/with-temp-dir "alien-embedded-audit"
+      (lambda ((tmp str))
+        (let* ((host-os (host-os-name))
+               (is-linux (equal host-os "Linux"))
+               (m (build-one alien-bin lib-dir tmp "audit_unit" src nm-bin objdump-bin gzip-bin is-linux)))
+          (if (not is-linux)
+            (print (cat "[SKIP] native_elf_audit: host OS is " host-os " (non-ELF binary; Linux ELF64 PT_LOAD/nm audit skipped)"))
+            (if (and (null nm-bin) (null objdump-bin))
+              (print "[SKIP] text_bytes: nm/objdump not found")
+              nil))
+          (if (null gzip-bin)
+            (print "[SKIP] wasm_gz_bytes: gzip not found")
+            nil)
+          (if (not (buildmetrics-wasm-val-ok m))
+            (print (cat "[SKIP] wasm_validate: " (node-skip-reason) " (W3C WebAssembly.validate skipped)"))
+            nil)
+          (print-metric-line m m (native-format-str host-os))
+          (print (cat "audit_text_crypto_syms=" (buildmetrics-text-crypto-syms m)))
+          (print (cat "audit_wasm_crypto_syms=" (buildmetrics-wasm-crypto-syms m)))
+          0)))))
+
+;; CLI entrypoint: `[--json | --audit-file <path> | --audit-wasm-pair <emb> <nam> | --locate-thunk-gset <nam>]`.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
+         (root (or (if (equal script "") nil (find-root (sh/dirname (sh/abs-path script))))
+                   (find-root (sh/cwd)))))
+    (cond
+      ((null root) (progn (print-err "build_embedded: could not locate Alien repo root") 2))
+      ((null args) (run-build root nil))
+      ((equal args (list "--json")) (run-build root t))
+      ((and (fx= (len args) 2) (equal (car args) "--audit-file")) (run-audit-file root (car (cdr args))))
+      ((and (fx= (len args) 3) (equal (car args) "--audit-wasm-pair"))
+       (let ((ws (measure-wasm-crypto-fns (car (cdr args)) (car (cdr (cdr args))))))
+         (if (not (at ws 3))
+           (print (cat "[SKIP] wasm_validate: " (node-skip-reason) " (W3C WebAssembly.validate skipped)"))
+           nil)
+         (print (cat "wasm_pair_ok fn_names=" (str (at ws 0)) " crypto_fns=" (str (at ws 1))
+                     " wasm_validate_status=" (if (at ws 3) "ok" "skipped")))
+         0))
+      ((and (fx= (len args) 2) (equal (car args) "--locate-thunk-gset"))
+       (let* ((bn (read-file (car (cdr args))))
+              (_ (need (and (not (null bn)) (fx>= (len bn) 8)) "invalid wasm file"))
+              (sn (wasm-scan-sections bn 8 (len bn) -1 "" nil -1 -1 (map) (map) (map) "" (map) (map) (map) nil -1))
+              (off (if (at sn 0)
+                     (wasm-find-thunk-gset-off bn 0 (at sn 1) (at sn 10) (at sn 11) (at sn 12)
+                                               (at sn 6) (at sn 7) (at sn 8))
+                     -1)))
+         (need (fx>= off 8) "no verified fixed-arity thunk found in Code Section 10")
+         (print (cat "thunk_gset_off=" (str off)))
+         0))
+      (t (progn (print-err "usage: build_embedded.aln [--json | --audit-file <path> | --audit-wasm-pair <emb> <nam> | --locate-thunk-gset <nam>]") 2)))))

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 61 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 64 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -195,6 +195,11 @@ func xaBeA64RtCstrData(lbl any, s any) any {
 	return []any{[]any{alSym("lbl"), lbl}, []any{alSym("bytes"), s}, []any{alSym("zeros"), pad}}
 }
 
+// Build static AArch64 data forms for a tightly packed NUL-terminated C string (1-byte aligned).
+func xaBeA64RtPackedCstrData(lbl any, s any) any {
+	return []any{[]any{alSym("lbl"), lbl}, []any{alSym("bytes"), s}, []any{alSym("zeros"), 1}}
+}
+
 // Emit static 40-byte builtin closure structs (header 10272, fn addr, arity, 0 env, nil) for referenced builtins.
 func xaBeA64RtBcloDataLoop(refs any, bcloTbl any, seen any, acc any) any {
 	if (refs == nil) {
@@ -234,50 +239,50 @@ func xaBeA64RtDataStrs() any {
 				xaBeA64RtStrData("a64_d_msg_bad_try", "xa-try expects a 0-arg function\n"),
 				xaBeA64RtStrData("a64_d_msg_sb_try", "xa-try is not available inside a sandbox"),
 				xaBeA64RtStrData("a64_d_msg_bad_ret", "return-val outside catch-return\n"),
-				xaBeA64RtCstrData("a64_fl_sbworker", "--sandbox-worker"),
-				xaBeA64RtCstrData("a64_fl_gcsize", "--gc-size"),
-				xaBeA64RtCstrData("a64_fl_gcthresh", "--gc-thresh"),
-				xaBeA64RtCstrData("a64_fl_call", "--call"),
-				xaBeA64RtCstrData("a64_fl_arg", "--arg"),
-				xaBeA64RtCstrData("a64_fl_intarg", "--int-arg"),
-				xaBeA64RtCstrData("a64_fl_args", "--args"),
-				xaBeA64RtCstrData("a64_fl_filearg", "--file-arg"),
-				xaBeA64RtCstrData("a64_fl_filearg2", "--file-arg2"),
-				xaBeA64RtCstrData("a64_fl_alnfilearg", "--aln-file-arg"),
-				xaBeA64RtCstrData("a64_fl_alnmanifest", "--aln-manifest"),
-				xaBeA64RtCstrData("a64_fl_out", "--out"),
-				xaBeA64RtCstrData("a64_fl_outelf", "--out-elf"),
-				xaBeA64RtCstrData("a64_fl_outelfhex", "--out-elf-hex"),
-				xaBeA64RtCstrData("a64_fl_jitaln", "--jit-aln"),
-				xaBeA64RtCstrData("a64_fl_bench", "--bench"),
-				xaBeA64RtCstrData("a64_fl_gcstats", "--gc-stats"),
-				xaBeA64RtCstrData("a64_fl_raw", "--raw"),
-				xaBeA64RtCstrData("a64_fl_fmtprog", "--format-program"),
-				xaBeA64RtCstrData("a64_fl_profile", "--profile"),
-				xaBeA64RtCstrData("a64_fl_profjson", "--profile-json"),
-				xaBeA64RtCstrData("a64_fl_compd", "--compile-daemon"),
-				xaBeA64RtCstrData("a64_fl_rinit", "--repl-init"),
-				xaBeA64RtCstrData("a64_fl_rstep", "--repl-step"),
-				xaBeA64RtCstrData("a64_fl_rreply", "--repl-reply"),
-				xaBeA64RtCstrData("a64_fl_tsep", "--turn-sep"),
-				xaBeA64RtCstrData("a64_fl_sfile", "--script-file"),
-				xaBeA64RtCstrData("a64_fl_dashdash", "--"),
-				xaBeA64RtCstrData("a64_cstr_xa_cli_main", "xa-cli-main"),
-				xaBeA64RtCstrData("a64_msg_bench_pfx", "BENCH_MS="),
-				xaBeA64RtCstrData("a64_msg_gccoll_pfx", "GC_COLLECTIONS="),
-				xaBeA64RtCstrData("a64_msg_gc_minor", " MINOR="),
-				xaBeA64RtCstrData("a64_msg_gc_major", " MAJOR="),
-				xaBeA64RtCstrData("a64_msg_gc_alloc", " ALLOC_BYTES="),
-				xaBeA64RtCstrData("a64_msg_gc_live", " LIVE_BYTES="),
-				xaBeA64RtCstrData("a64_msg_gc_wswept", " WEAK_SWEPT="),
-				xaBeA64RtCstrData("a64_msg_dot", "."),
-				xaBeA64RtCstrData("a64_msg_nl", "\n"),
-				xaBeA64RtCstrData("a64_msg_bad_call", "Unknown --call function\n"),
-				xaBeA64RtCstrData(
+				xaBeA64RtPackedCstrData("a64_fl_sbworker", "--sandbox-worker"),
+				xaBeA64RtPackedCstrData("a64_fl_gcsize", "--gc-size"),
+				xaBeA64RtPackedCstrData("a64_fl_gcthresh", "--gc-thresh"),
+				xaBeA64RtPackedCstrData("a64_fl_call", "--call"),
+				xaBeA64RtPackedCstrData("a64_fl_arg", "--arg"),
+				xaBeA64RtPackedCstrData("a64_fl_intarg", "--int-arg"),
+				xaBeA64RtPackedCstrData("a64_fl_args", "--args"),
+				xaBeA64RtPackedCstrData("a64_fl_filearg", "--file-arg"),
+				xaBeA64RtPackedCstrData("a64_fl_filearg2", "--file-arg2"),
+				xaBeA64RtPackedCstrData("a64_fl_alnfilearg", "--aln-file-arg"),
+				xaBeA64RtPackedCstrData("a64_fl_alnmanifest", "--aln-manifest"),
+				xaBeA64RtPackedCstrData("a64_fl_out", "--out"),
+				xaBeA64RtPackedCstrData("a64_fl_outelf", "--out-elf"),
+				xaBeA64RtPackedCstrData("a64_fl_outelfhex", "--out-elf-hex"),
+				xaBeA64RtPackedCstrData("a64_fl_jitaln", "--jit-aln"),
+				xaBeA64RtPackedCstrData("a64_fl_bench", "--bench"),
+				xaBeA64RtPackedCstrData("a64_fl_gcstats", "--gc-stats"),
+				xaBeA64RtPackedCstrData("a64_fl_raw", "--raw"),
+				xaBeA64RtPackedCstrData("a64_fl_fmtprog", "--format-program"),
+				xaBeA64RtPackedCstrData("a64_fl_profile", "--profile"),
+				xaBeA64RtPackedCstrData("a64_fl_profjson", "--profile-json"),
+				xaBeA64RtPackedCstrData("a64_fl_compd", "--compile-daemon"),
+				xaBeA64RtPackedCstrData("a64_fl_rinit", "--repl-init"),
+				xaBeA64RtPackedCstrData("a64_fl_rstep", "--repl-step"),
+				xaBeA64RtPackedCstrData("a64_fl_rreply", "--repl-reply"),
+				xaBeA64RtPackedCstrData("a64_fl_tsep", "--turn-sep"),
+				xaBeA64RtPackedCstrData("a64_fl_sfile", "--script-file"),
+				xaBeA64RtPackedCstrData("a64_fl_dashdash", "--"),
+				xaBeA64RtPackedCstrData("a64_cstr_xa_cli_main", "xa-cli-main"),
+				xaBeA64RtPackedCstrData("a64_msg_bench_pfx", "BENCH_MS="),
+				xaBeA64RtPackedCstrData("a64_msg_gccoll_pfx", "GC_COLLECTIONS="),
+				xaBeA64RtPackedCstrData("a64_msg_gc_minor", " MINOR="),
+				xaBeA64RtPackedCstrData("a64_msg_gc_major", " MAJOR="),
+				xaBeA64RtPackedCstrData("a64_msg_gc_alloc", " ALLOC_BYTES="),
+				xaBeA64RtPackedCstrData("a64_msg_gc_live", " LIVE_BYTES="),
+				xaBeA64RtPackedCstrData("a64_msg_gc_wswept", " WEAK_SWEPT="),
+				xaBeA64RtPackedCstrData("a64_msg_dot", "."),
+				xaBeA64RtPackedCstrData("a64_msg_nl", "\n"),
+				xaBeA64RtPackedCstrData("a64_msg_bad_call", "Unknown --call function\n"),
+				xaBeA64RtPackedCstrData(
 					"a64_msg_init_oom",
 					"Out of memory: cannot map the GC heap (try a smaller --gc-size)\n",
 				),
-				xaBeA64RtCstrData("a64_msg_bad_cli", "Invalid CLI option\n"),
+				xaBeA64RtPackedCstrData("a64_msg_bad_cli", "Invalid CLI option\n"),
 			},
 			nil,
 		),
@@ -386,10 +391,9 @@ func xaBeA64StaticCrc32P(tgtDesc any, minos any) any {
 	}
 }
 
-// Emit AArch64 hardware feature flags, SHA-256 K64 table, and Linux/Android CPU-override env prefixes for
-// `tgt-desc` and `minos` (`rt_has_sha_ni=1` on Apple arm64; `rt_has_sse42=1` only when static CRC32 is guaranteed).
+// Emit AArch64 hardware feature flags, optional SHA-256 K64 table, and CPU-override env prefixes.
 // local
-func xaBeA64RtDataHwTail(tgtDesc any, minos any) any {
+func xaBeA64RtDataHwTailOpts(tgtDesc any, minos any, shaniP any) any {
 	appleP := alAnd((!(tgtDesc == nil)), func() any { return xaTgtAppleP(tgtDesc) })
 	crc32P := xaBeA64StaticCrc32P(tgtDesc, minos)
 	return xaAppendFast(
@@ -400,18 +404,35 @@ func xaBeA64RtDataHwTail(tgtDesc any, minos any) any {
 			[]any{alSym("u64"), func() any { if alTruthy(appleP) { return 1 }; return 0 }()},
 			[]any{alSym("lbl"), "rt_has_sse42"},
 			[]any{alSym("u64"), func() any { if alTruthy(crc32P) { return 1 }; return 2 }()},
-			[]any{alSym("align16")},
-			[]any{alSym("lbl"), "a64_sha256_k64"},
-			[]any{alSym("bytes"), xaBeA64Sha256K64Bytes()},
 		},
 		xaAppendFast(
-			xaBeA64RtCstrData("a64_env_crc32", "ALIEN_A64_CRC32="),
+			func() any {
+				if alTruthy(shaniP) {
+					return []any{
+						[]any{alSym("align16")},
+						[]any{alSym("lbl"), "a64_sha256_k64"},
+						[]any{alSym("bytes"), xaBeA64Sha256K64Bytes()},
+					}
+				} else {
+					return nil
+				}
+			}(),
 			xaAppendFast(
-				xaBeA64RtCstrData("a64_env_sha2", "ALIEN_A64_SHA2="),
-				xaBeA64RtCstrData("a64_env_noshani", "ALIEN_NO_SHA_NI="),
+				xaBeA64RtPackedCstrData("a64_env_crc32", "ALIEN_A64_CRC32="),
+				xaAppendFast(
+					xaBeA64RtPackedCstrData("a64_env_sha2", "ALIEN_A64_SHA2="),
+					xaBeA64RtPackedCstrData("a64_env_noshani", "ALIEN_NO_SHA_NI="),
+				),
 			),
 		),
 	)
+}
+
+// Emit AArch64 hardware feature flags, SHA-256 K64 table, and Linux/Android CPU-override env prefixes for
+// `tgt-desc` and `minos` (`rt_has_sha_ni=1` on Apple arm64; `rt_has_sse42=1` only when static CRC32 is guaranteed).
+// local
+func xaBeA64RtDataHwTail(tgtDesc any, minos any) any {
+	return xaBeA64RtDataHwTailOpts(tgtDesc, minos, true)
 }
 
 // Emit core RW runtime data layout parameterized by `tgt-desc` and `minos` for static Apple HW feature baselines.
@@ -674,7 +695,18 @@ func xaBeA64RtJitSymtabData(syms any) any {
 // with `tgt-desc` and `minos` selecting static Apple HW feature baselines.
 func xaBeA64RtDataForOptsTgt(bcloRefs any, jitSyms any, tgtDesc any, minos any) any {
 	bcloData := func() any { if (bcloRefs == nil) { return nil }; return xaBeA64RtBcloDataLoop(bcloRefs, xaAirRtBcloTable(), map[any]any{}, nil) }()
-	symtabData := func() any { if (jitSyms == nil) { return []any{[]any{alSym("lbl"), "rt_jit_symtab"}, []any{alSym("u64"), 0}, []any{alSym("u64"), 0}} }; return xaBeA64RtJitSymtabData(jitSyms) }()
+	symtabData := func() any {
+		if (jitSyms == nil) {
+			return []any{
+				[]any{alSym("align8")},
+				[]any{alSym("lbl"), "rt_jit_symtab"},
+				[]any{alSym("u64"), 0},
+				[]any{alSym("u64"), 0},
+			}
+		} else {
+			return xaBeA64RtJitSymtabData(jitSyms)
+		}
+	}()
 	return xaAppendFast(
 		[]any{
 			[]any{alSym("align8")},
@@ -2766,9 +2798,8 @@ func xaBeA64TrampTryIrC() any {
 	}
 }
 
-// Emit AArch64 JIT/sandbox invocation and unwind trampolines (`rt_jit_invoke_tramp`, `rt_sb_catch_a64`,
-// `rt_sb_longjmp`) plus hardware SHA-256, CRC32C, and CPU feature detection.
-func xaBeA64TrampSbIr() any {
+// Emit AArch64 JIT/sandbox invocation and unwind trampolines plus optional hardware SHA-256 and CRC32C leaves.
+func xaBeA64TrampSbIrOpts(shaniP any, crc32cP any) any {
 	return xaAppendFast(
 		xaBeA64TrampSbIrP1(),
 		xaAppendFast(
@@ -2778,13 +2809,22 @@ func xaBeA64TrampSbIr() any {
 				xaAppendFast(
 					xaBeA64TrampSbIrP4(),
 					xaAppendFast(
-						xaBeA64TrampSha256HwIr(),
-						xaAppendFast(xaBeA64TrampCrc32cHwIr(), xaBeA64TrampCpuDetectIr()),
+						func() any { if alTruthy(shaniP) { return xaBeA64TrampSha256HwIr() }; return nil }(),
+						xaAppendFast(
+							func() any { if alTruthy(crc32cP) { return xaBeA64TrampCrc32cHwIr() }; return nil }(),
+							xaBeA64TrampCpuDetectIr(),
+						),
 					),
 				),
 			),
 		),
 	)
+}
+
+// Emit AArch64 JIT/sandbox invocation and unwind trampolines (`rt_jit_invoke_tramp`, `rt_sb_catch_a64`,
+// `rt_sb_longjmp`) plus hardware SHA-256, CRC32C, and CPU feature detection.
+func xaBeA64TrampSbIr() any {
+	return xaBeA64TrampSbIrOpts(true, true)
 }
 
 // Part 1 of 4 of the `xa-be-a64-tramp-sb-ir` instruction list (concatenated in order), starting at: rt_jit_invoke_tramp(x0=entry, x1=argc, x2=argv_i, x3=sb_mode, x4=fuel...
@@ -3324,6 +3364,7 @@ func xaBeA64TrampCpuDetectIr() any {
 		[]any{alSym("b"), ".La_epv_lp"},
 		[]any{alSym("lbl"), ".La_epv_val"},
 		[]any{alSym("ldr-b"), 2, 0, 0},
+		[]any{alSym("cbz"), 2, ".La_epv_no"},
 		[]any{alSym("ldr-b"), 3, 0, 1},
 		[]any{alSym("cbnz"), 3, ".La_epv_no"},
 		[]any{alSym("cmp-i"), 2, 48},
@@ -3398,6 +3439,8 @@ func xaBeA64TrampCpuDetectIr() any {
 		[]any{alSym("cbnz"), 9, ".La_cpu_sha_off"},
 		[]any{alSym("cbz"), 6, ".La_cpu_sha_st"},
 		[]any{alSym("tbz"), 8, 6, ".La_cpu_sha_off"},
+		[]any{alSym("movz"), 6, 2, 0},
+		[]any{alSym("tbz"), 8, 5, ".La_cpu_sha_st"},
 		[]any{alSym("movz"), 6, 1, 0},
 		[]any{alSym("b"), ".La_cpu_sha_st"},
 		[]any{alSym("lbl"), ".La_cpu_sha_off"},

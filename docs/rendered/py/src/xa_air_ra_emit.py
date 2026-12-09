@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 138 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 153 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -313,13 +313,7 @@ def xa_air_ra_allocate_fast_opts(mfn, target, need_moves_p):
     blk_spans = nth(13, scan)
     clob_map = xa_air_ra_build_clob_map(target, sp_list, call_list, clob_list)
     csps = xa_air_ra_csp_positions(order, blks, blk_spans, None)
-    allow_gc_p = (
-        al_bool((not (mfn[4] is None))) or
-        (
-            al_bool((not (mfn[5] is None))) or
-            (al_bool((not (sp_list is None))) or al_bool((not (csps is None))))
-        )
-    )
+    allow_gc_p = xa_air_ra_allow_gc_spill_p(mfn, True, sp_list)
     ares = xa_air_ra_fast_assign_safe(vregs, 0, al_len(vregs), target, cross_m, sp_cross_m, call_cross_m, arena_m, fixed_m, spans, def_blk, clob_map, allow_gc_p, {}, 0, 0, {}, None, {})
     ivs = nth(4, ares)
     ivinfo = [
@@ -1307,6 +1301,38 @@ def xa_air_ra_chk_precise_blks(ord, blks, blk_spans, live_in, live_out, cstk_in,
             errs1 = xa_air_ra_chk_param_interf(blk[3], r[1], r[2], loc_map, ccm, {}, head(bs), r[0])
             return xa_air_ra_chk_precise_blks(tail(ord), blks, blk_spans, live_in, live_out, cstk_in, loc_map, vrep_m, target, counted_p, plan_m, ccm, r[3], errs1)
 
+# Map each cold-safepoint instruction position in block `minsts` to `t` if GC-capable (bit 1 set) or `nil` if nogc.
+def xa_air_ra_chk_csp_insts(minsts, i, n, blk_start, m):
+    if (i >= n):
+        return m
+    else:
+        fl = (al_vec_ref(minsts, i))[4]
+        return xa_air_ra_chk_csp_insts(minsts, al_wrap((i + 1)), n, blk_start, (
+            m
+            if al_num_eq((fl & 256), 0)
+            else map_put(m, al_wrap((blk_start + al_wrap((2 * al_wrap((i + 1)))))), al_bool((not al_num_eq((fl & 1), 0))))
+        ))
+
+# Build `pos -> gc-capable-p` map over all cold-safepoint instructions of `mfn`.
+def xa_air_ra_chk_csp_map(ord, blks, blk_spans, m):
+    if (ord is None):
+        return m
+    else:
+        bid = head(ord)
+        bs = blk_spans.get(bid)
+        minsts = (al_vec_ref(blks, bid))[4]
+        return xa_air_ra_chk_csp_map(tail(ord), blks, blk_spans, (m if (bs is None) else xa_air_ra_chk_csp_insts(minsts, 0, al_len(minsts), head(bs), m)))
+
+# True when a cold safepoint at a position of `ps` may GC (`csp-m`, see xa-air-ra-chk-csp-map): it needs a counted
+# frame even when the MIR summary (mfn slot 4) misses it; a nogc one (flag 256 alone) does not.
+def xa_air_ra_chk_gc_csp_p(ps, csp_m):
+    if (ps is None):
+        return None
+    elif al_truthy(csp_m.get(head(ps))):
+        return True
+    else:
+        return xa_air_ra_chk_gc_csp_p(tail(ps), csp_m)
+
 # Save plan sanity: positions ascending, unique and cold safepoints (`csp-m`), every save slot a dedicated location
 # (a GC slot at or above `gc-floor` and below `n-gc-slots`, or a non-negative raw slot no vreg owns) never shared by
 # two saves of one position, every saved register caller-saved.
@@ -1316,12 +1342,13 @@ def xa_air_ra_chk_save_plan(plan, prev, csp_m, gc_floor, n_gc_slots, owned_m, ta
     else:
         ent = head(plan)
         pos = head(ent)
+        gc_cap_p = csp_m.get(pos)
         __th_1 = (cons(("save plan position out of order: " + str(pos)), errs) if (pos <= prev) else (cons(("save plan position is no cold safepoint: " + str(pos)), errs) if (not (pos in csp_m)) else errs))
-        __th_2 = xa_air_ra_chk_save_slots(tail(ent), gc_floor, n_gc_slots, owned_m, target, {}, pos, __th_1)
+        __th_2 = xa_air_ra_chk_save_slots(tail(ent), gc_floor, n_gc_slots, gc_cap_p, owned_m, target, {}, pos, __th_1)
         return xa_air_ra_chk_save_plan(tail(plan), pos, csp_m, gc_floor, n_gc_slots, owned_m, target, __th_2)
 
 # Checks one position's `(reg save-loc rk)` pairs (see xa-air-ra-chk-save-plan).
-def xa_air_ra_chk_save_slots(pairs, gc_floor, n_gc_slots, owned_m, target, seen, pos, errs):
+def xa_air_ra_chk_save_slots(pairs, gc_floor, n_gc_slots, gc_cap_p, owned_m, target, seen, pos, errs):
     if (pairs is None):
         return errs
     else:
@@ -1334,8 +1361,8 @@ def xa_air_ra_chk_save_slots(pairs, gc_floor, n_gc_slots, owned_m, target, seen,
             None
             if (al_truthy(xa_air_ra_gc_slot_p(sl)) and (nth(1, sl) >= gc_floor) and (nth(1, sl) < n_gc_slots))
             else "val save outside the GC save area"
-        ) if al_eq(rk, sym("val")) else (None if (al_truthy(xa_air_ra_raw_slot_p(sl)) and (nth(1, sl) >= 0)) else "raw save not in a raw slot")))))
-        return xa_air_ra_chk_save_slots(tail(pairs), gc_floor, n_gc_slots, owned_m, target, map_put(seen, sl, True), pos, (errs if (bad is None) else cons((bad + (" at pos " + str(pos))), errs)))
+        ) if (al_eq(rk, sym("val")) and (al_truthy(gc_cap_p) or (n_gc_slots > 0))) else (None if (al_truthy(xa_air_ra_raw_slot_p(sl)) and (nth(1, sl) >= 0)) else "raw save not in a raw slot")))))
+        return xa_air_ra_chk_save_slots(tail(pairs), gc_floor, n_gc_slots, gc_cap_p, owned_m, target, map_put(seen, sl, True), pos, (errs if (bad is None) else cons((bad + (" at pos " + str(pos))), errs)))
 
 # Adds the raw save slots of a save plan (8 bytes each) to the checker's raw slot size map so the raw area must
 # cover them too.
@@ -1423,13 +1450,14 @@ def xa_air_ra_check_result_core(mfn, target, res, pr):
     tot_bytes = xa_air_ra_res_total_frame_bytes(res)
     align = xa_air_ra_tgt_stack_align(target)
     has_catch = al_bool((not (mfn[5] is None)))
+    csp_m = xa_air_ra_chk_csp_map(order, mfn[3], xa_air_ra_ivinfo_blk_spans(ivinfo), {})
     has_sp = (
         True
         if (not (mfn[4] is None))
         else (
             True
             if (not (xa_air_ra_ivinfo_safepoints(ivinfo) is None))
-            else (True if (not (xa_air_ra_ivinfo_csps(ivinfo) is None)) else has_catch)
+            else (has_catch if al_truthy(has_catch) else xa_air_ra_chk_gc_csp_p(map_keys(csp_m), csp_m))
         )
     )
     errs1 = (xa_air_ra_chk_saved_root_slots_order(saved_roots, 0, errs0) if al_truthy(counted_p) else (cons("uncounted frame must have n-gc-slots = 0", errs0) if (not al_num_eq(n_gc_slots, 0)) else errs0))
@@ -1515,12 +1543,70 @@ def xa_air_ra_check_result_core(mfn, target, res, pr):
         if al_num_eq(al_len(acfg_id_map), 0)
         else xa_air_ra_chk_arena_cfg_blks(order, xa_air_ra_mfn_blks(mfn), al_len(xa_air_ra_mfn_blks(mfn)), acfg_id_map, acfg_arena_in, acfg_cstk_in, errs16a)
     )
-    errs18 = xa_air_ra_chk_save_plan(plan, -1, xa_air_ra_wl_set_loop(
-        xa_air_ra_csp_positions(order, mfn[3], xa_air_ra_ivinfo_blk_spans(ivinfo), None),
-        {}
-    ), gc_floor, n_gc_slots, owned_m, target, errs16)
-    final_errs = reverse(errs18)
+    errs18 = xa_air_ra_chk_save_plan(plan, -1, csp_m, gc_floor, n_gc_slots, owned_m, target, errs16)
+    errs19 = (
+        xa_air_ra_chk_a64_csp_blks(mfn[3], 0, al_len(mfn[3]), counted_p, plan, errs18)
+        if al_equal(xa_air_ra_tgt_name(target), "aarch64")
+        else errs18
+    )
+    final_errs = reverse(errs19)
     return [al_bool((final_errs is None)), final_errs]
+
+# AArch64 cold-safepoint kinds (W13-A): every MIR flag-256 instruction of blocks [i, n) is a flag-257 `l.alloc` or a
+# clobber-free `call` / `call.u` / `call.rt` that kept its safepoint and call bits (never `call.clo`, `call.ext*`, a
+# `nogc` or NHR-demoted call), and a plan holding a GC save slot needs a counted frame.
+def xa_air_ra_chk_a64_csp_blks(blks, i, n, counted_p, plan, errs):
+    if (i >= n):
+        if ((not al_truthy(counted_p)) and al_truthy(xa_air_ra_chk_plan_has_gc_p(plan))):
+            return cons("A64 cold-safepoint save plan holds a GC save slot in an uncounted frame", errs)
+        else:
+            return errs
+    else:
+        ms = (al_vec_ref(blks, i))[4]
+        return xa_air_ra_chk_a64_csp_blks(blks, al_wrap((i + 1)), n, counted_p, plan, xa_air_ra_chk_a64_csp_insts(ms, 0, al_len(ms), errs))
+
+# Per-instruction body of xa-air-ra-chk-a64-csp-blks over minsts[i, n).
+def xa_air_ra_chk_a64_csp_insts(ms, i, n, errs):
+    if (i >= n):
+        return errs
+    else:
+        mi = al_vec_ref(ms, i)
+        op = mi[0]
+        fl = mi[4]
+        bad = (
+            al_bool((not al_num_eq((fl & 256), 0))) and
+            al_bool((not al_truthy((
+                al_bool(al_num_eq((fl & 259), 257))
+                if al_equal(op, "l.alloc")
+                else (
+                    (al_equal(op, "call") or (al_equal(op, "call.u") or al_equal(op, "call.rt"))) and
+                    (al_bool(al_num_eq((fl & 3), 3)) and al_bool((mi[3] is None)))
+                )
+            ))))
+        )
+        return xa_air_ra_chk_a64_csp_insts(ms, al_wrap((i + 1)), n, (
+            cons(("A64 cold safepoint on an ineligible instruction: " + str(op)), errs)
+            if al_truthy(bad)
+            else errs
+        ))
+
+# True when a save plan `((pos (reg save-loc rk) ...) ...)` uses a GC save slot.
+def xa_air_ra_chk_plan_has_gc_p(plan):
+    if (plan is None):
+        return None
+    elif al_truthy(xa_air_ra_chk_ents_have_gc_p(tail(head(plan)))):
+        return True
+    else:
+        return xa_air_ra_chk_plan_has_gc_p(tail(plan))
+
+# True when one position's save entries use a GC save slot.
+def xa_air_ra_chk_ents_have_gc_p(ents):
+    if (ents is None):
+        return None
+    elif al_truthy(xa_air_ra_gc_slot_p(nth(1, head(ents)))):
+        return True
+    else:
+        return xa_air_ra_chk_ents_have_gc_p(tail(ents))
 
 # Deterministic 50% `val` / 30% `i64` / 10% `f64` / 10% `simd` rep selector for synthetic stress benchmarks.
 def xa_air_ra_gen_rep_for(idx):
@@ -3245,8 +3331,104 @@ def xa_air_ra_bs_raw_root(tx64):
     )
     return raw_root_ok
 
-# Bench-suite group 13: cold-safepoint plan checker accepts real plans and rejects forged raw-save and bare
-# cold-safepoint plans.
+# AArch64 cold-safepoint call fixture (W13-A): a `val`, an `i64` and an `f64` live across one MIR instruction `op`
+# with flags `fl` and clobbers `clobs`, all three consumed after it.
+# local
+def xa_air_ra_bs_csp_a64_mfn(op, fl, clobs):
+    return xa_air_ra_mk_mfn(
+        "csp_a64",
+        xa_air_list_to_vec(
+            [
+                xa_air_ra_mk_vreg(0, "v", "val"),
+                xa_air_ra_mk_vreg(1, "n", "i64"),
+                xa_air_ra_mk_vreg(2, "d", "f64"),
+                xa_air_ra_mk_vreg(3, "r", "val"),
+                xa_air_ra_mk_vreg(4, "s", "i64")
+            ]
+        ),
+        xa_air_list_to_vec(
+            [
+                xa_air_ra_mk_mblk(
+                    0,
+                    "entry",
+                    True,
+                    [0, 1, 2],
+                    xa_air_list_to_vec(
+                        [
+                            xa_air_ra_mk_minst(op, None, [xa_air_ra_mk_def(3, [sym("fixed"), "x0"])], clobs, fl),
+                            xa_air_ra_mk_minst(
+                                "l.add",
+                                [
+                                    xa_air_ra_mk_use(0, sym("any")),
+                                    xa_air_ra_mk_use(1, sym("any")),
+                                    xa_air_ra_mk_use(2, sym("any")),
+                                    xa_air_ra_mk_use(3, sym("any"))
+                                ],
+                                [xa_air_ra_mk_def(4, sym("any"))],
+                                None,
+                                0
+                            ),
+                            xa_air_ra_mk_minst("ret", [xa_air_ra_mk_use(4, [sym("fixed"), "x0"])], None, None, 0)
+                        ]
+                    ),
+                    None,
+                    None
+                )
+            ]
+        ),
+        True,
+        None,
+        None
+    )
+
+# True when the post-RA checker rejects the allocation of the fixture with MIR instruction `op` / `fl` / `clobs`.
+# local
+def xa_air_ra_bs_csp_a64_rej_p(op, fl, clobs, ta64):
+    m = xa_air_ra_bs_csp_a64_mfn(op, fl, clobs)
+    return al_bool((nth(0, xa_air_ra_check_result(m, ta64, xa_air_ra_allocate(m, ta64))) is None))
+
+# Bench-suite group (W13-A): an AArch64 cold-safepoint `call` (flags 259, no clobbers) keeps its three crossing values
+# in caller-saved registers with GC (`val`) and raw (`i64`, `f64`) save slots in a counted frame and passes the
+# post-RA checker, which rejects the flag on `call.clo`, on a call without its safepoint bit, on a call with clobbers
+# and a GC save slot in a forged uncounted result.
+# local
+def xa_air_ra_bs_csp_a64(ta64):
+    mfn = xa_air_ra_bs_csp_a64_mfn("call", 259, None)
+    res = xa_air_ra_allocate(mfn, ta64)
+    plan = xa_air_ra_res_save_plan(res)
+    ents = (tail(head(plan)) if pairp(plan) else None)
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                al_bool((nth(0, xa_air_ra_check_result(mfn, ta64, xa_air_ra_t_res_with(res, 5, None))) is None))
+                                if al_truthy(xa_air_ra_bs_csp_a64_rej_p("call", 259, ["x0"], ta64))
+                                else None
+                            )
+                            if al_truthy(xa_air_ra_bs_csp_a64_rej_p("call", 258, None, ta64))
+                            else None
+                        )
+                        if al_truthy(xa_air_ra_bs_csp_a64_rej_p("call.clo", 259, None, ta64))
+                        else None
+                    )
+                    if al_truthy(xa_air_ra_chk_ents_have_gc_p(ents))
+                    else None
+                )
+                if al_num_eq(xa_list_len(ents), 3)
+                else None
+            )
+            if al_truthy(xa_air_ra_res_counted_p(res))
+            else None
+        )
+        if al_truthy(nth(0, xa_air_ra_check_result(mfn, ta64, res)))
+        else None
+    )
+
+# Bench-suite group 13: cold-safepoint plan checker accepts real plans and rejects forged raw-save plans; a nogc cold
+# safepoint (flag 256 alone) keeps its frame uncounted, and a GC-capable one (flag 257) needs a counted frame.
 # local
 def xa_air_ra_bs_csp(tx64):
     cs_mfn = xa_air_ra_mk_mfn(
@@ -3277,43 +3459,7 @@ def xa_air_ra_bs_csp(tx64):
     cs_res = xa_air_ra_allocate(cs_mfn, tx64)
     cs_reg = xa_air_ra_res_loc_map(cs_res).get(0)
     cs_bad = xa_air_ra_t_res_with(xa_air_ra_t_res_with(cs_res, 10, 0), 17, [cons(2, [[cs_reg, [sym("raw-slot"), -5], sym("raw-int")]])])
-    bs_mfn = xa_air_ra_mk_mfn(
-        "csp_bare",
-        xa_air_list_to_vec(
-            [
-                xa_air_ra_mk_vreg(0, "v", "val"),
-                xa_air_ra_mk_vreg(1, "n", "i64"),
-                xa_air_ra_mk_vreg(2, "p", "ptr")
-            ]
-        ),
-        xa_air_list_to_vec(
-            [
-                xa_air_ra_mk_mblk(
-                    0,
-                    "entry",
-                    None,
-                    [0, 1],
-                    xa_air_list_to_vec(
-                        [
-                            xa_air_ra_mk_minst("l.alloc", None, [xa_air_ra_mk_def(2, sym("any"))], ["rax", "rcx"], 256),
-                            xa_air_ra_mk_minst(
-                                "ret",
-                                [xa_air_ra_mk_use(0, sym("any")), xa_air_ra_mk_use(1, sym("any"))],
-                                None,
-                                None,
-                                0
-                            )
-                        ]
-                    ),
-                    None,
-                    None
-                )
-            ]
-        ),
-        None,
-        None,
-        None
-    )
+    bs_mfn = xa_air_ra_bs_csp_bare_mfn(256)
     bs_res = xa_air_ra_allocate(bs_mfn, tx64)
     bs_bad = [
         sym("ra-result"),
@@ -3340,8 +3486,20 @@ def xa_air_ra_bs_csp(tx64):
             (
                 (
                     (
-                        al_bool((nth(0, xa_air_ra_check_result(bs_mfn, tx64, bs_bad)) is None))
-                        if al_truthy(xa_air_ra_res_counted_p(bs_res))
+                        (
+                            (
+                                (
+                                    xa_air_ra_bs_csp_uncounted_p(xa_air_ra_bs_csp_press_mfn(16, True), xa_air_ra_target_x64_nhr())
+                                    if al_truthy(xa_air_ra_bs_csp_uncounted_p(xa_air_ra_bs_csp_press_mfn(16, None), xa_air_ra_target_x64_nhr()))
+                                    else None
+                                )
+                                if (nth(0, xa_air_ra_check_result(xa_air_ra_bs_csp_bare_mfn(257), tx64, bs_bad)) is None)
+                                else None
+                            )
+                            if al_truthy(nth(0, xa_air_ra_check_result(bs_mfn, tx64, bs_bad)))
+                            else None
+                        )
+                        if (not al_truthy(xa_air_ra_res_counted_p(bs_res)))
                         else None
                     )
                     if al_truthy(nth(0, xa_air_ra_check_result(bs_mfn, tx64, bs_res)))
@@ -3357,6 +3515,143 @@ def xa_air_ra_bs_csp(tx64):
         else None
     )
     return csp_ok
+
+# One-block function `v`, `n` live across an `l.alloc` cold safepoint with MIR flags `fl` and slot 4 clear.
+# local
+def xa_air_ra_bs_csp_bare_mfn(fl):
+    return xa_air_ra_mk_mfn(
+        "csp_bare",
+        xa_air_list_to_vec(
+            [
+                xa_air_ra_mk_vreg(0, "v", "val"),
+                xa_air_ra_mk_vreg(1, "n", "i64"),
+                xa_air_ra_mk_vreg(2, "p", "ptr")
+            ]
+        ),
+        xa_air_list_to_vec(
+            [
+                xa_air_ra_mk_mblk(
+                    0,
+                    "entry",
+                    None,
+                    [0, 1],
+                    xa_air_list_to_vec(
+                        [
+                            xa_air_ra_mk_minst("l.alloc", None, [xa_air_ra_mk_def(2, sym("any"))], ["rax", "rcx"], fl),
+                            xa_air_ra_mk_minst(
+                                "ret",
+                                [xa_air_ra_mk_use(0, sym("any")), xa_air_ra_mk_use(1, sym("any"))],
+                                None,
+                                None,
+                                0
+                            )
+                        ]
+                    ),
+                    None,
+                    None
+                )
+            ]
+        ),
+        None,
+        None,
+        None
+    )
+
+# Vals `v0..v{n-1}` defined in order, then a nogc cold-block call (MIR flags 258) they all cross before `ret` reads
+# them; `two-p` puts the `ret` in a second block. With more vals than GPRs some spill.
+# local
+def xa_air_ra_bs_csp_press_mfn(n, two_p):
+    defs = xa_air_ra_bs_csp_insts(0, n, sym("def"), None)
+    csp = xa_air_ra_mk_minst("call.rt", None, None, None, 258)
+    ret = xa_air_ra_mk_minst("ret", xa_air_ra_bs_csp_insts(0, n, sym("use"), None), None, None, 0)
+    return xa_air_ra_mk_mfn(
+        "csp_press",
+        xa_air_list_to_vec(xa_air_ra_bs_csp_insts(0, n, sym("vreg"), None)),
+        xa_air_list_to_vec(
+            (
+                [
+                    xa_air_ra_mk_mblk(
+                        0,
+                        "entry",
+                        None,
+                        None,
+                        xa_air_list_to_vec(xa_append_fast(defs, [csp, xa_air_ra_mk_minst("jump", None, None, None, 0)])),
+                        [1],
+                        None
+                    ),
+                    xa_air_ra_mk_mblk(1, "exit", None, None, xa_air_list_to_vec([ret]), None, None)
+                ]
+                if al_truthy(two_p)
+                else [
+                    xa_air_ra_mk_mblk(
+                        0,
+                        "entry",
+                        None,
+                        None,
+                        xa_air_list_to_vec(xa_append_fast(defs, [csp, ret])),
+                        None,
+                        None
+                    )
+                ]
+            )
+        ),
+        None,
+        None,
+        None
+    )
+
+# Per val `i` in [i, n): its vreg, defining `h.const` or use operand (`kind` `'vreg`, `'def` or `'use`), in order.
+# local
+def xa_air_ra_bs_csp_insts(i, n, kind, acc):
+    if (i >= n):
+        return reverse(acc)
+    else:
+        return xa_air_ra_bs_csp_insts(al_wrap((i + 1)), n, kind, cons(
+            (xa_air_ra_mk_vreg(i, ("v" + str(i)), "val") if al_eq(kind, sym("vreg")) else (xa_air_ra_mk_minst("h.const", None, [xa_air_ra_mk_def(i, sym("any"))], None, 0) if al_eq(kind, sym("def")) else xa_air_ra_mk_use(i, sym("any")))),
+            acc
+        ))
+
+# Both allocators keep `mfn` (nogc cold safepoints only) uncounted with no GC slot although vals spill, so the x86-64
+# no-heap-regs target may keep `r12`/`r13` (a counted frame would need them pinned), and the checker accepts both.
+# local
+def xa_air_ra_bs_csp_uncounted_p(mfn, tgt):
+    full = xa_air_ra_allocate(mfn, tgt)
+    fast = xa_air_ra_allocate_fast(mfn, tgt)
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            nth(0, xa_air_ra_check_result(mfn, tgt, fast))
+                            if al_num_eq(xa_air_ra_res_n_gc_slots(fast), 0)
+                            else None
+                        )
+                        if (not al_truthy(xa_air_ra_res_counted_p(fast)))
+                        else None
+                    )
+                    if al_truthy(nth(0, xa_air_ra_check_result(mfn, tgt, full)))
+                    else None
+                )
+                if al_truthy(xa_air_ra_bs_csp_raw_val_p(0, al_len(mfn[2]), xa_air_ra_res_loc_map(full)))
+                else None
+            )
+            if al_num_eq(xa_air_ra_res_n_gc_slots(full), 0)
+            else None
+        )
+        if (not al_truthy(xa_air_ra_res_counted_p(full)))
+        else None
+    )
+
+# True when some vreg in [i, n) has a raw stack slot in `loc-map` (the pressure spilled a val).
+# local
+def xa_air_ra_bs_csp_raw_val_p(i, n, loc_map):
+    if (i >= n):
+        return None
+    elif al_truthy(xa_air_ra_raw_slot_p(loc_map.get(i))):
+        return True
+    else:
+        return xa_air_ra_bs_csp_raw_val_p(al_wrap((i + 1)), n, loc_map)
 
 # Bench-suite fast-RA arena-exit scrubbing fixture (cold sibling laid out last); returns
 # `(ok check-x64 check-a64)`.
@@ -3741,6 +4036,7 @@ def xa_air_ra_bench_suite():
     liv_eq_ok = nth(1, tcl)
     raw_root_ok = xa_air_ra_bs_raw_root(tx64)
     csp_ok = xa_air_ra_bs_csp(tx64)
+    csp_a64_ok = xa_air_ra_bs_csp_a64(ta64)
     cc_chain_ok = (
         (
             (
@@ -3796,41 +4092,45 @@ def xa_air_ra_bench_suite():
                                                                                                                                 (
                                                                                                                                     (
                                                                                                                                         (
-                                                                                                                                            (nth(1, b_stress_a64) if al_truthy(nth(0, b_stress_a64)) else None)
-                                                                                                                                            if al_truthy(nth(1, b_stress_x64))
+                                                                                                                                            (
+                                                                                                                                                (nth(1, b_stress_a64) if al_truthy(nth(0, b_stress_a64)) else None)
+                                                                                                                                                if al_truthy(nth(1, b_stress_x64))
+                                                                                                                                                else None
+                                                                                                                                            )
+                                                                                                                                            if al_truthy(nth(0, b_stress_x64))
                                                                                                                                             else None
                                                                                                                                         )
-                                                                                                                                        if al_truthy(nth(0, b_stress_x64))
+                                                                                                                                        if (nth(0, neg_chk) is None)
                                                                                                                                         else None
                                                                                                                                     )
-                                                                                                                                    if (nth(0, neg_chk) is None)
+                                                                                                                                    if al_truthy(xa_air_ra_compact_crossing_test(ta64))
                                                                                                                                     else None
                                                                                                                                 )
-                                                                                                                                if al_truthy(xa_air_ra_compact_crossing_test(ta64))
+                                                                                                                                if al_truthy(xa_air_ra_compact_crossing_test(tx64))
                                                                                                                                 else None
                                                                                                                             )
-                                                                                                                            if al_truthy(xa_air_ra_compact_crossing_test(tx64))
+                                                                                                                            if al_truthy(xa_air_ra_spill_homes_test())
                                                                                                                             else None
                                                                                                                         )
-                                                                                                                        if al_truthy(xa_air_ra_spill_homes_test())
+                                                                                                                        if al_truthy(loop_co_ok)
                                                                                                                         else None
                                                                                                                     )
-                                                                                                                    if al_truthy(loop_co_ok)
+                                                                                                                    if al_truthy(remat_f64_ok)
                                                                                                                     else None
                                                                                                                 )
-                                                                                                                if al_truthy(remat_f64_ok)
+                                                                                                                if al_truthy(remat_ok)
                                                                                                                 else None
                                                                                                             )
-                                                                                                            if al_truthy(remat_ok)
+                                                                                                            if al_truthy(ce_ar_ok)
                                                                                                             else None
                                                                                                         )
-                                                                                                        if al_truthy(ce_ar_ok)
+                                                                                                        if al_truthy(fast_ae_ok)
                                                                                                         else None
                                                                                                     )
-                                                                                                    if al_truthy(fast_ae_ok)
+                                                                                                    if al_truthy(cc_chain_ok)
                                                                                                     else None
                                                                                                 )
-                                                                                                if al_truthy(cc_chain_ok)
+                                                                                                if al_truthy(csp_a64_ok)
                                                                                                 else None
                                                                                             )
                                                                                             if al_truthy(csp_ok)
@@ -3915,6 +4215,7 @@ def xa_air_ra_bench_suite():
         [sym("remat"), remat_ok],
         [sym("remat-f64"), remat_f64_ok],
         [sym("loop-coalesce"), loop_co_ok],
+        [sym("csp-a64"), csp_a64_ok],
         [sym("neg-caught"), al_bool((nth(0, neg_chk) is None))],
         [sym("stress-x64"), b_stress_x64],
         [sym("stress-a64"), b_stress_a64]

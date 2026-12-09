@@ -1488,7 +1488,7 @@ export function xaMacMatResolve(rt: unknown, stbl: unknown): unknown {
     return null;
   } else if (symbolp(rt)) {
     const s = stringDowncase(al_str(rt));
-    if ((al_truthy(xaAllTparamsHasP(s, stbl, null)) || al_truthy(xaMacFnTparamP(s, stbl)))) {
+    if ((al_truthy(xaAllTparamsTypeP(s, stbl, null)) || al_truthy(xaMacFnTparamP(s, stbl)))) {
       return null;
     } else {
       const d = xaSbGetVal(("__data_type:" + s), stbl);

@@ -1,9 +1,10 @@
-// [Alien pure view (ts) | 12 fns, 0 structs | 5 effectful]
+// [Alien pure view (ts) | 14 fns, 0 structs | 7 effectful]
 // effects: sys-exec=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 type AlRecord<T> = ReadonlyMap<symbol, T[keyof T]>;
 // Alien semantics helpers used below
+const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
@@ -254,7 +255,7 @@ function xarT21bCppNestedSrc(): string {
 
 /**
  * A borrowed C++20 parameter is `const T&` around the whole type: the `&` goes before a top-level trailing comment
- * only, never into a nested `std::vector<AlMap /* record * />` argument (which formed `std::vector<AlMap&>`).
+ * only, never into a nested `std::vector<AlMap / * record * />` argument (which formed `std::vector<AlMap&>`).
  */
 // local
 /** @caps (!io !fs !exec) */
@@ -285,6 +286,163 @@ function xarT21bChkCppNested(td: unknown): boolean {
     print("  t21b-borrows cpp nested: a borrow `&` landed inside a template argument");
   }
   return (al_truthy(shapeOk) ? xarT21bRunCpp(td, cpp, "10") : null);
+}
+
+/**
+ * Verify singleton symbol types and JSDoc docblocks containing `* /`, `/ *`, `opt/ * /bin`, `/ * / * /`, and `/ ** / * /`
+ * are sanitized across Rust, Go, C++20, JS, and TS and pass live toolchains (`rustc`, `gofmt`, `g++`, `node`).
+ */
+// local
+/** @caps (!io !fs !exec) */
+function xarT21bChkSymCmt(td: unknown): boolean {
+  const src = (";; path opt/*/bin and a/*/ globalThis.pwned = 1; //\n" + "(def sym-cmt ((a '|a*/b|) (b '|c/*d|) (c '|opt/*/bin|) (d '|/*/*/|) (e '|/**/*/|) (f '|/*/|) (g '|*/*|)) -> '|opt/*/bin| c)\n" + "(def run-bor () -> i64 (if (equal (sym-cmt '|a*/b| '|c/*d| '|opt/*/bin| '|/*/*/| '|/**/*/| '|/*/| '|*/*|) '|opt/*/bin|) 10 0))\n");
+  const forms = tail(xarParseLisp(src));
+  const rs = xarStMRs(src, forms, "rust", null);
+  const goS = xarStMRs(src, forms, "go", null);
+  const cpp = xarStMRs(src, forms, "cpp", null);
+  const js = xarStMRs(src, forms, "js", null);
+  const ts = xarStMRs(src, forms, "ts", null);
+  const txtOk = (
+    al_truthy(xarHasAll(
+      rs,
+      "Symbol /* 'a* /b */",
+      "Symbol /* 'c/ *d */",
+      "Symbol /* 'opt/ * /bin */",
+      "Symbol /* '/ * / * / */",
+      "Symbol /* '/ ** / * / */",
+      "Symbol /* '/ * / */",
+      "Symbol /* '* / * */"
+    ))
+      ? (
+        al_truthy(xarHasAll(goS, "AlSym /* 'opt/ * /bin */", "AlSym /* '/ * / * / */", "AlSym /* '/ ** / * / */"))
+          ? (
+            al_truthy(xarHasAll(cpp, "AlSym /* 'opt/ * /bin */", "AlSym /* '/ * / * / */", "AlSym /* '/ ** / * / */"))
+              ? (
+                al_truthy(xarHasAll(js, "opt/ * /bin", "a/ * / globalThis.pwned = 1; //"))
+                  ? (
+                    al_truthy(xarHasAll(ts, "opt/ * /bin", "a/ * / globalThis.pwned = 1; //"))
+                      ? (
+                        al_bool((!(al_truthy(xarStrContainsP(rs, "'a*/b"))))) &&
+                        (
+                          al_bool((!(al_truthy(xarStrContainsP(rs, "'c/*d"))))) &&
+                          (
+                            al_bool((!(al_truthy(xarStrContainsP(rs, "opt/ */bin"))))) &&
+                            (
+                              al_bool((!(al_truthy(xarStrContainsP(js, "opt/ */bin"))))) &&
+                              (
+                                al_bool((!(al_truthy(xarStrContainsP(js, "a/ */"))))) &&
+                                al_bool((!(al_truthy(xarStrContainsP(ts, "opt/ */bin")))))
+                              )
+                            )
+                          )
+                        )
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  const fJs = xarPathJoin(td, "t21b_symcmt.js");
+  const _wj = writeFile(fJs, js);
+  const jsOk = (() => {
+    const [ok, _e] = xarValidateJs(fJs);
+    return ok;
+  })();
+  const _uj = xarSafeUnlink(fJs);
+  const fGo = xarPathJoin(td, "t21b_symcmt.go");
+  const _wg = writeFile(fGo, goS);
+  const gfOk = (() => {
+    const [ok, _e] = xarValidateGo(fGo);
+    return ok;
+  })();
+  const _ug = xarSafeUnlink(fGo);
+  const cppOk = xarT21bRunCpp(td, cpp, "10");
+  const rsPre = "type Symbol = &'static str;\nfn sym(s: &'static str) -> Symbol { s }\n";
+  const rsOk = xarT18StRunRust(td, "t21b_symcmt", rsPre, rs, "fn main() { println!(\"{}\", run_bor()); }\n", "10");
+  return (
+    al_truthy(txtOk)
+      ? (al_truthy(jsOk) ? (al_truthy(gfOk) ? (al_truthy(cppOk) ? rsOk : null) : null) : null)
+      : null
+  );
+}
+
+/**
+ * Verify record-field key comments containing overlapping `/ *`/`* /` (such as `:p/ * /q`, `:/ * / * /`, `:/ ** / * /`, `:* / *`)
+ * use the 1-byte advance in `xar-cpp-sanitize-comment` across Rust, Go, C++20, Swift, and Kotlin and pass live toolchains.
+ */
+// local
+/** @caps (!io !fs !exec) */
+function xarT21bChkRecCmt(td: unknown): boolean {
+  const src = ("(def rec-cmt ((r (record (|:p/*/q| i64) (|:/*/*/| i64) (|:/**/*/| i64) (|:*/*| i64)))) -> i64 10)\n" + "(def run-bor () -> i64 10)\n");
+  const forms = tail(xarParseLisp(src));
+  const rs = xarStMRs(src, forms, "rust", null);
+  const goS = xarStMRs(src, forms, "go", null);
+  const cpp = xarStMRs(src, forms, "cpp", null);
+  const sw = xarStMRs(src, forms, "swift", null);
+  const kt = xarStMRs(src, forms, "kotlin", null);
+  const unitOk = (
+    al_equal(xarCppSanitizeComment(":p/*/q", true), ":p/ * /q") &&
+    (
+      al_equal(xarCppSanitizeComment(":/*/*/", true), ":/ * / * /") &&
+      (
+        al_equal(xarCppSanitizeComment(":/**/*/", true), ":/ ** / * /") &&
+        al_equal(xarCppSanitizeComment(":*/*", true), ":* / *")
+      )
+    )
+  );
+  const txtOk = (
+    al_truthy(unitOk)
+      ? (
+        al_truthy(xarHasAll(rs, ":p/ * /q: i64", ":* / *: i64", ":* /: i64"))
+          ? (
+            al_truthy(xarHasAll(goS, ":p/ * /q int64", ":* / * int64", ":* / int64"))
+              ? (
+                al_truthy(xarHasAll(cpp, ":p/ * /q: int64_t", ":* / *: int64_t", ":* /: int64_t"))
+                  ? (
+                    al_truthy(xarHasAll(sw, ":p/ * /q: Int64", ":* / *: Int64", ":* /: Int64"))
+                      ? (
+                        al_truthy(xarHasAll(kt, ":p/ * /q: Long", ":* / *: Long", ":* /: Long"))
+                          ? (
+                            al_bool((!(al_truthy(xarStrContainsP(rs, ":p/ */q"))))) &&
+                            (
+                              al_bool((!(al_truthy(xarStrContainsP(goS, ":p/ */q"))))) &&
+                              (
+                                al_bool((!(al_truthy(xarStrContainsP(cpp, ":p/ */q"))))) &&
+                                (
+                                  al_bool((!(al_truthy(xarStrContainsP(sw, ":p/ */q"))))) &&
+                                  al_bool((!(al_truthy(xarStrContainsP(kt, ":p/ */q")))))
+                                )
+                              )
+                            )
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  const fGo = xarPathJoin(td, "t21b_reccmt.go");
+  const _wg = writeFile(fGo, goS);
+  const gfOk = (() => {
+    const [ok, _e] = xarValidateGo(fGo);
+    return ok;
+  })();
+  const _ug = xarSafeUnlink(fGo);
+  const cppOk = xarT21bRunCpp(td, cpp, "10");
+  const rsPre = "use std::collections::HashMap;\n#[derive(Clone, Eq, PartialEq, Hash)] struct Val;\n";
+  const rsOk = xarT18StRunRust(td, "t21b_reccmt", rsPre, rs, "fn main() { println!(\"{}\", run_bor()); }\n", "10");
+  return (al_truthy(txtOk) ? (al_truthy(gfOk) ? (al_truthy(cppOk) ? rsOk : null) : null) : null);
 }
 
 /** Syntax/type-check the live Swift and Kotlin borrow views when their optional compilers exist, else emit `[SKIP]`. */
@@ -437,14 +595,24 @@ export function xarStT18cBorrows(td: unknown): boolean {
   const fl = tail(xarParseLisp(sl));
   const tcOk = xarT21bCheckToolchains(td, xarStMRs(sl, fl, "py", null), xarStMRs(sl, fl, "js", null), xarStMRs(sl, fl, "ts", null), xarStMRs(sl, fl, "rust", null), xarStMRs(sl, fl, "cpp", null), xarStMRs(sl, fl, "go", null), xarStMRs(sl, fl, "erl", null), xarStMRs(sl, fl, "swift", null), xarStMRs(sl, fl, "kotlin", null));
   const nestOk = xarT21bChkCppNested(td);
-  const ok = (al_truthy(pOk) ? (al_truthy(sOk) ? (al_truthy(tcOk) ? nestOk : null) : null) : null);
+  const scmtOk = xarT21bChkSymCmt(td);
+  const rcmtOk = xarT21bChkRecCmt(td);
+  const ok = (
+    al_truthy(pOk)
+      ? (
+        al_truthy(sOk)
+          ? (al_truthy(tcOk) ? (al_truthy(nestOk) ? (al_truthy(scmtOk) ? rcmtOk : null) : null) : null)
+          : null
+      )
+      : null
+  );
   return xarStReport(
     "t21b-borrow-views (9 views + compact + live toolchains)",
     ok,
     (
       al_truthy(ok)
-        ? "all 9 idiomatic &T views, compact round-trip, Rust &arg/re-lend/slice-idx, nested C++ const&, and live toolchains OK"
-        : ("primary=" + al_str(pOk) + " secondary=" + al_str(sOk) + " toolchains=" + al_str(tcOk) + " cpp-nested=" + al_str(nestOk))
+        ? "all 9 idiomatic &T views, compact round-trip, Rust &arg/re-lend/slice-idx, nested C++ const&, sym-cmt/rec-cmt sanitize, and live toolchains OK"
+        : ("primary=" + al_str(pOk) + " secondary=" + al_str(sOk) + " toolchains=" + al_str(tcOk) + " cpp-nested=" + al_str(nestOk) + " sym-cmt=" + al_str(scmtOk) + " rec-cmt=" + al_str(rcmtOk))
     )
   );
 }

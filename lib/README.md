@@ -1,6 +1,6 @@
 # Alien Opt-In Library Tier (`lib/`)
 
-Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to opt-in library packages"*), `lib/` provides an **opt-in package tier** (238 documented package entries: 231 packages below, including bioinformatics, data, protocol, confinement, testing, text, codec, archive, image, cryptography, PKI/X.509/OpenSSH, WebAssembly, SAT, finite-domain CP, database, PDF, signal-processing, wavelet analysis, circuit simulation, dense linear-algebra, sparse linear-algebra, 2D finite elements, particle fluids and deformable-body physics, electromagnetic and acoustic FDTD wave simulation, ODE, stochastic SDEs and Gillespie/Gibson-Bruck SSA, interpolation and quadrature, statistics, optimization, nonlinear programming, exact network flows and general matching, tree ML, binary-format inspector, lossless audio, time-series, search, geometry, orbital mechanics, spatial pathfinding, Excel OOXML, 2D vector rasterizer/SVG/TrueType, HTML5 parsing/sanitizing and CSS selectors, distributed consensus, and AlienOS App SDK packages, plus 7 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md)). Related helper modules are grouped with their parent packages; the `ml.*` extension is described separately.
+Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to opt-in library packages"*), `lib/` provides an **opt-in package tier** (243 documented package entries: 234 packages below, including bioinformatics, data, protocol, confinement, testing, text, codec, archive, image, cryptography, PKI/X.509/OpenSSH, WebAssembly, SAT, finite-domain CP, database, PDF, signal-processing, wavelet analysis, circuit simulation, dense linear-algebra, sparse linear-algebra, 2D finite elements, particle fluids and deformable-body physics, electromagnetic and acoustic FDTD wave simulation, ODE, stochastic SDEs and Gillespie/Gibson-Bruck SSA, interpolation and quadrature, statistics, optimization, nonlinear programming, exact network flows and general matching, tree ML, binary-format inspector, lossless audio, time-series, search, geometry, orbital mechanics, spatial pathfinding, Excel OOXML, 2D vector rasterizer/SVG/TrueType, HTML5 parsing/sanitizing and CSS selectors, distributed consensus, and AlienOS App SDK packages, plus 9 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md)). Related helper modules are grouped with their parent packages; the `ml.*` extension is described separately.
 
 ## Core Invariants
 
@@ -658,6 +658,17 @@ Pure dense nonlinear programming: minimize a smooth `f(x)` subject to `ceq(x) = 
 - **Termination and failure**: For conditioning only, the objective is scaled by a power of two `sf` chosen from `||grad f(x0)||_inf`. A result is `converged` when, in user units, the primal residual is at most `tol` and the dual and complementarity residuals are at most `tol * s_d / max(1, sf)`, with the IPOPT dual scale `s_d = max(1, ||multipliers||_1 / (100 (m + n)))`; the objective scale can tighten this test but never loosens it, so a steep start cannot certify a nonstationary point. `converged` certifies first-order KKT stationarity only: a start exactly at a saddle point or a local maximum (for example `(0, 0)` for `x^2 - y^2` on the unit disk) is returned as converged after zero iterations. A feasible point at the iteration cap returns `Ok` with `converged` false. A point whose primal infeasibility exceeds `tol` is never returned: locally infeasible problems, budgets exhausted at infeasible points, malformed inputs and nonfinite or mis-sized callback results return `Err`. Both methods are local; a nonconvex problem can end at another local solution, or in `Err` from a start that leads to a local minimizer of infeasibility.
 - **Verification**: `./tests/run_pkg_test.aln nlp_opt` checks strict zero-capability builds, private constructors, HS06, HS07, HS08, HS14, HS21, HS26, HS35, HS41, HS51, HS63, HS71 (also with a fixed variable), constrained-disk Rosenbrock, a duplicated equality row (LICQ violation) and an active-bound problem on both solvers to `1e-8` in objective and KKT residuals. It also covers objective scaling by `1e6` and `1e-6`, finite differences (also around a fixed variable), exact Hessians, an infeasible problem that must return `Err`, SHA-256 transcript parity across `-O1`, `-O2`, `--gc-size 65536` and AArch64, and 50,400 hostile-input and solve trials per native heap mode. Twelve adversarial-review regressions cover finite-difference gradients of `let`-bound objectives, certification from steep starts, nonfinite QP data, wide or wrapping sizes and forged tuples, narrow and extreme boxes, Hessian probes at a fixed bound, the BFGS reset, scaled duplicate equalities, forged results and sub-tolerance pivots. Drift regressions check that neither solver, with either kind of derivative, certifies steep-start or row-scaled (`1e-6` to `1e-9`) dependent-row problems at non-KKT points, while large non-cancelling multipliers and nearly parallel rows still certify; they also check the multiplier admission test on NaN and infinite inputs. See the [six-language benchmark](../bench/nlp_opt/README.md) for matched SQP and interior-point workloads.
 
+### `epi_comp`, `epi_pop`, and `epi_renew`
+
+Pure binary64 mathematical epidemiology and population dynamics (`--strict-types --caps none`). Estimators return `Result`; no external C libraries are required. Use `epi_comp/epi-default-limits` or `epi_comp/epi-limits` with positive `lanes`, `dimension`, `steps`, and `work` ceilings. Limits are validated before sizing outputs or iterative work; the raw policy constructor is private.
+
+- [`epi_comp`](epi_comp.aln): `epi-sir-final-size R0 S0 I0` returns the final susceptible fraction, and `epi-sir-peak R0 S0 I0` returns peak infectious prevalence. The remainder `1-S0-I0` is initially immune; zero initial infection stays disease free. `epi-sir-solve beta gamma state times limits`, `epi-seir-solve beta sigma gamma state times limits`, and `epi-seirs-solve beta sigma gamma omega state times limits` use adaptive Dormand-Prince and return nonnegative `[S,E,I,R]` fraction rows in caller-supplied sorted time order, starting from the given state at time zero. `epi-seirs-equilibrium` takes the four rates and requires `beta > gamma` and positive `sigma`, `gamma`, `omega`.
+- **Group coordinates**: `epi-next-generation beta contacts population gamma limits` builds the row-major count-coordinate matrix `K[i,j] = beta*C[i,j]*N[i]/(N[j]*gamma[j])`. `epi-ngm-r0 matrix groups limits` reports its Perron radius and a unit-L1 right eigenvector. For general sparse or unbalanced matrices it finds strongly connected components, balances larger blocks with exact powers of two, and propagates a terminal critical block's eigenvector into its downstream subcritical groups. `epi-ngm-final-size matrix S0 I0 limits` takes the fraction-coordinate operator `diag(N)^(-1) K diag(N)` instead, so the exponent uses fractions rather than numbers of infectious people. It chooses the seeded solution, leaving disconnected, unseeded groups unchanged. Iteration that cannot meet its tolerance within the budget returns `Err`.
+- [`epi_pop`](epi_pop.aln): `epi-leslie-analyze fertility survival limits` uses Euler-Lotka for one fertility per age and one survival probability between successive ages. It returns growth factor, net reproduction, generation time, right stable age fractions, left reproductive values (max-normalized), and dense row-major sensitivity and elasticity. `epi-leslie-project fertility survival initial steps limits` includes the initial census and the `steps` projected rows. `epi-lotka-volterra alpha beta delta gamma x y times limits` and `epi-rosenzweig growth capacity attack handling efficiency mortality x y times limits` return `[prey,predator]` rows; `epi-lv-invariant` takes the four LV rates and one positive state.
+- [`epi_renew`](epi_renew.aln): Serial-interval weights start at lag one and are normalized. `epi-growth-to-r0 growth weights limits` evaluates the discrete Laplace-transform relation. `epi-renewal-sim prefix rt weights limits` takes observed history followed by a deterministic renewal forecast. `epi-cori-rt incidence weights tau prior-shape prior-rate limits` returns full windows starting at day one, with `[shape,rate,mean,sd,q025,q50,q975]` per row. Incidence after day zero with no earlier weighted exposure is rejected; model imported cases separately before calling these estimators. `epi-wallinga-teunis incidence weights limits` returns observed-follow-up cohort estimates without extrapolating the right edge. `epi-extinction-prob mean dispersion` uses finite positive NB dispersion; `epi-poisson-extinction mean` handles the Poisson model directly.
+
+Run `./tests/run_pkg_test.aln epi_pop stats pure pkg` for the numerical oracles and boundary suite. The [six-language benchmark](../bench/epi_pop/README.md) records matched workloads, exact quantized checksums, and timings.
+
 ### `survival_km`, `survival_cox`, and `survival_aft`
 
 Pure right-censored time-to-event models; use `--lib-dir lib --strict-types --caps none`. Inputs are positive finite `f64-vec` times, aligned `i64-vec` status (0 = censored, 1 = event, or 1 through the number of causes for competing risks), and packed row-major `f64-vec` designs without an intercept column. `survival_core/surv-limits lanes iterations` bounds each packed workspace and the fit iterations; `surv-default-limits` uses 4,194,304 lanes and 80 iterations. Fit records have no public raw constructors. Estimators return `Result` and reject malformed input, no-information tests, singular fits (including separated fits with collapsed observed information), and unrepresentable numerical results. Fits standardize each covariate from exact deviations about its mean, damp each information lane by its own curvature, and stop once the Newton step is negligible and every score lane is small against its own information, so large cohorts, offset covariates such as Unix times, and tightly clustered log times converge. AFT fits run on centered log times, so rescaling every time by one constant only moves the intercept and the log likelihood.
@@ -1033,7 +1044,7 @@ Pure, zero-dependency RFC-verified cryptography suite (imports only `result`):
   - `hkdf-sha512-extract`, `hkdf-sha512-expand`, `hkdf-sha512`: the same RFC 5869 API over HMAC-SHA-512 (empty salt is 64 zero bytes), rejecting `length < 0` or `length > 255 * 64`.
   - `pbkdf2-hmac-sha256`: RFC 2898 / RFC 6070 key derivation over `(password salt iterations dklen)` with precomputed HMAC midstates, rejecting `iterations <= 0` or `dklen <= 0`.
 - **AEAD (RFC 8439)**:
-  - `chacha20-block`, `chacha20-xor`, `poly1305-mac`, `chacha20-poly1305-seal`, `chacha20-poly1305-open`, `chacha20-poly1305-seal-span`, `chacha20-poly1305-open-span`: validates 32-byte keys, 12-byte nonces, and 32-bit block counter bounds; `chacha20-poly1305-open` and `chacha20-poly1305-open-span` verify the 16-byte tag in constant time before decrypting and return an error on authentication failure. Sealing rejects plaintext that would exceed the string limit once the tag is appended.
+  - `chacha20-block`, `chacha20-xor`, `poly1305-mac`, `chacha20-poly1305-seal`, `chacha20-poly1305-open`, `chacha20-poly1305-seal-span`, `chacha20-poly1305-open-span`: validates 32-byte keys, 12-byte nonces, and 32-bit block counter bounds; `chacha20-poly1305-seal` and `chacha20-poly1305-open` call the `bytes-chacha20-poly1305-seal` / `-open` runtime builtins (fused 8-block AVX2/AVX-512VL on x86-64, NEON on AArch64, portable fallback), while `chacha20-poly1305-open` and `chacha20-poly1305-open-span` verify the 16-byte tag in constant time before decrypting and return an error on authentication failure. Sealing rejects plaintext that would exceed the string limit once the tag is appended.
 - **Public-Key (RFC 7748 / RFC 8032)**:
   - `x25519`, `x25519-base`: Curve25519 Montgomery ladder in 5-limb radix-2^51 `GF(2^255 - 19)` arithmetic (`crypto_field25519`) with exact scalar clamping, bit-255 masking of `u`, non-canonical `u` reduction, and constant-time rejection of all-zero low-order shared secrets via `(res/Err "crypto: low-order point")`.
   - `ed25519-public-key`, `ed25519-sign`, `ed25519-verify`: deterministic Ed25519 signing with masked fixed-window base-point multiplication, and strict verification enforcing canonical `S < L`, canonical `R`/`A` decoding, and small-order point rejection.
@@ -1044,12 +1055,11 @@ Pure, zero-dependency RFC-verified cryptography suite (imports only `result`):
   - [`crypto_aes_ct.aln`](crypto_aes_ct.aln): pure `--caps none` table-free Boyar-Peralta bitsliced AES-128 / AES-256.
   - [`crypto_sha3.aln`](crypto_sha3.aln), [`crypto_mlkem_ntt.aln`](crypto_mlkem_ntt.aln), [`crypto_mlkem.aln`](crypto_mlkem.aln): pure FIPS 202 SHA-3/SHAKE and FIPS 203 ML-KEM-768/1024 + TLS `X25519MLKEM768` (`0x11EC`) & SSH `mlkem768x25519-sha256` hybrids.
   - [`crypto_mldsa_ntt.aln`](crypto_mldsa_ntt.aln), [`crypto_mldsa.aln`](crypto_mldsa.aln): pure FIPS 204 ML-DSA-44/65/87 (oblivious `ExpandS`/`SampleInBall`, combined 4-bound reject mask).
-  - [`crypto_slhdsa.aln`](crypto_slhdsa.aln) & [`crypto_hpke.aln`](crypto_hpke.aln): pure FIPS 205 SLH-DSA-SHAKE/SHA2-128f/s and RFC 9180 HPKE (including `0x647A` X-Wing `MLKEM768-X25519`) with AES-128-GCM, AES-256-GCM (`aes256-gcm-seal` / `aes256-gcm-open` over the bitsliced `crypto_aes_ct` core) and ChaCha20-Poly1305.
-  - [`crypto_safe.aln`](crypto_safe.aln): pure `--caps none` misuse-resistant layer: affine unique `AeadStream` / `AeadOpenStream` handles (`aead-stream-seal!` consumes the handle, so nonce reuse is a compile-time uniqueness error; directional keys, final-message flag, hard message limits, verify-before-release), RFC 8452 `aes256-gcm-siv-seal` / `-open`, and opaque nominal key types (`Aead256Key`, `GcmSiv256Key`, `Ed25519SignKey` / `Ed25519VerifyKey`, `MlDsa65SignKey` / `MlDsa65VerifyKey`, `HybridKemSecretKey` / `HybridKemPublicKey`) with `key-ct-eq` and domain-separated `derive-subkey`. See [`docs/CRYPTOGRAPHY.md`](../docs/CRYPTOGRAPHY.md#misuse-resistant-by-construction-crypto_safe).
-  - [`crypto_scram.aln`](crypto_scram.aln): pure `--caps none` RFC 5802 / RFC 7677 SCRAM-SHA-256 message parsing, client proof generation, and constant-time verification (`ct-eq`).
+  - [`crypto_slhdsa.aln`](crypto_slhdsa.aln), [`crypto_slhdsa_hash.aln`](crypto_slhdsa_hash.aln), [`crypto_slhdsa_internal.aln`](crypto_slhdsa_internal.aln), and opt-in [`crypto_slhdsa_secret.aln`](crypto_slhdsa_secret.aln): pure FIPS 205 SLH-DSA (all 12 standardized `SHA2`/`SHAKE` `{128,192,256}{s,f}` parameter sets, Pure + Pre-Hash `HashSLH-DSA`, 4-lane AVX2 Keccak `PRF4`/`F4`/`H4`, 344/344 bit-exact OpenSSL 3.5.9 differential checks, 18 offline KATs, 20 CT-taint checks, and 20 Lean 4 proofs).
+  - [`crypto_hpke.aln`](crypto_hpke.aln): pure RFC 9180 HPKE (including `0x647A` X-Wing `MLKEM768-X25519`) with AES-128-GCM, AES-256-GCM (`aes256-gcm-seal` / `aes256-gcm-open` over the bitsliced `crypto_aes_ct` core) and ChaCha20-Poly1305.
+  - [`crypto_safe.aln`](crypto_safe.aln): pure `--caps none` misuse-resistant layer: affine unique `AeadStream` / `AeadOpenStream` handles (`SecretSlot`-backed and wiped on close/final; `aead-stream-seal!` consumes the handle, so nonce reuse is a compile-time uniqueness error; directional keys, final-message flag, hard message limits, verify-before-release), RFC 8452 `aes256-gcm-siv-seal` / `-open`, and opaque nominal key types (`Aead256Key`, `Aead256SlotKey`, `GcmSiv256Key`, `GcmSiv256SlotKey`, `Ed25519SignKey` / `Ed25519VerifyKey`, `MlDsa65SignKey` / `MlDsa65VerifyKey`, `HybridKemSecretKey` / `HybridKemPublicKey`) with `key-ct-eq` and domain-separated `derive-subkey`. See [`docs/CRYPTOGRAPHY.md`](../docs/CRYPTOGRAPHY.md#misuse-resistant-by-construction-crypto_safe).
   - [`crypto_secret.aln`](crypto_secret.aln): OS CSPRNG (`csprng-bytes`) and non-moving `mmap`-backed `SecretBuf` (`MADV_DONTDUMP`, `MADV_WIPEONFORK`, DSE-immune `ffi-zeroize!`, RAII `with-secret`).
-  - [`crypto_secret_ops.aln`](crypto_secret_ops.aln): `!ffi` `SecretBuf`-backed wrappers (ML-KEM-768, ML-DSA-65, Ed25519, X25519, P-256/ES256 JWT, age, Noise) that keep private keys and shared secrets off the moving heap while the pure modules stay `--caps none`.
-- **Tests & CI Gate**: `./tests/run_pkg_test.aln crypto` compiles 16 pure zero-capability crypto modules standalone (the 13 crypto/PQC/SCRAM modules plus `webauth_jwks`, `crypto_p256` and `crypto_safe`) and runs `crypto_test`, `crypto_mem_test`, `crypto_scale_test`, `scalar25519_test`, `pqc_mlkem_test`, `pqc_mldsa_test`, `pqc_slhdsa_hpke_test`, `webauth_jwks_test`, `p256_fast_test`, `wycheproof_corpus_test`, `acvp_pqc_kat_test`, `wycheproof_acvp_test`, `sha256_hw_parity_test`, `sha512_hw_parity_test`, and `ct_dudect_linked` across `-O1`, `-O2`, GC64K, and AArch64 QEMU. `make verify-crypto` (or `VERIFY_CRYPTO_STRICT=1 make verify-crypto`) runs the full 7-step gate: all 24 Lean 4.36.0 proof and extraction files (1,870 public / 2,000 total theorems; 1,095 public theorems are stated over `alien-lean`-extracted definitions: 672 bridge lemmas plus 423 in the 8 extraction proof files) with 5 live extraction drift checks and 4 hand-edit rejections, all 7 OpenSSL 3.5.9 / reference-oracle differential drivers including RFC 9180 HPKE / X-Wing and RFC 8452 AES-256-GCM-SIV (86,487 checks, 0 mismatches), the Wycheproof-derived corpus (946) and ACVP-style PQC KATs (355), `aes_ct_test`, `csprng_secret_test`, `scram_test`, `hw_aead_v2_test` (hardware, `ALIEN_NO_HW_AEAD=1` and `qemu-aarch64` against a live OpenSSL oracle), `pqc_x509_ssh_test`, `dudect`, two-level `alien-ir-verify --ct-check` on x86-64 and AArch64 (598 checks, zero pinned findings), the `alien-ir-verify --ct-leaf` machine-code audit of all 22 hand-emitted leaves (98 checks), and the post-quantum ACR TLS / QUIC suites `t63_acr_tls_aes256_mldsa_pq` and `t64_acr_quic_pq_hw_aead`. See [`docs/CRYPTOGRAPHY.md`](../docs/CRYPTOGRAPHY.md) and the external audit scope [`docs/CRYPTO-AUDIT-SCOPE.md`](../docs/CRYPTO-AUDIT-SCOPE.md); no independent third-party audit has been performed yet, and the primitives are not FIPS 140-3 validated.
+- **Tests & CI Gate**: `./tests/run_pkg_test.aln crypto` compiles the pure zero-capability crypto modules standalone and runs `crypto_test`, `crypto_mem_test`, `crypto_scale_test`, `scalar25519_test`, `pqc_mlkem_test`, `pqc_mldsa_test`, `slhdsa_test`, `pqc_slhdsa_hpke_test`, `webauth_jwks_test`, `p256_fast_test`, `wycheproof_corpus_test`, `acvp_pqc_kat_test`, `wycheproof_acvp_test`, `sha256_hw_parity_test`, `sha512_hw_parity_test`, and `ct_dudect_linked` across `-O1`, `-O2`, GC64K, and AArch64 QEMU. `make verify-crypto` (or `VERIFY_CRYPTO_STRICT=1 make verify-crypto`) runs the full 8-step gate: `AlienPrelude.lean` + all 27 crypto Lean 4.36.0 files in parallel, live drift checks and hand-edited bridge rejection tests, all OpenSSL 3.5.9 / reference-oracle differential drivers including FIPS 205 SLH-DSA (344 checks), RFC 9180 HPKE / X-Wing, and RFC 8452 AES-256-GCM-SIV, hostile-input CVE fuzzing, `aes_ct_test`, `csprng_secret_test`, `secret_slot_residue_test`, `hw_aead_v2_test`, `pqc_x509_ssh_test`, `dudect`, two-level `alien-ir-verify --ct-check` on x86-64 and AArch64 (`932` + `20` SLH-DSA checks), the `alien-ir-verify --ct-leaf` machine-code audit (`158` checks), post-quantum ACR TLS / QUIC suites, and the repo-wide static crypto footgun audit (`31` pure `--caps none` crypto modules, `HELLO_WORLD_CRYPTO_SYMS=0`). See [`docs/CRYPTOGRAPHY.md`](../docs/CRYPTOGRAPHY.md) and [`docs/CRYPTO-AUDIT-SCOPE.md`](../docs/CRYPTO-AUDIT-SCOPE.md); no independent third-party audit has been performed yet, and the primitives are not FIPS 140-3 validated.
 
 ### `bech32` ([`bech32.aln`](bech32.aln))
 Pure BIP-173 Bech32 and BIP-350 Bech32m codec (`--caps none --strict-types`, imports only `result`):
@@ -1058,7 +1068,7 @@ Pure BIP-173 Bech32 and BIP-350 Bech32m codec (`--caps none --strict-types`, imp
 
 ### `argon2` ([`argon2.aln`](argon2.aln))
 Pure RFC 7693 BLAKE2b and RFC 9106 Argon2d / Argon2i / Argon2id password hash, KDF, and PHC verifier (`--caps none --strict-types`, imports only `result` and `crypto`):
-- **BLAKE2b & Base64**: `blake2b`, `blake2b-keyed`, `blake2b-512`, `blake2b-hmac` (RFC 7693 split 32+32-bit exact u64 arithmetic), plus strict canonical unpadded standard Base64 `b64-std-nopad-encode` / `b64-std-nopad-decode`.
+- **BLAKE2b & Base64**: `blake2b`, `blake2b-keyed`, `blake2b-512`, `blake2b-hmac` (backed by the native 64-bit constant-time `bytes-blake2b` runtime builtin with stack/scratch zeroization), plus strict canonical unpadded standard Base64 `b64-std-nopad-encode` / `b64-std-nopad-decode`.
 - **Argon2d / Argon2i / Argon2id**: `argon2-hash-raw`, `argon2id`, `argon2i`, `argon2d`, `argon2-params`, and `Argon2Limits` (`argon2-default-limits`: 128 MiB matrix, 32 passes, 64 lanes, 1 KiB tag, 64 KiB inputs; enforced before matrix allocation). Uses exact 1 KiB packed `!i32-vec` blocks with zero-GC affine scratch updates, exact `fxmulhi` BlaMka arithmetic, and `pmap-vec` slice parallelism across lanes when `lanes > 1` and segment length `>= 64`. Raw hashing and PHC verification cap `memory_kib * passes` at 1,048,576. That is a work ceiling, not a process RAM bound. Set tighter limits and rate limits for untrusted requests. Argon2d uses data-dependent memory access; Argon2id uses data-independent addressing only for the first half of its first pass.
 - **PHC Format**: `argon2-phc-encode`, `argon2-phc-parse`, `argon2-phc-parse-limits`, `argon2-hash-phc`, `argon2-verify`, and `argon2-verify-limits` (`$argon2(d|i|id)$v=19$m=...,t=...,p=...$salt$hash`), with tags compared in constant time via `crypto/ct-eq`. The format-only encoder validates RFC parameter ranges; `argon2-hash-phc` also ensures its output fits the supplied verifier limits.
 
@@ -1668,7 +1678,7 @@ Pure SQLite 3 database and write-ahead log reader with zero C dependencies (`--c
 
 ### `git` ([`git.aln`](git.aln)) and `git_fs` ([`git_fs.aln`](git_fs.aln))
 
-Zero-dependency native Git object, packfile v2, index v2/v3, ref, and commit-graph library built on `deflate`, `crypto_hash` (zero-copy FIPS 180-4 SHA-1 and hardware-dispatched SHA-256), and `diff`:
+Zero-dependency native Git object, packfile v2, index v2/v3, ref, and commit-graph library built on `deflate`, `crypto_hash` (native constant-time FIPS 180-4 SHA-1 and hardware-dispatched SHA-256), and `diff`:
 
 - **Capabilities**: Core binary parsers and graph walkers (`git`, [`git_obj.aln`](git_obj.aln), [`git_pack.aln`](git_pack.aln), [`git_index.aln`](git_index.aln), [`git_rev.aln`](git_rev.aln)) are 100% pure and compile with `--caps none --strict-types`. The thin filesystem repository adapter ([`git_fs.aln`](git_fs.aln)) requires `!fs-ro !try` (`--caps fs-ro,try --strict-types`, zero `!fs-rw`/`!exec`/`!io`), trapping permission denied, `ELOOP` symlink loops, and concurrent `git gc` races cleanly into `(res/Err "git: ...")`.
 - **Untrusted Input Safety & Resource Limits (`GitLimits`)**: Every public parser and `git_fs` entry point returns `(res/Ok value)` or `(res/Err "git: ...")` without raising on arbitrary, corrupt, or unreadable inputs. `default-limits` enforces 64 MiB `max-object-bytes` (per decoded object and delta target), 256 MiB `max-decompressed-bytes` (enforced cumulatively across all zlib-inflated payload bytes in a random-access delta chain including loose-base content bytes, with lazy delta decompression after base resolution so peak memory stays bounded to base + active delta + target, and as a cumulative inflated plus materialized budget across standalone `pack-list-entries`), `max-delta-depth` 64 with `OFS_DELTA`/`REF_DELTA` cycle detection (depth, object-size, and inflated-byte limits enforced identically on warm cache hits and cold reads), `max-tree-entries` 262,144 (charged per visited directory and leaf in recursive `ls-tree` and `diff-trees` to defeat DAG tree bombs), 1,000,000 `max-index-entries` and `max-revwalk-commits`, and SHA-1 verification enabled by default (`fast-limits` disables whole-pack/object SHA-1 hashing for read-only speed while keeping zlib Adler-32 validation). Packfile and loose decompression pass exact expected byte caps to `deflate/zlib-decompress-at-ctx` and `zlib-decompress-limit` so zlib bombs fail before allocation.
@@ -1700,15 +1710,22 @@ Zero-dependency PDF 1.7 reader, text extractor and writer. Every module compiles
 - **Reading**: `open` (repairs broken or missing cross-reference data by scanning for objects), `open-strict` (no repair: a cyclic `/Prev` chain or a malformed section is an Err) and `open-limited`. Classic `xref` tables and `trailer`s with `/Prev` incremental chains (cycle-guarded) and hybrid `/XRefStm` files, PDF 1.5 cross-reference streams (`/W`, `/Index`, PNG predictors) and `/ObjStm` object streams; filters FlateDecode (PNG predictors 10 to 15 and TIFF predictor 2), ASCIIHexDecode, ASCII85Decode, LZWDecode, RunLengthDecode and chained arrays, with image codecs (DCT, JPX, CCITT, JBIG2) passed through. `pages` walks the page tree with cycle and depth guards and inherited `/MediaBox`, `/CropBox`, `/Resources` and `/Rotate`; `metadata` decodes the Info dictionary (PDFDocEncoding or UTF-16); `page-images` lists image XObjects (form XObjects included) with their decoded samples, `page-links` the URI and internal link annotations, `outline` the bookmark tree. Encrypted files are rejected with an Err.
 - **Text extraction**: `page-text` and `document-text` reproduce pypdf 7.2's `extract_text()` (non-layout mode) character for character: `BT`/`ET`, `Tf`, `Tj`, `TJ` (only negative offsets are word gaps, and offsets count in the advance), `'`, `"`, `Td`, `TD`, `Tm`, `T*`, `TL`, `Tc`, `Tw`, `Tz` (character and word spacing and horizontal scaling count in the advance), `cm`, `q`/`Q` and form XObjects, with pypdf's line-break and space heuristics: a move is compared only when text follows it, after a `Tf` the word gap is the smaller space of the two fonts, and a fragment that moved to another baseline within the line span is a separate word. Simple fonts use `/Encoding` with `/Differences` and standard-14 or `/Widths` metrics, composite Type0 fonts use Identity-H and `/W`, and `/ToUnicode` CMaps (bfchar and bfrange, destinations up to 64 bytes) take precedence. Right-to-left runs are reordered as pypdf does. A page's text may not pass the total limit (at most 64 MiB, the runtime's string cap); past it, and for page content past it, the call returns `(Err "pdf: decoded content exceeds limit")`. The same error ends an extraction pass whose decoded bytes pass the total limit: `document-text` and `pages-text` charge every page's content, each form XObject invocation and each ToUnicode stream a font load decodes against one budget for the whole document (`page-text` against one per call), so shared page content, a form drawn 1,000 times or fonts sharing one CMap cannot multiply the work. A stream whose decode fails is charged too, with the bytes its filters produced before the error (the whole output budget when the error is that budget), so a Form XObject, a `/ToUnicode` CMap or a content stream that always fails cannot be invoked for free. A `Do` reads only its XObject's dictionary (once per content stream), and `q` keeps at most 4,096 saved states (deeper saves are counted, and their `Q` restores nothing).
 - **Writing**: `new-writer`, then pages, fonts, text, graphics and images threaded through `->>`; errors are sticky and `render` returns `(Ok bytes)` or the first `(Err "pdf: ...")`. Output is deterministic PDF 1.7: `%PDF-1.7` plus a 4-byte binary comment, 20-byte xref entries with exact 10-digit offsets, a trailer with `/Size`, `/Root`, `/Info` and a content-derived `/ID`, and FlateDecode content and image streams (level 0 to 9, or uncompressed). All standard-14 fonts with real AFM widths and WinAnsi text (Symbol and ZapfDingbats in their built-in encodings); lines, rectangles, rounded rectangles, polygons, ellipses and Bezier curves, RGB and gray fill and stroke, line width, dash, cap and join, clipping, `q`/`Q`, `cm` and ExtGState opacity; raw RGB or gray images with an alpha `/SMask`, and JPEG passthrough (`/DCTDecode`, SOF0 to SOF2 frame parsing, Adobe CMYK inversion); URI and internal links and nested bookmarks. `pdf_layout` adds word-wrapped paragraphs flowing across pages (left, right, center, justified), headings with bookmarks, tables with borders, header repeat and zebra striping, and bar and line charts.
-- **Robustness**: no input makes any public function raise. `Limits` caps objects (4 M), nesting depth (64), bytes per decoded stream (32 MiB), total decoded bytes (256 MiB), xref entries (1 M), pages (100,000), content operators (20 M) and writer output (64 MiB, checked before each allocation). Object streams are parsed object by object within each object's own region (offsets must increase) and charged against the total limit; the page-tree walk counts every pushed node against 4 times the page limit and treats a shared indirect `/Kids` array as a cycle; destinations follow at most 8 nested `/D` dictionaries. Repairing a damaged file charges each `trailer` and object candidate's parse against 8 bytes per input byte, including the indirect `/Length` a stream candidate names, and a candidate's extent is checked without copying its data; a stream with a wrong `/Length` finds its end through an index of `endstream` offsets, and the probe for `endstream` after a declared length skips at most 64 bytes of whitespace and comments. A `/XRefStm` stream shared by several sections is read once, cross-reference and object stream decoding counts against the total limit whether it succeeds or fails, and an indirect reference must end within 64 bytes of its object number (pypdf looks 20 bytes ahead). `tests/pdf_r68_regress_test.aln` keeps 14 such cases (overlapping repair candidates, 2,000 streams without `endstream`, 256 sections sharing one `/XRefStm`, 256 pages sharing one content stream, a form drawn 1,000 times, an image drawn 2,000 times, 128 fonts sharing one ToUnicode stream, a 16,000-page writer document with bookmarks, and more) where they took 30 ms to 2.4 s: 5 ms each, 20 ms for the byte-order-mark round trip and 100 ms for the 16,000-page render and the 64 MiB writer case, and it bounds a page of 1 M `q` operators and one of 500,000 shown strings to 16 MiB of live heap (186 MiB and 34 MiB before). `tests/pdf_r70_regress_test.aln` keeps 28 cases for decodes that fail after doing the work and for writer inputs that reached the 64 MiB string limit (a Form XObject whose stream fails the per-stream cap drawn 1,200 times, 64 cross-reference streams that decode 1 MiB each and then fail as too short, one bad-predictor `/ToUnicode` shared by 64 fonts, 64 bad-predictor `/ObjStm` objects, a DEFLATE stream truncated just under the per-stream cap, repair candidates whose indirect `/Length` re-parsed the file, 1,000 `/Length` values landing in a 512 KiB run of spaces, 4 MB without a `%PDF` header, a 34 MB UTF-16 Title and bookmark title, a 40 MB link URI, 64 MiB of page content, shown text whose escaped literal was built before the cap was checked (32 MiB of `(` through `text`, `text-spaced`, a bar-chart title, a 1 KiB cap and a failed writer, 17 MB of octal escapes, 64 MiB of plain text), a dash pattern of 3.5 M lengths and opacity states the running size missed), 5 ms each and 100 ms to 2 s for the cases that build tens of megabytes, plus a 66,000,002-byte escaped literal that must still fit and sweeps showing that the text size check agrees with `emit` to the byte; before their fixes, 22 of them took 47 ms to 2.4 s, raised `String length limit exceeded` or recorded no error, and the Form XObject case decompressed 1.2 GiB and returned text. `tests/pdf_hostile_test.aln` runs 105 crafted cases (cyclic `/Prev`, cyclic `/Kids`, a self-containing `/ObjStm`, nesting past 64, a FlateDecode bomb, `/Length` and xref counts of 4294967295, `/Index` counts summing past 2^62, out-of-range offsets, malformed `/W` including reals past the integer range, `/Widths` with 400-digit reals, a 43-link reference chain, form XObject cycles, CMap ranges of 2^32, cyclic `/D` destinations, CMap destinations of 10,000 units, a form XObject drawn 50 times, an object stream whose 2,000 entries share one offset, 5,000 direct page-tree nodes sharing one `/Kids` array, truncated files, strings and hex, and writer output past 1 MiB and 64 MiB caps), each under `xa-try`, each within 5 ms, plus two fuzzers. The reader fuzzer mutates ten seed files (byte flips, token splices, deletions, duplications, truncations, huge integers and reals): 200,000 mutants at -O2 and again at -O2 with a 64 KiB GC heap gave 0 raises, 54.6% opened and fully read (pages, text, images, links), at most 59 ms (GC64K: 77 ms) per input and a peak RSS of 67 MB (GC64K: 36 MB). The writer fuzzer runs random builder programs (NaN, infinite, negative and huge coordinates and sizes, arbitrary bytes as text, unknown fonts and image names, malformed images and JPEGs) through `render` and reads the result back: 20,000 programs at -O2 and at GC64K gave 0 raises. The writer rejects image names it did not add, so no name can inject content-stream operators.
+- **Robustness**: no input makes any public function raise. `Limits` caps objects (4 M), nesting depth (64), bytes per decoded stream (32 MiB), total decoded bytes (256 MiB), xref entries (1 M), pages (100,000), content operators (20 M) and writer output (64 MiB, checked before each allocation). Object streams are parsed object by object within each object's own region (offsets must increase) and charged against the total limit; the page-tree walk counts every pushed node against 4 times the page limit and treats a shared indirect `/Kids` array as a cycle; destinations follow at most 8 nested `/D` dictionaries. Repairing a damaged file charges each `trailer` and object candidate's parse against 8 bytes per input byte, including the indirect `/Length` a stream candidate names, and a candidate's extent is checked without copying its data; a stream with a wrong `/Length` finds its end through an index of `endstream` offsets, and the probe for `endstream` after a declared length skips at most 64 bytes of whitespace and comments. A `/XRefStm` stream shared by several sections is read once, cross-reference and object stream decoding counts against the total limit whether it succeeds or fails, and an indirect reference must end within 64 bytes of its object number (pypdf looks 20 bytes ahead). `tests/pdf_r68_regress_test.aln` keeps 14 such cases (overlapping repair candidates, 2,000 streams without `endstream`, 256 sections sharing one `/XRefStm`, 256 pages sharing one content stream, a form drawn 1,000 times, an image drawn 2,000 times, 128 fonts sharing one ToUnicode stream, a 16,000-page writer document with bookmarks, and more) where they took 30 ms to 2.4 s: 5 ms each, 20 ms for the byte-order-mark round trip and 100 ms for the 16,000-page render and the 64 MiB writer case, and it bounds a page of 1 M `q` operators and one of 500,000 shown strings to 16 MiB of live heap (186 MiB and 34 MiB before). `tests/pdf_r70_regress_test.aln` keeps 28 cases for decodes that fail after doing the work and for writer inputs that reached the 64 MiB string limit (a Form XObject whose stream fails the per-stream cap drawn 1,200 times, 64 cross-reference streams that decode 1 MiB each and then fail as too short, one bad-predictor `/ToUnicode` shared by 64 fonts, 64 bad-predictor `/ObjStm` objects, a DEFLATE stream truncated just under the per-stream cap, repair candidates whose indirect `/Length` re-parsed the file, 1,000 `/Length` values landing in a 512 KiB run of spaces, 4 MB without a `%PDF` header, a 34 MB UTF-16 Title and bookmark title, a 40 MB link URI, 64 MiB of page content, shown text whose escaped literal was built before the cap was checked (32 MiB of `(` through `text`, `text-spaced`, a bar-chart title, a 1 KiB cap and a failed writer, 17 MB of octal escapes, 64 MiB of plain text), a dash pattern of 3.5 M lengths and opacity states the running size missed), 5 ms each and 100 ms to 2 s for the cases that build tens of megabytes, plus a 66,000,002-byte escaped literal that must still fit and sweeps showing that the text size check agrees with `emit` to the byte; before their fixes, 22 of them took 47 ms to 2.4 s, raised `String length limit exceeded` or recorded no error, and the Form XObject case decompressed 1.2 GiB and returned text. `tests/pdf_hostile_test.aln` runs 114 crafted cases (cyclic `/Prev`, cyclic `/Kids`, a self-containing `/ObjStm`, nesting past 64, a FlateDecode bomb, `/Length` and xref counts of 4294967295, `/Index` counts summing past 2^62, out-of-range offsets, malformed `/W` including reals past the integer range, `/Widths` with 400-digit reals, a 43-link reference chain, form XObject cycles, CMap ranges of 2^32, cyclic `/D` destinations, CMap destinations of 10,000 units, a form XObject drawn 50 times, an object stream whose 2,000 entries share one offset, 5,000 direct page-tree nodes sharing one `/Kids` array, truncated files, strings and hex, and writer output past 1 MiB and 64 MiB caps), each under `xa-try`, each within 5 ms, plus two fuzzers. The reader fuzzer mutates ten seed files (byte flips, token splices, deletions, duplications, truncations, huge integers and reals): 200,000 mutants at -O2 and again at -O2 with a 64 KiB GC heap gave 0 raises, 54.6% opened and fully read (pages, text, images, links), at most 59 ms (GC64K: 77 ms) per input and a peak RSS of 67 MB (GC64K: 36 MB). The writer fuzzer runs random builder programs (NaN, infinite, negative and huge coordinates and sizes, arbitrary bytes as text, unknown fonts and image names, malformed images and JPEGs) through `render` and reads the result back: 20,000 programs at -O2 and at GC64K gave 0 raises. The writer rejects image names it did not add, so no name can inject content-stream operators.
 - **Verification**: `./tests/run_pkg_test.aln pdf` runs the zero-caps compile checks, the 130-check unit suite `tests/pdf_test.aln`, the hostile suite and the round-68 and round-70 suites (with the round-68 memory bounds) at -O1, -O2, GC64K and AArch64 -O2 under `qemu-aarch64`, the scale gates (`tests/pdf_scale_test.aln`), the mutation harness and the bidirectional oracle `tests/pdf_oracle_test.aln` at -O1, -O2 and GC64K, re-checking its kept corpus on AArch64. The oracle needs `python3` with pypdf, fpdf2 and Pillow (`ALIEN_PYTHON_BIN` selects the interpreter; otherwise it prints `[SKIP]`), and its result line names the pypdf version. With pypdf 7 (Python 3.10 or later) it generates 43 files; with pypdf 6, the newest release for Python 3.9, it leaves out the five files and the positive `TJ` offset whose text the two versions extract differently, so 38 files. They come from fpdf2, pypdf and a raw writer (object streams, cross-reference streams with Up, Sub, Average and Paeth predictors, hybrid and incremental `/Prev` files, inherited MediaBox, nested and rotated page trees, `/Differences`, `/ToUnicode`, Type0 Identity-H with Hebrew, ASCIIHex, ASCII85, LZW, RunLength and chained filters, form XObjects, inline images, UTF-16 metadata) and requires the Alien reader to match pypdf exactly on page count, boxes, rotation, metadata, text, links, images and outlines; then it writes 40 documents with pdf (every standard-14 font, WinAnsi specials, escaped parentheses and backslashes, text strings starting with the bytes of a UTF-16 or UTF-8 byte-order mark, wrapping in four alignments, tables, shapes, charts, opacity, transforms, compression on and off at three levels, bookmarks, URI and internal links, RGB, RGBA, gray and gray-alpha images, baseline, gray and progressive JPEGs, a 100-page document) and requires `pypdf.PdfReader(strict=True)` to read every one with 0 warnings, exact page count, metadata, text, links and outlines, and pixel-exact images (Pillow decodes the JPEGs), and the Alien reader to agree.
 - **Benchmark**: `build/alien-run -O2 bench/pdf/run_pdf_bench.aln` writes the same deterministic 200-page report (a heading with a bookmark, two wrapped paragraphs, a bordered zebra table and a bar or line chart per page, FlateDecode at level 6) with pdf (`bench/pdf/pdf_report.aln`) and with fpdf2 (`bench/pdf/pdf_report.py`), and extracts the text of both reports with pdf and pypdf. The extracted text is identical across all four combinations (291,478 characters). Processes run one at a time, interleaved with a rotating start and pinned to one CPU; GNU time reports CPU and peak RSS. [`results.json`](../bench/pdf/results.json) records 7 rounds against fpdf2 2.9.0 and pypdf 7.2.0 on CPython 3.12, on an AMD EPYC Genoa host at a load average of about 30 on 192 vCPUs (medians):
 
-| Task | pdf wall / CPU / RSS | Python wall / CPU / RSS | Advantage |
-|---|---|---|---|
-| Write the 200-page report | 91 ms / 80 ms / 10.2 MiB | fpdf2: 4,020 ms / 3,980 ms / 58.9 MiB | 44x wall, 50x CPU, 5.8x RSS |
-| Extract text (pdf report, 482 KB) | 64 ms / 60 ms / 6.9 MiB | pypdf: 1,229 ms / 1,200 ms / 34.8 MiB | 19x wall, 20x CPU, 5.1x RSS |
-| Extract text (fpdf2 report) | 71 ms / 60 ms / 6.8 MiB | pypdf: 1,235 ms / 1,210 ms / 34.8 MiB | 17x wall, 20x CPU, 5.1x RSS |
+- **Write the 200-page report:**
+  - **pdf wall / CPU / RSS:** 91 ms / 80 ms / 10.2 MiB
+  - **Python wall / CPU / RSS:** fpdf2: 4,020 ms / 3,980 ms / 58.9 MiB
+  - **Advantage:** 44x wall, 50x CPU, 5.8x RSS
+- **Extract text (pdf report, 482 KB):**
+  - **pdf wall / CPU / RSS:** 64 ms / 60 ms / 6.9 MiB
+  - **Python wall / CPU / RSS:** pypdf: 1,229 ms / 1,200 ms / 34.8 MiB
+  - **Advantage:** 19x wall, 20x CPU, 5.1x RSS
+- **Extract text (fpdf2 report):**
+  - **pdf wall / CPU / RSS:** 71 ms / 60 ms / 6.8 MiB
+  - **Python wall / CPU / RSS:** pypdf: 1,235 ms / 1,210 ms / 34.8 MiB
+  - **Advantage:** 17x wall, 20x CPU, 5.1x RSS
 
 The Alien arms run with a 4 MiB GC nursery (`--gc-size 4194304`, the driver's default). Each run allocates hundreds of MB in short-lived objects, which cycles through the whole nursery, so with the runtime's default 32 MiB nursery peak RSS is about 35 MiB at the same speed (the live heap peaks at 1.7 MB). About 70% of the writer's time is FlateDecode compression in `deflate`.
 
@@ -1874,16 +1891,14 @@ Pure, zero-dependency native binary format inspector and DWARF `.debug_line` sym
 
 All three modules compile with `--caps none --strict-types`. Loaders take file contents, not paths, and return `result/Ok` or `result/Err`. `bpe` exposes:
 
-| API | Behavior |
-| --- | --- |
-| `bpe-load-tiktoken raw pattern limits` | Padded Base64 and a decimal rank per line; empty LF and CRLF lines are skipped. All 256 byte symbols are required. Use `bpe-with-specials model pairs` to install a separate literal-to-ID dictionary. |
-| `bpe-load-hf-json raw limits` | ByteLevel BPE `vocab`, ordered `merges` (string pairs or two-element arrays), and literal `added_tokens`. With no whole-token override, the merge order wins over vocab IDs. |
-| `bpe-encode model text` | Ordinary text to a packed `i32-vec`. `bpe-encode-packed model text policy` returns little-endian u32 IDs directly. |
-| `bpe-encode-with-special model text policy` | `Ordinary` (also `OrdinarySpecial`) treats all literals as text. `AllowAll` matches the leftmost and then longest literal. `AllowSpecial` matches only listed names and rejects any unlisted literal anywhere in the input, including overlaps. `RejectSpecial` rejects all known literals. The automaton scans in linear time without scanning a bucket of common prefixes. |
-| `bpe-encode-batch model strings policy` | Ordered batch via `pmap-vec`. Rows are independent documents, not consecutive chunks of one document. |
-| `bpe-decode-bytes model ids` / `bpe-decode model ids replace?` | Exact bytes, or validated UTF-8 with optional U+FFFD replacement after all token bytes have been joined. |
-| `bpe-encode-binary model` / `bpe-decode-binary bytes limits` | Canonical `ALNBPE1` interchange: versioned little-endian vocab, specials and explicit merge order. Limits are supplied again when loading. |
-| `bpe-train corpus target-size pattern limits` | Incremental weighted pair counts. Starts with bytes 0–255, breaks frequency ties by `(left ID, right ID)`, and merges left to right. Target size is an upper bound if viable pairs are exhausted. Training caps the corpus at 2 MiB. |
+- **`bpe-load-tiktoken raw pattern limits`:** Padded Base64 and a decimal rank per line; empty LF and CRLF lines are skipped. All 256 byte symbols are required. Use `bpe-with-specials model pairs` to install a separate literal-to-ID dictionary.
+- **`bpe-load-hf-json raw limits`:** ByteLevel BPE `vocab`, ordered `merges` (string pairs or two-element arrays), and literal `added_tokens`. With no whole-token override, the merge order wins over vocab IDs.
+- **`bpe-encode model text`:** Ordinary text to a packed `i32-vec`. `bpe-encode-packed model text policy` returns little-endian u32 IDs directly.
+- **`bpe-encode-with-special model text policy`:** `Ordinary` (also `OrdinarySpecial`) treats all literals as text. `AllowAll` matches the leftmost and then longest literal. `AllowSpecial` matches only listed names and rejects any unlisted literal anywhere in the input, including overlaps. `RejectSpecial` rejects all known literals. The automaton scans in linear time without scanning a bucket of common prefixes.
+- **`bpe-encode-batch model strings policy`:** Ordered batch via `pmap-vec`. Rows are independent documents, not consecutive chunks of one document.
+- **`bpe-decode-bytes model ids` / `bpe-decode model ids replace?`:** Exact bytes, or validated UTF-8 with optional U+FFFD replacement after all token bytes have been joined.
+- **`bpe-encode-binary model` / `bpe-decode-binary bytes limits`:** Canonical `ALNBPE1` interchange: versioned little-endian vocab, specials and explicit merge order. Limits are supplied again when loading.
+- **`bpe-train corpus target-size pattern limits`:** Incremental weighted pair counts. Starts with bytes 0–255, breaks frequency ties by `(left ID, right ID)`, and merges left to right. Target size is an upper bound if viable pairs are exhausted. Training caps the corpus at 2 MiB.
 
 `bpe_pretok` provides the published tiktoken `Gpt2`, `Cl100k` and `O200k` split profiles, plus `Raw` (one piece). It uses Unicode 16.0 properties, not a regex engine. Byte spans and the GPT-2 byte-to-Unicode bijection preserve the original bytes. Split-profile compatibility alone does not make a model compatible with SentencePiece or a particular Llama vocabulary.
 
@@ -1903,7 +1918,7 @@ Zero-dependency lossless audio: a RIFF/WAVE reader and writer and a complete RFC
 - **FLAC decoding (`flac`)**: `flac-decode`, `flac-decode-opts` (limits, MD5 check, parallel runs), `flac-decode-full` (metadata, audio, frame count, whether the MD5 was verified), `flac-inspect` and `flac-scan`. Metadata ([`flac_meta.aln`](flac_meta.aln)): `STREAMINFO`, `PADDING`, `APPLICATION`, `SEEKTABLE`, `VORBIS_COMMENT` (including `WAVEFORMATEXTENSIBLE_CHANNEL_MASK`), `CUESHEET` and `PICTURE`, reserved types skipped, a leading ID3v2 and a trailing ID3v1 tag tolerated (the tag is only skipped when decoding to the input length fails), metadata lists accumulated in linear time. The frame scanner ([`flac_frame.aln`](flac_frame.aln)) verifies every header CRC-8, frame CRC-16, frame or sample number, block size and stream parameter before the output vector is allocated, so the true sample count is checked against STREAMINFO and `AudioLimits` first. When that sync scan fails (a frame payload can imitate a header preceded by a matching CRC-16), a bitstream-driven walk decodes each frame with its end unknown and resumes right after its CRC-16. Overlong coded frame numbers and a STREAMINFO sample rate of 0 with audio frames are rejected. Subframes: CONSTANT, VERBATIM, FIXED 0..4 and LPC 1..32 (specialized restore loops for orders 1..12), wasted bits, Rice and Rice2 partitions with escapes (width 0..31), left-side, side-right and mid-side stereo, 4..32 bits per sample (33-bit side channels), residuals beyond 32 bits rejected, and every restored or decorrelated sample must fit the stream bit depth (checked inside the stereo loops, as libFLAC does). With more than one thread (clamped to 1..256) the verified frames are split into byte-balanced runs decoded by `pmap-vec`.
 - **FLAC encoding (`flac_enc`)**: `flac-encode` (level 5) and `flac-encode-opts` with `enc-level` 0..8 (libFLAC's block size, stereo, LPC order and partition order ladder) and `with-blocksize`, `with-blocksizes` (variable block size streams), `with-stereo` (independent, left-side, side-right, mid-side or search), `with-lpc` (order 0..32, precision), `with-porder`, `with-escape`, `with-subframes` (VERBATIM or FIXED only), `with-metadata` (padding 0..16777215 bytes, Vorbis comments, seek table) and `with-threads` (clamped to 1..256). Each subframe takes the cheapest of CONSTANT, VERBATIM, the best FIXED order and LPC ([`flac_lpc.aln`](flac_lpc.aln): Tukey(0.5) window, one-pass autocorrelation, Levinson-Durbin, expected-bits order choice, error-feedback quantization), with wasted-bit detection and the optimal partition order and per-partition Rice, Rice2 or escape coding. Residuals use the decoder's integer arithmetic, any predictor leaving the 32-bit residual range is rejected, and STREAMINFO carries the real MD5 and frame sizes. Parallel encoding splits frames into runs (plus one MD5 job) in a single `pmap-vec`, and its output is byte-identical to the sequential encoder.
 - **Facade (`audio`)**: `audio-detect`, `audio-inspect`, `audio-decode`, `wav-to-flac` (a non-default channel mask is kept as a Vorbis comment), `flac-to-wav`, `peak-dbfs`/`rms-dbfs` and per-channel meters (NaN propagates, infinities give +inf, RMS is scaled by the peak so huge finite floats cannot overflow), `mixdown`, `split-channels`, `merge-channels`, `to-float`, `to-int`, `convert-bits`, `resample-linear` and `resample-sinc` (32-tap Blackman-windowed sinc, anti-alias cutoff at 97% of the lower Nyquist, taps clamped to the input frames; source and target rates must be 1..2^32-1 and the output must fit the vector ceiling). Narrowing conversions round half away from zero.
-- **Correctness**: the oracle ([`tests/audio_oracle_test.aln`](../tests/audio_oracle_test.aln)) decodes 58 libFLAC and libsndfile encodings (flac `-0`/`-3`/`-5`/`-8`, `-e -p`, block sizes 192..16384, LPC order 32 with partition order 15, LPC-only and VERBATIM-only streams, 8/16/20/24/32 bits, 1..6 channels) to the exact source PCM with a verified MD5, and 56 decodes of 29 Alien encodings by `flac -d` and soundfile match the source exactly, in every mode and on AArch64 under `qemu-aarch64`. The hostile gate ([`tests/audio_hostile_test.aln`](../tests/audio_hostile_test.aln)) feeds 13,635 crafted and truncated inputs (each under 2 ms) and 240,000 mutants per run (bit flips, truncation, insertion, splices, CRC-repaired frame mutations; every other FLAC mutant also through the parallel decoder) with 0 raises; 2,000,000 further mutants also ran clean (worst 0.8 ms, 70 MB peak RSS). [`tests/audio_regress_test.aln`](../tests/audio_regress_test.aln) holds one check per finding of an adversarial review (each failed, hung or raised before its fix), and [`tests/audio_mem_test.aln`](../tests/audio_mem_test.aln) bounds float WAV decoding to PEAK_LIVE <= 128 MiB for a 24 MB input.
+- **Correctness**: the oracle ([`tests/audio_oracle_test.aln`](../tests/audio_oracle_test.aln)) decodes 58 libFLAC and libsndfile encodings (flac `-0`/`-3`/`-5`/`-8`, `-e -p`, block sizes 192..16384, LPC order 32 with partition order 15, LPC-only and VERBATIM-only streams, 8/16/20/24/32 bits, 1..6 channels) to the exact source PCM with a verified MD5, and 56 decodes of 29 Alien encodings by `flac -d` and soundfile match the source exactly, in every mode and on AArch64 under `qemu-aarch64`. The hostile gate ([`tests/audio_hostile_test.aln`](../tests/audio_hostile_test.aln)) feeds 13,640 crafted and truncated inputs (each under 2 ms) and 240,000 mutants per run (bit flips, truncation, insertion, splices, CRC-repaired frame mutations; every other FLAC mutant also through the parallel decoder) with 0 raises; 2,000,000 further mutants also ran clean (worst 0.8 ms, 70 MB peak RSS). [`tests/audio_regress_test.aln`](../tests/audio_regress_test.aln) holds one check per finding of an adversarial review (each failed, hung or raised before its fix), and [`tests/audio_mem_test.aln`](../tests/audio_mem_test.aln) bounds float WAV decoding to PEAK_LIVE <= 128 MiB for a 24 MB input.
 - **Performance**: [`bench/audio/run.aln`](../bench/audio/run.aln) compares Alien `-O2` with libFLAC 1.4.3 (`flac` CLI) and libsndfile 1.2.2 (Python soundfile) on a 60 s 44.1 kHz 16-bit stereo track (pinned with `taskset`, interleaved rounds, SHA-256 of every decoder's PCM checked against the source; medians in [`bench/audio/results.json`](../bench/audio/results.json), x86-64 server at load ~30). Decode: 76 ms on 1 core (about 79 ms since the bit-depth check) and 39 ms on 16 cores (70 ms with the MD5 verified) against 49 ms for libsndfile and 64 ms for the `flac` CLI (whole process, MD5 checked). Encode level 5: 302 ms on 1 core and 48 ms on 16 cores against 72 ms (libsndfile) and 74 ms (`flac -5`); level 8: 334 ms and 49 ms against 192 ms and 197 ms. Level 5 output is within 0.01% of libFLAC's size and level 8 within 0.7%. The single-core gap is code generation: loop-carried values of the many-parameter tail loops live in stack slots, every `i64-vec-set` re-checks writability and every `i64-vec-ref` re-checks the fixnum range, and f64 loop parameters past the register budget are boxed (why the autocorrelation runs in exact integers).
 - **Tests**: `PATH="$PWD/build:$PATH" ./tests/run_pkg_test.aln audio` runs the zero-caps compile check, `tests/audio_test.aln` in every mode and AArch64 `-O2` under `qemu-aarch64`, the hostile gate at `-O1`, `-O2` and `-O2` GC64K, the review regressions in every mode and on AArch64, the heap bound, and the oracle (the reference tools come from `$ALIEN_FLAC_BIN` or `flac` on `PATH` and `$ALIEN_PYTHON_BIN` or `python3` with `soundfile`; `[SKIP]` when neither is available).
 
@@ -1935,11 +1950,27 @@ Zero-dependency in-memory time-series store with Gorilla compression (Pelkonen e
 - **Verification**: `./tests/run_pkg_test.aln tsdb` runs the zero-caps compile checks, `tests/tsdb_test.aln`, `tests/tsdb_regress_test.aln` and `tests/tsdb_hostile_test.aln` at -O1, -O2, GC64K and AArch64 -O2 under `qemu-aarch64`, and builds the C baseline of the benchmark with `-fsanitize=address,undefined` to run all three workloads with leak detection (the compiler comes from `ALIEN_SANITIZER_CC`, else `clang`, `cc` or `gcc`; `[SKIP]` when none links a sanitizer build). The regression suite holds one check per finding of the adversarial review: step-count amplification and non-positive steps, chunks and snapshots past 64 MiB and `f64-vec-bits` at `vec-cap`, rollups at `INT64_MIN`, step spans beyond the fixnum range, dot-all matchers, nanosecond rate precision, exact-rank and out-of-range quantiles, deviations near the f64 limits, the chunk limit on every write path, out-of-range options, and constant-time appends; each fails or hangs on the reviewed commit. The suite round-trips 100,008 generated series bit for bit (steady and jittery telemetry, counters with resets, step functions, Gaussian noise, special values and NaN payloads, negative, BigInt and `INT64_MIN` timestamps with 2^62 jumps, 0- and 1-sample series, 2,500-sample series) on both APIs, checks every 31st chunk against an independent bit-by-bit reference encoder, checks the integer codec, matchers and selectors, keeps a steady 10,000-sample gauge under 2 bytes per sample, and checks the engine against naive full scans for 60 series loaded by single appends and by bulk ingest: range (including ranges that start or end exactly on chunk boundaries), rate, increase, irate, all ten rollups, EWMA, rolling standard deviation, z-scores, group-by, metadata statistics and `tsdb-scan`, serially and through `pmap-vec`, before and after a snapshot round trip that must re-encode identically. Golden digests of every chunk and every result pin the bytes, so each mode and target must agree exactly. The hostile suite covers sample counts up to `0xFFFFFFFF`, every byte and bit truncation of every seed chunk, corrupt value codes and escapes, CRC, header and record corruption, huge label counts, out-of-order and overlapping chunks, metadata mismatches, a 1M-sample decompression bomb, hostile API arguments and selectors, and 150,000 mutated chunks, snapshots (half with a recomputed CRC) and integer chunks under `xa-try` (20,000 on AArch64): 0 raises, no input slower than 50 ms, peak RSS bounded.
 - **Benchmark**: `bench/tsdb/run.aln` generates the fixtures with `bench/tsdb/fixtures.aln` (one 1,000,000-sample series cycling through eight telemetry shapes, 4,096 samples each, and 1,000 labelled counter series of 1,000 samples), builds C (`-O3`), Rust (`-O`), Go, Node and Python ports of the same chunk format and queries (`bench/tsdb/tsdb_*`), and checks every arm's full canonical output against the SHA-256 of the Alien arm's (the chunk bytes, the aggregate line, and per series an FNV-1a digest of every rate point and rollup bucket) before 11 rotated, interleaved rounds pinned with `taskset` to one core (`alien-par`: `tsdb-scan` fanning out with `pmap-vec` on 8 cores), recording `uptime` before and after. Each cell is the median over rounds of every process's best of 5 in-process kernel runs (1 for Python), on a shared 192-vCPU AMD EPYC host at load 25 to 30:
 
-| Workload | Alien | C -O3 | Rust -O | Go | Node | Python |
-|---|---|---|---|---|---|---|
-| Gorilla compress 1M samples (16 MB to 2.61 MB: 6.12x, 2.61 B/sample in every arm) | 16.3 ms (984 MB/s) | 5.6 ms (2,852 MB/s) | 7.1 ms | 10.3 ms | 41.9 ms | 485 ms |
-| Decompress + range aggregate (800,000 of 1M samples) | 17.3 ms (925 MB/s) | 8.2 ms | 9.7 ms | 9.8 ms | 37.4 ms | 908 ms |
-| Label query + rate + 1-minute rollup (451 of 1,000 series x 1,000 points) | 23.9 ms (8 cores: 5.1 ms) | 5.0 ms | 6.4 ms | 7.8 ms | 26.9 ms | 913 ms |
+- **Gorilla compress 1M samples (16 MB to 2.61 MB: 6.12x, 2.61 B/sample in every arm):**
+  - **Alien:** 16.3 ms (984 MB/s)
+  - **C -O3:** 5.6 ms (2,852 MB/s)
+  - **Rust -O:** 7.1 ms
+  - **Go:** 10.3 ms
+  - **Node:** 41.9 ms
+  - **Python:** 485 ms
+- **Decompress + range aggregate (800,000 of 1M samples):**
+  - **Alien:** 17.3 ms (925 MB/s)
+  - **C -O3:** 8.2 ms
+  - **Rust -O:** 9.7 ms
+  - **Go:** 9.8 ms
+  - **Node:** 37.4 ms
+  - **Python:** 908 ms
+- **Label query + rate + 1-minute rollup (451 of 1,000 series x 1,000 points):**
+  - **Alien:** 23.9 ms (8 cores: 5.1 ms)
+  - **C -O3:** 5.0 ms
+  - **Rust -O:** 6.4 ms
+  - **Go:** 7.8 ms
+  - **Node:** 26.9 ms
+  - **Python:** 913 ms
 
 Alien is faster than Node and Python on every workload (compression 2.6x and 30x, decompression 2.2x and 52x, the query 1.1x and 38x), and the 8-core query matches single-core C, while C, Rust and Go are 1.6x to 4.8x faster than Alien on one core. Every arm runs the same codes and the same Prometheus arithmetic; profiles place the gap in code generation: f64 loop state lives in stack slots (x86-64 also saves and restores a scratch vector register around each f64 operation), a loop that returns several values boxes its f64 accumulator per iteration, vector accesses are bounds-checked on tagged indices, and with no bit-cast builtin `f64->bits` is an exact decomposition (about 10 ns per value), which the raw-bits APIs avoid.
 
@@ -1971,14 +2002,12 @@ Pure binary64 geodesy, with no runtime dependencies. `geo-wgs84`, `geo-grs80`, `
 ### `geo_proj` ([`geo_proj.aln`](geo_proj.aln)): transverse Mercator, UTM, conformal and equal-area conics, polar stereographic
 Forward functions take latitude then longitude; inverse functions take easting then northing. Angular outputs are in degrees and map coordinates in meters.
 
-| Forward and inverse | Parameters before the coordinate pair |
-|---|---|
-| `geo-tm-fwd` / `geo-tm-inv` | Ellipsoid, central meridian, central scale. Order-six Krueger on the principal sheet within 30 degrees of the central meridian. Includes convergence and point scale. |
-| `geo-utm-fwd` / `geo-utm-inv` | Explicit zone 1 through 60 and `north` boolean. WGS-84, standard false origins, latitude from 80S through 84N. Neighboring zones are allowed within the TM strip. |
-| `geo-lcc-fwd` / `geo-lcc-inv`, `geo-aea-fwd` / `geo-aea-inv` | Ellipsoid, central meridian, latitude of origin, two standard parallels. Cones with opposite standard parallels are degenerate. LCC preserves local angles and Albers preserves local area, not the area of polygons formed by replacing projected geodesics with straight segments. |
-| `geo-stereo-fwd` / `geo-stereo-inv` | Ellipsoid, `north` boolean, central meridian, pole scale. Ellipsoidal polar stereographic variant A on the named hemisphere. |
-| `geo-ups-fwd` / `geo-ups-inv` | `north` boolean. WGS-84, Greenwich and a 2,000,000 meter false origin on both axes from 84N or 80S to the pole. |
-| `geo-webmerc-fwd` / `geo-webmerc-inv` | No parameters. EPSG:3857 on the standard global square, rejecting latitudes outside about 85.05113 degrees. |
+- **`geo-tm-fwd` / `geo-tm-inv`:** Ellipsoid, central meridian, central scale. Order-six Krueger on the principal sheet within 30 degrees of the central meridian. Includes convergence and point scale.
+- **`geo-utm-fwd` / `geo-utm-inv`:** Explicit zone 1 through 60 and `north` boolean. WGS-84, standard false origins, latitude from 80S through 84N. Neighboring zones are allowed within the TM strip.
+- **`geo-lcc-fwd` / `geo-lcc-inv`, `geo-aea-fwd` / `geo-aea-inv`:** Ellipsoid, central meridian, latitude of origin, two standard parallels. Cones with opposite standard parallels are degenerate. LCC preserves local angles and Albers preserves local area, not the area of polygons formed by replacing projected geodesics with straight segments.
+- **`geo-stereo-fwd` / `geo-stereo-inv`:** Ellipsoid, `north` boolean, central meridian, pole scale. Ellipsoidal polar stereographic variant A on the named hemisphere.
+- **`geo-ups-fwd` / `geo-ups-inv`:** `north` boolean. WGS-84, Greenwich and a 2,000,000 meter false origin on both axes from 84N or 80S to the pole.
+- **`geo-webmerc-fwd` / `geo-webmerc-inv`:** No parameters. EPSG:3857 on the standard global square, rejecting latitudes outside about 85.05113 degrees.
 
 Binary64 spacing at Earth scale is already about a nanometer in distance and 0.0625 m² at total-area scale. The geodesic and TM series are finite-order approximations, with larger truncation error on unusually flattened custom ellipsoids. `./tests/run_pkg_test.aln geodesy` checks the three modules with strict types and zero capabilities, fixtures from GeographicLib and PROJ, independently integrated trajectories, exact transcript parity and bounded hostile validation. See [adaptation notices](GEODESY-LICENSE.txt) and the [six-language benchmark](../bench/geodesy/README.md).
 
@@ -1995,15 +2024,55 @@ Pure (`--caps none --strict-types`) planar geometry, spatial indexing, geodesy a
 - **Verification**: `./tests/run_pkg_test.aln geo` runs zero-caps compile checks of all eight modules, then `tests/geo_test.aln`, `tests/geo_hostile_test.aln` and `tests/geo_regress_test.aln` (one check per finding of the adversarial review, each failing on the reviewed commit: lane caps, huge longitudes, linear formatting, predicates from 1e-310 to 1e300, Delaunay vertex loss on near-collinear and tiny inputs, inverted windows, k-NN at 1e200 and 1e308, GeoJSON part limits and value budget, encoder validation, empty positions, negative radii, geohash wrapping, UTF-8 and the empty point at a coordinate limit of 0) at -O1, -O2, GC64K and AArch64 -O2 under `qemu-aarch64`. The oracle and property suite checks 3,000 near-degenerate predicate cases against exact integer determinants; hulls (strict convexity, containment, degenerate sets); Delaunay on random, grid, 12 exactly cocircular, collinear and duplicate points (half-edge symmetry, local and brute-force empty circumcircles, Euler's V - E + F = 1, hull equal to the convex hull); ear clipping (area conservation, orientation, holes); point-in-polygon on vertices, edges and holes; measures and segment cases; R-tree window and 1- to 12-NN queries against brute force (5,000 of each on uniform, clustered, overlapping and identical-point boxes, every result identical); geodesics within 1 mm of textbook and GeographicLib values (identical, equatorial, meridional, pole to pole, antipodal and nearly antipodal lines, JFK to CDG, the Flinders Peak line) and Vincenty against Karney on 300 random pairs; Geohash vectors, round trips and neighbor invariants; and WKB (both byte orders), WKT and GeoJSON round trips of all seven types in every layout with empties and holes. A SHA-256 digest of the results is pinned and identical in every mode and on AArch64. The hostile suite runs crafted attacks (counts of 2^32 - 1, nesting 100,000 deep, NaN and infinities, truncation, bad byte orders, malformed tokens and strings) plus algorithm stress with huge, subnormal and duplicate coordinates, and 240,000 deterministic WKB, WKT and GeoJSON mutants, each accepted mutant re-encoded in every format and compared: 0 raises, the same 11,519 accepted mutants in every mode, at most 0.07 ms per input on x86-64 (1.7 ms under `qemu-aarch64`) and at most 37 MB peak RSS.
 - **Performance** (`build/alien-run bench/geo/run.aln [rounds [core]]` from the repository root): every arm (`bench/geo/geo_bench.{aln,c,rs,go,js,py}`) implements the same algorithms over the same LCG data (the same bucket sort, STR packing, best-first k-NN, sweep-hull Delaunay with exact predicates, monotone chain, crossing-number test and validating WKB codec; CPython uses its built-in sort) and must reproduce the Alien arm's exact checksum before it is timed. Medians of 7 interleaved rounds in milliseconds, one process per arm and workload pinned to one idle core of a 192-vCPU AMD EPYC Genoa host (load average 26 to 35), Alien -O2, C `-O3`, Rust `-O`, Go 1.27, Node 24, CPython 3.12:
 
-| workload | Alien | C -O3 | Rust -O | Go | Node | CPython |
-|---|---|---|---|---|---|---|
-| R-tree: STR bulk load of 200,000 boxes | 52.0 | 14.1 | 17.5 | 22.1 | 89.6 | 615 |
-| R-tree: 5,000 window queries | 9.3 | 5.4 | 6.5 | 7.2 | 28.1 | 192 |
-| R-tree: 2,000 exact 10-NN queries | 18.3 | 7.5 | 11.1 | 10.2 | 34.0 | 161 |
-| Delaunay triangulation of 50,000 points | 82.2 | 18.5 | 18.5 | 23.0 | 75.2 | - |
-| Convex hull of 200,000 points | 35.8 | 17.9 | 20.5 | 21.4 | 68.0 | 555 |
-| Point in polygon: 100,000 queries, 1,000 edges | 263 | 115 | 122 | 226 | 262 | 12,851 |
-| WKB decode + encode of 50,000 polygons | 29.3 | 11.9 | 11.2 | 20.6 | 107 | 239 |
+- **R-tree: STR bulk load of 200,000 boxes:**
+  - **Alien:** 52.0
+  - **C -O3:** 14.1
+  - **Rust -O:** 17.5
+  - **Go:** 22.1
+  - **Node:** 89.6
+  - **CPython:** 615
+- **R-tree: 5,000 window queries:**
+  - **Alien:** 9.3
+  - **C -O3:** 5.4
+  - **Rust -O:** 6.5
+  - **Go:** 7.2
+  - **Node:** 28.1
+  - **CPython:** 192
+- **R-tree: 2,000 exact 10-NN queries:**
+  - **Alien:** 18.3
+  - **C -O3:** 7.5
+  - **Rust -O:** 11.1
+  - **Go:** 10.2
+  - **Node:** 34.0
+  - **CPython:** 161
+- **Delaunay triangulation of 50,000 points:**
+  - **Alien:** 82.2
+  - **C -O3:** 18.5
+  - **Rust -O:** 18.5
+  - **Go:** 23.0
+  - **Node:** 75.2
+  - **CPython:** -
+- **Convex hull of 200,000 points:**
+  - **Alien:** 35.8
+  - **C -O3:** 17.9
+  - **Rust -O:** 20.5
+  - **Go:** 21.4
+  - **Node:** 68.0
+  - **CPython:** 555
+- **Point in polygon: 100,000 queries, 1,000 edges:**
+  - **Alien:** 263
+  - **C -O3:** 115
+  - **Rust -O:** 122
+  - **Go:** 226
+  - **Node:** 262
+  - **CPython:** 12,851
+- **WKB decode + encode of 50,000 polygons:**
+  - **Alien:** 29.3
+  - **C -O3:** 11.9
+  - **Rust -O:** 11.2
+  - **Go:** 20.6
+  - **Node:** 107
+  - **CPython:** 239
 
 Alien is ahead of Node and CPython on every workload except Delaunay, where Node is 9% faster (Alien's incircle filter also checks that no product can overflow or underflow), and ties Node on point in polygon; it is 1.2 to 4.5x behind C, Rust and Go. Profiles put the gap in code generation rather than in the algorithms: f64 values spilled to the stack around every comparison in branchy loops, a bounds check per `f64-vec-ref` and a writability check per `f64-vec-set`, and f64 constants loaded through a boxed global. Restructuring the library around these costs (no f64-valued branch joins, two-comparison fast paths, two-lane heap entries, `f64-vec-make` for scratch) cut point in polygon from 2.7 s to 0.26 s, k-NN from 30 to 18 ms and the R-tree build from 73 to 52 ms.
 
@@ -2030,18 +2099,16 @@ Pure zero-dependency 2D anti-aliased vector rasterizer, SVG renderer, and TrueTy
   - Provides `ttf-glyph-id`, `ttf-glyph-metrics`, `ttf-kern-advance`, `ttf-glyph-path`, `ttf-measure-text`, `ttf-text-path`, `ttf-draw-text`, and `ttf-draw-text-buf`.
 - **Verification and Benchmark**: `./tests/run_pkg_test.aln raster` runs zero-caps strict compiles of all 8 modules, `tests/raster_test.aln` across `-O1`, `-O2`, GC64K, and AArch64 `-O2` under `qemu-aarch64` (verifying exact analytical area coverage within < 0.5% of pi*r^2 at r=80 and bit-exact SHA-256 parity across all targets), real-world rendering of `docs/assets/bench-steady-state.svg` with `DejaVuSans.ttf` round-tripped through `png`, and `tests/raster_hostile_test.aln` (crafted hostile SVG/TTF cases, review regressions, plus 50,000 mutated SVG and `.ttf` inputs at `-O2` and `-O2 GC64K` with 0 raises and 0 hangs). [`bench/raster/run.aln`](../bench/raster/run.aln) benchmarks the 1024x1024 500-cubic-Bezier scene (bit-exact SHA-256 parity across Alien `-O2`, C `-O3`, Go, and Node.js) and SVG-to-PNG rendering.
 
-### `x509` ([`x509.aln`](x509.aln)), `pem` ([`pem.aln`](pem.aln)), `ssh_key` ([`ssh_key.aln`](ssh_key.aln))
+### `x509` ([`x509.aln`](x509.aln)), `pem` ([`pem.aln`](pem.aln))
 
-Pure, zero-dependency RFC 5280/6125 X.509 v3 PKI suite, RFC 7468 multi-block PEM codec, PKCS#8/PKCS#10 CSR handler, and OpenSSH key/`SSHSIG` suite (`--caps none --strict-types`, with modular helpers [`x509_crypto.aln`](x509_crypto.aln), [`x509_ext.aln`](x509_ext.aln), and [`x509_verify.aln`](x509_verify.aln)). All parsers enforce `PemLimits`, `X509Limits`, and `SshLimits` before allocation and return `(r/Ok ...)` or `(r/Err ...)` with zero raises on untrusted or hostile inputs.
+Pure, zero-dependency RFC 5280/6125 X.509 v3 PKI suite, RFC 7468 multi-block PEM codec, and PKCS#8/PKCS#10 CSR handler (`--caps none --strict-types`, with modular helpers [`x509_crypto.aln`](x509_crypto.aln), [`x509_ext.aln`](x509_ext.aln), and [`x509_verify.aln`](x509_verify.aln)). All parsers enforce `PemLimits` and `X509Limits` before allocation and return `(r/Ok ...)` or `(r/Err ...)` with zero raises on untrusted or hostile inputs.
 
 - **PEM Codec (`pem`)**: `pem-decode-all`, `pem-decode-one`, `pem-decode-strict`, `pem-decode-strict-all`, `pem-encode`, `pem-encode-opts`, and `pem-encode-all` decode multi-block PEM bundles (including system CA bundles with inter-block comments, CRLF/LF/CR endings, 64/70-column wrapping, and optional RFC 1421 legacy headers), validate RFC 7468 labels and canonical Base64 padding, and enforce `PemLimits` (`max-input-bytes`, `max-blocks`, `max-block-bytes`, `allow-prose`, `strict-line-len`).
 - **PKI Cryptography (`x509_crypto`)**: FIPS 180-4 `sha384` / `sha384-hex`; Bleichenbacher-safe RSA PKCS#1 v1.5 verification (`rsa-verify-pkcs1v15`: exact expected DER `DigestInfo` with mandatory `NULL`, `PS >= 8`, compared via `crypto/ct-eq`); RFC 8017 / RFC 4055 RSA-PSS verification (`rsa-verify-pss`, `rsa-verify-pss-min` with MGF1); RSA public exponents capped to odd `3 <= e < 2^32` (`rsa-public-exponent-ok?`) and moduli to 16,384 bits, both at parse time and in every verify; ECDSA P-256 re-exported from `crypto_p256` with unchanged signatures (`p256-public-key`, the branch-free `1 <= d < n` check `p256-scalar-ok?`, deterministic RFC 6979 `p256-sign` / `p256-sign-digest`, `p256-verify` / `p256-verify-digest`, compressed and uncompressed SEC1 points); BigInt Jacobian ECDSA P-384 and P-521 verification; and Ed25519 via `crypto`.
 - **X.509 v1/v2/v3 Parser, PKCS#8, CSR & Builder (`x509`, `x509_ext`)**: `x509-parse-der`, `x509-parse-pem`, `x509-parse-pem-bundle`, and `x509-parse-spki-der` parse arbitrary-precision BigInt serials, Issuer/Subject RDNs (`CN`, `O`, `OU`, `C`, `ST`, `L`, `serialNumber`, `organizationIdentifier`, `emailAddress`, `DC`, UTF-8/BMPString/UniversalString), `UTCTime` (RFC 5280 1950-2049) and `GeneralizedTime` to exact Unix epoch seconds, SPKI (`Ed25519`, `ECDSA P-256/P-384/P-521`, `RSA`), and all standard v3 extensions (`BasicConstraints`, `KeyUsage`, `ExtendedKeyUsage`, `SubjectAlternativeName` DNS/IPv4/IPv6/email/URI, `SubjectKeyIdentifier`, `AuthorityKeyIdentifier`, `NameConstraints`), rejecting duplicate extensions and unknown `critical = TRUE` extensions fail-closed. `pkcs8-parse-der` / `pkcs8-parse-pem` parse unencrypted PKCS#8, SEC1, and PKCS#1 private keys (rejecting encrypted keys cleanly); `csr-parse-der` / `csr-parse-pem` / `csr-verify` parse and verify PKCS#10 CSRs; and `x509-build-cert` / `x509-build-self-signed` / `x509-cert-to-pem` build canonical DER/PEM v3 Ed25519 and P-256 certificates compatible with OpenSSL.
 - **RFC 5280 / RFC 6125 Chain Verifier (`x509_verify`, re-exported by `x509`)**: `x509-verify-chain`, `x509-verify-cert-by`, `x509-verify-self-signed`, and `x509-verify-host` perform bounded-work DFS path building with SHA-256 cycle detection, a per-call signature-work budget (RSA cost scales with modulus size and exponent length, so hostile 16,384-bit candidates stop after a few checks), max chain depth caps, signature verification at every link, validity window checks at `now-unix`, `BasicConstraints.cA` and `pathLenConstraint` enforcement, `KeyUsage.keyCertSign`, `EKU`, RFC 6125 hostname/wildcard/IPv4/IPv6 matching (rejecting multi-label, partial, TLD, and embedded-NUL wildcards), and `NameConstraints` permitted/excluded subtree enforcement (email domains split at the last `@`, single-label CNs covered whenever the CN hostname fallback could use them, repeated fields rejected, and any unsupported subtree type such as `directoryName` failing closed). SHA-1 is refused for both PKCS#1 v1.5 and RSA-PSS (hash or MGF1) unless `verifyopts-with-allow-sha1-leaf` is set.
-- **OpenSSH Keys & `SSHSIG` (`ssh_key`)**: `ssh-parse-public-key`, `ssh-format-public-key`, and `ssh-fingerprint-sha256` (`SHA256:...` bit-exact with `ssh-keygen -lf`) for `ssh-ed25519`, `ecdsa-sha2-nistp256/384/521`, and `ssh-rsa`; `ssh-parse-private-key` / `ssh-encode-private-key` for unencrypted `OPENSSH PRIVATE KEY` (`openssh-key-v1`) Ed25519 and P-256 keys; and `sshsig-parse` / `sshsig-sign` / `sshsig-verify` (`-----BEGIN SSH SIGNATURE-----`, `git` commit signing format) bidirectionally verified against `ssh-keygen -Y sign` and `ssh-keygen -Y verify`.
 - **ML-DSA Certificates (`x509_pqc`, [`x509_pqc.aln`](x509_pqc.aln))**: IETF LAMPS profile for ML-DSA-44/65/87 (FIPS 204, OIDs `2.16.840.1.101.3.4.3.17/18/19`). `mldsa-alg-id-der` / `mldsa-parse-alg-id` require parameters to be ABSENT (a trailing `NULL` or any extra byte is rejected, in the TBS and outer `signatureAlgorithm` too); `mldsa-spki-encode` / `mldsa-spki-decode` enforce exact 1312/1952/2592-byte keys; `mldsa-pkcs8-encode` / `mldsa-pkcs8-decode` cover the `seed` (`[0]`), `expanded` and `both` private key CHOICE forms byte-for-byte with OpenSSL 3.5 (`both` must match the seed-derived key; a version-1 `[1] publicKey` must match the private key, checked against the expanded key's rho and `tr` when no seed is present, and at most one `[0] attributes` is accepted). `x509` parses ML-DSA SPKI (`PkMldsa`) and PKCS#8 (`PrivMldsa`) keys, `x509-build-cert` signs with them deterministically, `x509-sign-mldsa-cert` issues hedged-signed certificates with a caller-supplied 32-byte draw, and `x509-verify-chain` verifies ML-DSA links (empty context) and rejects ML-DSA KeyUsage with encipherment or key agreement bits. Expanded-only keys parse but cannot sign (the seed is required).
-- **SSH Post-Quantum KEX (`ssh_pq`, [`ssh_pq.aln`](ssh_pq.aln))**: `mlkem768x25519-sha256` (OpenSSH 9.9+): `ssh-pq-client-init` / `ssh-pq-init-msg` (SSH_MSG_KEX_HYBRID_INIT, 1216-byte `C_INIT`), `ssh-pq-server-reply` (SSH_MSG_KEX_HYBRID_REPLY with `K_S`, 1120-byte `S_REPLY` and the host key signature over `H`), `ssh-pq-client-finish` (optional pinned host key, signature check), `K = SHA-256(K_PQ || K_CL)` hashed and derived as an SSH `string`, `ssh-pq-exchange-hash`, and RFC 4253 Section 7.2 `ssh-pq-derive-keys` (keys `A`..`F`). Host keys sign with Ed25519 or ECDSA P-256 and verify `ssh-ed25519`, `ecdsa-sha2-nistp256/384/521` and `rsa-sha2-256/512`. Wrong lengths, trailing bytes, invalid ML-KEM keys and all-zero X25519 shared secrets fail closed. [`tests/crypto/pqc_x509_ssh_test.aln`](../tests/crypto/pqc_x509_ssh_test.aln) checks both modules plus live OpenSSL 3.5 and `ssh-keygen` interop.
-- **Verification & Benchmark**: `PATH="$PWD/build:$PATH" ./tests/run_pkg_test.aln x509` runs zero-caps strict compiles of all 8 modules, `tests/x509_test.aln`, `tests/x509_hostile_test.aln` (27 crafted Bleichenbacher/PKI/ASN.1/SSH attacks plus 65,000 mutated inputs at `-O2` and `-O2 GC64K` with 0 raises), `tests/x509_regress_test.aln` (one check per adversarial-review finding: huge-exponent SPKI/SSH/verify rejection in under 5 ms, the chain work budget against 40 RSA-16384 candidates, `directoryName` constraints, SHA-1 RSA-PSS, constant-time P-256 edge scalars and timing ratio, last-`@` emails, single-label CNs, truncated P-384/P-521 digests, negative DER serials, and repeated `NameConstraints` fields), and `tests/x509_oracle_test.aln` (100% field and self-signature parity across all real Root CAs in the host system CA bundle, fresh OpenSSL Ed25519/P-256/RSA-2048/RSA-PSS 3-level chains and negative chains, Alien-built chains verified by OpenSSL, and live `ssh-keygen` fingerprint and `SSHSIG` interop) across `-O1`, `-O2`, GC64K, and AArch64 `-O2` under `qemu-aarch64`. See [`bench/x509/README.md`](../bench/x509/README.md) and `./bench/x509/run.aln` for the pinned cross-language benchmark against Go, Node.js, and C OpenSSL.
+- **Verification & Benchmark**: `PATH="$PWD/build:$PATH" ./tests/run_pkg_test.aln x509` runs zero-caps strict compiles of all 6 modules, `tests/x509_test.aln`, `tests/x509_hostile_test.aln` (crafted Bleichenbacher/PKI/ASN.1 attacks plus 65,000 mutated inputs at `-O2` and `-O2 GC64K` with 0 raises), `tests/x509_regress_test.aln`, and `tests/x509_oracle_test.aln` (100% field and self-signature parity across all real Root CAs in the host system CA bundle, fresh OpenSSL Ed25519/P-256/RSA-2048/RSA-PSS 3-level chains and negative chains, and Alien-built chains verified by OpenSSL) across `-O1`, `-O2`, GC64K, and AArch64 `-O2` under `qemu-aarch64`. See [`bench/x509/README.md`](../bench/x509/README.md) and `./bench/x509/run.aln` for the pinned cross-language benchmark against Go, Node.js, and C OpenSSL.
 
 ### `gif` ([`gif.aln`](gif.aln)), `webp_lossless` ([`webp_lossless.aln`](webp_lossless.aln)), and `bmp` ([`bmp.aln`](bmp.aln))
 Pure, zero-dependency native image codec suite for GIF87a/89a, Lossless WebP (RFC 9649 VP8L), Windows/OS2 BMP, and Netpbm (`P1` through `P6`). All 13 modules (`image_codec`, `image_pnm`, `bmp_rle`, `bmp`, `gif_lzw`, `gif_quant`, `gif_encode`, `gif`, `webp_huffman`, `webp_pixels`, `webp_transform`, `webp_encode`, `webp_lossless`) compile with `--caps none --strict-types` and enforce pre-allocation `CodecLimits` (`<= 33,554,432` byte per-buffer vector / `<= 67,108,864` byte per-buffer string caps, plus `CodecLimits`-derived streaming fold budgets) so no untrusted or corrupt input can raise.
@@ -2059,14 +2126,42 @@ Zero-dependency pure Sans-IO Raft consensus state machine (Ongaro & Ousterhout 2
 - **Verification**: `./tests/run_pkg_test.aln raft` runs zero-caps strict compiles of all three modules, `tests/raft_test.aln` (unit tests, explicit 5-node Figure 8 safety proof, 1-RTT fast backtrack, Pre-Vote partition-heal zero disruption, 4-node split-vote recovery, InstallSnapshot catch-up, ReadIndex rejection under stale deposed leader, single-server add/remove/leader-self-removal, TimeoutNow transfer, oracle negative self-tests, 5-step scripted Ongaro 2015 cross-term membership safety regression, 8 x 4 MiB lagging-follower byte-batching and `ReadyCompactRejected` regression, `2^60 - 1` term/index ceiling and negative-entry encoder regressions, 10,000-read O(1) heartbeat-batched ReadIndex and cap regression, stale-rejection `next-index >= match + 1` regression, and 2,048 randomized 3-node and 5-node Jepsen chaos simulations with membership changes and leader transfers: 1,326,922 steps, 383,186 wire-encoded RPCs, 151,126 drops, 39,832 dups, 5,748 crashes, 2,058 restarts, 2,097 compactions, 12,814 commits, 1,139 committed membership changes, 2,211 leader transfers, 0 violations, 100% post-heal liveness, golden-digest pinned across `-O1`, `-O2`, GC64K, and AArch64 `-O2` under `qemu-aarch64`), `tests/raft_r64_regress_test.aln` (a node outside its own configuration never campaigns but still ages its election clock, so a lagging new member that once saw a leader cannot refuse Pre-Votes forever after that leader crashes; `raft-restart` refuses inconsistent persisted logs without raising and restarts a log the engine grew past `max-entries`; plus 1,212 seeded chaos runs whose disks are rebuilt only from the returned `PersistAction`s and restarted from them, with independent vote, leader, commit, snapshot and ReadIndex oracles, arbitrarily stale message replay, and post-heal liveness for the Pre-Vote profiles, including 12 seeds that deadlocked before the fix), `tests/raft_hostile_test.aln` (crafted limits/CRC/index/term/`2^60 - 1`/node-ID bombs, 10,000-read O(R) timing gate, exhaustive byte truncation sweeps, plus 80,000 CRC-repaired and raw wire/state mutants fed into both decoders and live `raft-step`/`raft-restart` with 0 raises, `< 50 ms` per input across all modes and 20,000 mutants on AArch64), and the `bench/raft/raft_c.c` baseline under ASan, LSan, and UBSan.
 - **Benchmark**: [`bench/raft/run.aln`](../bench/raft/run.aln) runs an in-memory 3-node Raft cluster committing 100,000 log entries (AppendEntries + CRC-32 wire encode/decode + quorum ack + commit + apply + deterministic commit-log SHA-256 verified identical across every arm before timing) over 7 CPU-pinned, rotated, interleaved rounds (best of 3 in-process kernels per round, 1 for Python):
 
-| Arm | Kernel Median | Best | Throughput | Peak RSS | vs C |
-|---|---:|---:|---:|---:|---:|
-| **Alien `-O2` (pure immutable `--caps none`)** | **335.7 ms** | **333.8 ms** | **297,864 entries/s** | **98 MiB** | **4.92x** |
-| C `-O3` (ASan+UBSan+LSan clean) | 68.2 ms | 67.7 ms | 1,466,789 entries/s | 10 MiB | 1.00x |
-| Go (stdlib, `GOMAXPROCS=1`) | 73.1 ms | 72.5 ms | 1,367,076 entries/s | 42 MiB | 1.07x |
-| Rust `-O` (ed 2021) | 99.9 ms | 98.9 ms | 1,001,139 entries/s | 24 MiB | 1.46x |
-| Node.js (V8, slicing-by-8) | 487.8 ms | 436.5 ms | 204,990 entries/s | 286 MiB | 7.15x |
-| Python 3 (`zlib.crc32` + `struct`) | 1,609.0 ms | 1,569.0 ms | 62,151 entries/s | 64 MiB | 23.60x |
+- **Alien `-O2` (pure immutable `--caps none`):**
+  - **Kernel Median:** **335.7 ms**
+  - **Best:** **333.8 ms**
+  - **Throughput:** **297,864 entries/s**
+  - **Peak RSS:** **98 MiB**
+  - **vs C:** **4.92x**
+- **C `-O3` (ASan+UBSan+LSan clean):**
+  - **Kernel Median:** 68.2 ms
+  - **Best:** 67.7 ms
+  - **Throughput:** 1,466,789 entries/s
+  - **Peak RSS:** 10 MiB
+  - **vs C:** 1.00x
+- **Go (stdlib, `GOMAXPROCS=1`):**
+  - **Kernel Median:** 73.1 ms
+  - **Best:** 72.5 ms
+  - **Throughput:** 1,367,076 entries/s
+  - **Peak RSS:** 42 MiB
+  - **vs C:** 1.07x
+- **Rust `-O` (ed 2021):**
+  - **Kernel Median:** 99.9 ms
+  - **Best:** 98.9 ms
+  - **Throughput:** 1,001,139 entries/s
+  - **Peak RSS:** 24 MiB
+  - **vs C:** 1.46x
+- **Node.js (V8, slicing-by-8):**
+  - **Kernel Median:** 487.8 ms
+  - **Best:** 436.5 ms
+  - **Throughput:** 204,990 entries/s
+  - **Peak RSS:** 286 MiB
+  - **vs C:** 7.15x
+- **Python 3 (`zlib.crc32` + `struct`):**
+  - **Kernel Median:** 1,609.0 ms
+  - **Best:** 1,569.0 ms
+  - **Throughput:** 62,151 entries/s
+  - **Peak RSS:** 64 MiB
+  - **vs C:** 23.60x
 
 Pure immutable Alien beats mutable Node.js/V8 by 1.45x (with 2.9x lower RSS) and Python 3 by 4.79x, while mutable C, Go, and Rust avoid per-step persistent `pvec`/HAMT/struct allocations and reuse a single static wire buffer.
 
@@ -2124,11 +2219,27 @@ Pure (`--caps none --strict-types`) 3D triangle-mesh I/O, a binned SAH bounding 
 - **Verification**: `./tests/run_pkg_test.aln raytrace` runs zero-caps strict compiles of all 10 modules, `tests/raytrace_test.aln` (decimal tokens; OBJ/STL/PLY round trips; exact unit cube volume and area, icosphere volume converging to 4/3 pi, torus volume; a 12,000-ray BVH vs brute-force exact parity sweep (random, axis-aligned with zero direction components, in-plane, grazing, vertex- and edge-aimed, origin-on-triangle and t-window rays over a mesh with degenerate and duplicated triangles) under three build configurations; RNG vectors shared with the baselines; serial == `pmap-vec` renders at 1, 7 and 36 bands; PNG decode round trip; golden Cornell box PNG SHA-256) at -O1, -O2, GC64K and AArch64 -O2 under `qemu-aarch64`, and `tests/raytrace_hostile_test.aln` (STL and PLY counts of 2^32 - 1 and 2^31, 100,000-corner faces, index and `material_index` overflow, 1e300, 1e308, subnormal, NaN and Inf coordinates, 400-byte numbers, truncation sweeps, extreme BVH and renderer geometry, and mutated OBJ, binary/ASCII STL and ASCII/binary PLY seeds fed to every parser, with each accepted mesh exercised through geometry, BVH, rays and all writers) in every mode and on AArch64, plus 60,000 mutants at -O2 and at -O2 GC64K: 0 raises, the same 43,526 accepted mutants, at most 2.7 ms per input (250 ms bound) and at most 70 MB peak RSS. `tests/raytrace_regress_test.aln` holds one check per adversarial-review finding (duplicate PLY elements, a 4,194,305-vertex PLY, a 32,768-corner ASCII PLY face in under 1 s, degenerate cameras, the ASCII STL `solid`/`endsolid` grammar, exact writer output limits, OBJ trailing comments, material id 2^31 - 1, SAH trees of scenes scaled by 2^-900, 2^700 and 2^1023, renders scaled by 2^-300 and 2^333, transforms of unvalidated meshes and PLY format detection); every check fails on the reviewed library and passes now, in every mode and on AArch64 (the large PLY check at -O2).
 - **Performance** ([`bench/raytrace/run.aln`](../bench/raytrace/run.aln)): every arm (`bench/raytrace/raytrace_{alien.aln,c.c,rust.rs,go.go,js.js,py.py}`) reads the same binary STL files written by the Alien arm and implements the same SAH builder, skip-link traversal and path tracer with the same floating-point evaluation order, so before timing the harness requires identical tree statistics (54,331 nodes, 27,166 leaves, depth 17, identical SAH cost bits) and a bit-identical 640x480 RGBA image (SHA-256) from all 12 build and render arms; the C arm is also run under ASan+UBSan+LSan (clean; `[SKIP]` when no compiler links it, `ALIEN_SANITIZER_CC` picks one). Medians of 5 interleaved rounds pinned to one core or eight cores of a 166-vCPU AMD EPYC Genoa host (load average 17 to 36), Python run once; Alien -O2, GCC 11.5 `-O3 -march=native -ffp-contract=off`, Rust 1.99 `-C opt-level=3`, Go 1.27, Node 24, CPython 3.9:
 
-| Workload | Alien | C -O3 | Rust | Go | Node | CPython |
-|---|---:|---:|---:|---:|---:|---:|
-| SAH BVH build, 50,000-triangle torus (ms) | 152.7 | 56.0 | 49.9 | 63.0 | 102.5 | 4,304 |
-| Path trace 640x480, 2 spp, depth 6, 52,584 triangles, 1 core (ms) | 1,608.7 | 1,134.7 | 965.4 | 1,152.9 | 2,295.5 | 86,877 |
-| Same, 8 cores (`pmap-vec`, pthreads, threads, goroutines, worker_threads, multiprocessing) (ms) | 304.5 | 188.2 | 150.6 | 192.0 | 650.7 | 17,930 |
+- **SAH BVH build, 50,000-triangle torus (ms):**
+  - **Alien:** 152.7
+  - **C -O3:** 56.0
+  - **Rust:** 49.9
+  - **Go:** 63.0
+  - **Node:** 102.5
+  - **CPython:** 4,304
+- **Path trace 640x480, 2 spp, depth 6, 52,584 triangles, 1 core (ms):**
+  - **Alien:** 1,608.7
+  - **C -O3:** 1,134.7
+  - **Rust:** 965.4
+  - **Go:** 1,152.9
+  - **Node:** 2,295.5
+  - **CPython:** 86,877
+- **Same, 8 cores (`pmap-vec`, pthreads, threads, goroutines, worker_threads, multiprocessing) (ms):**
+  - **Alien:** 304.5
+  - **C -O3:** 188.2
+  - **Rust:** 150.6
+  - **Go:** 192.0
+  - **Node:** 650.7
+  - **CPython:** 17,930
 
 Alien renders 1.43x faster than Node on one core and 2.14x faster on eight (and 54x faster than CPython), and is 1.40x to 1.67x behind C, Go and Rust on one core (1.59x to 2.02x on eight, where Alien scales 5.3x against 6.0x to 6.4x); the BVH build is 1.5x behind Node and 2.4x to 3.1x behind C, Go and Rust. Profiles put the gap in code generation rather than the algorithms: the builder's min/max box updates compile to conditional branches and checked stores (no branch-free `f64` min/max, and an `f64`-valued `if` outside tail position boxes its result), `f64->int` boxes, and every `f64-vec-set` on a unique vector repeats its writability check. The library is shaped around those costs (tail-position selections, scratch-lane state, no per-ray allocation), which cut per-sample allocation from about 2.6 KB to 150 bytes (allocation was what limited `pmap-vec` scaling).
 
@@ -2151,12 +2262,38 @@ Pure zero-dependency Computer Vision and Image Processing engine layered cleanly
   - **Corners & Template Matching**: fused single-fork 2D-tiled Harris corner detector (`vision-harris-corners`, `vision-harris-corners-par`, `vision-harris-response`) and FAST-9 corner detector (`vision-fast9-corners` with 16-pixel Bresenham ring, `>= 2` cardinal pre-filter, and 3x3 NMS), both streaming candidates through a bounded top-K binary min-heap (`max-corners <= 100,000`), plus integral-image ZNCC template matching (`vision-match-template`, 300M MAC work budget).
 - **Verification & Benchmark**: `./tests/run_pkg_test.aln vision` runs zero-caps strict compiles of all 5 modules, `tests/vision_test.aln` and adversarial-review regressions `tests/vision_regress_test.aln` across `-O1`, `-O2`, GC64K, and AArch64 `-O2` (`qemu-aarch64`) with pinned SHA-256 parity and bit-exact sequential == `pmap-vec` checks, live NumPy/SciPy differential oracle `tests/vision_oracle_test.aln` (`[SKIP]` gracefully when absent), and `tests/vision_hostile_test.aln` (crafted hostile/degenerate inputs plus 50,000 mutated trials at `-O2` and `-O2 GC64K` with 0 raises). [`bench/vision/run.aln`](../bench/vision/run.aln) benchmarks 2048x2048 Gaussian blur, Canny edge detection, Lanczos-3 resize (`2048 -> 1024`), and Connected Components + Harris corners across Alien `-O2` (1c and 8c `pmap-vec`), C `-O3 -march=native` (ASan+UBSan+LSan clean), Go, Node V8, and Python/NumPy with exact 32-bit FNV-1a checksum parity across all 5 languages (medians of 5 pinned interleaved rounds on a shared 192-vCPU host at load 185 to 235):
 
-| Workload (2048x2048) | Alien -O2 (1c) | Alien -O2 (8c) | C -O3 -march=native | Go | Node V8 | Python/NumPy | Exact Hash |
-|---|---:|---:|---:|---:|---:|---:|---|
-| Gaussian Blur (sigma=3.0) | 171.5 ms | 177.1 ms | 146.3 ms | 136.3 ms | 312.7 ms | 1933.6 ms | `6cd9988b` |
-| Canny Edge Detection | 205.7 ms | 159.6 ms | 186.5 ms | 189.3 ms | 306.0 ms | 1887.8 ms | `7daeafe5` |
-| Lanczos-3 Resize (2048->1024) | 43.9 ms | 75.9 ms | 21.3 ms | 34.7 ms | 69.3 ms | 681.7 ms | `f34ddc26` |
-| CC (8-conn) + Harris Corners | 500.5 ms | 499.8 ms | 376.1 ms | 286.2 ms | 848.5 ms | 4508.4 ms | `0a7e3b0b` |
+- **Gaussian Blur (sigma=3.0):**
+  - **Alien -O2 (1c):** 171.5 ms
+  - **Alien -O2 (8c):** 177.1 ms
+  - **C -O3 -march=native:** 146.3 ms
+  - **Go:** 136.3 ms
+  - **Node V8:** 312.7 ms
+  - **Python/NumPy:** 1933.6 ms
+  - **Exact Hash:** `6cd9988b`
+- **Canny Edge Detection:**
+  - **Alien -O2 (1c):** 205.7 ms
+  - **Alien -O2 (8c):** 159.6 ms
+  - **C -O3 -march=native:** 186.5 ms
+  - **Go:** 189.3 ms
+  - **Node V8:** 306.0 ms
+  - **Python/NumPy:** 1887.8 ms
+  - **Exact Hash:** `7daeafe5`
+- **Lanczos-3 Resize (2048->1024):**
+  - **Alien -O2 (1c):** 43.9 ms
+  - **Alien -O2 (8c):** 75.9 ms
+  - **C -O3 -march=native:** 21.3 ms
+  - **Go:** 34.7 ms
+  - **Node V8:** 69.3 ms
+  - **Python/NumPy:** 681.7 ms
+  - **Exact Hash:** `f34ddc26`
+- **CC (8-conn) + Harris Corners:**
+  - **Alien -O2 (1c):** 500.5 ms
+  - **Alien -O2 (8c):** 499.8 ms
+  - **C -O3 -march=native:** 376.1 ms
+  - **Go:** 286.2 ms
+  - **Node V8:** 848.5 ms
+  - **Python/NumPy:** 4508.4 ms
+  - **Exact Hash:** `0a7e3b0b`
 
 ### `decimal` ([`decimal.aln`](decimal.aln))
 Arbitrary-precision decimal floating point with the semantics of Python's `decimal` module (the General Decimal Arithmetic specification, as implemented by libmpdec). Every module compiles with `--caps none --strict-types` and no input makes a public function raise: every condition that Python's default traps raise (InvalidOperation, DivisionByZero, Overflow) and every non-finite result is `(Err "decimal: <Condition>: ...")`. The facade is `decimal`; underneath are `decimal_core` (values, contexts, rounding, parsing, formatting and arithmetic) and `decimal_math` (square root, exponential, logarithms and powers).
@@ -2196,12 +2333,30 @@ A symbolic computer algebra system over exact rationals: `cas_expr` (the canonic
 - **Verification**: `./tests/run_pkg_test.aln cas` runs the zero-caps compile checks of all eleven modules, `tests/cas_test.aln` (Python-computed decimal answers in all rounding modes, 300 decimal property checks, rational identities, an f64 round trip of 2,000 values, Hilbert `H_10` and `H_12` solves, `det(H_4) = 1/6048000`, `limit_denominator` cases, parser and printer cases, derivatives of 130 random composite expressions against central finite differences at three points with print/parse round trips, Taylor series, 200 random polynomial division and GCD identities, and a golden digest that pins every result), and `tests/cas_hostile_test.aln` (crafted inputs such as `1e999999999999`, `0/0`, `10^1000000`, 10,000 nested parentheses, `(x+1)^1000000`, power towers, 20,000-digit literals and contexts at the exponent limits, then 66,000 mutated literals and expressions through every operation under `xa-try`: 0 raises, no input slower than 3 s, peak RSS bounded) at -O1, -O2, GC64K and AArch64 -O2 under `qemu-aarch64` (20,000 mutants there), plus `tests/cas_regress_test.aln` (one group per finding of the adversarial review: constant and large polynomial powers, Sturm counts at multiple roots, highly composite rational-root candidates, 50,000-term sums, deep nesting, quadratic parsing, logarithms and powers near one, powers of one, dense GCDs, expansion digits, matrix coefficient growth, signed f64 underflow, create_decimal strictness and leading-zero exponents, each under a 5 s bound) and `tests/cas_oracle_test.aln`, which checks 2,300 random decimal operations (all eight rounding modes, precisions 6, 28, 50 and 100 or uniform from 1 to 120, every operation, including powers of one in narrow exponent ranges, ln and exp near the series centres, and create_decimal and Decimal on malformed literals) and 1,725 rational operations (including `limit_denominator`, f64 conversions near both ends of the range, leading-zero exponents and exact solves) bit for bit against Python `decimal` and `fractions` (`ALIEN_PYTHON_BIN`, else `python3`; `[SKIP]` without one).
 - **Benchmark**: `bench/cas/run.aln` builds the Alien arm (`bench/cas/bench_cas.aln`) and ports to Python (`decimal`, `fractions`, `sympy`), Go (`math/big`), Node (`BigInt`) and C (`unsigned __int128`, for the accounting workload only), checks every arm's result lines against the SHA-256 of the Alien arm's, then runs rotated, interleaved rounds pinned with `taskset` to one core, recording `uptime` before and after. Each cell is the median over 7 rounds of every process's best of 3 in-process runs, on a shared 192-vCPU AMD EPYC host at load 140 to 195:
 
-| Workload | Alien -O2 | Python | Go `math/big` | Node `BigInt` | C `__int128` |
-|---|---|---|---|---|---|
-| 500,003 accounting operations at 28 digits, ROUND_HALF_EVEN (multiply, quantize to cents, add, divide) | 109.3 ms | 163.6 ms (`decimal`) | 293.4 ms | 170.0 ms | 20.1 ms |
-| 10,002 square roots, exponentials and logarithms at 50 digits | 178.7 ms | 220.9 ms (`decimal`) | - | - | - |
-| Exact Hilbert `H_12` solve (20 times) + 10,000 `limit_denominator` | 23.1 ms | 94.7 ms (`fractions`) | 73.3 ms | 78.8 ms | - |
-| Sixth derivatives of 8 composite expressions, expanded and evaluated at 1/2 to 30 digits, + 8 polynomial GCDs | 12.1 ms | 1,586.4 ms (`sympy` 1.14, cache cleared per run) | - | - | - |
+- **500,003 accounting operations at 28 digits, ROUND_HALF_EVEN (multiply, quantize to cents, add, divide):**
+  - **Alien -O2:** 109.3 ms
+  - **Python:** 163.6 ms (`decimal`)
+  - **Go `math/big`:** 293.4 ms
+  - **Node `BigInt`:** 170.0 ms
+  - **C `__int128`:** 20.1 ms
+- **10,002 square roots, exponentials and logarithms at 50 digits:**
+  - **Alien -O2:** 178.7 ms
+  - **Python:** 220.9 ms (`decimal`)
+  - **Go `math/big`:** -
+  - **Node `BigInt`:** -
+  - **C `__int128`:** -
+- **Exact Hilbert `H_12` solve (20 times) + 10,000 `limit_denominator`:**
+  - **Alien -O2:** 23.1 ms
+  - **Python:** 94.7 ms (`fractions`)
+  - **Go `math/big`:** 73.3 ms
+  - **Node `BigInt`:** 78.8 ms
+  - **C `__int128`:** -
+- **Sixth derivatives of 8 composite expressions, expanded and evaluated at 1/2 to 30 digits, + 8 polynomial GCDs:**
+  - **Alien -O2:** 12.1 ms
+  - **Python:** 1,586.4 ms (`sympy` 1.14, cache cleared per run)
+  - **Go `math/big`:** -
+  - **Node `BigInt`:** -
+  - **C `__int128`:** -
 
 Alien is faster than Python, Go and Node on every workload they run: 1.49x, 2.68x and 1.55x on the accounting loop, 1.23x on the 50-digit functions, 3.2x to 4.1x on the rational workload, and 131x faster than `sympy` on the symbolic one. The C arm, which only implements the accounting loop with fixed 128-bit integers (no allocation, no general precision), is 5.4x faster than Alien there: Alien's 28-digit coefficients pass the 61-bit fixnum range and live in heap BigInts, and a profile puts about a quarter of that loop in calls to the exported struct accessors of `Dec` and `DecCtx`, which are not inlined across the call boundary.
 
@@ -2240,11 +2395,24 @@ Pure WHATWG HTML Living Standard parser, flat arena DOM, serializer and allowlis
 - **Sanitizer (`html5_sanitize`)**: `html-sanitize` parses the input as a `<body>` fragment and re-serializes an allowlisted tree. `script`, `style`, `iframe`, `frame(set)`, `object`, `embed`, `applet`, `noscript`, `noembed`, `noframes`, `template`, `svg`, `math`, `xmp`, `plaintext`, `title`, `textarea`, `select`, `head`, `base`, `link`, `meta` and `param` are dropped with their content; other elements outside the allowlist are unwrapped (their children are kept); every `on*` attribute and every attribute outside the allowlist is dropped. URL attributes (`href`, `src`, `cite`, `action`, `formaction`, `poster`, `xlink:href` and other legacy URL attributes) keep only relative URLs (protocol-relative `//host/path` included) and the `http`, `https` and `mailto` schemes, judged on the parser's entity-decoded value after skipping leading C0 controls and spaces and ignoring tab, LF and CR, so `java&#x09;script:`, `&#106;avascript:`, `vbscript:`, `data:` and similar obfuscations are removed; for the URL-list attributes `srcset`, `imagesrcset` and `ping` every token between whitespace and commas must pass. Output is fully quoted and escaped, re-emits the newline the parser drops after `<pre>`/`<listing>` (looking through dropped and unwrapped nodes) and writes CR as `&#13;`. Verification is on by default: the output is re-parsed and re-sanitized until it reproduces itself (at most four extra rounds, then Err), so `html-sanitize` is idempotent even where unwrapping an element leaves nesting a re-parse restructures (`<p><button><p>`); `sanitize-opts-with-verify o nil` returns a single pass. `sanitize-opts tags attrs schemes comments` customizes the lists (the dangerous containers, `svg`, `math` and `on*` stay forbidden); `sanitize-opts-with-limits` sets the parser limits; `html-sanitize-doc` sanitizes an already parsed document and `html-url-safe?` exposes the URL check. The default attribute list keeps `id`, so pages that read globals off `window` should drop it with `sanitize-opts` to avoid DOM clobbering.
 - **Benchmark**: [`bench/html5/run.aln`](../bench/html5/run.aln) parses a deterministic 2 MiB document (94,496 nodes), runs 200 `querySelectorAll` queries and sanitizes it, with SHA-256-identical output from every arm (median of 7 pinned, interleaved rounds on a loaded host; details in the [benchmark README](../bench/html5/README.md)):
 
-| Workload | Alien `-O2` | C `-O3` | Go | Node.js (V8) | Python 3 |
-|---|---:|---:|---:|---:|---:|
-| Parse | **97.6 ms** | 5.0 ms | 22.5 ms | 117.3 ms | 803.8 ms |
-| 200 queries | **309.2 ms** | 109.6 ms | 314.1 ms | 325.6 ms | 6,011.1 ms |
-| Sanitize + serialize (one pass) | **135.2 ms** | 10.8 ms | 30.4 ms | 342.1 ms | 1,026.4 ms |
+- **Parse:**
+  - **Alien `-O2`:** **97.6 ms**
+  - **C `-O3`:** 5.0 ms
+  - **Go:** 22.5 ms
+  - **Node.js (V8):** 117.3 ms
+  - **Python 3:** 803.8 ms
+- **200 queries:**
+  - **Alien `-O2`:** **309.2 ms**
+  - **C `-O3`:** 109.6 ms
+  - **Go:** 314.1 ms
+  - **Node.js (V8):** 325.6 ms
+  - **Python 3:** 6,011.1 ms
+- **Sanitize + serialize (one pass):**
+  - **Alien `-O2`:** **135.2 ms**
+  - **C `-O3`:** 10.8 ms
+  - **Go:** 30.4 ms
+  - **Node.js (V8):** 342.1 ms
+  - **Python 3:** 1,026.4 ms
 
 The C, Go, Node.js and Python ports implement only the benchmark profile of HTML5 (the markup the generator emits), while Alien runs the full algorithms; it beats Node.js and Python on all three workloads and matches Go on queries, while C and Go remain ahead on parse and sanitize (the parser spends about 4,000 instructions per token across the spec's dispatch steps).
 - **Conformance**: of the 1,912 tree-construction cases in the web-platform-tests `html/syntax/parsing` suite (the successor of html5lib-tests) that run with scripting disabled and a fragment context the API models, all pass except 88 that expect `ProcessingInstruction` nodes (the current standard parses `<?target data>` into them; the arena DOM keeps them as bogus comments), 4 that need DOM-level `<selectedcontent>` mirroring and 1 that checks DOCTYPE public/system identifiers, which the DOM does not store. 48,000 random documents serialize byte-identically to parse5 8.1.1, which predates the standard's template-contents form, after-head frameset-ok and processing-instruction rules (it also mishandles U+0000 in CDATA).
@@ -2264,14 +2432,48 @@ Pure zero-dependency Stratified Semi-Naive Bottom-Up Datalog Engine (Soufflé/Da
 - **Indexed Semi-Naive Fixpoint Engine (`datalog_arena`, `datalog_eval`, `datalog_agg`)**: single flat affine `!i32-vec` relational arena with power-of-2 free-list recycling, inline cache-line `[a+1, b]` binary and `[a+1]` unary open-addressing hash sets, incrementally maintained multi-column linked-bucket join indexes, greedy connected join-order planner with filter/negation pushdown, direct append-in-place delta slices (`Old`/`Delta`/`Full` without copying between iterations), specialized `FastBin2`/`FastBin3` equi-join kernels, zero-copy in-arena stratified `count`/`sum`/`min`/`max` aggregations with overflow checks (counting per body match witness; an empty non-grouped aggregate body emits no tuple rather than a zero-row count), pattern-matching queries (`dl-query`), type-tagged collision-free SHA-256 DB digests (`dl-db-digest`), and an unindexed textbook naive fixpoint oracle (`dl-eval-naive`).
 - **Verification & 6-Language Benchmark**: `./tests/run_pkg_test.aln datalog` runs zero-caps strict compiles of all 7 modules, `tests/datalog_test.aln` (146 checks covering 66 semi-naive == naive oracle programs, safety/stratification/arity/variable-cap rejections, unification & SLD resolution, and adversarial review regressions with exact SHA-256 parity across `-O1`, `-O2`, GC64K, and AArch64 `-O2`), and `tests/datalog_hostile_test.aln` (11 crafted DoS/explosion/cycle attacks + 60,000 mutated programs, queries, and terms with 0 raises and bounded RSS). [`bench/datalog/run.aln`](../bench/datalog/run.aln) benchmarks Transitive Closure (125,510 edges), 5-rule mutually recursive Andersen Points-To Analysis (135,815 facts), and Stratified Same-Generation + Negation (81,902 facts) across 6 languages with exact sorted-relation SHA-256 parity (5 pinned interleaved rounds, 3 reps/round):
 
-| Arm | TC (125,510 edges) | vs Alien | Andersen (135,815 facts) | vs Alien | SG + Negation (81,902 facts) | vs Alien |
-|---|---:|---:|---:|---:|---:|---:|
-| Alien -O2 | 19.18 ms | 1.00x | 132.62 ms | 1.00x | 17.94 ms | 1.00x |
-| C -O3 -march=native | 14.40 ms | 0.75x | 88.61 ms | 0.67x | 10.34 ms | 0.58x |
-| Rust -O | 14.53 ms | 0.76x | 94.91 ms | 0.72x | 10.31 ms | 0.57x |
-| Go | 18.06 ms | 0.94x | 125.59 ms | 0.95x | 12.72 ms | 0.71x |
-| Node V8 | 32.31 ms | 1.68x | 185.88 ms | 1.40x | 31.32 ms | 1.75x |
-| Python 3.12 | 51.75 ms | 2.70x | 714.87 ms | 5.39x | 38.94 ms | 2.17x |
+- **Alien -O2:**
+  - **TC (125,510 edges):** 19.18 ms
+  - **vs Alien:** 1.00x
+  - **Andersen (135,815 facts):** 132.62 ms
+  - **vs Alien:** 1.00x
+  - **SG + Negation (81,902 facts):** 17.94 ms
+  - **vs Alien:** 1.00x
+- **C -O3 -march=native:**
+  - **TC (125,510 edges):** 14.40 ms
+  - **vs Alien:** 0.75x
+  - **Andersen (135,815 facts):** 88.61 ms
+  - **vs Alien:** 0.67x
+  - **SG + Negation (81,902 facts):** 10.34 ms
+  - **vs Alien:** 0.58x
+- **Rust -O:**
+  - **TC (125,510 edges):** 14.53 ms
+  - **vs Alien:** 0.76x
+  - **Andersen (135,815 facts):** 94.91 ms
+  - **vs Alien:** 0.72x
+  - **SG + Negation (81,902 facts):** 10.31 ms
+  - **vs Alien:** 0.57x
+- **Go:**
+  - **TC (125,510 edges):** 18.06 ms
+  - **vs Alien:** 0.94x
+  - **Andersen (135,815 facts):** 125.59 ms
+  - **vs Alien:** 0.95x
+  - **SG + Negation (81,902 facts):** 12.72 ms
+  - **vs Alien:** 0.71x
+- **Node V8:**
+  - **TC (125,510 edges):** 32.31 ms
+  - **vs Alien:** 1.68x
+  - **Andersen (135,815 facts):** 185.88 ms
+  - **vs Alien:** 1.40x
+  - **SG + Negation (81,902 facts):** 31.32 ms
+  - **vs Alien:** 1.75x
+- **Python 3.12:**
+  - **TC (125,510 edges):** 51.75 ms
+  - **vs Alien:** 2.70x
+  - **Andersen (135,815 facts):** 714.87 ms
+  - **vs Alien:** 5.39x
+  - **SG + Negation (81,902 facts):** 38.94 ms
+  - **vs Alien:** 2.17x
 
 ### `unify` ([`unify.aln`](unify.aln))
 Pure zero-dependency First-Order Robinson Unification and Bounded Backtracking SLD Resolution engine (`--caps none --strict-types`, imports only `result`):
@@ -2281,17 +2483,44 @@ Pure zero-dependency First-Order Robinson Unification and Bounded Backtracking S
 
 ## Scripting Extensions (`SCRIPTING.md`)
 
-Six additional opt-in modules support executable Alien scripts (`#!/usr/bin/env alien-run`), test harnesses, benchmarks, and developer tooling without growing the embedded stdlib. See [`SCRIPTING.md`](SCRIPTING.md) for the full `build/alien-run` CLI reference, examples, and exact per-function capability tiers.
+Additional opt-in modules support executable Alien scripts (`#!/usr/bin/env alien-run`), test harnesses, benchmarks, and developer tooling without growing the embedded stdlib. See [`SCRIPTING.md`](SCRIPTING.md) for the full `build/alien-run` CLI reference, examples, and exact per-function capability tiers.
 
-| Module | File | Capabilities (max) | Role |
-|---|---|---|---|
-| `str` | [`str.aln`](str.aln) | `pure` (`--caps none`) | String predicates, search, trimming, splitting, formatting, strict int parsing, sorting/stats, and hex encoding/decoding |
-| `sjson` | [`sjson.aln`](sjson.aln) | `pure` (`--caps none`) | Strict RFC 8259 JSON with reserved-symbol sentinels for `null`/`true`/`false`, separate from decoded strings and containers, plus `encode`/`encode-pretty`/`decode` and typed `jget-*` accessors |
-| `cli` | [`cli.aln`](cli.aln) | `pure` (`--caps none`) | Result helpers (`ok`/`err`/`ok-p`/`unwrap-or`), declarative typed `parse-args`, and `format-usage` |
-| `sh` | [`sh.aln`](sh.aln) | `pure` + `!io !fs-ro !fs !exec !actors !try` | Pure path helpers, zero-fork `!fs-ro` queries (`cwd`, `abs-path`, `symlink-p`, `exists-p`, `file-p`, `dir-p`, `exec-p`, `file-size`, `rand-hex`), canonicalization with `realpath` (allows a missing final component) or `realpath-existing` (requires the full path to exist), `!fs !try` `write-atomic`, env/temp/tool discovery, and subprocess / parallel actor execution (`exec-*`, `run-parallel`) |
-| `bench` | [`bench.aln`](bench.aln) | `pure` + `!io !fs !exec` | Pure i64/f64 statistics, exact fixed-decimal formatting & ratio gates, `time-cmd-reps`, and interleaved A/B `run-ab-bench` |
-| `testkit` | [`testkit.aln`](testkit.aln) | `pure` + `!io !fs-ro !exec !try` | Zero-fork `check-assembled`, `backend-entry`/`compile-aln`, `[SKIP]` log scanning (`skip-scan`/`skip-tools`), `expect-*` assertions, and fail-closed exits and skips (`fail!`, `finish!`, `skip!`, `skip-suite!`, `fail-lines`, `has-skip-suite`, `has-output-line`) |
-| `san_probe` | [`san_probe.aln`](san_probe.aln) | `pure` + `!io !fs-ro !exec` (imports `sh`) | Cached sanitizer compiler probe: `probe-sanitizer-cc`, `probe-sanitizer-flags`, `san-cc-or-skip!`, `sanitizer-flags` |
+- **`str`:**
+  - **File:** [`str.aln`](str.aln)
+  - **Capabilities (max):** `pure` (`--caps none`)
+  - **Role:** String predicates, search, trimming, splitting, formatting, strict int parsing, sorting/stats, and hex encoding/decoding
+- **`sjson`:**
+  - **File:** [`sjson.aln`](sjson.aln)
+  - **Capabilities (max):** `pure` (`--caps none`)
+  - **Role:** Strict RFC 8259 JSON with reserved-symbol sentinels for `null`/`true`/`false`, separate from decoded strings and containers, plus `encode`/`encode-pretty`/`decode` and typed `jget-*` accessors
+- **`cli`:**
+  - **File:** [`cli.aln`](cli.aln)
+  - **Capabilities (max):** `pure` (`--caps none`)
+  - **Role:** Result helpers (`ok`/`err`/`ok-p`/`unwrap-or`), declarative typed `parse-args`, and `format-usage`
+- **`sh`:**
+  - **File:** [`sh.aln`](sh.aln)
+  - **Capabilities (max):** `pure` + `!io !fs-ro !fs !exec !actors !try`
+  - **Role:** Pure path helpers, zero-fork `!fs-ro` queries (`cwd`, `abs-path`, `symlink-p`, `exists-p`, `file-p`, `dir-p`, `exec-p`, `file-size`, `rand-hex`), canonicalization with `realpath` (allows a missing final component) or `realpath-existing` (requires the full path to exist), `!fs !try` `write-atomic`, env/temp/tool discovery, and subprocess / parallel actor execution (`exec-*`, `run-parallel`)
+- **`bench`:**
+  - **File:** [`bench.aln`](bench.aln)
+  - **Capabilities (max):** `pure` + `!io !fs !exec`
+  - **Role:** Pure i64/f64 statistics, exact fixed-decimal formatting & ratio gates, `time-cmd-reps`, and interleaved A/B `run-ab-bench`
+- **`testkit`:**
+  - **File:** [`testkit.aln`](testkit.aln)
+  - **Capabilities (max):** `pure` + `!io !fs-ro !exec !try`
+  - **Role:** Zero-fork `check-assembled`, `backend-entry`/`compile-aln`, `[SKIP]` log scanning (`skip-scan`/`skip-tools`), `expect-*` assertions, and fail-closed exits and skips (`fail!`, `finish!`, `skip!`, `skip-suite!`, `fail-lines`, `has-skip-suite`, `has-output-line`)
+- **`suite_runner`:**
+  - **File:** [`suite_runner.aln`](suite_runner.aln)
+  - **Capabilities (max):** `pure` + `!io !fs !fs-ro !exec !actors !try` (imports `sh` and `testkit`, so importers need `sh`'s capabilities and cannot use `--strict-types`)
+  - **Role:** Parallel, fail-closed runner for a directory of `*_test.aln` suites (`run-suite-dir`): shebang script suites run with `build/alien-run`, others run `main` with the caller's allowlisted flags (capability-free only under `--caps none`), each in its own temporary directory under a 300 s limit (an explicit skip when no trusted `timeout` exists); allowlisted compiler flags (`suite-flags-ok-p`), result checks (`suite-check-output`, and `wasm-check-output` for `run-wasm-suite-dir`, which reruns the non-shebang suites as `wasm32-wasi` programs under Node), skip lines with repeats (`suite-skip-lines`) and `PASSED-WITH-SKIPS` summaries (`suite-summary-line`), and the shebang dispatch rule (`suite-script-p`, `dispatch-self-check-p`)
+- **`san_probe`:**
+  - **File:** [`san_probe.aln`](san_probe.aln)
+  - **Capabilities (max):** `pure` + `!io !fs-ro !exec` (imports `sh`)
+  - **Role:** Cached sanitizer compiler probe: `probe-sanitizer-cc`, `probe-sanitizer-flags`, `san-cc-or-skip!`, `sanitizer-flags`
+- **`prof`:**
+  - **File:** [`prof.aln`](prof.aln)
+  - **Capabilities (max):** `pure` (`--caps none --strict-types`)
+  - **Role:** Profile parsing (`--profile-json`/`--profile`/`--trace`/`--gc-stats`/folded/`perf script`), static ELF64 `BTBL` symbolization, hotspot/diff reports, and self-contained SVG flamegraphs for [`alien-flamegraph.aln`](../tools/scripts/alien-flamegraph.aln)
 
 ### `suffix_array` ([`suffix_array.aln`](suffix_array.aln))
 
@@ -2507,3 +2736,26 @@ Pure power electronics and electric-machine models in SI units. Compile with `--
 - [`pelec_motor`](pelec_motor.aln): `pelec-pmsm p Ld Lq L0 Rs flux inertia drag` creates an unsaturated machine with an amplitude-invariant dq0 frame. `pelec-pmsm-mtpa` minimizes current at signed torque; `pelec-pmsm-envelope machine speed Imax Vmax` finds the maximum motoring point subject to the peak current disk and resistive voltage ellipse (negative speed gives negative torque). Unreachable speed returns `Err`. `pelec-pmsm-sim` returns row-major `[id, iq, i0, mechanical speed, mechanical angle]` from fixed-step RK4. Hold one `[vd, vq, v0, load torque]` row or supply one row per step. `pelec-im` and `pelec-im-steady` solve the stator-referred per-phase RMS induction equivalent circuit at the specified electrical frequency, for slip in `[-1,1]`. The output lists three-phase powers and the analytical positive-slip breakdown (which may lie beyond locked-rotor slip). Set `Rc=0` to omit the core-loss branch.
 
 Run `./tests/run_pkg_test.aln pelec_motor stats pure pkg` for independent numerical oracles, strict AIR-L verification, cross-target transcript parity, and bounded hostile trials. See the [six-language benchmark](../bench/pelec_motor/README.md) for the matched workloads and reproduction command.
+
+### `ml_mobile`
+
+17 opt-in modules of the [on-device ML runtime](../docs/ALIEN-ML-MOBILE-DESIGN.md) (15 pure `--caps none --strict-types` modules plus `gguf_pack_io` (`!fs,!fs-ro`) and `rt` (`!ffi`)), separate from the `ml.*` extension:
+
+- References & Unicode tables (5): [`ml_mobile.ref_numerics`](ml_mobile/ref_numerics.aln) (CPU numerics contract), [`ml_mobile.ref_layout`](ml_mobile/ref_layout.aln) (layout 1/2/3 repacking), [`ml_mobile.ref_sample`](ml_mobile/ref_sample.aln) (binary64 Philox sampler), [`ml_mobile.tok_unicode`](ml_mobile/tok_unicode.aln) (pinned Unicode category ranges), [`ml_mobile.ref_tok`](ml_mobile/ref_tok.aln) (byte-level BPE & pre-tokenizer reference).
+- AMPK container & plan validators (5): [`ml_mobile.ampk_defs`](ml_mobile/ampk_defs.aln), [`ml_mobile.ampk_format`](ml_mobile/ampk_format.aln), [`ml_mobile.ampk_check`](ml_mobile/ampk_check.aln), [`ml_mobile.ampk_plan_check`](ml_mobile/ampk_plan_check.aln), [`ml_mobile.ampk_plan_ops_check`](ml_mobile/ampk_plan_ops_check.aln).
+- Streaming GGUF packer & planner (3): [`ml_mobile.gguf_stream`](ml_mobile/gguf_stream.aln), [`ml_mobile.packer_plan`](ml_mobile/packer_plan.aln), [`ml_mobile.gguf_pack_io`](ml_mobile/gguf_pack_io.aln) (`fd-pread`/`fd-pwrite` bounded-memory streaming file packer).
+- Extracted Lean 4 contract sources (3): [`ml_mobile.verify_quant`](ml_mobile/verify_quant.aln), [`ml_mobile.verify_layout`](ml_mobile/verify_layout.aln), [`ml_mobile.verify_plan`](ml_mobile/verify_plan.aln).
+- Native FFI bindings (1): [`ml_mobile.rt`](ml_mobile/rt.aln) (generation-checked handle-table FFI over `libampk.a`, `--caps ffi`).
+
+Run `make test-ml-mobile` and `make verify-ml-mobile` for the strict compiles, bit-exact kernel/runtime/packer suites, build audits, and Lean 4 verification gate.
+
+### `brotli` and `inflate_stream`
+
+Pure RFC 7932 Brotli decompression and resumable O(1)-memory RFC 1951 DEFLATE inflation (`--caps none --strict-types`, wasm32-compatible):
+
+- [`brotli`](brotli.aln), [`brotli_huff`](brotli_huff.aln), [`brotli_dict`](brotli_dict.aln), [`brotli_xform`](brotli_xform.aln): Pure RFC 7932 Brotli decoder (`WBITS 10..24`, simple and complex prefix codes, context maps with RLE and inverse MTF, all 4 literal context modes, block-type switching, stream-wide 4-entry distance ring, overlapping copies, and the full 122,784-byte static dictionary with all 121 Appendix B transforms). Enforces strict output, window, peak auxiliary-table (`1,048,576` entries / 8 MiB), empty-meta-block, and unified work budgets (`8 * len(s) + 4 * max-out + 65536`), with SHA-256 self-checks at dictionary load (`brotli-dict-load`) and deterministic regeneration via [`tools/scripts/gen-brotli-dict.aln`](../tools/scripts/gen-brotli-dict.aln).
+- [`inflate_stream`](inflate_stream.aln): Resumable, bounded-memory RFC 1951 DEFLATE inflater (`inflate-stream-new`, `inflate-stream-step!`) with an affine `!record` handle and 32 KiB sliding window, used by [`web.compress_stream_io`](web/compress_stream_io.aln) to verify offline gzip sidecars byte-for-byte at startup.
+
+## Third-Party Data Attribution
+
+- **RFC 7932 Brotli Static Dictionary & Appendix B Transforms** ([`lib/brotli_dict.aln`](brotli_dict.aln), [`lib/brotli_xform.aln`](brotli_xform.aln)): Reproduced from RFC 7932 (Appendices A and B) and Google Brotli (`dictionary.bin`, `transform.c`). Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors, licensed under the MIT License.

@@ -407,6 +407,7 @@ export function xaAirOptHRtProvenFact(rtn: unknown): unknown {
     al_equal(rtn, "rt_b_bytes_skip_json_ws") ||
     al_equal(rtn, "rt_b_bytes_find_byte_in") ||
     al_equal(rtn, "rt_b_bytes_find_non_ascii") ||
+    al_equal(rtn, "rt_b_bytes_find_html_special") ||
     al_equal(rtn, "rt_ffi_read_u8") ||
     al_equal(rtn, "rt_ffi_read_i64_fx") ||
     al_equal(rtn, "rt_ffi_read_i32") ||
@@ -477,7 +478,11 @@ export function xaAirOptHRtProvenFact(rtn: unknown): unknown {
     al_equal(rtn, "rt_b_i32_vec_mask_range") ||
     al_equal(rtn, "rt_b_u8_vec_copy_str") ||
     al_equal(rtn, "rt_fbip_u8_vec_copy_str") ||
-    al_equal(rtn, "rt_b_f64_vec_mask_filter"))) {
+    al_equal(rtn, "rt_b_f64_vec_mask_filter") ||
+    al_equal(rtn, "rt_b_u8_vec_copy_str_2d") ||
+    al_equal(rtn, "rt_fbip_u8_vec_copy_str_2d") ||
+    al_equal(rtn, "rt_b_u8_vec_blit_2d") ||
+    al_equal(rtn, "rt_fbip_u8_vec_blit_2d"))) {
     return ["kind", "u8-vec"];
   } else if ((al_equal(rtn, "rt_b_make_map") ||
     al_equal(rtn, "rt_b_map_put") ||
@@ -4327,20 +4332,23 @@ export function xaAirOptHKnownCloLocal(funcs: unknown): unknown {
 }
 
 /**
- * Specialize known scalar calls, local closures, IPA HOFs, inlining, and IPA return-value SROA. This is the x86-64 `-O2`
- * M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls (dropping inlined frames from backtraces).
+ * Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
+ * This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
  */
 export function xaAirOptHInlineM4bFns(funcs: unknown, dataKinds: unknown): unknown {
-  return xaAirIpaRetSroa(
-    xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds), dataKinds),
+  return xaAirW13bPromoteMod(
+    xaAirIpaRetSroa(
+      xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(xaAirOptHKnownCloLocal(funcs), dataKinds), dataKinds), dataKinds),
+      dataKinds
+    ),
     dataKinds
   );
 }
 
 /**
- * Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, and IPA return-value SROA), sharing immutable data.
- * Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an inlined callee never keeps a
- * non-tail direct call, and every frame a runtime backtrace walks through such a call is still there.
+ * Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion),
+ * sharing immutable data. Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an
+ * inlined callee never keeps a non-tail direct call, and every frame a runtime backtrace walks through stays intact.
  */
 export function xaAirOptHInlineMod(hmod: unknown): unknown {
   if ((!(pairp(hmod) && al_eq(head(hmod), sym("air-mod"))))) {
@@ -4348,8 +4356,11 @@ export function xaAirOptHInlineMod(hmod: unknown): unknown {
   } else {
     const funcs = xaAirModFuncs(hmod);
     const dataKinds = mapPut(xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), new Map()), sym("keep-frames"), true);
-    const nfuns = xaAirIpaRetSroa(
-      xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds), dataKinds),
+    const nfuns = xaAirW13bPromoteMod(
+      xaAirIpaRetSroa(
+        xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds), dataKinds),
+        dataKinds
+      ),
       dataKinds
     );
     if (al_eq(nfuns, funcs)) {
@@ -4526,12 +4537,15 @@ export function xaAirOptHTermFoldedP(old: unknown, new_: unknown, b: bigint, nb:
   }
 }
 
-/** Applies the per-function AIR-H optimization pipeline across a module's function list. */
-export function xaAirOptHFnsLoop(fns: unknown, literals: unknown, acc: unknown): unknown {
+/**
+ * Applies the per-function AIR-H optimization pipeline across a module's function list: the same SROA, box
+ * forwarding (with the H-to-L data kinds `dk`) and tag threading as native lowering (`xa-air-opt-h-fn-dk`).
+ */
+export function xaAirOptHFnsLoop(fns: unknown, literals: unknown, dk: unknown, acc: unknown): unknown {
   if ((fns === null)) {
     return reverse(acc);
   } else {
-    return xaAirOptHFnsLoop(tail(fns), literals, cons(xaAirOptHFnWithLiterals(xaAirOptSroaFn(head(fns)), literals), acc));
+    return xaAirOptHFnsLoop(tail(fns), literals, dk, cons(xaAirOptHFnDkLit(head(fns), dk, literals), acc));
   }
 }
 
@@ -4547,13 +4561,17 @@ export function xaAirOptHModOpts(hmod: unknown, noInlineP: unknown): unknown {
     const kinds = xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), new Map());
     const literals = (kinds.get(sym("literal-vecs")) ?? null);
     const hmod1 = (al_truthy(noInlineP) ? hmod : xaAirOptHInlineMod(hmod));
-    const fns1 = xaAirOptHFnsLoop(xaAirModFuncs(hmod1), literals, null);
+    const fns1 = xaAirOptHFnsLoop(xaAirModFuncs(hmod1), literals, xaAirH2lBuildDataKinds(xaAirModData(hmod1), new Map()), null);
     const hmod2 = (
       al_truthy(noInlineP)
         ? hmod1
         : xaAirOptHInlineMod(xaAirMkMod(xaAirModName(hmod1), xaAirModData(hmod1), fns1, xaAirModAttrs(hmod1)))
     );
-    const fns2 = (al_truthy(noInlineP) ? fns1 : xaAirOptHFnsLoop(xaAirModFuncs(hmod2), literals, null));
+    const fns2 = (
+      al_truthy(noInlineP)
+        ? fns1
+        : xaAirOptHFnsLoop(xaAirModFuncs(hmod2), literals, xaAirH2lBuildDataKinds(xaAirModData(hmod2), new Map()), null)
+    );
     const privP = xaAirVHasAttrP(xaAirModAttrs(hmod2), "privileged");
     const fns = xaAirLFixEffectsOpts(fns2, privP);
     return xaAirOk(xaAirMkMod(xaAirModName(hmod2), xaAirModData(hmod2), fns, xaAirModAttrs(hmod2)));

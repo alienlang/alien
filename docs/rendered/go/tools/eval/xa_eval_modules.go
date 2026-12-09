@@ -1930,7 +1930,7 @@ func xaeModRwExpr(expr any, lex any, env any) any {
 			} else if alEqual(hn, "module") {
 				return xaeRaise("Module error: module must be at top level")
 			} else if alEqual(hn, "import") {
-				return xaeRaise("Module error: import must be at top level")
+				return xaeRaise("Module error: (import ...) is only allowed at top level or inside (module ...)")
 			} else if ((alEqual(hn, "let") || alEqual(hn, "par-let") || alEqual(hn, "let*")) &&
 				pairp(args) &&
 				alTruthy(xaeModBndsPairListP(alHead(args)))) {

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 247 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 253 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -147,6 +147,13 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
+	return out
+}
 
 // True when the function carries the `loop-opt` attribute that enables this pass.
 func xaAirOptLoopEnabledP(fn any) any {
@@ -1547,13 +1554,13 @@ func xaAirOptLoopB0(iv any, dk any, ms any, fx any) any {
 	}
 }
 
-// Conjunction of `b1` operands as one `b1` value: zero-extended, and-ed, compared with 0. Returns (operand . state).
+// Conjunction of `b1` operands as one `b1` value: zero-extended, and-ed (xa-air-opt-loop-fold), compared with 0.
+// Returns (operand . state).
 func xaAirOptLoopAll(cs any, ms any, fx any) any {
 	if (alTail(cs) == nil) {
 		return alCons(alHead(cs), ms)
 	} else {
-		z := xaAirOptLoopZexts(cs, ms, fx, nil)
-		a := xaAirOptLoopChain("l.and", alTail(alHead(z)), alHead(alHead(z)), alTail(z), fx)
+		a := xaAirOptLoopFold("l.and", cs, ms, fx)
 		return xaAirOptLoopEmit(
 			alTail(a),
 			"lv_ok",
@@ -1565,30 +1572,124 @@ func xaAirOptLoopAll(cs any, ms any, fx any) any {
 	}
 }
 
-// Zero-extends each `b1` operand to `i64`: returns (operands . state).
-func xaAirOptLoopZexts(cs any, ms any, fx any, acc any) any {
-	if (cs == nil) {
-		return alCons(reverse(acc), ms)
+// Bitwise `op` (`l.and` or `l.or`) of the zero-extended `b1` operands `cs` (duplicates once) as one `i64` operand, each
+// extension and fold step placed right after the instruction of state `ms` that defines its operand (operands defined
+// outside `ms` fold first). Every flag of a dispatch then dies where it is made instead of all of them staying live,
+// and spilled, until one chain at the end; the value is the same (`and` / `or` are associative, commutative and
+// idempotent). Returns (operand . state).
+func xaAirOptLoopFold(op any, cs any, ms any, fx any) any {
+	defs := xaAirOptLoopFoldDefs(alVecRef(ms, 0), map[any]any{})
+	s0 := xaAirOptLoopFoldOuts(
+		op,
+		cs,
+		defs,
+		map[any]any{},
+		alCons(nil, []any{nil, alVecRef(ms, 1), alVecRef(ms, 2)}),
+		fx,
+	)
+	return xaAirOptLoopFoldWalk(
+		op,
+		reverse(alVecRef(ms, 0)),
+		xaAirOptLoopFoldPend(cs, defs, map[any]any{}),
+		alHead(s0),
+		alTail(s0),
+		fx,
+	)
+}
+
+// Map of every destination name of the instructions `insts`.
+func xaAirOptLoopFoldDefs(insts any, m any) any {
+	if (insts == nil) {
+		return m
 	} else {
-		e := xaAirOptLoopEmit(
-			ms,
-			"lv_z",
-			"i64",
-			"l.zext",
-			[]any{[]any{alSym("imm-type"), "i64"}, alHead(cs)},
-			fx,
-		)
-		return xaAirOptLoopZexts(alTail(cs), alTail(e), fx, alCons(alHead(e), acc))
+		return xaAirOptLoopFoldDefs(alTail(insts), xaAirOptLoopFoldDs(xaAirInstDsts(alHead(insts)), m))
 	}
 }
 
-// Bitwise `op` (`l.and` or `l.or`) of `i64` operands onto an accumulator operand: returns (operand . state).
-func xaAirOptLoopChain(op any, zs any, acc any, ms any, fx any) any {
-	if (zs == nil) {
+// The map `m` with the names of destinations `ds` added.
+func xaAirOptLoopFoldDs(ds any, m any) any {
+	if (ds == nil) {
+		return m
+	} else {
+		return xaAirOptLoopFoldDs(alTail(ds), alPut(m, nth(0, alHead(ds)), true))
+	}
+}
+
+// Map of the variable operands of `cs` that `defs` defines (folded during the walk).
+func xaAirOptLoopFoldPend(cs any, defs any, m any) any {
+	if (cs == nil) {
+		return m
+	} else if (alTruthy(xaAirOptLicmVarP(alHead(cs))) && alHas(defs, nth(1, alHead(cs)))) {
+		return xaAirOptLoopFoldPend(alTail(cs), defs, alPut(m, nth(1, alHead(cs)), true))
+	} else {
+		return xaAirOptLoopFoldPend(alTail(cs), defs, m)
+	}
+}
+
+// Folds the operands of `cs` that `defs` does not define (each distinct one once, `seen` by text) into the pair
+// (acc . state), acc nil before the first. Returns the pair.
+func xaAirOptLoopFoldOuts(op any, cs any, defs any, seen any, s any, fx any) any {
+	if (cs == nil) {
+		return s
+	} else if (alHas(seen, alStr(alHead(cs))) ||
+		(alTruthy(xaAirOptLicmVarP(alHead(cs))) && alHas(defs, nth(1, alHead(cs))))) {
+		return xaAirOptLoopFoldOuts(op, alTail(cs), defs, seen, s, fx)
+	} else {
+		return xaAirOptLoopFoldOuts(
+			op,
+			alTail(cs),
+			defs,
+			alPut(seen, alStr(alHead(cs)), true),
+			xaAirOptLoopFoldOne(op, alHead(cs), alHead(s), alTail(s), fx),
+			fx,
+		)
+	}
+}
+
+// Zero-extension of `c` folded into `acc` (nil: the extension itself becomes the accumulator). Returns (acc . state).
+func xaAirOptLoopFoldOne(op any, c any, acc any, ms any, fx any) any {
+	z := xaAirOptLoopEmit(ms, "lv_z", "i64", "l.zext", []any{[]any{alSym("imm-type"), "i64"}, c}, fx)
+	if (acc == nil) {
+		return z
+	} else {
+		return xaAirOptLoopEmit(
+			alTail(z),
+			func() any { if alEqual(op, "l.and") { return "lv_a" }; return "lv_or" }(),
+			"i64",
+			op,
+			[]any{acc, alHead(z)},
+			fx,
+		)
+	}
+}
+
+// Forward walk of xa-air-opt-loop-fold over the instructions `insts` in order: each is re-emitted, then every pending
+// flag among its destinations is folded once. Returns (acc . state).
+func xaAirOptLoopFoldWalk(op any, insts any, pend any, acc any, ms any, fx any) any {
+	if (insts == nil) {
 		return alCons(acc, ms)
 	} else {
-		e := xaAirOptLoopEmit(ms, "lv_a", "i64", op, []any{acc, alHead(zs)}, fx)
-		return xaAirOptLoopChain(op, alTail(zs), alHead(e), alTail(e), fx)
+		r := xaAirOptLoopFoldDsts(
+			op,
+			xaAirInstDsts(alHead(insts)),
+			pend,
+			acc,
+			[]any{alCons(alHead(insts), alVecRef(ms, 0)), alVecRef(ms, 1), alVecRef(ms, 2)},
+			fx,
+		)
+		return xaAirOptLoopFoldWalk(op, alTail(insts), alVecRef(r, 0), alVecRef(r, 1), alVecRef(r, 2), fx)
+	}
+}
+
+// Folds the pending flags among destinations `ds` (removing them from `pend`): returns #(pend acc state).
+func xaAirOptLoopFoldDsts(op any, ds any, pend any, acc any, ms any, fx any) any {
+	if (ds == nil) {
+		return []any{pend, acc, ms}
+	} else if alHas(pend, nth(0, alHead(ds))) {
+		f := xaAirOptLoopFoldOne(op, []any{alSym("var"), nth(0, alHead(ds))}, acc, ms, fx)
+		return xaAirOptLoopFoldDsts(op, alTail(ds), alDel(pend, nth(0, alHead(ds))), alHead(f), alTail(f), fx)
+	} else {
+		return xaAirOptLoopFoldDsts(op, alTail(ds), pend, acc, ms, fx)
 	}
 }
 
@@ -2076,8 +2177,7 @@ func xaAirOptLoopNobad(st any, fx any) any {
 	if ((st == nil) || (alVecRef(st, 1) == nil)) {
 		return st
 	} else {
-		z := xaAirOptLoopZexts(alVecRef(st, 1), alVecRef(st, 2), fx, nil)
-		o := xaAirOptLoopChain("l.or", alTail(alHead(z)), alHead(alHead(z)), alTail(z), fx)
+		o := xaAirOptLoopFold("l.or", alVecRef(st, 1), alVecRef(st, 2), fx)
 		e := xaAirOptLoopEmit(
 			alTail(o),
 			"lv_nov",
@@ -3543,14 +3643,15 @@ func xaAirOptLoopWdispNames(blocks any, b int64, nb int64, m any) any {
 	}
 }
 
-// True when instruction `ins` only computes its result (a pure op, a comparison, a load, a thread-context read or
-// the ownership probe), so it can go once nothing uses that result.
+// True when instruction `ins` only computes its result (a pure op, a comparison, a load, a thread-context read, the
+// ownership probe or a CPU-feature query), so it can go once nothing uses that result.
 func xaAirOptLoopDeadOpP(ins any) any {
 	op := xaAirOptLicmOpstr(xaAirInstOp(ins))
 	k := xaAirOptLicmOpClass(op)
 	return (alEq(k, alSym("pure")) ||
 		alEq(k, alSym("load")) ||
 		alEq(k, alSym("tc-load")) ||
+		alEqual(op, "l.cpu.has") ||
 		alEqual(op, "l.eq") ||
 		alEqual(op, "l.ne") ||
 		alEqual(op, "l.lt") ||
@@ -4908,7 +5009,15 @@ func xaAirOptLoopSelftest() any {
 				),
 				xaAirOptLicmStCheck((xaAirOptLoopStN(m, "lp_nested", "l.ult") == 1), "loop-nested-len-prop-bce"),
 				xaAirOptLicmStCheck((xaAirOptLoopStN(m, "lp_rev", "l.ult") == 1), "loop-affine-rev-bce"),
-				xaAirOptLicmStCheck((xaAirOptLoopStN(m, "lp_fsub", "v.sub") == 1), "loop-vec-fsub"),
+				xaAirOptLicmStCheck(
+					alAnd(
+						(xaAirOptLoopStN(m, "lp_fsub", "v.sub") == 2),
+						func() any {
+							return xaAirOptLvStDualOk(m, "lp_fsub", 2, 1)
+						},
+					),
+					"loop-vec-fsub",
+				),
 				xaAirOptLicmStCheck(
 					xaAirOptLoopStAttrNovec(m0, "lp_bce", "no-loop-vec", "v.add"),
 					"loop-novec-red",

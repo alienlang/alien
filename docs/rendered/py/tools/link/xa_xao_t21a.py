@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 39 fns, 0 structs | 4 effectful]
-# effects: pmap=1
+# [Alien pure view (python) | 43 fns, 0 structs | 4 effectful]
+# effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -396,6 +396,51 @@ def xal_t21a_chk_producer(pidx: int, ictx: list[Any]) -> bool:
         raise RuntimeError(al_at(pinfo, 2))
     else:
         return True
+
+# True when a producer in `pids` publishes Wave-T21 records without the `t21` marker (its producer check would trap).
+# local
+def xal_t21a_pids_pending_p(pids: XalIntlist, pmap: XalIdxvecmap) -> bool:
+    if (pids is None):
+        return None
+    else:
+        pinfo = pmap.get(head(pids))
+        if (al_truthy(pinfo) and al_truthy(al_at(pinfo, 2))):
+            return True
+        else:
+            return xal_t21a_pids_pending_p(tail(pids), pmap)
+
+# True when some unit's isolated interface names a sibling newtype without the `t21` marker it gains only from its
+# own phase-2 re-derivation.
+def xal_t21a_any_pending_p(ictx: list[Any]) -> bool:
+    pmap = al_at(xal_t21a_info_of(ictx), 1)
+    return xal_t21a_pids_pending_p(map_keys(pmap), pmap)
+
+# Marks every pending producer of `pmap` as carrying the marker (status `(vec t needs nil)`).
+# local
+def xal_t21a_relax_pmap(ks: XalIntlist, pmap: XalIdxvecmap) -> XalIdxvecmap:
+    if (ks is None):
+        return pmap
+    else:
+        pinfo = pmap.get(head(ks))
+        return xal_t21a_relax_pmap(tail(ks), (
+            map_put(pmap, head(ks), [True, al_at(pinfo, 1), None])
+            if (al_truthy(pinfo) and al_truthy(al_at(pinfo, 2)))
+            else pmap
+        ))
+
+# Phase-2-only interface context in which pending producers' groups count as marked: every unit of the build comes
+# from the same compiler, and the strict context is still used for the final interfaces and every object compile.
+def xal_t21a_relax_pending(ictx: list[Any]) -> list[Any]:
+    info = xal_t21a_info_of(ictx)
+    return [
+        al_at(ictx, 0),
+        al_at(ictx, 1),
+        al_at(ictx, 2),
+        al_at(ictx, 3),
+        al_vec_get_or(ictx, 4, None),
+        al_vec_get_or(ictx, 5, None),
+        [al_at(info, 0), xal_t21a_relax_pmap(map_keys(al_at(info, 1)), al_at(info, 1))]
+    ]
 
 # True when producer `pidx` carries `(__xa_xif_feat "t21")`.
 # local

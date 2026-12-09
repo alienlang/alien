@@ -30,6 +30,7 @@
 
   (import result :as res)
   (import image_ops :as ops)
+  (import media_geom :as mg)
   (import image_pnm :as pnm)
 
   ;; ---------------------------------------------------------------------------
@@ -91,21 +92,19 @@
     (make-imagelimits (imagelimits-max-width lim) (imagelimits-max-height lim)
                       (imagelimits-max-pixels lim) (clamp-cap v 8589934592)))
 
-  ;; Validates dimensions, channels, bit depth, pixel cap, and byte cap without integer overflow; returns total bytes.
+  ;; Validates dimensions, channels, bit depth, pixel cap, and byte cap via media_geom/check-dims-code.
   (def image-check-dims ((w i64) (h i64) (ch i64) (depth i64) (lim ImageLimits)) -> (res/Result i64 str)
-    (cond
-      ((or (fx<= w 0) (fx<= h 0)) (res/Err "image: dimensions must be positive"))
-      ((or (fx< ch 1) (fx> ch 4)) (res/Err "image: channels must be in 1..4"))
-      ((not (or (fx= depth 8) (fx= depth 16))) (res/Err "image: depth must be 8 or 16"))
-      ((fx> w (imagelimits-max-width lim)) (res/Err "image: width exceeds limit"))
-      ((fx> h (imagelimits-max-height lim)) (res/Err "image: height exceeds limit"))
-      ((fx= (imagelimits-max-pixels lim) 0) (res/Err "image: pixel count exceeds limit"))
-      ((fx> w (fx/ (imagelimits-max-pixels lim) h)) (res/Err "image: pixel count exceeds limit"))
-      (t (let* ((px (fx* w h))
-                (bpp (fx* ch (fxshr depth 3))))
-           (if (or (fx= (imagelimits-max-bytes lim) 0) (fx> px (fx/ (imagelimits-max-bytes lim) bpp)))
-             (res/Err "image: decoded byte size exceeds limit")
-             (res/Ok (fx* px bpp)))))))
+    (let ((rc (mg/check-dims-code w h ch depth (imagelimits-max-width lim) (imagelimits-max-height lim)
+                                  (imagelimits-max-pixels lim) (imagelimits-max-bytes lim))))
+      (cond
+        ((fx= rc -1) (res/Err "image: dimensions must be positive"))
+        ((fx= rc -2) (res/Err "image: channels must be in 1..4"))
+        ((fx= rc -3) (res/Err "image: depth must be 8 or 16"))
+        ((fx= rc -4) (res/Err "image: width exceeds limit"))
+        ((fx= rc -5) (res/Err "image: height exceeds limit"))
+        ((fx= rc -6) (res/Err "image: pixel count exceeds limit"))
+        ((fx= rc -7) (res/Err "image: decoded byte size exceeds limit"))
+        (t (res/Ok rc)))))
 
   ;; Default colorspace symbol inferred from channel count.
   (def- default-cs ((ch i64)) -> sym
@@ -139,15 +138,15 @@
   (def image-make ((w i64) (h i64) (ch i64) (depth i64) (bytes u8-vec)) -> (res/Result Image str)
     (image-make-cs w h ch depth (default-cs ch) bytes))
 
-  ;; Verifies that row-aligned chunk strips match height h, chunk-rows, and row-bytes.
+  ;; Verifies that row-aligned chunk strips match height h, chunk-rows, and row-bytes without overflow.
   (def- check-chunks-loop ((chunks (vec u8-vec)) (i i64) (n i64) (rem-rows i64) (crows i64)
-                           (row-b i64)) -> bool
+                           (row-b i64) (max-rows i64)) -> bool
     (cond
       ((fx= i n) (fx= rem-rows 0))
       ((fx<= rem-rows 0) nil)
       (t (let ((nr (if (fx< rem-rows crows) rem-rows crows)))
-           (if (fx= (u8-vec-len (vec-ref chunks i)) (fx* nr row-b))
-             (check-chunks-loop chunks (fx+ i 1) n (fx- rem-rows nr) crows row-b)
+           (if (and (fx<= nr max-rows) (fx= (u8-vec-len (vec-ref chunks i)) (fx* nr row-b)))
+             (check-chunks-loop chunks (fx+ i 1) n (fx- rem-rows nr) crows row-b max-rows)
              nil)))))
 
   ;; Constructs a validated row-chunked Image for buffers larger than a single 256 MiB u8-vec.
@@ -159,10 +158,15 @@
       ((not (or (fx= depth 8) (fx= depth 16))) (res/Err "image: depth must be 8 or 16"))
       ((not (valid-cs? ch cs)) (res/Err "image: colorspace does not match channel count"))
       ((fx<= chunk-rows 0) (res/Err "image: chunk-rows must be positive"))
-      (t (let ((row-b (fx* (fx* w ch) (fxshr depth 3))))
-           (if (check-chunks-loop chunks 0 (vec-len chunks) h chunk-rows row-b)
-             (res/Ok (make-image w h ch depth cs (u8-vec-make 0 0) chunks chunk-rows))
-             (res/Err "image: chunk strip lengths do not match image dimensions"))))))
+      ((fx> w (fx/ (ops/max-u8-vec-bytes) (fx* ch (fxshr depth 3))))
+       (res/Err "image: row byte size exceeds u8-vec limit"))
+      (t (let* ((row-b (fx* (fx* w ch) (fxshr depth 3)))
+                (max-rows (fx/ (ops/max-u8-vec-bytes) row-b)))
+           (cond
+             ((fx> h (fx/ 8589934592 row-b)) (res/Err "image: decoded byte size exceeds limit"))
+             ((check-chunks-loop chunks 0 (vec-len chunks) h chunk-rows row-b max-rows)
+              (res/Ok (make-image w h ch depth cs (u8-vec-make 0 0) chunks chunk-rows)))
+             (t (res/Err "image: chunk strip lengths do not match image dimensions")))))))
 
   ;; Wraps an internal (tuple bytes chunks chunk-rows) result into an Image.
   (def- wrap-storage ((w i64) (h i64) (ch i64) (depth i64) (cs sym)

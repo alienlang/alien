@@ -714,6 +714,7 @@
     (backup-enc-snap-export-siv-opts snap wal-tail master-key salt generation (BACKUP-DEFAULT-CHUNK-SIZE)))
 
   ;; Authenticate, decrypt, and restore a DbSnap and its raw WAL tail with full secondary-index parity.
+  ;; Verifies outer ADBE header base-lsn equals inner ADBB bundle LSN, failing closed on mismatch.
   ;; Returns (Ok (vec restored-snap wal-tail generation base-lsn)) or fail-closed (Err msg).
   (def backup-enc-snap-restore ((blob str) (master-key str) (min-expected-gen i64))
       -> (r/Result (tuple st/DbSnap str i64 i64) str)
@@ -722,7 +723,12 @@
       ((r/Ok res)
        (match (decode-snap-bundle (at res 0))
          ((r/Err e) (r/Err e))
-         ((r/Ok pr) (r/Ok (vec (car pr) (cdr pr) (at res 1) (at res 2))))))))
+         ((r/Ok pr)
+          (let ((snap (car pr))
+                (hdr-lsn (at res 2)))
+            (if (not (fx= hdr-lsn (st/dbsnap-lsn snap)))
+              (r/Err "backup_enc: header base-lsn does not match ADBB bundle LSN")
+              (r/Ok (vec snap (cdr pr) (at res 1) hdr-lsn)))))))))
 
   ;; Authenticate, decrypt, restore a DbSnap, and replay any embedded WAL tail via a pure replay adapter.
   ;; Fails closed on authentication failure, rollback, WAL replay error, or truncated WAL bytes.

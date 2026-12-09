@@ -358,7 +358,7 @@
          (tlow (xa-trat-owner alow ctx))
          (trec (xa-trmp-trec tlow ctx))
          (_ar (xa-trmp-chk-arity (str (car p)) (xa-trmp-trec-n trec) (xa-list-len (cdr p))))
-         (key (cat "normalize|" (cat tlow (cat "|" (cat (format-sexp (xa-trmp-keys (cdr p) nil)) (cat "|" alow))))))
+         (key (cat "normalize|" (xa-tr-k3 tlow (format-sexp (xa-trmp-keys (cdr p) nil)) alow)))
          (_b (if (<= bud 0) (xa-trat-budget-err tlow ctx) t))
          (_c (if (xa-str-in-list-p key path)
                (error (cat "Type error: trait resolution for " (cat (xa-tr-trait-disp tlow ctx) " is cyclic")))
@@ -372,11 +372,11 @@
 (def xa-trat-lookup (alow tlow tys ctx self)
   (let* ((sh (if (and self (equal (nth 0 self) tlow)) (xa-trmp-pats-match (nth 1 self) tys nil) 'fail))
          (ident (if (xa-trmp-closed-tuple-p tys) (xa-trmp-tuple-ident tys) nil))
-         (ab (if (null ident) nil (xa-avl-get (cat "ab:" (cat tlow (cat "|" ident))) ctx))))
+         (ab (if (null ident) nil (xa-avl-get (cat "ab:" (xa-tr-k2 tlow ident)) ctx))))
     (cond
       ((null (eq sh 'fail)) (xa-trat-bound-in alow (nth 2 self) sh))
       ((not (null ab)) (xa-trat-must-bind alow tlow tys (xa-trat-bound-in alow (cdr ab) nil) ctx))
-      ((and ident (xa-sb-has-p (cat "i:" (cat tlow (cat "|" ident))) ctx)) (xa-trat-must-bind alow tlow tys nil ctx))
+      ((and ident (xa-sb-has-p (cat "i:" (xa-tr-k2 tlow ident)) ctx)) (xa-trat-must-bind alow tlow tys nil ctx))
       (t (xa-trat-lookup-pp alow tys (xa-trmp-pp-of tlow ctx) ctx)))))
 
 ;; A selected impl that lacks the binding (an impl seeded from a sibling unit whose own compile rejects it) fails

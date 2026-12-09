@@ -326,10 +326,22 @@ xal_t12_rw_type(Ty, Subject, Amap, Tmap, Srefs) ->
                                     ]);
                                     false -> case (not al_null(xal_t12_struct_invariant(Ty, Subject, Srefs))) of
                                         true -> al_vec([ok, Ty, xal_t12_struct_invariant(Ty, Subject, Srefs)]);
-                                        false -> Cr_1 = xal_t18_rw_container(Ty, Subject, Amap, Tmap),
-                                        case (al_at(Cr_1, 0) =:= none) of
-                                            true -> al_vec([ok, Ty, nil]);
-                                            false -> Cr_1
+                                        false -> case ((is_list(Ty) andalso Ty =/= []) andalso
+                                            al_truthy(xal_proper_list_p(Ty)) andalso
+                                            (xal_proper_list_len(Ty) =:= 2) andalso
+                                            is_atom(al_car(Ty)) andalso
+                                            (string:lowercase(al_str(al_car(Ty))) =:= "?") andalso
+                                            (not al_null(xal_t12_struct_invariant(al_car(al_cdr(Ty)), Subject, Srefs)))) of
+                                            true -> al_vec([
+                                                ok,
+                                                Ty,
+                                                ['if', [null, Subject], true, xal_t12_struct_invariant(al_car(al_cdr(Ty)), Subject, Srefs)]
+                                            ]);
+                                            false -> Cr_1 = xal_t18_rw_container(Ty, Subject, Amap, Tmap),
+                                            case (al_at(Cr_1, 0) =:= none) of
+                                                true -> al_vec([ok, Ty, nil]);
+                                                false -> Cr_1
+                                            end
                                         end
                                     end
                                 end

@@ -1,0 +1,146 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T24 Track 1: read-only par-let borrows of every container family (boxed and packed vectors, maps, records,
+;; strbufs, &T helpers, an affine newtype), a with-arena owner whose slots point at older heap lists, a large boxed
+;; vector that GC64K places in old space while thunk 0 churns the nursery, dynamic nesting through a &T helper,
+;; error unwinds out of par-let and with-arena, and in-place updates after every join. t24_acr_par_borrows_acr_live
+;; builds this same file with --acr (x86-64 -O1/-O2/GC64K and AArch64 under qemu) and expects the same line.
+
+(newtype Buf (!vec i64))
+
+;; Reads slot 1 of a borrowed affine Buf.
+(def- buf-at1 ((b &Buf)) -> i64 (vec-ref (buf-val b) 1))
+
+;; Reads field :a of a borrowed record.
+(def- rec-a ((r (&record (:a i64) (:b i64)))) -> i64 (get r ':a))
+
+;; Ten-way par-let over one owner of each family, then one in-place update of each owner after the join.
+(def- fam-check () -> (list any)
+  (let* (((vb (!vec i64)) (vec 1 2 3))
+         ((vi !i64-vec) (i64-vec-from-list '(4 5 6)))
+         ((vf !f64-vec) (f64-vec-from-list '(1.5 2.5)))
+         ((vi32 !i32-vec) (i32-vec-from-list '(7 8)))
+         ((vf32 !f32-vec) (f32-vec-from-list '(2.0 4.0)))
+         ((vu8 !u8-vec) (u8-vec-from-list '(9 10)))
+         ((m (!map str i64)) (map-put (make-map) "k" 11))
+         ((r (!record (:a i64) (:b i64))) (map ':a 12 ':b 13))
+         ((sb !strbuf) (strbuf-push-str! (strbuf-new 8) "abc"))
+         ((b Buf) (make-buf (vec 14 15)))
+         (res (par-let ((x0 (fx+ (vec-ref vb 0) (len vb)))
+                        (x1 (i64-vec-sum vi))
+                        (x2 (f64->int (f64-vec-sum vf)))
+                        (x3 (i32-vec-sum vi32))
+                        (x4 (f64->int (f32-vec-sum vf32)))
+                        (x5 (u8-vec-sum vu8))
+                        (x6 (map-get-or m "k" 0))
+                        (x7 (fx+ (rec-a r) (get r ':b)))
+                        (x8 (strbuf-to-str sb))
+                        (x9 (buf-at1 b)))
+                (list x0 x1 x2 x3 x4 x5 x6 x7 x8 x9)))
+         ((vb2 (!vec i64)) (vec-set vb 0 100))
+         ((vi2 !i64-vec) (i64-vec-set vi 0 100))
+         ((vf2 !f64-vec) (f64-vec-set vf 0 100.0))
+         ((vi32b !i32-vec) (i32-vec-set vi32 0 100))
+         ((vf32b !f32-vec) (f32-vec-set vf32 0 100.0))
+         ((vu8b !u8-vec) (u8-vec-set vu8 0 100))
+         ((m2 (!map str i64)) (map-put m "k" 100))
+         ((r2 (!record (:a i64) (:b i64))) (put r ':a 100))
+         ((sb2 !strbuf) (strbuf-push-str! sb "def"))
+         ((b2 Buf) (make-buf (vec-set (buf-val b) 1 100))))
+    (list res
+      (list (vec-ref vb2 0) (i64-vec-sum vi2) (f64->int (f64-vec-sum vf2)) (i32-vec-sum vi32b)
+        (f64->int (f32-vec-sum vf32b)) (u8-vec-sum vu8b) (map-get-or m2 "k" 0) (get r2 ':a)
+        (strbuf-to-str sb2) (buf-at1 b2)))))
+
+;; Builds the list ((base) (base+1) ... (base+n-1)) of fresh one-element lists.
+(def- mk-lists ((n i64) (base i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (fx<= n 0) acc (mk-lists (fx- n 1) base (cons (list (fx+ base (fx- n 1))) acc))))
+
+;; Fills slots [i, n) of an owned boxed vector from the list xs.
+(def- fill-from ((v (!vec (list i64))) (i i64) (xs (list (list i64)))) -> (!vec (list i64))
+  (if (null xs) v (fill-from (vec-set v i (car xs)) (fx+ i 1) (cdr xs))))
+
+;; Sums the head of every list in a borrowed boxed vector, allocating a short-lived cons per slot.
+(def- sum-heads ((v (&vec (list i64))) (i i64) (acc i64) (junk (list i64))) -> i64
+  (if (fx>= i (len v))
+    acc
+    (sum-heads v (fx+ i 1) (fx+ acc (car (vec-ref v i))) (if (fx= (fxmod i 64) 0) nil (cons i junk)))))
+
+;; Reads a borrowed boxed vector `rounds` times while churning the heap with fresh lists (forces collections).
+(def- churn-heads ((v (&vec (list i64))) (rounds i64) (acc i64)) -> i64
+  (if (fx<= rounds 0)
+    acc
+    (churn-heads v (fx- rounds 1) (fx+ acc (fx+ (sum-heads v 0 0 nil) (len (mk-lists 64 rounds nil)))))))
+
+;; An arena-born owner whose slots point at lists born before the arena; thunk 0 churns while siblings read.
+(def- arena-check ((outer (list (list i64)))) -> i64
+  (with-arena
+    (let* (((v (!vec (list i64))) (fill-from (vec-make (len outer) nil) 0 outer))
+           (s (par-let ((a (churn-heads v 30 0)) (b (sum-heads v 0 0 nil)) (c (sum-heads v 0 0 nil)))
+                (fx+ a (fx+ b c))))
+           ((v2 (!vec (list i64))) (vec-set v 0 (list 1000))))
+      (fx+ s (car (vec-ref v2 0))))))
+
+;; Inner par-let run by a &T helper inside an outer branch (a green actor under --acr): dynamic nesting.
+(def- nested-sum ((v (&vec (list i64)))) -> i64
+  (par-let ((a (sum-heads v 0 0 nil)) (b (churn-heads v 2 0)) (c (len v))) (fx+ a (fx+ b c))))
+
+;; A 6000-slot boxed owner (old space under GC64K) holding young lists: thunk 0 churns the nursery while the
+;; siblings and two nested helpers read it, then the owner is updated in place.
+(def- large-check () -> (list i64)
+  (let* (((v (!vec (list i64))) (fill-from (vec-make 6000 nil) 0 (mk-lists 6000 0 nil)))
+         (s (par-let ((a (churn-heads v 4 0)) (b (sum-heads v 0 0 nil)) (c (nested-sum v)) (d (nested-sum v)))
+              (list a b c d)))
+         ((v2 (!vec (list i64))) (vec-set v 5999 (list 7))))
+    (append s (list (sum-heads v2 0 0 nil)))))
+
+;; Raises when a borrowed vector is non-empty (a branch that fails after its siblings were spawned).
+(def- boom-if ((v &i64-vec)) -> i64 (if (fx> (i64-vec-len v) 0) (error "t24-boom" (i64-vec-len v)) 0))
+
+;; Sums a borrowed vector `k` times (keeps sibling branches running while the failing branch unwinds).
+(def- slow-sum ((v &i64-vec) (k i64) (acc i64)) -> i64
+  (if (fx<= k 0) acc (slow-sum v (fx- k 1) (fx+ acc (i64-vec-sum v)))))
+
+;; Fills an owned packed vector with v[i] = i.
+(def- iota-i64 ((v !i64-vec) (i i64)) -> !i64-vec
+  (if (fx>= i (i64-vec-len v)) v (iota-i64 (i64-vec-set v i i) (fx+ i 1))))
+
+;; Error unwinds: thunk 0 fails inside with-arena while siblings run, a later branch fails after thunk 0 succeeds,
+;; then the arena space is reused by a fresh borrowed par-let.
+(def- err-check () -> (list any) !try
+  (let* ((r1 (xa-try (lambda ()
+                       (with-arena
+                         (let (((v !i64-vec) (iota-i64 (i64-vec-make 512 0) 0)))
+                           (par-let ((a (boom-if v)) (b (slow-sum v 200 0)) (c (slow-sum v 200 0)))
+                             (fx+ a (fx+ b c))))))))
+         (r2 (xa-try (lambda ()
+                       (let (((v !i64-vec) (iota-i64 (i64-vec-make 256 0) 0)))
+                         (par-let ((a (i64-vec-sum v)) (b (boom-if v)) (c (slow-sum v 200 0)))
+                           (fx+ a (fx+ b c)))))))
+         (r3 (with-arena
+               (let* (((w !i64-vec) (iota-i64 (i64-vec-make 512 0) 0))
+                      (s (par-let ((a (len (mk-lists 2000 0 nil))) (b (slow-sum w 3 0)) (c (i64-vec-sum w)))
+                           (fx+ a (fx+ b c))))
+                      ((w2 !i64-vec) (i64-vec-set w 0 s)))
+                 (i64-vec-ref w2 0)))))
+    (list (vec-ref r1 0) (vec-ref r1 1) (vec-ref r2 0) (vec-ref r2 1) r3)))
+
+;; Runs `n` rounds of a borrowed par-let followed by an in-place update of a 2048-lane owner (the --acr live driver
+;; checks ALLOC_BYTES, so a copying update would show up as 16 KiB per round).
+(def- fbip-rounds ((v !i64-vec) (k i64) (n i64)) -> i64
+  (if (fx>= k n)
+    (i64-vec-sum v)
+    (let* ((s (par-let ((a (i64-vec-ref v (fxmod k 2048))) (b (i64-vec-ref v 0))) (fx+ a b)))
+           ((v2 !i64-vec) (i64-vec-set v (fxmod k 2048) (fx+ s 1))))
+      (fbip-rounds v2 (fx+ k 1) n))))
+
+;; Entry for the ALLOC_BYTES check: 3000 borrow-then-update rounds.
+(def t24-fbip-main () -> i64
+  (fbip-rounds (i64-vec-make 2048 0) 0 3000))
+
+;; Runs every scenario and prints one result list.
+(def main () -> (list any) !try
+  (list (fam-check)
+    (arena-check (mk-lists 300 1 nil))
+    (large-check)
+    (err-check)
+    (fbip-rounds (i64-vec-make 2048 0) 0 300)))

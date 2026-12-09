@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 112 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 124 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -965,7 +965,8 @@ export function xaAirVCheckTcOp(opstr: unknown, args: unknown, dsts: unknown, va
             ? (() => {
               const dty = xaAirVDstType(head(dsts));
               const ea = (
-                ((mty === null) || al_truthy(xaAirTypeEqP(dty, mty)))
+                ((!(al_truthy(xaAirVTypeIsP(dty, "ptr")))) &&
+                  ((mty === null) || al_truthy(xaAirTypeEqP(dty, mty))))
                   ? e1
                   : xaAirVPushErr(e1, fnName, blkName, src, "l.tc.load dst type mismatches imm-type")
               );
@@ -990,7 +991,9 @@ export function xaAirVCheckTcOp(opstr: unknown, args: unknown, dsts: unknown, va
           const valOp = nth(1n, rem);
           const vty = xaAirVOpType(valOp, valtbl);
           const e1 = (
-            ((mty === null) || ((!(vty === null)) && al_truthy(xaAirTypeEqP(vty, mty))))
+            ((!(vty === null)) &&
+              (!(al_truthy(xaAirVTypeIsP(vty, "ptr")))) &&
+              ((mty === null) || al_truthy(xaAirTypeEqP(vty, mty))))
               ? e0
               : xaAirVPushErr(e0, fnName, blkName, src, "l.tc.store value type mismatches imm-type")
           );
@@ -1011,7 +1014,9 @@ export function xaAirVCheckTcOp(opstr: unknown, args: unknown, dsts: unknown, va
           const vty = xaAirVOpType(valOp, valtbl);
           const e1 = xaAirVCheckTcIdx(idxOp, opstr, sname, qwords, privP, valtbl, fnName, blkName, src, e0);
           const e2 = (
-            ((mty === null) || ((!(vty === null)) && al_truthy(xaAirTypeEqP(vty, mty))))
+            ((!(vty === null)) &&
+              (!(al_truthy(xaAirVTypeIsP(vty, "ptr")))) &&
+              ((mty === null) || al_truthy(xaAirTypeEqP(vty, mty))))
               ? e1
               : xaAirVPushErr(e1, fnName, blkName, src, "l.tc.store value type mismatches imm-type")
           );
@@ -2993,9 +2998,15 @@ export function xaAirVCheckInstTypingVecA(inst: unknown, valtbl: unknown, blocks
       ((ndsts === 1n) &&
         al_truthy(xaAirVVecTypeP(d0ty)) &&
         al_equal(al_str(nth(1n, d0ty)), "f64") &&
-        al_equal(nth(2n, d0ty), 2n))
+        (al_equal(nth(2n, d0ty), 2n) || al_equal(nth(2n, d0ty), 4n)))
         ? errs
-        : xaAirVPushErr(errs, fnName, blkName, src, (opstr + " must produce one (vec f64 2) dst"))
+        : xaAirVPushErr(
+          errs,
+          fnName,
+          blkName,
+          src,
+          (opstr + " must produce one (vec f64 2) or (vec f64 4) dst")
+        )
     );
     return xaAirVCheckAllArgsType(args, d0ty, valtbl, fnName, blkName, src, opstr, e1);
   } else if (al_equal(opstr, "v.broadcast")) {
@@ -3226,7 +3237,7 @@ export function xaAirVTypingMiscOpP(opstr: unknown): boolean {
                       al_equal(opstr, "l.hl.set") ||
                       (
                         al_equal(opstr, "l.sym.addr") ||
-                        (al_equal(opstr, "l.alloca") || al_equal(opstr, "l.icache.flush"))
+                        (al_equal(opstr, "l.alloca") || (al_equal(opstr, "l.icache.flush") || al_equal(opstr, "l.isa")))
                       )
                     )
                   )
@@ -3373,6 +3384,8 @@ export function xaAirVCheckInstTypingMisc(inst: unknown, valtbl: unknown, blocks
     } else {
       return xaAirVPushErr(e2, fnName, blkName, src, "l.icache.flush arg1 must have type i64");
     }
+  } else if (al_equal(opstr, "l.isa")) {
+    return xaAirVCheckIsaInst(inst, valtbl, fnName, blkName, errs);
   } else {
     return errs;
   }
@@ -3503,7 +3516,410 @@ export function xaAirVCheckInstTypingSys(inst: unknown, valtbl: unknown, blocks:
   }
 }
 
-/** Dispatches operand, result, and call-signature checks, preserving diagnostics for unhandled opcodes. */
+/** Check that a uniform-result operation defines only values of the requested type. */
+export function xaAirVUniformDstsP(dsts: unknown, ty: unknown): unknown {
+  if ((dsts === null)) {
+    return true;
+  } else if (al_truthy(xaAirVTypeIsP(xaAirVDstType(head(dsts)), ty))) {
+    return xaAirVUniformDstsP(tail(dsts), ty);
+  } else {
+    return null;
+  }
+}
+
+/** Validate operands before they cross a boxed ABI, including the kind of static-data references. */
+export function xaAirVOperandsTypedP(args: unknown, ty: unknown, valtbl: unknown, dataMap: unknown): unknown {
+  if ((args === null)) {
+    return true;
+  } else if (al_truthy((
+    al_equal(ty, "val")
+      ? xaAirVOpIsValP(head(args), valtbl, dataMap)
+      : xaAirVTypeIsP(xaAirVOpType(head(args), valtbl), ty)
+  ))) {
+    return xaAirVOperandsTypedP(tail(args), ty, valtbl, dataMap);
+  } else {
+    return null;
+  }
+}
+
+/** Match the 45 canonical __acr_b_* builtin closure symbols emitted by xa-acr-pass. */
+// local
+function xaAirVAcrCloTargetP(name: unknown): unknown {
+  return (
+    al_truthy(stringEqAt(name, 0n, "__acr_b_"))
+      ? (() => {
+        const s = al_sub(name, 8n, al_len(name));
+        return (
+          al_equal(s, "self") ||
+          (
+            al_equal(s, "spawn") ||
+            (
+              al_equal(s, "send") ||
+              (
+                al_equal(s, "recv") ||
+                (
+                  al_equal(s, "recv_timeout") ||
+                  (
+                    al_equal(s, "recv_mbox_raw") ||
+                    (
+                      al_equal(s, "monitor") ||
+                      (
+                        al_equal(s, "read_file") ||
+                        (
+                          al_equal(s, "write_file") ||
+                          (
+                            al_equal(s, "append_file") ||
+                            (
+                              al_equal(s, "bytes_write_file") ||
+                              (
+                                al_equal(s, "fd_flock") ||
+                                (
+                                  al_equal(s, "fd_fdatasync") ||
+                                  (
+                                    al_equal(s, "fd_fsync_dir") ||
+                                    (
+                                      al_equal(s, "sys_stat") ||
+                                      (
+                                        al_equal(s, "sys_mkdir") ||
+                                        (
+                                          al_equal(s, "sys_rename") ||
+                                          (
+                                            al_equal(s, "sys_unlink") ||
+                                            (
+                                              al_equal(s, "read_line") ||
+                                              (
+                                                al_equal(s, "sys_exec") ||
+                                                (
+                                                  al_equal(s, "proc_spawn") ||
+                                                  (
+                                                    al_equal(s, "proc_write") ||
+                                                    (
+                                                      al_equal(s, "proc_read_line") ||
+                                                      (
+                                                        al_equal(s, "proc_wait") ||
+                                                        (
+                                                          al_equal(s, "sys_lstat") ||
+                                                          (
+                                                            al_equal(s, "sys_readlink") ||
+                                                            (
+                                                              al_equal(s, "sys_getcwd") ||
+                                                              (
+                                                                al_equal(s, "sys_readdir") ||
+                                                                (
+                                                                  al_equal(s, "unix_listen") ||
+                                                                  (
+                                                                    al_equal(s, "unix_connect") ||
+                                                                    (
+                                                                      al_equal(s, "unix_accept") ||
+                                                                      (
+                                                                        al_equal(s, "unix_read_line") ||
+                                                                        (
+                                                                          al_equal(s, "unix_read_line_bounded") ||
+                                                                          (
+                                                                            al_equal(s, "unix_write") ||
+                                                                            (
+                                                                              al_equal(s, "unix_write_bounded") ||
+                                                                              (
+                                                                                al_equal(s, "unix_close") ||
+                                                                                (
+                                                                                  al_equal(s, "future") ||
+                                                                                  (
+                                                                                    al_equal(s, "force") ||
+                                                                                    (
+                                                                                      al_equal(s, "pmap") ||
+                                                                                      (
+                                                                                        al_equal(s, "pmap_vec") ||
+                                                                                        (
+                                                                                          al_equal(s, "pfold") ||
+                                                                                          (
+                                                                                            al_equal(s, "par_run") ||
+                                                                                            (al_equal(s, "node_listen") || (al_equal(s, "node_connect") || al_equal(s, "shm_ring_call")))
+                                                                                          )
+                                                                                        )
+                                                                                      )
+                                                                                    )
+                                                                                  )
+                                                                                )
+                                                                              )
+                                                                            )
+                                                                          )
+                                                                        )
+                                                                      )
+                                                                    )
+                                                                  )
+                                                                )
+                                                              )
+                                                            )
+                                                          )
+                                                        )
+                                                      )
+                                                    )
+                                                  )
+                                                )
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        );
+      })()
+      : null
+  );
+}
+
+/** Require a known local target, or a capture-free registered builtin, ACR builtin, or XAO sibling. */
+export function xaAirVBoxedCloTargetP(args: unknown, fnMap: unknown): unknown {
+  const name = xaAirVOpArg1(head(args));
+  if ((!stringp(name))) {
+    return null;
+  } else {
+    const alias = stringEqAt(name, 0n, "__xa_b_");
+    const fn = xaAirVCloLocal(name, fnMap);
+    if ((fn === null)) {
+      return (
+        (tail(args) === null)
+          ? al_or(
+            xaAirVAcrCloTargetP(name),
+            () => (
+              (!(xaAirVCloExt(name, fnMap) === null))
+                ? true
+                : (() => {
+                  const bi = xaBuiltinInfo((al_truthy(alias) ? al_sub(name, 7n, al_len(name)) : name));
+                  return (pairp(bi) && al_bool((!(nth(2n, bi) === null))));
+                })()
+            )
+          )
+          : null
+      );
+    } else {
+      return true;
+    }
+  }
+}
+
+/** Resolve an explicit struct layout to the ABI type of its fields. */
+export function xaAirVStructFieldType(op: unknown): unknown {
+  if (al_eq(xaAirVOpTag(op), sym("imm-kind"))) {
+    const k = xaAirVOpArg1(op);
+    if (al_equal(k, "raw-i64-struct")) {
+      return "i64";
+    } else if (al_equal(k, "raw-f64-struct")) {
+      return "f64";
+    } else if ((al_equal(k, "struct") || al_equal(k, "vec"))) {
+      return "val";
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Match construction and field access to the tagged or raw struct layout. */
+export function xaAirVStructTypingP(op: unknown, args: unknown, dsts: unknown, valtbl: unknown, dataMap: unknown): unknown {
+  const newP = al_equal(op, "h.struct.new");
+  const kindP = (
+    al_truthy(newP)
+      ? al_eq(xaAirVOpTag(head(args)), sym("imm-kind"))
+      : al_bool((xaListLen(args) === 3n))
+  );
+  const field = (al_truthy(kindP) ? xaAirVStructFieldType(head(args)) : "val");
+  const rem = (al_truthy(kindP) ? tail(args) : args);
+  return (
+    (!(field === null))
+      ? (
+        pairp(dsts)
+          ? (
+            (tail(dsts) === null)
+              ? (
+                al_truthy(xaAirVUniformDstsP(dsts, (al_truthy(newP) ? "val" : field)))
+                  ? (
+                    al_truthy(newP)
+                      ? xaAirVOperandsTypedP(rem, field, valtbl, dataMap)
+                      : (
+                        pairp(rem)
+                          ? (
+                            pairp(tail(rem))
+                              ? (
+                                (tail(tail(rem)) === null)
+                                  ? (
+                                    al_truthy(xaAirVOpIsValP(head(rem), valtbl, dataMap))
+                                      ? (() => {
+                                        const idx = xaAirVOpType(nth(1n, rem), valtbl);
+                                        return al_or(xaAirVTypeIsP(idx, "val"), () => xaAirVTypeIsP(idx, "i64"));
+                                      })()
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Match boxed closure ABI, structured control results, and machine intrinsic types.
+ * Generic instruction validation also checks opcode arity and operand shape.
+ */
+export function xaAirVExtraTypingP(op: unknown, args: unknown, dsts: unknown, valtbl: unknown, dataMap: unknown, fnMap: unknown): unknown {
+  if ((al_equal(op, "call.clo") || al_equal(op, "h.mv.call"))) {
+    return (
+      pairp(args)
+        ? (
+          al_truthy(xaAirVUniformDstsP(dsts, "val"))
+            ? xaAirVOperandsTypedP(args, "val", valtbl, dataMap)
+            : null
+        )
+        : null
+    );
+  } else if (al_equal(op, "h.clo.new")) {
+    return (
+      pairp(args)
+        ? (
+          al_eq(xaAirVOpTag(head(args)), sym("imm-sym"))
+            ? (
+              pairp(dsts)
+                ? (
+                  (tail(dsts) === null)
+                    ? (
+                      al_truthy(xaAirVUniformDstsP(dsts, "val"))
+                        ? (
+                          al_truthy(xaAirVOperandsTypedP(tail(args), "val", valtbl, dataMap))
+                            ? xaAirVBoxedCloTargetP(args, fnMap)
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  } else if ((al_equal(op, "h.struct.new") || al_equal(op, "h.struct.get"))) {
+    return xaAirVStructTypingP(op, args, dsts, valtbl, dataMap);
+  } else if (al_equal(op, "h.case")) {
+    return (
+      pairp(args)
+        ? (
+          al_truthy(xaAirVOpIsValP(head(args), valtbl, dataMap))
+            ? xaAirVUniformDstsP(dsts, "val")
+            : null
+        )
+        : null
+    );
+  } else if (al_equal(op, "h.catch.enter")) {
+    return (
+      al_bool((dsts === null)) &&
+      (
+        pairp(args) &&
+        (al_bool((tail(args) === null)) && al_eq(xaAirVOpTag(head(args)), sym("blk-ref")))
+      )
+    );
+  } else if (al_equal(op, "h.catch.exit")) {
+    return ((dsts === null) ? xaAirVOperandsTypedP(args, "val", valtbl, dataMap) : null);
+  } else if (al_equal(op, "h.fuel")) {
+    return (
+      (dsts === null)
+        ? ((args === null) ? true : xaAirVTypeIsP(xaAirVOpType(head(args), valtbl), "i64"))
+        : null
+    );
+  } else if ((al_equal(op, "h.arena.enter") || al_equal(op, "l.spin-hint"))) {
+    return (al_bool((dsts === null)) && al_bool((args === null)));
+  } else if (al_equal(op, "l.cycles")) {
+    return (
+      (args === null)
+        ? (pairp(dsts) ? ((tail(dsts) === null) ? xaAirVUniformDstsP(dsts, "i64") : null) : null)
+        : null
+    );
+  } else if (al_equal(op, "l.cpu.has")) {
+    return (
+      pairp(args)
+        ? (
+          al_eq(xaAirVOpTag(head(args)), sym("imm-sym"))
+            ? (
+              pairp(dsts)
+                ? (
+                  (tail(dsts) === null)
+                    ? (() => {
+                      const ty = xaAirVDstType(head(dsts));
+                      return al_or(xaAirVTypeIsP(ty, "b1"), () => xaAirVRawIntTypeP(ty));
+                    })()
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  } else {
+    return null;
+  }
+}
+
+/** Identify the boxed control and machine operations checked by the extra typing rules. */
+export function xaAirVExtraTypingOpP(op: unknown): unknown {
+  return (
+    al_equal(op, "call.clo") ||
+    (
+      al_equal(op, "h.mv.call") ||
+      (
+        al_equal(op, "h.clo.new") ||
+        (
+          al_equal(op, "h.struct.new") ||
+          (
+            al_equal(op, "h.struct.get") ||
+            (
+              al_equal(op, "h.case") ||
+              (
+                al_equal(op, "h.catch.enter") ||
+                (
+                  al_equal(op, "h.catch.exit") ||
+                  (
+                    al_equal(op, "h.fuel") ||
+                    (
+                      al_equal(op, "h.arena.enter") ||
+                      (al_equal(op, "l.spin-hint") || (al_equal(op, "l.cycles") || al_equal(op, "l.cpu.has")))
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Dispatch operand, result and call-signature checks, rejecting operations without a typing rule. */
 export function xaAirVCheckInstTyping(inst: unknown, valtbl: unknown, blocks: unknown, dataMap: unknown, fnMap: unknown, privP: unknown, fnName: unknown, blkName: unknown, errs: unknown): unknown {
   const opstr = al_str(xaAirInstOp(inst));
   if (al_equal(opstr, "l.fence")) {
@@ -3526,10 +3942,30 @@ export function xaAirVCheckInstTyping(inst: unknown, valtbl: unknown, blocks: un
     return xaAirVCheckInstTypingVecB(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, errs);
   } else if (al_truthy(xaAirVTypingMiscOpP(opstr))) {
     return xaAirVCheckInstTypingMisc(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, errs);
+  } else if (al_truthy(xaAirVTypingW13OpP(opstr))) {
+    return xaAirVCheckInstTypingW13(inst, valtbl, fnName, blkName, errs);
+  } else if ((al_equal(opstr, "l.tc.load") || al_equal(opstr, "l.tc.store"))) {
+    return xaAirVCheckTcOp(opstr, xaAirInstArgs(inst), xaAirInstDsts(inst), valtbl, privP, fnName, blkName, xaAirInstSrc(inst), errs);
+  } else if (al_truthy(xaAirVExtraTypingOpP(opstr))) {
+    if (al_truthy(xaAirVExtraTypingP(opstr, xaAirInstArgs(inst), xaAirInstDsts(inst), valtbl, dataMap, fnMap))) {
+      if (al_truthy(xaAirVAnyCallOpP(opstr))) {
+        return xaAirVCheckInstTypingSys(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, errs);
+      } else {
+        return errs;
+      }
+    } else {
+      return xaAirVPushErr(
+        errs,
+        fnName,
+        blkName,
+        xaAirInstSrc(inst),
+        ("Invalid operands or destinations for " + opstr)
+      );
+    }
   } else if (al_truthy(xaAirVTypingSysOpP(opstr))) {
     return xaAirVCheckInstTypingSys(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, errs);
   } else {
-    return errs;
+    return xaAirVPushErr(errs, fnName, blkName, xaAirInstSrc(inst), ("No typing rule for AIR opcode " + opstr));
   }
 }
 
@@ -4029,12 +4465,11 @@ export function xaAirVCheckInstsStruct(insts: unknown, i: unknown, n: unknown, b
         )
         : e6
     );
-    const __th_2 = xaAirVCheckTcOp(opstr, args, dsts, valtbl, privP, fnName, blkName, src, __th_1);
-    const __th_3 = xaAirVCheckPtrMem(opstr, args, dsts, valtbl, privP, fnName, blkName, src, __th_2);
-    const __th_4 = xaAirVCheckConstOffset(opstr, args, valtbl, blocks, fnName, blkName, src, __th_3);
-    const __th_5 = xaAirVCheckAtomic(opstr, flags, args, attrs, valtbl, blocks, fnName, blkName, src, __th_4);
-    const __th_6 = xaAirVCheckInstTyping(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, __th_5);
-    return xaAirVCheckInstsStruct(insts, al_wrap((i + 1n)), n, b, nextNonRefine, blocks, blkidx, valtbl, dataMap, fnMap, ns, nmask, fnName, blkName, privP, __th_6);
+    const __th_2 = xaAirVCheckPtrMem(opstr, args, dsts, valtbl, privP, fnName, blkName, src, __th_1);
+    const __th_3 = xaAirVCheckConstOffset(opstr, args, valtbl, blocks, fnName, blkName, src, __th_2);
+    const __th_4 = xaAirVCheckAtomic(opstr, flags, args, attrs, valtbl, blocks, fnName, blkName, src, __th_3);
+    const __th_5 = xaAirVCheckInstTyping(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, __th_4);
+    return xaAirVCheckInstsStruct(insts, al_wrap((i + 1n)), n, b, nextNonRefine, blocks, blkidx, valtbl, dataMap, fnMap, ns, nmask, fnName, blkName, privP, __th_5);
   }
 }
 
@@ -4575,6 +5010,68 @@ export function xaAirVCheckAttrCaps(attrs: unknown, allowed: unknown, fnName: un
   }
 }
 
+/**
+ * `(own . deps)` plus one op's charges (what xa-air-v-check-op-caps-eff requires of it, a module callee or closure
+ * target counted as a dependency instead of by its caps, its declared caps forgiven on the closure's caps attrs, and
+ * no (dyn Trait) thunk charged), or 'unk once a direct call leaves the module.
+ */
+export function xaAirVEffAdd(acc: unknown, op: unknown, args: unknown, attrs: unknown, fnMap: unknown): unknown {
+  if (al_eq(acc, sym("unk"))) {
+    return acc;
+  } else {
+    const opstr = al_str(op);
+    const cn = xaAirVCalleeName(args);
+    const dep = xaAirVEffDep(opstr, args, fnMap);
+    const pa = xaAirVGetAttr(attrs, "pure");
+    const am = xaAirVCapMinus(xaAirVAttrsReqMask(attrs, 0n), xaAirVCloDeclMask(opstr, args, fnMap));
+    const ext = (
+      (al_equal(opstr, "h.clo.new") && (!al_truthy(xaAirVDynThunkP(cn))))
+        ? xaAirVCloExt(cn, fnMap)
+        : null
+    );
+    if (((dep === null) && al_truthy(xaAirVCallOpP(opstr)) && stringp(cn))) {
+      return sym("unk");
+    } else {
+      return cons(
+        ((head(acc) | xaAirVReqMask(xaAirVOpExtraCap(xaAirOpInfo(op)), 0n)) | ((am | xaAirVReqMask(((ext === null) ? null : nth(2n, ext)), 0n)) | (
+          ((al_equal(opstr, "call.clo") || al_equal(opstr, "tailcall.clo") || al_equal(opstr, "h.mv.call")) &&
+            ((pa === null) || (tail(pa) === null)))
+            ? 256n
+            : 0n
+        ))),
+        ((dep === null) ? tail(acc) : cons(dep, tail(acc)))
+      );
+    }
+  }
+}
+
+/** `(own . deps)` charges of insts[i..n) onto `acc` (xa-air-v-eff-add). */
+export function xaAirVEffInsts(insts: unknown, i: unknown, n: unknown, fnMap: unknown, acc: unknown): unknown {
+  if ((al_eq(acc, sym("unk")) || (i >= n))) {
+    return acc;
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    return xaAirVEffInsts(insts, al_wrap((i + 1n)), n, fnMap, xaAirVEffAdd(acc, xaAirInstOp(ins), xaAirInstArgs(ins), xaAirInstAttrs(ins), fnMap));
+  }
+}
+
+/** `(own . deps)` charges of the instructions and terminators of blocks[b..) onto `acc`, or 'unk. */
+export function xaAirVEffBlks(blocks: unknown, b: unknown, nb: unknown, fnMap: unknown, acc: unknown): unknown {
+  if ((al_eq(acc, sym("unk")) || (b >= nb))) {
+    return acc;
+  } else {
+    const blk = xaAirVBlkAt(blocks, b);
+    const insts = xaAirBlkInsts(blk);
+    const a1 = xaAirVEffInsts(insts, 0n, xaAirVNinsts(insts), fnMap, acc);
+    const tm = xaAirBlkTerm(blk);
+    return xaAirVEffBlks(blocks, al_wrap((b + 1n)), nb, fnMap, (
+      (tm === null)
+        ? a1
+        : xaAirVEffAdd(a1, xaAirTermOp(tm), xaAirTermArgs(tm), xaAirTermAttrs(tm), fnMap)
+    ));
+  }
+}
+
 /** Checks privilege/capability constraints for one op or terminator and accumulates its effect bitmask. */
 export function xaAirVCheckOpCapsEff(op: unknown, args: unknown, attrs: unknown, src: unknown, privP: unknown, fnCaps: unknown, fnMap: unknown, fnName: unknown, blkName: unknown, usedEff: unknown, errs: unknown): unknown {
   const opstr = al_str(op);
@@ -4609,7 +5106,7 @@ export function xaAirVCheckOpCapsEff(op: unknown, args: unknown, attrs: unknown,
       ? e0
       : (() => {
         const ea = xaAirVCheckCapAllowed(extraCap, fnCaps, fnName, blkName, src, opstr, e0);
-        const cr = xaAirVCheckAttrCaps(attrs, fnCaps, fnName, blkName, src, opstr, ea, null);
+        const cr = xaAirVCheckAttrCaps(attrs, xaAirVAttrAllowed(opstr, args, fnCaps, fnMap), fnName, blkName, src, opstr, ea, null);
         const hasCap = head(cr);
         const eb = tail(cr);
         const ec = (
@@ -4632,11 +5129,12 @@ export function xaAirVCheckOpCapsEff(op: unknown, args: unknown, attrs: unknown,
           }
         } else if (al_equal(opstr, "h.clo.new")) {
           const cname = xaAirVCalleeName(args);
-          const ch = ((cname === null) ? null : xaSbHasP(cname, fnMap));
-          if ((ch === null)) {
-            return ec;
+          const local = xaAirVCloLocal(cname, fnMap);
+          const ext = xaAirVCloExt(cname, fnMap);
+          if (((al_truthy(local) || al_truthy(ext)) && (!al_truthy(xaAirVDynThunkP(cname))))) {
+            return xaAirVCheckCapAllowed((al_truthy(local) ? xaAirVFnEffCaps(cname, local, fnMap) : nth(2n, ext)), fnCaps, fnName, blkName, src, xaCat3(opstr, " ", cname), ec);
           } else {
-            return xaAirVCheckCapAllowed(xaAirFnCaps(xaSbGetVal(cname, fnMap)), fnCaps, fnName, blkName, src, xaCat3(opstr, " ", cname), ec);
+            return ec;
           }
         } else {
           return ec;
@@ -4666,7 +5164,7 @@ export function xaAirVCheckOpCapsEff(op: unknown, args: unknown, attrs: unknown,
       const e2 = (
         al_truthy(privP)
           ? e1
-          : xaAirVCheckCapAllowed(xaAirFnCaps(callee), fnCaps, fnName, blkName, src, xaCat3(opstr, " ", cname), e1)
+          : xaAirVCheckCapAllowed(xaAirVFnEffCaps(cname, callee, fnMap), fnCaps, fnName, blkName, src, xaCat3(opstr, " ", cname), e1)
       );
       return cons(u2, e2);
     }
@@ -4819,7 +5317,20 @@ export function xaAirVVerifyFnOpts(fn: unknown, modAttrs: unknown, fnMap: unknow
       ? xaAirVPushErr(e0a, fnName, null, null, "Function attr entry requires privileged module")
       : e0a
   );
-  const e1a = xaAirVCheckFnRets(frets, 0n, fnName, e0b);
+  const e0c = (
+    ((privP === null) &&
+      (al_truthy(xaAirVHasAttrP(fattrs, "hw-sha1")) ||
+        al_truthy(xaAirVHasAttrP(fattrs, "a64-aead-hw"))))
+      ? xaAirVPushErr(
+        e0b,
+        fnName,
+        null,
+        null,
+        "Function attr hw-sha1/a64-aead-hw requires privileged module"
+      )
+      : e0b
+  );
+  const e1a = xaAirVCheckFnRets(frets, 0n, fnName, e0c);
   const rmvc = xaAirVCountMvTypes(frets, 0n, 0n);
   const e1b = (
     (al_truthy(xaAirVHasAttrP(fattrs, "var-results")) &&
@@ -5043,6 +5554,14 @@ export function xaAirVVerifyFuncsLoop(funcs: unknown, modAttrs: unknown, fnMap: 
 
 /** Verifies an AIR module's attributes, static data, entry aliases, and functions with optional privilege allowance. */
 export function xaAirVerifyModOpts(mod: unknown, allowPrivP: unknown): unknown {
+  return xaAirVerifyModExtOpts(mod, allowPrivP, null);
+}
+
+/**
+ * Verify a module with optional compiler-validated sibling closure signatures; AIR names are string keys. The W13-C
+ * backstop (xa-air-wproof-verify-mod) rejects unproven worker calls and leaked claim facts.
+ */
+export function xaAirVerifyModExtOpts(mod: unknown, allowPrivP: unknown, extSigs: unknown): unknown {
   const funcs = xaAirModFuncs(mod);
   const modAttrs = xaAirModAttrs(mod);
   const dataList = xaAirModData(mod);
@@ -5056,11 +5575,18 @@ export function xaAirVerifyModOpts(mod: unknown, allowPrivP: unknown): unknown {
   const dataMap = head(dmRes);
   const e0 = tail(dmRes);
   const fmRes = xaAirVBuildFnMap(funcs, new Map(), e0);
-  const fnMap = head(fmRes);
+  const fnMap0 = (al_truthy(extSigs) ? mapPut(head(fmRes), sym("xa-verify-extern-sigs"), extSigs) : head(fmRes));
+  const fnMap = xaAirVAttachEffCaps(funcs, fnMap0, modPrivP);
   const e1 = tail(fmRes);
   const e1b = xaAirVCheckAllEntryAliases(funcs, fnMap, new Map(), e1);
-  const e2 = xaAirVVerifyFuncsLoop(funcs, modAttrs, fnMap, dataMap, allowPrivP, e1b);
-  const errs = reverse(e2);
+  const e2 = xaAirWproofVerifyMod(funcs, xaAirVVerifyFuncsLoop(funcs, modAttrs, fnMap, dataMap, allowPrivP, e1b));
+  const abiErr = xaAirW13bVerifyAbiMod(mod);
+  const e3 = (
+    (abiErr === null)
+      ? e2
+      : cons(("[AIR verify] " + (al_str(xaAirModName(mod)) + (": " + abiErr))), e2)
+  );
+  const errs = reverse(e3);
   return [al_bool((errs === null)), errs];
 }
 

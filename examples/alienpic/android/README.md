@@ -13,10 +13,10 @@ UIKit app and the Wasm32 web PWA.
   pull-to-refresh (`AM_EV_REFRESH`), and swipe-back (`AM_EV_SWIPE`).
 
 ## Build
-1. Emit single-source bytecode:
+1. Emit single-source bytecode (optionally with `--direct-arm64` for a zero-clang ELF64 object):
    ```bash
-   ./build/alien-run --lib-dir lib examples/touch/emit_bytecode.aln \
-     examples/alienpic/alienpic.aln /tmp/alienpic.ambc
+   ./examples/alienpic/android/build_android_bundle.aln /tmp/alienpic-android
+   # or: ./examples/alienpic/android/build_android_bundle.aln --direct-arm64 /tmp/alienpic-android
    ```
 2. Compile `libalien_touch.so` (`ext/touch/core/*.c` + `ext/touch/android/am_jni_bridge.c`)
    with Android NDK for `arm64-v8a` / `x86_64`, bundle `/tmp/alienpic.ambc` and

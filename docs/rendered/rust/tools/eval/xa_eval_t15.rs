@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 230 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 229 fns, 0 structs | 1 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -388,7 +388,7 @@ pub fn xae_t15_validate_record(texpr: Val, smap: Val, tpset: Val, effset: Val, i
         let rec = xae_t15_parse_record(texpr);
         let fields = al_at(rec, 1);
         let rvar = al_at(rec, 2);
-        if ((!rvar.is_none()) && (!tpset.contains_key(rvar))) {
+        if ((!rvar.is_none()) && (!(al_truthy(&(xae_lr_tp_p(tpset, rvar)))))) {
             xae_raise(concat("Type error: row variable ", rvar, " is not declared in the header"))
         } else {
             xae_t15_validate_rec_fields(fields, smap, tpset, effset, depth)
@@ -1694,7 +1694,7 @@ fn xae_t15_parse_pat_pos(p: Val, tpset: Val, tname: String, smap: Val, seen: Val
         if al_truthy(&(xae_t15_record_head_p(ctor))) {
             xae_raise("Impl error: a structural record type cannot be an impl target; wrap it in a struct")
         } else {
-            let (kind, arity) = xae_t15_par_ctor(ctor, smap);
+            let (kind, arity) = xae_impl_par_ctor(ctor, smap);
             if (kind == "") {
                 xae_raise(concat("Impl error: invalid target type ", xae_format_sexp(p), " for trait ", tname))
             } else if (!(xae_proper_list_len_loop(tail(p), 0) == arity)) {
@@ -1706,16 +1706,6 @@ fn xae_t15_parse_pat_pos(p: Val, tpset: Val, tname: String, smap: Val, seen: Val
         }
     } else {
         xae_raise(concat("Impl error: invalid target type ", xae_format_sexp(p), " for trait ", tname))
-    }
-}
-
-/// Supported constructor heads for parameterized impls (`list`, `vec`, `pvec`, `pair`, `?`, generic struct/ADT).
-// local
-fn xae_t15_par_ctor(ctor: String, smap: Val) -> Val {
-    if ((ctor == "pvec") || (ctor == "?")) {
-        (ctor, 1)
-    } else {
-        xae_impl_par_ctor(ctor, smap)
     }
 }
 

@@ -1,9 +1,10 @@
-// [Alien pure view (ts) | 7 fns, 0 structs | 5 effectful]
+// [Alien pure view (ts) | 8 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -17,6 +18,13 @@ function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+
 function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
   if (typeof i !== "bigint") throw new TypeError("index must be an integer");
   return Number(i);
+}
+function al_at(v: any, i: any): any { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
@@ -38,7 +46,7 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
 import * as tls from "./acr_tls";
 
 export namespace acr_http_tls_buf {
-  // export: tls-read-chunk, tls-tail, tls-gather-delim
+  // export: tls-read-chunk, tls-read-chunk-dl, tls-tail, tls-gather-delim
 
   /** Absolute monotonic deadline for a timeout in milliseconds (a negative timeout waits indefinitely). */
   // local
@@ -68,39 +76,49 @@ export namespace acr_http_tls_buf {
   }
 
   /**
-   * Reads decrypted TLS application data, skipping up to rem-empty zero-length application-data records
-   * inside one deadline. RFC 8446 5.1 permits an empty fragment: it carries no data and is NOT end of
-   * stream, so it must keep the reader going rather than close the request like an authenticated
-   * close_notify would.
+   * Skip legal empty application records under one deadline. TLS reports every terminal failure as nil,
+   * so classify expiry by the clock and never read again from a state whose read returned nil.
    */
   // local
-  /** @caps !io @ensures al_truthy(pair(tls.tlsconnection, str)) */
-  function tlsReadChunkLoop(conn: tls.Tlsconnection, deadlineNs: bigint, remEmpty: bigint): P {
-    const rd = tls.acrTlsRead(conn, tlsChunkMsLeft(deadlineNs));
+  /** @caps !io */
+  function tlsReadChunkLoop(conn: tls.Tlsconnection, deadlineNs: bigint, remEmpty: bigint, poll: boolean): [string, tls.Tlsconnection, string] {
+    const ms = tlsChunkMsLeft(deadlineNs);
+    const rd = (((ms === 0n) && (!al_truthy(poll))) ? null : tls.acrTlsRead(conn, ms));
     if ((rd === null)) {
-      return null;
+      return [((tlsChunkMsLeft(deadlineNs) === 0n) ? sym("timeout") : sym("err")), conn, ""];
     } else if (al_eq(tail(rd), sym("eof"))) {
-      return cons(head(rd), "");
+      return [sym("ok"), head(rd), ""];
     } else if ((!stringp(tail(rd)))) {
-      return null;
-    } else if ((al_len(tail(rd)) === 0n)) {
-      if ((remEmpty <= 0n)) {
-        return null;
-      } else {
-        return tlsReadChunkLoop(head(rd), deadlineNs, al_wrap((remEmpty - 1n)));
-      }
+      return [sym("err"), head(rd), ""];
+    } else if ((al_len(tail(rd)) > 0n)) {
+      return [sym("ok"), head(rd), tail(rd)];
+    } else if ((remEmpty > 0n)) {
+      return tlsReadChunkLoop(head(rd), deadlineNs, al_wrap((remEmpty - 1n)), poll);
     } else {
-      return cons(head(rd), tail(rd));
+      const _ = tls.acrTlsClose(head(rd));
+      return [sym("err"), head(rd), ""];
     }
   }
 
-  /**
-   * Reads one decrypted TLS application data chunk, returning (? (pair TLSConnection str)) where ""
-   * means authenticated close_notify EOF (never an empty record).
-   */
+  /** Read one TLS chunk under an absolute deadline; negative deadlines are already expired, not infinite. */
+  /** @caps !io */
+  export function tlsReadChunkDl(conn: tls.Tlsconnection, deadlineNs: bigint): [string, tls.Tlsconnection, string] {
+    if ((deadlineNs < 0n)) {
+      return [sym("timeout"), conn, ""];
+    } else {
+      return tlsReadChunkLoop(conn, deadlineNs, 16n, null);
+    }
+  }
+
+  /** Legacy chunk result collapsing timeout and error to nil; zero timeout permits a nonblocking read. */
   /** @caps !io @ensures al_truthy(pair(tls.tlsconnection, str)) */
   export function tlsReadChunk(conn: tls.Tlsconnection, timeoutMs: bigint): P {
-    return tlsReadChunkLoop(conn, tlsChunkDeadline(timeoutMs), 16n);
+    const r = tlsReadChunkLoop(conn, tlsChunkDeadline(timeoutMs), 16n, al_bool((timeoutMs === 0n)));
+    if (al_eq(al_at(r, 0n), sym("ok"))) {
+      return cons(al_at(r, 1n), al_at(r, 2n));
+    } else {
+      return null;
+    }
   }
 
   /** The last n bytes of s (all of s when shorter): the only bytes where a delimiter split across records can start. */

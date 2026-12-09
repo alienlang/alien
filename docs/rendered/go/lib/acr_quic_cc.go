@@ -572,11 +572,15 @@ func peerRetireBelow(xs []QPeerCid, rhi int64, kept []QPeerCid, rseqs []int64) s
 }
 
 // Record a validated peer NEW_CONNECTION_ID(seq, ret, cid, tok), enforcing retire_prior_to and 8-entry cap.
+// Sequence numbers already below the prior retire_prior_to watermark are ignored (no duplicate retires).
 // Returns (updated-cs . (active-dcid . retire-seqs-to-send)).
 func cidsOnPeerNew(cs QCids, curDcid string, seq int64, ret int64, cid string, tok string) struct{ Head QCids; Tail struct{ Head string; Tail []int64 } } {
-	rhi := w.imax(qcidsRetireHi(cs), ret)
+	oldRhi := qcidsRetireHi(cs)
+	rhi := w.imax(oldRhi, ret)
 	aseq := qcidsActiveSeq(cs)
-	if (seq < rhi) {
+	if (seq < oldRhi) {
+		return struct{ Head QCids; Tail struct{ Head string; Tail []int64 } }{Head: cs, Tail: alCons(curDcid, nil)}
+	} else if (seq < rhi) {
 		return struct{ Head QCids; Tail struct{ Head string; Tail []int64 } }{Head: cs, Tail: alCons(curDcid, func() any { if (seq == aseq) { return nil }; return []any{seq} }())}
 	} else {
 		pr := peerRetireBelow(qcidsPeer(cs), rhi, nil, nil)

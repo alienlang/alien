@@ -2,10 +2,8 @@
 ;;; bench/db/bench_lite_sizes_w12.aln -- Reproducible Wave 12-0 binary size measurement generator.
 ;;; Compiles only checked-in .aln sources (embed_lite_wasm, embed_wasm, embed_lite_c, aql, aql_multi),
 ;;; measures deterministic raw + gzip -9 -n bytes (plus optional sql.js when NODE_PATH is set),
-;;; Strips debug custom sections from the release Wasm profiles before measuring them.
+;;; Builds the release Wasm profiles with the compiler's native --wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16.
 ;;; Writes bench/db/results_lite_sizes_w12.json.
-
-(import db.wasm_release :as release)
 
 ;; Trim trailing ASCII whitespace (\n, \r, space, tab) from s up to length n.
 (def- trim-end ((s str) (n i64)) -> str
@@ -74,15 +72,11 @@
       (cons (parse-dec s-raw 0 (len s-raw) 0) (parse-dec s-gz 0 (len s-gz) 0)))))
 
 ;; Compile one checked-in .aln source with build/alien and return (raw-bytes . gzip-bytes).
-(def- compile-and-measure ((args (list str)) (out-path str)) -> (pair i64 i64) (!exec !fs-ro !fs)
+(def- compile-and-measure ((args (list str)) (out-path str)) -> (pair i64 i64) (!exec !fs-ro)
   (let ((r (sys-exec (cons "build/alien" args) "")))
     (if (not (fx= (at r 0) 0))
       (error (cat "compile failed for " out-path ": " (at r 2)))
-      (progn
-        (if (equal (sub out-path (fx- (len out-path) 5) (len out-path)) ".wasm")
-          (write-file out-path (release/strip-debug-sections (read-file out-path)))
-          nil)
-        (measure-file out-path)))))
+      (measure-file out-path))))
 
 ;; Probe optional sql.js wasm artifact when NODE_PATH is set, returning "" if unavailable.
 (def- probe-sqljs-wasm () -> str (!exec)
@@ -104,8 +98,8 @@
 
 ;; Render the wasm32 section of results_lite_sizes_w12.json, including optional sql.js when found.
 (def- render-wasm-section ((lite (pair i64 i64)) (full (pair i64 i64)) (sqljs-path str)) -> str (!exec)
-  (let* ((lite-extra ",\n      \"imports\": [\"result\", \"db.types\", \"db.store\", \"db.embed_wasm_accounts\", \"db.btree\"]")
-         (full-extra ",\n      \"imports\": [\"result\", \"db.types\", \"db.store\", \"db.embed_wasm_accounts\", \"db.btree\", \"db.vector\", \"db.fts\"]")
+  (let* ((lite-extra ",\n      \"imports\": [\"result\", \"db.types\", \"db.store\", \"db.embed_wasm_accounts\", \"db.embed_lite_core\"]")
+         (full-extra ",\n      \"imports\": [\"result\", \"db.types\", \"db.store\", \"db.embed_lite_wasm\", \"db.vector\", \"db.fts\"]")
          (sqljs-block (if (equal sqljs-path "")
                         ""
                         (let ((sq (measure-file sqljs-path)))
@@ -139,12 +133,14 @@
 (def- run-measurements ((tmp str)) -> str (!exec !fs-ro !fs)
   (let* ((w-lite (compile-and-measure
                    (list "--target" "wasm32" "--caps" "none" "--strict-types" "-O2" "--lib"
-                         "--lib-dir" "lib" "--file" "lib/db/embed_lite_wasm.aln"
+                         "--lib-dir" "lib" "--wasm-strip" "--wasm-compact" "--wasm-no-eh"
+                         "--wasm-min-pages" "16" "--file" "lib/db/embed_lite_wasm.aln"
                          "--out-obj" (cat tmp "/embed_lite_wasm.wasm"))
                    (cat tmp "/embed_lite_wasm.wasm")))
          (w-full (compile-and-measure
                    (list "--target" "wasm32" "--caps" "none" "--strict-types" "-O2" "--lib"
-                         "--lib-dir" "lib" "--file" "lib/db/embed_wasm.aln"
+                         "--lib-dir" "lib" "--wasm-strip" "--wasm-compact" "--wasm-no-eh"
+                         "--wasm-min-pages" "16" "--file" "lib/db/embed_wasm.aln"
                          "--out-obj" (cat tmp "/embed_wasm.wasm"))
                    (cat tmp "/embed_wasm.wasm")))
          (c-x64-lite (compile-and-measure
@@ -203,15 +199,15 @@
          "  \"wave\": \"W12-0\",\n"
          "  \"title\": \"AlienDB Modular Pay-For-What-You-Use Opt-In Binary Size Measurements\",\n"
          "  \"generator\": \"bench/db/bench_lite_sizes_w12.aln\",\n"
-         "  \"wave_13_2_size_tradeoff\": \"Historical W13-2 gzip sizes: Wasm 100,987 B before review, 101,462 B after; lite C grew from 198.8 to 205.8 KiB on ARM64 Darwin and 199.2 to 206.5 KiB on AArch64 Linux. The current Wasm sizes below are for stripped release binaries.\",\n"
+         "  \"wave_13_2_size_tradeoff\": \"Historical W13-2 gzip sizes: Wasm 100,987 B before review, 101,462 B after; lite C grew from 198.8 to 205.8 KiB on ARM64 Darwin and 199.2 to 206.5 KiB on AArch64 Linux. The current Wasm sizes below are for native --wasm-strip release binaries.\",\n"
          "  \"compiler_flags\": {\n"
-         "    \"wasm32\": \"--target wasm32 --caps none --strict-types -O2 --lib\",\n"
+         "    \"wasm32\": \"--target wasm32 --caps none --strict-types -O2 --lib --wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16\",\n"
          "    \"c_abi_x86_64\": \"--strict-types -O2 --lib --out-obj\",\n"
          "    \"c_abi_aarch64_linux\": \"--target aarch64-linux --strict-types -O2 --lib --out-obj\",\n"
          "    \"c_abi_aarch64_darwin\": \"--target aarch64-apple-darwin --strict-types -O2 --lib --out-obj\",\n"
          "    \"elf_x86_64\": \"--caps none --strict-types -O2 --out-elf\",\n"
          "    \"elf_aarch64_linux\": \"--target aarch64-linux --caps none --strict-types -O2 --out-elf\",\n"
-         "    \"wasm_release\": \"name, producers and sourceMappingURL sections removed\",\n"
+         "    \"wasm_release\": \"native --wasm-strip omits the custom name section\",\n"
          "    \"compression\": \"gzip -9 -n\"\n"
          "  },\n"
          wasm-sec ",\n"

@@ -626,15 +626,18 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
      (cat mode " does not support --check-contracts"))
     (t nil)))
 
-;; Reject compiler flags (--caps, --check-contracts, --no-typecheck, -O2, --shake, --profile, --trace) unsupported by
+;; Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 -O2/--acr) unsupported by
 ;; XAO linker mode (AIR XAO7 objects for x86-64 or aarch64-linux).
 (def xac-unsupported-xao-flags-err ((opts xac-Opts) (mode str)) -> any
   (let ((sec-err (xac-unsupported-sec-flags-err opts mode)))
     (cond
       ((not (null sec-err)) sec-err)
-      ((get opts "no-typecheck") (cat mode " does not support --no-typecheck"))
-      ((get opts "strict-types") (cat mode " does not support --strict-types"))
-      ((get opts "o2") (cat mode " does not support -O2"))
+      ((and (get opts "o2") (xac-a64-target-p opts))
+       (cat mode " does not support -O2 for aarch64-linux yet"))
+      ((and (get opts "acr") (xac-a64-target-p opts))
+       (cat mode " does not support --acr for aarch64-linux yet"))
+      ((and (get opts "acr") (get opts "acr-rt-qos"))
+       (cat mode " does not support --acr-rt-qos"))
       ((get opts "shake") (cat mode " does not support --shake"))
       ((get opts "profile") (cat mode " does not support --profile / --profile-json"))
       ((not (null (get opts "trace"))) (cat mode " does not support --trace"))
@@ -1050,13 +1053,17 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
                 (list src args-src farg-data lfarg-data)
                 fn-name caps-str max-bytes max-steps timeout-ms safe-jit t0)))))))))
 
-;; Handle --jit-aln: validate the target (x86-64, or aarch64-linux through qemu off-host), then route
-;; --sandbox/--safe-jit to the sandboxed driver or bundle imports and invoke direct in-process JIT.
+;; Handle --jit-aln: validate the target (x86-64, or aarch64-linux through qemu off-host), then route --sandbox/--safe-jit to the
+;; sandboxed driver or direct JIT; --fp-contract=fast is rejected for every JIT mode (no JIT frontend stamps it; off is its behavior).
 (def xac-do-jit ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
   (let* ((safe-jit (not (null (get opts "safe-jit"))))
          (sandbox (not (null (get opts "sandbox"))))
          (a64 (xac-a64-target-p opts)))
     (cond
+      ((equal (get opts "fp-contract") "fast")
+       (xac-err-opts opts "jit"
+         "--jit-aln does not support --fp-contract=fast (including --sandbox, --safe-jit, and --target aarch64-linux); use --fp-contract=off, or compile an ELF, XAO, or object build"
+         1 t0))
       ((not (null (get opts "bench")))
        (xac-err-opts opts "jit" "--jit-aln does not support --bench" 1 t0))
       ((get opts "profile")

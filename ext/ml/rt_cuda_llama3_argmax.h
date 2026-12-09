@@ -15,7 +15,7 @@
  *               exact f32 integers (index < 2^24), element 3 = 0
  *   l3am_merge  one thread per row: tokens[row] = the best record over the W slices
  * RT_L3AM_PTX is generated from the CUDA C reference source below (nvcc 12.8 -std=c++17 -arch=sm_80 -ptx -O3,
- * ".version" pinned to 7.0; tools/scripts/verify_ptx_repro.py reproduces it).
+ * ".version" pinned to 7.0; tools/scripts/verify-ptx-repro.aln reproduces it).
  * ------------------------------------------------------------------------- */
 
 #include "rt_common.h"

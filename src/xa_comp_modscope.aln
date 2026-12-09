@@ -364,14 +364,22 @@
     (xa-mod-priv-union (cdr ks) src
       (if (null (xa-avl-get (car ks) dst)) (xa-avl-put (car ks) (cdr (xa-avl-get (car ks) src)) dst) dst))))
 
-;; Write privacy and optional vector aliases only in the authenticated XME payload, never ordinary source text.
-(def xa-mod-privmeta-src (privmap aliases)
-  (if (and (null privmap) (null aliases))
+;; Write privacy, optional vector aliases, and optional module interface metas in the authenticated XME payload.
+(def xa-mod-privmeta-src-ex (privmap aliases mod-metas)
+  (if (and (null privmap) (null aliases) (null mod-metas))
     nil
     (let ((pm (list 'quote (xa-mod-priv-alist (xa-avl-keys-stk (list privmap) nil) privmap nil))))
-      (if (null aliases)
-        (list '__xa_mod_priv_meta pm)
-        (list '__xa_mod_priv_meta pm (list 'quote aliases))))))
+      (cond
+        ((not (null mod-metas))
+         (list '__xa_mod_priv_meta pm (list 'quote aliases) (list 'quote (xa-xao-mod-metas-to-entries mod-metas nil))))
+        ((null aliases)
+         (list '__xa_mod_priv_meta pm))
+        (t
+         (list '__xa_mod_priv_meta pm (list 'quote aliases)))))))
+
+;; Write privacy and optional vector aliases only in the authenticated XME payload, never ordinary source text.
+(def xa-mod-privmeta-src (privmap aliases)
+  (xa-mod-privmeta-src-ex privmap aliases nil))
 
 ;; `((name . owner) ...)` of a privacy map, in canonical key order.
 (def xa-mod-priv-alist (ks privmap acc)
@@ -386,22 +394,31 @@
     ((equal (xa-mpm-head (car forms)) "__xa_mod_priv_meta") t)
     (t (xa-mod-has-privmeta-p (cdr forms)))))
 
+;; Decode authenticated XME records into `(list forms privmap mod-metas)` with shared vector identity restored.
+(def xa-mod-xao-xme-meta (forms)
+  (if (null (xa-mod-has-privmeta-p forms))
+    (list forms nil nil)
+    (xa-mod-xao-privmeta-loop forms nil nil nil nil)))
+
 ;; Decode the authenticated XME records, returning `(forms . privmap)` with shared vector identity restored.
 (def xa-mod-xao-privmeta (forms)
-  (if (null (xa-mod-has-privmeta-p forms))
-    (cons forms nil)
-    (xa-mod-xao-privmeta-loop forms nil nil nil)))
+  (let ((r (xa-mod-xao-xme-meta forms)))
+    (cons (nth 0 r) (nth 1 r))))
 
 ;; Separate metadata from code before restoring aliases; ordinary compiler entry points reject the record.
-(def xa-mod-xao-privmeta-loop (forms pm aliases acc)
+(def xa-mod-xao-privmeta-loop (forms pm aliases mods acc)
   (if (null (pairp forms))
-    (cons (xa-xme-restore-aliases (reverse acc) aliases) pm)
+    (list (xa-xme-restore-aliases (reverse acc) aliases) pm mods)
     (let ((f (car forms)))
       (if (equal (xa-mpm-head f) "__xa_mod_priv_meta")
-        (let ((a (xa-list-nth-safe f 2)))
+        (let* ((a (xa-list-nth-safe f 2))
+               (m (xa-list-nth-safe f 3))
+               (nmods (if (and (pairp m) (eq (car m) 'quote))
+                        (xa-append-fast mods (xa-xao-read-pre-mods (xa-list-nth-safe m 1) nil))
+                        mods)))
           (xa-mod-xao-privmeta-loop (cdr forms) (xa-mod-priv-from-src (xa-list-nth-safe f 1) pm)
-            (if (and (pairp a) (eq (car a) 'quote)) (xa-list-nth-safe a 1) aliases) acc))
-        (xa-mod-xao-privmeta-loop (cdr forms) pm aliases (cons f acc))))))
+            (if (and (pairp a) (eq (car a) 'quote)) (xa-list-nth-safe a 1) aliases) nmods acc))
+        (xa-mod-xao-privmeta-loop (cdr forms) pm aliases mods (cons f acc))))))
 
 ;; Rebuilds a privacy map from the `((name . owner) ...)` alist a printed record carries; entries of any other shape
 ;; are ignored, and a hand-written record can only make more names private, never fewer.
@@ -804,7 +821,7 @@
          ;; are rebuilt per occurrence there and must not become aliases just because the XME pass came first.
          (forms (xa-norm-vec-lits (nth 0 res)))
          (hdr (cat ";; xao-xme-meta: " (cat (xa-std-format-sexp (list (nth 1 res) (nth 2 res))) "\n")))
-         (meta (xa-mod-privmeta-src (nth 3 res) (xa-xme-vec-aliases forms)))
+         (meta (xa-mod-privmeta-src-ex (nth 3 res) (xa-xme-vec-aliases forms) (nth 4 res)))
          (out (if (null meta) forms (xa-append-fast forms (list meta))))
          (body (if (null out) "" (xa-fmt-src-prog-loop out nil (xa-std-lparen) (xa-std-rparen)))))
     (cat hdr body)))

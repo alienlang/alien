@@ -53,14 +53,54 @@ Pooled across 5 independent VMM processes x 9 interleaved rounds x 200,000 itera
 <details>
 <summary>Full 6-workload K1 matrix (5 VMM procs x 9 rounds x 200,000 iters, CPU 20)</summary>
 
-| Workload | `aos_kvm` cyc (ns) | `c_kvm` cyc (ns) | `c_noipa_kvm` cyc (ns) | `aos/best_c` | `aos_direct` | `c_direct` | `aos_before_kvm` |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `null` | 55.7 (36.0) | 55.8 (36.0) | 55.9 (36.1) | 1.00x | 2.7 (1.7) | 3.7 (2.4) | 55.6 (35.9) |
-| `cap_check` | 49.1 (31.7) | 53.6 (34.7) | 54.6 (35.3) | 0.92x | 3.7 (2.4) | 4.2 (2.7) | 49.0 (31.7) |
-| `frame_alloc_free` | 109.6 (70.8) | 115.4 (74.5) | 109.9 (71.0) | 1.00x | 9.7 (6.3) | 10.1 (6.5) | 109.9 (71.0) |
-| `pte_map` | 48.7 (31.5) | 52.2 (33.8) | 62.9 (40.6) | 0.93x | 5.5 (3.6) | 4.5 (2.9) | 48.9 (31.6) |
-| `ipc_send_recv` | 97.1 (62.7) | 101.8 (65.8) | 107.2 (69.2) | 0.95x | 5.8 (3.8) | 6.8 (4.4) | 97.1 (62.7) |
-| `cap_mint_check_revoke` | 140.8 (90.9) | 143.7 (92.8) | 151.7 (98.0) | 0.98x | 7.9 (5.1) | 9.6 (6.2) | 145.9 (94.3) |
+- **`null`:**
+  - **`aos_kvm` cyc (ns):** 55.7 (36.0)
+  - **`c_kvm` cyc (ns):** 55.8 (36.0)
+  - **`c_noipa_kvm` cyc (ns):** 55.9 (36.1)
+  - **`aos/best_c`:** 1.00x
+  - **`aos_direct`:** 2.7 (1.7)
+  - **`c_direct`:** 3.7 (2.4)
+  - **`aos_before_kvm`:** 55.6 (35.9)
+- **`cap_check`:**
+  - **`aos_kvm` cyc (ns):** 49.1 (31.7)
+  - **`c_kvm` cyc (ns):** 53.6 (34.7)
+  - **`c_noipa_kvm` cyc (ns):** 54.6 (35.3)
+  - **`aos/best_c`:** 0.92x
+  - **`aos_direct`:** 3.7 (2.4)
+  - **`c_direct`:** 4.2 (2.7)
+  - **`aos_before_kvm`:** 49.0 (31.7)
+- **`frame_alloc_free`:**
+  - **`aos_kvm` cyc (ns):** 109.6 (70.8)
+  - **`c_kvm` cyc (ns):** 115.4 (74.5)
+  - **`c_noipa_kvm` cyc (ns):** 109.9 (71.0)
+  - **`aos/best_c`:** 1.00x
+  - **`aos_direct`:** 9.7 (6.3)
+  - **`c_direct`:** 10.1 (6.5)
+  - **`aos_before_kvm`:** 109.9 (71.0)
+- **`pte_map`:**
+  - **`aos_kvm` cyc (ns):** 48.7 (31.5)
+  - **`c_kvm` cyc (ns):** 52.2 (33.8)
+  - **`c_noipa_kvm` cyc (ns):** 62.9 (40.6)
+  - **`aos/best_c`:** 0.93x
+  - **`aos_direct`:** 5.5 (3.6)
+  - **`c_direct`:** 4.5 (2.9)
+  - **`aos_before_kvm`:** 48.9 (31.6)
+- **`ipc_send_recv`:**
+  - **`aos_kvm` cyc (ns):** 97.1 (62.7)
+  - **`c_kvm` cyc (ns):** 101.8 (65.8)
+  - **`c_noipa_kvm` cyc (ns):** 107.2 (69.2)
+  - **`aos/best_c`:** 0.95x
+  - **`aos_direct`:** 5.8 (3.8)
+  - **`c_direct`:** 6.8 (4.4)
+  - **`aos_before_kvm`:** 97.1 (62.7)
+- **`cap_mint_check_revoke`:**
+  - **`aos_kvm` cyc (ns):** 140.8 (90.9)
+  - **`c_kvm` cyc (ns):** 143.7 (92.8)
+  - **`c_noipa_kvm` cyc (ns):** 151.7 (98.0)
+  - **`aos/best_c`:** 0.98x
+  - **`aos_direct`:** 7.9 (5.1)
+  - **`c_direct`:** 9.6 (6.2)
+  - **`aos_before_kvm`:** 145.9 (94.3)
 
 </details>
 
@@ -107,18 +147,16 @@ All 5 functional workloads stay below `1.000x` after the hardening. Every before
 
 ## Files
 
-| File | Role |
-| --- | --- |
-| [`kvm_os_bench.c`](kvm_os_bench.c) | VMM and guest: pre-`/dev/kvm` validate-then-copy ELF64 loader (embedded image or `--kernel`), strict offsets loader and CLI, W^X paging, guest CPUID gate and CR4 hardening, Ring-3 witnesses, SREGS/MSR attestation, fail-closed `KVM_EXIT_IO`, host Linux arms, S1 probes and differential fuzz |
-| [`kvm_policy.h`](kvm_policy.h) | Shared pure host policy: `KVM_EXIT_IO` port/direction/width rules, overflow-safe `kvm_run` payload bounds, strict CLI parsers, `EXIT_NO_KVM` |
-| [`kvm_policy_test.c`](kvm_policy_test.c) | Unit tests for `kvm_policy.h` (`CHECK`, never `assert`; refuses `-DNDEBUG`) |
-| [`kvm_build.aln`](kvm_build.aln) | Standalone gated build and `--check-mir WORKDIR [VERIFIER]` gate: 28/28 x86-64 and 28/28 AArch64 `--strict-unpriv` MIR, `aos.S`/`aos.elf.map`/`offsets.txt` parity, stale-output cleanup |
-| [`kvm_aos_link_test.c`](kvm_aos_link_test.c) | Links the emitted `aos.S` wrapper and calls the routines through their exported symbols |
-| [`kvm_c_kernel.h`](kvm_c_kernel.h) | Bare-metal C twin built at `-O3` with freely inlined leaves (`c_kvm`) and with leaf call boundaries kept (`c_noipa_kvm`) |
-| [`kvm_os_kernels.aln`](kvm_os_kernels.aln) | Typed Alien-S handlers, x86-64 ELF emitter, both MIR dumps, routine map and export wrapper, and the verification and byte-binding gate |
-| [`kvm_os_inline.aln`](kvm_os_inline.aln) | AIR-L call-leaf inliner used by the kernel image build (re-verified before codegen) |
-| [`../run_kvm_bench.aln`](../run_kvm_bench.aln) | Driver: clears stale outputs, stages and publishes verified images, pools samples, checks checksums, and optionally writes JSON |
-| [`../../../tests/run_os_kvm_test.aln`](../../../tests/run_os_kvm_test.aln) | Standalone K1 hardening and functional regression suite (`--require-kvm`) |
+- **[`kvm_os_bench.c`](kvm_os_bench.c):** VMM and guest: pre-`/dev/kvm` validate-then-copy ELF64 loader (embedded image or `--kernel`), strict offsets loader and CLI, W^X paging, guest CPUID gate and CR4 hardening, Ring-3 witnesses, SREGS/MSR attestation, fail-closed `KVM_EXIT_IO`, host Linux arms, S1 probes and differential fuzz
+- **[`kvm_policy.h`](kvm_policy.h):** Shared pure host policy: `KVM_EXIT_IO` port/direction/width rules, overflow-safe `kvm_run` payload bounds, strict CLI parsers, `EXIT_NO_KVM`
+- **[`kvm_policy_test.c`](kvm_policy_test.c):** Unit tests for `kvm_policy.h` (`CHECK`, never `assert`; refuses `-DNDEBUG`)
+- **[`kvm_build.aln`](kvm_build.aln):** Standalone gated build and `--check-mir WORKDIR [VERIFIER]` gate: 28/28 x86-64 and 28/28 AArch64 `--strict-unpriv` MIR, `aos.S`/`aos.elf.map`/`offsets.txt` parity, stale-output cleanup
+- **[`kvm_aos_link_test.c`](kvm_aos_link_test.c):** Links the emitted `aos.S` wrapper and calls the routines through their exported symbols
+- **[`kvm_c_kernel.h`](kvm_c_kernel.h):** Bare-metal C twin built at `-O3` with freely inlined leaves (`c_kvm`) and with leaf call boundaries kept (`c_noipa_kvm`)
+- **[`kvm_os_kernels.aln`](kvm_os_kernels.aln):** Typed Alien-S handlers, x86-64 ELF emitter, both MIR dumps, routine map and export wrapper, and the verification and byte-binding gate
+- **[`kvm_os_inline.aln`](kvm_os_inline.aln):** AIR-L call-leaf inliner used by the kernel image build (re-verified before codegen)
+- **[`../run_kvm_bench.aln`](../run_kvm_bench.aln):** Driver: clears stale outputs, stages and publishes verified images, pools samples, checks checksums, and optionally writes JSON
+- **[`../../../tests/run_os_kvm_test.aln`](../../../tests/run_os_kvm_test.aln):** Standalone K1 hardening and functional regression suite (`--require-kvm`)
 
 ## Method
 

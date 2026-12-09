@@ -82,29 +82,67 @@
     (let ((p (at b 1)) (q (at b 0)))
       (d/sysid-tabulate (fx* n p) cap (lambda ((i i64)) -> f64 (feature x (fx* (fx/ i p) q) b (fxmod i p))))))
 
-  ;; One monomial column for samples r..n-1: up to five factor lanes multiplied in monomial's order from 1.0.
-  (def- mono-col ((x f64-vec) (q i64) (p i64) (f i64) (r i64) (n i64) (c i64) (i1 i64) (i2 i64) (i3 i64) (i4 i64) (i5 i64)
-                  (out !f64-vec)) -> !f64-vec
-    (if (fx= r n) out
-      (let* ((o (fx* r q)) (v1 (if (fx> c 0) (f64* 1.0 (f64-vec-ref x (fx+ o i1))) 1.0))
-             (v2 (if (fx> c 1) (f64* v1 (f64-vec-ref x (fx+ o i2))) v1)) (v3 (if (fx> c 2) (f64* v2 (f64-vec-ref x (fx+ o i3))) v2))
-             (v4 (if (fx> c 3) (f64* v3 (f64-vec-ref x (fx+ o i4))) v3)) (v5 (if (fx> c 4) (f64* v4 (f64-vec-ref x (fx+ o i5))) v4)))
-        (mono-col x q p f (fx+ r 1) n c i1 i2 i3 i4 i5 (f64-vec-set out (fx+ (fx* r p) f) v5)))))
+  ;; Constant 1.0 monomial column for samples r..n-1 (#505 BCE).
+  (def- mono-c0 ((p i64) (f i64) (r i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= r n) out (mono-c0 p f (fx+ r 1) n (f64-vec-set out (fx+ (fx* r p) f) 1.0))))
 
-  ;; One sinusoidal column for samples r..n-1 through the per-lane feature evaluator.
+  ;; Degree-1 monomial column for samples r..n-1 (#505 BCE).
+  (def- mono-c1 ((x f64-vec) (q i64) (p i64) (f i64) (r i64) (n i64) (i1 i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= r n) out
+      (mono-c1 x q p f (fx+ r 1) n i1 (f64-vec-set out (fx+ (fx* r p) f) (f64* 1.0 (f64-vec-ref x (fx+ (fx* r q) i1)))))))
+
+  ;; Degree-2 monomial column for samples r..n-1 (#505 BCE).
+  (def- mono-c2 ((x f64-vec) (q i64) (p i64) (f i64) (r i64) (n i64) (i1 i64) (i2 i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= r n) out
+      (let ((o (fx* r q)))
+        (mono-c2 x q p f (fx+ r 1) n i1 i2
+                 (f64-vec-set out (fx+ (fx* r p) f)
+                              (f64* (f64* 1.0 (f64-vec-ref x (fx+ o i1))) (f64-vec-ref x (fx+ o i2))))))))
+
+  ;; Degree-3 monomial column for samples r..n-1 (#505 BCE).
+  (def- mono-c3 ((x f64-vec) (q i64) (p i64) (f i64) (r i64) (n i64) (i1 i64) (i2 i64) (i3 i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= r n) out
+      (let* ((o (fx* r q)) (v2 (f64* (f64* 1.0 (f64-vec-ref x (fx+ o i1))) (f64-vec-ref x (fx+ o i2)))))
+        (mono-c3 x q p f (fx+ r 1) n i1 i2 i3
+                 (f64-vec-set out (fx+ (fx* r p) f) (f64* v2 (f64-vec-ref x (fx+ o i3))))))))
+
+  ;; Degree-4 monomial column for samples r..n-1 (#505 BCE).
+  (def- mono-c4 ((x f64-vec) (q i64) (p i64) (f i64) (r i64) (n i64) (i1 i64) (i2 i64) (i3 i64) (i4 i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= r n) out
+      (let* ((o (fx* r q))
+             (v3 (f64* (f64* (f64* 1.0 (f64-vec-ref x (fx+ o i1))) (f64-vec-ref x (fx+ o i2))) (f64-vec-ref x (fx+ o i3)))))
+        (mono-c4 x q p f (fx+ r 1) n i1 i2 i3 i4
+                 (f64-vec-set out (fx+ (fx* r p) f) (f64* v3 (f64-vec-ref x (fx+ o i4))))))))
+
+  ;; Degree-5 monomial column for samples r..n-1 (#505 BCE).
+  (def- mono-c5 ((x f64-vec) (q i64) (p i64) (f i64) (r i64) (n i64) (i1 i64) (i2 i64) (i3 i64) (i4 i64) (i5 i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= r n) out
+      (let* ((o (fx* r q))
+             (v4 (f64* (f64* (f64* (f64* 1.0 (f64-vec-ref x (fx+ o i1))) (f64-vec-ref x (fx+ o i2)))
+                             (f64-vec-ref x (fx+ o i3))) (f64-vec-ref x (fx+ o i4)))))
+        (mono-c5 x q p f (fx+ r 1) n i1 i2 i3 i4 i5
+                 (f64-vec-set out (fx+ (fx* r p) f) (f64* v4 (f64-vec-ref x (fx+ o i5))))))))
+
+  ;; One sinusoidal column for samples r..n-1 through the per-lane feature evaluator (#505 BCE).
   (def- wave-col ((x f64-vec) (b Basis) (q i64) (p i64) (f i64) (r i64) (n i64) (out !f64-vec)) -> !f64-vec
-    (if (fx= r n) out (wave-col x b q p f (fx+ r 1) n (f64-vec-set out (fx+ (fx* r p) f) (feature x (fx* r q) b f)))))
+    (if (fx>= r n) out (wave-col x b q p f (fx+ r 1) n (f64-vec-set out (fx+ (fx* r p) f) (feature x (fx* r q) b f)))))
 
-  ;; Fills columns f.. of the design; a monomial word's base-(q+1) digits give its factors, least significant first.
+  ;; Fills columns f.. of the design dispatching each monomial to its branchless degree-specialized BCE kernel.
   (def- design-cols ((x f64-vec) (n i64) (b Basis) (f i64) (out !f64-vec)) -> f64-vec
     (let* ((q (at b 0)) (p (at b 1)) (code (at b 2)) (r (fx+ q 1)))
-      (cond ((fx= f p) out)
+      (cond ((fx>= f p) out)
             ((fx>= f (len code)) (design-cols x n b (fx+ f 1) (wave-col x b q p f 0 n out)))
             (t (let* ((k0 (i64-vec-ref code f)) (k1 (fx/ k0 r)) (k2 (fx/ k1 r)) (k3 (fx/ k2 r)) (k4 (fx/ k3 r))
-                      (c (cond ((fx= k0 0) 0) ((fx= k1 0) 1) ((fx= k2 0) 2) ((fx= k3 0) 3) ((fx= k4 0) 4) (t 5))))
+                      (i1 (fx- (fxmod k0 r) 1)) (i2 (fx- (fxmod k1 r) 1)) (i3 (fx- (fxmod k2 r) 1))
+                      (i4 (fx- (fxmod k3 r) 1)) (i5 (fx- (fxmod k4 r) 1)))
                  (design-cols x n b (fx+ f 1)
-                   (mono-col x q p f 0 n c (fx- (fxmod k0 r) 1) (fx- (fxmod k1 r) 1) (fx- (fxmod k2 r) 1)
-                     (fx- (fxmod k3 r) 1) (fx- (fxmod k4 r) 1) out)))))))
+                   (cond
+                     ((fx= k0 0) (mono-c0 p f 0 n out))
+                     ((fx= k1 0) (mono-c1 x q p f 0 n i1 out))
+                     ((fx= k2 0) (mono-c2 x q p f 0 n i1 i2 out))
+                     ((fx= k3 0) (mono-c3 x q p f 0 n i1 i2 i3 out))
+                     ((fx= k4 0) (mono-c4 x q p f 0 n i1 i2 i3 i4 out))
+                     (t (mono-c5 x q p f 0 n i1 i2 i3 i4 i5 out)))))))))
 
   ;; The design of design, column by column without per-lane integer division (degree at most five).
   (def- fast-design ((x f64-vec) (n i64) (b Basis) (cap i64)) -> f64-vec
@@ -207,24 +245,30 @@
   (def- all-features ((i i64) (out (list i64))) -> (list i64)
     (if (fx< i 0) out (all-features (fx- i 1) (cons i out))))
 
-  ;; Scatters a restricted solve back into a dense coefficient column with exact zeros.
-  (def- scatter ((out !f64-vec) (ix (vec i64)) (v f64-vec) (i i64)) -> f64-vec
-    (if (fx= i (len ix)) out
-      (scatter (f64-vec-set out (at ix i) (f64-vec-ref v i)) ix v (fx+ i 1))))
+  ;; Scatters a restricted solve back into a dense coefficient column with exact zeros (#505 BCE).
+  (def- scatter ((out !f64-vec) (ix (vec i64)) (v f64-vec) (i i64) (k i64)) -> f64-vec
+    (if (fx>= i k) out (scatter (f64-vec-set out (at ix i) (f64-vec-ref v i)) ix v (fx+ i 1) k)))
 
-  ;; Copies the active columns ix of sample rows r..n-1 into a k-wide matrix.
-  (def- aug-rows ((a f64-vec) (p i64) (ix (vec i64)) (k i64) (r i64) (j i64) (n i64) (out !f64-vec)) -> !f64-vec
-    (cond ((fx= r n) out)
-          ((fx= j k) (aug-rows a p ix k (fx+ r 1) 0 n out))
-          (t (aug-rows a p ix k r (fx+ j 1) n (f64-vec-set out (fx+ (fx* r k) j) (f64-vec-ref a (fx+ (fx* r p) (at ix j))))))))
+  ;; Copies one active column j (source col col-j) across all n rows into out[r*k + j] (#505 BCE).
+  (def- aug-col-rows! ((a f64-vec) (p i64) (col-j i64) (k i64) (j i64) (r i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= r n) out
+      (aug-col-rows! a p col-j k j (fx+ r 1) n (f64-vec-set out (fx+ (fx* r k) j) (f64-vec-ref a (fx+ (fx* r p) col-j))))))
 
-  ;; Writes the ridge diagonal of the k appended rows.
+  ;; Copies the active columns ix of sample rows 0..n-1 into a k-wide matrix column by column (hoists ix lookup).
+  (def- aug-rows ((a f64-vec) (p i64) (ix (vec i64)) (k i64) (j i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j k) out (aug-rows a p ix k (fx+ j 1) n (aug-col-rows! a p (at ix j) k j 0 n out))))
+
+  ;; Copies contiguous matrix a[0..n) into the prefix of an augmented ridge buffer (#505 BCE).
+  (def- copy-pfx! ((a f64-vec) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out (copy-pfx! a (fx+ i 1) n (f64-vec-set out i (f64-vec-ref a i)))))
+
+  ;; Writes the ridge diagonal of the k appended rows (#505 BCE).
   (def- aug-ridge ((out !f64-vec) (n i64) (k i64) (j i64) (extra i64) (ridge f64)) -> f64-vec
-    (if (fx= j extra) out (aug-ridge (f64-vec-set out (fx+ (fx* (fx+ n j) k) j) ridge) n k (fx+ j 1) extra ridge)))
+    (if (fx>= j extra) out (aug-ridge (f64-vec-set out (fx+ (fx* (fx+ n j) k) j) ridge) n k (fx+ j 1) extra ridge)))
 
-  ;; Copies the first n lanes of y into a zero-padded buffer of the given length.
+  ;; Copies the first n lanes of y into a zero-padded buffer of the given length (#505 BCE).
   (def- pad ((y f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i n) out (pad y (fx+ i 1) n (f64-vec-set out i (f64-vec-ref y i)))))
+    (if (fx>= i n) out (pad y (fx+ i 1) n (f64-vec-set out i (f64-vec-ref y i)))))
 
   ;; Checks the target the way sysid-ls does before it factors the design.
   (def- target-ok? ((z f64-vec) (rows i64) (k i64) (cap i64)) -> bool
@@ -234,19 +278,25 @@
   (def- rank-above ((s f64-vec) (cut f64) (i i64)) -> i64
     (if (and (fx< i (len s)) (f64> (f64-vec-ref s i) cut)) (rank-above s cut (fx+ i 1)) i))
 
-  ;; Leading k columns of U (row stride w) for rows r..h-1.
-  (def- u-cols ((u f64-vec) (w i64) (k i64) (r i64) (c i64) (h i64) (out !f64-vec)) -> f64-vec
-    (cond ((fx= r h) out)
-          ((fx= c k) (u-cols u w k (fx+ r 1) 0 h out))
-          (t (u-cols u w k r (fx+ c 1) h (f64-vec-set out (fx+ (fx* r k) c) (f64-vec-ref u (fx+ (fx* r w) c)))))))
+  ;; Extracts U^T row-wise (k x rows) directly from U (rows x w) in one pass, eliminating c/mat-t-mul transposes.
+  (def- u-trans-row! ((u f64-vec) (w i64) (rows i64) (r i64) (c i64) (k i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= c k) out
+      (u-trans-row! u w rows r (fx+ c 1) k (f64-vec-set out (fx+ (fx* c rows) r) (f64-vec-ref u (fx+ (fx* r w) c))))))
 
-  ;; Rows r..k-1 of Sigma^-1 V^T (width p).
-  (def- v-rows ((v f64-vec) (s f64-vec) (p i64) (r i64) (c i64) (k i64) (out !f64-vec)) -> f64-vec
-    (cond ((fx= r k) out)
-          ((fx= c p) (v-rows v s p (fx+ r 1) 0 k out))
-          (t (let ((i (fx+ (fx* r p) c))) (v-rows v s p r (fx+ c 1) k (f64-vec-set out i (f64/ (f64-vec-ref v i) (f64-vec-ref s r))))))))
+  ;; Outer loop extracting U^T (k x h) from leading k columns of U (h x w).
+  (def- u-trans ((u f64-vec) (w i64) (k i64) (r i64) (h i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= r h) out (u-trans u w k (fx+ r 1) h (u-trans-row! u w h r 0 k out))))
 
-  ;; The SVD, numerical rank and thin factors sysid-ls forms for the design q (rows x p); Err is the SVD's own.
+  ;; Builds V * Sigma^-1 (p x k) directly transposed from V^T (width p), eliminating c/mat-t-mul transpose.
+  (def- v-div-t-row! ((v f64-vec) (sr f64) (r i64) (k i64) (roff i64) (c i64) (p i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= c p) out
+      (v-div-t-row! v sr r k roff (fx+ c 1) p (f64-vec-set out (fx+ (fx* c k) r) (f64/ (f64-vec-ref v (fx+ roff c)) sr)))))
+
+  ;; Outer loop building V * Sigma^-1 (p x k) from V^T and singular values s.
+  (def- v-div-t ((v f64-vec) (s f64-vec) (p i64) (r i64) (k i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= r k) out (v-div-t v s p (fx+ r 1) k (v-div-t-row! v (f64-vec-ref s r) r k (fx* r p) 0 p out))))
+
+  ;; The SVD, numerical rank and transposed thin factors (U^T, V*Sigma^-1) for zero-transpose solves.
   (def- factor ((q f64-vec) (rows i64) (p i64) (cap i64)) -> (r/Result (tuple i64 f64-vec f64-vec) str)
     (match (d/sysid-svd q rows p cap)
       ((r/Err e) (r/Err e))
@@ -254,39 +304,49 @@
        (let* ((s (ld/svdresult-s sv)) (k (rank-above s (f64* 1.0e-13 (f64-vec-ref s 0)) 0)) (w (len s)))
          (if (fx= k 0) (let (((z (tuple i64 f64-vec f64-vec)) (vec 0 s s))) (r/Ok z))
            (let (((z (tuple i64 f64-vec f64-vec))
-                  (vec k (u-cols (lc/matrix-data (ld/svdresult-u sv)) w k 0 0 rows (f64-vec-make (fx* rows k) 0.0))
-                    (v-rows (lc/matrix-data (ld/svdresult-vt sv)) s p 0 0 k (f64-vec-make (fx* k p) 0.0)))))
+                  (vec k (u-trans (lc/matrix-data (ld/svdresult-u sv)) w k 0 rows (f64-vec-make (fx* rows k) 0.0))
+                    (v-div-t (lc/matrix-data (ld/svdresult-vt sv)) s p 0 k (f64-vec-make (fx* k p) 0.0)))))
              (r/Ok z)))))))
 
-  ;; The full-support ridge problem's factor, shared by every target's first solve (the values sysid-ls would form
-  ;; for each target), computed once per fit.
+  ;; The full-support ridge problem's factor, shared by every target's first solve, computed once per fit.
   (def- full-factor ((a f64-vec) (n i64) (p i64) (alpha f64) (cap i64)) -> (r/Result (tuple i64 f64-vec f64-vec) str)
-    (let* ((extra (if (f64> alpha 0.0) p 0)) (rows (fx+ n extra)) (size (d/sysid-cells rows p cap)))
-      (if (fx< size 0) (r/Err "sysid: SINDy ridge workspace exceeds limits")
-        (let (((ix (vec i64)) (apply vec (all-features (fx- p 1) nil))))
-          (factor (aug-ridge (aug-rows a p ix p 0 0 n (f64-vec-make size 0.0)) n p 0 extra (f64sqrt alpha)) rows p cap)))))
+    (let* ((extra (if (f64> alpha 0.0) p 0))
+           (rows (fx+ n extra))
+           (size (d/sysid-cells rows p cap)))
+      (cond
+        ((fx< size 0) (r/Err "sysid: SINDy ridge workspace exceeds limits"))
+        ((fx= extra 0) (factor a rows p cap))
+        (t
+         (factor (aug-ridge (copy-pfx! a 0 (fx* n p) (f64-vec-make size 0.0)) n p 0 extra (f64sqrt alpha)) rows p cap)))))
 
-  ;; Ridge via an augmented design, so the condition number is not squared by a Gram matrix. This is sysid-ls on the
-  ;; augmented system (target check, SVD, rank-truncated solve); the full-support call reuses the fit's factor ff.
+  ;; Ridge via an augmented design: reuses ff via zero-transpose mat-vec when present, else calls fast d/sysid-ls.
   (def- restricted ((a f64-vec) (y f64-vec) (n i64) (p i64) (active (list i64)) (alpha f64) (cap i64)
-                    (ff (? (r/Result (tuple i64 f64-vec f64-vec) str))))
-    -> (r/Result f64-vec str)
-    (let* ((k (len active)) (extra (if (f64> alpha 0.0) k 0)) (rows (fx+ n extra)))
+                    (ff (? (r/Result (tuple i64 f64-vec f64-vec) str)))) -> (r/Result f64-vec str)
+    (let* ((k (len active))
+           (extra (if (f64> alpha 0.0) k 0))
+           (rows (fx+ n extra)))
       (cond
         ((fx= k 0) (r/Ok (f64-vec-make p 0.0)))
         ((fx< (d/sysid-cells rows k cap) 0) (r/Err "sysid: SINDy ridge workspace exceeds limits"))
-        (t (let* (((ix (vec i64)) (apply vec active)) (z (if (fx= extra 0) y (pad y 0 n (f64-vec-make rows 0.0)))))
-             (if (not (target-ok? z rows k cap)) (r/Err "sysid: invalid least squares workspace")
-               (match (if (null ff)
-                        (factor (aug-ridge (aug-rows a p ix k 0 0 n (f64-vec-make (fx* rows k) 0.0)) n k 0 extra (f64sqrt alpha))
-                          rows k cap)
-                        ff)
-                 ((r/Err e) (r/Err e))
-                 ((r/Ok f)
-                  (if (fx= (at f 0) 0) (r/Ok (scatter (f64-vec-make p 0.0) ix (f64-vec-make k 0.0) 0))
-                    (let ((x (c/mat-t-mul (at f 2) (c/mat-t-mul (at f 1) z (at f 0) rows 1) k (at f 0) 1)))
-                      (if (d/sysid-shape? x k 1 cap) (r/Ok (scatter (f64-vec-make p 0.0) ix x 0))
-                        (r/Err "sysid: nonfinite least squares"))))))))))))
+        (t
+         (let* (((ix (vec i64)) (apply vec active))
+                (z (if (fx= extra 0) y (pad y 0 n (f64-vec-make rows 0.0)))))
+           (cond
+             ((not (target-ok? z rows k cap))
+              (r/Err "sysid: invalid least squares workspace"))
+             ((null ff)
+              (let ((q (aug-ridge (aug-rows a p ix k 0 n (f64-vec-make (fx* rows k) 0.0)) n k 0 extra (f64sqrt alpha))))
+                (match (d/sysid-ls q z rows k 1 cap nil)
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok x) (r/Ok (scatter (f64-vec-make p 0.0) ix x 0 k))))))
+             (t
+              (match ff
+                ((r/Err e) (r/Err e))
+                ((r/Ok f)
+                 (if (fx= (at f 0) 0) (r/Ok (scatter (f64-vec-make p 0.0) ix (f64-vec-make k 0.0) 0 k))
+                   (let ((x (c/mat-vec (at f 2) (c/mat-vec (at f 1) z (at f 0) rows) k (at f 0))))
+                     (if (d/sysid-shape? x k 1 cap) (r/Ok (scatter (f64-vec-make p 0.0) ix x 0 k))
+                       (r/Err "sysid: nonfinite least squares")))))))))))))
 
   ;; Fits repeatedly on shrinking supports, and optionally debiases on the retained support.
   (def- threshold-loop ((a f64-vec) (y f64-vec) (n i64) (p i64) (ix (list i64)) (alpha f64)

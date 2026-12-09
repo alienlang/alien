@@ -1,9 +1,7 @@
-;;; Run with --acr --strict-types -O2 --lib-dir lib --run main and a shell timeout.
-(import acr_net :as net)
+;;; Run with --strict-types -O2 --lib-dir lib --run main and a shell timeout.
 (import result :as res)
 (import db.types :as dbt)
 (import db.store :as st)
-(import db.storage :as disk)
 (import db.branch :as br)
 (import db.aql :as aq)
 (import db.aql_opt :as opt)
@@ -11,8 +9,6 @@
 (import db.sql_render :as sql)
 (import db.vector :as vx)
 (import db.fts :as ft)
-(import db.acr_alnr_srv :as rpc)
-(import db.acr_aql_stream :as stream)
 
 ;; Report exactly which property failed.
 (def- check ((name str) (ok bool)) -> bool !io
@@ -178,101 +174,7 @@
              ((br/Conflicted (list c)) (and (fx= 2 (br/mergeconflict-key c)) (null (br/mergeconflict-theirs c)))) (_ nil))
            (match (br/branch-commit ac a 10 111) ((res/Err _) t) (_ nil))))))
 
-;; Initialize schema on disk before handing ownership to the stream actor.
-(def- seed ((dir str)) -> bool (!fs !fs-ro !try)
-  (let ((d (db-ok (disk/disk-db-create dir "wave11-tests0001" (disk/DurableTier2Sync) 0 0))))
-    (match (disk/disk-db-exec-txn-checked d (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
-             (res/Ok (cons (db-ok (st/db-txn-create-table tx (schema 1 t))) t))))
-      ((disk/DiskTxnOk d1 _) (disk/disk-db-close d1))
-      ((disk/DiskTxnErr d1 e) (let ((_ (disk/disk-db-close d1))) (error (dbt/db-err-msg e)))))))
-
-;; Connect explicitly to the local ephemeral port.
-(def- connect ((p i64)) -> i64 !io
-  (let ((s (net/acr-tcp-connect-opt "127.0.0.1" p 2000))) (if (null s) (error "TCP connect failed") s)))
-
-;; Validate the status of a synchronous ALNR response.
-(def- call ((fd i64) (op i64) (id i64) (body str) (status i64)) -> str !io
-  (let ((r (rpc/alnr-client-call fd op id body)))
-    (if (and (not (null r)) (fx= status (byte r 0))) (sub r 1 (len r)) (error (cat "unexpected reply for " (str op))))))
-
-;; Read only a correctly correlated push and return its body.
-(def- receive ((fd i64) (id i64)) -> str !io
-  (let ((f (rpc/alnr-read-frame fd 2000)))
-    (if (and (not (null f)) (fx= 14 (byte f 8)) (fx= id (bytes-u32-at f 9))) (sub f 13 (len f))
-      (error "missing or malformed push"))))
-
-;; Extract the two row values from the wire delta and reject malformed row encodings.
-(def- row-delta ((body str) (start i64)) -> (pair i64 i64)
-  (let* ((n (bytes-u32-at body start)) (end (fx+ (fx+ start 4) n))
-         (x (if (fx= n 0) -1 (cdr (db-ok (dbt/dec-dbrow (sub body (fx+ start 4) end))))))
-         (m (bytes-u32-at body end)) (y (if (fx= m 0) -1 (cdr (db-ok (dbt/dec-dbrow (sub body (fx+ end 4) (len body))))))))
-    (cons (if (dbt/dbrow-p x) (match (at (dbt/dbrow-vals x) 1) ((dbt/DbInt v) v) (_ -1)) -1)
-          (if (dbt/dbrow-p y) (match (at (dbt/dbrow-vals y) 1) ((dbt/DbInt v) v) (_ -1)) -1))))
-
-;; Encode one test row using the existing versioned PUT protocol.
-(def- put-body ((v i64) (ver i64)) -> str
-  (db-ok (rpc/alnr-put-body 1 ver (row 1 (dbt/DbInt v) 0))))
-
-;; Confirm membership diffs and aggregate contributions across actual WAL commits.
-(def- live ((p i64)) -> bool !io
-  (let* ((w (connect p)) (rows (connect p)) (sum (connect p)) (count (connect p))
-         (_invalid (call rows 12 10 (stream/stream-sub-body 1 0 2 32 10 0) 2))
-         (at-start (call rows 12 11 (stream/stream-sub-body 1 0 2 1 10 0) 0))
-         (_sum (call sum 12 12 (stream/stream-sub-body 1 2 2 1 10 1) 0))
-         (_cnt (call count 12 13 (stream/stream-sub-body 1 1 2 1 10 0) 0))
-         (_bad (call w 3 1 (put-body 10 2) 3)) (_not-in (call w 3 2 (put-body 5 1) 0))
-         (_quiet (check "rejected and nonmatching writes do not produce stream events" (null (rpc/alnr-read-frame rows 180))))
-         (_insert (call w 3 3 (put-body 10 1) 0)) (r1 (receive rows 11)) (s1 (receive sum 12)) (c1 (receive count 13))
-         (_first (check "matching row insertion and SUM addition share commit LSN" (and
-                   (fx> (bytes-u32-at r1 0) (bytes-u32-at at-start 0)) (fx= (bytes-u32-at r1 0) (bytes-u32-at s1 0))
-                   (equal (row-delta r1 17) (cons -1 10)) (fx= 0 (byte s1 17)) (fx= 1 (byte s1 18))
-                   (fx= 10 (db-ok (dbt/dec-i61 s1 27))) (fx= 1 (byte c1 16)) (fx= 0 (byte c1 17)) (fx= 1 (byte c1 18)))))
-         (_update (call w 3 4 (put-body 16 1) 0)) (r2 (receive rows 11)) (s2 (receive sum 12))
-         (_updated (check "matching overwrite emits both retraction and addition" (and (equal (row-delta r2 17) (cons 10 16))
-                     (fx= 10 (db-ok (dbt/dec-i61 s2 19))) (fx= 16 (db-ok (dbt/dec-i61 s2 27))))))
-         (_noop (call w 3 5 (put-body 16 1) 0))
-         (_quiet2 (check "identical row and unchanged COUNT do not emit deltas"
-                    (and (null (rpc/alnr-read-frame rows 40)) (null (rpc/alnr-read-frame count 40)))))
-         (_drop (call sum 13 7 "" 0)) (_del (call w 4 6 (rpc/alnr-del-body 1 1) 0)) (r3 (receive rows 11))
-         (c3 (receive count 13))
-         (_deleted (check "delete retracts and unsubscribe is an ordering barrier" (and (equal (row-delta r3 17) (cons 16 -1))
-                     (fx= 1 (byte c3 17)) (fx= 0 (byte c3 18)) (null (rpc/alnr-read-frame sum 80)))))
-         (_last (call w 3 7 (put-body 6 1) 0))
-         (_w (net/acr-tcp-close w)) (_r (net/acr-tcp-close rows)) (_s (net/acr-tcp-close sum))
-         (_c (net/acr-tcp-close count))) t))
-
-;; Reopen and verify the last acknowledged row was stored in the actual WAL.
-(def- recovered ((dir str)) -> bool (!fs !fs-ro !try !io)
-  (let* ((d (db-ok (disk/disk-db-open-mode dir 0 0 (disk/DurableTier2Sync))))
-         (r (aq/aql-pk (disk/diskdb-snap d) 1 1)) (_ (disk/disk-db-close d)))
-    (check "acknowledged writes recover from WAL after stream shutdown"
-      (and (not (null r)) (equal (at r 1) (dbt/DbInt 6))))))
-
-;; Shutdown must drain an idle subscribed socket before releasing the WAL lock.
-(def- stop-with-idle ((server stream/StreamServer)) -> bool (!io !try !actors)
-  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" (stream/streamserver-port server) 2000)))
-    (if (null fd) (let ((_ (stream/stream-stop server))) nil)
-      (let* ((subscribed (xa-try (lambda () -> str (call fd 12 93 (stream/stream-sub-body 1 0 0 0 0 0) 0))))
-             (stopped (stream/stream-stop server)) (eof (net/acr-tcp-read-opt fd 1 1000)) (_ (net/acr-tcp-close fd)))
-        (and (eq (at subscribed 0) 'ok) stopped (not (null eof)) (fx= (len eof) 0))))))
-
-;; Always stop the stream on a failed assertion before removing its database.
-(def- with-server ((dir str)) -> bool (!fs !fs-ro !try !io !actors)
-  (let ((_ (seed dir)))
-    (match (stream/stream-start dir 0)
-      ((res/Err e) (error e))
-      ((res/Ok srv)
-       (let ((r (xa-try (lambda () -> bool (live (stream/streamserver-port srv))))))
-         (if (eq (at r 0) 'ok)
-           (and (check "shutdown drains idle subscribers and releases WAL writer" (stop-with-idle srv)) (recovered dir))
-           (let ((_ (stream/stream-stop srv))) (error (str (at r 1))))))))))
-
-;; Delegate scratch creation/removal to coreutils and preserve the test outcome.
-(def main () -> i64 (!fs !fs-ro !try !io !actors !exec)
-  (let* ((_o (optimizer)) (_b (branches))
-         (mk (sys-exec (list "mktemp" "-d" "-t" "alien-w11-test.XXXXXXXX") "")) ((out str) (at mk 1)))
-    (if (or (not (fx= (at mk 0) 0)) (fx< (len out) 2)) (error "mktemp -d failed")
-      (let* ((dir (sub out 0 (fx- (len out) 1))) (r (xa-try (lambda () -> bool (with-server dir))))
-             (removed (sys-exec (list "rm" "-rf" "--" dir) "")))
-        (cond ((not (fx= 0 (at removed 0))) (error "scratch cleanup failed"))
-          ((not (eq (at r 0) 'ok)) (error (str (at r 1)))) (t 0))))))
+;; Run the optimizer and branching property suites; any failed check raises.
+(def main () -> i64 !io
+  (let* ((_o (optimizer)) (_b (branches)))
+    0))

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 48 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 47 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -328,18 +328,6 @@ def xa_acr_a64_madvise_ir():
         [sym("ret")]
     ]
 
-# Emit legacy AArch64 rt_acr_sys_epoll_wait stub solely to satisfy dead op 9 in acr-dirty-io.aln.
-# Active epoll/eventfd/getsockname AArch64 syscall stubs live in acr-reactor.aln.
-def xa_acr_a64_dio_asm_ir():
-    return [
-        [sym("lbl"), "rt_acr_sys_epoll_wait"],
-        [sym("movz"), 4, 0, 0],
-        [sym("movz"), 5, 8, 0],
-        [sym("movz"), 8, 22, 0],
-        [sym("svc"), 0],
-        [sym("ret")]
-    ]
-
 # Release an actor pin with acquire/release exclusives; tail-call recycle on the last pin.
 # local
 def xa_acr_a64_desc_release_ir():
@@ -386,7 +374,7 @@ def xa_acr_a64_clear_ir():
     __th_16 = xa_acr_a64_clear_pairs(0, 16, __th_15)
     return cons([sym("lbl"), "rt_acr_clear_desc"], __th_16)
 
-# Combine switch, polling, descriptor lifetime, and legacy syscall stubs for the native backend.
+# Combine switch, polling, descriptor lifetime, and memory syscall stubs for the native backend.
 def xa_acr_a64_switch_runtime_ir():
     return xa_append_fast(
         xa_acr_a64_switch_ir(),
@@ -398,10 +386,7 @@ def xa_acr_a64_switch_runtime_ir():
                     xa_acr_a64_poll_ir(),
                     xa_append_fast(
                         xa_acr_a64_desc_release_ir(),
-                        xa_append_fast(
-                            xa_acr_a64_clear_ir(),
-                            xa_append_fast(xa_acr_a64_madvise_ir(), xa_acr_a64_dio_asm_ir())
-                        )
+                        xa_append_fast(xa_acr_a64_clear_ir(), xa_acr_a64_madvise_ir())
                     )
                 )
             )

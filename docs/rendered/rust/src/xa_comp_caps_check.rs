@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 165 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 167 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -813,6 +813,9 @@ pub fn xa_uq_ro_2arg_p(hn: Val) -> Val {
         "f32-vec-ref",
         "i32-vec-ref",
         "u8-vec-ref",
+        "u8-vec-u16-at",
+        "u8-vec-u32-at",
+        "u8-vec-u56-at",
         "at",
         "get",
         "has",
@@ -889,11 +892,15 @@ pub fn xa_uq_fresh_ro_p(hn: Val, argc: Val) -> Val {
 }
 
 /// Index of the packed vector an in-place SIMD builtin updates while only borrowing its other arguments (the f32
-/// gather-dot builtins update their trailing out f64-vec, the f64 beam builtins and beam step their leading f64-vec
-/// and the diversity selection its leading i32-vec), else -1.
+/// gather-dot builtins update their trailing out f64-vec, the f64 beam builtins and beam step their leading f64-vec,
+/// the diversity selection its leading i32-vec and `u8-vec-blit-2d` its destination u8-vec), else -1.
 pub fn xa_uq_ro_upd_idx(hn: Val, argc: Val) -> Val {
     if ((argc == 8) && (hn == "f32-vec-dot-batch")) {
         7
+    } else if ((argc == 8) && (hn == "u8-vec-blit-2d")) {
+        0
+    } else if ((argc == 5) && (hn == "u8-vec-copy")) {
+        0
     } else if ((argc == 7) && (hn == "f32-vec-dot-rows")) {
         6
     } else if ((argc == 6) && al_truthy(&(xa_str_in(hn, "u8-vec-hamming-rows", "u8-vec-adc-rows")))) {
@@ -905,7 +912,7 @@ pub fn xa_uq_ro_upd_idx(hn: Val, argc: Val) -> Val {
         ((argc == 10) && (hn == "f32-vec-rng-select")) ||
         ((argc == 10) && (hn == "f32-beam-step")) ||
         ((argc == 10) && (hn == "f32-beam-search")) ||
-        ((argc == 4) && al_truthy(&(xa_str_in(hn, "i64-vec-ntt", "i64-vec-pqmul"))))) {
+        ((argc == 4) && al_truthy(&(xa_str_in(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))))) {
         0
     } else {
         -1
@@ -923,12 +930,37 @@ pub fn xa_uq_drop_nth(args: Val, tidx: Val, i: Val, acc: Val) -> Val {
     }
 }
 
-/// Evaluates an xa-uq-ro-upd-idx updater: borrow the other arguments read-only, then consume the updated f64-vec
+/// Borrow pairs `bs` without those naming variable `nm`, in order.
+pub fn xa_uq_drop_borrow_nm(bs: Val, nm: Val, acc: Val) -> Val {
+    if bs.is_none() {
+        reverse(acc)
+    } else if (tail(head(bs)) == nm) {
+        xa_uq_drop_borrow_nm(tail(bs), nm, acc)
+    } else {
+        xa_uq_drop_borrow_nm(tail(bs), nm, cons(head(bs), acc))
+    }
+}
+
+/// Borrows the sibling arguments `ro` of an xa-uq-ro-upd-idx updater must keep alive. `u8-vec-blit-2d` and
+/// `u8-vec-copy` may also read their own bare-symbol destination as the source (an in-place move/scroll): the runtime
+/// reads every source byte before the call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
+pub fn xa_uq_ro_upd_borrows(hn: Val, ro: Val, targ: Val, env: Val) -> Val {
+    let bs = xa_uq_collect_ro_borrows(ro, env, None);
+    if (al_truthy(&(xa_str_in(hn, "u8-vec-blit-2d", "u8-vec-copy"))) &&
+        symbolp(targ) &&
+        (!targ.is_none())) {
+        xa_uq_drop_borrow_nm(bs, targ.to_string(), None)
+    } else {
+        bs
+    }
+}
+
+/// Evaluates an xa-uq-ro-upd-idx updater: borrow the other arguments read-only, then consume the updated packed vector
 /// (uniqueness flows to the result, as for `f64-vec-axpy`) and reject a borrowed `!T` consumed by that target.
 pub fn xa_uq_eval_ro_upd(hn: Val, args: Val, tidx: Val, env: Val, dead: Val, uid: Val, kstk: Val, state: Val) -> Val {
     let ro = xa_uq_drop_nth(args, tidx, 0, None);
     let targ = nth(tidx, args);
-    let bs = xa_uq_collect_ro_borrows(ro, env, None);
+    let bs = xa_uq_ro_upd_borrows(hn, ro, targ, env);
     let k3 = (if bs.is_none() { kstk } else { cons(vec![sym("chk-borrows"), bs], kstk) });
     let k2 = cons(vec![sym("ro-upd-done"), env, xa_air_l_ro_upd_base(hn), hn], k3);
     xa_uq_eval_ro_args_loop(ro, env, dead, uid, cons(vec![sym("ro-upd-target"), targ, env], k2), state)
@@ -945,7 +977,16 @@ pub fn xa_uq_upd_result_base(hn: Val, vbase: Val) -> Val {
         "f32-vec"
     } else if (hn == "i32-vec-set") {
         "i32-vec"
-    } else if al_truthy(&(xa_str_in(hn, "u8-vec-set", "u8-vec-copy-str"))) {
+    } else if al_truthy(&(xa_str_in(
+        hn,
+        "u8-vec-set",
+        "u8-vec-set-u16",
+        "u8-vec-set-u32",
+        "u8-vec-set-u56",
+        "u8-vec-copy-str",
+        "u8-vec-copy-str-2d",
+        "u8-vec-fill"
+    ))) {
         "u8-vec"
     } else if (hn == "vec-set") {
         "vec"
@@ -971,9 +1012,14 @@ pub fn xa_uq_upd_target_idx(hn: Val, argc: Val) -> Val {
                 (hn == "f32-vec-set") ||
                 (hn == "i32-vec-set") ||
                 (hn == "u8-vec-set") ||
+                (hn == "u8-vec-set-u16") ||
+                (hn == "u8-vec-set-u32") ||
+                (hn == "u8-vec-set-u56") ||
                 (hn == "u8-vec-copy-str") ||
                 (hn == "map-put") ||
                 (hn == "ffi-read-f64-vec-into!"))) ||
+        ((argc == 4) && (hn == "u8-vec-fill")) ||
+        ((argc == 5) && (hn == "u8-vec-copy-str-2d")) ||
         ((argc == 2) && ((hn == "map-del") || (hn == "del")))) {
         0
     } else {
@@ -1523,7 +1569,7 @@ pub fn xa_uq_eval_call(hn: Val, args: Val, borrow_p: Val, env: Val, dead: Val, u
                     let uhit = xa_uq_utbl_get(hn, utbl);
                     let pu = (if (uhit.is_none() || tail(uhit).is_none()) { None } else { head(tail(uhit)) });
                     let ru = (if (uhit.is_none() || tail(uhit).is_none()) { None } else { tail(tail(uhit)) });
-                    let bs = xa_bor_collect_lent(args, pu, env, None);
+                    let bs = xa_bor_collect_lent(xa_nt_unproj_args(args, xa_nth_safe(4, state), None), pu, env, None);
                     let k1 = cons(vec![sym("ret-fn"), ru], kstk);
                     xa_uq_eval_fn_args(args, 0, pu, hn, env, dead, uid, (if bs.is_none() { k1 } else { cons(vec![sym("chk-borrows"), bs], k1) }), state)
                 } else {
@@ -1540,7 +1586,8 @@ pub fn xa_uq_eval_call(hn: Val, args: Val, borrow_p: Val, env: Val, dead: Val, u
                         ((argc == 2) && al_truthy(&(xa_uq_ro_2arg_p(bhn)))) ||
                         ((argc == 3) &&
                             al_truthy(&(xa_str_in(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p")))) ||
-                        ((argc == 4) && (bhn == "crc32c-u8-vec")) ||
+                        ((argc == 4) &&
+                            al_truthy(&(xa_str_in(bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update")))) ||
                         ((argc == 5) &&
                             al_truthy(&(xa_str_in(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at"))))) {
                         xa_uq_eval_ro_args(args, env, dead, uid, kstk, state)

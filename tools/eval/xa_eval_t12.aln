@@ -83,7 +83,7 @@
 
 ;; Rejects a symbolic length index that no enclosing generic header declares, so a typo never erases silently.
 (def xae-t12-chk-lenvar-scope (x tpset texpr)
-  (if (and (xae-t12-len-sym-p x) (not (has tpset (string-downcase (str x)))))
+  (if (and (xae-t12-len-sym-p x) (not (xae-lr-tp-p tpset (string-downcase (str x)))))
     (xae-raise (cat "Type error: undeclared length variable " (string-downcase (str x))
                     " in " (xae-format-sexp texpr)))
     t))

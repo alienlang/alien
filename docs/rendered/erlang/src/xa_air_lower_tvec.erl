@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 24 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 265 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_h2l_tvec_kind_str/1, xa_air_h2l_tvec_subtag/1, xa_air_h2l_tvec_scale/1, xa_air_h2l_tvec_ety/1, xa_air_h2l_tvec_float_p/1, xa_air_h2l_packed_set_kind/1, xa_air_h2l_tvec_len_kind/1, xa_air_h2l_tvec_ref_kind/7, xa_air_h2l_tvec_bits_idx_p/1, xa_air_h2l_emit_tvec_ref/12, xa_air_h2l_emit_tvec_ref_chk/12, xa_air_h2l_emit_tvec_ref_trap/12, xa_air_h2l_close_trap_call/5, xa_air_h2l_emit_tvec_ref_join/12, xa_air_h2l_emit_packed_set/7]).
+-export([xa_air_h2l_tvec_kind_str/1, xa_air_h2l_tvec_subtag/1, xa_air_h2l_tvec_scale/1, xa_air_h2l_tvec_ety/1, xa_air_h2l_tvec_float_p/1, xa_air_h2l_packed_set_kind/1, xa_air_h2l_tvec_len_kind/1, xa_air_h2l_tvec_ref_kind/7, xa_air_h2l_tvec_bits_idx_p/1, xa_air_h2l_emit_tvec_ref/12, xa_air_h2l_emit_tvec_ref_chk/12, xa_air_h2l_emit_tvec_ref_trap/12, xa_air_h2l_close_trap_call/5, xa_air_h2l_emit_tvec_ref_join/12, xa_air_h2l_emit_packed_set/7, xa_air_wproof_tbl_key/0, xa_air_wproof_tbl/1, xa_air_wproof_twin_name/1, xa_air_wproof_worker_sym_p/1, xa_air_wproof_partner/1, xa_air_wproof_k_ok_p/1, xa_air_wproof_c_ok_p/1, xa_air_wproof_ins_term/4, xa_air_wproof_canon_loop/3, xa_air_wproof_lin_canon/2, xa_air_wproof_coef/2, xa_air_wproof_solve_terms/6, xa_air_wproof_solve_at/4, xa_air_wproof_fact_mem_p/2, xa_air_wproof_facts_and/3, xa_air_wproof_facts_sub_p/2, xa_air_wproof_facts_union/2, xa_air_wproof_pos_map/3, xa_air_wproof_solve_rel/5, xa_air_wproof_solve_rels/4, xa_air_wproof_rel_eq_p/2, xa_air_wproof_rel_mem_p/2, xa_air_wproof_rels_and/3, xa_air_wproof_rels_union/2, xa_air_wproof_named_fact/2, xa_air_wproof_named_terms/3, xa_air_wproof_subst_insts/4, xa_air_wproof_lenof_insts/7, xa_air_wproof_scan_blks/6, xa_air_wproof_h_info/1, xa_air_wproof_h_eval/2, xa_air_wproof_safe_rt_p/1, xa_air_wproof_make_rt_p/1, xa_air_wproof_safe_inst_p/1, xa_air_wproof_safe_insts_p/3, xa_air_wproof_h_cond_rels/3, xa_air_wproof_edge_truth/2, xa_air_wproof_edge_rels/4, xa_air_wproof_preds_rels/7, xa_air_wproof_rels_walk/4, xa_air_wproof_h_ctor_rel/2, xa_air_wproof_ctor_rels/6, xa_air_wproof_arg_roots/3, xa_air_wproof_site_facts/6, xa_air_wproof_inst_sites/6, xa_air_wproof_blk_sites/5, xa_air_wproof_fn_sites/3, xa_air_wproof_sites_facts/5, xa_air_wproof_entry_facts/2, xa_air_wproof_entry_sites/2, xa_air_wproof_back_id_p/6, xa_air_wproof_edges_to/3, xa_air_wproof_args_id_p/3, xa_air_wproof_fact_fits_p/2, xa_air_wproof_term_idxs/2, xa_air_wproof_idxs_fit_p/2, xa_air_wproof_fit_facts/3, xa_air_wproof_mk_twin/2, xa_air_wproof_twin_facts/1, xa_air_wproof_ninsts/1, xa_air_wproof_ninsts_loop/3, xa_air_wproof_entry/5, xa_air_wproof_trial_p/3, xa_air_wproof_loop_kernel_p/1, xa_air_wproof_has_loop_p/2, xa_air_wproof_has_call_p/2, xa_air_wproof_pick_twins/5, xa_air_wproof_w3_facts/5, xa_air_wproof_peer_ren/4, xa_air_wproof_term_idx_free_p/2, xa_air_wproof_site_key/2, xa_air_wproof_retarget/7, xa_air_wproof_wits/3, xa_air_wproof_all_sites/4, xa_air_wproof_subst_of/1, xa_air_wproof_param_alias/5, xa_air_wproof_alias_ps/4, xa_air_wproof_alias_root/5, xa_air_wproof_targets/3, xa_air_wproof_map_targets/3, xa_air_wproof_live/3, xa_air_wproof_live_bodies/2, xa_air_wproof_assemble/6, xa_air_wproof_w3_rounds/6, xa_air_wproof_w3_cands/5, xa_air_wproof_w3_cand_sites/7, xa_air_wproof_twins_of/4, xa_air_wproof_fn_map/2, xa_air_wproof_site_lists/4, xa_air_wproof_analyze/2, xa_air_wproof_pre_p/2, xa_air_wproof_fn_pre_p/5, xa_air_wproof_insts_pre/6, xa_air_wproof_mark_final/1, xa_air_wproof_final_chunk/1, xa_air_wproof_final_loop/3, xa_air_wproof_final_h/2, xa_air_wproof_certify_fns/2, xa_air_wproof_claim_p/1, xa_air_wproof_params_claim_p/1, xa_air_wproof_facts_claim_p/1, xa_air_wproof_strip_facts/2, xa_air_wproof_reparam/5, xa_air_wproof_cert_facts/4, xa_air_wproof_drop_final/2, xa_air_wproof_reshape/2, xa_air_wproof_strip_ps/1, xa_air_wproof_strip_raw/1, xa_air_wproof_raw_claim_p/1, xa_air_wproof_insts_claim_p/1, xa_air_wproof_strip_insts/2, xa_air_wproof_strip_raw_loop/2, xa_air_wproof_vec_with/3, xa_air_wproof_vec_with_loop/5, xa_air_wproof_refs_cert_p/3, xa_air_wproof_refs_blks/5, xa_air_wproof_refs_insts/5, xa_air_wproof_cert_callee_p/3, xa_air_wproof_gate/2, xa_air_wproof_retarget_fn/2, xa_air_wproof_rt_blks/6, xa_air_wproof_rt_insts/7, xa_air_wproof_rt_args/2, xa_air_wproof_clause/4, xa_air_wproof_op_names/2, xa_air_wproof_seed_terms/2, xa_air_wproof_seed_cert/3, xa_air_wproof_assoc/2, xa_air_wproof_lin_put_off/4, xa_air_wproof_lin_add_off/6, xa_air_wproof_off_ub/4, xa_air_wproof_off_ub_one/4, xa_air_wproof_vec_subtag_p/1, xa_air_wproof_l_pdefs/4, xa_air_wproof_l_pdef_ps/4, xa_air_wproof_l_edges/4, xa_air_wproof_l_edge_ops/3, xa_air_wproof_l_info/1, xa_air_wproof_fi_at/2, xa_air_wproof_fi_ws/2, xa_air_wproof_l_tag0_p/4, xa_air_wproof_l_tag0_edge_p/4, xa_air_wproof_l_bits_of_p/3, xa_air_wproof_l_def/2, xa_air_wproof_rt_name/1, xa_air_wproof_imm_p/2, xa_air_wproof_l_def_blk/2, xa_air_wproof_l_vec_p/4, xa_air_wproof_l_vec_kind_p/2, xa_air_wproof_l_subtag_edge_p/4, xa_air_wproof_l_fix_p/2, xa_air_wproof_l_fix_eds_p/3, xa_air_wproof_l_fix_def_p/1, xa_air_wproof_l_noovf_p/3, xa_air_wproof_l_noovf_at/4, xa_air_wproof_l_false_edge_p/4, xa_air_wproof_nf_add/3, xa_air_wproof_nf_scale/3, xa_air_wproof_nf_scale_ts/4, xa_air_wproof_l_eval/3, xa_air_wproof_l_ev/3, xa_air_wproof_l_iev/3, xa_air_wproof_l_eval_mul/4, xa_air_wproof_l_eval_param/3, xa_air_wproof_l_eval_eds/6, xa_air_wproof_l_ieval/3, xa_air_wproof_l_ieval_add/4, xa_air_wproof_l_ieval_mul/3, xa_air_wproof_small_nf_p/1, xa_air_wproof_small_ts_p/2, xa_air_wproof_l_cond_rels/3, xa_air_wproof_l_join_rels/3, xa_air_wproof_l_join_eds/6, xa_air_wproof_l_cmp_rels/3, xa_air_wproof_l_diff_rel/2, xa_air_wproof_l_ctor_rel/2, xa_air_wproof_clause_of/1, xa_air_wproof_drop_clause/2, xa_air_wproof_wit_facts/2, xa_air_wproof_l_site_ok_p/6, xa_air_wproof_l_site/7, xa_air_wproof_worker_call_p/3, xa_air_wproof_fn_workers/2, xa_air_wproof_calls_of/1, xa_air_wproof_attr_tail/2, xa_air_wproof_names_set/2, xa_air_wproof_l_has_sites_p/2, xa_air_wproof_l_has_blks/4, xa_air_wproof_l_has_insts/4, xa_air_wproof_l_insts/9, xa_air_wproof_l_blks/7, xa_air_wproof_l_run/3, xa_air_wproof_l_check/1, xa_air_wproof_u2_ops/4, xa_air_wproof_u2_blks/6, xa_air_wproof_u2_insts/5, xa_air_wproof_verify_fns/3, xa_air_wproof_twin_map/2, xa_air_wproof_xchk/4, xa_air_wproof_triples/4, xa_air_wproof_triples_insts/3, xa_air_wproof_verify_mod/2, xa_air_wproof_verify_xmod/3, xa_air_wproof_cert_left_p/1, xa_air_wproof_cert_in_p/1, xa_air_wproof_kf_inst_p/4, xa_air_wproof_noesc_p/5, xa_air_wproof_esc_p/3, xa_air_wproof_kf_insts_p/5, xa_air_wproof_succs/4, xa_air_wproof_succ_add/3, xa_air_wproof_reach/3, xa_air_wproof_kf_p/6, xa_air_wproof_mid_kf_p/4, xa_air_wproof_anchors/6, xa_air_wproof_join_args/2, xa_air_wproof_nth_args/3, xa_air_wproof_def_pos/2, xa_air_wproof_dst_idx/3, xa_air_wproof_dsts_have_p/2, xa_air_wproof_ops_kf_p/5, xa_air_wproof_poss_kf_p/5, xa_air_wproof_shape_p/1, xa_air_wproof_any_shape_p/1, xa_air_wproof_cooked/2, xa_air_wproof_w_atom/3, xa_air_wproof_sym_of/2, xa_air_wproof_int_of/2, xa_air_wproof_obj_atoms/2, xa_air_wproof_alloc_atoms/3, xa_air_wproof_store_atoms/6, xa_air_wproof_drop_pfx/3, xa_air_wproof_uses_p/2, xa_air_wproof_vec_count/1, xa_air_wproof_atom_tail/2, xa_air_wproof_atom_mem_p/2, xa_air_wproof_atoms_sub_p/2, xa_air_wproof_atoms_union/2, xa_air_wproof_cond_atoms/4, xa_air_wproof_eq_atom/4, xa_air_wproof_probe/3]).
 
 %% Element kind name string for packed vector kind tag ('f64 'f32 'i64 'i32 'u8).
 xa_air_h2l_tvec_kind_str(Ek) ->
@@ -726,14 +726,4677 @@ xa_air_h2l_emit_packed_set(Ek, Args, KnownV, KnownI, KnownX, Dst, St) ->
     S10 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(al_car(Join), [al_car(Ret)], Src), al_cdr(Ret)),
     xa_air_h2l_open_blk(al_car(Join), [[Dst, "val", nil]], nil, S10).
 
+%% Reserved data-kinds key of the certificate table (a leading space keeps it apart from every legal data name).
+xa_air_wproof_tbl_key() ->
+    " wproof".
+
+%% Certificate table (function name -> entry) that `data-kinds` carries, or nil when the module has none.
+xa_air_wproof_tbl(Dk) ->
+    case (Dk =:= nil orelse Dk =:= []) of
+        true -> nil;
+        false -> xa_sb_get_val(xa_air_wproof_tbl_key(), Dk)
+    end.
+
+%% Name of the guard-free twin of function `nm`.
+xa_air_wproof_twin_name(Nm) ->
+    ("__air_u_" ++ Nm).
+
+%% True for a worker symbol only a certified direct call may name: a twin (`__air_u_`) or an unchecked f64 worker.
+xa_air_wproof_worker_sym_p(S) ->
+    case is_list(S) of
+        true ->
+            case string_eq_at(S, 0, "__air_u_") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    string_eq_at(S, 0, "__air_lamu_")
+            end;
+        false -> nil
+    end.
+
+%% Checked same-rep partner of worker symbol `s` (a twin's `<name>`, the raw-only `__air_lam_<name>_f64` of an
+%% unchecked f64 worker), else nil.
+xa_air_wproof_partner(S) ->
+    case (not is_list(S)) of
+        true -> nil;
+        false -> case al_truthy(string_eq_at(S, 0, "__air_u_")) of
+            true -> al_sub(S, 8, al_len(S));
+            false -> case al_truthy(string_eq_at(S, 0, "__air_lamu_")) of
+                true -> ("__air_lam_" ++ al_sub(S, 11, al_len(S)));
+                false -> nil
+            end
+        end
+    end.
+
+%% True when `n` is a canonical constant `K` the schema and the Pillar C arithmetic bound both accept.
+xa_air_wproof_k_ok_p(N) ->
+    xa_air_lin_ok_p(N).
+
+%% True when `c` is a peer coefficient `1 <= C <= 2^16`.
+xa_air_wproof_c_ok_p(C) ->
+    case al_truthy(xa_air_lin_ok_p(C)) of true -> ((C >= 1) andalso (C =< 65536)); false -> nil end.
+
+%% Insert `(k . c)` into the index-sorted term list `ts` (merging an equal index, dropping a zero sum); `acc` holds
+%% the passed smaller terms in reverse.
+xa_air_wproof_ins_term(K, C, Ts, Acc) ->
+    case (Ts =:= nil orelse Ts =:= []) of
+        true -> xa_rev_prepend(Acc, [al_cons(K, C)]);
+        false -> case (al_car(al_car(Ts)) == K) of
+            true -> Nc = (C + al_cdr(al_car(Ts))),
+            case (Nc == 0) of
+                true -> xa_rev_prepend(Acc, al_cdr(Ts));
+                false -> xa_rev_prepend(Acc, al_cons(al_cons(K, Nc), al_cdr(Ts)))
+            end;
+            false -> case (K < al_car(al_car(Ts))) of
+                true -> xa_rev_prepend(Acc, al_cons(al_cons(K, C), Ts));
+                false -> xa_air_wproof_ins_term(K, C, al_cdr(Ts), al_cons(al_car(Ts), Acc))
+            end
+        end
+    end.
+
+%% Terms `ts` renamed through `ren` (root -> index; nil keeps indices) and sorted, or 'bad for an unmapped root or a
+%% coefficient outside the Pillar C bound.
+xa_air_wproof_canon_loop(Ts, Ren, Acc) ->
+    case (Ts =:= nil orelse Ts =:= []) of
+        true -> Acc;
+        false ->
+            K0 = al_car(al_car(Ts)),
+            K = case (Ren =:= nil orelse Ren =:= []) of
+                true -> K0;
+                false -> xa_sb_get_val(K0, Ren)
+            end,
+            C = al_cdr(al_car(Ts)),
+            case ((not is_number(K)) orelse (not al_truthy(xa_air_lin_ok_p(C)))) of
+                true -> bad;
+                false -> xa_air_wproof_canon_loop(al_cdr(Ts), Ren, xa_air_wproof_ins_term(K, C, Acc, nil))
+            end
+    end.
+
+%% Pillar C canonical form of normal form `e` (`(c0 . ((root . c) ...))`) after renaming roots through the peer map
+%% `ren` and sorting the terms by index: nil when a root has no peer or a constant or coefficient leaves the
+%% xa-air-lin-ok-p bound. Two facts are equal exactly when their canonical forms are `equal`.
+xa_air_wproof_lin_canon(E, Ren) ->
+    case ((E =:= nil orelse E =:= []) orelse (not al_truthy(xa_air_lin_ok_p(al_car(E))))) of
+        true -> nil;
+        false ->
+            Ts = xa_air_wproof_canon_loop(al_cdr(E), Ren, nil),
+            case (Ts =:= bad) of
+                true -> nil;
+                false -> al_cons(al_car(E), Ts)
+            end
+    end.
+
+%% Coefficient of `root` in the Pillar C term list `ts`, 0 when absent.
+xa_air_wproof_coef(Root, Ts) ->
+    case (Ts =:= nil orelse Ts =:= []) of
+        true -> 0;
+        false -> case (al_car(al_car(Ts)) =:= Root) of
+            true -> al_cdr(al_car(Ts));
+            false -> xa_air_wproof_coef(Root, al_cdr(Ts))
+        end
+    end.
+
+%% Peer terms of `len(r) = sign*(rest)` for the solved position `i`: each other root of `ts` mapped to its argument
+%% position through `pos` with coefficient `sign*c` (which must be a valid peer coefficient), sorted; 'bad otherwise.
+xa_air_wproof_solve_terms(Ts, R, Sign, Pos, I, Acc) ->
+    case (Ts =:= nil orelse Ts =:= []) of
+        true -> Acc;
+        false -> case (al_car(al_car(Ts)) =:= R) of
+            true -> xa_air_wproof_solve_terms(al_cdr(Ts), R, Sign, Pos, I, Acc);
+            false -> J = xa_sb_get_val(al_car(al_car(Ts)), Pos),
+            C = (Sign * al_cdr(al_car(Ts))),
+            case ((not is_number(J)) orelse (J == I) orelse (not al_truthy(xa_air_wproof_c_ok_p(C)))) of
+                true -> bad;
+                false -> xa_air_wproof_solve_terms(al_cdr(Ts), R, Sign, Pos, I, xa_air_wproof_ins_term(J, C, Acc, nil))
+            end
+        end
+    end.
+
+%% Fact `(i . (K . terms))` the exact relation `d = 0` (a normal form over length roots) gives the parameter at
+%% position `i` whose argument root is `r`, peers mapped through `pos` (root -> first position): solvable only when
+%% `r` has coefficient +-1, every peer coefficient is in `1 .. 2^16`, at most 4 peers, and `K >= 0` without peers.
+xa_air_wproof_solve_at(D, R, I, Pos) ->
+    A = xa_air_wproof_coef(R, al_cdr(D)),
+    case (not ((A == 1) orelse (A == -1))) of
+        true -> nil;
+        false ->
+            Sign = case (A == 1) of
+                true -> -1;
+                false -> 1
+            end,
+            K = (Sign * al_car(D)),
+            Cn = xa_air_wproof_solve_terms(al_cdr(D), R, Sign, Pos, I, nil),
+            case (Cn =:= bad) of
+                true -> nil;
+                false -> case (not al_truthy(xa_air_wproof_k_ok_p(K))) of
+                    true -> nil;
+                    false -> case ((Cn =:= nil orelse Cn =:= []) andalso (K < 0)) of
+                        true -> nil;
+                        false -> case (xa_list_len(Cn) > 4) of
+                            true -> nil;
+                            false -> [I | al_cons(K, Cn)]
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Member test of a canonical `(I . canon)` fact in `fs`.
+xa_air_wproof_fact_mem_p(F, Fs) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> nil;
+        false -> case (al_car(Fs) =:= F) of
+            true -> true;
+            false -> xa_air_wproof_fact_mem_p(F, al_cdr(Fs))
+        end
+    end.
+
+%% Facts of `a` that `b` also holds, in `a`'s order.
+xa_air_wproof_facts_and(A, B, Acc) ->
+    case (A =:= nil orelse A =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_truthy(xa_air_wproof_fact_mem_p(al_car(A), B)) of
+            true -> xa_air_wproof_facts_and(al_cdr(A), B, al_cons(al_car(A), Acc));
+            false -> xa_air_wproof_facts_and(al_cdr(A), B, Acc)
+        end
+    end.
+
+%% True when every fact of `need` is in `have`.
+xa_air_wproof_facts_sub_p(Need, Have) ->
+    case (Need =:= nil orelse Need =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_air_wproof_fact_mem_p(al_car(Need), Have)) of
+            true -> xa_air_wproof_facts_sub_p(al_cdr(Need), Have);
+            false -> nil
+        end
+    end.
+
+%% `fs` with each fact of `xs` it lacks appended (at most 16 facts are kept).
+xa_air_wproof_facts_union(Fs, Xs) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (xa_list_len(Fs) >= 16)) of
+        true -> Fs;
+        false -> case al_truthy(xa_air_wproof_fact_mem_p(al_car(Xs), Fs)) of
+            true -> xa_air_wproof_facts_union(Fs, al_cdr(Xs));
+            false -> xa_air_wproof_facts_union(xa_append_fast(Fs, [al_car(Xs)]), al_cdr(Xs))
+        end
+    end.
+
+%% Map from each argument root of `roots` (a list, position order) to its first position.
+xa_air_wproof_pos_map(Roots, I, Acc) ->
+    case (Roots =:= nil orelse Roots =:= []) of
+        true -> Acc;
+        false -> case (is_list(al_car(Roots)) andalso (not al_truthy(xa_sb_has_p(al_car(Roots), Acc)))) of
+            true -> xa_air_wproof_pos_map(al_cdr(Roots), al_wrap((I + 1)), xa_sb_put(al_car(Roots), I, Acc));
+            false -> xa_air_wproof_pos_map(al_cdr(Roots), al_wrap((I + 1)), Acc)
+        end
+    end.
+
+%% Facts the relation `d = 0` gives every argument position `i..` of `rs` (remaining roots), consed onto `acc`.
+xa_air_wproof_solve_rel(D, Rs, I, Pos, Acc) ->
+    case (Rs =:= nil orelse Rs =:= []) of
+        true -> Acc;
+        false ->
+            F = case is_list(al_car(Rs)) of
+                true -> xa_air_wproof_solve_at(D, al_car(Rs), I, Pos);
+                false -> nil
+            end,
+            xa_air_wproof_solve_rel(
+                D,
+                al_cdr(Rs),
+                al_wrap((I + 1)),
+                Pos,
+                case ((F =:= nil orelse F =:= []) orelse al_truthy(xa_air_wproof_fact_mem_p(F, Acc))) of
+                    true -> Acc;
+                    false -> al_cons(F, Acc)
+                end
+            )
+    end.
+
+%% Facts every relation of `rels` gives the argument roots `roots` of one site.
+xa_air_wproof_solve_rels(Rels, Roots, Pos, Acc) ->
+    case (Rels =:= nil orelse Rels =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_air_wproof_solve_rels(
+                al_cdr(Rels),
+                Roots,
+                Pos,
+                xa_air_wproof_solve_rel(al_car(Rels), Roots, 0, Pos, Acc)
+            )
+    end.
+
+%% True when the relations `d1 = 0` and `d2 = 0` are the same equation (`d1 = d2` or `d1 = -d2` exactly).
+xa_air_wproof_rel_eq_p(D1, D2) ->
+    A = xa_air_lin_sub(D1, D2, 0),
+    B = xa_air_lin_sub(D1, xa_air_lin_sub([0], D2, 0), 0),
+    (((is_list(A) andalso A =/= []) andalso (al_car(A) == 0) andalso al_null(al_cdr(A))) orelse
+        ((is_list(B) andalso B =/= []) andalso (al_car(B) == 0) andalso al_null(al_cdr(B)))).
+
+%% Member test of relation `d` in `ds` (as the same equation).
+xa_air_wproof_rel_mem_p(D, Ds) ->
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_air_wproof_rel_eq_p(D, al_car(Ds))) of
+            true -> true;
+            false -> xa_air_wproof_rel_mem_p(D, al_cdr(Ds))
+        end
+    end.
+
+%% Relations of `a` that `b` also holds.
+xa_air_wproof_rels_and(A, B, Acc) ->
+    case (A =:= nil orelse A =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_truthy(xa_air_wproof_rel_mem_p(al_car(A), B)) of
+            true -> xa_air_wproof_rels_and(al_cdr(A), B, al_cons(al_car(A), Acc));
+            false -> xa_air_wproof_rels_and(al_cdr(A), B, Acc)
+        end
+    end.
+
+%% `a` with each relation of `xs` it lacks appended, keeping at most 16 relations.
+xa_air_wproof_rels_union(A, Xs) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (xa_list_len(A) >= 16)) of
+        true -> A;
+        false -> case (al_null(al_car(Xs)) orelse
+            al_null(al_cdr(al_car(Xs))) orelse
+            al_truthy(xa_air_wproof_rel_mem_p(al_car(Xs), A))) of
+            true -> xa_air_wproof_rels_union(A, al_cdr(Xs));
+            false -> xa_air_wproof_rels_union(xa_append_fast(A, [al_car(Xs)]), al_cdr(Xs))
+        end
+    end.
+
+%% Named fact of canonical form `cn`: `("len-lin" K (C peer) ...)`, peers named through parameter list `ps`, or
+%% `("shape" S)` for a `shape` fact.
+xa_air_wproof_named_fact(Cn, Ps) ->
+    case al_truthy(xa_air_wproof_shape_p(Cn)) of
+        true -> ["shape", al_nth(1, Cn)];
+        false -> ["len-lin" | al_cons(al_car(Cn), xa_air_wproof_named_terms(al_cdr(Cn), Ps, nil))]
+    end.
+
+%% `(C name)` peer terms of canonical terms `ts`, named through parameter list `ps`.
+xa_air_wproof_named_terms(Ts, Ps, Acc) ->
+    case (Ts =:= nil orelse Ts =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_air_wproof_named_terms(
+                al_cdr(Ts),
+                Ps,
+                al_cons([al_cdr(al_car(Ts)), xa_air_v_param_name(al_nth(al_car(al_car(Ts)), Ps))], Acc)
+            )
+    end.
+
+%% Refine/check substitution of the instructions `i..n-1` (`h.refine` and `h.check` results map to their source).
+xa_air_wproof_subst_insts(Insts, I, N, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            Ins = al_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            Args = xa_air_inst_args(Ins),
+            Dsts = xa_air_inst_dsts(Ins),
+            Src = case ((Op =:= "h.refine") andalso
+                (is_list(Args) andalso Args =/= []) andalso
+                (xa_air_v_op_tag(al_car(Args)) =:= var)) of
+                true -> xa_air_v_op_arg1(al_car(Args));
+                false -> case ((Op =:= "h.check") andalso
+                    (is_list(Args) andalso Args =/= []) andalso
+                    al_pairp(al_cdr(Args)) andalso
+                    (xa_air_v_op_tag(al_nth(1, Args)) =:= var)) of
+                    true -> xa_air_v_op_arg1(al_nth(1, Args));
+                    false -> nil
+                end
+            end,
+            xa_air_wproof_subst_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                case (is_list(Src) andalso (is_list(Dsts) andalso Dsts =/= []) andalso al_null(al_cdr(Dsts))) of
+                    true -> xa_sb_put(al_car(al_car(Dsts)), Src, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Length-read map of the instructions `i..n-1`: result name -> `(root . kind)` by H2L's own read classification.
+xa_air_wproof_lenof_insts(Insts, I, N, Subst, Valtbl, Blocks, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            Ins = al_at(Insts, I),
+            Desc = xa_air_h2l_vs_desc(al_str(xa_air_inst_op(Ins)), Ins, Subst, Valtbl, Blocks),
+            Kt = case (Desc =:= nil orelse Desc =:= []) of
+                true -> nil;
+                false -> xa_air_h2l_vs_tag_kt(al_car(Desc))
+            end,
+            xa_air_wproof_lenof_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                Subst,
+                Valtbl,
+                Blocks,
+                case (Kt =:= nil orelse Kt =:= []) of
+                    true -> Acc;
+                    false -> xa_sb_put(al_car(al_car(xa_air_inst_dsts(Ins))), al_cons(al_nth(1, Desc), Kt), Acc)
+                end
+            )
+    end.
+
+%% `(subst . lenof)` over every block of `blocks` from index `b`.
+xa_air_wproof_scan_blks(Blocks, B, Nb, Valtbl, Subst, Lenof) ->
+    case (B >= Nb) of
+        true -> al_cons(Subst, Lenof);
+        false ->
+            Insts = xa_air_blk_insts(al_at(Blocks, B)),
+            S1 = xa_air_wproof_subst_insts(Insts, 0, al_len(Insts), Subst),
+            xa_air_wproof_scan_blks(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Valtbl,
+                S1,
+                xa_air_wproof_lenof_insts(Insts, 0, al_len(Insts), S1, Valtbl, Blocks, Lenof)
+            )
+    end.
+
+%% Analysis record `(vec fn blocks valtbl subst lenof preds rpo idom)` of an AIR-H function; the substitution and the
+%% length map are complete before any relation is evaluated.
+xa_air_wproof_h_info(Fn) ->
+    Blocks = xa_air_fn_blocks(Fn),
+    Valtbl = xa_air_fn_valtbl(Fn),
+    Sl = xa_air_wproof_scan_blks(Blocks, 0, al_len(Blocks), Valtbl, xa_air_wproof_subst_of(Fn), #{}),
+    Cr = xa_air_opt_blks_pri(Blocks, xa_air_fn_blkidx(Fn)),
+    al_vec([
+        Fn,
+        Blocks,
+        Valtbl,
+        al_car(Sl),
+        al_cdr(Sl),
+        al_nth(0, Cr),
+        al_nth(1, Cr),
+        al_nth(2, Cr),
+        -1,
+        #{}
+    ]).
+
+%% Exact Pillar C normal form of AIR-H operand `op` in the function of analysis record `fi`, or nil.
+xa_air_wproof_h_eval(Fi, Op) ->
+    xa_air_lin_eval_stk([[1, Op, 0]], 0, nil, 0, al_at(Fi, 3), al_at(Fi, 2), al_at(Fi, 1), al_at(Fi, 4)).
+
+%% True for a runtime routine that writes no heap memory a witness depends on (the ACR poll `rt_acr_poll` only yields).
+xa_air_wproof_safe_rt_p(Cn) ->
+    case (Cn =:= "rt_b_len") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case xa_air_h2l_vs_tlen_rt_p(Cn) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (Cn =:= "rt_b_add") of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case (Cn =:= "rt_b_sub") of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case (Cn =:= "rt_b_mul") of
+                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                        _ ->
+                                            case (Cn =:= "rt_b_num_eq") of
+                                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                _ ->
+                                                    case (Cn =:= "rt_b_lt") of
+                                                        AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                                        _ ->
+                                                            case (Cn =:= "rt_b_le") of
+                                                                AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                                                                _ ->
+                                                                    case (Cn =:= "rt_b_gt") of
+                                                                        AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                                                                        _ ->
+                                                                            case (Cn =:= "rt_b_ge") of
+                                                                                AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                                                                                _ ->
+                                                                                    case (Cn =:= "rt_b_at") of
+                                                                                        AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
+                                                                                        _ ->
+                                                                                            case xa_air_h2l_vs_tref_rt_p(Cn) of
+                                                                                                AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
+                                                                                                _ ->
+                                                                                                    case xa_air_wproof_make_rt_p(Cn) of
+                                                                                                        AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
+                                                                                                        _ ->
+                                                                                                            ((Cn =:= "rt_add2") orelse
+                                                                                                                (Cn =:= "rt_sub2") orelse
+                                                                                                                (Cn =:= "rt_mul2") orelse
+                                                                                                                (Cn =:= "rt_b_vec_ref") orelse
+                                                                                                                (Cn =:= "rt_b_f64_add") orelse
+                                                                                                                (Cn =:= "rt_b_f64_sub") orelse
+                                                                                                                (Cn =:= "rt_b_f64_mul") orelse
+                                                                                                                (Cn =:= "rt_b_f64_div") orelse
+                                                                                                                (Cn =:= "rt_acr_poll"))
+                                                                                                    end
+                                                                                            end
+                                                                                    end
+                                                                            end
+                                                                    end
+                                                            end
+                                                    end
+                                            end
+                                    end
+                            end
+                    end
+            end
+    end.
+
+%% True for a packed or plain vector constructor routine whose result has exactly its first argument's length.
+xa_air_wproof_make_rt_p(Cn) ->
+    ((Cn =:= "rt_b_f64_vec_make") orelse
+        (Cn =:= "rt_b_i64_vec_make") orelse
+        (Cn =:= "rt_b_f32_vec_make") orelse
+        (Cn =:= "rt_b_i32_vec_make") orelse
+        (Cn =:= "rt_b_u8_vec_make")).
+
+%% True when AIR-H or AIR-L instruction `ins` cannot invalidate a length relation: no direct, closure or unknown
+%% runtime call, no FBIP reuse, and no heap `write` in its op-table effect mask.
+xa_air_wproof_safe_inst_p(Ins) ->
+    Op = al_str(xa_air_inst_op(Ins)),
+    Args = xa_air_inst_args(Ins),
+    Info = xa_air_op_info(Op),
+    case (Op =:= "call.rt") of
+        true -> case (is_list(Args) andalso Args =/= []) of
+            true ->
+                case (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym') of
+                    true ->
+                        xa_air_wproof_safe_rt_p(al_str(xa_air_v_op_arg1(al_car(Args))));
+                    false -> nil
+                end;
+            false -> nil
+        end;
+        false -> case ((Op =:= "call") orelse
+            (Op =:= "call.u") orelse
+            (Op =:= "call.clo") orelse
+            (Op =:= "call.ext") orelse
+            (Op =:= "h.mv.call")) of
+            true -> nil;
+            false -> case (Info =:= nil orelse Info =:= []) of
+                true -> nil;
+                false -> case (not is_number(al_nth(4, Info))) of
+                    true -> nil;
+                    false -> ((al_nth(4, Info) band 2) =:= 0)
+                end
+            end
+        end
+    end.
+
+%% True when instructions `i..n-1` are all kill-free.
+xa_air_wproof_safe_insts_p(Insts, I, N) ->
+    case (I >= N) of
+        true -> true;
+        false -> case al_truthy(xa_air_wproof_safe_inst_p(al_at(Insts, I))) of
+            true -> xa_air_wproof_safe_insts_p(Insts, al_wrap((I + 1)), N);
+            false -> nil
+        end
+    end.
+
+%% Relations that `br` condition `c-op` having value `truth` establishes on AIR-H: a true `h.num.eq A B` gives the
+%% exact `eval(A) - eval(B) = 0` when both sides normalize (exact promoting arithmetic only; `h.fx.*`, `h.eq` and
+%% ordered comparisons give none).
+xa_air_wproof_h_cond_rels(Fi, COp, Truth) ->
+    Ins = case (al_truthy(Truth) andalso (xa_air_v_op_tag(COp) =:= var)) of
+        true -> xa_air_h2l_vs_def_inst(xa_air_v_op_arg1(COp), al_at(Fi, 2), al_at(Fi, 1));
+        false -> nil
+    end,
+    case ((Ins =:= nil orelse Ins =:= []) orelse
+        (not (al_str(xa_air_inst_op(Ins)) =:= "h.num.eq")) orelse
+        (not (xa_list_len(xa_air_inst_args(Ins)) =:= 2))) of
+        true -> nil;
+        false ->
+            Ea = xa_air_wproof_h_eval(Fi, al_nth(0, xa_air_inst_args(Ins))),
+            Eb = case (Ea =:= nil orelse Ea =:= []) of
+                true -> nil;
+                false -> xa_air_wproof_h_eval(Fi, al_nth(1, xa_air_inst_args(Ins)))
+            end,
+            D = case (Eb =:= nil orelse Eb =:= []) of
+                true -> nil;
+                false -> xa_air_lin_sub(Ea, Eb, 0)
+            end,
+            case ((is_list(D) andalso D =/= []) andalso al_pairp(al_cdr(D))) of
+                true -> [D];
+                false -> nil
+            end
+    end.
+
+%% Truth value the edge from `br` terminator arguments `targs` into the block named `bname` gives the condition:
+%% 't on the true target only, 'f on the false target only, else nil.
+xa_air_wproof_edge_truth(Targs, Bname) ->
+    case ((not (xa_list_len(Targs) =:= 3)) orelse
+        (not (xa_air_v_op_tag(al_nth(1, Targs)) =:= 'blk-ref')) orelse
+        (not (xa_air_v_op_tag(al_nth(2, Targs)) =:= 'blk-ref'))) of
+        true -> nil;
+        false ->
+            Tn = al_nth(1, al_nth(1, Targs)),
+            Fname = al_nth(1, al_nth(2, Targs)),
+            case ((Tn =:= Bname) andalso (not (Fname =:= Bname))) of
+                true -> true;
+                false -> case ((Fname =:= Bname) andalso (not (Tn =:= Bname))) of
+                    true -> f;
+                    false -> nil
+                end
+            end
+    end.
+
+%% Relations the edge from block `p` into block `x` establishes (its `br` condition), read by the AIR-L patterns when
+%% `lvl` is set and by the AIR-H `h.num.eq` reader otherwise; none unless every witness origin of the condition (its
+%% length reads and their operands) reaches the branch kill-free, so a length read before a kill is never current.
+xa_air_wproof_edge_rels(Fi, P, X, Lvl) ->
+    Blocks = al_at(Fi, 1),
+    Term = xa_air_blk_term(al_at(Blocks, P)),
+    Targs = case (Term =:= nil orelse Term =:= []) of
+        true -> nil;
+        false -> xa_air_term_args(Term)
+    end,
+    Tr = case ((not (Term =:= nil orelse Term =:= [])) andalso (al_str(xa_air_term_op(Term)) =:= "br")) of
+        true -> xa_air_wproof_edge_truth(Targs, xa_air_blk_name(al_at(Blocks, X)));
+        false -> nil
+    end,
+    Rs = case (Tr =:= nil orelse Tr =:= []) of
+        true -> nil;
+        false -> case al_truthy(Lvl) of
+            true -> xa_air_wproof_l_cond_rels(Fi, al_nth(0, Targs), (Tr =:= true));
+            false -> xa_air_wproof_h_cond_rels(Fi, al_nth(0, Targs), (Tr =:= true))
+        end
+    end,
+    case ((is_list(Rs) andalso Rs =/= []) andalso
+        al_truthy(xa_air_wproof_ops_kf_p(Fi, Lvl, [al_nth(0, Targs)], P, -1))) of
+        true -> Rs;
+        false -> nil
+    end.
+
+%% Entry relations of block `x` from its predecessors `ps` given the entry relations `ins` (block -> list) of the
+%% blocks already walked; 'none when a predecessor is not walked yet (a back edge), else the intersection over every
+%% predecessor edge of `in(p)` plus the relation its branch establishes, both dropped when `p` holds a kill (the
+%% compared lengths may change before the branch).
+xa_air_wproof_preds_rels(Fi, Ps, X, Ins, Lvl, Acc, First) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Acc;
+        false ->
+            P = al_car(Ps),
+            case (not maps:is_key(P, Ins)) of
+                true -> none;
+                false ->
+                    Blk = al_at(al_at(Fi, 1), P),
+                    Insts = xa_air_blk_insts(Blk),
+                    Safe = xa_air_wproof_safe_insts_p(Insts, 0, al_len(Insts)),
+                    Out = case al_truthy(Safe) of
+                        true -> xa_air_wproof_rels_union(maps:get(P, Ins, nil), xa_air_wproof_edge_rels(Fi, P, X, Lvl));
+                        false -> nil
+                    end,
+                    xa_air_wproof_preds_rels(
+                        Fi,
+                        al_cdr(Ps),
+                        X,
+                        Ins,
+                        Lvl,
+                        case al_truthy(First) of
+                            true -> Out;
+                            false -> xa_air_wproof_rels_and(Acc, Out, nil)
+                        end,
+                        nil
+                    )
+            end
+    end.
+
+%% Forward dataflow over the reverse postorder `rpo`: entry relations of every reached block (`in`, block -> list);
+%% the entry block and a block entered by an unwalked back edge start with none.
+xa_air_wproof_rels_walk(Fi, Rpo, Lvl, Ins) ->
+    case (Rpo =:= nil orelse Rpo =:= []) of
+        true -> Ins;
+        false ->
+            X = al_car(Rpo),
+            Ps = maps:get(X, al_at(Fi, 5), nil),
+            R = case ((X =:= 0) orelse (Ps =:= nil orelse Ps =:= [])) of
+                true -> nil;
+                false -> xa_air_wproof_preds_rels(Fi, Ps, X, Ins, Lvl, nil, true)
+            end,
+            xa_air_wproof_rels_walk(
+                Fi,
+                al_cdr(Rpo),
+                Lvl,
+                al_put(Ins, X, case (R =:= none) of
+                    true -> nil;
+                    false -> R
+                end)
+            )
+    end.
+
+%% W1 relation of the value `r` an AIR-H constructor defines: `len(r) = eval(N)` for `*-vec-make N fill`, `len(r) = k`
+%% for a `k`-element `h.vec.new`; nil otherwise.
+xa_air_wproof_h_ctor_rel(Fi, R) ->
+    Ins = xa_air_h2l_vs_def_inst(R, al_at(Fi, 2), al_at(Fi, 1)),
+    Op = case (Ins =:= nil orelse Ins =:= []) of
+        true -> "";
+        false -> al_str(xa_air_inst_op(Ins))
+    end,
+    Args = case (Ins =:= nil orelse Ins =:= []) of
+        true -> nil;
+        false -> xa_air_inst_args(Ins)
+    end,
+    case (Op =:= "h.vec.new") of
+        true -> [(0 - xa_list_len(Args)) | [al_cons(R, 1)]];
+        false -> case ((Op =:= "call.rt") andalso
+            (xa_list_len(Args) =:= 3) andalso
+            (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym') andalso
+            al_truthy(xa_air_wproof_make_rt_p(al_str(xa_air_v_op_arg1(al_car(Args)))))) of
+            true -> En = xa_air_wproof_h_eval(Fi, al_nth(1, Args)),
+            case (En =:= nil orelse En =:= []) of
+                true -> nil;
+                false -> xa_air_lin_sub([0 | [al_cons(R, 1)]], En, 0)
+            end;
+            false -> nil
+        end
+    end.
+
+%% W1 relations of every argument root of `roots` whose constructor and length operands reach the site before
+%% instruction `i` of block `b` kill-free.
+xa_air_wproof_ctor_rels(Fi, Roots, Lvl, B, I, Acc) ->
+    case (Roots =:= nil orelse Roots =:= []) of
+        true -> Acc;
+        false ->
+            D0 = case (not is_list(al_car(Roots))) of
+                true -> nil;
+                false -> case al_truthy(Lvl) of
+                    true -> xa_air_wproof_l_ctor_rel(Fi, al_car(Roots));
+                    false -> xa_air_wproof_h_ctor_rel(Fi, al_car(Roots))
+                end
+            end,
+            D = case ((is_list(D0) andalso D0 =/= []) andalso
+                al_truthy(xa_air_wproof_ops_kf_p(Fi, Lvl, [[var, al_car(Roots)]], B, I))) of
+                true -> D0;
+                false -> nil
+            end,
+            xa_air_wproof_ctor_rels(
+                Fi,
+                al_cdr(Roots),
+                Lvl,
+                B,
+                I,
+                case (D =:= nil orelse D =:= []) of
+                    true -> Acc;
+                    false -> xa_air_wproof_rels_union(Acc, [D])
+                end
+            )
+    end.
+
+%% Argument roots of call operands `args` (position order): the substituted SSA name of a `var`, else nil.
+xa_air_wproof_arg_roots(Args, Subst, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_air_wproof_arg_roots(al_cdr(Args), Subst, al_cons(xa_air_h2l_vs_root(al_car(Args), Subst), Acc))
+    end.
+
+%% W1/W2 facts at the call in block `b` whose instructions before position `i` (all of them for a terminator, `i` =
+%% -1) must be kill-free, with argument operands `args`, given the entry relations `ins` of the walk: the solved
+%% `len-lin` facts and, per argument, the raw `shape` atoms its constructor and dominating guards establish.
+xa_air_wproof_site_facts(Fi, B, I, Args, Ins, Lvl) ->
+    Insts = xa_air_blk_insts(al_at(al_at(Fi, 1), B)),
+    Upto = case (I < 0) of
+        true -> al_len(Insts);
+        false -> I
+    end,
+    Roots = xa_air_wproof_arg_roots(Args, al_at(Fi, 3), nil),
+    Pos = xa_air_wproof_pos_map(Roots, 0, #{}),
+    R0 = case al_truthy(xa_air_wproof_safe_insts_p(Insts, 0, Upto)) of
+        true -> maps:get(B, Ins, nil);
+        false -> nil
+    end,
+    Rels = xa_air_wproof_ctor_rels(Fi, Roots, Lvl, B, I, R0),
+    xa_air_wproof_shape_raw(Fi, Roots, Lvl, B, I, 0, xa_air_wproof_solve_rels(Rels, Roots, Pos, nil)).
+
+%% Call sites `(vec b i callee args)` of instructions `i..n-1` of block `b` whose callee is a module function in `names`
+%% (`call` / `call.u`).
+xa_air_wproof_inst_sites(Insts, I, N, B, Names, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            Ins = al_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            Args = xa_air_inst_args(Ins),
+            Cn = case ((Op =:= "call") orelse (Op =:= "call.u")) of
+                true -> xa_air_v_callee_name(Args);
+                false -> nil
+            end,
+            xa_air_wproof_inst_sites(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                B,
+                Names,
+                case (is_list(Cn) andalso
+                    al_truthy(xa_sb_has_p(Cn, Names)) andalso
+                    (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym')) of
+                    true -> al_cons(al_vec([B, I, Cn, al_cdr(Args)]), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Every direct call site of blocks `b..nb-1` (a terminator `tailcall` site has index -1).
+xa_air_wproof_blk_sites(Blocks, B, Nb, Names, Acc) ->
+    case (B >= Nb) of
+        true -> lists:reverse(Acc);
+        false ->
+            Blk = al_at(Blocks, B),
+            Insts = xa_air_blk_insts(Blk),
+            A1 = xa_air_wproof_inst_sites(Insts, 0, al_len(Insts), B, Names, Acc),
+            Term = xa_air_blk_term(Blk),
+            Top = case (Term =:= nil orelse Term =:= []) of
+                true -> "";
+                false -> al_str(xa_air_term_op(Term))
+            end,
+            Targs = case (Term =:= nil orelse Term =:= []) of
+                true -> nil;
+                false -> xa_air_term_args(Term)
+            end,
+            Cn = case ((Top =:= "tailcall") orelse (Top =:= "tailcall.u")) of
+                true -> xa_air_v_callee_name(Targs);
+                false -> nil
+            end,
+            xa_air_wproof_blk_sites(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Names,
+                case (is_list(Cn) andalso
+                    al_truthy(xa_sb_has_p(Cn, Names)) andalso
+                    (xa_air_v_op_tag(al_car(Targs)) =:= 'imm-sym')) of
+                    true -> al_cons(al_vec([B, -1, Cn, al_cdr(Targs)]), A1);
+                    false -> A1
+                end
+            )
+    end.
+
+%% Sites of one function with their W1/W2 facts: `(vec b i callee args facts)`; `nm` maps a callee to the `shape`
+%% facts its struct guards need (xa-air-wproof-shape-needs).
+xa_air_wproof_fn_sites(Fn, Names, Nm) ->
+    Blocks = xa_air_fn_blocks(Fn),
+    Ss = xa_air_wproof_blk_sites(Blocks, 0, al_len(Blocks), Names, nil),
+    case (Ss =:= nil orelse Ss =:= []) of
+        true -> nil;
+        false ->
+            Fi = xa_air_wproof_h_info(Fn),
+            Ins = xa_air_wproof_rels_walk(Fi, al_at(Fi, 6), nil, #{}),
+            xa_air_wproof_sites_facts(Fi, Ss, Ins, Nm, nil)
+    end.
+
+%% Attach the W1/W2 facts of each site of `ss`: the solved `len-lin` facts, the raw `shape` atoms, and every `shape`
+%% fact the callee needs (`nm`) whose atoms one argument's raw atoms contain.
+xa_air_wproof_sites_facts(Fi, Ss, Ins, Nm, Acc) ->
+    case (Ss =:= nil orelse Ss =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            S = al_car(Ss),
+            Fs = xa_air_wproof_site_facts(Fi, al_at(S, 0), al_at(S, 1), al_at(S, 3), Ins, nil),
+            xa_air_wproof_sites_facts(
+                Fi,
+                al_cdr(Ss),
+                Ins,
+                Nm,
+                al_cons(al_vec([
+                    al_at(S, 0),
+                    al_at(S, 1),
+                    al_at(S, 2),
+                    al_at(S, 3),
+                    xa_air_wproof_facts_union(Fs, xa_air_wproof_shape_up(maps:get(al_at(S, 2), Nm, nil), Fs, nil))
+                ]), Acc)
+            )
+    end.
+
+%% Candidate entry facts per callee: the intersection of the facts of every site that witnesses at least one, over
+%% the site lists `sl` (`(caller . sites)`), into `em` (callee -> facts).
+xa_air_wproof_entry_facts(Sl, Em) ->
+    case (Sl =:= nil orelse Sl =:= []) of
+        true -> Em;
+        false -> xa_air_wproof_entry_facts(al_cdr(Sl), xa_air_wproof_entry_sites(al_cdr(al_car(Sl)), Em))
+    end.
+
+%% Fold the sites `ss` of one caller into the candidate entry-fact map `em`.
+xa_air_wproof_entry_sites(Ss, Em) ->
+    case (Ss =:= nil orelse Ss =:= []) of
+        true -> Em;
+        false ->
+            S = al_car(Ss),
+            F = al_at(S, 2),
+            Fs = xa_air_wproof_cooked(al_at(S, 4), nil),
+            Cur = maps:get(F, Em, nil),
+            xa_air_wproof_entry_sites(
+                al_cdr(Ss),
+                case (Fs =:= nil orelse Fs =:= []) of
+                    true -> Em;
+                    false -> case (Cur =:= nil orelse Cur =:= []) of
+                        true -> al_put(Em, F, al_cons(set, Fs));
+                        false -> al_put(Em, F, al_cons(set, xa_air_wproof_facts_and(al_cdr(Cur), Fs, nil)))
+                    end
+                end
+            )
+    end.
+
+%% True when argument `j` of every edge into block 0 (the loop back edges of a self-tail-recursive body) is the
+%% block-0 parameter `pn` itself, so an entry fact on it holds on every iteration.
+xa_air_wproof_back_id_p(Blocks, B, Nb, Bname, J, Pn) ->
+    case (B >= Nb) of
+        true -> true;
+        false ->
+            Term = xa_air_blk_term(al_at(Blocks, B)),
+            Eds = case (Term =:= nil orelse Term =:= []) of
+                true -> nil;
+                false -> xa_air_wproof_edges_to(xa_air_term_args(Term), Bname, nil)
+            end,
+            case al_truthy(xa_air_wproof_args_id_p(Eds, J, Pn)) of
+                true -> xa_air_wproof_back_id_p(Blocks, al_wrap((B + 1)), Nb, Bname, J, Pn);
+                false -> nil
+            end
+    end.
+
+%% Argument lists of the `blk-ref` operands of `ops` (switch arms included) that target the block named `bname`.
+xa_air_wproof_edges_to(Ops, Bname, Acc) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> Acc;
+        false ->
+            O = al_car(Ops),
+            case ((xa_air_v_op_tag(O) =:= 'blk-ref') andalso (al_nth(1, O) =:= Bname)) of
+                true -> xa_air_wproof_edges_to(al_cdr(Ops), Bname, al_cons(al_nth(2, O), Acc));
+                false -> case ((is_list(O) andalso O =/= []) andalso (al_car(O) =:= 'sw-arm')) of
+                    true -> xa_air_wproof_edges_to(al_cons(al_nth(2, O), al_cdr(Ops)), Bname, Acc);
+                    false -> xa_air_wproof_edges_to(al_cdr(Ops), Bname, Acc)
+                end
+            end
+    end.
+
+%% True when argument `j` of every argument list of `eds` is the variable `pn`.
+xa_air_wproof_args_id_p(Eds, J, Pn) ->
+    case (Eds =:= nil orelse Eds =:= []) of
+        true -> true;
+        false -> case ((J < xa_list_len(al_car(Eds))) andalso
+            (xa_air_v_op_tag(al_nth(J, al_car(Eds))) =:= var) andalso
+            (xa_air_v_op_arg1(al_nth(J, al_car(Eds))) =:= Pn)) of
+            true -> xa_air_wproof_args_id_p(al_cdr(Eds), J, Pn);
+            false -> nil
+        end
+    end.
+
+%% True when fact `(I . (K . terms))` (or a `shape` fact on `I`) fits callee `fn`: every named position is a `val`
+%% entry parameter that each back edge into block 0 passes unchanged.
+xa_air_wproof_fact_fits_p(F, Fn) ->
+    xa_air_wproof_idxs_fit_p(
+        case al_truthy(xa_air_wproof_shape_p(al_cdr(F))) of
+            true -> [al_car(F)];
+            false -> al_cons(al_car(F), xa_air_wproof_term_idxs(al_cdr(al_cdr(F)), nil))
+        end,
+        Fn
+    ).
+
+%% Indices of canonical terms `ts`.
+xa_air_wproof_term_idxs(Ts, Acc) ->
+    case (Ts =:= nil orelse Ts =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_air_wproof_term_idxs(al_cdr(Ts), al_cons(al_car(al_car(Ts)), Acc))
+    end.
+
+%% True when every index of `js` names a `val` block-0 parameter of `fn` that block 0's back edges keep.
+xa_air_wproof_idxs_fit_p(Js, Fn) ->
+    case (Js =:= nil orelse Js =:= []) of
+        true -> true;
+        false ->
+            Blocks = xa_air_fn_blocks(Fn),
+            B0 = al_at(Blocks, 0),
+            Ps = xa_air_blk_params(B0),
+            J = al_car(Js),
+            P = case (J < xa_list_len(Ps)) of
+                true -> al_nth(J, Ps);
+                false -> nil
+            end,
+            case (not (P =:= nil orelse P =:= [])) of
+                true ->
+                    case (xa_list_len(Ps) =:= xa_list_len(xa_air_fn_params(Fn))) of
+                        true ->
+                            case (al_str(xa_air_v_param_type(P)) =:= "val") of
+                                true ->
+                                    case (xa_air_v_param_name(P) =:= xa_air_v_param_name(al_nth(J, xa_air_fn_params(Fn)))) of
+                                        true ->
+                                            case al_truthy(xa_air_wproof_back_id_p(Blocks, 0, al_len(Blocks), xa_air_blk_name(B0), J, xa_air_v_param_name(P))) of
+                                                true ->
+                                                    xa_air_wproof_idxs_fit_p(al_cdr(Js), Fn);
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Facts of `fs` that fit callee `fn`.
+xa_air_wproof_fit_facts(Fs, Fn, Acc) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_truthy(xa_air_wproof_fact_fits_p(al_car(Fs), Fn)) of
+            true -> xa_air_wproof_fit_facts(al_cdr(Fs), Fn, al_cons(al_car(Fs), Acc));
+            false -> xa_air_wproof_fit_facts(al_cdr(Fs), Fn, Acc)
+        end
+    end.
+
+%% Twin of AIR-H function `fn` with entry facts `efs`: `__air_u_<name>`, the same body, parameters and reps, no external
+%% entry attributes, the `ipa-owner` of `<name>` (backtraces) and `(wproof-body twin (entry (I . canon) ...))`.
+xa_air_wproof_mk_twin(Fn, Efs) ->
+    Attrs = xa_air_ipa_twin_attrs(xa_air_fn_attrs(Fn)),
+    xa_air_mk_fn(
+        xa_air_wproof_twin_name(xa_air_fn_name(Fn)),
+        xa_air_fn_params(Fn),
+        xa_air_fn_rets(Fn),
+        xa_air_fn_effects(Fn),
+        xa_air_fn_caps(Fn),
+        xa_air_fn_blocks(Fn),
+        xa_air_fn_valtbl(Fn),
+        xa_air_fn_valord(Fn),
+        xa_air_fn_blkidx(Fn),
+        [["wproof-body", ["twin", al_cons("entry", Efs)]] | al_cons(["ipa-owner", xa_air_ipa_origin_name(Fn)], Attrs)]
+    ).
+
+%% Entry facts `(I . canon)` of a twin function (its `wproof-body` attribute), nil for any other function.
+xa_air_wproof_twin_facts(Fn) ->
+    A = xa_air_v_get_attr(xa_air_fn_attrs(Fn), "wproof-body"),
+    case ((is_list(A) andalso A =/= []) andalso
+        al_pairp(al_cdr(A)) andalso
+        (al_car(al_cdr(A)) =:= "twin") andalso
+        al_pairp(al_cdr(al_cdr(A)))) of
+        true -> al_cdr(al_nth(1, al_cdr(A)));
+        false -> nil
+    end.
+
+%% Total instruction count of a lowered function (the twin trial metric).
+xa_air_wproof_ninsts(Fn) ->
+    xa_air_wproof_ninsts_loop(xa_air_fn_blocks(Fn), 0, 0).
+
+%% Instruction count of blocks `b..`.
+xa_air_wproof_ninsts_loop(Blocks, B, Acc) ->
+    case (B >= al_len(Blocks)) of
+        true -> Acc;
+        false ->
+            xa_air_wproof_ninsts_loop(
+                Blocks,
+                al_wrap((B + 1)),
+                al_wrap((Acc + al_len(xa_air_blk_insts(al_at(Blocks, B)))))
+            )
+    end.
+
+%% Table entry `(vec role fp facts sites owner)`: `role` 'twin, 'base or 'seen, `fp` the pinned AIR-H text (nil when
+%% nothing relies on the body), `facts` a twin's entry facts, `sites` (`"b:i"` -> `(target wits)`), `owner` the twin
+%% of a base or the base of a twin.
+xa_air_wproof_entry(Role, Fn, Facts, Sites, Owner) ->
+    al_vec([
+        Role,
+        case ((Role =:= twin) orelse (is_list(Sites) andalso Sites =/= []) orelse is_list(Owner)) of
+            true -> xa_air_print_fn(Fn);
+            false -> nil
+        end,
+        Facts,
+        Sites,
+        Owner
+    ]).
+
+%% True when the guard-free twin of callee `fn` (entry facts `efs`) lowers to fewer AIR-L instructions than `fn` (after
+%% the AIR-L cleanup core when a `shape` fact folds guard branches, whose dead blocks only that cleanup removes).
+xa_air_wproof_trial_p(Fn, Efs, Dk) ->
+    Tw = xa_air_wproof_mk_twin(Fn, Efs),
+    Tbl = xa_sb_put(
+        xa_air_fn_name(Tw),
+        xa_air_wproof_entry(twin, Tw, Efs, nil, xa_air_fn_name(Fn)),
+        xa_sb_put(xa_air_fn_name(Fn), xa_air_wproof_entry(seen, Fn, nil, nil, nil), #{})
+    ),
+    Dk1 = xa_sb_put(xa_air_wproof_tbl_key(), Tbl, Dk),
+    Sh = xa_air_wproof_any_shape_p(Efs),
+    L0 = xa_air_h2l_fn_with_data(Fn, Dk1),
+    L1 = xa_air_h2l_fn_with_data(Tw, Dk1),
+    case al_truthy(Sh) of
+        true -> (xa_air_wproof_ninsts(xa_air_opt_l_fn_core(L1)) < xa_air_wproof_ninsts(xa_air_opt_l_fn_core(L0)));
+        false -> (xa_air_wproof_ninsts(L1) < xa_air_wproof_ninsts(L0))
+    end.
+
+%% True for a twin candidate: an `-O2` (`loop-opt`) function with a loop header or a direct user call (a recursion),
+%% the kernels whose repeated checks a certified entry fact can remove (straight-line leaves and `-O1` code keep a
+%% single checked body).
+xa_air_wproof_loop_kernel_p(Fn) ->
+    case al_truthy(xa_air_opt_licm_tag_p(xa_air_fn_attrs(Fn), "loop-opt")) of
+        true ->
+            xa_air_wproof_has_loop_p(xa_air_fn_blocks(Fn), 0);
+        false -> nil
+    end.
+
+%% True when a block of `blocks` from index `b` carries the `loop-header` attribute or a direct `call`.
+xa_air_wproof_has_loop_p(Blocks, B) ->
+    case (B >= al_len(Blocks)) of
+        true -> nil;
+        false -> case al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(al_at(Blocks, B)), "loop-header")) of
+            true -> true;
+            false -> case al_truthy(xa_air_wproof_has_call_p(xa_air_blk_insts(al_at(Blocks, B)), 0)) of
+                true -> true;
+                false -> xa_air_wproof_has_loop_p(Blocks, al_wrap((B + 1)))
+            end
+        end
+    end.
+
+%% True when an instruction of `insts` from index `i` is a direct `call`.
+xa_air_wproof_has_call_p(Insts, I) ->
+    case (I >= al_len(Insts)) of
+        true -> nil;
+        false -> case (al_str(xa_air_inst_op(al_at(Insts, I))) =:= "call") of
+            true -> true;
+            false -> xa_air_wproof_has_call_p(Insts, al_wrap((I + 1)))
+        end
+    end.
+
+%% Twins worth building: callee -> entry facts, for each loop-kernel candidate of `ks` whose fitting facts are
+%% non-empty, whose twin name is free, and whose trial removes code.
+xa_air_wproof_pick_twins(Ks, Em, Fm, Dk, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false ->
+            F = al_car(Ks),
+            Fn = maps:get(F, Fm, nil),
+            Efs = case ((Fn =:= nil orelse Fn =:= []) orelse
+                al_truthy(xa_sb_has_p(xa_air_wproof_twin_name(F), Fm)) orelse
+                (not al_truthy(xa_air_wproof_loop_kernel_p(Fn)))) of
+                true -> nil;
+                false -> xa_air_wproof_fit_facts(al_cdr(maps:get(F, Em, nil)), Fn, nil)
+            end,
+            xa_air_wproof_pick_twins(
+                al_cdr(Ks),
+                Em,
+                Fm,
+                Dk,
+                case ((is_list(Efs) andalso Efs =/= []) andalso al_truthy(xa_air_wproof_trial_p(Fn, Efs, Dk))) of
+                    true -> al_put(Acc, F, Efs);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% W3 facts a twin body with entry facts `gefs` forwards at a site: for each entry fact of a caller parameter passed
+%% unchanged at callee position `I`, the same relation with every caller peer mapped to the callee position that
+%% receives it (`pos`), and a `shape` fact as it is; a fact whose peer reaches no position is not forwarded.
+xa_air_wproof_w3_facts(Gefs, Cps, Roots, Pos, Acc) ->
+    case (Gefs =:= nil orelse Gefs =:= []) of
+        true -> Acc;
+        false ->
+            Gf = al_car(Gefs),
+            Pn = xa_air_v_param_name(al_nth(al_car(Gf), Cps)),
+            I = case is_list(Pn) of
+                true -> xa_sb_get_val(Pn, Pos);
+                false -> nil
+            end,
+            Sh = xa_air_wproof_shape_p(al_cdr(Gf)),
+            Ren = case (is_number(I) andalso (not al_truthy(Sh))) of
+                true -> xa_air_wproof_peer_ren(al_cdr(al_cdr(Gf)), Cps, Pos, #{});
+                false -> nil
+            end,
+            Cn = case (Ren =:= nil orelse Ren =:= []) of
+                true -> nil;
+                false -> xa_air_wproof_lin_canon(al_cons(al_car(al_cdr(Gf)), al_cdr(al_cdr(Gf))), Ren)
+            end,
+            F = case (al_truthy(Sh) andalso is_number(I)) of
+                true -> al_cons(I, al_cdr(Gf));
+                false -> case ((is_list(Cn) andalso Cn =/= []) andalso
+                    al_truthy(xa_air_wproof_term_idx_free_p(al_cdr(Cn), I))) of
+                    true -> al_cons(I, Cn);
+                    false -> nil
+                end
+            end,
+            xa_air_wproof_w3_facts(
+                al_cdr(Gefs),
+                Cps,
+                Roots,
+                Pos,
+                case ((F =:= nil orelse F =:= []) orelse al_truthy(xa_air_wproof_fact_mem_p(F, Acc))) of
+                    true -> Acc;
+                    false -> al_cons(F, Acc)
+                end
+            )
+    end.
+
+%% Peer renaming (caller parameter index -> callee position) of canonical terms `ts`, nil when a peer is not passed.
+xa_air_wproof_peer_ren(Ts, Cps, Pos, Acc) ->
+    case (Ts =:= nil orelse Ts =:= []) of
+        true -> Acc;
+        false ->
+            Pn = xa_air_v_param_name(al_nth(al_car(al_car(Ts)), Cps)),
+            J = case is_list(Pn) of
+                true -> xa_sb_get_val(Pn, Pos);
+                false -> nil
+            end,
+            case is_number(J) of
+                true -> xa_air_wproof_peer_ren(al_cdr(Ts), Cps, Pos, al_put(Acc, al_car(al_car(Ts)), J));
+                false -> nil
+            end
+    end.
+
+%% True when no term of `ts` names position `i`.
+xa_air_wproof_term_idx_free_p(Ts, I) ->
+    case (Ts =:= nil orelse Ts =:= []) of
+        true -> true;
+        false -> case (al_car(al_car(Ts)) == I) of
+            true -> nil;
+            false -> xa_air_wproof_term_idx_free_p(al_cdr(Ts), I)
+        end
+    end.
+
+%% Site key of block `b` and instruction index `i` (-1 for the terminator).
+xa_air_wproof_site_key(B, I) ->
+    (al_str(B) ++ (":" ++ al_str(I))).
+
+%% Retargeted sites of one body: map `"b:i"` -> `(twin wits)` for each site of `ss` whose callee has a twin
+%% (`tw`: callee -> entry facts) and whose witnessed facts (W1/W2, plus the W3 facts of a twin body with entry facts
+%% `gefs` and parameters `cps`, only when the entry reaches the site kill-free in the twin's record `fi`) contain every entry fact of that
+%% twin, a `shape` entry fact by containment of its atoms.
+xa_air_wproof_retarget(Ss, Tw, Gefs, Cps, Subst, Fi, Acc) ->
+    case (Ss =:= nil orelse Ss =:= []) of
+        true -> Acc;
+        false ->
+            S = al_car(Ss),
+            Efs = maps:get(al_at(S, 2), Tw, nil),
+            Roots = case (Efs =:= nil orelse Efs =:= []) of
+                true -> nil;
+                false -> xa_air_wproof_arg_roots(al_at(S, 3), Subst, nil)
+            end,
+            W3 = case ((Efs =:= nil orelse Efs =:= []) orelse
+                (Gefs =:= nil orelse Gefs =:= []) orelse
+                (not al_truthy(xa_air_wproof_kf_p(Fi, #{}, 0, -1, al_at(S, 0), al_at(S, 1))))) of
+                true -> nil;
+                false -> xa_air_wproof_w3_facts(Gefs, Cps, Roots, xa_air_wproof_pos_map(Roots, 0, #{}), nil)
+            end,
+            Have0 = xa_air_wproof_facts_union(al_at(S, 4), W3),
+            Have = xa_air_wproof_facts_union(Have0, xa_air_wproof_shape_up(Efs, Have0, nil)),
+            xa_air_wproof_retarget(
+                al_cdr(Ss),
+                Tw,
+                Gefs,
+                Cps,
+                Subst,
+                Fi,
+                case ((is_list(Efs) andalso Efs =/= []) andalso al_truthy(xa_air_wproof_facts_sub_p(Efs, Have))) of
+                    true -> al_put(Acc, xa_air_wproof_site_key(al_at(S, 0), al_at(S, 1)), [xa_air_wproof_twin_name(al_at(S, 2)), xa_air_wproof_wits(Efs, al_at(S, 4), nil)]);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Witness entries `(I KIND FACT)` of entry facts `efs` (`w12` when a constructor or guard proved it, else `w3`).
+xa_air_wproof_wits(Efs, W12, Acc) ->
+    case (Efs =:= nil orelse Efs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_air_wproof_wits(
+                al_cdr(Efs),
+                W12,
+                al_cons([
+                    al_car(al_car(Efs)),
+                    case al_truthy(xa_air_wproof_fact_mem_p(al_car(Efs), W12)) of
+                        true -> "w12";
+                        false -> "w3"
+                    end,
+                    al_cdr(al_car(Efs))
+                ], Acc)
+            )
+    end.
+
+%% Retarget maps of every body: base `f` -> map, and twin `__air_u_f` -> map for the twins in `tw`.
+xa_air_wproof_all_sites(Sl, Fm, Tw, Acc) ->
+    case (Sl =:= nil orelse Sl =:= []) of
+        true -> Acc;
+        false ->
+            F = al_car(al_car(Sl)),
+            Ss = al_cdr(al_car(Sl)),
+            Fn = maps:get(F, Fm, nil),
+            Subst = case (Ss =:= nil orelse Ss =:= []) of
+                true -> #{};
+                false -> xa_air_wproof_subst_of(Fn)
+            end,
+            Gefs = maps:get(F, Tw, nil),
+            A1 = al_put(Acc, F, xa_air_wproof_retarget(Ss, Tw, nil, nil, Subst, nil, #{})),
+            xa_air_wproof_all_sites(
+                al_cdr(Sl),
+                Fm,
+                Tw,
+                case (Gefs =:= nil orelse Gefs =:= []) of
+                    true -> A1;
+                    false -> al_put(A1, xa_air_wproof_twin_name(F), xa_air_wproof_retarget(Ss, Tw, Gefs, xa_air_fn_params(Fn), Subst, xa_air_wproof_h_info(Fn), #{}))
+                end
+            )
+    end.
+
+%% Refine/check substitution of AIR-H or AIR-L function `fn`, extended with its copy parameters
+%% (xa-air-wproof-param-alias).
+xa_air_wproof_subst_of(Fn) ->
+    Blocks = xa_air_fn_blocks(Fn),
+    S0 = al_car(xa_air_wproof_scan_blks(Blocks, 0, al_len(Blocks), xa_air_fn_valtbl(Fn), #{}, #{})),
+    xa_air_wproof_param_alias(
+        Blocks,
+        1,
+        al_len(Blocks),
+        xa_air_wproof_l_edges(Blocks, 0, al_len(Blocks), #{}),
+        S0
+    ).
+
+%% `subst` extended, for blocks `b..nb-1` in order, with every parameter that each incoming edge binds to one same
+%% root (edges passing the parameter itself, the back edges of a loop that keeps it, are ignored): such a parameter
+%% always holds that root's value (a `body_0` copy of an entry parameter, say).
+xa_air_wproof_param_alias(Blocks, B, Nb, Eds, Subst) ->
+    case (B >= Nb) of
+        true -> Subst;
+        false ->
+            Blk = al_at(Blocks, B),
+            Es = xa_sb_get_val(xa_air_blk_name(Blk), Eds),
+            xa_air_wproof_param_alias(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Eds,
+                case (Es =:= nil orelse Es =:= []) of
+                    true -> Subst;
+                    false -> xa_air_wproof_alias_ps(xa_air_blk_params(Blk), 0, Es, Subst)
+                end
+            )
+    end.
+
+%% Alias the parameters `ps` (position `j` on) whose incoming arguments over edges `es` resolve to one root.
+xa_air_wproof_alias_ps(Ps, J, Es, Subst) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Subst;
+        false ->
+            Pn = xa_air_v_param_name(al_car(Ps)),
+            R = case is_list(Pn) of
+                true -> xa_air_wproof_alias_root(Es, J, Pn, Subst, nil);
+                false -> nil
+            end,
+            xa_air_wproof_alias_ps(
+                al_cdr(Ps),
+                al_wrap((J + 1)),
+                Es,
+                case is_list(R) of
+                    true -> xa_sb_put(Pn, R, Subst);
+                    false -> Subst
+                end
+            )
+    end.
+
+%% The one root argument `j` of every edge of `es` resolves to (ignoring edges that pass `pn` itself), else nil.
+xa_air_wproof_alias_root(Es, J, Pn, Subst, Acc) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> Acc;
+        false ->
+            Args = al_cdr(al_car(Es)),
+            A = case (J < xa_list_len(Args)) of
+                true -> al_nth(J, Args);
+                false -> nil
+            end,
+            R = case (xa_air_v_op_tag(A) =:= var) of
+                true -> xa_air_h2l_resolve_var(xa_air_v_op_arg1(A), Subst, 0);
+                false -> nil
+            end,
+            case (not is_list(R)) of
+                true -> nil;
+                false -> case (R =:= Pn) of
+                    true -> xa_air_wproof_alias_root(al_cdr(Es), J, Pn, Subst, Acc);
+                    false -> case ((Acc =:= nil orelse Acc =:= []) orelse (R =:= Acc)) of
+                        true -> xa_air_wproof_alias_root(al_cdr(Es), J, Pn, Subst, R);
+                        false -> nil
+                    end
+                end
+            end
+    end.
+
+%% Twins (callee names) that retargeted sites of the bodies `ks` (`sm`: body -> retarget map) enter, added to `acc`.
+xa_air_wproof_targets(Ks, Sm, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false ->
+            M = maps:get(al_car(Ks), Sm, nil),
+            xa_air_wproof_targets(
+                al_cdr(Ks),
+                Sm,
+                case (M =:= nil orelse M =:= []) of
+                    true -> Acc;
+                    false -> xa_air_wproof_map_targets(maps:keys(M), M, Acc)
+                end
+            )
+    end.
+
+%% Twin targets of the retarget map `m` (keys `ks`), added to `acc`.
+xa_air_wproof_map_targets(Ks, M, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false -> xa_air_wproof_map_targets(al_cdr(Ks), M, al_put(Acc, al_car(maps:get(al_car(Ks), M, nil)), true))
+    end.
+
+%% Least set of live twins: those a checked body enters, then those a live twin's body enters, until stable.
+xa_air_wproof_live(BaseKs, Sm, Live) ->
+    Nl = xa_air_wproof_targets(
+        xa_air_wproof_live_bodies(maps:keys(Live), nil),
+        Sm,
+        xa_air_wproof_targets(BaseKs, Sm, #{})
+    ),
+    case (al_len(Nl) =:= al_len(Live)) of
+        true -> Live;
+        false -> xa_air_wproof_live(BaseKs, Sm, Nl)
+    end.
+
+%% Twin names of `ks` as body keys.
+xa_air_wproof_live_bodies(Ks, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false -> xa_air_wproof_live_bodies(al_cdr(Ks), al_cons(al_car(Ks), Acc))
+    end.
+
+%% Output function list (the live twins after every original function) and certificate table over `fns`.
+xa_air_wproof_assemble(Fns, Tw, Sm, Live, Accf, Tbl) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> al_cons(xa_append_fast(lists:reverse(Accf), xa_air_wproof_twins_of(lists:reverse(Accf), Tw, Live, nil)), Tbl);
+        false ->
+            Fn = al_car(Fns),
+            F = xa_air_fn_name(Fn),
+            Tn = xa_air_wproof_twin_name(F),
+            HasTw = xa_sb_has_p(Tn, Live),
+            Bs = maps:get(F, Sm, nil),
+            Role = case (al_truthy(HasTw) orelse ((not (Bs =:= nil orelse Bs =:= [])) andalso (al_len(Bs) > 0))) of
+                true -> base;
+                false -> seen
+            end,
+            T1 = xa_sb_put(
+                F,
+                xa_air_wproof_entry(
+                    Role,
+                    Fn,
+                    nil,
+                    case ((not (Bs =:= nil orelse Bs =:= [])) andalso (al_len(Bs) > 0)) of
+                        true -> Bs;
+                        false -> nil
+                    end,
+                    case al_truthy(HasTw) of
+                        true -> Tn;
+                        false -> nil
+                    end
+                ),
+                Tbl
+            ),
+            case (not al_truthy(HasTw)) of
+                true -> xa_air_wproof_assemble(al_cdr(Fns), Tw, Sm, Live, al_cons(Fn, Accf), T1);
+                false ->
+                    Twn = xa_air_wproof_mk_twin(Fn, maps:get(F, Tw, nil)),
+                    Ts = maps:get(Tn, Sm, nil),
+                    xa_air_wproof_assemble(
+                        al_cdr(Fns),
+                        Tw,
+                        Sm,
+                        Live,
+                        al_cons(Fn, Accf),
+                        xa_sb_put(
+                            Tn,
+                            xa_air_wproof_entry(
+                                twin,
+                                Twn,
+                                maps:get(F, Tw, nil),
+                                case ((not (Ts =:= nil orelse Ts =:= [])) andalso (al_len(Ts) > 0)) of
+                                    true -> Ts;
+                                    false -> nil
+                                end,
+                                F
+                            ),
+                            T1
+                        )
+                    )
+            end
+    end.
+
+%% Twins reachable only through W3 (a strongly connected component entered from outside by W2): up to `k` rounds
+%% that intersect, per callee still without a twin, the W1/W2/W3 facts of its sites inside the bodies of the twins
+%% `tw` already picked, and add the callees whose fitting facts pass the trial.
+xa_air_wproof_w3_rounds(Sl, Fm, Dk, Tw, K, Nm) ->
+    case (K =< 0) of
+        true -> Tw;
+        false ->
+            Em = xa_air_wproof_w3_cands(Sl, Fm, Tw, #{}, Nm),
+            Ntw = case (al_len(Em) =:= 0) of
+                true -> Tw;
+                false -> xa_air_wproof_pick_twins(maps:keys(Em), Em, Fm, Dk, Tw)
+            end,
+            case (al_len(Ntw) =:= al_len(Tw)) of
+                true -> Tw;
+                false -> xa_air_wproof_w3_rounds(Sl, Fm, Dk, Ntw, al_wrap((K - 1)), Nm)
+            end
+    end.
+
+%% Candidate entry facts (callee -> `('set . facts)`) of callees without a twin, from the sites of the caller bodies
+%% in `sl` that have a twin in `tw` (facts witnessed there by W1/W2 or forwarded by W3).
+xa_air_wproof_w3_cands(Sl, Fm, Tw, Em, Nm) ->
+    case (Sl =:= nil orelse Sl =:= []) of
+        true -> Em;
+        false ->
+            G = al_car(al_car(Sl)),
+            Gefs = maps:get(G, Tw, nil),
+            Fn = maps:get(G, Fm, nil),
+            xa_air_wproof_w3_cands(
+                al_cdr(Sl),
+                Fm,
+                Tw,
+                case (Gefs =:= nil orelse Gefs =:= []) of
+                    true -> Em;
+                    false ->
+                        xa_air_wproof_w3_cand_sites(
+                            al_cdr(al_car(Sl)),
+                            Tw,
+                            Gefs,
+                            xa_air_fn_params(Fn),
+                            xa_air_wproof_h_info(Fn),
+                            Em,
+                            Nm
+                        )
+                end,
+                Nm
+            )
+    end.
+
+%% Fold the sites `ss` of one twin body (entry facts `gefs`, parameters `cps`, analysis record `fi`) into the W3
+%% candidate map `em`; W3 counts only at a site the entry reaches kill-free, and `shape` facts are matched against the
+%% callee's needs (`nm`).
+xa_air_wproof_w3_cand_sites(Ss, Tw, Gefs, Cps, Fi, Em, Nm) ->
+    case (Ss =:= nil orelse Ss =:= []) of
+        true -> Em;
+        false ->
+            S = al_car(Ss),
+            F = al_at(S, 2),
+            Roots = xa_air_wproof_arg_roots(al_at(S, 3), al_at(Fi, 3), nil),
+            W3 = case al_truthy(xa_air_wproof_kf_p(Fi, #{}, 0, -1, al_at(S, 0), al_at(S, 1))) of
+                true -> xa_air_wproof_w3_facts(Gefs, Cps, Roots, xa_air_wproof_pos_map(Roots, 0, #{}), nil);
+                false -> nil
+            end,
+            H0 = xa_air_wproof_facts_union(al_at(S, 4), W3),
+            Have = case al_null(maps:get(F, Tw, nil)) of
+                true ->
+                    xa_air_wproof_cooked(
+                        xa_air_wproof_facts_union(H0, xa_air_wproof_shape_up(maps:get(F, Nm, nil), H0, nil)),
+                        nil
+                    );
+                false -> nil
+            end,
+            Cur = maps:get(F, Em, nil),
+            xa_air_wproof_w3_cand_sites(
+                al_cdr(Ss),
+                Tw,
+                Gefs,
+                Cps,
+                Fi,
+                case (Have =:= nil orelse Have =:= []) of
+                    true -> Em;
+                    false -> case (Cur =:= nil orelse Cur =:= []) of
+                        true -> al_put(Em, F, al_cons(set, Have));
+                        false -> al_put(Em, F, al_cons(set, xa_air_wproof_facts_and(al_cdr(Cur), Have, nil)))
+                    end
+                end,
+                Nm
+            )
+    end.
+
+%% Live twins of the bases among `fns`, in module order (appended after every original function, so lifted-lambda
+%% numbering and `-g` names of the original functions do not move).
+xa_air_wproof_twins_of(Fns, Tw, Live, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_truthy(xa_sb_has_p(xa_air_wproof_twin_name(xa_air_fn_name(al_car(Fns))), Live)) of
+            true -> xa_air_wproof_twins_of(
+                al_cdr(Fns),
+                Tw,
+                Live,
+                al_cons(xa_air_wproof_mk_twin(al_car(Fns), maps:get(xa_air_fn_name(al_car(Fns)), Tw, nil)), Acc)
+            );
+            false -> xa_air_wproof_twins_of(al_cdr(Fns), Tw, Live, Acc)
+        end
+    end.
+
+%% Map of the function names of `fns` -> function.
+xa_air_wproof_fn_map(Fns, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> Acc;
+        false -> xa_air_wproof_fn_map(al_cdr(Fns), xa_sb_put(xa_air_fn_name(al_car(Fns)), al_car(Fns), Acc))
+    end.
+
+%% Site lists `(caller . sites-with-facts)` of every function of `fns` (module function names `names`, callee `shape`
+%% needs `nm`).
+xa_air_wproof_site_lists(Fns, Names, Nm, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_air_wproof_site_lists(
+                al_cdr(Fns),
+                Names,
+                Nm,
+                al_cons(al_cons(xa_air_fn_name(al_car(Fns)), xa_air_wproof_fn_sites(al_car(Fns), Names, Nm)), Acc)
+            )
+    end.
+
+%% Certification on final AIR-H functions `fns`: `(fns' . table)` with the live twins inserted, or nil when no twin
+%% survives (no fact certified, no trial gain, or no site enters it).
+xa_air_wproof_analyze(Fns, Dk) ->
+    Fm = xa_air_wproof_fn_map(Fns, #{}),
+    Nm = xa_air_wproof_needs_map(Fns, #{}),
+    Sl = xa_air_wproof_site_lists(Fns, Fm, Nm, nil),
+    Em = xa_air_wproof_entry_facts(Sl, #{}),
+    Tw0 = case (al_len(Em) =:= 0) of
+        true -> #{};
+        false -> xa_air_wproof_pick_twins(maps:keys(Em), Em, Fm, Dk, #{})
+    end,
+    Tw = case (al_len(Tw0) =:= 0) of
+        true -> Tw0;
+        false -> xa_air_wproof_w3_rounds(Sl, Fm, Dk, Tw0, 4, Nm)
+    end,
+    case (al_len(Tw) =:= 0) of
+        true -> nil;
+        false ->
+            Sm = xa_air_wproof_all_sites(Sl, Fm, Tw, #{}),
+            Live = xa_air_wproof_live(maps:keys(Fm), Sm, #{}),
+            case (al_len(Live) =:= 0) of
+                true -> nil;
+                false -> xa_air_wproof_assemble(Fns, Tw, Sm, Live, nil, #{})
+            end
+    end.
+
+%% True when AIR-H function list `fns` may hold a certifiable site: some function both calls a module function and
+%% holds a W1/W2 source (`h.num.eq`, `h.vec.new`, a vector constructor, a tagged allocation or a kind test). A false
+%% answer leaves the module untouched.
+xa_air_wproof_pre_p(Fns, Names) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_air_wproof_fn_pre_p(xa_air_fn_blocks(al_car(Fns)), 0, Names, nil, nil)) of
+            true -> true;
+            false -> xa_air_wproof_pre_p(al_cdr(Fns), Names)
+        end
+    end.
+
+%% True when blocks `b..` of one function hold both a module call and a W1/W2 source (`c` and `w` seen so far).
+xa_air_wproof_fn_pre_p(Blocks, B, Names, C, W) ->
+    case (al_truthy(C) andalso al_truthy(W)) of
+        true -> true;
+        false -> case (B >= al_len(Blocks)) of
+            true -> nil;
+            false -> Blk = al_at(Blocks, B),
+            Insts = xa_air_blk_insts(Blk),
+            Term = xa_air_blk_term(Blk),
+            Tc = case (not (Term =:= nil orelse Term =:= [])) of
+                true ->
+                    case (al_str(xa_air_term_op(Term)) =:= "tailcall") of
+                        true ->
+                            xa_sb_has_p(xa_air_v_callee_name(xa_air_term_args(Term)), Names);
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            R = xa_air_wproof_insts_pre(
+                Insts,
+                0,
+                al_len(Insts),
+                Names,
+                case C of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Tc end,
+                W
+            ),
+            xa_air_wproof_fn_pre_p(Blocks, al_wrap((B + 1)), Names, al_car(R), al_cdr(R))
+        end
+    end.
+
+%% `(call-seen . source-seen)` after instructions `i..n-1`.
+xa_air_wproof_insts_pre(Insts, I, N, Names, C, W) ->
+    case ((I >= N) orelse (al_truthy(C) andalso al_truthy(W))) of
+        true -> al_cons(C, W);
+        false ->
+            Ins = al_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            Args = xa_air_inst_args(Ins),
+            C1 = case C of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case (Op =:= "call") of true -> xa_sb_has_p(xa_air_v_callee_name(Args), Names); false -> nil end
+            end,
+            W1 = case W of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (Op =:= "h.num.eq") of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case (Op =:= "h.vec.new") of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case (Op =:= "l.tag") of
+                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                        _ ->
+                                            case (Op =:= "h.is") of
+                                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                _ ->
+                                                    case (Op =:= "call.rt") of
+                                                        true ->
+                                                            case (is_list(Args) andalso Args =/= []) of
+                                                                true ->
+                                                                    case (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym') of
+                                                                        true ->
+                                                                            xa_air_wproof_make_rt_p(al_str(xa_air_v_op_arg1(al_car(Args))));
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end
+                                            end
+                                    end
+                            end
+                    end
+            end,
+            xa_air_wproof_insts_pre(Insts, al_wrap((I + 1)), N, Names, C1, W1)
+    end.
+
+%% Mark an optimized AIR-H function final (`h-final`), so the per-function pipeline lowers exactly the certified text.
+xa_air_wproof_mark_final(Fn) ->
+    case al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "h-final")) of
+        true -> Fn;
+        false ->
+            xa_air_mk_fn(
+                xa_air_fn_name(Fn),
+                xa_air_fn_params(Fn),
+                xa_air_fn_rets(Fn),
+                xa_air_fn_effects(Fn),
+                xa_air_fn_caps(Fn),
+                xa_air_fn_blocks(Fn),
+                xa_air_fn_valtbl(Fn),
+                xa_air_fn_valord(Fn),
+                xa_air_fn_blkidx(Fn),
+                al_cons("h-final", xa_air_fn_attrs(Fn))
+            )
+    end.
+
+%% Optimize and finalize the functions of one task `(fns . data-kinds)` in order.
+xa_air_wproof_final_chunk(Task) ->
+    xa_air_wproof_final_loop(al_car(Task), al_cdr(Task), nil).
+
+%% Final AIR-H of each function of `fns` (`xa-air-opt-h-fn-dk`, then `h-final`), in order.
+xa_air_wproof_final_loop(Fns, Dk, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_air_wproof_final_loop(
+                al_cdr(Fns),
+                Dk,
+                al_cons(xa_air_wproof_mark_final(xa_air_opt_h_fn_dk(al_car(Fns), Dk)), Acc)
+            )
+    end.
+
+%% Final AIR-H of every function, through the deterministic 8-way `pmap-vec` driver from 24 functions on.
+xa_air_wproof_final_h(Fns, Dk) ->
+    N = xa_list_len(Fns),
+    case (N < 24) of
+        true -> xa_air_wproof_final_loop(Fns, Dk, nil);
+        false ->
+            Res = pmap_vec(
+                fun xa_air_wproof_final_chunk/1,
+                xa_air_opt_hl_split_loop(Fns, 0, 8, al_wrap(al_div(N, 8)), al_mod(N, 8), Dk, nil)
+            ),
+            xa_air_opt_hl_merge_loop(Res, 0, al_len(Res), nil)
+    end.
+
+%% Module-wide certifier on final AIR-H, run before any chunk split, slice split or LPT partition: `(fns . data-kinds)`
+%% with the live twins inserted and the certificate table under the reserved data-kinds key. A module without a
+%% certifiable site, or whose analysis keeps no twin, comes back unchanged (byte identity).
+xa_air_wproof_certify_fns(Fns, DataKinds) ->
+    Names = xa_air_wproof_fn_map(Fns, #{}),
+    case (not al_truthy(xa_air_wproof_pre_p(Fns, Names))) of
+        true -> al_cons(Fns, DataKinds);
+        false ->
+            Fns1 = xa_air_wproof_final_h(Fns, DataKinds),
+            R = xa_air_wproof_analyze(Fns1, DataKinds),
+            case (R =:= nil orelse R =:= []) of
+                true -> al_cons(Fns, DataKinds);
+                false -> al_cons(al_car(R), xa_sb_put(xa_air_wproof_tbl_key(), al_cdr(R), DataKinds))
+            end
+    end.
+
+%% True for a W13-C claim fact the gate strips from parameters (`len-lin`, `shape`, the internal `cert` wrapper).
+xa_air_wproof_claim_p(F) ->
+    case (is_list(F) andalso F =/= []) of
+        true ->
+            begin
+                H = al_str(al_car(F)),
+                ((H =:= "len-lin") orelse (H =:= "shape") orelse (H =:= "cert"))
+            end;
+        false -> nil
+    end.
+
+%% True when some parameter of `ps` carries a claim fact.
+xa_air_wproof_params_claim_p(Ps) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_air_wproof_facts_claim_p(xa_air_v_param_facts(al_car(Ps)))) of
+            true -> true;
+            false -> xa_air_wproof_params_claim_p(al_cdr(Ps))
+        end
+    end.
+
+%% True when the fact list `fs` holds a claim fact.
+xa_air_wproof_facts_claim_p(Fs) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_air_wproof_claim_p(al_car(Fs))) of
+            true -> true;
+            false -> xa_air_wproof_facts_claim_p(al_cdr(Fs))
+        end
+    end.
+
+%% Fact list `fs` without claim facts.
+xa_air_wproof_strip_facts(Fs, Acc) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_truthy(xa_air_wproof_claim_p(al_car(Fs))) of
+            true -> xa_air_wproof_strip_facts(al_cdr(Fs), Acc);
+            false -> xa_air_wproof_strip_facts(al_cdr(Fs), al_cons(al_car(Fs), Acc))
+        end
+    end.
+
+%% Parameters `ps` (index `i` on) without claim facts, each `(I . canon)` of `efs` at its index added as a
+%% `("cert" FACT)` wrapper named through the parameter list `all`.
+xa_air_wproof_reparam(Ps, I, Efs, All, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Ps),
+            Fs0 = xa_air_wproof_strip_facts(xa_air_v_param_facts(P), nil),
+            Fs = xa_air_wproof_cert_facts(Efs, I, All, Fs0),
+            xa_air_wproof_reparam(
+                al_cdr(Ps),
+                al_wrap((I + 1)),
+                Efs,
+                All,
+                al_cons(case (Fs =:= nil orelse Fs =:= []) of
+                    true -> [al_nth(0, P), al_nth(1, P)];
+                    false -> [al_nth(0, P), al_nth(1, P), Fs]
+                end, Acc)
+            )
+    end.
+
+%% Fact list `fs` plus the `cert` wrapper of every entry fact of `efs` on parameter index `i`.
+xa_air_wproof_cert_facts(Efs, I, All, Fs) ->
+    case (Efs =:= nil orelse Efs =:= []) of
+        true -> Fs;
+        false -> case (al_car(al_car(Efs)) == I) of
+            true -> xa_air_wproof_cert_facts(
+                al_cdr(Efs),
+                I,
+                All,
+                xa_append_fast(Fs, [["cert", xa_air_wproof_named_fact(al_cdr(al_car(Efs)), All)]])
+            );
+            false -> xa_air_wproof_cert_facts(al_cdr(Efs), I, All, Fs)
+        end
+    end.
+
+%% Attribute list `attrs` without the internal `h-final` marker.
+xa_air_wproof_drop_final(Attrs, Acc) ->
+    case (Attrs =:= nil orelse Attrs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (al_str(al_car(Attrs)) =:= "h-final") of
+            true -> xa_air_wproof_drop_final(al_cdr(Attrs), Acc);
+            false -> xa_air_wproof_drop_final(al_cdr(Attrs), al_cons(al_car(Attrs), Acc))
+        end
+    end.
+
+%% `fn` with parameter claims removed (and `efs` seeded as `cert` facts on the function and block-0 parameters) and
+%% without `h-final`; `fn` itself when nothing changes.
+xa_air_wproof_reshape(Fn, Efs) ->
+    Attrs = xa_air_fn_attrs(Fn),
+    Hf = xa_air_v_has_attr_p(Attrs, "h-final"),
+    Blocks = xa_air_fn_blocks(Fn),
+    B0 = case (al_len(Blocks) > 0) of
+        true -> al_at(Blocks, 0);
+        false -> nil
+    end,
+    Cp = case (is_list(Efs) andalso Efs =/= []) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case xa_air_wproof_params_claim_p(xa_air_fn_params(Fn)) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (not (B0 =:= nil orelse B0 =:= [])) of
+                        true ->
+                            xa_air_wproof_params_claim_p(xa_air_blk_params(B0));
+                        false -> nil
+                    end
+            end
+    end,
+    case (not (al_truthy(Hf) orelse al_truthy(Cp))) of
+        true -> Fn;
+        false ->
+            Ps = xa_air_fn_params(Fn),
+            Nps = case al_truthy(Cp) of
+                true -> xa_air_wproof_reparam(Ps, 0, Efs, Ps, nil);
+                false -> Ps
+            end,
+            Nb0 = case ((not al_truthy(Cp)) orelse (B0 =:= nil orelse B0 =:= [])) of
+                true -> B0;
+                false ->
+                    xa_air_mk_blk(
+                        xa_air_blk_id(B0),
+                        xa_air_blk_name(B0),
+                        xa_air_wproof_reparam(xa_air_blk_params(B0), 0, Efs, Ps, nil),
+                        xa_air_blk_insts(B0),
+                        xa_air_blk_term(B0),
+                        xa_air_blk_attrs(B0)
+                    )
+            end,
+            Nblocks = case (Nb0 =:= B0) of
+                true -> Blocks;
+                false -> xa_air_wproof_vec_with(Blocks, 0, Nb0)
+            end,
+            xa_air_mk_fn(
+                xa_air_fn_name(Fn),
+                Nps,
+                xa_air_fn_rets(Fn),
+                xa_air_fn_effects(Fn),
+                xa_air_fn_caps(Fn),
+                Nblocks,
+                xa_air_fn_valtbl(Fn),
+                xa_air_fn_valord(Fn),
+                xa_air_fn_blkidx(Fn),
+                xa_air_wproof_drop_final(Attrs, nil)
+            )
+    end.
+
+%% Parameters `ps` without W13-C claim facts (C-F2: no `cert`, `len-lin` or `shape` fact reaches AIR-L); `ps` itself
+%% when none carries one.
+xa_air_wproof_strip_ps(Ps) ->
+    case al_truthy(xa_air_wproof_params_claim_p(Ps)) of
+        true -> xa_air_wproof_reparam(Ps, 0, nil, Ps, nil);
+        false -> Ps
+    end.
+
+%% Raw H2L blocks `(name params insts term attrs)` with claim facts (C-F2) stripped from their parameters and from
+%% their instructions' facts.
+xa_air_wproof_strip_raw(Blks) ->
+    case al_truthy(xa_air_wproof_raw_claim_p(Blks)) of
+        true -> xa_air_wproof_strip_raw_loop(Blks, nil);
+        false -> Blks
+    end.
+
+%% True when a raw block of `blks` has a parameter or an instruction with a claim fact.
+xa_air_wproof_raw_claim_p(Blks) ->
+    case (Blks =:= nil orelse Blks =:= []) of
+        true -> nil;
+        false -> case (al_truthy(xa_air_wproof_params_claim_p(al_nth(1, al_car(Blks)))) orelse
+            al_truthy(xa_air_wproof_insts_claim_p(al_nth(2, al_car(Blks))))) of
+            true -> true;
+            false -> xa_air_wproof_raw_claim_p(al_cdr(Blks))
+        end
+    end.
+
+%% True when an instruction of the list `xs` carries a claim fact.
+xa_air_wproof_insts_claim_p(Xs) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> nil;
+        false -> case al_truthy(xa_air_wproof_facts_claim_p(xa_air_inst_facts(al_car(Xs)))) of
+            true -> true;
+            false -> xa_air_wproof_insts_claim_p(al_cdr(Xs))
+        end
+    end.
+
+%% Instruction list `xs` with claim facts removed from every instruction.
+xa_air_wproof_strip_insts(Xs, Acc) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            X = al_car(Xs),
+            xa_air_wproof_strip_insts(
+                al_cdr(Xs),
+                al_cons(case al_truthy(xa_air_wproof_facts_claim_p(xa_air_inst_facts(X))) of
+                    true ->
+                        xa_air_mk_inst(
+                            xa_air_inst_dsts(X),
+                            xa_air_inst_op(X),
+                            xa_air_inst_args(X),
+                            xa_air_wproof_strip_facts(xa_air_inst_facts(X), nil),
+                            xa_air_inst_src(X),
+                            xa_air_inst_attrs(X)
+                        );
+                    false -> X
+                end, Acc)
+            )
+    end.
+
+%% Strip loop of xa-air-wproof-strip-raw.
+xa_air_wproof_strip_raw_loop(Blks, Acc) ->
+    case (Blks =:= nil orelse Blks =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            B = al_car(Blks),
+            xa_air_wproof_strip_raw_loop(
+                al_cdr(Blks),
+                al_cons([
+                    al_nth(0, B),
+                    xa_air_wproof_strip_ps(al_nth(1, B)),
+                    case al_truthy(xa_air_wproof_insts_claim_p(al_nth(2, B))) of
+                        true -> xa_air_wproof_strip_insts(al_nth(2, B), nil);
+                        false -> al_nth(2, B)
+                    end,
+                    al_nth(3, B),
+                    al_nth(4, B)
+                ], Acc)
+            )
+    end.
+
+%% Copy of vector `v` with slot `i` replaced by `x`.
+xa_air_wproof_vec_with(V, I, X) ->
+    xa_air_list_to_vec(xa_air_wproof_vec_with_loop(V, al_wrap((al_len(V) - 1)), I, X, nil)).
+
+%% Slots `0..k` of `v` as a list, slot `i` replaced by `x`.
+xa_air_wproof_vec_with_loop(V, K, I, X, Acc) ->
+    case (K < 0) of
+        true -> Acc;
+        false ->
+            xa_air_wproof_vec_with_loop(
+                V,
+                al_wrap((K - 1)),
+                I,
+                X,
+                al_cons(case (K =:= I) of
+                    true -> X;
+                    false -> al_at(V, K)
+                end, Acc)
+            )
+    end.
+
+%% True when a call or tailcall of `fn` names a twin of `tbl` or, with `bases`, a function the table gave a twin.
+xa_air_wproof_refs_cert_p(Fn, Tbl, Bases) ->
+    Blocks = xa_air_fn_blocks(Fn),
+    xa_air_wproof_refs_blks(Blocks, 0, al_len(Blocks), Tbl, Bases).
+
+%% Scan of blocks `b..nb-1` for `xa-air-wproof-refs-cert-p`.
+xa_air_wproof_refs_blks(Blocks, B, Nb, Tbl, Bases) ->
+    case (B >= Nb) of
+        true -> nil;
+        false ->
+            Blk = al_at(Blocks, B),
+            Term = xa_air_blk_term(Blk),
+            Insts = xa_air_blk_insts(Blk),
+            case case (not (Term =:= nil orelse Term =:= [])) of
+                true ->
+                    xa_air_wproof_cert_callee_p(xa_air_v_callee_name(xa_air_term_args(Term)), Tbl, Bases);
+                false -> nil
+            end of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case xa_air_wproof_refs_insts(Insts, 0, al_len(Insts), Tbl, Bases) of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            xa_air_wproof_refs_blks(Blocks, al_wrap((B + 1)), Nb, Tbl, Bases)
+                    end
+            end
+    end.
+
+%% Scan of instructions `i..n-1` for `xa-air-wproof-refs-cert-p`.
+xa_air_wproof_refs_insts(Insts, I, N, Tbl, Bases) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Ins = al_at(Insts, I),
+            case al_truthy(begin
+                O = al_str(xa_air_inst_op(Ins)),
+                ((O =:= "call") orelse (O =:= "call.u"))
+            end) of
+                true ->
+                    xa_air_wproof_cert_callee_p(xa_air_v_callee_name(xa_air_inst_args(Ins)), Tbl, Bases);
+                false -> nil
+            end
+        end) of
+            true -> true;
+            false -> xa_air_wproof_refs_insts(Insts, al_wrap((I + 1)), N, Tbl, Bases)
+        end
+    end.
+
+%% True when callee name `cn` is a twin of the table `tbl` or, with `bases`, a base the table gave a twin. A user
+%% function whose name merely looks like a worker (`__air_u_x`) is an ordinary table entry and neither.
+xa_air_wproof_cert_callee_p(Cn, Tbl, Bases) ->
+    E = case is_list(Cn) of
+        true -> xa_sb_get_val(Cn, Tbl);
+        false -> nil
+    end,
+    case (not (E =:= nil orelse E =:= [])) of
+        true ->
+            case (al_at(E, 0) =:= twin) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case al_truthy(Bases) of
+                        true ->
+                            ((al_at(E, 0) =:= base) andalso is_list(al_at(E, 4)));
+                        false -> nil
+                    end
+            end;
+        false -> nil
+    end.
+
+%% First step of the H2L funnel (xa-air-h2l-fn-with-data): with no certificate table every claim is inert and no site
+%% is retargeted; with an entry whose pinned text differs from `fn`, or with no entry while `fn` calls a certified
+%% function or a twin (or a body certified with no retargeted site now names a twin), compilation stops (`wproof: <fn>
+%% changed after certification`); otherwise a twin gets its entry facts as `cert` facts and its certified struct
+%% guards folded (xa-air-l-worker-drop-guards), and every certified site of `fn` is retargeted with its clause.
+xa_air_wproof_gate(Fn, DataMap) ->
+    Tbl = xa_air_wproof_tbl(DataMap),
+    case (Tbl =:= nil orelse Tbl =:= []) of
+        true -> xa_air_wproof_reshape(Fn, nil);
+        false ->
+            Nm = xa_air_fn_name(Fn),
+            E = xa_sb_get_val(Nm, Tbl),
+            case (((E =:= nil orelse E =:= []) andalso al_truthy(xa_air_wproof_refs_cert_p(Fn, Tbl, true))) orelse
+                ((not (E =:= nil orelse E =:= [])) andalso
+                    is_list(al_at(E, 1)) andalso
+                    (not (al_at(E, 1) =:= xa_air_print_fn(Fn)))) orelse
+                ((not (E =:= nil orelse E =:= [])) andalso
+                    (al_at(E, 0) =:= seen) andalso
+                    al_truthy(xa_air_wproof_refs_cert_p(Fn, Tbl, nil)))) of
+                true -> error(("wproof: " ++ (Nm ++ " changed after certification")));
+                false -> case (E =:= nil orelse E =:= []) of
+                    true -> xa_air_wproof_reshape(Fn, nil);
+                    false -> TwP = (al_at(E, 0) =:= twin),
+                    F0 = xa_air_wproof_reshape(
+                        Fn,
+                        case al_truthy(TwP) of
+                            true -> al_at(E, 2);
+                            false -> nil
+                        end
+                    ),
+                    F1 = case al_truthy(TwP) of
+                        true -> xa_air_l_worker_drop_guards(F0);
+                        false -> F0
+                    end,
+                    case al_null(al_at(E, 3)) of
+                        true -> F1;
+                        false -> xa_air_wproof_retarget_fn(F1, al_at(E, 3))
+                    end
+                end
+            end
+    end.
+
+%% `fn` with every site of the retarget map `sm` calling its twin and carrying the `(wproof ID (ops ...) (wit ...))`
+%% clause (an in-memory `wproof` attribute; no parser accepts it), and the function attribute `(wproof-calls T ...)`
+%% naming those twins, so AIR-L revalidation knows which callees are workers.
+xa_air_wproof_retarget_fn(Fn, Sm) ->
+    Blocks = xa_air_fn_blocks(Fn),
+    xa_air_mk_fn(
+        xa_air_fn_name(Fn),
+        xa_air_fn_params(Fn),
+        xa_air_fn_rets(Fn),
+        xa_air_fn_effects(Fn),
+        xa_air_fn_caps(Fn),
+        xa_air_list_to_vec(xa_air_wproof_rt_blks(Blocks, 0, al_len(Blocks), xa_air_fn_name(Fn), Sm, nil)),
+        xa_air_fn_valtbl(Fn),
+        xa_air_fn_valord(Fn),
+        xa_air_fn_blkidx(Fn),
+        al_cons(al_cons("wproof-calls", maps:keys(xa_air_wproof_map_targets(maps:keys(Sm), Sm, #{}))), xa_air_fn_attrs(Fn))
+    ).
+
+%% Retargeted copies of blocks `b..nb-1`.
+xa_air_wproof_rt_blks(Blocks, B, Nb, Fname, Sm, Acc) ->
+    case (B >= Nb) of
+        true -> lists:reverse(Acc);
+        false ->
+            Blk = al_at(Blocks, B),
+            Insts = xa_air_blk_insts(Blk),
+            Term = xa_air_blk_term(Blk),
+            Te = case (Term =:= nil orelse Term =:= []) of
+                true -> nil;
+                false -> maps:get(xa_air_wproof_site_key(B, -1), Sm, nil)
+            end,
+            Nterm = case (Te =:= nil orelse Te =:= []) of
+                true -> Term;
+                false ->
+                    xa_air_mk_term(
+                        xa_air_term_op(Term),
+                        xa_air_wproof_rt_args(xa_air_term_args(Term), Te),
+                        xa_air_term_src(Term),
+                        xa_append_fast(
+                            xa_air_term_attrs(Term),
+                            [xa_air_wproof_clause(Fname, xa_air_wproof_site_key(B, -1), xa_air_term_args(Term), Te)]
+                        )
+                    )
+            end,
+            xa_air_wproof_rt_blks(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Fname,
+                Sm,
+                al_cons(xa_air_mk_blk(
+                    xa_air_blk_id(Blk),
+                    xa_air_blk_name(Blk),
+                    xa_air_blk_params(Blk),
+                    xa_air_list_to_vec(xa_air_wproof_rt_insts(Insts, 0, al_len(Insts), B, Fname, Sm, nil)),
+                    Nterm,
+                    xa_air_blk_attrs(Blk)
+                ), Acc)
+            )
+    end.
+
+%% Retargeted copies of instructions `i..n-1` of block `b`.
+xa_air_wproof_rt_insts(Insts, I, N, B, Fname, Sm, Acc) ->
+    case (I >= N) of
+        true -> lists:reverse(Acc);
+        false ->
+            Ins = al_at(Insts, I),
+            K = xa_air_wproof_site_key(B, I),
+            Se = maps:get(K, Sm, nil),
+            xa_air_wproof_rt_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                B,
+                Fname,
+                Sm,
+                al_cons(case (Se =:= nil orelse Se =:= []) of
+                    true -> Ins;
+                    false ->
+                        xa_air_mk_inst(
+                            xa_air_inst_dsts(Ins),
+                            xa_air_inst_op(Ins),
+                            xa_air_wproof_rt_args(xa_air_inst_args(Ins), Se),
+                            xa_air_inst_facts(Ins),
+                            xa_air_inst_src(Ins),
+                            xa_append_fast(xa_air_inst_attrs(Ins), [xa_air_wproof_clause(Fname, K, xa_air_inst_args(Ins), Se)])
+                        )
+                end, Acc)
+            )
+    end.
+
+%% Call operands `args` with the callee replaced by the twin of site entry `se`.
+xa_air_wproof_rt_args(Args, Se) ->
+    al_cons([xa_air_v_op_tag(al_car(Args)), al_car(Se)], al_cdr(Args)).
+
+%% The `("wproof" (ID ("ops" V ...) ("wit" (I KIND FACT) ...)))` attribute of a retargeted site.
+xa_air_wproof_clause(Fname, Key, Args, Se) ->
+    [
+        "wproof",
+        [
+            (Fname ++ ("@" ++ Key)),
+            al_cons("ops", xa_air_wproof_op_names(al_cdr(Args), nil)),
+            al_cons("wit", al_nth(1, Se))
+        ]
+    ].
+
+%% SSA names of the `var` operands of `args` (nil for any other operand).
+xa_air_wproof_op_names(Args, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_air_wproof_op_names(
+                al_cdr(Args),
+                al_cons(case (xa_air_v_op_tag(al_car(Args)) =:= var) of
+                    true -> xa_air_v_op_arg1(al_car(Args));
+                    false -> nil
+                end, Acc)
+            )
+    end.
+
+%% `(C name)` peer terms of a named `len-lin` fact as a Pillar C term list over parameter names, starting from `ts`.
+xa_air_wproof_seed_terms(Xs, Ts) ->
+    case (Ts =:= bad) of
+        true -> bad;
+        false -> case (Xs =:= nil orelse Xs =:= []) of
+            true -> Ts;
+            false -> case (not (al_pairp(al_car(Xs)) andalso
+                is_number(al_nth(0, al_car(Xs))) andalso
+                is_list(al_nth(1, al_car(Xs))))) of
+                true -> bad;
+                false -> xa_air_wproof_seed_terms(
+                    al_cdr(Xs),
+                    xa_air_lin_add_term(al_nth(1, al_car(Xs)), (0 - al_nth(0, al_car(Xs))), Ts, nil)
+                )
+            end
+        end
+    end.
+
+%% H2L consumer of a certified entry fact (`(cert FACT)` on parameter `pn`): seeds the H2L-local Pillar C bound state
+%% exactly as a true `h.num.eq` guard does (both differences through xa-air-lin-record-ge), and an exact length for a
+%% peer-free fact; anything else leaves `ml` unchanged.
+xa_air_wproof_seed_cert(Pn, F, Ml) ->
+    case (not ((is_list(F) andalso F =/= []) andalso
+        (al_car(F) =:= "len-lin") andalso
+        al_pairp(al_cdr(F)) andalso
+        is_number(al_nth(1, F)) andalso
+        is_list(Pn))) of
+        true -> Ml;
+        false ->
+            K = al_nth(1, F),
+            Ts = xa_air_wproof_seed_terms(al_cdr(al_cdr(F)), [al_cons(Pn, 1)]),
+            D1 = case (Ts =:= bad) of
+                true -> nil;
+                false -> al_cons((0 - K), Ts)
+            end,
+            D2 = case (D1 =:= nil orelse D1 =:= []) of
+                true -> nil;
+                false -> xa_air_lin_sub([0], D1, 0)
+            end,
+            Ml1 = case (D2 =:= nil orelse D2 =:= []) of
+                true -> Ml;
+                false -> xa_air_lin_record_ge(D2, xa_air_lin_record_ge(D1, Ml))
+            end,
+            case (al_null(al_cdr(al_cdr(F))) andalso (K >= 0) andalso al_truthy(xa_air_lin_ok_p(K))) of
+                true -> xa_air_h2l_vs_set_exact(Pn, "gen", K, xa_air_h2l_vs_raise(Pn, K, Ml1));
+                false -> Ml1
+            end
+    end.
+
+%% Value paired with `k` in the association list `al`, else nil.
+xa_air_wproof_assoc(K, Al) ->
+    case (Al =:= nil orelse Al =:= []) of
+        true -> nil;
+        false -> case (al_car(al_car(Al)) =:= K) of
+            true -> al_cdr(al_car(Al));
+            false -> xa_air_wproof_assoc(K, al_cdr(Al))
+        end
+    end.
+
+%% Record `len(p) >= len(q) + c` (`c >= 1`) under ` lin+:q` for the offset-aware bound of xa-air-wproof-lin-add-off.
+xa_air_wproof_lin_put_off(P, Q, C, Ml) ->
+    case ((P =:= nil orelse P =:= []) orelse
+        (Q =:= nil orelse Q =:= []) orelse
+        (P =:= Q) orelse
+        (not al_truthy(xa_air_lin_ok_p(C))) orelse
+        (C < 1)) of
+        true -> Ml;
+        false ->
+            K = (" lin+:" ++ Q),
+            Cur = xa_sb_get_val(K, Ml),
+            Old = xa_air_wproof_assoc(P, Cur),
+            case ((is_number(Old) andalso (Old >= C)) orelse (xa_list_len(Cur) >= 16)) of
+                true -> Ml;
+                false -> xa_sb_put(K, al_cons(al_cons(P, C), Cur), Ml)
+            end
+    end.
+
+%% Offset-aware bound of `d = x + k` (`1 <= k <= 1024`, either operand order): for every `s` with `x < len(s)` and
+%% every recorded `len(p) >= len(s) + c` with `c >= k`, record `d < len(p)`; the sum neither wraps nor goes negative.
+xa_air_wproof_lin_add_off(Op, Ins, Subst, Valtbl, Blocks, Ml) ->
+    Args = xa_air_inst_args(Ins),
+    Dsts = xa_air_inst_dsts(Ins),
+    case (not (((Op =:= "h.fx.add") orelse (Op =:= "h.add")) andalso
+        (xa_list_len(Args) =:= 2) andalso
+        (is_list(Dsts) andalso Dsts =/= []) andalso
+        al_null(al_cdr(Dsts)))) of
+        true -> Ml;
+        false ->
+            Kb = xa_air_h2l_bce_const(al_nth(1, Args), Valtbl, Blocks),
+            K = case (Kb =:= nil orelse Kb =:= []) of
+                true -> xa_air_h2l_bce_const(al_nth(0, Args), Valtbl, Blocks);
+                false -> Kb
+            end,
+            X = case (Kb =:= nil orelse Kb =:= []) of
+                true -> al_nth(1, Args);
+                false -> al_nth(0, Args)
+            end,
+            Xr = xa_air_h2l_vs_root(X, Subst),
+            Bs = case (Xr =:= nil orelse Xr =:= []) of
+                true -> nil;
+                false -> xa_sb_get_val(("B|" ++ Xr), Ml)
+            end,
+            case ((K =:= nil orelse K =:= []) orelse
+                (K < 1) orelse
+                (K > 1024) orelse
+                (Bs =:= nil orelse Bs =:= []) orelse
+                al_null(xa_sb_get_val(("Z|" ++ al_car(al_car(Dsts))), Ml))) of
+                true -> Ml;
+                false -> xa_air_wproof_off_ub(al_car(al_car(Dsts)), K, Bs, Ml)
+            end
+    end.
+
+%% Record `d < len(p)` for each `len(p) >= len(s) + c` (`c >= k`) of every `s` of `bs`.
+xa_air_wproof_off_ub(D, K, Bs, Ml) ->
+    case (Bs =:= nil orelse Bs =:= []) of
+        true -> Ml;
+        false ->
+            xa_air_wproof_off_ub(
+                D,
+                K,
+                al_cdr(Bs),
+                xa_air_wproof_off_ub_one(D, K, xa_sb_get_val((" lin+:" ++ al_car(Bs)), Ml), Ml)
+            )
+    end.
+
+%% Record `d < len(p)` for each `(p . c)` of `ents` with `c >= k`.
+xa_air_wproof_off_ub_one(D, K, Ents, Ml) ->
+    case (Ents =:= nil orelse Ents =:= []) of
+        true -> Ml;
+        false -> case (al_cdr(al_car(Ents)) >= K) of
+            true -> xa_air_wproof_off_ub_one(D, K, al_cdr(Ents), xa_air_h2l_bce_add_ub(D, al_car(al_car(Ents)), Ml));
+            false -> xa_air_wproof_off_ub_one(D, K, al_cdr(Ents), Ml)
+        end
+    end.
+
+%% Vector-family header subtags (plain vector and the packed families), whose count word sits at +3.
+xa_air_wproof_vec_subtag_p(K) ->
+    (is_number(K) andalso
+        ((K == 104) orelse
+            (K == 56) orelse
+            (K == 88) orelse
+            (K == 136) orelse
+            (K == 184) orelse
+            (K == 248))).
+
+%% Block-parameter definitions (name -> `(block . position)`) of blocks `b..nb-1`.
+xa_air_wproof_l_pdefs(Blocks, B, Nb, Acc) ->
+    case (B >= Nb) of
+        true -> Acc;
+        false ->
+            xa_air_wproof_l_pdefs(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                xa_air_wproof_l_pdef_ps(xa_air_blk_params(al_at(Blocks, B)), B, 0, Acc)
+            )
+    end.
+
+%% Definitions of the parameters `ps` (position `j` on) of block `b`.
+xa_air_wproof_l_pdef_ps(Ps, B, J, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Acc;
+        false ->
+            xa_air_wproof_l_pdef_ps(
+                al_cdr(Ps),
+                B,
+                al_wrap((J + 1)),
+                xa_sb_put(xa_air_v_param_name(al_car(Ps)), al_cons(B, J), Acc)
+            )
+    end.
+
+%% Incoming edges (block name -> list of `(pred . args)`) of blocks `b..nb-1`.
+xa_air_wproof_l_edges(Blocks, B, Nb, Acc) ->
+    case (B >= Nb) of
+        true -> Acc;
+        false ->
+            Term = xa_air_blk_term(al_at(Blocks, B)),
+            xa_air_wproof_l_edges(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                case (Term =:= nil orelse Term =:= []) of
+                    true -> Acc;
+                    false -> xa_air_wproof_l_edge_ops(xa_air_term_args(Term), B, Acc)
+                end
+            )
+    end.
+
+%% Record the `blk-ref` operands of `ops` (switch arms included) as incoming edges from block `b`.
+xa_air_wproof_l_edge_ops(Ops, B, Acc) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> Acc;
+        false ->
+            O = al_car(Ops),
+            case (xa_air_v_op_tag(O) =:= 'blk-ref') of
+                true -> xa_air_wproof_l_edge_ops(
+                    al_cdr(Ops),
+                    B,
+                    xa_sb_put(al_nth(1, O), al_cons(al_cons(B, al_nth(2, O)), xa_sb_get_val(al_nth(1, O), Acc)), Acc)
+                );
+                false -> case ((is_list(O) andalso O =/= []) andalso (al_car(O) =:= 'sw-arm')) of
+                    true -> xa_air_wproof_l_edge_ops(al_cons(al_nth(2, O), al_cdr(Ops)), B, Acc);
+                    false -> xa_air_wproof_l_edge_ops(al_cdr(Ops), B, Acc)
+                end
+            end
+    end.
+
+%% AIR-L analysis record: as xa-air-wproof-h-info, with slot 4 holding `(pdefs . edges)` instead of a length map.
+xa_air_wproof_l_info(Fn) ->
+    Blocks = xa_air_fn_blocks(Fn),
+    Nb = al_len(Blocks),
+    Cr = xa_air_opt_blks_pri(Blocks, xa_air_fn_blkidx(Fn)),
+    al_vec([
+        Fn,
+        Blocks,
+        xa_air_fn_valtbl(Fn),
+        xa_air_wproof_subst_of(Fn),
+        al_cons(xa_air_wproof_l_pdefs(Blocks, 0, Nb, #{}), xa_air_wproof_l_edges(Blocks, 0, Nb, #{})),
+        al_nth(0, Cr),
+        al_nth(1, Cr),
+        al_nth(2, Cr),
+        -1,
+        #{}
+    ]).
+
+%% Copy of AIR-L analysis record `fi` whose context block (slot 8, where a value word is used) is `b`.
+xa_air_wproof_fi_at(Fi, B) ->
+    al_vec([
+        al_at(Fi, 0),
+        al_at(Fi, 1),
+        al_at(Fi, 2),
+        al_at(Fi, 3),
+        al_at(Fi, 4),
+        al_at(Fi, 5),
+        al_at(Fi, 6),
+        al_at(Fi, 7),
+        B,
+        al_at(Fi, 9)
+    ]).
+
+%% Copy of AIR-L analysis record `fi` with the worker set (slot 9) `ws`.
+xa_air_wproof_fi_ws(Fi, Ws) ->
+    al_vec([
+        al_at(Fi, 0),
+        al_at(Fi, 1),
+        al_at(Fi, 2),
+        al_at(Fi, 3),
+        al_at(Fi, 4),
+        al_at(Fi, 5),
+        al_at(Fi, 6),
+        al_at(Fi, 7),
+        al_at(Fi, 8),
+        Ws
+    ]).
+
+%% True when the value `v` is a fixnum on entry to block `b`: some block on its dominator chain is entered only
+%% through the true edge of `l.eq (l.and W 7) 0` where `W` is `v`'s value word (or an `l.or` of it with another word).
+xa_air_wproof_l_tag0_p(Fi, V, B, Steps) ->
+    case ((not is_number(B)) orelse (B < 0) orelse (Steps =< 0)) of
+        true -> nil;
+        false ->
+            Ps = maps:get(B, al_at(Fi, 5), nil),
+            case ((is_list(Ps) andalso Ps =/= []) andalso
+                al_null(al_cdr(Ps)) andalso
+                al_truthy(xa_air_wproof_l_tag0_edge_p(Fi, al_car(Ps), B, V))) of
+                true -> true;
+                false -> case (B =:= 0) of
+                    true -> nil;
+                    false -> D = maps:get(B, al_at(Fi, 7), nil),
+                    case ((D =:= nil orelse D =:= []) orelse (D == B)) of
+                        true -> nil;
+                        false -> xa_air_wproof_l_tag0_p(Fi, V, D, al_wrap((Steps - 1)))
+                    end
+                end
+            end
+    end.
+
+%% True when the edge `p -> b` is the true edge of a fixnum tag test of `v`'s value word.
+xa_air_wproof_l_tag0_edge_p(Fi, P, B, V) ->
+    Term = xa_air_blk_term(al_at(al_at(Fi, 1), P)),
+    Targs = case (Term =:= nil orelse Term =:= []) of
+        true -> nil;
+        false -> xa_air_term_args(Term)
+    end,
+    Tr = case ((not (Term =:= nil orelse Term =:= [])) andalso (al_str(xa_air_term_op(Term)) =:= "br")) of
+        true -> xa_air_wproof_edge_truth(Targs, xa_air_blk_name(al_at(al_at(Fi, 1), B)));
+        false -> nil
+    end,
+    C = case (Tr =:= true) of
+        true -> xa_air_wproof_l_def(Fi, al_nth(0, Targs));
+        false -> nil
+    end,
+    Ca = case (C =:= nil orelse C =:= []) of
+        true -> nil;
+        false -> xa_air_inst_args(C)
+    end,
+    A = case ((not (C =:= nil orelse C =:= [])) andalso
+        (al_str(xa_air_inst_op(C)) =:= "l.eq") andalso
+        (xa_list_len(Ca) =:= 2) andalso
+        al_truthy(xa_air_wproof_imm_p(al_nth(1, Ca), 0))) of
+        true -> xa_air_wproof_l_def(Fi, al_nth(0, Ca));
+        false -> nil
+    end,
+    W = case ((not (A =:= nil orelse A =:= [])) andalso
+        (al_str(xa_air_inst_op(A)) =:= "l.and") andalso
+        al_truthy(xa_air_wproof_imm_p(al_nth(1, xa_air_inst_args(A)), 7))) of
+        true -> xa_air_wproof_l_def(Fi, al_nth(0, xa_air_inst_args(A)));
+        false -> nil
+    end,
+    Vr = xa_air_h2l_vs_root(V, al_at(Fi, 3)),
+    case (W =:= nil orelse W =:= []) of
+        true -> nil;
+        false -> case (al_str(xa_air_inst_op(W)) =:= "l.val.bits") of
+            true -> (xa_air_h2l_vs_root(al_car(xa_air_inst_args(W)), al_at(Fi, 3)) =:= Vr);
+            false -> case (al_str(xa_air_inst_op(W)) =:= "l.or") of
+                true -> xa_air_wproof_l_bits_of_p(Fi, xa_air_inst_args(W), Vr);
+                false -> nil
+            end
+        end
+    end.
+
+%% True when one of the operands `ops` is the value word of root `vr`.
+xa_air_wproof_l_bits_of_p(Fi, Ops, Vr) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> nil;
+        false -> case al_truthy(begin
+            D = xa_air_wproof_l_def(Fi, al_car(Ops)),
+            ((not (D =:= nil orelse D =:= [])) andalso
+                (al_str(xa_air_inst_op(D)) =:= "l.val.bits") andalso
+                (xa_air_h2l_vs_root(al_car(xa_air_inst_args(D)), al_at(Fi, 3)) =:= Vr))
+        end) of
+            true -> true;
+            false -> xa_air_wproof_l_bits_of_p(Fi, al_cdr(Ops), Vr)
+        end
+    end.
+
+%% Defining instruction of the root of AIR-L operand `op`, or nil (parameters, immediates).
+xa_air_wproof_l_def(Fi, Op) ->
+    R = xa_air_h2l_vs_root(Op, al_at(Fi, 3)),
+    case (R =:= nil orelse R =:= []) of
+        true -> nil;
+        false -> xa_air_h2l_vs_def_inst(R, al_at(Fi, 2), al_at(Fi, 1))
+    end.
+
+%% Call target of `call.rt` instruction `ins`, else nil.
+xa_air_wproof_rt_name(Ins) ->
+    Args = case (Ins =:= nil orelse Ins =:= []) of
+        true -> nil;
+        false -> xa_air_inst_args(Ins)
+    end,
+    case ((not (Ins =:= nil orelse Ins =:= [])) andalso
+        (al_str(xa_air_inst_op(Ins)) =:= "call.rt") andalso
+        (is_list(Args) andalso Args =/= []) andalso
+        (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym')) of
+        true -> al_str(xa_air_v_op_arg1(al_car(Args)));
+        false -> nil
+    end.
+
+%% True for an immediate operand `(i k)` with value `k`.
+xa_air_wproof_imm_p(Op, K) ->
+    ((xa_air_v_op_tag(Op) =:= 'imm-i') andalso
+        is_number(xa_air_v_op_arg1(Op)) andalso
+        (xa_air_v_op_arg1(Op) == K)).
+
+%% Index of the block that defines root `r` of an AIR-L value, else -1.
+xa_air_wproof_l_def_blk(Fi, R) ->
+    Ve = xa_air_v_val_entry(R, al_at(Fi, 2)),
+    Vb = case (is_list(Ve) andalso Ve =/= []) of
+        true -> al_nth(3, Ve);
+        false -> nil
+    end,
+    case is_number(Vb) of
+        true -> Vb;
+        false -> -1
+    end.
+
+%% True when the value `x` is proven a vector-family object on entry to block `b`: some block on its dominator chain
+%% is entered only through the true edge of `l.eq (l.and (l.load X -5) 248) SUB` with a vector subtag `SUB`.
+xa_air_wproof_l_vec_p(Fi, X, B, Steps) ->
+    case ((B < 0) orelse (Steps =< 0)) of
+        true -> nil;
+        false ->
+            Ps = maps:get(B, al_at(Fi, 5), nil),
+            Hit = case (is_list(Ps) andalso Ps =/= []) of
+                true ->
+                    case al_null(al_cdr(Ps)) of
+                        true ->
+                            xa_air_wproof_l_subtag_edge_p(Fi, al_car(Ps), B, X);
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            case al_truthy(Hit) of
+                true -> true;
+                false -> case (B =:= 0) of
+                    true -> nil;
+                    false -> D = maps:get(B, al_at(Fi, 7), nil),
+                    case ((D =:= nil orelse D =:= []) orelse (D == B)) of
+                        true -> nil;
+                        false -> xa_air_wproof_l_vec_p(Fi, X, D, al_wrap((Steps - 1)))
+                    end
+                end
+            end
+    end.
+
+%% True when root `x` carries a compiler-proven vector-family kind fact (a parameter or value fact H2L and the
+%% closed-world analysis maintain; no AIR-L pass weakens it), so its count word at +3 is its length.
+xa_air_wproof_l_vec_kind_p(Fi, X) ->
+    Fs = xa_air_v_val_facts(X, al_at(Fi, 2)),
+    case xa_air_h2l_bce_mem_fact_p(["kind", "vec"], Fs) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case xa_air_h2l_bce_mem_fact_p(["kind", "f64-vec"], Fs) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case xa_air_h2l_bce_mem_fact_p(["kind", "i64-vec"], Fs) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case xa_air_h2l_bce_mem_fact_p(["kind", "f32-vec"], Fs) of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case xa_air_h2l_bce_mem_fact_p(["kind", "i32-vec"], Fs) of
+                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                        _ ->
+                                            xa_air_h2l_bce_mem_fact_p(["kind", "u8-vec"], Fs)
+                                    end
+                            end
+                    end
+            end
+    end.
+
+%% True when the edge `p -> b` is the true edge of a vector subtag test of `x`.
+xa_air_wproof_l_subtag_edge_p(Fi, P, B, X) ->
+    Term = xa_air_blk_term(al_at(al_at(Fi, 1), P)),
+    Targs = case (Term =:= nil orelse Term =:= []) of
+        true -> nil;
+        false -> xa_air_term_args(Term)
+    end,
+    Tr = case ((not (Term =:= nil orelse Term =:= [])) andalso (al_str(xa_air_term_op(Term)) =:= "br")) of
+        true -> xa_air_wproof_edge_truth(Targs, xa_air_blk_name(al_at(al_at(Fi, 1), B)));
+        false -> nil
+    end,
+    C = case (Tr =:= true) of
+        true -> xa_air_wproof_l_def(Fi, al_nth(0, Targs));
+        false -> nil
+    end,
+    Ca = case (C =:= nil orelse C =:= []) of
+        true -> nil;
+        false -> xa_air_inst_args(C)
+    end,
+    A = case ((not (C =:= nil orelse C =:= [])) andalso
+        (al_str(xa_air_inst_op(C)) =:= "l.eq") andalso
+        (xa_list_len(Ca) =:= 2) andalso
+        (xa_air_v_op_tag(al_nth(1, Ca)) =:= 'imm-i') andalso
+        al_truthy(xa_air_wproof_vec_subtag_p(xa_air_v_op_arg1(al_nth(1, Ca))))) of
+        true -> xa_air_wproof_l_def(Fi, al_nth(0, Ca));
+        false -> nil
+    end,
+    H = case ((not (A =:= nil orelse A =:= [])) andalso
+        (al_str(xa_air_inst_op(A)) =:= "l.and") andalso
+        al_truthy(xa_air_wproof_imm_p(al_nth(1, xa_air_inst_args(A)), 248))) of
+        true -> xa_air_wproof_l_def(Fi, al_nth(0, xa_air_inst_args(A)));
+        false -> nil
+    end,
+    case (not (H =:= nil orelse H =:= [])) of
+        true ->
+            case (al_str(xa_air_inst_op(H)) =:= "l.load") of
+                true ->
+                    case (xa_list_len(xa_air_inst_args(H)) =:= 3) of
+                        true ->
+                            case al_truthy(xa_air_wproof_imm_p(al_nth(2, xa_air_inst_args(H)), -5)) of
+                                true ->
+                                    (xa_air_h2l_vs_root(al_nth(1, xa_air_inst_args(H)), al_at(Fi, 3)) =:= X);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True when AIR-L value operand `op` is a fixnum by construction: a length routine result, an integer constant, an
+%% `l.fix.word`, a value H2L tagged `fix`, or a join parameter every incoming argument of which is one of those.
+xa_air_wproof_l_fix_p(Fi, Op) ->
+    Ins = xa_air_wproof_l_def(Fi, Op),
+    R = xa_air_h2l_vs_root(Op, al_at(Fi, 3)),
+    case (not (Ins =:= nil orelse Ins =:= [])) of
+        true -> xa_air_wproof_l_fix_def_p(Ins);
+        false ->
+            Pd = case (R =:= nil orelse R =:= []) of
+                true -> nil;
+                false -> xa_sb_get_val(R, al_car(al_at(Fi, 4)))
+            end,
+            Eds = case (Pd =:= nil orelse Pd =:= []) of
+                true -> nil;
+                false -> xa_sb_get_val(xa_air_blk_name(al_at(al_at(Fi, 1), al_car(Pd))), al_cdr(al_at(Fi, 4)))
+            end,
+            case (is_list(Eds) andalso Eds =/= []) of
+                true ->
+                    case (not (al_car(Pd) =:= 0)) of
+                        true ->
+                            xa_air_wproof_l_fix_eds_p(Fi, Eds, al_cdr(Pd));
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% True when argument `j` of every incoming edge of `eds` has a fixnum-producing definition.
+xa_air_wproof_l_fix_eds_p(Fi, Eds, J) ->
+    case (Eds =:= nil orelse Eds =:= []) of
+        true -> true;
+        false -> case al_truthy(begin
+            Args = al_cdr(al_car(Eds)),
+            case (J < xa_list_len(Args)) of
+                true ->
+                    begin
+                        D = xa_air_wproof_l_def(Fi, al_nth(J, Args)),
+                        case (not (D =:= nil orelse D =:= [])) of true -> xa_air_wproof_l_fix_def_p(D); false -> nil end
+                    end;
+                false -> nil
+            end
+        end) of
+            true -> xa_air_wproof_l_fix_eds_p(Fi, al_cdr(Eds), J);
+            false -> nil
+        end
+    end.
+
+%% True when AIR-L instruction `ins` always defines a fixnum (see xa-air-wproof-l-fix-p).
+xa_air_wproof_l_fix_def_p(Ins) ->
+    O = al_str(xa_air_inst_op(Ins)),
+    Cn = xa_air_wproof_rt_name(Ins),
+    case (O =:= "l.fix.word") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case ((O =:= "h.const") andalso (xa_air_v_op_tag(al_car(xa_air_inst_args(Ins))) =:= 'imm-i')) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case case is_list(Cn) of
+                        true ->
+                            case (Cn =:= "rt_b_len") of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    xa_air_h2l_vs_tlen_rt_p(Cn)
+                            end;
+                        false -> nil
+                    end of
+                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                        _ ->
+                            xa_air_v_has_fact_p(xa_air_inst_facts(Ins), "fix")
+                    end
+            end
+    end.
+
+%% True when block `b` (where the result of the checked `l.{add,sub,mul}.ovf` instruction `ovf` is used) is dominated
+%% by that operation's no-overflow (false) flag edge: some block on `b`'s dominator chain is entered only through it.
+xa_air_wproof_l_noovf_p(Fi, Ovf, B) ->
+    Fl = al_nth(1, xa_air_inst_dsts(Ovf)),
+    case (is_list(Fl) andalso Fl =/= []) of
+        true ->
+            xa_air_wproof_l_noovf_at(Fi, al_car(Fl), B, 64);
+        false -> nil
+    end.
+
+%% Dominator walk of xa-air-wproof-l-noovf-p for flag name `flag` from block `b`.
+xa_air_wproof_l_noovf_at(Fi, Flag, B, Steps) ->
+    case ((not is_number(B)) orelse (B < 0) orelse (Steps =< 0)) of
+        true -> nil;
+        false ->
+            Ps = maps:get(B, al_at(Fi, 5), nil),
+            case ((is_list(Ps) andalso Ps =/= []) andalso
+                al_null(al_cdr(Ps)) andalso
+                al_truthy(xa_air_wproof_l_false_edge_p(Fi, al_car(Ps), B, Flag))) of
+                true -> true;
+                false -> case (B =:= 0) of
+                    true -> nil;
+                    false -> D = maps:get(B, al_at(Fi, 7), nil),
+                    case ((D =:= nil orelse D =:= []) orelse (D == B)) of
+                        true -> nil;
+                        false -> xa_air_wproof_l_noovf_at(Fi, Flag, D, al_wrap((Steps - 1)))
+                    end
+                end
+            end
+    end.
+
+%% True when the edge `p -> b` is the false edge of a `br` on the variable `flag`.
+xa_air_wproof_l_false_edge_p(Fi, P, B, Flag) ->
+    Term = xa_air_blk_term(al_at(al_at(Fi, 1), P)),
+    Targs = case (Term =:= nil orelse Term =:= []) of
+        true -> nil;
+        false -> xa_air_term_args(Term)
+    end,
+    ((not (Term =:= nil orelse Term =:= [])) andalso
+        (al_str(xa_air_term_op(Term)) =:= "br") andalso
+        (xa_air_wproof_edge_truth(Targs, xa_air_blk_name(al_at(al_at(Fi, 1), B))) =:= f) andalso
+        (xa_air_v_op_tag(al_nth(0, Targs)) =:= var) andalso
+        (xa_air_v_op_arg1(al_nth(0, Targs)) =:= Flag)).
+
+%% Linear sum `ea + s*eb` of two normal forms (`s` = 1 or -1), nil past the Pillar C bound.
+xa_air_wproof_nf_add(Ea, Eb, S) ->
+    case ((Ea =:= nil orelse Ea =:= []) orelse (Eb =:= nil orelse Eb =:= [])) of
+        true -> nil;
+        false -> case (S == 1) of
+            true -> xa_air_lin_sub(Ea, xa_air_lin_sub([0], Eb, 0), 0);
+            false -> xa_air_lin_sub(Ea, Eb, 0)
+        end
+    end.
+
+%% Normal form `k * e`, nil past the bound.
+xa_air_wproof_nf_scale(E, K, Acc) ->
+    case (E =:= nil orelse E =:= []) of
+        true -> nil;
+        false -> xa_air_wproof_nf_scale_ts(al_cdr(E), K, (K * al_car(E)), nil)
+    end.
+
+%% Scale loop of xa-air-wproof-nf-scale over terms `ts`.
+xa_air_wproof_nf_scale_ts(Ts, K, C0, Acc) ->
+    case (not al_truthy(xa_air_lin_ok_p(C0))) of
+        true -> nil;
+        false -> case (Ts =:= nil orelse Ts =:= []) of
+            true -> al_cons(C0, lists:reverse(Acc));
+            false -> case (not al_truthy(xa_air_lin_ok_p((K * al_cdr(al_car(Ts)))))) of
+                true -> nil;
+                false -> xa_air_wproof_nf_scale_ts(
+                    al_cdr(Ts),
+                    K,
+                    C0,
+                    al_cons(al_cons(al_car(al_car(Ts)), (K * al_cdr(al_car(Ts)))), Acc)
+                )
+            end
+        end
+    end.
+
+%% Exact normal form of the AIR-L `val` operand `op` (a fixnum value over length roots), or nil; `fuel` bounds the
+%% definition chain (joins evaluate every incoming argument and must agree).
+xa_air_wproof_l_eval(Fi, Op, Fuel) ->
+    R = xa_air_h2l_vs_root(Op, al_at(Fi, 3)),
+    Ins = case ((R =:= nil orelse R =:= []) orelse (Fuel =< 0)) of
+        true -> nil;
+        false -> xa_air_h2l_vs_def_inst(R, al_at(Fi, 2), al_at(Fi, 1))
+    end,
+    O = case (Ins =:= nil orelse Ins =:= []) of
+        true -> "";
+        false -> al_str(xa_air_inst_op(Ins))
+    end,
+    Args = case (Ins =:= nil orelse Ins =:= []) of
+        true -> nil;
+        false -> xa_air_inst_args(Ins)
+    end,
+    Cn = xa_air_wproof_rt_name(Ins),
+    case ((R =:= nil orelse R =:= []) orelse (Fuel =< 0)) of
+        true -> nil;
+        false -> case (Ins =:= nil orelse Ins =:= []) of
+            true -> xa_air_wproof_l_eval_param(Fi, R, Fuel);
+            false -> case ((O =:= "h.const") andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-i')) of
+                true -> [xa_air_v_op_arg1(al_car(Args))];
+                false -> case (is_list(Cn) andalso
+                    ((Cn =:= "rt_b_len") orelse al_truthy(xa_air_h2l_vs_tlen_rt_p(Cn))) andalso
+                    (xa_list_len(Args) =:= 2)) of
+                    true -> X = xa_air_h2l_vs_root(al_nth(1, Args), al_at(Fi, 3)),
+                    case (X =:= nil orelse X =:= []) of
+                        true -> nil;
+                        false -> [0 | [al_cons(X, 1)]]
+                    end;
+                    false -> case (is_list(Cn) andalso
+                        (xa_list_len(Args) =:= 3) andalso
+                        ((Cn =:= "rt_add2") orelse (Cn =:= "rt_b_add"))) of
+                        true -> xa_air_wproof_nf_add(
+                            xa_air_wproof_l_ev(Fi, al_nth(1, Args), Fuel),
+                            xa_air_wproof_l_ev(Fi, al_nth(2, Args), Fuel),
+                            1
+                        );
+                        false -> case (is_list(Cn) andalso
+                            (xa_list_len(Args) =:= 3) andalso
+                            ((Cn =:= "rt_sub2") orelse (Cn =:= "rt_b_sub"))) of
+                            true -> xa_air_wproof_nf_add(
+                                xa_air_wproof_l_ev(Fi, al_nth(1, Args), Fuel),
+                                xa_air_wproof_l_ev(Fi, al_nth(2, Args), Fuel),
+                                -1
+                            );
+                            false -> case (is_list(Cn) andalso
+                                (xa_list_len(Args) =:= 3) andalso
+                                ((Cn =:= "rt_mul2") orelse (Cn =:= "rt_b_mul"))) of
+                                true -> xa_air_wproof_l_eval_mul(Fi, al_nth(1, Args), al_nth(2, Args), Fuel);
+                                false -> case ((O =:= "h.refine") andalso (is_list(Args) andalso Args =/= [])) of
+                                    true -> xa_air_wproof_l_ev(Fi, al_car(Args), Fuel);
+                                    false -> case (O =:= "l.fix.word") of
+                                        true -> E = xa_air_wproof_l_ieval(
+                                            xa_air_wproof_fi_at(Fi, xa_air_wproof_l_def_blk(Fi, R)),
+                                            al_car(Args),
+                                            al_wrap((Fuel - 1))
+                                        ),
+                                        case ((is_list(E) andalso E =/= []) andalso (al_car(E) == 8)) of
+                                            true -> al_cdr(E);
+                                            false -> nil
+                                        end;
+                                        false -> nil
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Sub-evaluation step of xa-air-wproof-l-eval with one unit of fuel spent (keeps the walk tail-call shaped).
+xa_air_wproof_l_ev(Fi, Op, Fuel) ->
+    xa_air_wproof_l_eval(Fi, Op, al_wrap((Fuel - 1))).
+
+%% Sub-evaluation step of xa-air-wproof-l-ieval with one unit of fuel spent.
+xa_air_wproof_l_iev(Fi, Op, Fuel) ->
+    xa_air_wproof_l_ieval(Fi, Op, al_wrap((Fuel - 1))).
+
+%% Normal form of a multiplication by an integer constant (either operand order), or nil.
+xa_air_wproof_l_eval_mul(Fi, A, B, Fuel) ->
+    Ea = xa_air_wproof_l_eval(Fi, A, al_wrap((Fuel - 1))),
+    Eb = xa_air_wproof_l_eval(Fi, B, al_wrap((Fuel - 1))),
+    case ((Ea =:= nil orelse Ea =:= []) orelse (Eb =:= nil orelse Eb =:= [])) of
+        true -> nil;
+        false -> case al_null(al_cdr(Ea)) of
+            true -> xa_air_wproof_nf_scale(Eb, al_car(Ea), nil);
+            false -> case al_null(al_cdr(Eb)) of
+                true -> xa_air_wproof_nf_scale(Ea, al_car(Eb), nil);
+                false -> nil
+            end
+        end
+    end.
+
+%% Normal form of block parameter `r`: every incoming edge's argument at its position evaluates to one equal form.
+xa_air_wproof_l_eval_param(Fi, R, Fuel) ->
+    Pd = xa_sb_get_val(R, al_car(al_at(Fi, 4))),
+    Eds = case (Pd =:= nil orelse Pd =:= []) of
+        true -> nil;
+        false -> xa_sb_get_val(xa_air_blk_name(al_at(al_at(Fi, 1), al_car(Pd))), al_cdr(al_at(Fi, 4)))
+    end,
+    case ((Eds =:= nil orelse Eds =:= []) orelse (al_car(Pd) =:= 0)) of
+        true -> nil;
+        false -> xa_air_wproof_l_eval_eds(Fi, Eds, al_cdr(Pd), Fuel, nil, true)
+    end.
+
+%% Common normal form of argument `j` over incoming edges `eds`, or nil when one differs or does not evaluate.
+xa_air_wproof_l_eval_eds(Fi, Eds, J, Fuel, Acc, First) ->
+    case (Eds =:= nil orelse Eds =:= []) of
+        true -> Acc;
+        false ->
+            Args = al_cdr(al_car(Eds)),
+            E = case (J < xa_list_len(Args)) of
+                true -> xa_air_wproof_l_eval(Fi, al_nth(J, Args), al_wrap((Fuel - 1)));
+                false -> nil
+            end,
+            case (E =:= nil orelse E =:= []) of
+                true -> nil;
+                false -> case (al_truthy(First) orelse (E =:= Acc)) of
+                    true -> xa_air_wproof_l_eval_eds(Fi, al_cdr(Eds), J, Fuel, E, nil);
+                    false -> case al_truthy(xa_air_wproof_rel_eq_p(xa_air_lin_sub(E, Acc, 0), [0])) of
+                        true -> xa_air_wproof_l_eval_eds(Fi, al_cdr(Eds), J, Fuel, Acc, nil);
+                        false -> nil
+                    end
+                end
+            end
+    end.
+
+%% `(scale . form)` of the raw AIR-L `i64` operand `op`, whose value is `scale * form` (scale 8 for fixnum value words,
+%% 1 for raw counts), or nil. A checked `*.ovf` result counts only where its no-overflow edge dominates the context
+%% block (slot 8), and `l.shl 3` only over a small form that cannot wrap.
+xa_air_wproof_l_ieval(Fi, Op, Fuel) ->
+    Ins = case (Fuel =< 0) of
+        true -> nil;
+        false -> xa_air_wproof_l_def(Fi, Op)
+    end,
+    O = case (Ins =:= nil orelse Ins =:= []) of
+        true -> "";
+        false -> al_str(xa_air_inst_op(Ins))
+    end,
+    Args = case (Ins =:= nil orelse Ins =:= []) of
+        true -> nil;
+        false -> xa_air_inst_args(Ins)
+    end,
+    case (Ins =:= nil orelse Ins =:= []) of
+        true -> nil;
+        false -> case (((O =:= "l.add.ovf") orelse (O =:= "l.sub.ovf") orelse (O =:= "l.mul.ovf")) andalso
+            (not al_truthy(xa_air_wproof_l_noovf_p(Fi, Ins, al_at(Fi, 8))))) of
+            true -> nil;
+            false -> case (O =:= "l.val.bits") of
+                true -> case (al_truthy(xa_air_wproof_l_fix_p(Fi, al_car(Args))) orelse
+                    al_truthy(xa_air_wproof_l_tag0_p(Fi, al_car(Args), al_at(Fi, 8), 64))) of
+                    true ->
+                        E = xa_air_wproof_l_eval(Fi, al_car(Args), al_wrap((Fuel - 1))),
+                        case (E =:= nil orelse E =:= []) of
+                            true -> nil;
+                            false -> al_cons(8, E)
+                        end;
+                    false -> nil
+                end;
+                false -> case ((O =:= "l.load") andalso
+                    (xa_list_len(Args) =:= 3) andalso
+                    al_truthy(xa_air_wproof_imm_p(al_nth(2, Args), 3))) of
+                    true -> X = xa_air_h2l_vs_root(al_nth(1, Args), al_at(Fi, 3)),
+                    case ((not (X =:= nil orelse X =:= [])) andalso
+                        (al_truthy(xa_air_wproof_l_vec_kind_p(Fi, X)) orelse
+                            al_truthy(xa_air_wproof_l_vec_p(Fi, X, xa_air_wproof_l_def_blk(Fi, al_car(al_car(xa_air_inst_dsts(Ins)))), 64)))) of
+                        true -> [1 | [0 | [al_cons(X, 1)]]];
+                        false -> nil
+                    end;
+                    false -> case ((O =:= "l.shl") andalso al_truthy(xa_air_wproof_imm_p(al_nth(1, Args), 3))) of
+                        true -> E_1 = xa_air_wproof_l_iev(Fi, al_car(Args), Fuel),
+                        case ((is_list(E_1) andalso E_1 =/= []) andalso
+                            (al_car(E_1) == 1) andalso
+                            al_truthy(xa_air_wproof_small_nf_p(al_cdr(E_1)))) of
+                            true -> al_cons(8, al_cdr(E_1));
+                            false -> nil
+                        end;
+                        false -> case ((O =:= "l.sar") andalso al_truthy(xa_air_wproof_imm_p(al_nth(1, Args), 3))) of
+                            true -> E_2 = xa_air_wproof_l_iev(Fi, al_car(Args), Fuel),
+                            case ((is_list(E_2) andalso E_2 =/= []) andalso (al_car(E_2) == 8)) of
+                                true -> al_cons(1, al_cdr(E_2));
+                                false -> nil
+                            end;
+                            false -> case ((O =:= "l.add.ovf") orelse (O =:= "l.sub.ovf") orelse (O =:= "l.add")) of
+                                true -> xa_air_wproof_l_ieval_add(Fi, O, Args, Fuel);
+                                false -> case (O =:= "l.mul.ovf") of
+                                    true -> xa_air_wproof_l_ieval_mul(Fi, Args, Fuel);
+                                    false -> nil
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% `(scale . form)` of an AIR-L integer add or subtract: both operands at one scale, or an immediate (either order for
+%% an add) divisible by the scale; a wrapping `l.add` only over small length forms (no `i64` wrap is possible).
+xa_air_wproof_l_ieval_add(Fi, O, Args0, Fuel) ->
+    Args = case ((not (O =:= "l.sub.ovf")) andalso (xa_air_v_op_tag(al_nth(0, Args0)) =:= 'imm-i')) of
+        true -> [al_nth(1, Args0), al_nth(0, Args0)];
+        false -> Args0
+    end,
+    Ea = xa_air_wproof_l_ieval(Fi, al_nth(0, Args), al_wrap((Fuel - 1))),
+    B = al_nth(1, Args),
+    Eb = case (Ea =:= nil orelse Ea =:= []) of
+        true -> nil;
+        false -> case (xa_air_v_op_tag(B) =:= 'imm-i') of
+            true -> M = xa_air_v_op_arg1(B),
+            case (is_number(M) andalso
+                (al_mod(M, al_car(Ea)) == 0) andalso
+                al_truthy(xa_air_lin_ok_p(al_wrap(al_div(M, al_car(Ea)))))) of
+                true -> [al_car(Ea) | [al_wrap(al_div(M, al_car(Ea)))]];
+                false -> nil
+            end;
+            false -> xa_air_wproof_l_ieval(Fi, B, al_wrap((Fuel - 1)))
+        end
+    end,
+    S = case (O =:= "l.sub.ovf") of
+        true -> -1;
+        false -> 1
+    end,
+    Sum = case ((Eb =:= nil orelse Eb =:= []) orelse (not (al_car(Ea) == al_car(Eb)))) of
+        true -> nil;
+        false -> xa_air_wproof_nf_add(al_cdr(Ea), al_cdr(Eb), S)
+    end,
+    case (Sum =:= nil orelse Sum =:= []) of
+        true -> nil;
+        false -> case ((O =:= "l.add") andalso (not al_truthy(xa_air_wproof_small_nf_p(Sum)))) of
+            true -> nil;
+            false -> al_cons(al_car(Ea), Sum)
+        end
+    end.
+
+%% `(scale . form)` of a checked AIR-L multiply by an immediate (either order): `m * scale * form`, at scale 8 when that
+%% factor is a multiple of 8, else at scale 1.
+xa_air_wproof_l_ieval_mul(Fi, Args, Fuel) ->
+    A = al_nth(0, Args),
+    B = al_nth(1, Args),
+    ImmA = (xa_air_v_op_tag(A) =:= 'imm-i'),
+    M = case al_truthy(ImmA) of
+        true -> xa_air_v_op_arg1(A);
+        false -> case (xa_air_v_op_tag(B) =:= 'imm-i') of
+            true -> xa_air_v_op_arg1(B);
+            false -> nil
+        end
+    end,
+    E = case is_number(M) of
+        true ->
+            xa_air_wproof_l_iev(
+                Fi,
+                case al_truthy(ImmA) of
+                    true -> B;
+                    false -> A
+                end,
+                Fuel
+            );
+        false -> nil
+    end,
+    F = case (E =:= nil orelse E =:= []) of
+        true -> 0;
+        false -> (M * al_car(E))
+    end,
+    case ((E =:= nil orelse E =:= []) orelse (not al_truthy(xa_air_lin_ok_p(F)))) of
+        true -> nil;
+        false -> case (al_mod(F, 8) == 0) of
+            true -> X = xa_air_wproof_nf_scale(al_cdr(E), al_wrap(al_div(F, 8)), nil),
+            case (X =:= nil orelse X =:= []) of
+                true -> nil;
+                false -> al_cons(8, X)
+            end;
+            false -> X_1 = xa_air_wproof_nf_scale(al_cdr(E), F, nil),
+            case (X_1 =:= nil orelse X_1 =:= []) of
+                true -> nil;
+                false -> al_cons(1, X_1)
+            end
+        end
+    end.
+
+%% True for a normal form whose raw `i64` sum of two or `l.shl 3` scaling cannot wrap: at most 4 terms, coefficient
+%% magnitudes summing to at most 1024, and a Pillar C bounded constant (lengths stay below 2^48, value below 2^59).
+xa_air_wproof_small_nf_p(E) ->
+    case (xa_list_len(al_cdr(E)) =< 4) of
+        true ->
+            case al_truthy(xa_air_lin_ok_p(al_car(E))) of
+                true ->
+                    (xa_air_wproof_small_ts_p(al_cdr(E), 0) =< 1024);
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Sum of the coefficient magnitudes of `ts` (from `acc`).
+xa_air_wproof_small_ts_p(Ts, Acc) ->
+    case (Ts =:= nil orelse Ts =:= []) of
+        true -> Acc;
+        false ->
+            xa_air_wproof_small_ts_p(
+                al_cdr(Ts),
+                (Acc + case (al_cdr(al_car(Ts)) < 0) of
+                    true -> (0 - al_cdr(al_car(Ts)));
+                    false -> al_cdr(al_car(Ts))
+                end)
+            )
+    end.
+
+%% Relations the AIR-L condition `c-op` having value `truth` establishes (the H2L lowering patterns of `h.num.eq`).
+xa_air_wproof_l_cond_rels(Fi, COp, Truth) ->
+    Ins = xa_air_wproof_l_def(Fi, COp),
+    R = case (Ins =:= nil orelse Ins =:= []) of
+        true -> xa_air_h2l_vs_root(COp, al_at(Fi, 3));
+        false -> nil
+    end,
+    case ((Ins =:= nil orelse Ins =:= []) andalso is_list(R)) of
+        true -> xa_air_wproof_l_join_rels(Fi, R, Truth);
+        false -> xa_air_wproof_l_cmp_rels(Fi, Ins, Truth)
+    end.
+
+%% Relations of a `b1` join parameter `r`: those every incoming argument establishes with value `truth`.
+xa_air_wproof_l_join_rels(Fi, R, Truth) ->
+    Pd = xa_sb_get_val(R, al_car(al_at(Fi, 4))),
+    Eds = case (Pd =:= nil orelse Pd =:= []) of
+        true -> nil;
+        false -> xa_sb_get_val(xa_air_blk_name(al_at(al_at(Fi, 1), al_car(Pd))), al_cdr(al_at(Fi, 4)))
+    end,
+    case (Eds =:= nil orelse Eds =:= []) of
+        true -> nil;
+        false -> xa_air_wproof_l_join_eds(Fi, Eds, al_cdr(Pd), Truth, nil, true)
+    end.
+
+%% Intersection over incoming edges `eds` of the relations their argument `j` establishes.
+xa_air_wproof_l_join_eds(Fi, Eds, J, Truth, Acc, First) ->
+    case (Eds =:= nil orelse Eds =:= []) of
+        true -> Acc;
+        false ->
+            Args = al_cdr(al_car(Eds)),
+            Rs = case (J < xa_list_len(Args)) of
+                true -> xa_air_wproof_l_cmp_rels(Fi, xa_air_wproof_l_def(Fi, al_nth(J, Args)), Truth);
+                false -> nil
+            end,
+            case (Rs =:= nil orelse Rs =:= []) of
+                true -> nil;
+                false ->
+                    xa_air_wproof_l_join_eds(
+                        Fi,
+                        al_cdr(Eds),
+                        J,
+                        Truth,
+                        case al_truthy(First) of
+                            true -> Rs;
+                            false -> xa_air_wproof_rels_and(Acc, Rs, nil)
+                        end,
+                        nil
+                    )
+            end
+    end.
+
+%% Relations of one AIR-L comparison instruction `ins` with value `truth`.
+xa_air_wproof_l_cmp_rels(Fi0, Ins, Truth) ->
+    Fi = case (Ins =:= nil orelse Ins =:= []) of
+        true -> Fi0;
+        false -> xa_air_wproof_fi_at(Fi0, xa_air_wproof_l_def_blk(Fi0, al_car(al_car(xa_air_inst_dsts(Ins)))))
+    end,
+    O = case (Ins =:= nil orelse Ins =:= []) of
+        true -> "";
+        false -> al_str(xa_air_inst_op(Ins))
+    end,
+    Args = case (Ins =:= nil orelse Ins =:= []) of
+        true -> nil;
+        false -> xa_air_inst_args(Ins)
+    end,
+    A = case (xa_list_len(Args) =:= 2) of
+        true -> xa_air_wproof_l_def(Fi, al_nth(0, Args));
+        false -> nil
+    end,
+    B = case (xa_list_len(Args) =:= 2) of
+        true -> xa_air_wproof_l_def(Fi, al_nth(1, Args));
+        false -> nil
+    end,
+    case (not (xa_list_len(Args) =:= 2)) of
+        true -> nil;
+        false -> case ((O =:= "l.eq") andalso
+            al_truthy(Truth) andalso
+            (not (A =:= nil orelse A =:= [])) andalso
+            (not (B =:= nil orelse B =:= [])) andalso
+            (al_str(xa_air_inst_op(A)) =:= "l.val.bits") andalso
+            (al_str(xa_air_inst_op(B)) =:= "l.val.bits")) of
+            true -> xa_air_wproof_l_diff_rel(
+                xa_air_wproof_l_eval(Fi, al_car(xa_air_inst_args(A)), 32),
+                xa_air_wproof_l_eval(Fi, al_car(xa_air_inst_args(B)), 32)
+            );
+            false -> case ((O =:= "l.eq") andalso al_truthy(Truth)) of
+                true -> Ea = xa_air_wproof_l_ieval(Fi, al_nth(0, Args), 32),
+                Eb = xa_air_wproof_l_ieval(Fi, al_nth(1, Args), 32),
+                case ((is_list(Ea) andalso Ea =/= []) andalso
+                    (is_list(Eb) andalso Eb =/= []) andalso
+                    (al_car(Ea) == al_car(Eb))) of
+                    true -> xa_air_wproof_l_diff_rel(al_cdr(Ea), al_cdr(Eb));
+                    false -> nil
+                end;
+                false -> case ((((O =:= "l.ne") andalso al_truthy(Truth)) orelse
+                        ((O =:= "l.eq") andalso (not al_truthy(Truth)))) andalso
+                    al_truthy(xa_air_wproof_imm_p(al_nth(1, Args), 7)) andalso
+                    (not (A =:= nil orelse A =:= [])) andalso
+                    (al_str(xa_air_inst_op(A)) =:= "l.val.bits")) of
+                    true -> Q = xa_air_wproof_l_def(Fi, al_car(xa_air_inst_args(A))),
+                    Qa = case (Q =:= nil orelse Q =:= []) of
+                        true -> nil;
+                        false -> xa_air_inst_args(Q)
+                    end,
+                    case ((xa_air_wproof_rt_name(Q) =:= "rt_b_num_eq") andalso (xa_list_len(Qa) =:= 3)) of
+                        true ->
+                            xa_air_wproof_l_diff_rel(
+                                xa_air_wproof_l_eval(Fi, al_nth(1, Qa), 32),
+                                xa_air_wproof_l_eval(Fi, al_nth(2, Qa), 32)
+                            );
+                        false -> nil
+                    end;
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% `(list ea - eb)` when both forms exist and the difference has a length term, else nil.
+xa_air_wproof_l_diff_rel(Ea, Eb) ->
+    D = case ((Ea =:= nil orelse Ea =:= []) orelse (Eb =:= nil orelse Eb =:= [])) of
+        true -> nil;
+        false -> xa_air_lin_sub(Ea, Eb, 0)
+    end,
+    case ((is_list(D) andalso D =/= []) andalso al_pairp(al_cdr(D))) of
+        true -> [D];
+        false -> nil
+    end.
+
+%% W1 relation of the AIR-L value `r` defined by a surviving `*-vec-make N fill` (`len(r) = eval(N)`), or by the
+%% lowered `h.vec.new` (a plain vector `l.alloc` with subtag 104 whose count word holds `k`: `len(r) = k`), else nil.
+xa_air_wproof_l_ctor_rel(Fi, R) ->
+    Ins = xa_air_h2l_vs_def_inst(R, al_at(Fi, 2), al_at(Fi, 1)),
+    Cn = xa_air_wproof_rt_name(Ins),
+    Args = case (Ins =:= nil orelse Ins =:= []) of
+        true -> nil;
+        false -> xa_air_inst_args(Ins)
+    end,
+    K = case ((not (Ins =:= nil orelse Ins =:= [])) andalso (al_str(xa_air_inst_op(Ins)) =:= "l.tag")) of
+        true -> xa_air_wproof_vec_count(xa_air_wproof_obj_atoms(Fi, R));
+        false -> nil
+    end,
+    case is_number(K) of
+        true -> [(0 - K) | [al_cons(R, 1)]];
+        false -> case (is_list(Cn) andalso al_truthy(xa_air_wproof_make_rt_p(Cn)) andalso (xa_list_len(Args) =:= 3)) of
+            true -> En = xa_air_wproof_l_eval(Fi, al_nth(1, Args), 32),
+            case (En =:= nil orelse En =:= []) of
+                true -> nil;
+                false -> xa_air_lin_sub([0 | [al_cons(R, 1)]], En, 0)
+            end;
+            false -> nil
+        end
+    end.
+
+%% `(t . clause)` of the `wproof` attribute in an instruction or terminator attribute list, else nil.
+xa_air_wproof_clause_of(Attrs) ->
+    xa_air_v_get_attr(Attrs, "wproof").
+
+%% Attribute list `attrs` without its `wproof` clause.
+xa_air_wproof_drop_clause(Attrs, Acc) ->
+    case (Attrs =:= nil orelse Attrs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (al_pairp(al_car(Attrs)) andalso (al_str(al_car(al_car(Attrs))) =:= "wproof")) of
+            true -> xa_air_wproof_drop_clause(al_cdr(Attrs), Acc);
+            false -> xa_air_wproof_drop_clause(al_cdr(Attrs), al_cons(al_car(Attrs), Acc))
+        end
+    end.
+
+%% Entry facts `(I . canon)` that the witness list `wits` (`(I KIND FACT)`) claims.
+xa_air_wproof_wit_facts(Wits, Acc) ->
+    case (Wits =:= nil orelse Wits =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            W = al_car(Wits),
+            case ((is_list(W) andalso W =/= []) andalso
+                is_number(al_nth(0, W)) andalso
+                al_pairp(al_cdr(W)) andalso
+                al_pairp(al_cdr(al_cdr(W))) andalso
+                al_pairp(al_nth(2, W))) of
+                true -> xa_air_wproof_wit_facts(al_cdr(Wits), al_cons(al_cons(al_nth(0, W), al_nth(2, W)), Acc));
+                false -> xa_air_wproof_wit_facts(al_cdr(Wits), al_cons(bad, Acc))
+            end
+    end.
+
+%% True when the site in block `b` (instruction `i`, -1 for the terminator) of the AIR-L function of record `fi`, with
+%% call operands `args` and `wproof` clause `cl`, re-derives every claimed fact from the final AIR-L: W1/W2 relations
+%% through xa-air-wproof-site-facts (a `shape` fact by containment of its atoms), and W3 only from the entry facts of a
+%% `(wproof-body twin ...)` function whose parameters block 0 never rebinds and whose entry reaches the site kill-free.
+xa_air_wproof_l_site_ok_p(Fi, B, I, Args, Cl, Ins) ->
+    Wits = case ((is_list(Cl) andalso Cl =/= []) andalso al_pairp(al_cdr(Cl)) andalso al_pairp(al_nth(2, Cl))) of
+        true -> al_cdr(al_nth(2, Cl));
+        false -> nil
+    end,
+    Need = xa_air_wproof_wit_facts(Wits, nil),
+    Fn = al_at(Fi, 0),
+    case ((Need =:= nil orelse Need =:= []) orelse al_truthy(xa_air_wproof_fact_mem_p(bad, Need))) of
+        true -> nil;
+        false ->
+            W12 = xa_air_wproof_site_facts(Fi, B, I, Args, Ins, true),
+            Gefs = xa_air_wproof_fit_facts(xa_air_wproof_twin_facts(Fn), Fn, nil),
+            Roots = case (Gefs =:= nil orelse Gefs =:= []) of
+                true -> nil;
+                false -> xa_air_wproof_arg_roots(Args, al_at(Fi, 3), nil)
+            end,
+            W3 = case ((Gefs =:= nil orelse Gefs =:= []) orelse
+                (not al_truthy(xa_air_wproof_kf_p(Fi, #{}, 0, -1, B, I)))) of
+                true -> nil;
+                false -> xa_air_wproof_w3_facts(Gefs, xa_air_fn_params(Fn), Roots, xa_air_wproof_pos_map(Roots, 0, #{}), nil)
+            end,
+            Have = xa_air_wproof_facts_union(W12, W3),
+            xa_air_wproof_facts_sub_p(
+                Need,
+                xa_air_wproof_facts_union(Have, xa_air_wproof_shape_up(Need, Have, nil))
+            )
+    end.
+
+%% Checked operands, callee and attributes of one AIR-L call site `(callee-op args attrs)`: unchanged when its clause
+%% re-derives (operand names refreshed in `ops`), else demoted to the checked same-rep partner without a clause;
+%% `strict` collects an error instead of demoting. Returns `(vec args attrs err)`.
+xa_air_wproof_l_site(Fi, B, I, Args, Attrs, Ins, Strict) ->
+    Cn = xa_air_v_callee_name(Args),
+    Cl = xa_air_wproof_clause_of(Attrs),
+    Fname = xa_air_fn_name(al_at(Fi, 0)),
+    Ok = case (is_list(Cl) andalso Cl =/= []) of
+        true ->
+            xa_air_wproof_l_site_ok_p(Fi, B, I, al_cdr(Args), al_cdr(Cl), Ins);
+        false -> nil
+    end,
+    Pt = xa_air_wproof_partner(Cn),
+    case al_truthy(Ok) of
+        true -> al_vec([
+            Args,
+            xa_append_fast(
+                xa_air_wproof_drop_clause(Attrs, nil),
+                [
+                    [
+                        "wproof",
+                        [
+                            al_car(al_cdr(Cl)),
+                            al_cons("ops", xa_air_wproof_op_names(al_cdr(Args), nil)),
+                            al_nth(2, al_cdr(Cl))
+                        ]
+                    ]
+                ]
+            ),
+            nil
+        ]);
+        false -> case al_truthy(Strict) of
+            true -> al_vec([
+                Args,
+                Attrs,
+                ("[AIR verify] " ++ (Fname ++ (": call of worker " ++ (Cn ++ " without a valid (wproof ...) witness (C-U1/C-U2)"))))
+            ]);
+            false -> case (Pt =:= nil orelse Pt =:= []) of
+                true -> error(("wproof: no same-rep demotion target for " ++ Fname));
+                false -> al_vec([
+                    al_cons([xa_air_v_op_tag(al_car(Args)), Pt], al_cdr(Args)),
+                    xa_air_wproof_drop_clause(Attrs, nil),
+                    nil
+                ])
+            end
+        end
+    end.
+
+%% True when operands `args` of opcode `op` are a direct call of a worker in `ws` (the twins the gate retargeted this
+%% function to, plus every module twin for the backstop); a merely worker-named user function is never a worker.
+xa_air_wproof_worker_call_p(Op, Args, Ws) ->
+    case ((Op =:= "call") orelse
+        (Op =:= "call.u") orelse
+        (Op =:= "tailcall") orelse
+        (Op =:= "tailcall.u")) of
+        true ->
+            case (is_list(Args) andalso Args =/= []) of
+                true ->
+                    case (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym') of
+                        true ->
+                            xa_sb_has_p(xa_air_v_callee_name(Args), Ws);
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Worker set of function `fn`: the targets its `wproof-calls` attribute names, added to `acc`.
+xa_air_wproof_fn_workers(Fn, Acc) ->
+    xa_air_wproof_names_set(xa_air_wproof_calls_of(Fn), Acc).
+
+%% Names of the `wproof-calls` attribute of `fn`.
+xa_air_wproof_calls_of(Fn) ->
+    xa_air_wproof_attr_tail(xa_air_fn_attrs(Fn), "wproof-calls").
+
+%% Tail (after the key) of the first list attribute `(key ...)` of `attrs`, else nil.
+xa_air_wproof_attr_tail(Attrs, K) ->
+    case (Attrs =:= nil orelse Attrs =:= []) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Attrs)) andalso (al_str(al_car(al_car(Attrs))) =:= K)) of
+            true -> al_cdr(al_car(Attrs));
+            false -> xa_air_wproof_attr_tail(al_cdr(Attrs), K)
+        end
+    end.
+
+%% Set `acc` with every string of `xs` added.
+xa_air_wproof_names_set(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false ->
+            xa_air_wproof_names_set(
+                al_cdr(Xs),
+                case is_list(al_car(Xs)) of
+                    true -> xa_sb_put(al_car(Xs), true, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% True when some instruction or terminator of `fn` calls a worker of `ws` or carries a `wproof` clause.
+xa_air_wproof_l_has_sites_p(Fn, Ws) ->
+    Blocks = xa_air_fn_blocks(Fn),
+    xa_air_wproof_l_has_blks(Blocks, 0, al_len(Blocks), Ws).
+
+%% Scan of blocks `b..nb-1` for xa-air-wproof-l-has-sites-p.
+xa_air_wproof_l_has_blks(Blocks, B, Nb, Ws) ->
+    case (B >= Nb) of
+        true -> nil;
+        false ->
+            Blk = al_at(Blocks, B),
+            Term = xa_air_blk_term(Blk),
+            Insts = xa_air_blk_insts(Blk),
+            case case (not (Term =:= nil orelse Term =:= [])) of
+                true ->
+                    case xa_air_wproof_worker_call_p(al_str(xa_air_term_op(Term)), xa_air_term_args(Term), Ws) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            al_pairp(xa_air_wproof_clause_of(xa_air_term_attrs(Term)))
+                    end;
+                false -> nil
+            end of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case xa_air_wproof_l_has_insts(Insts, 0, al_len(Insts), Ws) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            xa_air_wproof_l_has_blks(Blocks, al_wrap((B + 1)), Nb, Ws)
+                    end
+            end
+    end.
+
+%% Scan of instructions `i..n-1` for xa-air-wproof-l-has-sites-p.
+xa_air_wproof_l_has_insts(Insts, I, N, Ws) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Ins = al_at(Insts, I),
+            case xa_air_wproof_worker_call_p(al_str(xa_air_inst_op(Ins)), xa_air_inst_args(Ins), Ws) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    al_pairp(xa_air_wproof_clause_of(xa_air_inst_attrs(Ins)))
+            end
+        end) of
+            true -> true;
+            false -> xa_air_wproof_l_has_insts(Insts, al_wrap((I + 1)), N, Ws)
+        end
+    end.
+
+%% Checked copies of instructions `i..n-1` of block `b`: `(insts . errs)`.
+xa_air_wproof_l_insts(Fi, Insts, I, N, B, Ins, Strict, Acc, Errs) ->
+    case (I >= N) of
+        true -> al_cons(lists:reverse(Acc), Errs);
+        false ->
+            X = al_at(Insts, I),
+            Op = al_str(xa_air_inst_op(X)),
+            Args = xa_air_inst_args(X),
+            Site = case xa_air_wproof_worker_call_p(Op, Args, al_at(Fi, 9)) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    al_pairp(xa_air_wproof_clause_of(xa_air_inst_attrs(X)))
+            end,
+            R = case al_truthy(Site) of
+                true -> xa_air_wproof_l_site(Fi, B, I, Args, xa_air_inst_attrs(X), Ins, Strict);
+                false -> nil
+            end,
+            xa_air_wproof_l_insts(
+                Fi,
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                B,
+                Ins,
+                Strict,
+                al_cons(case (R =:= nil orelse R =:= []) of
+                    true -> X;
+                    false ->
+                        xa_air_mk_inst(
+                            xa_air_inst_dsts(X),
+                            xa_air_inst_op(X),
+                            al_at(R, 0),
+                            xa_air_inst_facts(X),
+                            xa_air_inst_src(X),
+                            al_at(R, 1)
+                        )
+                end, Acc),
+                case ((not (R =:= nil orelse R =:= [])) andalso is_list(al_at(R, 2))) of
+                    true -> al_cons(al_at(R, 2), Errs);
+                    false -> Errs
+                end
+            )
+    end.
+
+%% Checked copies of blocks `b..nb-1`: `(blocks . errs)`.
+xa_air_wproof_l_blks(Fi, B, Nb, Ins, Strict, Acc, Errs) ->
+    case (B >= Nb) of
+        true -> al_cons(lists:reverse(Acc), Errs);
+        false ->
+            Blk = al_at(al_at(Fi, 1), B),
+            Insts = xa_air_blk_insts(Blk),
+            Ir = xa_air_wproof_l_insts(Fi, Insts, 0, al_len(Insts), B, Ins, Strict, nil, Errs),
+            Term = xa_air_blk_term(Blk),
+            Top = case (Term =:= nil orelse Term =:= []) of
+                true -> "";
+                false -> al_str(xa_air_term_op(Term))
+            end,
+            Tsite = case (not (Term =:= nil orelse Term =:= [])) of
+                true ->
+                    case xa_air_wproof_worker_call_p(Top, xa_air_term_args(Term), al_at(Fi, 9)) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            al_pairp(xa_air_wproof_clause_of(xa_air_term_attrs(Term)))
+                    end;
+                false -> nil
+            end,
+            Tr = case al_truthy(Tsite) of
+                true -> xa_air_wproof_l_site(Fi, B, -1, xa_air_term_args(Term), xa_air_term_attrs(Term), Ins, Strict);
+                false -> nil
+            end,
+            Nterm = case (Tr =:= nil orelse Tr =:= []) of
+                true -> Term;
+                false -> xa_air_mk_term(xa_air_term_op(Term), al_at(Tr, 0), xa_air_term_src(Term), al_at(Tr, 1))
+            end,
+            xa_air_wproof_l_blks(
+                Fi,
+                al_wrap((B + 1)),
+                Nb,
+                Ins,
+                Strict,
+                al_cons(xa_air_mk_blk(
+                    xa_air_blk_id(Blk),
+                    xa_air_blk_name(Blk),
+                    xa_air_blk_params(Blk),
+                    xa_air_list_to_vec(al_car(Ir)),
+                    Nterm,
+                    xa_air_blk_attrs(Blk)
+                ), Acc),
+                case ((not (Tr =:= nil orelse Tr =:= [])) andalso is_list(al_at(Tr, 2))) of
+                    true -> al_cons(al_at(Tr, 2), al_cdr(Ir));
+                    false -> al_cdr(Ir)
+                end
+            )
+    end.
+
+%% `(fn' . errs)` after re-deriving every `wproof` site of AIR-L function `fn` whose callee is in the worker set `ws`
+%% or that carries a clause (demoting, or with `strict` reporting).
+xa_air_wproof_l_run(Fn, Strict, Ws) ->
+    case (not al_truthy(xa_air_wproof_l_has_sites_p(Fn, Ws))) of
+        true -> [Fn];
+        false ->
+            Fi = xa_air_wproof_fi_ws(xa_air_wproof_l_info(Fn), Ws),
+            Ins = xa_air_wproof_rels_walk(Fi, al_at(Fi, 6), true, #{}),
+            R = xa_air_wproof_l_blks(Fi, 0, al_len(al_at(Fi, 1)), Ins, Strict, nil, nil),
+            al_cons(xa_air_mk_fn(
+    xa_air_fn_name(Fn),
+    xa_air_fn_params(Fn),
+    xa_air_fn_rets(Fn),
+    xa_air_fn_effects(Fn),
+    xa_air_fn_caps(Fn),
+    xa_air_list_to_vec(al_car(R)),
+    xa_air_fn_valtbl(Fn),
+    xa_air_fn_valord(Fn),
+    xa_air_fn_blkidx(Fn),
+    xa_air_fn_attrs(Fn)
+), al_cdr(R))
+    end.
+
+%% AIR-L revalidation, the last step of `xa-air-opt-l-fn`: a `wproof` site whose witness no longer re-derives is
+%% demoted to its checked same-rep partner (`<name>` for `__air_u_<name>`); a function without sites is unchanged.
+xa_air_wproof_l_check(Lfn) ->
+    al_car(xa_air_wproof_l_run(Lfn, nil, xa_air_wproof_fn_workers(Lfn, #{}))).
+
+%% Symbol operands of `ops` naming a worker of `ws` outside the callee position (C-U2), as errors consed onto `acc`.
+xa_air_wproof_u2_ops(Ops, Fname, Ws, Acc) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> Acc;
+        false ->
+            O = al_car(Ops),
+            xa_air_wproof_u2_ops(
+                al_cdr(Ops),
+                Fname,
+                Ws,
+                case ((is_list(O) andalso O =/= []) andalso
+                    ((al_car(O) =:= 'imm-sym') orelse (al_car(O) =:= 'imm-str')) andalso
+                    al_truthy(xa_sb_has_p(al_str(al_nth(1, O)), Ws))) of
+                    true -> al_cons(("[AIR verify] " ++ (Fname ++ (": worker " ++ (al_str(al_nth(1, O)) ++ " referenced outside a direct call (C-U2)")))), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% C-U2 errors of blocks `b..nb-1`: a worker of `ws` named by any operand other than a direct call's callee.
+xa_air_wproof_u2_blks(Blocks, B, Nb, Fname, Ws, Acc) ->
+    case (B >= Nb) of
+        true -> Acc;
+        false ->
+            Blk = al_at(Blocks, B),
+            Term = xa_air_blk_term(Blk),
+            A1 = case (Term =:= nil orelse Term =:= []) of
+                true -> Acc;
+                false ->
+                    xa_air_wproof_u2_ops(
+                        case al_truthy(xa_air_wproof_worker_call_p(al_str(xa_air_term_op(Term)), xa_air_term_args(Term), Ws)) of
+                            true -> al_cdr(xa_air_term_args(Term));
+                            false -> xa_air_term_args(Term)
+                        end,
+                        Fname,
+                        Ws,
+                        Acc
+                    )
+            end,
+            xa_air_wproof_u2_blks(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                Fname,
+                Ws,
+                xa_air_wproof_u2_insts(xa_air_blk_insts(Blk), 0, Fname, Ws, A1)
+            )
+    end.
+
+%% C-U2 errors of instructions `i..`.
+xa_air_wproof_u2_insts(Insts, I, Fname, Ws, Acc) ->
+    case (I >= al_len(Insts)) of
+        true -> Acc;
+        false ->
+            X = al_at(Insts, I),
+            Args = xa_air_inst_args(X),
+            xa_air_wproof_u2_insts(
+                Insts,
+                al_wrap((I + 1)),
+                Fname,
+                Ws,
+                xa_air_wproof_u2_ops(
+                    case al_truthy(xa_air_wproof_worker_call_p(al_str(xa_air_inst_op(X)), Args, Ws)) of
+                        true -> al_cdr(Args);
+                        false -> Args
+                    end,
+                    Fname,
+                    Ws,
+                    Acc
+                )
+            )
+    end.
+
+%% Verifier backstop over a module's functions `fns` (C-U1, C-U2, C-F1..C-F3, C-N1) given the module's twins `tm`:
+%% every call of a worker (a module twin or a target the function's `wproof-calls` names) must re-derive its `wproof`
+%% clause (rejecting instead of demoting), no operand names a worker outside a direct call, and the claim facts obey
+%% xa-air-wproof-fact-errs; errors are consed onto `errs`.
+xa_air_wproof_verify_fns(Fns, Tm, Errs) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> Errs;
+        false ->
+            Fn = al_car(Fns),
+            Blocks = xa_air_fn_blocks(Fn),
+            Fname = al_str(xa_air_fn_name(Fn)),
+            Ws = xa_air_wproof_fn_workers(Fn, Tm),
+            E1 = case ((is_tuple(Blocks) andalso element(1, Blocks) =:= al_vec) andalso
+                al_truthy(xa_air_wproof_l_has_sites_p(Fn, Ws))) of
+                true -> xa_append_fast(al_cdr(xa_air_wproof_l_run(Fn, true, Ws)), Errs);
+                false -> Errs
+            end,
+            E2 = case (is_tuple(Blocks) andalso element(1, Blocks) =:= al_vec) of
+                true -> xa_air_wproof_u2_blks(Blocks, 0, al_len(Blocks), Fname, Ws, E1);
+                false -> E1
+            end,
+            E3 = case al_truthy(xa_air_wproof_cert_left_p(xa_air_fn_params(Fn))) of
+                true -> al_cons(("[AIR verify] " ++ (Fname ++ ": internal (cert ...) fact on a parameter (C-F2)")), E2);
+                false -> E2
+            end,
+            E4 = case (is_tuple(Blocks) andalso element(1, Blocks) =:= al_vec) of
+                true -> xa_air_wproof_fact_errs(Fn, Fname, E3);
+                false -> E3
+            end,
+            xa_air_wproof_verify_fns(al_cdr(Fns), Tm, E4)
+    end.
+
+%% Map of every twin of `fns` (name -> its `wproof-body` entry facts).
+xa_air_wproof_twin_map(Fns, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> Acc;
+        false ->
+            Efs = xa_air_wproof_twin_facts(al_car(Fns)),
+            xa_air_wproof_twin_map(
+                al_cdr(Fns),
+                case (Efs =:= nil orelse Efs =:= []) of
+                    true -> Acc;
+                    false -> xa_sb_put(xa_air_fn_name(al_car(Fns)), Efs, Acc)
+                end
+            )
+    end.
+
+%% Errors for the sites among `ops`-carrying instructions `xs` (instructions or terminators as `(op args attrs)`)
+%% whose clause facts differ from the entry list of the twin they enter (`tm`).
+xa_air_wproof_xchk(Xs, Tm, Fname, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false ->
+            X = al_car(Xs),
+            Cl = xa_air_wproof_clause_of(al_nth(2, X)),
+            Cn = xa_air_v_callee_name(al_nth(1, X)),
+            Want = case is_list(Cn) of
+                true -> xa_sb_get_val(Cn, Tm);
+                false -> nil
+            end,
+            Have = case ((is_list(Cl) andalso Cl =/= []) andalso
+                al_pairp(al_cdr(Cl)) andalso
+                al_pairp(al_cdr(al_cdr(Cl))) andalso
+                al_pairp(al_nth(2, al_cdr(Cl)))) of
+                true -> xa_air_wproof_wit_facts(al_cdr(al_nth(2, al_cdr(Cl))), nil);
+                false -> nil
+            end,
+            xa_air_wproof_xchk(
+                al_cdr(Xs),
+                Tm,
+                Fname,
+                case ((is_list(Cl) andalso Cl =/= []) andalso
+                    (is_list(Want) andalso Want =/= []) andalso
+                    (not (al_truthy(xa_air_wproof_facts_sub_p(Want, Have)) andalso
+                        al_truthy(xa_air_wproof_facts_sub_p(Have, Want))))) of
+                    true -> al_cons(("[AIR verify] " ++ (Fname ++ (": wproof site of " ++ (Cn ++ " does not match its twin entry facts")))), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% `(op args attrs)` triples of every instruction and terminator of blocks `b..nb-1`.
+xa_air_wproof_triples(Blocks, B, Nb, Acc) ->
+    case (B >= Nb) of
+        true -> Acc;
+        false ->
+            Blk = al_at(Blocks, B),
+            Term = xa_air_blk_term(Blk),
+            A1 = case (Term =:= nil orelse Term =:= []) of
+                true -> Acc;
+                false -> al_cons([xa_air_term_op(Term), xa_air_term_args(Term), xa_air_term_attrs(Term)], Acc)
+            end,
+            xa_air_wproof_triples(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                xa_air_wproof_triples_insts(xa_air_blk_insts(Blk), 0, A1)
+            )
+    end.
+
+%% Triples of instructions `i..`.
+xa_air_wproof_triples_insts(Insts, I, Acc) ->
+    case (I >= al_len(Insts)) of
+        true -> Acc;
+        false ->
+            X = al_at(Insts, I),
+            xa_air_wproof_triples_insts(
+                Insts,
+                al_wrap((I + 1)),
+                al_cons([xa_air_inst_op(X), xa_air_inst_args(X), xa_air_inst_attrs(X)], Acc)
+            )
+    end.
+
+%% Module backstop: xa-air-wproof-verify-fns over `fns`, plus every `wproof` site's facts against the entry list of the
+%% twin it enters (a twin whose entry list claims a fact one of its sites does not witness is rejected).
+xa_air_wproof_verify_mod(Fns, Errs) ->
+    Tm = xa_air_wproof_twin_map(Fns, #{}),
+    xa_air_wproof_verify_xmod(Fns, Tm, xa_air_wproof_verify_fns(Fns, Tm, Errs)).
+
+%% Cross-check loop of xa-air-wproof-verify-mod.
+xa_air_wproof_verify_xmod(Fns, Tm, Errs) ->
+    case ((Fns =:= nil orelse Fns =:= []) orelse (al_len(Tm) =:= 0)) of
+        true -> Errs;
+        false ->
+            Blocks = xa_air_fn_blocks(al_car(Fns)),
+            xa_air_wproof_verify_xmod(
+                al_cdr(Fns),
+                Tm,
+                case (is_tuple(Blocks) andalso element(1, Blocks) =:= al_vec) of
+                    true ->
+                        xa_air_wproof_xchk(
+                            xa_air_wproof_triples(Blocks, 0, al_len(Blocks), nil),
+                            Tm,
+                            al_str(xa_air_fn_name(al_car(Fns))),
+                            Errs
+                        );
+                    false -> Errs
+                end
+            )
+    end.
+
+%% True when a parameter of `ps` carries an internal `cert` wrapper.
+xa_air_wproof_cert_left_p(Ps) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_air_wproof_cert_in_p(xa_air_v_param_facts(al_car(Ps)))) of
+            true -> true;
+            false -> xa_air_wproof_cert_left_p(al_cdr(Ps))
+        end
+    end.
+
+%% True when the fact list `fs` holds a `cert` wrapper.
+xa_air_wproof_cert_in_p(Fs) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Fs)) andalso (al_str(al_car(al_car(Fs))) =:= "cert")) of
+            true -> true;
+            false -> xa_air_wproof_cert_in_p(al_cdr(Fs))
+        end
+    end.
+
+%% True when instruction `i` of `insts` cannot kill a witness whose operand chain holds the roots of `own`: a safe
+%% instruction (xa-air-wproof-safe-inst-p), or a store into a still-unescaped fresh allocation outside that chain.
+xa_air_wproof_kf_inst_p(Fi, Own, Insts, I) ->
+    Ins = al_at(Insts, I),
+    Args = xa_air_inst_args(Ins),
+    B = case ((al_str(xa_air_inst_op(Ins)) =:= "l.store") andalso
+        (is_list(Args) andalso Args =/= []) andalso
+        al_pairp(al_cdr(Args))) of
+        true -> xa_air_h2l_vs_root(al_nth(1, Args), al_at(Fi, 3));
+        false -> nil
+    end,
+    Ve = case ((B =:= nil orelse B =:= []) orelse maps:is_key(B, Own)) of
+        true -> nil;
+        false -> xa_air_v_val_entry(B, al_at(Fi, 2))
+    end,
+    D = case (is_list(Ve) andalso Ve =/= []) of
+        true -> xa_air_h2l_vs_def_inst(B, al_at(Fi, 2), al_at(Fi, 1));
+        false -> nil
+    end,
+    O = case (D =:= nil orelse D =:= []) of
+        true -> "";
+        false -> al_str(xa_air_inst_op(D))
+    end,
+    case xa_air_wproof_safe_inst_p(Ins) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case ((O =:= "l.alloc") orelse (O =:= "l.alloc.fill")) of
+                true ->
+                    case al_truthy(xa_air_wproof_dsts_have_p(xa_air_inst_dsts(D), B)) of
+                        true ->
+                            case (xa_air_blk_insts(al_at(al_at(Fi, 1), al_nth(3, Ve))) =:= Insts) of
+                                true ->
+                                    case (al_nth(4, Ve) < I) of
+                                        true ->
+                                            xa_air_wproof_noesc_p(Fi, B, Insts, al_wrap((al_nth(4, Ve) + 1)), I);
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% True when instructions `k..i` of `insts` use the allocation `b` only as an `l.store` base: no tag, call, stored
+%% value, address arithmetic or other alias of it exists yet, so a store into it cannot reach a witnessed value.
+xa_air_wproof_noesc_p(Fi, B, Insts, K, I) ->
+    X = case (K > I) of
+        true -> nil;
+        false -> al_at(Insts, K)
+    end,
+    As = case (X =:= nil orelse X =:= []) of
+        true -> nil;
+        false -> xa_air_inst_args(X)
+    end,
+    St = ((not (X =:= nil orelse X =:= [])) andalso
+        (al_str(xa_air_inst_op(X)) =:= "l.store") andalso
+        (is_list(As) andalso As =/= []) andalso
+        al_pairp(al_cdr(As))),
+    case (X =:= nil orelse X =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_air_wproof_esc_p(
+            case al_truthy(St) of
+                true -> al_cons(al_car(As), al_cdr(al_cdr(As)));
+                false -> As
+            end,
+            B,
+            al_at(Fi, 3)
+        )) of
+            true -> nil;
+            false -> xa_air_wproof_noesc_p(Fi, B, Insts, al_wrap((K + 1)), I)
+        end
+    end.
+
+%% True when an operand of `ops` (nested lists included) is a variable whose root is `b`.
+xa_air_wproof_esc_p(Ops, B, Subst) ->
+    case (not (is_list(Ops) andalso Ops =/= [])) of
+        true -> nil;
+        false -> case ((xa_air_v_op_tag(al_car(Ops)) =:= var) andalso (xa_air_h2l_vs_root(al_car(Ops), Subst) =:= B)) of
+            true -> true;
+            false -> case (al_pairp(al_car(Ops)) andalso (not (xa_air_v_op_tag(al_car(Ops)) =:= var))) of
+                true -> xa_air_wproof_esc_p((al_car(Ops) ++ al_cdr(Ops)), B, Subst);
+                false -> xa_air_wproof_esc_p(al_cdr(Ops), B, Subst)
+            end
+        end
+    end.
+
+%% True when instructions `i..n-1` of `insts` are kill-free for the chain `own`.
+xa_air_wproof_kf_insts_p(Fi, Own, Insts, I, N) ->
+    case (I >= N) of
+        true -> true;
+        false -> case al_truthy(xa_air_wproof_kf_inst_p(Fi, Own, Insts, I)) of
+            true -> xa_air_wproof_kf_insts_p(Fi, Own, Insts, al_wrap((I + 1)), N);
+            false -> nil
+        end
+    end.
+
+%% Successor map (block index -> indices) inverted from the predecessor map of analysis record `fi`, blocks `b..nb-1`.
+xa_air_wproof_succs(Fi, B, Nb, Acc) ->
+    case (B >= Nb) of
+        true -> Acc;
+        false ->
+            xa_air_wproof_succs(
+                Fi,
+                al_wrap((B + 1)),
+                Nb,
+                xa_air_wproof_succ_add(maps:get(B, al_at(Fi, 5), nil), B, Acc)
+            )
+    end.
+
+%% `acc` with block `x` added as a successor of every predecessor of `ps`.
+xa_air_wproof_succ_add(Ps, X, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Acc;
+        false ->
+            xa_air_wproof_succ_add(
+                al_cdr(Ps),
+                X,
+                al_put(Acc, al_car(Ps), al_cons(X, maps:get(al_car(Ps), Acc, nil)))
+            )
+    end.
+
+%% Set (index -> t) of the blocks reachable through the neighbor map `nbr` from the work list `work`.
+xa_air_wproof_reach(Work, Nbr, Seen) ->
+    case (Work =:= nil orelse Work =:= []) of
+        true -> Seen;
+        false -> case maps:is_key(al_car(Work), Seen) of
+            true -> xa_air_wproof_reach(al_cdr(Work), Nbr, Seen);
+            false -> xa_air_wproof_reach(
+                xa_append_fast(maps:get(al_car(Work), Nbr, nil), al_cdr(Work)),
+                Nbr,
+                al_put(Seen, al_car(Work), true)
+            )
+        end
+    end.
+
+%% True when no instruction that may kill a witness with chain `own` lies on any path from just after instruction `j`
+%% of block `q` (-1: the block start) to just before instruction `upto` of block `p` (-1: its terminator); false when
+%% no such path exists. Blocks on a path through a cycle are checked whole.
+xa_air_wproof_kf_p(Fi, Own, Q, J, P, Upto) ->
+    Blocks = al_at(Fi, 1),
+    Qis = xa_air_blk_insts(al_at(Blocks, Q)),
+    Pis = xa_air_blk_insts(al_at(Blocks, P)),
+    Pn = case (Upto < 0) of
+        true -> al_len(Pis);
+        false -> Upto
+    end,
+    Sm = xa_air_wproof_succs(Fi, 0, al_len(Blocks), #{}),
+    Fw = xa_air_wproof_reach(maps:get(Q, Sm, nil), Sm, #{}),
+    Direct = ((Q =:= P) andalso (J < Pn)),
+    Around = maps:is_key(P, Fw),
+    case (al_truthy(Direct) orelse al_truthy(Around)) of
+        true ->
+            case ((not al_truthy(Direct)) orelse
+                al_truthy(xa_air_wproof_kf_insts_p(Fi, Own, Qis, al_wrap((J + 1)), Pn))) of
+                true ->
+                    case (not al_truthy(Around)) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case al_truthy(xa_air_wproof_kf_insts_p(Fi, Own, Qis, al_wrap((J + 1)), al_len(Qis))) of
+                                true ->
+                                    case al_truthy(xa_air_wproof_kf_insts_p(Fi, Own, Pis, 0, Pn)) of
+                                        true ->
+                                            xa_air_wproof_mid_kf_p(
+                                                Fi,
+                                                Own,
+                                                maps:keys(Fw),
+                                                xa_air_wproof_reach(maps:get(P, al_at(Fi, 5), nil), al_at(Fi, 5), #{})
+                                            );
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True when every block of `ks` that can also reach the target (`bk`) is kill-free as a whole.
+xa_air_wproof_mid_kf_p(Fi, Own, Ks, Bk) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> true;
+        false -> case (maps:is_key(al_car(Ks), Bk) andalso
+            al_truthy(begin
+                Is = xa_air_blk_insts(al_at(al_at(Fi, 1), al_car(Ks))),
+                (not al_truthy(xa_air_wproof_kf_insts_p(Fi, Own, Is, 0, al_len(Is))))
+            end)) of
+            true -> nil;
+            false -> xa_air_wproof_mid_kf_p(Fi, Own, al_cdr(Ks), Bk)
+        end
+    end.
+
+%% `(positions . own)` of the witness origins in the operand chains of `ops`: the `(b . i)` of every defining
+%% non-`h.const` instruction (through refine/check substitution, operands and AIR-L join arguments), `own` the roots
+%% seen; `l.tag X 5` owns `X` without walking its construction stores. 'bad past `fuel` or for an unknown position.
+xa_air_wproof_anchors(Fi, Lvl, Ops, Fuel, Own, Acc) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> al_cons(Acc, Own);
+        false -> case (Fuel =< 0) of
+            true -> bad;
+            false -> R = case (xa_air_v_op_tag(al_car(Ops)) =:= var) of
+                true -> xa_air_h2l_vs_root(al_car(Ops), al_at(Fi, 3));
+                false -> nil
+            end,
+            case ((R =:= nil orelse R =:= []) orelse maps:is_key(R, Own)) of
+                true -> xa_air_wproof_anchors(Fi, Lvl, al_cdr(Ops), Fuel, Own, Acc);
+                false ->
+                    Ins = xa_air_h2l_vs_def_inst(R, al_at(Fi, 2), al_at(Fi, 1)),
+                    O = case (Ins =:= nil orelse Ins =:= []) of
+                        true -> "";
+                        false -> al_str(xa_air_inst_op(Ins))
+                    end,
+                    Pos = case ((Ins =:= nil orelse Ins =:= []) orelse (O =:= "h.const")) of
+                        true -> nil;
+                        false -> xa_air_wproof_def_pos(Fi, R)
+                    end,
+                    TagX = case (O =:= "l.tag") of
+                        true -> xa_air_h2l_vs_root(al_car(xa_air_inst_args(Ins)), al_at(Fi, 3));
+                        false -> nil
+                    end,
+                    More = case is_list(TagX) of
+                        true -> nil;
+                        false -> case (not (Ins =:= nil orelse Ins =:= [])) of
+                            true -> xa_air_inst_args(Ins);
+                            false -> case al_truthy(Lvl) of
+                                true -> xa_air_wproof_join_args(Fi, R);
+                                false -> nil
+                            end
+                        end
+                    end,
+                    case ((not (Ins =:= nil orelse Ins =:= [])) andalso
+                        (not (O =:= "h.const")) andalso
+                        (Pos =:= nil orelse Pos =:= [])) of
+                        true -> bad;
+                        false ->
+                            xa_air_wproof_anchors(
+                                Fi,
+                                Lvl,
+                                xa_append_fast(More, al_cdr(Ops)),
+                                al_wrap((Fuel - 1)),
+                                al_put(case is_list(TagX) of
+                                    true -> al_put(Own, TagX, true);
+                                    false -> Own
+                                end, R, true),
+                                case (Pos =:= nil orelse Pos =:= []) of
+                                    true -> Acc;
+                                    false -> al_cons(Pos, Acc)
+                                end
+                            )
+                    end
+            end
+        end
+    end.
+
+%% Incoming arguments of AIR-L join parameter `r` over every edge (none for an entry or unknown parameter).
+xa_air_wproof_join_args(Fi, R) ->
+    Pd = xa_sb_get_val(R, al_car(al_at(Fi, 4))),
+    Eds = case ((Pd =:= nil orelse Pd =:= []) orelse (al_car(Pd) =:= 0)) of
+        true -> nil;
+        false -> xa_sb_get_val(xa_air_blk_name(al_at(al_at(Fi, 1), al_car(Pd))), al_cdr(al_at(Fi, 4)))
+    end,
+    xa_air_wproof_nth_args(Eds, al_cdr(Pd), nil).
+
+%% Argument `j` of each edge `(pred . args)` of `eds`.
+xa_air_wproof_nth_args(Eds, J, Acc) ->
+    case (Eds =:= nil orelse Eds =:= []) of
+        true -> Acc;
+        false -> case (J < xa_list_len(al_cdr(al_car(Eds)))) of
+            true -> xa_air_wproof_nth_args(al_cdr(Eds), J, al_cons(al_nth(J, al_cdr(al_car(Eds))), Acc));
+            false -> xa_air_wproof_nth_args(al_cdr(Eds), J, Acc)
+        end
+    end.
+
+%% `(b . i)` of the instruction defining root `r`, else nil.
+xa_air_wproof_def_pos(Fi, R) ->
+    B = xa_air_wproof_l_def_blk(Fi, R),
+    case ((B < 0) orelse (B >= al_len(al_at(Fi, 1)))) of
+        true -> nil;
+        false ->
+            I = xa_air_wproof_dst_idx(xa_air_blk_insts(al_at(al_at(Fi, 1), B)), 0, R),
+            case (I < 0) of
+                true -> nil;
+                false -> al_cons(B, I)
+            end
+    end.
+
+%% Index of the instruction of `insts` (from `i`) that defines `r`, else -1.
+xa_air_wproof_dst_idx(Insts, I, R) ->
+    case (I >= al_len(Insts)) of
+        true -> -1;
+        false -> case al_truthy(xa_air_wproof_dsts_have_p(xa_air_inst_dsts(al_at(Insts, I)), R)) of
+            true -> I;
+            false -> xa_air_wproof_dst_idx(Insts, al_wrap((I + 1)), R)
+        end
+    end.
+
+%% True when the destination list `ds` names `r`.
+xa_air_wproof_dsts_have_p(Ds, R) ->
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Ds)) andalso (al_car(al_car(Ds)) =:= R)) of
+            true -> true;
+            false -> xa_air_wproof_dsts_have_p(al_cdr(Ds), R)
+        end
+    end.
+
+%% True when every witness origin of the operand chains of `ops` reaches the point before instruction `i` of block `b`
+%% (-1: its terminator) along kill-free paths only.
+xa_air_wproof_ops_kf_p(Fi, Lvl, Ops, B, I) ->
+    A = xa_air_wproof_anchors(Fi, Lvl, Ops, 64, #{}, nil),
+    case (not (A =:= bad)) of
+        true ->
+            xa_air_wproof_poss_kf_p(Fi, al_cdr(A), al_car(A), B, I);
+        false -> nil
+    end.
+
+%% True when each origin `(q . j)` of `as` reaches the target kill-free.
+xa_air_wproof_poss_kf_p(Fi, Own, As, B, I) ->
+    case (As =:= nil orelse As =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_air_wproof_kf_p(Fi, Own, al_car(al_car(As)), al_cdr(al_car(As)), B, I)) of
+            true -> xa_air_wproof_poss_kf_p(Fi, Own, al_cdr(As), B, I);
+            false -> nil
+        end
+    end.
+
+%% True for a canonical `shape` fact (the other canonical facts are `len-lin` forms `(K . terms)`).
+xa_air_wproof_shape_p(Cn) ->
+    ((is_list(Cn) andalso Cn =/= []) andalso (al_car(Cn) =:= "shape")).
+
+%% True when one fact `(I . canon)` of `fs` is a `shape` fact.
+xa_air_wproof_any_shape_p(Fs) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_air_wproof_shape_p(al_cdr(al_car(Fs)))) of
+            true -> true;
+            false -> xa_air_wproof_any_shape_p(al_cdr(Fs))
+        end
+    end.
+
+%% Facts of `fs` without the raw `("shape" "*" ...)` site atom sets.
+xa_air_wproof_cooked(Fs, Acc) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (al_truthy(xa_air_wproof_shape_p(al_cdr(al_car(Fs)))) andalso
+            (al_nth(1, al_cdr(al_car(Fs))) =:= "*")) of
+            true -> xa_air_wproof_cooked(al_cdr(Fs), Acc);
+            false -> xa_air_wproof_cooked(al_cdr(Fs), al_cons(al_car(Fs), Acc))
+        end
+    end.
+
+%% Atom `"w:O:K:V"` of the word at tagged offset `o`.
+xa_air_wproof_w_atom(O, K, V) ->
+    ("w:" ++ (al_str(O) ++ (":" ++ (K ++ (":" ++ V))))).
+
+%% Struct symbol a constant operand names (`h.const (sym S)`, through `l.val.bits` on AIR-L), else nil.
+xa_air_wproof_sym_of(Fi, Op) ->
+    D = case (xa_air_v_op_tag(Op) =:= var) of
+        true -> xa_air_wproof_l_def(Fi, Op);
+        false -> nil
+    end,
+    O = case (D =:= nil orelse D =:= []) of
+        true -> "";
+        false -> al_str(xa_air_inst_op(D))
+    end,
+    A = case (D =:= nil orelse D =:= []) of
+        true -> nil;
+        false -> al_car(xa_air_inst_args(D))
+    end,
+    case ((O =:= "h.const") andalso (xa_air_v_op_tag(A) =:= 'imm-sym')) of
+        true -> al_str(xa_air_v_op_arg1(A));
+        false -> case (O =:= "l.val.bits") of
+            true -> xa_air_wproof_sym_of(Fi, A);
+            false -> nil
+        end
+    end.
+
+%% Integer a constant operand names (an immediate or `h.const (i K)`), else nil.
+xa_air_wproof_int_of(Fi, Op) ->
+    D = case (xa_air_v_op_tag(Op) =:= var) of
+        true -> xa_air_wproof_l_def(Fi, Op);
+        false -> nil
+    end,
+    A = case ((not (D =:= nil orelse D =:= [])) andalso (al_str(xa_air_inst_op(D)) =:= "h.const")) of
+        true -> al_car(xa_air_inst_args(D));
+        false -> Op
+    end,
+    case ((xa_air_v_op_tag(A) =:= 'imm-i') andalso is_number(xa_air_v_op_arg1(A))) of
+        true -> xa_air_v_op_arg1(A);
+        false -> nil
+    end.
+
+%% Layout atoms the constructor of root `r` establishes: an AIR-H `h.vec.new` (a struct is a vector whose slot 0 is its
+%% symbol) or a fresh `l.alloc` that `l.tag X 5` tags, with its header word and the constant words stored into it
+%% before tagging; nil otherwise.
+xa_air_wproof_obj_atoms(Fi, R) ->
+    Ins = xa_air_h2l_vs_def_inst(R, al_at(Fi, 2), al_at(Fi, 1)),
+    O = case (Ins =:= nil orelse Ins =:= []) of
+        true -> "";
+        false -> al_str(xa_air_inst_op(Ins))
+    end,
+    Args = case (Ins =:= nil orelse Ins =:= []) of
+        true -> nil;
+        false -> xa_air_inst_args(Ins)
+    end,
+    case (O =:= "h.vec.new") of
+        true -> S = case (is_list(Args) andalso Args =/= []) of
+            true -> xa_air_wproof_sym_of(Fi, al_car(Args));
+            false -> nil
+        end,
+        ["tag5" | ["sub:104" | al_cons(xa_air_wproof_w_atom(3, "i", al_str(xa_list_len(Args))), case is_list(S) of
+    true -> [xa_air_wproof_w_atom(11, "s", S)];
+    false -> nil
+end)]];
+        false -> case ((O =:= "l.tag") andalso
+            (xa_list_len(Args) =:= 2) andalso
+            al_truthy(xa_air_wproof_imm_p(al_nth(1, Args), 5))) of
+            true -> xa_air_wproof_alloc_atoms(Fi, R, al_car(Args));
+            false -> nil
+        end
+    end.
+
+%% Atoms of the tagged allocation `xop` that `l.tag` defines as `r`: the `l.alloc (i SIZE) (i HDR)` in the same block
+%% and every store into it between the allocation and the tag; nil when the pointer escapes before the tag.
+xa_air_wproof_alloc_atoms(Fi, R, Xop) ->
+    X = case (xa_air_v_op_tag(Xop) =:= var) of
+        true -> xa_air_v_op_arg1(Xop);
+        false -> nil
+    end,
+    Ap = case (X =:= nil orelse X =:= []) of
+        true -> nil;
+        false -> xa_air_wproof_def_pos(Fi, X)
+    end,
+    Tp = xa_air_wproof_def_pos(Fi, R),
+    Insts = case (Ap =:= nil orelse Ap =:= []) of
+        true -> nil;
+        false -> xa_air_blk_insts(al_at(al_at(Fi, 1), al_car(Ap)))
+    end,
+    A = case (Ap =:= nil orelse Ap =:= []) of
+        true -> nil;
+        false -> al_at(Insts, al_cdr(Ap))
+    end,
+    Aa = case (A =:= nil orelse A =:= []) of
+        true -> nil;
+        false -> xa_air_inst_args(A)
+    end,
+    case ((A =:= nil orelse A =:= []) orelse
+        (Tp =:= nil orelse Tp =:= []) orelse
+        (not (al_car(Ap) =:= al_car(Tp))) orelse
+        (not (al_str(xa_air_inst_op(A)) =:= "l.alloc")) orelse
+        (not (xa_list_len(Aa) =:= 2)) orelse
+        (not (xa_air_v_op_tag(al_nth(1, Aa)) =:= 'imm-i'))) of
+        true -> nil;
+        false ->
+            H = xa_air_v_op_arg1(al_nth(1, Aa)),
+            xa_air_wproof_store_atoms(
+                Fi,
+                Insts,
+                al_wrap((al_cdr(Ap) + 1)),
+                al_cdr(Tp),
+                X,
+                ["tag5", ("sub:" ++ al_str((H band 248))), ("hsz:" ++ al_str((H bsr 8)))]
+            )
+    end.
+
+%% Atoms `acc` updated by the instructions `i..n-1` before the tag of allocation `x`: a constant store at a fixed
+%% offset sets that word's atom, any other store there clears it, and any other use of `x` (an escape) gives nil.
+xa_air_wproof_store_atoms(Fi, Insts, I, N, X, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            Ins = al_at(Insts, I),
+            Args = xa_air_inst_args(Ins),
+            St = ((al_str(xa_air_inst_op(Ins)) =:= "l.store") andalso
+                (xa_list_len(Args) =:= 4) andalso
+                (xa_air_v_op_tag(al_nth(1, Args)) =:= var) andalso
+                (xa_air_v_op_arg1(al_nth(1, Args)) =:= X)),
+            case (al_truthy(St) andalso (xa_air_v_op_tag(al_nth(2, Args)) =:= 'imm-i')) of
+                true -> O = al_wrap((xa_air_v_op_arg1(al_nth(2, Args)) - 5)),
+                Kept = xa_air_wproof_drop_pfx(Acc, ("w:" ++ (al_str(O) ++ ":")), nil),
+                Iv = xa_air_wproof_int_of(Fi, al_nth(3, Args)),
+                Sv = xa_air_wproof_sym_of(Fi, al_nth(3, Args)),
+                At = case (is_number(Iv) andalso (xa_air_v_op_tag(al_nth(3, Args)) =:= 'imm-i')) of
+                    true -> xa_air_wproof_w_atom(O, "i", al_str(Iv));
+                    false -> case is_list(Sv) of
+                        true -> xa_air_wproof_w_atom(O, "s", Sv);
+                        false -> nil
+                    end
+                end,
+                xa_air_wproof_store_atoms(
+                    Fi,
+                    Insts,
+                    al_wrap((I + 1)),
+                    N,
+                    X,
+                    case (At =:= nil orelse At =:= []) of
+                        true -> Kept;
+                        false -> al_cons(At, Kept)
+                    end
+                );
+                false -> case al_truthy(xa_air_wproof_uses_p(Args, X)) of
+                    true -> nil;
+                    false -> xa_air_wproof_store_atoms(Fi, Insts, al_wrap((I + 1)), N, X, Acc)
+                end
+            end
+    end.
+
+%% Atoms of `as` that do not start with `pfx`.
+xa_air_wproof_drop_pfx(As, Pfx, Acc) ->
+    case (As =:= nil orelse As =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_truthy(string_eq_at(al_car(As), 0, Pfx)) of
+            true -> xa_air_wproof_drop_pfx(al_cdr(As), Pfx, Acc);
+            false -> xa_air_wproof_drop_pfx(al_cdr(As), Pfx, al_cons(al_car(As), Acc))
+        end
+    end.
+
+%% True when an operand of `args` is the variable `x`.
+xa_air_wproof_uses_p(Args, X) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> nil;
+        false -> case ((xa_air_v_op_tag(al_car(Args)) =:= var) andalso (xa_air_v_op_arg1(al_car(Args)) =:= X)) of
+            true -> true;
+            false -> xa_air_wproof_uses_p(al_cdr(Args), X)
+        end
+    end.
+
+%% Element count `k` of a plain vector whose atoms `as` hold subtag 104 and the count word `w:3:i:k`, else nil.
+xa_air_wproof_vec_count(As) ->
+    C = xa_air_wproof_atom_tail(As, "w:3:i:"),
+    N = case (is_list(C) andalso al_truthy(xa_air_wproof_atom_mem_p("sub:104", As))) of
+        true -> al_int(C);
+        false -> nil
+    end,
+    case (is_number(N) andalso (not is_float(N)) andalso (N >= 0) andalso al_truthy(xa_air_lin_ok_p(N))) of
+        true -> N;
+        false -> nil
+    end.
+
+%% Tail after `pfx` of the first atom of `as` starting with it, else nil.
+xa_air_wproof_atom_tail(As, Pfx) ->
+    case (As =:= nil orelse As =:= []) of
+        true -> nil;
+        false -> case al_truthy(string_eq_at(al_car(As), 0, Pfx)) of
+            true -> al_sub(al_car(As), al_len(Pfx), al_len(al_car(As)));
+            false -> xa_air_wproof_atom_tail(al_cdr(As), Pfx)
+        end
+    end.
+
+%% Member test of atom `a` in `as`.
+xa_air_wproof_atom_mem_p(A, As) ->
+    case (As =:= nil orelse As =:= []) of
+        true -> nil;
+        false -> case (al_car(As) =:= A) of
+            true -> true;
+            false -> xa_air_wproof_atom_mem_p(A, al_cdr(As))
+        end
+    end.
+
+%% True when every atom of `as` is in `bs`.
+xa_air_wproof_atoms_sub_p(As, Bs) ->
+    case (As =:= nil orelse As =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_air_wproof_atom_mem_p(al_car(As), Bs)) of
+            true -> xa_air_wproof_atoms_sub_p(al_cdr(As), Bs);
+            false -> nil
+        end
+    end.
+
+%% `acc` with every atom of `as` it lacks appended.
+xa_air_wproof_atoms_union(Acc, As) ->
+    case (As =:= nil orelse As =:= []) of
+        true -> Acc;
+        false -> case al_truthy(xa_air_wproof_atom_mem_p(al_car(As), Acc)) of
+            true -> xa_air_wproof_atoms_union(Acc, al_cdr(As));
+            false -> xa_air_wproof_atoms_union(xa_append_fast(Acc, [al_car(As)]), al_cdr(As))
+        end
+    end.
+
+%% Atoms of branch condition `c-op` on root `r` when true (AIR-H and AIR-L guards: `h.is` kinds, the tag, header subtag
+%% and size tests, the vector count, a slot word against a struct symbol); nil otherwise. `h.is (kind vec)` also admits
+%% raw structs (subtags 120, 152), so as a witness (`wit`) it gives only `tag5`; to fold or as a need it adds `sub:104`.
+xa_air_wproof_cond_atoms(Fi, COp, R, Wit) ->
+    Ins = xa_air_wproof_l_def(Fi, COp),
+    O = case (Ins =:= nil orelse Ins =:= []) of
+        true -> "";
+        false -> al_str(xa_air_inst_op(Ins))
+    end,
+    Args = case (Ins =:= nil orelse Ins =:= []) of
+        true -> nil;
+        false -> xa_air_inst_args(Ins)
+    end,
+    case (not (xa_list_len(Args) =:= 2)) of
+        true -> nil;
+        false -> case (O =:= "h.is") of
+            true -> K = case (xa_air_v_op_tag(al_nth(0, Args)) =:= 'imm-kind') of
+                true -> al_str(xa_air_v_op_arg1(al_nth(0, Args)));
+                false -> ""
+            end,
+            case (not (xa_air_h2l_vs_root(al_nth(1, Args), al_at(Fi, 3)) =:= R)) of
+                true -> nil;
+                false -> case (K =:= "vec") of
+                    true -> case al_truthy(Wit) of
+                        true -> ["tag5"];
+                        false -> ["tag5", "sub:104"]
+                    end;
+                    false -> case (K =:= "raw-f64-struct") of
+                        true -> ["tag5", "sub:120"];
+                        false -> nil
+                    end
+                end
+            end;
+            false -> case ((O =:= "l.eq") orelse (O =:= "h.fx.eq") orelse (O =:= "h.eq")) of
+                true -> A = xa_air_wproof_eq_atom(Fi, al_nth(0, Args), al_nth(1, Args), R),
+                case is_list(A) of
+                    true -> [A];
+                    false -> case is_list(xa_air_wproof_eq_atom(Fi, al_nth(1, Args), al_nth(0, Args), R)) of
+                        true -> [xa_air_wproof_eq_atom(Fi, al_nth(1, Args), al_nth(0, Args), R)];
+                        false -> nil
+                    end
+                end;
+                false -> nil
+            end
+        end
+    end.
+
+%% Atom of the equality `probe = konst` on root `r` (see xa-air-wproof-cond-atoms), else nil.
+xa_air_wproof_eq_atom(Fi, Probe, Konst, R) ->
+    Pr = xa_air_wproof_probe(Fi, Probe, R),
+    K = case (Pr =:= nil orelse Pr =:= []) of
+        true -> nil;
+        false -> xa_air_wproof_int_of(Fi, Konst)
+    end,
+    Sy = case (Pr =:= nil orelse Pr =:= []) of
+        true -> nil;
+        false -> xa_air_wproof_sym_of(Fi, Konst)
+    end,
+    case (Pr =:= nil orelse Pr =:= []) of
+        true -> nil;
+        false -> case ((al_car(Pr) =:= "tag") andalso is_number(K) andalso (K == 5)) of
+            true -> "tag5";
+            false -> case ((al_car(Pr) =:= "sub") andalso is_number(K)) of
+                true -> ("sub:" ++ al_str(K));
+                false -> case ((al_car(Pr) =:= "hsz") andalso is_number(K)) of
+                    true -> ("hsz:" ++ al_str(K));
+                    false -> case ((al_car(Pr) =:= "cnt8") andalso is_number(K) andalso ((K band 7) == 0)) of
+                        true -> xa_air_wproof_w_atom(3, "i", al_str((K bsr 3)));
+                        false -> case ((al_car(Pr) =:= "cnt") andalso is_number(K)) of
+                            true -> xa_air_wproof_w_atom(3, "i", al_str(K));
+                            false -> case ((al_car(Pr) =:= "w") andalso is_list(Sy)) of
+                                true -> xa_air_wproof_w_atom(al_nth(1, Pr), "s", Sy);
+                                false -> nil
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Probe shape of operand `op` on root `r`: `("tag")`, `("sub")`, `("hsz")`, `("cnt8")`, `("cnt")` or `("w" O)`.
+xa_air_wproof_probe(Fi, Op, R) ->
+    D = xa_air_wproof_l_def(Fi, Op),
+    O = case (D =:= nil orelse D =:= []) of
+        true -> "";
+        false -> al_str(xa_air_inst_op(D))
+    end,
+    As = case (D =:= nil orelse D =:= []) of
+        true -> nil;
+        false -> xa_air_inst_args(D)
+    end,
+    H = case (xa_list_len(As) =:= 2) of
+        true -> xa_air_wproof_l_def(Fi, al_nth(0, As));
+        false -> nil
+    end,
+    Ho = case (H =:= nil orelse H =:= []) of
+        true -> "";
+        false -> al_str(xa_air_inst_op(H))
+    end,
+    case (D =:= nil orelse D =:= []) of
+        true -> nil;
+        false -> case ((O =:= "h.vec.len") andalso (xa_air_h2l_vs_root(al_car(As), al_at(Fi, 3)) =:= R)) of
+            true -> ["cnt"];
+            false -> case ((O =:= "h.vec.ref") andalso
+                (xa_list_len(As) =:= 2) andalso
+                (xa_air_h2l_vs_root(al_car(As), al_at(Fi, 3)) =:= R) andalso
+                (xa_air_wproof_int_of(Fi, al_nth(1, As)) =:= 0)) of
+                true -> ["w", 11];
+                false -> case (O =:= "l.load") of
+                    true -> case al_truthy(xa_air_wproof_load_of_p(Fi, D, R)) of
+                        true -> ["w", xa_air_v_op_arg1(al_nth(2, As))];
+                        false -> nil
+                    end;
+                    false -> case (O =:= "l.val.bits") of
+                        true -> Q = xa_air_wproof_l_def(Fi, al_car(As)),
+                        case ((not (Q =:= nil orelse Q =:= [])) andalso al_truthy(xa_air_wproof_load_of_p(Fi, Q, R))) of
+                            true -> ["w", xa_air_v_op_arg1(al_nth(2, xa_air_inst_args(Q)))];
+                            false -> nil
+                        end;
+                        false -> case (H =:= nil orelse H =:= []) of
+                            true -> nil;
+                            false -> case ((O =:= "l.and") andalso
+                                al_truthy(xa_air_wproof_imm_p(al_nth(1, As), 7)) andalso
+                                (Ho =:= "l.val.bits") andalso
+                                (xa_air_h2l_vs_root(al_car(xa_air_inst_args(H)), al_at(Fi, 3)) =:= R)) of
+                                true -> ["tag"];
+                                false -> case (not ((Ho =:= "l.load") andalso al_truthy(xa_air_wproof_load_of_p(Fi, H, R)))) of
+                                    true -> nil;
+                                    false -> case ((O =:= "l.and") andalso
+                                        al_truthy(xa_air_wproof_imm_p(al_nth(1, As), 248)) andalso
+                                        al_truthy(xa_air_wproof_imm_p(al_nth(2, xa_air_inst_args(H)), -5))) of
+                                        true -> ["sub"];
+                                        false -> case ((O =:= "l.shr") andalso
+                                            al_truthy(xa_air_wproof_imm_p(al_nth(1, As), 8)) andalso
+                                            al_truthy(xa_air_wproof_imm_p(al_nth(2, xa_air_inst_args(H)), -5))) of
+                                            true -> ["hsz"];
+                                            false -> case ((O =:= "l.shl") andalso
+                                                al_truthy(xa_air_wproof_imm_p(al_nth(1, As), 3)) andalso
+                                                al_truthy(xa_air_wproof_imm_p(al_nth(2, xa_air_inst_args(H)), 3))) of
+                                                true -> ["cnt8"];
+                                                false -> nil
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
 
+al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    Q = A div B,
+    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
+        true -> Q - 1;
+        false -> Q
+    end;
+al_div(A, B) when is_float(A), is_float(B) ->
+    A / B.
+
+al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    M = A rem B,
+    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of
+        true -> M + B;
+        false -> M
+    end.
+
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
+
+al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
+al_put({al_vec, L}, I, V) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    {Prefix, [_ | Suffix]} = lists:split(K, L),
+    {al_vec, Prefix ++ [V | Suffix]}.
+
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of
@@ -750,6 +5413,23 @@ al_car(_) -> nil.
 
 al_cdr([_ | T]) -> T;
 al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_int(X) when is_integer(X) -> X;
+al_int(X) when is_float(X) -> trunc(X);
+al_int(S) when is_list(S) ->
+    case string:to_integer(string:trim(S, leading)) of
+        {N, _} when is_integer(N) -> N;
+        _ -> 0
+    end.
+
+al_pairp([_ | _]) -> true;
+al_pairp(_) -> false.
 
 al_null(nil) -> true;
 al_null([]) -> true;

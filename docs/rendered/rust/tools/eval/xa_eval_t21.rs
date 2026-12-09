@@ -838,7 +838,7 @@ pub fn xae_t21_norm_vec_len(kind: String, expr: Val) -> String {
 fn xae_t21_chk_names(ns: Val, tpset: Val, texpr: Val) -> Val {
     if ns.is_none() {
         true
-    } else if tpset.contains_key(head(ns)) {
+    } else if al_truthy(&(xae_lr_tp_p(tpset, head(ns)))) {
         xae_t21_chk_names(tail(ns), tpset, texpr)
     } else {
         xae_raise(concat("Type error: undeclared length variable ", head(ns), " in ", xae_format_sexp(texpr)))

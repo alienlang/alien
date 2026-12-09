@@ -12,12 +12,15 @@
   (case n (0 0) (1 128) (2 192) (3 196) (4 198) (5 454) (else 966)))
 
 ;; GPRs a direct `rt_*` call or jump reads as arguments (the registers xav-amir-call-prov-err checks), or 0 for a trap.
+;; rt_tail_guard reads all nine it forwards (xav-amir-check-tg-regs): rdi..r9, the closure environment r10, the guard
+;; code rax and the target address r11.
 (def- xav-amir-rt-use-mask ((tgt str)) -> i64
   (cond
     ((equal tgt "rt_call_clo") 196)
     ((xav-rt-variadic-name-p tgt) 192)
     ((equal tgt "rt_unwind_return") 128)
     ((xav-trap-label-p tgt) 0)
+    ((equal tgt "rt_tail_guard") 4039)
     ((equal tgt "rt_tail_guard_chk") 2049)
     ((equal tgt "rt_alloc_clo") 198)
     (t (xav-amir-arity-mask (xav-amir-rt-arity tgt)))))
@@ -40,9 +43,9 @@
 ;; through plain `mov` copies, never otherwise rewritten) must have passed the exact arity guard
 ;; `(2 r clo 12) (10 r K) (5|6 "ne" ...)` whose fallthrough reaches the dispatch, proving `K` (0..6) arguments. The
 ;; guard may also test a register copied to or from `clo` before it (xav-amir-clo-chk-scan), across a label the scanned
-;; path alone enters (xav-amir-lbl-pred-idx), or a reload of the frame slot `clo` was reloaded from
-;; (xav-amir-clo-slot-scan). Anything else (no guard, no branch, another register, a call, or a label another path may
-;; enter on the way) fails closed to all six (966).
+;; path alone enters (xav-amir-lbl-pred-idx), or via the frame slot `clo` was reloaded from (xav-amir-clo-slot-scan).
+;; Anything else (no guard, no branch, another register, a call, or a label another path may enter on the way) fails
+;; closed to all six (966).
 (def- xav-amir-clo-arity-mask ((imap xai-inst-vec) (i i64) (treg i64)) -> i64
   (xav-amir-clo-tgt-scan imap i 24 treg))
 
@@ -160,7 +163,7 @@
          (xav-amir-clo-chk-scan imap (fx- i 1) (fx- rem 1) nx (xav-i2 ins)
            (if (equal (xav-i2 ins) px) -1 px) pk))
         ((and (fx= op 2) (equal (xav-i1 ins) clo) (equal (xav-i2 ins) 5) (fixnump (xav-i3 ins)))
-         (xav-amir-clo-slot-scan imap (fx- i 1) (fx- rem 1) (xav-i3 ins)))
+         (xav-amir-clo-slot-scan imap (fx- i 1) (fx- rem 1) (xav-i3 ins) -1 0))
         (t 966)))))
 
 ;; True when `ins` may write the 8-byte frame slot `[rbp + off]`: a store to an overlapping rbp offset, any store
@@ -178,22 +181,44 @@
                    (or (not (equal b 5)) (not (fixnump d)) (not (fixnump w))
                        (and (fx< d (fx+ off 8)) (fx< off (fx+ d w))))))))))
 
-;; Look backward for the arity guard of the closure held in frame slot `[rbp + off]`: a guard whose arity load
-;; `(2 r y 12)` follows the reload `(2 y 5 off)` of the same slot proves `K` while nothing between it and the dispatch's
-;; own reload may write the slot (xav-amir-may-write-slot-p); a call or label fails closed (966).
-(def- xav-amir-clo-slot-scan ((imap xai-inst-vec) (i i64) (rem i64) (off i64)) -> i64
-  (if (or (fx< i 3) (fx< rem 0))
+;; Look backward for the arity guard of the closure held in frame slot `[rbp + off]` while nothing between the guard
+;; or save and the dispatch's reload may write the slot (xav-amir-may-write-slot-p); a call, label or non-fallthrough
+;; transfer fails closed (966). Accepts a guard on a reload `(2 y 5 off)` of the same slot (directly or with
+;; intervening non-clobbering instructions), a save-then-check pattern where `(3 5 off x)` saved `x` before an arity
+;; guard on `x` (tracked as pending `px`/`pk`, killed on any write to `px`, and followed back through plain `mov`
+;; copies), or a guard-then-save where `(3 5 off y)` is reached with no pending guard (handing off straight-line to
+;; xav-amir-clo-chk-scan on `y`).
+(def- xav-amir-clo-slot-scan ((imap xai-inst-vec) (i i64) (rem i64) (off i64) (px i64) (pk i64)) -> i64
+  (if (or (fx< i 0) (fx< rem 0) (and (fx< px 0) (fx< i 2)))
     966
     (let* ((ins (at imap i))
            (op (car ins))
-           (g (xav-amir-clo-guard-at imap i))
-           (sl (at imap (fx- i 3))))
+           (w (xav-gpr-write-superset ins))
+           (g (xav-amir-clo-guard-at imap i)))
       (cond
-        ((or (fx= op 0) (fx= op 9) (fx= op 59)) 966)
-        ((and (pairp g) (fx= (car sl) 2) (equal (xav-i1 sl) (car g)) (equal (xav-i2 sl) 5) (equal (xav-i3 sl) off))
-         (xav-amir-arity-mask (cdr g)))
+        ((or (fx= op 0) (fx= op 9) (fx= op 59) (xav-amir-no-fall-p ins)) 966)
+        ((and (fx>= px 0)
+              (or (and (fx= op 3) (equal (xav-i1 ins) 5) (equal (xav-i2 ins) off) (equal (xav-i3 ins) px))
+                  (and (fx= op 2) (equal (xav-i1 ins) px) (equal (xav-i2 ins) 5) (equal (xav-i3 ins) off))))
+         (xav-amir-arity-mask pk))
+        ((and (pairp g) (not (equal (car g) 5))
+              (not (xav-amir-may-write-slot-p (at imap (fx- i 2)) off)))
+         (if (and (fx>= i 3) (fx= (car (at imap (fx- i 3))) 2)
+                  (equal (xav-i1 (at imap (fx- i 3))) (car g))
+                  (equal (xav-i2 (at imap (fx- i 3))) 5)
+                  (equal (xav-i3 (at imap (fx- i 3))) off))
+           (xav-amir-arity-mask (cdr g))
+           (xav-amir-clo-slot-scan imap (fx- i 3) (fx- rem 3) off (car g) (cdr g))))
+        ((and (fx< px 0) (fx= op 3) (equal (xav-i1 ins) 5) (equal (xav-i2 ins) off)
+              (fixnump (xav-i3 ins)) (not (equal (xav-i3 ins) 5)))
+         (xav-amir-clo-chk-scan imap (fx- i 1) (fx- rem 1) 0 (xav-i3 ins) -1 0))
         ((xav-amir-may-write-slot-p ins off) 966)
-        (t (xav-amir-clo-slot-scan imap (fx- i 1) (fx- rem 1) off))))))
+        ((and (fx>= px 0) (fx= op 1) (equal (xav-i1 ins) px) (fixnump (xav-i2 ins))
+              (not (equal (xav-i2 ins) 5)))
+         (xav-amir-clo-slot-scan imap (fx- i 1) (fx- rem 1) off (xav-i2 ins) pk))
+        (t
+         (xav-amir-clo-slot-scan imap (fx- i 1) (fx- rem 1) off
+           (if (and (fx>= px 0) (not (fx= (fxand w (xav-bitm px)) 0))) -1 px) pk))))))
 
 ;; True when block `[idx, end)` is a trap-only leaf: it touches no memory and no stack (no load, store, lea, push,
 ;; pop or string move) and ends in a non-returning trap transfer, so frame spills feeding only it are dead.
@@ -266,14 +291,366 @@
       ((stringp tgt) (values 0 (if call-p 263 0) tgt))
       (t (values 966 (if call-p 263 0) nil)))))
 
+;; True when `imap[i..n)` is a pure x86-64 epilogue restore tail ending in `mov rsp, rbp; pop rbp; ret`.
+(def- xav-amir-isr-epi-tail-p ((imap xai-inst-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let* ((ins (at imap i))
+           (op (car ins)))
+      (cond
+        ((and (equal ins '(1 4 5)) (fx< (fx+ i 2) n)
+              (equal (at imap (fx+ i 1)) '(19 5))
+              (equal (at imap (fx+ i 2)) '(21)))
+         t)
+        ((and (fx= op 2) (equal (xav-i2 ins) 5))
+         (xav-amir-isr-epi-tail-p imap (fx+ i 1) n))
+        (t nil)))))
+
+;; True when `imap[i..save-idx)` consists solely of contiguous prologue saves `(3 5 off r)` to negative slots distinct
+;; from `slot`.
+(def- xav-amir-isr-pro-saves-p ((imap xai-inst-vec) (i i64) (save-idx i64) (slot i64)) -> bool
+  (if (fx>= i save-idx)
+    t
+    (let ((ins (at imap i)))
+      (and (fx= (car ins) 3) (equal (xav-i1 ins) 5)
+           (fixnump (xav-i2 ins)) (fx<= (xav-i2 ins) -16) (not (fx= (xav-i2 ins) slot))
+           (xav-amir-isr-pro-saves-p imap (fx+ i 1) save-idx slot)))))
+
+;; True when `imap[0..save-idx)` matches the exact uncounted ISR prologue: entry label(s) `(0 lbl)`, `push rbp`,
+;; `mov rbp, rsp`, `push tag`, `sub rsp, frame` covering `[rbp + slot]`, and contiguous prologue saves.
+(def- xav-amir-isr-pro-ok-p ((imap xai-inst-vec) (i i64) (save-idx i64) (slot i64)) -> bool
+  (cond
+    ((or (fx> slot -16) (not (fx= (fxand slot 7) 0))) nil)
+    ((and (fx< i save-idx) (fx= (car (at imap i)) 0))
+     (xav-amir-isr-pro-ok-p imap (fx+ i 1) save-idx slot))
+    ((or (fx= i 0) (fx< (fx- save-idx i) 4)) nil)
+    (t
+     (let ((i0 (at imap i))
+           (i1 (at imap (fx+ i 1)))
+           (i2 (at imap (fx+ i 2)))
+           (i3 (at imap (fx+ i 3))))
+       (and (equal i0 '(18 5))
+            (equal i1 '(1 5 4))
+            (fx= (car i2) 20) (fixnump (xav-i1 i2))
+            (fx= (car i3) 12) (equal (xav-i1 i3) 4)
+            (fixnump (xav-i2 i3)) (fx>= (xav-i2 i3) (fx- (fx- 0 slot) 8))
+            (xav-amir-isr-pro-saves-p imap (fx+ i 4) save-idx slot))))))
+
+;; True when `op` is a modelled zero-GPR-mask x86-64 MIR op that touches neither `rsp`/`rbp` nor stack memory.
+(def- xav-amir-isr-zero-rw-ok-p ((op i64)) -> bool
+  (case op
+    ((0 5 6 7 8 9 21 46 47 48 49 50 51 75 105 186 191) t)
+    (else nil)))
+
+;; True when `imap[i..n)` after an exact ISR prologue save at `save-idx` never escapes `rbp` or aliases `[rbp + slot]`
+;; via `rsp`, never runs stack/TLS/string/syscall/indirect/unmodelled ops, only accesses `[rbp + slot]` via epilogue
+;; reloads into `reg`, and sees at least one such epilogue reload (`seen-reload`). Only sound for the 8 caller-saved
+;; GPRs (mask 4038), never `rax`.
+(def- xav-amir-isr-slot-ok-p ((imap xai-inst-vec) (i i64) (n i64) (save-idx i64) (slot i64) (reg i64) (seen-reload bool)) -> bool
+  (if (fx>= i n)
+    seen-reload
+    (let* ((ins (at imap i))
+           (op (car ins)))
+      (cond
+        ((or (fx= op 70) (fx= op 71) (fx= op 150) (fx= op 18) (fx= op 20)
+             (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 59) (fx= op 60)
+             (fx= op 103) (fx= op 104))
+         nil)
+        ((fx= op 19)
+         (and (equal ins '(19 5)) (fx> i 0) (equal (at imap (fx- i 1)) '(1 4 5))
+              (fx< (fx+ i 1) n) (equal (at imap (fx+ i 1)) '(21))
+              (xav-amir-isr-slot-ok-p imap (fx+ i 1) n save-idx slot reg seen-reload)))
+        ((equal ins '(1 4 5))
+         (and (fx< (fx+ i 2) n) (equal (at imap (fx+ i 1)) '(19 5)) (equal (at imap (fx+ i 2)) '(21))
+              (xav-amir-isr-slot-ok-p imap (fx+ i 1) n save-idx slot reg seen-reload)))
+        ((and (fx= op 2) (equal (xav-i2 ins) 5) (fixnump (xav-i3 ins)))
+         (let ((o (xav-i3 ins)))
+           (if (and (fx< o (fx+ slot 8)) (fx> (fx+ o 8) slot))
+             (and (fx= o slot) (equal (xav-i1 ins) reg)
+                  (xav-amir-isr-epi-tail-p imap (fx+ i 1) n)
+                  (xav-amir-isr-slot-ok-p imap (fx+ i 1) n save-idx slot reg t))
+             (xav-amir-isr-slot-ok-p imap (fx+ i 1) n save-idx slot reg seen-reload))))
+        ((and (fx= op 3) (equal (xav-i1 ins) 5) (fixnump (xav-i2 ins)))
+         (let ((o (xav-i2 ins)))
+           (if (and (fx< o (fx+ slot 8)) (fx> (fx+ o 8) slot))
+             nil
+             (xav-amir-isr-slot-ok-p imap (fx+ i 1) n save-idx slot reg seen-reload))))
+        ((xav-amir-isr-zero-rw-ok-p op)
+         (xav-amir-isr-slot-ok-p imap (fx+ i 1) n save-idx slot reg seen-reload))
+        ;; Reject any other instruction that touches rbp (bit 32) or rsp (bit 16), or any unmodelled zero-mask op.
+        (t
+         (bind (rm wm xr xw) (xav-amir-rw-masks ins)
+           (if (or (not (fx= (fxand (fxor rm wm) 48) 0))
+                   (and (fx= rm 0) (fx= wm 0) (fx= xr 0) (fx= xw 0)))
+             nil
+             (xav-amir-isr-slot-ok-p imap (fx+ i 1) n save-idx slot reg seen-reload))))))))
+
+;; True when `imap[i]` (not the save at `si`) cannot observe the frame slot `[rbp + off]` that the save parks register
+;; `r` in: it reads no rsp/rbp, or is an exact reload `(2 r 5 off)`, an 8-byte rbp load or store missing the slot whose
+;; stored value is no frame register, a frame setup before the save, the epilogue pair `mov rsp, rbp; pop rbp` directly
+;; followed by an exit (xav-amir-tsv-exit-p, so no instruction of the function runs on the caller's rbp), a push of
+;; another register or an immediate, `sub rsp, imm` with `imm >= 0`, or the stack-guard compare. A lea or copy of
+;; rsp/rbp, an rsp-based or other rbp access, any other pop or `mov rsp, rbp` (which may read the frame or let a push
+;; land on the frame header), `add rsp` and string or system ops fail closed. So no frame address escapes, rsp never
+;; climbs back into the frame, and an access through any other register (SIB forms included) misses the frame.
+(def- xav-amir-tsv-ins-ok-p ((imap xai-inst-vec) (i i64) (si i64) (off i64) (r i64) (lmap xai-str-int-map)) -> bool
+  (let* ((ins (at imap i))
+         (op (car ins))
+         (n (vec-len imap)))
+    (cond
+      ((or (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 72) (fx= op 73) (fx= op 74)) nil)
+      ((equal ins '(1 4 5))
+       (and (fx< (fx+ i 2) n) (equal (at imap (fx+ i 1)) '(19 5)) (xav-amir-tsv-exit-p (at imap (fx+ i 2)) lmap)))
+      ((equal ins '(19 5))
+       (and (fx> i 0) (fx< (fx+ i 1) n) (equal (at imap (fx- i 1)) '(1 4 5))
+            (xav-amir-tsv-exit-p (at imap (fx+ i 1)) lmap)))
+      ((fx= op 19) nil)
+      ((or (equal ins '(18 5)) (equal ins '(1 5 4))) (fx< i si))
+      ((fx= op 18) (and (fixnump (xav-i1 ins)) (not (fx= (xav-i1 ins) 4)) (not (fx= (xav-i1 ins) 5))))
+      ((fx= op 20) t)
+      ((and (fx= op 12) (equal (xav-i1 ins) 4) (fixnump (xav-i2 ins))) (fx>= (xav-i2 ins) 0))
+      ((and (fx= op 22) (equal (xav-i1 ins) 4) (fixnump (xav-i2 ins)) (not (fx= (xav-i2 ins) 4))
+            (not (fx= (xav-i2 ins) 5)))
+       t)
+      ((and (or (fx= op 2) (fx= op 3) (fx= op 142)) (equal (xav-amir-tsv-mop op 2 ins) 5) (fixnump (xav-amir-tsv-mop op 3 ins)))
+       (let ((o (xav-amir-tsv-mop op 3 ins)))
+         (cond
+           ((and (fx= op 2) (equal (xav-i1 ins) r) (fx= o off)) t)
+           ((and (fx< o (fx+ off 8)) (fx< off (fx+ o 8))) nil)
+           ((fx= op 2) (and (fixnump (xav-i1 ins)) (not (fx= (xav-i1 ins) 4)) (not (fx= (xav-i1 ins) 5))))
+           ((fx= op 3) (and (fixnump (xav-i3 ins)) (not (fx= (xav-i3 ins) 4)) (not (fx= (xav-i3 ins) 5))))
+           (t t))))
+      (t (bind (rm wm _xr _xw) (xav-amir-rw-masks ins) (fx= (fxand (fxor rm wm) 48) 0))))))
+
+;; The base (`k = 2`) or offset (`k = 3`) operand of a load `(2 dst base off)` or a store `(3 base off src)` or
+;; `(142 base off imm)`.
+(def- xav-amir-tsv-mop ((op i64) (k i64) (ins list))
+  (cond
+    ((fx= op 2) (if (fx= k 2) (xav-i2 ins) (xav-i3 ins)))
+    ((fx= k 2) (xav-i1 ins))
+    (t (xav-i2 ins))))
+
+;; True when every instruction of `imap[i..n)` but the save at `si` passes xav-amir-tsv-ins-ok-p.
+(def- xav-amir-tsv-slot-ok-p ((imap xai-inst-vec) (i i64) (n i64) (si i64) (off i64) (r i64) (lmap xai-str-int-map))
+  -> bool
+  (cond
+    ((fx>= i n) t)
+    ((or (fx= i si) (xav-amir-tsv-ins-ok-p imap i si off r lmap)) (xav-amir-tsv-slot-ok-p imap (fx+ i 1) n si off r lmap))
+    (t nil)))
+
+;; True when `ins` leaves the function at once: `ret`, or a direct jump to a label this function does not define
+;; (`lmap`, xav-amir-tsv-lbl-idx): a tail call, a runtime tail transfer or a trap.
+(def- xav-amir-tsv-exit-p ((ins list) (lmap xai-str-int-map)) -> bool
+  (or (equal ins '(21))
+      (and (fx= (car ins) 7) (stringp (xav-i1 ins)) (not (has lmap (xav-lbl-key (xav-i1 ins)))))))
+
+;; True when transfer `ins` may continue inside this function: a direct jump, conditional jump or call to one of its
+;; own labels (`lmap`; a target that is no label name fails closed too), an indirect call or jump, or a jump table.
+(def- xav-amir-tsv-local-xfer-p ((ins list) (lmap xai-str-int-map)) -> bool
+  (let* ((op (car ins))
+         (tgt (cond
+                ((or (fx= op 5) (fx= op 6)) (xav-i2 ins))
+                ((or (fx= op 7) (fx= op 8) (fx= op 9)) (xav-i1 ins))
+                (t nil))))
+    (cond
+      ((or (fx= op 59) (fx= op 60)) t)
+      ((not (or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9))) nil)
+      ((not (or (stringp tgt) (fixnump tgt))) t)
+      (t (has lmap (xav-lbl-key tgt))))))
+
+;; Index of the frame setup `mov rbp, rsp` that a temporary save at `si` relies on, or -1: the only `(1 5 4)` before
+;; `si`, directly after `push rbp`, with no label between the entry and it and no transfer before it that may continue
+;; inside the function (xav-amir-tsv-local-xfer-p). Every path then runs that setup before any later instruction, and
+;; xav-amir-tsv-ins-ok-p keeps rbp fixed until an epilogue that leaves at once, so every instruction after it reads the
+;; function's own frame; an exact reload counts only there (an unframed path would read the caller's frame instead).
+(def- xav-amir-tsv-frame-idx ((imap xai-inst-vec) (i i64) (si i64) (lmap xai-str-int-map) (fs i64)) -> i64
+  (if (fx>= i si)
+    fs
+    (let ((ins (at imap i)))
+      (cond
+        ((equal ins '(1 5 4))
+         (if (and (fx< fs 0) (fx>= i 2) (equal (at imap (fx- i 1)) '(18 5)))
+           (xav-amir-tsv-frame-idx imap (fx+ i 1) si lmap i)
+           -1))
+        ((fx>= fs 0) (xav-amir-tsv-frame-idx imap (fx+ i 1) si lmap fs))
+        ((or (fx= (car ins) 0) (xav-amir-tsv-local-xfer-p ins lmap)) -1)
+        (t (xav-amir-tsv-frame-idx imap (fx+ i 1) si lmap fs))))))
+
+;; The GC slot count a frame header value `v` (a push-i or `(142 5 -8 v)` immediate) makes a collection scan, folded into
+;; `hi`: `v` itself in 1..65535 (rt_gc_run scans `[rbp - 8*(v+1), rbp - 8)`), 6 for a no-heap-regs header (its save
+;; slots `[rbp - 8q]`, q 2..6, are what rt_restore_heap_regs reloads r12/r13 from), `hi` for any other value (no scan),
+;; and -1 for an operand that is no fixnum.
+(def- xav-amir-tsv-hdr-hi (v (hi i64)) -> i64
+  (cond
+    ((not (fixnump v)) -1)
+    ((fx= (fxshr v 8) 5921370) (if (fx> hi 6) hi 6))
+    ((and (fx> v 0) (fx< v 65536) (fx> v hi)) v)
+    (t hi)))
+
+;; True when the push-i at `i` may be a frame header push: no push lies between it and the nearest earlier label or
+;; `mov rbp, rsp`. A framed path has rsp <= rbp, so after any push this push-i writes at or below `[rbp-16]`: the
+;; per-function check takes only a push-i made with rsp = rbp as the header, refuses a register push there, and refuses
+;; any later push onto `[rbp-8, rbp)`.
+(def- xav-amir-tsv-hdr-pos-p ((imap xai-inst-vec) (i i64)) -> bool
+  (if (fx< i 1)
+    t
+    (let* ((ins (at imap (fx- i 1)))
+           (op (car ins)))
+      (cond
+        ((or (fx= op 0) (equal ins '(1 5 4))) t)
+        ((or (fx= op 18) (fx= op 20)) nil)
+        (t (xav-amir-tsv-hdr-pos-p imap (fx- i 1)))))))
+
+;; Largest GC slot count the frame header `[rbp-8]` of `imap[i..n)` may hold while a collection scans the frame, from
+;; `hi` (the declared meta-ngc) up: every push-i that may be a header push (xav-amir-tsv-hdr-pos-p) and every
+;; running-count store `(142 5 -8 c)` (xav-amir-tsv-hdr-hi). Any other store that may write the header bytes
+;; `[rbp-8, rbp)` (a register store, a misaligned or partial count store) gives -1, so the scanned window is unbounded.
+(def- xav-amir-tsv-gc-hi ((imap xai-inst-vec) (i i64) (n i64) (hi i64)) -> i64
+  (if (or (fx>= i n) (fx< hi 0))
+    hi
+    (let* ((ins (at imap i))
+           (op (car ins)))
+      (xav-amir-tsv-gc-hi imap (fx+ i 1) n
+        (cond
+          ((fx= op 20) (if (xav-amir-tsv-hdr-pos-p imap i) (xav-amir-tsv-hdr-hi (xav-i1 ins) hi) hi))
+          ((not (and (or (fx= op 3) (fx= op 142)) (equal (xav-i1 ins) 5))) hi)
+          ((not (fixnump (xav-i2 ins))) -1)
+          ((or (fx<= (xav-i2 ins) -16) (fx>= (xav-i2 ins) 0)) hi)
+          ((and (fx= op 142) (fx= (xav-i2 ins) -8)) (xav-amir-tsv-hdr-hi (xav-i3 ins) hi))
+          (t -1))))))
+
+;; True when direct `gs:` store `ins` (op 71 or 150) may write the multi-value count gs:[216] or marker gs:[224]: its
+;; 8 bytes overlap gs:[216..232) or its offset is no fixnum, but the marker clear `(150 224 0)`.
+(def- xav-amir-tsv-gs-mv-p ((ins list)) -> bool
+  (and (or (fx= (car ins) 71) (fx= (car ins) 150))
+       (not (equal ins '(150 224 0)))
+       (let ((o (xav-i1 ins))) (or (not (fixnump o)) (and (fx< o 232) (fx> (fx+ o 8) 216))))))
+
+;; True when `ins` loads the thread-context base gs:[0] (op 70 at offset 0, or at an offset that is no fixnum): the only
+;; source of the exact TC pointer through which unprivileged code may store into gs:[216..264) (xav-tc-writable-p).
+(def- xav-amir-tsv-tcb-p ((ins list)) -> bool
+  (and (fx= (car ins) 70) (let ((o (xav-i2 ins))) (or (not (fixnump o)) (fx= o 0)))))
+
+;; Multi-value exposure of `imap[i..n)` for xav-amir-tsv-dead-p, folded into `acc`: bits 0..15 the registers besides
+;; rax a `ret` may return, rdx/rcx/r8 (mask 262) when the function may write the multi-value count gs:[216] or marker
+;; gs:[224] (a direct `gs:` store there, xav-amir-tsv-gs-mv-p, or a load of the TC base, xav-amir-tsv-tcb-p, through
+;; which any store may reach `[tcb+216]`), since the per-function check of a published return (xav-amir-ret-prov-err)
+;; trusts those registers as the values its caller reads; bit 16 (65536) when the function loads the TC base.
+(def- xav-amir-tsv-ret-mask ((imap xai-inst-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (or (fx>= i n) (fx= acc 65798))
+    acc
+    (let ((ins (at imap i)))
+      (xav-amir-tsv-ret-mask imap (fx+ i 1) n
+        (cond ((xav-amir-tsv-tcb-p ins) 65798) ((xav-amir-tsv-gs-mv-p ins) (fxor acc 262)) (t acc))))))
+
+;; True when `ins` may store into the multi-value words gs:[216..232) of a function of multi-value exposure `rret`
+;; (xav-amir-tsv-ret-mask): a direct `gs:` store there, or, when the function loads the TC base (bit 16), any memory
+;; store whose base is not rsp or rbp (a TC pointer reaches `[tcb+216]` through a copy, an `add` or any register).
+(def- xav-amir-tsv-mv-store-p ((ins list) (rret i64)) -> bool
+  (or (xav-amir-tsv-gs-mv-p ins)
+      (and (not (fx= (fxand rret 65536) 0))
+           (bind (mk base _disp _w) (xav-amir-mem-info ins)
+             (and (or (fx= mk 3) (fx= mk 4) (fx= mk 5) (fx= mk 7)) (not (equal base 4)) (not (equal base 5)))))))
+
+;; Map of every local label key of `imap[i..n)` to its instruction index.
+(def- xav-amir-tsv-lbl-idx ((imap xai-inst-vec) (i i64) (n i64) (m xai-str-int-map)) -> xai-str-int-map
+  (if (fx>= i n)
+    m
+    (let ((ins (at imap i)))
+      (xav-amir-tsv-lbl-idx imap (fx+ i 1) n (if (fx= (car ins) 0) (put m (xav-lbl-key (xav-i1 ins)) i) m)))))
+
+;; True when GPR bit `rb` is dead on every path from `i`: each path fully rewrites it (never cmov, setcc or another
+;; partial write) or ends in `ud2`, a `ret` that returns no register of `rret` (xav-amir-tsv-ret-mask), or a runtime
+;; tail transfer whose xav-amir-rt-use-mask omits it, before any read. A store that may write the multi-value count or
+;; marker (xav-amir-tsv-mv-store-p) reads rdx/rcx/r8, a runtime call its argument mask and leaves `rb` as it was; a user
+;; call or transfer, an indirect one, a jump table, any transfer to rt_unwind_return (which hands the unwind target the
+;; multi-value registers too), an unknown label or running out of `fuel` fails closed. Labels already walked (`seen`)
+;; count as covered, which closes loops. Returns `(values dead seen fuel)`.
+(def- xav-amir-tsv-dead-p ((imap xai-inst-vec) (n i64) (lmap xai-str-int-map) (rb i64) (rret i64) (i i64)
+                           (seen xai-int-set) (fuel i64))
+  -> (values bool xai-int-set i64)
+  (if (or (fx>= i n) (fx<= fuel 0))
+    (values nil seen 0)
+    (let* ((ins (at imap i))
+           (op (car ins)))
+      (cond
+        ((fx= op 0)
+         (if (has seen i)
+           (values t seen fuel)
+           (xav-amir-tsv-dead-p imap n lmap rb rret (fx+ i 1) (put seen i t) (fx- fuel 1))))
+        ((fx= op 21) (values (fx= (fxand (fxand rret 65535) rb) 0) seen fuel))
+        ((fx= op 75) (values t seen fuel))
+        ((or (fx= op 5) (fx= op 7) (fx= op 9)) (xav-amir-tsv-dead-xfer imap n lmap rb rret i ins op seen fuel))
+        ((or (fx= op 6) (fx= op 8) (fx= op 59) (fx= op 60)) (values nil seen fuel))
+        (t
+         (bind (rm wm _xr _xw) (xav-amir-rw-masks ins)
+           (let ((rm1 (if (xav-amir-tsv-mv-store-p ins rret) (fxor rm 262) rm)))
+             (cond
+               ((not (fx= (fxand rm1 rb) 0)) (values nil seen fuel))
+               ((and (not (fx= (fxand wm rb) 0))
+                     (not (or (fx= op 76) (fx= op 140) (fx= op 78) (fx= op 139) (fx= op 53))))
+                (values t seen fuel))
+               (t (xav-amir-tsv-dead-p imap n lmap rb rret (fx+ i 1) seen (fx- fuel 1)))))))))))
+
+;; xav-amir-tsv-dead-p step for a direct call `(9 tgt)`, jump `(7 tgt)` or conditional jump `(5 cc tgt)` at `i`.
+(def- xav-amir-tsv-dead-xfer ((imap xai-inst-vec) (n i64) (lmap xai-str-int-map) (rb i64) (rret i64) (i i64) (ins list)
+                              (op i64) (seen xai-int-set) (fuel i64))
+  -> (values bool xai-int-set i64)
+  (let* ((tgt (if (fx= op 5) (xav-i2 ins) (xav-i1 ins)))
+         (li (if (and (not (fx= op 9)) (or (stringp tgt) (fixnump tgt))) (get-or lmap (xav-lbl-key tgt) -1) -1)))
+    (cond
+      ((and (fx>= li 0) (fx= op 7)) (xav-amir-tsv-dead-p imap n lmap rb rret li seen (fx- fuel 1)))
+      ((fx>= li 0)
+       (bind (ok s2 f2) (xav-amir-tsv-dead-p imap n lmap rb rret li seen (fx- fuel 1))
+         (if ok (xav-amir-tsv-dead-p imap n lmap rb rret (fx+ i 1) s2 f2) (values nil s2 f2))))
+      ((not (and (stringp tgt) (string-eq-at tgt 0 "rt_"))) (values nil seen fuel))
+      ((equal tgt "rt_unwind_return") (values nil seen fuel))
+      ((not (fx= (fxand (xav-amir-rt-use-mask tgt) rb) 0)) (values nil seen fuel))
+      ((fx= op 7) (values t seen fuel))
+      (t (xav-amir-tsv-dead-p imap n lmap rb rret (fx+ i 1) seen (fx- fuel 1))))))
+
+;; True when `imap[i..n)` has an exact reload `(2 r 5 off)` (or `seen` one already) and every one leaves `r` dead
+;; (xav-amir-tsv-dead-p, `ret` returning the registers of `rret`).
+(def- xav-amir-tsv-reloads-dead-p ((imap xai-inst-vec) (i i64) (n i64) (off i64) (r i64) (lmap xai-str-int-map) (rret i64)
+                                   (seen bool)) -> bool
+  (cond
+    ((fx>= i n) seen)
+    ((let ((ins (at imap i)))
+       (and (fx= (car ins) 2) (equal (xav-i1 ins) r) (equal (xav-i2 ins) 5) (equal (xav-i3 ins) off)))
+     (bind (ok _s _f) (xav-amir-tsv-dead-p imap n lmap (xav-bitm r) rret (fx+ i 1) (map) 16384)
+       (and ok (xav-amir-tsv-reloads-dead-p imap (fx+ i 1) n off r lmap rret t))))
+    (t (xav-amir-tsv-reloads-dead-p imap (fx+ i 1) n off r lmap rret seen))))
+
+;; True when the spill `(3 5 off r)` at `si` of caller-saved `r` only parks r for reloads that leave r dead: the slot is
+;; an aligned frame word below every GC slot a collection may scan (xav-amir-tsv-gc-hi from the declared `ngc`, so the
+;; parked word, which may be any caller's dead, frame or thread-context value, is never a root), nothing else can
+;; observe `[rbp + off]` (xav-amir-tsv-slot-ok-p), at least one exact reload exists after the frame setup
+;; (xav-amir-tsv-frame-idx, so it reads the function's own slot), and r is dead after every such reload, so the parked
+;; value reaches no use and the spill reads nothing that matters, in whichever block it sits. The x86-64 RA emits such a
+;; temporary save around a hoisted computation (the `lib/sat_gen.aln` `shuffle` loop preheader parks rcx in `[rbp-80]`
+;; below its 5 GC slots, just after the stack-guard block), and counting it as a read made a tail caller's dead,
+;; clobbered rcx an argument.
+(def- xav-amir-tsv-save-p ((imap xai-inst-vec) (si i64) (off i64) (r i64) (ngc i64)) -> bool
+  (let* ((n (vec-len imap))
+         (hi (xav-amir-tsv-gc-hi imap 0 n ngc)))
+    (and (fx>= hi 0) (fx= (fxand off 7) 0) (fx<= off (fx* -8 (fx+ hi 2)))
+         (let* ((lmap (xav-amir-tsv-lbl-idx imap 0 n (map)))
+                (fs (xav-amir-tsv-frame-idx imap 1 si lmap -1)))
+           (and (fx>= fs 0)
+                (xav-amir-tsv-slot-ok-p imap 0 n si off r lmap)
+                (xav-amir-tsv-reloads-dead-p imap (fx+ fs 1) n off r lmap (xav-amir-tsv-ret-mask imap 0 n 0) nil))))))
+
 ;; Summarize block `[idx, end)` for conservative live-on-entry GPR reads (mask 53199: every GPR but rsp/rbp/r12/r13):
 ;; `(values use-mask def-mask user-callees)` where each user callee is `(tgt . avail)`, `avail` the registers the
-;; block has not yet defined at the transfer. Only full writes define a register (cmov, setcc, partial and implicit
-;; writes never do); a frame spill feeding a trap-only leaf successor (`trap-succ`) is no use. A multi-value count store
-;; `(71 216 r)` or `(150 216 K)` uses the rdx/rcx/r8 registers its count returns (all three when the count is not an
-;; adjacent constant), since a caller reads them as values after the call.
+;; block has not yet defined at the transfer. Only full writes define a register (cmov, setcc, bsf/bsr, partial and
+;; implicit writes never do), and so do the two pairs that never read their destination: setcc + movzx and bsf/bsr +
+;; cmove (xav-amir-bsx-cmove-p); a frame spill feeding a trap-only leaf successor (`trap-succ`), a pure ISR prologue
+;; callee-save restored only in epilogue tails, or a spill whose reloads all leave the register dead
+;; (xav-amir-tsv-save-p) is no use. A multi-value count store `(71 216 r)` or `(150 216 K)` uses the
+;; rdx/rcx/r8 registers its count returns (all three when the count is not an adjacent constant), since a caller reads
+;; them as values after the call.
 (def- xav-amir-blk-arg-sum ((imap xai-inst-vec) (idx i64) (end i64) (l2b xai-str-int-map) (is-jtbl bool)
-                            (trap-succ bool) (used i64) (defd i64) (callees list))
+                            (trap-succ bool) (entry-p bool) (ngc i64) (used i64) (defd i64) (callees list))
   (if (fx>= idx end)
     (values used defd callees)
     (let* ((ins (at imap idx))
@@ -282,60 +659,79 @@
       (case op
         ((5 6 7 8)
          (if (has l2b (xav-lbl-key (if (or (fx= op 5) (fx= op 6)) (xav-i2 ins) (xav-i1 ins))))
-           (xav-amir-blk-arg-sum imap (fx+ idx 1) end l2b is-jtbl trap-succ used defd callees)
-           (xav-amir-blk-arg-xfer imap ins idx end l2b is-jtbl trap-succ used defd callees avail)))
-        ((9 59 60) (xav-amir-blk-arg-xfer imap ins idx end l2b is-jtbl trap-succ used defd callees avail))
-        (21 (xav-amir-blk-arg-sum imap (fx+ idx 1) end l2b is-jtbl trap-succ (fxor used (fxand 1 avail)) defd callees))
+           (xav-amir-blk-arg-sum imap (fx+ idx 1) end l2b is-jtbl trap-succ entry-p ngc used defd callees)
+           (xav-amir-blk-arg-xfer imap ins idx end l2b is-jtbl trap-succ entry-p ngc used defd callees avail)))
+        ((9 59 60) (xav-amir-blk-arg-xfer imap ins idx end l2b is-jtbl trap-succ entry-p ngc used defd callees avail))
+        (21 (xav-amir-blk-arg-sum imap (fx+ idx 1) end l2b is-jtbl trap-succ entry-p ngc (fxor used (fxand 1 avail)) defd
+              callees))
         (18
          (if (and (fx= (fx+ idx 20) end) (xav-amir-catch-arena-unwind-p imap idx end))
            (values (fxor used (fxand 512 avail)) defd callees)
-           (xav-amir-blk-arg-plain imap ins op idx end l2b is-jtbl trap-succ used defd callees avail)))
+           (xav-amir-blk-arg-plain imap ins op idx end l2b is-jtbl trap-succ entry-p ngc used defd callees avail)))
         (4
          (if (and (fx= (fx+ idx 11) end) (xav-amir-catch-ret-tail-p imap idx end))
            (let* ((k (xav-i2 ins))
                   (rm (cond ((fx>= k 4) 902) ((fx= k 3) 646) (t 644))))
              (values (fxor used (fxand rm avail)) defd callees))
-           (xav-amir-blk-arg-plain imap ins op idx end l2b is-jtbl trap-succ used defd callees avail)))
+           (xav-amir-blk-arg-plain imap ins op idx end l2b is-jtbl trap-succ entry-p ngc used defd callees avail)))
         (71
          (if (equal (xav-i1 ins) 216)
            (let* ((r (xav-i2 ins))
                   (prv (if (fx> idx 0) (at imap (fx- idx 1)) nil))
                   (k (if (and (pairp prv) (fx= (car prv) 4) (equal (xav-i1 prv) r) (fixnump (xav-i2 prv))) (xav-i2 prv) 4))
                   (rm (fxor (xav-bitm r) (xav-amir-mv-need-mask k))))
-             (xav-amir-blk-arg-sum imap (fx+ idx 1) end l2b is-jtbl trap-succ (fxor used (fxand rm avail)) defd callees))
-           (xav-amir-blk-arg-plain imap ins op idx end l2b is-jtbl trap-succ used defd callees avail)))
+             (xav-amir-blk-arg-sum imap (fx+ idx 1) end l2b is-jtbl trap-succ entry-p ngc (fxor used (fxand rm avail)) defd
+               callees))
+           (xav-amir-blk-arg-plain imap ins op idx end l2b is-jtbl trap-succ entry-p ngc used defd callees avail)))
         (150
          (if (equal (xav-i1 ins) 216)
            (let* ((iv (xav-i2 ins))
                   (rm (xav-amir-mv-need-mask (if (fixnump iv) iv 4))))
-             (xav-amir-blk-arg-sum imap (fx+ idx 1) end l2b is-jtbl trap-succ (fxor used (fxand rm avail)) defd callees))
-           (xav-amir-blk-arg-plain imap ins op idx end l2b is-jtbl trap-succ used defd callees avail)))
+             (xav-amir-blk-arg-sum imap (fx+ idx 1) end l2b is-jtbl trap-succ entry-p ngc (fxor used (fxand rm avail)) defd
+               callees))
+           (xav-amir-blk-arg-plain imap ins op idx end l2b is-jtbl trap-succ entry-p ngc used defd callees avail)))
         (140
          (if (and (fx< (fx+ idx 1) end) (xav-amir-setcc-zext-p (at imap (fx+ idx 1)) ins))
-           (xav-amir-blk-arg-sum imap (fx+ idx 2) end l2b is-jtbl trap-succ used
+           (xav-amir-blk-arg-sum imap (fx+ idx 2) end l2b is-jtbl trap-succ entry-p ngc used
              (fxor defd (fxand (xav-bitm (xav-i2 ins)) 53199)) callees)
-           (xav-amir-blk-arg-plain imap ins op idx end l2b is-jtbl trap-succ used defd callees avail)))
+           (xav-amir-blk-arg-plain imap ins op idx end l2b is-jtbl trap-succ entry-p ngc used defd callees avail)))
+        ;; `bsf`/`bsr d, s` + `cmove d, t` (xav-amir-bsx-cmove-p) reads `s` and `t` and fully defines `d`, so a clz/ctz
+        ;; destination is no live-on-entry read (of the closure environment r10 or an argument register, say).
+        ((78 139)
+         (if (and (fx< (fx+ idx 1) end) (xav-amir-bsx-cmove-p (at imap (fx+ idx 1)) ins))
+           (let ((rm (fxor (xav-bitm (xav-i2 ins)) (xav-bitm (nth 3 (at imap (fx+ idx 1)))))))
+             (xav-amir-blk-arg-sum imap (fx+ idx 2) end l2b is-jtbl trap-succ entry-p ngc (fxor used (fxand rm avail))
+               (fxor defd (fxand (xav-bitm (xav-i1 ins)) 53199)) callees))
+           (xav-amir-blk-arg-plain imap ins op idx end l2b is-jtbl trap-succ entry-p ngc used defd callees avail)))
         (3
-         (if (and trap-succ (equal (xav-i1 ins) 5))
-           (xav-amir-blk-arg-sum imap (fx+ idx 1) end l2b is-jtbl trap-succ used defd callees)
-           (xav-amir-blk-arg-plain imap ins op idx end l2b is-jtbl trap-succ used defd callees avail)))
-        (else (xav-amir-blk-arg-plain imap ins op idx end l2b is-jtbl trap-succ used defd callees avail))))))
+         (if (and (equal (xav-i1 ins) 5)
+                  (or trap-succ
+                      (and (fixnump (xav-i2 ins)) (fixnump (xav-i3 ins))
+                           (not (fx= (fxand (xav-bitm (xav-i3 ins)) 4038) 0))
+                           (or (and entry-p (xav-amir-isr-pro-ok-p imap 0 idx (xav-i2 ins))
+                                    (xav-amir-isr-slot-ok-p imap (fx+ idx 1) (vec-len imap) idx (xav-i2 ins) (xav-i3 ins) nil))
+                               (and (not (fx= (fxand (xav-bitm (xav-i3 ins)) avail) 0))
+                                    (xav-amir-tsv-save-p imap idx (xav-i2 ins) (xav-i3 ins) ngc))))))
+           (xav-amir-blk-arg-sum imap (fx+ idx 1) end l2b is-jtbl trap-succ entry-p ngc used defd callees)
+           (xav-amir-blk-arg-plain imap ins op idx end l2b is-jtbl trap-succ entry-p ngc used defd callees avail)))
+        (else (xav-amir-blk-arg-plain imap ins op idx end l2b is-jtbl trap-succ entry-p ngc used defd callees avail))))))
 
 ;; xav-amir-blk-arg-sum step for a non-local transfer (xav-amir-xfer-arg-use): its argument uses, return-register
 ;; definitions and user callee edge.
 (def- xav-amir-blk-arg-xfer ((imap xai-inst-vec) (ins list) (idx i64) (end i64) (l2b xai-str-int-map) (is-jtbl bool)
-                             (trap-succ bool) (used i64) (defd i64) (callees list) (avail i64))
+                             (trap-succ bool) (entry-p bool) (ngc i64) (used i64) (defd i64) (callees list) (avail i64))
   (bind (rm dm callee) (xav-amir-xfer-arg-use imap ins idx is-jtbl)
-    (xav-amir-blk-arg-sum imap (fx+ idx 1) end l2b is-jtbl trap-succ (fxor used (fxand rm avail))
+    (xav-amir-blk-arg-sum imap (fx+ idx 1) end l2b is-jtbl trap-succ entry-p ngc (fxor used (fxand rm avail))
       (fxor defd (fxand dm 53199)) (if (null callee) callees (cons (cons callee avail) callees)))))
 
 ;; xav-amir-blk-arg-sum step for any other instruction: its GPR reads are uses, and only a full write (never cmov,
 ;; setcc, bsf/bsr or syscall) defines its destination.
 (def- xav-amir-blk-arg-plain ((imap xai-inst-vec) (ins list) (op i64) (idx i64) (end i64) (l2b xai-str-int-map)
-                              (is-jtbl bool) (trap-succ bool) (used i64) (defd i64) (callees list) (avail i64))
+                              (is-jtbl bool) (trap-succ bool) (entry-p bool) (ngc i64) (used i64) (defd i64) (callees list)
+                              (avail i64))
   (bind (rm wm _xr _xw) (xav-amir-rw-masks ins)
     (let ((full-w (not (or (fx= op 76) (fx= op 140) (fx= op 78) (fx= op 139) (fx= op 53)))))
-      (xav-amir-blk-arg-sum imap (fx+ idx 1) end l2b is-jtbl trap-succ (fxor used (fxand rm avail))
+      (xav-amir-blk-arg-sum imap (fx+ idx 1) end l2b is-jtbl trap-succ entry-p ngc (fxor used (fxand rm avail))
         (if full-w (fxor defd (fxand wm 53199)) defd) callees))))
 
 ;; Summarize every block `b` in `[b, nb)` of one MIR function into `(vec use-mask def-mask succs callees)`; a block
@@ -344,19 +740,20 @@
 ;; (one backward pass then reaches the liveness fixed point) and `cl` every user callee target, `fn-name` included,
 ;; which also stands for a jump back to the function's own entry block 0 (re-entering its entry environment).
 (def- xav-amir-fn-arg-blks ((b i64) (nb i64) (bmap xai-blk-vec) (imap xai-inst-vec) (llist list) (l2b xai-str-int-map)
-                            (fn-name str) (has-jtbl bool) (jtbl-map xai-jtbl-map) (acc (map i64 any)) (acyc bool) (cl list))
+                            (fn-name str) (ngc i64) (has-jtbl bool) (jtbl-map xai-jtbl-map) (acc (map i64 any)) (acyc bool)
+                            (cl list))
   (if (fx>= b nb)
     (values t acc acyc cl)
     (bind (succs is-jtbl err _dt) (xav-amir-block-succs b nb bmap imap llist l2b fn-name has-jtbl jtbl-map)
       (if (not (null err))
-        (xav-amir-fn-arg-blks (fx+ b 1) nb bmap imap llist l2b fn-name has-jtbl jtbl-map (put acc b (vec 53199 0 nil nil))
-          acyc cl)
+        (xav-amir-fn-arg-blks (fx+ b 1) nb bmap imap llist l2b fn-name ngc has-jtbl jtbl-map
+          (put acc b (vec 53199 0 nil nil)) acyc cl)
         (let* ((br (at bmap b))
                (trap-succ (and (pairp succs) (null (cdr succs))
                                (let ((sbr (at bmap (car succs))))
                                  (xav-amir-trap-leaf-blk-p imap (car sbr) (cdr sbr) nil)))))
-          (bind (u d cs) (xav-amir-blk-arg-sum imap (car br) (cdr br) l2b is-jtbl trap-succ 0 0 nil)
-            (xav-amir-fn-arg-blks (fx+ b 1) nb bmap imap llist l2b fn-name has-jtbl jtbl-map
+          (bind (u d cs) (xav-amir-blk-arg-sum imap (car br) (cdr br) l2b is-jtbl trap-succ (fx= b 0) ngc 0 0 nil)
+            (xav-amir-fn-arg-blks (fx+ b 1) nb bmap imap llist l2b fn-name ngc has-jtbl jtbl-map
               (put acc b (vec u d succs cs)) (and acyc (xav-amir-succs-after-p succs b))
               (let ((cl1 (if (null cs) cl (xav-amir-cs-tgts cs cl))))
                 (if (xav-amir-has-blk-p succs 0) (cons fn-name cl1) cl1)))))))))
@@ -461,7 +858,7 @@
          (jmap (if has-jtbl
                  (bind (jok _je jm _cl) (xav-amir-build-jtbl-map (nth 5 fe) l2b fn-name (map) (map)) (if jok jm (map)))
                  (map))))
-    (bind (ok-s bsum acyc cl) (xav-amir-fn-arg-blks 0 nb bmap imap llist l2b fn-name has-jtbl jmap (map) t nil)
+    (bind (ok-s bsum acyc cl) (xav-amir-fn-arg-blks 0 nb bmap imap llist l2b fn-name (nth 1 fe) has-jtbl jmap (map) t nil)
       (bind (mk tcs) (xav-amir-fn-mv-scan imap 0 n l2b 5 nil)
         (let* ((m0 (if ok-s (xav-amir-fn-live-in nb bsum masks acyc) 53199))
                (init-k (cond ((fx<= mk 1) 1) ((fx> mk 4) (if (null tcs) 1 4)) (t mk)))
@@ -482,7 +879,8 @@
                                (mvmap xai-str-int-map) (edges list) (icache map) (xrefs list))
   (if (null fents)
     (values nil masks cfgs mvmap edges icache xrefs)
-    (let ((berr (xav-amir-fn-bounds-err (car fents) (if (pairp llmaps) (car llmaps) nil) (nth 0 bx) (nth 1 bx) (nth 2 bx))))
+    (let ((berr (xav-amir-fn-bounds-err (car fents) (if (pairp llmaps) (car llmaps) nil) (nth 0 bx) (nth 1 bx) (nth 2 bx)
+                  (if (fx>= (xav-list-len bx) 4) (nth 3 bx) nil))))
       (if (not (null berr))
         (values berr masks cfgs mvmap edges icache xrefs)
         (bind (m1 c1 v1 e1 i1 x1) (xav-amir-interproc-fn (car fents) masks cfgs mvmap edges icache xrefs)
@@ -1559,14 +1957,125 @@
 (def- xav-a64-names-9-10-p (xs) -> bool
   (cond ((not (pairp xs)) nil) ((or (eq (car xs) 9) (eq (car xs) 10)) t) (t (xav-a64-names-9-10-p (cdr xs)))))
 
+;; True when `imap[i..n)` is a pure AArch64 epilogue restore tail ending in `mov sp, x29; ldp x29, x30, [sp], #16; ret`.
+(def- xav-a64-x9-epi-tail-p ((imap vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let* ((ins (at imap i))
+           (op (car ins)))
+      (cond
+        ((and (eq op 'mov-rr) (equal (xav-i1 ins) 31) (equal (xav-i2 ins) 29)
+              (fx< (fx+ i 2) n)
+              (equal (at imap (fx+ i 1)) '(ldp-post 29 30 31 2))
+              (equal (at imap (fx+ i 2)) '(ret)))
+         t)
+        ((and (or (eq op 'ldp-off) (eq op 'ldp-d-off) (eq op 'ldur-x) (eq op 'ldr-x) (eq op 'ldur-d) (eq op 'ldr-d))
+              (equal (if (or (eq op 'ldp-off) (eq op 'ldp-d-off)) (xav-i3 ins) (xav-i2 ins)) 29))
+         (xav-a64-x9-epi-tail-p imap (fx+ i 1) n))
+        (t nil)))))
+
+;; True when `ins` is a load from x29-relative `slot` exclusively into `x9` (and not aliasing `x9` with another reg).
+(def- xav-a64-x9-slot-reload-p ((ins list) (slot i64)) -> bool
+  (let ((op (car ins)))
+    (cond
+      ((and (or (eq op 'ldur-x) (eq op 'ldr-x)) (equal (xav-i1 ins) 9) (equal (xav-i2 ins) 29) (equal (xav-i3 ins) slot))
+       t)
+      ((and (eq op 'ldp-off) (equal (xav-i3 ins) 29) (fixnump (xav-i4 ins)) (not (equal (xav-i1 ins) (xav-i2 ins))))
+       (or (and (equal (xav-i1 ins) 9) (fx= (fx* 8 (xav-i4 ins)) slot))
+           (and (equal (xav-i2 ins) 9) (fx= (fx+ (fx* 8 (xav-i4 ins)) 8) slot))))
+      (t nil))))
+
+;; Base GPR index for any instruction matched by `xav-a64-any-mem-p`, or -1 for non-memory ops.
+(def- xav-a64-any-mem-base ((ins list)) -> i64
+  (let ((op (car ins)))
+    (case op
+      ((ldp-post ldp-off ldp-d-off ldp-q-off stp-pre stp-off stp-d-off stp-q-off
+        stlxr-x stlxr-w stlxr-h stlxr-b casal-x casal-w casal-h casal-b
+        ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b
+        ldsetal-x ldsetal-w ldclral-x ldclral-w)
+       (xav-i3 ins))
+      ((ldr-x ldr-w ldrsw-x ldr-h ldrsh-x ldr-b ldrsb-x ldr-d ldr-s ldr-q
+        ldur-x ldur-w ldursw-x ldur-h ldursh-x ldur-b ldursb-x ldur-d ldur-s ldur-q
+        ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx ldr-rd ldr-rs ldr-rq
+        str-x str-w str-h str-b str-d str-s str-q
+        stur-x stur-w stur-h stur-b stur-d stur-s stur-q
+        str-rx str-rw str-rh str-rb str-rd str-rs str-rq
+        ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b
+        stlr-x stlr-w stlr-h stlr-b)
+       (xav-i2 ins))
+      (else -1))))
+
+;; True when `imap[i..n)` never escapes `x29` or aliases `[x29 + slot]` via `sp`, only accesses `[x29 + slot]`
+;; via epilogue reloads into `x9`, balances any scratch `(stp-pre r1 r2 31 -2)`/`(ldp-post r1 r2 31 2)` pairs below
+;; `sp` (`depth` tracks push depth and must return to 0), and sees at least one such epilogue reload (`seen-reload`).
+;; Sound ONLY for `x9` (closure-environment liveness); do not generalize to return/result registers (`x0`..`x7`).
+(def- xav-a64-x9-slot-ok-p ((imap vec) (i i64) (n i64) (save-idx i64) (slot i64) (seen-reload bool) (depth i64)) -> bool
+  (cond
+    ((fx>= i n) (and seen-reload (fx= depth 0)))
+    ((fx= i save-idx) (xav-a64-x9-slot-ok-p imap (fx+ i 1) n save-idx slot seen-reload depth))
+    (t
+     (let* ((ins (at imap i))
+            (op (car ins))
+            (rng (xav-a64-x29-slot-range ins)))
+       (cond
+         ((not (null rng))
+          (if (and (fx< (car rng) (fx+ slot 8)) (fx> (cdr rng) slot))
+            (and (xav-a64-x9-slot-reload-p ins slot)
+                 (xav-a64-x9-epi-tail-p imap (fx+ i 1) n)
+                 (xav-a64-x9-slot-ok-p imap (fx+ i 1) n save-idx slot t depth))
+            (xav-a64-x9-slot-ok-p imap (fx+ i 1) n save-idx slot seen-reload depth)))
+         ((eq op 'lbl)
+          (xav-a64-x9-slot-ok-p imap (fx+ i 1) n save-idx slot seen-reload depth))
+         ;; Allow only exact frame setup before save-idx and exact frame teardown before ret.
+         ((and (fx< i save-idx)
+               (or (equal ins '(stp-pre 29 30 31 -2))
+                   (equal ins '(mov-rr 29 31))
+                   (and (or (eq op 'sub-i) (eq op 'sub-i12) (eq op 'sub-ext))
+                        (equal (xav-i1 ins) 31) (equal (xav-i2 ins) 31))))
+          (xav-a64-x9-slot-ok-p imap (fx+ i 1) n save-idx slot seen-reload depth))
+         ((and (fx> i save-idx) (equal ins '(mov-rr 31 29))
+               (fx< (fx+ i 2) n) (equal (at imap (fx+ i 1)) '(ldp-post 29 30 31 2))
+               (equal (at imap (fx+ i 2)) '(ret)))
+          (xav-a64-x9-slot-ok-p imap (fx+ i 1) n save-idx slot seen-reload depth))
+         ((and (fx> i save-idx) (equal ins '(ldp-post 29 30 31 2))
+               (fx> i 0) (equal (at imap (fx- i 1)) '(mov-rr 31 29))
+               (fx< (fx+ i 1) n) (equal (at imap (fx+ i 1)) '(ret)))
+          (xav-a64-x9-slot-ok-p imap (fx+ i 1) n save-idx slot seen-reload depth))
+         ;; Allow balanced scratch spills below sp (e.g. atomic CAS x13/x14 pair): never reads above initial sp.
+         ((and (fx> i save-idx) (eq op 'stp-pre) (equal (xav-i3 ins) 31) (equal (xav-i4 ins) -2)
+               (not (equal (xav-i1 ins) 29)) (not (equal (xav-i2 ins) 29))
+               (not (equal (xav-i1 ins) 31)) (not (equal (xav-i2 ins) 31)))
+          (xav-a64-x9-slot-ok-p imap (fx+ i 1) n save-idx slot seen-reload (fx+ depth 1)))
+         ((and (fx> i save-idx) (fx> depth 0) (eq op 'ldp-post) (equal (xav-i3 ins) 31) (equal (xav-i4 ins) 2)
+               (not (equal (xav-i1 ins) 29)) (not (equal (xav-i2 ins) 29))
+               (not (equal (xav-i1 ins) 31)) (not (equal (xav-i2 ins) 31)))
+          (xav-a64-x9-slot-ok-p imap (fx+ i 1) n save-idx slot seen-reload (fx- depth 1)))
+         ;; Reject any other stp-pre/ldp-post, any memory op whose base is x29 or sp, or any x29/sp read/write.
+         ((or (eq op 'stp-pre) (eq op 'ldp-post)) nil)
+         ((xav-a64-any-mem-p ins)
+          (let ((b (xav-a64-any-mem-base ins)))
+            (if (or (fx= b 29) (fx= b 31) (xav-a64-op-has-reg-p (cdr ins) 29))
+              nil
+              (xav-a64-x9-slot-ok-p imap (fx+ i 1) n save-idx slot seen-reload depth))))
+         ((or (xav-a64-op-has-reg-p (cdr ins) 29)
+              (not (fx= (fxand (xav-a64-gpr-val-read-mask ins) (fxor (xav-bit 29) (xav-bit 31))) 0))
+              (not (fx= (fxand (xav-a64-gpr-write-mask ins) (xav-bit 29)) 0))
+              (and (eq op 'mov-rr) (equal (xav-i1 ins) 31)))
+          nil)
+         (t (xav-a64-x9-slot-ok-p imap (fx+ i 1) n save-idx slot seen-reload depth)))))))
+
+;; True when operand list `xs` contains register number `reg`.
+(def- xav-a64-op-has-reg-p (xs (reg i64)) -> bool
+  (cond ((not (pairp xs)) nil) ((equal (car xs) reg) t) (t (xav-a64-op-has-reg-p (cdr xs) reg))))
+
 ;; x9 effect of the instructions `imap[i..e)` of a block: 1 when one may read the x9 the block was entered with
 ;; (xav-a64-x9-read-p, or a rt_tail_guard transfer while x10 holds a same-block `adr-lbl` of an x9 reader, `x10e`),
-;; 2 when x9 is overwritten first, 0 when neither; a frame spill of x9 cleanly restored in the same block is treated
-;; as a pass-through (jumping past the matching reload so any subsequent read of x9 is still detected).
-(def- xav-a64-x9-blk-eff ((imap vec) (i i64) (e i64) (env xai-str-set) (x10e bool)) -> i64
+;; 2 when x9 is overwritten first, 0 when neither; a frame spill of x9 cleanly restored in the same block (or an ISR
+;; prologue callee-save in block 0 restored only in epilogue tails) is treated as a pass-through.
+(def- xav-a64-x9-blk-eff ((imap vec) (i i64) (e i64) (env xai-str-set) (x10e bool) (entry-p bool)) -> i64
   (cond
     ((fx>= i e) 0)
-    ((not (xav-a64-x9-cand-p (at imap i))) (xav-a64-x9-blk-eff imap (fx+ i 1) e env x10e))
+    ((not (xav-a64-x9-cand-p (at imap i))) (xav-a64-x9-blk-eff imap (fx+ i 1) e env x10e entry-p))
     (t
     (let* ((ins (at imap i))
            (op (car ins))
@@ -1574,7 +2083,9 @@
            (sl (xav-a64-x9-spill-slot ins))
            (ri (if (fx>= sl -4096) (xav-a64-x9-restore-idx imap (fx+ i 1) e sl env) -1)))
       (cond
-        ((fx>= ri 0) (xav-a64-x9-blk-eff imap (fx+ ri 1) e env x10e))
+        ((fx>= ri 0) (xav-a64-x9-blk-eff imap (fx+ ri 1) e env x10e entry-p))
+        ((and entry-p (fx>= sl -4096) (fx<= sl -8) (xav-a64-x9-slot-ok-p imap 0 (vec-len imap) i sl nil 0))
+         (xav-a64-x9-blk-eff imap (fx+ i 1) e env x10e nil))
         ((or (xav-a64-x9-read-p ins env)
              (and x10e (or (eq op 'b) (eq op 'bl)) (equal (xav-i1 ins) "rt_tail_guard")))
          1)
@@ -1583,12 +2094,13 @@
              (cond
                ((and (eq op 'adr-lbl) (equal (xav-i1 ins) 10)) (xav-a64-env-fn-p (xav-i2 ins) env))
                ((not (fx= (fxand wm 1024) 0)) nil)
-               (t x10e)))))))))
+               (t x10e))
+             entry-p)))))))
 
 ;; CFG successors of block `b` (of `nb`, `bmap` holding `(s . e)` ranges) for the x9 liveness pre-pass: its local branch
-;; targets and fallthrough, the jump-table arms `jt` after a `br` (a `br` outside a verified dispatch leaves the
-;; function), and the address-taken blocks `addr` (catch handlers, entered by the unwinder from any throw point).
-(def- xav-a64-x9-succs ((imap vec) (bmap vec) (b i64) (nb i64) (l2b xai-str-int-map) (addr list) (jt list)) -> list
+;; targets and fallthrough, the jump-table arms after a `br` (xav-a64-br-arms; a `br` outside a verified dispatch
+;; leaves the function), and the address-taken blocks `addr` (catch handlers, entered by the unwinder from any throw point).
+(def- xav-a64-x9-succs ((imap vec) (bmap vec) (b i64) (nb i64) (l2b xai-str-int-map) (addr list) (jt vec)) -> list
   (let* ((ins (at imap (fx- (cdr (at bmap b)) 1)))
          (op (car ins))
          (tl (case op ((b) (xav-i1 ins)) ((bcond cbz cbnz) (xav-i2 ins)) ((tbz tbnz) (xav-i3 ins)) (else nil)))
@@ -1598,19 +2110,32 @@
       (case op
         (b tb)
         ((bcond cbz cbnz tbz tbnz) (append tb fall))
-        (br jt)
+        (br (xav-a64-br-arms imap (car (at bmap b)) (fx- (cdr (at bmap b)) 1) jt))
         ((ret brk) nil)
         (else fall)))))
 
-;; Blocks of the jump-table arm labels of the function's table metadata `jtbls` (`(xjtbl_* lbl ...)` lists).
-(def- xav-a64-jt-blks (jtbls (l2b xai-str-int-map) (acc list)) -> list
+;; Successor blocks of the `br` at `imap[i0]` (its block starts at `s`) under the arms `jt` (xav-a64-jt-blks): a
+;; dispatch through table T (xav-a64-match-jtbl-br; xav-a64-verify-fn proves its index inside T's span) reaches only
+;; T's own arms, and any other `br` keeps every arm of every table.
+(def- xav-a64-br-arms ((imap vec) (s i64) (i0 i64) (jt vec)) -> list
+  (let ((r (xav-i1 (at imap i0))))
+    (if (not (fixnump r))
+      (at jt 0)
+      (bind (is-jt tlbl _ir) (xav-a64-match-jtbl-br imap s i0 r)
+        (if (and is-jt (has (at jt 1) tlbl)) (get (at jt 1) tlbl) (at jt 0))))))
+
+;; Arm blocks of the function's jump-table metadata `jtbls` (`(xjtbl_* lbl ...)` lists) as `#(all by)`: `all` those of
+;; every table and `by` each table label's own (the union over repeated metadata entries of one label).
+(def- xav-a64-jt-blks (jtbls (l2b xai-str-int-map) (all list) by) -> vec
   (if (not (pairp jtbls))
-    acc
-    (xav-a64-jt-blks (cdr jtbls) l2b
-      (if (pairp (car jtbls))
-        (xav-list-fold (lambda ((a list) l) -> list (if (has l2b (xav-lbl-key l)) (cons (get l2b (xav-lbl-key l)) a) a))
-          acc (cdr (car jtbls)))
-        acc))))
+    (vec all by)
+    (let* ((tb (car jtbls))
+           (bs (if (pairp tb)
+                 (xav-list-fold (lambda ((a list) l) -> list (if (has l2b (xav-lbl-key l)) (cons (get l2b (xav-lbl-key l)) a) a))
+                   nil (cdr tb))
+                 nil)))
+      (xav-a64-jt-blks (cdr jtbls) l2b (append bs all)
+        (if (and (pairp tb) (stringp (car tb))) (put by (car tb) (append bs (get-or by (car tb) nil))) by)))))
 
 ;; One backward pass of the x9 liveness of a function: the blocks from `b` down to 0 joining `live` (a set), returning
 ;; `(values live changed)`.
@@ -1618,7 +2143,7 @@
   (if (fx< b 0)
     (values live changed)
     (let* ((imap (nth 0 cfg)) (bmap (nth 1 cfg)) (nb (nth 2 cfg)) (l2b (nth 3 cfg)) (addr (nth 4 cfg)) (jt (nth 5 cfg))
-           (eff (if (has live b) 3 (xav-a64-x9-blk-eff imap (car (at bmap b)) (cdr (at bmap b)) env nil)))
+           (eff (if (has live b) 3 (xav-a64-x9-blk-eff imap (car (at bmap b)) (cdr (at bmap b)) env nil (fx= b 0))))
            (on (or (fx= eff 1)
                    (and (fx= eff 0)
                         (xav-list-fold (lambda ((acc bool) (sb i64)) -> bool (or acc (has live sb))) nil
@@ -1641,19 +2166,19 @@
 ;; fails the operand pre-check (xav-a64-verify-fn rejects it then); `tgts` the labels its transfers and `adr-lbl`s name
 ;; and `scl` the static closure records its `adr-lbl`s name (xav-a64-addr-tgts), and the whole CFG is reused by
 ;; xav-a64-verify-fn instead of indexing the function twice.
-(def- xav-a64-x9-cfg (fe) -> list
+(def- xav-a64-x9-cfg (fe (strict-p bool)) -> list
   (if (not (and (pairp fe) (fx>= (xav-list-len fe) 5) (stringp (nth 0 fe)) (pairp (nth 4 fe))))
     nil
     (let* ((insts (nth 4 fe))
            (imap (apply vec insts))
            (n (vec-len imap)))
-      (if (not (equal (xav-a64-precheck-loop imap 0 n nil (nth 0 fe)) ""))
+      (if (not (equal (xav-a64-precheck-loop imap 0 n nil (nth 0 fe) strict-p) ""))
         nil
         (let* ((ix (xav-a64-index-loop insts 0 0 0 nil nil (map) (map)))
                (bmap (apply vec (nth 0 ix)))
                (l2b (nth 1 ix)))
           (bind (addr tgts scl) (xav-a64-addr-tgts imap 0 n l2b (nth 0 fe) nil nil nil)
-            (list imap bmap (vec-len bmap) l2b addr (xav-a64-jt-blks (if (fx>= (xav-list-len fe) 6) (nth 5 fe) nil) l2b nil)
+            (list imap bmap (vec-len bmap) l2b addr (xav-a64-jt-blks (if (fx>= (xav-list-len fe) 6) (nth 5 fe) nil) l2b nil (map))
                   tgts (nth 2 ix) (reverse scl))))))))
 
 ;; One walk over `imap[i..n)` (function `fn`): (values addr tgts scl), `addr` the blocks of the local labels that
@@ -1704,21 +2229,21 @@
 ;; walked while it is still cache-hot: (values cfgs env added), `cfgs` the `(name . cfg)` pairs (xav-a64-x9-cfg) of the
 ;; dump functions `fents`, `env` the function entries with every function found to read x9 on entry marked
 ;; (xav-a64-env-fn-p, as in xav-a64-env-round), and `added` the functions this round marked.
-(def xav-a64-env-cfgs (fents (env xai-str-set)) -> (values list xai-str-set xai-str-set)
-  (xav-a64-env-cfgs-loop (if (pairp fents) fents nil) nil env (map)))
+(def xav-a64-env-cfgs (fents (env xai-str-set) (strict-p bool)) -> (values list xai-str-set xai-str-set)
+  (xav-a64-env-cfgs-loop (if (pairp fents) fents nil) nil env (map) strict-p))
 
 ;; Loop of xav-a64-env-cfgs over the remaining entries `fents`.
-(def- xav-a64-env-cfgs-loop ((fents list) (cfgs list) (env xai-str-set) (added xai-str-set))
+(def- xav-a64-env-cfgs-loop ((fents list) (cfgs list) (env xai-str-set) (added xai-str-set) (strict-p bool))
   -> (values list xai-str-set xai-str-set)
   (if (not (pairp fents))
     (values cfgs env added)
     (let* ((fe (car fents))
            (nm (if (pairp fe) (car fe) nil))
-           (cfg (xav-a64-x9-cfg fe)))
+           (cfg (xav-a64-x9-cfg fe strict-p)))
       (if (and (pairp cfg) (stringp nm) (not (xav-a64-env-fn-p nm env))
                (xav-a64-x9-live-in-p cfg env (map) (fx+ (nth 2 cfg) 2)))
-        (xav-a64-env-cfgs-loop (cdr fents) (cons (cons nm cfg) cfgs) (put env (cat "\n" nm) t) (put added nm t))
-        (xav-a64-env-cfgs-loop (cdr fents) (cons (cons nm cfg) cfgs) env added)))))
+        (xav-a64-env-cfgs-loop (cdr fents) (cons (cons nm cfg) cfgs) (put env (cat "\n" nm) t) (put added nm t) strict-p)
+        (xav-a64-env-cfgs-loop (cdr fents) (cons (cons nm cfg) cfgs) env added strict-p)))))
 
 ;; Environment readers of an AArch64 dump with no verified producer (xav-env-ungrounded over the liveness CFGs `cfgs`,
 ;; whose targets are the labels each function transfers to or takes the address of; `env` the x9 readers of

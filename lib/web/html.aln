@@ -18,7 +18,8 @@
     html-sb-bootstrap html-sb-open-class html-sb-leaf html-sb-embed html-sb-embed-checked
     html-sb-form-open html-sb-form-input html-sb-form-label html-sb-form-textarea html-sb-form-submit html-sb-form-err
     html-sb-run html-prog-tag-code html-prog-attr-code html-prog-char html-int-text
-    DxFrame html-dx-frame DxKid DxRep DxDoc html-dx-render html-dx-render-flat
+    DxFrame html-dx-frame DxKid DxRep DxDoc html-dx-render html-dx-render-flat DxPlan html-dx-compile-flat
+    html-dx-exec-compiled
     SafeHtmlFragment safehtml-to-fragment safehtml-fragment-bytes
     ScriptManifest make-scriptmanifest scriptmanifest-entries
     html-tag-allowed-p html-void-tag-p html-rcdata-tag-p html-attr-allowed-p html-url-attr-p
@@ -372,14 +373,12 @@
 
   ;; Emit all attributes of an element into !strbuf.
   (def- render-attrs! ((tag sym) (as (list HtmlAttr)) (sb !strbuf)) -> !strbuf
-    (if (null as)
-      sb
+    (if (null as) sb
       (render-attrs! tag (cdr as) (render-attr! tag (car as) sb))))
 
   ;; Emit only escaped text children inside RCDATA elements (<title>, <textarea>).
   (def- render-rcdata-kids! ((kids (list HtmlNode)) (sb !strbuf)) -> !strbuf
-    (if (null kids)
-      sb
+    (if (null kids) sb
       (match (car kids)
         ((HText t0) (render-rcdata-kids! (cdr kids) (strbuf-push-html-text! sb t0)))
         ((HFrag ks) (render-rcdata-kids! (cdr kids) (render-rcdata-kids! ks sb)))
@@ -1360,9 +1359,10 @@
   ;; once into a flat plan (validating it; adjacent static markup fused into single literals, attribute rules applied
   ;; to literal values), then streams every repetition into one buffer. "[" seals a pending start tag; "m" leaves it to
   ;; the embed, which seals it only when accepted (until the next seal its ">" and attributes are DxIf segments). The
-  ;; output is exactly the in-order fold of the builder operations from html-builder-new; a malformed program (an out
-  ;; of range operand, even of an ignored attribute), one the fold would drop (depth 128, an element inside RCDATA),
-  ;; 128 nested "[", or a "c" right after an embed on a pending void tag, seals the empty document.
+  ;; output is the in-order fold of the builder operations from html-builder-new, capped at 16 MiB and DX-MAX-STEPS
+  ;; (16,777,216) segment steps; a malformed program (an out of range operand, even of an ignored attribute), one the
+  ;; fold would drop (depth 128, an element inside RCDATA), 128 nested "[", or a "c" right after an embed on a pending
+  ;; void tag, seals the empty document.
 
   ;; One repetition's operands: operand strings and nested kids.
   (struct DxFrame (strs (vec str)) (kids (vec DxKid)))
@@ -1400,6 +1400,10 @@
   ;; segments (both newest first), segment count, and the block's deepest nesting and flags (16: embed on pending tag).
   (struct DxPc (st (list sym)) (pend bool) (d i64) (res i64) (lit (list str)) (segs (list DxSeg)) (n i64) (maxd i64)
     (flags i64))
+
+  ;; Opaque compiled direct program (make-dxplan and accessors stay unexported, so no module can forge one): the
+  ;; segments (nil for a malformed program, which renders the empty document), deepest nesting and flags.
+  (struct DxPlan (segs (? (vec DxSeg))) (maxd i64) (flags i64))
 
   ;; Open repeat: resume index of its body, frames still to run and the enclosing frame.
   (struct DxCtl (body i64) (rest (list DxFrame)) (outer DxFrame))
@@ -1596,44 +1600,48 @@
   ;; single exact-size concatenation that seals the document.
   (def- DX-CHUNK-BYTES () -> i64 3584)
 
+  ;; Maximum segment steps (16,777,216, matching the 16 MiB output cap) per direct-plan execution; exceeding it fails
+  ;; closed to the empty document, bounding zero-output repeats while allowing every valid <= 16 MiB page to render.
+  (def- DX-MAX-STEPS () -> i64 16777216)
+
   ;; Continue at i when total + reserved bytes stay within the cap (HTML-MAX-BUILDER-BYTES, inlined), else seal the
   ;; empty document; a full buffer is flushed into the chunk list first.
   (defmacro dx-next (res i fr2 ctl2 maxd2 flags2 ids2 sb2)
     `(let* (((sb# !strbuf) ,sb2) (n# (strbuf-len sb#)))
        (cond
          ((fx> (fx+ (fx+ tot n#) ,res) 16777216) (dx-empty))
-         ((fx< n# (DX-CHUNK-BYTES)) (dx-exec plan ,i ,fr2 ,ctl2 ,maxd2 ,flags2 ,ids2 cs tot sb#))
-         (t (dx-exec plan ,i ,fr2 ,ctl2 ,maxd2 ,flags2 ,ids2 (cons (strbuf-to-str sb#) cs) (fx+ tot n#) (strbuf-new 4096))))))
+         ((fx< n# (DX-CHUNK-BYTES)) (dx-exec plan ,i ,fr2 ,ctl2 ,maxd2 ,flags2 ,ids2 cs tot sb# st1))
+         (t (dx-exec plan ,i ,fr2 ,ctl2 ,maxd2 ,flags2 ,ids2 (cons (strbuf-to-str sb#) cs) (fx+ tot n#) (strbuf-new 4096) st1)))))
 
   ;; Append an embedded document's bytes: a small one is copied into the buffer, a large one becomes its own chunk
   ;; (after the flushed buffer) with no copy.
   (def- dx-push-doc ((plan (vec DxSeg)) (i i64) (fr DxFrame) (ctl (list DxCtl)) (maxd i64) (flags i64) (ids (list str))
-                     (cs (list str)) (tot i64) (raw str) (sb !strbuf)) -> SafeHtml
-    (if (fx< (len raw) 1024) (dx-exec plan i fr ctl maxd flags ids cs tot (strbuf-push-str! sb raw))
+                     (cs (list str)) (tot i64) (raw str) (sb !strbuf) (steps i64)) -> SafeHtml
+    (if (fx< (len raw) 1024) (dx-exec plan i fr ctl maxd flags ids cs tot (strbuf-push-str! sb raw) steps)
       (let ((n (strbuf-len sb)))
         (dx-exec plan i fr ctl maxd flags ids (cons raw (cons (strbuf-to-str sb) cs)) (fx+ tot (fx+ n (len raw)))
-          (strbuf-new 4096)))))
+          (strbuf-new 4096) steps))))
 
   ;; Embed kid doc with html-sb-embed's exact refusal and merge rules at the segment's post-seal static state; only an
   ;; accepted embed seals a start tag still pending at run time (its ">" moving from the reservation into the output).
   (def- dx-embed ((plan (vec DxSeg)) (i i64) (fr DxFrame) (ctl (list DxCtl)) (maxd i64) (flags i64) (ids (list str))
-                  (cs (list str)) (tot i64) (doc SafeHtml) (pend bool) (st (list sym)) (d i64) (res i64) (sb !strbuf)) -> SafeHtml
+                  (cs (list str)) (tot i64) (doc SafeHtml) (pend bool) (st (list sym)) (d i64) (res i64) (sb !strbuf) (steps i64)) -> SafeHtml
     (let* ((pr (and pend (fx= (fxand flags 16) 0)))
            (b (make-safehtmlbuilder nil st nil d 0 nil (fx+ (fx+ tot (strbuf-len sb)) (if pr 1 0)) res (dx-meta st maxd flags ids))))
       (cond
-        ((not (equal (embed-refusal b doc) "")) (dx-exec plan (fx+ i 1) fr ctl maxd flags ids cs tot sb))
+        ((not (equal (embed-refusal b doc) "")) (dx-exec plan (fx+ i 1) fr ctl maxd flags ids cs tot sb steps))
         ((not (shb-fits-p b (safehtml-nbytes doc))) (dx-empty))
         (t (let ((m (safehtmlbuilder-meta (shb-embed-apply b doc))))
              (dx-push-doc plan (fx+ i 1) fr ctl (shbmeta-max-depth m) (fxor (dx-flags m) (if pend 16 0)) (shbmeta-script-ids m) cs
-               tot (doc-raw-str doc) (if pr (strbuf-push-byte! sb 62) sb)))))))
+               tot (doc-raw-str doc) (if pr (strbuf-push-byte! sb 62) sb) steps))))))
 
   ;; Enter a repeat at i: merge its block metadata and run its body once per frame (skipping it without frames).
   (defmacro dx-repeat-step (k skip bmaxd bflags)
     `(match (dx-kid fr ,k)
        ((DxRep frames)
-        (if (null frames) (dx-exec plan (fx+ i ,skip) fr ctl maxd flags ids cs tot sb)
+        (if (null frames) (dx-exec plan (fx+ i ,skip) fr ctl maxd flags ids cs tot sb st1)
           (dx-exec plan (fx+ i 1) (car frames) (cons (make-dxctl (fx+ i 1) (cdr frames) fr) ctl)
-            (if (fx> ,bmaxd maxd) ,bmaxd maxd) (fxor flags ,bflags) ids cs tot sb)))
+            (if (fx> ,bmaxd maxd) ,bmaxd maxd) (fxor flags ,bflags) ids cs tot sb st1)))
        (_ (dx-empty))))
 
   ;; Leave a repeat body: the next frame reruns it, otherwise the enclosing frame resumes.
@@ -1642,69 +1650,82 @@
        (let* ((c (car ctl)) (rest (dxctl-rest c)))
          (if (pairp rest)
            (dx-exec plan (dxctl-body c) (car rest) (cons (make-dxctl (dxctl-body c) (cdr rest) (dxctl-outer c)) (cdr ctl))
-             maxd flags ids cs tot sb)
-           (dx-exec plan (fx+ i 1) (dxctl-outer c) (cdr ctl) maxd flags ids cs tot sb)))))
+             maxd flags ids cs tot sb st1)
+           (dx-exec plan (fx+ i 1) (dxctl-outer c) (cdr ctl) maxd flags ids cs tot sb st1)))))
 
   ;; Stream the plan from segment i (one self tail-recursive loop; repeats keep an explicit control stack) into sb
   ;; after the flushed chunks cs (newest first, tot bytes).
   (def- dx-exec ((plan (vec DxSeg)) (i i64) (fr DxFrame) (ctl (list DxCtl)) (maxd i64) (flags i64) (ids (list str))
-                 (cs (list str)) (tot i64) (sb !strbuf)) -> SafeHtml
-    (if (fx>= i (len plan))
-      (if (pairp ctl) (dx-empty)
-        (let ((raw (if (null cs) (strbuf-to-str sb) (bytes-concat (reverse (cons (strbuf-to-str sb) cs))))))
-          (make-safehtml raw nil (len raw) nil 1 maxd (not (fx= (fxand flags 1) 0)) (not (fx= (fxand flags 2) 0))
-            (not (fx= (fxand flags 4) 0)) (reverse ids) nil (not (fx= (fxand flags 8) 0)))))
-      (match (at plan i)
-        ((DxLit s res) (dx-next res (fx+ i 1) fr ctl maxd flags ids (strbuf-push-str! sb s)))
-        ((DxText h res)
-         (let ((v (dx-str fr h)))
-           (if (null v) (dx-empty) (dx-next res (fx+ i 1) fr ctl maxd flags ids (strbuf-push-html-text! sb v)))))
-        ((DxLitText lead h res)
-         (let ((v (dx-str fr h)))
-           (if (null v) (dx-empty) (dx-next res (fx+ i 1) fr ctl maxd flags ids (strbuf-push-html-text! (strbuf-push-str! sb lead) v)))))
-        ((DxInt _res) (dx-empty))
-        ((DxLitInt _lead _res) (dx-empty))
-        ((DxPfxVal _u _pf _r) (dx-empty))
-        ((DxLitPfxVal _l _u _pf _r) (dx-empty))
-        ((DxAttr op tag nm x y res)
-         (let ((xv (if (fx< x 0) "" (dx-str fr x))) (yv (dx-str fr y)))
-           (cond ((or (null xv) (null yv)) (dx-empty))
-                 ((or (fx= op 0) (fx> (fxand flags 16) 0)) (dx-exec plan (fx+ i 1) fr ctl maxd flags ids cs tot sb))
-                 (t (dx-next res (fx+ i 1) fr ctl maxd flags ids (push-prog-attr! op tag nm xv yv sb))))))
-        ((DxFastAttr url h res)
-         (let ((yv (dx-str fr h)))
-           (if (null yv) (dx-empty)
-             (dx-next res (fx+ i 1) fr ctl maxd flags ids
-               (if url (esc/strbuf-push-safe-url! sb yv) (esc/strbuf-push-html-attr! sb yv))))))
-        ((DxLitFastAttr lead url h res)
-         (let ((yv (dx-str fr h)))
-           (if (null yv) (dx-empty)
-             (dx-next res (fx+ i 1) fr ctl maxd flags ids
-               (let (((sb1 !strbuf) (strbuf-push-str! sb lead)))
-                 (if url (esc/strbuf-push-safe-url! sb1 yv) (esc/strbuf-push-html-attr! sb1 yv)))))))
-        ((DxIf s res seal)
-         (if (fx= (fxand flags 16) 0) (dx-next res (fx+ i 1) fr ctl maxd flags ids (strbuf-push-str! sb s))
-           (dx-exec plan (fx+ i 1) fr ctl maxd (if seal (fxand flags -17) flags) ids cs tot sb)))
-        ((DxRepeat k skip bmaxd bflags) (dx-repeat-step k skip bmaxd bflags))
-        ((DxEnd) (dx-end-step))
-        ((DxLitEnd tl _res) (let (((sb !strbuf) (strbuf-push-str! sb tl))) (dx-end-step)))
-        ((DxFlag f) (dx-exec plan (fx+ i 1) fr ctl maxd (fxor flags f) ids cs tot sb))
-        ((DxEmbed k pend st d res)
-         (match (dx-kid fr k)
-           ((DxDoc doc) (dx-embed plan i fr ctl maxd flags ids cs tot doc pend st d res sb))
-           (_ (dx-empty))))
-        ((DxDoctype res)
-         (if (or (fx> (fx+ tot (strbuf-len sb)) 0) (not (fx= (fxand flags 1) 0))) (dx-exec plan (fx+ i 1) fr ctl maxd flags ids cs tot sb)
-           (dx-next res (fx+ i 1) fr ctl maxd (fxor flags 1) ids (strbuf-push-str! sb "<!doctype html>")))))))
+                 (cs (list str)) (tot i64) (sb !strbuf) (steps i64)) -> SafeHtml
+    (cond
+      ((fx>= i (len plan))
+       (if (pairp ctl) (dx-empty)
+         (let ((raw (if (null cs) (strbuf-to-str sb) (bytes-concat (reverse (cons (strbuf-to-str sb) cs))))))
+           (make-safehtml raw nil (len raw) nil 1 maxd (not (fx= (fxand flags 1) 0)) (not (fx= (fxand flags 2) 0))
+             (not (fx= (fxand flags 4) 0)) (reverse ids) nil (not (fx= (fxand flags 8) 0))))))
+      ((fx<= steps 0) (dx-empty))
+      (t
+       (let ((st1 (fx- steps 1)))
+         (match (at plan i)
+           ((DxLit s res) (dx-next res (fx+ i 1) fr ctl maxd flags ids (strbuf-push-str! sb s)))
+           ((DxText h res)
+            (let ((v (dx-str fr h)))
+              (if (null v) (dx-empty) (dx-next res (fx+ i 1) fr ctl maxd flags ids (strbuf-push-html-text! sb v)))))
+           ((DxLitText lead h res)
+            (let ((v (dx-str fr h)))
+              (if (null v) (dx-empty) (dx-next res (fx+ i 1) fr ctl maxd flags ids (strbuf-push-html-text! (strbuf-push-str! sb lead) v)))))
+           ((DxInt _res) (dx-empty))
+           ((DxLitInt _lead _res) (dx-empty))
+           ((DxPfxVal _u _pf _r) (dx-empty))
+           ((DxLitPfxVal _l _u _pf _r) (dx-empty))
+           ((DxAttr op tag nm x y res)
+            (let ((xv (if (fx< x 0) "" (dx-str fr x))) (yv (dx-str fr y)))
+              (cond ((or (null xv) (null yv)) (dx-empty))
+                    ((or (fx= op 0) (fx> (fxand flags 16) 0)) (dx-exec plan (fx+ i 1) fr ctl maxd flags ids cs tot sb st1))
+                    (t (dx-next res (fx+ i 1) fr ctl maxd flags ids (push-prog-attr! op tag nm xv yv sb))))))
+           ((DxFastAttr url h res)
+            (let ((yv (dx-str fr h)))
+              (if (null yv) (dx-empty)
+                (dx-next res (fx+ i 1) fr ctl maxd flags ids
+                  (if url (esc/strbuf-push-safe-url! sb yv) (esc/strbuf-push-html-attr! sb yv))))))
+           ((DxLitFastAttr lead url h res)
+            (let ((yv (dx-str fr h)))
+              (if (null yv) (dx-empty)
+                (dx-next res (fx+ i 1) fr ctl maxd flags ids
+                  (let (((sb1 !strbuf) (strbuf-push-str! sb lead)))
+                    (if url (esc/strbuf-push-safe-url! sb1 yv) (esc/strbuf-push-html-attr! sb1 yv)))))))
+           ((DxIf s res seal)
+            (if (fx= (fxand flags 16) 0) (dx-next res (fx+ i 1) fr ctl maxd flags ids (strbuf-push-str! sb s))
+              (dx-exec plan (fx+ i 1) fr ctl maxd (if seal (fxand flags -17) flags) ids cs tot sb st1)))
+           ((DxRepeat k skip bmaxd bflags) (dx-repeat-step k skip bmaxd bflags))
+           ((DxEnd) (dx-end-step))
+           ((DxLitEnd tl _res) (let (((sb !strbuf) (strbuf-push-str! sb tl))) (dx-end-step)))
+           ((DxFlag f) (dx-exec plan (fx+ i 1) fr ctl maxd (fxor flags f) ids cs tot sb st1))
+           ((DxEmbed k pend st d res)
+            (match (dx-kid fr k)
+              ((DxDoc doc) (dx-embed plan i fr ctl maxd flags ids cs tot doc pend st d res sb st1))
+              (_ (dx-empty))))
+           ((DxDoctype res)
+            (if (or (fx> (fx+ tot (strbuf-len sb)) 0) (not (fx= (fxand flags 1) 0))) (dx-exec plan (fx+ i 1) fr ctl maxd flags ids cs tot sb st1)
+              (dx-next res (fx+ i 1) fr ctl maxd (fxor flags 1) ids (strbuf-push-str! sb "<!doctype html>")))))))))
 
-  ;; Render direct program prog over root frame fr into a sealed document of at most HTML-MAX-BUILDER-BYTES bytes
-  ;; (see section 6c); cap-hint (at most 4096) pre-sizes the output buffer.
-  (def html-dx-render ((prog str) (fr DxFrame) (cap-hint i64)) -> SafeHtml
+  ;; Compile direct program prog (section 6c) once into a reusable opaque plan; a malformed program compiles to a plan
+  ;; that renders the empty document.
+  (def html-dx-compile-flat ((prog str)) -> DxPlan
     (let ((b (pc-block prog 0 (make-dxpc nil nil 0 0 nil nil 0 0 0) 0)))
-      (if (or (null b) (fx< (cdr b) (len prog))) (dx-empty)
+      (if (or (null b) (fx< (cdr b) (len prog))) (make-dxplan nil 0 0)
         (let ((c (pc-flush (pc-close-all (car b)))))
-          (dx-exec (apply vec (reverse (dxpc-segs c))) 0 fr nil (dxpc-maxd c) (dxpc-flags c) nil nil 0
-            (strbuf-new (cond ((fx< cap-hint 256) 256) ((fx> cap-hint 4096) 4096) (t cap-hint))))))))
+          (make-dxplan (apply vec (reverse (dxpc-segs c))) (dxpc-maxd c) (dxpc-flags c))))))
+
+  ;; Initial output buffer bytes for a caller's size hint, clamped to 256..4096 (small enough for a 64 KiB nursery).
+  (def- dx-cap ((cap-hint i64)) -> i64 (cond ((fx< cap-hint 256) 256) ((fx> cap-hint 4096) 4096) (t cap-hint)))
+
+  ;; Render direct program prog over root frame fr into a sealed document capped at 16 MiB and DX-MAX-STEPS (16,777,216)
+  ;; steps (section 6c; excess fails closed to empty); cap-hint (at most 4096) pre-sizes the output buffer.
+  (def html-dx-render ((prog str) (fr DxFrame) (cap-hint i64)) -> SafeHtml
+    (let* ((p (html-dx-compile-flat prog)) (segs (dxplan-segs p)))
+      (if (null segs) (dx-empty)
+        (dx-exec segs 0 fr nil (dxplan-maxd p) (dxplan-flags p) nil nil 0 (strbuf-new (dx-cap cap-hint)) (DX-MAX-STEPS)))))
 
   ;; Flat repeat frame for html-dx-render-flat: resume index and remaining iterations.
   (struct DxFlatCtl (body i64) (rem i64))
@@ -1716,175 +1737,172 @@
     `(let* (((sb# !strbuf) ,sb2) (n# (strbuf-len sb#)))
        (cond
          ((fx> (fx+ (fx+ tot n#) ,res) 16777216) (dx-empty))
-         ((fx< n# (DX-CHUNK-BYTES)) (dx-exec-flat plan ,i2 ,ss2 ,is2 sb# ,lb2 ,lr2 ,ds2 ,ctl2 ,maxd2 ,flags2 ,ids2 cs tot))
-         (t (dx-exec-flat plan ,i2 ,ss2 ,is2 (strbuf-new 4096) ,lb2 ,lr2 ,ds2 ,ctl2 ,maxd2 ,flags2 ,ids2 (cons (strbuf-to-str sb#) cs) (fx+ tot n#))))))
+         ((fx< n# (DX-CHUNK-BYTES)) (dx-exec-flat plan ,i2 ,ss2 ,is2 sb# ,lb2 ,lr2 ,ds2 ,ctl2 ,maxd2 ,flags2 ,ids2 cs tot st1))
+         (t (dx-exec-flat plan ,i2 ,ss2 ,is2 (strbuf-new 4096) ,lb2 ,lr2 ,ds2 ,ctl2 ,maxd2 ,flags2 ,ids2 (cons (strbuf-to-str sb#) cs) (fx+ tot n#) st1)))))
+
+  ;; Resume the next flat repeat iteration or pop back to the enclosing repeat frame.
+  (defmacro dx-flat-end (sbx csx totx)
+    `(cond
+       ((fx> lrem 0) (dx-exec-flat plan lbody ss is ,sbx lbody (fx- lrem 1) ds ctl maxd flags ids ,csx ,totx st1))
+       ((pairp ctl)
+        (let ((c# (car ctl)))
+          (dx-exec-flat plan (fx+ i 1) ss is ,sbx (dxflatctl-body c#) (dxflatctl-rem c#) ds (cdr ctl) maxd flags ids ,csx ,totx st1)))
+       (t (dx-exec-flat plan (fx+ i 1) ss is ,sbx -1 0 ds nil maxd flags ids ,csx ,totx st1))))
 
   ;; Append an embedded document in flat execution: small single-string docs copy into sb; large or chunked docs
   ;; splice their existing chunks onto cs with zero bytes copied.
   (def- dx-flat-push-doc ((plan (vec DxSeg)) (i i64) (ss (list str)) (is (list i64)) (sb !strbuf)
                           (lbody i64) (lrem i64) (ds (list SafeHtml)) (ctl (list DxFlatCtl)) (maxd i64) (flags i64) (ids (list str))
-                          (cs (list str)) (tot i64) (doc SafeHtml)) -> SafeHtml
+                          (cs (list str)) (tot i64) (steps i64) (doc SafeHtml)) -> SafeHtml
     (let ((dchunks (safehtml-chunks doc)) (dlen (safehtml-nbytes doc)))
       (cond
         ((not (null dchunks))
          (let* ((n (strbuf-len sb))
                 (cs1 (if (fx> n 0) (cons (strbuf-to-str sb) cs) cs))
                 (cs2 (prepend-chunks-rev dchunks cs1)))
-           (dx-exec-flat plan i ss is (strbuf-new 256) lbody lrem ds ctl maxd flags ids cs2 (fx+ tot (fx+ n dlen)))))
+           (dx-exec-flat plan i ss is (strbuf-new 256) lbody lrem ds ctl maxd flags ids cs2 (fx+ tot (fx+ n dlen)) steps)))
         ((fx< dlen 1024)
-         (dx-exec-flat plan i ss is (strbuf-push-str! sb (safehtml-raw doc)) lbody lrem ds ctl maxd flags ids cs tot))
+         (dx-exec-flat plan i ss is (strbuf-push-str! sb (safehtml-raw doc)) lbody lrem ds ctl maxd flags ids cs tot steps))
         (t
          (let ((n (strbuf-len sb)))
            (dx-exec-flat plan i ss is (strbuf-new 256) lbody lrem ds ctl maxd flags ids
              (cons (safehtml-raw doc) (if (fx> n 0) (cons (strbuf-to-str sb) cs) cs))
-             (fx+ tot (fx+ n dlen))))))))
+             (fx+ tot (fx+ n dlen)) steps))))))
 
   ;; Embed a pre-sealed SafeHtml in flat execution with exact html-sb-embed refusal and metadata merge rules.
   (def- dx-flat-embed ((plan (vec DxSeg)) (i i64) (ss (list str)) (is (list i64)) (sb !strbuf)
                        (lbody i64) (lrem i64) (ds (list SafeHtml)) (ctl (list DxFlatCtl)) (maxd i64) (flags i64) (ids (list str))
-                       (cs (list str)) (tot i64) (doc SafeHtml) (pend bool) (st (list sym)) (d i64) (res i64)) -> SafeHtml
+                       (cs (list str)) (tot i64) (steps i64) (doc SafeHtml) (pend bool) (st (list sym)) (d i64) (res i64)) -> SafeHtml
     (let* ((pr (and pend (fx= (fxand flags 16) 0)))
            (b (make-safehtmlbuilder nil st nil d 0 nil (fx+ (fx+ tot (strbuf-len sb)) (if pr 1 0)) res (dx-meta st maxd flags ids))))
       (cond
-        ((not (equal (embed-refusal b doc) "")) (dx-exec-flat plan (fx+ i 1) ss is sb lbody lrem ds ctl maxd flags ids cs tot))
+        ((not (equal (embed-refusal b doc) "")) (dx-exec-flat plan (fx+ i 1) ss is sb lbody lrem ds ctl maxd flags ids cs tot steps))
         ((not (shb-fits-p b (safehtml-nbytes doc))) (dx-empty))
         (t (let ((m (safehtmlbuilder-meta (shb-embed-apply b doc))))
              (dx-flat-push-doc plan (fx+ i 1) ss is (if pr (strbuf-push-byte! sb 62) sb) lbody lrem ds ctl
-               (shbmeta-max-depth m) (fxor (dx-flags m) (if pend 16 0)) (shbmeta-script-ids m) cs tot doc))))))
+               (shbmeta-max-depth m) (fxor (dx-flags m) (if pend 16 0)) (shbmeta-script-ids m) cs tot steps doc))))))
 
   ;; Stream a validated direct plan over flat sequential operand lists; places the 6 hottest arguments
   ;; (plan, i, ss, is, sb, lbody) in x86-64 register slots and defers multi-chunk concatenation until serialization.
   (def- dx-exec-flat ((plan (vec DxSeg)) (i i64) (ss (list str)) (is (list i64)) (sb !strbuf)
                       (lbody i64) (lrem i64) (ds (list SafeHtml)) (ctl (list DxFlatCtl))
-                      (maxd i64) (flags i64) (ids (list str)) (cs (list str)) (tot i64)) -> SafeHtml
-    (if (fx>= i (len plan))
-      (if (or (fx>= lbody 0) (pairp ctl)) (dx-empty)
-        (let ((n (strbuf-len sb)))
-          (if (null cs)
-            (make-safehtml (strbuf-to-str sb) nil n nil 1 maxd (not (fx= (fxand flags 1) 0)) (not (fx= (fxand flags 2) 0))
-              (not (fx= (fxand flags 4) 0)) (reverse ids) nil (not (fx= (fxand flags 8) 0)))
-            (make-safehtml "" (reverse (if (fx> n 0) (cons (strbuf-to-str sb) cs) cs)) (fx+ tot n) nil 1 maxd
-              (not (fx= (fxand flags 1) 0)) (not (fx= (fxand flags 2) 0))
-              (not (fx= (fxand flags 4) 0)) (reverse ids) nil (not (fx= (fxand flags 8) 0))))))
-      (match (at plan i)
-        ((DxLit s res) (dx-flat-next res (fx+ i 1) ss is (strbuf-push-str! sb s) lbody lrem ds ctl maxd flags ids))
-        ((DxText _h res)
-         (if (null ss) (dx-empty)
-           (dx-flat-next res (fx+ i 1) (cdr ss) is (esc/strbuf-push-html-text! sb (car ss)) lbody lrem ds ctl maxd flags ids)))
-        ((DxLitText lead _h res)
-         (if (null ss) (dx-empty)
-           (dx-flat-next res (fx+ i 1) (cdr ss) is (esc/strbuf-push-html-text! (strbuf-push-str! sb lead) (car ss)) lbody lrem ds ctl maxd flags ids)))
-        ((DxInt res)
-         (if (null is) (dx-empty)
-           (dx-flat-next res (fx+ i 1) ss (cdr is) (dx-push-i64! sb (car is)) lbody lrem ds ctl maxd flags ids)))
-        ((DxLitInt lead res)
-         (if (null is) (dx-empty)
-           (dx-flat-next res (fx+ i 1) ss (cdr is) (dx-push-i64! (strbuf-push-str! sb lead) (car is)) lbody lrem ds ctl maxd flags ids)))
-        ((DxFastAttr url _h res)
-         (if (null ss) (dx-empty)
-           (dx-flat-next res (fx+ i 1) (cdr ss) is
-             (if url (esc/strbuf-push-safe-url! sb (car ss)) (esc/strbuf-push-html-attr! sb (car ss)))
-             lbody lrem ds ctl maxd flags ids)))
-        ((DxLitFastAttr lead url _h res)
-         (if (null ss) (dx-empty)
-           (dx-flat-next res (fx+ i 1) (cdr ss) is
-             (let (((sb1 !strbuf) (strbuf-push-str! sb lead)))
-               (if url (esc/strbuf-push-safe-url! sb1 (car ss)) (esc/strbuf-push-html-attr! sb1 (car ss))))
-             lbody lrem ds ctl maxd flags ids)))
-        ((DxPfxVal url pfx res)
-          (cond
-            ((null is) (dx-empty))
-            ((fx= (car is) 1)
-             (if (null (cdr is)) (dx-empty)
-               (let (((sb1 !strbuf) (if url (esc/strbuf-push-html-attr! sb pfx) sb)))
-                 (dx-flat-next res (fx+ i 1) ss (cdr (cdr is)) (dx-push-i64! sb1 (car (cdr is))) lbody lrem ds ctl maxd flags ids))))
-            ((null ss) (dx-empty))
-            (t
-             (dx-flat-next res (fx+ i 1) (cdr ss) (cdr is)
-               (if url (esc/strbuf-push-safe-url! sb (cat pfx (car ss))) (esc/strbuf-push-html-attr! sb (car ss)))
-               lbody lrem ds ctl maxd flags ids))))
-        ((DxLitPfxVal lead url pfx res)
-          (if (null is)
-            (dx-empty)
-            (let (((sb0 !strbuf) (strbuf-push-str! sb lead)))
-              (cond
-                ((fx= (car is) 1)
-                 (if (null (cdr is)) (dx-empty)
-                   (let (((sb1 !strbuf) (if url (esc/strbuf-push-html-attr! sb0 pfx) sb0)))
-                     (dx-flat-next res (fx+ i 1) ss (cdr (cdr is)) (dx-push-i64! sb1 (car (cdr is))) lbody lrem ds ctl maxd flags ids))))
-                ((null ss) (dx-empty))
-                (t
-                 (dx-flat-next res (fx+ i 1) (cdr ss) (cdr is)
-                   (if url (esc/strbuf-push-safe-url! sb0 (cat pfx (car ss))) (esc/strbuf-push-html-attr! sb0 (car ss)))
-                   lbody lrem ds ctl maxd flags ids))))))
-        ((DxAttr op tag nm x _y res)
-          (cond
-            ((fx>= x 0)
-             (if (or (null ss) (null (cdr ss))) (dx-empty)
-               (let ((xv (car ss)) (yv (car (cdr ss))) (ss2 (cdr (cdr ss))))
-                 (if (or (fx= op 0) (fx> (fxand flags 16) 0))
-                   (dx-exec-flat plan (fx+ i 1) ss2 is sb lbody lrem ds ctl maxd flags ids cs tot)
-                   (dx-flat-next res (fx+ i 1) ss2 is (push-prog-attr! op tag nm xv yv sb) lbody lrem ds ctl maxd flags ids)))))
-            ((null ss) (dx-empty))
-            (t
-             (let ((yv (car ss)) (ss2 (cdr ss)))
-               (if (or (fx= op 0) (fx> (fxand flags 16) 0))
-                 (dx-exec-flat plan (fx+ i 1) ss2 is sb lbody lrem ds ctl maxd flags ids cs tot)
-                 (dx-flat-next res (fx+ i 1) ss2 is (push-prog-attr! op tag nm "" yv sb) lbody lrem ds ctl maxd flags ids))))))
-        ((DxIf s res seal)
-         (if (fx= (fxand flags 16) 0)
-           (dx-flat-next res (fx+ i 1) ss is (strbuf-push-str! sb s) lbody lrem ds ctl maxd flags ids)
-           (dx-exec-flat plan (fx+ i 1) ss is sb lbody lrem ds ctl maxd (if seal (fxand flags -17) flags) ids cs tot)))
-        ((DxRepeat _k skip bmaxd bflags)
-         (if (null is) (dx-empty)
-           (let ((cnt (car is)) (is2 (cdr is)))
-             (if (fx<= cnt 0)
-               (dx-exec-flat plan (fx+ i skip) ss is2 sb lbody lrem ds ctl maxd flags ids cs tot)
-               (dx-exec-flat plan (fx+ i 1) ss is2 sb (fx+ i 1) (fx- cnt 1) ds
-                 (if (fx>= lbody 0) (cons (make-dxflatctl lbody lrem) ctl) ctl)
-                 (if (fx> bmaxd maxd) bmaxd maxd) (fxor flags bflags) ids cs tot)))))
-        ((DxEnd)
-         (cond
-           ((fx< lbody 0) (dx-empty))
-           ((fx> lrem 0) (dx-exec-flat plan lbody ss is sb lbody (fx- lrem 1) ds ctl maxd flags ids cs tot))
-           ((pairp ctl)
-            (let ((c (car ctl)))
-              (dx-exec-flat plan (fx+ i 1) ss is sb (dxflatctl-body c) (dxflatctl-rem c) ds (cdr ctl) maxd flags ids cs tot)))
-           (t (dx-exec-flat plan (fx+ i 1) ss is sb -1 0 ds nil maxd flags ids cs tot))))
-        ((DxLitEnd tl res)
-         (let* (((sb1 !strbuf) (strbuf-push-str! sb tl)) (n1 (strbuf-len sb1)))
-           (cond
-             ((or (fx< lbody 0) (fx> (fx+ (fx+ tot n1) res) 16777216)) (dx-empty))
-             ((fx>= n1 (DX-CHUNK-BYTES))
-              (let ((cs1 (cons (strbuf-to-str sb1) cs)) (tot1 (fx+ tot n1)) ((sb2 !strbuf) (strbuf-new 4096)))
+                      (maxd i64) (flags i64) (ids (list str)) (cs (list str)) (tot i64) (steps i64)) -> SafeHtml
+    (cond
+      ((fx>= i (len plan))
+       (if (or (fx>= lbody 0) (pairp ctl)) (dx-empty)
+         (let ((n (strbuf-len sb)))
+           (if (null cs)
+             (make-safehtml (strbuf-to-str sb) nil n nil 1 maxd (not (fx= (fxand flags 1) 0)) (not (fx= (fxand flags 2) 0))
+               (not (fx= (fxand flags 4) 0)) (reverse ids) nil (not (fx= (fxand flags 8) 0)))
+             (make-safehtml "" (reverse (if (fx> n 0) (cons (strbuf-to-str sb) cs) cs)) (fx+ tot n) nil 1 maxd
+               (not (fx= (fxand flags 1) 0)) (not (fx= (fxand flags 2) 0))
+               (not (fx= (fxand flags 4) 0)) (reverse ids) nil (not (fx= (fxand flags 8) 0)))))))
+      ((fx<= steps 0) (dx-empty))
+      (t
+       (let ((st1 (fx- steps 1)))
+         (match (at plan i)
+           ((DxLit s res) (dx-flat-next res (fx+ i 1) ss is (strbuf-push-str! sb s) lbody lrem ds ctl maxd flags ids))
+           ((DxText _h res)
+            (if (null ss) (dx-empty)
+              (dx-flat-next res (fx+ i 1) (cdr ss) is (esc/strbuf-push-html-text! sb (car ss)) lbody lrem ds ctl maxd flags ids)))
+           ((DxLitText lead _h res)
+            (if (null ss) (dx-empty)
+              (dx-flat-next res (fx+ i 1) (cdr ss) is (esc/strbuf-push-html-text! (strbuf-push-str! sb lead) (car ss)) lbody lrem ds ctl maxd flags ids)))
+           ((DxInt res)
+            (if (null is) (dx-empty)
+              (dx-flat-next res (fx+ i 1) ss (cdr is) (dx-push-i64! sb (car is)) lbody lrem ds ctl maxd flags ids)))
+           ((DxLitInt lead res)
+            (if (null is) (dx-empty)
+              (dx-flat-next res (fx+ i 1) ss (cdr is) (dx-push-i64! (strbuf-push-str! sb lead) (car is)) lbody lrem ds ctl maxd flags ids)))
+           ((DxFastAttr url _h res)
+            (if (null ss) (dx-empty)
+              (dx-flat-next res (fx+ i 1) (cdr ss) is
+                (if url (esc/strbuf-push-safe-url! sb (car ss)) (esc/strbuf-push-html-attr! sb (car ss)))
+                lbody lrem ds ctl maxd flags ids)))
+           ((DxLitFastAttr lead url _h res)
+            (if (null ss) (dx-empty)
+              (dx-flat-next res (fx+ i 1) (cdr ss) is
+                (let (((sb1 !strbuf) (strbuf-push-str! sb lead)))
+                  (if url (esc/strbuf-push-safe-url! sb1 (car ss)) (esc/strbuf-push-html-attr! sb1 (car ss))))
+                lbody lrem ds ctl maxd flags ids)))
+           ((DxPfxVal url pfx res)
+             (cond
+               ((null is) (dx-empty))
+               ((fx= (car is) 1)
+                (if (null (cdr is)) (dx-empty)
+                  (let (((sb1 !strbuf) (if url (esc/strbuf-push-html-attr! sb pfx) sb)))
+                    (dx-flat-next res (fx+ i 1) ss (cdr (cdr is)) (dx-push-i64! sb1 (car (cdr is))) lbody lrem ds ctl maxd flags ids))))
+               ((null ss) (dx-empty))
+               (t
+                (dx-flat-next res (fx+ i 1) (cdr ss) (cdr is)
+                  (if url (esc/strbuf-push-safe-url! sb (cat pfx (car ss))) (esc/strbuf-push-html-attr! sb (car ss)))
+                  lbody lrem ds ctl maxd flags ids))))
+           ((DxLitPfxVal lead url pfx res)
+             (if (null is) (dx-empty)
+               (let (((sb0 !strbuf) (strbuf-push-str! sb lead)))
+                 (cond
+                   ((fx= (car is) 1)
+                    (if (null (cdr is)) (dx-empty)
+                      (let (((sb1 !strbuf) (if url (esc/strbuf-push-html-attr! sb0 pfx) sb0)))
+                        (dx-flat-next res (fx+ i 1) ss (cdr (cdr is)) (dx-push-i64! sb1 (car (cdr is))) lbody lrem ds ctl maxd flags ids))))
+                   ((null ss) (dx-empty))
+                   (t
+                    (dx-flat-next res (fx+ i 1) (cdr ss) (cdr is)
+                      (if url (esc/strbuf-push-safe-url! sb0 (cat pfx (car ss))) (esc/strbuf-push-html-attr! sb0 (car ss)))
+                      lbody lrem ds ctl maxd flags ids))))))
+           ((DxAttr op tag nm x _y res)
+             (cond
+               ((fx>= x 0)
+                (if (or (null ss) (null (cdr ss))) (dx-empty)
+                  (let ((xv (car ss)) (yv (car (cdr ss))) (ss2 (cdr (cdr ss))))
+                    (if (or (fx= op 0) (fx> (fxand flags 16) 0))
+                      (dx-exec-flat plan (fx+ i 1) ss2 is sb lbody lrem ds ctl maxd flags ids cs tot st1)
+                      (dx-flat-next res (fx+ i 1) ss2 is (push-prog-attr! op tag nm xv yv sb) lbody lrem ds ctl maxd flags ids)))))
+               ((null ss) (dx-empty))
+               (t
+                (let ((yv (car ss)) (ss2 (cdr ss)))
+                  (if (or (fx= op 0) (fx> (fxand flags 16) 0))
+                    (dx-exec-flat plan (fx+ i 1) ss2 is sb lbody lrem ds ctl maxd flags ids cs tot st1)
+                    (dx-flat-next res (fx+ i 1) ss2 is (push-prog-attr! op tag nm "" yv sb) lbody lrem ds ctl maxd flags ids))))))
+           ((DxIf s res seal)
+            (if (fx= (fxand flags 16) 0)
+              (dx-flat-next res (fx+ i 1) ss is (strbuf-push-str! sb s) lbody lrem ds ctl maxd flags ids)
+              (dx-exec-flat plan (fx+ i 1) ss is sb lbody lrem ds ctl maxd (if seal (fxand flags -17) flags) ids cs tot st1)))
+           ((DxRepeat _k skip bmaxd bflags)
+            (if (null is) (dx-empty)
+              (let ((cnt (car is)) (is2 (cdr is)))
                 (cond
-                  ((fx> lrem 0) (dx-exec-flat plan lbody ss is sb2 lbody (fx- lrem 1) ds ctl maxd flags ids cs1 tot1))
-                  ((pairp ctl)
-                   (let ((c (car ctl)))
-                     (dx-exec-flat plan (fx+ i 1) ss is sb2 (dxflatctl-body c) (dxflatctl-rem c) ds (cdr ctl) maxd flags ids cs1 tot1)))
-                  (t (dx-exec-flat plan (fx+ i 1) ss is sb2 -1 0 ds nil maxd flags ids cs1 tot1)))))
-             ((fx> lrem 0) (dx-exec-flat plan lbody ss is sb1 lbody (fx- lrem 1) ds ctl maxd flags ids cs tot))
-             ((pairp ctl)
-              (let ((c (car ctl)))
-                (dx-exec-flat plan (fx+ i 1) ss is sb1 (dxflatctl-body c) (dxflatctl-rem c) ds (cdr ctl) maxd flags ids cs tot)))
-             (t (dx-exec-flat plan (fx+ i 1) ss is sb1 -1 0 ds nil maxd flags ids cs tot)))))
-        ((DxFlag f) (dx-exec-flat plan (fx+ i 1) ss is sb lbody lrem ds ctl maxd (fxor flags f) ids cs tot))
-        ((DxEmbed _k pend st d res)
-         (if (null ds) (dx-empty)
-           (dx-flat-embed plan i ss is sb lbody lrem (cdr ds) ctl maxd flags ids cs tot (car ds) pend st d res)))
-        ((DxDoctype res)
-         (if (or (fx> (fx+ tot (strbuf-len sb)) 0) (not (fx= (fxand flags 1) 0)))
-           (dx-exec-flat plan (fx+ i 1) ss is sb lbody lrem ds ctl maxd flags ids cs tot)
-           (dx-flat-next res (fx+ i 1) ss is (strbuf-push-str! sb "<!doctype html>") lbody lrem ds ctl maxd (fxor flags 1) ids))))))
+                  ((fx<= cnt 0) (dx-exec-flat plan (fx+ i skip) ss is2 sb lbody lrem ds ctl maxd flags ids cs tot st1))
+                  ((fx> cnt st1) (dx-empty))
+                  (t (dx-exec-flat plan (fx+ i 1) ss is2 sb (fx+ i 1) (fx- cnt 1) ds
+                       (if (fx>= lbody 0) (cons (make-dxflatctl lbody lrem) ctl) ctl)
+                       (if (fx> bmaxd maxd) bmaxd maxd) (fxor flags bflags) ids cs tot st1))))))
+           ((DxEnd) (if (fx< lbody 0) (dx-empty) (dx-flat-end sb cs tot)))
+           ((DxLitEnd tl res)
+            (let* (((sb1 !strbuf) (strbuf-push-str! sb tl)) (n1 (strbuf-len sb1)))
+              (cond
+                ((or (fx< lbody 0) (fx> (fx+ (fx+ tot n1) res) 16777216)) (dx-empty))
+                ((fx>= n1 (DX-CHUNK-BYTES)) (dx-flat-end (strbuf-new 4096) (cons (strbuf-to-str sb1) cs) (fx+ tot n1)))
+                (t (dx-flat-end sb1 cs tot)))))
+           ((DxFlag f) (dx-exec-flat plan (fx+ i 1) ss is sb lbody lrem ds ctl maxd (fxor flags f) ids cs tot st1))
+           ((DxEmbed _k pend st d res)
+            (if (null ds) (dx-empty)
+              (dx-flat-embed plan i ss is sb lbody lrem (cdr ds) ctl maxd flags ids cs tot st1 (car ds) pend st d res)))
+           ((DxDoctype res)
+            (if (or (fx> (fx+ tot (strbuf-len sb)) 0) (not (fx= (fxand flags 1) 0)))
+              (dx-exec-flat plan (fx+ i 1) ss is sb lbody lrem ds ctl maxd flags ids cs tot st1)
+              (dx-flat-next res (fx+ i 1) ss is (strbuf-push-str! sb "<!doctype html>") lbody lrem ds ctl maxd (fxor flags 1) ids))))))))
 
-  ;; Render direct program prog over flat sequential operand lists into chunked !strbufs (zero DxFrame allocation).
+  ;; Run compiled plan over flat sequential operand lists into chunked !strbufs (zero DxFrame allocation and zero
+  ;; recompilation), capped at 16 MiB and DX-MAX-STEPS (16,777,216) segment steps (excess fails closed to empty).
+  (def html-dx-exec-compiled ((plan DxPlan) (strs (list str)) (ints (list i64)) (docs (list SafeHtml)) (cap-hint i64)) -> SafeHtml
+    (let ((segs (dxplan-segs plan)))
+      (if (null segs) (dx-empty)
+        (dx-exec-flat segs 0 strs ints (strbuf-new (dx-cap cap-hint)) -1 0 docs nil (dxplan-maxd plan) (dxplan-flags plan) nil nil 0 (DX-MAX-STEPS)))))
+
+  ;; Render direct program prog over flat sequential operand lists: html-dx-compile-flat then html-dx-exec-compiled.
   (def html-dx-render-flat ((prog str) (strs (list str)) (ints (list i64)) (docs (list SafeHtml)) (cap-hint i64)) -> SafeHtml
-    (let ((b (pc-block prog 0 (make-dxpc nil nil 0 0 nil nil 0 0 0) 0)))
-      (if (or (null b) (fx< (cdr b) (len prog))) (dx-empty)
-        (let ((c (pc-flush (pc-close-all (car b)))))
-          (dx-exec-flat (apply vec (reverse (dxpc-segs c))) 0 strs ints
-            (strbuf-new (cond ((fx< cap-hint 256) 256) ((fx> cap-hint 4096) 4096) (t cap-hint)))
-            -1 0 docs nil (dxpc-maxd c) (dxpc-flags c) nil nil 0)))))
+    (html-dx-exec-compiled (html-dx-compile-flat prog) strs ints docs cap-hint))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Direct-Streaming Auto-Escaped Table Page
@@ -1894,8 +1912,7 @@
   ;; URL and the row tail (pre-escaped link text, row close and, except after the last row, the next row open).
   (def- table-rows-safe-loop ((i i64) (end i64) (rows i64) (base i64) (tp (TablePage !pure))
                               (tail-mid str) (tail-last str) (sb !strbuf)) -> !strbuf
-    (if (fx>= i end)
-      sb
+    (if (fx>= i end) sb
       (let* ((uid (fx+ base i))
              ((sb1 !strbuf) (strbuf-push-i64! sb uid))
              ((sb2 !strbuf) (strbuf-push-str! sb1 "</td><td>"))
@@ -1911,9 +1928,7 @@
   (def- push-table-part! ((sb !strbuf) (tp (TablePage !pure)) (k i64) (parts i64)) -> !strbuf
     (if (fx>= (fx+ k 1) parts)
       (strbuf-push-str! sb "</tbody></table></body></html>")
-      (let* ((rows (tablepage-rows tp))
-             (i (fx* (fx- k 1) 4))
-             (e (fx+ i 4)))
+      (let* ((rows (tablepage-rows tp)) (i (fx* (fx- k 1) 4)) (e (fx+ i 4)))
         (table-rows-safe-loop i (if (fx< e rows) e rows) rows (tablepage-base tp) tp
           (tablepage-tail-mid tp) (tablepage-tail-last tp) sb))))
 
@@ -1922,27 +1937,22 @@
   (def- push-table-head! ((sb !strbuf) (tp (TablePage !pure))) -> !strbuf
     (let* (((sb1 !strbuf) (strbuf-push-str! sb "<!doctype html><html><head><title>"))
            ((sb2 !strbuf) (strbuf-push-html-text! sb1 (tablepage-title tp))))
-      (strbuf-push-str! sb2 (if (fx> (tablepage-rows tp) 0)
-                              "</title></head><body><table><tbody><tr><td>"
+      (strbuf-push-str! sb2 (if (fx> (tablepage-rows tp) 0) "</title></head><body><table><tbody><tr><td>"
                               "</title></head><body><table><tbody>"))))
 
   ;; Number of parts safehtml-push-part! appends for doc, in order: 1 for finished bytes, the document head, one per
   ;; row group and the document close for a table page.
-  (def safehtml-part-count ((doc SafeHtml)) -> i64
-    (safehtml-parts doc))
+  (def safehtml-part-count ((doc SafeHtml)) -> i64 (safehtml-parts doc))
 
   ;; Append part k (0 <= k < safehtml-part-count) of doc to sb. Serializers stream a document part by part into a
   ;; reusable buffer, so a large page never needs one contiguous intermediate copy; the parts concatenate to exactly
   ;; safehtml-bytes. Out-of-range k appends nothing.
   (def safehtml-push-part! ((sb !strbuf) (doc SafeHtml) (k i64)) -> !strbuf
-    (let ((tp (safehtml-page doc))
-          (parts (safehtml-parts doc)))
+    (let ((tp (safehtml-page doc)) (parts (safehtml-parts doc)))
       (cond
         ((or (fx< k 0) (fx>= k parts)) sb)
         ((null tp)
-         (if (null (safehtml-chunks doc))
-           (strbuf-push-str! sb (safehtml-raw doc))
-           (push-chunks! sb (safehtml-chunks doc))))
+         (if (null (safehtml-chunks doc)) (strbuf-push-str! sb (safehtml-raw doc)) (push-chunks! sb (safehtml-chunks doc))))
         ((fx= k 0) (push-table-head! sb tp))
         (t (push-table-part! sb tp k parts)))))
 
@@ -1958,8 +1968,7 @@
   ;; The complete document bytes; a deferred table page or chunked doc is materialized into one buffer on demand.
   (def safehtml-bytes ((doc SafeHtml)) -> str
     (let ((tp (safehtml-page doc)))
-      (if (null tp)
-        (doc-raw-str doc)
+      (if (null tp) (doc-raw-str doc)
         (strbuf-to-str (push-parts-loop (strbuf-new (table-page-cap tp)) doc 0 (safehtml-parts doc))))))
 
   ;; Mint an auto-escaped HTML5 table document (zero HtmlNode allocations; title, names and link text are
@@ -1983,14 +1992,8 @@
         ((and (fx>= (len lo) 5) (string-eq-at lo 0 "data-")) (html-safe-suffix-p (sub lo 5 (len lo))))
         ((and (fx>= (len lo) 5) (string-eq-at lo 0 "aria-")) (html-safe-suffix-p (sub lo 5 (len lo))))
         ((or (equal lo "id") (equal lo "name"))
-         (and (not (eq tag 'meta))
-              (fx>= (len val) 3)
-              (string-eq-at val 0 "u-")
-              (not (url-has-bad-byte-p val 0 (len val)))))
+         (and (not (eq tag 'meta)) (fx>= (len val) 3) (string-eq-at val 0 "u-") (not (url-has-bad-byte-p val 0 (len val)))))
         ((or (equal lo "href") (equal lo "src") (equal lo "action") (equal lo "formaction")
              (equal lo "cite") (equal lo "poster"))
          (and (tag-attr-ok-p tag (sym lo) val) (not (equal (html-safe-url val) "#blocked-url"))))
-        (t
-         (let ((asym (sym lo)))
-           (and (or (html-attr-allowed-p asym) (html-bool-attr-p asym))
-                (tag-attr-ok-p tag asym val))))))))
+        (t (let ((asym (sym lo))) (and (or (html-attr-allowed-p asym) (html-bool-attr-p asym)) (tag-attr-ok-p tag asym val))))))))

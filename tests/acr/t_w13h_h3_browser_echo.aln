@@ -4,6 +4,7 @@
 (import acr_quic :as q)
 (import acr_h3 :as h3)
 (import acr_quic_wire :as w)
+(import result :as res)
 
 ;; One concurrent exchange: its id, a payload checksum and whether every response field matched.
 (data Outcome (Done (id i64) (sum i64) (ok bool)))
@@ -205,18 +206,19 @@
 
 ;; One raw-server probe: GET / under max-bytes cap must be refused within 5 s, leaving local close code want
 ;; (-1: the connection stays open), and with watch the server must still read the request FIN.
-(def- probe ((id q/QuicIdentity) (label str) (wire str) (fin bool) (watch bool) (cap i64) (want i64)) -> i64 (!io !actors !fs-ro)
+(def- probe ((id q/QuicIdentity) (label str) (wire str) (fin bool) (watch bool) (cap i64) (want i64) (tag sym))
+  -> i64 (!io !actors !fs-ro)
   (let* ((l (need "raw listener" (q/quic-listen "127.0.0.1" 0 (q/quic-server-config id "h3"))))
          (me (self))
          (_s (spawn (lambda () (raw-server l wire fin watch me)) nil))
          (cl (need "raw client" (h3/acr-h3-connect "127.0.0.1" (q/quic-listener-port l)
                                   (q/quic-client-config (q/quicidentity-pub id) "h3") 10000)))
          (t0 (sys-time-ns))
-         (r (h3/acr-h3-request-cap cl "GET" "/" nil "" 10000 cap))
+         (r (h3/acr-h3-request-cap-result cl "GET" "/" nil "" 10000 cap))
          (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
          (st (need "raw client stats" (q/quic-stats (h3/h3client-conn cl))))
          (seen (if watch (recv-match ((Done _ _ ok) ok) ((:after 10000) nil)) t)))
-    (check (cat label ": response refused") (null r))
+    (check (cat label ": response refused as " (str tag)) (match r ((res/Err e) (eq e tag)) (_ nil)))
     (check (cat label ": refused in " (str ms) " ms") (fx< ms 5000))
     (check (cat label ": local close code " (str (q/quicstats-local-code st)) ", want " (str want))
       (fx= (q/quicstats-local-code st) want))
@@ -236,16 +238,20 @@
          (hx (lambda ((s str)) -> str (need "hex" (q/quic-unhex s))))
          (big (cat h200 (funcall hx "00c0000000000f4240") (pattern 9 4096))))
     (sum-of
-      (list (probe id "SETTINGS before oversized DATA" (cat h200 (funcall hx "0400") d200) t nil 100 261)
-            (probe id "PUSH_PROMISE before oversized DATA" (cat h200 (funcall hx "050100") d200) t nil 100 264)
-            (probe id "9-byte overflowing length, stalled" (cat h200 (funcall hx "00ffffffffffffffff")) nil nil 1048576 262)
-            (probe id "8-byte overflowing type, stalled" (cat h200 (funcall hx "ffffffffffffffff")) nil nil 1048576 262)
+      (list (probe id "SETTINGS before oversized DATA" (cat h200 (funcall hx "0400") d200) t nil 100 261 'invalid-response)
+            (probe id "PUSH_PROMISE before oversized DATA" (cat h200 (funcall hx "050100") d200) t nil 100 264 'invalid-response)
+            (probe id "9-byte overflowing length, stalled" (cat h200 (funcall hx "00ffffffffffffffff")) nil nil
+              1048576 262 'invalid-response)
+            (probe id "8-byte overflowing type, stalled" (cat h200 (funcall hx "ffffffffffffffff")) nil nil
+              1048576 262 'invalid-response)
             (probe id "overflowing length after DATA over the cap"
-              (cat h200 (h3/h3-encode-frame (h3/H3Data (pattern 9 20))) (funcall hx "00ffffffffffffffff")) t nil 10 262)
+              (cat h200 (h3/h3-encode-frame (h3/H3Data (pattern 9 20))) (funcall hx "00ffffffffffffffff")) t nil 10 262 'invalid-response)
             (probe id "2 MiB unknown frame under a 1 KiB cap"
               (cat h200 (h3/h3-encode-frame (h3/H3Unknown 33 (pattern 9 2097152))) (h3/h3-encode-frame (h3/H3Data "ok"))) t nil
-              1024 -1)
-            (probe id "cancel after the request FIN" big nil t 1024 -1))
+              1024 -1 'too-large)
+            (probe id "empty DATA flood without FIN" (cat h200 (repeat-to (funcall hx "0000") 16386 "")) nil nil
+              1024 -1 'frame-budget)
+            (probe id "cancel after the request FIN" big nil t 1024 -1 'too-large))
       0)))
 
 ;; Sum of xs plus acc.

@@ -1806,13 +1806,18 @@
 
   ;; Builds a lower-is-better concurrency badge directly from conc, workload key, and metric field key.
   (def conc-wl-lower-badge (conc wkey fkey)
-    (conc-lower-badge
-      (get-conc-float conc wkey "alien" fkey)
-      (get-conc-float conc wkey "go" fkey)
-      (get-conc-float conc wkey "node" fkey)
-      (get-conc-float conc wkey "erl" fkey)
-      (get-conc-float conc wkey "c" fkey)
-      (get-conc-float conc wkey "rust" fkey)))
+    (let ((rk (if (and (equal wkey "churn")
+                       (equal fkey "us_per_actor")
+                       (pos-f64-p (get-conc-float conc wkey "alien" "elapsed_ns")))
+                "elapsed_ns"
+                fkey)))
+      (conc-lower-badge
+        (get-conc-float conc wkey "alien" rk)
+        (get-conc-float conc wkey "go" rk)
+        (get-conc-float conc wkey "node" rk)
+        (get-conc-float conc wkey "erl" rk)
+        (get-conc-float conc wkey "c" rk)
+        (get-conc-float conc wkey "rust" rk))))
 
   ;; Builds a dynamic multiplier callout badge for the higher-is-better HTTP keep-alive panel, or nil.
   (def conc-http-badge (al node go erl)

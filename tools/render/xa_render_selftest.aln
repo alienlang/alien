@@ -330,6 +330,32 @@
     (ok "t")
     (t "nil")))
 
+;; Run an optional tool and compare trimmed stdout against `want`, returning (values ok-p detail-str).
+;; When `tool-path` is empty, logs `[SKIP]` and returns `(values t "SKIPPED")` without substituting expected stdout.
+(def xar-exec-expect (tool-name tool-path argv stdin-s want label ref-path) (!io !fs !exec)
+  (if (equal tool-path "")
+    (progn
+      (xar-skip tool-name label ref-path)
+      (values t "SKIPPED"))
+    (let* ((res (sys-exec argv stdin-s))
+           (rc (car res))
+           (got (xar-trim (cadr res)))
+           (err (xar-trim (nth 2 res))))
+      (if (and (fx= rc 0) (equal got want))
+        (values t got)
+        (values nil (cat "rc=" (str rc) " got=" got " err=" err))))))
+
+;; Boolean form of `xar-exec-expect` for `let*` bindings: true when the live run matched `want` or the
+;; optional tool is absent (an explicit `[SKIP]` is logged; expected stdout is never substituted).
+(def xar-exec-expect-ok (tool-name tool-path argv stdin-s want label ref-path) (!io !fs !exec)
+  (bind (ok _det) (xar-exec-expect tool-name tool-path argv stdin-s want label ref-path) ok))
+
+;; Return a parenthetical note when either optional live-execution detail is "SKIPPED", or "" when both ran.
+(def xar-live-skip-note (d1 d2)
+  (if (or (equal d1 "SKIPPED") (equal d2 "SKIPPED"))
+    " (optional live exec SKIPPED)"
+    ""))
+
 ;; Run dependency preflight for optional external validator tools, print availability, and cache resolved paths in `td` for parallel workers.
 (def xar-preflight-td (td) (!io !fs !exec)
   (print "--- dependency preflight (python3/node/tsc/gofmt/erlc/erl/rustc/g++/go/swiftc/kotlinc are optional; checks needing them [SKIP] when missing) ---")
@@ -597,7 +623,9 @@
 ;; syntax-checking both.
 (def xar-st-mini-alien (td) (!io !fs !exec)
   (if (not (xar-regular-file-p "bench/mini_alien.aln"))
-    (xar-st-report "stress-mini-alien" t "skipped (bench/mini_alien.aln not in cwd)")
+    (progn
+      (xar-skip "bench/mini_alien.aln" "stress-mini-alien" (cat td "/x"))
+      t)
     (let ((t0 (sys-time-ns)))
       (xar-with-parsed "stress-mini-alien" forms (read-file "bench/mini_alien.aln")
         (bind (py-out df _st _imp pyl) (xar-render-program forms "py" nil)
@@ -1097,7 +1125,10 @@
 ;; literals (a.b 1e e5 1. .5 1.2.3 1/2 0x1f) stay symbols; python3 / node execution checks SKIP when the tool is missing.
 (def xar-st-float-literals (td) (!io !fs !exec)
   (xar-with-parsed "float-literals" forms (xar-st-float-src)
-    (xar-st-m-render forms ((py "py") (js "js") (ts "ts") (rs "rust")) (xar-st-float-check td py js ts rs))))
+    (xar-st-m-render forms ((py "py") (js "js") (ts "ts") (rs "rust"))
+      (let ((lits-ok (xar-st-float-check td py js ts rs))
+            (builtins-ok (xar-st-fpx-check td)))
+        (and lits-ok builtins-ok)))))
 
 ;; Syntax-check and optionally execute rendered Python and JS float-literal output, asserting exact
 ;; literal rendering and non-literal symbol preservation.
@@ -1109,35 +1140,82 @@
       (write-file jsp js)
       (bind (py-ok py-err) (xar-validate-py pyp)
         (bind (js-ok js-err) (xar-validate-js jsp)
-          (let* ((pyb (xar-which-cached "python3" td))
-                 (nodeb (xar-which-cached "node" td))
-                 (pr (if (equal pyb "") (progn (xar-skip "python3" "float-literals python execution" pyp) (list 0 "[1.5, 1e+22, 5e-324, 0.1, 100000.0, 0.25]" "")) (sys-exec (list pyb "-") (cat py "\nprint(plain())\n"))))
-                 (jr (if (equal nodeb "") (progn (xar-skip "node" "float-literals node execution" jsp) (list 0 "1.5,1e+22,5e-324,0.1,100000,0.25" "")) (sys-exec (list nodeb "-") (cat js "\nconsole.log(plain().join(\",\"));\n"))))
-                 (txt-ok (and (xar-has-all py "(3.14159 * (r * r))"
-                                "[1.5, -0.0, 1.0e+22, 5.0e-324, 0.1, 100000.0, [2.5, sym(\"a\")], [1.5, 2]]"
-                                "al_equal(__xar_m, 1.5)"
-                                "sym(\"a.b\"), sym(\"1e\"), sym(\"e5\"), sym(\"1.\"), sym(\".5\"), sym(\"1.2.3\"), sym(\"1/2\"), sym(\"0x1f\")") (xar-has-all js
-                                                                                                                                                   "(3.14159 * (r * r))"
-                                                                                                                                                   "[1.5, -0.0, 1.0e+22, 5.0e-324, 0.1, 100000.0,"
-                                                                                                                                                   "(__xar_m === 1.5)") (xar-has-all ts
-                                                                                                                                                                          "(3.14159 * (r * r))"
-                                                                                                                                                                          "-0.0") (xar-has-all rs
-                                                                                                                                                                                    "(3.14159 * (r * r))"
-                                                                                                                                                                                    "vec![1.5, -0.0, 1.0e+22, 5.0e-324, 0.1, 100000.0,"
-                                                                                                                                                                                    "1.5 =>") ))
-                 (run-ok (and (fx= (car pr) 0) (equal (xar-trim (cadr pr)) "[1.5, 1e+22, 5e-324, 0.1, 100000.0, 0.25]")
-                              (fx= (car jr) 0) (equal (xar-trim (cadr jr)) "1.5,1e+22,5e-324,0.1,100000,0.25")))
-                 (ok (and py-ok js-ok txt-ok run-ok)))
-            (progn
-              (xar-safe-unlink pyp)
-              (xar-safe-unlink jsp)
-              (xar-st-report "float-literals" ok
-                (if ok
-                  "f64 literals render as py/js/ts/rust float literals (quoted + match patterns too); non-literal tokens stay symbols"
-                  (cat "txt=" (xar-st-m-tf txt-ok) " run=" (xar-st-m-tf run-ok) " py_err=" py-err " js_err=" js-err
-                       " py=" (xar-trim (cadr pr)) " js=" (xar-trim (cadr jr)) "\n" py))))))))))
+          (let ((pyb (xar-which-cached "python3" td))
+                (nodeb (xar-which-cached "node" td)))
+            (bind (py-run py-det)
+              (xar-exec-expect "python3" pyb (list pyb "-") (cat py "\nprint(plain())\n")
+                "[1.5, 1e+22, 5e-324, 0.1, 100000.0, 0.25]" "float-literals python execution" pyp)
+              (bind (js-run js-det)
+                (xar-exec-expect "node" nodeb (list nodeb "-") (cat js "\nconsole.log(plain().join(\",\"));\n")
+                  "1.5,1e+22,5e-324,0.1,100000,0.25" "float-literals node execution" jsp)
+                (let* ((txt-ok (and (xar-has-all py "(3.14159 * (r * r))"
+                                      "[1.5, -0.0, 1.0e+22, 5.0e-324, 0.1, 100000.0, [2.5, sym(\"a\")], [1.5, 2]]"
+                                      "al_equal(__xar_m, 1.5)"
+                                      "sym(\"a.b\"), sym(\"1e\"), sym(\"e5\"), sym(\"1.\"), sym(\".5\"), sym(\"1.2.3\"), sym(\"1/2\"), sym(\"0x1f\")")
+                                    (xar-has-all js
+                                      "(3.14159 * (r * r))"
+                                      "[1.5, -0.0, 1.0e+22, 5.0e-324, 0.1, 100000.0,"
+                                      "(__xar_m === 1.5)")
+                                    (xar-has-all ts
+                                      "(3.14159 * (r * r))"
+                                      "-0.0")
+                                    (xar-has-all rs
+                                      "(3.14159 * (r * r))"
+                                      "vec![1.5, -0.0, 1.0e+22, 5.0e-324, 0.1, 100000.0,"
+                                      "1.5 =>")))
+                       (run-ok (and py-run js-run))
+                       (ok (and py-ok js-ok txt-ok run-ok)))
+                  (progn
+                    (xar-safe-unlink pyp)
+                    (xar-safe-unlink jsp)
+                    (xar-st-report "float-literals" ok
+                      (if ok
+                        (cat "f64 literals render as py/js/ts/rust float literals (quoted + match patterns too); non-literal tokens stay symbols"
+                             (xar-live-skip-note py-det js-det))
+                        (cat "txt=" (xar-st-m-tf txt-ok) " run=" (xar-st-m-tf run-ok) " py_err=" py-err " js_err=" js-err
+                             " py=" py-det " js=" js-det "\n" py)))))))))))))
 
-;; JS/TS integers are BigInt: exact beyond 2^53, floored `/` and `mod` on negatives, integer index use, 61-bit fx wrap,
+;; Exercise each float builtin in every supported renderer, and run the double-rounding traps on Node and Python.
+(def- xar-st-fpx-check (td) (!io !fs !exec)
+  (xar-with-parsed "float-builtins" forms
+    (cat "(def dfma ((a f64) (b f64) (c f64)) -> f64 (f64-fma a b c))\n"
+      "(def sfma ((a f64) (b f64) (c f64)) -> f64 (f32-fma a b c))\n"
+      "(def widen-half ((h i64)) -> f64 (f16-bits->f32 h))\n"
+      "(def narrow-half ((x f64)) -> i64 (f32->f16-bits x))\n"
+      "(def negative-zero-bits () -> i64 (f32->f16-bits -0.0))\n")
+    (xar-st-m-render forms ((py "py") (ts "ts") (js "js") (rs "rust") (cpp "cpp") (go "go"))
+      (let* ((txt-ok (and (xar-has-all py "from math import fma" "return al_round_f32(s)" "struct.pack('>e', x)")
+                         (xar-has-all ts "function al_soft_fma(a: number" "Math.fround" "h: bigint" "return 0x7e00n")
+                         (xar-has-all rs "f64::mul_add" "f32::mul_add" "f64::from_bits" "(x as f32).to_bits()")
+                         (xar-has-all cpp "#include <bit>" "#include <cmath>" "std::fma(static_cast<float>(a)")
+                         (xar-has-all go "import alMath \"math\"" "alMath.FMA" "alMath.Nextafter" "alMath.Float32bits"
+                           "alF16Narrow(alNegZero())")))
+             (nodeb (xar-which-cached "node" td))
+             (pyb (xar-which-cached "python3" td)))
+        (bind (js-ok js-det)
+          (xar-exec-expect "node" nodeb (list nodeb "-")
+            (cat js "\nconsole.log(dfma(1 + 2**-27, 1 - 2**-27, -1) === -(2**-54)\n"
+              "  && sfma(1 + 2**-12, 1 + 2**-12, 2**-80) === 1 + 2**-11 + 2**-23\n"
+              "  && Object.is(widenHalf(0x18000n), -0) && narrowHalf(NaN) === 0x7e00n\n"
+              "  && narrowHalf(1 + 2**-11 + 2**-30) === 0x3c00n);\n")
+            "true" "float-builtins node execution" (xar-path-join td "fpx.js"))
+          (bind (py-ok py-det)
+            (xar-exec-expect "python3" pyb (list pyb "-")
+              (cat py "\nimport math\nassert sfma(1 + 2**-12, 1 + 2**-12, 2**-80) == 1 + 2**-11 + 2**-23\n"
+                "assert math.copysign(1, widen_half(0x18000)) == -1\n"
+                "assert narrow_half(math.nan) == 0x7e00 and narrow_half(1 + 2**-11 + 2**-30) == 0x3c00\n"
+                "print('ok')\n")
+              "ok" "float-builtins python execution" (xar-path-join td "fpx.py"))
+            (let* ((py-fma (if (equal pyb "") ""
+                            (let ((probe (sys-exec (list pyb "-c" "from math import fma") "")))
+                              (if (fx= (car probe) 0) pyb ""))))
+                   (dfma-ok (xar-exec-expect-ok "Python 3.13+ with math.fma" py-fma (list py-fma "-")
+                              (cat py "\nassert dfma(1 + 2**-27, 1 - 2**-27, -1) == -2**-54\nprint('ok')\n")
+                              "ok" "float-builtins Python f64-fma execution" (xar-path-join td "fpx-f64.py"))))
+              (xar-st-report "float-builtins" (and txt-ok js-ok py-ok dfma-ok)
+                (cat "mappings=" (xar-st-m-tf txt-ok) "; Python=" py-det "; Node=" js-det)))))))))
+
+;; JS/TS integers are BigInt: exact beyond 2^53, floored `/` and `mod` on negatives, 61-bit fx wrap,
 ;; and mixing an integer with an f64 is an error as in Alien.  Executes the rendered JS with node (SKIP when absent).
 (def xar-st-js-ints (td) (!io !fs !exec)
   (let* ((src (cat
@@ -1154,19 +1232,22 @@
     (if (null (car pres))
       (xar-st-report "js-integers" nil (cdr pres))
       (let ((forms (cdr pres)))
-        (xar-st-m-render forms ((js "js") (ts "ts")) (let* ((nodeb (xar-which-cached "node" td))
-                   (want "15511210043330985984000000,9007199254740994,-4,1,-4,-1,20,98,6,9007199254740989,12,3,-1152921504606846976,0,1,9999999999800000000001,5,5,5,5,0,1,other,two TypeError 30")
-                   (jr (if (equal nodeb "")
-                         (progn (xar-skip "node" "js-integers execution" (cat td "/x")) (list 0 want ""))
-                         (sys-exec (list nodeb "-")
-                           (cat js "\nlet e = \"none\"; try { bad(); } catch (x) { e = x.constructor.name; }\n"
-                                "console.log(main().map(String).join(\",\"), e, String(idx(2n)));\n"))))
-                   (ok (and (fx= (car jr) 0) (equal (xar-trim (cadr jr)) want)
-                            (xar-has-all js "9007199254740993n" "integer model: every Alien integer is a BigInt") (xar-str-contains-p ts "bigint") )))
-              (xar-st-report "js-integers" ok
-                (if ok
-                  "js/ts integers are exact BigInt (fact 25, 2^53+1, floored negative div/mod, index use, fx wrap); int+f64 throws"
-                  (cat "js=" (xar-trim (cadr jr)) " " (xar-trim (nth 2 jr)))))))))))
+        (xar-st-m-render forms ((js "js") (ts "ts"))
+          (let ((nodeb (xar-which-cached "node" td))
+                (want "15511210043330985984000000,9007199254740994,-4,1,-4,-1,20,98,6,9007199254740989,12,3,-1152921504606846976,0,1,9999999999800000000001,5,5,5,5,0,1,other,two TypeError 30"))
+            (bind (js-run js-det)
+              (xar-exec-expect "node" nodeb (list nodeb "-")
+                (cat js "\nlet e = \"none\"; try { bad(); } catch (x) { e = x.constructor.name; }\n"
+                     "console.log(main().map(String).join(\",\"), e, String(idx(2n)));\n")
+                want "js-integers execution" (cat td "/x"))
+              (let ((ok (and js-run
+                             (xar-has-all js "9007199254740993n" "integer model: every Alien integer is a BigInt")
+                             (xar-str-contains-p ts "bigint"))))
+                (xar-st-report "js-integers" ok
+                  (if ok
+                    (cat "js/ts integers are exact BigInt (fact 25, 2^53+1, floored negative div/mod, index use, fx wrap); int+f64 throws"
+                         (xar-live-skip-note js-det ""))
+                    (cat "js=" js-det)))))))))))
 
 ;; Self-test verifying UTF-8 byte-string semantics for `len`/`at`/`byte`/`sub` under Python/Node and
 ;; confirming a `nil` `case` key never matches.
@@ -1176,19 +1257,26 @@
                "(def cs (x) (case x ((1 2) 1) (nil 0) (else 9)))\n"
                "(def cm (x) (case x (nil 0) (else 3)))\n")))
     (xar-with-parsed "bytes-and-nil-case" forms src
-      (xar-st-m-render forms ((py "py") (js "js") (rs "rust")) (let* ((pyb (xar-which-cached "python3" td))
-                   (nodeb (xar-which-cached "node" td))
-                   (pr (if (equal pyb "")
-                         (progn (xar-skip "python3" "bytes-and-nil-case python execution" (cat td "/x")) (list 0 "[6, 195, 195, 3] 9 3 1 1 9" ""))
-                         (sys-exec (list pyb "-") (cat py "\nprint(main(), cs(None), cm(None), cs(1), cs(2), cs(5))\n"))))
-                   (jr (if (equal nodeb "")
-                         (progn (xar-skip "node" "bytes-and-nil-case javascript execution" (cat td "/x")) (list 0 "6,195,195,3 9 3 1 1 9" ""))
-                         (sys-exec (list nodeb "-") (cat js "\nconsole.log(main().join(\",\"), String(cs(null)), String(cm(null)), String(cs(1n)), String(cs(2n)), String(cs(5n)));\n"))))
-                   (ok (and (fx= (car pr) 0) (equal (xar-trim (cadr pr)) "[6, 195, 195, 3] 9 3 1 1 9") (fx= (car jr) 0) (equal (xar-trim (cadr jr)) "6,195,195,3 9 3 1 1 9") (not (xar-str-contains-p py "case None")) (not (xar-str-contains-p js "case null")) (xar-st-m-chk rs (:has "approximate: byte-string sub") (:no "None =>")))))
-              (xar-st-report "bytes-and-nil-case" ok
-                (if ok
-                  "py/js len/at/byte/sub use UTF-8 byte semantics; rust marks sub approximate; nil case key never matches"
-                  (cat "py=" (xar-trim (cadr pr)) " " (xar-trim (nth 2 pr)) " js=" (xar-trim (cadr jr)) " " (xar-trim (nth 2 jr))))))))))
+      (xar-st-m-render forms ((py "py") (js "js") (rs "rust"))
+        (let ((pyb (xar-which-cached "python3" td))
+              (nodeb (xar-which-cached "node" td)))
+          (bind (py-run py-det)
+            (xar-exec-expect "python3" pyb (list pyb "-")
+              (cat py "\nprint(main(), cs(None), cm(None), cs(1), cs(2), cs(5))\n")
+              "[6, 195, 195, 3] 9 3 1 1 9" "bytes-and-nil-case python execution" (cat td "/x"))
+            (bind (js-run js-det)
+              (xar-exec-expect "node" nodeb (list nodeb "-")
+                (cat js "\nconsole.log(main().join(\",\"), String(cs(null)), String(cm(null)), String(cs(1n)), String(cs(2n)), String(cs(5n)));\n")
+                "6,195,195,3 9 3 1 1 9" "bytes-and-nil-case javascript execution" (cat td "/x"))
+              (let ((ok (and py-run js-run
+                             (not (xar-str-contains-p py "case None"))
+                             (not (xar-str-contains-p js "case null"))
+                             (xar-st-m-chk rs (:has "approximate: byte-string sub") (:no "None =>")))))
+                (xar-st-report "bytes-and-nil-case" ok
+                  (if ok
+                    (cat "py/js len/at/byte/sub use UTF-8 byte semantics; rust marks sub approximate; nil case key never matches"
+                         (xar-live-skip-note py-det js-det))
+                    (cat "py=" py-det " js=" js-det)))))))))))
 
 ;; Self-test verifying that `let`/`par-let` bindings never capture outer top-level or imported module
 ;; defs and deduplicate across all 4 targets.
@@ -1233,15 +1321,15 @@
                "(print (demo))\n"
                "(print (ord))\n")))
     (xar-with-parsed "thread-last-render" forms src
-      (xar-st-m-render-src src forms ((py-out "py") (js-out "js") (rs-out "rust")) (let* ((cmp-out (xar-compact-src-rewrite src forms))
-                   (py-p (xar-path-join td "th.py"))
-                   (_w (write-file py-p py-out))
-                   (pyb (xar-which-cached "python3" td))
-                   (pr (if (equal pyb "")
-                         (progn (xar-skip "python3" "thread-last-render python execution" (cat td "/x")) (list 0 "15\n1\n2\n3\n85" ""))
-                         (sys-exec (list pyb py-p) "")))
-                   (_u (xar-safe-unlink py-p))
-                   (py-ok (and (fx= (car pr) 0) (equal (xar-trim (nth 1 pr)) "15\n1\n2\n3\n85")))
+      (xar-st-m-render-src src forms ((py-out "py") (js-out "js") (rs-out "rust"))
+        (let* ((cmp-out (xar-compact-src-rewrite src forms))
+               (py-p (xar-path-join td "th.py"))
+               (_w (write-file py-p py-out))
+               (pyb (xar-which-cached "python3" td)))
+          (bind (py-ok py-det)
+            (xar-exec-expect "python3" pyb (list pyb py-p) "" "15\n1\n2\n3\n85"
+              "thread-last-render python execution" (cat td "/x"))
+            (let* ((_u (xar-safe-unlink py-p))
                    (js-chk (xar-has-all js-out "__th_1" "inc("))
                    (rs-chk (xar-has-all rs-out "__th_1" "inc("))
                    (cmp-chk (xar-str-contains-p cmp-out "(->> 5 inc (- 20) inc)"))
@@ -1253,8 +1341,8 @@
                                  (not (xar-thread-step-ok-p '(let ((x 1)) x)))))
                    (ok (and py-ok js-chk rs-chk cmp-chk bad-chk)))
               (xar-st-report "thread-last-render" ok
-                (if ok "py=15,1,2,3,85 js/rs/compact/bad-step ok"
-                  (cat "py=" (xar-trim (nth 1 pr)) (xar-st-m-flags ("js" js-chk) ("rs" rs-chk) ("cmp" cmp-chk) ("bad" bad-chk)) ))))))))
+                (if ok (cat "py=15,1,2,3,85 js/rs/compact/bad-step ok" (xar-live-skip-note py-det ""))
+                  (cat "py=" py-det (xar-st-m-flags ("js" js-chk) ("rs" rs-chk) ("cmp" cmp-chk) ("bad" bad-chk))))))))))))
 
 ;; ---- Reader parity: the renderer reads source with the compiler's own reader (vector literals only re-shaped to the
 ;; renderer's (__xa_vec_lit ...) convention) and keeps its raw-text scanners (decl-case scan, compact rewrite) in step
@@ -1334,7 +1422,7 @@
          (cres (xar-parse-lisp clash-src)))
     (progn
       (if (null cp)
-        (print "[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
+        (xar-skip "tests/reader_corpus.aln" "reader-corpus" (cat td "/x"))
         (print (cat (if (null e2) "[PASS] " "[FAIL] ") "reader-corpus " cp (if (null e2) "" (cat ": " e2)))))
       (let ((ok1 (null e1))
             (ok2 (null e2)))
@@ -1440,19 +1528,23 @@
     (if (null (car pres))
       (xar-st-report "symbol-case-keys" nil (cdr pres))
       (let ((forms (cdr pres)))
-        (xar-st-m-render forms ((py "py") (js "js") (ts "ts") (rs "rust")) (let* ((pyb (xar-which-cached "python3" td))
-                       (nodeb (xar-which-cached "node" td))
-                       (pr (if (equal pyb "")
-                             (progn (xar-skip "python3" "symbol-case-keys python execution" (cat td "/x")) (list 0 want ""))
-                             (sys-exec (list pyb "-") (cat py "\nprint(\",\".join(map(str, main())))\n"))))
-                       (jr (if (equal nodeb "")
-                             (progn (xar-skip "node" "symbol-case-keys javascript execution" (cat td "/x")) (list 0 (cat want " 0,0,0,12,0,-7,5,0") ""))
-                             (sys-exec (list nodeb "-") (cat js "\nconsole.log(main().map(String).join(\",\"), ints().map(String).join(\",\"));\n"))))
-                       (ok (and (fx= (car pr) 0) (equal (xar-trim (cadr pr)) want) (fx= (car jr) 0) (equal (xar-trim (cadr jr)) (cat want " 0,0,0,12,0,-7,5,0")) (xar-has-all ts "const sym = (s: string): symbol => Symbol.for(s)" "case sym(\"a\"):") (xar-st-m-chk rs (:has "== sym(\"a\")") (:no "const sym")))))
+        (xar-st-m-render forms ((py "py") (js "js") (ts "ts") (rs "rust"))
+          (let ((pyb (xar-which-cached "python3" td))
+                (nodeb (xar-which-cached "node" td)))
+            (bind (py-run py-det)
+              (xar-exec-expect "python3" pyb (list pyb "-") (cat py "\nprint(\",\".join(map(str, main())))\n")
+                want "symbol-case-keys python execution" (cat td "/x"))
+              (bind (js-run js-det)
+                (xar-exec-expect "node" nodeb (list nodeb "-") (cat js "\nconsole.log(main().map(String).join(\",\"), ints().map(String).join(\",\"));\n")
+                  (cat want " 0,0,0,12,0,-7,5,0") "symbol-case-keys javascript execution" (cat td "/x"))
+                (let ((ok (and py-run js-run
+                               (xar-has-all ts "const sym = (s: string): symbol => Symbol.for(s)" "case sym(\"a\"):")
+                               (xar-st-m-chk rs (:has "== sym(\"a\")") (:no "const sym")))))
                   (xar-st-report "symbol-case-keys" ok
                     (if ok
-                      "symbol case keys (single and list) and a non-last t/else default behave as in Alien under python3/node; js int skips only space/tab/CR/LF (VT, FF, leading NUL give 0; embedded NUL stops the number)"
-                      (cat "py=" (xar-trim (cadr pr)) " " (xar-trim (nth 2 pr)) " js=" (xar-trim (cadr jr)) " " (xar-trim (nth 2 jr)))))))))))
+                      (cat "symbol case keys (single and list) and a non-last t/else default behave as in Alien under python3/node; js int skips only space/tab/CR/LF (VT, FF, leading NUL give 0; embedded NUL stops the number)"
+                           (xar-live-skip-note py-det js-det))
+                      (cat "py=" py-det " js=" js-det))))))))))))
 
 ;; Self-test verifying `;;` docblock preservation, escaping, indentation, `--annotate` interplay, and banner/header filtering across py/js/ts/rust.
 (def xar-st-docblocks (td) (!io !fs !exec)
@@ -1755,54 +1847,53 @@
                                                 " + '|' + _chk(() => al_vec_get_or('hello', 0n, -1n))"
                                                 " + '|' + _chk(() => al_map_get_or([0n, 20n], 0n, 99n))"
                                                 " + '|' + _chk(() => al_list_head_or('abc', -1n))"
-                                                " + '|' + _chk(() => al_list_head_or(42n, -1n)));\n"))
-                                   (pr (if (equal pyb "")
-                                         (progn (xar-skip "python3" "containers-and-helpers python" (cat td "/x")) (list 0 py-want ""))
-                                         (sys-exec (list pyb "-") py-drv)))
-                                   (jr (if (equal nodeb "")
-                                         (progn (xar-skip "node" "containers-and-helpers node" (cat td "/x")) (list 0 js-want ""))
-                                         (sys-exec (list nodeb "-") js-drv)))
-                                   (py-ok (and (fx= (car pr) 0) (equal (xar-trim (cadr pr)) py-want)
-                                               (xar-has-all py "pv: list[int]" "uv: list[str]" "um: dict[str, int]" "pr: tuple[str, int]"
-                                                 "u: list[int] = v  # !unique" "try_parse_lisp(s)")))
-                                   (js-ok (and (fx= (car jr) 0) (equal (xar-trim (cadr jr)) js-want)
-                                               (xar-str-contains-p js "tryParseLisp(s)")))
-                                   (ts-ok (xar-has-all ts "pv: readonly bigint[]" "uv: readonly string[]" "um: ReadonlyMap<string, bigint>"
-                                            "pr: [string, bigint]"
-                                            "nested: readonly (readonly bigint[])[]"
-                                            "const u: readonly bigint[] = v; // !unique" "al_map_get_or"
-                                            "al_vec_get_or" "al_list_head_or"))
-                                   (rs-ok (xar-has-all rs "pv: Vec<i64>" "uv: Vec<String>" "um: HashMap<String, i64>" "pr: (String, i64)"
-                                            "let u: Vec<i64> = v; // !unique" "try_parse_lisp(s)"))
-                                   (go-ok (and go-fmt-ok
-                                               (xar-has-all go-out "Pv []int64" "Uv []string" "Um map[string]int64" "Nested [][]int64" "alMapGetOr("
-                                                 "alVecGetOr(" "alListHeadOr(" "tryParseLisp(s)")))
-                                   (erl-ok (and erlc-ok
-                                                (xar-has-all erl-out "list(integer())" "#{string() => integer()}" "al_map_get_or(" "al_vec_get_or("
-                                                  "al_list_head_or(" "al_try_parse_lisp(S)")))
-                                   (cmp-re (xar-parse-lisp cmp))
-                                   (sh-ok (and (xar-st-compact-shadow-kept-p "(defmacro get-or (m k d) 0)\n(def f (m) (map-get-or m \"a\" 1))\n")
-                                               (xar-st-compact-shadow-kept-p "(data D (get-or (x i64)))\n(def f (m) (map-get-or m \"a\" 1))\n")
-                                               (xar-st-compact-shadow-kept-p "(struct get (or i64))\n(def f (m) (map-get-or m \"a\" 1))\n")
-                                               (xar-st-compact-shadow-kept-p "(import ext :only (get-or))\n(def f (m) (map-get-or m \"a\" 1))\n")))
-                                   (cmp-ok (and (not (null (car cmp-re)))
-                                                (xar-has-all cmp "(pvec i64)" "(!vec i64)" "(!map str i64)" "(get-or m" "(vec-get-or u" "(pvec-get-or p"
-                                                  "(list-head-or xs" "(try-parse-lisp s)")
-                                                sh-ok))
-                                   (ok (and py-ok js-ok ts-ok rs-ok go-ok erl-ok cmp-ok))
-                                   (ok-orig (xar-st-report "containers-and-helpers" ok
-                                              (if ok
-                                                "pvec/!vec/!map types, @unique comments, py/js/go/erl container+index guards, gofmt+erlc, compact shadow guards ok"
-                                                (cat "py=" (str py-ok) ":" (xar-trim (cadr pr)) " " (xar-trim (nth 2 pr))
-                                                     " js=" (str js-ok) ":" (xar-trim (cadr jr)) " " (xar-trim (nth 2 jr))
-                                                     " ts=" (str ts-ok) " rs=" (str rs-ok)
-                                                     " go=" (str go-ok) ":" go-fmt-err
-                                                     " erl=" (str erl-ok) ":" erlc-err
-                                                     " cmp=" (str cmp-ok) " sh=" (str sh-ok)))))
-                                   (ok-t15 (xar-t15-test-run td))
-                                   (ok-t18b (xar-t18b-test-run td))
-                                   (ok-t21a (xar-t21a-test-run td)))
-                              (and ok-orig ok-t15 ok-t18b ok-t21a)))))))))
+                                                " + '|' + _chk(() => al_list_head_or(42n, -1n)));\n")))
+                              (bind (py-run py-det)
+                                (xar-exec-expect "python3" pyb (list pyb "-") py-drv py-want "containers-and-helpers python" (cat td "/x"))
+                                (bind (js-run js-det)
+                                  (xar-exec-expect "node" nodeb (list nodeb "-") js-drv js-want "containers-and-helpers node" (cat td "/x"))
+                                  (let* ((py-ok (and py-run
+                                                     (xar-has-all py "pv: list[int]" "uv: list[str]" "um: dict[str, int]" "pr: tuple[str, int]"
+                                                       "u: list[int] = v  # !unique" "try_parse_lisp(s)")))
+                                         (js-ok (and js-run
+                                                     (xar-str-contains-p js "tryParseLisp(s)")))
+                                         (ts-ok (xar-has-all ts "pv: readonly bigint[]" "uv: readonly string[]" "um: ReadonlyMap<string, bigint>"
+                                                  "pr: [string, bigint]"
+                                                  "nested: readonly (readonly bigint[])[]"
+                                                  "const u: readonly bigint[] = v; // !unique" "al_map_get_or"
+                                                  "al_vec_get_or" "al_list_head_or"))
+                                         (rs-ok (xar-has-all rs "pv: Vec<i64>" "uv: Vec<String>" "um: HashMap<String, i64>" "pr: (String, i64)"
+                                                  "let u: Vec<i64> = v; // !unique" "try_parse_lisp(s)"))
+                                         (go-ok (and go-fmt-ok
+                                                     (xar-has-all go-out "Pv []int64" "Uv []string" "Um map[string]int64" "Nested [][]int64" "alMapGetOr("
+                                                       "alVecGetOr(" "alListHeadOr(" "tryParseLisp(s)")))
+                                         (erl-ok (and erlc-ok
+                                                      (xar-has-all erl-out "list(integer())" "#{string() => integer()}" "al_map_get_or(" "al_vec_get_or("
+                                                        "al_list_head_or(" "al_try_parse_lisp(S)")))
+                                         (cmp-re (xar-parse-lisp cmp))
+                                         (sh-ok (and (xar-st-compact-shadow-kept-p "(defmacro get-or (m k d) 0)\n(def f (m) (map-get-or m \"a\" 1))\n")
+                                                     (xar-st-compact-shadow-kept-p "(data D (get-or (x i64)))\n(def f (m) (map-get-or m \"a\" 1))\n")
+                                                     (xar-st-compact-shadow-kept-p "(struct get (or i64))\n(def f (m) (map-get-or m \"a\" 1))\n")
+                                                     (xar-st-compact-shadow-kept-p "(import ext :only (get-or))\n(def f (m) (map-get-or m \"a\" 1))\n")))
+                                         (cmp-ok (and (not (null (car cmp-re)))
+                                                      (xar-has-all cmp "(pvec i64)" "(!vec i64)" "(!map str i64)" "(get-or m" "(vec-get-or u" "(pvec-get-or p"
+                                                        "(list-head-or xs" "(try-parse-lisp s)")
+                                                      sh-ok))
+                                         (ok (and py-ok js-ok ts-ok rs-ok go-ok erl-ok cmp-ok))
+                                         (ok-orig (xar-st-report "containers-and-helpers" ok
+                                                    (if ok
+                                                      (cat "pvec/!vec/!map types, @unique comments, py/js/go/erl container+index guards, gofmt+erlc, compact shadow guards ok"
+                                                           (xar-live-skip-note py-det js-det))
+                                                      (cat "py=" (str py-ok) ":" py-det
+                                                           " js=" (str js-ok) ":" js-det
+                                                           " ts=" (str ts-ok) " rs=" (str rs-ok)
+                                                           " go=" (str go-ok) ":" go-fmt-err
+                                                           " erl=" (str erl-ok) ":" erlc-err
+                                                           " cmp=" (str cmp-ok) " sh=" (str sh-ok)))))
+                                         (ok-t15 (xar-t15-test-run td))
+                                         (ok-t18b (xar-t18b-test-run td))
+                                         (ok-t21a (xar-t21a-test-run td)))
+                                    (and ok-orig ok-t15 ok-t18b ok-t21a))))))))))))
 
 ;; R4-10: match or-patterns with bindings (py/js/ts/rust + expr + guarded), nested cons-patterns, Rust non-ADT fallback.
 (def xar-st-r4-10-match (td) (!io !fs !exec)
@@ -1819,36 +1910,34 @@
       (let ((forms (cdr pres)))
         (xar-st-m-render forms ((py "py") (js "js") (ts "ts") (rs "rust"))
           (xar-with-py-js-check td "r410" py js py-ok py-err js-ok js-err
-                  (let* ((pyb (xar-which-cached "python3" td))
-                         (nodeb (xar-which-cached "node" td))
-                         (py-want "7 7 7 0 8 8 [1, 2, [3, 4]] [9] empty other [10, 20, 30] nope")
-                         (pr (if (equal pyb "")
-                               (progn (xar-skip "python3" "r4-10 python execution" (cat td "/x")) (list 0 py-want ""))
-                               (sys-exec (list pyb "-")
-                                 (cat py
-                                      "\nprint(f(A(10, 3)), f(B(3, 10)), fg(A(10, 3)), fg(B(10, 3)), "
-                                      "fexpr(A(10, 3)), fexpr(B(3, 10)), "
-                                      "g([1, 2, 3, 4]), g([9]), g(None), g(42), g2([10, 20, 30]), g2([10]))\n"))))
-                         (js-want "7,7,7,0,8,8")
-                         (jr (if (equal nodeb "")
-                               (progn (xar-skip "node" "r4-10 node execution" (cat td "/x")) (list 0 js-want ""))
-                               (sys-exec (list nodeb "-")
-                                 (cat js
-                                      "\nconsole.log([f(A(10n, 3n)), f(B(3n, 10n)), fg(A(10n, 3n)), fg(B(10n, 3n)), "
-                                      "fexpr(A(10n, 3n)), fexpr(B(3n, 10n))].map(String).join(\",\"));\n"))))
-                         (py-run (and (fx= (car pr) 0) (equal (xar-trim (cadr pr)) py-want)))
-                         (js-run (and (fx= (car jr) 0) (equal (xar-trim (cadr jr)) js-want)))
-                         (rs-ok (xar-st-m-chk rs (:has "E::A(x, y) | E::B(y, x) =>" "is_pair(__xar_m)" ".is_none()") (:no "y_2" "x_2" "===" "null")))
-                         (ts-ok (xar-has-all ts "const x = __xar_m.x;" "const y = __xar_m.y;"))
-                         (py-txt (xar-st-m-chk py (:has "case A(x, y) | B(y, x):" "case [a, b, *rest]:") (:no "*[")))
-                         (ok (and py-ok js-ok py-run js-run rs-ok ts-ok py-txt)))
-                    (xar-st-report "r4-10-match-or-cons-rust" ok
-                      (if ok
-                        "or-pattern bindings (py/js/ts/rust + guarded + expr), flattened cons patterns, Rust non-ADT fallback ok"
-                        (cat (xar-st-m-okstrs ("py_ok" py-ok py-err) ("js_ok" js-ok js-err))
-                             " py_run=" (xar-trim (cadr pr)) " " (xar-trim (nth 2 pr))
-                             " js_run=" (xar-trim (cadr jr)) " " (xar-trim (nth 2 jr))
-                             (xar-st-m-flags ("rs" rs-ok) ("ts" ts-ok) ("py_txt" py-txt)) ))))))))))
+                  (let ((pyb (xar-which-cached "python3" td))
+                        (nodeb (xar-which-cached "node" td))
+                        (py-want "7 7 7 0 8 8 [1, 2, [3, 4]] [9] empty other [10, 20, 30] nope")
+                        (js-want "7,7,7,0,8,8"))
+                    (bind (py-run py-det)
+                      (xar-exec-expect "python3" pyb (list pyb "-")
+                        (cat py
+                             "\nprint(f(A(10, 3)), f(B(3, 10)), fg(A(10, 3)), fg(B(10, 3)), "
+                             "fexpr(A(10, 3)), fexpr(B(3, 10)), "
+                             "g([1, 2, 3, 4]), g([9]), g(None), g(42), g2([10, 20, 30]), g2([10]))\n")
+                        py-want "r4-10 python execution" (cat td "/x"))
+                      (bind (js-run js-det)
+                        (xar-exec-expect "node" nodeb (list nodeb "-")
+                          (cat js
+                               "\nconsole.log([f(A(10n, 3n)), f(B(3n, 10n)), fg(A(10n, 3n)), fg(B(10n, 3n)), "
+                               "fexpr(A(10n, 3n)), fexpr(B(3n, 10n))].map(String).join(\",\"));\n")
+                          js-want "r4-10 node execution" (cat td "/x"))
+                        (let* ((rs-ok (xar-st-m-chk rs (:has "E::A(x, y) | E::B(y, x) =>" "is_pair(__xar_m)" ".is_none()") (:no "y_2" "x_2" "===" "null")))
+                               (ts-ok (xar-has-all ts "const x = __xar_m.x;" "const y = __xar_m.y;"))
+                               (py-txt (xar-st-m-chk py (:has "case A(x, y) | B(y, x):" "case [a, b, *rest]:") (:no "*[")))
+                               (ok (and py-ok js-ok py-run js-run rs-ok ts-ok py-txt)))
+                          (xar-st-report "r4-10-match-or-cons-rust" ok
+                            (if ok
+                              (cat "or-pattern bindings (py/js/ts/rust + guarded + expr), flattened cons patterns, Rust non-ADT fallback ok"
+                                   (xar-live-skip-note py-det js-det))
+                              (cat (xar-st-m-okstrs ("py_ok" py-ok py-err) ("js_ok" js-ok js-err))
+                                   " py_run=" py-det " js_run=" js-det
+                                   (xar-st-m-flags ("rs" rs-ok) ("ts" ts-ok) ("py_txt" py-txt)))))))))))))))
 
 ;; Tests whether rendering a parsed program in `lang` fails closed (raises) instead of producing output.
 (def xar-st-render-raises-p (forms lang) !try
@@ -1890,32 +1979,30 @@
             (aforms (cdr ares)))
         (xar-st-m-render forms ((py "py") (js "js")) (xar-st-m-render gforms ((rs "rust") (er "erl") (go "go"))
           (xar-with-py-js-check td "elsepat" py js py-ok py-err js-ok js-err
-                    (let* ((pyb (xar-which-cached "python3" td))
-                           (nodeb (xar-which-cached "node" td))
-                           (py-want "[99, 4, 1, 5, 8] 0 3 0")
-                           (pr (if (equal pyb "")
-                                 (progn (xar-skip "python3" "else-pattern python execution" (cat td "/x")) (list 0 py-want ""))
-                                 (sys-exec (list pyb "-") (cat py "\nprint(f(), g(0, 5), g(3, 0), g(0, 0))\n"))))
-                           (js-want "99,4,1,5,8 0 3 0")
-                           (jr (if (equal nodeb "")
-                                 (progn (xar-skip "node" "else-pattern node execution" (cat td "/x")) (list 0 js-want ""))
-                                 (sys-exec (list nodeb "-")
-                                   (cat js "\nconsole.log([f().map(String).join(\",\"), g(0n, 5n), g(3n, 0n), g(0n, 0n)].map(String).join(\" \"));\n"))))
-                           (py-run (and (fx= (car pr) 0) (equal (xar-trim (cadr pr)) py-want)))
-                           (js-run (and (fx= (car jr) 0) (equal (xar-trim (cadr jr)) js-want)))
-                           (rs-ok (not (xar-str-contains-p rs "WrapElse(_)")))
-                           (er-ok (not (xar-str-contains-p er "{wrapelse, _} -> Else")))
-                           (go-ok (xar-has-all go "if __xar_v, ok := __xar_m.(" "else__2 := __xar_v.Item" "return else__2"))
-                           (rej-asym (xar-st-render-raises-all-p aforms (list "py" "js" "ts" "rust" "go" "erl")))
-                           (rej-guard (xar-st-render-raises-all-p forms (list "rust" "erl")))
-                           (ok (and py-ok js-ok py-run js-run rs-ok er-ok go-ok rej-asym rej-guard)))
-                      (xar-st-report "else-or-pattern-semantics" ok
-                        (if ok
-                          "nested else binds and top-level else stays the catch-all (py/js live, rust/erl/go text); asymmetric or and unfaithful guarded rust/erl binding ors fail closed"
-                          (cat (xar-st-m-okstrs ("py_ok" py-ok py-err) ("js_ok" js-ok js-err))
-                               " py_run=" (xar-trim (cadr pr)) " " (xar-trim (nth 2 pr))
-                               " js_run=" (xar-trim (cadr jr)) " " (xar-trim (nth 2 jr))
-                               (xar-st-m-flags ("rs" rs-ok) ("erl" er-ok) ("go" go-ok) ("rej_asym" rej-asym) ("rej_guard" rej-guard)) )))))))))))
+                    (let ((pyb (xar-which-cached "python3" td))
+                          (nodeb (xar-which-cached "node" td))
+                          (py-want "[99, 4, 1, 5, 8] 0 3 0")
+                          (js-want "99,4,1,5,8 0 3 0"))
+                      (bind (py-run py-det)
+                        (xar-exec-expect "python3" pyb (list pyb "-") (cat py "\nprint(f(), g(0, 5), g(3, 0), g(0, 0))\n")
+                          py-want "else-pattern python execution" (cat td "/x"))
+                        (bind (js-run js-det)
+                          (xar-exec-expect "node" nodeb (list nodeb "-")
+                            (cat js "\nconsole.log([f().map(String).join(\",\"), g(0n, 5n), g(3n, 0n), g(0n, 0n)].map(String).join(\" \"));\n")
+                            js-want "else-pattern node execution" (cat td "/x"))
+                          (let* ((rs-ok (not (xar-str-contains-p rs "WrapElse(_)")))
+                                 (er-ok (not (xar-str-contains-p er "{wrapelse, _} -> Else")))
+                                 (go-ok (xar-has-all go "if __xar_v, ok := __xar_m.(" "else__2 := __xar_v.Item" "return else__2"))
+                                 (rej-asym (xar-st-render-raises-all-p aforms (list "py" "js" "ts" "rust" "go" "erl")))
+                                 (rej-guard (xar-st-render-raises-all-p forms (list "rust" "erl")))
+                                 (ok (and py-ok js-ok py-run js-run rs-ok er-ok go-ok rej-asym rej-guard)))
+                            (xar-st-report "else-or-pattern-semantics" ok
+                              (if ok
+                                (cat "nested else binds and top-level else stays the catch-all (py/js live, rust/erl/go text); asymmetric or and unfaithful guarded rust/erl binding ors fail closed"
+                                     (xar-live-skip-note py-det js-det))
+                                (cat (xar-st-m-okstrs ("py_ok" py-ok py-err) ("js_ok" js-ok js-err))
+                                     " py_run=" py-det " js_run=" js-det
+                                     (xar-st-m-flags ("rs" rs-ok) ("erl" er-ok) ("go" go-ok) ("rej_asym" rej-asym) ("rej_guard" rej-guard))))))))))))))))
 
 ;; R4-11: live py + node execution parity for nil/bool predicates, al_eq/al_equal/al_div/al_int, 0-ary (+)/(*), fxshl/fxshr & 63.
 (def xar-st-r4-11-sem (td) (!io !fs !exec)
@@ -1939,29 +2026,26 @@
       (let ((forms (cdr pres)))
         (xar-st-m-render forms ((py "py") (js "js") (ts "ts"))
           (xar-with-py-js-check td "r411" py js py-ok py-err js-ok js-err
-                (let* ((pyb (xar-which-cached "python3" td))
-                       (nodeb (xar-which-cached "node" td))
-                       (py-want "[None, None, True, True, None, 2.5, -2.5, -4, 1, 0, -8, 0, 1, 5, None, True, 12, 0, -3, None, True, 1, 20, 30] [1, 3, 9, 9]")
-                       (pr (if (equal pyb "")
-                             (progn (xar-skip "python3" "r4-11 python execution" (cat td "/x")) (list 0 py-want ""))
-                             (sys-exec (list pyb "-")
-                               (cat py "\nprint(f(), [cstmt(None), cstmt(0), cstmt(True), cstmt(1.0)])\n"))))
-                       (js-want "null,null,true,true,null,2.5,-2.5,-4,1,0,-8,0,1,5,null,true,12,0,-3,null,true,1,20,30 1,3,9,9")
-                       (jr (if (equal nodeb "")
-                             (progn (xar-skip "node" "r4-11 node execution" (cat td "/x")) (list 0 js-want ""))
-                             (sys-exec (list nodeb "-")
-                               (cat js "\nconsole.log(f().map(String).join(\",\"), [cstmt(null), cstmt(0n), cstmt(true), cstmt(1.0)].map(String).join(\",\"));\n"))))
-                       (py-run (and (fx= (car pr) 0) (equal (xar-trim (cadr pr)) py-want)))
-                       (js-run (and (fx= (car jr) 0) (equal (xar-trim (cadr jr)) js-want)))
-                       (ts-ok (xar-has-all ts "0n" "1n" "al_bool" "al_eq" "al_equal" "& 63n"))
-                       (ok (and py-ok js-ok py-run js-run ts-ok)))
-                  (xar-st-report "r4-11-sem-parity" ok
-                    (if ok
-                      "py/js/ts nil/bool predicates, al_eq/al_equal/al_div/al_int, 0-ary (+)/(*), fxshl/fxshr & 63 match Alien"
-                      (cat (xar-st-m-okstrs ("py_ok" py-ok py-err) ("js_ok" js-ok js-err))
-                           " py=" (xar-trim (cadr pr)) " " (xar-trim (nth 2 pr))
-                           " js=" (xar-trim (cadr jr)) " " (xar-trim (nth 2 jr))
-                           " ts=" (xar-st-m-tf ts-ok)))))))))))
+                (let ((pyb (xar-which-cached "python3" td))
+                      (nodeb (xar-which-cached "node" td))
+                      (py-want "[None, None, True, True, None, 2.5, -2.5, -4, 1, 0, -8, 0, 1, 5, None, True, 12, 0, -3, None, True, 1, 20, 30] [1, 3, 9, 9]")
+                      (js-want "null,null,true,true,null,2.5,-2.5,-4,1,0,-8,0,1,5,null,true,12,0,-3,null,true,1,20,30 1,3,9,9"))
+                  (bind (py-run py-det)
+                    (xar-exec-expect "python3" pyb (list pyb "-")
+                      (cat py "\nprint(f(), [cstmt(None), cstmt(0), cstmt(True), cstmt(1.0)])\n")
+                      py-want "r4-11 python execution" (cat td "/x"))
+                    (bind (js-run js-det)
+                      (xar-exec-expect "node" nodeb (list nodeb "-")
+                        (cat js "\nconsole.log(f().map(String).join(\",\"), [cstmt(null), cstmt(0n), cstmt(true), cstmt(1.0)].map(String).join(\",\"));\n")
+                        js-want "r4-11 node execution" (cat td "/x"))
+                      (let* ((ts-ok (xar-has-all ts "0n" "1n" "al_bool" "al_eq" "al_equal" "& 63n"))
+                             (ok (and py-ok js-ok py-run js-run ts-ok)))
+                        (xar-st-report "r4-11-sem-parity" ok
+                          (if ok
+                            (cat "py/js/ts nil/bool predicates, al_eq/al_equal/al_div/al_int, 0-ary (+)/(*), fxshl/fxshr & 63 match Alien"
+                                 (xar-live-skip-note py-det js-det))
+                            (cat (xar-st-m-okstrs ("py_ok" py-ok py-err) ("js_ok" js-ok js-err))
+                                 " py=" py-det " js=" js-det " ts=" (xar-st-m-tf ts-ok))))))))))))))
 
 ;; Rev-FixR5R4Tools H5, M1, M3, M4, L1, L2: live Python + Node parity for numeric match patterns,
 ;; dict-key al_equal, shadowed-builtin expr-mode :when guards, IEEE 754 f64 div-by-zero, *rest -> None, and strict `=`.
@@ -1998,29 +2082,26 @@
       (let ((forms (cdr pres)))
         (xar-st-m-render forms ((py "py") (js "js"))
           (xar-with-py-js-check td "revp" py js py-ok py-err js-ok js-err
-              (let* ((pyb (xar-which-cached "python3" td))
-                     (nodeb (xar-which-cached "node" td))
-                     (py-want "[other, fone, one, other, zero, None, None, True, 15, 15, 10, None, None, True, True, 0, 0, inf, -inf, -inf, inf, None] [two, 1, 2] [1, 2, [3]] [9, True, None]")
-                     (pr (if (equal pyb "")
-                           (progn (xar-skip "python3" "rev-parity python execution" (cat td "/x")) (list 0 py-want ""))
-                           (sys-exec (list pyb "-")
-                             (cat py "\nprint(sem_extra(), mcons([1, 2]), mcons([1, 2, 3]), mcons_tail([9]))\n"))))
-                     (js-want "Symbol(other),Symbol(fone),Symbol(one),Symbol(other),Symbol(zero),null,null,true,15,15,10,null,null,true,true,0,0,Infinity,-Infinity,-Infinity,Infinity,null")
-                     (jr (if (equal nodeb "")
-                           (progn (xar-skip "node" "rev-parity node execution" (cat td "/x")) (list 0 js-want ""))
-                           (sys-exec (list nodeb "-")
-                             (cat js "\nconsole.log(semExtra().map(String).join(\",\"));\n"))))
-                     (py-run (and (fx= (car pr) 0) (equal (xar-trim (cadr pr)) py-want)))
-                     (js-run (and (fx= (car jr) 0) (equal (xar-trim (cadr jr)) js-want)))
-                     (py-txt (xar-st-m-chk py (:has "al_num_eq(" "rest = rest or None") (:no "case 1:")))
-                     (ok (and py-ok js-ok py-run js-run py-txt)))
-                (xar-st-report "rev-h5-m1-m3-m4-l1-l2" ok
-                  (if ok
-                    "H5 numeric match, M1 dict-key al_equal, M3 shadowed expr guard, M4 IEEE f64/0, L1 *rest->None, L2 strict = ok"
-                    (cat (xar-st-m-okstrs ("py_ok" py-ok py-err) ("js_ok" js-ok js-err))
-                         " py=" (xar-trim (cadr pr)) " " (xar-trim (nth 2 pr))
-                         " js=" (xar-trim (cadr jr)) " " (xar-trim (nth 2 jr))
-                         " txt=" (xar-st-m-tf py-txt)))))))))))
+              (let ((pyb (xar-which-cached "python3" td))
+                    (nodeb (xar-which-cached "node" td))
+                    (py-want "[other, fone, one, other, zero, None, None, True, 15, 15, 10, None, None, True, True, 0, 0, inf, -inf, -inf, inf, None] [two, 1, 2] [1, 2, [3]] [9, True, None]")
+                    (js-want "Symbol(other),Symbol(fone),Symbol(one),Symbol(other),Symbol(zero),null,null,true,15,15,10,null,null,true,true,0,0,Infinity,-Infinity,-Infinity,Infinity,null"))
+                (bind (py-run py-det)
+                  (xar-exec-expect "python3" pyb (list pyb "-")
+                    (cat py "\nprint(sem_extra(), mcons([1, 2]), mcons([1, 2, 3]), mcons_tail([9]))\n")
+                    py-want "rev-parity python execution" (cat td "/x"))
+                  (bind (js-run js-det)
+                    (xar-exec-expect "node" nodeb (list nodeb "-")
+                      (cat js "\nconsole.log(semExtra().map(String).join(\",\"));\n")
+                      js-want "rev-parity node execution" (cat td "/x"))
+                    (let* ((py-txt (xar-st-m-chk py (:has "al_num_eq(" "rest = rest or None") (:no "case 1:")))
+                           (ok (and py-ok js-ok py-run js-run py-txt)))
+                      (xar-st-report "rev-h5-m1-m3-m4-l1-l2" ok
+                        (if ok
+                          (cat "H5 numeric match, M1 dict-key al_equal, M3 shadowed expr guard, M4 IEEE f64/0, L1 *rest->None, L2 strict = ok"
+                               (xar-live-skip-note py-det js-det))
+                          (cat (xar-st-m-okstrs ("py_ok" py-ok py-err) ("js_ok" js-ok js-err))
+                               " py=" py-det " js=" js-det " txt=" (xar-st-m-tf py-txt))))))))))))))
 
 ;; Sol-5: compact mode must track quasiquote/unquote nesting depth and decode pipe-escaped binders like |cat|.
 (def xar-st-sol-5-compact () !io
@@ -2083,7 +2164,7 @@
                             (bind (erlc-ok erlc-err) (xar-validate-erl ep td)
                               (let* ((pyb (xar-which-cached "python3" td))
                                      (pyc-res (if (equal pyb "")
-                                                (progn (xar-skip "python3" "wave2-edge python compile" (cat td "/x")) (list 0 "" ""))
+                                                (progn (xar-skip "python3" "wave2-edge python compile" (cat td "/x")) (list 0 "" "SKIPPED"))
                                                 (sys-exec (list pyb "-c"
                                                             "import sys; compile(open(sys.argv[1]).read(), sys.argv[1], 'exec')"
                                                             pyp)

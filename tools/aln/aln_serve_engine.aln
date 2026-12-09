@@ -1,0 +1,458 @@
+;;; tools/aln/aln_serve_engine.aln -- In-process inference engine behind aln_serve_daemon.
+;;;
+;;; The daemon's HTTP front runs under --acr, which cannot link `extern-c`, so batched inference runs
+;;; in this separate native process through lib/ml/runtime_ffi.aln. It loads dense MLP models from the
+;;; paths named on its own command line, then answers one request line per response line on
+;;; stdin/stdout. Requests never carry paths or executables:
+;;;   PING <seq>                          -> OK <seq> pong
+;;;   INFO <seq>                          -> OK <seq> <json model list>
+;;;   PREDICT <seq> <model> <rows> <csv>  -> OK <seq> <version> <row>;<row>;...  (a JSON array per row, or
+;;;                                          null for a row whose outputs are not finite)
+;;;   RELOAD <seq> <model>                -> OK <seq> <json model info>           (re-reads the registered path)
+;;; Any failure answers ERR <seq> <http-status> <message>. EOF on stdin shuts the runtime down.
+;;;
+;;; Build (see tools/aln/README.md):
+;;;   build/alien -O2 --lib-dir lib --file tools/aln/aln_serve_engine.aln \
+;;;     --link-exe build/aln/aln_serve_engine --link-lib alien_ml_rt --link-dir ext/ml/build
+
+(import ml.runtime_ffi :as rf)
+(import sjson :as j)
+(import cli :as cli)
+(import str :as s)
+
+;; ---------------------------------------------------------------------------
+;; Limits and model representation
+;; ---------------------------------------------------------------------------
+
+;; Largest accepted model file; bounds parse memory well below the runtime string limit.
+(def- max-model-bytes () -> i64 67108864)
+
+;; Largest accepted layer width or input width.
+(def- max-dim () -> i64 65536)
+
+;; Largest accepted layer count.
+(def- max-layers () -> i64 64)
+
+;; Largest accepted total parameter count (weights plus biases) per model.
+(def- max-params () -> i64 16777216)
+
+;; Largest finite f32 magnitude; larger inputs or weights would overflow when narrowed to f32.
+(def- f32-max () -> f64 3.4028234663852886e38)
+
+;; One validated host-side dense layer: weight is row-major k x n, bias has n lanes.
+(struct LayerSpec
+  (k i64)
+  (n i64)
+  (act str)
+  (w f64-vec)
+  (b f64-vec))
+
+;; One dense layer resident in the runtime: device handles for weight and bias.
+(struct Layer
+  (k i64)
+  (n i64)
+  (act str)
+  (w i64)
+  (b i64))
+
+;; A registered model: its fixed path, load version, shape, and resident layers.
+(struct Model
+  (name str)
+  (path str)
+  (version i64)
+  (in-dim i64)
+  (out-dim i64)
+  (params i64)
+  (layers (list Layer)))
+
+;; Engine state threaded through the request loop.
+(struct Engine
+  (sess rf/RtFfiSession)
+  (max-rows i64)
+  (models (map str Model)))
+
+;; ---------------------------------------------------------------------------
+;; Pure validation helpers
+;; ---------------------------------------------------------------------------
+
+;; Replaces CR and LF with spaces so an error message always fits on one protocol line.
+(def- one-line ((msg str)) -> str
+  (string-join (s/split-char (string-join (s/split-char msg 13) " ") 10) " "))
+
+;; Builds an ERR protocol reply with an HTTP status code.
+(def- err-line ((code i64) (msg str)) -> str
+  (cat "ERR " (str code) " " (one-line msg)))
+
+;; Returns t when v is neither NaN nor infinite (v - v is NaN exactly for those).
+(def- finite-p ((v f64)) -> bool
+  (f64= (f64- v v) 0.0))
+
+;; Returns the f64 value of a JSON number that is finite and within f32 range, else nil.
+(def- feature-value ((v any)) -> (? f64)
+  (if (or (f64p v) (numberp v))
+    (let ((fv (f64 v)))
+      (if (and (finite-p fv) (not (f64> fv (f32-max))) (not (f64< fv (f64- 0.0 (f32-max))))) fv nil))
+    nil))
+
+;; Returns t when v is an exact integer in [lo, hi].
+(def- int-in-p ((v any) (lo i64) (hi i64)) -> bool
+  (and (numberp v) (not (f64p v)) (>= v lo) (<= v hi)))
+
+;; Returns t when every key of m is one of allowed.
+(def- keys-allowed-p ((ks (list any)) (allowed (list str))) -> bool
+  (cond
+    ((null ks) t)
+    ((member (car ks) allowed) (keys-allowed-p (cdr ks) allowed))
+    (t nil)))
+
+;; Returns t when act names a supported fused GEMM epilogue activation.
+(def- act-ok-p ((act str)) -> bool
+  (member act (list "none" "relu" "sigmoid" "silu" "gelu" "gelu_tanh")))
+
+;; Returns t when row is a vec of exactly n valid feature values.
+(def- row-ok-p ((row any) (j i64) (n i64)) -> bool
+  (cond
+    ((fx>= j n) t)
+    ((null (feature-value (at row j))) nil)
+    (t (row-ok-p row (fx+ j 1) n))))
+
+;; Returns t when rows is a vec of exactly k rows, each a vec of n valid values (rows itself has length k).
+(def- matrix-ok-p ((rows any) (i i64) (k i64) (n i64)) -> bool
+  (cond
+    ((fx>= i k) t)
+    ((not (and (vecp (at rows i)) (fx= (len (at rows i)) n) (row-ok-p (at rows i) 0 n))) nil)
+    (t (matrix-ok-p rows (fx+ i 1) k n))))
+
+;; Copies n values already checked by row-ok-p from row into out at offset base.
+(def- fill-row ((out !f64-vec) (row any) (base i64) (j i64) (n i64)) -> !f64-vec
+  (if (fx>= j n)
+    out
+    (fill-row (put out (fx+ base j) (f64 (at row j))) row base (fx+ j 1) n)))
+
+;; Copies a k x n matrix already checked by matrix-ok-p into a row-major f64-vec.
+(def- fill-matrix ((out !f64-vec) (rows any) (i i64) (k i64) (n i64)) -> !f64-vec
+  (if (fx>= i k)
+    out
+    (fill-matrix (fill-row out (at rows i) (fx* i n) 0 n) rows (fx+ i 1) k n)))
+
+;; Validates one layer object whose input width is k, returning (ok . LayerSpec) or (err . msg).
+(def- parse-layer ((lj any) (k i64) (idx i64) (budget i64)) -> (pair sym any)
+  (let* ((ctx (cat "layer " (str idx) ": "))
+         (w (j/jget-vec lj "weight" nil))
+         (b (j/jget-vec lj "bias" nil))
+         (act (j/jget-str lj "activation" "none")))
+    (cond
+      ((not (mapp lj)) (cons 'err (cat ctx "expected an object")))
+      ((not (keys-allowed-p (map-keys lj) (list "weight" "bias" "activation")))
+       (cons 'err (cat ctx "unknown key (allowed: weight, bias, activation)")))
+      (t (parse-layer-act lj k idx ctx w b act budget)))))
+
+;; Second half of parse-layer: checks the activation, weight shape, parameter budget and bias before filling the
+;; vectors, so an oversized layer is refused before any large allocation.
+(def- parse-layer-act ((lj any) (k i64) (idx i64) (ctx str) (w any) (b any) (act any) (budget i64)) -> (pair sym any)
+  (cond
+    ((and (has lj "activation") (not (stringp (get lj "activation"))))
+     (cons 'err (cat ctx "activation must be a string")))
+    ((not (act-ok-p act)) (cons 'err (cat ctx "unsupported activation " act)))
+    ((or (null w) (not (fx= (len w) k)))
+     (cons 'err (cat ctx "weight must be an array of " (str k) " rows")))
+    ((not (vecp (at w 0))) (cons 'err (cat ctx "weight rows must be arrays")))
+    (t
+     (let ((n (len (at w 0))))
+       (cond
+         ((or (fx< n 1) (fx> n (max-dim))) (cons 'err (cat ctx "layer width must be 1.." (str (max-dim)))))
+         ((fx> (fx+ (fx* k n) n) budget) (cons 'err (cat "model exceeds " (str (max-params)) " parameters")))
+         ((and (has lj "bias") (or (null b) (not (fx= (len b) n))))
+          (cons 'err (cat ctx "bias must be an array of " (str n) " numbers")))
+         (t
+          (let ((wv (matrix-ok-p w 0 k n))
+                (bv (or (null b) (row-ok-p b 0 n))))
+            (cond
+              ((not wv) (cons 'err (cat ctx "weight must be " (str k) "x" (str n) " finite f32-range numbers")))
+              ((not bv) (cons 'err (cat ctx "bias values must be finite f32-range numbers")))
+              (t (cons 'ok (make-layerspec k n act (fill-matrix (f64-vec-make (fx* k n) 0.0) w 0 k n)
+                                                  (if (null b) (f64-vec-make n 0.0) (fill-row (f64-vec-make n 0.0) b 0 0 n)))))))))))))
+
+;; Validates every layer in order, chaining each width into the next layer's input width.
+(def- parse-layers ((ls any) (i i64) (k i64) (params i64) (acc (list LayerSpec))) -> (pair sym any)
+  (if (fx>= i (len ls))
+    (cons 'ok (cons (reverse acc) params))
+    (let ((r (parse-layer (at ls i) k i (fx- (max-params) params))))
+      (if (eq (car r) 'err)
+        r
+        (let* ((sp (cdr r))
+               (p2 (fx+ params (fx+ (fx* (layerspec-k sp) (layerspec-n sp)) (layerspec-n sp)))))
+          (if (fx> p2 (max-params))
+            (cons 'err (cat "model exceeds " (str (max-params)) " parameters"))
+            (parse-layers ls (fx+ i 1) (layerspec-n sp) p2 (cons sp acc))))))))
+
+;; Parses and validates model JSON text, returning (ok . #(in-dim layer-specs params)) or (err . msg).
+(def- parse-model-text ((text str)) -> (pair sym any)
+  (let ((d (j/decode text)))
+    (if (eq (car d) 'err)
+      (cons 'err (cat "invalid JSON: " (str (cdr d))))
+      (let* ((m (cdr d))
+             (in-dim (j/jget-int m "input_dim" nil))
+             (ls (j/jget-vec m "layers" nil)))
+        (cond
+          ((not (mapp m)) (cons 'err "model must be a JSON object"))
+          ((not (keys-allowed-p (map-keys m) (list "format" "description" "input_dim" "layers")))
+           (cons 'err "unknown top-level key (allowed: format, description, input_dim, layers)"))
+          ((not (equal (j/jget-str m "format" nil) "aln-mlp-v1")) (cons 'err "format must be \"aln-mlp-v1\""))
+          ((not (int-in-p in-dim 1 (max-dim))) (cons 'err (cat "input_dim must be an integer 1.." (str (max-dim)))))
+          ((or (null ls) (fx< (len ls) 1) (fx> (len ls) (max-layers)))
+           (cons 'err (cat "layers must be an array of 1.." (str (max-layers)) " layers")))
+          (t
+           (let ((r (parse-layers ls 0 in-dim 0 nil)))
+             (if (eq (car r) 'err) r (cons 'ok (vec in-dim (car (cdr r)) (cdr (cdr r))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Runtime residency
+;; ---------------------------------------------------------------------------
+
+;; Frees each layer's device tensors, ignoring already-freed handles.
+(def- free-layers ((sess rf/RtFfiSession) (ls (list Layer))) -> bool !ffi
+  (if (null ls)
+    t
+    (progn
+      (rf/rtf-free sess (layer-w (car ls)))
+      (rf/rtf-free sess (layer-b (car ls)))
+      (free-layers sess (cdr ls)))))
+
+;; Uploads each layer spec, returning (ok . layers) or (err . msg) after freeing any partial upload.
+(def- upload-layers ((sess rf/RtFfiSession) (specs (list LayerSpec)) (acc (list Layer))) -> (pair sym any) !ffi
+  (if (null specs)
+    (cons 'ok (reverse acc))
+    (let* ((sp (car specs))
+           (w (rf/rtf-upload-f32-from-f64 sess (layerspec-w sp))))
+      (if (eq (car w) 'err)
+        (progn (free-layers sess acc) (cons 'err (cat "upload failed: " (str (cdr w)))))
+        (let ((b (rf/rtf-upload-f32-from-f64 sess (layerspec-b sp))))
+          (if (eq (car b) 'err)
+            (progn (rf/rtf-free sess (cdr w)) (free-layers sess acc) (cons 'err (cat "upload failed: " (str (cdr b)))))
+            (upload-layers sess (cdr specs)
+                           (cons (make-layer (layerspec-k sp) (layerspec-n sp) (layerspec-act sp) (cdr w) (cdr b)) acc))))))))
+
+;; Reads a model file after checking that it is a regular file (S_IFREG) within the size limit, and re-checks the
+;; size of what was read. Registered paths are operator-chosen; a file swapped for a FIFO between stat and read can
+;; still block this engine, so keep model directories writable only by the operator.
+(def- read-model-file ((path str)) -> (pair sym any) (!fs-ro !try)
+  (let ((st (sys-stat path)))
+    (cond
+      ((null st) (cons 'err "model file not found"))
+      ((not (fx= (fxand (nth 2 st) 61440) 32768)) (cons 'err "model path is not a regular file"))
+      ((> (nth 0 st) (max-model-bytes)) (cons 'err (cat "model file exceeds " (str (max-model-bytes)) " bytes")))
+      (t
+       (let ((r (xa-try (lambda () (read-file path)))))
+         (cond
+           ((not (eq (at r 0) 'ok)) (cons 'err (cat "cannot read model file: " (str (at r 1)))))
+           ((> (len (at r 1)) (max-model-bytes)) (cons 'err "model file grew past the size limit while loading"))
+           (t (cons 'ok (at r 1)))))))))
+
+;; Loads, validates and uploads the model at path, returning (ok . Model) or (err . msg); nothing stays resident on error.
+(def- load-model ((sess rf/RtFfiSession) (name str) (path str) (version i64)) -> (pair sym any) (!ffi !fs-ro !try)
+  (let ((t0 (read-model-file path)))
+    (if (eq (car t0) 'err)
+      t0
+      (let ((p (parse-model-text (cdr t0))))
+        (if (eq (car p) 'err)
+          p
+          (let* ((specs (at (cdr p) 1))
+                 (u (upload-layers sess specs nil)))
+            (if (eq (car u) 'err)
+              u
+              (cons 'ok (make-model name path version (at (cdr p) 0)
+                                    (layerspec-n (car (reverse specs))) (at (cdr p) 2) (cdr u))))))))))
+
+;; Encodes the public shape and version of one model as JSON.
+(def- model-json ((m Model)) -> str
+  (j/encode (map "name" (model-name m) "version" (model-version m) "input_dim" (model-in-dim m)
+                 "output_dim" (model-out-dim m) "layers" (len (model-layers m)) "params" (model-params m))))
+
+;; Encodes every loaded model in name order as a JSON array.
+(def- models-json ((ms (map str Model))) -> str
+  (cat "[" (string-join (map-list (lambda (k) (model-json (get ms k))) (s/sort-strings (map-keys ms))) ",") "]"))
+
+;; Maps f over xs in order.
+(def- map-list ((f (fn (str) str)) (xs (list str))) -> (list str)
+  (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
+
+;; ---------------------------------------------------------------------------
+;; Batched forward pass
+;; ---------------------------------------------------------------------------
+
+;; Runs GEMM_EPI(act, x, W, b) per layer on a rows-row batch, freeing every intermediate; returns (ok . handle).
+(def- forward ((sess rf/RtFfiSession) (x i64) (rows i64) (ls (list Layer))) -> (pair sym any) !ffi
+  (if (null ls)
+    (cons 'ok x)
+    (let* ((l (car ls))
+           (y (rf/rtf-op sess (cat "GEMM_EPI " (layer-act l) " " (str x) " " (str (layer-w l)) " " (str (layer-b l))
+                                   " none " (str rows) " " (str (layer-n l)) " " (str (layer-k l)) " 0 0"))))
+      (rf/rtf-free sess x)
+      (if (eq (car y) 'err) y (forward sess (cdr y) rows (cdr ls))))))
+
+;; Formats rows x n outputs as JSON row arrays joined by ';'. A row with a NaN or infinite output becomes `null`,
+;; so only the request that owns it fails and the rest of its batch is still answered.
+(def- format-rows ((out f64-vec) (r i64) (rows i64) (n i64) (acc (list str))) -> str
+  (if (fx>= r rows)
+    (string-join (reverse acc) ";")
+    (let ((row (format-row out (fx* r n) 0 n nil)))
+      (format-rows out (fx+ r 1) rows n (cons (if (null row) "null" row) acc)))))
+
+;; Formats one output row as a JSON array, or nil when a value is NaN or infinite.
+(def- format-row ((out f64-vec) (base i64) (j i64) (n i64) (acc (list str))) -> (? str)
+  (if (fx>= j n)
+    (cat "[" (string-join (reverse acc) ",") "]")
+    (let ((v (f64-vec-ref out (fx+ base j))))
+      (if (finite-p v) (format-row out base (fx+ j 1) n (cons (str v) acc)) nil))))
+
+;; Executes one PREDICT batch for a loaded model and returns the protocol reply line.
+(def- predict ((e Engine) (m Model) (rows i64) (csv str)) -> str !ffi
+  (let* ((d (j/decode (cat "[" csv "]")))
+         (want (fx* rows (model-in-dim m))))
+    (cond
+      ((or (eq (car d) 'err) (not (vecp (cdr d)))) (err-line 400 "malformed feature list"))
+      ((not (fx= (len (cdr d)) want)) (err-line 400 (cat "expected " (str want) " feature values")))
+      (t
+       (if (not (row-ok-p (cdr d) 0 want))
+           (err-line 400 "feature values must be finite f32-range numbers")
+           (run-predict e m rows (fill-row (f64-vec-make want 0.0) (cdr d) 0 0 want)))))))
+
+;; Uploads the batch, runs the forward pass and downloads the outputs, freeing every tensor it made.
+(def- run-predict ((e Engine) (m Model) (rows i64) (xv f64-vec)) -> str !ffi
+  (let* ((sess (engine-sess e))
+         (x (rf/rtf-upload-f32-from-f64 sess xv)))
+    (if (eq (car x) 'err)
+      (err-line 500 (cat "upload failed: " (str (cdr x))))
+      (let ((y (forward sess (cdr x) rows (model-layers m))))
+        (if (eq (car y) 'err)
+          (err-line 500 (cat "forward failed: " (str (cdr y))))
+          (let ((out (rf/rtf-download-f32-as-f64 sess (cdr y))))
+            (rf/rtf-free sess (cdr y))
+            (cond
+              ((eq (car out) 'err) (err-line 500 (cat "download failed: " (str (cdr out)))))
+              ((not (fx= (f64-vec-len (cdr out)) (fx* rows (model-out-dim m))))
+               (err-line 500 "unexpected output size"))
+              (t
+               (cat "OK " (str (model-version m)) " " (format-rows (cdr out) 0 rows (model-out-dim m) nil))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Protocol loop
+;; ---------------------------------------------------------------------------
+
+;; Splits a line into its first space-delimited word and the remainder (or "").
+(def- split-word ((line str)) -> (pair str str)
+  (let ((i (string-find line " " 0)))
+    (if (fx< i 0) (cons line "") (cons (sub line 0 i) (sub line (fx+ i 1) (len line))))))
+
+;; Handles PREDICT <model> <rows> <csv>.
+(def- cmd-predict ((e Engine) (args str)) -> str !ffi
+  (let* ((a (split-word args))
+         (b (split-word (cdr a)))
+         (m (get (engine-models e) (car a)))
+         (rows (s/parse-int-strict (car b))))
+    (cond
+      ((null m) (err-line 404 "unknown model"))
+      ((not (int-in-p rows 1 (engine-max-rows e)))
+       (err-line 400 (cat "rows must be 1.." (str (engine-max-rows e)))))
+      (t (predict e m rows (cdr b))))))
+
+;; Handles RELOAD <model>: the replacement is fully validated and uploaded before the old model is freed.
+(def- cmd-reload ((e Engine) (name str)) -> (pair Engine str) (!ffi !fs-ro !try)
+  (let ((old (get (engine-models e) name)))
+    (if (null old)
+      (cons e (err-line 404 "unknown model"))
+      (let ((r (load-model (engine-sess e) name (model-path old) (fx+ (model-version old) 1))))
+        (cond
+          ((eq (car r) 'err) (cons e (err-line 422 (cat "reload rejected, previous version kept: " (str (cdr r))))))
+          ((not (and (fx= (model-in-dim (cdr r)) (model-in-dim old)) (fx= (model-out-dim (cdr r)) (model-out-dim old))))
+           (free-layers (engine-sess e) (model-layers (cdr r)))
+           (cons e (err-line 409 "reload rejected, previous version kept: input_dim and output_dim must not change")))
+          (t
+           (free-layers (engine-sess e) (model-layers old))
+           (cons (make-engine (engine-sess e) (engine-max-rows e) (put (engine-models e) name (cdr r)))
+                 (cat "OK " (model-json (cdr r))))))))))
+
+;; Dispatches one `<VERB> <seq> <args>` request line, returning the next state and the reply line (without seq).
+(def- handle-line ((e Engine) (verb str) (args str)) -> (pair Engine str) (!ffi !fs-ro !try)
+  (let ((w (cons verb args)))
+    (cond
+      ((equal (car w) "PREDICT") (cons e (cmd-predict e (cdr w))))
+      ((equal (car w) "RELOAD") (cmd-reload e (cdr w)))
+      ((equal (car w) "INFO") (cons e (cat "OK " (models-json (engine-models e)))))
+      ((equal (car w) "PING") (cons e "OK pong"))
+      (t (cons e (err-line 400 "unknown command"))))))
+
+;; Serves request lines until stdin reaches EOF, then destroys the runtime. Every reply echoes its request's
+;; sequence number, so the daemon can detect (and skip) any line on stdout that is not a reply.
+(def- serve-loop ((e Engine)) -> i64 (!io !ffi !fs-ro !try)
+  (let ((line (read-line)))
+    (if (null line)
+      (progn (rf/rtf-stop (engine-sess e)) 0)
+      (let* ((w (split-word line))
+             (sq (split-word (cdr w)))
+             (seq (s/parse-int-strict (car sq)))
+             (r (if (and seq (>= seq 0)) (handle-line e (car w) (cdr sq)) (cons e (err-line 400 "missing sequence number"))))
+             (reply (split-word (cdr r))))
+        (print (cat (car reply) " " (if (and seq (>= seq 0)) (car sq) "0") " " (cdr reply)))
+        (serve-loop (car r))))))
+
+;; ---------------------------------------------------------------------------
+;; Startup
+;; ---------------------------------------------------------------------------
+
+;; Returns this process id from /proc/self/stat (0 when unavailable), so the daemon can stop a hung engine.
+(def- self-pid () -> i64 (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/self/stat")))))
+    (if (eq (at r 0) 'ok)
+      (let ((v (s/parse-int-strict (car (split-word (at r 1)))))) (if (and v (> v 0)) v 0))
+      0)))
+
+;; Declarative CLI options; the daemon passes all of them.
+(def- cli-specs () -> (list any)
+  (list
+    (list "device" 'str nil "cpu" "Compute device: cpu or cuda")
+    (list "threads" 'int nil 0 "CPU worker threads (0 keeps the runtime default)")
+    (list "max-batch-rows" 'pos-int nil 64 "Largest accepted PREDICT row count")
+    (list "model" 'multi-str nil nil "Registered model NAME=PATH (repeatable)")))
+
+;; Loads every registered NAME=PATH model at version 1, returning (ok . map) or (err . msg).
+(def- load-all ((sess rf/RtFfiSession) (specs (list str)) (acc (map str Model))) -> (pair sym any) (!ffi !fs-ro !try)
+  (if (null specs)
+    (cons 'ok acc)
+    (let* ((sp (car specs))
+           (i (string-find sp "=" 0)))
+      (if (fx<= i 0)
+        (cons 'err (cat "bad --model " sp " (expected NAME=PATH)"))
+        (let* ((name (sub sp 0 i))
+               (r (load-model sess name (sub sp (fx+ i 1) (len sp)) 1)))
+          (cond
+            ((has acc name) (cons 'err (cat "duplicate model " name)))
+            ((eq (car r) 'err) (cons 'err (cat "model " name ": " (str (cdr r)))))
+            (t (load-all sess (cdr specs) (put acc name (cdr r))))))))))
+
+;; Starts the runtime, loads the registry and announces READY before serving.
+(def- start ((opts (map str any))) -> i64 (!io !ffi !fs-ro !try)
+  (let ((device (get opts "device"))
+        (models (get opts "model")))
+    (cond
+      ((not (member device (list "cpu" "cuda"))) (progn (print "FATAL --device must be cpu or cuda") 2))
+      ((null models) (progn (print "FATAL at least one --model NAME=PATH is required") 2))
+      (t
+       (let ((sr (rf/rtf-start device (get opts "threads"))))
+         (if (eq (car sr) 'err)
+           (progn (print (cat "FATAL " (one-line (cat device " runtime unavailable: " (str (cdr sr)))))) 2)
+           (let ((lr (load-all (cdr sr) models (map))))
+             (if (eq (car lr) 'err)
+               (progn (print (cat "FATAL " (one-line (str (cdr lr))))) (rf/rtf-stop (cdr sr)) 2)
+               (let ((e (make-engine (cdr sr) (get opts "max-batch-rows") (cdr lr))))
+                 (print (cat "READY {\"device\":" (j/encode (rf/rtffisession-backend (cdr sr))) ",\"pid\":" (str (self-pid))
+                             ",\"models\":" (models-json (cdr lr)) "}"))
+                 (serve-loop e))))))))))
+
+;; Engine entrypoint: 0 after a clean EOF shutdown, 2 on a usage or startup error.
+(def xa-cli-main () -> i64 (!io !ffi !fs-ro !try)
+  (let ((parsed (cli/parse-args (cdr (sys-argv)) (cli-specs))))
+    (if (not (cli/ok-p parsed))
+      (progn (print (cat "FATAL " (one-line (str (cdr parsed))))) 2)
+      (start (cdr parsed)))))

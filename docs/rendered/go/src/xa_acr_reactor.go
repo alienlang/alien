@@ -223,6 +223,10 @@ func xaAcrReactorDataIr() any {
 				quadData(0),
 				label("acr_tcp_rbufs"),
 				quadData(0),
+				label("acr_tcp_fd_pins"),
+				quadData(0),
+				label("acr_tcp_fd_pins_raw"),
+				quadData(0),
 				label("acr_udp_batch_cache"),
 				quadData(0),
 				quadData(0),
@@ -275,6 +279,8 @@ func xaAcrReactorDataLabels() any {
 		"acr_ctrl_fl_lock",
 		"acr_ctrl_fl_head",
 		"acr_tcp_rbufs",
+		"acr_tcp_fd_pins",
+		"acr_tcp_fd_pins_raw",
 		"acr_udp_batch_cache",
 		"acr_shutdown_pending",
 		"acr_shutdown_armed",
@@ -441,6 +447,10 @@ func xaAcrReactorX64AsmIr() any {
 			movRi(0, 307),
 			syscall(),
 			ret(),
+			label("rt_acr_sys_membarrier"),
+			movRi(0, 324),
+			syscall(),
+			ret(),
 		),
 	)
 }
@@ -515,16 +525,21 @@ func xaAcrReactorA64AsmIr() any {
 		[]any{alSym("movz"), 8, 269, 0},
 		[]any{alSym("svc"), 0},
 		[]any{alSym("ret")},
+		[]any{alSym("lbl"), "rt_acr_sys_membarrier"},
+		[]any{alSym("movz"), 8, 283, 0},
+		[]any{alSym("svc"), 0},
+		[]any{alSym("ret")},
 	}
 }
 
 // True for the raw syscall stubs Android app seccomp policy kills with SIGSYS (io_uring setup/enter/register on every
-// release, epoll_pwait2 before Android 15); Android objects replace their bodies with an -ENOSYS return.
+// release, epoll_pwait2 before Android 15, membarrier on older policies); Android objects return -ENOSYS instead.
 func xaAcrAndroidBlockedStubP(lbl any) any {
 	return (alEqual(lbl, "rt_acr_sys_io_uring_setup") ||
 		alEqual(lbl, "rt_acr_sys_io_uring_enter") ||
 		alEqual(lbl, "rt_acr_sys_io_uring_register") ||
-		alEqual(lbl, "rt_acr_sys_epoll_pwait2"))
+		alEqual(lbl, "rt_acr_sys_epoll_pwait2") ||
+		alEqual(lbl, "rt_acr_sys_membarrier"))
 }
 
 // Drop normalized x86-64 IR up to and including the next ret (op 21).
@@ -617,6 +632,7 @@ func xaAcrReactorAsmRoots(x64P any) any {
 			[]any{"rt_acr_sys_epoll_pwait2", []any{"i64", "i64", "i64", "i64", "i64", "i64"}, []any{"i64"}},
 			[]any{"rt_acr_sys_recvmmsg", []any{"i64", "i64", "i64", "i64", "i64"}, []any{"i64"}},
 			[]any{"rt_acr_sys_sendmmsg", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}},
+			[]any{"rt_acr_sys_membarrier", []any{"i64", "i64"}, []any{"i64"}},
 		},
 	)
 }
@@ -1479,6 +1495,15 @@ func xaAcrReactorAppleSysRoutines() any {
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{alSym("ret"), -38},
 		},
+		[]any{
+			alSym("routine"),
+			"rt_acr_sys_membarrier",
+			[]any{[]any{alSym("cmd"), alSym("i64")}, []any{alSym("fl"), alSym("i64")}},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("ret"), -38},
+		},
 	}
 }
 
@@ -1515,6 +1540,7 @@ func xaAcrReactorAppleExpectedSigs() any {
 		[]any{"rt_acr_sys_io_uring_register", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}},
 		[]any{"rt_acr_sys_recvmmsg", []any{"i64", "i64", "i64", "i64", "i64"}, []any{"i64"}},
 		[]any{"rt_acr_sys_sendmmsg", []any{"i64", "i64", "i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_sys_membarrier", []any{"i64", "i64"}, []any{"i64"}},
 	}
 }
 
@@ -1617,6 +1643,7 @@ func xaAcrReactorCoreSigs() any {
 		[]any{"rt_acr_uring_sqe", []any{"i64", "i64", "i64", "i64", "i64", "i64"}, nil},
 		[]any{"rt_acr_uring_find_locked", []any{"i64", "i64"}, []any{"i64"}},
 		[]any{"rt_acr_uring_token_locked", []any{"i64", "i64", "i64"}, []any{"i64"}},
+		[]any{"rt_acr_reactor_arm_rel_locked", []any{"i64", "i64", "i64"}, []any{"i64"}},
 		[]any{"rt_acr_reactor_expire_locked", []any{"i64", "i64", "i64"}, []any{"i64", "i64"}},
 		[]any{"rt_acr_reactor_dispatch_locked", []any{"i64", "i64", "i64", "i64"}, []any{"i64", "i64"}},
 		[]any{
@@ -1709,8 +1736,10 @@ func xaAcrReactorNetSigs() any {
 		[]any{"rt_acr_tcp_fd_publish", []any{"i64"}, []any{"val"}},
 		[]any{"rt_acr_tcp_fd_slot_locked", []any{"i64"}, []any{"i64"}},
 		[]any{"rt_acr_tcp_fd_live_p", []any{"i64"}, []any{"i64"}},
+		[]any{"rt_acr_tcp_fd_unpin_cur", nil, nil},
 		[]any{"rt_acr_tcp_fd_get", []any{"i64"}, []any{"i64"}},
 		[]any{"rt_acr_tcp_fd_take", []any{"i64"}, []any{"i64"}},
+		[]any{"rt_acr_tcp_fd_put_close", []any{"i64"}, nil},
 		[]any{"rt_acr_tcp_fd_put", []any{"i64"}, nil},
 		[]any{"rt_acr_net_wait_dl", []any{"i64", "i64"}, []any{"i64", "i64"}},
 		[]any{"rt_acr_connect_wait", []any{"i64", "i64", "i64"}, []any{"i64"}},
@@ -1724,10 +1753,12 @@ func xaAcrReactorNetSigs() any {
 		[]any{"rt_acr_tcp_connect", []any{"val", "val", "val"}, []any{"val"}},
 		[]any{"rt_acr_tcp_read", []any{"val", "val", "val"}, []any{"val"}},
 		[]any{"rt_acr_tcp_read_stk", []any{"val", "val", "val"}, []any{"val"}},
+		[]any{"rt_acr_tcp_read_pinned", []any{"i64", "i64", "i64", "i64"}, []any{"val"}},
 		[]any{"rt_acr_tcp_read_core", []any{"val", "val", "val", "i64"}, []any{"val"}},
 		[]any{"rt_acr_tcp_rbuf", nil, []any{"i64"}},
 		[]any{"rt_acr_tcp_peer_format", []any{"val", "i64", "i64", "i64"}, []any{"val"}},
 		[]any{"rt_acr_tcp_peer_addr", []any{"val"}, []any{"val"}},
+		[]any{"rt_acr_tcp_write_slow", []any{"i64", "val", "i64", "i64"}, []any{"val"}},
 		[]any{"rt_acr_tcp_write", []any{"val", "val", "val"}, []any{"val"}},
 		[]any{"rt_acr_tcp_owner_cas", []any{"val", "val", "val", "val"}, []any{"val"}},
 		[]any{"rt_acr_tcp_sendfile", []any{"val", "val", "val"}, []any{"val"}},

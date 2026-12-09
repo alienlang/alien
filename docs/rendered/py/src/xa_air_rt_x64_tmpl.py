@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 57 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 62 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -211,13 +211,29 @@ def xa_air_m4b_tmpl_link_at(s, i, n):
     else:
         return -1
 
-# Parse one shard table into its #(text labels pieces link) sub-index, where link is the offset of its link line or -1,
-# and add its records to the shared name maps. Returns (sub o1 o2); an empty shard (a stubbed or routine-free table)
-# contributes no records.
-def xa_air_m4b_tmpl_shard(lut, text, shard, o1, o2):
+# Read the optional feature-precondition lines between link metadata and machine records (public: the MIR
+# emitter in src/xa_comp_mod_mir.aln reads them too, so a per-module XAO build must link it).
+def xa_air_m4b_tmpl_read_fpre(text, i, n, p):
+    if ((i >= n) or (not al_truthy(string_eq_at(text, i, "(fpre ")))):
+        return cons(i, p)
+    else:
+        start = al_wrap((i + 6))
+        e = string_find(text, " ", start)
+        eol = string_find(text, "\n", start)
+        name = (al_sub(text, start, e) if (e > start) else "")
+        if (al_equal(name, "") or
+            (not al_num_eq(eol, al_wrap((e + 10)))) or
+            (not al_truthy(string_eq_at(text, e, " avx2-fma)"))) or
+            al_truthy(xa_sb_get_val(name, p))):
+            return xa_air_m4b_tmpl_corrupt()
+        else:
+            return xa_air_m4b_tmpl_read_fpre(text, al_wrap((eol + 1)), n, xa_sb_put(name, True, p))
+
+# Parse the shard sub-index and extend the shared record and feature-precondition name maps.
+def xa_air_m4b_tmpl_shard(lut, text, shard, o1, o2, fpre):
     n = al_len(text)
     if al_num_eq(n, 0):
-        return [[text, [], [], -1], o1, o2]
+        return [[text, [], [], -1], o1, o2, fpre]
     else:
         e1 = string_find(text, "\n", 0)
         e2 = (-1 if (e1 < 0) else string_find(text, "\n", al_wrap((e1 + 1))))
@@ -227,28 +243,51 @@ def xa_air_m4b_tmpl_shard(lut, text, shard, o1, o2):
             lk = xa_air_m4b_tmpl_link_at(text, al_wrap((e2 + 1)), n)
             r0 = (al_wrap((e2 + 1)) if (lk < 0) else al_wrap((string_find(text, "\n", lk) + 1)))
             dict_2 = xa_air_list_to_vec(xa_air_m4b_tmpl_words(text, 0, e1, None))
-            recs = xa_air_m4b_tmpl_records(lut, text, r0, n, dict_2, shard, o1, o2)
+            features = xa_air_m4b_tmpl_read_fpre(text, r0, n, fpre)
+            recs = xa_air_m4b_tmpl_records(lut, text, head(features), n, dict_2, shard, o1, o2)
             return [
                 [text, dict_2, xa_air_m4b_tmpl_pieces(lut, text, al_wrap((e1 + 1)), e2, None), lk],
                 head(recs),
-                tail(recs)
+                tail(recs),
+                tail(features)
             ]
 
 # Parse the shard tables in order, numbering them exactly as the record starts encode them.
-def xa_air_m4b_tmpl_index_loop(lut, texts, shard, subs, o1, o2):
+def xa_air_m4b_tmpl_index_loop(lut, texts, shard, subs, o1, o2, fpre):
     if (texts is None):
-        return [xa_air_list_to_vec(reverse(subs)), None, None, o1, lut, o2]
+        return [xa_air_list_to_vec(reverse(subs)), None, None, o1, lut, o2, fpre]
     elif (shard >= xa_air_m4b_tmpl_max_shards()):
         return xa_air_m4b_tmpl_corrupt()
     else:
-        r = xa_air_m4b_tmpl_shard(lut, head(texts), shard, o1, o2)
-        return xa_air_m4b_tmpl_index_loop(lut, tail(texts), al_wrap((shard + 1)), cons(head(r), subs), nth(1, r), nth(2, r))
+        r = xa_air_m4b_tmpl_shard(lut, head(texts), shard, o1, o2, fpre)
+        return xa_air_m4b_tmpl_index_loop(lut, tail(texts), al_wrap((shard + 1)), cons(head(r), subs), nth(1, r), nth(2, r), nth(3, r))
 
 # Parse every shard's dictionary, pool and record starts once per air-m4b compile; the runtime workers share the
-# result. Returns #(subs nil nil records lut o2-records); all-empty shards have no records, so every routine
-# compiles live.
+# result. Empty shards have no records, so their routines compile live.
 def xa_air_m4b_tmpl_index(texts):
-    return xa_air_m4b_tmpl_index_loop(xa_air_m4b_tmpl_lut(255, None), texts, 0, None, {}, {})
+    return xa_air_m4b_tmpl_index_loop(xa_air_m4b_tmpl_lut(255, None), texts, 0, None, {}, {}, {})
+
+# Expose shard feature metadata for whole-runtime equality checks.
+def xa_air_m4b_tmpl_fpre_table(index):
+    return al_at(index, 6)
+
+# Read only the generated feature metadata without decoding machine records or allocating the large label dictionaries.
+def xa_air_m4b_tmpl_fpre_only(texts, p):
+    if (texts is None):
+        return p
+    else:
+        s = head(texts)
+        n = al_len(s)
+        e1 = (string_find(s, "\n", 0) if (n > 0) else -1)
+        e2 = (string_find(s, "\n", al_wrap((e1 + 1))) if (e1 >= 0) else -1)
+        lk = (xa_air_m4b_tmpl_link_at(s, al_wrap((e2 + 1)), n) if (e2 >= 0) else -1)
+        r0 = (al_wrap((string_find(s, "\n", lk) + 1)) if (lk >= 0) else al_wrap((e2 + 1)))
+        next = (tail(xa_air_m4b_tmpl_read_fpre(s, r0, n, p)) if (e2 >= 0) else p)
+        return xa_air_m4b_tmpl_fpre_only(tail(texts), next)
+
+# True when the shard records a computed AVX2/FMA precondition for this routine.
+def xa_air_m4b_tmpl_fpre_p(index, name):
+    return xa_sb_has_p(name, xa_air_m4b_tmpl_fpre_table(index))
 
 # Return the packed start of the record to link for a routine into module `mod`: its -O2 variant when the module
 # compiles at -O2 and the routine has one, else its plain record; nil when the routine has no template.
@@ -479,20 +518,23 @@ def xa_air_m4b_tmpl_have_jit_alts_p(alts, recs):
         )
     )
 
-# Return (routine-names aliases records), optionally binding the compact static alternatives.
-def xa_air_m4b_tmpl_standalone_link_info(index, compact_p):
+# Return (routine-names aliases records), binding the given alias list `alts` when non-nil and present in shards.
+def xa_air_m4b_tmpl_standalone_link_info_alts(index, alts):
     li = xa_air_m4b_tmpl_link_info(index, 0, None, {})
     recs = al_at(index, 3)
-    alts = xa_air_rt_standalone_jit_alts()
     if (li is None):
         return None
-    elif (not al_truthy(compact_p)):
+    elif (alts is None):
         return [head(li), tail(li), recs]
     elif al_truthy(xa_air_m4b_tmpl_have_jit_alts_p(alts, recs)):
         link = xa_air_rt_standalone_jit_aliases(alts, recs, tail(li))
         return [head(li), tail(link), head(link)]
     else:
         return None
+
+# Return (routine-names aliases records), optionally binding the compact static alternatives.
+def xa_air_m4b_tmpl_standalone_link_info(index, compact_p):
+    return xa_air_m4b_tmpl_standalone_link_info_alts(index, (xa_air_rt_standalone_jit_alts() if al_truthy(compact_p) else None))
 
 # Emit original runtime entry labels for the alternatives reached by the standalone dependency walk.
 def xa_air_m4b_standalone_jit_stubs(alts, rt_names, acc):

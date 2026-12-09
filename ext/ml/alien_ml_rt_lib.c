@@ -28,12 +28,21 @@
 
 #include "rt_ffi_api.h"
 
+static void ffi_shampoo_cleanup_session(RtState *st, uint64_t sid, bool cuda_abandoned);
+static void ffi_shampoo_fork_reset(void);
+static void ffi_swish_ln_cleanup_session(RtState *st, uint64_t sid, bool cuda_abandoned);
+static void ffi_swish_ln_fork_reset(void);
+static void ffi_wgmma_cleanup_session(RtState *st, uint64_t sid, bool cuda_abandoned);
+static void ffi_wgmma_fork_reset(void);
+static void ffi_fp8_lt_abandon_session(RtState *st);
+
 _Static_assert(RT_FFI_F32 == DT_F32 && RT_FFI_F64 == DT_F64 && RT_FFI_I32 == DT_I32 && RT_FFI_U32 == DT_U32 &&
                    RT_FFI_I64 == DT_I64 && RT_FFI_U64 == DT_U64 && RT_FFI_BOOL == DT_BOOL &&
                    RT_FFI_F16 == DT_F16 && RT_FFI_BF16 == DT_BF16 && RT_FFI_U8 == DT_U8,
                "RT_FFI dtype codes must match RtDtype");
 _Static_assert(sizeof(RtDLTensor) == 48 && sizeof(RtDLManagedTensor) == 64, "legacy DLPack layout");
 _Static_assert(sizeof(RtFfiTensorView) == 64, "RtFfiTensorView fits the 64-byte out-parameter cell");
+_Static_assert(RT_FFI_MULTI_MAX == RT_PLAN_MAX_IO, "FFI batch and plan handle limits must agree");
 
 /* Request/response scratch for the typed helpers: PLAN_RUN carries at most 2 * RT_PLAN_MAX_IO handles. */
 #define RT_FFI_SCRATCH_BYTES ((size_t)(2 * RT_PLAN_MAX_IO + 16) * 24u)
@@ -51,6 +60,7 @@ typedef struct {
     size_t line_cap;
     char *req;
     char *resp;
+    struct FfiDwStream *dw;
 } FfiCtxSlot;
 
 /* Serializes entry points into the runtime registries and per-context dispatcher. */
@@ -96,6 +106,79 @@ static _Thread_local char g_ffi_err[512];
 /* True while this thread holds g_ffi_mu: the runtime forks its C11 kernel compiler from inside a call. */
 static _Thread_local bool g_ffi_in_call = false;
 
+/* Tracked pinned host allocations (protected by g_ffi_mu; freed on pinned_free or session destroy). */
+typedef struct {
+    void *ptr;
+    uint64_t sid;
+    bool is_cu_host;
+} FfiPinnedEntry;
+static FfiPinnedEntry *g_ffi_pinned = NULL;
+static size_t g_ffi_pinned_len = 0;
+static size_t g_ffi_pinned_cap = 0;
+
+/* Slow path of ffi_join_async_if_pending: scans plans and joins any pending async CUDA replays. */
+static bool ffi_join_async_slow(RtState *st) {
+    if (!st->is_cuda || !st->cu.loaded || st->cu.is_capturing) return true;
+    bool any_pending = false;
+    for (int i = 0; i < RT_MAX_PLANS; ++i) {
+        if (st->plans[i] && st->plans[i]->cg_async_pending) {
+            any_pending = true;
+            break;
+        }
+    }
+    if (!any_pending) {
+        st->plan_async_maybe = false;
+        return true;
+    }
+    if (!rt_plan_join_async_all(st)) return false;
+    if (rt_cuda_sync(st) != CUDA_SUCCESS) {
+        st->poisoned = true;
+        return false;
+    }
+    st->plan_async_maybe = false;
+    return true;
+}
+
+/* Joins any unjoined in-process async plan replays on CUDA before memory release or host readback. */
+static inline bool ffi_join_async_if_pending(RtState *st) {
+    if (__builtin_expect(!st || !st->plan_async_maybe, 1)) return true;
+    return ffi_join_async_slow(st);
+}
+
+/* Releases all pinned host buffers owned by sid (caller holds g_ffi_mu, st still live). */
+static void ffi_pinned_cleanup_session(RtState *st, uint64_t sid) {
+    if (g_ffi_pinned_len == 0) {
+        if (g_ffi_pinned != NULL) {
+            free(g_ffi_pinned);
+            g_ffi_pinned = NULL;
+            g_ffi_pinned_cap = 0;
+        }
+        return;
+    }
+    CUresult (*fn_free_host)(void *) = NULL;
+    if (st != NULL && st->is_cuda && st->cu.loaded && st->cu.dl_handle != NULL && !g_ffi_bind_failed) {
+        rt_cuda_load_opt_sym(st->cu.dl_handle, "cuMemFreeHost", &fn_free_host);
+    }
+    size_t keep = 0;
+    for (size_t i = 0; i < g_ffi_pinned_len; ++i) {
+        if (g_ffi_pinned[i].sid != sid) {
+            g_ffi_pinned[keep++] = g_ffi_pinned[i];
+            continue;
+        }
+        if (g_ffi_pinned[i].is_cu_host) {
+            if (fn_free_host != NULL) (void)fn_free_host(g_ffi_pinned[i].ptr);
+        } else {
+            free(g_ffi_pinned[i].ptr);
+        }
+    }
+    g_ffi_pinned_len = keep;
+    if (g_ffi_pinned_len == 0) {
+        free(g_ffi_pinned);
+        g_ffi_pinned = NULL;
+        g_ffi_pinned_cap = 0;
+    }
+}
+
 /* fork() safety. A child inherits the runtime's memory but none of its worker threads, so its first pooled
  * kernel would wait for them forever. The child therefore abandons the inherited runtime: every call with
  * its handle fails with RT_FFI_E_CLOSED, and nothing of it is freed or unlinked (its session directory,
@@ -129,15 +212,23 @@ static void ffi_unlock(void) {
     pthread_mutex_unlock(&g_ffi_mu);
 }
 
+static void ffi_dw_atfork_prepare(void);
+static void ffi_dw_atfork_parent(void);
+static void ffi_dw_atfork_child(void);
+
 /* pthread_atfork prepare: holds g_ffi_mu across fork() when no call is in flight, so the child's copy is
  * consistent; never blocks (see above), and is a no-op for the runtime's own compiler fork. */
 static void ffi_atfork_prepare(void) {
     g_ffi_fork_held = !g_ffi_in_call && pthread_mutex_trylock(&g_ffi_mu) == 0;
+    if (g_ffi_fork_held) ffi_dw_atfork_prepare();
 }
 
 /* pthread_atfork parent: releases what prepare took. */
 static void ffi_atfork_parent(void) {
-    if (g_ffi_fork_held) pthread_mutex_unlock(&g_ffi_mu);
+    if (g_ffi_fork_held) {
+        ffi_dw_atfork_parent();
+        pthread_mutex_unlock(&g_ffi_mu);
+    }
     g_ffi_fork_held = false;
 }
 
@@ -147,6 +238,7 @@ static void ffi_atfork_child(void) {
     static const pthread_mutex_t fresh = PTHREAD_MUTEX_INITIALIZER;
     if (g_ffi_in_call) return;
     if (g_ffi_fork_held) {
+        ffi_dw_atfork_child();
         g_ffi_fork_held = false;
         pthread_mutex_unlock(&g_ffi_mu);
     } else {
@@ -189,6 +281,12 @@ static void ffi_atfork_child(void) {
         g_ffi_singleton_live = false;
         g_ffi_live = NULL;
     }
+    g_ffi_pinned = NULL;
+    g_ffi_pinned_len = 0;
+    g_ffi_pinned_cap = 0;
+    ffi_shampoo_fork_reset();
+    ffi_swish_ln_fork_reset();
+    ffi_wgmma_fork_reset();
 }
 
 /* Registers the fork handlers once per process (glibc drops them again if the library is unloaded). */
@@ -509,6 +607,8 @@ static int32_t ffi_check_poison(RtState *st) {
     return RT_FFI_OK;
 }
 
+#include "rt_ffi_dw.h"
+
 RT_FFI_API uint32_t alien_ml_ffi_abi_version(void) {
     return RT_FFI_ABI_VERSION;
 }
@@ -801,6 +901,7 @@ RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *handle) {
     if (rc != RT_FFI_OK) return rc;
     FfiCtxSlot *slot = g_ffi_active_slot;
     (void)rt_cgraph_abort_capture(st); /* a departed client cannot finish its capture, as in main() */
+    ffi_dw_destroy_session_locked(st, slot);
     if (st->is_cuda && st->dlpack_stream_active) {
         if (st->cu.loaded && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(st->cu.stream);
         st->cu.stream = st->dlpack_saved_stream;
@@ -814,7 +915,23 @@ RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *handle) {
     FfiCudaKeep keep;
     memset(&keep, 0, sizeof(keep));
     if (prev_known) keep = ffi_cuda_keep(st);
-    if (g_ffi_bind_failed) ffi_cuda_abandon(st);
+    if (g_ffi_bind_failed) {
+        ffi_cuda_abandon(st);
+    } else if (st->is_cuda && st->cu.loaded && !st->cu.is_capturing) {
+        (void)rt_plan_join_async_all(st);
+        (void)rt_cuda_sync(st);
+    }
+    /* Destroy live CUDA Graphs before unloading FFI PTX modules or freeing captured scratch
+     * (rt_cgraph_shutdown_all is idempotent and rt_cuda_shutdown will observe 0 live graphs). */
+    if (!g_ffi_bind_failed && st->is_cuda && st->cu.loaded) {
+        rt_cgraph_shutdown_all_prepare(st);
+        rt_cgraph_shutdown_all(st);
+    }
+    ffi_pinned_cleanup_session(st, slot->session_id);
+    ffi_shampoo_cleanup_session(st, slot->session_id, g_ffi_bind_failed || st->poisoned);
+    ffi_swish_ln_cleanup_session(st, slot->session_id, g_ffi_bind_failed);
+    ffi_wgmma_cleanup_session(st, slot->session_id, g_ffi_bind_failed);
+    if (g_ffi_bind_failed) ffi_fp8_lt_abandon_session(st);
     bool was_singleton = slot->is_singleton;
     bool is_last = (g_ffi_live_count <= 1);
     rt_cleanup_all_ex(st, -1, -1, is_last);
@@ -894,6 +1011,9 @@ static int32_t ffi_rpc_locked(FfiCtxSlot *slot, RtState *st, const char *cmd, ui
     }
     if (bad != NULL) {
         return ffi_text_reply(st, out, cap32, bad, out_len);
+    }
+    if (!rt_qm_stream_is_capturing(st) && !ffi_join_async_if_pending(st)) {
+        return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED async plan join failed before rpc");
     }
     uint64_t shm_req_id = 0;
     FfiShmKind shm_kind = ffi_shm_verb_kind(line, &shm_req_id);
@@ -1040,7 +1160,7 @@ static int32_t ffi_lookup_for_read(RtState *st, uint64_t h, RtSlot **out) {
         if (st->cu.is_capturing) {
             return ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE %s", RT_CGRAPH_NO_DOWNLOAD);
         }
-        if (rt_cuda_sync(st) != CUDA_SUCCESS) {
+        if (!rt_plan_join_async_all(st) || rt_cuda_sync(st) != CUDA_SUCCESS) {
             return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED cuStreamSynchronize before download failed");
         }
     }
@@ -1104,9 +1224,14 @@ static int32_t ffi_copy_out(RtState *st, RtSlot *s, void *dst, size_t nbytes) {
     return RT_FFI_OK;
 }
 
-/* Shared in-place overwrite body used by alien_ml_ffi_write, alien_ml_ffi_upload_direct, and upload_multi_into. */
+/* Shared in-place overwrite body used by alien_ml_ffi_write, alien_ml_ffi_upload_direct, and upload_multi_into.
+ * Like the daemon's in-place bulk uploads (rt_bulk_invalidate) and SAFETENSORS_LOAD_INTO, an overwrite retires
+ * every CPU_WPACK snapshot built from (or stored in) this slot, so a later GEMM never reads stale packed weights,
+ * and drops the hybrid TBE dense-prefix fence, which only holds while no RPC mutates a tensor. */
 static int32_t ffi_write_slot_locked(RtState *st, RtSlot *s, const void *src, uint64_t nbytes) {
     if (nbytes == 0) return RT_FFI_OK;
+    ht_dense_invalidate(st);
+    if (!s->is_cuda) rt_wpack_invalidate_slot(st, rt_make_handle((int)(s - st->slots), s->gen), s->host_ptr);
     if (s->is_cuda) {
         if (st->cu.is_capturing && !rt_cuda_upload_capturable((size_t)nbytes)) {
             return ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE %s", RT_CGRAPH_NO_UPLOAD);
@@ -1156,6 +1281,9 @@ RT_FFI_API int32_t alien_ml_ffi_write(RtFfiState *handle, uint64_t h, const void
     RtSlot *s = NULL;
     rc = ffi_write_validate_locked(st, h, src, nbytes, &s);
     if (rc != RT_FFI_OK) return ffi_leave(rc);
+    if (s->is_cuda && !ffi_join_async_if_pending(st)) {
+        return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED async plan join failed before write"));
+    }
     return ffi_leave(ffi_write_slot_locked(st, s, src, nbytes));
 }
 
@@ -1403,6 +1531,9 @@ RT_FFI_API int32_t alien_ml_ffi_free(RtFfiState *handle, uint64_t h) {
     /* Same order as the FREE verb in handle_line. */
     if (rt_dyn_emb_try_free(st, h)) return ffi_leave(RT_FFI_OK);
     if (!rt_lookup_handle(st, h)) return ffi_leave(ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE stale handle"));
+    if (!ffi_join_async_if_pending(st)) {
+        return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED async plan join failed before free"));
+    }
     rt_free_slot_idx(st, rt_handle_slot(h));
     if (st->poisoned) {
         return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED cuStreamSynchronize failed during free"));
@@ -1566,7 +1697,7 @@ RT_FFI_API int32_t alien_ml_ffi_cuda_sync(RtFfiState *handle) {
         if (st->cu.is_capturing) {
             return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE sync is not allowed during CUDA Graph capture"));
         }
-        if (!rt_streams_drain_all(st, false)) {
+        if (!rt_plan_join_async_all(st) || !rt_streams_drain_all(st, false)) {
             return ffi_leave(ffi_fail(st->poisoned ? RT_FFI_E_POISONED : RT_FFI_E_CUDA,
                                       "%s CUDA stream synchronization failed",
                                       st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA"));
@@ -1581,6 +1712,9 @@ RT_FFI_API int32_t alien_ml_ffi_cgraph_begin(RtFfiState *handle) {
     if (rc != RT_FFI_OK) return rc;
     rc = ffi_check_poison(st);
     if (rc != RT_FFI_OK) return ffi_leave(rc);
+    if (!ffi_join_async_if_pending(st)) {
+        return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED async plan join failed before capture"));
+    }
     rt_cgraph_prepare_all(st);
     char errcode[64] = {0}, errbuf[256] = {0};
     if (!rt_cgraph_begin(st, errcode, errbuf, sizeof(errbuf))) {
@@ -1620,7 +1754,8 @@ RT_FFI_API int32_t alien_ml_ffi_cgraph_launch_fast(RtFfiState *handle, int32_t g
     rc = ffi_check_poison(st);
     if (rc != RT_FFI_OK) return ffi_leave(rc);
     char errcode[64] = {0}, errbuf[256] = {0};
-    if (!rt_cgraph_run(st, (int)graph_id, false, 1, false, errcode, errbuf, sizeof(errbuf))) {
+    if (!rt_p2p_ar_order_before_graph(st, st->cu.stream, errcode, errbuf, sizeof(errbuf)) ||
+        !rt_cgraph_run(st, (int)graph_id, false, 1, false, errcode, errbuf, sizeof(errbuf))) {
         const char *code = st->poisoned ? "ERR_SESSION_POISONED" : (errcode[0] ? errcode : "ERR_CUDA");
         return ffi_leave(ffi_fail(ffi_gpu_code_status(code), "%s %s", code, errbuf));
     }
@@ -1637,7 +1772,8 @@ RT_FFI_API int32_t alien_ml_ffi_cgraph_launch_ex(RtFfiState *handle, int32_t gra
     rc = ffi_check_poison(st);
     if (rc != RT_FFI_OK) return ffi_leave(rc);
     char errcode[64] = {0}, errbuf[256] = {0};
-    if (!rt_cgraph_run(st, (int)graph_id, do_sync != 0, (int)repeat, false, errcode, errbuf, sizeof(errbuf))) {
+    if (!rt_p2p_ar_order_before_graph(st, st->cu.stream, errcode, errbuf, sizeof(errbuf)) ||
+        !rt_cgraph_run(st, (int)graph_id, do_sync != 0, (int)repeat, false, errcode, errbuf, sizeof(errbuf))) {
         const char *code = st->poisoned ? "ERR_SESSION_POISONED" : (errcode[0] ? errcode : "ERR_CUDA");
         return ffi_leave(ffi_fail(ffi_gpu_code_status(code), "%s %s", code, errbuf));
     }
@@ -1707,10 +1843,16 @@ RT_FFI_API int32_t alien_ml_ffi_upload_multi_into(RtFfiState *handle, int32_t co
     rc = ffi_check_poison(st);
     if (rc != RT_FFI_OK) return ffi_leave(rc);
     if (count == 0) return ffi_leave(RT_FFI_OK);
-    RtSlot *slots[RT_FFI_MULTI_MAX];
+    /* Calls through this entry point are serialized by g_ffi_mu. */
+    static RtSlot *slots[RT_FFI_MULTI_MAX];
+    bool any_cuda = false;
     for (int32_t i = 0; i < count; ++i) {
         rc = ffi_write_validate_locked(st, handles[i], ptrs[i], nbytes[i], &slots[i]);
         if (rc != RT_FFI_OK) return ffi_leave(rc);
+        if (slots[i]->is_cuda) any_cuda = true;
+    }
+    if (any_cuda && !ffi_join_async_if_pending(st)) {
+        return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED async plan join failed before write"));
     }
     for (int32_t i = 0; i < count; ++i) {
         rc = ffi_write_slot_locked(st, slots[i], ptrs[i], nbytes[i]);
@@ -1736,7 +1878,8 @@ RT_FFI_API int32_t alien_ml_ffi_download_multi(RtFfiState *handle, int32_t count
         for (int32_t i = 0; i < count; ++i) out_nbytes[i] = 0;
     }
     if (count == 0) return ffi_leave(RT_FFI_OK);
-    RtSlot *slots[RT_FFI_MULTI_MAX];
+    /* Calls through this entry point are serialized by g_ffi_mu. */
+    static RtSlot *slots[RT_FFI_MULTI_MAX];
     bool any_cuda = false;
     for (int32_t i = 0; i < count; ++i) {
         RtSlot *s = rt_lookup_handle(st, handles[i]);
@@ -1756,7 +1899,7 @@ RT_FFI_API int32_t alien_ml_ffi_download_multi(RtFfiState *handle, int32_t count
         if (st->cu.is_capturing) {
             return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE %s", RT_CGRAPH_NO_DOWNLOAD));
         }
-        if (rt_cuda_sync(st) != CUDA_SUCCESS) {
+        if (!rt_plan_join_async_all(st) || rt_cuda_sync(st) != CUDA_SUCCESS) {
             return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED cuStreamSynchronize before download failed"));
         }
     }
@@ -1791,6 +1934,9 @@ RT_FFI_API int32_t alien_ml_ffi_ext_multi(RtFfiState *handle, const char *cmds, 
     if (memchr(line, '\0', len) != NULL || memchr(line, '\r', len) != NULL || memchr(line, '\n', len) != NULL) {
         return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_PARSE control byte not allowed in EXT_MULTI"));
     }
+    if (!ffi_join_async_if_pending(st)) {
+        return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED async plan join failed before ext_multi"));
+    }
     char t0[3] = "V1";
     char t1[2] = "1";
     char errcode[64] = {0}, errbuf[256] = {0};
@@ -1801,6 +1947,769 @@ RT_FFI_API int32_t alien_ml_ffi_ext_multi(RtFfiState *handle, const char *cmds, 
     }
     if (out_count != NULL) *out_count = (int32_t)cnt;
     return ffi_leave(RT_FFI_OK);
+}
+
+/* -------------------------------------------------------------------------
+ * Zero-RPC In-Process Compiled Plan, Repeat Replay & Pinned Sync I/O
+ * ------------------------------------------------------------------------- */
+
+/* Direct handle-based mmap-ro restriction check matching rt_plan_check_mmap_allowed. */
+static bool ffi_plan_check_mmap_handles(RtState *st, RtCompiledPlan *pl, const int64_t *in_handles, int32_t n_in) {
+    if (st->active_mmap_handles <= 0) return true;
+    RtPlanMmapCache *mc = &st->plan_mmap[pl->id & (RT_MAX_PLANS - 1)];
+    if (mc->plan_id != pl->id) rt_plan_mmap_cache_build(mc, pl);
+    if (mc->n_ext_handles < 0) {
+        if (rt_plan_ext_handles_have_mmap_slow(st, pl)) return false;
+    } else {
+        for (int i = 0; i < mc->n_ext_handles; ++i) {
+            if (rt_handle_is_mmap(st, mc->ext_handles[i])) return false;
+        }
+    }
+    if (mc->has_non_tbe_in) {
+        for (int32_t i = 0; i < n_in; ++i) {
+            if (mc->non_tbe_in_mask[i >> 6] & (UINT64_C(1) << (i & 63u))) {
+                if (rt_handle_is_mmap(st, (uint64_t)in_handles[i])) return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* Wraparound-safe byte-range overlap test on a single address space. */
+static bool ffi_ranges_overlap(uint64_t a, size_t na, uint64_t b, size_t nb) {
+    if (na == 0 || nb == 0 || a == 0 || b == 0) return false;
+    return (a <= b) ? (b - a < (uint64_t)na) : (a - b < (uint64_t)nb);
+}
+
+/* Returns true if device range [v, v+nbytes) overlaps any plan REF_HANDLE (weights/constants/kernel args). */
+static bool ffi_plan_ref_overlaps(RtState *st, const RtCompiledPlan *pl, uint64_t v, size_t nbytes) {
+    for (int i = 0; i < pl->n_ops; ++i) {
+        const RtPlanOp *op = &pl->ops[i];
+        for (int r = 0; r < (int)(sizeof(op->refs) / sizeof(op->refs[0])); ++r) {
+            if (op->refs[r].kind != REF_HANDLE) continue;
+            RtSlot *rs = rt_lookup_handle(st, op->refs[r].handle);
+            if (rs && rs->is_cuda && ffi_ranges_overlap(v, nbytes, (uint64_t)rs->dev_ptr, rs->nbytes)) return true;
+        }
+        if (op->kind == POP_KERNEL_LAUNCH && op->klaunch) {
+            for (int a = 0; a < op->klaunch->nargs; ++a) {
+                const RtPlanKernelArg *pa = &op->klaunch->args[a];
+                if ((pa->arg_kind != 1 && pa->arg_kind != 2) || pa->ref.kind != REF_HANDLE) continue;
+                RtSlot *rs = rt_lookup_handle(st, pa->ref.handle);
+                if (rs && rs->is_cuda && ffi_ranges_overlap(v, nbytes, (uint64_t)rs->dev_ptr, rs->nbytes)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Builds safe CG_PATCH output targets (patch_dst[j] = 0 falls back to staged copy) and final copy
+ * destinations (copy_dst[j]) for REUSE_OUTS, matching dlp_cg_patch_dsts safety rules (H1). */
+static void ffi_plan_cg_build_reuse_dsts(RtState *st, const RtCompiledPlan *pl, RtSlot *const *in_slots, int32_t n_in,
+                                         RtSlot *const *reuse_slots, CUdeviceptr *patch_dst, CUdeviceptr *copy_dst) {
+    for (int j = 0; j < pl->cg_n_out; ++j) {
+        uint64_t v = (uint64_t)reuse_slots[j]->dev_ptr;
+        size_t nb = reuse_slots[j]->nbytes;
+        copy_dst[j] = reuse_slots[j]->dev_ptr;
+        bool ok = pl->cg_patch != NULL && v != 0 && nb > 0 && (v % RT_CGP_ALIGN == 0);
+        for (int32_t i = 0; ok && i < n_in; ++i) {
+            ok = !ffi_ranges_overlap(v, nb, (uint64_t)in_slots[i]->dev_ptr, in_slots[i]->nbytes);
+        }
+        for (int k = 0; ok && k < pl->cg_n_out; ++k) {
+            ok = (k == j) || !ffi_ranges_overlap(v, nb, (uint64_t)reuse_slots[k]->dev_ptr, reuse_slots[k]->nbytes);
+        }
+        if (ok && ffi_plan_ref_overlaps(st, pl, v, nb)) ok = false;
+        if (ok && reuse_slots[j]->is_external && !rt_cgp_ptr_device(st, pl->cg_patch, (CUdeviceptr)v, nb)) ok = false;
+        patch_dst[j] = ok ? (CUdeviceptr)v : 0;
+    }
+}
+
+/* In-process async CUDA Graph replay invariant (M5):
+ * Unlike the daemon's rt_plan_async_allowed() (which disables async for is_inproc), in-process
+ * plan_run_handles / plan_run_repeat / plan_sync_io intentionally allow unjoined async replay on
+ * the session default stream when no user streams exist (!st->has_user_streams && default stream).
+ * Soundness is preserved because every memory-releasing or host-reading FFI boundary (ffi_free,
+ * ffi_download*, ffi_download_multi, ffi_dlpack_export, ffi_cuda_sync, ffi_pinned_free, ffi_destroy,
+ * and ffi_plan_sync_io sync/error paths) calls rt_plan_join_async_all(st) + rt_cuda_sync(st). */
+static bool ffi_plan_async_allowed(const RtState *st) {
+    const RtCudaStreamsState *ss = (const RtCudaStreamsState *)st->streams_state;
+    return st->is_cuda && st->cu.loaded && !st->cu.is_capturing && !st->has_user_streams &&
+           (!ss || st->cu.stream == ss->default_stream);
+}
+
+/* Validates caller-provided output handles for RT_FFI_PLAN_REUSE_OUTS. */
+static int32_t ffi_plan_validate_reuse_outs(RtState *st, int32_t n_out, const int64_t *out_handles,
+                                            RtSlot **out_slots) {
+    for (int32_t j = 0; j < n_out; ++j) {
+        if (out_handles[j] <= 0) {
+            return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE invalid reuse output handle at index %d", (int)j);
+        }
+        RtSlot *os = rt_lookup_handle(st, (uint64_t)out_handles[j]);
+        if (!os) {
+            return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE stale reuse output handle at index %d", (int)j);
+        }
+        if ((os->is_mmap && !os->mmap_writable) || os->is_kv_pool) {
+            return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG reuse output handle %d is not writable", (int)j);
+        }
+        if (os->is_cuda != st->is_cuda) {
+            return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG reuse output handle %d backend mismatch", (int)j);
+        }
+        for (int32_t k = 0; k < j; ++k) {
+            if (out_slots[k] == os) {
+                return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG duplicate reuse output handle at index %d", (int)j);
+            }
+        }
+        out_slots[j] = os;
+    }
+    return RT_FFI_OK;
+}
+
+/* Zero-ASCII CUDA Graph replay fast path. Returns 1 on handled (with *rc_out set), 0 to fall back to cold path. */
+static int ffi_plan_try_cg_replay(RtState *st, RtCompiledPlan *pl, RtSlot **in_slots, int32_t n_in,
+                                  int64_t *out_handles, RtSlot **reuse_slots, int32_t *out_n, uint32_t flags,
+                                  bool skip_async_mark, int32_t *rc_out) {
+    ht_dense_invalidate(st);
+    bool cg_alias = st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable &&
+                    rt_plan_input_aliases_update(st, pl, in_slots, (int)n_in);
+    if (cg_alias) rt_plan_cg_destroy(st, pl);
+    bool cg_elig = st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable && !cg_alias;
+    bool cg_sig = cg_elig && rt_plan_cg_sig_match(pl, in_slots, (int)n_in);
+    bool cg_bind_cap = cg_elig && rt_plan_cg_bind_moves(st, pl, in_slots, (int)n_in) && cg_sig;
+    if (!(cg_elig && !pl->cg_disabled && cg_sig && pl->cg_captured && rt_plan_ref_handles_live(st, pl) &&
+          rt_plan_cg_bind_gate(st, pl, in_slots, (int)n_in, &cg_bind_cap))) {
+        return 0;
+    }
+    bool reuse = (flags & RT_FFI_PLAN_REUSE_OUTS) != 0u;
+    bool do_async = (flags & RT_FFI_PLAN_ASYNC) != 0u && ffi_plan_async_allowed(st);
+    /* All FFI plan entry points serialize replay under g_ffi_mu. Avoid stacking
+     * three max-I/O arrays on top of the caller's input and reuse arrays. */
+    static CUdeviceptr patch_dst[RT_PLAN_MAX_IO];
+    static CUdeviceptr copy_dst[RT_PLAN_MAX_IO];
+    static uint64_t alloc_hs[RT_PLAN_MAX_IO];
+    int n_alloced = 0;
+    char errbuf[256] = {0};
+    if (reuse) {
+        for (int j = 0; j < pl->cg_n_out; ++j) {
+            if (reuse_slots[j]->dtype != pl->cg_out_dtype[j]) {
+                *rc_out = ffi_fail(RT_FFI_E_DTYPE, "ERR_INVALID_ARG reuse output %d dtype mismatch", j);
+                return 1;
+            }
+            if (reuse_slots[j]->numel != pl->cg_out_numel[j] || reuse_slots[j]->nbytes != pl->cg_out_nbytes[j]) {
+                *rc_out = ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG reuse output %d size mismatch", j);
+                return 1;
+            }
+        }
+        ffi_plan_cg_build_reuse_dsts(st, pl, in_slots, n_in, reuse_slots, patch_dst, copy_dst);
+    } else {
+        for (int j = 0; j < pl->cg_n_out; ++j) {
+            if (rt_alloc_slot(st, pl->cg_out_dtype[j], pl->cg_out_numel[j], &alloc_hs[j], errbuf, sizeof(errbuf)) < 0) {
+                for (int k = 0; k < n_alloced; ++k) rt_free_slot_idx(st, rt_handle_slot(alloc_hs[k]));
+                *rc_out = ffi_fail(RT_FFI_E_OOM, "ERR_OOM %s", errbuf[0] ? errbuf : "plan output allocation failed");
+                return 1;
+            }
+            n_alloced = j + 1;
+            copy_dst[j] = st->slots[rt_handle_slot(alloc_hs[j])].dev_ptr;
+            patch_dst[j] = copy_dst[j];
+        }
+    }
+    bool launched = false;
+    if (!rt_plan_cg_stage_io(st, pl, in_slots, patch_dst)) goto cg_fail;
+    launched = true;
+    if (st->cu.cuGraphLaunch(pl->cg_exec, st->cu.stream) != CUDA_SUCCESS) goto cg_fail;
+    if (!rt_plan_cg_copy_outputs_to(st, pl, copy_dst)) goto cg_fail;
+    if (do_async) {
+        if (!skip_async_mark) rt_plan_async_mark(st, pl);
+    } else if (rt_cuda_sync(st) != CUDA_SUCCESS) {
+        goto cg_fail;
+    } else if (pl->cg_async_pending && pl->cg_async_stream == st->cu.stream) {
+        pl->cg_async_pending = false;
+        pl->cg_async_stream = NULL;
+        pl->cg_async_ev_recorded = false;
+        pl->cg_async_epoch = 0;
+    }
+    pl->cg_replays++;
+    rt_plan_cg_track_ptrs(pl, in_slots, (int)n_in);
+    *out_n = pl->cg_n_out;
+    if (!reuse) {
+        for (int j = 0; j < pl->cg_n_out; ++j) out_handles[j] = (int64_t)alloc_hs[j];
+    }
+    *rc_out = RT_FFI_OK;
+    return 1;
+cg_fail:
+    {
+        bool sync_ok = (rt_cuda_sync(st) == CUDA_SUCCESS) && !st->poisoned;
+        if (sync_ok) {
+            for (int k = 0; k < n_alloced; ++k) rt_free_slot_idx(st, rt_handle_slot(alloc_hs[k]));
+        } else {
+            st->poisoned = true;
+        }
+    }
+    rt_plan_cg_destroy(st, pl);
+    pl->cg_disabled = true;
+    rt_plan_scratch_mark_dirty(pl);
+    if (st->poisoned || (launched && pl->cg_mutates_ext)) {
+        st->poisoned = true;
+        *rc_out = ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED CUDA Graph replay failed");
+        return 1;
+    }
+    return 0;
+}
+
+/* Cold / first-capture / CPU eager plan run; copies into reuse_slots and frees temporaries if REUSE_OUTS. */
+static int32_t ffi_plan_run_cold_locked(RtState *st, RtCompiledPlan *pl, const int64_t *in_handles, int32_t n_in,
+                                        int64_t *out_handles, RtSlot **reuse_slots, int32_t max_out, int32_t *out_n,
+                                        uint32_t flags) {
+    char *req = g_ffi_active_slot->req;
+    size_t pos = 0;
+    ffi_put_str(req, &pos, "V1 1 PLAN_RUN");
+    ffi_put_i64(req, &pos, (int64_t)pl->id);
+    ffi_put_u64(req, &pos, (uint64_t)n_in);
+    for (int32_t i = 0; i < n_in; ++i) ffi_put_u64(req, &pos, (uint64_t)in_handles[i]);
+    ffi_put_str(req, &pos, " 0");
+    req[pos] = '\0';
+    const char *payload = NULL;
+    int32_t rc = ffi_dispatch_internal(st, req, &payload);
+    if (rc != RT_FFI_OK) return rc;
+    static uint64_t tmp_hs[RT_PLAN_MAX_IO];
+    int32_t nout = 0;
+    rc = ffi_parse_handles(payload, tmp_hs, max_out, &nout);
+    if (rc != RT_FFI_OK) return rc;
+    if (!(flags & RT_FFI_PLAN_REUSE_OUTS)) {
+        for (int32_t j = 0; j < nout; ++j) out_handles[j] = (int64_t)tmp_hs[j];
+        *out_n = nout;
+        return RT_FFI_OK;
+    }
+    int32_t copy_rc = RT_FFI_OK;
+    for (int32_t j = 0; j < nout; ++j) {
+        RtSlot *src = rt_lookup_handle(st, tmp_hs[j]);
+        if (!src || src->dtype != reuse_slots[j]->dtype) {
+            copy_rc = ffi_fail(RT_FFI_E_DTYPE, "ERR_INVALID_ARG reuse output %d dtype mismatch", (int)j);
+            break;
+        }
+        if (src->numel != reuse_slots[j]->numel || src->nbytes != reuse_slots[j]->nbytes) {
+            copy_rc = ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG reuse output %d size mismatch", (int)j);
+            break;
+        }
+    }
+    if (copy_rc == RT_FFI_OK) {
+        ht_dense_invalidate(st);
+        bool queued_async_dtod = false;
+        for (int32_t j = 0; j < nout; ++j) {
+            RtSlot *src = rt_lookup_handle(st, tmp_hs[j]);
+            if (src->nbytes == 0) continue;
+            if (st->is_cuda) {
+                CUresult cu_rc = st->cu.cuMemcpyDtoDAsync_v2
+                                     ? st->cu.cuMemcpyDtoDAsync_v2(reuse_slots[j]->dev_ptr, src->dev_ptr, src->nbytes,
+                                                                   st->cu.stream)
+                                     : st->cu.cuMemcpyDtoD_v2(reuse_slots[j]->dev_ptr, src->dev_ptr, src->nbytes);
+                if (cu_rc != CUDA_SUCCESS) {
+                    copy_rc = ffi_fail(RT_FFI_E_CUDA, "ERR_CUDA DtoD copy into reuse output failed");
+                    break;
+                }
+                if (st->cu.cuMemcpyDtoDAsync_v2) queued_async_dtod = true;
+            } else {
+                rt_wpack_invalidate_slot(st, (uint64_t)out_handles[j], reuse_slots[j]->host_ptr);
+                if (reuse_slots[j]->is_mmap) {
+                    if (!ffi_host_copy_guarded(FFI_MOVE_BYTES, reuse_slots[j]->host_ptr, src->host_ptr, src->nbytes)) {
+                        copy_rc = ffi_mmap_fault(true);
+                        break;
+                    }
+                } else {
+                    memmove(reuse_slots[j]->host_ptr, src->host_ptr, src->nbytes);
+                }
+            }
+        }
+        if (st->is_cuda && !st->cu.is_capturing) {
+            if (copy_rc == RT_FFI_OK) {
+                if (rt_cuda_sync(st) != CUDA_SUCCESS) {
+                    copy_rc = ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED sync after reuse output copy failed");
+                }
+            } else if (queued_async_dtod) {
+                /* Drain any earlier async DtoD before releasing tmp_hs back to the device pool. */
+                (void)rt_cuda_sync(st);
+            }
+        }
+    }
+    for (int32_t j = 0; j < nout; ++j) {
+        if (rt_lookup_handle(st, tmp_hs[j])) rt_free_slot_idx(st, rt_handle_slot(tmp_hs[j]));
+    }
+    if (copy_rc == RT_FFI_OK) *out_n = nout;
+    return copy_rc;
+}
+
+/* Executes one step of compiled plan pl with pre-validated in_slots / reuse_slots under g_ffi_mu. */
+static int32_t ffi_plan_run_resolved_locked(RtState *st, RtCompiledPlan *pl, const int64_t *in_handles,
+                                            RtSlot **in_slots, int32_t n_in, int64_t *out_handles,
+                                            RtSlot **reuse_slots, int32_t max_out, int32_t *out_n, uint32_t flags,
+                                            bool skip_async_mark) {
+    if ((flags & RT_FFI_PLAN_CG_PATCH) != 0u && (!pl->cgraph_enable || !pl->cg_patch_enable) &&
+        st->is_cuda && st->cu.loaded && !st->cu.is_capturing) {
+        const char *cg_env = getenv("ALIEN_ML_PLAN_CGRAPH");
+        bool cg_env_off = (cg_env != NULL && strcmp(cg_env, "0") == 0);
+        if (!cg_env_off && rt_cgraph_plan_supported(st) && rt_plan_is_cgraph_safe(pl)) {
+            if (!pl->cgraph_enable) {
+                pl->cgraph_enable = true;
+                pl->cg_bind_enable = true;
+                pl->cg_bcopy_enable = true;
+            }
+            if (!pl->cg_patch_enable) {
+                const char *ren = getenv("ALIEN_ML_PLAN_CG_PATCH_RELEASE");
+                pl->cg_patch_enable = true;
+                pl->cg_patch_release = !(ren != NULL && strcmp(ren, "0") == 0);
+                if (pl->cg_captured && !pl->cg_patch && !rt_plan_cg_destroy(st, pl)) {
+                    return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED destroy prior graph for CG_PATCH failed");
+                }
+            }
+        }
+    }
+    if (pl->cg_async_pending && pl->cg_async_stream != st->cu.stream && !rt_plan_async_join(st, pl)) {
+        return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED join of plan async replay failed");
+    }
+    int32_t cg_rc = RT_FFI_OK;
+    if (ffi_plan_try_cg_replay(st, pl, in_slots, n_in, out_handles, reuse_slots, out_n, flags,
+                               skip_async_mark, &cg_rc)) {
+        return cg_rc;
+    }
+    return ffi_plan_run_cold_locked(st, pl, in_handles, n_in, out_handles, reuse_slots, max_out, out_n, flags);
+}
+
+/* Executes one step of compiled plan pl under g_ffi_mu. */
+static int32_t ffi_plan_run_one_locked(RtState *st, RtCompiledPlan *pl, const int64_t *in_handles, int32_t n_in,
+                                       int64_t *out_handles, int32_t max_out, int32_t *out_n, uint32_t flags) {
+    static RtSlot *in_slots[RT_PLAN_MAX_IO];
+    for (int32_t i = 0; i < n_in; ++i) {
+        if (in_handles[i] <= 0 || !(in_slots[i] = rt_lookup_handle(st, (uint64_t)in_handles[i]))) {
+            return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE invalid PLAN_RUN input handle at index %d", (int)i);
+        }
+    }
+    if (!ffi_plan_check_mmap_handles(st, pl, in_handles, n_in)) {
+        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s", RT_MMAP_OP_ERR);
+    }
+    static RtSlot *reuse_slots[RT_PLAN_MAX_IO];
+    if ((flags & RT_FFI_PLAN_REUSE_OUTS) != 0u) {
+        int32_t vrc = ffi_plan_validate_reuse_outs(st, pl->n_outputs, out_handles, reuse_slots);
+        if (vrc != RT_FFI_OK) return vrc;
+        if (pl->cg_captured && pl->cg_n_out == pl->n_outputs) {
+            for (int32_t j = 0; j < pl->n_outputs; ++j) {
+                if (reuse_slots[j]->dtype != pl->cg_out_dtype[j]) {
+                    return ffi_fail(RT_FFI_E_DTYPE, "ERR_INVALID_ARG reuse output %d dtype mismatch", (int)j);
+                }
+                if (reuse_slots[j]->numel != pl->cg_out_numel[j] || reuse_slots[j]->nbytes != pl->cg_out_nbytes[j]) {
+                    return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG reuse output %d size mismatch", (int)j);
+                }
+            }
+        }
+    }
+    return ffi_plan_run_resolved_locked(st, pl, in_handles, in_slots, n_in, out_handles, reuse_slots,
+                                        max_out, out_n, flags, false);
+}
+
+RT_FFI_API int32_t alien_ml_ffi_plan_run_handles(RtFfiState *handle, int32_t plan_id, const int64_t *in_handles,
+                                                 int32_t n_in, int64_t *out_handles, int32_t max_out, int32_t *out_n,
+                                                 uint32_t flags) {
+    if (plan_id <= 0 || n_in < 0 || n_in > RT_PLAN_MAX_IO || max_out < 0 || max_out > RT_PLAN_MAX_IO ||
+        (n_in > 0 && in_handles == NULL) || (max_out > 0 && out_handles == NULL) || out_n == NULL ||
+        (flags & ~RT_FFI_PLAN_FLAGS_MASK) != 0u) {
+        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG bad plan_run_handles arguments");
+    }
+    RtState *st = NULL;
+    int32_t rc = ffi_enter(handle, false, &st);
+    if (rc != RT_FFI_OK) return rc;
+    *out_n = 0;
+    rc = ffi_check_poison(st);
+    if (rc != RT_FFI_OK) return ffi_leave(rc);
+    RtCompiledPlan *pl = rt_plan_lookup(st, (int)plan_id);
+    if (!pl) return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG unknown plan_id"));
+    if (n_in != pl->n_inputs) {
+        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG plan expects %d inputs, got %d",
+                                  pl->n_inputs, (int)n_in));
+    }
+    if (pl->n_outputs > max_out) {
+        *out_n = pl->n_outputs;
+        return ffi_leave(ffi_fail(RT_FFI_E_OVERFLOW, "ERR_TOO_LARGE plan has %d outputs, max_out is %d",
+                                  pl->n_outputs, (int)max_out));
+    }
+    rc = ffi_plan_run_one_locked(st, pl, in_handles, n_in, out_handles, max_out, out_n, flags);
+    return ffi_leave(rc);
+}
+
+/* Releases output handles allocated by step 0 of plan_run_repeat / plan_sync_io on error. */
+static void ffi_plan_free_owned_outs(RtState *st, int64_t *out_handles, int32_t owned_n) {
+    for (int32_t j = 0; j < owned_n; ++j) {
+        if (out_handles[j] > 0 && rt_lookup_handle(st, (uint64_t)out_handles[j])) {
+            rt_free_slot_idx(st, rt_handle_slot((uint64_t)out_handles[j]));
+        }
+        out_handles[j] = 0;
+    }
+}
+
+RT_FFI_API int32_t alien_ml_ffi_plan_run_repeat(RtFfiState *handle, int32_t plan_id, int32_t n_steps,
+                                                const int64_t *in_handles_table, int32_t n_in, int32_t per_step_inputs,
+                                                int64_t *out_handles, int32_t max_out, int32_t *out_n, uint32_t flags) {
+    if (plan_id <= 0 || n_steps <= 0 || n_steps > 1000000 || n_in < 0 || n_in > RT_PLAN_MAX_IO ||
+        (n_in > 0 && in_handles_table == NULL) || (per_step_inputs != 0 && per_step_inputs != 1) ||
+        max_out < 0 || max_out > RT_PLAN_MAX_IO || (max_out > 0 && out_handles == NULL) || out_n == NULL ||
+        (flags & ~RT_FFI_PLAN_FLAGS_MASK) != 0u) {
+        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG bad plan_run_repeat arguments");
+    }
+    RtState *st = NULL;
+    int32_t rc = ffi_enter(handle, false, &st);
+    if (rc != RT_FFI_OK) return rc;
+    *out_n = 0;
+    rc = ffi_check_poison(st);
+    if (rc != RT_FFI_OK) return ffi_leave(rc);
+    RtCompiledPlan *pl = rt_plan_lookup(st, (int)plan_id);
+    if (!pl) return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG unknown plan_id"));
+    if (n_in != pl->n_inputs) {
+        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG plan expects %d inputs, got %d",
+                                  pl->n_inputs, (int)n_in));
+    }
+    if (pl->n_outputs > max_out) {
+        *out_n = pl->n_outputs;
+        return ffi_leave(ffi_fail(RT_FFI_E_OVERFLOW, "ERR_TOO_LARGE plan has %d outputs, max_out is %d",
+                                  pl->n_outputs, (int)max_out));
+    }
+    bool caller_reuse = (flags & RT_FFI_PLAN_REUSE_OUTS) != 0u;
+    int32_t owned_n = 0;
+    uint32_t step_flags = flags | RT_FFI_PLAN_ASYNC;
+    for (int32_t step = 0; step < n_steps; ++step) {
+        const int64_t *step_ins =
+            (n_in > 0) ? (per_step_inputs ? &in_handles_table[(size_t)step * (size_t)n_in] : in_handles_table) : NULL;
+        uint32_t cur_flags = (step == 0) ? step_flags : (step_flags | RT_FFI_PLAN_REUSE_OUTS);
+        rc = ffi_plan_run_one_locked(st, pl, step_ins, n_in, out_handles, max_out, out_n, cur_flags);
+        if (rc != RT_FFI_OK) {
+            bool sync_ok = true;
+            if (st->is_cuda && st->cu.loaded && !st->cu.is_capturing) {
+                sync_ok = rt_plan_join_async_all(st) && (rt_cuda_sync(st) == CUDA_SUCCESS) && !st->poisoned;
+                if (!sync_ok) st->poisoned = true;
+            }
+            if (!caller_reuse && owned_n > 0) {
+                if (sync_ok && !st->poisoned) {
+                    ffi_plan_free_owned_outs(st, out_handles, owned_n);
+                } else {
+                    for (int32_t j = 0; j < owned_n; ++j) out_handles[j] = 0;
+                }
+            }
+            if (st->poisoned && rc != RT_FFI_E_POISONED) {
+                rc = ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED sync in plan_run_repeat failed");
+            }
+            *out_n = 0;
+            return ffi_leave(rc);
+        }
+        if (step == 0 && !caller_reuse) owned_n = *out_n;
+    }
+    if (st->is_cuda && st->cu.loaded && !st->cu.is_capturing &&
+        ((flags & RT_FFI_PLAN_ASYNC) == 0u || !ffi_plan_async_allowed(st))) {
+        if (!rt_plan_join_async_all(st) || rt_cuda_sync(st) != CUDA_SUCCESS) {
+            st->poisoned = true;
+            if (!caller_reuse && owned_n > 0) {
+                for (int32_t j = 0; j < owned_n; ++j) out_handles[j] = 0;
+            }
+            *out_n = 0;
+            return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED final sync in plan_run_repeat failed"));
+        }
+    }
+    return ffi_leave(RT_FFI_OK);
+}
+
+RT_FFI_API int32_t alien_ml_ffi_pinned_alloc(RtFfiState *handle, uint64_t nbytes, void **out_ptr) {
+    if (out_ptr == NULL || nbytes == 0 || nbytes > (UINT64_C(1) << 40)) {
+        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG bad pinned_alloc size or out_ptr");
+    }
+    RtState *st = NULL;
+    int32_t rc = ffi_enter(handle, false, &st);
+    if (rc != RT_FFI_OK) return rc;
+    *out_ptr = NULL;
+    rc = ffi_check_poison(st);
+    if (rc != RT_FFI_OK) return ffi_leave(rc);
+    if (g_ffi_pinned_len == g_ffi_pinned_cap) {
+        size_t ncap = g_ffi_pinned_cap ? g_ffi_pinned_cap * 2u : 16u;
+        FfiPinnedEntry *nb = (FfiPinnedEntry *)realloc(g_ffi_pinned, ncap * sizeof(*nb));
+        if (!nb) return ffi_leave(ffi_fail(RT_FFI_E_OOM, "ERR_OOM pinned table allocation failed"));
+        g_ffi_pinned = nb;
+        g_ffi_pinned_cap = ncap;
+    }
+    void *ptr = NULL;
+    bool is_cu_host = false;
+    if (st->is_cuda) {
+        if (st->cu.is_capturing) {
+            return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE pinned_alloc not allowed during capture"));
+        }
+        if (!st->cu.loaded || st->cu.dl_handle == NULL) {
+            return ffi_leave(ffi_fail(RT_FFI_E_CUDA, "ERR_CUDA driver unavailable for cuMemHostAlloc"));
+        }
+        CUresult (*fn_alloc)(void **, size_t, unsigned int) = NULL;
+        rt_cuda_load_opt_sym(st->cu.dl_handle, "cuMemHostAlloc", &fn_alloc);
+        if (fn_alloc == NULL) {
+            return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_UNSUPPORTED cuMemHostAlloc unavailable"));
+        }
+        if (fn_alloc(&ptr, (size_t)nbytes, 1u) != CUDA_SUCCESS || ptr == NULL) {
+            return ffi_leave(ffi_fail(RT_FFI_E_OOM, "ERR_OOM cuMemHostAlloc failed"));
+        }
+        is_cu_host = true;
+    } else {
+        if (posix_memalign(&ptr, 64u, (size_t)nbytes) != 0 || ptr == NULL) {
+            return ffi_leave(ffi_fail(RT_FFI_E_OOM, "ERR_OOM pinned host buffer allocation failed"));
+        }
+    }
+    g_ffi_pinned[g_ffi_pinned_len].ptr = ptr;
+    g_ffi_pinned[g_ffi_pinned_len].sid = g_ffi_active_slot->session_id;
+    g_ffi_pinned[g_ffi_pinned_len].is_cu_host = is_cu_host;
+    g_ffi_pinned_len++;
+    *out_ptr = ptr;
+    return ffi_leave(RT_FFI_OK);
+}
+
+RT_FFI_API int32_t alien_ml_ffi_pinned_free(RtFfiState *handle, void *ptr) {
+    RtState *st = NULL;
+    int32_t rc = ffi_enter(handle, false, &st);
+    if (rc != RT_FFI_OK) return rc;
+    if (ptr == NULL) return ffi_leave(RT_FFI_OK);
+    uint64_t sid = g_ffi_active_slot->session_id;
+    for (size_t i = 0; i < g_ffi_pinned_len; ++i) {
+        if (g_ffi_pinned[i].ptr == ptr && g_ffi_pinned[i].sid == sid) {
+            bool is_cu_host = g_ffi_pinned[i].is_cu_host;
+            if (is_cu_host) {
+                if (st->is_cuda && st->cu.is_capturing) {
+                    return ffi_leave(
+                        ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE pinned_free not allowed during capture"));
+                }
+                if (st->is_cuda && st->cu.loaded) {
+                    (void)rt_plan_join_async_all(st);
+                    (void)rt_cuda_sync(st);
+                }
+                CUresult (*fn_free)(void *) = NULL;
+                if (st->is_cuda && st->cu.loaded && st->cu.dl_handle != NULL) {
+                    rt_cuda_load_opt_sym(st->cu.dl_handle, "cuMemFreeHost", &fn_free);
+                }
+                if (fn_free == NULL || fn_free(ptr) != CUDA_SUCCESS) {
+                    return ffi_leave(ffi_fail(RT_FFI_E_CUDA, "ERR_CUDA cuMemFreeHost failed"));
+                }
+            } else {
+                free(ptr);
+            }
+            g_ffi_pinned[i] = g_ffi_pinned[g_ffi_pinned_len - 1u];
+            g_ffi_pinned_len--;
+            if (g_ffi_pinned_len == 0) {
+                free(g_ffi_pinned);
+                g_ffi_pinned = NULL;
+                g_ffi_pinned_cap = 0;
+            }
+            return ffi_leave(RT_FFI_OK);
+        }
+    }
+    return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG unknown or already-freed pinned pointer"));
+}
+
+/* Validates and resolves all inputs, mmap constraints, REUSE_OUTS handles/shapes, and output buffer caps
+ * once before enqueueing any async H2D uploads or executing any plan ops (M3). */
+static int32_t ffi_plan_sync_io_prevalidate_locked(RtState *st, RtCompiledPlan *pl, const int64_t *in_handles,
+                                                   const void *const *in_host_ptrs, const uint64_t *in_nbytes,
+                                                   int32_t n_in, const int64_t *out_handles,
+                                                   void *const *out_host_ptrs, const uint64_t *out_caps,
+                                                   uint32_t flags, RtSlot **in_slots, RtSlot **reuse_slots) {
+    for (int32_t i = 0; i < n_in; ++i) {
+        if (in_handles[i] <= 0) {
+            return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE invalid PLAN_RUN input handle at index %d", (int)i);
+        }
+        if (in_host_ptrs != NULL && in_host_ptrs[i] != NULL) {
+            int32_t vrc = ffi_write_validate_locked(st, (uint64_t)in_handles[i], in_host_ptrs[i], in_nbytes[i],
+                                                    &in_slots[i]);
+            if (vrc != RT_FFI_OK) return vrc;
+        } else {
+            in_slots[i] = rt_lookup_handle(st, (uint64_t)in_handles[i]);
+            if (!in_slots[i]) {
+                return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE invalid PLAN_RUN input handle at index %d", (int)i);
+            }
+        }
+    }
+    if (!ffi_plan_check_mmap_handles(st, pl, in_handles, n_in)) {
+        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s", RT_MMAP_OP_ERR);
+    }
+    bool reuse = (flags & RT_FFI_PLAN_REUSE_OUTS) != 0u;
+    if (reuse) {
+        int32_t vrc = ffi_plan_validate_reuse_outs(st, pl->n_outputs, out_handles, reuse_slots);
+        if (vrc != RT_FFI_OK) return vrc;
+        if (pl->cg_captured && pl->cg_n_out == pl->n_outputs) {
+            for (int32_t j = 0; j < pl->n_outputs; ++j) {
+                if (reuse_slots[j]->dtype != pl->cg_out_dtype[j]) {
+                    return ffi_fail(RT_FFI_E_DTYPE, "ERR_INVALID_ARG reuse output %d dtype mismatch", (int)j);
+                }
+                if (reuse_slots[j]->numel != pl->cg_out_numel[j] || reuse_slots[j]->nbytes != pl->cg_out_nbytes[j]) {
+                    return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG reuse output %d size mismatch", (int)j);
+                }
+            }
+        }
+    }
+    if (out_host_ptrs != NULL) {
+        for (int32_t j = 0; j < pl->n_outputs; ++j) {
+            if (out_host_ptrs[j] == NULL) continue;
+            if (st->is_cuda && st->cu.is_capturing) {
+                return ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE %s", RT_CGRAPH_NO_DOWNLOAD);
+            }
+            if (reuse && (uint64_t)reuse_slots[j]->nbytes > out_caps[j]) {
+                return ffi_fail(RT_FFI_E_OVERFLOW, "ERR_TOO_LARGE output %d of %zu bytes exceeds cap", (int)j,
+                                reuse_slots[j]->nbytes);
+            }
+            if (!reuse && pl->cg_captured && pl->cg_n_out == pl->n_outputs &&
+                (uint64_t)pl->cg_out_nbytes[j] > out_caps[j]) {
+                return ffi_fail(RT_FFI_E_OVERFLOW, "ERR_TOO_LARGE output %d of %zu bytes exceeds cap", (int)j,
+                                pl->cg_out_nbytes[j]);
+            }
+        }
+    }
+    return RT_FFI_OK;
+}
+
+/* Async H2D / CPU upload of pre-validated inputs for alien_ml_ffi_plan_sync_io (caller holds g_ffi_mu). */
+static int32_t ffi_sync_io_h2d_locked(RtState *st, RtSlot *const *in_slots, const void *const *in_host_ptrs,
+                                      const uint64_t *in_nbytes, int32_t n_in) {
+    if (in_host_ptrs == NULL || n_in == 0) return RT_FFI_OK;
+    bool cuda_async = st->is_cuda && !st->cu.is_capturing && st->cu.cuMemcpyHtoDAsync_v2 != NULL;
+    if (cuda_async) ht_dense_invalidate(st);
+    for (int32_t i = 0; i < n_in; ++i) {
+        if (in_host_ptrs[i] == NULL || in_nbytes[i] == 0) continue;
+        if (cuda_async && in_slots[i]->is_cuda) {
+            if (st->cu.cuMemcpyHtoDAsync_v2(in_slots[i]->dev_ptr, in_host_ptrs[i], (size_t)in_nbytes[i],
+                                            st->cu.stream) != CUDA_SUCCESS) {
+                return ffi_fail(RT_FFI_E_CUDA, "ERR_CUDA cuMemcpyHtoDAsync_v2 failed at input %d", (int)i);
+            }
+        } else {
+            int32_t wrc = ffi_write_slot_locked(st, in_slots[i], in_host_ptrs[i], in_nbytes[i]);
+            if (wrc != RT_FFI_OK) return wrc;
+        }
+    }
+    return RT_FFI_OK;
+}
+
+/* Async D2H / CPU download of outputs for alien_ml_ffi_plan_sync_io (caller holds g_ffi_mu). */
+static int32_t ffi_sync_io_d2h_locked(RtState *st, const int64_t *out_handles, RtSlot *const *reuse_slots,
+                                      void *const *out_host_ptrs, const uint64_t *out_caps, uint64_t *out_nbytes,
+                                      int32_t n_out, bool *queued_async_out) {
+    if (queued_async_out) *queued_async_out = false;
+    static RtSlot *slots_buf[RT_PLAN_MAX_IO];
+    RtSlot *const *slots = reuse_slots;
+    if (!slots) {
+        for (int32_t j = 0; j < n_out; ++j) {
+            slots_buf[j] = rt_lookup_handle(st, (uint64_t)out_handles[j]);
+            if (!slots_buf[j]) return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE missing output slot %d", (int)j);
+        }
+        slots = slots_buf;
+    }
+    for (int32_t j = 0; j < n_out; ++j) {
+        if (out_nbytes != NULL) out_nbytes[j] = (uint64_t)slots[j]->nbytes;
+        if (out_host_ptrs != NULL && out_host_ptrs[j] != NULL && (uint64_t)slots[j]->nbytes > out_caps[j]) {
+            return ffi_fail(RT_FFI_E_OVERFLOW, "ERR_TOO_LARGE output %d of %zu bytes exceeds cap", (int)j,
+                            slots[j]->nbytes);
+        }
+    }
+    if (out_host_ptrs == NULL) return RT_FFI_OK;
+    for (int32_t j = 0; j < n_out; ++j) {
+        if (out_host_ptrs[j] == NULL || slots[j]->nbytes == 0) continue;
+        if (slots[j]->is_cuda) {
+            if (st->cu.is_capturing) {
+                return ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE %s", RT_CGRAPH_NO_DOWNLOAD);
+            }
+            CUresult cu_rc =
+                st->cu.cuMemcpyDtoHAsync_v2 != NULL
+                    ? st->cu.cuMemcpyDtoHAsync_v2(out_host_ptrs[j], slots[j]->dev_ptr, slots[j]->nbytes, st->cu.stream)
+                    : st->cu.cuMemcpyDtoH_v2(out_host_ptrs[j], slots[j]->dev_ptr, slots[j]->nbytes);
+            if (cu_rc != CUDA_SUCCESS) {
+                return ffi_fail(RT_FFI_E_CUDA, "ERR_CUDA cuMemcpyDtoHAsync_v2 failed at output %d", (int)j);
+            }
+            if (st->cu.cuMemcpyDtoHAsync_v2 != NULL && queued_async_out) *queued_async_out = true;
+        } else {
+            int32_t crc = ffi_copy_out(st, slots[j], out_host_ptrs[j], slots[j]->nbytes);
+            if (crc != RT_FFI_OK) return crc;
+        }
+    }
+    return RT_FFI_OK;
+}
+
+RT_FFI_API int32_t alien_ml_ffi_plan_sync_io(RtFfiState *handle, int32_t plan_id, const int64_t *in_handles,
+                                             const void *const *in_host_ptrs, const uint64_t *in_nbytes, int32_t n_in,
+                                             int64_t *out_handles, void *const *out_host_ptrs, const uint64_t *out_caps,
+                                             uint64_t *out_nbytes, int32_t max_out, int32_t *out_n, uint32_t flags) {
+    if (plan_id <= 0 || n_in < 0 || n_in > RT_PLAN_MAX_IO || max_out < 0 || max_out > RT_PLAN_MAX_IO ||
+        (n_in > 0 && in_handles == NULL) || (n_in > 0 && in_host_ptrs != NULL && in_nbytes == NULL) ||
+        (max_out > 0 && out_handles == NULL) || (max_out > 0 && out_host_ptrs != NULL && out_caps == NULL) ||
+        out_n == NULL || (flags & ~RT_FFI_PLAN_FLAGS_MASK) != 0u) {
+        return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG bad plan_sync_io arguments");
+    }
+    RtState *st = NULL;
+    int32_t rc = ffi_enter(handle, false, &st);
+    if (rc != RT_FFI_OK) return rc;
+    *out_n = 0;
+    rc = ffi_check_poison(st);
+    if (rc != RT_FFI_OK) return ffi_leave(rc);
+    RtCompiledPlan *pl = rt_plan_lookup(st, (int)plan_id);
+    if (!pl) return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG unknown plan_id"));
+    if (n_in != pl->n_inputs) {
+        return ffi_leave(ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG plan expects %d inputs, got %d",
+                                  pl->n_inputs, (int)n_in));
+    }
+    if (pl->n_outputs > max_out) {
+        *out_n = pl->n_outputs;
+        return ffi_leave(ffi_fail(RT_FFI_E_OVERFLOW, "ERR_TOO_LARGE plan has %d outputs, max_out is %d",
+                                  pl->n_outputs, (int)max_out));
+    }
+    static RtSlot *in_slots[RT_PLAN_MAX_IO];
+    static RtSlot *reuse_slots[RT_PLAN_MAX_IO];
+    rc = ffi_plan_sync_io_prevalidate_locked(st, pl, in_handles, in_host_ptrs, in_nbytes, n_in, out_handles,
+                                             out_host_ptrs, out_caps, flags, in_slots, reuse_slots);
+    if (rc != RT_FFI_OK) return ffi_leave(rc);
+    bool caller_reuse = (flags & RT_FFI_PLAN_REUSE_OUTS) != 0u;
+    bool sync_after = (flags & RT_FFI_PLAN_ASYNC) == 0u;
+    bool has_cuda_h2d = false;
+    if (in_host_ptrs != NULL && st->is_cuda) {
+        for (int32_t i = 0; i < n_in; ++i) {
+            if (in_host_ptrs[i] != NULL && in_nbytes[i] > 0 && in_slots[i]->is_cuda) {
+                has_cuda_h2d = true;
+                break;
+            }
+        }
+    }
+    if (has_cuda_h2d && !ffi_join_async_if_pending(st)) {
+        return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED async plan join failed before sync_io h2d"));
+    }
+    rc = ffi_sync_io_h2d_locked(st, in_slots, in_host_ptrs, in_nbytes, n_in);
+    if (rc != RT_FFI_OK) goto sync_err;
+    rc = ffi_plan_run_resolved_locked(st, pl, in_handles, in_slots, n_in, out_handles, reuse_slots, max_out, out_n,
+                                      flags | RT_FFI_PLAN_ASYNC, sync_after);
+    if (rc != RT_FFI_OK) goto sync_err;
+    bool queued_async_d2h = false;
+    rc = ffi_sync_io_d2h_locked(st, out_handles, caller_reuse ? reuse_slots : NULL, out_host_ptrs, out_caps,
+                                out_nbytes, *out_n, &queued_async_d2h);
+    if (rc != RT_FFI_OK) goto sync_err;
+    if (st->is_cuda && st->cu.loaded && !st->cu.is_capturing) {
+        if (!sync_after && ffi_plan_async_allowed(st)) {
+            /* Track queued async D2H under pl's async marker so ffi_free / pinned_free / rpc join it. */
+            if (queued_async_d2h) rt_plan_async_mark(st, pl);
+        } else if (rt_cuda_sync(st) != CUDA_SUCCESS || !rt_plan_join_async_all(st)) {
+            rc = ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED sync in plan_sync_io failed");
+            goto sync_err;
+        }
+    }
+    return ffi_leave(RT_FFI_OK);
+sync_err:
+    {
+        bool sync_ok = true;
+        if (st->is_cuda && st->cu.loaded && !st->cu.is_capturing) {
+            sync_ok = (rt_cuda_sync(st) == CUDA_SUCCESS) && rt_plan_join_async_all(st) && !st->poisoned;
+            if (!sync_ok) st->poisoned = true;
+        }
+        if (!caller_reuse && *out_n > 0) {
+            if (sync_ok && !st->poisoned) {
+                ffi_plan_free_owned_outs(st, out_handles, *out_n);
+            } else {
+                for (int32_t j = 0; j < *out_n; ++j) out_handles[j] = 0;
+            }
+        }
+        if (st->poisoned && rc != RT_FFI_E_POISONED) {
+            rc = ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED sync in plan_sync_io failed");
+        }
+    }
+    *out_n = 0;
+    return ffi_leave(rc);
 }
 
 /* dlclose (or exit): hand SIGBUS back to the handler we replaced, so no handler points into unmapped code,
@@ -1815,6 +2724,12 @@ __attribute__((destructor)) static void ffi_library_fini(void) {
 }
 
 #include "alien_ml_dlpack.c"
+#include "rt_ffi_shampoo.h"
+#include "rt_ffi_quant.h"
+#include "rt_ffi_dist.h"
+#include "rt_ffi_swish_ln.h"
+#include "rt_ffi_sm90a_wgmma.h"
+#include "rt_ffi_fp8_lt.h"
 
 #ifdef ALIEN_ML_RT_FFI_SELFTEST
 #if defined(__linux__)
@@ -1975,6 +2890,124 @@ static void st_mmap_truncated(RtFfiState *st) {
              "free the truncated mappings");
     unlink(ro);
     unlink(rw);
+}
+
+_Static_assert(RT_MAX_KERNELS == 4096 && RT_PLAN_MAX_IO == 4096 && RT_PLAN_MAX_OPS == 16384,
+               "large-plan runtime capacities");
+
+/* Exercise both plan limits through the CPU dispatcher, including the highest input and output indices. */
+static void st_large_plan(void) {
+    const char op[] = ";ALLOC f32 0";
+    const size_t cap = 128u + 6u * RT_PLAN_MAX_IO + sizeof(op) * RT_PLAN_MAX_OPS;
+    char *line = malloc(cap);
+    uint64_t *ins = calloc(RT_PLAN_MAX_IO, sizeof(*ins));
+    uint64_t *outs = calloc(RT_PLAN_MAX_IO, sizeof(*outs));
+    RtFfiState *st = alien_ml_ffi_create("cpu", 1);
+    st_check(st && line && ins && outs, "large plan test setup");
+    if (st && line && ins && outs) {
+        size_t pos = (size_t)snprintf(line, cap, "V1 1 PLAN_CREATE_INLINE INPUTS %d;OUTPUTS %d",
+                                      RT_PLAN_MAX_IO, RT_PLAN_MAX_IO);
+        for (int i = RT_PLAN_MAX_OPS - RT_PLAN_MAX_IO; i < RT_PLAN_MAX_OPS; ++i)
+            pos += (size_t)snprintf(line + pos, cap - pos, " %d", i);
+        pos += (size_t)snprintf(line + pos, cap - pos, ";NOPS %d", RT_PLAN_MAX_OPS);
+        for (int i = 0; i < RT_PLAN_MAX_OPS - 1; ++i) {
+            memcpy(line + pos, op, sizeof(op) - 1);
+            pos += sizeof(op) - 1;
+        }
+        (void)snprintf(line + pos, cap - pos, ";EW_UNARY relu p:%d", RT_PLAN_MAX_IO - 1);
+        uint64_t pid = st_op(st, line);
+        uint64_t h = 0;
+        float x = 42.0f, y = 0.0f;
+        if (pid && alien_ml_ffi_upload_f32(st, &x, 1, &h) == RT_FFI_OK) {
+            for (int i = 0; i < RT_PLAN_MAX_IO; ++i) ins[i] = h;
+            int32_t nout = 0;
+            st_check(alien_ml_ffi_plan_run(st, (int64_t)pid, ins, RT_PLAN_MAX_IO, NULL, 0,
+                                           outs, RT_PLAN_MAX_IO, &nout) == RT_FFI_OK && nout == RT_PLAN_MAX_IO,
+                     "run a plan with 4096 inputs, 4096 outputs and 16384 ops");
+            int64_t got = 0;
+            st_check(alien_ml_ffi_download_f32(st, outs[RT_PLAN_MAX_IO - 1], &y, 1, &got) == RT_FFI_OK &&
+                         got == 1 && y == x,
+                     "read the final large-plan output");
+            for (int i = 0; i < RT_PLAN_MAX_IO; ++i)
+                st_check(alien_ml_ffi_free(st, outs[i]) == RT_FFI_OK, "free large-plan run output");
+            /* Exercise plan_run_handles and plan_sync_io at full RT_PLAN_MAX_IO (4096) with static scratch. */
+            int64_t *ins_s = calloc(RT_PLAN_MAX_IO, sizeof(*ins_s));
+            int64_t *outs_s = calloc(RT_PLAN_MAX_IO, sizeof(*outs_s));
+            st_check(ins_s && outs_s, "large plan signed handle arrays");
+            if (ins_s && outs_s) {
+                for (int i = 0; i < RT_PLAN_MAX_IO; ++i) ins_s[i] = (int64_t)h;
+                int32_t nh = 0, ns = 0;
+                st_check(alien_ml_ffi_plan_run_handles(st, (int32_t)pid, ins_s, RT_PLAN_MAX_IO,
+                                                       outs_s, RT_PLAN_MAX_IO, &nh, 0u) == RT_FFI_OK &&
+                             nh == RT_PLAN_MAX_IO,
+                         "plan_run_handles at 4096 inputs and 4096 outputs");
+                for (int i = 0; i < nh; ++i)
+                    st_check(alien_ml_ffi_free(st, (uint64_t)outs_s[i]) == RT_FFI_OK, "free handles output");
+                st_check(alien_ml_ffi_plan_sync_io(st, (int32_t)pid, ins_s, NULL, NULL, RT_PLAN_MAX_IO,
+                                                   outs_s, NULL, NULL, NULL, RT_PLAN_MAX_IO, &ns, 0u) == RT_FFI_OK &&
+                             ns == RT_PLAN_MAX_IO,
+                         "plan_sync_io at 4096 inputs and 4096 outputs");
+                y = 0.0f;
+                st_check(alien_ml_ffi_download_f32(st, (uint64_t)outs_s[RT_PLAN_MAX_IO - 1], &y, 1, &got) == RT_FFI_OK &&
+                             got == 1 && y == x,
+                         "read final 4096-IO plan_sync_io output");
+                for (int i = 0; i < ns; ++i)
+                    st_check(alien_ml_ffi_free(st, (uint64_t)outs_s[i]) == RT_FFI_OK, "free sync_io output");
+            }
+            free(outs_s);
+            free(ins_s);
+        } else {
+            st_check(false, "create the large plan and upload its input tensor");
+        }
+    }
+    if (st) st_check(alien_ml_ffi_destroy(st) == RT_FFI_OK, "large plan teardown");
+    free(outs);
+    free(ins);
+    free(line);
+}
+
+/* Exercises maximum-size upload, in-place update and download under the strict FFI count checks. */
+static void st_large_batch(void) {
+    enum { N = RT_FFI_MULTI_MAX };
+    struct {
+        int32_t dtypes[N];
+        const void *sources[N];
+        void *dests[N];
+        int64_t numels[N];
+        uint64_t handles[N], caps[N], copied[N];
+        uint8_t values[N];
+    } *b = calloc(1, sizeof(*b));
+    RtFfiState *st = alien_ml_ffi_create("cpu", 1);
+    st_check(st && b, "large batch test setup");
+    if (st && b) {
+        const uint8_t original = 17, updated = 231;
+        for (int i = 0; i < N; ++i) {
+            b->dtypes[i] = RT_FFI_U8;
+            b->sources[i] = &original;
+            b->dests[i] = &b->values[i];
+            b->numels[i] = 1;
+            b->caps[i] = 1;
+        }
+        st_check(alien_ml_ffi_upload_multi(st, N + 1, b->dtypes, b->sources, b->numels, b->handles) == RT_FFI_E_INVAL,
+                 "upload rejects one past the max batch count");
+        st_check(alien_ml_ffi_upload_multi(st, N, b->dtypes, b->sources, b->numels, b->handles) == RT_FFI_OK,
+                 "upload 4096 tensor handles");
+        st_check(alien_ml_ffi_upload_multi_into(st, N + 1, b->handles, b->sources, b->caps) == RT_FFI_E_INVAL,
+                 "update rejects one past the max batch count");
+        b->sources[N - 1] = &updated;
+        st_check(alien_ml_ffi_upload_multi_into(st, N, b->handles, b->sources, b->caps) == RT_FFI_OK,
+                 "update 4096 tensor handles");
+        st_check(alien_ml_ffi_download_multi(st, N + 1, b->handles, b->dests, b->caps, b->copied) == RT_FFI_E_INVAL,
+                 "download rejects one past the max batch count");
+        st_check(alien_ml_ffi_download_multi(st, N, b->handles, b->dests, b->caps, b->copied) == RT_FFI_OK,
+                 "download 4096 tensor handles");
+        bool exact = true;
+        for (int i = 0; i < N; ++i)
+            exact = exact && b->copied[i] == 1 && b->values[i] == (i == N - 1 ? updated : original);
+        st_check(exact, "all batch payloads and sizes match, including the last handle");
+    }
+    if (st) st_check(alien_ml_ffi_destroy(st) == RT_FFI_OK, "large batch teardown");
+    free(b);
 }
 
 /* Exercises one full session: protocol, typed helpers, error paths, and leak accounting. */
@@ -3264,6 +4297,199 @@ static void st_cuda_mock(void) {
         st_check(st_dl().detached == 0 && st_dl().live == 0, "H1 CUDA block returns to the pool after its deleter");
         alien_ml_ffi_free(st, h2);
     }
+    /* Capture-mode safety for REUSE_OUTS + pinned_free + async sync_io tracking on CUDA mock. */
+    {
+        uint64_t ha = 0, hb = 0, ho = 0;
+        float va[4] = {1.0f, 2.0f, 3.0f, 4.0f}, vb[4] = {5.0f, 6.0f, 7.0f, 8.0f}, vo[4] = {0};
+        st_check(alien_ml_ffi_upload_f32(st, va, 4, &ha) == RT_FFI_OK &&
+                     alien_ml_ffi_upload_f32(st, vb, 4, &hb) == RT_FFI_OK &&
+                     alien_ml_ffi_upload_f32(st, vo, 4, &ho) == RT_FFI_OK,
+                 "CR12-W4 mock upload");
+        uint64_t pid = st_op(st, "V1 1 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;EW_BINARY add p:0 p:1");
+        st_check(pid > 0, "CR12-W4 mock plan create");
+        int64_t ins[2] = {(int64_t)ha, (int64_t)hb};
+        int64_t outs[1] = {(int64_t)ho};
+        int32_t nout = 0;
+        /* Warm vec_ops module outside capture before exercising REUSE_OUTS inside capture. */
+        st_check(alien_ml_ffi_plan_run_handles(st, (int32_t)pid, ins, 2, outs, 1, &nout, RT_FFI_PLAN_REUSE_OUTS) ==
+                         RT_FFI_OK &&
+                     nout == 1,
+                 "CR12-W4 mock plan warmup");
+        void *pin = NULL;
+        st_check(alien_ml_ffi_pinned_alloc(st, 64, &pin) == RT_FFI_OK && pin != NULL,
+                 "CR12-W4 mock pinned_alloc succeeds with cuMemHostAlloc");
+        /* Capture 1: REUSE_OUTS inside capture must record without syncing or aborting capture. */
+        st_check(alien_ml_ffi_cgraph_begin(st) == RT_FFI_OK, "CR12-W4 mock cgraph begin");
+        st_check(alien_ml_ffi_plan_run_handles(st, (int32_t)pid, ins, 2, outs, 1, &nout, RT_FFI_PLAN_REUSE_OUTS) ==
+                         RT_FFI_OK &&
+                     nout == 1,
+                 "CR12-W4 REUSE_OUTS inside CGRAPH capture does not sync/poison");
+        int32_t gid = 0;
+        st_check(alien_ml_ffi_cgraph_end(st, &gid) == RT_FFI_OK && gid > 0, "CR12-W4 mock cgraph end");
+        st_check(alien_ml_ffi_cgraph_free(st, gid) == RT_FFI_OK, "CR12-W4 mock cgraph free");
+        /* Capture 2: pinned_free mid-capture refuses with ERR_CAPTURE, aborts capture, and keeps pin tracked. */
+        st_check(alien_ml_ffi_cgraph_begin(st) == RT_FFI_OK, "CR12-W4 mock cgraph begin 2");
+        st_check(alien_ml_ffi_pinned_free(st, pin) == RT_FFI_E_UNSUPPORTED &&
+                     strstr(alien_ml_ffi_last_error(), "ERR_CAPTURE") != NULL,
+                 "CR12-W4 pinned_free during CGRAPH capture returns RT_FFI_E_UNSUPPORTED ERR_CAPTURE");
+        int32_t gid2 = 0;
+        ffi_lock();
+        RtState *rt_st = g_ffi_ctxs[0].st;
+        bool still_cap = rt_st != NULL && rt_st->cu.is_capturing;
+        size_t pin_len_mid = g_ffi_pinned_len;
+        ffi_unlock();
+        st_check(!still_cap && pin_len_mid == 1,
+                 "CR12-W4 refused pinned_free aborts capture without dropping pinned entry");
+        st_check(alien_ml_ffi_cgraph_end(st, &gid2) != RT_FFI_OK,
+                 "CR12-W4 cgraph_end fails after capture was aborted by refused pinned_free");
+        st_check(alien_ml_ffi_pinned_free(st, pin) == RT_FFI_OK, "CR12-W4 pinned_free after capture");
+        ffi_lock();
+        bool pin_table_freed = (g_ffi_pinned_len == 0 && g_ffi_pinned == NULL);
+        ffi_unlock();
+        st_check(pin_table_freed, "CR12-W4 pinned table freed when last pinned buffer is released");
+        /* Cold plan_sync_io ASYNC must mark pl->cg_async_pending & plan_async_maybe, joined by free/rpc. */
+        float out_host[4] = {0};
+        void *optrs[1] = {out_host};
+        uint64_t ocaps[1] = {sizeof(out_host)}, onbs[1] = {0};
+        int64_t async_out[1] = {0};
+        ffi_lock();
+        RtCompiledPlan *pl = rt_st ? rt_plan_lookup(rt_st, (int)pid) : NULL;
+        bool pend0 = pl != NULL && pl->cg_async_pending;
+        ffi_unlock();
+        st_check(pl != NULL && !pend0, "CR12-W4 plan starts with cg_async_pending == false");
+        st_check(alien_ml_ffi_plan_sync_io(st, (int32_t)pid, ins, NULL, NULL, 2, async_out, optrs, ocaps, onbs, 1,
+                                           &nout, RT_FFI_PLAN_ASYNC) == RT_FFI_OK &&
+                     nout == 1 && out_host[0] == 6.0f && out_host[3] == 12.0f,
+                 "CR12-W4 cold plan_sync_io ASYNC succeeds with exact output");
+        ffi_lock();
+        bool pend1 = pl != NULL && pl->cg_async_pending;
+        bool maybe1 = rt_st != NULL && rt_st->plan_async_maybe;
+        ffi_unlock();
+        st_check(pend1 && maybe1, "CR12-W4 cold plan_sync_io ASYNC marks cg_async_pending and plan_async_maybe");
+        st_check(alien_ml_ffi_free(st, (uint64_t)async_out[0]) == RT_FFI_OK, "CR12-W4 mock free joins async D2H");
+        ffi_lock();
+        bool pend2 = pl != NULL && pl->cg_async_pending;
+        bool maybe2 = rt_st != NULL && rt_st->plan_async_maybe;
+        ffi_unlock();
+        st_check(!pend2 && !maybe2, "CR12-W4 ffi_free clears cg_async_pending and plan_async_maybe");
+        /* Second async D2H with REUSE_OUTS: verified joined by rpc (PING). */
+        st_check(alien_ml_ffi_plan_sync_io(st, (int32_t)pid, ins, NULL, NULL, 2, outs, optrs, ocaps, onbs, 1,
+                                           &nout, RT_FFI_PLAN_REUSE_OUTS | RT_FFI_PLAN_ASYNC) == RT_FFI_OK &&
+                     nout == 1,
+                 "CR12-W4 reuse plan_sync_io ASYNC succeeds");
+        ffi_lock();
+        bool pend3 = pl != NULL && pl->cg_async_pending;
+        bool maybe3 = rt_st != NULL && rt_st->plan_async_maybe;
+        ffi_unlock();
+        st_check(pend3 && maybe3, "CR12-W4 reuse plan_sync_io ASYNC marks cg_async_pending and plan_async_maybe");
+        char outp[64];
+        uint64_t pn = 0;
+        st_check(st_rpc(st, "V1 1 PING", outp, sizeof(outp), &pn) == RT_FFI_OK, "CR12-W4 PING joins async D2H");
+        ffi_lock();
+        bool pend4 = pl != NULL && pl->cg_async_pending;
+        bool maybe4 = rt_st != NULL && rt_st->plan_async_maybe;
+        ffi_unlock();
+        st_check(!pend4 && !maybe4, "CR12-W4 rpc joins pending async plan and clears plan_async_maybe");
+        /* R167: plan_sync_io with CUDA H2D must join a pending async replay before overwriting inputs. */
+        st_check(alien_ml_ffi_plan_sync_io(st, (int32_t)pid, ins, NULL, NULL, 2, outs, optrs, ocaps, onbs, 1,
+                                           &nout, RT_FFI_PLAN_REUSE_OUTS | RT_FFI_PLAN_ASYNC) == RT_FFI_OK &&
+                     nout == 1,
+                 "R167 seed async plan replay before sync_io H2D");
+        const void *in_ptrs_h2d[2] = {va, NULL};
+        uint64_t in_nbs_h2d[2] = {sizeof(va), 0};
+        st_check(alien_ml_ffi_plan_sync_io(st, (int32_t)pid, ins, in_ptrs_h2d, in_nbs_h2d, 2, outs, NULL, NULL, NULL, 1,
+                                           &nout, RT_FFI_PLAN_REUSE_OUTS | RT_FFI_PLAN_ASYNC) == RT_FFI_OK &&
+                     nout == 1,
+                 "R167 plan_sync_io H2D joins prior async replay before overwrite");
+        ffi_lock();
+        bool pend5 = pl != NULL && pl->cg_async_pending;
+        bool maybe5 = rt_st != NULL && rt_st->plan_async_maybe;
+        ffi_unlock();
+        st_check(!pend5 && !maybe5, "R167 plan_sync_io H2D cleared prior async pending state");
+        /* R167: ALIEN_ML_PLAN_CG_PATCH_RELEASE=0 must be honored by ffi_plan_run_resolved_locked. */
+        setenv("ALIEN_ML_PLAN_CG_PATCH_RELEASE", "0", 1);
+        st_check(alien_ml_ffi_plan_run_handles(st, (int32_t)pid, ins, 2, outs, 1, &nout,
+                                               RT_FFI_PLAN_CG_PATCH | RT_FFI_PLAN_REUSE_OUTS) == RT_FFI_OK,
+                 "R167 plan_run_handles CG_PATCH with RELEASE=0");
+        ffi_lock();
+        bool rel_off = pl != NULL && pl->cg_patch_enable && !pl->cg_patch_release;
+        ffi_unlock();
+        unsetenv("ALIEN_ML_PLAN_CG_PATCH_RELEASE");
+        st_check(rel_off, "R167 CG_PATCH honors ALIEN_ML_PLAN_CG_PATCH_RELEASE=0");
+        /* R167: Dynamic smem opt-in, static+dynamic bounds, exact PLAN_CREATE error codes, no side effects. */
+        {
+            static const char MOCK_SMEM_PTX[] =
+                ".version 7.0\n.target sm_80\n.address_size 64\n"
+                ".visible .entry r167_smem_k(.param .u64 p0, .param .s64 n0) { ret; }\n";
+            int32_t kid0 = 0, kid1 = 0;
+            st_check(alien_ml_dlpack_load_ptx(st, "r167_smem_k", 32, 1, 1, 0,
+                                              MOCK_SMEM_PTX, sizeof(MOCK_SMEM_PTX) - 1, &kid0) == RT_FFI_OK &&
+                         kid0 > 0,
+                     "R167 load PTX kernel (0 static smem)");
+            char kcmd[512], kresp[512];
+            uint64_t kn = 0;
+            /* Failed PLAN_CREATE (op 0 smem=131072, op 1 invalid) must not mutate configured_max_dyn_smem. */
+            snprintf(kcmd, sizeof(kcmd),
+                     "V1 1 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 0;NOPS 2;"
+                     "KERNEL_LAUNCH %d 1 1 1 32 1 1 0 1 r:f32:p:0 smem=131072;BAD_OP_SYNTAX",
+                     kid0);
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         strncmp(kresp, "ERR ", 4) == 0 && strstr(kresp, "ERR_PARSE") != NULL,
+                     "R167 failed PLAN_CREATE after smem op returns ERR_PARSE");
+            ffi_lock();
+            uint32_t cfg_after_fail = (rt_st && kid0 > 0) ? rt_st->kernels[kid0].configured_max_dyn_smem : 999u;
+            ffi_unlock();
+            st_check(cfg_after_fail == 0u, "R167 failed PLAN_CREATE does not mutate configured_max_dyn_smem");
+            /* PLAN_CREATE with smem > optin (166913) returns exact ERR_BAD_ARG (not ERR_PARSE). */
+            snprintf(kcmd, sizeof(kcmd),
+                     "V1 1 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 0;NOPS 1;"
+                     "KERNEL_LAUNCH %d 1 1 1 32 1 1 0 1 r:f32:p:0 smem=166913",
+                     kid0);
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         strncmp(kresp, "ERR ", 4) == 0 && strstr(kresp, "ERR_BAD_ARG") != NULL,
+                     "R167 PLAN_CREATE smem > optin returns ERR_BAD_ARG");
+            /* Valid opt-in smem=131072 in eager KERNEL_LAUNCH configures and caches attribute. */
+            snprintf(kcmd, sizeof(kcmd),
+                     "V1 1 KERNEL_LAUNCH %d 1 1 1 32 1 1 0 1 r:f32:%" PRIu64 " smem=131072", kid0, ha);
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK && strncmp(kresp, "OK ", 3) == 0,
+                     "R167 eager KERNEL_LAUNCH smem=131072 succeeds under mock optin");
+            ffi_lock();
+            uint32_t cfg_ok = (rt_st && kid0 > 0) ? rt_st->kernels[kid0].configured_max_dyn_smem : 0u;
+            ffi_unlock();
+            st_check(cfg_ok == 131072u, "R167 configured_max_dyn_smem cached at 131072");
+            /* Malformed smem tokens rejected with ERR_PARSE without poisoning. */
+            const char *bad_smem[4] = {"smem=", "smem=-1", "smem=+64", "smem=4294967296"};
+            for (int bi = 0; bi < 4; ++bi) {
+                snprintf(kcmd, sizeof(kcmd),
+                         "V1 1 KERNEL_LAUNCH %d 1 1 1 32 1 1 0 1 r:f32:%" PRIu64 " %s", kid0, ha, bad_smem[bi]);
+                st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                             strncmp(kresp, "ERR ", 4) == 0 && strstr(kresp, "ERR_PARSE") != NULL,
+                         "R167 malformed smem token rejected with ERR_PARSE");
+            }
+            /* Static smem (32768) + dynamic smem: 134145 > 166912 rejected, 134144 <= 166912 accepted. */
+            setenv("ALIEN_ML_MOCK_STATIC_SMEM", "32768", 1);
+            st_check(alien_ml_dlpack_load_ptx(st, "r167_smem_k", 32, 1, 1, 32768,
+                                              MOCK_SMEM_PTX, sizeof(MOCK_SMEM_PTX) - 1, &kid1) == RT_FFI_OK &&
+                         kid1 > 0,
+                     "R167 load PTX kernel with 32768 static smem");
+            unsetenv("ALIEN_ML_MOCK_STATIC_SMEM");
+            snprintf(kcmd, sizeof(kcmd),
+                     "V1 1 KERNEL_LAUNCH %d 1 1 1 32 1 1 0 1 r:f32:%" PRIu64 " smem=134145", kid1, ha);
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK &&
+                         strncmp(kresp, "ERR ", 4) == 0 && strstr(kresp, "ERR_BAD_ARG") != NULL,
+                     "R167 static+dynamic smem > optin rejected with ERR_BAD_ARG");
+            snprintf(kcmd, sizeof(kcmd),
+                     "V1 1 KERNEL_LAUNCH %d 1 1 1 32 1 1 0 1 r:f32:%" PRIu64 " smem=134144", kid1, ha);
+            st_check(st_rpc(st, kcmd, kresp, sizeof(kresp), &kn) == RT_FFI_OK && strncmp(kresp, "OK ", 3) == 0,
+                     "R167 static+dynamic smem == optin accepted");
+        }
+        st_check(alien_ml_ffi_free(st, ha) == RT_FFI_OK && alien_ml_ffi_free(st, hb) == RT_FFI_OK &&
+                     alien_ml_ffi_free(st, ho) == RT_FFI_OK,
+                 "CR12-W4 mock free inputs/output");
+        char fcmd[64];
+        snprintf(fcmd, sizeof(fcmd), "V1 1 PLAN_FREE %" PRIu64, pid);
+        st_check(st_rpc(st, fcmd, outp, sizeof(outp), &pn) == RT_FFI_OK, "CR12-W4 mock plan free");
+    }
     /* Destroy with a live CUDA export: the block outlives the session through the driver keepalive. */
     mt = NULL;
     st_check(alien_ml_ffi_upload_f32(st, src, n, &h) == RT_FFI_OK && alien_ml_ffi_dlpack_export(st, h, 1, shp, &mt) == RT_FFI_OK,
@@ -3282,6 +4508,68 @@ static void st_cuda_mock(void) {
     free(src);
     st_cuda_ctx_lifecycle(drv, ctx_set, ctx_get, unbound);
     dlclose(drv);
+}
+
+/* Focused BMM_EX smoke inside the existing C FFI selftest: RPC, compiled plan, mixed bf16/f16,
+ * transposes, alpha, error rejection, and zero leaked handles. */
+static void st_bmm_ex(void) {
+    RtFfiState *st = alien_ml_ffi_create("cpu", 2);
+    st_check(st != NULL, "bmm_ex create");
+    if (!st) return;
+    /* A[2,2,3] bf16, B[2,3,2] f16, C = -0.5 * A @ B in f32. */
+    uint16_t a_bf[12], b_f16[12];
+    const float av[12] = {1.0f, 2.0f, -1.0f, 0.5f, -2.0f, 3.0f, 2.0f, -1.0f, 0.5f, -0.5f, 1.5f, 2.0f};
+    const float bv[12] = {0.5f, -1.0f, 1.5f, 2.0f, -0.5f, 0.25f, 1.0f, 0.5f, -2.0f, 1.5f, 0.25f, -1.0f};
+    for (int i = 0; i < 12; ++i) {
+        a_bf[i] = rt_f32_to_bf16(av[i]);
+        b_f16[i] = rt_f32_to_f16(bv[i]);
+    }
+    uint64_t ha = 0, hb = 0, hc = 0, out_n = 0;
+    st_check(alien_ml_ffi_upload(st, RT_FFI_BF16, a_bf, 12, &ha) == RT_FFI_OK, "bmm_ex upload A");
+    st_check(alien_ml_ffi_upload(st, RT_FFI_F16, b_f16, 12, &hb) == RT_FFI_OK, "bmm_ex upload B");
+    char cmd[256], resp[256];
+    snprintf(cmd, sizeof(cmd), "V1 1 BMM_EX %" PRIu64 " %" PRIu64 " 2 2 2 3 0 0 f32 -0.5", ha, hb);
+    hc = st_op(st, cmd);
+    st_check(hc != 0, "bmm_ex rpc");
+    float got[8] = {0}, ref[8] = {0};
+    int64_t got_n = 0;
+    st_check(alien_ml_ffi_download_f32(st, hc, got, 8, &got_n) == RT_FFI_OK && got_n == 8, "bmm_ex download");
+    for (int bi = 0; bi < 2; ++bi) {
+        for (int i = 0; i < 2; ++i) {
+            for (int j = 0; j < 2; ++j) {
+                float acc = 0.0f;
+                for (int p = 0; p < 3; ++p)
+                    acc += rt_bf16_to_f32(a_bf[bi * 6 + i * 3 + p]) * rt_f16_to_f32(b_f16[bi * 6 + p * 2 + j]);
+                ref[bi * 4 + i * 2 + j] = -0.5f * acc;
+            }
+        }
+    }
+    st_check(memcmp(got, ref, sizeof(ref)) == 0, "bmm_ex rpc exact match");
+    uint64_t pid = st_op(st, "V1 2 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;BMM_EX p:0 p:1 2 2 2 3 0 0 f32 -0.5");
+    st_check(pid != 0, "bmm_ex plan create");
+    uint64_t ins[2] = {ha, hb}, outs[1] = {0};
+    int32_t n_out = 0;
+    st_check(alien_ml_ffi_plan_run(st, (int64_t)pid, ins, 2, NULL, 0, outs, 1, &n_out) == RT_FFI_OK && n_out == 1,
+             "bmm_ex plan run");
+    float pgot[8] = {0};
+    st_check(alien_ml_ffi_download_f32(st, outs[0], pgot, 8, &got_n) == RT_FFI_OK && got_n == 8 &&
+             memcmp(pgot, ref, sizeof(ref)) == 0, "bmm_ex plan exact match");
+    /* Reject bad transpose flag and non-finite alpha. */
+    snprintf(cmd, sizeof(cmd), "V1 3 BMM_EX %" PRIu64 " %" PRIu64 " 2 2 2 3 2 0 f32 1.0", ha, hb);
+    st_check(st_rpc(st, cmd, resp, sizeof(resp), &out_n) == RT_FFI_OK && strncmp(resp, "ERR ", 4) == 0,
+             "bmm_ex reject bad trans_a");
+    snprintf(cmd, sizeof(cmd), "V1 4 BMM_EX %" PRIu64 " %" PRIu64 " 2 2 2 3 0 0 f32 0x7fc00000", ha, hb);
+    st_check(st_rpc(st, cmd, resp, sizeof(resp), &out_n) == RT_FFI_OK && strncmp(resp, "ERR ", 4) == 0,
+             "bmm_ex reject nan alpha");
+    snprintf(cmd, sizeof(cmd), "V1 5 PLAN_FREE %" PRIu64, pid);
+    st_check(st_rpc(st, cmd, resp, sizeof(resp), &out_n) == RT_FFI_OK && strncmp(resp, "OK ", 3) == 0,
+             "bmm_ex plan free");
+    st_check(alien_ml_ffi_free(st, ha) == RT_FFI_OK && alien_ml_ffi_free(st, hb) == RT_FFI_OK &&
+             alien_ml_ffi_free(st, hc) == RT_FFI_OK && alien_ml_ffi_free(st, outs[0]) == RT_FFI_OK,
+             "bmm_ex free handles");
+    int64_t active = -1;
+    st_check(alien_ml_ffi_stats(st, &active, NULL, NULL) == RT_FFI_OK && active == 0, "bmm_ex zero leaks");
+    st_check(alien_ml_ffi_destroy(st) == RT_FFI_OK, "bmm_ex destroy");
 }
 
 /* Monotonic nanoseconds for the in-process latency probe. */
@@ -3323,6 +4611,10 @@ int main(int argc, char **argv) {
     st_check(alien_ml_ffi_create("tpu", 0) == NULL && strstr(alien_ml_ffi_last_error(), "invalid backend") != NULL,
              "unknown backend");
     for (int round = 0; round < 3; ++round) st_session(round);
+    st_large_plan();
+    st_large_batch();
+    st_bmm_ex();
+    st_check(rt_ffi_shampoo_selftest() == 0, "optimizer FFI selftest");
     const int64_t sizes[2] = {1024, 2 * 1024 * 1024}; /* a pooled 4 KiB class and an 8 MiB direct allocation */
     for (int si = 0; si < 2; ++si) {
         for (int mode = 0; mode < ST_DL_NMODES; ++mode) st_dlpack_mode(mode, sizes[si]);

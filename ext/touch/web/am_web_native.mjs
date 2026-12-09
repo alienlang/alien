@@ -1,5 +1,4 @@
 import { isKindId, parseNativePayload, utf8Len } from "./am_web_codec.mjs";
-const ERR_FAIL = -26, ERR_POLICY = -25, ERR_UNAVAIL = -31, ERR_CANCEL = -30;
 const STR = String.raw`"(?:[^"\\\x00-\x1f]|\\["\\/bfnrt]|\\u[0-9a-fA-F]{4})*"`;
 const W = "[ \t\n\r]*", PAIR = STR + W + ":" + W + STR, LONE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 const FLAT = new RegExp(`^${W}\\{${W}(?:${PAIR}(?:${W},${W}${PAIR})*)?${W}\\}${W}$`), TOK = new RegExp(`${W}(${STR})${W}:${W}(${STR})${W}[,}]`, "y");
@@ -33,7 +32,7 @@ export function validateServiceBody(svc, body) {
   if (!r || (r === "url" ? !isHttpsUrl(v) : utf8Len(v) < r[0] || utf8Len(v) > r[1])) return null;
   o[k] = v;
  }
- if ((svc === "native.share" && o.text === undefined && o.url === undefined) || (svc === "native.open_url" && o.url === undefined) || (svc === "native.clipboard" && o.text === undefined)) return null;
+ if ((svc === "native.share" && !("text" in o || "url" in o)) || (svc === "native.open_url" && !("url" in o)) || (svc === "native.clipboard" && !("text" in o))) return null;
  return o;
 }
 export class AlienWebNativeRegistry {
@@ -49,22 +48,22 @@ export class AlienWebNativeRegistry {
 const norm = (r) => (typeof r === "number" ? { status: r, detail: "" } : { status: r?.status | 0, detail: String(r?.detail ?? "") });
 export async function dispatchNative(reg, payload, permit, nav = globalThis.navigator) {
  const f = parseNativePayload(payload);
- if (f.status) return { status: f.status, detail: "" };
+ if (f.status) return norm(f.status);
  const s = reg.effect(f.service);
- if (!s) return { status: ERR_POLICY, detail: "" };
- if (s.activationSensitive && !(permit?.tryConsume() === true && nav?.userActivation?.isActive !== false)) return { status: ERR_UNAVAIL, detail: "" };
- try { return norm(await s.handler(f.body, { service: f.service })); } catch { return { status: ERR_FAIL, detail: "" }; }
+ if (!s) return norm(-25);
+ if (s.activationSensitive && !(permit?.tryConsume() === true && nav?.userActivation?.isActive !== false)) return norm(-31);
+ try { return norm(await s.handler(f.body, { service: f.service })); } catch { return norm(-26); }
 }
-const mapErr = (e, table) => table[e?.name] ?? ERR_FAIL;
+const mapErr = (e, table) => table[e?.name] ?? -26;
 export function installStandardServices(reg, { navigator: nav = globalThis.navigator, document: doc = globalThis.document } = {}) {
- const a = (id, fn) => reg.registerEffect(id, (b) => { const o = validateServiceBody(id, b); return o ? fn(o) : ERR_FAIL; }, { activationSensitive: true });
+ const a = (id, fn) => reg.registerEffect(id, (b) => { const o = validateServiceBody(id, b); return o ? fn(o) : -26; }, { activationSensitive: true });
  a("native.share", async (o) => {
-  if (typeof nav?.share !== "function") return ERR_UNAVAIL;
-  try { await nav.share(o); return 0; } catch (e) { return mapErr(e, { AbortError: ERR_CANCEL, NotAllowedError: ERR_UNAVAIL, InvalidStateError: ERR_FAIL }); }
+  if (typeof nav?.share !== "function") return -31;
+  try { await nav.share(o); return 0; } catch (e) { return mapErr(e, { AbortError: -30, NotAllowedError: -31, InvalidStateError: -26 }); }
  });
  a("native.clipboard", async (o) => {
-  if (typeof nav?.clipboard?.writeText !== "function") return ERR_UNAVAIL;
-  try { await nav.clipboard.writeText(o.text); return 0; } catch (e) { return mapErr(e, { NotAllowedError: ERR_POLICY }); }
+  if (typeof nav?.clipboard?.writeText !== "function") return -31;
+  try { await nav.clipboard.writeText(o.text); return 0; } catch (e) { return mapErr(e, { NotAllowedError: -25 }); }
  });
  a("native.open_url", (o) => { Object.assign(doc.createElement("a"), { href: o.url, target: "_blank", rel: "noopener noreferrer" }).click(); return 0; });
  return reg;

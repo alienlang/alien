@@ -527,6 +527,71 @@
     (s3-divergent-cases repo key data)
     (s3-empty-cases repo root)))
 
+;; Verify bounded range-spec parity across LocalFs, Memory, and S3 with total=10, cap=4:
+;; bytes=-6 must return the true RFC 9110 suffix tail 6..9/10 ("6789") identically on all three backends.
+(def- backend-cap-parity-case ((repo mdl/MvcRepo) (root str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((data "0123456789")
+         (pol (sc/make-storageuploadpolicy 65536 (list "text/plain") t))
+         (loc-up (must "parity local init" (storage/storage-local-init root 65536)))
+         (lkey (storage/storedblob-key (must "parity local upload"
+                 (storage/storage-upload-webreq! repo loc-up 13 pol (upload-req-as data "text/plain") "file"))))
+         (loc4 (must "parity local cap 4" (storage/storage-with-range-cap loc-up 4)))
+         (mem-up (storage/storage-memory-init 65536))
+         (mkey (storage/storedblob-key (must "parity memory upload"
+                 (storage/storage-upload-webreq! repo mem-up 13 pol (upload-req-as data "text/plain") "file"))))
+         (mem4 (must "parity memory cap 4" (storage/storage-with-range-cap mem-up 4)))
+         (s3-up (mock-s3 data "honest" "bytes"))
+         (s34 (must "parity s3 cap 4" (storage/storage-with-range-cap s3-up 4)))
+         (chk-206 (lambda ((lbl str) (r wt/WebResp) (cr str) (want str)) -> bool
+                    (chk lbl (and (fx= (wt/webresp-status r) 206) (equal (rf r "content-range") cr)
+                                  (equal (rbytes r) want)))))
+         (chk-416 (lambda ((lbl str) (r wt/WebResp)) -> bool
+                    (chk lbl (and (fx= (wt/webresp-status r) 416) (equal (rf r "content-range") "bytes */10"))))))
+    (chk "with-range-cap rejects 0" (res/err-p (storage/storage-with-range-cap mem-up 0)))
+    (chk "with-range-cap rejects negative" (res/err-p (storage/storage-with-range-cap loc-up -4)))
+    ;; Counterexample: total=10, cap=4, bytes=-6 -> 6..9/10 ("6789") on ALL THREE backends
+    (chk-206 "parity local bytes=-6 -> 6-9/10" (dl repo loc4 13 lkey "GET" (list (cons "range" "bytes=-6"))) "bytes 6-9/10" "6789")
+    (chk-206 "parity memory bytes=-6 -> 6-9/10" (dl repo mem4 13 mkey "GET" (list (cons "range" "bytes=-6"))) "bytes 6-9/10" "6789")
+    (chk-206 "parity s3 bytes=-6 -> 6-9/10" (dl repo s34 13 mkey "GET" (list (cons "range" "bytes=-6"))) "bytes 6-9/10" "6789")
+    ;; Open-ended range bytes=2- -> 2..5/10 ("2345") on ALL THREE backends
+    (chk-206 "parity local bytes=2- -> 2-5/10" (dl repo loc4 13 lkey "GET" (list (cons "range" "bytes=2-"))) "bytes 2-5/10" "2345")
+    (chk-206 "parity memory bytes=2- -> 2-5/10" (dl repo mem4 13 mkey "GET" (list (cons "range" "bytes=2-"))) "bytes 2-5/10" "2345")
+    (chk-206 "parity s3 bytes=2- -> 2-5/10" (dl repo s34 13 mkey "GET" (list (cons "range" "bytes=2-"))) "bytes 2-5/10" "2345")
+    ;; Closed range bytes=2-9 -> 2..5/10 ("2345") on ALL THREE backends
+    (chk-206 "parity local bytes=2-9 -> 2-5/10" (dl repo loc4 13 lkey "GET" (list (cons "range" "bytes=2-9"))) "bytes 2-5/10" "2345")
+    (chk-206 "parity memory bytes=2-9 -> 2-5/10" (dl repo mem4 13 mkey "GET" (list (cons "range" "bytes=2-9"))) "bytes 2-5/10" "2345")
+    (chk-206 "parity s3 bytes=2-9 -> 2-5/10" (dl repo s34 13 mkey "GET" (list (cons "range" "bytes=2-9"))) "bytes 2-5/10" "2345")
+    ;; Unsatisfiable ranges -> 416 on ALL THREE backends
+    (chk-416 "parity local bytes=-0 -> 416" (dl repo loc4 13 lkey "GET" (list (cons "range" "bytes=-0"))))
+    (chk-416 "parity memory bytes=-0 -> 416" (dl repo mem4 13 mkey "GET" (list (cons "range" "bytes=-0"))))
+    (chk-416 "parity s3 bytes=-0 -> 416" (dl repo s34 13 mkey "GET" (list (cons "range" "bytes=-0"))))
+    (chk-416 "parity local bytes=10- -> 416" (dl repo loc4 13 lkey "GET" (list (cons "range" "bytes=10-"))))
+    (chk-416 "parity memory bytes=10- -> 416" (dl repo mem4 13 mkey "GET" (list (cons "range" "bytes=10-"))))
+    (chk-416 "parity s3 bytes=10- -> 416" (dl repo s34 13 mkey "GET" (list (cons "range" "bytes=10-"))))
+    ;; Full-body fallbacks on range-capped handles (If-Range mismatch, weak If-Range, multi-range, no Range) -> 200 full body on ALL THREE
+    (let ((chk-200 (lambda ((lbl str) (r wt/WebResp)) -> bool
+                     (chk lbl (and (fx= (wt/webresp-status r) 200) (equal (rf r "content-range") "") (equal (rbytes r) data)))))
+          (if-miss (list (cons "range" "bytes=0-3") (cons "if-range" "\"wrong\"")))
+          (if-weak (list (cons "range" "bytes=0-3") (cons "if-range" (cat "W/" (sc/storage-blob-etag lkey)))))
+          (multi (list (cons "range" "bytes=0-1, 2-3"))))
+      (chk-200 "parity local cap4 If-Range mismatch -> 200 full" (dl repo loc4 13 lkey "GET" if-miss))
+      (chk-200 "parity memory cap4 If-Range mismatch -> 200 full" (dl repo mem4 13 mkey "GET" if-miss))
+      (chk-200 "parity s3 cap4 If-Range mismatch -> 200 full" (dl repo s34 13 mkey "GET" if-miss))
+      (chk-200 "parity local cap4 weak If-Range -> 200 full" (dl repo loc4 13 lkey "GET" if-weak))
+      (chk-200 "parity local cap4 multi-range -> 200 full" (dl repo loc4 13 lkey "GET" multi))
+      (chk-200 "parity memory cap4 multi-range -> 200 full" (dl repo mem4 13 mkey "GET" multi))
+      (chk-200 "parity s3 cap4 multi-range -> 200 full" (dl repo s34 13 mkey "GET" multi))
+      (chk-200 "parity local cap4 plain GET -> 200 full" (dl repo loc4 13 lkey "GET" nil))
+      (chk "parity local cap4 storage-get! -> full bytes" (equal (must "local cap4 get" (storage/storage-get! repo loc4 13 lkey)) data))
+      ;; Raising range cap on a small-cap LocalFsStore never widens its upload/full-read cap
+      (let* ((loc8 (must "local init 8" (storage/storage-local-init root 8)))
+             (loc8-wide (must "local8 range cap 64" (storage/storage-with-range-cap loc8 64))))
+        (chk "with-range-cap does not widen local upload cap"
+          (match (storage/storage-upload-webreq! repo loc8-wide 13 pol (upload-req-as data "text/plain") "file")
+            ((res/Err e) (fx= (sc/storageerr-status e) 413)) (_ nil)))
+        (storage/storage-stop loc8)))
+    (storage/storage-stop loc-up) (storage/storage-stop mem-up) (storage/storage-stop s3-up)))
+
 ;; Every phase; the Tier2 database lives under ALIEN_MVC_TEST_DIR.
 (def main () -> i64 (!io !fs !fs-ro !actors !try !exec)
   (let* ((root (or (sh/getenv "ALIEN_MVC_TEST_DIR") "")) (blobs (cat root "/blobs")))
@@ -542,6 +607,7 @@
       (local-case repo blobs)
       (memory-case repo)
       (s3-case repo blobs)
+      (backend-cap-parity-case repo blobs)
       (chk "repo stop" (mdl/mvc-repo-stop repo)))
     (print "PASS mvc_w75_range_head_test")
     42))

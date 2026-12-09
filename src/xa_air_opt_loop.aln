@@ -834,27 +834,70 @@
       (xa-air-opt-loop-emit ms "lv_b0" "i64" "l.val.bits" (list a0) fx)
       (cons a0 ms))))
 
-;; Conjunction of `b1` operands as one `b1` value: zero-extended, and-ed, compared with 0. Returns (operand . state).
+;; Conjunction of `b1` operands as one `b1` value: zero-extended, and-ed (xa-air-opt-loop-fold), compared with 0.
+;; Returns (operand . state).
 (def xa-air-opt-loop-all (cs ms fx)
   (if (null (cdr cs))
     (cons (car cs) ms)
-    (let* ((z (xa-air-opt-loop-zexts cs ms fx nil))
-           (a (xa-air-opt-loop-chain "l.and" (cdr (car z)) (car (car z)) (cdr z) fx)))
+    (let ((a (xa-air-opt-loop-fold "l.and" cs ms fx)))
       (xa-air-opt-loop-emit (cdr a) "lv_ok" "b1" "l.ne" (list (car a) (list 'imm-i 0)) fx))))
 
-;; Zero-extends each `b1` operand to `i64`: returns (operands . state).
-(def xa-air-opt-loop-zexts (cs ms fx acc)
-  (if (null cs)
-    (cons (reverse acc) ms)
-    (let ((e (xa-air-opt-loop-emit ms "lv_z" "i64" "l.zext" (list (list 'imm-type "i64") (car cs)) fx)))
-      (xa-air-opt-loop-zexts (cdr cs) (cdr e) fx (cons (car e) acc)))))
+;; Bitwise `op` (`l.and` or `l.or`) of the zero-extended `b1` operands `cs` (duplicates once) as one `i64` operand, each
+;; extension and fold step placed right after the instruction of state `ms` that defines its operand (operands defined
+;; outside `ms` fold first). Every flag of a dispatch then dies where it is made instead of all of them staying live,
+;; and spilled, until one chain at the end; the value is the same (`and` / `or` are associative, commutative and
+;; idempotent). Returns (operand . state).
+(def xa-air-opt-loop-fold (op cs ms fx)
+  (let* ((defs (xa-air-opt-loop-fold-defs (vec-ref ms 0) (map)))
+         (s0 (xa-air-opt-loop-fold-outs op cs defs (map) (cons nil (vec nil (vec-ref ms 1) (vec-ref ms 2))) fx)))
+    (xa-air-opt-loop-fold-walk op (reverse (vec-ref ms 0)) (xa-air-opt-loop-fold-pend cs defs (map)) (car s0) (cdr s0) fx)))
 
-;; Bitwise `op` (`l.and` or `l.or`) of `i64` operands onto an accumulator operand: returns (operand . state).
-(def xa-air-opt-loop-chain (op zs acc ms fx)
-  (if (null zs)
+;; Map of every destination name of the instructions `insts`.
+(def xa-air-opt-loop-fold-defs (insts m)
+  (if (null insts) m (xa-air-opt-loop-fold-defs (cdr insts) (xa-air-opt-loop-fold-ds (xa-air-inst-dsts (car insts)) m))))
+
+;; The map `m` with the names of destinations `ds` added.
+(def xa-air-opt-loop-fold-ds (ds m)
+  (if (null ds) m (xa-air-opt-loop-fold-ds (cdr ds) (put m (nth 0 (car ds)) t))))
+
+;; Map of the variable operands of `cs` that `defs` defines (folded during the walk).
+(def xa-air-opt-loop-fold-pend (cs defs m)
+  (cond
+    ((null cs) m)
+    ((and (xa-air-opt-licm-var-p (car cs)) (has defs (nth 1 (car cs)))) (xa-air-opt-loop-fold-pend (cdr cs) defs (put m (nth 1 (car cs)) t)))
+    (t (xa-air-opt-loop-fold-pend (cdr cs) defs m))))
+
+;; Folds the operands of `cs` that `defs` does not define (each distinct one once, `seen` by text) into the pair
+;; (acc . state), acc nil before the first. Returns the pair.
+(def xa-air-opt-loop-fold-outs (op cs defs seen s fx)
+  (cond
+    ((null cs) s)
+    ((or (has seen (str (car cs))) (and (xa-air-opt-licm-var-p (car cs)) (has defs (nth 1 (car cs)))))
+     (xa-air-opt-loop-fold-outs op (cdr cs) defs seen s fx))
+    (t (xa-air-opt-loop-fold-outs op (cdr cs) defs (put seen (str (car cs)) t) (xa-air-opt-loop-fold-one op (car cs) (car s) (cdr s) fx) fx))))
+
+;; Zero-extension of `c` folded into `acc` (nil: the extension itself becomes the accumulator). Returns (acc . state).
+(def xa-air-opt-loop-fold-one (op c acc ms fx)
+  (let ((z (xa-air-opt-loop-emit ms "lv_z" "i64" "l.zext" (list (list 'imm-type "i64") c) fx)))
+    (if (null acc) z (xa-air-opt-loop-emit (cdr z) (if (equal op "l.and") "lv_a" "lv_or") "i64" op (list acc (car z)) fx))))
+
+;; Forward walk of xa-air-opt-loop-fold over the instructions `insts` in order: each is re-emitted, then every pending
+;; flag among its destinations is folded once. Returns (acc . state).
+(def xa-air-opt-loop-fold-walk (op insts pend acc ms fx)
+  (if (null insts)
     (cons acc ms)
-    (let ((e (xa-air-opt-loop-emit ms "lv_a" "i64" op (list acc (car zs)) fx)))
-      (xa-air-opt-loop-chain op (cdr zs) (car e) (cdr e) fx))))
+    (let ((r (xa-air-opt-loop-fold-dsts op (xa-air-inst-dsts (car insts)) pend acc
+               (vec (cons (car insts) (vec-ref ms 0)) (vec-ref ms 1) (vec-ref ms 2)) fx)))
+      (xa-air-opt-loop-fold-walk op (cdr insts) (vec-ref r 0) (vec-ref r 1) (vec-ref r 2) fx))))
+
+;; Folds the pending flags among destinations `ds` (removing them from `pend`): returns #(pend acc state).
+(def xa-air-opt-loop-fold-dsts (op ds pend acc ms fx)
+  (cond
+    ((null ds) (vec pend acc ms))
+    ((has pend (nth 0 (car ds)))
+     (let ((f (xa-air-opt-loop-fold-one op (list 'var (nth 0 (car ds))) acc ms fx)))
+       (xa-air-opt-loop-fold-dsts op (cdr ds) (del pend (nth 0 (car ds))) (car f) (cdr f) fx)))
+    (t (xa-air-opt-loop-fold-dsts op (cdr ds) pend acc ms fx))))
 
 ;;; ============================================================================
 ;;; 7. Loop BCE Versioning (Affine Indices & Nested Fact Propagation)
@@ -1122,8 +1165,7 @@
 (def xa-air-opt-loop-nobad (st fx)
   (if (or (null st) (null (vec-ref st 1)))
     st
-    (let* ((z (xa-air-opt-loop-zexts (vec-ref st 1) (vec-ref st 2) fx nil))
-           (o (xa-air-opt-loop-chain "l.or" (cdr (car z)) (car (car z)) (cdr z) fx))
+    (let* ((o (xa-air-opt-loop-fold "l.or" (vec-ref st 1) (vec-ref st 2) fx))
            (e (xa-air-opt-loop-emit (cdr o) "lv_nov" "b1" "l.eq" (list (car o) (list 'imm-i 0)) fx)))
       (vec (cons (car e) (vec-ref st 0)) nil (cdr e)))))
 
@@ -1879,12 +1921,12 @@
      (xa-air-opt-loop-wdisp-names blocks (fx+ b 1) nb (put m (xa-air-blk-name (vec-ref blocks b)) t)))
     (t (xa-air-opt-loop-wdisp-names blocks (fx+ b 1) nb m))))
 
-;; True when instruction `ins` only computes its result (a pure op, a comparison, a load, a thread-context read or
-;; the ownership probe), so it can go once nothing uses that result.
+;; True when instruction `ins` only computes its result (a pure op, a comparison, a load, a thread-context read, the
+;; ownership probe or a CPU-feature query), so it can go once nothing uses that result.
 (def xa-air-opt-loop-dead-op-p (ins)
   (let* ((op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
          (k (xa-air-opt-licm-op-class op)))
-    (or (eq k 'pure) (eq k 'load) (eq k 'tc-load)
+    (or (eq k 'pure) (eq k 'load) (eq k 'tc-load) (equal op "l.cpu.has")
         (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le") (equal op "l.gt") (equal op "l.ge")
         (equal op "l.ult") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge")
         (and (equal op "call.rt") (equal (xa-air-v-callee-name (xa-air-inst-args ins)) "rt_w1d_vec_writable")))))
@@ -2844,7 +2886,8 @@
               "loop-step0-untouched")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_nested" "l.ult") 1) "loop-nested-len-prop-bce")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_rev" "l.ult") 1) "loop-affine-rev-bce")
-            (xa-air-opt-licm-st-check (fx= (xa-air-opt-loop-st-n m "lp_fsub" "v.sub") 1) "loop-vec-fsub")
+            (xa-air-opt-licm-st-check (and (fx= (xa-air-opt-loop-st-n m "lp_fsub" "v.sub") 2) (xa-air-opt-lv-st-dual-ok m "lp_fsub" 2 1))
+              "loop-vec-fsub")
             (xa-air-opt-licm-st-check (xa-air-opt-loop-st-attr-novec m0 "lp_bce" "no-loop-vec" "v.add") "loop-novec-red")
             (xa-air-opt-licm-st-check (xa-air-opt-loop-st-attr-novec m0 "lp_fsub" "no-loop-vec" "v.sub") "loop-novec-map")
             (xa-air-opt-licm-st-check (xa-air-opt-loop-st-attr-novec m0 "lp_fsub" "acr-preempt" "v.sub") "loop-acr-nomap")

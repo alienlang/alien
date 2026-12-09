@@ -550,6 +550,9 @@ xa_o2_fbip_body_mask_loop(Stk, Fname, Mask) ->
                                                 (Hn =:= "f32-vec-set") orelse
                                                 (Hn =:= "i32-vec-set") orelse
                                                 (Hn =:= "u8-vec-set") orelse
+                                                (Hn =:= "u8-vec-set-u16") orelse
+                                                (Hn =:= "u8-vec-set-u32") orelse
+                                                (Hn =:= "u8-vec-set-u56") orelse
                                                 (Hn =:= "f64-vec-axpy")) of
                                                 true -> (M1 bor 4);
                                                 false -> M1
@@ -828,7 +831,10 @@ xa_o2_fresh_vec_p(Expr, Shad, Mod) ->
                                             "f64-vec-axpy",
                                             "f32-vec-set",
                                             "i32-vec-set",
-                                            "u8-vec-set"
+                                            "u8-vec-set",
+                                            "u8-vec-set-u16",
+                                            "u8-vec-set-u32",
+                                            "u8-vec-set-u56"
                                         );
                                         false -> nil
                                     end
@@ -991,6 +997,9 @@ xa_o2_vlin_safe_read_push(Hn, Args, Active, Shad, Funs, Rem) ->
                         "f32-vec-ref",
                         "i32-vec-ref",
                         "u8-vec-ref",
+                        "u8-vec-u16-at",
+                        "u8-vec-u32-at",
+                        "u8-vec-u56-at",
                         "at"
                     )) of
                         true -> case al_truthy(xa_o2_is_var_p(al_car(Args), Active)) of
@@ -1042,7 +1051,10 @@ xa_o2_vlin_self_arg_k(Ak, Active, Shad, Funs) ->
                         (Op =:= "put") orelse
                         (Op =:= "f32-vec-set") orelse
                         (Op =:= "i32-vec-set") orelse
-                        (Op =:= "u8-vec-set")) of
+                        (Op =:= "u8-vec-set") orelse
+                        (Op =:= "u8-vec-set-u16") orelse
+                        (Op =:= "u8-vec-set-u32") orelse
+                        (Op =:= "u8-vec-set-u56")) of
                         true -> case al_truthy(xa_o2_is_var_p(al_car(Args), Active)) of
                             true -> [1 | [al_nth(1, Args), al_nth(2, Args)]];
                             false -> nil

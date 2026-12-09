@@ -1011,9 +1011,9 @@ function xaTrefReg(tlow, trec, pimpl, ident, comp, ie, ctx) {
   if ((xaTrefTrecEps(trec) === null)) {
     return ctx;
   } else if (al_truthy(pimpl)) {
-    return xaAvlPut(("pe:" + (tlow + ("|" + comp))), [nth(2n, ie), nth(1n, ie), nth(3n, ie)], ctx);
+    return xaAvlPut(("pe:" + xaTrK2(tlow, comp)), [nth(2n, ie), nth(1n, ie), nth(3n, ie)], ctx);
   } else {
-    return xaAvlPut(("ie:" + (tlow + ("|" + ident))), nth(1n, ie), ctx);
+    return xaAvlPut(("ie:" + xaTrK2(tlow, ident)), nth(1n, ie), ctx);
   }
 }
 
@@ -1026,13 +1026,13 @@ function xaTrefInstEffs(tlow, tys, ctx, d) {
   const trec = xaTrmpTrec(tlow, ctx);
   const n = xaListLen(xaTrefTrecEps(trec));
   const ident = xaTrmpTupleIdent(tys);
-  const ie = ((al_truthy(ident) && (n > 0n)) ? xaAvlGet(("ie:" + (tlow + ("|" + ident))), ctx) : null);
+  const ie = ((al_truthy(ident) && (n > 0n)) ? xaAvlGet(("ie:" + xaTrK2(tlow, ident)), ctx) : null);
   if (al_equal(n, 0n)) {
     return null;
   } else if ((!(ie === null))) {
     return tail(ie);
   } else if (((d > xaTrDepthCap()) ||
-    (al_truthy(ident) && al_truthy(xaSbHasP(("i:" + (tlow + ("|" + ident))), ctx))))) {
+    (al_truthy(ident) && al_truthy(xaSbHasP(("i:" + xaTrK2(tlow, ident)), ctx))))) {
     return xaTrefPad(null, n, null);
   } else {
     return xaTrefPimplEffs(tlow, tys, n, ctx, d);
@@ -1045,7 +1045,7 @@ function xaTrefPimplEffs(tlow, tys, n, ctx, d) {
   const pe = (
     (pm === null)
       ? null
-      : xaAvlGet(("pe:" + (tlow + ("|" + xaTrmpPatternsComp(head(head(pm)), null)))), ctx)
+      : xaAvlGet(("pe:" + xaTrK2(tlow, xaTrmpPatternsComp(head(head(pm)), null))), ctx)
   );
   if ((pe === null)) {
     return xaTrefPad(null, n, null);
@@ -2022,7 +2022,7 @@ function xaTrefSeedImpl(f, tlow, trec, pats, tys, ctx) {
     return ctx;
   } else if (pairp(nth(4n, f))) {
     return xaAvlPut(
-      ("pe:" + (tlow + ("|" + xaTrmpPatternsComp(pats, null)))),
+      ("pe:" + xaTrK2(tlow, xaTrmpPatternsComp(pats, null))),
       [
         nth(1n, s),
         xaTrefPad(xaTrefUnpubSets(nth(2n, s), null), n, null),
@@ -2032,7 +2032,7 @@ function xaTrefSeedImpl(f, tlow, trec, pats, tys, ctx) {
     );
   } else {
     return xaAvlPut(
-      ("ie:" + (tlow + ("|" + xaTrmpTupleIdent(tys)))),
+      ("ie:" + xaTrK2(tlow, xaTrmpTupleIdent(tys))),
       xaTrefPad(xaTrefUnpubSets(nth(2n, s), null), n, null),
       ctx
     );

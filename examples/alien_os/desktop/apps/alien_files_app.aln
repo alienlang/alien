@@ -1,0 +1,278 @@
+;;; examples/alien_os/desktop/apps/alien_files_app.aln -- AlienFiles (`dom=3`) flagship app.
+;;;
+;;; Pure (--caps none); imports ONLY result, str, os_sys, os_ui_sys, app_ui (ZERO desktop TCB
+;;; modules, ZERO image/font parsers, ZERO network modules).
+;;; Form-factor agnostic (adapts dynamically to mobile portrait and desktop wide viewports):
+;;;   - Renders the user_photos gallery strictly via ui_object_tile (never decodes photo bytes).
+;;;   - Supports rename and delete over its user_photos Space metadata.
+;;;   - Implements the PHOTO-PICK consent owner role (enumerate, ui_tile_export, ui_consent_complete).
+;;; Specification: docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md Sections 3.1, 5.6, 7.4, 9.4, 11.3.
+
+(module alien_files_app
+  (export
+    PhotoMeta make-photometa photometa-p
+    photometa-obj-id photometa-space-id photometa-label photometa-cid
+    photometa-policy-epoch photometa-allowed-sinks photometa-meta-rev
+    FilesApp make-filesapp filesapp-p
+    filesapp-root-handle filesapp-surf-handle filesapp-input-handle filesapp-space-slot
+    filesapp-w filesapp-h filesapp-cfg-seq filesapp-frame-seq filesapp-selected-idx
+    filesapp-photos filesapp-last-tile-jobs filesapp-status
+    files-app-new files-app-demo-photos files-app-open-window files-app-resize files-app-on-configure
+    files-app-build-frame files-app-render-and-tiles files-app-rename-photo files-app-delete-photo
+    files-app-handle-tap files-app-picker-export-all files-app-picker-complete)
+
+  (import result :as res)
+  (import str :as s)
+  (import os_sys :as y)
+  (import os_ui_sys :as uis)
+  (import app_ui :as ui)
+
+  ;; Non-pixel metadata for one user_photos object (AlienFiles NEVER holds decoded pixels).
+  (struct PhotoMeta
+    (obj-id i64)
+    (space-id i64)
+    (label str)
+    (cid str)
+    (policy-epoch i64)
+    (allowed-sinks i64)
+    (meta-rev i64))
+
+  ;; AlienFiles application state in dom=3.
+  (struct FilesApp
+    (root-handle i64)
+    (surf-handle i64)
+    (input-handle i64)
+    (space-slot i64)
+    (w i64)
+    (h i64)
+    (cfg-seq i64)
+    (frame-seq i64)
+    (selected-idx i64)
+    (photos (list PhotoMeta))
+    (last-tile-jobs (list i64))
+    (status str))
+
+  ;; Seed deterministic demo user_photos entries (including photo 7 for Section 10.4 flagship script).
+  (def files-app-demo-photos () -> (list PhotoMeta)
+    (list
+      (make-photometa 1 1 "sunrise.png" "cid-photo-1" 1 27 1)
+      (make-photometa 2 1 "coastline.png" "cid-photo-2" 1 27 1)
+      (make-photometa 7 1 "beach.png" "cid-photo-7" 1 27 1)
+      (make-photometa 9 1 "mountains.png" "cid-photo-9" 1 27 1)))
+
+  ;; Construct a windowless AlienFiles instance at boot (started by init before user opens window).
+  (def files-app-new ((root-handle i64) (space-slot i64) (photos (list PhotoMeta))) -> FilesApp
+    (make-filesapp root-handle 0 0 space-slot 0 0 0 0 0 photos nil "ready"))
+
+  ;; Helper updating FilesApp fields cleanly.
+  (def- upd-app ((a FilesApp) (sh i64) (ih i64) (w i64) (h i64) (cseq i64) (fseq i64)
+                 (sel i64) (ps (list PhotoMeta)) (jobs (list i64)) (st str)) -> FilesApp
+    (make-filesapp (filesapp-root-handle a) sh ih (filesapp-space-slot a) w h cseq fseq sel ps jobs st))
+
+  ;; Open AlienFiles's surface at any requested viewport size (mobile portrait or desktop wide) and ack configure.
+  (def files-app-open-window ((drv y/OsDriver) (kst any) (p y/Principal) (a FilesApp)
+                              (w i64) (h i64) (gesture i64)) -> (res/Result (pair any FilesApp) str)
+    (let ((rc (uis/svc-ui-surface-create drv kst p (filesapp-root-handle a) 0 w h gesture)))
+      (if (not (vec-ref rc 1))
+        (res/Err (cat "files open failed: " (str (vec-ref rc 2))))
+        (let* ((k1 (vec-ref rc 0)) (m (vec-ref rc 2)))
+          (if (or (not (mapp m)) (not (has m "surface_handle")))
+            (res/Err (cat "files open denied: " (str m)))
+            (let* ((sh (get m "surface_handle"))
+                   (ih (get m "input_handle"))
+                   (cseq (get m "configure_seq"))
+                   (ra (uis/svc-ui-configure-ack drv k1 p sh cseq)))
+              (if (or (not (vec-ref ra 1)) (not (mapp (vec-ref ra 2))) (not (has (vec-ref ra 2) "acked")))
+                (res/Err (cat "files ack failed: " (str (vec-ref ra 2))))
+                (res/Ok (cons (vec-ref ra 0)
+                              (upd-app a sh ih w h cseq 0 0 (filesapp-photos a) nil "window_open"))))))))))
+
+  ;; Adapt AlienFiles to a new surface size (e.g., mobile rotation or desktop resize).
+  (def files-app-resize ((a FilesApp) (w i64) (h i64) (cfg-seq i64)) -> FilesApp
+    (upd-app a (filesapp-surf-handle a) (filesapp-input-handle a) w h cfg-seq
+             (filesapp-frame-seq a) (filesapp-selected-idx a) (filesapp-photos a)
+             (filesapp-last-tile-jobs a) "resized"))
+
+  ;; Acknowledge a live resize configure through svc-ui-configure-ack before committing frames.
+  (def files-app-on-configure ((drv y/OsDriver) (kst any) (p y/Principal) (a FilesApp)
+                               (w i64) (h i64) (cfg-seq i64)) -> (res/Result (pair any FilesApp) str)
+    (let ((ra (uis/svc-ui-configure-ack drv kst p (filesapp-surf-handle a) cfg-seq)))
+      (if (or (not (vec-ref ra 1)) (not (mapp (vec-ref ra 2))) (not (has (vec-ref ra 2) "acked")))
+        (res/Err (cat "files configure ack failed: " (str (vec-ref ra 2))))
+        (res/Ok (cons (vec-ref ra 0) (files-app-resize a w h cfg-seq))))))
+
+  ;; Sanitize a user-provided filename into printable ASCII (length 1..48, no path separators).
+  (def- clean-name-loop ((src str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let ((c (byte src i)))
+        (clean-name-loop src (fx+ i 1) n
+          (strbuf-push-byte! sb (if (or (fx< c 32) (fx> c 126) (fx= c 47) (fx= c 92)) 95 c))))))
+
+  ;; Rename photo at target obj-id in AlienFiles metadata, incrementing meta_rev.
+  (def- rename-loop ((ps (list PhotoMeta)) (obj-id i64) (lbl str) (acc (list PhotoMeta))) -> (list PhotoMeta)
+    (if (null ps) (reverse acc)
+      (let ((x (car ps)))
+        (rename-loop (cdr ps) obj-id lbl
+          (cons (if (fx= (photometa-obj-id x) obj-id)
+                  (make-photometa obj-id (photometa-space-id x) lbl (photometa-cid x)
+                                  (photometa-policy-epoch x) (photometa-allowed-sinks x)
+                                  (fx+ (photometa-meta-rev x) 1))
+                  x)
+                acc)))))
+
+  ;; True when photo obj-id exists in gallery list ps.
+  (def- has-photo-p ((ps (list PhotoMeta)) (obj-id i64)) -> bool
+    (cond ((null ps) nil) ((fx= (photometa-obj-id (car ps)) obj-id) t) (t (has-photo-p (cdr ps) obj-id))))
+
+  ;; Rename photo obj-id to new-label (refuses empty names and nonexistent obj-id).
+  (def files-app-rename-photo ((a FilesApp) (obj-id i64) (new-label str)) -> (res/Result FilesApp str)
+    (let ((n (ui/ui-min (len new-label) 48)))
+      (cond
+        ((fx<= n 0) (res/Err "ERR_ARG: empty photo name"))
+        ((not (has-photo-p (filesapp-photos a) obj-id)) (res/Err "ERR_PERM: unknown photo obj_id"))
+        (t
+         (let ((clean (clean-name-loop new-label 0 n (strbuf-new n))))
+           (res/Ok (upd-app a (filesapp-surf-handle a) (filesapp-input-handle a)
+                            (filesapp-w a) (filesapp-h a) (filesapp-cfg-seq a) (filesapp-frame-seq a)
+                            (filesapp-selected-idx a) (rename-loop (filesapp-photos a) obj-id clean nil)
+                            (filesapp-last-tile-jobs a) (cat "renamed:" clean))))))))
+
+  ;; Filter out photo obj-id from gallery list.
+  (def- delete-loop ((ps (list PhotoMeta)) (obj-id i64) (acc (list PhotoMeta))) -> (list PhotoMeta)
+    (if (null ps) (reverse acc)
+      (delete-loop (cdr ps) obj-id
+                   (if (fx= (photometa-obj-id (car ps)) obj-id) acc (cons (car ps) acc)))))
+
+  ;; Delete photo obj-id from AlienFiles's gallery model.
+  (def files-app-delete-photo ((a FilesApp) (obj-id i64)) -> FilesApp
+    (upd-app a (filesapp-surf-handle a) (filesapp-input-handle a)
+             (filesapp-w a) (filesapp-h a) (filesapp-cfg-seq a) (filesapp-frame-seq a)
+             0 (delete-loop (filesapp-photos a) obj-id nil)
+             (filesapp-last-tile-jobs a) (cat "deleted:" (str obj-id))))
+
+  ;; Emit compact frame placeholder cards and labels clipped strictly inside the primary pane (<= 8 visible tiles).
+  (def- tile-frame-cmds ((ps (list PhotoMeta)) (idx i64) (sel i64) (pri ui/UiRect) (cols i64)
+                         (gap i64) (cell-h i64) (acc (list str))) -> (list str)
+    (if (or (null ps) (fx>= idx 8)) acc
+      (let* ((p (car ps))
+             (c (ui/ui-grid-cell pri idx cols gap cell-h))
+             (x (ui/uirect-x c)) (y (ui/uirect-y c)) (w (ui/uirect-w c)) (h (ui/uirect-h c)))
+        (if (fx> (fx+ y h) (fx+ (ui/uirect-y pri) (ui/uirect-h pri))) acc
+          (let* ((col (if (fx= idx sel) (ui/ui-rgba 56 139 253 255) (ui/ui-rgba 48 54 61 255)))
+                 (card (ui/ui-cmd-rrect x y w h 6 (ui/ui-rgba 22 27 34 255)))
+                 (bdr (ui/ui-cmd-stroke x y w h 2 col))
+                 (lbl (ui/ui-cmd-text (fx+ x 8) (fx+ y (fx- h 18)) 12 (ui/ui-rgba 240 246 252 255) (photometa-label p))))
+            (tile-frame-cmds (cdr ps) (fx+ idx 1) sel pri cols gap cell-h (cons lbl (cons bdr (cons card acc)))))))))
+
+  ;; Build a form-factor-agnostic CompactDisplayFrame for AlienFiles at its current viewport (w, h).
+  (def files-app-build-frame ((a FilesApp) (next-seq i64)) -> str
+    (let* ((w (filesapp-w a)) (h (filesapp-h a))
+           (sp (ui/ui-responsive-split w h 36 180))
+           (hdr (ui/uisplit-header sp)) (pri (ui/uisplit-primary sp)) (tb (ui/uisplit-toolbar sp))
+           (gap (if (ui/uisplit-compact sp) 8 12))
+           (cols (ui/ui-grid-cols (ui/uirect-w pri) gap (if (ui/uisplit-compact sp) 120 148)))
+           (cell-h (if (ui/uisplit-compact sp) 96 112))
+           (bw (ui/ui-max 64 (fx/ (fx- (ui/uirect-w tb) gap) 2)))
+           (base (list
+                   (ui/ui-cmd-rect 0 0 w (ui/uirect-h hdr) (ui/ui-rgba 22 27 34 255))
+                   (ui/ui-cmd-text 12 10 14 (ui/ui-rgba 240 246 252 255)
+                                   (cat "AlienFiles (" (str (len (filesapp-photos a))) " photos)"))
+                   (ui/ui-cmd-rrect (ui/uirect-x tb) (ui/uirect-y tb) bw (ui/uirect-h tb) 6 (ui/ui-rgba 33 38 45 255))
+                   (ui/ui-cmd-text (fx+ (ui/uirect-x tb) 12) (fx+ (ui/uirect-y tb) 14) 13 (ui/ui-rgba 240 246 252 255) "Rename")
+                   (ui/ui-cmd-rrect (fx+ (ui/uirect-x tb) (fx+ bw gap)) (ui/uirect-y tb) bw (ui/uirect-h tb) 6 (ui/ui-rgba 185 45 45 255))
+                   (ui/ui-cmd-text (fx+ (ui/uirect-x tb) (fx+ bw (fx+ gap 12))) (fx+ (ui/uirect-y tb) 14) 13 (ui/ui-rgba 255 255 255 255) "Delete")))
+           (cmds (reverse (tile-frame-cmds (filesapp-photos a) 0 (filesapp-selected-idx a) pri cols gap cell-h base))))
+      (ui/ui-compact-frame next-seq w h (ui/ui-rgba 13 17 23 255) cmds)))
+
+  ;; Submit one ui_object_tile per visible photo clipped strictly inside pri (zero pixels exposed to AlienFiles).
+  (def- submit-tiles-loop ((drv y/OsDriver) (kst any) (p y/Principal) (a FilesApp) (ps (list PhotoMeta))
+                           (idx i64) (pri ui/UiRect) (cols i64) (gap i64) (cell-h i64) (jobs (list i64)))
+      -> (res/Result (pair any (list i64)) str)
+    (if (or (null ps) (fx>= idx 8))
+      (res/Ok (cons kst (reverse jobs)))
+      (let* ((ph (car ps))
+             (c (ui/ui-grid-cell pri idx cols gap cell-h)))
+        (if (fx> (fx+ (ui/uirect-y c) (ui/uirect-h c)) (fx+ (ui/uirect-y pri) (ui/uirect-h pri)))
+          (res/Ok (cons kst (reverse jobs)))
+          (let* ((tw (ui/ui-clamp (fx- (ui/uirect-w c) 8) 32 192))
+                 (th (ui/ui-clamp (fx- (ui/uirect-h c) 26) 32 192))
+                 (rt (uis/svc-ui-object-tile drv kst p (filesapp-surf-handle a)
+                                             (vec (fx+ (ui/uirect-x c) 4) (fx+ (ui/uirect-y c) 4) tw th)
+                                             (photometa-obj-id ph) (filesapp-space-slot a))))
+            (if (or (not (vec-ref rt 1)) (not (mapp (vec-ref rt 2))) (not (get (vec-ref rt 2) "admitted")))
+              (res/Err (cat "files object tile failed: " (str (vec-ref rt 2))))
+              (submit-tiles-loop drv (vec-ref rt 0) p a (cdr ps) (fx+ idx 1) pri cols gap cell-h
+                                 (cons (photometa-obj-id ph) jobs))))))))
+
+  ;; Commit AlienFiles's responsive UI chrome and schedule in-sink object tiles for every gallery photo.
+  (def files-app-render-and-tiles ((drv y/OsDriver) (kst any) (p y/Principal) (a FilesApp))
+      -> (res/Result (pair any FilesApp) str)
+    (let* ((nseq (fx+ (filesapp-frame-seq a) 1))
+           (raw (files-app-build-frame a nseq))
+           (rc (uis/svc-ui-commit drv kst p (filesapp-surf-handle a) nseq (uis/UI-FMT-COMPACT) raw)))
+      (if (or (not (vec-ref rc 1)) (not (mapp (vec-ref rc 2))) (not (has (vec-ref rc 2) "frame_seq")))
+        (res/Err (cat "files commit failed: " (str (vec-ref rc 2))))
+        (let* ((k1 (vec-ref rc 0))
+               (sp (ui/ui-responsive-split (filesapp-w a) (filesapp-h a) 36 180))
+               (pri (ui/uisplit-primary sp))
+               (gap (if (ui/uisplit-compact sp) 8 12))
+               (cols (ui/ui-grid-cols (ui/uirect-w pri) gap (if (ui/uisplit-compact sp) 120 148)))
+               (cell-h (if (ui/uisplit-compact sp) 96 112))
+               (rt (submit-tiles-loop drv k1 p a (filesapp-photos a) 0 pri cols gap cell-h nil)))
+          (if (res/err-p rt)
+            (res/Err (res/err-err rt))
+            (let ((pr (res/ok-val rt)))
+              (res/Ok (cons (car pr)
+                            (upd-app a (filesapp-surf-handle a) (filesapp-input-handle a)
+                                     (filesapp-w a) (filesapp-h a) (filesapp-cfg-seq a) nseq
+                                     (filesapp-selected-idx a) (filesapp-photos a) (cdr pr) "rendered")))))))))
+
+  ;; Handle a unified pointer click or touch tap clipped strictly to visible tiles inside pri (<= 8 tiles).
+  (def- hit-tile-loop ((ps (list PhotoMeta)) (idx i64) (px i64) (py i64) (pri ui/UiRect)
+                       (cols i64) (gap i64) (cell-h i64)) -> i64
+    (if (or (null ps) (fx>= idx 8) (not (ui/ui-hit-rect-p px py pri)))
+      -1
+      (let ((c (ui/ui-grid-cell pri idx cols gap cell-h)))
+        (cond
+          ((fx> (fx+ (ui/uirect-y c) (ui/uirect-h c)) (fx+ (ui/uirect-y pri) (ui/uirect-h pri)))
+           -1)
+          ((ui/ui-hit-rect-p px py c) idx)
+          (t (hit-tile-loop (cdr ps) (fx+ idx 1) px py pri cols gap cell-h))))))
+
+  ;; Select a gallery tile by pointer or touch coordinates (form-factor agnostic).
+  (def files-app-handle-tap ((a FilesApp) (px i64) (py i64)) -> FilesApp
+    (let* ((sp (ui/ui-responsive-split (filesapp-w a) (filesapp-h a) 36 180))
+           (pri (ui/uisplit-primary sp))
+           (gap (if (ui/uisplit-compact sp) 8 12))
+           (cols (ui/ui-grid-cols (ui/uirect-w pri) gap (if (ui/uisplit-compact sp) 120 148)))
+           (cell-h (if (ui/uisplit-compact sp) 96 112))
+           (hit (hit-tile-loop (filesapp-photos a) 0 px py pri cols gap cell-h)))
+      (if (fx< hit 0) a
+        (upd-app a (filesapp-surf-handle a) (filesapp-input-handle a)
+                 (filesapp-w a) (filesapp-h a) (filesapp-cfg-seq a) (filesapp-frame-seq a)
+                 hit (filesapp-photos a) (filesapp-last-tile-jobs a) (cat "selected:" (str hit))))))
+
+  ;; Export every user_photos candidate into an active PHOTO-PICK overlay via frozen 4-arg svc-ui-tile-export
+  ;; (kernel resolves authoritative AlienFS descriptors; caller supplies zero metadata).
+  (def- export-loop ((drv y/OsDriver) (kst any) (p y/Principal) (a FilesApp) (owner-handle i64)
+                     (ps (list PhotoMeta)) (idx i64)) -> (res/Result (pair any i64) str)
+    (if (or (null ps) (fx>= idx 64))
+      (res/Ok (cons kst idx))
+      (let* ((ph (car ps))
+             (re (uis/svc-ui-tile-export drv kst p owner-handle idx (photometa-obj-id ph) (filesapp-space-slot a))))
+        (if (or (not (vec-ref re 1)) (not (mapp (vec-ref re 2))) (not (get (vec-ref re 2) "exported")))
+          (res/Err (cat "files picker export failed: " (str (vec-ref re 2))))
+          (export-loop drv (vec-ref re 0) p a owner-handle (cdr ps) (fx+ idx 1))))))
+
+  ;; Export all candidate gallery photos into the TCB Photo Picker for owner-handle.
+  (def files-app-picker-export-all ((drv y/OsDriver) (kst any) (p y/Principal) (a FilesApp)
+                                    (owner-handle i64)) -> (res/Result (pair any i64) str)
+    (export-loop drv kst p a owner-handle (filesapp-photos a) 0))
+
+  ;; Complete a confirmed PHOTO-PICK consent record (decision 1=ALLOW, 2=DENY; arms P4 ConsentTicket).
+  (def files-app-picker-complete ((drv y/OsDriver) (kst any) (p y/Principal)
+                                  (owner-handle i64) (decision i64)) -> (res/Result (pair any (map str any)) str)
+    (let ((rc (uis/svc-ui-consent-complete drv kst p owner-handle decision)))
+      (if (or (not (vec-ref rc 1)) (not (mapp (vec-ref rc 2))) (not (has (vec-ref rc 2) "ticket_id")))
+        (res/Err (cat "files picker complete failed: " (str (vec-ref rc 2))))
+        (res/Ok (cons (vec-ref rc 0) (vec-ref rc 2)))))))

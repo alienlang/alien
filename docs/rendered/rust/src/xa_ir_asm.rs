@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 219 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -125,6 +125,12 @@ pub fn xa_op_id_bad(op: String) -> i64 {
     panic!("{}", concat("Unknown IR opcode: ", op));
 }
 
+/// Fail closed on an x86-64 MIR opcode that no sizer, encoder or GAS printer arm names (an unassigned id from 227 up, a
+/// negative id): their catch-all arms used to size it as 3 bytes, encode it as the 0xF7 unary `idiv` and print `imul`.
+pub fn xa_x64_mir_unknown_err(op: Val) -> Val {
+    panic!("{}", concat("Unknown x86-64 MIR opcode: ", op.to_string()));
+}
+
 /// Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
 pub fn xa_op_id_a(op: String) -> i64 {
     if (op == "add-ri") {
@@ -180,6 +186,8 @@ pub fn xa_op_id_c(op: String) -> i64 {
         116
     } else if (op == "cvtsd2ss-xx") {
         117
+    } else if (op == "cmpps-xxi") {
+        223
     } else {
         xa_op_id_bad(op)
     }
@@ -349,6 +357,18 @@ pub fn xa_op_id_p(op: String) -> i64 {
         157
     } else if (op == "pxor-xx") {
         168
+    } else if (op == "pmaddwd-xx") {
+        217
+    } else if (op == "punpcklbw-xx") {
+        218
+    } else if (op == "punpckhbw-xx") {
+        219
+    } else if (op == "psraw-xi") {
+        220
+    } else if (op == "packssdw-xx") {
+        222
+    } else if (op == "pandn-xx") {
+        224
     } else {
         xa_op_id_bad(op)
     }
@@ -394,6 +414,16 @@ pub fn xa_op_id_s(op: String) -> i64 {
         159
     } else if (op == "sha256msg2-xx") {
         160
+    } else if (op == "sha1rnds4-xxi") {
+        239
+    } else if (op == "sha1nexte-xx") {
+        240
+    } else if (op == "sha1msg1-xx") {
+        241
+    } else if (op == "sha1msg2-xx") {
+        242
+    } else if (op == "shufps-xxi") {
+        221
     } else {
         xa_op_id_bad(op)
     }
@@ -421,6 +451,20 @@ pub fn xa_op_id_v(op: String) -> i64 {
         112
     } else if (op == "vpxor-yyy") {
         113
+    } else if (op == "vsubpd-yyy") {
+        212
+    } else if (op == "vdivpd-yyy") {
+        213
+    } else if (op == "vsqrtpd-yy") {
+        214
+    } else if (op == "vfnmadd231sd-xxx") {
+        215
+    } else if (op == "vfnmadd231ss-xxx") {
+        216
+    } else if (op == "vcvtph2ps-xx") {
+        225
+    } else if (op == "vcvtps2ph-xxi") {
+        226
     } else {
         xa_op_id_v2(op)
     }
@@ -513,6 +557,8 @@ pub fn xa_op_id(op: Val) -> i64 {
             100 => {
                 if (op == "div-r") {
                     65
+                } else if (op == "div-r32") {
+                    238
                 } else if (op == "divsd-xx") {
                     89
                 } else if (op == "divpd-xx") {
@@ -528,6 +574,13 @@ pub fn xa_op_id(op: Val) -> i64 {
                     xa_op_id_bad(op)
                 }
             }
+            104 => {
+                if (op == "hlt") {
+                    237
+                } else {
+                    xa_op_id_bad(op)
+                }
+            }
             105 => {
                 if (op == "imul-rr") {
                     37
@@ -537,6 +590,12 @@ pub fn xa_op_id(op: Val) -> i64 {
                     66
                 } else if (op == "imul-rri") {
                     77
+                } else if (op == "in-al-dx") {
+                    227
+                } else if (op == "in-ax-dx") {
+                    228
+                } else if (op == "in-eax-dx") {
+                    229
                 } else {
                     xa_op_id_bad(op)
                 }
@@ -592,6 +651,12 @@ pub fn xa_op_id(op: Val) -> i64 {
                     25
                 } else if (op == "or-ri") {
                     32
+                } else if (op == "out-dx-al") {
+                    230
+                } else if (op == "out-dx-ax") {
+                    231
+                } else if (op == "out-dx-eax") {
+                    232
                 } else {
                     xa_op_id_bad(op)
                 }
@@ -623,6 +688,12 @@ pub fn xa_op_id(op: Val) -> i64 {
                     183
                 } else if (op == "rdgsbase") {
                     177
+                } else if (op == "rdmsr") {
+                    233
+                } else if (op == "rdrand-r") {
+                    235
+                } else if (op == "rdseed-r") {
+                    236
                 } else {
                     xa_op_id_bad(op)
                 }
@@ -656,6 +727,8 @@ pub fn xa_op_id(op: Val) -> i64 {
             119 => {
                 if (op == "wrgsbase") {
                     178
+                } else if (op == "wrmsr") {
+                    234
                 } else {
                     xa_op_id_bad(op)
                 }
@@ -2288,7 +2361,7 @@ pub fn xa_peep_o2_fold_lea(prev: Val, ins: Val, op2: Val, acc: Val, rem: Val) ->
 pub fn xa_peep_op_modifies_reg_p(ins: Val, reg: Val) -> Val {
     let op = head(ins);
     match op {
-        3 | 10 | 13 | 17 | 22 | 28 | 39 | 41 | 43 | 45 | 188 | 190 | 71 | 75 | 136 | 142 | 144 | 150 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 196 | 197 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 => {
+        3 | 10 | 13 | 17 | 22 | 28 | 39 | 41 | 43 | 45 | 188 | 190 | 71 | 75 | 136 | 142 | 144 | 150 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 196 | 197 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 | 210 | 211 | 212 | 213 | 214 | 215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 => {
             None
         }
         1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 183 | 138 | 207 | 139 | 141 | 143 | 148 | 163 | 177 => {
@@ -2335,7 +2408,7 @@ pub fn xa_peep_eflags_dead_p(xs: Val, depth: Val) -> Val {
             true
         } else {
             match op {
-                1 | 2 | 3 | 4 | 14 | 15 | 16 | 17 | 18 | 19 | 34 | 35 | 36 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 187 | 45 | 188 | 196 | 197 | 56 | 70 | 71 | 135 | 136 | 142 | 150 => {
+                1 | 2 | 3 | 4 | 14 | 15 | 16 | 17 | 18 | 19 | 34 | 35 | 36 | 38 | 39 | 40 | 41 | 42 | 43 | 44 | 187 | 45 | 188 | 196 | 197 | 210 | 211 | 56 | 70 | 71 | 135 | 136 | 142 | 150 => {
                     xa_peep_eflags_dead_p(tail(xs), al_wrap((depth - 1)))
                 }
                 _ => {
@@ -3192,10 +3265,10 @@ pub fn xa_gcd_memop(ins: Val) -> Val {
         14 => {
             vec![nth(2, ins), nth(3, ins), 0, 4]
         }
-        40 | 42 | 44 | 187 | 196 | 197 | 120 | 148 => {
+        40 | 42 | 44 | 187 | 196 | 197 | 210 | 120 | 148 => {
             vec![nth(2, ins), None, None, 5]
         }
-        41 | 43 | 45 | 188 | 190 => {
+        41 | 43 | 45 | 188 | 190 | 211 => {
             vec![nth(1, ins), None, None, 5]
         }
         _ => {
@@ -3207,13 +3280,13 @@ pub fn xa_gcd_memop(ins: Val) -> Val {
 /// Register operand positions (excluding memory bases) of a known IR opcode, or 'unk for an opcode the pass does not model.
 pub fn xa_gcd_regpos(op: Val) -> Val {
     match op {
-        0 | 5 | 6 | 7 | 8 | 9 | 20 | 21 | 46 | 47 | 48 | 49 | 50 | 51 | 191 | 52 | 53 | 54 | 55 | 68 | 75 | 103 | 104 | 105 | 142 | 150 | 186 => {
+        0 | 5 | 6 | 7 | 8 | 9 | 20 | 21 | 46 | 47 | 48 | 49 | 50 | 51 | 191 | 52 | 53 | 54 | 55 | 68 | 75 | 103 | 104 | 105 | 142 | 150 | 186 | 227 | 228 | 229 | 230 | 231 | 232 | 233 | 234 | 237 => {
             None
         }
         1 | 22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 | 56 | 69 | 77 | 78 | 189 | 139 | 163 => {
             vec![1, 2]
         }
-        4 | 10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 15 | 16 | 18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 67 | 70 | 80 | 84 | 93 | 132 | 137 | 183 | 138 | 207 | 141 | 177 | 178 => {
+        4 | 10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 15 | 16 | 18 | 19 | 57 | 58 | 59 | 60 | 61 | 62 | 63 | 64 | 65 | 66 | 238 | 67 | 70 | 80 | 84 | 93 | 132 | 137 | 183 | 138 | 207 | 141 | 177 | 178 | 235 | 236 => {
             vec![1]
         }
         2 | 14 | 38 | 135 | 143 => {
@@ -3228,8 +3301,11 @@ pub fn xa_gcd_regpos(op: Val) -> Val {
         40 | 42 | 44 | 187 | 120 | 148 => {
             vec![1, 3]
         }
-        196 | 197 => {
+        196 | 197 | 210 => {
             vec![3]
+        }
+        211 => {
+            vec![2]
         }
         41 | 43 | 45 | 188 | 190 => {
             vec![2, 3]
@@ -3237,7 +3313,7 @@ pub fn xa_gcd_regpos(op: Val) -> Val {
         76 | 145 => {
             vec![2, 3]
         }
-        81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 => {
+        81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 | 212 | 213 | 214 | 215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 | 239 | 240 | 241 | 242 => {
             None
         }
         _ => {
@@ -3548,7 +3624,7 @@ pub fn xa_gcd_fwd(xs: Val, i: Val, gen: Val, kill: Val, evs: Val, st: Val) -> Va
         let ins = head(xs);
         let op = head(ins);
         match op {
-            10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 4 | 61 | 62 | 63 | 64 | 65 | 66 | 57 | 58 | 67 | 18 | 20 | 70 | 137 | 183 | 138 | 207 => {
+            10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 4 | 61 | 62 | 63 | 64 | 65 | 66 | 238 | 57 | 58 | 67 | 18 | 20 | 70 | 137 | 183 | 138 | 207 => {
                 if (al_eq(head(tail(ins)), 5) || (!st[5].is_none())) {
                     xa_gcd_fwd_gen(xs, i, gen, kill, evs, st)
                 } else {
@@ -4284,8 +4360,11 @@ fn xa_gas_inst_low(op: Val, ins: Val) -> Val {
         69 => {
             xa_cat5("  popcnt ", xa_reg_name(nth(1, ins)), ", ", xa_reg_name(nth(2, ins)), "\n")
         }
-        _ => {
+        22 | 23 | 24 | 25 | 26 | 27 | 28 | 29 | 30 | 37 => {
             xa_gas_alu_line(concat("  ", xa_gas_alu_op(op)), xa_reg_name(nth(1, ins)), xa_reg_name(nth(2, ins)))
+        }
+        _ => {
+            xa_x64_mir_unknown_err(op)
         }
     }
 }
@@ -4415,7 +4494,7 @@ fn xa_gas_inst_mid(op: Val, ins: Val) -> Val {
             xa_gas_yyy("  vmulpd ", nth(1, ins), nth(2, ins), nth(3, ins))
         }
         110 => {
-            xa_gas_yyy("  vfmadd231pd ", nth(1, ins), nth(2, ins), nth(3, ins))
+            xa_gas_packed_fma("  vfmadd231pd ", ins)
         }
         111 => {
             xa_gas_ym("  vbroadcastsd ", "qword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
@@ -4445,7 +4524,7 @@ fn xa_gas_inst_mid(op: Val, ins: Val) -> Val {
             xa_gas_xx("  mulss ", nth(1, ins), nth(2, ins))
         }
         _ => {
-            xa_gas_alu_line(concat("  ", xa_gas_alu_op(op)), xa_reg_name(nth(1, ins)), xa_reg_name(nth(2, ins)))
+            xa_x64_mir_unknown_err(op)
         }
     }
 }
@@ -4477,6 +4556,45 @@ fn xa_gas_inst_high(op: Val, ins: Val) -> Val {
         }
         197 => {
             xa_gas_xidx("  movss ", "dword ptr ", ins)
+        }
+        210 | 211 => {
+            xa_gas_vsib(ins)
+        }
+        215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 => {
+            xa_gas_fpx(op, ins)
+        }
+        227 => {
+            "  in al, dx\n"
+        }
+        228 => {
+            "  in ax, dx\n"
+        }
+        229 => {
+            "  in eax, dx\n"
+        }
+        230 => {
+            "  out dx, al\n"
+        }
+        231 => {
+            "  out dx, ax\n"
+        }
+        232 => {
+            "  out dx, eax\n"
+        }
+        233 => {
+            "  rdmsr\n"
+        }
+        234 => {
+            "  wrmsr\n"
+        }
+        235 => {
+            xa_cat3("  rdrand ", xa_reg_name(nth(1, ins)), "\n")
+        }
+        236 => {
+            xa_cat3("  rdseed ", xa_reg_name(nth(1, ins)), "\n")
+        }
+        237 => {
+            "  hlt\n"
         }
         191 => {
             if pairp(tail(ins)) {
@@ -4519,7 +4637,7 @@ fn xa_gas_inst_high(op: Val, ins: Val) -> Val {
             xa_gas_yyy("  vmulps ", nth(1, ins), nth(2, ins), nth(3, ins))
         }
         125 => {
-            xa_gas_yyy("  vfmadd231ps ", nth(1, ins), nth(2, ins), nth(3, ins))
+            xa_gas_packed_fma("  vfmadd231ps ", ins)
         }
         126 => {
             xa_gas_ym("  vbroadcastss ", "dword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
@@ -4601,6 +4719,18 @@ fn xa_gas_inst_high(op: Val, ins: Val) -> Val {
         }
         160 => {
             xa_gas_xx("  sha256msg2 ", nth(1, ins), nth(2, ins))
+        }
+        239 => {
+            xa_cat5("  sha1rnds4 ", xa_xmm_name(nth(1, ins)), ", ", xa_xmm_name(nth(2, ins)), xa_cat3(", ", (nth(3, ins)).to_string(), "\n"))
+        }
+        240 => {
+            xa_gas_xx("  sha1nexte ", nth(1, ins), nth(2, ins))
+        }
+        241 => {
+            xa_gas_xx("  sha1msg1 ", nth(1, ins), nth(2, ins))
+        }
+        242 => {
+            xa_gas_xx("  sha1msg2 ", nth(1, ins), nth(2, ins))
         }
         161 => {
             xa_gas_xxx("  vfmadd231sd ", nth(1, ins), nth(2, ins), nth(3, ins))
@@ -4713,6 +4843,18 @@ fn xa_gas_inst_high(op: Val, ins: Val) -> Val {
         209 => {
             xa_gas_xx("  sqrtpd ", nth(1, ins), nth(2, ins))
         }
+        212 => {
+            xa_gas_yyy("  vsubpd ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        213 => {
+            xa_gas_yyy("  vdivpd ", nth(1, ins), nth(2, ins), nth(3, ins))
+        }
+        214 => {
+            xa_cat5("  vsqrtpd ", xa_ymm_name(nth(1, ins)), ", ", xa_ymm_name(nth(2, ins)), "\n")
+        }
+        238 => {
+            xa_cat3("  div ", xa_reg32_name(nth(1, ins)), "\n")
+        }
         186 => {
             match nth(1, ins) {
                 0 => {
@@ -4729,8 +4871,11 @@ fn xa_gas_inst_high(op: Val, ins: Val) -> Val {
                 }
             }
         }
+        182 => {
+            panic!("{}", "xa-gas-inst: op 182 is the Win64 page-probe pseudo-op, valid only in a Win64 object");
+        }
         _ => {
-            xa_gas_alu_line(concat("  ", xa_gas_alu_op(op)), xa_reg_name(nth(1, ins)), xa_reg_name(nth(2, ins)))
+            xa_x64_mir_unknown_err(op)
         }
     }
 }
@@ -4793,6 +4938,37 @@ pub fn xa_gas_xidx(pfx: Val, ptr: Val, ins: Val) -> Val {
     xa_cat5(pfx, xa_xmm_name(nth(1, ins)), concat(", ", ptr), m, "\n")
 }
 
+/// Render a SIB vector move, load `(210 x base idx disp sc kind)` or store `(211 base idx x disp sc kind)`, as
+/// movupd / movdqu (xmmword, kinds 0 / 1) or vmovupd / vmovdqu (ymmword, kinds 2 / 3).
+pub fn xa_gas_vsib(ins: Val) -> Val {
+    let st_p = (head(ins) == 211);
+    let k = nth(6, ins);
+    let r = (if al_truthy(&(st_p)) { nth(3, ins) } else { nth(1, ins) });
+    let rn = (if (k >= 2) { xa_ymm_name(r) } else { xa_xmm_name(r) });
+    let m = concat((if (k >= 2) { "ymmword ptr " } else { "xmmword ptr " }), xa_gas_idxmem_disp((if al_truthy(&(st_p)) { nth(1, ins) } else { nth(2, ins) }), (if al_truthy(&(st_p)) { nth(2, ins) } else { nth(3, ins) }), al_wrap((1 << (nth(5, ins) & 63))), nth(4, ins)));
+    let mn = {
+        match k {
+            0 => {
+                "  movupd "
+            }
+            1 => {
+                "  movdqu "
+            }
+            2 => {
+                "  vmovupd "
+            }
+            _ => {
+                "  vmovdqu "
+            }
+        }
+    };
+    if al_truthy(&(st_p)) {
+        xa_cat5(mn, m, ", ", rn, "\n")
+    } else {
+        xa_cat5(mn, rn, ", ", m, "\n")
+    }
+}
+
 /// Render an indexed SIB register-to-memory store with optional displacement in GAS.
 pub fn xa_gas_xr_disp(pfx: Val, base: Val, idx: Val, sc: Val, disp: Val, rname: Val) -> Val {
     let m = xa_gas_idxmem_disp(base, idx, sc, disp);
@@ -4840,6 +5016,61 @@ pub fn xa_gas_yyy(pfx: Val, ydst: Val, ysrc1: Val, ysrc2: Val) -> Val {
 /// Render a scalar three-operand VEX instruction with XMM operands in Intel syntax.
 pub fn xa_gas_xxx(pfx: Val, dst: Val, src1: Val, src2: Val) -> Val {
     xa_cat5(pfx, xa_xmm_name(dst), ", ", xa_xmm_name(src1), xa_cat3(", ", xa_xmm_name(src2), "\n"))
+}
+
+/// Packed FMA defaults to YMM for legacy runtime kernels; an explicit zero selects XMM.
+// local
+fn xa_gas_packed_fma(pfx: Val, ins: Val) -> Val {
+    let d = nth(1, ins);
+    let a = nth(2, ins);
+    let b = nth(3, ins);
+    if (nth(4, ins) == 0) {
+        xa_gas_xxx(pfx, d, a, b)
+    } else {
+        xa_gas_yyy(pfx, d, a, b)
+    }
+}
+
+/// Render the SIMD forms used by signed dot, scalar negated FMA and F16C conversion.
+pub fn xa_gas_fpx(op: Val, ins: Val) -> Val {
+    let d = nth(1, ins);
+    let s = nth(2, ins);
+    let u = nth(3, ins);
+    let pfx = nth(
+        al_wrap((op - 215)),
+        vec![
+            "  vfnmadd231sd ",
+            "  vfnmadd231ss ",
+            "  pmaddwd ",
+            "  punpcklbw ",
+            "  punpckhbw ",
+            "  psraw ",
+            "  shufps ",
+            "  packssdw ",
+            "  cmpps ",
+            "  pandn ",
+            "  vcvtph2ps ",
+            "  vcvtps2ph "
+        ]
+    );
+    match op {
+        215 | 216 => {
+            xa_gas_xxx(pfx, d, s, u)
+        }
+        220 => {
+            xa_cat5(pfx, xa_xmm_name(d), ", ", s.to_string(), "\n")
+        }
+        221 | 223 | 226 => {
+            if ((op == 226) && (!(u == 0))) {
+                panic!("{}", "vcvtps2ph requires the RNE immediate 0");
+            } else {
+                concat(pfx, xa_xmm_name(d), ", ", xa_xmm_name(s), ", ", u.to_string(), "\n")
+            }
+        }
+        _ => {
+            xa_gas_xx(pfx, d, s)
+        }
+    }
 }
 
 /// Format a generic two-operand Intel-syntax GAS ALU instruction line.

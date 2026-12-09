@@ -1,0 +1,650 @@
+;;; tests/web/w8_client_acr_test.aln -- Wave 8 E1 ACR integration tests for web.client
+;;; Run with:
+;;;   ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST=1 build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/w8_client_acr_test.aln --run main
+;;;   ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST=1 build/alien --acr --strict-types -O1 --lib-dir lib --file tests/web/w8_client_acr_test.aln --run main
+;;;   ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST=0 build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/w8_client_acr_test.aln --run main-no-env
+
+(import result :as res)
+(import crypto :as crypto)
+(import acr_net :as net)
+(import acr_tls :as tls)
+(import acr_http_parse :as hp)
+(import web.otel :as otel)
+(import web.client_core :as cc)
+(import web.client :as wc)
+
+;; Assert ok is true, otherwise fail loudly with label.
+(def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))
+
+;; Sleep ms milliseconds without consuming mailbox messages.
+(def- sleep-ms ((ms i64)) -> bool !actors (if (fx<= ms 0) t (recv-match ((:after ms) t))))
+
+;; Current monotonic time in ms.
+(def- now-ms () -> i64 !io (fx/ (net/acr-monotonic-ns) 1000000))
+
+;; Repeat s n times.
+(def- rep-str ((s str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (rep-str s (fx- n 1) (cons s acc))))
+
+;; True iff needle occurs in s.
+(def- has-p ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
+
+;; Format a DER certificate as PEM for trust/load-ca-or-system.
+(def- der->pem ((der str)) -> str
+  (cat "-----BEGIN CERTIFICATE-----\n" (crypto/base64-encode der) "\n-----END CERTIFICATE-----\n"))
+
+;; Public loopback-only self-signed CA fixture (valid 2020..2049, SAN 127.0.0.1 and webhook-fixture.invalid).
+(def- ca-fixture () -> (pair str str)
+  (let* ((cert (crypto/base64-decode (cat
+                   "MIIBXzCCARGgAwIBAgIBATAFBgMrZXAwIjEgMB4GA1UEAwwXQWxpZW4gV2ViaG9v"
+                   "ayBUZXN0IE9ubHkwHhcNMjAwMTAxMDAwMDAwWhcNNDkwMTAxMDAwMDAwWjAiMSAw"
+                   "HgYDVQQDDBdBbGllbiBXZWJob29rIFRlc3QgT25seTAqMAUGAytlcAMhAKnYW7cs"
+                   "4EwMcyhytjHleJHbDJAhFguCImoVA+iPkvYAo2wwajAoBgNVHREEITAfghd3ZWJo"
+                   "b29rLWZpeHR1cmUuaW52YWxpZIcEfwAAATAPBgNVHRMBAf8EBTADAQH/MA4GA1Ud"
+                   "DwEB/wQEAwIChDAdBgNVHQ4EFgQUvzqVkjrjmGia1hRDJXuDPT+2qQ4wBQYDK2Vw"
+                   "A0EAoSGDEsaL1hvQ/JPmO8atsmdXNvU0/eOiuGUjHttGY9rql122mhshiv6WYsFZ"
+                   "kU2l8j7gix8qkpZ6nl3Je8RnDw==")))
+         (key (tls/acr-tls-parse-ec-key (cat "-----BEGIN PRIVATE KEY-----\n"
+                "MC4CAQAwBQYDK2VwBCIEIDZSBveLjB1UOlCPUNHIDIoKVOdyLlix1S1KYIYWGljN\n-----END PRIVATE KEY-----\n"))))
+    (match cert
+      ((res/Ok der) (if (null key) (error "fixture key") (cons der (cdr key))))
+      (_ (error "fixture cert")))))
+
+;; Extract the raw traceparent header value from a recorded HTTP request, or "" if absent.
+(def- extract-traceparent ((raw str)) -> str
+  (let ((i (string-find raw "traceparent: " 0)))
+    (if (fx< i 0) ""
+      (let* ((st (fx+ i 13)) (en (string-find raw "\r\n" st)))
+        (if (fx< en 0) (sub raw st (len raw)) (sub raw st en))))))
+
+;; Serve one HTTPS connection returning a 302 downgrade redirect to http://127.0.0.1:plain-port/ok.
+(def- tls-downgrade-peer ((lfd i64) (tcfg tls/TLSServerCfg) (plain-port i64)) -> bool (!io !fs-ro !actors !try)
+  (let ((fd (net/acr-tcp-accept-opt lfd 3000)))
+    (if (null fd) nil
+      (let ((conn (tls/acr-tls-accept-fd-opts fd tcfg 3000)))
+        (if (null conn) (net/acr-tcp-close fd)
+          (let ((rd (tls/acr-tls-read conn 3000)))
+            (if (null rd) nil
+              (let ((c1 (tls/acr-tls-write (car rd)
+                          (cat "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:" (str plain-port)
+                               "/ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))))
+                (if (not (null c1)) (xa-try (lambda () -> bool (tls/acr-tls-close c1))) nil)))
+            (net/acr-tcp-close fd)))))))
+
+;; Build a test ClientCfg allowing HTTP on ports 80/443/p1/p2/p3 with configurable limits.
+(def- mk-cfg ((p1 i64) (p2 i64) (p3 i64) (max-red i64) (max-ret i64) (to-ms i64) (mh i64) (mb i64)
+              (b-thr i64) (wk i64) (qu i64) (mqb i64) (mo i64) (mos i64) (cpo i64) (sens (list str))) -> cc/ClientCfg
+  (cc/make-clientcfg max-red max-ret 60 600 to-ms mh mb 4096 (list 80 443 p1 p2 p3) t nil sens
+    b-thr 5000 1 wk qu mqb mo mos cpo 5000))
+
+;; Start a test client or fail loudly.
+(def- must-start ((cfg cc/ClientCfg) (ca str) (hooks wc/ClientTestHooks)) -> wc/Client (!io !actors !fs-ro !try)
+  (match (wc/client-start-with-hooks cfg ca hooks) ((res/Ok c) c) ((res/Err e) (error (cat "start failed: " e)))))
+
+;; Find a closed loopback port by binding and immediately closing a listener.
+(def- closed-port () -> i64 !io
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp) (error "listen failed") (progn (net/acr-tcp-close (car lp)) (cdr lp)))))
+
+;; ---------------------------------------------------------------------------
+;; Scripted Loopback HTTP Server (Records Raw Requests for Header/Body Checks)
+;; ---------------------------------------------------------------------------
+
+;; Messages to the server's request log & counter actor.
+(data LogMsg (LogRec (raw str)) (LogGet (reply (pid LogReply))) (LogReset (reply (pid LogReply)))
+             (LogNextRetry (reply (pid LogReply))) (LogStop))
+
+;; Replies from the request log actor.
+(data LogReply (LogData (reqs (list str)) (cnt i64)))
+
+;; Server state actor recording raw requests and a 503-then-200 toggle counter.
+(def- log-loop ((reqs (list str)) (rcnt i64)) -> bool !actors
+  (recv-match
+    ((LogRec s) (log-loop (cons s reqs) rcnt))
+    ((LogGet r) (send r (LogData (reverse reqs) rcnt)) (log-loop reqs rcnt))
+    ((LogReset r) (send r (LogData nil 0)) (log-loop nil 0))
+    ((LogNextRetry r) (send r (LogData nil rcnt)) (log-loop reqs (fx+ rcnt 1)))
+    ((LogStop) t)))
+
+;; Query recorded raw requests from the log actor.
+(def- log-read ((lp (pid LogMsg))) -> (list str) !actors
+  (let (((me (pid LogReply)) (self)))
+    (send lp (LogGet me))
+    (recv-match ((LogData xs _) xs) ((:after 2000) nil))))
+
+;; Reset recorded requests and retry counter.
+(def- log-reset ((lp (pid LogMsg))) -> bool !actors
+  (let (((me (pid LogReply)) (self)))
+    (send lp (LogReset me))
+    (recv-match ((LogData _ _) t) ((:after 2000) nil))))
+
+;; Atomically increment and read the retry counter.
+(def- log-next-retry ((lp (pid LogMsg))) -> i64 !actors
+  (let (((me (pid LogReply)) (self)))
+    (send lp (LogNextRetry me))
+    (recv-match ((LogData _ n) n) ((:after 2000) 0))))
+
+;; Extract request path from a raw HTTP/1.1 request line.
+(def- req-path ((raw str)) -> str
+  (let* ((a (string-find raw " " 0)) (b (if (fx< a 0) -1 (string-find raw " " (fx+ a 1)))))
+    (if (fx< b 0) "/" (sub raw (fx+ a 1) b))))
+
+;; Write s one byte every gap-ms to simulate a slow-trickle peer.
+(def- trickle ((fd i64) (s str) (i i64) (gap-ms i64)) -> bool (!io !actors)
+  (if (fx>= i (len s)) t
+    (let ((w (net/acr-tcp-write-opt fd (sub s i (fx+ i 1)) 500)))
+      (if (null w) nil (progn (sleep-ms gap-ms) (trickle fd s (fx+ i 1) gap-ms))))))
+
+;; Build a canned 200 OK response with body.
+(def- resp-200 ((body str)) -> str
+  (cat "HTTP/1.1 200 OK\r\nContent-Length: " (str (len body)) "\r\nConnection: close\r\n\r\n" body))
+
+;; Build a redirect response with status st and Location loc.
+(def- resp-redir ((st i64) (loc str)) -> str
+  (cat "HTTP/1.1 " (str st) " Redirect\r\nLocation: " loc "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+
+;; Serve one HTTP/1.1 request on fd according to path, recording the raw head + body into logp.
+(def- srv-conn ((fd i64) (other-port i64) (logp (pid LogMsg))) -> bool (!io !actors)
+  (let ((req (hp/read-header-block fd "" 65536 3000 0)))
+    (if (not (eq (at req 0) 'ok)) (net/acr-tcp-close fd)
+      (let* ((head (at req 1)) (rest (at req 2)) (path (req-path head)))
+        (send logp (LogRec (cat head rest)))
+        (cond
+          ((equal path "/ok") (net/acr-tcp-write-opt fd (resp-200 "ok") 2000) (net/acr-tcp-close fd))
+          ((equal path "/same302") (net/acr-tcp-write-opt fd (resp-redir 302 "/ok") 2000) (net/acr-tcp-close fd))
+          ((equal path "/redir-retry") (net/acr-tcp-write-opt fd (resp-redir 302 "/retry-once") 2000) (net/acr-tcp-close fd))
+          ((equal path "/cross302")
+           (net/acr-tcp-write-opt fd (resp-redir 302 (cat "http://127.0.0.1:" (str other-port) "/ok")) 2000)
+           (net/acr-tcp-close fd))
+          ((equal path "/cross303")
+           (net/acr-tcp-write-opt fd (resp-redir 303 (cat "http://127.0.0.1:" (str other-port) "/ok")) 2000)
+           (net/acr-tcp-close fd))
+          ((equal path "/cross307")
+           (net/acr-tcp-write-opt fd (resp-redir 307 (cat "http://127.0.0.1:" (str other-port) "/ok")) 2000)
+           (net/acr-tcp-close fd))
+          ((equal path "/cross503")
+           (net/acr-tcp-write-opt fd (resp-redir 302 (cat "http://127.0.0.1:" (str other-port) "/err503")) 2000)
+           (net/acr-tcp-close fd))
+          ((equal path "/ssrf-lit")
+           (net/acr-tcp-write-opt fd (resp-redir 302 "http://10.0.0.1:80/secret") 2000) (net/acr-tcp-close fd))
+          ((equal path "/ssrf-mapped")
+           (net/acr-tcp-write-opt fd (resp-redir 302 "http://[::ffff:10.0.0.1]:80/secret") 2000) (net/acr-tcp-close fd))
+          ((equal path "/ssrf-dns")
+           (net/acr-tcp-write-opt fd (resp-redir 302 (cat "http://evil-hop2.test:" (str other-port) "/x")) 2000)
+           (net/acr-tcp-close fd))
+          ((equal path "/err503")
+           (net/acr-tcp-write-opt fd "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" 2000)
+           (net/acr-tcp-close fd))
+          ((equal path "/retry-once")
+           (let ((n (log-next-retry logp)))
+             (if (fx= n 0)
+               (net/acr-tcp-write-opt fd "HTTP/1.1 503 Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" 2000)
+               (net/acr-tcp-write-opt fd (resp-200 "recovered") 2000))
+             (net/acr-tcp-close fd)))
+          ((equal path "/bighead")
+           (net/acr-tcp-write-opt fd (cat "HTTP/1.1 200 OK\r\nX-Big: " (rep-str "b" 4000 nil) "\r\nContent-Length: 2\r\n\r\nok") 2000)
+           (net/acr-tcp-close fd))
+          ((equal path "/bigbody")
+           (net/acr-tcp-write-opt fd (cat "HTTP/1.1 200 OK\r\nContent-Length: 12000\r\n\r\n" (rep-str "z" 12000 nil)) 2000)
+           (net/acr-tcp-close fd))
+          ((equal path "/interim")
+           (net/acr-tcp-write-opt fd
+             (cat (rep-str (cat "HTTP/1.1 103 Early Hints\r\nLink: </" (rep-str "a" 800 nil) ">\r\n\r\n") 4 nil) (resp-200 "ok")) 2000)
+           (net/acr-tcp-close fd))
+          ((equal path "/switch")
+           (net/acr-tcp-write-opt fd "HTTP/1.1 101 Switching Protocols\r\nUpgrade: ws\r\nConnection: Upgrade\r\n\r\n" 2000)
+           (net/acr-tcp-close fd))
+          ((equal path "/trickle")
+           (trickle fd "HTTP/1.1 200 OK\r\nX-Slow: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n" 0 120)
+           (net/acr-tcp-close fd))
+          ((equal path "/hang600")
+           (sleep-ms 650)
+           (net/acr-tcp-write-opt fd (resp-200 "late") 2000)
+           (net/acr-tcp-close fd))
+          ((equal path "/slow350")
+           (sleep-ms 350)
+           (net/acr-tcp-write-opt fd (resp-200 "slow") 2000)
+           (net/acr-tcp-close fd))
+          (t (net/acr-tcp-write-opt fd (resp-200 "default") 2000) (net/acr-tcp-close fd)))))))
+
+;; Accept loop for one scripted loopback server.
+(def- srv-accept ((lfd i64) (other-port i64) (logp (pid LogMsg))) -> bool (!io !actors)
+  (let ((fd (net/acr-tcp-accept-opt lfd 150)))
+    (cond
+      ((not (null fd)) (spawn (lambda () (srv-conn fd other-port logp)) nil) (srv-accept lfd other-port logp))
+      ((null (net/acr-tcp-read-opt lfd 0 0)) t)
+      (t (srv-accept lfd other-port logp)))))
+
+;; Start one loopback server returning (vec lfd port logp).
+(def- start-srv ((other-port i64)) -> (tuple i64 i64 (pid LogMsg)) (!io !actors)
+  (let* ((lp (net/acr-tcp-listen-opt 0))
+         ((logp (pid LogMsg)) (spawn (lambda () (log-loop nil 0)) nil)))
+    (if (null lp) (error "srv listen failed")
+      (progn (spawn (lambda () (srv-accept (car lp) other-port logp)) nil)
+             (vec (car lp) (cdr lp) logp)))))
+
+;; ---------------------------------------------------------------------------
+;; Test Suites
+;; ---------------------------------------------------------------------------
+
+;; 1. Redirect chains, cross-origin stripping, sensitive override, live HTTPS->HTTP downgrade, SSRF hop 1 & hop 2.
+(def- test-redirects-and-ssrf ((ca str) (cert (pair str str)) (p1 i64) (log1 (pid LogMsg)) (p2 i64) (log2 (pid LogMsg)))
+    -> bool (!io !actors !fs-ro !try)
+  (let* ((dns (put (put (map) "hop1.test" (list "127.0.0.1")) "evil-hop2.test" (list "10.0.0.2")))
+         (hooks (wc/make-clienttesthooks dns nil nil nil nil 0 nil 0 0 0 nil nil nil))
+         (tlp (net/acr-tcp-listen-opt 0))
+         (tlfd (if (null tlp) (error "tls downgrade listen") (car tlp)))
+         (tport (if (null tlp) 0 (cdr tlp)))
+         (tcfg (tls/acr-tls-server-cfg-opts (car cert) (cdr cert) (map 'alpn "http/1.1")))
+         (cfg (mk-cfg p1 p2 tport 5 0 3000 2048 8192 5 2 8 8192 16 8 4 (list "User-Agent" "X-Api-Key")))
+         (c (must-start cfg ca hooks))
+         (u1 (cat "http://127.0.0.1:" (str p1)))
+         (tc (match (otel/otel-parse-traceparent "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+               ((res/Ok t0) t0) (_ nil))))
+    ;; Live HTTPS -> HTTP downgrade refused even with allow-http-for-test = t; plain HTTP target untouched!
+    (log-reset log1)
+    (if (null tcfg) (error "tls downgrade cfg")
+      (spawn (lambda () -> bool (tls-downgrade-peer tlfd tcfg p1)) nil))
+    (chk "live-https-to-http-downgrade-refused"
+      (match (wc/client-request c (cc/make-clientreq "GET" (cat "https://127.0.0.1:" (str tport) "/dg") nil "" nil "s1" nil))
+        ((cc/ClientFail (cc/ClientErrRedirect w) 1) (equal w "downgrade")) (_ nil)))
+    (chk "downgrade-plain-target-untouched" (fx= (len (log-read log1)) 0))
+    (net/acr-tcp-close tlfd)
+    ;; Same-origin POST 302 -> GET drops body & content-type, keeps authorization.
+    (log-reset log1) (log-reset log2)
+    (match (wc/client-request c (cc/make-clientreq "POST" (cat u1 "/same302")
+             (list (cons "Authorization" "Bearer s1") (cons "Content-Type" "text/plain")) "secret-body" nil "s1" nil))
+      ((cc/ClientOk st _ body _ att)
+       (chk "same-302-ok" (and (fx= st 200) (equal body "ok") (fx= att 2)))
+       (let ((rs (log-read log1)))
+         (chk "same-302-2-reqs" (fx= (len rs) 2))
+         (chk "same-302-hop2-keeps-auth" (has-p (car (cdr rs)) "authorization: Bearer s1"))
+         (chk "same-302-hop2-drops-ct" (not (has-p (car (cdr rs)) "content-type")))))
+      (_ (error "same-302 failed")))
+    ;; Cross-origin GET 302 strips auth/cookie/x-custom AND sensitive User-Agent, keeps Accept + fresh traceparent.
+    (log-reset log1) (log-reset log2)
+    (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/cross302")
+             (list (cons "Authorization" "Bearer secret") (cons "Cookie" "sid=xyz")
+                   (cons "X-Api-Key" "k1") (cons "X-Custom" "c1")
+                   (cons "User-Agent" "sensitive-ua") (cons "Accept" "application/json"))
+             "" tc "s1" nil))
+      ((cc/ClientOk st _ body _ att)
+       (chk "cross-302-ok" (and (fx= st 200) (equal body "ok") (fx= att 2)))
+       (let ((rs2 (log-read log2)))
+         (chk "cross-302-hit-p2" (fx= (len rs2) 1))
+         (let ((raw (car rs2)))
+           (chk "p2-accept" (has-p raw "accept: application/json"))
+           (chk "p2-traceparent" (has-p raw "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-"))
+           (chk "p2-no-auth" (not (has-p raw "Bearer secret")))
+           (chk "p2-no-cookie" (not (has-p raw "sid=xyz")))
+           (chk "p2-no-apikey" (not (has-p raw "x-api-key")))
+           (chk "p2-no-custom" (not (has-p raw "x-custom")))
+           (chk "p2-no-sensitive-ua" (not (has-p raw "sensitive-ua"))))))
+      (_ (error "cross-302 failed")))
+    ;; Cross-origin GET with body refused; ClientSecretPost (cred-scope + body) on 307 refused; 303 drops body.
+    (log-reset log2)
+    (chk "cross-get-with-body-refused"
+      (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/cross302") nil "body-on-get" nil "s1" nil))
+        ((cc/ClientFail (cc/ClientErrRedirect w) _) (equal w "unsafe-resend")) (_ nil)))
+    (chk "cross-post-307-refused"
+      (match (wc/client-request c (cc/make-clientreq "POST" (cat u1 "/cross307") nil "client_secret=s" nil "s1" "oidc"))
+        ((cc/ClientFail (cc/ClientErrRedirect w) _) (equal w "unsafe-resend")) (_ nil)))
+    (chk "p2-untouched-after-refusals" (fx= (len (log-read log2)) 0))
+    (match (wc/client-request c (cc/make-clientreq "POST" (cat u1 "/cross303") nil "client_secret=s" nil "s1" "oidc"))
+      ((cc/ClientOk st _ _ _ _)
+       (chk "cross-303-ok" (fx= st 200))
+       (chk "cross-303-no-secret-body" (not (has-p (car (log-read log2)) "client_secret=s"))))
+      (_ (error "cross-303 failed")))
+    ;; Literal private IP & IPv4-mapped IPv6 refused on hop 1 AND hop 2; injected DNS private answer on hop 2 refused.
+    (chk "ssrf-hop1-lit" (match (wc/client-request c (cc/make-clientreq "GET" "http://10.0.0.1:80/a" nil "" nil "s1" nil))
+                           ((cc/ClientFail (cc/ClientErrSsrf) 0) t) (_ nil)))
+    (chk "ssrf-hop1-mapped" (match (wc/client-request c (cc/make-clientreq "GET" "http://[::ffff:10.0.0.1]:80/a" nil "" nil "s1" nil))
+                              ((cc/ClientFail (cc/ClientErrSsrf) 0) t) (_ nil)))
+    (chk "ssrf-hop2-lit" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ssrf-lit") nil "" nil "s1" nil))
+                           ((cc/ClientFail (cc/ClientErrSsrf) 1) t) (_ nil)))
+    (chk "ssrf-hop2-mapped" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ssrf-mapped") nil "" nil "s1" nil))
+                              ((cc/ClientFail (cc/ClientErrSsrf) 1) t) (_ nil)))
+    (chk "ssrf-hop2-dns" (match (wc/client-request c (cc/make-clientreq "GET" (cat "http://hop1.test:" (str p1) "/ssrf-dns") nil "" nil "s1" nil))
+                           ((cc/ClientFail (cc/ClientErrSsrf) 1) t) (_ nil)))
+    (chk "stop-redir" (wc/client-stop c 3000))))
+
+;; 2. Per-hop breaker, per-scope physical keys, conns-per-origin concurrency, oversize/interim/101 & trickle deadline.
+(def- test-breaker-limits-and-wire ((ca str) (p1 i64) (p2 i64)) -> bool (!io !actors !fs-ro !try)
+  (let* ((cfg (mk-cfg p1 p2 p2 5 0 400 2048 8192 2 2 8 8192 8 2 1 nil))
+         (c (must-start cfg ca (wc/client-test-hooks-none)))
+         (u1 (cat "http://127.0.0.1:" (str p1)))
+         (u2 (cat "http://127.0.0.1:" (str p2))))
+    ;; Per-hop breaker: 2x cross-origin redirect to p2 /err503 trips p2's breaker while p1 stays healthy!
+    (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/cross503") nil "" nil "s1" nil))
+    (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/cross503") nil "" nil "s1" nil))
+    (chk "p2-breaker-open" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/cross503") nil "" nil "s1" nil))
+                             ((cc/ClientFail (cc/ClientErrCircuitOpen _) _) t) (_ nil)))
+    (chk "p1-still-healthy" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                              ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+    ;; Two credential partitions to p1 count as 2 physical keys; scope cap = 2 rejects 3rd key in same scope!
+    (chk "part-p1-ok" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "sc-cap" "partA"))
+                        ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+    (chk "part-p2-ok" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "sc-cap" "partB"))
+                        ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+    (chk "part-p3-scope-cap-busy" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "sc-cap" "partC"))
+                                    ((cc/ClientFail (cc/ClientErrBusy) 0) t) (_ nil)))
+    ;; Concurrency cap conns-per-origin = 1: slow request occupies p1, concurrent request gets Busy, slow request succeeds!
+    (let (((me (pid cc/ClientResult)) (self)))
+      (spawn (lambda () -> bool
+               (send me (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/slow350") nil "" nil "s3" nil))) t) nil)
+      (sleep-ms 60)
+      (chk "conns-per-origin-busy"
+        (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s3" nil))
+          ((cc/ClientFail (cc/ClientErrBusy) 0) t) (_ nil)))
+      (let ((sr (recv-match (r r) ((:after 2000) (cc/ClientFail (cc/ClientErrTimeout) 0)))))
+        (chk "slow-req-finished-ok" (match sr ((cc/ClientOk 200 _ b _ 1) (equal b "slow")) (_ nil)))))
+    ;; Oversize head, cumulative interim heads, 101 and oversize body all rejected with 1 attempt (never retried).
+    (chk "bighead-too-large" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/bighead") nil "" nil "s2" nil))
+                               ((cc/ClientFail (cc/ClientErrTooLarge) 1) t) (_ nil)))
+    (chk "interim-too-large" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/interim") nil "" nil "s2" nil))
+                               ((cc/ClientFail (cc/ClientErrTooLarge) 1) t) (_ nil)))
+    (chk "bigbody-too-large" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/bigbody") nil "" nil "s2" nil))
+                               ((cc/ClientFail (cc/ClientErrTooLarge) 1) t) (_ nil)))
+    (chk "101-protocol" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/switch") nil "" nil "s2" nil))
+                          ((cc/ClientFail (cc/ClientErrProtocol) 1) t) (_ nil)))
+    ;; Slow-trickle peer bounded by absolute deadline (400 ms).
+    (let* ((t0 (now-ms))
+           (r (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/trickle") nil "" nil "s2" nil)))
+           (dt (fx- (now-ms) t0)))
+      (chk "trickle-timeout" (match r ((cc/ClientFail (cc/ClientErrTimeout) 1) t) (_ nil)))
+      (chk "trickle-bounded" (fx< dt 1200)))
+    (chk "stop-limits" (wc/client-stop c 3000))))
+
+;; 3. TLS non-retry (PoolErrTlsOrConnect) vs plaintext retry (PoolErrConnect), plus backoff outside worker slot.
+(def- test-retries-tls-and-backoff ((ca str) (p1 i64) (log1 (pid LogMsg))) -> bool (!io !actors !fs-ro !try)
+  (let* ((cp (closed-port))
+         ;; Start a TLS peer with a DIFFERENT self-signed cert than ca (causes cert verification failure!).
+         (cs-other (tls/acr-tls-self-signed-cert))
+         (tcfg (tls/acr-tls-server-cfg-opts (car cs-other) (cdr cs-other) (map 'alpn "http/1.1")))
+         (tlp (net/acr-tcp-listen-opt 0))
+         (tport (if (null tlp) (error "tls listen failed") (cdr tlp)))
+         (tlfd (if (null tlp) 0 (car tlp))))
+    (spawn (lambda () -> bool
+             (let ((fd (net/acr-tcp-accept-opt tlfd 2000)))
+               (if (null fd) nil (progn (if (not (null tcfg)) (tls/acr-tls-accept-fd-opts fd tcfg 1000) nil) (net/acr-tcp-close fd))))) nil)
+    (let* ((cfg (mk-cfg p1 cp tport 2 2 3000 8192 65536 10 1 4 8192 8 8 2 nil))
+           (c (must-start cfg ca (wc/client-test-hooks-none))))
+      ;; Plaintext refused port retries GET (1 + 2 = 3 attempts), never retries POST (1 attempt).
+      (chk "plain-get-retries-3" (match (wc/client-request c (cc/make-clientreq "GET" (cat "http://127.0.0.1:" (str cp) "/x") nil "" nil "s1" nil))
+                                   ((cc/ClientFail (cc/ClientErrNetwork) 3) t) (_ nil)))
+      (chk "plain-post-no-retry" (match (wc/client-request c (cc/make-clientreq "POST" (cat "http://127.0.0.1:" (str cp) "/x") nil "a" nil "s1" nil))
+                                   ((cc/ClientFail (cc/ClientErrNetwork) 1) t) (_ nil)))
+      ;; TLS refused port, TLS-to-plaintext handshake failure and TLS cert refusal are all ClientErrTls with 1 attempt!
+      (chk "tls-refused-no-retry" (match (wc/client-request c (cc/make-clientreq "GET" (cat "https://127.0.0.1:" (str cp) "/x") nil "" nil "s1" nil))
+                                    ((cc/ClientFail (cc/ClientErrTls) 1) t) (_ nil)))
+      (chk "tls-plain-peer-no-retry" (match (wc/client-request c (cc/make-clientreq "GET" (cat "https://127.0.0.1:" (str p1) "/x") nil "" nil "s1" nil))
+                                       ((cc/ClientFail (cc/ClientErrTls) 1) t) (_ nil)))
+      (chk "tls-bad-cert-no-retry" (match (wc/client-request c (cc/make-clientreq "GET" (cat "https://127.0.0.1:" (str tport) "/x") nil "" nil "s1" nil))
+                                     ((cc/ClientFail (cc/ClientErrTls) 1) t) (_ nil)))
+      ;; Backoff runs outside worker slot (workers = 1): Call 1 backs off 600 ms while Call 2 finishes immediately!
+      (log-reset log1)
+      (let* (((me (pid cc/ClientResult)) (self))
+             (_ (spawn (lambda () -> bool
+                         (send me (wc/client-request c (cc/make-clientreq "GET" (cat "http://127.0.0.1:" (str p1) "/retry-once") nil "" nil "s1" nil))) t) nil)))
+        (sleep-ms 100)
+        (let* ((t0 (now-ms))
+               (r2 (wc/client-request c (cc/make-clientreq "GET" (cat "http://127.0.0.1:" (str p1) "/ok") nil "" nil "s1" nil)))
+               (dt2 (fx- (now-ms) t0)))
+          (chk "call2-ran-during-backoff" (and (match r2 ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)) (fx< dt2 300))))
+        (let ((r1 (recv-match (r r) ((:after 3000) (cc/ClientFail (cc/ClientErrTimeout) 0)))))
+          (chk "call1-retried-ok" (match r1 ((cc/ClientOk 200 _ b _ 2) (equal b "recovered")) (_ nil)))))
+      ;; Retry on hop k > 0 after redirect (302 -> /retry-once): 3 attempts, hop 1 retried (not hop 0)!
+      (log-reset log1)
+      (match (wc/client-request c (cc/make-clientreq "GET" (cat "http://127.0.0.1:" (str p1) "/redir-retry") nil "" nil "s1" nil))
+        ((cc/ClientOk st _ body _ att)
+         (chk "redir-retry-ok" (and (fx= st 200) (equal body "recovered") (fx= att 3)))
+         (let ((rs (log-read log1)))
+           (chk "redir-retry-3-reqs" (fx= (len rs) 3))
+           (chk "redir-retry-hop0-once" (equal (req-path (car rs)) "/redir-retry"))
+           (chk "redir-retry-hop1-first" (equal (req-path (car (cdr rs))) "/retry-once"))
+           (chk "redir-retry-hop1-second" (equal (req-path (car (cdr (cdr rs)))) "/retry-once"))))
+        (_ (error "redir-retry failed")))
+      ;; Fresh W3C traceparent span ID on EVERY traced call through the same 1-worker client!
+      (let ((tc (match (otel/otel-parse-traceparent "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+                  ((res/Ok t0) t0) (_ nil))))
+        (log-reset log1)
+        (chk "traced-call-1" (match (wc/client-request c (cc/make-clientreq "GET" (cat "http://127.0.0.1:" (str p1) "/ok") nil "" tc "s1" nil))
+                               ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+        (chk "traced-call-2" (match (wc/client-request c (cc/make-clientreq "GET" (cat "http://127.0.0.1:" (str p1) "/ok") nil "" tc "s1" nil))
+                               ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+        (let ((rs (log-read log1)))
+          (chk "traced-2-reqs" (fx= (len rs) 2))
+          (let ((tp1 (extract-traceparent (car rs)))
+                (tp2 (extract-traceparent (car (cdr rs)))))
+            (chk "tp1-valid" (and (fx= (len tp1) 55) (string-eq-at tp1 0 "00-4bf92f3577b34da6a3ce929d0e0e4736-")))
+            (chk "tp2-valid" (and (fx= (len tp2) 55) (string-eq-at tp2 0 "00-4bf92f3577b34da6a3ce929d0e0e4736-")))
+            (chk "tp-not-parent" (and (not (equal (sub tp1 36 52) "00f067aa0ba902b7"))
+                                      (not (equal (sub tp2 36 52) "00f067aa0ba902b7"))))
+            (chk "tp-distinct-span-ids" (not (equal (sub tp1 36 52) (sub tp2 36 52)))))))
+      (net/acr-tcp-close tlfd)
+      (chk "stop-retry" (wc/client-stop c 3000)))))
+
+;; 4. Fault-injection protocol tests: dropped CgReserved, delayed CgCall, refused CgCall, dropped acks, wedged ring turnover!
+(def- test-gate-protocol-faults ((ca str) (p1 i64)) -> bool (!io !actors !fs-ro !try)
+  (let ((u1 (cat "http://127.0.0.1:" (str p1))))
+    ;; (a) Dropped CgReserved -> caller times out, sends CgCancel, queued-bytes returns to 0!
+    (let* ((cfg (mk-cfg p1 p1 p1 2 0 180 4096 16384 5 1 4 4096 8 8 2 nil))
+           (c (must-start cfg ca (wc/make-clienttesthooks (map) t nil nil nil 0 nil 0 0 0 nil nil nil))))
+      (chk "drop-resv-timeout"
+        (match (wc/client-request c (cc/make-clientreq "POST" (cat u1 "/ok") nil "body-bytes-123" nil "s1" nil))
+          ((cc/ClientFail (cc/ClientErrTimeout) 0) t) (_ nil)))
+      (chk "drop-resv-qb-zero" (fx= (wc/clientstats-queued-bytes (wc/client-stats c)) 0))
+      (chk "stop-a" (wc/client-stop c 2000)))
+    ;; (b) Descheduled caller past deadline + 1 s before CgCall: live reservation stays held, then fails Timeout & releases!
+    (let* ((cfg (mk-cfg p1 p1 p1 2 0 150 4096 16384 5 1 4 4096 8 8 2 nil))
+           (c (must-start cfg ca (wc/make-clienttesthooks (map) nil nil nil nil 1200 nil 0 0 0 nil nil nil)))
+           ((me (pid cc/ClientResult)) (self)))
+      (spawn (lambda () -> bool
+               (send me (wc/client-request c (cc/make-clientreq "POST" (cat u1 "/ok") nil (rep-str "x" 100 nil) nil "s1" nil))) t) nil)
+      (sleep-ms 500)
+      (chk "delayed-caller-resv-held" (fx= (wc/clientstats-queued-bytes (wc/client-stats c)) 100))
+      (let ((r (recv-match (x x) ((:after 3000) (cc/ClientFail (cc/ClientErrProtocol) 0)))))
+        (chk "delayed-caller-timeout" (match r ((cc/ClientFail (cc/ClientErrTimeout) 0) t) (_ nil))))
+      (chk "delayed-caller-qb-zero" (fx= (wc/clientstats-queued-bytes (wc/client-stats c)) 0))
+      (chk "stop-b" (wc/client-stop c 2000)))
+    ;; (c) Refused body-bearing CgCall send routes through CgCancel retry handoff -> Busy, queued-bytes == 0!
+    (let* ((cfg (mk-cfg p1 p1 p1 2 0 500 4096 16384 5 1 4 4096 8 8 2 nil))
+           (c (must-start cfg ca (wc/make-clienttesthooks (map) nil nil nil nil 0 t 0 0 0 nil nil nil))))
+      (chk "refused-call-busy"
+        (match (wc/client-request c (cc/make-clientreq "POST" (cat u1 "/ok") nil "body-refused" nil "s1" nil))
+          ((cc/ClientFail (cc/ClientErrBusy) 0) t) (_ nil)))
+      (chk "refused-call-qb-zero" (fx= (wc/clientstats-queued-bytes (wc/client-stats c)) 0))
+      (chk "stop-c" (wc/client-stop c 2000)))
+    ;; (d) Dropped CgAck on CgHopDone and normal CgFree -> worker re-sends and completes both call 1 and call 2!
+    (let* ((cfg (mk-cfg p1 p1 p1 2 0 1500 4096 16384 5 1 4 4096 8 8 2 nil))
+           (c (must-start cfg ca (wc/make-clienttesthooks (map) nil t nil t 0 nil 0 60 0 nil nil nil))))
+      (chk "drop-ack-call1" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                              ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+      (chk "drop-ack-call2" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                              ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+      (let ((st (wc/client-stats c)))
+        (chk "drop-ack-clean" (and (fx= (wc/clientstats-queued-bytes st) 0) (fx= (wc/clientstats-active-permits st) 0))))
+      (chk "stop-d" (wc/client-stop c 2000)))
+    ;; (e) Wedged worker + dropped CgAckRetire + 2-lease ring turnover (v7.1!): pinned wedged entry replays CgAckRetire!
+    (let* ((cfg (mk-cfg p1 p1 p1 2 0 150 4096 16384 5 1 4 4096 8 8 2 nil))
+           (c (must-start cfg ca (wc/make-clienttesthooks (map) nil nil t nil 0 nil 200 350 650 nil nil nil))))
+      ;; Call 1 hangs 650 ms inside worker 1 (gen 1) with timeout 150 ms + wedge grace 200 ms -> wedges at ~350 ms!
+      (chk "wedged-call1-timeout"
+        (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+          ((cc/ClientFail (cc/ClientErrTimeout) 0) t) (_ nil)))
+      ;; Wait briefly so maintenance has wedged slot 1; wedged worker is still in /hang600 holding its permit.
+      (let ((st1 (wc/client-stats c)))
+        (chk "wedged-counted-and-permit-kept" (and (fx= (wc/clientstats-wedged-workers st1) 1)
+                                                   (fx= (wc/clientstats-active-permits st1) 1))))
+      ;; Wait until ~750 ms: wedged worker finishes /hang600, sends CgFree, gate DROPS 1st CgAckRetire!
+      (sleep-ms 420)
+      ;; Meanwhile, with K=1 wedged worker STILL alive, new call gets Busy (K cap held while retiring!).
+      (chk "wedged-cap-busy-while-retiring"
+        (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+          ((cc/ClientFail (cc/ClientErrBusy) 0) t) (_ nil)))
+      ;; Wait for wedged worker's 350 ms CgFree re-send -> receives pinned CgAckRetire -> exits -> reaped!
+      (sleep-ms 500)
+      (let ((st2 (wc/client-stats c)))
+        (chk "wedged-reaped-after-retire" (and (fx= (wc/clientstats-wedged-workers st2) 0)
+                                               (fx= (wc/clientstats-active-permits st2) 0))))
+      ;; Now replacement worker is unblocked and serves normal calls cleanly.
+      (chk "post-reap-ok" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                            ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+      (chk "stop-e" (wc/client-stop c 2000)))
+    ;; (f) Wedged worker + dropped CgAckRetire + 2-lease ring turnover with workers = 2 (K=2 lets replacement run 2 leases!).
+    (let* ((cfg (mk-cfg p1 p1 p1 2 0 150 4096 16384 5 2 4 4096 8 8 4 nil))
+           (c (must-start cfg ca (wc/make-clienttesthooks (map) nil nil t nil 0 nil 200 400 650 nil nil nil))))
+      (chk "ring-wedge-timeout"
+        (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+          ((cc/ClientFail (cc/ClientErrTimeout) 0) t) (_ nil)))
+      (sleep-ms 420)
+      ;; Replacement worker in slot 1 completes 3 leases (turning over its 2-entry completed ring!).
+      (chk "ring-turn-1" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                           ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+      (chk "ring-turn-2" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                           ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+      (chk "ring-turn-3" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                           ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+      ;; Wait for wedged worker's 400 ms re-send -> STILL receives CgAckRetire from pinned entry and exits!
+      (sleep-ms 550)
+      (chk "ring-wedged-reaped" (fx= (wc/clientstats-wedged-workers (wc/client-stats c)) 0))
+      (chk "stop-f" (wc/client-stop c 2000)))
+    ;; (g) Queue cap (queue = 0) Busy, byte admission cap Busy, and idempotent client-stop.
+    (let* ((cfg (mk-cfg p1 p1 p1 2 0 1500 4096 16384 5 1 0 4096 8 8 2 nil))
+           (c (must-start cfg ca (wc/client-test-hooks-none))))
+      (spawn (lambda () -> bool (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/slow350") nil "" nil "s1" nil)) t) nil)
+      (sleep-ms 60)
+      (chk "queue-full-busy" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                               ((cc/ClientFail (cc/ClientErrBusy) 0) t) (_ nil)))
+      (sleep-ms 350)
+      (chk "stop-first" (wc/client-stop c 3000))
+      (chk "stop-second-idempotent" (wc/client-stop c 3000))
+      (chk "req-after-stop" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                              ((cc/ClientFail (cc/ClientErrStopped) 0) t) (_ nil))))
+    ;; (h) Byte admission cap (max-queued-bytes = 128): second concurrent 100-byte body gets ClientErrBusy.
+    (let* ((cfg (cc/make-clientcfg 2 0 60 600 1500 4096 16384 128 (list p1) t nil nil 5 5000 1 1 4 128 8 8 2 5000))
+           (c (must-start cfg ca (wc/client-test-hooks-none))))
+      (spawn (lambda () -> bool (wc/client-request c (cc/make-clientreq "POST" (cat u1 "/slow350") nil (rep-str "a" 100 nil) nil "s1" nil)) t) nil)
+      (sleep-ms 60)
+      (chk "byte-cap-busy" (match (wc/client-request c (cc/make-clientreq "POST" (cat u1 "/ok") nil (rep-str "b" 100 nil) nil "s1" nil))
+                             ((cc/ClientFail (cc/ClientErrBusy) 0) t) (_ nil)))
+      (sleep-ms 350)
+      (chk "byte-cap-drained" (fx= (wc/clientstats-queued-bytes (wc/client-stats c)) 0))
+      (chk "stop-h" (wc/client-stop c 2000)))
+    t))
+
+;; 5. Round-1 §10.2 & hardening regressions: cached-nil stop, retry-timer full, probe crash, late CgFree, dead-caller reap, stopping reserve.
+(def- test-round1-regressions ((ca str) (p1 i64)) -> bool (!io !actors !fs-ro !try)
+  (let ((u1 (cat "http://127.0.0.1:" (str p1))))
+    ;; (a) Cached idempotent nil from client-stop on timeout (both immediately AND after gate exits!).
+    (let* ((cfg (mk-cfg p1 p1 p1 2 0 1500 4096 16384 5 1 4 4096 8 8 2 nil))
+           (c (must-start cfg ca (wc/client-test-hooks-none))))
+      (spawn (lambda () -> bool (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/slow350") nil "" nil "s1" nil)) t) nil)
+      (sleep-ms 60)
+      (chk "stop-timeout-1st-nil" (not (wc/client-stop c 50)))
+      (chk "stop-timeout-2nd-nil" (not (wc/client-stop c 50)))
+      ;; Wait past slow worker exit so gate-stopped-loop exits; sentinel MUST preserve nil permanently!
+      (sleep-ms 450)
+      (chk "stop-timeout-3rd-after-gate-exit-nil" (not (wc/client-stop c 50))))
+    ;; (b) CgReserve while stopping returns ClientErrStopped (not ClientErrBusy).
+    (let* ((cfg (mk-cfg p1 p1 p1 2 0 1500 4096 16384 5 1 4 4096 8 8 2 nil))
+           (c (must-start cfg ca (wc/client-test-hooks-none)))
+           ((me (pid bool)) (self)))
+      (spawn (lambda () -> bool (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/slow350") nil "" nil "s1" nil)) t) nil)
+      (sleep-ms 60)
+      (spawn (lambda () -> bool (send me (wc/client-stop c 1500)) t) nil)
+      (sleep-ms 50)
+      (chk "reserve-while-stopping-is-stopped"
+        (match (wc/client-request c (cc/make-clientreq "POST" (cat u1 "/ok") nil "body-stop" nil "s1" nil))
+          ((cc/ClientFail (cc/ClientErrStopped) 0) t) (_ nil)))
+      (chk "drain-stop-completed-cleanly" (recv-match (ok ok) ((:after 2000) nil))))
+    ;; (c) Retry-timer table full (queue = 0, max-retries = 2) returns received 503 response cleanly, NOT ClientErrBusy!
+    (let* ((cfg (mk-cfg p1 p1 p1 2 2 1500 4096 16384 5 1 0 4096 8 8 2 nil))
+           (c (must-start cfg ca (wc/client-test-hooks-none))))
+      (chk "retry-timer-full-returns-503"
+        (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/err503") nil "" nil "s1" nil))
+          ((cc/ClientOk 503 _ _ _ 1) t) (_ nil)))
+      (chk "stop-r1-c" (wc/client-stop c 2000)))
+    ;; (d) Half-open probe released after worker crash (breaker-threshold=1, cooldown=1000, probes=1).
+    (let* ((cfg (cc/make-clientcfg 2 0 60 600 2000 4096 16384 4096 (list p1) t nil nil 1 1000 1 1 4 4096 8 8 2 5000))
+           (c (must-start cfg ca (wc/make-clienttesthooks (map) nil nil nil nil 0 nil 0 0 0 t nil nil))))
+      ;; Call 1 (gen=1) gets 503 -> trips breaker!
+      (chk "probe-trip-503" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/err503") nil "" nil "s1" nil))
+                              ((cc/ClientOk 503 _ _ _ 1) t) (_ nil)))
+      (chk "probe-open-rejects" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                                  ((cc/ClientFail (cc/ClientErrCircuitOpen _) 0) t) (_ nil)))
+      (sleep-ms 1060)
+      ;; Call 2 (gen=2) acquires the sole half-open probe and crashes worker -> gate detects death & releases probe!
+      (chk "probe-crash-network" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                                   ((cc/ClientFail (cc/ClientErrNetwork) 0) t) (_ nil)))
+      ;; Call 3 immediately admitted on fresh replacement worker -> 200 OK closes breaker!
+      (chk "probe-recovered-after-crash" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                                           ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+      (chk "probe-closed-healthy" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                                    ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+      (chk "stop-r1-d" (wc/client-stop c 2000)))
+    ;; (e) Late CgFree from earlier assignment ignored (both stale gen=0 and completed-ring gen=1 while gen=2 runs).
+    (let* ((cfg (mk-cfg p1 p1 p1 2 0 1500 4096 16384 5 1 0 4096 8 8 2 nil))
+           (c (must-start cfg ca (wc/make-clienttesthooks (map) nil nil nil nil 0 nil 0 0 0 nil t nil)))
+           ((me (pid cc/ClientResult)) (self)))
+      (chk "stale-free-call1" (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+                                ((cc/ClientOk 200 _ _ _ 1) t) (_ nil)))
+      (spawn (lambda () -> bool
+               (send me (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/slow350") nil "" nil "s1" nil))) t) nil)
+      (sleep-ms 80)
+      ;; Despite late CgFree messages from gen=0 and gen=1, gen=2 remains busy with its permit held!
+      (let ((st (wc/client-stats c)))
+        (chk "stale-free-keeps-worker-busy" (and (fx= (wc/clientstats-active-workers st) 1)
+                                                 (fx= (wc/clientstats-active-permits st) 1))))
+      (chk "stale-free-concurrent-busy"
+        (match (wc/client-request c (cc/make-clientreq "GET" (cat u1 "/ok") nil "" nil "s1" nil))
+          ((cc/ClientFail (cc/ClientErrBusy) 0) t) (_ nil)))
+      (let ((r2 (recv-match (r r) ((:after 2000) (cc/ClientFail (cc/ClientErrTimeout) 0)))))
+        (chk "stale-free-call2-ok" (match r2 ((cc/ClientOk 200 _ b _ 1) (equal b "slow")) (_ nil))))
+      (let ((st2 (wc/client-stats c)))
+        (chk "stale-free-drained" (and (fx= (wc/clientstats-active-workers st2) 0)
+                                       (fx= (wc/clientstats-active-permits st2) 0))))
+      (chk "stop-r1-e" (wc/client-stop c 2000)))
+    ;; (f) Dead-caller reservation release via reap-dead-resvs + mailbox scan frees queued-bytes back to 0!
+    (let* ((cfg (mk-cfg p1 p1 p1 2 0 1500 4096 16384 5 1 4 4096 8 8 2 nil))
+           (c (must-start cfg ca (wc/make-clienttesthooks (map) nil nil nil nil 120 nil 0 0 0 nil nil t))))
+      (spawn (lambda () -> bool
+               (wc/client-request c (cc/make-clientreq "POST" (cat u1 "/ok") nil (rep-str "d" 100 nil) nil "s1" nil)) t) nil)
+      (sleep-ms 50)
+      (chk "dead-caller-resv-held" (fx= (wc/clientstats-queued-bytes (wc/client-stats c)) 100))
+      (sleep-ms 250)
+      (chk "dead-caller-resv-reaped-to-zero" (fx= (wc/clientstats-queued-bytes (wc/client-stats c)) 0))
+      (chk "stop-r1-f" (wc/client-stop c 2000)))
+    t))
+
+;; Run full ACR integration test suite with ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST=1.
+(def main () -> i64 (!io !actors !fs-ro !try)
+  (let* ((cert (ca-fixture)) (ca (der->pem (car cert)))
+         (s2 (start-srv 0)) (lfd2 (at s2 0)) (p2 (at s2 1)) (log2 (at s2 2))
+         (s1 (start-srv p2)) (lfd1 (at s1 0)) (p1 (at s1 1)) (log1 (at s1 2)))
+    ;; Fail-closed CA check.
+    (chk "bad-ca-fails-closed" (res/err-p (wc/client-start (cc/client-cfg-default) "/nonexistent/ca/bundle.pem")))
+    (test-redirects-and-ssrf ca cert p1 log1 p2 log2)
+    (test-breaker-limits-and-wire ca p1 p2)
+    (test-retries-tls-and-backoff ca p1 log1)
+    (test-gate-protocol-faults ca p1)
+    (test-round1-regressions ca p1)
+    (send log1 (LogStop)) (send log2 (LogStop))
+    (net/acr-tcp-close lfd1) (net/acr-tcp-close lfd2)
+    (print "PASS w8_client_acr_test")
+    0))
+
+;; Verify loopback test opt-in is refused when ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST=0.
+(def main-no-env () -> i64 (!io !actors !fs-ro !try)
+  (let* ((cert (ca-fixture)) (ca (der->pem (car cert)))
+         (cfg (mk-cfg 8080 8081 8082 2 0 1000 4096 16384 5 1 4 4096 8 8 2 nil)))
+    (chk "hooks-refused-without-env"
+      (res/err-p (wc/client-start-with-hooks cfg ca (wc/make-clienttesthooks (map) t nil nil nil 0 nil 0 0 0 nil nil nil))))
+    (match (wc/client-start cfg ca)
+      ((res/Err e) (error (cat "start no-env failed: " e)))
+      ((res/Ok c)
+       (chk "http-loopback-refused-no-env"
+         (match (wc/client-request c (cc/make-clientreq "GET" "http://127.0.0.1:8080/ok" nil "" nil "s1" nil))
+           ((cc/ClientFail (cc/ClientErrSsrf) 0) t) (_ nil)))
+       (chk "stop-no-env" (wc/client-stop c 2000))))
+    0))

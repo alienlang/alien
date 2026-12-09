@@ -1,0 +1,178 @@
+;;; lib/ml_mobile/rt.aln -- Alien FFI bindings to libampk.a (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 7.10).
+;;; Models are named strictly by generation-checked fixnum handles `(gen << 7) | (slot + 1)` from C's
+;;; 64-slot busy-tracked table; zero raw pointers ever cross into Alien (not even on error paths).
+;;; Per Section 7.2, callers serialize operations on any one model handle; concurrent use or close on
+;;; an active handle fails closed with -1 (-AMPK_ERR_ARG).
+;;; Generation steps (`rt-append`, `rt-sample-bits`, `rt-decode-bits`) pass only unboxed fixnums and
+;;; allocate zero bytes on both the Alien heap and the C heap.
+;;; Link native executables with `--link-lib ampk --link-dir <dir>` (and `-pthread`).
+;;; Requires `!ffi`; pure `lib/ml_mobile/` modules never import this file.
+
+(module ml_mobile.rt
+  (export rt-open rt-close rt-prefill rt-append rt-sample rt-decode rt-sample-bits rt-decode-bits
+          rt-reset rt-vocab rt-logit-bits rt-token-bytes rt-tokenize rt-last-error)
+
+  (extern-c c-open "ampk_ffi_open"
+            ((path c-str) (wmode u32) (max-ctx u32) (threads u32) (ceil u64) (no-avail u32)) -> i32)
+  (extern-c c-close "ampk_ffi_close" ((h i32)) -> i32)
+  (extern-c c-prefill-hex "ampk_ffi_prefill_hex" ((h i32) (hex c-str) (cnt i32)) -> i32)
+  (extern-c c-append "ampk_ffi_append" ((h i32) (tok i32)) -> i32)
+  (extern-c c-sample "ampk_ffi_sample"
+            ((h i32) (temp f64) (top-k i32) (top-p f64) (min-p f64) (rp f64) (slo u32) (shi u32)) -> i32)
+  (extern-c c-decode "ampk_ffi_decode"
+            ((h i32) (temp f64) (top-k i32) (top-p f64) (min-p f64) (rp f64) (slo u32) (shi u32)) -> i32)
+  (extern-c c-sample-bits "ampk_ffi_sample_bits"
+            ((h i32) (tb u32) (top-k i32) (tpb u32) (mpb u32) (rpb u32) (slo u32) (shi u32)) -> i32)
+  (extern-c c-decode-bits "ampk_ffi_decode_bits"
+            ((h i32) (tb u32) (top-k i32) (tpb u32) (mpb u32) (rpb u32) (slo u32) (shi u32)) -> i32)
+  (extern-c c-reset "ampk_ffi_reset" ((h i32) (keep-pos i32)) -> i32)
+  (extern-c c-vocab "ampk_ffi_vocab" ((h i32)) -> i32)
+  (extern-c c-logit-bits "ampk_ffi_logit_bits" ((h i32) (idx i32)) -> i64)
+  (extern-c c-tok-len "ampk_ffi_token_len" ((h i32) (tok i32)) -> i32)
+  (extern-c c-tok-byte "ampk_ffi_token_byte" ((h i32) (tok i32) (idx i32)) -> i32)
+  (extern-c c-tokenize-utf8 "ampk_ffi_tokenize_utf8" ((h i32) (text c-str) (n i32) (flags u32)) -> i32)
+  (extern-c c-tok-out "ampk_ffi_tok_out" ((h i32) (idx i32)) -> i32)
+  (extern-c c-set-arg-err "ampk_ffi_set_arg_err" () -> i32)
+  (extern-c c-last-err "ampk_ffi_last_err" () -> i32)
+  (extern-c c-last-err-len "ampk_ffi_last_err_len" () -> i32)
+  (extern-c c-last-err-byte "ampk_ffi_last_err_byte" ((idx i32)) -> i32)
+
+  ;; True when `x` fits in non-negative signed 32-bit integer `[0, 2^31 - 1]`.
+  (def- i31-ok ((x i64)) -> bool (and (fx>= x 0) (fx<= x 2147483647)))
+
+  ;; True when `x` fits in positive signed 32-bit integer `[1, 2^31 - 1]`.
+  (def- pos-i31-ok ((x i64)) -> bool (and (fx>= x 1) (fx<= x 2147483647)))
+
+  ;; True when `x` fits in unsigned 32-bit integer `[0, 2^32 - 1]`.
+  (def- u32-ok ((x i64)) -> bool (and (fx>= x 0) (fx<= x 4294967295)))
+
+  ;; Open an AMPK package by path; returns generation-checked fixnum handle > 0, or `-err_code` < 0.
+  (def rt-open ((path str) (weights-mode i64) (max-ctx i64) (threads i64) (ceiling i64) (disable-avail bool))
+    -> i64 !ffi
+    (if (and (u32-ok weights-mode) (u32-ok max-ctx) (u32-ok threads) (fx>= ceiling 0))
+      (c-open path weights-mode max-ctx threads ceiling (if disable-avail 1 0))
+      (c-set-arg-err)))
+
+  ;; Close a model handle and release its slab, worker pool and admission reservation.
+  ;; Returns 0 on success or `-err_code` < 0 on invalid/stale/busy handle.
+  (def rt-close ((h i64)) -> i64 !ffi
+    (if (pos-i31-ok h) (c-close h) (c-set-arg-err)))
+
+  ;; Append one token to the model; returns 0 on success or `-err_code`. Zero Alien heap allocation.
+  (def rt-append ((h i64) (tok i64)) -> i64 !ffi
+    (if (and (pos-i31-ok h) (i31-ok tok)) (c-append h tok) (c-set-arg-err)))
+
+  ;; Encode unsigned 32-bit integer as 8 lowercase ASCII hex chars (NUL-free for c-str).
+  (def- hex-u32 ((u i64) (sh i64) (acc (list str))) -> str
+    (if (fx< sh 0)
+      (bytes-concat (reverse acc))
+      (let ((d (fxand (fxshr u sh) 15)))
+        (hex-u32 u (fx- sh 4) (cons (sub "0123456789abcdef" d (fx+ d 1)) acc)))))
+
+  ;; Encode token list into packed ASCII hex (8 chars/token), returning nil if any token is out of range.
+  (def- pack-toks-hex ((toks (list i64)) (cnt i64) (acc (list str))) -> (? (pair i64 str))
+    (if (null toks)
+      (cons cnt (bytes-concat (reverse acc)))
+      (let ((tk (car toks)))
+        (if (not (i31-ok tk))
+          nil
+          (pack-toks-hex (cdr toks) (fx+ cnt 1) (cons (hex-u32 tk 28 nil) acc))))))
+
+  ;; Atomically prefill a non-empty list of tokens via C `ampk_prefill` (chunked by P, single terminal LOGITS).
+  ;; Rejects empty lists or out-of-range tokens with -1 without mutating model state.
+  (def rt-prefill ((h i64) (toks (list i64))) -> i64 !ffi
+    (if (or (not (pos-i31-ok h)) (null toks))
+      (c-set-arg-err)
+      (let ((p (pack-toks-hex toks 0 nil)))
+        (if (null p) (c-set-arg-err) (c-prefill-hex h (cdr p) (car p))))))
+
+  ;; Sample next token id without advancing state; returns token id >= 0 or `-err_code`.
+  (def rt-sample ((h i64) (temp f64) (top-k i64) (top-p f64) (min-p f64) (rp f64) (seed-lo i64) (seed-hi i64))
+    -> i64 !ffi
+    (if (and (pos-i31-ok h) (i31-ok top-k) (u32-ok seed-lo) (u32-ok seed-hi))
+      (c-sample h temp top-k top-p min-p rp seed-lo seed-hi)
+      (c-set-arg-err)))
+
+  ;; Sample and append one token; returns token id >= 0 or `-err_code`.
+  (def rt-decode ((h i64) (temp f64) (top-k i64) (top-p f64) (min-p f64) (rp f64) (seed-lo i64) (seed-hi i64))
+    -> i64 !ffi
+    (if (and (pos-i31-ok h) (i31-ok top-k) (u32-ok seed-lo) (u32-ok seed-hi))
+      (c-decode h temp top-k top-p min-p rp seed-lo seed-hi)
+      (c-set-arg-err)))
+
+  ;; Unboxed fixnum-only sample taking IEEE-754 f32 bit patterns (zero Alien heap allocation, Section 7.10).
+  (def rt-sample-bits ((h i64) (temp-b i64) (top-k i64) (top-p-b i64) (min-p-b i64) (rp-b i64)
+                       (seed-lo i64) (seed-hi i64)) -> i64 !ffi
+    (if (and (pos-i31-ok h) (u32-ok temp-b) (i31-ok top-k) (u32-ok top-p-b) (u32-ok min-p-b)
+             (u32-ok rp-b) (u32-ok seed-lo) (u32-ok seed-hi))
+      (c-sample-bits h temp-b top-k top-p-b min-p-b rp-b seed-lo seed-hi)
+      (c-set-arg-err)))
+
+  ;; Unboxed fixnum-only decode taking IEEE-754 f32 bit patterns (zero Alien heap allocation, Section 7.10).
+  (def rt-decode-bits ((h i64) (temp-b i64) (top-k i64) (top-p-b i64) (min-p-b i64) (rp-b i64)
+                       (seed-lo i64) (seed-hi i64)) -> i64 !ffi
+    (if (and (pos-i31-ok h) (u32-ok temp-b) (i31-ok top-k) (u32-ok top-p-b) (u32-ok min-p-b)
+             (u32-ok rp-b) (u32-ok seed-lo) (u32-ok seed-hi))
+      (c-decode-bits h temp-b top-k top-p-b min-p-b rp-b seed-lo seed-hi)
+      (c-set-arg-err)))
+
+  ;; Reset context to `keep-pos` (`0` restores initial roles and clears POISONED). Returns 0 or `-err_code`.
+  (def rt-reset ((h i64) (keep-pos i64)) -> i64 !ffi
+    (if (and (pos-i31-ok h) (i31-ok keep-pos)) (c-reset h keep-pos) (c-set-arg-err)))
+
+  ;; Active vocabulary size when in READY state, or 0 otherwise.
+  (def rt-vocab ((h i64)) -> i64 !ffi
+    (if (pos-i31-ok h) (c-vocab h) (progn (c-set-arg-err) 0)))
+
+  ;; Raw unsigned 32-bit IEEE-754 binary32 bit pattern of logit `idx` (`0..0xFFFFFFFF`), or `< 0` on error.
+  (def rt-logit-bits ((h i64) (idx i64)) -> i64 !ffi
+    (if (and (pos-i31-ok h) (i31-ok idx)) (c-logit-bits h idx) (c-set-arg-err)))
+
+  ;; Materialize token bytes as an Alien string only when requested by the app (Section 7.10); returns nil on error.
+  (def rt-token-bytes ((h i64) (tok i64)) -> (? str) !ffi
+    (if (and (pos-i31-ok h) (i31-ok tok))
+      (let ((n (c-tok-len h tok)))
+        (if (fx< n 0) nil (collect-tok-bytes h tok 0 n nil)))
+      (progn (c-set-arg-err) nil)))
+
+  ;; Gather token bytes into an Alien string, failing closed on any negative C status.
+  (def- collect-tok-bytes ((h i64) (tok i64) (i i64) (n i64) (acc (list str))) -> (? str) !ffi
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((b (c-tok-byte h tok i)))
+        (if (fx< b 0) nil (collect-tok-bytes h tok (fx+ i 1) n (cons (bytes-byte b) acc))))))
+
+  ;; True when string s contains an interior NUL byte (0).
+  (def- has-nul-p ((s str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) nil) ((fx= (byte s i) 0) t) (t (has-nul-p s (fx+ i 1) n))))
+
+  ;; Collect n token ids from ampk_ffi_tok_out into (ok . list).
+  (def- collect-tok-ids ((h i64) (i i64) (n i64) (acc (list i64))) -> (pair bool (list i64)) !ffi
+    (if (fx>= i n)
+      (cons t (reverse acc))
+      (let ((id (c-tok-out h i)))
+        (if (fx< id 0) (cons nil nil) (collect-tok-ids h (fx+ i 1) n (cons id acc))))))
+
+  ;; Tokenize a NUL-free UTF-8 string into `(t . token-ids)` on success (including `(t . nil)` for
+  ;; empty input `""`) or `(nil . nil)` on error (inspect `rt-last-error`).
+  ;; Note: uses the model's 64 KiB Region-0 bounce buffer (max 16,384 output tokens; inputs yielding
+  ;; more tokens fail cleanly with AMPK_ERR_ARG; use C ampk_tokenize directly for up to 65,536 tokens).
+  ;; Per Section 7.2, callers must serialize all operations on a handle across the entire rt-tokenize call.
+  (def rt-tokenize ((h i64) (text str) (parse-special bool)) -> (pair bool (list i64)) !ffi
+    (let ((nbytes (len text)))
+      (if (and (pos-i31-ok h) (fx<= nbytes 65536) (not (has-nul-p text 0 nbytes)))
+        (let ((nt (c-tokenize-utf8 h text nbytes (if parse-special 1 0))))
+          (if (fx< nt 0) (cons nil nil) (collect-tok-ids h 0 nt nil)))
+        (progn (c-set-arg-err) (cons nil nil)))))
+
+  ;; Gather thread-local error message bytes via fixnum-only FFI (zero raw pointers).
+  (def- collect-err-bytes ((i i64) (n i64) (acc (list str))) -> str !ffi
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((b (c-last-err-byte i)))
+        (if (fx< b 0) (bytes-concat (reverse acc)) (collect-err-bytes (fx+ i 1) n (cons (bytes-byte b) acc))))))
+
+  ;; Read last thread-local FFI error `(code . message)`.
+  (def rt-last-error () -> (pair i64 str) !ffi
+    (let* ((rc (c-last-err)) (n (c-last-err-len)))
+      (cons rc (if (fx<= n 0) "" (collect-err-bytes 0 n nil))))))

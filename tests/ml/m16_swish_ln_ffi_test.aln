@@ -1,0 +1,236 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m16_swish_ln_ffi_test.aln -- End-to-end C + Alien FFI tests for
+;;; ext/ml/rt_cuda_swish_ln.h, ext/ml/rt_ffi_swish_ln.h, and lib/ml/cuda_swish_ln.aln.
+;;;
+;;; Run from the repository root:
+;;;   ALIEN_BIN=build/alien build/alien-run --lib-dir lib tests/ml/m16_swish_ln_ffi_test.aln
+
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+;; Reports a failed check and aborts.
+(def- check! ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "m16_swish_ln_ffi_test: " label))))
+
+;; Counts non-overlapping occurrences of needle in hay at or after index i.
+(def- count-occ ((hay str) (needle str) (i i64) (acc i64)) -> i64
+  (let ((j (string-find hay needle i)))
+    (if (fx< j 0) acc (count-occ hay needle (fx+ j (len needle)) (fx+ acc 1)))))
+
+;; Pins finite and non-subnormal ssq guards on every SwishLN forward NR rsqrt refinement.
+(def- ptx-nr-guard-pin! () -> bool (!io !fs-ro)
+  (let* ((hdr (read-file "ext/ml/rt_cuda_swish_ln.h"))
+         (nr (count-occ hdr "rsqrt.approx.f32 %f_rstd, %f_ssq;" 0 0)))
+    (check! "SwishLN rsqrt NR guards finite +Inf ssq"
+            (and (fx> nr 0) (fx= (count-occ hdr "setp.lt.f32 %p_t0, %f_ssq, 0f7F800000;" 0 0) nr)))
+    (check! "SwishLN rsqrt NR guards subnormal ssq"
+            (fx= (count-occ hdr "setp.ge.and.f32 %p_t0, %f_ssq, 0f00800000, %p_t0;" 0 0) nr))
+    (print "[PASS] PTX SwishLN rsqrt NR finite + non-subnormal ssq guard pins")
+    t))
+
+;; Prints each line of txt with prefix pfx.
+(def- relay-lines ((pfx str) (lines (list str))) -> bool !io
+  (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
+
+;; Relays non-empty output lines with prefix pfx.
+(def- relay ((pfx str) (txt str)) -> bool !io
+  (if (fx= (len txt) 0) t (relay-lines pfx (s/split-lines (s/rstrip-nl txt)))))
+
+;; Strict C11 warning and FP flags matching libalien_ml_rt.so builds.
+(def- c-flags () -> (list str)
+  (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"))
+
+;; Standard link libraries for libalien_ml_rt.so and C test binaries.
+(def- c-libs () -> (list str)
+  (list "-pthread" "-ldl" "-lm"))
+
+;; Prepends dir to LD_LIBRARY_PATH.
+(def- prepend-ld ((dir str)) -> str !exec
+  (let ((cur (sh/getenv "LD_LIBRARY_PATH")))
+    (if (and (stringp cur) (fx> (len cur) 0)) (cat dir ":" cur) dir)))
+
+;; Runs one command, prints [PASS]/[FAIL], relays output on failure or show-out.
+(def- run-step! ((label str) (argv (list str)) (env (list (pair str str))) (show-out bool)) -> bool (!io !exec)
+  (let* ((res (sh/exec-env env argv ""))
+         (ok (fx= (at res 0) 0)))
+    (print (cat (if ok "[PASS] " "[FAIL] ") label))
+    (if (or show-out (not ok))
+      (progn
+        (relay "  " (at res 1))
+        (relay "  [err] " (at res 2)))
+      nil)
+    ok))
+
+;; Builds (or reuses via ALIEN_ML_RT_LIBDIR) libalien_ml_rt.so, mock_libcuda.so, and test_rt_swish_ln.
+(def- build-c-artifacts! ((cc str) (tmp str)) -> (pair bool (list str)) (!io !fs !fs-ro !exec !try)
+  (let* ((raw-lib (sh/getenv "ALIEN_ML_RT_LIBDIR"))
+         (env-lib (if (stringp raw-lib) raw-lib ""))
+         (reuse-lib (and (fx> (len env-lib) 0)
+                         (sh/file-p (sh/path-join env-lib "libalien_ml_rt.so"))))
+         (lib-dir (if reuse-lib env-lib (sh/path-join tmp "lib")))
+         (_mk (if reuse-lib nil (sh/exec-cmd (list "mkdir" "-p" lib-dir) "")))
+         (so-path (sh/path-join lib-dir "libalien_ml_rt.so"))
+         (mock-cu (sh/path-join tmp "mock_libcuda.so"))
+         (test-bin (sh/path-join tmp "test_rt_swish_ln"))
+         (ok1 (if reuse-lib
+                t
+                (run-step! "build libalien_ml_rt.so"
+                           (append (list cc "-O2")
+                                   (append (c-flags)
+                                           (append (list "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
+                                                         "ext/ml/alien_ml_rt_lib.c" "-o" so-path)
+                                                   (c-libs))))
+                           nil nil)))
+         (ok2 (run-step! "build mock_libcuda.so"
+                         (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                               "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c" "-o" mock-cu "-ldl" "-lm")
+                         nil nil))
+         (ok3 (run-step! "build test_rt_swish_ln"
+                         (append (list cc "-O2")
+                                 (append (c-flags)
+                                         (append (list "-Iext/ml" "ext/ml/test_rt_swish_ln.c"
+                                                       "-L" lib-dir "-lalien_ml_rt"
+                                                       (cat "-Wl,-rpath," lib-dir) "-o" test-bin)
+                                                 (c-libs))))
+                         nil nil)))
+    (cons (and ok1 ok2 ok3) (list lib-dir mock-cu test-bin))))
+
+;; Alien source for the --link-exe driver testing ml.cuda_swish_ln end-to-end.
+(def- alien-driver-source () -> str
+  (string-join
+    (list
+      "(import ml.cuda_swish_ln :as sln)"
+      "(import ml.bin_codec :as bc)"
+      "(def- must-ok ((lbl str) (r (pair sym any))) -> any"
+      "  (if (eq (car r) 'ok) (cdr r) (error (cat lbl \": \" (str (cdr r))))))"
+      "(def- must-err ((lbl str) (r (pair sym any))) -> bool"
+      "  (if (eq (car r) 'err) t (error (cat lbl \": expected err\"))))"
+      "(def- assert! ((lbl str) (ok bool)) -> bool"
+      "  (if ok t (error (cat \"assert failed: \" lbl))))"
+      "(def- push-u32-le ((sb !strbuf) (u i64)) -> !strbuf"
+      "  (strbuf-push-byte!"
+      "    (strbuf-push-byte!"
+      "      (strbuf-push-byte!"
+      "        (strbuf-push-byte! sb (fxand u 255))"
+      "        (fxand (fx/ u 256) 255))"
+      "      (fxand (fx/ u 65536) 255))"
+      "    (fxand (fx/ u 16777216) 255)))"
+      "(def- f32-bytes-loop ((sb !strbuf) (xs (list f64))) -> !strbuf"
+      "  (if (null xs) sb (f32-bytes-loop (push-u32-le sb (bc/f32-to-bits (car xs))) (cdr xs))))"
+      "(def- f32-bytes ((xs (list f64))) -> str"
+      "  (strbuf-to-str (f32-bytes-loop (strbuf-new (fx* (len xs) 4)) xs)))"
+      "(def- zero-bytes-loop ((sb !strbuf) (i i64) (n i64)) -> !strbuf"
+      "  (if (fx>= i n) sb (zero-bytes-loop (strbuf-push-byte! sb 0) (fx+ i 1) n)))"
+      "(def- zero-bytes ((n i64)) -> str"
+      "  (strbuf-to-str (zero-bytes-loop (strbuf-new n) 0 n)))"
+      "(def- read-u32-le ((bs str) (off i64)) -> i64"
+      "  (fx+ (byte bs off)"
+      "       (fx+ (fx* (byte bs (fx+ off 1)) 256)"
+      "            (fx+ (fx* (byte bs (fx+ off 2)) 65536)"
+      "                 (fx* (byte bs (fx+ off 3)) 16777216)))))"
+      "(def- read-f32 ((bs str) (idx i64)) -> f64"
+      "  (bc/bits-to-f32 (read-u32-le bs (fx* idx 4))))"
+      "(def- free-all! ((ctx sln/SwishLnCtx) (hs (list i64))) -> bool !ffi"
+      "  (if (null hs) t (progn (must-ok \"free\" (sln/swish-ln-free ctx (car hs))) (free-all! ctx (cdr hs)))))"
+      "(def- test-mode! ((ctx sln/SwishLnCtx) (mode sym)) -> bool !ffi"
+      "  (let* ((xs (list 1.0 -0.5 0.25 1.5 -1.0 0.75 -0.25 0.5))"
+      "         (rs (list 0.25 0.5 -0.25 0.0 0.5 -0.25 0.25 -0.5))"
+      "         (gs (list 1.0 1.25 0.75 1.1))"
+      "         (bs (list 0.1 -0.2 0.05 0.15))"
+      "         (dys (list 0.5 -0.4 0.3 0.2 -0.6 0.8 -0.1 0.4))"
+      "         (hx (must-ok \"up-x\" (sln/swish-ln-upload-bytes ctx 'f32 (f32-bytes xs) 8)))"
+      "         (hres (must-ok \"up-res\" (sln/swish-ln-upload-bytes ctx 'f32 (f32-bytes rs) 8)))"
+      "         (hg (must-ok \"up-g\" (sln/swish-ln-upload-bytes ctx 'f32 (f32-bytes gs) 4)))"
+      "         (hb (must-ok \"up-b\" (sln/swish-ln-upload-bytes ctx 'f32 (f32-bytes bs) 4)))"
+      "         (hrout (must-ok \"up-ro\" (sln/swish-ln-upload-bytes ctx 'f32 (zero-bytes 32) 8)))"
+      "         (hy (must-ok \"up-y\" (sln/swish-ln-upload-bytes ctx 'f32 (zero-bytes 32) 8)))"
+      "         (hfp8 (must-ok \"up-fp8\" (sln/swish-ln-upload-bytes ctx 'u8 (zero-bytes 8) 8)))"
+      "         (hmean (must-ok \"up-m\" (sln/swish-ln-upload-bytes ctx 'f32 (zero-bytes 8) 2)))"
+      "         (hrstd (must-ok \"up-r\" (sln/swish-ln-upload-bytes ctx 'f32 (zero-bytes 8) 2)))"
+      "         (hrsc (must-ok \"up-rsc\" (sln/swish-ln-upload-bytes ctx 'f32 (zero-bytes 8) 2)))"
+      "         (hamax (must-ok \"up-am\" (sln/swish-ln-upload-bytes ctx 'u32 (zero-bytes 4) 1)))"
+      "         (fd (sln/swish-ln-fwd-desc hx hres hg hb hrout hy hfp8 hmean hrstd hrsc hamax 2 4 1.0e-5 0.0 mode)))"
+      "    (must-ok \"fwd\" (sln/swish-ln-fwd! ctx fd))"
+      "    (let* ((ro-bs (must-ok \"dl-ro\" (sln/swish-ln-download-bytes ctx hrout 32)))"
+      "           (rsc-bs (must-ok \"dl-rsc\" (sln/swish-ln-download-bytes ctx hrsc 8)))"
+      "           (am-bs (must-ok \"dl-am\" (sln/swish-ln-download-bytes ctx hamax 4)))"
+      "           (hdy (must-ok \"up-dy\" (sln/swish-ln-upload-bytes ctx 'f32 (f32-bytes dys) 8)))"
+      "           (hdx (must-ok \"up-dx\" (sln/swish-ln-upload-bytes ctx 'f32 (zero-bytes 32) 8)))"
+      "           (hdx5 (must-ok \"up-dx5\" (sln/swish-ln-upload-bytes ctx 'u8 (zero-bytes 8) 8)))"
+      "           (hdg (must-ok \"up-dg\" (sln/swish-ln-upload-bytes ctx 'f32 (zero-bytes 16) 4)))"
+      "           (hdb (must-ok \"up-db\" (sln/swish-ln-upload-bytes ctx 'f32 (zero-bytes 16) 4)))"
+      "           (bd (sln/swish-ln-bwd-desc hdy hrout hg hb hmean hrstd hdx hdx5 hrsc hamax hdg hdb 0 0 2 4 0.0 mode 0)))"
+      "      (assert! \"res_out[0] == 1.25\" (let ((d (f64- (read-f32 ro-bs 0) 1.25))) (and (f64> d -1.0e-6) (f64< d 1.0e-6))))"
+      "      (assert! \"row_scale[0] > 0\" (f64> (read-f32 rsc-bs 0) 0.0))"
+      "      (assert! \"global_amax > 0\" (f64> (bc/bits-to-f32 (read-u32-le am-bs 0)) 0.0))"
+      "      (must-ok \"bwd\" (sln/swish-ln-bwd! ctx bd))"
+      "      (let ((dx-bs (must-ok \"dl-dx\" (sln/swish-ln-download-bytes ctx hdx 32))))"
+      "        (assert! \"dx[0] finite\" (f64= (read-f32 dx-bs 0) (read-f32 dx-bs 0))))"
+      "      (free-all! ctx (list hx hres hg hb hrout hy hfp8 hmean hrstd hrsc hamax hdy hdx hdx5 hdg hdb)))))"
+      "(def main () -> i64 (!io !ffi)"
+      "  (let ((ctx (must-ok \"open\" (sln/swish-ln-open \"cpu\" -1 2))))"
+      "    (must-ok \"prep-0\" (sln/swish-ln-prepare! ctx 0))"
+      "    (must-ok \"prep-128\" (sln/swish-ln-prepare! ctx 128))"
+      "    (must-err \"prep-neg\" (sln/swish-ln-prepare! ctx -1))"
+      "    (test-mode! ctx 'silu_ln)"
+      "    (test-mode! ctx 'gated_ln)"
+      "    (test-mode! ctx 'silu_rms)"
+      "    (test-mode! ctx 'gated_rms)"
+      "    (must-err \"bad-mode\" (sln/swish-ln-fwd! ctx (sln/swish-ln-fwd-desc 1 0 0 0 0 0 0 0 0 0 0 1 4 1.0e-5 0.0 'bogus)))"
+      "    (must-err \"bad-eps\" (sln/swish-ln-fwd! ctx (sln/swish-ln-fwd-desc 1 0 0 0 0 0 0 0 0 0 0 1 4 0.0 0.0 'silu_ln)))"
+      "    (must-err \"bad-tiles\" (sln/swish-ln-bwd! ctx (sln/swish-ln-bwd-desc 1 2 0 0 3 4 0 0 0 0 0 0 0 0 1 4 0.0 'silu_ln 70000)))"
+      "    (must-err \"wrap-0\" (sln/swish-ln-wrap 0))"
+      "    (let ((st (must-ok \"stats\" (sln/swish-ln-stats ctx))))"
+      "      (assert! \"zero active handles\" (fx= (car st) 0)))"
+      "    (must-ok \"close\" (sln/swish-ln-close ctx))"
+      "    (print \"[PASS] Alien ml.cuda_swish_ln end-to-end driver\")"
+      "    0))"
+    )
+    "\n"))
+
+;; Compiles and executes the Alien --link-exe driver testing ml.cuda_swish_ln.
+(def- run-alien-driver! ((alien-bin str) (lib-dir str) (tmp str)) -> bool (!io !fs !exec !try)
+  (let* ((src (sh/path-join tmp "m16_swish_ln_ffi_driver.aln"))
+         (bin (sh/path-join tmp "m16_swish_ln_ffi_driver"))
+         (_w (write-file src (alien-driver-source)))
+         (ok1 (run-step! "compile Alien --link-exe driver (ml.cuda_swish_ln)"
+                         (list alien-bin "--lib-dir" "lib" "--file" src
+                               "--link-exe" bin "--link-lib" "alien_ml_rt" "--link-dir" lib-dir)
+                         nil nil))
+         (ok2 (and ok1
+                   (run-step! "run Alien ml.cuda_swish_ln end-to-end driver"
+                              (list bin)
+                              (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir)))
+                              t))))
+    ok2))
+
+;; Runs C + mock CUDA/capture + Alien FFI SwishLN suites in an isolated temp directory.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+         (env-alien (sh/getenv "ALIEN_BIN"))
+         (alien-bin (if (and (stringp env-alien) (fx> (len env-alien) 0)) env-alien "build/alien")))
+    (cond
+      ((null cc)
+       (tk/skip-suite! "m16_swish_ln_ffi_test" "no C compiler found")
+       0)
+      (t
+       (ptx-nr-guard-pin!)
+       (sh/with-temp-dir
+         "m16_swish_ln_ffi"
+         (lambda (tmp)
+           (let* ((built (build-c-artifacts! cc tmp))
+                  (ok-build (car built))
+                  (paths (cdr built))
+                  (lib-dir (at paths 0))
+                  (mock-cu (at paths 1))
+                  (test-bin (at paths 2))
+                  (ok-c (and ok-build
+                             (run-step! "run test_rt_swish_ln (CPU + Mock CUDA/capture)"
+                                        (list test-bin mock-cu)
+                                        (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir)))
+                                        t)))
+                  (ok-aln (and ok-c (run-alien-driver! alien-bin lib-dir tmp))))
+             (check! "m16_swish_ln_ffi_test failed" ok-aln)
+             (print "M16_SWISH_LN_FFI_OK")
+             0)))))))

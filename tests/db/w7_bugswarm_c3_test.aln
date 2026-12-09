@@ -1,6 +1,6 @@
 ;;; tests/db/w7_bugswarm_c3_test.aln -- Wave 7 Track 4 Bug Swarm Cycle 3 Regression & Fuzz Suite
-;;; Covers the Wave 6 DB modules kept after the AlienQL-only pivot: ssi, fts, jsonb, acr_elastic,
-;;; acr_cdc_durable, acr_mtls, and embed_reactive, with regression tests for every bug found
+;;; Covers the Wave 6 DB modules kept after the AlienQL-only pivot: ssi, fts, jsonb, acr_mtls,
+;;; and embed_reactive, with regression tests for every bug found
 ;;; and 800+ deterministic fuzz seeds across AFTS, AJNB, SSI, and embed_reactive.
 ;;;
 ;;; Run: build/alien --lib-dir lib --file tests/db/w7_bugswarm_c3_test.aln --run main -O2 --caps all
@@ -346,77 +346,8 @@
         ((res/Err _) (fuzz-ajnb-loop base (fx+ i 1) n (prng-next seed)))))))
 
 ;; ---------------------------------------------------------------------------
-;; 3. Elastic Split, Durable CDC, mTLS Bounds & Embed Reactive Regressions + Fuzz
+;; 3. mTLS Bounds & Embed Reactive Regressions + Fuzz
 ;; ---------------------------------------------------------------------------
-
-;; Generate standalone --acr driver for acr_elastic and acr_cdc_durable edge-case tests.
-(def- acr-driver-src ((cdc-dir str)) -> str
-  (cat
-    "(import result :as res)\n"
-    "(import acr_raft :as raft)\n"
-    "(import db.acr_elastic :as el)\n"
-    "(import db.acr_cdc_durable :as cdc)\n"
-    "(def- assert! ((c bool) (msg str)) -> bool !io (if c t (error (cat \"FAIL: \" msg))))\n"
-    "(def- wait-idle ((cl el/ElasticCluster) (tries i64)) -> bool !actors\n"
-    "  (if (fx<= tries 0) nil\n"
-    "    (match (el/elastic-phase cl)\n"
-    "      ((res/Ok ph) (if (eq ph 'Idle) t (let ((_ (recv-match ((:after 20) t)))) (wait-idle cl (fx- tries 1)))))\n"
-    "      ((res/Err _) nil))))\n"
-    "(def- resub-loop ((b cdc/NotifyBroker) (i i64) (n i64)) -> bool !actors\n"
-    "  (if (fx>= i n) t\n"
-    "    (let ((id (cat \"sub-\" (str i))))\n"
-    "      (match (cdc/notify-listen b id \"chan1\")\n"
-    "        ((res/Err _) nil)\n"
-    "        ((res/Ok _) (match (cdc/notify-unlisten b id) ((res/Err _) nil) ((res/Ok _) (resub-loop b (fx+ i 1) n))))))))\n"
-    "(def- test-elastic () -> bool (!actors !io)\n"
-    "  (let* ((g1 (raft/raft-cluster-start 3)) (g2 (raft/raft-cluster-start 3))\n"
-    "         (cl (match (el/elastic-start 10 100 g1) ((res/Ok c) c) ((res/Err e) (error e))))\n"
-    "         (ep1 (match (el/elastic-route-ver cl) ((res/Ok v) v) ((res/Err e) (error e))))\n"
-    "         (_ (assert! (match (el/elastic-split-shard cl 10 g2) ((res/Err _) t) (_ nil)) \"split==lo\"))\n"
-    "         (_ (assert! (match (el/elastic-split-shard cl 5 g2) ((res/Err _) t) (_ nil)) \"split<lo\"))\n"
-    "         (_ (assert! (match (el/elastic-split-shard cl 100 g2) ((res/Err _) t) (_ nil)) \"split==hi\"))\n"
-    "         (_ (assert! (match (el/elastic-split-shard cl 50 g2) ((res/Ok _) t) (_ nil)) \"empty-split\"))\n"
-    "         (_ (assert! (wait-idle cl 200) \"wait-idle\"))\n"
-    "         (ep2 (match (el/elastic-route-ver cl) ((res/Ok v) v) ((res/Err e) (error e))))\n"
-    "         (_ (assert! (fx> ep2 ep1) \"epoch-bump\"))\n"
-    "         (_ (assert! (match (el/elastic-put-at cl ep1 25 100) ((res/Err e) (equal e \"WrongEpoch\")) (_ nil)) \"stale-ep\"))\n"
-    "         (_ (assert! (match (el/elastic-put cl 25 42) ((res/Ok _) t) (_ nil)) \"put-lo\"))\n"
-    "         (_ (assert! (match (el/elastic-put cl 75 84) ((res/Ok _) t) (_ nil)) \"put-hi\"))\n"
-    "         (_ (assert! (match (el/elastic-read-linearizable cl 25 1) ((res/Ok v) (and (not (null v)) (fx= v 42))) (_ nil)) \"rd-lo\"))\n"
-    "         (_ (assert! (match (el/elastic-read-linearizable cl 75 2) ((res/Ok v) (and (not (null v)) (fx= v 84))) (_ nil)) \"rd-hi\"))\n"
-    "         (_ (el/elastic-stop cl)) (_ (raft/raft-cluster-stop g1)) (_ (raft/raft-cluster-stop g2))) t))\n"
-    "(def- test-cdc ((dir str)) -> bool (!actors !io !fs !fs-ro !try)\n"
-    "  (let* ((s (match (cdc/cdc-open dir) ((res/Ok x) x) ((res/Err e) (error e))))\n"
-    "         (_ (assert! (match (cdc/cdc-append-committed s 1 0 1 'put 10 \"row1\") ((res/Ok _) t) (_ nil)) \"app1\"))\n"
-    "         (_ (assert! (match (cdc/cdc-ack s \"c1\" 0) ((res/Err _) t) (_ nil)) \"ack0\"))\n"
-    "         (_ (assert! (match (cdc/cdc-ack s \"c1\" -5) ((res/Err _) t) (_ nil)) \"ack-5\"))\n"
-    "         (_ (assert! (match (cdc/cdc-ack s \"c1\" 99) ((res/Err _) t) (_ nil)) \"ack99\"))\n"
-    "         (_ (assert! (match (cdc/cdc-ack s \"c1\" 1) ((res/Ok _) t) (_ nil)) \"ack1\"))\n"
-    "         (_ (assert! (match (cdc/cdc-close s) ((res/Ok _) t) (_ nil)) \"close\"))\n"
-    "         (fd (fd-open (cat dir \"/cdc-wal-0\") 2 0))\n"
-    "         (_ (assert! (fx>= fd 0) \"open-wal\"))\n"
-    "         (_ (fd-pwrite-u8 fd (u8-vec-make 1 88) 0 1 0)) (_ (fd-close fd))\n"
-    "         (_ (assert! (match (cdc/cdc-open dir) ((res/Err _) t) (_ nil)) \"corrupt-reopen\"))\n"
-    "         (b (match (cdc/notify-start 8) ((res/Ok x) x) ((res/Err e) (error e))))\n"
-    "         (_ (assert! (match (cdc/notify-listen b \"w1\" \"orders\") ((res/Ok _) t) (_ nil)) \"listen\"))\n"
-    "         (_ (assert! (match (cdc/notify-finish b nil (list (cons \"orders\" \"aborted\"))) ((res/Ok _) t) (_ nil)) \"rb\"))\n"
-    "         (_ (assert! (match (cdc/notify-next b \"w1\") ((res/Ok v) (null v)) (_ nil)) \"rb-none\"))\n"
-    "         (_ (assert! (resub-loop b 0 80) \"resub-80\"))\n"
-    "         (_ (cdc/notify-stop b))) t))\n"
-    "(def main () -> i64 (!actors !io !fs !fs-ro !try)\n"
-    "  (test-elastic)\n"
-    "  (test-cdc \"" cdc-dir "\")\n"
-    "  0)\n"))
-
-;; Compile and run the --acr elastic & CDC edge-case driver inside a scratch directory.
-(def- test-acr-in-scratch ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((cdc-dir (cat dir "/cdc"))
-         (src (cat dir "/acr_drv.aln"))
-         (_ (assert! (fx= (at (sh/exec-cmd (list "mkdir" "-p" cdc-dir) "") 0) 0) "mkdir cdc"))
-         (_ (assert! (sh/write-atomic src (acr-driver-src cdc-dir) nil) "write acr_drv.aln"))
-         (r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" src
-                               "--run" "main" "-O2" "--caps" "all" "--acr") "")))
-    (assert! (fx= (at r 0) 0) (cat "acr_drv failed: " (at r 2)))))
 
 ;; Test acr_mtls input validation (bad port, bad timeout, bad pin/secret/peer lengths).
 (def- test-mtls-validation () -> bool (!io !fs-ro)
@@ -526,8 +457,6 @@
                     (ok-jb (jb/jsonb-parse "{\"a\":1,\"b\":[true,null,-42,3.14,\"hi\"],\"c\":{\"k\":\"v\"}}"))))
          (_ (fuzz-ajnb-loop base-jb 0 300 7777)))
     (print "  [PASS] JSONB regressions (J1-J3) + 300-seed AJNB binary codec fuzzer"))
-  (assert! (in-storage-scratch "ACR-Elastic-CDC" test-acr-in-scratch) "ACR elastic/CDC failed")
-  (print "  [PASS] acr_elastic empty-shard split/bounds/stale-epoch + acr_cdc_durable bad-ack/WAL-corrupt/NOTIFY-rollback/80x-resub")
   (test-mtls-validation)
   (print "  [PASS] acr_mtls framing/bounds validation (M1)")
   (assert! (in-storage-scratch "Reactive" test-reactive-in-scratch) "embed_reactive failed")

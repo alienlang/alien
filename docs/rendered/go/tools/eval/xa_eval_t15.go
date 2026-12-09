@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 230 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 229 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -552,7 +552,7 @@ func xaeT15ValidateRecord(texpr any, smap any, tpset any, effset any, intarg any
 		rec := xaeT15ParseRecord(texpr)
 		fields := alAt(rec, 1)
 		rvar := alAt(rec, 2)
-		if ((!(rvar == nil)) && (!(alHas(tpset, rvar)))) {
+		if ((!(rvar == nil)) && (!(alTruthy(xaeLrTpP(tpset, rvar))))) {
 			return xaeRaise(alCat("Type error: row variable ", rvar, " is not declared in the header"))
 		} else {
 			return xaeT15ValidateRecFields(fields, smap, tpset, effset, depth)
@@ -1872,7 +1872,7 @@ func xaeT15ParsePatPos(p any, tpset any, tname string, smap any, seen any) any {
 		if alTruthy(xaeT15RecordHeadP(ctor)) {
 			return xaeRaise("Impl error: a structural record type cannot be an impl target; wrap it in a struct")
 		} else {
-			kind, arity := xaeT15ParCtor(ctor, smap)
+			kind, arity := xaeImplParCtor(ctor, smap)
 			if alEqual(kind, "") {
 				return xaeRaise(alCat("Impl error: invalid target type ", xaeFormatSexp(p), " for trait ", tname))
 			} else if (!(xaeProperListLenLoop(alTail(p), 0) == arity)) {
@@ -1884,16 +1884,6 @@ func xaeT15ParsePatPos(p any, tpset any, tname string, smap any, seen any) any {
 		}
 	} else {
 		return xaeRaise(alCat("Impl error: invalid target type ", xaeFormatSexp(p), " for trait ", tname))
-	}
-}
-
-// Supported constructor heads for parameterized impls (`list`, `vec`, `pvec`, `pair`, `?`, generic struct/ADT).
-// local
-func xaeT15ParCtor(ctor string, smap any) any {
-	if (alEqual(ctor, "pvec") || alEqual(ctor, "?")) {
-		return alValues(ctor, 1)
-	} else {
-		return xaeImplParCtor(ctor, smap)
 	}
 }
 

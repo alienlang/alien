@@ -121,9 +121,11 @@ static int vblk_overlaps_ring(const VirtioBlk *vb, uint64_t addr, uint64_t len) 
            vblk_ranges_overlap(addr, len, vb->used_addr, used_sz);
 }
 
+/* O_NONBLOCK lets a FIFO reach the regular-file check instead of blocking open(); it is cleared again before any
+ * disk I/O, so the regular-file reads and writes below keep their blocking semantics. */
 static int vblk_open_disk(const char *path, int read_only, int *out_fd, uint64_t *out_size) {
     int flags = read_only ? O_RDONLY : O_RDWR | O_CREAT;
-    int fd = open(path, flags | O_CLOEXEC, 0644);
+    int fd = open(path, flags | O_CLOEXEC | O_NONBLOCK, 0644);
     if (fd < 0) {
         fprintf(stderr, "kvm_boot: open disk '%s': %s\n", path, strerror(errno));
         return -1;
@@ -136,6 +138,12 @@ static int vblk_open_disk(const char *path, int read_only, int *out_fd, uint64_t
     }
     if (!S_ISREG(st.st_mode)) {
         fprintf(stderr, "kvm_boot: disk '%s' is not a regular file\n", path);
+        close(fd);
+        return -1;
+    }
+    int fl = fcntl(fd, F_GETFL);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) != 0) {
+        fprintf(stderr, "kvm_boot: fcntl disk '%s': %s\n", path, strerror(errno));
         close(fd);
         return -1;
     }

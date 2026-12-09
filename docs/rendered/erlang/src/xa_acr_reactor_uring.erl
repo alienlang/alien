@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 15 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 16 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_acr_p3_probe_routines/0, xa_acr_udp_ring_routines/0, xa_acr_udp_probe_routines/0, xa_acr_p3_retire_routines/0, xa_acr_reactor_uring_routines/0, xa_acr_reactor_close_routines/0]).
 
@@ -2614,10 +2614,69 @@ xa_acr_reactor_uring_inline_routines() ->
         ]
     ].
 
-%% Emit deadline expiry, SQ staging of parked waiters and ring failure fallback.
+%% Emit deferred relative-timeout arming and shard deadline expiry under the shard lock.
 % local
-xa_acr_reactor_uring_stage_routines() ->
+xa_acr_reactor_expire_routines() ->
     [
+        [
+            routine,
+            "rt_acr_reactor_arm_rel_locked",
+            [[sb, i64], [now, i64], [wake0, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            ['store-rel', i64, ['i64->ptr', sb], 80, ['and', [load, i64, ['i64->ptr', sb], 80], -3]],
+            [
+                'let',
+                [
+                    [whd, i64, ['+', sb, 24]],
+                    [cur, i64, [load, i64, ['i64->ptr', ['+', sb, 24]], 0]],
+                    [wake, i64, wake0]
+                ],
+                [
+                    while,
+                    ['!=', cur, 0],
+                    [
+                        'let',
+                        [[nxt, i64, [load, i64, ['i64->ptr', cur], 0]], [tns, i64, [load, i64, ['i64->ptr', cur], 144]]],
+                        [
+                            'if',
+                            ['and', ['!=', tns, 0], ['==', [load, i64, ['i64->ptr', cur], 88], 0]],
+                            [
+                                'if',
+                                ['<', now, 4611686018427387904],
+                                [
+                                    progn,
+                                    [store, i64, ['i64->ptr', cur], 32, ['+', now, tns]],
+                                    [store, i64, ['i64->ptr', cur], 144, 0],
+                                    [
+                                        'if',
+                                        ['<', [call, "rt_acr_reactor_heap_push", sb, cur], 0],
+                                        [
+                                            progn,
+                                            ['call-void', "rt_acr_reactor_unlink_locked", whd, cur],
+                                            [store, i64, ['i64->ptr', cur], 48, 0],
+                                            [store, i64, ['i64->ptr', cur], 0, wake],
+                                            ['set!', wake, cur]
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    progn,
+                                    [store, i64, ['i64->ptr', cur], 144, 0],
+                                    ['call-void', "rt_acr_reactor_unlink_locked", whd, cur],
+                                    [store, i64, ['i64->ptr', cur], 48, 0],
+                                    [store, i64, ['i64->ptr', cur], 0, wake],
+                                    ['set!', wake, cur]
+                                ]
+                            ]
+                        ],
+                        ['set!', cur, nxt]
+                    ]
+                ],
+                [ret, wake]
+            ]
+        ],
         [
             routine,
             "rt_acr_reactor_expire_locked",
@@ -2630,8 +2689,21 @@ xa_acr_reactor_uring_stage_routines() ->
                 [
                     [hint, i64, ['if', ['==', [load, i64, ['i64->ptr', sb], 64], 0], 32, 40]],
                     [whd, i64, ['+', sb, 24]],
+                    [
+                        wake,
+                        i64,
+                        [
+                            'if',
+                            [
+                                'and',
+                                ['!=', [load, i64, ['i64->ptr', sb], 64], 0],
+                                ['!=', ['and', [load, i64, ['i64->ptr', sb], 80], 2], 0]
+                            ],
+                            [call, "rt_acr_reactor_arm_rel_locked", sb, now, wake0],
+                            wake0
+                        ]
+                    ],
                     [hp, i64, [load, i64, ['i64->ptr', sb], 96]],
-                    [wake, i64, wake0],
                     [cnt, i64, 0]
                 ],
                 [
@@ -2645,12 +2717,11 @@ xa_acr_reactor_uring_stage_routines() ->
                             'if',
                             ['and', ['!=', [load, i64, ['i64->ptr', w], 144], 0], ['<', now, 4611686018427387904]],
                             [
-                                progn,
-                                [store, i64, ['i64->ptr', w], 32, ['+', now, [load, i64, ['i64->ptr', w], 144]]],
+                                'let',
+                                [[adl, i64, ['+', now, [load, i64, ['i64->ptr', w], 144]]]],
+                                [store, i64, ['i64->ptr', w], 32, adl],
                                 [store, i64, ['i64->ptr', w], 144, 0],
-                                ['call-void', "rt_acr_reactor_heap_remove", sb, w],
-                                [call, "rt_acr_reactor_heap_push", sb, w],
-                                ['set!', hp, [load, i64, ['i64->ptr', sb], 96]],
+                                ['call-void', "rt_acr_reactor_heap_down", hp, [load, i64, ['i64->ptr', sb], 104], 0, adl, w],
                                 ['set!', cnt, ['+', cnt, 1]],
                                 [continue]
                             ]
@@ -2703,7 +2774,13 @@ xa_acr_reactor_uring_stage_routines() ->
                     [ret, next, wake]
                 ]
             ]
-        ],
+        ]
+    ].
+
+%% Emit SQ staging of parked waiters and ring failure fallback under the shard lock.
+% local
+xa_acr_reactor_uring_stage_routines() ->
+    [
         [
             routine,
             "rt_acr_uring_stage_locked",
@@ -3178,6 +3255,7 @@ xa_acr_reactor_uring_routines() ->
             xa_acr_reactor_uring_harvest_routines(),
             xa_acr_reactor_uring_wait_routines(),
             xa_acr_reactor_uring_inline_routines(),
+            xa_acr_reactor_expire_routines(),
             xa_acr_reactor_uring_stage_routines(),
             xa_acr_reactor_uring_entry_routines()
         ]

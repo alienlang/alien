@@ -4685,6 +4685,15 @@ def xa_air_rt_core_vec_io_part_5():
                                         0
                                     ],
                                     [sym("set!"), sym("flags"), [sym("or"), sym("flags"), 2]]
+                                ],
+                                [
+                                    sym("if"),
+                                    [
+                                        sym("!="),
+                                        [sym("call"), "rt_cli_env_prefix_eq1", sym("ent"), [sym("data"), "rt_d_env_noavx2"], 14],
+                                        0
+                                    ],
+                                    [sym("set!"), sym("flags"), [sym("or"), sym("flags"), 4]]
                                 ]
                             ]
                         ],

@@ -979,14 +979,14 @@ xa_trmp_reg_impl(Info, Trec, Ctx) ->
         true ->
             Ident = xa_trmp_tuple_ident(Targets),
             xa_avl_put(
-                ("ab:" ++ (Tlow ++ ("|" ++ Ident))),
+                ("ab:" ++ xa_tr_k2(Tlow, Ident)),
                 al_nth(6, Info),
                 xa_tr_reg_impl_methods(
                     al_nth(2, Trec),
                     Tlow,
                     Ident,
                     al_nth(7, Info),
-                    xa_avl_put(("i:" ++ (Tlow ++ ("|" ++ Ident))), Tydisp, Ctx1)
+                    xa_avl_put(("i:" ++ xa_tr_k2(Tlow, Ident)), Tydisp, Ctx1)
                 )
             );
         false -> xa_trmp_reg_pimpl(Info, Ctx1)
@@ -1010,7 +1010,7 @@ xa_trmp_reg_pimpl(Info, Ctx) ->
     case (al_null(al_cdr(Pats)) andalso (al_car(P0) =:= k) andalso al_truthy(al_nth(7, Info))) of
         true ->
             xa_avl_put(
-                ("p:" ++ (Tlow ++ ("|" ++ al_nth(1, P0)))),
+                ("p:" ++ xa_tr_k2(Tlow, al_nth(1, P0))),
                 [al_nth(5, Info), al_cdr(al_cdr(P0)), al_car(al_nth(3, Info)), al_nth(4, Info), al_nth(6, Info)],
                 Ctx1
             );
@@ -1090,7 +1090,7 @@ xa_trmp_close_loop(Work, Ctx, Seen, Acc, N) ->
 
 %% Key of one constraint: its trait and the structural keys of its arguments.
 xa_trmp_con_key(C) ->
-    (al_car(C) ++ ("|" ++ format_sexp(xa_trmp_keys(al_cdr(C), nil)))).
+    xa_tr_k2(al_car(C), format_sexp(xa_trmp_keys(al_cdr(C), nil))).
 
 %% The supertrait constraints one constraint's arguments induce through a trait's index maps.
 xa_trmp_super_insts(Sm, Args, Acc) ->
@@ -1151,7 +1151,7 @@ xa_trmp_super_ok_p(Slow, Req, Info, Ctx) ->
     case al_null(al_nth(5, Info)) of
         true -> xa_trmp_has_impl_p(Slow, Req, Ctx, 0);
         false -> case (al_truthy(xa_trmp_closed_tuple_p(Req)) andalso
-            al_truthy(xa_sb_has_p(("i:" ++ (Slow ++ ("|" ++ xa_trmp_tuple_ident(Req)))), Ctx))) of
+            al_truthy(xa_sb_has_p(("i:" ++ xa_tr_k2(Slow, xa_trmp_tuple_ident(Req))), Ctx))) of
             true -> true;
             false -> Pm = xa_trmp_match_pimpl(Req, xa_trmp_pp_of(Slow, Ctx)),
             case al_truthy(Pm) of
@@ -2141,7 +2141,7 @@ xa_trmp_entail_unary(Tlow, Ty, Tps, Ctx, D) ->
     end,
     Pr = case (Head =:= nil orelse Head =:= []) of
         true -> nil;
-        false -> xa_avl_get(("p:" ++ (Tlow ++ ("|" ++ Head))), Ctx)
+        false -> xa_avl_get(("p:" ++ xa_tr_k2(Tlow, Head)), Ctx)
     end,
     Pm = case (Pr =:= nil orelse Pr =:= []) of
         true -> xa_trmp_match_pimpl([Ty], xa_trmp_pp_of(Tlow, Ctx));
@@ -2348,7 +2348,7 @@ xa_trmp_rw_conc(Hn, Args, Tlow, Tdisp, Trec, Tuple, Rty, Ctx, St) ->
     Ident = xa_trmp_tuple_ident(Tuple),
     Im = case (Ident =:= nil orelse Ident =:= []) of
         true -> nil;
-        false -> xa_avl_get(("im:" ++ (Tlow ++ ("|" ++ (Ident ++ ("|" ++ Hn))))), Ctx)
+        false -> xa_avl_get(("im:" ++ xa_tr_k3(Tlow, Ident, Hn)), Ctx)
     end,
     Pm = case al_truthy(Im) of
         true -> nil;
@@ -2409,7 +2409,7 @@ xa_trmp_has_impl_p(Tlow, Tys, Ctx, D) ->
             end;
             false -> case (D > xa_tr_depth_cap()) of
                 true -> nil;
-                false -> case al_truthy(xa_sb_has_p(("i:" ++ (Tlow ++ ("|" ++ xa_trmp_tuple_ident(Tys)))), Ctx)) of
+                false -> case al_truthy(xa_sb_has_p(("i:" ++ xa_tr_k2(Tlow, xa_trmp_tuple_ident(Tys))), Ctx)) of
                     true -> true;
                     false -> Pm = xa_trmp_match_pimpl(Tys, xa_trmp_pp_of(Tlow, Ctx)),
                     case al_truthy(Pm) of
@@ -3737,14 +3737,14 @@ xa_trmp_seed_impl2(F, Ctx) ->
             );
             false -> Ident = xa_trmp_tuple_ident(Tys),
             xa_avl_put(
-                ("ab:" ++ (Tlow ++ ("|" ++ Ident))),
+                ("ab:" ++ xa_tr_k2(Tlow, Ident)),
                 Binds,
                 xa_tr_reg_impl_methods(
                     al_nth(2, Trec),
                     Tlow,
                     Ident,
                     xa_trmp_tuple_comp(Tys, nil),
-                    xa_avl_put(("i:" ++ (Tlow ++ ("|" ++ Ident))), Tydisp, Ctx1)
+                    xa_avl_put(("i:" ++ xa_tr_k2(Tlow, Ident)), Tydisp, Ctx1)
                 )
             )
         end
@@ -3818,7 +3818,7 @@ xa_trmp_chk_seeded_defaults(Dl, Seen, Tdisp, Tlow, Ctx) ->
         true -> true;
         false -> case (al_truthy(xa_sb_has_p(al_car(Dl), Seen)) orelse
             al_truthy(xa_trxu_tdef_known_p(Tlow, al_car(Dl), Ctx)) orelse
-            al_truthy(xa_sb_has_p(("tdn:" ++ (Tlow ++ ("|" ++ xa_tr_base_name(al_car(Dl))))), Ctx))) of
+            al_truthy(xa_sb_has_p(("tdn:" ++ xa_tr_k2(Tlow, xa_tr_base_name(al_car(Dl)))), Ctx))) of
             true -> xa_trmp_chk_seeded_defaults(al_cdr(Dl), Seen, Tdisp, Tlow, Ctx);
             false -> error(("Impl error: default method " ++ (al_car(Dl) ++ (" of trait " ++ (Tdisp ++ " is defined in another unit; define it in this impl")))))
         end

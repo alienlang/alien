@@ -12,11 +12,15 @@
 
 The current authority is [`proto_ids.aln`](../lib/touch/proto_ids.aln), [`am_protocol.h`](../ext/touch/core/am_protocol.h), [`am_bc_spec.h`](../ext/touch/core/am_bc_spec.h), and the actual readers/writers in [`codec.aln`](../lib/touch/codec.aln) and [`am_codec.c`](../ext/touch/core/am_codec.c). The Android registry mirror is [`AmProtocol.java`](../ext/touch/android/src/main/java/com/alien/touch/AmProtocol.java). Tables marked **new** below are reservations for Wave 3, not a description of today's code.
 
-| Format | Frozen framing | Unchanged limits and flags |
-| --- | --- | --- |
-| AMBP | `0x50424D41`, version `1`, 20-byte header, opcodes `0x01..0x0F` | 4 MiB, 65,536 ops; only flag `0x0001` (`FULL_RESET`) |
-| AMEV | `0x56454D41`, version `1`, 20-byte header, 44-byte record prefix | 1 MiB, 1,024 records; `0x0001` (`REQUEST_RESET`), `0x0002` (`QUARANTINE_ASYNC`) |
-| AMBC | `0x43424D41`, version `1`, 48-byte header, 36 opcodes (`0..35`) | 4 MiB including 32-byte SHA-256; zero flags; no change to constant/operand encodings, verifier, or AMSD/AMST schema format |
+- **AMBP:**
+  - **Frozen framing:** `0x50424D41`, version `1`, 20-byte header, opcodes `0x01..0x0F`
+  - **Unchanged limits and flags:** 4 MiB, 65,536 ops; only flag `0x0001` (`FULL_RESET`)
+- **AMEV:**
+  - **Frozen framing:** `0x56454D41`, version `1`, 20-byte header, 44-byte record prefix
+  - **Unchanged limits and flags:** 1 MiB, 1,024 records; `0x0001` (`REQUEST_RESET`), `0x0002` (`QUARANTINE_ASYNC`)
+- **AMBC:**
+  - **Frozen framing:** `0x43424D41`, version `1`, 48-byte header, 36 opcodes (`0..35`)
+  - **Unchanged limits and flags:** 4 MiB including 32-byte SHA-256; zero flags; no change to constant/operand encodings, verifier, or AMSD/AMST schema format
 
 ### A.2 Immutable profiles and artifact admission
 
@@ -24,13 +28,21 @@ The current authority is [`proto_ids.aln`](../lib/touch/proto_ids.aln), [`am_pro
 
 **Profile enum and compact-slab selection APIs (live + planned extensions).** Live `origin/main` already defines the profile constants `AM_PROFILE_LEGACY_V1=0`, `AM_PROFILE_WAVE3_V1=1`, and `AM_PROFILE_UI_V1=2` in [`proto_ids.aln`](../lib/touch/proto_ids.aln), [`am_protocol.h`](../ext/touch/core/am_protocol.h), and [`AmProtocol.java`](../ext/touch/android/src/main/java/com/alien/touch/AmProtocol.java) (note: `AM_SURFACE_LEGACY_V1`/`AM_SURFACE_WAVE3_V1` in this doc correspond to `AM_PROFILE_LEGACY_V1=0` and `AM_PROFILE_WAVE3_V1=1`), together with compact-slab tiers (`AM_SLAB_WIDGET`, `AM_SLAB_COMPACT`, `AM_SLAB_FEED`, `AM_SLAB_MAX`) and profile-aware runtime/host constructors. Every existing unparameterized entrypoint delegates with profile `0` (`AM_PROFILE_LEGACY_V1`). Unknown profile values fail closed before creating an instance or compiling code, never falling back to legacy.
 
-| Layer | Entrypoint (live on `origin/main` or planned Wave 3 addition) | Profile lifetime and capability admission |
-| --- | --- | --- |
-| Frontend *(planned)* | `fe-compile-profile(profile:i64, src:str) -> FeResult` | Selected profile survives in checked `MirMod` metadata, outside the schema. Emitters and packaging take the profile from that result, not a second flag that can relabel output. |
-| Pure runtime *(live + cap-mask extension)* | Live (`392532337`): `app-init-profile(profile:i64, spec:AppSpec<s>) -> Result<AppRuntime<s>, i64>` ([`app.aln`](../lib/touch/app.aln)). Planned cap-mask overload: `app-init-profile(profile, module_cap_mask, host_policy_mask, spec)`. | **Exact load-time parity with C profile-aware entrypoints.** Before invoking `init()`, `app-init-profile` performs checks in this exact order: (1) unknown profile returns `Err(AM-ERR-INVALID=-1)`; (2) unknown cap bits in `module_cap_mask` outside `am_profile_cap_mask(profile)` (`0x1F` for `legacy-v1` and `wave3-v1`; `0x3F` for `ui-v1`) return `Err(AM-ERR-VERIFY=-9)`, matching live `am_bc_verify_sized_profile` ([`am_vm.c` L890](../ext/touch/core/am_vm.c)) and `am_app_register_aot` ([`am_runtime.c` L1296](../ext/touch/core/am_runtime.c)); (3) unknown bits in `host_policy_mask` outside `am_profile_cap_mask(profile)` are rejected on Wave 3 profile-aware constructors/loaders (`Err(AM-ERR-INVALID=-1)` before step 4; legacy unparameterized entrypoints preserve existing permissive policy-mask bits for backward compatibility); (4) `(module_cap_mask & ~host_policy_mask) != 0` returns `Err(AM-ERR-CAP-DENIED=-23)`. `init()` never runs if any check fails. Retains `profile`, `module-cap-mask`, and `host-policy-mask` immutably in `AppRuntime`. |
-| C core *(live: `392532337`)* | Live: `am_app_create_with_config_profile(uint32_t profile, uint32_t host_policy_mask, const AmSlabConfig *cfg)` and `am_app_init_with_config_profile(uint32_t profile, uint32_t host_policy_mask, void *slab, size_t slab_bytes, const AmSlabConfig *cfg)` ([`am_runtime.h`](../ext/touch/core/am_runtime.h)), plus Wave 3 AMEV validation, paired `VIEWPORT+INSETS` staging, and `DEEP_LINK` admission (`392532337`). Planned thin convenience aliases over `AM_SLAB_MAX`: `am_app_create_profile`, `am_app_create_in_buffer_profile`. | Return `NULL` on unknown profile (and in `wave3-v1` when `host_policy_mask` carries unknown bits outside `0x1F` or `cfg->tree_snapshot_bytes < 64U + sizeof(AmTNode) + 16U` needed for a 1-node Wave 3 tree with its 16-byte `env_off` block). `AmApp` stores `profile` immutably for its lifetime. Supports all four slab tiers (`AM_SLAB_WIDGET`, `AM_SLAB_COMPACT`, `AM_SLAB_FEED`, `AM_SLAB_MAX`). |
-| UIKit *(live + planned)* | Live: `am_ios_host_create_with_config_profile(uint32_t profile, uint32_t host_policy_mask, const AmSlabConfig *cfg, const AMUIKitOps *ops, void *ops_ctx)` ([`am_ios_reconciler.h`](../ext/touch/ios/am_ios_reconciler.h)) and ObjC `-[AMUIKitViewController initWithProfile:policyMask:slabConfig:]` ([`AMUIKitHost.h`](../ext/touch/ios/AMUIKitHost.h)). Planned `AM_SLAB_MAX` convenience wrapper: `am_ios_host_create_profile`. | ObjC SDK bootstrap passes the compiled shell profile and compact slab tier; reconciler and core receive the identical profile. Unknown value returns `NULL`/`nil`. |
-| Android *(live: `c2bfa5657`)* | Live: `AlienJniBridge.nativeCreateWithTierProfile(int hostPolicyMask, int tier, int profile) -> long` ([`AlienJniBridge.java`](../ext/touch/android/src/main/java/com/alien/touch/AlienJniBridge.java)), `AlienViewReconciler(backend, profile)`, `AlienTouchHost(hostPolicyMask, backend, slabTier, profile)`, and full Wave 3 View Host (`AndroidViewBackend`, `AndroidWave3ImageLoader`, `AlienGestureClassifier`, `AlienInsetsTracker`, `AlienDeepLinkQueue`, `AlienNavTransition`, `AlienAccessibility`, `c2bfa5657`) across `SLAB_TIER_MAX/COMPACT/FEED/WIDGET`. | SDK bootstrap passes the identical compiled profile and slab tier to the Java host/reconciler and native core; unknown profile or tier returns handle `0`. |
+- **Frontend *(planned)*:**
+  - **Entrypoint (live on `origin/main` or planned Wave 3 addition):** `fe-compile-profile(profile:i64, src:str) -> FeResult`
+  - **Profile lifetime and capability admission:** Selected profile survives in checked `MirMod` metadata, outside the schema. Emitters and packaging take the profile from that result, not a second flag that can relabel output.
+- **Pure runtime *(live + cap-mask extension)*:**
+  - **Entrypoint (live on `origin/main` or planned Wave 3 addition):** Live (`392532337`): `app-init-profile(profile:i64, spec:AppSpec<s>) -> Result<AppRuntime<s>, i64>` ([`app.aln`](../lib/touch/app.aln)). Planned cap-mask overload: `app-init-profile(profile, module_cap_mask, host_policy_mask, spec)`.
+  - **Profile lifetime and capability admission:** **Exact load-time parity with C profile-aware entrypoints.** Before invoking `init()`, `app-init-profile` performs checks in this exact order: (1) unknown profile returns `Err(AM-ERR-INVALID=-1)`; (2) unknown cap bits in `module_cap_mask` outside `am_profile_cap_mask(profile)` (`0x1F` for `legacy-v1` and `wave3-v1`; `0x3F` for `ui-v1`) return `Err(AM-ERR-VERIFY=-9)`, matching live `am_bc_verify_sized_profile` ([`am_vm.c` L890](../ext/touch/core/am_vm.c)) and `am_app_register_aot` ([`am_runtime.c` L1296](../ext/touch/core/am_runtime.c)); (3) unknown bits in `host_policy_mask` outside `am_profile_cap_mask(profile)` are rejected on Wave 3 profile-aware constructors/loaders (`Err(AM-ERR-INVALID=-1)` before step 4; legacy unparameterized entrypoints preserve existing permissive policy-mask bits for backward compatibility); (4) `(module_cap_mask & ~host_policy_mask) != 0` returns `Err(AM-ERR-CAP-DENIED=-23)`. `init()` never runs if any check fails. Retains `profile`, `module-cap-mask`, and `host-policy-mask` immutably in `AppRuntime`.
+- **C core *(live: `392532337`)*:**
+  - **Entrypoint (live on `origin/main` or planned Wave 3 addition):** Live: `am_app_create_with_config_profile(uint32_t profile, uint32_t host_policy_mask, const AmSlabConfig *cfg)` and `am_app_init_with_config_profile(uint32_t profile, uint32_t host_policy_mask, void *slab, size_t slab_bytes, const AmSlabConfig *cfg)` ([`am_runtime.h`](../ext/touch/core/am_runtime.h)), plus Wave 3 AMEV validation, paired `VIEWPORT+INSETS` staging, and `DEEP_LINK` admission (`392532337`). Planned thin convenience aliases over `AM_SLAB_MAX`: `am_app_create_profile`, `am_app_create_in_buffer_profile`.
+  - **Profile lifetime and capability admission:** Return `NULL` on unknown profile (and in `wave3-v1` when `host_policy_mask` carries unknown bits outside `0x1F` or `cfg->tree_snapshot_bytes < 64U + sizeof(AmTNode) + 16U` needed for a 1-node Wave 3 tree with its 16-byte `env_off` block). `AmApp` stores `profile` immutably for its lifetime. Supports all four slab tiers (`AM_SLAB_WIDGET`, `AM_SLAB_COMPACT`, `AM_SLAB_FEED`, `AM_SLAB_MAX`).
+- **UIKit *(live + planned)*:**
+  - **Entrypoint (live on `origin/main` or planned Wave 3 addition):** Live: `am_ios_host_create_with_config_profile(uint32_t profile, uint32_t host_policy_mask, const AmSlabConfig *cfg, const AMUIKitOps *ops, void *ops_ctx)` ([`am_ios_reconciler.h`](../ext/touch/ios/am_ios_reconciler.h)) and ObjC `-[AMUIKitViewController initWithProfile:policyMask:slabConfig:]` ([`AMUIKitHost.h`](../ext/touch/ios/AMUIKitHost.h)). Planned `AM_SLAB_MAX` convenience wrapper: `am_ios_host_create_profile`.
+  - **Profile lifetime and capability admission:** ObjC SDK bootstrap passes the compiled shell profile and compact slab tier; reconciler and core receive the identical profile. Unknown value returns `NULL`/`nil`.
+- **Android *(live: `c2bfa5657`)*:**
+  - **Entrypoint (live on `origin/main` or planned Wave 3 addition):** Live: `AlienJniBridge.nativeCreateWithTierProfile(int hostPolicyMask, int tier, int profile) -> long` ([`AlienJniBridge.java`](../ext/touch/android/src/main/java/com/alien/touch/AlienJniBridge.java)), `AlienViewReconciler(backend, profile)`, `AlienTouchHost(hostPolicyMask, backend, slabTier, profile)`, and full Wave 3 View Host (`AndroidViewBackend`, `AndroidWave3ImageLoader`, `AlienGestureClassifier`, `AlienInsetsTracker`, `AlienDeepLinkQueue`, `AlienNavTransition`, `AlienAccessibility`, `c2bfa5657`) across `SLAB_TIER_MAX/COMPACT/FEED/WIDGET`.
+  - **Profile lifetime and capability admission:** SDK bootstrap passes the identical compiled profile and slab tier to the Java host/reconciler and native core; unknown profile or tier returns handle `0`.
 
 These extend [`fe-compile`](../lib/touch/fe.aln), [`app-init`](../lib/touch/app.aln), [`am_app_create` and the raw loaders](../ext/touch/core/am_aot_rt.h), [`am_app_create_in_buffer`](../ext/touch/core/am_runtime.h), [`am_ios_host_create`](../ext/touch/ios/am_ios_reconciler.h), and [`nativeCreate`](../ext/touch/android/src/main/java/com/alien/touch/AlienJniBridge.java). The two raw loader signatures, AMBC header/flags and AOT vtable stay unchanged. Raw loaders are trusted embedding interfaces: callers outside the SDK bootstrap must enforce the equivalent admission policy themselves. Test unknown-bit admission across VM, AOT, and pure runtimes with exact error ordering (`AM_ERR_INVALID` / `AM_ERR_VERIFY` / `AM_ERR_CAP_DENIED`) for both `legacy-v1` and `wave3-v1`.
 
@@ -47,15 +59,34 @@ A missing, malformed, unsupported or mismatched descriptor, digest, or profile f
 
 The legacy registry has 12 view kinds (`0..11`), i32 props `1..17`, UTF-8 props `100..105`, and event kinds `1..9`. `IMAGE=7` is already a leaf. `PLACEHOLDER=101` remains text-input placeholder; `ASSET_ID=102`, `A11Y_LABEL=103`, `A11Y_ROLE=104`, and `TEST_ID=105` retain their types and IDs. The current UIKit host uses `UIImageView` and sets the role as an accessibility hint; Android uses `ImageView` and has a special progress-role rendering path. Those behaviors are not the new host contract. The following names use C spelling; the Alien names replace underscores with hyphens, with the same numbers.
 
-| New C prop | ID / type | Default | Legal value and applicability in Wave 3 |
-| --- | --- | --- | --- |
-| `AM_PROP_IMAGE_FIT` | 18 / i32 | 0 | IMAGE only: `0=contain`, `1=cover`, `2=stretch` |
-| `AM_PROP_IMAGE_ASPECT_Q4` | 19 / i32 | 0 | IMAGE only: `0` unspecified, or `1..256` (declared width/height in sixteenths) |
-| `AM_PROP_REFRESHING` | 20 / i32 | 0 | SCROLL_VIEW or LAZY_LIST: `0/1`; `1` requires a nonzero REFRESH binding |
-| `AM_PROP_NAV_TRANSITION` | 21 / i32 | 0 | NAV presentation root only: `0=none`, `1=fade`, `2=slide` |
-| `AM_PROP_A11Y_TRAITS` | 22 / i32 | 0 | Any node: mask `0x01=heading`, `0x02=selected`, `0x04=hidden`; reject all other bits |
-| `AM_PROP_IMAGE_URI` | 106 / UTF-8 | absent | IMAGE only: URI grammar below, at most 2,048 bytes; empty denotes absent |
-| `AM_PROP_IMAGE_PLACEHOLDER` | 107 / UTF-8 | absent | IMAGE only: bundled asset ID, at most 64 bytes; empty denotes absent |
+- **`AM_PROP_IMAGE_FIT`:**
+  - **ID / type:** 18 / i32
+  - **Default:** 0
+  - **Legal value and applicability in Wave 3:** IMAGE only: `0=contain`, `1=cover`, `2=stretch`
+- **`AM_PROP_IMAGE_ASPECT_Q4`:**
+  - **ID / type:** 19 / i32
+  - **Default:** 0
+  - **Legal value and applicability in Wave 3:** IMAGE only: `0` unspecified, or `1..256` (declared width/height in sixteenths)
+- **`AM_PROP_REFRESHING`:**
+  - **ID / type:** 20 / i32
+  - **Default:** 0
+  - **Legal value and applicability in Wave 3:** SCROLL_VIEW or LAZY_LIST: `0/1`; `1` requires a nonzero REFRESH binding
+- **`AM_PROP_NAV_TRANSITION`:**
+  - **ID / type:** 21 / i32
+  - **Default:** 0
+  - **Legal value and applicability in Wave 3:** NAV presentation root only: `0=none`, `1=fade`, `2=slide`
+- **`AM_PROP_A11Y_TRAITS`:**
+  - **ID / type:** 22 / i32
+  - **Default:** 0
+  - **Legal value and applicability in Wave 3:** Any node: mask `0x01=heading`, `0x02=selected`, `0x04=hidden`; reject all other bits
+- **`AM_PROP_IMAGE_URI`:**
+  - **ID / type:** 106 / UTF-8
+  - **Default:** absent
+  - **Legal value and applicability in Wave 3:** IMAGE only: URI grammar below, at most 2,048 bytes; empty denotes absent
+- **`AM_PROP_IMAGE_PLACEHOLDER`:**
+  - **ID / type:** 107 / UTF-8
+  - **Default:** absent
+  - **Legal value and applicability in Wave 3:** IMAGE only: bundled asset ID, at most 64 bytes; empty denotes absent
 
 **Profile-gated prop predicates and fixed-size mock arrays (no legacy leak, no OOB write).** Unparameterized legacy entrypoints (`am_prop_is_i32`, `am_prop_is_str`, `am_amev_decode`, `am_ambp_next_op`, pure `codec.aln` `encode-ambp`/`decode-ambp`/`decode-amev`, and the 1-arg `AlienViewReconciler(backend)` constructor) remain pinned to `AM_PROFILE_LEGACY_V1` (`1..17` and `100..105`), so legacy decoders never accept Wave 3 prop IDs on `OP_SET_PROP_I32`, `OP_SET_PROP_STR`, or `OP_UNSET_PROP`. All profile-aware codecs and reconcilers use the additive profile-taking APIs already wired on `origin/main`: `am_prop_is_i32_for_profile(profile, prop_id)` / `am_prop_is_str_for_profile(profile, prop_id)`, `am_amev_decode_profile`, `am_ambp_next_op_profile`, `decode-amev-profile` / `decode-ambp-profile` (landed in `codec.aln`, `392532337`), and `AlienViewReconciler(backend, profile)` (`c2bfa5657`). Inside `am_rt_mk_vnode` ([`am_vm.c` L428](../ext/touch/core/am_vm.c)), the active profile is read from `ctx->app != NULL ? (uint32_t)ctx->app->profile : AM_PROFILE_LEGACY_V1` (defaulting to `legacy-v1` in standalone unit tests). On iOS mock storage, [`AMUIKitMockRuntime.h`](../ext/touch/ios/AMUIKitMockRuntime.h) `props[]` is already sized to `AM_PROP_SHEET_DETENT + 1U` (`30` slots, covering `AM_PROP_A11Y_TRAITS=22` with zero OOB risk) and [`AMUIKitMockRuntime.c`](../ext/touch/ios/AMUIKitMockRuntime.c) initializes and bounds-checks every i32 prop against the array capacity. Profile admission is: `legacy-v1` accepts `1..17, 100..105`; `wave3-v1` accepts `1..22, 100..107`.
 
@@ -67,13 +98,21 @@ Example opcode bytes for node 1, `IMAGE_FIT=cover`: `08 01 00 00 00 12 00 01 00 
 
 The 20-byte header remains `(magic:u32, version:u16, flags:u16, view_epoch:u32, last_applied_frame_seq:u32, count:u32)`. Record offsets are `0 kind:u8`, `1 reserved:u8=0`, `2 str_len:u16`, `4 target:u32`, `8 handler:u32`, `12 timestamp_ms:u32`, `16 arg0:i64`, `24 arg1:i32`, `28 arg2:i32`, `32 arg3:i32`, `36 arg4:i32`, `40 aux_seq:u32`, `44 utf8[str_len]`. `arg0` must fit `I_MOB`; `arg3` for UI provenance is raw `u32`. User timestamps are low 32 bits of monotonic milliseconds, diagnostic only; use full-width local time for recognition. For the Wave 3 records below, zero all unassigned slots, and omit string bytes unless specified. Other legacy kinds keep their existing validation rules except where §A.5 explicitly tightens them in Wave 3.
 
-| Record | ID | Target, payload, and admission |
-| --- | --- | --- |
-| `AM_EV_LONG_PRESS` (existing) | 3 | Nonzero target and bound handler; `arg3=origin_view_epoch`. No duration slot. |
-| `AM_EV_SWIPE` (new) | 11 | Nonzero target and bound handler; `arg0=dx_q4`, `arg1=direction` (`1=left`, `2=right`, `3=up`, `4=down`), `arg2=dy_q4`, `arg3=origin_view_epoch`, `arg4=elapsed_ms` (`1..500`). Both deltas in `[-536870912,536870911]`. Validate direction, distance and dominance below. |
-| `AM_EV_REFRESH` (new) | 12 | SCROLL_VIEW or LAZY_LIST target and nonzero handler, `arg0=pull_q4` in `[1024,536870911]`, `arg3=origin_view_epoch`. Never an alias for EV_SCROLL. |
-| `AM_EV_INSETS` (new) | 13 | Global (`target=handler=0`), `arg1=safe_left_q4`, `arg2=safe_right_q4`, `arg3=keyboard_bottom_q4`; each in `[0,536870911]`. `arg0=0`; all three insets fit the i32 slots. `aux_seq=measure_env_gen` and timestamp copied from the immediately preceding VIEWPORT. **Dispatched to `update` once during turn staging** of a normal Wave 3 `VIEWPORT+INSETS` step turn (see §A.5.3 and §A.6); not dispatched during local Wave 3 hot reload (`am_app_hot_reload_local_wave3`), which uses `opt_viewport_amev` for environment staging only. |
-| `AM_EV_DEEP_LINK` (new) | 14 | Global (`target=handler=0`), `arg3=origin_code_epoch`, `str_len=1..2048`, string is the canonical route path below. Uses the current instance's code, never a node binding. |
+- **`AM_EV_LONG_PRESS` (existing):**
+  - **ID:** 3
+  - **Target, payload, and admission:** Nonzero target and bound handler; `arg3=origin_view_epoch`. No duration slot.
+- **`AM_EV_SWIPE` (new):**
+  - **ID:** 11
+  - **Target, payload, and admission:** Nonzero target and bound handler; `arg0=dx_q4`, `arg1=direction` (`1=left`, `2=right`, `3=up`, `4=down`), `arg2=dy_q4`, `arg3=origin_view_epoch`, `arg4=elapsed_ms` (`1..500`). Both deltas in `[-536870912,536870911]`. Validate direction, distance and dominance below.
+- **`AM_EV_REFRESH` (new):**
+  - **ID:** 12
+  - **Target, payload, and admission:** SCROLL_VIEW or LAZY_LIST target and nonzero handler, `arg0=pull_q4` in `[1024,536870911]`, `arg3=origin_view_epoch`. Never an alias for EV_SCROLL.
+- **`AM_EV_INSETS` (new):**
+  - **ID:** 13
+  - **Target, payload, and admission:** Global (`target=handler=0`), `arg1=safe_left_q4`, `arg2=safe_right_q4`, `arg3=keyboard_bottom_q4`; each in `[0,536870911]`. `arg0=0`; all three insets fit the i32 slots. `aux_seq=measure_env_gen` and timestamp copied from the immediately preceding VIEWPORT. **Dispatched to `update` once during turn staging** of a normal Wave 3 `VIEWPORT+INSETS` step turn (see §A.5.3 and §A.6); not dispatched during local Wave 3 hot reload (`am_app_hot_reload_local_wave3`), which uses `opt_viewport_amev` for environment staging only.
+- **`AM_EV_DEEP_LINK` (new):**
+  - **ID:** 14
+  - **Target, payload, and admission:** Global (`target=handler=0`), `arg3=origin_code_epoch`, `str_len=1..2048`, string is the canonical route path below. Uses the current instance's code, never a node binding.
 
 **Codec validation edits (`am_codec.c` and `lib/touch/codec.aln`) + runtime defense in depth.** Both `am_amev_decode_profile` ([`am_codec.c` L60](../ext/touch/core/am_codec.c)) and pure `decode-amev-profile` ([`codec.aln`](../lib/touch/codec.aln)) must implement full Wave 3 validation (while unparameterized `am_amev_decode` / `decode-amev` remain pinned to `AM_PROFILE_LEGACY_V1`):
 1. **Profile kind membership:** `am_ev_kind_valid_for_profile(profile, kind)` admits `1..9` in `legacy-v1` and `1..9, 11..14` in `wave3-v1` (both reject `0`, `10`, and `15..255`).
@@ -149,12 +188,18 @@ Bound the host FIFO to 16 copied routes (drop *newest* with host diagnostic on o
 
 Wave 3 uses the existing UTF-8 label and role props plus the new trait mask. Unset or empty label falls back to native semantics/visible text, not `test_id`. Nonempty label overrides the accessible name; keep it length-delimited (up to the existing 65,535-byte prop limit). Roles are exact case-sensitive strings: empty (natural), `button`, `image`, `header`, `link`, `text`, `progress` (also `progressbar`, canonical constructor emits `progress`). Reject other nonempty role strings in this profile; retain legacy behavior in legacy mode. `header` implies heading. `selected` is state independent of `CHECKED`; `hidden` excludes the entire accessibility subtree and overrides label/role/selection. `ENABLED=0` means disabled semantics and no host activation; an explicit role never fabricates a handler. Natural editable/toggle controls keep their native edit/checked actions and role; on TEXT_FIELD and TOGGLE require empty/natural role (the other roles do not describe editing or toggling). Accessibility does not change core geometry, text measurement, child order, or bindings.
 
-| Semantics | UIKit / VoiceOver | Android / TalkBack |
-| --- | --- | --- |
-| Name and reset | Set `accessibilityLabel`; unset restores widget default | Set content description/accessible name via node info; clear to widget default, retaining editable text semantics |
-| Role | Map roles to native traits (`Button`, `Image`, `Header`, `Link`, `StaticText`, `UpdatesFrequently` for progress); not an accessibility hint | Use `AccessibilityDelegate` node info with appropriate class/role (`Button`, `ImageView`, `TextView`, `ProgressBar` etc.; link uses text/link semantics); never insert a visual widget merely for a role |
-| Flags | Heading/Header, Selected, and NotEnabled; for `hidden`, clear `isAccessibilityElement` and set `accessibilityElementsHidden` | Set heading, selected, enabled, and `IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS` as applicable |
-| Activation and focus | Route activation through the existing bound TAP/TOGGLE path; hide covered layers, focus committed destination | Supply matching accessibility actions with the same binding checks; exclude covered layers and move focus only to committed destination |
+- **Name and reset:**
+  - **UIKit / VoiceOver:** Set `accessibilityLabel`; unset restores widget default
+  - **Android / TalkBack:** Set content description/accessible name via node info; clear to widget default, retaining editable text semantics
+- **Role:**
+  - **UIKit / VoiceOver:** Map roles to native traits (`Button`, `Image`, `Header`, `Link`, `StaticText`, `UpdatesFrequently` for progress); not an accessibility hint
+  - **Android / TalkBack:** Use `AccessibilityDelegate` node info with appropriate class/role (`Button`, `ImageView`, `TextView`, `ProgressBar` etc.; link uses text/link semantics); never insert a visual widget merely for a role
+- **Flags:**
+  - **UIKit / VoiceOver:** Heading/Header, Selected, and NotEnabled; for `hidden`, clear `isAccessibilityElement` and set `accessibilityElementsHidden`
+  - **Android / TalkBack:** Set heading, selected, enabled, and `IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS` as applicable
+- **Activation and focus:**
+  - **UIKit / VoiceOver:** Route activation through the existing bound TAP/TOGGLE path; hide covered layers, focus committed destination
+  - **Android / TalkBack:** Supply matching accessibility actions with the same binding checks; exclude covered layers and move focus only to committed destination
 
 Document activation alternatives for long press/swipe-only actions (ordinary accessible controls with TAP are required for essential actions in this wave). An unlabelled, unbound decorative IMAGE is not an accessibility stop. Do not expose placeholder names or remote URLs as accessible names. Apply/clear semantics in Pass 2 from the final props, reset them on pooling and recovery, preserve active IME state, and send focus announcements after commit only. No host-semantic operation counts as a new AMBP op.
 
@@ -168,13 +213,26 @@ Document activation alternatives for long press/swipe-only actions (ordinary acc
 
 **Layered event-kind acceptance (five distinct sets, frozen per profile).** The live codebase has independent event-kind acceptance at five distinct layers; conflating them is a backward-compatibility bug (e.g., `am_rt_mk_vnode` ([`am_vm.c` L537](../ext/touch/core/am_vm.c)) gates VNode bindings on `am_profile_event_bindable` ([`am_protocol.h` L234](../ext/touch/core/am_protocol.h), [`proto_ids.aln` L475](../lib/touch/proto_ids.aln)), which permits `{2,3,4,5,6}` in `legacy-v1` while `process_event` ([`am_runtime.c` L1177](../ext/touch/core/am_runtime.c)) and `app.aln` dispatch `AM_EV_NAV_POP=7` globally, and legacy wire `OP_BIND_EVENT` ([`codec.aln`](../lib/touch/codec.aln), [`am_ios_reconciler.c`](../ext/touch/ios/am_ios_reconciler.c), [`AlienViewReconciler.java` L966-L977](../ext/touch/android/src/main/java/com/alien/touch/AlienViewReconciler.java)) accepts `1..9` syntactically). This table freezes the exact set for each layer in each profile; `legacy-v1` sets match live code byte-for-byte, and every Wave 3 sweep uses the matching per-layer set rather than the AMEV-admission set.
 
-| Layer | `legacy-v1` accepted kinds (unchanged from live) | `wave3-v1` accepted kinds | Rejection status |
-| --- | --- | --- | --- |
-| **A. AMBP `OP_BIND_EVENT` wire syntactic validity** (`codec.aln`, `am_ios_reconciler.c`, `AlienViewReconciler.java` L966) | `1..9` (live) | `{2,3,4,5,6, 11, 12}` | `AM_ERR_INVALID` |
-| **B. VNode bindings in `am_rt_mk_vnode`** ([`am_vm.c` L537](../ext/touch/core/am_vm.c), `am_profile_event_bindable`) | `{2,3,4,5,6}` (live: TAP, LONG_PRESS, TEXT_CHANGE, TOGGLE, SCROLL; NAV_POP=7 is already non-bindable in live `am_profile_event_bindable`) | `{2,3,4,5,6, 11, 12}` *(NAV_POP=7 remains non-bindable; see Layer D)* | `AM_ERR_INVALID` |
-| **C. Node-routed `process_event` dispatch** (events delivered via node lookup & binding resolution; [`am_runtime.c` L1152-L1247](../ext/touch/core/am_runtime.c), `app.aln`) | `{2,3,4,5,6}` *(live `am_runtime.c` L1177 and `app.aln` already dispatch `AM_EV_NAV_POP=7` globally without node lookup)* | `{2,3,4,5,6, 11, 12}` (identical to Layer B) | Unroutable: `AM_ERR_INVALID` |
-| **D. Global/non-bindable events** (dispatched by kind-specific global branch, never via node lookup) | `{1 VIEWPORT, 7 NAV_POP, 8 TIMER, 9 EFFECT_RESULT}` *(live legacy codec enforces `target==0 && handler==0` on `{1 VIEWPORT}` only)* | `{1 VIEWPORT, 7 NAV_POP, 8 TIMER, 9 EFFECT_RESULT, 13 INSETS, 14 DEEP_LINK}` *(Wave 3 codec enforces `target==0 && handler==0` on all six)* | Bind attempt / nonzero target+handler in Wave 3: `AM_ERR_INVALID` |
-| **E. AMEV wire admission** (full codec+runtime admissibility; [`am_codec.c` L60](../ext/touch/core/am_codec.c)) | `1..9` (live) | `{1..9, 11..14}` (hole 10 forbidden) | Other: `AM_ERR_INVALID` |
+- **A. AMBP `OP_BIND_EVENT` wire syntactic validity** (`codec.aln`, `am_ios_reconciler.c`, `AlienViewReconciler.java` L966):
+  - **`legacy-v1` accepted kinds (unchanged from live):** `1..9` (live)
+  - **`wave3-v1` accepted kinds:** `{2,3,4,5,6, 11, 12}`
+  - **Rejection status:** `AM_ERR_INVALID`
+- **B. VNode bindings in `am_rt_mk_vnode`** ([`am_vm.c` L537](../ext/touch/core/am_vm.c), `am_profile_event_bindable`):
+  - **`legacy-v1` accepted kinds (unchanged from live):** `{2,3,4,5,6}` (live: TAP, LONG_PRESS, TEXT_CHANGE, TOGGLE, SCROLL; NAV_POP=7 is already non-bindable in live `am_profile_event_bindable`)
+  - **`wave3-v1` accepted kinds:** `{2,3,4,5,6, 11, 12}` *(NAV_POP=7 remains non-bindable; see Layer D)*
+  - **Rejection status:** `AM_ERR_INVALID`
+- **C. Node-routed `process_event` dispatch** (events delivered via node lookup & binding resolution; [`am_runtime.c` L1152-L1247](../ext/touch/core/am_runtime.c), `app.aln`):
+  - **`legacy-v1` accepted kinds (unchanged from live):** `{2,3,4,5,6}` *(live `am_runtime.c` L1177 and `app.aln` already dispatch `AM_EV_NAV_POP=7` globally without node lookup)*
+  - **`wave3-v1` accepted kinds:** `{2,3,4,5,6, 11, 12}` (identical to Layer B)
+  - **Rejection status:** Unroutable: `AM_ERR_INVALID`
+- **D. Global/non-bindable events** (dispatched by kind-specific global branch, never via node lookup):
+  - **`legacy-v1` accepted kinds (unchanged from live):** `{1 VIEWPORT, 7 NAV_POP, 8 TIMER, 9 EFFECT_RESULT}` *(live legacy codec enforces `target==0 && handler==0` on `{1 VIEWPORT}` only)*
+  - **`wave3-v1` accepted kinds:** `{1 VIEWPORT, 7 NAV_POP, 8 TIMER, 9 EFFECT_RESULT, 13 INSETS, 14 DEEP_LINK}` *(Wave 3 codec enforces `target==0 && handler==0` on all six)*
+  - **Rejection status:** Bind attempt / nonzero target+handler in Wave 3: `AM_ERR_INVALID`
+- **E. AMEV wire admission** (full codec+runtime admissibility; [`am_codec.c` L60](../ext/touch/core/am_codec.c)):
+  - **`legacy-v1` accepted kinds (unchanged from live):** `1..9` (live)
+  - **`wave3-v1` accepted kinds:** `{1..9, 11..14}` (hole 10 forbidden)
+  - **Rejection status:** Other: `AM_ERR_INVALID`
 
 **NAV_POP=7 handling across profiles.** Live `am_profile_event_bindable` already excludes `NAV_POP=7` from Layer B VNode bindings in `legacy-v1`, while `process_event` and `app.aln` dispatch `NAV_POP=7` globally (Layer D); only legacy Layer A AMBP `OP_BIND_EVENT` wire syntax accepts `1..9`, and legacy `am_amev_decode` does not reject nonzero `target`/`handler` on `7` (enforcing `target==0 && handler==0` on `1 VIEWPORT` only). In `wave3-v1`, `OP_BIND_EVENT` tightens to `{2,3,4,5,6, 11, 12}` (rejecting `7`), `am_rt_mk_vnode` continues to reject `7`, and any Wave 3 AMEV record with `kind=7` and nonzero `target` or `handler` fails with `AM_ERR_INVALID`.
 
@@ -182,14 +240,42 @@ Document activation alternatives for long press/swipe-only actions (ordinary acc
 
 **Frozen table extension (exact entries, no renumbering of 1..9).** `fe-compile-profile` seeds these four entries into `builtin-ctors` (type-idx `32000`, arity `8`) **only when `profile = wave3-v1`** (`legacy-v1` keeps only `1..9`). All four remain match-pattern-only and share the eight `ev-*` accessors. Numeric ctor index equals the exact wire `kind`:
 
-| Ctor name | type-idx | ctor idx (= wire kind) | arity | Dispatched to `update`? | Bindable? |
-| --- | --- | --- | --- | --- | --- |
-| `EvLongPress` *(existing, unchanged)* | 32000 | 3 | 8 | yes | yes |
-| *(reserved hole)* | 32000 | **10** | none | **no pattern, no admission, no dispatch** | no |
-| `EvSwipe` *(new, Wave 3 pattern-only)* | 32000 | 11 | 8 | yes | yes |
-| `EvRefresh` *(new, Wave 3 pattern-only)* | 32000 | 12 | 8 | yes | yes (SCROLL_VIEW / LAZY_LIST only) |
-| `EvInsets` *(new, Wave 3 pattern-only)* | 32000 | 13 | 8 | **yes (global, dispatched once during turn staging; not during reload; see §A.5.3)** | no |
-| `EvDeepLink` *(new, Wave 3 pattern-only)* | 32000 | 14 | 8 | yes (global, singleton batch; see §A.5.4) | no |
+- **`EvLongPress` *(existing, unchanged)*:**
+  - **type-idx:** 32000
+  - **ctor idx (= wire kind):** 3
+  - **arity:** 8
+  - **Dispatched to `update`?:** yes
+  - **Bindable?:** yes
+- ***(reserved hole)*:**
+  - **type-idx:** 32000
+  - **ctor idx (= wire kind):** **10**
+  - **arity:** none
+  - **Dispatched to `update`?:** **no pattern, no admission, no dispatch**
+  - **Bindable?:** no
+- **`EvSwipe` *(new, Wave 3 pattern-only)*:**
+  - **type-idx:** 32000
+  - **ctor idx (= wire kind):** 11
+  - **arity:** 8
+  - **Dispatched to `update`?:** yes
+  - **Bindable?:** yes
+- **`EvRefresh` *(new, Wave 3 pattern-only)*:**
+  - **type-idx:** 32000
+  - **ctor idx (= wire kind):** 12
+  - **arity:** 8
+  - **Dispatched to `update`?:** yes
+  - **Bindable?:** yes (SCROLL_VIEW / LAZY_LIST only)
+- **`EvInsets` *(new, Wave 3 pattern-only)*:**
+  - **type-idx:** 32000
+  - **ctor idx (= wire kind):** 13
+  - **arity:** 8
+  - **Dispatched to `update`?:** **yes (global, dispatched once during turn staging; not during reload; see §A.5.3)**
+  - **Bindable?:** no
+- **`EvDeepLink` *(new, Wave 3 pattern-only)*:**
+  - **type-idx:** 32000
+  - **ctor idx (= wire kind):** 14
+  - **arity:** 8
+  - **Dispatched to `update`?:** yes (global, singleton batch; see §A.5.4)
+  - **Bindable?:** no
 
 **Ctor ID 10 is a frozen hole** across both profiles and every layer:
 - **Frontend (`fe.aln`):** No builtin ctor maps to `cid=10`; naming it in a `match` pattern or call expression fails in Pass 1/Pass 2.
@@ -198,12 +284,34 @@ Document activation alternatives for long press/swipe-only actions (ordinary acc
 
 **Accessor reuse.** The eight existing accessors (`ev-target-node-id..ev-text`) cover all four new ctors unchanged (they index raw fields 0..7 of `AM_EVENT_TYPE_ID`). Field conventions per §A.4:
 
-| Ctor | `arg0`/`ev-arg0` | `arg1`/`ev-arg1` | `arg2`/`ev-arg2` | `arg3`/`ev-arg3` | `arg4`/`ev-arg4` | `text`/`ev-text` |
-| --- | --- | --- | --- | --- | --- | --- |
-| `EvSwipe` | `dx_q4` (i64, signed) | `direction` (1..4) | `dy_q4` (i64, signed) | `origin_view_epoch` (u32) | `elapsed_ms` (1..500) | empty |
-| `EvRefresh` | `pull_q4` (i64, `>=1024`) | 0 | 0 | `origin_view_epoch` | 0 | empty |
-| `EvInsets` | 0 | `safe_left_q4` | `safe_right_q4` | `keyboard_bottom_q4` | 0 | empty |
-| `EvDeepLink` | 0 | 0 | 0 | `origin_code_epoch` | 0 | canonical route path (1..2048 UTF-8 bytes) |
+- **`EvSwipe`:**
+  - **`arg0`/`ev-arg0`:** `dx_q4` (i64, signed)
+  - **`arg1`/`ev-arg1`:** `direction` (1..4)
+  - **`arg2`/`ev-arg2`:** `dy_q4` (i64, signed)
+  - **`arg3`/`ev-arg3`:** `origin_view_epoch` (u32)
+  - **`arg4`/`ev-arg4`:** `elapsed_ms` (1..500)
+  - **`text`/`ev-text`:** empty
+- **`EvRefresh`:**
+  - **`arg0`/`ev-arg0`:** `pull_q4` (i64, `>=1024`)
+  - **`arg1`/`ev-arg1`:** 0
+  - **`arg2`/`ev-arg2`:** 0
+  - **`arg3`/`ev-arg3`:** `origin_view_epoch`
+  - **`arg4`/`ev-arg4`:** 0
+  - **`text`/`ev-text`:** empty
+- **`EvInsets`:**
+  - **`arg0`/`ev-arg0`:** 0
+  - **`arg1`/`ev-arg1`:** `safe_left_q4`
+  - **`arg2`/`ev-arg2`:** `safe_right_q4`
+  - **`arg3`/`ev-arg3`:** `keyboard_bottom_q4`
+  - **`arg4`/`ev-arg4`:** 0
+  - **`text`/`ev-text`:** empty
+- **`EvDeepLink`:**
+  - **`arg0`/`ev-arg0`:** 0
+  - **`arg1`/`ev-arg1`:** 0
+  - **`arg2`/`ev-arg2`:** 0
+  - **`arg3`/`ev-arg3`:** `origin_code_epoch`
+  - **`arg4`/`ev-arg4`:** 0
+  - **`text`/`ev-text`:** canonical route path (1..2048 UTF-8 bytes)
 
 `target`/`ev-target-node-id` and `handler`/`ev-handler-id` are zero for the two global ctors (`EvInsets`, `EvDeepLink`). `am_runtime.c` keeps the existing `am_val.h` 8-field layout and `am_rt_mk_struct` call site in `run_update` (L1032-L1065), adding `AM_EV_DEEP_LINK` to `f[7]` string materialization, adding the profile membership guard on `r->kind`, and adding the Wave 3 global/gesture branches in `process_event` (L1152-L1247).
 
@@ -237,20 +345,20 @@ Add `AM-EV-SWIPE`, `AM-EV-REFRESH`, `AM-EV-INSETS`, `AM-EV-DEEP-LINK`, and `AM-E
 
 There is **no `AmAotCtx` typedef** in the live ABI. The actual type is `AmExecCtx`, forward-declared in [`am_aot_rt.h` L201](../ext/touch/core/am_aot_rt.h) and defined in [`am_val.h` L68-L78](../ext/touch/core/am_val.h). Do not add another context, inline a private runtime allocator, or change the vtable ABI. For both little-endian LP64 targets, check `sizeof`, alignment and `offsetof` against those headers with cross-compiled C assertions:
 
-| Record | Size / align | Byte offsets |
-| --- | --- | --- |
-| `AmAotVTable` ([`am_aot_rt.h` L255-L269](../ext/touch/core/am_aot_rt.h)) | 72 / 8 | `abi_version:u32=1 @0`, `cap_mask:u32 @4`, `schema_hash:u64 @8`, `schema_desc:pointer @16`, `schema_desc_len:u32 @24`, `_pad:u32=0 @28`, `fn_init @32`, `fn_update @40`, `fn_view @48`, `fn_render_row @56`, `fn_migrate @64` |
-| `AmExecCtx` ([`am_val.h` L68-L78](../ext/touch/core/am_val.h)) | 112 / 8 | `app @0`, `arena @8`, `spaces[8] @16`, `nspaces:u32 @80`, `depth:u32 @84`, `fuel:i64 @88`, `work:i64 @96`, `cap_mask:u32 @104`, `trap:int @108` |
+- **`AmAotVTable` ([`am_aot_rt.h` L255-L269](../ext/touch/core/am_aot_rt.h)):**
+  - **Size / align:** 72 / 8
+  - **Byte offsets:** `abi_version:u32=1 @0`, `cap_mask:u32 @4`, `schema_hash:u64 @8`, `schema_desc:pointer @16`, `schema_desc_len:u32 @24`, `_pad:u32=0 @28`, `fn_init @32`, `fn_update @40`, `fn_view @48`, `fn_render_row @56`, `fn_migrate @64`
+- **`AmExecCtx` ([`am_val.h` L68-L78](../ext/touch/core/am_val.h)):**
+  - **Size / align:** 112 / 8
+  - **Byte offsets:** `app @0`, `arena @8`, `spaces[8] @16`, `nspaces:u32 @80`, `depth:u32 @84`, `fuel:i64 @88`, `work:i64 @96`, `cap_mask:u32 @104`, `trap:int @108`
 
 All entries return C `int` in `w0`; no write through `out` on failure. First argument `x0=ctx`; following arguments below have C types shown and occupy full 64-bit registers. Keep optional pointers null when the checked entry is absent (`AM_BC_ENTRY_ABSENT=0xFFFF` in MIR entry indices too). Schema hash is the first eight bytes of SHA-256 of the descriptor interpreted little-endian (not its printable hex); emit exactly the validated descriptor bytes. Maintain immutable, link-lifetime descriptor/table storage. Follow C11 naming (`<prefix>_vtable`, `<prefix>_get_vtable`, the latter returns pointer in `x0`) and call existing `am_app_register_aot`; the runtime validates version, required pointers, caps and schema, then runs checked init. Code trust is the signed/linked app build, not `am_app_register_aot` acting as a native code verifier.
 
-| Vtable slot | Remaining arguments |
-| --- | --- |
-| `fn_init` | `x1=AmVal *out_state` |
-| `fn_update` | `x1=AmVal state`, `x2=AmVal ev`, `x3=AmVal *out_pair` |
-| `fn_view` | `x1=AmVal state`, `x2=AmVal *out_vnode` |
-| `fn_render_row` | `x1=AmVal state`, `x2=int64_t list_id`, `x3=int64_t row_idx`, `x4=AmVal *out_vnode` |
-| `fn_migrate` | `x1=AmVal old_amst`, `x2=AmVal old_schema_hex`, `x3=AmVal *out_state` |
+- **`fn_init`:** `x1=AmVal *out_state`
+- **`fn_update`:** `x1=AmVal state`, `x2=AmVal ev`, `x3=AmVal *out_pair`
+- **`fn_view`:** `x1=AmVal state`, `x2=AmVal *out_vnode`
+- **`fn_render_row`:** `x1=AmVal state`, `x2=int64_t list_id`, `x3=int64_t row_idx`, `x4=AmVal *out_vnode`
+- **`fn_migrate`:** `x1=AmVal old_amst`, `x2=AmVal old_schema_hex`, `x3=AmVal *out_state`
 
 Box the raw render-row integers as the C11 wrapper does (the runtime supplies bounded `u32` list/row indices); this is not a public arbitrary-integer adapter. For all runtime calls use the exact `am_rt_*` prototypes in `am_aot_rt.h`, including `wN` for `uint32_t` inputs, `xN` for pointers/signed `int64_t`/`AmVal`, and low-bit `w0` for C `bool` returns. Reset the caller-frame `int err` slot at each helper call using `int *err`, inspect `err` then sticky `ctx->trap` before using its result. Do not replace length-delimited literal materialization with a tagged pointer to read-only bytes: use `am_rt_const_str` (per-code-slot interning into `slot->str_arena`, matching C11 `aot_c11.aln` and VM `AM_OP_LOAD_CONST` zero-frame-alloc parity, failing closed with `AM_ERR_OOM` if `str_idx >= cfg.bc_max_strs`) at the C11 evaluation point, even for an empty literal or embedded NUL, and reserve the module's literal pool with `am_rt_const_str_reserve(ctx, str_count, str_arena_bytes)` at the top of `fn_init` (`str_arena_bytes` is the `uint64_t` sum of `8 + align8(len)` over the pool's literals, the bytes `am_arena_alloc_obj` charges `slot->str_arena`, passed in `x2`), so registration rejects a pool over `cfg.bc_max_strs` with `AM_ERR_VERIFY` and then one whose bytes pass `cfg.code_str_arena_bytes` with `AM_ERR_OOM`, exactly as the VM loader rejects that string table (`test_r79_aot_str_pool.aln`). Strings, aggregate construction/access, deep equality and freeze use the runtime helper calls and their work/OOM/provenance behavior. No raw pointer dereference of an AmVal in generated code, nor keeping a heap pointer across turns or GC staging. Runtime tag numbers remain fixnum `0`, immediate `1` (`nil=1`, `false=9`, `true=17`), string/vector/struct/VNode/pair `2..6`, mask `7`; a tagged representation has 61 payload bits but only the signed 59-bit `I_MOB` range is legal for arithmetic. `0` as a tagged word is integer zero (truthy), not nil.
 
@@ -262,14 +370,24 @@ The existing C11 emitter in [`aot_c11.aln`](../lib/touch/aot_c11.aln) emits modu
 
 Symbols in every AOT object fall into exactly two tiers: **cross-TU link-visible (hidden / private external)** for the three symbols linked by the SDK bootstrap, and **module-local** for every interior definition.
 
-| Tier / Symbol | Required scope profile | Section (ELF / Mach-O) |
-| --- | --- | --- |
-| **Cross-TU:** `<prefix>_vtable` *(`const AmAotVTable`)* | ELF: `STB_GLOBAL + STV_HIDDEN`. Mach-O: `N_EXT \| N_PEXT` (`.private_extern`). | `.data.rel.ro` / `__DATA_CONST,__const` |
-| **Cross-TU:** `<prefix>_get_vtable` *(function)* | ELF: `STB_GLOBAL + STV_HIDDEN`. Mach-O: `N_EXT \| N_PEXT` (`.private_extern`). | `.text` / `__TEXT,__text` |
-| **Cross-TU:** `<prefix>_surface_profile` *(`const uint32_t`, surface-profile companion from §A.2)* | ELF: `STB_GLOBAL + STV_HIDDEN`. Mach-O: `N_EXT \| N_PEXT` (`.private_extern`). | `.rodata` / `__TEXT,__const` |
-| **Module-local:** `<prefix>_fn_<N>` *(MIR functions)* and entry wrappers (`_init`, `_update`, `_view`, `_render_row`, `_migrate`) | ELF: `STB_LOCAL`. Mach-O: non-external `N_SECT` (neither `N_EXT` nor `N_PEXT`). | `.text` / `__TEXT,__text` |
-| **Module-local:** `<prefix>_schema_desc` *(validated schema bytes)* and string/constant literals | ELF: `STB_LOCAL`. Mach-O: non-external `N_SECT`. | `.rodata` / `__TEXT,__const` |
-| **Module-local (ELF64 only):** non-interposable `STB_LOCAL` vtable alias (for in-object `adrp`/`add` per §B.5; Mach-O relocates `adrp`/`add` directly against non-interposable `N_EXT \| N_PEXT` `_<prefix>_vtable`, avoiding zero-size atom splits under `MH_SUBSECTIONS_VIA_SYMBOLS`) | ELF: `STB_LOCAL`. Mach-O: not emitted. | `.data.rel.ro` / n/a |
+- **Cross-TU:** `<prefix>_vtable` *(`const AmAotVTable`)*:
+  - **Required scope profile:** ELF: `STB_GLOBAL + STV_HIDDEN`. Mach-O: `N_EXT | N_PEXT` (`.private_extern`).
+  - **Section (ELF / Mach-O):** `.data.rel.ro` / `__DATA_CONST,__const`
+- **Cross-TU:** `<prefix>_get_vtable` *(function)*:
+  - **Required scope profile:** ELF: `STB_GLOBAL + STV_HIDDEN`. Mach-O: `N_EXT | N_PEXT` (`.private_extern`).
+  - **Section (ELF / Mach-O):** `.text` / `__TEXT,__text`
+- **Cross-TU:** `<prefix>_surface_profile` *(`const uint32_t`, surface-profile companion from §A.2)*:
+  - **Required scope profile:** ELF: `STB_GLOBAL + STV_HIDDEN`. Mach-O: `N_EXT | N_PEXT` (`.private_extern`).
+  - **Section (ELF / Mach-O):** `.rodata` / `__TEXT,__const`
+- **Module-local:** `<prefix>_fn_<N>` *(MIR functions)* and entry wrappers (`_init`, `_update`, `_view`, `_render_row`, `_migrate`):
+  - **Required scope profile:** ELF: `STB_LOCAL`. Mach-O: non-external `N_SECT` (neither `N_EXT` nor `N_PEXT`).
+  - **Section (ELF / Mach-O):** `.text` / `__TEXT,__text`
+- **Module-local:** `<prefix>_schema_desc` *(validated schema bytes)* and string/constant literals:
+  - **Required scope profile:** ELF: `STB_LOCAL`. Mach-O: non-external `N_SECT`.
+  - **Section (ELF / Mach-O):** `.rodata` / `__TEXT,__const`
+- **Module-local (ELF64 only):** non-interposable `STB_LOCAL` vtable alias (for in-object `adrp`/`add` per §B.5; Mach-O relocates `adrp`/`add` directly against non-interposable `N_EXT | N_PEXT` `_<prefix>_vtable`, avoiding zero-size atom splits under `MH_SUBSECTIONS_VIA_SYMBOLS`):
+  - **Required scope profile:** ELF: `STB_LOCAL`. Mach-O: not emitted.
+  - **Section (ELF / Mach-O):** `.data.rel.ro` / n/a
 
 **`<prefix>_surface_profile` is emitted unconditionally by both profiles in every AOT `.o`** (not Wave 3-only): `legacy-v1` emits `const uint32_t <prefix>_surface_profile = 0U` and `wave3-v1` emits `const uint32_t <prefix>_surface_profile = 1U`, both from `aot_arm64.aln` and `aot_c11.aln`. The SDK link preflight in §A.2 requires a nonzero companion symbol address in every admitted object, so both profiles must emit it; the compared value is the numeric surface profile, not presence. This also lets Audits #1 and #3 in §B.2.2 enumerate exactly three hidden/private-extern cross-TU symbols in every `.o` regardless of profile, with no profile-dependent symbol-count branch.
 
@@ -342,23 +460,19 @@ Two artifacts must be inspected: the AOT relocatable `.o` emitted by either back
 
 For arithmetic the authority is [`am_mem.h`](../ext/touch/core/am_mem.h), `am_val_get_i64`, and `vm_arith`/`vm_prim` in `am_vm.c` plus the corresponding C11 lowering. `I_MOB=[-2^58,2^58-1]=[-288230376151711744,288230376151711743]` ([`proto_ids.aln` AM-I-MOB-MIN/MAX](../lib/touch/proto_ids.aln)):
 
-| Operation | Exact native lowering rule (after operand evaluation and required type/range guard, else `AM_ERR_INVALID=-1`) |
-| --- | --- |
-| `+`, `-`, `abs` | Checked signed result; add/sub of two valid operands fits i64, then compare against **I_MOB**, not just CPU overflow. Reject `abs(MIN)` with `AM_ERR_OVERFLOW=-2`. |
-| `*` | `mul` low half + `smulh` high half; require high equal to sign-extension of low and low in **I_MOB**, else overflow. This accepts `MIN*1` and rejects `MIN*(-1)` and products whose low half alone looks valid. |
-| truncating `/`, `%` | Check `b=0` first (`AM_ERR_DIV_ZERO=-3`); `MIN/-1` traps overflow for `/` but returns `0` for `%`. Otherwise `sdiv` and remainder `a-q*b` (`msub`), signed result. |
-| `shl`, arithmetic/logical right shifts | Check signed count `0..58` before the hardware masks it (`AM_ERR_SHIFT=-4`). Left shift checks `a` against `[-2^(58-s),2^(58-s)-1]` before `lslv`, else overflow. Arithmetic uses `asrv`; logical uses mask `(1<<59)-1` then `lsrv`, with `s=0` returning original signed `a`. |
-| Bitwise, ordering, equality | Bitwise over sign-extended integers; valid operands are closed under these operations. Signed comparisons use condition codes. General equality uses `am_rt_val_eq`; scalar specialization only if helper-equivalent including failure/work semantics. |
-| `mob-clamp`, `mob-min`, `mob-max` | Evaluate operands in order; guard types, then `lo>hi` gives INVALID, **not** swap or saturating overflow. Clamp is `min(max(x,lo),hi)` with signed comparisons; min/max never wrap. |
+- **`+`, `-`, `abs`:** Checked signed result; add/sub of two valid operands fits i64, then compare against **I_MOB**, not just CPU overflow. Reject `abs(MIN)` with `AM_ERR_OVERFLOW=-2`.
+- **`*`:** `mul` low half + `smulh` high half; require high equal to sign-extension of low and low in **I_MOB**, else overflow. This accepts `MIN*1` and rejects `MIN*(-1)` and products whose low half alone looks valid.
+- **truncating `/`, `%`:** Check `b=0` first (`AM_ERR_DIV_ZERO=-3`); `MIN/-1` traps overflow for `/` but returns `0` for `%`. Otherwise `sdiv` and remainder `a-q*b` (`msub`), signed result.
+- **`shl`, arithmetic/logical right shifts:** Check signed count `0..58` before the hardware masks it (`AM_ERR_SHIFT=-4`). Left shift checks `a` against `[-2^(58-s),2^(58-s)-1]` before `lslv`, else overflow. Arithmetic uses `asrv`; logical uses mask `(1<<59)-1` then `lsrv`, with `s=0` returning original signed `a`.
+- **Bitwise, ordering, equality:** Bitwise over sign-extended integers; valid operands are closed under these operations. Signed comparisons use condition codes. General equality uses `am_rt_val_eq`; scalar specialization only if helper-equivalent including failure/work semantics.
+- **`mob-clamp`, `mob-min`, `mob-max`:** Evaluate operands in order; guard types, then `lo>hi` gives INVALID, **not** swap or saturating overflow. Clamp is `min(max(x,lo),hi)` with signed comparisons; min/max never wrap.
 
 ### B.5 Assembly, object writers, and release link
 
 A first milestone emits freestanding `.s` with optional integrated assembler cross-check using `clang --target=arm64-apple-ios17.0 -c` and `clang --target=aarch64-linux-android29 -c`. Milestone two writes `.o` directly in Alien from the same instruction/relocation plan. No C compiler or external assembler/linker in the direct app-object timing path. Final app link/signing still uses the SDK toolchain; no direct `.ipa`, `.apk`, dylib, or shared-library writer. Emit baseline ARMv8-A integer code only. Resolve same-section B/BL internally; use `B.cond` for conditional branches. Displacement is `target - instruction_address`, not relative to the next instruction; require four-byte alignment. B/BL encodes signed 26-bit word offsets (`[-134217728,134217724]` bytes); B.cond encodes signed 19-bit word offsets (`[-1048576,1048572]` bytes). Relax an out-of-range B.cond to inverse condition over B; recompute offsets until no branch grows and check final displacements and final `.text` size (`<64 MiB`, including padding). A failed relaxed B is a compile error. Materialize constants with MOVZ/MOVN/MOVK; never truncate immediates or assume positions computed before relaxation. For external BL, write a zero immediate and give the platform linker the call relocation; its stubs/veneers may use `x16/x17`.
 
-| Target | Object and relocations |
-| --- | --- |
-| `arm64-apple-ios17.0` | Little-endian `MH_OBJECT` (`cputype=CPU_TYPE_ARM64=0x0100000C`, `cpusubtype=CPU_SUBTYPE_ARM64_ALL=0x00000000` with capability bits `0`), `filetype=MH_OBJECT=1`, `flags=MH_SUBSECTIONS_VIA_SYMBOLS=0x2000` (no other flag bits set). **Canonical load-command order (exactly four, in this order):** (1) `LC_SEGMENT_64` containing **exactly three sections** (`nsects=3`) in canonical order below; (2) `LC_BUILD_VERSION` with **exact fixed fields** `platform=PLATFORM_IOS=2`, `minos=0x00110000` (iOS 17.0.0), `sdk=0` (no SDK certification claim; see §C.4), `ntools=0` (zero `LC_BUILD_TOOL_VERSION` records); (3) `LC_SYMTAB`; (4) `LC_DYSYMTAB`. No other load commands (`LC_SOURCE_VERSION`, `LC_UUID`, `LC_FUNCTION_STARTS`, `LC_DATA_IN_CODE`, `LC_LINKER_OPTION`, `LC_VERSION_MIN_IPHONEOS`, debug or dyld-info commands) are ever emitted. **Canonical section order within the single `LC_SEGMENT_64` (3 sections; note Mach-O `section_64.align` is a log2 exponent, i.e., `2^align` bytes):** (1) `__TEXT,__text` (`align=2` -> 4-byte aligned, `flags=S_REGULAR\|S_ATTR_PURE_INSTRUCTIONS\|S_ATTR_SOME_INSTRUCTIONS=0x80000400`); (2) `__TEXT,__const` (schema/companion/literal bytes; `align=2` -> 4-byte aligned for the `uint32_t` companion, `flags=S_REGULAR=0x0`); (3) `__DATA_CONST,__const` (vtable table; `align=3` -> 8-byte aligned, `flags=S_REGULAR=0x0`); `__LD,__compact_unwind` is **not** emitted. C symbols have `_` prefix. `ARM64_RELOC_BRANCH26` for external BL, paired `ARM64_RELOC_PAGE21` / `ARM64_RELOC_PAGEOFF12` (`adrp`/`add`) for in-object addresses (relocating directly against `N_EXT \| N_PEXT` `_<prefix>_vtable`, which is already non-interposable on Mach-O, avoiding any zero-size local alias atom split under `MH_SUBSECTIONS_VIA_SYMBOLS`), 64-bit `ARM64_RELOC_UNSIGNED` fixups for table pointers to defined symbols. Emit relocations in deterministic descending address order within each section; no ordered same-address relocation pairs are used. SDK linker/cross-check must validate the actual object. |
-| `aarch64-linux-android29` | Little-endian ELF64 with **exact fixed `e_ident`/`e_hdr` fields:** `EI_MAG=\x7FELF`, `EI_CLASS=ELFCLASS64=2`, `EI_DATA=ELFDATA2LSB=1`, `EI_VERSION=EV_CURRENT=1`, `EI_OSABI=ELFOSABI_SYSV=0`, `EI_ABIVERSION=0`, `e_type=ET_REL=1`, `e_machine=EM_AARCH64=183`, `e_version=1`, `e_entry=0`, `e_phoff=0`, `e_phnum=0`, `e_phentsize=0`, `e_ehsize=64`, `e_shentsize=64`, `e_flags=0`. API 29 is a target/link-time property, not an ELF header version. **Canonical section header table (`e_shnum=10` total: index `0` null + `9` named sections `1..9`, in this exact order):** (0) null `SHN_UNDEF`; (1) `.text` (`SHT_PROGBITS`, `SHF_ALLOC\|SHF_EXECINSTR=0x6`, `sh_addralign=4`); (2) `.rodata` (`SHT_PROGBITS`, `SHF_ALLOC=0x2`, schema/companion/literal bytes, `sh_addralign=4` for the `u32` companion); (3) `.data.rel.ro` (`SHT_PROGBITS`, `SHF_ALLOC\|SHF_WRITE=0x3`, `sh_addralign=8` for the vtable table); (4) `.note.GNU-stack` (`SHT_PROGBITS`, `flags=0`, `sh_size=0`, non-executable); (5) `.rela.text` (`SHT_RELA`, `sh_link=.symtab`, `sh_info=.text`); (6) `.rela.data.rel.ro` (`SHT_RELA`, `sh_link=.symtab`, `sh_info=.data.rel.ro`); (7) `.symtab` (`SHT_SYMTAB`, `sh_link=.strtab`, `sh_info=index of first non-local symbol`); (8) `.strtab` (`SHT_STRTAB`); (9) `.shstrtab` (`SHT_STRTAB`, `e_shstrndx=9`). Empty relocation sections are emitted (always present). ET_REL RELA records with `R_AARCH64_CALL26` for helper BL, `R_AARCH64_ADR_PREL_PG_HI21` + `R_AARCH64_ADD_ABS_LO12_NC` for local addresses and `R_AARCH64_ABS64` in the table, not in `.text`. Private symbols local; for address formation of the hidden cross-TU table, reference an `STB_LOCAL` alias to prevent preemptible-symbol assumptions. Final link with RELRO, no `DT_TEXTREL` and no executable stack. |
+- **`arm64-apple-ios17.0`:** Little-endian `MH_OBJECT` (`cputype=CPU_TYPE_ARM64=0x0100000C`, `cpusubtype=CPU_SUBTYPE_ARM64_ALL=0x00000000` with capability bits `0`), `filetype=MH_OBJECT=1`, `flags=MH_SUBSECTIONS_VIA_SYMBOLS=0x2000` (no other flag bits set). **Canonical load-command order (exactly four, in this order):** (1) `LC_SEGMENT_64` containing **exactly three sections** (`nsects=3`) in canonical order below; (2) `LC_BUILD_VERSION` with **exact fixed fields** `platform=PLATFORM_IOS=2`, `minos=0x00110000` (iOS 17.0.0), `sdk=0` (no SDK certification claim; see §C.4), `ntools=0` (zero `LC_BUILD_TOOL_VERSION` records); (3) `LC_SYMTAB`; (4) `LC_DYSYMTAB`. No other load commands (`LC_SOURCE_VERSION`, `LC_UUID`, `LC_FUNCTION_STARTS`, `LC_DATA_IN_CODE`, `LC_LINKER_OPTION`, `LC_VERSION_MIN_IPHONEOS`, debug or dyld-info commands) are ever emitted. **Canonical section order within the single `LC_SEGMENT_64` (3 sections; note Mach-O `section_64.align` is a log2 exponent, i.e., `2^align` bytes):** (1) `__TEXT,__text` (`align=2` -> 4-byte aligned, `flags=S_REGULAR|S_ATTR_PURE_INSTRUCTIONS|S_ATTR_SOME_INSTRUCTIONS=0x80000400`); (2) `__TEXT,__const` (schema/companion/literal bytes; `align=2` -> 4-byte aligned for the `uint32_t` companion, `flags=S_REGULAR=0x0`); (3) `__DATA_CONST,__const` (vtable table; `align=3` -> 8-byte aligned, `flags=S_REGULAR=0x0`); `__LD,__compact_unwind` is **not** emitted. C symbols have `_` prefix. `ARM64_RELOC_BRANCH26` for external BL, paired `ARM64_RELOC_PAGE21` / `ARM64_RELOC_PAGEOFF12` (`adrp`/`add`) for in-object addresses (relocating directly against `N_EXT | N_PEXT` `_<prefix>_vtable`, which is already non-interposable on Mach-O, avoiding any zero-size local alias atom split under `MH_SUBSECTIONS_VIA_SYMBOLS`), 64-bit `ARM64_RELOC_UNSIGNED` fixups for table pointers to defined symbols. Emit relocations in deterministic descending address order within each section; no ordered same-address relocation pairs are used. SDK linker/cross-check must validate the actual object.
+- **`aarch64-linux-android29`:** Little-endian ELF64 with **exact fixed `e_ident`/`e_hdr` fields:** `EI_MAG=\x7FELF`, `EI_CLASS=ELFCLASS64=2`, `EI_DATA=ELFDATA2LSB=1`, `EI_VERSION=EV_CURRENT=1`, `EI_OSABI=ELFOSABI_SYSV=0`, `EI_ABIVERSION=0`, `e_type=ET_REL=1`, `e_machine=EM_AARCH64=183`, `e_version=1`, `e_entry=0`, `e_phoff=0`, `e_phnum=0`, `e_phentsize=0`, `e_ehsize=64`, `e_shentsize=64`, `e_flags=0`. API 29 is a target/link-time property, not an ELF header version. **Canonical section header table (`e_shnum=10` total: index `0` null + `9` named sections `1..9`, in this exact order):** (0) null `SHN_UNDEF`; (1) `.text` (`SHT_PROGBITS`, `SHF_ALLOC|SHF_EXECINSTR=0x6`, `sh_addralign=4`); (2) `.rodata` (`SHT_PROGBITS`, `SHF_ALLOC=0x2`, schema/companion/literal bytes, `sh_addralign=4` for the `u32` companion); (3) `.data.rel.ro` (`SHT_PROGBITS`, `SHF_ALLOC|SHF_WRITE=0x3`, `sh_addralign=8` for the vtable table); (4) `.note.GNU-stack` (`SHT_PROGBITS`, `flags=0`, `sh_size=0`, non-executable); (5) `.rela.text` (`SHT_RELA`, `sh_link=.symtab`, `sh_info=.text`); (6) `.rela.data.rel.ro` (`SHT_RELA`, `sh_link=.symtab`, `sh_info=.data.rel.ro`); (7) `.symtab` (`SHT_SYMTAB`, `sh_link=.strtab`, `sh_info=index of first non-local symbol`); (8) `.strtab` (`SHT_STRTAB`); (9) `.shstrtab` (`SHT_STRTAB`, `e_shstrndx=9`). Empty relocation sections are emitted (always present). ET_REL RELA records with `R_AARCH64_CALL26` for helper BL, `R_AARCH64_ADR_PREL_PG_HI21` + `R_AARCH64_ADD_ABS_LO12_NC` for local addresses and `R_AARCH64_ABS64` in the table, not in `.text`. Private symbols local; for address formation of the hidden cross-TU table, reference an `STB_LOCAL` alias to prevent preemptible-symbol assumptions. Final link with RELRO, no `DT_TEXTREL` and no executable stack.
 
 **Golden header-byte / expected-field assertions (direct `aot_arm64.aln` writer only; both targets).** The direct writer's canonical test harness independently re-parses every `.o` emitted by `aot_arm64.aln` and asserts the exact header and load-command/section-header byte values, not just that two consecutive writes produce identical bytes:
 

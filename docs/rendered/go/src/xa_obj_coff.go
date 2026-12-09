@@ -715,7 +715,8 @@ func xaObjCoffRelocTblSz(nrels any) any {
 }
 
 // Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field).
-func xaObjCoffEmit(bundle any) any {
+func xaObjCoffEmit(bundle0 any) any {
+	bundle := xaObjPruneBssBundle(bundle0)
 	textPayload := xaObjBText(bundle)
 	textSz := xaObjCoffPayloadLen(textPayload)
 	dataPayload := xaObjBData(bundle)

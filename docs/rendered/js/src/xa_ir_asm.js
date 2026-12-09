@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 219 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -181,6 +181,14 @@ function xaOpIdBad(op) {
   throw new Error(("Unknown IR opcode: " + op));
 }
 
+/**
+ * Fail closed on an x86-64 MIR opcode that no sizer, encoder or GAS printer arm names (an unassigned id from 227 up, a
+ * negative id): their catch-all arms used to size it as 3 bytes, encode it as the 0xF7 unary `idiv` and print `imul`.
+ */
+function xaX64MirUnknownErr(op) {
+  throw new Error(("Unknown x86-64 MIR opcode: " + al_str(op)));
+}
+
 /** Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs. */
 /** @param {string} op @returns {bigint} */
 function xaOpIdA(op) {
@@ -238,6 +246,8 @@ function xaOpIdC(op) {
     return 116n;
   } else if (al_equal(op, "cvtsd2ss-xx")) {
     return 117n;
+  } else if (al_equal(op, "cmpps-xxi")) {
+    return 223n;
   } else {
     return xaOpIdBad(op);
   }
@@ -410,6 +420,18 @@ function xaOpIdP(op) {
     return 157n;
   } else if (al_equal(op, "pxor-xx")) {
     return 168n;
+  } else if (al_equal(op, "pmaddwd-xx")) {
+    return 217n;
+  } else if (al_equal(op, "punpcklbw-xx")) {
+    return 218n;
+  } else if (al_equal(op, "punpckhbw-xx")) {
+    return 219n;
+  } else if (al_equal(op, "psraw-xi")) {
+    return 220n;
+  } else if (al_equal(op, "packssdw-xx")) {
+    return 222n;
+  } else if (al_equal(op, "pandn-xx")) {
+    return 224n;
   } else {
     return xaOpIdBad(op);
   }
@@ -456,6 +478,16 @@ function xaOpIdS(op) {
     return 159n;
   } else if (al_equal(op, "sha256msg2-xx")) {
     return 160n;
+  } else if (al_equal(op, "sha1rnds4-xxi")) {
+    return 239n;
+  } else if (al_equal(op, "sha1nexte-xx")) {
+    return 240n;
+  } else if (al_equal(op, "sha1msg1-xx")) {
+    return 241n;
+  } else if (al_equal(op, "sha1msg2-xx")) {
+    return 242n;
+  } else if (al_equal(op, "shufps-xxi")) {
+    return 221n;
   } else {
     return xaOpIdBad(op);
   }
@@ -484,6 +516,20 @@ function xaOpIdV(op) {
     return 112n;
   } else if (al_equal(op, "vpxor-yyy")) {
     return 113n;
+  } else if (al_equal(op, "vsubpd-yyy")) {
+    return 212n;
+  } else if (al_equal(op, "vdivpd-yyy")) {
+    return 213n;
+  } else if (al_equal(op, "vsqrtpd-yy")) {
+    return 214n;
+  } else if (al_equal(op, "vfnmadd231sd-xxx")) {
+    return 215n;
+  } else if (al_equal(op, "vfnmadd231ss-xxx")) {
+    return 216n;
+  } else if (al_equal(op, "vcvtph2ps-xx")) {
+    return 225n;
+  } else if (al_equal(op, "vcvtps2ph-xxi")) {
+    return 226n;
   } else {
     return xaOpIdV2(op);
   }
@@ -582,6 +628,8 @@ function xaOpId(op) {
       {
         if (al_equal(op, "div-r")) {
           return 65n;
+        } else if (al_equal(op, "div-r32")) {
+          return 238n;
         } else if (al_equal(op, "divsd-xx")) {
           return 89n;
         } else if (al_equal(op, "divpd-xx")) {
@@ -598,6 +646,14 @@ function xaOpId(op) {
           return xaOpIdBad(op);
         }
       }
+      case 104n:
+      {
+        if (al_equal(op, "hlt")) {
+          return 237n;
+        } else {
+          return xaOpIdBad(op);
+        }
+      }
       case 105n:
       {
         if (al_equal(op, "imul-rr")) {
@@ -608,6 +664,12 @@ function xaOpId(op) {
           return 66n;
         } else if (al_equal(op, "imul-rri")) {
           return 77n;
+        } else if (al_equal(op, "in-al-dx")) {
+          return 227n;
+        } else if (al_equal(op, "in-ax-dx")) {
+          return 228n;
+        } else if (al_equal(op, "in-eax-dx")) {
+          return 229n;
         } else {
           return xaOpIdBad(op);
         }
@@ -668,6 +730,12 @@ function xaOpId(op) {
           return 25n;
         } else if (al_equal(op, "or-ri")) {
           return 32n;
+        } else if (al_equal(op, "out-dx-al")) {
+          return 230n;
+        } else if (al_equal(op, "out-dx-ax")) {
+          return 231n;
+        } else if (al_equal(op, "out-dx-eax")) {
+          return 232n;
         } else {
           return xaOpIdBad(op);
         }
@@ -702,6 +770,12 @@ function xaOpId(op) {
           return 183n;
         } else if (al_equal(op, "rdgsbase")) {
           return 177n;
+        } else if (al_equal(op, "rdmsr")) {
+          return 233n;
+        } else if (al_equal(op, "rdrand-r")) {
+          return 235n;
+        } else if (al_equal(op, "rdseed-r")) {
+          return 236n;
         } else {
           return xaOpIdBad(op);
         }
@@ -740,6 +814,8 @@ function xaOpId(op) {
       {
         if (al_equal(op, "wrgsbase")) {
           return 178n;
+        } else if (al_equal(op, "wrmsr")) {
+          return 234n;
         } else {
           return xaOpIdBad(op);
         }
@@ -2713,6 +2789,23 @@ function xaPeepOpModifiesRegP(ins, reg) {
     case 206n:
     case 208n:
     case 209n:
+    case 210n:
+    case 211n:
+    case 212n:
+    case 213n:
+    case 214n:
+    case 215n:
+    case 216n:
+    case 217n:
+    case 218n:
+    case 219n:
+    case 220n:
+    case 221n:
+    case 222n:
+    case 223n:
+    case 224n:
+    case 225n:
+    case 226n:
     {
       return null;
     }
@@ -2864,6 +2957,8 @@ function xaPeepEflagsDeadP(xs, depth) {
         case 188n:
         case 196n:
         case 197n:
+        case 210n:
+        case 211n:
         case 56n:
         case 70n:
         case 71n:
@@ -3866,6 +3961,7 @@ function xaGcdMemop(ins) {
     case 187n:
     case 196n:
     case 197n:
+    case 210n:
     case 120n:
     case 148n:
     {
@@ -3876,6 +3972,7 @@ function xaGcdMemop(ins) {
     case 45n:
     case 188n:
     case 190n:
+    case 211n:
     {
       return [nth(1n, ins), null, null, 5n];
     }
@@ -3916,6 +4013,15 @@ function xaGcdRegpos(op) {
     case 142n:
     case 150n:
     case 186n:
+    case 227n:
+    case 228n:
+    case 229n:
+    case 230n:
+    case 231n:
+    case 232n:
+    case 233n:
+    case 234n:
+    case 237n:
     {
       return null;
     }
@@ -3965,6 +4071,7 @@ function xaGcdRegpos(op) {
     case 64n:
     case 65n:
     case 66n:
+    case 238n:
     case 67n:
     case 70n:
     case 80n:
@@ -3978,6 +4085,8 @@ function xaGcdRegpos(op) {
     case 141n:
     case 177n:
     case 178n:
+    case 235n:
+    case 236n:
     {
       return [1n];
     }
@@ -4018,8 +4127,13 @@ function xaGcdRegpos(op) {
     }
     case 196n:
     case 197n:
+    case 210n:
     {
       return [3n];
+    }
+    case 211n:
+    {
+      return [2n];
     }
     case 41n:
     case 43n:
@@ -4125,6 +4239,25 @@ function xaGcdRegpos(op) {
     case 206n:
     case 208n:
     case 209n:
+    case 212n:
+    case 213n:
+    case 214n:
+    case 215n:
+    case 216n:
+    case 217n:
+    case 218n:
+    case 219n:
+    case 220n:
+    case 221n:
+    case 222n:
+    case 223n:
+    case 224n:
+    case 225n:
+    case 226n:
+    case 239n:
+    case 240n:
+    case 241n:
+    case 242n:
     {
       return null;
     }
@@ -4476,6 +4609,7 @@ function xaGcdFwd(xs, i, gen, kill, evs, st) {
       case 64n:
       case 65n:
       case 66n:
+      case 238n:
       case 57n:
       case 58n:
       case 67n:
@@ -5391,9 +5525,22 @@ function xaGasInstLow(op, ins) {
     {
       return xaCat5("  popcnt ", xaRegName(nth(1n, ins)), ", ", xaRegName(nth(2n, ins)), "\n");
     }
-    default:
+    case 22n:
+    case 23n:
+    case 24n:
+    case 25n:
+    case 26n:
+    case 27n:
+    case 28n:
+    case 29n:
+    case 30n:
+    case 37n:
     {
       return xaGasAluLine(("  " + xaGasAluOp(op)), xaRegName(nth(1n, ins)), xaRegName(nth(2n, ins)));
+    }
+    default:
+    {
+      return xaX64MirUnknownErr(op);
     }
   }
 }
@@ -5564,7 +5711,7 @@ function xaGasInstMid(op, ins) {
     }
     case 110n:
     {
-      return xaGasYyy("  vfmadd231pd ", nth(1n, ins), nth(2n, ins), nth(3n, ins));
+      return xaGasPackedFma("  vfmadd231pd ", ins);
     }
     case 111n:
     {
@@ -5604,7 +5751,7 @@ function xaGasInstMid(op, ins) {
     }
     default:
     {
-      return xaGasAluLine(("  " + xaGasAluOp(op)), xaRegName(nth(1n, ins)), xaRegName(nth(2n, ins)));
+      return xaX64MirUnknownErr(op);
     }
   }
 }
@@ -5644,6 +5791,70 @@ function xaGasInstHigh(op, ins) {
     case 197n:
     {
       return xaGasXidx("  movss ", "dword ptr ", ins);
+    }
+    case 210n:
+    case 211n:
+    {
+      return xaGasVsib(ins);
+    }
+    case 215n:
+    case 216n:
+    case 217n:
+    case 218n:
+    case 219n:
+    case 220n:
+    case 221n:
+    case 222n:
+    case 223n:
+    case 224n:
+    case 225n:
+    case 226n:
+    {
+      return xaGasFpx(op, ins);
+    }
+    case 227n:
+    {
+      return "  in al, dx\n";
+    }
+    case 228n:
+    {
+      return "  in ax, dx\n";
+    }
+    case 229n:
+    {
+      return "  in eax, dx\n";
+    }
+    case 230n:
+    {
+      return "  out dx, al\n";
+    }
+    case 231n:
+    {
+      return "  out dx, ax\n";
+    }
+    case 232n:
+    {
+      return "  out dx, eax\n";
+    }
+    case 233n:
+    {
+      return "  rdmsr\n";
+    }
+    case 234n:
+    {
+      return "  wrmsr\n";
+    }
+    case 235n:
+    {
+      return xaCat3("  rdrand ", xaRegName(nth(1n, ins)), "\n");
+    }
+    case 236n:
+    {
+      return xaCat3("  rdseed ", xaRegName(nth(1n, ins)), "\n");
+    }
+    case 237n:
+    {
+      return "  hlt\n";
     }
     case 191n:
     {
@@ -5699,7 +5910,7 @@ function xaGasInstHigh(op, ins) {
     }
     case 125n:
     {
-      return xaGasYyy("  vfmadd231ps ", nth(1n, ins), nth(2n, ins), nth(3n, ins));
+      return xaGasPackedFma("  vfmadd231ps ", ins);
     }
     case 126n:
     {
@@ -5808,6 +6019,22 @@ function xaGasInstHigh(op, ins) {
     case 160n:
     {
       return xaGasXx("  sha256msg2 ", nth(1n, ins), nth(2n, ins));
+    }
+    case 239n:
+    {
+      return xaCat5("  sha1rnds4 ", xaXmmName(nth(1n, ins)), ", ", xaXmmName(nth(2n, ins)), xaCat3(", ", al_str(nth(3n, ins)), "\n"));
+    }
+    case 240n:
+    {
+      return xaGasXx("  sha1nexte ", nth(1n, ins), nth(2n, ins));
+    }
+    case 241n:
+    {
+      return xaGasXx("  sha1msg1 ", nth(1n, ins), nth(2n, ins));
+    }
+    case 242n:
+    {
+      return xaGasXx("  sha1msg2 ", nth(1n, ins), nth(2n, ins));
     }
     case 161n:
     {
@@ -5957,6 +6184,22 @@ function xaGasInstHigh(op, ins) {
     {
       return xaGasXx("  sqrtpd ", nth(1n, ins), nth(2n, ins));
     }
+    case 212n:
+    {
+      return xaGasYyy("  vsubpd ", nth(1n, ins), nth(2n, ins), nth(3n, ins));
+    }
+    case 213n:
+    {
+      return xaGasYyy("  vdivpd ", nth(1n, ins), nth(2n, ins), nth(3n, ins));
+    }
+    case 214n:
+    {
+      return xaCat5("  vsqrtpd ", xaYmmName(nth(1n, ins)), ", ", xaYmmName(nth(2n, ins)), "\n");
+    }
+    case 238n:
+    {
+      return xaCat3("  div ", xaReg32Name(nth(1n, ins)), "\n");
+    }
     case 186n:
     {
       switch (nth(1n, ins)) {
@@ -5978,9 +6221,13 @@ function xaGasInstHigh(op, ins) {
         }
       }
     }
+    case 182n:
+    {
+      throw new Error("xa-gas-inst: op 182 is the Win64 page-probe pseudo-op, valid only in a Win64 object");
+    }
     default:
     {
-      return xaGasAluLine(("  " + xaGasAluOp(op)), xaRegName(nth(1n, ins)), xaRegName(nth(2n, ins)));
+      return xaX64MirUnknownErr(op);
     }
   }
 }
@@ -6046,6 +6293,43 @@ function xaGasXidx(pfx, ptr, ins) {
   return xaCat5(pfx, xaXmmName(nth(1n, ins)), (", " + ptr), m, "\n");
 }
 
+/**
+ * Render a SIB vector move, load `(210 x base idx disp sc kind)` or store `(211 base idx x disp sc kind)`, as
+ * movupd / movdqu (xmmword, kinds 0 / 1) or vmovupd / vmovdqu (ymmword, kinds 2 / 3).
+ */
+function xaGasVsib(ins) {
+  const stP = al_bool((head(ins) === 211n));
+  const k = nth(6n, ins);
+  const r = (al_truthy(stP) ? nth(3n, ins) : nth(1n, ins));
+  const rn = ((k >= 2n) ? xaYmmName(r) : xaXmmName(r));
+  const m = (((k >= 2n) ? "ymmword ptr " : "xmmword ptr ") + xaGasIdxmemDisp((al_truthy(stP) ? nth(1n, ins) : nth(2n, ins)), (al_truthy(stP) ? nth(2n, ins) : nth(3n, ins)), al_wrap((1n << (nth(5n, ins) & 63n))), nth(4n, ins)));
+  const mn = (() => {
+    switch (k) {
+      case 0n:
+      {
+        return "  movupd ";
+      }
+      case 1n:
+      {
+        return "  movdqu ";
+      }
+      case 2n:
+      {
+        return "  vmovupd ";
+      }
+      default:
+      {
+        return "  vmovdqu ";
+      }
+    }
+  })();
+  if (al_truthy(stP)) {
+    return xaCat5(mn, m, ", ", rn, "\n");
+  } else {
+    return xaCat5(mn, rn, ", ", m, "\n");
+  }
+}
+
 /** Render an indexed SIB register-to-memory store with optional displacement in GAS. */
 function xaGasXrDisp(pfx, base, idx, sc, disp, rname) {
   const m = xaGasIdxmemDisp(base, idx, sc, disp);
@@ -6093,6 +6377,68 @@ function xaGasYyy(pfx, ydst, ysrc1, ysrc2) {
 /** Render a scalar three-operand VEX instruction with XMM operands in Intel syntax. */
 function xaGasXxx(pfx, dst, src1, src2) {
   return xaCat5(pfx, xaXmmName(dst), ", ", xaXmmName(src1), xaCat3(", ", xaXmmName(src2), "\n"));
+}
+
+/** Packed FMA defaults to YMM for legacy runtime kernels; an explicit zero selects XMM. */
+// local
+function xaGasPackedFma(pfx, ins) {
+  const d = nth(1n, ins);
+  const a = nth(2n, ins);
+  const b = nth(3n, ins);
+  if (al_equal(nth(4n, ins), 0n)) {
+    return xaGasXxx(pfx, d, a, b);
+  } else {
+    return xaGasYyy(pfx, d, a, b);
+  }
+}
+
+/** Render the SIMD forms used by signed dot, scalar negated FMA and F16C conversion. */
+function xaGasFpx(op, ins) {
+  const d = nth(1n, ins);
+  const s = nth(2n, ins);
+  const u = nth(3n, ins);
+  const pfx = nth(
+    al_wrap((op - 215n)),
+    [
+      "  vfnmadd231sd ",
+      "  vfnmadd231ss ",
+      "  pmaddwd ",
+      "  punpcklbw ",
+      "  punpckhbw ",
+      "  psraw ",
+      "  shufps ",
+      "  packssdw ",
+      "  cmpps ",
+      "  pandn ",
+      "  vcvtph2ps ",
+      "  vcvtps2ph "
+    ]
+  );
+  switch (op) {
+    case 215n:
+    case 216n:
+    {
+      return xaGasXxx(pfx, d, s, u);
+    }
+    case 220n:
+    {
+      return xaCat5(pfx, xaXmmName(d), ", ", al_str(s), "\n");
+    }
+    case 221n:
+    case 223n:
+    case 226n:
+    {
+      if (((op === 226n) && (!(al_equal(u, 0n))))) {
+        throw new Error("vcvtps2ph requires the RNE immediate 0");
+      } else {
+        return (pfx + xaXmmName(d) + ", " + xaXmmName(s) + ", " + al_str(u) + "\n");
+      }
+    }
+    default:
+    {
+      return xaGasXx(pfx, d, s);
+    }
+  }
 }
 
 /** Format a generic two-operand Intel-syntax GAS ALU instruction line. */

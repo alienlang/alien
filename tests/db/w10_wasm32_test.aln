@@ -237,6 +237,20 @@
     "  chk('bounds_pk', e.alndb_wasm_pk_batch(10n, -1n), -1n);\n"
     "  chk('bounds_sum', e.alndb_wasm_sum_ge(10n, 0n, 0n), -1n);\n"
     "  chk('bounds_react', e.alndb_wasm_reactive_bench(0n, 10n, 0n), -1n);\n"
+    "  if (!full) {\n"
+    "    let wantSum50k = 0n;\n"
+    "    for (let id = 0; id < 50000; id++) { const b = genBal(id); if (b >= 50000) wantSum50k += BigInt(b); }\n"
+    "    for (let rep = 0; rep < 20; rep++) {\n"
+    "      chk('repeat_single_' + rep, e.alndb_wasm_build_10k_single(10000n), 10000n);\n"
+    "      if (e.alien_last_error() !== 0) { console.error('FAIL repeat_single err', rep, e.alien_last_error()); process.exit(1); }\n"
+    "    }\n"
+    "    for (let rep = 0; rep < 20; rep++) {\n"
+    "      chk('repeat_sum50k_' + rep, e.alndb_wasm_sum_ge(50000n, 50000n, 1n), wantSum50k);\n"
+    "      if (e.alien_last_error() !== 0) { console.error('FAIL repeat_sum50k err', rep, e.alien_last_error()); process.exit(1); }\n"
+    "    }\n"
+    "    const pages = e.memory.buffer.byteLength / 65536;\n"
+    "    if (pages > 1024) { console.error('FAIL bounded_pages', pages); process.exit(1); }\n"
+    "  }\n"
     "  let recall = 'not applicable';\n"
     "  if (full) {\n"
     "  const hq = e.alndb_wasm_hnsw_query(200n, 32n, 10n, 10n);\n"
@@ -321,7 +335,9 @@
          (src (cat dir "/" profile ".aln"))
          (_w (write-file src (txn-src (cat "db." profile))))
          (bc (sys-exec (list "./build/alien" "--target" "wasm32" "--caps" "none"
-                             "--strict-types" "-O2" "--lib-dir" "lib" "--file" src
+                             "--strict-types" "-O2" "--wasm-strip" "--wasm-compact" "--wasm-no-eh"
+                             "--wasm-min-pages" "16" "--wasm-max-pages" "1024"
+                             "--lib-dir" "lib" "--file" src
                              "--out-obj" wasm-path) "")))
     (if (not (fx= (at bc 0) 0))
       (progn (print (cat "[FAIL] " profile " compile failed: " (at bc 1) " " (at bc 2))) 1)
@@ -335,6 +351,7 @@
          (wasm (cat dir "/embed_wasm_host_rows.wasm"))
          (_w (write-file src (host-verify-js-src)))
          (bc (sys-exec (list "./build/alien" "--target" "wasm32" "--caps" "ffi" "--strict-types" "-O2"
+                             "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--wasm-min-pages" "16"
                              "--lib-dir" "lib" "--file" "lib/db/embed_wasm_host_rows.aln"
                              "--out-obj" wasm) "")))
     (if (not (fx= (at bc 0) 0))

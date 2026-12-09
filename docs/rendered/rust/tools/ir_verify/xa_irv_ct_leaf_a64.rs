@@ -130,7 +130,7 @@ pub fn xcl_a64_dpi(w: i64) -> Val {
     let k = xcl_ab(w, 23, 3);
     let s = (xcl_ab(w, 29, 1) == 1);
     if (k < 2) {
-        xcl_pub(4, xcl_az(rd), -1, "adr")
+        xcl_ins(4, 12, xcl_az(rd), None, vec![-2, -1, 0, 0, 0, 1], -1, "adr")
     } else if (k == 2) {
         let imm = al_wrap((xcl_ab(w, 10, 12) << ((if (xcl_ab(w, 22, 1) == 1) { 12 } else { 0 }) & 63)));
         let sub = (xcl_ab(w, 30, 1) == 1);
@@ -179,6 +179,12 @@ pub fn xcl_a64_dpi(w: i64) -> Val {
         }
     } else if (k == 3) {
         xcl_bad(4, "add/sub immediate with tags")
+    } else if ((k == 6) && (xcl_ab(w, 29, 3) == 6) && (xcl_ab(w, 16, 7) == 64) && (xcl_ab(w, 10, 6) <= 30)) {
+        vec_set(
+            xcl_ins(4, 16, xcl_az(rd), xcl_az(rn), None, -1, "ubfx lo"),
+            9,
+            al_wrap((al_wrap((2 << (xcl_ab(w, 10, 6) & 63))) - 1))
+        )
     } else if (k == 6) {
         xcl_a4(xcl_az(rd), xav_append_fast(xcl_az(rn), (if (xcl_ab(w, 29, 2) == 1) { xcl_az(rd) } else { None })), "bitfield")
     } else {
@@ -208,7 +214,13 @@ pub fn xcl_a64_dpr(w: i64) -> Val {
             }
         } else if (opc == 3) {
             xcl_a4(cons(80, xcl_az(rd)), xav_append_fast(xcl_az(rn), xcl_az(rm)), "ands")
-        } else if ((opc == 1) && (nb == 0) && (!(rn == rm)) && (!(rn == 31)) && (!(rm == 31))) {
+        } else if ((opc == 1) &&
+            (nb == 0) &&
+            al_truthy(&(sh0)) &&
+            (xcl_ab(w, 31, 1) == 1) &&
+            (!(rn == rm)) &&
+            (!(rn == 31)) &&
+            (!(rm == 31))) {
             xcl_vd(xcl_a4(xcl_az(rd), vec![rn, rm], "orr"))
         } else {
             xcl_a4(xcl_az(rd), xav_append_fast(xcl_az(rn), xcl_az(rm)), "logic")
@@ -249,8 +261,8 @@ pub fn xcl_a64_dpr(w: i64) -> Val {
         } else {
             xcl_a4(ds, cons(rn, xcl_az(rm)), "addsub-ext")
         }
-    } else if ((w & 534773760) == 436207616) {
-        xcl_a4((if al_truthy(&(s)) { cons(80, xcl_az(rd)) } else { xcl_az(rd) }), cons(80, xav_append_fast(xcl_az(rn), xcl_az(rm))), "adc")
+    } else if ((w & 534838272) == 436207616) {
+        xcl_a4((if al_truthy(&(s)) { cons(80, xcl_az(rd)) } else { xcl_az(rd) }), cons(80, xav_append_fast(xcl_az(rn), xcl_az(rm))), (if al_truthy(&(s)) { "adcs/sbcs" } else { "adc/sbc" }))
     } else if ((w & 534773760) == 440401920) {
         xcl_a4(vec![80], cons(80, xav_append_fast(xcl_az(rn), (if (xcl_ab(w, 11, 1) == 0) { xcl_az(rm) } else { None }))), "ccmp")
     } else if ((w & 534773760) == 444596224) {
@@ -260,8 +272,8 @@ pub fn xcl_a64_dpr(w: i64) -> Val {
     }
 }
 
-/// Data processing (register), remaining groups: 2-source (divides forbidden), 1-source (clz/cls are bit scans),
-/// 3-source multiplies.
+/// Data processing (register), remaining groups: 2-source (divides forbidden), 1-source (clz/cls are bit scans;
+/// pointer authentication fails closed), 3-source multiplies.
 pub fn xcl_a64_dpr2(w: i64, rd: i64, rn: i64, rm: i64) -> Val {
     if ((w & 1608515584) == 448790528) {
         let o = xcl_ab(w, 10, 6);
@@ -270,20 +282,34 @@ pub fn xcl_a64_dpr2(w: i64, rd: i64, rn: i64, rm: i64) -> Val {
                 4,
                 (if (o == 2) { "udiv (variable-latency divide)" } else { "sdiv (variable-latency divide)" })
             )
-        } else if (((o >= 8) && (o <= 11)) || ((o >= 16) && (o <= 23))) {
-            xcl_a4(xcl_az(rd), xav_append_fast(xcl_az(rn), xcl_az(rm)), "shiftv/crc32")
+        } else if ((o >= 8) && (o <= 11)) {
+            if (rm == 31) {
+                xcl_a4(xcl_az(rd), xcl_az(rn), "shiftv")
+            } else {
+                vec_set(
+                    xcl_ins(4, 17, xcl_az(rd), xav_append_fast(xcl_az(rn), vec![rm]), None, -1, "shiftv"),
+                    9,
+                    rm
+                )
+            }
+        } else if ((o >= 16) && (o <= 23)) {
+            xcl_a4(xcl_az(rd), xav_append_fast(xcl_az(rn), xcl_az(rm)), "crc32")
         } else {
             xcl_bad(4, "unmodeled 2-source")
         }
     } else if ((w & 1608515584) == 1522532352) {
         let o = xcl_ab(w, 10, 6);
-        if (o <= 3) {
+        if ((!(xcl_ab(w, 16, 5) == 0)) || (xcl_ab(w, 29, 1) == 1)) {
+            xcl_bad(4, "unmodeled 1-source (pointer authentication)")
+        } else if (o <= 3) {
             xcl_a4(xcl_az(rd), xcl_az(rn), "rbit/rev")
         } else if (o <= 5) {
             xcl_ins(4, 13, xcl_az(rd), xcl_az(rn), None, -1, "clz/cls")
         } else {
             xcl_bad(4, "unmodeled 1-source")
         }
+    } else if ((w & 4292934656) == 2613083136) {
+        xcl_a4(xcl_az(rd), xav_append_fast(xcl_az(rn), xcl_az(rm)), "umulh")
     } else if ((w & 520093696) == 452984832) {
         xcl_a4(xcl_az(rd), xav_append_fast(xcl_az(rn), xav_append_fast(xcl_az(rm), xcl_az(xcl_ab(w, 10, 5)))), "mul")
     } else {
@@ -426,11 +452,15 @@ pub fn xcl_a64_simd(w: i64) -> Val {
     let rm = xcl_avk(xcl_ab(w, 16, 5));
     if (((w & 4294904832) == 1311246336) && (xcl_ab(w, 12, 5) >= 4) && (xcl_ab(w, 12, 5) <= 7)) {
         xcl_a4(vec![rd], (if (xcl_ab(w, 12, 5) < 6) { vec![rd, rn] } else { vec![rn] }), "aes")
-    } else if ((w & 4280323072) == 1577058304) {
-        xcl_a4(vec![rd], vec![rd, rn, rm], "sha256 3-reg")
-    } else if ((w & 4294839296) == 1579681792) {
-        xcl_a4(vec![rd], vec![rd, rn], "sha256su0")
-    } else if ((w & 4292915200) == 3462430720) {
+    } else if (((w & 4292905984) == 1577058304) && (xcl_ab(w, 12, 3) <= 6)) {
+        xcl_a4(vec![rd], vec![rd, rn, rm], "sha 3-reg")
+    } else if ((w & 4294966272) == 1579681792) {
+        xcl_a4(vec![rd], vec![rn], "sha1h")
+    } else if (((w & 4294966272) == 1579685888) || ((w & 4294966272) == 1579689984)) {
+        xcl_a4(vec![rd], vec![rd, rn], "sha1su1/sha256su0")
+    } else if ((w & 4292934656) == 3462433792) {
+        xcl_a4(vec![rd], vec![rn, rm], "rax1")
+    } else if (((w & 4292931584) == 3462430720) && (xcl_ab(w, 10, 2) <= 2)) {
         xcl_a4(vec![rd], vec![rd, rn, rm], "sha512 3-reg")
     } else if ((w & 4294963200) == 3468722176) {
         xcl_a4(vec![rd], vec![rd, rn], "sha512su0")
@@ -455,7 +485,7 @@ pub fn xcl_a64_simd(w: i64) -> Val {
         xcl_bad(4, "fsqrt (variable latency)")
     } else if ((w & 2671643648) == 236980224) {
         let o = xcl_ab(w, 12, 5);
-        xcl_a4(vec![rd], if ((o == 3) || (al_truthy(&(member(o, vec![18, 20, 22]))) && (xcl_ab(w, 30, 1) == 1))) {
+        xcl_a4(vec![rd], if ((o == 3) || (o == 6) || (al_truthy(&(member(o, vec![18, 20, 22]))) && (xcl_ab(w, 30, 1) == 1))) {
             vec![rd, rn]
         } else {
             vec![rn]
@@ -500,7 +530,7 @@ pub fn xcl_a64_simd(w: i64) -> Val {
 }
 
 /// Advanced SIMD three-same: eor v, v (same register) is a zero idiom, orr v, v a move; bsl/bit/bif, mla/mls,
-/// saba/uaba and fmla also read the destination.
+/// saba/uaba, fmla/fmls, fmlal/fmlsl (opcode 29, U = 0) and fmlal2/fmlsl2 also read the destination.
 pub fn xcl_a64_3same(w: i64, rd: i64, rn: i64, rm: i64) -> Val {
     let o = xcl_ab(w, 11, 5);
     let u = xcl_ab(w, 29, 1);
@@ -511,7 +541,11 @@ pub fn xcl_a64_3same(w: i64, rd: i64, rn: i64, rm: i64) -> Val {
         xcl_pub(4, vec![rd], 0, "eor zero")
     } else if ((o == 3) && (u == 0) && (sz == 2) && (rn == rm)) {
         xcl_ins(4, 1, vec![rd], vec![rn], None, -1, "mov")
-    } else if (((o == 3) && (u == 1) && (sz > 0)) || (o == 15) || (o == 18) || (o == 25)) {
+    } else if (((o == 3) && (u == 1) && (sz > 0)) ||
+        (o == 15) ||
+        (o == 18) ||
+        (o == 25) ||
+        ((o == 29) && (u == 0))) {
         xcl_a4(vec![rd], vec![rd, rn, rm], "simd 3-same acc")
     } else {
         xcl_a4(vec![rd], vec![rn, rm], "simd 3-same")
@@ -618,12 +652,64 @@ pub fn xcl_unit_cases() -> Val {
         ],
         vec![
             "x86-64",
-            "488b7708 488b5710 31c9 4531c9 0fb6040e 440fb6040a 4431c0 4409c8 750d 4883c101 4883f910 72e5 31c0 c3 b801000000 c3",
+            "488b7708 488b5710 31c9 4531c9 0fb6040e 440fb6040a 4431c0 4c09c8 750d 4883c101 4883f910 72e5 31c0 c3 b801000000 c3",
             None,
             "verdict branch inside a loop",
             "rt_aead_aes128_gcm_hw"
         ],
         vec!["x86-64", "488b7708 488b06 488b4e08 4809c8 7400 c3", true, "", "rt_aead_aes128_gcm_hw"],
+        vec!["x86-64", "488b442408 4885c0 7400 c3", None, "stack load above the entry stack pointer"],
+        vec!["x86-64", "488b4424c0 4885c0 7400 c3", None, "conditional branch on secret data"],
+        vec![
+            "aarch64",
+            "ff4300d1 e10340f9 610000b4 ff430091 c0035fd6 ff430091 c0035fd6",
+            None,
+            "conditional branch on secret data"
+        ],
+        vec![
+            "x86-64",
+            "488b7708 488b06 488b4e08 08c8 7a00 c3",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
+        vec![
+            "x86-64",
+            "488b7708 488b06 488b4e08 09c8 7800 c3",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
+        vec![
+            "x86-64",
+            "4883ec10 4885ff 740a 48c7042400000000 eb02 eb00 488b0424 4885c0 7400 4883c410 c3",
+            None,
+            "conditional branch on secret data"
+        ],
+        vec![
+            "x86-64",
+            "4883ec10 4885ff 7408 48c7042400000000 488b0424 4885c0 7400 4883c410 c3",
+            None,
+            "conditional branch on secret data"
+        ],
+        vec![
+            "x86-64",
+            "4883ec10 4885ff 7416 48c7042400000000 488b0424 4885c0 7400 4883c410 c3 48c7042401000000 ebe8",
+            true,
+            ""
+        ],
+        vec![
+            "aarch64",
+            "ff4300d1 610000b4 ff0300f9 02000014 01000014 e20340f9 220000b4 ff430091 c0035fd6",
+            None,
+            "conditional branch on secret data"
+        ],
+        vec![
+            "x86-64",
+            "4883ec10 4885ff 740d f30f6f07 f30f7f0424 660fefc0 eb00 4883c410 c3",
+            None,
+            "stack cells hold secret"
+        ],
         vec![
             "aarch64",
             "010440f9 020840f9 030080d2 24686338 45686338 8400054a 840007aa a40000b5 63040091 7f4000f1 23ffff54 c0035fd6 c0035fd6",
@@ -638,8 +724,71 @@ pub fn xcl_unit_cases() -> Val {
             "",
             "rt_aead_aes128_gcm_hw"
         ],
+        vec![
+            "aarch64",
+            "010440f9 240040f9 250440f9 8400052a 240000b4 c0035fd6",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
+        vec![
+            "aarch64",
+            "010440f9 240040f9 250440f9 84fc45aa 240000b4 c0035fd6",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
+        vec![
+            "aarch64",
+            "010440f9 240040f9 250440f9 840005aa 24000034 c0035fd6",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
+        vec![
+            "aarch64",
+            "010440f9 240040f9 250440f9 840005aa 24000036 c0035fd6",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
+        vec![
+            "aarch64",
+            "010440f9 240040f9 250440f9 400000b4 840005aa 240000b4 c0035fd6",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
         vec!["aarch64", "0000c03d 2028a14e c0035fd6", None, "secret left in v0"],
         vec!["aarch64", "0000c03d 2040a14e c0035fd6", None, "secret left in v0"],
+        vec!["aarch64", "0000c03d 038c65ce 00e4006f c0035fd6", None, "secret left in v3"],
+        vec!["aarch64", "0000c03d 038c65ce 00e4006f 03e4006f c0035fd6", true, ""],
+        vec!["aarch64", "0000c03d 808c65ce c0035fd6", true, ""],
+        vec!["aarch64", "ff831ff8 c0035fd6", None, "outside the allocated frame"],
+        vec!["aarch64", "e10340f9 c0035fd6", None, "outside the allocated frame"],
+        vec!["aarch64", "ff4308d1 212040d3 e06ba13c 00e4006f ff430891 c0035fd6", true, ""],
+        vec![
+            "aarch64",
+            "010040f9 212040d3 410000b4 c0035fd6 c0035fd6",
+            None,
+            "conditional branch on secret data"
+        ],
+        vec!["aarch64", "0b0040f9 610140b9 c0035fd6", None, "secret left in x1", "rt_aead_aes128_ecb_hw"],
+        vec!["aarch64", "0b0040f9 610140b9 010080d2 c0035fd6", true, "", "rt_aead_aes128_ecb_hw"],
+        vec![
+            "aarch64",
+            "ef0300aa ee1d40f9 c60140f9 c70540f9 080106ca 290107ca 080109aa 280000b4 c0035fd6",
+            true,
+            "",
+            "rt_aead_chacha20_avx2"
+        ],
+        vec![
+            "aarch64",
+            "ef0300aa ee1d40f9 c60140f9 c70540f9 080106ca 1f2003d5 080109aa 280000b4 c0035fd6",
+            None,
+            "conditional branch on secret data",
+            "rt_aead_chacha20_avx2"
+        ],
         vec![
             "aarch64",
             "ff8300d1 0000c03d e003803d e10b8039 00e4006f e003803d ff830091 410000b4 c0035fd6 c0035fd6",
@@ -720,7 +869,32 @@ pub fn xcl_unit_cases() -> Val {
             "ff8300d1 e1030091 e17f01a9 e20f40f9 0000c03d e003803d 00e4006f 4000803d ff830091 c0035fd6",
             None,
             "missing zeroization"
-        ]
+        ],
+        vec!["aarch64", "200040f9 4000c1da 400000b4 c0035fd6 c0035fd6", None, "pointer authentication"],
+        vec!["aarch64", "200040f9 4010c1da 400000b4 c0035fd6 c0035fd6", None, "pointer authentication"],
+        vec!["aarch64", "0000c03d 01e4006f 2068204e 01e4006f c0035fd6", None, "secret left in v0"],
+        vec!["aarch64", "0000c03d 01e4006f 2068204e 00e4006f 01e4006f c0035fd6", true, ""],
+        vec![
+            "aarch64",
+            "0000c03d 01e4006f 02e4006f 20ec220e 01e4006f 02e4006f c0035fd6",
+            None,
+            "secret left in v0"
+        ],
+        vec![
+            "aarch64",
+            "0000c03d 01e4006f 02e4006f 20eca20e 01e4006f 02e4006f c0035fd6",
+            None,
+            "secret left in v0"
+        ],
+        vec!["x86-64", "488b07 31c9 660f8500000000 c3", None, "operand-size prefixed"],
+        vec!["x86-64", "66eb00 c3", None, "operand-size prefixed"],
+        vec!["x86-64", "66c3", None, "operand-size prefixed"],
+        vec!["x86-64", "f3c3", true, ""],
+        vec!["x86-64", "31c9 480f8500000000 c3", true, ""],
+        vec!["x86-64", "488b0f 48d3e0 c3", None, "secret variable shift count"],
+        vec!["x86-64", "b903000000 488b07 48d3e0 c3", true, ""],
+        vec!["aarch64", "020040f9 2020c29a c0035fd6", None, "secret variable shift count"],
+        vec!["aarch64", "010040f9 620080d2 2020c29a c0035fd6", true, ""]
     ]
 }
 

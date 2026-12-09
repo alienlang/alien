@@ -13,7 +13,8 @@
 ;;; Pass A rewrites every `(dyn spec)` type to the nominal type of an unnameable metadata-only struct
 ;;; `" dyn:<trait>"` applied to the trait's effect arguments in header order (`(| dyn:source| !fs)`), so the
 ;;; checker's effect-parameterized struct machinery (variance included) types dyn values. A spec that binds
-;;; associated types gets its own struct, `" dyn:<trait>|<bindings>"`, with the bindings substituted.
+;;; associated types gets its own struct, `" dyn:<trait>|<bindings>"`, with the bindings substituted. A trait name
+;;; that spelling could not split back is length-prefixed instead, `" dyn:|<len>:<trait>..."` (`xa-trdyn-nom-name`).
 
 ;; Tests whether a datum is a list headed by the symbol named `nm` (case-insensitive).
 (def xa-trdyn-head-p (x nm)
@@ -35,10 +36,17 @@
 (def xa-trdyn-unref (ty)
   (if (and (xa-tr-struct-ref-p ty) (xa-trdyn-name-p (string-downcase (str (nth 1 ty))))) (nth 1 ty) ty))
 
-;; Trait of a dyn nominal name: the text after `" dyn:"` up to an optional `|` binding suffix.
+;; Trait of a dyn nominal name (`xa-trdyn-nom-name` inverted): after `" dyn:"`, a `|<len>:` prefix gives the trait's
+;; byte length; otherwise the trait runs up to an optional `|(...)` binding suffix (a plain trait name holds no `|(`,
+;; and a binding list always starts with `(`).
 (def xa-trdyn-name-trait (nm)
-  (let ((bar (string-find nm "|" 5)))
-    (if (< bar 0) (sub nm 5 (len nm)) (sub nm 5 bar))))
+  (if (and (> (len nm) 6) (equal (at nm 5) 124))
+    (let* ((c (string-find nm ":" 6))
+           (n (if (> c 6) (xa-tr-k-num nm 6 c 0) -1))
+           (e (+ c (+ 1 n))))
+      (if (or (< n 0) (> e (len nm))) (sub nm 5 (len nm)) (sub nm (+ c 1) e)))
+    (let ((bar (string-find nm "|(" 5)))
+      (if (< bar 0) (sub nm 5 (len nm)) (sub nm 5 bar)))))
 
 ;; Parses a dyn spec `T` or `(T E ... (= (A) Ty) ...)` into `(tlow effect-args bindings)`.
 (def xa-trdyn-spec-parse (spec)
@@ -106,9 +114,19 @@
     ((xa-tref-str-lt (car b) (car (car xs))) (xa-tr-rev-onto acc (cons b xs)))
     (t (xa-trdyn-ins-bind b (cdr xs) (cons (car xs) acc)))))
 
-;; Nominal struct name of a parsed spec.
+;; Nominal struct name of a parsed spec, injective in (trait, bindings): `" dyn:<trait><bindings-key>"` for a plain
+;; trait name, else `" dyn:|<len>:<trait><bindings-key>"`. A trait name may hold any bytes, so without the length
+;; prefix trait `|tt\|(("a" . i64))|` spelled the nominal of `(dyn (TT (= (A) i64)))` and one dyn type packed or
+;; dispatched as the other. The two forms never overlap: only the prefixed one has a `|` right after `" dyn:"`.
 (def xa-trdyn-nom-name (tlow binds)
-  (cat " dyn:" (cat tlow (xa-trdyn-binds-key binds))))
+  (if (xa-trdyn-plain-trait-p tlow)
+    (cat " dyn:" (cat tlow (xa-trdyn-binds-key binds)))
+    (cat " dyn:|" (cat (xa-tr-klen tlow) (xa-trdyn-binds-key binds)))))
+
+;; Tests whether a trait name keeps the readable nominal spelling `xa-trdyn-name-trait` splits back at the first
+;; `|(`: non-empty, not `|`-led and holding no `|(` (`a|b` qualifies, `a|(b` does not).
+(def xa-trdyn-plain-trait-p (tlow)
+  (and (> (len tlow) 0) (not (equal (at tlow 0) 124)) (< (string-find tlow "|(" 0) 0)))
 
 ;; The nominal type of a struct name at effect arguments (rendered sets, or bare variable symbols).
 (def xa-trdyn-nom-type (nm args)
@@ -281,6 +299,7 @@
     ((null stk) acc)
     ((null (pairp (car stk))) (xa-trdyn-collect (cdr stk) acc ctx))
     ((xa-trdyn-head-p (car stk) "quote") (xa-trdyn-collect (cdr stk) acc ctx))
+    ((xa-trdyn-qq-form-p (car stk)) (xa-trdyn-collect (xa-trdyn-qq-holes (car stk) (cdr stk)) acc ctx))
     ((xa-trdyn-dyn-ty-p (car stk) ctx) (xa-trdyn-collect (cdr stk) (cons (nth 1 (car stk)) acc) ctx))
     ((xa-trdyn-pack-form-p (car stk))
      (xa-trdyn-collect (xa-append-fast (cdr (cdr (car stk))) (cdr stk))
@@ -302,6 +321,15 @@
 ;; `(pack-dyn t)` that merely names the symbol is never read as one.
 (def xa-trdyn-pack-form-p (x)
   (and (xa-trdyn-head-p x "pack-dyn") (pairp (cdr x)) (pairp (cdr (cdr x))) (null (cdr (cdr (cdr x))))))
+
+;; Tests whether a form is a one-operand `quasiquote` template: its body is data, and only its depth-0 `,` and `,@`
+;; holes are code, so a macro emitting `(pack-dyn Trait ,e)` names no trait of the unit that defines the macro.
+(def xa-trdyn-qq-form-p (x)
+  (and (xa-trdyn-head-p x "quasiquote") (pairp (cdr x)) (null (cdr (cdr x)))))
+
+;; Pushes the depth-0 hole expressions of a `quasiquote` template onto a walk stack (the template itself is data).
+(def xa-trdyn-qq-holes (x rest)
+  (xa-append-fast (xa-chk-push-qq-unq-raw (list (cons (nth 1 x) 0)) nil) rest))
 
 ;; Pushes the elements of a list onto a walk stack (a list's tail is never itself treated as a form, so
 ;; `(f x dyn (g))` names no dyn type); a dotted tail is pushed as one item.
@@ -405,11 +433,12 @@
     (list 'fn (cons selft ps) ret (xa-tref-render (xa-tref-norm (nth 4 r) sigma)))))
 
 ;; Rewrites every `(dyn spec)` of a form to its nominal type and every `(pack-dyn spec e)` to
-;; `(pack-dyn <nominal> e)`, quoted data excluded.
+;; `(pack-dyn <nominal> e)`, quoted data and quasiquote templates (outside their holes) excluded.
 (def xa-trdyn-rw (x ctx)
   (cond
     ((null (pairp x)) x)
     ((xa-trdyn-head-p x "quote") x)
+    ((xa-trdyn-qq-form-p x) (list (car x) (xa-trdyn-rw-qq (nth 1 x) 0 ctx)))
     ((xa-trdyn-dyn-ty-p x ctx) (xa-trdyn-spec-type (nth 1 x) ctx))
     ((xa-trdyn-pack-form-p x)
      (cons (car x) (cons (xa-trdyn-nominal (nth 1 x) ctx) (xa-trdyn-rw-elems (cdr (cdr x)) ctx nil))))
@@ -424,6 +453,27 @@
 ;; Indirection keeping `xa-trdyn-rw` free of non-tail direct self-recursion.
 (def xa-trdyn-rw1 (x ctx)
   (xa-trdyn-rw x ctx))
+
+;; Rebuilds a quasiquote template at nesting `depth`, rewriting only its depth-0 `,` / `,@` holes as code; nested
+;; templates step the depth exactly as `xa-chk-push-qq-unq-raw` does, and `__xa_vec_lit` elements stay elements.
+(def xa-trdyn-rw-qq (x depth ctx)
+  (cond
+    ((null (pairp x)) x)
+    ((and (or (xa-trdyn-head-p x "unquote") (xa-trdyn-head-p x "unquote-splicing")) (pairp (cdr x)) (null (cdr (cdr x))))
+     (list (car x) (if (equal depth 0) (xa-trdyn-rw1 (nth 1 x) ctx) (xa-trdyn-rw-qq1 (nth 1 x) (- depth 1) ctx))))
+    ((xa-trdyn-qq-form-p x) (list (car x) (xa-trdyn-rw-qq1 (nth 1 x) (+ depth 1) ctx)))
+    ((xa-trdyn-head-p x "__xa_vec_lit") (cons (car x) (xa-trdyn-rw-qq-elems (cdr x) depth ctx nil)))
+    (t (cons (xa-trdyn-rw-qq1 (car x) depth ctx) (xa-trdyn-rw-qq1 (cdr x) depth ctx)))))
+
+;; Rebuilds each element of a quasiquoted `__xa_vec_lit` element list, keeping a dotted tail as written.
+(def xa-trdyn-rw-qq-elems (xs depth ctx acc)
+  (if (pairp xs)
+    (xa-trdyn-rw-qq-elems (cdr xs) depth ctx (cons (xa-trdyn-rw-qq1 (car xs) depth ctx) acc))
+    (xa-rev-prepend acc xs)))
+
+;; Indirection keeping `xa-trdyn-rw-qq` free of non-tail direct self-recursion.
+(def xa-trdyn-rw-qq1 (x depth ctx)
+  (xa-trdyn-rw-qq x depth ctx))
 
 ;; Pass A entry (Section 4.2): checks object safety for every trait a dyn type or pack-dyn names, prepends one
 ;; metadata-only struct record per nominal (no constructor, predicate or accessor) and rewrites dyn types; takes
@@ -570,7 +620,7 @@
   (if (null binds)
     t
     (let* ((ident (xa-tr-ty-ident c))
-           (ab (if (null ident) nil (xa-avl-get (cat "ab:" (cat tlow (cat "|" ident))) ctx)))
+           (ab (if (null ident) nil (xa-avl-get (cat "ab:" (xa-tr-k2 tlow ident)) ctx)))
            (hit0 (if (null ab) nil (xa-trdyn-bind-of (car (car binds)) (cdr ab))))
            (hit (if hit0 hit0 (xa-trdyn-proj-bind (car (car binds)) c ctx)))
            (want (cdr (car binds))))
@@ -587,37 +637,58 @@
          (nt (if (xa-trat-proj-p proj ctx) (xa-trat-normalize proj ctx nil) proj)))
     (if (equal nt proj) nil (cons aname nt))))
 
-;; Name of the thunk serving one slot of a pack of receiver type `c`.
-(def xa-trdyn-thunk-name (tlow comp m)
-  (cat "__xat_dyn_" (cat (xa-tr-zenc tlow) (cat "_" (cat (xa-tr-zenc comp) (cat "_" (xa-tr-zenc (xa-tr-base-name m))))))))
+;; Name of the thunk serving slot method `m` of trait `tlow` in a pack of receiver component `comp` into nominal `nm`.
+;; The thunk's first parameter has the nominal's type, so the name keys on it: the plain nominal of `tlow` keeps
+;; `__xat_dyn_<t>_<c>_<m>`, and any other one (a subtrait's, or one binding associated types) is prefixed as
+;; `__xat_dyn__<nominal>_<t>_<c>_<m>`. z-encoded components hold no `_` and are never empty, so the forms never meet.
+(def xa-trdyn-thunk-name (nm tlow comp m)
+  (let ((tail (cat (xa-tr-zenc tlow) (cat "_" (cat (xa-tr-zenc comp) (cat "_" (xa-tr-zenc (xa-tr-base-name m))))))))
+    (if (equal nm (xa-trdyn-nom-name tlow nil))
+      (cat "__xat_dyn_" tail)
+      (cat "__xat_dyn__" (cat (xa-tr-zenc (sub nm 5 (len nm))) (cat "_" tail))))))
 
 ;; Typed thunk parameters `((p1 A1) ...)`.
 (def xa-trdyn-thunk-ps (tys i acc)
   (if (null tys) (reverse acc) (xa-trdyn-thunk-ps (cdr tys) (+ i 1) (cons (list (sym (cat "__xa_dyn_p" (str i))) (car tys)) acc))))
 
-;; Builds (once per unit) and rewrites the thunk of one slot: a private `def-` taking the dyn value and the
-;; method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
-;; receiver's impl through a `__xa_dynself` read of slot 1. Returns `(name . state)`.
+;; Builds (once per unit and nominal) and rewrites the thunk of one slot: a private `def-` taking the dyn value and
+;; the method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
+;; receiver's impl through a `__xa_dynself` read of slot 1. A receiver the naming contract cannot spell (`xa-tr-ty-comp`
+;; nil) is refused with `xa-tr-rw-bmethod`'s diagnostic instead of reaching the name encoder. `dth:<name>` records the
+;; canonical key (`xa-tr-ty-key`) of the receiver the thunk was built for: two receivers whose components meet (a `_`
+;; join, or a printed-form argument against a type name) would otherwise share one thunk, which calls the first
+;; receiver's impl on the second one's value, so a different key fails closed as in `xa-tr-enqueue`. Returns
+;; `(name . state)`.
 (def xa-trdyn-thunk (ent c dt nm binds ctx st)
   (let* ((comp (xa-trmp-tuple-comp (list c) nil))
-         (name (xa-trdyn-thunk-name (car ent) comp (nth 0 (cdr ent))))
-         (key (cat "dth:" name)))
-    (if (xa-sb-has-p key (nth 0 st))
-      (cons name st)
-      (let* ((trec (xa-trmp-trec (car ent) ctx))
-             (sigma (xa-tref-mk-sigma (xa-tref-trec-eps trec) (xa-tref-inst-effs (car ent) (list c) ctx 0) nil))
-             (fty (xa-trdyn-method-fty ent dt binds ctx sigma))
-             (ps (xa-trdyn-thunk-ps (cdr (nth 1 fty)) 1 nil))
-             (recv (list '__xa_uniq nil (list '__xa_b_vec-ref '__xa_dyn_d 1) nil (list 'quote (list '__xa_dynself (xa-trdyn-unmark c) dt c))))
-             (body (cons (sym (nth 1 (cdr ent))) (cons recv (xa-tr-binder-syms ps nil))))
-             (eff (nth 3 fty))
-             (tail (if (xa-tref-pure-sym-p eff) (list body) (list eff body)))
-             (f (cons 'defun-local (cons (sym name) (cons (cons (list '__xa_dyn_d dt) ps) (cons '-> (cons (nth 2 fty) tail))))))
-             (r (xa-tr-rw-def f (xa-parse-fn-hdr (sym name) "Function error") ctx st))
-             (s0 (nth 0 (nth 1 r)))
-             (old (xa-avl-get " ?dynths" s0)))
-        (cons name (list (xa-avl-put " ?dynths" (cons (nth 0 r) (if (null old) nil (cdr old))) (xa-avl-put key t s0))
-                     (nth 1 (nth 1 r)) (nth 2 (nth 1 r))))))))
+         (_c (if (null comp)
+               (error (cat "Type error: type " (cat (xa-tr-ty-show (xa-trdyn-unmark c))
+                 (cat " cannot instantiate trait " (xa-tr-trait-disp (car ent) ctx)))))
+               t))
+         (name (xa-trdyn-thunk-name nm (car ent) comp (nth 0 (cdr ent))))
+         (key (cat "dth:" name))
+         (okey (xa-tr-ty-key c))
+         (prev (xa-avl-get key (nth 0 st))))
+    (cond
+      ((and (not (null prev)) (equal (cdr prev) okey)) (cons name st))
+      ((not (null prev))
+       (error (cat "Impl error: pack-dyn receivers " (cat (cdr prev) (cat " and " (cat okey (cat " both generate "
+         (cat name "; rename one so the generated names stay distinct"))))))))
+      (t
+       (let* ((trec (xa-trmp-trec (car ent) ctx))
+              (sigma (xa-tref-mk-sigma (xa-tref-trec-eps trec) (xa-tref-inst-effs (car ent) (list c) ctx 0) nil))
+              (fty (xa-trdyn-method-fty ent dt binds ctx sigma))
+              (ps (xa-trdyn-thunk-ps (cdr (nth 1 fty)) 1 nil))
+              (recv (list '__xa_uniq nil (list '__xa_b_vec-ref '__xa_dyn_d 1) nil (list 'quote (list '__xa_dynself (xa-trdyn-unmark c) dt c))))
+              (body (cons (sym (nth 1 (cdr ent))) (cons recv (xa-tr-binder-syms ps nil))))
+              (eff (nth 3 fty))
+              (tail (if (xa-tref-pure-sym-p eff) (list body) (list eff body)))
+              (f (cons 'defun-local (cons (sym name) (cons (cons (list '__xa_dyn_d dt) ps) (cons '-> (cons (nth 2 fty) tail))))))
+              (r (xa-tr-rw-def f (xa-parse-fn-hdr (sym name) "Function error") ctx st))
+              (s0 (nth 0 (nth 1 r)))
+              (old (xa-avl-get " ?dynths" s0)))
+         (cons name (list (xa-avl-put " ?dynths" (cons (nth 0 r) (if (null old) nil (cdr old))) (xa-avl-put key okey s0))
+                      (nth 1 (nth 1 r)) (nth 2 (nth 1 r)))))))))
 
 ;; Thunks of every slot-order method, returning `(names . state)`.
 (def xa-trdyn-thunks (order c dt nm binds ctx st acc)
@@ -666,7 +737,7 @@
 (def xa-trdyn-free-impls-p (tls head ctx)
   (if (null tls)
     t
-    (let ((pr (xa-avl-get (cat "p:" (cat (car tls) (cat "|" head))) ctx)))
+    (let ((pr (xa-avl-get (cat "p:" (xa-tr-k2 (car tls) head)) ctx)))
       (and pr (xa-trdyn-cps-free-p (nth 0 (cdr pr))) (xa-trdyn-free-impls-p (cdr tls) head ctx)))))
 
 ;; True when no `(tvar trait ...)` element constraint of a blanket impl names a trait or effect.
@@ -708,7 +779,7 @@
 (def xa-trdyn-disp-ty (dty tlow tps ctx)
   (let ((pr (if (and (pairp dty) (xa-proper-list-p dty) (null (xa-tr-abs-p tps)) (xa-tr-ty-open-p dty tps)
                   (not (null (xa-tr-ty-head dty))))
-              (xa-avl-get (cat "p:" (cat tlow (cat "|" (xa-tr-ty-head dty)))) ctx)
+              (xa-avl-get (cat "p:" (xa-tr-k2 tlow (xa-tr-ty-head dty))) ctx)
               nil)))
     (if (and pr (xa-trdyn-cps-free-p (nth 0 (cdr pr))) (equal (xa-list-len (nth 1 (cdr pr))) (xa-list-len (cdr dty))))
       (xa-trdyn-mark dty)

@@ -398,7 +398,7 @@ pub fn xa_be_x64_entry_param_split(params: Val, gidx: Val, fidx: Val, eidx: Val,
         let targs = xa_air_ra_tgt_args(target);
         let tfp = xa_air_ra_tgt_fp(target);
         if al_truthy(&(fp_or_simd)) {
-            if (fidx < 8) {
+            if al_truthy(&(xa_air_int_fp_arg_reg_p(None, fidx))) {
                 xa_be_x64_entry_param_split(tail(params), gidx, al_wrap((fidx + 1)), eidx, loc_map, vmap, live_m, target, (if loc.is_none() { reg_pairs } else { cons(cons(loc, nth(fidx, tfp)), reg_pairs) }), extras)
             } else {
                 let next_eidx = al_wrap((eidx + (if al_truthy(&(simd_p)) { 2 } else { 1 })));
@@ -499,19 +499,23 @@ pub fn xa_be_x64_clo_self_pairs(vids: Val, loc_map: Val, live_m: Val, acc: Val) 
 
 /// Resolve and emit cycle-free entry parameter and r10 closure-self copies plus overflow arg loads.
 pub fn xa_be_x64_emit_entry_params(air_fn: Val, ra_res: Val, loc_map: Val, vmap: Val, fr: Val, target: Val, clo_self_vids: Val, st: Val) -> Val {
-    let params = xa_air_fn_params(air_fn);
-    let live_m = xa_be_x64_fr_live_m(fr);
-    let sp = xa_be_x64_entry_param_split(params, 0, 0, 0, loc_map, vmap, live_m, target, None, None);
-    let clo_pairs = xa_be_x64_clo_self_pairs(clo_self_vids, loc_map, live_m, None);
-    let reg_pairs = xa_append_fast(nth(0, sp), clo_pairs);
-    let extras = nth(1, sp);
-    let has_extra_p = nth(2, sp);
-    let movs = (if reg_pairs.is_none() { None } else { xa_be_x64_resolve_parcopy_fr(reg_pairs, fr) });
-    if (pairp(movs) && al_eq(head(movs), sym("err"))) {
-        panic!("{}", concat("Entry parcopy error: ", nth(1, movs)));
+    if al_truthy(&(xa_air_int_fn_v2_p(air_fn))) {
+        xa_be_x64_emit_entry_params_v2(air_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, st)
     } else {
-        let st1 = xa_be_x64_emit_parcopy_movs(movs, fr, st);
-        xa_be_x64_load_extra_params(has_extra_p, extras, fr, st1)
+        let params = xa_air_fn_params(air_fn);
+        let live_m = xa_be_x64_fr_live_m(fr);
+        let sp = xa_be_x64_entry_param_split(params, 0, 0, 0, loc_map, vmap, live_m, target, None, None);
+        let clo_pairs = xa_be_x64_clo_self_pairs(clo_self_vids, loc_map, live_m, None);
+        let reg_pairs = xa_append_fast(nth(0, sp), clo_pairs);
+        let extras = nth(1, sp);
+        let has_extra_p = nth(2, sp);
+        let movs = (if reg_pairs.is_none() { None } else { xa_be_x64_resolve_parcopy_fr(reg_pairs, fr) });
+        if (pairp(movs) && al_eq(head(movs), sym("err"))) {
+            panic!("{}", concat("Entry parcopy error: ", nth(1, movs)));
+        } else {
+            let st1 = xa_be_x64_emit_parcopy_movs(movs, fr, st);
+            xa_be_x64_load_extra_params(has_extra_p, extras, fr, st1)
+        }
     }
 }
 
@@ -1084,51 +1088,51 @@ pub fn xa_be_x64_wrap_reg_width(reg: Val, wty: Val, signed_p: Val, st: Val) -> V
 
 /// Lower signed/unsigned division and remainder with explicit zero-divisor trap (rt_div_zero)
 /// and signed INT64_MIN / -1 overflow guard so x86-64 idiv never raises #DE.
-pub fn xa_be_x64_emit_divrem(opstr: Val, d0_ty: Val, dst_xloc: Val, op_a: Val, op_b: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+/// Signed/unsigned div/rem (`l.sdiv`/`l.udiv`/`l.srem`/`l.urem`) with div-by-zero trap (skipped when `(attr nz t)`),
+/// 32-bit `div r32` fast path when `(attr u32 t)` proves operands in `[0, 2^32-1]`, and INT64_MIN/-1 guard
+/// (skipped when numerator is a known non-INT64_MIN immediate).
+pub fn xa_be_x64_emit_divrem(opstr: Val, d0_ty: Val, dst_xloc: Val, op_a: Val, op_b: Val, attrs: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let signed_p = ((opstr == "l.sdiv") || (opstr == "l.srem"));
     let rem_p = ((opstr == "l.srem") || (opstr == "l.urem"));
+    let nz_p = xa_be_x64_attr_flag_p(attrs, "nz");
     let wty = d0_ty.to_string();
-    let lz_r = xa_be_x64_new_lbl(".Ldivz_", st);
-    let ldivz = head(lz_r);
-    let st1 = {
-        let __th_1 = tail(lz_r);
+    let u32_p = if (!al_truthy(&(signed_p))) {
+        if (!al_truthy(&(rem_p))) {
+            (if (wty == "i64") { xa_be_x64_attr_flag_p(attrs, "u32") } else { None })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let st0 = {
+        let __th_1 = st;
         let __th_2 = xa_be_x64_load_op_gpr(op_b, 11, loc_map, vmap, fr, None, data_map, __th_1);
         let __th_3 = xa_be_x64_load_op_gpr(op_a, 0, loc_map, vmap, fr, None, data_map, __th_2);
         let __th_4 = xa_be_x64_wrap_reg_width(11, wty, signed_p, __th_3);
-        let __th_5 = xa_be_x64_wrap_reg_width(0, wty, signed_p, __th_4);
-        let __th_6 = xa_be_x64_emit(vec![28, 11, 11], __th_5);
-        let __th_7 = xa_be_x64_emit(vec![5, "e", ldivz], __th_6);
-        let __th_8 = xa_be_x64_emit_cold(vec![0, ldivz], __th_7);
-        xa_be_x64_emit_trap_call_cold("rt_div_zero", fr, __th_8)
+        xa_be_x64_wrap_reg_width(0, wty, signed_p, __th_4)
+    };
+    let st1 = if al_truthy(&(nz_p)) {
+        st0
+    } else {
+        {
+            let lz_r = xa_be_x64_new_lbl(".Ldivz_", st0);
+            let ldivz = head(lz_r);
+            let __th_1 = tail(lz_r);
+            let __th_2 = xa_be_x64_emit(vec![28, 11, 11], __th_1);
+            let __th_3 = xa_be_x64_emit(vec![5, "e", ldivz], __th_2);
+            let __th_4 = xa_be_x64_emit_cold(vec![0, ldivz], __th_3);
+            xa_be_x64_emit_trap_call_cold("rt_div_zero", fr, __th_4)
+        }
     };
     if al_truthy(&(signed_p)) {
-        let l1 = xa_be_x64_new_lbl(".Ldivok_", st1);
-        let lok = head(l1);
-        let l2 = xa_be_x64_new_lbl(".Ldivdn_", tail(l1));
-        let ldn = head(l2);
-        let res_r = (if al_truthy(&(rem_p)) { 2 } else { 0 });
-        let st2 = {
-            let __th_1 = tail(l2);
-            let __th_2 = xa_be_x64_emit(vec![10, 11, -1], __th_1);
-            let __th_3 = xa_be_x64_emit(vec![5, "ne", lok], __th_2);
-            let __th_4 = xa_be_x64_emit(vec![4, 2, -9223372036854775808], __th_3);
-            let __th_5 = xa_be_x64_emit(vec![22, 0, 2], __th_4);
-            let __th_6 = xa_be_x64_emit(vec![5, "ne", lok], __th_5);
-            let __th_7 = xa_be_x64_emit(vec![4, res_r, (if al_truthy(&(rem_p)) { 0 } else { -9223372036854775808 })], __th_6);
-            let __th_8 = xa_be_x64_emit(vec![7, ldn], __th_7);
-            let __th_9 = xa_be_x64_emit(vec![0, lok], __th_8);
-            let __th_10 = xa_be_x64_emit(vec![52], __th_9);
-            let __th_11 = xa_be_x64_emit(vec![66, 11], __th_10);
-            let __th_12 = xa_be_x64_emit(vec![0, ldn], __th_11);
-            xa_be_x64_wrap_reg_width(res_r, wty, signed_p, __th_12)
-        };
-        xa_be_x64_store_gpr(dst_xloc, res_r, st2)
+        xa_be_x64_emit_divrem_signed(rem_p, wty, dst_xloc, op_a, st1)
     } else {
         let res_r = (if al_truthy(&(rem_p)) { 2 } else { 0 });
         let st2 = {
             let __th_1 = st1;
-            let __th_2 = xa_be_x64_emit(vec![27, 2, 2], __th_1);
-            let __th_3 = xa_be_x64_emit(vec![65, 11], __th_2);
+            let __th_2 = xa_be_x64_emit(vec![163, 2, 2], __th_1);
+            let __th_3 = xa_be_x64_emit(vec![(if al_truthy(&(u32_p)) { 238 } else { 65 }), 11], __th_2);
             xa_be_x64_wrap_reg_width(res_r, wty, true, __th_3)
         };
         xa_be_x64_store_gpr(dst_xloc, res_r, st2)
@@ -2297,19 +2301,12 @@ pub fn xa_be_x64_emit_csp_restores_in(cold_p: Val, saves: Val, fr: Val, st: Val)
 /// (the RA save plan at `ipos`) are stored before its argument setup and reloaded after its results are received.
 pub fn xa_be_x64_lower_inst_op_c(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st: Val, opstr: Val, c0: Val, c2: Val, args: Val, dsts: Val, data_map: Val, loc_map: Val, vmap: Val, fr: Val, valtbl: Val, has_d0: Val, d0: Val, d0_ty: Val, d0_xloc: Val) -> Val {
     let saves = xa_be_x64_csp_saves(ctx, ipos);
-    xa_be_x64_emit_csp_restores_in(None, saves, fr, xa_be_x64_lower_call_op(
-        ins,
-        ctx,
-        xa_be_x64_emit_csp_saves_in(None, saves, fr, st),
-        opstr,
-        args,
-        dsts,
-        data_map,
-        loc_map,
-        vmap,
-        fr,
-        valtbl
-    ))
+    let st0 = xa_be_x64_emit_csp_saves_in(None, saves, fr, st);
+    xa_be_x64_emit_csp_restores_in(None, saves, fr, if (((opstr == "call") || (opstr == "call.u")) && (!xa_air_int_abi_attr(ins).is_none())) {
+        xa_be_x64_lower_abi_call(ins, ctx, st0, args, dsts, data_map, loc_map, vmap, fr, valtbl)
+    } else {
+        xa_be_x64_lower_call_op(ins, ctx, st0, opstr, args, dsts, data_map, loc_map, vmap, fr, valtbl)
+    })
 }
 
 /// Store a newly allocated object's 64-bit header word at `[r-dst + 0]`, using an immediate store when it fits in i32.
@@ -2735,7 +2732,7 @@ pub fn xa_be_x64_split_call_args(args: Val, gidx: Val, fidx: Val, eidx: Val, vma
         let targs = vec!["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
         let tfp = vec!["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7"];
         if al_truthy(&(fp_or_simd)) {
-            if (fidx < 8) {
+            if al_truthy(&(xa_air_int_fp_arg_reg_p(None, fidx))) {
                 let dst_reg = nth(fidx, tfp);
                 if al_eq(tag, sym("var")) {
                     let loc0 = loc_map.get(xa_air_ra_vmap_get(vmap, xa_air_v_op_arg1(op)));

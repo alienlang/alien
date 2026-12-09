@@ -1,8 +1,11 @@
 #!/usr/bin/env alien-run
-;; Builds the AlienOS unified kernel into WORKDIR: the verified Alien-S leaf blob and its x86-64/AArch64 MIR
-;; dumps, the Ring-3 test ELFs, the kernel image, the kvm_unified VMM, the Linux syscall baseline and the
-;; VirtIO-Blk disk image (sector pattern, test ELFs and malformed ELF variants) with its disk.map manifest.
-;; Usage: build_unified.aln WORKDIR
+;; Builds the AlienOS unified kernel into WORKDIR: the verified unprivileged Alien-S leaf blob (60 leaves,
+;; x86-64 + AArch64 --strict-unpriv MIR dumps), the privileged D4a x86-64-only ISA leaf blob (6 leaves,
+;; matching the freestanding x86-64 guest; no unified-isa.a64.airdump is emitted; dual MIR gate: non-strict
+;; PASS + --strict-unpriv REJECT), the Ring-3 test ELFs, the kernel image, the kvm_unified VMM, the Linux
+;; syscall baseline and the VirtIO-Blk disk image with its disk.map manifest.
+;; Stale outputs (regular files and dangling symlinks) are removed before emission and after any failure.
+;; Usage: build_unified.aln WORKDIR | build_unified.aln --check-mir WORKDIR [VERIFIER]
 
 (import sh :as sh)
 (import str :as s)
@@ -11,21 +14,48 @@
 (def- src ((name str)) -> str
   (cat "examples/alien_os/unified_x64/" name))
 
-;; Requires a successful process and preserves compiler, assembler and linker diagnostics.
-(def- run-ok ((argv (list str))) -> bool (!exec !io)
-  (let ((r (sh/exec-cmd argv "")))
-    (if (= (at r 0) 0) t
+;; Requires a successful bounded process and preserves compiler, assembler and linker diagnostics.
+(def- run-ok ((argv (list str)) (secs i64)) -> bool (!fs-ro !exec !io)
+  (let ((r (sh/exec-timeout secs nil argv "")))
+    (if (fx= (at r 0) 0) t
       (progn (print-err (cat "FAIL: " (str argv) "\n" (at r 1) (at r 2))) nil))))
 
-;; Runs one emitter entry point and requires its "ok"/"OK" result.
-(def- emit-call ((exe str) (fn str) (args (list str))) -> bool (!exec !io)
-  (let* ((r (sh/exec-cmd (list exe "--call" fn "--args" (str args)) ""))
+;; Runs one emitter entry point (bounded) and requires its "ok"/"OK" result.
+(def- emit-call ((exe str) (fn str) (args (list str))) -> bool (!fs-ro !exec !io)
+  (let* ((r (sh/exec-timeout 300 nil (list exe "--call" fn "--args" (str args)) ""))
          (out (s/rstrip-nl (at r 1))))
-    (if (and (= (at r 0) 0) (or (equal out "\"ok\"") (equal out "\"OK\""))) t
+    (if (and (fx= (at r 0) 0) (or (equal out "\"ok\"") (equal out "\"OK\""))) t
       (progn (print-err (cat "FAIL: " fn ": " (at r 1) (at r 2))) nil))))
 
-;; Compiles the emitter (compiler + S1 leaves + KVM inliner + smp_net leaves + unified leaves) and emits the
-;; leaf blob, its assembler wrapper, the leaf map and both MIR dumps.
+;; Every file this build writes into WORKDIR; all of them are unlinked before emission and on failure.
+(def- outputs () -> (list str)
+  (list "emitter.aln" "emitter" "unified-leaves.elf" "unified-leaves.elf.map" "unified-leaves.S"
+        "unified-leaves.x64.airdump" "unified-leaves.a64.airdump" "unified-leaves.o" "unified-isa.elf"
+        "unified-isa.elf.map" "unified-isa.S" "unified-isa.x64.airdump" "unified-isa.o"
+        "capstone-leaves.elf" "capstone-leaves.elf.map" "capstone-leaves.S"
+        "capstone-leaves.x64.airdump" "capstone-leaves.a64.airdump" "capstone-leaves.o"
+        "capstone_policy_tables.h" "user_start.o" "user_fpu.o"
+        "u_bench.o" "u_fpu.o" "u_spawner.o" "u_child.o" "u_irqio.o" "u_mover.o" "u_rogue.o" "bench.elf" "fpu.elf"
+        "spawner.elf" "child.elf" "irqio.elf" "mover.elf" "rogue.elf"
+        "u_cap_init.o" "u_cap_blk.o" "u_cap_files.o" "u_cap_probe.o" "u_cap_display.o" "u_cap_alienpic.o"
+        "u_cap_nic.o" "u_cap_alienai.o"
+        "cap_init.elf" "cap_blk.elf" "cap_files.elf" "cap_probe.elf" "cap_display.elf" "cap_alienpic.elf"
+        "cap_nic.elf" "cap_alienai.elf"
+        "k_kernel.o" "k_kdomain.o" "k_kdev.o" "k_kdev_test.o" "k_kshell.o" "k_kcapstone.o" "k_kcapstone_test.o"
+        "k_knetbroker.o" "k_knetbroker_test.o"
+        "entry.o" "user_images.o" "unified.elf" "unified_test.elf" "kvm_unified" "linux_baseline" "disk.img" "disk.map"))
+
+;; Unlinks regular files and dangling symlinks across all outputs (sys-lstat sees dangling links), attempting
+;; every entry even if one fails.
+(def- rm-stale ((work str) (names (list str)) (ok bool)) -> bool (!fs-ro !fs !io)
+  (if (null names) ok
+    (let* ((p (cat work "/" (car names)))
+           (removed (or (null (sys-lstat p)) (eq (sys-unlink p) t))))
+      (if (not removed) (print-err (cat "FAIL: cannot remove stale build output " p)))
+      (rm-stale work (cdr names) (and ok removed)))))
+
+;; Compiles the emitter and emits both the unprivileged leaf blob (x64 + A64 dumps), the D4a ISA leaf blob,
+;; and the Capstone Wave 1+2 leaf blob (x64 + A64 dumps).
 (def- build-leaves ((work str)) -> bool (!fs-ro !fs !io !exec)
   (let* ((emit-src (cat work "/emitter.aln"))
          (exe (cat work "/emitter"))
@@ -35,12 +65,317 @@
                                  (read-file "bench/alien_os/kvm/kvm_os_inline.aln") "\n"
                                  (read-file "bench/alien_os/kvm/kvm_os_kernels.aln") "\n"
                                  (read-file "examples/alien_os/smp_net_x64/net_emit.aln") "\n"
-                                 (read-file (src "kernel_emit.aln")) "\n")))))
+                                 (read-file (src "virtio_gpu_input.aln")) "\n"
+                                 (read-file (src "kernel_emit.aln")) "\n"
+                                 (read-file (src "capstone_net_leaves.aln")) "\n"
+                                 (read-file (src "capstone_leaves.aln")) "\n")))))
     (and (run-ok (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
-                       "--aln-file-arg" emit-src "--out-elf" exe))
+                       "--aln-file-arg" emit-src "--out-elf" exe)
+                 600)
          (emit-call exe "xa-uk-emit" (list (cat work "/unified-leaves.elf") (cat work "/unified-leaves.S")
                                            (cat work "/unified-leaves.x64.airdump")))
-         (emit-call exe "xa-uk-emit-a64-dump" (list (cat work "/unified-leaves.a64.airdump"))))))
+         (emit-call exe "xa-uk-emit-a64-dump" (list (cat work "/unified-leaves.a64.airdump")))
+         (emit-call exe "xa-uk-emit-isa" (list (cat work "/unified-isa.elf") (cat work "/unified-isa.S")
+                                               (cat work "/unified-isa.x64.airdump")))
+         (emit-call exe "xa-capstone-emit" (list (cat work "/capstone-leaves.elf") (cat work "/capstone-leaves.S")
+                                                 (cat work "/capstone-leaves.x64.airdump")))
+         (emit-call exe "xa-capstone-emit-a64-dump" (list (cat work "/capstone-leaves.a64.airdump"))))))
+
+;; Expected leaf counts for the unprivileged module, privileged D4a x86-64 ISA module, and Capstone Wave 1-3 module.
+(def- want-leaf-fns () -> i64 60)
+(def- want-isa-fns () -> i64 6)
+(def- want-capstone-fns () -> i64 56)
+
+;; Exact ordered D4a ISA exports emitted by xa-uk-isa-src in kernel_emit.aln.
+(def- expected-isa-exports () -> (list str)
+  (list "uk_in8" "uk_out8" "uk_out16" "uk_rdtsc" "uk_rdmsr" "uk_wrmsr"))
+
+;; Exact 56 Capstone Wave 1-3 exports emitted by xa-capstone-mod-src in capstone_leaves.aln.
+(def- expected-capstone-exports () -> (list str)
+  (list "sha256_init_k0" "sha256_init_k1" "sha256_init" "sha256_compress" "sha256_update" "sha256_final"
+        "cap_sha256" "cap_aosb1_leaf" "cap_aosb1_node" "cap_crc32c" "aosc_slot_ok" "cap_aosc_valid"
+        "cap_aosc_check" "cap_aosslot1_frame_check" "cap_ba_release_admit" "cap_egress_allowed"
+        "ipc_ring_push32" "ipc_take32" "ipc_retire32" "sha512_init_k0" "sha512_init_k1" "sha512_init_k2"
+        "sha512_init_k3" "sha512_init" "sha512_compress" "sha512_update" "sha512_final" "fe_set_u"
+        "fe_copy" "fe_carry" "fe_add" "fe_sub" "fe_mul" "fe_pack" "fe_eq" "fe_pow2523" "ed_load_fe_consts"
+        "ed_load_base_l" "ed_scalar_lt_l" "ed_mod_l" "pt_add" "pt_scalarmult" "ed_decode_valid"
+        "cap_ed25519_verify" "cap_ui_commit_allowed" "cap_ui_consent_admit" "cap_ui_activation_ok"
+        "capstone_consent_mint_admit"
+        "os_net_zone_v4" "os_net_zone_ok" "os_net_prov_ok"
+        "os_net_dial_allowed_core" "os_net_tx_chunk_ok" "os_net_rx_chunk_ok"
+        "capstone_export_tx_ok" "capstone_export_admit"))
+
+;; Checks a fixed proper-list length without trusting arbitrary parsed S-expressions.
+(def- list-size-p ((value any) (n i64)) -> bool
+  (if (fx= n 0) (null value) (and (pairp value) (list-size-p (cdr value) (fx- n 1)))))
+
+;; Sorted unique function names of parsed dump entries, or nil on a wrong prefix, duplicate or malformed entry.
+(def- mir-names ((entries any) (prefix str) (acc (list str))) -> (list str)
+  (cond
+    ((null entries) (s/sort-strings acc))
+    ((not (pairp entries)) nil)
+    (t
+     (let ((entry (car entries)))
+       (if (and (pairp entry) (stringp (car entry)) (s/starts-with (car entry) prefix))
+         (let ((name (sub (car entry) (len prefix) (len (car entry)))))
+           (if (or (equal name "") (member name acc)) nil
+             (mir-names (cdr entries) prefix (cons name acc))))
+         nil)))))
+
+;; Parses one MIR dump form of the expected architecture and returns its sorted function names, or nil.
+(def- dump-names ((path str) (x64 bool)) -> (list str) !fs-ro
+  (if (not (sh/file-p path)) nil
+    (let* ((parsed (try-parse-lisp (read-file path)))
+           (forms (at parsed 1))
+           (form (if (pairp forms) (car forms) nil)))
+      (if (and (eq (at parsed 0) 'ok) (pairp form) (null (cdr forms))
+               (if x64
+                 (eq (car form) 'xa-air-mir-dump)
+                 (or (eq (car form) 'xa-air-a64-mir-dump) (eq (car form) 'xa-air-a64-mir-dump-v2)))
+               (list-size-p form 5))
+        (mir-names (nth 4 form) (if x64 "xfn:" "") nil)
+        nil))))
+
+;; Collects trimmed lines starting with `prefix`, with the prefix stripped, in file order.
+(def- wrapper-fields ((lines (list str)) (prefix str) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let ((ln (s/trim (car lines))))
+      (wrapper-fields (cdr lines) prefix
+        (if (s/starts-with ln prefix) (cons (s/trim (sub ln (len prefix) (len ln))) acc) acc)))))
+
+;; Extracts the single `.incbin "<elf>",OFF,SIZE` span inside `wrapper` as #(off size), or nil.
+(def- incbin-span ((wrapper str) (elf-name str) (file-size i64)) -> (? (vec i64))
+  (let* ((fields (wrapper-fields (s/split-lines wrapper) ".incbin " nil))
+         (parts (if (fx= (length fields) 1) (s/split-char (car fields) ",") nil))
+         (off (if (fx= (length parts) 3) (s/parse-uint (nth 1 parts)) nil))
+         (size (if (fx= (length parts) 3) (s/parse-uint (nth 2 parts)) nil)))
+    (if (and off size (equal (car parts) (cat "\"" elf-name "\"")) (or (fx= off 176) (fx= off 192)) (fx> size 0)
+             (fx<= off file-size) (fx<= size (fx- file-size off)))
+      (vec off size)
+      nil)))
+
+;; Parses `name offset` lines with strictly increasing in-blob offsets; nil on any malformed or unordered line.
+(def- parse-map-loop ((lines (list str)) (size i64) (prev i64) (acc (list pair))) -> (list pair)
+  (if (null lines) (reverse acc)
+    (let* ((parts (s/split-ws (car lines)))
+           (two (fx= (length parts) 2))
+           (name (if two (car parts) ""))
+           (off (if two (s/parse-uint (cadr parts)) nil)))
+      (if (and (fx> (len name) 0) off (fx> off prev) (fx< off size))
+        (parse-map-loop (cdr lines) size off (cons (cons name off) acc))
+        nil))))
+
+;; Renders parsed map entries back to the canonical `name offset\n` text the emitter writes.
+(def- render-map ((entries (list pair)) (acc str)) -> str
+  (if (null entries) acc
+    (render-map (cdr entries) (cat acc (car (car entries)) " " (str (cdr (car entries))) "\n"))))
+
+;; Symbol names of a parsed (name . offset) map, in file order.
+(def- map-names ((entries (list pair)) (acc (list str))) -> (list str)
+  (if (null entries) (reverse acc) (map-names (cdr entries) (cons (car (car entries)) acc))))
+
+;; Exact symbol offset in a parsed map, or -1 when absent.
+(def- map-lookup ((entries (list pair)) (sym str)) -> i64
+  (cond
+    ((null entries) -1)
+    ((equal (car (car entries)) sym) (cdr (car entries)))
+    (t (map-lookup (cdr entries) sym))))
+
+;; Validates that the leaf map is canonical, names exactly the verified MIR leaves and stays inside the blob.
+(def- leaf-map ((path str) (size i64) (names (list str))) -> (list pair) !fs-ro
+  (let* ((text (if (sh/file-p path) (read-file path) ""))
+         (entries (parse-map-loop (s/split-lines text) size -1 nil)))
+    (if (and (pairp entries) (equal (render-map entries "") text)
+             (equal (s/sort-strings (map-names entries nil)) names))
+      entries
+      nil)))
+
+;; Emits `.globl NAME\n.set NAME, <sym>+OFF\n` stanzas for `exports`, each at its map offset; nil if unmapped.
+(def- export-stanzas ((exports (list str)) (sym str) (lmap (list pair)) (acc str)) -> (? str)
+  (if (null exports) acc
+    (let ((off (map-lookup lmap (car exports))))
+      (if (fx< off 0) nil
+        (export-stanzas (cdr exports) sym lmap
+          (cat acc ".globl " (car exports) "\n.set " (car exports) ", " sym "+" (str off) "\n"))))))
+
+;; Canonical wrapper text for the 60 unprivileged leaves.
+(def- canonical-leaves-wrapper ((blob any) (lmap (list pair))) -> (? str)
+  (let ((body (export-stanzas (map-names lmap nil) "unified_leaves" lmap "")))
+    (if (null body) nil
+      (cat ".globl __alien_leaves_vma\n.set __alien_leaves_vma, " (str (fx+ 4194304 (at blob 0))) "\n"
+           ".section .alien.leaves,\"ax\",@progbits\nunified_leaves:\n"
+           ".incbin \"unified-leaves.elf\"," (str (at blob 0)) "," (str (at blob 1)) "\n"
+           ".section .note.GNU-stack,\"\",@progbits\n" body))))
+
+;; Canonical wrapper text for the 6 privileged D4a x86-64 ISA leaves.
+(def- canonical-isa-wrapper ((blob any) (lmap (list pair))) -> (? str)
+  (let ((body (export-stanzas (expected-isa-exports) "unified_isa" lmap "")))
+    (if (null body) nil
+      (cat ".section .alien.isa,\"ax\",@progbits\n.balign 16\nunified_isa:\n"
+           ".incbin \"unified-isa.elf\"," (str (at blob 0)) "," (str (at blob 1)) "\n"
+           ".section .note.GNU-stack,\"\",@progbits\n" body))))
+
+;; Canonical wrapper text for the 48 unprivileged Capstone Wave 1+2 leaves.
+(def- canonical-capstone-wrapper ((blob any) (lmap (list pair))) -> (? str)
+  (let ((body (export-stanzas (map-names lmap nil) "capstone_leaves" lmap "")))
+    (if (null body) nil
+      (cat ".globl __alien_capstone_leaves_vma\n.set __alien_capstone_leaves_vma, " (str (fx+ 4194304 (at blob 0))) "\n"
+           ".section .alien.capstone,\"ax\",@progbits\ncapstone_leaves:\n"
+           ".incbin \"capstone-leaves.elf\"," (str (at blob 0)) "," (str (at blob 1)) "\n"
+           ".section .note.GNU-stack,\"\",@progbits\n" body))))
+
+;; First line where `got` departs from `want`, for a precise wrapper diagnostic ("" when identical).
+(def- first-line-diff ((want (list str)) (got (list str))) -> str
+  (cond
+    ((and (null want) (null got)) "")
+    ((null got) (cat "missing line `" (car want) "`"))
+    ((null want) (cat "extra line `" (car got) "`"))
+    ((not (equal (car want) (car got))) (cat "line `" (car got) "` (want `" (car want) "`)"))
+    (t (first-line-diff (cdr want) (cdr got)))))
+
+;; True when raw stdout is exactly `IR-VERIFY PASS (<ms> ms):` + meta + `<insts>\n` at offset 0.
+(def- verify-pass-p ((raw str) (meta str)) -> bool
+  (let* ((head "IR-VERIFY PASS (")
+         (ms-end (string-find raw " ms):" 0))
+         (meta-at (fx+ ms-end 5))
+         (tail-at (fx+ meta-at (len meta))))
+    (and (s/starts-with raw head) (fx> ms-end (len head)) (s/digits-p (sub raw (len head) ms-end))
+         (s/ends-with raw "\n") (fx< tail-at (fx- (len raw) 1))
+         (equal (sub raw meta-at tail-at) meta) (s/digits-p (sub raw tail-at (fx- (len raw) 1))))))
+
+;; Runs `verifier` (with or without --strict-unpriv) and requires an anchored raw-stdout PASS for `want-n` leaves.
+(def- verify-dump ((verifier str) (path str) (strict bool) (want-n i64) (label str)) -> str (!fs-ro !exec)
+  (let* ((argv (if strict (list verifier "--strict-unpriv" "--air-file" path) (list verifier "--air-file" path)))
+         (r (sh/exec-timeout 120 nil argv ""))
+         (meta (cat " air-file=" path " air_fns=0 mir_fns=" (str want-n) " mir_insts=")))
+    (if (and (fx= (at r 0) 0) (verify-pass-p (at r 1) meta)) ""
+      (cat label " MIR " (if strict "--strict-unpriv " "") "did not pass " (str want-n) "/" (str want-n) ": rc="
+           (str (at r 0)) " stdout=" (str (s/rstrip-nl (at r 1))) " stderr=" (s/trim (at r 2))))))
+
+;; Requires `verifier --strict-unpriv` to reject a privileged ISA dump with a normal non-zero exit (neither
+;; timeout 124 nor signal >= 128), no PASS anchor, and the verifier's privileged-op diagnostic.
+(def- verify-isa-unpriv-reject ((verifier str) (path str)) -> str (!fs-ro !exec)
+  (let* ((r (sh/exec-timeout 120 nil (list verifier "--strict-unpriv" "--air-file" path) ""))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2))
+         (both (cat out err))
+         (ok (and (fx> rc 0) (not (fx= rc 124)) (fx< rc 128) (not (s/starts-with out "IR-VERIFY PASS ("))
+                  (s/contains both "IR-VERIFY FAIL (")
+                  (s/contains both "forbidden privileged ISA op under --strict-unpriv:"))))
+    (if ok ""
+      (cat "D4a ISA MIR --strict-unpriv did not report privileged-op rejection: rc=" (str rc) " stdout="
+           (str (s/rstrip-nl out)) " stderr=" (s/trim err)))))
+
+;; Checks map + canonical wrapper parity for one emitted blob (`kind` is 'leaves, 'isa, or 'capstone).
+(def- blob-parity ((work str) (stem str) (names (list str)) (want-n i64) (kind sym)) -> str !fs-ro
+  (let* ((w-path (cat work "/" stem ".S"))
+         (e-path (cat work "/" stem ".elf"))
+         (m-path (cat work "/" stem ".elf.map"))
+         (wrapper (if (sh/file-p w-path) (read-file w-path) ""))
+         (blob (incbin-span wrapper (cat stem ".elf") (if (sh/file-p e-path) (sh/file-size e-path) 0)))
+         (lmap (if blob (leaf-map m-path (at blob 1) names) nil))
+         (want (if lmap
+                 (cond
+                   ((eq kind 'isa) (canonical-isa-wrapper blob lmap))
+                   ((eq kind 'capstone) (canonical-capstone-wrapper blob lmap))
+                   (t (canonical-leaves-wrapper blob lmap)))
+                 nil)))
+    (cond
+      ((fx= (len wrapper) 0) (cat "wrapper export parity: missing assembler wrapper " w-path))
+      ((null blob) (cat "wrapper export parity: missing blob or bad .incbin span for " stem ".elf"))
+      ((null lmap) (cat "leaf map parity: " stem ".elf.map is missing, malformed, unordered or not the "
+                        (str want-n) " MIR leaves"))
+      ((null want) (cat "wrapper export parity: an export has no leaf map entry in " stem ".elf.map"))
+      ((not (equal wrapper want))
+       (cat "wrapper export parity: " stem ".S is not canonical for its leaf map: "
+            (first-line-diff (s/split-lines want) (s/split-lines wrapper))))
+      (t ""))))
+
+;; Runs the D4a privileged ISA portion of the MIR gate (x86-64-only, matching the freestanding x86-64 guest;
+;; unified-isa.a64.airdump must not be emitted): 6/6 structural parse, map/wrapper parity, non-strict PASS,
+;; and --strict-unpriv privileged-op REJECT.
+(def- isa-gate ((work str) (verifier str)) -> str (!fs-ro !exec)
+  (let* ((p (cat work "/unified-isa.x64.airdump"))
+         (a64 (cat work "/unified-isa.a64.airdump"))
+         (names (dump-names p t))
+         (want (s/sort-strings (expected-isa-exports))))
+    (cond
+      ((not (null (sys-lstat a64))) "unexpected unified-isa.a64.airdump: unified-isa is x86-64-only")
+      ((or (null names) (not (equal names want)))
+       (cat "D4a ISA MIR dump is missing, malformed or does not hold the " (str (want-isa-fns)) " ISA leaves"))
+      (t
+       (let ((par (blob-parity work "unified-isa" names (want-isa-fns) 'isa)))
+         (if (fx> (len par) 0) par
+           (let ((vp (verify-dump verifier p nil (want-isa-fns) "D4a ISA x86-64")))
+             (if (fx> (len vp) 0) vp (verify-isa-unpriv-reject verifier p)))))))))
+
+;; Anchored Capstone MIR gate: 48/48 x86-64 == AArch64 == expected-capstone-exports structural parity,
+;; canonical map/wrapper parity, and anchored --strict-unpriv verify-dump on both targets.
+(def- capstone-mir-gate ((work str) (verifier str)) -> str (!fs-ro !exec)
+  (let* ((xp (cat work "/capstone-leaves.x64.airdump"))
+         (ap (cat work "/capstone-leaves.a64.airdump"))
+         (xs (dump-names xp t))
+         (as (dump-names ap nil))
+         (want (s/sort-strings (expected-capstone-exports)))
+         (nw (want-capstone-fns)))
+    (cond
+      ((or (null xs) (null as)) "missing or malformed Capstone x86-64 or AArch64 MIR dump")
+      ((not (and (fx= (length xs) nw) (equal xs as) (equal xs want)))
+       (cat "Capstone x86-64 (" (str (length xs)) ") and AArch64 (" (str (length as))
+            ") dumps do not match the expected " (str nw) " leaves"))
+      (t
+       (let ((par (blob-parity work "capstone-leaves" xs nw 'capstone)))
+         (if (fx> (len par) 0) par
+           (let ((vx (verify-dump verifier xp t nw "Capstone x86-64")))
+             (if (fx> (len vx) 0) vx (verify-dump verifier ap t nw "Capstone AArch64")))))))))
+
+;; True when any Capstone leaf artifact exists in WORKDIR (so --check-mir verifies Capstone on full workdirs
+;; while legacy 9-file --check-mir fixtures in run_os_unified_test.aln continue to check the 9 legacy files).
+(def- has-capstone-artifacts ((work str)) -> bool !fs-ro
+  (or (not (null (sys-lstat (cat work "/capstone-leaves.x64.airdump"))))
+      (not (null (sys-lstat (cat work "/capstone-leaves.a64.airdump"))))
+      (not (null (sys-lstat (cat work "/capstone-leaves.S"))))
+      (not (null (sys-lstat (cat work "/capstone-leaves.elf"))))
+      (not (null (sys-lstat (cat work "/capstone-leaves.elf.map"))))))
+
+;; Full MIR gate: 60/60 unprivileged x86-64 + AArch64 --strict-unpriv + 6/6 privileged D4a ISA dual gate +
+;; canonical map/wrapper parity on both blobs. Returns "" on pass or the first failure reason.
+(def- mir-gate ((work str) (verifier str)) -> str (!fs-ro !exec)
+  (let* ((x-path (cat work "/unified-leaves.x64.airdump"))
+         (a-path (cat work "/unified-leaves.a64.airdump"))
+         (xs (dump-names x-path t))
+         (as (dump-names a-path nil)))
+    (cond
+      ((not (and (fx> (len verifier) 0) (sh/exec-p verifier)))
+       (cat verifier " not found (build it with make): the MIR gate fails closed"))
+      ((or (null xs) (null as)) "missing or malformed x86-64 or AArch64 MIR dump")
+      ((not (and (fx= (length xs) (want-leaf-fns)) (equal xs as)))
+       (cat "x86-64 (" (str (length xs)) ") and AArch64 (" (str (length as)) ") dumps do not hold the same "
+            (str (want-leaf-fns)) " leaves"))
+      (t
+       (let ((par (blob-parity work "unified-leaves" xs (want-leaf-fns) 'leaves)))
+         (if (fx> (len par) 0) par
+           (let ((vx (verify-dump verifier x-path t (want-leaf-fns) "x86-64")))
+             (if (fx> (len vx) 0) vx
+               (let ((va (verify-dump verifier a-path t (want-leaf-fns) "AArch64")))
+                 (if (fx> (len va) 0) va (isa-gate work verifier)))))))))))
+
+;; Prints the gate verdict; checks legacy (60/60 + 6/6) and Capstone (48/48 when required or present).
+(def- report-gate ((work str) (verifier str) (require-cap bool)) -> bool (!fs-ro !exec !io)
+  (let* ((do-cap (or require-cap (has-capstone-artifacts work)))
+         (why-leg (mir-gate work verifier))
+         (why (if (and (fx= (len why-leg) 0) do-cap) (capstone-mir-gate work verifier) why-leg))
+         (nl (str (want-leaf-fns)))
+         (ni (str (want-isa-fns)))
+         (ne (str (fx+ (want-leaf-fns) (want-isa-fns))))
+         (nc (str (want-capstone-fns))))
+    (if (fx= (len why) 0)
+      (progn (print (cat "MIR-GATE PASS x64=" nl "/" nl " a64=" nl "/" nl " isa=" ni "/" ni " exports=" ne "/" ne
+                         " parity=ok"))
+             (if do-cap (print (cat "CAPSTONE-GATE PASS capstone=" nc "/" nc " parity=ok")))
+             t)
+      (progn (print-err (cat "FAIL: MIR gate: " why)) nil))))
 
 ;; Freestanding flags shared by the kernel and the Ring-3 programs (no libc, no PIC, general registers only).
 (def- base-flags () -> (list str)
@@ -56,22 +391,38 @@
   (list "bench" "fpu" "spawner" "child" "irqio" "mover" "rogue"))
 
 ;; Compiles and links one Ring-3 program per USER_KIND against the shared start-up and FPU objects.
-(def- build-user ((work str) (cc str) (ld str) (names (list str)) (k i64)) -> bool (!io !exec)
+(def- build-user ((work str) (cc str) (ld str) (names (list str)) (k i64)) -> bool (!fs-ro !io !exec)
   (if (null names) t
     (let* ((name (car names))
            (obj (cat work "/u_" name ".o")))
       (and (run-ok (append (list cc) (base-flags)
-                           (list (cat "-DUSER_KIND=" (str k)) "-c" (src "user_program.c") "-o" obj)))
+                           (list (cat "-DUSER_KIND=" (str k)) "-c" (src "user_program.c") "-o" obj))
+                   120)
            (run-ok (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000" "-T" (src "user.ld")
-                         "-o" (cat work "/" name ".elf") (cat work "/user_start.o") obj (cat work "/user_fpu.o")))
+                         "-o" (cat work "/" name ".elf") (cat work "/user_start.o") obj (cat work "/user_fpu.o"))
+                   120)
            (build-user work cc ld (cdr names) (fx+ k 1))))))
 
-;; Compiles the kernel C units with the kernel flags.
-(def- build-units ((work str) (cc str) (units (list str))) -> bool (!io !exec)
+;; Compiles and links the Capstone Wave 1+2 Ring-3 service ELFs.
+(def- build-cap-users ((work str) (cc str) (ld str) (names (list str))) -> bool (!fs-ro !io !exec)
+  (if (null names) t
+    (let* ((name (car names))
+           (obj (cat work "/u_cap_" name ".o")))
+      (and (run-ok (append (list cc) (base-flags)
+                           (list "-c" (src (cat "user_cap_" name ".c")) "-o" obj))
+                   120)
+           (run-ok (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000" "-T" (src "user.ld")
+                         "-o" (cat work "/cap_" name ".elf") (cat work "/user_start.o") obj)
+                   120)
+           (build-cap-users work cc ld (cdr names))))))
+
+;; Compiles the kernel C units with the kernel flags (including WORKDIR for generated capstone_policy_tables.h).
+(def- build-units ((work str) (cc str) (units (list str))) -> bool (!fs-ro !io !exec)
   (cond
     ((null units) t)
     ((run-ok (append (list cc) (kernel-flags)
-                     (list "-c" (src (cat (car units) ".c")) "-o" (cat work "/k_" (car units) ".o"))))
+                     (list "-I" work "-c" (src (cat (car units) ".c")) "-o" (cat work "/k_" (car units) ".o")))
+             120)
      (build-units work cc (cdr units)))
     (t nil)))
 
@@ -79,17 +430,46 @@
 (def- unit-objs ((work str) (units (list str))) -> (list str)
   (if (null units) nil (cons (cat work "/k_" (car units) ".o") (unit-objs work (cdr units)))))
 
-;; Kernel C units, assembly entry, embedded bench image and the verified leaves, linked by kernel.ld.
-(def- build-kernel ((work str) (cc str) (as str) (ld str)) -> bool (!io !exec)
-  (let ((units (list "kernel" "kdomain" "kdev" "kshell")))
-    (and (build-units work cc units)
-         (run-ok (list cc "-m64" "-c" (src "entry.S") "-o" (cat work "/entry.o")))
-         (run-ok (list as "--64" "-I" work "-o" (cat work "/user_images.o") (src "user_images.S")))
-         (run-ok (list as "--64" "-I" work "-o" (cat work "/unified-leaves.o") (cat work "/unified-leaves.S")))
+;; Kernel C units, assembly entry, embedded bench image and verified Alien-S leaf blobs, linked by kernel.ld.
+;; Produces clean release unified.elf (zero Wave-1 test hooks) AND unified_test.elf (-DCAPSTONE_W1_TESTS).
+(def- build-kernel ((work str) (cc str) (as str) (ld str)) -> bool (!fs-ro !io !exec)
+  (let ((base-units (list "kernel" "kdomain" "kshell"))
+        (rel-units (list "kernel" "kdomain" "kdev" "kshell" "kcapstone" "knetbroker")))
+    (and (run-ok (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                       "--emit-policy-header" (cat work "/capstone_policy_tables.h"))
+                 120)
+         (build-units work cc rel-units)
+         (run-ok (append (list cc) (kernel-flags)
+                         (list "-DCAPSTONE_W1_TESTS" "-I" work "-c" (src "kdev.c")
+                               "-o" (cat work "/k_kdev_test.o")))
+                 120)
+         (run-ok (append (list cc) (kernel-flags)
+                         (list "-DCAPSTONE_W1_TESTS" "-I" work "-c" (src "kcapstone.c")
+                               "-o" (cat work "/k_kcapstone_test.o")))
+                 120)
+         (run-ok (append (list cc) (kernel-flags)
+                         (list "-DCAPSTONE_W1_TESTS" "-I" work "-c" (src "knetbroker.c")
+                               "-o" (cat work "/k_knetbroker_test.o")))
+                 120)
+         (run-ok (list cc "-m64" "-c" (src "entry.S") "-o" (cat work "/entry.o")) 120)
+         (run-ok (list as "--64" "-I" work "-o" (cat work "/user_images.o") (src "user_images.S")) 120)
+         (run-ok (list as "--64" "-I" work "-o" (cat work "/unified-leaves.o") (cat work "/unified-leaves.S")) 120)
+         (run-ok (list as "--64" "-I" work "-o" (cat work "/unified-isa.o") (cat work "/unified-isa.S")) 120)
+         (run-ok (list as "--64" "-I" work "-o" (cat work "/capstone-leaves.o") (cat work "/capstone-leaves.S")) 120)
          (run-ok (append (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000" "-T"
                                (src "kernel.ld") "-o" (cat work "/unified.elf") (cat work "/entry.o"))
-                         (unit-objs work units)
-                         (list (cat work "/user_images.o") (cat work "/unified-leaves.o")))))))
+                         (unit-objs work rel-units)
+                         (list (cat work "/user_images.o") (cat work "/unified-leaves.o")
+                               (cat work "/unified-isa.o") (cat work "/capstone-leaves.o")))
+                 120)
+         (run-ok (append (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000" "-T"
+                               (src "kernel.ld") "-o" (cat work "/unified_test.elf") (cat work "/entry.o"))
+                         (unit-objs work base-units)
+                         (list (cat work "/k_kdev_test.o") (cat work "/k_kcapstone_test.o")
+                               (cat work "/k_knetbroker_test.o")
+                               (cat work "/user_images.o") (cat work "/unified-leaves.o")
+                               (cat work "/unified-isa.o") (cat work "/capstone-leaves.o")))
+                 120))))
 
 ;; Little-endian u64 bytes of a non-negative integer below 2^62.
 (def- le64 ((v i64)) -> str
@@ -178,32 +558,74 @@
         t))))
 
 ;; Host programs: the VMM (strict warnings) and the Linux syscall/yield baseline.
-(def- build-host ((work str) (cc str)) -> bool (!io !exec)
+(def- build-host ((work str) (cc str)) -> bool (!fs-ro !io !exec)
   (and (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" (src "kvm_unified.c")
-                     "-o" (cat work "/kvm_unified")))
+                     "-o" (cat work "/kvm_unified"))
+               120)
        (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (src "linux_baseline.c")
-                     "-o" (cat work "/linux_baseline")))))
+                     "-o" (cat work "/linux_baseline"))
+               120)))
 
-;; Prints a skip only for a missing build prerequisite; any build or emission failure is an error.
-(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
-  (let* ((args (cdr (sys-argv)))
-         (cc (sh/which "cc"))
-         (as (sh/which "as"))
-         (ld (sh/which "ld")))
+;; Canonicalizes a work directory argument lexically and via readlink when possible; nil on invalid/root paths.
+(def- canon-workdir ((d str)) -> (? str) (!fs-ro !exec)
+  (let* ((lex (sh/abs-path d))
+         (rp (if (and lex (not (equal lex "/"))) (sh/realpath lex) nil)))
     (cond
-      ((or (null args) (not (null (cdr args)))) (print-err "usage: build_unified.aln WORKDIR") 2)
+      ((or (null lex) (equal lex "/")) nil)
+      ((and rp (equal rp "/")) nil)
+      (rp rp)
+      (t lex))))
+
+;; Gate-only mode for regression tests: re-checks artifacts in WORKDIR against VERIFIER.
+(def- check-mir-main ((args (list str))) -> i64 (!fs-ro !exec !io)
+  (let ((work (if (and (pairp args) (null (cdr (cdr args))) (not (equal (car args) "")))
+                (canon-workdir (car args))
+                nil)))
+    (cond
+      ((null work) (progn (print-err "usage: build_unified.aln --check-mir WORKDIR [VERIFIER]") 2))
+      ((report-gate work (if (pairp (cdr args)) (car (cdr args)) "build/alien-ir-verify") nil) 0)
+      (t 1))))
+
+;; Clears every stale output first, skips (exit 77) only on a missing prerequisite, and cleans partial outputs
+;; again when any build, emission or MIR-gate step fails.
+(def- build-clean ((work str)) -> i64 (!fs-ro !fs !io !exec)
+  (let ((cc (sh/which "cc")) (as (sh/which "as")) (ld (sh/which "ld")))
+    (cond
+      ((not (rm-stale work (outputs) t)) 1)
       ((not (sh/exec-p "build/alien-compiler")) (print "[SKIP] unified build: build/alien-compiler not found") 77)
+      ((not (sh/exec-p "build/alien-ir-verify"))
+       (print-err "FAIL: MIR gate: build/alien-ir-verify not found (build it with make): the MIR gate fails closed") 1)
       ((not cc) (print "[SKIP] unified build: cc not found") 77)
       ((not as) (print "[SKIP] unified build: as not found") 77)
       ((not ld) (print "[SKIP] unified build: ld not found") 77)
-      ((not (sh/mkdir-p (car args))) (print-err "FAIL: cannot create work directory") 1)
+      ((not (sh/sys-which "timeout")) (print "[SKIP] unified build: timeout not found") 77)
+      ((and (build-leaves work)
+            (report-gate work "build/alien-ir-verify" t)
+            (run-ok (list cc "-m64" "-c" (src "user_start.S") "-o" (cat work "/user_start.o")) 120)
+            (run-ok (list cc "-m64" "-c" (src "user_fpu.S") "-o" (cat work "/user_fpu.o")) 120)
+            (build-user work cc ld (user-kinds) 0)
+            (build-cap-users work cc ld (list "init" "blk" "files" "probe" "display" "alienpic" "nic" "alienai"))
+            (build-kernel work cc as ld)
+            (build-host work cc)
+            (build-disk work))
+       0)
+      (t (rm-stale work (outputs) t) 1))))
+
+;; Dispatches gate-only `--check-mir` or a full clean, MIR-gated build into WORKDIR.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((and (pairp args) (equal (car args) "--check-mir")) (check-mir-main (cdr args)))
+      ((or (null args) (not (null (cdr args))) (s/starts-with (car args) "-") (equal (car args) ""))
+       (print-err "usage: build_unified.aln WORKDIR | build_unified.aln --check-mir WORKDIR [VERIFIER]") 2)
       (t
-       (let ((work (if (equal (sub (car args) 0 1) "/") (car args) (cat (sys-getcwd) "/" (car args)))))
-         (if (and (build-leaves work)
-                  (run-ok (list cc "-m64" "-c" (src "user_start.S") "-o" (cat work "/user_start.o")))
-                  (run-ok (list cc "-m64" "-c" (src "user_fpu.S") "-o" (cat work "/user_fpu.o")))
-                  (build-user work cc ld (user-kinds) 0)
-                  (build-kernel work cc as ld)
-                  (build-host work cc)
-                  (build-disk work))
-           0 1))))))
+       (let ((work (canon-workdir (car args))))
+         (cond
+           ((null work)
+            (print-err "usage: build_unified.aln WORKDIR | build_unified.aln --check-mir WORKDIR [VERIFIER]") 2)
+           ((not (sh/mkdir-p work)) (print-err "FAIL: cannot create work directory") 1)
+           (t
+            (let ((real (or (sh/realpath-existing work) work)))
+              (if (equal real "/")
+                (progn (print-err "FAIL: work directory resolves to /") 2)
+                (build-clean real))))))))))

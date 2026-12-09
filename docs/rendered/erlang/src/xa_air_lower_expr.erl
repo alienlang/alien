@@ -327,6 +327,7 @@ xa_air_l_eval_call_control(Hd, Hn, Argc, Args, Env, FnSigs, InTail, WantMv, Kstk
                                 Bre = xa_air_l_fresh_blk("els_", al_cdr(Brt)),
                                 ElsB = al_car(Bre),
                                 St1 = xa_air_opt_kb_sp_guard(Tst, Env, ThnB, al_cdr(Bre)),
+                                Vg = xa_vlin_sv_if_guard(Tst, Env, FnSigs, St1),
                                 xa_air_l_eval_cond(
                                     Tst,
                                     Env,
@@ -334,7 +335,7 @@ xa_air_l_eval_call_control(Hd, Hn, Argc, Args, Env, FnSigs, InTail, WantMv, Kstk
                                     ElsB,
                                     true,
                                     true,
-                                    al_cons(['if-after-test', ThnB, ElsB, Thn, Els, Env, InTail, WantMv], Kstk),
+                                    al_cons(['if-after-test', ThnB, ElsB, Thn, Els, Env, InTail, WantMv, Vg], Kstk),
                                     St1
                                 )
                         end;
@@ -690,7 +691,9 @@ xa_air_l_eval_call_planned(Hd, Hn, Argc, Args, Env, FnSigs, InTail, WantMv, Kstk
                                                                 false -> case (((Tag =:= 'prim-h') orelse (Tag =:= 'prim-call-rt')) andalso
                                                                     ((Argc =:= 3) orelse
                                                                         al_truthy(string_eq_at(xa_bi_name(Hn), 0, "strbuf-")) orelse
-                                                                        (xa_air_l_ro_upd_idx(xa_bi_name(Hn), Argc) >= 0)) andalso
+                                                                        (xa_air_l_ro_upd_idx(xa_bi_name(Hn), Argc) >= 0) orelse
+                                                                        ((Argc =:= 4) andalso (xa_bi_name(Hn) =:= "u8-vec-fill")) orelse
+                                                                        ((Argc =:= 5) andalso (xa_bi_name(Hn) =:= "u8-vec-copy-str-2d"))) andalso
                                                                     (not al_null(xa_air_l_fbip_upd_lbl(Hn, Args, Env, St)))) of
                                                                     true -> xa_air_l_eval_args(
                                                                         Args,
@@ -951,37 +954,47 @@ xa_air_l_uniq_fresh_base(Bn, Argc) ->
 
 %% Index of the packed vector an in-place SIMD builtin updates and returns (the trailing out f64-vec of the f32
 %% gather-dot builtins, the leading f64-vec of the f64 beam builtins and beam step, the leading i32-vec of the
-%% diversity selection), else -1.
+%% diversity selection, the destination u8-vec of `u8-vec-blit-2d`), else -1.
 xa_air_l_ro_upd_idx(Bn, Argc) ->
     case ((Argc =:= 8) andalso (Bn =:= "f32-vec-dot-batch")) of
         true -> 7;
-        false -> case ((Argc =:= 7) andalso (Bn =:= "f32-vec-dot-rows")) of
-            true -> 6;
-            false -> case ((Argc =:= 6) andalso ((Bn =:= "u8-vec-hamming-rows") orelse (Bn =:= "u8-vec-adc-rows"))) of
-                true -> 5;
-                false -> case (((Argc =:= 4) andalso (Bn =:= "f64-beam-reset")) orelse
-                    ((Argc =:= 7) andalso (Bn =:= "f64-beam-merge")) orelse
-                    ((Argc =:= 2) andalso (Bn =:= "f64-beam-pop")) orelse
-                    ((Argc =:= 3) andalso (Bn =:= "f64-beam-sort")) orelse
-                    ((Argc =:= 10) andalso (Bn =:= "f32-vec-rng-select")) orelse
-                    ((Argc =:= 10) andalso (Bn =:= "f32-beam-step")) orelse
-                    ((Argc =:= 10) andalso (Bn =:= "f32-beam-search")) orelse
-                    ((Argc =:= 4) andalso ((Bn =:= "i64-vec-ntt") orelse (Bn =:= "i64-vec-pqmul")))) of
-                    true -> 0;
-                    false -> -1
+        false -> case ((Argc =:= 8) andalso (Bn =:= "u8-vec-blit-2d")) of
+            true -> 0;
+            false -> case ((Argc =:= 5) andalso (Bn =:= "u8-vec-copy")) of
+                true -> 0;
+                false -> case ((Argc =:= 7) andalso (Bn =:= "f32-vec-dot-rows")) of
+                    true -> 6;
+                    false -> case ((Argc =:= 6) andalso ((Bn =:= "u8-vec-hamming-rows") orelse (Bn =:= "u8-vec-adc-rows"))) of
+                        true -> 5;
+                        false -> case (((Argc =:= 4) andalso (Bn =:= "f64-beam-reset")) orelse
+                            ((Argc =:= 7) andalso (Bn =:= "f64-beam-merge")) orelse
+                            ((Argc =:= 2) andalso (Bn =:= "f64-beam-pop")) orelse
+                            ((Argc =:= 3) andalso (Bn =:= "f64-beam-sort")) orelse
+                            ((Argc =:= 10) andalso (Bn =:= "f32-vec-rng-select")) orelse
+                            ((Argc =:= 10) andalso (Bn =:= "f32-beam-step")) orelse
+                            ((Argc =:= 10) andalso (Bn =:= "f32-beam-search")) orelse
+                            ((Argc =:= 4) andalso
+                                ((Bn =:= "i64-vec-ntt") orelse (Bn =:= "i64-vec-pqmul") orelse (Bn =:= "i64-vec-ecc")))) of
+                            true -> 0;
+                            false -> -1
+                        end
+                    end
                 end
             end
         end
     end.
 
 %% Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
-%% `i64-vec-ntt` and `i64-vec-pqmul`, else f64-vec.
+%% `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
 xa_air_l_ro_upd_base(Bn) ->
     case (Bn =:= "f32-vec-rng-select") of
         true -> "i32-vec";
-        false -> case ((Bn =:= "i64-vec-ntt") orelse (Bn =:= "i64-vec-pqmul")) of
-            true -> "i64-vec";
-            false -> "f64-vec"
+        false -> case ((Bn =:= "u8-vec-blit-2d") orelse (Bn =:= "u8-vec-copy")) of
+            true -> "u8-vec";
+            false -> case ((Bn =:= "i64-vec-ntt") orelse (Bn =:= "i64-vec-pqmul") orelse (Bn =:= "i64-vec-ecc")) of
+                true -> "i64-vec";
+                false -> "f64-vec"
+            end
         end
     end.
 
@@ -1001,11 +1014,20 @@ xa_air_l_uniq_upd_idx(Bn, Argc) ->
                         (Bn =:= "f32-vec-set") orelse
                         (Bn =:= "i32-vec-set") orelse
                         (Bn =:= "u8-vec-set") orelse
+                        (Bn =:= "u8-vec-set-u16") orelse
+                        (Bn =:= "u8-vec-set-u32") orelse
+                        (Bn =:= "u8-vec-set-u56") orelse
                         (Bn =:= "u8-vec-copy-str") orelse
                         (Bn =:= "map-put") orelse
                         (Bn =:= "ffi-read-f64-vec-into!"))) of
                     true -> 0;
-                    false -> -1
+                    false -> case ((Argc =:= 4) andalso (Bn =:= "u8-vec-fill")) of
+                        true -> 0;
+                        false -> case ((Argc =:= 5) andalso (Bn =:= "u8-vec-copy-str-2d")) of
+                            true -> 0;
+                            false -> -1
+                        end
+                    end
                 end
             end
         end
@@ -1071,9 +1093,13 @@ xa_air_l_uniq_call_base(Hn, St) ->
 %% inside the closure body also updates in place (the closure's own ownership maps start empty).
 xa_air_l_st_inherit_uret(St, StLam) ->
     Ut = xa_air_l_nth_or_nil(xa_air_l_st_fbip(St), 5),
-    case (Ut =:= nil orelse Ut =:= []) of
+    Km = case al_truthy(xa_vlin_sv_notc_p(St)) of
+        true -> xa_sb_put(" ?notc", true, #{});
+        false -> nil
+    end,
+    case ((Ut =:= nil orelse Ut =:= []) andalso (Km =:= nil orelse Km =:= [])) of
         true -> StLam;
-        false -> xa_air_l_st_set_fbip(StLam, [nil, nil, nil, nil, nil, Ut])
+        false -> xa_air_l_st_set_fbip(StLam, [nil, nil, Km, nil, nil, Ut])
     end.
 
 %% In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil. A uniquely owned builder's
@@ -1127,26 +1153,44 @@ xa_air_l_fbip_upd_lbl(Hn, Args, Env, St) ->
                             true -> "rt_fbip_u8_vec_copy_str";
                             false -> nil
                         end;
-                        false -> case (Bn =:= "ffi-read-f64-vec-into!") of
-                            true -> case (xa_air_l_uniq_expr_base(al_car(Args), Env, St) =:= "f64-vec") of
-                                true -> "rt_fbip_ffi_read_f64_vec_into";
+                        false -> case (Bn =:= "u8-vec-copy-str-2d") of
+                            true -> case (xa_air_l_uniq_expr_base(al_car(Args), Env, St) =:= "u8-vec") of
+                                true -> "rt_fbip_u8_vec_copy_str_2d";
                                 false -> nil
                             end;
-                            false -> case (not ((Bn =:= "vec-set") orelse
-                                (Bn =:= "i64-vec-set") orelse
-                                (Bn =:= "f64-vec-set") orelse
-                                (Bn =:= "f32-vec-set") orelse
-                                (Bn =:= "i32-vec-set") orelse
-                                (Bn =:= "u8-vec-set") orelse
-                                (Bn =:= "map-put"))) of
-                                true -> nil;
-                                false -> case al_null(xa_air_l_uniq_expr_base(al_car(Args), Env, St)) of
-                                    true -> nil;
-                                    false -> case (Bn =:= "vec-set") of
-                                        true -> "rt_fbip_vec_set";
-                                        false -> case (Bn =:= "map-put") of
-                                            true -> "rt_fbip_map_put";
-                                            false -> ("rt_fbip_" ++ (al_sub(Bn, 0, al_wrap((al_len(Bn) - 8))) ++ "_vec_set"))
+                            false -> case (Bn =:= "u8-vec-fill") of
+                                true -> case (xa_air_l_uniq_expr_base(al_car(Args), Env, St) =:= "u8-vec") of
+                                    true -> "rt_fbip_u8_vec_fill";
+                                    false -> nil
+                                end;
+                                false -> case ((Bn =:= "u8-vec-set-u16") orelse (Bn =:= "u8-vec-set-u32") orelse (Bn =:= "u8-vec-set-u56")) of
+                                    true -> case (xa_air_l_uniq_expr_base(al_car(Args), Env, St) =:= "u8-vec") of
+                                        true -> ("rt_fbip_" ++ al_sub(al_nth(1, xa_builtin_info(Bn)), 5, al_len(al_nth(1, xa_builtin_info(Bn)))));
+                                        false -> nil
+                                    end;
+                                    false -> case (Bn =:= "ffi-read-f64-vec-into!") of
+                                        true -> case (xa_air_l_uniq_expr_base(al_car(Args), Env, St) =:= "f64-vec") of
+                                            true -> "rt_fbip_ffi_read_f64_vec_into";
+                                            false -> nil
+                                        end;
+                                        false -> case (not ((Bn =:= "vec-set") orelse
+                                            (Bn =:= "i64-vec-set") orelse
+                                            (Bn =:= "f64-vec-set") orelse
+                                            (Bn =:= "f32-vec-set") orelse
+                                            (Bn =:= "i32-vec-set") orelse
+                                            (Bn =:= "u8-vec-set") orelse
+                                            (Bn =:= "map-put"))) of
+                                            true -> nil;
+                                            false -> case al_null(xa_air_l_uniq_expr_base(al_car(Args), Env, St)) of
+                                                true -> nil;
+                                                false -> case (Bn =:= "vec-set") of
+                                                    true -> "rt_fbip_vec_set";
+                                                    false -> case (Bn =:= "map-put") of
+                                                        true -> "rt_fbip_map_put";
+                                                        false -> ("rt_fbip_" ++ (al_sub(Bn, 0, al_wrap((al_len(Bn) - 8))) ++ "_vec_set"))
+                                                    end
+                                                end
+                                            end
                                         end
                                     end
                                 end
@@ -1413,7 +1457,10 @@ xa_air_l_eval(Expr, Env, InTail, WantMv, Kstk, St) ->
                                 case (not (Vh =:= nil orelse Vh =:= [])) of
                                     true -> xa_air_l_return([ok, xa_air_l_lookup_var(Vh, St)], InTail, WantMv, Kstk, St);
                                     false -> case (not (Fh =:= nil orelse Fh =:= [])) of
-                                        true -> Fcaps = al_nth(2, Fh),
+                                        true -> Fcaps = case al_truthy(xa_air_v_dyn_thunk_p(Nm)) of
+                                            true -> 0;
+                                            false -> al_nth(2, Fh)
+                                        end,
                                         Attrs = xa_air_l_caps_attrs(Fcaps),
                                         St0 = xa_air_l_st_add_cap(St, Fcaps),
                                         R_6 = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", [['imm-sym', Nm]], Attrs, St0),
@@ -2199,7 +2246,8 @@ xa_air_l_cont_if_after_test(Vres, Fr, Rem, St) ->
             Fenv = al_nth(5, Vres),
             case (al_truthy(Ht) andalso al_truthy(Hf)) of
                 true -> St1 = xa_air_l_open_blk_mut(ThnB, nil, nil, St),
-                Ar = xa_air_l_apply_refine(ThnB, Rinfo, Tenv, St1),
+                Ar0 = xa_air_l_apply_refine(ThnB, Rinfo, Tenv, St1),
+                Ar = xa_vlin_sv_apply_if_guard(xa_air_l_nth_or_nil(Fr, 8), al_car(Ar0), al_cdr(Ar0)),
                 xa_air_l_eval(
                     Thn,
                     al_car(Ar),
@@ -2210,7 +2258,8 @@ xa_air_l_cont_if_after_test(Vres, Fr, Rem, St) ->
                 );
                 false -> case al_truthy(Ht) of
                     true -> St1_1 = xa_air_l_open_blk_mut(ThnB, nil, nil, St),
-                    Ar_1 = xa_air_l_apply_refine(ThnB, Rinfo, Tenv, St1_1),
+                    Ar0_1 = xa_air_l_apply_refine(ThnB, Rinfo, Tenv, St1_1),
+                    Ar_1 = xa_vlin_sv_apply_if_guard(xa_air_l_nth_or_nil(Fr, 8), al_car(Ar0_1), al_cdr(Ar0_1)),
                     xa_air_l_eval(Thn, al_car(Ar_1), InTail, WantMv, Rem, al_cdr(Ar_1));
                     false -> case al_truthy(Hf) of
                         true -> St1_2 = xa_air_l_open_blk_mut(ElsB, nil, nil, St),
@@ -3605,7 +3654,7 @@ xa_air_l_lower_def(DefItem, St) ->
                         al_nth(1, Bi),
                         al_nth(2, Bi),
                         al_nth(3, Bi),
-                        xa_air_l_def_fn_attrs(DefItem, Retcnt)
+                        xa_air_w13b_def_attrs(Fname, xa_air_l_st_fnsigs(St), xa_air_l_def_fn_attrs(DefItem, Retcnt))
                     ),
                     al_cons(xa_air_ok(Fn), St2_1)
             end
@@ -3615,9 +3664,14 @@ xa_air_l_lower_def(DefItem, St) ->
 %% Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt`
 %% (plus `no-loop-vec` for a `'no-vec` mark, `acr-preempt` under preemptive ACR) when `-O2` marked field 14.
 xa_air_l_def_fn_attrs(DefItem, Retcnt) ->
-    Lo = case (xa_list_len(DefItem) > 14) of
+    Tag = case (xa_list_len(DefItem) > 14) of
         true -> al_nth(14, DefItem);
         false -> nil
+    end,
+    Fast = ((is_list(Tag) andalso Tag =/= []) andalso (al_car(Tag) =:= 'fp-contract-fast')),
+    Lo = case al_truthy(Fast) of
+        true -> al_cdr(Tag);
+        false -> Tag
     end,
     A0 = case (Lo =:= 'no-vec') of
         true -> ["loop-opt", "no-loop-vec"];
@@ -3629,9 +3683,13 @@ xa_air_l_def_fn_attrs(DefItem, Retcnt) ->
             end
         end
     end,
-    case (Retcnt < 0) of
-        true -> al_cons("var-results", A0);
+    A = case al_truthy(Fast) of
+        true -> al_cons("fp-contract-fast", A0);
         false -> A0
+    end,
+    case (Retcnt < 0) of
+        true -> al_cons("var-results", A);
+        false -> A
     end.
 
 %% Lower all top-level module definitions in order, appending any lifted lambda functions and finalized
@@ -3859,13 +3917,17 @@ xa_air_l_s1_km_copy(V, Nv, St) ->
         true -> nil;
         false -> xa_sb_get_val(V, Km)
     end,
-    xa_air_l_sacc_copy(
+    xa_vlin_sv_copy_vs(
         V,
         Nv,
-        case (Hit =:= nil orelse Hit =:= []) of
-            true -> St;
-            false -> xa_air_l_st_set_fbip_at(St, 2, xa_sb_put(Nv, Hit, Km))
-        end
+        xa_air_l_sacc_copy(
+            V,
+            Nv,
+            case (Hit =:= nil orelse Hit =:= []) of
+                true -> St;
+                false -> xa_air_l_st_set_fbip_at(St, 2, xa_sb_put(Nv, Hit, Km))
+            end
+        )
     ).
 
 %% Carry every ownership and known-struct fact of the unguarded parameters' incoming values onto the header's values:

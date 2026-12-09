@@ -51,6 +51,14 @@ _Static_assert(offsetof(AmArena, arena_id) == 24U, "AmArena.arena_id offset chan
 #include <stdlib.h>
 #endif
 
+/* AOT-only build flag that collapses the slab plan and the engine dispatch
+ * tables to the AOT subset. Set by ALIEN_TOUCH_AOT_ONLY (native hosts) or by
+ * AM_WASM_AOT_ONLY (ext/touch/web/am_wasm_aot_exports.c). The combined macro
+ * keeps the rest of this file from depending on a specific host flag. */
+#if defined(ALIEN_TOUCH_AOT_ONLY) || defined(AM_WASM_AOT_ONLY)
+#define AM_RT_AOT_ONLY 1
+#endif
+
 /* ========================================================================= */
 /* Thread identity and pluggable slab allocator                              */
 /* ========================================================================= */
@@ -230,203 +238,7 @@ bool am_slab_config_valid(const AmSlabConfig *cfg) {
     return true;
 }
 
-/* ========================================================================= */
-/* Slab plan (one contiguous zero-pointer-chasing layout)                    */
-/* ========================================================================= */
-
-#define AM_SLAB_ALIGN        64U
-#define AM_ARENA_SCRATCH_ID  ((uint8_t)AM_ARENA_COUNT)
-
-typedef struct {
-    uint8_t *base;
-    size_t   off;
-} SlabCursor;
-
-static uint8_t *slab_take(SlabCursor *c, size_t n) {
-    size_t off = (c->off + (AM_SLAB_ALIGN - 1U)) & ~(size_t)(AM_SLAB_ALIGN - 1U);
-    c->off = off + n;
-    return c->base != NULL ? c->base + off : NULL;
-}
-
-/* Forwarding word counts derived from runtime arena sizes. The GC packs two
- * forwarding slots (nursery / old) per 8-byte source word, except the old
- * space which only needs one slot. */
-static size_t fwd_pair_words(uint32_t arena_bytes) {
-    return ((size_t)arena_bytes / 8U) * 2U;
-}
-static size_t fwd_single_words(uint32_t arena_bytes) {
-    return (size_t)arena_bytes / 8U;
-}
-
-/* Computes the slab size and, when app != NULL, carves every buffer.
- * cfg MUST be non-NULL and have already passed am_slab_config_valid(). */
-static size_t slab_plan(AmApp *app, uint8_t *base, const AmSlabConfig *cfg) {
-    SlabCursor c;
-    c.base = base;
-    c.off = 0;
-    (void)slab_take(&c, sizeof(AmApp));
-    uint8_t *p = slab_take(&c, cfg->frame_arena_bytes);
-    if (app != NULL) am_arena_init(&app->frame, p, cfg->frame_arena_bytes, AM_ARENA_FRAME);
-    for (uint32_t i = 0; i < 2U; ++i) {
-        p = slab_take(&c, cfg->state_nursery_bytes);
-        if (app != NULL) am_arena_init(&app->nursery[i], p, cfg->state_nursery_bytes,
-                                       (uint8_t)(AM_ARENA_STATE_0 + i));
-    }
-    for (uint32_t i = 0; i < 2U; ++i) {
-        p = slab_take(&c, cfg->old_gen_bytes);
-        if (app != NULL) am_arena_init(&app->old_gen[i], p, cfg->old_gen_bytes,
-                                       (uint8_t)(AM_ARENA_OLD_0 + i));
-    }
-    p = slab_take(&c, cfg->layout_scratch_bytes);
-    if (app != NULL) am_arena_init(&app->scratch, p, cfg->layout_scratch_bytes, AM_ARENA_SCRATCH_ID);
-    p = slab_take(&c, cfg->patch_buf_bytes);
-    if (app != NULL) app->patch_buf = p;
-    p = slab_take(&c, cfg->effect_buf_bytes);
-    if (app != NULL) app->effect_buf = p;
-    for (uint32_t i = 0; i < 2U; ++i) {
-        p = slab_take(&c, cfg->tree_snapshot_bytes);
-        if (app != NULL) app->tree_buf[i] = p;
-    }
-    p = slab_take(&c, cfg->mmq_buf_bytes);
-    if (app != NULL) app->mmq_buf = p;
-    p = slab_take(&c, 4U * fwd_pair_words(cfg->frame_arena_bytes));
-    if (app != NULL) app->fwd_frame = (uint32_t *)(void *)p;
-    p = slab_take(&c, 4U * fwd_pair_words(cfg->state_nursery_bytes));
-    if (app != NULL) app->fwd_nursery = (uint32_t *)(void *)p;
-    p = slab_take(&c, 4U * fwd_single_words(cfg->old_gen_bytes));
-    if (app != NULL) app->fwd_old = (uint32_t *)(void *)p;
-    for (uint32_t i = 0; i < 2U; ++i) {
-        p = slab_take(&c, 4U * fwd_pair_words(cfg->code_str_arena_bytes));
-        if (app != NULL) app->fwd_code[i] = (uint32_t *)(void *)p;
-    }
-    p = slab_take(&c, cfg->bc_verify_scratch_bytes);
-    if (app != NULL) app->verify_scratch = p;
-#ifndef ALIEN_TOUCH_RELEASE
-    p = slab_take(&c, cfg->reload_amst_bytes);
-    if (app != NULL) app->reload_buf = p;
-#endif
-    p = slab_take(&c, (size_t)cfg->mcache_slots * sizeof(AmMEntry));
-    if (app != NULL) app->mcache = (AmMEntry *)(void *)p;
-    p = slab_take(&c, cfg->mcache_pool_bytes);
-    if (app != NULL) app->mcache_pool = p;
-    p = slab_take(&c, (size_t)AM_VM_REG_WORDS * sizeof(AmVal));
-    if (app != NULL) app->vm_regs = (AmVal *)(void *)p;
-    for (uint32_t i = 0; i < 2U; ++i) {
-        p = slab_take(&c, cfg->bc_max_bytes);
-        if (app != NULL) app->code[i].bc = p;
-        p = slab_take(&c, (size_t)cfg->bc_max_consts * sizeof(AmVal));
-        if (app != NULL) app->code[i].consts = (AmVal *)(void *)p;
-        p = slab_take(&c, (size_t)cfg->bc_max_strs * sizeof(AmVal));
-        if (app != NULL) app->code[i].strs = (AmVal *)(void *)p;
-        p = slab_take(&c, cfg->code_str_arena_bytes);
-        if (app != NULL) am_arena_init(&app->code[i].str_arena, p,
-                                       cfg->code_str_arena_bytes, AM_ARENA_CODE);
-    }
-    return (c.off + (AM_SLAB_ALIGN - 1U)) & ~(size_t)(AM_SLAB_ALIGN - 1U);
-}
-
-size_t am_app_required_bytes_for(const AmSlabConfig *cfg) {
-    if (!am_slab_config_valid(cfg)) return 0;
-    return slab_plan(NULL, NULL, cfg);
-}
-
-size_t am_app_required_bytes(void) {
-    return slab_plan(NULL, NULL, &AM_SLAB_MAX);
-}
-
-static AmApp *app_init_in(uint32_t profile, void *mem, size_t len, uint32_t policy,
-                          bool owns, AmFreeFn fr, const AmSlabConfig *cfg) {
-    if (!am_profile_valid(profile)) return NULL;
-    if (cfg == NULL || !am_slab_config_valid(cfg)) return NULL;
-    if (mem == NULL || ((uintptr_t)mem & 15U) != 0U) return NULL;
-    size_t need = slab_plan(NULL, NULL, cfg);
-    if (len < need) return NULL;
-    AmApp *app = (AmApp *)mem;
-    am_memset(app, 0, sizeof(*app));
-    app->cfg = *cfg;
-    app->mcache_mask = cfg->mcache_slots - 1U;
-    app->slab_bytes = need;
-    (void)slab_plan(app, (uint8_t *)mem, cfg);
-    app->magic = AM_APP_MAGIC;
-    app->profile = (uint8_t)profile;
-    app->host_policy_mask = policy;
-    app->owner_tid = am_current_tid();
-    atomic_store(&app->busy, 0U);
-    app->owns_slab = owns;
-    app->slab = (uint8_t *)mem;
-    app->slab_free = fr;
-    am_memset(app->mcache, 0, (size_t)cfg->mcache_slots * sizeof(AmMEntry));
-    app->mcache_count = 0;
-    app->mcache_pool_used = 0;
-    app->mcache_env_gen = 0;
-    for (uint32_t i = 0; i < 2U; ++i) {
-        am_memset(app->tree_buf[i], 0, sizeof(AmTreeHdr));
-        app->code[i].loaded = false;
-    }
-    app->committed_view_epoch = 0;
-    app->next_view_epoch = 1;
-    app->committed_code_epoch = 1;
-    app->committed_frame_seq = 0;
-    app->committed_measure_env_gen = 0;
-    app->committed_vp.scale = AM_SCALE_Q4_MIN;
-    app->committed_state = AM_NIL;
-    app->next_effect_id = 1;
-    app->force_full_reset = true;
-    app->next_token = 1;
-    app->turn_state = AM_TURN_IDLE;
-    am_ctx_setup(app, &app->ctx, NULL);
-    return app;
-}
-
-AmApp *am_app_create_in_buffer(uint32_t host_policy_mask, void *buf, size_t len) {
-    return app_init_in(AM_PROFILE_LEGACY_V1, buf, len, host_policy_mask, false, NULL, &AM_SLAB_MAX);
-}
-
-AmApp *am_app_init_with_config_profile(uint32_t profile, uint32_t host_policy_mask,
-                                       void *slab, size_t slab_bytes,
-                                       const AmSlabConfig *cfg) {
-    return app_init_in(profile, slab, slab_bytes, host_policy_mask, false, NULL, cfg);
-}
-
-AmApp *am_app_init_with_config(uint32_t host_policy_mask, void *slab, size_t slab_bytes,
-                               const AmSlabConfig *cfg) {
-    return app_init_in(AM_PROFILE_LEGACY_V1, slab, slab_bytes, host_policy_mask, false, NULL, cfg);
-}
-
-AmApp *am_app_create(uint32_t host_policy_mask) {
-    return am_app_create_with_config(host_policy_mask, &AM_SLAB_MAX);
-}
-
-AmApp *am_app_create_with_config_profile(uint32_t profile, uint32_t host_policy_mask,
-                                         const AmSlabConfig *cfg) {
-    if (!am_profile_valid(profile)) return NULL;
-    AmAllocFn a = g_alloc_fn;
-    AmFreeFn f = g_free_fn;
-    if (a == NULL || f == NULL) return NULL;
-    size_t need = am_app_required_bytes_for(cfg);
-    if (need == 0U) return NULL;
-    void *mem = a(need);
-    if (mem == NULL) return NULL;
-    AmApp *app = app_init_in(profile, mem, need, host_policy_mask, true, f, cfg);
-    if (app == NULL) f(mem);
-    return app;
-}
-
-AmApp *am_app_create_with_config(uint32_t host_policy_mask, const AmSlabConfig *cfg) {
-    return am_app_create_with_config_profile(AM_PROFILE_LEGACY_V1, host_policy_mask, cfg);
-}
-
-uint32_t am_app_profile(const AmApp *app) {
-    return (app != NULL && app->magic == AM_APP_MAGIC) ? (uint32_t)app->profile : 0U;
-}
-
-void am_app_destroy(AmApp *app) {
-    if (app == NULL || app->magic != AM_APP_MAGIC) return;
-    if (app->owner_tid != am_current_tid()) return;
-    if (atomic_load(&app->busy) != 0U) return;
-    app->magic = 0;
-    if (app->owns_slab && app->slab_free != NULL) app->slab_free(app->slab);
-}
+#include "am_rt_slab.h"
 
 /* ========================================================================= */
 /* Admission guards                                                          */
@@ -478,6 +290,7 @@ void am_ctx_setup(AmApp *app, AmExecCtx *ctx, AmCodeSlot *slot) {
     if (slot != NULL && slot->loaded) ctx->spaces[n++] = &slot->str_arena;
     ctx->nspaces = n;
     ctx->cap_mask = slot != NULL ? (slot->cap_mask & app->host_policy_mask) : 0U;
+    ctx->code_slot = (slot != NULL && slot->loaded) ? (void *)slot : NULL;
 }
 
 /* Fail-closed check: every engine entrypoint MUST see ctx->arena set to the
@@ -505,6 +318,7 @@ static void ctx_use_staged(AmApp *app) {
     if (slot->loaded) ctx->spaces[n++] = &slot->str_arena;
     ctx->nspaces = n;
     ctx->cap_mask = slot->cap_mask & app->host_policy_mask;
+    ctx->code_slot = slot->loaded ? (void *)slot : NULL;
 }
 
 static int engine_ret(AmExecCtx *ctx, int rc) {
@@ -527,7 +341,7 @@ int am_engine_init(AmApp *app, AmCodeSlot *slot, AmVal *out) {
     int fa = engine_frame_arena_ok(app, ctx);
     if (fa != AM_OK) return fa;
     if (slot->is_aot) return engine_ret(ctx, slot->aot->fn_init(ctx, out));
-#ifdef AM_WASM_AOT_ONLY
+#ifdef AM_RT_AOT_ONLY
     return AM_ERR_INVALID;
 #else
     return engine_ret(ctx, am_vm_invoke(app, slot, ctx, slot->hdr.entry_init, NULL, 0, out));
@@ -541,7 +355,7 @@ int am_engine_update(AmApp *app, AmCodeSlot *slot, AmVal state, AmVal ev, AmVal 
     int fa = engine_frame_arena_ok(app, ctx);
     if (fa != AM_OK) return fa;
     if (slot->is_aot) return engine_ret(ctx, slot->aot->fn_update(ctx, state, ev, out));
-#ifdef AM_WASM_AOT_ONLY
+#ifdef AM_RT_AOT_ONLY
     (void)state; (void)ev;
     return AM_ERR_INVALID;
 #else
@@ -557,7 +371,7 @@ int am_engine_view(AmApp *app, AmCodeSlot *slot, AmVal state, AmVal *out) {
     int fa = engine_frame_arena_ok(app, ctx);
     if (fa != AM_OK) return fa;
     if (slot->is_aot) return engine_ret(ctx, slot->aot->fn_view(ctx, state, out));
-#ifdef AM_WASM_AOT_ONLY
+#ifdef AM_RT_AOT_ONLY
     (void)state;
     return AM_ERR_INVALID;
 #else
@@ -577,7 +391,7 @@ int am_engine_render_row(AmApp *app, AmCodeSlot *slot, AmVal state, uint32_t lis
     if (slot->is_aot) {
         rc = engine_ret(ctx, slot->aot->fn_render_row(ctx, state, (int64_t)list_id, (int64_t)idx, out));
     } else {
-#ifdef AM_WASM_AOT_ONLY
+#ifdef AM_RT_AOT_ONLY
         (void)state; (void)list_id; (void)idx;
         return AM_ERR_INVALID;
 #else
@@ -599,7 +413,7 @@ int am_engine_migrate(AmApp *app, AmCodeSlot *slot, AmVal amst, AmVal hex, AmVal
         if (slot->aot->fn_migrate == NULL) return AM_ERR_SCHEMA_MISMATCH;
         return engine_ret(ctx, slot->aot->fn_migrate(ctx, amst, hex, out));
     }
-#ifdef AM_WASM_AOT_ONLY
+#ifdef AM_RT_AOT_ONLY
     (void)amst; (void)hex;
     return AM_ERR_INVALID;
 #else
@@ -609,220 +423,7 @@ int am_engine_migrate(AmApp *app, AmCodeSlot *slot, AmVal amst, AmVal hex, AmVal
 #endif
 }
 
-/* ========================================================================= */
-/* Transitive two-space GC                                                   */
-/* ========================================================================= */
-
-#define GC_MAX_SRC 5U
-
-typedef struct {
-    const AmArena *a;
-    uint32_t      *fwd;
-    uint32_t       words;    /* 2: (nursery, old) forwarding pair; 1: old only */
-    bool           is_code;
-    bool           is_old;
-} GcSrc;
-
-typedef struct {
-    AmApp    *app;
-    AmArena  *nur;           /* destination nursery (reset) */
-    AmArena  *old;           /* destination old space */
-    size_t    old_base;      /* first destination byte inside old */
-    bool      major;
-    GcSrc     src[GC_MAX_SRC];
-    uint32_t  nsrc;
-    AmExecCtx vctx;          /* provenance validation over source spaces */
-    int       err;
-} Gc;
-
-static void gc_add_src(Gc *g, const AmArena *a, uint32_t *fwd, uint32_t words, bool is_code,
-                       bool is_old, bool clear) {
-    GcSrc *s = &g->src[g->nsrc++];
-    s->a = a;
-    s->fwd = fwd;
-    s->words = words;
-    s->is_code = is_code;
-    s->is_old = is_old;
-    if (clear) am_memset(fwd, 0, (a->used / 8U) * (size_t)words * sizeof(uint32_t));
-    g->vctx.spaces[g->vctx.nspaces++] = a;
-}
-
-static void gc_setup(Gc *g, AmApp *app, bool major) {
-    am_memset(g, 0, sizeof(*g));
-    g->app = app;
-    g->major = major;
-    g->nur = &app->nursery[1U - app->state_active];
-    am_arena_reset(g->nur);
-    AmArena *old_src = &app->old_gen[app->old_active];
-    if (major) {
-        g->old = &app->old_gen[1U - app->old_active];
-        am_arena_reset(g->old);
-        g->old_base = 0;
-    } else {
-        g->old = old_src;
-        g->old_base = old_src->used;
-    }
-    g->vctx.app = app;
-    g->vctx.arena = NULL;
-    gc_add_src(g, &app->frame, app->fwd_frame, 2U, false, false, true);
-    gc_add_src(g, &app->nursery[app->state_active], app->fwd_nursery, 2U, false, false, true);
-    gc_add_src(g, &app->code[0].str_arena, app->fwd_code[0], 2U, true, false, true);
-    gc_add_src(g, &app->code[1].str_arena, app->fwd_code[1], 2U, true, false, true);
-    gc_add_src(g, old_src, app->fwd_old, 1U, false, true, major);
-}
-
-static AmObjHdr *gc_copy(Gc *g, AmArena *dst, const AmObjHdr *h, uint16_t flags) {
-    AmObjHdr *c = am_arena_alloc_obj(dst, h->kind_tag, h->payload_len);
-    if (c == NULL) {
-        g->err = AM_ERR_OOM;
-        return NULL;
-    }
-    if (h->payload_len != 0U) am_memcpy((uint8_t *)c + 8, (const uint8_t *)h + 8, h->payload_len);
-    c->flags = flags;
-    return c;
-}
-
-static AmVal gc_fwd_val(const AmArena *dst, uint32_t word, AmValTag tag) {
-    return am_val_make_ptr(dst->base + (size_t)(word - 1U) * 8U, tag);
-}
-
-static AmVal gc_evac(Gc *g, AmVal v, bool force_old) {
-    if (g->err != 0 || !am_val_is_ptr(v)) return v;
-    AmValTag tag = am_val_tag(v);
-    if (tag == AM_TAG_VNODE) {
-        g->err = AM_ERR_INVALID;
-        return AM_NIL;
-    }
-    AmObjHdr *h = am_val_obj(&g->vctx, v, tag);
-    if (h == NULL) {
-        g->err = AM_ERR_INVALID;
-        return AM_NIL;
-    }
-    GcSrc *s = NULL;
-    for (uint32_t i = 0; i < g->nsrc; ++i) {
-        if (am_arena_contains(g->src[i].a, h, 8U)) {
-            s = &g->src[i];
-            break;
-        }
-    }
-    if (s == NULL) {
-        g->err = AM_ERR_INVALID;
-        return AM_NIL;
-    }
-    size_t off = (size_t)((const uint8_t *)h - s->a->base);
-    size_t idx = off / 8U;
-    if (s->is_old) {
-        if (!g->major) {
-            /* committed old-gen objects stay put; never reference speculative copies */
-            if (off >= g->old_base) g->err = AM_ERR_INVALID;
-            return v;
-        }
-        uint32_t *slot = &s->fwd[idx];
-        if (*slot != 0U) return gc_fwd_val(g->old, *slot, tag);
-        AmObjHdr *c = gc_copy(g, g->old, h, (uint16_t)((h->flags & AM_OBJ_FLAG_FROZEN) | AM_OBJ_AGE_MASK));
-        if (c == NULL) return AM_NIL;
-        *slot = (uint32_t)(((const uint8_t *)c - g->old->base) / 8U) + 1U;
-        return am_val_make_ptr(c, tag);
-    }
-    uint16_t age = am_obj_age(h);
-    bool frozen = !s->is_code && (h->flags & AM_OBJ_FLAG_FROZEN) != 0U;
-    bool to_old = force_old || frozen || (!s->is_code && age >= AM_OBJ_PROMOTE_AGE);
-    uint32_t *slot = &s->fwd[idx * 2U + (to_old ? 1U : 0U)];
-    AmArena *dst = to_old ? g->old : g->nur;
-    if (*slot != 0U) return gc_fwd_val(dst, *slot, tag);
-    uint16_t fl = to_old
-        ? (uint16_t)((frozen ? AM_OBJ_FLAG_FROZEN : 0U) | AM_OBJ_AGE_MASK)
-        : am_obj_with_age(0, (uint16_t)(age + 1U));
-    AmObjHdr *c = gc_copy(g, dst, h, fl);
-    if (c == NULL) return AM_NIL;
-    *slot = (uint32_t)(((const uint8_t *)c - dst->base) / 8U) + 1U;
-    return am_val_make_ptr(c, tag);
-}
-
-static void gc_scan(Gc *g, AmObjHdr *h, bool in_old) {
-    switch (h->kind_tag) {
-        case AM_TAG_PAIR: {
-            AmPairObj *p = (AmPairObj *)h;
-            p->car = gc_evac(g, p->car, in_old);
-            p->cdr = gc_evac(g, p->cdr, in_old);
-            break;
-        }
-        case AM_TAG_VEC: {
-            AmVal *e = am_vec_elems(h);
-            uint32_t n = am_vec_count(h);
-            for (uint32_t i = 0; i < n && g->err == 0; ++i) e[i] = gc_evac(g, e[i], in_old);
-            break;
-        }
-        case AM_TAG_STRUCT: {
-            AmStructObj *s = (AmStructObj *)h;
-            AmVal *f = am_struct_fields(s);
-            for (uint32_t i = 0; i < s->field_count && g->err == 0; ++i) f[i] = gc_evac(g, f[i], in_old);
-            break;
-        }
-        default:
-            break;
-    }
-}
-
-static int gc_run(AmApp *app, AmVal root, bool major, AmVal *out) {
-    Gc g;
-    gc_setup(&g, app, major);
-    app->gc_runs += 1U;
-    AmVal r = gc_evac(&g, root, false);
-    size_t ns = 0, os = g.old_base;
-    while (g.err == 0 && (ns < g.nur->used || os < g.old->used)) {
-        while (g.err == 0 && ns < g.nur->used) {
-            AmObjHdr *h = (AmObjHdr *)(void *)(g.nur->base + ns);
-            ns += am_obj_total_bytes(h);
-            gc_scan(&g, h, false);
-        }
-        while (g.err == 0 && os < g.old->used) {
-            AmObjHdr *h = (AmObjHdr *)(void *)(g.old->base + os);
-            os += am_obj_total_bytes(h);
-            gc_scan(&g, h, true);
-        }
-    }
-    if (g.err != 0) return g.err;
-    *out = r;
-    app->stats.state_bytes_copied = (uint32_t)(g.nur->used + (g.old->used - g.old_base));
-    return AM_OK;
-}
-
-static bool gc_over_threshold(const AmArena *a) {
-    return (uint64_t)a->used * 5U > (uint64_t)a->cap * 4U;
-}
-
-int am_gc_stage_state(AmApp *app, AmVal root, AmVal *out_root) {
-    AmTurn *t = &app->turn;
-    AmArena *old_src = &app->old_gen[app->old_active];
-    old_src->used = t->old_watermark;
-    t->compacted = false;
-    int rc = gc_run(app, root, false, out_root);
-    if (rc == AM_OK && !gc_over_threshold(old_src)) {
-        t->state_changed = true;
-        return AM_OK;
-    }
-    if (rc != AM_OK && rc != AM_ERR_OOM) {
-        old_src->used = t->old_watermark;
-        am_arena_reset(&app->nursery[1U - app->state_active]);
-        return rc;
-    }
-    /* compaction: discard the speculative minor result and re-evacuate */
-    old_src->used = t->old_watermark;
-    app->gc_compactions += 1U;
-    rc = gc_run(app, root, true, out_root);
-    AmArena *od = &app->old_gen[1U - app->old_active];
-    if (rc == AM_OK && gc_over_threshold(od)) rc = AM_ERR_OOM;
-    if (rc != AM_OK) {
-        am_arena_reset(od);
-        am_arena_reset(&app->nursery[1U - app->state_active]);
-        *out_root = AM_NIL;
-        return rc;
-    }
-    t->compacted = true;
-    t->state_changed = true;
-    return AM_OK;
-}
+#include "am_rt_gc.h"
 
 /* ========================================================================= */
 /* Turn lifecycle                                                            */
@@ -1389,9 +990,9 @@ int am_app_load_bytecode(AmApp *app, const uint8_t *ambc, size_t len) {
     if (rc == AM_OK && slot->loaded) rc = AM_ERR_INVALID;
     if (rc == AM_OK && ambc == NULL) rc = AM_ERR_INVALID;
     if (rc == AM_OK) {
-#ifdef AM_WASM_AOT_ONLY
+#ifdef AM_RT_AOT_ONLY
         (void)ambc; (void)len;
-        rc = AM_ERR_INVALID;
+        rc = AM_ERR_CAP_DENIED;
 #else
         rc = am_vm_load_slot(app, slot, ambc, len);
 #endif

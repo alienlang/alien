@@ -1674,8 +1674,10 @@ func xaAirLFinishArgsSimple(tag any, data any, vnames any, kstk any, st any) any
 		wantMv := nth(1, data)
 		return xaAirLReturn([]any{alSym("mv"), vnames}, inTail, wantMv, kstk, st)
 	} else if alEq(tag, alSym("prim-h")) {
-		r := xaAirLEmit1("v", "val", nth(0, data), xaAirLMapVars(vnames, nil), st)
-		return xaAirLReturn([]any{alSym("ok"), alHead(r)}, nth(1, data), nth(2, data), kstk, alTail(r))
+		op := nth(0, data)
+		r := xaAirLEmit1("v", "val", op, xaAirLMapVars(vnames, nil), st)
+		st1 := func() any { if alEqual(op, "h.vec.new") { return xaVlinSvPutVs(alHead(r), 104, xaListLen(vnames), alTail(r)) }; return alTail(r) }()
+		return xaAirLReturn([]any{alSym("ok"), alHead(r)}, nth(1, data), nth(2, data), kstk, st1)
 	} else if alEq(tag, alSym("prim-pair2")) {
 		r1 := xaAirLEmit1("v", "val", nth(0, data), []any{[]any{alSym("var"), alHead(vnames)}}, st)
 		r2 := xaAirLEmit1("v", "val", nth(1, data), []any{[]any{alSym("var"), alHead(r1)}}, alTail(r1))
@@ -1976,8 +1978,14 @@ func xaAirLFinishArgsCallRt(data any, vnames any, kstk any, st any) any {
 		r := xaAirLEmitFfiScalar(rtName, vnames, st1)
 		return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
 	} else {
-		r := xaAirLEmit1Attrs("r", "val", "call.rt", callArgs, attrs, st1)
-		return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, alTail(r))
+		svr := xaVlinSvTryCallRt(rtName, vnames, st1)
+		if (!(svr == nil)) {
+			return xaAirLReturn([]any{alSym("ok"), alHead(svr)}, inTail, wantMv, kstk, alTail(svr))
+		} else {
+			r := xaAirLEmit1Attrs("r", "val", "call.rt", callArgs, attrs, st1)
+			st2 := xaVlinSvNoteRtRes(rtName, vnames, alHead(r), alTail(r))
+			return xaAirLReturn([]any{alSym("ok"), alHead(r)}, inTail, wantMv, kstk, st2)
+		}
 	}
 }
 
@@ -2012,7 +2020,7 @@ func xaAirLFinishArgsCallFn(data any, vnames any, kstk any, st any) any {
 	calleeRty := func() any { if (rcc == nil) { return "val" }; return alTail(rcc) }()
 	rtyOk := alEqual(calleeRty, xaAirLRccCurRty(st0))
 	tg := xaAirLTailRetguardKind(st0)
-	bm := xaBorUtblBmask(fname, xaAirLNthOrNil(xaAirLStFbip(st0), 5))
+	bm := xaBorUtblBmask(xaAirLDualRoot(fname, xaAirLStFnsigs(st0)), xaAirLNthOrNil(xaAirLStFbip(st0), 5))
 	battrs := func() any { if (bm > 0) { return []any{[]any{"bmask", bm}} }; return nil }()
 	if (xaListLen(vnames) > 1030) {
 		return xaAirLCont([]any{alSym("err"), "Too many call arguments (max 1030)"}, kstk, st0)
@@ -2103,7 +2111,7 @@ func xaAirLFinishArgsCallFn(data any, vnames any, kstk any, st any) any {
 			inTail,
 			wantMv,
 			kstk,
-			xaAirLSaccNote(alHead(r), rg0, alTail(r)),
+			xaVlinSvNoteRetguard(alHead(r), rg0, xaAirLSaccNote(alHead(r), rg0, alTail(r))),
 		)
 	} else {
 		r := xaAirLEmitMv(
@@ -3690,10 +3698,14 @@ func xaAirLKnownStructMap(kst any, env any, acc any) any {
 			alTail(kst),
 			env,
 			func() any {
-				if (!stringp(vh)) {
+				if alEq(tag, alSym("notc")) {
+					return xaSbPut(" ?notc", true, acc)
+				} else if (!stringp(vh)) {
 					return acc
 				} else if alEq(tag, alSym("st")) {
 					return xaSbPut(xaAirLSaccKey(vh), nth(2, it), acc)
+				} else if alEq(tag, alSym("vs")) {
+					return xaSbPut(xaVlinSvVsKey(vh), nth(2, it), acc)
 				} else if (numberp(tag) || alEq(tag, alSym("opt"))) {
 					return xaSbPut(vh, alCons(tag, nth(2, it)), acc)
 				} else {

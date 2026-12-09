@@ -9,10 +9,11 @@
     b1 be32 rd24 rd32 be-int zeros xor-bytes ct-eq imin imax hex-loop unhex hexc vlq-ceiling vlq-encode vlq
     vlq-size-at vlq-ok vlq-at vlq-decode vlqs pn-bytes enc-ack max-stream-count zero-run stream-count-at
     dec-ack-ranges dec-lenbytes pn-nonce hp-mask pad-min pad-short-1200 reserved-set QSent make-qsent qsent-pn qsent-time
-    qsent-size qsent-frames ChunkTree CkTip SentTree SnTip QStream make-qstream qstream-id qstream-tx-buf qstream-tx-pos
-    qstream-tx-off qstream-tx-fin qstream-tx-fin-sent qstream-tx-max qstream-tx-reset qstream-rx-chunks
+    qsent-size qsent-frames ChunkTree CkTip SentTree SnTip QStream make-qstream qstream-id qstream-tx-head qstream-tx-pos
+    qstream-tx-q qstream-tx-rq qstream-tx-unsent qstream-tx-off qstream-tx-fin qstream-tx-fin-sent qstream-tx-max
+    qstream-tx-reset qstream-rx-chunks
     qstream-rx-off qstream-rx-ready qstream-rx-ready-len qstream-rx-fin qstream-rx-high qstream-rx-max
-    qstream-rx-read qstream-rx-reset qstream-fin-delivered qstream-with-tx-buf qstream-with-tx-pos qstream-with-tx-off
+    qstream-rx-read qstream-rx-reset qstream-fin-delivered qstream-with-tx-off
     qstream-with-tx-fin qstream-with-tx-fin-sent qstream-with-tx-max qstream-with-tx-reset
     qstream-with-rx-chunks qstream-with-rx-ready qstream-with-rx-ready-len qstream-with-rx-fin
     qstream-with-rx-max qstream-with-rx-read qstream-with-rx-reset qstream-with-fin-delivered QCong
@@ -35,13 +36,13 @@
     qcnt-retx qcnt-dropped qcnt-app-elic qcnt-with-sent qcnt-with-recv qcnt-with-lost qcnt-with-retx
     qcnt-with-dropped qcnt-with-app-elic QHs make-qhs qhs-priv qhs-pub qhs-random qhs-transcript
     qhs-hs-secret qhs-c-hs qhs-s-hs qhs-peer-key qhs-step qhs-cipher qhs-cipher-pref
-    qhs-with-transcript qhs-with-hs-secret qhs-with-c-hs qhs-with-s-hs qhs-with-peer-key
+    qhs-with-priv qhs-with-transcript qhs-with-hs-secret qhs-with-c-hs qhs-with-s-hs qhs-with-peer-key
     qhs-with-step qhs-with-cipher new-stream seed-bytes random-seed sent-bytes
     take-ranges ranges-add-loop drop-ranges ranges-has RxIns rxins-chunks rxins-off rxins-data rxins-ok
     stream-chunk-cap crypto-chunk-cap ck-count ck-bytes reasm-insert chunks-len rev-onto tp-int tp-bytes
     decode-tp peer-tp-flow hs-wrap hs-secrets ap-secrets finished-mac cv-content alpn-bytes sn-count sn-tmax
-    sn-put sn-get sn-min sn-drop-min sn-del sn-range-desc sn-all loss-delay pto-period rtt-update cc-on-ack
-    cc-on-loss acked-packets lost-packets loss-deadline-loop dl-min uni-sid stream-sendable drop-sid
+    sn-put sn-get sn-min sn-drop-min sn-del sn-del-acked sn-range-desc sn-all loss-delay pto-period rtt-update cc-on-ack
+    cc-on-loss acked-packets lost-packets loss-deadline-loop dl-min uni-sid stream-sendable stream-tx-done drop-sid
     max-path-resps pn-sum max-pkt deadline-after max-server-conns dgram-dcid call-tag
     vlq-len vlq-decode-min pn-encode-len pn-decode pn-window-add pn-window-dup
     HdrRaw hdrraw-long hdrraw-ptype hdrraw-dcid hdrraw-scid hdrraw-token hdrraw-pnoff hdrraw-end
@@ -317,10 +318,11 @@
     (SnTip)
     (SnNode (l (SentTree f)) (p (QSent f)) (r (SentTree f)) (h i64) (n i64) (tmax i64)))
 
-  ;; One stream: send buffer/offset/FIN/peer limit/reset, and receive reassembly, readable queue
-  ;; (reversed), final size, highest offset, advertised limit, bytes read and reset code.
+  ;; One stream: chunked send queue (head chunk and read position, forward and reversed tail chunks, unsent bytes), send
+  ;; offset/FIN/limit/reset, and receive reassembly, ready queue (reversed), final size, high offset, limit, read, reset.
   (struct QStream
-    (id i64) (tx-buf str) (tx-pos i64) (tx-off i64) (tx-fin bool) (tx-fin-sent bool) (tx-max i64) (tx-reset bool)
+    (id i64) (tx-head str) (tx-pos i64) (tx-q (list str)) (tx-rq (list str)) (tx-unsent i64)
+    (tx-off i64) (tx-fin bool) (tx-fin-sent bool) (tx-max i64) (tx-reset bool)
     (rx-chunks ChunkTree) (rx-off i64) (rx-ready (list str)) (rx-ready-len i64) (rx-fin i64)
     (rx-high i64) (rx-max i64) (rx-read i64) (rx-reset i64) (fin-delivered bool))
 
@@ -349,7 +351,7 @@
 
   ;; Fresh stream with the given send and receive limits.
   (def new-stream ((sid i64) (tx-max i64) (rx-max i64)) -> QStream
-    (make-qstream sid "" 0 0 nil nil tx-max nil (CkTip) 0 nil 0 -1 0 rx-max 0 -1 nil))
+    (make-qstream sid "" 0 nil nil 0 0 nil nil tx-max nil (CkTip) 0 nil 0 -1 0 rx-max 0 -1 nil))
 
   ;; Derive 32 independent bytes for purpose label from a connection seed.
   (def seed-bytes ((seed str) (label str)) -> str (hmac-sha256 seed label))
@@ -372,19 +374,19 @@
   (def take-ranges ((rs (list (pair i64 i64))) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
     (if (or (null rs) (fx<= n 0)) (reverse acc) (take-ranges (cdr rs) (fx- n 1) (cons (car rs) acc))))
 
-  ;; Insert pn into descending disjoint ranges, merging neighbours; prefix holds ranges already passed.
+  ;; Insert pn into descending disjoint ranges, merging neighbours (overflow-safe at hi = 2^60 - 1).
   (def ranges-add-loop ((rs (list (pair i64 i64))) (pn i64) (prefix (list (pair i64 i64))))
     -> (list (pair i64 i64))
     (if (null rs) (append (reverse prefix) (list (cons pn pn)))
       (let ((hi (car (car rs)))
             (lo (cdr (car rs))))
         (cond
-          ((fx> pn (fx+ hi 1)) (append (reverse prefix) (cons (cons pn pn) rs)))
-          ((fx= pn (fx+ hi 1)) (append (reverse prefix) (cons (cons pn lo) (cdr rs))))
+          ((and (fx> pn hi) (fx> (fx- pn hi) 1)) (append (reverse prefix) (cons (cons pn pn) rs)))
+          ((and (fx> pn hi) (fx= (fx- pn hi) 1)) (append (reverse prefix) (cons (cons pn lo) (cdr rs))))
           ((fx>= pn lo) (append (reverse prefix) rs))
-          ((fx= pn (fx- lo 1))
+          ((fx= (fx- lo pn) 1)
            (let ((rest (cdr rs)))
-             (if (and (not (null rest)) (fx= (car (car rest)) (fx- pn 1)))
+             (if (and (not (null rest)) (fx> pn (car (car rest))) (fx= (fx- pn (car (car rest))) 1))
                (append (reverse prefix) (cons (cons hi (cdr (car rest))) (cdr rest)))
                (append (reverse prefix) (cons (cons hi pn) rest)))))
           (t (ranges-add-loop (cdr rs) pn (cons (car rs) prefix)))))))
@@ -685,15 +687,24 @@
   (def (sn-tmax f) ((st (SentTree f))) -> i64
     (match st ((SnNode _ _ _ _ _ tm) tm) (_ -1)))
 
-  ;; Node over two subtrees with its cached height, packet count and latest send time.
+  ;; Node over two subtrees with its cached height, packet count and latest send time (at least -1). Reads
+  ;; each child's cached fields with one match instead of six accessor calls: this is the SentTree hot path.
   (def- (sn-node f) ((l (SentTree f)) (p (QSent f)) (r (SentTree f))) -> (SentTree f)
-    (SnNode l p r (fx+ 1 (imax (sn-height l) (sn-height r))) (fx+ 1 (fx+ (sn-count l) (sn-count r)))
-            (imax (qsent-time p) (imax (sn-tmax l) (sn-tmax r)))))
+    (let ((tp (qsent-time p)))
+      (match l
+        ((SnNode _ _ _ hl nl tl)
+         (let ((t1 (if (fx> tp tl) tp tl)))
+           (match r
+             ((SnNode _ _ _ hr nr tr) (SnNode l p r (fx+ 1 (if (fx> hl hr) hl hr)) (fx+ 1 (fx+ nl nr)) (if (fx> t1 tr) t1 tr)))
+             (_ (SnNode l p r (fx+ 1 hl) (fx+ 1 nl) t1)))))
+        (_ (match r
+             ((SnNode _ _ _ hr nr tr) (SnNode l p r (fx+ 1 hr) (fx+ 1 nr) (if (fx> tp tr) tp tr)))
+             (_ (SnNode l p r 1 1 (if (fx> tp -1) tp -1))))))))
 
   ;; Node over subtrees whose heights differ by at most 2, rotated back into AVL balance.
   (def- (sn-balance f) ((l (SentTree f)) (p (QSent f)) (r (SentTree f))) -> (SentTree f)
-    (let ((hl (sn-height l))
-          (hr (sn-height r)))
+    (let ((hl (match l ((SnNode _ _ _ h _ _) h) (_ 0)))
+          (hr (match r ((SnNode _ _ _ h _ _) h) (_ 0))))
       (cond
         ((fx> hl (fx+ hr 1))
          (match l
@@ -757,6 +768,46 @@
          (t (let ((m (sn-min r)))
               (if (null m) l (sn-balance l m (sn-drop-min r)))))))
       (_ st)))
+
+  ;; Join l, p and r, where every packet of l is numbered below p and every packet of r above it, into one
+  ;; AVL tree in O(|height l - height r|) by descending the taller side's inner spine.
+  (def- (sn-join3 f) ((l (SentTree f)) (p (QSent f)) (r (SentTree f))) -> (SentTree f)
+    (let ((hl (sn-height l))
+          (hr (sn-height r)))
+      (cond
+        ((fx> hl (fx+ hr 1))
+         (match l ((SnNode ll lp lr _ _ _) (sn-balance ll lp (sn-join3 lr p r))) (_ (sn-node l p r))))
+        ((fx> hr (fx+ hl 1))
+         (match r ((SnNode rl rp rr _ _ _) (sn-balance (sn-join3 l p rl) rp rr)) (_ (sn-node l p r))))
+        (t (sn-node l p r)))))
+
+  ;; Join two trees where every packet of l is numbered below every packet of r (r itself when l is empty, so the
+  ;; right boundary of a cut stays O(log n)).
+  (def- (sn-join2 f) ((l (SentTree f)) (r (SentTree f))) -> (SentTree f)
+    (match l
+      ((SnNode _ _ _ _ _ _) (let ((m (sn-min r))) (if (null m) l (sn-join3 l m (sn-drop-min r)))))
+      (_ r)))
+
+  ;; Tree without packets numbered in [lo, hi], where every packet of st is numbered in [a, b]: a subtree inside the
+  ;; range drops whole, so a range costs O(log n) rebuilds however many packets it removes (st itself when none).
+  (def- (sn-cut f) ((st (SentTree f)) (lo i64) (hi i64) (a i64) (b i64)) -> (SentTree f)
+    (match st
+      ((SnNode l q r _ _ _)
+       (let* ((k (qsent-pn q))
+              (lb (if (fx> k a) (fx- k 1) k))
+              (rb (if (fx< k b) (fx+ k 1) k)))
+         (cond
+           ((and (fx>= a lo) (fx<= b hi)) (SnTip))
+           ((fx< k lo) (let ((r2 (sn-cut r lo hi rb b))) (if (eq r2 r) st (sn-join3 l q r2))))
+           ((fx> k hi) (let ((l2 (sn-cut l lo hi a lb))) (if (eq l2 l) st (sn-join3 l2 q r))))
+           (t (sn-join2 (sn-cut l lo hi a lb) (sn-cut r lo hi rb b))))))
+      (_ st)))
+
+  ;; Tree without every packet that any (hi . lo) range of rs acknowledges: exactly the packets acked-packets
+  ;; returns for rs, removed one range at a time instead of one O(log n) delete per acknowledged packet.
+  (def (sn-del-acked f) ((st (SentTree f)) (rs (list (pair i64 i64)))) -> (SentTree f)
+    (if (null rs) st
+      (sn-del-acked (sn-cut st (cdr (car rs)) (car (car rs)) -1152921504606846976 1152921504606846975) (cdr rs))))
 
   ;; Packets numbered in [lo, hi] in descending packet number order, prepended to acc: O(log n) plus the
   ;; packets returned.
@@ -864,7 +915,11 @@
   ;; True when a stream has bytes or a FIN waiting to be sent.
   (def stream-sendable ((st QStream)) -> bool
     (and (not (qstream-tx-reset st))
-         (or (fx< (qstream-tx-pos st) (len (qstream-tx-buf st))) (and (qstream-tx-fin st) (not (qstream-tx-fin-sent st))))))
+         (or (fx> (qstream-tx-unsent st) 0) (and (qstream-tx-fin st) (not (qstream-tx-fin-sent st))))))
+
+  ;; True once every queued byte and the FIN have been sent (RFC 9000 Section 3.1 "Data Sent" or later).
+  (def stream-tx-done ((st QStream)) -> bool
+    (and (qstream-tx-fin-sent st) (fx= (qstream-tx-unsent st) 0)))
 
   ;; Remove sid from a pending accept queue, so a collected stream never stays queued and the queue
   ;; stays bounded by the live stream map (itself bounded by MAX_STREAMS).
@@ -1096,7 +1151,8 @@
                    (ch (qstream-rx-chunks st))
                    (dlen (len d)))
                (if (and (fx= off rxo) (match ch ((CkTip) t) (_ nil)))
-                 (let ((st2 (make-qstream sid (qstream-tx-buf st) (qstream-tx-pos st) (qstream-tx-off st) (qstream-tx-fin st)
+                 (let ((st2 (make-qstream sid (qstream-tx-head st) (qstream-tx-pos st) (qstream-tx-q st) (qstream-tx-rq st)
+                                          (qstream-tx-unsent st) (qstream-tx-off st) (qstream-tx-fin st)
                                           (qstream-tx-fin-sent st) (qstream-tx-max st) (qstream-tx-reset st)
                                           ch end (if (fx> dlen 0) (cons d (qstream-rx-ready st)) (qstream-rx-ready st))
                                           (fx+ (qstream-rx-ready-len st) dlen) (if fin end rxfin)
@@ -1106,7 +1162,8 @@
                  (let ((ins (reasm-insert ch rxo off d (stream-chunk-cap))))
                    (if (not (rxins-ok ins)) (make-streamrxres 10 "too many out-of-order stream fragments" st fl)
                      (let* ((new (rxins-data ins))
-                            (st2 (make-qstream sid (qstream-tx-buf st) (qstream-tx-pos st) (qstream-tx-off st) (qstream-tx-fin st)
+                            (st2 (make-qstream sid (qstream-tx-head st) (qstream-tx-pos st) (qstream-tx-q st) (qstream-tx-rq st)
+                                               (qstream-tx-unsent st) (qstream-tx-off st) (qstream-tx-fin st)
                                                (qstream-tx-fin-sent st) (qstream-tx-max st) (qstream-tx-reset st)
                                                (rxins-chunks ins) (rxins-off ins) (rev-onto new (qstream-rx-ready st))
                                                (fx+ (qstream-rx-ready-len st) (chunks-len new 0)) (if fin end rxfin)

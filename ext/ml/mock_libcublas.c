@@ -13,6 +13,7 @@
 #define CUBLAS_STATUS_ALLOC_FAILED 3
 #define CUBLAS_STATUS_INVALID_VALUE 7
 #define CUBLAS_STATUS_EXECUTION_FAILED 13
+#define CUBLAS_STATUS_NOT_SUPPORTED 15
 
 struct cublasContext {
     CUstream stream;
@@ -517,6 +518,22 @@ static int valid_compute_type(cublasComputeType_t ct) {
            ct == CUBLAS_COMPUTE_64F;
 }
 
+/* Mirrors NVIDIA cuBLAS GemmEx / GemmStridedBatchedEx hardware dtype constraints so tests
+ * catch unsupported mixed A/B or cross-16-bit output tuples on CPU-only hosts. */
+static int valid_gemm_ex_types(cudaDataType_t Atype, cudaDataType_t Btype,
+                               cudaDataType_t Ctype, cublasComputeType_t ct) {
+    if (Atype != Btype) return 0;
+    if (ct == CUBLAS_COMPUTE_64F) {
+        return Atype == CUDA_R_64F && Ctype == CUDA_R_64F;
+    }
+    if (ct == CUBLAS_COMPUTE_32F || ct == CUBLAS_COMPUTE_32F_PEDANTIC) {
+        if (Atype == CUDA_R_32F && Ctype == CUDA_R_32F) return 1;
+        if (Atype == CUDA_R_16F && (Ctype == CUDA_R_16F || Ctype == CUDA_R_32F)) return 1;
+        if (Atype == CUDA_R_16BF && (Ctype == CUDA_R_16BF || Ctype == CUDA_R_32F)) return 1;
+    }
+    return 0;
+}
+
 static void colmajor_gemm_ex_one(cublasOperation_t transa, cublasOperation_t transb,
                                  int m, int n, int k,
                                  const void *alpha,
@@ -624,6 +641,9 @@ cublasStatus_t cublasGemmEx(cublasHandle_t handle,
         !valid_compute_type(computeType)) {
         return CUBLAS_STATUS_INVALID_VALUE;
     }
+    if (!valid_gemm_ex_types(Atype, Btype, Ctype, computeType)) {
+        return CUBLAS_STATUS_NOT_SUPPORTED;
+    }
     int rc = check_gemm_args(handle, transa, transb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
     if (rc != CUBLAS_STATUS_SUCCESS) {
         return rc;
@@ -635,6 +655,35 @@ cublasStatus_t cublasGemmEx(cublasHandle_t handle,
                          alpha, A, Atype, lda, B, Btype, ldb, beta, C, Ctype, ldc,
                          computeType);
     return CUBLAS_STATUS_SUCCESS;
+}
+
+typedef struct {
+    cublasOperation_t transa, transb;
+    int m, n, k, lda, ldb, ldc, batchCount;
+    long long int strideA, strideB, strideC;
+    cudaDataType_t Atype, Btype, Ctype;
+    cublasComputeType_t computeType;
+    const void *A, *B;
+    void *C;
+    float alpha_f, beta_f;
+    double alpha_d, beta_d;
+} MockGemmStridedBatchedExCtx;
+
+static void mock_gemm_strided_batched_ex_host(const void *ctx) {
+    const MockGemmStridedBatchedExCtx *c = (const MockGemmStridedBatchedExCtx *)ctx;
+    size_t asz = mock_cuda_dtype_size(c->Atype);
+    size_t bsz = mock_cuda_dtype_size(c->Btype);
+    size_t csz = mock_cuda_dtype_size(c->Ctype);
+    const void *ap = (c->computeType == CUBLAS_COMPUTE_64F) ? (const void *)&c->alpha_d : (const void *)&c->alpha_f;
+    const void *bp = (c->computeType == CUBLAS_COMPUTE_64F) ? (const void *)&c->beta_d : (const void *)&c->beta_f;
+    for (int b = 0; b < c->batchCount; ++b) {
+        const void *Ab = c->A ? (const void *)((const uint8_t *)c->A + (ptrdiff_t)b * (ptrdiff_t)c->strideA * (ptrdiff_t)asz) : NULL;
+        const void *Bb = c->B ? (const void *)((const uint8_t *)c->B + (ptrdiff_t)b * (ptrdiff_t)c->strideB * (ptrdiff_t)bsz) : NULL;
+        void *Cb = (void *)((uint8_t *)c->C + (ptrdiff_t)b * (ptrdiff_t)c->strideC * (ptrdiff_t)csz);
+        colmajor_gemm_ex_one(c->transa, c->transb, c->m, c->n, c->k,
+                             ap, Ab, c->Atype, c->lda, Bb, c->Btype, c->ldb, bp, Cb, c->Ctype, c->ldc,
+                             c->computeType);
+    }
 }
 
 cublasStatus_t cublasGemmStridedBatchedEx(cublasHandle_t handle,
@@ -660,12 +709,37 @@ cublasStatus_t cublasGemmStridedBatchedEx(cublasHandle_t handle,
     if (batchCount < 0 || asz == 0 || bsz == 0 || csz == 0 || !valid_compute_type(computeType)) {
         return CUBLAS_STATUS_INVALID_VALUE;
     }
+    if (!valid_gemm_ex_types(Atype, Btype, Ctype, computeType)) {
+        return CUBLAS_STATUS_NOT_SUPPORTED;
+    }
     int rc = check_gemm_args(handle, transa, transb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
     if (rc != CUBLAS_STATUS_SUCCESS) {
         return rc;
     }
     if (batchCount == 0 || m == 0 || n == 0) {
         return CUBLAS_STATUS_SUCCESS;
+    }
+    const MockStreamAbi *ms = (const MockStreamAbi *)(const void *)handle->stream;
+    if (ms && ms->magic == MOCK_STREAM_MAGIC && ms->enqueue_host) {
+        MockGemmStridedBatchedExCtx c;
+        memset(&c, 0, sizeof(c));
+        c.transa = transa; c.transb = transb;
+        c.m = m; c.n = n; c.k = k;
+        c.lda = lda; c.ldb = ldb; c.ldc = ldc;
+        c.batchCount = batchCount;
+        c.strideA = strideA; c.strideB = strideB; c.strideC = strideC;
+        c.Atype = Atype; c.Btype = Btype; c.Ctype = Ctype;
+        c.computeType = computeType;
+        c.A = A; c.B = B; c.C = C;
+        if (computeType == CUBLAS_COMPUTE_64F) {
+            c.alpha_d = *(const double *)alpha;
+            c.beta_d = *(const double *)beta;
+        } else {
+            c.alpha_f = *(const float *)alpha;
+            c.beta_f = *(const float *)beta;
+        }
+        return ms->enqueue_host(handle->stream, mock_gemm_strided_batched_ex_host, &c, sizeof(c)) == CUDA_SUCCESS
+            ? CUBLAS_STATUS_SUCCESS : CUBLAS_STATUS_EXECUTION_FAILED;
     }
     for (int b = 0; b < batchCount; ++b) {
         const void *Ab = A ? (const void *)((const uint8_t *)A + (ptrdiff_t)b * (ptrdiff_t)strideA * (ptrdiff_t)asz) : NULL;

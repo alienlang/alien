@@ -1,4 +1,98 @@
-// [Alien pure view (rust) | 90 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 95 fns, 0 structs | 0 effectful]
+// Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
+// panics past the i128 range, and an integer literal outside it is a compile error.
+pub type AlienInt = i128;
+pub fn al_int_add(a: impl Into<AlienInt>, b: impl Into<AlienInt>) -> AlienInt {
+    a.into().checked_add(b.into()).expect("Alien int overflow: exceeds the Rust view's i128 range")
+}
+pub fn al_int_sub(a: impl Into<AlienInt>, b: impl Into<AlienInt>) -> AlienInt {
+    a.into().checked_sub(b.into()).expect("Alien int overflow: exceeds the Rust view's i128 range")
+}
+pub fn al_int_mul(a: impl Into<AlienInt>, b: impl Into<AlienInt>) -> AlienInt {
+    a.into().checked_mul(b.into()).expect("Alien int overflow: exceeds the Rust view's i128 range")
+}
+// Alien `num` is any number: an exact integer or an f64; mixing the two in arithmetic or a comparison panics,
+// as Alien raises a type error.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AlienNum {
+    Int(AlienInt),
+    F64(f64),
+}
+impl From<i32> for AlienNum {
+    fn from(x: i32) -> Self {
+        AlienNum::Int(x as AlienInt)
+    }
+}
+impl From<i64> for AlienNum {
+    fn from(x: i64) -> Self {
+        AlienNum::Int(x as AlienInt)
+    }
+}
+impl From<i128> for AlienNum {
+    fn from(x: i128) -> Self {
+        AlienNum::Int(x)
+    }
+}
+impl From<f64> for AlienNum {
+    fn from(x: f64) -> Self {
+        AlienNum::F64(x)
+    }
+}
+impl PartialOrd for AlienNum {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        match (self, o) {
+            (AlienNum::Int(a), AlienNum::Int(b)) => a.partial_cmp(b),
+            (AlienNum::F64(a), AlienNum::F64(b)) => a.partial_cmp(b),
+            _ => panic!("Alien num comparison: cannot mix int and f64"),
+        }
+    }
+}
+impl std::fmt::Display for AlienNum {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AlienNum::Int(v) => write!(f, "{}", v),
+            AlienNum::F64(v) => write!(f, "{:?}", v),
+        }
+    }
+}
+pub fn al_num_from<T: Into<AlienNum>>(x: T) -> AlienNum {
+    x.into()
+}
+pub fn al_num_arith(a: AlienNum, b: AlienNum, op: char) -> AlienNum {
+    match (a, b) {
+        (AlienNum::Int(x), AlienNum::Int(y)) => AlienNum::Int(match op { '+' => al_int_add(x, y), '-' => al_int_sub(x, y), _ => al_int_mul(x, y) }),
+        (AlienNum::F64(x), AlienNum::F64(y)) => AlienNum::F64(match op { '+' => x + y, '-' => x - y, _ => x * y }),
+        _ => panic!("Alien num arithmetic: cannot mix int and f64 (Alien raises a type error)"),
+    }
+}
+pub fn al_num_add(a: impl Into<AlienNum>, b: impl Into<AlienNum>) -> AlienNum {
+    al_num_arith(a.into(), b.into(), '+')
+}
+impl std::ops::Add for AlienNum {
+    type Output = AlienNum;
+    fn add(self, o: AlienNum) -> AlienNum {
+        al_num_arith(self, o, '+')
+    }
+}
+pub fn al_num_sub(a: impl Into<AlienNum>, b: impl Into<AlienNum>) -> AlienNum {
+    al_num_arith(a.into(), b.into(), '-')
+}
+impl std::ops::Sub for AlienNum {
+    type Output = AlienNum;
+    fn sub(self, o: AlienNum) -> AlienNum {
+        al_num_arith(self, o, '-')
+    }
+}
+pub fn al_num_mul(a: impl Into<AlienNum>, b: impl Into<AlienNum>) -> AlienNum {
+    al_num_arith(a.into(), b.into(), '*')
+}
+impl std::ops::Mul for AlienNum {
+    type Output = AlienNum;
+    fn mul(self, o: AlienNum) -> AlienNum {
+        al_num_arith(self, o, '*')
+    }
+}
+
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -17,6 +111,94 @@ alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, us
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+fn al_f64_fma(a: f64, b: f64, c: f64) -> f64 { f64::mul_add(a, b, c) }
+fn al_f32_fma(a: f64, b: f64, c: f64) -> f64 {
+    f32::mul_add(a as f32, b as f32, c as f32) as f64
+}
+fn al_f16_widen(h: i64) -> f64 {
+    let sign = ((h as u64) & 0x8000) << 48;
+    let exp = ((h as u64) >> 10) & 31;
+    let mut frac = (h as u64) & 1023;
+    if exp == 0 { return f64::from_bits(sign | ((frac as f64) / 16777216.0).to_bits()); }
+    if exp == 31 && frac != 0 { frac |= 512; } // Quiet, preserving sign and payload.
+    f64::from_bits(sign | ((if exp == 31 { 2047 } else { exp + 1008 }) << 52) | (frac << 42))
+}
+fn al_f16_narrow(x: f64) -> i64 {
+    let bits = (x as f32).to_bits();
+    let (sign, exp, frac) = ((bits >> 16) & 0x8000, (bits >> 23) & 255, bits & 0x7fffff);
+    if exp == 255 && frac != 0 { return 0x7e00; }
+    if exp >= 143 { return (sign | 0x7c00) as i64; }
+    if exp < 102 { return sign as i64; }
+    let (base, shift, mant) = if exp >= 113 { ((exp - 112) << 10, 13, frac) }
+        else { (0, 126 - exp, frac | 0x800000) };
+    // Add half minus one, plus the retained bit for ties-to-even.
+    let rounded = (mant + ((1 << (shift - 1)) - 1) + ((mant >> shift) & 1)) >> shift;
+    (sign | (base + rounded)) as i64
+}
+
+/// Emit the Python float bridge. FastTwoSum and round-to-odd leave only one binary32 rounding.
+// local
+fn xar_py_fpx_prelude(used: HashMap<Val, Val>) -> String {
+    concat(if (used.contains_key("al_f32_fma") || used.contains_key("al_f16_narrow")) {
+        concat("def al_round_f32(x):\n", "    import math, struct\n", "    try:\n        return struct.unpack('>f', struct.pack('>f', x))[0]\n", "    except OverflowError:\n        return math.copysign(math.inf, x)\n")
+    } else {
+        ""
+    }, xar_pjtr_m_prelude(
+        used,
+        "al_f64_fma"(concat("def al_f64_fma(a, b, c):\n", "    from math import fma  # Python 3.13+; no unfused fallback.\n", "    return fma(a, b, c)\n")),
+        "al_f32_fma"(concat("def al_f32_fma(a, b, c):\n", "    import math, struct\n", "    a, b, c = al_round_f32(a), al_round_f32(b), al_round_f32(c)\n", "    p = a * b  # The binary32 product is exact in binary64.\n", "    if abs(p) < abs(c): p, c = c, p\n", "    s = p + c\n", "    if not math.isfinite(s): return s\n", "    err = c - (s - p)  # FastTwoSum residual.\n", "    if err != 0 and struct.pack('>d', s)[-1] & 1 == 0:\n", "        s = math.nextafter(s, math.copysign(math.inf, err))\n", "    return al_round_f32(s)\n")),
+        "al_f16_widen"(concat("def al_f16_widen(h):\n", "    import struct\n", "    sign, exp, frac = (h & 0x8000) << 48, (h >> 10) & 31, h & 1023\n", "    if exp == 0: return (-1.0 if sign else 1.0) * (frac * (2.0 ** -24))\n", "    if exp == 31 and frac: frac |= 512  # Quiet, preserving sign and payload.\n", "    bits = sign | ((2047 if exp == 31 else exp + 1008) << 52) | (frac << 42)\n", "    return struct.unpack('>d', struct.pack('>Q', bits))[0]\n")),
+        "al_f16_narrow"(concat("def al_f16_narrow(x):\n", "    import math, struct\n", "    x = al_round_f32(x)\n", "    if math.isnan(x): return 0x7e00\n", "    try:\n        return int.from_bytes(struct.pack('>e', x), 'big')\n", "    except OverflowError:\n        return 0xfc00 if x < 0.0 else 0x7c00\n"))
+    ))
+}
+
+/// Emit typed Rust helpers without relying on an unstable f16 type or casting a fused f64 result to f32.
+// local
+fn xar_rust_fpx_prelude(used: HashMap<Val, Val>) -> String {
+    xar_pjtr_m_prelude(
+        used,
+        "al_f64_fma"("fn al_f64_fma(a: f64, b: f64, c: f64) -> f64 { f64::mul_add(a, b, c) }\n"),
+        "al_f32_fma"(concat("fn al_f32_fma(a: f64, b: f64, c: f64) -> f64 {\n", "    f32::mul_add(a as f32, b as f32, c as f32) as f64\n}\n")),
+        "al_f16_widen"(concat("fn al_f16_widen(h: i64) -> f64 {\n", "    let sign = ((h as u64) & 0x8000) << 48;\n", "    let exp = ((h as u64) >> 10) & 31;\n", "    let mut frac = (h as u64) & 1023;\n", "    if exp == 0 { return f64::from_bits(sign | ((frac as f64) / 16777216.0).to_bits()); }\n", "    if exp == 31 && frac != 0 { frac |= 512; } // Quiet, preserving sign and payload.\n", "    f64::from_bits(sign | ((if exp == 31 { 2047 } else { exp + 1008 }) << 52) | (frac << 42))\n}\n")),
+        "al_f16_narrow"(concat("fn al_f16_narrow(x: f64) -> i64 {\n", "    let bits = (x as f32).to_bits();\n", "    let (sign, exp, frac) = ((bits >> 16) & 0x8000, (bits >> 23) & 255, bits & 0x7fffff);\n", "    if exp == 255 && frac != 0 { return 0x7e00; }\n", "    if exp >= 143 { return (sign | 0x7c00) as i64; }\n", "    if exp < 102 { return sign as i64; }\n", "    let (base, shift, mant) = if exp >= 113 { ((exp - 112) << 10, 13, frac) }\n", "        else { (0, 126 - exp, frac | 0x800000) };\n", "    // Add half minus one, plus the retained bit for ties-to-even.\n", "    let rounded = (mant + ((1 << (shift - 1)) - 1) + ((mant >> shift) & 1)) >> shift;\n", "    (sign | (base + rounded)) as i64\n}\n"))
+    )
+}
+
+/// Align exact signed significands as BigInts and round once to the requested format, including subnormals.
+// local
+fn xar_js_soft_fma(ts: bool) -> String {
+    let num = (if al_truthy(&(ts)) { ": number" } else { "" });
+    concat("function al_soft_fma(a", num, ", b", num, ", c", num, ", p", num, ", minExp", num, ")", num, " {\n", "  if (!Number.isFinite(a) || !Number.isFinite(b)) return a * b + c;\n", "  if (!Number.isFinite(c)) return c;\n", "  const view = new DataView(new ArrayBuffer(8));\n", "  function unpack(x", num, ")", (if al_truthy(&(ts)) { ": [bigint, number, boolean]" } else { "" }), " {\n", "    view.setFloat64(0, x);\n", "    const bits = view.getBigUint64(0), e = Number((bits >> 52n) & 2047n);\n", "    const negative = (bits >> 63n) !== 0n;\n", "    const m = (bits & ((1n << 52n) - 1n)) | (e === 0 ? 0n : 1n << 52n);\n", "    return [negative ? -m : m, Math.max(1, e) - 1075, negative];\n", "  }\n", "  const [am, ae, an] = unpack(a), [bm, be, bn] = unpack(b), [cm, ce, cn] = unpack(c);\n", "  const pe = ae + be, base = Math.min(pe, ce);\n", "  const sum = ((am * bm) << BigInt(pe - base)) + (cm << BigInt(ce - base));\n", "  if (sum === 0n) return an !== bn && cn ? -0 : 0;\n", "  const mag = sum < 0n ? -sum : sum;\n", "  const shift = Math.max(0, mag.toString(2).length - p, minExp - base);\n", "  let q = mag >> BigInt(shift);\n", "  if (shift > 0) {\n", "    const half = 1n << BigInt(shift - 1), rem = mag - (q << BigInt(shift));\n", "    if (rem > half || (rem === half && (q & 1n) !== 0n)) q += 1n;\n", "  }\n", "  const e = base + shift;\n", "  // Construct the scale exactly (including subnormal powers of two).\n", "  view.setBigUint64(0, e < -1022 ? 1n << BigInt(e + 1074) : BigInt(Math.min(e, 1024) + 1023) << 52n);\n", "  const rounded = Number(q) * view.getFloat64(0);\n", "  return sum < 0n ? -rounded : rounded;\n", "}\n")
+}
+
+/// Emit JS/TS wrappers over the exact core and half converters using explicit IEEE bit layouts.
+// local
+fn xar_js_fpx_prelude(used: HashMap<Val, Val>, ts: bool) -> String {
+    let num = (if al_truthy(&(ts)) { ": number" } else { "" });
+    let big = (if al_truthy(&(ts)) { ": bigint" } else { "" });
+    concat(if (used.contains_key("al_f64_fma") || used.contains_key("al_f32_fma")) {
+        xar_js_soft_fma(ts)
+    } else {
+        ""
+    }, xar_pjtr_m_prelude(
+        used,
+        "al_f64_fma"(concat("function al_f64_fma(a", num, ", b", num, ", c", num, ")", num, " {\n", "  return al_soft_fma(a, b, c, 53, -1074);\n}\n")),
+        "al_f32_fma"(concat("function al_f32_fma(a", num, ", b", num, ", c", num, ")", num, " {\n", "  return Math.fround(al_soft_fma(Math.fround(a), Math.fround(b), Math.fround(c), 24, -149));\n}\n")),
+        "al_f16_widen"(concat("function al_f16_widen(h", big, ")", num, " {\n", "  const sign = (h & 0x8000n) << 48n, exp = (h >> 10n) & 31n;\n", "  let frac = h & 1023n;\n", "  if (exp === 0n) return (sign !== 0n ? -1 : 1) * (Number(frac) / 16777216);\n", "  if (exp === 31n && frac !== 0n) frac |= 512n; // Quiet, preserving sign and payload where exposed by the engine.\n", "  const view = new DataView(new ArrayBuffer(8));\n", "  view.setBigUint64(0, sign | ((exp === 31n ? 2047n : exp + 1008n) << 52n) | (frac << 42n));\n", "  return view.getFloat64(0);\n}\n")),
+        "al_f16_narrow"(concat("function al_f16_narrow(x", num, ")", big, " {\n", "  const view = new DataView(new ArrayBuffer(4));\n", "  view.setFloat32(0, x);\n", "  const bits = view.getUint32(0);\n", "  const sign = (bits >>> 16) & 0x8000, exp = (bits >>> 23) & 255, frac = bits & 0x7fffff;\n", "  if (exp === 255 && frac !== 0) return 0x7e00n;\n", "  if (exp >= 143) return BigInt(sign | 0x7c00);\n", "  if (exp < 102) return BigInt(sign);\n", "  const shift = exp >= 113 ? 13 : 126 - exp;\n", "  const mant = exp >= 113 ? frac : frac | 0x800000;\n", "  const base = exp >= 113 ? (exp - 112) << 10 : 0;\n", "  // Add half minus one, plus the retained bit for ties-to-even.\n", "  const rounded = (mant + ((1 << (shift - 1)) - 1) + ((mant >>> shift) & 1)) >>> shift;\n", "  return BigInt(sign | (base + rounded));\n}\n"))
+    ))
+}
+
+/// Select the float prelude without adding helpers to files that do not call these builtins.
+pub fn xar_pjtr_fpx_prelude(used: HashMap<Val, Val>, lang: String) -> String {
+    if (lang == "py") {
+        xar_py_fpx_prelude(used)
+    } else if (lang == "rust") {
+        xar_rust_fpx_prelude(used)
+    } else {
+        xar_js_fpx_prelude(used, (lang == "ts"))
+    }
+}
 
 /// Format paired `(name, optional-type)` lists as `<pfx><name>: <ty|dflt><sfx>` joined by `jsep`.
 // local

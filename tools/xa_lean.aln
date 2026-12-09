@@ -17,21 +17,20 @@
   (let* ((t0 (sys-time-ns))
          (lean-bin (xal-resolve-lean (get-or opts "lean" nil)))
          (cpus (if (null lean-bin) 1 (xal-st-cpus)))
-         (cap (if (fx>= cpus 48) 12 8))
+         (cap (if (fx>= cpus 48) 16 8))
          (njobs (xal-min2 cpus (xal-min2 cap (get-or opts "jobs" 12))))
          ;; Keep the previous aggregate budget (8 x 3) when adding more processes.
          (threads (xal-min2 3 (fx/ (xal-min2 24 cpus) njobs)))
-         (all-ok (and (xal-st-prelude-opaque)
-                      (xal-st-t18c-lean-erasure)
-                      (xal-st-mv-boxing)
-                      (if (or (null lean-bin) (fx<= njobs 1))
-                        (xal-run-self-test-serial lean-bin tmp-dir)
-                        (xal-run-self-test-parallel lean-bin tmp-dir njobs threads))))
+         (pre-ok (and (xal-st-prelude-opaque) (xal-st-t18c-lean-erasure) (xal-st-mv-boxing)))
+         (res (if pre-ok (xal-run-self-test-suites lean-bin tmp-dir njobs threads) (cons nil 0)))
+         (all-ok (car res))
+         (skips (cdr res))
          (ms (xal-format-ms (- (sys-time-ns) t0))))
-    (progn
-      (print (cat "SELF-TEST " (if all-ok (if (null lean-bin) "PASSED WITH 22 SKIPPED CHECKS (lean not found)" "ALL PASSED") "FAILED") " in " ms " ms"
-                  (if (null lean-bin) " (22 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)" "")))
-      (if all-ok 0 1))))
+    (print (cat "SELF-TEST " (cond ((not all-ok) "FAILED")
+                             ((fx> skips 0) (cat "PASSED WITH " (str skips) " SKIPPED CHECKS (suite-level; lean not found; not counted as PASS)"))
+                             (t "ALL PASSED"))
+                " in " ms " ms"))
+    (if all-ok 0 1)))
 
 ;; Creates a private `0700` temp directory via `mktemp -d`, runs the self-test under `xa-try`, and cleans up unconditionally.
 (def xal-run-self-test (opts) (!io !fs !exec !actors !try)
@@ -62,8 +61,10 @@
     (print "  --out <out.lean>     Output Lean 4 file path (default: stdout)")
     (print "  --module <Name>      Lean 4 namespace name (default: AlienExtracted)")
     (print "  --roots <a,b,...>    Extract only these definitions and their callees (module-qualified names optional)")
+    (print "  --emit-prelude       Emit standalone shared AlienPrelude.lean module")
+    (print "  --import-prelude     Import shared AlienPrelude instead of inlining the prelude")
     (print "  --lean <path>        Explicit lean4 binary path for --self-test")
-    (print "  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 or 12 by CPU affinity)")
+    (print "  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 on narrower hosts)")
     (print "  --stats              Print LEAN stats line")
     (print "  --self-test          Extract suite & verify live with Lean 4 kernel (0 sorry)")
     (print "  --help, -h           Show this help message")
@@ -115,6 +116,10 @@
          (xal-take-str a rest opts "module"))
         ((equal a "--roots")
          (xal-take-str a rest opts "roots"))
+        ((equal a "--emit-prelude")
+         (xal-parse-args-loop rest (put opts "emit-prelude" t)))
+        ((equal a "--import-prelude")
+         (xal-parse-args-loop rest (put opts "import-prelude" t)))
         ((equal a "--lean")
          (xal-take-str a rest opts "lean"))
         ((equal a "--jobs")
@@ -174,7 +179,9 @@
            (let ((mod-name (get-or opts "module" "AlienExtracted"))
                  (out-path (get-or opts "out" nil))
                  (want-stats (get-or opts "stats" nil)))
-             (bind (ok res dcnt lcnt) (xal-translate-program-roots (xal-t18c-lean-erase-forms (cdr pres) nil) mod-name nil roots)
+             (bind (ok res dcnt lcnt)
+               (xal-translate-program-roots (xal-t18c-lean-erase-forms (cdr pres) nil) mod-name
+                 (if (get opts "import-prelude") 'open nil) roots)
                (if (null ok)
                  (xal-err res)
                  (let* ((ms (xal-ms-since t0))
@@ -191,7 +198,17 @@
                            nil)))
                      0)))))))))))
 
-;; Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, and single-file Lean 4 extraction.
+;; Emits the standalone shared AlienPrelude.lean module to `--out` or stdout.
+(def- xal-run-emit-prelude ((opts (map str any))) -> i64 (!io !fs)
+  (let ((out-path (get-or opts "out" nil))
+        (res (xal-emit-prelude-standalone)))
+    (progn
+      (if (not (null out-path))
+        (write-file out-path res)
+        (xal-write-stdout res))
+      0)))
+
+;; Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, `--emit-prelude`, and single-file Lean 4 extraction.
 (def xa-cli-main () (!io !fs !exec !actors !try)
   (let* ((argv (sys-argv))
          (args (if (null argv) nil (cdr argv))))
@@ -206,4 +223,5 @@
             (cond
               ((get opts "help") (xal-print-help))
               ((get opts "self-test") (xal-run-self-test opts))
+              ((get opts "emit-prelude") (xal-run-emit-prelude opts))
               (t (xal-run-extract-file opts)))))))))

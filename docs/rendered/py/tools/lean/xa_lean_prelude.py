@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 128 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 130 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3110,6 +3110,26 @@ def xal_emit_prelude(mod_name):
             mod_name,
             "\n\n",
             xal_emit_prelude_body()
+        ]
+    )
+
+# Emits the standalone shared AlienPrelude.lean module compiled once and imported by extracted bridges.
+def xal_emit_prelude_standalone() -> str:
+    return (xal_emit_prelude("AlienPrelude") + "\nend AlienPrelude\n")
+
+# Emits a proof-gate-compliant header importing AlienPrelude without `export` (valid under run_verify.aln).
+def xal_emit_prelude_open(mod_name) -> str:
+    return bytes_concat(
+        [
+            "-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n",
+            "import AlienPrelude\n\n",
+            "namespace ",
+            mod_name,
+            "\n\n",
+            "set_option linter.unusedVariables false\n",
+            "set_option linter.unusedSectionVars false\n\n",
+            "open AlienPrelude\n",
+            "variable [AValModel]\n\n"
         ]
     )
 

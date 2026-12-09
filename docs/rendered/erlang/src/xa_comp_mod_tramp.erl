@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 55 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 58 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_m4b_tramp_start_prefix_ir/1, xa_air_m4b_tramp_start_prefix_ir_a/1, xa_air_m4b_tramp_start_prefix_ir_b/1, xa_air_m4b_tramp_start_custom_ir/1, xa_air_m4b_tramp_start_generic_ir/1, xa_air_m4b_tramp_start_exit_ir/1, xa_air_m4b_tramp_cli_helpers_ir/1, xa_air_m4b_tramp_cli_helpers_ir_a/1, xa_air_m4b_tramp_cli_helpers_ir_b/1, xa_air_m4b_tramp_cli_helpers_ir_c/1, xa_air_m4b_tramp_cli_call_ir/1, xa_air_m4b_tramp_cli_call_ir_a/1, xa_air_m4b_tramp_cli_call_ir_b/1, xa_air_m4b_tramp_cli_call_ir_c/1, xa_air_m4b_tramp_cli_call_ir_d/1, xa_air_m4b_tramp_cli_call_ir_e/1, xa_air_m4b_tramp_cli_call_ir_f/1, xa_air_m4b_tramp_cli_call_ir_g/1, xa_air_m4b_tramp_clo_ir_opts/2, xa_air_m4b_tramp_clo_ir_opts_a/1, xa_air_m4b_tramp_clo_ir_opts_b/1, xa_air_m4b_tramp_clo_ir/1, xa_air_m4b_tramp_try_unwind_ir/1, xa_air_m4b_tramp_try_unwind_ir_opts_acc/2, xa_air_m4b_tramp_try_unwind_ir_opts/2, xa_air_m4b_tramp_try_ir_a/1, xa_air_m4b_tramp_try_ffi_save/2, xa_air_m4b_tramp_try_ir_b/1, xa_air_m4b_tramp_try_ffi_unwind/2, xa_air_m4b_tramp_try_ir_c/1, xa_air_m4b_drop_n/2, xa_air_m4b_patch_r15_try_loop/2, xa_air_m4b_tramp_try_unwind_ir_td/3, xa_air_m4b_tramp_par_sb_ir_td/3, xa_air_m4b_tramp_par_sb_ir_opts/2, xa_air_m4b_tramp_par_sb_ir/1, xa_air_m4b_tramp_par_sb_ir_a/1, xa_air_m4b_tramp_par_sb_ir_b/1, xa_air_m4b_tramp_par_sb_ir_c/1, xa_air_m4b_tramp_shani_ir/1, xa_air_m4b_trampoline_ir_opts/1, xa_air_m4b_trampoline_ir/0, xa_rt_bmi2_env_key/0, xa_rt_ffi_bmi2_needed_p/1, xa_rt_ffi_bmi2_needed_p_fns/1, xa_rt_ffi_bmi2_maybe_append/2, xa_rt_ffi_bmi2_x64_ir/0, xa_rt_bmi2_probe_key/4]).
+-export([xa_air_m4b_tramp_start_prefix_ir/1, xa_air_m4b_tramp_start_prefix_ir_a/1, xa_air_m4b_tramp_start_prefix_ir_b/1, xa_air_m4b_tramp_start_custom_ir/1, xa_air_m4b_tramp_start_generic_ir/1, xa_air_m4b_tramp_start_exit_ir/1, xa_air_m4b_tramp_cli_helpers_ir/1, xa_air_m4b_tramp_cli_helpers_ir_a/1, xa_air_m4b_tramp_cli_helpers_ir_b/1, xa_air_m4b_tramp_cli_helpers_ir_c/1, xa_air_m4b_tramp_cli_call_ir/1, xa_air_m4b_tramp_cli_call_ir_a/1, xa_air_m4b_tramp_cli_call_ir_b/1, xa_air_m4b_tramp_cli_call_ir_c/1, xa_air_m4b_tramp_cli_call_ir_d/1, xa_air_m4b_tramp_cli_call_ir_e/1, xa_air_m4b_tramp_cli_call_ir_f/1, xa_air_m4b_tramp_cli_call_ir_g/1, xa_air_m4b_tramp_clo_ir_opts/2, xa_air_m4b_tramp_clo_ir_opts_a/1, xa_air_m4b_tramp_clo_ir_opts_b/1, xa_air_m4b_tramp_clo_ir/1, xa_air_m4b_tramp_try_unwind_ir/1, xa_air_m4b_tramp_try_unwind_ir_opts_acc/2, xa_air_m4b_tramp_try_unwind_ir_opts/2, xa_air_m4b_tramp_try_ir_a/1, xa_air_m4b_tramp_try_ffi_save/2, xa_air_m4b_tramp_try_ir_b/1, xa_air_m4b_tramp_try_ffi_unwind/2, xa_air_m4b_tramp_try_ir_c/1, xa_air_m4b_drop_n/2, xa_air_m4b_patch_r15_try_loop/2, xa_air_m4b_tramp_try_unwind_ir_td/3, xa_air_m4b_tramp_par_sb_ir_td/3, xa_air_m4b_tramp_par_sb_ir_opts/2, xa_air_m4b_tramp_par_sb_ir/1, xa_air_m4b_tramp_par_sb_ir_a/1, xa_air_m4b_tramp_par_sb_ir_b/1, xa_air_m4b_tramp_par_sb_ir_c/1, xa_air_m4b_tramp_shani_only_ir/1, xa_air_m4b_tramp_shani_ir/1, xa_air_m4b_trampoline_ir_opts/1, xa_air_m4b_trampoline_ir/0, xa_rt_bmi2_env_key/0, xa_rt_ffi_bmi2_needed_p/1, xa_rt_ffi_bmi2_needed_p_fns/1, xa_rt_ffi_bmi2_maybe_append/2, xa_rt_ffi_bmi2_x64_ir/0, xa_rt_bmi2_probe_key/4]).
 
 %% Set up the native thread/heap and find xa-cli-main in the finished export table.
 xa_air_m4b_tramp_start_prefix_ir(Acc) ->
@@ -265,23 +265,30 @@ xa_air_m4b_tramp_cli_helpers_ir(Acc) ->
     _Th3 = xa_air_m4b_tramp_cli_helpers_ir_b(_Th2),
     xa_air_m4b_tramp_cli_helpers_ir_c(_Th3).
 
-%% Segment A of `xa-air-m4b-tramp-cli-helpers-ir`: emits `m4b_detect_cpu_features`, `m4b_cstr_eq`.
+%% Emit the startup feature detector and the C-string equality helper.
 xa_air_m4b_tramp_cli_helpers_ir_a(Acc) ->
-    xa_asm(
+    A = xa_asm(
         Acc,
         label("m4b_detect_cpu_features"),
         call("m4b_detect_sse42"),
         push(3),
         mov_ri(0, 0),
         mov_ripr("rt_has_avx2_fma", 0),
+        mov_ripr("rt_has_f16c", 0),
         mov_ripr("rt_has_sha_ni", 0),
         cpuid(),
         mov_rr(8, 0),
-        cmp_ri(8, 7),
+        cmp_ri(8, 1),
         jcc("b", ".Lm4b_cpu_done"),
         mov_ri(0, 1),
         cpuid(),
-        mov_rr(9, 1),
+        mov_rr(9, 1)
+    ),
+    B = xa_air_m4b_tramp_detect_f16c(A),
+    C = xa_asm(
+        B,
+        cmp_ri(8, 7),
+        jcc("b", ".Lm4b_cpu_done"),
         mov_rr(10, 9),
         and_ri(10, 402657280),
         cmp_ri(10, 402657280),
@@ -295,7 +302,12 @@ xa_air_m4b_tramp_cli_helpers_ir_a(Acc) ->
         xor_rr(1, 1),
         cpuid(),
         test_ri(3, 32),
-        jcc("e", ".Lm4b_cpu_chk_shani"),
+        jcc("e", ".Lm4b_cpu_chk_shani")
+    ),
+    D = xa_air_m4b_tramp_fpx_override("m4b_env_force_no_fma3", ".Lm4b_no_fma3", ".Lm4b_cpu_chk_shani", C),
+    E = xa_air_m4b_tramp_fpx_override("m4b_env_no_avx2", ".Lm4b_no_avx2", ".Lm4b_cpu_chk_shani", D),
+    xa_asm(
+        E,
         mov_ri(0, 1),
         mov_ripr("rt_has_avx2_fma", 0),
         label(".Lm4b_cpu_chk_shani"),
@@ -2203,12 +2215,12 @@ xa_air_m4b_tramp_par_sb_ir_c(Acc) ->
         ret()
     ).
 
-%% Emit M4b x86-64 SHA-NI multi-block SHA-256 compressor trampoline `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
+%% Emit only the x86-64 SHA-NI multi-block SHA-256 compressor leaf `rt_sha256_blocks_shani(rdi=st_u32x8, rsi=blk, rdx=nblocks)`.
 %% Frameless leaf: preserves all callee-saved registers and clobbers only rsi, rdx, r8, xmm0..xmm10, which are zeroed
 %% before return so no hash state or message words survive.
-xa_air_m4b_tramp_shani_ir(Acc) ->
+xa_air_m4b_tramp_shani_only_ir(Acc) ->
     xa_asm(
-        xa_rt_crc32c_hw_onto(Acc),
+        Acc,
         label("rt_sha256_blocks_shani"),
         cmp_ri(2, 0),
         jcc("le", ".Lm4b_shani_ret"),
@@ -2251,6 +2263,10 @@ xa_air_m4b_tramp_shani_ir(Acc) ->
         ret()
     ).
 
+%% Emit M4b x86-64 CRC32C and SHA-NI trampolines together (kept for callers that need both).
+xa_air_m4b_tramp_shani_ir(Acc) ->
+    xa_air_m4b_tramp_shani_only_ir(xa_rt_crc32c_hw_onto(Acc)).
+
 %% Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export.
 xa_air_m4b_trampoline_ir_opts(CliMainP) ->
     A0 = xa_air_m4b_tramp_start_prefix_ir(nil),
@@ -2279,7 +2295,7 @@ xa_air_m4b_trampoline_ir_opts(CliMainP) ->
     _Th2 = xa_air_m4b_tramp_clo_ir(_Th1),
     _Th3 = xa_air_m4b_tramp_try_unwind_ir(_Th2),
     _Th4 = xa_air_m4b_tramp_par_sb_ir(_Th3),
-    xa_air_m4b_tramp_shani_ir(_Th4)
+    xa_rt_crc32c_hw_onto(_Th4)
 end).
 
 %% General-purpose trampoline layout used by JIT hosts and by template/self-test tooling.
@@ -2781,6 +2797,55 @@ xa_rt_ffi_bmi2_x64_ir() ->
     _Th5 = xa_rt_ffi_bmi2_enc_arr_onto(_Th4),
     xa_rt_ffi_bmi2_enc_one_onto(_Th5)
 end).
+
+%% Skip a feature's set-to-one block if the environment contains an exact override string.
+%% Keep r8 (maximum CPUID leaf) and r9 (CPUID.1 ECX) live across the scan.
+% local
+xa_air_m4b_tramp_fpx_override(Word, Prefix, Disabled, Acc) ->
+    Lp = (Prefix ++ "_next"),
+    Cmp = (Prefix ++ "_cmp"),
+    Done = (Prefix ++ "_done"),
+    xa_asm(
+        Acc,
+        mov_rrip(11, "rt_cli_envp"),
+        cmp_ri(11, 0),
+        jcc("e", Done),
+        label(Lp),
+        mov_rm(1, 11, 0),
+        add_ri(11, 8),
+        cmp_ri(1, 0),
+        jcc("e", Done),
+        lea_rip(10, Word),
+        label(Cmp),
+        movzx_rm8(0, 1, 0),
+        movzx_rm8(2, 10, 0),
+        cmp_rr(0, 2),
+        jcc("ne", Lp),
+        cmp_ri(0, 0),
+        jcc("e", Disabled),
+        add_ri(1, 1),
+        add_ri(10, 1),
+        jmp(Cmp),
+        label(Done)
+    ).
+
+%% Detect F16C independently of AVX2 or FMA, including operating system support for XMM/YMM state.
+% local
+xa_air_m4b_tramp_detect_f16c(Acc) ->
+    A = xa_asm(
+        Acc,
+        mov_rr(10, 9),
+        and_ri(10, 939524096),
+        cmp_ri(10, 939524096),
+        jcc("ne", ".Lm4b_cpu_chk_avx2"),
+        xor_rr(1, 1),
+        xgetbv(),
+        and_ri(0, 6),
+        cmp_ri(0, 6),
+        jcc("ne", ".Lm4b_cpu_chk_avx2")
+    ),
+    B = xa_air_m4b_tramp_fpx_override("m4b_env_force_no_f16c", ".Lm4b_no_f16c", ".Lm4b_cpu_chk_avx2", A),
+    xa_asm(B, mov_ri(0, 1), mov_ripr("rt_has_f16c", 0), label(".Lm4b_cpu_chk_avx2")).
 
 %% Env key that the emitted `rt_ffi_bmi2_probe` IR stores at `[rsp+0..)` before scanning envp, rebuilt from each
 %% `mov-ri rax, imm` and the contiguous 4- or 1-byte rax store after it (self-test guard), or nil when not contiguous.

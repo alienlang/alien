@@ -324,8 +324,8 @@
          (internals (flush w1 vfd (list img) pid) vfd lv h l (fx+ k 1))))))
 
   ;; Write the compact tree of the shape sh (m entries) of pager.db (fd, np pages) into the empty file vfd, then both
-  ;; meta slots (checkpoint LSN lsn, row count m, sequence 1 and 2); the work vector's error register reports failure.
-  (def- write-tree ((fd i64) (np i64) (vfd i64) (sh Shape) (lsn i64) (stop i64)) -> !i64-vec (!fs !fs-ro !try)
+  ;; meta slots (checkpoint LSN lsn, fresh generation gen, row count m, sequence 1 and 2); error register reports failure.
+  (def- write-tree ((fd i64) (np i64) (vfd i64) (sh Shape) (lsn i64) (gen i64) (stop i64)) -> !i64-vec (!fs !fs-ro !try)
     (let* ((m (shape-ents sh))
            (lv (compact-levels m))
            (h (fx- (i64-vec-len lv) 1))
@@ -335,7 +335,7 @@
            ((w2 !i64-vec) (leaves w1 fd np vfd 0 nl m (if (fx= h 1) 2 3) nil stop))
            ((w4 !i64-vec) (internals w2 vfd lv h 2 0))
            (pages (fx+ 2 (compact-pages lv 1 0))))
-      (meta-write w4 vfd (wb/meta-page 0 1 lsn 2 pages h m) (wb/meta-page 1 2 lsn 2 pages h m))))
+      (meta-write w4 vfd (wb/meta-page-gen 0 1 lsn 2 pages h m gen) (wb/meta-page-gen 1 2 lsn 2 pages h m gen))))
 
   ;; Write both meta pages (slots 0 and 1) unless an error is pending.
   (def- meta-write ((w !i64-vec) (vfd i64) (m0 str) (m1 str)) -> !i64-vec !fs
@@ -348,13 +348,15 @@
   ;; 5. The swap and reopen
   ;; ---------------------------------------------------------------------------
 
-  ;; Checkpoint LSN of the newer valid meta slot of pager.db (fd), or -1 when neither reads back.
-  (def- meta-lsn ((fd i64)) -> i64 (!fs-ro !try)
+  ;; Checkpoint LSN and generation (lsn . gen) of the newer valid meta slot of pager.db (fd), or (-1 . 0) on error.
+  (def- meta-lsn-gen ((fd i64)) -> (pair i64 i64) (!fs-ro !try)
     (let* ((r0 (wb/pread-or-nil fd 4096 0)) (r1 (wb/pread-or-nil fd 4096 4096))
            (m0 (if (null r0) "" r0)) (m1 (if (null r1) "" r1))
            (q0 (wb/meta-seq m0 0)) (q1 (wb/meta-seq m1 1))
-           (x (cond ((and (fx< q0 0) (fx< q1 0)) -1) ((fx> q1 q0) (bytes-i64-at m1 16)) (t (bytes-i64-at m0 16)))))
-      (if (and (fixnump x) (fx>= x 0)) x -1)))
+           (m (if (fx> q1 q0) m1 m0))
+           (x (if (and (fx< q0 0) (fx< q1 0)) -1 (bytes-i64-at m 16)))
+           (g (if (and (fx< q0 0) (fx< q1 0)) 0 (bytes-u32-at m 80))))
+      (if (and (fixnump x) (fx>= x 0)) (cons x g) (cons -1 0))))
 
   ;; Size of path in bytes, or -1 when it is missing.
   (def- fsize ((path str)) -> i64 (!fs-ro !try)
@@ -373,22 +375,25 @@
     (if (fx>= i 64) st (carry (wr st (pg/pager-ix-user i) (rd old (pg/pager-ix-user i))) old (fx+ i 1))))
 
   ;; Build pager.db.vac for the checkpointed, unmapped state st (shape sh, fd fd, np file pages): 0 when it is written
-  ;; and fdatasynced, else a PV-ERR-* code (the sibling then removed).
+  ;; and fdatasynced with a fresh non-repeating file generation, else a PV-ERR-* code (the sibling then removed).
   (def- build-vac ((st &i64-vec) (vac str) (sh Shape) (fd i64) (np i64) (stop i64)) -> i64 (!fs !fs-ro !try)
     (let* ((_u (unlink-quiet vac))
            (vfd (fd-open vac 86 420))
-           (lsn (meta-lsn fd))
+           (lg (meta-lsn-gen fd))
+           (lsn (car lg))
+           (next-gen (if (fx>= (cdr lg) 4294967294) 1 (fx+ (cdr lg) 1)))
            (e0 (cond ((fx< vfd 0) (PV-ERR-WRITE)) ((fx< lsn 0) (PV-ERR-READ))
                      ((not (fx= (shape-ents sh) (rd st (pg/pager-ix-rows)))) (PV-ERR-COUNT)) (t 0)))
-           (e1 (if (fx= e0 0) (rd (write-tree fd np vfd sh lsn stop) 3) e0))
+           (e1 (if (fx= e0 0) (rd (write-tree fd np vfd sh lsn next-gen stop) 3) e0))
            (e2 (cond ((not (fx= e1 0)) e1) ((fx= stop -1) (PV-ERR-INJECT)) ((fx= (fd-fdatasync vfd) 0) 0) (t (PV-ERR-WRITE))))
            (_c (if (fx>= vfd 0) (fd-close vfd) 0))
            (_r (if (fx= e2 0) t (unlink-quiet vac))))
       e2))
 
   ;; Swap pager.db.vac in for pager.db of the checkpointed, unmapped state st (dir d) once the WAL is empty: rename,
-  ;; directory fsync, close the original's files and reopen with its parameters, carrying the layered registers;
-  ;; found 1 and the bytes reclaimed in val. A failure before the rename removes the sibling and hands st back.
+  ;; checked directory fsync, reopen while keeping the old handle open/flocked until reopen completes, then close the
+  ;; old handle. On dir-fsync failure (not ENOSYS -38), fence the reopened handle with PG-ERR-IO. Reclaimed bytes are
+  ;; computed only on successful reopen (never old-bytes - (-1)).
   (def- swap ((st !i64-vec) (d str) (old-bytes i64) (stop i64)) -> !i64-vec (!fs !fs-ro !try)
     (let* ((vac (cat d "/pager.db.vac"))
            (wal (sys-stat (cat d "/pager.wal")))
@@ -397,13 +402,18 @@
            (rn (and ok (not (null rr)) (eq (at rr 0) 'ok) (not (null (at rr 1))))))
       (if (not rn)
         (let ((_r (unlink-quiet vac))) (fail st (if (fx= stop -2) (PV-ERR-INJECT) (PV-ERR-SWAP))))
-        (let* ((_s (fd-fsync-dir d))
+        (let* ((s-rc (fd-fsync-dir d))
+               (dir-ok (or (fx>= s-rc 0) (fx= s-rc -38)))
                (op (wb/open-params st))
                (cap (i64-vec-ref op 0)) (sync (i64-vec-ref op 1)) (wbs (i64-vec-ref op 2))
                ((s1 !i64-vec) (carry (if (fx> wbs 0) (pg/pager-open-wb d cap sync wbs) (pg/pager-open d cap sync)) st 0))
-               (_c (pg/pager-crash-close st))
-               (nb (fd-size (rd s1 (pg/pager-ix-dbfd)))))
-          (wr (wr s1 (pg/pager-ix-found) 1) (pg/pager-ix-val) (fx- old-bytes nb))))))
+               (reopen-ok (fx= (rd s1 (pg/pager-ix-err)) 0))
+               (_c (pg/pager-crash-close st)))
+          (cond
+            ((not reopen-ok) (fail s1 (PV-ERR-SWAP)))
+            ((not dir-ok) (fail (wr s1 (pg/pager-ix-err) (pg/PG-ERR-IO)) (PV-ERR-SWAP)))
+            (t (let ((nb (fd-size (rd s1 (pg/pager-ix-dbfd)))))
+                 (wr (wr s1 (pg/pager-ix-found) 1) (pg/pager-ix-val) (if (fx>= nb 0) (fx- old-bytes nb) 0)))))))))
 
   ;; pager-vacuum with a failure injected for tests: stop = k > 0 fails once output leaf k is reached (after some
   ;; leaves were written), -1 before the fdatasync of pager.db.vac, -2 before the rename; 0 injects nothing.

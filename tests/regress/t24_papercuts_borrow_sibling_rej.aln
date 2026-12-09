@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T24 paper cut B: a newtype accessor chain lent to a `&` slot borrows its owner, so a sibling argument may not
+;; consume (and FBIP-update) that owner while the borrow is live.
+(newtype Buf !i64-vec)
+(newtype Wrap Buf)
+(def read-and-add ((v &i64-vec) (n i64)) -> i64 (+ (i64-vec-ref v 0) n))
+(def clobber-wrap ((w !Wrap)) -> i64
+  (let ((v2 (i64-vec-set (buf-val (wrap-val w)) 0 999))) (i64-vec-ref v2 0)))
+(def main () -> i64
+  (let (((w !Wrap) (make-wrap (make-buf (i64-vec-make 3 7)))))
+    (read-and-add (buf-val (wrap-val w)) (clobber-wrap w))))

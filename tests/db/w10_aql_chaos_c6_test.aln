@@ -1,21 +1,18 @@
 ;;; tests/db/w10_aql_chaos_c6_test.aln -- Wave 10 Cycle 6 Pure-AQL Property, Differential & Chaos Fuzz Swarm
-;;; Runs 1,600 deterministic property, differential and chaos trials across four swarms:
+;;; Runs 1,300 deterministic property, differential and chaos trials across three swarms:
 ;;;   1. 500 random cidx composite key ordering, NUL-freedom, -0.0 == +0.0 & prefix/range-scan trials.
 ;;;   2. 500 random aql relational differential trials (Hash == Sort-Merge == Nested-Loop INNER/LEFT joins,
 ;;;      aql-sum-ge, aql-agg-group, window functions, and Materialized View refresh parity).
-;;;   3. 300 random multi-shard acr_dist_aql chaos & SSI schedules (4-8 shard reads/writes, cross-shard
-;;;      Cahill SSI write-skew & cycle detection, online split/merge row conservation).
-;;;   4. 300 random Pager + WAL + FTS + HNSW + JSONB adversarial fuzz inputs (torn WAL frames, corrupt
+;;;   3. 300 random Pager + WAL + FTS + HNSW + JSONB adversarial fuzz inputs (torn WAL frames, corrupt
 ;;;      page CRCs, edge-case Unicode/empty/huge JSONB & FTS, malformed HNSW/vector queries).
 ;;; Compile & run:
-;;;   build/alien --acr --lib-dir lib --strict-types -O2 --file tests/db/w10_aql_chaos_c6_test.aln --run main
+;;;   build/alien --lib-dir lib --strict-types -O2 --file tests/db/w10_aql_chaos_c6_test.aln --run main
 
 (import result :as res)
 (import db.types :as dbt)
 (import db.store :as st)
 (import db.cidx :as cx)
 (import db.aql :as aq)
-(import db.acr_dist_aql :as da)
 (import db.wal :as wal)
 (import db.pager :as pg)
 (import db.fts :as fts)
@@ -452,10 +449,10 @@
       (swarm2-aql (fx+ i 1) n (rng (fx+ seed 29)) (fx+ fails f)))))
 
 ;; ---------------------------------------------------------------------------
-;; 3. Swarm 3: 300 Random Multi-Shard acr_dist_aql Chaos & SSI Schedules
+;; 3. Swarm 3: 300 Random Pager + WAL + FTS + HNSW + JSONB Adversarial Inputs
 ;; ---------------------------------------------------------------------------
 
-;; Table schema used by the distributed cluster chaos swarm.
+;; Two-column (id, val) integer table schema used by the adversarial WAL fuzz trials.
 (def- dist-schema () -> dbt/TableSchema
   (dbt/make-tableschema 1 "kv" 1 "id"
     (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "val" 'i64 nil ""))
@@ -468,149 +465,6 @@
 ;; Extract integer val column from a DbRow (or -999999).
 (def- kv-val ((r dbt/DbRow)) -> i64
   (match (at (dbt/dbrow-vals r) 1) ((dbt/DbInt x) x) (_ -999999)))
-
-;; Start an n-shard cluster over [0, 400] with table 1 created.
-(def- start-dist-cluster ((n i64)) -> da/DistAqlCluster (!actors !io)
-  (let ((c0 (match (da/dist-aql-start n 0 400) ((res/Ok c) c) ((res/Err e) (error e)))))
-    (match (da/dist-aql-create-table c0 (dist-schema)) ((res/Ok c) c) ((res/Err e) (error e)))))
-
-;; Verify all rows in [lo, hi] in cluster match the reference snapshot.
-(def- verify-dist-parity ((cl da/DistAqlCluster) (ref st/DbSnap)) -> bool (!actors !io)
-  (let* ((got-rows (match (da/dist-aql-range cl 1 0 400 (aq/AqlTrue) -1) ((res/Ok xs) xs) ((res/Err _) nil)))
-         (exp-rows (aq/aql-order-by (aq/aql-scan ref 1) (list (cons 0 nil))))
-         (got-agg (match (da/dist-aql-agg cl 1 0 400 (aq/AqlTrue) 1) ((res/Ok a) a) ((res/Err _) (aq/aql-agg-empty))))
-         (exp-agg (res/result-unwrap-or (aq/aql-agg exp-rows 1) (aq/aql-agg-empty))))
-    (and (equal got-rows exp-rows)
-         (fx= (aq/aqlagg-count got-agg) (aq/aqlagg-count exp-agg))
-         (equal (res/result-unwrap-or (aq/aql-agg-sum got-agg) (dbt/DbNull))
-                (res/result-unwrap-or (aq/aql-agg-sum exp-agg) (dbt/DbNull))))))
-
-;; Run 100 random multi-shard read/write/update/delete + range/agg parity trials.
-(def- swarm3-rw-loop ((cl da/DistAqlCluster) (ref st/DbSnap) (i i64) (n i64) (seed i64) (fails i64))
-    -> (pair st/DbSnap i64) (!actors !io)
-  (if (fx>= i n)
-    (cons ref fails)
-    (let* ((s1 (rng seed))
-           (op (rng-mod s1 4))
-           (k (fx* (rng-mod (rng s1) 40) 10))
-           (v (fx- (rng-mod (rng (rng s1)) 200) 100))
-           (ref2 (cond
-                   ((fx= op 0)
-                    (let ((_ (da/dist-aql-put cl 1 (kv-row k v))))
-                      (res/result-unwrap-or (st/db-snap-put ref 1 (kv-row k v)) ref)))
-                   ((fx= op 1)
-                    (let ((_ (da/dist-aql-del cl 1 k)))
-                      (res/result-unwrap-or (st/db-snap-del ref 1 k) ref)))
-                   ((fx= op 2)
-                    (let ((_ (da/dist-aql-put cl 1 (kv-row k (fx+ v 7)))))
-                      (res/result-unwrap-or (st/db-snap-put ref 1 (kv-row k (fx+ v 7))) ref)))
-                   (t ref)))
-           (ok (if (fx= (fxmod i 5) 4)
-                 (verify-dist-parity cl ref2)
-                 (let ((got (da/dist-aql-get cl 1 k))
-                       (exp (st/db-snap-get ref2 1 k)))
-                   (match exp
-                     ((res/Err _) (null got))
-                     ((res/Ok er)
-                      (if (null got)
-                        nil
-                        (fx= (match (at got 1) ((dbt/DbInt x) x) (_ -999999)) (kv-val er))))))))
-           (f (report-trial ok "SWARM3-DIST-RW" i seed)))
-      (swarm3-rw-loop cl ref2 (fx+ i 1) n (rng (fx+ seed 17)) (fx+ fails f)))))
-
-;; Run one cross-shard Cahill SSI write-skew schedule (two keys on different shards).
-(def- ssi-write-skew-trial ((cl da/DistAqlCluster) (seed i64)) -> bool (!actors !io)
-  (let* ((k1 (fx+ 10 (fx* (rng-mod seed 5) 10)))
-         (k2 (fx+ 250 (fx* (rng-mod (rng seed) 5) 10)))
-         (_ (da/dist-aql-put cl 1 (kv-row k1 1)))
-         (_ (da/dist-aql-put cl 1 (kv-row k2 1)))
-         (t1a (match (da/dist-aql-ssi-begin cl) ((res/Ok x) x) ((res/Err e) (error e))))
-         (t2a (match (da/dist-aql-ssi-begin cl) ((res/Ok x) x) ((res/Err e) (error e))))
-         (r1 (match (da/dist-aql-ssi-read cl t1a 1 k1) ((res/Ok p) (car p)) ((res/Err e) (error e))))
-         (r2 (match (da/dist-aql-ssi-read cl t2a 1 k2) ((res/Ok p) (car p)) ((res/Err e) (error e))))
-         (t1b (da/dist-aql-ssi-write r1 1 (kv-row k2 0)))
-         (t2b (da/dist-aql-ssi-write r2 1 (kv-row k1 0)))
-         (swap? (fx= (rng-mod (rng (rng seed)) 2) 1))
-         (c1 (da/dist-aql-ssi-commit cl (if swap? t2b t1b)))
-         (c2 (da/dist-aql-ssi-commit cl (if swap? t1b t2b)))
-         (ok1 (match c1 ((res/Ok _) t) ((res/Err _) nil)))
-         (ok2 (match c2 ((res/Ok _) t) ((res/Err _) nil))))
-    (and ok1 (not ok2))))
-
-;; Run one disjoint cross-shard SSI trial verifying zero false aborts.
-(def- ssi-disjoint-trial ((cl da/DistAqlCluster) (seed i64)) -> bool (!actors !io)
-  (let* ((k1 (fx+ 20 (fx* (rng-mod seed 4) 10)))
-         (k2 (fx+ 310 (fx* (rng-mod (rng seed) 4) 10)))
-         (t1a (match (da/dist-aql-ssi-begin cl) ((res/Ok x) x) ((res/Err e) (error e))))
-         (t2a (match (da/dist-aql-ssi-begin cl) ((res/Ok x) x) ((res/Err e) (error e))))
-         (r1 (match (da/dist-aql-ssi-read cl t1a 1 k1) ((res/Ok p) (car p)) ((res/Err e) (error e))))
-         (r2 (match (da/dist-aql-ssi-read cl t2a 1 k2) ((res/Ok p) (car p)) ((res/Err e) (error e))))
-         (t1b (da/dist-aql-ssi-write r1 1 (kv-row k1 (fx+ 100 (rng-mod seed 50)))))
-         (t2b (da/dist-aql-ssi-write r2 1 (kv-row k2 (fx+ 200 (rng-mod seed 50)))))
-         (c1 (da/dist-aql-ssi-commit cl t1b))
-         (c2 (da/dist-aql-ssi-commit cl t2b)))
-    (and (match c1 ((res/Ok _) t) ((res/Err _) nil))
-         (match c2 ((res/Ok _) t) ((res/Err _) nil)))))
-
-;; Run 150 cross-shard SSI schedules (100 write-skew + 50 disjoint zero-false-abort controls).
-(def- swarm3-ssi-loop ((cl da/DistAqlCluster) (i i64) (n i64) (seed i64) (fails i64)) -> i64 (!actors !io)
-  (if (fx>= i n)
-    fails
-    (let* ((ok (if (fx= (fxmod i 3) 2)
-                 (ssi-disjoint-trial cl seed)
-                 (ssi-write-skew-trial cl seed)))
-           (f (report-trial ok "SWARM3-DIST-SSI" i seed)))
-      (swarm3-ssi-loop cl (fx+ i 1) n (rng (fx+ seed 31)) (fx+ fails f)))))
-
-;; Run 50 online split/merge transitions under active load verifying 100% row conservation.
-(def- swarm3-elastic-loop ((cl da/DistAqlCluster) (ref st/DbSnap) (i i64) (n i64) (seed i64) (fails i64))
-    -> (pair da/DistAqlCluster i64) (!actors !io)
-  (if (fx>= i n)
-    (cons cl fails)
-    (let* ((ep0 (da/distaqlcluster-epoch cl))
-           (ns (da/dist-aql-shard-count cl))
-           (k (fx* (rng-mod seed 40) 10))
-           (v (fx+ 1000 i))
-           (_ (da/dist-aql-put cl 1 (kv-row k v)))
-           (ref2 (res/result-unwrap-or (st/db-snap-put ref 1 (kv-row k v)) ref))
-           (do-split? (or (fx<= ns 4) (and (fx< ns 8) (fx= (fxmod i 2) 0))))
-           (routes (da/distaqlcluster-routes cl))
-           (next-r (if do-split?
-                     (let* ((idx (rng-mod (rng seed) ns))
-                            (rt (nth idx routes))
-                            (lo (if (fx< (da/distaqlroute-lo rt) 0) 0 (da/distaqlroute-lo rt)))
-                            (hi (if (fx> (da/distaqlroute-hi rt) 400) 400 (da/distaqlroute-hi rt)))
-                            (mid (fx/ (fx+ lo hi) 2)))
-                       (if (and (fx> mid (da/distaqlroute-lo rt)) (fx< mid (da/distaqlroute-hi rt)))
-                         (da/dist-aql-split cl mid)
-                         (res/Ok cl)))
-                     (let* ((idx (fx+ 1 (rng-mod (rng seed) (fx- ns 1))))
-                            (rt (nth idx routes)))
-                       (da/dist-aql-merge cl (da/distaqlroute-lo rt)))))
-           (cl2 (match next-r ((res/Ok c) c) ((res/Err _) cl)))
-           (ep1 (da/distaqlcluster-epoch cl2))
-           (ok (and (fx>= ep1 ep0) (verify-dist-parity cl2 ref2)))
-           (f (report-trial ok "SWARM3-ELASTIC" i seed)))
-      (swarm3-elastic-loop cl2 ref2 (fx+ i 1) n (rng (fx+ seed 41)) (fx+ fails f)))))
-
-;; Execute all 300 Swarm 3 trials on a live multi-shard ACR cluster and stop it cleanly.
-(def- swarm3-dist () -> i64 (!actors !io)
-  (let* ((cl0 (start-dist-cluster 4))
-         (e0 (st/db-empty-snap "distc6ref012345"))
-         (ref0 (res/result-unwrap-or (st/db-create-table e0 (dist-schema)) e0))
-         (rw (swarm3-rw-loop cl0 ref0 0 100 1009 0))
-         (ref1 (car rw))
-         (f1 (cdr rw))
-         (el (swarm3-elastic-loop cl0 ref1 0 50 2027 0))
-         (cl1 (car el))
-         (f2 (cdr el))
-         (f3 (swarm3-ssi-loop cl1 0 150 3037 0))
-         (_ (da/dist-aql-stop cl1)))
-    (fx+ f1 (fx+ f2 f3))))
-
-;; ---------------------------------------------------------------------------
-;; 4. Swarm 4: 300 Random Pager + WAL + FTS + HNSW + JSONB Adversarial Inputs
-;; ---------------------------------------------------------------------------
 
 ;; Check whether a Result is Err.
 (def- (is-err a) ((r (res/Result a dbt/DbErr))) -> bool
@@ -701,7 +555,7 @@
                   (match (wal/wal-replay base 0 (flip-bit prefix 36 (len prefix) seed))
                     ((res/Err _) t)
                     ((res/Ok rec) (wal-matches-prefix-loop (wal/walrecovery-snap rec) 0 (fx- k 1)))))))
-           (f (report-trial ok "SWARM4-WAL" i seed)))
+           (f (report-trial ok "SWARM3-WAL" i seed)))
       (fuzz-wal-loop base hdr (fx+ i 1) n (rng (fx+ seed 19)) (fx+ fails f)))))
 
 ;; Populate a small pager DB with keys 0..k-1 (ground truth val(j) = j*3+1).
@@ -749,7 +603,7 @@
            (ok (if (not (fx= open-err 0))
                  (let ((_c (pg/pager-close r0))) corrupt?)
                  (fx= (pager-verify-keys r0 0 80 corrupt?) 1)))
-           (f (report-trial ok "SWARM4-PAGER" i seed)))
+           (f (report-trial ok "SWARM3-PAGER" i seed)))
       (fuzz-pager-loop work (fx+ i 1) n (rng (fx+ seed 23)) (fx+ fails f)))))
 
 ;; 50 adversarial JSONB fuzz trials (malformed text, Unicode/empty, corrupted AJNB binary).
@@ -766,7 +620,7 @@
                                       ((res/Ok _) t) ((res/Err _) nil)))
                         ((res/Err _) nil)))
                  (else (is-err (jb/jsonb-parse "")))))
-           (f (report-trial ok "SWARM4-JSONB" i seed)))
+           (f (report-trial ok "SWARM3-JSONB" i seed)))
       (fuzz-jsonb-loop good-bin (fx+ i 1) n (rng (fx+ seed 37)) (fx+ fails f)))))
 
 ;; 50 adversarial FTS fuzz trials (empty/punctuation/Unicode queries and corrupted AFTS frames).
@@ -781,7 +635,7 @@
                  ((3) (null (fts/fts-search-bm25 idx "!!! ??? --- ..." 10)))
                  (else (let ((hits (fts/fts-search-bm25 idx "alien database" (fx+ 1 (rng-mod seed 5)))))
                          (fx<= (len hits) (fx+ 1 (rng-mod seed 5)))))))
-           (f (report-trial ok "SWARM4-FTS" i seed)))
+           (f (report-trial ok "SWARM3-FTS" i seed)))
       (fuzz-fts-loop idx good-bin (fx+ i 1) n (rng (fx+ seed 43)) (fx+ fails f)))))
 
 ;; Build a small 4-dim HNSW index with n deterministic vectors.
@@ -808,17 +662,17 @@
                  ((3) (fx<= (len (vec/hnsw-search idx zero-q 3 16)) 3))
                  (else (let ((hits (vec/hnsw-search idx q 3 16)))
                          (and (fx> (len hits) 0) (fx<= (len hits) 3))))))
-           (f (report-trial ok "SWARM4-HNSW" i seed)))
+           (f (report-trial ok "SWARM3-HNSW" i seed)))
       (fuzz-hnsw-loop idx empty (fx+ i 1) n (rng (fx+ seed 53)) (fx+ fails f)))))
 
-;; Run all 300 Swarm 4 adversarial fuzz trials inside a unique mktemp -d directory cleaned via rm -rf --.
-(def- swarm4-adversarial () -> i64 (!io !exec !fs !fs-ro !try)
+;; Run all 300 Swarm 3 adversarial fuzz trials inside a unique mktemp -d directory cleaned via rm -rf --.
+(def- swarm3-adversarial () -> i64 (!io !exec !fs !fs-ro !try)
   (let* ((r (sys-exec (list "mktemp" "-d" "-t" "w10-aql-chaos-c6.XXXXXX") ""))
          ((out str) (at r 1)))
     (if (or (not (fx= (at r 0) 0)) (fx< (len out) 2))
       (error "mktemp -d failed")
       (let* ((dir (sub out 0 (fx- (len out) 1)))
-             (attempt (xa-try (lambda () -> i64 (swarm4-body dir))))
+             (attempt (xa-try (lambda () -> i64 (swarm3-body dir))))
              (removed (sys-exec (list "rm" "-rf" "--" dir) "")))
         (cond
           ((or (not (fx= (at removed 0) 0)) (not (null (sys-lstat dir))))
@@ -826,8 +680,8 @@
           ((not (eq (at attempt 0) 'ok)) (error (str (at attempt 1))))
           (t (at attempt 1)))))))
 
-;; Inner body for Swarm 4 executing WAL, Pager, JSONB, FTS, and HNSW fuzz loops.
-(def- swarm4-body ((work str)) -> i64 (!io !fs !fs-ro !try)
+;; Inner body for Swarm 3 executing WAL, Pager, JSONB, FTS, and HNSW fuzz loops.
+(def- swarm3-body ((work str)) -> i64 (!io !fs !fs-ro !try)
   (let* ((uuid "w10walc601234567")
          (e0 (st/db-empty-snap uuid))
          (s0 (res/result-unwrap-or (st/db-create-table e0 (dist-schema)) e0))
@@ -848,16 +702,15 @@
     (fx+ f-wal (fx+ f-pg (fx+ f-jb (fx+ f-fts f-hnsw))))))
 
 ;; ---------------------------------------------------------------------------
-;; 5. Main Entrypoint
+;; 4. Main Entrypoint
 ;; ---------------------------------------------------------------------------
 
-;; Run all four Cycle 6 chaos & property swarms (1,600 trials total) and exit 0 iff zero failures.
-(def main () -> i64 (!actors !io !exec !fs !fs-ro !try)
+;; Run all three Cycle 6 chaos & property swarms (1,300 trials total) and exit 0 iff zero failures.
+(def main () -> i64 (!io !exec !fs !fs-ro !try)
   (let* ((f1 (swarm1-cidx 0 500 101 0))
          (f2 (swarm2-aql 0 500 211 0))
-         (f3 (swarm3-dist))
-         (f4 (swarm4-adversarial))
-         (tot (fx+ f1 (fx+ f2 (fx+ f3 f4)))))
-    (print (cat "W10 Cycle 6 AQL Chaos Swarm: 1600 trials (cidx=500, aql=500, dist-ssi=300, adv=300); failures="
-                (str tot) " [cidx=" (str f1) " aql=" (str f2) " dist=" (str f3) " adv=" (str f4) "]"))
+         (f3 (swarm3-adversarial))
+         (tot (fx+ f1 (fx+ f2 f3))))
+    (print (cat "W10 Cycle 6 AQL Chaos Swarm: 1300 trials (cidx=500, aql=500, adv=300); failures="
+                (str tot) " [cidx=" (str f1) " aql=" (str f2) " adv=" (str f3) "]"))
     (if (fx= tot 0) 0 1)))

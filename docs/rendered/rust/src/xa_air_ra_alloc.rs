@@ -1613,9 +1613,9 @@ pub fn xa_air_ra_vid_rep(vregs: Val, vid: Val) -> Val {
 }
 
 /// Maps entry-block parameter vregs to their incoming registers: GPR-class params take the target's integer
-/// argument registers in order, FP/SIMD params the first 8 FP registers (the backends' entry ABI split).
-/// A parameter whose representation is unknown stops the mapping (no guesses past it).
-pub fn xa_air_ra_param_prefs(params: Val, vregs: Val, target: Val, gidx: Val, fidx: Val, m: Val) -> Val {
+/// argument registers in order, FP/SIMD params the FP registers the function's layout `lay` assigns (the backends'
+/// entry ABI split). A parameter whose representation is unknown stops the mapping (no guesses past it).
+pub fn xa_air_ra_param_prefs(params: Val, vregs: Val, target: Val, lay: Val, gidx: Val, fidx: Val, m: Val) -> Val {
     if params.is_none() {
         m
     } else {
@@ -1627,8 +1627,12 @@ pub fn xa_air_ra_param_prefs(params: Val, vregs: Val, target: Val, gidx: Val, fi
             let rk = xa_air_ra_rep_kind(rep);
             let fp_p = (al_eq(rk, sym("fp")) || al_eq(rk, sym("simd")));
             let args = xa_air_ra_tgt_args(target);
-            let reg = (if al_truthy(&(fp_p)) { (if (fidx < 8) { nth(fidx, xa_air_ra_tgt_fp(target)) } else { None }) } else { (if (gidx < xa_list_len(args)) { nth(gidx, args) } else { None }) });
-            xa_air_ra_param_prefs(tail(params), vregs, target, (if al_truthy(&(fp_p)) { gidx } else { al_wrap((gidx + 1)) }), (if al_truthy(&(fp_p)) { al_wrap((fidx + 1)) } else { fidx }), (if reg.is_none() { m } else { map_put(m, vid, reg) }))
+            let reg = (if al_truthy(&(fp_p)) { if al_truthy(&(xa_air_int_fp_arg_reg_p(lay, fidx))) {
+                nth(fidx, xa_air_ra_tgt_fp(target))
+            } else {
+                None
+            } } else { (if (gidx < xa_list_len(args)) { nth(gidx, args) } else { None }) });
+            xa_air_ra_param_prefs(tail(params), vregs, target, lay, (if al_truthy(&(fp_p)) { gidx } else { al_wrap((gidx + 1)) }), (if al_truthy(&(fp_p)) { al_wrap((fidx + 1)) } else { fidx }), (if reg.is_none() { m } else { map_put(m, vid, reg) }))
         }
     }
 }
@@ -1656,7 +1660,7 @@ pub fn xa_air_ra_prefer_entry_params(ivs: Val, mfn: Val, target: Val) -> Val {
     let pref_m = if params.is_none() {
         None
     } else {
-        xa_air_ra_param_prefs(params, mfn[2], target, 0, 0, HashMap::new())
+        xa_air_ra_param_prefs(params, mfn[2], target, xa_air_int_fn_layout(mfn, target), 0, 0, HashMap::new())
     };
     if (pref_m.is_none() || (pref_m.len() == 0)) {
         ivs
@@ -3050,42 +3054,42 @@ pub fn xa_air_ra_ranges_keep_across(ps: Val, rs: Val, acc: Val) -> Val {
 /// Assigns one position's save slots: `val` entries take GC save slots gc-base.., other scalars raw save slots
 /// raw-base..; returns `(pairs kv kr)` with pairs `((loc save-loc rk) ...)`. A SIMD entry fails closed (SIMD values
 /// never stay in registers across a cold safepoint).
-pub fn xa_air_ra_save_assign(ents: Val, gc_base: Val, raw_base: Val, kv: Val, kr: Val, acc: Val) -> Val {
+pub fn xa_air_ra_save_assign(ents: Val, counted_p: Val, gc_base: Val, raw_base: Val, kv: Val, kr: Val, acc: Val) -> Val {
     if ents.is_none() {
         vec![reverse(acc), kv, kr]
     } else {
         let ent = head(ents);
         let loc = nth(1, ent);
         let rk = nth(2, ent);
-        if al_eq(rk, sym("val")) {
-            xa_air_ra_save_assign(tail(ents), gc_base, raw_base, al_wrap((kv + 1)), kr, cons(vec![loc, vec![sym("gc-slot"), al_wrap((gc_base + kv))], rk], acc))
+        if (al_eq(rk, sym("val")) && al_truthy(&(counted_p))) {
+            xa_air_ra_save_assign(tail(ents), counted_p, gc_base, raw_base, al_wrap((kv + 1)), kr, cons(vec![loc, vec![sym("gc-slot"), al_wrap((gc_base + kv))], rk], acc))
         } else if al_eq(rk, sym("simd")) {
             panic!("{}", concat("air-ra: SIMD register live across a cold safepoint: ", loc));
         } else {
-            xa_air_ra_save_assign(tail(ents), gc_base, raw_base, kv, al_wrap((kr + 1)), cons(vec![loc, vec![sym("raw-slot"), al_wrap((raw_base + kr))], rk], acc))
+            xa_air_ra_save_assign(tail(ents), counted_p, gc_base, raw_base, kv, al_wrap((kr + 1)), cons(vec![loc, vec![sym("raw-slot"), al_wrap((raw_base + kr))], rk], acc))
         }
     }
 }
 
 /// Builds the save plan over ascending cold-safepoint positions: `(plan k-gc k-raw)` with plan
 /// `((pos (loc save-loc rk) ...) ...)` and the save slot counts (maximum over positions; slots are shared).
-pub fn xa_air_ra_save_plan_loop(poss: Val, grp: Val, gc_base: Val, raw_base: Val, kg: Val, kr: Val, acc: Val) -> Val {
+pub fn xa_air_ra_save_plan_loop(poss: Val, grp: Val, counted_p: Val, gc_base: Val, raw_base: Val, kg: Val, kr: Val, acc: Val) -> Val {
     if poss.is_none() {
         vec![reverse(acc), kg, kr]
     } else {
         let ents = grp.get(head(poss));
         if ents.is_none() {
-            xa_air_ra_save_plan_loop(tail(poss), grp, gc_base, raw_base, kg, kr, acc)
+            xa_air_ra_save_plan_loop(tail(poss), grp, counted_p, gc_base, raw_base, kg, kr, acc)
         } else {
-            let r = xa_air_ra_save_assign(reverse(ents), gc_base, raw_base, 0, 0, None);
-            xa_air_ra_save_plan_loop(tail(poss), grp, gc_base, raw_base, xa_air_ra_max2(kg, nth(1, r)), xa_air_ra_max2(kr, nth(2, r)), cons(cons(head(poss), nth(0, r)), acc))
+            let r = xa_air_ra_save_assign(reverse(ents), counted_p, gc_base, raw_base, 0, 0, None);
+            xa_air_ra_save_plan_loop(tail(poss), grp, counted_p, gc_base, raw_base, xa_air_ra_max2(kg, nth(1, r)), xa_air_ra_max2(kr, nth(2, r)), cons(cons(head(poss), nth(0, r)), acc))
         }
     }
 }
 
 /// Save plan of a finished allocation (`(plan k-gc k-raw)`, all empty without cold safepoints); `gc-base` is the
 /// first free final GC slot index (after saved roots and GC spill slots), `raw-base` the first free raw slot.
-pub fn xa_air_ra_build_save_plan(csps: Val, ivs: Val, loc_map: Val, target: Val, gc_base: Val, raw_base: Val) -> Val {
+pub fn xa_air_ra_build_save_plan(csps: Val, ivs: Val, loc_map: Val, target: Val, counted_p: Val, gc_base: Val, raw_base: Val) -> Val {
     if csps.is_none() {
         vec![None, 0, 0]
     } else {
@@ -3093,7 +3097,7 @@ pub fn xa_air_ra_build_save_plan(csps: Val, ivs: Val, loc_map: Val, target: Val,
         if (grp.len() == 0) {
             vec![None, 0, 0]
         } else {
-            xa_air_ra_save_plan_loop(csps, grp, gc_base, raw_base, 0, 0, None)
+            xa_air_ra_save_plan_loop(csps, grp, counted_p, gc_base, raw_base, 0, 0, None)
         }
     }
 }
@@ -3135,11 +3139,7 @@ pub fn xa_air_ra_finalize_frame_and_res_live(mode: Val, mfn: Val, target: Val, o
         if (!xa_air_ra_ivinfo_safepoints(ivinfo).is_none()) {
             true
         } else {
-            if (!xa_air_ra_ivinfo_csps(ivinfo).is_none()) {
-                true
-            } else {
-                (if al_truthy(&(has_catch)) { has_catch } else { (gc_next > 0) })
-            }
+            (if al_truthy(&(has_catch)) { has_catch } else { (gc_next > 0) })
         }
     };
     let used_m = if (al_truthy(&(has_catch)) || numberp(used_mask)) {
@@ -3154,7 +3154,7 @@ pub fn xa_air_ra_finalize_frame_and_res_live(mode: Val, mfn: Val, target: Val, o
     let k_roots = xa_list_len(saved_root_names);
     let counted_p = (!has_sp.is_none());
     let k_shift = (if al_truthy(&(counted_p)) { k_roots } else { 0 });
-    let splan = xa_air_ra_build_save_plan(xa_air_ra_ivinfo_csps(ivinfo), ivs, loc_map, target, al_wrap((k_shift + gc_next)), raw_next);
+    let splan = xa_air_ra_build_save_plan(xa_air_ra_ivinfo_csps(ivinfo), ivs, loc_map, target, counted_p, al_wrap((k_shift + gc_next)), raw_next);
     let _splan_ok = if ((!al_truthy(&(counted_p))) && (nth(1, splan) > 0)) {
         panic!("{}", "air-ra: cold-safepoint GC save slots need a counted frame")
     } else {
@@ -3618,10 +3618,7 @@ pub fn xa_air_ra_allocate_opts(mfn: Val, target: Val, need_moves_p: Val) -> Val 
         let ivs = xa_air_ra_prefer_entry_params(xa_air_ra_ivinfo_ivs(ivinfo), mfn, target);
         let sorted_ivs = xa_air_ra_sort(ivs, sym("iv-start"));
         let clob_map = xa_air_ra_clob_map_with_soft(xa_air_ra_ivinfo_clob_map(ivinfo), xa_air_ra_ivinfo_soft(ivinfo));
-        let allow_gc_p = (
-            (!mfn[4].is_none()) ||
-            ((!xa_air_ra_ivinfo_safepoints(ivinfo).is_none()) || (!xa_air_ra_ivinfo_csps(ivinfo).is_none()))
-        );
+        let allow_gc_p = xa_air_ra_allow_gc_spill_p(mfn, None, xa_air_ra_ivinfo_safepoints(ivinfo));
         let allow_raw_root_p = ((!al_truthy(&(allow_gc_p))) && (!al_truthy(&(xa_air_ra_mfn_may_stage_p(mfn)))));
         let st = xa_air_ra_ls_loop(sorted_ivs, xa_air_ra_lx_context(target, clob_map, allow_gc_p, allow_raw_root_p, true, None, sorted_ivs), xa_air_ra_lx_init_st(target, None));
         let homes = xa_air_ra_lx_spill_homes(st, allow_gc_p);
@@ -3639,13 +3636,7 @@ pub fn xa_air_ra_allocate_opts(mfn: Val, target: Val, need_moves_p: Val) -> Val 
             let ivs = xa_air_ra_prefer_entry_params(xa_air_ra_ivinfo_ivs(ivinfo), mfn, target);
             let sorted_ivs = xa_air_ra_sort(ivs, sym("iv-start"));
             let clob_map = xa_air_ra_clob_map_with_soft(xa_air_ra_ivinfo_clob_map(ivinfo), xa_air_ra_ivinfo_soft(ivinfo));
-            let allow_gc_p = (
-                (!mfn[4].is_none()) ||
-                (
-                    (!mfn[5].is_none()) ||
-                    ((!xa_air_ra_ivinfo_safepoints(ivinfo).is_none()) || (!xa_air_ra_ivinfo_csps(ivinfo).is_none()))
-                )
-            );
+            let allow_gc_p = xa_air_ra_allow_gc_spill_p(mfn, true, xa_air_ra_ivinfo_safepoints(ivinfo));
             let allow_raw_root_p = ((!al_truthy(&(allow_gc_p))) && (!al_truthy(&(xa_air_ra_mfn_may_stage_p(mfn)))));
             let st = xa_air_ra_ls_loop(sorted_ivs, xa_air_ra_lx_loop_cx(
                 xa_air_ra_lx_context(target, clob_map, allow_gc_p, allow_raw_root_p, true, xa_air_ra_lx_raw_pressure(sorted_ivs, target, allow_raw_root_p, order, mfn[3], xa_air_ra_ivinfo_blk_spans(ivinfo)), sorted_ivs),

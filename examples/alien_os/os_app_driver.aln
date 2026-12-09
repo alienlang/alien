@@ -31,27 +31,28 @@
   ;; "" when the principal names a live demo domain instance.
   (def- principal-err ((st (map str any)) (p y/Principal)) -> str
     (let ((d (get-or (get st "domains") (y/principal-dom p) nil)))
-      (cond ((not (fx= (y/principal-boot-id p) 1)) (y/os-err "ERR_PRINCIPAL" "boot id mismatch"))
-            ((null d) (y/os-err "ERR_PRINCIPAL" "unknown domain"))
-            ((not (fx= (y/principal-gen p) (get d "restarts"))) (y/os-err "ERR_PRINCIPAL" "stale domain generation"))
+      (cond ((not (fx= (y/principal-boot-id p) 1)) "ERR_PRINCIPAL: boot id mismatch")
+            ((null d) "ERR_PRINCIPAL: unknown domain")
+            ((not (fx= (y/principal-gen p) (get d "restarts"))) "ERR_PRINCIPAL: stale domain generation")
             (t ""))))
 
   ;; Map a demo kernel diagnostic onto the registry, preserving already-canonical Tier 2 error codes.
   (def- map-err ((msg str)) -> str
-    (cond ((y/os-err-known-p msg) msg)
-          ((s/starts-with msg "ERR_CAP_REVOKED_SLOT") (y/os-err "ERR_REVOKED" msg))
-          ((or (s/starts-with msg "ERR_CAP_STALE_EPOCH") (s/starts-with msg "ERR_OBJ")) (y/os-err "ERR_STALE" msg))
-          ((s/starts-with msg "ERR_CAP_RIGHTS") (y/os-err "ERR_RIGHTS" msg))
-          ((s/starts-with msg "ERR_CAP_UNKNOWN") (y/os-err "ERR_REVOKED" msg))
-          ((s/contains msg "ERR_SELF_SEND") (y/os-err "ERR_ARG" msg))
-          ((s/contains msg "ERR_MOVED") (y/os-err "ERR_MOVED" msg))
-          (t (y/os-err "ERR_PERM" msg))))
+    (if (y/os-err-known-p msg) msg
+      (let ((code (cond ((s/starts-with msg "ERR_CAP_REVOKED_SLOT") "ERR_REVOKED")
+                        ((or (s/starts-with msg "ERR_CAP_STALE_EPOCH") (s/starts-with msg "ERR_OBJ")) "ERR_STALE")
+                        ((s/starts-with msg "ERR_CAP_RIGHTS") "ERR_RIGHTS")
+                        ((s/starts-with msg "ERR_CAP_UNKNOWN") "ERR_REVOKED")
+                        ((s/contains msg "ERR_SELF_SEND") "ERR_ARG")
+                        ((s/contains msg "ERR_MOVED") "ERR_MOVED")
+                        (t "ERR_PERM"))))
+        (y/os-err code msg))))
 
   ;; Validate slot `cid` for the caller: owner first, then the kernel check: `#(ok slot-or-error)`.
   (def- slot-check ((st (map str any)) (p y/Principal) (cid str) (req i64)) -> (vec any)
     (let ((c (get-or (get st "caps") cid nil)))
-      (cond ((null c) (vec nil (y/os-err "ERR_REVOKED" "unknown slot")))
-            ((not (equal (get c "owner") (y/principal-dom p))) (vec nil (y/os-err "ERR_PERM" (cat "slot " cid " not owned by caller"))))
+      (cond ((null c) (vec nil "ERR_REVOKED: unknown slot"))
+            ((not (equal (get c "owner") (y/principal-dom p))) (vec nil (cat "ERR_PERM: slot " cid " not owned by caller")))
             (t (let ((r (k/os-cap-check st cid req))) (if (at r 0) (vec t c) (vec nil (map-err (at r 1)))))))))
 
   ;; Wrapper result helpers (failures always return the input wrapper).
@@ -80,40 +81,48 @@
   ;; Gate a VFS op on slot rights and a canonical non-root path.
   (def- fs-gate ((st (map str any)) (p y/Principal) (args (vec any)) (n i64) (req i64)) -> (vec any)
     (let ((path (if (and (fx= (len args) n) (stringp (at args 1))) (at args 1) "")))
-      (cond ((not (and (fx= (len args) n) (stringp (at args 0)))) (vec nil (y/os-err "ERR_ARG" "bad VFS arguments")))
-            ((not (v/os-vfs-canon-p path)) (vec nil (y/os-err "ERR_PATH" "non-canonical path")))
+      (cond ((not (and (fx= (len args) n) (stringp (at args 0)))) (vec nil "ERR_ARG: bad VFS arguments"))
+            ((not (v/os-vfs-canon-p path)) (vec nil "ERR_PATH: non-canonical path"))
             (t (let ((chk (slot-check st p (at args 0) req)))
                  (cond ((not (at chk 0)) chk)
-                       ((not (equal (get (at chk 1) "obj_id") "o1")) (vec nil (y/os-err "ERR_KIND" "slot is not a VFS slot")))
+                       ((not (equal (get (at chk 1) "obj_id") "o1")) (vec nil "ERR_KIND: slot is not a VFS slot"))
                        (t (vec t path))))))))
 
   ;; fs_read / fs_stat.
   (def- fs-read ((w (map str any)) (st (map str any)) (p y/Principal) (args (vec any)) (stat bool)) -> (vec any)
     (let* ((g0 (fs-gate st p args 2 1)) (g (if (and stat (not (at g0 0)) (equal (y/os-err-code (at g0 1)) "ERR_RIGHTS")) (fs-gate st p args 2 2) g0)))
       (cond ((not (at g 0)) (no w (at g 1)))
-            ((equal (at g 1) "/") (no w (y/os-err "ERR_ARG" "root is list-only")))
+            ((equal (at g 1) "/") (no w "ERR_ARG: root is list-only"))
             (t (let ((txt (get-or (get st "fs") (at g 1) nil)))
-                 (cond ((not (stringp txt)) (no w (y/os-err "ERR_ENOENT" (at g 1))))
+                 (cond ((not (stringp txt)) (no w (cat "ERR_ENOENT: " (at g 1))))
                        (stat (ok w st (map "rev" (rev-of txt) "size" (len txt))))
                        (t (ok w st txt))))))))
+
+  ;; Pre-write CAS, quota, and shape validation for `fs-write`; returns "" when valid.
+  (def- fs-write-err ((fs (map str any)) (path str) (data any) (boot any) (rev any) (create bool) (cur any)) -> str
+    (cond ((or (not (stringp data)) (not (fixnump boot)) (not (fixnump rev))) "ERR_ARG: bad write arguments")
+          ((equal path "/") "ERR_ARG: root is list-only")
+          ((fx> (len data) 65536) "ERR_QUOTA: file quota 65536")
+          ((not (fx= boot 1)) "ERR_CAS: boot id mismatch")
+          ((and create (stringp cur)) (cat "ERR_EXIST: " path))
+          ((and (not create) (not (stringp cur))) (cat "ERR_ENOENT: " path))
+          ((and create (not (fx= rev 0))) "ERR_CAS: create requires expected_rev 0")
+          ((shape-conflict-p (map-keys fs) path) (cat "ERR_EXIST: " path " conflicts with a directory or file"))
+          ((and (not create) (not (fx= rev (rev-of cur)))) (cat "ERR_CAS: " path " changed"))
+          (t "")))
 
   ;; fs_write slot path data boot rev create: content-derived CAS, then `os-fs-write`.
   (def- fs-write ((w (map str any)) (st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
     (let ((g (fs-gate st p args 6 2)))
       (if (not (at g 0)) (no w (at g 1))
-        (let* ((path (at g 1)) (data (at args 2)) (cur (get-or (get st "fs") path nil)) (create (eq (at args 5) t)))
-          (cond ((or (not (stringp data)) (not (fixnump (at args 3))) (not (fixnump (at args 4)))) (no w (y/os-err "ERR_ARG" "bad write arguments")))
-                ((equal path "/") (no w (y/os-err "ERR_ARG" "root is list-only")))
-                ((fx> (len data) 65536) (no w (y/os-err "ERR_QUOTA" "file quota 65536")))
-                ((not (fx= (at args 3) 1)) (no w (y/os-err "ERR_CAS" "boot id mismatch")))
-                ((and create (stringp cur)) (no w (y/os-err "ERR_EXIST" path)))
-                ((and (not create) (not (stringp cur))) (no w (y/os-err "ERR_ENOENT" path)))
-                ((and create (not (fx= (at args 4) 0))) (no w (y/os-err "ERR_CAS" "create requires expected_rev 0")))
-                ((shape-conflict-p (map-keys (get st "fs")) path) (no w (y/os-err "ERR_EXIST" (cat path " conflicts with a directory or file"))))
-                ((and (not create) (not (fx= (at args 4) (rev-of cur)))) (no w (y/os-err "ERR_CAS" (cat path " changed"))))
-                (t (let ((r (k/os-fs-write st (y/principal-dom p) path data)))
-                     (if (not (s/starts-with (at r 1) "RAMFS WRITE OK")) (no w (map-err (at r 1)))
-                       (ok (effect w "vfs_write" (list "path" path "rev" (rev-of data) "size" (len data))) (at r 0) (rev-of data))))))))))
+        (let* ((path (at g 1)) (data (at args 2)) (fs (get st "fs"))
+               (cur (get-or fs path nil)) (create (eq (at args 5) t))
+               (err (fs-write-err fs path data (at args 3) (at args 4) create cur)))
+          (if (not (equal err "")) (no w err)
+            (let ((r (k/os-fs-write st (y/principal-dom p) path data)))
+              (if (not (s/starts-with (at r 1) "RAMFS WRITE OK")) (no w (map-err (at r 1)))
+                (let ((rv (rev-of data)))
+                  (ok (effect w "vfs_write" (list "path" path "rev" rv "size" (len data))) (at r 0) rv)))))))))
 
   ;; True when `path` is a proper directory prefix of an existing file or an existing file is a proper ancestor of `path`.
   (def- shape-conflict-p ((ks (list str)) (path str)) -> bool
@@ -137,8 +146,8 @@
       (if (not (at g 0)) (no w (at g 1))
         (let* ((dir (at g 1)) (fs (get st "fs")) (prefix (if (equal dir "/") "/" (cat dir "/")))
                (names (s/sort-strings (map-keys (children (map-keys fs) prefix (map))))))
-          (cond ((has fs dir) (no w (y/os-err "ERR_ARG" (cat dir " is a file"))))
-                ((and (null names) (not (equal dir "/"))) (no w (y/os-err "ERR_ENOENT" dir)))
+          (cond ((has fs dir) (no w (cat "ERR_ARG: " dir " is a file")))
+                ((and (null names) (not (equal dir "/"))) (no w (cat "ERR_ENOENT: " dir)))
                 (t (ok w st names)))))))
 
   ;; ---------------------------------------------------------------------------
@@ -148,9 +157,9 @@
   ;; cap_derive slot to mask flags arg prefix (durable, prefix "/" only).
   (def- cap-derive ((w (map str any)) (st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
     (cond ((not (and (fx= (len args) 6) (stringp (at args 0)) (stringp (at args 1)) (y/os-rights-p (at args 2)) (fixnump (at args 3))))
-           (no w (y/os-err "ERR_ARG" "cap_derive slot to mask flags arg prefix")))
+           (no w "ERR_ARG: cap_derive slot to mask flags arg prefix"))
           ((or (not (fx= (at args 3) 0)) (not (member (at args 5) '("" "/"))))
-           (no w (y/os-err "ERR_NOSYS" "demo kernel has no one-shot or prefixed slots")))
+           (no w "ERR_NOSYS: demo kernel has no one-shot or prefixed slots"))
           (t (let ((chk (slot-check st p (at args 0) 32)))
                (if (not (at chk 0)) (no w (at chk 1))
                  (let* ((nid (cat "c" (str (get st "next_cap")))) (r (k/os-cap-derive st (at args 0) (at args 1) (at args 2))))
@@ -167,21 +176,21 @@
   (def- cap-revoke ((w (map str any)) (st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
     (let* ((cid (if (and (fx= (len args) 2) (stringp (at args 0))) (at args 0) "")) (mode (if (fx= (len args) 2) (at args 1) ""))
            (c (get-or (get st "caps") cid nil)) (dom (y/principal-dom p)))
-      (cond ((null c) (no w (y/os-err "ERR_REVOKED" "unknown slot")))
+      (cond ((null c) (no w "ERR_REVOKED: unknown slot"))
             ((equal mode "slot")
              (if (or (equal (get c "owner") dom) (equal dom "init") (equal dom "kernel") (valid-grantor-p st cid dom 16))
                (ok w (at (k/os-cap-revoke-slot st cid) 0) t)
-               (no w (y/os-err "ERR_PERM" "not owner, operator or grantor"))))
+               (no w "ERR_PERM: not owner, operator or grantor")))
             ((equal mode "obj")
              (let ((chk (slot-check st p cid 64)))
                (if (at chk 0) (ok w (at (k/os-cap-revoke-obj st (get c "obj_id")) 0) t) (no w (at chk 1)))))
-            (t (no w (y/os-err "ERR_ARG" "mode must be slot or obj"))))))
+            (t (no w "ERR_ARG: mode must be slot or obj")))))
 
   ;; cap_inspect slot.
   (def- cap-inspect ((w (map str any)) (st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
     (let* ((cid (if (and (fx= (len args) 1) (stringp (at args 0))) (at args 0) "")) (c (get-or (get st "caps") cid nil)))
-      (cond ((null c) (no w (y/os-err "ERR_REVOKED" "unknown slot")))
-            ((not (equal (get c "owner") (y/principal-dom p))) (no w (y/os-err "ERR_PERM" "slot not owned by caller")))
+      (cond ((null c) (no w "ERR_REVOKED: unknown slot"))
+            ((not (equal (get c "owner") (y/principal-dom p))) (no w "ERR_PERM: slot not owned by caller"))
             (t (let ((r (k/os-cap-check st cid 0)))
                  (ok w st (map "slot" cid "obj" (get c "obj_id") "rights" (get c "rights") "prefix" (if (equal (get c "obj_id") "o1") "/" "")
                                "flags" 0 "epoch" (get c "obj_epoch") "gen" (y/principal-gen p) "valid" (at r 0)
@@ -194,13 +203,14 @@
   ;; Resolve a handle for the caller: `#(ok frame-or-error)` (`fid@moves` from the demo frame table).
   (def- handle-check ((st (map str any)) (p y/Principal) (h any)) -> (vec any)
     (let* ((hs (if (stringp h) h "")) (fid (y/os-handle-fid hs)) (kk (y/os-handle-gen hs))
-           (fr (get-or (get st "frames") fid nil)) (dom (y/principal-dom p)))
-      (cond ((or (fx< kk 0) (null fr)) (vec nil (y/os-err "ERR_PERM" "unknown frame handle")))
-            ((equal (get fr "state") "reclaimed") (vec nil (y/os-err "ERR_MOVED" (cat "frame " fid " reclaimed"))))
-            ((fx< kk (get fr "moves")) (vec nil (y/os-err "ERR_MOVED" (cat "handle " hs " used after move"))))
-            ((fx> kk (get fr "moves")) (vec nil (y/os-err "ERR_PERM" (cat hs " was never issued"))))
-            ((not (equal (get fr "owner") dom)) (vec nil (y/os-err "ERR_PERM" (cat "frame " fid " not owned by caller"))))
-            (t (vec t fr)))))
+           (fr (get-or (get st "frames") fid nil)) (dom (y/principal-dom p))
+           (err (cond ((or (fx< kk 0) (null fr)) "ERR_PERM: unknown frame handle")
+                      ((equal (get fr "state") "reclaimed") (cat "ERR_MOVED: frame " fid " reclaimed"))
+                      ((fx< kk (get fr "moves")) (cat "ERR_MOVED: handle " hs " used after move"))
+                      ((fx> kk (get fr "moves")) (cat "ERR_PERM: " hs " was never issued"))
+                      ((not (equal (get fr "owner") dom)) (cat "ERR_PERM: frame " fid " not owned by caller"))
+                      (t ""))))
+      (if (equal err "") (vec t fr) (vec nil err))))
 
   ;; Allocate `n` frames through `os-frame-alloc`, stopping on the first failure so `mem-alloc` can roll back atomically.
   (def- alloc-loop ((st (map str any)) (dom str) (n i64) (label str) (data str) (acc (list str))) -> (vec any)
@@ -215,23 +225,23 @@
     (cond
       ((not (and (fx= (len args) 3) (fixnump (at args 0)) (fx>= (at args 0) 1) (fx<= (at args 0) 16) (stringp (at args 1))
                  (fx>= (len (at args 1)) 1) (fx<= (len (at args 1)) 64) (stringp (at args 2))))
-       (no w (y/os-err "ERR_ARG" "mem_alloc_pages n label data")))
+       (no w "ERR_ARG: mem_alloc_pages n label data"))
       ((fx> (len (at args 2)) 4096)
-       (no w (y/os-err "ERR_SIZE" "payload exceeds 4096 bytes")))
+       (no w "ERR_SIZE: payload exceeds 4096 bytes"))
       (t
        (let ((a (alloc-loop st (y/principal-dom p) (at args 0) (at args 1) (at args 2) nil)))
          (if (at a 0) (ok w (at a 1) (at a 2)) (no w (map-err (at a 2))))))))
 
   ;; frame_read handle.
   (def- frame-read ((w (map str any)) (st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
-    (let ((chk (if (fx= (len args) 1) (handle-check st p (at args 0)) (vec nil (y/os-err "ERR_ARG" "frame_read handle")))))
+    (let ((chk (if (fx= (len args) 1) (handle-check st p (at args 0)) (vec nil "ERR_ARG: frame_read handle"))))
       (if (at chk 0) (ok w st (get (at chk 1) "data")) (no w (at chk 1)))))
 
   ;; ipc_send_move slot handle dst through `os-ipc-send-move`.
   (def- send-move ((w (map str any)) (st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
-    (let ((chk (if (and (fx= (len args) 3) (stringp (at args 0)) (stringp (at args 2))) (slot-check st p (at args 0) 8) (vec nil (y/os-err "ERR_ARG" "send slot handle dst")))))
+    (let ((chk (if (and (fx= (len args) 3) (stringp (at args 0)) (stringp (at args 2))) (slot-check st p (at args 0) 8) (vec nil "ERR_ARG: send slot handle dst"))))
       (cond ((not (at chk 0)) (no w (at chk 1)))
-            ((not (equal (get (at chk 1) "obj_id") "o2")) (no w (y/os-err "ERR_KIND" "slot is not a channel slot")))
+            ((not (equal (get (at chk 1) "obj_id") "o2")) (no w "ERR_KIND: slot is not a channel slot"))
             (t (let ((fc (handle-check st p (at args 1))))
                  (if (not (at fc 0)) (no w (at fc 1))
                    (let* ((seq (get st "next_ipc")) (r (k/os-ipc-send-move st (y/principal-dom p) (at args 2) (get (at fc 1) "id"))))
@@ -258,10 +268,10 @@
 
   ;; ipc_recv / ipc_wait slot.
   (def- recv ((w (map str any)) (st (map str any)) (p y/Principal) (args (vec any)) (wait bool)) -> (vec any)
-    (let ((chk (if (and (fx= (len args) 1) (stringp (at args 0))) (slot-check st p (at args 0) 16) (vec nil (y/os-err "ERR_ARG" "recv slot")))))
+    (let ((chk (if (and (fx= (len args) 1) (stringp (at args 0))) (slot-check st p (at args 0) 16) (vec nil "ERR_ARG: recv slot"))))
       (cond
         ((not (at chk 0)) (no w (at chk 1)))
-        ((not (equal (get (at chk 1) "obj_id") "o2")) (no w (y/os-err "ERR_KIND" "slot is not a channel slot")))
+        ((not (equal (get (at chk 1) "obj_id") "o2")) (no w "ERR_KIND: slot is not a channel slot"))
         (t
         (let ((hs (run-arrivals w st (y/principal-dom p))))
           (cond (wait (ok w st (len hs)))
@@ -282,8 +292,8 @@
   ;; domain_kill name: the supervisor crashes a domain; the demo restarts it immediately.
   (def- domain-kill ((w (map str any)) (st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
     (let* ((name (if (and (fx= (len args) 1) (stringp (at args 0))) (at args 0) "")) (d (get-or (get st "domains") name nil)))
-      (cond ((null d) (no w (y/os-err "ERR_ARG" "unknown domain")))
-            ((not (equal (get d "supervisor") (y/principal-dom p))) (no w (y/os-err "ERR_PERM" "caller does not supervise target")))
+      (cond ((null d) (no w "ERR_ARG: unknown domain"))
+            ((not (equal (get d "supervisor") (y/principal-dom p))) (no w "ERR_PERM: caller does not supervise target"))
             (t (let ((r (k/os-crash-domain st name)))
                  (if (s/starts-with (at r 1) "CRASH+RECOVERY OK")
                    (ok (effect (effect w "crash_domain" (list "dom" name)) "respawn_domain" (list "dom" name)) (at r 0) t)
@@ -308,13 +318,13 @@
           ((equal op "yield")
            (if (and (fx= (len args) 1) (fixnump (at args 0)) (fx>= (at args 0) 1) (fx<= (at args 0) 1000000))
              (let ((r (k/os-tick st (at args 0)))) (ok w (at r 0) (get (at r 0) "tick")))
-             (no w (y/os-err "ERR_ARG" "yield n in 1..1000000"))))
+             (no w "ERR_ARG: yield n in 1..1000000")))
           ((equal op "domain_kill") (domain-kill w st p args))
-          (t (no w (y/os-err "ERR_NOSYS" (cat op " is not supported by the demo kernel"))))))
+          (t (no w (cat "ERR_NOSYS: " op " is not supported by the demo kernel")))))
 
   ;; Demo trap: wrapper and principal first, then the op.
   (def aod-trap ((w any) (p y/Principal) (op str) (args (vec any))) -> (vec any)
-    (if (not (and (mapp w) (mapp (get-or w "kernel" nil)))) (vec w nil (y/os-err "ERR_STATE" "not a demo driver state"))
+    (if (not (and (mapp w) (mapp (get-or w "kernel" nil)))) (vec w nil "ERR_STATE: not a demo driver state")
       (let* ((st (get w "kernel")) (e (principal-err st p)))
         (if (not (equal e "")) (vec w nil e) (dispatch w st p op args)))))
 

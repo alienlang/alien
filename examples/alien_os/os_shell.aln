@@ -2,7 +2,7 @@
 ;;; Parses commands over `OsState`, dispatches pure kernel transitions, and returns `(vec new-state output)`.
 
 (module os_shell
-  (export os-exec-cmd os-exec-cmd-fx os-run-app)
+  (export os-exec-cmd os-exec-cmd-fx)
 
   (import str :as s)
   (import os :as os)
@@ -35,17 +35,25 @@
       (t
        (split-ws-loop raw (fx+ i 1) n (if (fx< start 0) i start) acc))))
 
+  ;; Read a string field from `m`, defaulting to `""`.
+  (def- fld-s ((m (map str any)) (k str)) -> str
+    (k/os-as-str (get-or m k "") ""))
+
+  ;; Format a bounded integer field of `m` as decimal text, defaulting to `"0"`.
+  (def- fld-i ((m (map str any)) (k str)) -> str
+    (str (k/os-as-i64 (get-or m k 0) 0)))
+
   ;; Format one domain row for `ps`.
   (def- fmt-doms ((ks (list str)) (doms (map str any)) (acc (list str))) -> str
     (if (null ks)
       (string-join (reverse acc) "\n")
       (let* ((nm (car ks))
              (d (get doms nm))
-             (line (cat "  " nm "  role=" (k/os-as-str (get-or d "role" "") "")
-                        "  sup=" (k/os-as-str (get-or d "supervisor" "") "")
-                        "  status=" (k/os-as-str (get-or d "status" "") "")
-                        "  restarts=" (str (k/os-as-i64 (get-or d "restarts" 0) 0))
-                        "  heap=" (str (k/os-as-i64 (get-or d "heap_kb" 0) 0)) "KiB")))
+             (line (cat "  " nm "  role=" (fld-s d "role")
+                        "  sup=" (fld-s d "supervisor")
+                        "  status=" (fld-s d "status")
+                        "  restarts=" (fld-i d "restarts")
+                        "  heap=" (fld-i d "heap_kb") "KiB")))
         (fmt-doms (cdr ks) doms (cons line acc)))))
 
   ;; Format capability table rows with live validity check against authoritative ObjectTable epochs.
@@ -55,9 +63,9 @@
       (let* ((cid (car ks))
              (c (get caps cid))
              (status (if (get live cid) "VALID" "STALE/REVOKED"))
-             (line (cat "  " cid "  owner=" (k/os-as-str (get-or c "owner" "") "")
-                        "  obj=" (k/os-as-str (get-or c "obj_id" "") "")
-                        "  ep=" (str (k/os-as-i64 (get-or c "obj_epoch" 0) 0))
+             (line (cat "  " cid "  owner=" (fld-s c "owner")
+                        "  obj=" (fld-s c "obj_id")
+                        "  ep=" (fld-i c "obj_epoch")
                         "  rights=" (k/os-format-rights (k/os-as-i64 (get-or c "rights" 0) 0))
                         "  [" status "]")))
         (fmt-caps (cdr ks) live caps (cons line acc)))))
@@ -68,10 +76,10 @@
       (string-join (reverse acc) "\n")
       (let* ((oid (car ks))
              (o (get objs oid))
-             (line (cat "  " oid "  kind=" (k/os-as-str (get-or o "kind" "") "")
-                        "  name=" (k/os-as-str (get-or o "name" "") "")
-                        "  owner=" (k/os-as-str (get-or o "owner" "") "")
-                        "  epoch=" (str (k/os-as-i64 (get-or o "epoch" 0) 0)))))
+             (line (cat "  " oid "  kind=" (fld-s o "kind")
+                        "  name=" (fld-s o "name")
+                        "  owner=" (fld-s o "owner")
+                        "  epoch=" (fld-i o "epoch"))))
         (fmt-objs (cdr ks) objs (cons line acc)))))
 
   ;; Format physical frame ownership table.
@@ -80,12 +88,12 @@
       (string-join (reverse acc) "\n")
       (let* ((fid (car ks))
              (fr (get frames fid))
-             (prev (k/os-as-str (get-or fr "prev_owner" "") ""))
-             (line (cat "  " fid "  owner=" (k/os-as-str (get-or fr "owner" "") "")
-                        "  state=" (k/os-as-str (get-or fr "state" "") "")
-                        "  moves=" (str (k/os-as-i64 (get-or fr "moves" 0) 0))
+             (prev (fld-s fr "prev_owner"))
+             (line (cat "  " fid "  owner=" (fld-s fr "owner")
+                        "  state=" (fld-s fr "state")
+                        "  moves=" (fld-i fr "moves")
                         (if (equal prev "") "" (cat "  tombstone=" prev))
-                        "  label=" (k/os-as-str (get-or fr "label" "") ""))))
+                        "  label=" (fld-s fr "label"))))
         (fmt-frames (cdr ks) frames (cons line acc)))))
 
   ;; Format a vector of audit strings or IPC records.
@@ -96,11 +104,8 @@
         (fmt-vec-lines xs (fx+ i 1) n
           (cons (if (stringp x)
                   (cat "  " x)
-                  (cat "  #" (str (k/os-as-i64 (get-or x "seq" 0) 0)) " "
-                       (k/os-as-str (get-or x "src" "") "") " -> "
-                       (k/os-as-str (get-or x "dst" "") "") " frame="
-                       (k/os-as-str (get-or x "frame" "") "") " ("
-                       (str (k/os-as-i64 (get-or x "bytes" 0) 0)) "B 0-copy)"))
+                  (cat "  #" (fld-i x "seq") " " (fld-s x "src") " -> " (fld-s x "dst")
+                       " frame=" (fld-s x "frame") " (" (fld-i x "bytes") "B 0-copy)"))
                 acc)))))
 
   ;; Educational simulation of Phase V1 `alien-ir-verify` MIR policy rules (native verifier runs in CI).
@@ -181,7 +186,7 @@
                       (fx+ i 1) end))))
 
   ;; Run SDK app `name` over the AlienOS demo driver: `(vec new-state output)`; launch-derived slots are revoked afterwards.
-  (def os-run-app ((st (map str any)) (name str) (args (list str))) -> (vec any)
+  (def- run-app ((st (map str any)) (name str) (args (list str))) -> (vec any)
     (let ((r (run-app-fx st name args))) (vec (at r 0) (at r 1))))
 
   ;; Collect the unique principal domain names present in `rows` whose role is in `declared`.
@@ -254,52 +259,55 @@
         (let ((r (k/os-cap-check st (nth 0 args) m)))
           (vec st (cat "CAP CHECK " (nth 0 args) ": " (if (at r 0) "VALID" (at r 1))))))))
 
+  ;; Format read-only shell inspection commands (returns `nil` for state-mutating or unrecognized commands).
+  (def- dispatch-query ((st (map str any)) (cmd str) (args (list str)) (na i64)) -> any
+    (cond
+      ((and (equal cmd "mir-demo") (fx<= na 1)) (run-mir-demo (if (fx= na 1) (car args) "")))
+      ((not (fx= na 0)) nil)
+      ((equal cmd "help") (help-text))
+      ((equal cmd "status")
+       (cat "AlienOS tick=" (fld-i st "tick")
+            " domains=" (str (map-len (get st "domains")))
+            " objects=" (str (map-len (get st "objects")))
+            " caps=" (str (map-len (get st "caps")))
+            " frames=" (str (map-len (get st "frames")))
+            " ipc_moves=" (str (len (get st "ipc")))))
+      ((equal cmd "ps")
+       (let ((doms (get st "domains")))
+         (cat "DOMAINS (Hardware MMU+IOMMU isolation, supervised by init):\n" (fmt-doms (map-keys doms) doms nil))))
+      ((equal cmd "objects")
+       (let ((objs (get st "objects")))
+         (cat "AUTHORITATIVE OBJECT TABLE (64-bit monotonic epochs):\n" (fmt-objs (map-keys objs) objs nil))))
+      ((equal cmd "caps")
+       (let ((caps (get st "caps")))
+         (cat "CAPABILITY TABLE (rights: R W X S V G K I):\n"
+              (fmt-caps (map-keys caps) (k/os-cap-validities st) caps nil))))
+      ((equal cmd "frames")
+       (let ((frs (get st "frames")))
+         (cat "PHYSICAL 4KiB FRAMES (linear ownership + tombstones):\n" (fmt-frames (map-keys frs) frs nil))))
+      ((equal cmd "ipc")
+       (let ((iv (get st "ipc")))
+         (if (fx= (len iv) 0) "IPC RING LOG: (empty)" (cat "IPC RING LOG:\n" (fmt-vec-lines iv 0 (len iv) nil)))))
+      ((equal cmd "audit")
+       (let ((av (get st "audit")))
+         (cat "KERNEL AUDIT LOG:\n" (fmt-vec-lines av 0 (len av) nil))))
+      ((equal cmd "ls")
+       (let ((fs (get st "fs")))
+         (if (fx= (map-len fs) 0) "RAMFS (/): (empty)" (cat "RAMFS (/):\n  " (string-join (map-keys fs) "\n  ")))))
+      ((equal cmd "apps") (apps-text))
+      (t nil)))
+
   ;; Dispatch parsed command tokens `toks` against `st` and return `(vec new-state output)`.
   (def- dispatch-cmd ((st (map str any)) (toks (list str))) -> (vec any)
-    (let ((cmd (car toks))
-          (args (cdr toks))
-          (na (len (cdr toks))))
+    (let* ((cmd (car toks))
+           (args (cdr toks))
+           (na (len args))
+           (q (dispatch-query st cmd args na)))
       (cond
-        ((and (equal cmd "help") (fx= na 0)) (vec st (help-text)))
+        ((stringp q) (vec st q))
         ((and (equal cmd "reset") (fx= na 0)) (let ((st0 (k/os-boot))) (vec st0 "AlienOS rebooted to clean initial state.")))
-        ((and (equal cmd "status") (fx= na 0))
-         (vec st (cat "AlienOS tick=" (str (k/os-as-i64 (get-or st "tick" 0) 0))
-                      " domains=" (str (map-len (get st "domains")))
-                      " objects=" (str (map-len (get st "objects")))
-                      " caps=" (str (map-len (get st "caps")))
-                      " frames=" (str (map-len (get st "frames")))
-                      " ipc_moves=" (str (len (get-or st "ipc" (vec)))))))
-        ((and (equal cmd "ps") (fx= na 0))
-         (let ((doms (get-or st "domains" (map))))
-           (vec st (cat "DOMAINS (Hardware MMU+IOMMU isolation, supervised by init):\n"
-                        (fmt-doms (map-keys doms) doms nil)))))
-        ((and (equal cmd "objects") (fx= na 0))
-         (let ((objs (get-or st "objects" (map))))
-           (vec st (cat "AUTHORITATIVE OBJECT TABLE (64-bit monotonic epochs):\n"
-                        (fmt-objs (map-keys objs) objs nil)))))
-        ((and (equal cmd "caps") (fx= na 0))
-         (let ((caps (get-or st "caps" (map))))
-           (vec st (cat "CAPABILITY TABLE (rights: R W X S V G K I):\n"
-                        (fmt-caps (map-keys caps) (k/os-cap-validities st) caps nil)))))
-        ((and (equal cmd "frames") (fx= na 0))
-         (let ((frs (get-or st "frames" (map))))
-           (vec st (cat "PHYSICAL 4KiB FRAMES (linear ownership + tombstones):\n"
-                        (fmt-frames (map-keys frs) frs nil)))))
-        ((and (equal cmd "ipc") (fx= na 0))
-         (let ((iv (get-or st "ipc" (vec))))
-           (vec st (if (fx= (len iv) 0) "IPC RING LOG: (empty)"
-                     (cat "IPC RING LOG:\n" (fmt-vec-lines iv 0 (len iv) nil))))))
-        ((and (equal cmd "audit") (fx= na 0))
-         (let ((av (get-or st "audit" (vec))))
-           (vec st (cat "KERNEL AUDIT LOG:\n" (fmt-vec-lines av 0 (len av) nil)))))
-        ((and (equal cmd "ls") (fx= na 0))
-         (let ((fs (get-or st "fs" (map))))
-           (vec st (if (fx= (map-len fs) 0) "RAMFS (/): (empty)"
-                     (cat "RAMFS (/):\n  " (string-join (map-keys fs) "\n  "))))))
         ((and (equal cmd "uam-demo") (fx= na 0)) (run-uam-demo st))
-        ((and (equal cmd "apps") (fx= na 0)) (vec st (apps-text)))
-        ((and (equal cmd "run") (fx>= na 1)) (os-run-app st (car args) (cdr args)))
-        ((and (equal cmd "mir-demo") (fx<= na 1)) (vec st (run-mir-demo (if (fx= na 1) (car args) ""))))
+        ((and (equal cmd "run") (fx>= na 1)) (run-app st (car args) (cdr args)))
         ((and (equal cmd "tick") (fx<= na 1)) (cmd-tick st args na))
         ((and (equal cmd "grant") (fx= na 3)) (cmd-grant st args))
         ((and (equal cmd "check-cap") (fx= na 2)) (cmd-check-cap st args))

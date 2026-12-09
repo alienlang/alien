@@ -172,6 +172,7 @@
       ((eq ty 'i64) "int64_t")
       ((eq ty 'u64) "uint64_t")
       ((eq ty 'bool) "uint8_t")
+      ((eq ty 'u16) "uint16_t")
       (t "uint32_t")))
 
   ;; Returns the C11 zero initializer expression for a GIR scalar type.

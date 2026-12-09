@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 155 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 158 fns, 0 structs | 2 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -362,6 +362,29 @@ def xa_obj_wasm_enc_imports(is_, acc):
         i0 = head(is_)
         return xa_obj_wasm_enc_imports(tail(is_), xa_obj_wasm_uleb(nth(2, i0), cons(0, xa_obj_wasm_name(nth(1, i0), xa_obj_wasm_name(nth(0, i0), acc)))))
 
+# Validate non-shared linear memory limits (1 <= mn <= mx <= 65536).
+def xa_obj_wasm_check_mem_limits(mn, mx):
+    if ((not numberp(mn)) or (mn < 1)):
+        raise RuntimeError(("xa-obj-wasm: invalid memory min pages " + str(mn)))
+    elif ((not numberp(mx)) or (mx < mn) or (mx > 65536)):
+        raise RuntimeError(("xa-obj-wasm: invalid memory max pages " + str(mx) + " (min " + str(mn) + ")"))
+    else:
+        return True
+
+# Encode one non-shared linear memory import `(module field min max)` (kind 0x02, limits flag 0x01 = min+max).
+def xa_obj_wasm_enc_mem_import(mi, acc):
+    md = nth(0, mi)
+    fl = nth(1, mi)
+    mn = nth(2, mi)
+    mx = nth(3, mi)
+    if ((not stringp(md)) or al_num_eq(al_len(md), 0)):
+        raise RuntimeError("xa-obj-wasm: mem-import module must be a non-empty string")
+    elif ((not stringp(fl)) or al_num_eq(al_len(fl), 0)):
+        raise RuntimeError("xa-obj-wasm: mem-import field must be a non-empty string")
+    else:
+        xa_obj_wasm_check_mem_limits(mn, mx)
+        return xa_obj_wasm_limits(mn, mx, cons(2, xa_obj_wasm_name(fl, xa_obj_wasm_name(md, acc))))
+
 # Encode the function section (type index per defined function).
 def xa_obj_wasm_enc_funcsec(fs, acc):
     if (fs is None):
@@ -497,15 +520,31 @@ def xa_obj_wasm_emit(spec):
     funcs = xa_obj_wasm_spec_get(spec, sym("funcs"))
     table = xa_obj_wasm_spec_get(spec, sym("table"))
     memory = xa_obj_wasm_spec_get(spec, sym("memory"))
+    mem_import = xa_obj_wasm_spec_get(spec, sym("mem-import"))
+    _ = (
+        raise_err("xa-obj-wasm: cannot both import and define linear memory")
+        if ((not (memory is None)) and (not (mem_import is None)))
+        else True
+    )
+    __2 = (True if (memory is None) else xa_obj_wasm_check_mem_limits(nth(0, memory), nth(1, memory)))
+    imp_cnt = al_wrap((xa_obj_wasm_len(imports) + (0 if (mem_import is None) else 1)))
+    imp_body = (
+        None
+        if al_num_eq(imp_cnt, 0)
+        else (
+            lambda b0:
+                (b0 if (mem_import is None) else xa_obj_wasm_enc_mem_import(mem_import, b0))
+        )(xa_obj_wasm_enc_imports(imports, xa_obj_wasm_uleb(imp_cnt, None)))
+    )
     tags = xa_obj_wasm_spec_get(spec, sym("tags"))
     globals = xa_obj_wasm_spec_get(spec, sym("globals"))
     exports = xa_obj_wasm_spec_get(spec, sym("exports"))
-    _ = xa_obj_wasm_check_exports(exports, {})
+    __3 = xa_obj_wasm_check_exports(exports, {})
     start = xa_obj_wasm_spec_get(spec, sym("start"))
     elems = xa_obj_wasm_spec_get(spec, sym("elems"))
     datas = xa_obj_wasm_spec_get(spec, sym("datas"))
     names = xa_obj_wasm_spec_get(spec, sym("names"))
-    __2 = (
+    __4 = (
         raise_err("wasm name section: function index out of range")
         if (xa_obj_wasm_len(names) > al_wrap((xa_obj_wasm_len(imports) + xa_obj_wasm_len(funcs))))
         else True
@@ -513,7 +552,7 @@ def xa_obj_wasm_emit(spec):
     customs = xa_obj_wasm_spec_get(spec, sym("customs"))
     a0 = xa_obj_wasm_bs([0, 97, 115, 109, 1, 0, 0, 0], None)
     a1 = xa_obj_wasm_section(1, xa_obj_wasm_enc_types(types, xa_obj_wasm_uleb(xa_obj_wasm_len(types), None)), al_bool((not (types is None))), a0)
-    a2 = xa_obj_wasm_section(2, xa_obj_wasm_enc_imports(imports, xa_obj_wasm_uleb(xa_obj_wasm_len(imports), None)), al_bool((not (imports is None))), a1)
+    a2 = xa_obj_wasm_section(2, imp_body, al_bool((imp_cnt > 0)), a1)
     a3 = xa_obj_wasm_section(3, xa_obj_wasm_enc_funcsec(funcs, xa_obj_wasm_uleb(xa_obj_wasm_len(funcs), None)), al_bool((not (funcs is None))), a2)
     a4 = xa_obj_wasm_section(4, (None if (table is None) else xa_obj_wasm_limits(nth(0, table), nth(1, table), [112, 1])), al_bool((not (table is None))), a3)
     a5 = xa_obj_wasm_section(5, (None if (memory is None) else xa_obj_wasm_limits(nth(0, memory), nth(1, memory), [1])), al_bool((not (memory is None))), a4)
@@ -1476,12 +1515,109 @@ def xa_obj_wasm_pp_copy_selftest():
         ]
     ], None)
 
+# Verify memory-import binary encoding (alone, alongside function imports, and >256 MiB max pages).
+def xa_obj_wasm_mem_import_selftest():
+    only_mem = xa_obj_wasm_emit([cons(sym("mem-import"), ["env", "memory", 16, 4096])])
+    with_fn = xa_obj_wasm_emit([
+        cons(sym("types"), [[None, None]]),
+        cons(sym("imports"), [["env", "p", 0]]),
+        cons(sym("mem-import"), ["env", "memory", 64, 32768])
+    ])
+    big_def = xa_obj_wasm_emit([cons(sym("memory"), [16, 65536])])
+    return xa_obj_wasm_pp_check([
+        [
+            "mem-import-only",
+            only_mem,
+            [
+                0,
+                97,
+                115,
+                109,
+                1,
+                0,
+                0,
+                0,
+                2,
+                17,
+                1,
+                3,
+                101,
+                110,
+                118,
+                6,
+                109,
+                101,
+                109,
+                111,
+                114,
+                121,
+                2,
+                1,
+                16,
+                128,
+                32
+            ]
+        ],
+        [
+            "mem-import-with-fn",
+            with_fn,
+            [
+                0,
+                97,
+                115,
+                109,
+                1,
+                0,
+                0,
+                0,
+                1,
+                4,
+                1,
+                96,
+                0,
+                0,
+                2,
+                26,
+                2,
+                3,
+                101,
+                110,
+                118,
+                1,
+                112,
+                0,
+                0,
+                3,
+                101,
+                110,
+                118,
+                6,
+                109,
+                101,
+                109,
+                111,
+                114,
+                121,
+                2,
+                1,
+                64,
+                128,
+                128,
+                2
+            ]
+        ],
+        ["mem-def-65536", big_def, [0, 97, 115, 109, 1, 0, 0, 0, 5, 6, 1, 1, 16, 128, 128, 4]]
+    ], None)
+
 # CLI entry (`alien-compiler --call xa-obj-wasm-pp-selftest-cli`) failing unless every post-pass case passes.
 # !caps: !io
 def xa_obj_wasm_pp_selftest_cli():
-    bad = xa_append_fast(xa_obj_wasm_pp_selftest(), xa_obj_wasm_pp_copy_selftest())
+    bad = xa_append_fast(
+        xa_obj_wasm_pp_selftest(),
+        xa_append_fast(xa_obj_wasm_pp_copy_selftest(), xa_obj_wasm_mem_import_selftest())
+    )
     if (bad is None):
-        print("[PASS] wasm body post-pass self-test (35 cases)")
+        print("[PASS] wasm body post-pass self-test (38 cases)")
         return 0
     else:
         raise RuntimeError(("wasm body post-pass self-test failed: " + format_sexp(bad)))

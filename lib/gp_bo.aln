@@ -105,24 +105,35 @@
                 (f64* r (f64+ 0.041666666666666664 (f64* r 0.008333333333333333)))))))))
            (tv (bytes-f64-at (bo-exp64-tab) (fxshl (fxand ki 63) 3)))
            (e (fxshr ki 6)))
-      (f64* (f64* p tv) (bytes-f64-at (bo-pow2-neg-tab) (fxshl (fx- 0 e) 3)))))
+      (f64* (f64* p tv) (bytes-f64-at (bo-pow2-neg-tab) (fxshl (fxand (fx- 0 e) 127) 3)))))
 
-  ;; Uses 1 - x*R(x) = a/(x+a), with R(x)=1/(x+a), eliminating deep-tail cancellation.
-  (def- log-ei-core ((mu f64) (sd f64) (best f64)) -> f64
+  ;; Evaluates log-ei-core(mu, sd, best), skipping Mills CF + log when mathematically guaranteed strictly below finite cur.
+  ;; Since mills(x) < 1/x for x = -z > 3, ratio = sd*a/(x+a) < sd/x^2; when sd < 0.5*x^2, log(ratio) < -0.693 < 0,
+  ;; so lp <= cur proves log-ei-core < cur with 100% bit-exact winner and winning score.
+  (def- log-ei-above ((mu f64) (sd f64) (best f64) (cur f64)) -> f64
     (if (f64= sd 0.0)
       (if (f64> mu best) (log-margin mu best) (negative-infinity))
       (let ((z (z-score mu sd best)))
         (cond
           ((f64> z 8.0) (log-margin mu best))
           ((f64< z -3.0)
-           (let* ((x (f64- 0.0 z)) (lp (log-pdf x)))
-             (if (not (finite? lp)) (negative-infinity)
-               (let* ((a (mills x 0.0 (mills-depth x))) (ratio (f64* sd (f64/ a (f64+ x a)))))
-                 (if (and (f64> ratio 1.0e-300) (finite? ratio))
-                   (f64+ lp (math/log ratio))
-                   (f64+ (f64+ (math/log sd) lp) (f64- (math/log a) (math/log (f64+ x a)))))))))
+           (let* ((x (f64- 0.0 z))
+                  (lp (log-pdf x)))
+             (cond
+               ((not (finite? lp)) (negative-infinity))
+               ((and (finite? cur) (not (f64> lp cur)) (f64< sd (f64* 0.5 (f64* x x))))
+                cur)
+               (t
+                (let* ((a (mills x 0.0 (mills-depth x))) (ratio (f64* sd (f64/ a (f64+ x a)))))
+                  (if (and (f64> ratio 1.0e-300) (finite? ratio))
+                    (f64+ lp (math/log ratio))
+                    (f64+ (f64+ (math/log sd) lp) (f64- (math/log a) (math/log (f64+ x a))))))))))
           (t (let* ((h (f64+ (exp-pdf (log-pdf z)) (f64* z (central-cdf z)))) (sh (f64* sd h)))
                (if (and (f64> sh 1.0e-300) (finite? sh)) (math/log sh) (f64+ (math/log sd) (math/log h)))))))))
+
+  ;; Uses 1 - x*R(x) = a/(x+a), with R(x)=1/(x+a), eliminating deep-tail cancellation.
+  (def- log-ei-core ((mu f64) (sd f64) (best f64)) -> f64
+    (log-ei-above mu sd best (negative-infinity)))
 
   ;; Computes log expected improvement for maximization; -Inf means zero or below log range.
   (def gp-log-ei ((mu f64) (sd f64) (best f64)) -> (r/Result f64 str)
@@ -261,9 +272,10 @@
   (def- pick-batch ((s GpSearch) (pts f64-vec) (mu f64-vec) (var f64-vec) (d i64) (r i64) (cnt i64)
                     (old GpCandidate)) -> GpCandidate
     (if (fx>= r cnt) old
-      (let ((v (log-ei-core (f64- 0.0 (f64-vec-ref mu r)) (f64sqrt (f64-vec-ref var r)) (f64- 0.0 (gpsearch-best s)))))
+      (let* ((cur (gpcandidate-score old))
+             (v (log-ei-above (f64- 0.0 (f64-vec-ref mu r)) (f64sqrt (f64-vec-ref var r)) (f64- 0.0 (gpsearch-best s)) cur)))
         (pick-batch s pts mu var d (fx+ r 1) cnt
-          (if (f64> v (gpcandidate-score old))
+          (if (f64> v cur)
             (make-gpcandidate (slice-pt pts (fx* r d) 0 d (f64-vec-make d 0.0)) v)
             old)))))
 
@@ -289,6 +301,16 @@
            (z (f64+ x (f64* delta (f64- h l)))))
       (cond ((f64< z l) l) ((f64> z h) h) (t z))))
 
+  ;; Single-exit #505-BCE 2D paired exact-repeat scan: tests both (p0,p1) and (m0,m1) in one pass over data.
+  ;; Returns bitmask: bit 0 set iff (p0,p1) appears in data, bit 1 set iff (m0,m1) appears in data.
+  (def- repeated-2d-pair-scan ((mask i64) (p0 f64) (p1 f64) (m0 f64) (m1 f64)
+                               (data f64-vec) (j i64) (n i64)) -> i64
+    (if (fx>= j n) mask
+      (let* ((k (fxshl j 1)) (d0 (f64-vec-ref data k)) (d1 (f64-vec-ref data (fx+ k 1)))
+             (bp (if (and (f64= p0 d0) (f64= p1 d1)) 1 0))
+             (bm (if (and (f64= m0 d0) (f64= m1 d1)) 2 0)))
+        (repeated-2d-pair-scan (fxor mask (fxor bp bm)) p0 p1 m0 m1 data (fx+ j 1) n))))
+
   ;; Fast 2D projected coordinate step avoiding per-trial point allocations unless a trial strictly improves incumbent.
   (def- sweep-2d-axis ((s GpSearch) (p GpCandidate) (step f64) (j i64)) -> GpCandidate
     (let* ((base (gpcandidate-x p)) (b0 (f64-vec-ref base 0)) (b1 (f64-vec-ref base 1))
@@ -297,8 +319,10 @@
            (data (gp/gpmodel-x (gpsearch-model s))) (dl (f64-vec-len data))
            (p0 (if (fx= j 0) vp b0)) (p1 (if (fx= j 0) b1 vp))
            (m0 (if (fx= j 0) vm b0)) (m1 (if (fx= j 0) b1 vm))
-           (hp (and (not (f64= vp x0)) (not (repeated-2d? p0 p1 data 0 dl))))
-           (hm (and (not (f64= vm x0)) (not (repeated-2d? m0 m1 data 0 dl)))))
+           (np (not (f64= vp x0))) (nm (not (f64= vm x0)))
+           (rmask (if (and np nm) (repeated-2d-pair-scan 0 p0 p1 m0 m1 data 0 (fxshr dl 1)) 0))
+           (hp (if (and np nm) (fx= (fxand rmask 1) 0) (and np (not (repeated-2d? p0 p1 data 0 dl)))))
+           (hm (if (and np nm) (fx= (fxand rmask 2) 0) (and nm (not (repeated-2d? m0 m1 data 0 dl))))))
       (cond
         ((and hp hm)
          (let* (((pts !f64-vec) (f64-vec-make 4 0.0))
@@ -308,10 +332,11 @@
              ((r/Ok pr)
               (let* ((mu (gp/gpprediction-mean pr)) (vr (gp/gpprediction-variance pr))
                      (nb (f64- 0.0 (gpsearch-best s)))
-                     (sc0 (log-ei-core (f64- 0.0 (f64-vec-ref mu 0)) (f64sqrt (f64-vec-ref vr 0)) nb))
-                     (sc1 (log-ei-core (f64- 0.0 (f64-vec-ref mu 1)) (f64sqrt (f64-vec-ref vr 1)) nb))
                      (cur (gpcandidate-score p))
-                     (win0 (f64> sc0 cur)) (best0 (if win0 sc0 cur)) (win1 (f64> sc1 best0)))
+                     (sc0 (log-ei-above (f64- 0.0 (f64-vec-ref mu 0)) (f64sqrt (f64-vec-ref vr 0)) nb cur))
+                     (win0 (f64> sc0 cur)) (best0 (if win0 sc0 cur))
+                     (sc1 (log-ei-above (f64- 0.0 (f64-vec-ref mu 1)) (f64sqrt (f64-vec-ref vr 1)) nb best0))
+                     (win1 (f64> sc1 best0)))
                 (cond
                   (win1 (make-gpcandidate (f64-vec-set base j vm) sc1))
                   (win0 (make-gpcandidate (f64-vec-set base j vp) sc0))

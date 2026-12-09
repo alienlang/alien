@@ -533,3 +533,76 @@
          (a-def (cat "@[simp] def " a-lname " (v : AVal) : AVal := " acc-body "\n"))
          (u-def (cat "@[simp] def " u-lname " " v-param " (nv : AVal) : AVal := " u-body "\n")))
     (cat mk-def p-def a-def u-def "\n")))
+
+;;; ---- Typed-path newtype comparisons, predicates and nullable scalar newtypes (Wave-T24 paper cut A)
+
+;; True when `k` is the kind of a non-generic newtype `(struct N nil)` declared in `smap`.
+(def- xal-t21a-nt-mono-kind-p (k smap) -> bool
+  (and (xal-t21a-nt-kind-p k smap) (pairp (cddr k)) (null (nth 2 k))))
+
+;; Peels a newtype chain (`A` over `UserId` over `i64`) down to its erased base: `(cons base-kind field-read-text)`,
+;; reading one field per link (`((x).val).val`); nil for a non-newtype kind or a chain deeper than `depth`.
+(def- xal-t21a-nt-peel (k s smap dmap (depth i64))
+  (cond
+    ((fx<= depth 0) nil)
+    ((not (xal-t21a-nt-mono-kind-p k smap)) nil)
+    (t
+     (let* ((sr (get smap (cadr k)))
+            (fk (if (pairp (at sr 2)) (xal-type-kind (car (at sr 2)) smap dmap) nil))
+            (s1 (cat "(" s ")." (xal-lean-ident (car (at sr 1))))))
+       (cond
+         ((null fk) nil)
+         ((xal-t21a-nt-mono-kind-p fk smap) (xal-t21a-nt-peel fk s1 smap dmap (fx- depth 1)))
+         (t (cons fk s1)))))))
+
+;; Erased base kind of the non-generic newtype kind `k` (`'int` for `UserId` over `i64`, also through a chain), or nil.
+(def xal-t21a-nt-base-kind (k smap dmap)
+  (let ((r (xal-t21a-nt-peel k "x" smap dmap 16)))
+    (if (null r) nil (car r))))
+
+;; True when `op` compares two values of the one newtype kind `k` faithfully: comparing the peeled erased bases is
+;; equality of the values, which `=` models for an `i64` base and `equal` for an `i64` or `str` base (a `bool` base
+;; is excluded: an erased `bool` accepts any truthy value, which Lean `Bool` cannot represent).
+(def xal-t21a-nt-cmp-kind-p (op k tenv) -> bool
+  (let ((bk (xal-t21a-nt-base-kind k (xal-tenv-smap tenv) (xal-tenv-dmap tenv))))
+    (cond
+      ((null bk) nil)
+      ((eq op '=) (eq bk 'int))
+      ((eq op 'equal) (or (eq bk 'int) (eq bk 'str)))
+      (t nil))))
+
+;; True when the inner kind of a typed `(? N)` is an unrefined non-generic newtype over a symbol-named `i64`, `str`
+;; or `sym` base, so `Option N` models it exactly (a refined base keeps failing closed).
+(def xal-t21a-nt-opt-inner-p (ik smap) -> bool
+  (and (xal-t21a-nt-kind-p ik smap) (pairp (cddr ik)) (null (nth 2 ik))
+       (let ((info (at (get smap (cadr ik)) 7)))
+         (and (pairp info) (symbolp (car info)) (not (null (car info)))
+              (let ((sk (xal-scalar-kind (car info))))
+                (or (eq sk 'int) (eq sk 'str) (eq sk 'sym)))))))
+
+;; Newtype name symbol whose `<n>-p` predicate is `hd`, or nil.
+(def xal-t21a-pred-nt (hd smap)
+  (let* ((s (if (and (symbolp hd) (not (null hd))) (str hd) ""))
+         (n (len s)))
+    (if (or (fx< n 3) (null smap) (not (equal (sub s (fx- n 2) n) "-p")))
+      nil
+      (let ((nm (sym (sub s 0 (fx- n 2)))))
+        (if (and (has smap nm) (xal-t21a-nt-srec-p (get smap nm)) (equal (str (xal-struct-op-sym-pred nm)) s)) nm nil)))))
+
+;; Typed `(<n>-p e)` with `e` statically of newtype kind `N` (never `(? N)` or a union): the erased representation
+;; test always holds for a guarded `N`, so the result is `true`, applied to the translated operand so Lean still
+;; elaborates every obligation inside `e` (a callee's `requires`); any other operand fails closed (nil).
+(def xal-t21a-typed-pred (nm args vt tsigs tenv)
+  (if (not (and (pairp args) (null (cdr args))))
+    nil
+    (let ((r (xal-typed-expr (car args) vt tsigs tenv nil nil)))
+      (if (and (not (null r)) (xal-t21a-nt-kind-p (car r) (xal-tenv-smap tenv)) (pairp (cddr (car r)))
+               (null (nth 2 (car r))) (equal (str (cadr (car r))) (str nm)))
+        (cons 'bool (cat "((fun (_ : " (xal-kind-lean-type (car r)) ") => true) " (cdr r) ")"))
+        nil))))
+
+;; Operand text of a comparison: a newtype-kind operand is read down to its erased base through every chain link
+;; (`((a).val).val`), so Lean compares base values that `omega` and `simp` see directly; other kinds are unchanged.
+(def xal-t21a-nt-cmp-term (k s tenv) -> str
+  (let ((r (xal-t21a-nt-peel k s (xal-tenv-smap tenv) (xal-tenv-dmap tenv) 16)))
+    (if (null r) s (cdr r))))

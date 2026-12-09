@@ -134,10 +134,10 @@ done:
 /* KVM has not committed an emulated IN/OUT/MMIO until the following KVM_RUN. */
 static int warm_drain_io(Vm *vm) {
     if (!vm->pending_io) return 0;
-    vm->run->immediate_exit = 1;
+    __atomic_store_n(&vm->run->immediate_exit, 1, __ATOMIC_RELEASE);
     int rc = ioctl(vm->vcpu_fd, KVM_RUN, 0);
     int err = errno;
-    vm->run->immediate_exit = 0;
+    if (g_stop_signal == 0) __atomic_store_n(&vm->run->immediate_exit, 0, __ATOMIC_RELEASE);
     vm->run->request_interrupt_window = 0;
     if (rc < 0 && err == EINTR) {
         vm->pending_io = 0;

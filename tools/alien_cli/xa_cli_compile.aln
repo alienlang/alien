@@ -136,7 +136,18 @@
                           (r2 (if (xac-a64-target-p opts)
                                 (xac-push-opt-kv r1 "--target" "aarch64-linux")
                                 r1))
-                          (cmd (reverse r2))
+                          (r3 (xac-push-opt-flag r2 "--verify-ir" (get opts "verify-ir")))
+                          (r4 (xac-push-opt-flag r3 "--strict-types" (get opts "strict-types")))
+                          (r5 (xac-push-opt-flag r4 "--no-typecheck" (get opts "no-typecheck")))
+                          (r6 (xac-push-opt-flag r5 "-O2" (get opts "o2")))
+                          (r7 (cond
+                                ((get opts "acr-coop") (cons "--acr-coop" r6))
+                                ((get opts "acr") (cons "--acr" r6))
+                                (t r6)))
+                          (fpc (get opts "fp-contract"))
+                          (r8 (if (null fpc) r7 (cons (cat "--fp-contract=" fpc) r7)))
+                          (lse-f (if (xac-a64-target-p opts) (xac-a64-lse-flag opts) nil))
+                          (cmd (reverse (if (null lse-f) r8 (cons lse-f r8))))
                           (ex (sys-exec cmd ""))
                           (rc (nth 0 ex))
                           (out (nth 1 ex))
@@ -147,7 +158,9 @@
                          ((and (not (fx= rc 0))
                                (get opts "xao-nan-fallback")
                                (null man-opt)
-                               (fx>= (string-find (cat out err) "Cannot serialize f64 NaN as Alien source" 0) 0))
+                               (let ((comb (cat out err)))
+                                 (or (fx>= (string-find comb "Cannot serialize f64 NaN as Alien source" 0) 0)
+                                     (fx>= (string-find comb "defined in a separately compiled unit" 0) 0))))
                           -2)
                          ((not (fx= rc 0))
                           (xac-emit-build-fail opts out err rc "xao linker failed" t0))
@@ -160,9 +173,13 @@
                               (xac-forward-io out err)
                               (xac-err (cat "xao linker produced no output: " bin-path)))))
                          (t
-                          (progn
-                            (if emit-ok (xac-emit-build-ok opts bin-path "xao" err t0) nil)
-                            0)))))))))))))))
+                          (let* ((gcsz-s (get opts "gc-size"))
+                                 (pr (if (xac-pos-uint-str gcsz-s) (xac-patch-elf-gc-size bin-path gcsz-s) (cons t ""))))
+                            (if (null (car pr))
+                              (xac-err-opts opts "compile" (cdr pr) 1 t0)
+                              (progn
+                                (if emit-ok (xac-emit-build-ok opts bin-path "xao" err t0) nil)
+                                0)))))))))))))))))
 
 ;; Build the argument S-expression for the x86-64 and AArch64 `*-full-prof` entrypoints: caps, shake unless
 ;; `--no-shake` (matching their packed defaults), profile, packed, O2, contract checks, trace target.
@@ -361,8 +378,12 @@
          (if (get opts "acr-rt-qos") "t " "nil ") (xac-lisp-str (map-get-or opts "caps" "all")) " "
          (if (get opts "check-contracts") "t " "nil ") (if (null spec) "nil" spec) ")")))
 
-;; Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
-;; the `*-full-prof` entry with the flag argument list.
+;; Add the ISA and optional DWARF spec to the arguments of the verified-only ELF entry.
+(def- xac-air-verified-args ((opts xac-Opts) (is-a64 bool)) -> str
+  (let ((full (xac-air-full-prof-args opts)))
+    (cat (sub full 0 (fx- (len full) 1)) (if is-a64 " t " " nil ") (or (get opts "debug-spec") "nil") ")")))
+
+;; Dispatch ELF compilation to the native backend, requiring a verified-only entry for --verify-ir.
 (def xac-run-elf-compile ((opts xac-Opts) (compiler str) (bin-path str)) -> (list any) !exec
   (if (or (xac-has-bad-ctrl-p (get opts "caps"))
           (xac-has-bad-ctrl-p (get opts "trace")))
@@ -374,10 +395,7 @@
                          (not (null (get opts "trace")))
                          (get opts "no-shake")))
            (in-flags (xac-input-flags opts))
-           (gcsz-s (get opts "gc-size"))
-           (tail0 (if (xac-pos-uint-str gcsz-s)
-                    (list "--out-elf" bin-path "--gc-size" gcsz-s)
-                    (list "--out-elf" bin-path)))
+           (tail0 (list "--out-elf" bin-path))
            (tail1 (cond
                     ((get opts "no-typecheck")
                      (append tail0 (list "--no-typecheck")))
@@ -385,7 +403,11 @@
                      (append tail0 (list "--strict-types")))
                     (t tail0)))
            (lse-f (if is-a64 (xac-a64-lse-flag opts) nil))
-           (tail (if (not (null lse-f)) (append tail1 (list "--" lse-f)) tail1))
+           (verify-ir (get opts "verify-ir"))
+           (fpc (get opts "fp-contract"))
+           (extra (append (if verify-ir (list "--verify-ir") nil) (if lse-f (list lse-f) nil)
+                          (if (null fpc) nil (list (cat "--fp-contract=" fpc)))))
+           (tail (if extra (append tail1 (cons "--" extra)) tail1))
            (cmd (cond
                   ((and (get opts "acr") (null (get opts "acr-fastpath")))
                    (let* ((coop (get opts "acr-coop"))
@@ -402,6 +424,9 @@
                        (append (list compiler "--call" (if is-a64 "xa-acr-compile-a64-elf-opts" "xa-acr-compile-elf-opts"))
                                in-flags (list "--args" (xac-acr-opts-args opts)) tail)
                        (append (list compiler "--call" entry) in-flags tail))))
+                  (verify-ir
+                   (append (list compiler "--call" "xa-compile-air-elf-verified") in-flags
+                           (list "--args" (xac-air-verified-args opts is-a64)) tail))
                   ((get opts "debug-spec")
                    (append (list compiler "--call" (if is-a64 "xa-compile-air-a64-elf-dbg" "xa-compile-air-m4b-elf-dbg"))
                            in-flags
@@ -421,6 +446,153 @@
                            in-flags
                            tail)))))
       (sys-exec cmd ""))))
+
+;; Read a little-endian unsigned 16-bit integer from byte string `s` at `off`.
+(def- xac-elf-u16 ((s str) (off i64)) -> i64
+  (fxor (at s off) (fxshl (at s (fx+ off 1)) 8)))
+
+;; Read a little-endian unsigned 32-bit integer from byte string `s` at `off`.
+(def- xac-elf-u32 ((s str) (off i64)) -> i64
+  (fxor (fxor (at s off) (fxshl (at s (fx+ off 1)) 8))
+        (fxor (fxshl (at s (fx+ off 2)) 16) (fxshl (at s (fx+ off 3)) 24))))
+
+;; Read a little-endian 64-bit integer from byte string `s` at `off` (valid for file offsets, sizes, and user vaddrs).
+(def- xac-elf-u64-lo ((s str) (off i64)) -> i64
+  (+ (xac-elf-u32 s off) (* (xac-elf-u32 s (fx+ off 4)) 4294967296)))
+
+;; Return true when `rem` consecutive bytes of `s` starting at `off` are all zero.
+(def- xac-elf-zeros-p ((s str) (off i64) (rem i64)) -> bool
+  (cond
+    ((fx<= rem 0) t)
+    ((not (fx= (at s off) 0)) nil)
+    (t (xac-elf-zeros-p s (fx+ off 1) (fx- rem 1)))))
+
+;; Match the 416-byte runtime global scalar layout around `rt_semi_size` (`33554432`) in RW PT_LOAD: 80 zero bytes, the
+;; slot, zero `rt_multicore_active`/`rt_weak_swept`/`rt_node_id`, `rt_next_local_id` = 2, then 296 zero bytes (the
+;; split-`.bss` scalars of a direct link, or the inline `rt_actor_buckets` zeros of an XAO link).
+(def- xac-elf-semi-match-p ((seg str) (pos i64)) -> bool
+  (and (fx>= pos 80) (fx<= (fx+ pos 336) (len seg))
+       (fx= (xac-elf-u32 seg pos) 33554432)
+       (fx= (xac-elf-u32 seg (fx+ pos 4)) 0)
+       (fx= (xac-elf-u32 seg (fx+ pos 32)) 2)
+       (fx= (xac-elf-u32 seg (fx+ pos 36)) 0)
+       (xac-elf-zeros-p seg (fx- pos 80) 80)
+       (xac-elf-zeros-p seg (fx+ pos 8) 24)
+       (xac-elf-zeros-p seg (fx+ pos 40) 296)))
+
+;; Scan 8-byte aligned offsets in RW PT_LOAD for a unique `rt_semi_size` structural match; returns offset or -1.
+(def- xac-elf-find-semi-loop ((seg str) (pos i64) (lim i64) (found i64)) -> i64
+  (cond
+    ((fx> pos lim) found)
+    ((xac-elf-semi-match-p seg pos)
+     (if (fx>= found 0) -1 (xac-elf-find-semi-loop seg (fx+ pos 8) lim pos)))
+    (t (xac-elf-find-semi-loop seg (fx+ pos 8) lim found))))
+
+;; Locate `rt_semi_size` in RW PT_LOAD bytes `seg` (fast path at the canonical direct-link offset, else unique scan).
+(def- xac-elf-find-semi ((seg str) (is-a64 bool)) -> i64
+  (let ((fast (if is-a64 1040 456)))
+    (if (xac-elf-semi-match-p seg fast)
+      fast
+      (xac-elf-find-semi-loop seg 80 (fx- (len seg) 336) -1))))
+
+;; Read the RW PT_LOAD bytes to search: the first page when the canonical slot matches there, else the whole
+;; file-backed segment (XAO links place about 68 KiB of unit data ahead of the x86-64 runtime globals), up to 256 MiB.
+(def- xac-elf-semi-seg ((fd i64) (rw-off i64) (rw-sz i64) (is-a64 bool)) -> str !fs
+  (let ((head (fd-pread fd (if (fx> rw-sz 4096) 4096 rw-sz) rw-off)))
+    (if (or (fx<= rw-sz 4096) (xac-elf-semi-match-p head (if is-a64 1040 456)))
+      head
+      (fd-pread fd (if (fx> rw-sz 268435456) 268435456 rw-sz) rw-off))))
+
+;; Locate AArch64 `_start`'s default `movz x21, #64, lsl #16` (0xd2a00815) followed by x23=0, x22=1, cmp x22, x19.
+(def- xac-elf-find-a64-movz ((chunk str) (pos i64)) -> i64
+  (cond
+    ((fx> (fx+ pos 16) (len chunk)) -1)
+    ((and (fx= (xac-elf-u32 chunk pos) 3533703189)
+          (fx= (xac-elf-u32 chunk (fx+ pos 4)) 3531603991)
+          (fx= (xac-elf-u32 chunk (fx+ pos 8)) 3531604022)
+          (fx= (xac-elf-u32 chunk (fx+ pos 12)) 3943891679))
+     pos)
+    (t (xac-elf-find-a64-movz chunk (fx+ pos 4)))))
+
+;; Scan ELF64 program headers to find the RX PT_LOAD `(p_offset . p_vaddr)` and RW PT_LOAD `(p_offset . p_filesz)`.
+(def- xac-elf-scan-phdrs ((ph str) (idx i64) (phnum i64) (phent i64) (rx any) (rw any)) -> (pair any any)
+  (if (fx>= idx phnum)
+    (cons rx rw)
+    (let* ((off (fx* idx phent))
+           (ptype (xac-elf-u32 ph off))
+           (pflags (xac-elf-u32 ph (fx+ off 4)))
+           (poff (xac-elf-u64-lo ph (fx+ off 8)))
+           (pvaddr (xac-elf-u64-lo ph (fx+ off 16)))
+           (pfsz (xac-elf-u64-lo ph (fx+ off 32)))
+           (rx1 (if (and (null rx) (fx= ptype 1) (not (fx= (fxand pflags 1) 0))) (cons poff pvaddr) rx))
+           (rw1 (if (and (null rw) (fx= ptype 1) (not (fx= (fxand pflags 2) 0))) (cons poff pfsz) rw)))
+      (xac-elf-scan-phdrs ph (fx+ idx 1) phnum phent rx1 rw1))))
+
+;; Clamp and align compile-time `--gc-size` into `[65536, 1073741824]` (4 KiB on x86-64, 64 KiB on AArch64).
+(def- xac-clamp-elf-gc-size ((raw str) (is-a64 bool)) -> i64
+  (let* ((v0 (xac-parse-uint raw))
+         (v1 (cond ((null v0) 65536) ((< v0 65536) 65536) ((> v0 1073741824) 1073741824) (t v0)))
+         (v2 (if is-a64 (fxand (fx+ v1 65535) -65536) (fxand (fx+ v1 4095) -4096))))
+    (if (fx> v2 1073741824) 1073741824 v2)))
+
+;; Patch an open ELF64 executable fd in place with compile-time `--gc-size` (x86-64 `rt_semi_size`, AArch64 `rt_semi_size` + `_start` x21).
+(def- xac-patch-elf-gc-size-fd ((fd i64) (gcsz-s str)) -> (xac-Result str) !fs
+  (let ((hdr (fd-pread fd 64 0)))
+    (if (or (fx< (len hdr) 64)
+            (not (fx= (at hdr 0) 127)) (not (fx= (at hdr 1) 69))
+            (not (fx= (at hdr 2) 76)) (not (fx= (at hdr 3) 70))
+            (not (fx= (at hdr 4) 2)))
+      (cons nil "cannot apply --gc-size: output is not an ELF64 executable")
+      (let* ((mach (xac-elf-u16 hdr 18))
+             (is-a64 (fx= mach 183))
+             (e-entry (xac-elf-u64-lo hdr 24))
+             (phoff (xac-elf-u64-lo hdr 32))
+             (phent (xac-elf-u16 hdr 54))
+             (phnum (xac-elf-u16 hdr 56)))
+        (if (or (and (not (fx= mach 62)) (not is-a64)) (fx< phent 56) (fx<= phnum 0) (fx> phnum 64))
+          (cons nil "cannot apply --gc-size: unsupported ELF64 header layout")
+          (let* ((ph (fd-pread fd (fx* phent phnum) phoff))
+                 (segs (if (fx< (len ph) (fx* phent phnum)) (cons nil nil)
+                         (xac-elf-scan-phdrs ph 0 phnum phent nil nil)))
+                 (rx (car segs))
+                 (rw (cdr segs)))
+            (if (or (null rx) (null rw))
+              (cons nil "cannot apply --gc-size: missing ELF64 PT_LOAD segments")
+              (let* ((rw-off (car rw))
+                     (rw-sz (cdr rw))
+                     (semi-rel (xac-elf-find-semi (xac-elf-semi-seg fd rw-off rw-sz is-a64) is-a64)))
+                (if (fx< semi-rel 0)
+                  (cons nil "cannot apply --gc-size: rt_semi_size slot not found in ELF64 image")
+                  (let* ((sz (xac-clamp-elf-gc-size gcsz-s is-a64))
+                         (sz-bytes (bytes-concat (list (bytes-u32 (fxand sz 4294967295)) (bytes-u32 0))))
+                         (w1 (fd-pwrite fd sz-bytes (fx+ rw-off semi-rel))))
+                    (cond
+                      ((not (fx= w1 8))
+                       (cons nil "cannot apply --gc-size: failed writing rt_semi_size"))
+                      ((not is-a64) (cons t ""))
+                      (t
+                       (let* ((entry-off (fx+ (car rx) (fx- e-entry (cdr rx))))
+                              (chunk (fd-pread fd 256 entry-off))
+                              (mrel (if (fx= (xac-elf-find-a64-movz chunk 56) 56) 56 (xac-elf-find-a64-movz chunk 0))))
+                         (if (fx< mrel 0)
+                           (cons nil "cannot apply --gc-size: AArch64 _start nursery immediate not found")
+                           (let* ((k (fxshr sz 16))
+                                  (insn (fxor 3533701141 (fxshl (fxand k 65535) 5)))
+                                  (w2 (fd-pwrite fd (bytes-u32 insn) (fx+ entry-off mrel))))
+                             (if (fx= w2 4) (cons t "")
+                               (cons nil "cannot apply --gc-size: failed writing AArch64 _start nursery immediate")))))))))))))))))
+
+;; Propagate compile-time `--gc-size` into a staged ELF64 executable without altering file permissions.
+;; Uses portable `fd-open` flags 66 = O_RDWR (2) | O_NOFOLLOW (64) (`O_CREAT` is bit 4 in `rt_w1f_flags`).
+(def xac-patch-elf-gc-size ((bin-path str) (gcsz-s str)) -> (xac-Result str) (!fs !try)
+  (let ((fd (fd-open bin-path 66 0)))
+    (if (fx< fd 0)
+      (cons nil (cat "cannot open staged ELF for --gc-size propagation: " bin-path))
+      (let* ((tr (xa-try (lambda () -> (xac-Result str) (xac-patch-elf-gc-size-fd fd gcsz-s))))
+             (_cl (fd-close fd)))
+        (if (eq (at tr 0) 'ok)
+          (at tr 1)
+          (cons nil (cat "failed applying --gc-size to ELF64 output: " (str (at tr 1)))))))))
 
 ;; Invoke ELF compilation, verify the non-empty staged regular output file via lstat, and publish it with known byte size.
 (def xac-build-elf-as ((opts xac-Opts) (compiler str) (bin-path str) (bname str) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !exec !try)
@@ -442,7 +614,11 @@
             (progn
               (xac-forward-io out err)
               (xac-err "compiler produced no output")))
-          (xac-finish-build-sized opts bin-path bname err t0 emit-ok (nth 0 st)))))))
+          (let* ((gcsz-s (get opts "gc-size"))
+                 (pr (if (xac-pos-uint-str gcsz-s) (xac-patch-elf-gc-size bin-path gcsz-s) (cons t ""))))
+            (if (null (car pr))
+              (xac-err-opts opts "compile" (cdr pr) 1 t0)
+              (xac-finish-build-sized opts bin-path bname err t0 emit-ok (nth 0 st)))))))))
 
 ;; Compile an Alien source or manifest to an x86-64 ELF64 binary under the `x86-64` backend label.
 (def xac-build-elf ((opts xac-Opts) (compiler str) (bin-path str) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !exec !try)
@@ -458,6 +634,9 @@
        (null (get opts "emit-air-l"))
        (null (get opts "xao-cache"))
        (null (get opts "gc-size"))
+       (null (get opts "verify-ir"))
+       ;; The daemon protocol has no FP-contraction slot; use the cold path for this mode.
+       (not (equal (get opts "fp-contract") "fast"))
        (null (get opts "profile"))
        (null (get opts "debug-info"))))
 
@@ -605,9 +784,12 @@
          (r2a (xac-push-opt-kv r2 "--gc-size" (get opts "gc-size")))
          (r2b (xac-push-opt-kv r2a "--emit-header" (get opts "emit-header")))
          (r2c (xac-push-opt-kv r2b "--emit-modulemap" (get opts "emit-modulemap")))
+         (r2s (xac-push-opt-flag r2c "--strict-c-abi" (get opts "strict-c-abi")))
          (lse-f (if (xac-any-a64-target-p opts) (xac-a64-lse-flag opts) nil))
-         (r2d (if (not (null lse-f)) (cons lse-f r2c) r2c))
-         (r3 (cons (if (get opts "o2") "-O2" "-O1") r2d))
+         (r2d (if (not (null lse-f)) (cons lse-f r2s) r2s))
+         (fpc (get opts "fp-contract"))
+         (r2e (if (null fpc) r2d (cons (cat "--fp-contract=" fpc) r2d)))
+         (r3 (cons (if (get opts "o2") "-O2" "-O1") r2e))
          (r4 (xac-push-opt-kv r3 "--file" (get opts "file"))))
     (reverse r4)))
 
@@ -634,13 +816,19 @@
                ((get opts "strict-types") (cons "--strict-types" r7))
                (t r7)))
          (r9 (cons (if (get opts "no-shake") "--no-shake" "--shake") r8))
-         (r10 (xac-push-opt-flag r9 "--check-contracts" (get opts "check-contracts")))
+         (r10 (xac-push-opt-flag
+                (xac-push-opt-flag
+                  (xac-push-opt-flag r9 "--strict-c-abi" (get opts "strict-c-abi"))
+                  "--check-contracts" (get opts "check-contracts"))
+                "--verify-ir" (get opts "verify-ir")))
          (lse-f (xac-a64-lse-flag opts))
-         (r10a (if (not (null lse-f)) (cons lse-f r10) r10))
+         (r10a (xac-push-wasm-flags opts (if (not (null lse-f)) (cons lse-f r10) r10)))
+         (fpc (get opts "fp-contract"))
+         (r10b (if (null fpc) r10a (cons (cat "--fp-contract=" fpc) r10a)))
          (man (get opts "manifest"))
          (r11 (if (not (null man))
-                (xac-push-opt-kv r10a "--aln-manifest" man)
-                (xac-push-opt-kv r10a "--file" (get opts "file")))))
+                (xac-push-opt-kv r10b "--aln-manifest" man)
+                (xac-push-opt-kv r10b "--file" (get opts "file")))))
     (reverse (xac-debug-obj-flags (get opts "debug-parts") r11))))
 
 ;; Prefix each item in a reversed list with pfx in original CLI order (e.g. "-L" or "-l").
@@ -1006,11 +1194,11 @@
                           ((and (get opts "acr") (null destination)) nil)
                           (t t)))
                (res (cond
+                      ((get opts "xao-cache")
+                       (cons (xac-build-xao opts compiler self-dir staged t0 emit-ok) "xao"))
                       ((and (get opts "acr") (null (get opts "acr-fastpath")))
                        (let ((bname (if (xac-a64-target-p opts) "acr-a64" "acr")))
                          (cons (xac-build-elf-as opts compiler staged bname t0 emit-ok) bname)))
-                      ((get opts "xao-cache")
-                       (cons (xac-build-xao opts compiler self-dir staged t0 emit-ok) "xao"))
                       ((xac-a64-target-p opts)
                        (cons (xac-build-elf-as opts compiler staged "aarch64" t0 emit-ok) "aarch64"))
                       ((and (xac-fast-eligible-p opts)
@@ -1022,7 +1210,8 @@
                (used-backend (cdr res)))
           (if (fx= brc -2)
             (let* ((xfiles (get opts "xao-files"))
-                   (fb-file (if (pairp xfiles) (car xfiles) (get opts "file")))
+                   (multi-x (and (pairp xfiles) (pairp (cdr xfiles))))
+                   (fb-file (if (and (pairp xfiles) (not multi-x)) (car xfiles) (get opts "file")))
                    (fb-opts (put (del (del (del (del opts "xao-cache") "auto-xao") "xao-files") "xao-nan-fallback")
                               "file" fb-file)))
               (cond
@@ -1030,7 +1219,9 @@
                 ((not (null staged-file))
                  (let ((_ (xa-try (lambda () (sys-unlink staged-file))))) nil))
                 (t nil))
-              (xac-do-compile-with fb-opts compiler self-dir t0))
+              (if multi-x
+                (xac-do-compile-file fb-opts fb-file compiler self-dir t0)
+                (xac-do-compile-with fb-opts compiler self-dir t0)))
             (let* ((run-path (or destination (if (equal used-backend "daemon") fast-staged staged)))
                    (rc (if (fx= brc 0)
                          (xac-run-built opts run-path (null destination) used-backend t0)
@@ -1363,9 +1554,21 @@
               "__acr" "acr-" "acr_" "unix-" "node-" "future" "pmap" "pfold" "par-run" "par-let"
               "proc-" "sys-exec" "read-line" "mmap-file" "xa-jit")))))
 
+;; Extract canonical manifest-safe file paths from resolved `(path . src)` pairs, returning nil if any path has CR/LF.
+(def- xac-xao-pair-paths-loop ((pairs (list xac-StrPair)) (acc xac-StrList)) -> any (!fs-ro !exec !try)
+  (if (null pairs)
+    (reverse acc)
+    (let* ((raw (car (car pairs)))
+           (p (or (xac-realpath raw) raw)))
+      (if (or (fx>= (string-find p "\n" 0) 0) (fx>= (string-find p "\r" 0) 0))
+        nil
+        (xac-xao-pair-paths-loop (cdr pairs) (cons p acc))))))
+
 ;; Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
 (def- xac-do-compile-file-ex ((opts xac-Opts) (file-p str) (compiler str) (self-dir str) (t0 i64) (lib-ok bool)) -> i64 (!io !fs !net !exec !try)
-  (let* ((acr-fp (and (get opts "acr")
+  (let* ((want-xao (or (not (null (get opts "xao-cache"))) (not (null (get opts "auto-xao")))))
+         (acr-fp (and (get opts "acr")
+                      (not want-xao)
                       (null (get opts "acr-coop"))
                       (null (get opts "acr-rt-qos"))
                       (null (get opts "acr-workers"))
@@ -1390,12 +1593,16 @@
               ((eq (car dres) 'err)
                (xac-err-opts eff-opts "compile" (cdr dres) 1 t0))
               ((eq (car dres) 'direct)
-               (xac-do-compile-with (put (put eff-opts "xao-files" (list file-p)) "xao-nan-fallback" t) compiler self-dir t0))
+               (let ((abs-f (or (xac-realpath file-p) file-p)))
+                 (xac-do-compile-with (put (put eff-opts "xao-files" (list abs-f)) "xao-nan-fallback" t) compiler self-dir t0)))
               (t
-               (let ((bsrc (xac-concat-pair-contents-loop (cdr dres) nil)))
-                 (xac-let-ok-with (e (xac-err-opts eff-opts "compile" e 1 t0))
-                   ((cached (xac-ensure-bundle-cached xao-dir bsrc)))
-                   (xac-do-compile-with (put (put (put eff-opts "orig-file" (xac-orig-label eff-opts "file")) "xao-files" (list cached)) "xao-nan-fallback" t) compiler self-dir t0))))))))
+               (let ((xpaths (xac-xao-pair-paths-loop (cdr dres) nil)))
+                 (if (not (null xpaths))
+                   (xac-do-compile-with (put (put (put eff-opts "orig-file" (xac-orig-label eff-opts "file")) "xao-files" xpaths) "xao-nan-fallback" t) compiler self-dir t0)
+                   (let ((bsrc (xac-concat-pair-contents-loop (cdr dres) nil)))
+                     (xac-let-ok-with (e (xac-err-opts eff-opts "compile" e 1 t0))
+                       ((cached (xac-ensure-bundle-cached xao-dir bsrc)))
+                       (xac-do-compile-with (put (put (put eff-opts "orig-file" (xac-orig-label eff-opts "file")) "xao-files" (list cached)) "xao-nan-fallback" t) compiler self-dir t0))))))))))
       (xac-let-tagged (e (xac-err-opts eff-opts "compile" e 1 t0))
         'bundled work-path bpair (xac-prepare-bundled-file-ex eff-opts file-p lib-ok self-dir (cons nil compiler))
         (let ((opts-w (put (put eff-opts "orig-file" (xac-orig-label eff-opts "file")) "file" work-path)))
@@ -1647,6 +1854,10 @@
          (e6 (if e5 e5 (xac-validate-out-path opts "--emit-modulemap" mm compiler))))
     (cond
       ((not (null e6)) e6)
+      ((and (xac-wasm-flags-p opts) (not (and (xac-wasm-target-p opts) (not (null out-obj)))))
+       "--wasm-* flags require --target wasm32-unknown-unknown or wasm32-wasi with --out-obj <path.wasm>")
+      ((and (get opts "wasm-import-memory") (not (equal (get opts "target") "wasm32-unknown-unknown")))
+       "--wasm-import-memory requires --target wasm32-web (wasm32-unknown-unknown)")
       ((not (null (xac-soname-err opts))) (xac-soname-err opts))
       ((and (not (null hdr)) (not (null primary))
             (or (equal hdr primary) (xac-output-alias-p hdr primary)))
@@ -2024,3 +2235,16 @@
         ((and (fx= cc 92) (fx< (fx+ idx 1) n))
          (xac-skip-str-bytes s (fx+ idx 2) n))
         (t (xac-skip-str-bytes s (fx+ idx 1) n))))))
+
+;; Forward the opt-in wasm32 flags onto a reversed compiler argv; the preset goes first so an explicit
+;; --wasm-min-pages after it still overrides its page floor.
+(def xac-push-wasm-flags ((opts xac-Opts) (rev xac-StrList)) -> xac-StrList
+  (let* ((r0 (xac-push-opt-flag rev "--wasm-embedded" (get opts "wasm-embedded")))
+         (r1 (xac-push-opt-flag r0 "--wasm-no-eh" (get opts "wasm-no-eh")))
+         (r2 (xac-push-opt-flag r1 "--wasm-no-simd" (get opts "wasm-no-simd")))
+         (r3 (xac-push-opt-flag r2 "--wasm-no-tail-call" (get opts "wasm-no-tail-call")))
+         (r4 (xac-push-opt-flag r3 "--wasm-compact" (get opts "wasm-compact")))
+         (r5 (xac-push-opt-flag r4 "--wasm-strip" (get opts "wasm-strip")))
+         (r6 (xac-push-opt-flag r5 "--wasm-import-memory" (get opts "wasm-import-memory")))
+         (r7 (xac-push-opt-kv r6 "--wasm-min-pages" (get opts "wasm-min-pages"))))
+    (xac-push-opt-kv r7 "--wasm-max-pages" (get opts "wasm-max-pages"))))

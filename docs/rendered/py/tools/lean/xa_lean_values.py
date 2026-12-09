@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 186 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 188 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1204,7 +1204,15 @@ def xal_builtin_ternary(op):
     elif al_equal(__xar_case_k, sym("u8-vec-find")):
         return "aU8VecFind"
     else:
-        return None
+        return xal_bytes_builtin_ternary(op)
+
+# Maps 4-argument pure Alien builtins to their corresponding Lean `AVal` prelude function names.
+def xal_builtin_quaternary(op):
+    return xal_bytes_builtin_quaternary(op)
+
+# Maps 5-argument pure Alien builtins to their corresponding Lean `AVal` prelude function names.
+def xal_builtin_quinary(op):
+    return xal_bytes_builtin_quinary(op)
 
 # Emits deduplicated in-scope bound variable values so distinct closures carry distinct captured environments.
 def xal_emit_lambda_capture_vals(bvars, seen, int_vars, acc):
@@ -1418,6 +1426,10 @@ def xal_emit_expr_call(hd, args, nf, int_vars, tenv, bvars):
         return ("(" + xal_builtin_binary(hd) + " " + xal_emit_expr(nth(0, args), nf, int_vars, tenv, bvars) + " " + xal_emit_expr(nth(1, args), nf, int_vars, tenv, bvars) + ")")
     elif ((not (xal_builtin_ternary(hd) is None)) and al_num_eq(xal_proper_list_len(args), 3)):
         return ("(" + xal_builtin_ternary(hd) + " " + xal_emit_expr(nth(0, args), nf, int_vars, tenv, bvars) + " " + xal_emit_expr(nth(1, args), nf, int_vars, tenv, bvars) + " " + xal_emit_expr(nth(2, args), nf, int_vars, tenv, bvars) + ")")
+    elif ((not (xal_builtin_quaternary(hd) is None)) and al_num_eq(xal_proper_list_len(args), 4)):
+        return ("(" + xal_builtin_quaternary(hd) + " " + xal_emit_expr(nth(0, args), nf, int_vars, tenv, bvars) + " " + xal_emit_expr(nth(1, args), nf, int_vars, tenv, bvars) + " " + xal_emit_expr(nth(2, args), nf, int_vars, tenv, bvars) + " " + xal_emit_expr(nth(3, args), nf, int_vars, tenv, bvars) + ")")
+    elif ((not (xal_builtin_quinary(hd) is None)) and al_num_eq(xal_proper_list_len(args), 5)):
+        return ("(" + xal_builtin_quinary(hd) + " " + xal_emit_expr(nth(0, args), nf, int_vars, tenv, bvars) + " " + xal_emit_expr(nth(1, args), nf, int_vars, tenv, bvars) + " " + xal_emit_expr(nth(2, args), nf, int_vars, tenv, bvars) + " " + xal_emit_expr(nth(3, args), nf, int_vars, tenv, bvars) + " " + xal_emit_expr(nth(4, args), nf, int_vars, tenv, bvars) + ")")
     elif al_truthy((
         lambda vmap:
             (
@@ -1863,7 +1875,8 @@ def xal_type_kind_in(ty, tp_env, smap, dmap, allow_aval):
                     al_eq(ik, sym("str")) or
                     al_eq(ik, sym("float")) or
                     al_eq(ik, sym("sym")) or
-                    al_truthy(xal_t12_symset_kind_p(ik)))):
+                    al_truthy(xal_t12_symset_kind_p(ik)) or
+                    al_truthy(xal_t21a_nt_opt_inner_p(ik, smap)))):
                 return [sym("opt"), ik]
             else:
                 return None

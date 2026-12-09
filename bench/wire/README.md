@@ -19,12 +19,18 @@ Replace `0` with the chosen CPU. Pass `-` instead of the reference executable to
 
 Each fixture describes 3,600 synthetic telemetry events with variable-length binary attachments and a mix of ASCII and multilingual route names. The fixture writer emits prescribed wire bytes without using the codecs under test.
 
-| Workload | Input bytes | Operation |
-|---|---:|---|
-| `protobuf` | 2,944,595 | Schema-guided decode and deterministic encode of a batch with nested messages, varints, signed zigzag, fixed32, fixed64, doubles and packed uint32 samples. |
-| `msgpack` | 2,802,275 | Decode and minimal re-encode an array of ordered RPC maps with nested arrays, integers, floats, booleans, nil, text and binary. |
-| `cbor` | 2,822,831 | Decode a tagged batch with indefinite arrays and maps, then emit Core Deterministic CBOR. |
-| `cbor-det` | 2,815,632 | Strict deterministic decode and re-encode of the canonical representation of that same batch. |
+- **`protobuf`:**
+  - **Input bytes:** 2,944,595
+  - **Operation:** Schema-guided decode and deterministic encode of a batch with nested messages, varints, signed zigzag, fixed32, fixed64, doubles and packed uint32 samples.
+- **`msgpack`:**
+  - **Input bytes:** 2,802,275
+  - **Operation:** Decode and minimal re-encode an array of ordered RPC maps with nested arrays, integers, floats, booleans, nil, text and binary.
+- **`cbor`:**
+  - **Input bytes:** 2,822,831
+  - **Operation:** Decode a tagged batch with indefinite arrays and maps, then emit Core Deterministic CBOR.
+- **`cbor-det`:**
+  - **Input bytes:** 2,815,632
+  - **Operation:** Strict deterministic decode and re-encode of the canonical representation of that same batch.
 
 Each arm materializes decoded scalars and container structure before emission. C, Rust and Go use compact preorder tapes, and Node and Python use trees. Blobs and UTF-8-validated text may borrow the input. The comparison codecs are intentionally **fixture-subset implementations**, not substitutes for full protocol libraries: for example, they require ordered, unique text keys, and the CBOR float subset is binary64 values that need all 64 bits. They do not implement all the compatibility and resource-limit checks performed by Alien's public codecs. The Proto arm is schema-guided for the declared benchmark fields; the reference arms do not parse or reflect on arbitrary `.proto` files.
 

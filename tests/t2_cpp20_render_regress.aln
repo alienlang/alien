@@ -56,18 +56,29 @@
          (fx< ms 500)
          (s/contains (read-file cpp-path) "p.x->x->x"))))
 
-;; Verify `examples/macros_demo.aln` renders without non-local capture-defaults (`[&]` at namespace scope).
+;; Verify `examples/macros_demo.aln` renders native newtype + optional narrowing cleanly, a top-level expression
+;; emits `[]` (never `[&]`) namespace init, and `lib/str.aln` fails closed on C++ i64/int Convert erasure collision.
 (def- cr-check-macros-demo ((render str) (dir str)) -> bool (!fs !exec)
   (let* ((cpp-path (sh/path-join dir "macros_demo.cpp"))
-         (rr (sh/exec-cmd (list render "--lang" "cpp" "--out" cpp-path "examples/macros_demo.aln") "")))
-    (if (not (fx= (at rr 0) 0))
+         (rr (sh/exec-cmd (list render "--lang" "cpp" "--out" cpp-path "examples/macros_demo.aln") ""))
+         (init-aln (sh/path-join dir "ns_init.aln"))
+         (init-cpp (sh/path-join dir "ns_init.cpp"))
+         (_wi (write-file init-aln "(def inc1 ((x i64)) -> i64 (+ x 1))\n(inc1 41)\n"))
+         (ri (sh/exec-cmd (list render "--lang" "cpp" "--out" init-cpp init-aln) ""))
+         (rs (sh/exec-cmd (list render "--lang" "cpp" "lib/str.aln") "")))
+    (if (or (not (fx= (at rr 0) 0)) (not (fx= (at ri 0) 0)))
       nil
-      (let ((out (read-file cpp-path)))
-        (and (s/contains out "static const int xar_init_")
-             (s/contains out "= []() -> int {")
+      (let ((out (read-file cpp-path))
+            (iout (read-file init-cpp)))
+        (and (s/contains out "struct Score {")
              (not (s/contains out "= [&]() -> int {"))
              (s/contains out "return std::nullopt;")
-             (s/contains out "return (*v);"))))))
+             (s/contains out "return (*v);")
+             (s/contains iout "static const int xar_init_")
+             (s/contains iout "= []() -> int {")
+             (not (s/contains iout "= [&]() -> int {"))
+             (not (fx= (at rs 0) 0))
+             (s/contains (at rs 2) "collide after erasure in cpp"))))))
 
 ;; Compile and execute a comprehensive C-C1..C-M4 Alien program under `cxx -std=c++20 -Wall -Wextra -Werror`.
 (def- cr-check-exec-suite ((render str) (cxx str) (dir str) (tag str)) -> bool (!io !fs !exec)
@@ -202,7 +213,7 @@
   (let* ((render (sh/abs-path "build/alien-render"))
          (gpp (cr-find-cxx "g++"))
          (clangpp (cr-find-cxx "clang++"))
-         (repo-files (list "lib/result.aln" "lib/str.aln" "lib/acr_net.aln"
+         (repo-files (list "lib/result.aln" "examples/linear_vecn_par_demo.aln" "lib/acr_net.aln"
                            "tests/regress/opus_r6_datasys_gc_pairs.aln" "examples/hello_pure.aln"
                            "examples/multicore_actors.aln" "examples/tcp_actors.aln" "bench/mini_alien.aln")))
     (if (not (sh/exec-p render))

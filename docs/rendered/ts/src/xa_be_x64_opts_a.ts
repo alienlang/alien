@@ -336,8 +336,13 @@ export function xaBeX64LvStep(ins: unknown, live: unknown, lblToBid: unknown, li
     }
     case 196n:
     case 197n:
+    case 210n:
     {
       return (live | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n)))));
+    }
+    case 211n:
+    {
+      return (live | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n)))));
     }
     case 52n:
     {
@@ -369,6 +374,7 @@ export function xaBeX64LvStep(ins: unknown, live: unknown, lblToBid: unknown, li
     }
     case 65n:
     case 66n:
+    case 238n:
     {
       return (live | (5n | al_wrap((1n << (head(tail(ins)) & 63n)))));
     }
@@ -510,6 +516,21 @@ export function xaBeX64LvStep(ins: unknown, live: unknown, lblToBid: unknown, li
     case 206n:
     case 208n:
     case 209n:
+    case 212n:
+    case 213n:
+    case 214n:
+    case 215n:
+    case 216n:
+    case 217n:
+    case 218n:
+    case 219n:
+    case 220n:
+    case 221n:
+    case 222n:
+    case 223n:
+    case 224n:
+    case 225n:
+    case 226n:
     {
       return live;
     }
@@ -616,6 +637,21 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: unknown, k: unknown, callAr
       case 206n:
       case 208n:
       case 209n:
+      case 212n:
+      case 213n:
+      case 214n:
+      case 215n:
+      case 216n:
+      case 217n:
+      case 218n:
+      case 219n:
+      case 220n:
+      case 221n:
+      case 222n:
+      case 223n:
+      case 224n:
+      case 225n:
+      case 226n:
       {
         return xaBeX64LvBodyUd(rem, u, k, callArityM);
       }
@@ -809,6 +845,7 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: unknown, k: unknown, callAr
       }
       case 65n:
       case 66n:
+      case 238n:
       {
         return xaBeX64LvBodyUd(rem, (u | (5n | al_wrap((1n << (head(tail(ins)) & 63n))))), k, callArityM);
       }
@@ -858,8 +895,13 @@ export function xaBeX64LvBodyUd(revBody: unknown, u: unknown, k: unknown, callAr
       }
       case 196n:
       case 197n:
+      case 210n:
       {
         return xaBeX64LvBodyUd(rem, (u | (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))))), k, callArityM);
+      }
+      case 211n:
+      {
+        return xaBeX64LvBodyUd(rem, (u | (al_wrap((1n << (head(tail(ins)) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))))), k, callArityM);
       }
       default:
       {
@@ -1807,8 +1849,17 @@ export function xaBeX64LvScRwMask(ins: unknown, off: unknown): unknown {
     }
     case 196n:
     case 197n:
+    case 210n:
     {
       return (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))));
+    }
+    case 211n:
+    {
+      if (((nth(1n, ins) === 5n) || (nth(2n, ins) === 5n))) {
+        return -1n;
+      } else {
+        return (al_wrap((1n << (nth(1n, ins) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))));
+      }
     }
     case 148n:
     {
@@ -2146,8 +2197,13 @@ function xaBeX64LvStraightRwMask(ins: unknown): unknown {
     }
     case 196n:
     case 197n:
+    case 210n:
     {
       return (al_wrap((1n << (nth(2n, ins) & 63n))) | al_wrap((1n << (nth(3n, ins) & 63n))));
+    }
+    case 211n:
+    {
+      return (al_wrap((1n << (nth(1n, ins) & 63n))) | al_wrap((1n << (nth(2n, ins) & 63n))));
     }
     case 76n:
     case 145n:
@@ -3534,13 +3590,21 @@ function xaBeX64DdbIndex(xs: unknown, afterTerm: unknown, allM: unknown, addrM: 
       case 6n:
       {
         const l = nth(2n, ins);
-        return xaBeX64DdbIndex(rest, null, ((al_truthy(xaBeX64PeepLocalLblP(l)) && (!allM.has(l))) ? mapPut(allM, l, true) : allM), addrM, dead, tramps);
+        return xaBeX64DdbIndex(rest, null, ((al_truthy(xaBeX64PeepLocalLblP(l)) && (!allM.has(l))) ? mapPut(allM, l, true) : allM), addrM, (
+          (al_truthy(afterTerm) && ((dead === null) || (!(al_eq(head(dead), sym("unlabeled-dead"))))))
+            ? cons(sym("unlabeled-dead"), dead)
+            : dead
+        ), tramps);
       }
       case 7n:
       case 8n:
       {
         const l = nth(1n, ins);
-        return xaBeX64DdbIndex(rest, true, ((al_truthy(xaBeX64PeepLocalLblP(l)) && (!allM.has(l))) ? mapPut(allM, l, true) : allM), addrM, dead, tramps);
+        return xaBeX64DdbIndex(rest, true, ((al_truthy(xaBeX64PeepLocalLblP(l)) && (!allM.has(l))) ? mapPut(allM, l, true) : allM), addrM, (
+          (al_truthy(afterTerm) && ((dead === null) || (!(al_eq(head(dead), sym("unlabeled-dead"))))))
+            ? cons(sym("unlabeled-dead"), dead)
+            : dead
+        ), tramps);
       }
       case 15n:
       case 16n:
@@ -3548,13 +3612,21 @@ function xaBeX64DdbIndex(xs: unknown, afterTerm: unknown, allM: unknown, addrM: 
       case 47n:
       {
         const l = ((op <= 16n) ? nth(2n, ins) : nth(1n, ins));
-        return xaBeX64DdbIndex(rest, null, ((al_truthy(xaBeX64PeepLocalLblP(l)) && (!allM.has(l))) ? mapPut(allM, l, true) : allM), ((al_truthy(xaBeX64PeepLocalLblP(l)) && (!addrM.has(l))) ? mapPut(addrM, l, true) : addrM), dead, tramps);
+        return xaBeX64DdbIndex(rest, null, ((al_truthy(xaBeX64PeepLocalLblP(l)) && (!allM.has(l))) ? mapPut(allM, l, true) : allM), ((al_truthy(xaBeX64PeepLocalLblP(l)) && (!addrM.has(l))) ? mapPut(addrM, l, true) : addrM), (
+          (al_truthy(afterTerm) && ((dead === null) || (!(al_eq(head(dead), sym("unlabeled-dead"))))))
+            ? cons(sym("unlabeled-dead"), dead)
+            : dead
+        ), tramps);
       }
       case 21n:
       case 60n:
       case 75n:
       {
-        return xaBeX64DdbIndex(rest, true, allM, addrM, dead, tramps);
+        return xaBeX64DdbIndex(rest, true, allM, addrM, (
+          (al_truthy(afterTerm) && ((dead === null) || (!(al_eq(head(dead), sym("unlabeled-dead"))))))
+            ? cons(sym("unlabeled-dead"), dead)
+            : dead
+        ), tramps);
       }
       case 51n:
       case 191n:
@@ -3563,7 +3635,11 @@ function xaBeX64DdbIndex(xs: unknown, afterTerm: unknown, allM: unknown, addrM: 
       }
       default:
       {
-        return xaBeX64DdbIndex(rest, null, allM, addrM, dead, tramps);
+        return xaBeX64DdbIndex(rest, null, allM, addrM, (
+          (al_truthy(afterTerm) && ((dead === null) || (!(al_eq(head(dead), sym("unlabeled-dead"))))))
+            ? cons(sym("unlabeled-dead"), dead)
+            : dead
+        ), tramps);
       }
     }
   }
@@ -3619,22 +3695,31 @@ function xaBeX64DdbIndexBs(xs: unknown, afterTerm: unknown, allM: unknown, sb: b
       {
         const l = (((op === 5n) || (op === 6n) || (op === 15n) || (op === 16n)) ? nth(2n, ins) : nth(1n, ins));
         const termP = (al_bool((op === 7n)) || al_bool((op === 8n)));
+        const dead1 = (
+          (al_truthy(afterTerm) && ((dead === null) || (!(al_eq(head(dead), sym("unlabeled-dead"))))))
+            ? cons(sym("unlabeled-dead"), dead)
+            : dead
+        );
         const addrM1 = (
           ((op === 15n) || (op === 16n) || (op === 17n) || (op === 47n))
             ? ((al_truthy(xaBeX64PeepLocalLblP(l)) && (!addrM.has(l))) ? mapPut(addrM, l, true) : addrM)
             : addrM
         );
         if ((numberp(l) && (l >= lo) && (l <= hi))) {
-          return xaBeX64DdbIndexBs(rest, termP, allM, i64VecSet(sb, al_wrap((l - lo)), 1n), lo, hi, addrM1, dead, tramps);
+          return xaBeX64DdbIndexBs(rest, termP, allM, i64VecSet(sb, al_wrap((l - lo)), 1n), lo, hi, addrM1, dead1, tramps);
         } else {
-          return xaBeX64DdbIndexBs(rest, termP, ((al_truthy(xaBeX64PeepLocalLblP(l)) && (!allM.has(l))) ? mapPut(allM, l, true) : allM), sb, lo, hi, addrM1, dead, tramps);
+          return xaBeX64DdbIndexBs(rest, termP, ((al_truthy(xaBeX64PeepLocalLblP(l)) && (!allM.has(l))) ? mapPut(allM, l, true) : allM), sb, lo, hi, addrM1, dead1, tramps);
         }
       }
       case 21n:
       case 60n:
       case 75n:
       {
-        return xaBeX64DdbIndexBs(rest, true, allM, sb, lo, hi, addrM, dead, tramps);
+        return xaBeX64DdbIndexBs(rest, true, allM, sb, lo, hi, addrM, (
+          (al_truthy(afterTerm) && ((dead === null) || (!(al_eq(head(dead), sym("unlabeled-dead"))))))
+            ? cons(sym("unlabeled-dead"), dead)
+            : dead
+        ), tramps);
       }
       case 51n:
       case 191n:
@@ -3643,7 +3728,11 @@ function xaBeX64DdbIndexBs(xs: unknown, afterTerm: unknown, allM: unknown, sb: b
       }
       default:
       {
-        return xaBeX64DdbIndexBs(rest, null, allM, sb, lo, hi, addrM, dead, tramps);
+        return xaBeX64DdbIndexBs(rest, null, allM, sb, lo, hi, addrM, (
+          (al_truthy(afterTerm) && ((dead === null) || (!(al_eq(head(dead), sym("unlabeled-dead"))))))
+            ? cons(sym("unlabeled-dead"), dead)
+            : dead
+        ), tramps);
       }
     }
   }
@@ -4104,6 +4193,22 @@ export function xaBeX64DssScan(xs: unknown, usedM: unknown): unknown {
           return xaBeX64DssScan(tail(xs), usedM);
         }
       }
+      case 210n:
+      {
+        if (((nth(2n, ins) === 5n) || (nth(3n, ins) === 5n))) {
+          return sym("bail");
+        } else {
+          return xaBeX64DssScan(tail(xs), usedM);
+        }
+      }
+      case 211n:
+      {
+        if (((nth(1n, ins) === 5n) || (nth(2n, ins) === 5n))) {
+          return sym("bail");
+        } else {
+          return xaBeX64DssScan(tail(xs), usedM);
+        }
+      }
       default:
       {
         return xaBeX64DssScan(tail(xs), usedM);
@@ -4395,6 +4500,23 @@ export function xaBeX64LeaCse(xs: unknown, ref: unknown, lm: unknown, acc: unkno
         case 206n:
         case 208n:
         case 209n:
+        case 210n:
+        case 211n:
+        case 212n:
+        case 213n:
+        case 214n:
+        case 215n:
+        case 216n:
+        case 217n:
+        case 218n:
+        case 219n:
+        case 220n:
+        case 221n:
+        case 222n:
+        case 223n:
+        case 224n:
+        case 225n:
+        case 226n:
         {
           return true;
         }
@@ -4863,6 +4985,7 @@ function xaBeX64FcsWriteCsMask(ins: unknown): unknown {
     case 64n:
     case 65n:
     case 66n:
+    case 238n:
     case 71n:
     case 75n:
     case 79n:
@@ -4970,6 +5093,23 @@ function xaBeX64FcsWriteCsMask(ins: unknown): unknown {
     case 206n:
     case 208n:
     case 209n:
+    case 210n:
+    case 211n:
+    case 212n:
+    case 213n:
+    case 214n:
+    case 215n:
+    case 216n:
+    case 217n:
+    case 218n:
+    case 219n:
+    case 220n:
+    case 221n:
+    case 222n:
+    case 223n:
+    case 224n:
+    case 225n:
+    case 226n:
     {
       return 0n;
     }
@@ -5248,7 +5388,12 @@ function xaBeX64FcsValidate(xs: unknown, cands: unknown, saveM: unknown): unknow
       return new Map();
     } else if (((op === 148n) && ((nth(2n, ins) === 5n) || (nth(3n, ins) === 5n)))) {
       return new Map();
-    } else if ((((op === 41n) || (op === 43n) || (op === 45n) || (op === 188n) || (op === 190n)) &&
+    } else if ((((op === 41n) ||
+        (op === 43n) ||
+        (op === 45n) ||
+        (op === 188n) ||
+        (op === 190n) ||
+        (op === 211n)) &&
       ((nth(1n, ins) === 5n) || (nth(2n, ins) === 5n)))) {
       return new Map();
     } else {
@@ -5442,6 +5587,7 @@ function xaBeX64FcsSubstIns(ins: unknown, dupM: unknown): unknown {
     case 64n:
     case 65n:
     case 66n:
+    case 238n:
     case 67n:
     case 138n:
     case 207n:
@@ -5818,6 +5964,7 @@ function xaBeX64CrfRw11(ins: unknown, cs: unknown, saveOff: unknown): unknown {
       case 64n:
       case 65n:
       case 66n:
+      case 238n:
       case 142n:
       {
         return xaBeX64CrfRd(nth(1n, ins), cs);

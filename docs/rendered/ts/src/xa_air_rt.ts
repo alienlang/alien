@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 155 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -664,34 +664,103 @@ export function xaAirRtNogcExtP(fnm: unknown): unknown {
   return (
     al_equal(fnm, "rt_sha256_blocks_shani") ||
     (
-      al_equal(fnm, "rt_crc32c_hw") ||
+      al_equal(fnm, "rt_sha1_blocks_shani") ||
       (
-        al_equal(fnm, "rt_aead_hw_probe") ||
+        al_equal(fnm, "rt_crc32c_hw") ||
         (
-          al_equal(fnm, "rt_aead_aes128_ecb_hw") ||
+          al_equal(fnm, "rt_aead_hw_probe") ||
           (
-            al_equal(fnm, "rt_aead_aes128_gcm_hw") ||
+            al_equal(fnm, "rt_aead_aes128_ecb_hw") ||
             (
-              al_equal(fnm, "rt_aead_aes256_gcm_hw") ||
+              al_equal(fnm, "rt_aead_aes128_gcm_hw") ||
               (
-                al_equal(fnm, "rt_aead_chacha20_avx2") ||
+                al_equal(fnm, "rt_aead_aes256_gcm_hw") ||
                 (
-                  al_equal(fnm, "rt_sha512_hw_probe") ||
+                  al_equal(fnm, "rt_aead_chacha20_avx2") ||
                   (
-                    al_equal(fnm, "rt_sha512_blocks_hw") ||
+                    al_equal(fnm, "rt_aead_chacha20_avx512") ||
                     (
-                      al_equal(fnm, "rt_pqc_hw_probe") ||
+                      al_equal(fnm, "rt_aead_aes256_gcm_siv_hw") ||
                       (
-                        al_equal(fnm, "rt_keccak4x_hw") ||
+                        al_equal(fnm, "rt_sha512_hw_probe") ||
                         (
-                          al_equal(fnm, "rt_keccak1x_hw") ||
+                          al_equal(fnm, "rt_sha512_blocks_hw") ||
                           (
-                            al_equal(fnm, "rt_pqmul_avx2") ||
+                            al_equal(fnm, "rt_sha512_blocks_avx512") ||
                             (
-                              al_equal(fnm, "rt_ntt_avx2") ||
+                              al_equal(fnm, "rt_pqc_hw_probe") ||
                               (
-                                al_equal(fnm, "rt_ffi_bmi2_probe") ||
-                                (al_equal(fnm, "rt_ffi_leb128_dec_bmi2") || al_equal(fnm, "rt_ffi_leb128_enc_bmi2"))
+                                al_equal(fnm, "rt_keccak4x_hw") ||
+                                (
+                                  al_equal(fnm, "rt_keccak1x_hw") ||
+                                  (
+                                    al_equal(fnm, "rt_pqmul_avx2") ||
+                                    (
+                                      al_equal(fnm, "rt_ntt_avx2") ||
+                                      (
+                                        al_equal(fnm, "rt_ecc_hw_probe") ||
+                                        (
+                                          al_equal(fnm, "rt_fe25519_mul_hw") ||
+                                          (
+                                            al_equal(fnm, "rt_fe25519_sq_hw") ||
+                                            (
+                                              al_equal(fnm, "rt_p256_mont_mul_hw") ||
+                                              (
+                                                al_equal(fnm, "rt_p256_mont_sq_hw") ||
+                                                (
+                                                  al_equal(fnm, "rt_fe25519_add_hw") ||
+                                                  (
+                                                    al_equal(fnm, "rt_fe25519_sub_hw") ||
+                                                    (
+                                                      al_equal(fnm, "rt_p256_add_hw") ||
+                                                      (
+                                                        al_equal(fnm, "rt_p256_sub_hw") ||
+                                                        (
+                                                          al_equal(fnm, "rt_p256_dbl_hw") ||
+                                                          (
+                                                            al_equal(fnm, "rt_p256_madd_hw") ||
+                                                            (
+                                                              al_equal(fnm, "rt_fe25519_ed_dbl_hw") ||
+                                                              (
+                                                                al_equal(fnm, "rt_fe25519_ed_add_hw") ||
+                                                                (
+                                                                  al_equal(fnm, "rt_ecc_lookup_hw") ||
+                                                                  (
+                                                                    al_equal(fnm, "rt_modexp_hw_probe") ||
+                                                                    (
+                                                                      al_equal(fnm, "rt_mont_mul_hw") ||
+                                                                      (
+                                                                        al_equal(fnm, "rt_mont_sqr_hw") ||
+                                                                        (
+                                                                          al_equal(fnm, "rt_mont_gather_hw") ||
+                                                                          (
+                                                                            al_equal(fnm, "rt_mont_rmodn_hw") ||
+                                                                            (
+                                                                              al_equal(fnm, "rt_ffi_bmi2_probe") ||
+                                                                              (al_equal(fnm, "rt_ffi_leb128_dec_bmi2") || al_equal(fnm, "rt_ffi_leb128_enc_bmi2"))
+                                                                            )
+                                                                          )
+                                                                        )
+                                                                      )
+                                                                    )
+                                                                  )
+                                                                )
+                                                              )
+                                                            )
+                                                          )
+                                                        )
+                                                      )
+                                                    )
+                                                  )
+                                                )
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
                               )
                             )
                           )
@@ -721,28 +790,51 @@ export function xaAirRtDefaultSigs(): unknown {
   const m_8 = xaSbPut("rt_jit_invoke_tramp", ["val"], m_7);
   const m_9 = xaSbPut("rt_sb_longjmp", null, m_8);
   const m_10 = xaSbPut("rt_sha256_blocks_shani", null, m_9);
-  const m_11 = xaSbPut("rt_crc32c_hw", ["i64"], m_10);
-  const m_12 = xaSbPut("rt_aead_hw_probe", ["i64"], m_11);
-  const m_13 = xaSbPut("rt_aead_aes128_ecb_hw", ["i64"], m_12);
-  const m_14 = xaSbPut("rt_aead_aes128_gcm_hw", ["i64"], m_13);
-  const m_15 = xaSbPut("rt_aead_aes256_gcm_hw", ["i64"], m_14);
-  const m_16 = xaSbPut("rt_aead_chacha20_avx2", ["i64"], m_15);
-  const m_17 = xaSbPut("rt_sha512_hw_probe", ["i64"], m_16);
-  const m_18 = xaSbPut("rt_sha512_blocks_hw", ["i64"], m_17);
-  const m_19 = xaSbPut("rt_pqc_hw_probe", ["i64"], m_18);
-  const m_20 = xaSbPut("rt_keccak4x_hw", ["i64"], m_19);
-  const m_21 = xaSbPut("rt_keccak1x_hw", ["i64"], m_20);
-  const m_22 = xaSbPut("rt_pqmul_avx2", ["i64"], m_21);
-  const m_23 = xaSbPut("rt_ntt_avx2", ["i64"], m_22);
-  const m_24 = xaSbPut("rt_ffi_bmi2_probe", ["i64"], m_23);
-  const m_25 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["val"], m_24);
-  const m_26 = xaSbPut("rt_ffi_leb128_enc_bmi2", ["val"], m_25);
-  const m_27 = xaSbPut("rt_b_xa_try", ["val"], m_26);
-  const m_28 = xaSbPut("rt_unwind_return", null, m_27);
-  const m_29 = xaSbPut("rt_lib_run_init_on_tc", ["i64"], m_28);
-  const m_30 = xaSbPut("rt_restore_heap_regs", null, m_29);
-  const m_31 = xaSbPut("xa_init_program", null, m_30);
-  return m_31;
+  const m_11 = xaSbPut("rt_sha1_blocks_shani", null, m_10);
+  const m_12 = xaSbPut("rt_crc32c_hw", ["i64"], m_11);
+  const m_13 = xaSbPut("rt_aead_hw_probe", ["i64"], m_12);
+  const m_14 = xaSbPut("rt_aead_aes128_ecb_hw", ["i64"], m_13);
+  const m_15 = xaSbPut("rt_aead_aes128_gcm_hw", ["i64"], m_14);
+  const m_16 = xaSbPut("rt_aead_aes256_gcm_hw", ["i64"], m_15);
+  const m_17 = xaSbPut("rt_aead_chacha20_avx2", ["i64"], m_16);
+  const m_18 = xaSbPut("rt_aead_chacha20_avx512", ["i64"], m_17);
+  const m_19 = xaSbPut("rt_aead_aes256_gcm_siv_hw", ["i64"], m_18);
+  const m_20 = xaSbPut("rt_sha512_hw_probe", ["i64"], m_19);
+  const m_21 = xaSbPut("rt_sha512_blocks_hw", ["i64"], m_20);
+  const m_22 = xaSbPut("rt_sha512_blocks_avx512", ["i64"], m_21);
+  const m_23 = xaSbPut("rt_pqc_hw_probe", ["i64"], m_22);
+  const m_24 = xaSbPut("rt_keccak4x_hw", ["i64"], m_23);
+  const m_25 = xaSbPut("rt_keccak1x_hw", ["i64"], m_24);
+  const m_26 = xaSbPut("rt_pqmul_avx2", ["i64"], m_25);
+  const m_27 = xaSbPut("rt_ntt_avx2", ["i64"], m_26);
+  const m_28 = xaSbPut("rt_ecc_hw_probe", ["i64"], m_27);
+  const m_29 = xaSbPut("rt_fe25519_mul_hw", ["i64"], m_28);
+  const m_30 = xaSbPut("rt_fe25519_sq_hw", ["i64"], m_29);
+  const m_31 = xaSbPut("rt_p256_mont_mul_hw", ["i64"], m_30);
+  const m_32 = xaSbPut("rt_p256_mont_sq_hw", ["i64"], m_31);
+  const m_33 = xaSbPut("rt_fe25519_add_hw", ["i64"], m_32);
+  const m_34 = xaSbPut("rt_fe25519_sub_hw", ["i64"], m_33);
+  const m_35 = xaSbPut("rt_p256_add_hw", ["i64"], m_34);
+  const m_36 = xaSbPut("rt_p256_sub_hw", ["i64"], m_35);
+  const m_37 = xaSbPut("rt_p256_dbl_hw", ["i64"], m_36);
+  const m_38 = xaSbPut("rt_p256_madd_hw", ["i64"], m_37);
+  const m_39 = xaSbPut("rt_fe25519_ed_dbl_hw", ["i64"], m_38);
+  const m_40 = xaSbPut("rt_fe25519_ed_add_hw", ["i64"], m_39);
+  const m_41 = xaSbPut("rt_ecc_lookup_hw", ["i64"], m_40);
+  const m_42 = xaSbPut("rt_modexp_hw_probe", ["i64"], m_41);
+  const m_43 = xaSbPut("rt_mont_mul_hw", ["i64"], m_42);
+  const m_44 = xaSbPut("rt_mont_sqr_hw", ["i64"], m_43);
+  const m_45 = xaSbPut("rt_mont_gather_hw", ["i64"], m_44);
+  const m_46 = xaSbPut("rt_mont_rmodn_hw", ["i64"], m_45);
+  const m_47 = xaSbPut("rt_ffi_bmi2_probe", ["i64"], m_46);
+  const m_48 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["val"], m_47);
+  const m_49 = xaSbPut("rt_ffi_leb128_enc_bmi2", ["val"], m_48);
+  const m_50 = xaSbPut("rt_b_xa_try", ["val"], m_49);
+  const m_51 = xaSbPut("rt_unwind_return", null, m_50);
+  const m_52 = xaSbPut("rt_lib_run_init_on_tc", ["i64"], m_51);
+  const m_53 = xaSbPut("rt_restore_heap_regs", null, m_52);
+  const m_54 = xaSbPut("xa_init_program", null, m_53);
+  return m_54;
 }
 
 /** Pre-scans module forms to collect every routine's declared return-type list before lowering calls. */
@@ -1487,6 +1579,22 @@ export function xaAirRtFreshMvDsts(bs: unknown, pfx: unknown, st: unknown, dstsR
   }
 }
 
+/** Emits branchless 64-bit SWAR Hamming weight using pure integer ALU ops (ISR-safe, zero CPUID/FP/SIMD). */
+export function xaAirRtEmitPopcntSwar(op: unknown, st: unknown): unknown {
+  const s1 = xaAirRtEmit1("ps_", "i64", "l.shr", [op, [sym("imm-i"), 1n]], st);
+  const m1 = xaAirRtEmit1("ps_", "i64", "l.and", [head(head(s1)), [sym("imm-i"), 6148914691236517205n]], tail(s1));
+  const x1 = xaAirRtEmit1("ps_", "i64", "l.sub", [op, head(head(m1))], tail(m1));
+  const a2 = xaAirRtEmit1("ps_", "i64", "l.and", [head(head(x1)), [sym("imm-i"), 3689348814741910323n]], tail(x1));
+  const s2 = xaAirRtEmit1("ps_", "i64", "l.shr", [head(head(x1)), [sym("imm-i"), 2n]], tail(a2));
+  const b2 = xaAirRtEmit1("ps_", "i64", "l.and", [head(head(s2)), [sym("imm-i"), 3689348814741910323n]], tail(s2));
+  const x2 = xaAirRtEmit1("ps_", "i64", "l.add", [head(head(a2)), head(head(b2))], tail(b2));
+  const s3 = xaAirRtEmit1("ps_", "i64", "l.shr", [head(head(x2)), [sym("imm-i"), 4n]], tail(x2));
+  const a3 = xaAirRtEmit1("ps_", "i64", "l.add", [head(head(x2)), head(head(s3))], tail(s3));
+  const x3 = xaAirRtEmit1("ps_", "i64", "l.and", [head(head(a3)), [sym("imm-i"), 1085102592571150095n]], tail(a3));
+  const p4 = xaAirRtEmit1("ps_", "i64", "l.mul", [head(head(x3)), [sym("imm-i"), 72340172838076673n]], tail(x3));
+  return xaAirRtEmit1("ps_", "i64", "l.shr", [head(head(p4)), [sym("imm-i"), 56n]], tail(p4));
+}
+
 /** Emits the AIR-L instruction for a unary Alien-S v2 operator (casts, bitops, float converts, boolean not). */
 export function xaAirRtApplyUnop(hd: unknown, pairOp: unknown, st: unknown): unknown {
   const op = head(pairOp);
@@ -1514,6 +1622,8 @@ export function xaAirRtApplyUnop(hd: unknown, pairOp: unknown, st: unknown): unk
     return xaAirRtEmit1("cf_", "f32", "l.cvt.f32.f64", [op], st);
   } else if (al_equal(hd, "popcnt")) {
     return xaAirRtEmit1("pc_", "i64", "l.popcnt", [op], st);
+  } else if (al_equal(hd, "popcnt-swar")) {
+    return xaAirRtEmitPopcntSwar(op, st);
   } else if (al_equal(hd, "clz")) {
     return xaAirRtEmit1("lz_", "i64", "l.clz", [op], st);
   } else if (al_equal(hd, "ctz")) {
@@ -1754,31 +1864,67 @@ export function xaAirRtSPutW(w: unknown, off: unknown, mode: unknown, ptr: unkno
 /**
  * Checks both the mapping base and the byte offset for natural alignment, then bounds under `mode`.
  * Combining the low bits with OR prevents a misaligned base and offset cancelling each other; an aligned immediate
- * offset only needs to test `base & mask`.
+ * offset only needs to test `base & mask`. 1-byte MMIO needs no alignment check.
  */
 export function xaAirRtSMmioChecked(w: unknown, mode: unknown, len_2: unknown, base: unknown, idx: unknown, val: unknown, st: unknown): unknown {
-  const mask = ((w === 4n) ? 3n : ((w === 8n) ? 7n : (() => { throw new Error("xa-air-rt: invalid MMIO width"); })()));
+  const mask = ((w === 1n) ? 0n : ((w === 2n) ? 1n : ((w === 4n) ? 3n : ((w === 8n) ? 7n : (() => { throw new Error("xa-air-rt: invalid MMIO width"); })()))));
   const nativeP = (
     al_truthy(xaAirRtInListP("wasm32", xaAirRtTargetChain(xaAirRtStTarget(st))))
       ? (() => { throw new Error("Alien-S: MMIO is not supported on wasm32"); })()
       : true
   );
-  const idxAl = (al_eq(xaAirVOpTag(idx), sym("imm-i")) && al_bool((al_mod(xaAirVOpArg1(idx), w) === 0n)));
-  const low = (
-    al_truthy(idxAl)
-      ? xaAirRtEmit1("ma_", "i64", "l.and", [base, [sym("imm-i"), mask]], st)
-      : (() => {
-        const bits = xaAirRtEmit1("mo_", "i64", "l.or", [base, idx], st);
-        return xaAirRtEmit1("ma_", "i64", "l.and", [head(head(bits)), [sym("imm-i"), mask]], tail(bits));
-      })()
+  const vmax = ((w === 1n) ? 255n : ((w === 2n) ? 65535n : ((w === 4n) ? 4294967295n : -1n)));
+  const bchecks = xaAirRtSIdxSpecs(mode, len_2, idx, w);
+  const vchecks = (
+    (al_truthy(val) && (vmax >= 0n) && (!(al_truthy(xaAirRtSImmFitsP(val, vmax)))))
+      ? xaAppendFast(bchecks, [["l.ugt", val, [sym("imm-i"), vmax]]])
+      : bchecks
   );
-  const checks = cons(["l.ne", head(head(low)), [sym("imm-i"), 0n]], xaAirRtSIdxSpecs(mode, len_2, idx, w));
-  const checks_2 = (
-    (al_truthy(val) && (w === 4n) && (!(al_truthy(xaAirRtSImmFitsP(val, 4294967295n)))))
-      ? xaAppendFast(checks, [["l.ugt", val, [sym("imm-i"), 4294967295n]]])
-      : checks
+  if ((mask === 0n)) {
+    if ((vchecks === null)) {
+      return st;
+    } else {
+      return xaAirRtSGuarded(vchecks, st);
+    }
+  } else {
+    const idxAl = (al_eq(xaAirVOpTag(idx), sym("imm-i")) && al_bool((al_mod(xaAirVOpArg1(idx), w) === 0n)));
+    const low = (
+      al_truthy(idxAl)
+        ? xaAirRtEmit1("ma_", "i64", "l.and", [base, [sym("imm-i"), mask]], st)
+        : (() => {
+          const bits = xaAirRtEmit1("mo_", "i64", "l.or", [base, idx], st);
+          return xaAirRtEmit1("ma_", "i64", "l.and", [head(head(bits)), [sym("imm-i"), mask]], tail(bits));
+        })()
+    );
+    return xaAirRtSGuarded(cons(["l.ne", head(head(low)), [sym("imm-i"), 0n]], vchecks), tail(low));
+  }
+}
+
+/** Verifies target architecture compatibility for an `l.isa` intrinsic and returns its attribute list. */
+// local
+function xaAirRtIsaAttrs(kind: unknown, sysreg: unknown, st: unknown): unknown {
+  const info = xaAirIsaInfo(kind);
+  const _ok = (
+    (info === null)
+      ? (() => { throw new Error(("xa-air-rt: unknown ISA intrinsic " + kind)); })()
+      : true
   );
-  return xaAirRtSGuarded(checks_2, tail(low));
+  const arch = nth(0n, info);
+  const chain = xaAirRtTargetChain(xaAirRtStTarget(st));
+  const _tgt = (al_equal(arch, "x64") ? (
+    al_truthy(xaAirRtInListP("x86-64", chain))
+      ? true
+      : (() => { throw new Error(("Alien-S: x86-64 ISA intrinsic " + kind + " is not supported on this target")); })()
+  ) : (al_equal(arch, "a64") ? (
+    al_truthy(xaAirRtInListP("aarch64", chain))
+      ? true
+      : (() => { throw new Error(("Alien-S: AArch64 ISA intrinsic " + kind + " is not supported on this target")); })()
+  ) : (() => { throw new Error(("Alien-S: unsupported ISA arch for " + kind)); })()));
+  if ((sysreg === null)) {
+    return [["isa", kind]];
+  } else {
+    return [["isa", kind], ["sysreg", sysreg]];
+  }
 }
 
 /** Issues a single volatile register read after validation; u32 is zero-extended to the leaf ABI. */
@@ -1817,10 +1963,101 @@ export function xaAirRtSMmioPut(extra: unknown, vals: unknown, st: unknown): unk
   return xaAirRtEmit0("l.store.vol", [[sym("imm-type"), ty], ptr, idx, head(v)], tail(v));
 }
 
+/** Checks 8-byte alignment (unless already proven) and bounds for a 64-bit atomic slice operation. */
+export function xaAirRtSAtomicChecked(extra: unknown, len_2: unknown, base: unknown, idx: unknown, st: unknown): unknown {
+  const alP = head(extra);
+  const mode = xaAirRtKwStr(tail(extra));
+  const _chk = (
+    al_truthy(xaAirRtInListP("wasm32", xaAirRtTargetChain(xaAirRtStTarget(st))))
+      ? (() => { throw new Error("Alien-S: atomic slice ops are not supported on wasm32"); })()
+      : true
+  );
+  const bchecks = xaAirRtSIdxSpecs(mode, len_2, idx, 8n);
+  if (al_truthy(alP)) {
+    if ((bchecks === null)) {
+      return st;
+    } else {
+      return xaAirRtSGuarded(bchecks, st);
+    }
+  } else {
+    const idxAl = (al_eq(xaAirVOpTag(idx), sym("imm-i")) && al_bool((al_mod(xaAirVOpArg1(idx), 8n) === 0n)));
+    const low = (
+      al_truthy(idxAl)
+        ? xaAirRtEmit1("aa_", "i64", "l.and", [base, [sym("imm-i"), 7n]], st)
+        : (() => {
+          const bits = xaAirRtEmit1("ao_", "i64", "l.or", [base, idx], st);
+          return xaAirRtEmit1("aa_", "i64", "l.and", [head(head(bits)), [sym("imm-i"), 7n]], tail(bits));
+        })()
+    );
+    return xaAirRtSGuarded(cons(["l.ne", head(head(low)), [sym("imm-i"), 0n]], bchecks), tail(low));
+  }
+}
+
+/**
+ * `((base . off) . st)` for a checked atomic: a literal 8-aligned index stays a `[ptr + imm]` operand, any other
+ * index becomes `ptr + idx` with offset 0, so the AIR verifier's atomic alignment rule never sees a misaligned
+ * immediate (a literal one the guard always traps, or a local the AIR-L optimizer later folds to a constant).
+ */
+export function xaAirRtSAtomicAddr(ptr: unknown, idx: unknown, st: unknown): unknown {
+  if ((al_eq(xaAirVOpTag(idx), sym("imm-i")) && (al_mod(xaAirVOpArg1(idx), 8n) === 0n))) {
+    return cons(cons(ptr, idx), st);
+  } else {
+    const r = xaAirRtEmit1("pa_", "ptr", "l.ptr.add", [ptr, idx], st);
+    return cons(cons(head(head(r)), [sym("imm-i"), 0n]), tail(r));
+  }
+}
+
+/** Issues a checked 64-bit acquire atomic load from a byte slice. */
+export function xaAirRtSAtomicLoad(extra: unknown, vals: unknown, st: unknown): unknown {
+  const idx = head(nth(3n, vals));
+  const st1 = xaAirRtSAtomicChecked(extra, head(nth(1n, vals)), head(nth(2n, vals)), idx, st);
+  const ad = xaAirRtSAtomicAddr(head(nth(0n, vals)), idx, st1);
+  return xaAirRtEmit1Attrs("la_", "i64", "l.load.acq", [[sym("imm-type"), "i64"], head(head(ad)), tail(head(ad))], [["ord", "acq"]], tail(ad));
+}
+
+/** Issues a checked 64-bit release atomic store to a mutable byte slice. */
+export function xaAirRtSAtomicStore(extra: unknown, vals: unknown, st: unknown): unknown {
+  const idx = head(nth(3n, vals));
+  const val = head(nth(4n, vals));
+  const st1 = xaAirRtSAtomicChecked(extra, head(nth(1n, vals)), head(nth(2n, vals)), idx, st);
+  const ad = xaAirRtSAtomicAddr(head(nth(0n, vals)), idx, st1);
+  return xaAirRtEmit0Attrs("l.store.rel", [[sym("imm-type"), "i64"], head(head(ad)), tail(head(ad)), val], [["ord", "rel"]], tail(ad));
+}
+
+/** Issues a checked 64-bit seq-cst compare-and-swap returning the previous 64-bit word. */
+export function xaAirRtSAtomicCas(extra: unknown, vals: unknown, st: unknown): unknown {
+  const idx = head(nth(3n, vals));
+  const exp = head(nth(4n, vals));
+  const des = head(nth(5n, vals));
+  const st1 = xaAirRtSAtomicChecked(extra, head(nth(1n, vals)), head(nth(2n, vals)), idx, st);
+  const ad = xaAirRtSAtomicAddr(head(nth(0n, vals)), idx, st1);
+  return xaAirRtEmit1Attrs("ac_", "i64", "l.cas", [[sym("imm-type"), "i64"], head(head(ad)), tail(head(ad)), exp, des], [["ord", "sc"]], tail(ad));
+}
+
+/** Issues a checked 64-bit seq-cst atomic fetch-add returning the previous 64-bit word. */
+export function xaAirRtSAtomicXadd(extra: unknown, vals: unknown, st: unknown): unknown {
+  const idx = head(nth(3n, vals));
+  const delta = head(nth(4n, vals));
+  const st1 = xaAirRtSAtomicChecked(extra, head(nth(1n, vals)), head(nth(2n, vals)), idx, st);
+  const ad = xaAirRtSAtomicAddr(head(nth(0n, vals)), idx, st1);
+  return xaAirRtEmit1Attrs("ax_", "i64", "l.xadd", [[sym("imm-type"), "i64"], head(head(ad)), tail(head(ad)), delta], [["ord", "sc"]], tail(ad));
+}
+
 /** Emits a non-GC leaf call with read/write/trap/div effects, plus sync only for I/O-bearing callees. */
 export function xaAirRtSCallLeaf(callee: unknown, vals: unknown, st: unknown): unknown {
   const ops = xaAirRtCollectOps(vals, null);
   return xaAirRtEmit1Attrs("sl_", "i64", "call.rt", cons([sym("imm-sym"), head(callee)], ops), [["nogc", true], ["eff", (al_truthy(tail(callee)) ? 227n : 99n)]], st);
+}
+
+/** Emits a volatile load after rejecting wasm32 targets. */
+// local
+function xaAirRtEmitLoadVol(mty: unknown, vals: unknown, st: unknown): unknown {
+  const _chk = (
+    al_truthy(xaAirRtInListP("wasm32", xaAirRtTargetChain(xaAirRtStTarget(st))))
+      ? (() => { throw new Error("Alien-S: MMIO is not supported on wasm32"); })()
+      : true
+  );
+  return xaAirRtEmit1("lv_", mty, "l.load.vol", [[sym("imm-type"), mty], head(nth(0n, vals)), head(nth(1n, vals))], st);
 }
 
 /** Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered. */
@@ -1852,6 +2089,8 @@ export function xaAirRtFinishExprCall(kind: unknown, extra: unknown, vals: unkno
     return xaAirRtEmit1("fm_", extra, "l.fma", [head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], st);
   } else if (al_equal(kind, sym("fmsub"))) {
     return xaAirRtEmit1("fms_", extra, "l.fmsub", [head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], st);
+  } else if (al_equal(kind, sym("f16"))) {
+    return xaAirRtEmit1("hf_", tail(extra), head(extra), [head(nth(0n, vals))], st);
   } else if (al_equal(kind, sym("s-byte-at"))) {
     return xaAirRtSByteAt(extra, head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals)), st);
   } else if (al_equal(kind, sym("s-load-u64"))) {
@@ -1860,6 +2099,12 @@ export function xaAirRtFinishExprCall(kind: unknown, extra: unknown, vals: unkno
     return xaAirRtSLoadW(nth(0n, extra), nth(1n, extra), nth(2n, extra), head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals)), st);
   } else if (al_equal(kind, sym("s-mmio-load"))) {
     return xaAirRtSMmioLoad(extra, vals, st);
+  } else if (al_equal(kind, sym("s-atomic-load"))) {
+    return xaAirRtSAtomicLoad(extra, vals, st);
+  } else if (al_equal(kind, sym("s-atomic-cas"))) {
+    return xaAirRtSAtomicCas(extra, vals, st);
+  } else if (al_equal(kind, sym("s-atomic-xadd"))) {
+    return xaAirRtSAtomicXadd(extra, vals, st);
   } else if (al_equal(kind, sym("s-call-leaf"))) {
     return xaAirRtSCallLeaf(extra, vals, st);
   } else if (al_equal(kind, sym("load"))) {
@@ -1867,7 +2112,9 @@ export function xaAirRtFinishExprCall(kind: unknown, extra: unknown, vals: unkno
   } else if (al_equal(kind, sym("load-acq"))) {
     return xaAirRtEmit1Attrs("la_", extra, "l.load.acq", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals))], [["ord", "acq"]], st);
   } else if (al_equal(kind, sym("load-vol"))) {
-    return xaAirRtEmit1("lv_", extra, "l.load.vol", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals))], st);
+    return xaAirRtEmitLoadVol(extra, vals, st);
+  } else if (al_equal(kind, sym("isa-expr"))) {
+    return xaAirRtEmit1Attrs("is_", "i64", "l.isa", xaAirRtCollectOps(vals, null), extra, st);
   } else if (al_equal(kind, sym("xadd"))) {
     return xaAirRtEmit1Attrs("xa_", extra, "l.xadd", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], [["ord", "sc"]], st);
   } else if (al_equal(kind, sym("xchg"))) {
@@ -1973,6 +2220,12 @@ export function xaAirRtFinishStmtCall(kind: unknown, extra: unknown, vals: unkno
     return xaAirRtSPutW(nth(0n, extra), nth(1n, extra), nth(2n, extra), head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals)), head(nth(3n, vals)), st);
   } else if (al_equal(kind, sym("s-mmio-put"))) {
     return xaAirRtSMmioPut(extra, vals, st);
+  } else if (al_equal(kind, sym("s-atomic-store"))) {
+    return xaAirRtSAtomicStore(extra, vals, st);
+  } else if (al_equal(kind, sym("s-atomic-cas-void"))) {
+    return tail(xaAirRtSAtomicCas(extra, vals, st));
+  } else if (al_equal(kind, sym("s-atomic-xadd-void"))) {
+    return tail(xaAirRtSAtomicXadd(extra, vals, st));
   } else if (al_equal(kind, sym("store"))) {
     return xaAirRtEmit0("l.store", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], st);
   } else if (al_equal(kind, sym("store-rel"))) {
@@ -2008,6 +2261,8 @@ export function xaAirRtFinishStmtCall(kind: unknown, extra: unknown, vals: unkno
     return xaAirRtEmit0("l.memset", xaAirRtCollectOps(vals, null), st);
   } else if (al_equal(kind, sym("icache-flush"))) {
     return xaAirRtEmit0("l.icache.flush", xaAirRtCollectOps(vals, null), st);
+  } else if (al_equal(kind, sym("isa-void"))) {
+    return xaAirRtEmit0Attrs("l.isa", xaAirRtCollectOps(vals, null), extra, st);
   } else if (al_equal(kind, sym("let-mv"))) {
     const bs = nth(0n, extra);
     const aop = nth(1n, extra);
@@ -2583,6 +2838,7 @@ function xaAirRtStepExprAlu(hd: unknown, form: unknown, kstk: unknown, st: unkno
     al_equal(hd, "f32->f64") ||
     al_equal(hd, "f64->f32") ||
     al_equal(hd, "popcnt") ||
+    al_equal(hd, "popcnt-swar") ||
     al_equal(hd, "clz") ||
     al_equal(hd, "ctz") ||
     al_equal(hd, "bswap32") ||
@@ -2661,6 +2917,10 @@ function xaAirRtStepExprAlu(hd: unknown, form: unknown, kstk: unknown, st: unkno
     return xaAirRtEvalArgs(sym("fmsub"), "f64", [nth(1n, form), nth(2n, form), nth(3n, form)], null, kstk, st);
   } else if (al_equal(hd, "f32-fmsub")) {
     return xaAirRtEvalArgs(sym("fmsub"), "f32", [nth(1n, form), nth(2n, form), nth(3n, form)], null, kstk, st);
+  } else if (al_equal(hd, "f16-widen")) {
+    return xaAirRtEvalArgs(sym("f16"), cons("l.f16.widen", "f32"), [nth(1n, form)], null, kstk, st);
+  } else if (al_equal(hd, "f16-narrow")) {
+    return xaAirRtEvalArgs(sym("f16"), cons("l.f16.narrow", "i64"), [nth(1n, form)], null, kstk, st);
   } else {
     return xaAirRtStepExprMem(hd, form, kstk, st);
   }
@@ -2699,6 +2959,12 @@ function xaAirRtStepExprMem(hd: unknown, form: unknown, kstk: unknown, st: unkno
     return xaAirRtEvalArgs(sym("s-load-w"), [nth(1n, form), nth(2n, form), xaAirRtKwStr(nth(3n, form))], tail(tail(tail(tail(form)))), null, kstk, st);
   } else if (al_equal(hd, "xa-s-mmio-load")) {
     return xaAirRtEvalArgs(sym("s-mmio-load"), nth(1n, form), tail(tail(form)), null, kstk, st);
+  } else if (al_equal(hd, "xa-s-atomic-load")) {
+    return xaAirRtEvalArgs(sym("s-atomic-load"), nth(1n, form), tail(tail(form)), null, kstk, st);
+  } else if (al_equal(hd, "xa-s-atomic-cas")) {
+    return xaAirRtEvalArgs(sym("s-atomic-cas"), nth(1n, form), tail(tail(form)), null, kstk, st);
+  } else if (al_equal(hd, "xa-s-atomic-xadd")) {
+    return xaAirRtEvalArgs(sym("s-atomic-xadd"), nth(1n, form), tail(tail(form)), null, kstk, st);
   } else if ((al_equal(hd, "xa-s-call-leaf") || al_equal(hd, "xa-s-call-leaf-sync"))) {
     return xaAirRtEvalArgs(sym("s-call-leaf"), cons(xaAirRtLblStr(nth(1n, form)), al_equal(hd, "xa-s-call-leaf-sync")), tail(tail(form)), null, kstk, st);
   } else if (al_equal(hd, "load")) {
@@ -2715,6 +2981,13 @@ function xaAirRtStepExprMem(hd: unknown, form: unknown, kstk: unknown, st: unkno
   } else if (al_equal(hd, "load-vol")) {
     const mty = xaAirRtParseTy(nth(1n, form));
     return xaAirRtEvalArgs(sym("load-vol"), mty, [nth(2n, form), nth(3n, form)], null, kstk, st);
+  } else if (al_equal(hd, "isa")) {
+    const kind = nth(1n, form);
+    const hasSr = al_equal(kind, "a64-mrs");
+    const sr = (al_truthy(hasSr) ? nth(2n, form) : null);
+    const aforms = (al_truthy(hasSr) ? tail(tail(tail(form))) : tail(tail(form)));
+    const attrs = xaAirRtIsaAttrs(kind, sr, st);
+    return xaAirRtEvalArgs(sym("isa-expr"), attrs, aforms, null, kstk, st);
   } else if (al_equal(hd, "xadd")) {
     const mty = xaAirRtParseTy(nth(1n, form));
     return xaAirRtEvalArgs(sym("xadd"), mty, [nth(2n, form), nth(3n, form), nth(4n, form)], null, kstk, st);
@@ -2850,6 +3123,10 @@ export function xaAirRtStepStmt(form: unknown, kstk: unknown, st: unknown): unkn
         return xaAirRtEvalArgs(sym("let-mv-call"), [bs, xaAirRtLblStr(nth(1n, expr))], tail(tail(expr)), true, kstk1, st);
       } else if (al_equal(ehd, "call-clo")) {
         return xaAirRtEvalArgs(sym("let-mv-clo"), [bs], tail(expr), true, kstk1, st);
+      } else if (al_equal(ehd, "isa")) {
+        const kind = nth(1n, expr);
+        const attrs = xaAirRtIsaAttrs(kind, null, st);
+        return xaAirRtEvalArgs(sym("let-mv"), [bs, "l.isa", null, attrs], tail(tail(expr)), true, kstk1, st);
       } else {
         throw new Error(("xa-air-rt: unsupported let-mv expr " + (stringp(ehd) ? ehd : formatSexp(expr))));
       }
@@ -2974,6 +3251,12 @@ function xaAirRtStepStmtCtl(hd: unknown, form: unknown, kstk: unknown, st: unkno
     return xaAirRtEvalArgs(sym("s-put-w"), [nth(1n, form), nth(2n, form), xaAirRtKwStr(nth(3n, form))], tail(tail(tail(tail(form)))), true, kstk, st);
   } else if (al_equal(hd, "xa-s-mmio-put")) {
     return xaAirRtEvalArgs(sym("s-mmio-put"), nth(1n, form), tail(tail(form)), true, kstk, st);
+  } else if (al_equal(hd, "xa-s-atomic-store")) {
+    return xaAirRtEvalArgs(sym("s-atomic-store"), nth(1n, form), tail(tail(form)), true, kstk, st);
+  } else if (al_equal(hd, "xa-s-atomic-cas")) {
+    return xaAirRtEvalArgs(sym("s-atomic-cas-void"), nth(1n, form), tail(tail(form)), true, kstk, st);
+  } else if (al_equal(hd, "xa-s-atomic-xadd")) {
+    return xaAirRtEvalArgs(sym("s-atomic-xadd-void"), nth(1n, form), tail(tail(form)), true, kstk, st);
   } else {
     return xaAirRtStepStmtMem(hd, form, kstk, st);
   }
@@ -3007,6 +3290,13 @@ function xaAirRtStepStmtMem(hd: unknown, form: unknown, kstk: unknown, st: unkno
     return xaAirRtApplyKUnit(kstk, xaAirRtEmit0Attrs("l.fence", null, [["ord", ord]], st));
   } else if (al_equal(hd, "spin-hint")) {
     return xaAirRtApplyKUnit(kstk, xaAirRtEmit0("l.spin-hint", null, st));
+  } else if (al_equal(hd, "isa-void")) {
+    const kind = nth(1n, form);
+    const hasSr = al_equal(kind, "a64-msr");
+    const sr = (al_truthy(hasSr) ? nth(2n, form) : null);
+    const aforms = (al_truthy(hasSr) ? tail(tail(tail(form))) : tail(tail(form)));
+    const attrs = xaAirRtIsaAttrs(kind, sr, st);
+    return xaAirRtEvalArgs(sym("isa-void"), attrs, aforms, true, kstk, st);
   } else if (al_equal(hd, "storex")) {
     const mty = xaAirRtParseTy(nth(1n, form));
     const sc = nth(4n, form);

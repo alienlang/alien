@@ -29,30 +29,72 @@ the section that resolves it.
 
 ## 0. Decision Summary
 
-| # | Question | Decision |
-|---|---|---|
-| A1 | Multi-parameter trait header | `(trait (Convert a b) ...)`: N >= 1 distinct type parameters. N = 1 is byte-for-byte today's feature, including its XIF1 records. |
-| A2 | Multi-parameter constraint in a generic header | A non-empty `:where` tail inside the header: `(def (f a b :where (Convert a b)) ...)`. The existing `(a Ord Eq)` shorthand stays and means `:where (Ord a) (Eq a)`. An empty `:where` is rejected. |
-| A3 | Concrete multi-parameter impl | `(impl (Convert i64 str) (def convert ...))`. |
-| A4 | Parameterized impl | `(impl ((a Show) (b Show)) (Convert (pair a b) str) ...)`. Target positions are concrete named types, constructor patterns over distinct impl variables, or (only when another position anchors the impl) a bare impl variable. |
-| A5 | Coherence | One rule for every arity: no two impls of one trait whose target tuples unify. Checked in Pass A against local and seeded impls, and manifest-wide by `alien-link` over every published impl (concrete vs concrete, concrete vs pattern, pattern vs pattern). Parameterized impls stay published, as they are today. |
-| A6 | Return-only trait parameters (`b` in `convert ((x a)) -> b`) | Determined from the expected type, which Pass B threads through declared returns, typed bindings, typed callee parameters, constructors (`cons`, `list`, `vec`, `values`, `map`, `?`, struct/ADT constructors) and constrained generic calls; inside templates, from the unique in-scope constraint matching the known positions. Never from a unique impl candidate. |
-| A7 | Associated type declaration | `(:type Elem)` or `(:type Elem Show ...)` inside the trait body; bound in the impl by `(:type Elem T)`. |
-| A8 | Projection syntax | `(Elem c)`: the associated type name applied to the trait's parameters, in order. Associated type names share the program-wide trait member namespace with method names, so a collision with any type, alias, struct, ADT, builtin type or other trait member is rejected at declaration. |
-| A9 | Equality constraint | `:where (Seq c) (= (Elem c) i64)`. |
-| A10 | Header ambiguity | In a constrained generic, a header type variable that appears only in `:where` constraints, or only inside projection arguments, is rejected: no call could determine it. Plain generics are unchanged. |
-| A11 | Runtime cost | Zero. Every trait form is resolved by Pass A and Pass B before typechecking; no tag, no dictionary, no vtable. |
-| B1 | Record type syntax | `(record (:host str) (:port Port) (:timeout :opt i64))`. `record` becomes a reserved builtin type name. |
-| B2 | Optional keys | `(:k :opt T)`: absent, or present with a `T`. `(:k (? T))`: present, possibly `nil`. Both supported and distinct. |
-| B3 | Openness | Closed (exact key set) by default. `&open` admits extra keys of any kind. `&open r` names a row variable declared in the generic header; rows carry lacks sets, so labels never duplicate. |
-| B4 | Literal inference | `(map ':k v ...)` with all-distinct quoted keyword keys infers a closed record. Annotation-checked literals are checked bidirectionally. Zero-argument `(map)` / `make-map` never infer a record. |
-| B5 | Declared vs literal records | A record type from an annotation is rigid: unknown-key `put` / `get`, wrong value types and deleting a required key are errors. A record type inferred from a literal is growable: `put` extends or replaces fields functionally. |
-| B6 | Encoding in the checker | `("g" " rec:<shape>" (T1 ... Tn ROW MODE))`: the existing generic-application shape with a reserved, injective, length-prefixed name (a leading space no user constructor can produce), so generic walkers traverse field types. Mode (rigid/literal) is a trailing leaf, never part of the name. Row variables are a distinct `"ruv"` term carrying their lacks set. Record arms are listed exhaustively in Section 4.3. |
-| B7 | Representation | The persistent 32-way HAMT `map` (subtag 168) with interned keyword keys. Zero new runtime tags, routines or template shards. |
-| B8 | Gradual boundaries | Records are cast from untyped values only where a runtime guard runs: function and lambda parameters and returns and struct/ADT fields. A typed `let`, `bind` or `match` binder, which has no guard, rejects an implicit cast into a record. |
-| B9 | Runtime guards | Entry guards check `mapp`, each required key, each present optional key's value, and exactness of closed records. Function parameters and returns use a first-class `(rec "<canon>")` descriptor (the full canonical shape) backed by a pure object-local predicate, so self and same-descriptor tail calls stay direct; lambda guards inline the same check. Guards come from annotations, so they hold under `--no-typecheck`, `--sandbox`, `--safe-jit`, `-O1`, `-O2`, GC64K and AArch64. |
-| B10 | FBIP | `(!record ...)` is a unique record backed by `!map`: `put` updates in place through `rt_fbip_map_put`; `del` stays the persistent `rt_b_map_del` (there is no FBIP delete); its result is a transferred unique value (not guaranteed fresh: deleting an absent key returns the input). |
-| M | Modules | Four new Stage-0 modules (`xa_comp_traits_mp`, `xa_comp_traits_at`, `xa_comp_rec`, `xa_comp_rec_ty`), each planned under 1,800 LOC, every function under 150 LOC, zero `tools/size_ratchet.sexp` entries. `COMPILER_MODULES` grows from 159 to 163 (143 core + 20 ACR). |
+- **A1:**
+  - **Question:** Multi-parameter trait header
+  - **Decision:** `(trait (Convert a b) ...)`: N >= 1 distinct type parameters. N = 1 is byte-for-byte today's feature, including its XIF1 records.
+- **A2:**
+  - **Question:** Multi-parameter constraint in a generic header
+  - **Decision:** A non-empty `:where` tail inside the header: `(def (f a b :where (Convert a b)) ...)`. The existing `(a Ord Eq)` shorthand stays and means `:where (Ord a) (Eq a)`. An empty `:where` is rejected.
+- **A3:**
+  - **Question:** Concrete multi-parameter impl
+  - **Decision:** `(impl (Convert i64 str) (def convert ...))`.
+- **A4:**
+  - **Question:** Parameterized impl
+  - **Decision:** `(impl ((a Show) (b Show)) (Convert (pair a b) str) ...)`. Target positions are concrete named types, constructor patterns over distinct impl variables, or (only when another position anchors the impl) a bare impl variable.
+- **A5:**
+  - **Question:** Coherence
+  - **Decision:** One rule for every arity: no two impls of one trait whose target tuples unify. Checked in Pass A against local and seeded impls, and manifest-wide by `alien-link` over every published impl (concrete vs concrete, concrete vs pattern, pattern vs pattern). Parameterized impls stay published, as they are today.
+- **A6:**
+  - **Question:** Return-only trait parameters (`b` in `convert ((x a)) -> b`)
+  - **Decision:** Determined from the expected type, which Pass B threads through declared returns, typed bindings, typed callee parameters, constructors (`cons`, `list`, `vec`, `values`, `map`, `?`, struct/ADT constructors) and constrained generic calls; inside templates, from the unique in-scope constraint matching the known positions. Never from a unique impl candidate.
+- **A7:**
+  - **Question:** Associated type declaration
+  - **Decision:** `(:type Elem)` or `(:type Elem Show ...)` inside the trait body; bound in the impl by `(:type Elem T)`.
+- **A8:**
+  - **Question:** Projection syntax
+  - **Decision:** `(Elem c)`: the associated type name applied to the trait's parameters, in order. Associated type names share the program-wide trait member namespace with method names, so a collision with any type, alias, struct, ADT, builtin type or other trait member is rejected at declaration.
+- **A9:**
+  - **Question:** Equality constraint
+  - **Decision:** `:where (Seq c) (= (Elem c) i64)`.
+- **A10:**
+  - **Question:** Header ambiguity
+  - **Decision:** In a constrained generic, a header type variable that appears only in `:where` constraints, or only inside projection arguments, is rejected: no call could determine it. Plain generics are unchanged.
+- **A11:**
+  - **Question:** Runtime cost
+  - **Decision:** Zero. Every trait form is resolved by Pass A and Pass B before typechecking; no tag, no dictionary, no vtable.
+- **B1:**
+  - **Question:** Record type syntax
+  - **Decision:** `(record (:host str) (:port Port) (:timeout :opt i64))`. `record` becomes a reserved builtin type name.
+- **B2:**
+  - **Question:** Optional keys
+  - **Decision:** `(:k :opt T)`: absent, or present with a `T`. `(:k (? T))`: present, possibly `nil`. Both supported and distinct.
+- **B3:**
+  - **Question:** Openness
+  - **Decision:** Closed (exact key set) by default. `&open` admits extra keys of any kind. `&open r` names a row variable declared in the generic header; rows carry lacks sets, so labels never duplicate.
+- **B4:**
+  - **Question:** Literal inference
+  - **Decision:** `(map ':k v ...)` with all-distinct quoted keyword keys infers a closed record. Annotation-checked literals are checked bidirectionally. Zero-argument `(map)` / `make-map` never infer a record.
+- **B5:**
+  - **Question:** Declared vs literal records
+  - **Decision:** A record type from an annotation is rigid: unknown-key `put` / `get`, wrong value types and deleting a required key are errors. A record type inferred from a literal is growable: `put` extends or replaces fields functionally.
+- **B6:**
+  - **Question:** Encoding in the checker
+  - **Decision:** `("g" " rec:<shape>" (T1 ... Tn ROW MODE))`: the existing generic-application shape with a reserved, injective, length-prefixed name (a leading space no user constructor can produce), so generic walkers traverse field types. Mode (rigid/literal) is a trailing leaf, never part of the name. Row variables are a distinct `"ruv"` term carrying their lacks set. Record arms are listed exhaustively in Section 4.3.
+- **B7:**
+  - **Question:** Representation
+  - **Decision:** The persistent 32-way HAMT `map` (subtag 168) with interned keyword keys. Zero new runtime tags, routines or template shards.
+- **B8:**
+  - **Question:** Gradual boundaries
+  - **Decision:** Records are cast from untyped values only where a runtime guard runs: function and lambda parameters and returns and struct/ADT fields. A typed `let`, `bind` or `match` binder, which has no guard, rejects an implicit cast into a record.
+- **B9:**
+  - **Question:** Runtime guards
+  - **Decision:** Entry guards check `mapp`, each required key, each present optional key's value, and exactness of closed records. Function parameters and returns use a first-class `(rec "<canon>")` descriptor (the full canonical shape) backed by a pure object-local predicate, so self and same-descriptor tail calls stay direct; lambda guards inline the same check. Guards come from annotations, so they hold under `--no-typecheck`, `--sandbox`, `--safe-jit`, `-O1`, `-O2`, GC64K and AArch64.
+- **B10:**
+  - **Question:** FBIP
+  - **Decision:** `(!record ...)` is a unique record backed by `!map`: `put` updates in place through `rt_fbip_map_put`; `del` stays the persistent `rt_b_map_del` (there is no FBIP delete); its result is a transferred unique value (not guaranteed fresh: deleting an absent key returns the input).
+- **M:**
+  - **Question:** Modules
+  - **Decision:** Four new Stage-0 modules (`xa_comp_traits_mp`, `xa_comp_traits_at`, `xa_comp_rec`, `xa_comp_rec_ty`), each planned under 1,800 LOC, every function under 150 LOC, zero `tools/size_ratchet.sexp` entries. `COMPILER_MODULES` grows from 159 to 163 (143 core + 20 ACR).
 
 ## 1. Ground Truth: What Exists Today
 
@@ -220,15 +262,27 @@ Examples, all valid after this wave:
 
 ### 2.2 Disambiguation and Backward Compatibility
 
-| Form | Reading rule | Why it cannot collide |
-|---|---|---|
-| `(trait (Ord a) ...)` | N = 1, unchanged record and XIF1 shape. | Identical to Wave-T11. |
-| `(trait (Convert a b) ...)` | N >= 2. Each `tpi` a plain symbol, pairwise distinct, not a builtin type name, not a keyword, not `!`-prefixed, no `/`. | Rejected today (`expects exactly 1 type parameter`). |
-| `(impl (Convert i64 str) (def ...))` | Concrete impl of arity 2. | Rejected today (header must have exactly 2 elements). |
-| `(impl X Y ...)` parameterized test | Parameterized iff `Y` is a proper list whose head is a symbol whose base name is none of `def`, `defun`, `def-`, `defun-local` and is not a keyword. One shared predicate, `xa-trmp-pimpl-form-p`, replaces `xa-tr-pimpl-form-p`, the Stage-0 "first entry is a pair" test, `xat-sl-impl-hdr`, `xac-impl-constrained-p`, `xa-trm-impl-constrained-p` and the eval, lean, render and fmt copies. | Adding `def-` / `defun-local` fixes today's misreading of `(impl (T i64) (def- ...))`; the keyword exclusion only affects the new `(:type ...)` entries. |
-| `(def (f (a Ord)) ...)` | Unchanged shorthand for `:where (Ord a)`. | Same parse, desugared into the same constraint list. |
-| `(def (f a b :where (Convert a b)) ...)` | Header elements before `:where` are parsed by `xa-parse-fn-tparams-loop` as today; every element after it is a constraint. | `:where` is the only keyword ever accepted in a header. `:where` with no constraint after it, and any other keyword in a header, trait parameter list, impl parameter list, struct/ADT/alias name or type parameter, is rejected in both `xa-parse-fn-tparams-loop` and `xa-tr-cparam-hdr-p` (hardening; zero uses in the repository). |
-| `(dot N)`, `(appn a b N !e)` | Length and effect parameters keep their roles and may appear in no constraint. | `one role per parameter` (reusing the `xa_comp_vecn.aln` role checks). |
+- **`(trait (Ord a) ...)`:**
+  - **Reading rule:** N = 1, unchanged record and XIF1 shape.
+  - **Why it cannot collide:** Identical to Wave-T11.
+- **`(trait (Convert a b) ...)`:**
+  - **Reading rule:** N >= 2. Each `tpi` a plain symbol, pairwise distinct, not a builtin type name, not a keyword, not `!`-prefixed, no `/`.
+  - **Why it cannot collide:** Rejected today (`expects exactly 1 type parameter`).
+- **`(impl (Convert i64 str) (def ...))`:**
+  - **Reading rule:** Concrete impl of arity 2.
+  - **Why it cannot collide:** Rejected today (header must have exactly 2 elements).
+- **`(impl X Y ...)` parameterized test:**
+  - **Reading rule:** Parameterized iff `Y` is a proper list whose head is a symbol whose base name is none of `def`, `defun`, `def-`, `defun-local` and is not a keyword. One shared predicate, `xa-trmp-pimpl-form-p`, replaces `xa-tr-pimpl-form-p`, the Stage-0 "first entry is a pair" test, `xat-sl-impl-hdr`, `xac-impl-constrained-p`, `xa-trm-impl-constrained-p` and the eval, lean, render and fmt copies.
+  - **Why it cannot collide:** Adding `def-` / `defun-local` fixes today's misreading of `(impl (T i64) (def- ...))`; the keyword exclusion only affects the new `(:type ...)` entries.
+- **`(def (f (a Ord)) ...)`:**
+  - **Reading rule:** Unchanged shorthand for `:where (Ord a)`.
+  - **Why it cannot collide:** Same parse, desugared into the same constraint list.
+- **`(def (f a b :where (Convert a b)) ...)`:**
+  - **Reading rule:** Header elements before `:where` are parsed by `xa-parse-fn-tparams-loop` as today; every element after it is a constraint.
+  - **Why it cannot collide:** `:where` is the only keyword ever accepted in a header. `:where` with no constraint after it, and any other keyword in a header, trait parameter list, impl parameter list, struct/ADT/alias name or type parameter, is rejected in both `xa-parse-fn-tparams-loop` and `xa-tr-cparam-hdr-p` (hardening; zero uses in the repository).
+- **`(dot N)`, `(appn a b N !e)`:**
+  - **Reading rule:** Length and effect parameters keep their roles and may appear in no constraint.
+  - **Why it cannot collide:** `one role per parameter` (reusing the `xa_comp_vecn.aln` role checks).
 
 ### 2.3 Static Semantics of Traits
 
@@ -319,20 +373,18 @@ distinct linear variables, so no occurs check is needed). The test is O(N) per p
 
 **Expected type threading (`" ?want"`)**, one reserved key in the existing rewriter mode map:
 
-| Context | `" ?want"` while rewriting the subexpression |
-|---|---|
-| Tail of a `def` body with declared `-> R` (`xa-tr-rw-sig-body`) | `R`, substituted in a specialization |
-| Initializer of a typed `let` / `let*` / `bind` binder `((x T) e)` | `T` |
-| Argument `i` of a call to an `f:` or `g:` function with a declared parameter type | that type, instantiated with bindings from earlier arguments |
-| Argument `i` of a trait method call whose declared type mentions only already-bound trait parameters | the substituted declared type |
-| `(cons a d)` with want `(pair A D)` / `(list E)` | `A` / `E` for `a`, `D` / `(list E)` for `d` |
-| `(list e ...)`, `(vec e ...)` with want `(list E)` / `(vec E)` / `(tuple T1 ...)` | `E`, or `Ti` by position |
-| `(values e ...)` with want `(values T1 ...)` | `Ti` by position |
-| `(map 'k v ...)` with want a record / `(map K V)` | the declared field type / `V` for each value |
-| Value of a `(? T)` want | `T` |
-| Arguments of a struct constructor or ADT variant (`make-point`, `Some`) | the declared field types, instantiated |
-| Tail positions of `if`, `cond`, `case`, `match`, `let`, `let*`, `progn` | inherited |
-| Every other position | cleared |
+- **Tail of a `def` body with declared `-> R` (`xa-tr-rw-sig-body`):** `R`, substituted in a specialization
+- **Initializer of a typed `let` / `let*` / `bind` binder `((x T) e)`:** `T`
+- **Argument `i` of a call to an `f:` or `g:` function with a declared parameter type:** that type, instantiated with bindings from earlier arguments
+- **Argument `i` of a trait method call whose declared type mentions only already-bound trait parameters:** the substituted declared type
+- **`(cons a d)` with want `(pair A D)` / `(list E)`:** `A` / `E` for `a`, `D` / `(list E)` for `d`
+- **`(list e ...)`, `(vec e ...)` with want `(list E)` / `(vec E)` / `(tuple T1 ...)`:** `E`, or `Ti` by position
+- **`(values e ...)` with want `(values T1 ...)`:** `Ti` by position
+- **`(map 'k v ...)` with want a record / `(map K V)`:** the declared field type / `V` for each value
+- **Value of a `(? T)` want:** `T`
+- **Arguments of a struct constructor or ADT variant (`make-point`, `Some`):** the declared field types, instantiated
+- **Tail positions of `if`, `cond`, `case`, `match`, `let`, `let*`, `progn`:** inherited
+- **Every other position:** cleared
 
 **Header ambiguity check.** `xa-trmp-chk-hdr-determined` runs only on constrained generics (a shorthand or
 `:where` constraint is present; plain generics keep today's behaviour) and rejects one whose header type variable appears
@@ -372,12 +424,18 @@ variable seen only through `(Elem c)` could never be fixed at a call.
 
 ### 2.7 Naming Contract and Monomorphization Keys
 
-| Artifact | N = 1 (unchanged) | N >= 2 |
-|---|---|---|
-| Impl method helper | `__xat_impl_<trait>_<type>_<method>` | `__xat_impl_<trait>_<c1>__<c2>[__<ci>...]_<method>` |
-| Parameterized template | `__xat_bimpl_<trait>_<ctor>_<method>` | `__xat_bimpl_<trait>_<p1>__<p2>..._<method>`; a pattern component is the z-encoded constructor head, the concrete type component, or `zv` for a bare variable |
-| Specialization | `<fn>__xat_<t1>[_<t2>...]` | unchanged rule; constrained parameters are every header type variable named by a constraint (shorthand or `:where`), in header declaration order |
-| Abstract check copy | `<fn>__xat__chk` | unchanged |
+- **Impl method helper:**
+  - **N = 1 (unchanged):** `__xat_impl_<trait>_<type>_<method>`
+  - **N >= 2:** `__xat_impl_<trait>_<c1>__<c2>[__<ci>...]_<method>`
+- **Parameterized template:**
+  - **N = 1 (unchanged):** `__xat_bimpl_<trait>_<ctor>_<method>`
+  - **N >= 2:** `__xat_bimpl_<trait>_<p1>__<p2>..._<method>`; a pattern component is the z-encoded constructor head, the concrete type component, or `zv` for a bare variable
+- **Specialization:**
+  - **N = 1 (unchanged):** `<fn>__xat_<t1>[_<t2>...]`
+  - **N >= 2:** unchanged rule; constrained parameters are every header type variable named by a constraint (shorthand or `:where`), in header declaration order
+- **Abstract check copy:**
+  - **N = 1 (unchanged):** `<fn>__xat__chk`
+  - **N >= 2:** unchanged
 
 Components never contain `_` and are never empty, and a structured type's parts are joined by a single `_`, so
 `__` separates tuple positions unambiguously; `xa-tr-chk-impl-name-uniq` and `xa-tr-enqueue` keep their owner-key
@@ -390,19 +448,17 @@ Every site that parses trait, impl or constrained headers outside Pass A/B is up
 predicates of `xa_comp_traits_mp.aln` (`xa-trmp-pimpl-form-p`, `xa-trmp-split-where`, `xa-trmp-impl-targets`,
 `xa-trmp-trait-members`):
 
-| Site | Change |
-|---|---|
-| `src/xa_comp_mac_module.aln`: `xa-mod-rw-cimpl-form`, `xa-mod-rw-pimpl-form`, `xa-mod-rw-trait-methods`, `xa-mod-rw-impl-methods`, `xa-mod-rw-hdr-tcon` | Qualify N target types and pattern positions; qualify `:where` constraint heads and associated type names (`m/Elem`); Pass 1 export checks treat associated types as exportable trait members and reject collisions with exported types. |
-| `src/xa_comp_mod_iface.aln`: `xa-trm-hdr-bare`, `xa-trm-impl-constrained-p`, `xa-trm-impl-hdr-form`, `xa-trm-impl-method-forms`, `xa-trm-impl-fn-name`, `xa-trm-impl-head`, `xa-trm-trait-members`, `xa-trm-trait-super-names`, `xa-trm-form-triggers`, `xa-xif-hdr-tpset`, `xa-xif-sig-line` | N-ary impl heads; associated type members; index-mapped supers; `:where` constraints stop the type-parameter set; signature lines print canonical record types. |
-| `src/xa_comp_mod_xao.aln`: `xa-xao-chk-ifitems` | Accept the `meta2` heads by exact head symbol. |
-| `src/xa_comp_traits.aln`: `xa-tr-ifm-needs-p` | `meta2` records also trigger the trait passes. |
-| `src/xa_comp_modscope.aln`: `xa-mod-trait-forms` | Associated type names are trait members for scoping. |
-| `src/xa_comp_traits_mono.aln`: `xa-tr-macro-hit` | Associated type names may not collide with macro names either. |
-| `tools/xao_linker/xa_xao_interfaces.aln` | Section 3.5. |
-| `tools/alien_cli/xa_cli_verify.aln`: `xac-impl-constrained-p` | Shared parameterized-impl rule. |
-| `tools/eval/xa_eval_modules.aln`, `tools/lean/xa_lean_modules.aln` | Same flattening as the compiler. |
-| `tools/fmt/xa_fmt_fold.aln` | Never fold N-ary, parameterized or `:type`-carrying impls (a 3-line arm; the file is at 2,793 LOC). |
-| `tools/self_test/xa_st_phase0.aln`: `xat-sl-impl-hdr` | Read `(Trait T1 ... Tn)` and parameterized headers, so the size lint keys an impl body as `(impl "Trait" "T1 T2")` and still finds its functions. The `size_ratchet.sexp` scope grammar is unchanged (the type slot is the space-joined tuple). |
+- **`src/xa_comp_mac_module.aln`: `xa-mod-rw-cimpl-form`, `xa-mod-rw-pimpl-form`, `xa-mod-rw-trait-methods`, `xa-mod-rw-impl-methods`, `xa-mod-rw-hdr-tcon`:** Qualify N target types and pattern positions; qualify `:where` constraint heads and associated type names (`m/Elem`); Pass 1 export checks treat associated types as exportable trait members and reject collisions with exported types.
+- **`src/xa_comp_mod_iface.aln`: `xa-trm-hdr-bare`, `xa-trm-impl-constrained-p`, `xa-trm-impl-hdr-form`, `xa-trm-impl-method-forms`, `xa-trm-impl-fn-name`, `xa-trm-impl-head`, `xa-trm-trait-members`, `xa-trm-trait-super-names`, `xa-trm-form-triggers`, `xa-xif-hdr-tpset`, `xa-xif-sig-line`:** N-ary impl heads; associated type members; index-mapped supers; `:where` constraints stop the type-parameter set; signature lines print canonical record types.
+- **`src/xa_comp_mod_xao.aln`: `xa-xao-chk-ifitems`:** Accept the `meta2` heads by exact head symbol.
+- **`src/xa_comp_traits.aln`: `xa-tr-ifm-needs-p`:** `meta2` records also trigger the trait passes.
+- **`src/xa_comp_modscope.aln`: `xa-mod-trait-forms`:** Associated type names are trait members for scoping.
+- **`src/xa_comp_traits_mono.aln`: `xa-tr-macro-hit`:** Associated type names may not collide with macro names either.
+- **`tools/xao_linker/xa_xao_interfaces.aln`:** Section 3.5.
+- **`tools/alien_cli/xa_cli_verify.aln`: `xac-impl-constrained-p`:** Shared parameterized-impl rule.
+- **`tools/eval/xa_eval_modules.aln`, `tools/lean/xa_lean_modules.aln`:** Same flattening as the compiler.
+- **`tools/fmt/xa_fmt_fold.aln`:** Never fold N-ary, parameterized or `:type`-carrying impls (a 3-line arm; the file is at 2,793 LOC).
+- **`tools/self_test/xa_st_phase0.aln`: `xat-sl-impl-hdr`:** Read `(Trait T1 ... Tn)` and parameterized headers, so the size lint keys an impl body as `(impl "Trait" "T1 T2")` and still finds its functions. The `size_ratchet.sexp` scope grammar is unchanged (the type slot is the space-joined tuple).
 
 **Seeded and unseeded parity.** `xa-expand-macros-seeded` runs the same sequence as `xa-expand-macros-body`,
 `xa-ref-desugar` included, so a split unit enforces exactly the same rules (including the refined-binding
@@ -416,20 +472,18 @@ a tuple or a member name another trait owns.
 
 ### 2.9 Diagnostics (exact text, used by regress `COMPILE-ERROR` cases)
 
-| Trigger | Message |
-|---|---|
-| Duplicate trait parameter | `Trait error: trait Convert declares type parameter a twice` |
-| Method missing a parameter | `Trait error: method m of trait Convert does not mention type parameter b` |
-| Arity mismatch in impl or constraint | `Type error: trait Convert expects 2 type arguments, got 1` |
-| Overlap (local / link) | `Impl error: overlapping impls of trait Convert for <tuple1> and <tuple2>` / `Link error: overlapping impls of trait Convert: ...` |
-| Unanchored blanket | `Impl error: impl of Convert must anchor at least one position` |
-| Non-linear pattern | `Impl error: impl variable a occurs twice in the target of trait Convert` |
-| Undetermined parameter | `Type error: cannot determine type parameter b of trait Convert at call to convert; annotate the expected result type` |
-| Undetermined header variable | `Type error: type parameter c of g is not determined by its parameters or result (it appears only in :where or inside projections)` |
-| Missing impl | `Type error: types (i64 bool) do not implement trait Convert` |
-| Empty `:where` / keyword parameter | `Type error: :where needs at least one constraint` / `Type error: keyword :foo is not a type parameter` |
-| Unentailed constraint in a template | `Type error: constraint (Convert a b) is not entailed in to-pair` |
-| Budget / cycle | `Type error: trait resolution for Convert exceeded its work budget` / `Type error: trait resolution for Convert is cyclic` |
+- **Duplicate trait parameter:** `Trait error: trait Convert declares type parameter a twice`
+- **Method missing a parameter:** `Trait error: method m of trait Convert does not mention type parameter b`
+- **Arity mismatch in impl or constraint:** `Type error: trait Convert expects 2 type arguments, got 1`
+- **Overlap (local / link):** `Impl error: overlapping impls of trait Convert for <tuple1> and <tuple2>` / `Link error: overlapping impls of trait Convert: ...`
+- **Unanchored blanket:** `Impl error: impl of Convert must anchor at least one position`
+- **Non-linear pattern:** `Impl error: impl variable a occurs twice in the target of trait Convert`
+- **Undetermined parameter:** `Type error: cannot determine type parameter b of trait Convert at call to convert; annotate the expected result type`
+- **Undetermined header variable:** `Type error: type parameter c of g is not determined by its parameters or result (it appears only in :where or inside projections)`
+- **Missing impl:** `Type error: types (i64 bool) do not implement trait Convert`
+- **Empty `:where` / keyword parameter:** `Type error: :where needs at least one constraint` / `Type error: keyword :foo is not a type parameter`
+- **Unentailed constraint in a template:** `Type error: constraint (Convert a b) is not entailed in to-pair`
+- **Budget / cycle:** `Type error: trait resolution for Convert exceeded its work budget` / `Type error: trait resolution for Convert is cyclic`
 
 ## 3. Feature A2: Associated Types
 
@@ -754,22 +808,20 @@ loses a lacks set. Because the record is a `"g"` term, `xa-gtyp-resolve-eval`, `
 `xa-gtyp-eff-claim-pol-p`, `xa-gtyp-eff-claim-neg-p` and `xa-gtyp-bot-pos-loop` traverse fields and row without
 change. Record-specific arms are needed exactly in:
 
-| Function | Arm |
-|---|---|
-| `xa-gtyp-raw-eval` / `xa-gtyp-raw-cont` (`src/xa_comp_types.aln`) | build the term for `record` / `!record` (frame kind 11), before the uniqueness branch |
-| `xa-gtyp-inv-mode` and `xa-gtyp-inv-mode-at` (`src/xa_comp_types_unify.aln`) | every field position and the row position of a `" rec:"` name are `'cov`; the `MODE` leaf is ignored |
-| `xa-gtyp-inv-eq-loop` | a `" rec"` arm comparing the two records after flattening rows, by canonical key set, requiredness and field types, ignoring `MODE`, so a literal record flows into an invariant position such as `(pid (record ...))` whenever it is the same record |
-| `xa-gtyp-unify-loop-n` | when either side has a `" rec:"` name, delegate to `xa-gtrec-unify` before the same-name `"g"` path |
-| `xa-gtyp-join-eval` | delegate to `xa-gtrec-join` |
-| `xa-gtyp-resolve-eval` / `xa-gtyp-resolve-cont` | dereference a bound `ruv` and flatten the row into the outer record, rejecting a duplicate label at flattening time (`row r already lacks key :k`). Lacks sets are the early check; flattening is the soundness check, so a lacks set lost anywhere cannot admit a duplicate. |
-| `xa-gtyp-fresh-uvs-eval` and its renaming helpers | rename a `ruv` to a fresh `ruv`, copying its lacks set |
-| `xa-gtyp-occurs-n`, `xa-gtyp-deref` | treat a `ruv` like a `uv` (`xa-gtyp-deref` follows a bound `ruv` exactly as it follows a bound `uv`) |
-| `xa-gtyp-any-claim-push` (`src/xa_comp_effclaim.aln`) | cross-shape arm: when the two sides are records with different key sets, pair field types by key (not by position) before pushing claims |
-| `xa-gtyp-tvar-walk` (raw types) | descend into `record` / `!record` field types with covariant polarity, so `!e` stays covariant in `(struct (S !e) (cfg (record (:h (fn (str) i64 !e)))))` |
-| `xa-gtyp-fmt-eval-n` | print `(record (:host str) ...)` in diagnostics |
-| `xa-gtyp-eval-bi-poly` (`map-*` and literal bucket) and the `get-or` handler in `src/xa_comp_types_join.aln` | operation typing of Section 4.4 (`get-or` is routed through its existing join-side handler) |
-| `mapp` narrowing (`src/xa_comp_types_join.aln`) | a record stays a record in the true branch; `any` narrows to bare `map` only |
-| `setq` checking (`src/xa_comp_types_chk.aln`) | assigning to a record-typed variable accepts only a value already typed as a compatible record (no shape strengthening from `any` or a map) |
+- **`xa-gtyp-raw-eval` / `xa-gtyp-raw-cont` (`src/xa_comp_types.aln`):** build the term for `record` / `!record` (frame kind 11), before the uniqueness branch
+- **`xa-gtyp-inv-mode` and `xa-gtyp-inv-mode-at` (`src/xa_comp_types_unify.aln`):** every field position and the row position of a `" rec:"` name are `'cov`; the `MODE` leaf is ignored
+- **`xa-gtyp-inv-eq-loop`:** a `" rec"` arm comparing the two records after flattening rows, by canonical key set, requiredness and field types, ignoring `MODE`, so a literal record flows into an invariant position such as `(pid (record ...))` whenever it is the same record
+- **`xa-gtyp-unify-loop-n`:** when either side has a `" rec:"` name, delegate to `xa-gtrec-unify` before the same-name `"g"` path
+- **`xa-gtyp-join-eval`:** delegate to `xa-gtrec-join`
+- **`xa-gtyp-resolve-eval` / `xa-gtyp-resolve-cont`:** dereference a bound `ruv` and flatten the row into the outer record, rejecting a duplicate label at flattening time (`row r already lacks key :k`). Lacks sets are the early check; flattening is the soundness check, so a lacks set lost anywhere cannot admit a duplicate.
+- **`xa-gtyp-fresh-uvs-eval` and its renaming helpers:** rename a `ruv` to a fresh `ruv`, copying its lacks set
+- **`xa-gtyp-occurs-n`, `xa-gtyp-deref`:** treat a `ruv` like a `uv` (`xa-gtyp-deref` follows a bound `ruv` exactly as it follows a bound `uv`)
+- **`xa-gtyp-any-claim-push` (`src/xa_comp_effclaim.aln`):** cross-shape arm: when the two sides are records with different key sets, pair field types by key (not by position) before pushing claims
+- **`xa-gtyp-tvar-walk` (raw types):** descend into `record` / `!record` field types with covariant polarity, so `!e` stays covariant in `(struct (S !e) (cfg (record (:h (fn (str) i64 !e)))))`
+- **`xa-gtyp-fmt-eval-n`:** print `(record (:host str) ...)` in diagnostics
+- **`xa-gtyp-eval-bi-poly` (`map-*` and literal bucket) and the `get-or` handler in `src/xa_comp_types_join.aln`:** operation typing of Section 4.4 (`get-or` is routed through its existing join-side handler)
+- **`mapp` narrowing (`src/xa_comp_types_join.aln`):** a record stays a record in the true branch; `any` narrows to bare `map` only
+- **`setq` checking (`src/xa_comp_types_chk.aln`):** assigning to a record-typed variable accepts only a value already typed as a compatible record (no shape strengthening from `any` or a map)
 
 Surface-type walkers read raw annotations and get explicit arms that descend into field types:
 `xa-raw-type-has-param-loop` (so a record mentioning a type variable sets `" ?has_gen"`), `xa-xif-raw-has-param-p`,
@@ -790,19 +842,39 @@ declared output fields plus the disjoint row fields, so `with-host` returns the 
 
 **Subtyping** (actual `A` against expected `E`, all in `xa-gtrec-unify`):
 
-| A | E | Rule |
-|---|---|---|
-| closed record | closed record | Same key set. Each E-required key is A-required. An E-optional key may be A-required, A-optional or absent from A. Field types covariant. |
-| open record | closed record | Rejected (unknown extra keys). |
-| record | open record, no row | Every E-required key is A-required. An E-optional key may be A-optional or A-required, and may be absent from A **only if A is closed** (an open A might hold it at another type). A's extra keys allowed. |
-| record | open record with row `rho` | As above; `rho` binds to the record of A's remaining fields, subject to the lacks set; when both sides have rows, missing labels on each side go into one fresh shared row; a rigid row (`("tp" r)` in its own body) absorbs no labels. Occurs check on rows. |
-| closed record | `(map K V)` | `sym <: K` and every field type `<: V` (a `uv` value binds to the join of all field types). |
-| open record | `(map K V)` | only `(map any any)` / bare `map`: an open record's extra keys are unchecked and need not be symbols. |
-| record | bare `map`, `any`, `(map any any)` | accepted (widening), **except** when any field type carries a negative effect claim (`xa-gtyp-eff-claim-neg-p`, e.g. a `(fn ((fn (i64) i64 !pure)) i64)` field): erasing it would let an effectful callback be passed where a pure one was promised. |
-| `(map K V)` | record | rejected statically. |
-| `any`, bare `map`, untyped value | record | accepted **only at a guarded boundary** (function or lambda parameter or return, struct/ADT field), where the runtime guard checks it; rejected when any field type makes a definite effect claim (Wave-T11 "no casts into effect claims"). |
-| `any`, bare `map`, untyped value | record with a named row (`&open r`, quantified at a call site or rigid in its own body) | rejected, at guarded boundaries too: the guard checks only the declared keys, so letting an unchecked value bind `r` would let a second argument sharing `r` claim types for keys nobody checked. Anonymous `&open` stays accepted (it binds nothing). |
-| `any`, untyped container | a type with a record **nested inside** a container (`(list (record ...))`, `(vec ...)`, `(map K (record ...))`, `(? ...)` excepted) | rejected at every position, guarded or not: container guards are shallow and never check elements. |
+- **closed record:**
+  - **E:** closed record
+  - **Rule:** Same key set. Each E-required key is A-required. An E-optional key may be A-required, A-optional or absent from A. Field types covariant.
+- **open record:**
+  - **E:** closed record
+  - **Rule:** Rejected (unknown extra keys).
+- **record:**
+  - **E:** open record, no row
+  - **Rule:** Every E-required key is A-required. An E-optional key may be A-optional or A-required, and may be absent from A **only if A is closed** (an open A might hold it at another type). A's extra keys allowed.
+- **record:**
+  - **E:** open record with row `rho`
+  - **Rule:** As above; `rho` binds to the record of A's remaining fields, subject to the lacks set; when both sides have rows, missing labels on each side go into one fresh shared row; a rigid row (`("tp" r)` in its own body) absorbs no labels. Occurs check on rows.
+- **closed record:**
+  - **E:** `(map K V)`
+  - **Rule:** `sym <: K` and every field type `<: V` (a `uv` value binds to the join of all field types).
+- **open record:**
+  - **E:** `(map K V)`
+  - **Rule:** only `(map any any)` / bare `map`: an open record's extra keys are unchecked and need not be symbols.
+- **record:**
+  - **E:** bare `map`, `any`, `(map any any)`
+  - **Rule:** accepted (widening), **except** when any field type carries a negative effect claim (`xa-gtyp-eff-claim-neg-p`, e.g. a `(fn ((fn (i64) i64 !pure)) i64)` field): erasing it would let an effectful callback be passed where a pure one was promised.
+- **`(map K V)`:**
+  - **E:** record
+  - **Rule:** rejected statically.
+- **`any`, bare `map`, untyped value:**
+  - **E:** record
+  - **Rule:** accepted **only at a guarded boundary** (function or lambda parameter or return, struct/ADT field), where the runtime guard checks it; rejected when any field type makes a definite effect claim (Wave-T11 "no casts into effect claims").
+- **`any`, bare `map`, untyped value:**
+  - **E:** record with a named row (`&open r`, quantified at a call site or rigid in its own body)
+  - **Rule:** rejected, at guarded boundaries too: the guard checks only the declared keys, so letting an unchecked value bind `r` would let a second argument sharing `r` claim types for keys nobody checked. Anonymous `&open` stays accepted (it binds nothing).
+- **`any`, untyped container:**
+  - **E:** a type with a record **nested inside** a container (`(list (record ...))`, `(vec ...)`, `(map K (record ...))`, `(? ...)` excepted)
+  - **Rule:** rejected at every position, guarded or not: container guards are shallow and never check elements.
 
 **Typed bindings never cast.** A typed `let`, `let*`, `bind` / `mv-let` or `match` binder has no runtime guard,
 and neither does `setq`, a checked literal's value slot, or a `put` / `map-merge` result, so an implicit cast from
@@ -831,26 +903,60 @@ type.
 `xa_comp_rec_ty.aln` behind one hook in `xa-gtyp-eval-bi-poly`. Builtins are recognized only when unshadowed,
 as for every other typed builtin.
 
-| Operation | Rigid record `R` | Literal record `L` |
-|---|---|---|
-| `(get r k)`, literal declared required key | field type `T` | `T` |
-| `(get r k)`, literal declared optional key | `(? T)`, or `T` after a `has` narrowing | `(? T)` |
-| `(get r k)`, literal undeclared key | error `record has no key :k (declared keys: ...)` | `nil` (a closed literal record lacks it) |
-| `(get r k)`, `k` typed by a closed union of keyword singletons | join of the named fields (nullable if any is optional); an undeclared member is an error | same; an undeclared member contributes `nil` |
-| `(get r k)`, any other key | closed: `(? (join of all field types))`; open: `any`, rejected under `--strict-types` | `(? (join ...))` |
-| `(get-or r k d)`, required key | `T`; `d` must be `nil` or `<: T` (the Wave-T9B tuple rule) | same |
-| `(get-or r k d)`, optional key | `T` when `d <: T`; `(? T)` when `d` is `nil`; otherwise error `default for record key :k expects T, got D` | same |
-| `(get-or r k d)`, literal undeclared key | error `record has no key :k` | type of `d` (the closed literal record lacks the key) |
-| `(get-or r k d)`, dynamic key | closed: `(join of all field types and D)`; open: `any`, rejected under `--strict-types` | `(join ...)` with `D` |
-| `(has r k)`, literal key | `bool`; narrows a local `r` (Section 4.4.1) | same |
-| `(put r k v)`, literal declared key | `v <: T`, else error `record key :k expects T, got V`; result `R` | `L` with field `k` replaced by `V` |
-| `(put r k v)`, literal undeclared key | error `record has no key :k` (open records too: the row may hold `:k` at another type) | `L` extended with `(:k V)` |
-| `(put r k v)`, non-literal key | key typed by a union of declared keys: `v` must fit every named field; otherwise error | widens to `(map (K join sym) (join ...))` where `K` is the key's actual type, so a non-symbol key is reflected in the result type |
-| `(del r k)`, literal key | optional key: result `R`; required or undeclared key: error | functional removal |
-| `(len r)` | `i64` | `i64` |
-| `(map-keys r)` | closed: `(list (or ':k1 ...))`, a declared closed union usable by exhaustive `case`; open: `(list any)` (extra keys of an open record need not be symbols) | closed: `(list (or ...))` marked inferred (`'inf`), so the Wave-T12 open-dispatch rule applies under a catch-all and no unreachable-arm regression appears |
-| `(map-merge r1 r2)`, both closed | per key: only in `r1` keeps `r1`'s field; only in `r2` keeps `r2`'s; in both with `r2` required takes `r2`'s field (required); in both with `r2` optional joins both value types (effects included) and is required iff it is required in either input; mode rigid iff both rigid | same |
-| `(map-merge r1 r2)`, otherwise | closed inputs widen to `(map sym (join ...))`, open inputs to bare `map` | same |
+- **`(get r k)`, literal declared required key:**
+  - **Rigid record `R`:** field type `T`
+  - **Literal record `L`:** `T`
+- **`(get r k)`, literal declared optional key:**
+  - **Rigid record `R`:** `(? T)`, or `T` after a `has` narrowing
+  - **Literal record `L`:** `(? T)`
+- **`(get r k)`, literal undeclared key:**
+  - **Rigid record `R`:** error `record has no key :k (declared keys: ...)`
+  - **Literal record `L`:** `nil` (a closed literal record lacks it)
+- **`(get r k)`, `k` typed by a closed union of keyword singletons:**
+  - **Rigid record `R`:** join of the named fields (nullable if any is optional); an undeclared member is an error
+  - **Literal record `L`:** same; an undeclared member contributes `nil`
+- **`(get r k)`, any other key:**
+  - **Rigid record `R`:** closed: `(? (join of all field types))`; open: `any`, rejected under `--strict-types`
+  - **Literal record `L`:** `(? (join ...))`
+- **`(get-or r k d)`, required key:**
+  - **Rigid record `R`:** `T`; `d` must be `nil` or `<: T` (the Wave-T9B tuple rule)
+  - **Literal record `L`:** same
+- **`(get-or r k d)`, optional key:**
+  - **Rigid record `R`:** `T` when `d <: T`; `(? T)` when `d` is `nil`; otherwise error `default for record key :k expects T, got D`
+  - **Literal record `L`:** same
+- **`(get-or r k d)`, literal undeclared key:**
+  - **Rigid record `R`:** error `record has no key :k`
+  - **Literal record `L`:** type of `d` (the closed literal record lacks the key)
+- **`(get-or r k d)`, dynamic key:**
+  - **Rigid record `R`:** closed: `(join of all field types and D)`; open: `any`, rejected under `--strict-types`
+  - **Literal record `L`:** `(join ...)` with `D`
+- **`(has r k)`, literal key:**
+  - **Rigid record `R`:** `bool`; narrows a local `r` (Section 4.4.1)
+  - **Literal record `L`:** same
+- **`(put r k v)`, literal declared key:**
+  - **Rigid record `R`:** `v <: T`, else error `record key :k expects T, got V`; result `R`
+  - **Literal record `L`:** `L` with field `k` replaced by `V`
+- **`(put r k v)`, literal undeclared key:**
+  - **Rigid record `R`:** error `record has no key :k` (open records too: the row may hold `:k` at another type)
+  - **Literal record `L`:** `L` extended with `(:k V)`
+- **`(put r k v)`, non-literal key:**
+  - **Rigid record `R`:** key typed by a union of declared keys: `v` must fit every named field; otherwise error
+  - **Literal record `L`:** widens to `(map (K join sym) (join ...))` where `K` is the key's actual type, so a non-symbol key is reflected in the result type
+- **`(del r k)`, literal key:**
+  - **Rigid record `R`:** optional key: result `R`; required or undeclared key: error
+  - **Literal record `L`:** functional removal
+- **`(len r)`:**
+  - **Rigid record `R`:** `i64`
+  - **Literal record `L`:** `i64`
+- **`(map-keys r)`:**
+  - **Rigid record `R`:** closed: `(list (or ':k1 ...))`, a declared closed union usable by exhaustive `case`; open: `(list any)` (extra keys of an open record need not be symbols)
+  - **Literal record `L`:** closed: `(list (or ...))` marked inferred (`'inf`), so the Wave-T12 open-dispatch rule applies under a catch-all and no unreachable-arm regression appears
+- **`(map-merge r1 r2)`, both closed:**
+  - **Rigid record `R`:** per key: only in `r1` keeps `r1`'s field; only in `r2` keeps `r2`'s; in both with `r2` required takes `r2`'s field (required); in both with `r2` optional joins both value types (effects included) and is required iff it is required in either input; mode rigid iff both rigid
+  - **Literal record `L`:** same
+- **`(map-merge r1 r2)`, otherwise:**
+  - **Rigid record `R`:** closed inputs widen to `(map sym (join ...))`, open inputs to bare `map`
+  - **Literal record `L`:** same
 
 #### 4.4.1 `has` Narrowing
 
@@ -919,18 +1025,16 @@ plus O(F) HAMT probes per guarded boundary, F the declared field count.
 
 **AIR wiring.**
 
-| Site | Change |
-|---|---|
-| `xa-air-l-cmod-struct-guard-nonopt` | `"rec:"` arm: `(__xa_recg_<h> var)`; composes with `opt:` / `(or ...)` and with `xa-air-l-cw-rewrap-body` |
-| `xa-air-l-cmod-type-sym-name` | returns `nil` for `"rec:"` (no separate scalar kind guard; the predicate tests `mapp` itself). Cost: the parameter no longer carries the scalar `map` kind fact into the body, so a later map operation keeps its own kind check (a small, measured perf cost; Section 8.3). |
-| `xa-air-l-cmod-struct-ret-guard-nonopt` | `"rec:<canon>"` maps to the descriptor `(rec "<canon>")`, carrying the **full canonical shape**; the predicate name is derived from it, and descriptor equality (for tail calls and closed-world proofs) compares the canonical strings, never the 32-bit hash |
-| `xa-air-l-gk-head-p`, `xa-air-l-emit-one-retguard-nonopt`, `xa-air-l-emit-guard-test-br` (`src/xa_air_lower.aln`) | new `rec` head: call the predicate, branch, trap with `Runtime type error` or chain inside `(or ...)` / `(opt ...)` |
-| lambda parameter and return guards (`src/xa_comp_types_chk.aln`) | inline `xa-rec-guard-ast` (no predicate reference) |
-| imported external AIR signatures | the return-guard descriptor of a function imported from another unit is treated as unknown (`'none`) unless the importer compares the full canonical guard semantics, so no cross-unit proof relies on a predicate defined elsewhere |
-| `xa-air-l-cw-ret-desc-kind` | `(rec ...)` proves kind `"map"` for a callee's result |
-| `xa-air-l-cw-desc-kind` | `(rec ...)` is `'none`: no parameter guard is ever proven redundant from a plain map kind |
-| `xa-air-l-cmod-guard-ret-type` | an **undeclared** return whose inferred type is a record (a literal record returned by an unannotated def) widens to `"map"`, exactly as inferred singleton symbols widen to `sym`, so mutual tail calls among unannotated functions keep the constant-space form |
-| guard reserved names | `__xa_b_map-has`, `__xa_b_map-get`, `__xa_b_map-len`, `__xa_b_fx+`, `__air_rv` and the `__xa_recg_` prefix |
+- **`xa-air-l-cmod-struct-guard-nonopt`:** `"rec:"` arm: `(__xa_recg_<h> var)`; composes with `opt:` / `(or ...)` and with `xa-air-l-cw-rewrap-body`
+- **`xa-air-l-cmod-type-sym-name`:** returns `nil` for `"rec:"` (no separate scalar kind guard; the predicate tests `mapp` itself). Cost: the parameter no longer carries the scalar `map` kind fact into the body, so a later map operation keeps its own kind check (a small, measured perf cost; Section 8.3).
+- **`xa-air-l-cmod-struct-ret-guard-nonopt`:** `"rec:<canon>"` maps to the descriptor `(rec "<canon>")`, carrying the **full canonical shape**; the predicate name is derived from it, and descriptor equality (for tail calls and closed-world proofs) compares the canonical strings, never the 32-bit hash
+- **`xa-air-l-gk-head-p`, `xa-air-l-emit-one-retguard-nonopt`, `xa-air-l-emit-guard-test-br` (`src/xa_air_lower.aln`):** new `rec` head: call the predicate, branch, trap with `Runtime type error` or chain inside `(or ...)` / `(opt ...)`
+- **lambda parameter and return guards (`src/xa_comp_types_chk.aln`):** inline `xa-rec-guard-ast` (no predicate reference)
+- **imported external AIR signatures:** the return-guard descriptor of a function imported from another unit is treated as unknown (`'none`) unless the importer compares the full canonical guard semantics, so no cross-unit proof relies on a predicate defined elsewhere
+- **`xa-air-l-cw-ret-desc-kind`:** `(rec ...)` proves kind `"map"` for a callee's result
+- **`xa-air-l-cw-desc-kind`:** `(rec ...)` is `'none`: no parameter guard is ever proven redundant from a plain map kind
+- **`xa-air-l-cmod-guard-ret-type`:** an **undeclared** return whose inferred type is a record (a literal record returned by an unannotated def) widens to `"map"`, exactly as inferred singleton symbols widen to `sym`, so mutual tail calls among unannotated functions keep the constant-space form
+- **guard reserved names:** `__xa_b_map-has`, `__xa_b_map-get`, `__xa_b_map-len`, `__xa_b_fx+`, `__air_rv` and the `__xa_recg_` prefix
 
 **Tail calls.** Self tail calls and tail calls to a callee with an equal `(rec "<canon>")` return descriptor stay
 direct tail calls through the existing descriptor-equality path, so a record-returning accumulator loop runs in
@@ -950,39 +1054,35 @@ clean.
 
 ### 4.7 Interaction with Wave-T11 and Wave-T12 Features
 
-| Feature | Rule |
-|---|---|
-| Covariant `!e` in fields | Effect variables in field types are bound by the enclosing header. Field positions are covariant (Section 4.3), so `!pure` callbacks flow where `!io` ones are expected while a `fn` field's own parameters stay negative for both claim walkers. Reading a callback out keeps its effect, so calling it charges the caller. Guards check only `functionp`. |
-| Singleton symbol unions | Field guard = the union guard. `(get r ':method)` on a rigid record is a declared closed union for the Wave-T12 `case` rules (like a non-generic struct field); on a literal record it is inferred (open dispatch). |
-| Refined alias fields | `xa-ref-param-head-p` recognizes `record` / `!record` (Section 4.2); record-valued aliases are expanded by the desugar before it reads fields. For a parameter `c`, a field predicate becomes `(requires <pred[p := (__xa_b_map-get c ':port)]>)`, each read guarded by `(__xa_b_map-has ...)` of every optional ancestor key (`(or (not (__xa_b_map-has c ':timeout)) <pred>)`); returns get the matching `ensures`. Refinements are binder contracts only: a record built, `put` or cast inside a body is not re-checked there; the next boundary (callee `requires`, own `ensures`, struct constructor) re-establishes the predicate. In `alien-verify` / `alien-lean`, a `put` to a refined field drops that field's refinement fact until a boundary contract re-proves it. A refined alias bound to an associated type is rejected (Section 3.3). Refinements nested inside containers keep the base type only. |
-| Length-indexed fields | Section 4.6 "Shared lengths". |
-| `int` / `num` | Field guards use `integerp` / `numberp` / `f64p` as parameters do; `alien-opt` propagates `int` / `num` taint through record field types and associated type bindings (Section 6.1). |
-| `--strict-types` | Fully annotated records are strict-clean; `any` fields are rejected; anonymous `&open` is allowed. |
-| Struct seal | `vec-set` on a record is a type error (a record is a map); `put` on a record is ordinary typed `put`. |
-| Traits | A record type, or an alias of one, is not an impl target this wave: `Impl error: a structural record type cannot be an impl target; wrap it in a struct`. |
+- **Covariant `!e` in fields:** Effect variables in field types are bound by the enclosing header. Field positions are covariant (Section 4.3), so `!pure` callbacks flow where `!io` ones are expected while a `fn` field's own parameters stay negative for both claim walkers. Reading a callback out keeps its effect, so calling it charges the caller. Guards check only `functionp`.
+- **Singleton symbol unions:** Field guard = the union guard. `(get r ':method)` on a rigid record is a declared closed union for the Wave-T12 `case` rules (like a non-generic struct field); on a literal record it is inferred (open dispatch).
+- **Refined alias fields:** `xa-ref-param-head-p` recognizes `record` / `!record` (Section 4.2); record-valued aliases are expanded by the desugar before it reads fields. For a parameter `c`, a field predicate becomes `(requires <pred[p := (__xa_b_map-get c ':port)]>)`, each read guarded by `(__xa_b_map-has ...)` of every optional ancestor key (`(or (not (__xa_b_map-has c ':timeout)) <pred>)`); returns get the matching `ensures`. Refinements are binder contracts only: a record built, `put` or cast inside a body is not re-checked there; the next boundary (callee `requires`, own `ensures`, struct constructor) re-establishes the predicate. In `alien-verify` / `alien-lean`, a `put` to a refined field drops that field's refinement fact until a boundary contract re-proves it. A refined alias bound to an associated type is rejected (Section 3.3). Refinements nested inside containers keep the base type only.
+- **Length-indexed fields:** Section 4.6 "Shared lengths".
+- **`int` / `num`:** Field guards use `integerp` / `numberp` / `f64p` as parameters do; `alien-opt` propagates `int` / `num` taint through record field types and associated type bindings (Section 6.1).
+- **`--strict-types`:** Fully annotated records are strict-clean; `any` fields are rejected; anonymous `&open` is allowed.
+- **Struct seal:** `vec-set` on a record is a type error (a record is a map); `put` on a record is ordinary typed `put`.
+- **Traits:** A record type, or an alias of one, is not an impl target this wave: `Impl error: a structural record type cannot be an impl target; wrap it in a struct`.
 
 ### 4.8 Diagnostics (exact text)
 
-| Trigger | Message |
-|---|---|
-| Malformed field | `Type error: malformed record field (:host), expected (:key T) or (:key :opt T)` |
-| Non-keyword key | `Type error: record key must be a keyword symbol, got host` |
-| Duplicate key | `Type error: duplicate record key :host` |
-| Unknown key | `Type error: record has no key :prot (declared keys: :host, :port, :tls, :timeout)` |
-| Wrong value type | `Type error: record key :port expects i64, got str` |
-| Missing required key | `Type error: record is missing required key :port` |
-| Extra key into a closed record | `Type error: closed record does not accept key :x` |
-| Optional where required | `Type error: optional record key :timeout cannot satisfy required key :timeout` |
-| Absent optional against an open actual | `Type error: open record may hold key :timeout at another type` |
-| Delete required key | `Type error: cannot delete required record key :host` |
-| Map into record | `Type error: (map sym i64) does not prove the keys of (record (:host str))` |
-| Unguarded cast | `Type error: cannot cast an untyped value into (record ...) at a let binder; pass it through a typed function parameter` |
-| Effect claim cast | `Type error: cannot cast an untyped value into (record (:h (fn (str) i64 !pure))), whose fields make an effect claim` |
-| Row label clash | `Type error: row r already lacks key :host` |
-| Misplaced `&open` / bad row | `Type error: &open must end a record type` / `Type error: row variable r is not declared in the header of f` / `Type error: r cannot be both a row variable and a type` |
-| Nesting depth | `Type error: record type nests deeper than 16 levels` |
-| Nested uniqueness | `Type error: uniqueness annotation ! is only allowed at top level` (existing text) |
-| Boundary failure | `Runtime type error` (existing guard text) |
+- **Malformed field:** `Type error: malformed record field (:host), expected (:key T) or (:key :opt T)`
+- **Non-keyword key:** `Type error: record key must be a keyword symbol, got host`
+- **Duplicate key:** `Type error: duplicate record key :host`
+- **Unknown key:** `Type error: record has no key :prot (declared keys: :host, :port, :tls, :timeout)`
+- **Wrong value type:** `Type error: record key :port expects i64, got str`
+- **Missing required key:** `Type error: record is missing required key :port`
+- **Extra key into a closed record:** `Type error: closed record does not accept key :x`
+- **Optional where required:** `Type error: optional record key :timeout cannot satisfy required key :timeout`
+- **Absent optional against an open actual:** `Type error: open record may hold key :timeout at another type`
+- **Delete required key:** `Type error: cannot delete required record key :host`
+- **Map into record:** `Type error: (map sym i64) does not prove the keys of (record (:host str))`
+- **Unguarded cast:** `Type error: cannot cast an untyped value into (record ...) at a let binder; pass it through a typed function parameter`
+- **Effect claim cast:** `Type error: cannot cast an untyped value into (record (:h (fn (str) i64 !pure))), whose fields make an effect claim`
+- **Row label clash:** `Type error: row r already lacks key :host`
+- **Misplaced `&open` / bad row:** `Type error: &open must end a record type` / `Type error: row variable r is not declared in the header of f` / `Type error: r cannot be both a row variable and a type`
+- **Nesting depth:** `Type error: record type nests deeper than 16 levels`
+- **Nested uniqueness:** `Type error: uniqueness annotation ! is only allowed at top level` (existing text)
+- **Boundary failure:** `Runtime type error` (existing guard text)
 
 ## 5. Pipeline Placement
 
@@ -1018,21 +1118,45 @@ parameterized-impl predicate rule of Section 2.2.
 
 ### 6.1 Per-Tool Contract
 
-| Tool | Feature A (traits) | Feature B (records) |
-|---|---|---|
-| `alien` (compiler) | Sections 2 and 3. | Section 4. |
-| `alien-eval` (`tools/eval/`) | The static audit pass (`xae-*`) resolves multi-parameter calls with the Section 2.6 rules (checked matching, `" ?want"` contexts including constructors, in-template constraint resolution, ambiguity check) and stamps each call with the selected `__xat_impl_*` name; runtime dispatch reads all argument-determined positions (`xae-trait-join-keys` over every trait parameter); module flattening in `xa_eval_modules.aln` follows Section 2.8. | Guard code `"rec:<canon>"` in `xa_eval_types.aln`, applied at the same boundaries (parameters, returns, lambdas, struct fields) and nowhere else; literal inference, rigid/literal rules, the unguarded-cast rule and the R-list diagnostics in the static audit. |
-| `alien-verify` (`tools/verify/`) | The monomorphizing desugar (`xan-t9c-*`) uses tuple keys, the overlap rule and projection normalization, checks equality constraints before erasing projections, and verifies monomorphized instances. Every requested verification target (each named function, each trait template of a `--verify-native` unit, each proof job) is checked individually: a target that reaches zero checked instances makes `alien-verify` report `ok:false` and exit non-zero, even when other targets in the same file checked instances, so one checked template never masks another; a trait whose associated type binding uses an unmodelled type fails closed (`Unmodelled associated type binding`). | Kind `(rec closed ((key req kind) ...))`, assumed validated only at parameters, returns and struct fields. `(get r ':k)` on a declared required key yields the field kind; an optional key yields `(? kind)` unless a `has` fact holds; `get-or` follows presence (`has` true: field kind; false: the default's kind); `put` checks the value kind and drops refinement facts of the written field. Fails closed (`Unmodelled record operation`) on dynamic keys, reads of undeclared keys on open records, records nested inside containers, and Wave-T12 features nested inside a record field (singleton unions, length variables, refined fields) beyond the direct-field boundary of Section 4.7. |
-| `alien-lean` (`tools/lean/`) | Monomorphized instances only (`xal-t9c-*` generalized like verify); empty instance sets and unmodelled bindings fail closed as in verify. | Prelude additions in `xa_lean_prelude.aln`: `aMapHasB : AVal -> AVal -> Bool` (boolean presence over the association list with `aKeyEq`), `aMapNoDup : AVal -> Bool` (no two entries with `aKeyEq` keys), and `aMapLenN : AVal -> Nat`. Predicate per record type: `aIsRec_<h> v := aIsMap v && aMapNoDup v && <for each required key: aMapHasB v k && g (aMapGet v k)> && <for each optional key: (! aMapHasB v k || g (aMapGet v k))> && <closed: aMapLenN v == nReq + count of present optional keys>`, so an absent optional key is modelled as absent and the exactness conjunct is a `Nat` equality, never a vacuous fixed length. `get-or` evaluates all three arguments once, left to right, like Alien's call-by-value `map-get-or` (`src/xa_stdlib_embed.aln`), and propagates an error from any of them even when the key is present: `let m' := m; let k' := k; let d' := d; match m', k', d' with | AVal.err e, _, _ => AVal.err e | _, AVal.err e, _ => AVal.err e | _, _, AVal.err e => AVal.err e | _, _, _ => if aMapHasB m' k' then aMapGet m' k' else d'`, so a trapping default is never discarded. Fixture: a present key with a trapping default must model the trap. Same fail-closed set as verify. Negative fixtures (`bench/verify/` Lean files): a forged map missing a required key, a map with an extra key against a closed record, and a duplicate-key association list must each fail their predicate; they are registered in the explicit proof-job list of `bench/verify/run_verify.aln` as expected-failure jobs, so a fixture that starts passing fails `make verify`. Live Lean 4.36.0, `0 sorry`, `0 sorryAx`. |
-| `alien-opt` (`tools/opt/`) | `xao-fn-hdr-valid-p` accepts `:where` tails and N-ary constraints; trait and impl forms pass through untouched. | `record` / `!record` in `xao-type-expr-app-step` and `xao-reserved-type-alias-name-p`; `int` / `num` taint propagates through record field types and associated type bindings. No existing law is assumed sound for records without a check. One new law, `(get (map 'k1 v1 ... 'kn vn) 'ki) -> vi`, fires only when every key is a distinct quoted literal, `get` and `map` are unshadowed, and every discarded value `vj` (j != i) is pure and total by `xao-pure-expr-p` plus the opt totality check; it is verified by `xa_opt_laws_verify.aln` with counterexample fixtures for duplicate keys, non-literal keys and an impure discarded value. The law matches the resolved builtins as well as the surface forms (`make-map` / `map-put` chains and `map` literals, `get` / `map-get`), requires the literal keys to be distinct as runtime symbols after case folding, and is deferred in both certifying paths, the `require-lean-cert` mode of `xao-optimize-program-guarded-*` and `alien-verify --equiv-orig` equivalence checking, until `tools/opt/xa_opt_lean.aln` models `get` and `map`; no totality helper exists today, so `xao-total-expr-p` is added beside `xao-pure-expr-p`. |
-| `alien-render` (10 targets) | Section 6.2. | Section 6.3. |
-| `alien-fmt` (`tools/fmt/`) | `:where` constraints stay on the header line when they fit, else one per line under the first; `(:type ...)` entries print before methods; `xa_fmt_fold.aln` never folds or discovers macros out of N-ary, parameterized or `:type`-carrying forms. | `(record ...)` on one line when it fits, else one field per line, `&open r` last. Idempotent, `--check` clean. |
-| `alien-link` | Section 3.5: exact head matching, `meta2` validation, member collisions including associated types, manifest-wide overlap. | Canonical record types in signature lines, validated by the existing `xal-xif-valid-stub-ar-p` path (no linker type-list change); record-using interfaces carry the feature marker and bumped `xal-sig-scanner-ver` (Section 3.5). |
-| `alien-air-eval` | No change. | Executes the predicate calls behind `(rec ...)` descriptors; parity test added. |
-| `alien-fuzz` | Generator family `t15a`: random multi-parameter traits, concrete and anchored parameterized impls, differential across `-O1`, `-O2`, GC64K, AArch64 and `alien-eval`. | Family `t15b`: closed/open records, literal and checked construction, every Section 4.4 operation, `--no-typecheck` guard-failure parity. |
-| `alien-ir-verify` | No change. | Verifies the AIR of predicates and guard branches (no new opcode). |
-| `alien-test` / `alien-runner` / `xa_run_tests.aln` / self-test | Module lists (Section 7.2), Phase 0 size lint with the N-ary `xat-sl-impl-hdr`, regress cases (Section 8). | Same. |
-| `alien-run` | Compiler only. | Compiler only. |
+- **`alien` (compiler):**
+  - **Feature A (traits):** Sections 2 and 3.
+  - **Feature B (records):** Section 4.
+- **`alien-eval` (`tools/eval/`):**
+  - **Feature A (traits):** The static audit pass (`xae-*`) resolves multi-parameter calls with the Section 2.6 rules (checked matching, `" ?want"` contexts including constructors, in-template constraint resolution, ambiguity check) and stamps each call with the selected `__xat_impl_*` name; runtime dispatch reads all argument-determined positions (`xae-trait-join-keys` over every trait parameter); module flattening in `xa_eval_modules.aln` follows Section 2.8.
+  - **Feature B (records):** Guard code `"rec:<canon>"` in `xa_eval_types.aln`, applied at the same boundaries (parameters, returns, lambdas, struct fields) and nowhere else; literal inference, rigid/literal rules, the unguarded-cast rule and the R-list diagnostics in the static audit.
+- **`alien-verify` (`tools/verify/`):**
+  - **Feature A (traits):** The monomorphizing desugar (`xan-t9c-*`) uses tuple keys, the overlap rule and projection normalization, checks equality constraints before erasing projections, and verifies monomorphized instances. Every requested verification target (each named function, each trait template of a `--verify-native` unit, each proof job) is checked individually: a target that reaches zero checked instances makes `alien-verify` report `ok:false` and exit non-zero, even when other targets in the same file checked instances, so one checked template never masks another; a trait whose associated type binding uses an unmodelled type fails closed (`Unmodelled associated type binding`).
+  - **Feature B (records):** Kind `(rec closed ((key req kind) ...))`, assumed validated only at parameters, returns and struct fields. `(get r ':k)` on a declared required key yields the field kind; an optional key yields `(? kind)` unless a `has` fact holds; `get-or` follows presence (`has` true: field kind; false: the default's kind); `put` checks the value kind and drops refinement facts of the written field. Fails closed (`Unmodelled record operation`) on dynamic keys, reads of undeclared keys on open records, records nested inside containers, and Wave-T12 features nested inside a record field (singleton unions, length variables, refined fields) beyond the direct-field boundary of Section 4.7.
+- **`alien-lean` (`tools/lean/`):**
+  - **Feature A (traits):** Monomorphized instances only (`xal-t9c-*` generalized like verify); empty instance sets and unmodelled bindings fail closed as in verify.
+  - **Feature B (records):** Prelude additions in `xa_lean_prelude.aln`: `aMapHasB : AVal -> AVal -> Bool` (boolean presence over the association list with `aKeyEq`), `aMapNoDup : AVal -> Bool` (no two entries with `aKeyEq` keys), and `aMapLenN : AVal -> Nat`. Predicate per record type: `aIsRec_<h> v := aIsMap v && aMapNoDup v && <for each required key: aMapHasB v k && g (aMapGet v k)> && <for each optional key: (! aMapHasB v k || g (aMapGet v k))> && <closed: aMapLenN v == nReq + count of present optional keys>`, so an absent optional key is modelled as absent and the exactness conjunct is a `Nat` equality, never a vacuous fixed length. `get-or` evaluates all three arguments once, left to right, like Alien's call-by-value `map-get-or` (`src/xa_stdlib_embed.aln`), and propagates an error from any of them even when the key is present: `let m' := m; let k' := k; let d' := d; match m', k', d' with | AVal.err e, _, _ => AVal.err e | _, AVal.err e, _ => AVal.err e | _, _, AVal.err e => AVal.err e | _, _, _ => if aMapHasB m' k' then aMapGet m' k' else d'`, so a trapping default is never discarded. Fixture: a present key with a trapping default must model the trap. Same fail-closed set as verify. Negative fixtures (`bench/verify/` Lean files): a forged map missing a required key, a map with an extra key against a closed record, and a duplicate-key association list must each fail their predicate; they are registered in the explicit proof-job list of `bench/verify/run_verify.aln` as expected-failure jobs, so a fixture that starts passing fails `make verify`. Live Lean 4.36.0, `0 sorry`, `0 sorryAx`.
+- **`alien-opt` (`tools/opt/`):**
+  - **Feature A (traits):** `xao-fn-hdr-valid-p` accepts `:where` tails and N-ary constraints; trait and impl forms pass through untouched.
+  - **Feature B (records):** `record` / `!record` in `xao-type-expr-app-step` and `xao-reserved-type-alias-name-p`; `int` / `num` taint propagates through record field types and associated type bindings. No existing law is assumed sound for records without a check. One new law, `(get (map 'k1 v1 ... 'kn vn) 'ki) -> vi`, fires only when every key is a distinct quoted literal, `get` and `map` are unshadowed, and every discarded value `vj` (j != i) is pure and total by `xao-pure-expr-p` plus the opt totality check; it is verified by `xa_opt_laws_verify.aln` with counterexample fixtures for duplicate keys, non-literal keys and an impure discarded value. The law matches the resolved builtins as well as the surface forms (`make-map` / `map-put` chains and `map` literals, `get` / `map-get`), requires the literal keys to be distinct as runtime symbols after case folding, and is deferred in both certifying paths, the `require-lean-cert` mode of `xao-optimize-program-guarded-*` and `alien-verify --equiv-orig` equivalence checking, until `tools/opt/xa_opt_lean.aln` models `get` and `map`; no totality helper exists today, so `xao-total-expr-p` is added beside `xao-pure-expr-p`.
+- **`alien-render` (10 targets):**
+  - **Feature A (traits):** Section 6.2.
+  - **Feature B (records):** Section 6.3.
+- **`alien-fmt` (`tools/fmt/`):**
+  - **Feature A (traits):** `:where` constraints stay on the header line when they fit, else one per line under the first; `(:type ...)` entries print before methods; `xa_fmt_fold.aln` never folds or discovers macros out of N-ary, parameterized or `:type`-carrying forms.
+  - **Feature B (records):** `(record ...)` on one line when it fits, else one field per line, `&open r` last. Idempotent, `--check` clean.
+- **`alien-link`:**
+  - **Feature A (traits):** Section 3.5: exact head matching, `meta2` validation, member collisions including associated types, manifest-wide overlap.
+  - **Feature B (records):** Canonical record types in signature lines, validated by the existing `xal-xif-valid-stub-ar-p` path (no linker type-list change); record-using interfaces carry the feature marker and bumped `xal-sig-scanner-ver` (Section 3.5).
+- **`alien-air-eval`:**
+  - **Feature A (traits):** No change.
+  - **Feature B (records):** Executes the predicate calls behind `(rec ...)` descriptors; parity test added.
+- **`alien-fuzz`:**
+  - **Feature A (traits):** Generator family `t15a`: random multi-parameter traits, concrete and anchored parameterized impls, differential across `-O1`, `-O2`, GC64K, AArch64 and `alien-eval`.
+  - **Feature B (records):** Family `t15b`: closed/open records, literal and checked construction, every Section 4.4 operation, `--no-typecheck` guard-failure parity.
+- **`alien-ir-verify`:**
+  - **Feature A (traits):** No change.
+  - **Feature B (records):** Verifies the AIR of predicates and guard branches (no new opcode).
+- **`alien-test` / `alien-runner` / `xa_run_tests.aln` / self-test:**
+  - **Feature A (traits):** Module lists (Section 7.2), Phase 0 size lint with the N-ary `xat-sl-impl-hdr`, regress cases (Section 8).
+  - **Feature B (records):** Same.
+- **`alien-run`:**
+  - **Feature A (traits):** Compiler only.
+  - **Feature B (records):** Compiler only.
 
 Wave-T18D update: the refined-record-field and open-record (`&open`) fail-closed rows above for `alien-verify` and `alien-lean` are lifted on declared keys: refined record fields are proved at every boundary (`aIsRecRef_<h>` in Lean), and open records support `get`, `get-or`, `has`, `put` and optional-key `del` without a key-count conjunct. `map-keys`, `map-vals`, `len`, dynamic keys, undeclared keys and refined records nested inside other types remain fail-closed (see [Verification & Security](verification-and-security.md#1-contracts--inline-refinements)).
 
@@ -1045,15 +1169,83 @@ required key, unguarded cast at a `let` binder.
 
 Each target follows its existing single-parameter trait pattern, generalized to N parameters.
 
-| Alien | Python | JS | TypeScript | Rust | Go | Erlang | C++20 | Swift | Kotlin | compact |
-|---|---|---|---|---|---|---|---|---|---|---|
-| `(trait (Convert a b) (convert ((x a)) -> b))` | `class Convert(Protocol[A, B])` | frozen impl objects with `@template A, B` | `interface Convert<A, B> { convert(x: A): B }` | `pub trait Convert<B> { fn convert(x: Self) -> B; }` (first parameter is `Self`) | `type Convert[A any, B any] interface { Convert(x A) B }` | `-callback convert(A) -> B.` plus `% trait Convert(A, B)` | `template <typename A, typename B> struct Convert;` (primary template, specialized per impl) | `protocol Convert { associatedtype A; associatedtype B; static func convert(_ x: A) -> B }` (implemented by witness structs) | `interface Convert<A, B> { fun convert(x: A): B }` | verbatim |
-| `(impl (Convert i64 str) ...)` | `class Convert_i64_str(Convert[int, str])` | `Convert_i64_str` frozen object | `export const Convert_i64_str: Convert<bigint, string>` | `impl Convert<String> for i64` | `type convertI64Str struct{}` with method | `convert_i64_str/1` | `template <> struct Convert<int64_t, std::string> { static std::string convert(int64_t x); };` | `enum Convert_i64_str: Convert { typealias A = Int64; typealias B = String; ... }` (witness namespace, since Swift cannot conform one type twice) | `object ConvertI64Str : Convert<Long, String>` | verbatim |
-| return-only call `(convert x)` resolving `b = str` | `Convert_i64_str.convert(x)` | same | same | `<i64 as Convert<String>>::convert(x)` | `convertI64Str{}.Convert(x)` | `convert_i64_str(X)` | `Convert<int64_t, std::string>::convert(x)` (explicit helper dispatch; no overload on return type) | `Convert_i64_str.convert(x)` | `ConvertI64Str.convert(x)` | verbatim |
-| `(impl ((a Show) (b Show)) (Convert (pair a b) str) ...)` | `class Convert_pair_str[A: Show, B: Show]` | `@template` frozen factory | generic factory returning `Convert<[A, B], string>` | `impl<A: Show + Clone, B: Show + Clone> Convert<String> for (A, B)` | explicitly instantiated generic impl struct | guard dispatch plus `% requires:` notes | partial specialization `template <typename A, typename B> requires Show<A> && Show<B> struct Convert<std::pair<A, B>, std::string>` | generic witness struct `ConvertPairStr<A: Show, B: Show>` | generic object factory | verbatim |
-| `:where (Convert a b)` | dictionary parameter typed `Convert[A, B]` | dictionary parameter in JSDoc | `<A, B>(conv: Convert<A, B>, ...)` | `where A: Convert<B>` | `[A any, B any, C Convert[A, B]]` | `% where Convert(A, B)` | `requires requires(A x) { Convert<A, B>::convert(x); }` | witness parameter `w: W` with `W: Convert, W.A == A, W.B == B` | dictionary parameter `conv: Convert<A, B>` | verbatim |
-| `(:type Elem)` | extra trailing type parameter | `@template Elem` | extra trailing type parameter | `type Elem;` | extra type parameter | `% type Elem` | `using Elem = ...;` member of the specialization | `associatedtype Elem` | extra type parameter | verbatim |
-| `(Elem c)` | normalized type, or synthetic `ElemC` at generic sites | same in JSDoc | normalized type or synthetic `ElemC` | `<C as Seq>::Elem` | normalized type or synthetic `ElemC` | `term()` plus `% (Elem C)` | `typename Seq<C>::Elem` | `W.Elem` | normalized type or synthetic `ElemC` | verbatim |
+- **`(trait (Convert a b) (convert ((x a)) -> b))`:**
+  - **Python:** `class Convert(Protocol[A, B])`
+  - **JS:** frozen impl objects with `@template A, B`
+  - **TypeScript:** `interface Convert<A, B> { convert(x: A): B }`
+  - **Rust:** `pub trait Convert<B> { fn convert(x: Self) -> B; }` (first parameter is `Self`)
+  - **Go:** `type Convert[A any, B any] interface { Convert(x A) B }`
+  - **Erlang:** `-callback convert(A) -> B.` plus `% trait Convert(A, B)`
+  - **C++20:** `template <typename A, typename B> struct Convert;` (primary template, specialized per impl)
+  - **Swift:** `protocol Convert { associatedtype A; associatedtype B; static func convert(_ x: A) -> B }` (implemented by witness structs)
+  - **Kotlin:** `interface Convert<A, B> { fun convert(x: A): B }`
+  - **compact:** verbatim
+- **`(impl (Convert i64 str) ...)`:**
+  - **Python:** `class Convert_i64_str(Convert[int, str])`
+  - **JS:** `Convert_i64_str` frozen object
+  - **TypeScript:** `export const Convert_i64_str: Convert<bigint, string>`
+  - **Rust:** `impl Convert<String> for i64`
+  - **Go:** `type convertI64Str struct{}` with method
+  - **Erlang:** `convert_i64_str/1`
+  - **C++20:** `template <> struct Convert<int64_t, std::string> { static std::string convert(int64_t x); };`
+  - **Swift:** `enum Convert_i64_str: Convert { typealias A = Int64; typealias B = String; ... }` (witness namespace, since Swift cannot conform one type twice)
+  - **Kotlin:** `object ConvertI64Str : Convert<Long, String>`
+  - **compact:** verbatim
+- **return-only call `(convert x)` resolving `b = str`:**
+  - **Python:** `Convert_i64_str.convert(x)`
+  - **JS:** same
+  - **TypeScript:** same
+  - **Rust:** `<i64 as Convert<String>>::convert(x)`
+  - **Go:** `convertI64Str{}.Convert(x)`
+  - **Erlang:** `convert_i64_str(X)`
+  - **C++20:** `Convert<int64_t, std::string>::convert(x)` (explicit helper dispatch; no overload on return type)
+  - **Swift:** `Convert_i64_str.convert(x)`
+  - **Kotlin:** `ConvertI64Str.convert(x)`
+  - **compact:** verbatim
+- **`(impl ((a Show) (b Show)) (Convert (pair a b) str) ...)`:**
+  - **Python:** `class Convert_pair_str[A: Show, B: Show]`
+  - **JS:** `@template` frozen factory
+  - **TypeScript:** generic factory returning `Convert<[A, B], string>`
+  - **Rust:** `impl<A: Show + Clone, B: Show + Clone> Convert<String> for (A, B)`
+  - **Go:** explicitly instantiated generic impl struct
+  - **Erlang:** guard dispatch plus `% requires:` notes
+  - **C++20:** partial specialization `template <typename A, typename B> requires Show<A> && Show<B> struct Convert<std::pair<A, B>, std::string>`
+  - **Swift:** generic witness struct `ConvertPairStr<A: Show, B: Show>`
+  - **Kotlin:** generic object factory
+  - **compact:** verbatim
+- **`:where (Convert a b)`:**
+  - **Python:** dictionary parameter typed `Convert[A, B]`
+  - **JS:** dictionary parameter in JSDoc
+  - **TypeScript:** `<A, B>(conv: Convert<A, B>, ...)`
+  - **Rust:** `where A: Convert<B>`
+  - **Go:** `[A any, B any, C Convert[A, B]]`
+  - **Erlang:** `% where Convert(A, B)`
+  - **C++20:** `requires requires(A x) { Convert<A, B>::convert(x); }`
+  - **Swift:** witness parameter `w: W` with `W: Convert, W.A == A, W.B == B`
+  - **Kotlin:** dictionary parameter `conv: Convert<A, B>`
+  - **compact:** verbatim
+- **`(:type Elem)`:**
+  - **Python:** extra trailing type parameter
+  - **JS:** `@template Elem`
+  - **TypeScript:** extra trailing type parameter
+  - **Rust:** `type Elem;`
+  - **Go:** extra type parameter
+  - **Erlang:** `% type Elem`
+  - **C++20:** `using Elem = ...;` member of the specialization
+  - **Swift:** `associatedtype Elem`
+  - **Kotlin:** extra type parameter
+  - **compact:** verbatim
+- **`(Elem c)`:**
+  - **Python:** normalized type, or synthetic `ElemC` at generic sites
+  - **JS:** same in JSDoc
+  - **TypeScript:** normalized type or synthetic `ElemC`
+  - **Rust:** `<C as Seq>::Elem`
+  - **Go:** normalized type or synthetic `ElemC`
+  - **Erlang:** `term()` plus `% (Elem C)`
+  - **C++20:** `typename Seq<C>::Elem`
+  - **Swift:** `W.Elem`
+  - **Kotlin:** normalized type or synthetic `ElemC`
+  - **compact:** verbatim
 
 **Return-only resolution in views.** Python, JS, TypeScript, Rust, Erlang and Kotlin name the selected impl at
 each call (`Convert_i64_str.convert(x)`, `<i64 as Convert<String>>::convert(x)`), using the impl Pass B chose,
@@ -1071,12 +1263,50 @@ Every view keeps today's value-level map rendering; only type spellings change, 
 existing map type (Go and Rust maps hold the view's universal value type because keys and values are
 heterogeneous). Helper aliases are emitted only where used.
 
-| Alien | Python | JS | TypeScript | Rust | Go | Erlang | C++20 | Swift | Kotlin | compact |
-|---|---|---|---|---|---|---|---|---|---|---|
-| closed `(record (:host str) (:port i64))` | `Annotated[dict[_AlSym, Any], "record :host str, :port i64"]` | `Map<symbol, *>` | `AlRecord<{ ":host": string; ":port": bigint }>` with `type AlRecord<T> = ReadonlyMap<symbol, T[keyof T]>` | `HashMap<Val, Val> /* record {:host: String, :port: i64} */` | `map[any]any /* record {:host string; :port int64} */` | `#{':host' := string(), ':port' := integer()}` | `AlMap /* record {:host: std::string, :port: int64_t} */` | `[AnyHashable: Any] /* record ... */` | `Map<Any, Any?> /* record ... */` | verbatim |
-| `(:timeout :opt i64)` | `":timeout"?: int` in the annotation text | omitted | `":timeout"?: bigint \| null` (accessor returns `bigint \| null`) | `/* :timeout?: i64 */` | `/* :timeout?: int64 */` | `':timeout' => integer()` | `/* :timeout?: int64_t */` | `/* :timeout?: Int64 */` | `/* :timeout?: Long */` | verbatim |
-| open `&open` / `&open r` | `Annotated[dict[Any, Any], "record ... open"]` | omitted | `ReadonlyMap<unknown, unknown>` with typed accessors | `HashMap<Val, Val> /* open */` | `map[any]any /* open */` | `_ => term()` association | `AlMap /* open */` | `/* open */` | `/* open */` | verbatim |
-| `(!record ...)` | as `record` plus `@unique` note | as `record` | as `record` plus `/** @unique */` | owned `HashMap` (move) | as `record` | as `record` | as `record` | `inout` note | as `record` | verbatim |
+- **closed `(record (:host str) (:port i64))`:**
+  - **Python:** `Annotated[dict[_AlSym, Any], "record :host str, :port i64"]`
+  - **JS:** `Map<symbol, *>`
+  - **TypeScript:** `AlRecord<{ ":host": string; ":port": bigint }>` with `type AlRecord<T> = ReadonlyMap<symbol, T[keyof T]>`
+  - **Rust:** `HashMap<Val, Val> /* record {:host: String, :port: i64} */`
+  - **Go:** `map[any]any /* record {:host string; :port int64} */`
+  - **Erlang:** `#{':host' := string(), ':port' := integer()}`
+  - **C++20:** `AlMap /* record {:host: std::string, :port: int64_t} */`
+  - **Swift:** `[AnyHashable: Any] /* record ... */`
+  - **Kotlin:** `Map<Any, Any?> /* record ... */`
+  - **compact:** verbatim
+- **`(:timeout :opt i64)`:**
+  - **Python:** `":timeout"?: int` in the annotation text
+  - **JS:** omitted
+  - **TypeScript:** `":timeout"?: bigint | null` (accessor returns `bigint | null`)
+  - **Rust:** `/* :timeout?: i64 */`
+  - **Go:** `/* :timeout?: int64 */`
+  - **Erlang:** `':timeout' => integer()`
+  - **C++20:** `/* :timeout?: int64_t */`
+  - **Swift:** `/* :timeout?: Int64 */`
+  - **Kotlin:** `/* :timeout?: Long */`
+  - **compact:** verbatim
+- **open `&open` / `&open r`:**
+  - **Python:** `Annotated[dict[Any, Any], "record ... open"]`
+  - **JS:** omitted
+  - **TypeScript:** `ReadonlyMap<unknown, unknown>` with typed accessors
+  - **Rust:** `HashMap<Val, Val> /* open */`
+  - **Go:** `map[any]any /* open */`
+  - **Erlang:** `_ => term()` association
+  - **C++20:** `AlMap /* open */`
+  - **Swift:** `/* open */`
+  - **Kotlin:** `/* open */`
+  - **compact:** verbatim
+- **`(!record ...)`:**
+  - **Python:** as `record` plus `@unique` note
+  - **JS:** as `record`
+  - **TypeScript:** as `record` plus `/** @unique */`
+  - **Rust:** owned `HashMap` (move)
+  - **Go:** as `record`
+  - **Erlang:** as `record`
+  - **C++20:** as `record`
+  - **Swift:** `inout` note
+  - **Kotlin:** as `record`
+  - **compact:** verbatim
 
 **Erasure collisions.** Several targets erase information a trait or record declaration relies on (Go and
 Kotlin erase type arguments, TypeScript erases interface identity, Rust has one `impl Trait<B> for A` per pair).
@@ -1143,12 +1373,26 @@ All four are pure vanilla Stage-0 (`def`, `let`/`let*`, `->>`, `cond`, zero non-
 prefix, no sibling collisions), carry a banner plus a 1 to 2 line `;;` docblock on every definition, stay under
 3,000 LOC (planned 1,800) with every function under 150 LOC (target 80), and add zero ratchet entries.
 
-| Module | Prefix | Responsibility | Planned functions (non-exhaustive) | Budget |
-|---|---|---|---|---|
-| `src/xa_comp_traits_mp.aln` | `xa-trmp-` | Trait record accessors, parameter validation, keyword hardening, determinacy records, supertrait index maps and closure, tuple keys, linear anchored patterns, overlap, shared parameterized-impl predicate, `:where` parsing, header ambiguity check, checked matcher, `" ?want"` helpers (including constructor propagation), in-template constraint resolution, shared budget and visited set, tuple naming contract, `meta2` emission and seeding order. | `xa-trmp-trec-tps`, `xa-trmp-chk-tparams`, `xa-trmp-kw-reject`, `xa-trmp-method-dets`, `xa-trmp-super-entry`, `xa-trmp-super-close`, `xa-trmp-tuple-ident`, `xa-trmp-parse-pattern`, `xa-trmp-chk-linear`, `xa-trmp-chk-anchor`, `xa-trmp-overlap-p`, `xa-trmp-chk-overlap`, `xa-trmp-pimpl-form-p`, `xa-trmp-split-where`, `xa-trmp-impl-targets`, `xa-trmp-trait-members`, `xa-trmp-chk-hdr-determined`, `xa-trmp-match`, `xa-trmp-want-get`, `xa-trmp-want-put`, `xa-trmp-want-ctor`, `xa-trmp-want-clear`, `xa-trmp-scope-resolve`, `xa-trmp-budget`, `xa-trmp-visit`, `xa-trmp-resolve`, `xa-trmp-match-pimpl`, `xa-trmp-impl-name`, `xa-trmp-bimpl-name`, `xa-trmp-meta2-trait`, `xa-trmp-meta2-impl`, `xa-trmp-seed-meta2` | 1,800 |
-| `src/xa_comp_traits_at.aln` | `xa-trat-` | Associated types: declarations and bounds, member namespace checks, binding validation (no `!`, no undeclared variables, no refined alias), projection recognition, normalization under the shared budget, synthetic rigid parameters, entailment, equality constraints. | `xa-trat-parse-decl`, `xa-trat-chk-namespace`, `xa-trat-parse-binding`, `xa-trat-chk-binding-shape`, `xa-trat-chk-bindings`, `xa-trat-proj-p`, `xa-trat-normalize`, `xa-trat-normalize-deep`, `xa-trat-skolem-name`, `xa-trat-skolemize`, `xa-trat-chk-entail`, `xa-trat-eq-constraint`, `xa-trat-chk-eq` | 1,100 |
-| `src/xa_comp_rec.aln` | `xa-rec-` | Records, front half: surface parsing, depth limit, canonical form, `"rec:<canon>"` codes, `xa-typ-map-like-p`, FNV-1a naming, predicate synthesis and guard AST, refinement desugar of fields, shared-length occurrences, surface-walker helpers, fast-path scan. | `xa-rec-type-p`, `xa-rec-parse`, `xa-rec-chk-field`, `xa-rec-chk-depth`, `xa-rec-canon`, `xa-rec-code`, `xa-rec-code-fields`, `xa-typ-map-like-p`, `xa-rec-fnv32`, `xa-rec-pred-name`, `xa-rec-pred-defs`, `xa-rec-guard-ast`, `xa-rec-field-guard`, `xa-rec-exact-guard`, `xa-rec-refine-params`, `xa-rec-refine-ret`, `xa-rec-len-occurrences`, `xa-rec-raw-field-types`, `xa-rec-forms-use-p` | 1,500 |
-| `src/xa_comp_rec_ty.aln` | `xa-gtrec-` | Records, checker half: term construction and shape strings, unify with rows and lacks sets, joins, map widening, literal inference and checking, operation typing including merge, `has` narrowing and invalidation, unguarded-cast and effect-claim checks, diagnostics formatting. | `xa-gtrec-raw`, `xa-gtrec-mk`, `xa-gtrec-shape`, `xa-gtrec-unify`, `xa-gtrec-unify-fields`, `xa-gtrec-unify-row`, `xa-gtrec-lacks`, `xa-gtrec-bind-row`, `xa-gtrec-join`, `xa-gtrec-to-map`, `xa-gtrec-lit-p`, `xa-gtrec-infer-lit`, `xa-gtrec-check-lit`, `xa-gtrec-get`, `xa-gtrec-get-or`, `xa-gtrec-put`, `xa-gtrec-del`, `xa-gtrec-keys`, `xa-gtrec-merge`, `xa-gtrec-narrow-has`, `xa-gtrec-chk-cast`, `xa-gtrec-show` | 1,800 |
+- **`src/xa_comp_traits_mp.aln`:**
+  - **Prefix:** `xa-trmp-`
+  - **Responsibility:** Trait record accessors, parameter validation, keyword hardening, determinacy records, supertrait index maps and closure, tuple keys, linear anchored patterns, overlap, shared parameterized-impl predicate, `:where` parsing, header ambiguity check, checked matcher, `" ?want"` helpers (including constructor propagation), in-template constraint resolution, shared budget and visited set, tuple naming contract, `meta2` emission and seeding order.
+  - **Planned functions (non-exhaustive):** `xa-trmp-trec-tps`, `xa-trmp-chk-tparams`, `xa-trmp-kw-reject`, `xa-trmp-method-dets`, `xa-trmp-super-entry`, `xa-trmp-super-close`, `xa-trmp-tuple-ident`, `xa-trmp-parse-pattern`, `xa-trmp-chk-linear`, `xa-trmp-chk-anchor`, `xa-trmp-overlap-p`, `xa-trmp-chk-overlap`, `xa-trmp-pimpl-form-p`, `xa-trmp-split-where`, `xa-trmp-impl-targets`, `xa-trmp-trait-members`, `xa-trmp-chk-hdr-determined`, `xa-trmp-match`, `xa-trmp-want-get`, `xa-trmp-want-put`, `xa-trmp-want-ctor`, `xa-trmp-want-clear`, `xa-trmp-scope-resolve`, `xa-trmp-budget`, `xa-trmp-visit`, `xa-trmp-resolve`, `xa-trmp-match-pimpl`, `xa-trmp-impl-name`, `xa-trmp-bimpl-name`, `xa-trmp-meta2-trait`, `xa-trmp-meta2-impl`, `xa-trmp-seed-meta2`
+  - **Budget:** 1,800
+- **`src/xa_comp_traits_at.aln`:**
+  - **Prefix:** `xa-trat-`
+  - **Responsibility:** Associated types: declarations and bounds, member namespace checks, binding validation (no `!`, no undeclared variables, no refined alias), projection recognition, normalization under the shared budget, synthetic rigid parameters, entailment, equality constraints.
+  - **Planned functions (non-exhaustive):** `xa-trat-parse-decl`, `xa-trat-chk-namespace`, `xa-trat-parse-binding`, `xa-trat-chk-binding-shape`, `xa-trat-chk-bindings`, `xa-trat-proj-p`, `xa-trat-normalize`, `xa-trat-normalize-deep`, `xa-trat-skolem-name`, `xa-trat-skolemize`, `xa-trat-chk-entail`, `xa-trat-eq-constraint`, `xa-trat-chk-eq`
+  - **Budget:** 1,100
+- **`src/xa_comp_rec.aln`:**
+  - **Prefix:** `xa-rec-`
+  - **Responsibility:** Records, front half: surface parsing, depth limit, canonical form, `"rec:<canon>"` codes, `xa-typ-map-like-p`, FNV-1a naming, predicate synthesis and guard AST, refinement desugar of fields, shared-length occurrences, surface-walker helpers, fast-path scan.
+  - **Planned functions (non-exhaustive):** `xa-rec-type-p`, `xa-rec-parse`, `xa-rec-chk-field`, `xa-rec-chk-depth`, `xa-rec-canon`, `xa-rec-code`, `xa-rec-code-fields`, `xa-typ-map-like-p`, `xa-rec-fnv32`, `xa-rec-pred-name`, `xa-rec-pred-defs`, `xa-rec-guard-ast`, `xa-rec-field-guard`, `xa-rec-exact-guard`, `xa-rec-refine-params`, `xa-rec-refine-ret`, `xa-rec-len-occurrences`, `xa-rec-raw-field-types`, `xa-rec-forms-use-p`
+  - **Budget:** 1,500
+- **`src/xa_comp_rec_ty.aln`:**
+  - **Prefix:** `xa-gtrec-`
+  - **Responsibility:** Records, checker half: term construction and shape strings, unify with rows and lacks sets, joins, map widening, literal inference and checking, operation typing including merge, `has` narrowing and invalidation, unguarded-cast and effect-claim checks, diagnostics formatting.
+  - **Planned functions (non-exhaustive):** `xa-gtrec-raw`, `xa-gtrec-mk`, `xa-gtrec-shape`, `xa-gtrec-unify`, `xa-gtrec-unify-fields`, `xa-gtrec-unify-row`, `xa-gtrec-lacks`, `xa-gtrec-bind-row`, `xa-gtrec-join`, `xa-gtrec-to-map`, `xa-gtrec-lit-p`, `xa-gtrec-infer-lit`, `xa-gtrec-check-lit`, `xa-gtrec-get`, `xa-gtrec-get-or`, `xa-gtrec-put`, `xa-gtrec-del`, `xa-gtrec-keys`, `xa-gtrec-merge`, `xa-gtrec-narrow-has`, `xa-gtrec-chk-cast`, `xa-gtrec-show`
+  - **Budget:** 1,800
 
 ### 7.2 `COMPILER_MODULES` Insertion (All Six Lists, Identical Order)
 
@@ -1157,14 +1401,24 @@ prefix, no sibling collisions), carry a banner plus a 1 to 2 line `;;` docblock 
 ... comp_sym comp_vecn comp_refine comp_rec comp_rec_ty comp_mod ...
 ```
 
-| # | List | File |
-|---|---|---|
-| 1 | `COMPILER_MODULES := $(addprefix src/xa_,...)` (single line) | `Makefile` |
-| 2 | `xat-compiler-modules` | `tools/self_test/xa_st_core.aln` |
-| 3 | `xac-compiler-modules` | `tools/xa_cli.aln` |
-| 4 | `xrt-compiler-modules` | `tools/xa_run_tests.aln` |
-| 5 | module list | `tests/run_air_m5b_selftest.aln` |
-| 6 | module list | `tests/run_alien_s_num_selftest.aln` |
+- **1:**
+  - **List:** `COMPILER_MODULES := $(addprefix src/xa_,...)` (single line)
+  - **File:** `Makefile`
+- **2:**
+  - **List:** `xat-compiler-modules`
+  - **File:** `tools/self_test/xa_st_core.aln`
+- **3:**
+  - **List:** `xac-compiler-modules`
+  - **File:** `tools/xa_cli.aln`
+- **4:**
+  - **List:** `xrt-compiler-modules`
+  - **File:** `tools/xa_run_tests.aln`
+- **5:**
+  - **List:** module list
+  - **File:** `tests/run_air_m5b_selftest.aln`
+- **6:**
+  - **List:** module list
+  - **File:** `tests/run_alien_s_num_selftest.aln`
 
 Phase 0 (`xat-phase0-modlist-sync`) checks exact ordered parity. Result: 163 entries (143 core + 20 ACR). Then
 `make -B assemble`, `make templates-check` (expected clean), Stage-2 == Stage-3.
@@ -1173,67 +1427,182 @@ Phase 0 (`xat-phase0-modlist-sync`) checks exact ordered parity. Result: 163 ent
 
 LOC and headroom (to the 3,000 cap) on the checked commit. Sites are named by function.
 
-| File (LOC, headroom) | Functions edited | Est. delta |
-|---|---|---|
-| `src/xa_comp_traits.aln` (1,870, 1,130) | `xa-tr-add-trait`, `xa-tr-parse-method`, `xa-tr-super-name(s)`, `xa-tr-lower-impl`, `xa-tr-lower-pimpl`, `xa-tr-pimpl-form-p` (now delegates), `xa-tr-impl-meta`, `xa-tr-trait-meta`, `xa-tr-metas-loop`, `xa-tr-seed-loop`, `xa-tr-ifm-needs-p`, accessor migration | +140 |
-| `src/xa_comp_traits_mono.aln` (2,574, 426) | `xa-tr-rw-method`, `xa-tr-rw-bmethod`, `xa-tr-rw-generic`, `xa-tr-rw-call`, `xa-tr-rw-args`, `xa-tr-rw-bnds`, `xa-tr-rw-sig-body`, `xa-tr-hdr-cparams`, `xa-tr-add-sig`, `xa-tr-make-spec`, `xa-tr-make-chk`, `xa-tr-subst-env` / `xa-tr-inst-ty` callers, `xa-tr-macro-hit` | +180 (any overflow moves logic into `xa_comp_traits_mp.aln`, never into the ratchet) |
-| `src/xa_comp_traits_prepass.aln` (2,260, 740) | `xa-raw-type-has-param-loop`, `xa-scan-pre-has-typed-p` | +20 |
-| `src/xa_comp_mac.aln` (2,403, 597) | `xa-builtin-type-name-p`, `xa-norm-type-in`, `xa-type-unique-base`, `xa-parse-fn-tparams-loop`, `xa-is-type-expr-loop`, `xa-typ-compat-core-p`, split of `xa-norm-type-validate-core` into `-core` + new `xa-norm-type-validate-app` | +60 |
-| `src/xa_comp_mac_struct.aln` (1,423, 1,577) | return-spec reader (`xa-ret-pred-head-sym-p` / `xa-ret-user-type-head-p` callers) | +5 |
-| `src/xa_comp_mac_module.aln` (2,388, 612) | `xa-mod-rw-cimpl-form`, `xa-mod-rw-pimpl-form`, `xa-mod-rw-trait-methods`, `xa-mod-rw-impl-methods`, `xa-mod-rw-hdr-tcon`, Pass 1 export checks | +60 |
-| `src/xa_comp_mod_iface.aln` (1,899, 1,101) | `xa-trm-hdr-bare`, `xa-trm-impl-constrained-p`, `xa-trm-impl-head`, `xa-trm-trait-members`, `xa-trm-super-names`, `xa-trm-form-triggers`, `xa-xif-hdr-tpset`, `xa-xif-sig-line`, `xa-xif-raw-has-param-p` | +60 |
-| `src/xa_comp_mod_xao.aln` (1,681, 1,319) | `xa-xao-chk-ifitems` | +6 |
-| `src/xa_comp_modscope.aln` (868, 2,132) | `xa-mod-trait-forms` | +10 |
-| `src/xa_comp_caps.aln` (2,535, 465) | `xa-fncap-rawt-calls-eff-p` | +8 |
-| `src/xa_comp_effclaim.aln` (119, 2,881) | `xa-gtyp-any-claim-push` key-paired record arm (WS B2) | +15 |
-| `src/xa_comp_caps_check.aln` (2,253, 747) | `xa-uq-fresh-prod-type` accepts non-empty `map` literals (WS B1) | +4 |
-| `src/xa_comp_types.aln` (2,552, 448) | `xa-gtyp-raw-eval`, `xa-gtyp-raw-cont`, `xa-gtyp-fmt-eval-n`, map-like sites | +30 |
-| `src/xa_comp_types_unify.aln` (2,347, 653) | `xa-gtyp-unify-loop-n` dispatch arm; variance table arm | +10 |
-| `src/xa_comp_types_join.aln` (2,448, 552) | `xa-gtyp-join-eval` arm; `mapp` narrowing; `has` narrowing hook; map-like sites | +20 |
-| `src/xa_comp_types_bipoly.aln` (2,526, 474) | `xa-gtyp-eval-bi-poly` hook | +10 |
-| `src/xa_comp_types_apply.aln` (1,173, 1,827) | map-like site | +2 |
-| `src/xa_comp_types_chk.aln` (2,131, 869) | lambda parameter and return guard table; typed-binder cast hook | +15 |
-| `src/xa_comp_refine.aln` (931, 2,069) | `xa-ref-param-head-p`; record field predicate desugar via `xa-rec-refine-*` | +25 |
-| `src/xa_comp_vecn.aln` (724, 2,276) | `xa-vecn-len-pair-guard` callers, `xa-vecn-ret-len-guard`, `xa-vecn-cw-drop-types` | +25 |
-| `src/xa_comp_o2.aln` (2,606, 394) | map-like sites | +2 |
-| `src/xa_comp_o2_fbip.aln` (1,820, 1,180) | `map` literal freshness | +4 |
-| `src/xa_air_lower_mod.aln` (2,676, 324) | `xa-air-l-cmod-struct-guard-nonopt`, `xa-air-l-cmod-struct-ret-guard-nonopt`, `xa-air-l-cmod-type-sym-name`, `xa-air-l-cmod-guard-ret-type`, `xa-air-l-cmod-guard-reserved-names`, `xa-air-l-cw-desc-kind`, `xa-air-l-cw-ret-desc-kind`, predicate-def hook, map-like sites | +30 |
-| `src/xa_air_lower.aln` (2,695, 305) | `xa-air-l-gk-head-p`, `xa-air-l-emit-one-retguard-nonopt`, `xa-air-l-emit-guard-test-br`, new `xa-air-l-gk-rec-p` / `xa-air-l-emit-rec-retguard` | +40 |
-| `tools/bootstrap/stage0_vm.c` | `s0_validate_trait_decl`, `s0_eval_impl_decl`, `s0_impl_emit_dispatcher`, `s0_validate_tparams` | +150 (C, not under the `.aln` caps) |
-| Six module lists (Section 7.2) | list entries | +4 each |
+- **`src/xa_comp_traits.aln` (1,870, 1,130):**
+  - **Functions edited:** `xa-tr-add-trait`, `xa-tr-parse-method`, `xa-tr-super-name(s)`, `xa-tr-lower-impl`, `xa-tr-lower-pimpl`, `xa-tr-pimpl-form-p` (now delegates), `xa-tr-impl-meta`, `xa-tr-trait-meta`, `xa-tr-metas-loop`, `xa-tr-seed-loop`, `xa-tr-ifm-needs-p`, accessor migration
+  - **Est. delta:** +140
+- **`src/xa_comp_traits_mono.aln` (2,574, 426):**
+  - **Functions edited:** `xa-tr-rw-method`, `xa-tr-rw-bmethod`, `xa-tr-rw-generic`, `xa-tr-rw-call`, `xa-tr-rw-args`, `xa-tr-rw-bnds`, `xa-tr-rw-sig-body`, `xa-tr-hdr-cparams`, `xa-tr-add-sig`, `xa-tr-make-spec`, `xa-tr-make-chk`, `xa-tr-subst-env` / `xa-tr-inst-ty` callers, `xa-tr-macro-hit`
+  - **Est. delta:** +180 (any overflow moves logic into `xa_comp_traits_mp.aln`, never into the ratchet)
+- **`src/xa_comp_traits_prepass.aln` (2,260, 740):**
+  - **Functions edited:** `xa-raw-type-has-param-loop`, `xa-scan-pre-has-typed-p`
+  - **Est. delta:** +20
+- **`src/xa_comp_mac.aln` (2,403, 597):**
+  - **Functions edited:** `xa-builtin-type-name-p`, `xa-norm-type-in`, `xa-type-unique-base`, `xa-parse-fn-tparams-loop`, `xa-is-type-expr-loop`, `xa-typ-compat-core-p`, split of `xa-norm-type-validate-core` into `-core` + new `xa-norm-type-validate-app`
+  - **Est. delta:** +60
+- **`src/xa_comp_mac_struct.aln` (1,423, 1,577):**
+  - **Functions edited:** return-spec reader (`xa-ret-pred-head-sym-p` / `xa-ret-user-type-head-p` callers)
+  - **Est. delta:** +5
+- **`src/xa_comp_mac_module.aln` (2,388, 612):**
+  - **Functions edited:** `xa-mod-rw-cimpl-form`, `xa-mod-rw-pimpl-form`, `xa-mod-rw-trait-methods`, `xa-mod-rw-impl-methods`, `xa-mod-rw-hdr-tcon`, Pass 1 export checks
+  - **Est. delta:** +60
+- **`src/xa_comp_mod_iface.aln` (1,899, 1,101):**
+  - **Functions edited:** `xa-trm-hdr-bare`, `xa-trm-impl-constrained-p`, `xa-trm-impl-head`, `xa-trm-trait-members`, `xa-trm-super-names`, `xa-trm-form-triggers`, `xa-xif-hdr-tpset`, `xa-xif-sig-line`, `xa-xif-raw-has-param-p`
+  - **Est. delta:** +60
+- **`src/xa_comp_mod_xao.aln` (1,681, 1,319):**
+  - **Functions edited:** `xa-xao-chk-ifitems`
+  - **Est. delta:** +6
+- **`src/xa_comp_modscope.aln` (868, 2,132):**
+  - **Functions edited:** `xa-mod-trait-forms`
+  - **Est. delta:** +10
+- **`src/xa_comp_caps.aln` (2,535, 465):**
+  - **Functions edited:** `xa-fncap-rawt-calls-eff-p`
+  - **Est. delta:** +8
+- **`src/xa_comp_effclaim.aln` (119, 2,881):**
+  - **Functions edited:** `xa-gtyp-any-claim-push` key-paired record arm (WS B2)
+  - **Est. delta:** +15
+- **`src/xa_comp_caps_check.aln` (2,253, 747):**
+  - **Functions edited:** `xa-uq-fresh-prod-type` accepts non-empty `map` literals (WS B1)
+  - **Est. delta:** +4
+- **`src/xa_comp_types.aln` (2,552, 448):**
+  - **Functions edited:** `xa-gtyp-raw-eval`, `xa-gtyp-raw-cont`, `xa-gtyp-fmt-eval-n`, map-like sites
+  - **Est. delta:** +30
+- **`src/xa_comp_types_unify.aln` (2,347, 653):**
+  - **Functions edited:** `xa-gtyp-unify-loop-n` dispatch arm; variance table arm
+  - **Est. delta:** +10
+- **`src/xa_comp_types_join.aln` (2,448, 552):**
+  - **Functions edited:** `xa-gtyp-join-eval` arm; `mapp` narrowing; `has` narrowing hook; map-like sites
+  - **Est. delta:** +20
+- **`src/xa_comp_types_bipoly.aln` (2,526, 474):**
+  - **Functions edited:** `xa-gtyp-eval-bi-poly` hook
+  - **Est. delta:** +10
+- **`src/xa_comp_types_apply.aln` (1,173, 1,827):**
+  - **Functions edited:** map-like site
+  - **Est. delta:** +2
+- **`src/xa_comp_types_chk.aln` (2,131, 869):**
+  - **Functions edited:** lambda parameter and return guard table; typed-binder cast hook
+  - **Est. delta:** +15
+- **`src/xa_comp_refine.aln` (931, 2,069):**
+  - **Functions edited:** `xa-ref-param-head-p`; record field predicate desugar via `xa-rec-refine-*`
+  - **Est. delta:** +25
+- **`src/xa_comp_vecn.aln` (724, 2,276):**
+  - **Functions edited:** `xa-vecn-len-pair-guard` callers, `xa-vecn-ret-len-guard`, `xa-vecn-cw-drop-types`
+  - **Est. delta:** +25
+- **`src/xa_comp_o2.aln` (2,606, 394):**
+  - **Functions edited:** map-like sites
+  - **Est. delta:** +2
+- **`src/xa_comp_o2_fbip.aln` (1,820, 1,180):**
+  - **Functions edited:** `map` literal freshness
+  - **Est. delta:** +4
+- **`src/xa_air_lower_mod.aln` (2,676, 324):**
+  - **Functions edited:** `xa-air-l-cmod-struct-guard-nonopt`, `xa-air-l-cmod-struct-ret-guard-nonopt`, `xa-air-l-cmod-type-sym-name`, `xa-air-l-cmod-guard-ret-type`, `xa-air-l-cmod-guard-reserved-names`, `xa-air-l-cw-desc-kind`, `xa-air-l-cw-ret-desc-kind`, predicate-def hook, map-like sites
+  - **Est. delta:** +30
+- **`src/xa_air_lower.aln` (2,695, 305):**
+  - **Functions edited:** `xa-air-l-gk-head-p`, `xa-air-l-emit-one-retguard-nonopt`, `xa-air-l-emit-guard-test-br`, new `xa-air-l-gk-rec-p` / `xa-air-l-emit-rec-retguard`
+  - **Est. delta:** +40
+- **`tools/bootstrap/stage0_vm.c`:**
+  - **Functions edited:** `s0_validate_trait_decl`, `s0_eval_impl_decl`, `s0_impl_emit_dispatcher`, `s0_validate_tparams`
+  - **Est. delta:** +150 (C, not under the `.aln` caps)
+- **Six module lists (Section 7.2):**
+  - **Functions edited:** list entries
+  - **Est. delta:** +4 each
 
 ### 7.4 Tool Shards, Build Lists and Edited Tool Files
 
-| Tool | New shard(s) | Build list insertion | Edited files (LOC) |
-|---|---|---|---|
-| `alien-eval` | `tools/eval/xa_eval_t15.aln`, `tools/eval/xa_eval_t15_tests.aln` | `EVAL_MODULES`: after `xa_eval_t12.aln`, tests after `xa_eval_t12_tests.aln` | `xa_eval_traits.aln` (2,478), `xa_eval_types.aln` (2,108), `xa_eval_modules.aln` (1,906), `xa_eval_tests_b.aln` (2,029, `RecordT` rename) |
-| `alien-verify` | `tools/verify/xa_verify_t15.aln`, `tools/verify/xa_verify_t15_selftest.aln` | `VERIFY_MODULES`: after `t12.aln`, selftest after `t12_selftest.aln` | `xa_verify_traits.aln` (2,540), `xa_verify_vc_eval.aln` (2,697: one dispatch arm only) |
-| `alien-lean` | `tools/lean/xa_lean_t15.aln`, `tools/lean/xa_lean_t15_pass.aln`, `tools/lean/xa_lean_selftest_t15.aln` | `LEAN_MODULES`: after `t12_pass.aln`, selftest after `selftest_t12.aln` | `xa_lean_prelude.aln` (2,596: the three new prelude defs, about 20 lines), `xa_lean_values.aln` (2,483), `xa_lean_traits.aln` (2,433), `xa_lean_modules.aln` (2,419) |
-| `alien-opt` | `tools/opt/xa_opt_selftest_t15.aln` | `OPT_MODULES`: after `selftest_t12.aln` | `xa_opt_core.aln` (1,196), `xa_opt_pure.aln` (2,369), `xa_opt_rewrite.aln` (1,755), `xa_opt_laws_verify.aln` (1,877) |
-| `alien-render` | `tools/render/xa_render_t15.aln`, `tools/render/xa_render_selftest_t15.aln` | `RENDER_MODULES`: after `t12.aln`; selftest after `selftest_types.aln` | one arm per target type printer and `*_forms.aln`; `xa_render_core_traits.aln` (1,435), `xa_render_core_types.aln` (2,654: arm only) |
-| `alien-fmt` | `tools/fmt/xa_fmt_t15.aln` | `FMT_MODULES`: after `discover.aln` | `xa_fmt_core.aln` (2,003), `xa_fmt_fold.aln` (2,793: 3-line arm) |
-| `alien-link` | `tools/link/xa_xao_t15.aln` | `XAO_LINKER_MODULES`: after `tools/link/xa_xao_scope.aln` | `tools/xao_linker/xa_xao_interfaces.aln` (2,685: delegation arms only) |
-| `alien-fuzz` | `tools/fuzz/xa_fuzz_t15.aln` (`tools/xa_fuzz.aln` is 2,789 LOC) | new `FUZZ_MODULES := tools/fuzz/xa_fuzz_t15.aln tools/xa_fuzz.aln`, with `build/alien-fuzz` switched to it | `tools/xa_fuzz.aln` (registry arm, +5) |
-| CLI verifier | none | n/a | `tools/alien_cli/xa_cli_verify.aln` (2,287): `xac-impl-constrained-p` |
-| Self-test | none | n/a | `tools/self_test/xa_st_phase0.aln` (1,488): `xat-sl-impl-hdr`; `tools/self_test/xa_st_core.aln` (1,990): module list |
+- **`alien-eval`:**
+  - **New shard(s):** `tools/eval/xa_eval_t15.aln`, `tools/eval/xa_eval_t15_tests.aln`
+  - **Build list insertion:** `EVAL_MODULES`: after `xa_eval_t12.aln`, tests after `xa_eval_t12_tests.aln`
+  - **Edited files (LOC):** `xa_eval_traits.aln` (2,478), `xa_eval_types.aln` (2,108), `xa_eval_modules.aln` (1,906), `xa_eval_tests_b.aln` (2,029, `RecordT` rename)
+- **`alien-verify`:**
+  - **New shard(s):** `tools/verify/xa_verify_t15.aln`, `tools/verify/xa_verify_t15_selftest.aln`
+  - **Build list insertion:** `VERIFY_MODULES`: after `t12.aln`, selftest after `t12_selftest.aln`
+  - **Edited files (LOC):** `xa_verify_traits.aln` (2,540), `xa_verify_vc_eval.aln` (2,697: one dispatch arm only)
+- **`alien-lean`:**
+  - **New shard(s):** `tools/lean/xa_lean_t15.aln`, `tools/lean/xa_lean_t15_pass.aln`, `tools/lean/xa_lean_selftest_t15.aln`
+  - **Build list insertion:** `LEAN_MODULES`: after `t12_pass.aln`, selftest after `selftest_t12.aln`
+  - **Edited files (LOC):** `xa_lean_prelude.aln` (2,596: the three new prelude defs, about 20 lines), `xa_lean_values.aln` (2,483), `xa_lean_traits.aln` (2,433), `xa_lean_modules.aln` (2,419)
+- **`alien-opt`:**
+  - **New shard(s):** `tools/opt/xa_opt_selftest_t15.aln`
+  - **Build list insertion:** `OPT_MODULES`: after `selftest_t12.aln`
+  - **Edited files (LOC):** `xa_opt_core.aln` (1,196), `xa_opt_pure.aln` (2,369), `xa_opt_rewrite.aln` (1,755), `xa_opt_laws_verify.aln` (1,877)
+- **`alien-render`:**
+  - **New shard(s):** `tools/render/xa_render_t15.aln`, `tools/render/xa_render_selftest_t15.aln`
+  - **Build list insertion:** `RENDER_MODULES`: after `t12.aln`; selftest after `selftest_types.aln`
+  - **Edited files (LOC):** one arm per target type printer and `*_forms.aln`; `xa_render_core_traits.aln` (1,435), `xa_render_core_types.aln` (2,654: arm only)
+- **`alien-fmt`:**
+  - **New shard(s):** `tools/fmt/xa_fmt_t15.aln`
+  - **Build list insertion:** `FMT_MODULES`: after `discover.aln`
+  - **Edited files (LOC):** `xa_fmt_core.aln` (2,003), `xa_fmt_fold.aln` (2,793: 3-line arm)
+- **`alien-link`:**
+  - **New shard(s):** `tools/link/xa_xao_t15.aln`
+  - **Build list insertion:** `XAO_LINKER_MODULES`: after `tools/link/xa_xao_scope.aln`
+  - **Edited files (LOC):** `tools/xao_linker/xa_xao_interfaces.aln` (2,685: delegation arms only)
+- **`alien-fuzz`:**
+  - **New shard(s):** `tools/fuzz/xa_fuzz_t15.aln` (`tools/xa_fuzz.aln` is 2,789 LOC)
+  - **Build list insertion:** new `FUZZ_MODULES := tools/fuzz/xa_fuzz_t15.aln tools/xa_fuzz.aln`, with `build/alien-fuzz` switched to it
+  - **Edited files (LOC):** `tools/xa_fuzz.aln` (registry arm, +5)
+- **CLI verifier:**
+  - **New shard(s):** none
+  - **Build list insertion:** n/a
+  - **Edited files (LOC):** `tools/alien_cli/xa_cli_verify.aln` (2,287): `xac-impl-constrained-p`
+- **Self-test:**
+  - **New shard(s):** none
+  - **Build list insertion:** n/a
+  - **Edited files (LOC):** `tools/self_test/xa_st_phase0.aln` (1,488): `xat-sl-impl-hdr`; `tools/self_test/xa_st_core.aln` (1,990): module list
 
 ### 7.5 Swarm Workstreams (Disjoint Ownership)
 
-| WS | Owner scope | Depends on | Gates |
-|---|---|---|---|
-| B0 | `record` reservation, keyword hardening, empty-`:where` rejection, `xa-tr-pimpl-form-p` fix, `xa-norm-type-validate-core` split, `RecordT` rename, `xa-typ-map-like-p` stub, empty new modules in the six lists | none | Phase 0, fixed point, `make check` unchanged |
-| A1 | `xa_comp_traits_mp.aln`, `xa_comp_traits.aln`, `xa_comp_traits_mono.aln` | B0 | `t15a_*` regress, fixed point |
-| A2 | `xa_comp_traits_at.aln` plus the agreed projection hooks in `xa_comp_traits_mono.aln` | A1 interfaces | `t15a_assoc_*` regress |
-| A3 | Interfaces and flattening: `xa_comp_mac_module.aln`, `xa_comp_mod_iface.aln`, `xa_comp_mod_xao.aln`, `xa_comp_modscope.aln`, `tools/link/*`, linker arms, Section 3.6 identity field | A1 | XAO two-unit cases, manifest-wide overlap cases |
-| B1 | `xa_comp_rec.aln`, `xa_air_lower_mod.aln`, `xa_air_lower.aln`, `xa_comp_refine.aln`, `xa_comp_vecn.aln`, `xa_comp_o2*.aln` | B0 | guard, descriptor and TCO regress; `--no-typecheck`; AArch64 |
-| B2 | `xa_comp_rec_ty.aln`, checker arms in `xa_comp_types*.aln`, `xa_comp_mac.aln` record arms, `xa_comp_traits_prepass.aln`, `xa_comp_caps.aln` | B0 | typing regress, compat sweep |
-| T-eval | `tools/eval/*` | A1, B2 frozen | eval modes of every case |
-| T-verify | `tools/verify/*` | same | verify selftests including every fail-closed path |
-| T-lean | `tools/lean/*`, `bench/verify/*` negative fixtures | same | live Lean 4.36.0, `0 sorry`, negative fixtures fail as intended |
-| T-render-fmt | `tools/render/*`, `tools/fmt/*` | same | render self-test (10 targets, no new SKIP), `alien-fmt --check` |
-| T-opt-fuzz-cli | `tools/opt/*`, `tools/fuzz/*`, `tools/xa_fuzz.aln`, `tools/alien_cli/xa_cli_verify.aln`, `tools/self_test/xa_st_phase0.aln` | A1, B2 | opt law fixtures, fuzz smoke, Phase 0 |
-| S0 | `tools/bootstrap/stage0_vm.c`, Stage-0 tests | A1 | cold `make bootstrap`, both Stage-0 tests |
-| D | `docs/*.md`, `README.md`, `AGENTS.md` | all | `sync-doc-links.aln --check`, zero em dashes |
+- **B0:**
+  - **Owner scope:** `record` reservation, keyword hardening, empty-`:where` rejection, `xa-tr-pimpl-form-p` fix, `xa-norm-type-validate-core` split, `RecordT` rename, `xa-typ-map-like-p` stub, empty new modules in the six lists
+  - **Depends on:** none
+  - **Gates:** Phase 0, fixed point, `make check` unchanged
+- **A1:**
+  - **Owner scope:** `xa_comp_traits_mp.aln`, `xa_comp_traits.aln`, `xa_comp_traits_mono.aln`
+  - **Depends on:** B0
+  - **Gates:** `t15a_*` regress, fixed point
+- **A2:**
+  - **Owner scope:** `xa_comp_traits_at.aln` plus the agreed projection hooks in `xa_comp_traits_mono.aln`
+  - **Depends on:** A1 interfaces
+  - **Gates:** `t15a_assoc_*` regress
+- **A3:**
+  - **Owner scope:** Interfaces and flattening: `xa_comp_mac_module.aln`, `xa_comp_mod_iface.aln`, `xa_comp_mod_xao.aln`, `xa_comp_modscope.aln`, `tools/link/*`, linker arms, Section 3.6 identity field
+  - **Depends on:** A1
+  - **Gates:** XAO two-unit cases, manifest-wide overlap cases
+- **B1:**
+  - **Owner scope:** `xa_comp_rec.aln`, `xa_air_lower_mod.aln`, `xa_air_lower.aln`, `xa_comp_refine.aln`, `xa_comp_vecn.aln`, `xa_comp_o2*.aln`
+  - **Depends on:** B0
+  - **Gates:** guard, descriptor and TCO regress; `--no-typecheck`; AArch64
+- **B2:**
+  - **Owner scope:** `xa_comp_rec_ty.aln`, checker arms in `xa_comp_types*.aln`, `xa_comp_mac.aln` record arms, `xa_comp_traits_prepass.aln`, `xa_comp_caps.aln`
+  - **Depends on:** B0
+  - **Gates:** typing regress, compat sweep
+- **T-eval:**
+  - **Owner scope:** `tools/eval/*`
+  - **Depends on:** A1, B2 frozen
+  - **Gates:** eval modes of every case
+- **T-verify:**
+  - **Owner scope:** `tools/verify/*`
+  - **Depends on:** same
+  - **Gates:** verify selftests including every fail-closed path
+- **T-lean:**
+  - **Owner scope:** `tools/lean/*`, `bench/verify/*` negative fixtures
+  - **Depends on:** same
+  - **Gates:** live Lean 4.36.0, `0 sorry`, negative fixtures fail as intended
+- **T-render-fmt:**
+  - **Owner scope:** `tools/render/*`, `tools/fmt/*`
+  - **Depends on:** same
+  - **Gates:** render self-test (10 targets, no new SKIP), `alien-fmt --check`
+- **T-opt-fuzz-cli:**
+  - **Owner scope:** `tools/opt/*`, `tools/fuzz/*`, `tools/xa_fuzz.aln`, `tools/alien_cli/xa_cli_verify.aln`, `tools/self_test/xa_st_phase0.aln`
+  - **Depends on:** A1, B2
+  - **Gates:** opt law fixtures, fuzz smoke, Phase 0
+- **S0:**
+  - **Owner scope:** `tools/bootstrap/stage0_vm.c`, Stage-0 tests
+  - **Depends on:** A1
+  - **Gates:** cold `make bootstrap`, both Stage-0 tests
+- **D:**
+  - **Owner scope:** `docs/*.md`, `README.md`, `AGENTS.md`
+  - **Depends on:** all
+  - **Gates:** `sync-doc-links.aln --check`, zero em dashes
 
 Each worker builds in a session-unique scratch directory, commits after each passing gate, pushes its topic branch
 with an explicit `refs/heads/<topic>:refs/heads/<topic>` refspec, and goes through cross-model adversarial review
@@ -1247,62 +1616,168 @@ Naming: `t15a_*` traits, `t15b_*` records, `t15c_*` combinations. Value cases li
 `modes=o1,o2,gc64k,eval,notc` (AArch64 runs automatically, `[SKIP]` without `qemu-aarch64`); rejection cases list
 `o1,o2,gc64k` plus `eval` when the diagnostic is in the R-list or Section 2.9.
 
-| Case | Kind | Checks |
-|---|---|---|
-| `t15a_convert_concrete_ok` | value | 2-parameter trait, two concrete impls, argument-determined calls |
-| `t15a_want_let_ok`, `t15a_want_ret_ok`, `t15a_want_arg_ok`, `t15a_want_ctor_ok` | value | return-only parameter from typed `let`, declared return, typed callee parameter, and through `cons` / `list` / `vec` / `values` / `map` / struct constructor |
-| `t15a_want_generic_ok` | value | return-only constrained parameter of a generic fixed by the expected type |
-| `t15a_bijection_default_ok` | value | the Section 2.1 `round-trip` default body, resolved through the in-scope supertrait constraints |
-| `t15a_undetermined_rej`, `t15a_hdr_undetermined_rej` | reject | Section 2.9 determinacy and header-ambiguity messages |
-| `t15a_checked_match_rej` | reject | an argument whose constructor contradicts the method's declared pattern |
-| `t15a_pimpl_pair_ok`, `t15a_anchored_blanket_ok` | value | parameterized impls |
-| `t15a_overlap_concrete_blanket_rej`, `t15a_overlap_ctor_rej`, `t15a_unanchored_rej`, `t15a_nonlinear_rej` | reject | overlap and pattern rules |
-| `t15a_where_shorthand_eq_ok`, `t15a_where_empty_rej`, `t15a_where_unentailed_rej`, `t15a_keyword_tparam_rej` | value / reject | `:where` rules and keyword hardening |
-| `t15a_pimpl_defminus_ok` | value | `(impl (T i64) (def- ...))` is a concrete impl (fix of `xa-tr-pimpl-form-p`) |
-| `t15a_super_index_map_ok`, `t15a_super_missing_rej` | value / reject | index-mapped supertraits |
-| `t15a_budget_cycle_rej` | reject | blanket impls whose bounds cycle fail closed |
-| `t15a_assoc_seq_ok`, `t15a_assoc_eq_constraint_ok`, `t15a_assoc_eq_constraint_rej` | value / reject | associated types and equality constraints |
-| `t15a_assoc_missing_binding_rej`, `t15a_assoc_namespace_collide_rej`, `t15a_assoc_unconstrained_proj_rej`, `t15a_assoc_unique_binding_rej`, `t15a_assoc_undeclared_var_rej`, `t15a_assoc_refined_binding_rej` | reject | Section 3 rules |
-| `t15a_assoc_effect_fn_ok` | value | projection bound to an `!io` function type charges the caller (`--caps io`) |
-| `t15a_module_assoc_export_ok` | value | module trait with an associated type, exported and used from another module |
-| `t15a_n1_xif_identical` | value | an existing Wave-T11 program; its XIF1 text is byte-identical to the base (harness check) |
-| `t15b_config_ok` | value | Section 4.1 `demo` (`5454`) |
-| `t15b_unknown_key_rej`, `t15b_wrong_put_rej`, `t15b_missing_key_rej`, `t15b_dup_key_rej`, `t15b_del_required_rej`, `t15b_closed_extra_rej`, `t15b_map_to_record_rej` | reject | Section 4.8 messages |
-| `t15b_let_cast_rej`, `t15b_param_cast_notc` | reject / value | implicit cast at a `let` binder rejected; the same value through a typed parameter is guarded (`Runtime type error` under `--no-typecheck`) |
-| `t15b_open_absent_opt_rej`, `t15b_open_to_map_any_ok` | reject / value | absent optional only against closed actuals; open records widen only to `(map any any)` / `map` |
-| `t15b_row_poly_ok`, `t15b_row_rigid_rej`, `t15b_row_shared_lacks_rej` | value / reject | `with-host` exact return; rigid rows absorb no label; shared row cannot duplicate a label |
-| `t15b_merge_optional_ok`, `t15b_merge_required_wins_ok` | value | Section 4.4 merge rule, including joined effects of an optional right field |
-| `t15b_literal_grow_ok`, `t15b_join_optional_ok`, `t15b_get_or_ok`, `t15b_has_narrow_ok`, `t15b_has_setq_invalidate_rej` | value / reject | literal mode, joins, presence typing, narrowing invalidation |
-| `t15b_map_keys_inferred_case_ok` | value | `case` with a catch-all over `map-keys` of a literal record compiles (inferred union) |
-| `t15b_ret_guard_tail_loop` | value | 1,000,000-iteration record accumulator, self tail call, O(1) stack on `-O1`/`-O2`/GC64K/AArch64 |
-| `t15b_param_guard_self_tail` | value | self tail call through a record parameter keeps the loop in constant stack |
-| `t15b_unannotated_lit_ret_mutual_tail` | value | mutually tail-recursive unannotated functions returning literal records (widened to `map`) run in constant stack |
-| `t15b_unique_record_fbip` | value | `(!record ...)` `put` in place; `del` result still unique |
-| `t15b_sym_union_field_ok`, `t15b_sym_union_case_rej` | value / reject | declared union field and exhaustive `case` |
-| `t15b_refined_field_contract`, `t15b_refined_optional_field_contract` | value | `--check-contracts` traps a bad `:port`; an absent optional refined field is not checked |
-| `t15b_vecn_field_shared_len`, `t15b_vecn_optional_field_len` | value (`Runtime type error`) / value | shared `N` across a parameter and a field; nil-tolerant optional field |
-| `t15b_effect_claim_cast_rej`, `t15b_fn_field_neg_claim_ok` | reject / value | effect-claim casts; a `fn` field's parameter claims stay negative |
-| `t15b_depth_rej` | reject | nesting deeper than 16 |
-| `t15b_setq_strengthen_rej`, `t15b_nested_container_cast_rej`, `t15b_neg_claim_widen_rej` | reject | no shape strengthening by `setq`; no cast into `(list (record ...))`; no widening of a record whose field carries a negative effect claim |
-| `t15b_open_map_keys_any_ok`, `t15b_dynamic_put_key_type_ok`, `t15b_get_or_dynamic_ok` | value | open `map-keys` is `(list any)`; dynamic `put` joins the key type; `get-or` with undeclared and dynamic keys |
-| `t15b_pid_record_literal_ok` | value | a literal record flows into `(pid (record ...))` (invariant equality ignores mode) |
-| `t15b_struct_eff_record_field_ok` | value | `(struct (S !e) (cfg (record (:h (fn (str) i64 !e)))))` keeps `!e` covariant |
-| `t15b_row_freshen_lacks_rej` | reject | a duplicate label introduced across a freshened generic call is rejected at flattening |
-| `t15b_lambda_record_guard_notc` | value | lambda parameter and return record guards (inline) catch a forged map under `--no-typecheck` |
-| `t15b_del_absent_unique_ok` | value | `del` of an absent key on a `!record` transfers ownership |
-| `t15a_n1_parity_corpus` | value | every existing Wave-T9C / T11 trait test compiles to byte-identical output |
-| `t15a_want_lambda_bind_ok`, `t15a_default_copy_scope_ok`, `t15a_spec_scope_ok` | value | expected types from annotated lambda returns and typed `bind`; step 3 inside default-method copies and specializations |
-| `t15a_wildcard_match_ok` | value | an argument Pass B types as `any` binds nothing and does not block resolution through `" ?want"` |
-| `t15a_template_transport_rej` | reject | instantiating a sibling unit's parameterized impl without template transport |
-| `t15b_any_into_row_rej_ab`, `t15b_any_into_row_rej_ba` | reject | an unchecked `any` into a record with a named row is rejected, with the unchecked argument first and second |
-| `t15b_reserved_space_name_rej` | reject | `(struct \| rec:c\| ...)` and a space-led alias are rejected |
-| `t15b_iface_record_grammar_rej` | reject (link) | a hand-edited `S` line with `(record (:k))` fails `xal-xif-valid-stub-ar-p` |
-| `t15b_iface_result_field_ok` | value | an exported `-> (record (:x result))` survives the interface round trip unchanged |
-| `t15a_three_unit_abc`, `t15a_three_unit_cba` | value | trait, impl and caller in three units, both manifest orders |
-| `t15a_imported_default_rej` | reject | an impl in another unit omitting a defaulted method |
-| `t15c_comdat_recursive_group_ok`, `t15c_comdat_recursive_group_rej` | value / reject (link) | identical recursive generated groups fold; a group differing in one body is rejected |
-| `t15c_trait_over_record_struct_ok` | value | trait impl on a struct wrapping a record |
-| `t15c_comdat_assoc_mismatch_rej` | reject (link) | Section 3.6; carried by whichever of Wave-T14 and Wave-T15 lands second |
+- **`t15a_convert_concrete_ok`:**
+  - **Kind:** value
+  - **Checks:** 2-parameter trait, two concrete impls, argument-determined calls
+- **`t15a_want_let_ok`, `t15a_want_ret_ok`, `t15a_want_arg_ok`, `t15a_want_ctor_ok`:**
+  - **Kind:** value
+  - **Checks:** return-only parameter from typed `let`, declared return, typed callee parameter, and through `cons` / `list` / `vec` / `values` / `map` / struct constructor
+- **`t15a_want_generic_ok`:**
+  - **Kind:** value
+  - **Checks:** return-only constrained parameter of a generic fixed by the expected type
+- **`t15a_bijection_default_ok`:**
+  - **Kind:** value
+  - **Checks:** the Section 2.1 `round-trip` default body, resolved through the in-scope supertrait constraints
+- **`t15a_undetermined_rej`, `t15a_hdr_undetermined_rej`:**
+  - **Kind:** reject
+  - **Checks:** Section 2.9 determinacy and header-ambiguity messages
+- **`t15a_checked_match_rej`:**
+  - **Kind:** reject
+  - **Checks:** an argument whose constructor contradicts the method's declared pattern
+- **`t15a_pimpl_pair_ok`, `t15a_anchored_blanket_ok`:**
+  - **Kind:** value
+  - **Checks:** parameterized impls
+- **`t15a_overlap_concrete_blanket_rej`, `t15a_overlap_ctor_rej`, `t15a_unanchored_rej`, `t15a_nonlinear_rej`:**
+  - **Kind:** reject
+  - **Checks:** overlap and pattern rules
+- **`t15a_where_shorthand_eq_ok`, `t15a_where_empty_rej`, `t15a_where_unentailed_rej`, `t15a_keyword_tparam_rej`:**
+  - **Kind:** value / reject
+  - **Checks:** `:where` rules and keyword hardening
+- **`t15a_pimpl_defminus_ok`:**
+  - **Kind:** value
+  - **Checks:** `(impl (T i64) (def- ...))` is a concrete impl (fix of `xa-tr-pimpl-form-p`)
+- **`t15a_super_index_map_ok`, `t15a_super_missing_rej`:**
+  - **Kind:** value / reject
+  - **Checks:** index-mapped supertraits
+- **`t15a_budget_cycle_rej`:**
+  - **Kind:** reject
+  - **Checks:** blanket impls whose bounds cycle fail closed
+- **`t15a_assoc_seq_ok`, `t15a_assoc_eq_constraint_ok`, `t15a_assoc_eq_constraint_rej`:**
+  - **Kind:** value / reject
+  - **Checks:** associated types and equality constraints
+- **`t15a_assoc_missing_binding_rej`, `t15a_assoc_namespace_collide_rej`, `t15a_assoc_unconstrained_proj_rej`, `t15a_assoc_unique_binding_rej`, `t15a_assoc_undeclared_var_rej`, `t15a_assoc_refined_binding_rej`:**
+  - **Kind:** reject
+  - **Checks:** Section 3 rules
+- **`t15a_assoc_effect_fn_ok`:**
+  - **Kind:** value
+  - **Checks:** projection bound to an `!io` function type charges the caller (`--caps io`)
+- **`t15a_module_assoc_export_ok`:**
+  - **Kind:** value
+  - **Checks:** module trait with an associated type, exported and used from another module
+- **`t15a_n1_xif_identical`:**
+  - **Kind:** value
+  - **Checks:** an existing Wave-T11 program; its XIF1 text is byte-identical to the base (harness check)
+- **`t15b_config_ok`:**
+  - **Kind:** value
+  - **Checks:** Section 4.1 `demo` (`5454`)
+- **`t15b_unknown_key_rej`, `t15b_wrong_put_rej`, `t15b_missing_key_rej`, `t15b_dup_key_rej`, `t15b_del_required_rej`, `t15b_closed_extra_rej`, `t15b_map_to_record_rej`:**
+  - **Kind:** reject
+  - **Checks:** Section 4.8 messages
+- **`t15b_let_cast_rej`, `t15b_param_cast_notc`:**
+  - **Kind:** reject / value
+  - **Checks:** implicit cast at a `let` binder rejected; the same value through a typed parameter is guarded (`Runtime type error` under `--no-typecheck`)
+- **`t15b_open_absent_opt_rej`, `t15b_open_to_map_any_ok`:**
+  - **Kind:** reject / value
+  - **Checks:** absent optional only against closed actuals; open records widen only to `(map any any)` / `map`
+- **`t15b_row_poly_ok`, `t15b_row_rigid_rej`, `t15b_row_shared_lacks_rej`:**
+  - **Kind:** value / reject
+  - **Checks:** `with-host` exact return; rigid rows absorb no label; shared row cannot duplicate a label
+- **`t15b_merge_optional_ok`, `t15b_merge_required_wins_ok`:**
+  - **Kind:** value
+  - **Checks:** Section 4.4 merge rule, including joined effects of an optional right field
+- **`t15b_literal_grow_ok`, `t15b_join_optional_ok`, `t15b_get_or_ok`, `t15b_has_narrow_ok`, `t15b_has_setq_invalidate_rej`:**
+  - **Kind:** value / reject
+  - **Checks:** literal mode, joins, presence typing, narrowing invalidation
+- **`t15b_map_keys_inferred_case_ok`:**
+  - **Kind:** value
+  - **Checks:** `case` with a catch-all over `map-keys` of a literal record compiles (inferred union)
+- **`t15b_ret_guard_tail_loop`:**
+  - **Kind:** value
+  - **Checks:** 1,000,000-iteration record accumulator, self tail call, O(1) stack on `-O1`/`-O2`/GC64K/AArch64
+- **`t15b_param_guard_self_tail`:**
+  - **Kind:** value
+  - **Checks:** self tail call through a record parameter keeps the loop in constant stack
+- **`t15b_unannotated_lit_ret_mutual_tail`:**
+  - **Kind:** value
+  - **Checks:** mutually tail-recursive unannotated functions returning literal records (widened to `map`) run in constant stack
+- **`t15b_unique_record_fbip`:**
+  - **Kind:** value
+  - **Checks:** `(!record ...)` `put` in place; `del` result still unique
+- **`t15b_sym_union_field_ok`, `t15b_sym_union_case_rej`:**
+  - **Kind:** value / reject
+  - **Checks:** declared union field and exhaustive `case`
+- **`t15b_refined_field_contract`, `t15b_refined_optional_field_contract`:**
+  - **Kind:** value
+  - **Checks:** `--check-contracts` traps a bad `:port`; an absent optional refined field is not checked
+- **`t15b_vecn_field_shared_len`, `t15b_vecn_optional_field_len`:**
+  - **Kind:** value (`Runtime type error`) / value
+  - **Checks:** shared `N` across a parameter and a field; nil-tolerant optional field
+- **`t15b_effect_claim_cast_rej`, `t15b_fn_field_neg_claim_ok`:**
+  - **Kind:** reject / value
+  - **Checks:** effect-claim casts; a `fn` field's parameter claims stay negative
+- **`t15b_depth_rej`:**
+  - **Kind:** reject
+  - **Checks:** nesting deeper than 16
+- **`t15b_setq_strengthen_rej`, `t15b_nested_container_cast_rej`, `t15b_neg_claim_widen_rej`:**
+  - **Kind:** reject
+  - **Checks:** no shape strengthening by `setq`; no cast into `(list (record ...))`; no widening of a record whose field carries a negative effect claim
+- **`t15b_open_map_keys_any_ok`, `t15b_dynamic_put_key_type_ok`, `t15b_get_or_dynamic_ok`:**
+  - **Kind:** value
+  - **Checks:** open `map-keys` is `(list any)`; dynamic `put` joins the key type; `get-or` with undeclared and dynamic keys
+- **`t15b_pid_record_literal_ok`:**
+  - **Kind:** value
+  - **Checks:** a literal record flows into `(pid (record ...))` (invariant equality ignores mode)
+- **`t15b_struct_eff_record_field_ok`:**
+  - **Kind:** value
+  - **Checks:** `(struct (S !e) (cfg (record (:h (fn (str) i64 !e)))))` keeps `!e` covariant
+- **`t15b_row_freshen_lacks_rej`:**
+  - **Kind:** reject
+  - **Checks:** a duplicate label introduced across a freshened generic call is rejected at flattening
+- **`t15b_lambda_record_guard_notc`:**
+  - **Kind:** value
+  - **Checks:** lambda parameter and return record guards (inline) catch a forged map under `--no-typecheck`
+- **`t15b_del_absent_unique_ok`:**
+  - **Kind:** value
+  - **Checks:** `del` of an absent key on a `!record` transfers ownership
+- **`t15a_n1_parity_corpus`:**
+  - **Kind:** value
+  - **Checks:** every existing Wave-T9C / T11 trait test compiles to byte-identical output
+- **`t15a_want_lambda_bind_ok`, `t15a_default_copy_scope_ok`, `t15a_spec_scope_ok`:**
+  - **Kind:** value
+  - **Checks:** expected types from annotated lambda returns and typed `bind`; step 3 inside default-method copies and specializations
+- **`t15a_wildcard_match_ok`:**
+  - **Kind:** value
+  - **Checks:** an argument Pass B types as `any` binds nothing and does not block resolution through `" ?want"`
+- **`t15a_template_transport_rej`:**
+  - **Kind:** reject
+  - **Checks:** instantiating a sibling unit's parameterized impl without template transport
+- **`t15b_any_into_row_rej_ab`, `t15b_any_into_row_rej_ba`:**
+  - **Kind:** reject
+  - **Checks:** an unchecked `any` into a record with a named row is rejected, with the unchecked argument first and second
+- **`t15b_reserved_space_name_rej`:**
+  - **Kind:** reject
+  - **Checks:** `(struct | rec:c| ...)` and a space-led alias are rejected
+- **`t15b_iface_record_grammar_rej`:**
+  - **Kind:** reject (link)
+  - **Checks:** a hand-edited `S` line with `(record (:k))` fails `xal-xif-valid-stub-ar-p`
+- **`t15b_iface_result_field_ok`:**
+  - **Kind:** value
+  - **Checks:** an exported `-> (record (:x result))` survives the interface round trip unchanged
+- **`t15a_three_unit_abc`, `t15a_three_unit_cba`:**
+  - **Kind:** value
+  - **Checks:** trait, impl and caller in three units, both manifest orders
+- **`t15a_imported_default_rej`:**
+  - **Kind:** reject
+  - **Checks:** an impl in another unit omitting a defaulted method
+- **`t15c_comdat_recursive_group_ok`, `t15c_comdat_recursive_group_rej`:**
+  - **Kind:** value / reject (link)
+  - **Checks:** identical recursive generated groups fold; a group differing in one body is rejected
+- **`t15c_trait_over_record_struct_ok`:**
+  - **Kind:** value
+  - **Checks:** trait impl on a struct wrapping a record
+- **`t15c_comdat_assoc_mismatch_rej`:**
+  - **Kind:** reject (link)
+  - **Checks:** Section 3.6; carried by whichever of Wave-T14 and Wave-T15 lands second
 
 ### 8.2 Tool Self-Tests and Gates
 
@@ -1347,29 +1822,43 @@ Naming: `t15a_*` traits, `t15b_*` records, `t15c_*` combinations. Value cases li
 Per the type-change follow-through rule, Wave-T16 ports the codebase in small verified diffs and then runs a
 compile-time and runtime performance round.
 
-| Target | Today | Port |
-|---|---|---|
-| `lib/acr_http.aln` | `hrec` erasure helper `(map sym u) -> (map sym v)`; response and connection-state maps built with `':status`, `':headers`, `':body`, `':fd`, `':keep-alive`, `':timeout-ms`, `':ok`, `':no-body`, `':raw`, `':streamed`, `':lfd`, `':listeners`, `':port`, `':sup`, `':reaper`, `':acceptors` | `(type HttpResp (record (:status i64) (:headers (map str str)) (:body str)))`, `ConnState`, `ServerHandle` records; delete `hrec` |
-| `lib/acr_h2.aln` | `H2Val` ADT wrapper (`H2VInt`, `H2VStr`, `H2VHdrs`) so one map can hold mixed values; `h2-map-str` / `h2-map-i64` / `h2-map-hdrs` | `H2Resp` / `H2Req` records; delete the wrapper ADT and its three extractors |
-| `lib/acr_http_client.aln`, `lib/acr_http_parse.aln`, `lib/acr_observer.aln`, `lib/acr_tls_msg.aln` | keyword-key option and request maps | records for options and parsed messages |
-| `lib/ml/serve_gpu.aln` | `req ':path ':method ':body ':headers`, `resp ':status ':body`, options `(map ':acceptors 4 ':max-body-bytes ...)` | shared `HttpReq` / `HttpResp` records from `lib/acr_http.aln`; `ServeOpts` record |
-| `examples/ml/serve_llm.aln`, `examples/ml/serve_recsys.aln`, `examples/ml/loadgen_recsys.aln` | same request/response maps, `(map ':read-timeout-ms 5000)` | the same records |
-| `lib/str.aln` | module-exported `(trait (Ord a) ...)` | add `Eq` / `Show` supertraits where they remove duplicated comparators; `(Convert a str)` for the number and symbol formatters |
-| `lib/ml/tensor.aln`, `lib/ml/num.aln`, `lib/ml/quant.aln` | per-dtype conversion helpers | `(trait (Cast a b) ...)` over the packed vector kinds with concrete tuple impls |
-| `lib/graph.aln`, `lib/ml/graph.aln` | container-specific traversal helpers | `(trait (Seq c) (:type Elem) ...)` over `list`, `vec`, `pvec` |
-| `examples/traits_demo.aln` | Wave-T9C/T11 showcase | add a multi-parameter section, an associated type section and a records section, wired into `make examples` |
+- **`lib/acr_http.aln`:**
+  - **Today:** `hrec` erasure helper `(map sym u) -> (map sym v)`; response and connection-state maps built with `':status`, `':headers`, `':body`, `':fd`, `':keep-alive`, `':timeout-ms`, `':ok`, `':no-body`, `':raw`, `':streamed`, `':lfd`, `':listeners`, `':port`, `':sup`, `':reaper`, `':acceptors`
+  - **Port:** `(type HttpResp (record (:status i64) (:headers (map str str)) (:body str)))`, `ConnState`, `ServerHandle` records; delete `hrec`
+- **`lib/acr_h2.aln`:**
+  - **Today:** `H2Val` ADT wrapper (`H2VInt`, `H2VStr`, `H2VHdrs`) so one map can hold mixed values; `h2-map-str` / `h2-map-i64` / `h2-map-hdrs`
+  - **Port:** `H2Resp` / `H2Req` records; delete the wrapper ADT and its three extractors
+- **`lib/acr_http_client.aln`, `lib/acr_http_parse.aln`, `lib/acr_observer.aln`, `lib/acr_tls_msg.aln`:**
+  - **Today:** keyword-key option and request maps
+  - **Port:** records for options and parsed messages
+- **`lib/ml/serve_gpu.aln`:**
+  - **Today:** `req ':path ':method ':body ':headers`, `resp ':status ':body`, options `(map ':acceptors 4 ':max-body-bytes ...)`
+  - **Port:** shared `HttpReq` / `HttpResp` records from `lib/acr_http.aln`; `ServeOpts` record
+- **`examples/ml/serve_llm.aln`, `examples/ml/serve_recsys.aln`, `examples/ml/loadgen_recsys.aln`:**
+  - **Today:** same request/response maps, `(map ':read-timeout-ms 5000)`
+  - **Port:** the same records
+- **`lib/str.aln`:**
+  - **Today:** module-exported `(trait (Ord a) ...)`
+  - **Port:** add `Eq` / `Show` supertraits where they remove duplicated comparators; `(Convert a str)` for the number and symbol formatters
+- **`lib/ml/tensor.aln`, `lib/ml/num.aln`, `lib/ml/quant.aln`:**
+  - **Today:** per-dtype conversion helpers
+  - **Port:** `(trait (Cast a b) ...)` over the packed vector kinds with concrete tuple impls
+- **`lib/graph.aln`, `lib/ml/graph.aln`:**
+  - **Today:** container-specific traversal helpers
+  - **Port:** `(trait (Seq c) (:type Elem) ...)` over `list`, `vec`, `pvec`
+- **`examples/traits_demo.aln`:**
+  - **Today:** Wave-T9C/T11 showcase
+  - **Port:** add a multi-parameter section, an associated type section and a records section, wired into `make examples`
 
 ## 10. Documentation Updates
 
-| Document | Change |
-|---|---|
-| `docs/language-guide.md` | New sections "Multi-Parameter Traits and `:where` Constraints", "Associated Types and Projections", "Typed Structural Records (`record`)"; update the type table in "Optional Gradual & Generic Type Hints", the trait rules list (including the stale "all 8 targets" wording in the toolchain bullet and the renderer table introduction, now 10 targets). |
-| `docs/api-reference.md` | Record typing for `map`, `get`, `get-or`, `has`, `put`, `del`, `len`, `map-keys`, `map-merge`, including the FBIP note that `del` is persistent. |
-| `docs/verification-and-security.md` | Record kinds, the validated-boundary rule and the fail-closed set for `alien-verify` and `alien-lean`; the new Lean prelude predicates. |
-| `docs/internals.md` | Module count (163 = 143 core + 20 ACR; the text still says 151 / 131 although the Makefile already lists 159), Pass A/B extensions, naming contract, `meta2` shapes, manifest-wide overlap, record encoding and guard lowering, the "all 8 targets" wording in the trait toolchain section, Known Issues (closed-world field-guard elision deferred). |
-| `docs/cli-and-tooling.md` | `make assemble` row ("151 modules"), `alien-render` record and trait mappings, `alien-fmt` layout rules. |
-| `README.md` | "151-module" highlight, documentation map row and `src/` layout line. |
-| `AGENTS.md` | Module count in "Stage-0 Compliance". |
+- **`docs/language-guide.md`:** New sections "Multi-Parameter Traits and `:where` Constraints", "Associated Types and Projections", "Typed Structural Records (`record`)"; update the type table in "Optional Gradual & Generic Type Hints", the trait rules list (including the stale "all 8 targets" wording in the toolchain bullet and the renderer table introduction, now 10 targets).
+- **`docs/api-reference.md`:** Record typing for `map`, `get`, `get-or`, `has`, `put`, `del`, `len`, `map-keys`, `map-merge`, including the FBIP note that `del` is persistent.
+- **`docs/verification-and-security.md`:** Record kinds, the validated-boundary rule and the fail-closed set for `alien-verify` and `alien-lean`; the new Lean prelude predicates.
+- **`docs/internals.md`:** Module count (163 = 143 core + 20 ACR; the text still says 151 / 131 although the Makefile already lists 159), Pass A/B extensions, naming contract, `meta2` shapes, manifest-wide overlap, record encoding and guard lowering, the "all 8 targets" wording in the trait toolchain section, Known Issues (closed-world field-guard elision deferred).
+- **`docs/cli-and-tooling.md`:** `make assemble` row ("151 modules"), `alien-render` record and trait mappings, `alien-fmt` layout rules.
+- **`README.md`:** "151-module" highlight, documentation map row and `src/` layout line.
+- **`AGENTS.md`:** Module count in "Stage-0 Compliance".
 
 Every doc change runs `./tools/scripts/sync-doc-links.aln --check` (zero errors, zero drift) and an em dash scan.
 
@@ -1383,19 +1872,17 @@ call site passes a gradual value into a record parameter); higher-kinded project
 
 **Risks and mitigations:**
 
-| Risk | Mitigation |
-|---|---|
-| Literal record inference changes the type of existing keyword-key literals | Growable literal mode, record-to-map widening, joins that never fail, and the compat sweep gate. |
-| Pass B local inference cannot see the expected type everywhere | `" ?want"` covers the declared-type contexts; everything else reports the actionable "annotate the expected result type" error. No silent fallback. |
-| `xa_comp_traits_mono.aln` headroom (426 LOC) | Thin arms only; logic lives in `xa_comp_traits_mp.aln` / `xa_comp_traits_at.aln`. |
-| `xa_air_lower_mod.aln` / `xa_air_lower.aln` headroom (324 / 305 LOC) | Guard ASTs and predicate bodies are built in `xa_comp_rec.aln`; the lowering files gain dispatch arms only. |
-| Five tools re-implement trait desugaring | Shared parameterized-impl rule, naming contract and diagnostics tables (Sections 2.2, 2.7, 2.9, 4.8) plus `eval`-mode regress cases make divergence visible on every run. |
-| Record guards cost O(F) per typed boundary | F is the declared field count, not map size; `def-` internal helpers can drop the field guard in the perf follow-up. |
-| Row unification soundness | Standard no-duplicate-label row unification with occurs check; rigid rows absorb no labels; adversarial review targets this explicitly. |
-| Record terms missed by a term walker | Records reuse the `"g"` application shape (Section 4.3), so generic walkers need no arm; surface-type walkers are listed explicitly and covered by regress cases. |
-| Unguarded casts into records | Casts are accepted only at guarded boundaries (Section 4.3); typed binders reject them; verify and Lean assume validation only there. |
-| Cross-unit incoherence or mis-folding | Manifest-wide overlap pass (Section 2.5) and the Wave-T14 identity contract (Section 3.6). |
-| Trait resolution blow-up | Shared work budget and visited set across projections, bounds and blanket search (Section 2.6). |
+- **Literal record inference changes the type of existing keyword-key literals:** Growable literal mode, record-to-map widening, joins that never fail, and the compat sweep gate.
+- **Pass B local inference cannot see the expected type everywhere:** `" ?want"` covers the declared-type contexts; everything else reports the actionable "annotate the expected result type" error. No silent fallback.
+- **`xa_comp_traits_mono.aln` headroom (426 LOC):** Thin arms only; logic lives in `xa_comp_traits_mp.aln` / `xa_comp_traits_at.aln`.
+- **`xa_air_lower_mod.aln` / `xa_air_lower.aln` headroom (324 / 305 LOC):** Guard ASTs and predicate bodies are built in `xa_comp_rec.aln`; the lowering files gain dispatch arms only.
+- **Five tools re-implement trait desugaring:** Shared parameterized-impl rule, naming contract and diagnostics tables (Sections 2.2, 2.7, 2.9, 4.8) plus `eval`-mode regress cases make divergence visible on every run.
+- **Record guards cost O(F) per typed boundary:** F is the declared field count, not map size; `def-` internal helpers can drop the field guard in the perf follow-up.
+- **Row unification soundness:** Standard no-duplicate-label row unification with occurs check; rigid rows absorb no labels; adversarial review targets this explicitly.
+- **Record terms missed by a term walker:** Records reuse the `"g"` application shape (Section 4.3), so generic walkers need no arm; surface-type walkers are listed explicitly and covered by regress cases.
+- **Unguarded casts into records:** Casts are accepted only at guarded boundaries (Section 4.3); typed binders reject them; verify and Lean assume validation only there.
+- **Cross-unit incoherence or mis-folding:** Manifest-wide overlap pass (Section 2.5) and the Wave-T14 identity contract (Section 3.6).
+- **Trait resolution blow-up:** Shared work budget and visited set across projections, bounds and blanket search (Section 2.6).
 
 **Rejected alternatives:**
 
@@ -1414,58 +1901,50 @@ call site passes a gradual value into a record parameter); higher-kinded project
 
 ## 12. Round-1 Findings Resolution Map
 
-| Round-1 finding (reviewers) | Resolution in v2 |
-|---|---|
-| 1a. Parameterized impls are already published; `meta2` must carry patterns, constraints and associated-type bindings; manifest-wide overlap; seed traits before impls (Opus C1, Sol HIGH, Neon C7) | Section 1.1 corrected; Section 2.5 (manifest-wide overlap, seeding order); Section 3.5 (`__xa_impl_meta2` shape with patterns, constraints, bindings) |
-| 1b. Composition with Wave-T14 folding | Section 3.6 |
-| 1c. All XIF1/XAO sites; exact head matching; contracts in `meta2`; associated types in `xal-xif-trait-methods-of`; `xal-xif-typ-list-p`; XSG8 vs export interface | Sections 2.8 and 3.5 |
-| 2a. `" ?want"` through constructors and `xa-tr-rw-generic` (Neon C1, Opus H1/H4, Sol HIGH) | Section 2.6 table and step 6 |
-| 2b. Resolution inside templates and default bodies; `round-trip` rewrite | Section 2.6 step 3; Section 2.1 `Bijection` |
-| 2c. Checked matching instead of `xa-tr-unify-params`; shared budget and cycle detection; header ambiguity check | Section 2.6 steps 1 and 7 and the ambiguity check; Section 3.4 |
-| 3a. Module flattening, CLI verifier, eval/lean modules, fmt fold, Phase 0 scanner (Neon C6/H3/H5, Opus H3/M1b, Sol) | Section 2.8; Section 7.3 / 7.4 |
-| 3b. Empty `:where`; `xa-tr-pimpl-form-p` bug | Section 2.2; regress `t15a_where_empty_rej`, `t15a_pimpl_defminus_ok` |
-| 3c. No `!` or undeclared `!e` / `N` / `r` in `(:type ...)` bindings; concrete effects allowed | Section 3.3 item 4 |
-| 4a. Live pipeline order (Neon C2/H1, Sol HIGH) | Sections 1.1 and 5 |
-| 4b. `xa-ref-param-head-p`, record-valued aliases, guarded field reads, establishment and re-checking, refined aliases in `(:type ...)` | Sections 4.2 and 4.7; Section 3.3 item 4 |
-| 5a. Optional merge soundness | Section 4.4 `map-merge` rows |
-| 5b. Record encoding and walkers | Section 4.3 (encoding as a `"g"` term; explicit surface-walker list; Pass B canonicalization) |
-| 5c. `(!record ...)` before `xa-type-is-unique-p`; `xa-norm-type-validate-core` split; freshness of non-empty literals; FBIP `del` correction | Section 4.5; Decision B10 |
-| 5d. `" ?has_gen"`, legacy mono pass | Section 4.3 surface walkers (`xa-raw-type-has-param-loop`, `xa-xif-raw-has-param-p`, `xa-scan-pre-has-typed-p`, `xa-typ-compat-core-p`) |
-| 5e. Typed-binder casts; open extra keys; row disjointness; absent optional only for closed actuals; `with-host` reconstruction; `has` invalidation; `map-keys` on literal records | Section 4.3 (typed bindings, subtyping table, rows and lacks sets); Section 4.4 and 4.4.1 |
-| 5f. AIR guards and TCO (`xa-air-l-cmod-type-sym-name` nil, closed-world kinds, emitter wiring, lambda returns, parameter predicates, unannotated literal returns, claims, depth limit, shared-length guards) | Section 4.6 AIR wiring table, tail calls, shared lengths; Section 4.1 depth limit; Section 8.3 runtime claim |
-| 6a. Lean and verify (`aMapNoDup`, `aMapHasB`, absent optional keys, presence-based `get-or`, empty instance sets, T12 inside records, projection equalities before erasure, negative fixtures) | Section 6.1 verify and lean rows; Section 3.4; Section 8.2 |
-| 6b. `alien-opt` (`xao-type-expr-app-step`, `xao-reserved-type-alias-name-p`, `int` / `num` taint, no unchecked law claims, literal-`get` law conditions) | Section 6.1 opt row; Section 4.2 |
-| 6c. Render fixes (Go, Swift, C++, Python, Rust) | Sections 6.2 and 6.3 |
-| 6d. Stage-0 multi-supertraits; separate parse and exec smoke tests | Section 6.4 |
-| 6e. Complete file list with headroom; function names instead of line numbers; base SHA; stale counts; zero em dashes; links clean | Status line; Sections 4.6, 7.3, 7.4, 10 |
+- **1a. Parameterized impls are already published; `meta2` must carry patterns, constraints and associated-type bindings; manifest-wide overlap; seed traits before impls (Opus C1, Sol HIGH, Neon C7):** Section 1.1 corrected; Section 2.5 (manifest-wide overlap, seeding order); Section 3.5 (`__xa_impl_meta2` shape with patterns, constraints, bindings)
+- **1b. Composition with Wave-T14 folding:** Section 3.6
+- **1c. All XIF1/XAO sites; exact head matching; contracts in `meta2`; associated types in `xal-xif-trait-methods-of`; `xal-xif-typ-list-p`; XSG8 vs export interface:** Sections 2.8 and 3.5
+- **2a. `" ?want"` through constructors and `xa-tr-rw-generic` (Neon C1, Opus H1/H4, Sol HIGH):** Section 2.6 table and step 6
+- **2b. Resolution inside templates and default bodies; `round-trip` rewrite:** Section 2.6 step 3; Section 2.1 `Bijection`
+- **2c. Checked matching instead of `xa-tr-unify-params`; shared budget and cycle detection; header ambiguity check:** Section 2.6 steps 1 and 7 and the ambiguity check; Section 3.4
+- **3a. Module flattening, CLI verifier, eval/lean modules, fmt fold, Phase 0 scanner (Neon C6/H3/H5, Opus H3/M1b, Sol):** Section 2.8; Section 7.3 / 7.4
+- **3b. Empty `:where`; `xa-tr-pimpl-form-p` bug:** Section 2.2; regress `t15a_where_empty_rej`, `t15a_pimpl_defminus_ok`
+- **3c. No `!` or undeclared `!e` / `N` / `r` in `(:type ...)` bindings; concrete effects allowed:** Section 3.3 item 4
+- **4a. Live pipeline order (Neon C2/H1, Sol HIGH):** Sections 1.1 and 5
+- **4b. `xa-ref-param-head-p`, record-valued aliases, guarded field reads, establishment and re-checking, refined aliases in `(:type ...)`:** Sections 4.2 and 4.7; Section 3.3 item 4
+- **5a. Optional merge soundness:** Section 4.4 `map-merge` rows
+- **5b. Record encoding and walkers:** Section 4.3 (encoding as a `"g"` term; explicit surface-walker list; Pass B canonicalization)
+- **5c. `(!record ...)` before `xa-type-is-unique-p`; `xa-norm-type-validate-core` split; freshness of non-empty literals; FBIP `del` correction:** Section 4.5; Decision B10
+- **5d. `" ?has_gen"`, legacy mono pass:** Section 4.3 surface walkers (`xa-raw-type-has-param-loop`, `xa-xif-raw-has-param-p`, `xa-scan-pre-has-typed-p`, `xa-typ-compat-core-p`)
+- **5e. Typed-binder casts; open extra keys; row disjointness; absent optional only for closed actuals; `with-host` reconstruction; `has` invalidation; `map-keys` on literal records:** Section 4.3 (typed bindings, subtyping table, rows and lacks sets); Section 4.4 and 4.4.1
+- **5f. AIR guards and TCO (`xa-air-l-cmod-type-sym-name` nil, closed-world kinds, emitter wiring, lambda returns, parameter predicates, unannotated literal returns, claims, depth limit, shared-length guards):** Section 4.6 AIR wiring table, tail calls, shared lengths; Section 4.1 depth limit; Section 8.3 runtime claim
+- **6a. Lean and verify (`aMapNoDup`, `aMapHasB`, absent optional keys, presence-based `get-or`, empty instance sets, T12 inside records, projection equalities before erasure, negative fixtures):** Section 6.1 verify and lean rows; Section 3.4; Section 8.2
+- **6b. `alien-opt` (`xao-type-expr-app-step`, `xao-reserved-type-alias-name-p`, `int` / `num` taint, no unchecked law claims, literal-`get` law conditions):** Section 6.1 opt row; Section 4.2
+- **6c. Render fixes (Go, Swift, C++, Python, Rust):** Sections 6.2 and 6.3
+- **6d. Stage-0 multi-supertraits; separate parse and exec smoke tests:** Section 6.4
+- **6e. Complete file list with headroom; function names instead of line numbers; base SHA; stale counts; zero em dashes; links clean:** Status line; Sections 4.6, 7.3, 7.4, 10
 
 ### 12.1 Round-2 Findings Resolution Map
 
-| Round-2 finding | Resolution in v3 |
-|---|---|
-| 1. Injective encoding, reserved discriminator, mode outside the name, `xa-gtyp-inv-eq-loop` arm, distinct row variables, duplicate-label check at flattening, `xa-gtyp-tvar-walk` / `xa-gtyp-any-claim-push` arms, `'cov` in `xa-gtyp-inv-mode` and `xa-gtyp-inv-mode-at` | Decision B6; Section 4.3 encoding and arms table |
-| 2. Checked boundaries (`setq`, checked literals and updates, nested containers, closure results), negative-claim widening, open `map-keys`, dynamic `put`, `get-or` routing and rows, `xa-scan-pre-ho-loop` | Section 4.3 subtyping table and typed-bindings paragraph; Section 4.4 rows; Section 4.3 surface walkers |
-| 3. Inline lambda guards, pure predicates excluded from closed-world elision, canonical-shape descriptors, imported signatures unknown, freshness in `xa-uq-fresh-prod-type`, transferred-unique `del`, kind-fact perf note | Section 4.6 guard predicates and AIR wiring; Section 4.5; Decision B9 / B10 |
-| 4. `Bijection` rule conformance, step 3 in specializations and default copies, wildcard matching, records ignoring rows, deferred projection matching, operation-keyed cycles, `" ?want"` hygiene, N = 1 parity, lambda and `bind` contexts, ambiguity check scoped to constrained generics | Section 2.1 example; Section 2.6.1; Decision A10 |
-| 5. Seeded parity, macro-generated declarations, both sides of equalities, single-pass interface publication, template transport or rejection, `xal-xif-valid-stub-ar-p` (not `xal-xif-typ-list-p`), feature marker and `xal-sig-scanner-ver`, `xa-trm-*` names, generated-body identity for `xfn:` and `xclo:` folding | Section 2.8 (parity, macro paragraphs and table); Sections 3.4, 3.5, 3.6 |
-| 6. Zero-instance verify targets fail, eager Lean `get-or`, registered negative fixtures, opt law off under `require-lean-cert`, witness selection and two-result render fixture, Stage-0 forwarder subset, `:type` validation, frozen mangling, 150/151-line Phase 0 fixtures, refreshed base note | Section 6.1 verify / lean / opt rows; Section 6.2 return-only paragraph; Section 6.4 items 3 to 5; Section 8.2; status line |
+- **1. Injective encoding, reserved discriminator, mode outside the name, `xa-gtyp-inv-eq-loop` arm, distinct row variables, duplicate-label check at flattening, `xa-gtyp-tvar-walk` / `xa-gtyp-any-claim-push` arms, `'cov` in `xa-gtyp-inv-mode` and `xa-gtyp-inv-mode-at`:** Decision B6; Section 4.3 encoding and arms table
+- **2. Checked boundaries (`setq`, checked literals and updates, nested containers, closure results), negative-claim widening, open `map-keys`, dynamic `put`, `get-or` routing and rows, `xa-scan-pre-ho-loop`:** Section 4.3 subtyping table and typed-bindings paragraph; Section 4.4 rows; Section 4.3 surface walkers
+- **3. Inline lambda guards, pure predicates excluded from closed-world elision, canonical-shape descriptors, imported signatures unknown, freshness in `xa-uq-fresh-prod-type`, transferred-unique `del`, kind-fact perf note:** Section 4.6 guard predicates and AIR wiring; Section 4.5; Decision B9 / B10
+- **4. `Bijection` rule conformance, step 3 in specializations and default copies, wildcard matching, records ignoring rows, deferred projection matching, operation-keyed cycles, `" ?want"` hygiene, N = 1 parity, lambda and `bind` contexts, ambiguity check scoped to constrained generics:** Section 2.1 example; Section 2.6.1; Decision A10
+- **5. Seeded parity, macro-generated declarations, both sides of equalities, single-pass interface publication, template transport or rejection, `xal-xif-valid-stub-ar-p` (not `xal-xif-typ-list-p`), feature marker and `xal-sig-scanner-ver`, `xa-trm-*` names, generated-body identity for `xfn:` and `xclo:` folding:** Section 2.8 (parity, macro paragraphs and table); Sections 3.4, 3.5, 3.6
+- **6. Zero-instance verify targets fail, eager Lean `get-or`, registered negative fixtures, opt law off under `require-lean-cert`, witness selection and two-result render fixture, Stage-0 forwarder subset, `:type` validation, frozen mangling, 150/151-line Phase 0 fixtures, refreshed base note:** Section 6.1 verify / lean / opt rows; Section 6.2 return-only paragraph; Section 6.4 items 3 to 5; Section 8.2; status line
 
 ### 12.2 Round-3 (Final) Findings Resolution Map
 
-| Round-3 finding | Resolution in v4 |
-|---|---|
-| 1. Airtight discriminator: space-led `\|...\|` names | Section 4.3: declared names starting with a space rejected in Pass A, validation, flattening, seeding, linker and tools, on top of the length-prefixed shape |
-| 2. Gradual cast into a named row | Section 4.3 subtyping table (rejected for quantified and rigid rows; anonymous `&open` unaffected); regress in both argument orders |
-| 3. Lean `get-or` error propagation; per-target zero-instance failure | Section 6.1 lean and verify rows; Section 8.2 fixtures |
-| 4. Provisional then final interface publication, `S` record grammar, `result` field, exact feature marker, imported defaults, three-unit test | Section 3.5 |
-| 5. Recursive generated groups | Section 3.6 item 3 |
-| 6. Stage-0 injective tuples, owner collisions and forwarder timing; opt resolved builtins and both certifying paths; render erasure collisions and typed TS reads; `ruv` in `xa-gtyp-deref`; `xa_comp_effclaim.aln` and `xa_comp_caps_check.aln` in the file table | Section 6.4 items 2 and 3; Section 6.1 opt row; Section 6.3 notes; Section 4.3 arms table; Section 7.3 |
+- **1. Airtight discriminator: space-led `|...|` names:** Section 4.3: declared names starting with a space rejected in Pass A, validation, flattening, seeding, linker and tools, on top of the length-prefixed shape
+- **2. Gradual cast into a named row:** Section 4.3 subtyping table (rejected for quantified and rigid rows; anonymous `&open` unaffected); regress in both argument orders
+- **3. Lean `get-or` error propagation; per-target zero-instance failure:** Section 6.1 lean and verify rows; Section 8.2 fixtures
+- **4. Provisional then final interface publication, `S` record grammar, `result` field, exact feature marker, imported defaults, three-unit test:** Section 3.5
+- **5. Recursive generated groups:** Section 3.6 item 3
+- **6. Stage-0 injective tuples, owner collisions and forwarder timing; opt resolved builtins and both certifying paths; render erasure collisions and typed TS reads; `ruv` in `xa-gtyp-deref`; `xa_comp_effclaim.aln` and `xa_comp_caps_check.aln` in the file table:** Section 6.4 items 2 and 3; Section 6.1 opt row; Section 6.3 notes; Section 4.3 arms table; Section 7.3
 
 ### 12.3 Final Polish (v5)
 
-| Item | Resolution |
-|---|---|
-| Declaration-only discovery scan, three-unit success and failure in both orders, defaulted-method slot | Section 3.5 (shape, provisional publication, defaults, three-unit test) |
-| Stage-0 injective encoding of every N >= 2 component and `(trait, tuple, method)` owner check | Section 6.4 item 2 |
-| TypeScript open records, `null` for absent and present-`nil` optional keys, presence-based `get-or`, `tsc --strict` plus execution fixture | Section 6.3 table and TypeScript notes |
+- **Declaration-only discovery scan, three-unit success and failure in both orders, defaulted-method slot:** Section 3.5 (shape, provisional publication, defaults, three-unit test)
+- **Stage-0 injective encoding of every N >= 2 component and `(trait, tuple, method)` owner check:** Section 6.4 item 2
+- **TypeScript open records, `null` for absent and present-`nil` optional keys, presence-based `get-or`, `tsc --strict` plus execution fixture:** Section 6.3 table and TypeScript notes
 

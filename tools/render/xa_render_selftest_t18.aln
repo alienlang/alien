@@ -39,10 +39,10 @@
 (def- xar-t18-st-no-markers-p ((out str)) -> bool
   (and (fx> (len out) 0)
        (xar-st-m-has-none out
-         "__xar_t18_kind" "__xar_t18_as" "__xar_t18_map_has" "__xar_t18_map_get"
-         "__xar_t18_map_size" "__xar_t18_failure" "__xar_t18_nominal" "__xar_t18_field"
-         "__xar_t18_nonnil" "__xar_t18_equal" "__xar_t18_exact" "__xar_t18_rs_some"
-         "__xar_t15_call" "__xar_t15_generic")))
+         "__xar_t18_kind" "__xar_t18_as" "__xar_t18_sym_kind" "__xar_t18_sym_as"
+         "__xar_t18_map_has" "__xar_t18_map_get" "__xar_t18_map_size" "__xar_t18_failure"
+         "__xar_t18_nominal" "__xar_t18_field" "__xar_t18_nonnil" "__xar_t18_equal"
+         "__xar_t18_exact" "__xar_t18_rs_some" "__xar_t15_call" "__xar_t15_generic")))
 
 ;; Check that every substring in `needles` occurs in `hay`.
 (def- xar-t18-st-has-list ((hay str) needles) -> bool
@@ -1022,6 +1022,125 @@
     (xar-st-report "t18-review-regressions" (and p j e)
       (xar-st-m-flags ("py" p) ("js" j) ("erl" e)))))
 
+;; Positive fixture exercising str-disjoint `sym` type patterns across unions, i64 newtypes, and non-binder patterns.
+(def- xar-t18-st-sk-sym-src () -> str
+  (cat
+    "(type JobReq (record (:kind str) (:path str) (:timeout :opt i64)))\n"
+    "(type EventPayload (or i64 sym (? JobReq)))\n"
+    "(newtype Score i64)\n"
+    "(type ScoreOrSym (or Score sym))\n"
+    "(def describe-payload ((v EventPayload)) -> i64\n"
+    "  (match v (nil 0) ((: n i64) n) ((: tag sym) (len (str tag))) ((record (:path p) &open) 99)))\n"
+    "(def score-or-sym ((v ScoreOrSym)) -> i64\n"
+    "  (match v ((: tag sym) (len (str tag))) (_ 0)))\n"
+    "(def match-sym-t ((v (or i64 sym))) -> i64\n"
+    "  (match v ((: 't sym) 1) (_ 0)))\n"
+    "(def match-sym-or ((v (or i64 sym))) -> i64\n"
+    "  (match v ((: (or t 'hello) sym) 1) (_ 0)))\n"))
+
+;; Compile and execute the str-disjoint `sym` Swift fixture when `swiftc` is present, else emit `[SKIP]`.
+(def- xar-t18-st-run-swift-sym (td (code str)) -> bool (!io !fs !exec)
+  (let ((swb (xar-which-cached "swiftc" td)))
+    (if (equal swb "")
+      (progn (xar-skip "swiftc" "t18_swift_sym swift build+run" (cat td "/x")) t)
+      (let* ((p (xar-path-join td "t18_swift_sym.swift"))
+             (bin (xar-path-join td "t18_swift_sym"))
+             (tail (cat "\nprint([describePayload(nil), describePayload(Int64(17)), describePayload(\"hello\"), "
+                        "describePayload(true), describePayload([\":path\": \"/jobs\"]), scoreOrSym(\"xy\"), "
+                        "scoreOrSym(Score(val: 7)), matchSymT(true), matchSymT(\"hello\"), matchSymT(Int64(5)), "
+                        "matchSymOr(true), matchSymOr(\"hello\"), matchSymOr(\"other\"), matchSymOr(Int64(5))]"
+                        ".map { String($0) }.joined(separator: \"|\"))\n"))
+             (_w (write-file p (cat code tail)))
+             (r (sys-exec (list swb p "-o" bin) ""))
+             (run (if (fx= (car r) 0) (sys-exec (list bin) "") r)))
+        (xar-safe-unlink p)
+        (xar-safe-unlink bin)
+        (and (fx= (car run) 0) (equal (xar-trim (cadr run)) "0|17|5|1|99|2|0|1|0|0|1|1|0|0"))))))
+
+;; Compile and execute the str-disjoint `sym` Kotlin fixture when `kotlinc` and `java` are present, else `[SKIP]`.
+(def- xar-t18-st-run-kotlin-sym (td (code str)) -> bool (!io !fs !exec)
+  (let* ((ktb (xar-which-cached "kotlinc" td))
+         (java (xar-which-cached "java" td)))
+    (cond
+      ((equal ktb "") (progn (xar-skip "kotlinc" "t18_kotlin_sym kotlin build+run" (cat td "/x")) t))
+      ((equal java "") (progn (xar-skip "java" "t18_kotlin_sym kotlin build+run" (cat td "/x")) t))
+      (t
+       (let* ((p (xar-path-join td "t18_kotlin_sym.kt"))
+              (jar (xar-path-join td "t18_kotlin_sym.jar"))
+              (tail (cat "\nfun main() { println(listOf(describePayload(null), describePayload(17L), "
+                         "describePayload(\"hello\"), describePayload(true), describePayload(mapOf(\":path\" to \"/jobs\")), "
+                         "scoreOrSym(\"xy\"), scoreOrSym(Score(7L)), matchSymT(true), matchSymT(\"hello\"), matchSymT(5L), "
+                         "matchSymOr(true), matchSymOr(\"hello\"), matchSymOr(\"other\"), matchSymOr(5L))"
+                         ".joinToString(\"|\")) }\n"))
+              (_w (write-file p (cat code tail)))
+              (r (sys-exec (list ktb p "-include-runtime" "-d" jar) ""))
+              (run (if (fx= (car r) 0) (sys-exec (list java "-jar" jar) "") r)))
+         (xar-safe-unlink p)
+         (xar-safe-unlink jar)
+         (and (fx= (car run) 0) (equal (xar-trim (cadr run)) "0|17|5|1|99|2|0|1|0|0|1|1|0|0")))))))
+
+;; Verify non-binder `(: 't sym)` and `(: (or t 'hello) sym)` compare `v` directly without `__xar_t18_sym_as` narrowing.
+(def- xar-t18-st-sk-sym-lit-no-narrow () -> bool !try
+  (let ((src (cat "(def match-sym-t ((v (or i64 sym))) -> i64 (match v ((: 't sym) 1) (_ 0)))\n"
+                  "(def match-sym-or ((v (or i64 sym))) -> i64 (match v ((: (or t 'hello) sym) 1) (_ 0)))\n")))
+    (bind (sw-ok sw-out) (xar-t18-st-try-render src "swift")
+      (bind (kt-ok kt-out) (xar-t18-st-try-render src "kotlin")
+        (and sw-ok kt-ok (xar-t18-st-no-markers-p sw-out) (xar-t18-st-no-markers-p kt-out)
+             (xar-st-sk-balanced-p sw-out) (xar-st-sk-balanced-p kt-out)
+             (not (xar-str-contains-p sw-out "if let b = x as? Bool, b { return \"t\" }"))
+             (not (xar-str-contains-p kt-out "is String -> _x; true -> \"t\""))
+             (xar-str-contains-p sw-out ", true)") (xar-str-contains-p sw-out ", \"hello\")")
+             (xar-str-contains-p kt-out "== (true as Any?)")
+             (xar-str-contains-p kt-out "== (\"hello\" as Any?)"))))))
+
+;; Assert that every fixture in `srcs` fails closed on `sym` in both Swift and Kotlin.
+(def- xar-t18-st-sk-sym-fail-all (srcs) -> bool !try
+  (if (null srcs) t
+    (and (xar-t18-st-diag-all (car srcs) (list "swift") "render: type pattern sym is not supported in swift")
+         (xar-t18-st-diag-all (car srcs) (list "kotlin") "render: type pattern sym is not supported in kotlin")
+         (xar-t18-st-sk-sym-fail-all (cdr srcs)))))
+
+;; Verify fail-closed rejection of `sym` patterns whenever `str`, `bool`, shadowing binders, or type params are possible.
+(def- xar-t18-st-sk-sym-fail-closed () -> bool !try
+  (xar-t18-st-sk-sym-fail-all
+    (list
+      "(def f ((v (or str sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n"
+      "(def f ((v (or bool sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n"
+      "(def f (v) (match v ((: tag sym) (len (str tag))) (_ 0)))\n"
+      "(newtype S str)\n(def f ((v (or S sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n"
+      "(def f ((v any)) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n"
+      "(struct T (x i64))\n(def (f T) ((v (or T sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n"
+      "(struct S (x i64))\n(module M (newtype S str) (def f ((v (or S sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0))))\n"
+      "(def f ((v (or i64 sym)) (s any)) -> i64 (match s (v (match v ((: tag sym) (len (str tag))) (_ 0)))))\n"
+      "(data Box (Box (x any)))\n(def f ((v (or i64 sym)) (b any)) -> i64 (match b ((Box v) (match v ((: tag sym) (len (str tag))) (_ 0))) (_ 0)))\n"
+      "(def f ((v (or i64 sym)) (s any)) -> i64 (if-match v s (match v ((: tag sym) (len (str tag))) (_ 0)) 0))\n"
+      "(def f ((v (or i64 sym)) (s any)) (when-match v s (match v ((: tag sym) (len (str tag))) (_ 0))))\n"
+      "(data Box (Box (x any)))\n(def f ((v (or i64 sym)) (b (or Box sym))) -> i64 (match b ((Box v) (match v ((: tag sym) (len (str tag))) (_ 0))) ((: tag sym) (len (str tag))) (_ 0)))\n"
+      "(struct A (x i64))\n(struct (Wrap t) (val t))\n(trait (Show x) (show ((self x) (v (or x sym))) -> i64))\n(impl ((A Show)) (Show (Wrap A)) (def show ((self (Wrap A)) (v (or A sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0))))\n"
+      "(struct A (x i64))\n(impl (Show A) (Wrap A) (def show ((self (Wrap A)) (v (or A sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0))))\n"
+      "(struct a (x i64))\n(newtype (Wrap a) a)\n(def f ((v (or (Wrap str) sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n")))
+
+;; Self-test 9: Swift/Kotlin str-disjoint `sym` patterns render cleanly and fail closed whenever `str` or `bool` is possible.
+(def- xar-t18-st-sk-sym-disjoint (td) -> bool (!io !fs !exec !try)
+  (let ((src (xar-t18-st-sk-sym-src)))
+    (bind (sw-ok sw-out) (xar-t18-st-try-render src "swift")
+      (bind (kt-ok kt-out) (xar-t18-st-try-render src "kotlin")
+        (let* ((sw-shape (and sw-ok (xar-t18-st-no-markers-p sw-out) (xar-st-sk-balanced-p sw-out)
+                              (xar-str-contains-p sw-out "if v is String { return true }; if let b = v as? Bool { return b }")
+                              (xar-str-contains-p sw-out "if let b = x as? Bool, b { return \"t\" }")))
+               (kt-shape (and kt-ok (xar-t18-st-no-markers-p kt-out) (xar-st-sk-balanced-p kt-out)
+                              (xar-str-contains-p kt-out "_x is String || _x == true")
+                              (xar-str-contains-p kt-out "is String -> _x; true -> \"t\"")))
+               (lit-ok (xar-t18-st-sk-sym-lit-no-narrow))
+               (sw-run (if sw-shape (xar-t18-st-run-swift-sym td sw-out) nil))
+               (kt-run (if kt-shape (xar-t18-st-run-kotlin-sym td kt-out) nil))
+               (fc-ok (xar-t18-st-sk-sym-fail-closed))
+               (ok (and sw-shape kt-shape lit-ok sw-run kt-run fc-ok)))
+          (xar-st-report "t18-sk-sym-disjoint" ok
+            (if ok
+              "Swift/Kotlin str-disjoint sym pattern (EventPayload, i64 newtype, non-binder 't/or) renders cleanly; str/bool/shadowed/tvar/impl fail closed"
+              (xar-st-m-flags ("sw" sw-shape) ("kt" kt-shape) ("lit" lit-ok) ("sw-run" sw-run) ("kt-run" kt-run) ("fc" fc-ok)))))))))
+
 ;;; ==========================================================================
 ;;; Public Entrypoint for `xar-st-run-one`
 ;;; ==========================================================================
@@ -1037,5 +1156,6 @@
          (ok5 (xar-t18-st-static-rust-sk td))
          (ok6 (xar-t18-st-compact-diags))
          (ok7 (xar-t18-st-review-run td is312))
-         (ok8 (xar-t18-st-native-review td)))
-    (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8)))
+         (ok8 (xar-t18-st-native-review td))
+         (ok9 (xar-t18-st-sk-sym-disjoint td)))
+    (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9)))

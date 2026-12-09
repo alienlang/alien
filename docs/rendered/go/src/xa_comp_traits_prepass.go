@@ -800,49 +800,54 @@ func xaScanPreMetas(forms any, mod00 any) any {
 	return xaScanPreMetasLoop(forms, xaNtScanSeed(forms, mod0), nil, 0, strictP)
 }
 
-// Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..10 (`mt-opts`, `acr-preempt`).
+// Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..11 (`mt-opts`, `acr-preempt`, fp-contract key).
 func xaCflagsDropStrict(cf any) any {
 	mt := xaNthSafe(9, cf)
 	acr := xaNthSafe(10, cf)
-	if (!(acr == nil)) {
-		return []any{
-			xaNthSafe(0, cf),
-			xaNthSafe(1, cf),
-			xaNthSafe(2, cf),
-			xaNthSafe(3, cf),
-			xaNthSafe(4, cf),
-			xaNthSafe(5, cf),
-			xaNthSafe(6, cf),
-			xaNthSafe(7, cf),
-			nil,
-			mt,
-			acr,
-		}
-	} else if (!(mt == nil)) {
-		return []any{
-			xaNthSafe(0, cf),
-			xaNthSafe(1, cf),
-			xaNthSafe(2, cf),
-			xaNthSafe(3, cf),
-			xaNthSafe(4, cf),
-			xaNthSafe(5, cf),
-			xaNthSafe(6, cf),
-			xaNthSafe(7, cf),
-			nil,
-			mt,
-		}
-	} else {
-		return []any{
-			xaNthSafe(0, cf),
-			xaNthSafe(1, cf),
-			xaNthSafe(2, cf),
-			xaNthSafe(3, cf),
-			xaNthSafe(4, cf),
-			xaNthSafe(5, cf),
-			xaNthSafe(6, cf),
-			xaNthSafe(7, cf),
-		}
-	}
+	return xaCflagsKeep11(
+		func() any {
+			if (!(acr == nil)) {
+				return []any{
+					xaNthSafe(0, cf),
+					xaNthSafe(1, cf),
+					xaNthSafe(2, cf),
+					xaNthSafe(3, cf),
+					xaNthSafe(4, cf),
+					xaNthSafe(5, cf),
+					xaNthSafe(6, cf),
+					xaNthSafe(7, cf),
+					nil,
+					mt,
+					acr,
+				}
+			} else if (!(mt == nil)) {
+				return []any{
+					xaNthSafe(0, cf),
+					xaNthSafe(1, cf),
+					xaNthSafe(2, cf),
+					xaNthSafe(3, cf),
+					xaNthSafe(4, cf),
+					xaNthSafe(5, cf),
+					xaNthSafe(6, cf),
+					xaNthSafe(7, cf),
+					nil,
+					mt,
+				}
+			} else {
+				return []any{
+					xaNthSafe(0, cf),
+					xaNthSafe(1, cf),
+					xaNthSafe(2, cf),
+					xaNthSafe(3, cf),
+					xaNthSafe(4, cf),
+					xaNthSafe(5, cf),
+					xaNthSafe(6, cf),
+					xaNthSafe(7, cf),
+				}
+			}
+		}(),
+		cf,
+	)
 }
 
 // Full compiler scan entry point running pure/module/seeded-macro expansion before collecting functions and metadata.
@@ -1343,7 +1348,7 @@ func xaScanRecordFfiRawFntype(fname any, rawptypes any, rawrtype any, hasret any
 	return xaCmodSetTyptbl(mod, __th_3)
 }
 
-// Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..9 (`no-tc`, `pend`, `strict-tc`, `mt-opts`).
+// Records a function's declared `values` return arity in `cflags` slot 5 while preserving slots 6..9 (`no-tc`, `pend`, `strict-tc`, `mt-opts`) and slot 11.
 func xaScanRecordDeclaredRetcnt(fname any, hasret any, rawret any, mod any) any {
 	cf := xaCmodCflags(mod)
 	declared := xaNthSafe(5, cf)
@@ -1404,11 +1409,11 @@ func xaScanRecordDeclaredRetcnt(fname any, hasret any, rawret any, mod any) any 
 				}
 			}
 		}()
-		return xaCmodSetCflags(mod, ncf)
+		return xaCmodSetCflags(mod, xaCflagsKeep11(ncf, cf))
 	}
 }
 
-// Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 while preserving slots 8..9 (`strict-tc`, `mt-opts`).
+// Records or clears a deferred multi-value `ensures` contract spec in `cflags` slot 7 while preserving slots 8..9 (`strict-tc`, `mt-opts`) and slot 11.
 func xaScanRecordPendingContract(fname any, spec any, mod any) any {
 	cf := xaCmodCflags(mod)
 	pend := xaNthSafe(7, cf)
@@ -1420,45 +1425,48 @@ func xaScanRecordPendingContract(fname any, spec any, mod any) any {
 		updated := xaSbPut(fname, spec, pend)
 		return xaCmodSetCflags(
 			mod,
-			func() any {
-				if (!(mt == nil)) {
-					return []any{
-						xaNthSafe(0, cf),
-						xaNthSafe(1, cf),
-						xaNthSafe(2, cf),
-						xaNthSafe(3, cf),
-						xaNthSafe(4, cf),
-						xaNthSafe(5, cf),
-						xaNthSafe(6, cf),
-						updated,
-						strict,
-						mt,
+			xaCflagsKeep11(
+				func() any {
+					if (!(mt == nil)) {
+						return []any{
+							xaNthSafe(0, cf),
+							xaNthSafe(1, cf),
+							xaNthSafe(2, cf),
+							xaNthSafe(3, cf),
+							xaNthSafe(4, cf),
+							xaNthSafe(5, cf),
+							xaNthSafe(6, cf),
+							updated,
+							strict,
+							mt,
+						}
+					} else if (!(strict == nil)) {
+						return []any{
+							xaNthSafe(0, cf),
+							xaNthSafe(1, cf),
+							xaNthSafe(2, cf),
+							xaNthSafe(3, cf),
+							xaNthSafe(4, cf),
+							xaNthSafe(5, cf),
+							xaNthSafe(6, cf),
+							updated,
+							strict,
+						}
+					} else {
+						return []any{
+							xaNthSafe(0, cf),
+							xaNthSafe(1, cf),
+							xaNthSafe(2, cf),
+							xaNthSafe(3, cf),
+							xaNthSafe(4, cf),
+							xaNthSafe(5, cf),
+							xaNthSafe(6, cf),
+							updated,
+						}
 					}
-				} else if (!(strict == nil)) {
-					return []any{
-						xaNthSafe(0, cf),
-						xaNthSafe(1, cf),
-						xaNthSafe(2, cf),
-						xaNthSafe(3, cf),
-						xaNthSafe(4, cf),
-						xaNthSafe(5, cf),
-						xaNthSafe(6, cf),
-						updated,
-						strict,
-					}
-				} else {
-					return []any{
-						xaNthSafe(0, cf),
-						xaNthSafe(1, cf),
-						xaNthSafe(2, cf),
-						xaNthSafe(3, cf),
-						xaNthSafe(4, cf),
-						xaNthSafe(5, cf),
-						xaNthSafe(6, cf),
-						updated,
-					}
-				}
-			}(),
+				}(),
+				cf,
+			),
 		)
 	}
 }
@@ -1541,7 +1549,7 @@ func xaWrapPendingContractsLoop(names any, pend any, counts any, declarations an
 	}
 }
 
-// Wraps deferred `ensures` contracts once all module functions and return declarations are scanned, clearing slot 7 and preserving slot 8 (`strict-tc`).
+// Wraps deferred `ensures` contracts once all module functions and return declarations are scanned, clearing slot 7 and preserving slot 8 (`strict-tc`) and slot 11.
 func xaScanFinishPendingContracts(mod any) any {
 	cf := xaCmodCflags(mod)
 	pend := xaNthSafe(7, cf)
@@ -1570,31 +1578,34 @@ func xaScanFinishPendingContracts(mod any) any {
 		mod1 := xaCmodWithV(mod, alPut(v, 0, nfuns))
 		return xaCmodSetCflags(
 			mod1,
-			func() any {
-				if (!(strict == nil)) {
-					return []any{
-						xaNthSafe(0, cf),
-						xaNthSafe(1, cf),
-						xaNthSafe(2, cf),
-						xaNthSafe(3, cf),
-						xaNthSafe(4, cf),
-						declarations,
-						xaNthSafe(6, cf),
-						nil,
-						strict,
+			xaCflagsKeep11(
+				func() any {
+					if (!(strict == nil)) {
+						return []any{
+							xaNthSafe(0, cf),
+							xaNthSafe(1, cf),
+							xaNthSafe(2, cf),
+							xaNthSafe(3, cf),
+							xaNthSafe(4, cf),
+							declarations,
+							xaNthSafe(6, cf),
+							nil,
+							strict,
+						}
+					} else {
+						return []any{
+							xaNthSafe(0, cf),
+							xaNthSafe(1, cf),
+							xaNthSafe(2, cf),
+							xaNthSafe(3, cf),
+							xaNthSafe(4, cf),
+							declarations,
+							xaNthSafe(6, cf),
+						}
 					}
-				} else {
-					return []any{
-						xaNthSafe(0, cf),
-						xaNthSafe(1, cf),
-						xaNthSafe(2, cf),
-						xaNthSafe(3, cf),
-						xaNthSafe(4, cf),
-						declarations,
-						xaNthSafe(6, cf),
-					}
-				}
-			}(),
+				}(),
+				cf,
+			),
 		)
 	}
 }
@@ -2418,7 +2429,8 @@ func xaOpRequiredCap(hname0 any) any {
 				alEqual(nm, "sys-lstat") ||
 				alEqual(nm, "sys-readlink") ||
 				alEqual(nm, "sys-getcwd") ||
-				alEqual(nm, "sys-random-bytes")) {
+				alEqual(nm, "sys-random-bytes") ||
+				alEqual(nm, "secret-slot-random")) {
 				return "fs-ro"
 			} else if (alEqual(nm, "sys-mkdir") || alEqual(nm, "sys-rename") || alEqual(nm, "sys-unlink")) {
 				return "fs-rw"
@@ -3170,6 +3182,13 @@ func xaStaticFixExprP(expr any, pfix any, funs any) any {
 							"bytes-scan-atom",
 							"bytes-find-byte",
 							"bytes-crc32c",
+							"bytes-find-html-special",
+							"crc32c-str",
+							"crc32c-u8-vec",
+							"crc32-ieee-str",
+							"crc32-ieee-u8-vec",
+							"adler32-update",
+							"adler32-combine",
 							"slice-len",
 							"slice-ref",
 							"f64-vec-len",

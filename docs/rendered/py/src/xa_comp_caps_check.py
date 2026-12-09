@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 165 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 167 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 def al_vec_push(v, x):
     if not isinstance(v, list): raise TypeError("vec-push: expected vector")
@@ -750,6 +750,9 @@ def xa_uq_ro_2arg_p(hn):
         "f32-vec-ref",
         "i32-vec-ref",
         "u8-vec-ref",
+        "u8-vec-u16-at",
+        "u8-vec-u32-at",
+        "u8-vec-u56-at",
         "at",
         "get",
         "has",
@@ -826,11 +829,15 @@ def xa_uq_fresh_ro_p(hn, argc):
     )
 
 # Index of the packed vector an in-place SIMD builtin updates while only borrowing its other arguments (the f32
-# gather-dot builtins update their trailing out f64-vec, the f64 beam builtins and beam step their leading f64-vec
-# and the diversity selection its leading i32-vec), else -1.
+# gather-dot builtins update their trailing out f64-vec, the f64 beam builtins and beam step their leading f64-vec,
+# the diversity selection its leading i32-vec and `u8-vec-blit-2d` its destination u8-vec), else -1.
 def xa_uq_ro_upd_idx(hn, argc):
     if (al_equal(argc, 8) and al_equal(hn, "f32-vec-dot-batch")):
         return 7
+    elif (al_equal(argc, 8) and al_equal(hn, "u8-vec-blit-2d")):
+        return 0
+    elif (al_equal(argc, 5) and al_equal(hn, "u8-vec-copy")):
+        return 0
     elif (al_equal(argc, 7) and al_equal(hn, "f32-vec-dot-rows")):
         return 6
     elif (al_equal(argc, 6) and al_truthy(xa_str_in(hn, "u8-vec-hamming-rows", "u8-vec-adc-rows"))):
@@ -842,7 +849,7 @@ def xa_uq_ro_upd_idx(hn, argc):
         (al_equal(argc, 10) and al_equal(hn, "f32-vec-rng-select")) or
         (al_equal(argc, 10) and al_equal(hn, "f32-beam-step")) or
         (al_equal(argc, 10) and al_equal(hn, "f32-beam-search")) or
-        (al_equal(argc, 4) and al_truthy(xa_str_in(hn, "i64-vec-ntt", "i64-vec-pqmul")))):
+        (al_equal(argc, 4) and al_truthy(xa_str_in(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))):
         return 0
     else:
         return -1
@@ -856,12 +863,33 @@ def xa_uq_drop_nth(args, tidx, i, acc):
     else:
         return xa_uq_drop_nth(tail(args), tidx, (i + 1), cons(head(args), acc))
 
-# Evaluates an xa-uq-ro-upd-idx updater: borrow the other arguments read-only, then consume the updated f64-vec
+# Borrow pairs `bs` without those naming variable `nm`, in order.
+def xa_uq_drop_borrow_nm(bs, nm, acc):
+    if (bs is None):
+        return reverse(acc)
+    elif al_equal(tail(head(bs)), nm):
+        return xa_uq_drop_borrow_nm(tail(bs), nm, acc)
+    else:
+        return xa_uq_drop_borrow_nm(tail(bs), nm, cons(head(bs), acc))
+
+# Borrows the sibling arguments `ro` of an xa-uq-ro-upd-idx updater must keep alive. `u8-vec-blit-2d` and
+# `u8-vec-copy` may also read their own bare-symbol destination as the source (an in-place move/scroll): the runtime
+# reads every source byte before the call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
+def xa_uq_ro_upd_borrows(hn, ro, targ, env):
+    bs = xa_uq_collect_ro_borrows(ro, env, None)
+    if (al_truthy(xa_str_in(hn, "u8-vec-blit-2d", "u8-vec-copy")) and
+        symbolp(targ) and
+        (not (targ is None))):
+        return xa_uq_drop_borrow_nm(bs, str(targ), None)
+    else:
+        return bs
+
+# Evaluates an xa-uq-ro-upd-idx updater: borrow the other arguments read-only, then consume the updated packed vector
 # (uniqueness flows to the result, as for `f64-vec-axpy`) and reject a borrowed `!T` consumed by that target.
 def xa_uq_eval_ro_upd(hn, args, tidx, env, dead, uid, kstk, state):
     ro = xa_uq_drop_nth(args, tidx, 0, None)
     targ = nth(tidx, args)
-    bs = xa_uq_collect_ro_borrows(ro, env, None)
+    bs = xa_uq_ro_upd_borrows(hn, ro, targ, env)
     k3 = (kstk if (bs is None) else cons([sym("chk-borrows"), bs], kstk))
     k2 = cons([sym("ro-upd-done"), env, xa_air_l_ro_upd_base(hn), hn], k3)
     return xa_uq_eval_ro_args_loop(ro, env, dead, uid, cons([sym("ro-upd-target"), targ, env], k2), state)
@@ -879,7 +907,16 @@ def xa_uq_upd_result_base(hn, vbase):
         return "f32-vec"
     elif al_equal(hn, "i32-vec-set"):
         return "i32-vec"
-    elif al_truthy(xa_str_in(hn, "u8-vec-set", "u8-vec-copy-str")):
+    elif al_truthy(xa_str_in(
+        hn,
+        "u8-vec-set",
+        "u8-vec-set-u16",
+        "u8-vec-set-u32",
+        "u8-vec-set-u56",
+        "u8-vec-copy-str",
+        "u8-vec-copy-str-2d",
+        "u8-vec-fill"
+    )):
         return "u8-vec"
     elif al_equal(hn, "vec-set"):
         return "vec"
@@ -904,9 +941,14 @@ def xa_uq_upd_target_idx(hn, argc):
                 al_equal(hn, "f32-vec-set") or
                 al_equal(hn, "i32-vec-set") or
                 al_equal(hn, "u8-vec-set") or
+                al_equal(hn, "u8-vec-set-u16") or
+                al_equal(hn, "u8-vec-set-u32") or
+                al_equal(hn, "u8-vec-set-u56") or
                 al_equal(hn, "u8-vec-copy-str") or
                 al_equal(hn, "map-put") or
                 al_equal(hn, "ffi-read-f64-vec-into!"))) or
+        (al_equal(argc, 4) and al_equal(hn, "u8-vec-fill")) or
+        (al_equal(argc, 5) and al_equal(hn, "u8-vec-copy-str-2d")) or
         (al_equal(argc, 2) and (al_equal(hn, "map-del") or al_equal(hn, "del")))):
         return 0
     else:
@@ -1370,7 +1412,7 @@ def xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state):
                     uhit = xa_uq_utbl_get(hn, utbl)
                     pu = (None if ((uhit is None) or (tail(uhit) is None)) else head(tail(uhit)))
                     ru = (None if ((uhit is None) or (tail(uhit) is None)) else tail(tail(uhit)))
-                    bs = xa_bor_collect_lent(args, pu, env, None)
+                    bs = xa_bor_collect_lent(xa_nt_unproj_args(args, xa_nth_safe(4, state), None), pu, env, None)
                     k1 = cons([sym("ret-fn"), ru], kstk)
                     return xa_uq_eval_fn_args(args, 0, pu, hn, env, dead, uid, (k1 if (bs is None) else cons([sym("chk-borrows"), bs], k1)), state)
                 else:
@@ -1387,7 +1429,8 @@ def xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state):
                         (al_equal(argc, 2) and al_truthy(xa_uq_ro_2arg_p(bhn))) or
                         (al_equal(argc, 3) and
                             al_truthy(xa_str_in(bhn, "u8-vec-find", "__xa_raw_f64_struct_p", "__xa_raw_i64_struct_p"))) or
-                        (al_equal(argc, 4) and al_equal(bhn, "crc32c-u8-vec")) or
+                        (al_equal(argc, 4) and
+                            al_truthy(xa_str_in(bhn, "crc32c-u8-vec", "crc32-ieee-u8-vec", "adler32-update"))) or
                         (al_equal(argc, 5) and
                             al_truthy(xa_str_in(bhn, "fd-pwrite-u8", "fd-pwrite-u8-slice", "f32-vec-dot-at")))):
                         return xa_uq_eval_ro_args(args, env, dead, uid, kstk, state)

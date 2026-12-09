@@ -153,8 +153,23 @@ typedef struct {
     uint8_t align_items;   /* AmAlign */
     uint8_t justify;       /* AmJustify */
     uint8_t align_self;    /* 255 = auto, else AmAlign */
-    uint8_t _pad0;
+    uint8_t layout_flags;  /* bits[1:0]=wrap(0..2), [4:2]=align_content(0..5), [5]=rtl(0..1), [7:6]=0 */
 } AmLayoutStyle;
+
+_Static_assert(sizeof(AmLayoutStyle) == 60, "AmLayoutStyle must be 60 bytes");
+
+static inline bool am_layout_flags_valid_i64(int64_t v) {
+    if (v < 0 || v > 63) return false;
+    uint32_t f = (uint32_t)v;
+    return (f & 0x03U) <= 2U && ((f >> 2U) & 0x07U) <= 5U;
+}
+
+static inline uint8_t am_layout_flags_wrap(uint8_t f) { return (uint8_t)(f & 0x03U); }
+static inline uint8_t am_layout_flags_align_content(uint8_t f) { return (uint8_t)((f >> 2U) & 0x07U); }
+static inline uint8_t am_layout_flags_rtl(uint8_t f) { return (uint8_t)((f >> 5U) & 0x01U); }
+static inline uint8_t am_layout_flags_pack(uint8_t wrap, uint8_t ac, uint8_t rtl) {
+    return (uint8_t)((wrap & 0x03U) | ((ac & 0x07U) << 2U) | ((rtl & 0x01U) << 5U));
+}
 
 typedef struct {
     uint16_t prop_id;

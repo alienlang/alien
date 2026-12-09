@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 121 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 123 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1289,6 +1289,10 @@ export function xaBeA64InstWord(ins: unknown, pcVaddr: unknown, lbls: unknown): 
     {
       return xaBeA64Dproc2Word(2596276224n, a1, a2, a3);
     }
+    case sym("udiv32"):
+    {
+      return xaBeA64Dproc2Word(448792576n, a1, a2, a3);
+    }
     case sym("lslv"):
     {
       return xaBeA64Dproc2Word(2596282368n, a1, a2, a3);
@@ -1387,6 +1391,73 @@ export function xaBeA64InstWord(ins: unknown, pcVaddr: unknown, lbls: unknown): 
     default:
     {
       return xaBeA64InstWordG2(pcVaddr, lbls, op, a1, a2, a3, a4);
+    }
+  }
+}
+
+/** Encodes AArch64 system, exception, cache-maintenance, and sysreg instructions into 32-bit machine words. */
+// local
+function xaBeA64SysWord(op: unknown, a1: unknown, a2: unknown): unknown {
+  switch (op) {
+    case sym("svc"):
+    {
+      return xaBeA64U32((3556769793n | al_wrap((xaBeA64ChkU(a1, 65535n, "svc") << 5n))));
+    }
+    case sym("hvc"):
+    {
+      return xaBeA64U32((3556769794n | al_wrap((xaBeA64ChkU(a1, 65535n, "hvc") << 5n))));
+    }
+    case sym("smc"):
+    {
+      return xaBeA64U32((3556769795n | al_wrap((xaBeA64ChkU(a1, 65535n, "smc") << 5n))));
+    }
+    case sym("brk"):
+    {
+      return xaBeA64U32((3558866944n | al_wrap((xaBeA64ChkU(a1, 65535n, "brk") << 5n))));
+    }
+    case sym("dc-cvau"):
+    {
+      return xaBeA64U32((3574299424n | xaBeA64ChkReg31(a1, "dc-cvau")));
+    }
+    case sym("dc-cvac"):
+    {
+      return xaBeA64U32((3574299168n | xaBeA64ChkReg31(a1, "dc-cvac")));
+    }
+    case sym("dc-civac"):
+    {
+      return xaBeA64U32((3574300192n | xaBeA64ChkReg31(a1, "dc-civac")));
+    }
+    case sym("dc-ivac"):
+    {
+      return xaBeA64U32((3574101536n | xaBeA64ChkReg31(a1, "dc-ivac")));
+    }
+    case sym("ic-ivau"):
+    {
+      return xaBeA64U32((3574297888n | xaBeA64ChkReg31(a1, "ic-ivau")));
+    }
+    case sym("mrs-ctr-el0"):
+    {
+      return xaBeA64U32((3577413664n | xaBeA64ChkReg31(a1, "mrs-ctr-el0")));
+    }
+    case sym("msr-tpidr"):
+    {
+      return xaBeA64U32((3575369792n | xaBeA64ChkReg31(a1, "msr")));
+    }
+    case sym("mrs-tpidr"):
+    {
+      return xaBeA64U32((3577466944n | xaBeA64ChkReg31(a1, "mrs")));
+    }
+    case sym("mrs-cntvct"):
+    {
+      return xaBeA64U32((3577471040n | xaBeA64ChkReg31(a1, "cntvct")));
+    }
+    case sym("mrs-sysreg"):
+    {
+      return xaBeA64U32((3576692736n | (al_wrap((xaBeA64ChkU(a2, 32767n, "mrs-sysreg") << 5n)) | xaBeA64ChkReg31(a1, "mrs-sysreg"))));
+    }
+    default:
+    {
+      return xaBeA64U32((3574595584n | (al_wrap((xaBeA64ChkU(a2, 32767n, "msr-sysreg") << 5n)) | xaBeA64ChkReg31(a1, "msr-sysreg"))));
     }
   }
 }
@@ -1690,6 +1761,10 @@ function xaBeA64InstWordG2(pcVaddr: unknown, lbls: unknown, op: unknown, a1: unk
     {
       return 3573758879n;
     }
+    case sym("dsb-ishst"):
+    {
+      return 3573758623n;
+    }
     case sym("dsb-sy"):
     {
       return 3573759903n;
@@ -1697,6 +1772,10 @@ function xaBeA64InstWordG2(pcVaddr: unknown, lbls: unknown, op: unknown, a1: unk
     case sym("isb"):
     {
       return 3573759967n;
+    }
+    case sym("wfi"):
+    {
+      return 3573751935n;
     }
     case sym("yield"):
     {
@@ -1747,40 +1826,26 @@ function xaBeA64InstWordG2(pcVaddr: unknown, lbls: unknown, op: unknown, a1: unk
       return 3596551104n;
     }
     case sym("svc"):
-    {
-      return xaBeA64U32((3556769793n | al_wrap((xaBeA64ChkU(a1, 65535n, "svc") << 5n))));
-    }
+    case sym("hvc"):
+    case sym("smc"):
     case sym("brk"):
+    case sym("dc-cvau"):
+    case sym("dc-cvac"):
+    case sym("dc-civac"):
+    case sym("dc-ivac"):
+    case sym("ic-ivau"):
+    case sym("mrs-ctr-el0"):
+    case sym("msr-tpidr"):
+    case sym("mrs-tpidr"):
+    case sym("mrs-cntvct"):
+    case sym("mrs-sysreg"):
+    case sym("msr-sysreg"):
     {
-      return xaBeA64U32((3558866944n | al_wrap((xaBeA64ChkU(a1, 65535n, "brk") << 5n))));
+      return xaBeA64SysWord(op, a1, a2);
     }
     case sym("nop"):
     {
       return 3573751839n;
-    }
-    case sym("dc-cvau"):
-    {
-      return xaBeA64U32((3574299424n | xaBeA64ChkReg31(a1, "dc-cvau")));
-    }
-    case sym("ic-ivau"):
-    {
-      return xaBeA64U32((3574297888n | xaBeA64ChkReg31(a1, "ic-ivau")));
-    }
-    case sym("mrs-ctr-el0"):
-    {
-      return xaBeA64U32((3577413664n | xaBeA64ChkReg31(a1, "mrs-ctr-el0")));
-    }
-    case sym("msr-tpidr"):
-    {
-      return xaBeA64U32((3575369792n | xaBeA64ChkReg31(a1, "msr")));
-    }
-    case sym("mrs-tpidr"):
-    {
-      return xaBeA64U32((3577466944n | xaBeA64ChkReg31(a1, "mrs")));
-    }
-    case sym("mrs-cntvct"):
-    {
-      return xaBeA64U32((3577471040n | xaBeA64ChkReg31(a1, "cntvct")));
     }
     case sym("fadd-d"):
     {
@@ -1947,6 +2012,10 @@ function xaBeA64InstWordG3(op: unknown, a1: unknown, a2: unknown, a3: unknown, a
     case sym("v-fmla"):
     {
       return xaBeA64Dproc2Word((237030400n | xaBeA64VFpArrBits(a1)), a2, a3, a4);
+    }
+    case sym("v-fmls"):
+    {
+      return xaBeA64Dproc2Word((245419008n | xaBeA64VFpArrBits(a1)), a2, a3, a4);
     }
     case sym("v-fcmeq"):
     {
@@ -2246,6 +2315,30 @@ function xaBeA64InstWordG3(op: unknown, a1: unknown, a2: unknown, a3: unknown, a
     {
       return xaBeA64Dproc2Word(1847592960n, a1, a2, 0n);
     }
+    case sym("v-sha1c"):
+    {
+      return xaBeA64Dproc2Word(1577058304n, a1, a2, a3);
+    }
+    case sym("v-sha1p"):
+    {
+      return xaBeA64Dproc2Word(1577062400n, a1, a2, a3);
+    }
+    case sym("v-sha1m"):
+    {
+      return xaBeA64Dproc2Word(1577066496n, a1, a2, a3);
+    }
+    case sym("v-sha1su0"):
+    {
+      return xaBeA64Dproc2Word(1577070592n, a1, a2, a3);
+    }
+    case sym("v-sha1h"):
+    {
+      return xaBeA64Dproc2Word(1579681792n, a1, a2, 0n);
+    }
+    case sym("v-sha1su1"):
+    {
+      return xaBeA64Dproc2Word(1579685888n, a1, a2, 0n);
+    }
     case sym("v-sha256h"):
     {
       return xaBeA64Dproc2Word(1577074688n, a1, a2, a3);
@@ -2314,6 +2407,22 @@ function xaBeA64InstWordG3(op: unknown, a1: unknown, a2: unknown, a3: unknown, a
     {
       return xaBeA64Dproc2Word(1310722048n, a1, a2, 0n);
     }
+    case sym("v-eor3"):
+    {
+      return xaBeA64Dproc3Word(3456106496n, a1, a2, a3, a4);
+    }
+    case sym("v-bcax"):
+    {
+      return xaBeA64Dproc3Word(3458203648n, a1, a2, a3, a4);
+    }
+    case sym("v-rax1"):
+    {
+      return xaBeA64Dproc2Word(3462433792n, a1, a2, a3);
+    }
+    case sym("v-xar"):
+    {
+      return xaBeA64Dproc2ShWord(3464495104n, a1, a2, a3, a4);
+    }
     case sym("v-rev32-h"):
     {
       return xaBeA64Dproc2Word(1851787264n, a1, a2, 0n);
@@ -2345,6 +2454,97 @@ function xaBeA64InstWordG3(op: unknown, a1: unknown, a2: unknown, a3: unknown, a
     case sym("adc"):
     {
       return xaBeA64Dproc2Word(2583691264n, a1, a2, a3);
+    }
+    default:
+    {
+      return xaBeA64InstWordPq(op, a1, a2, a3, a4);
+    }
+  }
+}
+
+/** Extended integer NEON and binary16 conversion encodings. */
+// local
+function xaBeA64InstWordPq(op: unknown, a1: unknown, a2: unknown, a3: unknown, a4: unknown): unknown {
+  switch (op) {
+    case sym("v-uzp1-s4"):
+    {
+      return xaBeA64Dproc2Word(1317017600n, a1, a2, a3);
+    }
+    case sym("v-rev64-s4"):
+    {
+      return xaBeA64Dproc2Word(1319110656n, a1, a2, 0n);
+    }
+    case sym("v-addp-s4"):
+    {
+      return xaBeA64Dproc2Word(1319156736n, a1, a2, a3);
+    }
+    case sym("v-umull-s2"):
+    {
+      return xaBeA64Dproc2Word(782286848n, a1, a2, a3);
+    }
+    case sym("v-smull-s2"):
+    {
+      return xaBeA64Dproc2Word(245415936n, a1, a2, a3);
+    }
+    case sym("v-smull-s4"):
+    {
+      return xaBeA64Dproc2Word(241221632n, a1, a2, a3);
+    }
+    case sym("v-smull2-s4"):
+    {
+      return xaBeA64Dproc2Word(1314963456n, a1, a2, a3);
+    }
+    case sym("v-smull-h8"):
+    {
+      return xaBeA64Dproc2Word(237027328n, a1, a2, a3);
+    }
+    case sym("v-smull2-h8"):
+    {
+      return xaBeA64Dproc2Word(1310769152n, a1, a2, a3);
+    }
+    case sym("v-saddlp-s4"):
+    {
+      return xaBeA64Dproc2Word(1314924544n, a1, a2, 0n);
+    }
+    case sym("fcvt-sh"):
+    {
+      return xaBeA64Dproc2Word(518144000n, a1, a2, 0n);
+    }
+    case sym("fcvt-hs"):
+    {
+      return xaBeA64Dproc2Word(505659392n, a1, a2, 0n);
+    }
+    case sym("v-fcvtl-h"):
+    {
+      return xaBeA64Dproc2Word(237074432n, a1, a2, 0n);
+    }
+    case sym("v-fcvtl2-h"):
+    {
+      return xaBeA64Dproc2Word(1310816256n, a1, a2, 0n);
+    }
+    case sym("v-fcvtn-h"):
+    {
+      return xaBeA64Dproc2Word(237070336n, a1, a2, 0n);
+    }
+    case sym("v-fcvtn2-h"):
+    {
+      return xaBeA64Dproc2Word(1310812160n, a1, a2, 0n);
+    }
+    case sym("v-shll-s2"):
+    {
+      return xaBeA64Dproc2Word(782317568n, a1, a2, 0n);
+    }
+    case sym("v-sshr"):
+    {
+      return xaBeA64VShrWord(251659264n, a1, a2, a3, a4);
+    }
+    case sym("v-shl-d2"):
+    {
+      return xaBeA64Dproc2Word((1329615872n | al_wrap((xaBeA64ChkU(a3, 63n, "shl imm") << 16n))), a1, a2, 0n);
+    }
+    case sym("v-shl-s2"):
+    {
+      return xaBeA64Dproc2Word((253776896n | al_wrap((xaBeA64ChkU(a3, 31n, "shl imm") << 16n))), a1, a2, 0n);
     }
     default:
     {

@@ -1,0 +1,186 @@
+;; regress: modes=o1,noa64
+;; Wave-T24 Track 1 live --acr gate (the regress harness cannot pass --acr, so this case drives ./build/alien):
+;; t24_acr_par_borrows_ok.aln built with --acr prints its stock .expected line at -O1 and -O2 on the default heap and
+;; GC64K and on AArch64 under qemu; post-join updates stay in place (ALLOC_BYTES); B1/B2 escapes, closure captures and
+;; setq stay rejected under --acr; and an unmappable capture copy or registration table degrades to a lazy branch
+;; instead of a fatal error.
+
+;; Absolute path of qemu-aarch64 (or qemu-aarch64-static) from PATH, or "" when absent; sys-exec only resolves bare
+;; names in the system directories, so the AArch64 tier runs it by this path.
+(def- t24-qemu () -> str !exec
+  (let* ((r (sys-exec (list "/bin/sh" "-c" "command -v qemu-aarch64 || command -v qemu-aarch64-static") ""))
+         (o (cadr r)))
+    (if (and (fx= (car r) 0) (fx> (len o) 1)) (sub o 0 (fx- (len o) 1)) "")))
+
+;; Drops one trailing newline.
+(def- t24-trim ((s str)) -> str
+  (if (and (fx> (len s) 0) (fx= (at s (fx- (len s) 1)) 10)) (sub s 0 (fx- (len s) 1)) s))
+
+;; True when `hay` contains `needle`.
+(def- t24-has ((hay str) (needle str)) -> bool (fx>= (string-find hay needle 0) 0))
+
+;; Builds `src-path` with `./build/alien --acr <extra> --bin bp`; returns nil on success or the compiler output.
+(def- t24-build ((src-path str) (bp str) (extra (list str))) -> (? str) !exec
+  (let ((r (sys-exec (append (list "./build/alien" "--compiler" "./build/alien-compiler" "--no-macro-cache" "--acr")
+                       (append extra (list "--file" src-path "--bin" bp))) "")))
+    (if (fx= (car r) 0) nil (cat (cadr r) (nth 2 r)))))
+
+;; Trimmed stdout of `<runner> bp <args> --call fn` under a 300 s timeout, or a RUN-ERR line.
+(def- t24-call ((runner (list str)) (bp str) (args (list str)) (fn str)) -> str !exec
+  (let ((r (sys-exec (append (list "/usr/bin/timeout" "-k" "5" "300") (append runner (cons bp (append args (list "--call" fn))))) "")))
+    (if (fx= (car r) 0) (t24-trim (cadr r)) (cat "RUN-ERR:" (str (car r)) ":" (nth 2 r)))))
+
+;; One tier: build with `extra`, then check `main` against `want` on the default heap and with --gc-size 65536.
+(def- t24-tier ((src str) (bp str) (extra (list str)) (runner (list str)) (want str)) -> (list bool) (!io !fs !exec !try)
+  (let ((e (t24-build src bp extra)))
+    (if (not (null e))
+      (progn (print-err (cat "t24 build failed " (str extra) ": " e)) (list nil nil))
+      (let ((r1 (t24-call runner bp nil "main"))
+            (r2 (t24-call runner bp (list "--gc-size" "65536") "main")))
+        (if (and (equal r1 want) (equal r2 want)) t (print-err (cat "t24 tier " (str extra) " got " r1 " | " r2)))
+        (list (equal r1 want) (equal r2 want))))))
+
+;; ALLOC_BYTES of `bp --call t24-fbip-main` (3000 borrow-then-update rounds on a 2048-lane owner), or -1.
+(def- t24-fbip-bytes ((bp str)) -> i64 !exec
+  (let* ((r (sys-exec (list "/bin/sh" "-c" "ALIEN_GC_STATS=1 exec \"$1\" --call t24-fbip-main" "_" bp) ""))
+         (err (nth 2 r))
+         (i (string-find err "ALLOC_BYTES=" 0)))
+    (if (or (not (fx= (car r) 0)) (not (equal (t24-trim (cadr r)) "7901")) (fx< i 0))
+      -1
+      (let ((j (string-find err " " (fx+ i 12))))
+        (car (parse-lisp (sub err (fx+ i 12) (if (fx< j 0) (len err) j))))))))
+
+;; True when `src` fails to build under --acr with `extra` and its output contains `want`.
+(def- t24-rej ((dir str) (tag str) (src str) (extra (list str)) (want str)) -> bool (!io !fs !exec !try)
+  (let* ((fp (cat dir (cat "/" (cat tag ".aln"))))
+         (_w (write-file fp src))
+         (e (t24-build fp (cat dir (cat "/" (cat tag ".bin"))) extra)))
+    (and (not (null e)) (t24-has e want))))
+
+;; B1/B2 escapes, closure captures and setq inside par-let branches, each at -O1, -O2 and for AArch64.
+(def- t24-rejects ((dir str)) -> (list bool) (!io !fs !exec !try)
+  (let* ((b1 "(def main () (let (((v !i64-vec) (i64-vec-make 4 1))) (par-let ((a v) (b (i64-vec-len v))) (list (i64-vec-len a) b))))\n")
+         (b1a "(def- f ((v &i64-vec)) -> i64 (par-let ((a (i64-vec-len v)) (b v)) (fx+ a (i64-vec-len b))))\n(def main () (f (i64-vec-make 4 1)))\n")
+         (b2 "(def main () (let (((v !i64-vec) (i64-vec-make 4 1))) (par-let ((a (i64-vec-sum v)) (b (i64-vec-len (i64-vec-set v 0 9)))) (fx+ a b))))\n")
+         (b2s "(def main () (let (((v (!vec i64)) (vec 1 2 3))) (par-let ((a (len (vec v))) (b (len v))) (fx+ a b))))\n")
+         (cap "(def main () (let (((v !i64-vec) (i64-vec-make 4 1))) (par-let ((a (force (future (i64-vec-len v)))) (b (i64-vec-sum v))) (fx+ a b))))\n")
+         (stq "(defvar *g* 0)\n(def main () (let (((v !i64-vec) (i64-vec-make 4 1))) (par-let ((a (progn (setq *g* 2) (i64-vec-len v))) (b (i64-vec-sum v))) (fx+ a b))))\n")
+         (m1 "Borrow error: par-let branch 1 cannot return the borrowed variable v")
+         (m1a "Borrow error: par-let branch 2 cannot return the borrowed variable v")
+         (m2 "Borrow error: par-let branch 2 cannot consume or update the outer unique variable v")
+         (m2s "Borrow error: par-let branch 1 cannot consume or update the outer unique variable v")
+         (mc "Uniqueness error: cannot capture unique variable in closure: v")
+         (a64 (list "--target" "aarch64-linux")))
+    (list (t24-rej dir "b1" b1 nil m1) (t24-rej dir "b1_o2" b1 (list "-O2") m1) (t24-rej dir "b1_a64" b1 a64 m1)
+      (t24-rej dir "b1a" b1a nil m1a) (t24-rej dir "b1a_o2" b1a (list "-O2") m1a)
+      (t24-rej dir "b2" b2 nil m2) (t24-rej dir "b2_o2" b2 (list "-O2") m2) (t24-rej dir "b2_a64" b2 a64 m2)
+      (t24-rej dir "b2s" b2s nil m2s) (t24-rej dir "cap" cap nil mc) (t24-rej dir "cap_o2" cap (list "-O2") mc)
+      (t24-rej dir "stq" stq nil "setq is not supported"))))
+
+;; Program for the soft-OOM sweep: a 200 MiB live heap makes the large-capture copy space (twice the used heap)
+;; unmappable under the address-space limits below, so both spawned branches must fall back to lazy evaluation.
+(def- t24-oom-src () -> str
+  (cat "(def- iota ((v !i64-vec) (i i64)) -> !i64-vec (if (fx>= i (i64-vec-len v)) v (iota (i64-vec-set v i i) (fx+ i 1))))\n"
+       "(def- live ((n i64) (acc (list i64-vec))) -> (list i64-vec) (if (fx<= n 0) acc (live (fx- n 1) (cons (i64-vec-make 131072 n) acc))))\n"
+       "(def- tot ((xs (list i64-vec)) (acc i64)) -> i64 (if (null xs) acc (tot (cdr xs) (fx+ acc (i64-vec-ref (car xs) 0)))))\n"
+       "(def main () -> i64 (let* ((big (live 200 nil)) ((v !i64-vec) (iota (i64-vec-make 4096 0) 0))\n"
+       "  (s (par-let ((a (i64-vec-sum v)) (b (i64-vec-sum v)) (c (i64-vec-ref v 7))) (fx+ a (fx+ b c))))) (fx+ s (tot big 0))))\n"))
+
+;; Runs the soft-OOM program with 2 ACR workers under one `ulimit -v` value (KiB): `ok` for the right value, `oom` for a
+;; clean out-of-memory error, `bad` for anything else (a wrong value, the illegal-capture message, a crash).
+(def- t24-oom-one ((bp str) (kib i64)) -> sym !exec
+  (let* ((cmd (cat "ulimit -v " (cat (str kib) " && ALIEN_ACR_WORKERS=2 exec \"$1\" --call main")))
+         (r (sys-exec (list "/bin/sh" "-c" cmd "_" bp) ""))
+         (comb (cat (cadr r) (nth 2 r))))
+    (cond
+      ((t24-has comb "mutable cell") 'bad)
+      ((fx= (car r) 0) (if (equal (t24-trim (cadr r)) "16793227") 'ok 'bad))
+      ((t24-has comb "Out of memory") 'oom)
+      (t 'bad))))
+
+;; True when the symbol `x` occurs in `xs`.
+(def- t24-in ((x sym) (xs (list sym))) -> bool
+  (cond ((null xs) nil) ((eq (car xs) x) t) (t (t24-in x (cdr xs)))))
+
+;; Outcomes of the soft-OOM program at limits lo, lo + step, ... below hi.
+(def- t24-oom-scan ((bp str) (lo i64) (hi i64) (step i64) (acc (list sym))) -> (list sym) !exec
+  (if (fx>= lo hi) acc (t24-oom-scan bp (fx+ lo step) hi step (cons (t24-oom-one bp lo) acc))))
+
+;; Sweeps limits from 300 MB to 600 MB: no run may be `bad`, the lowest limits must fail cleanly while the heap is
+;; built, and some run must succeed. Under 600 MB the 200 MiB live heap leaves no room for the large-capture copy
+;; space (twice the used heap, over 400 MB), so a success there proves both spawned branches took the lazy fallback.
+(def- t24-oom-sweep ((dir str)) -> bool (!io !fs !exec !try)
+  (let* ((fp (cat dir "/oom.aln"))
+         (bp (cat dir "/oom.bin"))
+         (_w (write-file fp (t24-oom-src)))
+         (e (t24-build fp bp nil))
+         (rs (if (null e) (t24-oom-scan bp 300000 600000 20000 nil) (list 'bad))))
+    (if (and (null e) (not (t24-in 'bad rs)) (t24-in 'oom rs) (t24-in 'ok rs)) t
+      (progn (print-err (cat "t24 soft-OOM sweep: " (str rs))) nil))))
+
+;; Program for the registration soft-OOM case: after warming the capture pools it maps read-only views of padding
+;; files in `dir` until the address space is exhausted, then lends a vector holding a pending future to a par-let, so
+;; registering that future in a branch's table cannot map memory and the branch must run lazily.
+(def- t24-regtab-src ((dir str)) -> str
+  (cat "(def- eat-fd ((fd i64) (sz i64) (n i64) (acc (list i64))) -> (list i64) (!fs !try)\n"
+       "  (if (fx<= n 0) acc (let ((r (xa-try (lambda () (fd-mmap-ro fd sz 0)))))\n"
+       "    (if (and (eq (vec-ref r 0) 'ok) (fx>= (vec-ref r 1) 0)) (eat-fd fd sz (fx- n 1) (cons (vec-ref r 1) acc)) acc))))\n"
+       "(def- burn ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (burn (fx- n 1) (fx+ acc n))))\n"
+       "(def- pad ((nm str)) -> i64 !fs (fd-open (cat \"" dir "/\" nm) 0 0))\n"
+       "(def main () -> (list any) (!fs !try)\n"
+       "  (let* ((s (vec 1 2 3))\n"
+       "         (w0 (par-let ((a0 (at s 0)) (a1 (at s 1)) (a2 (at s 2)) (a3 (len s)) (a4 (at s 0)) (a5 (at s 1))\n"
+       "                       (a6 (at s 2)) (a7 (len s)) (a8 (at s 0)) (a9 (at s 1)) (a10 (at s 2)) (a11 (len s)))\n"
+       "               (fx+ a0 (fx+ a1 (fx+ a2 (fx+ a3 (fx+ a4 (fx+ a5 (fx+ a6 (fx+ a7 (fx+ a8 (fx+ a9 (fx+ a10 a11)))))))))))))\n"
+       "         (pf (future (burn 10000 0)))\n"
+       "         ((v (!vec any)) (vec pf))\n"
+       "         (m0 (eat-fd (pad \"p16m\") 16777216 15 nil)) (m1 (eat-fd (pad \"p1m\") 1048576 16 nil))\n"
+       "         (m2 (eat-fd (pad \"p64k\") 65536 16 nil)) (m3 (eat-fd (pad \"p4k\") 4096 16 nil))\n"
+       "         (r (par-let ((a (force (vec-ref v 0))) (b (force (vec-ref v 0)))) (fx+ a b))))\n"
+       "    (list w0 r)))\n"))
+
+;; One registration soft-OOM run under `ulimit -v kib`: `ok`, `oom` (clean out-of-memory error) or `bad`.
+(def- t24-regtab-one ((bp str) (kib str)) -> sym !exec
+  (let* ((cmd (cat "ulimit -v " (cat kib " && ALIEN_ACR_WORKERS=1 ALIEN_OLD_VA_CAP=0 exec \"$1\" --gc-size 65536 --call main")))
+         (r (sys-exec (list "/usr/bin/timeout" "120" "/bin/sh" "-c" cmd "_" bp) ""))
+         (comb (cat (cadr r) (nth 2 r))))
+    (cond
+      ((t24-has comb "mutable cell") 'bad)
+      ((fx= (car r) 0) (if (equal (t24-trim (cadr r)) "(27 100010000)") 'ok 'bad))
+      ((t24-has comb "Out of memory") 'oom)
+      (t 'bad))))
+
+;; Registration soft-OOM: under three address-space limits with one worker and no old-gen VA cap, each run prints
+;; (27 100010000) or fails with a clean out-of-memory error, never the illegal-capture message; at least one succeeds.
+(def- t24-regtab ((dir str)) -> bool (!io !fs !exec !try)
+  (let* ((fp (cat dir "/regtab.aln"))
+         (bp (cat dir "/regtab.bin"))
+         (_p (sys-exec (list "/bin/sh" "-c"
+                         "cd \"$1\" && head -c 16777216 /dev/zero > p16m && head -c 1048576 /dev/zero > p1m && head -c 65536 /dev/zero > p64k && head -c 4096 /dev/zero > p4k"
+                         "_" dir) ""))
+         (_w (write-file fp (t24-regtab-src dir)))
+         (e (t24-build fp bp (list "-O2")))
+         (rs (if (null e)
+               (list (t24-regtab-one bp "180000") (t24-regtab-one bp "200000") (t24-regtab-one bp "220000"))
+               (list 'bad))))
+    (if (and (not (t24-in 'bad rs)) (t24-in 'ok rs)) t
+      (progn (print-err (cat "t24 registration soft-OOM: " (str rs) " " (if (null e) "" e))) nil))))
+
+;; Runs every --acr tier of the stress program, the in-place check, the rejects and the soft-OOM sweep.
+(def main () -> (list any) (!io !fs !exec !try)
+  (let* ((dir (cat "/tmp/alien_t24_acr_live_" (str (sys-time-ns))))
+         (_mk (sys-mkdir dir))
+         (src "tests/regress/t24_acr_par_borrows_ok.aln")
+         (want (t24-trim (read-file "tests/regress/t24_acr_par_borrows_ok.expected")))
+         (bp (cat dir "/stress.bin"))
+         (q (t24-qemu))
+         (_sk (if (fx> (len q) 0) t (print-err "[SKIP] t24_acr_par_borrows_acr_live AArch64 tier: qemu-aarch64 not found")))
+         (x64 (append (t24-tier src bp nil nil want) (t24-tier src bp (list "-O2") nil want)))
+         (fb (progn (t24-build src bp nil) (t24-fbip-bytes bp)))
+         (a64 (if (fx> (len q) 0)
+                (append (t24-tier src bp (list "--target" "aarch64-linux") (list q) want)
+                  (t24-tier src bp (list "--target" "aarch64-linux" "-O2") (list q) want))
+                (list t t t t)))
+         (res (list x64 (and (fx>= fb 0) (fx< fb 8388608)) a64 (t24-rejects dir) (t24-oom-sweep dir) (t24-regtab dir)))
+         (_rm (sys-exec (list "rm" "-rf" dir) "")))
+    res))

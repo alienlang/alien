@@ -12,12 +12,13 @@
 ;;;   - bench/web/mvc/results.json
 ;;;   - bench/dw/results.json
 ;;;   - bench/ml/results_a100_infer.json
+;;;   - bench/ml/results_a100_multigpu.json
 ;;;   - bench/alien_os/{results,kvm_md_results,density_results}.json
 ;;;   - bench/crypto/results.json
 ;;;
-;;; Generates 130 self-contained publication-grade SVG charts (12 combined under
-;;; docs/assets/bench-*.svg + 118 responsive Light/Dark per-panel SVGs under
-;;; docs/assets/bench/) and updates 4 Markdown files (134 managed outputs total):
+;;; Generates 132 self-contained publication-grade SVG charts (12 combined under
+;;; docs/assets/bench-*.svg + 120 responsive Light/Dark per-panel SVGs under
+;;; docs/assets/bench/) and updates 4 Markdown files (136 managed outputs total):
 ;;;
 ;;; Updates delimited BENCH:* marker blocks in README.md, docs/benchmarks.md,
 ;;; docs/concurrency-guide.md, and docs/ML-GUIDE.md. Validates every generated SVG as
@@ -43,14 +44,21 @@
 ;; ===========================================================================
 
 ;; Replaces the unique <!-- BENCH:NAME:START --> ... <!-- BENCH:NAME:END --> block in text, failing closed on
-;; missing, duplicate, misordered, or nested markers and on a generated body that itself contains a BENCH marker.
-(def- replace-marker-block (text name body path-str)
+;; missing (unless optional-p is t and both START and END are absent), duplicate, misordered, or nested markers.
+(def- replace-marker-block (text name body path-str optional-p)
   (let* ((start-tag (cat "<!-- BENCH:" name ":START -->"))
          (end-tag (cat "<!-- BENCH:" name ":END -->"))
-         (st-pos (string-find text start-tag 0)))
+         (st-pos (string-find text start-tag 0))
+         (any-end (string-find text end-tag 0)))
     (cond
+      ((not (stringp body))
+       (cons 'err (cat path-str ": missing generated body for " name " block")))
       ((fx>= (string-find body "<!-- BENCH:" 0) 0)
        (cons 'err (cat path-str ": generated " name " block contains a BENCH marker comment")))
+      ((and optional-p (fx< st-pos 0) (fx< any-end 0))
+       (cons 'ok text))
+      ((and (fx< st-pos 0) (fx>= any-end 0))
+       (cons 'err (cat path-str ": stray " end-tag " without " start-tag)))
       ((fx< st-pos 0)
        (cons 'err (cat path-str ": missing marker block " start-tag " ... " end-tag)))
       (t
@@ -61,7 +69,7 @@
             (cons 'err (cat path-str ": missing marker block " start-tag " ... " end-tag)))
            ((fx>= (string-find text start-tag after-start) 0)
             (cons 'err (cat path-str ": duplicate marker block " start-tag)))
-           ((fx< (string-find text end-tag 0) st-pos)
+           ((fx< any-end st-pos)
             (cons 'err (cat path-str ": stray " end-tag " before " start-tag)))
            ((fx>= (string-find text end-tag (fx+ en-pos (len end-tag))) 0)
             (cons 'err (cat path-str ": duplicate marker block " end-tag)))
@@ -73,12 +81,15 @@
                    start-tag "\n" body "\n" end-tag
                    (sub text (fx+ en-pos (len end-tag)) (len text)))))))))))
 
-;; Applies a sequence of marker block replacements to Markdown text, stopping on first error.
+;; Applies a sequence of marker block specs (string for required, (name . t) for optional) to Markdown text.
 (def- apply-marker-blocks (text bnames blocks path-str)
   (if (null bnames)
     (cons 'ok text)
-    (let* ((bn (car bnames))
-           (r (replace-marker-block text bn (get blocks bn) path-str)))
+    (let* ((spec (car bnames))
+           (is-pair (pairp spec))
+           (bn (if is-pair (car spec) spec))
+           (opt (and is-pair (cdr spec)))
+           (r (replace-marker-block text bn (get blocks bn) path-str opt)))
       (if (not (eq (car r) 'ok))
         r
         (apply-marker-blocks (cdr r) (cdr bnames) blocks path-str)))))
@@ -450,7 +461,7 @@
         r
         (load-optional-inputs (cdr specs) (put acc (at sp 0) (cdr r)))))))
 
-;; Generates all 130 SVG charts (12 combined + 118 responsive Light/Dark) and all 15 Markdown marker blocks purely (caller guards with single-depth xa-try).
+;; Generates all 132 SVG charts (12 combined + 120 responsive Light/Dark) and all 15 Markdown marker blocks purely (caller guards with single-depth xa-try).
 (def- generate-all-artifacts (assets-dir results opt-maps)
   (let* ((verif (get opt-maps "verif"))
          (conc (get opt-maps "conc"))
@@ -542,6 +553,29 @@
                   nil)
                 0))))))))
 
+;; Runs tools/scripts/gen-recsys-svgs.aln (with --check in check-mode) when results_a100_recsys.json exists.
+(def- sync-recsys-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
+  (let ((json-p (sh/path-join root "bench/ml/results_a100_recsys.json"))
+        (scr-p (sh/path-join root "tools/scripts/gen-recsys-svgs.aln")))
+    (if (not (and (sh/file-p json-p) (sh/file-p scr-p)))
+      0
+      (let* ((local-ar (sh/path-join root "build/alien-run"))
+             (ar (if (sh/file-p local-ar) local-ar "alien-run"))
+             (base (list ar "--lib-dir" (sh/path-join root "lib") scr-p "--root" root))
+             (cmd (if check-mode (append base (list "--check")) base))
+             (res (sh/exec-cmd cmd ""))
+             (rc (at res 0)))
+        (if (not (fx= rc 0))
+          (progn
+            (print-err (cat "ERROR: A100 RecSys SVG check/update failed: " (str (at res 2))))
+            1)
+          (progn
+            (if (not quiet)
+              (let ((out (str (at res 1))))
+                (if (fx> (len out) 0) (print (s/trim out)) nil))
+              nil)
+            0))))))
+
 ;; Executes the full benchmark doc/chart generation, validation, and check/write workflow.
 (def- run-update (root results-path opt-specs check-mode quiet) (!io !fs !exec !try)
   (if (not (sh/file-p results-path))
@@ -568,10 +602,10 @@
                     (let* ((md-targets
                              (list
                                (cons (sh/path-join root "README.md")
-                                     (list "HIGHLIGHTS_SPEED" "HIGHLIGHTS_TOKENS"
-                                           "HIGHLIGHTS_CONC"
-                                           "HEADLINE_TABLE"
-                                           "ML_BENCH_SUMMARY"))
+                                     (list (cons "HIGHLIGHTS_SPEED" t)
+                                           (cons "HIGHLIGHTS_TOKENS" t)
+                                           (cons "HIGHLIGHTS_CONC" t)
+                                           "HEADLINE_TABLE"))
                                (cons (sh/path-join root "docs/benchmarks.md")
                                      (list "STEADY_SUMMARY" "STEADY_TABLE"
                                            "CONCURRENCY_TABLE" "CONCURRENCY_SUMMARY"
@@ -586,7 +620,8 @@
                            (md-r (build-md-outputs md-targets blocks nil)))
                       (if (not (eq (car md-r) 'ok))
                         (progn (print-err (cdr md-r)) 1)
-                        (finish-outputs (append svg-outputs (cdr md-r)) root check-mode quiet)))))))))))))
+                        (let ((rc (finish-outputs (append svg-outputs (cdr md-r)) root check-mode quiet)))
+                          (if (fx= rc 0) (sync-recsys-svgs root check-mode quiet) rc))))))))))))))
 
 ;; Resolves optional CLI JSON inputs #(key flag default-rel label) into #(key canon-path required label) entries.
 (def- resolve-opt-specs (root opts defs acc) (!fs-ro !try)
@@ -614,6 +649,7 @@
                   (list "web-results" 'str nil nil "Path to AlienWeb benchmark results JSON (the default file is optional)")
                   (list "dw-results" 'str nil nil "Path to AlienDW benchmark results JSON (the default file is optional)")
                   (list "ml-a100-results" 'str nil nil "Path to Alien-ML A100 inference results JSON (the default file is optional)")
+                  (list "ml-multigpu-results" 'str nil nil "Path to Alien-ML 4xA100 multi-GPU results JSON (the default file is optional)")
                   (list "os-results" 'str nil nil "Path to AlienOS core benchmark results JSON (the default file is optional)")
                   (list "os-kvm-results" 'str nil nil "Path to AlienOS /dev/kvm benchmark results JSON (the default file is optional)")
                   (list "os-density-results" 'str nil nil "Path to AlienOS density benchmark results JSON (the default file is optional)")
@@ -658,6 +694,7 @@
                           (vec "web" "web-results" "bench/web/results.json" "Web results")
                           (vec "dw" "dw-results" "bench/dw/results.json" "DW results")
                           (vec "ml_a100" "ml-a100-results" "bench/ml/results_a100_infer.json" "A100 ML results")
+                          (vec "ml_multigpu" "ml-multigpu-results" "bench/ml/results_a100_multigpu.json" "A100 multi-GPU ML results")
                           (vec "os" "os-results" "bench/alien_os/results.json" "AlienOS results")
                           (vec "os_kvm" "os-kvm-results" "bench/alien_os/kvm_md_results.json" "AlienOS KVM results")
                           (vec "os_density" "os-density-results" "bench/alien_os/density_results.json" "AlienOS density results")

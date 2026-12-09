@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 12 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 20 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -48,7 +48,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_tls_pqc
 
-// export: tls-record-seal, tls-record-open, tls-next-traffic, tls-mldsa-level, tls-mldsa-scheme-kind, tls-mldsa-sign, tls-mldsa-verify, tls-pqc-self-check
+// export: tls-record-seal, tls-record-open, tls-next-traffic, tls-mldsa-level, tls-mldsa-scheme-kind, tls-mldsa-sign, tls-mldsa-verify, tls-pqc-self-check, tls-slot-alg, tls-slot-klen-tag, tls-slot-from-key, tls-slot-seal, tls-slot-open, tls-slot-next-traffic, tls-slot-wipe-all!
 
 // import acr_tls_crypto
 
@@ -112,6 +112,98 @@ function acr_tls_pqc__tlsNextTraffic(secret, key) {
   const hl = tlsCipherHashLen(cipher);
   const next = hkdfExpandLabelH(hl, secret, "traffic upd", "", hl);
   return [next, tlsTrafficKey(cipher, next), tlsTrafficIv(cipher, next)];
+}
+
+/** SecretSlot AEAD alg ID for a TLS 1.3 cipher suite: 4865->1 (AES-128-GCM), 4866->2 (AES-256-GCM), 4867->3 (ChaCha20). */
+/** @param {bigint} cipher @returns {bigint} */
+function acr_tls_pqc__tlsSlotAlg(cipher) {
+  if ((cipher === 4865n)) {
+    return 1n;
+  } else if ((cipher === 4866n)) {
+    return 2n;
+  } else {
+    return 3n;
+  }
+}
+
+/** Tagged key length matching tls-record-limit: 16 (AES-128-GCM), 33 (AES-256-GCM), 32 (ChaCha20-Poly1305). */
+/** @param {bigint} cipher @returns {bigint} */
+function acr_tls_pqc__tlsSlotKlenTag(cipher) {
+  if ((cipher === 4865n)) {
+    return 16n;
+  } else if ((cipher === 4866n)) {
+    return 33n;
+  } else {
+    return 32n;
+  }
+}
+
+/** Build an RFC 8446 Section 7.1 HkdfLabel info string for secret-slot-hkdf-expand / -iv12. */
+// local
+/** @param {bigint} outLen @param {string} label @returns {string} */
+function acr_tls_pqc__tlsHkdfLabelInfo(outLen, label) {
+  const full = ("tls13 " + label);
+  return (bytesByte(((outLen >> 8n) & 255n)) + bytesByte((outLen & 255n)) + bytesByte(al_len(full)) + full + bytesByte(0n));
+}
+
+/** Move a TLS traffic key (16 B, 32 B, or 33 B tagged AES-256) into a non-moving SecretSlot (0 if empty). */
+/** @param {string} k @returns {bigint} */
+function acr_tls_pqc__tlsSlotFromKey(k) {
+  const n = al_len(k);
+  if ((n === 0n)) {
+    return 0n;
+  } else if ((n === 33n)) {
+    return secretSlotFromBytes(al_sub(k, 0n, 32n));
+  } else {
+    return secretSlotFromBytes(k);
+  }
+}
+
+/** Seal a TLS record reading the key directly from non-moving SecretSlot (zero GC-heap key copy). */
+/** @param {bigint} cipher @param {bigint} slot @param {string} nonce @param {string} aad @param {string} plaintext @returns {string} */
+function acr_tls_pqc__tlsSlotSeal(cipher, slot, nonce, aad, plaintext) {
+  if (((slot <= 0n) || (!(al_len(nonce) === 12n)) || (al_len(plaintext) > 68719476704n))) {
+    throw new Error("TLS slot AEAD: invalid slot or nonce");
+  } else {
+    return secretSlotAeadSeal(acr_tls_pqc__tlsSlotAlg(cipher), slot, nonce, aad, plaintext);
+  }
+}
+
+/** Open a TLS record reading the key directly from non-moving SecretSlot; nil on auth failure. */
+/** @param {bigint} cipher @param {bigint} slot @param {string} nonce @param {string} aad @param {string} ct @returns {(string | null)} */
+function acr_tls_pqc__tlsSlotOpen(cipher, slot, nonce, aad, ct) {
+  if (((slot <= 0n) || (al_len(ct) < 16n) || (!(al_len(nonce) === 12n)))) {
+    return null;
+  } else {
+    return secretSlotAeadOpen(acr_tls_pqc__tlsSlotAlg(cipher), slot, nonce, aad, ct);
+  }
+}
+
+/**
+ * RFC 8446 Section 7.2 KeyUpdate directly SecretSlot -> SecretSlot: derives next traffic secret, key, and 12-B IV
+ * without materializing any secret or key on the GC heap, then deterministically wipes old sec-slot and key-slot.
+ */
+/** @param {bigint} cipher @param {bigint} secSlot @param {bigint} keySlot @returns {[bigint, bigint, string]} */
+function acr_tls_pqc__tlsSlotNextTraffic(cipher, secSlot, keySlot) {
+  const halg = ((cipher === 4866n) ? 2n : 1n);
+  const hl = ((cipher === 4866n) ? 48n : 32n);
+  const kl = ((cipher === 4865n) ? 16n : 32n);
+  const nsec = secretSlotHkdfExpand(halg, secSlot, acr_tls_pqc__tlsHkdfLabelInfo(hl, "traffic upd"), hl);
+  const nkey = secretSlotHkdfExpand(halg, nsec, acr_tls_pqc__tlsHkdfLabelInfo(kl, "key"), kl);
+  const niv = secretSlotHkdfIv12(halg, nsec, acr_tls_pqc__tlsHkdfLabelInfo(12n, "iv"));
+  const _w1 = ((keySlot > 0n) ? secretSlotWipeBang(keySlot) : null);
+  const _w2 = ((secSlot > 0n) ? secretSlotWipeBang(secSlot) : null);
+  return [nsec, nkey, niv];
+}
+
+/** Deterministically wipe up to four SecretSlots (0 entries are no-ops). */
+/** @param {bigint} s1 @param {bigint} s2 @param {bigint} s3 @param {bigint} s4 @returns {boolean} */
+function acr_tls_pqc__tlsSlotWipeAllBang(s1, s2, s3, s4) {
+  const _1 = ((s1 > 0n) ? secretSlotWipeBang(s1) : null);
+  const _2 = ((s2 > 0n) ? secretSlotWipeBang(s2) : null);
+  const _3 = ((s3 > 0n) ? secretSlotWipeBang(s3) : null);
+  const _4 = ((s4 > 0n) ? secretSlotWipeBang(s4) : null);
+  return true;
 }
 
 /** FIPS 204 parameter set of an ML-DSA key kind ('mldsa44, 'mldsa65, 'mldsa87), else 0. */

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 235 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 269 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_ok/1, xa_air_err/1, xa_air_err_p/1, xa_air_list_to_vec/1, xa_air_list_to_vec_long/2, xa_air_map_list_loop/3, xa_air_proper_list_p/1, xa_air_ident_str/1, xa_air_val_ident_str/1, xa_air_sym_repr/1, xa_air_hex_char_p/1, xa_air_hex_digits_loop/3, xa_air_hex_imm_p/1, xa_air_join_sp_loop/2, xa_air_join_sp/1, xa_air_mk_mod/4, xa_air_mod_name/1, xa_air_mod_data/1, xa_air_mod_funcs/1, xa_air_mod_attrs/1, xa_air_mk_fn/10, xa_air_fn_name/1, xa_air_fn_params/1, xa_air_fn_rets/1, xa_air_fn_effects/1, xa_air_fn_caps/1, xa_air_fn_blocks/1, xa_air_fn_valtbl/1, xa_air_fn_valord/1, xa_air_fn_blkidx/1, xa_air_fn_attrs/1, xa_air_mk_blk/6, xa_air_blk_id/1, xa_air_blk_name/1, xa_air_blk_params/1, xa_air_blk_insts/1, xa_air_blk_term/1, xa_air_blk_attrs/1, xa_air_mk_inst/6, xa_air_inst_dsts/1, xa_air_inst_op/1, xa_air_inst_args/1, xa_air_inst_facts/1, xa_air_inst_src/1, xa_air_inst_attrs/1, xa_air_mk_term/4, xa_air_term_op/1, xa_air_term_args/1, xa_air_term_src/1, xa_air_term_attrs/1, xa_air_young_max/0, xa_air_scalar_type_bytes/1, xa_air_vec_elem_type_p/1, xa_air_type_valid_p/1, xa_air_type_eq_p/2, xa_air_type_bytes/1, xa_air_eff_bit/1, xa_air_eff_names/1, xa_air_cap_bit/1, xa_air_cap_names/1, xa_air_cap_allowed_p/2, xa_tgt_cap_deny_ios/0, xa_tgt_cap_deny_win64/0, xa_tgt_cap_deny_android/0, xa_tgt_cap_deny_wasm_unknown/0, xa_tgt_cap_deny_wasm_wasi/0, xa_tgt_lookup/1, xa_tgt_name/1, xa_tgt_isa/1, xa_tgt_os/1, xa_tgt_obj_fmt/1, xa_tgt_sym_pfx/1, xa_tgt_macho_plat/1, xa_tgt_caps_deny/1, xa_tgt_impl_chain/1, xa_tgt_apple_p/1, xa_tgt_darwin_p/1, xa_tgt_ios_p/1, xa_tgt_linux_p/1, xa_tgt_android_p/1, xa_tgt_linux_kernel_p/1, xa_tgt_windows_p/1, xa_tgt_win64_abi_p/1, xa_tgt_tc_r15_p/1, xa_tgt_wasm_p/1, xa_tgt_wasi_p/1, xa_tgt_elf_p/1, xa_tgt_coff_p/1, xa_tgt_x64_p/1, xa_tgt_a64_p/1, xa_air_trap_valid_p/1, xa_air_io_ord_p/1, xa_air_ord_valid_p/1, xa_air_kind_info_lo/1, xa_air_kind_info_hi/1, xa_air_kind_info/1, xa_air_tc_slot_info_lo/1, xa_air_tc_slot_info_mid/1, xa_air_tc_slot_info_hi/1, xa_air_tc_slot_info/1, xa_air_tc_slot_public_p/1, xa_air_tc_slot_qwords/1, xa_air_fact_valid_p/1, xa_air_fact_dyn_p/1, xa_air_op_info_h_fx/1, xa_air_op_info_h_c/1, xa_air_op_info_h_am/1, xa_air_op_info_h_nz/1, xa_air_op_info_h/1, xa_air_op_info_l_ae/1, xa_air_op_info_l_fl/1, xa_air_op_info_l_mp/1, xa_air_op_info_l_rs/1, xa_air_op_info_l_tz/1, xa_air_op_info_l/1, xa_air_op_info_v/1, xa_air_op_info_call/1, xa_air_op_info_term/1, xa_air_op_info/1, xa_air_v_err_fmt/4, xa_air_v_push_err/5, xa_air_v_nblks/1, xa_air_v_blk_at/2, xa_air_v_ninsts/1, xa_air_v_inst_at/2, xa_air_v_param_name/1, xa_air_v_param_type/1, xa_air_v_param_facts/1, xa_air_v_dst_name/1, xa_air_v_dst_type/1, xa_air_v_op_tag/1, xa_air_v_op_arg1/1, xa_air_v_op_arg2/1, xa_air_v_in_list_p/2, xa_air_v_dedup_ints_loop/3, xa_air_v_dedup_ints/1, xa_air_v_has_tag_p/2, xa_air_v_get_tag_val/2, xa_air_v_count_tag/3, xa_air_v_has_attr_p/2, xa_air_v_get_attr/2, xa_air_v_has_fact_p/2, xa_air_v_get_fact/2, xa_air_v_set_del/2, xa_air_v_set_del_params/2, xa_air_v_set_del_dsts/2, xa_air_v_set_union/3, xa_air_v_set_keys_sub_p/2, xa_air_v_set_inter_loop/4, xa_air_v_set_inter/3, xa_air_v_set_eq_p/3, xa_air_v_set_grew_p/2, xa_air_v_wl_push/3, xa_air_v_wl_push_list/3, xa_air_v_wl_init_loop/3, xa_air_v_collect_all_vars_dsts/3, xa_air_v_collect_all_vars_params/3, xa_air_v_collect_all_vars_insts/5, xa_air_v_collect_all_vars_blks/5, xa_air_v_ordered_vars/1, xa_air_v_val_entry/2, xa_air_v_val_type/2, xa_air_v_val_facts/2, xa_air_v_op_type/2, xa_air_v_type_is_p/2, xa_air_v_data_kind_val_p/1, xa_air_v_op_is_val_p/3, xa_air_v_raw_int_type_p/1, xa_air_v_float_type_p/1, xa_air_v_vec_type_p/1, xa_air_v_extract_part_bytes_ok_p/1, xa_air_v_fp_type_p/1, xa_air_v_check_mv_counts/7, xa_air_v_count_mv_types/3, xa_air_v_count_mv_ops/4, xa_air_v_count_mv_dsts/3, xa_air_v_extra_qwords_params/4, xa_air_v_extra_qwords_ops/5, xa_air_v_check_extra_args/6, xa_air_v_collect_vars_wl/2, xa_air_v_inst_vars/1, xa_air_v_term_vars/1, xa_air_v_op_flags/1, xa_air_v_op_eff/1, xa_air_v_op_extra_cap/1, xa_air_v_callee_name/1, xa_air_v_call_op_p/1, xa_air_v_any_call_op_p/1, xa_air_v_tailcall_op_p/1, xa_air_v_attr_eff_mask/3, xa_air_v_safepoint_op_p/5, xa_air_v_is_safepoint_p/3, xa_air_v_consuming_op_p/3, xa_air_v_is_consuming_p/1, xa_air_v_refine_info/3, xa_air_v_chain_get_fact_loop/6, xa_air_v_chain_has_fact_loop/6, xa_air_v_val_const_origin_loop/5, xa_air_v_val_immutable_p/3, xa_air_v_refine_root/5, xa_air_v_has_imm_data_arg_p/1, xa_air_rot_half/2, xa_air_rot_comb/3, xa_air_rotl_match/4, xa_air_v_term_edges_loop/3, xa_air_v_inst_handler_edges_args/3, xa_air_v_catch_edges_insts/6, xa_air_v_edges_to_succs/2, xa_air_v_add_preds/3, xa_air_v_add_in_edges/3, xa_air_v_rev_map_lists/3, xa_air_v_build_cfg_loop/9, xa_air_v_build_cfg_opts/10, xa_air_v_dfs_rpo_loop/4, xa_air_v_build_rpo_num/3, xa_air_v_chk_up/4, xa_air_v_chk_intersect/4, xa_air_v_chk_first_pred/2, xa_air_v_chk_merge_preds/4, xa_air_v_chk_pass/5, xa_air_v_compute_idom_loop/4, xa_air_v_dom_p/3, xa_air_v_check_var_dom/10, xa_air_v_check_dom_insts/10, xa_air_v_check_dom_blks/9, xa_air_v_check_unique_edge_params/9, xa_air_v_check_unique_edges_loop/8, xa_air_v_check_unique_blks_uses/8, xa_air_v_check_unique_blks/7, xa_air_l_ident_find/3, xa_air_l_ident_bkey/2, xa_air_l_ident_data/5, xa_air_ffi_nogc_p/1]).
+-export([xa_air_ok/1, xa_air_err/1, xa_air_err_p/1, xa_air_list_to_vec/1, xa_air_list_to_vec_long/2, xa_air_map_list_loop/3, xa_air_proper_list_p/1, xa_air_ident_str/1, xa_air_val_ident_str/1, xa_air_sym_repr/1, xa_air_hex_char_p/1, xa_air_hex_digits_loop/3, xa_air_hex_imm_p/1, xa_air_join_sp_loop/2, xa_air_join_sp/1, xa_air_mk_mod/4, xa_air_mod_name/1, xa_air_mod_data/1, xa_air_mod_funcs/1, xa_air_mod_attrs/1, xa_air_mk_fn/10, xa_air_fn_name/1, xa_air_fn_params/1, xa_air_fn_rets/1, xa_air_fn_effects/1, xa_air_fn_caps/1, xa_air_fn_blocks/1, xa_air_fn_valtbl/1, xa_air_fn_valord/1, xa_air_fn_blkidx/1, xa_air_fn_attrs/1, xa_air_mk_blk/6, xa_air_blk_id/1, xa_air_blk_name/1, xa_air_blk_params/1, xa_air_blk_insts/1, xa_air_blk_term/1, xa_air_blk_attrs/1, xa_air_mk_inst/6, xa_air_inst_dsts/1, xa_air_inst_op/1, xa_air_inst_args/1, xa_air_inst_facts/1, xa_air_inst_src/1, xa_air_inst_attrs/1, xa_air_mk_term/4, xa_air_term_op/1, xa_air_term_args/1, xa_air_term_src/1, xa_air_term_attrs/1, xa_air_young_max/0, xa_air_scalar_type_bytes/1, xa_air_vec_elem_type_p/1, xa_air_type_valid_p/1, xa_air_type_eq_p/2, xa_air_type_bytes/1, xa_air_eff_bit/1, xa_air_eff_names/1, xa_air_cap_bit/1, xa_air_cap_names/1, xa_air_cap_allowed_p/2, xa_tgt_cap_deny_ios/0, xa_tgt_cap_deny_win64/0, xa_tgt_cap_deny_android/0, xa_tgt_cap_deny_wasm_unknown/0, xa_tgt_cap_deny_wasm_wasi/0, xa_tgt_lookup/1, xa_tgt_name/1, xa_tgt_isa/1, xa_tgt_os/1, xa_tgt_obj_fmt/1, xa_tgt_sym_pfx/1, xa_tgt_macho_plat/1, xa_tgt_caps_deny/1, xa_tgt_impl_chain/1, xa_tgt_apple_p/1, xa_tgt_darwin_p/1, xa_tgt_ios_p/1, xa_tgt_linux_p/1, xa_tgt_android_p/1, xa_tgt_linux_kernel_p/1, xa_tgt_windows_p/1, xa_tgt_win64_abi_p/1, xa_tgt_tc_r15_p/1, xa_tgt_wasm_p/1, xa_tgt_wasi_p/1, xa_tgt_elf_p/1, xa_tgt_coff_p/1, xa_tgt_x64_p/1, xa_tgt_a64_p/1, xa_air_trap_valid_p/1, xa_air_io_ord_p/1, xa_air_ord_valid_p/1, xa_air_kind_info_lo/1, xa_air_kind_info_hi/1, xa_air_kind_info/1, xa_air_tc_slot_info_lo/1, xa_air_tc_slot_info_mid/1, xa_air_tc_slot_info_hi/1, xa_air_tc_slot_info/1, xa_air_tc_slot_public_p/1, xa_air_tc_slot_qwords/1, xa_air_fact_valid_p/1, xa_air_fact_len_lin_term_ok_p/1, xa_air_fact_len_lin_ok_p/2, xa_air_fact_len_lin_terms_ok_p/1, xa_air_fact_peer_p/1, xa_air_fact_dyn_p/1, xa_air_op_info_h_fx/1, xa_air_op_info_h_c/1, xa_air_op_info_h_am/1, xa_air_op_info_h_nz/1, xa_air_op_info_h/1, xa_air_op_info_l_ae/1, xa_air_op_info_l_fl/1, xa_air_op_info_l_mp/1, xa_air_op_info_l_rs/1, xa_air_op_info_l_tz/1, xa_air_op_info_l/1, xa_air_op_info_v/1, xa_air_op_info_call/1, xa_air_op_info_term/1, xa_air_op_info/1, xa_air_v_err_fmt/4, xa_air_v_push_err/5, xa_air_v_nblks/1, xa_air_v_blk_at/2, xa_air_v_ninsts/1, xa_air_v_inst_at/2, xa_air_v_param_name/1, xa_air_v_param_type/1, xa_air_v_param_facts/1, xa_air_v_dst_name/1, xa_air_v_dst_type/1, xa_air_v_op_tag/1, xa_air_v_op_arg1/1, xa_air_v_op_arg2/1, xa_air_v_in_list_p/2, xa_air_v_dedup_ints_loop/3, xa_air_v_dedup_ints/1, xa_air_v_has_tag_p/2, xa_air_v_get_tag_val/2, xa_air_v_count_tag/3, xa_air_v_has_attr_p/2, xa_air_v_get_attr/2, xa_air_v_has_fact_p/2, xa_air_v_get_fact/2, xa_air_v_set_del/2, xa_air_v_set_del_params/2, xa_air_v_set_del_dsts/2, xa_air_v_set_union/3, xa_air_v_set_keys_sub_p/2, xa_air_v_set_inter_loop/4, xa_air_v_set_inter/3, xa_air_v_set_eq_p/3, xa_air_v_set_grew_p/2, xa_air_v_wl_push/3, xa_air_v_wl_push_list/3, xa_air_v_wl_init_loop/3, xa_air_v_collect_all_vars_dsts/3, xa_air_v_collect_all_vars_params/3, xa_air_v_collect_all_vars_insts/5, xa_air_v_collect_all_vars_blks/5, xa_air_v_ordered_vars/1, xa_air_v_val_entry/2, xa_air_v_val_type/2, xa_air_v_val_facts/2, xa_air_v_op_type/2, xa_air_v_type_is_p/2, xa_air_v_data_kind_val_p/1, xa_air_v_op_is_val_p/3, xa_air_v_raw_int_type_p/1, xa_air_v_float_type_p/1, xa_air_v_vec_type_p/1, xa_air_v_typing_w13_op_p/1, xa_air_v_vec_shape_p/3, xa_air_v_check_inst_typing_w13/5, xa_air_v_extract_part_bytes_ok_p/1, xa_air_v_fp_type_p/1, xa_air_v_check_mv_counts/7, xa_air_v_count_mv_types/3, xa_air_v_count_mv_ops/4, xa_air_v_count_mv_dsts/3, xa_air_v_extra_qwords_params/4, xa_air_v_extra_qwords_ops/5, xa_air_v_check_extra_args/6, xa_air_v_collect_vars_wl/2, xa_air_v_inst_vars/1, xa_air_v_term_vars/1, xa_air_v_op_flags/1, xa_air_v_op_eff/1, xa_air_v_op_extra_cap/1, xa_air_v_callee_name/1, xa_air_v_call_op_p/1, xa_air_v_eff_dep/3, xa_air_v_clo_builtin_name_p/1, xa_air_v_clo_local/2, xa_air_v_clo_ext/2, xa_air_v_dyn_thunk_p/1, xa_air_v_cap_mask_p/1, xa_air_v_clo_decl_mask/3, xa_air_v_attr_allowed/4, xa_air_v_cap_minus/2, xa_air_v_attach_eff_caps/3, xa_air_v_req_mask/2, xa_air_v_cap_atom_mask/1, xa_air_v_attrs_req_mask/2, xa_air_v_eff_seed/2, xa_air_v_eff_fp/2, xa_air_v_eff_sweep/3, xa_air_v_eff_deps_or/3, xa_air_v_eff_summs/3, xa_air_v_eff_caps_map/2, xa_air_v_fn_eff_caps/3, xa_air_v_any_call_op_p/1, xa_air_v_tailcall_op_p/1, xa_air_v_attr_eff_mask/3, xa_air_v_safepoint_op_p/5, xa_air_v_is_safepoint_p/3, xa_air_v_consuming_op_p/3, xa_air_v_is_consuming_p/1, xa_air_v_refine_info/3, xa_air_v_chain_get_fact_loop/6, xa_air_v_chain_has_fact_loop/6, xa_air_v_val_const_origin_loop/5, xa_air_v_val_immutable_p/3, xa_air_v_refine_root/5, xa_air_v_has_imm_data_arg_p/1, xa_air_rot_half/2, xa_air_rot_comb/3, xa_air_rotl_match/4, xa_air_v_term_edges_loop/3, xa_air_v_inst_handler_edges_args/3, xa_air_v_catch_edges_insts/6, xa_air_v_edges_to_succs/2, xa_air_v_add_preds/3, xa_air_v_add_in_edges/3, xa_air_v_rev_map_lists/3, xa_air_v_build_cfg_loop/9, xa_air_v_build_cfg_opts/10, xa_air_v_dfs_rpo_loop/4, xa_air_v_build_rpo_num/3, xa_air_v_chk_up/4, xa_air_v_chk_intersect/4, xa_air_v_chk_first_pred/2, xa_air_v_chk_merge_preds/4, xa_air_v_chk_pass/5, xa_air_v_compute_idom_loop/4, xa_air_v_dom_p/3, xa_air_v_check_var_dom/10, xa_air_v_check_dom_insts/10, xa_air_v_check_dom_blks/9, xa_air_v_check_unique_edge_params/9, xa_air_v_check_unique_edges_loop/8, xa_air_v_check_unique_blks_uses/8, xa_air_v_check_unique_blks/7, xa_air_l_ident_find/3, xa_air_l_ident_bkey/2, xa_air_l_ident_data/5, xa_air_ffi_nogc_p/1, xa_air_isa_info/1, xa_air_a64_sysreg_info/1, xa_air_v_check_isa_inst/5]).
 -export_type([xa_air_str_list/0, xa_air_int_list/0, xa_air_str_map/0, xa_air_id_map/0, xa_air_set/0, xa_air_int_set/0, xa_air_int_pair/0, xa_air_res/0, xa_air_mapper/2]).
 
 %% List of AIR identifiers, names, tokens, or verifier diagnostic messages.
@@ -1642,7 +1642,13 @@ xa_air_fact_valid_p(F) ->
                                 (is_number(K) andalso al_null(is_float(K)) andalso (K >= 0) andalso (K =< 1048576));
                                 false -> case ((Hd =:= "len-class") andalso (N =:= 2)) of
                                     true -> (is_list(al_nth(1, F)) andalso (al_len(al_nth(1, F)) > 0));
-                                    false -> nil
+                                    false -> case ((Hd =:= "len-lin") andalso (N >= 2) andalso (N =< 6)) of
+                                        true -> xa_air_fact_len_lin_ok_p(al_nth(1, F), al_cdr(al_cdr(F)));
+                                        false -> case ((Hd =:= "shape") andalso (N =:= 2)) of
+                                            true -> (is_list(al_nth(1, F)) andalso (al_len(al_nth(1, F)) > 0));
+                                            false -> nil
+                                        end
+                                    end
                                 end
                             end
                         end
@@ -1653,15 +1659,99 @@ xa_air_fact_valid_p(F) ->
         end
     end.
 
+%% True for one `(C P)` term of a `len-lin` fact: integer coefficient `1 <= C <= 2^16` over a named peer `P`.
+xa_air_fact_len_lin_term_ok_p(Tm) ->
+    case (is_list(Tm) andalso Tm =/= []) of
+        true ->
+            case al_truthy(xa_air_proper_list_p(Tm)) of
+                true ->
+                    case (xa_list_len(Tm) =:= 2) of
+                        true ->
+                            begin
+                                C = al_nth(0, Tm),
+                                P = al_nth(1, Tm),
+                                (is_number(C) andalso
+                                    al_null(is_float(C)) andalso
+                                    (C >= 1) andalso
+                                    (C =< 65536) andalso
+                                    is_list(P) andalso
+                                    (al_len(P) > 0))
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Validates the `len-lin` schema of Section 7.2: integer `K` with `|K| < 2^40` (`K >= 0` without terms) and
+%% 0..4 well-formed peer terms.
+xa_air_fact_len_lin_ok_p(K, Terms) ->
+    case is_number(K) of
+        true ->
+            case al_null(is_float(K)) of
+                true ->
+                    case (K < 1099511627776) of
+                        true ->
+                            case (K > -1099511627776) of
+                                true ->
+                                    case ((is_list(Terms) andalso Terms =/= []) orelse (K >= 0)) of
+                                        true ->
+                                            case (xa_list_len(Terms) =< 4) of
+                                                true ->
+                                                    xa_air_fact_len_lin_terms_ok_p(Terms);
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True when every element of a proper `len-lin` term list passes `xa-air-fact-len-lin-term-ok-p`.
+xa_air_fact_len_lin_terms_ok_p(Terms) ->
+    case (Terms =:= nil orelse Terms =:= []) of
+        true -> true;
+        false -> case (not (is_list(Terms) andalso Terms =/= [])) of
+            true -> nil;
+            false -> case al_truthy(xa_air_fact_len_lin_term_ok_p(al_car(Terms))) of
+                true -> xa_air_fact_len_lin_terms_ok_p(al_cdr(Terms));
+                false -> nil
+            end
+        end
+    end.
+
+%% True for a valid fact that names another value of the same function (`len-of`, `len-lin` with peer terms);
+%% such facts must be dropped or renamed whenever their carrier is copied out of that function.
+xa_air_fact_peer_p(F) ->
+    case (is_list(F) andalso F =/= []) of
+        true ->
+            case al_truthy(xa_air_fact_valid_p(F)) of
+                true ->
+                    ((al_car(F) =:= "len-of") orelse
+                        ((al_car(F) =:= "len-lin") andalso al_pairp(al_cdr(al_cdr(F)))));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
 %% Tests whether a valid AIR fact is dynamically checkable at runtime vs. static ownership metadata.
 xa_air_fact_dyn_p(F) ->
     case (not al_truthy(xa_air_fact_valid_p(F))) of
         true -> nil;
         false -> case is_list(F) of
             true -> ((F =:= "fix") orelse (F =:= "nonzero"));
-            false -> case ((al_car(F) =:= "len-is") orelse (al_car(F) =:= "len-class")) of
+            false -> case ((al_car(F) =:= "len-is") orelse (al_car(F) =:= "len-class") orelse (al_car(F) =:= "len-lin")) of
                 true -> nil;
-                false -> true
+                false -> case (al_car(F) =:= "shape") of
+                    true -> true;
+                    false -> true
+                end
             end
         end
     end.
@@ -1969,51 +2059,60 @@ xa_air_op_info_l_fl(Op) ->
                             true -> ["l", "op", 3, 3, 0, 0];
                             false -> case (Op =:= "l.fmsub") of
                                 true -> ["l", "op", 3, 3, 0, 0];
-                                false -> case (Op =:= "l.fcmp") of
-                                    true -> ["l", "op", 2, 3, 0, 0];
-                                    false -> case (Op =:= "l.fmin") of
-                                        true -> ["l", "op", 2, 2, 0, 0];
-                                        false -> case (Op =:= "l.fmax") of
-                                            true -> ["l", "op", 2, 2, 0, 0];
-                                            false -> case (Op =:= "l.fence") of
-                                                true -> ["l", "op", 0, 1, 128, 24];
-                                                false -> case (Op =:= "l.fp.get") of
-                                                    true -> ["l", "op", 0, 0, 1, 1040];
-                                                    false -> case (Op =:= "l.fix.word") of
-                                                        true -> ["l", "op", 1, 1, 0, 0];
-                                                        false -> case (Op =:= "l.ge") of
-                                                            true -> ["l", "op", 2, 2, 0, 0];
-                                                            false -> case (Op =:= "l.gt") of
-                                                                true -> ["l", "op", 2, 2, 0, 0];
-                                                                false -> case (Op =:= "l.hp.get") of
-                                                                    true -> ["l", "op", 0, 0, 1, 1040];
-                                                                    false -> case (Op =:= "l.hp.set") of
-                                                                        true -> ["l", "op", 1, 1, 16, 1040];
-                                                                        false -> case (Op =:= "l.hl.get") of
+                                false -> case (Op =:= "l.f16.widen") of
+                                    true -> ["l", "op", 1, 1, 0, 0];
+                                    false -> case (Op =:= "l.f16.narrow") of
+                                        true -> ["l", "op", 1, 1, 0, 0];
+                                        false -> case (Op =:= "l.fcmp") of
+                                            true -> ["l", "op", 2, 3, 0, 0];
+                                            false -> case (Op =:= "l.fmin") of
+                                                true -> ["l", "op", 2, 2, 0, 0];
+                                                false -> case (Op =:= "l.fmax") of
+                                                    true -> ["l", "op", 2, 2, 0, 0];
+                                                    false -> case (Op =:= "l.fence") of
+                                                        true -> ["l", "op", 0, 1, 128, 24];
+                                                        false -> case (Op =:= "l.fp.get") of
+                                                            true -> ["l", "op", 0, 0, 1, 1040];
+                                                            false -> case (Op =:= "l.fix.word") of
+                                                                true -> ["l", "op", 1, 1, 0, 0];
+                                                                false -> case (Op =:= "l.ge") of
+                                                                    true -> ["l", "op", 2, 2, 0, 0];
+                                                                    false -> case (Op =:= "l.gt") of
+                                                                        true -> ["l", "op", 2, 2, 0, 0];
+                                                                        false -> case (Op =:= "l.hp.get") of
                                                                             true -> ["l", "op", 0, 0, 1, 1040];
-                                                                            false -> case (Op =:= "l.hl.set") of
+                                                                            false -> case (Op =:= "l.hp.set") of
                                                                                 true -> ["l", "op", 1, 1, 16, 1040];
-                                                                                false -> case (Op =:= "l.i64.to.ptr") of
-                                                                                    true -> ["l", "op", 1, 1, 0, 1024];
-                                                                                    false -> case (Op =:= "l.icache.flush") of
-                                                                                        true -> ["l", "op", 2, 2, 128, 1024];
-                                                                                        false -> case (Op =:= "l.le") of
-                                                                                            true -> ["l", "op", 2, 2, 0, 0];
-                                                                                            false -> case (Op =:= "l.lt") of
-                                                                                                true -> ["l", "op", 2, 2, 0, 0];
-                                                                                                false -> case (Op =:= "l.load") of
-                                                                                                    true -> ["l", "op", 3, 3, 1, 16];
-                                                                                                    false -> case (Op =:= "l.load.imm") of
-                                                                                                        true -> ["l", "op", 3, 3, 0, 0];
-                                                                                                        false -> case (Op =:= "l.load.vol") of
-                                                                                                            true -> ["l", "op", 3, 3, 129, 528];
-                                                                                                            false -> case (Op =:= "l.loadx") of
-                                                                                                                true -> ["l", "op", 4, 5, 1, 16];
-                                                                                                                false -> case (Op =:= "l.load.acq") of
-                                                                                                                    true -> ["l", "op", 3, 3, 129, 24];
-                                                                                                                    false -> case (Op =:= "l.load.sc") of
-                                                                                                                        true -> ["l", "op", 3, 3, 129, 24];
-                                                                                                                        false -> nil
+                                                                                false -> case (Op =:= "l.hl.get") of
+                                                                                    true -> ["l", "op", 0, 0, 1, 1040];
+                                                                                    false -> case (Op =:= "l.hl.set") of
+                                                                                        true -> ["l", "op", 1, 1, 16, 1040];
+                                                                                        false -> case (Op =:= "l.i64.to.ptr") of
+                                                                                            true -> ["l", "op", 1, 1, 0, 1024];
+                                                                                            false -> case (Op =:= "l.icache.flush") of
+                                                                                                true -> ["l", "op", 2, 2, 128, 1024];
+                                                                                                false -> case (Op =:= "l.isa") of
+                                                                                                    true -> ["l", "op", 0, 4, 131, 1552];
+                                                                                                    false -> case (Op =:= "l.le") of
+                                                                                                        true -> ["l", "op", 2, 2, 0, 0];
+                                                                                                        false -> case (Op =:= "l.lt") of
+                                                                                                            true -> ["l", "op", 2, 2, 0, 0];
+                                                                                                            false -> case (Op =:= "l.load") of
+                                                                                                                true -> ["l", "op", 3, 3, 1, 16];
+                                                                                                                false -> case (Op =:= "l.load.imm") of
+                                                                                                                    true -> ["l", "op", 3, 3, 0, 0];
+                                                                                                                    false -> case (Op =:= "l.load.vol") of
+                                                                                                                        true -> ["l", "op", 3, 3, 129, 528];
+                                                                                                                        false -> case (Op =:= "l.loadx") of
+                                                                                                                            true -> ["l", "op", 4, 5, 1, 16];
+                                                                                                                            false -> case (Op =:= "l.load.acq") of
+                                                                                                                                true -> ["l", "op", 3, 3, 129, 24];
+                                                                                                                                false -> case (Op =:= "l.load.sc") of
+                                                                                                                                    true -> ["l", "op", 3, 3, 129, 24];
+                                                                                                                                    false -> nil
+                                                                                                                                end
+                                                                                                                            end
+                                                                                                                        end
                                                                                                                     end
                                                                                                                 end
                                                                                                             end
@@ -2226,8 +2325,9 @@ xa_air_op_info_l(Op) ->
 
 %% Operation metadata table for AIR-L SIMD vector ops (v.*). `v.widen` widens the low lanes of a vector to
 %% double-width lanes (f32 -> f64 exactly, i32 -> i64 sign-extended); `v.or` is the lane-wise bitwise OR; `v.extract` reads lane k (scalar type) or the k-th narrower sub-vector (vector type);
-%% `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` quotient and square root (each lane exactly `l.fdiv` /
-%% `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
+%% `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` (or x86-64 `(vec f64 4)`) quotient and square root (each
+%% lane exactly `l.fdiv` / `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
+%% `v.sdot` accumulates signed i16/i8 dot products in i32 lanes; FP16 conversions have separate width and lane rules.
 xa_air_op_info_v(Op) ->
     case (Op =:= "v.load") of
         true -> ["l", "op", 3, 3, 1, 16];
@@ -2255,23 +2355,32 @@ xa_air_op_info_v(Op) ->
                                                     true -> ["l", "op", 2, 2, 0, 0];
                                                     false -> case (Op =:= "v.fma") of
                                                         true -> ["l", "op", 3, 3, 0, 0];
-                                                        false -> case (Op =:= "v.broadcast") of
-                                                            true -> ["l", "op", 1, 2, 0, 0];
-                                                            false -> case (Op =:= "v.cmpeq") of
+                                                        false -> case (Op =:= "v.sdot") of
+                                                            true -> ["l", "op", 3, 3, 0, 0];
+                                                            false -> case (Op =:= "v.f16.widen") of
                                                                 true -> ["l", "op", 2, 2, 0, 0];
-                                                                false -> case (Op =:= "v.cmpgt") of
+                                                                false -> case (Op =:= "v.f16.narrow") of
                                                                     true -> ["l", "op", 2, 2, 0, 0];
-                                                                    false -> case (Op =:= "v.movemask") of
+                                                                    false -> case (Op =:= "v.broadcast") of
                                                                         true -> ["l", "op", 1, 2, 0, 0];
-                                                                        false -> case (Op =:= "v.reduce") of
-                                                                            true -> ["l", "op", 1, 3, 0, 0];
-                                                                            false -> case (Op =:= "v.widen") of
-                                                                                true -> ["l", "op", 1, 2, 0, 0];
-                                                                                false -> case (Op =:= "v.extract") of
-                                                                                    true -> ["l", "op", 3, 3, 0, 0];
-                                                                                    false -> case (Op =:= "v.zeroupper") of
-                                                                                        true -> ["l", "op", 0, 0, 128, 0];
-                                                                                        false -> nil
+                                                                        false -> case (Op =:= "v.cmpeq") of
+                                                                            true -> ["l", "op", 2, 2, 0, 0];
+                                                                            false -> case (Op =:= "v.cmpgt") of
+                                                                                true -> ["l", "op", 2, 2, 0, 0];
+                                                                                false -> case (Op =:= "v.movemask") of
+                                                                                    true -> ["l", "op", 1, 2, 0, 0];
+                                                                                    false -> case (Op =:= "v.reduce") of
+                                                                                        true -> ["l", "op", 1, 3, 0, 0];
+                                                                                        false -> case (Op =:= "v.widen") of
+                                                                                            true -> ["l", "op", 1, 2, 0, 0];
+                                                                                            false -> case (Op =:= "v.extract") of
+                                                                                                true -> ["l", "op", 3, 3, 0, 0];
+                                                                                                false -> case (Op =:= "v.zeroupper") of
+                                                                                                    true -> ["l", "op", 0, 0, 128, 0];
+                                                                                                    false -> nil
+                                                                                                end
+                                                                                            end
+                                                                                        end
                                                                                     end
                                                                                 end
                                                                             end
@@ -2875,6 +2984,132 @@ xa_air_v_vec_type_p(Ty) ->
         al_pairp(al_cdr(Ty)) andalso
         al_pairp(al_cdr(al_cdr(Ty)))).
 
+%% Identifies the signed-dot and FP16 conversion ops that use the W13-D operand shape checks.
+% -spec xa_air_v_typing_w13_op_p(any()) -> boolean().
+xa_air_v_typing_w13_op_p(Opstr) ->
+    ((Opstr =:= "v.sdot") orelse
+        (Opstr =:= "v.f16.widen") orelse
+        (Opstr =:= "v.f16.narrow") orelse
+        (Opstr =:= "l.f16.widen") orelse
+        (Opstr =:= "l.f16.narrow")).
+
+%% True when `ty` is exactly the vector type `(vec EL N)`.
+% -spec xa_air_v_vec_shape_p(any(), string(), integer()) -> boolean().
+xa_air_v_vec_shape_p(Ty, El, N) ->
+    case al_truthy(xa_air_v_vec_type_p(Ty)) of
+        true ->
+            ((al_str(al_nth(1, Ty)) =:= El) andalso (al_nth(2, Ty) =:= N));
+        false -> nil
+    end.
+
+%% Operand and result types of the W13-D ops (Section 8.1): `v.sdot` into `(vec i32 4)` from i16x8 or i8x16 pairs,
+%% the f16 widen/narrow lane forms between `(vec i16 8)` and `(vec f32 4)`, and the scalar `i64` <-> `f32` forms.
+xa_air_v_check_inst_typing_w13(Inst, Valtbl, FnName, BlkName, Errs) ->
+    Opstr = al_str(xa_air_inst_op(Inst)),
+    Args = xa_air_inst_args(Inst),
+    Dsts = xa_air_inst_dsts(Inst),
+    Src = xa_air_inst_src(Inst),
+    D0ty = case ((is_list(Dsts) andalso Dsts =/= []) andalso al_null(al_cdr(Dsts))) of
+        true -> xa_air_v_dst_type(al_car(Dsts));
+        false -> nil
+    end,
+    Nargs = xa_list_len(Args),
+    T0 = case (Nargs >= 1) of
+        true -> xa_air_v_op_type(al_nth(0, Args), Valtbl);
+        false -> nil
+    end,
+    T1 = case (Nargs >= 2) of
+        true -> xa_air_v_op_type(al_nth(1, Args), Valtbl);
+        false -> nil
+    end,
+    T2 = case (Nargs >= 3) of
+        true -> xa_air_v_op_type(al_nth(2, Args), Valtbl);
+        false -> nil
+    end,
+    Ok = case (Opstr =:= "v.sdot") of
+        true -> case (Nargs =:= 3) of
+            true ->
+                case al_truthy(xa_air_v_vec_shape_p(D0ty, "i32", 4)) of
+                    true ->
+                        case al_truthy(xa_air_v_vec_shape_p(T0, "i32", 4)) of
+                            true ->
+                                case case al_truthy(xa_air_v_vec_shape_p(T1, "i16", 8)) of
+                                    true ->
+                                        xa_air_v_vec_shape_p(T2, "i16", 8);
+                                    false -> nil
+                                end of
+                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                    _ ->
+                                        case al_truthy(xa_air_v_vec_shape_p(T1, "i8", 16)) of
+                                            true ->
+                                                xa_air_v_vec_shape_p(T2, "i8", 16);
+                                            false -> nil
+                                        end
+                                end;
+                            false -> nil
+                        end;
+                    false -> nil
+                end;
+            false -> nil
+        end;
+        false -> case (Opstr =:= "v.f16.widen") of
+            true -> H = al_nth(1, Args),
+            case (Nargs =:= 2) of
+                true ->
+                    case al_truthy(xa_air_v_vec_shape_p(D0ty, "f32", 4)) of
+                        true ->
+                            case al_truthy(xa_air_v_vec_shape_p(T0, "i16", 8)) of
+                                true ->
+                                    ((xa_air_v_op_tag(H) =:= 'imm-i') andalso
+                                        ((xa_air_v_op_arg1(H) =:= 0) orelse (xa_air_v_op_arg1(H) =:= 1)));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+            false -> case (Opstr =:= "v.f16.narrow") of
+                true -> case (Nargs =:= 2) of
+                    true ->
+                        case al_truthy(xa_air_v_vec_shape_p(D0ty, "i16", 8)) of
+                            true ->
+                                case al_truthy(xa_air_v_vec_shape_p(T0, "f32", 4)) of
+                                    true ->
+                                        xa_air_v_vec_shape_p(T1, "f32", 4);
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                    false -> nil
+                end;
+                false -> case (Opstr =:= "l.f16.widen") of
+                    true -> case (Nargs =:= 1) of
+                        true ->
+                            case al_truthy(xa_air_v_type_is_p(D0ty, "f32")) of
+                                true ->
+                                    xa_air_v_type_is_p(T0, "i64");
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                    false -> case (Nargs =:= 1) of
+                        true ->
+                            case al_truthy(xa_air_v_type_is_p(D0ty, "i64")) of
+                                true ->
+                                    xa_air_v_type_is_p(T0, "f32");
+                                false -> nil
+                            end;
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end,
+    case al_truthy(Ok) of
+        true -> Errs;
+        false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, (Opstr ++ " has invalid operand or result types"))
+    end.
+
 %% Whether a `v.extract` sub-vector result is 4, 8 or 16 bytes (the part sizes both backends move as one unit).
 xa_air_v_extract_part_bytes_ok_p(Vty) ->
     Ety = al_str(al_nth(1, Vty)),
@@ -3113,6 +3348,251 @@ xa_air_v_call_op_p(Opstr) ->
         (Opstr =:= "call.u") orelse
         (Opstr =:= "tailcall") orelse
         (Opstr =:= "tailcall.u")).
+
+%% Module function an op charges at its effective mask: a direct call's callee, or the module function an h.clo.new
+%% packs (xa-air-v-clo-local) other than a (dyn Trait) thunk (whose packing charges nothing); nil for anything else.
+xa_air_v_eff_dep(Opstr, Args, FnMap) ->
+    Clo = (Opstr =:= "h.clo.new"),
+    Cn = case (al_truthy(Clo) orelse al_truthy(xa_air_v_call_op_p(Opstr))) of
+        true -> xa_air_v_callee_name(Args);
+        false -> nil
+    end,
+    case (is_list(Cn) andalso
+        (not (al_truthy(Clo) andalso al_truthy(xa_air_v_dyn_thunk_p(Cn)))) andalso
+        (not al_null(case al_truthy(Clo) of
+            true -> xa_air_v_clo_local(Cn, FnMap);
+            false -> xa_sb_get_val(Cn, FnMap)
+        end))) of
+        true -> Cn;
+        false -> nil
+    end.
+
+%% True for an h.clo.new target name that never denotes a module function: a `__xa_b_*` builtin alias, which every
+%% backend resolves to the builtin's closure first, or an `__acr_b_*` ACR builtin closure, which the ACR backends' label
+%% map (xa-acr-all-bclo-fn-lbls) binds over any module function of that name.
+xa_air_v_clo_builtin_name_p(Name) ->
+    case string_eq_at(Name, 0, "__xa_b_") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            string_eq_at(Name, 0, "__acr_b_")
+    end.
+
+%% Module function record an h.clo.new of `name` packs, resolved as the backends' closure labels are: nil for a builtin
+%% closure name (xa-air-v-clo-builtin-name-p), even when a module function has that name.
+xa_air_v_clo_local(Name, FnMap) ->
+    case (is_list(Name) andalso (not al_truthy(xa_air_v_clo_builtin_name_p(Name)))) of
+        true -> xa_sb_get_val(Name, FnMap);
+        false -> nil
+    end.
+
+%% Compiler-validated sibling signature `(arity rets caps)` an h.clo.new of `name` packs when it names neither a module
+%% function nor a builtin closure, or nil.
+xa_air_v_clo_ext(Name, FnMap) ->
+    case (is_list(Name) andalso
+        (not al_truthy(xa_air_v_clo_builtin_name_p(Name))) andalso
+        al_null(xa_sb_get_val(Name, FnMap))) of
+        true -> xa_sb_get_val(Name, xa_sb_get_val('xa-verify-extern-sigs', FnMap));
+        false -> nil
+    end.
+
+%% True when `nm` is a compiler-generated `(dyn Trait)` vtable thunk (`__xat_dyn_*`): user source cannot name it,
+%% and packing a dyn value does not charge the thunk's capabilities (each dyn method call charges its own effects).
+xa_air_v_dyn_thunk_p(Nm) ->
+    (is_list(Nm) andalso (al_len(Nm) > 10) andalso (al_sub(Nm, 0, 10) =:= "__xat_dyn_")).
+
+%% True for a capability mask, a fixnum in 0..1023.
+xa_air_v_cap_mask_p(M) ->
+    (is_number(M) andalso (M >= 0) andalso (M =< 1023)).
+
+%% Declared caps of the module function an h.clo.new charges at its effective mask (xa-air-v-eff-dep): the lowering
+%% copies them onto the op's (cap ...) / (caps ...) attrs, so those attrs may name them too; 0 for any other op.
+xa_air_v_clo_decl_mask(Opstr, Args, FnMap) ->
+    Dep = case (Opstr =:= "h.clo.new") of
+        true -> xa_air_v_eff_dep(Opstr, Args, FnMap);
+        false -> nil
+    end,
+    D = case (Dep =:= nil orelse Dep =:= []) of
+        true -> nil;
+        false -> xa_air_fn_caps(xa_sb_get_val(Dep, FnMap))
+    end,
+    case al_truthy(xa_air_v_cap_mask_p(D)) of
+        true -> D;
+        false -> 0
+    end.
+
+%% Capabilities an op's (cap ...) / (caps ...) attrs may name: the function's own, plus, once the module's effective
+%% masks are attached to `fn-map`, the declared caps of the module function an h.clo.new packs (xa-air-v-clo-decl-mask).
+%% Unknown names and bits beyond both still fail, and the target's effective mask is charged separately.
+xa_air_v_attr_allowed(Opstr, Args, FnCaps, FnMap) ->
+    case ((Opstr =:= "h.clo.new") andalso
+        al_truthy(xa_air_v_cap_mask_p(FnCaps)) andalso
+        (not al_null(xa_sb_get_val('xa-verify-eff-caps', FnMap)))) of
+        true -> (FnCaps bor xa_air_v_clo_decl_mask(Opstr, Args, FnMap));
+        false -> FnCaps
+    end.
+
+%% Bits of the mask `req` that `allowed` does not grant (fs-rw also granting fs-ro, as xa-air-cap-allowed-p reads it).
+xa_air_v_cap_minus(Req, Allowed) ->
+    al_wrap((Req - (Req band case ((Allowed band 4) =:= 0) of
+    true -> Allowed;
+    false -> (Allowed bor 2)
+end))).
+
+%% The function map a module's functions are verified against, with an unprivileged module's effective capability masks
+%% (xa-air-v-eff-caps-map) attached; every module-level verifier entry builds it this way, so they agree.
+xa_air_v_attach_eff_caps(Funcs, FnMap, PrivP) ->
+    case al_truthy(PrivP) of
+        true -> FnMap;
+        false -> al_put(FnMap, 'xa-verify-eff-caps', xa_air_v_eff_caps_map(Funcs, FnMap))
+    end.
+
+%% Mask a capability requirement charges (nil, a mask, a name or a list of them) OR'ed onto `acc`.
+xa_air_v_req_mask(Req, Acc) ->
+    case (Req =:= nil orelse Req =:= []) of
+        true -> Acc;
+        false -> case (is_list(Req) andalso Req =/= []) of
+            true -> xa_air_v_req_mask(al_cdr(Req), (Acc bor xa_air_v_cap_atom_mask(al_car(Req))));
+            false -> (Acc bor xa_air_v_cap_atom_mask(Req))
+        end
+    end.
+
+%% Mask one capability (a mask or a name) charges; an unknown name or a nested list, which the verifier's own check
+%% rejects, charges all 10 bits.
+xa_air_v_cap_atom_mask(R) ->
+    case is_number(R) of
+        true -> R;
+        false -> case (is_list(R) andalso R =/= []) of
+            true -> 1023;
+            false -> B = xa_air_cap_bit(al_str(R)),
+            case (B =:= 0) of
+                true -> 1023;
+                false -> B
+            end
+        end
+    end.
+
+%% Mask of the (cap ...) / (caps ...) attrs of an op, as the AIR verifier checks them, OR'ed onto `acc`.
+xa_air_v_attrs_req_mask(Attrs, Acc) ->
+    case (Attrs =:= nil orelse Attrs =:= []) of
+        true -> Acc;
+        false ->
+            A = al_car(Attrs),
+            xa_air_v_attrs_req_mask(
+                al_cdr(Attrs),
+                case (not (is_list(A) andalso A =/= [])) of
+                    true -> Acc;
+                    false -> case ((al_str(al_car(A)) =:= "cap") andalso al_pairp(al_cdr(A))) of
+                        true -> xa_air_v_req_mask(al_nth(1, A), Acc);
+                        false -> case (al_str(al_car(A)) =:= "caps") of
+                            true -> xa_air_v_req_mask(al_cdr(A), Acc);
+                            false -> Acc
+                        end
+                    end
+                end
+            )
+    end.
+
+%% Seed map of xa-air-v-eff-fp: the name of each `(name own . deps)` summary of `ss` to its own mask (OR'ed when a
+%% name repeats).
+xa_air_v_eff_seed(Ss, Em) ->
+    case (Ss =:= nil orelse Ss =:= []) of
+        true -> Em;
+        false ->
+            S = al_car(Ss),
+            xa_air_v_eff_seed(
+                al_cdr(Ss),
+                al_put(Em, al_car(S), (case maps:is_key(al_car(S), Em) of
+                    true -> maps:get(al_car(S), Em, nil);
+                    false -> 0
+                end bor al_nth(1, S)))
+            )
+    end.
+
+%% Least fixpoint of the capability summaries `ss` from the seed `em`: each mask grows by its dependencies' masks until a
+%% sweep changes none (masks only grow, so it ends); an unknown dependency charges all 10 bits.
+xa_air_v_eff_fp(Ss, Em) ->
+    R = xa_air_v_eff_sweep(Ss, Em, nil),
+    case al_truthy(al_cdr(R)) of
+        true -> xa_air_v_eff_fp(Ss, al_car(R));
+        false -> al_car(R)
+    end.
+
+%% One sweep of xa-air-v-eff-fp over `ss`, returning `(em . changed)`.
+xa_air_v_eff_sweep(Ss, Em, Chg) ->
+    case (Ss =:= nil orelse Ss =:= []) of
+        true -> al_cons(Em, Chg);
+        false ->
+            S = al_car(Ss),
+            Old = maps:get(al_car(S), Em, nil),
+            New = xa_air_v_eff_deps_or(al_cdr(al_cdr(S)), Em, Old),
+            case (New =:= Old) of
+                true -> xa_air_v_eff_sweep(al_cdr(Ss), Em, Chg);
+                false -> xa_air_v_eff_sweep(al_cdr(Ss), al_put(Em, al_car(S), New), true)
+            end
+    end.
+
+%% `acc` OR'ed with the masks in `em` of the names `deps`.
+xa_air_v_eff_deps_or(Deps, Em, Acc) ->
+    case (Deps =:= nil orelse Deps =:= []) of
+        true -> Acc;
+        false ->
+            xa_air_v_eff_deps_or(
+                al_cdr(Deps),
+                Em,
+                (Acc bor case maps:is_key(al_car(Deps), Em) of
+                    true -> maps:get(al_car(Deps), Em, nil);
+                    false -> 1023
+                end)
+            )
+    end.
+
+%% `(name own . deps)` summaries of `funcs` onto `acc`: own is the body's charges plus the declared !dyn, or the declared
+%% caps alone (every bit when not a mask) for a body with a direct call out of the module.
+xa_air_v_eff_summs(Funcs, FnMap, Acc) ->
+    case (Funcs =:= nil orelse Funcs =:= []) of
+        true -> Acc;
+        false ->
+            F = al_car(Funcs),
+            D = xa_air_fn_caps(F),
+            Bs = xa_air_fn_blocks(F),
+            S = case is_number(D) of
+                true -> xa_air_v_eff_blks(Bs, 0, xa_air_v_nblks(Bs), FnMap, [(D band 256)]);
+                false -> unk
+            end,
+            xa_air_v_eff_summs(
+                al_cdr(Funcs),
+                FnMap,
+                al_cons(al_cons(xa_air_fn_name(F), case (S =:= unk) of
+                    true ->
+                        [
+                            case is_number(D) of
+                                true -> D;
+                                false -> 1023
+                            end
+                        ];
+                    false -> S
+                end), Acc)
+            )
+    end.
+
+%% Effective capability masks (name -> mask) of `funcs`, the least fixpoint the frontend's transitive inference
+%% (xa-fncap-fp-loop) computes: calling or packing a function that declares more than it uses needs only what it uses.
+xa_air_v_eff_caps_map(Funcs, FnMap) ->
+    Ss = xa_air_v_eff_summs(Funcs, FnMap, nil),
+    xa_air_v_eff_fp(Ss, xa_air_v_eff_seed(Ss, #{})).
+
+%% Capability mask a call or closure of module function `name` (record `f`) needs: its effective mask when the module's
+%% xa-air-v-eff-caps-map is attached to `fn-map`, else its declared caps.
+xa_air_v_fn_eff_caps(Name, F, FnMap) ->
+    Em = xa_sb_get_val('xa-verify-eff-caps', FnMap),
+    M = case ((not (Em =:= nil orelse Em =:= [])) andalso maps:is_key(Name, Em)) of
+        true -> maps:get(Name, Em, nil);
+        false -> nil
+    end,
+    case is_number(M) of
+        true -> M;
+        false -> xa_air_fn_caps(F)
+    end.
 
 %% Tests whether an instruction opcode is any non-tail call (call, call.u, call.clo, call.rt, call.ext, call.ext.raw, h.mv.call).
 xa_air_v_any_call_op_p(Opstr) ->
@@ -4247,6 +4727,267 @@ xa_air_ffi_nogc_p(Nm) ->
         (Nm =:= "rt_ffi_write_bytes") orelse
         (Nm =:= "rt_ffi_write_i64_dec")).
 
+%% Returns `(arch nargs ndsts sysreg-dir)` for a known privileged `l.isa` intrinsic kind, or nil when unknown.
+xa_air_isa_info(Kind) ->
+    case ((Kind =:= "x64-in8") orelse
+        (Kind =:= "x64-in16") orelse
+        (Kind =:= "x64-in32") orelse
+        (Kind =:= "x64-rdmsr")) of
+        true -> ["x64", 1, 1, nil];
+        false -> case ((Kind =:= "x64-out8") orelse
+            (Kind =:= "x64-out16") orelse
+            (Kind =:= "x64-out32") orelse
+            (Kind =:= "x64-wrmsr")) of
+            true -> ["x64", 2, 0, nil];
+            false -> case (Kind =:= "x64-cpuid") of
+                true -> ["x64", 2, 4, nil];
+                false -> case (Kind =:= "x64-rdtsc") of
+                    true -> ["x64", 0, 1, nil];
+                    false -> case ((Kind =:= "x64-rdrand") orelse (Kind =:= "x64-rdseed")) of
+                        true -> ["x64", 0, 2, nil];
+                        false -> case (Kind =:= "x64-hlt") of
+                            true -> ["x64", 0, 0, nil];
+                            false -> case (Kind =:= "a64-mrs") of
+                                true -> ["a64", 0, 1, "r"];
+                                false -> case (Kind =:= "a64-msr") of
+                                    true -> ["a64", 1, 0, "w"];
+                                    false -> case ((Kind =:= "a64-rndr") orelse (Kind =:= "a64-rndrrs")) of
+                                        true -> ["a64", 0, 2, nil];
+                                        false -> case ((Kind =:= "a64-hvc0") orelse (Kind =:= "a64-smc0")) of
+                                            true -> ["a64", 4, 4, nil];
+                                            false -> case ((Kind =:= "a64-wfi") orelse
+                                                (Kind =:= "a64-dsb-sy") orelse
+                                                (Kind =:= "a64-dsb-ish") orelse
+                                                (Kind =:= "a64-dsb-ishst") orelse
+                                                (Kind =:= "a64-isb")) of
+                                                true -> ["a64", 0, 0, nil];
+                                                false -> case ((Kind =:= "a64-dc-cvac") orelse
+                                                    (Kind =:= "a64-dc-civac") orelse
+                                                    (Kind =:= "a64-dc-ivac") orelse
+                                                    (Kind =:= "a64-ic-ivau")) of
+                                                    true -> ["a64", 1, 0, nil];
+                                                    false -> nil
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Tail-recursively compares two strings of equal length ASCII case-insensitively.
+% local
+xa_air_ascii_eq_ci_loop(A, B, I, N) ->
+    case (I >= N) of
+        true -> true;
+        false ->
+            Ca = al_at(A, I),
+            Cb = al_at(B, I),
+            Ua = case ((Ca >= 97) andalso (Ca =< 122)) of
+                true -> al_wrap((Ca - 32));
+                false -> Ca
+            end,
+            Ub = case ((Cb >= 97) andalso (Cb =< 122)) of
+                true -> al_wrap((Cb - 32));
+                false -> Cb
+            end,
+            case (Ua =:= Ub) of
+                true -> xa_air_ascii_eq_ci_loop(A, B, al_wrap((I + 1)), N);
+                false -> nil
+            end
+    end.
+
+%% True when string `a` equals ASCII uppercase string `b` case-insensitively.
+% local
+xa_air_ascii_eq_ci(A, B) ->
+    case is_list(A) of
+        true ->
+            case (al_len(A) =:= al_len(B)) of
+                true ->
+                    xa_air_ascii_eq_ci_loop(A, B, 0, al_len(B));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Returns `(enc15 access)` (`"ro"`, `"wo"`, or `"rw"`) for an allowlisted AArch64 system register, or nil.
+xa_air_a64_sysreg_info(Name) ->
+    case al_truthy(xa_air_ascii_eq_ci(Name, "CNTVCT_EL0")) of
+        true -> [24322, "ro"];
+        false -> case al_truthy(xa_air_ascii_eq_ci(Name, "CNTFRQ_EL0")) of
+            true -> [24320, "ro"];
+            false -> case al_truthy(xa_air_ascii_eq_ci(Name, "CNTV_CTL_EL0")) of
+                true -> [24345, "rw"];
+                false -> case al_truthy(xa_air_ascii_eq_ci(Name, "CNTV_CVAL_EL0")) of
+                    true -> [24346, "rw"];
+                    false -> case al_truthy(xa_air_ascii_eq_ci(Name, "CNTV_TVAL_EL0")) of
+                        true -> [24344, "rw"];
+                        false -> case al_truthy(xa_air_ascii_eq_ci(Name, "MPIDR_EL1")) of
+                            true -> [16389, "ro"];
+                            false -> case al_truthy(xa_air_ascii_eq_ci(Name, "ID_AA64ISAR0_EL1")) of
+                                true -> [16432, "ro"];
+                                false -> case al_truthy(xa_air_ascii_eq_ci(Name, "RNDR")) of
+                                    true -> [22816, "ro"];
+                                    false -> case al_truthy(xa_air_ascii_eq_ci(Name, "RNDRRS")) of
+                                        true -> [22817, "ro"];
+                                        false -> case al_truthy(xa_air_ascii_eq_ci(Name, "ICC_PMR_EL1")) of
+                                            true -> [16944, "rw"];
+                                            false -> case al_truthy(xa_air_ascii_eq_ci(Name, "ICC_IAR0_EL1")) of
+                                                true -> [17984, "ro"];
+                                                false -> case al_truthy(xa_air_ascii_eq_ci(Name, "ICC_EOIR0_EL1")) of
+                                                    true -> [17985, "wo"];
+                                                    false -> case al_truthy(xa_air_ascii_eq_ci(Name, "ICC_HPPIR0_EL1")) of
+                                                        true -> [17986, "ro"];
+                                                        false -> case al_truthy(xa_air_ascii_eq_ci(Name, "ICC_BPR0_EL1")) of
+                                                            true -> [17987, "rw"];
+                                                            false -> case al_truthy(xa_air_ascii_eq_ci(Name, "ICC_DIR_EL1")) of
+                                                                true -> [18009, "wo"];
+                                                                false -> case al_truthy(xa_air_ascii_eq_ci(Name, "ICC_RPR_EL1")) of
+                                                                    true -> [18011, "ro"];
+                                                                    false -> case al_truthy(xa_air_ascii_eq_ci(Name, "ICC_SGI1R_EL1")) of
+                                                                        true -> [18013, "wo"];
+                                                                        false -> case al_truthy(xa_air_ascii_eq_ci(Name, "ICC_ASGI1R_EL1")) of
+                                                                            true -> [18014, "wo"];
+                                                                            false -> case al_truthy(xa_air_ascii_eq_ci(Name, "ICC_SGI0R_EL1")) of
+                                                                                true -> [18015, "wo"];
+                                                                                false -> case al_truthy(xa_air_ascii_eq_ci(Name, "ICC_IAR1_EL1")) of
+                                                                                    true -> [18016, "ro"];
+                                                                                    false -> case al_truthy(xa_air_ascii_eq_ci(Name, "ICC_EOIR1_EL1")) of
+                                                                                        true -> [18017, "wo"];
+                                                                                        false -> case al_truthy(xa_air_ascii_eq_ci(Name, "ICC_HPPIR1_EL1")) of
+                                                                                            true -> [18018, "ro"];
+                                                                                            false -> case al_truthy(xa_air_ascii_eq_ci(Name, "ICC_BPR1_EL1")) of
+                                                                                                true -> [18019, "rw"];
+                                                                                                false -> case al_truthy(xa_air_ascii_eq_ci(Name, "ICC_CTLR_EL1")) of
+                                                                                                    true -> [18020, "rw"];
+                                                                                                    false -> case al_truthy(xa_air_ascii_eq_ci(Name, "ICC_SRE_EL1")) of
+                                                                                                        true -> [18021, "rw"];
+                                                                                                        false -> case al_truthy(xa_air_ascii_eq_ci(Name, "ICC_IGRPEN0_EL1")) of
+                                                                                                            true -> [18022, "rw"];
+                                                                                                            false -> case al_truthy(xa_air_ascii_eq_ci(Name, "ICC_IGRPEN1_EL1")) of
+                                                                                                                true -> [18023, "rw"];
+                                                                                                                false -> nil
+                                                                                                            end
+                                                                                                        end
+                                                                                                    end
+                                                                                                end
+                                                                                            end
+                                                                                        end
+                                                                                    end
+                                                                                end
+                                                                            end
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Checks that every operand in `args` has type `i64` for `l.isa`.
+% local
+xa_air_v_check_isa_args(Args, Valtbl, FnName, BlkName, Src, Errs) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> Errs;
+        false ->
+            Ty = xa_air_v_op_type(al_car(Args), Valtbl),
+            E1 = case ((not (Ty =:= nil orelse Ty =:= [])) andalso al_truthy(xa_air_v_type_is_p(Ty, "i64"))) of
+                true -> Errs;
+                false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, "l.isa operands must have type i64")
+            end,
+            xa_air_v_check_isa_args(al_cdr(Args), Valtbl, FnName, BlkName, Src, E1)
+    end.
+
+%% Checks that every destination in `dsts` has type `i64` for `l.isa`.
+% local
+xa_air_v_check_isa_dsts(Dsts, FnName, BlkName, Src, Errs) ->
+    case (Dsts =:= nil orelse Dsts =:= []) of
+        true -> Errs;
+        false ->
+            Ty = xa_air_v_dst_type(al_car(Dsts)),
+            E1 = case al_truthy(xa_air_v_type_is_p(Ty, "i64")) of
+                true -> Errs;
+                false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, "l.isa destinations must have type i64")
+            end,
+            xa_air_v_check_isa_dsts(al_cdr(Dsts), FnName, BlkName, Src, E1)
+    end.
+
+%% Fail-closed AIR verifier check for privileged `l.isa` instructions (kind, arity, i64 types, and sysreg allowlist).
+xa_air_v_check_isa_inst(Inst, Valtbl, FnName, BlkName, Errs) ->
+    Attrs = xa_air_inst_attrs(Inst),
+    Args = xa_air_inst_args(Inst),
+    Dsts = xa_air_inst_dsts(Inst),
+    Src = xa_air_inst_src(Inst),
+    Ka = xa_air_v_get_attr(Attrs, "isa"),
+    Kind = case ((not (Ka =:= nil orelse Ka =:= [])) andalso is_list(al_cdr(Ka))) of
+        true -> al_cdr(Ka);
+        false -> nil
+    end,
+    Info = case (Kind =:= nil orelse Kind =:= []) of
+        true -> nil;
+        false -> xa_air_isa_info(Kind)
+    end,
+    case (Info =:= nil orelse Info =:= []) of
+        true -> xa_air_v_push_err(Errs, FnName, BlkName, Src, "l.isa requires valid (attr isa ...) kind");
+        false ->
+            Nargs = al_nth(1, Info),
+            Ndsts = al_nth(2, Info),
+            Sdir = al_nth(3, Info),
+            E1 = case (xa_list_len(Args) =:= Nargs) of
+                true -> Errs;
+                false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, ("l.isa wrong arg count for " ++ Kind))
+            end,
+            E2 = case (xa_list_len(Dsts) =:= Ndsts) of
+                true -> E1;
+                false -> xa_air_v_push_err(E1, FnName, BlkName, Src, ("l.isa wrong dst count for " ++ Kind))
+            end,
+            E3 = xa_air_v_check_isa_args(Args, Valtbl, FnName, BlkName, Src, E2),
+            E4 = xa_air_v_check_isa_dsts(Dsts, FnName, BlkName, Src, E3),
+            Sa = xa_air_v_get_attr(Attrs, "sysreg"),
+            case (Sdir =:= nil orelse Sdir =:= []) of
+                true ->
+                    case (Sa =:= nil orelse Sa =:= []) of
+                        true -> E4;
+                        false -> xa_air_v_push_err(E4, FnName, BlkName, Src, ("l.isa unexpected sysreg attr for " ++ Kind))
+                    end;
+                false ->
+                    Sname = case ((not (Sa =:= nil orelse Sa =:= [])) andalso is_list(al_cdr(Sa))) of
+                        true -> al_cdr(Sa);
+                        false -> nil
+                    end,
+                    Sinfo = case (Sname =:= nil orelse Sname =:= []) of
+                        true -> nil;
+                        false -> xa_air_a64_sysreg_info(Sname)
+                    end,
+                    case (Sinfo =:= nil orelse Sinfo =:= []) of
+                        true -> xa_air_v_push_err(E4, FnName, BlkName, Src, "l.isa unknown or disallowed AArch64 sysreg");
+                        false -> case ((Sdir =:= "r") andalso (al_nth(1, Sinfo) =:= "wo")) of
+                            true -> xa_air_v_push_err(E4, FnName, BlkName, Src, ("l.isa cannot read write-only sysreg " ++ Sname));
+                            false -> case ((Sdir =:= "w") andalso (al_nth(1, Sinfo) =:= "ro")) of
+                                true -> xa_air_v_push_err(E4, FnName, BlkName, Src, ("l.isa cannot write read-only sysreg " ++ Sname));
+                                false -> E4
+                            end
+                        end
+                    end
+            end
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -4280,6 +5021,9 @@ al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of

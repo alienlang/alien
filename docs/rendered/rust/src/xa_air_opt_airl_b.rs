@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 207 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 208 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -251,11 +251,11 @@ pub fn xa_air_opt_h_both_fix_attrs_p(attrs: Val) -> Val {
     (if pairp(attrs) { xa_air_opt_h_both_fix_attrs_loop(attrs, 0) } else { None })
 }
 
-/// Returns the logical complement predicate key for proven-fixnum AIR-H comparisons (`lt <-> ge`, `le <-> gt`), else nil.
+/// Returns the logical complement predicate key for AIR-H fixnum and AIR-L integer comparisons, else nil.
 pub fn xa_air_opt_gvn_neg_key(key: Val) -> Val {
-    if ((!stringp(key)) || (key.len() < 11) || (!(al_at(key, 0) == 104)) || (!(al_at(key, 2) == 102))) {
+    if ((!stringp(key)) || (key.len() < 5)) {
         None
-    } else {
+    } else if ((al_at(key, 0) == 104) && (key.len() >= 11) && (al_at(key, 2) == 102)) {
         let p = (&key[0..11] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
         if (p == "h.fxcmp.lt:") {
             concat("h.fxcmp.ge:", (&key[11..key.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
@@ -268,6 +268,10 @@ pub fn xa_air_opt_gvn_neg_key(key: Val) -> Val {
         } else {
             None
         }
+    } else if ((al_at(key, 0) == 108) && (al_at(key, 1) == 46)) {
+        xa_air_opt_gvn_neg_l_key(key)
+    } else {
+        None
     }
 }
 
@@ -291,7 +295,7 @@ pub fn xa_air_opt_gvn_op_p(op: Val, hi: Val) -> Val {
         } else {
             if (c0 == 108) {
                 al_or(
-                    (if (c2 == 97) { (op == "l.and") } else { (if (c2 == 101) { (op == "l.eq") } else { (if (c2 == 102) { (op == "l.fix.word") } else { (if (c2 == 103) { ((op == "l.gt") || (op == "l.ge")) } else { (if (c2 == 105) { (op == "l.i64.to.ptr") } else { (if (c2 == 108) { ((op == "l.load.imm") || (op == "l.load")) } else { (if (c2 == 110) { (op == "l.ne") } else { (if (c2 == 117) { (op == "l.ult") } else { (if (c2 == 118) { (op == "l.val.bits") } else { None }) }) }) }) }) }) }) }) }),
+                    (if (c2 == 97) { (op == "l.and") } else { (if (c2 == 101) { (op == "l.eq") } else { (if (c2 == 102) { (op == "l.fix.word") } else { (if (c2 == 103) { ((op == "l.gt") || (op == "l.ge")) } else { (if (c2 == 105) { (op == "l.i64.to.ptr") } else { (if (c2 == 108) { ((op == "l.load.imm") || ((op == "l.load") || ((op == "l.lt") || (op == "l.le")))) } else { (if (c2 == 110) { (op == "l.ne") } else { (if (c2 == 117) { ((op == "l.ult") || ((op == "l.ule") || ((op == "l.ugt") || (op == "l.uge")))) } else { (if (c2 == 118) { (op == "l.val.bits") } else { None }) }) }) }) }) }) }) }) }),
                     || xa_air_opt_gvn_arith_op_p(op)
                 )
             } else {
@@ -406,14 +410,12 @@ pub fn xa_air_opt_gvn_fxcmp_key(op: Val, a: Val, b: Val) -> Val {
     }
 }
 
-/// Keys equality-to-immediate and unsigned bounds tests, preserving the direction of l.ult.
+/// Keys AIR-L integer comparison tests, canonicalizing only symmetric equality/inequality (`l.eq`/`l.ne`).
 pub fn xa_air_opt_gvn_test_key(op: Val, a: Val, b: Val) -> Val {
     if (al_eq(xa_air_v_op_tag(a), sym("var")) && al_eq(xa_air_v_op_tag(b), sym("imm-i"))) {
         concat(op, ":i", xa_air_v_op_arg1(b).to_string(), ":", xa_air_v_op_arg1(a))
-    } else if ((!(op == "l.ult")) &&
-        al_eq(xa_air_v_op_tag(b), sym("var")) &&
-        al_eq(xa_air_v_op_tag(a), sym("imm-i"))) {
-        concat(op, ":i", xa_air_v_op_arg1(a).to_string(), ":", xa_air_v_op_arg1(b))
+    } else if (al_eq(xa_air_v_op_tag(b), sym("var")) && al_eq(xa_air_v_op_tag(a), sym("imm-i"))) {
+        concat(op, (if ((op == "l.eq") || (op == "l.ne")) { ":i" } else { ":ri" }), xa_air_v_op_arg1(a).to_string(), ":", xa_air_v_op_arg1(b))
     } else if (al_eq(xa_air_v_op_tag(a), sym("var")) && al_eq(xa_air_v_op_tag(b), sym("var"))) {
         let an = xa_air_v_op_arg1(a);
         concat(op, ":v", an.len().to_string(), ":", an, xa_air_v_op_arg1(b))
@@ -471,14 +473,8 @@ pub fn xa_air_opt_gvn_key(op: Val, args: Val, attrs: Val, hi: Val, valtbl: Val) 
         } else {
             xa_air_opt_gvn_arith_key(args, "#l.and|")
         }
-    } else if ((!al_truthy(&(hi))) && ((op == "l.eq") || (op == "l.ne") || (op == "l.ult"))) {
+    } else if ((!al_truthy(&(hi))) && attrs.is_none() && al_truthy(&(xa_air_opt_l_cmp_op_p(op)))) {
         xa_air_opt_gvn_test_key(op, a, b)
-    } else if ((!al_truthy(&(hi))) &&
-        ((op == "l.gt") || (op == "l.ge")) &&
-        al_eq(atag, sym("var")) &&
-        al_eq(btag, sym("imm-i")) &&
-        (xa_air_v_op_arg1(b) == 0)) {
-        concat(op, ":i0:", xa_air_v_op_arg1(a))
     } else if ((!al_truthy(&(hi))) &&
         ((op == "l.load.imm") || (op == "l.load")) &&
         al_eq(atag, sym("imm-type")) &&
@@ -927,14 +923,15 @@ fn xa_air_opt_gvn_insts(insts: Vec<Val>, i: i64, n: i64, av: Val, cold: Val, sub
                     (if (op == "h.null?") { true } else { xa_air_opt_h_fix2_cmp_p(op) })
                 }
             } else {
-                ((op == "l.eq") || ((op == "l.ne") || ((op == "l.ult") || ((op == "l.gt") || (op == "l.ge")))))
+                xa_air_opt_l_cmp_op_p(op)
             };
             let known = if (al_truthy(&(pred)) && al_truthy(&(av_nonempty))) {
                 nth(3, av_m.get(concat("?", key)))
             } else {
                 None
             };
-            if (!known.is_none()) {
+            if ((!known.is_none()) &&
+                (al_truthy(&(hi)) || al_truthy(&(xa_air_v_type_is_p(xa_air_v_dst_type(dst), "b1"))))) {
                 let src = (if pairp(ie) { head(ie) } else { None });
                 let truth = al_eq(known, sym("true"));
                 let prefix = (if al_truthy(&(chg)) { acc } else { xa_air_opt_gvn_prefix(insts, 0, i, None) });
@@ -4343,9 +4340,10 @@ pub fn xa_air_opt_l_kind_guard_fold(fn_: Val) -> Val {
 /// box sinking (xa-air-opt-licm-sink-fn), branchless f64 min/max fusion (xa-air-opt-l-fminmax-fn), natural-loop
 /// invariant code motion (xa-air-opt-licm-fn), on `loop-opt` functions the counted-loop pass (xa-air-opt-loop-fn) and
 /// straight-line bounds-check window coalescing (xa-air-opt-bw-fn), and, last, writable-flag threading between chained
-/// in-place FBIP updates (xa-air-opt-pwf-fn, final CFG).
+/// in-place FBIP updates (xa-air-opt-pwf-fn, final CFG); W13-C first drops stale peer facts (xa-air-wproof-peer-drop)
+/// and last revalidates (or demotes) `wproof` sites on the result.
 pub fn xa_air_opt_l_fn(fn0: Val) -> Val {
-    let f0 = xa_air_opt_l_fminmax_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_fn_core(fn0))));
+    let f0 = xa_air_opt_l_fminmax_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(fn0)))));
     let f1 = xa_air_opt_licm_fn(f0);
     let caps1 = xa_air_fn_caps(f1);
     let f2 = if ((!(al_eq(f1, f0))) &&
@@ -4356,14 +4354,14 @@ pub fn xa_air_opt_l_fn(fn0: Val) -> Val {
     } else {
         f1
     };
-    xa_air_opt_pwf_fn(xa_air_opt_l_cse_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(f2))))
+    xa_air_wproof_l_check(xa_air_opt_pwf_fn(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_unroll_scan_fn(f2)))))))
 }
 
 /// The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and
 /// strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
 /// reduction folds the branches they decide.
 pub fn xa_air_opt_l_fn_core(fn0: Val) -> Val {
-    let fn_ = xa_air_opt_l_dom_prop_fn(xa_air_opt_kb_fn(xa_air_opt_kb_f64_fn(xa_air_opt_l_kind_guard_fold(fn0))));
+    let fn_ = xa_air_opt_l_dom_prop_fn(xa_air_opt_kd_fn(xa_air_opt_kb_fn(xa_air_opt_kb_f64_fn(xa_air_opt_l_kind_guard_fold(fn0)))));
     let blocks0 = xa_air_fn_blocks(fn_);
     let valtbl0 = xa_air_fn_valtbl(fn_);
     let blkidx0 = xa_air_fn_blkidx(fn_);
@@ -4529,7 +4527,8 @@ pub fn xa_air_opt_l_mod(lmod: Val) -> Val {
     if (!(pairp(lmod) && al_eq(head(lmod), sym("air-mod")))) {
         xa_air_err("xa-air-opt-l-mod: expected air-mod record")
     } else {
-        let fns1 = xa_air_opt_l_fns_loop(xa_air_mod_funcs(lmod), None);
+        let fns0 = xa_air_opt_kd_mod_pass(xa_air_mod_funcs(lmod), xa_air_mod_data(lmod));
+        let fns1 = xa_air_opt_l_fns_loop(fns0, None);
         let priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged");
         let fns = xa_air_l_fix_effects_opts(fns1, priv_p);
         xa_air_ok(xa_air_mk_mod(xa_air_mod_name(lmod), xa_air_mod_data(lmod), fns, xa_air_mod_attrs(lmod)))
@@ -4545,11 +4544,7 @@ fn xa_air_opt_l_idx_const_disp(idx_op: Val, sc_op: Val, disp_op: Val, ci64_m: Va
     } else {
         let k = tail(kc);
         let sc = xa_air_v_op_arg1(sc_op);
-        let d = if disp_op.is_none() {
-            0
-        } else {
-            (if al_eq(xa_air_v_op_tag(disp_op), sym("imm-i")) { xa_air_v_op_arg1(disp_op) } else { None })
-        };
+        let d = (if disp_op.is_none() { 0 } else { (if al_eq(xa_air_v_op_tag(disp_op), sym("imm-i")) { xa_air_v_op_arg1(disp_op) } else { None }) });
         if (d.is_none() ||
             (!numberp(k)) ||
             (!numberp(sc)) ||
@@ -4654,5 +4649,40 @@ pub fn xa_air_opt_l_sr_void_inst(insts: Val, i: Val, n: Val, valtbl: Val, blocks
         xa_air_opt_l_sr_acc(insts, i, ins1, acc, chg, schg1),
         (if al_truthy(&(chg)) { chg } else { schg1 })
     )
+}
+
+/// Returns the logical complement key for an AIR-L integer comparison predicate key (`l.eq:`..`l.ugt:`), else nil.
+// local
+fn xa_air_opt_gvn_neg_l_key(key: Val) -> Val {
+    let n = key.len();
+    let p5 = (&key[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+    let p6 = if (n >= 6) {
+        (&key[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else {
+        ""
+    };
+    if (p5 == "l.eq:") {
+        concat("l.ne:", (&key[5..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else if (p5 == "l.ne:") {
+        concat("l.eq:", (&key[5..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else if (p5 == "l.lt:") {
+        concat("l.ge:", (&key[5..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else if (p5 == "l.ge:") {
+        concat("l.lt:", (&key[5..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else if (p5 == "l.le:") {
+        concat("l.gt:", (&key[5..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else if (p5 == "l.gt:") {
+        concat("l.le:", (&key[5..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else if (p6 == "l.ult:") {
+        concat("l.uge:", (&key[6..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else if (p6 == "l.uge:") {
+        concat("l.ult:", (&key[6..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else if (p6 == "l.ule:") {
+        concat("l.ugt:", (&key[6..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else if (p6 == "l.ugt:") {
+        concat("l.ule:", (&key[6..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else {
+        None
+    }
 }
 

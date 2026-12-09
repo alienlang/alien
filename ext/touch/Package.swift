@@ -9,8 +9,9 @@ let package = Package(
         .target(
             name: "AlienTouchCore",
             path: "core",
-            sources: ["am_codec.c", "am_layout.c", "am_reconcile.c", "am_reload.c",
-                      "am_runtime.c", "am_vm.c"],
+            sources: ["am_ambp_stream.c", "am_anim.c", "am_codec.c", "am_layout.c", "am_layout_v2.c",
+                      "am_primitives.c", "am_reconcile.c",
+                      "am_reload.c", "am_runtime.c", "am_vm.c"],
             publicHeadersPath: "."
         ),
         // SwiftPM enables -fobjc-arc for Clang targets on Darwin. Do not use

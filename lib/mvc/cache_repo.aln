@@ -15,7 +15,8 @@
     CacheRepoHandle cacherepohandle-table-id
     cache-repo-table-meta cache-repo-canonical-stns cache-repo-row-bound cache-repo-purge-page-rows
     cache-repo-start cache-repo-stop
-    cache-repo-test-kill-writer! cache-repo-test-writer-alive-p cache-repo-test-wal-split-counts)
+    cache-repo-test-kill-writer! cache-repo-test-writer-alive-p cache-repo-test-wal-split-counts
+    cache-repo-test-compact-order)
 
   (import result :as res)
   (import web.cache_core :as cc)
@@ -174,7 +175,7 @@
     (ekey str)
     (tns str)
     (val str)
-    (ttl-ms i64)
+    (deadline-ns i64)
     (shard wc/CachePersistShard))
 
   ;; Prepared single-row write operation with its WAL byte charge and original PendPut.
@@ -182,8 +183,8 @@
     (put PendPut)
     (pre (? mdl/RowPrecondition))
     (op mdl/RepoWriteOp)
-    (wal-bytes i64)
-    (is-insert bool))
+    (expired-op (? mdl/RepoWriteOp))
+    (wal-bytes i64))
 
   ;; Immutable writer configuration captured at spawn.
   (struct WriterCfg
@@ -196,11 +197,12 @@
     (flush-interval-ms i64)
     (purge-page-rows i64))
 
-  ;; Recursive writer loop state: pending puts keyed by ekey, arrival order list, and terminal-failed flag.
+  ;; Recursive writer loop state: pending puts keyed by ekey, arrival order list, terminal-failed flag, and flush deadline.
   (struct WriterSt
     (buf (map str PendPut))
     (order (list str))
-    (failed bool))
+    (failed bool)
+    (flush-deadline-ns i64))
 
   ;; Compute conservative staged WAL bytes for one put row and frame count (2 for insert, 1 for update).
   (def- put-wal-bytes ((row dbt/DbRow) (frames i64)) -> i64
@@ -249,7 +251,7 @@
   ;; Acknowledge every PendPut in buf with PersistFailed and return a clean terminal-failed WriterSt.
   (def- fail-all-buffered ((buf (map str PendPut)) (ks (list str))) -> WriterSt (!actors !try)
     (if (null ks)
-      (make-writerst (map) nil t)
+      (make-writerst (map) nil t 0)
       (let ((pp (get buf (car ks))))
         (if (not (null pp)) (wc/cache-persist-reply-failed! (pendput-shard pp) (pendput-seq pp)) nil)
         (fail-all-buffered buf (cdr ks)))))
@@ -264,18 +266,18 @@
           (wc/cache-persist-reply-failed! (pendput-shard pp) (pendput-seq pp)))
         (ack-staged-puts (cdr ps) ok))))
 
-  ;; Prepare one PendPut into a StagedPut via authoritative Writer lookup (insert vs update).
-  (def- prepare-one-put ((wc WriterCfg) (pp PendPut) (now-ms i64)) -> (res/Result StagedPut core/RepoErr) (!io !actors)
+  ;; Stage an insert or update at the original deadline translated from monotonic to Unix milliseconds.
+  (def- prepare-one-put ((wc WriterCfg) (pp PendPut) (wall-offset-ms i64)) -> (res/Result StagedPut core/RepoErr) (!io !actors)
     (let* ((tid (writercfg-tid wc))
            (ekey (pendput-ekey pp))
            (stns (cat (str (writercfg-sid wc)) ":" (pendput-tns pp)))
-           (exp-ms (fx+ now-ms (pendput-ttl-ms pp))))
+           (exp-ms (fx+ wall-offset-ms (fx/ (pendput-deadline-ns pp) 1000000))))
       (match (writer-lookup-key (writercfg-repo wc) tid ekey)
         ((res/Err e) (res/Err e))
         ((res/Ok opt)
          (if (null opt)
            (let ((row (make-cache-row 0 ekey stns (pendput-val pp) exp-ms 1)))
-             (res/Ok (make-stagedput pp nil (mdl/OpPutRow tid row tid) (put-wal-bytes row 2) t)))
+             (res/Ok (make-stagedput pp nil (mdl/OpPutRow tid row tid) nil (put-wal-bytes row 2))))
            (let* ((pk (dbt/dbrow-pk opt))
                   (rver (val-i64 (at (dbt/dbrow-vals opt) 5))))
              (if (fx>= rver (dbt/DB-I61-MAX))
@@ -284,59 +286,65 @@
                       (pver (if (fx> rver 0) rver -1))
                       (row (make-cache-row pk ekey stns (pendput-val pp) exp-ms nver))
                       (pre (mdl/make-rowprecondition tid pk pver 1 (dbt/DbBytes ekey))))
-                 (res/Ok (make-stagedput pp pre (mdl/OpPutRow tid row 0) (put-wal-bytes row 1) nil))))))))))
+                 (res/Ok (make-stagedput pp pre (mdl/OpPutRow tid row 0) (mdl/OpDelRow tid pk) (put-wal-bytes row 1)))))))))))
+
+  ;; Expired values are not flushed. An expired overwrite must still delete the superseded durable value.
+  (def- staged-op-at ((sp StagedPut) (now-ns i64)) -> (? mdl/RepoWriteOp)
+    (if (fx<= (pendput-deadline-ns (stagedput-put sp)) now-ns) (stagedput-expired-op sp) (stagedput-op sp)))
 
   ;; Retry a single conflicting insert once as an update after fresh authoritative lookup.
-  (def- retry-single-put ((wc WriterCfg) (pp PendPut) (now-ms i64)) -> (res/Result bool core/RepoErr) (!io !actors)
-    (match (prepare-one-put wc pp now-ms)
+  (def- retry-single-put ((wc WriterCfg) (pp PendPut) (wall-offset-ms i64)) -> (res/Result bool core/RepoErr) (!io !actors)
+    (match (prepare-one-put wc pp wall-offset-ms)
       ((res/Err e) (res/Err e))
-      ((res/Ok sp)
-       (let ((pres (let ((p (stagedput-pre sp))) (if (null p) nil (list p)))))
-         (match (mdl/repo-write-batch-solo (writercfg-repo wc) pres (list (stagedput-op sp)))
-           ((res/Ok _) (res/Ok t))
-           ((res/Err e) (res/Err e)))))))
+      ((res/Ok sp) (write-live-batch wc (list sp)))))
 
   ;; Retry each StagedPut individually after a batch RepoErrConflict (handles concurrent same-key insert once).
-  (def- retry-batch-individually ((wc WriterCfg) (ps (list StagedPut)) (now-ms i64)) -> (res/Result bool core/RepoErr) (!io !actors)
+  (def- retry-batch-individually ((wc WriterCfg) (ps (list StagedPut)) (wall-offset-ms i64)) -> (res/Result bool core/RepoErr) (!io !actors)
     (if (null ps)
       (res/Ok t)
-      (match (retry-single-put wc (stagedput-put (car ps)) now-ms)
+      (match (retry-single-put wc (stagedput-put (car ps)) wall-offset-ms)
         ((res/Err e) (res/Err e))
-        ((res/Ok _) (retry-batch-individually wc (cdr ps) now-ms)))))
+        ((res/Ok _) (retry-batch-individually wc (cdr ps) wall-offset-ms)))))
 
-  ;; Extract preconditions and ops from staged puts in order.
-  (def- collect-batch-args ((ps (list StagedPut)) (pres (list mdl/RowPrecondition)) (ops (list mdl/RepoWriteOp)))
+  ;; Extract preconditions and live ops in order, dropping expired inserts before the Writer call.
+  (def- collect-batch-args ((ps (list StagedPut)) (now-ns i64) (pres (list mdl/RowPrecondition)) (ops (list mdl/RepoWriteOp)))
       -> (pair (list mdl/RowPrecondition) (list mdl/RepoWriteOp))
     (if (null ps)
       (cons (reverse pres) (reverse ops))
-      (let* ((sp (car ps)) (p (stagedput-pre sp)))
-        (collect-batch-args (cdr ps) (if (null p) pres (cons p pres)) (cons (stagedput-op sp) ops)))))
+      (let* ((sp (car ps)) (p (stagedput-pre sp)) (op (staged-op-at sp now-ns)))
+        (if (null op) (collect-batch-args (cdr ps) now-ns pres ops)
+          (collect-batch-args (cdr ps) now-ns (if (null p) pres (cons p pres)) (cons op ops))))))
 
-  ;; Commit one WAL-budgeted solo batch of StagedPuts, retrying once on RepoErrConflict.
-  (def- commit-staged-batch ((wc WriterCfg) (ps (list StagedPut)) (now-ms i64)) -> (res/Result bool core/RepoErr) (!io !actors)
-    (if (null ps)
-      (res/Ok t)
-      (let ((args (collect-batch-args ps nil nil)))
+  ;; Sample expiry after staging, immediately before dispatching the live batch.
+  (def- write-live-batch ((wc WriterCfg) (ps (list StagedPut))) -> (res/Result bool core/RepoErr) (!io !actors)
+    (let ((args (collect-batch-args ps (net/acr-monotonic-ns) nil nil)))
+      (if (null (cdr args)) (res/Ok t)
         (match (mdl/repo-write-batch-solo (writercfg-repo wc) (car args) (cdr args))
           ((res/Ok _) (res/Ok t))
-          ((res/Err (core/RepoErrConflict _)) (retry-batch-individually wc ps now-ms))
           ((res/Err e) (res/Err e))))))
 
+  ;; Commit a WAL-budgeted solo batch, preserving the original deadlines if it has to be retried.
+  (def- commit-staged-batch ((wc WriterCfg) (ps (list StagedPut)) (wall-offset-ms i64)) -> (res/Result bool core/RepoErr) (!io !actors)
+    (match (write-live-batch wc ps)
+      ((res/Err (core/RepoErrConflict _)) (retry-batch-individually wc ps wall-offset-ms))
+      ((res/Err e) (res/Err e))
+      ((res/Ok _) (res/Ok t))))
+
   ;; Flush pending puts in order as solo Writer batches bounded by flush-batch rows and <= 16 MiB staged WAL bytes.
-  (def- flush-order-loop ((wc WriterCfg) (ks (list str)) (buf (map str PendPut)) (now-ms i64)
+  (def- flush-order-loop ((wc WriterCfg) (ks (list str)) (buf (map str PendPut)) (wall-offset-ms i64)
                           (cur (list StagedPut)) (cur-rows i64) (cur-bytes i64)) -> WriterSt (!io !actors !try)
     (if (null ks)
       (if (null cur)
-        (make-writerst (map) nil nil)
+        (make-writerst (map) nil nil 0)
         (let ((batch (reverse cur)))
-          (match (commit-staged-batch wc batch now-ms)
-            ((res/Ok _) (ack-staged-puts batch t) (make-writerst (map) nil nil))
-            ((res/Err _) (ack-staged-puts batch nil) (make-writerst (map) nil t)))))
+          (match (commit-staged-batch wc batch wall-offset-ms)
+            ((res/Ok _) (ack-staged-puts batch t) (make-writerst (map) nil nil 0))
+            ((res/Err _) (ack-staged-puts batch nil) (make-writerst (map) nil t 0)))))
       (let ((k (car ks)) (pp (get buf (car ks))))
         (if (null pp)
-          (flush-order-loop wc (cdr ks) buf now-ms cur cur-rows cur-bytes)
+          (flush-order-loop wc (cdr ks) buf wall-offset-ms cur cur-rows cur-bytes)
           (let ((buf1 (del buf k)))
-            (match (prepare-one-put wc pp now-ms)
+            (match (prepare-one-put wc pp wall-offset-ms)
               ((res/Err _)
                (ack-staged-puts (reverse cur) nil)
                (wc/cache-persist-reply-failed! (pendput-shard pp) (pendput-seq pp))
@@ -347,25 +355,53 @@
                           (or (fx>= cur-rows (writercfg-flush-batch wc))
                               (fx> (fx+ cur-bytes op-b) (PERSIST-MAX-BATCH-BYTES))))
                    (let ((batch (reverse cur)))
-                     (match (commit-staged-batch wc batch now-ms)
+                     (match (commit-staged-batch wc batch wall-offset-ms)
                        ((res/Ok _)
                         (ack-staged-puts batch t)
-                        (flush-order-loop wc (cdr ks) buf1 now-ms (list sp) 1 (fx+ (WAL-TXN-OVERHEAD) op-b)))
+                        (flush-order-loop wc (cdr ks) buf1 wall-offset-ms (list sp) 1 (fx+ (WAL-TXN-OVERHEAD) op-b)))
                        ((res/Err _)
                         (ack-staged-puts batch nil)
                         (wc/cache-persist-reply-failed! (pendput-shard pp) (pendput-seq pp))
                         (fail-all-buffered buf1 (map-keys buf1)))))
-                   (flush-order-loop wc (cdr ks) buf1 now-ms (cons sp cur) (fx+ cur-rows 1) (fx+ cur-bytes op-b)))))))))))
+                   (flush-order-loop wc (cdr ks) buf1 wall-offset-ms (cons sp cur) (fx+ cur-rows 1) (fx+ cur-bytes op-b)))))))))))
 
-  ;; Flush all buffered puts in wst using Writer's current wall-clock time.
+  ;; Keep only keys still present in live-map, preserving newest-first order and deduplicating.
+  (def- (compact-order-loop a) ((ks (list str)) (live (map str a)) (seen (map str bool)) (acc (list str))) -> (list str)
+    (if (null ks)
+      (reverse acc)
+      (let ((k (car ks)))
+        (if (and (has live k) (not (has seen k)))
+          (compact-order-loop (cdr ks) live (put seen k t) (cons k acc))
+          (compact-order-loop (cdr ks) live seen acc)))))
+
+  ;; Pure helper: prune order list after deletes/purges (clear when empty, compact when > 2x live buffer size).
+  (def- (prune-order a) ((live (map str a)) (ord (list str))) -> (list str)
+    (let ((n (len live)))
+      (cond
+        ((fx= n 0) nil)
+        ((fx> (len ord) (fx* 2 n)) (compact-order-loop ord live (map) nil))
+        (t ord))))
+
+  ;; Pure test helper verifying order clearing and compaction policy on live key set and arrival order.
+  (def cache-repo-test-compact-order ((live (map str bool)) (ord (list str))) -> (list str)
+    (prune-order live ord))
+
+  ;; Rebuild WriterSt after removing keys from buf: clear order and deadline when empty, compact stale keys on churn.
+  (def- writer-st-after-drop ((buf1 (map str PendPut)) (ord0 (list str)) (dl0 i64)) -> WriterSt
+    (if (fx= (len buf1) 0)
+      (make-writerst buf1 nil nil 0)
+      (make-writerst buf1 (prune-order buf1 ord0) nil dl0)))
+
+  ;; Translate shard deadlines using the Writer clock. Sampling monotonic time after the reply is conservative.
   (def- writer-flush-buf ((wc WriterCfg) (wst WriterSt)) -> WriterSt (!io !actors !try)
     (let ((buf (writerst-buf wst)))
       (if (fx= (len buf) 0)
-        (make-writerst (map) nil (writerst-failed wst))
+        (make-writerst (map) nil (writerst-failed wst) 0)
         (match (mdl/repo-now-ms (writercfg-repo wc))
           ((res/Err _) (fail-all-buffered buf (map-keys buf)))
           ((res/Ok now-ms)
-           (flush-order-loop wc (reverse (writerst-order wst)) buf now-ms nil 0 (WAL-TXN-OVERHEAD)))))))
+           (let ((offset (fx- now-ms (fx/ (net/acr-monotonic-ns) 1000000))))
+             (flush-order-loop wc (reverse (writerst-order wst)) buf offset nil 0 (WAL-TXN-OVERHEAD))))))))
 
   ;; Execute durable single-key delete: cancel buffered put of ekey, authoritative lookup, solo OpDelRow, ack.
   (def- writer-handle-del ((wc WriterCfg) (wst WriterSt) (seq i64) (ekey str) (sh wc/CachePersistShard))
@@ -383,14 +419,15 @@
            (fail-all-buffered buf1 (map-keys buf1)))
           ((res/Ok opt)
            (if (null opt)
-             (progn (wc/cache-persist-reply-done! sh seq) (make-writerst buf1 (writerst-order wst) nil))
+             (progn (wc/cache-persist-reply-done! sh seq)
+                    (writer-st-after-drop buf1 (writerst-order wst) (writerst-flush-deadline-ns wst)))
              (let* ((pk (dbt/dbrow-pk opt))
                     (rver (val-i64 (at (dbt/dbrow-vals opt) 5)))
                     (pre (list (mdl/make-rowprecondition tid pk rver 1 (dbt/DbBytes ekey)))))
                (match (mdl/repo-write-batch-solo (writercfg-repo wc) pre (list (mdl/OpDelRow tid pk)))
                  ((res/Ok _)
                   (wc/cache-persist-reply-done! sh seq)
-                  (make-writerst buf1 (writerst-order wst) nil))
+                  (writer-st-after-drop buf1 (writerst-order wst) (writerst-flush-deadline-ns wst)))
                  ((res/Err _)
                   (wc/cache-persist-reply-failed! sh seq)
                   (fail-all-buffered buf1 (map-keys buf1)))))))))))
@@ -443,15 +480,22 @@
         (match (purge-pages-loop wc stns)
           ((res/Ok _)
            (wc/cache-persist-reply-done! sh seq)
-           (make-writerst buf1 (writerst-order wst) nil))
+           (writer-st-after-drop buf1 (writerst-order wst) (writerst-flush-deadline-ns wst)))
           ((res/Err _)
            (wc/cache-persist-reply-failed! sh seq)
            (fail-all-buffered buf1 (map-keys buf1)))))))
 
   ;; Running per-shard writer actor loop handling puts, deletes, purges, periodic flushes, and idempotent Start.
   (def- writer-running-loop ((wc WriterCfg) (wst WriterSt)) -> bool (!io !actors !try)
-    (let* ((has-buf (fx> (len (writerst-buf wst)) 0))
-           (tmo (if has-buf (writercfg-flush-interval-ms wc) 1000)))
+    (let* ((has-buf0 (fx> (len (writerst-buf wst)) 0))
+           (dl0 (writerst-flush-deadline-ns wst))
+           (now0 (if has-buf0 (net/acr-monotonic-ns) 0))
+           (wst (if (and has-buf0 (fx> dl0 0) (fx>= now0 dl0)) (writer-flush-buf wc wst) wst))
+           (has-buf (fx> (len (writerst-buf wst)) 0))
+           (dl (writerst-flush-deadline-ns wst))
+           (tmo (if (and has-buf (fx> dl 0))
+                  (let ((rem (fx/ (fx- dl now0) 1000000))) (if (fx> rem 0) rem 0))
+                  1000)))
       (recv-match
         ((wc/PersistStop) t)
         ((wc/PersistWriterStart t1 rto)
@@ -460,16 +504,19 @@
              (wc/cache-writer-reply-started! rto (writercfg-gref wc) t1 (writercfg-sid wc) me)
              nil))
          (writer-running-loop wc wst))
-        ((wc/PersistPut seq ekey tns val ttl-ms sh)
+        ((wc/PersistPut seq ekey tns val deadline-ns sh)
          (if (writerst-failed wst)
            (progn (wc/cache-persist-reply-failed! sh seq) (writer-running-loop wc wst))
            (let* ((buf0 (writerst-buf wst))
                   (old (get buf0 ekey))
                   (_ (if (not (null old)) (wc/cache-persist-reply-done! (pendput-shard old) (pendput-seq old)) nil))
-                  (pp (make-pendput seq ekey tns val ttl-ms sh))
+                  (pp (make-pendput seq ekey tns val deadline-ns sh))
                   (buf1 (put buf0 ekey pp))
                   (ord1 (if (null old) (cons ekey (writerst-order wst)) (writerst-order wst)))
-                  (wst1 (make-writerst buf1 ord1 nil))
+                  (dl1 (if (fx> (writerst-flush-deadline-ns wst) 0)
+                         (writerst-flush-deadline-ns wst)
+                         (fx+ (net/acr-monotonic-ns) (fx* (writercfg-flush-interval-ms wc) 1000000))))
+                  (wst1 (make-writerst buf1 ord1 nil dl1))
                   (wst2 (if (fx>= (len buf1) (writercfg-flush-batch wc)) (writer-flush-buf wc wst1) wst1)))
              (writer-running-loop wc wst2))))
         ((wc/PersistDel seq ekey sh)
@@ -490,7 +537,7 @@
            (if (fx= t1 (writercfg-tok wc))
              (let (((me (pid wc/CachePersistMsg)) (self)))
                (wc/cache-writer-reply-started! rto (writercfg-gref wc) t1 (writercfg-sid wc) me)
-               (writer-running-loop wc (make-writerst (map) nil nil)))
+               (writer-running-loop wc (make-writerst (map) nil nil 0)))
              (writer-await-start-loop wc caller dl-ns)))
           ((:after 50) (writer-await-start-loop wc caller dl-ns))))))
 
@@ -503,7 +550,7 @@
     (sid i64)
     (key cc/CacheKey)
     (val str)
-    (rem-ms i64))
+    (exp-ms i64))
 
   ;; O(1)-memory accumulated state of the streaming [DB-I61-MIN, DB-I61-MAX] warm-start scan.
   (struct ScanAcc
@@ -540,7 +587,6 @@
            (mpk (if (or (not (pagework-has-rows pw)) (fx> pk (pagework-max-pk pw))) pk (pagework-max-pk pw)))
            (dec (if (null ck) nil (cc/cache-key-decode ck)))
            (expired (fx<= exp-ms now-ms))
-           (rem (if expired 0 (fx- exp-ms now-ms)))
            (pver (if (fx> rver 0) rver -1)))
       (cond
         ((fx>= pk (dbt/DB-I61-MAX))
@@ -566,7 +612,7 @@
              ((res/Err e) (res/Err e))
              ((res/Ok _)
               (res/Ok (make-pagework (pagework-del-pres pw) (pagework-del-ops pw)
-                        (cons (make-warmentry s1 dec val rem) (pagework-live pw)) t mpk)))))))))
+                        (cons (make-warmentry s1 dec val exp-ms) (pagework-live pw)) t mpk)))))))))
 
   ;; Classify all rows on a <= 3-row page sequentially.
   (def- classify-warm-rows ((repo mdl/MvcRepo) (h wc/CacheHandle) (tid i64) (now-ms i64)
@@ -578,13 +624,19 @@
         ((res/Err e) (res/Err e))
         ((res/Ok pw1) (classify-warm-rows repo h tid now-ms max-key max-val (cdr rows) pw1)))))
 
-  ;; Load a bounded <= 3-entry page into target shards immediately.
-  (def- load-warm-entries ((h wc/CacheHandle) (es (list WarmEntry))) -> bool (!io !actors !try)
-    (if (null es)
-      t
-      (let ((e (car es)))
-        (and (wc/cache-warm-load! h (warmentry-sid e) (warmentry-key e) (warmentry-val e) (warmentry-rem-ms e))
-             (load-warm-entries h (cdr es))))))
+  ;; Translate each persisted expiry just before sending. The shard subtracts its own install time from the deadline.
+  (def- load-warm-entries ((repo mdl/MvcRepo) (h wc/CacheHandle) (es (list WarmEntry))) -> bool (!io !actors !try)
+    (if (null es) t
+      (let ((e (car es)) (start-ns (net/acr-monotonic-ns)))
+        (match (mdl/repo-now-ms repo)
+          ((res/Err _) nil)
+          ((res/Ok now-ms)
+           (let ((exp (warmentry-exp-ms e)))
+             (and (or (fx<= exp now-ms)
+                      (let ((rem (fx- exp now-ms)))
+                        (wc/cache-warm-load-until! h (warmentry-sid e) (warmentry-key e) (warmentry-val e)
+                          (fx+ start-ns (fx* (if (fx> rem 2592000000) 2592000000 rem) 1000000)))))
+               (load-warm-entries repo h (cdr es)))))))))
 
   ;; Process one <= 3-row page: delete malformed/oversized/expired in one solo batch, mark dirty once, stream-load live.
   (def- process-warm-page ((repo mdl/MvcRepo) (h wc/CacheHandle) (tid i64) (tok i64) (now-ms i64)
@@ -615,7 +667,7 @@
                       ((not (car dirty-r))
                        (res/Err (make-scanfail "cache-repo: attach dirty failed" (or was-dirty (cdr dirty-r))
                                   (scanacc-loaded-any acc))))
-                      ((not (load-warm-entries h live))
+                      ((not (load-warm-entries repo h live))
                        (res/Err (make-scanfail "cache-repo: warm load failed" t t)))
                       (t
                        (res/Ok (make-scanacc (pagework-has-rows pw) (pagework-max-pk pw) t t))))))))))))))

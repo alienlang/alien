@@ -14,6 +14,7 @@
 (import acr_h2 :as h2)
 (import acr_h3 :as h3)
 (import web.types :as wt)
+(import web.html :as html)
 (import web.http_cond :as hc)
 (import web.static_bundle :as sb)
 (import web.server :as srv)
@@ -127,6 +128,7 @@
         (bad-get (srv/web-serialize-h1-response (head-len 5) nil t))
         (parts (srv/web-serialize-h1-parts (head-len 9) t t))
         (bad-parts (srv/web-serialize-h1-parts (head-len 9) nil t))
+        (asset-resp (wt/resp-with-header (wt/resp-asset-id 200 "logo.png") "cache-control" "public, max-age=31536000, immutable"))
         (eh (srv/web-serialize-h1-early-hints (wt/resp-with-early-hints (wt/resp-text 200 "x") (hints)))))
     (and (chk "serialize HEAD length" (match ok-len ((res/Ok w) (and (fx>= (string-find w "\r\ncontent-length: 1234\r\n" 0) 0)
                                                                      (string-eq-at w (fx- (len w) 4) "\r\n\r\n")))
@@ -137,6 +139,11 @@
                                                                               (equal (cdr p) "")))
                                                   (_ nil)))
          (chk "parts RespHeadLen on GET fails closed" (res/err-p bad-parts))
+         (chk "serialize RespAssetId on GET/HEAD fails closed"
+           (and (res/err-p (srv/web-serialize-h1-response asset-resp nil t))
+                (res/err-p (srv/web-serialize-h1-response asset-resp t nil))
+                (res/err-p (srv/web-serialize-h1-parts asset-resp nil t))
+                (res/err-p (srv/web-serialize-h1-parts asset-resp t nil))))
          (chk "103 block" (equal eh (cat "HTTP/1.1 103 Early Hints\r\nlink: </app.css>; rel=preload; as=style\r\n"
                                          "link: </app.js>; rel=preload; as=script\r\n\r\n")))
          (chk "no 103 for 404" (equal (srv/web-serialize-h1-early-hints (wt/resp-with-early-hints (wt/resp-text 404 "x") (hints))) ""))
@@ -195,16 +202,26 @@
                                    (null (hc/content-range-unsatisfied-parse "byte */5"))
                                    (null (hc/content-range-unsatisfied-parse ""))))))
 
-;; HEAD on H3 frames content-length from the GET length except on 204 and 304 (RFC 9110 8.3.6 / 15.4.5).
+;; HEAD and bodyless 204/304 on H3 match RFC 9110 6.4.1 / 8.6 and Lean W75-M1 serializeH3.
 (def- test-h3-finalize-units () -> bool
   (let ((ok (h3s/h3-finalize-resp-for (head-len 10) "" t))
         (nc (h3s/h3-finalize-resp-for (wt/make-webresp 204 nil nil (wt/RespHeadLen 10) nil) "" t))
         (nm (h3s/h3-finalize-resp-for (wt/make-webresp 304 nil nil (wt/RespHeadLen 10) nil) "" t))
-        (nb (h3s/h3-finalize-resp-for (wt/make-webresp 304 (list (cons "etag" "\"v\"")) nil (wt/RespBytes "") nil) "" t)))
+        (nb (h3s/h3-finalize-resp-for (wt/make-webresp 304 (list (cons "etag" "\"v\"")) nil (wt/RespBytes "") nil) "" t))
+        (g204-fast (h3s/h3-finalize-resp (wt/resp-text 204 "leak-fast") ""))
+        (g304-fast (h3s/h3-finalize-resp (wt/resp-json 304 "{\"leak\":1}") ""))
+        (g204-slow (h3s/h3-finalize-resp (wt/resp-bytes 204 "application/octet-stream" "leak-slow") "h3=\":443\""))
+        (g304-slow (h3s/h3-finalize-resp-for (wt/resp-bytes 304 "application/octet-stream" "leak-304") "" nil))
+        (g204-html (h3s/h3-finalize-resp (wt/resp-html-safe 204 nil (html/html-render-safe (html/h-el 'p nil (list (html/h-text "no-body"))))) "")))
     (and (chk "H3 HEAD 200 keeps content-length" (equal (h3-cl ok) "10"))
          (chk "H3 HEAD 204 has no content-length" (and (fx= (h3/h3response-status nc) 204) (equal (h3-cl nc) "")))
          (chk "H3 HEAD 304 has no content-length" (and (fx= (h3/h3response-status nm) 304) (equal (h3-cl nm) "")))
-         (chk "H3 HEAD 304 bytes has no content-length" (and (fx= (h3/h3response-status nb) 304) (equal (h3-cl nb) ""))))))
+         (chk "H3 HEAD 304 bytes has no content-length" (and (fx= (h3/h3response-status nb) 304) (equal (h3-cl nb) "")))
+         (chk "H3 GET 204 fast path suppresses body" (and (fx= (h3/h3response-status g204-fast) 204) (equal (h3/h3response-body g204-fast) "")))
+         (chk "H3 GET 304 fast path suppresses body" (and (fx= (h3/h3response-status g304-fast) 304) (equal (h3/h3response-body g304-fast) "")))
+         (chk "H3 GET 204 slow path suppresses body" (and (fx= (h3/h3response-status g204-slow) 204) (equal (h3/h3response-body g204-slow) "")))
+         (chk "H3 GET 304 slow path suppresses body" (and (fx= (h3/h3response-status g304-slow) 304) (equal (h3/h3response-body g304-slow) "")))
+         (chk "H3 GET 204 html suppresses body" (and (fx= (h3/h3response-status g204-html) 204) (equal (h3/h3response-body g204-html) ""))))))
 
 ;; Static bundle 206 / 416 / If-Range behavior and shared-parser parity.
 (def- test-static-range () -> bool

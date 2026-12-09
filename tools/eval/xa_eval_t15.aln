@@ -245,7 +245,7 @@
     (let* ((rec (xae-t15-parse-record texpr))
            (fields (at rec 1))
            (rvar (at rec 2)))
-      (if (and (not (null rvar)) (not (has tpset rvar)))
+      (if (and (not (null rvar)) (not (xae-lr-tp-p tpset rvar)))
         (xae-raise (cat "Type error: row variable " rvar " is not declared in the header"))
         (xae-t15-validate-rec-fields fields smap tpset effset depth)))))
 
@@ -1074,7 +1074,7 @@
      (let ((ctor (string-downcase (str (car p)))))
        (if (xae-t15-record-head-p ctor)
          (xae-raise "Impl error: a structural record type cannot be an impl target; wrap it in a struct")
-         (bind (kind arity) (xae-t15-par-ctor ctor smap)
+         (bind (kind arity) (xae-impl-par-ctor ctor smap)
            (cond
              ((equal kind "")
               (xae-raise (cat "Impl error: invalid target type " (xae-format-sexp p) " for trait " tname)))
@@ -1085,12 +1085,6 @@
               (bind (vars seen2) (xae-t15-parse-ctor-vars (cdr p) tpset tname seen nil)
                 (values (vec 'ctor ctor vars) seen2 t))))))))
     (t (xae-raise (cat "Impl error: invalid target type " (xae-format-sexp p) " for trait " tname)))))
-
-;; Supported constructor heads for parameterized impls (`list`, `vec`, `pvec`, `pair`, `?`, generic struct/ADT).
-(def- xae-t15-par-ctor ((ctor str) smap)
-  (cond
-    ((or (equal ctor "pvec") (equal ctor "?")) (values ctor 1))
-    (t (xae-impl-par-ctor ctor smap))))
 
 ;; Validates constructor pattern arguments are distinct impl type variables.
 (def- xae-t15-parse-ctor-vars (args tpset (tname str) seen acc)

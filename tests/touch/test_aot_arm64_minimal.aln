@@ -21,6 +21,7 @@
 (import touch.aot_arm64 :as aa)
 (import touch.fe :as fe)
 (import touch.proto_ids :as p)
+(import str :as s)
 
 ;; Build a synthetic trivial empty-body MirMod with init/update/view that
 ;; are each a single MENil body. No user types, no capability bits, no
@@ -251,13 +252,17 @@
          (rc-ios (aa/aot-arm64-compile-src src-c "counter_app" (aa/TgtIosArm64) 0))
          (rc-and (aa/aot-arm64-compile-src src-c "counter_app" (aa/TgtAndroidArm64) 0))
          (src-ap (read-file "examples/alienpic/alienpic.aln"))
-         (rap-ios (aa/aot-arm64-compile-src src-ap "alienpic_app" (aa/TgtIosArm64) 1))
-         (rap-and (aa/aot-arm64-compile-src src-ap "alienpic_app" (aa/TgtAndroidArm64) 1)))
+         ;; Use the production benchmark prefix so local symbol strings use the same budget.
+         (rap-ios (aa/aot-arm64-compile-src src-ap "am_aot" (aa/TgtIosArm64) 1))
+         (rap-and (aa/aot-arm64-compile-src src-ap "am_aot" (aa/TgtAndroidArm64) 1))
+         (macho-size (len (aa/aot-arm64-ok-bytes rap-ios))))
     (cond
       ((or (aa/aot-arm64-err? r1) (aa/aot-arm64-err? r2)
            (aa/aot-arm64-err? rc-ios) (aa/aot-arm64-err? rc-and)
            (aa/aot-arm64-err? rap-ios) (aa/aot-arm64-err? rap-and))
        (progn (print "[FAIL] Milestone 2 full MIR lowering returned error") 1))
+      ((> macho-size 86000)
+       (progn (print (cat "[FAIL] AlienPic Mach-O exceeds 86000 B: " (str macho-size))) 1))
       (t
        (let ((f1 (assert-u32 "counter ios Mach-O magic" (aa/aot-arm64-ok-bytes rc-ios) 0 4277009103))
              (f2 (assert-u16 "counter android ELF EM_AARCH64" (aa/aot-arm64-ok-bytes rc-and) 18 183))
@@ -265,7 +270,7 @@
              (f4 (assert-u16 "alienpic android ELF EM_AARCH64" (aa/aot-arm64-ok-bytes rap-and) 18 183)))
          (if (= (+ f1 (+ f2 (+ f3 f4))) 0)
            (progn (print (cat "[PASS] Milestone 2 full MIR lowering (counter + 3-screen alienpic: ios="
-                              (cat (str (len (aa/aot-arm64-ok-bytes rap-ios)))
+                              (cat (str macho-size)
                                    (cat "B, android="
                                         (cat (str (len (aa/aot-arm64-ok-bytes rap-and))) "B)")))))
                   0)
@@ -333,6 +338,47 @@
       (assert-u64 "elf schema_desc st_size=3" (aa/aot-arm64-ok-bytes r4) (+ 208 (+ (* 7 24) 16)) 3)
       (progn (print "[FAIL] MirMod metadata validation check failed") 1))))
 
+;; Assert Wave 19A leaf ARM64 stubs (STUB-STRUCT-PRED cid>=0 & cid<0, STUB-FREEZE,
+;; STUB-MK-VNODE argc 2..6) compile deterministically on both iOS Mach-O and Android ELF64
+;; with zero external am_rt_struct_pred symbol reference.
+(def- check-w19a-stubs () -> i64 (!io)
+  (let* ((src (cat "(caps log haptic)\n"
+                   "(data Act (Inc (d i64)) (Reset))\n"
+                   "(struct State (n i64) (s str))\n"
+                   "(def init () -> State (make-State (freeze 42) (freeze \"hi\")))\n"
+                   "(def update ((s State) (ev Event))\n"
+                   "  (let* ((a (Inc 7)) (r (Reset))\n"
+                   "         (d (+ (if (act-p a) 10 0) (+ (if (Inc-p a) 5 0) (if (Inc-p r) 99 (if (act-p 123) 99 1))))))\n"
+                   "    (cons (make-State (+ (State-n s) d) (freeze (str-cat (State-s s) \"!\")))\n"
+                   "          (vec (make-effect 2 \"ok\") (make-effect 3 \"light\")))))\n"
+                   "(def view ((s State))\n"
+                   "  (let ((x nil))\n"
+                   "    (freeze (v-node 1 1 x x (vec (v-node 0 2 x x x x nil)) nil nil))))\n"))
+         (fr (fe/fe-compile src)))
+    (match fr
+      ((fe/FeErr _ m)
+       (progn (print (cat "[FAIL] w19a stubs fe-compile: " m)) 1))
+      ((fe/FeOk m)
+       (let* ((i1 (aa/aot-arm64-emit-obj m "w19a" (aa/TgtIosArm64) (aa/AM-ARM64-PROFILE-WAVE3-V1)))
+              (i2 (aa/aot-arm64-emit-obj m "w19a" (aa/TgtIosArm64) (aa/AM-ARM64-PROFILE-WAVE3-V1)))
+              (a1 (aa/aot-arm64-emit-obj m "w19a" (aa/TgtAndroidArm64) (aa/AM-ARM64-PROFILE-WAVE3-V1)))
+              (a2 (aa/aot-arm64-emit-obj m "w19a" (aa/TgtAndroidArm64) (aa/AM-ARM64-PROFILE-WAVE3-V1))))
+         (cond
+           ((or (aa/aot-arm64-err? i1) (aa/aot-arm64-err? i2) (aa/aot-arm64-err? a1) (aa/aot-arm64-err? a2))
+            (progn (print "[FAIL] w19a stubs ARM64 emit failed") 1))
+           ((or (not (equal (aa/aot-arm64-ok-bytes i1) (aa/aot-arm64-ok-bytes i2)))
+                (not (equal (aa/aot-arm64-ok-bytes a1) (aa/aot-arm64-ok-bytes a2))))
+            (progn (print "[FAIL] w19a stubs ARM64 non-deterministic") 1))
+           ((or (s/contains (aa/aot-arm64-ok-bytes i1) "am_rt_struct_pred")
+                (s/contains (aa/aot-arm64-ok-bytes a1) "am_rt_struct_pred"))
+            (progn (print "[FAIL] w19a stubs unexpectedly referenced external am_rt_struct_pred") 1))
+           (t
+            (progn
+              (print (cat "[PASS] w19a ARM64 stubs (STUB-STRUCT-PRED/FREEZE/MK-VNODE): ios="
+                          (str (len (aa/aot-arm64-ok-bytes i1))) "B, android="
+                          (str (len (aa/aot-arm64-ok-bytes a1))) "B, 0 external struct_pred relocs"))
+              0))))))))
+
 ;; Top-level test driver: emit for every (target, profile) combination.
 (def- run-all () -> i64 (!io !fs-ro)
   (let* ((f1 (check-one "ios-legacy" (aa/TgtIosArm64)
@@ -354,8 +400,9 @@
                 (aa/TgtAndroidArm64) 0 128))
          (f11 (check-surface-profile "android-wave3 companion @128"
                 (aa/TgtAndroidArm64) 1 128))
-         (f12 (check-mirmod-metadata)))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 f12)))))))))))))
+         (f12 (check-mirmod-metadata))
+         (f13 (check-w19a-stubs)))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 f13))))))))))))))
 
 ;; Entry point: discard SCRATCH_DIR arg if supplied; exit 0 on all-pass.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro)

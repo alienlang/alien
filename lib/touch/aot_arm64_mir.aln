@@ -351,14 +351,22 @@
                     (s13 (em/emit-cbz s12 0 nil false-lbl)))
                (em/LowOk (em/bind-lbl s13 eq-ok))))))))))
 
-  ;; True iff the last emitted word is an unconditional branch (FixB at wlen-1).
-  (def- ends-with-uncond-b? ((st em/FnEmit)) -> bool
-    (let ((fxs (em/fnemit-lfix st)))
-      (if (null fxs)
-        nil
-        (match (car fxs)
-          ((em/FixB wi _) (= wi (- (em/fnemit-wlen st) 1)))
-          (_ nil)))))
+  ;; Prove the tail arm cannot reach its join. The last emitted opcode alone
+  ;; is insufficient: another branch may land just after it.
+  (def- tail-exits? ((e fe/MirExpr)) -> bool
+    (match e
+      ((fe/METrap _) t)
+      ((fe/MECall _ _ _ _ self-tail) self-tail)
+      ((fe/MELet _ body) (tail-exits? body))
+      ((fe/MEIf _ a b) (and (tail-exits? a) (tail-exits? b)))
+      ((fe/MEProgn es) (progn-tail-exits? es))
+      (_ nil)))
+
+  ;; Only the final progn expression inherits the arm's tail position.
+  (def- progn-tail-exits? ((es (list fe/MirExpr))) -> bool
+    (cond ((null es) nil)
+          ((null (cdr es)) (tail-exits? (car es)))
+          (t (progn-tail-exits? (cdr es)))))
 
   (def- lower-if ((ce fe/MirExpr) (te fe/MirExpr) (ee fe/MirExpr)
                   (env (list (pair str em/VarLoc))) (st em/FnEmit) (in-tail bool)) -> em/LowRes
@@ -370,7 +378,7 @@
          (match (lower-expr te env s3 in-tail)
            ((em/LowErr c m) (em/LowErr c m))
            ((em/LowOk s4)
-            (let* ((dead-jmp (and in-tail (ends-with-uncond-b? s4)))
+            (let* ((dead-jmp (and in-tail (tail-exits? te)))
                    (s5 (em/bind-lbl (if dead-jmp s4 (em/emit-b s4 end-lbl)) else-lbl)))
               (match (lower-expr ee env s5 in-tail)
                 ((em/LowErr c m) (em/LowErr c m))
@@ -393,9 +401,10 @@
          (em/LowOk (em/bind-lbl s1 done-lbl))
          (lower-and-loop (cdr es) env (em/emit-br-falsy s1 done-lbl) done-lbl)))))
 
+  ;; Empty `(or)` evaluates to AM_NIL (1), matching bytecode LOAD_NIL, aot_c11, and aot_wasm32.
   (def- lower-or ((es (list fe/MirExpr)) (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
     (cond
-      ((null es) (em/LowOk (em/emit-w st (enc/ins-movz 0 9 0))))
+      ((null es) (em/LowOk (em/emit-w st (enc/ins-movz 0 1 0))))
       ((null (cdr es)) (lower-expr (car es) env st nil))
       (t
        (let ((r1 (em/alloc-lbl st)))
@@ -545,11 +554,8 @@
               (ar (em/alloc-var s1))
               (obj-loc (cdr ar))
               (s2 (em/emit-store-loc (car ar) 0 obj-loc))
-              (s3 (em/emit-w s2 (enc/ins-mov 1 0)))
-              (s4 (em/emit-w s3 (enc/ins-mov 0 19)))
-              (s5 (em/emit-w s4 (enc/ins-mov 2 20)))
-              (s6 (em/emit-call-ext s5 "am_rt_struct_tag_of"))
-              (s7 (em/emit-err-check s6))
+              (s6 (em/emit-call-fn s2 (stubs/STUB-STRUCT-TAG-OF)))
+              (s7 (em/emit-err-w1 s6))
               (lr (alloc-n-lbls s7 (len arms) nil))
               (s8 (car lr)) (arm-lbls (cdr lr))
               (er (em/alloc-lbl s8))
@@ -649,7 +655,22 @@
            (s7 (em/emit-w s6 (enc/ins-cneg 10 10 (enc/cc-lt)))))
       (em/emit-w s7 (enc/ins-lsl3 0 10))))
 
-  ;; Lower MEBinOp with immediate ADDS/SUBS, power-of-2 LSL/CNEG+AND, and atom fast paths.
+  ;; Prefer the constant-divisor paths without changing dividend evaluation or traps.
+  (def- lower-divmod ((op str) (lhs fe/MirExpr) (rhs fe/MirExpr) (is-mod bool)
+                      (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
+    (match rhs
+      ((fe/MEInt d)
+       (let* ((k (if is-mod (opt/pow2-shift d) -1))
+              (magic (and (>= d 3) (<= d 10000) (not (= (fxand d (- d 1)) 0)))))
+         (if (or (> k 0) magic)
+           (match (lower-expr lhs env st nil)
+             ((em/LowErr c m) (em/LowErr c m))
+             ((em/LowOk s1) (em/LowOk (if (> k 0) (emit-inline-mod-pow2 s1 k)
+                                         (em/emit-signed-const-divmod s1 d is-mod)))))
+           (lower-binop-pair op lhs rhs env st))))
+      (_ (lower-binop-pair op lhs rhs env st))))
+
+  ;; Lower MEBinOp with immediate ADDS/SUBS, constant arithmetic, and atom fast paths.
   (def- lower-binop ((op str) (lhs fe/MirExpr) (rhs fe/MirExpr)
                      (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
     (let ((is-add (equal op "+"))
@@ -694,15 +715,9 @@
                    (lower-binop-pair op lhs rhs env st))))
               (_ (lower-binop-pair op lhs rhs env st))))))
         ((or (equal op "%") (equal op "mob-mod-trunc"))
-         (match rhs
-           ((fe/MEInt v)
-            (let ((k (opt/pow2-shift v)))
-              (if (and (>= k 1) (<= k 12))
-                (match (lower-expr lhs env st nil)
-                  ((em/LowErr c m) (em/LowErr c m))
-                  ((em/LowOk s1) (em/LowOk (emit-inline-mod-pow2 s1 k))))
-                (lower-binop-pair op lhs rhs env st))))
-           (_ (lower-binop-pair op lhs rhs env st))))
+         (lower-divmod op lhs rhs t env st))
+        ((or (equal op "/") (equal op "mob-div-trunc"))
+         (lower-divmod op lhs rhs nil env st))
         (t (lower-binop-pair op lhs rhs env st)))))
 
   ;; Inline exact 59-bit signed multiply: x1 * x0 -> x0 (traps INVALID / OVERFLOW).
@@ -800,15 +815,19 @@
                  (u3 (em/emit-w u2 (enc/ins-asr3 1 0)))
                  (u6 (em/emit-call-fn u3 (stubs/STUB-STR-FROM-INT))))
             (em/LowOk (em/emit-err-tbz u6 1))))))
-      ((or (equal op "byte-len") (equal op "codepoints"))
+      ((equal op "byte-len")
        (match (lower-expr (car args) env st nil)
          ((em/LowErr c m) (em/LowErr c m))
          ((em/LowOk s1)
-          (let* ((sym (if (equal op "byte-len") "am_rt_str_byte_len" "am_rt_str_codepoints"))
-                 (t1 (em/emit-w s1 (enc/ins-mov 1 0)))
+          (em/LowOk (em/emit-err-w1 (em/emit-call-fn s1 (stubs/STUB-STR-BYTE-LEN)))))))
+      ((equal op "codepoints")
+       (match (lower-expr (car args) env st nil)
+         ((em/LowErr c m) (em/LowErr c m))
+         ((em/LowOk s1)
+          (let* ((t1 (em/emit-w s1 (enc/ins-mov 1 0)))
                  (t2 (em/emit-w t1 (enc/ins-mov 0 19)))
                  (t3 (em/emit-w t2 (enc/ins-mov 2 20)))
-                 (t4 (em/emit-call-ext t3 sym))
+                 (t4 (em/emit-call-ext t3 "am_rt_str_codepoints"))
                  (t5 (em/emit-err-check t4)))
             (em/LowOk (em/emit-w t5 (enc/ins-lsl3 0 0)))))))
       ((equal op "slice")
@@ -861,11 +880,7 @@
        (match (lower-expr (car args) env st nil)
          ((em/LowErr c m) (em/LowErr c m))
          ((em/LowOk s1)
-          (let* ((t1 (em/emit-w s1 (enc/ins-mov 1 0)))
-                 (t2 (em/emit-w t1 (enc/ins-mov 0 19)))
-                 (t3 (em/emit-w t2 (enc/ins-mov 2 20)))
-                 (t4 (em/emit-call-ext t3 "am_rt_freeze")))
-            (em/LowOk (em/emit-err-check t4))))))
+          (em/LowOk (em/emit-err-w1 (em/emit-call-fn s1 (stubs/STUB-FREEZE)))))))
       ((equal op "vec-len")
        (match (lower-expr (car args) env st nil)
          ((em/LowErr c m) (em/LowErr c m))
@@ -1112,6 +1127,49 @@
                        (t4 (em/emit-call-fn t2 fn-idx)))
                   (em/LowOk (em/set-slot (em/emit-err-w1 t4) saved)))))))))))
 
+  ;; Alias an immutable variable home, or stage a computed argument before evaluating the next.
+  (def- lower-inline-arg ((a fe/MirExpr) (env (list (pair str em/VarLoc))) (st em/FnEmit))
+      -> (res/Result (pair em/FnEmit em/VarLoc) (pair i64 str))
+    (match a
+      ((fe/MEVar name)
+       (match (lookup-var env name)
+         ((res/Some loc) (res/Ok (cons st loc)))
+         ((res/None) (res/Err (cons (p/AM-ERR-VERIFY) (cat "aot_arm64: unbound var " name))))))
+      (_
+       (match (lower-expr a env st nil)
+         ((em/LowErr c m) (res/Err (cons c m)))
+         ((em/LowOk s1)
+          (let ((ar (em/alloc-var s1)))
+            (res/Ok (cons (em/emit-store-loc (car ar) 0 (cdr ar)) (cdr ar)))))))))
+
+  ;; Keep argument evaluation in caller scope, and build a separate lexical scope
+  ;; for the callee. Bounds and fuel are tested only after the last argument.
+  (def- lower-inline-body ((args (list fe/MirExpr)) (ps (list fe/MirParam)) (body fe/MirExpr)
+                           (env (list (pair str em/VarLoc))) (locals (list (pair str em/VarLoc)))
+                           (st em/FnEmit) (in-tail bool)) -> em/LowRes
+    (if (null args)
+      (match (lower-expr body (reverse locals) (em/emit-inline-entry st) nil)
+        ((em/LowErr c m) (em/LowErr c m))
+        ((em/LowOk s1)
+         ;; Match the internal call's sticky status before evaluating a sibling.
+         (em/LowOk (if in-tail s1 (em/emit-err-w1 (emit-success-status s1))))))
+      (match (lower-inline-arg (car args) env st)
+        ((res/Err e) (em/LowErr (car e) (cdr e)))
+        ((res/Ok ar)
+         (lower-inline-body (cdr args) (cdr ps) body env
+           (cons (cons (fe/mirparam-name (car ps)) (cdr ar)) locals) (car ar) in-tail)))))
+
+  ;; Use bounded leaves only for regular internal calls with matching arity.
+  (def- lower-internal-call ((idx i64) (args (list fe/MirExpr)) (self-tail bool)
+                             (env (list (pair str em/VarLoc))) (st em/FnEmit) (in-tail bool)) -> em/LowRes
+    (let* ((leaves (em/modpool-inline-leaves (em/fnemit-pool st)))
+           (f (get leaves idx)))
+      (if (or self-tail (null f) (not (= (len args) (len (fe/mirfn-params f)))))
+        (lower-call idx args self-tail env st in-tail)
+        (match (lower-inline-body args (fe/mirfn-params f) (opt/fold-expr (fe/mirfn-body f)) env nil st in-tail)
+          ((em/LowErr c m) (em/LowErr c m))
+          ((em/LowOk s1) (em/LowOk (em/restore-scope s1 (em/fnemit-cur-slot st) (em/fnemit-reg-mask st))))))))
+
   ;; Master recursive expression lowerer: result always lands in x0.
   (def- lower-expr ((e fe/MirExpr) (env (list (pair str em/VarLoc)))
                     (st em/FnEmit) (in-tail bool)) -> em/LowRes
@@ -1171,11 +1229,8 @@
          ((em/LowErr c m) (em/LowErr c m))
          ((em/LowOk s1)
           (if (= fidx 255)
-            (let* ((t1 (em/emit-w s1 (enc/ins-mov 1 0)))
-                   (t2 (em/emit-w t1 (enc/ins-mov 0 19)))
-                   (t3 (em/emit-w t2 (enc/ins-mov 2 20)))
-                   (t4 (em/emit-call-ext t3 "am_rt_struct_tag_of"))
-                   (t5 (em/emit-err-check t4)))
+            (let* ((t4 (em/emit-call-fn s1 (stubs/STUB-STRUCT-TAG-OF)))
+                   (t5 (em/emit-err-w1 t4)))
               (em/LowOk (em/emit-w t5 (enc/ins-lsl3 0 0))))
             (let* ((t1 (em/emit-imm64 s1 1 fidx))
                    (t2 (em/emit-call-fn t1 (stubs/STUB-STRUCT-GET))))
@@ -1184,12 +1239,13 @@
        (match (lower-expr obj env st nil)
          ((em/LowErr c m) (em/LowErr c m))
          ((em/LowOk s1)
-          (let* ((t1 (em/emit-w s1 (enc/ins-mov 1 0)))
-                 (t2 (em/emit-w t1 (enc/ins-mov 0 19)))
-                 (t3 (em/emit-imm64 t2 2 (opt/runtime-struct-tag tidx cid)))
-                 (t4 (em/emit-w t3 (enc/ins-mov 3 20)))
-                 (t5 (em/emit-call-ext t4 "am_rt_struct_pred")))
-            (em/LowOk (em/emit-err-check t5))))))
+          (let* ((sh (if (< cid 0) 16 0))
+                 (tag (opt/runtime-struct-tag tidx (if (< cid 0) 0 cid)))
+                 (exp (fxshr tag sh))
+                 (t1 (em/emit-imm64 s1 1 exp))
+                 (t2 (em/emit-imm64 t1 2 sh))
+                 (t3 (em/emit-call-fn t2 (stubs/STUB-STRUCT-PRED))))
+            (em/LowOk (em/emit-err-w1 t3))))))
       ((fe/MEMkVNode kind key props binds children style extra)
        (let* ((exs (opt/trim-vnode-args kind key props binds children style extra))
               (saved (em/fnemit-cur-slot st))
@@ -1204,7 +1260,7 @@
                    (t3 (em/emit-call-fn t2 (stubs/STUB-MK-VNODE))))
               (em/LowOk (em/set-slot (em/emit-err-tbz t3 2) saved)))))))
       ((fe/MECall _ fn-idx args _ is-self-tail)
-       (lower-call fn-idx args is-self-tail env st in-tail))
+       (lower-internal-call fn-idx args is-self-tail env st in-tail))
       ((fe/METrap code) (em/LowOk (em/emit-trap st code)))))
 
   ;; ---------------------------------------------------------------------------
@@ -1248,9 +1304,9 @@
            (has-tail (opt/expr-has-self-tail? body-opt))
            (has-call (opt/expr-has-call? body-opt))
            (init-cf (if no-tbz 16 0))
-           ;; Labels 0..10 reserved; dynamic labels start at 11.
+           ;; Labels 0..11 reserved; dynamic labels start at 12.
            ;; Label 0 = self-tail fuel backedge falling straight into label 9 (1 branch/iter).
-           (st0 (em/make-fnemit nil 0 base-widx 11 (map) nil nil nil stack-np stack-np pmask pmask init-cf np mp))
+           (st0 (em/make-fnemit nil 0 base-widx 12 (map) nil nil nil stack-np stack-np pmask pmask init-cf np mp))
            (st1 (if has-tail
                   (let* ((t0 (em/bind-lbl st0 0))
                          (t1 (em/emit-w t0 (enc/ins-ldr-x 9 19 11)))
@@ -1267,11 +1323,13 @@
            (let* ((st-body (emit-success-status st-raw))
                   (used-r (em/fnemit-used-regs st-body))
                   (slots-bytes (opt/align16 (* (em/fnemit-max-slot st-body) 8)))
+                  (has-inline (em/has-inline-entry? st-body))
+                  (save-locals (or has-inline (> slots-bytes 0)))
                   ;; Internal functions share x19/x20, so omit that pair from the save area.
-                  (frame-bytes (+ slots-bytes (- (opt/save-area-bytes slots-bytes used-r) 16)))
+                  (frame-bytes (+ slots-bytes (- (opt/save-area-bytes save-locals used-r) 16)))
                   (p0 (em/make-fnemit nil 0 base-widx 100 (map) nil nil nil 0 0 0 0 0 np (em/fnemit-pool st-body)))
                   (p1 (em/emit-sp-adj p0 frame-bytes t))
-                  (p2 (em/emit-save-regs p1 slots-bytes used-r))
+                  (p2 (em/emit-save-regs p1 slots-bytes used-r save-locals))
                   (p5 (if (> (em/fnemit-max-slot st-body) 0) (em/emit-w p2 (enc/ins-add-imm 21 31 0)) p2))
                   (p6 (if (<= np 5) (emit-mov-regs-to-params p5 1 0 np) (emit-copy-argv p5 0 np)))
                   (p7 (em/emit-w p6 (enc/ins-ldr-x 9 19 11)))
@@ -1286,7 +1344,10 @@
                            (em/emit-w q3 (enc/ins-str-w 9 19 21)))
                          (let ((q1 (em/emit-w p11 (enc/ins-cmp-w-imm 9 255))))
                            (em/emit-bcond q1 (enc/cc-hi) 8))))
-                  (p16 (if has-tail (em/emit-b p15 9) p15))
+                  ;; Logical depth is constant across self-tail iterations, and any
+                  ;; real BL preserves x22. Snapshot the stack-limit test once.
+                  (p-limit (if has-inline (em/emit-w p15 (enc/ins-sub-w-imm 22 9 256)) p15))
+                  (p16 (if has-tail (em/emit-b p-limit 9) p-limit))
                   (pro-len (em/fnemit-wlen p16))
                   (epi-start (+ pro-len (em/fnemit-wlen st-body)))
                   (e0 (em/make-fnemit nil epi-start base-widx 200 (map) nil nil nil 0 0 0 0 0 np (em/fnemit-pool p16)))
@@ -1297,7 +1358,7 @@
                           (em/emit-w q2 (enc/ins-str-w 9 19 21)))
                         e1))
                   (e5 (em/bind-lbl e4 2))
-                  (e6 (em/emit-restore-regs e5 slots-bytes used-r))
+                  (e6 (em/emit-restore-regs e5 slots-bytes used-r save-locals))
                   (e7 (em/emit-sp-adj e6 frame-bytes nil))
                   (e8 (em/emit-w e7 (enc/ins-ret 30)))
                   (e9 (em/emit-cold-stubs e8 (em/fnemit-cold-flags st-body) has-tail))
@@ -1333,31 +1394,52 @@
     (trelocs (list em/TextReloc))
     (pool em/ModPool))
 
-  (def- compile-all-fns ((fns (list fe/MirFn)) (widx i64) (mp em/ModPool)
-                         (fn-offs (map i64 i64)) (words-acc (list (list i64)))
-                         (fc-acc (list em/FnCallFixup)) (tr-acc (list em/TextReloc)))
-      -> (res/Result AllFnsOut (pair i64 str))
+  ;; Add a function chunk to the reversed assembly stream and record its address.
+  (def- append-fn ((out AllFnsOut) (idx i64) (ch em/ChunkOut)) -> AllFnsOut
+    (let ((ws (em/chunkout-words ch)) (widx (allfnsout-wlen out)))
+      (make-allfnsout (cons ws (allfnsout-chunks out)) (+ widx (len ws))
+        (put (allfnsout-fn-offs out) idx widx)
+        (append (em/chunkout-fcalls ch) (allfnsout-fcalls out))
+        (append (em/chunkout-trelocs ch) (allfnsout-trelocs out)) (em/chunkout-pool ch))))
+
+  ;; Index surviving MIR BL targets so fully inlined leaves do not grow the object.
+  (def- call-targets ((calls (list em/FnCallFixup)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null calls) acc
+      (call-targets (cdr calls) (put acc (em/fncallfixup-fn-idx (car calls)) t))))
+
+  ;; Emit non-leaves first. Then validate each leaf but retain code only for
+  ;; leaves still referenced by a BL. Leaf bodies cannot introduce new MIR calls.
+  (def- compile-fn-pass ((fns (list fe/MirFn)) (leaves (map i64 fe/MirFn)) (leaf-pass bool)
+                         (needed (map i64 bool)) (out AllFnsOut)) -> (res/Result AllFnsOut (pair i64 str))
     (if (null fns)
-      (res/Ok (make-allfnsout (reverse words-acc) widx fn-offs fc-acc tr-acc mp))
-      (let ((f (car fns)))
-        (match (compile-mir-fn f widx mp)
-          ((res/Err e) (res/Err e))
-          ((res/Ok ch)
-           (let* ((ws (em/chunkout-words ch))
-                  (wlen (len ws)))
-             (compile-all-fns (cdr fns) (+ widx wlen) (em/chunkout-pool ch)
-                              (put fn-offs (fe/mirfn-fn-idx f) widx)
-                              (cons ws words-acc)
-                              (append (em/chunkout-fcalls ch) fc-acc)
-                              (append (em/chunkout-trelocs ch) tr-acc))))))))
+      (res/Ok out)
+      (let* ((f (car fns)) (idx (fe/mirfn-fn-idx f)) (leaf? (has leaves idx)))
+        (if (not (equal leaf? leaf-pass))
+          (compile-fn-pass (cdr fns) leaves leaf-pass needed out)
+          (match (compile-mir-fn f (allfnsout-wlen out) (allfnsout-pool out))
+            ((res/Err e) (res/Err e))
+            ((res/Ok ch)
+             (compile-fn-pass (cdr fns) leaves leaf-pass needed
+               (if (and leaf-pass (not (has needed idx))) out (append-fn out idx ch)))))))))
 
+  ;; Resolve which leaf definitions still need callable bodies after first-pass lowering.
+  (def- compile-all-fns ((fns (list fe/MirFn)) (mp em/ModPool)) -> (res/Result AllFnsOut (pair i64 str))
+    (let ((leaves (em/modpool-inline-leaves mp)))
+      (match (compile-fn-pass fns leaves nil (map) (make-allfnsout nil 0 (map) nil nil mp))
+        ((res/Err e) (res/Err e))
+        ((res/Ok out) (compile-fn-pass fns leaves t (call-targets (allfnsout-fcalls out) (map)) out)))))
 
+  ;; Build the text, fixups and pooled data consumed by both object writers.
   (def compile-mir-to-arm64 ((m fe/MirMod)) -> (res/Result em/CompiledModule (pair i64 str))
-    (let ((mp0 (em/make-modpool (map) nil 0 (map) nil 0 (map) nil 0)))
-      (match (compile-all-fns (fe/mirmod-fns m) 0 mp0 (map) nil nil nil)
+    (let* ((entries (list (fe/mirmod-entry-init m) (fe/mirmod-entry-update m) (fe/mirmod-entry-view m)
+                          (fe/mirmod-entry-render-row m) (fe/mirmod-entry-migrate m)))
+           (fns (fe/mirmod-fns m))
+           (leaves (opt/collect-inline-leaves fns entries))
+           (mp0 (em/make-modpool (map) nil 0 (map) nil 0 (map) nil 0 leaves)))
+      (match (compile-all-fns fns mp0)
         ((res/Err e) (res/Err e))
         ((res/Ok af)
-         (let* ((fn-chunks (allfnsout-chunks af))
+         (let* ((fn-chunks (reverse (allfnsout-chunks af)))
                 (fc0 (allfnsout-fcalls af))
                 (used-st (em/collect-used-stubs fc0 (map)))
                 (se (em/append-stubs (stubs/emit-used-stubs used-st)

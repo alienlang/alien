@@ -707,6 +707,7 @@
       (umulh (xa-be-a64-dproc2-word 2613083136 a1 a2 a3))
       (sdiv (xa-be-a64-dproc2-word 2596277248 a1 a2 a3))
       (udiv (xa-be-a64-dproc2-word 2596276224 a1 a2 a3))
+      (udiv32 (xa-be-a64-dproc2-word 448792576 a1 a2 a3))
       (lslv (xa-be-a64-dproc2-word 2596282368 a1 a2 a3))
       (lsrv (xa-be-a64-dproc2-word 2596283392 a1 a2 a3))
       (asrv (xa-be-a64-dproc2-word 2596284416 a1 a2 a3))
@@ -761,6 +762,25 @@
       (stur-w (xa-be-a64-ldst-unscaled-word 3087007744 a1 a2 a3))
       (ldursw-x (xa-be-a64-ldst-unscaled-word 3095396352 a1 a2 a3))
       (else (xa-be-a64-inst-word-g2 pc-vaddr lbls op a1 a2 a3 a4)))))
+
+;; Encodes AArch64 system, exception, cache-maintenance, and sysreg instructions into 32-bit machine words.
+(def- xa-be-a64-sys-word (op a1 a2)
+  (case op
+    (svc (xa-be-a64-u32 (fxor 3556769793 (fxshl (xa-be-a64-chk-u a1 65535 "svc") 5))))
+    (hvc (xa-be-a64-u32 (fxor 3556769794 (fxshl (xa-be-a64-chk-u a1 65535 "hvc") 5))))
+    (smc (xa-be-a64-u32 (fxor 3556769795 (fxshl (xa-be-a64-chk-u a1 65535 "smc") 5))))
+    (brk (xa-be-a64-u32 (fxor 3558866944 (fxshl (xa-be-a64-chk-u a1 65535 "brk") 5))))
+    (dc-cvau (xa-be-a64-u32 (fxor 3574299424 (xa-be-a64-chk-reg31 a1 "dc-cvau"))))
+    (dc-cvac (xa-be-a64-u32 (fxor 3574299168 (xa-be-a64-chk-reg31 a1 "dc-cvac"))))
+    (dc-civac (xa-be-a64-u32 (fxor 3574300192 (xa-be-a64-chk-reg31 a1 "dc-civac"))))
+    (dc-ivac (xa-be-a64-u32 (fxor 3574101536 (xa-be-a64-chk-reg31 a1 "dc-ivac"))))
+    (ic-ivau (xa-be-a64-u32 (fxor 3574297888 (xa-be-a64-chk-reg31 a1 "ic-ivau"))))
+    (mrs-ctr-el0 (xa-be-a64-u32 (fxor 3577413664 (xa-be-a64-chk-reg31 a1 "mrs-ctr-el0"))))
+    (msr-tpidr (xa-be-a64-u32 (fxor 3575369792 (xa-be-a64-chk-reg31 a1 "msr"))))
+    (mrs-tpidr (xa-be-a64-u32 (fxor 3577466944 (xa-be-a64-chk-reg31 a1 "mrs"))))
+    (mrs-cntvct (xa-be-a64-u32 (fxor 3577471040 (xa-be-a64-chk-reg31 a1 "cntvct"))))
+    (mrs-sysreg (xa-be-a64-u32 (fxor 3576692736 (fxor (fxshl (xa-be-a64-chk-u a2 32767 "mrs-sysreg") 5) (xa-be-a64-chk-reg31 a1 "mrs-sysreg")))))
+    (else (xa-be-a64-u32 (fxor 3574595584 (fxor (fxshl (xa-be-a64-chk-u a2 32767 "msr-sysreg") 5) (xa-be-a64-chk-reg31 a1 "msr-sysreg")))))))
 
 ;; Dispatch group 2 of `xa-be-a64-inst-word` covering the `ldur-h` through `v-fmul` arms, split out to
 ;; respect the function size cap; unmatched keys fall through to `xa-be-a64-inst-word-g3`.
@@ -843,8 +863,10 @@
     (dmb-ishld 3573758399)
     (dmb-ish 3573758911)
     (dsb-ish 3573758879)
+    (dsb-ishst 3573758623)
     (dsb-sy 3573759903)
     (isb 3573759967)
+    (wfi 3573751935)
     (yield 3573751871)
     (clrex 3573759839)
     ;; Branches & Calls
@@ -859,15 +881,9 @@
     (blr (xa-be-a64-dproc2-word 3594452992 0 a1 0))
     (ret 3596551104)
     ;; System & I-cache / breakpoint
-    (svc (xa-be-a64-u32 (fxor 3556769793 (fxshl (xa-be-a64-chk-u a1 65535 "svc") 5))))
-    (brk (xa-be-a64-u32 (fxor 3558866944 (fxshl (xa-be-a64-chk-u a1 65535 "brk") 5))))
+    ((svc hvc smc brk dc-cvau dc-cvac dc-civac dc-ivac ic-ivau mrs-ctr-el0 msr-tpidr mrs-tpidr mrs-cntvct mrs-sysreg msr-sysreg)
+     (xa-be-a64-sys-word op a1 a2))
     (nop 3573751839)
-    (dc-cvau (xa-be-a64-u32 (fxor 3574299424 (xa-be-a64-chk-reg31 a1 "dc-cvau"))))
-    (ic-ivau (xa-be-a64-u32 (fxor 3574297888 (xa-be-a64-chk-reg31 a1 "ic-ivau"))))
-    (mrs-ctr-el0 (xa-be-a64-u32 (fxor 3577413664 (xa-be-a64-chk-reg31 a1 "mrs-ctr-el0"))))
-    (msr-tpidr (xa-be-a64-u32 (fxor 3575369792 (xa-be-a64-chk-reg31 a1 "msr"))))
-    (mrs-tpidr (xa-be-a64-u32 (fxor 3577466944 (xa-be-a64-chk-reg31 a1 "mrs"))))
-    (mrs-cntvct (xa-be-a64-u32 (fxor 3577471040 (xa-be-a64-chk-reg31 a1 "cntvct"))))
     ;; Scalar FP & NEON popcnt helpers
     (fadd-d (xa-be-a64-dproc2-word 509618176 a1 a2 a3))
     (fsub-d (xa-be-a64-dproc2-word 509622272 a1 a2 a3))
@@ -915,6 +931,7 @@
 (def- xa-be-a64-inst-word-g3 (op a1 a2 a3 a4)
   (case op
     (v-fmla (xa-be-a64-dproc2-word (fxor 237030400 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
+    (v-fmls (xa-be-a64-dproc2-word (fxor 245419008 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
     (v-fcmeq (xa-be-a64-dproc2-word (fxor 237036544 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
     (v-cmgt (xa-be-a64-dproc2-word (fxor 236991488 (xa-be-a64-v-arr-bits a1 t)) a2 a3 a4))
     (v-fcmgt (xa-be-a64-dproc2-word (fxor 782296064 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
@@ -1007,8 +1024,14 @@
     (crc32ch (xa-be-a64-dproc2-word 448812032 a1 a2 a3))
     (crc32cw (xa-be-a64-dproc2-word 448813056 a1 a2 a3))
     (crc32cx (xa-be-a64-dproc2-word 2596297728 a1 a2 a3))
-    ;; ARMv8 SHA-256 & 128-bit byte-swap within 32-bit lanes (REV32 Vd.16B, Vn.16B).
+    ;; ARMv8 SHA-1 / SHA-256 & 128-bit byte-swap within 32-bit lanes (REV32 Vd.16B, Vn.16B).
     (v-rev32 (xa-be-a64-dproc2-word 1847592960 a1 a2 0))
+    (v-sha1c (xa-be-a64-dproc2-word 1577058304 a1 a2 a3))
+    (v-sha1p (xa-be-a64-dproc2-word 1577062400 a1 a2 a3))
+    (v-sha1m (xa-be-a64-dproc2-word 1577066496 a1 a2 a3))
+    (v-sha1su0 (xa-be-a64-dproc2-word 1577070592 a1 a2 a3))
+    (v-sha1h (xa-be-a64-dproc2-word 1579681792 a1 a2 0))
+    (v-sha1su1 (xa-be-a64-dproc2-word 1579685888 a1 a2 0))
     (v-sha256h (xa-be-a64-dproc2-word 1577074688 a1 a2 a3))
     (v-sha256h2 (xa-be-a64-dproc2-word 1577078784 a1 a2 a3))
     (v-sha256su0 (xa-be-a64-dproc2-word 1579689984 a1 a2 0))
@@ -1032,6 +1055,11 @@
     (v-sha512su1 (xa-be-a64-dproc2-word 3462432768 a1 a2 a3))
     (v-sha512su0 (xa-be-a64-dproc2-word 3468722176 a1 a2 0))
     (v-rev64 (xa-be-a64-dproc2-word 1310722048 a1 a2 0))
+    ;; FEAT_SHA3 boolean and rotate operations on the Keccak lanes.
+    (v-eor3 (xa-be-a64-dproc3-word 3456106496 a1 a2 a3 a4))
+    (v-bcax (xa-be-a64-dproc3-word 3458203648 a1 a2 a3 a4))
+    (v-rax1 (xa-be-a64-dproc2-word 3462433792 a1 a2 a3))
+    (v-xar (xa-be-a64-dproc2-sh-word 3464495104 a1 a2 a3 a4))
     ;; NEON 4S rotates for the ChaCha20 leaf: (v-rev32-h vd vn) = REV32 Vd.8H (rotate 16); (v-shl-s4 vd vn n) =
     ;; SHL Vd.4S, #n; (v-sri-s4 vd vn n) = SRI Vd.4S, #n (1..32).
     (v-rev32-h (xa-be-a64-dproc2-word 1851787264 a1 a2 0))
@@ -1045,6 +1073,32 @@
     ;; 64-bit add with carry: (adcs xd xn xm) sets flags, (adc xd xn xm) does not.
     (adcs (xa-be-a64-dproc2-word 3120562176 a1 a2 a3))
     (adc (xa-be-a64-dproc2-word 2583691264 a1 a2 a3))
+    (else (xa-be-a64-inst-word-pq op a1 a2 a3 a4))))
+
+;; Extended integer NEON and binary16 conversion encodings.
+(def- xa-be-a64-inst-word-pq (op a1 a2 a3 a4)
+  (case op
+    (v-uzp1-s4 (xa-be-a64-dproc2-word 1317017600 a1 a2 a3))
+    (v-rev64-s4 (xa-be-a64-dproc2-word 1319110656 a1 a2 0))
+    (v-addp-s4 (xa-be-a64-dproc2-word 1319156736 a1 a2 a3))
+    (v-umull-s2 (xa-be-a64-dproc2-word 782286848 a1 a2 a3))
+    (v-smull-s2 (xa-be-a64-dproc2-word 245415936 a1 a2 a3))
+    (v-smull-s4 (xa-be-a64-dproc2-word 241221632 a1 a2 a3))
+    (v-smull2-s4 (xa-be-a64-dproc2-word 1314963456 a1 a2 a3))
+    (v-smull-h8 (xa-be-a64-dproc2-word 237027328 a1 a2 a3))
+    (v-smull2-h8 (xa-be-a64-dproc2-word 1310769152 a1 a2 a3))
+    (v-saddlp-s4 (xa-be-a64-dproc2-word 1314924544 a1 a2 0))
+    ;; ARMv8.0 binary16 conversions (distinct from the FEAT_FP16 half arithmetic instructions).
+    (fcvt-sh (xa-be-a64-dproc2-word 518144000 a1 a2 0))
+    (fcvt-hs (xa-be-a64-dproc2-word 505659392 a1 a2 0))
+    (v-fcvtl-h (xa-be-a64-dproc2-word 237074432 a1 a2 0))
+    (v-fcvtl2-h (xa-be-a64-dproc2-word 1310816256 a1 a2 0))
+    (v-fcvtn-h (xa-be-a64-dproc2-word 237070336 a1 a2 0))
+    (v-fcvtn2-h (xa-be-a64-dproc2-word 1310812160 a1 a2 0))
+    (v-shll-s2 (xa-be-a64-dproc2-word 782317568 a1 a2 0))
+    (v-sshr (xa-be-a64-v-shr-word 251659264 a1 a2 a3 a4))
+    (v-shl-d2 (xa-be-a64-dproc2-word (fxor 1329615872 (fxshl (xa-be-a64-chk-u a3 63 "shl imm") 16)) a1 a2 0))
+    (v-shl-s2 (xa-be-a64-dproc2-word (fxor 253776896 (fxshl (xa-be-a64-chk-u a3 31 "shl imm") 16)) a1 a2 0))
     (else (error (cat "Unknown AArch64 opcode: " (str op))))))
 
 ;;; Smart AArch64 instruction emitter helpers (imm64, bitmask, add/sub-off, load/store-off)

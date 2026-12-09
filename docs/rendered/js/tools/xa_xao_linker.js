@@ -37,6 +37,12 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
+function al_vec_get_or(v, i, d) { // negative i counts from the end; out of range returns default
+  if (!Array.isArray(v)) throw new TypeError("vec-get-or: expected vec");
+  const idx = al_idx(i);
+  const k = idx < 0 ? v.length + idx : idx;
+  return (k >= 0 && k < v.length) ? v[k] : d;
+}
 function al_list_head_or(xs, d) { // head of list or default
   if (xs === null || xs === undefined) return d;
   if (!Array.isArray(xs)) throw new TypeError("list-head-or: expected list");
@@ -46,7 +52,7 @@ function al_list_head_or(xs, d) { // head of list or default
 /** Return the single-line CLI usage string for alien-link. */
 /** @returns {string} */
 function xalUsageLine() {
-  return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [--json] | --self-test | --help";
+  return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--json] | --self-test | --help";
 }
 
 /** Check whether the leading CLI argument requests help (--help or -h). */
@@ -72,6 +78,9 @@ function xaCliMain() {
     } else if (al_eq(opts, sym("help"))) {
       print(xalUsageLine());
       return 0n;
+    } else if ((al_truthy(al_at(opts, 7n)) && al_truthy(al_at(opts, 10n)))) {
+      print("ERROR: --verify-ir cannot be combined with --self-test");
+      return 1n;
     } else if (al_truthy(al_at(opts, 7n))) {
       const [stats, serr] = xalRunSelfTestAll(al_at(opts, 2n));
       if (al_truthy(serr)) {
@@ -107,14 +116,25 @@ function xaCliMain() {
       const workers = al_at(opts, 4n);
       const bssSz = al_at(opts, 5n);
       const asJson = al_at(opts, 6n);
-      const tcMode = al_at(opts, 9n);
+      const a64Lse = al_vec_get_or(opts, 14n, "");
+      const mode = xalCompilerBuildModeEx(
+        al_at(opts, 9n),
+        al_at(opts, 10n),
+        al_vec_get_or(opts, 11n, ""),
+        al_vec_get_or(opts, 12n, null),
+        al_vec_get_or(opts, 13n, ""),
+        a64Lse
+      );
       const target = al_at(opts, 8n);
-      if ((al_equal(man, "") || al_equal(outElf, "") || al_equal(comp, ""))) {
+      if (((!(al_equal(a64Lse, ""))) && (!(al_equal(target, "aarch64-linux"))))) {
+        print(("ERROR: " + (al_equal(a64Lse, "off") ? "--no-a64-lse" : "--a64-lse") + " is only supported on --target aarch64-linux"));
+        return 1n;
+      } else if ((al_equal(man, "") || al_equal(outElf, "") || al_equal(comp, ""))) {
         print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set");
         return 1n;
       } else {
         const cdir = (al_equal(cdir0, "") ? xalPathJoin(xalPathDirname(outElf), ".xao_cache") : cdir0);
-        const [st, berr] = xalBuildManifestTargetTc(man, outElf, comp, cdir, cons(workers, bssSz), target, tcMode);
+        const [st, berr] = xalBuildManifestTargetTc(man, outElf, comp, cdir, cons(workers, bssSz), target, mode);
         if (al_truthy(berr)) {
           print(("ERROR: " + berr));
           return 1n;

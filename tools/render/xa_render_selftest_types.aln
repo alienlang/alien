@@ -256,11 +256,8 @@
                  (cpp-out (xar-st-m-rs src forms "cpp" nil)))
             (xar-with-py-js-check td "t9bty" py js py-syn-ok py-syn-err js-syn-ok js-syn-err
                                 (xar-st-m-with-val td ((ts-ok ts-err "t9b_typing.ts" ts "ts") (go-ok go-err "t9b_typing.go" go-out "go") (rs-ok rs-err "t9b_typing.rs" rs-live "rust") (erl-ok erl-err "alien_mod.erl" erl-out "erl") (cpp-ok cpp-err "t9b_cpp.cpp" cpp-out "cpp")) (let* ((nodeb (xar-which-cached "node" td))
-                                                   (jr (if (equal nodeb "")
-                                                         (progn (xar-skip "node" "t9b-types node" (cat td "/x")) (list 0 "15" ""))
-                                                         (sys-exec (list nodeb "-") (cat js "\n" (xar-st-t9b-js-tail)))))
+                                                   (js-run (xar-exec-expect-ok "node" nodeb (list nodeb "-") (cat js "\n" (xar-st-t9b-js-tail)) "15" "t9b-types node" (cat td "/x")))
                                                    (py-run (xar-st-run-py td "t9b-types python" py (xar-st-t9b-py-tail) "15"))
-                                                   (js-run (and (fx= (car jr) 0) (equal (xar-trim (cadr jr)) "15")))
                                                    (py-chk (xar-st-t9b-py-ok py))
                                                    (js-chk (xar-st-t9b-js-ok js))
                                                    (ts-chk (xar-st-t9b-ts-ok ts))
@@ -278,7 +275,7 @@
                                                   "effect-parameterized struct/data/type (declared and imported) and length-indexed vectors across all 8 targets + py/js run=15 + TS/rustc/gofmt/erlc/g++ -std=c++20 + compact ok"
                                                   (cat (xar-st-m-okstrs ("py-syn" py-syn-ok py-syn-err) ("js-syn" js-syn-ok js-syn-err) ("ts" ts-ok ts-err) ("go" go-ok go-err) ("rs" rs-ok rs-err) ("erl" erl-ok erl-err) ("cpp" cpp-ok cpp-err))
                                                        " py-run=" (xar-st-m-tf py-run)
-                                                       " js-run=" (if js-run "t" (cat "nil(" (cadr jr) "|" (nth 2 jr) ")"))
+                                                       " js-run=" (xar-st-m-tf js-run)
                                                        (xar-st-m-flags ("py" py-chk) ("js" js-chk) ("ts-c" ts-chk) ("rs-c" rs-chk) ("go-c" go-chk) ("erl-c" erl-chk) ("cpp-c" cpp-chk) ("ext" ext-ok) ("cmp" cmp-ok)) ))))))))))))
 
 ;; Alien source exercising every Wave-T9C trait form: trait declarations with method headers, impls
@@ -429,11 +426,8 @@
         (xar-st-m-render-src src forms ((py "py") (js "js") (ts "ts") (rs "rust") (go-out :go) (erl-out "erl") (cmp-src :cmp-src) (cmp-ast :cmp) (cpp-out "cpp"))
           (xar-with-py-js-check td "t9ctr" py js py-syn-ok py-syn-err js-syn-ok js-syn-err
                             (xar-st-m-with-val td ((ts-ok ts-err "t9c_traits.ts" ts "ts") (go-ok go-err "t9c_traits.go" go-out "go") (rs-ok rs-err "t9c_traits.rs" rs "rust") (erl-ok erl-err "alien_mod.erl" erl-out "erl") (cpp-ok cpp-err "t9c_cpp.cpp" cpp-out "cpp")) (let* ((nodeb (xar-which-cached "node" td))
-                                               (jr (if (equal nodeb "")
-                                                     (progn (xar-skip "node" "t9c-traits node" (cat td "/x")) (list 0 "8:1" ""))
-                                                     (sys-exec (list nodeb "-") (cat js "\n" (xar-st-t9c-js-tail)))))
+                                               (js-run (xar-exec-expect-ok "node" nodeb (list nodeb "-") (cat js "\n" (xar-st-t9c-js-tail)) "8:1" "t9c-traits node" (cat td "/x")))
                                                (py-run (xar-st-run-py td "t9c-traits python" py (xar-st-t9c-py-tail) "8:1"))
-                                               (js-run (and (fx= (car jr) 0) (equal (xar-trim (cadr jr)) "8:1")))
                                                (py-chk (xar-st-t9c-py-ok py))
                                                (js-chk (xar-st-t9c-js-ok js))
                                                (ts-chk (xar-st-t9c-ts-ok ts))
@@ -633,11 +627,8 @@
                                             (xar-safe-unlink fe2)
                                             (xar-safe-unlink (xar-path-join td "alien_mod.beam"))
                                             (let* ((nodeb (xar-which-cached "node" td))
-                                                   (jr (if (equal nodeb "")
-                                                         (progn (xar-skip "node" "w10-c2 node" (cat td "/x")) (list 0 "1120" ""))
-                                                         (sys-exec (list nodeb "-") (cat c2-js "\nconsole.log(String(main()));\n"))))
+                                                   (js-run (xar-exec-expect-ok "node" nodeb (list nodeb "-") (cat c2-js "\nconsole.log(String(main()));\n") "1120" "w10-c2 node" (cat td "/x")))
                                                    (py-run (xar-st-run-py td "w10-c2 python" c2-py "print(main())\n" "1120"))
-                                                   (js-run (and (fx= (car jr) 0) (equal (xar-trim (cadr jr)) "1120")))
                                                    (c1-txt (and (xar-st-m-chk c1-go (:has "func choose(x any, y any) any {" "return pickStrChoose(x.(string), y.(string))" "return pickStrTag(k.(int64), n.(string))") (:no "s1.(string)")) (xar-str-contains-p c1-cpp "pick_str_zero()")))
                                                    (c2-txt (and (xar-has-all c2-ts
                                                                   "x instanceof Float64Array && x.length === 4"
@@ -1833,7 +1824,14 @@
         "singleton symbol literal types, (f64-vec N) length variables and refinement types render on py/js/ts/rust/go/erlang/c++20/compact: six views run=8494|1|1, go build+vet with N erased and T kept, compact round-trips"
         (cat (at r1 1) (xar-st-m-flags ("go" ok-go) ("go-txt" go-txt) ("cmp" cmp-ok)))))))
 
+;; Create and return a `sub` directory under the case dir so a co-scheduled multi-tool suite never collides with the
+;; sibling case's fixture files; `[SKIP]` entries still land in the enclosing `c_<idx>/skips.log`.
+(def xar-st-subdir (td sub) !fs
+  (let ((d (cat td "/" sub)))
+    (progn (sys-mkdir d) d)))
+
 ;; Dispatch one numbered self-test case (1..52) in an isolated temp directory for `--st-case` worker subprocesses.
+;; Cases 50 and 51 also carry the multi-tool t21c and t21b borrow suites so they run in the worker pool.
 (def xar-st-run-one (idx td) (!io !fs !exec !try)
   (case idx
     (1 (xar-st-synthetic td))
@@ -1885,8 +1883,12 @@
     (47 (xar-st-t11-fix-mod-trait-scope td))
     (48 (xar-st-t11-fix-or-defaults td))
     (49 (xar-st-t12-sym-vecn-refine td))
-    (50 (xar-st-swift td))
-    (51 (xar-st-kotlin td))
+    (50 (let ((a (xar-st-swift td))
+              (b (xar-st-t21c (xar-st-subdir td "t21c"))))
+          (and a b)))
+    (51 (let ((a (xar-st-kotlin td))
+              (b (xar-st-t18c-borrows (xar-st-subdir td "t18c"))))
+          (and a b)))
     (52 (xar-st-t18 td))
     (else nil)))
 
@@ -1974,8 +1976,16 @@
             nil)
           (xar-st-collect (fx+ i 1) n td rmap (and all-ok (fx= rc 0)) (fx+ nskip skp)))))))
 
-;; Orchestrate all 51 built-in `--self-test` cases (55 reported checks), report optional-tool skip counts and elapsed
-;; time, clean up the temp dir, and return exit code 0 or 1.
+;; Final verdict line: `ALL PASSED` only with zero skips, `PASSED WITH N SKIP(S)` when optional tools were absent,
+;; else `FAILED`; skipped checks are never folded into the pass count.
+(def xar-st-verdict (all-ok nskip)
+  (cond
+    ((not all-ok) "FAILED")
+    ((fx= nskip 0) "ALL PASSED")
+    (t (cat "PASSED WITH " (str nskip) (if (fx= nskip 1) " SKIP" " SKIPS")))))
+
+;; Orchestrate all 52 `--self-test` pool cases on 6 `--st-case` workers, merge the root and per-case skip logs,
+;; print the summary and elapsed time, clean up the temp dir, and return exit code 0 (no failures) or 1.
 (def xar-run-self-test () (!io !fs !exec !actors !try)
   (let ((td (xar-make-temp-dir)))
     (if (null td)
@@ -1985,24 +1995,19 @@
         1)
       (let* ((_pf (xar-preflight-td td))
              (t0 (sys-time-ns))
-             (t18c-ok (xar-st-t18c-borrows td))
-             (t21c-dir (cat td "/t21c"))
-             (_mk21 (sys-mkdir t21c-dir))
-             (t21c-ok (xar-st-t21c t21c-dir))
              (argv0 (car (sys-argv)))
              (self-exe (if (and (stringp argv0) (fx>= (string-find argv0 "/" 0) 0)) argv0 "/proc/self/exe"))
-             ;; LPT order: float-literals (15) and new multi-tool suites first, then node+py tests, then instant tests
-             (order (list 52 15 46 49 45 41 40 42 43 44 38 39 37 35 36 48 47 32 33 34 6 10 12 16 21 22 28 29 30 31 3 2 20 14 8 9 4 19 1 7 13 17 18 23 24 25 26 27 5 11 50 51))
+             ;; LPT order: the multi-tool suites (52 t18, 51 kotlin+t18c, 50 swift+t21c, 15 float-literals) first,
+             ;; then node+py tests, then instant tests
+             (order (list 52 51 50 15 46 49 45 41 40 42 43 44 38 39 37 35 36 48 47 32 33 34 6 10 12 16 21 22 28 29 30 31 3 2 20 14 8 9 4 19 1 7 13 17 18 23 24 25 26 27 5 11))
              (pids (xar-st-spawn-workers (self) self-exe td 6 nil)))
         (bind (rem pend active) (xar-st-dispatch-init pids order 0 (map))
           (let ((rmap (xar-st-pool-loop rem pend 6 (map) active)))
-            (bind (all-ok0 nskip0) (xar-st-collect 1 52 td rmap t 0)
+            (bind (all-ok nskip0) (xar-st-collect 1 52 td rmap t 0)
               (let ((ms (xar-format-ms (- (sys-time-ns) t0)))
-                    (nskip (fx+ nskip0 (xar-skip-count t21c-dir)))
-                    (all-ok (and all-ok0 t18c-ok t21c-ok)))
+                    (nskip (fx+ nskip0 (xar-skip-count td))))
                 (print (cat "SUMMARY: " (if all-ok "all checks PASS" "FAIL present")
                             "; SKIP=" (str nskip) " optional-tool checks skipped (not counted as PASS)"))
                 (xar-rm-temp-dir td)
-                (print (cat "SELF-TEST " (if all-ok "ALL PASSED" "FAILED") " in " ms " ms"))
+                (print (cat "SELF-TEST " (xar-st-verdict all-ok nskip) " in " ms " ms"))
                 (if all-ok 0 1)))))))))
-

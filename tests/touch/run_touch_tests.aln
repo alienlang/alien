@@ -8,12 +8,20 @@
 
 ;; Keep the C11 kernel list explicit so unrelated files cannot enter a gate.
 (def- core-srcs () -> (list str)
-  (list "ext/touch/core/am_codec.c"
+  (list "ext/touch/core/am_ambp_stream.c"
+        "ext/touch/core/am_codec.c"
         "ext/touch/core/am_layout.c"
+        "ext/touch/core/am_layout_v2.c"
+        "ext/touch/core/am_primitives.c"
         "ext/touch/core/am_reconcile.c"
         "ext/touch/core/am_reload.c"
         "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"))
+
+;; Match Android CMakeLists.txt by linking freestanding am_anim into the JNI DSO.
+(def- jni-core-srcs () -> (list str)
+  (append (core-srcs)
+    (list "ext/touch/core/am_anim.c")))
 
 ;; Return the Java host sources in deterministic compiler order.
 (def- java-srcs () -> (list str)
@@ -28,17 +36,23 @@
     "ext/touch/android/src/main/java/com/alien/touch/AlienTouchHost.java"
     "ext/touch/android/src/main/java/com/alien/touch/AlienNativeRegistries.java"
     "ext/touch/android/src/main/java/com/alien/touch/AlienNavTransition.java"
+    "ext/touch/android/src/main/java/com/alien/touch/AlienReconcilerSupport.java"
     "ext/touch/android/src/main/java/com/alien/touch/AlienViewBackend.java"
     "ext/touch/android/src/main/java/com/alien/touch/AlienViewReconciler.java"
     "ext/touch/android/src/main/java/com/alien/touch/AmProtocol.java"
     "ext/touch/android/src/main/java/com/alien/touch/HeadlessAndroidBackend.java"))
 
-;; All thirteen lib/touch modules are capability-free and are compiled
-;; independently under strict types.
+;; All pure lib/touch modules are capability-free and are compiled
+;; independently under strict types. The three reconcile_* sibling modules
+;; carry pure helpers extracted so lib/touch/reconcile.aln stays below the
+;; 1,550 LOC comfort cap (Wave 9 Track 5 LOC split).
 (def- pure-touch-modules () -> (list str)
-  (list "proto_ids" "ui" "dsl" "layout" "reconcile" "codec" "app" "fe_sexpr"
-        "fe_builtins" "fe" "bc_emit" "aot_c11" "aot_arm64" "mvc" "verify_touch"
-        "dev_server"))
+  (list "proto_ids" "ui" "dsl" "layout" "reconcile_wire" "reconcile_dryrun"
+        "reconcile_props" "reconcile" "codec" "app" "fe_sexpr" "fe_builtins"
+        "fe" "bc_emit" "inc_compile" "aot_c11_emit" "aot_c11"
+        "aot_arm64_enc" "aot_arm64_emit" "aot_arm64_mir" "aot_arm64_opt" "aot_arm64_stubs" "aot_arm64"
+        "aot_wasm32_enc" "aot_wasm32_opt" "aot_wasm32_eq" "aot_wasm32_link" "aot_wasm32_stubs" "aot_wasm32"
+        "mvc" "verify_touch" "dev_server" "offline_sync" "bridges" "anim" "primitives" "layout_v2" "ambp_stream" "devtools" "web_bundle"))
 
 ;; Surface complete child diagnostics and normalize each gate to zero or one failure.
 (def- run ((label str) (argv (list str))) -> i64 (!io !exec)
@@ -367,11 +381,11 @@
                  "ext/touch/android/am_jni_bridge.c"))
          (f1 (run "Android DEV JNI compile"
                (append jni-common
-                 (append (core-srcs) (list "-pthread" "-o" dev-so)))))
+                 (append (jni-core-srcs) (list "-pthread" "-o" dev-so)))))
          (f2 (run "Android RELEASE JNI compile"
                (append jni-common
                  (append (list "-DALIEN_TOUCH_RELEASE")
-                   (append (core-srcs) (list "-pthread" "-o" rel-so))))))
+                   (append (jni-core-srcs) (list "-pthread" "-o" rel-so))))))
          (f3 (if (= f2 0)
                (audit-no-reload "Android release zero-reload-symbol audit" rel-so t)
                1))
@@ -412,7 +426,7 @@
          (_ (sh/mkdir-p cross-dir))
          (f9 (cross-loop "Android aarch64 PIC cross-compile"
                "aarch64-linux-android29" "-DALIEN_TOUCH_ANDROID_SHIM" t
-               (cons "ext/touch/android/am_jni_bridge.c" (core-srcs))
+               (cons "ext/touch/android/am_jni_bridge.c" (jni-core-srcs))
                cross-dir 0 0))
          (bridge-obj (cat cross-dir "/obj-0.o"))
          (f10 (if (= f9 0)
@@ -478,14 +492,14 @@
          (g3 (run "Android Wave 3 shell JNI compile (-fvisibility=hidden)"
                (append jni-common
                  (append (list "-fvisibility=hidden" "-DALIEN_TOUCH_WAVE3_SHELL" "-DALIEN_TOUCH_RELEASE")
-                   (append (core-srcs) (list "-pthread" "-o" w3-so))))))
+                   (append (jni-core-srcs) (list "-pthread" "-o" w3-so))))))
          (g4 (if (= g3 0)
                (audit-no-wave3-mutable-registry "Android Wave 3 shell unstripped symbol audit" w3-so nil)
                1))
          (g5 (run "Android AOT-only JNI compile (-fvisibility=hidden)"
                (append jni-common
                  (append (list "-fvisibility=hidden" "-DALIEN_TOUCH_AOT_ONLY")
-                   (append (core-srcs) (list "-pthread" "-o" aot-so))))))
+                   (append (jni-core-srcs) (list "-pthread" "-o" aot-so))))))
          (g6 (if (= g5 0)
                (audit-no-wave3-mutable-registry "Android AOT-only unstripped symbol audit" aot-so t)
                1))
@@ -590,6 +604,10 @@
       "tests/touch/test_r60_view_order_regress.aln"
       "tests/touch/test_r79_aot_branch_work.aln"
       "tests/touch/test_ui_v1_dsl.aln"
+      "tests/touch/test_touch_primitives.aln"
+      "tests/touch/test_touch_layout_v2.aln"
+      "tests/touch/test_ambp_stream.aln"
+      "tests/touch/test_touch_devtools.aln"
       "tests/touch/test_r79_aot_const_str.aln"
       "tests/touch/test_r79_vnode_admission.aln"
       "tests/touch/test_r79_aot_str_pool.aln"
@@ -599,6 +617,7 @@
       "tests/touch/test_touch_mvc.aln"
       "tests/touch/test_touch_mvc_sync.aln"
       "tests/touch/test_touch_offline_sync.aln"
+      "tests/touch/test_touch_anim.aln"
       "tests/touch/test_touch_bench_charts.aln"
       "tests/touch/test_aot_wasm32.aln"
       "tests/touch/ui_v1_native_fixture.aln"
@@ -640,8 +659,12 @@
 ;; core, iOS and Android source plus the N-API benchmark addon (the JNI bridge
 ;; through its compile-only shim so no JDK is needed).
 (def- warning-units () -> (list (list str))
-  (list (list "ext/touch/core/am_codec.c")
+  (list (list "ext/touch/core/am_anim.c")
+        (list "ext/touch/core/am_ambp_stream.c")
+        (list "ext/touch/core/am_codec.c")
         (list "ext/touch/core/am_layout.c")
+        (list "ext/touch/core/am_layout_v2.c")
+        (list "ext/touch/core/am_primitives.c")
         (list "ext/touch/core/am_reconcile.c")
         (list "ext/touch/core/am_reload.c")
         (list "ext/touch/core/am_runtime.c")
@@ -660,6 +683,7 @@
         (list "tests/touch/test_ui_v1_core.c")
         (list "tests/touch/test_ios_ui_v1.c")
         (list "tests/touch/test_ios_wave3.c")
+        (list "tests/touch/test_anim_engine.c")
         (list "bench/touch/am_napi_addon.c")
         (list "ext/touch/android/am_jni_bridge.c" "-DALIEN_TOUCH_ANDROID_SHIM")))
 
@@ -978,8 +1002,269 @@
          (d (alien-regress-checked r48 "AlienTouch Direct Wasm32 AOT emitter/stubs" "test_aot_wasm32" "io" "0")))
     (+ a (+ b (+ c d)))))
 
-;; Run every Wave 1 and Wave 2 gate while retaining all diagnostics.
-(def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec)
+;; Use one strict invocation for both regression and differential modes.
+(def- primitives-alien () -> (list str)
+  (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/test_touch_primitives.aln"))
+
+;; Compare complete parity rows and surface both sides on any mismatch or command error.
+(def- primitives-compare ((bin str)) -> i64 (!io !exec)
+  (let ((a (sh/exec-cmd (append (primitives-alien) (list "--parity")) ""))
+        (b (sh/exec-cmd (list bin "--parity") "")))
+    (if (and (= (at a 0) 0) (= (at b 0) 0) (> (len (at a 1)) 0) (equal (at a 1) (at b 1)))
+      (progn (print "[PASS] Touch primitives: Pure-Alien == C11 differential vectors") 0)
+      (progn
+        (print-err (cat "[FAIL] Touch primitives parity\nAlien:\n" (at a 1) (at a 2) "\nC11:\n" (at b 1) (at b 2)))
+        1))))
+
+;; Mount the actual AlienPic app and run both auditors over the same normalized view tree.
+(def- primitives-pic ((bin str) (dir str)) -> i64 (!io !exec)
+  (let* ((app (cat dir "/consumer-alienpic.ambc")) (snapshot (cat dir "/consumer-alienpic.snapshot"))
+         (emit (run "Emit consumer AlienPic bytecode"
+                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln"
+                       "examples/alienpic/alienpic.aln" app))))
+    (if (not (= emit 0)) emit
+      (let ((mount (run "Capture mounted AlienPic and C11 audit" (list bin "--alienpic" app snapshot))))
+        (if (not (= mount 0)) mount
+          (run "Touch primitives and mounted AlienPic accessibility audit"
+            (append (primitives-alien) (list "--alienpic" snapshot))))))))
+
+;; Check new primitives without requiring optional host tooling for the pure regressions.
+(def- primitives-suite ((dir str)) -> i64 (!io !exec !fs-ro)
+  (let ((cc (or (find-clang) (sh/sys-which "cc"))))
+    (if (null cc)
+      (progn
+        (print "[SKIP] Touch primitives C11 parity and mounted AlienPic: clang/cc not found")
+        (run "Pure touch primitives" (primitives-alien)))
+      (let* ((bin (cat dir "/test-touch-primitives"))
+             (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" "-Iext/touch/ios"))
+             (srcs (append (core-srcs) (list "ext/touch/ios/am_ios_reconciler.c"
+                                            "ext/touch/ios/AMUIKitMockRuntime.c" "tests/touch/test_touch_primitives.c")))
+             (compile (run "Compile C11 touch primitives and host audit" (append cpp (append srcs (list "-o" bin))))))
+        (if (= compile 0) (+ (primitives-compare bin) (primitives-pic bin dir))
+          (+ compile (run "Pure touch primitives" (primitives-alien))))))))
+
+;; Runs a C11 unit's self-checks (randomized windows, int64 extremes, header bit flips) under trapping UBSan +
+;; Valgrind and under ASan+UBSan, like the R79/R60 suites; [SKIP] without clang.
+(def- c11-sanitize ((dir str) (label str) (name str) (defs (list str)) (srcs (list str))) -> i64 (!io !exec !fs-ro)
+  (let ((clang-opt (find-clang)))
+    (if (null clang-opt)
+      (progn (print (cat "[SKIP] " label " UBSan/ASan/Valgrind: clang not found")) 0)
+      (+ (ubsan-valgrind clang-opt label (cat dir "/" name "-ubsan") srcs defs nil)
+         (ios-asan label (cat dir "/" name "-asan") (append defs srcs) nil)))))
+
+(def- layout-v2-alien () -> (list str)
+  (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/test_touch_layout_v2.aln"))
+
+(def- layout-v2-suite ((dir str)) -> i64 (!io !exec !fs-ro)
+  (let ((cc (or (find-clang) (sh/sys-which "cc"))))
+    (if (null cc)
+      (progn
+        (print "[SKIP] Touch layout_v2 C11 parity: clang/cc not found")
+        (run "Pure touch layout_v2" (layout-v2-alien)))
+      (let* ((bin (cat dir "/test-touch-layout-v2"))
+             (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core"))
+             (srcs (append (core-srcs) (list "tests/touch/test_touch_layout_v2.c")))
+             (compile (run "Compile C11 touch layout_v2" (append cpp (append srcs (list "-o" bin))))))
+        (if (not (= compile 0))
+          (+ compile (run "Pure touch layout_v2" (layout-v2-alien)))
+          (let* ((c-ok (run "C11 touch layout_v2 stress" (list bin)))
+                 (a-ok (run "Pure touch layout_v2" (layout-v2-alien)))
+                 (a (sh/exec-cmd (append (layout-v2-alien) (list "--parity")) ""))
+                 (b (sh/exec-cmd (list bin "--parity") ""))
+                 (par (if (and (= (at a 0) 0) (= (at b 0) 0) (equal (at a 1) (at b 1)))
+                        (progn (print "[PASS] Touch layout_v2: Pure-Alien == C11 60-vector differential parity") 0)
+                        (progn (print-err "[FAIL] Touch layout_v2 parity mismatch") 1)))
+                 (san (c11-sanitize dir "Touch layout_v2 C11" "lv2" nil srcs)))
+            (+ c-ok (+ a-ok (+ par san)))))))))
+
+(def- layout-v2-e2e-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((cc (or (find-clang) (sh/sys-which "cc"))))
+    (if (null cc)
+      (progn (print "[SKIP] Wave 13B Layout v2 E2E + AMBS host gate: clang/cc not found") 0)
+      (let* ((wrap-aln (cat dir "/w13b_wrap.aln"))
+             (rtl-aln (cat dir "/w13b_rtl.aln"))
+             (vs-aln (cat dir "/w13b_vstack.aln"))
+             (bad-aln (cat dir "/w13b_bad.aln"))
+             (dyn-ok-aln (cat dir "/w13b_dyn_ok.aln"))
+             (dyn-bad-aln (cat dir "/w13b_dyn_bad.aln"))
+             (wrap-bc (cat dir "/w13b_wrap.ambc"))
+             (rtl-bc (cat dir "/w13b_rtl.ambc"))
+             (vs-bc (cat dir "/w13b_vstack.ambc"))
+             (bad-bc (cat dir "/w13b_bad.ambc"))
+             (dyn-ok-bc (cat dir "/w13b_dyn_ok.ambc"))
+             (dyn-bad-bc (cat dir "/w13b_dyn_bad.ambc"))
+             (bin (cat dir "/test-layout-v2-e2e"))
+             (wrap-src
+               (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
+                    "(def update ((s State) (ev Event)) (cons s nil))\n"
+                    "(def view ((s State))\n"
+                    "  (let ((pst (make-style 100 200 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 (pack-layout-flags 1 0 0)))\n"
+                    "        (c0 (make-style 120 40 70 536870911 0 536870911 0 0 0 0 0 0 1 120 0 0 255))\n"
+                    "        (c1 (make-style 30 40 0 536870911 0 536870911 0 0 0 0 0 0 0 30 0 0 255)))\n"
+                    "    (v-hstack 1 pst (vec (v-box 2 c0 nil) (v-box 3 c1 nil)))))\n"))
+             (rtl-src
+               (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
+                    "(def update ((s State) (ev Event)) (cons s nil))\n"
+                    "(def view ((s State))\n"
+                    "  (let ((pst (make-style 100 100 0 536870911 0 536870911 0 20 0 10 5 0 1 -1 0 0 255 (pack-layout-flags 0 0 1)))\n"
+                    "        (c0 (make-style 30 20 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255))\n"
+                    "        (c1 (make-style 15 20 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255)))\n"
+                    "    (v-hstack 1 pst (vec (v-box 2 c0 nil) (v-box 3 c1 nil)))))\n"))
+             (vs-src
+               (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
+                    "(def update ((s State) (ev Event)) (cons s nil))\n"
+                    "(def view ((s State))\n"
+                    "  (let ((pst (make-style 200 100 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 (pack-layout-flags 1 0 0)))\n"
+                    "        (c0 (make-style 40 60 0 536870911 0 536870911 0 0 0 0 0 0 0 60 0 0 255))\n"
+                    "        (c1 (make-style 40 60 0 536870911 0 536870911 0 0 0 0 0 0 0 60 0 0 255)))\n"
+                    "    (v-vstack 1 pst (vec (v-box 2 c0 nil) (v-box 3 c1 nil)))))\n"))
+             (bad-src
+               (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
+                    "(def update ((s State) (ev Event)) (cons s nil))\n"
+                    "(def view ((s State))\n"
+                    "  (let ((pst (make-style 100 100 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 67)))\n"
+                    "    (v-hstack 1 pst nil)))\n"))
+             (dyn-ok-src
+               (cat "(struct State (w i64) (ac i64) (r i64))\n(def init () -> State (make-State 0 0 1))\n"
+                    "(def update ((s State) (ev Event)) (cons s nil))\n"
+                    "(def view ((s State))\n"
+                    "  (let* ((f (pack-layout-flags (State-w s) (State-ac s) (State-r s)))\n"
+                    "         (pst (make-style 100 100 0 536870911 0 536870911 0 20 0 10 5 0 1 -1 0 0 255 f))\n"
+                    "         (c0 (make-style 30 20 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255)))\n"
+                    "    (v-hstack 1 pst (vec (v-box 2 c0 nil)))))\n"))
+             (dyn-bad-src
+               (cat "(struct State (w i64))\n(def init () -> State (make-State 32))\n"
+                    "(def update ((s State) (ev Event)) (cons s nil))\n"
+                    "(def view ((s State))\n"
+                    "  (let* ((f (pack-layout-flags (State-w s) 0 0))\n"
+                    "         (pst (make-style 100 100 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 f)))\n"
+                    "    (v-hstack 1 pst nil)))\n"))
+             (_ (write-file wrap-aln wrap-src))
+             (_ (write-file rtl-aln rtl-src))
+             (_ (write-file vs-aln vs-src))
+             (_ (write-file bad-aln bad-src))
+             (_ (write-file dyn-ok-aln dyn-ok-src))
+             (_ (write-file dyn-bad-aln dyn-bad-src))
+             (e1 (run "Emit w13b wrap fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" wrap-aln wrap-bc)))
+             (e2 (run "Emit w13b rtl fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" rtl-aln rtl-bc)))
+             (e3 (run "Emit w13b vstack fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" vs-aln vs-bc)))
+             (e4 (run "Emit w13b bad-flags fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" bad-aln bad-bc)))
+             (e5 (run "Emit w13b dyn-ok fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" dyn-ok-aln dyn-ok-bc)))
+             (e6 (run "Emit w13b dyn-bad fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" dyn-bad-aln dyn-bad-bc)))
+             (srcs (append (core-srcs)
+                           (list "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c"
+                                 "tests/touch/test_layout_v2_e2e.c")))
+             (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" "-Iext/touch/ios"))
+             (cmp (run "Compile Wave 13B Layout v2 E2E + AMBS gate"
+                       (append cpp (append srcs (list "-lpthread" "-o" bin)))))
+             (r (if (= (+ e1 (+ e2 (+ e3 (+ e4 (+ e5 (+ e6 cmp)))))) 0)
+                  (run "Wave 13B Layout v2 E2E + AMBS host gate" (list bin wrap-bc rtl-bc vs-bc bad-bc dyn-ok-bc dyn-bad-bc))
+                  1)))
+        (+ e1 (+ e2 (+ e3 (+ e4 (+ e5 (+ e6 (+ cmp r)))))))))))
+
+(def- studio-bridge-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((ampk (cat dir "/studio_tagger.ampk"))
+         (cap-ampk (cat dir "/studio_captioner.ampk"))
+         (aud-c (cat dir "/studio_shutter_dsp.c"))
+         (lim-c (cat dir "/studio_limiter_dsp.c"))
+         (bq-c (cat dir "/studio_biquad_dsp.c"))
+         (a-ok (run "AlienPic Studio v6: all 4 companion pillars (ml_mobile + db_mobile ADMC v1 sync + audio_rt W2/xfade/WebWorklet + mobile_media)"
+                 (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib"
+                       "examples/alienpic/studio/studio_bridges.aln"
+                       "--emit-ampk" ampk "--emit-captioner-ampk" cap-ampk
+                       "--emit-audio-c" aud-c "--emit-limiter-c" lim-c
+                       "--emit-biquad-c" bq-c)))
+         (cc (or (find-clang) (sh/sys-which "cc"))))
+    (if (null cc)
+      (progn (print "[SKIP] AlienPic Studio ml_mobile+audio_rt E2E host: clang/cc not found") a-ok)
+      (let* ((bc (cat dir "/studio_app.ambc"))
+             (bin (cat dir "/studio-ml-host"))
+             (emit (run "Emit AlienPic Studio app AMBC"
+                     (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+                           "examples/touch/emit_bytecode.aln"
+                           "examples/alienpic/studio/studio_app.aln" bc)))
+             (srcs (append (core-srcs)
+                           (list "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c"
+                                 "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c"
+                                 "ext/ml_mobile/ampk_plan_ops.c" "ext/ml_mobile/ampk_fenv.c"
+                                 "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tiers.c"
+                                 "ext/ml_mobile/ampk_cpu.c" "ext/ml_mobile/ampk_open.c"
+                                 "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_ops_text.c"
+                                 "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c"
+                                 "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_ffi.c"
+                                 aud-c lim-c bq-c
+                                 "examples/alienpic/studio/studio_ml_host.c")))
+             (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                        "-Iext/touch/core" "-Iext/touch/ios" "-Iext/ml_mobile" "-Iext/audio_rt"))
+             (cmp (run "Compile AlienPic Studio v6 + ext/ml_mobile Track5/6 + audio_rt W2/xfade C11 host"
+                    (append cpp (append srcs (list "-lpthread" "-lm" "-o" bin)))))
+             (r (if (= (+ a-ok (+ emit cmp)) 0)
+                  (run "AlienPic Studio v6 + ext/ml_mobile Track5/6 + audio_rt W2/xfade C11 E2E" (list bin bc ampk cap-ampk))
+                  1)))
+        (+ a-ok (+ emit (+ cmp r)))))))
+
+(def- ambp-stream-alien () -> (list str)
+  (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/test_ambp_stream.aln"))
+
+(def- ambp-stream-suite ((dir str)) -> i64 (!io !exec !fs-ro)
+  (let ((cc (or (find-clang) (sh/sys-which "cc"))))
+    (if (null cc)
+      (progn
+        (print "[SKIP] Touch ambp_stream zero-VM AOT-only C11 gate: clang/cc not found")
+        (run "Pure touch ambp_stream" (ambp-stream-alien)))
+      (let* ((bin (cat dir "/test-ambp-stream-aot-only"))
+             (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                        "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
+                        "-Iext/touch/core" "-Iext/touch/ios"))
+             ;; Links am_vm.c under -DALIEN_TOUCH_AOT_ONLY (value constructors only; 0 VM verifier/interpreter)
+             ;; and deliberately omits am_reload.c to certify zero-VM AOT-only linking!
+             (srcs (list "ext/touch/core/am_runtime.c" "ext/touch/core/am_codec.c"
+                         "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
+                         "ext/touch/core/am_vm.c" "ext/touch/core/am_ambp_stream.c"
+                         "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
+                         "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c"
+                         "tests/touch/test_ambp_stream.c"))
+             (compile (run "Compile zero-VM AOT-only iOS reconciler + am_ambp_stream"
+                           (append cpp (append srcs (list "-o" bin))))))
+        (if (not (= compile 0))
+          (+ compile (run "Pure touch ambp_stream" (ambp-stream-alien)))
+          (let* ((c-ok (run "C11 zero-VM AOT-only iOS host + am_ambp_stream" (list bin)))
+                 (a-ok (run "Pure touch ambp_stream" (ambp-stream-alien)))
+                 (a (sh/exec-cmd (append (ambp-stream-alien) (list "--parity")) ""))
+                 (b (sh/exec-cmd (list bin "--parity") ""))
+                 (par (if (and (= (at a 0) 0) (= (at b 0) 0) (equal (at a 1) (at b 1)))
+                        (progn (print "[PASS] Touch ambp_stream: Pure-Alien == C11 parity + zero-VM AOT-only link") 0)
+                        (progn (print-err "[FAIL] Touch ambp_stream parity mismatch") 1)))
+                 (san (c11-sanitize dir "Touch ambp_stream AOT-only C11" "ambs"
+                                    (list "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY") srcs)))
+            (+ c-ok (+ a-ok (+ par san)))))))))
+
+;; Run every AlienTouch gate while retaining all diagnostics.
+(def- varlist-prim-e2e-suite ((dir str)) -> i64 (!io !exec !fs-ro)
+  (let ((cc (or (find-clang) (sh/sys-which "cc"))))
+    (if (null cc)
+      (progn (print "[SKIP] Touch Wave 14C VarList+Primitives host E2E: clang/cc not found") 0)
+      (let* ((bin (cat dir "/test-varlist-prim-e2e"))
+             (srcs (append (core-srcs)
+                           (list "ext/touch/ios/am_ios_reconciler.c"
+                                 "ext/touch/ios/AMUIKitMockRuntime.c"
+                                 "tests/touch/test_varlist_prim_e2e.c")))
+             (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                        "-Iext/touch/core" "-Iext/touch/ios"))
+             (cmp (run "Compile Wave 14C VarList + Primitives host E2E"
+                    (append cpp (append srcs (list "-lpthread" "-o" bin)))))
+             (r (if (= cmp 0) (run "Wave 14C VarList + Primitives host E2E" (list bin)) 1))
+             (a11y (run "Wave 14C touch_cli a11y-lint on counter.aln"
+                     (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+                           "examples/touch/touch_cli.aln" "a11y-lint" "--strict"
+                           "examples/touch/counter.aln")))
+             (a11y-ap (run "Wave 15B touch_cli a11y-lint --strict on AlienPic 2.1"
+                        (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+                              "examples/touch/touch_cli.aln" "a11y-lint" "--strict"
+                              "examples/alienpic/alienpic.aln"))))
+        (+ cmp (+ r (+ a11y a11y-ap)))))))
+
+(def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((wave1 (cat root "/wave1"))
          (phase0-dir (cat root "/phase0"))
          (wave2a (cat root "/wave2a"))
@@ -1064,8 +1349,32 @@
          (f28 (run "R80 ARM64 AOT Milestone 4 adversarial fuzz"
                 (list "build/alien-run" "--no-cache"
                       "tests/touch/test_r80_arm64_m4_fuzz.aln"
-                      (cat root "/r80_arm64_m4")))))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 (+ f26 (+ f27 f28)))))))))))))))))))))))))))))
+                      (cat root "/r80_arm64_m4"))))
+         (f29 (run "Incremental function compiler, AMDP, and VM parity"
+                (list "build/alien-run" "--no-cache" "-O2" "--lib-dir" "lib" "tests/touch/test_inc_compile.aln")))
+         (f30 (run "Mobile pillar bridge contracts (touch.bridges)"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_touch_bridges.aln")))
+         (f31 (run "120 Hz interruptible physics & hero animation engine (touch.anim + am_anim)"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_touch_anim.aln")))
+         (f32 (primitives-suite root))
+         (f33 (layout-v2-suite root))
+         (f34 (ambp-stream-suite root))
+         (f35 (run "DevTools inspector, telemetry & AmDevTape regression export (touch.devtools)"
+                (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib"
+                      "tests/touch/test_touch_devtools.aln")))
+         (f36 (layout-v2-e2e-suite root))
+         (f37 (studio-bridge-suite root))
+         (f38 (run "AlienPic embedded AlienDB (db.store) + ADML v1 WAL crash recovery"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+                      "examples/alienpic/mvc/test_alienpic_db.aln")))
+         (f39 (varlist-prim-e2e-suite root))
+         (f40 (run "Binary-size ceilings, Wasm IP hygiene & zero-core-bloat gate"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+                      "tests/touch/test_touch_size_budgets.aln")))
+         (f41 (run "Pure ES module IIFE core bundler (touch.web_bundle)"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+                      "tests/touch/test_web_bundle.aln"))))
+    (+ f41 (+ f40 (+ f39 (+ f38 (+ f37 (+ f36 (+ f35 (+ f34 (+ f33 (+ f32 (+ f31 (+ f30 (+ f29 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 (+ f26 (+ f27 f28))))))))))))))))))))))))))))))))))))))))))
 
 ;; Echoes the inner run's stdout line by line as it arrives, collecting its distinct [SKIP] lines; returns them in order
 ;; of first appearance.
@@ -1099,7 +1408,7 @@
 
 ;; Create a missing caller-owned scratch directory, then fail closed on any gate (the --inner child runs the gates and
 ;; exits nonzero on any failure; the parent counts its skips).
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((args (cdr (sys-argv))))
     (cond
       ((and (= (len args) 2) (equal (car args) "--inner"))

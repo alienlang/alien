@@ -1,21 +1,18 @@
 #!/usr/bin/env alien-run
-;;; Compile with --acr --strict-types -O2. Default: emit native measurements as JSON.
-;;; The wire benchmark invokes `serve DIRECTORY` against its own private database.
+;;; Compile with --acr --strict-types -O2. Emits native optimizer and branching measurements as JSON.
 (import acr_net :as net)
 (import result :as res)
 (import db.types :as dbt)
 (import db.store :as st)
-(import db.storage :as disk)
 (import db.branch :as br)
 (import db.aql :as aq)
 (import db.aql_opt :as opt)
-(import db.acr_aql_stream :as stream)
 
 ;; Fail with the storage or planner diagnostic rather than timing an invalid workload.
 (def- (db-ok a) ((r (res/Result a dbt/DbErr))) -> a
   (match r ((res/Ok x) x) ((res/Err e) (error (dbt/db-err-msg e)))))
 
-;; Use the identical two-column schema in both relational and stream workloads.
+;; Use one two-column schema for every relational workload.
 (def- schema ((tid i64)) -> dbt/TableSchema
   (dbt/make-tableschema tid (cat "bench" (str tid)) 1 "id"
     (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "value" 'i64 nil "")) nil 'full))
@@ -79,7 +76,7 @@
          (last (forks b n b)) (dt (fx- (net/acr-monotonic-ns) t0)))
     (if (equal "odd" (br/branch-name last)) (f64/ (f64 dt) (f64 n)) (error "fork loop incomplete"))))
 
-;; Print independently validated native metrics for the Python result combiner.
+;; Print independently validated native metrics as one JSON object.
 (def- native () -> i64 !io
   (let* ((empty (db-ok (st/db-create-table (db-ok (st/db-create-table
                  (db-ok (st/db-create-table (st/db-empty-snap "wave11-bench0001") (schema 1))) (schema 2))) (schema 3))))
@@ -88,22 +85,7 @@
          (_ (print (cat "{\"access\":" scan ",\"join\":" join ",\"fork_ns\":{\"100\":" (f64->str small)
                       ",\"100000\":" (f64->str large) "}}")))) 0))
 
-;; Initialize the private disk, announce the port, and stop on stdin EOF or newline.
-(def- serve ((dir str)) -> i64 (!io !fs !fs-ro !try !actors)
-  (let ((db (db-ok (disk/disk-db-create dir "wave11-stream001" (disk/DurableTier2Sync) 0 0))))
-    (match (disk/disk-db-exec-txn-checked db (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
-              (let ((next (db-ok (st/db-txn-create-table tx (schema 1))))) (res/Ok (cons next t)))))
-      ((disk/DiskTxnErr d e) (let ((_ (disk/disk-db-close d))) (error (dbt/db-err-msg e))))
-      ((disk/DiskTxnOk d _)
-       (let ((_ (disk/disk-db-close d)))
-         (match (stream/stream-start dir 0)
-           ((res/Err e) (error e))
-           ((res/Ok server) (let* ((_ (print (stream/streamserver-port server))) (_ (read-line)))
-                              (if (stream/stream-stop server) 0 1)))))))))
-
-;; Keep the native benchmark and companion benchmark server independently runnable.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !try !actors)
+;; Run the native optimizer and branching benchmark.
+(def xa-cli-main () -> i64 !io
   (let ((args (cli-args)))
-    (cond ((null args) (native))
-      ((and (fx= (len args) 2) (equal (car args) "serve")) (serve (nth 1 args)))
-      (t (error "usage: bench_opt_stream_branch [serve DIRECTORY]")))))
+    (if (null args) (native) (error "usage: bench_opt_stream_branch"))))

@@ -16,7 +16,9 @@
   (import str :as s)
   (import ml.num :as num)
   (import ml.bin_codec :as bc)
-  (export RtFfiSession rtffisession-p rtffisession-backend rtffisession-dir rtffisession-has-cpu-fused
+  (import ml.cuda_jagged_attn :as ja)
+  (export RtFfiSession rtffisession-p rtffisession-st rtffisession-backend rtffisession-dir rtffisession-has-cpu-fused
+          rtf-jagged-attn-fwd! rtf-jagged-attn-bwd! rtf-jagged-bmm!
           rtf-abi-version rtf-start rtf-stop rtf-raw-rpc rtf-rpc rtf-stats rtf-active-handles
           rtf-ping rtf-info rtf-sync rtf-reset-peak rtf-set-deterministic
           rtf-epoch-push rtf-epoch-pop rtf-epoch-keep! rtf-free
@@ -25,9 +27,10 @@
           rtf-upload-f64 rtf-download-f64 rtf-upload-i32 rtf-download-i32
           rtf-upload-i64 rtf-download-i64
           rtf-tensor-view rtf-op rtf-fill rtf-arange rtf-ew-unary rtf-ew-binary rtf-cast
-          rtf-gemm rtf-bmm rtf-rmsnorm-fwd rtf-batch-run
-          rtf-plan-create rtf-plan-run rtf-plan-run-direct rtf-plan-free rtf-plan-info
-          rtf-quant-pack-w! rtf-quant-pack-s! rtf-qgemm! rtf-qgemm-step
+          rtf-gemm rtf-bmm rtf-bmm-ex rtf-rmsnorm-fwd rtf-batch-run
+          rtf-plan-create rtf-plan-run rtf-plan-run-direct rtf-plan-run-handles rtf-plan-run-repeat
+          rtf-pinned-alloc rtf-pinned-free rtf-plan-free rtf-plan-info
+          rtf-quant-pack-w! rtf-quant-pack-s! rtf-qgemm! rtf-qgemm-step rtf-quant-matmul
           rtf-kv-pool-alloc! rtf-kv-pool-apply! rtf-paged-attn! rtf-paged-attn-step)
 
   ;; ---------------------------------------------------------------------------
@@ -61,11 +64,22 @@
   (extern-c c-rt-ffi-plan-run "alien_ml_ffi_plan_run"
             ((st c-ptr) (plan-id i64) (ins c-ptr) (n-in i32) (don c-ptr) (n-don i32)
              (outs c-ptr) (out-cap i32) (n-out c-ptr)) -> i32)
+  (extern-c c-rt-ffi-plan-run-handles "alien_ml_ffi_plan_run_handles"
+            ((st c-ptr) (plan-id i32) (ins c-ptr) (n-in i32) (outs c-ptr) (max-out i32)
+             (out-n c-ptr) (flags u32)) -> i32)
+  (extern-c c-rt-ffi-plan-run-repeat "alien_ml_ffi_plan_run_repeat"
+            ((st c-ptr) (plan-id i32) (n-steps i32) (ins-tab c-ptr) (n-in i32) (per-step i32)
+             (outs c-ptr) (max-out i32) (out-n c-ptr) (flags u32)) -> i32)
+  (extern-c c-rt-ffi-pinned-alloc "alien_ml_ffi_pinned_alloc" ((st c-ptr) (nbytes u64) (out-ptr c-ptr)) -> i32)
+  (extern-c c-rt-ffi-pinned-free "alien_ml_ffi_pinned_free" ((st c-ptr) (ptr c-ptr)) -> i32)
   (extern-c c-rt-ffi-paged-attn-step "alien_ml_ffi_paged_attn_step"
             ((st c-ptr) (hs c-ptr) (n-new i64) (batch i64) (n-heads i64) (n-kv i64)
              (max-blocks i64) (causal i32) (scale f64) (out-h c-ptr)) -> i32)
   (extern-c c-rt-ffi-qgemm-step "alien_ml_ffi_qgemm_step"
             ((st c-ptr) (mode c-str) (a i64) (qw i64) (sc i64) (m i64) (n i64) (k i64) (out-h c-ptr)) -> i32)
+  (extern-c c-rt-ffi-quant-matmul "alien_ml_ffi_quant_matmul"
+            ((st c-ptr) (mode u32) (a i64) (w i64) (ws i64) (as i64) (bias i64)
+             (m i64) (n i64) (k i64) (out-dt i32) (out-h c-ptr)) -> i32)
   (extern-c c-rt-ffi-scratch-cas "alien_ml_ffi_scratch_cas" ((word c-ptr) (expected u32) (desired u32)) -> u32)
 
   ;; ---------------------------------------------------------------------------
@@ -102,8 +116,8 @@
   ;; Bulk tensor scratch; larger transfers use a temporary malloc of the exact size.
   (def- data-cap-bytes () -> i64 4194304)
 
-  ;; Handle-array scratch: 3 x 1024 handles (PLAN_RUN inputs, donations and outputs; paged-attn handles).
-  (def- hbuf-slots () -> i64 1024)
+  ;; Handle-array scratch: 3 x 4096 handles, matching RT_PLAN_MAX_IO (inputs, donations, outputs).
+  (def- hbuf-slots () -> i64 4096)
 
   ;; Out-parameter cell: 64 bytes of out-parameters (an RtFfiTensorView is exactly 64), then an inline
   ;; buffer for small private transfers.
@@ -479,6 +493,30 @@
     (let ((r (rtf-rpc sess cmd)))
       (if (eq (car r) 'err) r (cons 'ok t))))
 
+  ;; Dispatches a shared jagged command only after its wire tokens are validated.
+  (def- jagged-rpc! ((sess RtFfiSession) (cmd (pair sym any))) -> (pair sym any) !ffi
+    (if (eq (car cmd) 'err) cmd (rtf-rpc-unit sess (cdr cmd))))
+
+  ;; Runs eager BF16 or FP8 jagged attention forward (modes 0/1 softmax, 2/3 HSTU).
+  (def rtf-jagged-attn-fwd! ((sess RtFfiSession) (q i64) (k i64) (v i64) (cu-q i64) (cu-k i64)
+                             (out i64) (lse i64) (in-fmt sym) (out-fmt sym) (h i64) (hkv i64) (d i64)
+                             (mode i64) (eff-scale f64) (out-scale f64)) -> (pair sym any) !ffi
+    (jagged-rpc! sess (ja/ja-tc-fwd-cmd q k v cu-q cu-k out lse in-fmt out-fmt h hkv d mode eff-scale out-scale)))
+
+  ;; Runs eager BF16 or FP8 jagged attention backward into preallocated BF16 gradients.
+  (def rtf-jagged-attn-bwd! ((sess RtFfiSession) (q i64) (k i64) (v i64) (cu-q i64) (cu-k i64) (out i64) (lse i64)
+                             (dout i64) (delta i64) (dq i64) (dk i64) (dv i64) (in-fmt sym) (h i64) (hkv i64) (d i64)
+                             (mode i64) (qk-scale f64) (dp-scale f64) (dq-scale f64) (dk-scale f64) (dv-scale f64)
+                             (o-do-scale f64)) -> (pair sym any) !ffi
+    (jagged-rpc! sess (ja/ja-tc-bwd-cmd q k v cu-q cu-k out lse dout delta dq dk dv in-fmt h hkv d mode
+                                       qk-scale dp-scale dq-scale dk-scale dv-scale o-do-scale)))
+
+  ;; Multiplies packed jagged rows by one dense matrix per segment on CUDA.
+  (def rtf-jagged-bmm! ((sess RtFfiSession) (x i64) (y i64) (offsets i64) (out i64)
+                        (in-fmt sym) (out-fmt sym) (k i64) (n i64) (trans-y bool) (silu bool)
+                        (ab-scale f64) (out-inv-scale f64)) -> (pair sym any) !ffi
+    (jagged-rpc! sess (ja/ja-tc-dense-bmm-cmd x y offsets out in-fmt out-fmt k n trans-y silu ab-scale out-inv-scale)))
+
   ;; Returns (ok . (list active_handles active_bytes active_blobs)) straight from the RtState counters.
   (def rtf-stats ((sess RtFfiSession)) -> (pair sym any) !ffi
     (if (dead-p sess)
@@ -807,6 +845,17 @@
                       (bool-flag trans-a) " " (bool-flag trans-b))
                  "rtf-bmm"))
 
+  ;; Computes extended batched GEMM of shape (batch, m, n, k) for bf16/f16 inputs with explicit output dtype and f32 alpha.
+  (def rtf-bmm-ex ((sess RtFfiSession) (a-h i64) (b-h i64) (batch i64) (m i64) (n i64) (k i64) (trans-a bool)
+                   (trans-b bool) (out-dtype any) (alpha f64)) -> (pair sym any) !ffi
+    (let ((ra (format-scalar-val "f32" alpha)))
+      (if (eq (car ra) 'err)
+        ra
+        (rtf-rpc-i64 sess
+                     (cat "BMM_EX " (str a-h) " " (str b-h) " " (str batch) " " (str m) " " (str n) " " (str k) " "
+                          (bool-flag trans-a) " " (bool-flag trans-b) " " (sym-or-str out-dtype) " " (cdr ra))
+                     "rtf-bmm-ex"))))
+
   ;; Runs the fused CPU RMSNorm forward (CPU_RMSNORM_FWD x w rows cols eps).
   (def rtf-rmsnorm-fwd ((sess RtFfiSession) (x-h i64) (w-h i64) (rows i64) (cols i64) (eps f64)) -> (pair sym any) !ffi
     (let ((re (format-scalar-val "f64" eps)))
@@ -931,6 +980,112 @@
         ((fx> cnt cap) (cons 'err "rtf-plan-run-direct: output count exceeds its buffer"))
         (t (cons 'ok (read-handles outs (fx- cnt 1) nil))))))
 
+  ;; Zeroes handle slots [i..n) in a C u64 handle array so stale handles from prior calls cannot leak in.
+  (def- zero-handles ((p i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn (ffi-write-i64 p (fx* 8 i) 0) (zero-handles p (fx+ i 1) n))))
+
+  ;; Runs compiled plan plan-id via alien_ml_ffi_plan_run_handles (zero ASCII, optional CG_PATCH / REUSE_OUTS).
+  (def rtf-plan-run-handles ((sess RtFfiSession) (plan-id i64) (in-hs (list i64)) (reuse-outs (list i64))
+                             (max-outs i64) (flags i64)) -> (pair sym any) !ffi
+    (let* ((cap (hbuf-slots))
+           (ni (length in-hs))
+           (nr (length reuse-outs))
+           (reuse-p (not (fx= (fxand flags 4) 0)))
+           (ocap (cond ((fx> nr max-outs) nr) ((fx< max-outs 1) 1) (t max-outs))))
+      (cond
+        ((dead-p sess) (dead-err "rtf-plan-run-handles"))
+        ((or (fx<= plan-id 0) (fx> plan-id 2147483647)) (cons 'err "rtf-plan-run-handles: invalid plan id"))
+        ((or (fx< flags 0) (fx> flags 7)) (cons 'err "rtf-plan-run-handles: invalid flags"))
+        ((or (fx> ni cap) (fx> ocap cap)) (cons 'err "rtf-plan-run-handles: too many handles"))
+        ((and reuse-p (fx< nr max-outs))
+         (cons 'err "rtf-plan-run-handles: REUSE_OUTS requires at least max-outs reuse handles"))
+        (t
+         (let* ((oc (open-cell sess))
+                (cell (cdr oc))
+                (hb (cond ((fx= cell 0) 0) ((car oc) (rtffisession-hbuf sess)) (t (c-malloc (fx* 24 cap)))))
+                (res (if (fx= hb 0)
+                       (cons 'err "rtf-plan-run-handles: buffer allocation failed")
+                       (let* ((outs (fx+ hb (fx* 16 cap)))
+                              (_wi (write-handles hb in-hs 0))
+                              (_wo (if (not (null reuse-outs)) (write-handles outs reuse-outs 0) 0))
+                              (_zo (zero-handles outs nr ocap))
+                              (_z (ffi-write-i64 cell 0 0))
+                              (rc (c-rt-ffi-plan-run-handles (rtffisession-st sess) plan-id hb ni outs ocap cell flags))
+                              (cnt (fxand (ffi-read-i64 cell 0) 4294967295)))
+                         (if (fx= rc 0)
+                           (cons 'ok (read-handles outs (fx- cnt 1) nil))
+                           (ffi-err "rtf-plan-run-handles" rc))))))
+           (if (and (not (car oc)) (not (fx= hb 0))) (c-free hb) nil)
+           (close-cell sess oc)
+           res)))))
+
+  ;; Runs compiled plan plan-id n-steps times asynchronously via alien_ml_ffi_plan_run_repeat.
+  (def rtf-plan-run-repeat ((sess RtFfiSession) (plan-id i64) (n-steps i64) (ins-table (list i64)) (n-in i64)
+                            (per-step bool) (reuse-outs (list i64)) (max-outs i64) (flags i64))
+    -> (pair sym any) !ffi
+    (let* ((cap (hbuf-slots))
+           (ntab (length ins-table))
+           (nr (length reuse-outs))
+           (reuse-p (not (fx= (fxand flags 4) 0)))
+           (ocap (cond ((fx> nr max-outs) nr) ((fx< max-outs 1) 1) (t max-outs))))
+      (cond
+        ((dead-p sess) (dead-err "rtf-plan-run-repeat"))
+        ((or (fx<= plan-id 0) (fx> plan-id 2147483647) (fx<= n-steps 0) (fx> n-steps 1000000))
+         (cons 'err "rtf-plan-run-repeat: invalid plan id or n-steps"))
+        ((or (fx< flags 0) (fx> flags 7)) (cons 'err "rtf-plan-run-repeat: invalid flags"))
+        ((or (fx< n-in 0) (fx> n-in cap) (fx> ocap cap) (not (fx= ntab (if per-step (fx* n-steps n-in) n-in))))
+         (cons 'err "rtf-plan-run-repeat: handle count or table length mismatch"))
+        ((and reuse-p (fx< nr max-outs))
+         (cons 'err "rtf-plan-run-repeat: REUSE_OUTS requires at least max-outs reuse handles"))
+        (t
+         (let* ((oc (open-cell sess))
+                (own (car oc))
+                (cell (cdr oc))
+                (big-in (or (not own) (fx> ntab cap)))
+                (in-p (cond ((fx= cell 0) 0) ((fx= ntab 0) 0) (big-in (c-malloc (fx* 8 ntab))) (t (rtffisession-hbuf sess))))
+                (out-p (cond ((fx= cell 0) 0) (own (fx+ (rtffisession-hbuf sess) (fx* 16 cap))) (t (c-malloc (fx* 8 ocap)))))
+                (res (if (or (fx= cell 0) (fx= out-p 0) (and (fx> ntab 0) (fx= in-p 0)))
+                       (cons 'err "rtf-plan-run-repeat: buffer allocation failed")
+                       (let* ((_wi (if (fx> ntab 0) (write-handles in-p ins-table 0) 0))
+                              (_wo (if (not (null reuse-outs)) (write-handles out-p reuse-outs 0) 0))
+                              (_zo (zero-handles out-p nr ocap))
+                              (_z (ffi-write-i64 cell 0 0))
+                              (rc (c-rt-ffi-plan-run-repeat (rtffisession-st sess) plan-id n-steps in-p n-in
+                                                            (if per-step 1 0) out-p ocap cell flags))
+                              (cnt (fxand (ffi-read-i64 cell 0) 4294967295)))
+                         (if (fx= rc 0)
+                           (cons 'ok (read-handles out-p (fx- cnt 1) nil))
+                           (ffi-err "rtf-plan-run-repeat" rc))))))
+           (if (and big-in (not (fx= in-p 0))) (c-free in-p) nil)
+           (if (and (not own) (not (fx= out-p 0))) (c-free out-p) nil)
+           (close-cell sess oc)
+           res)))))
+
+  ;; Allocates page-locked host memory via alien_ml_ffi_pinned_alloc, returning (ok . ptr-i64).
+  (def rtf-pinned-alloc ((sess RtFfiSession) (nbytes i64)) -> (pair sym any) !ffi
+    (cond
+      ((dead-p sess) (dead-err "rtf-pinned-alloc"))
+      ((fx<= nbytes 0) (cons 'err "rtf-pinned-alloc: nbytes must be positive"))
+      (t
+       (let* ((oc (open-cell sess))
+              (cell (cdr oc))
+              (res (if (fx= cell 0)
+                     (cons 'err "rtf-pinned-alloc: buffer allocation failed")
+                     (let* ((_z (ffi-write-i64 cell 0 0))
+                            (rc (c-rt-ffi-pinned-alloc (rtffisession-st sess) nbytes cell)))
+                       (if (fx= rc 0) (cons 'ok (ffi-read-i64 cell 0)) (ffi-err "rtf-pinned-alloc" rc))))))
+         (close-cell sess oc)
+         res))))
+
+  ;; Frees a host buffer returned by rtf-pinned-alloc.
+  (def rtf-pinned-free ((sess RtFfiSession) (ptr i64)) -> (pair sym any) !ffi
+    (if (dead-p sess)
+      (dead-err "rtf-pinned-free")
+      (let ((rc (c-rt-ffi-pinned-free (rtffisession-st sess) ptr)))
+        (if (fx= rc 0) (cons 'ok t) (ffi-err "rtf-pinned-free" rc)))))
+
   ;; Releases a compiled plan.
   (def rtf-plan-free ((sess RtFfiSession) (plan-id i64)) -> (pair sym any) !ffi
     (rtf-rpc-unit sess (cat "PLAN_FREE " (str plan-id))))
@@ -973,6 +1128,38 @@
                        (if (fx= rc 0) (cons 'ok (ffi-read-i64 cell 0)) (ffi-err "rtf-qgemm-step" rc))))))
          (close-cell sess oc)
          res))))
+
+  ;; Maps a quantized matmul mode symbol ('w8a16, 'w8a8 / 'w8a8_static, 'w8a8_dyn / 'w8a8_dynamic) to its C enum.
+  (def- quant-matmul-mode-code ((mode-s str)) -> i64
+    (cond
+      ((equal mode-s "w8a16") 0)
+      ((or (equal mode-s "w8a8") (equal mode-s "w8a8_static")) 1)
+      ((or (equal mode-s "w8a8_dyn") (equal mode-s "w8a8_dynamic")) 2)
+      (t -1)))
+
+  ;; Computes INT8 quantized matmul C[M,N] = dequant(A[M,K] @ W[N,K]^T) + optional bias[N] via
+  ;; alien_ml_ffi_quant_matmul. Pass 0 for a-scale-h in w8a16/w8a8_dyn and 0 for bias-h when absent.
+  (def rtf-quant-matmul ((sess RtFfiSession) (mode sym) (a-h i64) (w-h i64) (w-scale-h i64)
+                         (a-scale-h i64) (bias-h i64) (m i64) (n i64) (k i64)
+                         (out-dtype sym)) -> (pair sym any) !ffi
+    (let* ((mc (quant-matmul-mode-code (symbol-to-string mode)))
+           (dc (dtype-code (symbol-to-string out-dtype))))
+      (cond
+        ((dead-p sess) (dead-err "rtf-quant-matmul"))
+        ((fx< mc 0) (cons 'err (cat "rtf-quant-matmul: ERR_INVALID_ARG unknown mode " (symbol-to-string mode))))
+        ((fx< dc 0) (cons 'err (cat "rtf-quant-matmul: ERR_DTYPE unknown out-dtype " (symbol-to-string out-dtype))))
+        (t
+         (let* ((oc (open-cell sess))
+                (cell (cdr oc))
+                (res (if (fx= cell 0)
+                       (cons 'err "rtf-quant-matmul: buffer allocation failed")
+                       (let ((rc (c-rt-ffi-quant-matmul (rtffisession-st sess) mc a-h w-h w-scale-h
+                                                        a-scale-h bias-h m n k dc cell)))
+                         (if (fx= rc 0)
+                           (cons 'ok (ffi-read-i64 cell 0))
+                           (ffi-err "rtf-quant-matmul" rc))))))
+           (close-cell sess oc)
+           res)))))
 
   ;; Allocates a zeroed KV pool [num-blocks, n-kv-heads, block-size, head-dim].
   (def rtf-kv-pool-alloc! ((sess RtFfiSession) (dtype sym) (num-blocks i64) (n-kv-heads i64) (block-size i64) (head-dim i64)) -> (pair sym any) !ffi

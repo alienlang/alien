@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 183 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 185 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -584,7 +584,10 @@ function xaireFactValidStrP(s) {
   );
 }
 
-/** Parses a single AIR fact annotation: bare fact name or structured `(kind K)`, `(tag N)`, `(range LO HI)`, `(len-of V)`. */
+/**
+ * Parses a single AIR fact annotation: bare fact name or structured `(kind K)`, `(tag N)`, `(range LO HI)`, `(len-of V)`,
+ * and the W13-C claims `(len-lin K (C P) ...)` and `(shape NAME)`; the internal `(cert ...)` wrapper is rejected.
+ */
 /** @param {unknown} form @returns {XaaeParseRes} */
 function xaireParseFact(form) {
   if (symbolp(form)) {
@@ -632,11 +635,63 @@ function xaireParseFact(form) {
       } else {
         return xaireErr("invalid len-of in fact");
       }
+    } else if ((al_equal(hd, "len-lin") && (n >= 2n))) {
+      return xaireParseLenLin(form);
+    } else if ((al_equal(hd, "shape") && (n === 2n))) {
+      const nm = xaireIdentStr(nth(1n, form));
+      if ((stringp(nm) && (al_len(nm) > 0n))) {
+        return xaireOk(["shape", nm]);
+      } else {
+        return xaireErr("invalid shape in fact");
+      }
+    } else if (al_equal(hd, "cert")) {
+      return xaireErr("air-parse: reserved (cert ...) fact");
     } else {
       return xaireErr("invalid fact form");
     }
   } else {
     return xaireErr("invalid fact form");
+  }
+}
+
+/**
+ * Parses a W13-C `(len-lin K (C P) ...)` claim (Section 7.2 schema: integer `|K| < 2^40`, `K >= 0` without peers, at
+ * most 4 peer terms with `1 <= C <= 2^16` naming SSA values) into `("len-lin" K (C "P") ...)`; the claim is inert
+ * and only checked dynamically under `--check-facts`.
+ */
+/** @param {unknown} form @returns {XaaeParseRes} */
+function xaireParseLenLin(form) {
+  const k = nth(1n, form);
+  const ts = xaireParseLenLinTerms(tail(tail(form)), null);
+  if ((numberp(k) &&
+    (!f64p(k)) &&
+    (k < 1099511627776n) &&
+    (k > -1099511627776n) &&
+    (!(al_eq(ts, sym("bad")))) &&
+    (pairp(ts) || (k >= 0n)) &&
+    (xaireListLen(ts) <= 4n))) {
+    return xaireOk(cons("len-lin", cons(k, ts)));
+  } else {
+    return xaireErr("invalid len-lin in fact");
+  }
+}
+
+/** `(C "P")` peer terms of a parsed `len-lin` form, or 'bad. */
+/** @param {unknown} xs @param {unknown} acc @returns {unknown} */
+function xaireParseLenLinTerms(xs, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if ((pairp(head(xs)) &&
+    al_truthy(xaireProperListP(head(xs))) &&
+    (xaireListLen(head(xs)) === 2n) &&
+    numberp(nth(0n, head(xs))) &&
+    (!(f64p(nth(0n, head(xs))))) &&
+    (nth(0n, head(xs)) >= 1n) &&
+    (nth(0n, head(xs)) <= 65536n) &&
+    stringp(xaireValIdentStr(nth(1n, head(xs)))))) {
+    return xaireParseLenLinTerms(tail(xs), cons([nth(0n, head(xs)), xaireValIdentStr(nth(1n, head(xs)))], acc));
+  } else {
+    return sym("bad");
   }
 }
 
@@ -3235,6 +3290,43 @@ function xairePackedRtSpec(rname) {
     {
       return cons(3n, u8VecSet);
     }
+    case "rt_b_u8_vec_u16_at":
+    {
+      return cons(2n, u8VecU16At);
+    }
+    case "rt_b_u8_vec_u32_at":
+    {
+      return cons(2n, u8VecU32At);
+    }
+    case "rt_b_u8_vec_u56_at":
+    {
+      return cons(2n, u8VecU56At);
+    }
+    case "rt_b_u8_vec_set_u16":
+    case "rt_fbip_u8_vec_set_u16":
+    {
+      return cons(3n, u8VecSetU16);
+    }
+    case "rt_b_u8_vec_set_u32":
+    case "rt_fbip_u8_vec_set_u32":
+    {
+      return cons(3n, u8VecSetU32);
+    }
+    case "rt_b_u8_vec_set_u56":
+    case "rt_fbip_u8_vec_set_u56":
+    {
+      return cons(3n, u8VecSetU56);
+    }
+    case "rt_b_u8_vec_copy":
+    case "rt_fbip_u8_vec_copy":
+    {
+      return cons(5n, u8VecCopy);
+    }
+    case "rt_b_u8_vec_fill":
+    case "rt_fbip_u8_vec_fill":
+    {
+      return cons(4n, u8VecFill);
+    }
     case "rt_b_u8_vec_sum":
     {
       return cons(1n, u8VecSum);
@@ -3363,6 +3455,22 @@ function xairePackedRtSpec(rname) {
     case "rt_b_i64_clz":
     {
       return cons(1n, i64Clz);
+    }
+    case "rt_b_crc32_ieee_str":
+    {
+      return cons(4n, crc32IeeeStr);
+    }
+    case "rt_b_crc32_ieee_u8_vec":
+    {
+      return cons(4n, crc32IeeeU8Vec);
+    }
+    case "rt_b_adler32_update":
+    {
+      return cons(4n, adler32Update);
+    }
+    case "rt_b_adler32_combine":
+    {
+      return cons(3n, adler32Combine);
     }
     default:
     {
@@ -3688,6 +3796,11 @@ function xaireByteOp(key) {
     {
       return ["rt_b_bytes_find_non_ascii", 2n, sym("non-ascii")];
     }
+    case "bytes-find-html-special":
+    case "rt_b_bytes_find_html_special":
+    {
+      return ["rt_b_bytes_find_html_special", 2n, sym("html")];
+    }
     case "bytes-find-byte-in":
     case "rt_b_bytes_find_byte_in":
     {
@@ -3811,6 +3924,8 @@ function xaireByteIndexed(op, width, text, args, dgen, astk, mem) {
     return [true, [bytesSkipWs(text, i)]];
   } else if (al_eq(op, sym("atom"))) {
     return [true, [bytesScanAtom(text, i)]];
+  } else if (al_eq(op, sym("html"))) {
+    return [true, [bytesFindHtmlSpecial(text, i)]];
   } else if (al_eq(op, sym("non-ascii"))) {
     if (((i < 0n) || (i > al_len(text)))) {
       return [null, [sym("trap"), "bounds", "Index out of bounds"]];

@@ -5594,6 +5594,145 @@ static bool rt_op_bmm(RtState *st, const RtSlot *a, const RtSlot *b,
     return true;
 }
 
+static inline float rt_bmm_ex_load16(const uint16_t *p, RtDtype dt, int64_t idx) {
+    return (dt == DT_BF16) ? rt_bf16_to_f32(p[idx]) : rt_f16_to_f32(p[idx]);
+}
+
+static inline void rt_bmm_ex_store(void *out, RtDtype dt, int64_t idx, float v) {
+    if (dt == DT_F32) ((float *)out)[idx] = v;
+    else if (dt == DT_BF16) ((uint16_t *)out)[idx] = rt_f32_to_bf16(v);
+    else ((uint16_t *)out)[idx] = rt_f32_to_f16(v);
+}
+
+static void rt_bmm_ex_gemm_rows(const uint16_t *ap, RtDtype a_dt,
+                                const uint16_t *bp, RtDtype b_dt,
+                                void *cp, RtDtype out_dt, int64_t c_base,
+                                int64_t M, int64_t N, int64_t K,
+                                bool trans_a, bool trans_b, float alpha,
+                                int64_t r0, int64_t r1) {
+    for (int64_t i = r0; i < r1; ++i) {
+        for (int64_t j = 0; j < N; ++j) {
+            float acc = 0.0f;
+            for (int64_t p = 0; p < K; ++p) {
+                float av = rt_bmm_ex_load16(ap, a_dt, trans_a ? (p * M + i) : (i * K + p));
+                float bv = rt_bmm_ex_load16(bp, b_dt, trans_b ? (j * K + p) : (p * N + j));
+                acc += av * bv;
+            }
+            rt_bmm_ex_store(cp, out_dt, c_base + i * N + j, alpha * acc);
+        }
+    }
+}
+
+typedef struct {
+    RtDtype a_dt, b_dt, out_dt;
+    const uint16_t *A;
+    const uint16_t *B;
+    void *C;
+    int64_t B_cnt, M, N, K;
+    int64_t mk, kn, mn;
+    bool trans_a, trans_b;
+    float alpha;
+    bool shard_rows;
+} RtBmmExPoolCtx;
+
+static void rt_bmm_ex_pool_task(void *ctx, int tid, int nthreads) {
+    RtBmmExPoolCtx *c = (RtBmmExPoolCtx *)ctx;
+    if (c->shard_rows) {
+        int64_t base = c->M / nthreads;
+        int64_t rem = c->M % nthreads;
+        int64_t r0 = (int64_t)tid * base + (tid < rem ? tid : rem);
+        int64_t r1 = r0 + base + (tid < rem ? 1 : 0);
+        rt_bmm_ex_gemm_rows(c->A, c->a_dt, c->B, c->b_dt, c->C, c->out_dt, 0,
+                            c->M, c->N, c->K, c->trans_a, c->trans_b, c->alpha, r0, r1);
+        return;
+    }
+    int64_t base = c->B_cnt / nthreads;
+    int64_t rem = c->B_cnt % nthreads;
+    int64_t b0 = (int64_t)tid * base + (tid < rem ? tid : rem);
+    int64_t b1 = b0 + base + (tid < rem ? 1 : 0);
+    for (int64_t bi = b0; bi < b1; ++bi) {
+        rt_bmm_ex_gemm_rows(c->A + bi * c->mk, c->a_dt, c->B + bi * c->kn, c->b_dt,
+                            c->C, c->out_dt, bi * c->mn,
+                            c->M, c->N, c->K, c->trans_a, c->trans_b, c->alpha, 0, c->M);
+    }
+}
+
+/* Parse BMM_EX geometry and optional paired transposes/alpha for both wire paths. */
+static bool rt_bmm_ex_parse(char **toks, int ntoks, int64_t dims[6], RtDtype *dt, AlienArg *alpha) {
+    if (ntoks != 8 && ntoks != 9 && ntoks != 10 && ntoks != 11) return false;
+    for (int i = 0; i < 4; ++i) {
+        if (!rt_parse_i64(toks[3 + i], &dims[i])) return false;
+    }
+    int dtype_idx = 7;
+    dims[4] = dims[5] = 0;
+    if (ntoks >= 10) {
+        if (!rt_parse_i64(toks[7], &dims[4]) || !rt_parse_i64(toks[8], &dims[5])) return false;
+        dtype_idx = 9;
+    }
+    return rt_parse_dtype(toks[dtype_idx], dt) &&
+           rt_parse_scalar_val(DT_F32, ntoks > dtype_idx + 1 ? toks[dtype_idx + 1] : "1", alpha);
+}
+
+/* Clean numerical CPU fallback for BMM_EX: row-major C[B,M,N] = alpha * op(A) @ op(B)
+ * with BF16/F16 inputs, exact IEEE FP32 accumulation, and F32/BF16/F16 output. */
+static bool rt_op_bmm_ex(RtState *st, const RtSlot *a, const RtSlot *b,
+                         int64_t B, int64_t M, int64_t N, int64_t K,
+                         bool trans_a, bool trans_b, RtDtype out_dt, float alpha,
+                         uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda || (a && a->is_cuda) || (b && b->is_cuda))
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
+    if (!a || !b)
+        return rt_op_err(errcode, errbuf, errsz, "ERR_STALE_HANDLE", "stale handle");
+    if ((a->dtype != DT_BF16 && a->dtype != DT_F16) ||
+        (b->dtype != DT_BF16 && b->dtype != DT_F16))
+        return rt_op_err(errcode, errbuf, errsz, "BAD_DTYPE", "bmm_ex requires bf16 or f16 inputs");
+    if (out_dt != DT_F32 && out_dt != DT_BF16 && out_dt != DT_F16)
+        return rt_op_err(errcode, errbuf, errsz, "BAD_DTYPE", "bmm_ex output dtype must be f32, bf16, or f16");
+    if (!isfinite(alpha))
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "bmm_ex alpha must be finite");
+    int64_t mk = 0, bmk = 0, kn = 0, bkn = 0, mn = 0, bmn = 0;
+    size_t out_bytes = 0;
+    if (B < 0 || M < 0 || N < 0 || K < 0 ||
+        B > INT_MAX || M > INT_MAX || N > INT_MAX || K > INT_MAX ||
+        __builtin_mul_overflow(M, K, &mk) || __builtin_mul_overflow(B, mk, &bmk) ||
+        __builtin_mul_overflow(K, N, &kn) || __builtin_mul_overflow(B, kn, &bkn) ||
+        __builtin_mul_overflow(M, N, &mn) || __builtin_mul_overflow(B, mn, &bmn) ||
+        a->numel < bmk || b->numel < bkn ||
+        __builtin_mul_overflow((size_t)bmn, rt_dtype_size(out_dt), &out_bytes) ||
+        out_bytes > RT_MAX_SLOT_BYTES)
+        return rt_op_err(errcode, errbuf, errsz, "SHAPE_MISMATCH", "bmm_ex shape mismatch");
+    if ((bmk > 0 && !a->host_ptr) || (bkn > 0 && !b->host_ptr))
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "bmm_ex requires host-backed input slots");
+
+    /* BLAS rule: empty K or alpha == 0 yields exact zero without reading A/B (no 0 * NaN). */
+    bool zero_out = (bmn == 0 || K == 0 || alpha == 0.0f);
+    int slot = rt_alloc_slot_ex(st, out_dt, bmn, zero_out, out_h, errbuf, errsz);
+    if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
+    if (zero_out) return true;
+
+    RtSlot *out = &st->slots[slot];
+    const uint16_t *ap = (const uint16_t *)a->host_ptr;
+    const uint16_t *bp = (const uint16_t *)b->host_ptr;
+    bool parallel = (double)B * (double)M * (double)N * (double)K >= RT_GEMM_POOL_MIN_WORK;
+    if (parallel && (B > 1 || M > 1)) {
+        bool shard_rows = (B == 1);
+        int64_t units = shard_rows ? M : B;
+        int max_t = units < RT_POOL_MAX_THREADS ? (int)units : RT_POOL_MAX_THREADS;
+        RtBmmExPoolCtx bctx = {
+            a->dtype, b->dtype, out_dt, ap, bp, out->host_ptr,
+            B, M, N, K, mk, kn, mn, trans_a, trans_b, alpha, shard_rows
+        };
+        rt_pool_run(&st->pool, max_t, rt_bmm_ex_pool_task, &bctx);
+    } else {
+        for (int64_t bi = 0; bi < B; ++bi) {
+            rt_bmm_ex_gemm_rows(ap + bi * mk, a->dtype, bp + bi * kn, b->dtype,
+                                out->host_ptr, out_dt, bi * mn,
+                                M, N, K, trans_a, trans_b, alpha, 0, M);
+        }
+    }
+    return true;
+}
+
 /* 10. Reduce axis */
 /* Chunk height target (128 KiB) so short-row strips stay in L2/L1-dTLB regardless of axis_len;
  * medium-width strips (49..96 f32 / 25..48 f64) cap at 1 MiB and switch to streaming row-wise above it. */
