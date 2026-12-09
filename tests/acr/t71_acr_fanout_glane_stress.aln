@@ -416,18 +416,82 @@
                 (append pre (list q exe "--" mode)))))
     (sys-exec cmd "")))
 
-;; Run Phase 5 exact ALIEN_ACR_MAX_LIVE hoarder + exit-credit child checks.
+;; Short-lived child for local-spawn vs concurrent lock-free lookup stray-pin stress (acks its parent, then exits).
+(def- p5-quick-child ((parent pid)) -> bool (!actors) (send parent 'bye) t)
+
+;; Receive k 'bye acks from churn children.
+(def- p5-drain-byes ((k i64)) -> bool (!actors)
+  (if (fx<= k 0) t (let ((_m (recv))) (p5-drain-byes (fx- k 1)))))
+
+;; Repeatedly send to a pid while it is exiting/recycling to exercise lock-free rt_acr_tbl_lookup stray pins.
+(def- p5-lookup-loop ((p pid) (k i64)) -> i64 (!actors)
+  (if (fx<= k 0) 0 (progn (send p 1) (p5-lookup-loop p (fx- k 1)))))
+
+;; Hammer actor receiving freshly spawned pids and immediately sending to them during unlink/recycle.
+(def- p5-lookup-hammer ((iters i64)) -> i64 (!actors)
+  (let ((m (recv)))
+    (if (pairp m)
+      (progn (send (cdr m) 'h-stopped) 0)
+      (progn (p5-lookup-loop m iters) (p5-lookup-hammer iters)))))
+
+;; Spawn k lookup hammer actors.
+(def- p5-spawn-hammers ((k i64) (iters i64) (acc (list pid))) -> (list pid) (!actors)
+  (if (fx<= k 0)
+    acc
+    (p5-spawn-hammers (fx- k 1) iters (cons (spawn p5-lookup-hammer (list iters)) acc))))
+
+;; Send msg to every hammer actor in hs.
+(def- p5-bcast-any ((hs (list pid)) (m any)) -> bool (!actors)
+  (if (null hs) t (progn (send (car hs) m) (p5-bcast-any (cdr hs) m))))
+
+;; Local-spawn churn loop evicting cur_w+104 while hammers race lock-free tbl_lookup on each spawned pid; at most
+;; 256 children are in flight (drained via their acks) so starved workers cannot push the run past MAX_LIVE=1024.
+(def- p5-local-churn ((hs (list pid)) (n i64) (inflight i64)) -> i64 (!actors)
+  (if (fx<= n 0)
+    (progn (p5-drain-byes inflight) 0)
+    (let ((c1 (spawn p5-quick-child (list (self)))))
+      (p5-bcast-any hs c1)
+      (let ((_c2 (spawn p5-quick-child (list (self)))))
+        (if (fx>= inflight 254)
+          (progn (p5-drain-byes (fx+ inflight 2)) (p5-local-churn hs (fx- n 1) 0))
+          (p5-local-churn hs (fx- n 1) (fx+ inflight 2)))))))
+
+;; Green churner: run the local-spawn churn on a worker (native main has no worker, so its spawns never reach the
+;; cur_w+104 local cache) and report back to parent.
+(def- p5-churner ((parent pid) (hs (list pid)) (n i64)) -> bool (!actors)
+  (progn (p5-local-churn hs n 0) (send parent 'churn-done) t))
+
+;; Run local-spawn stray-pin stress + par-let credit reclaim under exact ALIEN_ACR_MAX_LIVE=1024 (W=4).
+(def- run-max-live-credit-par () -> i64 (!actors !io)
+  (let* ((me (self))
+         (hs (p5-spawn-hammers 3 32 nil))
+         (_ch (spawn p5-churner (list me hs 1500)))
+         (_w (assert-true (p5-wait-tag 1 'churn-done) "p5 churner done")))
+    (p5-bcast-any hs (cons 'stop me))
+    (assert-true (p5-wait-tag 3 'h-stopped) "p5 hammers stopped")
+    (let* ((r (par-let ((a (fx+ 20 22))
+                        (b (fx* 6 7)))
+                (fx+ a b))))
+      (assert-true (fx= r 84) (cat "p5 par-let got=" (str r)))
+      (run-max-live-child 1024 t))))
+
+;; Run Phase 5 exact ALIEN_ACR_MAX_LIVE hoarder + exit-credit + credit-batch/par-let child checks.
 (def- run-phase5 () -> i64 (!io !fs-ro !exec)
   (let* ((r1 (reexec-sub (list "ALIEN_ACR_MAX_LIVE=1024" "ALIEN_ACR_WORKERS=8") "max-live-1024"))
          (rc1 (car r1))
          (out1 (car (cdr r1)))
          (r2 (reexec-sub (list "ALIEN_ACR_MAX_LIVE=4096" "ALIEN_ACR_WORKERS=8") "max-live-4096"))
          (rc2 (car r2))
-         (out2 (car (cdr r2))))
+         (out2 (car (cdr r2)))
+         (r3 (reexec-sub (list "ALIEN_ACR_MAX_LIVE=1024" "ALIEN_ACR_WORKERS=4") "max-live-1024-w4"))
+         (rc3 (car r3))
+         (out3 (car (cdr r3))))
     (assert-true (and (fx= rc1 0) (string-eq-at out1 0 "PASS t71_max_live_1024"))
                  (cat "p5 max_live=1024 rc=" (str rc1) " out=" out1))
     (assert-true (and (fx= rc2 0) (string-eq-at out2 0 "PASS t71_max_live_4096"))
                  (cat "p5 max_live=4096 rc=" (str rc2) " out=" out2))
+    (assert-true (and (fx= rc3 0) (string-eq-at out3 0 "PASS t71_max_live_1024"))
+                 (cat "p5 max_live=1024-w4 rc=" (str rc3) " out=" out3))
     4096))
 
 ;; Return the first user argument after "--" if present, or "".
@@ -444,6 +508,7 @@
     (cond
       ((equal mode "max-live-1024") (run-max-live-child 1024 nil))
       ((equal mode "max-live-4096") (run-max-live-child 4096 t))
+      ((equal mode "max-live-1024-w4") (run-max-live-credit-par))
       (t
        (let* ((n-fan (env-i64 "T71_FANOUT_N" 50000))
               (p2-senders 64)
