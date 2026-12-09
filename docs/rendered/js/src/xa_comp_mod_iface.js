@@ -4945,7 +4945,8 @@ function xaXaoUnitPreludeSlice(uforms, uidStr) {
   if ((xaUmacHasDefmacroP(u0) === null)) {
     return [[sym("xao-unit-pre"), types, mods, null, null, null, pubDefs, null]];
   } else if ((xaXaoUnitHasExpMacP(u0) === null)) {
-    return [[sym("xao-unit-pre"), types, mods, null, null, null, pubDefs, null]];
+    const pr = xaXaoPrivMacExtRefs(u0, typesAvl);
+    return [[sym("xao-unit-pre"), types, mods, null, null, tail(pr), pubDefs, head(pr)]];
   } else if (al_truthy(xaXaoUnitHasImportP(u0))) {
     return [[sym("xao-unit-pre"), types, mods, true, null, true, pubDefs, null]];
   } else {
