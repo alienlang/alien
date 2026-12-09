@@ -106,9 +106,9 @@
   (if (< i 0) acc (numbered-names pfx (- i 1) (cons (cat pfx (str i) ".jpg") acc))))
 
 ;; Consolidate all 7 ext/touch/web core ES modules via touch.web_bundle into one
-;; collision-free, zero-waterfall alien_touch_web.mjs bundle.
+;; collision-free, zero-waterfall slim alien_touch_web.mjs bundle (omitting unused legacy boot()).
 (def- bundle-core-js ((web-core str)) -> str (!fs-ro !try)
-  (wb/bundle-core-js-sources
+  (wb/bundle-core-js-slim
     (read-file (cat web-core "/am_web_protocol.mjs"))
     (read-file (cat web-core "/am_web_codec.mjs"))
     (read-file (cat web-core "/am_web_measure.mjs"))
@@ -207,9 +207,9 @@
              (total-gz (+ wasm-gz (+ js-gz glue-gz))))
         (need (not (sh/file-p (cat stage "/am_web_dev_client.mjs"))) "dev client leaked")
         (need (<= wasm-gz 47616) (cat "core+app AOT wasm gzip > 46.5 KiB: " (str wasm-gz)))
-        (need (<= js-gz 19456) (cat "core JS gzip > 19 KiB: " (str js-gz)))
+        (need (<= js-gz 18432) (cat "core JS gzip > 18 KiB: " (str js-gz)))
         (need (<= glue-gz 6040) (cat "shell glue gzip > 6040 B: " (str glue-gz)))
-        (need (<= total-gz 71680) (cat "cold shell gzip > 70 KiB: " (str total-gz)))
+        (need (<= total-gz 70656) (cat "cold shell gzip > 69 KiB: " (str total-gz)))
         ;; 6. All gates passed: materialize ./v/<gen>/..., ./media/<mgen>/, and root files into out-dir
         (need
           (and (sh/mkdir-p v-dir) (sh/mkdir-p v-assets) (sh/mkdir-p out-media))
@@ -226,8 +226,8 @@
         (need (sh/write-atomic (cat out-dir "/.nojekyll") "" 420) "write .nojekyll")
         (print (cat "AlienPic Direct-Wasm32-AOT Web bundle built: gen=" gen " out=" out-dir))
         (print (cat "  core-wasm=" (str core-gz) "B  app-wasm=" (str app-gz)
-                    "B  core-js=" (str js-gz) "B (<= 19456 B)  glue=" (str glue-gz)
-                    "B  total-cold-shell=" (str total-gz) "B (<= 71680 B PASS)  lazy-db-wasm="
+                    "B  core-js=" (str js-gz) "B (<= 18432 B)  glue=" (str glue-gz)
+                    "B  total-cold-shell=" (str total-gz) "B (<= 70656 B PASS)  lazy-db-wasm="
                     (str (gz-bytes (cat stage "/alienpic_db.wasm"))) "B"))
         0))))
 

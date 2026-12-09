@@ -7,7 +7,8 @@
   (import str :as s)
   (import result :as res)
   (export strip-js-comments minify-glue-js minify-css
-          bundle-core-js-checked bundle-core-js-sources rewrite-core-imports)
+          bundle-core-js-checked bundle-core-js-checked-opts
+          bundle-core-js-sources bundle-core-js-slim rewrite-core-imports)
 
   ;; Toggle template-literal parity across unescaped backtick characters on one line,
   ;; stopping at // comments when outside a template literal or quoted string.
@@ -256,21 +257,27 @@
 
   ;; Wrap one module in an isolated IIFE and register its derived exports for downstream modules.
   (def- bundle-mods-loop ((mods (list (pair str str))) (exports-by-mod (map str (map str bool)))
-                          (used-by-mod (map str (map str bool))) (folded-am bool)
+                          (used-by-mod (map str (map str bool))) (folded-am bool) (slim bool)
                           (acc (list str))) -> (res/Result str str)
     (if (null mods)
-      (match (check-top-reexports
-               (list (cons "host" (list "AlienWebHost" "boot"))
-                     (cons "native" (list "AlienWebNativeRegistry" "installStandardServices" "scanFlatJson"))
-                     (cons "measure" (list "TextMeasurer")))
-               exports-by-mod)
-        ((res/Err e) (res/Err e))
-        ((res/Ok _)
-         (res/Ok (minify-glue-js
-                   (cat (s/join-nonempty (reverse acc) "")
-                        "export const {AlienWebHost,boot}=_h;\n"
-                        "export const {AlienWebNativeRegistry,installStandardServices,scanFlatJson}=_n;\n"
-                        "export const {TextMeasurer}=_m;\n")))))
+      (let ((re-specs (if slim
+                        (list (cons "host" (list "AlienWebHost"))
+                              (cons "native" (list "AlienWebNativeRegistry" "installStandardServices" "scanFlatJson"))
+                              (cons "measure" (list "TextMeasurer")))
+                        (list (cons "host" (list "AlienWebHost" "boot"))
+                              (cons "native" (list "AlienWebNativeRegistry" "installStandardServices" "scanFlatJson"))
+                              (cons "measure" (list "TextMeasurer")))))
+            (re-tail (if slim
+                       (cat "export const {AlienWebHost}=_h;\n"
+                            "export const {AlienWebNativeRegistry,installStandardServices,scanFlatJson}=_n;\n"
+                            "export const {TextMeasurer}=_m;\n")
+                       (cat "export const {AlienWebHost,boot}=_h;\n"
+                            "export const {AlienWebNativeRegistry,installStandardServices,scanFlatJson}=_n;\n"
+                            "export const {TextMeasurer}=_m;\n"))))
+        (match (check-top-reexports re-specs exports-by-mod)
+          ((res/Err e) (res/Err e))
+          ((res/Ok _)
+           (res/Ok (minify-glue-js (cat (s/join-nonempty (reverse acc) "") re-tail))))))
       (let* ((mname (car (car mods)))
              (src (cdr (car mods)))
              (lines (s/split-lines src))
@@ -291,7 +298,7 @@
                                  "\nreturn{" (s/join-nonempty ret-list ",") "};\n})();\n")))
                 (bundle-mods-loop (cdr mods)
                                   (put exports-by-mod mname (list-to-set ex-list (map)))
-                                  used-by-mod folded-am
+                                  used-by-mod folded-am slim
                                   (cons chunk acc))))))))))
 
   ;; True if byte c is an ASCII decimal digit.
@@ -779,10 +786,15 @@
             ((or (= c 32) (= c 9))
              (let* ((j (skip-hws src i))
                     (nxt (if (< j n) (byte src j) 10))
+                    (nxt2 (if (< (+ j 1) n) (byte src (+ j 1)) 0))
+                    (bin-div-before (and (= nxt 47) (not (= nxt2 47)) (not (= nxt2 42))
+                                         (not (can-start-regex? prev-c prev-kw after-ctrl))))
+                    (bin-div-after (and (= prev-c 47) (or (digit-byte? nxt) (= nxt 40) (= nxt 91))))
                     (drop (and (not (js-token-hazard? prev-c nxt))
                                (or (= prev-c 0) (js-tight-punct? prev-c) (js-tight-punct? nxt)
                                    (= prev-c 43) (= prev-c 45) (= nxt 43) (= nxt 45)
-                                   (= prev-c 60) (= nxt 60) (= prev-c 33) (= nxt 33)))))
+                                   (= prev-c 60) (= nxt 60) (= prev-c 33) (= nxt 33)
+                                   bin-div-before bin-div-after))))
                (if drop
                  (minify-js-loop src j prev-c prev-kw ctrl-depth after-ctrl sb)
                  (minify-js-loop src j 32 "" ctrl-depth after-ctrl (strbuf-push-byte! sb 32)))))
@@ -905,11 +917,101 @@
         (collect-imported-all (cdr mods)
           (collect-imported-from-lines (s/split-lines src) acc keep-am) folded-am))))
 
-  (def- seed-public-exports () -> (map str (map str bool))
+  (def- seed-public-exports ((slim bool)) -> (map str (map str bool))
     (put (put (put (map)
-      "host" (list-to-set (list "AlienWebHost" "boot") (map)))
+      "host" (list-to-set (if slim (list "AlienWebHost") (list "AlienWebHost" "boot")) (map)))
       "native" (list-to-set (list "AlienWebNativeRegistry" "installStandardServices" "scanFlatJson") (map)))
       "measure" (list-to-set (list "TextMeasurer") (map))))
+
+  ;; Exact canonical lines of am_web_host.mjs's legacy <meta name="alien-wasm"> auto-boot tail.
+  (def- CANON-META-LINE () -> str
+    "const meta = (n) => globalThis.document?.querySelector?.(`meta[name=\"${n}\"]`)?.content;")
+  (def- CANON-BOOT-HDR () -> str "export async function boot() {")
+  (def- CANON-BOOT-GUARD () -> str
+    "if (meta(\"alien-wasm\")) boot().catch((e) => console.error(e));")
+
+  ;; JS-lexically find the exact closing '}' index matching an opening '{' at depth=1.
+  ;; Skips quoted strings, nested templates, regex literals, // comments, and /* ... */ block comments.
+  ;; Tracks `after-brace?` across whitespace/newlines/comments to fail closed on any ambiguous `}` followed by `/`.
+  (def- find-js-block-close ((src str) (i i64) (depth i64) (prev-c i64) (prev-kw str)
+                             (ctrl-depth i64) (after-ctrl bool) (after-brace? bool)) -> i64
+    (let ((n (len src)))
+      (if (>= i n) -1
+        (let ((c (byte src i)))
+          (cond
+            ((or (= c 34) (= c 39))
+             (find-js-block-close src (scan-quoted-end src (+ i 1) c) depth c "" ctrl-depth nil nil))
+            ((= c 96)
+             (find-js-block-close src (scan-template-end src (+ i 1) 0) depth c "" ctrl-depth nil nil))
+            ((and (= c 47) (< (+ i 1) n) (= (byte src (+ i 1)) 47))
+             (find-js-block-close src (skip-line-cmt src (+ i 2)) depth prev-c prev-kw ctrl-depth after-ctrl after-brace?))
+            ((and (= c 47) (< (+ i 1) n) (= (byte src (+ i 1)) 42))
+             (find-js-block-close src (skip-blk-cmt src (+ i 2)) depth prev-c prev-kw ctrl-depth after-ctrl after-brace?))
+            ;; Reject ambiguous '}' followed by '/' (even across newlines/comments).
+            ((and (= c 47) after-brace?) -1)
+            ((and (= c 47) (can-start-regex? prev-c prev-kw after-ctrl))
+             (find-js-block-close src (scan-regex-end src (+ i 1) nil) depth 47 "" ctrl-depth nil nil))
+            ((= c 123)
+             (find-js-block-close src (+ i 1) (+ depth 1) c "" ctrl-depth nil nil))
+            ((= c 125)
+             (if (= depth 1) i
+               (find-js-block-close src (+ i 1) (- depth 1) c "" ctrl-depth nil t)))
+            ((or (= c 32) (= c 9))
+             (find-js-block-close src (+ i 1) depth prev-c prev-kw ctrl-depth after-ctrl after-brace?))
+            ((or (= c 10) (= c 13))
+             (find-js-block-close src (+ i 1) depth 10 "" ctrl-depth after-ctrl after-brace?))
+            ;; Reject any control/non-ASCII whitespace or byte (e.g. \v, \f, U+00A0, U+2028/2029) fail-closed.
+            ((or (< c 32) (>= c 127)) -1)
+            ((ident-byte? c)
+             (let ((id (first-ident (sub src i n) 0)))
+               (find-js-block-close src (+ i (len id)) depth (byte id (- (len id) 1)) id ctrl-depth nil nil)))
+            ((= c 40)
+             (let ((nd (cond ((> ctrl-depth 0) (+ ctrl-depth 1))
+                             ((ctrl-paren-kw? prev-kw) 1)
+                             (t 0))))
+               (find-js-block-close src (+ i 1) depth c "" nd nil nil)))
+            ((= c 41)
+             (let ((nd (if (> ctrl-depth 0) (- ctrl-depth 1) 0)))
+               (find-js-block-close src (+ i 1) depth c "" nd (= ctrl-depth 1) nil)))
+            (t (find-js-block-close src (+ i 1) depth c "" ctrl-depth nil nil)))))))
+
+  ;; True when every byte in s0 is printable ASCII (32..126) or \t/\n/\r (rejects \v, \f, U+2028/2029, etc.).
+  (def- ascii-clean-loop? ((s0 str) (i i64)) -> bool
+    (if (>= i (len s0)) t
+      (let ((c (byte s0 i)))
+        (if (or (= c 9) (= c 10) (= c 13) (and (>= c 32) (< c 127)))
+          (ascii-clean-loop? s0 (+ i 1))
+          nil))))
+
+  ;; Fail-closed JS-lexer removal of the exact canonical <meta name="alien-wasm"> auto-boot tail
+  ;; from am_web_host.mjs. Requires: exact meta line on its own line, pure printable-ASCII tail
+  ;; (rejecting \f, \v, U+2028/U+2029 even inside // comments), exact `export async function boot() {`,
+  ;; JS-lexically matched closing `}`, followed ONLY by optional whitespace + exact canonical
+  ;; auto-boot guard + optional whitespace, and zero remaining `boot`/`meta` references in kept prefix.
+  (def- strip-host-boot ((host-src str)) -> (res/Result str str)
+    (let* ((needle (cat "\n" (CANON-META-LINE) "\n"))
+           (pos (s/index-of host-src needle)))
+      (if (< pos 0)
+        (res/Err "web_bundle: slim host canonical meta line not found")
+        (let* ((kept (sub host-src 0 (+ pos 1)))
+               (raw-tail (sub host-src (+ pos (len needle)) (len host-src))))
+          (if (not (ascii-clean-loop? raw-tail 0))
+            (res/Err "web_bundle: slim host tail contains non-ASCII or control byte")
+            (let* ((after-meta (s/trim raw-tail))
+                   (hdr (CANON-BOOT-HDR)))
+              (if (not (s/starts-with after-meta hdr))
+                (res/Err "web_bundle: slim host expected exact canonical boot() header after meta")
+                (let* ((body-start (len hdr))
+                       (close-i (find-js-block-close after-meta body-start 1 123 "" 0 nil nil)))
+                  (if (< close-i 0)
+                    (res/Err "web_bundle: slim host unclosed boot() block")
+                    (let ((tail (s/trim (sub after-meta (+ close-i 1) (len after-meta)))))
+                      (cond
+                        ((not (equal tail (CANON-BOOT-GUARD)))
+                         (res/Err "web_bundle: slim host unexpected tail after boot() closing brace"))
+                        ((or (contains-word? kept "boot" 0) (contains-word? kept "meta" 0))
+                         (res/Err "web_bundle: slim host kept prefix still references boot/meta"))
+                        (t (res/Ok kept)))))))))))))
 
   ;; Collect AM.<IDENT> references across all consumer module sources.
   (def- collect-am-refs-mods ((mods (list (pair str str))) (acc (map str bool))) -> (map str bool)
@@ -923,49 +1025,64 @@
         (cons (cons (car m) (fold-consts-loop (cdr m) 0 consts t 0 "" 0 nil (strbuf-new 256)))
               (fold-consumer-mods (cdr mods) consts)))))
 
+  ;; Checked bundler with slim option (slim=t requires and strips the canonical legacy boot() tail).
+  (def bundle-core-js-checked-opts ((proto-src str) (codec-src str) (meas-src str) (nat-src str)
+                                    (gest-src str) (rec-src str) (host-src str) (slim bool)) -> (res/Result str str)
+    (match (if slim (strip-host-boot host-src) (res/Ok host-src))
+      ((res/Err e) (res/Err e))
+      ((res/Ok host-eff)
+       (let* ((consumers (list (cons "codec" codec-src)
+                               (cons "measure" meas-src)
+                               (cons "native" nat-src)
+                               (cons "gestures" gest-src)
+                               (cons "reconciler" rec-src)
+                               (cons "host" host-eff)))
+              (proto-lines (s/split-lines proto-src))
+              (pconsts (collect-proto-consts proto-lines nil (map)))
+              (split (split-proto-items proto-lines (map) nil nil))
+              (fns (car split))
+              (fn-names (car (cdr split)))
+              (other (cdr (cdr split)))
+              (can-fold (and (> (len pconsts) 0)
+                             (not (s/contains proto-src "/*"))
+                             (not (s/contains proto-src "`"))
+                             (not (any-fn-shadows-const? fn-names fns pconsts))
+                             (proto-fold-safe-mods? consumers)))
+              (consumers-eff (if can-fold (fold-consumer-mods consumers pconsts) consumers))
+              (proto-eff
+                (if can-fold
+                  (let* ((am-refs (collect-am-refs-mods consumers (map)))
+                         (other-str (join-lines-loop other t (strbuf-new 128)))
+                         (seed (car (mark-callee-fns other-str fn-names am-refs nil)))
+                         (keep (reach-fixpoint fn-names fns seed))
+                         (kept-lines (append other (emit-kept-proto fn-names fns keep nil)))
+                         (joined (join-lines-loop kept-lines t (strbuf-new 256)))
+                         (proto-folded (fold-consts-loop joined 0 pconsts nil 0 "" 0 nil (strbuf-new 256)))
+                         (surviving (retain-surviving-consts proto-lines proto-folded consumers-eff nil)))
+                    (if (null surviving)
+                      proto-folded
+                      (cat (join-lines-loop surviving t (strbuf-new 128)) "\n" proto-folded)))
+                  proto-src))
+              (all-mods (cons (cons "protocol" proto-eff) consumers-eff))
+              (used-by-mod (collect-imported-all consumers-eff (seed-public-exports slim) can-fold)))
+         (bundle-mods-loop all-mods (map) used-by-mod can-fold slim nil)))))
+
   ;; Checked bundler returning Result(bundle, err) for pure unit testing and fail-closed builds.
   (def bundle-core-js-checked ((proto-src str) (codec-src str) (meas-src str) (nat-src str)
                                (gest-src str) (rec-src str) (host-src str)) -> (res/Result str str)
-    (let* ((consumers (list (cons "codec" codec-src)
-                            (cons "measure" meas-src)
-                            (cons "native" nat-src)
-                            (cons "gestures" gest-src)
-                            (cons "reconciler" rec-src)
-                            (cons "host" host-src)))
-           (proto-lines (s/split-lines proto-src))
-           (pconsts (collect-proto-consts proto-lines nil (map)))
-           (split (split-proto-items proto-lines (map) nil nil))
-           (fns (car split))
-           (fn-names (car (cdr split)))
-           (other (cdr (cdr split)))
-           (can-fold (and (> (len pconsts) 0)
-                          (not (s/contains proto-src "/*"))
-                          (not (s/contains proto-src "`"))
-                          (not (any-fn-shadows-const? fn-names fns pconsts))
-                          (proto-fold-safe-mods? consumers)))
-           (consumers-eff (if can-fold (fold-consumer-mods consumers pconsts) consumers))
-           (proto-eff
-             (if can-fold
-               (let* ((am-refs (collect-am-refs-mods consumers (map)))
-                      (other-str (join-lines-loop other t (strbuf-new 128)))
-                      (seed (car (mark-callee-fns other-str fn-names am-refs nil)))
-                      (keep (reach-fixpoint fn-names fns seed))
-                      (kept-lines (append other (emit-kept-proto fn-names fns keep nil)))
-                      (joined (join-lines-loop kept-lines t (strbuf-new 256)))
-                      (proto-folded (fold-consts-loop joined 0 pconsts nil 0 "" 0 nil (strbuf-new 256)))
-                      (surviving (retain-surviving-consts proto-lines proto-folded consumers-eff nil)))
-                 (if (null surviving)
-                   proto-folded
-                   (cat (join-lines-loop surviving t (strbuf-new 128)) "\n" proto-folded)))
-               proto-src))
-           (all-mods (cons (cons "protocol" proto-eff) consumers-eff))
-           (used-by-mod (collect-imported-all consumers-eff (seed-public-exports) can-fold)))
-      (bundle-mods-loop all-mods (map) used-by-mod can-fold nil)))
+    (bundle-core-js-checked-opts proto-src codec-src meas-src nat-src gest-src rec-src host-src nil))
 
   ;; Consolidate the 7 core ES module sources into one single-file alien_touch_web.mjs module.
   (def bundle-core-js-sources ((proto-src str) (codec-src str) (meas-src str) (nat-src str)
                                (gest-src str) (rec-src str) (host-src str)) -> str
     (match (bundle-core-js-checked proto-src codec-src meas-src nat-src gest-src rec-src host-src)
+      ((res/Ok bs) bs)
+      ((res/Err msg) (error msg))))
+
+  ;; Slim single-file alien_touch_web.mjs for apps with custom bootstrap (omits legacy boot() & unused TextMeasurer export).
+  (def bundle-core-js-slim ((proto-src str) (codec-src str) (meas-src str) (nat-src str)
+                            (gest-src str) (rec-src str) (host-src str)) -> str
+    (match (bundle-core-js-checked-opts proto-src codec-src meas-src nat-src gest-src rec-src host-src t)
       ((res/Ok bs) bs)
       ((res/Err msg) (error msg))))
 
