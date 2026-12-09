@@ -380,7 +380,7 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
   - **1.3 ms** live stateful edits (**4,613x** faster than Android SDK at `5.91 s`, preserving zoom and likes)
   - **89.8 KB** zero-VM ARM64 native core (`171.3 KB` with all `AlienPic` AOT code)
 - **Scale, tooling & formal safety:**
-  - **68.5 KiB** (`70,106 B` gz9) cold Web/PWA UI shell (`alien_touch_core.wasm` + `alienpic.aot.wasm` + slim minified ESM glue)
+  - **67.8 KiB** (`69,432 B` gz9) cold Web/PWA UI shell (`alien_touch_core.wasm` + `alienpic.aot.wasm` + slim minified ESM glue)
   - **0.46 ms** incremental edits even at **25,000 LOC** (**186.5x** faster than cold) with automatic state migration
   - One pure `--strict-types --caps none` codebase across iOS UIKit, Android Views, and Web/PWA (`wasm32`) with zero JS bridge
   - 120 Hz animations, flexbox wrap/RTL & variable-height 10K `LazyList`, swipe/sheet/pull primitives, 3-platform embedded `AlienDB Mobile` (`ADML v1` + HLC LWW sync + BM25 search via `touch.bridge.db.v1`), all-pillar `AlienPic Studio` (`ml_mobile` Llama-3.2/Qwen3/SmolLM2 BPE + `db_mobile` `ADMF`/`ADMV` HNSW+RRF + `audio_rt` LICM/Wasm32 feedback DSP, `0 B` core bloat), CLI `doctor`/`bench`/`replay`/`a11y-lint --strict`, and live DevTools with deterministic gesture replay
@@ -511,7 +511,9 @@ fun view(s: State): Any? {
     - **1.03x-1.45x** FP32
     - **1.11x-2.18x** W8A16
     - **1.19x-4.18x** W4A16
-- **Multi-GPU, 70B RL/speculative decoding & whole-model training:**
+- **Multi-GPU 70B live serving, RL, speculative decoding & whole-model training:**
+  - Live 4xA100-80GB HTTP/SSE serving of `Llama-3.3-70B-Instruct` AWQ vs vLLM `0.34.0` & SGLang `1.0.0` ([results](bench/ml/results_msl_4gpu_live_serving_oss.json)): **19.1 s** cold start (**4.82x** vLLM / **6.46x** SGLang) at **49.45 GiB/GPU** (**-30%** VRAM), **1.03x-1.16x** higher throughput vs vLLM (**1.02x-1.07x** vs SGLang) across `C=1/8/32`, **2.01x / 1.54x** faster `C=8` prefix-cache TTFT, and **16.95x / 22.42x** lower `C=32` worst-request max ITL stall (`125.8 ms`)
+  - **1.29x** avg speedup (**1.13x-1.48x**, **0** PyTorch wins) on 4xA100-80GB TP4 `BF16` Llama-3 70B decode & prefill ([results](bench/ml/results_4gpu_70b_oss.json))
   - **1.65x-1.67x** faster Qwen3-30B-A3B Sparse MoE training on 8xA100 EP=8 ([results](bench/ml/results_msl_8gpu_ep8_moe_train_oss.json)) and **1.46x-1.68x** on 4xA100 EP=4 ([results](bench/ml/results_msl_4gpu_ep_moe_train_oss.json))
   - **1.54x** geomean faster 4xA100 Llama-3.3-70B lossless speculative decoding (**113.9 tok/s**, **0** PyTorch wins; [results](bench/ml/results_msl_4gpu_70b_spec_oss.json))
   - **1.33x** avg speedup on 4xA100 70B DPO/GRPO ([results](bench/ml/results_msl_4gpu_70b_grpo_oss.json)) and **1.52x** avg (**1.63x** peak, **1.78x** rollout) on 70B Long-CoT Reasoning RL at **2.79x** less VRAM ([results](bench/ml/results_msl_4gpu_70b_reasoning_rl_oss.json))

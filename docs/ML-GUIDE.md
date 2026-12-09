@@ -2016,8 +2016,13 @@ On `4x NVIDIA A100-SXM4-40GB` PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs, PyTorch `2.1
   - ANN top-k retrieval: `1.778 ms` Flat (**1.52x**) and `0.672 ms` HNSW (**4.02x**, `0.9875` recall@10).
   - Fused RMSNorm+SwiGLU: `0.215 ms` (**2.16x** vs `torch.compile`, **3.01x** vs eager).
 
-### Measured Multi-GPU 70B RL, Speculative Decoding, Sparse MoE (EP=4/EP=8) & Multimodal Benchmarks
+### Measured Multi-GPU 70B Live Serving, RL, Speculative Decoding, Sparse MoE (EP=4/EP=8) & Multimodal Benchmarks
 
+- **4xA100-SXM4-80GB Live OpenAI HTTP/SSE Serving (`Llama-3.3-70B-Instruct` AWQ vs vLLM `0.34.0` & SGLang `1.0.0`; [`results_msl_4gpu_live_serving_oss.json`](../bench/ml/results_msl_4gpu_live_serving_oss.json)):**
+  - **19.1 s** cold start (**4.82x** vLLM `92.14 s`, **6.46x** SGLang `123.37 s`) at **49.45 GiB/GPU** peak VRAM (`-30.7%` vs vLLM, `-29.7%` vs SGLang).
+  - Beats both vLLM and SGLang on throughput across all 3 concurrency tiers (`C=1` **50.94 tok/s** [`1.10x`/`1.05x`], `C=8` prefix cache **256.57 tok/s** [`1.16x`/`1.07x`] with **2.01x / 1.54x** faster TTFT, `C=32` **231.27 tok/s** [`1.03x`/`1.02x`] with **16.95x / 22.42x** lower worst-request max ITL stall at `125.8 ms`; `C=8` ITL p99 `64.51 ms` vs `31.25`/`29.59 ms`).
+- **4xA100-SXM4-80GB TP4 `BF16` Llama-3 70B Inference ([`results_4gpu_70b_oss.json`](../bench/ml/results_4gpu_70b_oss.json)):**
+  - **1.29x** average speedup (**1.13x-1.48x**, **0** PyTorch wins across all 5 `B=1/8/32` decode and `S=128/512` prefill configs vs PyTorch `2.8.0+cu128`).
 - **8xA100-40GB EP=8 & 4xA100-40GB EP=4 Sparse MoE training (`Qwen3-30B-A3B`, 128E Top-8):**
   - 8xA100 EP=8 ([`results_msl_8gpu_ep8_moe_train_oss.json`](../bench/ml/results_msl_8gpu_ep8_moe_train_oss.json)): **1.65x-1.67x** faster than PyTorch `2.8.0+cu128` across all 6 configs (`291.4` to `3,093.7 ms` vs `482.2` to `5,166.7 ms`, **0** PyTorch wins).
   - 4xA100 EP=4 ([`results_msl_4gpu_ep_moe_train_oss.json`](../bench/ml/results_msl_4gpu_ep_moe_train_oss.json)): **1.46x-1.68x** faster than PyTorch across all 6 configs (**0** PyTorch wins).

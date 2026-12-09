@@ -20,7 +20,7 @@ Also includes stack suites (**AlienDB**, **AlienWeb** + TechEmpower HTTP+DB, **A
    - [5.2 192-vCPU AMD EPYC-Genoa Scale LLM Inference Scorecard](#52-192-vcpu-amd-epyc-genoa-scale-llm-inference-scorecard)
    - [5.3 Multi-GPU (4xA100-40GB PCIe) Collectives, TP2/TP4, DP4 FSDP & Zero-Copy DLPack Offload](#53-multi-gpu-4xa100-40gb-pcie-collectives-tp2tp4-dp4-fsdp--zero-copy-dlpack-offload)
    - [5.4 NVIDIA A100-40GB RecSys & 16-Bit Sequence-Op Benchmarks](#54-nvidia-a100-40gb-recsys--16-bit-sequence-op-benchmarks)
-   - [5.5 Multi-GPU 70B RL, Speculative Decoding, Sparse MoE (EP=4/EP=8) & Multimodal Scorecards](#55-multi-gpu-70b-rl-speculative-decoding-sparse-moe-ep4ep8--multimodal-scorecards)
+   - [5.5 Multi-GPU 70B Live Serving, RL, Speculative Decoding, Sparse MoE (EP=4/EP=8) & Multimodal Scorecards](#55-multi-gpu-70b-live-serving-rl-speculative-decoding-sparse-moe-ep4ep8--multimodal-scorecards)
    - [Stack Charts: NVIDIA A100 GPU, AlienDB, AlienWeb & AlienDW](#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw)
      - [Built-in Cryptography (`crypto`, PQC & Classical vs OpenSSL 3.5.9 & Go 1.27.3)](#built-in-cryptography-crypto-pqc--classical-vs-openssl-359--go-1273)
      - [Mobile Media Codecs (`png`, `webp_lossless` vs libpng 1.6.59, Wuffs & libwebp 1.6.0)](#mobile-media-codecs-png-webp_lossless-vs-libpng-1659-wuffs--libwebp-160)
@@ -699,8 +699,15 @@ Overall across `43` cells (`3.0%` tie rule): **17 Alien wins, 8 ties, 18 PyTorch
   - Static CUDA-Graph replays (`K=50`) vs best-of-6 PyTorch (`compile+cudagraph`): Alien leads `ln_dwdb` (**80.2 / 81.1 us**, **1.19x / 1.14x** vs `95.7 / 92.7 us`), ties within `0.05%-0.67%` at the HBM2 bandwidth wall on `ln_fwd` (`78.2 / 79.3` vs `78.1 / 78.8 us`), `bar_silu` (`115.3 / 116.7` vs `115.3 / 116.0 us`), and `ams_silu` (`149.5 / 150.6` vs `149.7 / 149.7 us`), and trails PyTorch on `colsum` (`44.8 / 46.1` vs `42.3 / 42.1 us`, `0.91x-0.95x`).
 - **Correctness:** All `43/43` cells pass live GPU output parity against PyTorch on bit-identical seeded random inputs (`2.59e-8` to `6.83e-7` max relative error `|a-b|/(1+|b|)` on the `10` interleaved cells; `3.29e-8` to `6.27e-7` relative L2 on fused `FP32` and `1.27e-7` to `5.54e-3` relative L2 on fused `BF16`/`F16`).
 
-### 5.5 Multi-GPU 70B RL, Speculative Decoding, Sparse MoE (EP=4/EP=8) & Multimodal Scorecards
+### 5.5 Multi-GPU 70B Live Serving, RL, Speculative Decoding, Sparse MoE (EP=4/EP=8) & Multimodal Scorecards
 
+- **4xA100-SXM4-80GB (PCIe-only) Live Concurrent OpenAI HTTP/SSE Serving (`Llama-3.3-70B-Instruct` AutoAWQ W4A16 g128 vs vLLM `0.34.0` & SGLang `1.0.0`; [`results_msl_4gpu_live_serving_oss.json`](../bench/ml/results_msl_4gpu_live_serving_oss.json)):**
+  - Cold start & memory: **19.1 s** cold start (**4.82x** faster than vLLM `92.14 s`, **6.46x** faster than SGLang `123.37 s`) at **49.45 GiB/GPU** peak VRAM (`-30.7%` vs vLLM `71.38 GiB`, `-29.7%` vs SGLang `70.34 GiB`, `0` handle leaks).
+  - `C=1` interactive (`~512`-tok prompt, `128` out): **50.94 tok/s** (**1.10x** vLLM `46.36`, **1.05x** SGLang `48.44`), TTFT p50 **587.4 ms** (**1.04x** both), TPOT p50 **15.16 ms** (**1.12x** vLLM, **1.05x** SGLang), ITL p99 **15.49 ms** (**1.13x** vLLM, **1.07x** SGLang).
+  - `C=8` prefix cache (`~512`-tok shared system + `~64`-tok unique): **256.57 tok/s** (**1.16x** vLLM `221.21`, **1.07x** SGLang `240.47`), TTFT p50 **383.6 ms** (**2.01x** vLLM `771.6`, **1.54x** SGLang `589.2`), E2EL p50 **3,953.8 ms** (**1.17x** vLLM, **1.08x** SGLang; ITL p99 `64.51 ms` vs vLLM `31.25` / SGLang `29.59 ms`).
+  - `C=32` saturated (`128..512`-tok unique prompts): **231.27 tok/s** (**1.03x** vLLM `224.82`, **1.02x** SGLang `227.72`), TTFT p50 **6,496.3 ms** (`1.02x` vLLM, **1.26x** SGLang), E2EL p50 **16,237.9 ms** (**1.12x** vLLM, **1.11x** SGLang), and worst-request max ITL p50 **125.8 ms** (**16.95x** lower stall than vLLM `2,132.2 ms`, **22.42x** lower than SGLang `2,820.1 ms`; overall ITL p99 `125.65 ms` vs vLLM `2,131.05` / SGLang `76.26 ms`).
+- **4xA100-SXM4-80GB TP4 `BF16` Llama-3 70B Inference (vs PyTorch `2.8.0+cu128`; [`results_4gpu_70b_oss.json`](../bench/ml/results_4gpu_70b_oss.json)):**
+  - **1.29x** average speedup across all 5 decode/prefill configs (**0** PyTorch wins): decode `S=512` `B=1` **27.39 ms** (`36.51 tok/s`, **1.37x**), `B=8` **35.31 ms** (`226.55 tok/s`, **1.48x**), `B=32` **67.96 ms** (`470.86 tok/s`, **1.14x**); prefill `S=128` **129.51 ms** (**1.32x**) and `S=512` **506.27 ms** (**1.13x**).
 - **8xA100-40GB EP=8 & 4xA100-40GB EP=4 Sparse MoE training (`Qwen3-30B-A3B`, 128E Top-8 vs PyTorch `2.8.0+cu128` + NCCL `2.27.3`):**
   - 8xA100 EP=8 ([`results_msl_8gpu_ep8_moe_train_oss.json`](../bench/ml/results_msl_8gpu_ep8_moe_train_oss.json)): **1.65x-1.67x** faster across all 6 configs (`291.4 ms` vs `482.2 ms` on 8L `B=2 S=512`, up to `3,093.7 ms` vs `5,166.7 ms` on 48L `B=4 S=512`, **0** PyTorch wins).
   - 4xA100 EP=4 ([`results_msl_4gpu_ep_moe_train_oss.json`](../bench/ml/results_msl_4gpu_ep_moe_train_oss.json)): **1.46x-1.68x** faster across all 6 configs (`269.4 ms` vs `452.0 ms` on 8L `B=2 S=512`, `1,645.7 ms` vs `2,682.9 ms` on 48L `B=2 S=512`, **0** PyTorch wins).
@@ -802,7 +809,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
   - **10K scroll (p50):** **285.3 us** iOS / **452.5 us** Android.
   - **Touch-to-frame (p50):** **152.6 us** iOS / **277.0 us** Android.
   - **Live app shootout (`AlienPic`):** iOS cold-start **156.0 vs 178.1 ms** SwiftUI (`119.5 ms` zero-VM AOT) with **38.1 vs 49.2 MiB** peak RAM (`19.38 MiB` AOT); Android cold-start **203 vs 738 ms** Native SDK (`3.64x`) with **56.1 vs 90.3 MiB** peak PSS.
-  - **Direct ARM64 AOT & Web/PWA footprint:** **9.92 us** p50 (`12.96 us` p99) pinch on Apple Silicon M4 Pro (**1.10x** p50 / **1.11x** p99 Clang `-O2`), **68.5 KiB** (`70,106 B` gz9) cold Web/PWA shell, and **350** public (**361** total) Init-only Lean 4 proofs.
+  - **Direct ARM64 AOT & Web/PWA footprint:** **9.92 us** p50 (`12.96 us` p99) pinch on Apple Silicon M4 Pro (**1.10x** p50 / **1.11x** p99 Clang `-O2`), **67.8 KiB** (`69,432 B` gz9) cold Web/PWA shell, and **350** public (**361** total) Init-only Lean 4 proofs.
   - **Data & visuals:** [`app_shootout_report.json`](../bench/touch/app_shootout_report.json), [`iteration_timings_ios.json`](../bench/touch/iteration_timings_ios.json), [`iteration_timings_android.json`](../bench/touch/iteration_timings_android.json), [combined side-by-side capture GIF](assets/touch-iteration-combined.gif), [AlienTouch §10](TOUCH.md#10-live-60-fps-alienpic-showcase--high-fps-capture-pipeline).
 - **AlienWeb TechEmpower-Style 5-Endpoint HTTP + AlienDB Suite:**
   - Highest medians across all 5 endpoints vs Go, Bun, Node.js, and Python + SQLite (under ~120 host load; `/updates` ranges overlap with Bun and Go):
@@ -841,6 +848,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
     - NVMe 4K QD1 queue/SQE/CQE leaf: **38.22 ns** p50 (`53.66 ns` p99) vs fair inlined C11 `-O3` `43.90 ns` (**1.15x** faster).
     - ACPI 8-table semantic walk leaf: **0.26 us** p50 (`0.41 us` p99) vs C11 `-O3` `0.31 us` (**1.19x** faster; pure Alien `1.33 us`).
     - FDT 64 KiB scan leaf (650 nodes, 1,947 props, `< 1%` `FDT_NOP`): **13.05 us** p50 (`17.95 us` p99) vs fair SWAR C11 `-O3` `10.80 us` (`1.21x`; pure Alien `221.97 us`).
+    - `T3-Wasm` stripped footprint: **412.4 KiB** (`422,282 B` gz9 / `1,195,621 B` raw, `0` forbidden symbols in `T0`/`T1`).
   - **Desktop compositor ([`desktop_results.json`](../bench/alien_os/desktop_results.json), byte-exact 1280x40 strip FNV-1a `4076434148887725` across all 4 targets):**
     - Native x86-64: **8.16 us** 10% damage blit (**1.38x** faster than C11 `-O3` `11.27 us`), **137.22 us** 100% full-frame compose (**1.05x** faster than C11 `-O3` `143.56 us`), **18.75 us** TCB strip render + bytewise self-check (p99 `41.71 us`), and **21.00 us** 48-command `FMT-COMPACT` admission (p99 `34.25 us`).
     - Wasm32 (Node v24): **12.81 us** 10% damage blit (**2.16x** faster than V8 JS `27.69 us`), **174.45 us** 100% full-frame compose (**1.07x** faster than V8 JS `186.74 us`), and **109.17 us** strip render + self-check (**1.14x** faster p50, **18.4x** faster p99 vs V8 JS `124.51 us` / `6,033.05 us`).
