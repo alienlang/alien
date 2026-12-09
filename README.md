@@ -50,7 +50,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#3-web-alienweb">3. Web (AlienWeb)</a></strong> (<a href="docs/ALIEN-WEB-GUIDE.md">Web</a> · <a href="docs/ALIEN-MVC-GUIDE.md">MVC</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A zero-C, green-actor web stack and compile-time full-stack MVC framework.<br>
-      • <strong>474.6k req/s</strong> JSON API (2.21x Go), <strong>49.5k req/s</strong> full-stack SSR (10.2x Go, 5.7x less RAM than Bun), <strong>161.1k req/s</strong> MVCC writes (1.15x Go), <strong>925</strong> public Lean proofs.
+      • <strong>58.1k req/s</strong> full-stack SSR (11.6x Go, 1.71x Bun), <strong>169.5k req/s</strong> MVCC writes (1.16x Go), <strong>5/5 #1</strong> TechEmpower, <strong>574.8k RPC/s</strong> (beats C), <strong>925</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -426,10 +426,12 @@ $$;
   - **58** AlienMVC modules with SSE/WebSocket live views and `wasm32` browser RPC
   - **143** public Lean 4 MVC proofs ([`AlienMvcSafety.lean`](bench/verify/mvc/AlienMvcSafety.lean))
   - Full-stack board app in **211 LOC** (**2.4x-2.5x** smaller than Go/Raw)
-  - **49.5k req/s** full-stack SSR (**10.2x** Go, **1.48x** Bun; **5.7x** lower RAM & **7.4x** lower p99 than Bun at `28.8 MB`)
-  - **167.6k req/s** Bearer JSON (**1.24x** Bun, **2.61x** Go; `377 us` p99 at `22.4 MB`)
-  - **161.1k req/s** MVCC writes (**1.15x** Go at **2.26x** lower p99, `442 us`)
-  - **259.0k req/s** `422` SSR re-renders (**2.38x** Bun, **2.55x** Go; `315 us` p99 at `18.2 MB`)
+  - **58.1k req/s** full-stack SSR (**11.6x** Go, **1.71x** Bun; **4.1x** lower RAM & **8.3x** lower p99 than Bun at `40.0 MB`)
+  - **168.9k req/s** Bearer JSON (**1.30x** Bun, **2.57x** Go; `397 us` p99 at `31.0 MB`)
+  - **169.5k req/s** MVCC writes (**1.16x** Go at **2.14x** lower p99, `433 us`)
+  - **270.8k req/s** `422` SSR re-renders (**2.51x** Bun, **2.65x** Go; `276 us` p99 at `22.0 MB`)
+- **TechEmpower-style 5-endpoint HTTP + AlienDB suite (5/5 #1, [benchmarks](bench/web/techempower/README.md)):**
+  - `/json` **357.9k req/s** (**1.60x** Bun, **2.47x** Go), `/db` **276.7k** (**1.45x** Bun), `/fortunes` **215.4k** (**1.90x** Bun, **4.21x** Go), `/queries` **174.8k** (**1.43x** Bun), `/updates` **151.9k** (**1.33x** Bun & Go)
 - **Core API, RPC, SSR, CDC & TLS 1.3 throughput ([benchmarks](bench/web/README.md)):**
   - **474.6k req/s** JSON API (**2.21x** Go, **3.66x** Node)
   - **574.8k RPC/s** typed binary RPC (**4.1%** faster than C, **1.17x** Go)
@@ -442,10 +444,12 @@ $$;
   - **925 public proofs** (**153** in [`AlienWebSafety.lean`](bench/verify/web/AlienWebSafety.lean) + **194** in [transport/webhook/mailer proofs](bench/verify/web/AlienWebWave6Safety.lean) + **235** in [compression/cache/rate-limit/OpenAPI proofs](bench/verify/web/AlienWebWave7Safety.lean) + **49** in [HEAD/range/Early Hints proofs](bench/verify/web/AlienWebWave75Safety.lean) + **294** in [AlienLive/auth/admin/client/Brotli proofs](bench/verify/web/AlienWebWave8Safety.lean)).
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/web-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/web-1-light.svg"><img src="docs/assets/bench/web-1-light.svg" alt="AlienWeb W1: Dynamic JSON API (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/mvc-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/mvc-1-light.svg"><img src="docs/assets/bench/mvc-1-light.svg" alt="AlienMVC M1: Full-Stack SSR Index (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/mvc-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/mvc-3-light.svg"><img src="docs/assets/bench/mvc-3-light.svg" alt="AlienMVC M3: Form POST MVCC Create (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/te-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/te-1-light.svg"><img src="docs/assets/bench/te-1-light.svg" alt="TechEmpower: /json (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/te-5-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/te-5-light.svg"><img src="docs/assets/bench/te-5-light.svg" alt="TechEmpower: /updates (req/s)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/web-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/web-2-light.svg"><img src="docs/assets/bench/web-2-light.svg" alt="AlienWeb W3: Typed Binary RPC (RPC/s)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/web-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/web-3-light.svg"><img src="docs/assets/bench/web-3-light.svg" alt="AlienWeb W4: Escaped SSR HTML (pages/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/web-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/web-4-light.svg"><img src="docs/assets/bench/web-4-light.svg" alt="AlienWeb W8a: HTTP + 10k KV (req/s)" width="390"></picture>
 </p>
 
 **Start here:** **[Alien App Builder Guide](docs/ALIEN-APP-BUILDER-GUIDE.md)** · **[Verified Privacy Guide](docs/ALIEN-PRIVACY-GUIDE.md)** · **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md)** · **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md)** · **[4-Platform AlienPic MVC Sample](examples/alienpic/mvc/README.md)**
