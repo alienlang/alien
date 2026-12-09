@@ -1081,12 +1081,11 @@
   (def dcn-prepack-lines ((kid i64) (n i64) (k i64)) -> (list str)
     (list (cat "ALLOC f32 " (str (fx* n k)) " UNINIT") (dcn-transpose-launch kid n k "p:0" "r:0")))
 
-  ;; True when a strict-f32 [out, in] plan transposes each weight in-plan to run the forward GEMM as x W^T in the
-  ;; NN layout. On A100 strict-f32 (16x GEMM, M=2048): at cols=512 NN beats NT by ~23% (1398 vs 1823 us, offsetting
-  ;; the ~104 us transpose), at cols=1024 NN and NT are within 1% (6274 vs 6333 us) so direct NT wins without
-  ;; transposing, and at cols=2048 direct NT beats NN (18856 vs 19308 us) while saving all 16 transposes.
+  ;; True when a strict-f32 [out, in] plan transposes each weight in-plan so forward and backward GEMMs run in the
+  ;; NN layout (enabled for cols < 1024 and cols >= 4096; widths 1024..2048 use direct NT without transposes).
   (def dcn-f32-nn-p ((c DcnCfg)) -> bool
-    (and (eq (dcncfg-dt c) 'f32) (not (dcncfg-w-kn c)) (fx< (dcncfg-cols c) 1024)))
+    (let ((cols (dcncfg-cols c)))
+      (and (eq (dcncfg-dt c) 'f32) (not (dcncfg-w-kn c)) (or (fx< cols 1024) (fx>= cols 4096)))))
 
   ;; Plan input count: x, W_0.., b_0.., head.w, head.b and (train) y.
   (def dcn-n-inputs ((c DcnCfg)) -> i64
@@ -1178,7 +1177,7 @@
                                                   (cat "r:" d ":" g) (cat "r:" d ":" x0) (cat "w:" d ":" (car edy))
                                                   (cat "w:f32:" (car ebp)) (cat "s:i32:" (str m)) (cat "s:i32:" (str n))
                                                   (cat "s:i32:" (str tr))) " ")))
-           (edb (emit (cdr ek) (cat "ALLOC " (str gdt) " " (str n))))
+           (edb (emit (cdr ek) (cat "ALLOC " (str gdt) " " (str n) " UNINIT")))
            (fg (dcn/dcn-cross-bwd-dbias-final-grid gdt n))
            (ef (emit (cdr edb) (string-join (list "KERNEL_LAUNCH" (str (at kids 2)) (str (car fg)) "1 1 128 1 1 0 4"
                                                   (cat "r:f32:" (car ebp)) (cat "w:" (str gdt) ":" (car edb))
