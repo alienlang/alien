@@ -5,7 +5,7 @@
 ;;; on deterministic seeded random data (bit-identical to bench/ml/bench_a100_recsys_pt.py) for:
 ;;;   1. DLRM fused infer & train (B=4096, 26 tables x 64, f32 / bf16 / f16)
 ;;;   2. DCN-V2 fused infer & train (B=4096, D=512, 4 cross layers, f32 / bf16 / f16)
-;;;   3. MMoE fused infer & train (B=4096, D_in=512, H=1024, E_dim=512, TW=256, E=8, T=4, f32 / bf16 / f16)
+;;;   3. MMoE packed fused infer & train (B=4096, D_in=1024, E_dim=512, TW=256, E=8, T=4, f32 / bf16 / f16)
 ;;;   4. Jagged HSTU stack infer (B=64, S_max=128, L=4, Dm=256, H=4, Dh=64, f32 / bf16)
 ;;;   5. Sparse MoE fused infer (T=4096, D=512, H=1024, E=8, K=2, SwiGLU, f32 / bf16 / f16)
 ;;;   6. 16-bit sequence ops ([65536, 384], bf16 & f16): ln_fwd, colsum, bar_silu, ams_silu, ln_dwdb
@@ -30,13 +30,14 @@
 (import ml.cuda_split_row_vec8 :as v8)
 (import ml.cuda_dlrm_fused :as dl)
 (import ml.cuda_dlrm_train_fused :as dt)
-(import ml.cuda_dcn_tc_gemm :as dcn)
+(import ml.cuda_dcn_tc_dyn :as dcn)
 (import ml.plan_dcn_fuse :as pdf)
-(import ml.cuda_mmoe_fused :as mm)
+(import ml.cuda_mmoe_ple_fused :as ple)
 (import ml.plan_jagged_wire :as pw)
 (import ml.cuda_jagged_attn :as ja)
 (import ml.cuda_jagged_plan :as jp)
 (import ml.cuda_moe_route_fused :as mr)
+(import ml.cuda_moe_v2 :as mv2)
 
 ;; Unwraps (ok . v) or raises with label.
 (def- ok ((lab str) (res any)) -> any
@@ -352,13 +353,13 @@
 ;; 2. DCN-V2 Fused Infer & Train (B=4096, D=512, L=4)
 ;; ---------------------------------------------------------------------------
 
-;; Loads DCN-V2 TensorCore kernel specs into sess.
-(def- load-dcn-ks! ((sess rt/RtSession) (ks (list dcn/DcnTcKSpec)) (acc (map str i64)))
+;; Loads DCN-V2 dynamic-SMEM TensorCore kernel specs into sess.
+(def- load-dcn-ks! ((sess rt/RtSession) (ks (list dcn/DcnTcDynKSpec)) (acc (map str i64)))
   -> (map str i64) (!io !fs !net !try)
   (if (null ks) acc
     (let* ((k (car ks))
-           (nm (dcn/dcntckspec-name k))
-           (kid (ok nm (load-ptx! sess nm (dcn/dcntckspec-ptx k) (dcn/dcntckspec-block k)))))
+           (nm (dcn/dcntcdynkspec-name k))
+           (kid (ok nm (load-ptx! sess nm (dcn/dcntcdynkspec-ptx k) (dcn/dcntcdynkspec-block k)))))
       (load-dcn-ks! sess (cdr ks) (put acc nm kid)))))
 
 ;; Allocates L cross-layer seeded random weight and zero bias handles into hmap.
@@ -370,18 +371,21 @@
       (alloc-dcn-wb! sess dt d (fx+ i 1) l
                      (put (put hmap (cat "w." (str i)) hw) (cat "b." (str i)) hb)))))
 
-;; Benchmarks 16-bit TensorCore DCN-V2 (bf16/f16, infer or train).
+;; Benchmarks 16-bit dynamic-SMEM TensorCore DCN-V2 (bf16/f16, infer or params-only train).
 (def- bench-dcn-16! ((sess rt/RtSession) (prec sym) (train bool) (warm i64) (wins i64) (k i64) (pdir str))
   -> str (!io !fs !fs-ro !net !try)
   (let* ((b 4096) (d 512) (l 4)
-         (cfg (dcn/make-dcntccfg b d l prec train t prec))
-         (kids (load-dcn-ks! sess (dcn/dcn-tc-kernels cfg) (map)))
+         (cfg (dcn/make-dcntcdyncfg b d l prec train t prec))
+         (ks (if train (dcn/dcn-tc-dyn-kernels-params-only cfg) (dcn/dcn-tc-dyn-kernels cfg)))
+         (kids (load-dcn-ks! sess ks (map)))
          (hx (rand-h! sess prec (fx* b d) 2001 0.5 0.0))
          (m0 (alloc-dcn-wb! sess prec d 0 l (put (map) "x0" hx)))
          (m1 (if train (put m0 "d_out" (rand-h! sess prec (fx* b d) 2020 0.1 0.0)) m0))
-         (pin (bind-inputs (dcn/dcn-tc-input-keys cfg) m1 0 (map) nil))
-         (plan (dcn/dcn-tc-plan-compile! cfg kids (car pin)))
-         (pid (ok "dcn-pc" (rt/rt-plan-create sess (length (cdr pin)) (dcn/dcntcplan-out-regs plan) (dcn/dcntcplan-lines plan))))
+         (pin (bind-inputs (dcn/dcn-tc-dyn-input-keys cfg) m1 0 (map) nil))
+         (plan (if train
+                 (dcn/dcn-tc-dyn-plan-compile-params-only! cfg kids (car pin))
+                 (dcn/dcn-tc-dyn-plan-compile! cfg kids (car pin))))
+         (pid (ok "dcn-pc" (rt/rt-plan-create sess (length (cdr pin)) (dcn/dcntcdynplan-out-regs plan) (dcn/dcntcdynplan-lines plan))))
          (mstr (if train "train" "infer"))
          (nm (cat "dcnv2_b4096_d512_l4_" mstr "_" (str prec)))
          (po (ok "dcn-po" (rt/rt-plan-run sess pid (cdr pin) nil)))
@@ -438,53 +442,44 @@
     (json-row nm "dcnv2" mstr "f32" us k)))
 
 ;; ---------------------------------------------------------------------------
-;; 3. MMoE Fused Infer & Train (B=4096, E=8, T=4)
+;; 3. MMoE Packed Fused Infer & Train (B=4096, D_in=1024, E_dim=512, TW=256, E=8, T=4)
 ;; ---------------------------------------------------------------------------
 
-;; Loads MMoE fused kernel specs into sess.
-(def- load-mmoe-ks! ((sess rt/RtSession) (ks (list mm/MmoeKSpec)) (acc (map str i64)))
-  -> (map str i64) (!io !fs !net !try)
-  (if (null ks) acc
-    (let* ((k (car ks))
-           (nm (mm/mmoekspec-name k))
-           (kid (ok nm (load-ptx! sess nm (mm/mmoekspec-ptx k) (mm/mmoekspec-threads k)))))
-      (load-mmoe-ks! sess (cdr ks) (put acc nm kid)))))
-
-;; Benchmarks MMoE fused infer or train for prec in (f32, bf16, f16).
+;; Benchmarks packed MMoE serve or train for prec in (f32, bf16, f16).
 (def- bench-mmoe! ((sess rt/RtSession) (prec sym) (train bool) (warm i64) (wins i64) (k i64) (pdir str))
   -> str (!io !fs !fs-ro !net !try)
-  (let* ((b 4096) (id 512) (h 1024) (ed 512) (tw 256) (ne 8) (nt 4)
-         (cfg (mm/make-mmoecfg prec train b id h ed tw ne nt))
-         (kids (load-mmoe-ks! sess (mm/mtml-fused-kernels cfg) (map)))
-         (wdt (if train 'f32 prec))
-         (bdt (if train 'f32 prec))
-         (m0 (put (put (put (put (map)
-               "a.x" (rand-h! sess wdt (fx* b id) 3001 0.5 0.0))
-               "bottom.0.w" (rand-h! sess wdt (fx* h id) 3002 0.044 0.0))
-               "bottom.0.b" (fill-h! sess bdt h 0.0))
-               "bottom.1.w" (rand-h! sess wdt (fx* h h) 3003 0.031 0.0)))
-         (m1 (put (put (put (put (put m0
-               "bottom.1.b" (fill-h! sess bdt h 0.0))
-               "experts.w" (rand-h! sess wdt (fx* (fx* ne ed) h) 3004 0.031 0.0))
-               "experts.b" (fill-h! sess bdt (fx* ne ed) 0.0))
-               "gates.w" (rand-h! sess wdt (fx* (fx* nt ne) h) 3005 0.031 0.0))
-               "gates.b" (fill-h! sess bdt (fx* nt ne) 0.0)))
-         (m2 (put (put (put (put m1
-               "towers.0.w" (rand-h! sess wdt (fx* nt (fx* tw ed)) 3006 0.044 0.0))
-               "towers.0.b" (fill-h! sess 'f32 (fx* nt tw) 0.0))
-               "towers.1.w" (rand-h! sess wdt (fx* nt tw) 3007 0.062 0.0))
-               "towers.1.b" (fill-h! sess 'f32 nt 0.0)))
-         (m3 (if train (put m2 "a.y" (rand-bin-h! sess (fx* b nt) 3008)) m2))
-         (pin (bind-inputs (mm/mtml-input-keys cfg) m3 0 (map) nil))
-         (plan (mm/mtml-fused-plan-compile! cfg kids (car pin)))
-         (pid (ok "mm-pc" (rt/rt-plan-create sess (length (cdr pin)) (mm/mmoeplan-out-regs plan) (mm/mmoeplan-lines plan))))
+  (let* ((b 4096) (id 1024) (ed 512) (tw 256) (ne 8) (nt 4)
+         (cfg (ple/make-mmoeplecfg prec 'bce b id ed tw nt ne 0))
+         (m0 (put (put (put (put (put (map)
+               "x" (rand-h! sess prec (fx* b id) 3001 0.5 0.0))
+               "w_exp" (rand-h! sess prec (fx* (fx* ne ed) id) 3004 0.031 0.0))
+               "w_gate" (rand-h! sess prec (fx* (fx* nt ne) id) 3005 0.031 0.0))
+               "w_t0" (rand-h! sess prec (fx* nt (fx* tw ed)) 3006 0.044 0.0))
+               "w_t1" (rand-h! sess prec (fx* nt tw) 3007 0.062 0.0)))
+         (m1 (if train
+               (put (put m0 "targets" (rand-bin-h! sess (fx* nt b) 3008))
+                    "task_w" (fill-h! sess 'f32 nt 1.0))
+               m0))
+         (ks (if train (ple/mmoe-ple-train-input-keys) (ple/mmoe-ple-input-keys)))
+         (pin (bind-inputs ks m1 0 (map) nil))
+         (ph (ok "mm-pc"
+                 (if train
+                   (ple/mmoe-ple-packed-train-plan-compile!
+                     (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                     (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (rt/rt-plan-create sess ni or0 ls))
+                     cfg (car pin) (length (cdr pin)))
+                   (ple/mmoe-ple-packed-serve-plan-compile!
+                     (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                     (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (rt/rt-plan-create sess ni or0 ls))
+                     cfg (car pin) (length (cdr pin))))))
+         (pid (ple/mmoeplehandle-pid ph))
          (mstr (if train "train" "infer"))
          (nm (cat "mmoe_b4096_e8_t4_" mstr "_" (str prec)))
          (po (ok "mm-po" (rt/rt-plan-run sess pid (cdr pin) nil)))
-         (_dp (dump-parity! sess pdir nm 'f32 (if train (at po 11) (car po))))
+         (_dp (dump-parity! sess pdir nm prec (if train (at po 7) (car po))))
          (_fp (free-hs! sess po))
          (us (time-plan-batch! sess pid (cdr pin) warm wins k nil)))
-    (rt/rt-plan-free sess pid)
+    (ok "mm-free" (ple/mmoe-ple-plan-free! (lambda ((p0 i64)) (rt/rt-plan-free sess p0)) ph))
     (free-hs! sess (cdr pin))
     (print (cat "  " nm ": " (f2 us) " us"))
     (json-row nm "mmoe" mstr (str prec) us k)))
@@ -537,18 +532,18 @@
 ;; 5. Sparse MoE Fused Infer (T=4096, D=512, H=1024, E=8, K=2, SwiGLU)
 ;; ---------------------------------------------------------------------------
 
-;; Benchmarks Sparse MoE forward plan on seeded random logits and weights for dt in (f32, bf16, f16).
+;; Benchmarks count-skipping Sparse MoE v2 forward plan on seeded random logits and weights for dt in (f32, bf16, f16).
 (def- bench-moe-infer! ((sess rt/RtSession) (dt sym) (warm i64) (wins i64) (k i64) (pdir str))
   -> str (!io !fs !fs-ro !net !try)
   (let* ((t-tok 4096) (d 512) (h 1024) (e 8) (top-k 2)
          (cfg (mr/make-moeroutecfg dt 'swiglu t-tok d e top-k h 0))
          (hx (rand-h! sess dt (fx* t-tok d) 5001 0.5 0.0))
          (hlog (rand-h! sess 'f32 (fx* t-tok e) 5002 1.0 0.0))
-         (hwu (rand-h! sess dt (fx* e (fx* (fx* 2 h) d)) 5003 0.044 0.0))
-         (hwd (rand-h! sess dt (fx* e (fx* d h)) 5004 0.031 0.0))
-         (refs (put (put (put (put (map) "x" "p:0") "router_logits" "p:1") "w_up" "p:2") "w_down" "p:3"))
+         (hwu (rand-h! sess dt (fx* e (fx* d (fx* 2 h))) 5003 0.044 0.0))
+         (hwd (rand-h! sess dt (fx* e (fx* h d)) 5004 0.031 0.0))
+         (refs (put (put (put (put (map) "x" "p:0") "router_logits" "p:1") "w_gate_up" "p:2") "w_down" "p:3"))
          (ph (ok "moe-comp"
-                 (mr/moe-route-plan-compile!
+                 (mv2/moe-v2-plan-compile!
                    (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
                    (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (rt/rt-plan-create sess ni or0 ls))
                    cfg refs 4)))
