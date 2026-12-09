@@ -264,20 +264,27 @@
   (let ((r (fx- v (fx* (fx/ v 100) 100))))
     (cat (str (fx/ v 100)) "." (if (fx< r 10) "0" "") (str r))))
 
-;; One horizontal bar row of the chart.
-(def- bar ((y i64) (label str) (v i64) (vmax i64) (shown str) (color str)) -> str
-  (let ((w (if (fx<= vmax 0) 0 (fx/ (fx* v 330) vmax))))
-    (cat "<text x=\"20\" y=\"" (str (fx+ y 15)) "\" font-size=\"12\" fill=\"#1f2937\">" label "</text>"
-         "<rect x=\"220\" y=\"" (str (fx+ y 3)) "\" width=\"" (str (if (fx< w 1) 1 w)) "\" height=\"16\" rx=\"3\" fill=\""
-         color "\"/>"
-         "<text x=\"" (str (fx+ 226 w)) "\" y=\"" (str (fx+ y 16)) "\" font-size=\"11\" fill=\"#374151\">" shown "</text>\n")))
+;; "x.y" rendering of a value given in tenths.
+(def- x10 ((v i64)) -> str
+  (let ((r (fx- v (fx* (fx/ v 10) 10))))
+    (cat (str (fx/ v 10)) "." (str r))))
 
-;; Rows (label value shown color) as bars under a panel heading; returns (svg . next-y).
+;; One mobile-friendly stacked bar row of the 420-wide chart (effective_px >= 13.2px on 358px phone).
+(def- bar ((y i64) (label str) (v i64) (vmax i64) (shown str) (color str)) -> str
+  (let ((w (if (fx<= vmax 0) 0 (fx/ (fx+ (fx* v 384) (fx/ vmax 2)) vmax))))
+    (cat "<text x=\"18\" y=\"" (str y) "\" font-size=\"15.5\" fill=\"#1f2937\">" label "</text>\n"
+         "<text x=\"402\" y=\"" (str y) "\" font-size=\"15.5\" font-weight=\"600\" fill=\"#111827\" text-anchor=\"end\">"
+         shown "</text>\n"
+         "<rect x=\"18\" y=\"" (str (fx+ y 5)) "\" width=\"384\" height=\"10\" rx=\"4\" fill=\"#f1f5f9\"/>\n"
+         "<rect x=\"18\" y=\"" (str (fx+ y 5)) "\" width=\"" (str (if (fx< w 1) 1 w))
+         "\" height=\"10\" rx=\"4\" fill=\"" color "\"/>\n")))
+
+;; Rows (label value shown color) as stacked bars under a panel heading; returns (svg . next-y).
 (def- panel ((y i64) (rows (list (list any))) (vmax i64) (acc str)) -> pair
   (if (null rows)
-    (cons acc (fx+ y 14))
+    (cons acc (fx+ y 2))
     (let ((r (car rows)))
-      (panel (fx+ y 22) (cdr rows) vmax
+      (panel (fx+ y 34) (cdr rows) vmax
              (cat acc (bar y (nth 0 r) (nth 1 r) vmax (nth 2 r) (nth 3 r)))))))
 
 ;; Largest value among chart rows.
@@ -286,11 +293,11 @@
 
 ;; Panel heading text.
 (def- heading ((y i64) (text str)) -> str
-  (cat "<text x=\"20\" y=\"" (str y) "\" font-size=\"16\" font-weight=\"700\" fill=\"#111827\">" text "</text>\n"))
+  (cat "<text x=\"18\" y=\"" (str y) "\" font-size=\"18\" font-weight=\"700\" fill=\"#111827\">" text "</text>\n"))
 
 ;; A chart row from a median in nanoseconds, shown in microseconds.
 (def- us-row ((label str) (md map) (key str) (color str)) -> (list any)
-  (let ((v (get-or md key 0))) (list label v (cat (x100 (fx/ v 10)) " µs") color)))
+  (let ((v (get-or md key 0))) (list label v (cat (x100 (fx/ (fx+ v 5) 10)) " us") color)))
 
 ;; A chart row from a hundredths-of-a-cycle median.
 (def- cyc-row ((label str) (md map) (key str) (color str)) -> (list any)
@@ -298,7 +305,7 @@
 
 ;; A chart row from a domain-work median (increments per ms), shown in millions per second.
 (def- work-row ((label str) (md map) (key str) (color str)) -> (list any)
-  (let ((v (get-or md key 0))) (list label v (cat (x100 (fx/ v 10)) " M/s") color)))
+  (let ((v (get-or md key 0))) (list label v (cat (x10 (fx/ (fx+ v 50) 100)) " M/s") color)))
 
 ;; Bar color of the Alien-S arms.
 (def- c-aos () -> str "#7c3aed")
@@ -317,7 +324,7 @@
         (us-row "Linux Unix socketpair" md "linux/unix/udp_echo_64" (c-lin))
         (us-row "Linux UDP loopback" md "linux/udp/udp_echo_64" (c-lin))))
 
-;; Leaf panel rows: direct-call cycles per frame for both implementations.
+;; Leaf panel rows: direct-call cycles per frame and per sched_tick for both implementations.
 (def- leaf-rows ((md map)) -> (list (list any))
   (list (cyc-row "echo 64 B, Alien-S" md "leaf/aos/udp_echo_64" (c-aos))
         (cyc-row "echo 64 B, C -O3" md "leaf/c/udp_echo_64" (c-c))
@@ -325,8 +332,8 @@
         (cyc-row "echo 1472 B, C -O3" md "leaf/c/udp_echo_1472" (c-c))
         (cyc-row "HTTP GET, Alien-S" md "leaf/aos/http_get" (c-aos))
         (cyc-row "HTTP GET, C -O3" md "leaf/c/http_get" (c-c))
-        (cyc-row "RPC add, Alien-S" md "leaf/aos/rpc_add" (c-aos))
-        (cyc-row "RPC add, C -O3" md "leaf/c/rpc_add" (c-c))))
+        (cyc-row "sched_tick, Alien-S" md "leaf/aos/sched_tick" (c-aos))
+        (cyc-row "sched_tick, C -O3" md "leaf/c/sched_tick" (c-c))))
 
 ;; Scheduler panel rows: domain work beside a never-yielding spinner on 1, 2 and 4 vCPUs.
 (def- sched-rows ((md map)) -> (list (list any))
@@ -344,33 +351,44 @@
         (us-row "4 vCPU (3 targets), Alien-S" md "shoot/aos-4/full_ns_med" (c-aos))
         (us-row "4 vCPU (3 targets), C -O3" md "shoot/c-4/full_ns_med" (c-c))))
 
-;; Appends one titled panel with its note line; returns (svg . next-y).
+;; Appends one divider and titled panel with its note line; returns (svg . next-y).
 (def- add-panel ((acc str) (y i64) (title str) (note str) (rows (list (list any)))) -> pair
-  (let ((p (panel (fx+ y 44) rows (row-max rows 1) "")))
-    (cons (cat acc (heading (fx+ y 20) title)
-               "<text x=\"20\" y=\"" (str (fx+ y 36)) "\" font-size=\"11\" fill=\"#4b5563\">" note "</text>\n"
+  (let ((p (panel (fx+ y 58) rows (row-max rows 1) "")))
+    (cons (cat acc "<line x1=\"18\" y1=\"" (str y) "\" x2=\"402\" y2=\"" (str y)
+               "\" stroke=\"#e5e7eb\" stroke-width=\"1\"/>\n"
+               (heading (fx+ y 20) title)
+               "<text x=\"18\" y=\"" (str (fx+ y 39)) "\" font-size=\"14.5\" fill=\"#4b5563\">" note "</text>\n"
                (car p))
           (cdr p))))
 
-;; The 640-wide chart (one white card, legible in light and dark themes) built from the medians.
+;; Mobile-friendly 420-wide chart (effective_px >= 12.36px on 358px phone) built from the medians.
 (def- svg ((md map) (rounds i64) (cpus str)) -> str
-  (let* ((top (cat "<text x=\"20\" y=\"34\" font-size=\"18\" font-weight=\"700\" fill=\"#111827\">"
-                   "AlienOS SMP + VirtIO-Net under nested KVM</text>\n"
-                   "<text x=\"20\" y=\"54\" font-size=\"12\" fill=\"#4b5563\">Median of " (str rounds)
-                   " rotated rounds on pinned CPUs " cpus ". Alien-S vs bare-metal C -O3 and Linux.</text>\n"))
-         (a (add-panel top 64 "UDP echo round trip, 64 B" "Wire client to guest service and back; lower is better"
+  (let* ((top (cat "<text x=\"18\" y=\"32\" font-size=\"19.5\" font-weight=\"700\" fill=\"#111827\">"
+                   "AlienOS SMP + VirtIO-Net (KVM)</text>\n"
+                   "<text x=\"18\" y=\"54\" font-size=\"14.5\" fill=\"#4b5563\">Median of " (str rounds)
+                   " rotated rounds, CPUs " cpus ".</text>\n"
+                   "<text x=\"18\" y=\"73\" font-size=\"14.5\" fill=\"#4b5563\">"
+                   "Alien-S vs bare-metal C -O3 and Linux.</text>\n"
+                   "<rect x=\"18\" y=\"87\" width=\"12\" height=\"12\" rx=\"3\" fill=\"" (c-aos) "\"/>\n"
+                   "<text x=\"36\" y=\"98\" font-size=\"14.5\" font-weight=\"600\" fill=\"#1f2937\">Alien-S</text>\n"
+                   "<rect x=\"110\" y=\"87\" width=\"12\" height=\"12\" rx=\"3\" fill=\"" (c-c) "\"/>\n"
+                   "<text x=\"128\" y=\"98\" font-size=\"14.5\" font-weight=\"600\" fill=\"#1f2937\">C -O3</text>\n"
+                   "<rect x=\"196\" y=\"87\" width=\"12\" height=\"12\" rx=\"3\" fill=\"" (c-lin) "\"/>\n"
+                   "<text x=\"214\" y=\"98\" font-size=\"14.5\" font-weight=\"600\" fill=\"#1f2937\">Linux</text>\n"))
+         (a (add-panel top 105 "UDP echo round trip, 64 B" "Wire client to guest and back (lower is better)"
                        (net-rows md)))
-         (b (add-panel (car a) (cdr a) "Network leaf cost per frame" "Direct calls, no VM exits; lower is better"
+         (b (add-panel (car a) (cdr a) "Network &amp; sched leaf cost" "Direct calls, no VM exits (lower is better)"
                        (leaf-rows md)))
-         (c (add-panel (car b) (cdr b) "Preemptive scheduling" "Counting domains beside a never-yielding spinner; higher is better"
+         (c (add-panel (car b) (cdr b) "Preemptive scheduling" "Work beside spinner (higher is better)"
                        (sched-rows md)))
-         (d (add-panel (car c) (cdr c) "TLB shootdown on capability revoke" "Unmap, IPI 0x40, every acknowledgement; lower is better"
+         (d (add-panel (car c) (cdr c) "TLB shootdown on revoke" "Unmap, IPI 0x40, all acks (lower is better)"
                        (shoot-rows md)))
-         (h (fx+ (cdr d) 6)))
-    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 640 " (str h) "\" width=\"640\" height=\"" (str h)
+         (h (fx+ (cdr d) 16)))
+    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 420 " (str h) "\" width=\"420\" height=\"" (str h)
          "\" font-family=\"-apple-system, Segoe UI, Helvetica, Arial, sans-serif\" role=\"img\" "
          "aria-label=\"AlienOS SMP and virtio-net benchmark\">\n"
-         "<rect x=\"0.5\" y=\"0.5\" width=\"639\" height=\"" (str (fx- h 1)) "\" rx=\"12\" fill=\"#ffffff\" stroke=\"#d1d5db\"/>\n"
+         "<rect x=\"0.5\" y=\"0.5\" width=\"419\" height=\"" (str (fx- h 1))
+         "\" rx=\"12\" fill=\"#ffffff\" stroke=\"#d1d5db\"/>\n"
          (car d) "</svg>\n")))
 
 ;; Human-readable summary of the paired comparisons.
