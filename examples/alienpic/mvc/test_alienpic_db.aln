@@ -4,6 +4,8 @@
 ;;; fail-closed bridge validation, and torn-tail ADML v1 crash recovery.
 
 (import result :as res)
+(import db_mobile.log :as adml)
+(import str :as s)
 (import alienpic_db :as apdb)
 
 (def- check ((label str) (ok bool)) -> i64 !io
@@ -50,17 +52,68 @@
                    (f5 (fx+ f4 (check "tx-seq-8" (fx= (apdb/apdbsession-tx-seq s1) 8))))
                    (f6 (fx+ f5 (check "photos-upsert-25" (fx= (apdb/apdbsession-photo-count s1) 25))))
                    (f6b (fx+ f6 (check "sync-merges-2" (fx= (apdb/apdbsession-sync-count s1) 2))))
-                   ;; Fail-closed guards (bad store, bad mode, OOB id, far-future quarantined HLC).
+                   ;; Fail-closed guards (bad store, bad mode, OOB id, far-future quarantined HLC,
+                   ;; invalid local 0|1 mutation value, spoofed local replica=1, and invalid UTF-8 comment).
                    (bad1 (apdb/apdb-apply-bridge-json s1 "{\"store\":\"bad store!\",\"mode\":\"aql\",\"query\":\"sync\"}"))
                    (bad2 (apdb/apdb-apply-bridge-json s1 "{\"store\":\"alienpic_main\",\"mode\":\"sql\",\"query\":\"sync\"}"))
                    (bad3 (apdb/apdb-apply-bridge-json s1 "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"follow:99:1\"}"))
                    (bad4 (apdb/apdb-apply-bridge-json s1 "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"sync_remote:like:2:1:1700999999000:2\"}"))
-                   (f7 (fx+ f6b (check "fail-closed-guards" (and (res/err-p bad1) (res/err-p bad2) (res/err-p bad3) (res/err-p bad4)))))
+                   (bad5 (apdb/apdb-apply-bridge-json s1 "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"like:3:bogus\"}"))
+                   (bad6 (apdb/apdb-apply-bridge-json s1 "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"save:3:2\"}"))
+                   (bad7 (apdb/apdb-apply-bridge-json s1 "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"follow:1:yes\"}"))
+                   (bad8 (apdb/apdb-apply-bridge-json s1 "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"sync_remote:like:3:0:1700000001000:1\"}"))
+                   (bad-utf8-req (cat "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"comment:3:" (bytes-byte 255) "\"}"))
+                   (bad9 (apdb/apdb-apply-bridge-json s1 bad-utf8-req))
+                   (f7 (fx+ f6b (check "fail-closed-guards"
+                                  (and (res/err-p bad1) (res/err-p bad2) (res/err-p bad3) (res/err-p bad4)
+                                       (res/err-p bad5) (res/err-p bad6) (res/err-p bad7) (res/err-p bad8)
+                                       (res/err-p bad9)))))
+                   ;; Non-data checkpoint marker frame replay must still advance tx-seq for deterministic HLC pt.
+                   (ckpt-ok
+                     (match (adml/adml-frame-encode (apdb/APDB-SALT) (adml/ADML-OP-CHECKPOINT-MARKER) 9 "")
+                       ((res/Err _) nil)
+                       ((res/Ok ck-fr)
+                        (match (adml/adml-frame-encode (apdb/APDB-SALT) (adml/ADML-OP-WRITE) 10 "like:7:1")
+                          ((res/Err _) nil)
+                          ((res/Ok wr-fr)
+                           (match (apdb/apdb-open (cat wal-good ck-fr wr-fr))
+                             ((res/Err _) nil)
+                             ((res/Ok s-ck) (fx= (apdb/apdbsession-tx-seq s-ck) 10))))))))
+                   (f7b (fx+ f7 (check "checkpoint-marker-replay-tx-seq" ckpt-ok)))
+                   ;; Frames earlier builds accepted (lenient 0|1, remote replica 1) must replay, never brick the WAL.
+                   (legacy-ok
+                     (match (adml/adml-frame-encode (apdb/APDB-SALT) (adml/ADML-OP-WRITE) 9 "like:3:bogus")
+                       ((res/Err _) nil)
+                       ((res/Ok lf)
+                        (match (adml/adml-frame-encode (apdb/APDB-SALT) (adml/ADML-OP-SYNC-MERGE) 10
+                                                       "sync_remote:save:4:1:1700000001000:1")
+                          ((res/Err _) nil)
+                          ((res/Ok sf) (res/ok-p (apdb/apdb-open (cat wal-good lf sf))))))))
+                   (f7c (fx+ f7b (check "legacy-frames-replay" legacy-ok)))
+                   ;; A write past APDB-MAX-WAL-BYTES is refused (the stateless wrappers reopen the WAL from hex on
+                   ;; every call), a smaller write that still fits is accepted, and the resulting WAL reopens.
+                   (budget-ok
+                     (let ((pad (fx- (fx- (fx- (apdb/APDB-MAX-WAL-BYTES) 40) (len wal-good)) (adml/ADML-FRAME-OVERHEAD))))
+                       (match (adml/adml-frame-encode (apdb/APDB-SALT) (adml/ADML-OP-CHECKPOINT-MARKER) 9 (s/repeat "x" pad))
+                         ((res/Err _) nil)
+                         ((res/Ok big)
+                          (match (apdb/apdb-open (cat wal-good big))
+                            ((res/Err _) nil)
+                            ((res/Ok sb)
+                             (and (match (apdb/apdb-apply-bridge-json sb "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"comment:3:nice shot 14135\"}")
+                                    ((res/Err e) (equal e "wal byte budget exceeded"))
+                                    ((res/Ok _) nil))
+                                  (match (apdb/apdb-apply-bridge-json sb "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"like:3:1\"}")
+                                    ((res/Err _) nil)
+                                    ((res/Ok sf)
+                                     (and (fx= (len (apdb/apdbsession-wal sf)) (fx- (apdb/APDB-MAX-WAL-BYTES) 8))
+                                          (res/ok-p (apdb/apdb-open (apdb/apdbsession-wal sf)))))))))))))
+                   (f7d (fx+ f7c (check "wal-byte-budget" budget-ok)))
                    ;; Torn-tail crash simulation + hex roundtrip recovery via lib/db_mobile/log.aln adml-scan!
                    (hex-ok (apdb/apdb-wal-hex s1))
                    (torn-raw (cat wal-good "TORN_TAIL_BYTES"))
                    (r-rec (apdb/apdb-open torn-raw))
-                   (f8 (fx+ f7 (check "torn-tail-recover-ok" (res/ok-p r-rec)))))
+                   (f8 (fx+ f7d (check "torn-tail-recover-ok" (res/ok-p r-rec)))))
               (match r-rec
                 ((res/Err e) (progn (print (cat "[FAIL] torn-tail-recover: " e)) 1))
                 ((res/Ok s2)
