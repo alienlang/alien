@@ -32,7 +32,7 @@
           rt-upload-i32 rt-download-i32
           rt-upload-i64 rt-download-i64
           rt-upload-bytes rt-download-bytes
-          rt-kernel-load rt-kernel-load-arch rt-kernel-list rt-kernel-list-payload rt-kernel-launch rt-batch-run
+          rt-kernel-load rt-kernel-load-arch rt-kernel-load-ptx rt-kernel-list rt-kernel-list-payload rt-kernel-launch rt-batch-run
           rt-plan-create rt-plan-run rt-plan-free rt-plan-info
           rt-fill rt-arange rt-ew-unary rt-ew-binary rt-ew-ternary
           rt-cast rt-copy-strided rt-gemm rt-bmm
@@ -1057,6 +1057,18 @@
                         (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
                           rk)
                         rk)))))))))))
+
+  ;; Loads a raw PTX kernel module (entry name, block bx x 1 x 1) via BLOB_ALLOC + KERNEL_LOAD ptx.
+  (def rt-kernel-load-ptx ((sess RtSession) (name str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
+    (let ((rb (alloc-and-write-blob sess ptx)))
+      (if (eq (car rb) 'err)
+        rb
+        (let* ((bid (cdr rb))
+               (rk (rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " name " " (str bx) " 1 1 0 0 " bid) "rt-kernel-load-ptx")))
+          (if (eq (car rk) 'err)
+            (let ((_ack (rt-rpc sess (cat "BLOB_ACK " bid))))
+              rk)
+            rk)))))
 
   ;; Parses space-separated "name=kid" tokens from KERNEL_LIST into a (map str i64).
   (def- parse-kernel-list-loop ((toks (list str)) (m (map str i64))) -> (map str i64)
