@@ -4665,7 +4665,16 @@ function xaAirRtW2sJitHelpersPart03(): unknown {
           [
             sym("if"),
             [sym("and"), [sym(">"), sym("m"), 0n], [sym("u<="), sym("m"), -4096n]],
-            [sym("ret"), sym("m")]
+            [
+              sym("if"),
+              [
+                sym("and"),
+                [sym("u<="), sym("m"), 1515870975n],
+                [sym("u>"), [sym("+"), sym("m"), 33554432n], 1515870720n]
+              ],
+              [sym("sys-void"), sym("munmap"), sym("m"), 33554432n],
+              [sym("ret"), sym("m")]
+            ]
           ]
         ]
       ],

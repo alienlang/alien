@@ -366,6 +366,30 @@
                   (eq (car (rl/verify-bucket-plan sp-d bad-order)) 'err))))
     t))
 
+;; Verifies low-rank-cross-layer validation rejects bad shapes, mismatched dtypes, orphan ln-b, and bad eps.
+(def- test-cross-layer-validation! () -> bool
+  (let* ((x (ten/tensor-from-f32-list '(2 4) '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)))
+         (x64 (ops/t-cast x 'f64))
+         (v (ten/tensor-ones '(2 4) 'f32))
+         (u (ten/tensor-ones '(4 2) 'f32))
+         (u-bcast (ten/tensor-ones '(1 2) 'f32))
+         (lnw (ten/tensor-ones '(4) 'f32))
+         (lnb (ten/tensor-ones '(4) 'f32))
+         (_ (chk! "valid cross layer ok" (eq (car (rl/validate-low-rank-cross-layer x x u v nil lnw lnb 1e-5)) 'ok)))
+         (_ (chk! "mismatched u=[1,2] rejected (no silent broadcast)"
+                  (eq (car (rl/validate-low-rank-cross-layer x x u-bcast v nil nil nil 1e-5)) 'err)))
+         (_ (chk! "orphan ln-b without ln-w rejected"
+                  (eq (car (rl/validate-low-rank-cross-layer x x u v nil nil lnb 1e-5)) 'err)))
+         (_ (chk! "negative eps with ln-w rejected"
+                  (eq (car (rl/validate-low-rank-cross-layer x x u v nil lnw nil -1.0)) 'err)))
+         (_ (chk! "zero eps with ln-w rejected"
+                  (eq (car (rl/validate-low-rank-cross-layer x x u v nil lnw nil 0.0)) 'err)))
+         (_ (chk! "NaN eps with ln-w rejected"
+                  (eq (car (rl/validate-low-rank-cross-layer x x u v nil lnw nil (f64/ 0.0 0.0))) 'err)))
+         (_ (chk! "x0/x dtype mismatch rejected"
+                  (eq (car (rl/validate-low-rank-cross-layer x64 x u v nil nil nil 1e-5)) 'err))))
+    t))
+
 ;; Pure --caps none entrypoint returning M14_RECSYS_LAYERS_OK when all checks pass.
 (def main () -> str
   (test-norms!)
@@ -374,4 +398,5 @@
   (test-cross-and-compression!)
   (test-bucket-planner!)
   (test-bucket-planner-edge-cases!)
+  (test-cross-layer-validation!)
   "M14_RECSYS_LAYERS_OK")
