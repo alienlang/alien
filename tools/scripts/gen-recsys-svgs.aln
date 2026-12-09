@@ -1,9 +1,11 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/gen-recsys-svgs.aln -- Generates mobile Light/Dark A100 RecSys & Tabular SVG charts.
+;;; tools/scripts/gen-recsys-svgs.aln -- Generates mobile Light/Dark A100 RecSys, Tabular & Cross SVG charts.
 ;;;
 ;;; Emits 8 responsive 386x416 Light/Dark panel SVGs under docs/assets/bench/ml-recsys-{1..4}-{light,dark}.svg
-;;; from bench/ml/results_a100_recsys.json and (when present) 4 responsive 386x330 Light/Dark panel SVGs under
-;;; docs/assets/bench/ml-tabular-{1..2}-{light,dark}.svg from bench/ml/results_a100_tabular.json.
+;;; from bench/ml/results_a100_recsys.json, 4 responsive 386x330 Light/Dark panel SVGs under
+;;; docs/assets/bench/ml-tabular-{1..2}-{light,dark}.svg from bench/ml/results_a100_tabular.json, and
+;;; 4 responsive 386x330 Light/Dark panel SVGs under docs/assets/bench/ml-tabular-{3..4}-{light,dark}.svg
+;;; from bench/ml/results_a100_recsys_cross.json (when each JSON is present).
 ;;; All badge ratios, win/tie/loss counts, and parity labels are derived dynamically from the JSONs.
 
 (import str :as s)
@@ -145,34 +147,39 @@
           (error (cat "non-positive field '" key "' in cell '" cell "'"))
           x)))))
 
-;; Extracts #(label alien_us pytorch_us) from a tabular cell map with explicit keys.
-(def- pick-tab ((m (map str any)) (cell str) (label str) (ak str) (pk str)) -> any
+;; Extracts #(label alien_us pytorch_us) from a cell-indexed map with explicit keys and JSON file name.
+(def- pick-cell ((m (map str any)) (src str) (cell str) (label str) (ak str) (pk str)) -> any
   (let ((o (get m cell)))
     (if (not (mapp o))
-      (error (cat "missing cell in results_a100_tabular.json: " cell))
+      (error (cat "missing cell in " src ": " cell))
       (vec label (pos-num o cell ak) (pos-num o cell pk)))))
+
+;; Reads and indexes the 'rows' array of a cell-keyed JSON file, failing closed on bad schema.
+(def- load-cell-map ((path str) (src str)) -> (map str any) (!fs-ro)
+  (let* ((dec (j/decode (read-file path)))
+         (doc (if (and (pairp dec) (eq (car dec) 'ok) (mapp (cdr dec)))
+                (cdr dec)
+                (error (cat "bad JSON object in " src))))
+         (rarr (get doc "rows"))
+         (_ (if (not (vecp rarr))
+              (error (cat "missing or non-array 'rows' in " src))
+              nil)))
+    (index-by rarr "cell" 0 (len rarr) (map))))
 
 ;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_tabular.json when present.
 (def- build-tabular-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
   (let ((tpath (sh/path-join root "bench/ml/results_a100_tabular.json")))
     (if (not (sh/file-p tpath))
       nil
-      (let* ((dec (j/decode (read-file tpath)))
-             (doc (if (and (pairp dec) (eq (car dec) 'ok) (mapp (cdr dec)))
-                    (cdr dec)
-                    (error "bad JSON object in results_a100_tabular.json")))
-             (rarr (get doc "rows"))
-             (_ (if (not (vecp rarr))
-                  (error "missing or non-array 'rows' in results_a100_tabular.json")
-                  nil))
-             (tm (index-by rarr "cell" 0 (len rarr) (map)))
-             (rows-ple (list (pick-tab tm "ple_f32_b4096_d128_k8" "PLE FP32 (K=8)" "total_us" "pt_eager_total_us")
-                             (pick-tab tm "ple_bf16_b4096_d128_k8" "PLE BF16 (K=8)" "total_us" "pt_eager_total_us")
-                             (pick-tab tm "ple_atoms_bf16_b4096_d128_k8" "PLE+Atoms BF16" "total_us" "pt_eager_total_us")))
-             (rows-node (list (pick-tab tm "flash_node_f32_m160_d6_adamw" "Flash-NODE F32" "step_us" "pt_eager_step_us")
-                              (pick-tab tm "flash_node_tf32_m160_d6_adamw" "Flash-NODE TF32" "step_us" "pt_eager_step_us")
-                              (pick-tab tm "flash_node_bf16_m160_d6" "Flash-NODE BF16" "step_us" "pt_eager_step_us")
-                              (pick-tab tm "node_bf16_b4096_m128_d6_c8" "NODE BF16 B=4096" "step_us" "pt_eager_step_us")))
+      (let* ((src "results_a100_tabular.json")
+             (tm (load-cell-map tpath src))
+             (rows-ple (list (pick-cell tm src "ple_f32_b4096_d128_k8" "PLE FP32 (K=8)" "total_us" "pt_eager_total_us")
+                             (pick-cell tm src "ple_bf16_b4096_d128_k8" "PLE BF16 (K=8)" "total_us" "pt_eager_total_us")
+                             (pick-cell tm src "ple_atoms_bf16_b4096_d128_k8" "PLE+Atoms BF16" "total_us" "pt_eager_total_us")))
+             (rows-node (list (pick-cell tm src "flash_node_f32_m160_d6_adamw" "Flash-NODE F32" "step_us" "pt_eager_step_us")
+                              (pick-cell tm src "flash_node_tf32_m160_d6_adamw" "Flash-NODE TF32" "step_us" "pt_eager_step_us")
+                              (pick-cell tm src "flash_node_bf16_m160_d6" "Flash-NODE BF16" "step_us" "pt_eager_step_us")
+                              (pick-cell tm src "node_bf16_b4096_m128_d6_c8" "NODE BF16 B=4096" "step_us" "pt_eager_step_us")))
              (sp (rows-stats rows-ple 0.0 0.0 0 0 0))
              (sn (rows-stats rows-node 0.0 0.0 0 0 0))
              (leg "Teal: Alien-ML · Amber: PyTorch 2.8 Eager")
@@ -192,6 +199,49 @@
                     330 44.5)))
         (append (bresp/emit-pair bdir "ml-tabular-1" tp1)
                 (bresp/emit-pair bdir "ml-tabular-2" tp2))))))
+
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_recsys_cross.json when present.
+(def- build-cross-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
+  (let ((cpath (sh/path-join root "bench/ml/results_a100_recsys_cross.json")))
+    (if (not (sh/file-p cpath))
+      nil
+      (let* ((src "results_a100_recsys_cross.json")
+             (cm (load-cell-map cpath src))
+             (dcn-cg (list (pick-cell cm src "dcn_lr2_bf16_b4096_d1024_r128_fwd" "DCN2 D1024 Fwd" "alien_us" "pt_cudagraph_us")
+                           (pick-cell cm src "dcn_lr2_bf16_b4096_d1024_r128_train" "DCN2 D1024 Train" "alien_us" "pt_cudagraph_us")
+                           (pick-cell cm src "dcn_lr2_silu_bf16_b4096_d1024_r128_train" "DCN2 SiLU Train" "alien_us" "pt_cudagraph_us")
+                           (pick-cell cm src "dcn_lr2_bf16_b4096_d2048_r256_train" "DCN2 D2048 Train" "alien_us" "pt_cudagraph_us")))
+             (dcn-eg (list (pick-cell cm src "dcn_lr2_bf16_b4096_d1024_r128_fwd" "f" "alien_us" "pt_eager_us")
+                           (pick-cell cm src "dcn_lr2_bf16_b4096_d1024_r128_train" "t" "alien_us" "pt_eager_us")
+                           (pick-cell cm src "dcn_lr2_silu_bf16_b4096_d1024_r128_train" "s" "alien_us" "pt_eager_us")
+                           (pick-cell cm src "dcn_lr2_bf16_b4096_d2048_r256_train" "d" "alien_us" "pt_eager_us")))
+             (bfm-cg (list (pick-cell cm src "bfm_bf16_b4096_d1024_r128_fwd" "BFM BF16 Fwd" "alien_us" "pt_cudagraph_us")
+                           (pick-cell cm src "bfm_bf16_b4096_d1024_r128_train" "BFM BF16 Train" "alien_us" "pt_cudagraph_us")
+                           (pick-cell cm src "bfm_f32_b4096_d1024_r128_train" "BFM FP32 Train" "alien_us" "pt_cudagraph_us")))
+             (bfm-eg (list (pick-cell cm src "bfm_bf16_b4096_d1024_r128_fwd" "f" "alien_us" "pt_eager_us")
+                           (pick-cell cm src "bfm_bf16_b4096_d1024_r128_train" "t" "alien_us" "pt_eager_us")
+                           (pick-cell cm src "bfm_f32_b4096_d1024_r128_train" "p" "alien_us" "pt_eager_us")))
+             (sd-cg (rows-stats dcn-cg 0.0 0.0 0 0 0))
+             (sd-eg (rows-stats dcn-eg 0.0 0.0 0 0 0))
+             (sb-cg (rows-stats bfm-cg 0.0 0.0 0 0 0))
+             (sb-eg (rows-stats bfm-eg 0.0 0.0 0 0 0))
+             (leg "Teal: Alien-ML · Amber: PyTorch 2.8 CG")
+             (cp1 (render-panel-h
+                    "A100-40GB: Low-Rank DCN-V2 (us)"
+                    "Alien-ML CUDA Graph vs PyTorch 2.8 Manual CUDAGraph multi-layer low-rank DCN-V2 cross latency."
+                    leg dcn-cg
+                    (cat (fmt-x (at sd-cg 0)) "-" (fmt-x (at sd-cg 1)) " vs PT CG (" (fmt-wtl sd-cg) ")")
+                    (cat (fmt-x (at sd-eg 0)) "-" (fmt-x (at sd-eg 1)) " vs PT Eager (" (fmt-wtl sd-eg) ")")
+                    330 44.5))
+             (cp2 (render-panel-h
+                    "A100-40GB: Bilinear-FM Cross (us)"
+                    "Alien-ML CUDA Graph vs PyTorch 2.8 Manual CUDAGraph dense Bilinear-FM interaction latency."
+                    leg bfm-cg
+                    (cat (fmt-x (at sb-cg 0)) "-" (fmt-x (at sb-cg 1)) " vs PT CG (" (fmt-wtl sb-cg) ")")
+                    (cat (fmt-x (at sb-eg 0)) "-" (fmt-x (at sb-eg 1)) " vs PT Eager (" (fmt-wtl sb-eg) ")")
+                    330 44.5)))
+        (append (bresp/emit-pair bdir "ml-tabular-3" cp1)
+                (bresp/emit-pair bdir "ml-tabular-4" cp2))))))
 
 ;; Converts a JSON array of result objects into a name -> object map.
 (def- index-rows ((arr any) (i i64) (n i64) (acc (map str any))) -> (map str any)
@@ -347,17 +397,18 @@
                         (append (bresp/emit-pair bdir "ml-recsys-3" p3)
                                 (bresp/emit-pair bdir "ml-recsys-4" p4))))))))
 
-;; Reads A100 RecSys/Tabular JSONs and writes (or --check verifies) the 8 RecSys + 4 Tabular SVGs.
+;; Reads A100 RecSys/Tabular/Cross JSONs and writes (or --check verifies) up to 16 Light/Dark SVGs.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro)
   (let* ((argv (sys-argv))
          (check-p (has-flag-p "--check" argv))
          (root (flag-or argv "--root" "."))
          (bdir (sh/path-join root "docs/assets/bench"))
          (pairs (append (build-recsys-pairs root bdir)
-                        (build-tabular-pairs root bdir)))
+                        (append (build-tabular-pairs root bdir)
+                                (build-cross-pairs root bdir))))
          (ntot (len pairs)))
     (sync-all! pairs check-p)
     (print (if check-p
-             (cat "[OK] All " (str ntot) " A100 RecSys/Tabular SVG charts are up to date.")
-             (cat "[OK] Generated " (str ntot) " A100 RecSys/Tabular Light/Dark SVG charts under docs/assets/bench/.")))
+             (cat "[OK] All " (str ntot) " A100 RecSys/Tabular/Cross SVG charts are up to date.")
+             (cat "[OK] Generated " (str ntot) " A100 RecSys/Tabular/Cross Light/Dark SVG charts under docs/assets/bench/.")))
     0))
