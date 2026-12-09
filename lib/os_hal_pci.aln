@@ -44,7 +44,7 @@
     pcifunc-vendor pcifunc-device pcifunc-class-code pcifunc-hdr-type pcifunc-multi-fn
     pcifunc-cmd pcifunc-sec-bus pcifunc-sub-bus pcifunc-parent-bdf pcifunc-is-pcie-to-pci
     pcifunc-phantom-bits pcifunc-spi-id pcifunc-iommu-unit pcifunc-rmrr-usb pcifunc-bars pcifunc-caps
-    pci-bar-size-ops pci-verify-bar-size-readbacks pci-bar-size-begin pci-bar-size-step
+    pci-verify-bar-size-readbacks pci-bar-size-begin pci-bar-size-step
     pci-decode-bar pci-validate-bars pci-validate-all-bars
     pci-walk-caps pci-msix-validate-and-hull
     ;; Lockdown & Isolation Groups
@@ -55,6 +55,8 @@
     pci-bridge-acs-isolated-p pci-build-isolation-groups pci-build-isolation-groups-with-roots
     pci-check-grants-no-split
     ;; Resets & Root 3/4 checks
+    PciRevalReceipt make-pcirevalreceipt pcirevalreceipt-p pcirevalreceipt-hal
+    pcirevalreceipt-group-id pcirevalreceipt-target-bdf pcirevalreceipt-saved-cmd pcirevalreceipt-ok
     pci-reset-domain pci-reset-allowed-p pci-flr-begin pci-flr-step pci-sbr-begin pci-sbr-step
     pci-post-reset-revalidate-bars pci-post-reset-enable-decode-ops
     pci-mmio-map-check pci-irq-check)
@@ -225,21 +227,15 @@
   ;; Pack (seg, bus, dev, fn) into Appendix A match_b form: 2^32 | seg<<16 | bus<<8 | dev<<3 | fn.
   (def pci-bdf-pack ((seg i64) (bus i64) (dev i64) (fn i64)) -> i64
     (fxor (fxshl 1 32) (fxor (fxshl (fxand seg 65535) 16)
-                             (fxor (fxshl (fxand bus 255) 8)
-                                   (fxor (fxshl (fxand dev 31) 3) (fxand fn 7))))))
-
+                             (fxor (fxshl (fxand bus 255) 8) (fxor (fxshl (fxand dev 31) 3) (fxand fn 7))))))
   ;; Extract segment from a packed BDF.
   (def pci-bdf-seg ((bdf i64)) -> i64 (fxand (fxshr bdf 16) 65535))
-
   ;; Extract bus from a packed BDF.
   (def pci-bdf-bus ((bdf i64)) -> i64 (fxand (fxshr bdf 8) 255))
-
   ;; Extract device from a packed BDF.
   (def pci-bdf-dev ((bdf i64)) -> i64 (fxand (fxshr bdf 3) 31))
-
   ;; Extract function from a packed BDF.
   (def pci-bdf-fn ((bdf i64)) -> i64 (fxand bdf 7))
-
   ;; 16-bit PCI requester ID: bus<<8 | dev<<3 | fn.
   (def pci-rid ((bus i64) (dev i64) (fn i64)) -> i64
     (fxor (fxshl (fxand bus 255) 8) (fxor (fxshl (fxand dev 31) 3) (fxand fn 7))))
@@ -302,43 +298,6 @@
   ;; Empty capabilities descriptor.
   (def- empty-caps () -> PciCaps
     (make-pcicaps 0 nil 0 0 0 0 nil 0 (empty-msix) 0 0 0))
-
-  ;; Emit BusOps to size a BAR with IO/MEM/BME decode disabled; header-type aware (Type-1 bridges have only
-  ;; BAR0..BAR1); for 64-bit BARs, probes BOTH low and high DWORDs before restoring and reading back both.
-  (def pci-bar-size-ops ((ecam-win i64) (fn-off i64) (hdr-type i64) (bar-idx i64) (orig-cmd i64)
-                         (orig-lo i64) (orig-hi i64) (is-64 bool)) -> (res/Result (list ht/BusOp) str)
-    (let ((max-idx (if (fx= hdr-type (PCI-HDR-TYPE-1)) 1 5)))
-      (cond
-        ((not (or (fx= hdr-type (PCI-HDR-TYPE-0)) (fx= hdr-type (PCI-HDR-TYPE-1)))) (res/Err "ERR_ARG"))
-        ((not (and (inr ecam-win 0 5) (inr bar-idx 0 max-idx) (or (not is-64) (fx< bar-idx max-idx))))
-         (res/Err "ERR_ARG"))
-        ((or (fx< fn-off 0) (fx> fn-off (fx- (PCI-MAX-ADDR) 4096)) (not (fx= (fxand fn-off 4095) 0)))
-         (res/Err "ERR_ARG"))
-        (t
-         (let* ((bar-off (fx+ fn-off (fx+ (PCI-REG-BAR0) (fx* bar-idx 4))))
-                (cmd-off (fx+ fn-off (PCI-REG-CMD)))
-                (dis-cmd (fxand orig-cmd 65528))
-                (probe-ops (if is-64
-                             (list (ht/MmioWr ecam-win bar-off 4 4294967295 0)
-                                   (ht/MmioWr ecam-win (fx+ bar-off 4) 4 4294967295 0)
-                                   (ht/MmioRd ecam-win bar-off 4 1)
-                                   (ht/MmioRd ecam-win (fx+ bar-off 4) 4 2)
-                                   (ht/MmioWr ecam-win bar-off 4 (fxand orig-lo 4294967295) 0)
-                                   (ht/MmioWr ecam-win (fx+ bar-off 4) 4 (fxand orig-hi 4294967295) 0)
-                                   (ht/MmioRd ecam-win bar-off 4 4)
-                                   (ht/MmioRd ecam-win (fx+ bar-off 4) 4 5))
-                             (list (ht/MmioWr ecam-win bar-off 4 4294967295 0)
-                                   (ht/MmioRd ecam-win bar-off 4 1)
-                                   (ht/MmioWr ecam-win bar-off 4 (fxand orig-lo 4294967295) 0)
-                                   (ht/MmioRd ecam-win bar-off 4 4)))))
-           (res/Ok
-             (append
-               (list (ht/MmioWr ecam-win cmd-off 2 dis-cmd 0)
-                     (ht/MmioRd ecam-win cmd-off 2 0))
-               probe-ops
-               (list (ht/Fence (ht/FENCE-FULL))
-                     (ht/MmioWr ecam-win cmd-off 2 (fxand orig-cmd 65535) 0)
-                     (ht/MmioRd ecam-win cmd-off 2 3)))))))))
 
   ;; Find EvRead lo value for tag tg in events, or -1 if absent.
   (def- find-read-ev ((evs (list ht/DevEvent)) (tg i64)) -> i64
@@ -455,15 +414,11 @@
         (t (ht/drv-finish st (hc/hal-err 3 "ERR_STATE" 0))))))
 
   ;; Positive power of two predicate.
-  (def- pow2-p ((x i64)) -> bool
-    (and (fx>= x 1) (fx= (fxand x (fx- x 1)) 0)))
-
+  (def- pow2-p ((x i64)) -> bool (and (fx>= x 1) (fx= (fxand x (fx- x 1)) 0)))
   ;; Round x down to a 4 KiB page boundary.
   (def- page-down ((x i64)) -> i64 (fx- x (fxand x 4095)))
-
   ;; Round x up to a 4 KiB page boundary.
-  (def- page-up ((x i64)) -> i64
-    (let ((y (fx+ x 4095))) (fx- y (fxand y 4095))))
+  (def- page-up ((x i64)) -> i64 (let ((y (fx+ x 4095))) (fx- y (fxand y 4095))))
 
   ;; Decode a 32-bit, 64-bit, or 16/32-bit I/O BAR from its firmware values and sizing probe masks;
   ;; rejects >= 2^52, non-power-of-two sizes, or misaligned bases.
@@ -564,12 +519,9 @@
                (t (collect-and-check-bars bars (fx+ i 1) (cons (make-pcirange eb es) seen) seen-io hw ram kern)))))))))
 
   ;; Read unsigned 16-bit little-endian integer from cfg at off.
-  (def- cfg-u16 ((cfg str) (off i64)) -> i64
-    (fxor (byte cfg off) (fxshl (byte cfg (fx+ off 1)) 8)))
-
+  (def- cfg-u16 ((cfg str) (off i64)) -> i64 (fxor (byte cfg off) (fxshl (byte cfg (fx+ off 1)) 8)))
   ;; Read unsigned 32-bit little-endian integer from cfg at off.
-  (def- cfg-u32 ((cfg str) (off i64)) -> i64
-    (fxor (cfg-u16 cfg off) (fxshl (cfg-u16 cfg (fx+ off 2)) 16)))
+  (def- cfg-u32 ((cfg str) (off i64)) -> i64 (fxor (cfg-u16 cfg off) (fxshl (cfg-u16 cfg (fx+ off 2)) 16)))
 
   ;; Walk standard (<= 48 steps) and extended (<= 1,024 steps) capabilities with cycle, OOB and duplicate detection.
   (def pci-walk-caps ((cfg str)) -> (res/Result PciCaps str)
@@ -783,35 +735,21 @@
   ;; Packed BDF of PciFunc f.
   (def- func-bdf ((f PciFunc)) -> i64
     (pci-bdf-pack (pcifunc-seg f) (pcifunc-bus f) (pcifunc-dev f) (pcifunc-fn f)))
-
   ;; Find root of index x in union-find parent map p.
   (def- uf-find ((p (map i64 i64)) (x i64) (fuel i64)) -> i64
-    (let ((px (get-or p x x)))
-      (if (or (fx= px x) (fx<= fuel 0)) x (uf-find p px (fx- fuel 1)))))
-
+    (let ((px (get-or p x x))) (if (or (fx= px x) (fx<= fuel 0)) x (uf-find p px (fx- fuel 1)))))
   ;; Union indices a and b in union-find parent map p (smaller root wins for determinism).
   (def- uf-union ((p (map i64 i64)) (a i64) (b i64) (n i64)) -> (map i64 i64)
     (let ((ra (uf-find p a n)) (rb (uf-find p b n)))
-      (cond
-        ((fx= ra rb) p)
-        ((fx< ra rb) (put p rb ra))
-        (t (put p ra rb)))))
-
+      (cond ((fx= ra rb) p) ((fx< ra rb) (put p rb ra)) (t (put p ra rb)))))
   ;; Build map packed-bdf -> index in funcs, refusing duplicate BDFs with ERR_CORRUPT.
   (def- index-funcs-checked ((funcs (vec PciFunc)) (i i64) (m (map i64 i64))) -> (res/Result (map i64 i64) str)
-    (if (fx>= i (len funcs))
-      (res/Ok m)
+    (if (fx>= i (len funcs)) (res/Ok m)
       (let ((bdf (func-bdf (at funcs i))))
-        (if (has m bdf)
-          (res/Err "ERR_CORRUPT")
-          (index-funcs-checked funcs (fx+ i 1) (put m bdf i))))))
-
+        (if (has m bdf) (res/Err "ERR_CORRUPT") (index-funcs-checked funcs (fx+ i 1) (put m bdf i))))))
   ;; Check every function is covered by an IOMMU unit (> 0).
   (def- all-covered-p ((funcs (vec PciFunc)) (i i64)) -> bool
-    (cond
-      ((fx>= i (len funcs)) t)
-      ((fx<= (pcifunc-iommu-unit (at funcs i)) 0) nil)
-      (t (all-covered-p funcs (fx+ i 1)))))
+    (cond ((fx>= i (len funcs)) t) ((fx<= (pcifunc-iommu-unit (at funcs i)) 0) nil) (t (all-covered-p funcs (fx+ i 1)))))
 
   ;; Merge all functions sharing (seg, bus, dev) (multi-function), shared SPI (> 0), or phantom-function alias.
   (def- merge-pairs ((funcs (vec PciFunc)) (i i64) (j i64) (uf (map i64 i64))) -> (map i64 i64)
@@ -875,30 +813,21 @@
 
   ;; Append unique RIDs from src onto dst.
   (def- append-uniq-rids ((dst (list i64)) (src (list i64))) -> (list i64)
-    (cond
-      ((null src) dst)
-      ((member (car src) dst) (append-uniq-rids dst (cdr src)))
-      (t (append-uniq-rids (append dst (list (car src))) (cdr src)))))
-
+    (cond ((null src) dst) ((member (car src) dst) (append-uniq-rids dst (cdr src)))
+          (t (append-uniq-rids (append dst (list (car src))) (cdr src)))))
   ;; Compute all requester IDs (own RID + phantom aliases + PCIe-to-PCI secondary bus alias) for function f.
   (def- func-alias-rids ((f PciFunc)) -> (list i64)
-    (let* ((bus (pcifunc-bus f))
-           (dev (pcifunc-dev f))
-           (fn (pcifunc-fn f))
+    (let* ((bus (pcifunc-bus f)) (dev (pcifunc-dev f)) (fn (pcifunc-fn f))
            (base-rid (pci-rid bus dev fn))
            (p2p-rids (if (and (pcifunc-is-pcie-to-pci f) (fx> (pcifunc-sec-bus f) 0))
-                       (list (pci-rid (pcifunc-sec-bus f) 0 0))
-                       nil))
+                       (list (pci-rid (pcifunc-sec-bus f) 0 0)) nil))
            (pb (pcifunc-phantom-bits f))
            (step (cond ((fx= pb 1) 4) ((fx= pb 2) 2) ((fx>= pb 3) 1) (t 8)))
            (ph-rids (phantom-rids-loop bus dev (fx+ fn step) step nil)))
       (append-uniq-rids (list base-rid) (append p2p-rids ph-rids))))
-
   ;; Collect phantom function alias RIDs for (bus, dev) stepping by stride while fn < 8.
   (def- phantom-rids-loop ((bus i64) (dev i64) (fn i64) (step i64) (acc (list i64))) -> (list i64)
-    (if (fx>= fn 8)
-      (reverse acc)
-      (phantom-rids-loop bus dev (fx+ fn step) step (cons (pci-rid bus dev fn) acc))))
+    (if (fx>= fn 8) (reverse acc) (phantom-rids-loop bus dev (fx+ fn step) step (cons (pci-rid bus dev fn) acc))))
 
   ;; Assign deterministic 1-based group IDs, verify uniform IOMMU unit & segment, and collect full alias RIDs.
   (def- finalize-groups ((funcs (vec PciFunc)) (uf (map i64 i64)) (i i64) (next-gid i64)
@@ -927,6 +856,37 @@
                              (put grids gid (append-uniq-rids (get-or grids gid nil) (func-alias-rids f)))
                              (put gseg gid sg)))))))
 
+  ;; True iff any value in xs lies in [lo, hi].
+  (def- any-in-range-p ((xs (list i64)) (lo i64) (hi i64)) -> bool
+    (cond ((null xs) nil) ((inr (car xs) lo hi) t) (t (any-in-range-p (cdr xs) lo hi))))
+
+  ;; Reject ambiguous bridge routing: invalid [sec, sub], root bus inside any bridge [sec, sub],
+  ;; duplicate secondary buses, or overlapping non-nested sibling bridges on the same segment.
+  (def- check-bridges-disjoint ((funcs (vec PciFunc)) (rbs (list i64)) (i i64) (j i64)) -> (res/Result bool str)
+    (let ((n (len funcs)))
+      (cond
+        ((fx>= i n) (res/Ok t))
+        ((not (fx= (pcifunc-hdr-type (at funcs i)) (PCI-HDR-TYPE-1)))
+         (check-bridges-disjoint funcs rbs (fx+ i 1) (fx+ i 2)))
+        (t
+         (let* ((fi (at funcs i)) (si (pcifunc-sec-bus fi)) (bi (pcifunc-sub-bus fi)))
+           (cond
+             ((and (fx= j (fx+ i 1))
+                   (or (fx<= si 0) (fx< bi si) (fx> bi 255) (fx<= si (pcifunc-bus fi)) (any-in-range-p rbs si bi)))
+              (res/Err "ERR_CORRUPT"))
+             ((fx>= j n) (check-bridges-disjoint funcs rbs (fx+ i 1) (fx+ i 2)))
+             (t
+              (let ((fj (at funcs j)))
+                (if (and (fx= (pcifunc-hdr-type fj) (PCI-HDR-TYPE-1))
+                         (fx= (pcifunc-seg fi) (pcifunc-seg fj)))
+                  (let ((sj (pcifunc-sec-bus fj)) (bj (pcifunc-sub-bus fj)))
+                    (if (and (fx<= si bj) (fx<= sj bi)
+                             (not (or (and (inr (pcifunc-bus fj) si bi) (fx> sj si) (fx<= bj bi))
+                                      (and (inr (pcifunc-bus fi) sj bj) (fx> si sj) (fx<= bi bj)))))
+                      (res/Err "ERR_CORRUPT")
+                      (check-bridges-disjoint funcs rbs i (fx+ j 1))))
+                  (check-bridges-disjoint funcs rbs i (fx+ j 1)))))))))))
+
   ;; Build PCIe isolation groups with explicit root-bus list (supporting multi-root / non-zero ECAM start-bus).
   (def pci-build-isolation-groups-with-roots ((funcs (vec PciFunc)) (root-buses (list i64)))
       -> (res/Result PciIsoGroups str)
@@ -935,10 +895,13 @@
       (match (index-funcs-checked funcs 0 (map))
         ((res/Err e) (res/Err e))
         ((res/Ok bmap)
-         (let ((uf1 (merge-pairs funcs 0 1 (map))))
-           (match (merge-ancestors funcs bmap root-buses 0 uf1)
-             ((res/Err e) (res/Err e))
-             ((res/Ok uf2) (finalize-groups funcs uf2 0 1 (map) (map) (map) (map) (map) (map)))))))))
+         (match (check-bridges-disjoint funcs root-buses 0 1)
+           ((res/Err e) (res/Err e))
+           ((res/Ok _)
+            (let ((uf1 (merge-pairs funcs 0 1 (map))))
+              (match (merge-ancestors funcs bmap root-buses 0 uf1)
+                ((res/Err e) (res/Err e))
+                ((res/Ok uf2) (finalize-groups funcs uf2 0 1 (map) (map) (map) (map) (map) (map)))))))))))
 
   ;; Build PCIe isolation groups for standard bus-0 root topologies (delegates to pci-build-isolation-groups-with-roots).
   (def pci-build-isolation-groups ((funcs (vec PciFunc))) -> (res/Result PciIsoGroups str)
@@ -1014,10 +977,38 @@
               (pci-reset-allowed-p reg groups (cdr domain-bdfs))
               nil))))))
 
-  ;; True iff every non-empty PciBar in bars matches the low/high base DWORDs in saved-bars.
+  ;; Derive exact ECAM window offset for PciFunc f, verifying segment match and bus bounds.
+  (def- derive-fn-off ((win PciEcamWindow) (f PciFunc)) -> (res/Result i64 str)
+    (if (not (fx= (pciecamwindow-seg win) (pcifunc-seg f)))
+      (res/Err "ERR_RIGHTS")
+      (match (pci-ecam-addr win (pcifunc-bus f) (pcifunc-dev f) (pcifunc-fn f) 0)
+        ((res/Err e) (res/Err e))
+        ((res/Ok addr)
+         (let ((off (fx- addr (pciecamwindow-base win))))
+           (if (and (fx>= off 0) (fx<= off (fx- (PCI-MAX-ADDR) 4096)) (fx= (fxand off 4095) 0))
+             (res/Ok off) (res/Err "ERR_ARG")))))))
+
+  ;; True iff BAR slot idx is occupied by any implemented BAR (or upper DWORD of a 64-bit BAR) in bars.
+  (def- bar-slot-used-p ((bars (vec PciBar)) (idx i64) (i i64)) -> bool
+    (if (fx>= i (len bars))
+      nil
+      (let ((b (at bars i)))
+        (if (and (fx> (pcibar-size b) 0)
+                 (or (fx= (pcibar-idx b) idx) (and (pcibar-is-64 b) (fx= (fx+ (pcibar-idx b) 1) idx))))
+          t (bar-slot-used-p bars idx (fx+ i 1))))))
+
+  ;; True iff every unimplemented BAR slot [idx .. bcnt-1] in saved is strictly 0.
+  (def- unused-bars-zero-p ((bars (vec PciBar)) (saved (vec i64)) (idx i64) (bcnt i64)) -> bool
+    (cond
+      ((fx>= idx bcnt) t)
+      ((and (not (bar-slot-used-p bars idx 0)) (not (fx= (at saved idx) 0))) nil)
+      (t (unused-bars-zero-p bars saved (fx+ idx 1) bcnt))))
+
+  ;; True iff every implemented PciBar matches saved-bars (full 32-bit upper DWORD for 64-bit BARs)
+  ;; and every unimplemented slot is 0.
   (def- saved-bars-match-func-p ((bars (vec PciBar)) (saved (vec i64)) (i i64)) -> bool
     (if (fx>= i (len bars))
-      t
+      (unused-bars-zero-p bars saved 0 (len saved))
       (let* ((b (at bars i)) (idx (pcibar-idx b)) (sz (pcibar-size b)))
         (if (fx= sz 0)
           (saved-bars-match-func-p bars saved (fx+ i 1))
@@ -1028,7 +1019,8 @@
                           (fx= (fxand slo 4294967280) (fxand base 4294967280))))
                  (hi-ok (if (pcibar-is-64 b)
                           (and (fx< (fx+ idx 1) (len saved))
-                               (fx= (fxand (at saved (fx+ idx 1)) 1048575) (fxand (fxshr base 32) 1048575)))
+                               (fx= (fxand (at saved (fx+ idx 1)) 4294967295)
+                                    (fxand (fxshr base 32) 4294967295)))
                           t)))
             (if (and (fx>= slo 0) lo-ok hi-ok)
               (saved-bars-match-func-p bars saved (fx+ i 1))
@@ -1047,39 +1039,37 @@
           nil))))
 
   ;; Begin state for a pure FLR transducer: enforces pci-reset-domain + pci-reset-allowed-p + HalReg device
-  ;; binding (target-bdf registered in HalReg under its GS-FENCED group), validates exact saved-bars count
-  ;; and match against pcifunc-bars, and captures header-aware BAR count (2 for Type-1, 6 for Type-0) + Command.
+  ;; binding, derives fn-off directly from PciEcamWindow + target PciFunc (preventing mismatched target
+  ;; offsets), validates all bcnt saved-bars DWORDs, and captures Command.
   ;; words = (ecam-win fn-off pcie-off saved-cmd polls max-polls b0 b1 b2 b3 b4 b5 bar-count saved-devctl).
   (def pci-flr-begin ((reg hc/HalReg) (groups PciIsoGroups) (funcs (vec PciFunc)) (target-bdf i64)
-                      (ecam-win i64) (fn-off i64) (saved-bars (vec i64)) (max-polls i64))
+                      (ecam-win i64) (win PciEcamWindow) (saved-bars (vec i64)) (max-polls i64))
       -> (res/Result ht/DrvState str)
     (match (pci-reset-domain funcs target-bdf (PCI-RESET-FLR))
       ((res/Err e) (res/Err e))
       ((res/Ok dom)
        (cond
-         ((not (and (inr ecam-win 0 5) (fx>= fn-off 0) (fx<= fn-off (fx- (PCI-MAX-ADDR) 4096))
-                    (fx= (fxand fn-off 4095) 0)))
-          (res/Err "ERR_ARG"))
+         ((not (inr ecam-win 0 5)) (res/Err "ERR_ARG"))
          ((not (pci-reset-allowed-p reg groups dom)) (res/Err "ERR_STATE"))
          ((not (domain-bdfs-in-halreg-p reg groups dom)) (res/Err "ERR_RIGHTS"))
          (t
           (match (find-func-by-bdf funcs target-bdf 0)
             ((res/None) (res/Err "ERR_ARG"))
             ((res/Some f)
-             (let* ((po (pcicaps-pcie-off (pcifunc-caps f)))
-                    (scmd (fxand (pcifunc-cmd f) 65535))
-                    (bcnt (if (fx= (pcifunc-hdr-type f) (PCI-HDR-TYPE-1)) 2 6)))
-               (if (or (not (fx= (len saved-bars) bcnt))
-                       (not (saved-bars-match-func-p (pcifunc-bars f) saved-bars 0)))
-                 (res/Err "ERR_ARG")
-                 (let ((b0 (at saved-bars 0))
-                       (b1 (at saved-bars 1))
-                       (b2 (if (fx> bcnt 2) (at saved-bars 2) 0))
-                       (b3 (if (fx> bcnt 3) (at saved-bars 3) 0))
-                       (b4 (if (fx> bcnt 4) (at saved-bars 4) 0))
-                       (b5 (if (fx> bcnt 5) (at saved-bars 5) 0)))
-                   (res/Ok (ht/make-drvstate 0
-                             (vec ecam-win fn-off po scmd 0 max-polls b0 b1 b2 b3 b4 b5 bcnt 0) ""))))))))))))
+             (match (derive-fn-off win f)
+               ((res/Err e) (res/Err e))
+               ((res/Ok fn-off)
+                (let* ((po (pcicaps-pcie-off (pcifunc-caps f)))
+                       (scmd (fxand (pcifunc-cmd f) 65535))
+                       (bcnt (if (fx= (pcifunc-hdr-type f) (PCI-HDR-TYPE-1)) 2 6)))
+                  (if (or (not (fx= (len saved-bars) bcnt))
+                          (not (saved-bars-match-func-p (pcifunc-bars f) saved-bars 0)))
+                    (res/Err "ERR_ARG")
+                    (let ((b0 (at saved-bars 0)) (b1 (at saved-bars 1))
+                          (b2 (if (fx> bcnt 2) (at saved-bars 2) 0)) (b3 (if (fx> bcnt 3) (at saved-bars 3) 0))
+                          (b4 (if (fx> bcnt 4) (at saved-bars 4) 0)) (b5 (if (fx> bcnt 5) (at saved-bars 5) 0)))
+                      (res/Ok (ht/make-drvstate 0
+                                (vec ecam-win fn-off po scmd 0 max-polls b0 b1 b2 b3 b4 b5 bcnt 0) ""))))))))))))))
 
   ;; Update polls counter (index 4) or saved-devctl (index 13) of the 14-word FLR state vector.
   (def- flr-upd-words ((w (vec i64)) (new-polls i64) (new-devctl i64)) -> (vec i64)
@@ -1140,6 +1130,18 @@
            (_ (ht/drv-finish st (hc/hal-err 3 "ERR_STATE" 0)))))
         ((fx= ph 3)
          (flr-post-ready-step st ev ew fo po scmd polls mp bcnt sdevctl w))
+        ((fx= ph 12)
+         ;; Verify Command decode (IO/MEM/BME) actually cleared BEFORE writing any BARs!
+         (match ev
+           ((ht/EvRead tg lo _)
+            (if (and (fx= tg 27) (fx= (fxand lo 7) 0))
+              (ht/drv-continue (ht/drvstate-with-phase st 4)
+                               (append (flr-bar-wr-ops ew fo w 0 bcnt)
+                                       (list (ht/MmioWr ew (fx+ fo (fx+ po 8)) 2 sdevctl 0)
+                                             (ht/Fence (ht/FENCE-FULL))
+                                             (ht/MmioRd ew (fx+ fo 16) 4 22))))
+              (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" 0))))
+           (_ (ht/drv-finish st (hc/hal-err 3 "ERR_STATE" 0)))))
         ((and (fx>= ph 4) (fx<= ph 9))
          (flr-check-bar-step st ev ph ew fo scmd bcnt w))
         ((fx= ph 10)
@@ -1152,7 +1154,7 @@
            (_ (ht/drv-finish st (hc/hal-err 3 "ERR_STATE" 0)))))
         (t (ht/drv-finish st (hc/hal-err 3 "ERR_STATE" 0))))))
 
-  ;; Handle VENDOR_ID readiness poll after FLR: restore header-valid BARs and DevCtl with decode/BME off.
+  ;; Handle VENDOR_ID readiness poll after FLR: disable Command decode and read back BEFORE writing BARs.
   (def- flr-post-ready-step ((st ht/DrvState) (ev ht/DevEvent) (ew i64) (fo i64) (po i64) (scmd i64)
                              (polls i64) (mp i64) (bcnt i64) (sdevctl i64) (w (vec i64))) -> ht/DrvStep
     (match ev
@@ -1165,12 +1167,9 @@
             (ht/drv-continue (ht/drvstate-with-words st (flr-upd-words w (fx+ polls 1) sdevctl))
                              (list (ht/DelayUs 1000) (ht/MmioRd ew fo 2 21)))))
          (t
-          (ht/drv-continue (ht/drvstate-with-phase st 4)
-                           (append (list (ht/MmioWr ew (fx+ fo (PCI-REG-CMD)) 2 (fxand scmd 65528) 0))
-                                   (flr-bar-wr-ops ew fo w 0 bcnt)
-                                   (list (ht/MmioWr ew (fx+ fo (fx+ po 8)) 2 sdevctl 0)
-                                         (ht/Fence (ht/FENCE-FULL))
-                                         (ht/MmioRd ew (fx+ fo 16) 4 22)))))))
+          (ht/drv-continue (ht/drvstate-with-phase st 12)
+                           (list (ht/MmioWr ew (fx+ fo (PCI-REG-CMD)) 2 (fxand scmd 65528) 0)
+                                 (ht/MmioRd ew (fx+ fo (PCI-REG-CMD)) 2 27))))))
       (_ (ht/drv-finish st (hc/hal-err 3 "ERR_STATE" 0)))))
 
   ;; Verify restored BAR[ph-4] readback up to bcnt-1; abort with ERR_DEV_FAULT (never restoring Command) if BAR moved.
@@ -1195,19 +1194,24 @@
         (_ (ht/drv-finish st (hc/hal-err 3 "ERR_STATE" 0))))))
 
   ;; Begin state for a pure Secondary Bus Reset transducer: enforces pci-reset-domain + pci-reset-allowed-p +
-  ;; HalReg device binding (every downstream function registered in HalReg & GS-FENCED) before starting.
+  ;; HalReg device binding and derives bridge-off directly from PciEcamWindow + bridge PciFunc.
   (def pci-sbr-begin ((reg hc/HalReg) (groups PciIsoGroups) (funcs (vec PciFunc)) (bridge-bdf i64)
-                      (ecam-win i64) (bridge-off i64) (saved-bctl i64)) -> (res/Result ht/DrvState str)
+                      (ecam-win i64) (win PciEcamWindow) (saved-bctl i64)) -> (res/Result ht/DrvState str)
     (match (pci-reset-domain funcs bridge-bdf (PCI-RESET-SBR))
       ((res/Err e) (res/Err e))
       ((res/Ok dom)
        (cond
-         ((not (and (inr ecam-win 0 5) (fx>= bridge-off 0) (fx<= bridge-off (fx- (PCI-MAX-ADDR) 4096))
-                    (fx= (fxand bridge-off 4095) 0)))
-          (res/Err "ERR_ARG"))
+         ((not (inr ecam-win 0 5)) (res/Err "ERR_ARG"))
          ((not (pci-reset-allowed-p reg groups dom)) (res/Err "ERR_STATE"))
          ((not (domain-bdfs-in-halreg-p reg groups dom)) (res/Err "ERR_RIGHTS"))
-         (t (res/Ok (ht/make-drvstate 0 (vec ecam-win bridge-off (fxand saved-bctl 65535)) "")))))))
+         (t
+          (match (find-func-by-bdf funcs bridge-bdf 0)
+            ((res/None) (res/Err "ERR_ARG"))
+            ((res/Some bf)
+             (match (derive-fn-off win bf)
+               ((res/Err e) (res/Err e))
+               ((res/Ok boff)
+                (res/Ok (ht/make-drvstate 0 (vec ecam-win boff (fxand saved-bctl 65535)) "")))))))))))
 
   ;; Pure Secondary Bus Reset transducer with typed readback & delay verification: assert SBR -> verify tag 30
   ;; has SBR=1 -> delay 10 ms -> verify EvComplete -> deassert SBR -> verify tag 31 has SBR=0 -> delay 100 ms ->
@@ -1272,59 +1276,72 @@
            (bars-unchanged-p a b (fx+ i 1))
            nil)))))
 
-  ;; Re-validate reset completion AND BAR placement against V3 effective-page rules and original BARs;
-  ;; a failed reset or moved/resized BAR quarantines the group in HalReg with CAUSE-BAR-MOVED.
-  (def pci-post-reset-revalidate-bars ((reg hc/HalReg) (group-id i64) (detector i64)
+  ;; Target-bound post-reset BAR revalidation receipt required by pci-post-reset-enable-decode-ops.
+  (struct PciRevalReceipt (hal hc/HalRes) (group-id i64) (target-bdf i64) (saved-cmd i64) (ok bool))
+
+  ;; Re-validate reset completion AND BAR placement against V3 effective-page rules and original BARs,
+  ;; binding the returned PciRevalReceipt to target-func and group-id; failure quarantines with CAUSE-BAR-MOVED.
+  (def pci-post-reset-revalidate-bars ((reg hc/HalReg) (group-id i64) (detector i64) (target-func PciFunc)
                                        (reset-step ht/DrvStep)
                                        (old-bars (vec PciBar)) (new-bars (vec PciBar))
                                        (host-windows (list PciRange)) (ram-ranges (list PciRange))
-                                       (kernel-apertures (list PciRange))) -> hc/HalRes
-    (let* ((rok (and (ht/drvstep-done reset-step)
+                                       (kernel-apertures (list PciRange))) -> PciRevalReceipt
+    (let* ((tbdf (func-bdf target-func))
+           (dev (hc/hal-dev reg tbdf))
+           (dev-ok (and (fx= (hc/haldev-dev-id dev) tbdf) (fx= (hc/haldev-group dev) group-id)))
+           (rok (and (ht/drvstep-done reset-step)
                      (fx= (ht/dev-outcome-tag (ht/drvstep-out reset-step)) 0)))
            (vok (match (pci-validate-bars new-bars host-windows ram-ranges kernel-apertures)
-                  ((res/Ok b) b)
-                  ((res/Err _) nil))))
-      (if (and rok vok (bars-unchanged-p old-bars new-bars 0))
-        (hc/make-halres reg t "" nil)
-        (hc/hal-enter-quarantine reg group-id detector (hc/CAUSE-BAR-MOVED)))))
+                  ((res/Ok b) b) ((res/Err _) nil))))
+      (if (and dev-ok rok vok (bars-unchanged-p old-bars new-bars 0))
+        (make-pcirevalreceipt (hc/make-halres reg t "" nil) group-id tbdf (fxand (pcifunc-cmd target-func) 65535) t)
+        (make-pcirevalreceipt (hc/hal-enter-quarantine reg group-id detector (hc/CAUSE-BAR-MOVED))
+                              group-id tbdf 0 nil))))
 
-  ;; Emit Command Memory/IO decode re-enable BusOps (keeping BME=0 until the normal enable path!)
-  ;; ONLY AFTER pci-post-reset-revalidate-bars succeeded without quarantining group-id!
-  (def pci-post-reset-enable-decode-ops ((ecam-win i64) (fn-off i64) (saved-cmd i64)
-                                         (group-id i64) (reval-res hc/HalRes))
-      -> (res/Result (list ht/BusOp) str)
-    (let ((gr (hc/hal-group (hc/halres-reg reval-res) group-id)))
+  ;; Emit Command Memory/IO decode re-enable BusOps (keeping BME=0) ONLY after verifying target-bound
+  ;; PciRevalReceipt and deriving fn-off directly from PciEcamWindow + target-func.
+  (def pci-post-reset-enable-decode-ops ((ecam-win i64) (win PciEcamWindow) (target-func PciFunc)
+                                         (rcpt PciRevalReceipt)) -> (res/Result (list ht/BusOp) str)
+    (let* ((hres (pcirevalreceipt-hal rcpt))
+           (gr (hc/hal-group (hc/halres-reg hres) (pcirevalreceipt-group-id rcpt))))
       (cond
-        ((not (and (inr ecam-win 0 5) (fx>= fn-off 0) (fx<= fn-off (fx- (PCI-MAX-ADDR) 4096))
-                   (fx= (fxand fn-off 4095) 0)))
-         (res/Err "ERR_ARG"))
-        ((or (not (hc/halres-ok reval-res))
+        ((not (inr ecam-win 0 5)) (res/Err "ERR_ARG"))
+        ((not (fx= (func-bdf target-func) (pcirevalreceipt-target-bdf rcpt))) (res/Err "ERR_RIGHTS"))
+        ((or (not (pcirevalreceipt-ok rcpt)) (not (hc/halres-ok hres))
              (fx= (hc/halgroup-state gr) (hc/GS-QUARANTINING))
              (fx= (hc/halgroup-cause gr) (hc/CAUSE-BAR-MOVED)))
          (res/Err "ERR_STATE"))
         (t
-         ;; Restore Memory/IO decode bits from saved-cmd, keeping BME (bit 2 = 4) strictly OFF!
-         (let ((dec-cmd (fxand saved-cmd 65531)))
-           (res/Ok (list (ht/MmioWr ecam-win (fx+ fn-off (PCI-REG-CMD)) 2 dec-cmd 0)
-                         (ht/Fence (ht/FENCE-FULL))
-                         (ht/MmioRd ecam-win (fx+ fn-off (PCI-REG-CMD)) 2 29))))))))
+         (match (derive-fn-off win target-func)
+           ((res/Err e) (res/Err e))
+           ((res/Ok fn-off)
+            (let ((dec-cmd (fxand (pcirevalreceipt-saved-cmd rcpt) 65531)))
+              (res/Ok (list (ht/MmioWr ecam-win (fx+ fn-off (PCI-REG-CMD)) 2 dec-cmd 0)
+                            (ht/Fence (ht/FENCE-FULL))
+                            (ht/MmioRd ecam-win (fx+ fn-off (PCI-REG-CMD)) 2 29))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. HalReg-Bound Root 3 (MMIO) and Root 4 (IRQ) Delegations (Section 4.5, 7.2)
   ;; ---------------------------------------------------------------------------
 
   ;; Validate and install an MMIO mapping by binding discovered PciFunc f directly to the slot's live
-  ;; HalDev identity (dev-id == packed BDF), computing the MSI-X page hull, and delegating to hc/hal-install.
+  ;; HalDev identity (dev-id == packed BDF, IOMMU-covered), computing the MSI-X page hull, and calling hal-install.
   (def pci-mmio-map-check ((reg hc/HalReg) (slot-id i64) (slot-epoch i64) (caller-dom i64) (caller-gen i64)
                            (req-perm i64) (map-off i64) (map-len i64)
                            (f PciFunc) (target-bir i64)) -> (res/Result hc/HalRes str)
     (let* ((slot (hc/hal-slot reg slot-id))
+           (bdf (func-bdf f))
+           (dev (hc/hal-dev reg bdf))
            (bars (pcifunc-bars f))
            (msix (pcicaps-msix (pcifunc-caps f)))
            (bar (find-bar bars target-bir 0)))
       (cond
         ((fx<= (hc/devcaprecord-slot-id slot) 0) (res/Err "ERR_ARG"))
-        ((not (fx= (hc/devcaprecord-dev-id slot) (func-bdf f))) (res/Err "ERR_RIGHTS"))
+        ((or (fx<= (pcifunc-iommu-unit f) 0)
+             (not (fx= (hc/devcaprecord-dev-id slot) bdf))
+             (not (fx= (hc/haldev-dev-id dev) bdf))
+             (fx<= (hc/haldev-group dev) 0))
+         (res/Err "ERR_RIGHTS"))
         ((or (not (inr target-bir 0 5)) (pcibar-is-io bar) (fx<= (pcibar-size bar) 0)) (res/Err "ERR_ARG"))
         ((not (fx= (hc/devcaprecord-win-index slot) target-bir)) (res/Err "ERR_RIGHTS"))
         ((fx> (fx+ (hc/devcaprecord-win-off slot) (hc/devcaprecord-win-len slot)) (pcibar-size bar))
@@ -1337,20 +1354,29 @@
                                          map-off map-len req-perm 0 (car hull) (cdr hull) 0 0 0 0 0 0 0)))
               (res/Ok (hc/hal-install reg q)))))))))
 
-  ;; Validate and bind a vector by binding PciFunc f to the slot's live HalDev identity, verifying MSI/MSI-X
-  ;; capability & table bounds against pcifunc-caps, and delegating directly to hc/hal-install (Root 4).
+  ;; Validate and bind a vector by binding PciFunc f to the slot's live HalDev identity, verifying IOMMU
+  ;; coverage and MSI/MSI-X capability & table bounds against pcifunc-caps, and calling hal-install (Root 4).
   (def pci-irq-check ((reg hc/HalReg) (slot-id i64) (slot-epoch i64) (caller-dom i64) (caller-gen i64)
                       (vec-idx i64) (is-msi bool) (f PciFunc)) -> hc/HalRes
     (let* ((slot (hc/hal-slot reg slot-id))
+           (bdf (func-bdf f))
+           (dev (hc/hal-dev reg bdf))
            (caps (pcifunc-caps f))
            (msix (pcicaps-msix caps))
            (has-msi (or (fx> (pcicaps-msi-off caps) 0) (pcimsixinfo-present msix)))
            (vec-ok (if is-msi
-                     (and has-msi (or (not (pcimsixinfo-present msix)) (fx< vec-idx (pcimsixinfo-table-size msix))))
+                     (and has-msi (fx>= vec-idx 0)
+                          (if (pcimsixinfo-present msix)
+                            (fx< vec-idx (pcimsixinfo-table-size msix))
+                            (fx= vec-idx 0)))
                      (fx= vec-idx 0))))
       (cond
         ((fx<= (hc/devcaprecord-slot-id slot) 0) (hc/make-halres reg nil "ERR_ARG" nil))
-        ((not (fx= (hc/devcaprecord-dev-id slot) (func-bdf f))) (hc/make-halres reg nil "ERR_RIGHTS" nil))
+        ((or (fx<= (pcifunc-iommu-unit f) 0)
+             (not (fx= (hc/devcaprecord-dev-id slot) bdf))
+             (not (fx= (hc/haldev-dev-id dev) bdf))
+             (fx<= (hc/haldev-group dev) 0))
+         (hc/make-halres reg nil "ERR_RIGHTS" nil))
         ((not vec-ok) (hc/make-halres reg nil "ERR_RIGHTS" nil))
         (t
          (let ((q (hc/make-installreq 1 slot-id slot-epoch caller-dom caller-gen caller-dom caller-gen
