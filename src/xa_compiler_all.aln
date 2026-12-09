@@ -364547,11 +364547,12 @@ TG U2 ^ !TG0 xA8w
           (store i64 ap 24 0)
           (let ((srsp i64 (call "rt_acr_init_tc" act w ns0 rb0)))
             (store i64 (i64->ptr act) 24 srsp))))
-      ;; Retain a locally spawned child in this worker's 1-slot cache (store-rel before tbl_insert: unpublished yet);
-      ;; skip remote flood spawns so bulk fanout does not bounce descriptors across cores.
+      ;; Retain a locally spawned child in this worker's 1-slot cache (atomic xadd: a lock-free tbl_lookup walking
+      ;; an older chain before unlink/recycle may hold a stray pin on this reused descriptor after desc_alloc).
+      ;; Skip remote flood spawns so bulk fanout does not bounce descriptors across cores.
       (if (and (!= cur_w 0) (== w cur_w))
         (let ((old_cached i64 (load i64 (i64->ptr cur_w) 104)))
-          (store-rel i64 (i64->ptr act) 208 2)
+          (xadd i64 (i64->ptr act) 208 1)
           (store i64 (i64->ptr cur_w) 104 act)
           (store i64 (i64->ptr cur_w) 112 lid)
           (if (!= old_cached 0) (call-void "rt_acr_desc_release" old_cached))))
@@ -364608,7 +364609,7 @@ TG U2 ^ !TG0 xA8w
 
     ;; Reserve one live-actor slot below max_l. Above 256 live actors and > 96*nw below max_l, batch 32 credits per
     ;; atomic CAS into sched TC+127592 (maintaining acr_live_actors == actual_live + sum(credits) >= actual_live); on
-    ;; cap collision, reclaim all worker credits atomically and retry so exact max_l is always reachable.
+    ;; cap collision, reclaim all worker credits atomically and retry via CAS so rt_acr_live_take never overshoots max_l.
     (routine "rt_acr_live_take" ((cur_w i64) (max_l i64)) -> (i64)
       (attrs noguard)
       (let ((lp ptr (i64->ptr (sym-addr "acr_live_actors"))))
@@ -364617,31 +364618,38 @@ TG U2 ^ !TG0 xA8w
                  (cr i64 (load-acq i64 cp 0)))
             (while (> cr 0)
               (let-mv ((seen i64) (ok b1)) (cas i64 cp 0 cr (- cr 1))
-                (if ok (ret (load i64 lp 0)) (set! cr seen))))
-            (let ((cur0 i64 (load i64 lp 0)))
+                (if ok
+                  (let ((v i64 (load i64 lp 0)))
+                    (ret (if (< v max_l) v (- max_l 1))))
+                  (set! cr seen))))
+            (let ((cur0 i64 (load-acq i64 lp 0)))
               (if (and (> cur0 256) (>= max_l 1024))
                 (let ((guard i64 (* (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0) 96)))
-                  (if (> (- max_l cur0) guard)
-                    (let ((p32 i64 (xadd i64 lp 0 32)))
-                      (if (<= (+ p32 32) max_l)
+                  (while (and (> cur0 256) (> (- max_l cur0) guard) (<= (+ cur0 32) max_l))
+                    (let-mv ((seen i64) (ok b1)) (cas i64 lp 0 cur0 (+ cur0 32))
+                      (if ok
                         (let ((tc_c i64 (load i64 (i64->ptr (sym-addr "acr_tc_cache")) 0)))
                           (xadd i64 cp 0 31)
-                          (if (and (> tc_c 64) (> (+ p32 32) (+ tc_c 128))
+                          (if (and (> tc_c 64) (> (+ cur0 32) (+ tc_c 128))
                                    (> (load i64 (i64->ptr (sym-addr "acr_tc_eff_cap")) 0) 64))
                             (store-rel i64 (i64->ptr (sym-addr "acr_tc_eff_cap")) 0 64))
-                          (ret p32))
-                        (xadd i64 lp 0 -32)))))))))
+                          (ret cur0))
+                        (set! cur0 seen)))))))))
         (let ((tc_c i64 (load i64 (i64->ptr (sym-addr "acr_tc_cache")) 0)))
           (while (== 1 1)
-            (let ((prev i64 (xadd i64 lp 0 1)))
-              (if (< prev max_l)
-                (progn
-                  (if (and (> prev (+ tc_c 128)) (> tc_c 64)
-                           (> (load i64 (i64->ptr (sym-addr "acr_tc_eff_cap")) 0) 64))
-                    (store-rel i64 (i64->ptr (sym-addr "acr_tc_eff_cap")) 0 64))
-                  (ret prev)))
-              (xadd i64 lp 0 -1)
-              (if (== (call "rt_acr_live_reclaim_all") 0) (ret -1)))))
+            (let ((cur i64 (load-acq i64 lp 0)))
+              (while (< cur max_l)
+                (let-mv ((seen i64) (ok b1)) (cas i64 lp 0 cur (+ cur 1))
+                  (if ok
+                    (progn
+                      (if (and (> cur (+ tc_c 128)) (> tc_c 64)
+                               (> (load i64 (i64->ptr (sym-addr "acr_tc_eff_cap")) 0) 64))
+                        (store-rel i64 (i64->ptr (sym-addr "acr_tc_eff_cap")) 0 64))
+                      (ret cur))
+                    (set! cur seen))))
+              (if (and (== (call "rt_acr_live_reclaim_all") 0)
+                       (>= (load-acq i64 lp 0) max_l))
+                (ret -1)))))
         (ret -1)))
 
     ;; Return an exited actor's slot to worker stc's atomic credit cache (+127592, flushing 32 at 64, or draining via
@@ -364761,14 +364769,16 @@ TG U2 ^ !TG0 xA8w
               (let* ((amsg i64 (if (>= stag 0) stag (call "rt_acr_wire_encode" args_keep 256)))
                      (cur_w i64 (load i64 (i64->ptr (+ (tc-load base) 122896)) 0))
                      (max_l i64 (load-acq i64 (i64->ptr (sym-addr "acr_max_live")) 0))
-                     (prev_l i64 (if (and (<= live0 256) (> max_l 384)
-                                          (>= (load i64 (i64->ptr (sym-addr "acr_tc_cache")) 0) 256))
-                                   (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 1)
-                                   (call "rt_acr_live_take" cur_w max_l))))
-                (if (>= prev_l max_l)
+                     (prev_l i64 0))
+                (if (and (<= live0 256) (> max_l 384)
+                         (>= (load i64 (i64->ptr (sym-addr "acr_tc_cache")) 0) 256))
                   (progn
-                    (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
-                    (set! prev_l (call "rt_acr_live_take" cur_w max_l))))
+                    (set! prev_l (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 1))
+                    (if (>= prev_l max_l)
+                      (progn
+                        (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
+                        (set! prev_l (call "rt_acr_live_take" cur_w max_l)))))
+                  (set! prev_l (call "rt_acr_live_take" cur_w max_l)))
                 (if (< prev_l 0)
                   (progn
                     (if (u> amsg 15) (call-void "rt_acr_msg_free" amsg))
@@ -386987,12 +386997,9 @@ TG U2 ^ !TG0 xA8w
       (let* ((fn_keep val fn)
              (lid i64 (call "rt_w2p_alloc_local_id")))
         (if (or (<= lid 0) (u>= lid 4294967295)) (ret 0))
-        (let* ((max_l i64 (load-acq i64 (i64->ptr (sym-addr "acr_max_live")) 0))
-               (prev_l i64 (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 1)))
-          (if (>= prev_l max_l)
-            (progn
-              (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
-              (ret 0)))
+        ;; Reserve through the CAS-only slow path (no speculative xadd, so acr_live_actors never overshoots max_l).
+        (let ((max_l i64 (load-acq i64 (i64->ptr (sym-addr "acr_max_live")) 0)))
+          (if (< (call "rt_acr_live_take" 0 max_l) 0) (ret 0))
           (let ((act i64 (call "rt_acr_desc_alloc")))
             (if (== act 0)
               (progn

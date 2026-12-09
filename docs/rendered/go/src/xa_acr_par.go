@@ -152,7 +152,7 @@ func xaAcrParSpawnRoutines() any {
 					[]any{alSym("ret"), 0},
 				},
 				[]any{
-					alSym("let*"),
+					alSym("let"),
 					[]any{
 						[]any{
 							alSym("max_l"),
@@ -164,32 +164,11 @@ func xaAcrParSpawnRoutines() any {
 								0,
 							},
 						},
-						[]any{
-							alSym("prev_l"),
-							alSym("i64"),
-							[]any{
-								alSym("xadd"),
-								alSym("i64"),
-								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_live_actors"}},
-								0,
-								1,
-							},
-						},
 					},
 					[]any{
 						alSym("if"),
-						[]any{alSym(">="), alSym("prev_l"), alSym("max_l")},
-						[]any{
-							alSym("progn"),
-							[]any{
-								alSym("xadd"),
-								alSym("i64"),
-								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_live_actors"}},
-								0,
-								-1,
-							},
-							[]any{alSym("ret"), 0},
-						},
+						[]any{alSym("<"), []any{alSym("call"), "rt_acr_live_take", 0, alSym("max_l")}, 0},
+						[]any{alSym("ret"), 0},
 					},
 					[]any{
 						alSym("let"),

@@ -111,28 +111,15 @@ def xa_acr_par_spawn_routines():
                     [sym("ret"), 0]
                 ],
                 [
-                    sym("let*"),
+                    sym("let"),
                     [
                         [
                             sym("max_l"),
                             sym("i64"),
                             [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_max_live"]], 0]
-                        ],
-                        [
-                            sym("prev_l"),
-                            sym("i64"),
-                            [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_live_actors"]], 0, 1]
                         ]
                     ],
-                    [
-                        sym("if"),
-                        [sym(">="), sym("prev_l"), sym("max_l")],
-                        [
-                            sym("progn"),
-                            [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_live_actors"]], 0, -1],
-                            [sym("ret"), 0]
-                        ]
-                    ],
+                    [sym("if"), [sym("<"), [sym("call"), "rt_acr_live_take", 0, sym("max_l")], 0], [sym("ret"), 0]],
                     [
                         sym("let"),
                         [[sym("act"), sym("i64"), [sym("call"), "rt_acr_desc_alloc"]]],

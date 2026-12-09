@@ -3028,7 +3028,7 @@ private func xaAcrRtAbiSpawnPublish() -> Any? {
                 [
                     "let",
                     [["old_cached", "i64", ["load", "i64", ["i64->ptr", "cur_w"], 104]]],
-                    ["store-rel", "i64", ["i64->ptr", "act"], 208, 2],
+                    ["xadd", "i64", ["i64->ptr", "act"], 208, 1],
                     ["store", "i64", ["i64->ptr", "cur_w"], 104, "act"],
                     ["store", "i64", ["i64->ptr", "cur_w"], 112, "lid"],
                     ["if", ["!=", "old_cached", 0], ["call-void", "rt_acr_desc_release", "old_cached"]]
@@ -3178,12 +3178,21 @@ private func xaAcrRtAbiSpawnHelpers() -> Any? {
                                 "let-mv",
                                 [["seen", "i64"], ["ok", "b1"]],
                                 ["cas", "i64", "cp", 0, "cr", ["-", "cr", 1]],
-                                ["if", "ok", ["ret", ["load", "i64", "lp", 0]], ["set!", "cr", "seen"]]
+                                [
+                                    "if",
+                                    "ok",
+                                    [
+                                        "let",
+                                        [["v", "i64", ["load", "i64", "lp", 0]]],
+                                        ["ret", ["if", ["<", "v", "max_l"], "v", ["-", "max_l", 1]]]
+                                    ],
+                                    ["set!", "cr", "seen"]
+                                ]
                             ]
                         ],
                         [
                             "let",
-                            [["cur0", "i64", ["load", "i64", "lp", 0]]],
+                            [["cur0", "i64", ["load-acq", "i64", "lp", 0]]],
                             [
                                 "if",
                                 ["and", [">", "cur0", 256], [">=", "max_l", 1024]],
@@ -3191,14 +3200,20 @@ private func xaAcrRtAbiSpawnHelpers() -> Any? {
                                     "let",
                                     [["guard", "i64", ["*", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_nworkers"]], 0], 96]]],
                                     [
-                                        "if",
-                                        [">", ["-", "max_l", "cur0"], "guard"],
+                                        "while",
                                         [
-                                            "let",
-                                            [["p32", "i64", ["xadd", "i64", "lp", 0, 32]]],
+                                            "and",
+                                            [">", "cur0", 256],
+                                            [">", ["-", "max_l", "cur0"], "guard"],
+                                            ["<=", ["+", "cur0", 32], "max_l"]
+                                        ],
+                                        [
+                                            "let-mv",
+                                            [["seen", "i64"], ["ok", "b1"]],
+                                            ["cas", "i64", "lp", 0, "cur0", ["+", "cur0", 32]],
                                             [
                                                 "if",
-                                                ["<=", ["+", "p32", 32], "max_l"],
+                                                "ok",
                                                 [
                                                     "let",
                                                     [["tc_c", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tc_cache"]], 0]]],
@@ -3208,14 +3223,14 @@ private func xaAcrRtAbiSpawnHelpers() -> Any? {
                                                         [
                                                             "and",
                                                             [">", "tc_c", 64],
-                                                            [">", ["+", "p32", 32], ["+", "tc_c", 128]],
+                                                            [">", ["+", "cur0", 32], ["+", "tc_c", 128]],
                                                             [">", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tc_eff_cap"]], 0], 64]
                                                         ],
                                                         ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tc_eff_cap"]], 0, 64]
                                                     ],
-                                                    ["ret", "p32"]
+                                                    ["ret", "cur0"]
                                                 ],
-                                                ["xadd", "i64", "lp", 0, -32]
+                                                ["set!", "cur0", "seen"]
                                             ]
                                         ]
                                     ]
@@ -3232,27 +3247,44 @@ private func xaAcrRtAbiSpawnHelpers() -> Any? {
                         ["==", 1, 1],
                         [
                             "let",
-                            [["prev", "i64", ["xadd", "i64", "lp", 0, 1]]],
+                            [["cur", "i64", ["load-acq", "i64", "lp", 0]]],
                             [
-                                "if",
-                                ["<", "prev", "max_l"],
+                                "while",
+                                ["<", "cur", "max_l"],
                                 [
-                                    "progn",
+                                    "let-mv",
+                                    [["seen", "i64"], ["ok", "b1"]],
+                                    ["cas", "i64", "lp", 0, "cur", ["+", "cur", 1]],
                                     [
                                         "if",
+                                        "ok",
                                         [
-                                            "and",
-                                            [">", "prev", ["+", "tc_c", 128]],
-                                            [">", "tc_c", 64],
-                                            [">", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tc_eff_cap"]], 0], 64]
+                                            "progn",
+                                            [
+                                                "if",
+                                                [
+                                                    "and",
+                                                    [">", "cur", ["+", "tc_c", 128]],
+                                                    [">", "tc_c", 64],
+                                                    [">", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tc_eff_cap"]], 0], 64]
+                                                ],
+                                                ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tc_eff_cap"]], 0, 64]
+                                            ],
+                                            ["ret", "cur"]
                                         ],
-                                        ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_tc_eff_cap"]], 0, 64]
-                                    ],
-                                    ["ret", "prev"]
+                                        ["set!", "cur", "seen"]
+                                    ]
                                 ]
                             ],
-                            ["xadd", "i64", "lp", 0, -1],
-                            ["if", ["==", ["call", "rt_acr_live_reclaim_all"], 0], ["ret", -1]]
+                            [
+                                "if",
+                                [
+                                    "and",
+                                    ["==", ["call", "rt_acr_live_reclaim_all"], 0],
+                                    [">=", ["load-acq", "i64", "lp", 0], "max_l"]
+                                ],
+                                ["ret", -1]
+                            ]
                         ]
                     ]
                 ],
@@ -3563,30 +3595,30 @@ private func xaAcrRtAbiSpawn() -> Any? {
                                     ],
                                     ["cur_w", "i64", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0]],
                                     ["max_l", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_max_live"]], 0]],
-                                    [
-                                        "prev_l",
-                                        "i64",
-                                        [
-                                            "if",
-                                            [
-                                                "and",
-                                                ["<=", "live0", 256],
-                                                [">", "max_l", 384],
-                                                [">=", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tc_cache"]], 0], 256]
-                                            ],
-                                            ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_live_actors"]], 0, 1],
-                                            ["call", "rt_acr_live_take", "cur_w", "max_l"]
-                                        ]
-                                    ]
+                                    ["prev_l", "i64", 0]
                                 ],
                                 [
                                     "if",
-                                    [">=", "prev_l", "max_l"],
+                                    [
+                                        "and",
+                                        ["<=", "live0", 256],
+                                        [">", "max_l", 384],
+                                        [">=", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_tc_cache"]], 0], 256]
+                                    ],
                                     [
                                         "progn",
-                                        ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_live_actors"]], 0, -1],
-                                        ["set!", "prev_l", ["call", "rt_acr_live_take", "cur_w", "max_l"]]
-                                    ]
+                                        ["set!", "prev_l", ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_live_actors"]], 0, 1]],
+                                        [
+                                            "if",
+                                            [">=", "prev_l", "max_l"],
+                                            [
+                                                "progn",
+                                                ["xadd", "i64", ["i64->ptr", ["sym-addr", "acr_live_actors"]], 0, -1],
+                                                ["set!", "prev_l", ["call", "rt_acr_live_take", "cur_w", "max_l"]]
+                                            ]
+                                        ]
+                                    ],
+                                    ["set!", "prev_l", ["call", "rt_acr_live_take", "cur_w", "max_l"]]
                                 ],
                                 [
                                     "if",

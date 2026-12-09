@@ -90,27 +90,18 @@ private fun xaAcrParSpawnRoutines(): Any? {
                     listOf("ret", 0L)
                 ),
                 listOf(
-                    "let*",
+                    "let",
                     listOf(
                         listOf(
                             "max_l",
                             "i64",
                             listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_max_live")), 0L)
-                        ),
-                        listOf(
-                            "prev_l",
-                            "i64",
-                            listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_live_actors")), 0L, 1L)
                         )
                     ),
                     listOf(
                         "if",
-                        listOf(">=", "prev_l", "max_l"),
-                        listOf(
-                            "progn",
-                            listOf("xadd", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_live_actors")), 0L, -1L),
-                            listOf("ret", 0L)
-                        )
+                        listOf("<", listOf("call", "rt_acr_live_take", 0L, "max_l"), 0L),
+                        listOf("ret", 0L)
                     ),
                     listOf(
                         "let",

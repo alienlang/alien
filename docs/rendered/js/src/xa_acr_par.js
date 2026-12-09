@@ -108,28 +108,15 @@ function xaAcrParSpawnRoutines() {
           [sym("ret"), 0n]
         ],
         [
-          sym("let*"),
+          sym("let"),
           [
             [
               sym("max_l"),
               sym("i64"),
               [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_max_live"]], 0n]
-            ],
-            [
-              sym("prev_l"),
-              sym("i64"),
-              [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_live_actors"]], 0n, 1n]
             ]
           ],
-          [
-            sym("if"),
-            [sym(">="), sym("prev_l"), sym("max_l")],
-            [
-              sym("progn"),
-              [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_live_actors"]], 0n, -1n],
-              [sym("ret"), 0n]
-            ]
-          ],
+          [sym("if"), [sym("<"), [sym("call"), "rt_acr_live_take", 0n, sym("max_l")], 0n], [sym("ret"), 0n]],
           [
             sym("let"),
             [[sym("act"), sym("i64"), [sym("call"), "rt_acr_desc_alloc"]]],
