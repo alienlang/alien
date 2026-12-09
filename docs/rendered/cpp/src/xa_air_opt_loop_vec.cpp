@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 162 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -470,6 +470,7 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_air_opt_lv_slow_guard_p(auto c, auto st, auto fx);
 [[nodiscard]] AlVal xa_air_opt_lv_probe_of_p(auto w, auto dst, auto fx);
 [[nodiscard]] AlVal xa_air_opt_lv_safe_map_insts_p(auto insts, int64_t i, int64_t n);
+[[nodiscard]] AlVal xa_air_opt_lv_expr_vecs(auto expr);
 [[nodiscard]] AlVal xa_air_opt_lv_mmt_bases(auto vs, auto acc);
 [[nodiscard]] AlVal xa_air_opt_lv_map_sc_val(auto ety, auto expr, auto lp, auto fx, auto am, auto conds, auto ms);
 [[nodiscard]] AlVal xa_air_opt_lv_emit_map_build(auto fn, auto fx, auto lp, auto iv, auto spec, auto dk, auto pr, auto mdst, auto msrcs, auto conds, auto ms);
@@ -2525,6 +2526,8 @@ inline std::string al_string_downcase(std::string s) {
     const auto bo = xa_air_opt_lv_byte_op(a, kind, int64_t{11}, lp, iv, fx);
     if ((!al_is_null(bo)) && al_equal(al_tail(bo), tag_p)) {
       return al_list(al_sym("vec"), al_head(bo));
+    } else if (al_truthy(xa_air_opt_loop_inv_i64_p(a, lp, fx))) {
+      return al_list(al_sym("sc"), a, tag_p);
     } else {
       return nullptr;
     }
@@ -2598,6 +2601,60 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
+/// Matches a masked wrapping byte add `((a + b) & 255)` (or tagged `& 2040`) for `u8-vec` maps: returns `('bin "v.add" l0 l1)` or nil.
+// local
+[[nodiscard]] AlVal xa_air_opt_lv_match_u8_add(auto op, auto args, auto tag_p, auto lp, auto iv, auto fx) {
+  const auto mask = (al_truthy(tag_p) ? int64_t{2040} : int64_t{255});
+  const auto m1 = (al_equal(op, "l.and") &&
+    (xa_list_len(args) == int64_t{2}) &&
+    al_equal(xa_air_opt_loop_imm(al_nth(int64_t{1}, args)), mask));
+  const auto m0 = ((!al_truthy(m1)) &&
+    al_equal(op, "l.and") &&
+    (xa_list_len(args) == int64_t{2}) &&
+    al_equal(xa_air_opt_loop_imm(al_nth(int64_t{0}, args)), mask));
+  const auto in = [&]() -> AlVal {
+    if (al_truthy(m1)) {
+      return al_nth(int64_t{0}, args);
+    } else if (al_truthy(m0)) {
+      return al_nth(int64_t{1}, args);
+    } else {
+      return nullptr;
+    }
+  }();
+  const auto ia = al_if(((!al_is_null(in)) && al_equal(xa_air_opt_loop_def_op(in, fx), "l.add")), [&]() { return xa_air_opt_loop_def_args(in, fx); }, [&]() { return nullptr; });
+  if (!(xa_list_len(ia) == int64_t{2})) {
+    return nullptr;
+  } else {
+    const auto l0 = xa_air_opt_lv_map_leaf(
+      al_nth(int64_t{0}, ia),
+      "i8",
+      "u8-vec",
+      int64_t{1},
+      tag_p,
+      lp,
+      iv,
+      fx
+    );
+    const auto l1 = xa_air_opt_lv_map_leaf(
+      al_nth(int64_t{1}, ia),
+      "i8",
+      "u8-vec",
+      int64_t{1},
+      tag_p,
+      lp,
+      iv,
+      fx
+    );
+    if ((!al_is_null(l0)) &&
+      (!al_is_null(l1)) &&
+      (al_eq(al_head(l0), al_sym("vec")) || al_eq(al_head(l1), al_sym("vec")))) {
+      return al_list(al_sym("bin"), "v.add", l0, l1);
+    } else {
+      return nullptr;
+    }
+  }
+}
+
 /// Matches an elementwise map expression tree: a binary op, unfused axpy, or an already fused ternary op.
 /// A fused op comes from an explicit builtin or fast H2L contraction, never from an unfused vector expression.
 [[nodiscard]] AlVal xa_air_opt_lv_map_expr(auto val, auto ety, auto kind, int64_t sc, auto lp, auto iv, auto fx) {
@@ -2633,6 +2690,11 @@ inline std::string al_string_downcase(std::string s) {
     al_truthy(xa_air_opt_licm_var_p(v0)) &&
     al_equal(xa_air_opt_licm_type_of(al_nth(int64_t{1}, v0), al_at_c<2>(fx)), ety)) {
     return xa_air_opt_lv_map_fused(op, args, ety, kind, sc, lp, iv, fx);
+  } else if (al_equal(ety, "i8") &&
+    al_truthy(tr_p) &&
+    al_equal(op, "l.and") &&
+    (!(al_is_null(xa_air_opt_lv_match_u8_add(op, args, tag_p, lp, iv, fx))))) {
+    return xa_air_opt_lv_match_u8_add(op, args, tag_p, lp, iv, fx);
   } else if (al_is_null(vop) || (!(xa_list_len(args) == int64_t{2}))) {
     return nullptr;
   } else if (al_equal(ety, "i32") && al_equal(op, "l.mul") && al_truthy(tag_p)) {
@@ -3006,7 +3068,8 @@ inline std::string al_string_downcase(std::string s) {
           return e3;
         }
       }();
-      if (al_is_null(expr)) {
+      if (al_is_null(expr) ||
+        al_truthy(xa_air_opt_list_has_eq_p(xa_air_opt_lv_expr_vecs(expr), dstop))) {
         return nullptr;
       } else {
         return std::vector<AlVal>{ety, kind, sc, lanes, dstop, didx, pwf_idx, expr};
@@ -3675,6 +3738,65 @@ inline std::string al_string_downcase(std::string s) {
       fx
     );
     return al_list(al_head(su), al_cons(al_head(cge), al_cons(al_head(cle), conds)), al_tail(cle));
+  } else if (al_equal(ety, "i8")) {
+    const auto tag_p = al_nth(int64_t{1}, sc_info);
+    const auto tl = [&]() -> AlVal {
+      if (al_truthy(tag_p)) {
+        return xa_air_opt_loop_emit(
+          al_tail(msc),
+          "lv_tl",
+          "i64",
+          "l.and",
+          al_list(al_head(msc), al_list(al_sym("imm-i"), int64_t{7})),
+          fx
+        );
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto ct = [&]() -> AlVal {
+      if (al_truthy(tag_p)) {
+        return xa_air_opt_loop_emit(
+          al_tail(tl),
+          "lv_tf",
+          "b1",
+          "l.eq",
+          al_list(al_head(tl), al_list(al_sym("imm-i"), int64_t{0})),
+          fx
+        );
+      } else {
+        return nullptr;
+      }
+    }();
+    const auto su = [&]() -> AlVal {
+      if (al_truthy(tag_p)) {
+        return xa_air_opt_loop_emit(
+          al_tail(ct),
+          "lv_su",
+          "i64",
+          "l.sar",
+          al_list(al_head(msc), al_list(al_sym("imm-i"), int64_t{3})),
+          fx
+        );
+      } else {
+        return msc;
+      }
+    }();
+    const auto cs0 = al_if(al_truthy(tag_p), [&]() { return al_cons(al_head(ct), conds); }, [&]() { return conds; });
+    const auto wrap_p = (al_eq(al_head(expr), al_sym("bin")) && al_equal(al_nth(int64_t{1}, expr), "v.add"));
+    if (al_truthy(wrap_p)) {
+      return al_list(al_head(su), cs0, al_tail(su));
+    } else {
+      const auto cu = xa_air_opt_loop_emit(
+        al_tail(su),
+        "lv_s8",
+        "b1",
+        "l.ult",
+        al_list(al_head(su), al_list(al_sym("imm-i"), int64_t{256})),
+        fx
+      );
+      return al_list(al_head(su), al_cons(al_head(cu), cs0), al_tail(cu));
+    }
   } else {
     return al_list(al_head(msc), conds, al_tail(msc));
   }

@@ -796,7 +796,7 @@
          (_adversarial-audit-regressions-bjoin-vals (xa-be-a64-selftest-adversarial-audit-regressions-bjoin cmod0 sb-tr-ir))
          (r15-ok (car _adversarial-audit-regressions-bjoin-vals))
          (adv-ok (nth 1 _adversarial-audit-regressions-bjoin-vals)))
-    (if (and (xa-be-a64-far-unconditional-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (xa-be-a64-shcmp-reuse-selftest) (xa-be-a64-r12-selftest) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
+    (if (and (xa-be-a64-far-unconditional-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-w256-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (xa-be-a64-shcmp-reuse-selftest) (xa-be-a64-r12-selftest) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
       t
       (error (cat "a64 selftest failed: "
                (format-sexp (list 'm4b m4b-ok 'lim lim-ok 'gate gate-ok 'rx rx-ok 'shift shift-ok 'r3 r3-ok 'r4 r4-ok 'r5 r5-ok 'r15 r15-ok
@@ -1927,3 +1927,83 @@
           (error (cat "w13a csp selftest (emit): " e2))
           (let ((e3 (xa-be-a64-w13a-ev-checks)))
             (if (not (null e3)) (error (cat "w13a csp selftest (evidence): " e3)) t)))))))
+
+;; Minimal dual-width `lv-avx2` AIR-L module (`f64` add map) for `xa-be-a64-w256-selftest`.
+(def- xa-be-a64-w256-selftest-src ()
+  (cat "(air-module a64_w256\n"
+       "  (func w256_add ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64)) -> (val)\n"
+       "    (attrs (effects read write div sync) loop-opt)\n"
+       "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (b val ((kind f64-vec))) (n i64))\n"
+       "      (= (l4 i64) (l.sub n (i 4)))\n      (= (l2 i64) (l.sub n (i 2)))\n      (jump sel))\n"
+       "    (block sel () (attrs lv-avx2)\n      (= (hx b1) (l.cpu.has (sym avx2-fma)))\n      (br hx (h4 (i 0)) (h2 (i 0))))\n"
+       "    (block h4 ((i4 i64)) (attrs loop-header)\n      (= (c4 b1) (l.le i4 l4))\n      (br c4 b4 vz))\n"
+       "    (block b4 ()\n      (= (s4 i64) (l.shl i4 (i 3)))\n      (= (o4 i64) (l.add s4 (i 11)))\n"
+       "      (= (va (vec f64 4)) (v.load (type (vec f64 4)) a o4))\n      (= (vb (vec f64 4)) (v.load (type (vec f64 4)) b o4))\n"
+       "      (= (vr (vec f64 4)) (v.add va vb))\n      (v.store (type (vec f64 4)) d o4 vr)\n"
+       "      (= (n4 i64) (l.add i4 (i 4)))\n      (jump h4 n4))\n"
+       "    (block vz ()\n      (v.zeroupper)\n      (jump done i4))\n"
+       "    (block h2 ((i2 i64)) (attrs loop-header)\n      (= (c2 b1) (l.le i2 l2))\n      (br c2 b2 (done i2)))\n"
+       "    (block b2 ()\n      (= (s2 i64) (l.shl i2 (i 3)))\n      (= (o2 i64) (l.add s2 (i 11)))\n"
+       "      (= (va2 (vec f64 2)) (v.load (type (vec f64 2)) a o2))\n      (= (vb2 (vec f64 2)) (v.load (type (vec f64 2)) b o2))\n"
+       "      (= (vr2 (vec f64 2)) (v.add va2 vb2))\n      (v.store (type (vec f64 2)) d o2 vr2)\n"
+       "      (= (n2 i64) (l.add i2 (i 2)))\n      (jump h2 n2))\n"
+       "    (block done ((ix i64))\n      (ret d))))\n"))
+
+;; Mismatched-exit `lv-avx2` fixture (vz exits to `done`, h2 exits to `done2`): must fail closed to 128-bit strip.
+(def- xa-be-a64-w256-bad-exit-src ()
+  (cat "(air-module a64_w256_bad\n"
+       "  (func w256_bad ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64)) -> (val)\n"
+       "    (attrs (effects read write div sync) loop-opt)\n"
+       "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (n i64))\n"
+       "      (= (l4 i64) (l.sub n (i 4)))\n      (= (l2 i64) (l.sub n (i 2)))\n      (jump sel))\n"
+       "    (block sel () (attrs lv-avx2)\n      (= (hx b1) (l.cpu.has (sym avx2-fma)))\n      (br hx (h4 (i 0)) (h2 (i 0))))\n"
+       "    (block h4 ((i4 i64)) (attrs loop-header)\n      (= (c4 b1) (l.le i4 l4))\n      (br c4 b4 vz))\n"
+       "    (block b4 ()\n      (= (s4 i64) (l.shl i4 (i 3)))\n      (= (o4 i64) (l.add s4 (i 11)))\n"
+       "      (= (va (vec f64 4)) (v.load (type (vec f64 4)) a o4))\n"
+       "      (v.store (type (vec f64 4)) d o4 va)\n      (= (n4 i64) (l.add i4 (i 4)))\n      (jump h4 n4))\n"
+       "    (block vz ()\n      (v.zeroupper)\n      (jump done i4))\n"
+       "    (block h2 ((i2 i64)) (attrs loop-header)\n      (= (c2 b1) (l.le i2 l2))\n      (br c2 b2 (done2 i2)))\n"
+       "    (block b2 ()\n      (= (s2 i64) (l.shl i2 (i 3)))\n      (= (o2 i64) (l.add s2 (i 11)))\n"
+       "      (= (va2 (vec f64 2)) (v.load (type (vec f64 2)) a o2))\n"
+       "      (v.store (type (vec f64 2)) d o2 va2)\n      (= (n2 i64) (l.add i2 (i 2)))\n      (jump h2 n2))\n"
+       "    (block done ((ix i64))\n      (ret d))\n"
+       "    (block done2 ((iy i64))\n      (ret a))))\n"))
+
+;; Self-test for AArch64 dual-128-bit NEON legalization (`xa-be-a64-neon-w256-fn`), `f32` quieting, and `ldp`/`stp q`.
+(def xa-be-a64-w256-selftest ()
+  (let* ((fwd (xa-be-a64-peep-pair-ldst-ex '((add-i 2 1 16) (ldr-rq 0 20 1 0) (ldr-rq 1 20 2 0)) nil nil))
+         (rev (xa-be-a64-peep-pair-ldst-ex '((add-i 2 1 16) (ldr-rq 0 20 2 0) (ldr-rq 1 20 1 0)) nil nil))
+         (dup-ld (xa-be-a64-peep-pair-ldst-ex '((add-i 2 1 16) (ldr-rq 0 20 1 0) (ldr-rq 0 20 2 0)) nil nil))
+         (dup-st (xa-be-a64-peep-pair-ldst-ex '((add-i 2 1 16) (str-rq 0 19 1 0) (str-rq 0 19 2 0)) nil nil))
+         (clob (xa-be-a64-peep-pair-ldst-ex '((add-i 2 1 16) (add-i 1 1 8) (ldr-rq 0 20 1 0) (ldr-rq 1 20 2 0)) nil nil))
+         (vol (xa-be-a64-peep-pair-ldst-ex '((add-i 2 1 16) (ldr-rq 0 20 1 0) (ldr-rq 1 20 2 0)) nil t))
+         (pr (xa-air-parse-str (xa-be-a64-w256-selftest-src)))
+         (fn0 (if (car pr) (car (xa-air-mod-funcs (cdr pr))) nil))
+         (fn1 (if (null fn0) nil (xa-be-a64-neon-w256-fn fn0)))
+         (bpr (xa-air-parse-str (xa-be-a64-w256-bad-exit-src)))
+         (bfn0 (if (car bpr) (car (xa-air-mod-funcs (cdr bpr))) nil))
+         (bfn1 (if (null bfn0) nil (xa-be-a64-neon-w256-fn bfn0)))
+         (b-strip (if (null bfn1) nil (equal (xa-air-blk-name (vec-ref (xa-air-fn-blocks bfn1) 1)) "sel")))
+         (b-no-h4 (if (null bfn1) nil (null (get (xa-air-fn-blkidx bfn1) "h4"))))
+         (cr (if (null fn0) (xa-air-err "parse")
+               (xa-be-a64-compile-mod-opts (cdr pr) (map) (xa-cmod-new) nil t)))
+         (ir (if (xa-air-err-p cr) nil (car (nth 0 (cdr cr)))))
+         (ok (and (equal fwd '((add-i 2 1 16) (add-r 16 20 1) (ldp-q-off 0 1 16 0)))
+                  (equal rev '((add-i 2 1 16) (add-r 16 20 1) (ldp-q-off 1 0 16 0)))
+                  (equal dup-ld '((add-i 2 1 16) (ldr-rq 0 20 1 0) (ldr-rq 0 20 2 0)))
+                  (equal dup-st '((add-i 2 1 16) (add-r 16 19 1) (stp-q-off 0 0 16 0)))
+                  (equal clob '((add-i 2 1 16) (add-i 1 1 8) (ldr-rq 0 20 1 0) (ldr-rq 1 20 2 0)))
+                  (equal vol '((add-i 2 1 16) (ldr-rq 0 20 1 0) (ldr-rq 1 20 2 0)))
+                  (not (null fn1)) (not (xa-air-opt-lv-avx2-p fn1))
+                  (not (null bfn1)) (not (xa-air-opt-lv-avx2-p bfn1)) b-strip b-no-h4
+                  (not (null ir)) (xa-be-a64-ir-has-op-p ir 'ldp-q-off) (xa-be-a64-ir-has-op-p ir 'stp-q-off)
+                  (xa-be-a64-ir-has-op-p ir 'v-fadd))))
+    (if ok
+      t
+      (error (cat "w256 selftest: "
+               (format-sexp (list 'pr (car pr) 'fn1 (not (null fn1)) 'avx2 (if fn1 (xa-air-opt-lv-avx2-p fn1) 'no)
+                                  'bpr (car bpr) 'b-no-h4 b-no-h4
+                                  'cr (if (xa-air-err-p cr) cr 'ok)
+                                  'ldp (if ir (xa-be-a64-ir-has-op-p ir 'ldp-q-off) nil)
+                                  'stp (if ir (xa-be-a64-ir-has-op-p ir 'stp-q-off) nil)
+                                  'fadd (if ir (xa-be-a64-ir-has-op-p ir 'v-fadd) nil))))))))

@@ -1193,11 +1193,88 @@
   (and (pairp xs) (pairp (cdr xs))
        (or (xa-be-a64-peep-pair-at xs fp-only) (xa-be-a64-peep-has-pair-p (cdr xs) fp-only))))
 
+;; True when `xs` holds any register-offset 128-bit NEON load or store (`ldr-rq` / `str-rq`).
+(def- xa-be-a64-peep-has-rq-p (xs)
+  (and (pairp xs)
+       (or (eq (car (car xs)) 'ldr-rq) (eq (car (car xs)) 'str-rq)
+           (xa-be-a64-peep-has-rq-p (cdr xs)))))
+
+;; Remove all entries of `add16-m` whose key or value equals overwritten GPR `r`.
+(def- xa-be-a64-peep-a16-kill (ks r m)
+  (cond
+    ((null ks) m)
+    ((or (equal (car ks) r) (equal (get m (car ks)) r))
+     (xa-be-a64-peep-a16-kill (cdr ks) r (del m (car ks))))
+    (t (xa-be-a64-peep-a16-kill (cdr ks) r m))))
+
+;; Advance the per-block `rd -> rn` (`rd == rn + 16`) map across one instruction `ins`.
+(def- xa-be-a64-peep-a16-step (ins m)
+  (let ((op (car ins)))
+    (cond
+      ((and (eq op 'add-i) (equal (nth 3 ins) 16))
+       (let* ((rd (nth 1 ins)) (rn (nth 2 ins))
+              (m1 (xa-be-a64-peep-a16-kill (map-keys m) rd m)))
+         (if (and (fx< rd 28) (fx< rn 28) (not (fx= rd rn))
+                  (not (fx= rd 16)) (not (fx= rn 16)) (not (fx= rd 17)) (not (fx= rn 17)))
+           (put m1 rd rn)
+           m1)))
+      ((xa-be-a64-peep-single-gpr-def-p op)
+       (xa-be-a64-peep-a16-kill (map-keys m) (nth 1 ins) m))
+      ((or (eq op 'ldp-off) (eq op 'ldp-post))
+       (let ((m1 (xa-be-a64-peep-a16-kill (map-keys m) (nth 1 ins) m)))
+         (xa-be-a64-peep-a16-kill (map-keys m1) (nth 2 ins) m1)))
+      ((case op
+         ((ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
+           str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-d stur-d str-s stur-s str-q stur-q
+           str-rx str-rw str-rh str-rb str-rd str-rs str-rq stp-off stp-pre stp-d-off stp-q-off
+           v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fsqrt
+           v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-mov v-movi0 v-dup-elt v-dup-gpr
+           v-dup-s v-dup-d v-fcvtl v-fcvtl2 v-sxtl v-ushr v-usra v-addv v-sminv v-smaxv v-addp-d v-faddp-d
+           fadd-d fsub-d fmul-d fdiv-d fsqrt-d fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmov-dd fmov-ss
+           fcvt-ds fcvt-sd cmp-r cmp-i cmn-i cmp-i12 cmn-i12 tst-r tst-bm fcmp-d fcmp-s) t)
+         (else nil))
+       m)
+      (t (map)))))
+
+;; Pair adjacent `ldr-rq`/`str-rq` at `[rn, rm0]` and `[rn, rm0 + 16]` into `add-r x16, rn, rm0` + `ldp-q-off`/`stp-q-off`.
+(def- xa-be-a64-peep-try-pair-rq (i0 i1 a16)
+  (let ((op0 (car i0)) (op1 (car i1)))
+    (if (not (and (eq op0 op1) (or (eq op0 'ldr-rq) (eq op0 'str-rq))
+                  (fx= (nth 4 i0) 0) (fx= (nth 4 i1) 0)))
+      nil
+      (let* ((ld-p (eq op0 'ldr-rq))
+             (rt0 (nth 1 i0)) (rn0 (nth 2 i0)) (rm0 (nth 3 i0))
+             (rt1 (nth 1 i1)) (rn1 (nth 2 i1)) (rm1 (nth 3 i1))
+             (fwd (and (has a16 rm1) (equal (get a16 rm1) rm0)))
+             (rev (and (not fwd) (has a16 rm0) (equal (get a16 rm0) rm1)))
+             (boff (if fwd rm0 rm1))
+             (rlo (if fwd rt0 rt1))
+             (rhi (if fwd rt1 rt0)))
+        (if (and (or fwd rev) (fx= rn0 rn1) (fx< rn0 28) (not (fx= rn0 16)) (not (fx= rn0 17))
+                 (fx< boff 28) (not (fx= boff 16)) (not (fx= boff 17))
+                 (or (not ld-p) (not (fx= rt0 rt1))))
+          (list (list 'add-r 16 rn0 boff) (list (if ld-p 'ldp-q-off 'stp-q-off) rlo rhi 16 0))
+          nil)))))
+
+;; Linear peephole loop pairing contiguous `ldr-rq`/`str-rq` pairs via `a16` (`rd -> rn` for `rd = rn + 16`).
+(def- xa-be-a64-peep-pair-rq-loop (xs a16 acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((i0 (car xs))
+           (r1 (cdr xs))
+           (pr (if (pairp r1) (xa-be-a64-peep-try-pair-rq i0 (car r1) a16) nil)))
+      (if (not (null pr))
+        (xa-be-a64-peep-pair-rq-loop (cdr r1) a16 (xa-rev-prepend pr acc))
+        (xa-be-a64-peep-pair-rq-loop r1 (xa-be-a64-peep-a16-step i0 a16) (cons i0 acc))))))
+
 ;; Linear post-peephole X/D/Q pairing across up to two pure register ops (restricted to `x29` when `fp-only` is true).
 (def xa-be-a64-peep-pair-ldst-ex (xs acc fp-only)
-  (if (and (null acc) (not (xa-be-a64-peep-has-pair-p xs fp-only)))
-    xs
-    (xa-be-a64-peep-pair-ldst-loop xs acc fp-only)))
+  (let* ((xs1 (if (and (null acc) (not (xa-be-a64-peep-has-pair-p xs fp-only)))
+                xs
+                (xa-be-a64-peep-pair-ldst-loop xs acc fp-only))))
+    (if (and (not fp-only) (xa-be-a64-peep-has-rq-p xs1))
+      (xa-be-a64-peep-pair-rq-loop xs1 (map) nil)
+      xs1)))
 
 ;; Linear post-peephole X/D/Q pairing across up to two pure register ops.
 (def xa-be-a64-peep-pair-ldst (xs acc)

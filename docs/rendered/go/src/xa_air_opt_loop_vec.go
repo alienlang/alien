@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 162 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1766,6 +1766,8 @@ func xaAirOptLvMapLeaf(a any, ety any, kind any, sc int64, tagP any, lp any, iv 
 		bo := xaAirOptLvByteOp(a, kind, 11, lp, iv, fx)
 		if ((!(bo == nil)) && alEqual(alTail(bo), tagP)) {
 			return []any{alSym("vec"), alHead(bo)}
+		} else if alTruthy(xaAirOptLoopInvI64P(a, lp, fx)) {
+			return []any{alSym("sc"), a, tagP}
 		} else {
 			return nil
 		}
@@ -1838,6 +1840,40 @@ func xaAirOptLvF32FusedRoot(a any, lp any, fx any) any {
 	}
 }
 
+// Matches a masked wrapping byte add `((a + b) & 255)` (or tagged `& 2040`) for `u8-vec` maps: returns `('bin "v.add" l0 l1)` or nil.
+// local
+func xaAirOptLvMatchU8Add(op any, args any, tagP any, lp any, iv any, fx any) any {
+	mask := func() any { if alTruthy(tagP) { return 2040 }; return 255 }()
+	m1 := (alEqual(op, "l.and") && (xaListLen(args) == 2) && alEqual(xaAirOptLoopImm(nth(1, args)), mask))
+	m0 := ((!alTruthy(m1)) &&
+		alEqual(op, "l.and") &&
+		(xaListLen(args) == 2) &&
+		alEqual(xaAirOptLoopImm(nth(0, args)), mask))
+	in := func() any {
+		if alTruthy(m1) {
+			return nth(0, args)
+		} else if alTruthy(m0) {
+			return nth(1, args)
+		} else {
+			return nil
+		}
+	}()
+	ia := func() any { if ((!(in == nil)) && alEqual(xaAirOptLoopDefOp(in, fx), "l.add")) { return xaAirOptLoopDefArgs(in, fx) }; return nil }()
+	if (!(xaListLen(ia) == 2)) {
+		return nil
+	} else {
+		l0 := xaAirOptLvMapLeaf(nth(0, ia), "i8", "u8-vec", 1, tagP, lp, iv, fx)
+		l1 := xaAirOptLvMapLeaf(nth(1, ia), "i8", "u8-vec", 1, tagP, lp, iv, fx)
+		if ((!(l0 == nil)) &&
+			(!(l1 == nil)) &&
+			(alEq(alHead(l0), alSym("vec")) || alEq(alHead(l1), alSym("vec")))) {
+			return []any{alSym("bin"), "v.add", l0, l1}
+		} else {
+			return nil
+		}
+	}
+}
+
 // Matches an elementwise map expression tree: a binary op, unfused axpy, or an already fused ternary op.
 // A fused op comes from an explicit builtin or fast H2L contraction, never from an unfused vector expression.
 func xaAirOptLvMapExpr(val any, ety any, kind any, sc int64, lp any, iv any, fx any) any {
@@ -1872,6 +1908,11 @@ func xaAirOptLvMapExpr(val any, ety any, kind any, sc int64, lp any, iv any, fx 
 		alTruthy(xaAirOptLicmVarP(v0)) &&
 		alEqual(xaAirOptLicmTypeOf(nth(1, v0), alVecRef(fx, 2)), ety)) {
 		return xaAirOptLvMapFused(op, args, ety, kind, sc, lp, iv, fx)
+	} else if (alEqual(ety, "i8") &&
+		alTruthy(trP) &&
+		alEqual(op, "l.and") &&
+		(!(xaAirOptLvMatchU8Add(op, args, tagP, lp, iv, fx) == nil))) {
+		return xaAirOptLvMatchU8Add(op, args, tagP, lp, iv, fx)
 	} else if ((vop == nil) || (!(xaListLen(args) == 2))) {
 		return nil
 	} else if (alEqual(ety, "i32") && alEqual(op, "l.mul") && alTruthy(tagP)) {
@@ -2159,7 +2200,7 @@ func xaAirOptLvMatchMap(lp any, iv any, fx any) any {
 					return e3
 				}
 			}()
-			if (expr == nil) {
+			if ((expr == nil) || alTruthy(xaAirOptListHasEqP(xaAirOptLvExprVecs(expr), dstop))) {
 				return nil
 			} else {
 				return []any{ety, kind, sc, lanes, dstop, didx, pwfIdx, expr}
@@ -2777,6 +2818,65 @@ func xaAirOptLvMapScVal(ety any, expr any, lp any, fx any, am any, conds any, ms
 			fx,
 		)
 		return []any{alHead(su), alCons(alHead(cge), alCons(alHead(cle), conds)), alTail(cle)}
+	} else if alEqual(ety, "i8") {
+		tagP := nth(1, scInfo)
+		tl := func() any {
+			if alTruthy(tagP) {
+				return xaAirOptLoopEmit(
+					alTail(msc),
+					"lv_tl",
+					"i64",
+					"l.and",
+					[]any{alHead(msc), []any{alSym("imm-i"), 7}},
+					fx,
+				)
+			} else {
+				return nil
+			}
+		}()
+		ct := func() any {
+			if alTruthy(tagP) {
+				return xaAirOptLoopEmit(
+					alTail(tl),
+					"lv_tf",
+					"b1",
+					"l.eq",
+					[]any{alHead(tl), []any{alSym("imm-i"), 0}},
+					fx,
+				)
+			} else {
+				return nil
+			}
+		}()
+		su := func() any {
+			if alTruthy(tagP) {
+				return xaAirOptLoopEmit(
+					alTail(ct),
+					"lv_su",
+					"i64",
+					"l.sar",
+					[]any{alHead(msc), []any{alSym("imm-i"), 3}},
+					fx,
+				)
+			} else {
+				return msc
+			}
+		}()
+		cs0 := func() any { if alTruthy(tagP) { return alCons(alHead(ct), conds) }; return conds }()
+		wrapP := (alEq(alHead(expr), alSym("bin")) && alEqual(nth(1, expr), "v.add"))
+		if alTruthy(wrapP) {
+			return []any{alHead(su), cs0, alTail(su)}
+		} else {
+			cu := xaAirOptLoopEmit(
+				alTail(su),
+				"lv_s8",
+				"b1",
+				"l.ult",
+				[]any{alHead(su), []any{alSym("imm-i"), 256}},
+				fx,
+			)
+			return []any{alHead(su), alCons(alHead(cu), cs0), alTail(cu)}
+		}
 	} else {
 		return []any{alHead(msc), conds, alTail(msc)}
 	}

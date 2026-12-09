@@ -1,8 +1,9 @@
-// [Alien pure view (ts) | 86 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 131 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
@@ -44,6 +45,11 @@ function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte coun
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -4201,6 +4207,1133 @@ export function xaBeA64SwRetargetBr(brIns: unknown, newLbl: unknown): unknown {
     {
       return brIns;
     }
+  }
+}
+
+/** Return the 128-bit half vector type for a 32-byte vector type `(vec E 2*N)`, or nil for any other type. */
+// local
+function xaBeA64W256HalfTy(ty: unknown): unknown {
+  if ((pairp(ty) && al_eq(head(ty), sym("vec")))) {
+    const vi = xaBeA64VecInfo(ty);
+    const n = nth(1n, vi);
+    if (((nth(3n, vi) === 32n) && (n >= 2n) && ((n & 1n) === 0n))) {
+      return [sym("vec"), nth(0n, vi), (n >> 1n)];
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** True when `op` is a binary vector opcode legalized lane-wise by splitting into two 128-bit NEON ops. */
+// local
+function xaBeA64W256BinP(op: unknown): unknown {
+  return (
+    al_equal(op, "v.add") ||
+    (
+      al_equal(op, "v.sub") ||
+      (
+        al_equal(op, "v.mul") ||
+        (
+          al_equal(op, "v.div") ||
+          (
+            al_equal(op, "v.xor") ||
+            (
+              al_equal(op, "v.or") ||
+              (al_equal(op, "v.and") || (al_equal(op, "v.min") || al_equal(op, "v.max")))
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** True when no block parameter in `ps` carries a vector type wider than 16 bytes. */
+// local
+function xaBeA64W256ParamsOkP(ps: unknown): unknown {
+  if ((ps === null)) {
+    return true;
+  } else if (al_truthy(xaBeA64VWideTyP(nth(1n, head(ps))))) {
+    return null;
+  } else {
+    return xaBeA64W256ParamsOkP(tail(ps));
+  }
+}
+
+/** True when all operands `ops` (flattened through `blk-ref` and `sw-arm`) are non-wide (`<= 16B` type). */
+// local
+function xaBeA64W256OpsNarrowP(ops: unknown, valtbl: unknown): unknown {
+  if ((!pairp(ops))) {
+    return true;
+  } else {
+    const op = head(ops);
+    const tag = (pairp(op) ? xaAirVOpTag(op) : null);
+    if ((al_eq(tag, sym("imm-type")) && al_truthy(xaBeA64VWideTyP(xaAirVOpArg1(op))))) {
+      return null;
+    } else if ((al_eq(tag, sym("var")) && al_truthy(xaBeA64VWideTyP(xaAirVOpType(op, valtbl))))) {
+      return null;
+    } else if (al_eq(tag, sym("blk-ref"))) {
+      return xaBeA64W256OpsNarrowP(append(nth(2n, op), tail(ops)), valtbl);
+    } else if (al_eq(tag, sym("sw-arm"))) {
+      return xaBeA64W256OpsNarrowP(cons(nth(2n, op), tail(ops)), valtbl);
+    } else {
+      return xaBeA64W256OpsNarrowP(tail(ops), valtbl);
+    }
+  }
+}
+
+/** True when operand `op` is a variable whose declared type in `valtbl` equals `ty`. */
+// local
+function xaBeA64W256VarTyP(op: unknown, ty: unknown, valtbl: unknown): unknown {
+  return (
+    pairp(op)
+      ? (al_eq(xaAirVOpTag(op), sym("var")) ? xaAirTypeEqP(xaAirVOpType(op, valtbl), ty) : null)
+      : null
+  );
+}
+
+/** True when instruction `ins` either uses no wide vector or is a legalizable 32-byte vector instruction. */
+// local
+function xaBeA64W256InstOkP(ins: unknown, valtbl: unknown): unknown {
+  const op = xaAirOptLicmOpstr(xaAirInstOp(ins));
+  const ds = xaAirInstDsts(ins);
+  const args = xaAirInstArgs(ins);
+  const d0 = ((pairp(ds) && (tail(ds) === null)) ? head(ds) : null);
+  const dty = ((d0 === null) ? null : xaAirVDstType(d0));
+  const hasW = al_or(xaBeA64VWideTyP(dty), () => xaBeA64VWideOpsP(args, valtbl));
+  if (al_equal(op, "v.zeroupper")) {
+    return (al_bool((ds === null)) && al_bool((args === null)));
+  } else if ((!al_truthy(hasW))) {
+    return true;
+  } else if (al_equal(op, "v.broadcast")) {
+    const hty = xaBeA64W256HalfTy(dty);
+    const hasT = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
+    const rem = (al_truthy(hasT) ? tail(args) : args);
+    return (
+      al_bool((!(hty === null))) &&
+      (al_bool((xaListLen(rem) === 1n)) && al_bool((!(al_truthy(xaBeA64VWideOpsP(rem, valtbl))))))
+    );
+  } else if (al_equal(op, "v.load")) {
+    const hty = xaBeA64W256HalfTy(dty);
+    const hasT = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
+    const rem = (al_truthy(hasT) ? tail(args) : args);
+    return (
+      al_bool((!(hty === null))) &&
+      (al_bool((xaListLen(rem) === 2n)) && al_bool((!(al_truthy(xaBeA64VWideOpsP(rem, valtbl))))))
+    );
+  } else if (al_equal(op, "v.store")) {
+    const hasT = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
+    const rem = (al_truthy(hasT) ? tail(args) : args);
+    const vty = (al_truthy(hasT) ? xaAirVOpArg1(head(args)) : ((xaListLen(rem) >= 3n) ? xaAirVOpType(nth(2n, rem), valtbl) : null));
+    return (
+      (ds === null)
+        ? (
+          (!(xaBeA64W256HalfTy(vty) === null))
+            ? (
+              (xaListLen(rem) === 3n)
+                ? (
+                  al_truthy(xaBeA64W256VarTyP(nth(2n, rem), vty, valtbl))
+                    ? al_bool((!(al_truthy(xaBeA64VWideOpsP([nth(0n, rem), nth(1n, rem)], valtbl)))))
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  } else if (al_equal(op, "v.sqrt")) {
+    return (
+      (!(xaBeA64W256HalfTy(dty) === null))
+        ? ((xaListLen(args) === 1n) ? xaBeA64W256VarTyP(nth(0n, args), dty, valtbl) : null)
+        : null
+    );
+  } else if (al_truthy(xaBeA64W256BinP(op))) {
+    return (
+      (!(xaBeA64W256HalfTy(dty) === null))
+        ? (
+          (xaListLen(args) === 2n)
+            ? (
+              al_truthy(xaBeA64W256VarTyP(nth(0n, args), dty, valtbl))
+                ? xaBeA64W256VarTyP(nth(1n, args), dty, valtbl)
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  } else if (al_equal(op, "v.fma")) {
+    return (
+      (!(xaBeA64W256HalfTy(dty) === null))
+        ? (
+          (xaListLen(args) === 3n)
+            ? (
+              al_truthy(xaBeA64W256VarTyP(nth(0n, args), dty, valtbl))
+                ? (
+                  al_truthy(xaBeA64W256VarTyP(nth(1n, args), dty, valtbl))
+                    ? xaBeA64W256VarTyP(nth(2n, args), dty, valtbl)
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  } else {
+    return null;
+  }
+}
+
+/** Validate instructions `insts[i..n)` of one block for 256->2x128 legalization. */
+// local
+function xaBeA64W256InstsOkP(insts: unknown, i: bigint, n: bigint, valtbl: unknown): unknown {
+  if ((i >= n)) {
+    return true;
+  } else if (al_truthy(xaBeA64W256InstOkP(al_vec_ref(insts, i), valtbl))) {
+    return xaBeA64W256InstsOkP(insts, al_wrap((i + 1n)), n, valtbl);
+  } else {
+    return null;
+  }
+}
+
+/** Validate all blocks `blocks[b..nb)` have narrow params/terminators and only legalizable 32-byte vector ops. */
+// local
+function xaBeA64W256BlksOkP(blocks: unknown, b: bigint, nb: bigint, valtbl: unknown): unknown {
+  if ((b >= nb)) {
+    return true;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const insts = xaAirBlkInsts(blk);
+    const term = xaAirBlkTerm(blk);
+    if ((al_truthy(xaBeA64W256ParamsOkP(xaAirBlkParams(blk))) &&
+      al_truthy(xaBeA64W256InstsOkP(insts, 0n, al_len(insts), valtbl)) &&
+      ((term === null) || al_truthy(xaBeA64W256OpsNarrowP(xaAirTermArgs(term), valtbl))))) {
+      return xaBeA64W256BlksOkP(blocks, al_wrap((b + 1n)), nb, valtbl);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Return the upper-bound operand `lim` of the last `l.le` comparison in vector header `blk`, or nil. */
+// local
+function xaBeA64W256HdrLim(insts: unknown, i: bigint, n: bigint, found: unknown): unknown {
+  if ((i >= n)) {
+    return found;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = xaAirOptLicmOpstr(xaAirInstOp(ins));
+    const args = xaAirInstArgs(ins);
+    return xaBeA64W256HdrLim(insts, al_wrap((i + 1n)), n, ((al_equal(op, "l.le") && (xaListLen(args) === 2n)) ? nth(1n, args) : found));
+  }
+}
+
+/** True when two parameter lists have the exact same length and element-wise types. */
+// local
+function xaBeA64W256PtysEqP(p1: unknown, p2: unknown): unknown {
+  if (((p1 === null) && (p2 === null))) {
+    return true;
+  } else if (((p1 === null) || (p2 === null))) {
+    return null;
+  } else if (al_truthy(xaAirTypeEqP(nth(1n, head(p1)), nth(1n, head(p2))))) {
+    return xaBeA64W256PtysEqP(tail(p1), tail(p2));
+  } else {
+    return null;
+  }
+}
+
+/** True when `vz` holds at most one `v.zeroupper` instruction and no other instruction. */
+// local
+function xaBeA64W256VzInstsP(insts: unknown): unknown {
+  const n = al_len(insts);
+  return (
+    al_bool((n === 0n)) ||
+    (
+      al_bool((n === 1n)) &&
+      al_equal(xaAirOptLicmOpstr(xaAirInstOp(al_vec_ref(insts, 0n))), "v.zeroupper")
+    )
+  );
+}
+
+/** Extract the single target `(name . args)` of a `jump` terminator, or nil. */
+// local
+function xaBeA64W256JmpRef(blk: unknown): unknown {
+  const term = xaAirBlkTerm(blk);
+  const args = ((term === null) ? null : xaAirTermArgs(term));
+  if (((!(term === null)) &&
+    al_equal(xaAirOptLicmOpstr(xaAirTermOp(term)), "jump") &&
+    (xaListLen(args) === 1n) &&
+    al_truthy(xaAirOptLoopRefP(head(args))))) {
+    return cons(nth(1n, head(args)), nth(2n, head(args)));
+  } else {
+    return null;
+  }
+}
+
+/** True when `h2i`'s predecessors in `preds-m` are strictly `b` and at most `h2`'s single loop body `b2i`. */
+// local
+function xaBeA64W256H2PredsOkP(h2i: bigint, b: bigint, blocks: unknown, blkidx: unknown, predsM: unknown): unknown {
+  const h2 = al_vec_ref(blocks, h2i);
+  const t2 = xaAirBlkTerm(h2);
+  const a2 = ((t2 === null) ? null : xaAirTermArgs(t2));
+  const b2i = (
+    ((!(t2 === null)) &&
+      al_equal(xaAirOptLicmOpstr(xaAirTermOp(t2)), "br") &&
+      (xaListLen(a2) === 3n) &&
+      al_truthy(xaAirOptLoopRefP(nth(1n, a2))))
+      ? (blkidx.get(nth(1n, nth(1n, a2))) ?? null)
+      : null
+  );
+  const ps = (predsM.get(h2i) ?? null);
+  return (al_equal(ps, [b]) || (numberp(b2i) && (al_equal(ps, [b, b2i]) || al_equal(ps, [b2i, b]))));
+}
+
+/** Position index of operand `op` in header-parameter variable list `vars`, or -1 when absent. */
+// local
+function xaBeA64W256VarIdx(op: unknown, vars: unknown, k: bigint): unknown {
+  if ((vars === null)) {
+    return -1n;
+  } else if (al_equal(op, head(vars))) {
+    return k;
+  } else {
+    return xaBeA64W256VarIdx(op, tail(vars), al_wrap((k + 1n)));
+  }
+}
+
+/**
+ * True when exit argument lists `as4` and `as2` pass the same header-parameter slots (position-by-position)
+ * or the same outside invariant operands to their shared remainder block.
+ */
+// local
+function xaBeA64W256ExitsMatchP(as4: unknown, as2: unknown, h4vs: unknown, h2vs: unknown): unknown {
+  if (((as4 === null) && (as2 === null))) {
+    return true;
+  } else if (((as4 === null) || (as2 === null))) {
+    return null;
+  } else {
+    const p4 = xaBeA64W256VarIdx(head(as4), h4vs, 0n);
+    const p2 = xaBeA64W256VarIdx(head(as2), h2vs, 0n);
+    if (al_truthy((((p4 >= 0n) || (p2 >= 0n)) ? al_bool((p4 === p2)) : al_equal(head(as4), head(as2))))) {
+      return xaBeA64W256ExitsMatchP(tail(as4), tail(as2), h4vs, h2vs);
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Validate one `lv-avx2` select block `b` (either preheader-based `p4`/`p2` or CFG-threaded directly to `h4`/`h2`):
+ * returns `(list b ent4 p2i h2i vzi h0nm hv h4vars mode)` (`mode`: `'direct`, `'pre2`, or `'hdr2`) or nil.
+ */
+// local
+function xaBeA64W256OneSel(b: bigint, blocks: unknown, blkidx: unknown, predsM: unknown): unknown {
+  const blk = al_vec_ref(blocks, b);
+  const term = xaAirBlkTerm(blk);
+  const targs = ((term === null) ? null : xaAirTermArgs(term));
+  const ok0 = (
+    (!(term === null))
+      ? (
+        al_equal(xaAirOptLicmOpstr(xaAirTermOp(term)), "br")
+          ? (
+            (xaListLen(targs) === 3n)
+              ? (al_truthy(xaAirOptLoopRefP(nth(1n, targs))) ? xaAirOptLoopRefP(nth(2n, targs)) : null)
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  const t1i = (al_truthy(ok0) ? (blkidx.get(nth(1n, nth(1n, targs))) ?? null) : null);
+  const t2i = (al_truthy(ok0) ? (blkidx.get(nth(1n, nth(2n, targs))) ?? null) : null);
+  if ((!(numberp(t1i) && numberp(t2i) && (!(t1i === t2i))))) {
+    return null;
+  } else {
+    const a1 = nth(2n, nth(1n, targs));
+    const a2 = nth(2n, nth(2n, targs));
+    const b1 = al_vec_ref(blocks, t1i);
+    const b2 = al_vec_ref(blocks, t2i);
+    const preP = (
+      al_bool((a1 === null)) &&
+      (
+        al_bool((a2 === null)) &&
+        (
+          al_bool((xaAirBlkParams(b1) === null)) &&
+          (al_bool((xaAirBlkParams(b2) === null)) && al_equal((predsM.get(t2i) ?? null), [b]))
+        )
+      )
+    );
+    const j4 = (al_truthy(preP) ? xaBeA64W256JmpRef(b1) : null);
+    const j2 = (al_truthy(preP) ? xaBeA64W256JmpRef(b2) : null);
+    const thrP = (
+      (!al_truthy(preP))
+        ? (
+          al_truthy(xaAirOptLicmTagP(xaAirBlkAttrs(b1), "loop-header"))
+            ? (
+              al_truthy(xaAirOptLicmTagP(xaAirBlkAttrs(b2), "loop-header"))
+                ? xaBeA64W256H2PredsOkP(t2i, b, blocks, blkidx, predsM)
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    const h4i = ((!(j4 === null)) ? (blkidx.get(head(j4)) ?? null) : (al_truthy(thrP) ? t1i : null));
+    const h2i = ((!(j2 === null)) ? (blkidx.get(head(j2)) ?? null) : (al_truthy(thrP) ? t2i : null));
+    const e4 = ((!(j4 === null)) ? tail(j4) : (al_truthy(thrP) ? a1 : null));
+    const e2 = ((!(j2 === null)) ? tail(j2) : (al_truthy(thrP) ? a2 : null));
+    const h4 = ((numberp(h4i) && numberp(h2i) && (!(h4i === h2i))) ? al_vec_ref(blocks, h4i) : null);
+    const h2 = ((h4 === null) ? null : al_vec_ref(blocks, h2i));
+    const ht = ((h4 === null) ? null : xaAirBlkTerm(h4));
+    const ha = ((ht === null) ? null : xaAirTermArgs(ht));
+    const ht2 = ((h2 === null) ? null : xaAirBlkTerm(h2));
+    const ha2 = ((ht2 === null) ? null : xaAirTermArgs(ht2));
+    const ex2 = (
+      ((!(ht2 === null)) &&
+        al_equal(xaAirOptLicmOpstr(xaAirTermOp(ht2)), "br") &&
+        (xaListLen(ha2) === 3n) &&
+        al_truthy(xaAirOptLoopRefP(nth(2n, ha2))))
+        ? nth(2n, ha2)
+        : null
+    );
+    const vzi = (
+      ((!(ht === null)) &&
+        al_equal(xaAirOptLicmOpstr(xaAirTermOp(ht)), "br") &&
+        (xaListLen(ha) === 3n) &&
+        al_truthy(xaAirOptLoopRefP(nth(2n, ha))) &&
+        (nth(2n, nth(2n, ha)) === null))
+        ? (blkidx.get(nth(1n, nth(2n, ha))) ?? null)
+        : null
+    );
+    const vz = ((numberp(vzi) && al_equal((predsM.get(vzi) ?? null), [h4i])) ? al_vec_ref(blocks, vzi) : null);
+    const jvz = (
+      ((!(vz === null)) &&
+        (xaAirBlkParams(vz) === null) &&
+        al_truthy(xaBeA64W256VzInstsP(xaAirBlkInsts(vz))))
+        ? xaBeA64W256JmpRef(vz)
+        : null
+    );
+    if (((h2 === null) || (jvz === null))) {
+      return null;
+    } else {
+      const lim4 = xaBeA64W256HdrLim(xaAirBlkInsts(h4), 0n, al_len(xaAirBlkInsts(h4)), null);
+      const lim2 = xaBeA64W256HdrLim(xaAirBlkInsts(h2), 0n, al_len(xaAirBlkInsts(h2)), null);
+      const sameLim = (al_bool((!(lim4 === null))) && al_equal(lim4, lim2));
+      const h4vs = xaAirOptLoopParamVars(xaAirBlkParams(h4), null);
+      const h2vs = xaAirOptLoopParamVars(xaAirBlkParams(h2), null);
+      const exOk = (
+        (!(ex2 === null))
+          ? (
+            al_equal(head(jvz), nth(1n, ex2))
+              ? xaBeA64W256ExitsMatchP(tail(jvz), nth(2n, ex2), h4vs, h2vs)
+              : null
+          )
+          : null
+      );
+      const chainOk = (
+        al_truthy(exOk)
+          ? (al_equal(e4, e2) ? xaBeA64W256PtysEqP(xaAirBlkParams(h4), xaAirBlkParams(h2)) : null)
+          : null
+      );
+      const ent4 = nth(1n, targs);
+      if (al_truthy(sameLim)) {
+        return [b, ent4, (al_truthy(preP) ? t2i : -1n), h2i, vzi, head(jvz), tail(jvz), h4vs, sym("direct")];
+      } else if (al_truthy(chainOk)) {
+        return [
+          b,
+          ent4,
+          (al_truthy(preP) ? t2i : -1n),
+          h2i,
+          vzi,
+          head(jvz),
+          tail(jvz),
+          h4vs,
+          (al_truthy(preP) ? sym("pre2") : sym("hdr2"))
+        ];
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Collect validated `lv-avx2` select plans across `blocks[b..nb)`, returning `'bad` on any malformed select. */
+// local
+function xaBeA64W256Sels(blocks: unknown, blkidx: unknown, predsM: unknown, b: bigint, nb: bigint, acc: unknown): unknown {
+  if ((b >= nb)) {
+    return reverse(acc);
+  } else if (al_truthy(xaAirOptLicmTagP(xaAirBlkAttrs(al_vec_ref(blocks, b)), "lv-avx2"))) {
+    const s = xaBeA64W256OneSel(b, blocks, blkidx, predsM);
+    if ((s === null)) {
+      return sym("bad");
+    } else {
+      return xaBeA64W256Sels(blocks, blkidx, predsM, al_wrap((b + 1n)), nb, cons(s, acc));
+    }
+  } else {
+    return xaBeA64W256Sels(blocks, blkidx, predsM, al_wrap((b + 1n)), nb, acc);
+  }
+}
+
+/** Apply the CFG updates for each validated select plan into `bmap` (id -> blk), returning `(bmap . taken)`. */
+// local
+function xaBeA64W256ApplyCfg(sels: unknown, blocks: unknown, valtbl: unknown, bmap: unknown, taken: unknown): unknown {
+  if ((sels === null)) {
+    return cons(bmap, taken);
+  } else {
+    const s = head(sels);
+    const b = nth(0n, s);
+    const ent4 = nth(1n, s);
+    const p2i = nth(2n, s);
+    const h2i = nth(3n, s);
+    const vzi = nth(4n, s);
+    const h0nm = nth(5n, s);
+    const hv = nth(6n, s);
+    const h4vs = nth(7n, s);
+    const mode = nth(8n, s);
+    const sblk = al_vec_ref(blocks, b);
+    const h2blk = al_vec_ref(blocks, h2i);
+    const h2nm = xaAirBlkName(h2blk);
+    const vzblk = al_vec_ref(blocks, vzi);
+    const nsblk = xaAirMkBlk(
+      xaAirBlkId(sblk),
+      xaAirBlkName(sblk),
+      xaAirBlkParams(sblk),
+      xaAirBlkInsts(sblk),
+      xaAirOptLoopJump(ent4),
+      null
+    );
+    const vref = (al_eq(mode, sym("pre2")) ? [sym("blk-ref"), xaAirBlkName(al_vec_ref(blocks, p2i)), h4vs] : (al_eq(mode, sym("hdr2")) ? [sym("blk-ref"), h2nm, h4vs] : [sym("blk-ref"), h0nm, hv]));
+    const nvz = xaAirMkBlk(
+      xaAirBlkId(vzblk),
+      xaAirBlkName(vzblk),
+      null,
+      [],
+      xaAirOptLoopJump(vref),
+      xaAirBlkAttrs(vzblk)
+    );
+    const bm1 = mapPut(mapPut(bmap, b, nsblk), vzi, nvz);
+    if ((!(al_eq(mode, sym("pre2"))))) {
+      return xaBeA64W256ApplyCfg(tail(sels), blocks, valtbl, bm1, taken);
+    } else {
+      const p2blk = al_vec_ref(blocks, p2i);
+      const h2ps = xaAirBlkParams(h2blk);
+      const rn = xaBeA64W256FreshParams(h2ps, valtbl, taken, null);
+      const p2ps = head(rn);
+      const p2vs = xaAirOptLoopParamVars(p2ps, null);
+      const np2 = xaAirMkBlk(
+        xaAirBlkId(p2blk),
+        xaAirBlkName(p2blk),
+        p2ps,
+        xaAirBlkInsts(p2blk),
+        xaAirOptLoopJump([sym("blk-ref"), h2nm, p2vs]),
+        xaAirBlkAttrs(p2blk)
+      );
+      return xaBeA64W256ApplyCfg(tail(sels), blocks, valtbl, mapPut(bm1, p2i, np2), tail(rn));
+    }
+  }
+}
+
+/** Allocate fresh parameter names matching parameter list `ps`: returns `(new-params . taken)`. */
+// local
+function xaBeA64W256FreshParams(ps: unknown, valtbl: unknown, taken: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    return cons(reverse(acc), taken);
+  } else {
+    const p = head(ps);
+    const nm = xaAirOptLicmFresh("a64w_p", "_", 0n, valtbl, taken);
+    const np = (pairp(tail(tail(p))) ? [nm, nth(1n, p), nth(2n, p)] : [nm, nth(1n, p)]);
+    return xaBeA64W256FreshParams(tail(ps), valtbl, mapPut(taken, nm, true), cons(np, acc));
+  }
+}
+
+/** Emit or reuse `off + 16` for a paired 128-bit load/store: returns `(list off2 insts-rev offm taken)`. */
+// local
+function xaBeA64W256Off16(off: unknown, valtbl: unknown, instsRev: unknown, offm: unknown, taken: unknown): unknown {
+  if ((pairp(off) && al_eq(xaAirVOpTag(off), sym("imm-i")))) {
+    return [[sym("imm-i"), al_wrap((xaAirVOpArg1(off) + 16n))], instsRev, offm, taken];
+  } else if (offm.has(al_str(off))) {
+    return [(offm.get(al_str(off)) ?? null), instsRev, offm, taken];
+  } else {
+    const nm = xaAirOptLicmFresh("a64w_o", "_", 0n, valtbl, taken);
+    const op = [sym("var"), nm];
+    const ins = xaAirMkInst([[nm, "i64"]], "l.add", [off, [sym("imm-i"), 16n]], null, null, null);
+    return [op, cons(ins, instsRev), mapPut(offm, al_str(off), op), mapPut(taken, nm, true)];
+  }
+}
+
+/** Lookup wide variable pair `(lo . hi)` in `wmap` for operand `op`, or nil if missing. */
+// local
+function xaBeA64W256Get(op: unknown, wmap: unknown): unknown {
+  if ((pairp(op) && al_eq(xaAirVOpTag(op), sym("var")) && wmap.has(xaAirVOpArg1(op)))) {
+    return (wmap.get(xaAirVOpArg1(op)) ?? null);
+  } else {
+    return null;
+  }
+}
+
+/** Split one instruction `ins` into 128-bit NEON equivalents: returns `(list insts-rev wmap offm taken)` or nil. */
+// local
+function xaBeA64W256SplitOne(ins: unknown, valtbl: unknown, instsRev: unknown, wmap: unknown, offm: unknown, taken: unknown): unknown {
+  const op = xaAirOptLicmOpstr(xaAirInstOp(ins));
+  const ds = xaAirInstDsts(ins);
+  const args = xaAirInstArgs(ins);
+  const d0 = (pairp(ds) ? head(ds) : null);
+  const dnm = ((d0 === null) ? "" : xaAirVDstName(d0));
+  const dty = ((d0 === null) ? null : xaAirVDstType(d0));
+  const hasW = al_or(xaBeA64VWideTyP(dty), () => xaBeA64VWideOpsP(args, valtbl));
+  if (al_equal(op, "v.zeroupper")) {
+    return [instsRev, wmap, offm, taken];
+  } else if ((!al_truthy(hasW))) {
+    return [cons(ins, instsRev), wmap, offm, taken];
+  } else if (al_equal(op, "v.broadcast")) {
+    const hty = xaBeA64W256HalfTy(dty);
+    const hasT = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
+    const src = (al_truthy(hasT) ? nth(1n, args) : head(args));
+    const n0 = xaAirOptLicmFresh("a64w_b", "_", 0n, valtbl, taken);
+    const i0 = xaAirMkInst([[n0, hty]], "v.broadcast", [[sym("imm-type"), hty], src], null, null, null);
+    const v0 = [sym("var"), n0];
+    return [cons(i0, instsRev), mapPut(wmap, dnm, cons(v0, v0)), offm, mapPut(taken, n0, true)];
+  } else if (al_equal(op, "v.load")) {
+    const hty = xaBeA64W256HalfTy(dty);
+    const hasT = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
+    const rem = (al_truthy(hasT) ? tail(args) : args);
+    const base = nth(0n, rem);
+    const off = nth(1n, rem);
+    const o16 = xaBeA64W256Off16(off, valtbl, instsRev, offm, taken);
+    const n0 = xaAirOptLicmFresh("a64w_l", "_", 0n, valtbl, nth(3n, o16));
+    const t1 = mapPut(nth(3n, o16), n0, true);
+    const n1 = xaAirOptLicmFresh("a64w_h", "_", 0n, valtbl, t1);
+    const i0 = xaAirMkInst([[n0, hty]], "v.load", [[sym("imm-type"), hty], base, off], null, null, null);
+    const i1 = xaAirMkInst([[n1, hty]], "v.load", [[sym("imm-type"), hty], base, nth(0n, o16)], null, null, null);
+    return [
+      cons(i1, cons(i0, nth(1n, o16))),
+      mapPut(wmap, dnm, cons([sym("var"), n0], [sym("var"), n1])),
+      nth(2n, o16),
+      mapPut(t1, n1, true)
+    ];
+  } else if (al_equal(op, "v.store")) {
+    const hasT = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
+    const rem = (al_truthy(hasT) ? tail(args) : args);
+    const vty = (al_truthy(hasT) ? xaAirVOpArg1(head(args)) : xaAirVOpType(nth(2n, rem), valtbl));
+    const hty = xaBeA64W256HalfTy(vty);
+    const vh = xaBeA64W256Get(nth(2n, rem), wmap);
+    if ((vh === null)) {
+      return null;
+    } else {
+      const base = nth(0n, rem);
+      const off = nth(1n, rem);
+      const o16 = xaBeA64W256Off16(off, valtbl, instsRev, offm, taken);
+      const i0 = xaAirMkInst(null, "v.store", [[sym("imm-type"), hty], base, off, head(vh)], null, null, null);
+      const i1 = xaAirMkInst(
+        null,
+        "v.store",
+        [[sym("imm-type"), hty], base, nth(0n, o16), tail(vh)],
+        null,
+        null,
+        null
+      );
+      return [cons(i1, cons(i0, nth(1n, o16))), wmap, nth(2n, o16), nth(3n, o16)];
+    }
+  } else {
+    return xaBeA64W256SplitAlu(op, dnm, dty, args, valtbl, instsRev, wmap, offm, taken);
+  }
+}
+
+/** Split a wide unary (`v.sqrt`), binary (`v.add`..`v.max`), or ternary (`v.fma`) op into two 128-bit NEON ops. */
+// local
+function xaBeA64W256SplitAlu(op: unknown, dnm: unknown, dty: unknown, args: unknown, valtbl: unknown, instsRev: unknown, wmap: unknown, offm: unknown, taken: unknown): unknown {
+  const hty = xaBeA64W256HalfTy(dty);
+  const a = xaBeA64W256Get(nth(0n, args), wmap);
+  const b = ((xaListLen(args) >= 2n) ? xaBeA64W256Get(nth(1n, args), wmap) : null);
+  const c = ((xaListLen(args) >= 3n) ? xaBeA64W256Get(nth(2n, args), wmap) : null);
+  const ok = (al_equal(op, "v.sqrt") ? al_bool((!(a === null))) : (al_equal(op, "v.fma") ? (al_bool((!(a === null))) && (al_bool((!(b === null))) && al_bool((!(c === null))))) : (al_bool((!(a === null))) && al_bool((!(b === null))))));
+  if (((hty === null) || (!al_truthy(ok)))) {
+    return null;
+  } else {
+    const n0 = xaAirOptLicmFresh("a64w_l", "_", 0n, valtbl, taken);
+    const t1 = mapPut(taken, n0, true);
+    const n1 = xaAirOptLicmFresh("a64w_h", "_", 0n, valtbl, t1);
+    const a0 = (al_equal(op, "v.sqrt") ? [head(a)] : (al_equal(op, "v.fma") ? [head(a), head(b), head(c)] : [head(a), head(b)]));
+    const a1 = (al_equal(op, "v.sqrt") ? [tail(a)] : (al_equal(op, "v.fma") ? [tail(a), tail(b), tail(c)] : [tail(a), tail(b)]));
+    const i0 = xaAirMkInst([[n0, hty]], op, a0, null, null, null);
+    const i1 = xaAirMkInst([[n1, hty]], op, a1, null, null, null);
+    return [
+      cons(i1, cons(i0, instsRev)),
+      mapPut(wmap, dnm, cons([sym("var"), n0], [sym("var"), n1])),
+      offm,
+      mapPut(t1, n1, true)
+    ];
+  }
+}
+
+/** Split instructions `insts[i..n)` of one block: returns `(list new-insts-vec wmap taken)` or nil. */
+// local
+function xaBeA64W256SplitInsts(insts: unknown, i: bigint, n: bigint, valtbl: unknown, acc: unknown, wmap: unknown, offm: unknown, taken: unknown): unknown {
+  if ((i >= n)) {
+    return [xaAirListToVec(reverse(acc)), wmap, taken];
+  } else {
+    const r = xaBeA64W256SplitOne(al_vec_ref(insts, i), valtbl, acc, wmap, offm, taken);
+    if ((r === null)) {
+      return null;
+    } else {
+      return xaBeA64W256SplitInsts(insts, al_wrap((i + 1n)), n, valtbl, nth(0n, r), nth(1n, r), nth(2n, r), nth(3n, r));
+    }
+  }
+}
+
+/** Walk RPO block ids `rpo`, splitting all 256-bit instructions in each block into `bmap`: returns `bmap` or nil. */
+// local
+function xaBeA64W256WalkRpo(rpo: unknown, blocks: unknown, valtbl: unknown, bmap: unknown, wmap: unknown, taken: unknown): unknown {
+  if ((rpo === null)) {
+    return bmap;
+  } else {
+    const bid = head(rpo);
+    const blk = (bmap.has(bid) ? (bmap.get(bid) ?? null) : al_vec_ref(blocks, bid));
+    const insts = xaAirBlkInsts(blk);
+    const sr = xaBeA64W256SplitInsts(insts, 0n, al_len(insts), valtbl, null, wmap, new Map(), taken);
+    if ((sr === null)) {
+      return null;
+    } else {
+      const nb = xaAirMkBlk(
+        xaAirBlkId(blk),
+        xaAirBlkName(blk),
+        xaAirBlkParams(blk),
+        nth(0n, sr),
+        xaAirBlkTerm(blk),
+        xaAirBlkAttrs(blk)
+      );
+      return xaBeA64W256WalkRpo(tail(rpo), blocks, valtbl, mapPut(bmap, bid, nb), nth(1n, sr), nth(2n, sr));
+    }
+  }
+}
+
+/** Materialize updated blocks `0..nb-1` from `bmap` (falling back to original `blocks`) as a list. */
+// local
+function xaBeA64W256OutBlks(blocks: unknown, bmap: unknown, b: bigint, nb: bigint, acc: unknown): unknown {
+  if ((b >= nb)) {
+    return reverse(acc);
+  } else {
+    return xaBeA64W256OutBlks(blocks, bmap, al_wrap((b + 1n)), nb, cons((bmap.has(b) ? (bmap.get(b) ?? null) : al_vec_ref(blocks, b)), acc));
+  }
+}
+
+/** True when any block in `blocks[b..nb)` still defines or uses a vector type wider than 16 bytes. */
+// local
+function xaBeA64W256AnyWideP(blocks: unknown, b: bigint, nb: bigint, valtbl: unknown): unknown {
+  if ((b >= nb)) {
+    return null;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const insts = xaAirBlkInsts(blk);
+    if (((!al_truthy(xaBeA64W256ParamsOkP(xaAirBlkParams(blk)))) ||
+      al_truthy(xaBeA64W256InstsAnyWideP(insts, 0n, al_len(insts), valtbl)))) {
+      return true;
+    } else {
+      return xaBeA64W256AnyWideP(blocks, al_wrap((b + 1n)), nb, valtbl);
+    }
+  }
+}
+
+/** True when any instruction in `insts[i..n)` still defines or uses a vector type wider than 16 bytes. */
+// local
+function xaBeA64W256InstsAnyWideP(insts: unknown, i: bigint, n: bigint, valtbl: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const ds = xaAirInstDsts(ins);
+    const dty = (pairp(ds) ? xaAirVDstType(head(ds)) : null);
+    if ((al_truthy(xaBeA64VWideTyP(dty)) || al_truthy(xaBeA64VWideOpsP(xaAirInstArgs(ins), valtbl)))) {
+      return true;
+    } else {
+      return xaBeA64W256InstsAnyWideP(insts, al_wrap((i + 1n)), n, valtbl);
+    }
+  }
+}
+
+/**
+ * Legalize dual-width `lv-avx2` 256-bit vector arms in `fn` into unconditional 2x128-bit NEON loops (chaining to the
+ * 128-bit tail arm when `lim4 < lim2`), or fall back to `xa-air-opt-lv-avx2-strip-fn` on any unsupported shape.
+ */
+export function xaBeA64NeonW256Fn(fn: unknown): unknown {
+  if ((!al_truthy(xaAirOptLvAvx2P(fn)))) {
+    return fn;
+  } else {
+    const blocks = xaAirFnBlocks(fn);
+    const nb = al_len(blocks);
+    const blkidx = xaAirFnBlkidx(fn);
+    const valtbl = xaAirFnValtbl(fn);
+    const pri = ((blkidx === null) ? null : xaAirOptBlksPri(blocks, blkidx));
+    const sels = (
+      ((!(pri === null)) && al_truthy(xaBeA64W256BlksOkP(blocks, 0n, nb, valtbl)))
+        ? xaBeA64W256Sels(blocks, blkidx, nth(0n, pri), 0n, nb, null)
+        : sym("bad")
+    );
+    if ((al_eq(sels, sym("bad")) || (sels === null))) {
+      return xaAirOptLvAvx2StripFn(fn);
+    } else {
+      const rw = xaAirOptLvAvx2Names(blocks, 0n, nb, new Map());
+      const cfg = xaBeA64W256ApplyCfg(sels, blocks, valtbl, new Map(), new Map());
+      const bm2 = xaBeA64W256WalkRpo(nth(1n, pri), blocks, valtbl, head(cfg), new Map(), tail(cfg));
+      if ((bm2 === null)) {
+        return xaAirOptLvAvx2StripFn(fn);
+      } else {
+        const f1 = xaAirOptLCfgDce(xaAirOptRebuildFn(fn, xaAirListToVec(xaBeA64W256OutBlks(blocks, bm2, 0n, nb, null))));
+        const b1 = xaAirFnBlocks(f1);
+        const n1 = al_len(b1);
+        const f2 = xaAirOptRebuildFn(
+          f1,
+          xaAirListToVec(xaAirOptLoopDceBlks(b1, 0n, n1, rw, xaAirPwfUses(b1, 0n, n1, new Map()), null))
+        );
+        const b2 = xaAirFnBlocks(f2);
+        if ((al_truthy(xaAirOptLoopAttrAnyP(b2, 0n, al_len(b2), "lv-avx2")) ||
+          al_truthy(xaBeA64W256AnyWideP(b2, 0n, al_len(b2), xaAirFnValtbl(f2))))) {
+          return xaAirOptLvAvx2StripFn(fn);
+        } else {
+          return f2;
+        }
+      }
+    }
+  }
+}
+
+/** True when `ty` is `(vec f32 4)`. */
+// local
+function xaBeA64FqVf32P(ty: unknown): unknown {
+  return (
+    pairp(ty) &&
+    (
+      al_eq(head(ty), sym("vec")) &&
+      (al_equal(al_str(nth(1n, ty)), "f32") && al_equal(nth(2n, ty), 4n))
+    )
+  );
+}
+
+/** True when `op` is a scalar `f32` producer whose result cannot be an unquieted sNaN. */
+// local
+function xaBeA64FqSf32QuietP(op: unknown): unknown {
+  return (
+    al_equal(op, "l.cvt.f32.f64") ||
+    (
+      al_equal(op, "l.fadd") ||
+      (
+        al_equal(op, "l.fsub") ||
+        (
+          al_equal(op, "l.fmul") ||
+          (al_equal(op, "l.fdiv") || (al_equal(op, "l.fsqrt") || al_equal(op, "l.fma")))
+        )
+      )
+    )
+  );
+}
+
+/** True when `op` is a `(vec f32 4)` op whose result cannot hold an unquieted sNaN. */
+// local
+function xaBeA64FqVf32QuietP(op: unknown): unknown {
+  return (
+    al_equal(op, "v.add") ||
+    (
+      al_equal(op, "v.sub") ||
+      (
+        al_equal(op, "v.mul") ||
+        (al_equal(op, "v.div") || (al_equal(op, "v.sqrt") || al_equal(op, "v.fma")))
+      )
+    )
+  );
+}
+
+/** True when `op` is a `(vec f32 4)` binary op whose 2nd operand must be quieted for ARMv8 sNaN-priority parity. */
+// local
+function xaBeA64FqBinP(op: unknown): unknown {
+  return (
+    al_equal(op, "v.add") ||
+    (
+      al_equal(op, "v.sub") ||
+      (al_equal(op, "v.mul") || (al_equal(op, "v.min") || al_equal(op, "v.max")))
+    )
+  );
+}
+
+/** Scan `insts[i..n)` collecting quiet scalar `f32` names in `sqm` and quiet `(vec f32 4)` names in `vqm`. */
+// local
+function xaBeA64FqScanInsts(insts: unknown, i: bigint, n: bigint, sqm: unknown, vqm: unknown): unknown {
+  if ((i >= n)) {
+    return cons(sqm, vqm);
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const ds = xaAirInstDsts(ins);
+    const d0 = ((pairp(ds) && (tail(ds) === null)) ? head(ds) : null);
+    const op = ((d0 === null) ? "" : xaAirOptLicmOpstr(xaAirInstOp(ins)));
+    const dnm = ((d0 === null) ? "" : nth(0n, d0));
+    const dty = ((d0 === null) ? null : xaAirVDstType(d0));
+    const args = xaAirInstArgs(ins);
+    const s1 = ((al_equal(dty, "f32") && al_truthy(xaBeA64FqSf32QuietP(op))) ? mapPut(sqm, dnm, true) : sqm);
+    const v1 = ((!al_truthy(xaBeA64FqVf32P(dty))) ? vqm : (al_truthy(xaBeA64FqVf32QuietP(op)) ? mapPut(vqm, dnm, true) : ((al_equal(op, "v.broadcast") && pairp(args)) ? (() => {
+      const src = (al_eq(xaAirVOpTag(head(args)), sym("imm-type")) ? nth(1n, args) : head(args));
+      if ((pairp(src) &&
+        (al_eq(xaAirVOpTag(src), sym("imm-f")) ||
+          (al_eq(xaAirVOpTag(src), sym("var")) && s1.has(nth(1n, src)))))) {
+        return mapPut(vqm, dnm, true);
+      } else {
+        return vqm;
+      }
+    })() : vqm)));
+    return xaBeA64FqScanInsts(insts, al_wrap((i + 1n)), n, s1, v1);
+  }
+}
+
+/** Scan all blocks `blocks[b..nb)` in order to build `(sqm . vqm)` of guaranteed-quiet `f32`/`(vec f32 4)` defs. */
+// local
+function xaBeA64FqScanBlks(blocks: unknown, b: bigint, nb: bigint, sqm: unknown, vqm: unknown): unknown {
+  if ((b >= nb)) {
+    return vqm;
+  } else {
+    const insts = xaAirBlkInsts(al_vec_ref(blocks, b));
+    const r = xaBeA64FqScanInsts(insts, 0n, al_len(insts), sqm, vqm);
+    return xaBeA64FqScanBlks(blocks, al_wrap((b + 1n)), nb, head(r), tail(r));
+  }
+}
+
+/** True when operand `a` is already guaranteed quiet in `vqm`. */
+// local
+function xaBeA64FqOpQuietP(a: unknown, vqm: unknown): unknown {
+  return (pairp(a) && (al_eq(xaAirVOpTag(a), sym("var")) && al_bool(vqm.has(nth(1n, a)))));
+}
+
+/** True when any instruction in `insts[i..n)` needs an `f32` operand quieted under `vqm`. */
+// local
+function xaBeA64FqNeedInstsP(insts: unknown, i: bigint, n: bigint, vqm: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const ds = xaAirInstDsts(ins);
+    const dty = ((pairp(ds) && (tail(ds) === null)) ? xaAirVDstType(head(ds)) : null);
+    const op = (al_truthy(xaBeA64FqVf32P(dty)) ? xaAirOptLicmOpstr(xaAirInstOp(ins)) : "");
+    const args = xaAirInstArgs(ins);
+    const hit = al_or(
+      (
+        al_truthy(xaBeA64FqBinP(op))
+          ? (
+            al_bool((xaListLen(args) === 2n)) &&
+            al_bool((!(al_truthy(xaBeA64FqOpQuietP(nth(1n, args), vqm)))))
+          )
+          : null
+      ),
+      () => (
+        al_equal(op, "v.fma") &&
+        (
+          al_bool((xaListLen(args) === 3n)) &&
+          (
+            al_bool((!(al_truthy(xaBeA64FqOpQuietP(nth(1n, args), vqm))))) ||
+            al_bool((!(al_truthy(xaBeA64FqOpQuietP(nth(2n, args), vqm)))))
+          )
+        )
+      )
+    );
+    if (al_truthy(hit)) {
+      return true;
+    } else {
+      return xaBeA64FqNeedInstsP(insts, al_wrap((i + 1n)), n, vqm);
+    }
+  }
+}
+
+/** Collect block ids in `blocks[b..nb)` that need `f32` operand quieting under `vqm`. */
+// local
+function xaBeA64FqNeedBlks(blocks: unknown, b: bigint, nb: bigint, vqm: unknown, acc: unknown): unknown {
+  if ((b >= nb)) {
+    return reverse(acc);
+  } else {
+    const insts = xaAirBlkInsts(al_vec_ref(blocks, b));
+    return xaBeA64FqNeedBlks(blocks, al_wrap((b + 1n)), nb, vqm, (al_truthy(xaBeA64FqNeedInstsP(insts, 0n, al_len(insts), vqm)) ? cons(b, acc) : acc));
+  }
+}
+
+/** Filter predecessor id `drop` out of predecessor list `ps`. */
+// local
+function xaBeA64FqDropPred(ps: unknown, drop: bigint, acc: unknown): unknown {
+  if ((ps === null)) {
+    return reverse(acc);
+  } else if ((head(ps) === drop)) {
+    return xaBeA64FqDropPred(tail(ps), drop, acc);
+  } else {
+    return xaBeA64FqDropPred(tail(ps), drop, cons(head(ps), acc));
+  }
+}
+
+/** Dominating call-free preheader id for loop body `b`, or `b` itself when `b` has no unique outside preheader. */
+// local
+function xaBeA64FqPreId(b: bigint, predsM: unknown): unknown {
+  const ps = (predsM.get(b) ?? null);
+  if ((pairp(ps) && (tail(ps) === null) && (!(head(ps) === b)) && (!(head(ps) === 0n)))) {
+    const out = xaBeA64FqDropPred((predsM.get(head(ps)) ?? null), b, null);
+    if ((pairp(out) && (tail(out) === null) && (!(head(out) === b)) && (!(head(out) === head(ps))))) {
+      return head(out);
+    } else {
+      return b;
+    }
+  } else {
+    return b;
+  }
+}
+
+/** Build the 3 instructions materializing `(vec f32 4)` `-0.0f` broadcast: returns `(list var-op insts-list taken)`. */
+// local
+function xaBeA64FqMkNz(valtbl: unknown, taken: unknown): unknown {
+  const n0 = xaAirOptLicmFresh("fq_nz", "_", 0n, valtbl, taken);
+  const t0 = mapPut(taken, n0, true);
+  const n1 = xaAirOptLicmFresh("fq_nf", "_", 0n, valtbl, t0);
+  const t1 = mapPut(t0, n1, true);
+  const n2 = xaAirOptLicmFresh("fq_vnz", "_", 0n, valtbl, t1);
+  const t2 = mapPut(t1, n2, true);
+  const vty = [sym("vec"), "f32", 4n];
+  const i0 = xaAirMkInst(
+    [[n0, "f64"]],
+    "l.bitcast",
+    [[sym("imm-type"), "f64"], [sym("imm-i"), -9223372036854775808n]],
+    null,
+    null,
+    null
+  );
+  const i1 = xaAirMkInst([[n1, "f32"]], "l.cvt.f32.f64", [[sym("var"), n0]], null, null, null);
+  const i2 = xaAirMkInst(
+    [[n2, vty]],
+    "v.broadcast",
+    [[sym("imm-type"), vty], [sym("var"), n1]],
+    null,
+    null,
+    null
+  );
+  return [[sym("var"), n2], [i0, i1, i2], t2];
+}
+
+/** Quiet one `(vec f32 4)` operand `a` via `(v.add a vnz)` memoized in `bqm`: returns `(list opnd insts-rev bqm taken)`. */
+// local
+function xaBeA64FqQuietOne(a: unknown, vnz: unknown, vqm: unknown, valtbl: unknown, acc: unknown, bqm: unknown, taken: unknown): unknown {
+  if (al_truthy(xaBeA64FqOpQuietP(a, vqm))) {
+    return [a, acc, bqm, taken];
+  } else if ((pairp(a) && al_eq(xaAirVOpTag(a), sym("var")) && bqm.has(nth(1n, a)))) {
+    return [(bqm.get(nth(1n, a)) ?? null), acc, bqm, taken];
+  } else {
+    const nm = xaAirOptLicmFresh("fq_v", "_", 0n, valtbl, taken);
+    const vo = [sym("var"), nm];
+    const ins = xaAirMkInst([[nm, [sym("vec"), "f32", 4n]]], "v.add", [a, vnz], null, null, null);
+    const bqm1 = ((pairp(a) && al_eq(xaAirVOpTag(a), sym("var"))) ? mapPut(bqm, nth(1n, a), vo) : bqm);
+    return [vo, cons(ins, acc), bqm1, mapPut(taken, nm, true)];
+  }
+}
+
+/** Rewrite instructions `insts[i..n)` of one block using `-0.0f` vector `vnz`: returns `(list new-insts-list taken)`. */
+// local
+function xaBeA64FqRwInsts(insts: unknown, i: bigint, n: bigint, vnz: unknown, vqm: unknown, valtbl: unknown, acc: unknown, bqm: unknown, taken: unknown): unknown {
+  if ((i >= n)) {
+    return [reverse(acc), taken];
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const ds = xaAirInstDsts(ins);
+    const dty = ((pairp(ds) && (tail(ds) === null)) ? xaAirVDstType(head(ds)) : null);
+    const op = (al_truthy(xaBeA64FqVf32P(dty)) ? xaAirOptLicmOpstr(xaAirInstOp(ins)) : "");
+    const args = xaAirInstArgs(ins);
+    if ((al_truthy(xaBeA64FqBinP(op)) &&
+      (xaListLen(args) === 2n) &&
+      (!(al_truthy(xaBeA64FqOpQuietP(nth(1n, args), vqm)))))) {
+      const q1 = xaBeA64FqQuietOne(nth(1n, args), vnz, vqm, valtbl, acc, bqm, taken);
+      const ni = xaAirMkInst(
+        ds,
+        op,
+        [nth(0n, args), nth(0n, q1)],
+        xaAirInstFacts(ins),
+        xaAirInstSrc(ins),
+        xaAirInstAttrs(ins)
+      );
+      return xaBeA64FqRwInsts(insts, al_wrap((i + 1n)), n, vnz, vqm, valtbl, cons(ni, nth(1n, q1)), nth(2n, q1), nth(3n, q1));
+    } else if ((al_equal(op, "v.fma") &&
+      (xaListLen(args) === 3n) &&
+      ((!(al_truthy(xaBeA64FqOpQuietP(nth(1n, args), vqm)))) ||
+        (!(al_truthy(xaBeA64FqOpQuietP(nth(2n, args), vqm))))))) {
+      const q1 = xaBeA64FqQuietOne(nth(1n, args), vnz, vqm, valtbl, acc, bqm, taken);
+      const q2 = xaBeA64FqQuietOne(nth(2n, args), vnz, vqm, valtbl, nth(1n, q1), nth(2n, q1), nth(3n, q1));
+      const ni = xaAirMkInst(
+        ds,
+        op,
+        [nth(0n, args), nth(0n, q1), nth(0n, q2)],
+        xaAirInstFacts(ins),
+        xaAirInstSrc(ins),
+        xaAirInstAttrs(ins)
+      );
+      return xaBeA64FqRwInsts(insts, al_wrap((i + 1n)), n, vnz, vqm, valtbl, cons(ni, nth(1n, q2)), nth(2n, q2), nth(3n, q2));
+    } else {
+      return xaBeA64FqRwInsts(insts, al_wrap((i + 1n)), n, vnz, vqm, valtbl, cons(ins, acc), bqm, taken);
+    }
+  }
+}
+
+/** Apply `f32` operand quieting across all needed block ids `bids`, hoisting `-0.0f` into preheaders when possible. */
+// local
+function xaBeA64FqApply(bids: unknown, blocks: unknown, predsM: unknown, vqm: unknown, valtbl: unknown, bmap: unknown, pnz: unknown, taken: unknown): unknown {
+  if ((bids === null)) {
+    return bmap;
+  } else {
+    const bid = head(bids);
+    const pid = xaBeA64FqPreId(bid, predsM);
+    const have = al_bool(pnz.has(pid));
+    const mk = (al_truthy(have) ? null : xaBeA64FqMkNz(valtbl, taken));
+    const vnz = (al_truthy(have) ? (pnz.get(pid) ?? null) : nth(0n, mk));
+    const t1 = (al_truthy(have) ? taken : nth(2n, mk));
+    const pnz1 = (al_truthy(have) ? pnz : mapPut(pnz, pid, vnz));
+    const bm1 = (
+      (al_truthy(have) || (pid === bid))
+        ? bmap
+        : (() => {
+          const pb = (bmap.has(pid) ? (bmap.get(pid) ?? null) : al_vec_ref(blocks, pid));
+          const pis = xaAirOptVecToRevList(xaAirBlkInsts(pb), 0n, al_len(xaAirBlkInsts(pb)), null);
+          const npi = xaAirListToVec(append(reverse(pis), nth(1n, mk)));
+          return mapPut(bmap, pid, xaAirMkBlk(
+            xaAirBlkId(pb),
+            xaAirBlkName(pb),
+            xaAirBlkParams(pb),
+            npi,
+            xaAirBlkTerm(pb),
+            xaAirBlkAttrs(pb)
+          ));
+        })()
+    );
+    const blk = (bm1.has(bid) ? (bm1.get(bid) ?? null) : al_vec_ref(blocks, bid));
+    const insts = xaAirBlkInsts(blk);
+    const rw = xaBeA64FqRwInsts(insts, 0n, al_len(insts), vnz, vqm, valtbl, null, new Map(), t1);
+    const outL = (((!al_truthy(have)) && (pid === bid)) ? append(nth(1n, mk), nth(0n, rw)) : nth(0n, rw));
+    const nb = xaAirMkBlk(
+      xaAirBlkId(blk),
+      xaAirBlkName(blk),
+      xaAirBlkParams(blk),
+      xaAirListToVec(outL),
+      xaAirBlkTerm(blk),
+      xaAirBlkAttrs(blk)
+    );
+    return xaBeA64FqApply(tail(bids), blocks, predsM, vqm, valtbl, mapPut(bm1, bid, nb), pnz1, nth(1n, rw));
+  }
+}
+
+/**
+ * AArch64-only pre-RA pass quieting non-quiet `(vec f32 4)` second/third operands (`v.add`/`v.sub`/`v.mul`/`v.min`/
+ * `v.max`/`v.fma`) so `(qNaN, sNaN)` matches scalar widened `fcvt d, s` NaN priority bit-for-bit.
+ */
+export function xaBeA64NeonF32QuietFn(fn: unknown): unknown {
+  const blocks = xaAirFnBlocks(fn);
+  const nb = al_len(blocks);
+  const vqm = xaBeA64FqScanBlks(blocks, 0n, nb, new Map(), new Map());
+  const bids = xaBeA64FqNeedBlks(blocks, 0n, nb, vqm, null);
+  if ((bids === null)) {
+    return fn;
+  } else {
+    const blkidx = xaAirFnBlkidx(fn);
+    const pri = ((blkidx === null) ? null : xaAirOptBlksPri(blocks, blkidx));
+    const predsM = ((pri === null) ? new Map() : nth(0n, pri));
+    const bmap = xaBeA64FqApply(bids, blocks, predsM, vqm, xaAirFnValtbl(fn), new Map(), new Map(), new Map());
+    return xaAirOptRebuildFn(fn, xaAirListToVec(xaBeA64W256OutBlks(blocks, bmap, 0n, nb, null)));
   }
 }
 

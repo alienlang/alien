@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 106 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 111 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3013,12 +3013,239 @@ function xaBeA64PeepHasPairP(xs, fpOnly) {
   );
 }
 
+/** True when `xs` holds any register-offset 128-bit NEON load or store (`ldr-rq` / `str-rq`). */
+// local
+function xaBeA64PeepHasRqP(xs) {
+  return (
+    pairp(xs)
+      ? (
+        al_eq(head(head(xs)), sym("ldr-rq"))
+          ? true
+          : (al_eq(head(head(xs)), sym("str-rq")) ? true : xaBeA64PeepHasRqP(tail(xs)))
+      )
+      : null
+  );
+}
+
+/** Remove all entries of `add16-m` whose key or value equals overwritten GPR `r`. */
+// local
+function xaBeA64PeepA16Kill(ks, r, m) {
+  if ((ks === null)) {
+    return m;
+  } else if ((al_equal(head(ks), r) || al_equal((m.get(head(ks)) ?? null), r))) {
+    return xaBeA64PeepA16Kill(tail(ks), r, mapDel(m, head(ks)));
+  } else {
+    return xaBeA64PeepA16Kill(tail(ks), r, m);
+  }
+}
+
+/** Advance the per-block `rd -> rn` (`rd == rn + 16`) map across one instruction `ins`. */
+// local
+function xaBeA64PeepA16Step(ins, m) {
+  const op = head(ins);
+  if ((al_eq(op, sym("add-i")) && al_equal(nth(3n, ins), 16n))) {
+    const rd = nth(1n, ins);
+    const rn = nth(2n, ins);
+    const m1 = xaBeA64PeepA16Kill(mapKeys(m), rd, m);
+    if (((rd < 28n) &&
+      (rn < 28n) &&
+      (!(rd === rn)) &&
+      (!(rd === 16n)) &&
+      (!(rn === 16n)) &&
+      (!(rd === 17n)) &&
+      (!(rn === 17n)))) {
+      return mapPut(m1, rd, rn);
+    } else {
+      return m1;
+    }
+  } else if (al_truthy(xaBeA64PeepSingleGprDefP(op))) {
+    return xaBeA64PeepA16Kill(mapKeys(m), nth(1n, ins), m);
+  } else if ((al_eq(op, sym("ldp-off")) || al_eq(op, sym("ldp-post")))) {
+    const m1 = xaBeA64PeepA16Kill(mapKeys(m), nth(1n, ins), m);
+    return xaBeA64PeepA16Kill(mapKeys(m1), nth(2n, ins), m1);
+  } else if (al_truthy((() => {
+    switch (op) {
+      case sym("ldr-d"):
+      case sym("ldur-d"):
+      case sym("ldr-s"):
+      case sym("ldur-s"):
+      case sym("ldr-q"):
+      case sym("ldur-q"):
+      case sym("ldr-rd"):
+      case sym("ldr-rs"):
+      case sym("ldr-rq"):
+      case sym("ldp-d-off"):
+      case sym("ldp-q-off"):
+      case sym("str-x"):
+      case sym("stur-x"):
+      case sym("str-w"):
+      case sym("stur-w"):
+      case sym("str-h"):
+      case sym("stur-h"):
+      case sym("str-b"):
+      case sym("stur-b"):
+      case sym("str-d"):
+      case sym("stur-d"):
+      case sym("str-s"):
+      case sym("stur-s"):
+      case sym("str-q"):
+      case sym("stur-q"):
+      case sym("str-rx"):
+      case sym("str-rw"):
+      case sym("str-rh"):
+      case sym("str-rb"):
+      case sym("str-rd"):
+      case sym("str-rs"):
+      case sym("str-rq"):
+      case sym("stp-off"):
+      case sym("stp-pre"):
+      case sym("stp-d-off"):
+      case sym("stp-q-off"):
+      case sym("v-add"):
+      case sym("v-sub"):
+      case sym("v-mul"):
+      case sym("v-mla"):
+      case sym("v-smin"):
+      case sym("v-smax"):
+      case sym("v-cmeq"):
+      case sym("v-cmgt"):
+      case sym("v-fadd"):
+      case sym("v-fsub"):
+      case sym("v-fmul"):
+      case sym("v-fdiv"):
+      case sym("v-fsqrt"):
+      case sym("v-fmla"):
+      case sym("v-fmls"):
+      case sym("v-fcmeq"):
+      case sym("v-fcmgt"):
+      case sym("v-orr"):
+      case sym("v-and"):
+      case sym("v-eor"):
+      case sym("v-bsl"):
+      case sym("v-mov"):
+      case sym("v-movi0"):
+      case sym("v-dup-elt"):
+      case sym("v-dup-gpr"):
+      case sym("v-dup-s"):
+      case sym("v-dup-d"):
+      case sym("v-fcvtl"):
+      case sym("v-fcvtl2"):
+      case sym("v-sxtl"):
+      case sym("v-ushr"):
+      case sym("v-usra"):
+      case sym("v-addv"):
+      case sym("v-sminv"):
+      case sym("v-smaxv"):
+      case sym("v-addp-d"):
+      case sym("v-faddp-d"):
+      case sym("fadd-d"):
+      case sym("fsub-d"):
+      case sym("fmul-d"):
+      case sym("fdiv-d"):
+      case sym("fsqrt-d"):
+      case sym("fadd-s"):
+      case sym("fsub-s"):
+      case sym("fmul-s"):
+      case sym("fdiv-s"):
+      case sym("fsqrt-s"):
+      case sym("fmov-dd"):
+      case sym("fmov-ss"):
+      case sym("fcvt-ds"):
+      case sym("fcvt-sd"):
+      case sym("cmp-r"):
+      case sym("cmp-i"):
+      case sym("cmn-i"):
+      case sym("cmp-i12"):
+      case sym("cmn-i12"):
+      case sym("tst-r"):
+      case sym("tst-bm"):
+      case sym("fcmp-d"):
+      case sym("fcmp-s"):
+      {
+        return true;
+      }
+      default:
+      {
+        return null;
+      }
+    }
+  })())) {
+    return m;
+  } else {
+    return new Map();
+  }
+}
+
+/** Pair adjacent `ldr-rq`/`str-rq` at `[rn, rm0]` and `[rn, rm0 + 16]` into `add-r x16, rn, rm0` + `ldp-q-off`/`stp-q-off`. */
+// local
+function xaBeA64PeepTryPairRq(i0, i1, a16) {
+  const op0 = head(i0);
+  const op1 = head(i1);
+  if ((!(al_eq(op0, op1) &&
+    (al_eq(op0, sym("ldr-rq")) || al_eq(op0, sym("str-rq"))) &&
+    (nth(4n, i0) === 0n) &&
+    (nth(4n, i1) === 0n)))) {
+    return null;
+  } else {
+    const ldP = al_eq(op0, sym("ldr-rq"));
+    const rt0 = nth(1n, i0);
+    const rn0 = nth(2n, i0);
+    const rm0 = nth(3n, i0);
+    const rt1 = nth(1n, i1);
+    const rn1 = nth(2n, i1);
+    const rm1 = nth(3n, i1);
+    const fwd = (al_bool(a16.has(rm1)) && al_equal((a16.get(rm1) ?? null), rm0));
+    const rev = (al_bool((!al_truthy(fwd))) && (al_bool(a16.has(rm0)) && al_equal((a16.get(rm0) ?? null), rm1)));
+    const boff = (al_truthy(fwd) ? rm0 : rm1);
+    const rlo = (al_truthy(fwd) ? rt0 : rt1);
+    const rhi = (al_truthy(fwd) ? rt1 : rt0);
+    if (((al_truthy(fwd) || al_truthy(rev)) &&
+      (rn0 === rn1) &&
+      (rn0 < 28n) &&
+      (!(rn0 === 16n)) &&
+      (!(rn0 === 17n)) &&
+      (boff < 28n) &&
+      (!(boff === 16n)) &&
+      (!(boff === 17n)) &&
+      ((!al_truthy(ldP)) || (!(rt0 === rt1))))) {
+      return [
+        [sym("add-r"), 16n, rn0, boff],
+        [(al_truthy(ldP) ? sym("ldp-q-off") : sym("stp-q-off")), rlo, rhi, 16n, 0n]
+      ];
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Linear peephole loop pairing contiguous `ldr-rq`/`str-rq` pairs via `a16` (`rd -> rn` for `rd = rn + 16`). */
+// local
+function xaBeA64PeepPairRqLoop(xs, a16, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const i0 = head(xs);
+    const r1 = tail(xs);
+    const pr = (pairp(r1) ? xaBeA64PeepTryPairRq(i0, head(r1), a16) : null);
+    if ((!(pr === null))) {
+      return xaBeA64PeepPairRqLoop(tail(r1), a16, xaRevPrepend(pr, acc));
+    } else {
+      return xaBeA64PeepPairRqLoop(r1, xaBeA64PeepA16Step(i0, a16), cons(i0, acc));
+    }
+  }
+}
+
 /** Linear post-peephole X/D/Q pairing across up to two pure register ops (restricted to `x29` when `fp-only` is true). */
 function xaBeA64PeepPairLdstEx(xs, acc, fpOnly) {
-  if (((acc === null) && (!(al_truthy(xaBeA64PeepHasPairP(xs, fpOnly)))))) {
-    return xs;
+  const xs1 = (
+    ((acc === null) && (!(al_truthy(xaBeA64PeepHasPairP(xs, fpOnly)))))
+      ? xs
+      : xaBeA64PeepPairLdstLoop(xs, acc, fpOnly)
+  );
+  if (((!al_truthy(fpOnly)) && al_truthy(xaBeA64PeepHasRqP(xs1)))) {
+    return xaBeA64PeepPairRqLoop(xs1, new Map(), null);
   } else {
-    return xaBeA64PeepPairLdstLoop(xs, acc, fpOnly);
+    return xs1;
   }
 }
 
